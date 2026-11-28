@@ -11,35 +11,71 @@ pub fn q40_block(w bytes, at int, x bytes, xa int) int
 ## Rows of `nb` blocks each, `rows` rows in `w` (row stride `18 * nb`); `x` is `32 * nb` bytes and `xs` its block sums
 ## (`common.block_sums(x, 32)`). `out[r * nb + b]` is block `b` of row `r`, `sum((q - 8) * x)`.
 pub fn q40_rows(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
+    zero := lane.I32x8.splat(0)
+    ma := nib_mask(0)
+    mb := nib_mask(1)
     mut out := List[int]()
     for r in 0..rows
         for b in 0..nb
-            out.push(q40_block(w, (r * nb + b) * 18, x, 32 * b) - 8 * xs[b])
+            v := lane.U8x32.bcast16(w, (r * nb + b) * 18 + 2)
+            wv := v.bit_and(ma).bit_or(v.shr(4).bit_and(mb))
+            out.push(wv.dot4_u8i8(lane.I8x32.load(x, 32 * b), zero).sum() - 8 * xs[b])
     out
 
-## One block's eight-lane accumulator (`dot4_u8i8` of the unpacked weights with the activations).
-fn q40_acc(w bytes, at int, x bytes, xa int) lane.I32x8
-    lo_hi(w, at + 2).dot4_u8i8(lane.I8x32.load(x, xa), lane.I32x8.splat(0))
-
 ## Eight blocks at a time: eight named accumulators reduced with `hsum8` to one vector of eight block sums (the shape
-## of the fast kernel; `nb` is a multiple of 8).
+## of the fast kernel; `nb` is a multiple of 8). Written out, with the masks built once: a helper taking or returning a
+## lane value is a call until the inlining rule lands, and `lo_hi` builds its masks from lists.
 pub fn q40_rows8(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
+    zero := lane.I32x8.splat(0)
+    ma := nib_mask(0)
+    mb := nib_mask(1)
     mut out := List[int]()
     for r in 0..rows
         for g in 0..nb / 8
             b := 8 * g
             at := (r * nb + b) * 18
             xa := 32 * b
-            s := lane.hsum8(
-                q40_acc(w, at, x, xa),
-                q40_acc(w, at + 18, x, xa + 32),
-                q40_acc(w, at + 36, x, xa + 64),
-                q40_acc(w, at + 54, x, xa + 96),
-                q40_acc(w, at + 72, x, xa + 128),
-                q40_acc(w, at + 90, x, xa + 160),
-                q40_acc(w, at + 108, x, xa + 192),
-                q40_acc(w, at + 126, x, xa + 224),
-            )
+            v0 := lane.U8x32.bcast16(w, at + 2)
+            a0 := v0
+                .bit_and(ma)
+                .bit_or(v0.shr(4).bit_and(mb))
+                .dot4_u8i8(lane.I8x32.load(x, xa + 0), zero)
+            v1 := lane.U8x32.bcast16(w, at + 20)
+            a1 := v1
+                .bit_and(ma)
+                .bit_or(v1.shr(4).bit_and(mb))
+                .dot4_u8i8(lane.I8x32.load(x, xa + 32), zero)
+            v2 := lane.U8x32.bcast16(w, at + 38)
+            a2 := v2
+                .bit_and(ma)
+                .bit_or(v2.shr(4).bit_and(mb))
+                .dot4_u8i8(lane.I8x32.load(x, xa + 64), zero)
+            v3 := lane.U8x32.bcast16(w, at + 56)
+            a3 := v3
+                .bit_and(ma)
+                .bit_or(v3.shr(4).bit_and(mb))
+                .dot4_u8i8(lane.I8x32.load(x, xa + 96), zero)
+            v4 := lane.U8x32.bcast16(w, at + 74)
+            a4 := v4
+                .bit_and(ma)
+                .bit_or(v4.shr(4).bit_and(mb))
+                .dot4_u8i8(lane.I8x32.load(x, xa + 128), zero)
+            v5 := lane.U8x32.bcast16(w, at + 92)
+            a5 := v5
+                .bit_and(ma)
+                .bit_or(v5.shr(4).bit_and(mb))
+                .dot4_u8i8(lane.I8x32.load(x, xa + 160), zero)
+            v6 := lane.U8x32.bcast16(w, at + 110)
+            a6 := v6
+                .bit_and(ma)
+                .bit_or(v6.shr(4).bit_and(mb))
+                .dot4_u8i8(lane.I8x32.load(x, xa + 192), zero)
+            v7 := lane.U8x32.bcast16(w, at + 128)
+            a7 := v7
+                .bit_and(ma)
+                .bit_or(v7.shr(4).bit_and(mb))
+                .dot4_u8i8(lane.I8x32.load(x, xa + 224), zero)
+            s := lane.hsum8(a0, a1, a2, a3, a4, a5, a6, a7)
             for i in 0..8
                 out.push(s.get(i) - 8 * xs[b + i])
     out
