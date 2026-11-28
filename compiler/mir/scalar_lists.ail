@@ -1,0 +1,36 @@
+## Lists that hold no reference (mem.gc.5, ADR 1334). The element block of a
+## `List[int]` or `List[float]` has no pointer in it, so the collector need
+## not read it: it is made with the never-scanned kind (`rt.list_news`,
+## `rt.list_new_fors`), which the goal also counts an eighth of, as it does a
+## string's. The type is read from the value the call defines, so a call
+## that makes a list whose declared element type is not what it holds must give
+## the value a type that says so (`Ty.List(Ty.Unknown)`): the lowering does at
+## the one place that holds pointers in a `List[int]` (`lower_image.ail`) and
+## where sort keys are text (`lower_closure.ail`).
+##
+## Runs after every pass that matches `rt.list_new` or `rt.list_new_for` by
+## name (reuse, bce, forward, licm, alias, interchange), so none sees a new
+## name. A push that regrows the list keeps the kind (`list_grown_kind`).
+
+## Whether a list of `t` holds only words that are not heap addresses.
+fn scalar_elems(t Ty) bool
+    match t
+        Int | Float | F32 => true
+        _ => false
+
+pub fn scalar_lists(mut m Module)
+    if opt_off("scalar_lists")
+        return
+    for k in 0..m.funcs.len()
+        if m.funcs[k].name.starts_with("rt.")
+            continue
+        for b in 0..m.funcs[k].blocks.len()
+            for j in 0..m.funcs[k].blocks[b].insts.len()
+                i := m.funcs[k].blocks[b].insts[j]
+                if i.op != "call" or i.dst < 0
+                    continue
+                if i.name != "rt.list_new" and i.name != "rt.list_new_for"
+                    continue
+                e := m.funcs[k].vals[i.dst].elem() else continue
+                if scalar_elems(e)
+                    m.funcs[k].blocks[b].insts[j].name = if i.name == "rt.list_new" then "rt.list_news" else "rt.list_new_fors"

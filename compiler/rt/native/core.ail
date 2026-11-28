@@ -934,6 +934,20 @@ fn list_alloc(cap int, size int) List[int]
 fn list_new(cap int) List[int]
     list_alloc(cap, 8)
 
+## `list_alloc(cap, 8)` for a list whose elements hold no reference (a
+## `List[int]` or `List[float]`): its element block is never scanned and counts
+## an eighth toward the heap goal, like a string's (mem.gc.5, ADR 1334). The
+## code generator calls this in place of `list_new` where the element type is
+## known (`mir/scalar_lists.ail`); growth keeps the kind (`list_grow`).
+fn list_news(cap int) List[int]
+    p := alloc_raw(24, KIND_LIST)
+    c := if cap < 1 then 1 else cap
+    store64(p, 0)
+    store64(p + 8, c)
+    store64(p + 16, 0)
+    store64(p + 16, alloc_raw(8 * c, KIND_ATOMIC))
+    list_at(p)
+
 ## The most elements `list_new_for` and `list_reserve` make room for: 256 MiB
 ## worth of them, whatever their size (ADR 1064; it was 8 MiB, so a 150 M
 ## `List[bool]` filled by pushes regrew five times, copying 248 MB).
@@ -979,6 +993,24 @@ fn list_new_for(lo int, hi int, per int, size int) List[int]
         want = 0
     list_alloc(want * per, size)
 
+## `list_new_for` for a list of elements that hold no reference (`list_news`).
+fn list_new_fors(lo int, hi int, per int) List[int]
+    mut want := hi - lo
+    most := list_most(8)
+    if want > most
+        want = most
+    if want < 0
+        want = 0
+    list_news(want * per)
+
+## The kind of the block for the grown element block of the list at `p`: the
+## old block's, when it is never scanned and the elements are 8 bytes.
+fn list_grown_kind(p int, size int) int
+    d := load64(p + 16)
+    if size == 8 and d >= hs(H_BASE) + 8 and d < hs(H_TOP) and load64(d - 8).bit_and(255) == KIND_ATOMIC
+        return KIND_ATOMIC
+    data_kind(size)
+
 fn copy_list(dst int, src int, n int)
     if n >= 256
         copy_big(dst, src, n)
@@ -995,7 +1027,7 @@ fn list_grow(p int, size int)
     elif old >= 4096 and he_extend(load64(p + 16), size, cap) != 0
         store64(p + 8, cap)
         return
-    data := alloc_raw(size * cap, data_kind(size))
+    data := alloc_raw(size * cap, list_grown_kind(p, size))
     copy_list(data, load64(p + 16), size * load64(p))
     store64(p + 8, cap)
     store64(p + 16, data)
@@ -1022,7 +1054,7 @@ fn list_reserve(xs List[int], lo int, hi int, per int, size int)
     if load64(p + 8) >= 4096 and he_extend(load64(p + 16), size, cap) != 0
         store64(p + 8, cap)
         return
-    data := alloc_raw(size * cap, data_kind(size))
+    data := alloc_raw(size * cap, list_grown_kind(p, size))
     copy_list(data, load64(p + 16), size * load64(p))
     store64(p + 8, cap)
     store64(p + 16, data)
