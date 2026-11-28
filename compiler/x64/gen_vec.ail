@@ -206,3 +206,28 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             a.vsd_rrr("fadd", d, xa, X1)
             put_xmm(i.dst, d)
         _ => unreachable("not a vector operation: {i.op}")
+
+## A move of a `Vec2` (`vec` 1, 16 bytes) or `Vec4` (`vec` 2, 32 bytes) between registers and stack slots: a slot
+## to a slot goes through xmm14/ymm14 (X0), and a cycle through xmm15/ymm15 (X1) as `Gen.parallel` does.
+## A slot's bytes start at its lowest address, as `vslot`/`vslot4` say.
+fn Gen.emit_vec_move(mut self, mv Move)
+    wide := mv.vec == 2
+    x := if is_reg(mv.dst) then mv.dst - codegen.FLOAT_BASE else X0
+    if is_reg(mv.src)
+        if mv.src - codegen.FLOAT_BASE != x
+            if wide
+                a.vmov_rr256(x, mv.src - codegen.FLOAT_BASE)
+            else
+                a.vmov_rr(x, mv.src - codegen.FLOAT_BASE)
+    elif is_slot(mv.src)
+        if wide
+            a.vmovupd_rm(x, self.vslot4(mv.src))
+        else
+            a.vmovupd_rm128(x, self.vslot(mv.src))
+    else
+        unreachable("a vector move from a constant")
+    if is_slot(mv.dst)
+        if wide
+            a.vmovupd_mr(self.vslot4(mv.dst), x)
+        else
+            a.vmovupd_mr128(self.vslot(mv.dst), x)
