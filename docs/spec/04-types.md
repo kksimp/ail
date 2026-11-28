@@ -1609,6 +1609,37 @@ fn main()
     print(both[18..].dot_q4_0(x))        # the second block: [96]
 ```
 
+**type.bytes.26** — *(experimental)* `b.f64s_le(at, n)`, `b.f32s_le(at, n)`, `b.i64s_le(at, n)` and
+`b.i32s_le(at, n)` read `n` numbers of 8, 4, 8 and 4 bytes from `at`, each as the scalar read of the same
+kind (`type.bytes.15`) would, and give them as a list: `List[float]`, `List[f32]` (each single widened
+exactly), `List[int]` and `List[int]` (each sign-extended). `at` and `n` are `int`; the read traps, as the
+slice `at..at + n * w` would (`type.bytes.4`), unless `0 <= at`, `0 <= n` and `at + n * w <= b.len()`. `n == 0`
+gives an empty list. On every target (all are little-endian) `f64s_le` and `i64s_le` are one block copy.
+*(ADR 1337)*
+
+```ail rules=type.bytes.26
+fn main()
+    b := b"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40"
+    print(b.f64s_le(0, 2))               # [1.0, 2.0]
+    print(b.f64s_le(8, 1))               # [2.0]
+    print(b.i32s_le(12, 1))              # [1073741824]
+    print(b.f64s_le(16, 0).len())        # 0
+```
+
+**type.bytes.27** — *(experimental)* `out.push_f64s_le(xs)`, `out.push_f32s_le(xs)` and `out.push_i64s_le(xs)`
+on a `List[u8]` add the little-endian bytes of every element of a `List[float]`, a `List[f32]` and a `List[int]`:
+8, 4 and 8 bytes each, so `xs.len() * 8` (or `* 4`) bytes in all, the same as `push_f64_le` (`push_f32_le`,
+`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1337)*
+
+```ail rules=type.bytes.27
+fn main()
+    mut out := List[u8]()
+    out.push_f64s_le([1.0, 2.0])
+    out.push_i64s_le([1])
+    print(out.len())                     # 24
+    print(bytes.from_list(out).f64s_le(0, 2))   # [1.0, 2.0]
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It

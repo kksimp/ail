@@ -88,6 +88,10 @@ pub BYTES_METHODS := [
     "bf16_le",
     "bf16_be",
     "uvarint",
+    "f64s_le",
+    "f32s_le",
+    "i64s_le",
+    "i32s_le",
     "dot_i8",
     "dot_u8i8",
     "dot_u4i8",
@@ -121,6 +125,9 @@ pub BYTE_LIST_METHODS := [
     "push_f16_be",
     "push_bytes",
     "push_uvarint",
+    "push_f64s_le",
+    "push_f32s_le",
+    "push_i64s_le",
 ]
 
 ## The number kinds of the binary reads and pushes (type.bytes.15, type.bytes.17).
@@ -154,6 +161,12 @@ fn byte_push(n str) Builtin?
         if k == "bf16"
             return none
         return make(true, [binary_ty(k)], Ty.Unit, Need.NoNeed)
+    if rest == "f64s_le"
+        return make(true, [Ty.ListOf(Ty.Float)], Ty.Unit, Need.NoNeed)
+    if rest == "f32s_le"
+        return make(true, [Ty.ListOf(Ty.Num("f32"))], Ty.Unit, Need.NoNeed)
+    if rest == "i64s_le"
+        return make(true, [Ty.ListOf(Ty.Int)], Ty.Unit, Need.NoNeed)
     if rest == "bytes"
         return make(true, [Ty.Bytes], Ty.Unit, Need.NoNeed)
     if rest == "uvarint"
@@ -475,6 +488,13 @@ fn read(params List[Ty], result Ty) Builtin?
             # type.bytes.24: the layout of a block of tokens for `block_u4i8`.
             if n == "block_i8"
                 return read([Ty.Int], Ty.Bytes)
+            # type.bytes.26: a run of numbers as a list.
+            if n == "f64s_le"
+                return read([Ty.Int, Ty.Int], Ty.ListOf(Ty.Float))
+            if n == "f32s_le"
+                return read([Ty.Int, Ty.Int], Ty.ListOf(Ty.Num("f32")))
+            if n == "i64s_le" or n == "i32s_le"
+                return read([Ty.Int, Ty.Int], Ty.ListOf(Ty.Int))
             # type.bytes.16: an unsigned LEB128 number and its length in bytes.
             if n == "uvarint"
                 return read([Ty.Int], Ty.Opt(Ty.Tuple([Ty.Int, Ty.Int])))
