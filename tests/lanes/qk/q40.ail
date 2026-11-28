@@ -17,20 +17,31 @@ pub fn q40_rows(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
             out.push(q40_block(w, (r * nb + b) * 18, x, 32 * b) - 8 * xs[b])
     out
 
-## Eight blocks at a time: eight accumulators reduced with `hsum8` to one vector of eight block sums (the shape of the
-## fast kernel; `nb` is a multiple of 8).
+## One block's eight-lane accumulator (`dot4_u8i8` of the unpacked weights with the activations).
+fn q40_acc(w bytes, at int, x bytes, xa int) lane.I32x8
+    lo_hi(w, at + 2).dot4_u8i8(lane.I8x32.load(x, xa), lane.I32x8.splat(0))
+
+## Eight blocks at a time: eight named accumulators reduced with `hsum8` to one vector of eight block sums (the shape
+## of the fast kernel; `nb` is a multiple of 8).
 pub fn q40_rows8(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
-    zero := lane.I32x8.splat(0)
     mut out := List[int]()
     for r in 0..rows
         for g in 0..nb / 8
-            mut vs := List[lane.I32x8]()
+            b := 8 * g
+            at := (r * nb + b) * 18
+            xa := 32 * b
+            s := lane.hsum8(
+                q40_acc(w, at, x, xa),
+                q40_acc(w, at + 18, x, xa + 32),
+                q40_acc(w, at + 36, x, xa + 64),
+                q40_acc(w, at + 54, x, xa + 96),
+                q40_acc(w, at + 72, x, xa + 128),
+                q40_acc(w, at + 90, x, xa + 160),
+                q40_acc(w, at + 108, x, xa + 192),
+                q40_acc(w, at + 126, x, xa + 224),
+            )
             for i in 0..8
-                b := 8 * g + i
-                vs.push(lo_hi(w, (r * nb + b) * 18 + 2).dot4_u8i8(lane.I8x32.load(x, 32 * b), zero))
-            sums := lane.hsum8(vs).to_list()
-            for i in 0..8
-                out.push(sums[i] - 8 * xs[8 * g + i])
+                out.push(s.get(i) - 8 * xs[b + i])
     out
 
 ## The scalar loop that defines the result.

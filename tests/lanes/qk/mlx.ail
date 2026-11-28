@@ -44,21 +44,31 @@ pub fn mlx_rows_madd(w bytes, rows int, ng int, xa bytes, xs List[int]) List[int
             out.push(a.madd_i16(ones).wrapping_add(b.madd_i16(ones)).sum())
     out
 
-## Eight groups at a time: eight accumulators reduced with `hsum8` (`ng` a multiple of 8).
+fn mlx_acc(w bytes, at int, xa bytes, xo int) lane.I32x8
+    v := lane.U8x32.load(w, at)
+    acc := v.bit_and(lane.U8x32.splat(15)).dot4_u8i8(lane.I8x32.load(xa, xo), lane.I32x8.splat(0))
+    v.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 32), acc)
+
+## Eight groups at a time: eight named accumulators reduced with `hsum8` (`ng` a multiple of 8).
 pub fn mlx_rows8(w bytes, rows int, ng int, xa bytes, xs List[int]) List[int]
-    zero := lane.I32x8.splat(0)
-    low := lane.U8x32.splat(15)
     mut out := List[int]()
     for r in 0..rows
         for t in 0..ng / 8
-            mut vs := List[lane.I32x8]()
+            g := 8 * t
+            at := (r * ng + g) * 32
+            xo := 64 * g
+            s := lane.hsum8(
+                mlx_acc(w, at, xa, xo),
+                mlx_acc(w, at + 32, xa, xo + 64),
+                mlx_acc(w, at + 64, xa, xo + 128),
+                mlx_acc(w, at + 96, xa, xo + 192),
+                mlx_acc(w, at + 128, xa, xo + 256),
+                mlx_acc(w, at + 160, xa, xo + 320),
+                mlx_acc(w, at + 192, xa, xo + 384),
+                mlx_acc(w, at + 224, xa, xo + 448),
+            )
             for i in 0..8
-                g := 8 * t + i
-                v := lane.U8x32.load(w, (r * ng + g) * 32)
-                acc := v.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, 64 * g), zero)
-                vs.push(v.shr(4).dot4_u8i8(lane.I8x32.load(xa, 64 * g + 32), acc))
-            for s in lane.hsum8(vs).to_list()
-                out.push(s)
+                out.push(s.get(i))
     out
 
 ## The scalar loop that defines the result, over the original activation order `x`.
