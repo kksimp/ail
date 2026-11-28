@@ -1041,6 +1041,25 @@ fn main()
     print(c)
 ```
 
+**native.vec.8** — The loops of native.vec.4 to native.vec.6 may also read and write elements at a counter
+plus an offset: an index `i + c` where `c` is a constant, or a value that does not change in the loop, as
+`out[i] += w * vc[b + i]` has it, and where bounds-check versioning (native.bce.1) already left no check. The
+offset is added once per pass, in bytes, and the peeled iterations (native.vec.5) run with it. A list that is
+stored to is read at another offset, or at another counter, only when the two are known to be different lists
+(native.fwd.4), so a lane never meets an element that an earlier iteration of the scalar loop wrote. A `float`
+body may also use `a.mul_add(b, c)` (type.num.19): each lane is fused, as the scalar one is, so every result
+has the bits of the scalar loop. `AIL_OPT_OFF=vmap` turns both off. *(ADR 1329)*
+
+```ail rules=native.vec.8
+fn mix(mut out List[float], vc List[float], b int, w float)
+    for i in 0..out.len()
+        out[i] = w.mul_add(vc[b + i], out[i])
+
+fn main()
+    vc := [x.to_float() * 0.5 for x in 0..20]
+    mut out := [1.0 for _ in 0..9]
+    mix(mut out, vc, 6, 0.25)
+    print(out)
 **native.vec.7** — A loop of native.vec.4 and native.vec.5 may also call `exp` on a `float` computed in the
 body, and negate or take the `abs` of one. A lane of `exp` runs the operations of the scalar `exp` (fdlibm's
 e_exp.c, as `float_exp` does them), in the same order and without fused multiply-add, with its branches made

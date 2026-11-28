@@ -25,6 +25,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_sum16"
         or name == "rt.vec_sum16_32"
         or name == "rt.vec_dot16"
+        or name == "rt.vec_dot16x2"
         or name == "rt.vec_dot16h"
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
@@ -57,6 +58,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_sum16_32" => kernel_sum16(mut a, true)
         "rt.vec_dot16" => kernel_dot16(mut a, false)
         "rt.vec_dot16h" => kernel_dot16(mut a, true)
+        "rt.vec_dot16x2" => kernel_dot16x2(mut a)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
         "rt.vec_dot_u4i8" => kernel_dot_u4i8(mut a)
@@ -858,6 +860,40 @@ fn kernel_dot16(mut a Asm, half bool)
     a.vpd_op("fadd", 0, 0, 1)
     a.vunpckhpd(1, 0, 0)
     a.vsd_rrr("fadd", 0, 0, 1)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_dot16x2(p, q, r, n, out)` (type.coll.38, ADR 1329): `rt.vec_dot16` of `p` with `q` and of `p` with `r`
+## at once, the two sums stored at `out` and `out + 8`. The rows' 16 partial sums are eight independent chains
+## (ymm0..ymm3 for `q`, ymm4..ymm7 for `r`), so a short row no longer waits for its own adds, and each block of
+## `p` is read once. Each row's products and sums are those of `rt.vec_dot16`, bit for bit. rdi = p, rsi = q,
+## rdx = r, rcx = n (a multiple of 16, not 0), r8 = out.
+fn kernel_dot16x2(mut a Asm)
+    for k in 0..8
+        a.vpd_rrr(87, k, k, k)
+    top := a.label()
+    a.bind(top)
+    for k in 0..4
+        a.vmovupd_rm(8, at(RDI, 32 * k))
+        a.vpd256_rrm("fmul", 9, 8, at(RSI, 32 * k))
+        a.vpd256_rrr("fadd", k, k, 9)
+        a.vpd256_rrm("fmul", 10, 8, at(RDX, 32 * k))
+        a.vpd256_rrr("fadd", 4 + k, 4 + k, 10)
+    a.alu_ri("add", RDI, 128)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("sub", RCX, 16)
+    a.jcc(CC_NE, top)
+    for r in 0..2
+        b := 4 * r
+        a.vpd256_rrr("fadd", b, b, b + 2)
+        a.vpd256_rrr("fadd", b + 1, b + 1, b + 3)
+        a.vpd256_rrr("fadd", b, b, b + 1)
+        a.vextractf128_hi(b + 1, b)
+        a.vpd_op("fadd", b, b, b + 1)
+        a.vunpckhpd(b + 1, b, b)
+        a.vsd_rrr("fadd", b, b, b + 1)
+        a.vmovsd_mr(at(R8, 8 * r), b)
     a.vzeroupper()
     a.ret()
 
