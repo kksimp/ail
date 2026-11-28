@@ -1560,6 +1560,30 @@ fn main()
     print(w[1..].dot_u4i8(x[2..]))       # 3*3 + 4*4 = 25
 ```
 
+**type.bytes.24** — *(experimental)* A block of up to 16 tokens meets packed 4-bit weights in one pass, the
+tokens in the lanes. `acts.block_i8(k)` on a `bytes` of `t` tokens' `k` `i8` activations one after the other
+(`t` from 1 to 16, `k` a multiple of 4; another shape traps) is the layout of the product: `tw` lanes, 8 for up to 8
+tokens and 16 for more, a column group of 4 columns at a time: byte `c % 4` of lane `l` of column group `c / 4` is column
+`c` of token `l` (0 for a lane past the last token), at `(c / 4 * tw + l) * 4 + c % 4`, so the result has `tw * k` bytes.
+`out.block_u4i8(w, xt, rb, g, r0, r1)` on a `List[int]` is then, for the rows `r0` to `r1 - 1` of `w` (rows of `rb`
+bytes of packed weights, `rb` a multiple of `g`) and `xt` made by `block_i8(2 * rb)`: `out` made `(r1 - r0) * (rb / g)
+* tw` long and its element `((row - r0) * (rb / g) + group) * tw + token` the sum of `type.bytes.23` for group `group`
+(`g` bytes, a multiple of 4 up to 65536, against `2 * g` columns) of row `row` and token `token`, exact, equal to
+`w[a..a + g].dot_u4i8(x[c..c + 2 * g])` for that token's `x`, and 0 for a lane past the last token. `out` is
+cleared and filled, and keeps its room for the next call; it must be mutable. A `g`, a row range, an `xt` or an output
+(more than 2^27 sums) that does not fit traps. *(ADR 1333)*
+
+```ail rules=type.bytes.24
+fn main()
+    w := b"\x21\x43\x21\x43"
+    acts := b"\x01\x02\x03\x04\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"
+    mut out := List[int]()
+    out.block_u4i8(w, acts.block_i8(8), 4, 4, 0, 1)
+    print(out[0])                        # token 0: 1*1 + 3*2 + 1*3 + 3*4 + 2*1 + 4*1 + 2*1 + 4*1 = 34
+    print(out[1])                        # token 1: 8 nibbles 1 + 3 + 1 + 3 + 2 + 4 + 2 + 4 = 20
+    print(out.len())                     # 1 row * 1 group * 8 lanes
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It

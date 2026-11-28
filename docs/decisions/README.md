@@ -1113,3 +1113,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1332](1332-std-lane-byte-lanes.md) | `std.lane`: fixed-width byte-lane values (ordinary std types, no syntax) so one AIL kernel covers every quantized format; plan in seven PRs *(delegated)* | Proposed | 2026-11-28 |
 | [1334](1334-scalar-lists-never-scanned.md) | Lists of `int` and `float` are never scanned and weigh an eighth in the GC goal *(delegated)* | Accepted | 2026-11-28 |
 | [1335](1335-sha256-hardware-kernels.md) | `hash.sha256` on SHA-NI and the ARM64 SHA2 extension, faster scalar path *(delegated)* | Accepted | 2026-11-28 |
+| [1333](1333-bytes-block-nibble-product.md) | `acts.block_i8(k)` and `out.block_u4i8(...)`: packed 4-bit weights against a block of up to 16 tokens, tokens in the lanes (`type.bytes.24`), experimental *(delegated)* | Accepted | 2026-11-28 |
