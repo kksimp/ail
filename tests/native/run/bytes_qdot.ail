@@ -135,4 +135,16 @@ fn main()
     wkm := noise(rows * 2 * 144, 24)
     xkm := noise(2 * 256, 25)
     bad += check("q4_k window", wkm[288..576].dot_q4_k(xkm) == q4k_ref(wkm[288..576], xkm))
+    # Q4_K: single blocks at the very end of a buffer, and random rows of 4 to 6 blocks against extreme activations.
+    wend := noise(144 * 3 + 7, 31)
+    xend := noise(256, 32)
+    bad += check(
+        "q4_k last block",
+        wend[144 * 2 + 7..].dot_q4_k(xend) == q4k_ref(wend[144 * 2 + 7..], xend),
+    )
+    for nb in [4, 5, 6]
+        wr := noise(144 * nb, 40 + nb)
+        for xv in [0x80, 0x7f]
+            xr := same(256 * nb, xv)
+            bad += check("q4_k {nb} blocks x {xv}", wr.dot_q4_k(xr) == q4k_ref(wr, xr))
     print(bad)

@@ -1,11 +1,102 @@
 ## The Q4_K block-sum kernel of `bytes.dot_q4_k` (type.bytes.24, ADR 1336): `rt.vec_q4k` of
-## compiler/rt/native/bdot_q.ail, whose AIL body is its definition. Not assembled yet: while `is_q4k_kernel` is
-## false the AIL body runs.
+## compiler/rt/native/bdot_q.ail, whose AIL body is its definition and the reference of the bit-for-bit test.
 use codegen
 
 ## The kernels this file assembles.
 pub fn is_q4k_kernel(name str) bool
-    false
+    name == "rt.vec_q4k"
 
-pub fn gen_q4k_kernel(mut a Asm, name str)
-    unreachable("x64: no kernel {name} yet")
+## Four bytes of a block's 12 packed scale bytes in `r`; the 6-bit scales (`mins` false) or mins of
+## sub-blocks 0 to 7 as eight bytes in rax (`bq_sm` of compiler/rt/native/bdot_q.ail, four bytes at a time:
+## `lo` is the third group of four, `a` the first (scales) or the second (mins) group).
+fn q4k_unpack(mut a Asm, first int, lo int, mins bool)
+    # first: sub-blocks 0..3 are `first & 0x3f`; sub-blocks 4..7 are the low (scales) or high (mins) nibble
+    # of the third group, with the top two bits of the group before `first` (scales: the first group, mins:
+    # the second) shifted up to bits 4 and 5.
+    a.mov_rr(RAX, first)
+    a.alu_ri("and", RAX, 1061109567)
+    if mins
+        a.shift_ri("shr", lo, 4)
+    a.alu_ri("and", lo, 252645135)
+    a.shift_ri("shr", first, 6)
+    a.alu_ri("and", first, 50529027)
+    a.shift_ri("shl", first, 4)
+    a.alu_rr("or", lo, first)
+    a.shift_ri("shl", lo, 32)
+    a.alu_rr("or", RAX, lo)
+
+## `rt.vec_q4k(p, q, nb, out)`: for each of the `nb` (not 0) 144-byte super-blocks at `p` and the 256 `i8`
+## activations a block at `q`, the 64-bit `sumi` and `summs` at `out + 16 b`. The 12 scale bytes are unpacked
+## into the sixteen 6-bit numbers of the eight sub-blocks (scalar SWAR, then `vpmovzxbw` and `vpunpck[lh]wd` to
+## doublewords holding a number twice as two words) in a frame of 64 bytes, from which each sub-block broadcasts
+## its scale and min (`vpbroadcastd`). A chunk of 32 bytes `qs` gives its low and high nibbles (`vpand`,
+## `vpsrlw`, `vpand`); a nibble times an activation as bytes (`vpmaddubsw`: at most 15 * 128 * 2, no saturation)
+## and the activations summed in pairs (`vpmaddubsw` with ones) are multiplied by the scale and by the min in
+## pairs (`vpmaddwd`: under 2^19) and added into the doubleword lanes of ymm0 (`sumi`) and ymm1 (`summs`),
+## which a block keeps under 2^25 in size. The lanes are folded to one doubleword each (`vphaddd`) and stored
+## sign-extended. ymm4 = 0x0f bytes, ymm5 = one bytes. rdi = p, rsi = q, rdx = nb, rcx = out.
+fn gen_q4k_kernel(mut a Asm, name str)
+    if name != "rt.vec_q4k"
+        unreachable("x64: no kernel {name}")
+    a.alu_ri("sub", RSP, 64)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(4, RAX)
+    a.vpbroadcastq(4, 4)
+    a.mov_ri(RAX, 72340172838076673)
+    a.vmovq_xr(5, RAX)
+    a.vpbroadcastq(5, 5)
+    top := a.label()
+    a.bind(top)
+    a.mov32_rm(R8, at(RDI, 4))
+    a.mov32_rm(R9, at(RDI, 8))
+    a.mov32_rm(R10, at(RDI, 12))
+    a.mov_rr(R11, R10)
+    q4k_unpack(mut a, R8, R10, false)
+    a.vmovq_xr(6, RAX)
+    q4k_unpack(mut a, R9, R11, true)
+    a.vmovq_xr(8, RAX)
+    # words, then each as a doubleword holding it twice
+    a.vint_rr(0, 2, 48, 6, 0, 6)
+    a.vint_rr(0, 1, 97, 7, 6, 6)
+    a.vint_rr(0, 1, 105, 6, 6, 6)
+    a.vmovups_mr128(at(RSP, 0), 7)
+    a.vmovups_mr128(at(RSP, 16), 6)
+    a.vint_rr(0, 2, 48, 8, 0, 8)
+    a.vint_rr(0, 1, 97, 9, 8, 8)
+    a.vint_rr(0, 1, 105, 8, 8, 8)
+    a.vmovups_mr128(at(RSP, 32), 9)
+    a.vmovups_mr128(at(RSP, 48), 8)
+    a.vpd_rrr(87, 0, 0, 0)
+    a.vpd_rrr(87, 1, 1, 1)
+    for c in 0..4
+        a.vmovdqu_rm(1, 2, at(RDI, 16 + 32 * c))
+        a.vint_rr(1, 1, 219, 3, 2, 4)
+        a.vpsrlw_ri(1, 2, 2, 4)
+        a.vint_rr(1, 1, 219, 2, 2, 4)
+        for h in 0..2
+            j := 2 * c + h
+            nib := 3 - h
+            a.vint_rm(1, 2, 4, 6, nib, at(RSI, 32 * j))
+            a.vint_rm(1, 2, 4, 7, 5, at(RSI, 32 * j))
+            a.vint_rm(1, 2, 88, 8, 0, at(RSP, 4 * j))
+            a.vint_rm(1, 2, 88, 9, 0, at(RSP, 32 + 4 * j))
+            a.vpmaddwd_rrr(6, 6, 8)
+            a.vpmaddwd_rrr(7, 7, 9)
+            a.vpaddd_rrr(0, 0, 6)
+            a.vpaddd_rrr(1, 1, 7)
+    a.vextracti128_hi(2, 0)
+    a.vextracti128_hi(3, 1)
+    a.vint_rr(0, 1, 254, 0, 0, 2)
+    a.vint_rr(0, 1, 254, 1, 1, 3)
+    a.vint_rr(0, 2, 2, 0, 0, 1)
+    a.vint_rr(0, 2, 2, 0, 0, 0)
+    a.vint_rr(0, 2, 37, 0, 0, 0)
+    a.vmovups_mr128(at(RCX, 0), 0)
+    a.alu_ri("add", RDI, 144)
+    a.alu_ri("add", RSI, 256)
+    a.alu_ri("add", RCX, 16)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.alu_ri("add", RSP, 64)
+    a.vzeroupper()
+    a.ret()
