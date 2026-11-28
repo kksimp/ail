@@ -40,3 +40,11 @@ keyed by its length and two hashes over all its words, and is kept only when see
 keyed by address, length and a sample, but the state block and the table are now collector-scanned heap blocks, so a
 kept object stays alive and its address cannot be reused. A `bytes` buffer that finds the table full is released after
 the call instead of leaking. Rejected: hashing all of a `bytes` weight on every call (hundreds of MB per token).
+
+## Amendment 2026-11-28 (kksimp/ail#1623 item 1)
+
+The subset takes `int` lists (64-bit buffers, copied as they are and kept by content like `float` lists), `bytes`
+read with `i64_le`, the `wrapping_add`, `wrapping_sub` and `wrapping_mul` methods on `int`, and an `int` result (a list
+of integers). The integer math is the CPU's bit for bit, so the same kernel serves the CPU and Metal; it is still
+opt-in under `--accel`. Whether an integer-result kernel may offload without `--accel` is the designer's later call.
+Not done: 32-bit integer math (item 2), which needs value-range bounds in the emitter.

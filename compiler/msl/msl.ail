@@ -218,7 +218,7 @@ fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
     if not bn.is_empty()
         if args.len() != 1
             return self.reject("the method `{name}` on bytes")
-        if not (name == "u8" or name == "u16_le" or name == "u32_le" or name == "i32_le")
+        if not (name == "u8" or name == "u16_le" or name == "u32_le" or name == "i32_le" or name == "i64_le")
             return self.reject("the method `{name}` on bytes")
         at := self.expr(args[0].value)
         if not is_int(at.ty)
@@ -246,6 +246,15 @@ fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
         "bit_xor" =>
             if one and is_int(x.ty)
                 return Ex(text: "({x.text} ^ {vals[0].text})", ty: x.ty)
+        "wrapping_add" =>
+            if one and x.ty == "int" and vals[0].ty == "int"
+                return Ex(text: "long(ulong({x.text}) + ulong({vals[0].text}))", ty: "int")
+        "wrapping_sub" =>
+            if one and x.ty == "int" and vals[0].ty == "int"
+                return Ex(text: "long(ulong({x.text}) - ulong({vals[0].text}))", ty: "int")
+        "wrapping_mul" =>
+            if one and x.ty == "int" and vals[0].ty == "int"
+                return Ex(text: "long(ulong({x.text}) * ulong({vals[0].text}))", ty: "int")
         "abs" =>
             if vals.is_empty() and is_num(x.ty)
                 return Ex(text: "abs({x.text})", ty: x.ty)
@@ -432,6 +441,7 @@ fn bytes_helpers() str
         "inline long ld_u16_le(device const uchar* p, long at) \{ if ((at & 1) == 0) \{ return long(*(device const ushort*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8); }",
         "inline long ld_u32_le(device const uchar* p, long at) \{ if ((at & 3) == 0) \{ return long(*(device const uint*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8) | (long(p[at + 2]) << 16) | (long(p[at + 3]) << 24); }",
         "inline long ld_i32_le(device const uchar* p, long at) \{ return long(int(uint(ld_u32_le(p, at)))); }",
+        "inline long ld_i64_le(device const uchar* p, long at) \{ return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }",
     ]
     lines.join("\n")
 
