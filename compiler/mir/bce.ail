@@ -11,6 +11,7 @@
 ## Rules: native.bce.1-3 (the removed checks and the unobservable capacity),
 ## native.bce.7-9 (computed starts and steps, and index arithmetic bounded by a
 ## constant; ADR 0622). native.bce.5-6 are cited where they are tested below.
+## native.bce.20: the tests of `bytes` reads (`AIL_OPT_OFF=bytesbce`).
 ## native.bce.16: loops that also leave from blocks other than the header,
 ## and `xs[a + i]` with `a` fixed (`AIL_OPT_OFF=mexit` keeps the first out).
 ##
@@ -55,7 +56,7 @@ MAX_PER := 8
 ## to this value.
 MAX_REACH := 16777216
 
-## `AIL_OPT_OFF=bce,mexit,reserve,keep,inline,fill,fold,forward,fwdjoin,fwdjoinmem,fwdslot,fwdcheck,pure,memo,reuse,unroll,datarange,slp` (comma list) turns the named
+## `AIL_OPT_OFF=bce,mexit,bytesbce,reserve,keep,inline,fill,fold,forward,fwdjoin,fwdjoinmem,fwdslot,fwdcheck,pure,memo,reuse,unroll,datarange,slp` (comma list) turns the named
 ## optimizations off in the compiler's output, to bisect a miscompile.
 pub fn opt_off(name str) bool
     off := env.get("AIL_OPT_OFF") else ""
@@ -1059,6 +1060,71 @@ fn version(
                 needs.push(Need(kind: "off", x: x, arg: off, off: 0, mul: 0))
                 relax.add("{b}:{k}")
                 relax.add("{defs[idx].block}:{defs[idx].at}")
+    # `b.u8(at)` and its kin on a `bytes` that doesn't change: the test
+    # `0 <= at <= len - w` that traps (type.bytes.15) is one more access the
+    # guard covers, and the copy jumps past it (native.bce.20).
+    mut byte_drop := Set[int]()
+    if c.q < 0 and not opt_off("bytesbce")
+        mut lows := Map[int, int]()
+        for b in lp.blocks
+            t := f.blocks[b].term
+            if b == lp.header
+                or t.kind != "branch"
+                or inl[t.targets[1]]
+                or not bytes_fail(f.blocks[t.targets[1]])
+                continue
+            cmp := inst_of(f, defs, t.cond) else continue
+            if cmp.op != "le" or defs[t.cond].block != b
+                continue
+            if const_of(f, defs, cmp.arg(0)) == 0
+                lows[t.targets[1]] = b
+                continue
+            last := inst_of(f, defs, cmp.arg(1)) else continue
+            if last.op != "sub" or not inl[defs[cmp.arg(1)].block]
+                continue
+            ln := inst_of(f, defs, last.arg(0)) else continue
+            w := const_of(f, defs, last.arg(1)) else continue
+            if ln.op != "len" or f.vals[ln.arg(0)] != Ty.Bytes or w < 1 or w > 8
+                continue
+            x := ln.arg(0)
+            at := cmp.arg(0)
+            if not fixed(defs, inl, hidx, x)
+                continue
+            if at == c.p
+                if w == 1
+                    needs.push(Need(kind: "index", x: x, arg: 0, off: 0, mul: 0))
+                else
+                    needs.push(Need(kind: "off", x: x, arg: w - 1, off: 0, mul: 0))
+            elif kc := cst(f, defs, at)
+                if kc < 0 or kc > MAX_REACH
+                    continue
+                needs.push(Need(kind: "const", x: x, arg: kc + w - 1, off: 0, mul: 0))
+            elif fixed(defs, inl, hidx, at)
+                needs.push(Need(kind: "invoff", x: x, arg: at, off: w - 1, mul: 0))
+            else
+                ad := inst_of(f, defs, at) else continue
+                if ad.op != "add" or not inl[defs[at].block]
+                    continue
+                mut a := -1
+                for s in 0..2
+                    o := ad.arg(s)
+                    if a < 0 and ad.arg(1 - s) == c.p and fixed(
+                        defs,
+                        inl,
+                        hidx,
+                        o,
+                    ) and cst(f, defs, o) == none
+                        a = o
+                if a < 0
+                    continue
+                needs.push(Need(kind: "ivoff", x: x, arg: a, off: w - 1, mul: 0))
+                relax.add(k_of(defs[at].block, defs[at].at))
+            byte_drop.add(b)
+        # A lower test goes with the upper test of the same read.
+        for fail in lows.keys()
+            for b in lp.blocks
+                if byte_drop.contains(b) and f.blocks[b].term.targets[1] == fail
+                    byte_drop.add(lows[fail])
     # `xs[y]` and `xs[y + k]` with `y` fixed here but bounded by the counted loops around
     # it: one test of the highest index per list, with the arithmetic bounds'
     # (native.bce.10).
@@ -1427,6 +1493,8 @@ fn version(
         for e in 0..t.targets.len()
             if not inl[t.targets[e]]
                 nt.args[e].extend(extra_copy[t.targets[e]])
+        if byte_drop.contains(b)
+            nt = jump_to(nt.targets[0], nt.args[0])
         blocks.push(Block(params: [vm[p] for p in blk.params], insts: insts, term: nt))
     Versioned(
         f: Func(
@@ -1604,6 +1672,15 @@ fn stride_of(f Func, defs List[Def], lp LoopInfo, m int) int
                 return 0
             s = by
     s
+
+## The block a failed `bytes` read goes to: it notes the length and traps
+## with kind 13 (type.bytes.15; `Lower.bytesint_addr`).
+fn bytes_fail(b Block) bool
+    n := b.insts.len()
+    b.term.kind == "unreachable"
+        and n >= 1
+        and b.insts[n - 1].op == "trap"
+        and b.insts[n - 1].imm == 13
 
 fn param_at(h Block, v int) int
     for j in 0..h.params.len()
