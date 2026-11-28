@@ -4,7 +4,7 @@
 - **Date:** 2026-11-28
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority (kksimp/ail#1598, issue #1629) and approved no new syntax or type for it
 - **Topic:** 04 — Types
-- **Spec rules:** [type.bytes.21](../spec/04-types.md)
+- **Spec rules:** [type.bytes.23](../spec/04-types.md)
 - **Relates to:** [ADR 1324](1324-bytes-integer-dot.md), [ADR 0005](0005-x86-64-baseline-v3.md), [ADR 0006](0006-arm64-baseline-v8-2.md)
 
 ## Context
@@ -16,7 +16,7 @@ The same issue measured a call of the byte dot at 13 ns for a block of 32.
 
 ## Decision
 
-- **`w.dot_u4i8(x)`** on `bytes`: `w` has `n` bytes, `x` has `2 * n` (another length traps, `type.bytes.21`). The result is the exact `int`
+- **`w.dot_u4i8(x)`** on `bytes`: `w` has `n` bytes, `x` has `2 * n` (another length traps, `type.bytes.23`). The result is the exact `int`
   sum over `k < n` of `lo(w[k]) * x.i8(k) + hi(w[k]) * x.i8(n + k)`, the nibbles unsigned. Slices of variables and fields are
   read in place, as for `dot_i8`.
 - **One layout rule serves both formats.** The low nibbles meet the first half of `x`, the high nibbles the second half.

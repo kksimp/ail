@@ -1543,7 +1543,7 @@ fn main()
     print(w[..0].dot_i8(x[..0]))         # 0
 ```
 
-**type.bytes.21** — *(experimental)* `w.dot_u4i8(x)` on two `bytes` is the dot product of 4-bit
+**type.bytes.23** — *(experimental)* `w.dot_u4i8(x)` on two `bytes` is the dot product of 4-bit
 weights packed two to a byte in `w` (`n` bytes) with the `2 * n` bytes of `x` read as `i8`: the sum over
 `k < n` of `lo(w[k]) * x.i8(k) + hi(w[k]) * x.i8(n + k)`, where `lo` and `hi` are the low and the high
 nibble as unsigned numbers (0 to 15). The sum is an exact `int`, as for `type.bytes.19`. `x` of another
@@ -1552,7 +1552,7 @@ layouts are one call: a GGUF Q4_0 or Q4_K block (weight `j` the low nibble of by
 high nibble) is `w[a..a + 16].dot_u4i8(x[c..c + 32])`, and an MLX row (weight `2k` the low nibble of byte
 `k`) takes its activations as the even ones followed by the odd ones, arranged once for all rows. *(ADR 1326)*
 
-```ail rules=type.bytes.21
+```ail rules=type.bytes.23
 fn main()
     w := b"\x21\x43"
     x := b"\x01\x02\x03\x04"
@@ -1820,7 +1820,7 @@ g[3][4] = "y"           # traps: g has no key 3
 
 **type.map.7** — When `m[k]` is the whole target of an arithmetic `op=`
 (`expr.op.2`) and `k` is missing, the operation starts from zero (`0`, `0.0`,
-or the sized type's zero) and inserts `k` at the end. Only the last step
+the sized type's zero, or a zero `BigInt`) and inserts `k` at the end. Only the last step
 defaults: `m[a][b] += 1` still needs `m[a]`. `V` is numeric, since `op=` needs
 an arithmetic type. *(ADR 0251)*
 
