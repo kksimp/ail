@@ -1,0 +1,32 @@
+# `exp` in vector lanes (ADR 1330, native.vec.7): SwiGLU, `g[i] / (1 + exp(-g[i])) * u[i]`, over a list, and a plain
+# `exp` loop. Prints the best of ten runs in ns per element. `ail build tools/perfbench/micro/vexp.ail -o vexp && ./vexp`;
+# `AIL_OPT_OFF=vexp ail build ...` is the scalar twin.
+use std.time
+
+fn swiglu(g List[float], u List[float]) List[float]
+    [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..g.len()]
+
+fn exps(mut c List[float], g List[float])
+    for i in 0..g.len()
+        c[i] = g[i].exp()
+
+fn main()
+    n := 250880
+    g := [(i % 97).to_float() * 0.1 - 4.0 for i in 0..n]
+    u := [(i % 89).to_float() * 0.05 for i in 0..n]
+    mut c := [0.0 for _ in 0..n]
+    mut keep := 0.0
+    mut best := 1000000000
+    mut best_exp := 1000000000
+    for _r in 0..10
+        t0 := time.mono_ns()
+        y := swiglu(g, u)
+        t1 := time.mono_ns()
+        exps(mut c, g)
+        t2 := time.mono_ns()
+        keep += y[7] + c[9]
+        if t1 - t0 < best
+            best = t1 - t0
+        if t2 - t1 < best_exp
+            best_exp = t2 - t1
+    print("swiglu {best.to_float() / n.to_float()} ns per element, exp {best_exp.to_float() / n.to_float()} ({keep})")

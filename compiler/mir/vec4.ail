@@ -8,7 +8,8 @@
 ##   two-lane loop uses (ADR 1142);
 ## - `vfadd vfsub vfmul vfdiv`: one operation per half, operands in the same order, so each lane has the bits of
 ##   the scalar operation;
-## - `viadd visub vand vor vxor` (native.vec.6) and `vfma` (native.vec.7): one operation per half too;
+## - `viadd visub vand vor vxor` (native.vec.6), `vfma` and `vfcmp vround vshl` (native.vec.7 and native.vec.8): one operation per half
+##   too, with the same `imm`;
 ## - `vsplat`: one `Vec2`, which serves as both halves;
 ## - `vsign`: of the two halves ORed;
 ## - `vend`: nothing.
@@ -81,14 +82,10 @@ pub fn split_vec4(f0 Func) Func
             else
                 g.vals[i.dst] = Ty.Vec2
                 out.push(i)
-                ha := upper.get(i.arg(0)) else i.arg(0)
-                hb := upper.get(i.arg(1)) else i.arg(1)
                 hd := vec4_val(mut g, Ty.Vec2)
-                if i.op == "vfma"
-                    hc := upper.get(i.arg(2)) else i.arg(2)
-                    out.push(inst(hd, i.op, [ha, hb, hc]))
-                else
-                    out.push(inst(hd, i.op, [ha, hb]))
+                mut high := inst(hd, i.op, [upper.get(a) else a for a in i.operands()])
+                high.imm = i.imm
+                out.push(high)
                 upper[i.dst] = hd
         g.blocks[b].insts = out
     g

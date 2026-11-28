@@ -38,6 +38,54 @@ fn vec_dot16(p int, q int, n int) float
     vec_sum16(p, q, n, s)
     (loadf(s) + loadf(s + 16)) + (loadf(s + 8) + loadf(s + 24))
 
+## `xs.dot_f16_le(b)` (type.bytes.22, ADR 1331): the count both operands of the call have; a trap when the list
+## has `n` elements and the bytes are not `2 * n`. `head` and `tail` are the trap's first line and excerpt.
+fn list_dot_f16_len(n int, m int, head str, tail str) int
+    if m != 2 * n
+        flush()
+        out_str(head)
+        out_str("`dot_f16_le` needs a list of n elements and 2 * n bytes of half-precision numbers, but they have ")
+        out_int(n)
+        out_str(" elements and ")
+        out_int(m)
+        out_str(" bytes\n")
+        trap_tail(tail)
+        trace_frames(tail)
+        flush_to(2)
+        sys_exit(1)
+    n
+
+## `list_dot` with the second operand `n` little-endian half-precision numbers in the bytes `b` from byte `bo`
+## (in range, checked by the caller), each widened exactly to a double: the same order and the same rounding,
+## so the same bits as `dot` of the widened list.
+fn list_dot_f16(xs List[int], xo int, b str, bo int, n int) float
+    p := load64(list_addr(xs) + 16) + 8 * xo
+    q := str_addr(b) + 16 + bo
+    body := n / 16 * 16
+    mut acc := 0.0
+    if body > 0
+        acc = vec_dot16h(p, q, body)
+    for i in body..n
+        h := load8(q + 2 * i) + load8(q + 2 * i + 1) * 256
+        acc = acc + loadf(p + 8 * i) * bytes_conv_f16_bits(h)
+    acc
+
+## `vec_dot16` with the `n` numbers at `q` half-precision (2 bytes each) instead of doubles (an assembled kernel
+## on x86-64 (`vcvtph2ps`) and ARM64 (`fcvtl`); this body is its definition).
+fn vec_dot16h(p int, q int, n int) float
+    s := alloc(128, KIND_ATOMIC)
+    for l in 0..16
+        storef(s + 8 * l, 0.0)
+    for i in 0..n
+        h := load8(q + 2 * i) + load8(q + 2 * i + 1) * 256
+        l := i % 16
+        storef(s + 8 * l, loadf(s + 8 * l) + loadf(p + 8 * i) * bytes_conv_f16_bits(h))
+    for l in 0..8
+        storef(s + 8 * l, loadf(s + 8 * l) + loadf(s + 8 * (l + 8)))
+    for l in 0..4
+        storef(s + 8 * l, loadf(s + 8 * l) + loadf(s + 8 * (l + 4)))
+    (loadf(s) + loadf(s + 16)) + (loadf(s + 8) + loadf(s + 24))
+
 ## `v.dot_rows(m, stride, n)` (type.coll.38): the `n` dots of the `xn` elements at `xs[xo..]` with the rows
 ## `ys[yo + j * stride ..][..xn]`, in a new list, each the value `list_dot` gives for that row (`single` 1: an
 ## `f32` list, each one rounded to `f32`). The rows must lie inside the `yn` elements from `yo`: `n` and `stride`

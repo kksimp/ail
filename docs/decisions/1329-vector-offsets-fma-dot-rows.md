@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); no syntax changes (issue #1628, from the
   ail-llm side)
 - **Topic:** 23 — Native, 04 — Types
-- **Spec rules:** [native.vec.7](../spec/23-native.md), [type.coll.38](../spec/04-types.md)
+- **Spec rules:** [native.vec.8](../spec/23-native.md), [type.coll.38](../spec/04-types.md)
 - **Relates to:** [ADR 1142](1142-element-wise-vector-loops-and-list-alias-classes.md),
   [ADR 1144](1144-four-element-vector-passes.md), [ADR 1145](1145-int-lanes-with-an-overflow-mask.md),
   [ADR 1316](1316-list-dot-and-mul-add.md)
@@ -22,7 +22,7 @@ ns per element), the scores as one `dot` call per position, and a `mul_add` loop
 
 ## Decision
 
-- **Offsets (native.vec.7).** `vecmap.ail` takes an index `counter + c` (an unchecked `add` of a counter and a
+- **Offsets (native.vec.8).** `vecmap.ail` takes an index `counter + c` (an unchecked `add` of a counter and a
   value defined before the loop or a constant of the body) and an element offset the address folding left in
   `ldx`/`stx` (`xs[i + 1]`). The vector loops carry the counter in bytes; the offset is `8 * c`, made once before
   the loops, and one `add` per pass makes the access's byte index (a constant offset stays in the access's

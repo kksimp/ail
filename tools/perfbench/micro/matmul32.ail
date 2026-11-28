@@ -1,0 +1,38 @@
+# `Tensor[f32].matmul` (std.tensor.7, ADR 1328): giga multiply-adds a second for a few shapes, best of five, and a
+# checksum of the result's bits to compare builds. `ail build tools/perfbench/micro/matmul32.ail -o mm && ./mm`
+# (`taskset -c 0 ./mm` for one core).
+use std.time
+use std.tensor
+
+fn make(rows int, cols int, seed int) tensor.Tensor[f32]
+    xs := [(((i * 7919 + seed) % 2003).to_float() - 1000.0) * 0.00137 for i in 0..rows * cols]
+    tensor.from(xs, [rows, cols]).to_f32()
+
+fn main()
+    shapes := [
+        [1536, 1536, 128],
+        [1536, 1536, 127],
+        [1536, 1536, 8],
+        [255, 1000, 33],
+        [7, 300, 100],
+        [256, 1536, 1],
+        [1024, 1024, 1024],
+    ]
+    for s in shapes
+        a := make(s[0], s[1], 1)
+        b := make(s[1], s[2], 2)
+        mut best := 1000000000000
+        mut c := a.matmul(b)
+        for _r in 0..5
+            t0 := time.mono_ns()
+            c = a.matmul(b)
+            t1 := time.mono_ns()
+            if t1 - t0 < best
+                best = t1 - t0
+        macs := (s[0] * s[1] * s[2]).to_float()
+        gmac := macs / best.to_float()
+        xs := c.to_float().to_list()
+        mut sum := 0.0
+        for i in 0..xs.len()
+            sum += xs[i] * (1.0 + (i % 13).to_float())
+        print("{s[0]}x{s[1]} * {s[1]}x{s[2]}: {gmac:.2} GMAC/s, check {sum:.17e}")

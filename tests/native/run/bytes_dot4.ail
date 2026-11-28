@@ -1,0 +1,69 @@
+# type.bytes.23 (ADR 1326): `w.dot_u4i8(x)` is the exact sum of `lo(w[k]) * x.i8(k) + hi(w[k]) * x.i8(n + k)`
+# over the `n` packed bytes of `w` against the `2 * n` bytes of `x`, on every target and path, against the loop
+# written out; slices of variables and fields are read in place.
+
+## The pseudo-random bytes of the test.
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn same(n int, v u8) bytes
+    bytes.from_list([v for _i in 0..n])
+
+fn loop4(w bytes, x bytes) int
+    n := w.len()
+    mut s := 0
+    for k in 0..n
+        s += (w.u8(k) & 15) * x.i8(k) + (w.u8(k) >> 4) * x.i8(n + k)
+    s
+
+struct Model
+    w bytes
+    x bytes
+    row int
+
+fn block(m Model, k int) int
+    m.w[m.row + 16 * k..m.row + 16 * k + 16].dot_u4i8(m.x[32 * k..32 * k + 32])
+
+fn main()
+    mut bad := 0
+    for n in [0, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 64, 100, 1000, 4099, 1048575, 1048576, 1048577, 2100000]
+        w := noise(n, 7)
+        x := noise(2 * n, 9)
+        if w.dot_u4i8(x) != loop4(w, x)
+            print("mismatch at {n}")
+            bad += 1
+    # The extremes: every nibble 15 against -128 and against 127 stays exact over a long run.
+    n := 2100000
+    hi := same(n, 255)
+    for v in [128, 127]
+        x := same(2 * n, v.to_u8())
+        if hi.dot_u4i8(x) != loop4(hi, x)
+            print("extreme mismatch {v}")
+            bad += 1
+    # Slices of a variable and of fields, in place, one block of 32 weights (16 bytes) at a time.
+    m := Model(w: noise(160, 3), x: noise(640, 5), row: 32)
+    mut total := 0
+    mut expect := 0
+    for k in 0..8
+        total += block(m, k)
+        expect += loop4(m.w[m.row + 16 * k..m.row + 16 * k + 16], m.x[32 * k..32 * k + 32])
+    if total != expect
+        print("slice mismatch")
+        bad += 1
+    w := noise(64, 11)
+    x := noise(256, 13)
+    if w[8..40].dot_u4i8(x[16..80]) != loop4(w[8..40], x[16..80])
+        print("window mismatch")
+        bad += 1
+    # A Q4_0 block: weight j is the low nibble of byte j and weight j + 16 the high one (the first and second
+    # half of the 32 activations); the MLX order de-interleaves the activations once.
+    b := b"\x21\x43\x65\x87\xa9\xcb\xed\x0f\x10\x32\x54\x76\x98\xba\xdc\xfe"
+    a := noise(32, 17)
+    print(b.dot_u4i8(a) == loop4(b, a))
+    print(b.dot_u4i8(a))
+    print(bad)
