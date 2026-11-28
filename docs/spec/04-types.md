@@ -1514,6 +1514,23 @@ fn main()
     print(w[..0].dot_i8(x[..0]))         # 0
 ```
 
+**type.bytes.21** — *(experimental)* `w.dot_u4i8(x)` on two `bytes` is the dot product of 4-bit
+weights packed two to a byte in `w` (`n` bytes) with the `2 * n` bytes of `x` read as `i8`: the sum over
+`k < n` of `lo(w[k]) * x.i8(k) + hi(w[k]) * x.i8(n + k)`, where `lo` and `hi` are the low and the high
+nibble as unsigned numbers (0 to 15). The sum is an exact `int`, as for `type.bytes.19`. `x` of another
+length than `2 * w.len()` traps. Slices of variables and of fields are read in place. Both usual
+layouts are one call: a GGUF Q4_0 or Q4_K block (weight `j` the low nibble of byte `j`, weight `j + 16` the
+high nibble) is `w[a..a + 16].dot_u4i8(x[c..c + 32])`, and an MLX row (weight `2k` the low nibble of byte
+`k`) takes its activations as the even ones followed by the odd ones, arranged once for all rows. *(ADR 1326)*
+
+```ail rules=type.bytes.21
+fn main()
+    w := b"\x21\x43"
+    x := b"\x01\x02\x03\x04"
+    print(w.dot_u4i8(x))                 # 1*1 + 3*2 + 2*3 + 4*4 = 29
+    print(w[1..].dot_u4i8(x[2..]))       # 3*3 + 4*4 = 25
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
