@@ -58,7 +58,46 @@ fn check_random(seed int)
         ok("shr16", [r[2 * k] + 256 * r[2 * k + 1] for k in 0..16] == [x >> n for x in w])
         l := uu.shl16(n).to_list()
         ok("shl16", [l[2 * k] + 256 * l[2 * k + 1] for k in 0..16] == [(x << n) & 65535 for x in w])
-    ok("shr32", lane.U8x32.from_list([0 for _ in 0..32]).shr32(5).to_list() == [0 for _ in 0..32])
+    # 32- and 64-bit lanes of the bytes: lane k is the little-endian number of its 4 or 8 bytes.
+    for n in 0..32
+        w4 := [
+            u[4 * k] + 256 * u[4 * k + 1] + 65536 * u[4 * k + 2] + 16777216 * u[4 * k + 3]
+            for k in 0..8
+        ]
+        r4 := uu.shr32(n).to_list()
+        l4 := uu.shl32(n).to_list()
+        ok(
+            "shr32",
+            [
+                r4[4 * k] + 256 * r4[4 * k + 1] + 65536 * r4[4 * k + 2] + 16777216 * r4[4 * k + 3]
+                for k in 0..8
+            ] == [x >> n for x in w4],
+        )
+        ok(
+            "shl32",
+            [
+                l4[4 * k] + 256 * l4[4 * k + 1] + 65536 * l4[4 * k + 2] + 16777216 * l4[4 * k + 3]
+                for k in 0..8
+            ] == [(x << n) & 4294967295 for x in w4],
+        )
+    # 64-bit lanes: the top byte of each lane is checked after a shift by 56, and the low byte after a shift by 56 left.
+    r8 := uu.shr64(56).to_list()
+    l8 := uu.shl64(56).to_list()
+    ok(
+        "shr64",
+        [r8[8 * k] for k in 0..4] == [u[8 * k + 7] for k in 0..4] and [
+            r8[8 * k + 7]
+            for k in 0..4
+        ] == [0 for _ in 0..4],
+    )
+    ok(
+        "shl64",
+        [
+            l8[8 * k + 7]
+            for k in 0..4
+        ] == [u[8 * k] for k in 0..4] and [l8[8 * k] for k in 0..4] == [0 for _ in 0..4],
+    )
+    ok("shl64 by 8", uu.shl64(8).to_list()[1] == u[0])
     idx := draw(seed + 6, 32, 0, 255)
     got := uu.tbl(lane.U8x32.from_list(idx)).to_list()
     ok("tbl", got == [if idx[i] >= 128 then 0 else u[(i / 16) * 16 + (idx[i] & 15)] for i in 0..32])
