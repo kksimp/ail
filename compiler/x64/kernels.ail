@@ -30,6 +30,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
         or name == "rt.vec_dot_u4i8"
+        or name == "rt.vec_blk_u4i8_4"
         or name == "rt.vec_blk_u4i8_8"
         or name == "rt.vec_blk_u4i8_16"
         or name == "rt.vec_exp"
@@ -67,6 +68,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
         "rt.vec_dot_u4i8" => kernel_dot_u4i8(mut a)
+        "rt.vec_blk_u4i8_4" => kernel_blk_u4i8(mut a, 4)
         "rt.vec_blk_u4i8_8" => kernel_blk_u4i8(mut a, 8)
         "rt.vec_blk_u4i8_16" => kernel_blk_u4i8(mut a, 16)
         "rt.vec_exp" => kernel_exp(mut a)
@@ -1017,7 +1019,9 @@ fn kernel_dot_u4i8(mut a Asm)
 ## in ymm2 (ymm3), where lane `l` is then token `l`'s sum. The sums leave as quadwords at `o`. rdi = p, rsi = x,
 ## rdx = o, rcx = g. ymm6 to ymm9 are scratch (saved: xmm6 and xmm7 for Windows, xmm8 and xmm9 for AIL).
 fn kernel_blk_u4i8(mut a Asm, tw int)
-    lg := if tw == 8 then 3 else 4
+    lg := if tw == 4 then 2 else if tw == 8 then 3 else 4
+    l := if tw == 4 then 0 else 1
+    nreg := if tw == 16 then 2 else 1
     a.alu_ri("sub", RSP, 64)
     for r in 0..4
         a.vmovups_mr128(at(RSP, 16 * r), 6 + r)
@@ -1038,18 +1042,18 @@ fn kernel_blk_u4i8(mut a Asm, tw int)
     nofold := a.label()
     done := a.label()
     a.bind(top)
-    a.vint_rm(1, 2, 88, 6, 0, at(RDI, 0))
-    a.vpsrlw_ri(1, 7, 6, 4)
-    a.vint_rr(1, 1, 219, 7, 7, 0)
-    a.vint_rr(1, 1, 219, 6, 6, 0)
+    a.vint_rm(l, 2, 88, 6, 0, at(RDI, 0))
+    a.vpsrlw_ri(l, 7, 6, 4)
+    a.vint_rr(l, 1, 219, 7, 7, 0)
+    a.vint_rr(l, 1, 219, 6, 6, 0)
     for h in 0..2
         base := if h == 0 then RSI else R8
         reg := 6 + h
-        a.vint_rm(1, 2, 4, 8, reg, at(base, 0))
-        a.vint_rr(1, 1, 253, 4, 4, 8)
+        a.vint_rm(l, 2, 4, 8, reg, at(base, 0))
+        a.vint_rr(l, 1, 253, 4, 4, 8)
         if tw == 16
-            a.vint_rm(1, 2, 4, 9, reg, at(base, 32))
-            a.vint_rr(1, 1, 253, 5, 5, 9)
+            a.vint_rm(l, 2, 4, 9, reg, at(base, 32))
+            a.vint_rr(l, 1, 253, 5, 5, 9)
     a.alu_ri("add", RDI, 4)
     a.alu_ri("add", RSI, tw * 4)
     a.alu_ri("add", R8, tw * 4)
@@ -1066,12 +1070,13 @@ fn kernel_blk_u4i8(mut a Asm, tw int)
     a.jcc(CC_E, done)
     blk_fold(mut a, tw)
     a.bind(done)
-    for r in 0..tw / 8
+    for r in 0..nreg
         a.vpmovsxdq(8, 2 + r)
-        a.vextracti128_hi(9, 2 + r)
-        a.vpmovsxdq(9, 9)
         a.vmovupd_mr(at(RDX, 64 * r), 8)
-        a.vmovupd_mr(at(RDX, 64 * r + 32), 9)
+        if tw >= 8
+            a.vextracti128_hi(9, 2 + r)
+            a.vpmovsxdq(9, 9)
+            a.vmovupd_mr(at(RDX, 64 * r + 32), 9)
     for r in 0..4
         a.vmovups_rm128(6 + r, at(RSP, 16 * r))
     a.alu_ri("add", RSP, 64)
@@ -1080,7 +1085,7 @@ fn kernel_blk_u4i8(mut a Asm, tw int)
 
 ## The words of ymm4 (ymm5) added in pairs into the doublewords of ymm2 (ymm3), the words cleared.
 fn blk_fold(mut a Asm, tw int)
-    for r in 0..tw / 8
+    for r in 0..(if tw == 16 then 2 else 1)
         a.vpmaddwd_rrr(8, 4 + r, 1)
         a.vpaddd_rrr(2 + r, 2 + r, 8)
         a.vpd_rrr(87, 4 + r, 4 + r, 4 + r)
