@@ -1,0 +1,139 @@
+# A `Vec4` as a first-class value (ADR 1332, native.vec.8): loop parameters and jump arguments, spills, a vector
+# live across a call and across a `push`, and vector arguments and results of calls. `vec4probe_*` functions have
+# their bodies replaced by hand-built MIR (compiler/mir/vec4probe.ail); every result is checked against the scalar
+# twin below, lane by lane, so a wrong lane fails here and not in a golden.
+fn vec4_ident(x int) int
+    x
+
+fn vec4probe_a(xs List[float], mut ys List[float], n int)
+    ys[0] = xs[n]
+    if n < -1000
+        vec4probe_a(xs, mut ys, n + 1)
+
+fn vec4probe_b(xs List[float], mut ys List[float], n int)
+    ys[0] = xs[n]
+    if n < -1000
+        vec4probe_b(xs, mut ys, n + 1)
+
+fn vec4probe_c(xs List[float], mut ys List[float], n int)
+    ys[0] = xs[n]
+    if n < -1000
+        vec4probe_c(xs, mut ys, n + 1)
+
+fn vec4probe_d(xs List[float], mut ys List[float], mut zs List[float], n int)
+    ys[0] = xs[n]
+    zs.push(1.5)
+    if n < -1000
+        vec4probe_d(xs, mut ys, mut zs, n + 1)
+
+fn vec4probe_e(xs List[float], mut ys List[float], n int)
+    ys[0] = xs[n]
+    if n < -1000
+        vec4probe_e(xs, mut ys, n + 1)
+
+fn vec4probe_eh(xs List[float]) int
+    xs.len()
+
+fn vec4probe_er(xs List[float]) int
+    xs.len()
+
+fn vec4probe_f(xs List[int], mut ys List[int], n int)
+    ys[0] = xs[n]
+    if n < -1000
+        vec4probe_f(xs, mut ys, n + 1)
+
+fn show(name str, got List[float], want List[float])
+    assert_eq(got.len(), want.len())
+    for k in 0..got.len()
+        assert_eq(got[k], want[k])
+    print("{name}: {got}")
+
+fn data(n int) List[float]
+    [((k * 7) % 11).to_float() * 0.25 + 0.5 for k in 0..n]
+
+fn zeros(n int) List[float]
+    [0.0 for _ in 0..n]
+
+fn main()
+    xs := data(20)
+    # a: acc += x[i..i+3] on four lanes.
+    mut ys := zeros(4)
+    vec4probe_a(xs, mut ys, 20)
+    mut want := zeros(4)
+    for i in 0..5
+        for l in 0..4
+            want[l] = want[l] + xs[4 * i + l]
+    show("a", ys, want)
+    # b: p and q swapped each trip, r from two paths.
+    ys = zeros(12)
+    vec4probe_b(xs, mut ys, 20)
+    mut p := [1.0, 1.0, 1.0, 1.0]
+    mut q := [2.0, 2.0, 2.0, 2.0]
+    mut r := [0.5, 0.5, 0.5, 0.5]
+    for i in 0..5
+        mut m := [3.0, 3.0, 3.0, 3.0]
+        if i % 2 == 1
+            for l in 0..4
+                m[l] = r[l] + xs[4 * i + l]
+        r = m
+        t := p
+        p = q
+        q = t
+    mut want_b := List[float]()
+    want_b.extend(p)
+    want_b.extend(q)
+    want_b.extend(r)
+    show("b", ys, want_b)
+    # c: twenty rotating vectors.
+    ys = zeros(80)
+    vec4probe_c(xs, mut ys, 12)
+    mut a := List[List[float]]()
+    for k in 0..20
+        a.push([k.to_float(), k.to_float(), k.to_float(), k.to_float()])
+    for i in 0..3
+        mut next := List[List[float]]()
+        for k in 0..20
+            mut row := List[float]()
+            for l in 0..4
+                row.push(a[(k + 1) % 20][l] + xs[4 * i + l])
+            next.push(row)
+        a = next
+    mut want_c := List[float]()
+    for k in 0..20
+        want_c.extend(a[k])
+    show("c", ys, want_c)
+    # d: across a call and a push that grows the list.
+    ys = zeros(4)
+    mut zs := List[float]()
+    vec4probe_d(xs, mut ys, mut zs, 20)
+    mut want_d := zeros(4)
+    for i in 0..5
+        for l in 0..4
+            want_d[l] = want_d[l] + xs[4 * i + l]
+    show("d", ys, want_d)
+    assert_eq(zs.len(), 5)
+    assert_eq(vec4_ident(4), 4)
+    # e: vector arguments and results of calls that stay calls.
+    ys = zeros(8)
+    vec4probe_e(xs, mut ys, 12)
+    mut acc := [1.0, 1.0, 1.0, 1.0]
+    for i in 0..3
+        for l in 0..4
+            acc[l] = acc[l] * xs[4 * i + l] + acc[l]
+    mut want_e := List[float]()
+    want_e.extend(acc)
+    for l in 0..4
+        want_e.push(acc[l] * 8.0)
+    show("e", ys, want_e)
+    # f: the same loop on int lanes.
+    mut ints := [((k * 5) % 13) for k in 0..20]
+    mut yi := [0, 0, 0, 0]
+    vec4probe_f(ints, mut yi, 20)
+    mut wi := [0, 0, 0, 0]
+    for i in 0..5
+        for l in 0..4
+            wi[l] = (wi[l] ^ ints[4 * i + l]) + ints[4 * i + l]
+    assert_eq(yi, wi)
+    print("f: {yi}")
+    if xs.len() < 0
+        print("{vec4probe_eh(xs)} {vec4probe_er(xs)}")

@@ -39,6 +39,9 @@ struct Move
     imm int
     sym str
     float bool
+    ## 0: a general or float register (`float` says which); 1: a `Vec2` (16 bytes); 2: a `Vec4` (32 bytes).
+    ## A vector is in an xmm/ymm register or its stack slots, never a constant (native.vec.5).
+    vec int
 
 ## A trap stub: where checks jump, and what it passes to `rt.trap`.
 struct Stub
@@ -242,7 +245,9 @@ fn Gen.prologue(mut self, slots int)
     # Saved vector registers sit just below the pushed ones, spill slots
     # below them.
     ints := 8 * self.saved_ints.len()
-    # A saved vector register is kept whole (16 bytes): a `Vec2` or `Vec4` may live in it (native.vec.5).
+    # A saved vector register is kept whole (16 bytes): a `Vec2` or `Vec4` may live in it (native.vec.5). The
+    # upper 128 bits of a `Vec4` are not saved: no vector lives across a call (the allocator puts one that would
+    # in stack slots), so a caller never holds a `Vec4` in these registers over this function.
     self.slot_base = ints + 16 * self.saved_floats.len()
     mut size := 8 * slots + 16 * self.saved_floats.len()
     while (size + ints) % 16 != 0
@@ -384,14 +389,17 @@ fn Gen.move_of(mut self, dst int, v int) Move
     i := self.remat[v]
     fl := self.f.vals[v].is_float()
     if i.op == "const"
-        return Move(dst: dst, src: -1, imm: i.imm, sym: "", float: fl)
+        return Move(dst: dst, src: -1, imm: i.imm, sym: "", float: fl, vec: 0)
     if i.op == "str"
-        return Move(dst: dst, src: -1, imm: 0, sym: "d:s{i.imm}", float: fl)
+        return Move(dst: dst, src: -1, imm: 0, sym: "d:s{i.imm}", float: fl, vec: 0)
     if i.op == "fnaddr"
-        return Move(dst: dst, src: -1, imm: 0, sym: i.name, float: fl)
+        return Move(dst: dst, src: -1, imm: 0, sym: i.name, float: fl, vec: 0)
     if i.op == "fconst"
-        return Move(dst: dst, src: -1, imm: 0, sym: self.f64_const(i.fimm), float: fl)
-    Move(dst: dst, src: self.loc[v], imm: 0, sym: "", float: fl)
+        return Move(dst: dst, src: -1, imm: 0, sym: self.f64_const(i.fimm), float: fl, vec: 0)
+    t := self.f.vals[v]
+    # A vector counts as a float for the register file; `vec` gives its width.
+    wide := if t.is_vec4() then 2 elif t.is_vec() then 1 else 0
+    Move(dst: dst, src: self.loc[v], imm: 0, sym: "", float: fl or wide > 0, vec: wide)
 
 ## Perform moves as if all at once: a move waits while its destination is
 ## another's source; a cycle is broken through a scratch register.
@@ -437,12 +445,22 @@ fn Gen.parallel(mut self, moves List[Move])
         # there: rax for a general register (a cycle through a slot only
         # comes from block parameters, whose moves never write rax).
         tmp := if pending[0].float then X1 + codegen.FLOAT_BASE else RAX
-        self.emit_move(Move(dst: tmp, src: d, imm: 0, sym: "", float: pending[0].float))
+        self.emit_move(Move(
+            dst: tmp,
+            src: d,
+            imm: 0,
+            sym: "",
+            float: pending[0].float,
+            vec: pending[0].vec,
+        ))
         for j in 0..pending.len()
             if pending[j].src == d
                 pending[j].src = tmp
 
 fn Gen.emit_move(mut self, mv Move)
+    if mv.vec > 0
+        self.emit_vec_move(mv)
+        return
     if mv.float
         x := if is_reg(mv.dst) then mv.dst - codegen.FLOAT_BASE else X0
         if mv.src < 0
@@ -485,10 +503,18 @@ fn Gen.entry_moves(mut self)
                 imm: 0,
                 sym: "",
                 float: true,
+                vec: 0,
             ))
             nf += 1
         elif ni < INT_ARGS.len()
-            moves.push(Move(dst: self.loc[p], src: INT_ARGS[ni], imm: 0, sym: "", float: false))
+            moves.push(Move(
+                dst: self.loc[p],
+                src: INT_ARGS[ni],
+                imm: 0,
+                sym: "",
+                float: false,
+                vec: 0,
+            ))
             ni += 1
     self.parallel(moves)
     # Integer parameters after the sixth are on the stack, above the return
@@ -510,9 +536,23 @@ fn Gen.hole_moves(mut self, b int, store bool)
     for h in self.holes
         if h.block == b and h.store == store
             if store
-                self.emit_move(Move(dst: h.slot, src: h.reg, imm: 0, sym: "", float: h.float))
+                self.emit_move(Move(
+                    dst: h.slot,
+                    src: h.reg,
+                    imm: 0,
+                    sym: "",
+                    float: h.float,
+                    vec: 0,
+                ))
             else
-                self.emit_move(Move(dst: h.reg, src: h.slot, imm: 0, sym: "", float: h.float))
+                self.emit_move(Move(
+                    dst: h.reg,
+                    src: h.slot,
+                    imm: 0,
+                    sym: "",
+                    float: h.float,
+                    vec: 0,
+                ))
 
 fn Gen.gen_block(mut self, b int)
     blk := self.f.blocks[b]
@@ -1424,6 +1464,13 @@ fn Gen.push(mut self, i mir.Inst)
     self.colds.push(ColdPush(slow: slow, done: done, inst: i))
 
 ## The grow calls of the function's pushes, each returning to its push.
+## Whether the function has a `Vec2` or `Vec4` value.
+fn Gen.has_vecs(self) bool
+    for t in self.f.vals
+        if t.is_vec()
+            return true
+    false
+
 fn Gen.gen_colds(mut self)
     for c in self.colds
         self.a.bind(c.slow)
@@ -1437,16 +1484,25 @@ fn Gen.gen_colds(mut self)
                 ints.push(r)
         for r in ints
             self.a.push(r)
-        mut size := 8 * floats.len()
+        # A function with vector values saves each register whole, 32 bytes (a `Vec4` may sit in a
+        # caller-saved register across this call, native.vec.5); otherwise the low 8 bytes, as ever.
+        step := if self.has_vecs() then 32 else 8
+        mut size := step * floats.len()
         if (size + 8 * ints.len()) % 16 != 0
             size += 8
         if size > 0
             self.a.alu_ri("sub", RSP, size)
         for k in 0..floats.len()
-            self.a.vmovsd_mr(at(RSP, 8 * k), floats[k])
+            if step == 32
+                self.a.vmovupd_mr(at(RSP, step * k), floats[k])
+            else
+                self.a.vmovsd_mr(at(RSP, step * k), floats[k])
         self.call_out(c.inst)
         for k in 0..floats.len()
-            self.a.vmovsd_rm(floats[k], at(RSP, 8 * k))
+            if step == 32
+                self.a.vmovupd_rm(floats[k], at(RSP, step * k))
+            else
+                self.a.vmovsd_rm(floats[k], at(RSP, step * k))
         if size > 0
             self.a.alu_ri("add", RSP, size)
         mut k := ints.len() - 1
@@ -1953,7 +2009,7 @@ fn Gen.gen_stubs(mut self)
     for s in self.stubs
         self.a.bind(s.label)
         mut moves := List[Move]()
-        moves.push(Move(dst: RDI, src: -1, imm: s.kind, sym: "", float: false))
+        moves.push(Move(dst: RDI, src: -1, imm: s.kind, sym: "", float: false, vec: 0))
         if s.kind == 4
             # The float's bits.
             self.a.vmovq_rx(RSI, self.xmm(s.a, X0))
@@ -1961,9 +2017,9 @@ fn Gen.gen_stubs(mut self)
             moves.push(self.move_of(RSI, s.a))
         if s.kind != 11
             moves.push(self.move_of(RDX, s.b))
-        moves.push(Move(dst: RCX, src: -1, imm: 0, sym: "d:h{s.site}", float: false))
-        moves.push(Move(dst: R8, src: -1, imm: 0, sym: "d:o{s.op}", float: false))
-        moves.push(Move(dst: R9, src: -1, imm: 0, sym: "d:t{s.site}", float: false))
+        moves.push(Move(dst: RCX, src: -1, imm: 0, sym: "d:h{s.site}", float: false, vec: 0))
+        moves.push(Move(dst: R8, src: -1, imm: 0, sym: "d:o{s.op}", float: false, vec: 0))
+        moves.push(Move(dst: R9, src: -1, imm: 0, sym: "d:t{s.site}", float: false, vec: 0))
         if s.kind == 4
             moves.remove_at(1)
         self.parallel(moves)
