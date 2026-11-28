@@ -28,6 +28,9 @@ P_HEAD := 8
 P_TAIL := 16
 P_SEQ := 24
 P_LIVE := 32
+## macOS: 128 bytes per worker slot for `pthread_attr_t` and the new thread id
+## (start_pthread); the same bytes are `P_WTMP` on Windows, 64 slots to 28928.
+P_ATTR := 20736
 P_BLOCKED := 40
 P_IDLE := 48
 P_TARGET := 56
@@ -242,8 +245,14 @@ fn start_thread(p int, idx int)
 ## stack region; the guard is the stack's lowest page (16 KiB here).
 ## `low` is the first byte above the guard; macOS pages are 16 KiB, and
 ## `pthread_attr_setstack` refuses an address or size that isn't aligned.
+##
+## Nothing here may allocate: the slot `idx` is already counted in `P_LIVE`,
+## so a collection started from an allocation would wait for a thread that
+## does not exist yet, while this thread waits for the collection. The
+## attributes and the thread id live in the slot's own words of the pool
+## block (`P_ATTR`, which Windows uses as `P_WTMP`).
 fn start_pthread(low int, idx int)
-    attr := alloc(80, KIND_BYTES)
+    attr := load64(global(TASKS)) + P_ATTR + 128 * idx
     import_call("_pthread_attr_init", attr, 0, 0, 0)
     size := (load64(global(STACKS)) + (idx + 1) * STACK_SZ) - low
     if import_call("_pthread_attr_setstack", attr, low, size, 0) != 0
