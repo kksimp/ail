@@ -1,0 +1,183 @@
+## The `std.lane` byte-lane ops (ADR 1332, the `l*` rows of the op table in mir.ail) on a target with 128-bit vector
+## registers only (ARM64): `split_vec4` (vec4.ail) calls `split_lane` for each of them. A `Vec4` is its low half
+## (the same value number, now a `Vec2`, bytes 0 to 15) and a new `Vec2` for the high half (bytes 16 to 31), as for
+## the float ops. Each op becomes simple 128-bit ops, so the allocator owns every temporary; the ops that
+## exist only here (`gen_lane.ail` makes their code):
+##
+## - `lpack2 a, b`: a `Vec2` of two `int`s;
+## - `lext a`: `imm` 0 or 1, the `int` in that 64-bit lane;
+## - `lload base, index`, `lstore base, index, v`: 16 bytes at `base + index + imm` (`imm` 0 or 16);
+## - `lmovi`: every byte `imm`;
+## - `ltbl t, i`: `tbl` on one 16-byte table (an index of 16 or more reads 0);
+## - `lwid2 a`: eight bytes of `a` as eight 16-bit lanes, the low eight (`imm` bit 0 clear) or the high eight,
+##   signed when `imm` bit 1 is set;
+## - `lmul8h a, b`: wrapping 16-bit product per lane; `luzp a, b`: the even (`imm` 0) or odd (1) 16-bit lanes
+##   of `a` then `b`;
+## - `lsmull a, b`: the four low (`imm` 0) or high (1) signed 16-bit lanes multiplied to 32-bit lanes;
+## - `laddp4 a, b`: adjacent 32-bit lanes of `a`, then of `b`, summed; `lsaddlp a`: adjacent signed 16-bit lanes
+##   summed to 32-bit lanes; `lsum4 a`: the `int` sum of the four signed 32-bit lanes.
+## `lshl lshr lashr ladd lsatadd` and `vand vor vxor` keep their meaning on each half.
+
+## Whether `op` is one of the `std.lane` ops of the MIR table.
+pub fn is_lane_op(op str) bool
+    match op
+        "lpack" | "lext" | "lload" | "lbcast16" | "lstore" | "lshl" | "lshr" | "lashr" | "ladd" => true
+        "lsatadd" | "ltbl" | "lwiden" | "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum8" => true
+        _ => false
+
+## Whether the lane op `i` makes, reads or stores a `Vec4`.
+pub fn lane_wide(was List[bool], i Inst) bool
+    if i.dst >= 0 and i.dst < was.len() and was[i.dst]
+        return true
+    for a in i.operands()
+        if a < was.len() and was[a]
+            return true
+    false
+
+fn lane_new(mut g Func, t Ty) int
+    g.vals.push(t)
+    g.names.push("")
+    g.vals.len() - 1
+
+fn lane_op(mut g Func, mut out List[Inst], op str, args List[int], imm int) int
+    d := lane_new(mut g, Ty.Vec2)
+    mut n := inst(d, op, args)
+    n.imm = imm
+    out.push(n)
+    d
+
+## One lane op of a `Vec4` as ops on the halves; `upper` maps a `Vec4` value to its high half.
+pub fn split_lane(mut g Func, i Inst, mut upper Map[int, int], mut out List[Inst])
+    match i.op
+        "lpack" =>
+            g.vals[i.dst] = Ty.Vec2
+            mut l := inst(i.dst, "lpack2", [i.arg(0), i.arg(1)])
+            out.push(l)
+            upper[i.dst] = lane_op(mut g, mut out, "lpack2", [i.arg(2), i.arg(3)], 0)
+        "lext" =>
+            k := i.imm
+            mut e := inst(i.dst, "lext", [if k >= 2 then half_of(upper, i.arg(0)) else i.arg(0)])
+            e.imm = k % 2
+            out.push(e)
+        "lload" | "lbcast16" =>
+            g.vals[i.dst] = Ty.Vec2
+            mut l := inst(i.dst, "lload", [i.arg(0), i.arg(1)])
+            out.push(l)
+            if i.op == "lbcast16"
+                upper[i.dst] = i.dst
+            else
+                upper[i.dst] = lane_op(mut g, mut out, "lload", [i.arg(0), i.arg(1)], 16)
+        "lstore" =>
+            out.push(inst(-1, "lstore", [i.arg(0), i.arg(1), i.arg(2)]))
+            mut h := inst(-1, "lstore", [i.arg(0), i.arg(1), half_of(upper, i.arg(2))])
+            h.imm = 16
+            out.push(h)
+        "ltbl" =>
+            # The definition reads 0 for an index of 128 or more and the low four bits of any other, as
+            # `vpshufb` does; `tbl` reads 0 for 16 or more, so the bits 4 to 6 go first.
+            m := lane_op(mut g, mut out, "lmovi", [], 143)
+            g.vals[i.dst] = Ty.Vec2
+            ml := lane_op(mut g, mut out, "vand", [i.arg(1), m], 0)
+            mh := lane_op(mut g, mut out, "vand", [half_of(upper, i.arg(1)), m], 0)
+            out.push(inst(i.dst, "ltbl", [i.arg(0), ml]))
+            upper[i.dst] = lane_op(mut g, mut out, "ltbl", [half_of(upper, i.arg(0)), mh], 0)
+        "lwiden" =>
+            src := if i.imm % 2 == 1 then half_of(upper, i.arg(0)) else i.arg(0)
+            sgn := i.imm - i.imm % 2
+            g.vals[i.dst] = Ty.Vec2
+            out.push(mk(i.dst, "lwid2", [src], sgn))
+            upper[i.dst] = lane_op(mut g, mut out, "lwid2", [src], sgn + 1)
+        "lmaddubs" =>
+            g.vals[i.dst] = Ty.Vec2
+            for half in 0..2
+                a := if half == 0 then i.arg(0) else half_of(upper, i.arg(0))
+                b := if half == 0 then i.arg(1) else half_of(upper, i.arg(1))
+                e := pair16(mut g, mut out, a, b, 0)
+                o := pair16(mut g, mut out, a, b, 1)
+                if half == 0
+                    out.push(mk(i.dst, "lsatadd", [e, o], 2))
+                else
+                    upper[i.dst] = lane_op(mut g, mut out, "lsatadd", [e, o], 2)
+        "lmaddwd" =>
+            g.vals[i.dst] = Ty.Vec2
+            for half in 0..2
+                a := if half == 0 then i.arg(0) else half_of(upper, i.arg(0))
+                b := if half == 0 then i.arg(1) else half_of(upper, i.arg(1))
+                s0 := lane_op(mut g, mut out, "lsmull", [a, b], 0)
+                s1 := lane_op(mut g, mut out, "lsmull", [a, b], 1)
+                if half == 0
+                    out.push(inst(i.dst, "laddp4", [s0, s1]))
+                else
+                    upper[i.dst] = lane_op(mut g, mut out, "laddp4", [s0, s1], 0)
+        "ldot4" =>
+            g.vals[i.dst] = Ty.Vec2
+            for half in 0..2
+                acc := if half == 0 then i.arg(0) else half_of(upper, i.arg(0))
+                a := if half == 0 then i.arg(1) else half_of(upper, i.arg(1))
+                b := if half == 0 then i.arg(2) else half_of(upper, i.arg(2))
+                # Each product fits 16 bits (255 * -128), so the four sums are exact in 32 bits.
+                q0 := lane_op(mut g, mut out, "lsaddlp", [prod16(mut g, mut out, a, b, 0)], 0)
+                q1 := lane_op(mut g, mut out, "lsaddlp", [prod16(mut g, mut out, a, b, 1)], 0)
+                sum := lane_op(mut g, mut out, "laddp4", [q0, q1], 0)
+                if half == 0
+                    out.push(mk(i.dst, "ladd", [acc, sum], 32))
+                else
+                    upper[i.dst] = lane_op(mut g, mut out, "ladd", [acc, sum], 32)
+        "lhsum" =>
+            s0 := lane_new(mut g, Ty.Int)
+            s1 := lane_new(mut g, Ty.Int)
+            out.push(inst(s0, "lsum4", [i.arg(0)]))
+            out.push(inst(s1, "lsum4", [half_of(upper, i.arg(0))]))
+            out.push(inst(i.dst, "add", [s0, s1]))
+        "lhsum8" =>
+            g.vals[i.dst] = Ty.Vec2
+            for half in 0..2
+                mut u := List[int]()
+                for p in 0..2
+                    mut t := List[int]()
+                    for j in 0..2
+                        k := half * 4 + p * 2 + j
+                        t.push(lane_op(
+                            mut g,
+                            mut out,
+                            "ladd",
+                            [i.arg(k), half_of(upper, i.arg(k))],
+                            32,
+                        ))
+                    u.push(lane_op(mut g, mut out, "laddp4", [t[0], t[1]], 0))
+                if half == 0
+                    out.push(inst(i.dst, "laddp4", [u[0], u[1]]))
+                else
+                    upper[i.dst] = lane_op(mut g, mut out, "laddp4", [u[0], u[1]], 0)
+        _ =>
+            # Per half, the same op: `lshl lshr lashr ladd lsatadd`.
+            g.vals[i.dst] = Ty.Vec2
+            out.push(i)
+            mut high := inst(lane_new(mut g, Ty.Vec2), i.op, [
+                upper.get(a) else a
+                for a in i.operands()
+            ])
+            high.imm = i.imm
+            out.push(high)
+            upper[i.dst] = high.dst
+
+## The high half of the `Vec4` `x` (`x` itself for a splat).
+fn half_of(upper Map[int, int], x int) int
+    upper.get(x) else x
+
+fn mk(dst int, op str, args List[int], imm int) Inst
+    mut n := inst(dst, op, args)
+    n.imm = imm
+    n
+
+## The 16-bit products of eight bytes of `a` (unsigned) and `b` (signed): `part` 0 the low eight, 1 the high.
+fn prod16(mut g Func, mut out List[Inst], a int, b int, part int) int
+    wa := lane_op(mut g, mut out, "lwid2", [a], part)
+    wb := lane_op(mut g, mut out, "lwid2", [b], part + 2)
+    lane_op(mut g, mut out, "lmul8h", [wa, wb], 0)
+
+## Lanes `parity` of the 16 products of `a` and `b`: with `lsatadd`, the pair sums of `lmaddubs`.
+fn pair16(mut g Func, mut out List[Inst], a int, b int, parity int) int
+    p0 := prod16(mut g, mut out, a, b, 0)
+    p1 := prod16(mut g, mut out, a, b, 1)
+    lane_op(mut g, mut out, "luzp", [p0, p1], parity)
