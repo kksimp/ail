@@ -98,6 +98,19 @@ fn msg3(o int, name str, a int, b int, c int) int
     unsafe
         objc_msgSend(o, s, a, b, c, 0)
 
+## `MTLCompileOptions` with defined float semantics (std.gpu.4): safe math and precise library functions
+## (macOS 15), or fast math off before that. 0 when the class is missing; the caller releases it.
+fn compile_options() int
+    opts := msg0(class_of("MTLCompileOptions"), "new")
+    if opts == 0
+        return 0
+    if msg1(opts, "respondsToSelector:", sel("setMathMode:")).bit_and(255) != 0
+        msg1(opts, "setMathMode:", 0)
+        msg1(opts, "setMathFloatingPointFunctions:", 1)
+    else
+        msg1(opts, "setFastMathEnabled:", 0)
+    opts
+
 ## A new `NSString` from `text`.
 fn ns_string(text str) int
     unsafe
@@ -217,7 +230,10 @@ pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
     unsafe
         err := mem.alloc(1, 0)
         src := ns_string(source)
-        lib := msg3(self.dev, "newLibraryWithSource:options:error:", src, 0, addr_int(err))
+        opts := compile_options()
+        lib := msg3(self.dev, "newLibraryWithSource:options:error:", src, opts, addr_int(err))
+        if opts != 0
+            msg0(opts, "release")
         if lib == 0
             text := error_text(err.read())
             mem.free(err)

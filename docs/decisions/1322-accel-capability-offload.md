@@ -48,3 +48,11 @@ read with `i64_le`, the `wrapping_add`, `wrapping_sub` and `wrapping_mul` method
 of integers). The integer math is the CPU's bit for bit, so the same kernel serves the CPU and Metal; it is still
 opt-in under `--accel`. Whether an integer-result kernel may offload without `--accel` is the designer's later call.
 Not done: 32-bit integer math (item 2), which needs value-range bounds in the emitter.
+
+## Amendment 2026-11-28 (kksimp/ail#1650 part 1)
+
+`newLibraryWithSource` was given no options, which compiles with fast math. The host and `std.gpu` `Device.pipeline` now
+pass `MTLCompileOptions` with `mathMode` safe and `mathFloatingPointFunctions` precise (`setFastMathEnabled:NO` where
+`setMathMode:` is missing), and every emitted source starts with `#pragma METAL fp contract(off)`. Not verified on a Mac
+yet. Parts 2 and 3 (an exact offload class, calls in kernels) wait for the designer (they change what `--deterministic`
+permits).

@@ -33,7 +33,8 @@ GS_MIN := 16
 GS_SEEN := 18
 GS_NSEEN := 19
 GS_TMP := 20
-GS_WORDS := 21
+GS_OPTS := 21
+GS_WORDS := 22
 ## Selectors kept (name address, selector) and scratch buffers kept (capacity, buffer, in use).
 GPU_SEL_MAX := 128
 GPU_POOL_MAX := 64
@@ -157,10 +158,40 @@ fn gpu_msg(st int, o int, name str, a int, b int, c int, d int) int
 
 fn gpu_nsstring(st int, text str) int
     c := mem_cstr(text)
-    cls := gpu_ccall(st, load64(st + 8 * GS_CLASS), mem_cstr("NSString"), 0, 0, 0, 0, 0)
+    name := mem_cstr("NSString")
+    cls := gpu_ccall(st, load64(st + 8 * GS_CLASS), name, 0, 0, 0, 0, 0)
+    ffi_free_name(name)
     s := gpu_msg(st, cls, "stringWithUTF8String:", c, 0, 0, 0)
     ffi_free_name(c)
     s
+
+## The `MTLCompileOptions` every kernel is compiled with, made once: safe math and precise library
+## functions (macOS 15), or fast math off before that, so no reassociation and no assumption that a value
+## is not a NaN (std.gpu.6, kksimp/ail#1650 part 1). 0 when the class is missing (the default options).
+fn gpu_options(st int) int
+    have := load64(st + 8 * GS_OPTS)
+    if have != 0
+        return if have == 1 then 0 else have
+    name := mem_cstr("MTLCompileOptions")
+    cls := gpu_ccall(st, load64(st + 8 * GS_CLASS), name, 0, 0, 0, 0, 0)
+    ffi_free_name(name)
+    opts := if cls == 0 then 0 else gpu_msg(st, cls, "new", 0, 0, 0, 0)
+    if opts != 0
+        if gpu_msg(
+            st,
+            opts,
+            "respondsToSelector:",
+            gpu_selector(st, "setMathMode:"),
+            0,
+            0,
+            0,
+        ).bit_and(255) != 0
+            gpu_msg(st, opts, "setMathMode:", 0, 0, 0, 0)
+            gpu_msg(st, opts, "setMathFloatingPointFunctions:", 1, 0, 0, 0)
+        else
+            gpu_msg(st, opts, "setFastMathEnabled:", 0, 0, 0, 0)
+    store64(st + 8 * GS_OPTS, if opts == 0 then 1 else opts)
+    opts
 
 ## A shared-memory buffer of `size` bytes, or 0.
 fn gpu_buffer(st int, size int) int
@@ -213,7 +244,7 @@ fn gpu_pipeline(st int, src str, entry str, out int) int
         load64(st + 8 * GS_DEV),
         "newLibraryWithSource:options:error:",
         gpu_nsstring(st, src),
-        0,
+        gpu_options(st),
         err,
         0,
     )
