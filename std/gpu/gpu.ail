@@ -10,6 +10,7 @@
 ## `MTLSize` is 24 bytes and so travels by reference on arm64.
 use std.mem
 
+extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
@@ -162,10 +163,9 @@ pub fn Device.buffer(self, size int) Buffer ! GpuError
         obj := msg2(self.dev, "newBufferWithLength:options:", size, 0)
         if obj == 0
             return GpuError(why: "std.gpu.3: cannot make a buffer of {size} bytes")
+        # Metal returns the memory zeroed, and it is not the program's own (`std.mem`) memory, so it
+        # is never touched through a checked pointer: a recycled address can sit in a freed block's range.
         base := msg0(obj, "contents")
-        p := ptr_at(base)
-        for i in 0..size
-            p.offset(i).write(0.to_u8())
         Buffer(obj: obj, base: base, size: size)
 
 ## The size of the buffer in bytes (std.gpu.3).
@@ -180,17 +180,21 @@ pub fn Buffer.release(self)
 ## Copies `xs` into the buffer from its start.
 fn Buffer.put(self, xs List[u8])
     unsafe
-        p := ptr_at(self.base)
+        tmp := mem.alloc(xs.len(), 0.to_u8())
         for i in 0..xs.len()
-            p.offset(i).write(xs[i])
+            tmp.offset(i).write(xs[i])
+        memcpy(self.base, addr_of(tmp), xs.len())
+        mem.free(tmp)
 
 ## The first `n` bytes of the buffer.
 fn Buffer.take(self, n int) bytes
     mut xs := List[u8]()
     unsafe
-        p := ptr_at(self.base)
+        tmp := mem.alloc(n, 0.to_u8())
+        memcpy(addr_of(tmp), self.base, n)
         for i in 0..n
-            xs.push(p.offset(i).read())
+            xs.push(tmp.offset(i).read())
+        mem.free(tmp)
     bytes.from_list(xs)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
