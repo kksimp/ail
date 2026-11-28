@@ -140,9 +140,63 @@ fn check_random(seed int)
     )
     ok("shift i32", lane.I32x8.from_list(a).shr(3).to_list() == [x >> 3 for x in a])
 
+## The operations whose count is a literal take the vector path (lower_lane.ail); the counts above are not literals.
+fn check_literal(seed int)
+    u := draw(seed, 32, 0, 255)
+    h := draw(seed + 1, 16, -32768, 32767)
+    a := draw(seed + 2, 8, -1000000, 1000000)
+    s := draw(seed + 3, 32, -128, 127)
+    uu := lane.U8x32.from_list(u)
+    hh := lane.I16x16.from_list(h)
+    aa := lane.I32x8.from_list(a)
+    ss := lane.I8x32.from_list(s)
+    ok("lit shl", uu.shl(3).to_list() == [(x << 3) & 255 for x in u])
+    ok("lit shr", uu.shr(5).to_list() == [x >> 5 for x in u])
+    ok("lit shr16", uu.shr16(5).to_list() == uu.shr16(2).shr16(3).to_list())
+    ok("lit shl64", uu.shl64(9).to_list() == uu.shl64(4).shl64(5).to_list())
+    ok(
+        "lit i16",
+        hh.shr(2).to_list() == [x >> 2 for x in h] and hh.shl(3).to_list() == [
+            wrap(x << 3, 16)
+            for x in h
+        ],
+    )
+    ok("lit i32", aa.shr(4).to_list() == [x >> 4 for x in aa.to_list()])
+    ok(
+        "lit widen",
+        uu.widen(1).to_list() == [
+            u[16 + i]
+            for i in 0..16
+        ] and ss.widen(0).to_list() == [s[i] for i in 0..16],
+    )
+    ok(
+        "lit madd",
+        uu.madd_u8i8(ss).madd_i16(lane.I16x16.splat(1)).sum() == sum_of(uu.madd_u8i8(ss).to_list()),
+    )
+    ok(
+        "lit dot4",
+        uu.dot4_u8i8(
+            ss,
+            aa,
+        ).sum() == a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7] + dot32(u, s),
+    )
+
+fn sum_of(xs List[int]) int
+    mut t := 0
+    for x in xs
+        t += x
+    t
+
+fn dot32(u List[int], s List[int]) int
+    mut t := 0
+    for i in 0..32
+        t += u[i] * s[i]
+    t
+
 fn main()
     for seed in 1..=200
         check_random(seed)
+        check_literal(seed)
     # Extremes.
     full := lane.U8x32.splat(255)
     neg := lane.I8x32.splat(-128)

@@ -1,0 +1,74 @@
+## The lane arithmetic, shifts and table lookup of `std.lane` on x86-64 (ADR 1332): `lshl`, `lshr`, `lashr`, `ladd`,
+## `lsatadd` and `ltbl` on a `Vec4` in one ymm register (AVX2). A byte-lane shift has no instruction: it shifts
+## 16-bit lanes and clears the bits that crossed a byte boundary. ymm14 and ymm15 (`X0`, `X1`) are scratch.
+use mir
+use codegen
+
+fn Gen.lane_alu_inst(mut self, i mir.Inst)
+    match i.op
+        "lshl" | "lshr" | "lashr" => self.lane_shift(i)
+        "ladd" =>
+            xa := self.vreg(i.arg(0), X0)
+            xb := self.vreg(i.arg(1), X1)
+            d := self.out_xmm(i.dst, X0)
+            match i.imm
+                8 => self.a.vpaddb(1, d, xa, xb)
+                16 => self.a.vpaddw(1, d, xa, xb)
+                _ => self.a.vpaddd(1, d, xa, xb)
+            self.put_vec(i.dst, d)
+        "lsatadd" =>
+            xa := self.vreg(i.arg(0), X0)
+            xb := self.vreg(i.arg(1), X1)
+            d := self.out_xmm(i.dst, X0)
+            match i.imm
+                0 => self.a.vpaddusb(1, d, xa, xb)
+                1 => self.a.vpaddsb(1, d, xa, xb)
+                _ => self.a.vpaddsw(1, d, xa, xb)
+            self.put_vec(i.dst, d)
+        "ltbl" =>
+            xt := self.vreg(i.arg(0), X0)
+            xi := self.vreg(i.arg(1), X1)
+            d := self.out_xmm(i.dst, X0)
+            self.a.vpshufb(1, d, xt, xi)
+            self.put_vec(i.dst, d)
+        _ => unreachable("not a lane arithmetic operation: {i.op}")
+
+## `lshl`, `lshr` and `lashr` (`imm` = lane width * 256 + count).
+fn Gen.lane_shift(mut self, i mir.Inst)
+    width := i.imm / 256
+    n := i.imm % 256
+    xa := self.vreg(i.arg(0), X0)
+    d := self.out_xmm(i.dst, X0)
+    left := i.op == "lshl"
+    match width
+        8 =>
+            if left
+                self.a.vpsllw_i(1, d, xa, n)
+            else
+                self.a.vpsrlw_i(1, d, xa, n)
+            # The bits that crossed into the neighbouring byte are cleared: keep the bits that stay.
+            keep := if left then (255 << n) & 255 else 255 >> n
+            self.a.mov_ri(S0, keep.wrapping_mul(72340172838076673))
+            self.a.vmovq_xr(X1, S0)
+            self.a.vpbroadcastq(X1, X1)
+            self.a.vpand(1, d, d, X1)
+        16 =>
+            if left
+                self.a.vpsllw_i(1, d, xa, n)
+            elif i.op == "lashr"
+                self.a.vpsraw_i(1, d, xa, n)
+            else
+                self.a.vpsrlw_i(1, d, xa, n)
+        32 =>
+            if left
+                self.a.vpslld_i(1, d, xa, n)
+            elif i.op == "lashr"
+                self.a.vpsrad_i(1, d, xa, n)
+            else
+                self.a.vpsrld_i(1, d, xa, n)
+        _ =>
+            if left
+                self.a.vpsllq_i(1, d, xa, n)
+            else
+                self.a.vpsrlq_i(1, d, xa, n)
+    self.put_vec(i.dst, d)

@@ -1,0 +1,175 @@
+## Test driver for the ARM64 byte-lane encoders (`compiler/a64/asm_lane.ail`, ADR 1332), run by the `asm` gate
+## suite (tools/gate/asm.ail) next to `compiler/a64/asm.ail`. Prints `intent|bytes` per case; the harness checks
+## each against the disassembly llvm-mc gives (with the dot product and i8mm features on).
+
+use a64.asm
+
+fn emit(text str, a asm.Asm)
+    mut s := ""
+    for b in a.code
+        s = "{s} {b}"
+    print("{text}|{s}")
+
+## Register triples: low, high, and a mix that exercises every field.
+TRIPLES := [[0, 1, 2], [31, 30, 29], [5, 17, 28], [19, 3, 12]]
+
+fn main()
+    # ---- tbl and tbx with one to four table registers ----
+    for t in TRIPLES
+        d := t[0]
+        n := t[1]
+        m := t[2]
+        for len in [1, 2, 3, 4]
+            mut tbl := asm.new_asm()
+            tbl.ltbl(d, n, m, len)
+            mut tbx := asm.new_asm()
+            tbx.ltbx(d, n, m, len)
+            mut regs := "v{n}.16b"
+            for k in 1..len
+                regs = "{regs}, v{(n + k) % 32}.16b"
+            emit("tbl v{d}.16b, \{ {regs} }, v{m}.16b", tbl)
+            emit("tbx v{d}.16b, \{ {regs} }, v{m}.16b", tbx)
+    # ---- add, sub, saturating add, pairwise add ----
+    for t in TRIPLES
+        d := t[0]
+        n := t[1]
+        m := t[2]
+        mut a := asm.new_asm()
+        a.ladd16b(d, n, m)
+        emit("add v{d}.16b, v{n}.16b, v{m}.16b", a)
+        mut b := asm.new_asm()
+        b.ladd8h(d, n, m)
+        emit("add v{d}.8h, v{n}.8h, v{m}.8h", b)
+        mut c := asm.new_asm()
+        c.lsub16b(d, n, m)
+        emit("sub v{d}.16b, v{n}.16b, v{m}.16b", c)
+        mut e := asm.new_asm()
+        e.lsub8h(d, n, m)
+        emit("sub v{d}.8h, v{n}.8h, v{m}.8h", e)
+        mut f := asm.new_asm()
+        f.lsub4s(d, n, m)
+        emit("sub v{d}.4s, v{n}.4s, v{m}.4s", f)
+        mut g := asm.new_asm()
+        g.luqadd16b(d, n, m)
+        emit("uqadd v{d}.16b, v{n}.16b, v{m}.16b", g)
+        mut h := asm.new_asm()
+        h.luqadd8h(d, n, m)
+        emit("uqadd v{d}.8h, v{n}.8h, v{m}.8h", h)
+        mut i := asm.new_asm()
+        i.lsqadd16b(d, n, m)
+        emit("sqadd v{d}.16b, v{n}.16b, v{m}.16b", i)
+        mut j := asm.new_asm()
+        j.lsqadd8h(d, n, m)
+        emit("sqadd v{d}.8h, v{n}.8h, v{m}.8h", j)
+        mut k := asm.new_asm()
+        k.lusdot(d, n, m)
+        emit("usdot v{d}.4s, v{n}.16b, v{m}.16b", k)
+        mut l := asm.new_asm()
+        l.lsdot(d, n, m)
+        emit("sdot v{d}.4s, v{n}.16b, v{m}.16b", l)
+        mut o := asm.new_asm()
+        o.ludot(d, n, m)
+        emit("udot v{d}.4s, v{n}.16b, v{m}.16b", o)
+        mut p := asm.new_asm()
+        p.laddp16b(d, n, m)
+        emit("addp v{d}.16b, v{n}.16b, v{m}.16b", p)
+        mut q := asm.new_asm()
+        q.laddp8h(d, n, m)
+        emit("addp v{d}.8h, v{n}.8h, v{m}.8h", q)
+        mut r := asm.new_asm()
+        r.laddp4s(d, n, m)
+        emit("addp v{d}.4s, v{n}.4s, v{m}.4s", r)
+        mut s := asm.new_asm()
+        s.laddp2d(d, n, m)
+        emit("addp v{d}.2d, v{n}.2d, v{m}.2d", s)
+    # ---- narrows and pairwise widening adds ----
+    for t in TRIPLES
+        d := t[0]
+        n := t[1]
+        mut a := asm.new_asm()
+        a.lsqxtn8b(d, n)
+        emit("sqxtn v{d}.8b, v{n}.8h", a)
+        mut b := asm.new_asm()
+        b.lsqxtn2_16b(d, n)
+        emit("sqxtn2 v{d}.16b, v{n}.8h", b)
+        mut c := asm.new_asm()
+        c.lsqxtn4h(d, n)
+        emit("sqxtn v{d}.4h, v{n}.4s", c)
+        mut e := asm.new_asm()
+        e.lsqxtn2_8h(d, n)
+        emit("sqxtn2 v{d}.8h, v{n}.4s", e)
+        mut f := asm.new_asm()
+        f.luqxtn8b(d, n)
+        emit("uqxtn v{d}.8b, v{n}.8h", f)
+        mut g := asm.new_asm()
+        g.luqxtn2_16b(d, n)
+        emit("uqxtn2 v{d}.16b, v{n}.8h", g)
+        mut h := asm.new_asm()
+        h.lsqxtun8b(d, n)
+        emit("sqxtun v{d}.8b, v{n}.8h", h)
+        mut i := asm.new_asm()
+        i.lsqxtun2_16b(d, n)
+        emit("sqxtun2 v{d}.16b, v{n}.8h", i)
+        mut j := asm.new_asm()
+        j.luaddlp8h(d, n)
+        emit("uaddlp v{d}.8h, v{n}.16b", j)
+        mut k := asm.new_asm()
+        k.luaddlp4s(d, n)
+        emit("uaddlp v{d}.4s, v{n}.8h", k)
+        mut l := asm.new_asm()
+        l.lsaddlp8h(d, n)
+        emit("saddlp v{d}.8h, v{n}.16b", l)
+        mut o := asm.new_asm()
+        o.lsaddlp4s(d, n)
+        emit("saddlp v{d}.4s, v{n}.8h", o)
+        mut p := asm.new_asm()
+        p.ldup16b(d, n)
+        emit("dup v{d}.16b, w{n}", p)
+        mut q := asm.new_asm()
+        q.ldup8h(d, n)
+        emit("dup v{d}.8h, w{n}", q)
+    # ---- shifts, every count the form allows ----
+    for k in 1..9
+        mut a := asm.new_asm()
+        a.lushr16b(3, 28, k)
+        emit("ushr v3.16b, v28.16b, #{k}", a)
+        mut b := asm.new_asm()
+        b.lsshr16b(31, 0, k)
+        emit("sshr v31.16b, v0.16b, #{k}", b)
+    for k in 1..17
+        mut a := asm.new_asm()
+        a.lushr8h(3, 28, k)
+        emit("ushr v3.8h, v28.8h, #{k}", a)
+        mut b := asm.new_asm()
+        b.lsshr8h(31, 0, k)
+        emit("sshr v31.8h, v0.8h, #{k}", b)
+    for k in 1..33
+        mut a := asm.new_asm()
+        a.lushr4s(3, 28, k)
+        emit("ushr v3.4s, v28.4s, #{k}", a)
+        mut b := asm.new_asm()
+        b.lsshr4s(31, 0, k)
+        emit("sshr v31.4s, v0.4s, #{k}", b)
+    for k in 1..65
+        mut a := asm.new_asm()
+        a.lushr2d(3, 28, k)
+        emit("ushr v3.2d, v28.2d, #{k}", a)
+        mut b := asm.new_asm()
+        b.lsshr2d(31, 0, k)
+        emit("sshr v31.2d, v0.2d, #{k}", b)
+    for k in 0..8
+        mut a := asm.new_asm()
+        a.lshl16b(3, 28, k)
+        emit("shl v3.16b, v28.16b, #{k}", a)
+    for k in 0..16
+        mut a := asm.new_asm()
+        a.lshl8h(3, 28, k)
+        emit("shl v3.8h, v28.8h, #{k}", a)
+    for k in 0..32
+        mut a := asm.new_asm()
+        a.lshl4s(3, 28, k)
+        emit("shl v3.4s, v28.4s, #{k}", a)
+    for k in 0..64
+        mut a := asm.new_asm()
+        a.lshl2d(3, 28, k)
+        emit("shl v3.2d, v28.2d, #{k}", a)

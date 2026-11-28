@@ -1,0 +1,154 @@
+## Lane values of std.lane (ADR 1332, spec std.lane.*): a call of a lane operation that has a vector form is lowered
+## here instead of as a call of its AIL body. The operands are read as four words each (`load`), made one `Vec4` by
+## `lpack`, combined by the vector op, and the result is cut back into four words (`lext`) and stored in a new
+## struct object. Scalar replacement (`sroa.ail`) removes the objects, `lanefuse.ail` cancels an `lpack` of the
+## four `lext` of one vector, and what is left of a chain of lane operations is one vector register. A lane value
+## that is stored in a list or passed to a call that is not inlined is still the struct, so every result is right.
+use ast
+
+## Whether `n` names one of the lane structs.
+fn is_lane_struct(n str) bool
+    n.ends_with(".U8x32")
+        or n.ends_with(".I8x32")
+        or n.ends_with(".I16x16")
+        or n.ends_with(".I32x8")
+
+## The vector form of one lane method (std.lane, ADR 1332): the MIR op, its `imm`, the type names of the arguments
+## after the receiver, and the result type name (`int` for a sum). `dot4` puts the accumulator first in the op.
+struct LaneForm
+    mop str
+    imm int
+    args List[str]
+    ret str
+    acc_first bool
+
+fn lane_form(t str, name str, n int?) LaneForm?
+    bits := match t
+        "U8x32" | "I8x32" => 8
+        "I16x16" => 16
+        _ => 32
+    mut f := LaneForm(mop: "", imm: 0, args: [t], ret: t, acc_first: false)
+    match name
+        "bit_and" => f.mop = "vand"
+        "bit_or" => f.mop = "vor"
+        "bit_xor" => f.mop = "vxor"
+        "wrapping_add" =>
+            f.mop = "ladd"
+            f.imm = bits
+        "sat_add" =>
+            f.mop = "lsatadd"
+            f.imm = if t == "U8x32" then 0 elif t == "I8x32" then 1 else 2
+        "tbl" =>
+            f.mop = "ltbl"
+        "madd_u8i8" =>
+            f.mop = "lmaddubs"
+            f.args = ["I8x32"]
+            f.ret = "I16x16"
+        "madd_i16" =>
+            f.mop = "lmaddwd"
+            f.ret = "I32x8"
+        "dot4_u8i8" =>
+            f.mop = "ldot4"
+            f.args = ["I8x32", "I32x8"]
+            f.ret = "I32x8"
+            f.acc_first = true
+        "sum" =>
+            f.mop = "lhsum"
+            f.args = []
+            f.ret = "int"
+        "widen" =>
+            c := n else return none
+            if c != 0 and c != 1
+                return none
+            f.mop = "lwiden"
+            f.imm = c + (if t == "I8x32" then 2 else 0)
+            f.args = []
+            f.ret = "I16x16"
+        "shl" | "shr" =>
+            c := n else return none
+            width := if t == "U8x32" then 8 else bits
+            if c < 0 or c >= width
+                return none
+            f.mop = if name == "shl" then "lshl" elif t == "U8x32" then "lshr" else "lashr"
+            f.imm = width * 256 + c
+            f.args = []
+        "shl16" | "shr16" | "shl32" | "shr32" | "shl64" | "shr64" =>
+            if t != "U8x32"
+                return none
+            c := n else return none
+            width := if name.ends_with("16") then 16 elif name.ends_with("32") then 32 else 64
+            if c < 0 or c >= width
+                return none
+            f.mop = if name.starts_with("shl") then "lshl" else "lshr"
+            f.imm = width * 256 + c
+            f.args = []
+        _ => return none
+    if f.mop == ""
+        return none
+    f
+
+## The integer value of a literal argument.
+fn lane_count(a ast.Arg) int?
+    if a.label != none or a.mutable
+        return none
+    match a.value
+        Int(v, _) => v.to_int()
+        _ => none
+
+## The struct type `name` of the module that holds the lane struct `s`.
+fn lane_ty(s str, name str) Ty
+    at := s.len() - (s.split(".").last() else "").len()
+    Ty.Struct("{s.slice(0, at)}{name}")
+
+## `recv.name(args)` on a lane struct `s` when `name` has a vector form; none otherwise.
+fn Lower.lane_call(mut self, s str, name str, r Val, args List[ast.Arg], npos ast.Pos) Val?
+    if not is_lane_struct(s)
+        return none
+    t := s.split(".").last() else ""
+    count := if args.len() == 1 then lane_count(args[0]) else none
+    form := lane_form(t, name, count) else return none
+    # A count is an `imm`, not an operand: the forms that take one have no argument types.
+    shifts := form.mop == "lshl"
+        or form.mop == "lshr"
+        or form.mop == "lashr"
+        or form.mop == "lwiden"
+    want := if shifts then 1 else form.args.len()
+    if args.len() != want
+        return none
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    mut ops := [self.lane_vec(r.id)]
+    if not shifts
+        for k in 0..args.len()
+            v := lower_value(args[k].value, lane_ty(s, form.args[k]))?
+            ops.push(self.lane_vec(v.id))
+    if form.acc_first
+        ops = [ops[2], ops[0], ops[1]]
+    if form.ret == "int"
+        mut i := inst(-1, form.mop, ops)
+        return Val(id: emit(i, Ty.Int), ty: Ty.Int)
+    mut i := inst(-1, form.mop, ops)
+    i.imm = form.imm
+    x := emit(i, Ty.Vec4)
+    rt := lane_ty(s, form.ret)
+    Val(id: self.lane_obj(rt, x), ty: rt)
+
+## The four words of the struct `obj` as one `Vec4`.
+fn Lower.lane_vec(mut self, obj int) int
+    mut ws := List[int]()
+    for k in 0..4
+        ws.push(self.load(obj, k, Ty.Int))
+    op("lpack", ws, Ty.Vec4)
+
+## A new struct of type `t` holding the four 64-bit lanes of `x`.
+fn Lower.lane_obj(mut self, t Ty, x int) int
+    mut ws := List[int]()
+    for k in 0..4
+        mut i := inst(-1, "lext", [x])
+        i.imm = k
+        ws.push(emit(i, Ty.Int))
+    obj := call("rt.obj_new", [konst(32, Ty.Int), konst(OBJ_STRUCT, Ty.Int)], t)
+    for k in 0..4
+        self.store(obj, k, ws[k])
+    obj

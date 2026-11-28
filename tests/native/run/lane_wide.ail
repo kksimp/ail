@@ -1,0 +1,203 @@
+## The widening byte-lane ops (ADR 1332: `lwiden`, `lmaddubs`, `lmaddwd`, `ldot4`, `lhsum`, `lhsum8`) against their
+## scalar definitions (std/lane/lane.ail), on random and extreme words. The `lane_probe_*` functions are replaced
+## by the compiler (the stub bodies call a function, so no pass inlines them first) with the `l*` ops (compiler/mir/lane_probe.ail), so each result is the backend's own.
+
+fn lane_probe_widen0u(mut w List[int])
+    w.push(0)
+
+fn lane_probe_widen1u(mut w List[int])
+    w.push(0)
+
+fn lane_probe_widen0s(mut w List[int])
+    w.push(0)
+
+fn lane_probe_widen1s(mut w List[int])
+    w.push(0)
+
+fn lane_probe_maddubs(mut w List[int])
+    w.push(0)
+
+fn lane_probe_maddwd(mut w List[int])
+    w.push(0)
+
+fn lane_probe_dot4(mut w List[int])
+    w.push(0)
+
+fn lane_probe_hsum(mut w List[int])
+    w.push(0)
+
+fn lane_probe_hsum8(mut w List[int])
+    w.push(0)
+
+## Lane `k` of `bits` bits in the words `ws`, signed when `signed`.
+fn lane(ws List[int], bits int, k int, signed bool) int
+    per := 64 / bits
+    mask := if bits == 64 then -1 else (1.shl(bits)) - 1
+    v := ws[k / per].shr(bits * (k % per)).bit_and(mask)
+    if signed and v >= 1.shl(bits - 1)
+        return v - 1.shl(bits)
+    v
+
+## The four words that hold `vals` as lanes of `bits` bits (low bits of each value).
+fn words_of(vals List[int], bits int) List[int]
+    per := 64 / bits
+    mask := (1.shl(bits)) - 1
+    mut out := List[int]()
+    for w in 0..4
+        mut x := 0
+        for p in 0..per
+            x = x.bit_or(vals[w * per + p].bit_and(mask).shl(bits * p))
+        out.push(x)
+    out
+
+fn clamp16(v int) int
+    if v > 32767
+        return 32767
+    if v < -32768
+        return -32768
+    v
+
+fn wrap32(v int) int
+    x := v.bit_and(4294967295)
+    if x >= 2147483648
+        return x - 4294967296
+    x
+
+## A word list of `n` words: random, or one of the extreme fills.
+fn make(n int, seed int, mut st int) List[int]
+    mut out := List[int]()
+    for k in 0..n
+        st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        mut x := st.shr(7)
+        if seed % 7 == 1
+            x = -1
+        elif seed % 7 == 2
+            x = -9187201950435737472
+        elif seed % 7 == 3
+            x = 9187201950435737471
+        elif seed % 7 == 4
+            x = 0
+        elif seed % 7 == 5 and k % 2 == 0
+            x = -1
+        out.push(x)
+    out
+
+fn cat(parts List[List[int]]) List[int]
+    mut out := List[int]()
+    for p in parts
+        out.extend(p)
+    out
+
+fn same(what str, got List[int], want List[int], case int) int
+    for k in 0..want.len()
+        if got[k] != want[k]
+            print("FAIL {what} case {case} word {k}: got {got[k]} want {want[k]}")
+            return 1
+    0
+
+fn run_widen(half int, signed bool, ins List[int], case int) int
+    mut w := cat([ins, [0, 0, 0, 0]])
+    if half == 0 and not signed
+        lane_probe_widen0u(mut w)
+    elif half == 1 and not signed
+        lane_probe_widen1u(mut w)
+    elif half == 0
+        lane_probe_widen0s(mut w)
+    else
+        lane_probe_widen1s(mut w)
+    want := words_of([lane(ins, 8, half * 16 + k, signed) for k in 0..16], 16)
+    same("widen{half}{signed}", w[4..8], want, case)
+
+fn run_maddubs(a List[int], b List[int], case int) int
+    mut w := cat([a, b, [0, 0, 0, 0]])
+    lane_probe_maddubs(mut w)
+    want := words_of(
+        [
+            clamp16(
+                lane(a, 8, 2 * k, false) * lane(b, 8, 2 * k, true) + lane(
+                    a,
+                    8,
+                    2 * k + 1,
+                    false,
+                ) * lane(b, 8, 2 * k + 1, true),
+            )
+            for k in 0..16
+        ],
+        16,
+    )
+    same("maddubs", w[8..12], want, case)
+
+fn run_maddwd(a List[int], b List[int], case int) int
+    mut w := cat([a, b, [0, 0, 0, 0]])
+    lane_probe_maddwd(mut w)
+    want := words_of(
+        [
+            wrap32(
+                lane(a, 16, 2 * k, true) * lane(b, 16, 2 * k, true) + lane(
+                    a,
+                    16,
+                    2 * k + 1,
+                    true,
+                ) * lane(b, 16, 2 * k + 1, true),
+            )
+            for k in 0..8
+        ],
+        32,
+    )
+    same("maddwd", w[8..12], want, case)
+
+fn run_dot4(a List[int], b List[int], acc List[int], case int) int
+    mut w := cat([a, b, acc, [0, 0, 0, 0]])
+    lane_probe_dot4(mut w)
+    mut vals := List[int]()
+    for j in 0..8
+        mut s := lane(acc, 32, j, true)
+        for t in 0..4
+            s += lane(a, 8, 4 * j + t, false) * lane(b, 8, 4 * j + t, true)
+        vals.push(wrap32(s))
+    same("dot4", w[12..16], words_of(vals, 32), case)
+
+fn run_hsum(a List[int], case int) int
+    mut w := cat([a, [0]])
+    lane_probe_hsum(mut w)
+    mut s := 0
+    for j in 0..8
+        s += lane(a, 32, j, true)
+    if w[4] != s
+        print("FAIL hsum case {case}: got {w[4]} want {s}")
+        return 1
+    0
+
+fn run_hsum8(vs List[int], case int) int
+    mut w := cat([vs, [0, 0, 0, 0]])
+    lane_probe_hsum8(mut w)
+    mut vals := List[int]()
+    for j in 0..8
+        mut s := 0
+        for k in 0..8
+            s += lane(vs[4 * j..4 * j + 4], 32, k, true)
+        vals.push(wrap32(s))
+    same("hsum8", w[32..36], words_of(vals, 32), case)
+
+fn main()
+    mut st := 12345
+    mut fails := 0
+    mut n := 0
+    for case in 0..140
+        a := make(4, case, mut st)
+        b := make(4, case / 7 + case, mut st)
+        acc := make(4, case % 5, mut st)
+        vs := make(32, case, mut st)
+        for h in 0..2
+            fails += run_widen(h, false, a, case)
+            fails += run_widen(h, true, a, case)
+        fails += run_maddubs(a, b, case)
+        fails += run_maddwd(a, b, case)
+        fails += run_dot4(a, b, acc, case)
+        fails += run_hsum(a, case)
+        fails += run_hsum8(vs, case)
+        n += 1
+    if fails == 0
+        print("lane_wide: {n} cases match the scalar definitions")
+    else
+        print("lane_wide: {fails} failures")
