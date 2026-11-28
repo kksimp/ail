@@ -1128,6 +1128,40 @@ fn main()
         print(area(k, 4))
 ```
 
+**native.inline.2** — A function value passed for a `fn` parameter of a
+function that works on `std.lane` values (a lane type is among the types of its
+values, or of the function value's own) is inlined: the call is made to a copy
+of that function made for the function value's code, where each call of the
+parameter is a direct call of that code, copied in whatever its size. This
+holds when the argument is a function literal or a declared function used as
+a value (`type.fn.2`) and the call names it, directly or through a parameter
+another such copy was made for; any other argument stays an indirect call. A
+callee with a lane type among its parameters or its result, no loop and at most
+200 instructions is also copied into its callers, at any call and outside the
+growth budget of `native.inline.1`. Results never differ: this changes where
+the code runs, not what it does. A function over no lane type is left as it is.
+`AIL_OPT_OFF=specialise` turns the copies off. *(ADR 1332)*
+
+```ail rules=native.inline.2
+struct U8x32
+    w0 int
+    w1 int
+
+fn halve(v U8x32) U8x32
+    U8x32(w0: v.w0 / 2, w1: v.w1 / 2)
+
+fn sum_of(xs List[int], unpack fn(U8x32) U8x32) int
+    mut s := 0
+    for x in xs
+        r := unpack(U8x32(w0: x, w1: x + 2))
+        s = s + r.w0 + r.w1
+    s
+
+fn main()
+    print(sum_of([2, 4, 6], halve))                              # 15
+    print(sum_of([2, 4, 6], |v U8x32| U8x32(w0: v.w0, w1: 0)))   # 12
+```
+
 **native.map.1** — A lookup in a `Map` or `Set` (`m.get(k)`, `m[k]`,
 `m.get_or(k, d)`, `m.contains(k)`, `m[k] op= v`, `m.push(k, x)`) makes no
 call when it hits at once. For a key stored as a word (`int`, `bool`, `char`,
