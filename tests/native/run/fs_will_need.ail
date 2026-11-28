@@ -1,0 +1,21 @@
+# std.fs.42 (ADR 1331): `fs.will_need(view, at, n)` is a paging hint on a mapped view; it never changes what the
+# view holds, and a range outside the view, a negative range and a copy (not a view) are clipped or ignored.
+fn main()
+    base := env.get("AIL_TEST_DIR") else return
+    root := "{base}/willneed"
+    fs.make_dir(root) else return
+    f := "{root}/w.bin"
+    fs.write_text(f, "xy".repeat(50000)) else return
+    b := fs.map(f) else err
+        print("failed {err.kind}")
+        return
+    fs.will_need(b, 0, b.len())
+    fs.will_need(b, 12345, 4096)
+    fs.will_need(b, -5, 10)
+    fs.will_need(b, 99990, 1000000)
+    fs.will_need(b, 200000, 5)
+    fs.will_need(b, 3, -1)
+    fs.will_need(b"copy", 0, 4)
+    print("len {b.len()} first {b[0] == 120} last {b[99999] == 121}")
+    again := fs.read_bytes(f) else return
+    print("same {again == b}")

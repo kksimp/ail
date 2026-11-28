@@ -1720,6 +1720,25 @@ fn fs_map(path str, at str) str
     os_succeed()
     str_at(s)
 
+## `fs.will_need(b, at, n)` (std.fs.42, ADR 1331): asks the system to page in the `n` bytes of the view `b`
+## from `at` before they are touched (`madvise` with `MADV_WILLNEED`, which on macOS also starts the file read).
+## The range is clipped to the view, widened to whole pages, and a refusal is ignored: it never changes a
+## result. Windows has no call that fits a view of this kind, so there it does nothing.
+fn fs_will_need(b str, at int, n int)
+    len := load64(str_addr(b))
+    mut lo := at
+    if lo < 0
+        lo = 0
+    mut hi := at + n
+    if hi > len
+        hi = len
+    if n <= 0 or lo >= hi or target() == 3
+        return
+    page := os_pick(4096, 16384, 16384)
+    first := (str_addr(b) + 16 + lo) / page * page
+    last := (str_addr(b) + 16 + hi + page - 1) / page * page
+    syscall(os_pick(28, 233, 75), first, last - first, 3, 0, 0, 0)
+
 ## `fs.map` on Windows (ADR 1016, amended 2026-11-10): a read-only view of
 ## the `size` bytes of the open file `fd`, as the address of a string object,
 ## or 0 when the system gave no view (the caller copies the file instead).
