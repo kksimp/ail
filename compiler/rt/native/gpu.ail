@@ -30,13 +30,18 @@ GS_NSEL := 13
 GS_POOL := 14
 GS_NPOOL := 15
 GS_MIN := 16
-GS_WORDS := 18
+GS_SEEN := 18
+GS_NSEEN := 19
+GS_TMP := 20
+GS_WORDS := 21
 ## Selectors kept (name address, selector) and scratch buffers kept (capacity, buffer, in use).
 GPU_SEL_MAX := 128
 GPU_POOL_MAX := 64
 ## Pipelines kept (source address, pipeline, width) and weight buffers kept (address, length, sample, buffer).
 GPU_PSO_MAX := 64
 GPU_BUF_MAX := 512
+## Content hashes of long lists seen once (a ring): a list is kept only when it is seen again unchanged.
+GPU_SEEN_MAX := 64
 ## A loop of fewer iterations stays on the CPU.
 GPU_MIN_N := 4096
 ## Call block words: n, entry name, source, argument count, status, then (kind, value) pairs.
@@ -53,7 +58,9 @@ GPU_MAX_ARGS := 24
 fn gpu_state() int
     mut st := load64(global(GPU_ST))
     if st == 0
-        st = mem_alloc(8 * GS_WORDS)
+        # A heap block, so the collector scans it: the kept `bytes` addresses in its buffer table
+        # keep those objects alive and their addresses cannot be recycled (std.gpu.6).
+        st = alloc(8 * GS_WORDS, KIND_LDATA)
         store64(global(GPU_ST), st)
     if load64(st) == 0
         store64(st, if gpu_init(st) then 1 else 2)
@@ -108,7 +115,8 @@ fn gpu_init(st int) bool
     store64(st + 8 * GS_PSO, mem_alloc(8 * 3 * GPU_PSO_MAX))
     store64(st + 8 * GS_POOL, mem_alloc(8 * 3 * GPU_POOL_MAX))
     store64(st + 8 * GS_MIN, gpu_min_n())
-    store64(st + 8 * GS_BUF, mem_alloc(8 * 4 * GPU_BUF_MAX))
+    store64(st + 8 * GS_BUF, alloc(8 * 4 * GPU_BUF_MAX, KIND_LDATA))
+    store64(st + 8 * GS_SEEN, mem_alloc(8 * 2 * GPU_SEEN_MAX))
     true
 
 fn gpu_selector(st int, name str) int
@@ -263,17 +271,21 @@ GK_F32 := 3
 GK_OUT := 4
 GK_KEEP := 5
 
-## A hash of every eighth word of a list's data.
-fn gpu_list_hash(data int, n int) int
+## Two independent hashes of every word of a list's data (a content key; no word is skipped, so a
+## changed list never matches a kept buffer). The first is returned, the second stored at `out`.
+fn gpu_list_hash(data int, n int, out int) int
     mut s := n
-    mut i := 0
-    while i < n
-        s = s * 1099511628211 + load64(data + 8 * i)
-        i += 8
+    mut t := n + 7
+    for i in 0..n
+        w := load64(data + 8 * i)
+        s = s * 1099511628211 + w
+        t = (t + w) * 6364136223846793005 + 1442695040888963407
+    store64(out, t)
     s
 
-## A list of `float` as an `f32` buffer argument. A long list (a table that does not change between
-## calls) is converted once and kept while its address, length and hash stay the same.
+## A list of `float` as an `f32` buffer argument. A long list is looked up by its content, not its
+## address (an address can be recycled by a different list), and kept only once it has been seen twice
+## unchanged, so activations that change on every call never fill the cache (std.gpu.6).
 fn gpu_arg_list(h int, xs List[int])
     if load64(h + 8 * GC_OK) == 0
         return
@@ -283,28 +295,40 @@ fn gpu_arg_list(h int, xs List[int])
     data := load64(p + 16)
     long := n >= 4096
     mut hash := 0
+    mut hash2 := 0
+    mut keep := false
     if long
-        hash = gpu_list_hash(data, n)
+        hash = gpu_list_hash(data, n, st + 8 * GS_TMP)
+        hash2 = load64(st + 8 * GS_TMP)
         tab := load64(st + 8 * GS_BUF)
         cnt := load64(st + 8 * GS_NBUF)
         for i in 0..cnt
             e := tab + 32 * i
-            if load64(e) == p and load64(e + 8) == -n and load64(e + 16) == hash
+            if load64(e + 8) == -n and load64(e + 16) == hash and load64(e) == hash2
                 gpu_push(h, GK_KEEP, load64(e + 24))
                 return
-    buf := if long then gpu_buffer(st, 4 * n + 4) else gpu_scratch(st, 4 * n + 4)
+        seen := load64(st + 8 * GS_SEEN)
+        for i in 0..GPU_SEEN_MAX
+            if load64(seen + 16 * i) == hash and load64(seen + 16 * i + 8) == hash2
+                keep = true
+        if not keep
+            at := load64(st + 8 * GS_NSEEN)
+            store64(seen + 16 * (at % GPU_SEEN_MAX), hash)
+            store64(seen + 16 * (at % GPU_SEEN_MAX) + 8, hash2)
+            store64(st + 8 * GS_NSEEN, at + 1)
+    buf := if keep then gpu_buffer(st, 4 * n + 4) else gpu_scratch(st, 4 * n + 4)
     if buf == 0
         store64(h + 8 * GC_OK, 0)
         return
     dst := gpu_msg(st, buf, "contents", 0, 0, 0, 0)
     for i in 0..n
         storef32(dst + 4 * i, loadf(data + 8 * i))
-    if long
+    if keep
         tab := load64(st + 8 * GS_BUF)
         cnt := load64(st + 8 * GS_NBUF)
         if cnt < GPU_BUF_MAX
             e := tab + 32 * cnt
-            store64(e, p)
+            store64(e, hash2)
             store64(e + 8, -n)
             store64(e + 16, hash)
             store64(e + 24, buf)
@@ -355,7 +379,9 @@ fn gpu_arg_bytes(h int, b str)
         store64(e + 16, sample)
         store64(e + 24, buf)
         store64(st + 8 * GS_NBUF, cnt + 1)
-    gpu_push(h, GK_KEEP, buf)
+        gpu_push(h, GK_KEEP, buf)
+        return
+    gpu_push(h, GK_BUF, buf)
 
 fn gpu_arg_int(h int, v int)
     gpu_push(h, GK_INT, v)

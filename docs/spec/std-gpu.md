@@ -58,7 +58,7 @@ fn main() ! gpu.GpuError
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
 kernel over `n` threads: `float` lists become `f32` buffers, `bytes` are copied once and
-kept, a struct argument's `int` and `float` fields and the lists' lengths are
+kept (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
 constants, and the result is the list of the kernel's results. The result then differs
 from the CPU's by `f32` rounding (ADR 0247), and an `int` computation that would trap on
 the CPU (overflow, division by zero) is not trapped. The loop is offloaded only when `n`

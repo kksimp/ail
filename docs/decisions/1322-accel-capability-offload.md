@@ -30,3 +30,13 @@ Only `float` results over `float` lists, `bytes`, and `int`/`float` scalars (str
 Measured on the Mac, a dispatch costs more than a CPU loop of fewer than about 4096 passes, so the minimum is 4096
 instead of 256; `AIL_GPU_MIN=N` changes it for measurement. The host also caches Objective-C selectors and reuses
 scratch buffers between dispatches.
+
+## Amendment 2026-11-28 (kksimp/ail#1623 item 6)
+
+The kept-buffer table keyed a long `float` list by address, length and a hash of every eighth word, so a recycled
+address whose sampled words matched served a stale buffer, and activations filled the 512 slots. A long list is now
+keyed by its length and two hashes over all its words, and is kept only when seen a second time unchanged (a ring of
+64 hashes records the first sighting), so activations that change each call never take a slot. A `bytes` argument stays
+keyed by address, length and a sample, but the state block and the table are now collector-scanned heap blocks, so a
+kept object stays alive and its address cannot be reused. A `bytes` buffer that finds the table full is released after
+the call instead of leaking. Rejected: hashing all of a `bytes` weight on every call (hundreds of MB per token).
