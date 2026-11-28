@@ -1560,6 +1560,29 @@ fn main()
     print(w[1..].dot_u4i8(x[2..]))       # 3*3 + 4*4 = 25
 ```
 
+**type.bytes.24** — *(experimental)* `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` on two `bytes` are the
+exact integer sums of a row of GGUF blocks of that format (`w`) against the `i8` activations `x`, one `int` a block in a
+`List[int]`; the scales are not read, the caller multiplies them in. A Q4_0 block is 18 bytes (a 2-byte scale, then 16
+bytes: weight `j` the low nibble of byte `j`, weight `j + 16` the high nibble) against 32 bytes of `x`, and its sum is
+`(nib - 8) * x` over its 32 weights. A Q8_0 block is 34 bytes (a scale, then 32 `i8` weights) against 32 bytes, and its
+sum is `w * x`. A Q4_K super-block is 144 bytes (`d` and `dmin`, 12 bytes of packed 6-bit scales `sc[j]` and mins `m[j]`
+for the 8 sub-blocks as `ggml` packs them, then 128 bytes where chunk `c` of 32 bytes holds sub-block `2c` in its low
+nibbles and `2c + 1` in its high nibbles) against 256 bytes of `x` (sub-block `j` meets `x[32j..32j + 32]`); it gives
+two numbers, `sum_j sc[j] * dot_j` and `sum_j m[j] * xsum_j`, where `dot_j` is the sum of nibble times `x` and `xsum_j` the
+sum of `x` of sub-block `j`. `w` must be a whole number of blocks and `x` 32 bytes (256 for Q4_K) a block, else a trap.
+Sums are exact on every target. Slices of variables and of fields are read in place. *(ADR 1336)*
+
+```ail rules=type.bytes.24
+fn main()
+    q4 := bytes.from_list([(if k < 2 then 0 else 0x99).to_u8() for k in 0..18])
+    q8 := bytes.from_list([(if k < 2 then 0 else 2).to_u8() for k in 0..34])
+    x := bytes.from_list([(3).to_u8() for _k in 0..32])
+    print(q4.dot_q4_0(x))                # 32 weights of (9 - 8) * 3 = [96]
+    print(q8.dot_q8_0(x))                # 32 weights of 2 * 3 = [192]
+    both := q4.concat(q4)
+    print(both[18..].dot_q4_0(x))        # the second block: [96]
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
