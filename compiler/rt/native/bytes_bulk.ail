@@ -1,0 +1,89 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Bulk binary reads and pushes (type.bytes.24-25, issue #1663): `b.f64s_le(at, n)`
+## and its kin give a list of `n` numbers, and `xs.push_f64s_le(ys)` adds the
+## little-endian bytes of a whole list. Every target is little-endian, so a list of
+## `float` (8 bytes an element, the bits of the double) and a list of `int` are
+## the same bytes as the data: one copy. A `List[f32]` keeps its elements widened
+## to doubles, so `f32` is a tight convert loop. The caller checked the range.
+
+## The `n` numbers of 8 bytes each at `at` in `b`, as a list of 8-byte elements
+## (`f64s_le` and `i64s_le`).
+fn bytes_bulk_words(b str, at int, n int) List[int]
+    xs := list_alloc(n, 8)
+    q := list_addr(xs)
+    copy_list(load64(q + 16), str_addr(b) + 16 + at, 8 * n)
+    store64(q, n)
+    xs
+
+## `b.f32s_le(at, n)`: each single widened to a `float` in its 8-byte element.
+fn bytes_bulk_f32s(b str, at int, n int) List[int]
+    xs := list_alloc(n, 8)
+    q := list_addr(xs)
+    d := load64(q + 16)
+    s := str_addr(b) + 16 + at
+    mut i := 0
+    while i + 4 <= n
+        storef(d + 8 * i, loadf32(s + 4 * i))
+        storef(d + 8 * i + 8, loadf32(s + 4 * i + 4))
+        storef(d + 8 * i + 16, loadf32(s + 4 * i + 8))
+        storef(d + 8 * i + 24, loadf32(s + 4 * i + 12))
+        i += 4
+    while i < n
+        storef(d + 8 * i, loadf32(s + 4 * i))
+        i += 1
+    store64(q, n)
+    xs
+
+## `b.i32s_le(at, n)`: each 4 bytes sign-extended to an `int`, two to a load.
+fn bytes_bulk_i32s(b str, at int, n int) List[int]
+    xs := list_alloc(n, 8)
+    q := list_addr(xs)
+    d := load64(q + 16)
+    s := str_addr(b) + 16 + at
+    mut i := 0
+    while i + 2 <= n
+        w := load64(s + 4 * i)
+        store64(d + 8 * i, w.shl(32).shr(32))
+        store64(d + 8 * i + 8, w.shr(32))
+        i += 2
+    if i < n
+        store64(d + 8 * i, bytes_bulk_i32_at(s + 4 * i))
+    store64(q, n)
+    xs
+
+## The signed 32-bit number at `p`, from single bytes (the last element, where a
+## word load could run past the data).
+fn bytes_bulk_i32_at(p int) int
+    v := load8(p) + load8(p + 1).shl(8) + load8(p + 2).shl(16) + load8(p + 3).shl(24)
+    v.shl(32).shr(32)
+
+## `out.push_f64s_le(xs)` and `out.push_i64s_le(xs)`: the 8-byte elements of `xs`
+## at the end of the `List[u8]` `out`.
+fn bytes_bulk_push_words(out List[int], xs List[int])
+    p := list_addr(xs)
+    n := load64(p)
+    if n == 0
+        return
+    d := bytes_conv_room(out, 8 * n)
+    copy_list(d, load64(p + 16), 8 * n)
+
+## `out.push_f32s_le(xs)`: each element rounded to a single, 4 bytes an element.
+fn bytes_bulk_push_f32s(out List[int], xs List[int])
+    p := list_addr(xs)
+    n := load64(p)
+    if n == 0
+        return
+    d := bytes_conv_room(out, 4 * n)
+    s := load64(p + 16)
+    mut i := 0
+    while i + 4 <= n
+        storef32(d + 4 * i, loadf(s + 8 * i))
+        storef32(d + 4 * i + 4, loadf(s + 8 * i + 8))
+        storef32(d + 4 * i + 8, loadf(s + 8 * i + 16))
+        storef32(d + 4 * i + 12, loadf(s + 8 * i + 24))
+        i += 4
+    while i < n
+        storef32(d + 4 * i, loadf(s + 8 * i))
+        i += 1
