@@ -1,0 +1,44 @@
+# Dot of a list of floats with half-precision numbers in bytes (ADR 1331): widening the halves into a list first
+# (`b.f16_le(i)` per element) and `dot`, against `xs.dot_f16_le(b)` over whole operands and over windows read in
+# place (one head of a key cache). Prints ns per multiply-add for each length.
+# `ail build tools/perfbench/micro/dot_f16.ail -o dot_f16 && ./dot_f16`.
+use std.time
+
+fn widen(b bytes) List[float]
+    mut out := List[float]()
+    for i in 0..b.len() / 2
+        out.push(b.f16_le(2 * i))
+    out
+
+fn fill(n int, seed int) List[float]
+    mut x := seed
+    mut xs := List[float]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push(((x >> 20) & 1048575).to_float() / 1048576.0 - 0.5)
+    xs
+
+fn main()
+    for n in [64, 128, 1024, 4096, 262144]
+        q := fill(n, 3)
+        mut hb := List[u8]()
+        for x in fill(n, 5)
+            hb.push_f16_le(x)
+        h := bytes.from_list(hb)
+        reps := 50000000 / n
+        mut keep := 0.0
+        t0 := time.mono_ns()
+        for _r in 0..reps
+            keep += q.dot(widen(h))
+        t1 := time.mono_ns()
+        for _r in 0..reps
+            keep += q.dot_f16_le(h)
+        t2 := time.mono_ns()
+        for _r in 0..reps
+            keep += q[0..n].dot_f16_le(h[0..2 * n])
+        t3 := time.mono_ns()
+        work := (reps * n).to_float()
+        wide_ns := (t1 - t0).to_float() / work
+        dot_ns := (t2 - t1).to_float() / work
+        win_ns := (t3 - t2).to_float() / work
+        print("n={n} widen+dot {wide_ns} dot_f16_le {dot_ns} window {win_ns} speedup {wide_ns / dot_ns} ({keep > 1.0e300})")

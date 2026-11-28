@@ -88,3 +88,19 @@ fn Lower.assign_after_rhs(
             )
             true
         _ => false
+
+## Method receiver order (ADR 0131, extended to method calls): in
+## `self.xs.push(self.m())` the arguments are evaluated first and the
+## receiver is reached after them, so a call that rebuilds `xs` doesn't
+## leave the method acting on the old list. `r` is the receiver as first
+## lowered; the result is it again, or (a field path touched by an argument
+## call) the receiver read anew. Indexed receivers keep `r`, so an index
+## with effects is never evaluated twice.
+fn Lower.recv_after_args(mut self, recv ast.Expr, args List[ast.Arg], r Val) Val?
+    p := place_path(recv) else return r
+    if p.len() < 2 or p.contains("[]")
+        return r
+    for a in args
+        if self.rhs_touches(a.value, p)
+            return deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    r

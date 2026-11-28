@@ -1,0 +1,71 @@
+# type.bytes.22 (ADR 1331): `xs.dot_f16_le(b)` is `xs.dot(ys)` where `ys` holds the half-precision numbers of `b`
+# widened to doubles: the same order (std.tensor.5), the same bits, on every target and for every length, with
+# either operand a slice read in place. The printed sums are numpy's, computed in that order.
+fn wild(n int, seed int) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = (x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
+        m := ((x >> 20) & 1048575).to_float() / 1048576.0 - 0.5
+        e := (x >> 44) & 15
+        mut v := m
+        for _j in 0..e
+            v = v * 2.0
+        out.push(v)
+    out
+
+fn pack(xs List[float]) bytes
+    mut b := List[u8]()
+    for x in xs
+        b.push_f16_le(x)
+    bytes.from_list(b)
+
+fn widen(b bytes) List[float]
+    mut out := List[float]()
+    for i in 0..b.len() / 2
+        out.push(b.f16_le(2 * i))
+    out
+
+struct Cache
+    k bytes
+    hd int
+
+fn head(c Cache, q List[float], t int) float
+    q[0..c.hd].dot_f16_le(c.k[2 * t * c.hd..2 * (t + 1) * c.hd])
+
+fn main()
+    mut bad := 0
+    for n in 0..70
+        q := wild(n, 7 + n)
+        h := pack(wild(n, 99 + n))
+        if q.dot_f16_le(h) != q.dot(widen(h))
+            bad += 1
+            print("differs at {n}")
+    for n in [255, 256, 257, 1000, 4096]
+        q := wild(n, 3)
+        h := pack(wild(n, 4))
+        if q.dot_f16_le(h) != q.dot(widen(h))
+            bad += 1
+            print("differs at {n}")
+    print("bad {bad}")
+    # A window of each operand, in place.
+    q := wild(300, 11)
+    h := pack(wild(300, 12))
+    w := widen(h)
+    print(q[20..120].dot_f16_le(h[100..300]) == q[20..120].dot(w[50..150]))
+    print(q[..0].dot_f16_le(h[..0]))
+    # One head of a key cache.
+    c := Cache(k: pack(wild(64, 5)), hd: 16)
+    qq := wild(16, 6)
+    print(head(c, qq, 0) == qq.dot(widen(c.k)[..16]))
+    print(head(c, qq, 3) == qq.dot(widen(c.k)[48..64]))
+    # A `List[f32]` rounds the sum to f32 once.
+    f := [1.0.to_f32(), 2.0.to_f32(), 0.5.to_f32()]
+    print(f.dot_f16_le(b"\x00\x3c\x00\x40\x00\x38"))
+    # Sums of the numbers 1, 2, 3, ... against halves of 1.5 and 0.1 (numpy).
+    ramp := [(i + 1).to_float() for i in 0..37]
+    ones := pack([1.5 for _i in 0..37])
+    tenth := pack([0.1 for _i in 0..37])
+    print(ramp.dot_f16_le(ones))
+    print(ramp.dot_f16_le(tenth))
+    print(wild(40, 1).dot_f16_le(pack(wild(40, 2))))

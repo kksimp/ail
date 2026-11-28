@@ -281,6 +281,10 @@ fn Lower.gen_tuple_eq(mut self, fkey str, t Ty, xs List[Ty])
     jump(yes, [])
     end_eq(fkey, yes, no)
 
+## The index of a flat enum value as an `int` (the same register, retyped).
+fn Lower.index_reg(mut self, x int) int
+    emit(inst(-1, "copy", [x]), Ty.Int)
+
 fn Lower.elem_lt(mut self, t Ty, x int, y int) int
     if t == Ty.Str
         c := call("rt.str_cmp", [x, y], Ty.Int)
@@ -290,6 +294,10 @@ fn Lower.elem_lt(mut self, t Ty, x int, y int) int
         return op("lt", [c, konst(0, Ty.Int)], Ty.Bool)
     if self.structural(t) or t.elem() != none
         return call(self.lt_fn(t), [x, y], Ty.Bool)
+    if enum_name(t) != none
+        # A flat enum is its variant index in an `int` register, typed as the enum, which `lt`
+        # rejects: compare the indexes (expr.cmp.1).
+        return op("lt", [self.index_reg(x), self.index_reg(y)], Ty.Bool)
     if t == Ty.Float
         # `x < y`, or `y` is NaN and `x` is not.
         below := op("flt", [x, y], Ty.Bool)

@@ -11,6 +11,7 @@ pub struct codegen.Target  ## The registers a target lets the allocator use, bes
     pub int_callee List[int]
     pub float_caller List[int]
     pub float_callee List[int]
+    pub vec_callee List[int]  ## Callee-saved vector registers a `Vec2` or `Vec4` may also take (its whole register saved in the prologue):
     pub int_args List[int]  ## The registers the first integer and float arguments arrive in.
     pub float_args List[int]
     pub div_regs List[int]  ## The registers a `div` or `rem` overwrites (x86-64 `idiv` and `mul`
@@ -74,4 +75,4 @@ pub fn codegen.wrap_block(f mir.Func, order List[int], dom mir.Doms, blocks List
 pub fn codegen.div_magic(d int) List[int]  ## Division by the constant `d` (3 <= d < 2^31) with a multiply, after
 ```
 
-trimmed to fit 2000 tokens (~1509); dropped: private items
+trimmed to fit 2000 tokens (~1550); dropped: private items

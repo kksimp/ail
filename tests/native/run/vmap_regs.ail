@@ -1,0 +1,43 @@
+# native.vec.5: a vectorised loop with eight broadcast multipliers and an accumulator keeps all of them in
+# vector registers (the allocator may use the callee-saved ones for vectors, ADR 1330). The sums are those of
+# the scalar loop, for every length around the vector passes.
+fn axpy8(mut gs List[float], q List[float], xs List[List[float]], b int)
+    n := gs.len()
+    q0 := q[0]
+    q1 := q[1]
+    q2 := q[2]
+    q3 := q[3]
+    q4 := q[4]
+    q5 := q[5]
+    q6 := q[6]
+    q7 := q[7]
+    x0 := xs[b]
+    x1 := xs[b + 1]
+    x2 := xs[b + 2]
+    x3 := xs[b + 3]
+    x4 := xs[b + 4]
+    x5 := xs[b + 5]
+    x6 := xs[b + 6]
+    x7 := xs[b + 7]
+    for t in 0..n
+        gs[t] = gs[t]
+            + q0 * x0[t]
+            + q1 * x1[t]
+            + q2 * x2[t]
+            + q3 * x3[t]
+            + q4 * x4[t]
+            + q5 * x5[t]
+            + q6 * x6[t]
+            + q7 * x7[t]
+
+fn main()
+    q := [0.5, 1.5, 2.0, 0.25, 3.0, 1.0, 0.125, 4.0]
+    for n in [1, 2, 3, 4, 5, 6, 7, 8, 11, 17]
+        xs := [[((c * 7 + t) % 13).to_float() * 0.5 for t in 0..n] for c in 0..8]
+        mut gs := [t.to_float() for t in 0..n]
+        axpy8(mut gs, q, xs, 0)
+        axpy8(mut gs, q, xs, 0)
+        mut total := 0.0
+        for v in gs
+            total += v
+        print("{n}: {gs[0]} {gs[n - 1]} {total}")
