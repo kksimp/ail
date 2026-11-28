@@ -1,0 +1,52 @@
+## Lane values of std.lane (ADR 1332, spec std.lane.*): a call of a lane operation that has a vector form is lowered
+## here instead of as a call of its AIL body. The operands are read as four words each (`load`), made one `Vec4` by
+## `lpack`, combined by the vector op, and the result is cut back into four words (`lext`) and stored in a new
+## struct object. Scalar replacement (`sroa.ail`) removes the objects, `lanefuse.ail` cancels an `lpack` of the
+## four `lext` of one vector, and what is left of a chain of lane operations is one vector register. A lane value
+## that is stored in a list or passed to a call that is not inlined is still the struct, so every result is right.
+use ast
+
+## Whether `n` names one of the lane structs.
+fn is_lane_struct(n str) bool
+    n.ends_with(".U8x32")
+        or n.ends_with(".I8x32")
+        or n.ends_with(".I16x16")
+        or n.ends_with(".I32x8")
+
+## The vector op of a lane method that needs one operand `o` of the receiver's type, as a MIR op name.
+fn lane_binop(name str) str
+    match name
+        "bit_and" => "vand"
+        "bit_or" => "vor"
+        "bit_xor" => "vxor"
+        _ => ""
+
+## `recv.name(args)` on a lane struct `s` when `name` has a vector form; none otherwise.
+fn Lower.lane_call(mut self, s str, name str, r Val, args List[ast.Arg], npos ast.Pos) Val?
+    if not is_lane_struct(s)
+        return none
+    mop := lane_binop(name)
+    if mop == "" or args.len() != 1 or args[0].label != none or args[0].mutable
+        return none
+    o := lower_value(args[0].value, r.ty)?
+    x := op(mop, [self.lane_vec(r.id), self.lane_vec(o.id)], Ty.Vec4)
+    Val(id: self.lane_obj(r.ty, x), ty: r.ty)
+
+## The four words of the struct `obj` as one `Vec4`.
+fn Lower.lane_vec(mut self, obj int) int
+    mut ws := List[int]()
+    for k in 0..4
+        ws.push(self.load(obj, k, Ty.Int))
+    op("lpack", ws, Ty.Vec4)
+
+## A new struct of type `t` holding the four 64-bit lanes of `x`.
+fn Lower.lane_obj(mut self, t Ty, x int) int
+    mut ws := List[int]()
+    for k in 0..4
+        mut i := inst(-1, "lext", [x])
+        i.imm = k
+        ws.push(emit(i, Ty.Int))
+    obj := call("rt.obj_new", [konst(32, Ty.Int), konst(OBJ_STRUCT, Ty.Int)], t)
+    for k in 0..4
+        self.store(obj, k, ws[k])
+    obj

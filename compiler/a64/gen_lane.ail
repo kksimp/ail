@@ -43,19 +43,6 @@ fn Gen.lane_mem(mut self, load bool, t int, i mir.Inst)
 
 fn Gen.lane_inst(mut self, i mir.Inst)
     match i.op
-        "lpack2" =>
-            d := out_fpr(i.dst, X0)
-            a.fmov_dx(d, gpr(i.arg(0), S0))
-            a.lins_hi(d, gpr(i.arg(1), S1))
-            self.put_vec(i.dst, d)
-        "lext" =>
-            xa := self.vpr(i.arg(0), X0)
-            d := out_gpr(i.dst, S1)
-            if i.imm == 1
-                a.umov_hi(d, xa)
-            else
-                a.fmov_xd(d, xa)
-            put_gpr(i.dst, d)
         "lload" =>
             d := out_fpr(i.dst, X0)
             self.lane_mem(true, d, i)
@@ -67,29 +54,6 @@ fn Gen.lane_inst(mut self, i mir.Inst)
             d := out_fpr(i.dst, X0)
             a.lmovi16b(d, i.imm)
             self.put_vec(i.dst, d)
-        "lwid2" =>
-            xa := self.vpr(i.arg(0), X0)
-            d := out_fpr(i.dst, X0)
-            if i.imm == 0
-                a.vushll(d, xa)
-            elif i.imm == 1
-                a.vushll_hi(d, xa)
-            elif i.imm == 2
-                a.vsshll(d, xa)
-            else
-                a.vsshll_hi(d, xa)
-            self.put_vec(i.dst, d)
-        "lsaddlp" =>
-            xa := self.vpr(i.arg(0), X0)
-            d := out_fpr(i.dst, X0)
-            a.lsaddlp4s(d, xa)
-            self.put_vec(i.dst, d)
-        "lsum4" =>
-            xa := self.vpr(i.arg(0), X0)
-            d := out_gpr(i.dst, S1)
-            a.vsaddlv4s(X0, xa)
-            a.fmov_xd(d, X0)
-            put_gpr(i.dst, d)
         "lshl" | "lshr" | "lashr" =>
             xa := self.vpr(i.arg(0), X0)
             d := out_fpr(i.dst, X0)
@@ -112,13 +76,5 @@ fn Gen.lane_inst(mut self, i mir.Inst)
                         1 => a.lsqadd16b(d, xa, xb)
                         _ => a.lsqadd8h(d, xa, xb)
                 "ltbl" => a.ltbl(d, xa, xb, 1)
-                "lmul8h" => a.lmul8h(d, xa, xb)
-                "luzp" => a.luzp8h(d, xa, xb, i.imm)
-                "lsmull" =>
-                    if i.imm == 0
-                        a.lsmull4s(d, xa, xb)
-                    else
-                        a.lsmull2_4s(d, xa, xb)
-                "laddp4" => a.laddp4s(d, xa, xb)
                 _ => unreachable("a64: the lane op {i.op}")
             self.put_vec(i.dst, d)

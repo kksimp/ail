@@ -39,7 +39,7 @@ pub fn split_vec4(f0 Func) Func
             if i.op == "vend"
                 continue
             if is_lane_op(i.op) and lane_wide(was, i)
-                split_lane(mut g, i, mut upper, mut out)
+                split_lane_ops(mut g, i, mut upper, mut out)
                 continue
             if not vec4_inst(was, i)
                 out.push(i)
@@ -54,6 +54,8 @@ pub fn split_vec4(f0 Func) Func
                 hs := upper.get(i.arg(0)) else i.arg(0)
                 out.push(inst(both, "vor", [i.arg(0), hs]))
                 out.push(inst(i.dst, "vsign", [both]))
+            elif is_lane_split(i.op)
+                split_lane(mut g, mut out, mut upper, i)
             elif i.op == "vldx" or i.op == "vstx"
                 idx := i.arg(1)
                 mut far := plus16.get(idx) else -1
@@ -93,7 +95,7 @@ pub fn split_vec4(f0 Func) Func
 
 ## Whether `i` makes, stores or tests a `Vec4`.
 fn vec4_inst(was List[bool], i Inst) bool
-    if i.op == "vsign"
+    if i.op == "vsign" or i.op == "lhsum" or i.op == "lext"
         return i.arg(0) < was.len() and was[i.arg(0)]
     if i.dst >= 0
         return i.dst < was.len() and was[i.dst]
