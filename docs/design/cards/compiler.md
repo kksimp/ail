@@ -42,7 +42,7 @@ tests: 12 (`ail test` lists them)
 
 ## load (179 items)
 
-## mir (1041 items)
+## mir (1067 items)
 
 ## msl (26 items)
 
@@ -58,6 +58,6 @@ tests: 12 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (160 items)
+## x64 (161 items)
 
 trimmed to fit 4000 tokens (~300); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
