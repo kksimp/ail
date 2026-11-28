@@ -44,6 +44,35 @@ fn Gen.put_vec(mut self, v int, x int)
     elif is_reg(l) and l - FB != x
         a.vmov(l - FB, x)
 
+## `v` into register `t`.
+fn Gen.vload_into(mut self, v int, t int)
+    r := self.vpr(v, t)
+    if r != t
+        a.vmov(t, r)
+
+## `vfma` (a, b, c): `a * b + c` on both lanes with one rounding, as `fmla`, which adds into its destination:
+## `c` goes to an accumulator that is neither `a`'s nor `b`'s register, then `fmla acc, a, b`. With `a` and `b`
+## both outside registers, and the result too, the accumulator is v29, saved on the stack around it.
+fn Gen.vfma_inst(mut self, i mir.Inst)
+    xa := self.vpr(i.arg(0), X0)
+    xb := self.vpr(i.arg(1), X1)
+    d := out_fpr(i.dst, X0)
+    mut acc := d
+    if d == xa or d == xb
+        acc = if xa != X0 and xb != X0 then X0 else X1
+    if acc == xa or acc == xb
+        a.str_q_pre(29, SP)
+        self.sp_shift += 16
+        self.vload_into(i.arg(2), 29)
+        a.vfmla(29, xa, xb)
+        self.put_vec(i.dst, 29)
+        self.sp_shift -= 16
+        a.ldr_q_post(29, SP)
+        return
+    self.vload_into(i.arg(2), acc)
+    a.vfmla(acc, xa, xb)
+    self.put_vec(i.dst, acc)
+
 ## `vldx`/`vstx`: the 16 bytes at element `index + fimm` of `base`, register `t`; with `imm` 1 the index is a
 ## byte offset, read with the register-offset form (a shifted `add` before each access costs about half the
 ## loop's speed on Apple cores, ADR 1142).
@@ -64,6 +93,9 @@ fn Gen.vec_elems(mut self, load bool, t int, i mir.Inst)
     self.vec_mem(load, t, S1, 8 * i.elem_off())
 
 fn Gen.vec_inst(mut self, i mir.Inst)
+    if i.op == "vfma"
+        self.vfma_inst(i)
+        return
     match i.op
         "vldx" =>
             d := out_fpr(i.dst, X0)

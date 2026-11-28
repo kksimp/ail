@@ -25,6 +25,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_sum16"
         or name == "rt.vec_sum16_32"
         or name == "rt.vec_dot16"
+        or name == "rt.vec_dot16x2"
         or name == "rt.vec_dot16h"
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
@@ -54,6 +55,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_sum16_32" => kernel_sum16(mut a, true)
         "rt.vec_dot16" => kernel_dot16(mut a, false)
         "rt.vec_dot16h" => kernel_dot16(mut a, true)
+        "rt.vec_dot16x2" => kernel_dot16x2(mut a)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
         "rt.vec_dot_u4i8" => kernel_dot_u4i8(mut a)
@@ -750,6 +752,37 @@ fn kernel_dot16(mut a Asm, half bool)
     a.vop("fadd", 1, 1, 3)
     a.vop("fadd", 0, 0, 1)
     a.faddp_d(0, 0)
+    a.ret()
+
+## `rt.vec_dot16x2(p, q, r, n, out)` (type.coll.38, ADR 1329): `rt.vec_dot16` of `p` with `q` and of `p` with `r`
+## at once, the two sums stored at `out` and `out + 8`; each row's products and sums are those of
+## `rt.vec_dot16`, bit for bit. The 16 partial sums of `q` are in v16..v23 and those of `r` in v24..v31
+## (v8..v15 are callee-saved), v0..v2 are scratch. x0 = p, x1 = q, x2 = r, x3 = n (a multiple of 16, not 0),
+## x4 = out.
+fn kernel_dot16x2(mut a Asm)
+    for k in 0..16
+        a.vzero(16 + k)
+    top := a.label()
+    a.bind(top)
+    for k in 0..8
+        a.ldr_q_post(0, 0)
+        a.ldr_q_post(1, 1)
+        a.ldr_q_post(2, 2)
+        a.vop("fmul", 1, 0, 1)
+        a.vop("fadd", 16 + k, 16 + k, 1)
+        a.vop("fmul", 2, 0, 2)
+        a.vop("fadd", 24 + k, 24 + k, 2)
+    a.alu_ri("sub", 3, 3, 16)
+    a.cbnz(3, top)
+    for r in 0..2
+        b := 16 + 8 * r
+        for k in 0..4
+            a.vop("fadd", b + k, b + k, b + k + 4)
+        a.vop("fadd", b, b, b + 2)
+        a.vop("fadd", b + 1, b + 1, b + 3)
+        a.vop("fadd", b, b, b + 1)
+        a.faddp_d(b, b)
+        a.str_d(b, 4, 8 * r)
     a.ret()
 
 ## `rt.vec_dot_i8(p, q, n) int` and `rt.vec_dot_u8i8(p, q, n) int` (type.bytes.19, ADR 1324): the sum of the

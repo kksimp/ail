@@ -2045,6 +2045,23 @@ fn main()
     print(xs[..0].dot(ys[..0]))     # 0.0
 ```
 
+**type.coll.38** — `v.dot_rows(m, stride, n)` on `List[float]` and `List[f32]` is the list of the `n` dots of `v`
+with the rows of `m` that start `stride` elements apart: element `j` is `v.dot(m[j * stride..j * stride +
+v.len()])` (type.coll.36), with the same bits. The rows may overlap (`stride` below `v.len()`), and `stride` may
+be 0. `n` and `stride` below 0, or a last row that ends past the end of `m` (computed without overflow), trap;
+`n` 0 gives an empty list whatever `m` is. `v` and `m` written as slices of a variable or of a field are read in
+place, as for `dot`: `q[a..b].dot_rows(k[c..], stride, n)` makes no list but the result. The method does one
+call for all rows and works two rows at a time, so a short row costs less than a call of `dot`. *(ADR 1329)*
+
+```ail rules=type.coll.38
+fn main()
+    q := [1.0, 2.0]
+    m := [1.0, 1.0, 1.0, 2.0, 5.0, 5.0]
+    print(q.dot_rows(m, 2, 3))      # [3.0, 5.0, 15.0]
+    print(q.dot_rows(m[1..], 3, 1)) # [5.0]
+    print(q.dot_rows(m, 2, 0))      # []
+```
+
 The diagnostics for `m.get(k, d)`, `contains_key` and `items()` suggest
 `m.get_or(k, d)`, `contains`, and iterating `keys()` and indexing.
 

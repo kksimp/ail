@@ -1107,6 +1107,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1326](1326-bytes-packed-nibble-dot.md) | `w.dot_u4i8(x)` on `bytes`: exact dot product of packed 4-bit weights and `i8` activations, one call per block (`type.bytes.23`), experimental *(delegated)* | Accepted | 2026-11-28 |
 | [1327](1327-par-region-runners-caller-runs-chunks.md) | A parallel region: runners take chunks, the caller runs chunks, one wake, workers look before they sleep (`conc.par.22`) *(delegated)* | Accepted | 2026-11-28 |
 | [1328](1328-tensor-f32-matmul-register-blocked.md) | `Tensor[f32].matmul`: a register-blocked x86-64 kernel, same bits *(delegated)* | Accepted | 2026-11-28 |
+| [1329](1329-vector-offsets-fma-dot-rows.md) | Vector loops at a fixed offset and with `mul_add` (`native.vec.7`), and `v.dot_rows(m, stride, n)` (`type.coll.38`) *(delegated)* | Accepted | 2026-11-28 |
 | [1330](1330-vector-exp-and-vector-registers.md) | `exp` in vector lanes with the scalar bits, vectors in the callee-saved registers on x86-64, `ail perf --explain` on modules *(delegated)* | Accepted | 2026-11-28 |
 | [1331](1331-f16-stores-and-map-hints.md) | Half-precision stores (`push_f16_le`), `xs.dot_f16_le(b)` and `fs.will_need` for a model runner's KV cache *(delegated)* | Accepted | 2026-11-28 |
 | [1332](1332-std-lane-byte-lanes.md) | `std.lane`: fixed-width byte-lane values (ordinary std types, no syntax) so one AIL kernel covers every quantized format; plan in seven PRs *(delegated)* | Proposed | 2026-11-28 |
