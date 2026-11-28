@@ -1,0 +1,68 @@
+# Bulk binary reads and pushes (type.bytes.24-25): a run of numbers at once,
+# the same values as the scalar reads and pushes.
+fn main()
+    xs := [1.5, -2.25, 0.0, 1024.75, 3.0e300]
+    mut out := List[u8]()
+    out.push_f64s_le(xs)
+    b := bytes.from_list(out)
+    print(b.len())
+    print(b[..16].hex())
+    ys := b.f64s_le(0, 5)
+    print(ys == xs)
+    print(b.f64s_le(8, 2))
+    print(b.f64s_le(40, 0))
+    print(b.f64s_le(0, 0).len())
+    # The same bytes as one push at a time.
+    mut one := List[u8]()
+    for x in xs
+        one.push_f64_le(x)
+    print(bytes.from_list(one) == b)
+    # f32: narrowed on the way out, widened exactly on the way in.
+    fs := [0.5.to_f32(), -1.25.to_f32(), 100.0.to_f32()]
+    mut o32 := List[u8]()
+    o32.push_f32s_le(fs)
+    c := bytes.from_list(o32)
+    print(c.len())
+    print(c.hex())
+    print(c.f32s_le(0, 3) == fs)
+    print(c.f32s_le(4, 1)[0].to_float())
+    # Integers: 32-bit signed, 64-bit.
+    mut oi := List[u8]()
+    oi.push_i32_le(-2)
+    oi.push_i32_le(7)
+    oi.push_i32_le(-2147483648)
+    oi.push_i32_le(2147483647)
+    oi.push_i32_le(-1)
+    d := bytes.from_list(oi)
+    print(d.i32s_le(0, 5))
+    print(d.i32s_le(4, 2))
+    mut ow := List[u8]()
+    ow.push_i64s_le([-9000000000000, 5, 9223372036854775807])
+    e := bytes.from_list(ow)
+    print(e.len())
+    print(e.i64s_le(0, 3))
+    print(e.i64_le(8))
+    # After bytes already in the list, with big lists (growth, large copy).
+    mut big := List[u8]()
+    big.push_u8(7)
+    mut zs := List[float]()
+    for i in 0..1000
+        zs.push(i.to_float() * 0.5)
+    big.push_f64s_le(zs)
+    bb := bytes.from_list(big)
+    print(bb.len())
+    print(bb.f64s_le(1, 1000) == zs)
+    print(bb.f64s_le(1 + 8 * 999, 1)[0])
+    mut zi := List[int]()
+    for i in 0..300
+        zi.push(i * i - 5000)
+    mut oz := List[u8]()
+    oz.push_i64s_le(zi)
+    print(bytes.from_list(oz).i64s_le(0, 300) == zi)
+    mut o3 := List[u8]()
+    for i in 0..301
+        o3.push_i32_le(i * 1000 - 100000)
+    r := bytes.from_list(o3).i32s_le(0, 301)
+    print("{r[0]} {r[100]} {r[300]} {r.len()}")
+    # A slice reads in range.
+    print(b[8..24].f64s_le(0, 2))
