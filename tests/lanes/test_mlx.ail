@@ -1,0 +1,35 @@
+## MLX 4-bit group 64 and `dot_u4i8` on std.lane against scalar loops (ADR 1332 PR 7). `ail test tests/lanes/test_mlx.ail`.
+use qk
+
+@test fn mlx_variants_match_scalar()
+    for ng in [8, 16]
+        rows := 3
+        w := qk.rand_bytes(21 + ng, rows * ng * 32)
+        x := qk.rand_bytes(22 + ng, ng * 64)
+        xa := qk.mlx_arrange(x)
+        xs := qk.block_sums(x, 64)
+        want := qk.mlx_ref(w, rows, ng, x)
+        assert(qk.mlx_rows(w, rows, ng, xa, xs) == want)
+        assert(qk.mlx_rows_madd(w, rows, ng, xa, xs) == want)
+        assert(qk.mlx_rows8(w, rows, ng, xa, xs) == want)
+
+@test fn mlx_arrange_layout()
+    x := qk.rand_bytes(5, 128)
+    xa := qk.mlx_arrange(x)
+    for g in 0..2
+        for k in 0..32
+            assert(xa[64 * g + k] == x[64 * g + 2 * k])
+            assert(xa[64 * g + 32 + k] == x[64 * g + 2 * k + 1])
+
+@test fn dot_u4i8_lanes_matches_builtin()
+    for n in [16, 32, 64, 128]
+        for seed in 0..6
+            w := qk.rand_bytes(100 + seed, n + 64)
+            x := qk.rand_bytes(200 + seed, 2 * n + 64)
+            assert(qk.dot_u4i8_lanes(w[..n], x[..2 * n]) == w[..n].dot_u4i8(x[..2 * n]))
+            assert(
+                qk.dot_u4i8_lanes(
+                    w[5..5 + n],
+                    x[3..3 + 2 * n],
+                ) == w[5..5 + n].dot_u4i8(x[3..3 + 2 * n]),
+            )
