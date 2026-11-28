@@ -1,0 +1,37 @@
+# Reads of half-precision and bfloat16 numbers (ADR 1331): `b.bf16_le(at)` and `b.f16_le(at)` one at a time, a
+# 65,536-entry table in a list, and the bulk forms `b.bf16s_le(at, n)` and `b.f16s_le(at, n)` (a list a call). Prints ns
+# per number. `ail build tools/perfbench/micro/half_read.ail -o half_read && ./half_read`.
+use std.time
+fn main()
+    mut xs := List[u8]()
+    for i in 0..4096
+        xs.push_u16_le((i * 2654435761) % 65536)
+    b := bytes.from_list(xs)
+    mut tab := List[float]()
+    for i in 0..65536
+        tab.push(0.0)
+    reps := 20000
+    mut keep := 0.0
+    t0 := time.mono_ns()
+    for _r in 0..reps
+        for i in 0..4096
+            keep += b.bf16_le(2 * i)
+    t1 := time.mono_ns()
+    for _r in 0..reps
+        for i in 0..4096
+            keep += b.f16_le(2 * i)
+    t2 := time.mono_ns()
+    for _r in 0..reps
+        for i in 0..4096
+            keep += tab[b.u16_le(2 * i)]
+    t3 := time.mono_ns()
+    for _r in 0..reps
+        w := b.bf16s_le(0, 4096)
+        keep += w[5]
+    t4 := time.mono_ns()
+    for _r in 0..reps
+        w := b.f16s_le(0, 4096)
+        keep += w[5]
+    t5 := time.mono_ns()
+    n := (reps * 4096).to_float()
+    print("bf16_le {(t1 - t0).to_float() / n} f16_le {(t2 - t1).to_float() / n} table {(t3 - t2).to_float() / n} bf16s {(t4 - t3).to_float() / n} f16s {(t5 - t4).to_float() / n} {keep > 1.0e300}")

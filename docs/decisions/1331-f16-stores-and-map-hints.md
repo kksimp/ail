@@ -22,6 +22,24 @@ A pure-AIL model runner keeps its key and value cache as `List[float]`: 114.7 KB
 - **`fs.unmap(view)`** (std.fs.44, #1645; the coordinator chose this form for the designer): the range is mapped again, anonymous and with no access, so the file's pages and the file are released and a stale copy of the `bytes` faults instead of reading freed memory. The address range stays reserved (it holds no memory), which keeps it safe without collector support. A view is recognised by a tag the map writes in its head block, so a `bytes` that is no view is left alone. Windows does nothing.
 - **Not done here: a writable `fs.map_shared` (#1645).** It needs a mutable buffer type that `bytes` is not: a core type, for the designer after 0.3.
 
+## Amendment 2026-11-28: fast reads of half-precision numbers
+
+ail-llm measured `b.bf16_le(at)` at about 9 ns against 1 ns for a table lookup. The cause was the widening itself: `rt.bytes_conv_f32_bits` allocated 8 bytes to turn a single's bits into a `float`, for both `bf16_le` and the normal numbers of `f16_le`. Now:
+
+- **Scalar reads** (`bytes_conv_f16_bits`, new `bytes_conv_bf16_bits`) are integer arithmetic on the double's bits (`bits_float`): a normal number rebiases its exponent, a subnormal is its mantissa times a power of two (exact), an all-ones exponent maps to 2047. No allocation: about 2 ns a read (a 65,536-entry table is about 1 ns, and its 512 KB evicts the cache in a hot kernel).
+- **`b.f16s_le(at, n)` and `b.bf16s_le(at, n)`** (type.bytes.26) give a `List[float]` of a run: one range test and one call, and a vector kernel (`rt.vec_f16w`, `rt.vec_bf16w`: `vcvtph2ps` or `vpmovzxwd`+`vpslld` then `vcvtps2pd` on x86-64; `fcvtl`/`fcvtl2` or `shll`/`shll2` then `fcvtl` on ARM64) for blocks of 8. About 1 ns a number including the list. A kernel's AIL body is its definition. NaN payloads: the hardware widening quiets a signaling NaN and the arithmetic does not, so the payload of a NaN read is not defined (type.bytes.20).
+- Rejected: **a table inside the runtime** (the cache cost above), and **bulk forms returning `List[f32]`** (ail-llm's lists are `List[float]` today; the packed `List[f32]` is a separate change).
+
+| Read | before | after |
+|---|---|---|
+| `b.bf16_le(at)` | 9 ns | 2.0 ns |
+| `b.f16_le(at)` | 9 ns | 2.2 ns |
+| table lookup `tab[b.u16_le(at)]` | | 0.9 ns |
+| `b.bf16s_le(at, 4096)` per number | | 1.0 ns |
+| `b.f16s_le(at, 4096)` per number | | 0.95 ns |
+
+(`tools/perfbench/micro/half_read.ail`, x86-64 Linux cloud Xeon.) Tests: `bytes_f16_bulk` (all 65,536 patterns against numpy's float16 and the hardware's single-precision read), `bytes_f16_bulk_trap`; the existing `bytes_f16` golden is unchanged. The ARM64 kernels are untested here (no ARM64 runner); their encodings were checked with llvm-mc.
+
 ## Measurements
 
 x86-64 Linux (cloud Xeon, one core), `tools/perfbench/micro/dot_f16.ail`, ns per multiply-add (widening each half with `f16_le` into a list, then `dot`, against `dot_f16_le`):
