@@ -564,6 +564,30 @@ fn main()
     print(row([i for i in 0..12], 3))
 ```
 
+**native.bce.20** — In a counted loop (native.bce.1), the test of a `bytes` read
+(`b.u8(at)`, `b.u32_le(at)` and the other reads of `type.bytes.15`) is one more
+access the guard covers, when `b` is defined outside the loop and `at` is the
+counter `i`, a value `a` fixed in the loop, a constant, or `a + i`. The guard
+tests `0 <= at` and `at + w <= b.len()` (`w` the read's width in bytes) for
+every pass the loop's bound allows, and the copy of the loop runs without the
+test and without the overflow check of `a + i`. A loop that would read past
+the end, or below 0, runs with its tests and traps (`type.bytes.15`) where it
+did, with the same range in the message, after the same effects.
+`AIL_OPT_OFF=bytesbce` keeps the tests. *(ADR 1330)*
+
+```ail rules=native.bce.20
+fn row(a bytes, b bytes, base int, n int) int
+    mut s := 0
+    for i in 0..n
+        s += a.u8(base + i) * b.i8(i)
+    s
+
+fn main()
+    a := bytes.zeros(64)
+    b := bytes.zeros(32)
+    print(row(a, b, 8, 32))
+```
+
 **native.promote.1** — In a counted loop (native.bce.1) that has no loop inside
 it, whose every operation is unchecked (no trap can happen in it) and calls
 nothing, the elements `xs[x + k]` it assigns, with `xs` and `x` unchanged by
