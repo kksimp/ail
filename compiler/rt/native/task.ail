@@ -825,6 +825,15 @@ fn par_log(n int, work int, w int, chunks int)
 ## The chunks are not queued: one runner per worker the region uses, less the
 ## caller when it is the main thread, takes chunks from the group (conc.par.22).
 fn par_start(id int, env int, lo int, hi int, work int) int
+    par_start_in(id, env, lo, hi, work, false)
+
+## `par_start` for a region whose trap must leave the caller to run the block in order
+## (a split loop, conc.par.20: the tail's output before the trap): the main thread
+## runs no chunk of it, so a trap is always a worker's and ends the chunk only.
+fn par_start_held(id int, env int, lo int, hi int, work int) int
+    par_start_in(id, env, lo, hi, work, true)
+
+fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     p := pool()
     atomic_add(p + P_REGION, 1)
     store64(p + P_LASTREG, time_mono_ns())
@@ -836,8 +845,10 @@ fn par_start(id int, env int, lo int, hi int, work int) int
     size := (n + chunks - 1) / chunks
     chunks = (n + size - 1) / size
     par_log(n, work, w, chunks)
-    grp := alloc(8 * chunks + 48, KIND_ENV)
+    grp := alloc(8 * chunks + 56, KIND_ENV)
     store64(grp, chunks)
+    if held
+        store64(g_held(grp), 1)
     if target() == 3
         store64(grp + 8 + 8 * chunks, win_tick())
     for c in 0..chunks
@@ -851,7 +862,7 @@ fn par_start(id int, env int, lo int, hi int, work int) int
         store64(rec + T_IDX, c)
         store64(grp + 8 + 8 * c, rec)
     # The main thread runs chunks in `par_wait`; a worker that waits for the region sleeps.
-    mut runners := if worker_index() < 0 then w - 1 else w
+    mut runners := if worker_index() < 0 and not held then w - 1 else w
     if runners > chunks
         runners = chunks
     for _ in 0..runners
@@ -874,6 +885,10 @@ fn g_fin(grp int) int
 
 fn g_sleep(grp int) int
     grp + 40 + 8 * load64(grp)
+
+## 1 when the main thread runs no chunk of the group (`par_start_held`).
+fn g_held(grp int) int
+    grp + 48 + 8 * load64(grp)
 
 ## A runner (`PAR_RUNNER`) on worker `idx`: take chunks of the group in its first
 ## argument and run each as a task of its own, until none is left. A trap in a chunk
@@ -937,7 +952,7 @@ fn par_wait(grp int) bool
     p := pool()
     n := load64(grp)
     k := worker_index()
-    if k < 0
+    if k < 0 and atomic_load(g_held(grp)) == 0
         while true
             c := atomic_add(g_next(grp), 1)
             if c >= n
