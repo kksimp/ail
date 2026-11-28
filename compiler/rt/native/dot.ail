@@ -37,3 +37,76 @@ fn vec_dot16(p int, q int, n int) float
     s := alloc(128, KIND_ATOMIC)
     vec_sum16(p, q, n, s)
     (loadf(s) + loadf(s + 16)) + (loadf(s + 8) + loadf(s + 24))
+
+## `v.dot_rows(m, stride, n)` (type.coll.38): the `n` dots of the `xn` elements at `xs[xo..]` with the rows
+## `ys[yo + j * stride ..][..xn]`, in a new list, each the value `list_dot` gives for that row (`single` 1: an
+## `f32` list, each one rounded to `f32`). The rows must lie inside the `yn` elements from `yo`: `n` and `stride`
+## are not negative, and the last row ends at `(n - 1) * stride + xn` at most (checked without overflow). The
+## calls of `dot` are made here, once the operands are checked once, so a short row costs no call of its own.
+fn list_dot_rows(
+    xs List[int],
+    xo int,
+    xn int,
+    ys List[int],
+    yo int,
+    yn int,
+    stride int,
+    n int,
+    single int,
+    head str,
+    tail str,
+) List[int]
+    fits := n == 0
+        or (n > 0 and stride >= 0 and xn <= yn and (stride == 0 or n - 1 <= (yn - xn) / stride))
+    if not fits
+        flush()
+        out_str(head)
+        out_str("`dot_rows` needs ")
+        out_int(n)
+        out_str(" rows of ")
+        out_int(xn)
+        out_str(" elements at stride ")
+        out_int(stride)
+        out_str(", which do not fit in ")
+        out_int(yn)
+        out_str(" elements\n")
+        trap_tail(tail)
+        trace_frames(tail)
+        flush_to(2)
+        sys_exit(1)
+    out := list_new(n)
+    store64(list_addr(out), n)
+    d := load64(list_addr(out) + 16)
+    p := load64(list_addr(xs) + 16) + 8 * xo
+    q := load64(list_addr(ys) + 16) + 8 * yo
+    body := xn / 16 * 16
+    mut j := 0
+    if body > 0
+        # Two rows at a time in the kernel; the sums land in a small block that the rows' tails then extend.
+        both := alloc(16, KIND_ATOMIC)
+        while j + 2 <= n
+            r0 := q + 8 * j * stride
+            r1 := r0 + 8 * stride
+            vec_dot16x2(p, r0, r1, body, both)
+            dot_rows_put(d, j, loadf(both), p, r0, body, xn, single)
+            dot_rows_put(d, j + 1, loadf(both + 8), p, r1, body, xn, single)
+            j += 2
+    while j < n
+        s := list_dot(xs, xo, ys, yo + j * stride, xn)
+        storef(d + 8 * j, if single == 1 then f32_round(s) else s)
+        j += 1
+    out
+
+## Element `j` of the result at `d`: the sum `acc` of the first `body` products of the row at `r` and `p`, then
+## the products up to `xn` added in order, as `list_dot` does.
+fn dot_rows_put(d int, j int, acc float, p int, r int, body int, xn int, single int)
+    mut s := acc
+    for i in body..xn
+        s = s + loadf(p + 8 * i) * loadf(r + 8 * i)
+    storef(d + 8 * j, if single == 1 then f32_round(s) else s)
+
+## The sums of `rt.vec_dot16` for the rows at `q` and at `r` (each `n` doubles, `n` a multiple of 16, not 0) against
+## `p`, stored at `out` and `out + 8` (an assembled kernel on x86-64 and ARM64; this body is its definition).
+fn vec_dot16x2(p int, q int, r int, n int, out int)
+    storef(out, vec_dot16(p, q, n))
+    storef(out + 8, vec_dot16(p, r, n))

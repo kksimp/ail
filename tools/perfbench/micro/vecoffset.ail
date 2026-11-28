@@ -1,0 +1,66 @@
+# Vector loops at an offset, fused multiply-add loops and batched dots (ADR 1329): ns per element of the attention value
+# mix `out[i] += w * vc[b + i]`, the same with `mul_add`, an axpy with `mul_add`, and ns per row of 600 dots of 128
+# (a loop of `dot` against `dot_rows`). `ail build tools/perfbench/micro/vecoffset.ail -o vo && ./vo`.
+use std.time
+
+fn mix(mut out List[float], vc List[float], b int, w float)
+    for i in 0..out.len()
+        out[i] += w * vc[b + i]
+
+fn mix_fma(mut out List[float], vc List[float], b int, w float)
+    for i in 0..out.len()
+        out[i] = w.mul_add(vc[b + i], out[i])
+
+fn axpy_fma(mut c List[float], a List[float], b List[float], k float)
+    for i in 0..a.len()
+        c[i] = a[i].mul_add(k, b[i])
+
+fn scores_loop(q List[float], kc List[float], hd int, n int) List[float]
+    mut out := List[float]()
+    for j in 0..n
+        out.push(q[0..hd].dot(kc[j * hd..j * hd + hd]))
+    out
+
+
+fn main()
+    hd := 128
+    n := 600
+    vc := [1.0 + (x % 13).to_float() * 0.01 for x in 0..hd * n]
+    mut out := [0.0 for _ in 0..hd]
+    reps := 2000
+    mut best_mix := 1000000000000
+    mut best_fma := 1000000000000
+    mut best_axpy := 1000000000000
+    mut best_s := 1000000000000
+    mut best_r := 1000000000000
+    va := [1.0 for _ in 0..hd]
+    vb := [2.0 for _ in 0..hd]
+    q := [0.5 + (x % 5).to_float() for x in 0..hd]
+    mut sink := 0.0
+    for _ in 0..7
+        t0 := time.mono_ns()
+        for r in 0..reps
+            mix(mut out, vc, (r % n) * hd, 0.5)
+        best_mix = best_mix.min(time.mono_ns() - t0)
+        t1 := time.mono_ns()
+        for r in 0..reps
+            mix_fma(mut out, vc, (r % n) * hd, 0.5)
+        best_fma = best_fma.min(time.mono_ns() - t1)
+        t2 := time.mono_ns()
+        for r in 0..reps
+            axpy_fma(mut out, va, vb, 0.5)
+        best_axpy = best_axpy.min(time.mono_ns() - t2)
+        t3 := time.mono_ns()
+        for _ in 0..200
+            sink += scores_loop(q, vc, hd, n)[7]
+        best_s = best_s.min(time.mono_ns() - t3)
+        t4 := time.mono_ns()
+        for _ in 0..200
+            sink += q.dot_rows(vc, hd, n)[7]
+        best_r = best_r.min(time.mono_ns() - t4)
+    print("mix      {best_mix.to_float() / (reps * hd).to_float()} ns/elem")
+    print("mix_fma  {best_fma.to_float() / (reps * hd).to_float()} ns/elem")
+    print("axpy_fma {best_axpy.to_float() / (reps * hd).to_float()} ns/elem")
+    print("scores dot loop  {best_s.to_float() / (200 * n).to_float()} ns/row")
+    print("scores dot_rows  {best_r.to_float() / (200 * n).to_float()} ns/row")
+    print(out[3] + sink)
