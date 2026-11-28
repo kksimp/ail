@@ -1,5 +1,6 @@
-# std.fs.42 (ADR 1331): `fs.will_need(view, at, n)` is a paging hint on a mapped view; it never changes what the
-# view holds, and a range outside the view, a negative range and a copy (not a view) are clipped or ignored.
+# std.fs.42, std.fs.43 (ADR 1331): `fs.will_need(view, at, n)`, `fs.drop` and `fs.lock` are paging calls on a mapped
+# view; none changes what the view holds, and a range outside the view, a negative range and a copy (not a view) are
+# clipped or ignored. A lock may be refused (the limit on locked memory), so the test only needs it to answer.
 fn main()
     base := env.get("AIL_TEST_DIR") else return
     root := "{base}/willneed"
@@ -16,6 +17,22 @@ fn main()
     fs.will_need(b, 200000, 5)
     fs.will_need(b, 3, -1)
     fs.will_need(b"copy", 0, 4)
+    fs.drop(b, 0, 8192)
+    fs.drop(b, 90000, 1000000)
+    fs.drop(b"copy", 0, 4)
+    mut locked := true
+    fs.lock(b, 0, 4096) else err
+        locked = false
+    if locked
+        fs.unlock(b, 0, 4096) else err
+            print("unlock failed {err.kind}")
+    fs.lock(b, 500000, 10) else err
+        print("empty failed {err.kind}")
+    fs.lock(b, 0, 0) else err
+        print("empty failed {err.kind}")
+    fs.unlock(b, -5, -5) else err
+        print("empty failed {err.kind}")
+    print("lock answered")
     print("len {b.len()} first {b[0] == 120} last {b[99999] == 121}")
     again := fs.read_bytes(f) else return
     print("same {again == b}")
