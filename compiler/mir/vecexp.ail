@@ -1,0 +1,124 @@
+## `exp` in vector lanes (native.vec.7, ADR 1330): the operations of `float_exp` (rt/native/math.ail, fdlibm's
+## e_exp.c), one for one, on every lane of a `Vec2` or `Vec4`, so a lane has the bits the scalar function gives.
+## The scalar function's branches become masks and selects, as the AVX2 kernel `rt.vec_exp` (x64/kernels.ail,
+## ADR 0876) does them: a lane with `|x| <= ln2 / 2` runs the general formula with `k = 0`, which is the same
+## number as the short path, and a lane with `|x| < 2^-28` gets `1 + x`. 2^k is built from the exponent bits:
+## `k` is the low mantissa bits of `k + 1.5 * 2^52`, an exact sum for an integral `|k| < 2^31`.
+##
+## A lane with `|x| >= 700` or a NaN is not computed here: the expansion returns a mask whose sign bit is set
+## in those lanes, and the vector pass that has one leaves the vector loops without writing anything
+## (vecmap.ail), so the scalar loop does that iteration with `float_exp`'s other paths.
+##
+## The lane operations that are new here, `vfcmp`, `vround` and `vshl`, are in mir.ail's table. A select is
+## `b ^ ((a ^ b) & mask)`, so it needs no operation of its own.
+
+## What `vexp_lanes` made: the lanes' `exp` and the mask of lanes it did not compute.
+struct VExp
+    value int
+    bad int
+
+## The bits of the doubles the expansion uses (the kernel's table, x64/kernels.ail).
+VE_ABS := 9223372036854775807
+VE_C700 := 4649368480934526976
+VE_TINY := 4481081629233643520
+VE_HALFLN2 := 4599914934686071279
+VE_LN2X1P5 := 4607361305248770931
+VE_ONE := 4607182418800017408
+VE_TWO := 4611686018427387904
+VE_HALF := 4602678819172646912
+VE_INVLN2 := 4609176140021203710
+VE_LN2HI := 4604418534311723008
+VE_LN2LO := 4461442080421002358
+VE_P1 := 4595172819793696062
+VE_P2 := -4654820494858601069
+VE_P3 := 4544508515198557740
+VE_P4 := -4702957295668925455
+VE_P5 := 4496342204012209360
+VE_NEG1 := -4616189618054758400
+## 1.5 * 2^52.
+VE_MAGIC := 4843621399236968448
+
+## `a < b`, `a <= b` and `a > b` for `vfcmp`'s `imm`: all ones in a lane where it holds (false for a NaN).
+VE_LT := 0
+VE_LE := 1
+VE_GT := 2
+
+## A vector with the 64 bits `bits` in every lane, made once in `pre` (`consts` remembers them).
+fn vexp_const(mut g Func, vt Ty, bits int, mut pre List[Inst], mut consts Map[int, int]) int
+    if c := consts.get(bits)
+        return c
+    k := new_val(mut g, Ty.Int)
+    pre.push(vmap_const(k, bits))
+    v := new_val(mut g, vt)
+    pre.push(inst(v, "vsplat", [k]))
+    consts[bits] = v
+    v
+
+fn vexp_op(mut g Func, vt Ty, op str, args List[int], imm int, mut out List[Inst]) int
+    d := new_val(mut g, vt)
+    mut i := inst(d, op, args)
+    i.imm = imm
+    out.push(i)
+    d
+
+## `mask ? a : b`, lane by lane.
+fn vexp_select(mut g Func, vt Ty, mask int, a int, b int, mut out List[Inst]) int
+    x := vexp_op(mut g, vt, "vxor", [a, b], 0, mut out)
+    y := vexp_op(mut g, vt, "vand", [x, mask], 0, mut out)
+    vexp_op(mut g, vt, "vxor", [b, y], 0, mut out)
+
+## The lanes of `exp(x)` for the vector `x` of type `vt` (`Vec2` or `Vec4`), the operations in `out` and the
+## constants in `pre`.
+fn vexp_lanes(mut g Func, vt Ty, x int, mut pre List[Inst], mut out List[Inst], mut consts Map[int, int]) VExp
+    ones := vexp_const(mut g, vt, -1, mut pre, mut consts)
+    zero := vexp_const(mut g, vt, 0, mut pre, mut consts)
+    one := vexp_const(mut g, vt, VE_ONE, mut pre, mut consts)
+    half := vexp_const(mut g, vt, VE_HALF, mut pre, mut consts)
+    # |x|, the lanes in range (`|x| < 700`, false for a NaN) and the others.
+    ab := vexp_op(mut g, vt, "vand", [x, vexp_const(mut g, vt, VE_ABS, mut pre, mut consts)], 0, mut out)
+    inr := vexp_op(mut g, vt, "vfcmp", [ab, vexp_const(mut g, vt, VE_C700, mut pre, mut consts)], VE_LT, mut out)
+    bad := vexp_op(mut g, vt, "vxor", [inr, ones], 0, mut out)
+    # k as a float: floor(x / ln2 + 0.5) above zero, ceil(x / ln2 - 0.5) below; 1 or -1 for |x| < 1.5 ln2; 0 for
+    # |x| <= ln2 / 2.
+    pos := vexp_op(mut g, vt, "vfcmp", [x, zero], VE_GT, mut out)
+    s1 := vexp_select(mut g, vt, pos, one, vexp_const(mut g, vt, VE_NEG1, mut pre, mut consts), mut out)
+    t0 := vexp_op(mut g, vt, "vfmul", [x, vexp_const(mut g, vt, VE_INVLN2, mut pre, mut consts)], 0, mut out)
+    up := vexp_op(mut g, vt, "vfadd", [t0, half], 0, mut out)
+    ka := vexp_op(mut g, vt, "vround", [up], 0, mut out)
+    dn := vexp_op(mut g, vt, "vfsub", [t0, half], 0, mut out)
+    kb := vexp_op(mut g, vt, "vround", [dn], 1, mut out)
+    k1 := vexp_select(mut g, vt, pos, ka, kb, mut out)
+    near := vexp_op(mut g, vt, "vfcmp", [ab, vexp_const(mut g, vt, VE_LN2X1P5, mut pre, mut consts)], VE_LT, mut out)
+    k2 := vexp_select(mut g, vt, near, s1, k1, mut out)
+    tiny_k := vexp_op(mut g, vt, "vfcmp", [ab, vexp_const(mut g, vt, VE_HALFLN2, mut pre, mut consts)], VE_LE, mut out)
+    k := vexp_select(mut g, vt, tiny_k, zero, k2, mut out)
+    # hi = x - k ln2hi, lo = k ln2lo, r = hi - lo, t = r r.
+    kh := vexp_op(mut g, vt, "vfmul", [k, vexp_const(mut g, vt, VE_LN2HI, mut pre, mut consts)], 0, mut out)
+    hi := vexp_op(mut g, vt, "vfsub", [x, kh], 0, mut out)
+    lo := vexp_op(mut g, vt, "vfmul", [k, vexp_const(mut g, vt, VE_LN2LO, mut pre, mut consts)], 0, mut out)
+    r := vexp_op(mut g, vt, "vfsub", [hi, lo], 0, mut out)
+    t := vexp_op(mut g, vt, "vfmul", [r, r], 0, mut out)
+    # q = t (p1 + t (p2 + t (p3 + t (p4 + t p5)))), c = r - q.
+    mut q := vexp_op(mut g, vt, "vfmul", [t, vexp_const(mut g, vt, VE_P5, mut pre, mut consts)], 0, mut out)
+    for p in [VE_P4, VE_P3, VE_P2, VE_P1]
+        s := vexp_op(mut g, vt, "vfadd", [q, vexp_const(mut g, vt, p, mut pre, mut consts)], 0, mut out)
+        q = vexp_op(mut g, vt, "vfmul", [t, s], 0, mut out)
+    c := vexp_op(mut g, vt, "vfsub", [r, q], 0, mut out)
+    # y = 1 - ((lo - r c / (2 - c)) - hi).
+    rc := vexp_op(mut g, vt, "vfmul", [r, c], 0, mut out)
+    d2 := vexp_op(mut g, vt, "vfsub", [vexp_const(mut g, vt, VE_TWO, mut pre, mut consts), c], 0, mut out)
+    dv := vexp_op(mut g, vt, "vfdiv", [rc, d2], 0, mut out)
+    y1 := vexp_op(mut g, vt, "vfsub", [lo, dv], 0, mut out)
+    y2 := vexp_op(mut g, vt, "vfsub", [y1, hi], 0, mut out)
+    y := vexp_op(mut g, vt, "vfsub", [one, y2], 0, mut out)
+    # y * 2^k: the exponent bits `(k + 1023) << 52`, `k` read off the sum with 1.5 * 2^52.
+    magic := vexp_const(mut g, vt, VE_MAGIC, mut pre, mut consts)
+    ks := vexp_op(mut g, vt, "vfadd", [k, magic], 0, mut out)
+    ki := vexp_op(mut g, vt, "visub", [ks, magic], 0, mut out)
+    kb1 := vexp_op(mut g, vt, "viadd", [ki, vexp_const(mut g, vt, 1023, mut pre, mut consts)], 0, mut out)
+    e := vexp_op(mut g, vt, "vshl", [kb1], 52, mut out)
+    yy := vexp_op(mut g, vt, "vfmul", [y, e], 0, mut out)
+    # |x| < 2^-28: 1 + x.
+    tn := vexp_op(mut g, vt, "vfcmp", [ab, vexp_const(mut g, vt, VE_TINY, mut pre, mut consts)], VE_LT, mut out)
+    sm := vexp_op(mut g, vt, "vfadd", [x, one], 0, mut out)
+    VExp(value: vexp_select(mut g, vt, tn, sm, yy, mut out), bad: bad)
