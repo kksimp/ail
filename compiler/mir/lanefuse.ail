@@ -1,0 +1,55 @@
+## `lpack` of the four `lext` of one vector, in order, is that vector (std.lane, ADR 1332): lane operations lower to
+## `lpack`, a vector op and four `lext` (`lower_lane.ail`), and once scalar replacement has removed the structs
+## between two operations, the second one's `lpack` reads the first one's `lext`. Every use of the `lpack` is
+## given the vector; the `lext` and the `lpack` are then unused and the dead-code pass removes them.
+
+fn lf_resolve(alias Map[int, int], v int) int
+    mut x := v
+    while alias.contains(x)
+        x = alias[x]
+    x
+
+pub fn lane_fuse(mut f Func)
+    # value -> (vector, lane) for each `lext`, in the order of the function's blocks (a use is in a block its
+    # definition dominates, so definitions come first).
+    mut from_vec := Map[int, int]()
+    mut from_lane := Map[int, int]()
+    mut alias := Map[int, int]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op == "lext"
+                from_vec[i.dst] = lf_resolve(alias, i.arg(0))
+                from_lane[i.dst] = i.imm
+            elif i.op == "lpack"
+                ws := i.operands()
+                mut same := ws.len() == 4
+                mut v := -1
+                for k in 0..ws.len()
+                    w := lf_resolve(alias, ws[k])
+                    if not from_vec.contains(w) or from_lane[w] != k
+                        same = false
+                        break
+                    if k == 0
+                        v = from_vec[w]
+                    elif from_vec[w] != v
+                        same = false
+                        break
+                if same
+                    alias[i.dst] = v
+    if alias.len() == 0
+        return
+    for b in 0..f.blocks.len()
+        mut kept := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "lpack" and alias.contains(i.dst)
+                continue
+            kept.push(i.with_args([lf_resolve(alias, a) for a in i.operands()]))
+        f.blocks[b].insts = kept
+        mut t := f.blocks[b].term
+        if t.cond >= 0
+            t.cond = lf_resolve(alias, t.cond)
+        if t.value >= 0
+            t.value = lf_resolve(alias, t.value)
+        for e in 0..t.args.len()
+            t.args[e] = [lf_resolve(alias, a) for a in t.args[e]]
+        f.blocks[b].term = t
