@@ -1999,7 +1999,9 @@ prints one line for each struct the program has a list of: whether such lists
 keep their elements in place ([native.flat.1](23-native.md)) or hold one object
 per element, and then the first reason found (the struct's shape, or the
 function and use that needs objects). Every claim cites its
-rule. `FILE` must pass `ail check`. The exit status is 0, or 2 for a bad call,
+rule. `FILE` must pass `ail check`, except that it may be a module with no
+`main` (`mod.main.1` is not held against it), so a function of a library can
+be explained. The exit status is 0, or 2 for a bad call,
 a file that does not check, or a `FN` the program does not have, which lists the
 functions it has. The wording is non-normative. *(ADR 1021)*
 
