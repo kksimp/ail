@@ -18,7 +18,7 @@ of them from one read of a weight.
 ## Decision
 
 - **Layout, `acts.block_i8(k)`** on `bytes` holding `t` tokens' `k` `i8` activations one after the other (`t` 1 to 16, `k` a
-  multiple of 4). The result has `tw * k` bytes, `tw` = 8 for up to 8 tokens and 16 for more: column group `c / 4` holds
+  multiple of 4). The result has `tw * k` bytes, `tw` = 4 for up to 4 tokens (xmm registers, one 16-byte load a step), 8 for up to 8 and 16 for more: column group `c / 4` holds
   `tw` lanes of 4 bytes, lane `l` the 4 columns `c..c + 3` of token `l` (0 past the last token). It is made once for a block
   and shared by every row of every matrix that takes those activations. The MLX evens-then-odds order is the caller's, as for
   `dot_u4i8`.
@@ -66,7 +66,8 @@ was measured there.
 ## Rejected alternatives
 
 - **A block that is always 16 lanes.** At 2 to 8 tokens the lanes past the last token cost compute that decode, memory
-  bound at one token, does not have: 8 lanes is the width for up to 8 tokens.
+  bound at one token, does not have: the width follows the token count (4, 8 or 16 lanes). Four lanes serve ail-llm's three
+  activation planes of one token (a product a plane, joined by shifts) without 5 idle lanes.
 - **Sums as `List[u32]` or `bytes` of `i32`.** `List[u32]` has no negative numbers, and `bytes` would be a fresh
   allocation a call (a row block is 10 KiB to 100 KiB) where the list is reused.
 - **`mut` argument for the output (`block_u4i8(w, xt, ..., mut out)`).** The first built-in method with one: new checker and

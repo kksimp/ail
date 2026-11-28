@@ -11,13 +11,13 @@ fn bblock_pack_check(acts str, k int) int
     0
 
 ## `acts.block_i8(k)`: `acts` is `t` vectors of `k` `i8` one after the other (`t` from 1 to 16, `k` a multiple of 4);
-## the result is the layout of the product, `tw` lanes (8, or 16 for more than 8 tokens) a column group: byte
+## the result is the layout of the product, `tw` lanes (4 for up to 4 tokens, 8 for up to 8, else 16) a column group: byte
 ## `c % 4` of lane `l` of column group `c / 4` (the 4 bytes at `(c / 4 * tw + l) * 4`) is column `c` of token
 ## `l`, and 0 for a lane past the last token.
 fn bblock_pack(acts str, k int) str
     src := str_addr(acts) + 16
     t := load64(str_addr(acts)) / k
-    tw := if t <= 8 then 8 else 16
+    tw := if t <= 4 then 4 else if t <= 8 then 8 else 16
     n := tw * k
     r := str_new(n, n)
     dst := r + 16
@@ -55,7 +55,7 @@ fn bblock_check(w str, xt str, rb int, g int, r0 int, r1 int) int
     if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * rb > load64(str_addr(w))
         return 2
     n := load64(str_addr(xt))
-    if n != 16 * rb and n != 32 * rb
+    if n != 8 * rb and n != 16 * rb and n != 32 * rb
         return 3
     if (r1 - r0) * (rb / g) * (n / (2 * rb)) > 134217728
         return 4
@@ -103,7 +103,9 @@ fn bblock_u4i8(out List[int], w str, xt str, rb int, g int, span int)
     step := g * tw
     for _row in 0..rows
         for grp in 0..groups
-            if tw == 8
+            if tw == 4
+                vec_blk_u4i8_4(wp + grp * g, xb + 2 * grp * step, o, g)
+            elif tw == 8
                 vec_blk_u4i8_8(wp + grp * g, xb + 2 * grp * step, o, g)
             else
                 vec_blk_u4i8_16(wp + grp * g, xb + 2 * grp * step, o, g)
@@ -125,6 +127,9 @@ fn bblock_body(p int, x int, o int, g int, tw int)
             s += (b & 15) * (if xl < 128 then xl else xl - 256)
             s += (b >> 4) * (if xh < 128 then xh else xh - 256)
         store64(o + 8 * t, s)
+
+fn vec_blk_u4i8_4(p int, x int, o int, g int)
+    bblock_body(p, x, o, g, 4)
 
 fn vec_blk_u4i8_8(p int, x int, o int, g int)
     bblock_body(p, x, o, g, 8)
