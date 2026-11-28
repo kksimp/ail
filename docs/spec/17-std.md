@@ -2823,8 +2823,8 @@ too. No file is held open, so the file may be renamed or removed meanwhile.
 
 **std.file.2** — `r.read(n int) bytes ! fs.IoError` returns up to `n` bytes
 from the position and moves it past them. It returns fewer than `n` only when
-the file ends, and empty bytes at the end. A negative `n` traps. A read of the
-reader's chunk or more is one read of the file, with no copy after it.
+the file ends, and empty bytes at the end. A negative `n` traps. A read of
+262144 bytes or more is one read of the file, with no copy after it.
 *(ADR 1071)*
 
 **std.file.3** — `r.read_exact(n int) bytes? ! fs.IoError` returns exactly `n`

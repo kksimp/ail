@@ -1648,13 +1648,20 @@ fn fs_read_range(path str, off int, len int, at str) str
         if r <= 0
             break
         n += r
-    # A read of 256 KiB or more is taken as part of a sequential stream, and
-    # the next range is asked for ahead (Linux `readahead`): a reader opens the
+    # A read of 64 KiB or more is taken as part of a sequential stream, and
+    # the next range is asked for ahead (Linux `readahead`, macOS `F_RDADVISE`): a reader opens the
     # file afresh for each part, so the kernel has no stream to extend, and the
     # disk would idle while the program uses the part (ail#1663). Not an error
     # if refused; it changes no result.
-    if n >= 262144 and n == want and (target() == 0 or target() == 1)
-        syscall(os_pick(187, 213, 0), fd, off + n, n, 0, 0, 0)
+    if n >= 65536 and n == want
+        if target() == 2
+            # macOS `fcntl(fd, F_RDADVISE, &radvisory)`: an `off_t` offset, then an `int` count.
+            ra := os_scratch(OS_TMP)
+            store64(ra, off + n)
+            store64(ra + 8, n.bit_and(2147483647))
+            syscall(92, fd, 44, ra, 0, 0, 0)
+        elif target() != 3
+            syscall(os_pick(187, 213, 0), fd, off + n, n, 0, 0, 0)
     os_close(fd)
     if r < 0
         os_fail_errno(r)

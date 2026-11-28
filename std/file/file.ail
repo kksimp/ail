@@ -18,6 +18,9 @@ use std.fs
 ## `MAX_CHUNK`, so a long file costs few opens.
 CHUNK := 65536
 
+## A read of this many bytes or more goes to the file in one piece.
+DIRECT := 262144
+
 ## The most one fetch of a sequential `Reader` takes.
 MAX_CHUNK := 1048576
 
@@ -66,9 +69,10 @@ pub fn open(path str) Reader ! fs.IoError
     Reader(path: path, base: 0, buf: first, at: 0, chunk: CHUNK)
 
 ## Fetches the next chunk after the one held.
-fn Reader.fill(mut self) ! fs.IoError
+fn Reader.fill(mut self, want int) ! fs.IoError
     next := self.base + self.buf.len()
-    self.buf = fs.read_range(self.path, next, self.chunk)?
+    size := if want > self.chunk then want else self.chunk
+    self.buf = fs.read_range(self.path, next, size)?
     self.base = next
     self.at = 0
     if self.chunk < MAX_CHUNK
@@ -84,7 +88,7 @@ pub fn Reader.read(mut self, n int) bytes ! fs.IoError
         self.at += n
         return out
     pos := self.base + self.at
-    if n >= self.chunk
+    if n >= DIRECT
         # A large read is one read of exactly what is asked from the position,
         # with no copy after it: what the buffer already holds is read again
         # from the file, which is cheaper than joining, and the kernel sees one
@@ -97,7 +101,7 @@ pub fn Reader.read(mut self, n int) bytes ! fs.IoError
     head := self.buf[self.at..self.buf.len()]
     self.at = self.buf.len()
     need := n - head.len()
-    self.fill()?
+    self.fill(need)?
     take := if need < self.buf.len() then need else self.buf.len()
     self.at = take
     if head.len() == 0
@@ -131,7 +135,7 @@ fn Reader.line(mut self, complete bool) str? ! fs.IoError
     mut parts := List[bytes]()
     while true
         if self.at >= self.buf.len()
-            self.fill()?
+            self.fill(0)?
             if self.buf.len() == 0
                 break
         size := self.buf.len()
