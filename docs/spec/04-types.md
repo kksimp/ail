@@ -1456,8 +1456,8 @@ reads; it traps when `x` is negative. *(ADR 1215)*
 IEEE 754 half-precision number, `b.bf16_le(at)` and `b.bf16_be(at)` as a bfloat16 (the
 high half of an `f32`). The result is a `float`, the half value widened exactly:
 subnormals, signed zeros, infinities and NaN keep their meaning. The bounds rule is that
-of `type.bytes.15`. There are no pushes for these kinds, and no `f16` or `bf16` type.
-*(ADR 1325)*
+of `type.bytes.15`. There is a push for `f16` (`type.bytes.21`) and none for `bf16`, and there is no `f16`
+or `bf16` type. *(ADR 1325, ADR 1331)*
 
 ```ail rules=type.bytes.20
 fn main()
@@ -1465,6 +1465,35 @@ fn main()
     print(b.f16_le(0))                   # 1.0
     print(b.f16_le(2))                   # -2.0
     print(b.bf16_le(0))                  # 0.0078125
+```
+
+**type.bytes.21** — `xs.push_f16_le(x)` and `xs.push_f16_be(x)` append to a `List[u8]` the 2 bytes of the
+IEEE 754 half-precision number nearest to the `float` `x`, least or most significant byte first, so that
+`b.f16_le(at)` reads back the rounded value. The rounding is to nearest, ties to even, done once from the
+`float` itself (not through `f32`): a value past 65519.99... gives an infinity, a value under half the smallest
+subnormal gives a zero with its sign, an infinity stays one and NaN stays a NaN of the same sign. It needs a `mut`
+list, as the pushes of `type.bytes.17` do. There is no `push_bf16_le`. Experimental in 0.3, as the other std
+additions after 0.2.0 are ([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1331)*
+
+**type.bytes.22** — `xs.dot_f16_le(b)` on a `List[float]` or `List[f32]` and a `bytes` of little-endian
+half-precision numbers (`type.bytes.20`) is `xs.dot(ys)` (`type.coll.36`) where `ys` holds the numbers of `b`
+widened exactly: the same order, the same rounding, so the same bits on every target and every vector unit. `b` must
+hold `2 * xs.len()` bytes, or the call traps. An operand written as a slice of a variable or of a field is read in
+place, as `dot`'s are (the bytes slice counts bytes): `q[a..b].dot_f16_le(kc[c..d])` checks both slices' bounds and
+makes no list or `bytes`. It lets a half-precision cache be read without widening it into a list first.
+Experimental in 0.3, as `type.bytes.21` is. *(ADR 1331)*
+
+```ail rules=type.bytes.21,type.bytes.22
+fn main()
+    mut b := List[u8]()
+    for x in [1.0, -2.0, 0.1, 65520.0]
+        b.push_f16_le(x)
+    h := bytes.from_list(b)
+    print(h.hex())                       # 003c00c0662e007c: 1.0, -2.0, 0.1, then an infinity
+    print(h.f16_le(4))                   # 0.0999755859375
+    q := [1.0, 2.0, 3.0, 4.0]
+    print(q.dot_f16_le(h))               # 1.0 - 4.0 + 0.2999267578125 + inf
+    print(q[..2].dot_f16_le(h[..4]))     # 1.0 - 4.0 = -3.0
 ```
 
 ```ail rules=type.bytes.15,type.bytes.16,type.bytes.17,type.bytes.18
@@ -1512,6 +1541,23 @@ fn main()
     print(w.dot_u8i8(x))                 # 3 + 8 + 1275 + 256 + 7 = 1549
     print(w[1..3].dot_i8(x[3..]))        # 2 * 2 - 1 * 1 = 3
     print(w[..0].dot_i8(x[..0]))         # 0
+```
+
+**type.bytes.23** — *(experimental)* `w.dot_u4i8(x)` on two `bytes` is the dot product of 4-bit
+weights packed two to a byte in `w` (`n` bytes) with the `2 * n` bytes of `x` read as `i8`: the sum over
+`k < n` of `lo(w[k]) * x.i8(k) + hi(w[k]) * x.i8(n + k)`, where `lo` and `hi` are the low and the high
+nibble as unsigned numbers (0 to 15). The sum is an exact `int`, as for `type.bytes.19`. `x` of another
+length than `2 * w.len()` traps. Slices of variables and of fields are read in place. Both usual
+layouts are one call: a GGUF Q4_0 or Q4_K block (weight `j` the low nibble of byte `j`, weight `j + 16` the
+high nibble) is `w[a..a + 16].dot_u4i8(x[c..c + 32])`, and an MLX row (weight `2k` the low nibble of byte
+`k`) takes its activations as the even ones followed by the odd ones, arranged once for all rows. *(ADR 1326)*
+
+```ail rules=type.bytes.23
+fn main()
+    w := b"\x21\x43"
+    x := b"\x01\x02\x03\x04"
+    print(w.dot_u4i8(x))                 # 1*1 + 3*2 + 2*3 + 4*4 = 29
+    print(w[1..].dot_u4i8(x[2..]))       # 3*3 + 4*4 = 25
 ```
 
 ## Characters
@@ -1774,7 +1820,7 @@ g[3][4] = "y"           # traps: g has no key 3
 
 **type.map.7** — When `m[k]` is the whole target of an arithmetic `op=`
 (`expr.op.2`) and `k` is missing, the operation starts from zero (`0`, `0.0`,
-or the sized type's zero) and inserts `k` at the end. Only the last step
+the sized type's zero, or a zero `BigInt`) and inserts `k` at the end. Only the last step
 defaults: `m[a][b] += 1` still needs `m[a]`. `V` is numeric, since `op=` needs
 an arithmetic type. *(ADR 0251)*
 
@@ -1973,6 +2019,23 @@ fn main()
     print(xs.dot(ys))               # 9.5
     print(xs[1..3].dot(ys[2..]))    # -3.0
     print(xs[..0].dot(ys[..0]))     # 0.0
+```
+
+**type.coll.38** — `v.dot_rows(m, stride, n)` on `List[float]` and `List[f32]` is the list of the `n` dots of `v`
+with the rows of `m` that start `stride` elements apart: element `j` is `v.dot(m[j * stride..j * stride +
+v.len()])` (type.coll.36), with the same bits. The rows may overlap (`stride` below `v.len()`), and `stride` may
+be 0. `n` and `stride` below 0, or a last row that ends past the end of `m` (computed without overflow), trap;
+`n` 0 gives an empty list whatever `m` is. `v` and `m` written as slices of a variable or of a field are read in
+place, as for `dot`: `q[a..b].dot_rows(k[c..], stride, n)` makes no list but the result. The method does one
+call for all rows and works two rows at a time, so a short row costs less than a call of `dot`. *(ADR 1329)*
+
+```ail rules=type.coll.38
+fn main()
+    q := [1.0, 2.0]
+    m := [1.0, 1.0, 1.0, 2.0, 5.0, 5.0]
+    print(q.dot_rows(m, 2, 3))      # [3.0, 5.0, 15.0]
+    print(q.dot_rows(m[1..], 3, 1)) # [5.0]
+    print(q.dot_rows(m, 2, 0))      # []
 ```
 
 The diagnostics for `m.get(k, d)`, `contains_key` and `items()` suggest

@@ -54,6 +54,10 @@ STD_FUNCTIONS := [
         "symlink",
         "truncate",
         "sync",
+        "will_need",
+        "drop",
+        "lock",
+        "unlock",
         "watch",
         "write_at",
         "write_bytes",
@@ -343,6 +347,17 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text, Ty.Int, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Bytes))
     if key == "fs.map"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Bytes))
+    # std.fs.42 (ADR 1331): a paging hint on a view, no result.
+    if key == "fs.will_need"
+        return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Unit)
+    if key == "fs.drop"
+        return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Unit)
+    # std.fs.43 (ADR 1331): lock the pages of a range in memory, or let them go.
+    if key == "fs.lock" or key == "fs.unlock"
+        return StdSig(
+            params: [Ty.Bytes, Ty.Int, Ty.Int],
+            ret: self.fails_with("fs.IoError", Ty.Unit),
+        )
     # std.fs.39-41 (ADR 1252): changes under a directory.
     if key == "fs.watch"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Conc("Channel", text)))
