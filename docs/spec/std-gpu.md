@@ -54,13 +54,33 @@ fn main() ! gpu.GpuError
     print(a.read_f32(4))
 ```
 
+**std.gpu.7** — `Device.run_all(jobs List[Job]) ! GpuError` runs every `Job(p, bufs, consts, n)` of `jobs` in order in one
+command buffer and waits once, so a pass of many small kernels costs one wait instead of one each. A dispatch sees what
+the ones before it wrote; a job of `n` 0 is skipped; a failure is a `GpuError` that starts `std.gpu.5`. *(kksimp/ail#1649)*
+
+```ail rules=std.gpu.7 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    src := "#include <metal_stdlib>\nusing namespace metal;\nkernel void twice(device float* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = a[i] * 2.0f; }"
+    a := dev.buffer(16)?
+    a.write_f32([1.0, 2.0, 3.0, 4.0])
+    p := dev.pipeline(src, "twice")?
+    job := gpu.Job(p: p, bufs: [a], consts: [], n: 4)
+    dev.run_all([job, job])?
+    print(a.read_f32(4))
+```
+
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
-`[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` and its
+`[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
-kernel over `n` threads: `float` lists become `f32` buffers, `bytes` are copied once and
-kept, a struct argument's `int` and `float` fields and the lists' lengths are
-constants, and the result is the list of the kernel's results. The result then differs
-from the CPU's by `f32` rounding (ADR 0247), and an `int` computation that would trap on
+kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le` or `i64_le`) are copied once and
+kept (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
+constants, and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
+from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and denormal handling, and an `int` computation that would trap on
 the CPU (overflow, division by zero) is not trapped. The loop is offloaded only when `n`
 is at least 4096 (`AIL_GPU_MIN=N` sets another minimum); if Metal is missing, the kernel does not compile or the run fails, the
 comprehension runs on the CPU as it was written, and no later loop retries a failed

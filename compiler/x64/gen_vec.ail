@@ -118,7 +118,31 @@ fn lane_opcode(op str) int
         "vor" => 235
         _ => 239
 
+## `vfma` (a, b, c): `a * b + c` in each lane with one rounding, `a` copied to xmm14 and `vfmadd213pd`
+## (FMA3 is in the x86-64-v3 baseline). `c` is read from its register or its slots.
+fn Gen.vfma_inst(mut self, i mir.Inst)
+    wide := f.vals[i.dst].is_vec4()
+    xa := self.vreg(i.arg(0), X0)
+    xb := self.vreg(i.arg(1), X1)
+    if xa != X0
+        if wide
+            a.vmov_rr256(X0, xa)
+        else
+            a.vmov_rr(X0, xa)
+    c := i.arg(2)
+    l := loc[c]
+    if is_reg(l)
+        a.vfmadd213pd_rr(X0, xb, l - codegen.FLOAT_BASE, wide)
+    elif wide
+        a.vfmadd213pd_rm(X0, xb, self.vslot4(l), true)
+    else
+        a.vfmadd213pd_rm(X0, xb, self.vslot(l), false)
+    self.put_vec(i.dst, X0)
+
 fn Gen.vec_inst(mut self, i mir.Inst)
+    if i.op == "vfma"
+        self.vfma_inst(i)
+        return
     if i.op == "vend"
         # Code outside AIL (the C library) may use the registers without VEX; a dirty upper half slows it.
         a.vzeroupper()
