@@ -54,6 +54,26 @@ fn main() ! gpu.GpuError
     print(a.read_f32(4))
 ```
 
+**std.gpu.7** — `Device.run_all(jobs List[Job]) ! GpuError` runs every `Job(p, bufs, consts, n)` of `jobs` in order in one
+command buffer and waits once, so a pass of many small kernels costs one wait instead of one each. A dispatch sees what
+the ones before it wrote; a job of `n` 0 is skipped; a failure is a `GpuError` that starts `std.gpu.5`. *(kksimp/ail#1649)*
+
+```ail rules=std.gpu.7 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    src := "#include <metal_stdlib>\nusing namespace metal;\nkernel void twice(device float* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = a[i] * 2.0f; }"
+    a := dev.buffer(16)?
+    a.write_f32([1.0, 2.0, 3.0, 4.0])
+    p := dev.pipeline(src, "twice")?
+    job := gpu.Job(p: p, bufs: [a], consts: [], n: 4)
+    dev.run_all([job, job])?
+    print(a.read_f32(4))
+```
+
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
