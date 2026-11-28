@@ -1,0 +1,54 @@
+# Element loops with an index at a counter plus a value that is fixed during the loop (native.vec.7):
+# the attention value mix, a constant offset on a load and on a store, an offset on both lists,
+# an int body, a list read at two offsets, and short and odd lengths.
+fn mix(mut out List[float], vc List[float], b int, w float)
+    for i in 0..out.len()
+        out[i] += w * vc[b + i]
+
+fn shift_in(mut c List[float], a List[float])
+    for i in 0..c.len()
+        c[i] = a[i + 1] - a[i]
+
+fn shift_out(mut c List[float], a List[float], n int)
+    for i in 0..n
+        c[i + 2] = a[i] * 2.0
+
+fn both(mut c List[float], a List[float], p int, q int, n int)
+    for i in 0..n
+        c[p + i] = a[q + i] + c[p + i]
+
+fn ints(mut c List[int], a List[int], b int)
+    for i in 0..c.len()
+        c[i] = a[b + i] + 3
+
+fn inplace(mut xs List[float])
+    for i in 0..xs.len() - 1
+        xs[i] = xs[i + 1] * 2.0
+
+fn run(n int)
+    vc := [x.to_float() * 0.5 - 7.0 for x in 0..n + 40]
+    mut out := [1.0 / (x.to_float() + 1.0) for x in 0..n]
+    mix(mut out, vc, 17, 0.75)
+    mix(mut out, vc, 0, -1.5)
+    mix(mut out, vc, 40, 2.0)
+    print("n {n} mix {out}")
+    mut c := [0.0 for _ in 0..n]
+    shift_in(mut c, vc)
+    print("shift_in {c}")
+    mut d := [0.0 for _ in 0..n + 2]
+    shift_out(mut d, vc, n)
+    print("shift_out {d}")
+    mut e := [x.to_float() for x in 0..n + 9]
+    both(mut e, vc, 5, 3, n)
+    print("both {e}")
+    ia := [x * 3 - 11 for x in 0..n + 6]
+    mut ic := [0 for _ in 0..n]
+    ints(mut ic, ia, 6)
+    print("ints {ic}")
+    mut xs := [x.to_float() for x in 0..n]
+    inplace(mut xs)
+    print("inplace {xs}")
+
+fn main()
+    for n in [0, 1, 2, 3, 4, 5, 7, 8, 13, 31, 64]
+        run(n)
