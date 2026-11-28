@@ -30,7 +30,9 @@ tens of microseconds later, paid a wake for every worker.
    began or ended within 500 us. An idle program, or a spawn-only program, sleeps at once.
 5. **A trap in the main thread's chunk** waits for the chunks before it (all taken, since the counter is in order)
    and reports the lowest chunk that trapped, so the trap is the sequential one (conc.par.11). A chunk that
-   trapped on a worker still makes the loop run in order.
+   trapped on a worker still makes the loop run in order. A region of a split loop (conc.par.20, `rt.par_start_held`) is not run by the main
+   thread at all: a trap there must be followed by the block run in order, so the tail's output before the trap
+   is kept (`par_split_trap` lost a line in 3 of 6 runs when the caller ran the head).
 
 ## Measured
 

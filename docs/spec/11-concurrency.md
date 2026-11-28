@@ -871,8 +871,9 @@ began or ended within the last 500 microseconds; an idle program sleeps at once 
 processor time. This changes how long a region takes and nothing else: the chunks, their order
 and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
 is reported after the chunks before it ended, so it is still the trap of the first failing
-iteration in order, but its trace shows the chunk's frames, not those of the loop in order.
-*(ADR 1327)*
+iteration in order. A region of a split loop (`conc.par.20`) is the exception: the main thread
+runs no chunk of it, because after a trap the block must run in order, for the tail's output before
+the trap. *(ADR 1327)*
 
 ```ail rules=conc.par.22
 fn main()
