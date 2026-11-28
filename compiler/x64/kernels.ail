@@ -17,6 +17,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_zip"
         or name == "rt.vec_scal"
         or name == "rt.vec_axpy32"
+        or name == "rt.vec_mm32b"
         or name == "rt.vec_zip32"
         or name == "rt.vec_widen"
         or name == "rt.vec_narrow"
@@ -24,6 +25,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_sum16"
         or name == "rt.vec_sum16_32"
         or name == "rt.vec_dot16"
+        or name == "rt.vec_dot16h"
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
         or name == "rt.vec_dot_u4i8"
@@ -32,6 +34,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_exp"
         or name == "rt.fill"
         or is_aes_kernel(name)
+        or is_sha_kernel(name)
         or is_ffi_kernel(name)
 
 ## Add the kernel `name` to `img`.
@@ -47,13 +50,15 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_escape" => kernel_escape(mut a)
         "rt.vec_zip" => kernel_zip(mut a)
         "rt.vec_axpy32" => kernel_axpy32(mut a)
+        "rt.vec_mm32b" => kernel_mm32b(mut a)
         "rt.vec_zip32" => kernel_zip32(mut a)
         "rt.vec_widen" => kernel_widen(mut a)
         "rt.vec_narrow" => kernel_narrow(mut a)
         "rt.vec_scal32" => kernel_scal32(mut a)
         "rt.vec_sum16" => kernel_sum16(mut a, false)
         "rt.vec_sum16_32" => kernel_sum16(mut a, true)
-        "rt.vec_dot16" => kernel_dot16(mut a)
+        "rt.vec_dot16" => kernel_dot16(mut a, false)
+        "rt.vec_dot16h" => kernel_dot16(mut a, true)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
         "rt.vec_dot_u4i8" => kernel_dot_u4i8(mut a)
@@ -62,6 +67,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_exp" => kernel_exp(mut a)
         "rt.fill" => kernel_fill(mut a)
         "rt.aes_hw_ok" | "rt.aes_hw_blocks" | "rt.aes_hw_ghash" => gen_aes_kernel(mut a, name)
+        "rt.sha_hw_ok" | "rt.sha_hw_blocks" => gen_sha_kernel(mut a, name)
         "rt.ffi_ccall" | "rt.ffi_ccall_win" => kernel_ffi_ccall(mut a, name == "rt.ffi_ccall_win")
         _ => kernel_scal(mut a)
     a.resolve_labels()
@@ -436,6 +442,170 @@ fn kernel_axpy32(mut a Asm)
     a.vzeroupper()
     a.ret()
 
+# Stack frame of `kernel_mm32b`: xmm6..xmm11 saved, the mask table (eight all-ones words, then eight zero words)
+# and the loop state.
+MM_TBL := 96
+MM_C := 160
+MM_A := 168
+MM_B := 176
+MM_M := 184
+MM_LDB := 192
+MM_K4 := 200
+MM_J := 208
+MM_JFULL := 216
+MM_TAIL := 224
+MM_FRAME := 240
+
+## `rt.vec_mm32b(c, a, b, n, k, m)` (std.tensor.7, ADR 1328): `m` rows of an `f32` matrix product, `c` (m x n) =
+## `a` (m x k) times `b` (k x n). Element `(i, j)` starts at 0.0 and adds `a(i, p) * b(p, j)` for `p` from 0,
+## each product and sum rounded to single (no fused multiply-add), so every element is the plain triple loop's.
+## Four rows by sixteen columns of `c` stay in ymm0..ymm7 across the whole `p` loop (one broadcast of `a(i, p)`
+## per row and pass, one load of each half of `b(p, j..j + 16)` per pass for all four rows); the columns left
+## over (`n` mod 16) go through `vmaskmovps` with the lanes past `n` masked off, and the last `m` mod 4 rows
+## one at a time. rdi = c, rsi = a, rdx = b, rcx = n, r8 = k, r9 = m. ymm8/ymm9 hold the two halves of the row of
+## `b`, ymm10/ymm11 the tail masks, ymm14 the broadcast and ymm15 a product.
+fn kernel_mm32b(mut a Asm)
+    a.alu_ri("sub", RSP, MM_FRAME)
+    for r in 0..6
+        a.vmovups_mr128(at(RSP, 16 * r), 6 + r)
+    a.mov_mr(at(RSP, MM_C), RDI)
+    a.mov_mr(at(RSP, MM_A), RSI)
+    a.mov_mr(at(RSP, MM_B), RDX)
+    a.mov_mr(at(RSP, MM_M), R9)
+    a.mov_rr(RAX, RCX)
+    a.shift_ri("shl", RAX, 2)
+    a.mov_mr(at(RSP, MM_LDB), RAX)
+    a.mov_rr(RAX, R8)
+    a.shift_ri("shl", RAX, 2)
+    a.mov_mr(at(RSP, MM_K4), RAX)
+    a.mov_rr(RAX, RCX)
+    a.alu_ri("and", RAX, -16)
+    a.shift_ri("shl", RAX, 2)
+    a.mov_mr(at(RSP, MM_JFULL), RAX)
+    a.alu_ri("and", RCX, 15)
+    a.mov_mr(at(RSP, MM_TAIL), RCX)
+    for j in 0..4
+        a.mov_mi(at(RSP, MM_TBL + 8 * j), -1)
+        a.mov_mi(at(RSP, MM_TBL + 32 + 8 * j), 0)
+    # Masks of the last block: the first min(t, 8) lanes of ymm10, the next t - 8 (if any) of ymm11.
+    a.mov_rr(RAX, RCX)
+    a.mov_ri(R10, 8)
+    a.alu_rr("cmp", RAX, R10)
+    a.cmov_rr(CC_G, RAX, R10)
+    a.mov_rr(R11, RCX)
+    a.alu_rr("sub", R11, RAX)
+    a.shift_ri("shl", RAX, 2)
+    a.neg(RAX)
+    a.vmovups_rm(10, at_index(RSP, RAX, 1, MM_TBL + 32))
+    a.shift_ri("shl", R11, 2)
+    a.neg(R11)
+    a.vmovups_rm(11, at_index(RSP, R11, 1, MM_TBL + 32))
+    rowtop := a.label()
+    one_row := a.label()
+    done := a.label()
+    a.bind(rowtop)
+    a.mov_rm(RAX, at(RSP, MM_M))
+    a.alu_ri("cmp", RAX, 0)
+    a.jcc(CC_LE, done)
+    a.alu_ri("cmp", RAX, 4)
+    a.jcc(CC_L, one_row)
+    mm32b_rows(mut a, 4, rowtop)
+    a.bind(one_row)
+    mm32b_rows(mut a, 1, rowtop)
+    a.bind(done)
+    for r in 0..6
+        a.vmovups_rm128(6 + r, at(RSP, 16 * r))
+    a.alu_ri("add", RSP, MM_FRAME)
+    a.vzeroupper()
+    a.ret()
+
+## The column blocks of `rows` rows of `kernel_mm32b`, then on to the next rows (jump to `rowtop`).
+fn mm32b_rows(mut a Asm, rows int, rowtop int)
+    coltop := a.label()
+    full := a.label()
+    colsdone := a.label()
+    a.mov_mi(at(RSP, MM_J), 0)
+    a.bind(coltop)
+    a.mov_rm(R8, at(RSP, MM_J))
+    a.alu_rm("cmp", R8, at(RSP, MM_JFULL))
+    a.jcc(CC_L, full)
+    a.jcc(CC_NE, colsdone)
+    a.mov_rm(RAX, at(RSP, MM_TAIL))
+    a.alu_ri("cmp", RAX, 0)
+    a.jcc(CC_E, colsdone)
+    mm32b_block(mut a, rows, true)
+    a.alu_mi("add", at(RSP, MM_J), 64)
+    a.jmp(coltop)
+    a.bind(full)
+    mm32b_block(mut a, rows, false)
+    a.alu_mi("add", at(RSP, MM_J), 64)
+    a.jmp(coltop)
+    a.bind(colsdone)
+    a.mov_rm(RAX, at(RSP, MM_LDB))
+    a.mov_rm(RCX, at(RSP, MM_K4))
+    if rows == 4
+        a.shift_ri("shl", RAX, 2)
+        a.shift_ri("shl", RCX, 2)
+    a.alu_mi("sub", at(RSP, MM_M), rows)
+    a.alu_rm("add", RAX, at(RSP, MM_C))
+    a.mov_mr(at(RSP, MM_C), RAX)
+    a.alu_rm("add", RCX, at(RSP, MM_A))
+    a.mov_mr(at(RSP, MM_A), RCX)
+    a.jmp(rowtop)
+
+## One block of `rows` rows by sixteen columns (`masked`: the last `n` mod 16) at byte column r8.
+fn mm32b_block(mut a Asm, rows int, masked bool)
+    a.mov_rm(RDI, at(RSP, MM_C))
+    a.alu_rr("add", RDI, R8)
+    a.mov_rm(R10, at(RSP, MM_B))
+    a.alu_rr("add", R10, R8)
+    a.mov_rm(R11, at(RSP, MM_LDB))
+    a.mov_rm(R9, at(RSP, MM_K4))
+    a.mov_rm(RAX, at(RSP, MM_A))
+    if rows == 4
+        a.lea(RCX, at_index(RAX, R9, 1, 0))
+        a.lea(RDX, at_index(RCX, R9, 1, 0))
+        a.lea(RSI, at_index(RDX, R9, 1, 0))
+    a.mov_ri(R8, 0)
+    for r in 0..2 * rows
+        a.vpd_rrr(87, r, r, r)
+    ptrs := [RAX, RCX, RDX, RSI]
+    store := a.label()
+    top := a.label()
+    a.alu_ri("cmp", R9, 0)
+    a.jcc(CC_E, store)
+    a.bind(top)
+    if masked
+        a.vmaskmovps_rm(8, 10, at(R10, 0))
+        a.vmaskmovps_rm(9, 11, at(R10, 32))
+    else
+        a.vmovups_rm(8, at(R10, 0))
+        a.vmovups_rm(9, at(R10, 32))
+    a.alu_rr("add", R10, R11)
+    for r in 0..rows
+        a.vbroadcastss_rm(14, at_index(ptrs[r], R8, 1, 0))
+        a.vps256_rrr("fmul", 15, 8, 14)
+        a.vps256_rrr("fmul", 14, 9, 14)
+        a.vps256_rrr("fadd", 2 * r, 2 * r, 15)
+        a.vps256_rrr("fadd", 2 * r + 1, 2 * r + 1, 14)
+    a.alu_ri("add", R8, 4)
+    a.alu_rr("cmp", R8, R9)
+    a.jcc(CC_NE, top)
+    a.bind(store)
+    if rows == 4
+        a.lea(RAX, at_index(R11, R11, 2, 0))
+    for r in 0..rows
+        for h in 0..2
+            m := match r
+                0 => at(RDI, 32 * h)
+                1 => at_index(RDI, R11, 1, 32 * h)
+                2 => at_index(RDI, R11, 2, 32 * h)
+                _ => at_index(RDI, RAX, 1, 32 * h)
+            if masked
+                a.vmaskmovps_mr(m, 10 + h, 2 * r + h)
+            else
+                a.vmovups_mr(m, 2 * r + h)
+
 ## One loop of `rt.vec_zip32`: `out[i] = a[i] op b[i]` on singles. rsi = out,
 ## rdx = a, rcx = b, r8 = n.
 fn zip32_loop(mut a Asm, op str)
@@ -663,18 +833,26 @@ fn kernel_sum16(mut a Asm, single bool)
 ## `rt.vec_dot16(p, q, n) float` (type.coll.36, ADR 1316): the products of the `n` (a multiple of 16, not 0)
 ## doubles at `p` and `q` in std.tensor.5's 16 partial sums, halved down to one. Product `i` of a block of 16
 ## adds to lane `i`, four lanes in each of ymm0..ymm3; each product and each sum is rounded (no fused
-## multiply-add). rdi = p, rsi = q, rdx = n; the sum returns in xmm0.
-fn kernel_dot16(mut a Asm)
+## multiply-add). rdi = p, rsi = q, rdx = n; the sum returns in xmm0. `rt.vec_dot16h` reads `q` as `n`
+## half-precision numbers (2 bytes each) instead.
+fn kernel_dot16(mut a Asm, half bool)
     for k in 0..4
         a.vpd_rrr(87, k, k, k)
     top := a.label()
     a.bind(top)
     for k in 0..4
-        a.vmovupd_rm(4, at(RDI, 32 * k))
-        a.vpd256_rrm("fmul", 4, 4, at(RSI, 32 * k))
+        if half
+            # `rt.vec_dot16h` (type.bytes.22): `q` holds half-precision numbers, widened exactly to doubles
+            # (`vcvtph2ps`, `vcvtps2pd`) before the same products and sums (ymm0..ymm4 only).
+            a.vcvtph2ps_rm(4, at(RSI, 8 * k))
+            a.vcvtps2pd(4, 4)
+            a.vpd256_rrm("fmul", 4, 4, at(RDI, 32 * k))
+        else
+            a.vmovupd_rm(4, at(RDI, 32 * k))
+            a.vpd256_rrm("fmul", 4, 4, at(RSI, 32 * k))
         a.vpd256_rrr("fadd", k, k, 4)
     a.alu_ri("add", RDI, 128)
-    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RSI, if half then 32 else 128)
     a.alu_ri("sub", RDX, 16)
     a.jcc(CC_NE, top)
     a.vpd256_rrr("fadd", 0, 0, 2)
@@ -723,7 +901,7 @@ fn kernel_dot_i8(mut a Asm, unsigned bool)
     a.vzeroupper()
     a.ret()
 
-## `rt.vec_dot_u4i8(p, q, n, h) int` (type.bytes.21, ADR 1326): the sum over the `n` (a multiple of 16, not 0, at
+## `rt.vec_dot_u4i8(p, q, n, h) int` (type.bytes.23, ADR 1326): the sum over the `n` (a multiple of 16, not 0, at
 ## most 2^20) bytes `w` at `p` of `lo(w[k]) * i8(q[k]) + hi(w[k]) * i8(q[h + k])`, the nibbles as unsigned
 ## numbers. Thirty-two bytes a step: the nibbles are split (`vpand`, `vpsrlw` and `vpand`), multiplied by the
 ## activations as bytes (`vpmaddubsw`: a nibble is at most 15, so a pair is at most 3840 in size and a pair of

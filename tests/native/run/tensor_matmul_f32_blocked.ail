@@ -1,0 +1,55 @@
+# std.tensor.7, std.tensor.21 (ADR 1328): the register-blocked `f32` matmul gives the plain triple loop's bits for
+# every row count mod 4, column count mod 16 and inner size, with signed zeros, infinities and NaNs in the data.
+fn r32(x float) float
+    x.to_f32().to_float()
+
+fn value(i int, salt int) float
+    h := (i * 7919 + salt * 104729) % 1009
+    if h == 3
+        return 0.0 - 0.0
+    if h == 5
+        return 1.0 / 0.0
+    if h == 7
+        return 0.0 / 0.0
+    if h == 11
+        return 0.0
+    (h - 500).to_float() * 0.0371
+
+fn same(x float, y float) bool
+    if x != x
+        return y != y
+    x == y and 1.0 / x == 1.0 / y
+
+## The mismatching elements of an `m` x `k` times `k` x `n` product against the plain loop.
+fn check(m int, n int, k int) int
+    xs := [r32(value(i, 1)) for i in 0..m * k]
+    ys := [r32(value(i, 2)) for i in 0..k * n]
+    z := tensor
+        .from(xs, [m, k])
+        .to_f32()
+        .matmul(tensor.from(ys, [k, n]).to_f32())
+        .to_float()
+        .to_list()
+    mut bad := 0
+    for i in 0..m
+        for j in 0..n
+            mut s := 0.0
+            for p in 0..k
+                s = r32(s + r32(xs[i * k + p] * ys[p * n + j]))
+            if not same(s, z[i * n + j])
+                bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    mut shapes := 0
+    for m in [1, 2, 3, 4, 5, 8, 9, 13]
+        for n in [1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47]
+            for k in [0, 1, 2, 5, 40]
+                bad += check(m, n, k)
+                shapes += 1
+    # Big enough to split across tasks, with row counts that are not multiples of four.
+    for shape in [[67, 75, 70], [130, 64, 40], [259, 33, 41]]
+        bad += check(shape[0], shape[1], shape[2])
+        shapes += 1
+    print("shapes {shapes}, mismatches {bad}")

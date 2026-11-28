@@ -1,0 +1,139 @@
+## SHA2-extension kernels for `hash.sha256` (issue #1652): the ARM64 twin of
+## compiler/x64/kernels_sha.ail, replacing `rt.sha_hw_blocks` of
+## compiler/rt/native/hash_sha_hw.ail. (`sha_hw_ok` is AIL there: every core of
+## macOS has SHA2; Linux reads AT_HWCAP.) They use x0..x3 and v0..v7, v16..v19,
+## which calls don't preserve (native-abi.md §1). The 64 round constants
+## follow the code, addressed by `adr`.
+
+## The kernels this file assembles.
+pub fn is_sha_kernel(name str) bool
+    name == "rt.sha_hw_blocks"
+
+pub fn gen_sha_kernel(mut a Asm, name str)
+    kernel_sha_blocks(mut a)
+
+## `sha256h qd, qn, vm.4s`, `sha256h2`, `sha256su0 vd.4s, vn.4s` and
+## `sha256su1 vd.4s, vn.4s, vm.4s`.
+fn sha_h(mut a Asm, d int, n int, m int)
+    a.word(rrr(1577074688, d, n, m))
+
+fn sha_h2(mut a Asm, d int, n int, m int)
+    a.word(rrr(1577078784, d, n, m))
+
+fn sha_su0(mut a Asm, d int, n int)
+    a.word(1579689984 + n * 32 + d)
+
+fn sha_su1(mut a Asm, d int, n int, m int)
+    a.word(rrr(1577082880, d, n, m))
+
+## `rev32 vd.16b, vn.16b`: the bytes of each 32-bit lane reversed.
+fn sha_rev32(mut a Asm, d int, n int)
+    a.word(1847592960 + n * 32 + d)
+
+## `rt.sha_hw_blocks(h, p, n)`: compress the `n` 64-byte blocks at `p` into the
+## state at `h`: eight 32-bit words a..h, little-endian. x0 = h, x1 = p,
+## x2 = n. v0 = ABCD, v1 = EFGH, v16/v17 their values at the start of a block,
+## v4..v7 the four message word groups in turn, v2 the old ABCD, v19 the
+## message plus constants, v18 the constants, x3 their address.
+fn kernel_sha_blocks(mut a Asm)
+    done := a.label()
+    blocks := a.label()
+    kdata := a.label()
+    a.cbz(2, done)
+    a.ldr_q(0, 0, 0)
+    a.ldr_q(1, 0, 16)
+    a.bind(blocks)
+    a.vmov(16, 0)
+    a.vmov(17, 1)
+    a.adr_label(3, kdata)
+    for i in 0..4
+        a.ldr_q_post(4 + i, 1)
+        sha_rev32(mut a, 4 + i, 4 + i)
+    for i in 0..16
+        m := 4 + i % 4
+        a.ldr_q_post(18, 3)
+        a.vadd4s(19, m, 18)
+        if i < 12
+            sha_su0(mut a, m, 4 + (i + 1) % 4)
+            sha_su1(mut a, m, 4 + (i + 2) % 4, 4 + (i + 3) % 4)
+        a.vmov(2, 0)
+        sha_h(mut a, 0, 1, 19)
+        sha_h2(mut a, 1, 2, 19)
+    a.vadd4s(0, 0, 16)
+    a.vadd4s(1, 1, 17)
+    a.alu_ri("subs", 2, 2, 1)
+    a.b_cond(NE, blocks)
+    a.str_q(0, 0, 0)
+    a.str_q(1, 0, 16)
+    a.bind(done)
+    a.ret()
+    a.bind(kdata)
+    for k in SHA_K
+        a.word(k)
+
+SHA_K := [
+    1116352408,
+    1899447441,
+    3049323471,
+    3921009573,
+    961987163,
+    1508970993,
+    2453635748,
+    2870763221,
+    3624381080,
+    310598401,
+    607225278,
+    1426881987,
+    1925078388,
+    2162078206,
+    2614888103,
+    3248222580,
+    3835390401,
+    4022224774,
+    264347078,
+    604807628,
+    770255983,
+    1249150122,
+    1555081692,
+    1996064986,
+    2554220882,
+    2821834349,
+    2952996808,
+    3210313671,
+    3336571891,
+    3584528711,
+    113926993,
+    338241895,
+    666307205,
+    773529912,
+    1294757372,
+    1396182291,
+    1695183700,
+    1986661051,
+    2177026350,
+    2456956037,
+    2730485921,
+    2820302411,
+    3259730800,
+    3345764771,
+    3516065817,
+    3600352804,
+    4094571909,
+    275423344,
+    430227734,
+    506948616,
+    659060556,
+    883997877,
+    958139571,
+    1322822218,
+    1537002063,
+    1747873779,
+    1955562222,
+    2024104815,
+    2227730452,
+    2361852424,
+    2428436474,
+    2756734187,
+    3204031479,
+    3329325298,
+]

@@ -22,6 +22,8 @@
 ## that bounds-check versioning made (native.bce.1), and the counters step by 1 below a bound, so `i + 4` can't
 ## overflow once `i + 3 < bound` held. `AIL_OPT_OFF=vmap` turns the pass off.
 ##
+## `exp` runs in lanes too (native.vec.7, vecexp.ail), with the bits of `float_exp`.
+##
 ## `int` elements run in lanes too (native.vec.6): `add`, `sub` and the bitwise three. A checked `add` or `sub`
 ## keeps its trap: each pass builds a mask of the lanes that overflowed and tests it before its first store; a
 ## pass with an overflow writes nothing and leaves the vector loops, and the original loop runs from that
@@ -150,6 +152,17 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                         return false
             # A checked operation after a store: the pass could not be left with nothing written.
             if i.site >= 0 and (stores > 0 or (i.op != "add" and i.op != "sub"))
+                return false
+            lane.add(i.dst)
+        elif (i.op == "fneg" or i.op == "abs") and g.vals[i.dst] == Ty.Float
+            # The sign bit flipped or cleared, in lanes (native.vec.7).
+            if kind != Ty.Float or not lane.contains(i.arg(0))
+                return false
+            lane.add(i.dst)
+        elif i.op == "call" and i.name == "rt.float_exp" and not opt_off("vexp")
+            # `exp` in lanes (native.vec.7): the lanes it can't do leave the pass like an overflow does, so it
+            # comes before the first store.
+            if kind != Ty.Float or i.argc() != 1 or not lane.contains(i.arg(0)) or stores > 0
                 return false
             lane.add(i.dst)
         elif i.op != "const" and i.op != "fconst"
@@ -298,7 +311,7 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int])
     mut pre := List[Inst]()
     cw := new_val(mut g, Ty.Bool)
     wh_insts := [inst(cw, "lt", [wparams[c.k], lim4])]
-    wh_term := Term(kind: "branch", cond: cw, targets: [wb, vh], args: [[], wparams], value: -1)
+    mut wh_term := Term(kind: "branch", cond: cw, targets: [wb, vh], args: [[], wparams], value: -1)
     mut wb_insts := List[Inst]()
     wbody := vmap_body(mut g, bb, hb.params, wparams, steps, wide, 4, mut pre, mut wb_insts)
     # The two-lane loop: while `8 * p < 8 * (bound - 1)`.
@@ -306,13 +319,23 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int])
     vh_insts := [inst(c1, "lt", [vparams[c.k], lim])]
     vh_term := Term(kind: "branch", cond: c1, targets: [vb, vx], args: [[], vparams], value: -1)
     mut vb_insts := List[Inst]()
-    vbody := vmap_body(mut g, bb, hb.params, vparams, steps, wide, 2, mut pre, mut vb_insts)
+    # The two-lane loop's constants and splats are made after the four-lane loop (`pre2`), not before it: the
+    # four-lane loop's splats then have the vector registers to themselves while it runs.
+    mut pre2 := List[Inst]()
+    vbody := vmap_body(mut g, bb, hb.params, vparams, steps, wide, 2, mut pre2, mut vb_insts)
     pc_insts.extend(pre)
     # A body with checked operations is two blocks; the second ones follow the join.
     wc := first + 11
     vc := if wbody.cut >= 0 then first + 12 else first + 11
     wblocks := vmap_blocks(mut g, wbody, wb_insts, wh, wc, vx, wparams)
     vblocks := vmap_blocks(mut g, vbody, vb_insts, vh, vc, vx, vparams)
+    # Between the loops: the two-lane loop's invariants.
+    v2 := first + 11 + wblocks.len() - 1 + vblocks.len() - 1
+    mut v2params := List[int]()
+    for p in hb.params
+        v2params.push(new_val(mut g, g.vals[p]))
+    wh_term.targets[1] = v2
+    wh_term.args[1] = wparams
     # Out of the vector loops (`vend`), and back to elements.
     k3x := new_val(mut g, Ty.Int)
     mut vx_insts := [inst(-1, "vend", []), vmap_const(k3x, 3)]
@@ -339,6 +362,7 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int])
         g.blocks.push(wblocks[1])
     if vblocks.len() > 1
         g.blocks.push(vblocks[1])
+    g.blocks.push(Block(params: v2params, insts: pre2, term: jump_to(vh, v2params)))
     # The preheader's values now start the alignment test.
     g.blocks[lp.pre].term.targets[0] = pt
 
@@ -420,6 +444,7 @@ fn vmap_body(
     mut stays := Set[int]()
     mut guard := -1
     mut cut := -1
+    mut consts := Map[int, int]()
     for i in bb.insts
         if i.op == "const" or i.op == "fconst"
             d := new_val(mut g, g.vals[i.dst])
@@ -456,6 +481,41 @@ fn vmap_body(
             out.push(st)
         else
             vt := vmap_ty(width, g.vals[i.dst])
+            if lanes2 and (i.op == "fneg" or i.op == "abs")
+                # A sign-bit mask, `vxor` to flip and `vand` to clear (the `float` operations do the same).
+                m := vexp_const(
+                    mut g,
+                    vt,
+                    if i.op == "fneg" then -9223372036854775807 - 1 else 9223372036854775807,
+                    mut pre,
+                    mut consts,
+                )
+                d := new_val(mut g, vt)
+                out.push(inst(
+                    d,
+                    if i.op == "fneg" then "vxor" else "vand",
+                    [lanes.get(i.arg(0)) else -1, m],
+                ))
+                lanes[i.dst] = d
+                continue
+            if lanes2 and i.op == "call"
+                # `rt.float_exp` (native.vec.7): its lanes, and the lanes it did not compute join the mask.
+                e := vexp_lanes(
+                    mut g,
+                    vt,
+                    lanes.get(i.arg(0)) else -1,
+                    mut pre,
+                    mut out,
+                    mut consts,
+                )
+                if guard < 0
+                    guard = e.bad
+                else
+                    both := new_val(mut g, vt)
+                    out.push(inst(both, "vor", [guard, e.bad]))
+                    guard = both
+                lanes[i.dst] = e.value
+                continue
             mut ops := List[int]()
             for u in i.operands()
                 if lv := lanes.get(u)
