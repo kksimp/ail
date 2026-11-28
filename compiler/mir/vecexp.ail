@@ -69,44 +69,128 @@ fn vexp_select(mut g Func, vt Ty, mask int, a int, b int, mut out List[Inst]) in
 
 ## The lanes of `exp(x)` for the vector `x` of type `vt` (`Vec2` or `Vec4`), the operations in `out` and the
 ## constants in `pre`.
-fn vexp_lanes(mut g Func, vt Ty, x int, mut pre List[Inst], mut out List[Inst], mut consts Map[int, int]) VExp
+fn vexp_lanes(
+    mut g Func,
+    vt Ty,
+    x int,
+    mut pre List[Inst],
+    mut out List[Inst],
+    mut consts Map[int, int],
+) VExp
     ones := vexp_const(mut g, vt, -1, mut pre, mut consts)
     zero := vexp_const(mut g, vt, 0, mut pre, mut consts)
     one := vexp_const(mut g, vt, VE_ONE, mut pre, mut consts)
     half := vexp_const(mut g, vt, VE_HALF, mut pre, mut consts)
     # |x|, the lanes in range (`|x| < 700`, false for a NaN) and the others.
-    ab := vexp_op(mut g, vt, "vand", [x, vexp_const(mut g, vt, VE_ABS, mut pre, mut consts)], 0, mut out)
-    inr := vexp_op(mut g, vt, "vfcmp", [ab, vexp_const(mut g, vt, VE_C700, mut pre, mut consts)], VE_LT, mut out)
+    ab := vexp_op(
+        mut g,
+        vt,
+        "vand",
+        [x, vexp_const(mut g, vt, VE_ABS, mut pre, mut consts)],
+        0,
+        mut out,
+    )
+    inr := vexp_op(
+        mut g,
+        vt,
+        "vfcmp",
+        [ab, vexp_const(mut g, vt, VE_C700, mut pre, mut consts)],
+        VE_LT,
+        mut out,
+    )
     bad := vexp_op(mut g, vt, "vxor", [inr, ones], 0, mut out)
     # k as a float: floor(x / ln2 + 0.5) above zero, ceil(x / ln2 - 0.5) below; 1 or -1 for |x| < 1.5 ln2; 0 for
     # |x| <= ln2 / 2.
     pos := vexp_op(mut g, vt, "vfcmp", [x, zero], VE_GT, mut out)
-    s1 := vexp_select(mut g, vt, pos, one, vexp_const(mut g, vt, VE_NEG1, mut pre, mut consts), mut out)
-    t0 := vexp_op(mut g, vt, "vfmul", [x, vexp_const(mut g, vt, VE_INVLN2, mut pre, mut consts)], 0, mut out)
+    s1 := vexp_select(
+        mut g,
+        vt,
+        pos,
+        one,
+        vexp_const(mut g, vt, VE_NEG1, mut pre, mut consts),
+        mut out,
+    )
+    t0 := vexp_op(
+        mut g,
+        vt,
+        "vfmul",
+        [x, vexp_const(mut g, vt, VE_INVLN2, mut pre, mut consts)],
+        0,
+        mut out,
+    )
     up := vexp_op(mut g, vt, "vfadd", [t0, half], 0, mut out)
     ka := vexp_op(mut g, vt, "vround", [up], 0, mut out)
     dn := vexp_op(mut g, vt, "vfsub", [t0, half], 0, mut out)
     kb := vexp_op(mut g, vt, "vround", [dn], 1, mut out)
     k1 := vexp_select(mut g, vt, pos, ka, kb, mut out)
-    near := vexp_op(mut g, vt, "vfcmp", [ab, vexp_const(mut g, vt, VE_LN2X1P5, mut pre, mut consts)], VE_LT, mut out)
+    near := vexp_op(
+        mut g,
+        vt,
+        "vfcmp",
+        [ab, vexp_const(mut g, vt, VE_LN2X1P5, mut pre, mut consts)],
+        VE_LT,
+        mut out,
+    )
     k2 := vexp_select(mut g, vt, near, s1, k1, mut out)
-    tiny_k := vexp_op(mut g, vt, "vfcmp", [ab, vexp_const(mut g, vt, VE_HALFLN2, mut pre, mut consts)], VE_LE, mut out)
+    tiny_k := vexp_op(
+        mut g,
+        vt,
+        "vfcmp",
+        [ab, vexp_const(mut g, vt, VE_HALFLN2, mut pre, mut consts)],
+        VE_LE,
+        mut out,
+    )
     k := vexp_select(mut g, vt, tiny_k, zero, k2, mut out)
     # hi = x - k ln2hi, lo = k ln2lo, r = hi - lo, t = r r.
-    kh := vexp_op(mut g, vt, "vfmul", [k, vexp_const(mut g, vt, VE_LN2HI, mut pre, mut consts)], 0, mut out)
+    kh := vexp_op(
+        mut g,
+        vt,
+        "vfmul",
+        [k, vexp_const(mut g, vt, VE_LN2HI, mut pre, mut consts)],
+        0,
+        mut out,
+    )
     hi := vexp_op(mut g, vt, "vfsub", [x, kh], 0, mut out)
-    lo := vexp_op(mut g, vt, "vfmul", [k, vexp_const(mut g, vt, VE_LN2LO, mut pre, mut consts)], 0, mut out)
+    lo := vexp_op(
+        mut g,
+        vt,
+        "vfmul",
+        [k, vexp_const(mut g, vt, VE_LN2LO, mut pre, mut consts)],
+        0,
+        mut out,
+    )
     r := vexp_op(mut g, vt, "vfsub", [hi, lo], 0, mut out)
     t := vexp_op(mut g, vt, "vfmul", [r, r], 0, mut out)
     # q = t (p1 + t (p2 + t (p3 + t (p4 + t p5)))), c = r - q.
-    mut q := vexp_op(mut g, vt, "vfmul", [t, vexp_const(mut g, vt, VE_P5, mut pre, mut consts)], 0, mut out)
+    mut q := vexp_op(
+        mut g,
+        vt,
+        "vfmul",
+        [t, vexp_const(mut g, vt, VE_P5, mut pre, mut consts)],
+        0,
+        mut out,
+    )
     for p in [VE_P4, VE_P3, VE_P2, VE_P1]
-        s := vexp_op(mut g, vt, "vfadd", [q, vexp_const(mut g, vt, p, mut pre, mut consts)], 0, mut out)
+        s := vexp_op(
+            mut g,
+            vt,
+            "vfadd",
+            [q, vexp_const(mut g, vt, p, mut pre, mut consts)],
+            0,
+            mut out,
+        )
         q = vexp_op(mut g, vt, "vfmul", [t, s], 0, mut out)
     c := vexp_op(mut g, vt, "vfsub", [r, q], 0, mut out)
     # y = 1 - ((lo - r c / (2 - c)) - hi).
     rc := vexp_op(mut g, vt, "vfmul", [r, c], 0, mut out)
-    d2 := vexp_op(mut g, vt, "vfsub", [vexp_const(mut g, vt, VE_TWO, mut pre, mut consts), c], 0, mut out)
+    d2 := vexp_op(
+        mut g,
+        vt,
+        "vfsub",
+        [vexp_const(mut g, vt, VE_TWO, mut pre, mut consts), c],
+        0,
+        mut out,
+    )
     dv := vexp_op(mut g, vt, "vfdiv", [rc, d2], 0, mut out)
     y1 := vexp_op(mut g, vt, "vfsub", [lo, dv], 0, mut out)
     y2 := vexp_op(mut g, vt, "vfsub", [y1, hi], 0, mut out)
@@ -115,10 +199,24 @@ fn vexp_lanes(mut g Func, vt Ty, x int, mut pre List[Inst], mut out List[Inst], 
     magic := vexp_const(mut g, vt, VE_MAGIC, mut pre, mut consts)
     ks := vexp_op(mut g, vt, "vfadd", [k, magic], 0, mut out)
     ki := vexp_op(mut g, vt, "visub", [ks, magic], 0, mut out)
-    kb1 := vexp_op(mut g, vt, "viadd", [ki, vexp_const(mut g, vt, 1023, mut pre, mut consts)], 0, mut out)
+    kb1 := vexp_op(
+        mut g,
+        vt,
+        "viadd",
+        [ki, vexp_const(mut g, vt, 1023, mut pre, mut consts)],
+        0,
+        mut out,
+    )
     e := vexp_op(mut g, vt, "vshl", [kb1], 52, mut out)
     yy := vexp_op(mut g, vt, "vfmul", [y, e], 0, mut out)
     # |x| < 2^-28: 1 + x.
-    tn := vexp_op(mut g, vt, "vfcmp", [ab, vexp_const(mut g, vt, VE_TINY, mut pre, mut consts)], VE_LT, mut out)
+    tn := vexp_op(
+        mut g,
+        vt,
+        "vfcmp",
+        [ab, vexp_const(mut g, vt, VE_TINY, mut pre, mut consts)],
+        VE_LT,
+        mut out,
+    )
     sm := vexp_op(mut g, vt, "vfadd", [x, one], 0, mut out)
     VExp(value: vexp_select(mut g, vt, tn, sm, yy, mut out), bad: bad)
