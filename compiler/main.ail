@@ -1532,6 +1532,9 @@ fn check_cmd(rest List[str])
     mut force_tests := false
     mut fix_rounds := 0
     mut summary := false
+    # `--lib` (the launcher's `ail perf --explain`, tool.perf.1): a file that is a module has no `main`, and
+    # `mod.main.1` is not an error for what is asked about its functions.
+    mut lib := false
     mut deny := List[str]()
     mut allow_given := false
     mut allow_text := ""
@@ -1545,6 +1548,8 @@ fn check_cmd(rest List[str])
             json = true
         elif a == "--fix"
             repair = true
+        elif a == "--lib"
+            lib = true
         elif a == "--no-fix"
             no_fix = true
         elif a == "--no-tests"
@@ -1624,7 +1629,7 @@ fn check_cmd(rest List[str])
             program.driver_allowed.push("")
         ck_one := check.analyze_effects(program, deny, summary and not json and not no_tests)
         fx_sets = ck_one.effects
-        found = [load.shown_check(d) for d in ck_one.report.diags]
+        found = [load.shown_check(d) for d in ck_one.report.diags if not (lib and d.rule == "mod.main.1")]
     else
         # gram.rec.4: the checker's errors from the declarations that parsed cleanly.
         more := [
