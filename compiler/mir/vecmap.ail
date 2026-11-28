@@ -298,7 +298,7 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int])
     mut pre := List[Inst]()
     cw := new_val(mut g, Ty.Bool)
     wh_insts := [inst(cw, "lt", [wparams[c.k], lim4])]
-    wh_term := Term(kind: "branch", cond: cw, targets: [wb, vh], args: [[], wparams], value: -1)
+    mut wh_term := Term(kind: "branch", cond: cw, targets: [wb, vh], args: [[], wparams], value: -1)
     mut wb_insts := List[Inst]()
     wbody := vmap_body(mut g, bb, hb.params, wparams, steps, wide, 4, mut pre, mut wb_insts)
     # The two-lane loop: while `8 * p < 8 * (bound - 1)`.
@@ -306,13 +306,23 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int])
     vh_insts := [inst(c1, "lt", [vparams[c.k], lim])]
     vh_term := Term(kind: "branch", cond: c1, targets: [vb, vx], args: [[], vparams], value: -1)
     mut vb_insts := List[Inst]()
-    vbody := vmap_body(mut g, bb, hb.params, vparams, steps, wide, 2, mut pre, mut vb_insts)
+    # The two-lane loop's constants and splats are made after the four-lane loop (`pre2`), not before it: the
+    # four-lane loop's splats then have the vector registers to themselves while it runs.
+    mut pre2 := List[Inst]()
+    vbody := vmap_body(mut g, bb, hb.params, vparams, steps, wide, 2, mut pre2, mut vb_insts)
     pc_insts.extend(pre)
     # A body with checked operations is two blocks; the second ones follow the join.
     wc := first + 11
     vc := if wbody.cut >= 0 then first + 12 else first + 11
     wblocks := vmap_blocks(mut g, wbody, wb_insts, wh, wc, vx, wparams)
     vblocks := vmap_blocks(mut g, vbody, vb_insts, vh, vc, vx, vparams)
+    # Between the loops: the two-lane loop's invariants.
+    v2 := first + 11 + wblocks.len() - 1 + vblocks.len() - 1
+    mut v2params := List[int]()
+    for p in hb.params
+        v2params.push(new_val(mut g, g.vals[p]))
+    wh_term.targets[1] = v2
+    wh_term.args[1] = wparams
     # Out of the vector loops (`vend`), and back to elements.
     k3x := new_val(mut g, Ty.Int)
     mut vx_insts := [inst(-1, "vend", []), vmap_const(k3x, 3)]
@@ -339,6 +349,7 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int])
         g.blocks.push(wblocks[1])
     if vblocks.len() > 1
         g.blocks.push(vblocks[1])
+    g.blocks.push(Block(params: v2params, insts: pre2, term: jump_to(vh, v2params)))
     # The preheader's values now start the alignment test.
     g.blocks[lp.pre].term.targets[0] = pt
 
