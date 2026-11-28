@@ -1,0 +1,42 @@
+# conc.par.18: the first parallel region starts worker threads. Starting one
+# must not allocate, because its slot is counted live before it exists: a
+# collection begun by that allocation waited for the missing thread, while the
+# thread that was starting it waited for the collection, and every thread
+# hung (seen on macOS with tests/native/run/gc_give_back.ail).
+# `ail run gc_par_start.ail N` first churns N short strings, so the first
+# allocation past the collector's threshold falls at a different place each
+# run; tools/stress/gc_par_start.sh runs it for many N with a timeout.
+use std.env
+
+fn churn(n int) int
+    mut t := 0
+    for i in 0..n
+        s := "churn {i}"
+        t += s.len()
+    t
+
+fn build(n int) List[List[int]]
+    mut rows := List[List[int]]()
+    for i in 0..n
+        rows.push([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7])
+    rows
+
+fn round_sum(n int) int
+    rows := build(n)
+    mut t := 0
+    for r in rows
+        t += r[0] + r[7]
+    t
+
+fn main() !
+    a := env.args()
+    mut n := 0
+    if a.len() > 0
+        n = a[0].to_int() else 0
+    _ := churn(n)
+    task.set_threads(8)
+    g := TaskGroup[int]()
+    for k in 0..8
+        g.add(spawn round_sum(150000 + k))
+    rs := g.wait_all()?
+    print("done {rs.len()}")
