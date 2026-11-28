@@ -1,0 +1,80 @@
+## ARM64 code for the `std.lane` byte-lane ops (ADR 1332): `split_lane` (compiler/mir/lane_split.ail) has cut
+## every 32-byte value into two 16-byte `Vec2` values, and each op here is one NEON instruction on one half (a few
+## take a general-register step). Operands in `v` registers or loaded from their stack slots into the scratch
+## registers d30 and d31, as for the float vector ops (gen_vec.ail).
+use mir
+use codegen
+
+## The shift of each lane of `w` bits by `n` (the lane ops `lshl lshr lashr`, `imm = 256 * w + n`).
+fn Gen.lane_shift(mut self, op str, d int, x int, imm int)
+    w := imm / 256
+    n := imm % 256
+    if n == 0
+        a.vmov(d, x)
+        return
+    if op == "lshl"
+        match w
+            8 => a.lshl16b(d, x, n)
+            16 => a.lshl8h(d, x, n)
+            32 => a.lshl4s(d, x, n)
+            _ => a.lshl2d(d, x, n)
+    elif op == "lshr"
+        match w
+            8 => a.lushr16b(d, x, n)
+            16 => a.lushr8h(d, x, n)
+            32 => a.lushr4s(d, x, n)
+            _ => a.lushr2d(d, x, n)
+    else
+        match w
+            8 => a.lsshr16b(d, x, n)
+            16 => a.lsshr8h(d, x, n)
+            32 => a.lsshr4s(d, x, n)
+            _ => a.lsshr2d(d, x, n)
+
+## The 16 bytes at `base + index + imm`, loaded into or stored from the vector register `t`.
+fn Gen.lane_mem(mut self, load bool, t int, i mir.Inst)
+    base := gpr(i.arg(0), S0)
+    if k := imm(i.arg(1))
+        self.vec_mem(load, t, base, k + i.imm)
+        return
+    x := gpr(i.arg(1), S1)
+    a.alu_rr("add", S1, base, x)
+    self.vec_mem(load, t, S1, i.imm)
+
+fn Gen.lane_inst(mut self, i mir.Inst)
+    match i.op
+        "lload" =>
+            d := out_fpr(i.dst, X0)
+            self.lane_mem(true, d, i)
+            self.put_vec(i.dst, d)
+        "lstore" =>
+            x := self.vpr(i.arg(2), X0)
+            self.lane_mem(false, x, i)
+        "lmovi" =>
+            d := out_fpr(i.dst, X0)
+            a.lmovi16b(d, i.imm)
+            self.put_vec(i.dst, d)
+        "lshl" | "lshr" | "lashr" =>
+            xa := self.vpr(i.arg(0), X0)
+            d := out_fpr(i.dst, X0)
+            self.lane_shift(i.op, d, xa, i.imm)
+            self.put_vec(i.dst, d)
+        _ =>
+            # The two-operand ops.
+            xa := self.vpr(i.arg(0), X0)
+            xb := self.vpr(i.arg(1), X1)
+            d := out_fpr(i.dst, X0)
+            match i.op
+                "ladd" =>
+                    match i.imm
+                        8 => a.ladd16b(d, xa, xb)
+                        16 => a.ladd8h(d, xa, xb)
+                        _ => a.vadd4s(d, xa, xb)
+                "lsatadd" =>
+                    match i.imm
+                        0 => a.luqadd16b(d, xa, xb)
+                        1 => a.lsqadd16b(d, xa, xb)
+                        _ => a.lsqadd8h(d, xa, xb)
+                "ltbl" => a.ltbl(d, xa, xb, 1)
+                _ => unreachable("a64: the lane op {i.op}")
+            self.put_vec(i.dst, d)

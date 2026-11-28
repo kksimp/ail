@@ -1,0 +1,49 @@
+## Lists of `int` and `float` have element blocks the collector never scans
+## (mem.gc.5, ADR 1334). Lists that do hold references (strings, lists, sort
+## keys that are text) must still be scanned: churn forces many collections
+## while all of them are alive, and every value must be whole afterwards.
+fn rep[T](x T, n int) List[T]
+    mut out := List[T]()
+    for _ in 0..n
+        out.push(x)
+    out
+
+fn sorted_text(n int) List[str]
+    mut words := List[str]()
+    for i in 0..n
+        words.push("w{(i * 7919) % n}")
+    words.sorted(by: |w| "{w}!")
+
+fn churn(n int) int
+    mut t := 0
+    for i in 0..n
+        s := "churn {i}"
+        t += s.len()
+    t
+
+fn main()
+    mut floats := List[float]()
+    for i in 0..300000
+        floats.push(i.to_float() * 0.5)
+    ints := [i * 3 for i in 0..300000]
+    strs := rep("abc", 1000)
+    nested := rep(rep(2.5, 50), 200)
+    words := sorted_text(20000)
+    mut grid := List[List[int]]()
+    for i in 0..2000
+        grid.push([i, i + 1, i + 2])
+    k := churn(3000000)
+    mut fs := 0.0
+    for x in floats
+        fs += x
+    mut isum := 0
+    for x in ints
+        isum += x
+    mut ns := 0.0
+    for row in nested
+        for x in row
+            ns += x
+    mut gs := 0
+    for r in grid
+        gs += r[0] + r[2]
+    print("{k} {fs} {isum} {strs.len()} {strs[999]} {ns} {words[0]} {words[19999]} {gs}")

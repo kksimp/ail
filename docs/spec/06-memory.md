@@ -166,14 +166,14 @@ next few collections; the
 toolchain's own compiler (`compiler/main.ail`) may widen to five times. After a
 collection, free pages the next goal does not need go back to the system
 (Linux and macOS). Blocks the collector never scans (strings, bytes and lists
-of bytes or bools) count an eighth of their size toward the live bytes the goal
+of bytes, bools, `int`s or `float`s) count an eighth of their size toward the live bytes the goal
 is taken from. A list whose element block is larger than a size class grows
 where it stands when the pages after it are free, and otherwise moves, so a
 growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
 parked for the collection help mark. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311)*
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()

@@ -1,0 +1,21 @@
+## Q4_K proof kernels against the scalar loop, ints equal. `ail test tests/lanes/test_q4k.ail`.
+use qk
+
+fn fill(n int, v int) bytes
+    bytes.from_list([v.to_u8() for _ in 0..n])
+
+fn check(w bytes, x bytes, rows int, nsb int)
+    xs := qk.block_sums(x, 32)
+    want := qk.q4k_ref(w, rows, nsb, x)
+    assert(qk.q4k_rows(w, rows, nsb, x, xs) == want)
+    assert(qk.q4k_rows_dot4(w, rows, nsb, x, xs) == want)
+
+@test fn q4k_random()
+    rows := 3
+    nsb := 6
+    check(qk.rand_bytes(21, rows * nsb * 144), qk.rand_bytes(22, nsb * 256), rows, nsb)
+
+@test fn q4k_extremes()
+    w := fill(2 * 144, 255)
+    check(w, fill(256, 128), 2, 1)
+    check(w, fill(256, 127), 2, 1)
