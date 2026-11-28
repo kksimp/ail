@@ -1,0 +1,163 @@
+## The widening byte-lane ops of `std.lane` on x86-64 (ADR 1332, native.lane.*): `lwiden`, `lmaddubs`, `lmaddwd`,
+## `ldot4`, `lhsum` and `lhsum8` on a `Vec4` in one ymm register (AVX2, x86-64-v3, no run-time check). Every
+## result is bit for bit the AIL body of the operation (std/lane/lane.ail).
+##
+## An operation that needs temporaries takes registers that none of its operands or its result use, saves each
+## one's 32 bytes below the stack pointer and restores it after: the allocator holds other values in the rest.
+## ymm14 and ymm15 (`X0`, `X1`) load an operand from its spill slot, as in gen_vec.ail.
+use mir
+use codegen
+
+## The ymm register of `v`, or -1 when it is in a stack slot.
+fn Gen.lane_reg(self, v int) int
+    l := self.loc[v]
+    if is_reg(l)
+        return l - codegen.FLOAT_BASE
+    -1
+
+## `n` registers (of the allocator's pool, 0 to 13) that are not in `avoid`, saved on the stack.
+fn Gen.lane_spares(mut self, n int, avoid List[int]) List[int]
+    mut rs := List[int]()
+    mut r := 13
+    while rs.len() < n
+        if not avoid.contains(r)
+            rs.push(r)
+        r -= 1
+    self.a.alu_ri("sub", RSP, 32 * n)
+    for k in 0..n
+        self.a.vmovdqu_mr(1, at(RSP, 32 * k), rs[k])
+    rs
+
+fn Gen.lane_release(mut self, rs List[int])
+    for k in 0..rs.len()
+        self.a.vmovdqu_rm(1, rs[k], at(RSP, 32 * k))
+    self.a.alu_ri("add", RSP, 32 * rs.len())
+
+## `lwiden` (std.lane.7): the 16 bytes of `imm` bit 0 (low or high half) as sixteen 16-bit lanes, zero extended,
+## or sign extended when `imm` bit 1 is set.
+fn Gen.lane_widen(mut self, i mir.Inst)
+    xa := self.vreg(i.arg(0), X0)
+    d := self.out_xmm(i.dst, X0)
+    mut src := xa
+    if i.imm.bit_and(1) == 1
+        self.a.vextracti128_i(X1, xa, 1)
+        src = X1
+    if i.imm.bit_and(2) == 2
+        self.a.vpmovsxbw_r(1, d, src)
+    else
+        self.a.vpmovzxbw_r(1, d, src)
+    self.put_vec(i.dst, d)
+
+## `ldot4` (std.lane.10): `acc` plus the exact sums of four products of an unsigned and a signed byte, wrapped
+## to 32 bits, with no VNNI. The even and odd bytes of each 16-bit lane become 16-bit lanes (no sign or carry
+## is lost: an unsigned byte is 0 to 255 in a signed lane), `vpmaddwd` sums a lane's pair of products to 32
+## bits exactly, and the two sums are added with `acc`.
+fn Gen.lane_dot4(mut self, i mir.Inst)
+    pa := self.vreg(i.arg(1), X0)
+    pb := self.vreg(i.arg(2), X1)
+    d := self.out_xmm(i.dst, X0)
+    ra := self.lane_reg(i.arg(0))
+    t := self.lane_spares(3, [pa, pb, ra, d])
+    self.a.vpsllw_i(1, t[0], pa, 8)
+    self.a.vpsrlw_i(1, t[0], t[0], 8)
+    self.a.vpsllw_i(1, t[1], pb, 8)
+    self.a.vpsraw_i(1, t[1], t[1], 8)
+    self.a.vpmaddwd(1, t[0], t[0], t[1])
+    self.a.vpsrlw_i(1, t[1], pa, 8)
+    self.a.vpsraw_i(1, t[2], pb, 8)
+    self.a.vpmaddwd(1, t[1], t[1], t[2])
+    self.a.vpaddd(1, t[0], t[0], t[1])
+    if ra >= 0
+        self.a.vpaddd(1, d, t[0], ra)
+    else
+        self.a.vpaddd_m(1, d, t[0], self.vslot4(self.loc[i.arg(0)]))
+    self.put_vec(i.dst, d)
+    self.lane_release(t)
+
+## `lhsum` (std.lane.11): the `int` sum of the eight signed 32-bit lanes, widened to 64 bits first.
+fn Gen.lane_hsum(mut self, i mir.Inst)
+    xa := self.vreg(i.arg(0), X0)
+    self.a.vextracti128_i(X1, xa, 1)
+    self.a.vpmovsxdq_r(1, X0, xa)
+    self.a.vpmovsxdq_r(1, X1, X1)
+    self.a.vpaddq(1, X0, X0, X1)
+    self.a.vextracti128_i(X1, X0, 1)
+    self.a.vpaddq(0, X0, X0, X1)
+    self.a.vpunpckhqdq(0, X1, X0, X0)
+    self.a.vpaddq(0, X0, X0, X1)
+    d := self.out_gpr(i.dst, S1)
+    self.a.vmovq_rx(d, X0)
+    self.put_gpr(i.dst, d)
+
+## `vphaddd` of the vectors `p` and `q` into `t`; `p` is loaded into ymm14 when it is spilled, `q` is read in
+## place from its register or slot.
+fn Gen.lane_hadd(mut self, t int, p int, q int)
+    xp := self.vreg(p, X0)
+    rq := self.lane_reg(q)
+    if rq >= 0
+        self.a.vphaddd(1, t, xp, rq)
+    else
+        self.a.vphaddd_m(1, t, xp, self.vslot4(self.loc[q]))
+
+## `lhsum8` (std.lane.11): lane `j` of the result is the wrapped sum of the lanes of operand `j`. Pairs of lanes
+## are added within each 128-bit half (`vphaddd` on two operands at a time, then on two such results), which
+## leaves the sums of the low and of the high four lanes of operands 0 to 3 in one register and of 4 to 7 in
+## another; adding the halves of each pair finishes it.
+fn Gen.lane_hsum8(mut self, i mir.Inst)
+    d := self.out_xmm(i.dst, X0)
+    mut avoid := [d]
+    for k in 0..8
+        avoid.push(self.lane_reg(i.arg(k)))
+    t := self.lane_spares(3, avoid)
+    self.lane_hadd(t[0], i.arg(0), i.arg(1))
+    self.lane_hadd(t[1], i.arg(2), i.arg(3))
+    self.a.vphaddd(1, t[0], t[0], t[1])
+    self.lane_hadd(t[1], i.arg(4), i.arg(5))
+    self.lane_hadd(t[2], i.arg(6), i.arg(7))
+    self.a.vphaddd(1, t[1], t[1], t[2])
+    self.a.vperm2i128(t[2], t[0], t[1], 32)
+    self.a.vperm2i128(t[0], t[0], t[1], 49)
+    self.a.vpaddd(1, d, t[2], t[0])
+    self.put_vec(i.dst, d)
+    self.lane_release(t)
+
+## `lpack` (four `int` words to a `Vec4`, word `k` in 64-bit lane `k`) and `lext` (lane `imm` back to an `int`).
+fn Gen.lane_pack(mut self, i mir.Inst)
+    self.a.vmovq_xr(X0, self.gpr(i.arg(0), S0))
+    self.a.vpinsrq(X0, X0, self.gpr(i.arg(1), S0), 1)
+    self.a.vmovq_xr(X1, self.gpr(i.arg(2), S0))
+    self.a.vpinsrq(X1, X1, self.gpr(i.arg(3), S0), 1)
+    d := self.out_xmm(i.dst, X0)
+    self.a.vinserti128(d, X0, X1, 1)
+    self.put_vec(i.dst, d)
+
+fn Gen.lane_ext(mut self, i mir.Inst)
+    xa := self.vreg(i.arg(0), X0)
+    mut x := xa
+    if i.imm >= 2
+        self.a.vextracti128_i(X1, xa, 1)
+        x = X1
+    d := self.out_gpr(i.dst, S1)
+    if i.imm.bit_and(1) == 0
+        self.a.vmovq_rx(d, x)
+    else
+        self.a.vpextrq(d, x, 1)
+    self.put_gpr(i.dst, d)
+
+fn Gen.lane_wide_inst(mut self, i mir.Inst)
+    match i.op
+        "lpack" => self.lane_pack(i)
+        "lext" => self.lane_ext(i)
+        "lwiden" => self.lane_widen(i)
+        "lmaddubs" | "lmaddwd" =>
+            xa := self.vreg(i.arg(0), X0)
+            xb := self.vreg(i.arg(1), X1)
+            d := self.out_xmm(i.dst, X0)
+            if i.op == "lmaddubs"
+                self.a.vpmaddubsw(1, d, xa, xb)
+            else
+                self.a.vpmaddwd(1, d, xa, xb)
+            self.put_vec(i.dst, d)
+        "ldot4" => self.lane_dot4(i)
+        "lhsum" => self.lane_hsum(i)
+        _ => self.lane_hsum8(i)
