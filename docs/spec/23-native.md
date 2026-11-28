@@ -1041,6 +1041,25 @@ fn main()
     print(c)
 ```
 
+**native.vec.7** — A loop of native.vec.4 and native.vec.5 may also call `exp` on a `float` computed in the
+body, and negate or take the `abs` of one. A lane of `exp` runs the operations of the scalar `exp` (fdlibm's
+e_exp.c, as `float_exp` does them), in the same order and without fused multiply-add, with its branches made
+masks and selects: `|x| <= ln 2 / 2` takes the general path with `k = 0`, which is the same number as the short
+path, and `|x| < 2^-28` gives `1 + x`. So every lane has the bits of the scalar `exp`. A pass in which a lane
+has `|x| >= 700` or a NaN writes nothing and leaves the vector loops, as an overflow does (native.vec.6), and
+the remaining iterations run one at a time with the scalar `exp`. A body with `exp` may not store before it.
+`AIL_OPT_OFF=vexp` keeps such a loop scalar. *(ADR 1330)*
+
+```ail rules=native.vec.7
+fn swish(g List[float], u List[float]) List[float]
+    [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..g.len()]
+
+fn main()
+    g := [x.to_float() * 0.5 - 2.0 for x in 0..9]
+    u := [1.0 for _ in 0..9]
+    print(swish(g, u))
+```
+
 **native.vec.8** — The loops of native.vec.4 to native.vec.6 may also read and write elements at a counter
 plus an offset: an index `i + c` where `c` is a constant, or a value that does not change in the loop, as
 `out[i] += w * vc[b + i]` has it, and where bounds-check versioning (native.bce.1) already left no check. The
@@ -1060,23 +1079,6 @@ fn main()
     mut out := [1.0 for _ in 0..9]
     mix(mut out, vc, 6, 0.25)
     print(out)
-**native.vec.7** — A loop of native.vec.4 and native.vec.5 may also call `exp` on a `float` computed in the
-body, and negate or take the `abs` of one. A lane of `exp` runs the operations of the scalar `exp` (fdlibm's
-e_exp.c, as `float_exp` does them), in the same order and without fused multiply-add, with its branches made
-masks and selects: `|x| <= ln 2 / 2` takes the general path with `k = 0`, which is the same number as the short
-path, and `|x| < 2^-28` gives `1 + x`. So every lane has the bits of the scalar `exp`. A pass in which a lane
-has `|x| >= 700` or a NaN writes nothing and leaves the vector loops, as an overflow does (native.vec.6), and
-the remaining iterations run one at a time with the scalar `exp`. A body with `exp` may not store before it.
-`AIL_OPT_OFF=vexp` keeps such a loop scalar. *(ADR 1330)*
-
-```ail rules=native.vec.7
-fn swish(g List[float], u List[float]) List[float]
-    [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..g.len()]
-
-fn main()
-    g := [x.to_float() * 0.5 - 2.0 for x in 0..9]
-    u := [1.0 for _ in 0..9]
-    print(swish(g, u))
 ```
 
 **native.match.1** — A `match` over an `int` or an enum whose arms each test
