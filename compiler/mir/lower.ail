@@ -2245,6 +2245,8 @@ fn Lower.lower_method(
     if is_bdot_name(name) and args.len() == 1
         if d := self.bdot_call(recv, name, args[0], npos)
             return d
+    if hs := self.hoist_touching_args(recv, args)
+        return self.lower_method(recv, name, npos, hs, want)
     if name == "dot_f16_le" and args.len() == 1
         if d := self.hdot_call(recv, args[0], npos)
             return d
@@ -2289,7 +2291,6 @@ fn Lower.lower_method(
             if name == "join"
                 arg_want = Ty.Str
         vs.push(self.lower_value(a.value, if arg_want.is_unknown() then none else arg_want)?)
-    r = self.recv_after_args(recv, args, r)?
     if name == "to_str" and vs.len() == 0 and r.ty != Ty.Bytes
         # type.str.3
         text := text_of(r, npos)?

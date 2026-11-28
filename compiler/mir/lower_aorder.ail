@@ -90,17 +90,33 @@ fn Lower.assign_after_rhs(
         _ => false
 
 ## Method receiver order (ADR 0131, extended to method calls): in
-## `self.xs.push(self.m())` the arguments are evaluated first and the
-## receiver is reached after them, so a call that rebuilds `xs` doesn't
-## leave the method acting on the old list. `r` is the receiver as first
-## lowered; the result is it again, or (a field path touched by an argument
-## call) the receiver read anew. Indexed receivers keep `r`, so an index
-## with effects is never evaluated twice.
-fn Lower.recv_after_args(mut self, recv ast.Expr, args List[ast.Arg], r Val) Val?
-    p := place_path(recv) else return r
+## `self.xs.push(self.m())` and `self.s.add(self.m())` the arguments are
+## evaluated first and the receiver is reached after them, so a call that
+## rebuilds the field doesn't leave the method acting on the old value. When
+## an argument call may touch the receiver's field path, those arguments are
+## evaluated now, in order, into hidden variables; the call is then lowered
+## with the variables, so the receiver is read after them. None when no
+## argument needs it. Indexed receivers are left alone, so an index with
+## effects is never evaluated twice.
+fn Lower.hoist_touching_args(mut self, recv ast.Expr, args List[ast.Arg]) List[ast.Arg]?
+    p := place_path(recv)?
     if p.len() < 2 or p.contains("[]")
-        return r
+        return none
+    mut out := List[ast.Arg]()
+    mut any_hoisted := false
     for a in args
-        if self.rhs_touches(a.value, p)
-            return deref_use(self.lower_value(recv, none)?, expr_pos(recv))
-    r
+        if a.label == none and not a.mutable and self.rhs_touches(a.value, p)
+            h := self.hoist_value(a.value)?
+            out.push(ast.Arg(
+                label: a.label,
+                mutable: a.mutable,
+                moved: a.moved,
+                value: h,
+                param: a.param,
+            ))
+            any_hoisted = true
+        else
+            out.push(a)
+    if any_hoisted
+        return out
+    none
