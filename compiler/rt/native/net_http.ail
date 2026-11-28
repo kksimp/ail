@@ -590,14 +590,23 @@ POOL_PER_HOST := 4
 POOL_TOTAL := 32
 POOL_IDLE_MS := 30000
 
+## The pool object. Made once: threads that race to make it keep the winner's.
 fn pool_get() int
     p := load64(global(NET_POOL))
     if p == 0
-        p = obj_new(16 + 32 * POOL_TOTAL, 4)
-        store64(global(NET_POOL), p)
+        q := obj_new(16 + 32 * POOL_TOTAL, 4)
+        atomic_cas(global(NET_POOL), 0, q)
+        p = load64(global(NET_POOL))
     p
 
-## Forget entry `i`, moving the later ones down.
+## The pool's lock word (std.net.19): every change to the entries holds it, so
+## tasks on several threads never take or return the same connection. It is
+## held for a few loads and stores only; a socket is never closed, polled or
+## dialled while it is held.
+fn pool_lock_word(p int) int
+    p + 8 + 32 * POOL_TOTAL
+
+## Forget entry `i`, moving the later ones down. Holding the lock.
 fn pool_forget(p int, i int)
     n := load64(p)
     for j in i..n - 1
@@ -606,34 +615,51 @@ fn pool_forget(p int, i int)
 
 ## An idle connection to `key` that is still open, or 0. One the server has
 ## closed (readable: end of file) or that has expired is closed and skipped.
+## The state of an HTTP/2 connection (else 0) is left in `NET_H2` of its object.
+## The entry leaves the pool under the lock; the checks run after it is
+## released, so only one task ever holds the connection.
 fn pool_take(key str) int
     p := pool_get()
-    now := time_mono_ms()
-    mut i := load64(p) - 1
-    while i >= 0
-        e := p + 8 + 32 * i
-        if str_at(load64(e + 8)) == key
-            h := load64(e)
-            sp := load64(e + 24)
-            o := net_obj(h)
-            dead := o == 0 or now >= load64(e + 16) or net_wait(load64(o + NET_FD), 1, 0) != 0
-            pool_forget(p, i)
-            if dead
-                net_close(h)
-            else
-                store64(o + NET_POS, 0)
-                store64(o + NET_LEN, 0)
-                # The spare word of the entry (the state of an HTTP/2
-                # connection, else 0) is left after the entries.
-                store64(p + 8 + 32 * POOL_TOTAL, sp)
-                return h
-        i -= 1
+    lw := pool_lock_word(p)
+    while true
+        lock(lw)
+        mut i := load64(p) - 1
+        mut found := false
+        mut h := 0
+        mut sp := 0
+        mut exp := 0
+        while i >= 0 and not found
+            e := p + 8 + 32 * i
+            if str_at(load64(e + 8)) == key
+                found = true
+                h = load64(e)
+                exp = load64(e + 16)
+                sp = load64(e + 24)
+                pool_forget(p, i)
+            i -= 1
+        unlock(lw)
+        if not found
+            return 0
+        o := net_obj(h)
+        dead := o == 0 or time_mono_ms() >= exp or net_wait(load64(o + NET_FD), 1, 0) != 0
+        if dead
+            net_close(h)
+        else
+            store64(o + NET_POS, 0)
+            store64(o + NET_LEN, 0)
+            store64(o + NET_H2, sp)
+            return h
     0
 
 ## Keep the open connection `h` to `key` for `ms`, closing the oldest idle
-## ones beyond 4 for the origin and 32 in all.
-fn pool_put(key str, h int, ms int)
+## ones beyond 4 for the origin and 32 in all. `state` is the state of an
+## HTTP/2 connection, else 0.
+fn pool_put_state(key str, h int, ms int, state int)
     p := pool_get()
+    lw := pool_lock_word(p)
+    mut drop1 := 0
+    mut drop2 := 0
+    lock(lw)
     mut same := 0
     mut first := -1
     for i in 0..load64(p)
@@ -642,24 +668,30 @@ fn pool_put(key str, h int, ms int)
             if first < 0
                 first = i
     if same >= POOL_PER_HOST
-        net_close(load64(p + 8 + 32 * first))
+        drop1 = load64(p + 8 + 32 * first)
         pool_forget(p, first)
     if load64(p) >= POOL_TOTAL
-        net_close(load64(p + 8))
+        drop2 = load64(p + 8)
         pool_forget(p, 0)
     n := load64(p)
     e := p + 8 + 32 * n
     store64(e, h)
     store64(e + 8, str_addr(key))
     store64(e + 16, time_mono_ms() + ms)
-    store64(e + 24, 0)
+    store64(e + 24, state)
     store64(p, n + 1)
+    unlock(lw)
+    if drop1 != 0
+        net_close(drop1)
+    if drop2 != 0
+        net_close(drop2)
+
+fn pool_put(key str, h int, ms int)
+    pool_put_state(key, h, ms, 0)
 
 ## `pool_put` for an HTTP/2 connection with its state `c`.
 fn pool_put_h2(key str, h int, ms int, c int)
-    pool_put(key, h, ms)
-    p := pool_get()
-    store64(p + 8 + 32 * (load64(p) - 1) + 24, c)
+    pool_put_state(key, h, ms, c)
 
 ## One request, on a pooled connection when there is one (std.net.19). A
 ## pooled connection that fails before a response byte arrives is dropped and
@@ -713,7 +745,7 @@ fn http_exchange_on(
         if h2ok
             h = pool_take(key2)
             if h != 0
-                h2c = load64(pool_get() + 8 + 32 * POOL_TOTAL)
+                h2c = load64(net_obj(h) + NET_H2)
         if h == 0
             h = pool_take(key)
     reused := h != 0

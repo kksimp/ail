@@ -66,8 +66,18 @@ fn load_fail(dir str, cert str, key str) str
 fn main() !
     args := env.args()
     if args.len() == 4 and args[0] == "client"
-        client(args[1], args[2], args[3])?
+        client(args[1], args[2], args[3]) else err
+            # On standard output, so the parent's comparison shows it.
+            print("client failed: {err}")
+            return err
         return
+    # A failure on standard output too, so a gate log that keeps only stdout names the step (kksimp/ail#1631 lanes).
+    serve() else err
+        print("failed: {err}")
+        return err
+
+## The servers, the client child and the failure checks.
+fn serve() !
     dir := fs.make_temp_dir("ail-tls-")?
     fs.write_text("{dir}/ca.pem", ca_pem())?
     fs.write_text("{dir}/ec.pem", ec_pem())?
@@ -89,6 +99,8 @@ fn main() !
     for line in out.out.trim().split("\n")
         print(line)
     print("client exit {out.status}")
+    if out.status != 0
+        print("client stderr: {out.err.trim()}")
     # Plain HTTP to a TLS port is answered with a plain-text 400.
     p := net.get("http://{srv.addr()}/")?
     print("plain {p.status} {p.body.trim()}")

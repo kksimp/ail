@@ -131,14 +131,15 @@ fn Lower.gpu_offload(
     if loop_param.is_empty()
         return none
     ret := f.ret else return none
-    if msl.type_name(ret) != "float"
+    rname := msl.type_name(ret)
+    if rname != "float" and rname != "int"
         return none
     kernel := msl.kernel_decls("k_{f.name}", f, loop_param, self.struct_decls())
     if not kernel.ok
         return none
     for p in kernel.params
         if p.kind == "in" or p.kind == "out"
-            if p.ty != "float"
+            if p.ty != "float" and p.ty != "int"
                 return none
         elif p.kind == "scalar"
             if p.ty != "int" and p.ty != "float"
@@ -150,7 +151,7 @@ fn Lower.gpu_offload(
     h := call("rt.gpu_begin", [src, entry, n.id], Ty.Int)
     for p in kernel.params
         if p.kind == "out"
-            call("rt.gpu_arg_out", [h], Ty.Unit)
+            call(if p.ty == "int" then "rt.gpu_arg_iout" else "rt.gpu_arg_out", [h], Ty.Unit)
         elif p.kind == "bytes" or p.kind == "in"
             mut ex := ast.Expr.Int(value: "0", pos: pos)
             for i in 0..f.params.len()
@@ -158,7 +159,9 @@ fn Lower.gpu_offload(
                     ex = args[i].value
             v := self.lower_expr(ex, none) else return none
             call(
-                if p.kind == "bytes" then "rt.gpu_arg_bytes" else "rt.gpu_arg_list",
+                if p.kind
+                    == "bytes" then "rt.gpu_arg_bytes" elif p.ty
+                    == "int" then "rt.gpu_arg_ilist" else "rt.gpu_arg_list",
                 [h, v.id],
                 Ty.Unit,
             )
@@ -167,12 +170,13 @@ fn Lower.gpu_offload(
             v := self.lower_expr(e, none) else return none
             call(if p.ty == "float" then "rt.gpu_arg_f32" else "rt.gpu_arg_int", [h, v.id], Ty.Unit)
     ok := call("rt.gpu_run", [h], Ty.Int)
-    res := call("rt.gpu_result", [h, ok], Ty.List(Ty.Float))
+    rty := if rname == "int" then Ty.List(Ty.Int) else Ty.List(Ty.Float)
+    res := call(if rname == "int" then "rt.gpu_result_int" else "rt.gpu_result", [h, ok], rty)
     nvars += 1
     okname := "#gpuok{nvars}"
     resname := "#gpures{nvars}"
     declare(okname, Ty.Int, ok)
-    declare(resname, Ty.List(Ty.Float), res)
+    declare(resname, rty, res)
     cond := ast.Expr.Binary(
         op: ast.BinOp.Eq,
         lhs: ast.Expr.Name(name: okname, pos: pos),
