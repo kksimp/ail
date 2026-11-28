@@ -359,7 +359,7 @@ if ($route) {
             }
             # `ail perf --explain FN FILE` (tool.perf.1): the launcher names FN for the compiler.
             if ($rest.Count -ge 3 -and (Test-Path -LiteralPath $rest[2] -PathType Leaf)) {
-                & $native check-program $rest[2]
+                & $native check-program --lib $rest[2]
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
             if ($rest.Count -ge 2) { $env:AIL_PERF_EXPLAIN = $rest[1] }

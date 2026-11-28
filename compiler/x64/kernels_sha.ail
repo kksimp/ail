@@ -1,0 +1,212 @@
+## SHA-NI kernels for `hash.sha256` (issue #1652): `rt.sha_hw_ok` and
+## `rt.sha_hw_blocks` of compiler/rt/native/hash_sha_hw.ail, whose AIL bodies
+## are the fallback (`sha_hw_ok` is 0 there, so the scalar code of hash.ail
+## runs). Legacy SSE encodings with register operands (the legacy forms fault on
+## an unaligned memory operand), after the public SHA-NI schedule of Intel's
+## "Intel SHA Extensions" white paper. They use rax, rcx..r11 and xmm0..xmm7,
+## which calls don't preserve (native-abi.md §1). The 64 round constants follow
+## the code, addressed by `lea [rip + l]`.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_sha_kernel(name str) bool
+    name == "rt.sha_hw_ok" or name == "rt.sha_hw_blocks"
+
+pub fn gen_sha_kernel(mut a Asm, name str)
+    if name == "rt.sha_hw_ok"
+        kernel_sha_ok(mut a)
+    else
+        kernel_sha_blocks(mut a)
+
+## `rt.sha_hw_ok() int`: 1 when the CPU has SHA-NI (CPUID leaf 7, ebx bit 29),
+## SSSE3 and SSE4.1 (leaf 1, ecx bits 9 and 19), and has leaf 7. rbx is
+## callee-saved, so cpuid's use of it is bracketed.
+fn kernel_sha_ok(mut a Asm)
+    done := a.label()
+    mask := 512 + 524288
+    a.push(RBX)
+    a.mov_ri(R8, 0)
+    a.mov_ri(RAX, 0)
+    a.cpuid()
+    a.alu_ri("cmp", RAX, 7)
+    a.jcc(CC_L, done)
+    a.mov_ri(RAX, 1)
+    a.cpuid()
+    a.alu_ri("and", RCX, mask)
+    a.alu_ri("cmp", RCX, mask)
+    a.jcc(CC_NE, done)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 0)
+    a.cpuid()
+    a.alu_ri("and", RBX, 536870912)
+    a.jcc(CC_E, done)
+    a.mov_ri(R8, 1)
+    a.bind(done)
+    a.mov_rr(RAX, R8)
+    a.pop(RBX)
+    a.ret()
+
+fn sha_paddd(mut a Asm, d int, s int)
+    a.sse_rr(102, 0, 254, d, s)
+
+fn sha_pshufd(mut a Asm, d int, s int, imm int)
+    a.sse_rr(102, 0, 112, d, s)
+    a.byte(imm)
+
+fn sha_palignr(mut a Asm, d int, s int, imm int)
+    a.sse_rr(102, 2, 15, d, s)
+    a.byte(imm)
+
+fn sha_pblendw(mut a Asm, d int, s int, imm int)
+    a.sse_rr(102, 2, 14, d, s)
+    a.byte(imm)
+
+## `sha256rnds2 d, s` (the message plus constants are in xmm0), `sha256msg1`
+## and `sha256msg2`.
+fn sha_rnds2(mut a Asm, d int, s int)
+    a.sse_rr(0, 1, 203, d, s)
+
+fn sha_msg1(mut a Asm, d int, s int)
+    a.sse_rr(0, 1, 204, d, s)
+
+fn sha_msg2(mut a Asm, d int, s int)
+    a.sse_rr(0, 1, 205, d, s)
+
+## `rt.sha_hw_blocks(h, p, n)`: compress the `n` 64-byte blocks at `p` into the
+## state at `h`: eight 32-bit words a..h, little-endian. rdi = h, rsi = p,
+## rdx = n. xmm0 = message plus constants, xmm1 = ABEF, xmm2 = CDGH, xmm3..xmm6
+## the four message word groups in turn, xmm7 scratch. [rsp] and [rsp+16] hold
+## the state at the start of a block, [rsp+32] the big-endian word mask.
+fn kernel_sha_blocks(mut a Asm)
+    done := a.label()
+    blocks := a.label()
+    kdata := a.label()
+    a.test_rr(RDX, RDX)
+    a.jcc(CC_E, done)
+    a.alu_ri("sub", RSP, 48)
+    a.mov_ri(R10, 0x0405060700010203)
+    a.mov_mr(at(RSP, 32), R10)
+    a.mov_ri(R10, 0x0c0d0e0f08090a0b)
+    a.mov_mr(at(RSP, 40), R10)
+    a.lea_label(R11, kdata)
+    a.movdqu_rm(1, at(RDI, 0))
+    a.movdqu_rm(2, at(RDI, 16))
+    # ABCD, EFGH -> ABEF, CDGH.
+    sha_pshufd(mut a, 7, 1, 177)
+    sha_pshufd(mut a, 2, 2, 27)
+    a.movdqa_rr(1, 7)
+    sha_palignr(mut a, 1, 2, 8)
+    sha_pblendw(mut a, 2, 7, 240)
+    a.bind(blocks)
+    a.movdqu_mr(at(RSP, 0), 1)
+    a.movdqu_mr(at(RSP, 16), 2)
+    for i in 0..16
+        m := 3 + i % 4
+        if i < 4
+            a.movdqu_rm(m, at(RSI, 16 * i))
+            a.movdqu_rm(7, at(RSP, 32))
+            a.pshufb_rr(m, 7)
+        a.movdqa_rr(0, m)
+        a.movdqu_rm(7, at(R11, 16 * i))
+        sha_paddd(mut a, 0, 7)
+        sha_rnds2(mut a, 2, 1)
+        if i >= 3 and i <= 14
+            n := 3 + (i + 1) % 4
+            p := 3 + (i + 3) % 4
+            a.movdqa_rr(7, m)
+            sha_palignr(mut a, 7, p, 4)
+            sha_paddd(mut a, n, 7)
+            sha_msg2(mut a, n, m)
+        sha_pshufd(mut a, 0, 0, 14)
+        sha_rnds2(mut a, 1, 2)
+        if i >= 1 and i <= 12
+            sha_msg1(mut a, 3 + (i + 3) % 4, m)
+    a.movdqu_rm(7, at(RSP, 0))
+    sha_paddd(mut a, 1, 7)
+    a.movdqu_rm(7, at(RSP, 16))
+    sha_paddd(mut a, 2, 7)
+    a.alu_ri("add", RSI, 64)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, blocks)
+    # ABEF, CDGH -> ABCD, EFGH.
+    sha_pshufd(mut a, 7, 1, 27)
+    sha_pshufd(mut a, 2, 2, 177)
+    a.movdqa_rr(1, 7)
+    sha_pblendw(mut a, 1, 2, 240)
+    sha_palignr(mut a, 2, 7, 8)
+    a.movdqu_mr(at(RDI, 0), 1)
+    a.movdqu_mr(at(RDI, 16), 2)
+    a.alu_ri("add", RSP, 48)
+    a.bind(done)
+    a.ret()
+    a.bind(kdata)
+    for k in SHA_K
+        for j in 0..4
+            a.byte(k.shr(8 * j).bit_and(255))
+
+SHA_K := [
+    1116352408,
+    1899447441,
+    3049323471,
+    3921009573,
+    961987163,
+    1508970993,
+    2453635748,
+    2870763221,
+    3624381080,
+    310598401,
+    607225278,
+    1426881987,
+    1925078388,
+    2162078206,
+    2614888103,
+    3248222580,
+    3835390401,
+    4022224774,
+    264347078,
+    604807628,
+    770255983,
+    1249150122,
+    1555081692,
+    1996064986,
+    2554220882,
+    2821834349,
+    2952996808,
+    3210313671,
+    3336571891,
+    3584528711,
+    113926993,
+    338241895,
+    666307205,
+    773529912,
+    1294757372,
+    1396182291,
+    1695183700,
+    1986661051,
+    2177026350,
+    2456956037,
+    2730485921,
+    2820302411,
+    3259730800,
+    3345764771,
+    3516065817,
+    3600352804,
+    4094571909,
+    275423344,
+    430227734,
+    506948616,
+    659060556,
+    883997877,
+    958139571,
+    1322822218,
+    1537002063,
+    1747873779,
+    1955562222,
+    2024104815,
+    2227730452,
+    2361852424,
+    2428436474,
+    2756734187,
+    3204031479,
+    3329325298,
+]

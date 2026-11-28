@@ -90,6 +90,7 @@ pub BYTES_METHODS := [
     "uvarint",
     "dot_i8",
     "dot_u8i8",
+    "dot_u4i8",
 ]
 
 ## type.bytes.17-18: the pushes a `List[u8]` has beside the methods of every list.
@@ -112,6 +113,8 @@ pub BYTE_LIST_METHODS := [
     "push_f32_be",
     "push_f64_le",
     "push_f64_be",
+    "push_f16_le",
+    "push_f16_be",
     "push_bytes",
     "push_uvarint",
 ]
@@ -144,7 +147,7 @@ fn byte_push(n str) Builtin?
         return none
     rest := n.slice(5, n.len())
     if k := binary_kind(rest)
-        if k == "f16" or k == "bf16"
+        if k == "bf16"
             return none
         return make(true, [binary_ty(k)], Ty.Unit, Need.NoNeed)
     if rest == "bytes"
@@ -280,6 +283,8 @@ pub F32_METHODS := ["abs", "floor", "ceil", "round", "sqrt", "to_int", "to_float
 pub LIST_METHODS := [
     "len",
     "dot",
+    "dot_rows",
+    "dot_f16_le",
     "push",
     "swap",
     "pop",
@@ -460,8 +465,8 @@ fn read(params List[Ty], result Ty) Builtin?
             # type.bytes.15: the number stored in the bytes at an offset.
             if k := binary_kind(n)
                 return read([Ty.Int], binary_ty(k))
-            # type.bytes.19: the exact sum of the products of two byte strings read as 8-bit numbers.
-            if n == "dot_i8" or n == "dot_u8i8"
+            # type.bytes.19-20: the exact sum of the products of two byte strings read as 8-bit numbers, or of packed nibbles and bytes.
+            if n == "dot_i8" or n == "dot_u8i8" or n == "dot_u4i8"
                 return read([Ty.Bytes], Ty.Int)
             # type.bytes.16: an unsigned LEB128 number and its length in bytes.
             if n == "uvarint"
@@ -664,6 +669,12 @@ fn read(params List[Ty], result Ty) Builtin?
             # type.coll.36
             if n == "dot" and (e == Ty.Float or e == Ty.Num("f32"))
                 return read([Ty.ListOf(e)], e)
+            # type.coll.38
+            if n == "dot_rows" and (e == Ty.Float or e == Ty.Num("f32"))
+                return read([Ty.ListOf(e), Ty.Int, Ty.Int], Ty.ListOf(e))
+            # type.bytes.22: the same sum with the other operand half-precision numbers in `bytes`.
+            if n == "dot_f16_le" and (e == Ty.Float or e == Ty.Num("f32"))
+                return read([Ty.Bytes], e)
             if n == "min" or n == "max"
                 return make(false, [], Ty.Opt(e), Need.NeedOrd)
             if n == "sorted"

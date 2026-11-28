@@ -1795,10 +1795,11 @@ fn Lower.lower_name(mut self, name str, pos ast.Pos, want Ty?) Val?
 fn Lower.lower_call_expr(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos, want Ty?) Val?
     if ordered := label_ordered(callee, args)
         return self.lower_call_expr(callee, ordered, pos, want)
-    if is_generic_callee(callee)
-        return lower_generic_callee(callee, args, pos, want)
+    # A variant of the expected enum wins over a generic prelude type of the same name (`Seq`).
     if v := call_variant(callee, want)
         return new_variant(v, args, pos)
+    if is_generic_callee(callee)
+        return lower_generic_callee(callee, args, pos, want)
     self.lower_call(callee, args, pos)
 
 fn Lower.unsupported(mut self, pos ast.Pos, what str) Val?
@@ -2233,12 +2234,18 @@ fn Lower.lower_method(
     if name == "dot" and args.len() == 1
         if d := self.dot_call(recv, args[0], npos)
             return d
-    if (name == "dot_i8" or name == "dot_u8i8") and args.len() == 1
+    if name == "dot_rows" and args.len() == 3
+        if d := self.dot_rows_call(recv, args, npos)
+            return d
+    if (name == "dot_i8" or name == "dot_u8i8" or name == "dot_u4i8") and args.len() == 1
         if d := self.bdot_call(recv, name, args[0], npos)
             return d
     if hs := self.hoist_touching_args(recv, args)
         return self.lower_method(recv, name, npos, hs, want)
-    r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if name == "dot_f16_le" and args.len() == 1
+        if d := self.hdot_call(recv, args[0], npos)
+            return d
+    mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
     if e := atomic_elem(r.ty)
         return lower_atomic_method(r.id, e, name, npos, args)
     if chan_elem(r.ty) != none
