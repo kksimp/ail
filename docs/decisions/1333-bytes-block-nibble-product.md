@@ -4,7 +4,7 @@
 - **Date:** 2026-11-28
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority (kksimp/ail#1598, issue #1653) and approved no new syntax or type for it
 - **Topic:** 04 — Types
-- **Spec rules:** [type.bytes.22](../spec/04-types.md)
+- **Spec rules:** [type.bytes.24](../spec/04-types.md)
 - **Relates to:** [ADR 1326](1326-bytes-packed-nibble-dot.md) (`dot_u4i8`: the nibble split and the exactness argument are its), [ADR 1324](1324-bytes-integer-dot.md), [ADR 0005](0005-x86-64-baseline-v3.md), [ADR 0006](0006-arm64-baseline-v8-2.md)
 
 ## Context
@@ -43,7 +43,7 @@ of them from one read of a weight.
   0006](0006-arm64-baseline-v8-2.md)), so it is a later dispatch level, as are AVX-VNNI, AVX-512 VNNI and AMX. Integer sums are
   exact, so a token in a block is that token alone, bit for bit, on every target (`tests/native/run/bytes_block4.ail`,
   checked under qemu).
-- **Checks.** A `g`, a row range, an `xt` or a token count that does not fit is a trap of `type.bytes.22`, a compare and a
+- **Checks.** A `g`, a row range, an `xt` or a token count that does not fit is a trap of `type.bytes.24`, a compare and a
   cold block in the caller; one call is made when it fits.
 - Experimental in 0.3. No new syntax or type.
 
