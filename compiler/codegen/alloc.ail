@@ -28,6 +28,9 @@ pub struct Target
     pub int_callee List[int]
     pub float_caller List[int]
     pub float_callee List[int]
+    ## Callee-saved vector registers a `Vec2` or `Vec4` may also take (its whole register saved in the prologue):
+    ## no vector lives across a call, so only its register's save and restore matter (native.vec.5).
+    pub vec_callee List[int]
     ## The registers the first integer and float arguments arrive in.
     pub int_args List[int]
     pub float_args List[int]
@@ -399,7 +402,9 @@ fn carve_holes(
         for fl in [false, true]
             mut live := 0
             for v in live_in[lp.header]
-                if not remat[v] and f.vals[v].is_float() == fl
+                # A vector takes a float register too: the splats of a vectorised loop (native.vec.4) crowd it as
+                # eight floats do.
+                if not remat[v] and f.vals[v].in_float_reg() == fl
                     live += 1
             regs := if fl then t.float_caller.len()
                 + t.float_callee.len() else t.int_caller.len()
@@ -701,6 +706,7 @@ fn Scan.assign(mut self, v int, float bool, t Target)
         # A `Vec2` never lives across a call (native.vec.3), and a callee-saved register keeps only its low
         # half (AAPCS64) or is saved as one `float` (Windows x86-64).
         pool.extend(t.float_caller)
+        pool.extend(t.vec_callee)
     elif float
         if not cross
             pool.extend(t.float_caller)

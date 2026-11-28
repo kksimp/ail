@@ -24,6 +24,9 @@ fn bytes_dot_len(n int, m int, head str, tail str) int
 fn bytes_dot(a str, ao int, b str, bo int, n int, unsigned bool) int
     p := str_addr(a) + 16 + ao
     q := str_addr(b) + 16 + bo
+    # A block that is a whole run of the kernel (a Q8_0 block, a group of 64) is one call.
+    if n >= 32 and n <= 262144 and (n & 31) == 0
+        return if unsigned then vec_dot_u8i8(p, q, n) else vec_dot_i8(p, q, n)
     mut acc := 0
     mut i := 0
     while n - i >= 32
@@ -58,4 +61,62 @@ fn vec_dot_u8i8(p int, q int, n int) int
     for i in 0..n
         y := load8(q + i)
         acc = acc + load8(p + i) * (if y < 128 then y else y - 256)
+    acc
+
+## `w.dot_u4i8(x)` on `bytes` (type.bytes.23, ADR 1326): the count `n` of `w` bytes, a trap when `m`, the count of
+## `x`, is not `2 * n`. `head` and `tail` are the trap's first line and excerpt.
+fn bytes_dot4_len(n int, m int, head str, tail str) int
+    if m != 2 * n
+        flush()
+        out_str(head)
+        out_str("`dot_u4i8` needs a byte string twice as long as the packed one, but they have ")
+        out_int(n)
+        out_str(" and ")
+        out_int(m)
+        out_str(" bytes\n")
+        trap_tail(tail)
+        trace_frames(tail)
+        flush_to(2)
+        sys_exit(1)
+    n
+
+## The sum of `lo(w[wo + k]) * i8(x[xo + k]) + hi(w[wo + k]) * i8(x[xo + n + k])` for `k < n` (in range, checked
+## by the caller): the low and the high nibble of every packed byte, as unsigned numbers, against the first and
+## the second half of the `2 * n` activations. Whole sixteens go to a vector kernel in runs of at most 2^20
+## bytes (so that its word lanes cannot overflow); the rest is added here. Exact: the same on every target.
+fn bytes_dot4(w str, wo int, x str, xo int, n int) int
+    p := str_addr(w) + 16 + wo
+    q := str_addr(x) + 16 + xo
+    if n >= 16 and n <= 1048576 and (n & 15) == 0
+        return vec_dot_u4i8(p, q, n, n)
+    mut acc := 0
+    mut i := 0
+    while n - i >= 16
+        mut c := n - i
+        if c > 1048576
+            c = 1048576
+        c = c / 16 * 16
+        # The kernel reads the high half at `q + i + c`, so each run is passed its own two halves.
+        acc = acc + vec_dot_u4i8(p + i, q + i, c, n)
+        i = i + c
+    for k in i..n
+        b := load8(p + k)
+        lo := load8(q + k)
+        hi := load8(q + n + k)
+        acc = acc
+            + (b & 15) * (if lo < 128 then lo else lo - 256)
+            + (b >> 4) * (if hi < 128 then hi else hi - 256)
+    acc
+
+## The sum of `lo(w) * i8(x)` and `hi(w) * i8(y)` over the `n` (a multiple of 16, not 0, at most 2^20) bytes `w`
+## at `p`, `x` at `q` and `y` at `q + h` (an assembled kernel on x86-64 and ARM64; this body is its definition).
+fn vec_dot_u4i8(p int, q int, n int, h int) int
+    mut acc := 0
+    for k in 0..n
+        b := load8(p + k)
+        lo := load8(q + k)
+        hi := load8(q + h + k)
+        acc = acc
+            + (b & 15) * (if lo < 128 then lo else lo - 256)
+            + (b >> 4) * (if hi < 128 then hi else hi - 256)
     acc
