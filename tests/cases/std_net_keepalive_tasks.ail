@@ -1,0 +1,37 @@
+## std.net.19: the pool is safe across tasks. Tasks fetching at once never
+## get a mixed-up or failed response, and the connections are reused.
+use std.net
+use std.net.http
+
+fn echo(r net.Request) net.Response
+    net.Response(status: 200, headers: {}, body: "{r.peer} {r.path}")
+
+fn fetch(url str) str
+    r := net.get(url) else err
+        return "error"
+    r.body
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    t := spawn http.run(srv, echo)
+    base := "http://{srv.addr()}"
+
+    # Two rounds of eight tasks: every answer is for its own request.
+    mut ok := 0
+    mut peers := {}
+    for round in 0..2
+        g := TaskGroup[str]()
+        for i in 0..8
+            g.add(spawn fetch("{base}/r{round}-{i}"))
+        rs := g.wait_all()?
+        for i in 0..8
+            parts := rs[i].split(" ")
+            if parts.len() == 2 and parts[1] == "/r{round}-{i}"
+                ok += 1
+            peers[parts[0]] = true
+    print("ok: {ok}")
+    # The second round reuses connections the first returned.
+    print("reused: {peers.len() < 16}")
+
+    srv.close()
+    t.wait()?

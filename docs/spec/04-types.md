@@ -1558,6 +1558,23 @@ fn main()
     print(w[..0].dot_i8(x[..0]))         # 0
 ```
 
+**type.bytes.23** — *(experimental)* `w.dot_u4i8(x)` on two `bytes` is the dot product of 4-bit
+weights packed two to a byte in `w` (`n` bytes) with the `2 * n` bytes of `x` read as `i8`: the sum over
+`k < n` of `lo(w[k]) * x.i8(k) + hi(w[k]) * x.i8(n + k)`, where `lo` and `hi` are the low and the high
+nibble as unsigned numbers (0 to 15). The sum is an exact `int`, as for `type.bytes.19`. `x` of another
+length than `2 * w.len()` traps. Slices of variables and of fields are read in place. Both usual
+layouts are one call: a GGUF Q4_0 or Q4_K block (weight `j` the low nibble of byte `j`, weight `j + 16` the
+high nibble) is `w[a..a + 16].dot_u4i8(x[c..c + 32])`, and an MLX row (weight `2k` the low nibble of byte
+`k`) takes its activations as the even ones followed by the odd ones, arranged once for all rows. *(ADR 1326)*
+
+```ail rules=type.bytes.23
+fn main()
+    w := b"\x21\x43"
+    x := b"\x01\x02\x03\x04"
+    print(w.dot_u4i8(x))                 # 1*1 + 3*2 + 2*3 + 4*4 = 29
+    print(w[1..].dot_u4i8(x[2..]))       # 3*3 + 4*4 = 25
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
@@ -1818,7 +1835,7 @@ g[3][4] = "y"           # traps: g has no key 3
 
 **type.map.7** — When `m[k]` is the whole target of an arithmetic `op=`
 (`expr.op.2`) and `k` is missing, the operation starts from zero (`0`, `0.0`,
-or the sized type's zero) and inserts `k` at the end. Only the last step
+the sized type's zero, or a zero `BigInt`) and inserts `k` at the end. Only the last step
 defaults: `m[a][b] += 1` still needs `m[a]`. `V` is numeric, since `op=` needs
 an arithmetic type. *(ADR 0251)*
 
@@ -2017,6 +2034,23 @@ fn main()
     print(xs.dot(ys))               # 9.5
     print(xs[1..3].dot(ys[2..]))    # -3.0
     print(xs[..0].dot(ys[..0]))     # 0.0
+```
+
+**type.coll.38** — `v.dot_rows(m, stride, n)` on `List[float]` and `List[f32]` is the list of the `n` dots of `v`
+with the rows of `m` that start `stride` elements apart: element `j` is `v.dot(m[j * stride..j * stride +
+v.len()])` (type.coll.36), with the same bits. The rows may overlap (`stride` below `v.len()`), and `stride` may
+be 0. `n` and `stride` below 0, or a last row that ends past the end of `m` (computed without overflow), trap;
+`n` 0 gives an empty list whatever `m` is. `v` and `m` written as slices of a variable or of a field are read in
+place, as for `dot`: `q[a..b].dot_rows(k[c..], stride, n)` makes no list but the result. The method does one
+call for all rows and works two rows at a time, so a short row costs less than a call of `dot`. *(ADR 1329)*
+
+```ail rules=type.coll.38
+fn main()
+    q := [1.0, 2.0]
+    m := [1.0, 1.0, 1.0, 2.0, 5.0, 5.0]
+    print(q.dot_rows(m, 2, 3))      # [3.0, 5.0, 15.0]
+    print(q.dot_rows(m[1..], 3, 1)) # [5.0]
+    print(q.dot_rows(m, 2, 0))      # []
 ```
 
 The diagnostics for `m.get(k, d)`, `contains_key` and `items()` suggest

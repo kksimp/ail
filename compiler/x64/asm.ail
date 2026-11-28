@@ -738,6 +738,17 @@ pub fn Asm.vfmadd213sd_rr(mut self, dst int, b int, c int)
 pub fn Asm.vfmadd213sd_rm(mut self, dst int, b int, m Mem)
     self.vex_rm(1, 2, 1, 169, dst, b, m, 0)
 
+## `vfmadd213pd dst, b, c`: `dst = dst * b + c` on each double, rounded once (FMA3); `wide` for the ymm form.
+pub fn Asm.vfmadd213pd_rr(mut self, dst int, b int, c int, wide bool)
+    self.vex_prefix_l(1, 2, 1, dst, 0, c, b, if wide then 1 else 0)
+    self.byte(168)
+    self.modrm_reg(dst, c)
+
+pub fn Asm.vfmadd213pd_rm(mut self, dst int, b int, m Mem, wide bool)
+    self.vex_prefix_l(1, 2, 1, dst, index_of(m), base_of(m), b, if wide then 1 else 0)
+    self.byte(168)
+    self.modrm_mem(dst, m, 0)
+
 ## `vextractf128 xmm dst, ymm src, 1`: the high two doubles of `src`.
 pub fn Asm.vextractf128_hi(mut self, dst int, src int)
     self.vex_prefix_l(1, 3, 0, src, 0, dst, 0, 1)
@@ -876,6 +887,19 @@ pub fn Asm.vpmuldq_rrr(mut self, dst int, a int, b int)
 pub fn Asm.vpbroadcastq(mut self, dst int, src int)
     self.vex256_rr(1, 2, 89, dst, 0, src)
 
+## The 128-bit forms of `vcmppd`, `vroundpd` and `vpsllq` (a `Vec2`, native.vec.7).
+pub fn Asm.vcmppd128(mut self, dst int, a int, b int, pred int)
+    self.vex_rr(1, 1, 0, 194, dst, a, b)
+    self.byte(pred)
+
+pub fn Asm.vroundpd128(mut self, dst int, src int, mode int)
+    self.vex_rr(1, 3, 0, 9, dst, 0, src)
+    self.byte(mode)
+
+pub fn Asm.vpsllq128(mut self, dst int, src int, imm int)
+    self.vex_rr(1, 1, 0, 115, 6, dst, src)
+    self.byte(imm)
+
 ## `vpaddq dst, a, [m]` and `vpsllq dst, src, imm` on ymm registers.
 pub fn Asm.vpaddq_rrm(mut self, dst int, a int, m Mem)
     self.vex256_rm(1, 1, 212, dst, a, m)
@@ -887,6 +911,31 @@ pub fn Asm.vpsllq(mut self, dst int, src int, imm int)
 ## The integer dot kernels' instructions (ADR 1324), on ymm registers: `vpmovsxbw` and `vpmovzxbw` (sixteen
 ## bytes from `[m]` widened to sixteen words), `vpmaddwd` (the products of signed words added in pairs to
 ## doublewords), `vpaddd`, `vextracti128 xmm dst, ymm src, 1` and `vpunpckhqdq`.
+## The packed-nibble dot kernel's instructions (ADR 1326), on ymm registers (`l` 1) or xmm registers (`l` 0):
+## `vmovdqu dst, [m]`, `vpand` (219), `vpaddw` (253), `vpmaddubsw dst, a, b` (the unsigned bytes of `a` times
+## the signed bytes of `b`, added in pairs to saturating words; the memory form takes `b` from `[m]`) and
+## `vpsrlw dst, src, imm`.
+pub fn Asm.vint_rr(mut self, l int, map int, op int, dst int, a int, b int)
+    self.vex_prefix_l(1, map, 0, dst, 0, b, a, l)
+    self.byte(op)
+    self.modrm_reg(dst, b)
+
+pub fn Asm.vint_rm(mut self, l int, map int, op int, dst int, a int, m Mem)
+    self.vex_prefix_l(1, map, 0, dst, index_of(m), base_of(m), a, l)
+    self.byte(op)
+    self.modrm_mem(dst, m, 0)
+
+pub fn Asm.vmovdqu_rm(mut self, l int, dst int, m Mem)
+    self.vex_prefix_l(2, 1, 0, dst, index_of(m), base_of(m), 0, l)
+    self.byte(111)
+    self.modrm_mem(dst, m, 0)
+
+pub fn Asm.vpsrlw_ri(mut self, l int, dst int, src int, imm int)
+    self.vex_prefix_l(1, 1, 0, 2, 0, src, dst, l)
+    self.byte(113)
+    self.modrm_reg(2, src)
+    self.byte(imm)
+
 pub fn Asm.vpmovsxbw_rm(mut self, dst int, m Mem)
     self.vex256_rm(1, 2, 32, dst, 0, m)
 
@@ -934,6 +983,22 @@ pub fn Asm.vps256_rrr(mut self, op str, dst int, a int, b int)
 ## `vbroadcastss ymm, xmm`: the low single in all eight lanes.
 pub fn Asm.vbroadcastss(mut self, dst int, src int)
     self.vex256_rr(1, 2, 24, dst, 0, src)
+
+## `vbroadcastss ymm, [m]`: the single at `m` in all eight lanes.
+pub fn Asm.vbroadcastss_rm(mut self, dst int, m Mem)
+    self.vex256_rm(1, 2, 24, dst, 0, m)
+
+## `vmaskmovps ymm, mask, [m]` and `vmaskmovps [m], mask, ymm`: the lanes whose `mask` sign bit is set are
+## loaded (the rest become 0.0 and cannot fault) or stored (the rest are left alone).
+pub fn Asm.vmaskmovps_rm(mut self, dst int, mask int, m Mem)
+    self.vex_prefix_l(1, 2, 0, dst, index_of(m), base_of(m), mask, 1)
+    self.byte(44)
+    self.modrm_mem(dst, m, 0)
+
+pub fn Asm.vmaskmovps_mr(mut self, m Mem, mask int, src int)
+    self.vex_prefix_l(1, 2, 0, src, index_of(m), base_of(m), mask, 1)
+    self.byte(46)
+    self.modrm_mem(src, m, 0)
 
 ## `vbroadcastsd ymm, xmm`: the low double in all four lanes.
 pub fn Asm.vbroadcastsd(mut self, dst int, src int)
