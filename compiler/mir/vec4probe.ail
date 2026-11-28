@@ -1,0 +1,327 @@
+## Test hook for the first-class `Vec4` (ADR 1332, native.vec.8): no source construct makes a `Vec4` that crosses a
+## block edge or a call yet, so a function whose name starts with `vec4probe_` has its body replaced by hand-built
+## MIR that does. The AIL stub gives the signature (its parameters keep their types and order); the test checks the
+## result against a scalar twin. The name prefix is reserved for tests/native/run/vec4_*.ail; `AIL_VEC4_PROBE=0`
+## turns the hook off. The pass runs after every optimisation, so what is written here is what the back ends see.
+##
+## | probe | what it makes |
+## | `a` | a `Vec4` accumulator that is a loop parameter |
+## | `b` | three loop parameters, two of them swapped by the back edge (a cycle of moves), one joined from two paths |
+## | `c` | twenty `Vec4` loop parameters rotated by the back edge (more than the registers: spills, slot to slot moves) |
+## | `d` | a `Vec4` live across a call and across a list `push` that grows the list |
+## | `e`, `eh`, `er` | `Vec4` arguments and results of calls that stay calls: two arguments and a result, a recursive one |
+## | `f` | the same loop as `a` with `int` lanes |
+
+struct PB
+    f Func
+    insts List[Inst]
+    blocks List[Block]
+
+## A builder for a function with the signature of `old`: its parameters become values 0, 1, ...
+fn pb_start(old Func) PB
+    mut g := old
+    g.vals = [old.vals[p] for p in old.params]
+    g.names = ["" for _ in old.params]
+    g.params = [k for k in 0..old.params.len()]
+    g.blocks = []
+    PB(f: g, insts: [], blocks: [])
+
+fn PB.val(mut self, t Ty) int
+    self.f.vals.push(t)
+    self.f.names.push("")
+    self.f.vals.len() - 1
+
+fn PB.op(mut self, op str, t Ty, args List[int]) int
+    d := self.val(t)
+    self.insts.push(inst(d, op, args))
+    d
+
+fn PB.int(mut self, n int) int
+    d := self.val(Ty.Int)
+    mut c := inst(d, "const", [])
+    c.imm = n
+    self.insts.push(c)
+    d
+
+fn PB.flt(mut self, x float) int
+    d := self.val(Ty.Float)
+    mut c := inst(d, "fconst", [])
+    c.fimm = x
+    self.insts.push(c)
+    d
+
+## The vector at byte `at` of the elements at `base`.
+fn PB.load(mut self, base int, at int) int
+    d := self.val(Ty.Vec4)
+    mut i := inst(d, "vldx", [base, at])
+    i.imm = 1
+    self.insts.push(i)
+    d
+
+fn PB.store(mut self, base int, at int, v int)
+    mut i := inst(-1, "vstx", [base, at, v])
+    i.imm = 1
+    self.insts.push(i)
+
+## A call of function `name`, its result (if `t` is not `Unit`) in the value returned.
+fn PB.call(mut self, name str, t Ty, args List[int]) int
+    mut d := -1
+    if t != Ty.Unit
+        d = self.val(t)
+    mut i := inst(d, "call", args)
+    i.name = name
+    self.insts.push(i)
+    d
+
+fn PB.end(mut self, params List[int], term Term)
+    self.blocks.push(Block(params: params, insts: self.insts, term: term))
+    self.insts = []
+
+fn PB.func(self) Func
+    mut g := self.f
+    g.blocks = self.blocks
+    g
+
+## `data xs`: the address of a list's elements.
+fn PB.data(mut self, xs int) int
+    self.op("data", Ty.Int, [xs])
+
+## The entry block, with the function's parameters, jumping to block 1 with `args`.
+fn PB.entry(mut self, args List[int])
+    self.end(self.f.params, jump_to(1, args))
+
+## `i + 4 <= n` is the loop test of block 1: the branch goes to block 2 when it holds, else to `out`.
+fn PB.test(mut self, i int, n int, params List[int], out int)
+    four := self.int(4)
+    i4 := self.op("add", Ty.Int, [i, four])
+    c := self.op("le", Ty.Bool, [i4, n])
+    self.end(params, branch_on(c, 2, out))
+
+## `i * 8`: the byte offset of element `i`.
+fn PB.bytes(mut self, i int) int
+    eight := self.int(8)
+    self.op("mul", Ty.Int, [i, eight])
+
+fn PB.next(mut self, i int) int
+    four := self.int(4)
+    self.op("add", Ty.Int, [i, four])
+
+## a: acc = acc + x[i..i+3], four lanes at a time, `acc` carried by the loop.
+fn probe_a(old Func, lanes_int bool) Func
+    mut b := pb_start(old)
+    dx := b.data(0)
+    dy := b.data(1)
+    z := if lanes_int then b.int(0) else b.flt(0.0)
+    acc0 := b.op("vsplat", Ty.Vec4, [z])
+    i0 := b.int(0)
+    b.entry([acc0, i0])
+    acc := b.val(Ty.Vec4)
+    i := b.val(Ty.Int)
+    b.test(i, 2, [acc, i], 3)
+    at := b.bytes(i)
+    x := b.load(dx, at)
+    acc2 := if lanes_int then b.op("viadd", Ty.Vec4, [b.op("vxor", Ty.Vec4, [acc, x]), x]) else b.op(
+        "vfadd",
+        Ty.Vec4,
+        [acc, x],
+    )
+    i2 := b.next(i)
+    b.end([], jump_to(1, [acc2, i2]))
+    zero := b.int(0)
+    b.store(dy, zero, acc)
+    b.end([], return_of(-1))
+    b.func()
+
+## b: p, q swapped each trip, r = 3.0 on even trips and r + x on odd ones (joined by a block parameter).
+fn probe_b(old Func) Func
+    mut b := pb_start(old)
+    dx := b.data(0)
+    dy := b.data(1)
+    one := b.flt(1.0)
+    two := b.flt(2.0)
+    half := b.flt(0.5)
+    p0 := b.op("vsplat", Ty.Vec4, [one])
+    q0 := b.op("vsplat", Ty.Vec4, [two])
+    r0 := b.op("vsplat", Ty.Vec4, [half])
+    i0 := b.int(0)
+    b.entry([p0, q0, r0, i0])
+    p := b.val(Ty.Vec4)
+    q := b.val(Ty.Vec4)
+    r := b.val(Ty.Vec4)
+    i := b.val(Ty.Int)
+    b.test(i, 2, [p, q, r, i], 6)
+    # b2: which trip it is.
+    at := b.bytes(i)
+    x := b.load(dx, at)
+    four := b.int(4)
+    bit := b.op("band", Ty.Int, [i, four])
+    zero := b.int(0)
+    even := b.op("eq", Ty.Bool, [bit, zero])
+    b.end([], branch_on(even, 3, 4))
+    # b3: even trip.
+    three := b.flt(3.0)
+    m1 := b.op("vsplat", Ty.Vec4, [three])
+    b.end([], jump_to(5, [m1]))
+    # b4: odd trip.
+    m2 := b.op("vfadd", Ty.Vec4, [r, x])
+    b.end([], jump_to(5, [m2]))
+    # b5: the join, and the back edge that swaps p and q.
+    m := b.val(Ty.Vec4)
+    i2 := b.next(i)
+    b.end([m], jump_to(1, [q, p, m, i2]))
+    # b6: the exit.
+    z := b.int(0)
+    o32 := b.int(32)
+    o64 := b.int(64)
+    b.store(dy, z, p)
+    b.store(dy, o32, q)
+    b.store(dy, o64, r)
+    b.end([], return_of(-1))
+    b.func()
+
+## c: `n` loop parameters `a_k`; each trip `a_k = a_(k + 1) + x`.
+fn probe_c(old Func, n int) Func
+    mut b := pb_start(old)
+    dx := b.data(0)
+    dy := b.data(1)
+    mut init := List[int]()
+    for k in 0..n
+        c := b.flt(k.to_float())
+        init.push(b.op("vsplat", Ty.Vec4, [c]))
+    i0 := b.int(0)
+    init.push(i0)
+    b.entry(init)
+    mut ps := List[int]()
+    for _ in 0..n
+        ps.push(b.val(Ty.Vec4))
+    i := b.val(Ty.Int)
+    ps.push(i)
+    b.test(i, 2, ps, 3)
+    at := b.bytes(i)
+    x := b.load(dx, at)
+    mut next := List[int]()
+    for k in 0..n
+        next.push(b.op("vfadd", Ty.Vec4, [ps[(k + 1) % n], x]))
+    next.push(b.next(i))
+    b.end([], jump_to(1, next))
+    for k in 0..n
+        o := b.int(32 * k)
+        b.store(dy, o, ps[k])
+    b.end([], return_of(-1))
+    b.func()
+
+## d: acc += x each trip, with a call to `vec4_ident(4)` (the step) and a `push` of 1.5 onto the list `zs`
+## (parameter 2, `n` is parameter 3) in between, so `acc` lives across both.
+fn probe_d(old Func) Func
+    mut b := pb_start(old)
+    dx := b.data(0)
+    dy := b.data(1)
+    z := b.flt(0.0)
+    acc0 := b.op("vsplat", Ty.Vec4, [z])
+    i0 := b.int(0)
+    b.entry([acc0, i0])
+    acc := b.val(Ty.Vec4)
+    i := b.val(Ty.Int)
+    b.test(i, 3, [acc, i], 3)
+    at := b.bytes(i)
+    x := b.load(dx, at)
+    acc2 := b.op("vfadd", Ty.Vec4, [acc, x])
+    four := b.int(4)
+    step := b.call("vec4_ident", Ty.Int, [four])
+    v := b.flt(1.5)
+    b.insts.push(push_inst(2, v))
+    i2 := b.op("add", Ty.Int, [i, step])
+    b.end([], jump_to(1, [acc2, i2]))
+    zero := b.int(0)
+    b.store(dy, zero, acc)
+    b.end([], return_of(-1))
+    b.func()
+
+fn push_inst(list int, v int) Inst
+    mut i := inst(-1, "call", [list, v])
+    i.name = "rt.list_pushf"
+    i
+
+## e: acc = eh(acc, x) = acc * x + acc each trip; then the stores of acc and er(acc, 3) = acc * 8.
+fn probe_e(old Func) Func
+    mut b := pb_start(old)
+    dx := b.data(0)
+    dy := b.data(1)
+    one := b.flt(1.0)
+    acc0 := b.op("vsplat", Ty.Vec4, [one])
+    i0 := b.int(0)
+    b.entry([acc0, i0])
+    acc := b.val(Ty.Vec4)
+    i := b.val(Ty.Int)
+    b.test(i, 2, [acc, i], 3)
+    at := b.bytes(i)
+    x := b.load(dx, at)
+    acc2 := b.call("vec4probe_eh", Ty.Vec4, [acc, x])
+    i2 := b.next(i)
+    b.end([], jump_to(1, [acc2, i2]))
+    zero := b.int(0)
+    o32 := b.int(32)
+    three := b.int(3)
+    r := b.call("vec4probe_er", Ty.Vec4, [acc, three])
+    b.store(dy, zero, acc)
+    b.store(dy, o32, r)
+    b.end([], return_of(-1))
+    b.func()
+
+## eh(a, b) = a * b + a.
+fn probe_eh(old Func) Func
+    mut g := old
+    g.vals = [Ty.Vec4, Ty.Vec4]
+    g.names = ["", ""]
+    g.params = [0, 1]
+    g.ret = Ty.Vec4
+    mut b := PB(f: g, insts: [], blocks: [])
+    m := b.op("vfmul", Ty.Vec4, [0, 1])
+    r := b.op("vfadd", Ty.Vec4, [m, 0])
+    b.end([0, 1], return_of(r))
+    b.func()
+
+## er(a, k) = a if k <= 0, else er(a + a, k - 1).
+fn probe_er(old Func) Func
+    mut g := old
+    g.vals = [Ty.Vec4, Ty.Int]
+    g.names = ["", ""]
+    g.params = [0, 1]
+    g.ret = Ty.Vec4
+    mut b := PB(f: g, insts: [], blocks: [])
+    zero := b.int(0)
+    c := b.op("le", Ty.Bool, [1, zero])
+    b.end([0, 1], branch_on(c, 1, 2))
+    b.end([], return_of(0))
+    t := b.op("vfadd", Ty.Vec4, [0, 0])
+    one := b.int(1)
+    k2 := b.op("sub", Ty.Int, [1, one])
+    r := b.call("vec4probe_er", Ty.Vec4, [t, k2])
+    b.end([], return_of(r))
+    b.func()
+
+fn probe_enabled() bool
+    (env.get("AIL_VEC4_PROBE") else "1") != "0"
+
+pub fn vec4_probe(mut m Module)
+    if not probe_enabled()
+        return
+    for k in 0..m.funcs.len()
+        f := m.funcs[k]
+        if not f.name.starts_with("vec4probe_")
+            continue
+        match f.name.slice(10, f.name.len())
+            "a" => m.funcs[k] = probe_a(f, false)
+            "b" => m.funcs[k] = probe_b(f)
+            "c" => m.funcs[k] = probe_c(f, 20)
+            "d" => m.funcs[k] = probe_d(f)
+            "e" => m.funcs[k] = probe_e(f)
+            "eh" => m.funcs[k] = probe_eh(f)
+            "er" => m.funcs[k] = probe_er(f)
+            "f" => m.funcs[k] = probe_a(f, true)
+            _ => unreachable("no vec4 probe named {f.name}")
+
+## The late passes of the vector values: the test hook, then the hidden-pointer convention for calls.
+pub fn vec4_late(mut m Module)
+    vec4_probe(mut m)
+    vec4_abi(mut m)
