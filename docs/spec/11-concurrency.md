@@ -861,6 +861,32 @@ fn main()
     print("{total}")
 ```
 
+**conc.par.22** — A parallel region costs as little beyond its work as the runtime can make it.
+The chunks of a region are not queued one by one: a task record holds each, and one runner per
+worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
+counter. The main thread runs chunks as one more worker and waits only when none is left, and the
+last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
+worker with nothing to run looks at the queue for 100 microseconds before it sleeps, when a region
+began or ended within the last 500 microseconds; an idle program sleeps at once and uses no
+processor time. This changes how long a region takes and nothing else: the chunks, their order
+and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
+is reported after the chunks before it ended, so it is still the trap of the first failing
+iteration in order, but its trace shows the chunk's frames, not those of the loop in order.
+*(ADR 1327)*
+
+```ail rules=conc.par.22
+fn main()
+    mut out := List[int]()
+    for _ in 0..4000
+        out.push(0)
+    mut total := 0
+    for k in 0..300
+        par for i in 0..4000
+            out[i] = i * k
+        total += out[3999]
+    print("{total}")
+```
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next
