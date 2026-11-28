@@ -1,4 +1,4 @@
-## `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` on `bytes` (type.bytes.24, ADR 1336): the exact integer
+## `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` on `bytes` (type.bytes.25, ADR 1336): the exact integer
 ## sums of a row of GGUF blocks against `i8` activations, one `List[int]` a call. The scales are not read; the caller
 ## multiplies them in. Each kernel loops over the blocks itself and stores one 64-bit sum per block (two for Q4_K) at
 ## `out`, so a row costs one call, not one a block. The AIL bodies of `rt.vec_q40`, `rt.vec_q80` and `rt.vec_q4k` are
@@ -32,7 +32,7 @@ fn bq_name(kind int) str
         return "dot_q8_0"
     "dot_q4_k"
 
-## A trap of type.bytes.24: `n` bytes of `w` is not a whole number of blocks of `kind`, or `m` bytes of `x` is not
+## A trap of type.bytes.25: `n` bytes of `w` is not a whole number of blocks of `kind`, or `m` bytes of `x` is not
 ## 32 (256 for Q4_K) a block. `head` and `tail` are the trap's first line and excerpt.
 fn bytes_qdot_trap(kind int, n int, m int, head str, tail str)
     flush()
@@ -62,18 +62,43 @@ fn bytes_qdot(kind int, w str, wo int, n int, x str, xo int, m int, head str, ta
         bytes_qdot_trap(kind, n, m, head, tail)
     cnt := nb * bq_per(kind)
     out := list_new(cnt)
-    if nb > 0
-        p := str_addr(w) + 16 + wo
-        q := str_addr(x) + 16 + xo
-        d := load64(list_addr(out) + 16)
-        if kind == 0
-            vec_q40(p, q, nb, d)
-        elif kind == 1
-            vec_q80(p, q, nb, d)
-        else
-            vec_q4k(p, q, nb, d)
-        store64(list_addr(out), cnt)
+    bq_run(kind, out, nb, str_addr(w) + 16 + wo, str_addr(x) + 16 + xo)
     out
+
+## `out.sums_q4_0(w, x)` and its siblings: the same sums, stored into `out` (its old elements dropped, its room reused
+## when it is large enough), so a row loop makes no list a row.
+fn bytes_qdot_into(
+    kind int,
+    out List[int],
+    w str,
+    wo int,
+    n int,
+    x str,
+    xo int,
+    m int,
+    head str,
+    tail str,
+)
+    st := bq_stride(kind)
+    nb := n / st
+    if n != nb * st or m != nb * bq_xstride(kind)
+        bytes_qdot_trap(kind, n, m, head, tail)
+    store64(list_addr(out), 0)
+    list_reserve(out, 0, nb * bq_per(kind), 1, 8)
+    bq_run(kind, out, nb, str_addr(w) + 16 + wo, str_addr(x) + 16 + xo)
+
+## The kernel of `kind` over `nb` blocks at `p` and `q`, its sums stored in `out` as its elements.
+fn bq_run(kind int, out List[int], nb int, p int, q int)
+    if nb == 0
+        return
+    d := load64(list_addr(out) + 16)
+    if kind == 0
+        vec_q40(p, q, nb, d)
+    elif kind == 1
+        vec_q80(p, q, nb, d)
+    else
+        vec_q4k(p, q, nb, d)
+    store64(list_addr(out), nb * bq_per(kind))
 
 ## Byte `p` as a signed number.
 fn bq_i8(p int) int

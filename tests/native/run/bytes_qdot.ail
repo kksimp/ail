@@ -1,4 +1,4 @@
-# type.bytes.24 (ADR 1336): `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` give the exact integer sums of a row of
+# type.bytes.25 (ADR 1336): `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` give the exact integer sums of a row of
 # GGUF blocks against `i8` activations, on every target and path, equal to the loops written out here (the scales are
 # not read); rows are read in place as slices of variables and fields.
 
@@ -163,4 +163,25 @@ fn main()
         xe := bytes.from_list([(if k % 2 == 0 then 0x80 else 0x7f).to_u8() for k in 0..32 * n8])
         bad += check("q8_0 extremes {n8}", ext.dot_q8_0(xe) == q80_ref(ext, xe))
         bad += check("q8_0 tail {n8}", ext[34..].dot_q8_0(xe[32..]) == q80_ref(ext[34..], xe[32..]))
+    # `out.sums_FMT(w, x)` stores the same sums into a reused list: long, short, empty, and rows read in place.
+    mut buf := List[int]()
+    for c in [8, 3, 0, 40, 1]
+        w0 := noise(18 * c, 51 + c)
+        w8 := noise(34 * c, 52 + c)
+        wk := noise(144 * c, 53 + c)
+        x0 := noise(32 * c, 54 + c)
+        xk := noise(256 * c, 55 + c)
+        buf.sums_q4_0(w0, x0)
+        bad += check("sums_q4_0 {c}", buf == q40_ref(w0, x0))
+        buf.sums_q8_0(w8, x0)
+        bad += check("sums_q8_0 {c}", buf == q80_ref(w8, x0))
+        buf.sums_q4_k(wk, xk)
+        bad += check("sums_q4_k {c}", buf == q4k_ref(wk, xk))
+    mut row := List[int]()
+    for r in 0..rows
+        at := r * 8 * 18
+        row.sums_q4_0(wm[at..at + 144], xm)
+        bad += check("sums_q4_0 row {r}", row == q40_ref(wm[at..at + 144], xm))
+    row.sums_q4_k(wkm[288..576], xkm)
+    bad += check("sums_q4_k window", row == q4k_ref(wkm[288..576], xkm))
     print(bad)

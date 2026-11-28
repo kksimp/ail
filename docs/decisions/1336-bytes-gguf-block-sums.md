@@ -4,7 +4,7 @@
 - **Date:** 2026-11-28
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority and asked for fixed kernels first for kksimp/ail#1647 (and #1653), the general `std.lane` work (ADR 1332) continuing behind it
 - **Topic:** 04 — Types
-- **Spec rules:** [type.bytes.24](../spec/04-types.md)
+- **Spec rules:** [type.bytes.25](../spec/04-types.md)
 - **Relates to:** [ADR 1324](1324-bytes-integer-dot.md), [ADR 1326](1326-bytes-packed-nibble-dot.md), [ADR 1332](1332-std-lane-byte-lanes.md)
 
 ## Context
@@ -28,16 +28,19 @@ formats are most of what is run, so they get fixed kernels now.
   Q8_0 is signed times signed, so it widens to words (`vpmovsxbw`) as ADR 1324 does; `vpmaddubsw` saturates there
  . Nibble forms use `vpmaddubsw` (a pair is at most 3840, a Q4_K scale widens it at most to 241,920
   in a doubleword).
-- **Whole blocks or a trap.** `w` must be a whole number of blocks and `x` 32 (256 for Q4_K) bytes a block (`type.bytes.24`). Slices
+- **Whole blocks or a trap.** `w` must be a whole number of blocks and `x` 32 (256 for Q4_K) bytes a block (`type.bytes.25`). Slices
   of variables and fields are read in place (as `dot_i8`), so a row of a mapped weight file is `w[r * stride..(r + 1) * stride]`.
+- **Into a reused list.** `out.sums_q4_0(w, x)`, `sums_q8_0` and `sums_q4_k` on a `List[int]` (the receiver is the output, as
+  `block_u4i8` of ADR 1333) store the same sums, keep the list's room and make no list. A list a row costs about half a row's time at
+  1536 weights: x86-64, one core, `tools/perfbench/micro/sums_q.ail`, Q4_0 15 and Q8_0 16 to 18 billion weights a second returning a
+  list, 28 to 29 and 30 into a reused one (the target is 15).
 - Experimental in 0.3. No new syntax or type. The multi-token form of #1653 (tokens in the lanes) is a separate step.
 
 ## Rejected alternatives
 
-- **One call a block returning `int`.** The measured 5 ns call is most of a Q8_0 block's time; a row call amortises it, and the
-  `List[int]` allocation is one per row.
-- **A `mut List[int]` output argument.** Saves the allocation but adds a call form with a mutable argument and a length rule;
-  a row's list is 48 words for the 1.5B model, small against the row's work.
+- **One call a block returning `int`.** The measured 5 ns call is most of a Q8_0 block's time; a row call amortises it.
+- **A `mut List[int]` output argument on the `bytes` methods.** The receiver-as-output form of ADR 1333 is the one the
+  block kernel already has; the returning form stays for one-off rows and tests.
 - **Folding the scales into the result as floats.** The sums are integers by design (decode and prefill must give the same
   integers); float epilogue order is the caller's.
 - **Waiting for `std.lane` (ADR 1332) to lower to vectors.** It is the general answer and continues; these kernels are the near-term
