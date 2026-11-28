@@ -1,4 +1,4 @@
-# XXXX. HTTP/2 multiplexing in the native `std.net` client
+# 1338. HTTP/2 multiplexing in the native `std.net` client
 
 - **Status:** Accepted
 - **Date:** 2026-11-28
