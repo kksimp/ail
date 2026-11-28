@@ -1,11 +1,37 @@
 ## The Q8_0 block-sum kernel of `bytes.dot_q8_0` (type.bytes.24, ADR 1336): `rt.vec_q80` of
-## compiler/rt/native/bdot_q.ail, whose AIL body is its definition. Not assembled yet: while `is_q80_kernel` is
-## false the AIL body runs.
+## compiler/rt/native/bdot_q.ail, whose AIL body is its definition. For each 34-byte block the 32 `i8` weights
+## (at +2) and the 32 `i8` activations are multiplied as halfwords (`smull`, `smull2`: exact, signed times signed),
+## added in pairs into word lanes (`sadalp`; under 2^22 in all) and summed (`saddlv`), stored as one 64-bit number
+## at `out + 8 * b`. x0 = p, x1 = q, x2 = nb (not 0), x3 = out. Reads only the block's own bytes.
 use codegen
 
 ## The kernels this file assembles.
 pub fn is_q80_kernel(name str) bool
-    false
+    name == "rt.vec_q80"
 
 pub fn gen_q80_kernel(mut a Asm, name str)
-    unreachable("a64: no kernel {name} yet")
+    a.alu_ri("add", 0, 0, 2)
+    top := a.label()
+    a.bind(top)
+    a.vzero(0)
+    a.vzero(1)
+    a.ldr_q_post(16, 0)
+    a.ldr_q_post(17, 0)
+    a.ldr_q_post(18, 1)
+    a.ldr_q_post(19, 1)
+    a.vsmull8(20, 16, 18)
+    a.vsmull8_hi(21, 16, 18)
+    a.vsmull8(22, 17, 19)
+    a.vsmull8_hi(23, 17, 19)
+    a.vsadalp(0, 20)
+    a.vsadalp(1, 21)
+    a.vsadalp(0, 22)
+    a.vsadalp(1, 23)
+    a.vadd4s(0, 0, 1)
+    a.vsaddlv4s(0, 0)
+    a.str_d(0, 3, 0)
+    a.alu_ri("add", 0, 0, 2)
+    a.alu_ri("add", 3, 3, 8)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()

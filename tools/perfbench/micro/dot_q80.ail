@@ -1,0 +1,48 @@
+# Q8_0 block sums (ADR 1336): `w.dot_q8_0(x)` over a row of 1536 weights (48 blocks of 34 bytes, in cache), best of 20,
+# against the same sums written out as a loop (the kernel's call includes the 48-number result list; only two of its
+# numbers are read). Prints billions of weights (multiply-adds) a second.
+# `ail build tools/perfbench/micro/dot_q80.ail -o dot_q80 && ./dot_q80`.
+use std.time
+
+fn scalar(w bytes, x bytes) int
+    mut t := 0
+    for b in 0..w.len() / 34
+        mut s := 0
+        for j in 0..32
+            s += w.i8(34 * b + 2 + j) * x.i8(32 * b + j)
+        t += s
+    t
+
+fn kernel(w bytes, x bytes) int
+    r := w.dot_q8_0(x)
+    r[0] + r[47]
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main()
+    w := fill(48 * 34, 3)
+    x := fill(48 * 32, 5)
+    reps := 2000
+    mut bk := 1000000000000
+    mut bs := 1000000000000
+    mut keep := 0
+    for _r in 0..20
+        t0 := time.mono_ns()
+        for _i in 0..reps
+            keep += kernel(w, x)
+        t1 := time.mono_ns()
+        for _i in 0..reps
+            keep += scalar(w, x)
+        t2 := time.mono_ns()
+        if t1 - t0 < bk
+            bk = t1 - t0
+        if t2 - t1 < bs
+            bs = t2 - t1
+    weights := reps * 1536
+    print("dot_q8_0 {weights.to_float() / bk.to_float()} Gweights/s; scalar loop {weights.to_float() / bs.to_float()} ({keep % 7})")

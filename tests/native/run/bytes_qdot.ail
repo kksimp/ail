@@ -147,4 +147,16 @@ fn main()
         for xv in [0x80, 0x7f]
             xr := same(256 * nb, xv)
             bad += check("q4_k {nb} blocks x {xv}", wr.dot_q4_k(xr) == q4k_ref(wr, xr))
+    # Q8_0 (the four-block loop and its tail): more counts, and alternating extremes.
+    for n8 in [4, 5, 6, 10, 11, 12, 13, 16, 17]
+        w8 := noise(34 * n8, 31 + n8)
+        x8 := noise(32 * n8, 37 + n8)
+        bad += check("q8_0 count {n8}", w8.dot_q8_0(x8) == q80_ref(w8, x8))
+        ext := bytes.from_list([
+            (if k % 3 == 0 then 0x80 elif k % 3 == 1 then 0x7f else 0xff).to_u8()
+            for k in 0..34 * n8
+        ])
+        xe := bytes.from_list([(if k % 2 == 0 then 0x80 else 0x7f).to_u8() for k in 0..32 * n8])
+        bad += check("q8_0 extremes {n8}", ext.dot_q8_0(xe) == q80_ref(ext, xe))
+        bad += check("q8_0 tail {n8}", ext[34..].dot_q8_0(xe[32..]) == q80_ref(ext[34..], xe[32..]))
     print(bad)

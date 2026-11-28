@@ -1,11 +1,87 @@
 ## The Q8_0 block-sum kernel of `bytes.dot_q8_0` (type.bytes.24, ADR 1336): `rt.vec_q80` of
-## compiler/rt/native/bdot_q.ail, whose AIL body is its definition. Not assembled yet: while `is_q80_kernel` is
-## false the AIL body runs.
+## compiler/rt/native/bdot_q.ail, whose AIL body is its definition. For each 34-byte block the 32 `i8` weights
+## (at +2) and the 32 `i8` activations are widened to words (`vpmovsxbw`, signed times signed, so no byte trick
+## applies), multiplied and added in pairs (`vpmaddwd`, exact: a pair is at most 2^15 in size), and the eight
+## doubleword lanes (under 2^22 in all) are summed (four blocks at a time with `vphaddd`) and stored sign-extended as
+## one 64-bit number at `out + 8 * b`. Blocks 0 and 2 of a four use shifts instead of `vpmovsxbw` to spread the work over
+## more ports.
+## rdi = p, rsi = q, rdx = nb (not 0), rcx = out. Reads only the block's own bytes.
 use codegen
 
 ## The kernels this file assembles.
 pub fn is_q80_kernel(name str) bool
-    false
+    name == "rt.vec_q80"
 
 pub fn gen_q80_kernel(mut a Asm, name str)
-    unreachable("x64: no kernel {name} yet")
+    a.alu_ri("add", RDI, 2)
+    top4 := a.label()
+    tail := a.label()
+    top := a.label()
+    done := a.label()
+    a.bind(top4)
+    a.alu_ri("cmp", RDX, 4)
+    a.jcc(CC_B, tail)
+    for k in 0..4
+        if k % 2 == 0
+            q80_block_shift(mut a, k)
+        else
+            q80_block_widen(mut a, k)
+    a.vphaddd_rrr(0, 0, 1)
+    a.vphaddd_rrr(2, 2, 3)
+    a.vphaddd_rrr(0, 0, 2)
+    a.vextracti128_hi(3, 0)
+    a.vpaddd_rrr(0, 0, 3)
+    a.vpmovsxdq(0, 0)
+    a.vmovdqu_mr(at(RCX, 0), 0)
+    a.alu_ri("add", RDI, 136)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("sub", RDX, 4)
+    a.jmp(top4)
+    a.bind(tail)
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, done)
+    a.bind(top)
+    q80_block_widen(mut a, 0)
+    a.vextracti128_hi(3, 0)
+    a.vpaddd_rrr(0, 0, 3)
+    a.vpunpckhqdq_rrr(3, 0, 0)
+    a.vpaddd_rrr(0, 0, 3)
+    a.vpmovsxdq(2, 0)
+    a.vpunpckhqdq_rrr(3, 2, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vmovq_rx(RAX, 2)
+    a.mov_mr(at(RCX, 0), RAX)
+    a.alu_ri("add", RDI, 34)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RCX, 8)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.bind(done)
+    a.vzeroupper()
+    a.ret()
+
+## Block `k` of four: the eight doubleword sums of its products into ymm `k`, by the even and odd bytes taken as
+## words with shifts (`vpsllw` and `vpsraw` by 8: no shuffle port), multiplied in pairs (`vpmaddwd`).
+fn q80_block_shift(mut a Asm, k int)
+    a.vmovdqu_rm(1, 4, at(RDI, 34 * k))
+    a.vmovdqu_rm(1, 5, at(RSI, 32 * k))
+    a.vpshw_ri(1, 6, 6, 4, 8)
+    a.vpshw_ri(1, 4, 6, 6, 8)
+    a.vpshw_ri(1, 4, 4, 4, 8)
+    a.vpshw_ri(1, 6, 7, 5, 8)
+    a.vpshw_ri(1, 4, 7, 7, 8)
+    a.vpshw_ri(1, 4, 5, 5, 8)
+    a.vpmaddwd_rrr(6, 6, 7)
+    a.vpmaddwd_rrr(4, 4, 5)
+    a.vpaddd_rrr(k, 4, 6)
+
+## The same with `vpmovsxbw` (a shuffle-port widen straight from memory).
+fn q80_block_widen(mut a Asm, k int)
+    a.vpmovsxbw_rm(4, at(RDI, 34 * k))
+    a.vpmovsxbw_rm(5, at(RDI, 34 * k + 16))
+    a.vpmovsxbw_rm(6, at(RSI, 32 * k))
+    a.vpmovsxbw_rm(7, at(RSI, 32 * k + 16))
+    a.vpmaddwd_rrr(4, 4, 6)
+    a.vpmaddwd_rrr(5, 5, 7)
+    a.vpaddd_rrr(k, 4, 5)
