@@ -30,7 +30,7 @@ and a declarative block description (form 2) was not chosen. The kernels must be
    was not kept in a vector register and why.
 4. **Operations** (exact integer meaning, the same bits on x86-64 and ARM64):
    - memory: `U8x32.load(b bytes, at int)` (bounds checked as `bytes` reads are, `type.bytes.4`; read in place),
-     `store(mut b bytes, at int)`, `splat(v int)`, `bcast16(b bytes, at int)` (16 bytes to both halves);
+     `push_to(mut out List[u8])` (`bytes` is immutable, so a store appends to a list), `splat(v int)`, `bcast16(b bytes, at int)` (16 bytes to both halves);
    - bitwise: `and or xor`, `shl(n)` and `shr(n)` with `n` a constant, per lane width (`shr` logical for `U*`,
      arithmetic for `I*`);
    - table: `tbl(table U8x16, idx U8x16) U8x16`: byte `idx[i] & 15` of `table`, and 0 when `idx[i] >= 128`
@@ -79,8 +79,9 @@ Q8_0, Q4_K, with `dot_u4i8` as the fixed reference) must give the same ints as a
 
 ## PR plan
 
-1. This ADR, `docs/spec/std-lane.md`, `std/lane` with the scalar AIL definitions of every operation and the tests
-   against hand-written loops. No compiler change.
+1. `docs/spec/std-lane.md` and `std/lane` with the scalar AIL definitions of the 32-byte family (`U8x32`, `I8x32`,
+   `I16x16`, `I32x8`) and the tests against hand-written loops; the 16-byte types and `F32x8` come with PR 3 and 4.
+   The module is registered; no lowering changes.
 2. Compiler: lane struct values become MIR vector values; x86-64 AVX2 for memory, bitwise, shifts, `tbl`, add.
 3. ARM64 NEON for the same, 32 bytes as two 16.
 4. Widening products, `dot4_u8i8`, conversions and reductions, both ISAs.

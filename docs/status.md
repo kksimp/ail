@@ -227,6 +227,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - `compress.zstd` and `compress.brotli` compress with LZ77, Huffman and FSE (zstd) or prefix codes (Brotli) at levels 1-9 (ADRs 1274, 1303); output read by the reference decoders.
 - `std.cloud.s3`: an S3-compatible object storage client with SigV4 (ADR 1275).
 - `fs.watch` (ADR 1252, `std.fs.39-41`): changes under a directory as a channel of events.
+- `std.lane` (ADR 1332, [std-lane](spec/std-lane.md), experimental): fixed-width byte-lane values for packed-weight kernels; scalar definitions in AIL, vector lowering in later changes.
 - `std.bitset` and `std.bloom` (ADR 1246, [std-bitset](spec/std-bitset.md), [std-bloom](spec/std-bloom.md)): a dense bit set and a Bloom filter, written in AIL.
 - `std.time.date` patterns (ADR 1247): `format` and `parse` with patterns, RFC 3339 and RFC 2822 text.
 - `std.cbor` and `std.msgpack` (ADR 1248, [std-cbor](spec/std-cbor.md), [std-msgpack](spec/std-msgpack.md)): binary encodings to and from `Json`, written in AIL.
