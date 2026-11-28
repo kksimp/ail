@@ -169,7 +169,7 @@ fn llvm_mc_a64(bs List[u8]) Lines
     mut hex := List[str]()
     for b in bs
         hex.push("0x{b:0>2x}")
-    r := sh("printf '%s' '{hex.join(" ")}' | llvm-mc --disassemble -triple=aarch64")
+    r := sh("printf '%s' '{hex.join(" ")}' | llvm-mc --disassemble -triple=aarch64 -mattr=+dotprod,+i8mm")
     if r.status != 0
         return Lines(items: [], err: r.err)
     mut out := List[str]()
@@ -248,10 +248,21 @@ fn a64(tmp str) List[str]
     if not have("llvm-mc")
         print("skipping ARM64: llvm-mc is not installed")
         return []
+    mut fails := List[str]()
+    for driver in [
+        "tests/native/asm/a64_encoder.ail",
+        "tests/native/asm/a64_lane_encoder.ail",
+        "tests/native/asm/a64_wide_encoder.ail",
+    ]
+        fails.extend(a64_driver(tmp, driver))
+    fails
+
+## Runs one ARM64 driver and checks every case against llvm-mc.
+fn a64_driver(tmp str, driver str) List[str]
     driven := run_driver(
         "a64",
-        "compiler/a64/asm.ail",
-        "tests/native/asm/a64_encoder.ail",
+        "compiler/a64/asm.ail compiler/a64/asm_lane.ail compiler/a64/asm_wide.ail",
+        driver,
         "{tmp}/a64",
     )
     if not driven.err.is_empty()
@@ -259,7 +270,7 @@ fn a64(tmp str) List[str]
     cases := driven.items
     mut fails := List[str]()
     if cases.len() <= 100
-        fails.push("the ARM64 driver printed only {cases.len()} cases")
+        fails.push("the ARM64 driver {driver} printed only {cases.len()} cases")
     for c in cases
         mc := llvm_mc_a64(c.bs)
         if not mc.err.is_empty()
