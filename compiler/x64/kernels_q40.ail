@@ -1,11 +1,83 @@
 ## The Q4_0 block-sum kernel of `bytes.dot_q4_0` (type.bytes.24, ADR 1336): `rt.vec_q40` of
-## compiler/rt/native/bdot_q.ail, whose AIL body is its definition. Not assembled yet: while `is_q40_kernel` is
-## false the AIL body runs.
+## compiler/rt/native/bdot_q.ail, whose AIL body is its definition. rdi = p, rsi = q, rdx = nb (not 0), rcx = out.
 use codegen
 
 ## The kernels this file assembles.
 pub fn is_q40_kernel(name str) bool
-    false
+    name == "rt.vec_q40"
+
+## One block into the eight doublewords of ymm `r`, whose sum is the block's. The 16 bytes of nibbles at `[rdi + w]`
+## are broadcast to both lanes, the high lane shifted right by 4 (`vpsrlvd` by ymm7) and all masked with 15 (ymm4):
+## weights 0..15 in the low lane, 16..31 in the high one. `vpmaddubsw` by the 32 activations at `[rsi + x]` gives
+## `dot(nibble, x)` as words (a pair is under 3840 in size, never saturating), and by 8 (ymm6) gives `8 * sum(x)`;
+## the word difference is exact and `vpmaddwd` by ones (ymm5) widens it. The lanes sum to `sum((nibble - 8) * x)`.
+fn q40_block(mut a Asm, w int, x int, r int)
+    a.vbroadcasti128_rm(1, at(RDI, w))
+    a.vpsrlvd256(1, 1, 7)
+    a.vint_rr(1, 1, 219, 1, 1, 4)
+    a.vint_rm(1, 2, 4, 2, 1, at(RSI, x))
+    a.vint_rm(1, 2, 4, 3, 6, at(RSI, x))
+    a.vint_rr(1, 1, 249, 2, 2, 3)
+    a.vint_rr(1, 1, 245, r, 2, 5)
 
 pub fn gen_q40_kernel(mut a Asm, name str)
-    unreachable("x64: no kernel {name} yet")
+    if name != "rt.vec_q40"
+        unreachable("x64: no kernel {name} yet")
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(4, RAX)
+    a.vpbroadcastq(4, 4)
+    a.mov_ri(RAX, 281479271743489)
+    a.vmovq_xr(5, RAX)
+    a.vpbroadcastq(5, 5)
+    a.mov_ri(RAX, 578721382704613384)
+    a.vmovq_xr(6, RAX)
+    a.vpbroadcastq(6, 6)
+    a.alu_ri("sub", RSP, 32)
+    a.mov_mi(at(RSP, 0), 0)
+    a.mov_mi(at(RSP, 8), 0)
+    a.mov_ri(RAX, 17179869188)
+    a.mov_mr(at(RSP, 16), RAX)
+    a.mov_mr(at(RSP, 24), RAX)
+    a.vmovdqu_rm(1, 7, at(RSP, 0))
+    a.alu_ri("add", RSP, 32)
+    top := a.label()
+    tail := a.label()
+    one := a.label()
+    done := a.label()
+    a.bind(top)
+    a.alu_ri("cmp", RDX, 4)
+    a.jcc(CC_B, tail)
+    for k in 0..4
+        q40_block(mut a, 18 * k + 2, 32 * k, 8 + k)
+    a.vphaddd256(8, 8, 9)
+    a.vphaddd256(10, 10, 11)
+    a.vphaddd256(8, 8, 10)
+    a.vextracti128_hi(9, 8)
+    a.vpaddd_rrr(8, 8, 9)
+    a.vpmovsxdq(8, 8)
+    a.vmovups_mr(at(RCX, 0), 8)
+    a.alu_ri("add", RDI, 72)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("sub", RDX, 4)
+    a.jmp(top)
+    a.bind(tail)
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, done)
+    a.bind(one)
+    q40_block(mut a, 2, 0, 8)
+    a.vphaddd256(8, 8, 8)
+    a.vphaddd256(8, 8, 8)
+    a.vextracti128_hi(9, 8)
+    a.vpaddd_rrr(8, 8, 9)
+    a.vpmovsxdq(8, 8)
+    a.vmovq_rx(RAX, 8)
+    a.mov_mr(at(RCX, 0), RAX)
+    a.alu_ri("add", RDI, 18)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RCX, 8)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, one)
+    a.bind(done)
+    a.vzeroupper()
+    a.ret()
