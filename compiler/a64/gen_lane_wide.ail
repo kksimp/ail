@@ -5,7 +5,7 @@
 ## operation (std/lane/lane.ail).
 ##
 ## An operation that needs temporaries saves registers (below, not among its operands or its result) on the stack
-## and restores them. `usdot` and `sdot` are a separate dispatch level (lane E).
+## and restores them. `ldot4` has three forms (lane E): `usdot`, `sdot` with a bias, and the widening one.
 use mir
 use codegen
 
@@ -83,9 +83,112 @@ fn Gen.lane_maddwd(mut self, i mir.Inst)
     self.put_vec(i.dst, d)
     self.lane_release(t)
 
+## The runtime global that caches the CPU's lane instruction level on Linux (ADR 1332, native.lane.*): 0 not
+## probed yet, 1 `usdot` (FEAT_I8MM), 2 `sdot` (FEAT_DotProd), 3 neither. macOS answers 2 without a probe (every
+## Apple Silicon core has DotProd, and M1 has no I8MM) and Windows answers 3: neither can read the ID registers.
+LANE_ISA := 70
+
+## Probe the CPU once on Linux and cache the answer in `LANE_ISA`: ID_AA64ISAR1_EL1 bits 55:52 (I8MM) and
+## ID_AA64ISAR0_EL1 bits 47:44 (DP), which the kernel (and qemu user mode) emulates for EL0. Only x16 and x17 change.
+fn Gen.lane_isa_probe(mut self)
+    known := self.a.label()
+    sdot := self.a.label()
+    no_dot := self.a.label()
+    store := self.a.label()
+    self.a.adr_sym(S0, "globals")
+    self.a.ldr(S1, S0, 8 * LANE_ISA)
+    self.a.cbnz(S1, known)
+    self.a.lmrs_isar(S1, 1)
+    self.a.lubfx(S1, S1, 52, 4)
+    self.a.cbz(S1, sdot)
+    self.a.mov_ri(S1, 1)
+    self.a.b(store)
+    self.a.bind(sdot)
+    self.a.lmrs_isar(S1, 0)
+    self.a.lubfx(S1, S1, 44, 4)
+    self.a.cbz(S1, no_dot)
+    self.a.mov_ri(S1, 2)
+    self.a.b(store)
+    self.a.bind(no_dot)
+    self.a.mov_ri(S1, 3)
+    self.a.bind(store)
+    self.a.str(S1, S0, 8 * LANE_ISA)
+    self.a.bind(known)
+
+## `ldot4` (std.lane.10): `usdot` where there is FEAT_I8MM, `sdot` with a bias where there is FEAT_DotProd, else
+## the widening form. Each is the AIL body's result bit for bit.
+fn Gen.lane_dot4(mut self, i mir.Inst)
+    if self.os == WINDOWS
+        self.lane_dot4_wide(i)
+        return
+    if self.os == MACOS
+        self.lane_dot4_sdot(i)
+        return
+    self.lane_isa_probe()
+    sdot := self.a.label()
+    wide := self.a.label()
+    done := self.a.label()
+    self.a.adr_sym(S0, "globals")
+    self.a.ldr(S1, S0, 8 * LANE_ISA)
+    self.a.cmp_ri(S1, 1)
+    self.a.b_cond(NE, sdot)
+    self.lane_dot4_usdot(i)
+    self.a.b(done)
+    self.a.bind(sdot)
+    self.a.cmp_ri(S1, 2)
+    self.a.b_cond(NE, wide)
+    self.lane_dot4_sdot(i)
+    self.a.b(done)
+    self.a.bind(wide)
+    self.lane_dot4_wide(i)
+    self.a.bind(done)
+
+## `usdot vd.4s, vn.16b, vm.16b` adds the four products of each word's bytes (`vn` unsigned, `vm` signed) to the
+## word of `vd`, wrapping.
+fn Gen.lane_dot4_usdot(mut self, i mir.Inst)
+    pa := self.vpr(i.arg(1), X0)
+    pb := self.vpr(i.arg(2), X1)
+    d := self.out_fpr(i.dst, X0)
+    ra := self.lane_reg(i.arg(0))
+    if d == pa or d == pb
+        # The destination is also an operand: accumulate in a spare register and move the result.
+        t := self.lane_spares(1, [pa, pb, ra, d])
+        pc := self.vpr(i.arg(0), t[0])
+        if pc != t[0]
+            self.a.vmov(t[0], pc)
+        self.a.lusdot(t[0], pa, pb)
+        self.a.vmov(d, t[0])
+        self.put_vec(i.dst, d)
+        self.lane_release(t)
+        return
+    pc := self.vpr(i.arg(0), d)
+    if pc != d
+        self.a.vmov(d, pc)
+    self.a.lusdot(d, pa, pb)
+    self.put_vec(i.dst, d)
+
+## `sdot` multiplies signed bytes, so the unsigned bytes `a` are flipped to `a - 128` (xor 0x80, a signed byte) and
+## the missing `128 * sum(b)` is added back as `-sdot(0x80 bytes, b)`, a word at a time: `acc - sdot(m, b) +
+## sdot(a ^ m, b)`, with every word wrapped to 32 bits, is `acc` plus the exact sums of the products of `a` and `b`.
+fn Gen.lane_dot4_sdot(mut self, i mir.Inst)
+    pa := self.vpr(i.arg(1), X0)
+    pb := self.vpr(i.arg(2), X1)
+    d := self.out_fpr(i.dst, X0)
+    t := self.lane_spares(3, [pa, pb, self.lane_reg(i.arg(0)), d])
+    self.a.lmovi16b_80(t[0])
+    self.a.veor(t[1], pa, t[0])
+    self.a.veor(t[2], t[2], t[2])
+    self.a.lsdot(t[2], t[0], pb)
+    pc := self.vpr(i.arg(0), X0)
+    self.a.lsub4s(t[0], pc, t[2])
+    self.a.lsdot(t[0], t[1], pb)
+    self.a.vmov(d, t[0])
+    self.put_vec(i.dst, d)
+    self.lane_release(t)
+
 ## `ldot4` without the dot-product instructions: the even and odd bytes of each 16-bit lane as in `lmaddubs`, a
 ## `madd_i16` of each pair (exact in 32 bits), the two sums and `acc`.
-fn Gen.lane_dot4(mut self, i mir.Inst)
+fn Gen.lane_dot4_wide(mut self, i mir.Inst)
     pa := self.vpr(i.arg(1), X0)
     pb := self.vpr(i.arg(2), X1)
     d := self.out_fpr(i.dst, X0)

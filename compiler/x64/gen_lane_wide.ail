@@ -48,11 +48,90 @@ fn Gen.lane_widen(mut self, i mir.Inst)
         self.a.vpmovzxbw_r(1, d, src)
     self.put_vec(i.dst, d)
 
-## `ldot4` (std.lane.10): `acc` plus the exact sums of four products of an unsigned and a signed byte, wrapped
+## The runtime global that caches the CPU's lane instruction level (ADR 1332, native.lane.*): 0 not probed yet,
+## 1 AVX-VNNI is there (`vpdpbusd`), 2 it is not (the widening form of `lane_dot4_wide`).
+LANE_ISA := 70
+
+## Probe the CPU once and cache the answer in `LANE_ISA`. CPUID leaf 7, sub-leaf 1, eax bit 4 is AVX-VNNI; the leaf
+## and sub-leaf are checked to exist first. The registers CPUID uses are saved, so the value of every vector and
+## integer register is the same after it, and the flags are all it changes. Every thread that probes stores the same value.
+fn Gen.lane_isa_probe(mut self)
+    flag := at_sym("globals", 8 * LANE_ISA)
+    known := self.a.label()
+    no_vnni := self.a.label()
+    done := self.a.label()
+    self.a.alu_mi("cmp", flag, 0)
+    self.a.jcc(CC_NE, known)
+    for r in [RAX, RBX, RCX, RDX]
+        self.a.push(r)
+    self.a.mov_ri(RAX, 0)
+    self.a.cpuid()
+    self.a.alu_ri("cmp", RAX, 7)
+    self.a.jcc(CC_B, no_vnni)
+    self.a.mov_ri(RAX, 7)
+    self.a.mov_ri(RCX, 0)
+    self.a.cpuid()
+    self.a.alu_ri("cmp", RAX, 1)
+    self.a.jcc(CC_B, no_vnni)
+    self.a.mov_ri(RAX, 7)
+    self.a.mov_ri(RCX, 1)
+    self.a.cpuid()
+    self.a.alu_ri("and", RAX, 16)
+    self.a.jcc(CC_E, no_vnni)
+    self.a.mov_mi(flag, 1)
+    self.a.jmp(done)
+    self.a.bind(no_vnni)
+    self.a.mov_mi(flag, 2)
+    self.a.bind(done)
+    for r in [RDX, RCX, RBX, RAX]
+        self.a.pop(r)
+    self.a.bind(known)
+
+## `ldot4` (std.lane.10): the AVX-VNNI form `vpdpbusd` where `LANE_ISA` says it exists, else the widening form.
+## `vpdpbusd` adds the four products of each lane's bytes (`a` unsigned, `b` signed) to the 32-bit lane of its
+## destination, wrapping, which is the AIL body's result bit for bit.
+fn Gen.lane_dot4(mut self, i mir.Inst)
+    self.lane_isa_probe()
+    slow := self.a.label()
+    done := self.a.label()
+    self.a.alu_mi("cmp", at_sym("globals", 8 * LANE_ISA), 1)
+    self.a.jcc(CC_NE, slow)
+    self.lane_dot4_vnni(i)
+    self.a.jmp(done)
+    self.a.bind(slow)
+    self.lane_dot4_wide(i)
+    self.a.bind(done)
+
+fn Gen.lane_dot4_vnni(mut self, i mir.Inst)
+    pa := self.vreg(i.arg(1), X0)
+    pb := self.vreg(i.arg(2), X1)
+    d := self.out_xmm(i.dst, X0)
+    ra := self.lane_reg(i.arg(0))
+    if d == pa or d == pb
+        # The destination is also an operand: accumulate in a spare register and move the result.
+        t := self.lane_spares(1, [pa, pb, ra, d])
+        if ra >= 0
+            self.a.vmovdqa_rr(1, t[0], ra)
+        else
+            self.a.vmovdqu_rm(1, t[0], self.vslot4(self.loc[i.arg(0)]))
+        self.a.vpdpbusd(1, t[0], pa, pb)
+        self.a.vmovdqa_rr(1, d, t[0])
+        self.put_vec(i.dst, d)
+        self.lane_release(t)
+        return
+    if d != ra
+        if ra >= 0
+            self.a.vmovdqa_rr(1, d, ra)
+        else
+            self.a.vmovdqu_rm(1, d, self.vslot4(self.loc[i.arg(0)]))
+    self.a.vpdpbusd(1, d, pa, pb)
+    self.put_vec(i.dst, d)
+
+## `ldot4` (std.lane.10) without VNNI: `acc` plus the exact sums of four products of an unsigned and a signed byte, wrapped
 ## to 32 bits, with no VNNI. The even and odd bytes of each 16-bit lane become 16-bit lanes (no sign or carry
 ## is lost: an unsigned byte is 0 to 255 in a signed lane), `vpmaddwd` sums a lane's pair of products to 32
 ## bits exactly, and the two sums are added with `acc`.
-fn Gen.lane_dot4(mut self, i mir.Inst)
+fn Gen.lane_dot4_wide(mut self, i mir.Inst)
     pa := self.vreg(i.arg(1), X0)
     pb := self.vreg(i.arg(2), X1)
     d := self.out_xmm(i.dst, X0)
