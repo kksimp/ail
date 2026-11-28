@@ -2236,7 +2236,9 @@ fn Lower.lower_method(
     if (name == "dot_i8" or name == "dot_u8i8") and args.len() == 1
         if d := self.bdot_call(recv, name, args[0], npos)
             return d
-    mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if hs := self.hoist_touching_args(recv, args)
+        return self.lower_method(recv, name, npos, hs, want)
+    r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
     if e := atomic_elem(r.ty)
         return lower_atomic_method(r.id, e, name, npos, args)
     if chan_elem(r.ty) != none
@@ -2275,7 +2277,6 @@ fn Lower.lower_method(
             if name == "join"
                 arg_want = Ty.Str
         vs.push(self.lower_value(a.value, if arg_want.is_unknown() then none else arg_want)?)
-    r = self.recv_after_args(recv, args, r)?
     if name == "to_str" and vs.len() == 0 and r.ty != Ty.Bytes
         # type.str.3
         text := text_of(r, npos)?
