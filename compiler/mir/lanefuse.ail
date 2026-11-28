@@ -21,7 +21,7 @@ fn lf_apply(mut f Func, alias Map[int, int])
     for b in 0..f.blocks.len()
         mut kept := List[Inst]()
         for i in f.blocks[b].insts
-            if i.op == "lpack" and alias.contains(i.dst)
+            if (i.op == "lpack" or i.op == "lext") and alias.contains(i.dst)
                 continue
             kept.push(i.with_args([lf_resolve(alias, a) for a in i.operands()]))
         f.blocks[b].insts = kept
@@ -62,12 +62,19 @@ fn lf_whole(exts Map[int, (int, int)], ws List[int]) int
 fn lf_packs(mut f Func) bool
     exts := lf_exts(f)
     mut alias := Map[int, int]()
+    mut packed := Map[int, List[int]]()
     for b in 0..f.blocks.len()
         for i in f.blocks[b].insts
             if i.op == "lpack"
+                packed[i.dst] = i.operands()
                 v := lf_whole(exts, [lf_resolve(alias, a) for a in i.operands()])
                 if v >= 0
                     alias[i.dst] = lf_resolve(alias, v)
+            elif i.op == "lext"
+                # A word of a vector that was just packed from words is that word.
+                src := lf_resolve(alias, i.arg(0))
+                if packed.contains(src)
+                    alias[i.dst] = lf_resolve(alias, packed[src][i.imm])
     if alias.len() == 0
         return false
     lf_apply(mut f, alias)
