@@ -220,6 +220,37 @@ fn bytes_conv_f16_bits(h int) float
         return v * -1.0
     v
 
+## The IEEE half-precision bits (16, in an `int`) nearest to the double whose bits are `b`, ties to even,
+## rounded once from the double (`xs.push_f16_le(x)`, type.bytes.21): overflow gives an infinity, a result
+## under the smallest subnormal gives a signed zero, and NaN stays a quiet NaN of the same sign.
+fn bytes_conv_f16_pack(b int) int
+    sign := b.shr(63).bit_and(1).shl(15)
+    e := b.shr(52).bit_and(2047)
+    m := b.bit_and(4503599627370495)
+    if e == 2047
+        if m == 0
+            return sign.bit_or(31744)
+        return sign.bit_or(32256).bit_or(m.shr(42).bit_and(511))
+    if e == 0
+        return sign
+    ex := e - 1023
+    if ex > 15
+        return sign.bit_or(31744)
+    if ex >= -14
+        h := (ex + 15).shl(10).bit_or(m.shr(42))
+        rem := m.bit_and(4398046511103)
+        up := rem > 2199023255552 or (rem == 2199023255552 and h.bit_and(1) == 1)
+        return sign.bit_or(if up then h + 1 else h)
+    s := 28 - ex
+    if s > 53
+        return sign
+    full := m.bit_or(4503599627370496)
+    q := full.shr(s)
+    rem := full.bit_and((1).shl(s) - 1)
+    half := (1).shl(s - 1)
+    up := rem > half or (rem == half and q.bit_and(1) == 1)
+    sign.bit_or(if up then q + 1 else q)
+
 ## `b.uvarint(at)` (type.bytes.16): a `(value, length)` pair object for the
 ## unsigned LEB128 number at `at`, or 0 (`none`) when it runs past the end or
 ## needs more than 63 bits. The caller checked `0 <= at <= b.len()`.

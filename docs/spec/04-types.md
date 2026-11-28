@@ -1456,8 +1456,8 @@ reads; it traps when `x` is negative. *(ADR 1215)*
 IEEE 754 half-precision number, `b.bf16_le(at)` and `b.bf16_be(at)` as a bfloat16 (the
 high half of an `f32`). The result is a `float`, the half value widened exactly:
 subnormals, signed zeros, infinities and NaN keep their meaning. The bounds rule is that
-of `type.bytes.15`. There are no pushes for these kinds, and no `f16` or `bf16` type.
-*(ADR 1325)*
+of `type.bytes.15`. There is a push for `f16` (`type.bytes.21`) and none for `bf16`, and there is no `f16`
+or `bf16` type. *(ADR 1325, ADR 1331)*
 
 ```ail rules=type.bytes.20
 fn main()
@@ -1465,6 +1465,35 @@ fn main()
     print(b.f16_le(0))                   # 1.0
     print(b.f16_le(2))                   # -2.0
     print(b.bf16_le(0))                  # 0.0078125
+```
+
+**type.bytes.21** — `xs.push_f16_le(x)` and `xs.push_f16_be(x)` append to a `List[u8]` the 2 bytes of the
+IEEE 754 half-precision number nearest to the `float` `x`, least or most significant byte first, so that
+`b.f16_le(at)` reads back the rounded value. The rounding is to nearest, ties to even, done once from the
+`float` itself (not through `f32`): a value past 65519.99... gives an infinity, a value under half the smallest
+subnormal gives a zero with its sign, an infinity stays one and NaN stays a NaN of the same sign. It needs a `mut`
+list, as the pushes of `type.bytes.17` do. There is no `push_bf16_le`. Experimental in 0.3, as the other std
+additions after 0.2.0 are ([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1331)*
+
+**type.bytes.22** — `xs.dot_f16_le(b)` on a `List[float]` or `List[f32]` and a `bytes` of little-endian
+half-precision numbers (`type.bytes.20`) is `xs.dot(ys)` (`type.coll.36`) where `ys` holds the numbers of `b`
+widened exactly: the same order, the same rounding, so the same bits on every target and every vector unit. `b` must
+hold `2 * xs.len()` bytes, or the call traps. An operand written as a slice of a variable or of a field is read in
+place, as `dot`'s are (the bytes slice counts bytes): `q[a..b].dot_f16_le(kc[c..d])` checks both slices' bounds and
+makes no list or `bytes`. It lets a half-precision cache be read without widening it into a list first.
+Experimental in 0.3, as `type.bytes.21` is. *(ADR 1331)*
+
+```ail rules=type.bytes.21,type.bytes.22
+fn main()
+    mut b := List[u8]()
+    for x in [1.0, -2.0, 0.1, 65520.0]
+        b.push_f16_le(x)
+    h := bytes.from_list(b)
+    print(h.hex())                       # 003c00c0662e007c: 1.0, -2.0, 0.1, then an infinity
+    print(h.f16_le(4))                   # 0.0999755859375
+    q := [1.0, 2.0, 3.0, 4.0]
+    print(q.dot_f16_le(h))               # 1.0 - 4.0 + 0.2999267578125 + inf
+    print(q[..2].dot_f16_le(h[..4]))     # 1.0 - 4.0 = -3.0
 ```
 
 ```ail rules=type.bytes.15,type.bytes.16,type.bytes.17,type.bytes.18

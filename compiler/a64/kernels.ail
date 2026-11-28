@@ -25,6 +25,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_sum16"
         or name == "rt.vec_sum16_32"
         or name == "rt.vec_dot16"
+        or name == "rt.vec_dot16h"
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
         or is_aes_kernel(name)
@@ -47,7 +48,8 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_narrow" => kernel_narrow(mut a)
         "rt.vec_sum16" => kernel_sum16(mut a, false)
         "rt.vec_sum16_32" => kernel_sum16(mut a, true)
-        "rt.vec_dot16" => kernel_dot16(mut a)
+        "rt.vec_dot16" => kernel_dot16(mut a, false)
+        "rt.vec_dot16h" => kernel_dot16(mut a, true)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
         "rt.aes_hw_blocks" | "rt.aes_hw_ghash" => gen_aes_kernel(mut a, name)
@@ -703,17 +705,35 @@ fn kernel_sum16(mut a Asm, single bool)
 ## `rt.vec_dot16(p, q, n) float` (type.coll.36, ADR 1316): the products of the `n` (a multiple of 16, not 0)
 ## doubles at `p` and `q` in std.tensor.5's 16 partial sums, halved down to one. Lane `i` of a block of 16 is
 ## product `i`, two lanes in each of v0..v7; each product and each sum is rounded (`fmul` then `fadd`, no
-## `fmla`). x0 = p, x1 = q, x2 = n; the sum returns in d0.
-fn kernel_dot16(mut a Asm)
+## `fmla`). x0 = p, x1 = q, x2 = n; the sum returns in d0. `rt.vec_dot16h` reads `q` as `n` half-precision
+## numbers (2 bytes each) instead.
+fn kernel_dot16(mut a Asm, half bool)
     for k in 0..8
         a.vzero(k)
     top := a.label()
     a.bind(top)
-    for k in 0..8
-        a.ldr_q_post(16, 0)
-        a.ldr_q_post(17, 1)
-        a.vop("fmul", 16, 16, 17)
-        a.vop("fadd", k, k, 16)
+    if half
+        # `rt.vec_dot16h` (type.bytes.22): 16 half-precision numbers of `q` (two quadwords, v18 and v19) widened
+        # exactly to singles (`fcvtl`, `fcvtl2`) and then to doubles, two to a register, in v22..v25 for each.
+        a.ldr_q_post(18, 1)
+        a.ldr_q_post(19, 1)
+        for r in 0..2
+            a.vcvtl_h(20, 18 + r)
+            a.vcvtl2_h(21, 18 + r)
+            a.vcvtl(22, 20)
+            a.vcvtl2(23, 20)
+            a.vcvtl(24, 21)
+            a.vcvtl2(25, 21)
+            for j in 0..4
+                a.ldr_q_post(16, 0)
+                a.vop("fmul", 16, 16, 22 + j)
+                a.vop("fadd", 4 * r + j, 4 * r + j, 16)
+    else
+        for k in 0..8
+            a.ldr_q_post(16, 0)
+            a.ldr_q_post(17, 1)
+            a.vop("fmul", 16, 16, 17)
+            a.vop("fadd", k, k, 16)
     a.alu_ri("sub", 2, 2, 16)
     a.cbnz(2, top)
     for k in 0..4

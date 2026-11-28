@@ -345,6 +345,43 @@ fn main() !
     print(log.find(b"ERROR"))                 # pages in what the search touches
 ```
 
+**std.fs.42** — `will_need(view bytes, at int, n int)` asks the system to page in the `n` bytes of `view` from
+index `at` before the program touches them, for a `view` that `map` (`std.fs.36`) returned: `madvise` with
+`MADV_WILLNEED` on Linux and macOS (the range widened to whole pages). A range outside the view is clipped,
+and an `n` that is not positive or a range with nothing in it does nothing. It has no result and never changes what the view
+holds, so a program's output does not depend on it; the system may ignore it, and on Windows it does nothing. On
+bytes that are not a view it is harmless. It is experimental in 0.3 (`std.fs.42` may change in a minor release). *(ADR 1331)*
+
+```ail norun rules=std.fs.42
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?
+    fs.will_need(w, 0, w.len())               # start reading the whole file
+    fs.will_need(w, 4096, 1048576)            # or one tensor's pages
+    print(w[0])
+```
+
+**std.fs.43** — `drop(view bytes, at int, n int)` lets the system take the pages of the range out of memory
+(`madvise` with `MADV_DONTNEED`): the mapping is private and read-only, so a page touched again is read from the
+file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
+memory (`mlock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
+(`munlock`). The range is clipped to the view and widened to whole pages as in `std.fs.42`, and an empty range
+does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
+error; on Windows `lock` and `unlock` fail with kind `other` and `drop` does nothing. None changes what a view
+holds. They need `fs` like the other `fs` functions and are experimental in 0.3. *(ADR 1331)*
+
+```ail norun rules=std.fs.43
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?
+    fs.lock(w, 0, 1048576)?                   # keep the first MiB resident
+    fs.drop(w, 1048576, 4194304)              # let the next 4 MiB go
+    fs.unlock(w, 0, 1048576)?
+    print(w[0])
+```
+
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
 value of `TMPDIR` when it is set and not empty, else `TEMP` when it is set and
 not empty, else `/tmp`. It does not check that the directory exists and never

@@ -25,6 +25,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_sum16"
         or name == "rt.vec_sum16_32"
         or name == "rt.vec_dot16"
+        or name == "rt.vec_dot16h"
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
         or name == "rt.vec_exp"
@@ -52,7 +53,8 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_scal32" => kernel_scal32(mut a)
         "rt.vec_sum16" => kernel_sum16(mut a, false)
         "rt.vec_sum16_32" => kernel_sum16(mut a, true)
-        "rt.vec_dot16" => kernel_dot16(mut a)
+        "rt.vec_dot16" => kernel_dot16(mut a, false)
+        "rt.vec_dot16h" => kernel_dot16(mut a, true)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
         "rt.vec_exp" => kernel_exp(mut a)
@@ -823,18 +825,26 @@ fn kernel_sum16(mut a Asm, single bool)
 ## `rt.vec_dot16(p, q, n) float` (type.coll.36, ADR 1316): the products of the `n` (a multiple of 16, not 0)
 ## doubles at `p` and `q` in std.tensor.5's 16 partial sums, halved down to one. Product `i` of a block of 16
 ## adds to lane `i`, four lanes in each of ymm0..ymm3; each product and each sum is rounded (no fused
-## multiply-add). rdi = p, rsi = q, rdx = n; the sum returns in xmm0.
-fn kernel_dot16(mut a Asm)
+## multiply-add). rdi = p, rsi = q, rdx = n; the sum returns in xmm0. `rt.vec_dot16h` reads `q` as `n`
+## half-precision numbers (2 bytes each) instead.
+fn kernel_dot16(mut a Asm, half bool)
     for k in 0..4
         a.vpd_rrr(87, k, k, k)
     top := a.label()
     a.bind(top)
     for k in 0..4
-        a.vmovupd_rm(4, at(RDI, 32 * k))
-        a.vpd256_rrm("fmul", 4, 4, at(RSI, 32 * k))
+        if half
+            # `rt.vec_dot16h` (type.bytes.22): `q` holds half-precision numbers, widened exactly to doubles
+            # (`vcvtph2ps`, `vcvtps2pd`) before the same products and sums (ymm0..ymm4 only).
+            a.vcvtph2ps_rm(4, at(RSI, 8 * k))
+            a.vcvtps2pd(4, 4)
+            a.vpd256_rrm("fmul", 4, 4, at(RDI, 32 * k))
+        else
+            a.vmovupd_rm(4, at(RDI, 32 * k))
+            a.vpd256_rrm("fmul", 4, 4, at(RSI, 32 * k))
         a.vpd256_rrr("fadd", k, k, 4)
     a.alu_ri("add", RDI, 128)
-    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RSI, if half then 32 else 128)
     a.alu_ri("sub", RDX, 16)
     a.jcc(CC_NE, top)
     a.vpd256_rrr("fadd", 0, 0, 2)

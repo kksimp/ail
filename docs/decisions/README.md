@@ -1106,3 +1106,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1325](1325-bytes-f16-reads.md) | `bytes` reads of half-precision and bfloat16 numbers *(delegated)* | Accepted | 2026-11-28 |
 | [1327](1327-par-region-runners-caller-runs-chunks.md) | A parallel region: runners take chunks, the caller runs chunks, one wake, workers look before they sleep (`conc.par.22`) *(delegated)* | Accepted | 2026-11-28 |
 | [1328](1328-tensor-f32-matmul-register-blocked.md) | `Tensor[f32].matmul`: a register-blocked x86-64 kernel, same bits *(delegated)* | Accepted | 2026-11-28 |
+| [1331](1331-f16-stores-and-map-hints.md) | Half-precision stores (`push_f16_le`), `xs.dot_f16_le(b)` and `fs.will_need` for a model runner's KV cache *(delegated)* | Accepted | 2026-11-28 |
