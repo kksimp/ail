@@ -383,6 +383,22 @@ fn main() !
     print(w[0])
 ```
 
+**std.fs.44** — `unmap(view bytes)` releases a view that `map` returned: its file pages and its hold on the file
+go, so a server that maps files as they come and go does not keep them. The view's length stays readable, but every
+copy of the `bytes` is unusable afterwards: reading an element of it faults and ends the program (the address range
+stays reserved with no access, not freed for reuse, so nothing is ever read or written wrongly). A second `unmap` of
+the same view, and an `unmap` of a `bytes` that is not a view (`read_bytes`, a literal), do nothing. On Windows
+it does nothing. It is experimental in 0.3. *(ADR 1331)*
+
+```ail norun rules=std.fs.44
+use std.fs
+
+fn main() !
+    cache := fs.map("prefix.cache")?
+    print(cache[0])
+    fs.unmap(cache)                           # `cache` must not be read again
+```
+
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
 value of `TMPDIR` when it is set and not empty, else `TEMP` when it is set and
 not empty, else `/tmp`. It does not check that the directory exists and never

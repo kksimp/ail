@@ -1456,8 +1456,9 @@ reads; it traps when `x` is negative. *(ADR 1215)*
 IEEE 754 half-precision number, `b.bf16_le(at)` and `b.bf16_be(at)` as a bfloat16 (the
 high half of an `f32`). The result is a `float`, the half value widened exactly:
 subnormals, signed zeros, infinities and NaN keep their meaning. The bounds rule is that
-of `type.bytes.15`. There is a push for `f16` (`type.bytes.21`) and none for `bf16`, and there is no `f16`
-or `bf16` type. *(ADR 1325, ADR 1331)*
+of `type.bytes.15`. A NaN reads as a NaN; its payload bits are not defined (a signaling NaN may come out
+quiet). There is a push for `f16` (`type.bytes.21`) and none for `bf16`, a bulk read of a run of numbers
+(`type.bytes.28`), and no `f16` or `bf16` type. *(ADR 1325, ADR 1331)*
 
 ```ail rules=type.bytes.20
 fn main()
@@ -1494,6 +1495,20 @@ fn main()
     q := [1.0, 2.0, 3.0, 4.0]
     print(q.dot_f16_le(h))               # 1.0 - 4.0 + 0.2999267578125 + inf
     print(q[..2].dot_f16_le(h[..4]))     # 1.0 - 4.0 = -3.0
+```
+
+**type.bytes.28** — `b.f16s_le(at, n)` and `b.bf16s_le(at, n)` are a `List[float]` of the `n` half-precision
+(or bfloat16) numbers of 2 bytes each from index `at`, every one widened as `b.f16_le(at + 2 * i)` (or
+`b.bf16_le`) widens it. The range `at..at + 2 * n` is tested once, as the slice `b[at..at + 2 * n]` is
+(`type.bytes.4`): `0 <= at`, `0 <= n` and `at + 2 * n <= b.len()`, or it traps. It is one call and a vector loop
+(`vcvtph2ps` on x86-64, `fcvtl` on ARM64), so a row of a model's weights is widened at the speed of a list copy.
+Experimental in 0.3 ([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1331)*
+
+```ail rules=type.bytes.28
+fn main()
+    b := b"\x00\x3c\x00\xc0\x55\x35\x80\x3f"
+    print(b.f16s_le(0, 3))               # [1.0, -2.0, 0.333251953125]
+    print(b.bf16s_le(6, 1))              # [1.0]
 ```
 
 ```ail rules=type.bytes.15,type.bytes.16,type.bytes.17,type.bytes.18

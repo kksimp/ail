@@ -27,6 +27,8 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot16"
         or name == "rt.vec_dot16x2"
         or name == "rt.vec_dot16h"
+        or name == "rt.vec_f16w"
+        or name == "rt.vec_bf16w"
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
         or name == "rt.vec_dot_u4i8"
@@ -59,6 +61,8 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_sum16_32" => kernel_sum16(mut a, true)
         "rt.vec_dot16" => kernel_dot16(mut a, false)
         "rt.vec_dot16h" => kernel_dot16(mut a, true)
+        "rt.vec_f16w" => kernel_halfw(mut a, false)
+        "rt.vec_bf16w" => kernel_halfw(mut a, true)
         "rt.vec_dot16x2" => kernel_dot16x2(mut a)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
@@ -760,6 +764,30 @@ fn kernel_dot16(mut a Asm, half bool)
     a.vop("fadd", 1, 1, 3)
     a.vop("fadd", 0, 0, 1)
     a.faddp_d(0, 0)
+    a.ret()
+
+## `rt.vec_f16w(src, dst, n)` and `rt.vec_bf16w(src, dst, n)` (type.bytes.28, ADR 1331): the `n` (a multiple of 8,
+## not 0) half-precision numbers (or bfloat16) at `src` widened to doubles at `dst`. Eight at a time: `fcvtl` and
+## `fcvtl2` to singles (or `shll` and `shll2` by 16 for bfloat16), then `fcvtl` and `fcvtl2` to doubles, and four
+## stores. x0 = src, x1 = dst, x2 = n; v16..v22 are used.
+fn kernel_halfw(mut a Asm, brain bool)
+    top := a.label()
+    a.bind(top)
+    a.ldr_q_post(16, 0)
+    if brain
+        a.vshll16(17, 16)
+        a.vshll16_hi(18, 16)
+    else
+        a.vcvtl_h(17, 16)
+        a.vcvtl2_h(18, 16)
+    a.vcvtl(19, 17)
+    a.vcvtl2(20, 17)
+    a.vcvtl(21, 18)
+    a.vcvtl2(22, 18)
+    for k in 0..4
+        a.str_q_post(19 + k, 1)
+    a.alu_ri("sub", 2, 2, 8)
+    a.cbnz(2, top)
     a.ret()
 
 ## `rt.vec_dot16x2(p, q, r, n, out)` (type.coll.38, ADR 1329): `rt.vec_dot16` of `p` with `q` and of `p` with `r`

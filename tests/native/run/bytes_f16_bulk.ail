@@ -1,0 +1,66 @@
+# type.bytes.28, type.bytes.20 (ADR 1331): `b.f16s_le(at, n)` and `b.bf16s_le(at, n)` give the `n` numbers as a list
+# of floats, each equal to what the one-number read gives, for all 65,536 bit patterns, at every start and length that
+# reaches the vector kernel and its tail. The half-precision list is folded to a number that numpy's float16 gives
+# for the same patterns (every half is a multiple of 2^-24, so `x * 2^24` is an exact integer); the bfloat16 list is
+# checked against the hardware's single-precision read of the same bits (`f32_le` of two zero bytes and the number).
+# A NaN is only checked to be a NaN: its payload is not defined.
+fn all_halves() bytes
+    mut xs := List[u8]()
+    for i in 0..65536
+        xs.push_u16_le(i)
+    bytes.from_list(xs)
+
+fn fold(xs List[float]) int
+    mut h := 0
+    for x in xs
+        mut v := 0
+        if x.is_nan()
+            v = 9
+        elif x == 1.0 / 0.0
+            v = 7
+        elif x == -1.0 / 0.0
+            v = 8
+        elif x == 0.0 and 1.0 / x < 0.0
+            v = 10
+        else
+            v = (x * 16777216.0).to_int()
+        h = (h * 31 + v) % 1000000007
+    if h < 0
+        h += 1000000007
+    h
+
+fn main()
+    b := all_halves()
+    f := b.f16s_le(0, 65536)
+    g := b.bf16s_le(0, 65536)
+    mut bad := 0
+    for i in 0..65536
+        x := b.f16_le(2 * i)
+        y := b.bf16_le(2 * i)
+        if not (x == f[i] or (x.is_nan() and f[i].is_nan()))
+            bad += 1
+        if not (y == g[i] or (y.is_nan() and g[i].is_nan()))
+            bad += 1
+    print("bad {bad}")
+    print(fold(f))
+    mut wrong := 0
+    for i in 0..65536
+        single := b"\x00\x00".concat(b[2 * i..2 * i + 2]).f32_le(0)
+        if not (single == g[i] or (single.is_nan() and g[i].is_nan()))
+            wrong += 1
+        if single.is_nan() != g[i].is_nan()
+            wrong += 1
+    print("wrong {wrong}")
+    # Every start and length around the vector kernel's blocks of 8.
+    mut off := 0
+    for at in 0..9
+        for n in 0..40
+            h := b.f16s_le(2 * at, n)
+            k := b.bf16s_le(2 * at, n)
+            for i in 0..n
+                if h[i] != b.f16_le(2 * (at + i)) or k[i] != b.bf16_le(2 * (at + i))
+                    off += 1
+    print("off {off}")
+    print(b.f16s_le(4, 3))
+    print(b.bf16s_le(0x3f80 * 2, 3))
+    print(b.f16s_le(131072, 0).len())
