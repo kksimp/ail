@@ -53,3 +53,24 @@ pub fn lane_fuse(mut f Func)
         for e in 0..t.args.len()
             t.args[e] = [lf_resolve(alias, a) for a in t.args[e]]
         f.blocks[b].term = t
+    # The `lext` that nothing reads any more.
+    mut used := Set[int]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            for a in i.operands()
+                used.add(a)
+        t := f.blocks[b].term
+        if t.cond >= 0
+            used.add(t.cond)
+        if t.value >= 0
+            used.add(t.value)
+        for e in t.args
+            for a in e
+                used.add(a)
+    for b in 0..f.blocks.len()
+        mut kept := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "lext" and not used.contains(i.dst)
+                continue
+            kept.push(i)
+        f.blocks[b].insts = kept
