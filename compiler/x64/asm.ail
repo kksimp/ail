@@ -887,6 +887,31 @@ pub fn Asm.vpsllq(mut self, dst int, src int, imm int)
 ## The integer dot kernels' instructions (ADR 1324), on ymm registers: `vpmovsxbw` and `vpmovzxbw` (sixteen
 ## bytes from `[m]` widened to sixteen words), `vpmaddwd` (the products of signed words added in pairs to
 ## doublewords), `vpaddd`, `vextracti128 xmm dst, ymm src, 1` and `vpunpckhqdq`.
+## The packed-nibble dot kernel's instructions (ADR 1326), on ymm registers (`l` 1) or xmm registers (`l` 0):
+## `vmovdqu dst, [m]`, `vpand` (219), `vpaddw` (253), `vpmaddubsw dst, a, b` (the unsigned bytes of `a` times
+## the signed bytes of `b`, added in pairs to saturating words; the memory form takes `b` from `[m]`) and
+## `vpsrlw dst, src, imm`.
+pub fn Asm.vint_rr(mut self, l int, map int, op int, dst int, a int, b int)
+    self.vex_prefix_l(1, map, 0, dst, 0, b, a, l)
+    self.byte(op)
+    self.modrm_reg(dst, b)
+
+pub fn Asm.vint_rm(mut self, l int, map int, op int, dst int, a int, m Mem)
+    self.vex_prefix_l(1, map, 0, dst, index_of(m), base_of(m), a, l)
+    self.byte(op)
+    self.modrm_mem(dst, m, 0)
+
+pub fn Asm.vmovdqu_rm(mut self, l int, dst int, m Mem)
+    self.vex_prefix_l(2, 1, 0, dst, index_of(m), base_of(m), 0, l)
+    self.byte(111)
+    self.modrm_mem(dst, m, 0)
+
+pub fn Asm.vpsrlw_ri(mut self, l int, dst int, src int, imm int)
+    self.vex_prefix_l(1, 1, 0, 2, 0, src, dst, l)
+    self.byte(113)
+    self.modrm_reg(2, src)
+    self.byte(imm)
+
 pub fn Asm.vpmovsxbw_rm(mut self, dst int, m Mem)
     self.vex256_rm(1, 2, 32, dst, 0, m)
 

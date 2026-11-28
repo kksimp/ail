@@ -17,11 +17,11 @@ fn Lower.bdot_call(mut self, recv ast.Expr, name str, arg ast.Arg, npos ast.Pos)
         return none
     a := self.bdot_side(l, recv)?
     b := self.bdot_operand(arg.value)?
-    self.bdot_sum(a, b, name == "dot_u8i8", npos)
+    self.bdot_sum(a, b, name, npos)
 
 ## `r.dot_i8(v)` of two whole `bytes`.
 fn Lower.bdot_whole_call(mut self, r Val, v Val, name str, npos ast.Pos) Val?
-    self.bdot_sum(self.bdot_all(r), self.bdot_all(v), name == "dot_u8i8", npos)
+    self.bdot_sum(self.bdot_all(r), self.bdot_all(v), name, npos)
 
 fn Lower.bdot_all(mut self, l Val) DotSide
     DotSide(list: l.id, from: konst(0, Ty.Int), to: op("len", [l.id], Ty.Int))
@@ -83,11 +83,26 @@ fn Lower.bdot_window(
     cur = good
     DotSide(list: l.id, from: a, to: end)
 
-## The call: the two counts must be equal (a trap of type.bytes.19 otherwise).
-fn Lower.bdot_sum(mut self, a DotSide, b DotSide, unsigned bool, npos ast.Pos) Val?
-    texts := trap_texts("type.bytes.19", npos)
+## The call: the two counts must be equal (a trap of type.bytes.19 otherwise); for `dot_u4i8` the second is
+## twice the first (type.bytes.21).
+fn Lower.bdot_sum(mut self, a DotSide, b DotSide, name str, npos ast.Pos) Val?
     na := op("sub", [a.to, a.from], Ty.Int)
     nb := op("sub", [b.to, b.from], Ty.Int)
+    if name == "dot_u4i8"
+        # The length check is a compare here and a cold trap block, so the hot path is one call.
+        fail := new_block()
+        self.check(op("eq", [nb, op("add", [na, na], Ty.Int)], Ty.Bool), fail)
+        good := cur
+        seal(fail)
+        cur = fail
+        texts4 := trap_texts("type.bytes.21", npos)
+        call("rt.bytes_dot4_len", [na, nb, texts4[0], texts4[1]], Ty.Int)
+        finish(unreachable_term())
+        cur = good
+        s4 := call("rt.bytes_dot4", [a.list, a.from, b.list, b.from, na], Ty.Int)
+        return Val(id: s4, ty: Ty.Int)
+    unsigned := name == "dot_u8i8"
+    texts := trap_texts("type.bytes.19", npos)
     n := call("rt.bytes_dot_len", [na, nb, texts[0], texts[1]], Ty.Int)
     u := konst(if unsigned then 1 else 0, Ty.Int)
     s := call("rt.bytes_dot", [a.list, a.from, b.list, b.from, n, u], Ty.Int)
