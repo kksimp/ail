@@ -1,0 +1,133 @@
+## std.lane.1 to std.lane.11 (ADR 1332): lane values built from lists and bytes, bitwise and shift operations, the
+## table lookup, wrapping and saturating adds, the widening products and sums. Every result is checked against the
+## definition written as a plain loop over numbers, on fixed extremes and on 200 pseudo-random vectors.
+use std.lane
+
+fn rng(s int) int
+    (s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) & 0x7fffffffffffffff
+
+## `n` pseudo-random numbers in `lo..=hi`, from seed `s`.
+fn draw(s int, n int, lo int, hi int) List[int]
+    mut x := s
+    mut out := List[int]()
+    for _ in 0..n
+        x = rng(x)
+        out.push(lo + (x >> 20) % (hi - lo + 1))
+    out
+
+fn sat(v int, lo int, hi int) int
+    if v < lo
+        return lo
+    if v > hi
+        return hi
+    v
+
+fn wrap(v int, bits int) int
+    m := (1 << bits) - 1
+    h := 1 << (bits - 1)
+    r := v & m
+    if r >= h then r - (1 << bits) else r
+
+fn ok(name str, good bool)
+    if not good
+        print("FAIL {name}")
+
+fn check_random(seed int)
+    u := draw(seed, 32, 0, 255)
+    v := draw(seed + 1, 32, 0, 255)
+    s := draw(seed + 2, 32, -128, 127)
+    h := draw(seed + 3, 16, -32768, 32767)
+    h2 := draw(seed + 4, 16, -32768, 32767)
+    a := draw(seed + 5, 8, -1000000, 1000000)
+    uu := lane.U8x32.from_list(u)
+    vv := lane.U8x32.from_list(v)
+    ss := lane.I8x32.from_list(s)
+    hh := lane.I16x16.from_list(h)
+    hh2 := lane.I16x16.from_list(h2)
+    ok("round trip", uu.to_list() == u and ss.to_list() == s and hh.to_list() == h)
+    ok("and", uu.bit_and(vv).to_list() == [u[i] & v[i] for i in 0..32])
+    ok("or", uu.bit_or(vv).to_list() == [u[i] | v[i] for i in 0..32])
+    ok("xor", uu.bit_xor(vv).to_list() == [u[i] ^ v[i] for i in 0..32])
+    for n in 0..8
+        ok("shl", uu.shl(n).to_list() == [(x << n) & 255 for x in u])
+        ok("shr", uu.shr(n).to_list() == [x >> n for x in u])
+    # 16-bit lanes of the bytes, little-endian: lane k is u[2k] + 256 * u[2k+1].
+    for n in 0..16
+        w := [u[2 * k] + 256 * u[2 * k + 1] for k in 0..16]
+        r := uu.shr16(n).to_list()
+        ok("shr16", [r[2 * k] + 256 * r[2 * k + 1] for k in 0..16] == [x >> n for x in w])
+        l := uu.shl16(n).to_list()
+        ok("shl16", [l[2 * k] + 256 * l[2 * k + 1] for k in 0..16] == [(x << n) & 65535 for x in w])
+    ok("shr32", lane.U8x32.from_list([0 for _ in 0..32]).shr32(5).to_list() == [0 for _ in 0..32])
+    idx := draw(seed + 6, 32, 0, 255)
+    got := uu.tbl(lane.U8x32.from_list(idx)).to_list()
+    ok("tbl", got == [if idx[i] >= 128 then 0 else u[(i / 16) * 16 + (idx[i] & 15)] for i in 0..32])
+    ok("wrapping_add u8", uu.wrapping_add(vv).to_list() == [(u[i] + v[i]) & 255 for i in 0..32])
+    ok("sat_add u8", uu.sat_add(vv).to_list() == [sat(u[i] + v[i], 0, 255) for i in 0..32])
+    ok("sat_add i16", hh.sat_add(hh2).to_list() == [
+        sat(h[i] + h2[i], -32768, 32767)
+        for i in 0..16
+    ])
+    ok(
+        "wrapping_add i16",
+        hh.wrapping_add(hh2).to_list() == [wrap(h[i] + h2[i], 16) for i in 0..16],
+    )
+    ok(
+        "widen",
+        uu.widen(1).to_list() == [
+            u[16 + i]
+            for i in 0..16
+        ] and ss.widen(0).to_list() == [s[i] for i in 0..16],
+    )
+    ok("madd_u8i8", uu.madd_u8i8(ss).to_list() == [
+        sat(u[2 * k] * s[2 * k] + u[2 * k + 1] * s[2 * k + 1], -32768, 32767)
+        for k in 0..16
+    ])
+    ok("madd_i16", hh.madd_i16(hh2).to_list() == [
+        wrap(h[2 * k] * h2[2 * k] + h[2 * k + 1] * h2[2 * k + 1], 32)
+        for k in 0..8
+    ])
+    d := uu.dot4_u8i8(ss, lane.I32x8.from_list(a)).to_list()
+    mut want := List[int]()
+    for j in 0..8
+        mut t := a[j]
+        for q in 0..4
+            t += u[4 * j + q] * s[4 * j + q]
+        want.push(wrap(t, 32))
+    ok("dot4", d == want)
+    ok(
+        "sum",
+        lane.I32x8.from_list(a).sum() == a[0] + a[1] + a[2] + a[3] + a[4] + a[5] + a[6] + a[7],
+    )
+    ok("shift i32", lane.I32x8.from_list(a).shr(3).to_list() == [x >> 3 for x in a])
+
+fn main()
+    for seed in 1..=200
+        check_random(seed)
+    # Extremes.
+    full := lane.U8x32.splat(255)
+    neg := lane.I8x32.splat(-128)
+    pos := lane.I8x32.splat(127)
+    print("madd 255 x 127: {full.madd_u8i8(pos).get(0)}")
+    print("madd 255 x -128: {full.madd_u8i8(neg).get(15)}")
+    print("madd i16 min: {lane.I16x16.splat(-32768).madd_i16(lane.I16x16.splat(-32768)).get(0)}")
+    print("dot4 full: {full.dot4_u8i8(neg, lane.I32x8.splat(7)).to_list()}")
+    print("sat_add i8: {pos.sat_add(pos).get(5)} {neg.sat_add(neg).get(5)} wrap {pos.wrapping_add(pos).get(5)}")
+    print("sat_add u8: {full.sat_add(full).get(31)} wrap {full.wrapping_add(full).get(31)}")
+    print("shr64: {lane.U8x32.splat(255).shr64(60).to_list()[0..9]}")
+    # Memory.
+    mut raw := List[u8]()
+    for i in 0..40
+        raw.push_u8(i * 7 % 256)
+    b := bytes.from_list(raw)
+    w := lane.U8x32.load(b, 8)
+    print("load {w.to_list()[0..4]} {w.get(31)}")
+    t := lane.U8x32.bcast16(b, 3)
+    print("bcast16 {t.get(0)} {t.get(16)} {t.get(15)} {t.get(31)}")
+    mut out := List[u8]()
+    w.push_to(mut out)
+    ok("store", bytes.from_list(out) == b[8..40])
+    # Sums.
+    sums := [lane.I32x8.splat(j + 1) for j in 0..8]
+    print("hsum8 {lane.hsum8(sums).to_list()} sum {lane.I32x8.from_list([1, 2, 3, 4, 5, 6, 7, 8]).sum()}")
+    print("done")

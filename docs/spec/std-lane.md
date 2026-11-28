@@ -1,0 +1,71 @@
+# Standard library: `std.lane`
+
+Chapter key: `std`
+
+> **Status:** Drafted, experimental (ADR 1332, ADR 1305). Written in AIL (`std/lane/lane.ail`). This change has the
+> scalar definitions of the operations; the compiler does not yet keep a lane value in a vector register.
+
+Fixed-width values of 32 bytes for packed-weight kernels. Every function is pure (`eff.infer.1`) and needs no
+capability. The AIL body of each operation is its definition: every target gives the same bits, now and when a later
+change maps an operation to a vector instruction.
+
+## The module
+
+**std.lane.1** — `lane` is in scope without `use` (`std.use.4`); `use std.lane` stays valid. The types are
+`U8x32` (32 unsigned bytes), `I8x32` (32 signed bytes), `I16x16` (16 signed 16-bit lanes) and `I32x8` (8 signed
+32-bit lanes). Each is a struct of four 64-bit words; lane `i` of `bits` bits is bits `(i * bits) % 64` upward of word
+`i * bits / 64` (little-endian). A lane value is a value: `t := s` is an independent copy. *(ADR 1332)*
+
+**std.lane.2** — `T.from_list(xs List[int])` takes one number per lane, each in the lane type's range, else traps;
+`to_list()` gives the lanes as `int`, signed for `I*` types; `get(i)` is lane `i` (traps outside the type's
+lanes); `T.splat(v)` is `v` in every lane (`U8x32`, `I8x32`, `I16x16`, `I32x8`). *(ADR 1332)*
+
+**std.lane.3** — `U8x32.load(b bytes, at int)` and `I8x32.load` read the 32 bytes of `b` from `at`, in place; a read
+that is not wholly inside `b` traps. `U8x32.bcast16(b, at)` reads 16 bytes into both halves.
+`push_to(mut out List[u8])` appends the 32 bytes. *(ADR 1332)*
+
+**std.lane.4** — `bit_and`, `bit_or` and `bit_xor` of two `U8x32` are bytewise. `shl(n)` and `shr(n)` of a `U8x32`
+shift each byte (`n` 0 to 7; bits shifted out are lost; `shr` is logical). `shl16`, `shr16`, `shl32`, `shr32`,
+`shl64` and `shr64` shift each little-endian 16-, 32- or 64-bit lane of the bytes (`n` below the lane width,
+logical). `shl(n)` and `shr(n)` of an `I16x16` or `I32x8` shift each lane left (high bits lost) or right
+(arithmetic); `n` is below the lane width. A shift count outside its range traps. *(ADR 1332)*
+
+**std.lane.5** — `table.tbl(idx U8x32) U8x32`: byte `i` is 0 when byte `i` of `idx` is 128 or more, and otherwise
+the byte of `table` at `idx[i] & 15` within the 16-byte half that holds `i` (each half of `table` is one table).
+*(ADR 1332)*
+
+**std.lane.6** — `wrapping_add` (every type) keeps the low bits of the sum of each lane pair; `sat_add` (`U8x32`,
+`I8x32`, `I16x16`) stops at the lane type's range. No lane operation traps on overflow. *(ADR 1332)*
+
+**std.lane.7** — `widen(half)` of a `U8x32` or `I8x32` (`half` 0 or 1, else traps) is an `I16x16` of bytes 0 to 15
+or 16 to 31, each as its number. *(ADR 1332)*
+
+**std.lane.8** — `a.madd_u8i8(b)` (`a` a `U8x32`, `b` an `I8x32`) is an `I16x16` whose lane `k` is
+`a[2k] * b[2k] + a[2k+1] * b[2k+1]` saturated to the `i16` range (`vpmaddubsw`). A pair can exceed the range
+(2 * 255 * 127), so the saturation is part of the definition. *(ADR 1332)*
+
+**std.lane.9** — `a.madd_i16(b)` (two `I16x16`) is an `I32x8` whose lane `k` is `a[2k] * b[2k] + a[2k+1] * b[2k+1]`,
+exact except that the sum `2^31` (from `-32768 * -32768` twice) wraps to `-2^31` (`vpmaddwd`). *(ADR 1332)*
+
+**std.lane.10** — `a.dot4_u8i8(b, acc)` (`a` a `U8x32`, `b` an `I8x32`, `acc` an `I32x8`) is an `I32x8` whose lane
+`j` is `acc[j]` plus the exact sum of `a[4j+t] * b[4j+t]` for `t` 0 to 3, wrapped as an `i32` lane (`vpdpbusd`,
+`usdot`). The products never saturate. *(ADR 1332)*
+
+**std.lane.11** — `I32x8.sum()` is the `int` sum of the eight lanes. `lane.hsum8(vs List[I32x8]) I32x8`, for a list of
+eight vectors, is the vector whose lane `j` is the sum of the lanes of `vs[j]`, wrapped as an `i32` lane; another
+length traps. *(ADR 1332)*
+
+**std.lane.12** — A lane value that is not kept in a vector register (stored in a list, passed to a function that is
+not inlined, or on a target without a lowering) is the struct of std.lane.1 and every operation on it is correct; it
+is slower. *(ADR 1332)*
+
+## Examples
+
+```ail
+fn main()
+    w := lane.U8x32.splat(255)
+    x := lane.I8x32.splat(127)
+    print(w.madd_u8i8(x).get(0))                       # 32767, a saturated pair (std.lane.8)
+    sums := w.dot4_u8i8(x, lane.I32x8.splat(1))
+    print(sums.sum())                                  # 8 * (1 + 4 * 255 * 127) (std.lane.10)
+```
