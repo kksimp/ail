@@ -314,11 +314,18 @@ fn fs_exists(path str) bool
 ## length (`chars` is left for the caller); a negative `errno` on failure.
 fn os_read_fd(fd int) int
     mut cap := 65536
+    # A regular file's size is trusted at any size, so a file of 1 GiB or more
+    # is allocated once, not doubled with a copy each time (std.fs.13); a
+    # directory reports a huge size and keeps the doubling.
+    st := os_scratch(OS_TMP)
+    mut regular := false
+    if os_fstat(fd, st) >= 0
+        moff := os_pick(24, 16, 8)
+        regular = (load8(st + moff) + load8(st + moff + 1) * 256).bit_and(61440) == 32768
     size := os_lseek(fd, 0, 2)
-    # A directory reports a huge size; trust only a plausible one.
     if size >= 0
         os_lseek(fd, 0, 0)
-        if size > 0 and size < 1073741824
+        if size > 0 and (size < 1073741824 or (regular and size < 1099511627776))
             cap = size + 1
     mut s := str_new(cap, 0)
     mut n := 0
@@ -1641,6 +1648,13 @@ fn fs_read_range(path str, off int, len int, at str) str
         if r <= 0
             break
         n += r
+    # A read of 256 KiB or more is taken as part of a sequential stream, and
+    # the next range is asked for ahead (Linux `readahead`): a reader opens the
+    # file afresh for each part, so the kernel has no stream to extend, and the
+    # disk would idle while the program uses the part (ail#1663). Not an error
+    # if refused; it changes no result.
+    if n >= 262144 and n == want and (target() == 0 or target() == 1)
+        syscall(os_pick(187, 213, 0), fd, off + n, n, 0, 0, 0)
     os_close(fd)
     if r < 0
         os_fail_errno(r)
