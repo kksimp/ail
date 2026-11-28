@@ -1772,7 +1772,9 @@ responses (except `101`) are skipped. `connect_ms` (0: use `timeout_ms`)
 bounds the connection attempt and `total_ms` (0: no limit) bounds the whole
 request across redirects: past it a read or write fails with kind
 `timed_out`, and `timeout_ms` still bounds each wait. `connect_ms` or
-`total_ms` below 0 traps. *(ADR 0637)*
+`total_ms` below 0 traps. The pool is safe across tasks: a connection is taken
+by one request at a time, so requests from several tasks reuse idle
+connections and never share a live one. *(ADR 0637)*
 
 **std.net.20** — `use std.net.jar` gives a cookie jar, `jar.new() Jar`
 (RFC 6265 basics). `j.set_cookie(url, line) bool` stores one `Set-Cookie`
