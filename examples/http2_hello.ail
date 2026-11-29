@@ -1,0 +1,85 @@
+# An HTTP/2 server on 127.0.0.1 (`std.net.http2`, experimental) with the same
+# handler type as `std.net.http`. The client side is written out frame by
+# frame over a `net.Conn`, to show two requests answered on one connection
+# and the HPACK calls `http2.encode` and `http2.decoder`. A program that only
+# needs to fetch a page calls `net.get`, which speaks HTTP/2 to an `https://`
+# origin that offers it. Nothing leaves the machine.
+use std.net.http2
+
+fn hello(req net.Request) net.Response
+    who := req.query.get("name") else "world"
+    net.Response(status: 200, headers: {"content-type": "text/plain"}, body: "hello {who}")
+
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+SETTINGS := 4
+HEADERS := 1
+DATA := 0
+END_STREAM := 1
+END_HEADERS := 4
+
+## One frame: a 3-byte length, a type, flags, a stream number, the payload.
+fn frame(ty int, flags int, stream int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(stream)
+    bytes.from_list(h) + payload
+
+## A GET for `target` on `stream`, with no body.
+fn get(stream int, target str) bytes
+    block := http2.encode([
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: target),
+        http2.Field(name: ":authority", value: "localhost"),
+    ])
+    frame(HEADERS, END_HEADERS + END_STREAM, stream, block)
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    server := spawn http2.run(l, hello)
+
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(5000)
+    conn.write_bytes(PREFACE + frame(SETTINGS, 0, 0, b"") + get(1, "/") + get(3, "/?name=ail"))?
+
+    # Read frames until both streams have ended.
+    mut d := http2.decoder()
+    mut status := Map[int, str]()
+    mut body := Map[int, str]()
+    mut buf := b""
+    mut ended := 0
+    while ended < 2
+        while buf.len() < 9 or buf.len() < 9 + (buf.u32_be(0) >> 8)
+            chunk := conn.read_bytes(65536)?
+            if chunk.len() == 0
+                print("the server closed the connection early")
+                return
+            buf = buf + chunk
+        n := buf.u32_be(0) >> 8
+        ty := buf[3].to_int()
+        flags := buf[4].to_int()
+        stream := buf.u32_be(5)
+        payload := buf[9..9 + n]
+        buf = buf[9 + n..]
+        if ty == HEADERS
+            for f in d.decode(payload)?
+                if f.name == ":status"
+                    status[stream] = f.value
+        if ty == DATA
+            body[stream] = "{body.get_or(stream, "")}{payload.text()}"
+        if (ty == HEADERS or ty == DATA) and flags.bit_and(END_STREAM) != 0
+            ended += 1
+
+    for stream in [1, 3]
+        print("stream {stream}: {status.get_or(stream, "?")} {body.get_or(stream, "")}")
+
+    conn.close()
+    l.close()
+    server.wait()?
+    print("server stopped")
