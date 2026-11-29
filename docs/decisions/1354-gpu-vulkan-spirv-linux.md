@@ -48,6 +48,14 @@ Amendment 2026-11-29: the Q8_0, Q4_0 and Q4_K kernels of `std.gpu.quant` (ADR 13
 (`spv_begin`, `spv_end`), reached through `Device.quant_pipeline(kind)`; `quant.ail` picks it when `dev.vulkan()`.
 Blocks of 18 and 34 bytes are read as half-words of 32-bit words. `tests/cases/std_gpu_quant.ail` passes on lavapipe.
 
+Amendment 2026-11-29 (decode ops): the eight decode ops of `std.gpu.decode` (ADR 1351) are SPIR-V on Vulkan, reached through
+`Device.decode_pipeline(kind)`; `decode.open` picks them when `dev.vulkan()`. They use the device's native binary64 and
+64-bit integers (`shaderFloat64`, `shaderInt64`), with `NoContraction` on every add, subtract and multiply so no fused
+multiply-add changes a bit. `exp` is a branch-free port of the CPU's fdlibm routine, `floor`, `ceil` and `sqrt` come from GLSL.std.450,
+and half-float conversions use integer arithmetic. The 16-bit KV cache is written with atomic AND and OR on 32-bit words.
+A device without those two features gets a `GpuError` from `decode_pipeline`; a soft-f64 fallback is not done.
+`tests/cases/std_gpu_ops.ail` matches the CPU bit for bit on lavapipe.
+
 Not done: the SIMD-group (subgroup) form of the kernels, the `par` offload and `gpu.Vec` on
 Vulkan, Windows (Vulkan loader `vulkan-1.dll`), and a device-local staging path for discrete GPUs (buffers are
 host-visible coherent memory, which a discrete card reads over the bus). `rb` and `g` must be multiples of 4.
