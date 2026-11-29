@@ -13,6 +13,9 @@ GATE_RESERVE_MB=${GATE_RESERVE_MB:-3072}
 GATE_SWAP_GROW_MB=${GATE_SWAP_GROW_MB:-64}
 GATE_HOLD_S=${GATE_HOLD_S:-30}
 GATE_LOAD_MAX=${GATE_LOAD_MAX:-6}
+# macOS hard limit (Kaleb's cap after the 2026-11-27 crashes: our total stays under 4.5 GB): width * GATE_MB_PER_JOB <= GATE_TOTAL_CAP_MB,
+# so 4 workers at most. Set GATE_TOTAL_CAP_MB=0 to turn it off; other hosts have no cap unless it is set.
+if [ -z "${GATE_TOTAL_CAP_MB:-}" ]; then if [ "$(uname -s)" = Darwin ]; then GATE_TOTAL_CAP_MB=4608; else GATE_TOTAL_CAP_MB=0; fi; fi
 _gw_prev_swap=""; _gw_hold_until=0
 
 gate_free_mb() {
@@ -43,6 +46,7 @@ gate_width() {
   ceil=${1:-4}; free=$(gate_free_mb); free=${free:-0}
   w=$(( (free - GATE_RESERVE_MB) / GATE_MB_PER_JOB ))
   [ "$w" -gt "$ceil" ] && w=$ceil
+  if [ "$GATE_TOTAL_CAP_MB" -gt 0 ]; then capw=$((GATE_TOTAL_CAP_MB / GATE_MB_PER_JOB)); [ "$w" -gt "$capw" ] && w=$capw; fi
   [ "$w" -lt 1 ] && w=1
   GATE_WIDTH_WHY="free ${free}MB"
   echo "$w"
