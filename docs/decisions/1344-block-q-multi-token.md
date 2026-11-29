@@ -27,6 +27,12 @@ describe, and Q4_K needs sub-block scales and the two nibble halves apart. The r
   x86-64 AVX2 and ARM64 NEON kernels run for 4, 8 and 16 lanes (one token is the row kernels of ADR 1336, row by row): the 4 weights
   of a column group broadcast against the `tw * 4` activation bytes (`vpmaddubsw` for nibbles, widened words for Q8_0, whose
   signed products `vpmaddubsw` saturates), so no horizontal reduction is needed and the weights stay in the file's layout.
+- **Dot product instructions on ARM64 for Q4_K.** The first NEON kernels widen with `smull` and `sadalp` (4 instructions for 16
+  multiply-adds, and the activation sums again for every row); on a Mac that gave 28 to 33 GMAC/s for Q4_K at 4 to 16 tokens. `rt.vec_mq4k_dp`
+  uses `sdot` by element (one instruction for 16 multiply-adds, the min times the activation sum folded in by a second `sdot` against the
+  sub-block's min in every byte), chosen at run time by `dotprod_ok` (macOS: always; Linux: AT_HWCAP ASIMDDP, read as `sha_hw_ok` reads
+  its bit), with `rt.vec_mq4k` the kernel where it is absent. This is the "later dispatch level behind the same method" of ADR 1326; the
+  results are the same integers.
 - **Traps** (`type.bytes.31`): `nb` from 1 to 1048576, rows inside `w`, `xt` over `nb` blocks of columns, at most 134217728 sums.
 - Experimental in 0.3. No new syntax or type.
 
