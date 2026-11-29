@@ -1,0 +1,38 @@
+## `b.f16s_le(at, n)` and `b.bf16s_le(at, n)` on `bytes` (type.bytes.28, ADR 1331): a `List[float]` of the `n`
+## half-precision or bfloat16 numbers of 2 bytes each from `at`, widened exactly. The range `at..at + 2 * n` is
+## tested once, as the slice `b[at..at + 2 * n]` would be (type.bytes.4), and one runtime function (`rt.bytes_conv_halves`,
+## rt/native/bytes_conv.ail) converts the whole run.
+use ast
+
+fn Lower.bytes_halves(mut self, r Val, name str, vs List[Val], npos ast.Pos) Val?
+    if vs[0].ty != Ty.Int or vs[1].ty != Ty.Int
+        return self.unsupported(npos, "`.{name}()` with these arguments")
+    at := vs[0].id
+    cnt := vs[1].id
+    len := self.op("len", [r.id], Ty.Int)
+    zero := self.konst(0, Ty.Int)
+    fail := self.new_block()
+    # `n` at most `len / 2` first, so `2 * n` cannot overflow before the last test.
+    self.check(self.op("le", [zero, at], Ty.Bool), fail)
+    self.check(self.op("le", [zero, cnt], Ty.Bool), fail)
+    self.check(
+        self.op("le", [cnt, self.op("shr", [len, self.konst(1, Ty.Int)], Ty.Int)], Ty.Bool),
+        fail,
+    )
+    size := self.op("mul", [cnt, self.konst(2, Ty.Int)], Ty.Int)
+    self.check(self.op("le", [at, self.op("sub", [len, size], Ty.Int)], Ty.Bool), fail)
+    good := self.cur
+    self.seal(fail)
+    self.cur = fail
+    self.call("rt.note_len", [len], Ty.Unit)
+    stop := self.op("add", [at, self.op("mul", [cnt, self.konst(2, Ty.Int)], Ty.Int)], Ty.Int)
+    mut t := inst(-1, "trap", [at, stop])
+    t.imm = 13
+    t.name = ".."
+    t.site = self.site("type.bytes.28", "slice", "..", npos)
+    self.emit_void(t)
+    self.finish(unreachable_term())
+    self.cur = good
+    ty := Ty.List(Ty.Float)
+    brain := self.konst(if name == "bf16s_le" then 1 else 0, Ty.Bool)
+    Val(id: self.call("rt.bytes_conv_halves", [r.id, at, cnt, brain], ty), ty: ty)
