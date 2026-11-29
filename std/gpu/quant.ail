@@ -45,6 +45,22 @@ pub fn q4_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
 pub fn q4_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
     dev.pipeline(Q4_K_MSL, "q4_k")
 
+## The pipeline of the Q6_K kernel (std.gpu.24).
+pub fn q6_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q6_K_MSL, "q6_k")
+
+## The pipeline of the Q5_K kernel (std.gpu.24).
+pub fn q5_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q5_K_MSL, "q5_k")
+
+## The pipeline of the Q3_K kernel (std.gpu.24).
+pub fn q3_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q3_K_MSL, "q3_k")
+
+## The pipeline of the Q2_K kernel (std.gpu.24).
+pub fn q2_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q2_K_MSL, "q2_k")
+
 ## The dispatch of a K-format kernel (std.gpu.24): a thread is one (row, block, group of `min(tw, 4)` lanes), so the weights of a
 ## block are decoded once for up to 4 lanes. Same traps as `job`.
 fn kjob(
@@ -64,22 +80,6 @@ fn kjob(
     )
     lw := if tw < 4 then tw else 4
     gpu.Job(p: p, bufs: [w, xt, out], consts: [nb, r0, tw], n: (r1 - r0) * nb * (tw / lw))
-
-## The pipeline of the Q6_K kernel (std.gpu.24).
-pub fn q6_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
-    dev.pipeline(Q6_K_MSL, "q6_k")
-
-## The pipeline of the Q5_K kernel (std.gpu.24).
-pub fn q5_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
-    dev.pipeline(Q5_K_MSL, "q5_k")
-
-## The pipeline of the Q3_K kernel (std.gpu.24).
-pub fn q3_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
-    dev.pipeline(Q3_K_MSL, "q3_k")
-
-## The pipeline of the Q2_K kernel (std.gpu.24).
-pub fn q2_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
-    dev.pipeline(Q2_K_MSL, "q2_k")
 
 ## The dispatch of one of the kernels (std.gpu.16): traps unless `nb` is at least 1, `0 <= r0 <= r1` and `tw` is 1, 4, 8 or 16.
 fn job(
@@ -300,7 +300,7 @@ pub fn q4_k_rows_job(
     rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)
 
 ## The `rpt` that measured fastest on an Apple M2 for a format and the lanes of `xt` (std.gpu.23, ADR 1352): 4 rows a thread
-## for Q4_0 and Q8_0; Q4_K 2 for one lane and 1 for more (its 16-bit sums need many registers, and 8 rows is slower than 1).
+## for Q4_0 and Q8_0 (for Q8_0 with the `float` form, `q8_0_rows_f_pipeline`, which is the fastest Q8_0 kernel: 157 GMAC/s at eight tokens on the head against the integer form's 90 and the CPU's 103); Q4_K 2 for one lane and 1 for more (its 16-bit sums need many registers, and 8 rows is slower than 1).
 pub fn q4_0_default_rpt(tw int) int
     4
 

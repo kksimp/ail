@@ -1,0 +1,179 @@
+## Slices read in place (type.bytes.4, type.coll.4; #1727): `w := d[a..b]` followed by
+## `out.block_u4i8(w, ...)` copies `d[a..b]` (`rt.bytes_slice`), where `out.block_u4i8(d[a..b], ...)` reads it in
+## place (type.bytes.24). When every use of the slice's value is one of
+##   - a `len` (becomes `end - a`), or
+##   - the list operand of a kernel that takes a `(list, from)` pair, with `from` the constant 0
+##     (the pair becomes `(d, a)`),
+## the copy is dropped. The slice's bounds were checked before the copy, and `bytes` are immutable, so what the
+## kernels read is the bytes they read after the copy. A slice with any other use (a block parameter, a copy, a
+## call that wants the value) keeps its copy.
+##
+## `AIL_OPT_OFF=sliceview` turns the pass off.
+
+## The kernels that take a `bytes` as a list and its first byte, and the positions of the lists in their operands:
+## the first byte is the next operand.
+fn view_lists(name str) List[int]
+    match name
+        "rt.bblock_u4i8" => [1]
+        "rt.bmq_run" => [2]
+        "rt.rows_q" => [2]
+        "rt.rows_u4i8" => [1, 3, 5]
+        "rt.bytes_dot" | "rt.bytes_dot4" => [0, 2]
+        "rt.list_dot" | "rt.list_dot_f16" => [0, 2]
+        _ => []
+
+## Whether a list is only read by `name`, or by an instruction that cannot write memory: what may sit between a list's
+## slice and its uses for the slice to be read in place (a list, unlike `bytes`, can change under the window).
+fn reads_only(i Inst) bool
+    if i.op == "call"
+        return i.name == "rt.list_dot_len"
+            or i.name == "rt.list_dot_f16_len"
+            or i.name == "rt.list_dot"
+            or i.name == "rt.list_dot_f16"
+            or i.name == "rt.note_len"
+    match i.op
+        "const" | "add" | "sub" | "mul" | "len" | "get" | "lt" | "le" | "gt" | "ge" | "eq" | "ne" | "and" | "or" | "not" | "neg" | "bounds" | "str" => true
+        _ => false
+
+pub fn slice_views(f Func) Func
+    if opt_off("sliceview") or f.name.starts_with("rt.")
+        return f
+    mut slices := Map[int, Inst]()
+    mut lists := Set[int]()
+    mut at := Map[int, List[int]]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call" and i.dst >= 0
+                if i.name == "rt.bytes_slice" and i.argc() == 3
+                    slices[i.dst] = i
+                elif i.name == "rt.list_slice" and i.argc() == 4
+                    slices[i.dst] = i
+                    lists.add(i.dst)
+    if slices.len() == 0
+        return f
+    defs := defs_of(f)
+    mut ok := Set[int]()
+    for v in slices.keys()
+        ok.add(v)
+    # Every use of a slice's value must be one the pass rewrites.
+    preds := pred_counts(f)
+    mut chains := Map[int, List[int]]()
+    for b in 0..f.blocks.len()
+        blk := f.blocks[b]
+        for k in 0..blk.insts.len()
+            i := blk.insts[k]
+            if lists.contains(i.dst) and i.op == "call"
+                chains[i.dst] = straight_line(f, preds, b)
+                at[i.dst] = [0, k, k]
+            for q in 0..i.argc()
+                v := i.arg(q)
+                if lists.contains(v) and v != i.dst
+                    ch := chains.get(v) else
+                        ok.remove(v)
+                        continue
+                    ci := index_in(ch, b)
+                    pos := at[v]
+                    if ci < 0
+                        ok.remove(v)
+                    elif ci > pos[0] or (ci == pos[0] and k > pos[2])
+                        at[v] = [ci, pos[1], k]
+        for p in blk.term.args
+            for v in p
+                ok.remove(v)
+        if blk.term.cond >= 0
+            ok.remove(blk.term.cond)
+        if blk.term.value >= 0
+            ok.remove(blk.term.value)
+        for i in blk.insts
+            keep := rewritable(f, defs, i)
+            for k in 0..i.argc()
+                v := i.arg(k)
+                if ok.contains(v) and not keep.contains(k)
+                    ok.remove(v)
+    for v in slices.keys()
+        if not lists.contains(v) or not ok.contains(v)
+            continue
+        ch := chains[v]
+        pos := at[v]
+        for ci in 0..pos[0] + 1
+            insts := f.blocks[ch[ci]].insts
+            from := if ci == 0 then pos[1] + 1 else 0
+            to := if ci == pos[0] then pos[2] else insts.len()
+            for k in from..to
+                if not reads_only(insts[k])
+                    ok.remove(v)
+    if ok.len() == 0
+        return f
+    mut g := f
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "call"
+                and (i.name == "rt.bytes_slice" or i.name == "rt.list_slice")
+                and ok.contains(i.dst)
+                continue
+            if i.op == "len" and ok.contains(i.arg(0))
+                s := slices[i.arg(0)]
+                out.push(inst(i.dst, "sub", [s.arg(2), s.arg(1)]))
+                continue
+            mut j := i
+            if i.op == "call"
+                for k in view_lists(i.name)
+                    s := slices.get(j.arg(k)) else continue
+                    if ok.contains(j.arg(k))
+                        j = j.with_arg(k, s.arg(0)).with_arg(k + 1, s.arg(1))
+            out.push(j)
+        g.blocks[b].insts = out
+    g
+
+## The operand positions of `i` that are a slice's value the pass can rewrite: a `len`'s operand, and the list operands
+## of a kernel whose first byte is the constant 0.
+fn rewritable(f Func, defs List[Def], i Inst) Set[int]
+    mut keep := Set[int]()
+    if i.op == "len"
+        keep.add(0)
+        return keep
+    if i.op != "call"
+        return keep
+    for k in view_lists(i.name)
+        if z := const_of(f, defs, i.arg(k + 1))
+            if z == 0
+                keep.add(k)
+    keep
+
+## How many edges lead to each block (a block that is a jump target of its own loop counts the back edge).
+fn pred_counts(f Func) List[int]
+    mut n := [0 for _ in 0..f.blocks.len()]
+    for blk in f.blocks
+        for t in blk.term.targets
+            n[t] += 1
+    n
+
+## The blocks a straight run of code goes through from `b`: on to the one block a `jump` leads to, or the one a `branch`
+## leads to besides a block that traps, as long as that block has no other way in.
+fn straight_line(f Func, preds List[int], b int) List[int]
+    mut out := [b]
+    mut cur := b
+    while out.len() < 64
+        t := f.blocks[cur].term
+        mut nxt := -1
+        if t.kind == "jump"
+            nxt = t.targets[0]
+        elif t.kind == "branch"
+            d0 := f.blocks[t.targets[0]].term.kind == "unreachable"
+            d1 := f.blocks[t.targets[1]].term.kind == "unreachable"
+            if d0 and not d1
+                nxt = t.targets[1]
+            elif d1 and not d0
+                nxt = t.targets[0]
+        if nxt < 0 or preds[nxt] != 1 or out.contains(nxt)
+            break
+        out.push(nxt)
+        cur = nxt
+    out
+
+fn index_in(xs List[int], x int) int
+    for k in 0..xs.len()
+        if xs[k] == x
+            return k
+    -1

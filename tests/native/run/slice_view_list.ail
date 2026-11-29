@@ -1,0 +1,42 @@
+# type.coll.4 (#1727): a list slice bound to a local and used only for its `len` or as an operand of `dot` is read in
+# place when nothing can write memory between the slice and its uses; a write in between keeps the copy, so the slice
+# holds the values it had when it was taken.
+
+fn plain(xs List[float], ys List[float], a int, b int) float
+    x := xs[a..b]
+    x.dot(ys[a..b])
+
+fn written(mut xs List[float], ys List[float], a int, b int) float
+    x := xs[a..b]
+    xs[a] = 1000.0
+    x.dot(ys[a..b])
+
+fn pushed(mut xs List[float], ys List[float], a int, b int) float
+    x := xs[a..b]
+    xs.push(5.0)
+    xs[a] = -3.0
+    x.dot(ys[a..b])
+
+fn twice(xs List[float], ys List[float], a int, b int) (float, float, int)
+    x := xs[a..b]
+    (x.dot(ys[a..b]), x.dot(ys[a..b]), x.len())
+
+fn mixed(xs List[float], ys List[float], a int, b int) float
+    x := xs[a..b]
+    s := x[0] + x.dot(ys[a..b])
+    s
+
+fn main()
+    xs := [i.to_float() * 0.5 + 1.0 for i in 0..64]
+    ys := [i.to_float() * 0.25 - 3.0 for i in 0..64]
+    want := xs[4..40].dot(ys[4..40])
+    print("plain {plain(xs, ys, 4, 40) == want}")
+    mut w := xs
+    old := w[4..40].dot(ys[4..40])
+    print("written {written(mut w, ys, 4, 40) == old} {w[4]}")
+    mut p := xs
+    print("pushed {pushed(mut p, ys, 4, 40) == old} {p[4]} {p.len()}")
+    t := twice(xs, ys, 4, 40)
+    print("twice {t.0 == want and t.1 == want} {t.2}")
+    print("mixed {mixed(xs, ys, 4, 40) == xs[4] + want}")
+    print("empty {plain(xs, ys, 7, 7)}")

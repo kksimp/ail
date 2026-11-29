@@ -1,0 +1,54 @@
+# type.bytes.4 (#1727): a `bytes` slice bound to a local and used only as a kernel's weights (or for its `len`) is
+# read in place; the results are those of the slice written in the call or copied.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn viewed(d bytes, xt bytes, a int, b int) List[int]
+    w := d[a..b]
+    mut out := List[int]()
+    out.block_u4i8(w, xt, 64, 16, 0, 4)
+    out
+
+fn inline(d bytes, xt bytes, a int, b int) List[int]
+    mut out := List[int]()
+    out.block_u4i8(d[a..b], xt, 64, 16, 0, 4)
+    out
+
+## The slice is also read as a value: it is copied, as before.
+fn mixed(d bytes, xt bytes, a int, b int)(List[int], int)
+    w := d[a..b]
+    mut out := List[int]()
+    out.block_u4i8(w, xt, 64, 16, 0, 4)
+    (out, w.len() + w[0].to_int())
+
+## A slice used twice as weights and once for its length.
+fn twice(d bytes, xt bytes, a int, b int)(List[int], List[int], int)
+    w := d[a..b]
+    mut o1 := List[int]()
+    mut o2 := List[int]()
+    o1.block_u4i8(w, xt, 64, 16, 0, 2)
+    o2.block_u4i8(w, xt, 64, 16, 2, 4)
+    (o1, o2, w.len())
+
+fn dots(d bytes, a int) int
+    x := d[a..a + 32]
+    y := d[a + 64..a + 96]
+    x.dot_u8i8(y)
+
+fn main()
+    d := noise(4096, 5)
+    xt := noise(128, 9).block_i8(128)
+    print("viewed {viewed(d, xt, 100, 356) == inline(d, xt, 100, 356)}")
+    m := mixed(d, xt, 100, 356)
+    print("mixed {m.0 == inline(d, xt, 100, 356)} {m.1 == 256 + d[100].to_int()}")
+    t := twice(d, xt, 7, 263)
+    print("twice {t.0.concat(t.1) == inline(d, xt, 7, 263)} {t.2}")
+    print("dots {dots(d, 11) == d[11..43].dot_u8i8(d[75..107])}")
+    # A slice of a slice of the whole.
+    print("whole {viewed(d, xt, 0, 256) == inline(d, xt, 0, 256)}")
