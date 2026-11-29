@@ -1771,6 +1771,22 @@ fn Gen.prim(mut self, i mir.Inst)
             if i.name != "bswap64"
                 self.a.shift_ri("lsr", d, d, if i.name == "bswap16" then 48 else 32)
             self.put_gpr(i.dst, d)
+        "clz64" | "ctz64" | "popcnt64" =>
+            # The bit counts (type.num.17): `clz`, `rbit` then `clz`, or the
+            # byte counts summed on a vector register.
+            d := self.out_gpr(i.dst, S1)
+            x := self.gpr(i.arg(0), S0)
+            if i.name == "clz64"
+                self.a.clz_x(d, x)
+            elif i.name == "ctz64"
+                self.a.rbit_x(d, x)
+                self.a.clz_x(d, d)
+            else
+                self.a.fmov_dx(X0, x)
+                self.a.cnt_8b(X0, X0)
+                self.a.addv_8b(X0, X0)
+                self.a.fmov_xd(d, X0)
+            self.put_gpr(i.dst, d)
         "float_bits" =>
             d := self.out_gpr(i.dst, S1)
             self.a.fmov_xd(d, self.fpr(i.arg(0), X0))
