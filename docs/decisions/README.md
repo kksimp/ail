@@ -1116,3 +1116,6 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1335](1335-sha256-hardware-kernels.md) | `hash.sha256` on SHA-NI and the ARM64 SHA2 extension, faster scalar path *(delegated)* | Accepted | 2026-11-28 |
 | [1336](1336-bytes-gguf-block-sums.md) | `w.dot_q4_0(x)`, `dot_q8_0` and `dot_q4_k` on `bytes`: exact per-block integer sums of a row of GGUF blocks, one call a row (`type.bytes.25`), experimental *(delegated)* | Accepted | 2026-11-28 |
 | [1337](1337-bulk-bytes-number-runs.md) | Bulk reads and pushes of number runs on `bytes` (`f64s_le`, `push_f64s_le` and kin) *(delegated)* | Accepted | 2026-11-28 |
+| [1338](1338-http2-multiplexing.md) | HTTP/2 multiplexing in the native `std.net` client: streams share one connection, pool borrow, dial gate *(delegated)* | Accepted | 2026-11-28 |
+| [1339](1339-tls-session-resumption.md) | TLS 1.3 session resumption in the native client: tickets cached per origin, `psk_dhe_ke`, no 0-RTT *(delegated)* | Accepted | 2026-11-28 |
+| [1340](1340-gate-fanout.md) | The gate fanned out over containers, with one build per head *(delegated)* | Accepted | 2026-11-28 |

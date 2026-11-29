@@ -564,6 +564,30 @@ fn main()
     print(row([i for i in 0..12], 3))
 ```
 
+**native.bce.21** — In a counted loop (native.bce.1), the test of a `bytes` read
+(`b.u8(at)`, `b.u32_le(at)` and the other reads of `type.bytes.15`) is one more
+access the guard covers, when `b` is defined outside the loop and `at` is the
+counter `i`, a value `a` fixed in the loop, a constant, or `a + i`. The guard
+tests `0 <= at` and `at + w <= b.len()` (`w` the read's width in bytes) for
+every pass the loop's bound allows, and the copy of the loop runs without the
+test and without the overflow check of `a + i`. A loop that would read past
+the end, or below 0, runs with its tests and traps (`type.bytes.15`) where it
+did, with the same range in the message, after the same effects.
+`AIL_OPT_OFF=bytesbce` keeps the tests. *(ADR 1330)*
+
+```ail rules=native.bce.21
+fn row(a bytes, b bytes, base int, n int) int
+    mut s := 0
+    for i in 0..n
+        s += a.u8(base + i) * b.i8(i)
+    s
+
+fn main()
+    a := bytes.zeros(64)
+    b := bytes.zeros(32)
+    print(row(a, b, 8, 32))
+```
+
 **native.promote.1** — In a counted loop (native.bce.1) that has no loop inside
 it, whose every operation is unchecked (no trap can happen in it) and calls
 nothing, the elements `xs[x + k]` it assigns, with `xs` and `x` unchanged by
@@ -1147,6 +1171,40 @@ fn area(w int, h int) int
 fn main()
     for k in 1..3
         print(area(k, 4))
+```
+
+**native.inline.2** — A function value passed for a `fn` parameter of a
+function that works on `std.lane` values (a lane type is among the types of its
+values, or of the function value's own) is inlined: the call is made to a copy
+of that function made for the function value's code, where each call of the
+parameter is a direct call of that code, copied in whatever its size. This
+holds when the argument is a function literal or a declared function used as
+a value (`type.fn.2`) and the call names it, directly or through a parameter
+another such copy was made for; any other argument stays an indirect call. A
+callee with a lane type among its parameters or its result, no loop and at most
+200 instructions is also copied into its callers, at any call and outside the
+growth budget of `native.inline.1`. Results never differ: this changes where
+the code runs, not what it does. A function over no lane type is left as it is.
+`AIL_OPT_OFF=specialise` turns the copies off. *(ADR 1332)*
+
+```ail rules=native.inline.2
+struct U8x32
+    w0 int
+    w1 int
+
+fn halve(v U8x32) U8x32
+    U8x32(w0: v.w0 / 2, w1: v.w1 / 2)
+
+fn sum_of(xs List[int], unpack fn(U8x32) U8x32) int
+    mut s := 0
+    for x in xs
+        r := unpack(U8x32(w0: x, w1: x + 2))
+        s = s + r.w0 + r.w1
+    s
+
+fn main()
+    print(sum_of([2, 4, 6], halve))                              # 15
+    print(sum_of([2, 4, 6], |v U8x32| U8x32(w0: v.w0, w1: 0)))   # 12
 ```
 
 **native.map.1** — A lookup in a `Map` or `Set` (`m.get(k)`, `m[k]`,
