@@ -26,6 +26,9 @@ struct UniqState
     moves_self Set[str]
     ## How many scopes were open when each open block began.
     depths List[int]
+    ## Names bound only to evaluate a `requires` at a call (contract.req.1) own nothing:
+    ## they alias the caller's arguments and are never released.
+    quiet bool
 
 fn new_uniq() UniqState
     UniqState(
@@ -36,6 +39,7 @@ fn new_uniq() UniqState
         wanted: {},
         moves_self: Set[str](),
         depths: [],
+        quiet: false,
     )
 
 ## A unique struct is declared like any struct, plus its `Drop` impl.
@@ -95,7 +99,7 @@ fn Lower.uniq_flag(mut self, key str)
 ## released where its block ends. A borrowed binding (a parameter, a `for`
 ## variable) never is.
 fn Lower.uniq_declared(mut self, name str)
-    if not self.uniq_on() or facts.defers.len() == 0
+    if not self.uniq_on() or facts.defers.len() == 0 or uniq.quiet
         return
     key := lookup(name) else return
     ty := var_ty[key]
