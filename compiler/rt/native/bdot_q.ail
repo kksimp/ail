@@ -1,0 +1,167 @@
+## `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` on `bytes` (type.bytes.25, ADR 1336): the exact integer
+## sums of a row of GGUF blocks against `i8` activations, one `List[int]` a call. The scales are not read; the caller
+## multiplies them in. Each kernel loops over the blocks itself and stores one 64-bit sum per block (two for Q4_K) at
+## `out`, so a row costs one call, not one a block. The AIL bodies of `rt.vec_q40`, `rt.vec_q80` and `rt.vec_q4k` are
+## the definitions and what a target without an assembled kernel runs.
+
+## `kind` 0 (Q4_0), 1 (Q8_0) or 2 (Q4_K): the bytes of a block of `w`.
+fn bq_stride(kind int) int
+    if kind == 0
+        return 18
+    if kind == 1
+        return 34
+    144
+
+## The bytes of the activations of one block.
+fn bq_xstride(kind int) int
+    if kind == 2
+        return 256
+    32
+
+## The sums of one block (two for Q4_K).
+fn bq_per(kind int) int
+    if kind == 2
+        return 2
+    1
+
+## The name of the method of `kind`, for the trap's text.
+fn bq_name(kind int) str
+    if kind == 0
+        return "dot_q4_0"
+    if kind == 1
+        return "dot_q8_0"
+    "dot_q4_k"
+
+## A trap of type.bytes.25: `n` bytes of `w` is not a whole number of blocks of `kind`, or `m` bytes of `x` is not
+## 32 (256 for Q4_K) a block. `head` and `tail` are the trap's first line and excerpt.
+fn bytes_qdot_trap(kind int, n int, m int, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`")
+    out_str(bq_name(kind))
+    out_str("` needs whole blocks of ")
+    out_int(bq_stride(kind))
+    out_str(" bytes of weights and ")
+    out_int(bq_xstride(kind))
+    out_str(" bytes of activations each, but they have ")
+    out_int(n)
+    out_str(" and ")
+    out_int(m)
+    out_str(" bytes\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## The sums of the `n` bytes at `wo` of `w` (rows of blocks of `kind`) against the `m` bytes at `xo` of `x`, as a
+## list (in range, checked by the caller); a trap when the counts are not whole matching blocks.
+fn bytes_qdot(kind int, w str, wo int, n int, x str, xo int, m int, head str, tail str) List[int]
+    st := bq_stride(kind)
+    nb := n / st
+    if n != nb * st or m != nb * bq_xstride(kind)
+        bytes_qdot_trap(kind, n, m, head, tail)
+    cnt := nb * bq_per(kind)
+    out := list_new(cnt)
+    bq_run(kind, out, nb, str_addr(w) + 16 + wo, str_addr(x) + 16 + xo)
+    out
+
+## `out.sums_q4_0(w, x)` and its siblings: the same sums, stored into `out` (its old elements dropped, its room reused
+## when it is large enough), so a row loop makes no list a row.
+fn bytes_qdot_into(
+    kind int,
+    out List[int],
+    w str,
+    wo int,
+    n int,
+    x str,
+    xo int,
+    m int,
+    head str,
+    tail str,
+)
+    st := bq_stride(kind)
+    nb := n / st
+    if n != nb * st or m != nb * bq_xstride(kind)
+        bytes_qdot_trap(kind, n, m, head, tail)
+    store64(list_addr(out), 0)
+    list_reserve(out, 0, nb * bq_per(kind), 1, 8)
+    bq_run(kind, out, nb, str_addr(w) + 16 + wo, str_addr(x) + 16 + xo)
+
+## The kernel of `kind` over `nb` blocks at `p` and `q`, its sums stored in `out` as its elements.
+fn bq_run(kind int, out List[int], nb int, p int, q int)
+    if nb == 0
+        return
+    d := load64(list_addr(out) + 16)
+    if kind == 0
+        vec_q40(p, q, nb, d)
+    elif kind == 1
+        vec_q80(p, q, nb, d)
+    else
+        vec_q4k(p, q, nb, d)
+    store64(list_addr(out), nb * bq_per(kind))
+
+## Byte `p` as a signed number.
+fn bq_i8(p int) int
+    v := load8(p)
+    if v < 128
+        return v
+    v - 256
+
+## For each of the `nb` Q4_0 blocks of 18 bytes at `p` (a 2-byte scale, then 16 bytes: weight `j` the low nibble of
+## byte `j`, weight `j + 16` the high one) and the 32 `i8` activations a block at `q`: the exact `sum((q - 8) * x)`,
+## stored as a 64-bit number a block from `out`.
+fn vec_q40(p int, q int, nb int, out int)
+    for b in 0..nb
+        w := p + 18 * b + 2
+        x := q + 32 * b
+        mut s := 0
+        for j in 0..16
+            v := load8(w + j)
+            s = s + ((v & 15) - 8) * bq_i8(x + j) + ((v >> 4) - 8) * bq_i8(x + 16 + j)
+        store64(out + 8 * b, s)
+
+## The same for Q8_0 blocks of 34 bytes (a 2-byte scale, then 32 `i8` weights): `sum(w * x)`.
+fn vec_q80(p int, q int, nb int, out int)
+    for b in 0..nb
+        w := p + 34 * b + 2
+        x := q + 32 * b
+        mut s := 0
+        for j in 0..32
+            s = s + bq_i8(w + j) * bq_i8(x + j)
+        store64(out + 8 * b, s)
+
+## The 6-bit scale (`which` 0) or min (`which` 1) of sub-block `j` (0 to 7) of the Q4_K super-block at `p`: the 12
+## packed bytes from offset 4 (ggml `get_scale_min_k4`).
+fn bq_sm(p int, j int, which int) int
+    s := p + 4
+    if j < 4
+        return load8(s + j + 4 * which) & 63
+    lo := load8(s + j + 4)
+    if which == 0
+        return (lo & 15) | ((load8(s + j - 4) >> 6) << 4)
+    (lo >> 4) | ((load8(s + j) >> 6) << 4)
+
+## For each of the `nb` Q4_K super-blocks of 144 bytes at `p` (`d` and `dmin`, 12 bytes of scales and mins, then
+## 128 bytes `qs`: chunk `c` of 32 bytes has in its low nibbles sub-block `2c` and in its high nibbles `2c + 1`) and
+## the 256 `i8` activations a block at `q`: `sumi = sum_j sc[j] * sum(nib * x)` and `summs = sum_j m[j] * sum(x)` over
+## the sub-blocks `j` of 32 weights, stored as two 64-bit numbers from `out + 16 * b`.
+fn vec_q4k(p int, q int, nb int, out int)
+    for b in 0..nb
+        w := p + 144 * b
+        x := q + 256 * b
+        mut sumi := 0
+        mut summs := 0
+        for j in 0..8
+            c := j / 2
+            mut dot := 0
+            mut xs := 0
+            for k in 0..32
+                v := load8(w + 16 + 32 * c + k)
+                nib := if j % 2 == 0 then v & 15 else v >> 4
+                xv := bq_i8(x + 32 * j + k)
+                dot = dot + nib * xv
+                xs = xs + xv
+            sumi = sumi + bq_sm(w, j, 0) * dot
+            summs = summs + bq_sm(w, j, 1) * xs
+        store64(out + 16 * b, sumi)
+        store64(out + 16 * b + 8, summs)

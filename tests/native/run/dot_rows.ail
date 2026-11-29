@@ -1,0 +1,34 @@
+# type.coll.38: `v.dot_rows(m, stride, n)` is `v.dot(row)` for each of the `n` rows of `m`, `stride` apart:
+# whole lists, slices read in place, overlapping rows (stride below the length), stride 0, no rows, one row,
+# and lengths on both sides of the 16-wide blocks of `dot`.
+fn scores(q List[float], qb int, hd int, kc List[float], kb int, stride int, n int) List[float]
+    q[qb..qb + hd].dot_rows(kc[kb..], stride, n)
+
+fn each(q List[float], qb int, hd int, kc List[float], kb int, stride int, n int) List[float]
+    mut out := List[float]()
+    for j in 0..n
+        s := kb + j * stride
+        out.push(q[qb..qb + hd].dot(kc[s..s + hd]))
+    out
+
+fn main()
+    q := [1.0 / (x.to_float() + 3.0) for x in 0..80]
+    kc := [(x % 17).to_float() * 0.37 - 1.5 for x in 0..1200]
+    for hd in [0, 1, 5, 15, 16, 17, 31, 32, 33, 64]
+        for stride in [0, 3, hd, hd + 7, 2 * hd + 1]
+            for n in [0, 1, 2, 5, 9]
+                a := scores(q, 4, hd, kc, 11, stride, n)
+                b := each(q, 4, hd, kc, 11, stride, n)
+                if a != b
+                    print("differs: hd {hd} stride {stride} n {n}")
+    print(scores(q, 0, 20, kc, 0, 20, 3))
+    print(q[..4].dot_rows(kc, 4, 3))
+    print([1.0, 2.0].dot_rows([1.0, 1.0, 1.0, 2.0, 5.0, 5.0], 2, 3))
+    print([1.0, 2.0].dot_rows([3.0], 2, 0))
+    fq := [x.to_f32() * 0.1.to_f32() for x in 0..40]
+    fk := [(x % 7).to_f32() - 2.5.to_f32() for x in 0..200]
+    r := fq[3..35].dot_rows(fk, 10, 6)
+    for j in 0..6
+        if r[j] != fq[3..35].dot(fk[j * 10..j * 10 + 32])
+            print("f32 differs at {j}")
+    print(r)

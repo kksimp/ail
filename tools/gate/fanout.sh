@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The gate fanned out over several containers, with the compiler built once per head (ADR 1337, docs/decisions/1337-gate-fanout.md).
+# The gate fanned out over several containers, with the compiler built once per head (ADR 1340, docs/decisions/1340-gate-fanout.md).
 #
 #   tools/gate/fanout.sh build [SHA]         build the head once and publish it to the cache
 #   tools/gate/fanout.sh plan [N]            print the N shards (default 8): `I: SUITE...`, balanced by tools/gate/weights.txt
@@ -77,7 +77,8 @@ cmd_build() {
     echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   } >"$stage/manifest"
   # Publish whole or not at all: a concurrent `build` of the same head is two equal copies, and the last rename wins.
-  rm -rf "$dir"; mv "$stage" "$dir" || die "can't publish $dir"
+  [ ! -e "$dir" ] || mv "$dir" "$cache_base/.old-$sha.$$" || die "can't replace $dir"
+  mv "$stage" "$dir" || die "can't publish $dir"; rm -rf "$cache_base/.old-$sha.$$"
   verify_cache || die "the published cache does not verify (the share may need a moment: run build again)"
   echo "built $sha in $((t1 - t0)) s; cache: $dir"
 }
@@ -128,7 +129,8 @@ cmd_shard() {
   printf '%s\n' $suites >"$stage/suites"
   printf '%s\n' "$((t1 - t0))" >"$stage/seconds"
   printf '%s\n' "$n" >"$stage/of"
-  rm -rf "$res"; mv "$stage" "$res"
+  [ ! -e "$res" ] || mv "$res" "$dir/.old-$i.$$"
+  mv "$stage" "$res"; rm -rf "$dir/.old-$i.$$"
   cat "$work/verdict.txt"
   echo "shard $i of $n: rc=$rc, $((t1 - t0)) s; result $res"
   rm -rf "$work"

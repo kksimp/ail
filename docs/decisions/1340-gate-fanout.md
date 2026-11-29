@@ -1,4 +1,4 @@
-# 1337. The gate fanned out over containers, with one build per head
+# 1340. The gate fanned out over containers, with one build per head
 
 - **Status:** Accepted
 - **Date:** 2026-11-28

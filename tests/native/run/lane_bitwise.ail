@@ -1,0 +1,18 @@
+## std.lane.4 on the vector path (ADR 1332): a chain of `bit_and`, `bit_or` and `bit_xor` is one vector register in
+## the inlined code, and a loop-carried lane value (the struct) gives the same bits.
+fn chain(a lane.U8x32, b lane.U8x32, c lane.U8x32) lane.U8x32
+    a.bit_and(b).bit_or(c).bit_xor(a)
+
+fn main()
+    x := lane.U8x32.splat(15)
+    y := lane.U8x32.splat(60)
+    z := lane.U8x32.splat(3)
+    print(chain(x, y, z).to_list()[0..4])
+    print(chain(y, z, x).to_list()[0..4])
+    mut acc := lane.U8x32.splat(0)
+    mut want := 0
+    for i in 0..100
+        v := lane.U8x32.splat(i * 5 % 256)
+        acc = acc.bit_xor(v).bit_or(lane.U8x32.splat(i % 2))
+        want = (want ^ (i * 5 % 256)) | (i % 2)
+    print(acc.to_list() == [want for _ in 0..32])

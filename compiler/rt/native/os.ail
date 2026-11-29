@@ -314,11 +314,18 @@ fn fs_exists(path str) bool
 ## length (`chars` is left for the caller); a negative `errno` on failure.
 fn os_read_fd(fd int) int
     mut cap := 65536
+    # A regular file's size is trusted at any size, so a file of 1 GiB or more
+    # is allocated once, not doubled with a copy each time (std.fs.13); a
+    # directory reports a huge size and keeps the doubling.
+    st := os_scratch(OS_TMP)
+    mut regular := false
+    if os_fstat(fd, st) >= 0
+        moff := os_pick(24, 16, 8)
+        regular = (load8(st + moff) + load8(st + moff + 1) * 256).bit_and(61440) == 32768
     size := os_lseek(fd, 0, 2)
-    # A directory reports a huge size; trust only a plausible one.
     if size >= 0
         os_lseek(fd, 0, 0)
-        if size > 0 and size < 1073741824
+        if size > 0 and (size < 1073741824 or (regular and size < 1099511627776))
             cap = size + 1
     mut s := str_new(cap, 0)
     mut n := 0
@@ -1641,6 +1648,20 @@ fn fs_read_range(path str, off int, len int, at str) str
         if r <= 0
             break
         n += r
+    # A read of 64 KiB or more is taken as part of a sequential stream, and
+    # the next range is asked for ahead (Linux `readahead`, macOS `F_RDADVISE`): a reader opens the
+    # file afresh for each part, so the kernel has no stream to extend, and the
+    # disk would idle while the program uses the part (ail#1663). Not an error
+    # if refused; it changes no result.
+    if n >= 65536 and n == want
+        if target() == 2
+            # macOS `fcntl(fd, F_RDADVISE, &radvisory)`: an `off_t` offset, then an `int` count.
+            ra := os_scratch(OS_TMP)
+            store64(ra, off + n)
+            store64(ra + 8, n.bit_and(2147483647))
+            syscall(92, fd, 44, ra, 0, 0, 0)
+        elif target() != 3
+            syscall(os_pick(187, 213, 0), fd, off + n, n, 0, 0, 0)
     os_close(fd)
     if r < 0
         os_fail_errno(r)
@@ -1719,6 +1740,68 @@ fn fs_map(path str, at str) str
     store64(s + 8, size)
     os_succeed()
     str_at(s)
+
+## The whole pages that hold the `n` bytes of the view `b` from `at`, clipped to the view: the address of the
+## first page when `which` is 0, its length in bytes when 1, and 0 for both when the range is empty (`n` not
+## positive, nothing inside the view, or Windows, which these hints do not reach). `madvise`, `mlock` and
+## `munlock` all take whole pages (std.fs.42, std.fs.43).
+fn fs_page_span(b str, at int, n int, which int) int
+    len := load64(str_addr(b))
+    mut lo := at
+    if lo < 0
+        lo = 0
+    mut hi := at + n
+    if hi > len
+        hi = len
+    if n <= 0 or lo >= hi or target() == 3
+        return 0
+    page := os_pick(4096, 16384, 16384)
+    first := (str_addr(b) + 16 + lo) / page * page
+    if which == 0
+        return first
+    (str_addr(b) + 16 + hi + page - 1) / page * page - first
+
+## `fs.will_need(b, at, n)` (std.fs.42, ADR 1331): asks the system to page in the `n` bytes of the view `b`
+## from `at` before they are touched (`madvise` with `MADV_WILLNEED`, which on macOS also starts the file read).
+## A refusal is ignored: it never changes a result.
+fn fs_will_need(b str, at int, n int)
+    first := fs_page_span(b, at, n, 0)
+    if first != 0
+        syscall(os_pick(28, 233, 75), first, fs_page_span(b, at, n, 1), 3, 0, 0, 0)
+
+## `fs.drop(b, at, n)` (std.fs.43, ADR 1331): lets the system take the pages of the range out of memory
+## (`madvise` with `MADV_DONTNEED`, 4 on Linux and macOS). The mapping is private and read-only, so a page
+## touched again is read from the file again with the same contents; a refusal is ignored.
+fn fs_drop(b str, at int, n int)
+    first := fs_page_span(b, at, n, 0)
+    if first != 0
+        syscall(os_pick(28, 233, 75), first, fs_page_span(b, at, n, 1), 4, 0, 0, 0)
+
+## `fs.lock(b, at, n)` and `fs.unlock(b, at, n)` (std.fs.43, ADR 1331): `mlock` and `munlock` over the pages of
+## the range. A lock the system refuses (the limit on locked memory, or no permission) fails with the kind of
+## its error; Windows fails with `other` (`VirtualLock` is not wired to a view yet). An empty range succeeds.
+fn fs_lock(b str, at int, n int, on bool, where str)
+    if target() == 3
+        os_fail_kind(K_OTHER)
+        os_error("", K_OTHER, where)
+        return
+    first := fs_page_span(b, at, n, 0)
+    if first == 0
+        os_succeed()
+        return
+    k := if on then os_pick(149, 228, 203) else os_pick(150, 229, 204)
+    r := syscall(k, first, fs_page_span(b, at, n, 1), 0, 0, 0, 0)
+    if r < 0
+        os_fail_errno(r)
+        os_error("", os_kind(), where)
+        return
+    os_succeed()
+
+fn fs_lock_pages(b str, at int, n int, where str)
+    fs_lock(b, at, n, true, where)
+
+fn fs_unlock_pages(b str, at int, n int, where str)
+    fs_lock(b, at, n, false, where)
 
 ## `fs.map` on Windows (ADR 1016, amended 2026-11-10): a read-only view of
 ## the `size` bytes of the open file `fd`, as the address of a string object,

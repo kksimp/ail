@@ -21,6 +21,7 @@ pub fn registers() codegen.Target
         int_callee: [RBX, 12, 13, 14, 15],
         float_caller: [32, 33, 34, 35, 36, 37, 38, 39],
         float_callee: [40, 41, 42, 43, 44, 45],
+        vec_callee: [40, 41, 42, 43, 44, 45],
         int_args: INT_ARGS,
         float_args: [32, 33, 34, 35, 36, 37, 38, 39],
         div_regs: [RDX],
@@ -241,8 +242,9 @@ fn Gen.prologue(mut self, slots int)
     # Saved vector registers sit just below the pushed ones, spill slots
     # below them.
     ints := 8 * self.saved_ints.len()
-    self.slot_base = ints + 8 * self.saved_floats.len()
-    mut size := 8 * (slots + self.saved_floats.len())
+    # A saved vector register is kept whole (16 bytes): a `Vec2` or `Vec4` may live in it (native.vec.5).
+    self.slot_base = ints + 16 * self.saved_floats.len()
+    mut size := 8 * slots + 16 * self.saved_floats.len()
     while (size + ints) % 16 != 0
         size += 8
     self.frame = size
@@ -267,14 +269,14 @@ fn Gen.save_registers(mut self, out bool)
                 self.a.mov_rm(self.saved_ints[j], at(RBP, 0 - 8 * (j + 1)))
     for j in 0..self.saved_floats.len()
         if out
-            self.a.vmovsd_mr(
-                at(RBP, 0 - ints - 8 * (j + 1)),
+            self.a.vmovups_mr128(
+                at(RBP, 0 - ints - 16 * (j + 1)),
                 self.saved_floats[j] - codegen.FLOAT_BASE,
             )
         else
-            self.a.vmovsd_rm(
+            self.a.vmovups_rm128(
                 self.saved_floats[j] - codegen.FLOAT_BASE,
-                at(RBP, 0 - ints - 8 * (j + 1)),
+                at(RBP, 0 - ints - 16 * (j + 1)),
             )
 
 fn Gen.epilogue(mut self, block int)
@@ -998,6 +1000,9 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "vldx" | "vstx" | "vfadd" | "vfsub" | "vfmul" | "vfdiv" => vec_inst(i)
         "vsplat" | "vpack" | "vlane" | "vhadd" | "vend" => vec_inst(i)
         "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" => vec_inst(i)
+        "vfma" => vec_inst(i)
+        "vfcmp" | "vround" | "vshl" => vec_inst(i)
+        "lpack" | "lext" | "lwiden" | "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum8" => self.lane_wide_inst(i)
         "sqrt" | "floor" | "ceil" =>
             xa := self.xmm(i.arg(0), X0)
             d := self.out_xmm(i.dst, X0)

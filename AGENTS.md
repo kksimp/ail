@@ -33,7 +33,7 @@ Per [ADR 0028](docs/decisions/0028-git-workflow.md):
   macOS and Windows checks still run on the designer's machines (the Mac,
   `ail-linux`, `ail-win`). There is no cargo; `./ail selftest` is the native gate suites
   (ADR 0865) and `ail test` runs a program's tests.
-- **Fan-out ([ADR 1337](docs/decisions/1337-gate-fanout.md)):** `tools/gate/fanout.sh` builds the CLI and stage-1 compiler once per head
+- **Fan-out ([ADR 1340](docs/decisions/1340-gate-fanout.md)):** `tools/gate/fanout.sh` builds the CLI and stage-1 compiler once per head
   (`build`), runs the suites as N shards in N cloud containers (`shard I`), and `merge` gives the verdict. Same suites as `mac-gate.sh`.
 - **Seeds:** `tools/release/seed.sh TAG --voltare` on the Mac cuts a seed from `main`
   (fixed point checked) and uploads it to `seeds.voltare.us/ail/TAG/` (a Cloudflare R2

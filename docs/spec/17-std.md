@@ -19,7 +19,7 @@ The modules built into the compiler are `compress`, `crypto`, `env`, `fs`,
 The modules written in AIL are `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`,
 `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`,
 `std.csv`, `std.db`, `std.decimal`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`,
-`std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.log`,
+`std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`,
 `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.net.http`, `std.oauth2`, `std.ordcoll`,
 `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`,
 `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`,
@@ -32,7 +32,7 @@ The full set of import paths, which the compiler's module list
 
 | Import path | Used as |
 |---|---|
-| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
+| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
 | `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
@@ -51,7 +51,7 @@ and behaviour may change in a minor release. Each is tested like the others. The
 `std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
 `std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.feed`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
-`std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lru`, `std.markdown`, `std.msgpack`,
+`std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
 `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
@@ -245,7 +245,8 @@ For `rename` and `copy`, a failure's
 
 **std.fs.13** — `read_bytes(path str) bytes ! IoError` reads the whole file
 as `bytes`, whatever it holds. It fails as `read_text` does, and never because
-of the contents. *(ADR 0415)*
+of the contents. A regular file of any size is read into one allocation of its
+size. *(ADR 0415)*
 
 **std.fs.14** — `write_bytes(path str, data bytes) ! IoError` writes `data`
 to the file, creating it or replacing its contents; `append_bytes(path str,
@@ -343,6 +344,43 @@ use std.fs
 fn main() !
     log := fs.map("big.log")?                 # no read yet
     print(log.find(b"ERROR"))                 # pages in what the search touches
+```
+
+**std.fs.42** — `will_need(view bytes, at int, n int)` asks the system to page in the `n` bytes of `view` from
+index `at` before the program touches them, for a `view` that `map` (`std.fs.36`) returned: `madvise` with
+`MADV_WILLNEED` on Linux and macOS (the range widened to whole pages). A range outside the view is clipped,
+and an `n` that is not positive or a range with nothing in it does nothing. It has no result and never changes what the view
+holds, so a program's output does not depend on it; the system may ignore it, and on Windows it does nothing. On
+bytes that are not a view it is harmless. It is experimental in 0.3 (`std.fs.42` may change in a minor release). *(ADR 1331)*
+
+```ail norun rules=std.fs.42
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?
+    fs.will_need(w, 0, w.len())               # start reading the whole file
+    fs.will_need(w, 4096, 1048576)            # or one tensor's pages
+    print(w[0])
+```
+
+**std.fs.43** — `drop(view bytes, at int, n int)` lets the system take the pages of the range out of memory
+(`madvise` with `MADV_DONTNEED`): the mapping is private and read-only, so a page touched again is read from the
+file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
+memory (`mlock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
+(`munlock`). The range is clipped to the view and widened to whole pages as in `std.fs.42`, and an empty range
+does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
+error; on Windows `lock` and `unlock` fail with kind `other` and `drop` does nothing. None changes what a view
+holds. They need `fs` like the other `fs` functions and are experimental in 0.3. *(ADR 1331)*
+
+```ail norun rules=std.fs.43
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?
+    fs.lock(w, 0, 1048576)?                   # keep the first MiB resident
+    fs.drop(w, 1048576, 4194304)              # let the next 4 MiB go
+    fs.unlock(w, 0, 1048576)?
+    print(w[0])
 ```
 
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
@@ -1772,7 +1810,9 @@ responses (except `101`) are skipped. `connect_ms` (0: use `timeout_ms`)
 bounds the connection attempt and `total_ms` (0: no limit) bounds the whole
 request across redirects: past it a read or write fails with kind
 `timed_out`, and `timeout_ms` still bounds each wait. `connect_ms` or
-`total_ms` below 0 traps. *(ADR 0637)*
+`total_ms` below 0 traps. The pool is safe across tasks: a connection is taken
+by one request at a time, so requests from several tasks reuse idle
+connections and never share a live one. *(ADR 0637)*
 
 **std.net.20** — `use std.net.jar` gives a cookie jar, `jar.new() Jar`
 (RFC 6265 basics). `j.set_cookie(url, line) bool` stores one `Set-Cookie`
@@ -2783,7 +2823,9 @@ too. No file is held open, so the file may be renamed or removed meanwhile.
 
 **std.file.2** — `r.read(n int) bytes ! fs.IoError` returns up to `n` bytes
 from the position and moves it past them. It returns fewer than `n` only when
-the file ends, and empty bytes at the end. A negative `n` traps. *(ADR 1071)*
+the file ends, and empty bytes at the end. A negative `n` traps. A read of
+262144 bytes or more is one read of the file, with no copy after it.
+*(ADR 1071)*
 
 **std.file.3** — `r.read_exact(n int) bytes? ! fs.IoError` returns exactly `n`
 bytes, or `none` when fewer remain; then the position is unchanged, so a
@@ -2828,8 +2870,9 @@ can patch it. They fail as `fs.write_bytes` does. *(ADR 1071)*
 **std.file.7** — `w.write(text str)`, `w.write_line(text str)` (adds `\n`) and
 `w.write_bytes(data bytes)`, each `! fs.IoError`, add to a buffer. At 65536
 bytes held the buffer is written, and `w.flush() ! fs.IoError` writes it at
-once; after a failed flush the bytes stay buffered. A reader of the file sees
-only what has been flushed. *(ADR 1071)*
+once; after a failed flush the bytes stay buffered. A `write_bytes` of 65536
+bytes or more writes what is held, then its own bytes, with no copy. A reader
+of the file sees only what has been flushed. *(ADR 1071)*
 
 **std.file.8** — `w.tell() int` is the offset the next byte will have,
 counting what is buffered; `w.seek(pos int) ! fs.IoError` flushes and moves the
