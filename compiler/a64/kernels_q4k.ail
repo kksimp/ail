@@ -1,0 +1,93 @@
+## The Q4_K block-sum kernel of `bytes.dot_q4_k` (type.bytes.25, ADR 1336): `rt.vec_q4k` of
+## compiler/rt/native/bdot_q.ail, whose AIL body is its definition and the reference of the bit-for-bit test.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_q4k_kernel(name str) bool
+    name == "rt.vec_q4k"
+
+## The 6-bit scales or mins of sub-blocks 0 to 7 (`bq_sm` of compiler/rt/native/bdot_q.ail) from the first (`f`:
+## x4 scales, x5 mins) and third (x6) group of four of the 12 scale bytes, as eight bytes in x7; sub-blocks 4 to 7
+## take the low (scales) or high (mins) nibble of the third group and the top two bits of `f`'s byte of the group
+## before it, shifted up to bits 4 and 5. x10, x11 and x12 hold 0x3f, 0x0f and 0x03 in every byte; x8 and x9 are
+## scratch. The result is widened to words in `lo` (sub-blocks 0 to 3) and `hi` (4 to 7) as words of 32 bits.
+fn q4k_unpack(mut a Asm, f int, mins bool, lo int, hi int)
+    a.alu_rr("and", 7, f, 10)
+    if mins
+        a.shift_ri("lsr", 8, 6, 4)
+        a.alu_rr("and", 8, 8, 11)
+    else
+        a.alu_rr("and", 8, 6, 11)
+    a.shift_ri("lsr", 9, f, 6)
+    a.alu_rr("and", 9, 9, 12)
+    a.shift_ri("lsl", 9, 9, 4)
+    a.alu_rr("orr", 8, 8, 9)
+    a.shift_ri("lsl", 8, 8, 32)
+    a.alu_rr("orr", 7, 7, 8)
+    a.fmov_dx(hi, 7)
+    a.vushll(hi, hi)
+    a.vushll4s(lo, hi)
+    a.vushll4s_hi(hi, hi)
+
+## `rt.vec_q4k(p, q, nb, out)`: for each of the `nb` (not 0) 144-byte super-blocks at x0 and the 256 `i8`
+## activations a block at x1, the 64-bit `sumi` and `summs` at x3 + 16 b. The scales are unpacked in scalar code
+## (four bytes at a time) and widened to words, scales in v1 (sub-blocks 0 to 3) and v0 (4 to 7), mins in v3 and v2.
+## A chunk of 32 bytes `qs` gives its low and high nibbles (`and`, `ushr`); a nibble times an activation as signed
+## bytes (`smull`, exact) is added in pairs into word lanes (`saddlp`, `sadalp`), the activations are summed the
+## same way, and both are multiplied by the sub-block's scale and min (`mla` by element) into the word lanes of v20
+## (`sumi`) and v21 (`summs`), which a block keeps under 2^25 in size. The lanes are summed to doublewords
+## (`saddlv`) and stored. v4 = 0x0f bytes.
+fn gen_q4k_kernel(mut a Asm, name str)
+    if name != "rt.vec_q4k"
+        unreachable("a64: no kernel {name}")
+    a.vmovi_0f(4)
+    a.mov_ri(10, 1061109567)
+    a.mov_ri(11, 252645135)
+    a.mov_ri(12, 50529027)
+    top := a.label()
+    a.bind(top)
+    a.ldr_w_off(4, 0, 1)
+    a.ldr_w_off(5, 0, 2)
+    a.ldr_w_off(6, 0, 3)
+    q4k_unpack(mut a, 4, false, 1, 0)
+    q4k_unpack(mut a, 5, true, 3, 2)
+    a.vzero(20)
+    a.vzero(21)
+    for c in 0..4
+        a.ldr_q(16, 0, 16 + 32 * c)
+        a.ldr_q(17, 0, 32 + 32 * c)
+        a.vand(18, 16, 4)
+        a.vand(19, 17, 4)
+        a.vushr16b(22, 16, 4)
+        a.vushr16b(23, 17, 4)
+        for h in 0..2
+            j := 2 * c + h
+            n0 := 18 + 4 * h
+            n1 := n0 + 1
+            a.ldr_q(24, 1, 32 * j)
+            a.ldr_q(25, 1, 32 * j + 16)
+            a.vsmull8(27, n0, 24)
+            a.vsmull8_hi(28, n0, 24)
+            a.vsmull8(29, n1, 25)
+            a.vsmull8_hi(30, n1, 25)
+            a.vsaddlp8h(26, 27)
+            a.vsadalp(26, 28)
+            a.vsadalp(26, 29)
+            a.vsadalp(26, 30)
+            a.vsaddlp16b(27, 24)
+            a.vsadalp16b(27, 25)
+            a.vsaddlp8h(31, 27)
+            sc := if j < 4 then 1 else 0
+            mn := if j < 4 then 3 else 2
+            a.vmla_elem(20, 26, sc, j % 4)
+            a.vmla_elem(21, 31, mn, j % 4)
+    a.vsaddlv4s(20, 20)
+    a.vsaddlv4s(21, 21)
+    a.str_d(20, 3, 0)
+    a.str_d(21, 3, 8)
+    a.alu_ri("add", 0, 0, 144)
+    a.alu_ri("add", 1, 1, 256)
+    a.alu_ri("add", 3, 3, 16)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()

@@ -10,6 +10,7 @@
 ## `MTLSize` is 24 bytes and so travels by reference on arm64.
 use std.mem
 
+extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
@@ -162,10 +163,9 @@ pub fn Device.buffer(self, size int) Buffer ! GpuError
         obj := msg2(self.dev, "newBufferWithLength:options:", size, 0)
         if obj == 0
             return GpuError(why: "std.gpu.3: cannot make a buffer of {size} bytes")
+        # Metal returns the memory zeroed, and it is not the program's own (`std.mem`) memory, so it
+        # is never touched through a checked pointer: a recycled address can sit in a freed block's range.
         base := msg0(obj, "contents")
-        p := ptr_at(base)
-        for i in 0..size
-            p.offset(i).write(0.to_u8())
         Buffer(obj: obj, base: base, size: size)
 
 ## The size of the buffer in bytes (std.gpu.3).
@@ -180,17 +180,21 @@ pub fn Buffer.release(self)
 ## Copies `xs` into the buffer from its start.
 fn Buffer.put(self, xs List[u8])
     unsafe
-        p := ptr_at(self.base)
+        tmp := mem.alloc(xs.len(), 0.to_u8())
         for i in 0..xs.len()
-            p.offset(i).write(xs[i])
+            tmp.offset(i).write(xs[i])
+        memcpy(self.base, addr_of(tmp), xs.len())
+        mem.free(tmp)
 
 ## The first `n` bytes of the buffer.
 fn Buffer.take(self, n int) bytes
     mut xs := List[u8]()
     unsafe
-        p := ptr_at(self.base)
+        tmp := mem.alloc(n, 0.to_u8())
+        memcpy(addr_of(tmp), self.base, n)
         for i in 0..n
-            xs.push(p.offset(i).read())
+            xs.push(tmp.offset(i).read())
+        mem.free(tmp)
     bytes.from_list(xs)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
@@ -258,15 +262,17 @@ pub fn Pipeline.release(self)
         msg0(self.func, "release")
         msg0(self.lib, "release")
 
-## Runs `p` over `n` threads and waits for it (std.gpu.5). `bufs` are bound to
-## buffer indices 0, 1, ... in order; `consts` are 32-bit integers bound after
-## them, one index each. A kernel takes its thread number as
-## `uint i [[thread_position_in_grid]]`.
-pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) ! GpuError
-    if n <= 0
-        return
+## One dispatch of a batch (std.gpu.7): a pipeline, its buffers and 32-bit constants as for `Device.run`, and
+## the thread count.
+pub struct Job
+    pub p Pipeline
+    pub bufs List[Buffer]
+    pub consts List[int]
+    pub n int
+
+## Encodes one dispatch of `p` into `cmd` (a command buffer), after the dispatches already there.
+fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int], n int)
     unsafe
-        cmd := msg0(self.queue, "commandBuffer")
         enc := msg0(cmd, "computeCommandEncoder")
         msg1(enc, "setComputePipelineState:", p.pso)
         for i in 0..bufs.len()
@@ -288,8 +294,38 @@ pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) 
         mem.free(grid)
         mem.free(group)
         msg0(enc, "endEncoding")
+
+## Commits `cmd`, waits for it and reports a failure.
+fn Device.finish(self, cmd int) ! GpuError
+    unsafe
         msg0(cmd, "commit")
         msg0(cmd, "waitUntilCompleted")
         status := msg0(cmd, "status")
         if status != 4
             return GpuError(why: "std.gpu.5: the kernel did not complete (status {status}): {error_text(msg0(cmd, "error"))}")
+
+## Runs `p` over `n` threads and waits for it (std.gpu.5). `bufs` are bound to
+## buffer indices 0, 1, ... in order; `consts` are 32-bit integers bound after
+## them, one index each. A kernel takes its thread number as
+## `uint i [[thread_position_in_grid]]`.
+pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) ! GpuError
+    if n <= 0
+        return
+    unsafe
+        cmd := msg0(self.queue, "commandBuffer")
+        self.encode(cmd, p, bufs, consts, n)
+        self.finish(cmd)?
+
+## Runs every job of `jobs` in order in one command buffer and waits once (std.gpu.7). A dispatch sees what
+## the ones before it wrote. A job of no threads is skipped.
+pub fn Device.run_all(self, jobs List[Job]) ! GpuError
+    unsafe
+        cmd := msg0(self.queue, "commandBuffer")
+        mut some := false
+        for j in jobs
+            if j.n > 0
+                self.encode(cmd, j.p, j.bufs, j.consts, j.n)
+                some = true
+        if not some
+            return
+        self.finish(cmd)?

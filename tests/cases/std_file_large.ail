@@ -1,0 +1,65 @@
+## std.file.2, std.file.7: reads and writes larger than the buffer, which the
+## reader and writer pass through whole (ail#1663). The file's bytes are
+## `i % 251`, so every offset and length below is checked against that rule.
+use std.file
+
+fn pattern(from int, n int) bytes
+    mut xs := List[u8]()
+    for i in from..from + n
+        xs.push_u8(i % 251)
+    bytes.from_list(xs)
+
+fn main() !
+    base := "{env.get("TMPDIR") else env.get("TEMP") else "/tmp"}/ail-std-file-large"
+    fs.make_dir(base)?
+    f := "{base}/big.bin"
+
+    # A writer: small parts, a part over the chunk, parts around the chunk.
+    mut w := file.create(f)?
+    mut at := 0
+    for n in [10, 200000, 7, 65536, 65535, 3, 1000000]
+        w.write_bytes(pattern(at, n))?
+        at += n
+        print("{n} {w.tell()}")
+    w.close()?
+    print(at)
+    whole := fs.read_bytes(f)?
+    print(whole == pattern(0, at))
+
+    # A reader: reads from 1 byte to over the chunk, across buffer ends.
+    mut r := file.open(f)?
+    mut pos := 0
+    for n in [10, 300000, 100, 70000, 65536, 1, 5, 131072, 500000, 4000000]
+        b := r.read(n)?
+        want := if n < at - pos then n else at - pos
+        print("{n} {b.len()} {r.tell()} {b == pattern(pos, want)}")
+        pos += b.len()
+    print(r.read(5)?.len())
+
+    # A seek back past the buffer, then a large read, then a small one.
+    r.seek(250000)
+    b := r.read(100000)?
+    print("{b.len()} {r.tell()} {b == pattern(250000, 100000)}")
+    c := r.read(3)?
+    print("{c == pattern(350000, 3)}")
+    r.seek(at - 5)
+    print(r.read(70000)? == pattern(at - 5, 5))
+    print(r.read_exact(1)?)
+    r.close()
+
+    # Lines still work over a long file.
+    mut w2 := file.create("{base}/lines.txt")?
+    for i in 0..30000
+        w2.write_line("line {i}")?
+    w2.close()?
+    mut r2 := file.open("{base}/lines.txt")?
+    mut count := 0
+    mut last := ""
+    while true
+        s := r2.read_line()? else break
+        last = s
+        count += 1
+    print("{count} {last}")
+    fs.remove(f)?
+    fs.remove("{base}/lines.txt")?
+    fs.remove(base)?

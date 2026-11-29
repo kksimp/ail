@@ -43,10 +43,10 @@ fn have(tool str) bool
         return r.out.contains("GNU")
     true
 
-## Copies `module` to `<tmp>/<dir>/asm/asm.ail` and `driver` to `<tmp>/main.ail`, runs it, and
+## Copies the files of `module` (one or more, space separated) to `<tmp>/<dir>/asm/` and `driver` to `<tmp>/main.ail`, runs it, and
 ## parses the `intent|bytes` lines.
 fn run_driver(dir str, module str, driver str, root str) Cases
-    sh("rm -rf {root} && mkdir -p {root}/{dir}/asm && cp {module} {root}/{dir}/asm/asm.ail && cp {driver} {root}/main.ail")
+    sh("rm -rf {root} && mkdir -p {root}/{dir}/asm && cp {module} {root}/{dir}/asm/ && cp {driver} {root}/main.ail")
     r := sh("{BIN} run {root}/main.ail")
     if r.status != 0
         return Cases(items: [], err: "{driver} failed:\n{r.err}")
@@ -125,6 +125,8 @@ fn norm(text str) List[str]
             or w == "byte"
             or w == "ptr"
             or w == "xmmword"
+            or w == "ymmword"
+            or w == "\{vex}"
             continue
         v := parse_num(w) else
             out.push(w)
@@ -167,7 +169,7 @@ fn llvm_mc_a64(bs List[u8]) Lines
     mut hex := List[str]()
     for b in bs
         hex.push("0x{b:0>2x}")
-    r := sh("printf '%s' '{hex.join(" ")}' | llvm-mc --disassemble -triple=aarch64")
+    r := sh("printf '%s' '{hex.join(" ")}' | llvm-mc --disassemble -triple=aarch64 -mattr=+dotprod,+i8mm")
     if r.status != 0
         return Lines(items: [], err: r.err)
     mut out := List[str]()
@@ -211,22 +213,15 @@ fn simulate_const(lines List[str], d int) Value
             return Value(v: 0, err: "unexpected instruction {line}")
     Value(v: reg, err: "")
 
-fn x86(tmp str) List[str]
-    if not have("objdump")
-        print("skipping x86-64: objdump is not installed")
-        return []
-    driven := run_driver(
-        "x64",
-        "compiler/x64/asm.ail",
-        "tests/native/asm/x64_encoder.ail",
-        "{tmp}/x64",
-    )
+## Runs one x86-64 driver against objdump; `floor` is the fewest cases it must print.
+fn x86_driver(driver str, root str, floor int, tmp str) List[str]
+    driven := run_driver("x64", "compiler/x64/asm.ail compiler/x64/asm_lane.ail", driver, root)
     if not driven.err.is_empty()
         return ["x86-64 driver: {driven.err}"]
     cases := driven.items
     mut fails := List[str]()
-    if cases.len() <= 300
-        fails.push("the x86-64 driver printed only {cases.len()} cases")
+    if cases.len() <= floor
+        fails.push("the x86-64 driver {driver} printed only {cases.len()} cases")
     for c in cases
         want := expected(c.intent)
         od := objdump_x86(c.bs, "{tmp}/x64.bin")
@@ -241,14 +236,34 @@ fn x86(tmp str) List[str]
             fails.push("{c.intent} | {c.bs}: objdump says {got}")
     fails
 
+fn x86(tmp str) List[str]
+    if not have("objdump")
+        print("skipping x86-64: objdump is not installed")
+        return []
+    mut fails := x86_driver("tests/native/asm/x64_encoder.ail", "{tmp}/x64", 300, tmp)
+    fails.extend(x86_driver("tests/native/asm/x64_lane_encoder.ail", "{tmp}/x64lane", 1000, tmp))
+    fails
+
 fn a64(tmp str) List[str]
     if not have("llvm-mc")
         print("skipping ARM64: llvm-mc is not installed")
         return []
+    mut fails := List[str]()
+    for driver in [
+        "tests/native/asm/a64_encoder.ail",
+        "tests/native/asm/a64_lane_encoder.ail",
+        "tests/native/asm/a64_lane_b_encoder.ail",
+        "tests/native/asm/a64_wide_encoder.ail",
+    ]
+        fails.extend(a64_driver(tmp, driver))
+    fails
+
+## Runs one ARM64 driver and checks every case against llvm-mc.
+fn a64_driver(tmp str, driver str) List[str]
     driven := run_driver(
         "a64",
-        "compiler/a64/asm.ail",
-        "tests/native/asm/a64_encoder.ail",
+        "compiler/a64/asm.ail compiler/a64/asm_lane.ail compiler/a64/asm_lane_b.ail compiler/a64/asm_wide.ail",
+        driver,
         "{tmp}/a64",
     )
     if not driven.err.is_empty()
@@ -256,7 +271,7 @@ fn a64(tmp str) List[str]
     cases := driven.items
     mut fails := List[str]()
     if cases.len() <= 100
-        fails.push("the ARM64 driver printed only {cases.len()} cases")
+        fails.push("the ARM64 driver {driver} printed only {cases.len()} cases")
     for c in cases
         mc := llvm_mc_a64(c.bs)
         if not mc.err.is_empty()
