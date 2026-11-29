@@ -57,6 +57,10 @@ struct Walk
     spans Map[int, Span]
     limited List[int]
     scanned List[int]
+    ## The lists whose scan a value's span depends on: its span came from the
+    ## +-DATA span of their elements. A list is scanned only when a checked
+    ## operation (or a published index span) relies on such a span.
+    roots Map[int, List[int]]
 
 ## What can be proven about the checked arithmetic of the loop `lp` (a
 ## counted loop `c`) when every held `int` it reads is within +-LIMIT.
@@ -70,7 +74,7 @@ pub fn prove(
     held List[bool],
     data Map[int, int],
 ) Proven
-    mut w := Walk(spans: Map[int, Span](), limited: [], scanned: [])
+    mut w := Walk(spans: Map[int, Span](), limited: [], scanned: [], roots: Map[int, List[int]]())
     # The induction value runs from its start to below its bound.
     lo0 := const_of(f, defs, c.lo) else 0
     # At most how many passes the loop makes: its constant bound, else a
@@ -106,10 +110,19 @@ pub fn prove(
                 trip = LIMIT
         mut second := first
         if trip > 0 and widest <= (BIG - LIMIT) / trip
+            # An accumulator's span comes from the first pass's spans, so it
+            # depends on every scan those spans did.
+            mut seen_roots := List[int]()
+            for rv in first.roots.keys()
+                for r in first.roots[rv]
+                    if not seen_roots.contains(r)
+                        seen_roots.push(r)
             for a in accs
                 st := arg_span(f, defs, a.start, mut second, held, Map[int, int]())
                 if st.known
                     second.spans[a.p] = exact(st.lo + trip * a.lo, st.hi + trip * a.hi)
+                    if seen_roots.len() > 0
+                        second.roots[a.p] = seen_roots
             more := walk(f, defs, lp, order, held, data, mut second)
             if more.len() > sites.len() and (not tested or more.len() == checked_sites(f, lp))
                 w = second
@@ -130,6 +143,11 @@ pub fn prove(
         if sp.known
             lows[v] = sp.lo
             highs[v] = sp.hi
+            # A span with a non-negative low can size a list's reach (bce
+            # `reach`), which then relies on the scan too.
+            if sp.lo >= 0 and w.roots.contains(v)
+                for r in w.roots[v]
+                    add_root(mut w, r)
     Proven(
         sites: sites,
         limited: w.limited,
@@ -170,9 +188,25 @@ fn walk(
             if i.dst < 0 or f.vals[i.dst] != Ty.Int
                 continue
             r := span_of(f, defs, i, mut w, held, data)
+            mut rs := List[int]()
+            if i.op == "get"
+                if root := data.get(i.arg(0))
+                    rs.push(root)
+            elif r.safe and r.span.known and is_arith(i.op)
+                for q in 0..(if i.op == "neg" then 1 else 2)
+                    if more := w.roots.get(i.arg(q))
+                        for x in more
+                            if not rs.contains(x)
+                                rs.push(x)
+            if rs.len() > 0
+                w.roots[i.dst] = rs
             if r.safe and is_arith(i.op)
                 if i.site >= 0
                     sites.add("{b}:{k}")
+                    # The check was dropped on the strength of an element's
+                    # +-DATA span: the list needs its scan (native.bce.12).
+                    for x in rs
+                        add_root(mut w, x)
             w.spans[i.dst] = r.span
     sites
 
@@ -279,6 +313,10 @@ fn acc_step(f Func, defs List[Def], lp LoopInfo, spans Map[int, Span], p int, v 
         return top()
     exact(lo, hi)
 
+fn add_root(mut w Walk, root int)
+    if not w.scanned.contains(root)
+        w.scanned.push(root)
+
 fn is_arith(op str) bool
     op == "add" or op == "sub" or op == "mul" or op == "neg" or op == "div" or op == "rem"
 
@@ -291,8 +329,6 @@ fn span_of(f Func, defs List[Def], i Inst, mut w Walk, held List[bool], data Map
         # An element of a list the nest only reads, which the guard's scan
         # keeps within +-DATA (native.bce.12).
         if root := data.get(i.arg(0))
-            if not w.scanned.contains(root)
-                w.scanned.push(root)
             return verdict(true, exact(0 - DATA, DATA))
     if i.op != "add"
         and i.op != "sub"

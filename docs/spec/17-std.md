@@ -399,6 +399,34 @@ fn main() !
     fs.unmap(cache)                           # `cache` must not be read again
 ```
 
+**std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
+must `fd_close`; it is the primitive under `std.file`, which a program normally uses instead. `mode` 0 opens for
+reading, 1 creates the file or empties it, 2 creates it if missing and writes in place (nothing is emptied), 3 creates
+it if missing and adds at the end. A `mode` outside 0 to 3 traps. Failures are those of `read_range` and `write_bytes`
+(`not_found`, `permission`, `is_dir`). It acts the same on macOS, Linux and Windows. *(ADR 1341)*
+
+**std.fs.46** — `fd_read(fd int, path str, off int, len int) bytes ! IoError` returns up to `len` bytes of the file
+from byte `off`: fewer at the end of the file, none past it. It never allocates more than the file holds, and the
+result is a fresh `bytes`. A negative `off` or `len` traps. `path` only names the file in a failure. *(ADR 1341)*
+
+**std.fs.47** — `fd_write(fd int, path str, off int, data bytes) ! IoError` writes all of `data` at byte `off`; a
+negative `off` writes at the descriptor's own position, which for `mode` 3 is the end of the file. *(ADR 1341)*
+
+**std.fs.48** — `fd_close(fd int)` releases the descriptor and cannot fail. A second use of the descriptor is a
+program error; `std.file` never makes one. *(ADR 1341)*
+
+```ail norun rules=std.fs.45,std.fs.46,std.fs.47,std.fs.48
+use std.fs
+
+fn main() !
+    fd := fs.fd_open("out.bin", 1)?
+    fs.fd_write(fd, "out.bin", 0, b"abc")?
+    fs.fd_close(fd)
+    rd := fs.fd_open("out.bin", 0)?
+    print(fs.fd_read(rd, "out.bin", 1, 8)?.len())      # 2
+    fs.fd_close(rd)
+```
+
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
 value of `TMPDIR` when it is set and not empty, else `TEMP` when it is set and
 not empty, else `/tmp`. It does not check that the directory exists and never
@@ -2837,24 +2865,26 @@ fn main()
 ## Streaming files: `std.file`
 
 `use std.file` opens a file as a handle read or written a piece at a time;
-`std.fs` reads and writes whole files. The handles are written over
-`std.fs` (`read_range`, `write_at`, `append_bytes`), so they hold no operating-system
-resource and act the same on macOS, Linux and Windows. Both are `unique`
-(`own.uniq.1`). A failure is the `fs.IoError` of `std.fs` (`std.err.1`);
+`std.fs` reads and writes whole files. Each handle holds one descriptor from its
+open to its end (`fd_open`, `fd_read`, `fd_write`, `fd_close`, `std.fs.45` to
+`std.fs.48`), so a stream pays one open, not one per part, and acts the same on macOS,
+Linux and Windows. Both are `unique` (`own.uniq.1`). A failure is the `fs.IoError` of `std.fs` (`std.err.1`);
 misuse by the program (a negative offset or count, `seek` on an appending
-writer) traps. *(ADR 1071)*
+writer) traps. *(ADR 1071, ADR 1341)*
 
 **std.file.1** — `open(path str) Reader ! fs.IoError` opens `path` for reading
 at byte 0 and fails as `fs.read_range` does (`not_found`, `permission`,
 `is_dir`). `r.close()` ends the reader; a reader that goes out of scope ends
-too. No file is held open, so the file may be renamed or removed meanwhile.
-*(ADR 1071)*
+too, so a reader cannot leak its descriptor. The reader keeps the file it opened:
+renaming, removing or replacing the path meanwhile does not change what it reads
+(on Windows the system may refuse such a change while the file is open). A read
+after `close` fails with `fs.IoError`. *(ADR 1071, ADR 1341)*
 
 **std.file.2** — `r.read(n int) bytes ! fs.IoError` returns up to `n` bytes
 from the position and moves it past them. It returns fewer than `n` only when
 the file ends, and empty bytes at the end. A negative `n` traps. A read of
 262144 bytes or more is one read of the file, with no copy after it.
-*(ADR 1071)*
+*(ADR 1071, ADR 1341)*
 
 **std.file.3** — `r.read_exact(n int) bytes? ! fs.IoError` returns exactly `n`
 bytes, or `none` when fewer remain; then the position is unchanged, so a
@@ -2894,7 +2924,8 @@ each give `Writer ! fs.IoError`. `create` makes the file or empties it and
 writes from byte 0; `append` makes it when missing and adds at the end, each
 flush being one append, so several writers may add to one file; `update`
 makes it when missing, empties nothing and writes from byte 0 so that `seek`
-can patch it. They fail as `fs.write_bytes` does. *(ADR 1071)*
+can patch it. They fail as `fs.write_bytes` does. The file stays open from the
+call until `close` or `drop`. *(ADR 1071, ADR 1341)*
 
 **std.file.7** — `w.write(text str)`, `w.write_line(text str)` (adds `\n`) and
 `w.write_bytes(data bytes)`, each `! fs.IoError`, add to a buffer. At 65536
@@ -2909,16 +2940,21 @@ write position (bytes between the old end and a position past it are zero). A
 negative `pos`, or `seek` on a writer made by `append`, traps. *(ADR 1071)*
 
 **std.file.9** — `w.close() ! fs.IoError` flushes and ends the writer, and is
-the way to see a failure. A writer that goes out of scope is flushed by its
-`drop` (`own.uniq.3`) on every path, a trap included, but a `drop` cannot
-report a failure, so write `w.close()?` where the data matters. *(ADR 1071)*
+the way to see a failure, and closes the descriptor. A writer that goes out of scope is
+flushed and closed by its `drop` (`own.uniq.3`) on every path, a trap included, but a `drop`
+cannot report a failure, so write `w.close()?` where the data matters. *(ADR 1071, ADR 1341)*
 
 **std.file.10** — `w.sync() ! fs.IoError` flushes the writer and then asks the
 operating system to put the file on the disk (`fs.sync`, `std.fs.38`), so the
 data written so far survives a power failure. `close` and `drop` flush but do not
 sync. *(ADR 1098)*
 
-```ail norun rules=std.file.6,std.file.7,std.file.8,std.file.9,std.file.10
+**std.file.11** — A write to a handle goes to the file it opened, as with any open file.
+A writer made by `create` or `update` that is open when its path is removed keeps writing to
+the removed file without an error. A program that reads a file a writer is still buffering
+sees only what has been flushed (`std.file.7`). *(ADR 1341)*
+
+```ail norun rules=std.file.6,std.file.7,std.file.8,std.file.9,std.file.10,std.file.11
 use std.file
 
 fn main() !
