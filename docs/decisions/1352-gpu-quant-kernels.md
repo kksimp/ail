@@ -25,7 +25,7 @@ The arithmetic and indexing of the kernels are checked off a Mac by `tools/gpu/m
 `quant.ail` and runs it thread by thread in C++ against the sums of `type.bytes.25` (a stand-in for the Metal vector types;
 it does not compile MSL). `tests/cases/std_gpu_quant.ail` compares the real GPU with the CPU on a Mac.
 
-Slice 2 (rule std.gpu.17), after the M2 run of slice 1 (head, one token: Q4_0 70, Q8_0 53, Q4_K 67 GMAC/s against the CPU's
+Slice 2 (rule std.gpu.23), after the M2 run of slice 1 (head, one token: Q4_0 70, Q8_0 53, Q4_K 67 GMAC/s against the CPU's
 28, 37 and 24; eight tokens: Q4_K 86 against 19, but Q4_0 85 and Q8_0 60 behind the CPU's 108 and 111): `*_rows` kernels, the form
 the `block_u4i8` lane found fastest (4 rows a thread, 16-bit products, 130 against 85 GMAC/s). A thread is (group of `rpt` rows,
 block) and loops over the lanes, so the weights are loaded and unpacked once and the activations once for `rpt` rows. Q4_0
