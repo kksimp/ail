@@ -2231,6 +2231,19 @@ fn main() !
 
 **std.tls.4** — crypto primitive failures: a primitive's failure surfaces only as a TLS failure of kind `tls`, never as a separate error of its own. *(ADR 0360)*
 
+**std.tls.5** — session resumption: the TLS client keeps the session tickets (RFC 8446 section 4.6.1) a server sends and offers the newest unexpired one for the same host, peer address and ALPN choice on its next handshake (`psk_dhe_ke`, a binder over the hello). A server that accepts it skips the certificate exchange; one that ignores it or sends no tickets gets a full handshake, with the same checks as before. A ticket is used once, kept for at most the server's lifetime or 7 days, 2 per origin and 16 in all, and is dropped when a HelloRetryRequest follows. The cache is shared by every task, behind a lock. With `AIL_NET_DEBUG` set a line `tls: HOST resumed handshake` or `full handshake` names the outcome. 0-RTT early data is never sent. *(ADR 1339)*
+
+```ail norun rules=std.tls.5
+use std.net
+
+fn main() !
+    mut o := net.options()
+    o.headers["Connection"] = "close"
+    for _ in 0..2
+        r := net.request("GET", "https://example.com/", o)?
+        print(r.status)          # the second handshake resumes the first one's ticket
+```
+
 ```ail norun rules=std.net.27
 use std.net
 

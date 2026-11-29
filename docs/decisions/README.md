@@ -1111,3 +1111,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1331](1331-f16-stores-and-map-hints.md) | Half-precision stores (`push_f16_le`), `xs.dot_f16_le(b)` and `fs.will_need` for a model runner's KV cache *(delegated)* | Accepted | 2026-11-28 |
 | [1332](1332-std-lane-byte-lanes.md) | `std.lane`: fixed-width byte-lane values (ordinary std types, no syntax) so one AIL kernel covers every quantized format; plan in seven PRs *(delegated)* | Proposed | 2026-11-28 |
 | [1335](1335-sha256-hardware-kernels.md) | `hash.sha256` on SHA-NI and the ARM64 SHA2 extension, faster scalar path *(delegated)* | Accepted | 2026-11-28 |
+| [1339](1339-tls-session-resumption.md) | TLS 1.3 session resumption in the native client: tickets cached per origin, `psk_dhe_ke`, no 0-RTT *(delegated)* | Accepted | 2026-11-28 |
