@@ -37,6 +37,10 @@ describe, and Q4_K needs sub-block scales and the two nibble halves apart. The r
   `sdot` per column group and four tokens, no widening before the final 64-bit sums. The smull kernels stay for CPUs without the instructions.
 - **Traps** (`type.bytes.31`): `nb` from 1 to 1048576, rows inside `w`, `xt` over `nb` blocks of columns, at most 134217728 sums.
 - Experimental in 0.3. No new syntax or type.
+- **One lane (2026-11-29).** With `tw` 1 the methods call the same row kernels as `sums_q4_0`, `sums_q8_0` and `sums_q4_k`, so the
+  kernel time is equal. The cost that differs is the output: `block_*` stores every block's sum for the whole range, about 45% of the
+  weight bytes read for Q4_0, and a new list that size pays page faults on its first call. Use one reused list and ranges of 16 to 64
+  rows; measured on x86 (`tools/perfbench/micro/block_tw1.ail`, Q8_0 head, 248 MB) that is level with or faster than `sums_*`.
 
 ## Rejected alternatives
 
