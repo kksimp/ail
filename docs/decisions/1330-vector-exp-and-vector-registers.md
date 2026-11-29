@@ -64,6 +64,24 @@ This ADR does 2, 3 and 4. Item 1 is analysed below and left open.
   width in `Vec2`/`Vec4`, the parallel-move and spill code, and both backends.
 - Order: byte reads in `bce.ail`, then vector block parameters, then bounded reductions, then lane widths.
 
+## Amendment 2026-11-29: byte reads (first slice of item 1)
+
+Decided by: AI (delegated, ADR 0076).
+
+The test of a `bytes` read (type.bytes.15) is lowered as `0 <= at <= len - w` with a branch to a block that
+notes the length and traps, which `bce.ail` did not see (it knows `get`, `set` and `bounds`). It is now one more
+access of a versioned loop (native.bce.21): `at` is the counter, a fixed value, a constant or `a + i`, the
+guard tests `0 <= at` and `at + w <= len` for every pass the bound allows, and the copy jumps past the test and
+past the overflow check of `a + i`. The original loop is the fallback, so a trap names the same read and range.
+`AIL_OPT_OFF=bytesbce` keeps the tests.
+
+- **A dedicated loop-splitting pass** (a new file that clones the loop and runs it up to a computed limit) was
+  rejected: `bce.ail` already has the guard, the copy and the live-value plumbing, and the new reads need
+  only one more way to build a need.
+- **Reads through `b[i]`** (`rt.bytes_at`, trap kind 12) are not covered: they are a call, not a load.
+- Result: `s += a.u8(base + i) * b.i8(i)`, 512 KiB rows, 2000 rows: 0.466 s before, 0.331 s after. The loop is
+  not in lanes yet; vector block parameters, bounded integer reductions and narrow lanes (ADR 1332) follow.
+
 ## Rejected alternatives
 
 - **A fast path in the runtime kernel only** (`rt.vec_exp` on lists). Covers `exp` over a whole list, not

@@ -29,7 +29,8 @@ pub struct Target
     pub float_caller List[int]
     pub float_callee List[int]
     ## Callee-saved vector registers a `Vec2` or `Vec4` may also take (its whole register saved in the prologue):
-    ## no vector lives across a call, so only its register's save and restore matter (native.vec.5).
+    ## no vector lives in a register across a call (`Scan.assign` gives it slots), so only the save and restore
+    ## of the caller's value matter (native.vec.5).
     pub vec_callee List[int]
     ## The registers the first integer and float arguments arrive in.
     pub int_args List[int]
@@ -703,8 +704,13 @@ fn Scan.assign(mut self, v int, float bool, t Target)
     cross := self.crosses(v) or self.partner_crosses(v)
     mut pool := List[int]()
     if self.func.vals[v].is_vec()
-        # A `Vec2` never lives across a call (native.vec.3), and a callee-saved register keeps only its low
-        # half (AAPCS64) or is saved as one `float` (Windows x86-64).
+        # A vector live across a call lives in its stack slots: a callee keeps a vector register only in
+        # its low half (AAPCS64), or as one `float` (Windows x86-64), or not at all (System V), and may
+        # itself use the whole register for a `Vec4`. A vector may live in a register across a `push`: its
+        # slow path saves whole registers (ADR 1332).
+        if self.crosses(v)
+            self.loc[v] = self.slot_for(v)
+            return
         pool.extend(t.float_caller)
         pool.extend(t.vec_callee)
     elif float

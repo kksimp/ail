@@ -1,0 +1,40 @@
+## native.inline.2 on real std.lane values (ADR 1332 rule 5): a kernel takes its format's unpacker as a function value;
+## the copy made for each unpacker holds the lane values in vector registers. Results equal the scalar loop.
+fn unpack_lo(w lane.U8x32) lane.U8x32
+    w.bit_and(lane.U8x32.splat(15))
+
+fn unpack_hi(w lane.U8x32) lane.U8x32
+    w.shr(4)
+
+fn kernel(w bytes, n int, unpack fn(lane.U8x32) lane.U8x32) int
+    mut acc := lane.U8x32.splat(0)
+    mut at := 0
+    while at + 32 <= n
+        acc = acc.bit_xor(unpack(lane.U8x32.load(w, at)))
+        at += 32
+    mut r := 0
+    for v in acc.to_list()
+        r = r * 31 + v
+    r
+
+fn want(w bytes, n int, mask int, shift int) int
+    mut acc := [0 for _ in 0..32]
+    mut at := 0
+    while at + 32 <= n
+        for j in 0..32
+            acc[j] = acc[j] ^ (((w[at + j].to_int() >> shift) & mask))
+        at += 32
+    mut r := 0
+    for v in acc
+        r = r * 31 + v
+    r
+
+fn main()
+    mut raw := List[u8]()
+    for i in 0..256
+        raw.push_u8((i * 37 + 11) % 256)
+    w := bytes.from_list(raw)
+    k := 3
+    print(kernel(w, 256, unpack_lo) == want(w, 256, 15, 0))
+    print(kernel(w, 256, unpack_hi) == want(w, 256, 15, 4))
+    print(kernel(w, 256, |v lane.U8x32| v.bit_and(lane.U8x32.splat(k))) == want(w, 256, 3, 0))

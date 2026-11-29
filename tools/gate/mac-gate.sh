@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # The Mac gate in one command, printing only what failed (ADR 0842).
 #   tools/gate/mac-gate.sh [SUITE...]    from the repository root, on the branch under test
+#   tools/gate/mac-gate.sh --changed [BASE]  partial gate: only the suites tools/gate/changed-suites.sh names for the diff against
+#                                        BASE (default origin/main); FULL (any compiler, runtime, tools or unknown path) runs everything.
+#                                        The verdict says PARTIAL. Not for a seed, a tag or the release gate (ADR 0925).
 #   tools/gate/mac-gate.sh --failed      only the suites that were red in the last run (their gate_*.rc files); for a
 #                                        fix that touches nothing but what those suites read. The release gate is a full run.
 # Native only (ADR 0865): runs gate.ail's suites, which build and run everything with
@@ -40,10 +43,21 @@ export AIL_NATIVE_FRESH=1
 export AIL_FIX=0
 # check.tests.6 (ADR 1190): a suite's `ail check` checks only.
 export AIL_CHECK_TESTS=0
-jobs=${GATE_JOBS:-}
-case "$jobs" in '' | *[!0-9]* | 0) jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2); [ "$jobs" -gt "${GATE_JOBS_MAX:-4}" ] && jobs=${GATE_JOBS_MAX:-4} ;; esac
+# GATE_JOBS=N fixes the width. Otherwise it is dynamic (tools/gate/gate-width.sh): from free memory, the swap trend and the
+# load, between 1 and a ceiling of one per core, at most GATE_JOBS_MAX (default 6). The MLX training job is never touched.
+jobs=${GATE_JOBS:-}; dynamic=0
+case "$jobs" in '' | *[!0-9]* | 0)
+  dynamic=1; jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2); [ "$jobs" -gt "${GATE_JOBS_MAX:-6}" ] && jobs=${GATE_JOBS_MAX:-6} ;; esac
+# shellcheck source=tools/gate/gate-width.sh
+. tools/gate/gate-width.sh
+maxw=0; hold_ticks=0
 base=${TMPDIR:-/tmp}; base=${base%/}
 # `--failed`: the suites whose last run was red (a missing or non-zero .rc), before the old logs are cleared.
+if [ "${1:-}" = --changed ]; then
+  shift; b=origin/main; [ $# -gt 0 ] && { b=$1; shift; }
+  sel_list=$(tools/gate/changed-suites.sh "$b")
+  if [ "$sel_list" = FULL ]; then echo "changed paths need the FULL gate"; else set -- $sel_list; echo "PARTIAL gate: $*"; partial=1; fi
+fi
 rerun=""
 if [ "${1:-}" = --failed ]; then
   shift
@@ -55,6 +69,14 @@ if [ "${1:-}" = --failed ]; then
   [ -n "$rerun" ] || { echo "no red suites in the last run (logs in $out)"; exit 0; }
 fi
 rm -f "$out"/gate_*.log "$out"/gate_*.rc "$out"/gate_*.name "$out/times.unsorted"
+# GATE_PREBUILT_COMPILER=PATH (tools/gate/fanout.sh): the stage-1 native compiler was built once for this head and the
+# cache holds it (its build is the `selfhost1` check, recorded green in the cache manifest). Use it instead of building
+# it again: no `selfhost1` job runs here, and nativex reuses the copy.
+prebuilt=""
+if [ -n "${GATE_PREBUILT_COMPILER:-}" ]; then
+  [ -x "$GATE_PREBUILT_COMPILER" ] || { echo "RED GATE_PREBUILT_COMPILER=$GATE_PREBUILT_COMPILER isn't an executable"; exit 1; }
+  cp "$GATE_PREBUILT_COMPILER" "$out/native-compiler" && echo 0 >"$out/gate_selfhost1.rc" && prebuilt=1
+fi
 pids=""
 tag() { printf '%s' "$1" | tr '@/' '__'; } # a suite name as a file name: `cases@1/4` is `cases_1_4`
 start() { # start SUITE: in the background, under the 4800 second alarm
@@ -75,13 +97,20 @@ start() { # start SUITE: in the background, under the 4800 second alarm
   pids="$pids $!"
 }
 pool() { # pool WIDTH SUITE...
-  width=$1; shift; limit=1; pids=""
+  width=$1; shift; limit=1; pids=""; started_one=0
   while [ $# -gt 0 ] || [ -n "$pids" ]; do
     live=""; n=0
     for p in $pids; do
-      if kill -0 "$p" 2>/dev/null; then live="$live $p"; n=$((n+1)); else limit=$width; fi
+      if kill -0 "$p" 2>/dev/null; then live="$live $p"; n=$((n+1)); else started_one=1; fi
     done
     pids=$live
+    # After the first suite ends: the fixed width, or the dynamic one. A hold stops NEW starts only; no job is ever killed.
+    if [ "$started_one" = 1 ]; then
+      if [ "$dynamic" = 1 ] && [ "$width" -gt 1 ]; then
+        if gate_hold; then limit=$n; hold_ticks=$((hold_ticks+1)); else limit=$(gate_width "$width"); fi
+      else limit=$width; fi
+      [ "$n" -gt "$maxw" ] && maxw=$n
+    fi
     while [ $# -gt 0 ] && [ "$n" -lt "$limit" ]; do
       # A nativex shard waits for stage 1 (selfhost1) to finish, pass or fail; the other suites go on filling the pool.
       case "$1" in nativex*) if [ -n "$sel" ] && [ -f "$out/gate_selfhost1.name" ] && [ ! -f "$out/gate_selfhost1.rc" ]; then break; fi ;; esac
@@ -110,6 +139,7 @@ fi
 sel=""
 for s in $native_suites; do case "$s" in nativex*) sel=selfhost1 ;; esac; done
 case " $native_suites " in *" selfhost1 "*) sel="" ;; esac
+[ -z "$prebuilt" ] || sel=""
 # checkfuzz times 300 generated programs under one alarm: it runs alone after the pool, so the other suites' load can't
 # push it past the alarm (a red under load on 2026-11-15).
 late=""; early=""
@@ -139,14 +169,14 @@ if [ "$fullrun" = 1 ] && [ "$fails" = 0 ]; then
   logs=""
   for nf in "$out"/gate_*.name; do [ -f "$nf" ] || continue; t=${nf##*/gate_}; logs="$logs $out/gate_${t%.name}.log"; done
   # shellcheck disable=SC2086 # $logs is a list of paths without spaces ($TMPDIR has none on the gate hosts)
-  bad=$(cat $logs 2>/dev/null | grep -h '^SHARD ' | awk '{ split($3, a, "/"); k = $2; n[k] = a[2]; seen[k, a[1]]++; cnt[k]++; sum[k] += $7; tots[k] = tots[k] " " a[1] ":" $5; if ($7 == 0) zero[k] = zero[k] " " a[1]; if (!(k in tot)) tot[k] = $5; else if (tot[k] != $5) mism[k] = 1 }
-    END { for (k in n) { if (zero[k] != "") print k ": shard" zero[k] " ran 0 items"; if (cnt[k] != n[k] || sum[k] != tot[k] || mism[k]) print k ": " cnt[k] " of " n[k] " shards, ran " sum[k] " of " tot[k] " (totals, shard:total:" tots[k] ")"; for (j = 0; j < n[k]; j++) if (seen[k, j] != 1) print k ": shard " j " ran " seen[k, j] + 0 " times" } }')
+  bad=$(cat $logs 2>/dev/null | grep -h '^SHARD ' | awk -f tools/gate/shardcover.awk)
   if [ -n "$bad" ]; then fails=$((fails+1)); echo "RED shards do not cover their suite exactly once"; echo "$bad"; fi
 fi
 sort -rn "$out/times.unsorted" >"$out/times.log" 2>/dev/null; rm -f "$out/times.unsorted"
+[ "$dynamic" = 1 ] && echo "# gate workers: ceiling $jobs, most at once $maxw, new starts held $hold_ticks ticks" >>"$out/times.log"
 # Every native binary must start (dyld/kernel32 mix-ups once aborted all of them).
 if [ "$arith_ok" = 1 ]; then
   "$out/hello" >/dev/null 2>&1 || { fails=$((fails+1)); echo "RED native binaries do not start"; }
 else fails=$((fails+1)); echo "RED native build of arith.ail"; fi
-[ "$fails" = 0 ] && echo "GATE GREEN${skipped:+ (not run:$skipped)}" || echo "GATE RED ($fails failures); logs in $out"
+[ "$fails" = 0 ] && echo "GATE GREEN${partial:+ (PARTIAL: not a release gate)}${skipped:+ (not run:$skipped)}" || echo "GATE RED ($fails failures); logs in $out"
 exit $((fails > 0))
