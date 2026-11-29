@@ -1,11 +1,112 @@
 ## The multi-token Q4_0 block-sum kernel of `out.block_q4_0` (type.bytes.30, ADR 1344): `rt.vec_mq40` of
-## compiler/rt/native/bmq.ail, whose AIL body is its definition. Not assembled yet: while `is_mq40_kernel` is
-## false the AIL body runs.
+## compiler/rt/native/bmq.ail, whose AIL body is its definition. x0 = p, x1 = x, x2 = d, x3 = nb, x4 = rows,
+## x5 = tw (4, 8 or 16).
+##
+## Four tokens are a 16-byte vector (a word of 4 columns a token). The 16 nibble bytes of a row's block are split
+## (`and` with 0x0f in v4, `ushr` by 4) and 8 (v5) is taken off, so each is in -8..7. For each group of 4 columns the
+## 4 weight bytes are broadcast to the 4 words (`dup`), multiplied into the activations as bytes (`smull`, `smull2`:
+## halfwords, tokens 0 and 1, then 2 and 3) and added in pairs into word accumulators (`sadalp`): exact, a word
+## stays under 2^15 after the 8 groups. `addp` folds the two column pairs of a token and `sxtl`, `sxtl2` widen
+## the words to the 64-bit sums. Two rows (one for `tw` 16) share each load of the activations.
+## v0..v3 activations, v4 = 0x0f, v5 = 8, v16..v19 the weights of two rows (low nibbles, high nibbles),
+## v20 the broadcast, v21..v22 products, v24..v31 accumulators (row, chunk of 4 tokens, half of the pair) at
+## `24 + 2 * (row * chunks + chunk) + half`. x6 = bytes of a row of weights, x7 = the second row's weights,
+## x9 = bytes of a row of sums, x10 = the second row's sums, x11 = block counter, x12 = bytes of `x` a row.
 use codegen
 
 ## The kernels this file assembles.
 pub fn is_mq40_kernel(name str) bool
-    false
+    name == "rt.vec_mq40"
+
+## One block of `rows` rows, `chunks` chunks of 4 tokens.
+fn mq40_block(mut a Asm, chunks int, rows int, tw int)
+    for i in 0..2 * chunks * rows
+        a.vzero(24 + i)
+    for r in 0..rows
+        wp := if r == 0 then 0 else 7
+        a.ldur_q(20, wp, 2)
+        a.vand(16 + 2 * r, 20, 4)
+        a.vushr16b(17 + 2 * r, 20, 4)
+        a.vsub16b(16 + 2 * r, 16 + 2 * r, 5)
+        a.vsub16b(17 + 2 * r, 17 + 2 * r, 5)
+    for g in 0..8
+        for c in 0..chunks
+            a.ldr_q(c, 1, g * tw * 4 + 16 * c)
+        for r in 0..rows
+            a.vdup4_lane(20, 16 + 2 * r + g / 4, g % 4)
+            for c in 0..chunks
+                acc := 24 + 2 * (r * chunks + c)
+                a.vsmull8(21, 20, c)
+                a.vsmull8_hi(22, 20, c)
+                a.vsadalp(acc, 21)
+                a.vsadalp(acc + 1, 22)
+    for r in 0..rows
+        op := if r == 0 then 2 else 10
+        for c in 0..chunks
+            acc := 24 + 2 * (r * chunks + c)
+            a.vaddp4s(21, acc, acc + 1)
+            a.vsxtl2d(22, 21)
+            a.vsxtl2d_hi(23, 21)
+            a.str_q(22, op, 32 * c)
+            a.str_q(23, op, 32 * c + 16)
+
+## The loop over the rows in groups of `rows`, then over the `nb` blocks of each.
+fn mq40_rows(mut a Asm, chunks int, rows int, tw int, done int)
+    top := a.label()
+    blk := a.label()
+    a.bind(top)
+    a.cmp_ri(4, rows)
+    a.b_cond(3, done)
+    a.mov_rr(11, 3)
+    if rows == 2
+        a.alu_rr("add", 7, 0, 6)
+        a.alu_rr("add", 10, 2, 9)
+    a.bind(blk)
+    mq40_block(mut a, chunks, rows, tw)
+    a.alu_ri("add", 0, 0, 18)
+    a.alu_ri("add", 7, 7, 18)
+    a.alu_ri("add", 1, 1, 32 * tw)
+    a.alu_ri("add", 2, 2, 8 * tw)
+    a.alu_ri("add", 10, 10, 8 * tw)
+    a.alu_ri("sub", 11, 11, 1)
+    a.cbnz(11, blk)
+    a.alu_rr("sub", 1, 1, 12)
+    if rows == 2
+        a.alu_rr("add", 0, 0, 6)
+        a.alu_rr("add", 2, 2, 9)
+    a.alu_ri("sub", 4, 4, rows)
+    a.b(top)
+
+## The code for one `tw`: pairs of rows (one row at a time for 16 tokens), then a last single row.
+fn mq40_path(mut a Asm, chunks int, tw int, sh int, done int)
+    a.add_lsl(9, 31, 3, sh)
+    a.add_lsl(12, 31, 9, 2)
+    if tw == 16
+        mq40_rows(mut a, chunks, 1, tw, done)
+        return
+    one := a.label()
+    mq40_rows(mut a, chunks, 2, tw, one)
+    a.bind(one)
+    mq40_rows(mut a, chunks, 1, tw, done)
 
 pub fn gen_mq40_kernel(mut a Asm, name str)
-    unreachable("a64: no kernel {name} yet")
+    if name != "rt.vec_mq40"
+        unreachable("a64: no kernel {name} yet")
+    a.vmovi_0f(4)
+    a.vmovi_08(5)
+    a.add_lsl(6, 31, 3, 1)
+    a.add_lsl(6, 6, 3, 4)
+    done := a.label()
+    p8 := a.label()
+    p16 := a.label()
+    a.cmp_ri(5, 8)
+    a.b_cond(0, p8)
+    a.cmp_ri(5, 16)
+    a.b_cond(0, p16)
+    mq40_path(mut a, 1, 4, 5, done)
+    a.bind(p8)
+    mq40_path(mut a, 2, 8, 6, done)
+    a.bind(p16)
+    mq40_path(mut a, 4, 16, 7, done)
+    a.bind(done)
+    a.ret()
