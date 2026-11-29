@@ -1,0 +1,54 @@
+## The first experiment of kksimp/ail#1649: the cost of waiting. 197 products of a 256 x 1536 matrix with a
+## vector, run one at a time (a wait each) and run as one command buffer (one wait). Mac only.
+## `ail run tools/bench/gpu/waits.ail`; prints the two times and the largest difference between the results.
+use std.gpu
+
+fn source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void mv(device const float* w [[buffer(0)]], device const float* x [[buffer(1)]], device float* out [[buffer(2)]], constant int& cols [[buffer(3)]], uint r [[thread_position_in_grid]]) \{",
+        "    float acc = 0.0f;",
+        "    for (int c = 0; c < cols; c++) \{ acc += w[r * cols + c] * x[c]; }",
+        "    out[r] = acc;",
+        "}",
+    ]
+    lines.join("\n")
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    rows := 256
+    cols := 1536
+    reps := 197
+    mut ws := []
+    for i in 0..rows * cols
+        ws.push((i % 7).to_float() * 0.01)
+    mut xs := []
+    for c in 0..cols
+        xs.push(1.0 + (c % 3).to_float())
+    w := dev.buffer(rows * cols * 4)?
+    x := dev.buffer(cols * 4)?
+    w.write_f32(ws)
+    x.write_f32(xs)
+    mut outs := []
+    for _k in 0..reps
+        outs.push(dev.buffer(rows * 4)?)
+    p := dev.pipeline(source(), "mv")?
+    # Warm up: compile and first dispatch.
+    dev.run(p, [w, x, outs[0]], [cols], rows)?
+    t0 := time.mono_ns()
+    for k in 0..reps
+        dev.run(p, [w, x, outs[k]], [cols], rows)?
+    t1 := time.mono_ns()
+    mut jobs := []
+    for k in 0..reps
+        jobs.push(gpu.Job(p: p, bufs: [w, x, outs[k]], consts: [cols], n: rows))
+    dev.run_all(jobs)?
+    t2 := time.mono_ns()
+    one := (t1 - t0) / 1000
+    all := (t2 - t1) / 1000
+    print("device {dev.name()}")
+    print("{reps} products, one wait each: {one} us; one wait in all: {all} us")
+    print("first result {outs[0].read_f32(1)[0]}")

@@ -1,0 +1,50 @@
+# Block product of packed 4-bit weights and a block of tokens (ADR 1333): `out.block_u4i8(w, xt, rb, g, 0, rows)` over
+# 512 rows of 768 bytes (1,536 columns, 384 KiB, resident in the cache) in groups of 32 bytes (64 columns, an MLX group),
+# for 4, 8 and 16 token lanes, against `dot_u4i8` one token at a time. Prints the time of a pass and the billions of
+# multiply-adds a second, counting every lane. `ail build tools/perfbench/micro/block_u4.ail -o block_u4 && ./block_u4`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn tokens1(w bytes, x bytes, rows int, rb int, g int) int
+    mut t := 0
+    for row in 0..rows
+        for grp in 0..rb / g
+            t += w[row * rb + grp * g..row * rb + (grp + 1) * g].dot_u4i8(x[2 * grp * g..2 * (grp + 1) * g])
+    t
+
+fn main()
+    rb := 768
+    g := 32
+    rows := 512
+    w := fill(rows * rb, 3)
+    for t in [4, 8, 16]
+        acts := fill(t * 2 * rb, 5)
+        xt := acts.block_i8(2 * rb)
+        mut out := List[int]()
+        mut best := 1000000000000
+        for _r in 0..50
+            t0 := time.mono_ns()
+            out.block_u4i8(w, xt, rb, g, 0, rows)
+            t1 := time.mono_ns()
+            if t1 - t0 < best
+                best = t1 - t0
+        macs := rows * 2 * rb * t
+        print("{t} lanes: {best} ns a pass, {macs.to_float() / best.to_float()} GMAC/s ({out[5] % 7})")
+    x1 := fill(2 * rb, 7)
+    mut best1 := 1000000000000
+    mut keep := 0
+    for _r in 0..50
+        t0 := time.mono_ns()
+        keep += tokens1(w, x1, rows, rb, g)
+        t1 := time.mono_ns()
+        if t1 - t0 < best1
+            best1 = t1 - t0
+    macs1 := rows * 2 * rb
+    print("1 token with dot_u4i8: {best1} ns a pass, {macs1.to_float() / best1.to_float()} GMAC/s ({keep % 7})")
