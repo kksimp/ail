@@ -158,18 +158,21 @@ fn Lower.lane_obj(mut self, t Ty, x int) int
 ## `T.load(b, at)` of `U8x32` and `I8x32` (std.lane.3): when the 32 bytes at `at` are inside `b`, one `lload`; otherwise
 ## the call of the AIL body, which traps (a cold block, so the hot path has two compares and no call).
 fn Lower.lane_static(mut self, n str, name str, args List[ast.Arg], npos ast.Pos) Val?
-    if name != "load" or args.len() != 2 or not (n.ends_with(".U8x32") or n.ends_with(".I8x32"))
+    bcast := name == "bcast16"
+    if (name != "load" and not bcast) or args.len() != 2 or not (n.ends_with(".U8x32") or n.ends_with(".I8x32"))
+        return none
+    if bcast and not n.ends_with(".U8x32")
         return none
     for a in args
         if a.label != none or a.mutable
             return none
     b := lower_value(args[0].value, Ty.Bytes)?
     at := lower_value(args[1].value, Ty.Int)?
-    key := "{n}.load"
+    key := "{n}.{name}"
     if not sigs.contains(key)
         instance_method(key)
     sig := sigs.get(key) else return none
-    last := op("sub", [op("len", [b.id], Ty.Int), konst(32, Ty.Int)], Ty.Int)
+    last := op("sub", [op("len", [b.id], Ty.Int), konst(if bcast then 16 else 32, Ty.Int)], Ty.Int)
     fail := new_block()
     self.check(op("le", [konst(0, Ty.Int), at.id], Ty.Bool), fail)
     self.check(op("le", [at.id, last], Ty.Bool), fail)
@@ -179,7 +182,7 @@ fn Lower.lane_static(mut self, n str, name str, args List[ast.Arg], npos ast.Pos
     user_call(key, [b.id, at.id], sig.ret, npos, key)
     finish(unreachable_term())
     cur = good
-    x := op("lload", [b.id, op("add", [at.id, konst(16, Ty.Int)], Ty.Int)], Ty.Vec4)
+    x := op(if bcast then "lbcast16" else "lload", [b.id, op("add", [at.id, konst(16, Ty.Int)], Ty.Int)], Ty.Vec4)
     Val(id: self.lane_obj(sig.ret, x), ty: sig.ret)
 
 ## `lane.hsum8(a, b, c, d, e, f, g, h)` (std.lane.11): the eight vectors to one, as `lhsum8`.
