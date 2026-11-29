@@ -215,7 +215,8 @@ mode 1 (one plane) `acc += s * (sx * float(v) + cx) + b * xs`; modes 2 and 3 (Q4
 `acc += d * (sx * float(v) + cx)`; mode 4 (Q4_K) `acc += sx * (d * float(A) - dmin * float(B))`, with `v = s0 + 256 * s1 +
 65536 * s2`. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
 
-**std.gpu.12** — `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
+**std.gpu.12** — `ops.attn_fast` is `ops.attn` in four dispatches (scores, softmax, block dots, block sums; `scratch` is
+`heads * (maxn + hd * ((maxn + 15) / 16))` doubles) with the same numbers and far more threads. `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
 position `pos` of caches `kc` and `vc`; `ops.attn(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn)` is the CPU's attention
 over a half-precision cache: scores `q.dot_f16_le(k) * (1.0 / hd.sqrt())`, weights `exp(score - max) / sum` with the sum
 added in order, output the sum over blocks of 16 positions of the half-valued dot of the weights (`std.tensor.5`'s
