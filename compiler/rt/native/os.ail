@@ -393,11 +393,14 @@ fn os_fs_read_bytes(path str) str
 fn os_write_all(fd int, p int, n int) int
     mut done := 0
     while done < n
-        r := if target() == 3 then win_write(fd, p + done, n - done) else syscall(
+        # At most 64 MiB a call: on macOS, 64 MiB pieces ran a whole-file write
+        # in 667 to 800 ms where one call took 701 to 2,134 ms (ail#1663).
+        m := if n - done > 67108864 then 67108864 else n - done
+        r := if target() == 3 then win_write(fd, p + done, m) else syscall(
             os_pick(1, 64, 4),
             fd,
             p + done,
-            n - done,
+            m,
             0,
             0,
             0,
