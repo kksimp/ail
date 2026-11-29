@@ -79,8 +79,32 @@ fn bmq_run(kind int, out List[int], w str, wo int, xt str, nb int, span int)
         vec_mq40(p, x, d, nb, rows, tw)
     elif kind == 1
         vec_mq80(p, x, d, nb, rows, tw)
+    elif dotprod_ok() == 1
+        vec_mq4k_dp(p, x, d, nb, rows, tw)
     else
         vec_mq4k(p, x, d, nb, rows, tw)
+
+## 1 when the CPU has the dot product instructions (`sdot`) the kernel `vec_mq4k_dp` uses: ARM64 on macOS (every core
+## there has them) and on Linux when the kernel's AT_HWCAP has ASIMDDP (bit 20), as `sha_hw_ok` reads it. 0 elsewhere.
+fn dotprod_ok() int
+    t := target()
+    if t == 2
+        return 1
+    if t == 1
+        return dotprod_linux_arm()
+    0
+
+fn dotprod_linux_arm() int
+    mut e := os_envp()
+    while load64(e) != 0
+        e += 8
+    mut a := e + 8
+    while load64(a) != 0
+        if load64(a) == 16
+            caps := load64(a + 8)
+            return if caps.bit_and(1048576) == 1048576 then 1 else 0
+        a += 16
+    0
 
 ## The row kernel of `kind` over `nb` blocks at `p` and `q` into `d`.
 fn bq_run_at(kind int, p int, q int, nb int, d int)
@@ -123,6 +147,14 @@ fn vec_mq80(p int, x int, d int, nb int, rows int, tw int)
 ## The same for Q4_K super-blocks of 144 bytes (`nb` of 256 columns a row): `sumi` then `summs` of every token,
 ## `out[((r * nb + b) * 2 + h) * tw + l]`.
 fn vec_mq4k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref4k(p, x, d, nb, rows, tw)
+
+## `vec_mq4k` with the dot product instructions (assembled on ARM64 only, and only called when `dotprod_ok` is 1).
+fn vec_mq4k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref4k(p, x, d, nb, rows, tw)
+
+## The definition both kernels are checked against.
+fn bmq_ref4k(p int, x int, d int, nb int, rows int, tw int)
     for r in 0..rows
         for b in 0..nb
             w := p + (r * nb + b) * 144
