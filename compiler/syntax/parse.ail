@@ -65,10 +65,6 @@ struct Parser
     ## The operators of unparenthesized `else a OP b` fallbacks (`Program.else_ops`, expr.prec.1).
     else_ops List[ast.Pos]
     generic_names Set[str]
-    ## An interpolated part's parser: the enclosing parser's tokens and the index its part came from, so a local
-    ## of the function shadows a generic name inside the `{...}` too.
-    outer List[Token]
-    outer_at int
     ## Parsing an `ensures` condition, and its `old(e)` calls (contract.ens.3).
     in_ensures bool
     ## Statements a statement leaves behind for its block to add after it (`x = e else` and a block, err.else.8).
@@ -179,8 +175,6 @@ fn new_parser(tokens List[Token], generic List[str]) Parser
         asks: [],
         else_ops: [],
         generic_names: Set[str](),
-        outer: [],
-        outer_at: 0,
         in_ensures: false,
         after_stmts: [],
         olds: [],
@@ -3159,43 +3153,12 @@ fn Parser.type_args(mut self) List[ast.TypeRef]?
     self.expect_sym("]", "`]` or `,` in the type arguments", "gen.infer.2")?
     args
 
-## Whether the name just before the `[` at the cursor is a local of the enclosing
-## function: a parameter (`run List[int]`), a `run :=` binding or a `for run in`
-## variable written earlier in it. Such a name is indexed, not given type
-## arguments, although a generic `fn run[T]` exists (gen.infer.2).
-fn Parser.local_shadows(self, name str) bool
-    if shadowed_in(self.tokens, self.i - 2, name)
-        return true
-    self.in_interp and shadowed_in(self.outer, self.outer_at, name)
-
-## Whether `name` is bound by a token at or before `from`, back to the start of the function.
-fn shadowed_in(tokens List[Token], from int, name str) bool
-    mut j := from.min(tokens.len() - 1)
-    while j >= 0
-        t := tokens[j].tok
-        if tok_tag(t) == "kw" and tok_text(t) == "fn"
-            return false
-        if tok_tag(t) == "id" and tok_text(t) == name
-            nxt := if j + 1 < tokens.len() then tokens[j + 1].tok else t
-            prev := if j > 0 then tokens[j - 1].tok else t
-            if tok_tag(nxt) == "sym" and tok_text(nxt) == ":="
-                return true
-            if tok_tag(prev) == "kw" and (tok_text(prev) == "for" or tok_text(prev) == "mut")
-                return true
-            # A parameter: the name, then its type (`run List[int]`), after `(` or `,`.
-            if tok_tag(nxt) == "id"
-                and tok_tag(prev) == "sym"
-                and (tok_text(prev) == "(" or tok_text(prev) == ",")
-                return true
-        j -= 1
-    false
-
 ## Calls, fields, methods and indexing (expr.prec.1 level 1).
 fn Parser.postfix(mut self) ast.Expr?
     mut e := self.primary()?
     # `f[int](x)`, `Stack[int].new()`: type arguments after a generic name (gen.infer.2).
     if n := name_of(e)
-        if self.at_sym("[") and self.generic_names.contains(n) and not self.local_shadows(n)
+        if self.at_sym("[") and self.generic_names.contains(n)
             pos := name_pos(e)
             args := self.type_args()?
             e = ast.Expr.TypeArgs(name: n, args: args, pos: pos)
@@ -3595,8 +3558,6 @@ fn Parser.sub_expression(mut self, code List[Token]) ast.Expr?
     mut sub := new_parser(code, [])
     sub.in_interp = true
     sub.generic_names = self.generic_names
-    sub.outer = if self.in_interp then self.outer else self.tokens
-    sub.outer_at = if self.in_interp then self.outer_at else self.i
     sub.aliases = self.aliases
     sub.misnamed = self.misnamed
     e := sub.expression()
