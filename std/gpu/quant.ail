@@ -1,0 +1,58 @@
+## std.gpu.quant (spec std.gpu.14 to std.gpu.16; ADR 1352): the integer block kernels of the GGUF formats on Metal, as
+## `std.gpu` dispatches. Each kernel is the exact sum of `out.block_q4_0`, `out.block_q8_0` and `out.block_q4_k`
+## (type.bytes.30) for the same rows and the same `xt` (`acts.block_i8(k)`), integer math only, so the sums equal the
+## CPU's on every host. The weights of a matrix are uploaded once (`Device.upload`); a job writes a device buffer
+## that the next job reads, so a pass is one `Device.run_all`. Using these is the program's own choice, so `--accel`
+## is not involved (it stays the opt-in for the `par` offload, ADR 1322).
+
+use std.gpu
+
+## Q8_0 (std.gpu.14): one thread for one (row, block, lane). A block is 34 bytes (a 2-byte scale, then 32 `i8` weights),
+## read as 16-bit halves, since 34 is not a multiple of 4; the sum is `w * x` over its 32 weights. A lane's `i8` of
+## column `c` is at `(c / 4 * tw + lane) * 4 + c % 4` of `xt`, as in `block_i8`. `out[((row - r0) * nb + block) * tw + lane]`.
+Q8_0_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void q8_0(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& nb [[buffer(3)]], constant int& r0 [[buffer(4)]], constant int& tw [[buffer(5)]], uint i [[thread_position_in_grid]]) \{\n    uint lane = i % uint(tw);\n    uint rb = i / uint(tw);\n    uint block = rb % uint(nb);\n    ulong blk = ulong(rb) + ulong(r0) * ulong(nb);\n    device const ushort* wp = (device const ushort*)(w + blk * 34ul + 2ul);\n    uint xi = block * 8u * uint(tw) + lane;\n    int acc = 0;\n    for (uint k = 0; k < 8u; k++) \{\n        uint wv = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);\n        int4 p = int4(as_type<char4>(wv)) * int4(as_type<char4>(xt[xi + k * uint(tw)]));\n        acc += p.x + p.y + p.z + p.w;\n    }\n    out[i] = acc;\n}\n"
+
+## Q4_0 (std.gpu.14): one thread for one (row, block, lane). A block is 18 bytes (a 2-byte scale, then 16 bytes: weight
+## `j` the low nibble of byte `j`, weight `j + 16` the high one); the sum is `(nib - 8) * x` over its 32 weights.
+Q4_0_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void q4_0(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& nb [[buffer(3)]], constant int& r0 [[buffer(4)]], constant int& tw [[buffer(5)]], uint i [[thread_position_in_grid]]) \{\n    uint lane = i % uint(tw);\n    uint rb = i / uint(tw);\n    uint block = rb % uint(nb);\n    ulong blk = ulong(rb) + ulong(r0) * ulong(nb);\n    device const ushort* wp = (device const ushort*)(w + blk * 18ul + 2ul);\n    uint xi = block * 8u * uint(tw) + lane;\n    int acc = 0;\n    for (uint k = 0; k < 4u; k++) \{\n        uint wv = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);\n        int4 lo = int4(as_type<uchar4>(wv & 0x0F0F0F0Fu)) - int4(8);\n        int4 hi = int4(as_type<uchar4>((wv >> 4) & 0x0F0F0F0Fu)) - int4(8);\n        int4 p = lo * int4(as_type<char4>(xt[xi + k * uint(tw)])) + hi * int4(as_type<char4>(xt[xi + (k + 4u) * uint(tw)]));\n        acc += p.x + p.y + p.z + p.w;\n    }\n    out[i] = acc;\n}\n"
+
+## Q4_K (std.gpu.15): one thread for one (row, super-block, lane), 144 bytes a block, 16-byte aligned in an uploaded
+## matrix. It writes `sumi = sum_j sc[j] * dot_j` to `out[(rb * 2) * tw + lane]` and `summs = sum_j m[j] * xsum_j` to
+## `out[(rb * 2 + 1) * tw + lane]`, `rb = (row - r0) * nb + block`: the layout of `out.block_q4_k`. The 6-bit
+## scales and mins are unpacked as ggml's `get_scale_min_k4`.
+Q4_K_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic uint sbyte(uint s0, uint s1, uint s2, uint j) \{\n    uint s = j < 4u ? s0 : (j < 8u ? s1 : s2);\n    return (s >> (8u * (j & 3u))) & 255u;\n}\nkernel void q4_k(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& nb [[buffer(3)]], constant int& r0 [[buffer(4)]], constant int& tw [[buffer(5)]], uint i [[thread_position_in_grid]]) \{\n    uint lane = i % uint(tw);\n    uint rb = i / uint(tw);\n    uint block = rb % uint(nb);\n    ulong blk = ulong(rb) + ulong(r0) * ulong(nb);\n    device const uint* wu = (device const uint*)(w + blk * 144ul);\n    uint s0 = wu[1];\n    uint s1 = wu[2];\n    uint s2 = wu[3];\n    uint xi = block * 64u * uint(tw) + lane;\n    int sumi = 0;\n    int summs = 0;\n    for (uint j = 0; j < 8u; j++) \{\n        int sc;\n        int m;\n        if (j < 4u) \{\n            sc = int(sbyte(s0, s1, s2, j) & 63u);\n            m = int(sbyte(s0, s1, s2, j + 4u) & 63u);\n        } else \{\n            uint lo = sbyte(s0, s1, s2, j + 4u);\n            sc = int((lo & 15u) | ((sbyte(s0, s1, s2, j - 4u) >> 6) << 4));\n            m = int((lo >> 4) | ((sbyte(s0, s1, s2, j) >> 6) << 4));\n        }\n        uint shift = (j & 1u) * 4u;\n        device const uint* q = wu + 4u + (j >> 1) * 8u;\n        int dot = 0;\n        int xs = 0;\n        for (uint k = 0; k < 8u; k++) \{\n            int4 a = int4(as_type<uchar4>((q[k] >> shift) & 0x0F0F0F0Fu));\n            int4 x = int4(as_type<char4>(xt[xi + (j * 8u + k) * uint(tw)]));\n            int4 p = a * x;\n            dot += p.x + p.y + p.z + p.w;\n            xs += x.x + x.y + x.z + x.w;\n        }\n        sumi += sc * dot;\n        summs += m * xs;\n    }\n    out[(rb * 2u) * uint(tw) + lane] = sumi;\n    out[(rb * 2u + 1u) * uint(tw) + lane] = summs;\n}\n"
+
+## The pipeline of the Q8_0 kernel (std.gpu.14).
+pub fn q8_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q8_0_MSL, "q8_0")
+
+## The pipeline of the Q4_0 kernel (std.gpu.14).
+pub fn q4_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q4_0_MSL, "q4_0")
+
+## The pipeline of the Q4_K kernel (std.gpu.15).
+pub fn q4_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q4_K_MSL, "q4_k")
+
+## The dispatch of one of the kernels (std.gpu.16): traps unless `nb` is at least 1, `0 <= r0 <= r1` and `tw` is 1, 4, 8 or 16.
+fn job(p gpu.Pipeline, w gpu.Buffer, xt gpu.Buffer, out gpu.Buffer, nb int, r0 int, r1 int, tw int) gpu.Job
+    assert(nb >= 1 and r0 >= 0 and r0 <= r1, "std.gpu.16: need nb >= 1 and 0 <= r0 <= r1")
+    assert(tw == 1 or tw == 4 or tw == 8 or tw == 16, "std.gpu.16: tw is the lanes of xt: 1, 4, 8 or 16")
+    gpu.Job(p: p, bufs: [w, xt, out], consts: [nb, r0, tw], n: (r1 - r0) * nb * tw)
+
+## `out.block_q8_0(w, xt, nb, r0, r1)` as a dispatch for `Device.run_all` (std.gpu.14): `w` the uploaded matrix (rows of
+## `nb` blocks of 34 bytes), `xt` the uploaded `acts.block_i8(32 * nb)`, `out` a buffer of `(r1 - r0) * nb * tw` 32-bit
+## integers, `tw` the lanes of `xt` (1, 4, 8 or 16), written in the order of the CPU's `List[int]`
+## (`Buffer.read_sums`). `p` is `q8_0_pipeline(dev)`.
+pub fn q8_0_job(p gpu.Pipeline, w gpu.Buffer, xt gpu.Buffer, out gpu.Buffer, nb int, r0 int, r1 int, tw int) gpu.Job
+    job(p, w, xt, out, nb, r0, r1, tw)
+
+## `out.block_q4_0(w, xt, nb, r0, r1)` as a dispatch (std.gpu.14), with blocks of 18 bytes; `p` is `q4_0_pipeline(dev)`.
+pub fn q4_0_job(p gpu.Pipeline, w gpu.Buffer, xt gpu.Buffer, out gpu.Buffer, nb int, r0 int, r1 int, tw int) gpu.Job
+    job(p, w, xt, out, nb, r0, r1, tw)
+
+## `out.block_q4_k(w, xt, nb, r0, r1)` as a dispatch (std.gpu.15): `w` rows of `nb` super-blocks of 144 bytes, `xt` the
+## uploaded `acts.block_i8(256 * nb)`, `out` a buffer of `(r1 - r0) * nb * 2 * tw` integers, `sumi` then `summs` a block
+## as `type.bytes.30` lays them out; `p` is `q4_k_pipeline(dev)`.
+pub fn q4_k_job(p gpu.Pipeline, w gpu.Buffer, xt gpu.Buffer, out gpu.Buffer, nb int, r0 int, r1 int, tw int) gpu.Job
+    job(p, w, xt, out, nb, r0, r1, tw)

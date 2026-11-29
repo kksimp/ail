@@ -1126,5 +1126,6 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1345](1345-reader-read-into.md) | `Reader.read_into(buf, n)` and `fs.fd_read_into`: reading into a caller-owned `List[u8]` so a read loop reuses one buffer *(delegated)* | Accepted | 2026-11-29 |
 | [1349](1349-gpu-integer-kernels.md) | Integer kernels on Metal: `block_u4i8` as a `std.gpu` dispatch *(delegated)* | Accepted | 2026-11-29 |
 | [1354](1354-gpu-vulkan-spirv-linux.md) | `std.gpu` on Linux: a Vulkan host and an in-house SPIR-V emitter (`block_u4i8`) *(delegated)* | Accepted | 2026-11-29 |
+| [1352](1352-gpu-quant-kernels.md) | Q4_0, Q8_0 and Q4_K kernels on Metal as `std.gpu.quant` *(delegated)* | Accepted | 2026-11-29 |
 | [1348](1348-par-region-cache-and-spin.md) | Cheaper par regions, part 2: mid-size blocks from the thread cache, no clock on the way in, a spin that outlasts the gap, P-core pool on Apple Silicon (`conc.par.22`, `conc.par.24`) *(delegated)* | Accepted | 2026-11-29 |
 | [1350](1350-k-quant-block-sums.md) | `sums_q6_k`, `sums_q5_k`, `sums_q3_k`, `sums_q2_k` and the matching `block_*`: the block sums of the remaining GGUF K formats, read in place (`type.bytes.34`, `type.bytes.35`), experimental *(delegated)* | Accepted | 2026-11-29 |
