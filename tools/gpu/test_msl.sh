@@ -4,8 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$(mktemp -d)
-g++ -O1 -std=c++17 -o "$out/sf64" tools/gpu/test_sf64.cpp
-g++ -O1 -std=c++17 -pthread -o "$out/ops" tools/gpu/test_ops.cpp
+g++ -O1 -ffp-contract=off -std=c++17 -o "$out/sf64" tools/gpu/test_sf64.cpp
+g++ -O1 -ffp-contract=off -std=c++17 -pthread -o "$out/ops" tools/gpu/test_ops.cpp
 "$out/sf64"
 "$out/ops"
 python3 tools/gpu/gen_msl.py --check

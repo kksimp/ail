@@ -6,8 +6,6 @@
 //
 // Constants that are numbers arrive as two 32-bit halves (`lo`, `hi`): Device.run_all binds 32-bit integers.
 #ifdef __METAL_VERSION__
-#include <metal_stdlib>
-using namespace metal;
 #define OPS_ARGS uint i [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]
 #else
 #define OPS_ARGS uint i, uint lid, uint gid
