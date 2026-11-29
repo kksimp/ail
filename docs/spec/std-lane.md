@@ -51,13 +51,19 @@ exact except that the sum `2^31` (from `-32768 * -32768` twice) wraps to `-2^31`
 `j` is `acc[j]` plus the exact sum of `a[4j+t] * b[4j+t]` for `t` 0 to 3, wrapped as an `i32` lane (`vpdpbusd`,
 `usdot`). The products never saturate. *(ADR 1332)*
 
-**std.lane.11** — `I32x8.sum()` is the `int` sum of the eight lanes. `lane.hsum8(vs List[I32x8]) I32x8`, for a list of
-eight vectors, is the vector whose lane `j` is the sum of the lanes of `vs[j]`, wrapped as an `i32` lane; another
-length traps. *(ADR 1332)*
+**std.lane.11** — `I32x8.sum()` is the `int` sum of the eight lanes. `lane.hsum8(a, b, c, d, e, f, g, h)`, eight `I32x8`, is the `I32x8` whose lane `j` is the sum of the lanes of the `j`th argument,
+wrapped as an `i32` lane. *(ADR 1332)*
 
 **std.lane.12** — A lane value that is not kept in a vector register (stored in a list, passed to a function that is
 not inlined, or on a target without a lowering) is the struct of std.lane.1 and every operation on it is correct; it
 is slower. *(ADR 1332)*
+
+**std.lane.13** — `ail explain --lanes FILE` prints, for the program as the optimiser leaves it, each function that
+still has a lane value as a struct: one that takes or returns one and stays a call, with the reason (a loop, a cycle
+of calls, a call of a function value no copy was made for, more than 200 instructions, `main`, an address taken, the
+caller's call budget); and each lane struct object that was built and kept, with how it escapes (stored in a list or a
+struct, passed to a call that stayed a call, returned, or carried across a join). With none it prints that every lane
+value is in a vector register. It changes no code; the exit status is 0, or 1 when the program does not lower. *(ADR 1332)*
 
 ## Examples
 

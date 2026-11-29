@@ -19,6 +19,18 @@ pub fn q4k_scales(w bytes, at int) List[int]
         sc.push(m)
     sc
 
+## Scale `j` (0 to 7) of the super-block at byte `at`, without a list (the hot loops use this, not `q4k_scales`).
+pub fn q4k_sc(w bytes, at int, j int) int
+    if j < 4
+        return w[at + 4 + j].to_int() & 63
+    (w[at + 4 + j + 4].to_int() & 15) | ((w[at + 4 + j - 4].to_int() >> 6) << 4)
+
+## Min `j` (0 to 7) of the same super-block.
+pub fn q4k_mn(w bytes, at int, j int) int
+    if j < 4
+        return w[at + 4 + j + 4].to_int() & 63
+    (w[at + 4 + j + 4].to_int() >> 4) | ((w[at + 4 + j].to_int() >> 6) << 4)
+
 ## Scales carried in the multiply: nibbles times activations by `madd_u8i8` (a pair is at most 2 * 15 * 128, no
 ## saturation), then `madd_i16` against the scale in every lane, accumulated with `wrapping_add`, one `sum()` a
 ## super-block. `xs` is `common.block_sums(x, 32)`.
@@ -28,7 +40,6 @@ pub fn q4k_rows(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int]
     for r in 0..rows
         for s in 0..nsb
             at := (r * nsb + s) * 144
-            sm := q4k_scales(w, at)
             mut acc := lane.I32x8.splat(0)
             mut summs := 0
             for c in 0..4
@@ -36,10 +47,10 @@ pub fn q4k_rows(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int]
                 xb := s * 256 + 64 * c
                 p0 := v.bit_and(lo).madd_u8i8(lane.I8x32.load(x, xb))
                 p1 := v.shr(4).madd_u8i8(lane.I8x32.load(x, xb + 32))
-                acc = acc.wrapping_add(p0.madd_i16(lane.I16x16.splat(sm[2 * c])))
-                acc = acc.wrapping_add(p1.madd_i16(lane.I16x16.splat(sm[2 * c + 1])))
+                acc = acc.wrapping_add(p0.madd_i16(lane.I16x16.splat(q4k_sc(w, at, 2 * c))))
+                acc = acc.wrapping_add(p1.madd_i16(lane.I16x16.splat(q4k_sc(w, at, 2 * c + 1))))
             for j in 0..8
-                summs += sm[8 + j] * xs[8 * s + j]
+                summs += q4k_mn(w, at, j) * xs[8 * s + j]
             out.push(acc.sum())
             out.push(summs)
     out
@@ -52,7 +63,6 @@ pub fn q4k_rows_dot4(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int
     for r in 0..rows
         for s in 0..nsb
             at := (r * nsb + s) * 144
-            sm := q4k_scales(w, at)
             mut sumi := 0
             mut summs := 0
             for c in 0..4
@@ -60,9 +70,9 @@ pub fn q4k_rows_dot4(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int
                 xb := s * 256 + 64 * c
                 d0 := v.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xb), zero).sum()
                 d1 := v.shr(4).dot4_u8i8(lane.I8x32.load(x, xb + 32), zero).sum()
-                sumi += sm[2 * c] * d0 + sm[2 * c + 1] * d1
+                sumi += q4k_sc(w, at, 2 * c) * d0 + q4k_sc(w, at, 2 * c + 1) * d1
             for j in 0..8
-                summs += sm[8 + j] * xs[8 * s + j]
+                summs += q4k_mn(w, at, j) * xs[8 * s + j]
             out.push(sumi)
             out.push(summs)
     out

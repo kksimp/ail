@@ -873,7 +873,9 @@ fn http_exchange_on(
     # Any method is sent again, once, on a new connection when a pooled one
     # dies (reset or end of file) before a response byte, as browsers do
     # (ADR 0915). The body is a string held here, so it can be replayed.
-    again := true
+    # A request the server says it did not process (HTTP/2 GOAWAY, REFUSED_STREAM) is
+    # sent again too, once, on a request that is not itself the second try.
+    again := not fresh
     # HTTP/2 is offered by ALPN (ADR 0913) unless the body streams
     # (`net.open`) or `AIL_HTTP2=0`; a server that picks `http/1.1` gets the
     # HTTP/1.1 request below on the same connection. An idle HTTP/2
@@ -939,7 +941,7 @@ fn http_exchange_on(
             net_close(h)
             return 0
         if h2 and load64(load64(o + NET_TLS) + TS_ALPN) == 2
-            return h2_exchange(h, method, url, body, ctype, spec, next, u, key2, at, gate)
+            return h2_exchange(h, method, url, body, ctype, spec, next, u, key2, at, gate, again)
         dial_release(gate)
         why := if h2 then "" else " (h2 not offered)"
         net_debug("net: http/1.1 {method} {url}{why}")
