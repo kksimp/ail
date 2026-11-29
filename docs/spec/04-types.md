@@ -1744,6 +1744,8 @@ fn main()
     xt := bytes.from_list([(3).to_u8() for _k in 0..32]).concat(bytes.from_list([(2).to_u8() for _k in 0..32])).block_i8(32)
     ys.rows_q4_0(q, xt, [1.0, 0.5], [0.0, 0.0], 1, 0, 2)
     print(ys[2..])                       # sums 96 and 64: [96.0, 32.0, 96.0, 32.0]
+```
+
 **type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
 `out.sums_q2_k(w, x)` on a `List[int]` store the exact integer sums of a row of GGUF K-quant super-blocks `w` (256 weights
 each) against the `i8` activations `x` (256 bytes a block, `x[256b..256b + 256]` meets block `b`), as `type.bytes.25` does for

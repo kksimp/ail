@@ -369,8 +369,22 @@ fn rows_q(
     sxd := load64(list_addr(sx) + 16)
     cxd := load64(list_addr(cx) + 16)
     wp := str_addr(w) + 16 + wo
-    step := (ROWS_CHUNK / (tw * nb * per)).max(1)
+    mut step := (ROWS_CHUNK / (tw * nb * per)).max(1)
+    # Pairs of rows go to the fold kernel when there is one token: an even number of rows a pass.
+    if k == 1 and step > 1
+        step -= step % 2
     out := list_news(1)
+    blk := alloc_raw(112, KIND_ATOMIC)
+    store64(blk + 8, nb)
+    store64(blk + 24, 8 * per * tw)
+    store64(blk + 32, 8 * nb * per * tw)
+    store64(blk + 48, stride)
+    store64(blk + 56, sxd)
+    store64(blk + 64, if one then cxd else 0)
+    store64(blk + 72, if kind == 2 then 2 else if one then 0 else 1)
+    store64(blk + 88, 8 * nb)
+    store64(blk + 96, nb * stride)
+    store64(blk + 104, 8 * tw)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
@@ -378,7 +392,18 @@ fn rows_q(
         yq := list_addr(ys)
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)
-        for r in a..b
+        mut done := 0
+        if k == 1 and b - a >= 2
+            pairs := (b - a) / 2
+            store64(blk, o)
+            store64(blk + 16, pairs)
+            store64(blk + 40, wp + a * nb * stride)
+            store64(blk + 80, yo)
+            vec_fold_q(blk)
+            done = 2 * pairs
+            yo += 8 * done
+            o += 8 * nb * per * tw * done
+        for r in (a + done)..b
             bp := wp + r * nb * stride
             for j in 0..k
                 mut acc := 0.0
@@ -434,4 +459,41 @@ fn vec_fold_mlx(blk int)
             out += 8
         sums += 2 * rb
         sc += 16 * gpr
+    store64(blk + 80, out)
+
+## The fold of the sums of `block_q4_0`, `block_q8_0` and `block_q4_k` for one token and pairs of rows (the words of `blk`
+## are described in compiler/x64/kernels_fold.ail), as `vec_fold_mlx`: the definition of the assembled kernels.
+fn vec_fold_q(blk int)
+    mut sums := load64(blk)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    rb := load64(blk + 32)
+    mut wp := load64(blk + 40)
+    ws := load64(blk + 48)
+    sxd := load64(blk + 56)
+    cxd := load64(blk + 64)
+    mode := load64(blk + 72)
+    mut out := load64(blk + 80)
+    rw := load64(blk + 96)
+    sb := load64(blk + 104)
+    for _p in 0..load64(blk + 16)
+        for i in 0..2
+            mut acc := 0.0
+            for h in 0..nb
+                at := sums + rb * i + gb * h
+                bp := wp + rw * i + ws * h
+                d := rows_f16(bp)
+                sx := loadf(sxd + 8 * h)
+                if mode == 2
+                    sumi := load64(at).to_float()
+                    summs := load64(at + sb).to_float()
+                    acc = acc + sx * (d * sumi - rows_f16(bp + 2) * summs)
+                elif mode == 0
+                    acc = acc + d * (sx * load64(at).to_float() + loadf(cxd + 8 * h))
+                else
+                    acc = acc + d * sx * rows_v3(at, 0)
+            storef(out, acc)
+            out += 8
+        sums += 2 * rb
+        wp += 2 * rw
     store64(blk + 80, out)
