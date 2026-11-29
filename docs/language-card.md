@@ -92,7 +92,7 @@ fn main()
   `xs.append(x)` -> `xs.push(x)`; `xs + ys` -> `xs.concat(ys)`; `max(a, b)` -> `a.max(b)`; `range(0, n)` -> `0..n`;
   `insert` on a set -> `s.add(x)`; `m.contains_key(k)`, `m.has(k)` -> `m.contains(k)`; `m[k] else d` -> `m.get(k) else d`;
   `m.push(k, [x])` -> `m.push(k, x)`; `o.unwrap_or(d)`, `o ?? d` -> `o else d`; `is_some` on an optional -> `o != none`; `"0"` as a fill -> `'0'`;
-  a lone `"{"` -> `"\{"`; a missing `mut` is added.
+  a lone `"{"` -> `"\{"`; `{x:.2f}` -> `{x:.2}`; `if c: return x` -> two lines; `a, b := x, y` -> `a, b := (x, y)`; a missing `mut` is added.
 - `null` is `none`; an optional has no `map` or `unwrap` and no methods of its value: `v := x else d`, `if v := x`, `(x else d).len()`.
   `x?` hands the absence or failure to the caller, so it needs a function whose own result is `T?` or can fail; anywhere else write `else`.
 - A range has no `rev`, `step_by` or third bound. Count down or by a step with `while` (`mut i := n - 1`, `while i >= 0`, `i -= 1`);
@@ -169,7 +169,7 @@ n += 1           # also -= *= /= %=
 - A local can't have the name of a type or a constant (expr.bind.5); a function's, module's or (in a method) field's name it hides
   to the end of its block: `qty := qty(s)`, then `self.qty` (trait.method.7).
 - A local takes no type annotation (not `idx: List[int] = ...`): an empty value is typed by its first use
-  (`mut out := []`, `mut best := none`, typed by `best = v`, and only `best == none` may come before; a `{}` by `m[k] = v`, `m.add(x)`, `m.push(k, x)` or `m.get_or(k, d)`; `m.contains(k)` first only tests; `m[k] = (m.get(k) else d) + v` types it too) or names its type, `List[int]()`, `Map[str, int]()`.
+  (`mut out := []`, `mut best := none`, typed by `best = v`, and only `best == none` or `best else 0` may come before; a `{}` by `m[k] = v`, `m.add(x)`, `m.push(k, x)` or `m.get_or(k, d)`; `m.contains(k)` first only tests; `m[k] = (m.get(k) else d) + v` types it too) or names its type, `List[int]()`, `Map[str, int]()`.
 
 ## Control flow
 
@@ -456,13 +456,15 @@ fn total(items List[store.Item]) int     # another module's names are always qua
 - `pub` goes before `fn`, `struct`, `enum`, `trait`, `type`, a constant, a method (`pub fn Item.total(self)`) and a
   struct field; never before a variant, a local or a function inside `impl` (mod.vis.1, mod.vis.2).
 - A module is not a value: after `use parse`, call `parse.parse(line)`; types are `parse.Event`, variants
-  `parse.Kind.Add`, or bare `Add` where the type is known (`e.kind == Add`). No importing of single names (mod.use.2).
+  `parse.Kind.Add`, or bare `Add` where the type is known (`e.kind == Add`). No importing of single names (mod.use.2):
+  `from parse import Event`, `use parse.Event` and `parse::Event` are rewritten to `use parse` and `parse.Event`.
 - A local may take an imported module's name (`out`, `parse`) and hides the module to the end of its block (std.use.3).
 - No standard module needs `use`: `fs`, `io`, `env`, `csv`, `bigint`, `args`, `date`, `log` and the rest are in scope
   under their last name; `use std.NAME` stays valid. Parts of a module keep `use` (`use std.net.websocket`, `use std.db.redis`;
   the list is in std.use.1, std.use.4).
 - To split a file, run `ail mv Item load store` in the program's directory: it moves the named functions, types and
   constants into module `store` (making `store/store.ail` if needed) and fixes `pub`, qualifiers and `use` lines (mv.run.1).
+  `examples/inventory/` is a program of three modules.
 
 ## Closures and function values
 

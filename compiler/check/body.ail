@@ -675,7 +675,8 @@ fn Checker.let_stmt(mut self, n str, at ast.Pos, mutable bool, value ast.Expr, o
             ))
         return
     mut vt := Ty.Unit
-    if otherwise != none
+    if o := otherwise
+        self.settle_by_fallback(value, o)
         open := self.pending_get_name(value)
         vt = self.else_value(value, otherwise)
         self.fix_get_else(open, value, otherwise)
@@ -1150,7 +1151,7 @@ fn Checker.unsettled(mut self, k int, at ast.Pos)
             "type.opt.9",
             at,
             "the type of `{p.name}` isn't known yet",
-            "its first assignment should fix it, such as `{p.name} = e`",
+            "nothing says what `{p.name}` holds yet: assign it first (`{p.name} = e`), or read it with a fallback (`{p.name} else 0`), which types it; `{p.name} == none` tests it",
         )
         locals[p.index].ty = Ty.Unknown
         return
@@ -1548,8 +1549,14 @@ fn Checker.settle_by_assign(mut self, target ast.Expr, op ast.BinOp?, value ast.
         Name(n, _) =>
             if op != none
                 return
-            k := self.pending_of(n) else return
+            if self.pending_of(n) == none
+                return
+            # A value that reads the local itself (`x = x else 5`) is checked as any other use (type.opt.9).
+            if mentions_name(value, n)
+                self.settle_own_fallback(value)
+                return
             vt := self.quiet_type(value)
+            k := self.pending_of(n) else return
             if pending[k].opt
                 # type.opt.9: the first value gives `T?` (type.opt.5).
                 if vt != Ty.Unknown and vt != Ty.Unit and vt != Ty.Never
