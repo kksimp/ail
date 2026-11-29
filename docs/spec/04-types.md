@@ -1631,7 +1631,7 @@ kind (`type.bytes.15`) would, and give them as a list: `List[float]`, `List[f32]
 exactly), `List[int]` and `List[int]` (each sign-extended). `at` and `n` are `int`; the read traps, as the
 slice `at..at + n * w` would (`type.bytes.4`), unless `0 <= at`, `0 <= n` and `at + n * w <= b.len()`. `n == 0`
 gives an empty list. On every target (all are little-endian) `f64s_le` and `i64s_le` are one block copy.
-*(ADR 1340)*
+*(ADR 1337)*
 
 ```ail rules=type.bytes.26
 fn main()
@@ -1645,7 +1645,7 @@ fn main()
 **type.bytes.27** — *(experimental)* `out.push_f64s_le(xs)`, `out.push_f32s_le(xs)` and `out.push_i64s_le(xs)`
 on a `List[u8]` add the little-endian bytes of every element of a `List[float]`, a `List[f32]` and a `List[int]`:
 8, 4 and 8 bytes each, so `xs.len() * 8` (or `* 4`) bytes in all, the same as `push_f64_le` (`push_f32_le`,
-`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1340)*
+`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1337)*
 
 ```ail rules=type.bytes.27
 fn main()

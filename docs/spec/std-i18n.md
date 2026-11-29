@@ -27,7 +27,8 @@ fn main()
 
 **std.i18n.2** — `c.tr(msgid)` is the translation of `msgid`, or `msgid` itself when the catalog has none or the
 translation is empty. The source text is the key, so an untranslated program still reads correctly.
-`c.lookup("", msgid)` gives `str?` when the caller needs to know. *(ADR 1273)*
+`c.lookup("", msgid)` gives `str?` when the caller needs to know, and `c.lookup_n(ctx, msgid, n)` the plural form
+for the count `n` (`std.i18n.4`) the same way. *(ADR 1273)*
 
 ```ail rules=std.i18n.2
 fn main()
