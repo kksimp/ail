@@ -153,3 +153,71 @@ fn main()
     m := Lin(rows: 2, cols: 2)
     print(mv([1.0, 2.0, 3.0, 4.0], m, [1.0, 1.0]))
 ```
+
+**std.gpu.10** — `use std.gpu.ops` *(experimental)*: the ops of a decode token with the CPU's bits. A number is 8 bytes of
+binary64 in a device buffer (`Buffer.write_f64(xs)`, `Buffer.read_f64(n)`, `gpu.f64_halves(x)` for a scalar constant).
+Metal has no `double`, so the kernels do each operation in software on the bit pattern (`tools/gpu/msl/sf64.h`): add,
+subtract, multiply, divide, square root, comparison, conversion from integers, halves and bfloat16, and `exp` (fdlibm's, as
+`x.exp()` computes it on every host). Each rounds to nearest even and is never fused, so a result equals the CPU's
+expression operation for operation. `gpuops.open(dev)` compiles the library once (`Device.library(source)`,
+`Library.pipeline(dev, entry)`). An op is a `gpu.Job`; `Job.tg` is its threadgroup size (0: the widest allowed up to `n`; a
+size the pipeline does not allow is a `GpuError` that starts `std.gpu.10`). `ops.rms(x, w, y, n, eps, mode)` is
+`y[i] = x[i] * k * w[i]` with `k = 1.0 / (ss / n + eps).sqrt()` and `ss` added in order (mode 0) or as `x.dot(x)` (mode 1,
+`std.tensor.5`'s order); `ops.rope(v, cs, sn, heads, hd)` rotates in place; `ops.add(a, b, out, n)` and
+`ops.swiglu(g, u, out, n)` (`g / (1.0 + (-g).exp()) * u`) are elementwise. *(ADR 1351)*
+
+**std.gpu.11** — `ops.fold(sums, sc, bi, sx, cx, xs, out, rows, groups, tw, lanes, mode, pstride, scales, sfmt)` is the
+finished double of each (row, lane) from the 32-bit sums of an integer kernel (`block_u4i8` or another), added over the
+groups of the row in order with the CPU's expression: mode 0 (MLX 4-bit, three planes) `acc += s * sx * float(v) + b * xs`;
+mode 1 (one plane) `acc += s * (sx * float(v) + cx) + b * xs`; modes 2 and 3 (Q4_0, Q8_0) `acc += d * sx * float(v)` and
+`acc += d * (sx * float(v) + cx)`; mode 4 (Q4_K) `acc += sx * (d * float(A) - dmin * float(B))`, with `v = s0 + 256 * s1 +
+65536 * s2`. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
+
+**std.gpu.12** — `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
+position `pos` of caches `kc` and `vc`; `ops.attn(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn)` is the CPU's attention
+over a half-precision cache: scores `q.dot_f16_le(k) * (1.0 / hd.sqrt())`, weights `exp(score - max) / sum` with the sum
+added in order, output the sum over blocks of 16 positions of the half-valued dot of the weights (`std.tensor.5`'s
+order); `ops.argmax(x, out, n)` writes the index of the first largest number. *(ADR 1351)*
+
+**std.gpu.13** — The ops are explicit: using them is the program's choice, `--accel` is not involved, and no op changes
+a result of the CPU. `tools/gpu/test_msl.sh` runs the software arithmetic against hardware doubles and every kernel
+against the CPU's expression with no GPU. *(ADR 1351)*
+
+```ail rules=std.gpu.10,std.gpu.12,std.gpu.13 norun
+use std.gpu
+use std.gpu.ops
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    ops := gpuops.open(dev)?
+    x := dev.buffer(8 * 4)?
+    w := dev.buffer(8 * 4)?
+    y := dev.buffer(8 * 4)?
+    x.write_f64([1.0, 2.0, 3.0, 4.0])
+    w.write_f64([1.0, 1.0, 1.0, 1.0])
+    dev.run_all([ops.rms(x, w, y, 4, 0.000001, 0)])?
+    print(y.read_f64(4))
+```
+
+```ail rules=std.gpu.11 norun
+use std.gpu
+use std.gpu.ops
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    ops := gpuops.open(dev)?
+    sums := dev.buffer(4)?
+    sc := dev.buffer(2)?
+    bi := dev.buffer(2)?
+    sx := dev.buffer(8)?
+    cx := dev.buffer(8)?
+    xs := dev.buffer(8)?
+    out := dev.buffer(8)?
+    s := gpuops.FoldScales(soff: 0, srow: 1, sgrp: 1, boff: 0, brow: 1, bgrp: 1)
+    dev.run_all([ops.fold(sums, sc, bi, sx, cx, xs, out, 1, 1, 1, 1, 1, 1, s, 0)])?
+    print(out.read_f64(1))
+```
