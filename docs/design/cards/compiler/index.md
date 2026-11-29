@@ -6,7 +6,7 @@ ast  200 items
 attachcli  25 items
 budget  28 items
 cheader  55 items
-check  653 items
+check  655 items
 checktests  30 items
 codegen  57 items
 derive  45 items
@@ -27,4 +27,4 @@ scaffold  9 items
 std.args  40 items
 syntax  156 items
 watch  5 items
-x64  195 items
+x64  197 items
