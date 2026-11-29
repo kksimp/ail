@@ -1,0 +1,114 @@
+## `rt.vec_fold_mlx(blk)` (ADR 1346): the fold of the integer sums of `block_u4i8` with the scales of an MLX row, one token,
+## two rows at a time. The definition is the AIL body in compiler/rt/native/rows.ail; the words of `blk` are described in
+## compiler/x64/kernels_fold.ail. Per row `acc = 0.0`, then per group `acc = acc + term`, every multiply and add rounded on
+## its own (`fmul` and `fadd`, never `fmadd`), so the result is the AIL one bit for bit. With `blk[64]` not 0 the term is
+## `s * (sx * v + cx) + z * xs`; with 0 it is `s * sx * v + z * xs` with `v = s0 + 256 * s1 + 65536 * s2` (wrapping).
+## x0 = blk, x1 and x2 = the sums of the two rows, x3 and x4 = their scales, x5 and x6 = their biases, x7 = sx, x9 = cx,
+## x10 = xs, x11 = the index of the group in the lists (in doubles), x12 = the byte offset of its sums, x13, x16 and x17
+## scratch; d0 and d1 the sums of the rows, d2 to d7 scratch.
+use codegen
+
+pub fn is_fold_kernel(name str) bool
+    name == "rt.vec_fold_mlx"
+
+pub fn gen_fold_kernel(mut a Asm, name str)
+    fold_mlx(mut a)
+
+fn fold_mlx(mut a Asm)
+    a.ldr(1, 0, 0)
+    a.ldr(16, 0, 32)
+    a.alu_rr("add", 2, 1, 16)
+    a.ldr(3, 0, 40)
+    a.ldr(16, 0, 88)
+    a.alu_rr("add", 4, 3, 16)
+    a.ldr(17, 0, 48)
+    a.alu_rr("add", 5, 3, 17)
+    a.alu_rr("add", 6, 4, 17)
+    a.ldr(7, 0, 56)
+    a.ldr(9, 0, 64)
+    a.ldr(10, 0, 72)
+    pair := a.label()
+    one := a.label()
+    three := a.label()
+    next := a.label()
+    a.bind(pair)
+    a.mov_ri(11, 0)
+    a.mov_ri(12, 0)
+    a.scvtf(0, 31)
+    a.scvtf(1, 31)
+    a.cbnz(9, one)
+    # Three lanes: v = s0 + (s1 << 8) + (s2 << 16), term = s * sx * v + z * xs.
+    a.bind(three)
+    a.ldr_d_idx(2, 7, 11)
+    a.ldr_d_idx(4, 10, 11)
+    fold_row3(mut a, 1, 3, 5, 0)
+    fold_row3(mut a, 2, 4, 6, 1)
+    fold_step(mut a, three)
+    a.b(next)
+    # One lane: term = s * (sx * v + cx) + z * xs.
+    a.bind(one)
+    a.ldr_d_idx(2, 7, 11)
+    a.ldr_d_idx(3, 9, 11)
+    a.ldr_d_idx(4, 10, 11)
+    fold_row1(mut a, 1, 3, 5, 0)
+    fold_row1(mut a, 2, 4, 6, 1)
+    fold_step(mut a, one)
+    a.bind(next)
+    a.ldr(16, 0, 80)
+    a.str_d(0, 16, 0)
+    a.str_d(1, 16, 8)
+    a.alu_ri("add", 16, 16, 16)
+    a.str(16, 0, 80)
+    a.ldr(16, 0, 32)
+    a.alu_rr("add", 16, 16, 16)
+    a.alu_rr("add", 1, 1, 16)
+    a.alu_rr("add", 2, 2, 16)
+    a.ldr(16, 0, 88)
+    a.alu_rr("add", 16, 16, 16)
+    for r in [3, 4, 5, 6]
+        a.alu_rr("add", r, r, 16)
+    a.ldr(16, 0, 16)
+    a.alu_ri("sub", 16, 16, 1)
+    a.str(16, 0, 16)
+    a.cbnz(16, pair)
+    a.ret()
+
+## The end of a group: the sums' offset moves on by `blk[24]`, the index by one, and back to `top` until `blk[8]` groups.
+fn fold_step(mut a Asm, top int)
+    a.ldr(16, 0, 24)
+    a.alu_rr("add", 12, 12, 16)
+    a.alu_ri("add", 11, 11, 1)
+    a.ldr(16, 0, 8)
+    a.cmp_rr(11, 16)
+    a.b_cond(NE, top)
+
+## One row of a group, three lanes: `p` the sums, `s` the scales, `z` the biases, `acc` the sum register.
+fn fold_row3(mut a Asm, p int, s int, z int, acc int)
+    a.alu_rr("add", 13, p, 12)
+    a.ldr(16, 13, 0)
+    a.ldr(17, 13, 8)
+    a.add_lsl(16, 16, 17, 8)
+    a.ldr(17, 13, 16)
+    a.add_lsl(16, 16, 17, 16)
+    a.scvtf(5, 16)
+    a.ldr_d_idx(7, s, 11)
+    a.fop("fmul", 7, 7, 2)
+    a.fop("fmul", 7, 7, 5)
+    a.ldr_d_idx(6, z, 11)
+    a.fop("fmul", 6, 6, 4)
+    a.fop("fadd", 7, 7, 6)
+    a.fop("fadd", acc, acc, 7)
+
+## One row of a group, one lane.
+fn fold_row1(mut a Asm, p int, s int, z int, acc int)
+    a.alu_rr("add", 13, p, 12)
+    a.ldr(16, 13, 0)
+    a.scvtf(5, 16)
+    a.fop("fmul", 5, 5, 2)
+    a.fop("fadd", 5, 5, 3)
+    a.ldr_d_idx(6, s, 11)
+    a.fop("fmul", 5, 5, 6)
+    a.ldr_d_idx(6, z, 11)
+    a.fop("fmul", 6, 6, 4)
+    a.fop("fadd", 5, 5, 6)
+    a.fop("fadd", acc, acc, 5)

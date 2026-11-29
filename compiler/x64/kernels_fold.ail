@@ -1,0 +1,126 @@
+## `rt.vec_fold_mlx(blk)` (ADR 1346): the fold of the integer sums of `block_u4i8` with the scales of an MLX row, one
+## token, two rows at a time. The definition is the AIL body in compiler/rt/native/rows.ail: per row `acc = 0.0`, then per
+## group `acc = acc + term`, every multiply and add rounded on its own (no fused multiply-add), so the result is the AIL
+## one bit for bit. With `blk[64]` (the `cx` list) not 0 the term is `s * (sx * v + cx) + z * xs` with `v` the group's
+## sum as a double; with 0 it is `s * sx * v + z * xs` with `v = s0 + 256 * s1 + 65536 * s2` of the three lanes (wrapping).
+## The words of `blk`: 0 the sums of row 0, 8 the groups of a row, 16 the pairs of rows, 24 the bytes from a group's sums to
+## the next, 32 from a row's to the next, 40 the scales as doubles (rows by groups), 48 the bytes from the scales to the
+## biases, 56 `sx`, 64 `cx` (0 for the three lane form), 72 `xs`, 80 the doubles out (advanced), 88 `8 * groups`.
+## rdi = blk, rsi and rdx = the sums of the two rows, rcx and r8 = their scales, r9 and r10 = their biases, r11 = sx,
+## rbx = cx, r12 = xs, r13 = the byte index of the group in the lists, r14 = the byte index of its sums; rax and r15
+## scratch, xmm0 and xmm1 the sums of the rows, xmm2 to xmm5, xmm14 and xmm15 scratch.
+use codegen
+
+## The registers of the extended set the assembler has no name for here (their numbers in instructions).
+F12 := 12
+F13 := 13
+F14 := 14
+F15 := 15
+
+pub fn is_fold_kernel(name str) bool
+    name == "rt.vec_fold_mlx"
+
+pub fn gen_fold_kernel(mut a Asm, name str)
+    fold_mlx(mut a)
+
+fn fold_mlx(mut a Asm)
+    for r in [RBX, F12, F13, F14, F15]
+        a.push(r)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rr(RDX, RSI)
+    a.alu_rm("add", RDX, at(RDI, 32))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rr(R8, RCX)
+    a.alu_rm("add", R8, at(RDI, 88))
+    a.mov_rr(R9, RCX)
+    a.alu_rm("add", R9, at(RDI, 48))
+    a.mov_rr(R10, R8)
+    a.alu_rm("add", R10, at(RDI, 48))
+    a.mov_rm(R11, at(RDI, 56))
+    a.mov_rm(RBX, at(RDI, 64))
+    a.mov_rm(F12, at(RDI, 72))
+    pair := a.label()
+    one := a.label()
+    three := a.label()
+    next := a.label()
+    a.bind(pair)
+    a.alu_rr("xor", F13, F13)
+    a.alu_rr("xor", F14, F14)
+    a.vpd_rrr(87, 0, 0, 0)
+    a.vpd_rrr(87, 1, 1, 1)
+    a.alu_ri("cmp", RBX, 0)
+    a.jcc(CC_NE, one)
+    # Three lanes: v = s0 + (s1 << 8) + (s2 << 16), term = s * sx * v + z * xs.
+    a.bind(three)
+    a.vmovsd_rm(2, at_index(R11, F13, 1, 0))
+    a.vmovsd_rm(4, at_index(F12, F13, 1, 0))
+    fold_row3(mut a, RSI, RCX, R9, 0)
+    fold_row3(mut a, RDX, R8, R10, 1)
+    a.alu_rm("add", F14, at(RDI, 24))
+    a.alu_ri("add", F13, 8)
+    a.alu_rm("cmp", F13, at(RDI, 88))
+    a.jcc(CC_NE, three)
+    a.jmp(next)
+    # One lane: term = s * (sx * v + cx) + z * xs.
+    a.bind(one)
+    a.vmovsd_rm(2, at_index(R11, F13, 1, 0))
+    a.vmovsd_rm(3, at_index(RBX, F13, 1, 0))
+    a.vmovsd_rm(4, at_index(F12, F13, 1, 0))
+    fold_row1(mut a, RSI, RCX, R9, 0)
+    fold_row1(mut a, RDX, R8, R10, 1)
+    a.alu_rm("add", F14, at(RDI, 24))
+    a.alu_ri("add", F13, 8)
+    a.alu_rm("cmp", F13, at(RDI, 88))
+    a.jcc(CC_NE, one)
+    a.bind(next)
+    a.mov_rm(RAX, at(RDI, 80))
+    a.vmovsd_mr(at(RAX, 0), 0)
+    a.vmovsd_mr(at(RAX, 8), 1)
+    a.alu_ri("add", RAX, 16)
+    a.mov_mr(at(RDI, 80), RAX)
+    a.mov_rm(RAX, at(RDI, 32))
+    a.alu_rr("add", RAX, RAX)
+    a.alu_rr("add", RSI, RAX)
+    a.alu_rr("add", RDX, RAX)
+    a.mov_rm(RAX, at(RDI, 88))
+    a.alu_rr("add", RAX, RAX)
+    for r in [RCX, R8, R9, R10]
+        a.alu_rr("add", r, RAX)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, pair)
+    for r in [F15, F14, F13, F12, RBX]
+        a.pop(r)
+    a.ret()
+
+## One row of a group, three lanes: `p` the sums, `s` the scales, `z` the biases, `acc` the sum register.
+fn fold_row3(mut a Asm, p int, s int, z int, acc int)
+    a.mov_rm(RAX, at_index(p, F14, 1, 0))
+    a.mov_rm(F15, at_index(p, F14, 1, 8))
+    a.shift_ri("shl", F15, 8)
+    a.alu_rr("add", RAX, F15)
+    a.mov_rm(F15, at_index(p, F14, 1, 16))
+    a.shift_ri("shl", F15, 16)
+    a.alu_rr("add", RAX, F15)
+    # The conversion keeps the upper part of its register: zero it first so a row does not wait for the one before.
+    a.vpd_rrr(87, 5, 5, 5)
+    a.vcvtsi2sd(5, RAX)
+    a.vmovsd_rm(15, at_index(s, F13, 1, 0))
+    a.vsd_rrr("fmul", 15, 15, 2)
+    a.vsd_rrr("fmul", 15, 15, 5)
+    a.vmovsd_rm(14, at_index(z, F13, 1, 0))
+    a.vsd_rrr("fmul", 14, 14, 4)
+    a.vsd_rrr("fadd", 15, 15, 14)
+    a.vsd_rrr("fadd", acc, acc, 15)
+
+## One row of a group, one lane.
+fn fold_row1(mut a Asm, p int, s int, z int, acc int)
+    a.mov_rm(F15, at_index(p, F14, 1, 0))
+    a.vpd_rrr(87, 5, 5, 5)
+    a.vcvtsi2sd(5, F15)
+    a.vsd_rrr("fmul", 5, 5, 2)
+    a.vsd_rrr("fadd", 5, 5, 3)
+    a.vsd_rrm("fmul", 5, 5, at_index(s, F13, 1, 0))
+    a.vmovsd_rm(14, at_index(z, F13, 1, 0))
+    a.vsd_rrr("fmul", 14, 14, 4)
+    a.vsd_rrr("fadd", 5, 5, 14)
+    a.vsd_rrr("fadd", acc, acc, 5)

@@ -73,6 +73,8 @@ TB_SIZE := 1536
 ## About this many bytes of a class's shared free list move to a thread's
 ## cache at a time.
 TB_TAKE := 4096
+## The same for a class of more than 256 bytes: a refill takes the lock once for more blocks.
+TB_TAKE_MID := 16384
 
 # Page table tags (low byte): 0 free, 1 small page (bits 8-15 class, 16-31
 # block size, 32-63 reciprocal),
@@ -429,6 +431,12 @@ fn alloc_slow(n int, kind int, zero int) int
     # refills its own cache under it (ADR 0599, ADR 0943).
     if load64(global(MULTI)) == 0
         return alloc_locked(n, kind, zero)
+    # A block of a larger class (a list of 64 floats, a task record) comes from the
+    # thread's own cache too, with no lock, once a refill has put some there (conc.par.24, ADR 1348).
+    if n > 232
+        b := tb_mid(n, kind, zero)
+        if b != 0
+            return b
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     mut p := 0
@@ -569,6 +577,35 @@ fn tb_alloc(n int, kind int, zero int) int
     store64(b, kind + n * 65536)
     b + 8
 
+## A block of more than 232 bytes and at most `MAX_SMALL` from this thread's cache, or 0
+## when the class has none ready, a collection or a limit check is due, or the heap
+## is counting every block (`hs(26)`): then `tb_alloc` serves it under the lock. Like the
+## small fast path it has no safe point, so no collection starts while it runs.
+fn tb_mid(n int, kind int, zero int) int
+    if load64(global(LIM_TICK)) != 0 or hs(26) != 0
+        return 0
+    size := (n + 23) / 16 * 16
+    if size > MAX_SMALL
+        return 0
+    idx := class_of(size)
+    csz := class_size(idx)
+    s := heap_tb(load64(global(HEAP))) + 8 * idx
+    b := load64(s + 8 * H_HEADS)
+    if b != 0
+        store64(s + 8 * H_HEADS, load64(b + 8))
+        if zero != 0
+            zero_words(b + 8, csz - 8)
+        store64(b, kind + n * 65536)
+        return b + 8
+    c := load64(s + 8 * H_BUMP)
+    if c != 0 and c + csz <= load64(s + 8 * H_BEND)
+        store64(s + 8 * H_BUMP, c + csz)
+        if zero != 0 and load64(s + 8 * H_DIRTY) != 0
+            zero_words(c + 8, csz - 8)
+        store64(c, kind + n * 65536)
+        return c + 8
+    0
+
 ## Whether the cache's class words at `s` hold a block of `csz` bytes.
 fn tb_ready(s int, csz int) bool
     if load64(s + 8 * H_HEADS) != 0
@@ -583,7 +620,8 @@ fn tb_refill(m int, s int, idx int, csz int)
     g := m + 8 * idx
     head := load64(g + 8 * H_HEADS)
     if head != 0
-        want := if csz < TB_TAKE then TB_TAKE / csz else 1
+        want := if csz
+            <= 256 then TB_TAKE / csz else if csz < TB_TAKE_MID then TB_TAKE_MID / csz else 1
         mut last := head
         mut next := load64(head + 8)
         mut k := 1

@@ -47,7 +47,8 @@ P_SITES := 88
 # The chunk of a region the main thread runs itself now (0 when none): a trap in it
 # reports the first trapped chunk in order (conc.par.22).
 P_MCHUNK := 96
-# When the last region ended (`time_mono_ns`): workers spin for work only soon after (conc.par.22).
+# When the last region ended (`time_mono_ns`): a worker spins for work only when a region
+# ended a moment before the one it is in or was woken by (conc.par.22).
 P_LASTREG := 104
 # `AIL_PAR_CLASSES=1` (conc.par.23): the address of the table of worker counts each region has
 # learned (64 bytes a site), else 0; and the performance cores the system reports, else 0.
@@ -108,6 +109,11 @@ fn cores() int
     n := env_threads()
     if n > 0
         return n
+    # Apple Silicon with performance and efficiency cores: the efficiency cores only slow a
+    # region down (a chunk on one finishes last), so the pool is the performance cores (conc.par.24).
+    pc := perf_cores()
+    if pc >= 2 and pc < hw_cores()
+        return pc
     hw_cores()
 
 ## `AIL_THREADS` as a whole number of 1 to `MAXW` (conc.par.9, ADR 0272); 0 when it is
@@ -171,12 +177,12 @@ fn pool() int
     store64(q + P_TARGET, cores())
     if os_env_get("AIL_PAR_LOG") != ""
         store64(q + P_LOG, 1)
+    store64(q + P_PCORES, perf_cores())
     if os_env_get("AIL_PAR_CLASSES") == "1"
         wt := sys_mmap(64 * SITE_TBL)
         if wt < 0
             fail(1, 0, 0)
         store64(q + P_CLASSES, wt)
-        store64(q + P_PCORES, perf_cores())
     sites := sys_mmap(16 * SITE_TBL)
     if sites < 0
         fail(1, 0, 0)
@@ -312,6 +318,9 @@ fn thread_entry(idx int) int
     pc := load64(p + P_PCORES)
     if load64(p + P_CLASSES) != 0 and pc > 0
         import_call("_pthread_set_qos_class_self_np", if idx < pc - 1 then 33 else 17, 0, 0, 0)
+    elif pc > 0
+        # The default pool fits the performance cores: ask for them (conc.par.24).
+        import_call("_pthread_set_qos_class_self_np", 33, 0, 0, 0)
     worker_main(idx)
     0
 
@@ -364,7 +373,7 @@ fn worker_main(idx int)
                 # looked at again under the lock before the worker sleeps.
                 unlock(p + P_LOCK)
                 spun = true
-                spin_for_work(p)
+                spin_for_work(p, idx)
                 continue
             s := load64(p + P_SEQ)
             store64(p + P_IDLE, load64(p + P_IDLE) + 1)
@@ -871,8 +880,9 @@ fn par_start_held(id int, env int, lo int, hi int, work int) int
 fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     p := pool()
     atomic_add(p + P_REGION, 1)
-    t0 := time_mono_ns()
-    store64(p + P_LASTREG, t0)
+    # No clock read on the way in: the start time is only for the learned worker counts
+    # (conc.par.23), and workers look at the end of the last region (`par_wait`).
+    t0 := if load64(p + P_CLASSES) != 0 then time_mono_ns() else 0
     n := hi - lo
     mut w := par_width(n, work)
     # conc.par.23: with `AIL_PAR_CLASSES=1` the region tries a few worker counts and keeps the fastest.
@@ -1017,15 +1027,19 @@ fn chunk_end(rec int, state int)
 ## how long a worker looks for the next task after a region ended (conc.par.22), in
 ## nanoseconds; a worker looks only within `SPIN_AFTER_NS` of the end of a region.
 SPIN_CALLER_NS := 100000
-SPIN_NS := 100000
+SPIN_NS := 200000
 SPIN_AFTER_NS := 500000
 
 ## A worker with nothing to do: if a region ended a moment ago, look at the queue
 ## for `SPIN_NS` before sleeping; it is a wait of microseconds in a program that runs
 ## regions one after another, and an idle program never gets here soon after a region.
-fn spin_for_work(p int)
+fn spin_for_work(p int, idx int)
     last := load64(p + P_LASTREG)
     if last == 0
+        return
+    # The main thread runs chunks too: with a worker to a core, the last one would
+    # share a core with a runner, and every spinner makes a runner late.
+    if idx + 1 >= load64(p + P_TARGET)
         return
     t0 := time_mono_ns()
     if t0 - last > SPIN_AFTER_NS
@@ -1033,7 +1047,7 @@ fn spin_for_work(p int)
     mut i := 0
     while atomic_load(p + P_HEAD) == 0 and atomic_load(global(GC_REQ)) == 0
         i += 1
-        if i % 32 == 0 and time_mono_ns() - t0 > SPIN_NS
+        if i % 256 == 0 and time_mono_ns() - t0 > SPIN_NS
             return
 
 ## Wait for every chunk; whether none trapped. The main thread runs chunks itself
@@ -1063,7 +1077,7 @@ fn par_wait(grp int) bool
                 if atomic_load(global(GC_REQ)) != 0
                     gc_park()
                 i += 1
-                if i % 32 == 0 and time_mono_ns() - t0 > SPIN_CALLER_NS
+                if i % 256 == 0 and time_mono_ns() - t0 > SPIN_CALLER_NS
                     break
         if atomic_load(g_fin(grp)) == 0
             if k >= 0
