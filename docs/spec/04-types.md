@@ -1783,7 +1783,7 @@ has: those of query head `j` (`q[qb + j * hd..][..hd]`, `j < rep`) come before t
 head `j` is `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale` (`type.bytes.22`), so the same bits
 as that expression, each key widened once for two heads. `ys.softmax_rows(w)` replaces each row of `w` elements by
 `exp(x - top) / total`, `top` the largest element of the row (a NaN skipped) and `total` the sum of the `exp` terms in
-element order: `t.softmax()` of `std.tensor.24` on the rows. `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)` with
+element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)` with
 `out` of `rep` heads of `m / rep` numbers adds to `out[j * (m / rep) + i]` the number
 `wt[t0 + j * wstride..][..vrow].dot_f16_le(vc[vb + 2 * i * vrow..][..2 * vrow])`: the value rows are `vrow` half-precision
 numbers each (the positions of one dimension, a transposed value cache), `i` below `m / rep`. A key, weight or value row that
@@ -1823,6 +1823,8 @@ fn main()
     v.rope(1, 4, [0.0, 1.0], [1.0, 0.0])
     print(v)                             # [0.0, 0.0, 1.0, 1.0]
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It

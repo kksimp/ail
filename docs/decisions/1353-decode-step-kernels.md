@@ -24,7 +24,7 @@ order of sums, and `scores_f16` and `mix_f16` are bit for bit the loops a caller
 
 - **`sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)`** (type.bytes.36) pushes the scores of `rep` query heads
   (grouped-query attention: the heads of one key head are contiguous) against `n` keys `step` bytes apart, head by head.
-- **`ys.softmax_rows(w)`** replaces each row of `w` by its softmax, the function of `t.softmax()` (ADR 0827): the shift
+- **`ys.softmax_rows(w)`** replaces each row of `w` by its softmax, the softmax of ADR 0827: the shift
   by the largest element, `exp`, the sum in element order, the division.
 - **`out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)`** adds the weighted sum of value rows for `rep` heads. The value cache
   is the transposed one ail-llm keeps (the positions of a dimension are contiguous), so each output number is one
