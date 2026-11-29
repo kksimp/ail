@@ -9,6 +9,7 @@
 ## and selector, so the six-integer limit of `ffi.decl.3` is never hit. A
 ## `MTLSize` is 24 bytes and so travels by reference on arm64.
 use std.mem
+use std.env
 
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "ail:rt" fn gpu_vec_sync() int
@@ -165,6 +166,11 @@ pub fn open() Device ! GpuError
         if queue == 0
             return GpuError(why: "std.gpu.1: cannot make a command queue")
         Device(dev: dev, queue: queue, label: text_of(msg0(dev, "name")), vk: 0)
+
+## Opens the Vulkan device explicitly, on any host that has a Vulkan loader (`libvulkan.so.1`; on macOS a link to MoltenVK in
+## the directory `AIL_VULKAN_DIR`, with `DYLD_LIBRARY_PATH` naming it), for comparing it with Metal (std.gpu.22).
+pub fn open_vulkan() Device ! GpuError
+    vk_open()
 
 ## The device's name, such as `Apple M1` (std.gpu.1).
 pub fn Device.name(self) str
@@ -2966,7 +2972,9 @@ fn vk_loader_present() bool
     ]
         if fs.exists("{d}/libvulkan.so.1")
             return true
-    false
+    # a directory the program names, where a `libvulkan.so.1` (for example a link to MoltenVK on macOS) is found by the loader
+    dir := env.get("AIL_VULKAN_DIR") else ""
+    dir != "" and fs.exists("{dir}/libvulkan.so.1")
 
 ## The state word `i` of the Vulkan device `vk`.
 fn vk_st(vk int, i int) int
