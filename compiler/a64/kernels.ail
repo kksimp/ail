@@ -32,6 +32,7 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
         or name == "rt.vec_dot_u4i8"
+        or name == "rt.vec_blk_u4i8_1"
         or name == "rt.vec_blk_u4i8_4"
         or name == "rt.vec_blk_u4i8_8"
         or name == "rt.vec_blk_u4i8_16"
@@ -67,6 +68,7 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
         "rt.vec_dot_u4i8" => kernel_dot_u4i8(mut a)
+        "rt.vec_blk_u4i8_1" => kernel_blk1_u4i8(mut a)
         "rt.vec_blk_u4i8_4" => kernel_blk_u4i8(mut a, 4)
         "rt.vec_blk_u4i8_8" => kernel_blk_u4i8(mut a, 8)
         "rt.vec_blk_u4i8_16" => kernel_blk_u4i8(mut a, 16)
@@ -891,30 +893,36 @@ fn kernel_dot_u4i8(mut a Asm)
     a.fmov_xd(0, 0)
     a.ret()
 
-## `rt.vec_blk_u4i8_8(p, x, o, g)` and `rt.vec_blk_u4i8_16` (type.bytes.24, ADR 1333): the sums of one group of a
-## packed row against `tw` (8 or 16) token lanes, as on x86-64 (x64/kernels.ail): `g` (a multiple of 4) bytes at
-## `p`, the layout of `bytes.block_i8` at `x` (low nibbles' `g` columns), `x + g * tw` (the high nibbles'). A step
-## splits the 4 weight bytes (`and`, `ushr`), repeated in every word lane, and multiplies them with the 16 bytes
-## of 4 tokens' 4 columns (`smull` and `smull2`: a nibble fits `i8`, exact); `sadalp` adds the products in pairs
-## into word lanes, two lanes a token; at the end `addp` joins the two, and `sshll` widens the sums to
-## doublewords stored at `o`. x0 = p, x1 = x, x2 = o, x3 = g; v0 to v7 are the sums, v23 the mask.
+## `rt.vec_blk_u4i8_4(blk)`, `_8` and `_16` (type.bytes.24, ADR 1333): the sums of every group of every row of a
+## block product against `tw` (4, 8 or 16) token lanes, as on x86-64 (x64/kernels.ail), `blk` the block of words of
+## `bblock_u4i8` (rt/native/bblock.ail). A step splits the 4 weight bytes (`and`, `ushr`), repeated in every word
+## lane, and multiplies them with the 16 bytes of 4 tokens' 4 columns (`smull` and `smull2`: a nibble fits `i8`,
+## exact); `sadalp` adds the products in pairs into word lanes, two lanes a token; at the end of a group `addp` joins
+## the two, and `sshll` widens the sums to doublewords stored at `out`, which runs on. x0 = blk, x9 = the weights,
+## x1 = the low columns, x4 = the high ones, x2 = out, x3 = the bytes left in a group, x6 = the groups left in a row,
+## x7 = the rows left; v0 to v7 are the sums, v23 the mask.
 fn kernel_blk_u4i8(mut a Asm, tw int)
     nb := tw / 4
     a.vmovi_0f(23)
+    a.ldr(9, 0, 0)
+    a.ldr(2, 0, 16)
+    a.ldr(7, 0, 48)
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    a.bind(rowtop)
+    a.ldr(1, 0, 8)
+    a.ldr(6, 0, 40)
+    a.bind(grptop)
     for r in 0..2 * nb
         a.vzero(r)
-    a.alu_rr("add", 4, 3, 3)
-    a.alu_rr("add", 4, 4, 4)
-    if tw >= 8
-        a.alu_rr("add", 4, 4, 4)
-    if tw == 16
-        a.alu_rr("add", 4, 4, 4)
+    a.ldr(3, 0, 64)
+    a.ldr(4, 0, 32)
     a.alu_rr("add", 4, 4, 1)
-    top := a.label()
     a.bind(top)
-    a.ldr_w(5, 0)
+    a.ldr_w(5, 9)
     a.vdup4w(16, 5)
-    a.alu_ri("add", 0, 0, 4)
+    a.alu_ri("add", 9, 9, 4)
     a.vushr16b(17, 16, 4)
     a.vand(16, 16, 23)
     for b in 0..nb
@@ -935,6 +943,61 @@ fn kernel_blk_u4i8(mut a Asm, tw int)
         a.vsxtl2d_hi(25, 21)
         a.str_q(24, 2, 32 * b)
         a.str_q(25, 2, 32 * b + 16)
+    a.alu_ri("add", 2, 2, tw * 8)
+    a.alu_ri("add", 1, 4, 0)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, grptop)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, rowtop)
+    a.ret()
+
+## `rt.vec_blk_u4i8_1(blk)` (type.bytes.24, ADR 1333): the block product for one token (its layout is the activations
+## themselves), groups of a multiple of 16 bytes: the sum of each group of each row as a doubleword at `out`, as
+## `rt.vec_dot_u4i8` sums a group. x0 = blk, x9 = the weights, x1 = the low columns, x4 = the high ones, x2 = out, x3 =
+## the bytes left in a group, x6 = the groups left in a row, x7 = the rows left.
+fn kernel_blk1_u4i8(mut a Asm)
+    a.vmovi_0f(4)
+    a.ldr(9, 0, 0)
+    a.ldr(2, 0, 16)
+    a.ldr(7, 0, 48)
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    a.bind(rowtop)
+    a.ldr(1, 0, 8)
+    a.ldr(6, 0, 40)
+    a.bind(grptop)
+    a.vzero(0)
+    a.vzero(1)
+    a.ldr(3, 0, 64)
+    a.ldr(4, 0, 32)
+    a.alu_rr("add", 4, 4, 1)
+    a.bind(top)
+    a.ldr_q_post(16, 9)
+    a.ldr_q_post(17, 1)
+    a.ldr_q_post(18, 4)
+    a.vand(19, 16, 4)
+    a.vushr16b(20, 16, 4)
+    a.vsmull8(21, 19, 17)
+    a.vsmull8_hi(22, 19, 17)
+    a.vsadalp(0, 21)
+    a.vsadalp(1, 22)
+    a.vsmull8(21, 20, 18)
+    a.vsmull8_hi(22, 20, 18)
+    a.vsadalp(0, 21)
+    a.vsadalp(1, 22)
+    a.alu_ri("sub", 3, 3, 16)
+    a.cbnz(3, top)
+    a.vadd4s(0, 0, 1)
+    a.vsaddlv4s(0, 0)
+    a.fmov_xd(8, 0)
+    a.str(8, 2, 0)
+    a.alu_ri("add", 2, 2, 8)
+    a.alu_ri("add", 1, 4, 0)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, grptop)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, rowtop)
     a.ret()
 
 ## `rt.vec_escape(cr, out, n, max, keep; ci, thr)` (native.vec.2): escape counts
