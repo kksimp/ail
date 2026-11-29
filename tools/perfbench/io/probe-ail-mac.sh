@@ -16,3 +16,10 @@ med "AIL  write_bytes (read first)       " "$d/rd" write_bytes "$d/big.bin" "$d/
 med "AIL  write_bytes (file removed first)" "$d/rd" wr_unlink "$d/big.bin" "$d/o.bin"
 med "AIL  write_bytes (fresh zeros)       " "$d/rd" wr_zeros x "$d/o.bin" $((mb * 1048576))
 med "AIL  write_at 64 MiB pieces          " "$d/rd" wr_pieces "$d/big.bin" "$d/o.bin"
+# Page faults and peak memory of the readers (macOS `time -l`, Linux GNU time): a reader that reuses its pages
+# faults little; one whose pages go back to the system after each collection faults on every part.
+for c in 1048576 4194304; do
+  echo "reader $c, faults and peak memory:"
+  if [ "$(uname)" = Darwin ]; then /usr/bin/time -l "$d/rd" reader "$d/big.bin" $c 2>&1 | grep -E "page reclaims|page faults|maximum resident"
+  elif [ -x /usr/bin/time ]; then /usr/bin/time -v "$d/rd" reader "$d/big.bin" $c 2>&1 | grep -E "Minor|Maximum resident"; fi
+done
