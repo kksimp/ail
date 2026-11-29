@@ -139,9 +139,12 @@ conservatively: a word that points anywhere inside an allocated block keeps that
 block alive, interior pointers included, and a pointer one past the end of a
 block does not. Objects are scanned precisely by kind (a string or a block of
 scalars holds no pointers). With tasks on threads, every other thread parks at
-its next allocation, lock wait or task wait before the collector scans its
-stack, so a thread that never allocates delays a collection until it does.
-*(ADR 0562, ADR 0563)*
+its next allocation, lock wait, task wait or loop turn before the collector
+scans its stack. In a program that may start threads, each turn of a loop in
+program code is a stop point, except a counted loop of at most 4,096 turns
+(the loop around it, if any, stops); recursion that never allocates is not,
+and delays a collection until it allocates or loops. *(ADR 0562, ADR 0563,
+ADR 1351)*
 
 **mem.gc.3** — [definitional] A scalar that happens to look like a heap address
 can keep a block alive. The cost is memory, never correctness, and a program

@@ -303,7 +303,7 @@ memory traps `run.limit.2`.
 
 The collector (`compiler/rt/native/gc.ail`) is stop-the-world mark and sweep,
 run from `alloc` when the bytes allocated since the last collection exceed
-the heap goal (mem.gc.5, ADR 1187). Roots: the stack from the stack pointer to the
+the heap goal (mem.gc.5, ADR 1187). Other threads park at an allocation, a lock or task wait, or a loop turn: a loop's stop point is `cmp [globals + 8 * GC_REQ], 0` and a branch to a cold call of `rt.gc_poll` that saves the caller-saved registers (ADR 1351). Roots: the stack from the stack pointer to the
 `argv` address saved by `rt.init`, the callee-saved registers (primitive
 `gc_regs`), and the global slots, all read as possible pointers, interior
 pointers included. Objects are scanned by kind (list headers: the data
