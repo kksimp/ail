@@ -564,7 +564,7 @@ fn main()
     print(row([i for i in 0..12], 3))
 ```
 
-**native.bce.20** — In a counted loop (native.bce.1), the test of a `bytes` read
+**native.bce.21** — In a counted loop (native.bce.1), the test of a `bytes` read
 (`b.u8(at)`, `b.u32_le(at)` and the other reads of `type.bytes.15`) is one more
 access the guard covers, when `b` is defined outside the loop and `at` is the
 counter `i`, a value `a` fixed in the loop, a constant, or `a + i`. The guard
@@ -575,7 +575,7 @@ the end, or below 0, runs with its tests and traps (`type.bytes.15`) where it
 did, with the same range in the message, after the same effects.
 `AIL_OPT_OFF=bytesbce` keeps the tests. *(ADR 1330)*
 
-```ail rules=native.bce.20
+```ail rules=native.bce.21
 fn row(a bytes, b bytes, base int, n int) int
     mut s := 0
     for i in 0..n
