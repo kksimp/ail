@@ -49,7 +49,8 @@ fn Gen.lane_widen(mut self, i mir.Inst)
     self.put_vec(i.dst, d)
 
 ## The runtime global that caches the CPU's lane instruction level (ADR 1332, native.lane.*): 0 not probed yet,
-## 1 AVX-VNNI is there (`vpdpbusd`), 2 it is not (the widening form of `lane_dot4_wide`).
+## 1 AVX-VNNI is there (`vpdpbusd`), 3 AVX512-VNNI with AVX512VL is (`vpdpbusd` as EVEX), 2 neither (the widening form of
+## `lane_dot4_wide`).
 LANE_ISA := 70
 
 ## Probe the CPU once and cache the answer in `LANE_ISA`. CPUID leaf 7, sub-leaf 1, eax bit 4 is AVX-VNNI; the leaf
@@ -59,10 +60,11 @@ pub fn lane_isa_probe(mut a Asm)
     flag := at_sym("globals", 8 * LANE_ISA)
     known := a.label()
     no_vnni := a.label()
+    avx512 := a.label()
     done := a.label()
     a.alu_mi("cmp", flag, 0)
     a.jcc(CC_NE, known)
-    for r in [RAX, RBX, RCX, RDX]
+    for r in [RAX, RBX, RCX, RDX, R8, R9]
         a.push(r)
     a.mov_ri(RAX, 0)
     a.cpuid()
@@ -71,19 +73,43 @@ pub fn lane_isa_probe(mut a Asm)
     a.mov_ri(RAX, 7)
     a.mov_ri(RCX, 0)
     a.cpuid()
+    a.mov_rr(R8, RBX)
+    a.mov_rr(R9, RCX)
     a.alu_ri("cmp", RAX, 1)
-    a.jcc(CC_B, no_vnni)
+    a.jcc(CC_B, avx512)
     a.mov_ri(RAX, 7)
     a.mov_ri(RCX, 1)
     a.cpuid()
     a.alu_ri("and", RAX, 16)
-    a.jcc(CC_E, no_vnni)
+    a.jcc(CC_E, avx512)
     a.mov_mi(flag, 1)
+    a.jmp(done)
+    # AVX512-VNNI on 256-bit vectors (see `dp1_ok` in kernels_dp1.ail): AVX512F, AVX512VL, AVX512_VNNI and the state saved
+    a.bind(avx512)
+    a.mov_rr(RAX, R8)
+    a.shift_ri("shr", RAX, 31)
+    a.jcc(CC_E, no_vnni)
+    a.mov_rr(RAX, R8)
+    a.alu_ri("and", RAX, 65536)
+    a.jcc(CC_E, no_vnni)
+    a.mov_rr(RAX, R9)
+    a.alu_ri("and", RAX, 2048)
+    a.jcc(CC_E, no_vnni)
+    a.mov_ri(RAX, 1)
+    a.cpuid()
+    a.alu_ri("and", RCX, 134217728)
+    a.jcc(CC_E, no_vnni)
+    a.mov_ri(RCX, 0)
+    a.xgetbv()
+    a.alu_ri("and", RAX, 230)
+    a.alu_ri("cmp", RAX, 230)
+    a.jcc(CC_NE, no_vnni)
+    a.mov_mi(flag, 3)
     a.jmp(done)
     a.bind(no_vnni)
     a.mov_mi(flag, 2)
     a.bind(done)
-    for r in [RDX, RCX, RBX, RAX]
+    for r in [R9, R8, RDX, RCX, RBX, RAX]
         a.pop(r)
     a.bind(known)
 
@@ -102,8 +128,16 @@ pub fn uses_ldot4(m mir.Module) bool
 fn Gen.lane_dot4(mut self, i mir.Inst)
     slow := self.a.label()
     done := self.a.label()
+    vex := self.a.label()
     self.a.alu_mi("cmp", at_sym("globals", 8 * LANE_ISA), 1)
+    self.a.jcc(CC_E, vex)
+    self.a.alu_mi("cmp", at_sym("globals", 8 * LANE_ISA), 3)
     self.a.jcc(CC_NE, slow)
+    self.a.evex = true
+    self.lane_dot4_vnni(i)
+    self.a.evex = false
+    self.a.jmp(done)
+    self.a.bind(vex)
     self.lane_dot4_vnni(i)
     self.a.jmp(done)
     self.a.bind(slow)
