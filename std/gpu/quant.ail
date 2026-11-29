@@ -24,35 +24,80 @@ Q4_K_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic uint sbyte(
 
 ## The pipeline of the Q8_0 kernel (std.gpu.14).
 pub fn q8_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    if dev.vulkan()
+        return dev.quant_pipeline("q8_0")
     dev.pipeline(Q8_0_MSL, "q8_0")
 
 ## The pipeline of the Q4_0 kernel (std.gpu.14).
 pub fn q4_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    if dev.vulkan()
+        return dev.quant_pipeline("q4_0")
     dev.pipeline(Q4_0_MSL, "q4_0")
 
 ## The pipeline of the Q4_K kernel (std.gpu.15).
 pub fn q4_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    if dev.vulkan()
+        return dev.quant_pipeline("q4_k")
     dev.pipeline(Q4_K_MSL, "q4_k")
 
 ## The dispatch of one of the kernels (std.gpu.16): traps unless `nb` is at least 1, `0 <= r0 <= r1` and `tw` is 1, 4, 8 or 16.
-fn job(p gpu.Pipeline, w gpu.Buffer, xt gpu.Buffer, out gpu.Buffer, nb int, r0 int, r1 int, tw int) gpu.Job
+fn job(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
     assert(nb >= 1 and r0 >= 0 and r0 <= r1, "std.gpu.16: need nb >= 1 and 0 <= r0 <= r1")
-    assert(tw == 1 or tw == 4 or tw == 8 or tw == 16, "std.gpu.16: tw is the lanes of xt: 1, 4, 8 or 16")
+    assert(
+        tw == 1 or tw == 4 or tw == 8 or tw == 16,
+        "std.gpu.16: tw is the lanes of xt: 1, 4, 8 or 16",
+    )
     gpu.Job(p: p, bufs: [w, xt, out], consts: [nb, r0, tw], n: (r1 - r0) * nb * tw)
 
 ## `out.block_q8_0(w, xt, nb, r0, r1)` as a dispatch for `Device.run_all` (std.gpu.14): `w` the uploaded matrix (rows of
 ## `nb` blocks of 34 bytes), `xt` the uploaded `acts.block_i8(32 * nb)`, `out` a buffer of `(r1 - r0) * nb * tw` 32-bit
 ## integers, `tw` the lanes of `xt` (1, 4, 8 or 16), written in the order of the CPU's `List[int]`
 ## (`Buffer.read_sums`). `p` is `q8_0_pipeline(dev)`.
-pub fn q8_0_job(p gpu.Pipeline, w gpu.Buffer, xt gpu.Buffer, out gpu.Buffer, nb int, r0 int, r1 int, tw int) gpu.Job
+pub fn q8_0_job(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
     job(p, w, xt, out, nb, r0, r1, tw)
 
 ## `out.block_q4_0(w, xt, nb, r0, r1)` as a dispatch (std.gpu.14), with blocks of 18 bytes; `p` is `q4_0_pipeline(dev)`.
-pub fn q4_0_job(p gpu.Pipeline, w gpu.Buffer, xt gpu.Buffer, out gpu.Buffer, nb int, r0 int, r1 int, tw int) gpu.Job
+pub fn q4_0_job(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
     job(p, w, xt, out, nb, r0, r1, tw)
 
 ## `out.block_q4_k(w, xt, nb, r0, r1)` as a dispatch (std.gpu.15): `w` rows of `nb` super-blocks of 144 bytes, `xt` the
 ## uploaded `acts.block_i8(256 * nb)`, `out` a buffer of `(r1 - r0) * nb * 2 * tw` integers, `sumi` then `summs` a block
 ## as `type.bytes.30` lays them out; `p` is `q4_k_pipeline(dev)`.
-pub fn q4_k_job(p gpu.Pipeline, w gpu.Buffer, xt gpu.Buffer, out gpu.Buffer, nb int, r0 int, r1 int, tw int) gpu.Job
+pub fn q4_k_job(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
     job(p, w, xt, out, nb, r0, r1, tw)

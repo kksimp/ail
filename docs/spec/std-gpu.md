@@ -195,7 +195,9 @@ command buffer with a compute barrier after each and waits for the queue. Withou
 queue, `open` fails with a `GpuError` that starts `std.gpu.1`. The shaders are SPIR-V built by the module itself (no
 shader compiler): `dev.u4i8_pipeline()` is the `block_u4i8` kernel of std.gpu.9 as SPIR-V, with the same thread for
 (row, group, lane) and the same `out` order, and its sums equal the CPU's `out.block_u4i8` exactly (integer math only,
-32-bit index arithmetic, so a weight buffer of under 16 GiB). `u4i8_pipeline_1()` and `u4i8_pipeline_simd()` return the
+32-bit index arithmetic, so a weight buffer of under 16 GiB). The kernels of `std.gpu.quant` (std.gpu.14 and std.gpu.15: Q8_0, Q4_0, Q4_K) are SPIR-V there too, made by
+`dev.quant_pipeline(kind)` (`dev.vulkan()` tells the hosts apart), with the same sums as Metal and the CPU; weight
+matrices must be under 8 GiB (Q8_0, Q4_0) or 16 GiB (Q4_K). `u4i8_pipeline_1()` and `u4i8_pipeline_simd()` return the
 same pipeline there, and `gpu.u4i8_simd_job` makes the one-lane job of it. The Vulkan kernel needs `rb` and `g` to be
 multiples of 4 (`gpu.u4i8_job` traps otherwise). `Device.pipeline(msl, entry)` is a `GpuError` that starts `std.gpu.4`
 on Vulkan. Using the module is the program's explicit choice, so `--accel`, which offloads `par` loops under ADR 1322,

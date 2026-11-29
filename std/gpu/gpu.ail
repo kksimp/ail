@@ -578,6 +578,8 @@ SPV_OP_UDIV := 134
 SPV_OP_UMOD := 137
 SPV_OP_SHIFT_RIGHT_LOGICAL := 194
 SPV_OP_BITWISE_AND := 199
+SPV_OP_SHIFT_LEFT_LOGICAL := 196
+SPV_OP_BITWISE_OR := 197
 SPV_OP_BIT_FIELD_S_EXTRACT := 202
 SPV_OP_BIT_FIELD_U_EXTRACT := 203
 SPV_OP_ULESS_THAN := 176
@@ -589,16 +591,37 @@ SPV_OP_BRANCH := 249
 SPV_OP_BRANCH_COND := 250
 SPV_OP_RETURN := 253
 
-## A module under construction: the next free id and the instruction words of each section.
+## A module under construction: the next free id, the instruction words of each section, and the ids the kernels share
+## (the `uint` and `int` types, the storage-buffer pointer types, constant 0) once `spv_begin` has made them.
 struct Spv
     next int
     head List[int]
     deco List[int]
     glob List[int]
     code List[int]
+    cm Map[int, int]
+    tu int
+    ti int
+    tb int
+    psb_u int
+    psb_i int
+    u0 int
 
 fn spv_new() Spv
-    Spv(next: 1, head: [], deco: [], glob: [], code: [])
+    Spv(
+        next: 1,
+        head: [],
+        deco: [],
+        glob: [],
+        code: [],
+        cm: Map[int, int](),
+        tu: 0,
+        ti: 0,
+        tb: 0,
+        psb_u: 0,
+        psb_i: 0,
+        u0: 0,
+    )
 
 ## A fresh result id.
 fn Spv.id(mut self) int
@@ -606,7 +629,6 @@ fn Spv.id(mut self) int
     self.next += 1
     r
 
-## The words of an instruction: `(1 + operands) << 16 | op`, then the operands.
 fn spv_words(op int, args List[int]) List[int]
     mut w := [(args.len() + 1).shl(16).bit_or(op)]
     w.extend(args)
@@ -632,11 +654,67 @@ fn Spv.r(mut self, op int, ty int, args List[int]) int
     self.c(op, a)
     id
 
-## A 32-bit unsigned constant of type `ty`.
+## A 32-bit constant of type `ty`, made once.
 fn Spv.const(mut self, ty int, v int) int
+    key := ty.shl(32).bit_or(v.bit_and(4294967295))
+    if self.cm.contains(key)
+        return self.cm[key]
     id := self.id()
     self.g(SPV_OP_CONSTANT, [ty, id, v.bit_and(4294967295)])
+    self.cm[key] = id
     id
+
+## The `uint` constant `v`.
+fn Spv.cu(mut self, v int) int
+    self.const(self.tu, v)
+
+## The `int` constant `v`.
+fn Spv.ci(mut self, v int) int
+    self.const(self.ti, v)
+
+fn Spv.add(mut self, ty int, a int, b int) int
+    self.r(SPV_OP_IADD, ty, [a, b])
+
+fn Spv.mul(mut self, ty int, a int, b int) int
+    self.r(SPV_OP_IMUL, ty, [a, b])
+
+## The `uint` bits `off .. off + cnt` of `base` (constants).
+fn Spv.ux(mut self, base int, off int, cnt int) int
+    o := self.cu(off)
+    c := self.cu(cnt)
+    self.r(SPV_OP_BIT_FIELD_U_EXTRACT, self.tu, [base, o, c])
+
+## The signed `int` bits `off .. off + cnt` of the `int` `base`.
+fn Spv.sx(mut self, base int, off int, cnt int) int
+    o := self.cu(off)
+    c := self.cu(cnt)
+    self.r(SPV_OP_BIT_FIELD_S_EXTRACT, self.ti, [base, o, c])
+
+## `uint` as `int`, same bits.
+fn Spv.bi(mut self, x int) int
+    self.r(SPV_OP_BITCAST, self.ti, [x])
+
+## Word `idx` of the read-only buffer variable `v`.
+fn Spv.ldw(mut self, v int, idx int) int
+    p := self.r(SPV_OP_ACCESS_CHAIN, self.psb_u, [v, self.u0, idx])
+    self.r(SPV_OP_LOAD, self.tu, [p])
+
+## Half-word `h` (a `uint` index) of the buffer `v`, as a `uint`.
+fn Spv.half(mut self, v int, h int) int
+    w := self.ldw(v, self.r(SPV_OP_SHIFT_RIGHT_LOGICAL, self.tu, [h, self.cu(1)]))
+    sh := self.mul(self.tu, self.r(SPV_OP_BITWISE_AND, self.tu, [h, self.cu(1)]), self.cu(16))
+    self.r(SPV_OP_BIT_FIELD_U_EXTRACT, self.tu, [w, sh, self.cu(16)])
+
+## What a kernel's body needs after `spv_begin`: the thread number `i`, the `pc` members loaded (the last is the thread
+## count), the buffer variables, the label `body` of the block that runs for a thread inside the count, and `done`.
+struct Sk
+    i int
+    pcs List[int]
+    wvar int
+    xvar int
+    ovar int
+    body int
+    done int
 
 ## The words of the finished module: header, then the sections in the order SPIR-V requires.
 fn Spv.finish(self) List[int]
@@ -647,17 +725,12 @@ fn Spv.finish(self) List[int]
     out.extend(self.code)
     out
 
-## The `block_u4i8` kernel (std.gpu.22): the same thread for (row, group, lane) as the Metal kernel of `U4I8_MSL`, in
-## 32-bit math. `w` (binding 0) and `xt` (binding 1) are read as 32-bit words, `out` (binding 2) is written; the push
-## constants are `rb, g, r0, groups, tw, n`, and a thread past `n` does nothing. `rb` and `g` are multiples of 4. A
-## thread is `x + y * 2097152` of its global invocation, so a dispatch of more than 32768 groups of 64 uses `y`.
-## The byte of each weight word is taken with `BitFieldUExtract`, each activation byte with `BitFieldSExtract`, so a sum
-## is the integer one of `bytes.dot_u4i8` exactly.
-fn spv_u4i8() List[int]
-    mut m := spv_new()
+## The start every kernel shares: capability, types, the three storage buffers (`w` and `xt` read-only at bindings 0 and 1,
+## `out` at 2), push constants of `npc` 32-bit members, the entry point (64 threads, `x + y * 2097152` of the global
+## invocation as the thread number `i`), and the guard that skips a thread past the count, the last push constant.
+fn spv_begin(mut m Spv, npc int) Sk
     m.h(SPV_OP_CAPABILITY, [1])
     m.h(SPV_OP_MEMORY_MODEL, [0, 1])
-    # Types.
     void := m.id()
     fvoid := m.id()
     tu := m.id()
@@ -694,7 +767,10 @@ fn spv_u4i8() List[int]
     m.g(SPV_OP_TYPE_RUNTIME_ARRAY, [rti, ti])
     m.g(SPV_OP_TYPE_STRUCT, [wblk, rtu])
     m.g(SPV_OP_TYPE_STRUCT, [oblk, rti])
-    m.g(SPV_OP_TYPE_STRUCT, [pcblk, tu, tu, tu, tu, tu, tu])
+    mut members := [pcblk]
+    for q in 0..npc
+        members.push(tu)
+    m.g(SPV_OP_TYPE_STRUCT, members)
     m.g(SPV_OP_TYPE_POINTER, [psb_w, 12, wblk])
     m.g(SPV_OP_TYPE_POINTER, [psb_o, 12, oblk])
     m.g(SPV_OP_TYPE_POINTER, [ppc, 9, pcblk])
@@ -705,19 +781,13 @@ fn spv_u4i8() List[int]
     m.g(SPV_OP_VARIABLE, [psb_w, xvar, 12])
     m.g(SPV_OP_VARIABLE, [psb_o, ovar, 12])
     m.g(SPV_OP_VARIABLE, [ppc, pcvar, 9])
-    # Constants.
-    u0 := m.const(tu, 0)
-    u1 := m.const(tu, 1)
-    u2 := m.const(tu, 2)
-    u3 := m.const(tu, 3)
-    u4 := m.const(tu, 4)
-    u8 := m.const(tu, 8)
-    u15 := m.const(tu, 15)
-    u16 := m.const(tu, 16)
-    u24 := m.const(tu, 24)
-    ustride := m.const(tu, 2097152)
-    i0 := m.const(ti, 0)
-    # Entry point and decorations.
+    m.tu = tu
+    m.ti = ti
+    m.tb = tb
+    m.psb_u = psb_u
+    m.psb_i = psb_i
+    m.u0 = m.cu(0)
+    ustride := m.cu(2097152)
     m.h(SPV_OP_ENTRY_POINT, [5, main, 1852399981, 0, gid])
     m.h(SPV_OP_EXECUTION_MODE, [main, 17, 64, 1, 1])
     m.d(SPV_OP_DECORATE, [gid, 11, 28])
@@ -729,54 +799,71 @@ fn spv_u4i8() List[int]
     m.d(SPV_OP_MEMBER_DECORATE, [wblk, 0, 35, 0])
     m.d(SPV_OP_MEMBER_DECORATE, [wblk, 0, 24])
     m.d(SPV_OP_MEMBER_DECORATE, [oblk, 0, 35, 0])
-    for k in 0..6
-        m.d(SPV_OP_MEMBER_DECORATE, [pcblk, k, 35, 4 * k])
+    for q in 0..npc
+        m.d(SPV_OP_MEMBER_DECORATE, [pcblk, q, 35, 4 * q])
     m.d(SPV_OP_DECORATE, [wvar, 34, 0])
     m.d(SPV_OP_DECORATE, [wvar, 33, 0])
     m.d(SPV_OP_DECORATE, [xvar, 34, 0])
     m.d(SPV_OP_DECORATE, [xvar, 33, 1])
     m.d(SPV_OP_DECORATE, [ovar, 34, 0])
     m.d(SPV_OP_DECORATE, [ovar, 33, 2])
-    # The function.
     m.c(SPV_OP_FUNCTION, [void, main, 0, fvoid])
     entry := m.id()
     m.c(SPV_OP_LABEL, [entry])
     gv := m.r(SPV_OP_LOAD, v3, [gid])
     gx := m.r(SPV_OP_COMPOSITE_EXTRACT, tu, [gv, 0])
     gy := m.r(SPV_OP_COMPOSITE_EXTRACT, tu, [gv, 1])
-    gys := m.r(SPV_OP_IMUL, tu, [gy, ustride])
-    i := m.r(SPV_OP_IADD, tu, [gx, gys])
+    gys := m.mul(tu, gy, ustride)
+    i := m.add(tu, gx, gys)
     mut pcs := List[int]()
-    for k in 0..6
-        kc := m.const(tu, k)
+    for q in 0..npc
+        kc := m.cu(q)
         p := m.r(SPV_OP_ACCESS_CHAIN, ppc_u, [pcvar, kc])
         pcs.push(m.r(SPV_OP_LOAD, tu, [p]))
-    rb := pcs[0]
-    g := pcs[1]
-    r0 := pcs[2]
-    groups := pcs[3]
-    tw := pcs[4]
-    n := pcs[5]
-    inside := m.r(SPV_OP_ULESS_THAN, tb, [i, n])
+    inside := m.r(SPV_OP_ULESS_THAN, tb, [i, pcs[npc - 1]])
     body := m.id()
     done := m.id()
     m.c(SPV_OP_SELECTION_MERGE, [done, 0])
     m.c(SPV_OP_BRANCH_COND, [inside, body, done])
     m.c(SPV_OP_LABEL, [body])
-    lane := m.r(SPV_OP_UMOD, tu, [i, tw])
-    gi := m.r(SPV_OP_UDIV, tu, [i, tw])
+    Sk(i: i, pcs: pcs, wvar: wvar, xvar: xvar, ovar: ovar, body: body, done: done)
+
+## Stores `v` at `out[idx]` and ends the kernel.
+fn spv_end(mut m Spv, k Sk, idx int, v int)
+    op := m.r(SPV_OP_ACCESS_CHAIN, m.psb_i, [k.ovar, m.u0, idx])
+    m.c(SPV_OP_STORE, [op, v])
+    m.c(SPV_OP_BRANCH, [k.done])
+    m.c(SPV_OP_LABEL, [k.done])
+    m.c(SPV_OP_RETURN, [])
+    m.c(SPV_OP_FUNCTION_END, [])
+
+## The `block_u4i8` kernel (std.gpu.22): the same thread for (row, group, lane) as the Metal kernel of `U4I8_MSL`, in
+## 32-bit math. `w` (binding 0) and `xt` (binding 1) are read as 32-bit words, `out` (binding 2) is written; the push
+## constants are `rb, g, r0, groups, tw, n`, and a thread past `n` does nothing. `rb` and `g` are multiples of 4. The byte
+## of each weight word is taken with `BitFieldUExtract`, each activation byte with `BitFieldSExtract`, so a sum is the
+## integer one of `bytes.dot_u4i8` exactly.
+fn spv_u4i8() List[int]
+    mut m := spv_new()
+    k := spv_begin(mut m, 6)
+    tu := m.tu
+    ti := m.ti
+    rb := k.pcs[0]
+    g := k.pcs[1]
+    r0 := k.pcs[2]
+    groups := k.pcs[3]
+    tw := k.pcs[4]
+    u2 := m.cu(2)
+    lane := m.r(SPV_OP_UMOD, tu, [k.i, tw])
+    gi := m.r(SPV_OP_UDIV, tu, [k.i, tw])
     group := m.r(SPV_OP_UMOD, tu, [gi, groups])
     rowq := m.r(SPV_OP_UDIV, tu, [gi, groups])
-    row := m.r(SPV_OP_IADD, tu, [rowq, r0])
+    row := m.add(tu, rowq, r0)
     rbw := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [rb, u2])
     gw := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [g, u2])
-    rowo := m.r(SPV_OP_IMUL, tu, [row, rbw])
-    grpo := m.r(SPV_OP_IMUL, tu, [group, gw])
-    wbase := m.r(SPV_OP_IADD, tu, [rowo, grpo])
-    c0 := m.r(SPV_OP_IMUL, tu, [group, g])
-    c0b := m.r(SPV_OP_IADD, tu, [c0, c0])
-    c0w := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [c0b, u2])
-    c1w := m.r(SPV_OP_IADD, tu, [c0w, gw])
+    wbase := m.add(tu, m.mul(tu, row, rbw), m.mul(tu, group, gw))
+    c0 := m.mul(tu, group, g)
+    c0w := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [m.add(tu, c0, c0), u2])
+    c1w := m.add(tu, c0w, gw)
     header := m.id()
     lbody := m.id()
     cont := m.id()
@@ -784,57 +871,182 @@ fn spv_u4i8() List[int]
     m.c(SPV_OP_BRANCH, [header])
     m.c(SPV_OP_LABEL, [header])
     acc := m.id()
-    k := m.id()
+    kk := m.id()
     accn := m.id()
     kn := m.id()
-    m.c(SPV_OP_PHI, [ti, acc, i0, body, accn, cont])
-    m.c(SPV_OP_PHI, [tu, k, u0, body, kn, cont])
-    more := m.r(SPV_OP_ULESS_THAN, tb, [k, gw])
+    i0 := m.ci(0)
+    m.c(SPV_OP_PHI, [ti, acc, i0, k.body, accn, cont])
+    m.c(SPV_OP_PHI, [tu, kk, m.u0, k.body, kn, cont])
+    more := m.r(SPV_OP_ULESS_THAN, m.tb, [kk, gw])
     m.c(SPV_OP_LOOP_MERGE, [merge, cont, 0])
     m.c(SPV_OP_BRANCH_COND, [more, lbody, merge])
     m.c(SPV_OP_LABEL, [lbody])
-    wi := m.r(SPV_OP_IADD, tu, [wbase, k])
-    wp := m.r(SPV_OP_ACCESS_CHAIN, psb_u, [wvar, u0, wi])
-    wv := m.r(SPV_OP_LOAD, tu, [wp])
-    lo_c := m.r(SPV_OP_IADD, tu, [c0w, k])
-    lo_m := m.r(SPV_OP_IMUL, tu, [lo_c, tw])
-    lo_i := m.r(SPV_OP_IADD, tu, [lo_m, lane])
-    lo_p := m.r(SPV_OP_ACCESS_CHAIN, psb_u, [xvar, u0, lo_i])
-    lo := m.r(SPV_OP_LOAD, tu, [lo_p])
-    hi_c := m.r(SPV_OP_IADD, tu, [c1w, k])
-    hi_m := m.r(SPV_OP_IMUL, tu, [hi_c, tw])
-    hi_i := m.r(SPV_OP_IADD, tu, [hi_m, lane])
-    hi_p := m.r(SPV_OP_ACCESS_CHAIN, psb_u, [xvar, u0, hi_i])
-    hi := m.r(SPV_OP_LOAD, tu, [hi_p])
-    loi := m.r(SPV_OP_BITCAST, ti, [lo])
-    hii := m.r(SPV_OP_BITCAST, ti, [hi])
+    wv := m.ldw(k.wvar, m.add(tu, wbase, kk))
+    lo := m.ldw(k.xvar, m.add(tu, m.mul(tu, m.add(tu, c0w, kk), tw), lane))
+    hi := m.ldw(k.xvar, m.add(tu, m.mul(tu, m.add(tu, c1w, kk), tw), lane))
+    loi := m.bi(lo)
+    hii := m.bi(hi)
     mut sum := acc
     for j in 0..4
-        off := m.const(tu, 8 * j)
-        wb := m.r(SPV_OP_BIT_FIELD_U_EXTRACT, tu, [wv, off, u8])
-        wl := m.r(SPV_OP_BITWISE_AND, tu, [wb, u15])
-        wh := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [wb, u4])
-        wli := m.r(SPV_OP_BITCAST, ti, [wl])
-        whi := m.r(SPV_OP_BITCAST, ti, [wh])
-        lb := m.r(SPV_OP_BIT_FIELD_S_EXTRACT, ti, [loi, off, u8])
-        hb := m.r(SPV_OP_BIT_FIELD_S_EXTRACT, ti, [hii, off, u8])
-        pl := m.r(SPV_OP_IMUL, ti, [wli, lb])
-        ph := m.r(SPV_OP_IMUL, ti, [whi, hb])
-        s1 := m.r(SPV_OP_IADD, ti, [sum, pl])
-        sum = m.r(SPV_OP_IADD, ti, [s1, ph])
+        wb := m.ux(wv, 8 * j, 8)
+        wl := m.r(SPV_OP_BITWISE_AND, tu, [wb, m.cu(15)])
+        wh := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [wb, m.cu(4)])
+        pl := m.mul(ti, m.bi(wl), m.sx(loi, 8 * j, 8))
+        ph := m.mul(ti, m.bi(wh), m.sx(hii, 8 * j, 8))
+        sum = m.add(ti, m.add(ti, sum, pl), ph)
     m.c(SPV_OP_IADD, [ti, accn, sum, i0])
-    m.c(SPV_OP_IADD, [tu, kn, k, u1])
+    m.c(SPV_OP_IADD, [tu, kn, kk, m.cu(1)])
     m.c(SPV_OP_BRANCH, [cont])
     m.c(SPV_OP_LABEL, [cont])
     m.c(SPV_OP_BRANCH, [header])
     m.c(SPV_OP_LABEL, [merge])
-    op := m.r(SPV_OP_ACCESS_CHAIN, psb_i, [ovar, u0, i])
-    m.c(SPV_OP_STORE, [op, acc])
-    m.c(SPV_OP_BRANCH, [done])
-    m.c(SPV_OP_LABEL, [done])
-    m.c(SPV_OP_RETURN, [])
-    m.c(SPV_OP_FUNCTION_END, [])
+    spv_end(mut m, k, k.i, acc)
     m.finish()
+
+## Thread split of the GGUF kernels: `lane = i % tw`, `rb = i / tw`, `block = rb % nb`, and the weight block number
+## `rb + r0 * nb`. Returns them as `[lane, rb, block, blk]`.
+fn spv_qsplit(mut m Spv, k Sk) List[int]
+    tu := m.tu
+    nb := k.pcs[0]
+    r0 := k.pcs[1]
+    tw := k.pcs[2]
+    lane := m.r(SPV_OP_UMOD, tu, [k.i, tw])
+    rb := m.r(SPV_OP_UDIV, tu, [k.i, tw])
+    block := m.r(SPV_OP_UMOD, tu, [rb, nb])
+    blk := m.add(tu, rb, m.mul(tu, r0, nb))
+    [lane, rb, block, blk]
+
+## The `uint` of weight bytes `4 * kk .. 4 * kk + 3` after the 2-byte scale of a block of `bsz2 * 2` bytes (blocks of 34
+## and 18 bytes are only 2-byte aligned, so it is read as two half-words).
+fn spv_hword(mut m Spv, k Sk, h int, kk int) int
+    tu := m.tu
+    lo := m.half(k.wvar, m.add(tu, h, m.cu(2 * kk)))
+    hi := m.half(k.wvar, m.add(tu, h, m.cu(2 * kk + 1)))
+    m.r(SPV_OP_BITWISE_OR, tu, [lo, m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [hi, m.cu(16)])])
+
+## The Q8_0 kernel (std.gpu.14 on Vulkan): `sum(w * x)` over the 32 `i8` weights of a block of 34 bytes, equal to the
+## Metal kernel's `out[i]`. Push constants `nb, r0, tw, n`; a weight matrix of under 8 GiB.
+fn spv_q8_0() List[int]
+    mut m := spv_new()
+    k := spv_begin(mut m, 4)
+    tu := m.tu
+    ti := m.ti
+    tw := k.pcs[2]
+    s := spv_qsplit(mut m, k)
+    h := m.add(tu, m.mul(tu, s[3], m.cu(17)), m.cu(1))
+    xi := m.add(tu, m.mul(tu, m.mul(tu, s[2], m.cu(8)), tw), s[0])
+    mut sum := m.ci(0)
+    for kk in 0..8
+        wv := m.bi(spv_hword(mut m, k, h, kk))
+        xv := m.bi(m.ldw(k.xvar, m.add(tu, xi, m.mul(tu, m.cu(kk), tw))))
+        for j in 0..4
+            sum = m.add(ti, sum, m.mul(ti, m.sx(wv, 8 * j, 8), m.sx(xv, 8 * j, 8)))
+    spv_end(mut m, k, k.i, sum)
+    m.finish()
+
+## The Q4_0 kernel (std.gpu.14 on Vulkan): `sum((nib - 8) * x)` over the 32 weights of a block of 18 bytes, the low
+## nibbles against the first 16 activations of the block and the high ones against the next 16.
+fn spv_q4_0() List[int]
+    mut m := spv_new()
+    k := spv_begin(mut m, 4)
+    tu := m.tu
+    ti := m.ti
+    tw := k.pcs[2]
+    s := spv_qsplit(mut m, k)
+    h := m.add(tu, m.mul(tu, s[3], m.cu(9)), m.cu(1))
+    xi := m.add(tu, m.mul(tu, m.mul(tu, s[2], m.cu(8)), tw), s[0])
+    m8 := m.ci(-8)
+    mut sum := m.ci(0)
+    for kk in 0..4
+        wv := spv_hword(mut m, k, h, kk)
+        x1 := m.bi(m.ldw(k.xvar, m.add(tu, xi, m.mul(tu, m.cu(kk), tw))))
+        x2 := m.bi(m.ldw(k.xvar, m.add(tu, xi, m.mul(tu, m.cu(kk + 4), tw))))
+        for j in 0..4
+            lo := m.add(ti, m.bi(m.ux(wv, 8 * j, 4)), m8)
+            hi := m.add(ti, m.bi(m.ux(wv, 8 * j + 4, 4)), m8)
+            sum = m.add(ti, sum, m.add(
+                ti,
+                m.mul(ti, lo, m.sx(x1, 8 * j, 8)),
+                m.mul(ti, hi, m.sx(x2, 8 * j, 8)),
+            ))
+    spv_end(mut m, k, k.i, sum)
+    m.finish()
+
+## Byte `j` (0 to 11) of the packed 12 scale bytes `s0, s1, s2` of a Q4_K block, with `bits` from bit `lsb` of it.
+fn spv_sbyte(mut m Spv, s List[int], j int, lsb int, bits int) int
+    word := if j < 4 then s[0] elif j < 8 then s[1] else s[2]
+    m.ux(word, 8 * (j % 4) + lsb, bits)
+
+## The Q4_K kernel (std.gpu.15 on Vulkan): a thread is one (row, super-block, lane) over a block of 144 bytes (36 words):
+## `sumi = sum_j sc[j] * dot_j` to `out[rb * 2 * tw + lane]` and `summs = sum_j m[j] * xsum_j` to the next `tw`, with the
+## 6-bit scales and mins unpacked as ggml's `get_scale_min_k4`. A weight matrix of under 16 GiB.
+fn spv_q4_k() List[int]
+    mut m := spv_new()
+    k := spv_begin(mut m, 4)
+    tu := m.tu
+    ti := m.ti
+    tw := k.pcs[2]
+    s := spv_qsplit(mut m, k)
+    wu := m.mul(tu, s[3], m.cu(36))
+    sc3 := [
+        m.ldw(k.wvar, m.add(tu, wu, m.cu(1))),
+        m.ldw(k.wvar, m.add(tu, wu, m.cu(2))),
+        m.ldw(k.wvar, m.add(tu, wu, m.cu(3))),
+    ]
+    xi := m.add(tu, m.mul(tu, m.mul(tu, s[2], m.cu(64)), tw), s[0])
+    mut sumi := m.ci(0)
+    mut summs := m.ci(0)
+    for j in 0..8
+        mut sc := 0
+        mut mn := 0
+        if j < 4
+            sc = m.bi(spv_sbyte(mut m, sc3, j, 0, 6))
+            mn = m.bi(spv_sbyte(mut m, sc3, j + 4, 0, 6))
+        else
+            lo4 := spv_sbyte(mut m, sc3, j + 4, 0, 4)
+            hi4 := spv_sbyte(mut m, sc3, j + 4, 4, 4)
+            sh := m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [spv_sbyte(mut m, sc3, j - 4, 6, 2), m.cu(4)])
+            sh2 := m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [spv_sbyte(mut m, sc3, j, 6, 2), m.cu(4)])
+            sc = m.bi(m.r(SPV_OP_BITWISE_OR, tu, [lo4, sh]))
+            mn = m.bi(m.r(SPV_OP_BITWISE_OR, tu, [hi4, sh2]))
+        shift := (j % 2) * 4
+        q := m.add(tu, wu, m.cu(4 + (j / 2) * 8))
+        mut dot := m.ci(0)
+        mut xs := m.ci(0)
+        for kk in 0..8
+            qw := m.ldw(k.wvar, m.add(tu, q, m.cu(kk)))
+            x := m.bi(m.ldw(k.xvar, m.add(tu, xi, m.mul(tu, m.cu(j * 8 + kk), tw))))
+            for b in 0..4
+                xb := m.sx(x, 8 * b, 8)
+                a := m.bi(m.ux(qw, 8 * b + shift, 4))
+                dot = m.add(ti, dot, m.mul(ti, a, xb))
+                xs = m.add(ti, xs, xb)
+        sumi = m.add(ti, sumi, m.mul(ti, sc, dot))
+        summs = m.add(ti, summs, m.mul(ti, mn, xs))
+    base := m.mul(tu, s[1], m.cu(2))
+    i0 := m.add(tu, m.mul(tu, base, tw), s[0])
+    op := m.r(SPV_OP_ACCESS_CHAIN, m.psb_i, [k.ovar, m.u0, i0])
+    m.c(SPV_OP_STORE, [op, sumi])
+    i1 := m.add(tu, m.mul(tu, m.add(tu, base, m.cu(1)), tw), s[0])
+    spv_end(mut m, k, i1, summs)
+    m.finish()
+
+## The SPIR-V pipeline of a GGUF kernel (`q8_0`, `q4_0` or `q4_k`; std.gpu.14, std.gpu.15), for `std.gpu.quant`: the
+## buffers `w`, `xt`, `out` and the constants `nb, r0, tw`. A `GpuError` where the host is not Vulkan.
+pub fn Device.quant_pipeline(self, kind str) Pipeline ! GpuError
+    if self.vk == 0
+        return GpuError(why: "std.gpu.22: quant_pipeline is the Vulkan host's; Metal has its own MSL")
+    if kind == "q8_0"
+        return self.vk_pipeline(spv_q8_0(), 3, 3)
+    if kind == "q4_0"
+        return self.vk_pipeline(spv_q4_0(), 3, 3)
+    if kind == "q4_k"
+        return self.vk_pipeline(spv_q4_k(), 3, 3)
+    GpuError(why: "std.gpu.22: no kernel `{kind}`")
+
+## True where the device is a Vulkan one (std.gpu.22).
+pub fn Device.vulkan(self) bool
+    self.vk != 0
 
 ## The module's bytes, 32-bit words in little-endian order.
 fn spv_bytes(words List[int]) bytes

@@ -44,7 +44,11 @@ golden as on Metal, and it compares every sum with the CPU's.
 
 ## Consequences
 
-Not done: the SIMD-group (subgroup) form of the kernel, Q4_0, Q8_0 and Q4_K kernels, the `par` offload and `gpu.Vec` on
+Amendment 2026-11-29: the Q8_0, Q4_0 and Q4_K kernels of `std.gpu.quant` (ADR 1352) are SPIR-V on Vulkan too, from the same builder
+(`spv_begin`, `spv_end`), reached through `Device.quant_pipeline(kind)`; `quant.ail` picks it when `dev.vulkan()`.
+Blocks of 18 and 34 bytes are read as half-words of 32-bit words. `tests/cases/std_gpu_quant.ail` passes on lavapipe.
+
+Not done: the SIMD-group (subgroup) form of the kernels, the `par` offload and `gpu.Vec` on
 Vulkan, Windows (Vulkan loader `vulkan-1.dll`), and a device-local staging path for discrete GPUs (buffers are
 host-visible coherent memory, which a discrete card reads over the bus). `rb` and `g` must be multiples of 4.
 Measured only on lavapipe; real-GPU speed is not known.
