@@ -4,23 +4,34 @@
 ## `out`, so a row costs one call, not one a block. The AIL bodies of `rt.vec_q40`, `rt.vec_q80` and `rt.vec_q4k` are
 ## the definitions and what a target without an assembled kernel runs.
 
-## `kind` 0 (Q4_0), 1 (Q8_0) or 2 (Q4_K): the bytes of a block of `w`.
+## `kind` 0 (Q4_0), 1 (Q8_0), 2 (Q4_K), 3 (Q6_K), 4 (Q5_K), 5 (Q3_K) or 6 (Q2_K): the bytes of a block of `w`.
 fn bq_stride(kind int) int
     if kind == 0
         return 18
     if kind == 1
         return 34
+    if kind == 3
+        return 210
+    if kind == 4
+        return 176
+    if kind == 5
+        return 110
+    if kind == 6
+        return 84
     144
 
 ## The bytes of the activations of one block.
 fn bq_xstride(kind int) int
-    if kind == 2
+    if kind >= 2
         return 256
     32
 
-## The sums of one block (two for Q4_K).
+## The sums of one block: one for Q4_0 and Q8_0, two for Q4_K, Q5_K and Q2_K (`sumi`, `summs`), sixteen for Q6_K and
+## Q3_K (one a group of 16 weights).
 fn bq_per(kind int) int
-    if kind == 2
+    if kind == 3 or kind == 5
+        return 16
+    if kind == 2 or kind == 4 or kind == 6
         return 2
     1
 
@@ -30,6 +41,14 @@ fn bq_name(kind int) str
         return "dot_q4_0"
     if kind == 1
         return "dot_q8_0"
+    if kind == 3
+        return "sums_q6_k"
+    if kind == 4
+        return "sums_q5_k"
+    if kind == 5
+        return "sums_q3_k"
+    if kind == 6
+        return "sums_q2_k"
     "dot_q4_k"
 
 ## A trap of type.bytes.25: `n` bytes of `w` is not a whole number of blocks of `kind`, or `m` bytes of `x` is not
@@ -160,3 +179,93 @@ fn vec_q4k(p int, q int, nb int, out int)
             summs = summs + bq_sm(w, j, 1) * xs
         store64(out + 16 * b, sumi)
         store64(out + 16 * b + 8, summs)
+
+## The weight at position `t` (0 to 15) of group `g` (0 to 15) of the Q6_K block at `w` (210 bytes: `ql` 128, `qh` 64,
+## 16 `i8` scales, `d`; ggml `dequantize_row_q6_K`), as `q - 32`. Group `g` is weights `16 g` to `16 g + 15`; with
+## `h = g / 8`, `u = g % 8`, quarter `u / 2` and `l = 16 (u % 2) + t`: the nibble of `ql[64 h + l + 32 (quarter % 2)]` (low for
+## quarters 0 and 1, high for 2 and 3) and two bits of `qh[32 h + l]` shifted by `2 quarter`.
+fn bk_q6(w int, g int, t int) int
+    h := g / 8
+    u := g % 8
+    qt := u / 2
+    l := 16 * (u % 2) + t
+    v := load8(w + 64 * h + l + 32 * (qt % 2))
+    nib := if qt < 2 then v & 15 else v >> 4
+    nib + (((load8(w + 128 + 32 * h + l) >> (2 * qt)) & 3) << 4) - 32
+
+## The same for Q3_K (110 bytes: `hmask` 32, `qs` 64, 12 bytes of scales, `d`): two bits of `qs[32 h + l]` shifted by
+## `2 (u / 2)` minus 4 where bit `4 h + u / 2` of `hmask[l]` is clear.
+fn bk_q3(w int, g int, t int) int
+    h := g / 8
+    u := g % 8
+    j := u / 2
+    l := 16 * (u % 2) + t
+    low := (load8(w + 32 + 32 * h + l) >> (2 * j)) & 3
+    if ((load8(w + l) >> (4 * h + j)) & 1) == 1
+        return low
+    low - 4
+
+## The unsigned weight at position `t` of group `g` of the Q5_K block at `w` (176 bytes: `d`, `dmin`, 12 bytes of scales
+## and mins, `qh` 32, `qs` 128; ggml `dequantize_row_q5_K`): the nibble of sub-block `g / 2` (low for an even one) of
+## the chunk's `qs` plus 16 where bit `g / 2` of `qh` is set. Sub-blocks are 32 weights, `t` is 0 to 31.
+fn bk_q5(w int, j int, t int) int
+    v := load8(w + 48 + 32 * (j / 2) + t)
+    nib := if j % 2 == 0 then v & 15 else v >> 4
+    nib + (((load8(w + 16 + t) >> j) & 1) << 4)
+
+## The 2-bit weight at position `t` of group `g` of the Q2_K block at `w` (84 bytes: 16 scale bytes, `qs` 64, `d`,
+## `dmin`; ggml `dequantize_row_q2_K`): two bits of `qs[32 h + 16 (u % 2) + t]` shifted by `2 (u / 2)`.
+fn bk_q2(w int, g int, t int) int
+    h := g / 8
+    u := g % 8
+    (load8(w + 16 + 32 * h + 16 * (u % 2) + t) >> (2 * (u / 2))) & 3
+
+## The sums of one block of `kind` 3 to 6 at `w` against the 256 activations of token `l` of the `tw`-lane layout of
+## `block_i8` at `x` (columns from `col0`), stored as words at `d`, `dst` words apart (`dst` is `tw` in a multi-token
+## result, 1 in a row's): Q6_K and Q3_K the 16 sums `sum(weight * x)` of the groups of 16; Q4_K-like Q5_K and Q2_K the
+## `sumi` and `summs` of ADR 1336 (Q5_K as Q4_K with the fifth bit; Q2_K `sumi = sum_g lo[g] * sum(q * x)` and `summs =
+## sum_g hi[g] * sum(x)`, the low and high nibbles of scale byte `g`). One definition for the row and the block kernels.
+fn bk_block(kind int, w int, x int, tw int, l int, col0 int, d int, dst int)
+    if kind == 3 or kind == 5
+        for g in 0..16
+            mut s := 0
+            for t in 0..16
+                wv := if kind == 3 then bk_q6(w, g, t) else bk_q3(w, g, t)
+                s = s + wv * bmq_x(x, tw, l, col0 + 16 * g + t)
+            store64(d + 8 * g * dst, s)
+        return
+    mut sumi := 0
+    mut summs := 0
+    if kind == 4
+        for j in 0..8
+            mut dot := 0
+            mut xs := 0
+            for t in 0..32
+                xv := bmq_x(x, tw, l, col0 + 32 * j + t)
+                dot = dot + bk_q5(w, j, t) * xv
+                xs = xs + xv
+            sumi = sumi + bq_sm(w, j, 0) * dot
+            summs = summs + bq_sm(w, j, 1) * xs
+    else
+        for g in 0..16
+            mut dot := 0
+            mut xs := 0
+            for t in 0..16
+                xv := bmq_x(x, tw, l, col0 + 16 * g + t)
+                dot = dot + bk_q2(w, g, t) * xv
+                xs = xs + xv
+            sc := load8(w + g)
+            sumi = sumi + (sc & 15) * dot
+            summs = summs + (sc >> 4) * xs
+    store64(d, sumi)
+    store64(d + 8 * dst, summs)
+
+## The row kernel of `kind` 4 to 6 over `nb` blocks at `p` and `q`, its sums stored as words from `out`.
+fn bk_row(kind int, p int, q int, nb int, out int)
+    for b in 0..nb
+        bk_block(kind, p + bq_stride(kind) * b, q, 1, 0, 256 * b, out + 8 * bq_per(kind) * b, 1)
+
+## `rt.vec_q6k(p, q, nb, out)`: for each of the `nb` Q6_K blocks of 210 bytes at `p` and the 256 `i8` activations a
+## block at `q`, the 16 exact sums `sum((q - 32) * x)` of the groups of 16 weights, 64-bit words from `out + 128 b`.
+fn vec_q6k(p int, q int, nb int, out int)
+    bk_row(3, p, q, nb, out)
