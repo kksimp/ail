@@ -400,3 +400,61 @@ pub fn Vec.free(self)
     if self.dev != 0
         unsafe
             gpu_vec_free(self.dev)
+
+## The kernel of `Device.u4i8` (std.gpu.9): one thread for one (row, group, lane), the exact sum of `bytes.dot_u4i8`
+## over the group's `g` bytes of packed weights against the lane's `i8` activations in the `block_i8` layout (`xt`).
+## The low nibbles meet the first `g` of the group's `2 * g` columns, the high nibbles the next `g`; a lane's byte of
+## column `c` is at `(c / 4 * tw + lane) * 4 + c % 4`, which for `tw` 1 is `c`. Integer math only, so the sums equal the
+## CPU's; a sum is at most `15 * 128 * 2 * 65536`, which fits in 32 bits.
+U4I8_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void u4i8(device const uchar* w [[buffer(0)]], device const packed_char4* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& rb [[buffer(3)]], constant int& g [[buffer(4)]], constant int& r0 [[buffer(5)]], constant int& groups [[buffer(6)]], constant int& tw [[buffer(7)]], uint i [[thread_position_in_grid]]) \{\n    uint lane = i % uint(tw);\n    uint gi = i / uint(tw);\n    uint group = gi % uint(groups);\n    ulong row = ulong(gi / uint(groups)) + ulong(r0);\n    device const packed_uchar4* wp = (device const packed_uchar4*)(w + row * ulong(rb) + ulong(group) * ulong(g));\n    uint c0 = group * 2u * uint(g);\n    uint c1 = c0 + uint(g);\n    int acc = 0;\n    for (uint k = 0; k < uint(g) / 4u; k++) \{\n        uchar4 wv = uchar4(wp[k]);\n        char4 lo = as_type<char4>(xt[(c0 / 4u + k) * uint(tw) + lane]);\n        char4 hi = as_type<char4>(xt[(c1 / 4u + k) * uint(tw) + lane]);\n        int4 a = int4(wv & uchar4(15)) * int4(lo) + int4(wv >> 4) * int4(hi);\n        acc += a.x + a.y + a.z + a.w;\n    }\n    out[i] = acc;\n}\n"
+
+## A device buffer holding `data`, copied once (std.gpu.9): the packed weights of a matrix stay in it between calls.
+pub fn Device.upload(self, data bytes) Buffer ! GpuError
+    n := data.len()
+    b := self.buffer(if n > 0 then n else 1)?
+    # Through a staging block of 1 MiB (`memcpy` into Metal memory, as `Buffer.put`), 8 bytes a store.
+    unsafe
+        step := 1048576
+        tmp := mem.alloc(step / 8, 0)
+        mut at := 0
+        while at < n
+            m := (n - at).min(step)
+            words := (m + 7) / 8
+            for j in 0..words
+                mut v := 0
+                for t in 0..8
+                    p := at + j * 8 + t
+                    if p < n
+                        v = v.bit_or(data.u8(p).shl(8 * t))
+                tmp.offset(j).write(v)
+            memcpy(b.base + at, addr_int(tmp), m)
+            at += m
+        mem.free(tmp)
+    b
+
+## The kernel `out.block_u4i8(w, xt, rb, g, r0, r1)` as a dispatch for `Device.run_all` (std.gpu.9): `w` the buffer of
+## the packed weights (`Device.upload`), `xt` the buffer of `acts.block_i8(2 * rb)`, `out` a buffer of
+## `(r1 - r0) * (rb / g) * tw` 32-bit integers, written in the same order as the CPU's `List[int]`. `p` is
+## `dev.pipeline(U4I8, "u4i8")`; `tw` is the lanes of `xt` (1, 4, 8 or 16). Chain several of these, and the kernels
+## that follow, in one `run_all`, and the sums are not read back between them.
+pub fn u4i8_job(
+    p Pipeline,
+    w Buffer,
+    xt Buffer,
+    out Buffer,
+    rb int,
+    g int,
+    r0 int,
+    r1 int,
+    tw int,
+) Job
+    groups := rb / g
+    Job(p: p, bufs: [w, xt, out], consts: [rb, g, r0, groups, tw], n: (r1 - r0) * groups * tw)
+
+## The pipeline of the `block_u4i8` kernel (std.gpu.9).
+pub fn Device.u4i8_pipeline(self) Pipeline ! GpuError
+    self.pipeline(U4I8_MSL, "u4i8")
+
+## The first `n` 32-bit integers of the buffer, as the sums a kernel wrote (std.gpu.9).
+pub fn Buffer.read_sums(self, n int) List[int]
+    self.read_i32(n)

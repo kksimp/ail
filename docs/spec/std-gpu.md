@@ -99,6 +99,29 @@ fn main()
     b.free()
 ```
 
+**std.gpu.9** — *(experimental, provisional rule number)* `dev.upload(data bytes) Buffer ! GpuError` copies `data` once into
+device memory. `dev.u4i8_pipeline()` is the pipeline of the integer kernel of `out.block_u4i8(w, xt, rb, g, r0, r1)`
+(`type.bytes.24`), and `gpu.u4i8_job(p, w, xt, out, rb, g, r0, r1, tw)` is its dispatch for `run_all`: `w` the uploaded
+packed weights, `xt` the uploaded `acts.block_i8(2 * rb)` (`tw` lanes), `out` a buffer of `(r1 - r0) * (rb / g) * tw` 32-bit
+integers, equal element for element to the CPU's `List[int]`, read with `out.read_sums(n)`. The kernel does integer math only,
+so it needs no `--accel` to be exact, but the module is only usable where Metal is. Several jobs chain in one command buffer
+with no read back between them. *(kksimp/ail#1599, ADR 1349)*
+
+```ail rules=std.gpu.9 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    w := dev.upload(b"\x21\x43\x21\x43")?
+    x := dev.upload(b"\x01\x02\x03\x04\x01\x01\x01\x01".block_i8(8))?
+    out := dev.buffer(4)?
+    p := dev.u4i8_pipeline()?
+    dev.run_all([gpu.u4i8_job(p, w, x, out, 4, 4, 0, 1, 1)])?
+    print(out.read_sums(1))
+```
+
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
