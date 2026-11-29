@@ -38,4 +38,17 @@ fn main() ! gpu.GpuError
             ob2 := dev.buffer(n * 4)?
             dev.run_all([gpu.u4i8_simd_job(ps, wb, xb, ob2, rb, g, 1, rows)])?
             assert(ob2.read_sums(n) == want, "u4i8 simd sums differ")
+            for rpt, short in [(1, true), (2, true), (4, false), (4, true), (8, true)]
+                pr := dev.u4i8_pipeline_rows(rpt, short)?
+                ob3 := dev.buffer(n * 4)?
+                dev.run_all([gpu.u4i8_rows_job(pr, wb, xb, ob3, rb, g, 1, rows, rpt)])?
+                assert(
+                    ob3.read_sums(n) == want,
+                    "u4i8 {rpt} rows a thread (short {short}) sums differ",
+                )
+            for short in [false, true]
+                pw := dev.u4i8_pipeline_row(short)?
+                ob4 := dev.buffer(n * 4)?
+                dev.run_all([gpu.u4i8_row_job(pw, wb, xb, ob4, rb, g, 1, rows)])?
+                assert(ob4.read_sums(n) == want, "u4i8 row a thread (short {short}) sums differ")
     print("gpu u4i8 ok")
