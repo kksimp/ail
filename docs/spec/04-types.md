@@ -1347,7 +1347,7 @@ bounds, as for lists (`type.coll.4`); a missing bound is the start or the end.
 It traps if `lo > hi` or a bound is outside `0..=b.len()`. A slice that is only
 read in place (written in the call of a kernel that takes one, or bound to a local
 whose every use is such an argument or a `len`) makes no copy; the bounds are
-checked where the slice is written or bound. *(ADR 0412)*
+checked where the slice is written or bound. *(ADR 0412, ADR 1360)*
 
 **type.bytes.5** — `for x in b` and comprehensions over `b` give each byte as
 a `u8`, in order. *(ADR 0412)*
