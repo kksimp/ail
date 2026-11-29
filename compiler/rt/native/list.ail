@@ -332,6 +332,52 @@ fn list_take(xs List[int], n int, size int, head str, tail str) List[int]
     len := load64(list_addr(xs))
     list_slice(xs, 0, if n < len then n else len, size)
 
+## `xs[a..b].sum()` read in place (type.coll.12, ADR 1360): the sum of the window, in the order and with the traps of
+## the sum of its copy.
+fn list_sum_int_r(xs List[int], a int, b int, head str, tail str) int
+    data := load64(list_addr(xs) + 16)
+    mut s := 0
+    for i in a..b
+        v := load64(data + 8 * i)
+        t := s + v
+        if (v >= 0 and t < s) or (v < 0 and t > s)
+            flush()
+            out_str(head)
+            out_str("`sum` overflows `int`\n")
+            trap_tail(tail)
+            trace_frames(tail)
+            flush_to(2)
+            sys_exit(1)
+        s = t
+    s
+
+fn list_sum_float_r(xs List[int], a int, b int) float
+    list_sum_tree(load64(list_addr(xs) + 16), a, b)
+
+fn list_sum_f32_r(xs List[int], a int, b int) float
+    data := load64(list_addr(xs) + 16)
+    mut t := 0.0.to_f32()
+    for i in a..b
+        t = t + loadf(data + 8 * i).to_f32()
+    t.to_float()
+
+## `xs[a..b].min()` and `.max()` read in place: the index in `xs` (not in the window) of the first least or greatest
+## element, or -1 for an empty window.
+fn list_extreme_r(xs List[int], a int, b int, kind int, greatest int) int
+    if a >= b
+        return -1
+    data := load64(list_addr(xs) + 16)
+    mut best := a
+    for i in a + 1..b
+        x := load64(data + 8 * i)
+        y := load64(data + 8 * best)
+        if greatest == 0
+            if list_word_lt(kind, x, y)
+                best = i
+        elif list_word_lt(kind, y, x)
+            best = i
+    best
+
 fn list_sum_int(xs List[int], head str, tail str) int
     p := list_addr(xs)
     data := load64(p + 16)

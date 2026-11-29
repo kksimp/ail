@@ -3,7 +3,10 @@
 ## place (type.bytes.24). When every use of the slice's value is one of
 ##   - a `len` (becomes `end - a`), or
 ##   - the list operand of a kernel that takes a `(list, from)` pair, with `from` the constant 0
-##     (the pair becomes `(d, a)`),
+##     (the pair becomes `(d, a)`), or
+##   - the operand of a list reduction (`sum` of `int`, `float` or `f32`, `min`, `max`), which becomes the variant that
+##     takes `(d, a, b)` and sums or compares the same elements in the same order (type.coll.12; `min` and `max` give an
+##     index in `d`, and the `get` of that index reads `d`),
 ## the copy is dropped. The slice's bounds were checked before the copy, and `bytes` are immutable, so what the
 ## kernels read is the bytes they read after the copy. A slice with any other use (a block parameter, a copy, a
 ## call that wants the value) keeps its copy.
@@ -31,16 +34,33 @@ fn reads_only(i Inst) bool
             or i.name == "rt.list_dot"
             or i.name == "rt.list_dot_f16"
             or i.name == "rt.note_len"
+            or ranged_name(i.name) != ""
+            or ranged_name_of(i.name)
     match i.op
         "const" | "add" | "sub" | "mul" | "len" | "get" | "lt" | "le" | "gt" | "ge" | "eq" | "ne" | "and" | "or" | "not" | "neg" | "bounds" | "str" => true
         _ => false
+
+## The variant of a list reduction that reads the window `(d, a, b)` of a list in place, else "".
+pub fn ranged_name(name str) str
+    match name
+        "rt.list_sum_float" => "rt.list_sum_float_r"
+        "rt.list_sum_f32" => "rt.list_sum_f32_r"
+        "rt.list_sum_int" => "rt.list_sum_int_r"
+        "rt.list_extreme" => "rt.list_extreme_r"
+        _ => ""
+
+fn ranged_name_of(name str) bool
+    name == "rt.list_sum_float_r"
+        or name == "rt.list_sum_f32_r"
+        or name == "rt.list_sum_int_r"
+        or name == "rt.list_extreme_r"
 
 pub fn slice_views(f Func) Func
     if opt_off("sliceview") or f.name.starts_with("rt.")
         return f
     mut slices := Map[int, Inst]()
     mut lists := Set[int]()
-    mut at := Map[int, List[int]]()
+    mut ext := Map[int, int]()
     for blk in f.blocks
         for i in blk.insts
             if i.op == "call" and i.dst >= 0
@@ -51,32 +71,37 @@ pub fn slice_views(f Func) Func
                     lists.add(i.dst)
     if slices.len() == 0
         return f
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call"
+                and i.name == "rt.list_extreme"
+                and i.dst >= 0
+                and lists.contains(i.arg(0))
+                ext[i.dst] = i.arg(0)
     defs := defs_of(f)
     mut ok := Set[int]()
     for v in slices.keys()
         ok.add(v)
-    # Every use of a slice's value must be one the pass rewrites.
-    preds := pred_counts(f)
-    mut chains := Map[int, List[int]]()
+    # Every use of a slice's value must be one the pass rewrites; `uses` has the (block, position) of each use of a
+    # list slice, whose reads must see no write.
+    mut uses := Map[int, List[int]]()
+    mut home := Map[int, List[int]]()
     for b in 0..f.blocks.len()
         blk := f.blocks[b]
         for k in 0..blk.insts.len()
             i := blk.insts[k]
             if lists.contains(i.dst) and i.op == "call"
-                chains[i.dst] = straight_line(f, preds, b)
-                at[i.dst] = [0, k, k]
+                home[i.dst] = [b, k]
+                uses[i.dst] = []
             for q in 0..i.argc()
                 v := i.arg(q)
                 if lists.contains(v) and v != i.dst
-                    ch := chains.get(v) else
+                    mut us := uses.get(v) else
                         ok.remove(v)
                         continue
-                    ci := index_in(ch, b)
-                    pos := at[v]
-                    if ci < 0
-                        ok.remove(v)
-                    elif ci > pos[0] or (ci == pos[0] and k > pos[2])
-                        at[v] = [ci, pos[1], k]
+                    us.push(b)
+                    us.push(k)
+                    uses[v] = us
         for p in blk.term.args
             for v in p
                 ok.remove(v)
@@ -85,23 +110,23 @@ pub fn slice_views(f Func) Func
         if blk.term.value >= 0
             ok.remove(blk.term.value)
         for i in blk.insts
-            keep := rewritable(f, defs, i)
+            keep := rewritable(f, defs, ext, i)
             for k in 0..i.argc()
                 v := i.arg(k)
                 if ok.contains(v) and not keep.contains(k)
                     ok.remove(v)
+    mut preds := [[0] for _ in 0..f.blocks.len()]
+    for b in 0..f.blocks.len()
+        preds[b].clear()
+    for b in 0..f.blocks.len()
+        for t in f.blocks[b].term.targets
+            preds[t].push(b)
     for v in slices.keys()
         if not lists.contains(v) or not ok.contains(v)
             continue
-        ch := chains[v]
-        pos := at[v]
-        for ci in 0..pos[0] + 1
-            insts := f.blocks[ch[ci]].insts
-            from := if ci == 0 then pos[1] + 1 else 0
-            to := if ci == pos[0] then pos[2] else insts.len()
-            for k in from..to
-                if not reads_only(insts[k])
-                    ok.remove(v)
+        h := home[v]
+        if not quiet(f, preds, h[0], h[1], uses[v])
+            ok.remove(v)
     if ok.len() == 0
         return f
     mut g := f
@@ -116,7 +141,20 @@ pub fn slice_views(f Func) Func
                 s := slices[i.arg(0)]
                 out.push(inst(i.dst, "sub", [s.arg(2), s.arg(1)]))
                 continue
+            if i.op == "get" and ok.contains(i.arg(0)) and ext.contains(i.arg(1))
+                s := slices[i.arg(0)]
+                out.push(i.with_arg(0, s.arg(0)))
+                continue
             mut j := i
+            if i.op == "call" and ranged_name(i.name) != "" and ok.contains(i.arg(0))
+                s := slices[i.arg(0)]
+                mut args := [s.arg(0), s.arg(1), s.arg(2)]
+                for k in 1..i.argc()
+                    args.push(i.arg(k))
+                j = i.with_args(args)
+                j.name = ranged_name(i.name)
+                out.push(j)
+                continue
             if i.op == "call"
                 for k in view_lists(i.name)
                     s := slices.get(j.arg(k)) else continue
@@ -126,54 +164,87 @@ pub fn slice_views(f Func) Func
         g.blocks[b].insts = out
     g
 
-## The operand positions of `i` that are a slice's value the pass can rewrite: a `len`'s operand, and the list operands
-## of a kernel whose first byte is the constant 0.
-fn rewritable(f Func, defs List[Def], i Inst) Set[int]
+## Whether nothing but reads can run between the list slice at (`sb`, `sk`) and its uses (`uses`: block and position
+## pairs), on any path from the slice to a use: the blocks that can be reached from the slice and can reach a use are
+## checked whole, the slice's own block after the slice, and a block with a last use up to that use.
+fn quiet(f Func, preds List[List[int]], sb int, sk int, uses List[int]) bool
+    mut last := Map[int, int]()
+    mut q := 0
+    while q < uses.len()
+        b := uses[q]
+        k := uses[q + 1]
+        cur := last.get(b) else -1
+        if k > cur
+            last[b] = k
+        q += 2
+    # What can run after the slice, before a use, without passing the slice again: the blocks reached by at least one
+    # edge, and the blocks from which a use is reached by at least one edge. A path that comes back to the slice's own
+    # block takes the slice again, so it doesn't count.
+    mut after := Set[int]()
+    mut work := List[int]()
+    for t in f.blocks[sb].term.targets
+        work.push(t)
+    while work.len() > 0
+        b := work.pop() else break
+        if b == sb or after.contains(b)
+            continue
+        after.add(b)
+        for t in f.blocks[b].term.targets
+            work.push(t)
+    mut before := Set[int]()
+    mut sb_through := false
+    for b in last.keys()
+        if b == sb
+            continue
+        for p in preds[b]
+            work.push(p)
+    while work.len() > 0
+        b := work.pop() else break
+        if b == sb
+            sb_through = true
+            continue
+        if before.contains(b)
+            continue
+        before.add(b)
+        for p in preds[b]
+            work.push(p)
+    for b in last.keys()
+        if b != sb and not after.contains(b)
+            return false
+    for b in 0..f.blocks.len()
+        if b != sb and not after.contains(b)
+            continue
+        through := if b == sb then sb_through else before.contains(b)
+        if not through and not last.contains(b)
+            continue
+        insts := f.blocks[b].insts
+        from := if b == sb then sk + 1 else 0
+        to := if through then insts.len() else last[b]
+        for k in from..to
+            if not reads_only(insts[k])
+                return false
+    true
+
+## The operand positions of `i` that are a slice's value the pass can rewrite: a `len`'s operand, the list operand of a
+## reduction, the list operand of the `get` of an index a `min` or `max` of the slice found, and the list operands of
+## a kernel whose first byte is the constant 0.
+fn rewritable(f Func, defs List[Def], ext Map[int, int], i Inst) Set[int]
     mut keep := Set[int]()
     if i.op == "len"
         keep.add(0)
         return keep
+    if i.op == "get"
+        e := ext.get(i.arg(1)) else return keep
+        if e == i.arg(0)
+            keep.add(0)
+        return keep
     if i.op != "call"
+        return keep
+    if ranged_name(i.name) != ""
+        keep.add(0)
         return keep
     for k in view_lists(i.name)
         if z := const_of(f, defs, i.arg(k + 1))
             if z == 0
                 keep.add(k)
     keep
-
-## How many edges lead to each block (a block that is a jump target of its own loop counts the back edge).
-fn pred_counts(f Func) List[int]
-    mut n := [0 for _ in 0..f.blocks.len()]
-    for blk in f.blocks
-        for t in blk.term.targets
-            n[t] += 1
-    n
-
-## The blocks a straight run of code goes through from `b`: on to the one block a `jump` leads to, or the one a `branch`
-## leads to besides a block that traps, as long as that block has no other way in.
-fn straight_line(f Func, preds List[int], b int) List[int]
-    mut out := [b]
-    mut cur := b
-    while out.len() < 64
-        t := f.blocks[cur].term
-        mut nxt := -1
-        if t.kind == "jump"
-            nxt = t.targets[0]
-        elif t.kind == "branch"
-            d0 := f.blocks[t.targets[0]].term.kind == "unreachable"
-            d1 := f.blocks[t.targets[1]].term.kind == "unreachable"
-            if d0 and not d1
-                nxt = t.targets[1]
-            elif d1 and not d0
-                nxt = t.targets[0]
-        if nxt < 0 or preds[nxt] != 1 or out.contains(nxt)
-            break
-        out.push(nxt)
-        cur = nxt
-    out
-
-fn index_in(xs List[int], x int) int
-    for k in 0..xs.len()
-        if xs[k] == x
-            return k
-    -1
