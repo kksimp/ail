@@ -221,3 +221,45 @@ fn main() ! gpu.GpuError
     dev.run_all([ops.fold(sums, sc, bi, sx, cx, xs, out, 1, 1, 1, 1, 1, 1, s, 0)])?
     print(out.read_f64(1))
 ```
+
+**std.gpu.17** — `use std.gpu.layer` *(experimental)*: `gpulayer.open(dev)` compiles the kernels a whole layer needs beside
+`std.gpu.ops`, with the same software binary64 (`std.gpu.10`). `lk.pack(x, xt, sx, xs, cols, group)` packs the `cols` doubles
+of `x` for a 4-bit product on the device, `group` inputs (a multiple of 16) to a scale: for group `g`, `sx[g]` is
+`sa / gpulayer.pack_lim(group)` with `sa` the sum of the magnitudes added in order (`1.0` when it is zero), `xs[g]` the sum
+of the inputs added in order, and each input becomes the integer `(x * (1.0 / sx[g])).round()` (`type.num.9`), written as
+three digits `d0 + 256 * d1 + 65536 * d2`, each from -128 to 127. `xt` (`4 * cols` bytes) holds the digit planes as three
+tokens of `acts.block_i8(cols)` (`type.bytes.24`: 4 lanes, the fourth zero), a group's even inputs before its odd ones,
+so it is the `xt` of `gpu.u4i8_job` with `tw` 4, and `ops.fold` with `lanes` 1, `mode` 0 and `pstride` 1 reads the sums,
+`sx` and `xs`. `pack_lim(group)` is `33554431 / 15 - group / 2`, which keeps a lane sum under 2^25. *(ADR 1353)*
+
+**std.gpu.18** — `lk.kv_append64(k, v, kc, vc, pos, w)` copies `w` doubles to position `pos` of the binary64 caches `kc` and
+`vc` (`w` doubles a position, one position after the other). `lk.attn64(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn)` is
+`ops.attn` (`std.gpu.12`) over those caches: scores `q.dot(k) * (1.0 / hd.sqrt())` (`type.coll.36`'s order), weights
+`exp(score - max) / sum` with the sum added in order, and feature `f` of a head's output `0.0 + w[0] * v[0][f] + w[1] *
+v[1][f] + ...` added in order. `tools/gpu/layer/run.sh` runs a whole layer of these and the ops of `std.gpu.9` to
+`std.gpu.13` and compares every vector with the CPU's, on Metal and, with the kernels compiled as C++, on any host. *(ADR 1353)*
+
+```ail rules=std.gpu.17,std.gpu.18 norun
+use std.gpu
+use std.gpu.layer
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    lk := gpulayer.open(dev)?
+    x := dev.buffer(8 * 16)?
+    x.write_f64([0.5 * i.to_float() - 3.0 for i in 0..16])
+    xt := dev.buffer(4 * 16)?
+    sx := dev.buffer(8)?
+    xs := dev.buffer(8)?
+    dev.run_all([lk.pack(x, xt, sx, xs, 16, 16)])?
+    print(xs.read_f64(1))                # [12.0]
+    q := dev.buffer(8 * 16)?
+    kc := dev.buffer(8 * 16)?
+    vc := dev.buffer(8 * 16)?
+    scratch := dev.buffer(8)?
+    out := dev.buffer(8 * 16)?
+    dev.run_all([lk.kv_append64(x, x, kc, vc, 0, 16), lk.attn64(q, kc, vc, scratch, out, 1, 1, 1, 16, 1)])?
+    print(out.read_f64(16) == x.read_f64(16))   # true: one position has weight 1.0
+```

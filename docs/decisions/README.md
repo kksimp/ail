@@ -1126,3 +1126,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1345](1345-reader-read-into.md) | `Reader.read_into(buf, n)` and `fs.fd_read_into`: reading into a caller-owned `List[u8]` so a read loop reuses one buffer *(delegated)* | Accepted | 2026-11-29 |
 | [1349](1349-gpu-integer-kernels.md) | Integer kernels on Metal: `block_u4i8` as a `std.gpu` dispatch *(delegated)* | Accepted | 2026-11-29 |
 | [1351](1351-gpu-exact-decode.md) | A decode token on the GPU with the CPU's bits: software binary64 in MSL *(delegated)* | Accepted | 2026-11-29 |
+| [1353](1353-gpu-layer-check.md) | A whole layer on the GPU checked against the CPU: device packing, binary64 attention, plans replayed in the cloud *(delegated)* | Accepted | 2026-11-29 |
