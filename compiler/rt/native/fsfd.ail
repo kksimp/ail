@@ -76,6 +76,58 @@ fn fs_fd_read(fd int, path str, off int, len int, at str) str
     os_succeed()
     str_at(s)
 
+## `buf` made to hold `n` bytes copied from `src`, reusing its capacity; `n`.
+fn fsfd_fill_list(buf List[int], src int, n int) int
+    p := list_addr(buf)
+    store64(p, 0)
+    list_reserve(buf, 0, n, 1, 1)
+    copy_bytes(load64(p + 16), src, n)
+    store64(p, n)
+    n
+
+## `fs.fd_read_into(fd, path, off, buf, n)` (std.fs.49): up to `n` bytes from
+## `off` into the `List[u8]` `buf`, which then holds exactly what was read
+## (empty at the end of the file); the count. The list keeps its capacity, and
+## grows only when it is smaller than what the file can give.
+fn fs_fd_read_into(fd int, path str, off int, buf List[int], n int, at str) int
+    if off < 0 or n < 0
+        flush()
+        out_str("trap[std.fs.49]: negative offset or length\n")
+        flush_to(2)
+        sys_exit(1)
+    mut want := n
+    st := os_scratch(OS_TMP)
+    mut known := false
+    if os_fstat(fd, st) >= 0
+        size := load64(st + os_pick(48, 48, 72))
+        if size >= 0 and size < 1099511627776
+            known = true
+            want = if off >= size then 0 else (if n < size - off then n else size - off)
+    if not known and want > 1073741824
+        want = 1073741824
+    p := list_addr(buf)
+    store64(p, 0)
+    list_reserve(buf, 0, want, 1, 1)
+    data := load64(p + 16)
+    mut got := 0
+    mut r := 0
+    if want > 0 or off == 0
+        r = os_lseek(fd, off, 0)
+    while r >= 0 and got < want
+        r = os_read(fd, data + got, want - got)
+        if r == -4
+            r = 0
+            continue
+        if r <= 0
+            break
+        got += r
+    if r < 0
+        fsattr_fail(path, r, at)
+        return -1
+    store64(p, got)
+    os_succeed()
+    got
+
 ## `fs.fd_write(fd, path, off, data)` (std.fs.47): `data` over the bytes from
 ## `off`; a negative `off` writes at the descriptor's own position, which for a
 ## handle opened to add is the end of the file.

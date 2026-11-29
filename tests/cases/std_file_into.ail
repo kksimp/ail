@@ -1,0 +1,61 @@
+## std.file.12, std.fs.49: `read_into` fills a caller-owned `List[u8]`, which keeps
+## its capacity across reads. The file's bytes are `i % 251`.
+use std.file
+
+fn pattern(from int, n int) bytes
+    mut xs := List[u8]()
+    for i in from..from + n
+        xs.push_u8(i % 251)
+    bytes.from_list(xs)
+
+fn same(buf List[u8], from int, n int) bool
+    buf.len() == n and bytes.from_list(buf) == pattern(from, n)
+
+fn main() !
+    base := "{env.get("TMPDIR") else env.get("TEMP") else "/tmp"}/ail-std-file-into"
+    fs.make_dir(base)?
+    f := "{base}/a.bin"
+    total := 1000000
+    fs.write_bytes(f, pattern(0, total))?
+
+    mut r := file.open(f)?
+    mut buf := List[u8]()
+
+    # A large read goes from the file into the list; the position follows.
+    mut n := r.read_into(mut buf, 300000)?
+    print("{n} {r.tell()} {same(buf, 0, 300000)}")
+
+    # A small read after it, then `read` and `read_into` mixed.
+    n = r.read_into(mut buf, 10)?
+    print("{n} {r.tell()} {same(buf, 300000, 10)}")
+    b := r.read(5)?
+    print("{b.len()} {r.tell()} {b == pattern(300010, 5)}")
+    n = r.read_into(mut buf, 400000)?
+    print("{n} {r.tell()} {same(buf, 300015, 400000)}")
+
+    # The list's contents are replaced by each read.
+    n = r.read_into(mut buf, 262144)?
+    print("{n} {r.tell()} {same(buf, 700015, 262144)}")
+
+    # A read past what the file holds returns what is left, then 0 and an empty list.
+    n = r.read_into(mut buf, 5000000)?
+    print("{n} {r.tell()} {same(buf, 962159, 37841)}")
+    n = r.read_into(mut buf, 300000)?
+    print("{n} {buf.len()}")
+    n = r.read_into(mut buf, 0)?
+    print("{n} {buf.len()}")
+
+    # Seek back, then read_into again; a zero-length read leaves the position.
+    r.seek(123456)
+    n = r.read_into(mut buf, 270000)?
+    print("{n} {r.tell()} {same(buf, 123456, 270000)}")
+    n = r.read_into(mut buf, 0)?
+    print("{n} {r.tell()}")
+    r.seek(999990)
+    n = r.read_into(mut buf, 20)?
+    print("{n} {same(buf, 999990, 10)}")
+
+    r.close()
+    fs.remove(f)?
+    fs.remove(base)?
+    print("done")

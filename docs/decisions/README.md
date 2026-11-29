@@ -1121,3 +1121,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1340](1340-gate-fanout.md) | The gate fanned out over containers, with one build per head *(delegated)* | Accepted | 2026-11-28 |
 | [1341](1341-descriptor-file-handles.md) | `std.file` Reader and Writer hold a descriptor, over new `fs.fd_open`/`fd_read`/`fd_write`/`fd_close`; partly supersedes ADR 1071 *(delegated)* | Accepted | 2026-11-29 |
 | [1343](1343-fold-planes.md) | `fs.fold_planes(src, tw, k, planes)`: the digit planes of a `block_u4i8` result folded to floats in one pass (`type.bytes.29`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1345](1345-reader-read-into.md) | `Reader.read_into(buf, n)` and `fs.fd_read_into`: reading into a caller-owned `List[u8]` so a read loop reuses one buffer *(delegated)* | Accepted | 2026-11-29 |
