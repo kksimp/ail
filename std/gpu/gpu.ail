@@ -28,12 +28,17 @@ pub struct Device
     dev int
     queue int
     label str
+    ## The Vulkan state block (std.gpu.22); 0 on Metal.
+    vk int
 
 ## A block of shared memory both the CPU and the GPU see (std.gpu.3).
 pub struct Buffer
     obj int
     base int
     size int
+    ## Vulkan only (std.gpu.22): the device memory, and the `VkDevice` (0 for a Metal buffer).
+    vmem int
+    dev int
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -41,6 +46,11 @@ pub struct Pipeline
     func int
     pso int
     width int
+    ## Vulkan only (std.gpu.22): the pipeline layout, the buffers and constants it takes, and the `VkDevice` (0 for Metal).
+    layout int
+    nbufs int
+    nconsts int
+    dev int
 
 ## The address of `p` as an integer.
 fn addr_of(p *u8) int
@@ -144,7 +154,9 @@ fn has_target_metal() bool
 ## there is no Metal.
 pub fn open() Device ! GpuError
     if not has_target_metal()
-        return GpuError(why: "std.gpu.1: Metal is only available on macOS")
+        if fs.exists("/proc/self")
+            return vk_open()
+        return GpuError(why: "std.gpu.1: Metal is only available on macOS, Vulkan on Linux")
     unsafe
         dev := MTLCreateSystemDefaultDevice()
         if dev == 0
@@ -152,7 +164,7 @@ pub fn open() Device ! GpuError
         queue := msg0(dev, "newCommandQueue")
         if queue == 0
             return GpuError(why: "std.gpu.1: cannot make a command queue")
-        Device(dev: dev, queue: queue, label: text_of(msg0(dev, "name")))
+        Device(dev: dev, queue: queue, label: text_of(msg0(dev, "name")), vk: 0)
 
 ## The device's name, such as `Apple M1` (std.gpu.1).
 pub fn Device.name(self) str
@@ -162,6 +174,8 @@ pub fn Device.name(self) str
 pub fn Device.buffer(self, size int) Buffer ! GpuError
     if size <= 0
         return GpuError(why: "std.gpu.3: a buffer needs a positive size")
+    if self.vk != 0
+        return self.vk_buffer(size)
     unsafe
         obj := msg2(self.dev, "newBufferWithLength:options:", size, 0)
         if obj == 0
@@ -169,7 +183,7 @@ pub fn Device.buffer(self, size int) Buffer ! GpuError
         # Metal returns the memory zeroed, and it is not the program's own (`std.mem`) memory, so it
         # is never touched through a checked pointer: a recycled address can sit in a freed block's range.
         base := msg0(obj, "contents")
-        Buffer(obj: obj, base: base, size: size)
+        Buffer(obj: obj, base: base, size: size, vmem: 0, dev: 0)
 
 ## The size of the buffer in bytes (std.gpu.3).
 pub fn Buffer.size(self) int
@@ -178,6 +192,10 @@ pub fn Buffer.size(self) int
 ## Releases the buffer; it is not used afterwards (std.gpu.3).
 pub fn Buffer.release(self)
     unsafe
+        if self.dev != 0
+            vkDestroyBuffer(self.dev, self.obj, 0)
+            vkFreeMemory(self.dev, self.vmem, 0)
+            return
         msg0(self.obj, "release")
 
 ## Copies `xs` into the buffer from its start.
@@ -186,15 +204,23 @@ fn Buffer.put(self, xs List[u8])
         tmp := mem.alloc(xs.len(), 0.to_u8())
         for i in 0..xs.len()
             tmp.offset(i).write(xs[i])
-        memcpy(self.base, addr_of(tmp), xs.len())
+        copy_in(self.dev != 0, self.base, addr_of(tmp), xs.len())
         mem.free(tmp)
 
+## Copies `n` bytes to `dst`: by `memcpy` into Metal memory, by `vk_copy` where the host is Vulkan (no libc call).
+fn copy_in(vk bool, dst int, src int, n int)
+    unsafe
+        if vk
+            vk_copy(dst, src, n)
+        else
+            memcpy(dst, src, n)
+
 ## `n` bytes at the address `base`.
-fn copy_out(base int, n int) bytes
+fn copy_out(vk bool, base int, n int) bytes
     mut xs := List[u8]()
     unsafe
         tmp := mem.alloc(n, 0.to_u8())
-        memcpy(addr_of(tmp), base, n)
+        copy_in(vk, addr_of(tmp), base, n)
         for i in 0..n
             xs.push(tmp.offset(i).read())
         mem.free(tmp)
@@ -202,7 +228,7 @@ fn copy_out(base int, n int) bytes
 
 ## The first `n` bytes of the buffer.
 fn Buffer.take(self, n int) bytes
-    copy_out(self.base, n)
+    copy_out(self.dev != 0, self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
 ## (std.gpu.3). Traps when they do not fit.
@@ -238,6 +264,8 @@ pub fn Buffer.read_i32(self, n int) List[int]
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
 ## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
+    if self.vk != 0
+        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan; use `Device.spirv_pipeline` or a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
         src := ns_string(source)
@@ -260,11 +288,17 @@ pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
             mem.free(err)
             return GpuError(why: "std.gpu.4: {text}")
         mem.free(err)
-        Pipeline(lib: lib, func: func, pso: pso, width: msg0(pso, "maxTotalThreadsPerThreadgroup"))
+        Pipeline(lib: lib, func: func, pso: pso, width: msg0(pso, "maxTotalThreadsPerThreadgroup"), layout: 0, nbufs: 0, nconsts: 0, dev: 0)
 
 ## Releases the pipeline (std.gpu.4).
 pub fn Pipeline.release(self)
     unsafe
+        if self.dev != 0
+            vkDestroyPipeline(self.dev, self.pso, 0)
+            vkDestroyPipelineLayout(self.dev, self.layout, 0)
+            vkDestroyDescriptorSetLayout(self.dev, self.func, 0)
+            vkDestroyShaderModule(self.dev, self.lib, 0)
+            return
         msg0(self.pso, "release")
         msg0(self.func, "release")
         msg0(self.lib, "release")
@@ -318,6 +352,8 @@ fn Device.finish(self, cmd int) ! GpuError
 pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) ! GpuError
     if n <= 0
         return
+    if self.vk != 0
+        return self.vk_run([Job(p: p, bufs: bufs, consts: consts, n: n)])
     unsafe
         cmd := msg0(self.queue, "commandBuffer")
         self.encode(cmd, p, bufs, consts, n)
@@ -326,6 +362,8 @@ pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) 
 ## Runs every job of `jobs` in order in one command buffer and waits once (std.gpu.7). A dispatch sees what
 ## the ones before it wrote. A job of no threads is skipped.
 pub fn Device.run_all(self, jobs List[Job]) ! GpuError
+    if self.vk != 0
+        return self.vk_run(jobs)
     unsafe
         cmd := msg0(self.queue, "commandBuffer")
         mut some := false
@@ -385,7 +423,7 @@ pub fn Vec.to_list(self) List[float]
     unsafe
         base := gpu_vec_ptr(self.dev)
         assert(base != 0, "std.gpu.8: the queued kernels did not complete")
-        b := copy_out(base, self.n * 4)
+        b := copy_out(false, base, self.n * 4)
         mut out := []
         for i in 0..self.n
             out.push(b.f32_le(i * 4))
@@ -427,7 +465,7 @@ pub fn Device.upload(self, data bytes) Buffer ! GpuError
                     if p < n
                         v = v.bit_or(data.u8(p).shl(8 * t))
                 tmp.offset(j).write(v)
-            memcpy(b.base + at, addr_int(tmp), m)
+            copy_in(b.dev != 0, b.base + at, addr_int(tmp), m)
             at += m
         mem.free(tmp)
     b
@@ -448,11 +486,17 @@ pub fn u4i8_job(
     r1 int,
     tw int,
 ) Job
+    assert(
+        p.dev == 0 or (rb % 4 == 0 and g % 4 == 0),
+        "std.gpu.22: the Vulkan kernel needs `rb` and `g` to be multiples of 4",
+    )
     groups := rb / g
     Job(p: p, bufs: [w, xt, out], consts: [rb, g, r0, groups, tw], n: (r1 - r0) * groups * tw)
 
 ## The pipeline of the `block_u4i8` kernel (std.gpu.9).
 pub fn Device.u4i8_pipeline(self) Pipeline ! GpuError
+    if self.vk != 0
+        return self.vk_pipeline(spv_u4i8(), 3, 5)
     self.pipeline(U4I8_MSL, "u4i8")
 
 ## The first `n` 32-bit integers of the buffer, as the sums a kernel wrote (std.gpu.9).
@@ -464,6 +508,8 @@ U4I8_1_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int dot4(
 ## The pipeline of the one-lane `block_u4i8` kernel (std.gpu.9): 16-byte loads, for `tw` 1 and a `g` that is a multiple of 16
 ## (and so `rb`); use it with `gpu.u4i8_job` in place of `Device.u4i8_pipeline` there.
 pub fn Device.u4i8_pipeline_1(self) Pipeline ! GpuError
+    if self.vk != 0
+        return self.u4i8_pipeline()
     self.pipeline(U4I8_1_MSL, "u4i8_1")
 
 ## The kernel of `Device.u4i8_pipeline_simd` (std.gpu.9): one SIMD group of 32 threads for one row, one lane for one 16-byte
@@ -474,8 +520,682 @@ U4I8_SIMD_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int do
 ## The pipeline of the SIMD-group `block_u4i8` kernel for one lane (std.gpu.9), to run with `gpu.u4i8_simd_job`: `tw` 1,
 ## `g` a power of two from 16 to 512 (so `rb` is a multiple of 16).
 pub fn Device.u4i8_pipeline_simd(self) Pipeline ! GpuError
+    if self.vk != 0
+        return self.u4i8_pipeline()
     self.pipeline(U4I8_SIMD_MSL, "u4i8_simd")
 
 ## The dispatch of `Device.u4i8_pipeline_simd` (std.gpu.9): the arguments of `gpu.u4i8_job` with `tw` 1; one SIMD group a row.
 pub fn u4i8_simd_job(p Pipeline, w Buffer, xt Buffer, out Buffer, rb int, g int, r0 int, r1 int) Job
+    if p.dev != 0
+        return u4i8_job(p, w, xt, out, rb, g, r0, r1, 1)
     Job(p: p, bufs: [w, xt, out], consts: [rb, g, r0, rb / g, 1], n: (r1 - r0) * 32)
+
+## The SPIR-V module of the `block_u4i8` kernel (std.gpu.22), as the Vulkan host loads it; for tools that check or disassemble it.
+pub fn u4i8_spirv() bytes
+    spv_bytes(spv_u4i8())
+
+## std.gpu SPIR-V emitter (spec std.gpu.22, ADR 1354): the integer kernel of `block_u4i8` as a SPIR-V
+## 1.3 compute module built in AIL, so the Vulkan host needs no shader compiler (the product has no external one).
+## A module is made of word lists, one per section; `Spv.ins` writes one instruction (`length << 16 | opcode`, then
+## its operands) and `Spv.id` hands out the next result id. Only the opcodes this kernel uses are named here.
+
+SPV_OP_EXT := 11
+SPV_OP_MEMORY_MODEL := 14
+SPV_OP_ENTRY_POINT := 15
+SPV_OP_EXECUTION_MODE := 16
+SPV_OP_CAPABILITY := 17
+SPV_OP_TYPE_VOID := 19
+SPV_OP_TYPE_BOOL := 20
+SPV_OP_TYPE_INT := 21
+SPV_OP_TYPE_VECTOR := 23
+SPV_OP_TYPE_RUNTIME_ARRAY := 29
+SPV_OP_TYPE_STRUCT := 30
+SPV_OP_TYPE_POINTER := 32
+SPV_OP_TYPE_FUNCTION := 33
+SPV_OP_CONSTANT := 43
+SPV_OP_FUNCTION := 54
+SPV_OP_FUNCTION_END := 56
+SPV_OP_VARIABLE := 59
+SPV_OP_LOAD := 61
+SPV_OP_STORE := 62
+SPV_OP_ACCESS_CHAIN := 65
+SPV_OP_DECORATE := 71
+SPV_OP_MEMBER_DECORATE := 72
+SPV_OP_COMPOSITE_EXTRACT := 81
+SPV_OP_BITCAST := 124
+SPV_OP_IADD := 128
+SPV_OP_IMUL := 132
+SPV_OP_UDIV := 134
+SPV_OP_UMOD := 137
+SPV_OP_SHIFT_RIGHT_LOGICAL := 194
+SPV_OP_BITWISE_AND := 199
+SPV_OP_BIT_FIELD_S_EXTRACT := 202
+SPV_OP_BIT_FIELD_U_EXTRACT := 203
+SPV_OP_ULESS_THAN := 176
+SPV_OP_PHI := 245
+SPV_OP_LOOP_MERGE := 246
+SPV_OP_SELECTION_MERGE := 247
+SPV_OP_LABEL := 248
+SPV_OP_BRANCH := 249
+SPV_OP_BRANCH_COND := 250
+SPV_OP_RETURN := 253
+
+## A module under construction: the next free id and the instruction words of each section.
+struct Spv
+    next int
+    head List[int]
+    deco List[int]
+    glob List[int]
+    code List[int]
+
+fn spv_new() Spv
+    Spv(next: 1, head: [], deco: [], glob: [], code: [])
+
+## A fresh result id.
+fn Spv.id(mut self) int
+    r := self.next
+    self.next += 1
+    r
+
+## The words of an instruction: `(1 + operands) << 16 | op`, then the operands.
+fn spv_words(op int, args List[int]) List[int]
+    mut w := [(args.len() + 1).shl(16).bit_or(op)]
+    w.extend(args)
+    w
+
+fn Spv.h(mut self, op int, args List[int])
+    self.head.extend(spv_words(op, args))
+
+fn Spv.d(mut self, op int, args List[int])
+    self.deco.extend(spv_words(op, args))
+
+fn Spv.g(mut self, op int, args List[int])
+    self.glob.extend(spv_words(op, args))
+
+fn Spv.c(mut self, op int, args List[int])
+    self.code.extend(spv_words(op, args))
+
+## A function-body instruction with a result: `op type result operands..`; returns the result id.
+fn Spv.r(mut self, op int, ty int, args List[int]) int
+    id := self.id()
+    mut a := [ty, id]
+    a.extend(args)
+    self.c(op, a)
+    id
+
+## A 32-bit unsigned constant of type `ty`.
+fn Spv.const(mut self, ty int, v int) int
+    id := self.id()
+    self.g(SPV_OP_CONSTANT, [ty, id, v.bit_and(4294967295)])
+    id
+
+## The words of the finished module: header, then the sections in the order SPIR-V requires.
+fn Spv.finish(self) List[int]
+    mut out := [119734787, 66304, 0, self.next, 0]
+    out.extend(self.head)
+    out.extend(self.deco)
+    out.extend(self.glob)
+    out.extend(self.code)
+    out
+
+## The `block_u4i8` kernel (std.gpu.22): the same thread for (row, group, lane) as the Metal kernel of `U4I8_MSL`, in
+## 32-bit math. `w` (binding 0) and `xt` (binding 1) are read as 32-bit words, `out` (binding 2) is written; the push
+## constants are `rb, g, r0, groups, tw, n`, and a thread past `n` does nothing. `rb` and `g` are multiples of 4. A
+## thread is `x + y * 2097152` of its global invocation, so a dispatch of more than 32768 groups of 64 uses `y`.
+## The byte of each weight word is taken with `BitFieldUExtract`, each activation byte with `BitFieldSExtract`, so a sum
+## is the integer one of `bytes.dot_u4i8` exactly.
+fn spv_u4i8() List[int]
+    mut m := spv_new()
+    m.h(SPV_OP_CAPABILITY, [1])
+    m.h(SPV_OP_MEMORY_MODEL, [0, 1])
+    # Types.
+    void := m.id()
+    fvoid := m.id()
+    tu := m.id()
+    ti := m.id()
+    tb := m.id()
+    v3 := m.id()
+    pin_v3 := m.id()
+    gid := m.id()
+    rtu := m.id()
+    rti := m.id()
+    wblk := m.id()
+    oblk := m.id()
+    pcblk := m.id()
+    psb_w := m.id()
+    psb_o := m.id()
+    ppc := m.id()
+    psb_u := m.id()
+    psb_i := m.id()
+    ppc_u := m.id()
+    wvar := m.id()
+    xvar := m.id()
+    ovar := m.id()
+    pcvar := m.id()
+    main := m.id()
+    m.g(SPV_OP_TYPE_VOID, [void])
+    m.g(SPV_OP_TYPE_FUNCTION, [fvoid, void])
+    m.g(SPV_OP_TYPE_INT, [tu, 32, 0])
+    m.g(SPV_OP_TYPE_INT, [ti, 32, 1])
+    m.g(SPV_OP_TYPE_BOOL, [tb])
+    m.g(SPV_OP_TYPE_VECTOR, [v3, tu, 3])
+    m.g(SPV_OP_TYPE_POINTER, [pin_v3, 1, v3])
+    m.g(SPV_OP_VARIABLE, [pin_v3, gid, 1])
+    m.g(SPV_OP_TYPE_RUNTIME_ARRAY, [rtu, tu])
+    m.g(SPV_OP_TYPE_RUNTIME_ARRAY, [rti, ti])
+    m.g(SPV_OP_TYPE_STRUCT, [wblk, rtu])
+    m.g(SPV_OP_TYPE_STRUCT, [oblk, rti])
+    m.g(SPV_OP_TYPE_STRUCT, [pcblk, tu, tu, tu, tu, tu, tu])
+    m.g(SPV_OP_TYPE_POINTER, [psb_w, 12, wblk])
+    m.g(SPV_OP_TYPE_POINTER, [psb_o, 12, oblk])
+    m.g(SPV_OP_TYPE_POINTER, [ppc, 9, pcblk])
+    m.g(SPV_OP_TYPE_POINTER, [psb_u, 12, tu])
+    m.g(SPV_OP_TYPE_POINTER, [psb_i, 12, ti])
+    m.g(SPV_OP_TYPE_POINTER, [ppc_u, 9, tu])
+    m.g(SPV_OP_VARIABLE, [psb_w, wvar, 12])
+    m.g(SPV_OP_VARIABLE, [psb_w, xvar, 12])
+    m.g(SPV_OP_VARIABLE, [psb_o, ovar, 12])
+    m.g(SPV_OP_VARIABLE, [ppc, pcvar, 9])
+    # Constants.
+    u0 := m.const(tu, 0)
+    u1 := m.const(tu, 1)
+    u2 := m.const(tu, 2)
+    u3 := m.const(tu, 3)
+    u4 := m.const(tu, 4)
+    u8 := m.const(tu, 8)
+    u15 := m.const(tu, 15)
+    u16 := m.const(tu, 16)
+    u24 := m.const(tu, 24)
+    ustride := m.const(tu, 2097152)
+    i0 := m.const(ti, 0)
+    # Entry point and decorations.
+    m.h(SPV_OP_ENTRY_POINT, [5, main, 1852399981, 0, gid])
+    m.h(SPV_OP_EXECUTION_MODE, [main, 17, 64, 1, 1])
+    m.d(SPV_OP_DECORATE, [gid, 11, 28])
+    m.d(SPV_OP_DECORATE, [rtu, 6, 4])
+    m.d(SPV_OP_DECORATE, [rti, 6, 4])
+    m.d(SPV_OP_DECORATE, [wblk, 2])
+    m.d(SPV_OP_DECORATE, [oblk, 2])
+    m.d(SPV_OP_DECORATE, [pcblk, 2])
+    m.d(SPV_OP_MEMBER_DECORATE, [wblk, 0, 35, 0])
+    m.d(SPV_OP_MEMBER_DECORATE, [wblk, 0, 24])
+    m.d(SPV_OP_MEMBER_DECORATE, [oblk, 0, 35, 0])
+    for k in 0..6
+        m.d(SPV_OP_MEMBER_DECORATE, [pcblk, k, 35, 4 * k])
+    m.d(SPV_OP_DECORATE, [wvar, 34, 0])
+    m.d(SPV_OP_DECORATE, [wvar, 33, 0])
+    m.d(SPV_OP_DECORATE, [xvar, 34, 0])
+    m.d(SPV_OP_DECORATE, [xvar, 33, 1])
+    m.d(SPV_OP_DECORATE, [ovar, 34, 0])
+    m.d(SPV_OP_DECORATE, [ovar, 33, 2])
+    # The function.
+    m.c(SPV_OP_FUNCTION, [void, main, 0, fvoid])
+    entry := m.id()
+    m.c(SPV_OP_LABEL, [entry])
+    gv := m.r(SPV_OP_LOAD, v3, [gid])
+    gx := m.r(SPV_OP_COMPOSITE_EXTRACT, tu, [gv, 0])
+    gy := m.r(SPV_OP_COMPOSITE_EXTRACT, tu, [gv, 1])
+    gys := m.r(SPV_OP_IMUL, tu, [gy, ustride])
+    i := m.r(SPV_OP_IADD, tu, [gx, gys])
+    mut pcs := List[int]()
+    for k in 0..6
+        kc := m.const(tu, k)
+        p := m.r(SPV_OP_ACCESS_CHAIN, ppc_u, [pcvar, kc])
+        pcs.push(m.r(SPV_OP_LOAD, tu, [p]))
+    rb := pcs[0]
+    g := pcs[1]
+    r0 := pcs[2]
+    groups := pcs[3]
+    tw := pcs[4]
+    n := pcs[5]
+    inside := m.r(SPV_OP_ULESS_THAN, tb, [i, n])
+    body := m.id()
+    done := m.id()
+    m.c(SPV_OP_SELECTION_MERGE, [done, 0])
+    m.c(SPV_OP_BRANCH_COND, [inside, body, done])
+    m.c(SPV_OP_LABEL, [body])
+    lane := m.r(SPV_OP_UMOD, tu, [i, tw])
+    gi := m.r(SPV_OP_UDIV, tu, [i, tw])
+    group := m.r(SPV_OP_UMOD, tu, [gi, groups])
+    rowq := m.r(SPV_OP_UDIV, tu, [gi, groups])
+    row := m.r(SPV_OP_IADD, tu, [rowq, r0])
+    rbw := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [rb, u2])
+    gw := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [g, u2])
+    rowo := m.r(SPV_OP_IMUL, tu, [row, rbw])
+    grpo := m.r(SPV_OP_IMUL, tu, [group, gw])
+    wbase := m.r(SPV_OP_IADD, tu, [rowo, grpo])
+    c0 := m.r(SPV_OP_IMUL, tu, [group, g])
+    c0b := m.r(SPV_OP_IADD, tu, [c0, c0])
+    c0w := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [c0b, u2])
+    c1w := m.r(SPV_OP_IADD, tu, [c0w, gw])
+    header := m.id()
+    lbody := m.id()
+    cont := m.id()
+    merge := m.id()
+    m.c(SPV_OP_BRANCH, [header])
+    m.c(SPV_OP_LABEL, [header])
+    acc := m.id()
+    k := m.id()
+    accn := m.id()
+    kn := m.id()
+    m.c(SPV_OP_PHI, [ti, acc, i0, body, accn, cont])
+    m.c(SPV_OP_PHI, [tu, k, u0, body, kn, cont])
+    more := m.r(SPV_OP_ULESS_THAN, tb, [k, gw])
+    m.c(SPV_OP_LOOP_MERGE, [merge, cont, 0])
+    m.c(SPV_OP_BRANCH_COND, [more, lbody, merge])
+    m.c(SPV_OP_LABEL, [lbody])
+    wi := m.r(SPV_OP_IADD, tu, [wbase, k])
+    wp := m.r(SPV_OP_ACCESS_CHAIN, psb_u, [wvar, u0, wi])
+    wv := m.r(SPV_OP_LOAD, tu, [wp])
+    lo_c := m.r(SPV_OP_IADD, tu, [c0w, k])
+    lo_m := m.r(SPV_OP_IMUL, tu, [lo_c, tw])
+    lo_i := m.r(SPV_OP_IADD, tu, [lo_m, lane])
+    lo_p := m.r(SPV_OP_ACCESS_CHAIN, psb_u, [xvar, u0, lo_i])
+    lo := m.r(SPV_OP_LOAD, tu, [lo_p])
+    hi_c := m.r(SPV_OP_IADD, tu, [c1w, k])
+    hi_m := m.r(SPV_OP_IMUL, tu, [hi_c, tw])
+    hi_i := m.r(SPV_OP_IADD, tu, [hi_m, lane])
+    hi_p := m.r(SPV_OP_ACCESS_CHAIN, psb_u, [xvar, u0, hi_i])
+    hi := m.r(SPV_OP_LOAD, tu, [hi_p])
+    loi := m.r(SPV_OP_BITCAST, ti, [lo])
+    hii := m.r(SPV_OP_BITCAST, ti, [hi])
+    mut sum := acc
+    for j in 0..4
+        off := m.const(tu, 8 * j)
+        wb := m.r(SPV_OP_BIT_FIELD_U_EXTRACT, tu, [wv, off, u8])
+        wl := m.r(SPV_OP_BITWISE_AND, tu, [wb, u15])
+        wh := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [wb, u4])
+        wli := m.r(SPV_OP_BITCAST, ti, [wl])
+        whi := m.r(SPV_OP_BITCAST, ti, [wh])
+        lb := m.r(SPV_OP_BIT_FIELD_S_EXTRACT, ti, [loi, off, u8])
+        hb := m.r(SPV_OP_BIT_FIELD_S_EXTRACT, ti, [hii, off, u8])
+        pl := m.r(SPV_OP_IMUL, ti, [wli, lb])
+        ph := m.r(SPV_OP_IMUL, ti, [whi, hb])
+        s1 := m.r(SPV_OP_IADD, ti, [sum, pl])
+        sum = m.r(SPV_OP_IADD, ti, [s1, ph])
+    m.c(SPV_OP_IADD, [ti, accn, sum, i0])
+    m.c(SPV_OP_IADD, [tu, kn, k, u1])
+    m.c(SPV_OP_BRANCH, [cont])
+    m.c(SPV_OP_LABEL, [cont])
+    m.c(SPV_OP_BRANCH, [header])
+    m.c(SPV_OP_LABEL, [merge])
+    op := m.r(SPV_OP_ACCESS_CHAIN, psb_i, [ovar, u0, i])
+    m.c(SPV_OP_STORE, [op, acc])
+    m.c(SPV_OP_BRANCH, [done])
+    m.c(SPV_OP_LABEL, [done])
+    m.c(SPV_OP_RETURN, [])
+    m.c(SPV_OP_FUNCTION_END, [])
+    m.finish()
+
+## The module's bytes, 32-bit words in little-endian order.
+fn spv_bytes(words List[int]) bytes
+    mut xs := List[u8]()
+    for w in words
+        xs.push_u32_le(w)
+    bytes.from_list(xs)
+
+## ---- The Vulkan host (std.gpu.22, ADR 1354): Linux. The same `Device`, `Buffer`, `Pipeline`, `Job` and `run_all` as the
+## Metal host, over the Vulkan loader (`libvulkan.so.1`) with every structure built by hand in std.mem words. A
+## `Device` of this host has a non-zero `vk`, the address of its state block; its buffers and pipelines have a non-zero
+## `dev`. The shaders are SPIR-V from `spv_u4i8`, so no shader compiler is involved.
+
+extern c fn memmove(dst int, src int, n int) int
+extern c fn memset(dst int, c int, n int) int
+extern c "libvulkan.so.1" fn vkCreateInstance(info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkEnumeratePhysicalDevices(inst int, count int, out int) i32
+extern c "libvulkan.so.1" fn vkGetPhysicalDeviceProperties(pd int, out int)
+extern c "libvulkan.so.1" fn vkGetPhysicalDeviceQueueFamilyProperties(pd int, count int, out int)
+extern c "libvulkan.so.1" fn vkGetPhysicalDeviceMemoryProperties(pd int, out int)
+extern c "libvulkan.so.1" fn vkCreateDevice(pd int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkGetDeviceQueue(dev int, family int, index int, out int)
+extern c "libvulkan.so.1" fn vkCreateCommandPool(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
+extern c "libvulkan.so.1" fn vkFreeCommandBuffers(dev int, pool int, count int, bufs int)
+extern c "libvulkan.so.1" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyBuffer(dev int, buf int, alloc int)
+extern c "libvulkan.so.1" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
+extern c "libvulkan.so.1" fn vkAllocateMemory(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkFreeMemory(dev int, mem int, alloc int)
+extern c "libvulkan.so.1" fn vkBindBufferMemory(dev int, buf int, mem int, offset int) i32
+extern c "libvulkan.so.1" fn vkMapMemory(dev int, mem int, offset int, size int, flags int, out int) i32
+extern c "libvulkan.so.1" fn vkCreateShaderModule(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyShaderModule(dev int, m int, alloc int)
+extern c "libvulkan.so.1" fn vkCreateDescriptorSetLayout(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyDescriptorSetLayout(dev int, l int, alloc int)
+extern c "libvulkan.so.1" fn vkCreatePipelineLayout(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyPipelineLayout(dev int, l int, alloc int)
+extern c "libvulkan.so.1" fn vkCreateComputePipelines(dev int, cache int, count int, infos int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyPipeline(dev int, p int, alloc int)
+extern c "libvulkan.so.1" fn vkCreateDescriptorPool(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyDescriptorPool(dev int, p int, alloc int)
+extern c "libvulkan.so.1" fn vkAllocateDescriptorSets(dev int, info int, out int) i32
+extern c "libvulkan.so.1" fn vkUpdateDescriptorSets(dev int, nwrites int, writes int, ncopies int, copies int)
+extern c "libvulkan.so.1" fn vkBeginCommandBuffer(cb int, info int) i32
+extern c "libvulkan.so.1" fn vkEndCommandBuffer(cb int) i32
+extern c "libvulkan.so.1" fn vkCmdBindPipeline(cb int, point int, pipe int)
+extern c "libvulkan.so.1" fn vkCmdBindDescriptorSets(cb int, point int, layout int, first int, count int, sets int, ndyn int, dyn int)
+extern c "libvulkan.so.1" fn vkCmdPushConstants(cb int, layout int, stages int, offset int, size int, values int)
+extern c "libvulkan.so.1" fn vkCmdDispatch(cb int, x int, y int, z int)
+extern c "libvulkan.so.1" fn vkCmdPipelineBarrier(cb int, src int, dst int, dep int, nmem int, mems int, nbuf int, bufs int, nimg int, imgs int)
+extern c "libvulkan.so.1" fn vkQueueSubmit(queue int, count int, infos int, fence int) i32
+extern c "libvulkan.so.1" fn vkQueueWaitIdle(queue int) i32
+
+## Threads of a workgroup in the SPIR-V kernels, and the workgroups of one row of a dispatch (`spv_u4i8` reads
+## `x + y * 2097152` as its thread number: 32768 workgroups of 64).
+VK_GROUP := 64
+VK_ROW_GROUPS := 32768
+## State block words: instance, physical device, device, queue, queue family, command pool, memory type count, then
+## the property flags of each memory type from word 8.
+VK_ST_WORDS := 48
+
+## `n` zeroed words of host memory for a Vulkan structure.
+fn vk_rec(n int) *int
+    unsafe
+        mem.alloc(n, 0)
+
+## The 64-bit words at the address `a`, for reading memory the driver owns.
+fn vk_words(a int) *int
+    unsafe
+        mem.cast(ptr_at(a), 0)
+
+## The 32-bit number at byte `off` of the record at address `a` (`off` a multiple of 4).
+fn vk_u32(a int, off int) int
+    unsafe
+        w := vk_words(a + off.bit_and(-8)).read()
+        w.shr(8 * off.bit_and(4)).bit_and(4294967295)
+
+## The byte at address `a`.
+fn vk_byte(a int) int
+    unsafe
+        w := vk_words(a.bit_and(-8)).read()
+        w.shr(8 * a.bit_and(7)).bit_and(255)
+
+## The 32-bit pair `lo`, `hi` as one word of a structure.
+fn w32(lo int, hi int) int
+    lo.bit_and(4294967295).bit_or(hi.bit_and(4294967295).shl(32))
+
+## The C text of at most `max` bytes at the address `a`.
+fn vk_text(a int, max int) str
+    mut xs := List[u8]()
+    mut i := 0
+    while i < max
+        b := vk_byte(a + i)
+        if b == 0
+            break
+        xs.push(b.to_u8())
+        i += 1
+    bytes.from_list(xs).to_str() else ""
+
+fn vk_check(r i32, what str) ! GpuError
+    code := r.to_int()
+    if code != 0
+        return GpuError(why: "std.gpu.22: {what} failed (VkResult {code})")
+
+## Copies `n` bytes from `src` to `dst` with libc `memmove` (named without a library, so it is the C library's; the driver's
+## memory is never touched through a checked pointer, `unsafe.ptr.6`).
+fn vk_copy(dst int, src int, n int)
+    unsafe
+        memmove(dst, src, n)
+
+## True where a Vulkan loader is installed (the load of an absent library would trap).
+fn vk_loader_present() bool
+    for d in ["/usr/lib/x86_64-linux-gnu", "/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib", "/lib/x86_64-linux-gnu", "/lib/aarch64-linux-gnu", "/lib64", "/usr/local/lib"]
+        if fs.exists("{d}/libvulkan.so.1")
+            return true
+    false
+
+## The state word `i` of the Vulkan device `vk`.
+fn vk_st(vk int, i int) int
+    unsafe
+        vk_words(vk + 8 * i).read()
+
+## Opens the best Vulkan device with a compute queue: discrete over integrated over virtual over other over a CPU one.
+fn vk_open() Device ! GpuError
+    if not vk_loader_present()
+        return GpuError(why: "std.gpu.1: no Metal on this host and no Vulkan loader (libvulkan.so.1)")
+    unsafe
+        app := vk_rec(7)
+        app.offset(2).write(addr_of(mem.cstr("ail")))
+        app.offset(5).write(w32(0, 4198400))
+        ci := vk_rec(8)
+        ci.write(1)
+        ci.offset(3).write(addr_int(app))
+        cell := vk_rec(1)
+        vk_check(vkCreateInstance(addr_int(ci), 0, addr_int(cell)), "vkCreateInstance")?
+        inst := cell.read()
+        cnt := vk_rec(1)
+        cnt.write(8)
+        pds := vk_rec(8)
+        r := vkEnumeratePhysicalDevices(inst, addr_int(cnt), addr_int(pds)).to_int()
+        if r != 0 and r != 5
+            return GpuError(why: "std.gpu.1: vkEnumeratePhysicalDevices failed (VkResult {r})")
+        mut best := 0
+        mut best_score := -1
+        mut best_family := 0
+        mut best_name := ""
+        scores := [1, 3, 4, 2, 0]
+        for i in 0..cnt.read()
+            pd := pds.offset(i).read()
+            props := vk_rec(130)
+            vkGetPhysicalDeviceProperties(pd, addr_int(props))
+            fcount := vk_rec(1)
+            fcount.write(32)
+            fams := vk_rec(96)
+            vkGetPhysicalDeviceQueueFamilyProperties(pd, addr_int(fcount), addr_int(fams))
+            mut family := -1
+            for j in 0..fcount.read()
+                if family < 0 and vk_u32(addr_int(fams), 24 * j).bit_and(2) != 0
+                    family = j
+            kind := vk_u32(addr_int(props), 16)
+            score := if kind <= 4 then scores[kind] else 0
+            if family >= 0 and score > best_score
+                best = pd
+                best_score = score
+                best_family = family
+                best_name = vk_text(addr_int(props) + 20, 256)
+        if best == 0
+            return GpuError(why: "std.gpu.1: no Vulkan device with a compute queue")
+        prio := vk_rec(1)
+        prio.write(1065353216)
+        qci := vk_rec(5)
+        qci.write(2)
+        qci.offset(2).write(w32(0, best_family))
+        qci.offset(3).write(1)
+        qci.offset(4).write(addr_int(prio))
+        dci := vk_rec(9)
+        dci.write(3)
+        dci.offset(2).write(w32(0, 1))
+        dci.offset(3).write(addr_int(qci))
+        vk_check(vkCreateDevice(best, addr_int(dci), 0, addr_int(cell)), "vkCreateDevice")?
+        dev := cell.read()
+        vkGetDeviceQueue(dev, best_family, 0, addr_int(cell))
+        queue := cell.read()
+        pci := vk_rec(3)
+        pci.write(39)
+        pci.offset(2).write(w32(0, best_family))
+        vk_check(vkCreateCommandPool(dev, addr_int(pci), 0, addr_int(cell)), "vkCreateCommandPool")?
+        pool := cell.read()
+        mp := vk_rec(65)
+        vkGetPhysicalDeviceMemoryProperties(best, addr_int(mp))
+        st := vk_rec(VK_ST_WORDS)
+        st.write(inst)
+        st.offset(1).write(best)
+        st.offset(2).write(dev)
+        st.offset(3).write(queue)
+        st.offset(4).write(best_family)
+        st.offset(5).write(pool)
+        ntypes := vk_u32(addr_int(mp), 0).min(32)
+        st.offset(6).write(ntypes)
+        for t in 0..ntypes
+            st.offset(8 + t).write(vk_u32(addr_int(mp), 4 + 8 * t))
+        Device(dev: dev, queue: queue, label: best_name, vk: addr_int(st))
+
+## A host-visible, coherent Vulkan buffer of `size` bytes (rounded up to whole words), zeroed and mapped for good.
+fn Device.vk_buffer(self, size int) Buffer ! GpuError
+    unsafe
+        words := (size + 7) / 8
+        bci := vk_rec(7)
+        bci.write(12)
+        bci.offset(3).write(words * 8)
+        bci.offset(4).write(32)
+        cell := vk_rec(1)
+        vk_check(vkCreateBuffer(self.dev, addr_int(bci), 0, addr_int(cell)), "vkCreateBuffer")?
+        buf := cell.read()
+        req := vk_rec(3)
+        vkGetBufferMemoryRequirements(self.dev, buf, addr_int(req))
+        bits := vk_u32(addr_int(req), 16)
+        mut idx := -1
+        ntypes := vk_st(self.vk, 6)
+        for pass in 0..2
+            want := if pass == 0 then 7 else 6
+            for t in 0..ntypes
+                if idx < 0 and bits.shr(t).bit_and(1) == 1 and vk_st(self.vk, 8 + t).bit_and(want) == want
+                    idx = t
+        if idx < 0
+            vkDestroyBuffer(self.dev, buf, 0)
+            return GpuError(why: "std.gpu.3: no host-visible coherent memory for a buffer")
+        ai := vk_rec(4)
+        ai.write(5)
+        ai.offset(2).write(req.read())
+        ai.offset(3).write(idx)
+        vk_check(vkAllocateMemory(self.dev, addr_int(ai), 0, addr_int(cell)), "vkAllocateMemory")?
+        memory := cell.read()
+        vk_check(vkBindBufferMemory(self.dev, buf, memory, 0), "vkBindBufferMemory")?
+        vk_check(vkMapMemory(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
+        base := cell.read()
+        memset(base, 0, words * 8)
+        Buffer(obj: buf, base: base, size: size, vmem: memory, dev: self.dev)
+
+## A pipeline of the SPIR-V `code` (entry `main`) over `nbufs` storage buffers at bindings 0.. and `nconsts` 32-bit
+## push constants, then the thread count `n` as one more.
+fn Device.vk_pipeline(self, code List[int], nbufs int, nconsts int) Pipeline ! GpuError
+    unsafe
+        arr := vk_rec((code.len() + 1) / 2)
+        for k in 0..code.len()
+            w := arr.offset(k / 2)
+            w.write(w.read().bit_or(code[k].bit_and(4294967295).shl(32 * (k % 2))))
+        smci := vk_rec(5)
+        smci.write(16)
+        smci.offset(3).write(code.len() * 4)
+        smci.offset(4).write(addr_int(arr))
+        cell := vk_rec(1)
+        vk_check(vkCreateShaderModule(self.dev, addr_int(smci), 0, addr_int(cell)), "vkCreateShaderModule")?
+        module := cell.read()
+        binds := vk_rec(3 * nbufs)
+        for b in 0..nbufs
+            binds.offset(3 * b).write(w32(b, 7))
+            binds.offset(3 * b + 1).write(w32(1, 32))
+        dslci := vk_rec(4)
+        dslci.write(32)
+        dslci.offset(2).write(w32(0, nbufs))
+        dslci.offset(3).write(addr_int(binds))
+        setl := vk_rec(1)
+        vk_check(vkCreateDescriptorSetLayout(self.dev, addr_int(dslci), 0, addr_int(setl)), "vkCreateDescriptorSetLayout")?
+        range := vk_rec(2)
+        range.write(32)
+        range.offset(1).write((nconsts + 1) * 4)
+        plci := vk_rec(7)
+        plci.write(30)
+        plci.offset(2).write(w32(0, 1))
+        plci.offset(3).write(addr_int(setl))
+        plci.offset(4).write(1)
+        plci.offset(5).write(addr_int(range))
+        vk_check(vkCreatePipelineLayout(self.dev, addr_int(plci), 0, addr_int(cell)), "vkCreatePipelineLayout")?
+        layout := cell.read()
+        cpci := vk_rec(12)
+        cpci.write(29)
+        cpci.offset(3).write(18)
+        cpci.offset(5).write(w32(0, 32))
+        cpci.offset(6).write(module)
+        cpci.offset(7).write(addr_of(mem.cstr("main")))
+        cpci.offset(9).write(layout)
+        vk_check(vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)), "vkCreateComputePipelines")?
+        Pipeline(lib: module, func: setl.read(), pso: cell.read(), width: VK_GROUP, layout: layout, nbufs: nbufs, nconsts: nconsts, dev: self.dev)
+
+## Runs the jobs in one command buffer, with a barrier between dispatches, and waits for the queue.
+fn Device.vk_run(self, jobs List[Job]) ! GpuError
+    mut live := List[Job]()
+    for j in jobs
+        if j.n > 0
+            if j.p.dev == 0
+                return GpuError(why: "std.gpu.22: a Metal pipeline was given to the Vulkan host")
+            if j.bufs.len() != j.p.nbufs or j.consts.len() != j.p.nconsts
+                return GpuError(why: "std.gpu.5: the job binds {j.bufs.len()} buffers and {j.consts.len()} constants, its pipeline takes {j.p.nbufs} and {j.p.nconsts}")
+            live.push(j)
+    if live.len() == 0
+        return
+    unsafe
+        mut total := 0
+        for j in live
+            total += j.bufs.len()
+        psz := vk_rec(1)
+        psz.write(w32(7, total))
+        dpci := vk_rec(5)
+        dpci.write(33)
+        dpci.offset(2).write(w32(0, live.len()))
+        dpci.offset(3).write(1)
+        dpci.offset(4).write(addr_int(psz))
+        cell := vk_rec(1)
+        vk_check(vkCreateDescriptorPool(self.dev, addr_int(dpci), 0, addr_int(cell)), "vkCreateDescriptorPool")?
+        dpool := cell.read()
+        cbai := vk_rec(4)
+        cbai.write(40)
+        cbai.offset(2).write(vk_st(self.vk, 5))
+        cbai.offset(3).write(w32(0, 1))
+        vk_check(vkAllocateCommandBuffers(self.dev, addr_int(cbai), addr_int(cell)), "vkAllocateCommandBuffers")?
+        cb := vk_rec(1)
+        cb.write(cell.read())
+        begin := vk_rec(4)
+        begin.write(42)
+        begin.offset(2).write(1)
+        vk_check(vkBeginCommandBuffer(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
+        bar := vk_rec(3)
+        bar.write(46)
+        bar.offset(2).write(w32(64, 96))
+        for j in live
+            nb := j.bufs.len()
+            lc := vk_rec(1)
+            lc.write(j.p.func)
+            dsai := vk_rec(5)
+            dsai.write(34)
+            dsai.offset(2).write(dpool)
+            dsai.offset(3).write(1)
+            dsai.offset(4).write(addr_int(lc))
+            set := vk_rec(1)
+            vk_check(vkAllocateDescriptorSets(self.dev, addr_int(dsai), addr_int(set)), "vkAllocateDescriptorSets")?
+            infos := vk_rec(3 * nb)
+            writes := vk_rec(8 * nb)
+            for b in 0..nb
+                infos.offset(3 * b).write(j.bufs[b].obj)
+                infos.offset(3 * b + 2).write(-1)
+                writes.offset(8 * b).write(35)
+                writes.offset(8 * b + 2).write(set.read())
+                writes.offset(8 * b + 3).write(w32(b, 0))
+                writes.offset(8 * b + 4).write(w32(1, 7))
+                writes.offset(8 * b + 6).write(addr_int(infos) + 24 * b)
+            vkUpdateDescriptorSets(self.dev, nb, addr_int(writes), 0, 0)
+            vkCmdBindPipeline(cb.read(), 1, j.p.pso)
+            vkCmdBindDescriptorSets(cb.read(), 1, j.p.layout, 0, 1, addr_int(set), 0, 0)
+            nc := j.consts.len() + 1
+            pc := vk_rec((nc + 1) / 2)
+            for k in 0..nc
+                v := if k < nc - 1 then j.consts[k] else j.n
+                w := pc.offset(k / 2)
+                w.write(w.read().bit_or(v.bit_and(4294967295).shl(32 * (k % 2))))
+            vkCmdPushConstants(cb.read(), j.p.layout, 32, 0, nc * 4, addr_int(pc))
+            groups := (j.n + VK_GROUP - 1) / VK_GROUP
+            vkCmdDispatch(cb.read(), groups.min(VK_ROW_GROUPS), (groups + VK_ROW_GROUPS - 1) / VK_ROW_GROUPS, 1)
+            vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+        hbar := vk_rec(3)
+        hbar.write(46)
+        hbar.offset(2).write(w32(64, 8192))
+        vkCmdPipelineBarrier(cb.read(), 2048, 16384, 0, 1, addr_int(hbar), 0, 0, 0, 0)
+        vk_check(vkEndCommandBuffer(cb.read()), "vkEndCommandBuffer")?
+        si := vk_rec(9)
+        si.write(4)
+        si.offset(5).write(1)
+        si.offset(6).write(addr_int(cb))
+        vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cb))
+        vkDestroyDescriptorPool(self.dev, dpool, 0)

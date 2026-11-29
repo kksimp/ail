@@ -1,6 +1,6 @@
 ## std.gpu.9: the `block_u4i8` kernel on the GPU gives the CPU's integer sums, for 1, 4, 8 and 16 lanes, from a
 ## weight buffer uploaded once and with a second product chained in the same command buffer.
-## Prints `gpu u4i8 ok` on every host: where there is no Metal it stops there.
+## Prints `gpu u4i8 ok` on every host: where there is neither Metal nor Vulkan it stops there.
 use std.gpu
 
 fn weights(rows int, rb int) bytes
@@ -38,4 +38,19 @@ fn main() ! gpu.GpuError
             ob2 := dev.buffer(n * 4)?
             dev.run_all([gpu.u4i8_simd_job(ps, wb, xb, ob2, rb, g, 1, rows)])?
             assert(ob2.read_sums(n) == want, "u4i8 simd sums differ")
+    # Other group sizes and a row count whose threads span several workgroups (std.gpu.22 on Vulkan).
+    for shape in [[5, 128, 32, 4], [7, 256, 64, 16], [300, 512, 16, 8]]
+        r := shape[0]
+        b := shape[1]
+        gg := shape[2]
+        w2 := weights(r, b)
+        wb2 := dev.upload(w2)?
+        x2 := acts(shape[3], 2 * b).block_i8(2 * b)
+        tw2 := x2.len() / (2 * b)
+        n2 := r * (b / gg) * tw2
+        ob3 := dev.buffer(n2 * 4)?
+        dev.run_all([gpu.u4i8_job(p, wb2, dev.upload(x2)?, ob3, b, gg, 0, r, tw2)])?
+        mut want2 := List[int]()
+        want2.block_u4i8(w2, x2, b, gg, 0, r)
+        assert(ob3.read_sums(n2) == want2, "u4i8 sums differ for shape {shape}")
     print("gpu u4i8 ok")

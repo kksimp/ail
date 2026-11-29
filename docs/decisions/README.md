@@ -1125,3 +1125,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1344](1344-block-q-multi-token.md) | `out.block_q4_0`, `block_q8_0` and `block_q4_k`: the block sums of GGUF rows for a block of tokens (`type.bytes.30`, `type.bytes.31`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1345](1345-reader-read-into.md) | `Reader.read_into(buf, n)` and `fs.fd_read_into`: reading into a caller-owned `List[u8]` so a read loop reuses one buffer *(delegated)* | Accepted | 2026-11-29 |
 | [1349](1349-gpu-integer-kernels.md) | Integer kernels on Metal: `block_u4i8` as a `std.gpu` dispatch *(delegated)* | Accepted | 2026-11-29 |
+| [1354](1354-gpu-vulkan-spirv-linux.md) | `std.gpu` on Linux: a Vulkan host and an in-house SPIR-V emitter (`block_u4i8`) *(delegated)* | Accepted | 2026-11-29 |
