@@ -58,6 +58,12 @@ H_COMMIT := 500
 # up to 6 apart, either way round, at least 512 bytes from each other there.
 PAGE := 16960
 MAX_SMALL := 8192
+## Blocks above `MAX_SMALL` up to this are mid-size: classes 37-39 (10240,
+## 12288, 14336 bytes), packed in spans of several pages (`mid_pages`) so a
+## block above half a page does not take a whole page. Larger ones are large
+## spans. Mid-size blocks are taken under the allocation lock, never from a
+## thread's cache.
+MID_MAX := 14336
 MIN_THRESH := 33554432
 ## A thread's allocation cache: words laid out as the state block's
 ## `H_HEADS`, `H_BUMP`, `H_BEND`, `H_DIRTY` (and
@@ -71,7 +77,9 @@ TB_TAKE := 4096
 # Page table tags (low byte): 0 free, 1 small page (bits 8-15 class, 16-31
 # block size, 32-63 reciprocal),
 # 2 first page of a large span (page count), 3 later page of one (the
-# first page's index).
+# first page's index), 4 first page of a mid-size span (bits 8-15 class,
+# 16-31 block size, 32-39 page count), 5 later page of one (the first page's
+# index).
 KIND_STR := 1
 KIND_LIST := 2
 KIND_LDATA := 3
@@ -179,6 +187,15 @@ fn class_size(idx int) int
     one := 256
     base := one.shl(g)
     base + (j + 1) * (base / 4)
+
+## Pages in one span of mid-size class `idx`: the blocks per span waste under
+## 4% of it (8 of 10240 in 5 pages, 4 of 12288 in 3, 8 of 14336 in 7).
+fn mid_pages(idx int) int
+    if idx == 37
+        return 5
+    if idx == 38
+        return 3
+    7
 
 fn class_of(need int) int
     if need <= 256
@@ -430,7 +447,7 @@ fn alloc_locked(n int, kind int, zero int) int
     if tick != 0
         limits_tick(tick)
     need := (n + 23) / 16 * 16
-    if need > MAX_SMALL
+    if need > MID_MAX
         return alloc_large(n, kind, zero)
     idx := class_of(need)
     csz := class_size(idx)
@@ -445,21 +462,38 @@ fn alloc_locked(n int, kind int, zero int) int
         if b == 0 or b + csz > hs(H_BEND + idx)
             # The page is not zeroed here; blocks carved from a reused page
             # are zeroed one by one when a zeroed block is asked for.
-            b = heap_pages(1, 0)
-            hset(H_DIRTY + idx, hs(H_REUSED))
-            first := (b - hs(H_BASE)) / PAGE
-            # tag, class, block size, and ceil(2^32 / size) so the collector
-            # finds a block start without dividing (exact below 2^14 bytes)
-            store64(
-                hs(H_PAGES) + 8 * first,
-                1 + idx * 256 + csz * 65536 + (4294967296 / csz + 1) * 4294967296,
-            )
-            hset(H_BEND + idx, b + PAGE / csz * csz)
+            if idx > 36
+                b = mid_span(idx, csz)
+            else
+                b = heap_pages(1, 0)
+                hset(H_DIRTY + idx, hs(H_REUSED))
+                first := (b - hs(H_BASE)) / PAGE
+                # tag, class, block size, and ceil(2^32 / size) so the collector
+                # finds a block start without dividing (exact below 2^14 bytes)
+                store64(
+                    hs(H_PAGES) + 8 * first,
+                    1 + idx * 256 + csz * 65536 + (4294967296 / csz + 1) * 4294967296,
+                )
+                hset(H_BEND + idx, b + PAGE / csz * csz)
         hset(H_BUMP + idx, b + csz)
         if zero != 0 and hs(H_DIRTY + idx) != 0
             zero_words(b + 8, csz - 8)
     store64(b, kind + n * 65536)
     b + 8
+
+## A new span for mid-size class `idx`: its first block's address. The span
+## is carved like a page being filled (`H_BUMP`, `H_BEND`).
+fn mid_span(idx int, csz int) int
+    np := mid_pages(idx)
+    b := heap_pages(np, 0)
+    hset(H_DIRTY + idx, hs(H_REUSED))
+    first := (b - hs(H_BASE)) / PAGE
+    pt := hs(H_PAGES)
+    store64(pt + 8 * first, 4 + idx * 256 + csz * 65536 + np * 4294967296)
+    for k in 1..np
+        store64(pt + 8 * (first + k), 5 + first * 256)
+    hset(H_BEND + idx, b + np * PAGE / csz * csz)
+    b
 
 # ---- per-thread caches (ADR 0943) ----
 
