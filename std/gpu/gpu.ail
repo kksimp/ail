@@ -540,6 +540,31 @@ fn u4i8_rows_source() str
         "        out[i * uint(groups) + group] = acc;",
         "    }",
         "}",
+        "kernel void u4i8_rowsw(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& rb [[buffer(3)]], constant int& g [[buffer(4)]], constant int& r0 [[buffer(5)]], constant int& groups [[buffer(6)]], constant int& rows [[buffer(7)]], constant int& tw [[buffer(8)]], uint i [[thread_position_in_grid]]) \{",
+        "    uint lane = i % uint(tw);",
+        "    uint j = i / uint(tw);",
+        "    uint group = j % uint(groups);",
+        "    uint row0 = (j / uint(groups)) * RPT;",
+        "    uint xl = (group * 2u * uint(g)) / 4u;",
+        "    uint xh = xl + uint(g) / 4u;",
+        "    int acc[RPT];",
+        "    device const uchar* wr[RPT];",
+        "    for (uint r = 0; r < RPT; r++) \{",
+        "        acc[r] = 0;",
+        "        uint rr = min(row0 + r, uint(rows) - 1u);",
+        "        wr[r] = w + ulong(rr + uint(r0)) * ulong(rb) + ulong(group) * ulong(g);",
+        "    }",
+        "    for (uint k = 0; k < uint(g) / 16u; k++) \{",
+        "        uint c = k * 4u;",
+        "        uint4 lo = uint4(xt[(xl + c) * uint(tw) + lane], xt[(xl + c + 1u) * uint(tw) + lane], xt[(xl + c + 2u) * uint(tw) + lane], xt[(xl + c + 3u) * uint(tw) + lane]);",
+        "        uint4 hi = uint4(xt[(xh + c) * uint(tw) + lane], xt[(xh + c + 1u) * uint(tw) + lane], xt[(xh + c + 2u) * uint(tw) + lane], xt[(xh + c + 3u) * uint(tw) + lane]);",
+        "        for (uint r = 0; r < RPT; r++)",
+        "            acc[r] += chunk(((device const uint4*)wr[r])[k], lo, hi);",
+        "    }",
+        "    for (uint r = 0; r < RPT; r++)",
+        "        if (row0 + r < uint(rows))",
+        "            out[((row0 + r) * uint(groups) + group) * uint(tw) + lane] = acc[r];",
+        "}",
     ]
     lines.join("\n")
 
@@ -578,3 +603,53 @@ pub fn u4i8_rows_job(
 ## The dispatch of `Device.u4i8_pipeline_row` (std.gpu.9).
 pub fn u4i8_row_job(p Pipeline, w Buffer, xt Buffer, out Buffer, rb int, g int, r0 int, r1 int) Job
     Job(p: p, bufs: [w, xt, out], consts: [rb, g, r0, rb / g, r1 - r0], n: r1 - r0)
+
+## The pipeline of the kernel that takes `rpt` rows a thread for any number of lanes `tw` (std.gpu.9), to run with
+## `gpu.u4i8_rowsw_job`; `g` a multiple of 16. The activation words of a lane are loaded once for the `rpt` rows.
+pub fn Device.u4i8_pipeline_rowsw(self, rpt int, short bool) Pipeline ! GpuError
+    head := "#define RPT {rpt}\n#define SHORT {if short then 1 else 0}\n"
+    self.pipeline("{head}{u4i8_rows_source()}", "u4i8_rowsw")
+
+## The dispatch of `Device.u4i8_pipeline_rowsw(rpt, ..)` (std.gpu.9): arguments as `gpu.u4i8_job`.
+pub fn u4i8_rowsw_job(
+    p Pipeline,
+    w Buffer,
+    xt Buffer,
+    out Buffer,
+    rb int,
+    g int,
+    r0 int,
+    r1 int,
+    rpt int,
+    tw int,
+) Job
+    rows := r1 - r0
+    Job(
+        p: p,
+        bufs: [w, xt, out],
+        consts: [rb, g, r0, rb / g, rows, tw],
+        n: (rows + rpt - 1) / rpt * (rb / g) * tw,
+    )
+
+## The fastest measured `block_u4i8` kernel for `tw` lanes (std.gpu.9): 4 rows a thread with 16-bit products (M2, 1 token:
+## 130 GMAC/s against 85 for `Device.u4i8_pipeline_1`). `g` must be a multiple of 16. Run it with `gpu.u4i8_fast_job`.
+pub fn Device.u4i8_pipeline_fast(self, tw int) Pipeline ! GpuError
+    if tw == 1
+        return self.u4i8_pipeline_rows(4, true)
+    self.u4i8_pipeline_rowsw(4, true)
+
+## The dispatch of `Device.u4i8_pipeline_fast(tw)` (std.gpu.9): the arguments of `gpu.u4i8_job`.
+pub fn u4i8_fast_job(
+    p Pipeline,
+    w Buffer,
+    xt Buffer,
+    out Buffer,
+    rb int,
+    g int,
+    r0 int,
+    r1 int,
+    tw int,
+) Job
+    if tw == 1
+        return u4i8_rows_job(p, w, xt, out, rb, g, r0, r1, 4)
+    u4i8_rowsw_job(p, w, xt, out, rb, g, r0, r1, 4, tw)
