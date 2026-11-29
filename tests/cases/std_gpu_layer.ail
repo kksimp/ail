@@ -1,0 +1,128 @@
+## std.gpu.17 and std.gpu.18: the activation packing and the binary64 attention on the GPU give the CPU's bits.
+## Prints `gpu layer ok` on every host: where there is no Metal it stops there.
+use std.gpu
+use std.gpu.layer
+
+fn vals(n int, mul float, step int) List[float]
+    [((i * step + 11) % 211).to_float() / 105.0 * mul - mul for i in 0..n]
+
+## The digits of `pack` on the CPU, as the three planes one after the other, and the scales and sums.
+fn cpu_pack(x List[float], group int)(bytes, List[float], List[float])
+    lim := gpulayer.pack_lim(group).to_float()
+    mut planes := [List[u8](), List[u8](), List[u8]()]
+    mut sx := List[float]()
+    mut xs := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut sa := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+            sum += x[j]
+        s := if sa > 0.0 then sa / lim else 1.0
+        sx.push(s)
+        xs.push(sum)
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                mut xi := (x[j] * (1.0 / s)).round().to_int()
+                for pl in 0..3
+                    d := ((xi + 128) & 255) - 128
+                    planes[pl].push_u8(d & 255)
+                    xi = (xi - d) >> 8
+                j += 2
+        g += group
+    mut all := List[u8]()
+    for pl in planes
+        all.extend(pl)
+    (bytes.from_list(all).block_i8(x.len()), sx, xs)
+
+fn buf_bytes(b gpu.Buffer, n int) bytes
+    mut l := List[u8]()
+    for v in b.read_i32(n / 4)
+        l.push_i32_le(v)
+    bytes.from_list(l)
+
+fn cpu_attn(
+    q List[float],
+    kc List[float],
+    vc List[float],
+    n int,
+    heads int,
+    nkv int,
+    hd int,
+) List[float]
+    mut out := List[float]()
+    scale := 1.0 / hd.to_float().sqrt()
+    for h in 0..heads
+        kvh := h / (heads / nkv)
+        mut sc := List[float]()
+        for t in 0..n
+            b := (t * nkv + kvh) * hd
+            sc.push(q[h * hd..h * hd + hd].dot(kc[b..b + hd]) * scale)
+        mut mx := -1.0e300
+        for s in sc
+            if s > mx
+                mx = s
+        mut sum := 0.0
+        for t in 0..n
+            sc[t] = (sc[t] - mx).exp()
+            sum += sc[t]
+        for f in 0..hd
+            mut o := 0.0
+            for t in 0..n
+                o += sc[t] / sum * vc[(t * nkv + kvh) * hd + f]
+            out.push(o)
+    out
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu layer ok")
+        return
+    lk := gpulayer.open(dev)?
+    for group in [16, 64]
+        cols := 192
+        mut x := vals(cols, 3.0, 37)
+        x[5] = 0.0
+        for j in 64..64 + group
+            x[j] = 0.0
+        xb := dev.buffer(8 * cols)?
+        xb.write_f64(x)
+        xt := dev.buffer(4 * cols)?
+        sx := dev.buffer(8 * (cols / group))?
+        xs := dev.buffer(8 * (cols / group))?
+        dev.run_all([lk.pack(xb, xt, sx, xs, cols, group)])?
+        want_xt, want_sx, want_xs := cpu_pack(x, group)
+        assert(buf_bytes(xt, 4 * cols) == want_xt, "pack digits differ, group {group}")
+        assert(sx.read_f64(cols / group) == want_sx, "pack scales differ, group {group}")
+        assert(xs.read_f64(cols / group) == want_xs, "pack sums differ, group {group}")
+    heads := 4
+    nkv := 2
+    for hd in [16, 20]
+        for n in [1, 17, 70]
+            w := nkv * hd
+            q := vals(heads * hd, 1.5, 53)
+            ks := vals((n - 1) * w, 2.0, 29)
+            vs := vals((n - 1) * w, 1.0, 71)
+            k := vals(w, 2.0, 31)
+            v := vals(w, 1.0, 43)
+            qb := dev.buffer(8 * heads * hd)?
+            kb := dev.buffer(8 * w)?
+            vb := dev.buffer(8 * w)?
+            kc := dev.buffer(8 * n * w)?
+            vc := dev.buffer(8 * n * w)?
+            scratch := dev.buffer(8 * heads * n)?
+            out := dev.buffer(8 * heads * hd)?
+            qb.write_f64(q)
+            kb.write_f64(k)
+            vb.write_f64(v)
+            if n > 1
+                kc.write_f64(ks)
+                vc.write_f64(vs)
+            dev.run_all([
+                lk.kv_append64(kb, vb, kc, vc, n - 1, w),
+                lk.attn64(qb, kc, vc, scratch, out, n, heads, nkv, hd, n),
+            ])?
+            want := cpu_attn(q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)
+            assert(out.read_f64(heads * hd) == want, "attention differs, hd {hd}, {n} positions")
+    print("gpu layer ok")

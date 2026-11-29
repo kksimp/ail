@@ -6,11 +6,14 @@
 ## `float`; the device side is a `Plan`: buffers and dispatches that never come back to the CPU between ops.
 ##
 ##   ./ail run tools/gpu/layer/layer.ail check        the plan on Metal, every op's output compared with the CPU's
-##   ./ail run tools/gpu/layer/layer.ail dump DIR     the plans as files for tools/gpu/layer/replay.cpp (no Metal)
+##   ./ail run tools/gpu/layer/layer.ail dump DIR     the plans as files for tools/gpu/layer/replay.cpp (no Metal);
+##                                                    `dump DIR model` writes the two model-sized ones
 ##   ./ail run tools/gpu/layer/layer.ail bench [POS]  model-sized: ms an op and a layer on Metal, and the CPU's
 ##
-## Run from the repository root: the kernels are read from tools/gpu/msl/.
+## The kernels are those compiled into `std.gpu`, `std.gpu.ops` and `std.gpu.layer`.
 use std.gpu
+use std.gpu.ops
+use std.gpu.layer
 
 ## The shape of a layer and of the step: `pos` positions are in the cache already.
 struct Cfg
@@ -60,7 +63,14 @@ fn make_mat(mut r Rng, rows int, cols int, group int, with_bias bool) Mat
         sc.push_f16_le(0.002 + 0.01 * r.unit().abs())
         bi.push_f16_le(0.05 * r.unit())
     bias := if with_bias then r.floats(rows, 0.3) else []
-    Mat(rows: rows, cols: cols, w: bytes.from_list(w), sc: bytes.from_list(sc), bi: bytes.from_list(bi), bias: bias)
+    Mat(
+        rows: rows,
+        cols: cols,
+        w: bytes.from_list(w),
+        sc: bytes.from_list(sc),
+        bi: bytes.from_list(bi),
+        bias: bias,
+    )
 
 struct Layer
     q Mat
@@ -75,7 +85,7 @@ struct Layer
 
 ## The sum of `|xi|` a group's inputs are scaled to, so that a lane sum of `block_u4i8` stays under 2^25.
 fn pack_lim(group int) int
-    33554431 / 15 - group / 2
+    gpulayer.pack_lim(group)
 
 ## A product's inputs as integers: the three digit planes as three tokens of `block_u4i8`, a scale a group and the
 ## sum of every group.
@@ -246,7 +256,15 @@ fn Trace.get(self, name str) List[float]
     self.vals[(self.names.index_of(name) else -1)]
 
 ## The layer on the CPU. `kv` gains the position.
-fn layer_cpu(l Layer, c Cfg, x List[float], mut kv Kv, cs List[float], sn List[float], eps float) Trace
+fn layer_cpu(
+    l Layer,
+    c Cfg,
+    x List[float],
+    mut kv Kv,
+    cs List[float],
+    sn List[float],
+    eps float,
+) Trace
     mut tr := Trace(names: [], vals: [])
     h := rms(x, l.ln1, eps)
     tr.add("h", h)
@@ -522,11 +540,61 @@ fn buf_named(p Plan, name str) int
 
 fn small_cases() List[Cfg]
     [
-        Cfg(name: "f16 hd16", dim: 96, nh: 6, nkv: 2, hd: 16, ffn: 160, group: 32, pos: 37, f16: true),
-        Cfg(name: "f16 hd20", dim: 80, nh: 4, nkv: 2, hd: 20, ffn: 112, group: 16, pos: 16, f16: true),
-        Cfg(name: "f16 first", dim: 64, nh: 2, nkv: 1, hd: 32, ffn: 128, group: 64, pos: 0, f16: true),
-        Cfg(name: "f64 hd16", dim: 96, nh: 6, nkv: 2, hd: 16, ffn: 160, group: 32, pos: 37, f16: false),
-        Cfg(name: "f64 hd20", dim: 80, nh: 4, nkv: 2, hd: 20, ffn: 112, group: 16, pos: 70, f16: false),
+        Cfg(
+            name: "f16 hd16",
+            dim: 96,
+            nh: 6,
+            nkv: 2,
+            hd: 16,
+            ffn: 160,
+            group: 32,
+            pos: 37,
+            f16: true,
+        ),
+        Cfg(
+            name: "f16 hd20",
+            dim: 80,
+            nh: 4,
+            nkv: 2,
+            hd: 20,
+            ffn: 112,
+            group: 16,
+            pos: 16,
+            f16: true,
+        ),
+        Cfg(
+            name: "f16 first",
+            dim: 64,
+            nh: 2,
+            nkv: 1,
+            hd: 32,
+            ffn: 128,
+            group: 64,
+            pos: 0,
+            f16: true,
+        ),
+        Cfg(
+            name: "f64 hd16",
+            dim: 96,
+            nh: 6,
+            nkv: 2,
+            hd: 16,
+            ffn: 160,
+            group: 32,
+            pos: 37,
+            f16: false,
+        ),
+        Cfg(
+            name: "f64 hd20",
+            dim: 80,
+            nh: 4,
+            nkv: 2,
+            hd: 20,
+            ffn: 112,
+            group: 16,
+            pos: 70,
+            f16: false,
+        ),
     ]
 
 ## The plan as a file for replay.cpp: 32-bit little-endian counts and lengths, in the order of the structs.
@@ -559,19 +627,33 @@ fn plan_file(p Plan) bytes
         o.push_bytes(e.want)
     bytes.from_list(o)
 
-## The kernels' source: sf64.h, ops.h and layer.h as one MSL text.
-fn msl_source() !str
-    mut parts := ["#include <metal_stdlib>\nusing namespace metal;\n"]
-    for f in ["sf64.h", "ops.h", "layer.h"]
-        parts.push(fs.read_text("tools/gpu/msl/{f}")? "run from the repository root")
-    parts.join("\n")
+## The pipeline of a kernel by its name in tools/gpu/msl.
+fn pipeline(
+    dev gpu.Device,
+    ops gpuops.Ops,
+    lk gpulayer.Kernels,
+    kernel str,
+) gpu.Pipeline ! gpu.GpuError
+    match kernel
+        "u4i8" => dev.u4i8_pipeline()?
+        "rms_f64" => ops.rms_p
+        "rope_f64" => ops.rope_p
+        "add_f64" => ops.add_p
+        "swiglu_f64" => ops.swiglu_p
+        "kv_append_f16" => ops.kv_p
+        "attn_f16" => ops.attn_p
+        "fold_f64" => ops.fold_p
+        "pack_planes_f64" => lk.pack_p
+        "kv_append_f64" => lk.kv64_p
+        "attn_f64" => lk.attn64_p
+        _ => unreachable("no kernel named {kernel}")
 
 ## The plan's buffers and jobs on a device.
 struct Loaded
     bufs List[gpu.Buffer]
     jobs List[gpu.Job]
 
-fn load(dev gpu.Device, lib gpu.Library, p Plan) Loaded ! gpu.GpuError
+fn load(dev gpu.Device, ops gpuops.Ops, lk gpulayer.Kernels, p Plan) Loaded ! gpu.GpuError
     mut bufs := List[gpu.Buffer]()
     for b in p.bufs
         if b.init.len() > 0
@@ -582,7 +664,7 @@ fn load(dev gpu.Device, lib gpu.Library, p Plan) Loaded ! gpu.GpuError
     mut jobs := List[gpu.Job]()
     for s in p.steps
         if not pipes.contains(s.kernel)
-            pipes[s.kernel] = if s.kernel == "u4i8" then dev.u4i8_pipeline()? else lib.pipeline(dev, s.kernel)?
+            pipes[s.kernel] = pipeline(dev, ops, lk, s.kernel)?
         jobs.push(gpu.Job(
             p: pipes[s.kernel],
             bufs: [bufs[i] for i in s.bufs],
@@ -617,11 +699,12 @@ fn check() !
     dev := gpu.open() else
         print("layer: no metal")
         return
-    lib := dev.library(msl_source()?)?
+    ops := gpuops.open(dev)?
+    lk := gpulayer.open(dev)?
     mut failed := 0
     for c in small_cases()
         cs := make_case(c)
-        ld := load(dev, lib, cs.plan)?
+        ld := load(dev, ops, lk, cs.plan)?
         dev.run_all(ld.jobs)?
         bad := differences(cs.plan, ld)
         if bad.is_empty()
@@ -635,9 +718,10 @@ fn check() !
         io.exit(1)
     print("layer ok")
 
-fn dump(dir str) !
+fn dump(dir str, model bool) !
     mut i := 0
-    for c in small_cases()
+    cfgs := if model then [model_cfg(true, 80), model_cfg(false, 80)] else small_cases()
+    for c in cfgs
         cs := make_case(c)
         fs.write_bytes("{dir}/case{i}.plan", plan_file(cs.plan))?
         i += 1
@@ -646,25 +730,30 @@ fn dump(dir str) !
 fn ms(ns int) str
     "{ns.to_float() / 1000000.0:.3}"
 
+## A layer of the size of a 1.5B model.
+fn model_cfg(f16 bool, pos int) Cfg
+    Cfg(
+        name: if f16 then "f16 cache" else "f64 cache",
+        dim: 1536,
+        nh: 12,
+        nkv: 2,
+        hd: 128,
+        ffn: 8960,
+        group: 64,
+        pos: pos,
+        f16: f16,
+    )
+
 fn bench(pos int) !
     dev := gpu.open() else
         print("layer: no metal")
         return
-    lib := dev.library(msl_source()?)?
+    ops := gpuops.open(dev)?
+    lk := gpulayer.open(dev)?
     for f16 in [true, false]
-        c := Cfg(
-            name: if f16 then "f16 cache" else "f64 cache",
-            dim: 1536,
-            nh: 12,
-            nkv: 2,
-            hd: 128,
-            ffn: 8960,
-            group: 64,
-            pos: pos,
-            f16: f16,
-        )
+        c := model_cfg(f16, pos)
         cs := make_case(c)
-        ld := load(dev, lib, cs.plan)?
+        ld := load(dev, ops, lk, cs.plan)?
         dev.run_all(ld.jobs)?
         bad := differences(cs.plan, ld)
         mut whole := 1000000000000
@@ -697,10 +786,10 @@ fn main() !
     mode := args.first() else "check"
     if mode == "check"
         check()?
-    elif mode == "dump" and args.len() == 2
-        dump(args[1])?
+    elif mode == "dump" and args.len() >= 2
+        dump(args[1], args.len() > 2)?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else
-        io.eprint("usage: layer check | dump DIR | bench [POS]")
+        io.eprint("usage: layer check | dump DIR [model] | bench [POS]")
         io.exit(2)
