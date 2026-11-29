@@ -275,13 +275,21 @@ so it is the `xt` of `gpu.u4i8_job` with `tw` 4, and `ops.fold` with `lanes` 1, 
 `sx` and `xs`. `pack_lim(group)` is `33554431 / 15 - group / 2`, which keeps a lane sum under 2^25. *(ADR 1353)*
 
 **std.gpu.18** — `lk.kv_append64(k, v, kc, vc, pos, w)` copies `w` doubles to position `pos` of the binary64 caches `kc` and
-`vc` (`w` doubles a position, one position after the other). `lk.attn64(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn)` is
+`vc` (`w` doubles a position, one position after the other). `lk.attn64(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn, tg)` is
 `ops.attn` (`std.gpu.12`) over those caches: scores `q.dot(k) * (1.0 / hd.sqrt())` (`type.coll.36`'s order), weights
 `exp(score - max) / sum` with the sum added in order, and feature `f` of a head's output `0.0 + w[0] * v[0][f] + w[1] *
 v[1][f] + ...` added in order. `tools/gpu/layer/run.sh` runs a whole layer of these and the ops of `std.gpu.9` to
 `std.gpu.13` and compares every vector with the CPU's, on Metal and, with the kernels compiled as C++, on any host. *(ADR 1353)*
 
-```ail rules=std.gpu.17,std.gpu.18 norun
+**std.gpu.19** — `lk.attn16(q, kc, vc, scratch, blocks, out, n, heads, nkv, hd, maxn, tg)` gives the numbers of `ops.attn`
+(`std.gpu.12`) over half-precision caches with every thread of a head's threadgroup at work: each `exp` and each division
+is taken on its own thread, the maximum by all of them (the same number in any order), and the dot of every (feature, block
+of 16 positions) on its own before a feature's blocks are added in order; only the sum of the weights, which the CPU's
+order fixes, is one thread's. `blocks` is scratch of `heads * hd * ((maxn + 15) / 16)` doubles. `tg`, here and in `attn64`,
+is the threads of a head's threadgroup, from 1 to 1024 and no more than the device allows for the kernel (more is a
+`GpuError` that starts `std.gpu.10`); the result does not depend on it. `layer.ATTN_TG` is a default. *(ADR 1353)*
+
+```ail rules=std.gpu.17,std.gpu.18,std.gpu.19 norun
 use std.gpu
 use std.gpu.layer
 
@@ -302,6 +310,6 @@ fn main() ! gpu.GpuError
     vc := dev.buffer(8 * 16)?
     scratch := dev.buffer(8)?
     out := dev.buffer(8 * 16)?
-    dev.run_all([lk.kv_append64(x, x, kc, vc, 0, 16), lk.attn64(q, kc, vc, scratch, out, 1, 1, 1, 16, 1)])?
+    dev.run_all([lk.kv_append64(x, x, kc, vc, 0, 16), lk.attn64(q, kc, vc, scratch, out, 1, 1, 1, 16, 1, layer.ATTN_TG)])?
     print(out.read_f64(16) == x.read_f64(16))   # true: one position has weight 1.0
 ```

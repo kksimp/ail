@@ -1,6 +1,7 @@
 ## std.gpu.17 and std.gpu.18: the activation packing and the binary64 attention on the GPU give the CPU's bits.
 ## Prints `gpu layer ok` on every host: where there is no Metal it stops there.
 use std.gpu
+use std.gpu.decode
 use std.gpu.layer
 
 fn vals(n int, mul float, step int) List[float]
@@ -75,6 +76,41 @@ fn cpu_attn(
             out.push(o)
     out
 
+## `attn16` against `Ops.attn` of std.gpu.12 on the same half-precision caches: the same bits at two threadgroup sizes.
+fn check16(
+    dev gpu.Device,
+    lk layer.Kernels,
+    q List[float],
+    ks List[float],
+    vs List[float],
+    n int,
+    heads int,
+    nkv int,
+    hd int,
+) ! gpu.GpuError
+    ops := decode.open(dev)?
+    mut kh := List[u8]()
+    mut vh := List[u8]()
+    for x in ks
+        kh.push_f16_le(x)
+    for x in vs
+        vh.push_f16_le(x)
+    kc := dev.upload(bytes.from_list(kh))?
+    vc := dev.upload(bytes.from_list(vh))?
+    qb := dev.buffer(8 * heads * hd)?
+    qb.write_f64(q)
+    scratch := dev.buffer(8 * heads * n)?
+    blocks := dev.buffer(8 * heads * hd * ((n + 15) / 16))?
+    want := dev.buffer(8 * heads * hd)?
+    out := dev.buffer(8 * heads * hd)?
+    dev.run_all([ops.attn(qb, kc, vc, scratch, want, n, heads, nkv, hd, n)])?
+    for tg in [layer.ATTN_TG, 5]
+        dev.run_all([lk.attn16(qb, kc, vc, scratch, blocks, out, n, heads, nkv, hd, n, tg)])?
+        assert(
+            out.read_f64(heads * hd) == want.read_f64(heads * hd),
+            "half attention differs, hd {hd}, {n} positions, {tg} threads",
+        )
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu layer ok")
@@ -119,10 +155,15 @@ fn main() ! gpu.GpuError
             if n > 1
                 kc.write_f64(ks)
                 vc.write_f64(vs)
-            dev.run_all([
-                lk.kv_append64(kb, vb, kc, vc, n - 1, w),
-                lk.attn64(qb, kc, vc, scratch, out, n, heads, nkv, hd, n),
-            ])?
             want := cpu_attn(q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)
-            assert(out.read_f64(heads * hd) == want, "attention differs, hd {hd}, {n} positions")
+            for tg in [layer.ATTN_TG, 5]
+                dev.run_all([
+                    lk.kv_append64(kb, vb, kc, vc, n - 1, w),
+                    lk.attn64(qb, kc, vc, scratch, out, n, heads, nkv, hd, n, tg),
+                ])?
+                assert(
+                    out.read_f64(heads * hd) == want,
+                    "attention differs, hd {hd}, {n} positions, {tg} threads",
+                )
+            check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
     print("gpu layer ok")

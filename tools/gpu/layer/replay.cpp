@@ -103,7 +103,8 @@ static int replay(const char *path) {
         else if (k == "kv_append_f16") dispatch(n, tg, [&](uint i, uint l, uint g) { kv_append_f16(U64(0), U64(1), U16(2), U16(3), c[0], c[1], i, l, g); });
         else if (k == "kv_append_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { kv_append_f64(U64(0), U64(1), U64(2), U64(3), c[0], c[1], i, l, g); });
         else if (k == "attn_f16") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_f16(U64(0), U16(1), U16(2), U64(3), U64(4), c[0], c[1], c[2], c[3], c[4], c[5], c[6], i, l, g); });
-        else if (k == "attn_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_f64(U64(0), U64(1), U64(2), U64(3), U64(4), c[0], c[1], c[2], c[3], c[4], c[5], c[6], i, l, g); });
+        else if (k == "attn_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_f64(U64(0), U64(1), U64(2), U64(3), U64(4), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], i, l, g); });
+        else if (k == "attn_wide_f16") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_wide_f16(U64(0), U16(1), U16(2), U64(3), U64(4), U64(5), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], i, l, g); });
         else if (k == "pack_planes_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { pack_planes_f64(U64(0), b[1], U64(2), U64(3), c[0], c[1], i, l, g); });
         else if (k == "fold_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_f64((int *)b[0], U16(1), U16(2), U64(3), U64(4), U64(5), U64(6), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], i, l, g); });
         else { printf("%s: no kernel %s\n", path, k.c_str()); return 1; }

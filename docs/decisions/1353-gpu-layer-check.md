@@ -4,7 +4,7 @@
 - **Date:** 2026-11-29
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** GPU
-- **Spec rules:** std.gpu.17, std.gpu.18 ([std-gpu.md](../spec/std-gpu.md)); std.gpu.19 to std.gpu.21 are reserved for this ADR's speed work
+- **Spec rules:** std.gpu.17 to std.gpu.19 ([std-gpu.md](../spec/std-gpu.md)); std.gpu.20 and std.gpu.21 are reserved for this ADR's speed work
 - **Extends:** [ADR 1349](1349-gpu-integer-kernels.md), [ADR 1351](1351-gpu-exact-decode.md)
 
 ## Context
@@ -48,3 +48,20 @@ model-sized layer with both caches, every vector equal. Not checked: that the MS
 Metal, and all timings; the Mac run decides the speed work (parallel softmax sum, SIMD-group reductions, RMSNorm) for
 std.gpu.19 on. Not done: the 8-bit activation packing, bfloat16 cosines of a real model file, a GGUF layer. The replay
 writes `block_u4i8`'s sum out in C++ since that kernel is an AIL string (ADR 1349).
+
+## Amendment 2026-11-29: first Metal run, and attention with every thread at work
+
+On an M2 (head c9cd517d) the five plans gave the CPU's bits on Metal. A model-sized layer took 15.9 ms on the device
+at 256 positions and 37.3 ms at 1,024, of which attention was 7.3 ms and 28.1 ms; the other ops were 3.3 ms RMSNorm
+(two), 4.5 ms fold (seven), 2.6 ms products (seven), 1.4 ms packing (four), each dispatch waited for alone. The plain
+one-core AIL reference took 5 to 9 ms. A software binary64 operation costs a GPU thread roughly half a microsecond, so
+what matters is the longest chain one thread runs. In `attn_f16` that was thread 0 taking all `n` `exp` in turn.
+
+`attn64` and the new `attn16` (std.gpu.19) leave to one thread only what the CPU's order fixes, the `n` additions of
+the weights: the maximum is reduced over the threads, each `exp` and division stands alone, and with a half cache the
+dot of every (feature, block of 16 positions) is taken on its own before a feature's blocks are added in order. The
+threadgroup size `tg` is an argument (the result does not depend on it); `layer.ail bench` times 16 to 1,024 threads a
+head, checks each against the CPU's vectors and reports the layer at the fastest. `layer.ATTN_TG` stays 64 until that
+table exists. Rejected: reordering the sum of the weights (pairwise or by lanes), which changes the bits; computing the
+value products into an `n * hd` scratch for the binary64 cache, which removes half of a chain that is then no longer
+the longest.

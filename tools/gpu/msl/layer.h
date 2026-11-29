@@ -68,8 +68,56 @@ kernel void kv_append_f64(
     vc[pos * w + int(i)] = v[i];
 }
 
-// ---- Attention of every query head over positions 0..n-1 of a binary64 cache (ail-llm's `head_out`, the default
-// cache). One threadgroup of 64 threads a head; `sc` is scratch of `maxn` doubles a head.
+// ---- Attention with every thread of a wide threadgroup at work (std.gpu.18, std.gpu.19). One threadgroup of `tgw`
+// threads a head (the job's threadgroup size, up to LAYER_TG_MAX). Measured on an M2, `attn_f16` of ops.h spent most of
+// its time in one thread taking every `exp` in turn; here only what the CPU's order fixes is left to one thread: the
+// sum of the weights (n additions). The maximum is the same number in any order (a tie of +0.0 and -0.0 gives the
+// same `exp`), and each `exp` and each division stands alone.
+#define LAYER_TG_MAX 1024
+
+// The scores of thread `lid`'s positions; KEY(j) is key j of position t as a double.
+#define LAYER_SCORES(KEY) \
+    for (int t = int(lid); t < n; t += tgw) { \
+        sf_u64 part[16]; \
+        for (int l = 0; l < 16; l++) part[l] = 0ul; \
+        for (int j = 0; j < body; j++) part[j % 16] = sf_add(part[j % 16], sf_mul(qh[j], KEY(j))); \
+        sf_u64 acc = body > 0 ? ops_halve16(part) : 0ul; \
+        for (int j = body; j < hd; j++) acc = sf_add(acc, sf_mul(qh[j], KEY(j))); \
+        s[t] = sf_mul(acc, scale); \
+    }
+
+// s[t] becomes exp(s[t] - max) / sum, the sum added in order by thread 0.
+#define LAYER_SOFTMAX \
+    { \
+        sf_u64 m = SF_NEG1E300; \
+        for (int t = int(lid); t < n; t += tgw) if (sf_gt(s[t], m)) m = s[t]; \
+        mxs[lid] = m; \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    if (lid == 0) { \
+        sf_u64 m = mxs[0]; \
+        for (int l = 1; l < tgw; l++) if (sf_gt(mxs[l], m)) m = mxs[l]; \
+        shared[0] = m; \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    { \
+        sf_u64 m = shared[0]; \
+        for (int t = int(lid); t < n; t += tgw) s[t] = sf_exp(sf_sub(s[t], m)); \
+    } \
+    threadgroup_barrier(mem_flags::mem_device); \
+    if (lid == 0) { \
+        sf_u64 sum = 0ul; \
+        for (int t = 0; t < n; t++) sum = sf_add(sum, s[t]); \
+        shared[1] = sum; \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    { \
+        sf_u64 sum = shared[1]; \
+        for (int t = int(lid); t < n; t += tgw) s[t] = sf_div(s[t], sum); \
+    } \
+    threadgroup_barrier(mem_flags::mem_device);
+
+// ---- Attention over a binary64 cache (ail-llm's default cache). `sc` is scratch of `maxn` doubles a head.
 //   score[t] = q[h*hd ..].dot(kc[(t*nkv + kvh)*hd ..]) * scale        (type.coll.36's order)
 //   e[t] = exp(score[t] - max); sum = e[0] + e[1] + ... in order
 //   out[h*hd + f] = 0.0 + (e[0] / sum) * v[0][f] + (e[1] / sum) * v[1][f] + ... in order
@@ -86,43 +134,75 @@ kernel void attn_f64(
     constant int &maxn [[buffer(9)]],
     constant int &scale_lo [[buffer(10)]],
     constant int &scale_hi [[buffer(11)]],
+    constant int &tgw [[buffer(12)]],
     OPS_ARGS)
 {
     threadgroup sf_u64 shared[2];
+    threadgroup sf_u64 mxs[LAYER_TG_MAX];
     int h = int(gid);
     int kvh = h / rep;
     sf_u64 scale = ops_f64(uint(scale_lo), uint(scale_hi));
     device sf_u64 *s = sc + h * maxn;
     device const sf_u64 *qh = q + h * hd;
     int body = (hd / 16) * 16;
-    for (int t = int(lid); t < n; t += 64) {
-        device const sf_u64 *kp = kc + (t * nkv + kvh) * hd;
-        sf_u64 part[16];
-        for (int l = 0; l < 16; l++) part[l] = 0ul;
-        for (int j = 0; j < body; j++) part[j % 16] = sf_add(part[j % 16], sf_mul(qh[j], kp[j]));
-        sf_u64 acc = body > 0 ? ops_halve16(part) : 0ul;
-        for (int j = body; j < hd; j++) acc = sf_add(acc, sf_mul(qh[j], kp[j]));
-        s[t] = sf_mul(acc, scale);
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-    if (lid == 0) {
-        sf_u64 mx = SF_NEG1E300;
-        for (int t = 0; t < n; t++) if (sf_gt(s[t], mx)) mx = s[t];
-        sf_u64 sum = 0ul;
-        for (int t = 0; t < n; t++) {
-            sf_u64 e = sf_exp(sf_sub(s[t], mx));
-            s[t] = e;
-            sum = sf_add(sum, e);
-        }
-        shared[0] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-    sf_u64 sum = shared[0];
-    for (int t = int(lid); t < n; t += 64) s[t] = sf_div(s[t], sum);
-    threadgroup_barrier(mem_flags::mem_device);
-    for (int f = int(lid); f < hd; f += 64) {
+#define LAYER_KEY64(j) kc[(t * nkv + kvh) * hd + (j)]
+    LAYER_SCORES(LAYER_KEY64)
+    LAYER_SOFTMAX
+    for (int f = int(lid); f < hd; f += tgw) {
         sf_u64 o = 0ul;
         for (int t = 0; t < n; t++) o = sf_add(o, sf_mul(s[t], vc[(t * nkv + kvh) * hd + f]));
+        out[h * hd + f] = o;
+    }
+}
+
+// ---- Attention over a half-precision cache: the numbers of `attn_f16` (ops.h, std.gpu.12), wide. `sc` is scratch of
+// `maxn` doubles a head and `bs` of `hd * ((maxn + 15) / 16)` doubles a head: the dot of every (feature, block of 16
+// positions) is taken on its own, and a feature's blocks are then added in order.
+kernel void attn_wide_f16(
+    device const sf_u64 *q [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device sf_u64 *sc [[buffer(3)]],
+    device sf_u64 *bs [[buffer(4)]],
+    device sf_u64 *out [[buffer(5)]],
+    constant int &n [[buffer(6)]],
+    constant int &nkv [[buffer(7)]],
+    constant int &rep [[buffer(8)]],
+    constant int &hd [[buffer(9)]],
+    constant int &maxn [[buffer(10)]],
+    constant int &scale_lo [[buffer(11)]],
+    constant int &scale_hi [[buffer(12)]],
+    constant int &tgw [[buffer(13)]],
+    OPS_ARGS)
+{
+    threadgroup sf_u64 shared[2];
+    threadgroup sf_u64 mxs[LAYER_TG_MAX];
+    int h = int(gid);
+    int kvh = h / rep;
+    sf_u64 scale = ops_f64(uint(scale_lo), uint(scale_hi));
+    device sf_u64 *s = sc + h * maxn;
+    device const sf_u64 *qh = q + h * hd;
+    int body = (hd / 16) * 16;
+#define LAYER_KEY16(j) sf_from_f16(kc[(t * nkv + kvh) * hd + (j)])
+    LAYER_SCORES(LAYER_KEY16)
+    LAYER_SOFTMAX
+    int nb = (n + 15) / 16;
+    device sf_u64 *b = bs + h * hd * ((maxn + 15) / 16);
+    for (int at = int(lid); at < hd * nb; at += tgw) {
+        int f = at / nb;
+        int j = at % nb;
+        sf_u64 part[16];
+        for (int l = 0; l < 16; l++) {
+            int t = j * 16 + l;
+            sf_u64 wv = t < n ? s[t] : 0ul;
+            part[l] = sf_add(0ul, sf_mul(wv, t < n ? sf_from_f16(vc[(t * nkv + kvh) * hd + f]) : 0ul));
+        }
+        b[at] = ops_halve16(part);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    for (int f = int(lid); f < hd; f += tgw) {
+        sf_u64 o = 0ul;
+        for (int j = 0; j < nb; j++) o = sf_add(o, b[f * nb + j]);
         out[h * hd + f] = o;
     }
 }
