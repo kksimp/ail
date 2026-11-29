@@ -36,7 +36,7 @@ sum a block.
   4) on Linux x86-64, once, and keeps the answer in global slot 72 (`DOTPROD_OK`): on Linux `dotprod_ok` walks the auxiliary
   vector, and a row of `sums_q4_0` is worth less than that. `LANE_ISA` (slot 70) was not reused: its probe runs only in
   programs that use `ldot4`. `RT_GLOBALS` is 73. Block sums with groups that are not a multiple of 16 bytes keep their
-  earlier paths. Windows keeps the earlier kernels.
+  earlier paths. Windows x86-64 joined later (see the amendments).
 
 ## Rejected alternatives
 
@@ -62,3 +62,41 @@ x86-64 Linux (cloud Xeon at 2.3 GHz, AVX-VNNI present, one core, best of 4), `to
 The cloud machine is shared and noisy and `dot_q8_0` is bound by memory there. ARM64 was checked for exactness under
 qemu only (`bytes_block4`, `bytes_block_q`, `bytes_qdot`, with the `sdot` kernels confirmed in the binary); the M2
 timings (`ail-llm kernels MODEL 30`, the same micro benchmarks) are in the pull request.
+
+## Amendment 2026-11-29: AVX-VNNI multi-token kernels
+
+The block-product kernels of ADR 1344 and ADR 1350 also have AVX-VNNI `_dp` forms on x86-64: `rt.vec_mq80_dp`, `_mq40_dp`,
+`_mq4k_dp`, `_mq6k_dp`, `_mq3k_dp`, `_mq5k_dp`, `_mq2k_dp`, chosen by `dp_ok` (bdp.ail), with the same integers as the AVX2
+kernels. Tokens are the lanes, so `vpdpbusd` adds four products straight into a token's doubleword: no `vpmaddubsw`/`vpmaddwd`
+pair, no word sums and no horizontal fold. Q8_0 biases the signed weights by 0x80 and takes `128 * sum(x)` off. Q4_0 and
+Q4_K split a broadcast weight word with `vpand` 0x0f and `vpxor` (the high nibbles times 16, undone by `vpsrad` 4), so the
+high nibbles cost no shift. The sums of the activations come from `vpdpbusd` against constants. One-token Q4_0, Q4_K, Q6_K
+and the K formats keep their AVX2 kernels: counted per block, VNNI saves no instruction there (the unpack dominates).
+Measured on a cloud Xeon with AVX-VNNI, one core, in GMAC/s (tools/perfbench/micro/block_mq*.ail, 16 tokens):
+Q8_0 27 to 78, Q4_0 41 to 52, Q4_K 53 to 79, Q6_K 28 to 36, Q5_K 30 to 39, Q3_K 28 to 32, Q2_K 35 to 63.
+
+### AVX512-VNNI
+
+CPUs with AVX512-VNNI but no AVX-VNNI (Zen 4, Ice Lake and Cascade Lake servers) run the same kernels with `vpdpbusd` in its
+EVEX form on 256-bit vectors (AVX512VL; no zmm, so no frequency penalty). `rt.vnni_ok` returns 1 for AVX-VNNI, 3 for AVX512F,
+AVX512VL and AVX512_VNNI with OSXSAVE and XCR0 bits 1, 2, 5, 6, 7 set (`xgetbv`), else 0; slot 72 keeps it (3 included) and
+`dp_z` (bdp.ail) asks for it. The kernels cannot read the slot, so the EVEX forms are separate names, `X_dz` for each of the
+12 kernels that use `vpdpbusd` (the four `block_u4i8`, `sums_q8_0`, the seven multi-token kernels), assembled from the same
+generators with `Asm.evex` set. std.lane's `ldot4` does the same with `LANE_ISA` 3. Not tested on hardware without AVX-VNNI:
+the cloud CPU has both, so the `_dz` paths were run by forcing the CPU level to 3 under gdb; the goldens of `bytes_block_q`,
+`bytes_kquants`, `bytes_block4`, `bytes_qdot` and `lane_wide` match. 
+
+### Windows and the callee-saved float registers
+
+Windows x86-64 uses the same kernels: between AIL functions the callee-saved floats are xmm8 to xmm13 on every x86-64
+target (native-abi.md §1, ADR 0385), and the Win64 adapters of `extern` calls and callbacks save xmm6 to xmm15 themselves, so
+a kernel needs nothing Windows-specific. The kernels that work in xmm8 to xmm13 get the save and restore entry of
+compiler/x64/kernels_save.ail (kksimp/ail#1726); the seven multi-token `_dp` kernels and their `_dz` forms are listed there.
+`dp_ok` runs `rt.vnni_ok` on Linux and Windows x86-64 (`target()` 0 and 3). Not run on Windows hardware.
+
+### General dots
+
+`bytes.dot_u8i8`, `dot_i8` and `dot_u4i8` (type.bytes.19, type.bytes.23) have x86-64 `_dp` and `_dz` kernels too
+(compiler/x64/kernels_dp2.ail): `vpdpbusd` replaces the widening and `vpmaddwd`; `dot_i8` biases `p` by 0x80 and takes
+`128 * sum(q)` off; `dot_u8i8` runs four accumulators. They use ymm0 to ymm7 only. Cloud Xeon, `tools/perfbench/micro/dot_u4.ail`,
+4096 bytes: `dot_u8i8` 41.6 to 81.1 Gweights/s; `dot_u4i8` unchanged at large sizes (40 and 38) and 30 to 37 at 512 bytes.
