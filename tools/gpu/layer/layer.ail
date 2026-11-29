@@ -1,0 +1,707 @@
+## One whole transformer layer of a decode step on the GPU against the CPU, bit for bit (ADR 1353; the ops of
+## std.gpu.9 to std.gpu.13 and tools/gpu/msl/layer.h). The layer is the usual pre-norm block on made-up weights:
+## RMSNorm, the q, k and v products (4-bit weights with a half-precision scale and bias a group, three digit planes
+## through `block_u4i8`), RoPE, the KV cache (half precision or binary64), attention, the output product, the
+## residual, RMSNorm, gate and up, SwiGLU, down, the residual. The CPU side is written from those formulas in AIL
+## `float`; the device side is a `Plan`: buffers and dispatches that never come back to the CPU between ops.
+##
+##   ./ail run tools/gpu/layer/layer.ail check        the plan on Metal, every op's output compared with the CPU's
+##   ./ail run tools/gpu/layer/layer.ail dump DIR     the plans as files for tools/gpu/layer/replay.cpp (no Metal)
+##   ./ail run tools/gpu/layer/layer.ail bench [POS]  model-sized: ms an op and a layer on Metal, and the CPU's
+##
+## Run from the repository root: the kernels are read from tools/gpu/msl/.
+use std.gpu
+
+## The shape of a layer and of the step: `pos` positions are in the cache already.
+struct Cfg
+    name str
+    dim int
+    nh int
+    nkv int
+    hd int
+    ffn int
+    group int
+    pos int
+    f16 bool
+
+struct Rng
+    s int
+
+fn Rng.next(mut self) int
+    self.s = self.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (self.s >> 33) & 2147483647
+
+## A number in -1.0..1.0.
+fn Rng.unit(mut self) float
+    (self.next() % 2000001).to_float() / 1000000.0 - 1.0
+
+fn Rng.floats(mut self, n int, scale float) List[float]
+    mut out := List[float]()
+    for _i in 0..n
+        out.push(self.unit() * scale)
+    out
+
+## A matrix of 4-bit weights, two a byte, with a half-precision scale and bias for every `group` weights of a row.
+struct Mat
+    rows int
+    cols int
+    w bytes
+    sc bytes
+    bi bytes
+    bias List[float]
+
+fn make_mat(mut r Rng, rows int, cols int, group int, with_bias bool) Mat
+    mut w := List[u8]()
+    for _i in 0..rows * cols / 2
+        w.push_u8(r.next() & 255)
+    mut sc := List[u8]()
+    mut bi := List[u8]()
+    for _i in 0..rows * cols / group
+        sc.push_f16_le(0.002 + 0.01 * r.unit().abs())
+        bi.push_f16_le(0.05 * r.unit())
+    bias := if with_bias then r.floats(rows, 0.3) else []
+    Mat(rows: rows, cols: cols, w: bytes.from_list(w), sc: bytes.from_list(sc), bi: bytes.from_list(bi), bias: bias)
+
+struct Layer
+    q Mat
+    k Mat
+    v Mat
+    o Mat
+    gate Mat
+    up Mat
+    down Mat
+    ln1 List[float]
+    ln2 List[float]
+
+## The sum of `|xi|` a group's inputs are scaled to, so that a lane sum of `block_u4i8` stays under 2^25.
+fn pack_lim(group int) int
+    33554431 / 15 - group / 2
+
+## A product's inputs as integers: the three digit planes as three tokens of `block_u4i8`, a scale a group and the
+## sum of every group.
+struct Packed
+    xt bytes
+    sx List[float]
+    xs List[float]
+
+fn pack(x List[float], group int) Packed
+    lim := pack_lim(group).to_float()
+    n := x.len()
+    mut d0s := List[u8]()
+    mut d1s := List[u8]()
+    mut d2s := List[u8]()
+    mut sx := List[float]()
+    mut xs := List[float]()
+    mut g := 0
+    while g < n
+        mut sa := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+            sum += x[j]
+        s := if sa > 0.0 then sa / lim else 1.0
+        inv := 1.0 / s
+        sx.push(s)
+        xs.push(sum)
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                xi := (x[j] * inv).round().to_int()
+                d0 := ((xi + 128) & 255) - 128
+                r1 := (xi - d0) >> 8
+                d1 := ((r1 + 128) & 255) - 128
+                d2 := (r1 - d1) >> 8
+                d0s.push_u8(d0 & 255)
+                d1s.push_u8(d1 & 255)
+                d2s.push_u8(d2 & 255)
+                j += 2
+        g += group
+    d0s.extend(d1s)
+    d0s.extend(d2s)
+    Packed(xt: bytes.from_list(d0s).block_i8(n), sx: sx, xs: xs)
+
+## `m` times the packed input, plus the bias.
+fn matvec(m Mat, group int, p Packed) List[float]
+    gpr := m.cols / group
+    mut sums := List[int]()
+    sums.block_u4i8(m.w, p.xt, m.cols / 2, group / 2, 0, m.rows)
+    tw := sums.len() / (m.rows * gpr)
+    mut out := List[float]()
+    mut o := 0
+    mut at := 0
+    for _r in 0..m.rows
+        mut acc := 0.0
+        for g in 0..gpr
+            s := sums[o] + sums[o + 1] * 256 + sums[o + 2] * 65536
+            acc += m.sc.f16_le(at) * p.sx[g] * s.to_float() + m.bi.f16_le(at) * p.xs[g]
+            at += 2
+            o += tw
+        out.push(acc)
+    if m.bias.len() > 0
+        for r in 0..m.rows
+            out[r] += m.bias[r]
+    out
+
+fn rms(x List[float], w List[float], eps float) List[float]
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / x.len().to_float() + eps).sqrt()
+    [x[i] * k * w[i] for i in 0..x.len()]
+
+fn rope(mut v List[float], nh int, hd int, cs List[float], sn List[float])
+    half := hd / 2
+    for h in 0..nh
+        b := h * hd
+        for i in 0..half
+            a := v[b + i]
+            c := v[b + i + half]
+            v[b + i] = a * cs[i] - c * sn[i]
+            v[b + i + half] = c * cs[i] + a * sn[i]
+
+## The cache of one layer. Half precision: `kh` and `vp` hold a position's `w` numbers one position after the
+## other (the device's layout), and `vt` holds the values again in blocks of 16 positions, a feature's 16 numbers
+## side by side, so that a feature of a head's output is one `dot_f16_le` a block. Binary64: `kf` and `vf`.
+struct Kv
+    f16 bool
+    w int
+    n int
+    kh List[u8]
+    vp List[u8]
+    vt List[u8]
+    kf List[float]
+    vf List[float]
+
+fn Kv.push(mut self, k List[float], v List[float])
+    if not self.f16
+        self.kf.extend(k)
+        self.vf.extend(v)
+        self.n += 1
+        return
+    if self.n % 16 == 0
+        for _i in 0..self.w * 32
+            self.vt.push_u8(0)
+    for x in k
+        self.kh.push_f16_le(x)
+    for x in v
+        self.vp.push_f16_le(x)
+    for c in 0..self.w
+        src := (self.n * self.w + c) * 2
+        dst := ((self.n / 16) * self.w + c) * 32 + 2 * (self.n % 16)
+        self.vt[dst] = self.vp[src]
+        self.vt[dst + 1] = self.vp[src + 1]
+    self.n += 1
+
+## One query head over every position of the cache.
+fn head_out(q List[float], kv Kv, kh bytes, vt bytes, h int, c Cfg) List[float]
+    kvh := h / (c.nh / c.nkv)
+    hd := c.hd
+    scale := 1.0 / hd.to_float().sqrt()
+    qb := h * hd
+    n := kv.n
+    mut sc := List[float]()
+    for t in 0..n
+        b := (t * c.nkv + kvh) * hd
+        if kv.f16
+            sc.push(q[qb..qb + hd].dot_f16_le(kh[2 * b..2 * b + 2 * hd]) * scale)
+        else
+            sc.push(q[qb..qb + hd].dot(kv.kf[b..b + hd]) * scale)
+    mut mx := -1.0e300
+    for s in sc
+        if s > mx
+            mx = s
+    mut sum := 0.0
+    for t in 0..n
+        e := (sc[t] - mx).exp()
+        sc[t] = e
+        sum += e
+    mut out := [0.0 for _i in 0..hd]
+    if kv.f16
+        nb := (n + 15) / 16
+        mut wt := [sc[t] / sum for t in 0..n]
+        while wt.len() < nb * 16
+            wt.push(0.0)
+        for j in 0..nb
+            for f in 0..hd
+                at := (j * kv.w + kvh * hd + f) * 32
+                out[f] += wt[j * 16..j * 16 + 16].dot_f16_le(vt[at..at + 32])
+        return out
+    for t in 0..n
+        wgt := sc[t] / sum
+        b := (t * c.nkv + kvh) * hd
+        for f in 0..hd
+            out[f] += wgt * kv.vf[b + f]
+    out
+
+## Every vector of the step the device also holds, by name, for the comparison.
+struct Trace
+    names List[str]
+    vals List[List[float]]
+
+fn Trace.add(mut self, name str, v List[float])
+    self.names.push(name)
+    self.vals.push(v)
+
+fn Trace.get(self, name str) List[float]
+    self.vals[self.names.index_of(name) else -1]
+
+## The layer on the CPU. `kv` gains the position.
+fn layer_cpu(l Layer, c Cfg, x List[float], mut kv Kv, cs List[float], sn List[float], eps float) Trace
+    mut tr := Trace(names: [], vals: [])
+    h := rms(x, l.ln1, eps)
+    tr.add("h", h)
+    p1 := pack(h, c.group)
+    mut q := matvec(l.q, c.group, p1)
+    mut k := matvec(l.k, c.group, p1)
+    v := matvec(l.v, c.group, p1)
+    rope(mut q, c.nh, c.hd, cs, sn)
+    rope(mut k, c.nkv, c.hd, cs, sn)
+    tr.add("q", q)
+    tr.add("k", k)
+    tr.add("v", v)
+    kv.push(k, v)
+    kh := bytes.from_list(kv.kh)
+    vt := bytes.from_list(kv.vt)
+    att := [head_out(q, kv, kh, vt, hh, c) for hh in 0..c.nh].flatten()
+    tr.add("att", att)
+    o := matvec(l.o, c.group, pack(att, c.group))
+    tr.add("o", o)
+    x2 := [x[i] + o[i] for i in 0..c.dim]
+    tr.add("x2", x2)
+    h2 := rms(x2, l.ln2, eps)
+    tr.add("h2", h2)
+    p2 := pack(h2, c.group)
+    g := matvec(l.gate, c.group, p2)
+    u := matvec(l.up, c.group, p2)
+    tr.add("g", g)
+    tr.add("u", u)
+    a := [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..c.ffn]
+    tr.add("a", a)
+    dn := matvec(l.down, c.group, pack(a, c.group))
+    tr.add("dn", dn)
+    tr.add("out", [x2[i] + dn[i] for i in 0..c.dim])
+    tr
+
+## A device buffer of a plan: `size` bytes (a multiple of 8), zero or starting as `init`.
+struct Buf
+    name str
+    size int
+    init bytes
+
+## One dispatch: the kernel's name, the buffers by number, the 32-bit constants, the threads and the threads of a
+## threadgroup (0: any). `label` names the op for the timings.
+struct Step
+    label str
+    kernel str
+    bufs List[int]
+    consts List[int]
+    n int
+    tg int
+
+## What a buffer must start with after the plan ran.
+struct Expect
+    buf int
+    want bytes
+
+struct Plan
+    bufs List[Buf]
+    steps List[Step]
+    expects List[Expect]
+
+fn Plan.zero(mut self, name str, size int) int
+    self.bufs.push(Buf(name: name, size: (size + 7) / 8 * 8, init: b""))
+    self.bufs.len() - 1
+
+fn Plan.data(mut self, name str, data bytes) int
+    mut l := List[u8]()
+    l.push_bytes(data)
+    while l.len() % 8 != 0 or l.len() == 0
+        l.push_u8(0)
+    self.bufs.push(Buf(name: name, size: l.len(), init: bytes.from_list(l)))
+    self.bufs.len() - 1
+
+fn f64s(xs List[float]) bytes
+    mut l := List[u8]()
+    l.push_f64s_le(xs)
+    bytes.from_list(l)
+
+fn Plan.floats(mut self, name str, xs List[float]) int
+    self.data(name, f64s(xs))
+
+fn Plan.step(mut self, label str, kernel str, bufs List[int], consts List[int], n int, tg int)
+    self.steps.push(Step(label: label, kernel: kernel, bufs: bufs, consts: consts, n: n, tg: tg))
+
+fn Plan.expect(mut self, buf int, v List[float])
+    self.expects.push(Expect(buf: buf, want: f64s(v)))
+
+## A matrix on the device: weights, scales, biases, the bias vector (-1: none) and room for its integer sums.
+struct DevMat
+    rows int
+    cols int
+    w int
+    sc int
+    bi int
+    bias int
+    sums int
+
+fn Plan.mat(mut self, name str, m Mat, group int) DevMat
+    w := self.data("{name}.w", m.w)
+    sc := self.data("{name}.scale", m.sc)
+    bi := self.data("{name}.bias16", m.bi)
+    bias := if m.bias.len() > 0 then self.floats("{name}.bias", m.bias) else -1
+    sums := self.zero("{name}.sums", m.rows * (m.cols / group) * 16)
+    DevMat(rows: m.rows, cols: m.cols, w: w, sc: sc, bi: bi, bias: bias, sums: sums)
+
+## The buffers a packing writes.
+struct DevPack
+    xt int
+    sx int
+    xs int
+
+fn Plan.pack(mut self, name str, x int, cols int, group int) DevPack
+    groups := cols / group
+    p := DevPack(
+        xt: self.zero("{name}.xt", cols * 4),
+        sx: self.zero("{name}.sx", groups * 8),
+        xs: self.zero("{name}.xs", groups * 8),
+    )
+    self.step("pack", "pack_planes_f64", [x, p.xt, p.sx, p.xs], [group, pack_lim(group)], groups, 0)
+    p
+
+## `m` times the packed input into `out`: the integer sums, their fold to a double a row, the bias.
+fn Plan.matvec(mut self, m DevMat, p DevPack, out int, group int)
+    groups := m.cols / group
+    self.step(
+        "u4i8",
+        "u4i8",
+        [m.w, p.xt, m.sums],
+        [m.cols / 2, group / 2, 0, groups, 4],
+        m.rows * groups * 4,
+        0,
+    )
+    self.step(
+        "fold",
+        "fold_f64",
+        [m.sums, m.sc, m.bi, p.sx, p.sx, p.xs, out],
+        [groups, 4, 0, 1, 0, groups, 1, 0, groups, 1, 1],
+        m.rows,
+        0,
+    )
+    if m.bias >= 0
+        self.step("add", "add_f64", [out, m.bias, out], [], m.rows, 0)
+
+## The layer as a plan. The cache buffers start with the positions `kv` holds (before the step).
+fn layer_plan(l Layer, c Cfg, x List[float], kv Kv, cs List[float], sn List[float], eps float) Plan
+    mut p := Plan(bufs: [], steps: [], expects: [])
+    w := c.nkv * c.hd
+    maxn := c.pos + 1
+    xb := p.floats("x", x)
+    ln1 := p.floats("ln1", l.ln1)
+    ln2 := p.floats("ln2", l.ln2)
+    csb := p.floats("cos", cs)
+    snb := p.floats("sin", sn)
+    mq := p.mat("q", l.q, c.group)
+    mk := p.mat("k", l.k, c.group)
+    mv := p.mat("v", l.v, c.group)
+    mo := p.mat("o", l.o, c.group)
+    mg := p.mat("gate", l.gate, c.group)
+    mu := p.mat("up", l.up, c.group)
+    md := p.mat("down", l.down, c.group)
+    width := if c.f16 then 2 else 8
+    mut kinit := List[u8]()
+    mut vinit := List[u8]()
+    if c.f16
+        kinit.push_bytes(bytes.from_list(kv.kh))
+        vinit.push_bytes(bytes.from_list(kv.vp))
+    else
+        kinit.push_f64s_le(kv.kf)
+        vinit.push_f64s_le(kv.vf)
+    while kinit.len() < maxn * w * width
+        kinit.push_u8(0)
+        vinit.push_u8(0)
+    kc := p.data("kcache", bytes.from_list(kinit))
+    vc := p.data("vcache", bytes.from_list(vinit))
+    h := p.zero("h", c.dim * 8)
+    qb := p.zero("qv", c.dim * 8)
+    kb := p.zero("kv", w * 8)
+    vb := p.zero("vv", w * 8)
+    scr := p.zero("scores", c.nh * maxn * 8)
+    att := p.zero("att", c.dim * 8)
+    ob := p.zero("ov", c.dim * 8)
+    x2 := p.zero("x2", c.dim * 8)
+    h2 := p.zero("h2", c.dim * 8)
+    gb := p.zero("g", c.ffn * 8)
+    ub := p.zero("u", c.ffn * 8)
+    ab := p.zero("a", c.ffn * 8)
+    dn := p.zero("dn", c.dim * 8)
+    out := p.zero("out", c.dim * 8)
+    e := gpu.f64_halves(eps)
+    sc := gpu.f64_halves(1.0 / c.hd.to_float().sqrt())
+    p.step("rms", "rms_f64", [xb, ln1, h], [c.dim, e[0], e[1], 0], 64, 64)
+    p1 := p.pack("p1", h, c.dim, c.group)
+    p.matvec(mq, p1, qb, c.group)
+    p.matvec(mk, p1, kb, c.group)
+    p.matvec(mv, p1, vb, c.group)
+    p.step("rope", "rope_f64", [qb, csb, snb], [c.hd], c.nh * c.hd / 2, 0)
+    p.step("rope", "rope_f64", [kb, csb, snb], [c.hd], c.nkv * c.hd / 2, 0)
+    tail := if c.f16 then "f16" else "f64"
+    p.step("kv_append", "kv_append_{tail}", [kb, vb, kc, vc], [c.pos, w], w, 0)
+    p.step(
+        "attn",
+        "attn_{tail}",
+        [qb, kc, vc, scr, att],
+        [maxn, c.nkv, c.nh / c.nkv, c.hd, maxn, sc[0], sc[1]],
+        c.nh * 64,
+        64,
+    )
+    p2 := p.pack("p2", att, c.dim, c.group)
+    p.matvec(mo, p2, ob, c.group)
+    p.step("add", "add_f64", [xb, ob, x2], [], c.dim, 0)
+    p.step("rms", "rms_f64", [x2, ln2, h2], [c.dim, e[0], e[1], 0], 64, 64)
+    p3 := p.pack("p3", h2, c.dim, c.group)
+    p.matvec(mg, p3, gb, c.group)
+    p.matvec(mu, p3, ub, c.group)
+    p.step("swiglu", "swiglu_f64", [gb, ub, ab], [], c.ffn, 0)
+    p4 := p.pack("p4", ab, c.ffn, c.group)
+    p.matvec(md, p4, dn, c.group)
+    p.step("add", "add_f64", [x2, dn, out], [], c.dim, 0)
+    p.bufs[h].name = "h"
+    p
+
+## A layer, its input, a cache of `c.pos` positions and the step's plan with the CPU's vectors as expectations.
+struct Case
+    c Cfg
+    plan Plan
+    cpu_ns int
+
+fn make_case(c Cfg) Case
+    mut r := Rng(s: 20261129 + c.dim * 7 + c.pos)
+    w := c.nkv * c.hd
+    l := Layer(
+        q: make_mat(mut r, c.dim, c.dim, c.group, true),
+        k: make_mat(mut r, w, c.dim, c.group, true),
+        v: make_mat(mut r, w, c.dim, c.group, true),
+        o: make_mat(mut r, c.dim, c.dim, c.group, false),
+        gate: make_mat(mut r, c.ffn, c.dim, c.group, false),
+        up: make_mat(mut r, c.ffn, c.dim, c.group, false),
+        down: make_mat(mut r, c.dim, c.ffn, c.group, false),
+        ln1: [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)],
+        ln2: [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)],
+    )
+    x := r.floats(c.dim, 2.0)
+    mut kv := Kv(f16: c.f16, w: w, n: 0, kh: [], vp: [], vt: [], kf: [], vf: [])
+    for _t in 0..c.pos
+        kv.push(r.floats(w, 3.0), r.floats(w, 1.5))
+    half := c.hd / 2
+    inv := [1.0 / 10000.0.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..half]
+    cs := [(c.pos.to_float() * f).cos() for f in inv]
+    sn := [(c.pos.to_float() * f).sin() for f in inv]
+    eps := 0.000001
+    mut plan := layer_plan(l, c, x, kv, cs, sn, eps)
+    t0 := time.mono_ns()
+    tr := layer_cpu(l, c, x, mut kv, cs, sn, eps)
+    cpu_ns := time.mono_ns() - t0
+    for name in ["h", "att", "x2", "h2", "g", "u", "a", "dn", "out"]
+        plan.expect(buf_named(plan, name), tr.get(name))
+    plan.expect(buf_named(plan, "qv"), tr.get("q"))
+    plan.expect(buf_named(plan, "kv"), tr.get("k"))
+    plan.expect(buf_named(plan, "vv"), tr.get("v"))
+    plan.expect(buf_named(plan, "ov"), tr.get("o"))
+    if c.f16
+        plan.expects.push(Expect(buf: buf_named(plan, "kcache"), want: bytes.from_list(kv.kh)))
+        plan.expects.push(Expect(buf: buf_named(plan, "vcache"), want: bytes.from_list(kv.vp)))
+    else
+        plan.expect(buf_named(plan, "kcache"), kv.kf)
+        plan.expect(buf_named(plan, "vcache"), kv.vf)
+    Case(c: c, plan: plan, cpu_ns: cpu_ns)
+
+fn buf_named(p Plan, name str) int
+    for i in 0..p.bufs.len()
+        if p.bufs[i].name == name
+            return i
+    unreachable("no buffer named {name}")
+
+fn small_cases() List[Cfg]
+    [
+        Cfg(name: "f16 hd16", dim: 96, nh: 6, nkv: 2, hd: 16, ffn: 160, group: 32, pos: 37, f16: true),
+        Cfg(name: "f16 hd20", dim: 80, nh: 4, nkv: 2, hd: 20, ffn: 112, group: 16, pos: 16, f16: true),
+        Cfg(name: "f16 first", dim: 64, nh: 2, nkv: 1, hd: 32, ffn: 128, group: 64, pos: 0, f16: true),
+        Cfg(name: "f64 hd16", dim: 96, nh: 6, nkv: 2, hd: 16, ffn: 160, group: 32, pos: 37, f16: false),
+        Cfg(name: "f64 hd20", dim: 80, nh: 4, nkv: 2, hd: 20, ffn: 112, group: 16, pos: 70, f16: false),
+    ]
+
+## The plan as a file for replay.cpp: 32-bit little-endian counts and lengths, in the order of the structs.
+fn plan_file(p Plan) bytes
+    mut o := List[u8]()
+    o.push_bytes(b"AILPLAN1")
+    o.push_u32_le(p.bufs.len())
+    for b in p.bufs
+        o.push_u32_le(b.name.byte_len())
+        o.push_bytes(b.name.to_bytes())
+        o.push_u32_le(b.size)
+        o.push_u32_le(b.init.len())
+        o.push_bytes(b.init)
+    o.push_u32_le(p.steps.len())
+    for s in p.steps
+        o.push_u32_le(s.kernel.byte_len())
+        o.push_bytes(s.kernel.to_bytes())
+        o.push_u32_le(s.bufs.len())
+        for b in s.bufs
+            o.push_u32_le(b)
+        o.push_u32_le(s.consts.len())
+        for k in s.consts
+            o.push_i32_le(k)
+        o.push_u32_le(s.n)
+        o.push_u32_le(s.tg)
+    o.push_u32_le(p.expects.len())
+    for e in p.expects
+        o.push_u32_le(e.buf)
+        o.push_u32_le(e.want.len())
+        o.push_bytes(e.want)
+    bytes.from_list(o)
+
+## The kernels' source: sf64.h, ops.h and layer.h as one MSL text.
+fn msl_source() !str
+    mut parts := ["#include <metal_stdlib>\nusing namespace metal;\n"]
+    for f in ["sf64.h", "ops.h", "layer.h"]
+        parts.push(fs.read_text("tools/gpu/msl/{f}")? "run from the repository root")
+    parts.join("\n")
+
+## The plan's buffers and jobs on a device.
+struct Loaded
+    bufs List[gpu.Buffer]
+    jobs List[gpu.Job]
+
+fn load(dev gpu.Device, lib gpu.Library, p Plan) Loaded ! gpu.GpuError
+    mut bufs := List[gpu.Buffer]()
+    for b in p.bufs
+        if b.init.len() > 0
+            bufs.push(dev.upload(b.init)?)
+        else
+            bufs.push(dev.buffer(b.size)?)
+    mut pipes := Map[str, gpu.Pipeline]()
+    mut jobs := List[gpu.Job]()
+    for s in p.steps
+        if not pipes.contains(s.kernel)
+            pipes[s.kernel] = if s.kernel == "u4i8" then dev.u4i8_pipeline()? else lib.pipeline(dev, s.kernel)?
+        jobs.push(gpu.Job(
+            p: pipes[s.kernel],
+            bufs: [bufs[i] for i in s.bufs],
+            consts: s.consts,
+            n: s.n,
+            tg: s.tg,
+        ))
+    Loaded(bufs: bufs, jobs: jobs)
+
+## The first `n` bytes of a device buffer.
+fn buf_bytes(b gpu.Buffer, n int) bytes
+    mut l := List[u8]()
+    for v in b.read_i32((n + 3) / 4)
+        l.push_i32_le(v)
+    bytes.from_list(l)[..n]
+
+## Compares every expectation; the names of the buffers that differ, each with its first differing 8 bytes.
+fn differences(p Plan, ld Loaded) List[str]
+    mut bad := List[str]()
+    for e in p.expects
+        got := buf_bytes(ld.bufs[e.buf], e.want.len())
+        if got != e.want
+            mut at := 0
+            while got[at] == e.want[at]
+                at += 1
+            at = at / 8 * 8
+            end := (at + 8).min(got.len())
+            bad.push("{p.bufs[e.buf].name}[{at / 8}]: got {got[at..end].hex()} want {e.want[at..end].hex()}")
+    bad
+
+fn check() !
+    dev := gpu.open() else
+        print("layer: no metal")
+        return
+    lib := dev.library(msl_source()?)?
+    mut failed := 0
+    for c in small_cases()
+        cs := make_case(c)
+        ld := load(dev, lib, cs.plan)?
+        dev.run_all(ld.jobs)?
+        bad := differences(cs.plan, ld)
+        if bad.is_empty()
+            print("layer {c.name}: {cs.plan.steps.len()} dispatches, {cs.plan.expects.len()} vectors equal")
+        else
+            failed += 1
+            print("layer {c.name}: DIFFERS")
+            for line in bad
+                print("  {line}")
+    if failed > 0
+        io.exit(1)
+    print("layer ok")
+
+fn dump(dir str) !
+    mut i := 0
+    for c in small_cases()
+        cs := make_case(c)
+        fs.write_bytes("{dir}/case{i}.plan", plan_file(cs.plan))?
+        i += 1
+    print("{i} plans in {dir}")
+
+fn ms(ns int) str
+    "{ns.to_float() / 1000000.0:.3}"
+
+fn bench(pos int) !
+    dev := gpu.open() else
+        print("layer: no metal")
+        return
+    lib := dev.library(msl_source()?)?
+    for f16 in [true, false]
+        c := Cfg(
+            name: if f16 then "f16 cache" else "f64 cache",
+            dim: 1536,
+            nh: 12,
+            nkv: 2,
+            hd: 128,
+            ffn: 8960,
+            group: 64,
+            pos: pos,
+            f16: f16,
+        )
+        cs := make_case(c)
+        ld := load(dev, lib, cs.plan)?
+        dev.run_all(ld.jobs)?
+        bad := differences(cs.plan, ld)
+        mut whole := 1000000000000
+        for _r in 0..5
+            t0 := time.mono_ns()
+            dev.run_all(ld.jobs)?
+            whole = whole.min(time.mono_ns() - t0)
+        print("{c.name}, position {pos}: layer {ms(whole)} ms on the device in one command buffer, {ms(cs.cpu_ns)} ms on the CPU (plain reference, one core); bits {if bad.is_empty() then "equal" else "DIFFER"}")
+        for line in bad
+            print("  {line}")
+        mut labels := List[str]()
+        mut cost := Map[str, int]()
+        mut count := Map[str, int]()
+        for i in 0..ld.jobs.len()
+            label := cs.plan.steps[i].label
+            mut best := 1000000000000
+            for _r in 0..5
+                t0 := time.mono_ns()
+                dev.run_all([ld.jobs[i]])?
+                best = best.min(time.mono_ns() - t0)
+            if not cost.contains(label)
+                labels.push(label)
+            cost[label] += best
+            count[label] += 1
+        for label in labels
+            print("  {label:<10} {count[label]:>2} dispatches {ms(cost[label]):>10} ms (each waited for alone)")
+
+fn main() !
+    args := env.args()
+    mode := args.first() else "check"
+    if mode == "check"
+        check()?
+    elif mode == "dump" and args.len() == 2
+        dump(args[1])?
+    elif mode == "bench"
+        bench((args.get(1) else "255").to_int() else 255)?
+    else
+        io.eprint("usage: layer check | dump DIR | bench [POS]")
+        io.exit(2)
