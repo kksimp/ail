@@ -1,0 +1,389 @@
+## `ys.rows_u4i8(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)`, `ys.rows_q4_0`, `rows_q8_0` and `rows_q4_k(w, xt, sx, cx, nb, r0, r1)`
+## on a `List[float]` (type.bytes.32, type.bytes.33, ADR 1346): the block kernels of type.bytes.24 and type.bytes.30
+## followed by the fold of their sums with the scales, one finished `float` a row and token pushed to `ys`. The sums go
+## through a scratch list a few rows at a time (so they stay in the first-level cache) and never reach the caller. Each
+## row and token adds its groups in order as `acc = acc + term`, every multiply and add rounded on its own (no fused
+## multiply-add), so the bits are the same on every target. The kernels are the ones of `block_u4i8`, `block_q4_0`,
+## `block_q8_0` and `block_q4_k`, called through `rt.bblock_u4i8` and `rt.bmq_run`.
+
+## Words of sums one kernel call makes at most (48 KiB).
+ROWS_CHUNK := 6144
+
+## Why a call did not run: 0 is no reason, else the code of `rows_trap`. `wn`, `scn` and `bin` are the bytes of the
+## weights, the scales and the biases from their first row.
+fn rows_u4i8_check(
+    wn int,
+    scn int,
+    bin int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    xs List[float],
+    rb int,
+    g int,
+    r0 int,
+    r1 int,
+) int
+    if g < 4 or g > 65536 or (g & 3) != 0 or rb < g or rb % g != 0 or rb > 1099511627776
+        return 1
+    gpr := rb / g
+    if r0 < 0
+        or r1 < r0
+        or r1 > 2147483647
+        or r1 * rb > wn
+        or r1 * gpr * 2 > scn
+        or r1 * gpr * 2 > bin
+        return 2
+    n := load64(str_addr(xt))
+    if n != 2 * rb and n != 8 * rb and n != 16 * rb and n != 32 * rb
+        return 3
+    tw := n / (2 * rb)
+    rows_shape(
+        tw,
+        gpr,
+        load64(list_addr(sx)),
+        load64(list_addr(cx)),
+        load64(list_addr(xs)),
+        r1 - r0,
+        1,
+    )
+
+## The part of the checks of every call that is about the lists of factors: `sn`, `cn` and `xn` are the lengths of `sx`,
+## `cx` and `xs`, `gpr` the groups of a row, `tw` the lanes of `xt`, `rows` the rows, `need_xs` 1 when `xs` is read.
+fn rows_shape(tw int, gpr int, sn int, cn int, xn int, rows int, need_xs int) int
+    if sn == 0 or sn % gpr != 0
+        return 4
+    if cn != 0 and cn != sn
+        return 4
+    if need_xs == 1 and xn != sn
+        return 4
+    k := sn / gpr
+    planes := if cn == 0 then 3 else 1
+    if k > 16 or planes * k > tw
+        return 5
+    if rows * k > 134217728
+        return 6
+    0
+
+## `kind` 0, 1, 2: Q4_0, Q8_0, Q4_K as in bdot_q.ail.
+fn rows_q_check(
+    kind int,
+    wn int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+) int
+    if nb < 1 or nb > 1048576
+        return 1
+    if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * nb * bq_stride(kind) > wn
+        return 2
+    n := load64(str_addr(xt))
+    xk := nb * bq_xstride(kind)
+    if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk
+        return 3
+    cn := load64(list_addr(cx))
+    if kind == 2 and cn != 0
+        return 7
+    if kind == 2
+        # Q4_K has one lane a token: no planes.
+        sn := load64(list_addr(sx))
+        if sn == 0 or sn % nb != 0
+            return 4
+        if sn / nb > n / xk or sn / nb > 16
+            return 5
+        if (r1 - r0) * (sn / nb) > 134217728
+            return 6
+        return 0
+    rows_shape(n / xk, nb, load64(list_addr(sx)), cn, 0, r1 - r0, 0)
+
+fn rows_trap(code int, name str, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`")
+    out_str(name)
+    if code == 1
+        out_str("` needs `g`, the bytes of a group, a multiple of 4 up to 65536 that divides `rb`, or `nb` from 1 to 1048576\n")
+    elif code == 2
+        out_str("` needs rows `r0 <= r1` inside the weights, and inside the scales and biases when it takes them\n")
+    elif code == 3
+        out_str("` needs `xt` from `block_i8` over the columns of a row\n")
+    elif code == 4
+        out_str("` needs `sx` (and `cx`, `xs` where it reads them) to hold a number for each token of each group, in groups of tokens\n")
+    elif code == 5
+        out_str("` needs at most 16 tokens, and with `cx` empty three lanes of `xt` a token, one lane with `cx` set\n")
+    elif code == 6
+        out_str("` would push more than 134217728 numbers; take fewer rows\n")
+    else
+        out_str("` takes an empty `cx`: Q4_K has no digit planes\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## `ys` with room for `more` elements more; its length is not changed.
+fn rows_room(ys List[float], more int)
+    q := list_addr(ys)
+    n := load64(q)
+    need := n + more
+    cap := load64(q + 8)
+    if need <= cap
+        return
+    mut c := need
+    if c < 2 * cap
+        c = 2 * cap
+    data := alloc_raw(8 * c, list_grown_kind(q, 8))
+    copy_list(data, load64(q + 16), 8 * n)
+    store64(q + 8, c)
+    store64(q + 16, data)
+
+## The half-precision number whose 2 bytes are at `p`, widened exactly (as `bytes_conv_f16_bits`); a normal number
+## needs only its exponent rebiased, the rest goes to that function.
+fn rows_f16(p int) float
+    h := load8(p).bit_or(load8(p + 1).shl(8))
+    e := h.bit_and(31744)
+    if e == 0 or e == 31744
+        return bytes_conv_f16_bits(h)
+    bits_float(h.bit_and(32768).shl(48).bit_or(h.bit_and(32767).shl(42) + 4539628424389459968))
+
+## The integer of token `j` of the sums at `o` (words), with `planes` 3 the wrapping `s0 + 256 * s1 + 65536 * s2` of
+## lanes `3 * j` to `3 * j + 2`, as a `float`.
+fn rows_v3(o int, j int) float
+    a := o + 24 * j
+    load64(a).wrapping_add(load64(a + 8).shl(8)).wrapping_add(load64(a + 16).shl(16)).to_float()
+
+## Rows `r0..r1` of the packed 4-bit matrix `w` (from byte `wo`, rows of `rb` bytes in groups of `g` bytes), scales
+## `sc` from byte `so` and biases `bi` from byte `bo` (2 bytes a group of a row from the first row of the matrix), against
+## `xt`; `sx`, `cx`, `xs` hold `k = sx.len() / groups` numbers a group (token `j` of group `h` at `h * k + j`).
+## `planes` 3 (empty `cx`): `acc = acc + (s * sx * v + b * xs)` with `v` the three digit planes of the token's sums;
+## `planes` 1: `acc = acc + (s * (sx * v + cx) + b * xs)`. Pushes `(r1 - r0) * k` floats, the token the faster index.
+fn rows_u4i8(
+    ys List[float],
+    w str,
+    wo int,
+    sc str,
+    so int,
+    bi str,
+    bo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    xs List[float],
+    rbg int,
+    span int,
+)
+    rb := rbg.shr(17)
+    g := rbg.bit_and(131071)
+    r0 := span.shr(32)
+    r1 := span.bit_and(4294967295)
+    rows := r1 - r0
+    gpr := rb / g
+    tw := load64(str_addr(xt)) / (2 * rb)
+    k := load64(list_addr(sx)) / gpr
+    one := load64(list_addr(cx)) != 0
+    rows_room(ys, rows * k)
+    if rows == 0
+        return
+    sxd := load64(list_addr(sx) + 16)
+    cxd := load64(list_addr(cx) + 16)
+    xsd := load64(list_addr(xs) + 16)
+    scp := str_addr(sc) + 16 + so
+    bip := str_addr(bi) + 16 + bo
+    mut step := (ROWS_CHUNK / (tw * gpr)).max(1)
+    # Pairs of rows go to the fold kernel when there is one token: an even number of rows a pass.
+    if k == 1 and step > 1
+        step -= step % 2
+    out := list_news(1)
+    blk := alloc_raw(96, KIND_ATOMIC)
+    store64(blk + 8, gpr)
+    store64(blk + 56, sxd)
+    store64(blk + 64, if one then cxd else 0)
+    store64(blk + 72, xsd)
+    store64(blk + 88, 8 * gpr)
+    # The scales and biases of a chunk's rows widened once, in bulk (an assembled kernel), then read as doubles.
+    hf := list_news(2 * step.min(rows) * gpr)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        bblock_u4i8(out, w, wo, xt, rbg, a.shl(32).bit_or(b))
+        n := (b - a) * gpr
+        scf := load64(list_addr(hf) + 16)
+        zf := scf + 8 * n
+        rows_halves(scp + 2 * a * gpr, scf, n)
+        rows_halves(bip + 2 * a * gpr, zf, n)
+        yq := list_addr(ys)
+        mut yo := load64(yq + 16) + 8 * load64(yq)
+        mut o := load64(list_addr(out) + 16)
+        mut sp := scf
+        mut zp := zf
+        mut done := 0
+        if k == 1 and b - a >= 2
+            pairs := (b - a) / 2
+            store64(blk, o)
+            store64(blk + 16, pairs)
+            store64(blk + 24, 8 * tw)
+            store64(blk + 32, 8 * gpr * tw)
+            store64(blk + 40, scf)
+            store64(blk + 48, 8 * n)
+            store64(blk + 80, yo)
+            vec_fold_mlx(blk)
+            done = 2 * pairs
+            yo += 8 * done
+            o += 8 * gpr * tw * done
+            sp += 8 * gpr * done
+            zp += 8 * gpr * done
+        for _r in done..(b - a)
+            if k == 1
+                mut acc := 0.0
+                mut oo := o
+                mut hx := sxd
+                mut hz := xsd
+                mut hc := cxd
+                if one
+                    for _h in 0..gpr
+                        acc = acc
+                            + (loadf(sp) * (loadf(hx) * load64(oo).to_float() + loadf(hc)) + loadf(zp) * loadf(hz))
+                        sp += 8
+                        zp += 8
+                        hx += 8
+                        hz += 8
+                        hc += 8
+                        oo += 8 * tw
+                else
+                    for _h in 0..gpr
+                        acc = acc + (loadf(sp) * loadf(hx) * rows_v3(oo, 0) + loadf(zp) * loadf(hz))
+                        sp += 8
+                        zp += 8
+                        hx += 8
+                        hz += 8
+                        oo += 8 * tw
+                storef(yo, acc)
+            else
+                for j in 0..k
+                    mut acc := 0.0
+                    mut oo := o
+                    for h in 0..gpr
+                        s := loadf(sp + 8 * h)
+                        z := loadf(zp + 8 * h)
+                        xz := loadf(xsd + 8 * (h * k + j))
+                        sxv := loadf(sxd + 8 * (h * k + j))
+                        if one
+                            v := load64(oo + 8 * j).to_float()
+                            acc = acc + (s * (sxv * v + loadf(cxd + 8 * (h * k + j))) + z * xz)
+                        else
+                            acc = acc + (s * sxv * rows_v3(oo, j) + z * xz)
+                        oo += 8 * tw
+                    storef(yo + 8 * j, acc)
+                sp += 8 * gpr
+                zp += 8 * gpr
+            yo += 8 * k
+            o += 8 * gpr * tw
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b
+
+## The `n` half-precision numbers at `src` widened to doubles at `dst` (`vec_f16w` for the runs of 8, the rest one at a time).
+fn rows_halves(src int, dst int, n int)
+    body := n / 8 * 8
+    if body > 0
+        vec_f16w(src, dst, body)
+    for i in body..n
+        storef(dst + 8 * i, rows_f16(src + 2 * i))
+
+## Rows `r0..r1` of `nb` blocks of `kind` (0 Q4_0, 1 Q8_0, 2 Q4_K) from byte `wo` of `w`, against `xt`; `sx`, `cx` hold
+## `k = sx.len() / nb` numbers a block. Q4_0 and Q8_0 with an empty `cx` (three lanes a token):
+## `acc = acc + d * sx * v`, with `cx` set: `acc = acc + d * (sx * v + cx)`, `d` the half-precision scale at the start of
+## the block. Q4_K (one lane a token): `acc = acc + sx * (d * sumi - dmin * summs)` with `d` and `dmin` the 2 half-precision
+## numbers at the start of the super-block. Pushes `(r1 - r0) * k` floats.
+fn rows_q(
+    kind int,
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    span int,
+)
+    r0 := span.shr(32)
+    r1 := span.bit_and(4294967295)
+    rows := r1 - r0
+    stride := bq_stride(kind)
+    tw := load64(str_addr(xt)) / (nb * bq_xstride(kind))
+    k := load64(list_addr(sx)) / nb
+    one := load64(list_addr(cx)) != 0
+    per := bq_per(kind)
+    rows_room(ys, rows * k)
+    if rows == 0
+        return
+    sxd := load64(list_addr(sx) + 16)
+    cxd := load64(list_addr(cx) + 16)
+    wp := str_addr(w) + 16 + wo
+    step := (ROWS_CHUNK / (tw * nb * per)).max(1)
+    out := list_news(1)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        bmq_run(kind, out, w, wo, xt, nb, a.shl(32).bit_or(b))
+        yq := list_addr(ys)
+        mut yo := load64(yq + 16) + 8 * load64(yq)
+        mut o := load64(list_addr(out) + 16)
+        for r in a..b
+            bp := wp + r * nb * stride
+            for j in 0..k
+                mut acc := 0.0
+                mut oo := o
+                for h in 0..nb
+                    d := rows_f16(bp + h * stride)
+                    sxv := loadf(sxd + 8 * (h * k + j))
+                    if kind == 2
+                        dmin := rows_f16(bp + h * stride + 2)
+                        sumi := load64(oo + 8 * j).to_float()
+                        summs := load64(oo + 8 * (tw + j)).to_float()
+                        acc = acc + sxv * (d * sumi - dmin * summs)
+                    elif one
+                        v := load64(oo + 8 * j).to_float()
+                        acc = acc + d * (sxv * v + loadf(cxd + 8 * (h * k + j)))
+                    else
+                        acc = acc + d * sxv * rows_v3(oo, j)
+                    oo += 8 * tw * per
+                storef(yo + 8 * j, acc)
+            yo += 8 * k
+            o += 8 * nb * per * tw
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b
+
+## The fold of the sums of `block_u4i8` for one token and pairs of rows (the words of `blk` are described in
+## compiler/x64/kernels_fold.ail): for each of `blk[16]` pairs, the two rows' finished numbers stored at `blk[80]` (which
+## moves on). This body is the definition the assembled kernels (x86-64 and ARM64) are checked against.
+fn vec_fold_mlx(blk int)
+    mut sums := load64(blk)
+    gpr := load64(blk + 8)
+    gb := load64(blk + 24)
+    rb := load64(blk + 32)
+    mut sc := load64(blk + 40)
+    bo := load64(blk + 48)
+    sxd := load64(blk + 56)
+    cxd := load64(blk + 64)
+    xsd := load64(blk + 72)
+    mut out := load64(blk + 80)
+    for _p in 0..load64(blk + 16)
+        for i in 0..2
+            mut acc := 0.0
+            for h in 0..gpr
+                at := sums + rb * i + gb * h
+                s := loadf(sc + 8 * gpr * i + 8 * h)
+                z := loadf(sc + bo + 8 * gpr * i + 8 * h)
+                sx := loadf(sxd + 8 * h)
+                xs := loadf(xsd + 8 * h)
+                if cxd != 0
+                    acc = acc + (s * (sx * load64(at).to_float() + loadf(cxd + 8 * h)) + z * xs)
+                else
+                    acc = acc + (s * sx * rows_v3(at, 0) + z * xs)
+            storef(out, acc)
+            out += 8
+        sums += 2 * rb
+        sc += 16 * gpr
+    store64(blk + 80, out)
