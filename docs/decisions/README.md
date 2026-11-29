@@ -1124,3 +1124,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1343](1343-fold-planes.md) | `fs.fold_planes(src, tw, k, planes)`: the digit planes of a `block_u4i8` result folded to floats in one pass (`type.bytes.29`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1344](1344-block-q-multi-token.md) | `out.block_q4_0`, `block_q8_0` and `block_q4_k`: the block sums of GGUF rows for a block of tokens (`type.bytes.30`, `type.bytes.31`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1345](1345-reader-read-into.md) | `Reader.read_into(buf, n)` and `fs.fd_read_into`: reading into a caller-owned `List[u8]` so a read loop reuses one buffer *(delegated)* | Accepted | 2026-11-29 |
+| [1347](1347-dot-product-one-token-kernels.md) | `sdot` and AVX-VNNI forms of the one-token and few-token block-sum kernels *(delegated)* | Accepted | 2026-11-29 |
