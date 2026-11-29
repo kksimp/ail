@@ -90,30 +90,39 @@ LANE_ISA := 70
 
 ## Probe the CPU once on Linux and cache the answer in `LANE_ISA`: ID_AA64ISAR1_EL1 bits 55:52 (I8MM) and
 ## ID_AA64ISAR0_EL1 bits 47:44 (DP), which the kernel (and qemu user mode) emulates for EL0. Only x16 and x17 change.
-fn Gen.lane_isa_probe(mut self)
-    known := self.a.label()
-    sdot := self.a.label()
-    no_dot := self.a.label()
-    store := self.a.label()
-    self.a.adr_sym(S0, "globals")
-    self.a.ldr(S1, S0, 8 * LANE_ISA)
-    self.a.cbnz(S1, known)
-    self.a.lmrs_isar(S1, 1)
-    self.a.lubfx(S1, S1, 52, 4)
-    self.a.cbz(S1, sdot)
-    self.a.mov_ri(S1, 1)
-    self.a.b(store)
-    self.a.bind(sdot)
-    self.a.lmrs_isar(S1, 0)
-    self.a.lubfx(S1, S1, 44, 4)
-    self.a.cbz(S1, no_dot)
-    self.a.mov_ri(S1, 2)
-    self.a.b(store)
-    self.a.bind(no_dot)
-    self.a.mov_ri(S1, 3)
-    self.a.bind(store)
-    self.a.str(S1, S0, 8 * LANE_ISA)
-    self.a.bind(known)
+pub fn lane_isa_probe(mut a Asm)
+    known := a.label()
+    sdot := a.label()
+    no_dot := a.label()
+    store := a.label()
+    a.adr_sym(S0, "globals")
+    a.ldr(S1, S0, 8 * LANE_ISA)
+    a.cbnz(S1, known)
+    a.lmrs_isar(S1, 1)
+    a.lubfx(S1, S1, 52, 4)
+    a.cbz(S1, sdot)
+    a.mov_ri(S1, 1)
+    a.b(store)
+    a.bind(sdot)
+    a.lmrs_isar(S1, 0)
+    a.lubfx(S1, S1, 44, 4)
+    a.cbz(S1, no_dot)
+    a.mov_ri(S1, 2)
+    a.b(store)
+    a.bind(no_dot)
+    a.mov_ri(S1, 3)
+    a.bind(store)
+    a.str(S1, S0, 8 * LANE_ISA)
+    a.bind(known)
+
+## True when the module has an `ldot4`: its entry then runs `lane_isa_probe` once, so no `ldot4` tests for it.
+pub fn uses_ldot4(m mir.Module) bool
+    for f in m.funcs
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "ldot4"
+                    return true
+    false
 
 ## `ldot4` (std.lane.10): `usdot` where there is FEAT_I8MM, `sdot` with a bias where there is FEAT_DotProd, else
 ## the widening form. Each is the AIL body's result bit for bit.
@@ -124,7 +133,6 @@ fn Gen.lane_dot4(mut self, i mir.Inst)
     if self.os == MACOS
         self.lane_dot4_sdot(i)
         return
-    self.lane_isa_probe()
     sdot := self.a.label()
     wide := self.a.label()
     done := self.a.label()
