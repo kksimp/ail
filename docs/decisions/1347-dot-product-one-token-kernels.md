@@ -84,4 +84,12 @@ AVX512VL and AVX512_VNNI with OSXSAVE and XCR0 bits 1, 2, 5, 6, 7 set (`xgetbv`)
 12 kernels that use `vpdpbusd` (the four `block_u4i8`, `sums_q8_0`, the seven multi-token kernels), assembled from the same
 generators with `Asm.evex` set. std.lane's `ldot4` does the same with `LANE_ISA` 3. Not tested on hardware without AVX-VNNI:
 the cloud CPU has both, so the `_dz` paths were run by forcing the CPU level to 3 under gdb; the goldens of `bytes_block_q`,
-`bytes_kquants`, `bytes_block4`, `bytes_qdot` and `lane_wide` match. Windows keeps the AVX2 kernels (`dp_ok` is Linux x86-64 only).
+`bytes_kquants`, `bytes_block4`, `bytes_qdot` and `lane_wide` match. 
+
+### Windows and the callee-saved float registers
+
+Windows x86-64 uses the same kernels: between AIL functions the callee-saved floats are xmm8 to xmm13 on every x86-64
+target (native-abi.md §1, ADR 0385), and the Win64 adapters of `extern` calls and callbacks save xmm6 to xmm15 themselves, so
+a kernel needs nothing Windows-specific. The kernels that work in xmm8 to xmm13 get the save and restore entry of
+compiler/x64/kernels_save.ail (kksimp/ail#1726); the seven multi-token `_dp` kernels and their `_dz` forms are listed there.
+`dp_ok` runs `rt.vnni_ok` on Linux and Windows x86-64 (`target()` 0 and 3). Not run on Windows hardware.
