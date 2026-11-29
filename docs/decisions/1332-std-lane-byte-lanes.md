@@ -77,6 +77,21 @@ Q8_0, Q4_K, with `dot_u4i8` as the fixed reference) must give the same ints as a
 - **Requiring range proofs for `madd_u8i8`.** Would make form 1 wait for #1639; the saturating definition is exact
   and total.
 
+## Dot instructions for `ldot4` (lane E)
+
+`ldot4` has up to three forms, chosen when the program runs. Each is bit for bit the AIL body (wrapped 32-bit sums).
+- **x86-64:** `vpdpbusd` (AVX-VNNI, VEX) where CPUID leaf 7 sub-leaf 1 eax bit 4 is set, else the widening form. The
+  site tests the global slot 70 (`LANE_ISA`: 0 unprobed, 1 VNNI, 2 none) and, on 0, runs CPUID once with the
+  registers it uses saved, so no vector or integer register changes and no startup code runs for programs without lanes.
+- **ARM64 Linux:** the same slot (0 unprobed, 1 `usdot`, 2 `sdot`, 3 none), filled from `ID_AA64ISAR1_EL1` bits 55:52
+  (FEAT_I8MM) and `ID_AA64ISAR0_EL1` bits 47:44 (FEAT_DotProd), which the kernel emulates for EL0.
+- **ARM64 macOS:** `sdot` always (every Apple Silicon core has DotProd; M1 has no I8MM, and macOS cannot read the ID registers).
+- **ARM64 Windows:** the widening form.
+- `sdot` is signed by signed, so the unsigned operand is flipped (`a ^ 0x80`) and `128 * sum(b)` is taken back as
+  `sdot(0x80 bytes, b)`: `acc - sdot(m, b) + sdot(a ^ m, b)`, exact modulo 2^32.
+Tested: `tests/native/run/lane_wide.ail` (140 cases) on the cloud Xeon (has AVX-VNNI), under qemu x86-64 and under qemu
+aarch64 with `max` (usdot) and `neoverse-n1` (sdot). Not run: Mac, Windows, and a Linux ARM64 CPU with neither extension.
+
 ## PR plan
 
 1. `docs/spec/std-lane.md` and `std/lane` with the scalar AIL definitions of the 32-byte family (`U8x32`, `I8x32`,

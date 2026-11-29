@@ -1111,4 +1111,8 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1330](1330-vector-exp-and-vector-registers.md) | `exp` in vector lanes with the scalar bits, vectors in the callee-saved registers on x86-64, `ail perf --explain` on modules *(delegated)* | Accepted | 2026-11-28 |
 | [1331](1331-f16-stores-and-map-hints.md) | Half-precision stores (`push_f16_le`), `xs.dot_f16_le(b)` and `fs.will_need` for a model runner's KV cache *(delegated)* | Accepted | 2026-11-28 |
 | [1332](1332-std-lane-byte-lanes.md) | `std.lane`: fixed-width byte-lane values (ordinary std types, no syntax) so one AIL kernel covers every quantized format; plan in seven PRs *(delegated)* | Proposed | 2026-11-28 |
+| [1333](1333-bytes-block-nibble-product.md) | `acts.block_i8(k)` and `out.block_u4i8(...)`: packed 4-bit weights against a block of up to 16 tokens, tokens in the lanes (`type.bytes.24`), experimental *(delegated)* | Accepted | 2026-11-28 |
+| [1334](1334-scalar-lists-never-scanned.md) | Lists of `int` and `float` are never scanned and weigh an eighth in the GC goal *(delegated)* | Accepted | 2026-11-28 |
 | [1335](1335-sha256-hardware-kernels.md) | `hash.sha256` on SHA-NI and the ARM64 SHA2 extension, faster scalar path *(delegated)* | Accepted | 2026-11-28 |
+| [1336](1336-bytes-gguf-block-sums.md) | `w.dot_q4_0(x)`, `dot_q8_0` and `dot_q4_k` on `bytes`: exact per-block integer sums of a row of GGUF blocks, one call a row (`type.bytes.25`), experimental *(delegated)* | Accepted | 2026-11-28 |
+| [1337](1337-bulk-bytes-number-runs.md) | Bulk reads and pushes of number runs on `bytes` (`f64s_le`, `push_f64s_le` and kin) *(delegated)* | Accepted | 2026-11-28 |

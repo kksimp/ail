@@ -332,6 +332,13 @@ fn ail_run(args List[str]) proc.Output ! proc.ProcError
         args,
     ))
 
+## `ail_run` with an alarm of `secs` seconds, for a step known to take longer than 120 s on a loaded host.
+fn ail_run_for(secs int, args List[str]) proc.Output ! proc.ProcError
+    proc.run("sh", cat(
+        ["-c", "exec perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\"", "sh"],
+        args,
+    ))
+
 ## A case goes through `./ail`, each under an alarm (`alarm_for`) so one hang is one red case, not a stuck gate (item 309).
 fn case_run(args List[str]) proc.Output ! proc.ProcError
     secs := alarm_for(path.stem(args.last() else ""))
@@ -2912,7 +2919,8 @@ fn Gate.asm(mut self)
         self.red("asm", "{r.out}{r.err}")
 
 fn Gate.native_misc(mut self)
-    r := ail_run(["test", "compiler/rt/rt.ail"]) else return
+    # The runtime's own tests build and run many programs: a loaded 4-core container passes 120 s.
+    r := ail_run_for(600, ["test", "compiler/rt/rt.ail"]) else return
     if r.status != 0 or not r.out.contains(" 0 failed")
         self.red("native runtime tests", "{r.out}{r.err}")
     mixed := "tests/native_test/mixed.ail"

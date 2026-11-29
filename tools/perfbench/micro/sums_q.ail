@@ -1,0 +1,44 @@
+# `out.sums_q4_0(w, x)` and `out.sums_q8_0(w, x)` (ADR 1336, type.bytes.25) into one reused list, against the list-returning
+# `w.dot_q4_0(x)` and `w.dot_q8_0(x)`, over a row of 1536 weights (48 blocks, in cache), best of 20, billions of weights a
+# second. `ail build tools/perfbench/micro/sums_q.ail -o sums_q && ./sums_q`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main()
+    w4 := fill(48 * 18, 3)
+    w8 := fill(48 * 34, 4)
+    x := fill(48 * 32, 5)
+    reps := 4000
+    mut best := [1000000000000, 1000000000000, 1000000000000, 1000000000000]
+    mut keep := 0
+    mut out := List[int]()
+    for _r in 0..20
+        t0 := time.mono_ns()
+        for _i in 0..reps
+            r := w4.dot_q4_0(x)
+            keep += r[0] + r[47]
+        t1 := time.mono_ns()
+        for _i in 0..reps
+            out.sums_q4_0(w4, x)
+            keep += out[0] + out[47]
+        t2 := time.mono_ns()
+        for _i in 0..reps
+            r := w8.dot_q8_0(x)
+            keep += r[0] + r[47]
+        t3 := time.mono_ns()
+        for _i in 0..reps
+            out.sums_q8_0(w8, x)
+            keep += out[0] + out[47]
+        t4 := time.mono_ns()
+        for k, d in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].enumerate()
+            if d < best[k]
+                best[k] = d
+    weights := (reps * 1536).to_float()
+    print("q4_0 list {weights / best[0].to_float()} into {weights / best[1].to_float()}; q8_0 list {weights / best[2].to_float()} into {weights / best[3].to_float()} Gweights/s ({keep % 7})")

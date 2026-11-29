@@ -1,0 +1,54 @@
+## Shared pieces of the quantized proof kernels (ADR 1332, PR 7): a seeded generator, the activation block sums every
+## kernel needs, and the 0x0f and 0x80 byte constants. Kernels use `std.lane` only (no compiler support beyond the
+## scalar definitions is needed); each is checked against a plain loop in `tests.ail`.
+
+pub fn rng(s int) int
+    (s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) & 0x7fffffffffffffff
+
+## `n` pseudo-random bytes from seed `seed`.
+pub fn rand_bytes(seed int, n int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _ in 0..n
+        x = rng(x)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Byte `k` of `b` as a signed number.
+pub fn i8_at(b bytes, k int) int
+    v := b[k].to_int()
+    if v >= 128 then v - 256 else v
+
+## Sum of each `blk`-byte block of `x`, read as `i8`: one `int` per block, computed with std.lane (`dot4_u8i8` against
+## ones, then `sum`). `x.len()` is a multiple of `blk` and `blk` a multiple of 32.
+pub fn block_sums(x bytes, blk int) List[int]
+    ones := lane.U8x32.splat(1)
+    zero := lane.I32x8.splat(0)
+    mut out := List[int]()
+    for b in 0..x.len() / blk
+        mut acc := zero
+        for k in 0..blk / 32
+            acc = ones.dot4_u8i8(lane.I8x32.load(x, b * blk + 32 * k), acc)
+        out.push(acc.sum())
+    out
+
+## The same sums as a plain loop, the reference for `block_sums`.
+pub fn block_sums_ref(x bytes, blk int) List[int]
+    mut out := List[int]()
+    for b in 0..x.len() / blk
+        mut s := 0
+        for k in 0..blk
+            s += i8_at(x, b * blk + k)
+        out.push(s)
+    out
+
+## 0x0f in the bytes of one half (`half` 0 or 1) and 0 in the other: the mask that keeps the low nibbles in the
+## low half of a register and the high nibbles in the high half (`lo_hi`).
+pub fn nib_mask(half int) lane.U8x32
+    lane.U8x32.from_list([if i / 16 == half then 15 else 0 for i in 0..32])
+
+## Bytes 0 to 15 of `b` at `at` as low nibbles of lanes 0 to 15 and the high nibbles of the same 16 bytes as lanes
+## 16 to 31: the Q4_0 and Q4_K order (weight `j` the low nibble of byte `j`, weight `j + 16` the high nibble).
+pub fn lo_hi(b bytes, at int) lane.U8x32
+    v := lane.U8x32.bcast16(b, at)
+    v.bit_and(nib_mask(0)).bit_or(v.shr(4).bit_and(nib_mask(1)))
