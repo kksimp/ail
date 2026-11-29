@@ -44,7 +44,8 @@ build in one `ail run`.
 - **A private item named bare** is qualified when exactly one imported module declares it. The existing
   mod.vis.1 fix then marks it `pub`, as it does for a qualified use.
 - **A struct literal outside the module** of a struct with private fields keeps its error; the help now shows the
-  `pub` lines.
+  `pub` lines to write and the file they go in. Nothing is written for it (decided by the designer, 2026-11-29:
+  an error with its fix shown, never applied).
 
 ## Options considered
 
@@ -54,6 +55,10 @@ build in one `ail run`.
   the designer, and two spellings cost AI understanding (criterion 1).
 - **`from m import X` rewritten straight to `use m`:** rejected. The parser can't tell an item from a submodule
   (`from std import fs` is `use std.fs`); the loader can, so it makes that step.
+
+- **Mark the fields `pub` as a certain fix when no field of the struct is `pub`:** rejected by the designer
+  (2026-11-29). A private field may be there to keep the type from being built outside its module, and a build
+  must not widen a module's surface on its own.
 
 ## Consequences
 
