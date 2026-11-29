@@ -76,9 +76,15 @@ fn bmq_run(kind int, out List[int], w str, wo int, xt str, nb int, span int)
             bq_run_at(kind, p + r * nb * bq_stride(kind), x, nb, d + 8 * r * per)
         return
     if kind == 0
-        vec_mq40(p, x, d, nb, rows, tw)
+        if dotprod_ok() == 1
+            vec_mq40_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq40(p, x, d, nb, rows, tw)
     elif kind == 1
-        vec_mq80(p, x, d, nb, rows, tw)
+        if dotprod_ok() == 1
+            vec_mq80_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq80(p, x, d, nb, rows, tw)
     elif dotprod_ok() == 1
         vec_mq4k_dp(p, x, d, nb, rows, tw)
     else
@@ -122,6 +128,13 @@ fn bmq_x(x int, tw int, l int, c int) int
 ## `rows` rows of `nb` Q4_0 blocks at `p` against `tw` (4, 8 or 16) tokens at `x`: the sums of `vec_q40` for every token,
 ## `out[((r * nb + b) * tw + l)]` as a word at `d`.
 fn vec_mq40(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref40(p, x, d, nb, rows, tw)
+
+## `vec_mq40` with the dot product instructions (assembled on ARM64 only, and only called when `dotprod_ok` is 1).
+fn vec_mq40_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref40(p, x, d, nb, rows, tw)
+
+fn bmq_ref40(p int, x int, d int, nb int, rows int, tw int)
     for r in 0..rows
         for b in 0..nb
             w := p + (r * nb + b) * 18 + 2
@@ -135,6 +148,12 @@ fn vec_mq40(p int, x int, d int, nb int, rows int, tw int)
 
 ## The same for Q8_0 blocks of 34 bytes.
 fn vec_mq80(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref80(p, x, d, nb, rows, tw)
+
+fn vec_mq80_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref80(p, x, d, nb, rows, tw)
+
+fn bmq_ref80(p int, x int, d int, nb int, rows int, tw int)
     for r in 0..rows
         for b in 0..nb
             w := p + (r * nb + b) * 34 + 2

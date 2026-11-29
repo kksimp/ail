@@ -1,0 +1,83 @@
+## The dot-product multi-token Q4_0 and Q8_0 block-sum kernels of `out.block_q4_0` and `out.block_q8_0` (type.bytes.30,
+## ADR 1344): `rt.vec_mq40_dp` and `rt.vec_mq80_dp` of compiler/rt/native/bmq.ail, whose AIL bodies are their definitions
+## and what runs where `rt.dotprod_ok` is 0 (there the kernels of kernels_mq40.ail and kernels_mq80.ail run). They use
+## `sdot` by element (compiler/a64/asm_mq4k_dp.ail), so they are called only when the CPU has the dot product instructions.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_mqdp_kernel(name str) bool
+    name == "rt.vec_mq40_dp" or name == "rt.vec_mq80_dp"
+
+## The body for `tw` (4, 8 or 16) tokens, `nq = tw / 4` registers of four tokens, one row at a time, one block at a time.
+## The 32 weights of a block are 2 registers (v5: columns 0 to 15, v6: columns 16 to 31; for Q4_0 the low and the high
+## nibbles of the 16 bytes at +2, each less 8, which is exact in a signed byte; for Q8_0 the 32 bytes at +2), a column
+## group of four is one word, the activations of four columns of four tokens one `ldr`, and `sdot` by element does 16
+## multiply-adds into v16 + t. The sums are widened to 64 bits and stored. x6 the row's weights, x14 the block's, x7 the
+## block's activations, x8 the output, x9 the weight bytes of a row, x11 the activation bytes of a block, x12 blocks left,
+## x13 rows left; v4 = 0x0f bytes, v3 = 8 in every byte.
+fn mqdp_body(mut a Asm, tw int, q4 bool)
+    nq := tw / 4
+    stride := if q4 then 18 else 34
+    rowtop := a.label()
+    blktop := a.label()
+    a.mov_rr(13, 4)
+    a.mov_rr(6, 0)
+    a.mov_rr(8, 2)
+    a.bind(rowtop)
+    a.mov_rr(7, 1)
+    a.mov_rr(12, 3)
+    a.mov_rr(14, 6)
+    a.bind(blktop)
+    if q4
+        a.ldur_q(2, 14, 2)
+        a.vand(5, 2, 4)
+        a.vushr16b(6, 2, 4)
+        a.vsub16b(5, 5, 3)
+        a.vsub16b(6, 6, 3)
+    else
+        a.ldur_q(5, 14, 2)
+        a.ldur_q(6, 14, 18)
+    for t in 0..nq
+        a.vzero(16 + t)
+    for g in 0..8
+        for t in 0..nq
+            a.ldr_q(7, 7, g * tw * 4 + 16 * t)
+            a.vsdot_elem(16 + t, 7, 5 + g / 4, g % 4)
+    for t in 0..nq
+        a.vsxtl2d(28, 16 + t)
+        a.vsxtl2d_hi(29, 16 + t)
+        a.str_q(28, 8, 32 * t)
+        a.str_q(29, 8, 32 * t + 16)
+    a.alu_ri("add", 14, 14, stride)
+    a.alu_rr("add", 7, 7, 11)
+    a.alu_ri("add", 8, 8, 8 * tw)
+    a.alu_ri("sub", 12, 12, 1)
+    a.cbnz(12, blktop)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_ri("sub", 13, 13, 1)
+    a.cbnz(13, rowtop)
+    a.ret()
+
+## `rt.vec_mq40_dp(p, x, d, nb, rows, tw)` and `rt.vec_mq80_dp` (x0 to x5; `tw` 4, 8 or 16): the sums of `rt.vec_mq40` and
+## `rt.vec_mq80` for every token, one word each, at `d + 8 * ((r * nb + b) * tw + l)`.
+pub fn gen_mqdp_kernel(mut a Asm, name str)
+    q4 := name == "rt.vec_mq40_dp"
+    stride := if q4 then 18 else 34
+    a.vmovi_0f(4)
+    a.mov_ri(15, 578721382704613384)
+    a.vdup_x(3, 15)
+    a.mov_ri(9, stride)
+    a.mul(9, 3, 9)
+    a.mov_rr(11, 5)
+    a.shift_ri("lsl", 11, 11, 5)
+    l16 := a.label()
+    l8 := a.label()
+    a.cmp_ri(5, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(5, 8)
+    a.b_cond(EQ, l8)
+    mqdp_body(mut a, 4, q4)
+    a.bind(l8)
+    mqdp_body(mut a, 8, q4)
+    a.bind(l16)
+    mqdp_body(mut a, 16, q4)
