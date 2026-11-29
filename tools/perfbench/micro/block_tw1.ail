@@ -1,0 +1,48 @@
+# One lane of `block_q8_0` against `sums_q8_0` on cold weights (type.bytes.30, ADR 1344): both run the same row kernel, so the
+# difference is the output. `block_*` stores 8 bytes a block for every row of the range (about 45% of the weight bytes read for
+# Q4_0), so give it one reused list and chunks of 16 to 64 rows; a fresh list the size of a whole head pays page faults on its
+# first call. Q8_0 head of 151,936 rows of 48 blocks (about 248 MB), best of 4, in ms.
+# `ail build tools/perfbench/micro/block_tw1.ail -o block_tw1 && ./block_tw1`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main()
+    nb := 48
+    rows := 151936
+    w := fill(rows * nb * 34, 3)
+    x := fill(nb * 32, 5)
+    xt := x.block_i8(nb * 32)
+    mut keep := 0
+    mut best := [1000000000000, 1000000000000, 1000000000000, 1000000000000]
+    mut reused := List[int]()
+    mut sums := List[int]()
+    for _r in 0..4
+        t0 := time.mono_ns()
+        for r in 0..rows
+            sums.sums_q8_0(w[r * nb * 34..(r + 1) * nb * 34], x)
+            keep += sums[0] + sums[47]
+        t1 := time.mono_ns()
+        mut fresh := List[int]()
+        fresh.block_q8_0(w, xt, nb, 0, rows)
+        keep += fresh[0]
+        t2 := time.mono_ns()
+        reused.block_q8_0(w, xt, nb, 0, rows)
+        keep += reused[0]
+        t3 := time.mono_ns()
+        mut a := 0
+        while a < rows
+            reused.block_q8_0(w, xt, nb, a, a + 32)
+            keep += reused[0]
+            a += 32
+        t4 := time.mono_ns()
+        for k, d in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].enumerate()
+            if d < best[k]
+                best[k] = d
+    print("sums per row {best[0] / 1000000}; block whole, new list {best[1] / 1000000}; whole, reused list {best[2] / 1000000}; 32-row chunks {best[3] / 1000000} ({keep % 7})")
