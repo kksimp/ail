@@ -34,7 +34,8 @@ amz_date, method, path, query, headers, payload_hash) Signed` returns the `signa
 value, the `signed_headers` list and the `canonical_request`. `amz_date` is `YYYYMMDDTHHMMSSZ`; `path` is the URI path as
 sent, already percent-encoded and signed once, unnormalised (S3's rule); `query` is a `List[(str, str)]` of unencoded
 pairs; every entry of `headers` is signed, with names in lower case, sorted, and values trimmed with inner runs of
-white space made one space. `signing_key(secret_key, day, region, service) bytes` is the four chained HMAC-SHA256 steps
+white space made one space (`canonical_headers(headers)` is those lines and `signed_names(headers)` the sorted
+lower-case names). `signing_key(secret_key, day, region, service) bytes` is the four chained HMAC-SHA256 steps
 from `AWS4` and the secret. The result for the get-vanilla vector of the AWS test suite is
 `5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31`. *(ADR 1275)*
 

@@ -1,0 +1,44 @@
+# One result per row on all cores: a parallel comprehension over the rows of
+# a matrix, and a `TaskGroup[T]` for tasks started by hand (conc.task.8). The
+# output is the same on one core or many (conc.par.1). Integer rows keep the
+# sums exact. On macOS, `ail run --accel` may run a comprehension of this
+# shape on the GPU once it has at least 4096 rows (std.gpu.6, experimental).
+
+struct Shape
+    rows int
+    cols int
+
+## Row `r` of the matrix `w` times the vector `x`.
+fn row_dot(w List[int], s Shape, x List[int], r int) int
+    mut acc := 0
+    for c in 0..s.cols
+        acc += w[r * s.cols + c] * x[c]
+    acc
+
+fn mat_vec(w List[int], s Shape, x List[int]) List[int]
+    [row_dot(w, s, x, r) par for r in 0..s.rows]
+
+## The sum of the rows from `lo` to `hi - 1`, as one task.
+fn band_sum(ys List[int], lo int, hi int) int
+    mut total := 0
+    for i in lo..hi
+        total += ys[i]
+    total
+
+fn main() ! Trapped
+    s := Shape(rows: 6000, cols: 64)
+    w := [(i * 7 + 3) % 11 - 5 for i in 0..s.rows * s.cols]
+    x := [c % 5 - 2 for c in 0..s.cols]
+
+    ys := mat_vec(w, s, x)
+    print("rows   {ys.len()}")
+    print("first  {ys[..6]}")
+
+    # Four tasks, their results in the order they were added.
+    g := TaskGroup[int]()
+    step := s.rows / 4
+    for k in 0..4
+        g.add(spawn band_sum(ys, k * step, (k + 1) * step))
+    bands := g.wait_all()?
+    print("bands  {bands}")
+    print("total  {bands.sum()} {bands.sum() == ys.sum()}")

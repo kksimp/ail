@@ -1,0 +1,41 @@
+# A large file read in chunks through one buffer (`std.file`, std.file.12,
+# experimental): `r.read_into(mut buf, n)` replaces the contents of a list the
+# caller owns, so the loop makes no new buffer for each chunk. The file is
+# three megabytes of a known pattern; the program counts its newlines.
+use std.file
+
+CHUNK := 262144
+
+## `lines` lines of 59 characters and a newline.
+fn sample(lines int) bytes
+    mut out := List[u8]()
+    for i in 0..lines
+        for j in 0..59
+            out.push_u8(97 + (i + j) % 26)
+        out.push_u8(10)
+    bytes.from_list(out)
+
+fn main() !
+    path := "{fs.temp_dir()}/ail-example-file-chunks.txt"
+    fs.write_bytes(path, sample(50000))?
+
+    mut r := file.open(path)?
+    mut buf := List[u8]()
+    mut size := 0
+    mut chunks := 0
+    mut newlines := 0
+    while true
+        n := r.read_into(mut buf, CHUNK)?
+        if n == 0
+            break
+        size += n
+        chunks += 1
+        for b in buf
+            if b == 10
+                newlines += 1
+    r.close()
+    fs.remove(path)?
+
+    print("bytes   {size}")
+    print("chunks  {chunks} of up to {CHUNK}")
+    print("lines   {newlines}")

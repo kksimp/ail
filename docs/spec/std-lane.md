@@ -2,12 +2,13 @@
 
 Chapter key: `std`
 
-> **Status:** Drafted, experimental (ADR 1332, ADR 1305). Written in AIL (`std/lane/lane.ail`). This change has the
-> scalar definitions of the operations; the compiler does not yet keep a lane value in a vector register.
+> **Status:** Drafted, experimental (ADR 1332, ADR 1305). Written in AIL (`std/lane/lane.ail`). The AIL bodies are the
+> definitions; on x86-64 and ARM64 the compiler keeps a lane value in a vector register where it can (`std.lane.12`),
+> and `ail explain --lanes FILE` reports the ones it could not (`std.lane.13`).
 
 Fixed-width values of 32 bytes for packed-weight kernels. Every function is pure (`eff.infer.1`) and needs no
-capability. The AIL body of each operation is its definition: every target gives the same bits, now and when a later
-change maps an operation to a vector instruction.
+capability. The AIL body of each operation is its definition: every target gives the same bits, whether an operation
+runs as its body or as a vector instruction.
 
 ## The module
 
