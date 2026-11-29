@@ -18,10 +18,13 @@ F14 := 14
 F15 := 15
 
 pub fn is_fold_kernel(name str) bool
-    name == "rt.vec_fold_mlx"
+    name == "rt.vec_fold_mlx" or name == "rt.vec_fold_mlxk"
 
 pub fn gen_fold_kernel(mut a Asm, name str)
-    fold_mlx(mut a)
+    if name == "rt.vec_fold_mlxk"
+        fold_mlxk(mut a)
+    else
+        fold_mlx(mut a)
 
 fn fold_mlx(mut a Asm)
     for r in [RBX, F12, F13, F14, F15]
@@ -124,3 +127,83 @@ fn fold_row1(mut a Asm, p int, s int, z int, acc int)
     a.vsd_rrr("fmul", 14, 14, 4)
     a.vsd_rrr("fadd", 5, 5, 14)
     a.vsd_rrr("fadd", acc, acc, 5)
+
+## `rt.vec_fold_mlxk(blk)` (ADR 1346): the one-plane fold of `rt.vec_fold_mlx` for several tokens a row, four tokens (one
+## ymm of doubles) at a time, one row at a time: per group `acc = acc + (s * (sx * v + cx) + z * xs)` in every lane, the
+## sums `v` the 64-bit integers of the token lanes of `block_u4i8` (token `j` of group `h` at `sums + h * gb + 8 * j`) read
+## as doubles exactly (`vpaddq` of 1.5 * 2^52 as an integer, `vsubpd` of it as a double: exact below 2^51, and a group's sum
+## is below 2^25). Every multiply and add is a single `vmulpd` or `vaddpd` in the AIL order, so each lane equals the
+## scalar definition (rows.ail) bit for bit. The words of `blk`: 0 the sums of the first row (advanced a row at a time),
+## 8 the groups of a row, 16 the rows (counted down), 24 the bytes from a group's sums to the next, 32 from a row's to the
+## next, 40 the scales as doubles of the first row (advanced), 48 the bytes from the scales to the biases, 56 `sx`, 64 `cx`,
+## 72 `xs` (token lists, `k` doubles a group), 80 the doubles out (advanced a row), 88 `8 * k` (the bytes of a group in the
+## lists and of a row out), 96 the number of ymm of tokens (1 to 4), 104 `8 * groups`. Out takes `4 * blk[96]` doubles a row
+## at stride `blk[88]`. rdi = blk, rsi = sums, r8 = sx, r9 = cx, r10 = xs, r11 = scale, rcx = bias, rdx = groups left,
+## rax scratch; ymm0 to ymm3 the sums of the rows, ymm4 and ymm5 scratch, ymm12 and ymm13 the scale and bias of a group,
+## ymm15 = 1.5 * 2^52 in every lane.
+fn fold_mlxk(mut a Asm)
+    a.mov_ri(RAX, 4843621399236968448)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    row := a.label()
+    grp := a.label()
+    endgrp := a.label()
+    a.bind(row)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(R11, at(RDI, 40))
+    a.mov_rr(RCX, R11)
+    a.alu_rm("add", RCX, at(RDI, 48))
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rm(R9, at(RDI, 64))
+    a.mov_rm(R10, at(RDI, 72))
+    a.mov_rm(RDX, at(RDI, 8))
+    for q in 0..4
+        a.vpd_rrr(87, q, q, q)
+    a.bind(grp)
+    a.vmovsd_rm(12, at(R11, 0))
+    a.vbroadcastsd(12, 12)
+    a.vmovsd_rm(13, at(RCX, 0))
+    a.vbroadcastsd(13, 13)
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, endgrp)
+        a.vmovdqu_rm(1, 4, at(RSI, 32 * q))
+        a.vpaddq_rrr(4, 4, 15)
+        a.vpd256_rrr("fsub", 4, 4, 15)
+        a.vpd256_rrm("fmul", 4, 4, at(R8, 32 * q))
+        a.vpd256_rrm("fadd", 4, 4, at(R9, 32 * q))
+        a.vpd256_rrr("fmul", 4, 4, 12)
+        a.vmovupd_rm(5, at(R10, 32 * q))
+        a.vpd256_rrr("fmul", 5, 5, 13)
+        a.vpd256_rrr("fadd", 4, 4, 5)
+        a.vpd256_rrr("fadd", q, q, 4)
+    a.bind(endgrp)
+    a.alu_rm("add", RSI, at(RDI, 24))
+    a.alu_rm("add", R8, at(RDI, 88))
+    a.alu_rm("add", R9, at(RDI, 88))
+    a.alu_rm("add", R10, at(RDI, 88))
+    a.alu_ri("add", R11, 8)
+    a.alu_ri("add", RCX, 8)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, grp)
+    a.mov_rm(RAX, at(RDI, 80))
+    done := a.label()
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, done)
+        a.vmovupd_mr(at(RAX, 32 * q), q)
+    a.bind(done)
+    a.alu_rm("add", RAX, at(RDI, 88))
+    a.mov_mr(at(RDI, 80), RAX)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.alu_rm("add", RAX, at(RDI, 32))
+    a.mov_mr(at(RDI, 0), RAX)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.alu_rm("add", RAX, at(RDI, 104))
+    a.mov_mr(at(RDI, 40), RAX)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    a.ret()

@@ -1,0 +1,69 @@
+# ADR 1346: `rows_u4i8` for 16 tokens of one plane (`rt.vec_fold_mlxk`) against `block_u4i8` alone and against the fold a
+# runner writes in AIL (the sums copied to floats, then the terms added per group), 2048 rows of 768 bytes in groups of 32.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main()
+    rows := 2048
+    rb := 768
+    g := 32
+    gpr := rb / g
+    k := 16
+    w := noise(rows * rb, 7)
+    mut sl := List[u8]()
+    for i in 0..rows * gpr
+        sl.push_f16_le(0.01 + (i % 7).to_float() * 0.003)
+    sc := bytes.from_list(sl)
+    bi := sc
+    mut acts := noise(0, 1)
+    for t in 0..k
+        acts = acts.concat(noise(2 * rb, 100 + t))
+    xt := acts.block_i8(2 * rb)
+    sx := [0.01 * ((h * k + j) % 5 + 1).to_float() for h in 0..gpr for j in 0..k]
+    xs := [0.1 * ((h + j) % 3).to_float() for h in 0..gpr for j in 0..k]
+    cx := [0.5 for _h in 0..gpr * k]
+    bf := [bytes.from_list([(i & 255).to_u8(), (i >> 8).to_u8()]).f16_le(0) for i in 0..65536]
+    mut out := List[int]()
+    mut best_k := 1000000000000
+    mut best_f := 1000000000000
+    mut best_r := 1000000000000
+    mut reference := List[float]()
+    for _rep in 0..15
+        t0 := time.mono_ns()
+        for a in 0..rows / 32
+            out.block_u4i8(w, xt, rb, g, a * 32, a * 32 + 32)
+        t1 := time.mono_ns()
+        reference.clear()
+        for a in 0..rows / 32
+            out.block_u4i8(w, xt, rb, g, a * 32, a * 32 + 32)
+            tw := out.len() / (32 * gpr)
+            mut o := 0
+            for r in a * 32..a * 32 + 32
+                mut acc := [0.0 for _t in 0..k]
+                for h in 0..gpr
+                    s := bf[sc.u16_le(2 * (r * gpr + h))]
+                    z := bf[bi.u16_le(2 * (r * gpr + h))]
+                    for t in 0..k
+                        acc[t] = acc[t] + (s * (sx[h * k + t] * out[o + t].to_float() + cx[h * k + t]) + z * xs[h * k + t])
+                    o += tw
+                for t in 0..k
+                    reference.push(acc[t])
+        t2 := time.mono_ns()
+        mut zs := List[float]()
+        for a in 0..rows / 32
+            zs.rows_u4i8(w, sc, bi, xt, sx, cx, xs, rb, g, a * 32, a * 32 + 32)
+        t3 := time.mono_ns()
+        for i in 0..reference.len()
+            if zs[i] != reference[i]
+                print("MISMATCH at {i}")
+                return
+        best_k = best_k.min(t1 - t0)
+        best_f = best_f.min(t2 - t1)
+        best_r = best_r.min(t3 - t2)
+    print("16 tokens: kernel {best_k / 1000} us, kernel + AIL fold {best_f / 1000} us, rows_u4i8 {best_r / 1000} us")
