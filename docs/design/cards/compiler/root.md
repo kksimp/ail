@@ -27,6 +27,8 @@ fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool
 fn cache_store(file str, exe str, target str, ms str, mb str, attach bool) [clock env fs io proc random]
 fn cached_copy(exe str, out str, target str) bool [fs io]
 fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool) [clock env fs io proc random]
+fn build_hex(path str, rt ast.Program?, std str, target str) !str [clock env fail fs io proc random]
+    fails with fs.IoError
 IMAGE_NOTE := "image\tdump"
 fn image_on(target str) bool [env io proc]
 fn image_make(code codegen.Image, ident str) List[u8] [clock env fs io proc random]
@@ -100,4 +102,4 @@ fn api_syntax(rest List[str]) [clock env fs io proc]
 fn api_cmd(rest List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1707); dropped: private items, doc comments
+trimmed to fit 2000 tokens (~1748); dropped: private items, doc comments
