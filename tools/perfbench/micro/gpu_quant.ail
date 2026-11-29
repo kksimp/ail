@@ -64,6 +64,14 @@ fn bench(dev gpu.Device, fmt int, name str, rows int, t int) ! gpu.GpuError
             all_same = false
         label := if rpt == 0 then "gpu" else "rows{rpt}"
         line = "{line}, {label} {macs / best} GMAC/s"
+    if fmt == 1
+        # The `float` form of the Q8_0 kernel (rowsfN): exact, and `fma` is not a 32-bit integer multiply.
+        for rpt in [1, 2, 4]
+            ob := dev.buffer(n * 4)?
+            best := time_job(dev, quant.q8_0_rows_job(quant.q8_0_rows_f_pipeline(dev, rpt)?, wb, xb, ob, nb, 0, rows, tw, rpt))?
+            if ob.read_sums(n) != want
+                all_same = false
+            line = "{line}, rowsf{rpt} {macs / best} GMAC/s"
     print("{line}, sums {if all_same then "equal" else "DIFFER"}")
 
 fn main() ! gpu.GpuError

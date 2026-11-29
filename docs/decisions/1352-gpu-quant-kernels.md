@@ -34,6 +34,11 @@ block) and loops over the lanes, so the weights are loaded and unpacked once and
 `tools/perfbench/micro/gpu_quant.ail` times the one-row kernel and `rpt` 1, 2, 4 and 8 side by side; the M2 table picks the
 default for ail-llm.
 
+M2 table of slice 2 (head, GMAC/s, one token / eight tokens; CPU in brackets): Q4_0 rows4 114 / 175 [25 / 106]; Q8_0 rows4 67 / 90
+[37 / 110]; Q4_K rows2 104 (one token) and rows1 123 (eight) [25 / 20]; 8 rows a thread is slower everywhere (Q4_K 13). The defaults
+(`q*_default_rpt`) follow it. Q8_0 with eight tokens still trails the CPU's sdot, so slice 3 adds a `float` form of the Q8_0 kernel
+(`fma` on exact integers: 32 products of at most 16384 stay below 2^24), measured by the same bench (`rowsf`).
+
 ## Rejected alternatives
 
 - **Add the kernels to `std/gpu/gpu.ail`:** the u4i8 lane edits that file; a new module has no merge conflicts.

@@ -9,6 +9,7 @@
 #include "q8_0_rows.metal"
 #include "q4_0_rows.metal"
 #include "q4_k_rows.metal"
+#include "q8_0_rows_f.metal"
 typedef std::vector<uint8_t> Bytes;
 static uint64_t rng = 88172645463325252ull;
 static uint8_t rnd() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint8_t)(rng >> 24); }
@@ -55,7 +56,7 @@ int main() {
             if (fmt == 2) { want[(rb * 2) * tw + l] = s0; want[(rb * 2 + 1) * tw + l] = s1; } else want[rb * tw + l] = s0;
         }
         int inb = nb, ir0 = r0, itw = tw, irows = rows - r0;
-        for (int variant = 0; variant < 2; variant++) {
+        for (int variant = 0; variant < (fmt == 1 ? 3 : 2); variant++) {
             std::vector<int> out(n * per, -1);
             int threads = variant == 0 ? n : ((irows + RPT - 1) / RPT) * nb;
             for (int i = 0; i < threads; i++) {
@@ -65,7 +66,8 @@ int main() {
                     if (fmt == 2) q4_k(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, i);
                 } else {
                     if (fmt == 0) q4_0_rows(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, irows, i);
-                    if (fmt == 1) q8_0_rows(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, irows, i);
+                    if (fmt == 1 && variant == 1) q8_0_rows(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, irows, i);
+                    if (fmt == 1 && variant == 2) q8_0_rows_f(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, irows, i);
                     if (fmt == 2) q4_k_rows(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, irows, i);
                 }
             }
