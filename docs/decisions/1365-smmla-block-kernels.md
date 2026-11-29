@@ -25,7 +25,7 @@ block of words (FEAT_I8MM: M2 and later, ARMv8.6; not the M1).
   pairs, then an odd last row paired with itself (row stride 0) whose second row is not stored. The weights are read in
   place, in file layout (no repacking), so the operand `zip`s are the price; they are amortized over 8 rows.
 - **Detection.** `i8mm_ok`: macOS `sysctlbyname("hw.optional.arm.FEAT_I8MM")`, Linux `AT_HWCAP2` bit 13; Windows and x86-64
-  never. The answer rides in the cached slot 72 (`DOTPROD_OK` is 3: dot product and `smmla`). `AIL_I8MM=0` in the
+  never. The answer rides in the cached slot 72 (`DOTPROD_OK` is 4: dot product and `smmla`). `AIL_I8MM=0` in the
   environment turns `smmla` off (read with `env_raw`, no policy), for benchmarks and tests of the `sdot` kernels.
 - Not done: one-token kernels (`smmla` needs two tokens), Q4_K (`rt.vec_mq4k_dp` unchanged), x86-64 (AVX-VNNI has no matrix form).
 

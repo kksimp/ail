@@ -9,7 +9,7 @@
 ## stand beside.
 
 ## The runtime global caching `dotprod_ok` (ADR 1347): 0 not asked yet, 1 the CPU has the dot product instructions, 2 it
-## has not, 3 it has them and `smmla` too (ADR 1365). Threads that ask at the same time store the same value.
+## has not, 3 x86-64 with AVX512-VNNI only, 4 ARM64 with the dot product and `smmla` too (ADR 1365). Threads that ask at the same time store the same value.
 DOTPROD_OK := 72
 
 ## True when the dot product kernels may run. `dotprod_ok` (bmq.ail) walks the process's auxiliary vector on Linux, so
@@ -19,20 +19,20 @@ fn dp_ok() bool
     mut v := load64(p)
     if v == 0
         mut ok := 0
-        if target() == 0
+        if target() == 0 or target() == 3
             ok = vnni_ok()
         else
             ok = dotprod_ok()
-        v = if ok == 1 then 1 else 2
+        v = if ok == 1 then 1 elif ok == 3 then 3 else 2
         if v == 1 and target() != 0 and i8mm_ok() == 1
-            v = 3
+            v = 4
         store64(p, v)
-    v == 1 or v == 3
+    v == 1 or v == 3 or v == 4
 
-## True on ARM64 when the CPU also has the 8-bit integer matrix multiply (`smmla`, FEAT_I8MM): `DOTPROD_OK` is 3 (ADR 1365).
+## True on ARM64 when the CPU also has the 8-bit integer matrix multiply (`smmla`, FEAT_I8MM): `DOTPROD_OK` is 4 (ADR 1365).
 fn mm_ok() bool
     t := target()
-    (t == 1 or t == 2) and (dp_ok() and load64(global(DOTPROD_OK)) == 3)
+    (t == 1 or t == 2) and (dp_ok() and load64(global(DOTPROD_OK)) == 4)
 
 ## 1 when the CPU has FEAT_I8MM, as the kernels of kernels_mm.ail need: macOS asks `sysctlbyname` for
 ## `hw.optional.arm.FEAT_I8MM` (the M1 has none, the M2 and later do), Linux reads AT_HWCAP2 (26) of the auxiliary vector
@@ -40,8 +40,10 @@ fn mm_ok() bool
 ## `sdot` kernels beside it).
 fn i8mm_ok() int
     t := target()
-    if (t == 1 or t == 2) and env_raw("AIL_I8MM") == "0"
-        return 0
+    if t == 1 or t == 2
+        v := env_raw("AIL_I8MM")
+        if str_addr(v) != 0 and load64(str_addr(v)) == 1 and load8(str_addr(v) + 16) == 48
+            return 0
     if t == 2
         buf := alloc_raw(16, KIND_BYTES)
         store64(buf, 0)
@@ -66,13 +68,19 @@ fn i8mm_ok() int
             a += 16
     0
 
+## True when the dot product kernels may run and the CPU has AVX512-VNNI but not AVX-VNNI (slot value 3): the `_dz` kernels,
+## the `_dp` ones assembled with the EVEX form of `vpdpbusd` (x86-64 only; the AIL bodies below are what any other target runs,
+## and never does). Asks `dp_ok` first so that the slot is filled.
+fn dp_z() bool
+    dp_ok() and load64(global(DOTPROD_OK)) == 3
+
 ## True on ARM64 when the CPU has the dot product instructions: `dotprod_ok() == 1`, with the answer kept in `DOTPROD_OK`
 ## by `dp_ok`, so a row kernel can ask it on every row.
 fn arm_dp() bool
     t := target()
     (t == 1 or t == 2) and dp_ok()
 
-## 1 when the CPU has AVX-VNNI: assembled on x86-64 as a CPUID check (called once, `dp_ok` keeps the answer); the
+## 1 when the CPU has AVX-VNNI, 3 when it has AVX512-VNNI only, 0 otherwise: assembled on x86-64 as a CPUID check (called once, `dp_ok` keeps the answer); the
 ## other targets do not call it. The body is a loop, only so that the compiler does not take it for a constant and
 ## fold the call away.
 fn vnni_ok() int
@@ -101,6 +109,69 @@ fn vec_q80_dp(p int, q int, nb int, out int)
 
 fn vec_q4k_dp(p int, q int, nb int, out int)
     vec_q4k(p, q, nb, out)
+
+## The `_dz` forms (AVX512-VNNI, see `dp_z`): the same definitions as the `_dp` forms.
+fn vec_blk_u4i8_1_dz(blk int)
+    bblock_loops(blk, 1)
+
+fn vec_blk_u4i8_4_dz(blk int)
+    bblock_loops(blk, 4)
+
+fn vec_blk_u4i8_8_dz(blk int)
+    bblock_loops(blk, 8)
+
+fn vec_blk_u4i8_16_dz(blk int)
+    bblock_loops(blk, 16)
+
+fn vec_q80_dz(p int, q int, nb int, out int)
+    vec_q80(p, q, nb, out)
+
+## The VNNI forms of the general dot kernels (x86-64 only; `x86_dp`, `dp_z`): the same definitions as `vec_dot_*`.
+fn vec_dot_i8_dp(p int, q int, n int) int
+    vec_dot_i8(p, q, n)
+
+fn vec_dot_u8i8_dp(p int, q int, n int) int
+    vec_dot_u8i8(p, q, n)
+
+fn vec_dot_u4i8_dp(p int, q int, n int, h int) int
+    vec_dot_u4i8(p, q, n, h)
+
+fn vec_dot_i8_dz(p int, q int, n int) int
+    vec_dot_i8(p, q, n)
+
+fn vec_dot_u8i8_dz(p int, q int, n int) int
+    vec_dot_u8i8(p, q, n)
+
+fn vec_dot_u4i8_dz(p int, q int, n int, h int) int
+    vec_dot_u4i8(p, q, n, h)
+
+## True on x86-64 (Linux or Windows) when the VNNI kernels may run: `dp_ok` is also true on ARM64, where there are no such
+## kernels.
+fn x86_dp() bool
+    t := target()
+    (t == 0 or t == 3) and dp_ok()
+
+## The general dot kernels by the CPU: the `_dz` form with AVX512-VNNI only, the `_dp` form with AVX-VNNI, else the AVX2 or `sdot`-free kernel.
+fn dot_i8_k(p int, q int, n int) int
+    if dp_z()
+        return vec_dot_i8_dz(p, q, n)
+    if x86_dp()
+        return vec_dot_i8_dp(p, q, n)
+    vec_dot_i8(p, q, n)
+
+fn dot_u8i8_k(p int, q int, n int) int
+    if dp_z()
+        return vec_dot_u8i8_dz(p, q, n)
+    if x86_dp()
+        return vec_dot_u8i8_dp(p, q, n)
+    vec_dot_u8i8(p, q, n)
+
+fn dot_u4i8_k(p int, q int, n int, h int) int
+    if dp_z()
+        return vec_dot_u4i8_dz(p, q, n, h)
+    if x86_dp()
+        return vec_dot_u4i8_dp(p, q, n, h)
+    vec_dot_u4i8(p, q, n, h)
 
 ## The `smmla` forms (compiler/a64/kernels_mm.ail, ARM64 only, called only where `mm_ok` is true, ADR 1365): the AIL
 ## bodies are the definitions of their sums. `blk[72]` is the token count `bblock_u4i8` stores for the kernel.
