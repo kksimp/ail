@@ -174,6 +174,38 @@ fn Gen.lane_dot4_sdot(mut self, i mir.Inst)
     pa := self.vpr(i.arg(1), X0)
     pb := self.vpr(i.arg(2), X1)
     d := self.out_fpr(i.dst, X0)
+    ra := self.lane_reg(i.arg(0))
+    if d == pb
+        self.lane_dot4_sdot3(i, pa, pb, d)
+        return
+    # Two temporaries, the scratch registers where no operand is in them (nothing to save then): `m` the 0x80 bytes
+    # and `a ^ m`; then `acc + sdot(a ^ m, b) - sdot(m, b)`, the second product in the register `a ^ m` was in.
+    mut t := List[int]()
+    for c in [X0, X1]
+        if t.len() < 2 and c != pa and c != pb and c != ra and c != d
+            t.push(c)
+    mut saved := List[int]()
+    if t.len() < 2
+        mut avoid := [pa, pb, ra, d]
+        for c in t
+            avoid.push(c)
+        saved = self.lane_spares(2 - t.len(), avoid)
+        for c in saved
+            t.push(c)
+    self.a.lmovi16b_80(t[0])
+    self.a.veor(t[1], pa, t[0])
+    pc := self.vpr(i.arg(0), d)
+    if pc != d
+        self.a.vmov(d, pc)
+    self.a.lsdot(d, t[1], pb)
+    self.a.veor(t[1], t[1], t[1])
+    self.a.lsdot(t[1], t[0], pb)
+    self.a.lsub4s(d, d, t[1])
+    self.put_vec(i.dst, d)
+    if saved.len() > 0
+        self.lane_release(saved)
+
+fn Gen.lane_dot4_sdot3(mut self, i mir.Inst, pa int, pb int, d int)
     t := self.lane_spares(3, [pa, pb, self.lane_reg(i.arg(0)), d])
     self.a.lmovi16b_80(t[0])
     self.a.veor(t[1], pa, t[0])
