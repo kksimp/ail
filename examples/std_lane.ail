@@ -1,0 +1,40 @@
+# Byte lanes (`std.lane`, experimental): a packed 4-bit dot product written
+# once with 32-byte lane values. Each operation is defined by its AIL body, so
+# every target gives the same bits (std.lane.1-11). The built-in
+# `w.dot_u4i8(x)` gives the same sum and is checked against it here.
+
+## The sum of 4-bit weights, packed two to a byte in `w`, times the `i8`
+## activations in `x`: low nibbles meet the first half of `x`, high nibbles
+## the second half. `w.len()` is a multiple of 32.
+fn dot_nibbles(w bytes, x bytes) int
+    n := w.len()
+    mask := lane.U8x32.splat(15)
+    mut acc := lane.I32x8.splat(0)
+    mut at := 0
+    while at < n
+        packed := lane.U8x32.load(w, at)
+        lo := packed.bit_and(mask)
+        hi := packed.shr(4)
+        acc = lo.dot4_u8i8(lane.I8x32.load(x, at), acc)
+        acc = hi.dot4_u8i8(lane.I8x32.load(x, n + at), acc)
+        at += 32
+    acc.sum()
+
+fn main()
+    w := bytes.from_list([(i * 53 % 256).to_u8() for i in 0..64])
+    x := bytes.from_list([(i * 29 % 256).to_u8() for i in 0..128])
+    sum := dot_nibbles(w, x)
+    print("lanes     {sum}")
+    print("built-in  {w.dot_u4i8(x)} {sum == w.dot_u4i8(x)}")
+
+    # A table lookup: each index byte picks from 16 entries (std.lane.5).
+    squares := lane.U8x32.from_list([i % 16 * (i % 16) for i in 0..32])
+    idx := lane.U8x32.from_list([i % 8 for i in 0..32])
+    print("tbl       {squares.tbl(idx).to_list()[..8]}")
+
+    # Pair sums saturate to the i16 range; groups of four are exact
+    # (std.lane.8, std.lane.10).
+    big := lane.U8x32.splat(255)
+    ones := lane.I8x32.splat(127)
+    print("madd      {big.madd_u8i8(ones).get(0)}")
+    print("dot4      {big.dot4_u8i8(ones, lane.I32x8.splat(0)).get(0)}")
