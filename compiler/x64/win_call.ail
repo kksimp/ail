@@ -71,6 +71,8 @@ pub fn generate_windows(m mir.Module) codegen.Image
         a.mov_ri(RDI, 0)
         a.lea(RSI, at(RSP, 40))
         a.call_sym("rt.init")
+    if uses_ldot4(m)
+        lane_isa_probe(mut a)
     a.call_sym("main")
     if rt
         # rt.exit flushes the output, then calls sys_exit, which ends in ExitProcess.
@@ -79,6 +81,7 @@ pub fn generate_windows(m mir.Module) codegen.Image
     a.mov_rr(RCX, RAX)
     a.call_import("ExitProcess")
     a.ud2()
+    a.resolve_labels()
     img.code = a.code
     for fx in a.fixups
         img.relocs.push(codegen.Reloc(at: fx.at, kind: "rel32", sym: fx.sym, tail: fx.tail))

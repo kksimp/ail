@@ -1,0 +1,149 @@
+## Redundant range checks of `T.load` (ADR 1332, std.lane.4). Each `U8x32.load(b, at + c)` lowers to the two tests
+## `0 <= at + c` and `at + c <= len(b) - 32`, then `lload`. A kernel loads many blocks at `at + c1`, `at + c2`, ...
+## from one `bytes` value, so the later tests follow from the earlier ones: with `0 <= x + c1` known, `0 <= x + c2`
+## holds for every `c2 >= c1`, and with `x + c1 + 32 <= len(b)` known, `x + c2 + 32 <= len(b)` holds for every
+## `c2 <= c1`. A block whose single predecessor passed a test inherits what the test proved, and a branch on a test
+## that is already known becomes a jump. The sums are the checked `add`s of the source (they trap on overflow), so the
+## arithmetic is exact; `len(b)` of one value does not change.
+
+struct LbFact
+    ## 0: `0 <= x + c`. 1: `x + c + k <= len(b)`, with `b` in `key`.
+    kind int
+    x int
+    c int
+    key int
+    k int
+
+## `v` as `x + c` through the checked adds of constants (`x` is `v` itself when it is none), or `(-1, 0)` when `v`
+## is a constant.
+fn lb_split(defs Map[int, Inst], v int)(int, int)
+    mut x := v
+    mut c := 0
+    mut n := 0
+    while n < 8
+        n += 1
+        d := defs.get(x) else break
+        if d.op == "const"
+            return (-1, 0)
+        if d.op != "add" or d.site < 0
+            break
+        k := defs.get(d.arg(1)) else break
+        if k.op != "const"
+            break
+        c += k.imm
+        x = d.arg(0)
+    (x, c)
+
+fn lb_is_const(defs Map[int, Inst], v int, n int) bool
+    d := defs.get(v) else return false
+    d.op == "const" and d.imm == n
+
+## The fact that a true `cond` proves, if it is one of the two tests of `T.load`.
+fn lb_fact(defs Map[int, Inst], cond int) LbFact?
+    d := defs.get(cond) else return none
+    if d.op != "le"
+        return none
+    p := d.arg(0)
+    q := d.arg(1)
+    if lb_is_const(defs, p, 0)
+        s := lb_split(defs, q)
+        if s.0 < 0
+            return none
+        return LbFact(kind: 0, x: s.0, c: s.1, key: -1, k: 0)
+    sub := defs.get(q) else return none
+    if sub.op != "sub"
+        return none
+    len := defs.get(sub.arg(0)) else return none
+    kk := defs.get(sub.arg(1)) else return none
+    if len.op != "len" or kk.op != "const"
+        return none
+    s := lb_split(defs, p)
+    if s.0 < 0
+        return none
+    LbFact(kind: 1, x: s.0, c: s.1, key: len.arg(0), k: kk.imm)
+
+fn lb_implied(facts List[LbFact], g LbFact) bool
+    for f in facts
+        if f.kind != g.kind or f.x != g.x
+            continue
+        if g.kind == 0 and f.c <= g.c
+            return true
+        if g.kind == 1 and f.key == g.key and f.c + f.k >= g.c + g.k
+            return true
+    false
+
+## What holds on entry to block `b`: the facts of its only predecessor, plus the one its branch proved.
+fn lb_facts(
+    f Func,
+    defs Map[int, Inst],
+    preds List[List[int]],
+    mut memo Map[int, List[LbFact]],
+    b int,
+    depth int,
+) List[LbFact]
+    if memo.contains(b)
+        return memo[b]
+    mut out := List[LbFact]()
+    if b != 0 and preds[b].len() == 1 and depth < 64
+        p := preds[b][0]
+        if p != b
+            out = lb_facts(f, defs, preds, mut memo, p, depth + 1)
+            t := f.blocks[p].term
+            if t.kind == "branch" and t.targets[0] == b and t.targets[1] != b
+                if lb_fact(defs, t.cond) != none
+                    g := lb_fact(defs, t.cond) else return out
+                    if not lb_implied(out, g)
+                        out.push(g)
+    memo[b] = out
+    out
+
+pub fn lane_bounds(mut f Func)
+    mut defs := Map[int, Inst]()
+    mut preds := [List[int]() for _ in 0..f.blocks.len()]
+    mut loads := 0
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.dst >= 0
+                defs[i.dst] = i
+            if i.op == "lload"
+                loads += 1
+        for s in f.blocks[b].term.targets
+            preds[s].push(b)
+    if loads < 2
+        return
+    mut memo := Map[int, List[LbFact]]()
+    for b in 0..f.blocks.len()
+        t := f.blocks[b].term
+        if t.kind != "branch" or t.targets[0] == t.targets[1]
+            continue
+        g := lb_fact(defs, t.cond) else continue
+        facts := lb_facts(f, defs, preds, mut memo, b, 0)
+        if lb_implied(facts, g)
+            f.blocks[b].term = Term(
+                kind: "jump",
+                cond: -1,
+                targets: [t.targets[0]],
+                args: [t.args[0]],
+                value: -1,
+            )
+    # The tests that no branch reads any more.
+    mut used := Set[int]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            for a in i.operands()
+                used.add(a)
+        t := f.blocks[b].term
+        if t.cond >= 0
+            used.add(t.cond)
+        if t.value >= 0
+            used.add(t.value)
+        for e in t.args
+            for a in e
+                used.add(a)
+    for b in 0..f.blocks.len()
+        mut kept := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "le" and not used.contains(i.dst)
+                continue
+            kept.push(i)
+        f.blocks[b].insts = kept

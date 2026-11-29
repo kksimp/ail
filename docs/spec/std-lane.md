@@ -51,9 +51,8 @@ exact except that the sum `2^31` (from `-32768 * -32768` twice) wraps to `-2^31`
 `j` is `acc[j]` plus the exact sum of `a[4j+t] * b[4j+t]` for `t` 0 to 3, wrapped as an `i32` lane (`vpdpbusd`,
 `usdot`). The products never saturate. *(ADR 1332)*
 
-**std.lane.11** — `I32x8.sum()` is the `int` sum of the eight lanes. `lane.hsum8(vs List[I32x8]) I32x8`, for a list of
-eight vectors, is the vector whose lane `j` is the sum of the lanes of `vs[j]`, wrapped as an `i32` lane; another
-length traps. *(ADR 1332)*
+**std.lane.11** — `I32x8.sum()` is the `int` sum of the eight lanes. `lane.hsum8(a, b, c, d, e, f, g, h)`, eight `I32x8`, is the `I32x8` whose lane `j` is the sum of the lanes of the `j`th argument,
+wrapped as an `i32` lane. *(ADR 1332)*
 
 **std.lane.12** — A lane value that is not kept in a vector register (stored in a list, passed to a function that is
 not inlined, or on a target without a lowering) is the struct of std.lane.1 and every operation on it is correct; it
