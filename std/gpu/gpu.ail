@@ -631,14 +631,23 @@ pub fn u4i8_rowsw_job(
         n: (rows + rpt - 1) / rpt * (rb / g) * tw,
     )
 
-## The fastest measured `block_u4i8` kernel for `tw` lanes (std.gpu.9): 4 rows a thread with 16-bit products (M2, 1 token:
-## 130 GMAC/s against 85 for `Device.u4i8_pipeline_1`). `g` must be a multiple of 16. Run it with `gpu.u4i8_fast_job`.
-pub fn Device.u4i8_pipeline_fast(self, tw int) Pipeline ! GpuError
+## The rows a thread of the fastest measured `block_u4i8` kernel for `tw` lanes over `rows` rows (std.gpu.9, M2): 4 for one
+## lane; for more lanes 4 over a big matrix (the 151,936-row head: 232 GMAC/s at 8 tokens against 98 for
+## `Device.u4i8_pipeline`) and 2 over a small one (the 8,960-row MLP: 89 against 56, where 4 gives 62).
+fn fast_rpt(tw int, rows int) int
+    if tw == 1 or rows >= 65536
+        return 4
+    2
+
+## The fastest measured `block_u4i8` kernel for `tw` lanes over `rows` rows (`r1 - r0`) (std.gpu.9): rows a thread with
+## 16-bit products (M2, 1 token: 130 GMAC/s against 85 for `Device.u4i8_pipeline_1`). `g` must be a multiple of 16. Run it
+## with `gpu.u4i8_fast_job`, given the same `tw` and `rows`.
+pub fn Device.u4i8_pipeline_fast(self, tw int, rows int) Pipeline ! GpuError
     if tw == 1
         return self.u4i8_pipeline_rows(4, true)
-    self.u4i8_pipeline_rowsw(4, true)
+    self.u4i8_pipeline_rowsw(fast_rpt(tw, rows), true)
 
-## The dispatch of `Device.u4i8_pipeline_fast(tw)` (std.gpu.9): the arguments of `gpu.u4i8_job`.
+## The dispatch of `Device.u4i8_pipeline_fast(tw, r1 - r0)` (std.gpu.9): the arguments of `gpu.u4i8_job`.
 pub fn u4i8_fast_job(
     p Pipeline,
     w Buffer,
@@ -652,4 +661,4 @@ pub fn u4i8_fast_job(
 ) Job
     if tw == 1
         return u4i8_rows_job(p, w, xt, out, rb, g, r0, r1, 4)
-    u4i8_rowsw_job(p, w, xt, out, rb, g, r0, r1, 4, tw)
+    u4i8_rowsw_job(p, w, xt, out, rb, g, r0, r1, fast_rpt(tw, r1 - r0), tw)
