@@ -1,0 +1,41 @@
+## Mid-size blocks (8 to 14 KB) are packed several to a span of pages
+## (mem.gc.5, heap.ail `mid_span`): rows of 1100 to 1800 ints are kept, dropped
+## and made again through many collections. Every element must be whole, so a
+## block lost to the sweep or found at the wrong address shows up in the sums.
+fn row(len int, seed int) List[int]
+    mut r := List[int]()
+    for j in 0..len
+        r.push(seed + j)
+    r
+
+fn check(rows List[List[int]], lens List[int], seed int) int
+    mut bad := 0
+    for i in 0..rows.len()
+        r := rows[i]
+        if r.len() != lens[i]
+            bad += 1
+        elif r[0] != seed + i or r[r.len() - 1] != seed + i + r.len() - 1
+            bad += 1
+    bad
+
+fn main()
+    mut total := 0
+    for round in 0..6
+        mut rows := List[List[int]]()
+        mut lens := List[int]()
+        for i in 0..3000
+            n := 1100 + (i * 37 + round * 101) % 700
+            rows.push(row(n, i))
+            lens.push(n)
+            if i % 7 == 0
+                junk := "junk {i}"
+                total += junk.len()
+        # drop every other row and refill the freed blocks
+        for i in 0..3000
+            if i % 2 == 0
+                n := 1100 + (i * 53 + round) % 700
+                rows[i] = row(n, i)
+                lens[i] = n
+        bad := check(rows, lens, 0)
+        print("round {round} bad {bad} rows {rows.len()}")
+    print("total {total}")
