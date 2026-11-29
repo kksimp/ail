@@ -70,7 +70,7 @@ Decided by: AI (delegated, ADR 0076).
 
 The test of a `bytes` read (type.bytes.15) is lowered as `0 <= at <= len - w` with a branch to a block that
 notes the length and traps, which `bce.ail` did not see (it knows `get`, `set` and `bounds`). It is now one more
-access of a versioned loop (native.bce.20): `at` is the counter, a fixed value, a constant or `a + i`, the
+access of a versioned loop (native.bce.21): `at` is the counter, a fixed value, a constant or `a + i`, the
 guard tests `0 <= at` and `at + w <= len` for every pass the bound allows, and the copy jumps past the test and
 past the overflow check of `a + i`. The original loop is the fallback, so a trap names the same read and range.
 `AIL_OPT_OFF=bytesbce` keeps the tests.
