@@ -1,0 +1,63 @@
+## std.gpu.14, std.gpu.15: the Q8_0, Q4_0 and Q4_K kernels on the GPU give the CPU's integer sums (`out.block_q8_0`,
+## `out.block_q4_0`, `out.block_q4_k`, type.bytes.30), for 1, 4, 8 and 16 lanes, from weights uploaded once, with two
+## products chained in one command buffer, and the 2, 3 and 4 rows a thread forms (std.gpu.23).
+## Prints `gpu quant ok` on every host: where there is no Metal it stops there.
+use std.gpu
+use std.gpu.quant
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu quant ok")
+        return
+    rows := 7
+    nb := 3
+    p80 := quant.q8_0_pipeline(dev)?
+    p40 := quant.q4_0_pipeline(dev)?
+    p4k := quant.q4_k_pipeline(dev)?
+    for fmt in 0..3
+        bsz := [18, 34, 144][fmt]
+        cols := if fmt == 2 then 256 else 32
+        k := nb * cols
+        w := fill(rows * nb * bsz, 10 + fmt)
+        wb := dev.upload(w)?
+        for t in [1, 3, 8, 11]
+            x := fill(t * k, 20 + t).block_i8(k)
+            tw := x.len() / k
+            xb := dev.upload(x)?
+            n := (rows - 1) * nb * tw * (if fmt == 2 then 2 else 1)
+            ob := dev.buffer(n * 4)?
+            ob2 := dev.buffer(n * 4)?
+            mut want := List[int]()
+            if fmt == 0
+                dev.run_all([quant.q4_0_job(p40, wb, xb, ob, nb, 1, rows, tw), quant.q4_0_job(p40, wb, xb, ob2, nb, 1, rows, tw)])?
+                want.block_q4_0(w, x, nb, 1, rows)
+            elif fmt == 1
+                dev.run_all([quant.q8_0_job(p80, wb, xb, ob, nb, 1, rows, tw), quant.q8_0_job(p80, wb, xb, ob2, nb, 1, rows, tw)])?
+                want.block_q8_0(w, x, nb, 1, rows)
+            else
+                dev.run_all([quant.q4_k_job(p4k, wb, xb, ob, nb, 1, rows, tw), quant.q4_k_job(p4k, wb, xb, ob2, nb, 1, rows, tw)])?
+                want.block_q4_k(w, x, nb, 1, rows)
+            assert(ob.read_sums(n) == want, "format {fmt}: sums differ for {t} tokens")
+            assert(ob2.read_sums(n) == want, "format {fmt}: chained sums differ for {t} tokens")
+            for rpt in [2, 3, 4]
+                orr := dev.buffer(n * 4)?
+                if fmt == 0
+                    dev.run_all([quant.q4_0_rows_job(quant.q4_0_rows_pipeline(dev, rpt)?, wb, xb, orr, nb, 1, rows, tw, rpt)])?
+                elif fmt == 1
+                    dev.run_all([quant.q8_0_rows_job(quant.q8_0_rows_pipeline(dev, rpt)?, wb, xb, orr, nb, 1, rows, tw, rpt)])?
+                else
+                    dev.run_all([quant.q4_k_rows_job(quant.q4_k_rows_pipeline(dev, rpt)?, wb, xb, orr, nb, 1, rows, tw, rpt)])?
+                assert(orr.read_sums(n) == want, "format {fmt}: sums of {rpt} rows a thread differ for {t} tokens")
+                if fmt == 1
+                    ofl := dev.buffer(n * 4)?
+                    dev.run_all([quant.q8_0_rows_job(quant.q8_0_rows_f_pipeline(dev, rpt)?, wb, xb, ofl, nb, 1, rows, tw, rpt)])?
+                    assert(ofl.read_sums(n) == want, "format 1: float sums of {rpt} rows a thread differ for {t} tokens")
+    print("gpu quant ok")
