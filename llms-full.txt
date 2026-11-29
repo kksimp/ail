@@ -1458,3 +1458,53 @@ fn main()
     by_count := counts.keys().sorted(by: |k| -counts[k])
     print(by_count)
 ```
+
+## read a large file in chunks
+Words: read file chunks buffer stream large big binary read_into reuse fixed size blocks bytes at a time
+
+`r.read_into(mut buf, n)?` (experimental) replaces the contents of a `List[u8]`
+the caller keeps with up to `n` bytes and returns the count, 0 at the end, so
+the loop makes no new buffer for each chunk (std.file.12). `r.read(n)?` gives a
+new `bytes` each time and shares the same position.
+
+```ail
+use std.file
+
+fn main() !
+    path := "{fs.temp_dir()}/how-to-chunks.bin"
+    fs.write_bytes(path, bytes.zeros(600000))?
+    mut r := file.open(path)?
+    mut buf := List[u8]()
+    mut total := 0
+    while true
+        n := r.read_into(mut buf, 262144)?
+        if n == 0
+            break
+        total += n
+    r.close()
+    fs.remove(path)?
+    print(total)
+```
+
+## dot product of 8-bit or 4-bit weights
+Words: dot product quantized int8 i8 u8 4-bit nibble packed weights activations bytes GGUF Q4_0 Q8_0 Q4_K integer sum kernel
+
+On two `bytes`, `w.dot_i8(x)` is the exact `int` sum of the signed products and
+`w.dot_u8i8(x)` reads `w` as unsigned (type.bytes.19). `w.dot_u4i8(x)`
+(experimental) takes 4-bit weights packed two to a byte against `2 * w.len()`
+activations: low nibbles meet the first half of `x`, high nibbles the second
+(type.bytes.23). A slice such as `w[a..b]` is read in place. Lengths that do not
+match trap. A row of GGUF blocks is one call, `w.dot_q4_0(x)`, `dot_q8_0` or
+`dot_q4_k`, giving one sum a block (type.bytes.25); the caller multiplies in
+the scales.
+
+```ail
+fn main()
+    w := b"\x01\x02\xff\x80"
+    x := b"\x03\x04\x05\x02"
+    print(w.dot_i8(x))
+    print(w.dot_u8i8(x))
+    print(w[..2].dot_i8(x[2..]))
+    packed := b"\x21\x43"
+    print(packed.dot_u4i8(x))
+```
