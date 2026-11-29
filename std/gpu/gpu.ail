@@ -537,3 +537,17 @@ pub fn Library.pipeline(self, dev Device, entry str) Pipeline ! GpuError
             pso: pso,
             width: msg0(pso, "maxTotalThreadsPerThreadgroup"),
         )
+
+## The kernel of `Device.u4i8_pipeline_simd` (std.gpu.9): one SIMD group of 32 threads for one row, one lane for one 16-byte
+## chunk at a time, so a row is read in runs of 512 bytes; the chunks of a group (`g / 16` of them, a power of two up to 32)
+## are added with `simd_shuffle_xor` and the first of them writes the group's sum. `tw` is 1.
+U4I8_SIMD_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int dot4(uint wv, uint xl, uint xh) \{\n    uint wl = wv & 0x0F0F0F0Fu;\n    uint wh = (wv >> 4) & 0x0F0F0F0Fu;\n    int4 a = int4(as_type<uchar4>(wl)) * int4(as_type<char4>(xl)) + int4(as_type<uchar4>(wh)) * int4(as_type<char4>(xh));\n    return a.x + a.y + a.z + a.w;\n}\nkernel void u4i8_simd(device const uchar* w [[buffer(0)]], device const uint4* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& rb [[buffer(3)]], constant int& g [[buffer(4)]], constant int& r0 [[buffer(5)]], constant int& groups [[buffer(6)]], constant int& tw [[buffer(7)]], uint i [[thread_position_in_grid]]) \{\n    uint lane = i % 32u;\n    uint r = i / 32u;\n    ulong row = ulong(r) + ulong(r0);\n    device const uint4* wp = (device const uint4*)(w + row * ulong(rb));\n    uint cpg = uint(g) / 16u;\n    uint nch = uint(rb) / 16u;\n    for (uint base = 0; base < nch; base += 32u) \{\n        uint ch = base + lane;\n        int acc = 0;\n        uint group = ch / cpg;\n        if (ch < nch) \{\n            uint k = ch % cpg;\n            uint4 wv = wp[ch];\n            uint4 lo = xt[group * 2u * cpg + k];\n            uint4 hi = xt[group * 2u * cpg + cpg + k];\n            acc = dot4(wv.x, lo.x, hi.x) + dot4(wv.y, lo.y, hi.y) + dot4(wv.z, lo.z, hi.z) + dot4(wv.w, lo.w, hi.w);\n        }\n        for (uint s = 1; s < cpg; s <<= 1)\n            acc += simd_shuffle_xor(acc, s);\n        if (ch < nch && (ch % cpg) == 0)\n            out[r * uint(groups) + group] = acc;\n    }\n}\n"
+
+## The pipeline of the SIMD-group `block_u4i8` kernel for one lane (std.gpu.9), to run with `gpu.u4i8_simd_job`: `tw` 1,
+## `g` a power of two from 16 to 512 (so `rb` is a multiple of 16).
+pub fn Device.u4i8_pipeline_simd(self) Pipeline ! GpuError
+    self.pipeline(U4I8_SIMD_MSL, "u4i8_simd")
+
+## The dispatch of `Device.u4i8_pipeline_simd` (std.gpu.9): the arguments of `gpu.u4i8_job` with `tw` 1; one SIMD group a row.
+pub fn u4i8_simd_job(p Pipeline, w Buffer, xt Buffer, out Buffer, rb int, g int, r0 int, r1 int) Job
+    Job(p: p, bufs: [w, xt, out], consts: [rb, g, r0, rb / g, 1], n: (r1 - r0) * 32)

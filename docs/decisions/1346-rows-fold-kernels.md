@@ -1,0 +1,46 @@
+# 1346. `ys.rows_u4i8`, `rows_q4_0`, `rows_q8_0` and `rows_q4_k`: the finished float of a row from the block kernels
+
+- **Status:** Accepted (experimental in 0.3)
+- **Date:** 2026-11-29
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority (kksimp/ail#1698 item 1, #1687; ail-llm's ranked list, item 2)
+- **Topic:** 04 — Types
+- **Spec rules:** [type.bytes.32](../spec/04-types.md), [type.bytes.33](../spec/04-types.md)
+- **Relates to:** [ADR 1343](1343-fold-planes.md), [ADR 1333](1333-bytes-block-nibble-product.md), [ADR 1344](1344-block-q-multi-token.md)
+
+## Context
+
+After `block_u4i8` or `block_q*` a model runner reads the integer sums back, multiplies each group's sum with its scales
+and adds the groups of a row in order: about a quarter of a decode token and four fifths of a prompt product. `fold_planes`
+(ADR 1343) removed the checked reads of the digit planes but still returns the sums to AIL, which then loads two
+half-precision scales a group, converts them and does the float arithmetic with bounds checks.
+
+## Decision
+
+- **Four methods on a `List[float]`, each pushing `(r1 - r0) * k` floats** (`k` tokens, the token the faster index) after
+  the elements already there: `ys.rows_u4i8(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` and
+  `ys.rows_q4_0 / rows_q8_0 / rows_q4_k(w, xt, sx, cx, nb, r0, r1)`. The block kernel of the matching `block_*` method runs
+  a few rows at a time into a scratch list that never leaves the runtime (it stays in the first-level cache), and each row's
+  groups are folded in order in `float`, one rounded multiply or add at a time, no fused multiply-add, so the bits are the
+  same on x86-64 and ARM64 and the integer sums are the ones of `block_*`.
+- **The expressions** are the ones ail-llm computes today. `d`, `s`, `b`, `dmin` are half-precision numbers widened
+  exactly. With `cx` empty the token's three digit planes are lanes `3j..3j+2` and `v = s0 + 256 * s1 + 65536 * s2`
+  (wrapping, as `fold_planes`); with `cx` the same length as `sx` one lane a token.
+  - MLX, 3 planes: `acc += s * sx * v + b * xs`; 1 plane: `acc += s * (sx * v + cx) + b * xs`; `s` and `b` the two bytes
+    at `2 * (row * groups + group)` of `sc` and `bi`.
+  - Q4_0 and Q8_0, 3 planes: `acc += d * sx * v`; 1 plane: `acc += d * (sx * v + cx)`; `d` at the start of the block.
+  - Q4_K: `acc += sx * (d * sumi - dmin * summs)`; `d` and `dmin` the first two half-precision numbers of the super-block;
+    `cx` must be empty.
+  - `sx`, `cx`, `xs` hold a number for each group and token, at `group * k + token`, `k = sx.len() / groups`.
+- **The runtime body is AIL** in the new file `compiler/rt/native/rows.ail`, calling `rt.bblock_u4i8` and `rt.bmq_run`
+  unchanged, so any kernel those dispatch to (sdot, VNNI, Metal later) is used with no change here.
+- **Assembled fold, one token, MLX** (`rt.vec_fold_mlx`, new files `compiler/x64/kernels_fold.ail` and `compiler/a64/kernels_fold.ail`, AIL definition in `rows.ail`): for `k == 1` the fold of two rows at a time is assembled on x86-64 (scalar AVX, two rows interleaved) and ARM64 (scalar `fmul`/`fadd`), with the scales widened in bulk by `vec_f16w` first. Same expressions and order as the AIL fold, so the same bits (checked on both targets, odd row counts included). On x86-64 the fold costs about 35% less than the AIL fold (1 plane, 2048 rows by 48 groups: kernel 217 us, whole call 410 us against 524 us with the caller's fold); it is still about as large as the kernel. A vector fold across rows needs strided gathers of the sums and scales and measured no cheaper on paper; the remaining cost is the widening and the serial adds.
+- Slices of a variable or a field as `w`, `sc`, `bi` are read in place. Traps are listed in `type.bytes.32` and `.33`.
+
+## Rejected alternatives
+
+- **The scales as a table the runner passes (`List[float]`, as ail-llm's `bf` today).** Two loads from a 512 KiB table a
+  group against two byte loads and an exact widening; the table is the caller's cache pressure.
+- **A fold inside the assembled kernels now.** It needs the scale conversion in assembly for two targets and would clash
+  with the sdot and VNNI kernel work going on in the same files; the fold reads sums that are hot in cache. Left for a
+  follow-up if profiles ask.
+- **Returning the sums as before and a separate fold** (`fold_planes` generalised): the caller keeps the sums in AIL lists.
