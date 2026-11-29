@@ -28,10 +28,10 @@ runs two kernel passes, because only Q4_0, Q8_0 and Q4_K have block-sum kernels.
   rule IDs. One definition (`bk_block` in `compiler/rt/native/bdot_q.ail`) serves the row and the block forms.
 - Checked against the loops of `ggml`'s `dequantize_row_*` written out in `tests/native/run/bytes_kquants.ail` (weights decoded one at a
   time, sums by their definition) and against an independent Python port for fixed blocks. Experimental in 0.3; no new syntax.
-- Kernels: the AIL definitions run everywhere. `rt.vec_q6k` (the one-token Q6_K row) has an AVX2 kernel
-  (`compiler/x64/kernels_q6k.ail`) and `rt.vec_q6k_dp` an `sdot` kernel for ARM64 with the dot product instructions
-  (`compiler/a64/kernels_q6k.ail`, chosen by `dotprod_ok` as ADR 1344 does), each checked bit for bit against the definition.
-  ARM64 without `sdot`, the multi-token Q6_K kernels and the Q5_K, Q3_K and Q2_K kernels run the AIL definitions (correct,
+- Kernels: the AIL definitions run everywhere. `rt.vec_q6k` and `rt.vec_mq6k` (the 4, 8 and 16 token Q6_K block) have AVX2 kernels
+  (`compiler/x64/kernels_q6k.ail`), and `rt.vec_q6k_dp` and `rt.vec_mq6k_dp` `sdot` kernels for ARM64 with the dot product
+  instructions (`compiler/a64/kernels_q6k.ail`, chosen by `dotprod_ok` as ADR 1344 does), each checked bit for bit against the definition.
+  ARM64 without `sdot` and the Q5_K, Q3_K and Q2_K kernels run the AIL definitions (correct,
   slower); no speed target here.
 
 ## Rejected alternatives
