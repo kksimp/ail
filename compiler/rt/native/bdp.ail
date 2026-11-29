@@ -1,0 +1,58 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The dot-product forms of the block-sum kernels (ADR 1347, kksimp/ail#1698, #1647): `rt.vec_blk_u4i8_1_dp`, `_4_dp`,
+## `_8_dp`, `_16_dp`, `rt.vec_q40_dp`, `rt.vec_q80_dp` and `rt.vec_q4k_dp`. They are assembled on ARM64 with `sdot`
+## (compiler/a64/kernels_dp1.ail) and on x86-64 with AVX-VNNI `vpdpbusd` (compiler/x64/kernels_dp1.ail), and called only
+## where `dp_ok` is true; their AIL bodies are the definitions they
+## are checked against and what a target without the kernel runs. The integers are those of the kernels they
+## stand beside.
+
+## The runtime global caching `dotprod_ok` (ADR 1347): 0 not asked yet, 1 the CPU has the dot product instructions, 2 it
+## has not. Threads that ask at the same time store the same value.
+DOTPROD_OK := 72
+
+## True when the dot product kernels may run. `dotprod_ok` (bmq.ail) walks the process's auxiliary vector on Linux, so
+## the answer is kept in a global slot: a row of `sums_q4_0` is worth less time than that walk.
+fn dp_ok() bool
+    p := global(DOTPROD_OK)
+    mut v := load64(p)
+    if v == 0
+        mut ok := 0
+        if target() == 0
+            ok = vnni_ok()
+        else
+            ok = dotprod_ok()
+        v = if ok == 1 then 1 else 2
+        store64(p, v)
+    v == 1
+
+## 1 when the CPU has AVX-VNNI: assembled on x86-64 as a CPUID check (called once, `dp_ok` keeps the answer); the
+## other targets do not call it. The body is a loop, only so that the compiler does not take it for a constant and
+## fold the call away.
+fn vnni_ok() int
+    mut e := os_envp()
+    while load64(e) != 0
+        e += 8
+    0
+
+fn vec_blk_u4i8_1_dp(blk int)
+    bblock_loops(blk, 1)
+
+fn vec_blk_u4i8_4_dp(blk int)
+    bblock_loops(blk, 4)
+
+fn vec_blk_u4i8_8_dp(blk int)
+    bblock_loops(blk, 8)
+
+fn vec_blk_u4i8_16_dp(blk int)
+    bblock_loops(blk, 16)
+
+fn vec_q40_dp(p int, q int, nb int, out int)
+    vec_q40(p, q, nb, out)
+
+fn vec_q80_dp(p int, q int, nb int, out int)
+    vec_q80(p, q, nb, out)
+
+fn vec_q4k_dp(p int, q int, nb int, out int)
+    vec_q4k(p, q, nb, out)
