@@ -1,0 +1,68 @@
+# ADR 1346: `rows_u4i8` against `block_u4i8` plus the fold a caller writes (a half-precision table for the scales), one token.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main()
+    rows := 2048
+    rb := 768
+    g := 16
+    gpr := rb / g
+    w := noise(rows * rb, 7)
+    mut sl := List[u8]()
+    for i in 0..rows * gpr
+        sl.push_f16_le(0.01 + (i % 7).to_float() * 0.003)
+    sc := bytes.from_list(sl)
+    bi := sc
+    for planes in [1, 3]
+        mut acts := noise(0, 1)
+        for t in 0..planes
+            acts = acts.concat(noise(2 * rb, 100 + t))
+        xt := acts.block_i8(2 * rb)
+        sx := [0.01 * (h % 5 + 1).to_float() for h in 0..gpr]
+        xs := [0.1 * (h % 3).to_float() for h in 0..gpr]
+        cx := if planes == 1 then [0.5 for _h in 0..gpr] else []
+        bf := [bytes.from_list([(i & 255).to_u8(), (i >> 8).to_u8()]).f16_le(0) for i in 0..65536]
+        mut out := List[int]()
+        mut ys := List[float]()
+        mut best_k := 1000000000000
+        mut best_f := 1000000000000
+        mut best_r := 1000000000000
+        for _rep in 0..25
+            t0 := time.mono_ns()
+            for a in 0..rows / 128
+                out.block_u4i8(w, xt, rb, g, a * 128, a * 128 + 128)
+            t1 := time.mono_ns()
+            ys.clear()
+            for a in 0..rows / 128
+                out.block_u4i8(w, xt, rb, g, a * 128, a * 128 + 128)
+                tw := out.len() / (128 * gpr)
+                mut o := 0
+                for r in a * 128..a * 128 + 128
+                    mut acc := 0.0
+                    for h in 0..gpr
+                        s := bf[sc.u16_le(2 * (r * gpr + h))]
+                        z := bf[bi.u16_le(2 * (r * gpr + h))]
+                        if planes == 1
+                            acc += s * (sx[h] * out[o].to_float() + cx[h]) + z * xs[h]
+                        else
+                            v := out[o].wrapping_add(out[o + 1] << 8).wrapping_add(out[o + 2] << 16)
+                            acc += s * sx[h] * v.to_float() + z * xs[h]
+                        o += tw
+                    ys.push(acc)
+            t2 := time.mono_ns()
+            mut zs := List[float]()
+            for a in 0..rows / 128
+                zs.rows_u4i8(w, sc, bi, xt, sx, cx, xs, rb, g, a * 128, a * 128 + 128)
+            t3 := time.mono_ns()
+            if zs.len() != ys.len() or zs[7] != ys[7]
+                print("MISMATCH")
+            best_k = best_k.min(t1 - t0)
+            best_f = best_f.min(t2 - t1)
+            best_r = best_r.min(t3 - t2)
+        print("planes {planes}: kernel {best_k / 1000} us, kernel + AIL fold {best_f / 1000} us, rows_u4i8 {best_r / 1000} us")

@@ -28,9 +28,12 @@ runs two kernel passes, because only Q4_0, Q8_0 and Q4_K have block-sum kernels.
   rule IDs. One definition (`bk_block` in `compiler/rt/native/bdot_q.ail`) serves the row and the block forms.
 - Checked against the loops of `ggml`'s `dequantize_row_*` written out in `tests/native/run/bytes_kquants.ail` (weights decoded one at a
   time, sums by their definition) and against an independent Python port for fixed blocks. Experimental in 0.3; no new syntax.
-- Kernels: the AIL definitions run everywhere. `rt.vec_q6k` (the one-token Q6_K row) also has an AVX2 kernel
-  (`compiler/x64/kernels_q6k.ail`), checked bit for bit against the definition. ARM64 NEON kernels, the multi-token Q6_K kernels
-  and the Q5_K, Q3_K and Q2_K kernels are not done: ARM64 runs the AIL definitions (correct, slower), no speed target here.
+- Kernels: the AIL definitions run everywhere. `rt.vec_q6k` and `rt.vec_mq6k` (the 4, 8 and 16 token Q6_K block) have AVX2 kernels
+  (`compiler/x64/kernels_q6k.ail`), and `rt.vec_q6k_dp` and `rt.vec_mq6k_dp` `sdot` kernels for ARM64 with the dot product
+  instructions (`compiler/a64/kernels_q6k.ail`, chosen by `dotprod_ok` as ADR 1344 does), the AVX2 ones checked bit for bit against the definition here, the ARM64 ones on the Mac gate.
+  Q3_K has AVX2 row and block kernels (`compiler/x64/kernels_kq.ail`); Q5_K and Q2_K have AVX2 kernels that weight the group sums by the scales and mins and give `sumi` and `summs`
+  directly (an AIL fold was 5 to 8 GMAC/s; the kernels reach about 50 GMAC/s at 16 tokens). The same three have `sdot` kernels for ARM64
+  (`compiler/a64/kernels_kq.ail`). ARM64 without `sdot` runs the AIL definitions (correct, slower); no speed target here.
 
 ## Rejected alternatives
 
