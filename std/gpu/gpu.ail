@@ -276,9 +276,11 @@ pub struct Job
     pub bufs List[Buffer]
     pub consts List[int]
     pub n int
+    ## Threads in a threadgroup; 0 is the widest the pipeline allows up to `n` (std.gpu.10).
+    pub tg int = 0
 
 ## Encodes one dispatch of `p` into `cmd` (a command buffer), after the dispatches already there.
-fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int], n int)
+fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int], n int, tg int)
     unsafe
         enc := msg0(cmd, "computeCommandEncoder")
         msg1(enc, "setComputePipelineState:", p.pso)
@@ -294,7 +296,7 @@ fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int],
         grid.offset(1).write(1)
         grid.offset(2).write(1)
         group := mem.alloc(3, 0)
-        group.write(p.width.min(n))
+        group.write(if tg > 0 then tg else p.width.min(n))
         group.offset(1).write(1)
         group.offset(2).write(1)
         msg2(enc, "dispatchThreads:threadsPerThreadgroup:", addr_int(grid), addr_int(group))
@@ -320,7 +322,7 @@ pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) 
         return
     unsafe
         cmd := msg0(self.queue, "commandBuffer")
-        self.encode(cmd, p, bufs, consts, n)
+        self.encode(cmd, p, bufs, consts, n, 0)
         self.finish(cmd)?
 
 ## Runs every job of `jobs` in order in one command buffer and waits once (std.gpu.7). A dispatch sees what
@@ -331,7 +333,9 @@ pub fn Device.run_all(self, jobs List[Job]) ! GpuError
         mut some := false
         for j in jobs
             if j.n > 0
-                self.encode(cmd, j.p, j.bufs, j.consts, j.n)
+                if j.tg > j.p.width
+                    return GpuError(why: "std.gpu.10: a threadgroup of {j.tg} threads, but the pipeline allows {j.p.width}")
+                self.encode(cmd, j.p, j.bufs, j.consts, j.n, j.tg)
                 some = true
         if not some
             return
@@ -465,3 +469,57 @@ U4I8_1_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int dot4(
 ## (and so `rb`); use it with `gpu.u4i8_job` in place of `Device.u4i8_pipeline` there.
 pub fn Device.u4i8_pipeline_1(self) Pipeline ! GpuError
     self.pipeline(U4I8_1_MSL, "u4i8_1")
+
+## Writes `xs` to the start of the buffer as binary64, 8 bytes a number (std.gpu.10): the bits a `ulong` kernel reads.
+pub fn Buffer.write_f64(self, xs List[float])
+    mut l := List[u8]()
+    l.push_f64s_le(xs)
+    self.put(l)
+
+## The first `n` binary64 numbers of the buffer, as a kernel of std.gpu.10 wrote them.
+pub fn Buffer.read_f64(self, n int) List[float]
+    unsafe
+        copy_out(self.base, n * 8).f64s_le(0, n)
+
+## The low and high 32-bit halves of the bits of `x`, as the two constants a kernel puts back together (std.gpu.10).
+pub fn f64_halves(x float) List[int]
+    mut l := List[u8]()
+    l.push_f64_le(x)
+    b := bytes.from_list(l)
+    [b.i32_le(0), b.i32_le(4)]
+
+## A compiled MSL source with many kernels (std.gpu.10): `Library.pipeline` makes a pipeline of each without
+## compiling the source again.
+pub struct Library
+    lib int
+
+## Compiles the MSL `source` once (std.gpu.4).
+pub fn Device.library(self, source str) Library ! GpuError
+    unsafe
+        err := mem.alloc(1, 0)
+        opts := compile_options()
+        lib := msg3(self.dev, "newLibraryWithSource:options:error:", ns_string(source), opts, addr_int(err))
+        if opts != 0
+            msg0(opts, "release")
+        if lib == 0
+            text := error_text(err.read())
+            mem.free(err)
+            return GpuError(why: "std.gpu.4: {text}")
+        mem.free(err)
+        Library(lib: lib)
+
+## The pipeline of kernel `entry` of the library (std.gpu.4). It holds its own reference: `Pipeline.release` is safe.
+pub fn Library.pipeline(self, dev Device, entry str) Pipeline ! GpuError
+    unsafe
+        func := msg1(self.lib, "newFunctionWithName:", ns_string(entry))
+        if func == 0
+            return GpuError(why: "std.gpu.4: no kernel named `{entry}`")
+        err := mem.alloc(1, 0)
+        pso := msg2(dev.dev, "newComputePipelineStateWithFunction:error:", func, addr_int(err))
+        if pso == 0
+            text := error_text(err.read())
+            mem.free(err)
+            return GpuError(why: "std.gpu.4: {text}")
+        mem.free(err)
+        msg0(self.lib, "retain")
+        Pipeline(lib: self.lib, func: func, pso: pso, width: msg0(pso, "maxTotalThreadsPerThreadgroup"))
