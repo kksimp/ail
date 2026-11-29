@@ -1,11 +1,14 @@
-## std.file (spec std.file.1-9, ADR 1071): streaming file handles. A `Reader`
-## reads a file a piece at a time (bytes, an exact count, lines) and a `Writer`
-## buffers what is written and puts it in the file in large steps. Both are
-## written over `std.fs` (`read_range`, `write_at`, `append_bytes`), so they
-## behave the same on macOS, Linux and Windows and hold no operating-system
-## resource: a handle that is never closed cannot leak a descriptor, and a file
-## can be renamed or removed while a handle names it. A handle remembers its
-## path, so a failure's `fs.IoError` is the one `std.fs` gives (`std.err.1`).
+## std.file (spec std.file.1-11, ADR 1071, ADR 1341): streaming file handles. A
+## `Reader` reads a file a piece at a time (bytes, an exact count, lines) and a
+## `Writer` buffers what is written and puts it in the file in large steps. Each
+## handle holds one descriptor from its open to its end (`fs.fd_open`,
+## `fs.fd_read`, `fs.fd_write`, `fs.fd_close`), so a stream pays one open, not
+## one per part: on a Mac an open and close of a written file costs about a
+## millisecond. The descriptor is closed by `close` and by `drop` on every path
+## out of the handle's scope (`own.uniq.3`), so a handle cannot leak one. As
+## with any open file, a handle keeps the file it opened when the path is
+## renamed, removed or replaced meanwhile. A handle remembers its path, so a
+## failure's `fs.IoError` is the one `std.fs` gives (`std.err.1`).
 ##
 ## Both types are `unique` (`own.uniq.1`): a handle is never copied, so two
 ## variables cannot hold two positions in one stream. A `Writer`'s `drop` flushes
@@ -13,8 +16,16 @@
 ## `drop` cannot report a failure: call `close` or `flush` to see it.
 use std.fs
 
-## Bytes a `Reader` fetches at once, and a `Writer` buffers before it writes.
+## Bytes a `Reader` first fetches at once, and a `Writer` buffers before it
+## writes. A `Reader` that keeps reading in order fetches more each time, up to
+## `MAX_CHUNK`, so a long file costs few opens.
 CHUNK := 65536
+
+## A read of this many bytes or more goes to the file in one piece.
+DIRECT := 262144
+
+## The most one fetch of a sequential `Reader` takes.
+MAX_CHUNK := 1048576
 
 ## `parts` joined, pairwise so each byte is copied about log2(count) times.
 fn join(parts List[bytes]) bytes
@@ -41,13 +52,16 @@ fn line_text(b bytes) str
 ## A file open for reading (std.file.1).
 pub unique struct Reader
     path str
+    fd int
     base int
     buf bytes
     at int
+    chunk int
 
 ## A file open for writing (std.file.6).
 pub unique struct Writer
     path str
+    fd int
     appending bool
     pos int
     parts List[bytes]
@@ -56,44 +70,77 @@ pub unique struct Writer
 ## Opens `path` for reading at its start (std.file.1). Fails like
 ## `fs.read_range`: `not_found`, `permission` or `is_dir`.
 pub fn open(path str) Reader ! fs.IoError
-    first := fs.read_range(path, 0, CHUNK)?
-    Reader(path: path, base: 0, buf: first, at: 0)
+    fd := fs.fd_open(path, 0)?
+    # A failure of the first read drops `r`, which closes the descriptor.
+    mut r := Reader(path: path, fd: fd, base: 0, buf: b"", at: 0, chunk: CHUNK)
+    r.fill(0)?
+    r.chunk = CHUNK
+    r
 
 ## Fetches the next chunk after the one held.
-fn Reader.fill(mut self) ! fs.IoError
+fn Reader.fill(mut self, want int) ! fs.IoError
     next := self.base + self.buf.len()
-    self.buf = fs.read_range(self.path, next, CHUNK)?
+    size := if want > self.chunk then want else self.chunk
+    self.buf = fs.fd_read(self.fd, self.path, next, size)?
     self.base = next
     self.at = 0
+    if self.chunk < MAX_CHUNK
+        self.chunk *= 2
 
 ## Up to `n` bytes from the position; fewer only when the file ends, and an
 ## empty `bytes` at its end (std.file.2). A negative `n` traps.
 pub fn Reader.read(mut self, n int) bytes ! fs.IoError
-    requires n >= 0
-    mut parts := List[bytes]()
-    mut need := n
-    while need > 0
-        if self.at >= self.buf.len()
-            self.fill()?
-            if self.buf.len() == 0
-                break
-        avail := self.buf.len() - self.at
-        take := if avail < need then avail else need
-        parts.push(self.buf[self.at..self.at + take])
-        self.at += take
-        need -= take
-    join(parts)
+    if n < 0
+        unreachable("std.file.2: Reader.read needs n >= 0, got {n}")
+    avail := self.buf.len() - self.at
+    if n <= avail
+        out := self.buf[self.at..self.at + n]
+        self.at += n
+        return out
+    pos := self.base + self.at
+    if n >= DIRECT
+        # A large read is one read of exactly what is asked from the position,
+        # with no copy after it: what the buffer already holds is read again
+        # from the file, which is cheaper than joining, and the kernel sees one
+        # sequential stream (std.file.2).
+        rest := fs.fd_read(self.fd, self.path, pos, n)?
+        self.base = pos
+        self.buf = rest
+        self.at = rest.len()
+        return rest
+    head := self.buf[self.at..self.buf.len()]
+    self.at = self.buf.len()
+    need := n - head.len()
+    self.fill(need)?
+    take := if need < self.buf.len() then need else self.buf.len()
+    self.at = take
+    if head.len() == 0
+        return self.buf[0..take]
+    head + self.buf[0..take]
 
 ## Exactly `n` bytes, or `none` when fewer remain; then the position is
 ## unchanged, so a reader that follows a growing file can try again (std.file.3).
 pub fn Reader.read_exact(mut self, n int) bytes? ! fs.IoError
-    requires n >= 0
-    start := self.tell()
-    got := self.read(n)?
+    if n < 0
+        unreachable("std.file.3: Reader.read_exact needs n >= 0, got {n}")
+    avail := self.buf.len() - self.at
+    if n <= avail
+        out := self.buf[self.at..self.at + n]
+        self.at += n
+        return out
+    # One read from the position of at least a chunk; the buffer is replaced
+    # only when `n` bytes came, so a short read leaves the position as it was.
+    pos := self.base + self.at
+    size := if n > self.chunk then n else self.chunk
+    got := fs.fd_read(self.fd, self.path, pos, size)?
     if got.len() < n
-        self.seek(start)
         return none
-    got
+    self.base = pos
+    self.buf = got
+    self.at = n
+    if got.len() == n
+        return got
+    got[0..n]
 
 ## The next line without its `\n` or `\r\n`, or `none` at the end of the file.
 ## A last line with no ending is returned too (std.file.4).
@@ -107,11 +154,11 @@ pub fn Reader.read_complete_line(mut self) str? ! fs.IoError
     self.line(true)?
 
 fn Reader.line(mut self, complete bool) str? ! fs.IoError
-    start := self.tell()
+    start := self.base + self.at
     mut parts := List[bytes]()
     while true
         if self.at >= self.buf.len()
-            self.fill()?
+            self.fill(0)?
             if self.buf.len() == 0
                 break
         size := self.buf.len()
@@ -125,7 +172,7 @@ fn Reader.line(mut self, complete bool) str? ! fs.IoError
         parts.push(self.buf[self.at..size])
         self.at = size
     if complete
-        self.seek(start)
+        self.goto(start)
         return none
     if parts.len() == 0
         return none
@@ -138,44 +185,70 @@ pub fn Reader.tell(self) int
 ## Moves the position to byte `pos`; a position past the end reads nothing
 ## until the file grows. A negative `pos` traps (std.file.5).
 pub fn Reader.seek(mut self, pos int)
-    requires pos >= 0
+    if pos < 0
+        unreachable("std.file.5: Reader.seek needs pos >= 0, got {pos}")
+    self.goto(pos)
+
+## `seek` without its contract: the readers inside this module use it, so a
+## precondition is not checked in the middle of a method that holds the handle.
+fn Reader.goto(mut self, pos int)
     if pos >= self.base and pos <= self.base + self.buf.len()
         self.at = pos - self.base
     else
         self.base = pos
         self.buf = b""
         self.at = 0
+        self.chunk = CHUNK
 
 ## The file's size now, in bytes (std.file.5).
 pub fn Reader.size(self) int ! fs.IoError
     m := fs.metadata(self.path)?
     m.size
 
-## Ends the reader (std.file.1). Dropping it does the same.
-pub fn Reader.close(move self)
-    return
+## Ends the reader (std.file.1): the descriptor is closed now, and a second
+## `close` does nothing. A read after `close` fails with `fs.IoError`.
+pub fn Reader.close(mut self)
+    if self.fd >= 0
+        fs.fd_close(self.fd)
+        self.fd = -1
+
+impl Drop for Reader
+    fn drop(mut self)
+        if self.fd >= 0
+            fs.fd_close(self.fd)
 
 ## Creates the file, or empties it, and opens it for writing at byte 0
 ## (std.file.6).
 pub fn create(path str) Writer ! fs.IoError
-    fs.write_bytes(path, b"")?
-    Writer(path: path, appending: false, pos: 0, parts: List[bytes](), held: 0)
+    fd := fs.fd_open(path, 1)?
+    Writer(path: path, fd: fd, appending: false, pos: 0, parts: List[bytes](), held: 0)
 
 ## Opens the file for adding at its end, creating it when missing (std.file.6).
 ## Each flush is one append, so several writers may add to one file.
 pub fn append(path str) Writer ! fs.IoError
-    fs.append_bytes(path, b"")?
+    fd := fs.fd_open(path, 3)?
+    # A failure of `metadata` drops `w`, which closes the descriptor.
+    mut w := Writer(path: path, fd: fd, appending: true, pos: 0, parts: List[bytes](), held: 0)
     m := fs.metadata(path)?
-    Writer(path: path, appending: true, pos: m.size, parts: List[bytes](), held: 0)
+    w.pos = m.size
+    w
 
 ## Opens the file for writing at byte 0 without emptying it, creating it when
 ## missing: `seek` then patches it in place (std.file.6).
 pub fn update(path str) Writer ! fs.IoError
-    fs.append_bytes(path, b"")?
-    Writer(path: path, appending: false, pos: 0, parts: List[bytes](), held: 0)
+    fd := fs.fd_open(path, 2)?
+    Writer(path: path, fd: fd, appending: false, pos: 0, parts: List[bytes](), held: 0)
 
 ## Adds `data` to the buffer; at 64 KiB held, the buffer is written (std.file.7).
 pub fn Writer.write_bytes(mut self, data bytes) ! fs.IoError
+    if data.len() >= CHUNK
+        # A part of a chunk or more goes out as it is, after what is buffered,
+        # with no join; on a failure it stays buffered like the rest.
+        self.flush()?
+        self.parts.push(data)
+        self.held += data.len()
+        self.flush()?
+        return
     self.parts.push(data)
     self.held += data.len()
     if self.held >= CHUNK
@@ -194,11 +267,11 @@ pub fn Writer.write_line(mut self, text str) ! fs.IoError
 pub fn Writer.flush(mut self) ! fs.IoError
     if self.held == 0
         return
-    data := join(self.parts)
+    data := if self.parts.len() == 1 then self.parts[0] else join(self.parts)
     if self.appending
-        fs.append_bytes(self.path, data)?
+        fs.fd_write(self.fd, self.path, -1, data)?
     else
-        fs.write_at(self.path, self.pos, data)?
+        fs.fd_write(self.fd, self.path, self.pos, data)?
     self.pos += data.len()
     self.parts = List[bytes]()
     self.held = 0
@@ -218,15 +291,27 @@ pub fn Writer.tell(self) int
 ## end leaves zero bytes between. A negative position, or any `seek` on a writer
 ## made by `append`, traps (std.file.8).
 pub fn Writer.seek(mut self, to int) ! fs.IoError
-    requires to >= 0 and not self.appending
+    if to < 0 or self.appending
+        unreachable("std.file.8: Writer.seek needs to >= 0 and a writer not made by append")
     self.flush()?
     self.pos = to
 
-## Flushes the writer, reporting a failure (std.file.9); a second call does nothing.
+## Flushes the writer and closes its descriptor, reporting a failure (std.file.9);
+## a second call does nothing. After a failed flush the descriptor stays open and
+## the bytes stay buffered, so `close` can be tried again.
 pub fn Writer.close(mut self) ! fs.IoError
     self.flush()?
+    self.release()
+
+## Closes the descriptor once.
+fn Writer.release(mut self)
+    if self.fd >= 0
+        fs.fd_close(self.fd)
+        self.fd = -1
 
 impl Drop for Writer
     fn drop(mut self)
         self.flush() else err
+            self.release()
             return
+        self.release()

@@ -1,0 +1,233 @@
+## Keeping std.lane values in vector registers (ADR 1332). `lower_lane.ail` lowers a lane operation to `lpack` of the
+## four words of each operand, a vector op and four `lext` of the result, and scalar replacement turns each lane
+## struct into four `int` values, in block parameters too. Two rewrites then remove the words between operations:
+##
+## - an `lpack` of the four `lext` of one vector, in order, is that vector;
+## - four consecutive block parameters whose only uses are `lpack`s of exactly those four, and whose values on every
+##   incoming edge are the four `lext` of one vector (or are packed on that edge), become one `Vec4` parameter (a
+##   loop-carried lane value).
+##
+## The `lext` that nothing reads any more are then removed. Each round can make the next one possible (a packed
+## parameter is a vector that a later `lpack` of `lext` reads), so the rounds repeat until nothing changes.
+
+fn lf_resolve(alias Map[int, int], v int) int
+    mut x := v
+    while alias.contains(x)
+        x = alias[x]
+    x
+
+## Every use of a value in `alias` gets its target, and an `lpack` that is in `alias` is dropped.
+fn lf_apply(mut f Func, alias Map[int, int])
+    for b in 0..f.blocks.len()
+        mut kept := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "lpack" and alias.contains(i.dst)
+                continue
+            kept.push(i.with_args([lf_resolve(alias, a) for a in i.operands()]))
+        f.blocks[b].insts = kept
+        mut t := f.blocks[b].term
+        if t.cond >= 0
+            t.cond = lf_resolve(alias, t.cond)
+        if t.value >= 0
+            t.value = lf_resolve(alias, t.value)
+        for e in 0..t.args.len()
+            t.args[e] = [lf_resolve(alias, a) for a in t.args[e]]
+        f.blocks[b].term = t
+
+## For each `lext` result: the vector and the lane it reads.
+fn lf_exts(f Func) Map[int, (int, int)]
+    mut m := Map[int, (int, int)]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op == "lext"
+                m[i.dst] = (i.arg(0), i.imm)
+    m
+
+## The vector that `ws` (four values) are the lanes 0 to 3 of, or -1.
+fn lf_whole(exts Map[int, (int, int)], ws List[int]) int
+    if ws.len() != 4
+        return -1
+    mut v := -1
+    for k in 0..4
+        e := exts.get(ws[k]) else return -1
+        if e.1 != k
+            return -1
+        if k == 0
+            v = e.0
+        elif e.0 != v
+            return -1
+    v
+
+## `lpack` of the lanes of one vector is that vector. Whether anything changed.
+fn lf_packs(mut f Func) bool
+    exts := lf_exts(f)
+    mut alias := Map[int, int]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op == "lpack"
+                v := lf_whole(exts, [lf_resolve(alias, a) for a in i.operands()])
+                if v >= 0
+                    alias[i.dst] = lf_resolve(alias, v)
+    if alias.len() == 0
+        return false
+    lf_apply(mut f, alias)
+    true
+
+## The `lpack` instructions of the function that read exactly `ps`.
+fn lf_packs_of(f Func, ps List[int]) List[int]
+    mut out := List[int]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op == "lpack" and i.operands() == ps
+                out.push(i.dst)
+    out
+
+## The blocks that use a value of `ps` other than as the operands of an `lpack` of exactly `ps`.
+fn lf_use_blocks(f Func, ps List[int]) List[int]
+    mut out := List[int]()
+    for b in 0..f.blocks.len()
+        mut used := false
+        for i in f.blocks[b].insts
+            if i.op == "lpack" and i.operands() == ps
+                continue
+            for a in i.operands()
+                if ps.contains(a)
+                    used = true
+        t := f.blocks[b].term
+        if t.cond >= 0 and ps.contains(t.cond)
+            used = true
+        if t.value >= 0 and ps.contains(t.value)
+            used = true
+        for e in t.args
+            for a in e
+                if ps.contains(a)
+                    used = true
+        if used
+            out.push(b)
+    out
+
+## In block `b`, `m` replaces each value it names.
+fn lf_subst_block(mut f Func, b int, m Map[int, int])
+    mut kept := List[Inst]()
+    for i in f.blocks[b].insts
+        kept.push(i.with_args([m.get(a) else a for a in i.operands()]))
+    f.blocks[b].insts = kept
+    mut t := f.blocks[b].term
+    if t.cond >= 0
+        t.cond = m.get(t.cond) else t.cond
+    if t.value >= 0
+        t.value = m.get(t.value) else t.value
+    for e in 0..t.args.len()
+        t.args[e] = [m.get(a) else a for a in t.args[e]]
+    f.blocks[b].term = t
+
+## The four parameters at `j` of block `b` as one `Vec4` parameter, if they are only ever packed. Whether it did.
+fn lf_phi(mut f Func, b int, j int) bool
+    ps := [f.blocks[b].params[j + k] for k in 0..4]
+    for p in ps
+        if f.vals[p].name() != "int"
+            return false
+    packs := lf_packs_of(f, ps)
+    if packs.len() == 0
+        return false
+    ubs := lf_use_blocks(f, ps)
+    exts := lf_exts(f)
+    f.vals.push(Ty.Vec4)
+    q := f.vals.len() - 1
+    for pb in 0..f.blocks.len()
+        mut t := f.blocks[pb].term
+        for e in 0..t.targets.len()
+            if t.targets[e] != b
+                continue
+            four := [t.args[e][j + k] for k in 0..4]
+            mut v := lf_whole(exts, four)
+            if v < 0
+                f.vals.push(Ty.Vec4)
+                v = f.vals.len() - 1
+                f.blocks[pb].insts.push(inst(v, "lpack", four))
+            mut args := List[int]()
+            for k in 0..t.args[e].len()
+                if k == j
+                    args.push(v)
+                elif k < j or k >= j + 4
+                    args.push(t.args[e][k])
+            t.args[e] = args
+        f.blocks[pb].term = t
+    mut np := List[int]()
+    for k in 0..f.blocks[b].params.len()
+        if k == j
+            np.push(q)
+        elif k < j or k >= j + 4
+            np.push(f.blocks[b].params[k])
+    f.blocks[b].params = np
+    # A block that reads a word of the parameter itself gets the word with an `lext` at its start.
+    for ub in ubs
+        mut words := Map[int, int]()
+        mut head := List[Inst]()
+        for k in 0..4
+            f.vals.push(Ty.Int)
+            x := f.vals.len() - 1
+            mut e := inst(x, "lext", [q])
+            e.imm = k
+            head.push(e)
+            words[ps[k]] = x
+        lf_subst_block(mut f, ub, words)
+        head.extend(f.blocks[ub].insts)
+        f.blocks[ub].insts = head
+    mut alias := Map[int, int]()
+    for pk in packs
+        alias[pk] = q
+    lf_apply(mut f, alias)
+    true
+
+## Loop-carried lane values: every block but the entry. Whether anything changed.
+fn lf_phis(mut f Func) bool
+    mut changed := false
+    for b in 1..f.blocks.len()
+        mut j := 0
+        while j + 4 <= f.blocks[b].params.len()
+            if lf_phi(mut f, b, j)
+                changed = true
+            else
+                j += 1
+    changed
+
+## The `lext` that nothing reads.
+fn lf_dead(mut f Func)
+    mut used := Set[int]()
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            for a in i.operands()
+                used.add(a)
+        t := f.blocks[b].term
+        if t.cond >= 0
+            used.add(t.cond)
+        if t.value >= 0
+            used.add(t.value)
+        for e in t.args
+            for a in e
+                used.add(a)
+    for b in 0..f.blocks.len()
+        mut kept := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "lext" and not used.contains(i.dst)
+                continue
+            kept.push(i)
+        f.blocks[b].insts = kept
+
+pub fn lane_fuse(mut f Func)
+    mut has := false
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op == "lpack" or i.op == "lext"
+                has = true
+    if not has
+        return
+    mut round := 0
+    while round < 6
+        round += 1
+        a := lf_packs(mut f)
+        c := lf_phis(mut f)
+        if not a and not c
+            break
+    lf_dead(mut f)

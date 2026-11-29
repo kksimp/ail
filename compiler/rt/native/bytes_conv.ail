@@ -206,19 +206,60 @@ fn bytes_conv_f32_bits(bits int) float
     loadf32(p)
 
 ## The IEEE half-precision float whose bits are the low 16 of `h`, widened
-## exactly (`b.f16_le(at)`, type.bytes.19): subnormals, infinities and NaN included.
+## exactly (`b.f16_le(at)`, type.bytes.20): subnormals, infinities and NaN included. Pure integer
+## arithmetic on the double's bits (no allocation): a normal number needs only its exponent rebiased,
+## a subnormal is its mantissa times 2^-24 (exact), and an exponent of 31 maps to a double's 2047.
 fn bytes_conv_f16_bits(h int) float
     e := h.shr(10).bit_and(31)
     m := h.bit_and(1023)
-    mut v := 0.0
+    s := h.shr(15).bit_and(1).shl(63)
     if e == 0
-        v = m.to_float() / 16777216.0
-    else
-        ex := if e == 31 then 255 else e + 112
-        v = bytes_conv_f32_bits(ex.shl(23).bit_or(m.shl(13)))
-    if h.shr(15).bit_and(1) == 1
-        return v * -1.0
-    v
+        v := m.to_float() * bits_float(999.shl(52))
+        return if s == 0 then v else v * -1.0
+    ex := if e == 31 then 2047 else e + 1008
+    bits_float(s.bit_or(ex.shl(52)).bit_or(m.shl(42)))
+
+## The bfloat16 whose bits are the low 16 of `h` (the high half of an `f32`), widened exactly
+## (`b.bf16_le(at)`, type.bytes.20), by the same arithmetic: a subnormal is its mantissa times 2^-133.
+fn bytes_conv_bf16_bits(h int) float
+    e := h.shr(7).bit_and(255)
+    m := h.bit_and(127)
+    s := h.shr(15).bit_and(1).shl(63)
+    if e == 0
+        v := m.to_float() * bits_float(890.shl(52))
+        return if s == 0 then v else v * -1.0
+    ex := if e == 255 then 2047 else e + 896
+    bits_float(s.bit_or(ex.shl(52)).bit_or(m.shl(45)))
+
+## `b.f16s_le(at, n)` and `b.bf16s_le(at, n)` (type.bytes.28, ADR 1331): the `n` numbers of 2 bytes each at `at`
+## in `b`, widened to a list of `float` (the caller checked the range). The whole runs of 8 go to a vector kernel, the rest is converted here.
+fn bytes_conv_halves(b str, at int, n int, brain bool) List[int]
+    xs := list_alloc(n, 8)
+    q := list_addr(xs)
+    d := load64(q + 16)
+    s := str_addr(b) + 16 + at
+    body := n / 8 * 8
+    if body > 0
+        if brain
+            vec_bf16w(s, d, body)
+        else
+            vec_f16w(s, d, body)
+    for i in body..n
+        h := load8(s + 2 * i) + load8(s + 2 * i + 1) * 256
+        storef(d + 8 * i, if brain then bytes_conv_bf16_bits(h) else bytes_conv_f16_bits(h))
+    store64(q, n)
+    xs
+
+## The `n` (a multiple of 8, not 0) half-precision numbers at `src` widened to doubles at `dst`: an assembled
+## kernel on x86-64 (`vcvtph2ps`) and ARM64 (`fcvtl`); this body is its definition. `vec_bf16w` is the same for
+## bfloat16.
+fn vec_f16w(src int, dst int, n int)
+    for i in 0..n
+        storef(dst + 8 * i, bytes_conv_f16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256))
+
+fn vec_bf16w(src int, dst int, n int)
+    for i in 0..n
+        storef(dst + 8 * i, bytes_conv_bf16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256))
 
 ## The IEEE half-precision bits (16, in an `int`) nearest to the double whose bits are `b`, ties to even,
 ## rounded once from the double (`xs.push_f16_le(x)`, type.bytes.21): overflow gives an infinity, a result

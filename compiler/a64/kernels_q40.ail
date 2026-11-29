@@ -1,0 +1,47 @@
+## The Q4_0 block-sum kernel of `bytes.dot_q4_0` (type.bytes.25, ADR 1336): `rt.vec_q40` of
+## compiler/rt/native/bdot_q.ail, whose AIL body is its definition. x0 = p, x1 = q, x2 = nb (not 0), x3 = out.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_q40_kernel(name str) bool
+    name == "rt.vec_q40"
+
+## A block a step: the 16 bytes of nibbles at `p + 2` are split (`and` with 0x0f in v4, `ushr` by 4), 8 (v5) is
+## taken off every nibble (`sub`, so each is in -8..7) and the signed bytes are multiplied by the 32 activations
+## (`smull`, `smull2`: halfwords) and added in pairs into word lanes (`sadalp`), exact; the four word lanes are summed
+## to a 64-bit number (`saddlv`) stored at `out`.
+pub fn gen_q40_kernel(mut a Asm, name str)
+    if name != "rt.vec_q40"
+        unreachable("a64: no kernel {name} yet")
+    a.vmovi_0f(4)
+    a.vmovi_08(5)
+    a.alu_ri("add", 0, 0, 2)
+    top := a.label()
+    a.bind(top)
+    a.ldr_q(16, 0, 0)
+    a.ldr_q(17, 1, 0)
+    a.ldr_q(18, 1, 16)
+    a.vzero(0)
+    a.vzero(1)
+    a.vand(19, 16, 4)
+    a.vushr16b(20, 16, 4)
+    a.vsub16b(19, 19, 5)
+    a.vsub16b(20, 20, 5)
+    a.vsmull8(21, 19, 17)
+    a.vsmull8_hi(22, 19, 17)
+    a.vsmull8(23, 20, 18)
+    a.vsmull8_hi(24, 20, 18)
+    a.vsadalp(0, 21)
+    a.vsadalp(1, 22)
+    a.vsadalp(0, 23)
+    a.vsadalp(1, 24)
+    a.vadd4s(0, 0, 1)
+    a.vsaddlv4s(0, 0)
+    a.fmov_xd(9, 0)
+    a.str(9, 3, 0)
+    a.alu_ri("add", 0, 0, 18)
+    a.alu_ri("add", 1, 1, 32)
+    a.alu_ri("add", 3, 3, 8)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()

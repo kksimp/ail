@@ -487,6 +487,8 @@ RT_ROOTS := [
     "rt.vec_axpyf",
     "rt.vec_escape",
     "rt.list_new_for",
+    "rt.list_news",
+    "rt.list_new_fors",
     "rt.fill",
 ]
 
@@ -2221,6 +2223,8 @@ fn Lower.lower_method(
         assoc_instance(recv, name)
         return struct_call("{a}.{name}", none, args, expr_pos(recv))
     if n := self.type_name(recv)
+        if l := self.lane_static(n, name, args, npos)
+            return l
         return struct_call("{n}.{name}", none, args, expr_pos(recv))
     if cal := qualified_generic_callee(recv, name, npos)
         return lower_generic_callee(cal, args, npos, want)
@@ -2234,11 +2238,25 @@ fn Lower.lower_method(
     if name == "dot" and args.len() == 1
         if d := self.dot_call(recv, args[0], npos)
             return d
-    if (name == "dot_i8" or name == "dot_u8i8" or name == "dot_u4i8") and args.len() == 1
+    if name == "dot_rows" and args.len() == 3
+        if d := self.dot_rows_call(recv, args, npos)
+            return d
+    if is_qsums_name(name) and args.len() == 2
+        if d := self.qsums_call(recv, name, args, npos)
+            return d
+    if is_bdot_name(name) and args.len() == 1
         if d := self.bdot_call(recv, name, args[0], npos)
             return d
+    if hs := self.hoist_touching_args(recv, args)
+        return self.lower_method(recv, name, npos, hs, want)
     if name == "dot_f16_le" and args.len() == 1
         if d := self.hdot_call(recv, args[0], npos)
+            return d
+    if name == "fold_planes" and args.len() == 4
+        if d := self.fold_call(recv, args, npos)
+            return d
+    if name == "block_u4i8" and args.len() == 6
+        if d := self.bblock_call(recv, args, npos)
             return d
     mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
     if e := atomic_elem(r.ty)
@@ -2260,6 +2278,8 @@ fn Lower.lower_method(
     if r.ty.is_tensor()
         return lower_tensor_method(r, name, npos, args)
     if s := struct_name(r.ty)
+        if l := self.lane_call(s, name, r, args, npos)
+            return l
         set_receiver(recv, "{s}.{name}")
         return struct_call("{s}.{name}", r, args, npos)
     if is_enum_name(r.ty, name, args)
@@ -2279,7 +2299,6 @@ fn Lower.lower_method(
             if name == "join"
                 arg_want = Ty.Str
         vs.push(self.lower_value(a.value, if arg_want.is_unknown() then none else arg_want)?)
-    r = self.recv_after_args(recv, args, r)?
     if name == "to_str" and vs.len() == 0 and r.ty != Ty.Bytes
         # type.str.3
         text := text_of(r, npos)?

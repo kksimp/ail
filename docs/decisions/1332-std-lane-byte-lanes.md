@@ -4,7 +4,7 @@
 - **Date:** 2026-11-28
 - **Decided by:** the designer chose form 1, byte-lane operations, with no syntax change (kksimp/ail#1647); the module shape AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 17 — Standard library; 23 — Native
-- **Spec rules:** `std.lane.*`, written in PR 1 of the plan (`docs/spec/std-lane.md`)
+- **Spec rules:** `std.lane.*`, written in PR 1 of the plan (`docs/spec/std-lane.md`); `native.inline.2` (PR 5, [23-native.md](../spec/23-native.md))
 - **Relates to:** ADR 1324 (`dot_i8`, `dot_u8i8`), the `dot_u4i8` change (#1655), ADR 1145 (int lanes), ADR 1144 and `compiler/mir/vec4.ail` (a 4-lane value split into two 2-lane values), ADR 0923 (scalar replacement), ADR 0940 (inliner cost model), ADR 0571 (key functions inline), kksimp/ail#1639 (ranges), ADR 0005, 0006, 0008
 
 ## Context
@@ -52,6 +52,18 @@ and a declarative block description (form 2) was not chosen. The kernels must be
    lane values never cross a call in registers. Calls the inliner declines pass lane values through the stack
    (rule 3). The cost model of ADR 0940 is unchanged; this adds one rule: a callee whose parameters or result are
    `std.lane` types and whose body is under 200 MIR instructions is inlined.
+
+   *How PR 5 does it.* A function value is a heap closure object that its callee calls with `icall`, and no callee with
+   an `icall` is inlined (ADR 0940), so nothing monomorphised a closure argument. `compiler/mir/specialise.ail` runs
+   first in `inline_module`: a call that passes a closure the caller built (`rt.fnlit_new` and the store of its code) for
+   a `fn` parameter goes to a copy of the callee named `NAME@cK=CODE`, where the parameter's `icall` is a direct call
+   that is inlined at any size. The object is still passed because the closure's body reads the values it copied from
+   it. A copy hands the parameter on to other kernels the same way. The pass acts only when a lane type is among the
+   values of the kernel or the closure (the struct name `U8x32` and its siblings, or `Vec4`), so every other program
+   compiles to the same executable as before (compared byte for byte on `examples/`, `tools/perfbench/` and
+   `tests/native/run/`). The 200-instruction rule is in `inline_wide.ail` (`LANE_LIMIT`). The test
+   `tests/native/run/inline_lane_closure.ail` uses a struct named `U8x32` until PR 2 makes the real type lowerable.
+   `ail explain --lanes` (the other half of PR 5) follows in its own change.
 6. **Ranges** are not required: the saturating and wrapping definitions are total. #1639 later supplies facts that
    let the compiler pick `vpmaddubsw` for `dot4_u8i8` or narrower lanes; this ADR gives it the hook (rule 4), not the
    analysis.
@@ -76,6 +88,21 @@ Q8_0, Q4_K, with `dot_u4i8` as the fixed reference) must give the same ints as a
 - **Trapping lane arithmetic.** Needs an overflow mask per operation (ADR 1145); kernels would not use it.
 - **Requiring range proofs for `madd_u8i8`.** Would make form 1 wait for #1639; the saturating definition is exact
   and total.
+
+## Dot instructions for `ldot4` (lane E)
+
+`ldot4` has up to three forms, chosen when the program runs. Each is bit for bit the AIL body (wrapped 32-bit sums).
+- **x86-64:** `vpdpbusd` (AVX-VNNI, VEX) where CPUID leaf 7 sub-leaf 1 eax bit 4 is set, else the widening form. The
+  site tests the global slot 70 (`LANE_ISA`: 0 unprobed, 1 VNNI, 2 none) and, on 0, runs CPUID once with the
+  registers it uses saved, so no vector or integer register changes and no startup code runs for programs without lanes.
+- **ARM64 Linux:** the same slot (0 unprobed, 1 `usdot`, 2 `sdot`, 3 none), filled from `ID_AA64ISAR1_EL1` bits 55:52
+  (FEAT_I8MM) and `ID_AA64ISAR0_EL1` bits 47:44 (FEAT_DotProd), which the kernel emulates for EL0.
+- **ARM64 macOS:** `sdot` always (every Apple Silicon core has DotProd; M1 has no I8MM, and macOS cannot read the ID registers).
+- **ARM64 Windows:** the widening form.
+- `sdot` is signed by signed, so the unsigned operand is flipped (`a ^ 0x80`) and `128 * sum(b)` is taken back as
+  `sdot(0x80 bytes, b)`: `acc - sdot(m, b) + sdot(a ^ m, b)`, exact modulo 2^32.
+Tested: `tests/native/run/lane_wide.ail` (140 cases) on the cloud Xeon (has AVX-VNNI), under qemu x86-64 and under qemu
+aarch64 with `max` (usdot) and `neoverse-n1` (sdot). Not run: Mac, Windows, and a Linux ARM64 CPU with neither extension.
 
 ## PR plan
 

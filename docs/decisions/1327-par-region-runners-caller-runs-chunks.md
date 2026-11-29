@@ -30,7 +30,17 @@ tens of microseconds later, paid a wake for every worker.
    began or ended within 500 us. An idle program, or a spawn-only program, sleeps at once.
 5. **A trap in the main thread's chunk** waits for the chunks before it (all taken, since the counter is in order)
    and reports the lowest chunk that trapped, so the trap is the sequential one (conc.par.11). A chunk that
-   trapped on a worker still makes the loop run in order.
+   trapped on a worker still makes the loop run in order. A region of a split loop (conc.par.20, `rt.par_start_held`) is not run by the main
+   thread at all: a trap there must be followed by the block run in order, so the tail's output before the trap
+   is kept (`par_split_trap` lost a line in 3 of 6 runs when the caller ran the head).
+
+6. **Core classes and a learned worker count, off by default (kksimp/ail#1648, conc.par.23).** With
+   `AIL_PAR_CLASSES=1`: the runtime reads the performance cores (macOS `hw.perflevel0.logicalcpu`; hybrid Intel and
+   Linux ARM `cpu_capacity` are not read yet), workers on macOS set a quality-of-service class (interactive for the
+   first ones, lower for the rest), and each region site tries the model's worker count, half of it and the performance
+   core count, twice each, keeps the fastest per iteration and tries again every 512 runs. Chunks claimed from a shared
+   counter (item 3) is decision 1. Untested on hybrid hardware: the cloud box has 4 equal cores, where it only
+   chooses among 4 and 2 workers. A Mac run comparing 4 and 8 workers per phase decides whether it becomes the default.
 
 ## Measured
 

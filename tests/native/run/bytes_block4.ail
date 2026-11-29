@@ -1,0 +1,137 @@
+# type.bytes.24 (ADR 1333): `acts.block_i8(k)` lays a block of up to 16 tokens out with the tokens in the lanes, and
+# `out.block_u4i8(w, xt, rb, g, r0, r1)` makes the exact sum of every group of every row of packed 4-bit weights for
+# every token, on every target, against the sums written out as loops.
+
+## The pseudo-random bytes of the test.
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn same(n int, v int) bytes
+    bytes.from_list([v.to_u8() for _i in 0..n])
+
+## The sum of group `grp` of row `row` for token `tok`: the nibbles of `g` bytes against `2 * g` activations.
+fn want(w bytes, acts bytes, rb int, g int, k int, row int, grp int, tok int) int
+    mut s := 0
+    for j in 0..g
+        b := w.u8(row * rb + grp * g + j)
+        s += (b & 15) * acts.i8(tok * k + grp * 2 * g + j)
+        s += (b >> 4) * acts.i8(tok * k + grp * 2 * g + g + j)
+    s
+
+## Every sum of a block, against `want`; the number that differ.
+fn wrong(w bytes, acts bytes, t int, rb int, g int, r0 int, r1 int) int
+    k := 2 * rb
+    tw := if t == 1 then 1 else if t <= 4 then 4 else if t <= 8 then 8 else 16
+    groups := rb / g
+    xt := acts.block_i8(k)
+    mut out := List[int]()
+    out.block_u4i8(w, xt, rb, g, r0, r1)
+    mut bad := 0
+    if out.len() != (r1 - r0) * groups * tw
+        bad += 1
+    for row in r0..r1
+        for grp in 0..groups
+            for tok in 0..tw
+                got := out[((row - r0) * groups + grp) * tw + tok]
+                if tok < t
+                    if got != want(w, acts, rb, g, k, row, grp, tok)
+                        bad += 1
+                elif got != 0
+                    bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    # Shapes: groups of a Q4_0 block (16 bytes), an MLX group of 64 (32), 12 bytes, and runs that fold the word lanes
+    # many times; token counts either side of the lane widths.
+    for shape in [
+        [4, 4],
+        [16, 16],
+        [64, 16],
+        [64, 32],
+        [48, 12],
+        [128, 64],
+        [100, 20],
+        [8192, 4096],
+        [4096, 4096],
+    ]
+        rb := shape[0]
+        g := shape[1]
+        w := noise(6 * rb, 3 + rb)
+        for t in [1, 1, 2, 3, 4, 5, 7, 8, 9, 12, 16]
+            acts := noise(t * 2 * rb, 7 + t)
+            n := wrong(w, acts, t, rb, g, 1, 5)
+            if n != 0
+                print("shape {rb}/{g} tokens {t}: {n} differ")
+                bad += n
+    # The extremes: every nibble 15 against -128 and against 127, over the longest group, never saturating.
+    rb := 65536
+    w := same(2 * rb, 255)
+    for v in [128, 127, 0]
+        acts := same(16 * 2 * rb, v)
+        n := wrong(w, acts, 16, rb, 65536, 0, 2)
+        if n != 0
+            print("extreme {v}: {n} differ")
+            bad += n
+    # No rows, and a window of rows in the middle.
+    w2 := noise(4 * 32, 9)
+    acts := noise(3 * 64, 11)
+    if wrong(w2, acts, 3, 32, 8, 2, 2) != 0 or wrong(w2, acts, 3, 32, 8, 2, 4) != 0
+        print("row windows differ")
+        bad += 1
+    # The layout: column `c` of token `l` is byte `c % 4` of the 4 bytes at `(c / 4 * tw + l) * 4`; a lane past the
+    # last token is 0. The width `k` need not be a multiple of 8.
+    for k in [4, 8, 12, 20, 36]
+        for t in [1, 2, 3, 4, 5, 8, 9, 15, 16]
+            a := noise(t * k, 21 + k)
+            xt := a.block_i8(k)
+            tw := if t == 1 then 1 else if t <= 4 then 4 else if t <= 8 then 8 else 16
+            mut off := 0
+            if xt.len() != tw * k
+                print("layout length k={k} t={t}")
+                bad += 1
+            for c in 0..k
+                for l in 0..tw
+                    at := (c / 4 * tw + l) * 4 + c % 4
+                    expect := if l < t then a.u8(l * k + c) else 0
+                    if at < xt.len() and xt.u8(at) != expect
+                        off += 1
+            if off != 0
+                print("layout k={k} t={t}: {off} bytes differ")
+                bad += off
+    # The output list is reused: a longer result grows it, a shorter one cuts it.
+    mut out := List[int]()
+    w3 := noise(8 * 16, 13)
+    a3 := noise(16 * 32, 15)
+    out.block_u4i8(w3, a3.block_i8(32), 16, 8, 0, 8)
+    out.block_u4i8(w3, a3.block_i8(32), 16, 8, 0, 2)
+    if out.len() != 2 * 2 * 16
+        print("reused output has {out.len()} sums")
+        bad += 1
+    bad += in_place()
+    print(bad)
+
+struct Model
+    skip int
+    w bytes
+
+## Weights written as a slice of a field are read in place: the same sums as the slice made into `bytes`.
+fn in_place() int
+    rb := 96
+    m := Model(skip: 40, w: noise(40 + 7 * rb, 31))
+    mut bad := 0
+    for t in [1, 3, 8, 16]
+        acts := noise(t * 2 * rb, 33 + t)
+        xt := acts.block_i8(2 * rb)
+        mut a := List[int]()
+        mut b := List[int]()
+        a.block_u4i8(m.w[m.skip + rb..m.skip + 6 * rb], xt, rb, 32, 0, 5)
+        b.block_u4i8(bytes.from_list(m.w.to_list()[m.skip + rb..m.skip + 6 * rb]), xt, rb, 32, 0, 5)
+        if a != b or a.len() == 0
+            bad += 1
+    bad

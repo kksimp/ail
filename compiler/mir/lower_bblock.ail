@@ -1,0 +1,52 @@
+## `acts.block_i8(k)` on `bytes` and `out.block_u4i8(w, xt, rb, g, r0, r1)` on a `List[int]` (type.bytes.24, ADR 1333):
+## by `rt.bblock_pack` and `rt.bblock_u4i8` (rt/native/bblock.ail), whose group kernels are vector code. The
+## conditions are checked first by `rt.bblock_pack_check` and `rt.bblock_check`, and a failure is a call of
+## `rt.bblock_trap` in a cold block, so the hot path is two calls.
+use ast
+
+## A check that returned `code` (0 for no failure): the trap of type.bytes.24 when it is not 0.
+fn Lower.bblock_guard(mut self, code int, npos ast.Pos)
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.bytes.24", npos)
+    call("rt.bblock_trap", [code, texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+
+## `acts.block_i8(k)`.
+fn Lower.bblock_pack(mut self, r Val, k Val, npos ast.Pos) Val?
+    code := call("rt.bblock_pack_check", [r.id, k.id], Ty.Int)
+    self.bblock_guard(code, npos)
+    Val(id: call("rt.bblock_pack", [r.id, k.id], Ty.Bytes), ty: Ty.Bytes)
+
+## `out.block_u4i8(w, xt, rb, g, r0, r1)`. `w` written as a slice of a variable or of a field (`m.w[a..b]`) is read
+## in place, as for `dot_i8` (its bounds are checked as a slice's are, type.bytes.4, and no `bytes` is made).
+## `recv` must be a `List[int]`; none (not this call) otherwise.
+fn Lower.bblock_call(mut self, recv ast.Expr, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    out := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if out.ty != Ty.List(Ty.Int)
+        return none
+    w := self.bdot_operand(args[0].value)?
+    xt := self.lower_value(args[1].value, Ty.Bytes)?
+    mut n := List[Val]()
+    for i in 2..6
+        n.push(self.lower_value(args[i].value, Ty.Int)?)
+    if xt.ty != Ty.Bytes
+        return self.unsupported(npos, "`.block_u4i8()` with these arguments")
+    for v in n
+        if v.ty != Ty.Int
+            return self.unsupported(npos, "`.block_u4i8()` with these arguments")
+    wn := op("sub", [w.to, w.from], Ty.Int)
+    code := call("rt.bblock_check", [wn, xt.id, n[0].id, n[1].id, n[2].id, n[3].id], Ty.Int)
+    self.bblock_guard(code, npos)
+    # `rb` and `g` travel as one word, `rb * 2^17 + g`, and the rows as `r0 * 2^32 + r1` (all in range now).
+    rbg := op("add", [op("mul", [n[0].id, konst(131072, Ty.Int)], Ty.Int), n[1].id], Ty.Int)
+    span := op("add", [op("mul", [n[2].id, konst(4294967296, Ty.Int)], Ty.Int), n[3].id], Ty.Int)
+    call("rt.bblock_u4i8", [out.id, w.list, w.from, xt.id, rbg, span], Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)

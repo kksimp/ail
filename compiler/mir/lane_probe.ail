@@ -1,0 +1,115 @@
+## Test scaffolding for the widening byte-lane ops (ADR 1332) until the lowering of `std.lane` values lands
+## (lane A, `lower_lane.ail`): a function `lane_probe_NAME(mut w List[int])` of a user program has its body
+## replaced by one block of `l*` ops. It reads its operands from the first words of `w` (four words per `Vec4`,
+## little-endian lanes), writes the result words after them, and has no other effect. The program compares them
+## with the scalar definitions (tests/native/run/lane_wide.ail).
+##
+##   NAME            reads                         writes
+##   widen0u .. widen1s   a (4)                    `lwiden` imm 0 to 3 -> 4 words
+##   maddubs, maddwd      a, b (8)                 4 words at 8
+##   dot4                 a, b, acc (12)           4 words at 12
+##   hsum                 a (4)                    one word at 4
+##   hsum8                eight vectors (32)       4 words at 32
+
+fn probe_words(name str) int
+    match name
+        "maddubs" | "maddwd" => 8
+        "dot4" => 12
+        "hsum" => 4
+        "hsum8" => 32
+        _ => 4
+
+fn probe_imm(name str) int
+    match name
+        "widen0u" => 0
+        "widen1u" => 1
+        "widen0s" => 2
+        "widen1s" => 3
+        _ => 0
+
+fn probe_op(name str) str
+    if name.starts_with("widen")
+        return "lwiden"
+    match name
+        "maddubs" => "lmaddubs"
+        "maddwd" => "lmaddwd"
+        "dot4" => "ldot4"
+        "hsum" => "lhsum"
+        _ => "lhsum8"
+
+fn probe_val(mut f Func, t Ty) int
+    f.vals.push(t)
+    f.names.push("")
+    f.vals.len() - 1
+
+fn probe_int(mut f Func, mut out List[Inst], v int) int
+    d := probe_val(mut f, Ty.Int)
+    mut c := inst(d, "const", [])
+    c.imm = v
+    out.push(c)
+    d
+
+## The vector of the four words at `at` of the list data `data`.
+fn probe_load(mut f Func, mut out List[Inst], data int, at int) int
+    mut ws := List[int]()
+    for k in 0..4
+        idx := probe_int(mut f, mut out, at + k)
+        w := probe_val(mut f, Ty.Int)
+        mut ld := inst(w, "ldx", [data, idx])
+        ld.imm = 8
+        out.push(ld)
+        ws.push(w)
+    v := probe_val(mut f, Ty.Vec4)
+    out.push(inst(v, "lpack", ws))
+    v
+
+fn probe_store(mut f Func, mut out List[Inst], data int, at int, v int)
+    for k in 0..4
+        w := probe_val(mut f, Ty.Int)
+        mut e := inst(w, "lext", [v])
+        e.imm = k
+        out.push(e)
+        idx := probe_int(mut f, mut out, at + k)
+        mut st := inst(-1, "stx", [data, idx, w])
+        st.imm = 8
+        out.push(st)
+
+fn probe_func(f0 Func) Func
+    parts := f0.name.split("lane_probe_")
+    name := parts[parts.len() - 1]
+    mut f := f0
+    mut out := List[Inst]()
+    data := probe_val(mut f, Ty.Int)
+    out.push(inst(data, "data", [f.params[0]]))
+    n := probe_words(name)
+    mut vs := List[int]()
+    # `hsum8` reads eight vectors, the other ops up to three.
+    for k in 0..n / 4
+        vs.push(probe_load(mut f, mut out, data, 4 * k))
+    op := probe_op(name)
+    if op == "ldot4"
+        # The op takes `acc` first.
+        vs = [vs[2], vs[0], vs[1]]
+    if op == "lhsum"
+        r := probe_val(mut f, Ty.Int)
+        out.push(inst(r, op, vs))
+        idx := probe_int(mut f, mut out, 4)
+        mut st := inst(-1, "stx", [data, idx, r])
+        st.imm = 8
+        out.push(st)
+    else
+        r := probe_val(mut f, Ty.Vec4)
+        mut o := inst(r, op, vs)
+        o.imm = probe_imm(name)
+        out.push(o)
+        probe_store(mut f, mut out, data, n, r)
+    f.blocks = [Block(params: f.params, insts: out, term: return_of(-1))]
+    f
+
+## `m` with every `lane_probe_*` function of the program replaced.
+pub fn lane_probes(m Module) Module
+    mut r := m
+    for k in 0..r.funcs.len()
+        if r.funcs[k].name.contains("lane_probe_")
+            r.funcs[k] = probe_func(r.funcs[k])
+    r

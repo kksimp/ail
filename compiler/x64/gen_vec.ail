@@ -118,7 +118,31 @@ fn lane_opcode(op str) int
         "vor" => 235
         _ => 239
 
+## `vfma` (a, b, c): `a * b + c` in each lane with one rounding, `a` copied to xmm14 and `vfmadd213pd`
+## (FMA3 is in the x86-64-v3 baseline). `c` is read from its register or its slots.
+fn Gen.vfma_inst(mut self, i mir.Inst)
+    wide := f.vals[i.dst].is_vec4()
+    xa := self.vreg(i.arg(0), X0)
+    xb := self.vreg(i.arg(1), X1)
+    if xa != X0
+        if wide
+            a.vmov_rr256(X0, xa)
+        else
+            a.vmov_rr(X0, xa)
+    c := i.arg(2)
+    l := loc[c]
+    if is_reg(l)
+        a.vfmadd213pd_rr(X0, xb, l - codegen.FLOAT_BASE, wide)
+    elif wide
+        a.vfmadd213pd_rm(X0, xb, self.vslot4(l), true)
+    else
+        a.vfmadd213pd_rm(X0, xb, self.vslot(l), false)
+    self.put_vec(i.dst, X0)
+
 fn Gen.vec_inst(mut self, i mir.Inst)
+    if i.op == "vfma"
+        self.vfma_inst(i)
+        return
     if i.op == "vend"
         # Code outside AIL (the C library) may use the registers without VEX; a dirty upper half slows it.
         a.vzeroupper()
@@ -206,3 +230,28 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             a.vsd_rrr("fadd", d, xa, X1)
             put_xmm(i.dst, d)
         _ => unreachable("not a vector operation: {i.op}")
+
+## A move of a `Vec2` (`vec` 1, 16 bytes) or `Vec4` (`vec` 2, 32 bytes) between registers and stack slots: a slot
+## to a slot goes through xmm14/ymm14 (X0), and a cycle through xmm15/ymm15 (X1) as `Gen.parallel` does.
+## A slot's bytes start at its lowest address, as `vslot`/`vslot4` say.
+fn Gen.emit_vec_move(mut self, mv Move)
+    wide := mv.vec == 2
+    x := if is_reg(mv.dst) then mv.dst - codegen.FLOAT_BASE else X0
+    if is_reg(mv.src)
+        if mv.src - codegen.FLOAT_BASE != x
+            if wide
+                a.vmov_rr256(x, mv.src - codegen.FLOAT_BASE)
+            else
+                a.vmov_rr(x, mv.src - codegen.FLOAT_BASE)
+    elif is_slot(mv.src)
+        if wide
+            a.vmovupd_rm(x, self.vslot4(mv.src))
+        else
+            a.vmovupd_rm128(x, self.vslot(mv.src))
+    else
+        unreachable("a vector move from a constant")
+    if is_slot(mv.dst)
+        if wide
+            a.vmovupd_mr(self.vslot4(mv.dst), x)
+        else
+            a.vmovupd_mr128(self.vslot(mv.dst), x)

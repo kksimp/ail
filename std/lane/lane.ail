@@ -83,11 +83,6 @@ fn shift_lanes(ws List[int], bits int, n int, left bool) List[int]
 fn in_bounds(len int, at int, n int) bool
     at >= 0 and at <= len - n
 
-## `b`'s 32 bytes at `at` as four little-endian words.
-fn read_words(b bytes, at int, n int) List[int]
-    requires in_bounds(b.len(), at, n * 8)
-    [b.i64_le(at + 8 * k) for k in 0..n]
-
 fn write_words(mut out List[u8], ws List[int])
     for w in ws
         out.push_i64_le(w)
@@ -190,31 +185,45 @@ pub fn I32x8.get(self, i int) int
     requires i >= 0 and i < 8
     sext(lane_get(self.words(), 32, i), 32)
 
-## `v` in every lane (std.lane.2); `v` must be in the type's range.
+## `v` in every lane (std.lane.2); `v` must be in the type's range. Built from words, with no list, so that a call is
+## inlined and the value can stay in a vector register.
 pub fn U8x32.splat(v int) U8x32
-    U8x32.from_list([v for _ in 0..32])
+    requires v >= 0 and v <= 255
+    w := v.wrapping_mul(72340172838076673)
+    U8x32(w0: w, w1: w, w2: w, w3: w)
 
 pub fn I8x32.splat(v int) I8x32
-    I8x32.from_list([v for _ in 0..32])
+    requires v >= -128 and v <= 127
+    w := (v & 255).wrapping_mul(72340172838076673)
+    I8x32(w0: w, w1: w, w2: w, w3: w)
 
 pub fn I16x16.splat(v int) I16x16
-    I16x16.from_list([v for _ in 0..16])
+    requires v >= -32768 and v <= 32767
+    w := (v & 65535).wrapping_mul(281479271743489)
+    I16x16(w0: w, w1: w, w2: w, w3: w)
 
 pub fn I32x8.splat(v int) I32x8
-    I32x8.from_list([v for _ in 0..8])
+    requires v >= -2147483648 and v <= 2147483647
+    lo := v & 4294967295
+    w := lo | (lo << 32)
+    I32x8(w0: w, w1: w, w2: w, w3: w)
 
 ## Memory (std.lane.3): the 32 bytes of `b` from `at`, little-endian lanes, in place; a read past either end traps.
 
 pub fn U8x32.load(b bytes, at int) U8x32
-    u8x32_of(read_words(b, at, 4))
+    requires in_bounds(b.len(), at, 32)
+    U8x32(w0: b.i64_le(at), w1: b.i64_le(at + 8), w2: b.i64_le(at + 16), w3: b.i64_le(at + 24))
 
 pub fn I8x32.load(b bytes, at int) I8x32
-    i8x32_of(read_words(b, at, 4))
+    requires in_bounds(b.len(), at, 32)
+    I8x32(w0: b.i64_le(at), w1: b.i64_le(at + 8), w2: b.i64_le(at + 16), w3: b.i64_le(at + 24))
 
 ## The 16 bytes at `at` in both halves of a `U8x32` (the form a table lookup wants, std.lane.5).
 pub fn U8x32.bcast16(b bytes, at int) U8x32
-    w := read_words(b, at, 2)
-    u8x32_of([w[0], w[1], w[0], w[1]])
+    requires in_bounds(b.len(), at, 16)
+    lo := b.i64_le(at)
+    hi := b.i64_le(at + 8)
+    U8x32(w0: lo, w1: hi, w2: lo, w3: hi)
 
 ## Appends the 32 bytes to `out` (std.lane.3).
 pub fn U8x32.push_to(self, mut out List[u8])

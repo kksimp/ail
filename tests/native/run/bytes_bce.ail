@@ -1,0 +1,53 @@
+# Reads of a `bytes` in a counted loop (native.bce.21): the guard tests the
+# length once and the copy runs without the per-read test. Every shape the
+# guard covers, then the same loops one byte too long to fit, which run checked.
+fn plain(a bytes, b bytes) int
+    mut s := 0
+    for i in 0..a.len()
+        s += a.u8(i) * b.i8(i)
+    s
+
+fn based(a bytes, b bytes, base int, n int) int
+    mut s := 0
+    for i in 0..n
+        s += a.u8(base + i) * b.u8(i)
+    s
+
+fn wide(a bytes, n int) int
+    mut s := 0
+    for i in 0..n
+        s += a.u32_le(i) & 255
+        s += a.u16_be(i + 0) >> 3
+    s
+
+fn fixed_at(a bytes, at int, n int) int
+    mut s := 0
+    for i in 0..n
+        s += a.u8(at) + a.u8(3) + i
+    s
+
+fn floats(a bytes, n int) float
+    mut t := 0.0
+    for i in 0..n
+        t += a.f32_le(i)
+    t
+
+fn tail_fits(a bytes, base int, n int) bool
+    # Called with the loop one past the end: the checked copy traps.
+    mut s := 0
+    for i in 0..n
+        s += a.u8(base + i)
+    s >= 0
+
+fn main()
+    a := bytes.from_hex("0102030405060708090a0b0c0d0e0f10") else bytes.zeros(0)
+    b := bytes.from_hex("ff7f8081000102030405060708090a0b") else bytes.zeros(0)
+    print(plain(a, b))
+    print(based(a, b, 4, 12))
+    print(based(a, b, 0, 16))
+    print(based(a, b, 16, 0))
+    print(wide(a, 12))
+    print(fixed_at(a, 15, 5))
+    print(fixed_at(a, 2, 0))
+    print(floats(a, 12))
+    print(tail_fits(a, 4, 12))

@@ -64,6 +64,8 @@ struct Move
     imm int
     sym str
     float bool
+    ## A `Vec2`: 16 bytes through a `q` register.
+    vec bool
 
 ## A `push` whose list is full: the call that grows it, emitted after the
 ## function's blocks so the loop holds only the store (native-abi.md §2). `l`
@@ -290,6 +292,20 @@ fn Gen.save(mut self, r int, off int, store bool)
     else
         self.a.ldr(r, SP, off)
 
+## Whether a value of vector type is placed in register `r`.
+fn Gen.holds_vec(self, r int) bool
+    for v in 0..self.loc.len()
+        if self.loc[v] == r and self.f.vals[v].is_vec()
+            return true
+    false
+
+## `save`, whole (16 bytes) for a register that holds a `Vec2`.
+fn Gen.save_at(mut self, r int, off int, wide bool, store bool)
+    if wide
+        self.vec_mem(not store, r - FB, SP, off)
+    else
+        self.save(r, off, store)
+
 fn Gen.epilogue(mut self, block int)
     if self.wrap < 0 or self.region[block]
         self.save_saved(false)
@@ -415,15 +431,25 @@ fn Gen.put_fpr(mut self, v int, x int)
 fn Gen.move_of(self, dst int, v int) Move
     i := self.remat[v]
     fl := self.f.vals[v].is_float()
+    if self.f.vals[v].is_vec()
+        # A vector is never rebuilt at its use (native.vec.5).
+        return Move(dst: dst, src: self.loc[v], imm: 0, sym: "", float: false, vec: true)
     if i.op == "const"
-        return Move(dst: dst, src: -1, imm: i.imm, sym: "", float: fl)
+        return Move(dst: dst, src: -1, imm: i.imm, sym: "", float: fl, vec: false)
     if i.op == "str"
-        return Move(dst: dst, src: -1, imm: 0, sym: "d:s{i.imm}", float: fl)
+        return Move(dst: dst, src: -1, imm: 0, sym: "d:s{i.imm}", float: fl, vec: false)
     if i.op == "fnaddr"
-        return Move(dst: dst, src: -1, imm: 0, sym: i.name, float: fl)
+        return Move(dst: dst, src: -1, imm: 0, sym: i.name, float: fl, vec: false)
     if i.op == "fconst"
-        return Move(dst: dst, src: -1, imm: codegen.f64_bits(i.fimm), sym: "", float: fl)
-    Move(dst: dst, src: self.loc[v], imm: 0, sym: "", float: fl)
+        return Move(
+            dst: dst,
+            src: -1,
+            imm: codegen.f64_bits(i.fimm),
+            sym: "",
+            float: fl,
+            vec: false,
+        )
+    Move(dst: dst, src: self.loc[v], imm: 0, sym: "", float: fl, vec: false)
 
 ## Moves as if all at once; a cycle is broken through a scratch register.
 fn Gen.parallel(mut self, moves List[Move])
@@ -446,13 +472,31 @@ fn Gen.parallel(mut self, moves List[Move])
             pending.remove_at(done)
             continue
         d := pending[0].dst
-        tmp := if pending[0].float then X1 + FB else S1
-        self.emit_move(Move(dst: tmp, src: d, imm: 0, sym: "", float: pending[0].float))
+        tmp := if pending[0].float or pending[0].vec then X1 + FB else S1
+        self.emit_move(Move(
+            dst: tmp,
+            src: d,
+            imm: 0,
+            sym: "",
+            float: pending[0].float,
+            vec: pending[0].vec,
+        ))
         for j in 0..pending.len()
             if pending[j].src == d
                 pending[j].src = tmp
 
 fn Gen.emit_move(mut self, mv Move)
+    if mv.vec
+        # 16 bytes: a register, or two slots (a slot to a slot goes through x0's `q`).
+        x := if is_reg(mv.dst) then mv.dst - FB else X0
+        if is_reg(mv.src)
+            if mv.src - FB != x
+                self.a.vmov(x, mv.src - FB)
+        else
+            self.vec_mem(true, x, SP, self.slot(mv.src))
+        if is_slot(mv.dst)
+            self.vec_mem(false, x, SP, self.slot(mv.dst))
+        return
     if mv.float
         x := if is_reg(mv.dst) then mv.dst - FB else X0
         if mv.src < 0
@@ -486,10 +530,17 @@ fn Gen.entry_moves(mut self)
     mut nf := 0
     for p in self.f.params
         if self.f.vals[p].is_float()
-            moves.push(Move(dst: self.loc[p], src: FB + nf, imm: 0, sym: "", float: true))
+            moves.push(Move(
+                dst: self.loc[p],
+                src: FB + nf,
+                imm: 0,
+                sym: "",
+                float: true,
+                vec: false,
+            ))
             nf += 1
         elif ni < INT_ARGS
-            moves.push(Move(dst: self.loc[p], src: ni, imm: 0, sym: "", float: false))
+            moves.push(Move(dst: self.loc[p], src: ni, imm: 0, sym: "", float: false, vec: false))
             ni += 1
     self.parallel(moves)
     # Integer parameters after the eighth are on the stack above the frame
@@ -511,9 +562,23 @@ fn Gen.hole_moves(mut self, b int, store bool)
     for h in self.holes
         if h.block == b and h.store == store
             if store
-                self.emit_move(Move(dst: h.slot, src: h.reg, imm: 0, sym: "", float: h.float))
+                self.emit_move(Move(
+                    dst: h.slot,
+                    src: h.reg,
+                    imm: 0,
+                    sym: "",
+                    float: h.float,
+                    vec: false,
+                ))
             else
-                self.emit_move(Move(dst: h.reg, src: h.slot, imm: 0, sym: "", float: h.float))
+                self.emit_move(Move(
+                    dst: h.reg,
+                    src: h.slot,
+                    imm: 0,
+                    sym: "",
+                    float: h.float,
+                    vec: false,
+                ))
 
 fn Gen.gen_block(mut self, b int)
     blk := self.f.blocks[b]
@@ -1078,7 +1143,10 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "vldx" | "vstx" | "vfadd" | "vfsub" | "vfmul" | "vfdiv" => vec_inst(i)
         "vsplat" | "vpack" | "vlane" | "vhadd" => vec_inst(i)
         "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" => vec_inst(i)
+        "vfma" => vec_inst(i)
         "vfcmp" | "vround" | "vshl" => vec_inst(i)
+        "lload" | "lstore" | "lmovi" | "ltbl" | "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" => lane_inst(i)
+        "lpack" | "lext" | "lwiden" | "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum4" => self.lane_wide_inst(i)
         "ldx" => self.indexed_load(i)
         "stx" => self.indexed_store(i)
         "len" =>
@@ -1346,11 +1414,23 @@ fn Gen.gen_colds(mut self)
         else
             self.a.mov_rr(S0, c.r)
         n := self.caller_used.len()
-        size := (8 * n + 15) / 16 * 16
+        # A vector register keeps its 16 bytes (a `Vec2` lives in it), 16-aligned; the others 8.
+        mut offs := List[int]()
+        mut wide := List[bool]()
+        mut top := 0
+        for k in 0..n
+            r := self.caller_used[k]
+            w := r >= FB and self.holds_vec(r)
+            if w
+                top = (top + 15) / 16 * 16
+            offs.push(top)
+            wide.push(w)
+            top += if w then 16 else 8
+        size := (top + 15) / 16 * 16
         if size > 0
             self.adjust_sp("sub", size)
         for k in 0..n
-            self.save(self.caller_used[k], 8 * k, true)
+            self.save_at(self.caller_used[k], offs[k], wide[k], true)
         self.a.mov_rr(0, S1)
         if c.float
             self.a.fop1("fmov", 0, X1)
@@ -1358,7 +1438,7 @@ fn Gen.gen_colds(mut self)
             self.a.mov_rr(1, S0)
         self.a.bl(c.name)
         for k in 0..n
-            self.save(self.caller_used[k], 8 * k, false)
+            self.save_at(self.caller_used[k], offs[k], wide[k], false)
         if size > 0
             self.adjust_sp("add", size)
         self.a.b(c.done)
@@ -1870,16 +1950,16 @@ fn Gen.gen_stubs(mut self)
     for s in self.stubs
         self.a.bind(s.label)
         mut moves := List[Move]()
-        moves.push(Move(dst: 0, src: -1, imm: s.kind, sym: "", float: false))
+        moves.push(Move(dst: 0, src: -1, imm: s.kind, sym: "", float: false, vec: false))
         if s.kind == 4
             # The float's bits.
             self.a.fmov_xd(1, self.fpr(s.a, X0))
         elif s.kind != 11
             moves.push(self.move_of(1, s.a))
             moves.push(self.move_of(2, s.b))
-        moves.push(Move(dst: 3, src: -1, imm: 0, sym: "d:h{s.site}", float: false))
-        moves.push(Move(dst: 4, src: -1, imm: 0, sym: "d:o{s.op}", float: false))
-        moves.push(Move(dst: 5, src: -1, imm: 0, sym: "d:t{s.site}", float: false))
+        moves.push(Move(dst: 3, src: -1, imm: 0, sym: "d:h{s.site}", float: false, vec: false))
+        moves.push(Move(dst: 4, src: -1, imm: 0, sym: "d:o{s.op}", float: false, vec: false))
+        moves.push(Move(dst: 5, src: -1, imm: 0, sym: "d:t{s.site}", float: false, vec: false))
         self.parallel(moves)
         if s.undo == 1
             self.a.alu_rr("sub", 1, 1, 2)

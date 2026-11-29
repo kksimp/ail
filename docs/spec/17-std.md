@@ -245,7 +245,8 @@ For `rename` and `copy`, a failure's
 
 **std.fs.13** — `read_bytes(path str) bytes ! IoError` reads the whole file
 as `bytes`, whatever it holds. It fails as `read_text` does, and never because
-of the contents. *(ADR 0415)*
+of the contents. A regular file of any size is read into one allocation of its
+size. *(ADR 0415)*
 
 **std.fs.14** — `write_bytes(path str, data bytes) ! IoError` writes `data`
 to the file, creating it or replacing its contents; `append_bytes(path str,
@@ -380,6 +381,50 @@ fn main() !
     fs.drop(w, 1048576, 4194304)              # let the next 4 MiB go
     fs.unlock(w, 0, 1048576)?
     print(w[0])
+```
+
+**std.fs.44** — `unmap(view bytes)` releases a view that `map` returned: its file pages and its hold on the file
+go, so a server that maps files as they come and go does not keep them. The view's length stays readable, but every
+copy of the `bytes` is unusable afterwards: reading an element of it faults and ends the program (the address range
+stays reserved with no access, not freed for reuse, so nothing is ever read or written wrongly). A second `unmap` of
+the same view, and an `unmap` of a `bytes` that is not a view (`read_bytes`, a literal), do nothing. On Windows
+it does nothing. It is experimental in 0.3. *(ADR 1331)*
+
+```ail norun rules=std.fs.44
+use std.fs
+
+fn main() !
+    cache := fs.map("prefix.cache")?
+    print(cache[0])
+    fs.unmap(cache)                           # `cache` must not be read again
+```
+
+**std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
+must `fd_close`; it is the primitive under `std.file`, which a program normally uses instead. `mode` 0 opens for
+reading, 1 creates the file or empties it, 2 creates it if missing and writes in place (nothing is emptied), 3 creates
+it if missing and adds at the end. A `mode` outside 0 to 3 traps. Failures are those of `read_range` and `write_bytes`
+(`not_found`, `permission`, `is_dir`). It acts the same on macOS, Linux and Windows. *(ADR 1341)*
+
+**std.fs.46** — `fd_read(fd int, path str, off int, len int) bytes ! IoError` returns up to `len` bytes of the file
+from byte `off`: fewer at the end of the file, none past it. It never allocates more than the file holds, and the
+result is a fresh `bytes`. A negative `off` or `len` traps. `path` only names the file in a failure. *(ADR 1341)*
+
+**std.fs.47** — `fd_write(fd int, path str, off int, data bytes) ! IoError` writes all of `data` at byte `off`; a
+negative `off` writes at the descriptor's own position, which for `mode` 3 is the end of the file. *(ADR 1341)*
+
+**std.fs.48** — `fd_close(fd int)` releases the descriptor and cannot fail. A second use of the descriptor is a
+program error; `std.file` never makes one. *(ADR 1341)*
+
+```ail norun rules=std.fs.45,std.fs.46,std.fs.47,std.fs.48
+use std.fs
+
+fn main() !
+    fd := fs.fd_open("out.bin", 1)?
+    fs.fd_write(fd, "out.bin", 0, b"abc")?
+    fs.fd_close(fd)
+    rd := fs.fd_open("out.bin", 0)?
+    print(fs.fd_read(rd, "out.bin", 1, 8)?.len())      # 2
+    fs.fd_close(rd)
 ```
 
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
@@ -1920,7 +1965,7 @@ fn main()
     print(r.status)
 ```
 
-**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless the body streams, `net.open`, or `AIL_HTTP2=0` is set). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. The native client only. *(ADR 0913)*
+**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless the body streams, `net.open`, or `AIL_HTTP2=0` is set). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. Requests to one origin that overlap, from several tasks, are streams of one connection (up to the server's `MAX_CONCURRENT_STREAMS`, 100 until its SETTINGS arrive; tasks that start together at an origin with no connection wait for the first to dial); each response goes to its own request, and a request's timeout (`timeout_ms`, `total_ms`) cancels only its stream (`RST_STREAM`). A server's GOAWAY ends new streams on the connection; a request it did not process, or that was refused (`REFUSED_STREAM`), is sent again once on a new connection. The native client only. *(ADR 0913, ADR 1338)*
 
 ```ail norun rules=std.net.31
 use std.net
@@ -2230,6 +2275,19 @@ fn main() !
 **std.tls.3** — protocol and root-store failures: A protocol error that is not a record error, and a root-store error passed through, fail with kind `tls` as a `TlsError` of kind `Protocol`. *(ADR 0360)*
 
 **std.tls.4** — crypto primitive failures: a primitive's failure surfaces only as a TLS failure of kind `tls`, never as a separate error of its own. *(ADR 0360)*
+
+**std.tls.5** — session resumption: the TLS client keeps the session tickets (RFC 8446 section 4.6.1) a server sends and offers the newest unexpired one for the same host, peer address and ALPN choice on its next handshake (`psk_dhe_ke`, a binder over the hello). A server that accepts it skips the certificate exchange; one that ignores it or sends no tickets gets a full handshake, with the same checks as before. A ticket is used once, kept for at most the server's lifetime or 7 days, 2 per origin and 16 in all, and is dropped when a HelloRetryRequest follows. The cache is shared by every task, behind a lock. With `AIL_NET_DEBUG` set a line `tls: HOST resumed handshake` or `full handshake` names the outcome. 0-RTT early data is never sent. *(ADR 1339)*
+
+```ail norun rules=std.tls.5
+use std.net
+
+fn main() !
+    mut o := net.options()
+    o.headers["Connection"] = "close"
+    for _ in 0..2
+        r := net.request("GET", "https://example.com/", o)?
+        print(r.status)          # the second handshake resumes the first one's ticket
+```
 
 ```ail norun rules=std.net.27
 use std.net
@@ -2807,22 +2865,26 @@ fn main()
 ## Streaming files: `std.file`
 
 `use std.file` opens a file as a handle read or written a piece at a time;
-`std.fs` reads and writes whole files. The handles are written over
-`std.fs` (`read_range`, `write_at`, `append_bytes`), so they hold no operating-system
-resource and act the same on macOS, Linux and Windows. Both are `unique`
-(`own.uniq.1`). A failure is the `fs.IoError` of `std.fs` (`std.err.1`);
+`std.fs` reads and writes whole files. Each handle holds one descriptor from its
+open to its end (`fd_open`, `fd_read`, `fd_write`, `fd_close`, `std.fs.45` to
+`std.fs.48`), so a stream pays one open, not one per part, and acts the same on macOS,
+Linux and Windows. Both are `unique` (`own.uniq.1`). A failure is the `fs.IoError` of `std.fs` (`std.err.1`);
 misuse by the program (a negative offset or count, `seek` on an appending
-writer) traps. *(ADR 1071)*
+writer) traps. *(ADR 1071, ADR 1341)*
 
 **std.file.1** — `open(path str) Reader ! fs.IoError` opens `path` for reading
 at byte 0 and fails as `fs.read_range` does (`not_found`, `permission`,
 `is_dir`). `r.close()` ends the reader; a reader that goes out of scope ends
-too. No file is held open, so the file may be renamed or removed meanwhile.
-*(ADR 1071)*
+too, so a reader cannot leak its descriptor. The reader keeps the file it opened:
+renaming, removing or replacing the path meanwhile does not change what it reads
+(on Windows the system may refuse such a change while the file is open). A read
+after `close` fails with `fs.IoError`. *(ADR 1071, ADR 1341)*
 
 **std.file.2** — `r.read(n int) bytes ! fs.IoError` returns up to `n` bytes
 from the position and moves it past them. It returns fewer than `n` only when
-the file ends, and empty bytes at the end. A negative `n` traps. *(ADR 1071)*
+the file ends, and empty bytes at the end. A negative `n` traps. A read of
+262144 bytes or more is one read of the file, with no copy after it.
+*(ADR 1071, ADR 1341)*
 
 **std.file.3** — `r.read_exact(n int) bytes? ! fs.IoError` returns exactly `n`
 bytes, or `none` when fewer remain; then the position is unchanged, so a
@@ -2862,13 +2924,15 @@ each give `Writer ! fs.IoError`. `create` makes the file or empties it and
 writes from byte 0; `append` makes it when missing and adds at the end, each
 flush being one append, so several writers may add to one file; `update`
 makes it when missing, empties nothing and writes from byte 0 so that `seek`
-can patch it. They fail as `fs.write_bytes` does. *(ADR 1071)*
+can patch it. They fail as `fs.write_bytes` does. The file stays open from the
+call until `close` or `drop`. *(ADR 1071, ADR 1341)*
 
 **std.file.7** — `w.write(text str)`, `w.write_line(text str)` (adds `\n`) and
 `w.write_bytes(data bytes)`, each `! fs.IoError`, add to a buffer. At 65536
 bytes held the buffer is written, and `w.flush() ! fs.IoError` writes it at
-once; after a failed flush the bytes stay buffered. A reader of the file sees
-only what has been flushed. *(ADR 1071)*
+once; after a failed flush the bytes stay buffered. A `write_bytes` of 65536
+bytes or more writes what is held, then its own bytes, with no copy. A reader
+of the file sees only what has been flushed. *(ADR 1071)*
 
 **std.file.8** — `w.tell() int` is the offset the next byte will have,
 counting what is buffered; `w.seek(pos int) ! fs.IoError` flushes and moves the
@@ -2876,16 +2940,21 @@ write position (bytes between the old end and a position past it are zero). A
 negative `pos`, or `seek` on a writer made by `append`, traps. *(ADR 1071)*
 
 **std.file.9** — `w.close() ! fs.IoError` flushes and ends the writer, and is
-the way to see a failure. A writer that goes out of scope is flushed by its
-`drop` (`own.uniq.3`) on every path, a trap included, but a `drop` cannot
-report a failure, so write `w.close()?` where the data matters. *(ADR 1071)*
+the way to see a failure, and closes the descriptor. A writer that goes out of scope is
+flushed and closed by its `drop` (`own.uniq.3`) on every path, a trap included, but a `drop`
+cannot report a failure, so write `w.close()?` where the data matters. *(ADR 1071, ADR 1341)*
 
 **std.file.10** — `w.sync() ! fs.IoError` flushes the writer and then asks the
 operating system to put the file on the disk (`fs.sync`, `std.fs.38`), so the
 data written so far survives a power failure. `close` and `drop` flush but do not
 sync. *(ADR 1098)*
 
-```ail norun rules=std.file.6,std.file.7,std.file.8,std.file.9,std.file.10
+**std.file.11** — A write to a handle goes to the file it opened, as with any open file.
+A writer made by `create` or `update` that is open when its path is removed keeps writing to
+the removed file without an error. A program that reads a file a writer is still buffering
+sees only what has been flushed (`std.file.7`). *(ADR 1341)*
+
+```ail norun rules=std.file.6,std.file.7,std.file.8,std.file.9,std.file.10,std.file.11
 use std.file
 
 fn main() !

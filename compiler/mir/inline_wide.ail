@@ -23,14 +23,21 @@ WIDE_LIMIT := 48
 ## How many instructions one caller may grow by through these copies.
 CALLER_GROWTH := 400
 
+## A function whose parameters or result are `std.lane` types goes inline up to this many instructions, at any call
+## and outside the growth budget (ADR 1332 rule 5, native.inline.2): a lane value passed through a call that stays
+## goes through the stack, which costs more than the copy.
+LANE_LIMIT := 200
+
 ## The candidates: each one's instruction count, and those called from one
 ## place (whose copy replaces the call).
 pub struct Wide
     pub sizes Map[str, int]
     pub single Set[str]
+    ## The candidates with lane types in their signature (LANE_LIMIT).
+    pub lane Set[str]
 
 pub fn wide_candidates(m Module, leaves Set[str]) Wide
-    mut out := Wide(sizes: Map[str, int](), single: Set[str]())
+    mut out := Wide(sizes: Map[str, int](), single: Set[str](), lane: Set[str]())
     # `--values` and `--trace` builds keep one frame per call.
     instr := env.get("AIL_INSTRUMENT") else ""
     if opt_off("wide") or opt_off("inline") or instr != ""
@@ -57,10 +64,13 @@ pub fn wide_candidates(m Module, leaves Set[str]) Wide
         # A function with a loop stays a call: the call costs little beside the
         # loop, and copied into a caller the loop measured slower (matmul 2x,
         # spectralnorm 1.7x on ail-linux), so only straight-line code goes.
-        if (n <= WIDE_LIMIT or single and n <= SINGLE_LIMIT) and find_loops(f).len() == 0
+        laned := n <= LANE_LIMIT and lane_signature(f)
+        if (n <= WIDE_LIMIT or single and n <= SINGLE_LIMIT or laned) and find_loops(f).len() == 0
             out.sizes[f.name] = n
             if single
                 out.single.add(f.name)
+            if laned
+                out.lane.add(f.name)
     out
 
 ## A function's instruction count, or -1 when it may not be copied: the
@@ -82,6 +92,15 @@ fn wide_size(f Func) int
             if t == 0
                 return -1
     n
+
+## Whether a parameter or the result of `f` is a lane value.
+fn lane_signature(f Func) bool
+    if ty_has_lane(f.ret)
+        return true
+    for p in f.params
+        if ty_has_lane(f.vals[p])
+            return true
+    false
 
 fn frame_prim(name str) bool
     match name
@@ -108,7 +127,7 @@ fn expand_wide(
     # `sret_convert` gives its callee (native.stack.2), and crash.
     mut take := wide
     if f.name.starts_with("rt.")
-        take = Wide(sizes: Map[str, int](), single: Set[str]())
+        take = Wide(sizes: Map[str, int](), single: Set[str](), lane: Set[str]())
     # Only calls inside a loop gain from a copy. Copies at calls made once
     # (`size()` reading the arguments in `main`) went with slower wordfreq,
     # sieve and collatz on ail-linux, and copies at every call cost the
@@ -131,7 +150,7 @@ fn expand_wide(
                 for _ in before..f.blocks.len()
                     warm.push(warm[b])
                 if n := take.sizes.get(name)
-                    if not take.single.contains(name)
+                    if not take.single.contains(name) and not take.lane.contains(name)
                         room -= n
                 budget -= 1
                 changed = true
@@ -151,6 +170,8 @@ fn first_wide_call(
         i := blk.insts[k]
         if i.op == "call" and i.name != self_name
             if leaves.contains(i.name)
+                return k
+            if wide.lane.contains(i.name)
                 return k
             if not warm
                 continue

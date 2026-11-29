@@ -1456,8 +1456,9 @@ reads; it traps when `x` is negative. *(ADR 1215)*
 IEEE 754 half-precision number, `b.bf16_le(at)` and `b.bf16_be(at)` as a bfloat16 (the
 high half of an `f32`). The result is a `float`, the half value widened exactly:
 subnormals, signed zeros, infinities and NaN keep their meaning. The bounds rule is that
-of `type.bytes.15`. There is a push for `f16` (`type.bytes.21`) and none for `bf16`, and there is no `f16`
-or `bf16` type. *(ADR 1325, ADR 1331)*
+of `type.bytes.15`. A NaN reads as a NaN; its payload bits are not defined (a signaling NaN may come out
+quiet). There is a push for `f16` (`type.bytes.21`) and none for `bf16`, a bulk read of a run of numbers
+(`type.bytes.28`), and no `f16` or `bf16` type. *(ADR 1325, ADR 1331)*
 
 ```ail rules=type.bytes.20
 fn main()
@@ -1494,6 +1495,20 @@ fn main()
     q := [1.0, 2.0, 3.0, 4.0]
     print(q.dot_f16_le(h))               # 1.0 - 4.0 + 0.2999267578125 + inf
     print(q[..2].dot_f16_le(h[..4]))     # 1.0 - 4.0 = -3.0
+```
+
+**type.bytes.28** — `b.f16s_le(at, n)` and `b.bf16s_le(at, n)` are a `List[float]` of the `n` half-precision
+(or bfloat16) numbers of 2 bytes each from index `at`, every one widened as `b.f16_le(at + 2 * i)` (or
+`b.bf16_le`) widens it. The range `at..at + 2 * n` is tested once, as the slice `b[at..at + 2 * n]` is
+(`type.bytes.4`): `0 <= at`, `0 <= n` and `at + 2 * n <= b.len()`, or it traps. It is one call and a vector loop
+(`vcvtph2ps` on x86-64, `fcvtl` on ARM64), so a row of a model's weights is widened at the speed of a list copy.
+Experimental in 0.3 ([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1331)*
+
+```ail rules=type.bytes.28
+fn main()
+    b := b"\x00\x3c\x00\xc0\x55\x35\x80\x3f"
+    print(b.f16s_le(0, 3))               # [1.0, -2.0, 0.333251953125]
+    print(b.bf16s_le(6, 1))              # [1.0]
 ```
 
 ```ail rules=type.bytes.15,type.bytes.16,type.bytes.17,type.bytes.18
@@ -1558,6 +1573,106 @@ fn main()
     x := b"\x01\x02\x03\x04"
     print(w.dot_u4i8(x))                 # 1*1 + 3*2 + 2*3 + 4*4 = 29
     print(w[1..].dot_u4i8(x[2..]))       # 3*3 + 4*4 = 25
+```
+
+**type.bytes.24** — *(experimental)* A block of up to 16 tokens meets packed 4-bit weights in one pass, the
+tokens in the lanes. `acts.block_i8(k)` on a `bytes` of `t` tokens' `k` `i8` activations one after the other
+(`t` from 1 to 16, `k` a multiple of 4; another shape traps) is the layout of the product: `tw` lanes, 1 for one token (the layout is the activations themselves), 4 for up to 4 tokens, 8 for up to 8
+and 16 for more, a column group of 4 columns at a time: byte `c % 4` of lane `l` of column group `c / 4` is column
+`c` of token `l` (0 for a lane past the last token), at `(c / 4 * tw + l) * 4 + c % 4`, so the result has `tw * k` bytes.
+`out.block_u4i8(w, xt, rb, g, r0, r1)` on a `List[int]` is then, for the rows `r0` to `r1 - 1` of `w` (rows of `rb`
+bytes of packed weights, `rb` a multiple of `g`) and `xt` made by `block_i8(2 * rb)`: `out` made `(r1 - r0) * (rb / g)
+* tw` long and its element `((row - r0) * (rb / g) + group) * tw + token` the sum of `type.bytes.23` for group `group`
+(`g` bytes, a multiple of 4 up to 65536, against `2 * g` columns) of row `row` and token `token`, exact, equal to
+`w[a..a + g].dot_u4i8(x[c..c + 2 * g])` for that token's `x`, and 0 for a lane past the last token. `out` is
+cleared and filled, and keeps its room for the next call; it must be mutable. `w` written as a slice of a variable or
+of a field is read in place, as for `type.bytes.19`, with no copy. A `g`, a row range, an `xt` or an output
+(more than 2^27 sums) that does not fit traps. *(ADR 1333)*
+
+```ail rules=type.bytes.24
+fn main()
+    w := b"\x21\x43\x21\x43"
+    acts := b"\x01\x02\x03\x04\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"
+    mut out := List[int]()
+    out.block_u4i8(w, acts.block_i8(8), 4, 4, 0, 1)
+    print(out[0])                        # token 0: 1*1 + 3*2 + 1*3 + 3*4 + 2*1 + 4*1 + 2*1 + 4*1 = 34
+    print(out[1])                        # token 1: 8 nibbles 1 + 3 + 1 + 3 + 2 + 4 + 2 + 4 = 20
+    print(out.len())                     # 1 row * 1 group * 4 lanes
+```
+
+**type.bytes.25** — *(experimental)* `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` on two `bytes` are the
+exact integer sums of a row of GGUF blocks of that format (`w`) against the `i8` activations `x`, one `int` a block in a
+`List[int]`; the scales are not read, the caller multiplies them in. A Q4_0 block is 18 bytes (a 2-byte scale, then 16
+bytes: weight `j` the low nibble of byte `j`, weight `j + 16` the high nibble) against 32 bytes of `x`, and its sum is
+`(nib - 8) * x` over its 32 weights. A Q8_0 block is 34 bytes (a scale, then 32 `i8` weights) against 32 bytes, and its
+sum is `w * x`. A Q4_K super-block is 144 bytes (`d` and `dmin`, 12 bytes of packed 6-bit scales `sc[j]` and mins `m[j]`
+for the 8 sub-blocks as `ggml` packs them, then 128 bytes where chunk `c` of 32 bytes holds sub-block `2c` in its low
+nibbles and `2c + 1` in its high nibbles) against 256 bytes of `x` (sub-block `j` meets `x[32j..32j + 32]`); it gives
+two numbers, `sum_j sc[j] * dot_j` and `sum_j m[j] * xsum_j`, where `dot_j` is the sum of nibble times `x` and `xsum_j` the
+sum of `x` of sub-block `j`. `w` must be a whole number of blocks and `x` 32 bytes (256 for Q4_K) a block, else a trap.
+Sums are exact on every target. Slices of variables and of fields are read in place. `out.sums_q4_0(w, x)`, `out.sums_q8_0(w, x)`
+and `out.sums_q4_k(w, x)` on a `List[int]` store the same sums into `out` (its old elements dropped, its room reused when it is large
+enough, and the same trap), so a loop over the rows of a matrix makes no list a row. *(ADR 1336)*
+
+```ail rules=type.bytes.25
+fn main()
+    q4 := bytes.from_list([(if k < 2 then 0 else 0x99).to_u8() for k in 0..18])
+    q8 := bytes.from_list([(if k < 2 then 0 else 2).to_u8() for k in 0..34])
+    x := bytes.from_list([(3).to_u8() for _k in 0..32])
+    print(q4.dot_q4_0(x))                # 32 weights of (9 - 8) * 3 = [96]
+    print(q8.dot_q8_0(x))                # 32 weights of 2 * 3 = [192]
+    both := q4.concat(q4)
+    print(both[18..].dot_q4_0(x))        # the second block: [96]
+```
+
+**type.bytes.26** — *(experimental)* `b.f64s_le(at, n)`, `b.f32s_le(at, n)`, `b.i64s_le(at, n)` and
+`b.i32s_le(at, n)` read `n` numbers of 8, 4, 8 and 4 bytes from `at`, each as the scalar read of the same
+kind (`type.bytes.15`) would, and give them as a list: `List[float]`, `List[f32]` (each single widened
+exactly), `List[int]` and `List[int]` (each sign-extended). `at` and `n` are `int`; the read traps, as the
+slice `at..at + n * w` would (`type.bytes.4`), unless `0 <= at`, `0 <= n` and `at + n * w <= b.len()`. `n == 0`
+gives an empty list. On every target (all are little-endian) `f64s_le` and `i64s_le` are one block copy.
+*(ADR 1340)*
+
+```ail rules=type.bytes.26
+fn main()
+    b := b"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40"
+    print(b.f64s_le(0, 2))               # [1.0, 2.0]
+    print(b.f64s_le(8, 1))               # [2.0]
+    print(b.i32s_le(12, 1))              # [1073741824]
+    print(b.f64s_le(16, 0).len())        # 0
+```
+
+**type.bytes.27** — *(experimental)* `out.push_f64s_le(xs)`, `out.push_f32s_le(xs)` and `out.push_i64s_le(xs)`
+on a `List[u8]` add the little-endian bytes of every element of a `List[float]`, a `List[f32]` and a `List[int]`:
+8, 4 and 8 bytes each, so `xs.len() * 8` (or `* 4`) bytes in all, the same as `push_f64_le` (`push_f32_le`,
+`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1340)*
+
+```ail rules=type.bytes.27
+fn main()
+    mut out := List[u8]()
+    out.push_f64s_le([1.0, 2.0])
+    out.push_i64s_le([1])
+    print(out.len())                     # 24
+    print(bytes.from_list(out).f64s_le(0, 2))   # [1.0, 2.0]
+```
+
+**type.bytes.29** — *(experimental)* `fs.fold_planes(src, tw, k, planes)` on a `List[float]`, with `src` a
+`List[int]`, folds digit planes to one number a token. `src` is read as blocks of `tw` elements (the lanes of `type.bytes.24`), and `tw >= planes * k`, `planes` from 1 to 4, `k >= 1`. `fs` is
+cleared and made `src.len() / tw * k` long (its room is kept); element `b * k + j` is the `float` of the
+wrapping sum over `p < planes` of `src[b * tw + planes * j + p]` shifted left by `8 * p` bits. So with tokens
+split into three base-256 digit planes (token `j` in lanes `3 * j` to `3 * j + 2`), the three sums of
+`block_u4i8` become the token's sum in one pass, with no checked arithmetic and no range scan on the caller's
+side. A `src.len()` that is not a multiple of `tw`, a `planes`, `k` or `tw` outside those ranges, or more than
+2^27 results traps. *(ADR 1343)*
+
+```ail rules=type.bytes.29
+fn main()
+    src := [1, 2, 3, 0, 0, 0, 4, 5, 6, 0, 0, 0]
+    mut fs := List[float]()
+    fs.fold_planes(src, 6, 1, 3)
+    print(fs)                            # [197121.0, 394500.0]
+    fs.fold_planes(src, 6, 2, 3)
+    print(fs.len())                      # 4: 2 blocks of 2 tokens
 ```
 
 ## Characters
@@ -2019,6 +2134,23 @@ fn main()
     print(xs.dot(ys))               # 9.5
     print(xs[1..3].dot(ys[2..]))    # -3.0
     print(xs[..0].dot(ys[..0]))     # 0.0
+```
+
+**type.coll.38** — `v.dot_rows(m, stride, n)` on `List[float]` and `List[f32]` is the list of the `n` dots of `v`
+with the rows of `m` that start `stride` elements apart: element `j` is `v.dot(m[j * stride..j * stride +
+v.len()])` (type.coll.36), with the same bits. The rows may overlap (`stride` below `v.len()`), and `stride` may
+be 0. `n` and `stride` below 0, or a last row that ends past the end of `m` (computed without overflow), trap;
+`n` 0 gives an empty list whatever `m` is. `v` and `m` written as slices of a variable or of a field are read in
+place, as for `dot`: `q[a..b].dot_rows(k[c..], stride, n)` makes no list but the result. The method does one
+call for all rows and works two rows at a time, so a short row costs less than a call of `dot`. *(ADR 1329)*
+
+```ail rules=type.coll.38
+fn main()
+    q := [1.0, 2.0]
+    m := [1.0, 1.0, 1.0, 2.0, 5.0, 5.0]
+    print(q.dot_rows(m, 2, 3))      # [3.0, 5.0, 15.0]
+    print(q.dot_rows(m[1..], 3, 1)) # [5.0]
+    print(q.dot_rows(m, 2, 0))      # []
 ```
 
 The diagnostics for `m.get(k, d)`, `contains_key` and `items()` suggest

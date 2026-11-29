@@ -1,0 +1,79 @@
+# native.inline.2 (ADR 1332 rule 5): a function value passed for a `fn` parameter of a kernel that works on lane
+# values is inlined into a copy of the kernel. `U8x32` here is a stand-in with the name of a std.lane type; the
+# rule keys on the name, so this runs before std.lane values are vector values. Every result is compared with
+# the same sum written out.
+struct U8x32
+    w0 int
+    w1 int
+
+fn mk(a int, b int) U8x32
+    U8x32(w0: a, w1: b)
+
+fn dbl(v U8x32) U8x32
+    U8x32(w0: v.w0 * 2, w1: v.w1 * 2)
+
+fn swap(v U8x32) U8x32
+    U8x32(w0: v.w1, w1: v.w0)
+
+# A kernel with one function parameter, the closure called in a loop.
+fn kernel(xs List[int], unpack fn(U8x32) U8x32) int
+    mut s := 0
+    for x in xs
+        r := unpack(mk(x, x + 1))
+        s = s + r.w0 + 3 * r.w1
+    s
+
+# A kernel that hands its parameter to another kernel: the copy of the second is made for the same code.
+fn outer(xs List[int], unpack fn(U8x32) U8x32) int
+    kernel(xs, unpack) + kernel(xs[1..], unpack)
+
+# Two function parameters, one of them a plain `fn(int) int`.
+fn two(xs List[int], unpack fn(U8x32) U8x32, f fn(int) int) int
+    mut s := 0
+    for x in xs
+        r := unpack(mk(x, f(x)))
+        s = s + r.w0 - r.w1
+    s
+
+# Recursion through the kernel: each level gets the same closure.
+fn deep(n int, unpack fn(U8x32) U8x32) int
+    if n == 0
+        return 0
+    r := unpack(mk(n, n * 2))
+    r.w0 + r.w1 + deep(n - 1, unpack)
+
+# A kernel on plain numbers is not a lane kernel: it keeps its indirect calls and its result.
+fn plain(xs List[int], f fn(int) int) int
+    mut s := 0
+    for x in xs
+        s = s + f(x)
+    s
+
+fn pick(c bool) fn(U8x32) U8x32
+    if c then dbl else swap
+
+fn main()
+    xs := [1, 2, 3, 4, 5]
+    k := 7
+    # Literal with a captured local, declared functions used as values.
+    print(kernel(xs, |v U8x32| U8x32(w0: v.w0 + k, w1: v.w1)))
+    print(kernel(xs, dbl))
+    print(kernel(xs, swap))
+    # The same closure object passed twice.
+    g := |v U8x32| U8x32(w0: v.w0 - k, w1: v.w1 + k)
+    print(kernel(xs, g) + kernel(xs, g))
+    print(outer(xs, dbl))
+    print(outer(xs, g))
+    print(two(xs, swap, |x int| x * k))
+    print(two(xs, g, |x int| x + 1))
+    print(deep(5, dbl))
+    print(deep(4, |v U8x32| U8x32(w0: v.w0 + k, w1: v.w1)))
+    # A closure the caller cannot name stays an indirect call.
+    for c in [true, false]
+        print(kernel(xs, pick(c)))
+    print(plain(xs, |x int| x * k))
+    # The values the closures give, written out.
+    mut want := 0
+    for x in xs
+        want = want + (x + k) + 3 * (x + 1)
+    print(want)

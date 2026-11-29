@@ -871,8 +871,9 @@ began or ended within the last 500 microseconds; an idle program sleeps at once 
 processor time. This changes how long a region takes and nothing else: the chunks, their order
 and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
 is reported after the chunks before it ended, so it is still the trap of the first failing
-iteration in order, but its trace shows the chunk's frames, not those of the loop in order.
-*(ADR 1327)*
+iteration in order. A region of a split loop (`conc.par.20`) is the exception: the main thread
+runs no chunk of it, because after a trap the block must run in order, for the tail's output before
+the trap. *(ADR 1327)*
 
 ```ail rules=conc.par.22
 fn main()
@@ -886,6 +887,15 @@ fn main()
         total += out[3999]
     print("{total}")
 ```
+
+**conc.par.23** — With `AIL_PAR_CLASSES=1` in the environment (off by default) a region learns
+how many workers suit it. Each region tries three worker counts, twice each: the one
+`conc.par.17` chose, half of it, and the number of performance cores when the system reports
+fewer than that (macOS, `hw.perflevel0.logicalcpu`). It then keeps the count with the lowest time
+per iteration, and tries all again every 512 runs. On macOS the first workers, up to the
+performance cores the main thread leaves, run at the interactive quality-of-service class and the
+others at a lower one. Only the time of a region changes: results, traps and effects are those of
+`conc.par.1`. *(ADR 1327, amended)*
 
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
