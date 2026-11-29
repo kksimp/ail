@@ -896,7 +896,7 @@ function may end with `m.get(key) else return Missing(key: key)`. The
 indented block is `err.else.2`'s: it MUST leave or end in a value of `e`'s
 success type. Anywhere
 else the statement form stays, and a value it would give must be bound
-(`err.else.4`). *(ADR 1095, ADR NNNN)*
+(`err.else.4`). *(ADR 1095, ADR 1368)*
 
 ```ail rules=err.else.7
 error enum CfgError
