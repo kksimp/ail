@@ -1124,6 +1124,8 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1343](1343-fold-planes.md) | `fs.fold_planes(src, tw, k, planes)`: the digit planes of a `block_u4i8` result folded to floats in one pass (`type.bytes.29`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1344](1344-block-q-multi-token.md) | `out.block_q4_0`, `block_q8_0` and `block_q4_k`: the block sums of GGUF rows for a block of tokens (`type.bytes.30`, `type.bytes.31`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1345](1345-reader-read-into.md) | `Reader.read_into(buf, n)` and `fs.fd_read_into`: reading into a caller-owned `List[u8]` so a read loop reuses one buffer *(delegated)* | Accepted | 2026-11-29 |
+| [1354](1354-gpu-vulkan-spirv-linux.md) | `std.gpu` on Linux: a Vulkan host and an in-house SPIR-V emitter (`block_u4i8`) *(delegated)* | Accepted | 2026-11-29 |
+| [1351](1351-gpu-exact-decode.md) | A decode token on the GPU with the CPU's bits: software binary64 in MSL *(delegated)* | Accepted | 2026-11-29 |
 | [1346](1346-rows-fold-kernels.md) | `ys.rows_u4i8`, `rows_q4_0`, `rows_q8_0` and `rows_q4_k`: the finished float of a row, scales folded in order after the block kernels (`type.bytes.32`, `type.bytes.33`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1347](1347-dot-product-one-token-kernels.md) | `sdot` and AVX-VNNI forms of the one-token and few-token block-sum kernels *(delegated)* | Accepted | 2026-11-29 |
 | [1348](1348-par-region-cache-and-spin.md) | Cheaper par regions, part 2: mid-size blocks from the thread cache, no clock on the way in, a spin that outlasts the gap, P-core pool on Apple Silicon (`conc.par.22`, `conc.par.24`) *(delegated)* | Accepted | 2026-11-29 |
