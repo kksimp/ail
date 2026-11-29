@@ -2,7 +2,7 @@
 # The gate fanned out over several containers, with the compiler built once per head (ADR 1337, docs/decisions/1337-gate-fanout.md).
 #
 #   tools/gate/fanout.sh build [SHA]         build the head once and publish it to the cache
-#   tools/gate/fanout.sh plan [N]            print the N shards (default 6): `I: SUITE...`, balanced by tools/gate/weights.txt
+#   tools/gate/fanout.sh plan [N]            print the N shards (default 8): `I: SUITE...`, balanced by tools/gate/weights.txt
 #   tools/gate/fanout.sh shard I [N]         in one container: restore the cache, run shard I of N, publish its result
 #   tools/gate/fanout.sh merge [N]           in any container: read the N results, check they cover the gate, print the verdict
 #   tools/gate/fanout.sh status [N]          which shards have published (a quick look while they run)
@@ -85,7 +85,7 @@ cmd_build() {
 suite_list() { grep -v '^#' tools/gate/suites.txt | grep -v '^$'; }
 
 cmd_plan() { # greedy longest-first: each suite to the shard with the least weight so far
-  n=${1:-6}
+  n=${1:-8}
   case "$n" in '' | *[!0-9]* | 0) die "N must be a positive number" ;; esac
   suite_list | awk -v n="$n" '
     FNR == NR { if ($0 !~ /^#/ && NF == 2) w[$2] = $1; next }
@@ -107,7 +107,7 @@ shard_suites() { # shard_suites I N: the suites of shard I, in plan order
 }
 
 cmd_shard() {
-  i=${1:-}; n=${2:-6}
+  i=${1:-}; n=${2:-8}
   case "$i" in '' | *[!0-9]*) die "usage: fanout.sh shard I [N]" ;; esac
   suites=$(shard_suites "$i" "$n")
   [ -n "$suites" ] || die "shard $i of $n has no suites (plan $n prints the shards)"
@@ -136,7 +136,7 @@ cmd_shard() {
 }
 
 cmd_status() {
-  n=${1:-6}
+  n=${1:-8}
   [ -d "$dir" ] || { echo "no cache for $sha yet"; return 0; }
   echo "head $sha: build $(verify_cache && echo "cached ($(field build_seconds) s)" || echo "not cached")"
   i=0
@@ -147,7 +147,7 @@ cmd_status() {
 }
 
 cmd_merge() {
-  n=${1:-6}
+  n=${1:-8}
   fails=0; longest=0; allsuites=""; logs=""
   verify_cache || die "no verified cache for $sha (the shards ran on another head, or none built)"
   i=0
