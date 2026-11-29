@@ -17,5 +17,8 @@ for line in open(src):
         open(f"{out}/{m.group(1).lower()}.metal", "w").write(t)
 PY
 ls "$tmp" | grep -q metal || { echo "no kernels found in quant.ail"; exit 1; }
-"${CXX:-g++}" -std=c++17 -O1 -Wno-attributes -I"$here/inc" -I"$tmp" -o "$tmp/check" "$here/check.cpp"
-"$tmp/check"
+# The `_rows` kernels take RPT (rows a thread) as a `#define` put before them; check several.
+for rpt in 1 2 3 4; do
+    "${CXX:-g++}" -std=c++17 -O1 -Wno-attributes -DRPT=$rpt -I"$here/inc" -I"$tmp" -o "$tmp/check" "$here/check.cpp"
+    "$tmp/check"
+done

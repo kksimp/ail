@@ -4,7 +4,7 @@ use codegen
 
 ## The kernels this file assembles.
 pub fn is_mq4k_kernel(name str) bool
-    name == "rt.vec_mq4k"
+    name == "rt.vec_mq4k" or name == "rt.vec_mq4k_dp"
 
 ## Four bytes of a block's 12 packed scale bytes in `first` and `lo`; the 6-bit scales (`mins` false) or mins of
 ## sub-blocks 0 to 7 as eight bytes in rax (`bq_sm` of compiler/rt/native/bdot_q.ail, four bytes at a time).
@@ -42,6 +42,71 @@ fn mq4k_scales(mut a Asm)
     a.vint_rr(0, 1, 105, 8, 8, 8)
     a.vmovups_mr128(at(RSP, 32), 9)
     a.vmovups_mr128(at(RSP, 48), 8)
+
+## `mq4k_scales` for `rt.vec_mq4k_dp`: the scales at rsp + 0 and the mins at rsp + 32 as eight doublewords each, one
+## number a doubleword (`vpmovzxbd` of the eight bytes staged at rsp + 616; `vpmulld` takes them as they are).
+fn mq4k_dp_scales(mut a Asm)
+    a.mov32_rm(R9, at(R10, 4))
+    a.mov32_rm(RCX, at(R10, 12))
+    mq4k_unpack(mut a, R9, RCX, false)
+    a.mov_mr(at(RSP, 616), RAX)
+    a.vint_rm(1, 2, 49, 6, 0, at(RSP, 616))
+    a.vmovdqu_mr(1, at(RSP, 0), 6)
+    a.mov32_rm(R9, at(R10, 8))
+    a.mov32_rm(RCX, at(R10, 12))
+    mq4k_unpack(mut a, R9, RCX, true)
+    a.mov_mr(at(RSP, 616), RAX)
+    a.vint_rm(1, 2, 49, 6, 0, at(RSP, 616))
+    a.vmovdqu_mr(1, at(RSP, 32), 6)
+
+## The body of `rt.vec_mq4k_dp` for `tw` tokens (`l`, `nch` as `mq4k_body`), with AVX-VNNI. A group of four columns is
+## broadcast once, `vpand` by 0x0f gives its low nibbles (sub-block `2c`) and `vpxor` with them the high ones times 16
+## (sub-block `2c + 1`, no shift); `vpdpbusd` adds the products of nibbles (unsigned) and activations (signed) of four
+## columns a token into a doubleword (ymm0, ymm1 low; ymm4, ymm5 high, a chunk of 8 tokens each). After the eight groups
+## of a chunk the sums are exact doublewords (`vpsrad` by 4 undoes the 16), which `vpmulld` weighs by the sub-block's scale
+## into `sumi` (ymm8, 9). The sums of a sub-block's activations (`vpdpbusd` against one bytes; the same for every row, made
+## once a super-block into the frame at rsp + 64 + 64 j + 32 tc as doublewords) are weighed by the mins into `summs` (ymm10, 11).
+fn mq4k_dp_body(mut a Asm, l int, nch int, tw int)
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    for j in 0..8
+        for tc in 0..nch
+            a.vpxor(l, 0, 0, 0)
+            for m in 0..8
+                a.vpdpbusd_m(l, 0, 14, at(RSI, (8 * j + m) * tw * 4 + 32 * tc))
+            a.vmovdqu_mr(l, at(RSP, 64 + 64 * j + 32 * tc), 0)
+    a.mov_rr(R10, RDI)
+    a.mov_rr(R11, RDX)
+    a.mov_rm(R8, at(RSP, 576))
+    a.bind(rowtop)
+    mq4k_dp_scales(mut a)
+    for tc in 0..nch
+        a.vpd_rrr(87, 8 + tc, 8 + tc, 8 + tc)
+        a.vpd_rrr(87, 10 + tc, 10 + tc, 10 + tc)
+    for c in 0..4
+        for tc in 0..nch
+            a.vpxor(l, tc, tc, tc)
+            a.vpxor(l, 4 + tc, 4 + tc, 4 + tc)
+        for m in 0..8
+            a.vpbroadcastd_m(l, 2, at(R10, 16 + 32 * c + 4 * m))
+            a.vpand(l, 3, 2, 15)
+            a.vpxor(l, 6, 2, 3)
+            for tc in 0..nch
+                a.vpdpbusd_m(l, tc, 3, at(RSI, (8 * (2 * c) + m) * tw * 4 + 32 * tc))
+                a.vpdpbusd_m(l, 4 + tc, 6, at(RSI, (8 * (2 * c + 1) + m) * tw * 4 + 32 * tc))
+        for h in 0..2
+            j := 2 * c + h
+            a.vpbroadcastd_m(l, 12, at(RSP, 4 * j))
+            a.vpbroadcastd_m(l, 13, at(RSP, 32 + 4 * j))
+            for tc in 0..nch
+                if h == 1
+                    a.vpsrad_i(l, 4 + tc, 4 + tc, 4)
+                a.vpmulld(l, 7, 4 * h + tc, 12)
+                a.vpaddd(l, 8 + tc, 8 + tc, 7)
+                a.vpmulld_m(l, 7, 13, at(RSP, 64 + 64 * j + 32 * tc))
+                a.vpaddd(l, 10 + tc, 10 + tc, 7)
+    mq4k_store_next(mut a, l, nch, tw, rowtop, top)
 
 ## The body for `tw` tokens: `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of 8 tokens (1 or 2).
 fn mq4k_body(mut a Asm, l int, nch int, tw int)
@@ -93,6 +158,10 @@ fn mq4k_body(mut a Asm, l int, nch int, tw int)
                 a.vpaddd(l, 8 + tc, 8 + tc, 7)
                 a.vpmaddwd_m(l, 7, 13, at(RSP, 64 + 64 * j + 32 * tc))
                 a.vpaddd(l, 10 + tc, 10 + tc, 7)
+    mq4k_store_next(mut a, l, nch, tw, rowtop, top)
+
+## The sums of ymm8 to ymm11 stored for the row, then the next row, then the next super-block; the end of the kernel.
+fn mq4k_store_next(mut a Asm, l int, nch int, tw int, rowtop int, top int)
     for h in 0..2
         for tc in 0..nch
             s := 8 + 2 * h + tc
@@ -128,8 +197,9 @@ fn mq4k_body(mut a Asm, l int, nch int, tw int)
 ## 64 bytes, activation sums 512, then rows, row stride, output row stride, activation block stride, blocks left.
 ## ymm14 = one bytes, ymm15 = 0x0f bytes.
 pub fn gen_mq4k_kernel(mut a Asm, name str)
-    if name != "rt.vec_mq4k"
+    if not is_mq4k_kernel(name)
         unreachable("x64: no kernel {name}")
+    dp := name == "rt.vec_mq4k_dp"
     a.alu_ri("sub", RSP, 640)
     a.mov_mr(at(RSP, 576), R8)
     a.mov_mr(at(RSP, 608), RCX)
@@ -154,8 +224,14 @@ pub fn gen_mq4k_kernel(mut a Asm, name str)
     a.jcc(CC_E, l16)
     a.alu_ri("cmp", R9, 8)
     a.jcc(CC_E, l8)
-    mq4k_body(mut a, 0, 1, 4)
+    mq4k_pick(mut a, dp, 0, 1, 4)
     a.bind(l8)
-    mq4k_body(mut a, 1, 1, 8)
+    mq4k_pick(mut a, dp, 1, 1, 8)
     a.bind(l16)
-    mq4k_body(mut a, 1, 2, 16)
+    mq4k_pick(mut a, dp, 1, 2, 16)
+
+fn mq4k_pick(mut a Asm, dp bool, l int, nch int, tw int)
+    if dp
+        mq4k_dp_body(mut a, l, nch, tw)
+    else
+        mq4k_body(mut a, l, nch, tw)

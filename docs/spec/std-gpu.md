@@ -105,7 +105,9 @@ device memory. `dev.u4i8_pipeline()` is the pipeline of the integer kernel of `o
 packed weights, `xt` the uploaded `acts.block_i8(2 * rb)` (`tw` lanes), `out` a buffer of `(r1 - r0) * (rb / g) * tw` 32-bit
 integers, equal element for element to the CPU's `List[int]`, read with `out.read_sums(n)`. The kernel does integer math only,
 so it needs no `--accel` to be exact, but the module is only usable where Metal is. Several jobs chain in one command buffer
-with no read back between them. *(kksimp/ail#1599, ADR 1349)*
+with no read back between them. `dev.u4i8_pipeline_fast(tw, rows)` and `gpu.u4i8_fast_job(p, w, xt, out, rb, g, r0, r1, tw)` are the
+fastest measured form for any `tw` (several rows a thread, 16-bit partial products; `g` a multiple of 16, `rows` is `r1 - r0`), with the same
+sums. *(kksimp/ail#1599, ADR 1349)*
 
 ```ail rules=std.gpu.9 norun
 use std.gpu
@@ -136,6 +138,13 @@ for `out.block_q4_k` (144-byte super-blocks, `acts.block_i8(256 * nb)`); `out` h
 
 **std.gpu.16** — A job of `std.gpu.14` or `std.gpu.15` traps unless `nb >= 1`, `0 <= r0 <= r1` and `tw` is 1, 4, 8 or 16.
 Chained jobs, and the kernels of `std.gpu.9`, share one `run_all` with no read back between them. *(ADR 1352)*
+
+**std.gpu.23** — *(experimental)* `quant.q8_0_rows_pipeline(dev, rpt)`, `quant.q4_0_rows_pipeline(dev, rpt)` and
+`quant.q4_k_rows_pipeline(dev, rpt)` (`rpt` 1 to 8) make kernels that do `rpt` rows a thread, and
+`quant.q8_0_rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)` (and `q4_0_`, `q4_k_`) dispatch them with the `out` layout of
+`std.gpu.14` and `std.gpu.15`, so the sums are the same integers. A thread loads the weights of its rows once and the
+activations of each lane once for all of them, and adds Q4_0 and Q4_K products in 16-bit lanes (the sums fit). `quant.q8_0_rows_f_pipeline(dev, rpt)` is the Q8_0 kernel with its products in `float` (exact: a block's sums stay below 2^24), dispatched by `q8_0_rows_job`. `quant.q4_0_default_rpt(tw)`, `q8_0_default_rpt(tw)` and `q4_k_default_rpt(tw)` give the `rpt` that was fastest on an Apple M2. A last
+group of fewer than `rpt` rows is allowed. `rpt` outside 1 to 8 traps. *(ADR 1352)*
 
 ```ail rules=std.gpu.14,std.gpu.15,std.gpu.16 norun
 use std.gpu

@@ -1,0 +1,35 @@
+## Kernels that work in v8 to v15 (AAPCS64: the low halves, d8 to d15, are callee-saved, native-abi.md §1) get an
+## entry that keeps them: the entry saves d8 to d15 and x30, calls the kernel's body, which follows it, and puts them
+## back. Without it a caller that holds a `float` in one of them across `out.sums_q4_0(w, x)` reads another number
+## after the call.
+use codegen
+
+## Whether the kernel `name` uses v8 to v15 and does not save them itself.
+pub fn kernel_keeps_d(name str) bool
+    name == "rt.vec_q40_dp"
+        or name == "rt.vec_q80_dp"
+        or name == "rt.vec_blk_u4i8_1_dp"
+        or name == "rt.vec_q3k_dp"
+        or name == "rt.vec_q5k_dp"
+        or name == "rt.vec_q2k_dp"
+        or name == "rt.vec_mq6k_dp"
+        or name == "rt.vec_mq3k_dp"
+        or name == "rt.vec_mq5k_dp"
+        or name == "rt.vec_mq2k_dp"
+
+## The entry: 80 bytes of stack, d8 to d15 and x30 stored, `bl` to the body that is assembled next, the loads, `ret`.
+## The argument registers are not touched.
+pub fn kernel_save_d(mut a Asm)
+    body := a.label()
+    a.alu_ri("sub", SP, SP, 80)
+    for r in 0..8
+        a.str_d(8 + r, SP, 8 * r)
+    a.str(30, SP, 64)
+    a.fixups.push(Fixup(at: a.code.len(), kind: "b26", label: body, sym: ""))
+    a.word(2483027968)
+    for r in 0..8
+        a.ldr_d(8 + r, SP, 8 * r)
+    a.ldr(30, SP, 64)
+    a.alu_ri("add", SP, SP, 80)
+    a.ret()
+    a.bind(body)

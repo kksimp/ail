@@ -34,6 +34,15 @@ half-precision scales a group, converts them and does the float arithmetic with 
 - **The runtime body is AIL** in the new file `compiler/rt/native/rows.ail`, calling `rt.bblock_u4i8` and `rt.bmq_run`
   unchanged, so any kernel those dispatch to (sdot, VNNI, Metal later) is used with no change here.
 - **Assembled fold, one token, MLX** (`rt.vec_fold_mlx`, new files `compiler/x64/kernels_fold.ail` and `compiler/a64/kernels_fold.ail`, AIL definition in `rows.ail`): for `k == 1` the fold of two rows at a time is assembled on x86-64 (scalar AVX, two rows interleaved) and ARM64 (scalar `fmul`/`fadd`), with the scales widened in bulk by `vec_f16w` first. Same expressions and order as the AIL fold, so the same bits (checked on both targets, odd row counts included). On x86-64 the fold costs about 35% less than the AIL fold (1 plane, 2048 rows by 48 groups: kernel 217 us, whole call 410 us against 524 us with the caller's fold); it is still about as large as the kernel. A vector fold across rows needs strided gathers of the sums and scales and measured no cheaper on paper; the remaining cost is the widening and the serial adds.
+- **Assembled fold, several tokens, one plane** (`rt.vec_fold_mlxk`, same files, AIL definition in `rows.ail`; 2026-11-29): for `k >= 4` tokens
+  of one plane (`cx` set) the fold of the first `4 * (k / 4)` tokens is one kernel call for the whole chunk of rows, across the token
+  lanes (x86-64: `vpaddq` and `vsubpd` of 1.5 * 2^52 turn the 64-bit sums into exact doubles, four lanes in a `ymm`; ARM64: `scvtf v.2d`,
+  two lanes); every multiply and add is its own `vmulpd`/`vaddpd` (`fmul`/`fadd`), so each lane has the bits of the AIL fold. The
+  remaining `k % 4` tokens use the AIL fold. Measured on x86-64 (`tools/perfbench/micro/rows_fold16.ail`, 2048 rows by 24 groups, 16
+  tokens, VNNI kernel): kernel 478 us, kernel plus the caller's AIL fold (sums copied to floats, terms added) 1935 us, `rows_u4i8`
+  938 us, so the read-back costs 460 us against 1457 us. In ail-llm's act-8 prefill (synthetic 1.5B model, one thread, 128 tokens) it
+  takes 11.9 s to 7.9 s with logits identical (the caller then asks `rows_u4i8` for each run of 16 tokens instead of `lane_sums` and
+  `fold_at`).
 - Slices of a variable or a field as `w`, `sc`, `bi` are read in place. Traps are listed in `type.bytes.32` and `.33`.
 
 ## Rejected alternatives

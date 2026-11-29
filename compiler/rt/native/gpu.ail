@@ -642,8 +642,19 @@ fn gpu_vec_ptr(tok int) int
 ## Gives a device vector's buffer back to the pool.
 fn gpu_vec_free(tok int) int
     st := load64(global(GPU_ST))
-    if st != 0 and tok != 0
-        gpu_unscratch(st, tok)
+    if st == 0 or tok == 0
+        return 0
+    # A queued dispatch may still write the buffer or read it: the pool gets it back when the command buffer has run,
+    # or the next call's list could be copied into it and then overwritten on the device.
+    if load64(st + 8 * GS_CMD) != 0
+        if load64(st + 8 * GS_NPEND) >= GPU_PEND_MAX
+            gpu_vec_sync()
+        else
+            np := load64(st + 8 * GS_NPEND)
+            store64(load64(st + 8 * GS_PEND) + 8 * np, tok)
+            store64(st + 8 * GS_NPEND, np + 1)
+            return 0
+    gpu_unscratch(st, tok)
     0
 
 ## Releases the temporary buffers of a call (kept weight buffers stay); the result buffer too when `keep` is false.
