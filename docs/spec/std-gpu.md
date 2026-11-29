@@ -105,7 +105,9 @@ device memory. `dev.u4i8_pipeline()` is the pipeline of the integer kernel of `o
 packed weights, `xt` the uploaded `acts.block_i8(2 * rb)` (`tw` lanes), `out` a buffer of `(r1 - r0) * (rb / g) * tw` 32-bit
 integers, equal element for element to the CPU's `List[int]`, read with `out.read_sums(n)`. The kernel does integer math only,
 so it needs no `--accel` to be exact, but the module is only usable where Metal is. Several jobs chain in one command buffer
-with no read back between them. *(kksimp/ail#1599, ADR 1349)*
+with no read back between them. `dev.u4i8_pipeline_fast(tw, rows)` and `gpu.u4i8_fast_job(p, w, xt, out, rb, g, r0, r1, tw)` are the
+fastest measured form for any `tw` (several rows a thread, 16-bit partial products; `g` a multiple of 16, `rows` is `r1 - r0`), with the same
+sums. *(kksimp/ail#1599, ADR 1349)*
 
 ```ail rules=std.gpu.9 norun
 use std.gpu
