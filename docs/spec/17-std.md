@@ -1817,7 +1817,9 @@ seconds (less if the server's `Keep-Alive: timeout=` says so). The next
 request to the same origin, redirects included, uses it; a pooled connection
 the server has closed is dropped when found, and a request that fails on one
 before any response byte arrived (a reset or end of file) is sent again, once, on a new
-connection, whatever its method, as browsers do (ADR 0915); a failure after a response
+connection, whatever its method, as browsers do (ADR 0915); a request that an HTTP/2 server
+says it did not process (GOAWAY below the stream's id, REFUSED_STREAM) is also sent again once,
+whatever the connection (ADR 1342); a failure after a response
 byte, or on a new connection, is not. The header
 `Connection: close` in `opts.headers` sends that header and keeps nothing.
 The header `Transfer-Encoding: chunked` sends the body of `POST`, `PUT` and
