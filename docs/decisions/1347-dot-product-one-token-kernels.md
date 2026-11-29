@@ -74,4 +74,14 @@ high nibbles cost no shift. The sums of the activations come from `vpdpbusd` aga
 and the K formats keep their AVX2 kernels: counted per block, VNNI saves no instruction there (the unpack dominates).
 Measured on a cloud Xeon with AVX-VNNI, one core, in GMAC/s (tools/perfbench/micro/block_mq*.ail, 16 tokens):
 Q8_0 27 to 78, Q4_0 41 to 52, Q4_K 53 to 79, Q6_K 28 to 36, Q5_K 30 to 39, Q3_K 28 to 32, Q2_K 35 to 63.
-Not done: AVX512-VNNI forms for CPUs without AVX-VNNI (Zen 4, Ice Lake) and Windows (`dp_ok` is Linux x86-64 only).
+
+### AVX512-VNNI
+
+CPUs with AVX512-VNNI but no AVX-VNNI (Zen 4, Ice Lake and Cascade Lake servers) run the same kernels with `vpdpbusd` in its
+EVEX form on 256-bit vectors (AVX512VL; no zmm, so no frequency penalty). `rt.vnni_ok` returns 1 for AVX-VNNI, 3 for AVX512F,
+AVX512VL and AVX512_VNNI with OSXSAVE and XCR0 bits 1, 2, 5, 6, 7 set (`xgetbv`), else 0; slot 72 keeps it (3 included) and
+`dp_z` (bdp.ail) asks for it. The kernels cannot read the slot, so the EVEX forms are separate names, `X_dz` for each of the
+12 kernels that use `vpdpbusd` (the four `block_u4i8`, `sums_q8_0`, the seven multi-token kernels), assembled from the same
+generators with `Asm.evex` set. std.lane's `ldot4` does the same with `LANE_ISA` 3. Not tested on hardware without AVX-VNNI:
+the cloud CPU has both, so the `_dz` paths were run by forcing the CPU level to 3 under gdb; the goldens of `bytes_block_q`,
+`bytes_kquants`, `bytes_block4`, `bytes_qdot` and `lane_wide` match. Windows keeps the AVX2 kernels (`dp_ok` is Linux x86-64 only).

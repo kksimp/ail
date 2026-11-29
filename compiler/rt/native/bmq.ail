@@ -84,22 +84,30 @@ fn bmq_run(kind int, out List[int], w str, wo int, xt str, nb int, span int)
             bq_run_at(kind, p + r * nb * bq_stride(kind), x, nb, d + 8 * r * per)
         return
     if kind == 0
-        if dp_ok()
+        if dp_z()
+            vec_mq40_dz(p, x, d, nb, rows, tw)
+        elif dp_ok()
             vec_mq40_dp(p, x, d, nb, rows, tw)
         else
             vec_mq40(p, x, d, nb, rows, tw)
     elif kind == 1
-        if dp_ok()
+        if dp_z()
+            vec_mq80_dz(p, x, d, nb, rows, tw)
+        elif dp_ok()
             vec_mq80_dp(p, x, d, nb, rows, tw)
         else
             vec_mq80(p, x, d, nb, rows, tw)
     elif kind == 2
-        if dp_ok()
+        if dp_z()
+            vec_mq4k_dz(p, x, d, nb, rows, tw)
+        elif dp_ok()
             vec_mq4k_dp(p, x, d, nb, rows, tw)
         else
             vec_mq4k(p, x, d, nb, rows, tw)
     elif kind == 3
-        if dp_ok()
+        if dp_z()
+            vec_mq6k_dz(p, x, d, nb, rows, tw)
+        elif dp_ok()
             vec_mq6k_dp(p, x, d, nb, rows, tw)
         else
             vec_mq6k(p, x, d, nb, rows, tw)
@@ -120,16 +128,23 @@ fn vec_mq6k_dp(p int, x int, d int, nb int, rows int, tw int)
 ## The block kernel of `kind` 4 (Q5_K), 5 (Q3_K) or 6 (Q2_K), by the kernel of the CPU (`kq_fast` is 1).
 fn kq_block(kind int, p int, x int, d int, nb int, rows int, tw int)
     dp := dp_ok()
+    z := dp_z()
     if kind == 5
-        if dp
+        if z
+            vec_mq3k_dz(p, x, d, nb, rows, tw)
+        elif dp
             vec_mq3k_dp(p, x, d, nb, rows, tw)
         else
             vec_mq3k(p, x, d, nb, rows, tw)
     elif kind == 4
-        if dp
+        if z
+            vec_mq5k_dz(p, x, d, nb, rows, tw)
+        elif dp
             vec_mq5k_dp(p, x, d, nb, rows, tw)
         else
             vec_mq5k(p, x, d, nb, rows, tw)
+    elif z
+        vec_mq2k_dz(p, x, d, nb, rows, tw)
     elif dp
         vec_mq2k_dp(p, x, d, nb, rows, tw)
     else
@@ -202,7 +217,10 @@ fn bq_run_at(kind int, p int, q int, nb int, d int)
         if kind == 0
             vec_q40_dp(p, q, nb, d)
         elif kind == 1
-            vec_q80_dp(p, q, nb, d)
+            if dp_z()
+                vec_q80_dz(p, q, nb, d)
+            else
+                vec_q80_dp(p, q, nb, d)
         else
             vec_q4k_dp(p, q, nb, d)
     elif kind == 0
@@ -293,3 +311,25 @@ fn bmq_ref4k(p int, x int, d int, nb int, rows int, tw int)
                     summs = summs + bq_sm(w, j, 1) * xs
                 store64(d + 8 * (((r * nb + b) * 2) * tw + l), sumi)
                 store64(d + 8 * (((r * nb + b) * 2 + 1) * tw + l), summs)
+
+## The `_dz` forms of the multi-token kernels (AVX512-VNNI, `dp_z`): the same definitions as the `_dp` forms.
+fn vec_mq40_dz(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq40_dp(p, x, d, nb, rows, tw)
+
+fn vec_mq80_dz(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq80_dp(p, x, d, nb, rows, tw)
+
+fn vec_mq4k_dz(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq4k_dp(p, x, d, nb, rows, tw)
+
+fn vec_mq6k_dz(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq6k_dp(p, x, d, nb, rows, tw)
+
+fn vec_mq3k_dz(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq3k_dp(p, x, d, nb, rows, tw)
+
+fn vec_mq5k_dz(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq5k_dp(p, x, d, nb, rows, tw)
+
+fn vec_mq2k_dz(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq2k_dp(p, x, d, nb, rows, tw)
