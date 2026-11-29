@@ -235,7 +235,7 @@ fn main() !
             for path in args[6..]
                 print("== {path}")
                 rt := runtime_with(args[1], path, args[3], args[4])?
-                print(executable_hex(lower_file(path, rt, args[5])?, path, args[2]))
+                print(build_hex(path, rt, args[5], args[2])?)
         "test" | "task" | "try" | "mcp" | "lsp" | "sanitize" | "leak" | "infer" | "merge" | "selftest" | "version" =>
             # tool.path.2: these are programs the launcher runs; the compiler binary alone has none of them.
             io.eprint(STANDALONE_HELP.replace("CMD", args[0]))
@@ -586,6 +586,20 @@ fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool)
         io.exit(2)
         return
     write_exe(exe, out, target)
+
+## The executable of the program at `path` as hex, with its start-up image when the build may keep one
+## (ADR 1191), as `compile_fresh` makes it: `build-many` gives the bytes `ail build` gives (ADR 0814).
+fn build_hex(path str, rt ast.Program?, std str, target str) !str
+    mode := if image_on(target) then mir.IMAGE_ON else ""
+    m := lower_file_mode(path, rt, std, "", mode)?
+    if not m.notes.contains(IMAGE_NOTE)
+        return executable_hex(m, path, target)
+    name := path.split("/").last() else path
+    ident := name.replace(".ail", "")
+    code := a64.generate(m, a64.MACOS)
+    image := image_make(code, ident)
+    list := if image.len() > 0 then obj.macho_with(code, ident, image) else obj.macho(code, ident)
+    obj.hex(list)
 
 ## The note the lowering leaves when the program can write a start-up image (`mir.IMAGE_ON`).
 IMAGE_NOTE := "image\tdump"
