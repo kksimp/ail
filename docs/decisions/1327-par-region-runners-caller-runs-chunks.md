@@ -34,6 +34,14 @@ tens of microseconds later, paid a wake for every worker.
    thread at all: a trap there must be followed by the block run in order, so the tail's output before the trap
    is kept (`par_split_trap` lost a line in 3 of 6 runs when the caller ran the head).
 
+6. **Core classes and a learned worker count, off by default (kksimp/ail#1648, conc.par.23).** With
+   `AIL_PAR_CLASSES=1`: the runtime reads the performance cores (macOS `hw.perflevel0.logicalcpu`; hybrid Intel and
+   Linux ARM `cpu_capacity` are not read yet), workers on macOS set a quality-of-service class (interactive for the
+   first ones, lower for the rest), and each region site tries the model's worker count, half of it and the performance
+   core count, twice each, keeps the fastest per iteration and tries again every 512 runs. Chunks claimed from a shared
+   counter (item 3) is decision 1. Untested on hybrid hardware: the cloud box has 4 equal cores, where it only
+   chooses among 4 and 2 workers. A Mac run comparing 4 and 8 workers per phase decides whether it becomes the default.
+
 ## Measured
 
 Cloud container, 4 cores, best of 200 runs, `[row(..) par for r in 0..rows]` over `x`, the old and new runtime

@@ -49,6 +49,10 @@ P_SITES := 88
 P_MCHUNK := 96
 # When the last region ended (`time_mono_ns`): workers spin for work only soon after (conc.par.22).
 P_LASTREG := 104
+# `AIL_PAR_CLASSES=1` (conc.par.23): the address of the table of worker counts each region has
+# learned (64 bytes a site), else 0; and the performance cores the system reports, else 0.
+P_CLASSES := 112
+P_PCORES := 120
 P_CUR := 128
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
@@ -167,6 +171,12 @@ fn pool() int
     store64(q + P_TARGET, cores())
     if os_env_get("AIL_PAR_LOG") != ""
         store64(q + P_LOG, 1)
+    if os_env_get("AIL_PAR_CLASSES") == "1"
+        wt := sys_mmap(64 * SITE_TBL)
+        if wt < 0
+            fail(1, 0, 0)
+        store64(q + P_CLASSES, wt)
+        store64(q + P_PCORES, perf_cores())
     sites := sys_mmap(16 * SITE_TBL)
     if sites < 0
         fail(1, 0, 0)
@@ -186,6 +196,26 @@ fn pool() int
     # threads there is no limit; deep recursion meets the guard page instead.
     store64(global(STACK_LIMIT), 0)
     q
+
+## The performance cores of a machine with two kinds of core, else 0 (conc.par.23). Only
+## macOS reports them here: `hw.perflevel0.logicalcpu` is the count of the fastest level.
+fn perf_cores() int
+    if target() != 2
+        return 0
+    buf := alloc_raw(16, KIND_BYTES)
+    store64(buf, 0)
+    store64(buf + 8, 8)
+    r := import_call(
+        "_sysctlbyname",
+        os_cstr(OS_PATH_A, "hw.perflevel0.logicalcpu"),
+        buf,
+        buf + 8,
+        0,
+        0,
+    )
+    if r != 0 or load64(buf) < 1 or load64(buf) >= hw_cores()
+        return 0
+    load64(buf)
 
 ## A task record for function `id` of `dispatch`; the caller stores the
 ## arguments from `T_ARGS` and calls `task_start`.
@@ -277,6 +307,11 @@ fn start_pthread(low int, idx int)
 fn thread_entry(idx int) int
     p := load64(global(TASKS))
     store64(p + P_TOP + 8 * idx, sp())
+    # conc.par.23: the main thread takes one performance core, so the first workers up to
+    # the rest of them run at the interactive class and the others at a lower one.
+    pc := load64(p + P_PCORES)
+    if load64(p + P_CLASSES) != 0 and pc > 0
+        import_call("_pthread_set_qos_class_self_np", if idx < pc - 1 then 33 else 17, 0, 0, 0)
     worker_main(idx)
     0
 
@@ -836,17 +871,29 @@ fn par_start_held(id int, env int, lo int, hi int, work int) int
 fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     p := pool()
     atomic_add(p + P_REGION, 1)
-    store64(p + P_LASTREG, time_mono_ns())
+    t0 := time_mono_ns()
+    store64(p + P_LASTREG, t0)
     n := hi - lo
-    w := par_width(n, work)
+    mut w := par_width(n, work)
+    # conc.par.23: with `AIL_PAR_CLASSES=1` the region tries a few worker counts and keeps the fastest.
+    mut ent := 0
+    mut kc := 0
+    if load64(p + P_CLASSES) != 0
+        ent = load64(p + P_CLASSES) + 64 * (id % SITE_TBL)
+        kc = par_wpick(p, ent, w)
+        w = par_wwidth(p, kc, w)
     mut chunks := 4 * w
     if chunks > n
         chunks = n
     size := (n + chunks - 1) / chunks
     chunks = (n + size - 1) / size
     par_log(n, work, w, chunks)
-    grp := alloc(8 * chunks + 56, KIND_ENV)
+    grp := alloc(8 * chunks + 88, KIND_ENV)
     store64(grp, chunks)
+    store64(g_ent(grp), ent)
+    store64(g_ent(grp) + 8, kc)
+    store64(g_ent(grp) + 16, n)
+    store64(g_ent(grp) + 24, t0)
     if held
         store64(g_held(grp), 1)
     if target() == 3
@@ -885,6 +932,46 @@ fn g_fin(grp int) int
 
 fn g_sleep(grp int) int
     grp + 40 + 8 * load64(grp)
+
+## The learned-width entry of the region (0 when off), the width tried, the iterations and
+## the start time, four words (conc.par.23).
+fn g_ent(grp int) int
+    grp + 56 + 8 * load64(grp)
+
+## Worker counts a region tries (conc.par.23): the cost model's, half of it, and the
+## performance cores when the system reports fewer of them than that.
+fn par_wcands(p int, w int) int
+    pc := load64(p + P_PCORES)
+    if pc >= 2 and pc < w then 3 else 2
+
+fn par_wwidth(p int, k int, w int) int
+    if k == 0
+        return w
+    if k == 1
+        return if w / 2 < 2 then 2 else w / 2
+    load64(p + P_PCORES)
+
+## Which count the region `ent` tries now: each twice, then the one with the lowest time
+## per iteration so far, and all again every 512 runs (sizes and the machine's load change).
+## The entry: word 0 runs, words 4 to 6 the nanoseconds per 1024 iterations of each count.
+fn par_wpick(p int, ent int, w int) int
+    nc := par_wcands(p, w)
+    mut runs := load64(ent)
+    if runs >= 512
+        runs = 0
+        for c in 0..3
+            store64(ent + 32 + 8 * c, 0)
+    store64(ent, runs + 1)
+    if runs < 2 * nc
+        return runs % nc
+    mut best := 0
+    mut bt := load64(ent + 32)
+    for c in 1..nc
+        t := load64(ent + 32 + 8 * c)
+        if t != 0 and (bt == 0 or t < bt)
+            best = c
+            bt = t
+    best
 
 ## 1 when the main thread runs no chunk of the group (`par_start_held`).
 fn g_held(grp int) int
@@ -989,7 +1076,16 @@ fn par_wait(grp int) bool
         if atomic_load(crec + T_STATE) != 2
             ok = false
     atomic_add(p + P_REGION, -1)
-    store64(p + P_LASTREG, time_mono_ns())
+    now := time_mono_ns()
+    store64(p + P_LASTREG, now)
+    ent := load64(g_ent(grp))
+    if ent != 0
+        iters := load64(g_ent(grp) + 16)
+        dt := now - load64(g_ent(grp) + 24)
+        per := (if dt < 1 then 1 else dt) * 1024 / (if iters < 1 then 1 else iters)
+        slot := ent + 32 + 8 * load64(g_ent(grp) + 8)
+        old := load64(slot)
+        store64(slot, if old == 0 then per else (old + per) / 2)
     if target() == 3
         par_win_note(grp)
     ok
