@@ -34,7 +34,12 @@ GS_SEEN := 18
 GS_NSEEN := 19
 GS_TMP := 20
 GS_OPTS := 21
-GS_WORDS := 22
+GS_CMD := 22
+GS_PEND := 23
+GS_NPEND := 24
+GS_WORDS := 25
+## Scratch buffers an open command buffer still reads, given back when it has run (device vectors, std.gpu.8).
+GPU_PEND_MAX := 256
 ## Selectors kept (name address, selector) and scratch buffers kept (capacity, buffer, in use).
 GPU_SEL_MAX := 128
 GPU_POOL_MAX := 64
@@ -118,6 +123,7 @@ fn gpu_init(st int) bool
     store64(st + 8 * GS_MIN, gpu_min_n())
     store64(st + 8 * GS_BUF, alloc(8 * 4 * GPU_BUF_MAX, KIND_LDATA))
     store64(st + 8 * GS_SEEN, mem_alloc(8 * 2 * GPU_SEEN_MAX))
+    store64(st + 8 * GS_PEND, mem_alloc(8 * GPU_PEND_MAX))
     true
 
 fn gpu_selector(st int, name str) int
@@ -505,7 +511,29 @@ fn gpu_run(h int) int
         gpu_log(h, "the CPU (no result buffer)")
         gpu_free(h)
         return 0
+    gpu_vec_sync()
     cmd := gpu_msg(st, load64(st + 8 * GS_QUEUE), "commandBuffer", 0, 0, 0, 0)
+    gpu_encode(st, cmd, h, pso, width)
+    gpu_msg(st, cmd, "commit", 0, 0, 0, 0)
+    w0 := time_mono_ns()
+    gpu_msg(st, cmd, "waitUntilCompleted", 0, 0, 0, 0)
+    store64(h + 8 * GC_WAIT, time_mono_ns() - w0)
+    status := gpu_msg(st, cmd, "status", 0, 0, 0, 0)
+    ok := status == 4
+    if ok
+        store64(h + 8 * GC_OK, out_buf)
+    else
+        store64(st, 2)
+    gpu_release_args(st, h, ok)
+    gpu_log(h, if ok then "the GPU" else "the CPU (the run failed)")
+    if not ok
+        gpu_free(h)
+    if ok then 1 else 0
+
+## Encodes the call `h` as one dispatch into the command buffer `cmd`.
+fn gpu_encode(st int, cmd int, h int, pso int, width int)
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
     enc := gpu_msg(st, cmd, "computeCommandEncoder", 0, 0, 0, 0)
     gpu_msg(st, enc, "setComputePipelineState:", pso, 0, 0, 0)
     tmp := mem_alloc(8 + 48)
@@ -523,22 +551,97 @@ fn gpu_run(h int) int
     store64(group + 16, 1)
     gpu_msg(st, enc, "dispatchThreads:threadsPerThreadgroup:", grid, group, 0, 0)
     gpu_msg(st, enc, "endEncoding", 0, 0, 0, 0)
-    gpu_msg(st, cmd, "commit", 0, 0, 0, 0)
-    w0 := time_mono_ns()
-    gpu_msg(st, cmd, "waitUntilCompleted", 0, 0, 0, 0)
-    store64(h + 8 * GC_WAIT, time_mono_ns() - w0)
-    status := gpu_msg(st, cmd, "status", 0, 0, 0, 0)
     mem_free(tmp)
-    ok := status == 4
-    if ok
-        store64(h + 8 * GC_OK, out_buf)
-    else
-        store64(st, 2)
-    gpu_release_args(st, h, ok)
-    gpu_log(h, if ok then "the GPU" else "the CPU (the run failed)")
-    if not ok
+
+## A device vector argument (std.gpu.8): the vector's buffer when it is on the device (`tok` not 0), else the
+## host list `xs` as `gpu_arg_list` takes it.
+fn gpu_arg_vecl(h int, tok int, xs List[int])
+    if tok == 0
+        gpu_list_arg(h, xs, false)
+    elif load64(h + 8 * GC_OK) != 0
+        gpu_push(h, GK_KEEP, tok)
+
+## Like `gpu_run`, but the dispatch joins the thread's open command buffer and nothing waits (std.gpu.8). Returns
+## the result buffer, kept on the device for a `std.gpu.Vec` (0 when the CPU loop must run). A later `gpu_run`, read
+## or `gpu_vec_sync` commits the buffer.
+fn gpu_enqueue(h int) int
+    if load64(h + 8 * GC_OK) == 0
+        gpu_log(h, "the CPU (declined: no Metal, a small loop or an argument that does not fit)")
         gpu_free(h)
-    if ok then 1 else 0
+        return 0
+    st := gpu_state()
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
+    wbox := mem_alloc(8)
+    pso := gpu_pipeline(st, str_at(load64(h + 8 * GC_SRC)), str_at(load64(h + 8 * GC_ENTRY)), wbox)
+    width := load64(wbox)
+    mem_free(wbox)
+    if pso == 0
+        store64(st, 2)
+        gpu_log(h, "the CPU (the kernel did not compile)")
+        gpu_free(h)
+        return 0
+    if load64(st + 8 * GS_NPEND) + argc > GPU_PEND_MAX
+        gpu_vec_sync()
+    mut out_buf := 0
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_OUT
+            out_buf = gpu_scratch(st, load64(h + 8 * (GC_ARGS + 2 * k + 1)) * n + 8)
+            store64(h + 8 * (GC_ARGS + 2 * k + 1), out_buf)
+    if out_buf == 0
+        gpu_log(h, "the CPU (no result buffer)")
+        gpu_free(h)
+        return 0
+    mut cmd := load64(st + 8 * GS_CMD)
+    if cmd == 0
+        cmd = gpu_msg(st, load64(st + 8 * GS_QUEUE), "commandBuffer", 0, 0, 0, 0)
+        store64(st + 8 * GS_CMD, cmd)
+    gpu_encode(st, cmd, h, pso, width)
+    # The scratch buffers of this dispatch stay in use until the command buffer has run.
+    np := load64(st + 8 * GS_NPEND)
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_BUF
+            store64(load64(st + 8 * GS_PEND) + 8 * np, load64(h + 8 * (GC_ARGS + 2 * k + 1)))
+            np += 1
+    store64(st + 8 * GS_NPEND, np)
+    gpu_log(h, "the GPU, queued")
+    gpu_free(h)
+    out_buf
+
+## Commits the open command buffer and waits for it; 1 when it ran, 0 when it failed (every later offload then
+## declines). Nothing open is 1.
+fn gpu_vec_sync() int
+    st := load64(global(GPU_ST))
+    if st == 0
+        return 1
+    cmd := load64(st + 8 * GS_CMD)
+    if cmd == 0
+        return 1
+    store64(st + 8 * GS_CMD, 0)
+    gpu_msg(st, cmd, "commit", 0, 0, 0, 0)
+    gpu_msg(st, cmd, "waitUntilCompleted", 0, 0, 0, 0)
+    status := gpu_msg(st, cmd, "status", 0, 0, 0, 0)
+    np := load64(st + 8 * GS_NPEND)
+    for i in 0..np
+        gpu_unscratch(st, load64(load64(st + 8 * GS_PEND) + 8 * i))
+    store64(st + 8 * GS_NPEND, 0)
+    if status != 4
+        store64(st, 2)
+        return 0
+    1
+
+## The address of a device vector's `f32` data, once the work that wrote it has run; 0 when that failed.
+fn gpu_vec_ptr(tok int) int
+    if gpu_vec_sync() == 0
+        return 0
+    gpu_msg(load64(global(GPU_ST)), tok, "contents", 0, 0, 0, 0)
+
+## Gives a device vector's buffer back to the pool.
+fn gpu_vec_free(tok int) int
+    st := load64(global(GPU_ST))
+    if st != 0 and tok != 0
+        gpu_unscratch(st, tok)
+    0
 
 ## Releases the temporary buffers of a call (kept weight buffers stay); the result buffer too when `keep` is false.
 fn gpu_release_args(st int, h int, keep bool)
