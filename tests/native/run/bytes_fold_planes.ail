@@ -1,0 +1,35 @@
+# type.bytes.29 (ADR 1343): `fs.fold_planes(src, tw, k, planes)` folds the digit planes of `block_u4i8`'s sums
+# into one float a token, as the loops below do.
+fn want(src List[int], tw int, k int, planes int) List[float]
+    mut r := List[float]()
+    for b in 0..src.len() / tw
+        for j in 0..k
+            mut v := 0
+            for p in 0..planes
+                v = v.wrapping_add(src[b * tw + planes * j + p].wrapping_mul(1 << (8 * p)))
+            r.push(v.to_float())
+    r
+
+fn all_same(a List[float], b List[float]) bool
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+fn main()
+    mut src := List[int]()
+    for i in 0..48
+        src.push((i * 37 + 5) % 4001 - 2000)
+    mut fs := List[float]()
+    for planes in 1..5
+        for k in 1..(8 / planes + 1)
+            fs.fold_planes(src, 8, k, planes)
+            w := want(src, 8, k, planes)
+            ok := fs.len() == w.len() and all_same(fs, w)
+            print("planes {planes} k {k} {fs.len()} {ok}")
+    fs.fold_planes(src, 8, 2, 3)
+    print(fs[0])
+    print(fs[5])
+    mut big := [4611686018427387904, 1, 2, 3]
+    fs.fold_planes(big, 4, 1, 4)
+    print(fs[0])

@@ -43,9 +43,9 @@ checker rejects is reported as for `ail check` (exit 2) and no test runs.
 `ail test DIR` tests `DIR/main.ail`, or the one `.ail` file of `DIR`; any other
 directory is refused with its files listed (exit 2). *(ADR 0167, ADR 1185)*
 It also runs the parameterless `@test` functions of each module the file
-imports from its package, under the name the import gives the module
-(`mod.use.1`): `use a.b` runs those of `a/b` as `b.NAME`, and `use a.b as c`
-as `c.NAME`. *(ADR 0167)*
+imports from its package, or that those modules import, under the name the
+import gives the module (`mod.use.1`): `use a.b` runs those of `a/b` as `b.NAME`,
+`use a.b as c` as `c.NAME`, and a module only another module imports as `a.b.NAME`. *(ADR 0167)*
 
 ```ail tool=test,FILE expect=passed rules=test.run.1
 @test
@@ -53,7 +53,7 @@ fn one()
     assert(1 == 1)
 ```
 
-```ail pkg=test_modules tool=test,--json,FILE expect="passed":3,"failed":0 rules=test.run.1
+```ail pkg=test_modules tool=test,--json,FILE expect="passed":4,"failed":0 rules=test.run.1
 ```
 
 **test.run.2** — Each test runs in isolation. A trap (including a failed

@@ -1631,7 +1631,7 @@ kind (`type.bytes.15`) would, and give them as a list: `List[float]`, `List[f32]
 exactly), `List[int]` and `List[int]` (each sign-extended). `at` and `n` are `int`; the read traps, as the
 slice `at..at + n * w` would (`type.bytes.4`), unless `0 <= at`, `0 <= n` and `at + n * w <= b.len()`. `n == 0`
 gives an empty list. On every target (all are little-endian) `f64s_le` and `i64s_le` are one block copy.
-*(ADR 1337)*
+*(ADR 1340)*
 
 ```ail rules=type.bytes.26
 fn main()
@@ -1645,7 +1645,7 @@ fn main()
 **type.bytes.27** — *(experimental)* `out.push_f64s_le(xs)`, `out.push_f32s_le(xs)` and `out.push_i64s_le(xs)`
 on a `List[u8]` add the little-endian bytes of every element of a `List[float]`, a `List[f32]` and a `List[int]`:
 8, 4 and 8 bytes each, so `xs.len() * 8` (or `* 4`) bytes in all, the same as `push_f64_le` (`push_f32_le`,
-`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1337)*
+`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1340)*
 
 ```ail rules=type.bytes.27
 fn main()
@@ -1654,6 +1654,25 @@ fn main()
     out.push_i64s_le([1])
     print(out.len())                     # 24
     print(bytes.from_list(out).f64s_le(0, 2))   # [1.0, 2.0]
+```
+
+**type.bytes.29** — *(experimental)* `fs.fold_planes(src, tw, k, planes)` on a `List[float]`, with `src` a
+`List[int]`, folds digit planes to one number a token. `src` is read as blocks of `tw` elements (the lanes of `type.bytes.24`), and `tw >= planes * k`, `planes` from 1 to 4, `k >= 1`. `fs` is
+cleared and made `src.len() / tw * k` long (its room is kept); element `b * k + j` is the `float` of the
+wrapping sum over `p < planes` of `src[b * tw + planes * j + p]` shifted left by `8 * p` bits. So with tokens
+split into three base-256 digit planes (token `j` in lanes `3 * j` to `3 * j + 2`), the three sums of
+`block_u4i8` become the token's sum in one pass, with no checked arithmetic and no range scan on the caller's
+side. A `src.len()` that is not a multiple of `tw`, a `planes`, `k` or `tw` outside those ranges, or more than
+2^27 results traps. *(ADR 1343)*
+
+```ail rules=type.bytes.29
+fn main()
+    src := [1, 2, 3, 0, 0, 0, 4, 5, 6, 0, 0, 0]
+    mut fs := List[float]()
+    fs.fold_planes(src, 6, 1, 3)
+    print(fs)                            # [197121.0, 394500.0]
+    fs.fold_planes(src, 6, 2, 3)
+    print(fs.len())                      # 4: 2 blocks of 2 tokens
 ```
 
 ## Characters

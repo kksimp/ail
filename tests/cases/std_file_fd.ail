@@ -1,0 +1,77 @@
+# std.file over descriptors (std.file.1, std.file.9, std.file.11, std.fs.45 to std.fs.48, ADR 1341):
+# no descriptor leaks, a handle keeps its file, a reader follows a growing file.
+use std.file
+use std.fs
+
+fn read_dropped(path str) int ! fs.IoError
+    mut r := file.open(path)?
+    r.read(4)?.len()
+
+fn write_dropped(path str) ! fs.IoError
+    mut w := file.create(path)?
+    w.write("x")?
+
+fn main() !
+    base := fs.make_temp_dir("fdh")?
+    f := "{base}/a.txt"
+    fs.write_text(f, "0123456789")?
+
+    # Many handles opened and left by scope, by close and by an early return:
+    # a leaked descriptor would run out of the process limit (256 on macOS).
+    mut total := 0
+    for i in 0..1500
+        total += read_dropped(f)?
+        mut r := file.open(f)?
+        total += r.read(2)?.len()
+        r.close()
+        r.close()
+        write_dropped("{base}/w.txt")?
+    print(total)
+
+    # A reader keeps the file it opened when the path is removed, where the host allows it.
+    mut kept := file.open(f)?
+    fs.remove(f) else err
+        _ := err.kind
+    print(kept.read(10)?.len())
+    kept.close()
+
+    # A reader at the end of a file sees what is appended later.
+    g := "{base}/g.txt"
+    fs.write_text(g, "ab")?
+    mut tail := file.open(g)?
+    print(tail.read(10)?.len())
+    print(tail.read(10)?.len())
+    mut ap := file.append(g)?
+    ap.write("cdef")?
+    ap.flush()?
+    print(tail.read(10)?.len())
+    print(tail.tell())
+    tail.seek(1)
+    print(tail.read_exact(3)? else b"")
+    print(tail.size()?)
+    ap.close()?
+    tail.close()
+
+    # A large file read in parts and rewritten in parts (the direct paths of both handles).
+    mut out := file.create("{base}/big.bin")?
+    mut xs := List[u8]()
+    for i in 0..300000
+        xs.push((i % 251).to_u8())
+    part := bytes.from_list(xs)
+    out.write_bytes(part)?
+    out.write_bytes(part)?
+    out.write("end")?
+    out.close()?
+    mut rd := file.open("{base}/big.bin")?
+    a := rd.read(300000)?
+    b := rd.read(300000)?
+    c := rd.read(100)?
+    print("{a.len()} {b.len()} {c.len()} {a == part} {b == part}")
+    rd.close()
+
+    fs.remove(g)?
+    fs.remove("{base}/w.txt")?
+    fs.remove("{base}/big.bin")?
+    fs.remove(f) else err
+        _ := err.kind
+    fs.remove(base)?

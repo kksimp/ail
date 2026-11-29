@@ -19,12 +19,12 @@ fixrun  18 items
 fmt  69 items
 help  14 items
 load  179 items
-mir  1104 items
+mir  1161 items
 msl  26 items
 obj  68 items
 pkg  58 items
 scaffold  9 items
 std.args  40 items
-syntax  155 items
+syntax  156 items
 watch  5 items
 x64  177 items

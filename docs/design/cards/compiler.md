@@ -42,7 +42,7 @@ tests: 12 (`ail test` lists them)
 
 ## load (179 items)
 
-## mir (1104 items)
+## mir (1161 items)
 
 ## msl (26 items)
 
@@ -54,7 +54,7 @@ tests: 12 (`ail test` lists them)
 
 ## std.args (40 items)
 
-## syntax (155 items)
+## syntax (156 items)
 
 ## watch (5 items)
 
