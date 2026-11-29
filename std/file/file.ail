@@ -1,4 +1,4 @@
-## std.file (spec std.file.1-11, ADR 1071, ADR 1341): streaming file handles. A
+## std.file (spec std.file.1-12, ADR 1071, ADR 1341, ADR 1345): streaming file handles. A
 ## `Reader` reads a file a piece at a time (bytes, an exact count, lines) and a
 ## `Writer` buffers what is written and puts it in the file in large steps. Each
 ## handle holds one descriptor from its open to its end (`fs.fd_open`,
@@ -117,6 +117,26 @@ pub fn Reader.read(mut self, n int) bytes ! fs.IoError
     if head.len() == 0
         return self.buf[0..take]
     head + self.buf[0..take]
+
+## Up to `n` bytes from the position into `buf`, which then holds exactly what
+## was read (empty at the end of the file); the count (std.file.12). The list
+## keeps its capacity across calls, so a loop reads with no new buffer each
+## time. A read of 262144 bytes or more goes from the file into the list in
+## one call; a smaller one is served as `read` serves it. A negative `n` traps.
+pub fn Reader.read_into(mut self, mut buf List[u8], n int) int ! fs.IoError
+    if n < 0
+        unreachable("std.file.12: Reader.read_into needs n >= 0, got {n}")
+    if n < DIRECT
+        got := self.read(n)?
+        buf.clear()
+        buf.push_bytes(got)
+        return got.len()
+    pos := self.base + self.at
+    count := fs.fd_read_into(self.fd, self.path, pos, buf, n)?
+    self.base = pos + count
+    self.buf = b""
+    self.at = 0
+    count
 
 ## Exactly `n` bytes, or `none` when fewer remain; then the position is
 ## unchanged, so a reader that follows a growing file can try again (std.file.3).

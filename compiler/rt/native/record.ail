@@ -1041,6 +1041,19 @@ fn rec_fs_fd_read(fd int, path str, off int, len int, at str) str
     rec_w_bytes("fs.fd_read", r)
     r
 
+fn rec_fs_fd_read_into(fd int, path str, off int, buf List[int], n int, at str) int
+    if rec_mode() == 2
+        s := rec_r_bytes("fs.fd_read_into", at)
+        return fsfd_fill_list(buf, str_addr(s) + 16, load64(str_addr(s)))
+    r := fs_fd_read_into(fd, path, off, buf, n, at)
+    if r >= 0
+        p := list_addr(buf)
+        t := str_new(r + 1, r)
+        copy_bytes(t + 16, load64(p + 16), r)
+        store64(t, r)
+        rec_w_bytes("fs.fd_read_into", str_at(t))
+    r
+
 fn rec_fs_fd_write(fd int, path str, off int, data str, at str)
     if rec_mode() == 2
         rec_r_unit("fs.fd_write", at)
