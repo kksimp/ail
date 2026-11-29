@@ -1,7 +1,8 @@
 # Scalar-fallback floor for the K-quant block kernels (type.bytes.34, .35, ADR 1350): `out.block_q6_k`, `block_q5_k`, `block_q3_k` and
 # `block_q2_k` over 256 rows of 6 super-blocks at 1, 4, 8 and 16 tokens, best of 5, against `block_q4_k` on the same rows. Exit status 1 and a
 # `SLOW` line when one takes over 6 times Q4_K's time: the assembled kernels run within about 2.5 times, the AIL definitions (the scalar
-# fallback) 200 times or more. Both sides run the same machine in one process, so the ratio holds on a loaded box.
+# fallback) 200 times or more. On ARM64 without the dot product instructions (`/proc/cpuinfo` lists `Features` and no `asimddp`) the K formats have
+# no assembled kernel, so it prints the reason and exits 0 (ADR 1347, `dp_ok`). Both sides run the same machine in one process, so the ratio holds on a loaded box.
 # `ail build tools/perfbench/micro/block_kq_floor.ail -o b && ./b`.
 use std.io
 use std.time
@@ -45,7 +46,15 @@ fn stride(kind int) int
         return 84
     144
 
+## True on an ARM64 Linux host whose CPU lacks the dot product instructions: the K-format block kernels are the AIL definitions there.
+fn no_dotprod() bool
+    text := fs.read_text("/proc/cpuinfo") else return false
+    text.contains("Features") and not text.contains("asimddp")
+
 fn main()
+    if no_dotprod()
+        print("skipped: this ARM64 CPU has no dot product instructions, so the K formats have no assembled kernel")
+        return
     nb := 6
     k := 256 * nb
     rows := 256
