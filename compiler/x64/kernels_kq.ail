@@ -1,0 +1,389 @@
+## The Q3_K, Q5_K and Q2_K block-sum kernels (type.bytes.34, type.bytes.35, ADR 1350): `rt.vec_q3k`, `rt.vec_q5k`, `rt.vec_q2k` and
+## their `mq` forms (`rt.vec_mq3k`, ...) give the sums of `out.sums_*` and `out.block_*`: Q3_K the 16 sums a block, Q5_K and Q2_K
+## `sumi` and `summs` weighted by the scales and mins. The AIL bodies of compiler/rt/native/bdot_q.ail and bmq.ail are the
+## definitions and the reference of the bit-for-bit test (tests/native/run/bytes_kquants.ail).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_kq_kernel(name str) bool
+    name == "rt.vec_q3k"
+        or name == "rt.vec_mq3k"
+        or name == "rt.vec_q5k"
+        or name == "rt.vec_mq5k"
+        or name == "rt.vec_q2k"
+        or name == "rt.vec_mq2k"
+
+## The `kind` (5 Q3_K, 4 Q5_K, 6 Q2_K) and whether it is the multi-token form of a kernel `name`.
+fn kq_kind(name str) int
+    if name == "rt.vec_q3k" or name == "rt.vec_mq3k"
+        return 5
+    if name == "rt.vec_q5k" or name == "rt.vec_mq5k"
+        return 4
+    6
+
+## `dst = src >> n` on 16-bit lanes (a copy for 0).
+fn kq_srl(mut a Asm, dst int, src int, n int)
+    if n == 0
+        a.vmovdqa_rr(1, dst, src)
+    else
+        a.vpsrlw_i(1, dst, src, n)
+
+## The 32 unsigned weights of chunk `ci` (0 to 7: columns `32 ci` on) of the block at `base` as bytes in ymm`dst`, by the layout
+## of `bk_q3`, `bk_q5` and `bk_q2` of bdot_q.ail. ymm8 = the weight mask (3 bytes, 15 for Q5_K), ymm9 = one bytes; uses ymm4 to ymm6.
+fn kq_chunk(mut a Asm, kind int, base int, ci int, dst int)
+    h := ci / 4
+    j := ci % 4
+    if kind == 5
+        a.vmovdqu_rm(1, 4, at(base, 32 + 32 * h))
+        kq_srl(mut a, 6, 4, 2 * j)
+        a.vpand(1, dst, 6, 8)
+        a.vmovdqu_rm(1, 5, at(base, 0))
+        kq_srl(mut a, 6, 5, ci)
+        a.vpand(1, 6, 6, 9)
+        a.vpsllw_i(1, 6, 6, 2)
+        a.vpor(1, dst, dst, 6)
+    elif kind == 6
+        a.vmovdqu_rm(1, 4, at(base, 16 + 32 * h))
+        kq_srl(mut a, 6, 4, 2 * j)
+        a.vpand(1, dst, 6, 8)
+    else
+        a.vmovdqu_rm(1, 4, at(base, 48 + 32 * (ci / 2)))
+        kq_srl(mut a, 6, 4, 4 * (ci % 2))
+        a.vpand(1, dst, 6, 8)
+        a.vmovdqu_rm(1, 5, at(base, 16))
+        kq_srl(mut a, 6, 5, ci)
+        a.vpand(1, 6, 6, 9)
+        a.vpsllw_i(1, 6, 6, 4)
+        a.vpor(1, dst, dst, 6)
+
+## The constants: ymm8 the weight mask, ymm9 one bytes, ymm10 one words.
+fn kq_consts(mut a Asm, kind int)
+    a.mov_ri(RAX, if kind == 4 then 1085102592571150095 else 217020518514230019)
+    a.vmovq_xr(8, RAX)
+    a.vpbroadcastq(8, 8)
+    a.mov_ri(RAX, 72340172838076673)
+    a.vmovq_xr(9, RAX)
+    a.vpbroadcastq(9, 9)
+    a.mov_ri(RAX, 281479271743489)
+    a.vmovq_xr(10, RAX)
+    a.vpbroadcastq(10, 10)
+
+## Four chunks' doublewords in ymm0 to ymm3 (four per group, the groups of a chunk the two lanes) to the eight sums of a half: two
+## `vphaddd` levels, then `vpunpck[lh]dq` and `vpmovsxdq` to stored 64-bit words at `[out + off]` (64 bytes).
+fn kq_reduce(mut a Asm, off int)
+    a.vphaddd(1, 0, 0, 1)
+    a.vphaddd(1, 2, 2, 3)
+    a.vphaddd(1, 0, 0, 2)
+    a.vextracti128_i(1, 0, 1)
+    a.vpunpckldq(0, 2, 0, 1)
+    a.vpunpckhdq(0, 3, 0, 1)
+    a.vpmovsxdq_r(1, 2, 2)
+    a.vpmovsxdq_r(1, 3, 3)
+    a.vmovdqu_mr(1, at(RCX, off), 2)
+    a.vmovdqu_mr(1, at(RCX, off + 32), 3)
+
+## Four chunks' doublewords in ymm0 to ymm3 to the eight group sums of a half in ymm0, two `vphaddd` levels: lane 0 holds the groups
+## 0, 2, 4, 6 of the half and lane 1 the groups 1, 3, 5, 7.
+fn kq_tree(mut a Asm)
+    a.vphaddd(1, 0, 0, 1)
+    a.vphaddd(1, 2, 2, 3)
+    a.vphaddd(1, 0, 0, 2)
+
+## The bytes of the block's scales and mins into the frame of the row kernel: 8 bytes each at rsp + 32 and rsp + 48 for Q5_K (the 6-bit
+## scales and mins of the 8 sub-blocks, `bq_sm` four bytes at a time), for Q2_K the 16 low and the 16 high nibbles of the scale bytes. rsp + 64
+## holds 15 bytes. `rdi` = the block; uses rax, r8 to r11 and ymm4, ymm5.
+fn kq_tables(mut a Asm, kind int, base int)
+    if kind == 4
+        a.mov32_rm(R8, at(base, 4))
+        a.mov32_rm(R9, at(base, 8))
+        a.mov32_rm(R10, at(base, 12))
+        a.mov_rr(R11, R10)
+        kq_unpack5(mut a, R8, R10, false)
+        a.mov_mr(at(RSP, 32), RAX)
+        kq_unpack5(mut a, R9, R11, true)
+        a.mov_mr(at(RSP, 48), RAX)
+    else
+        a.vmovdqu_rm(0, 4, at(base, 0))
+        a.vpsrlw_i(0, 5, 4, 4)
+        a.vpand_m(0, 4, 4, at(RSP, 64))
+        a.vpand_m(0, 5, 5, at(RSP, 64))
+        a.vmovups_mr128(at(RSP, 32), 4)
+        a.vmovups_mr128(at(RSP, 48), 5)
+
+## `bq_sm` of compiler/rt/native/bdot_q.ail four bytes at a time: the scales (`mins` false) or mins of sub-blocks 0 to 7 as 8 bytes in rax
+## from the group of four bytes `first` (the first for scales, the second for mins) and the third `lo`.
+fn kq_unpack5(mut a Asm, first int, lo int, mins bool)
+    a.mov_rr(RAX, first)
+    a.alu_ri("and", RAX, 1061109567)
+    if mins
+        a.shift_ri("shr", lo, 4)
+    a.alu_ri("and", lo, 252645135)
+    a.shift_ri("shr", first, 6)
+    a.alu_ri("and", first, 50529027)
+    a.shift_ri("shl", first, 4)
+    a.alu_rr("or", lo, first)
+    a.shift_ri("shl", lo, 32)
+    a.alu_rr("or", RAX, lo)
+
+## The frame constants of the row kernel: rsp + 0 the dword index (32 bytes) that puts the eight group sums of a half, in the order of
+## `kq_tree`, against their scales (Q2_K groups 0, 2, 4, 6, 1, 3, 5, 7; Q5_K the sub-blocks 0, 1, 2, 3, 0, 1, 2, 3), rsp + 64 fifteen bytes.
+fn kq_frame_consts(mut a Asm, kind int)
+    if kind == 4
+        # dwords 0, 1, 2, 3, 0, 1, 2, 3
+        a.mov_ri(RAX, 4294967296)
+        a.mov_mr(at(RSP, 0), RAX)
+        a.mov_ri(RAX, 12884901890)
+        a.mov_mr(at(RSP, 8), RAX)
+        a.mov_ri(RAX, 4294967296)
+        a.mov_mr(at(RSP, 16), RAX)
+        a.mov_ri(RAX, 12884901890)
+        a.mov_mr(at(RSP, 24), RAX)
+    else
+        # dwords 0, 2, 4, 6, 1, 3, 5, 7
+        a.mov_ri(RAX, 8589934592)
+        a.mov_mr(at(RSP, 0), RAX)
+        a.mov_ri(RAX, 25769803780)
+        a.mov_mr(at(RSP, 8), RAX)
+        a.mov_ri(RAX, 12884901889)
+        a.mov_mr(at(RSP, 16), RAX)
+        a.mov_ri(RAX, 30064771077)
+        a.mov_mr(at(RSP, 24), RAX)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.mov_mr(at(RSP, 64), RAX)
+    a.mov_mr(at(RSP, 72), RAX)
+
+## `rt.vec_q3k(p, q, nb, out)`, `rt.vec_q5k` and `rt.vec_q2k`: for each of the `nb` (not 0) blocks at rdi and the 256 `i8` activations a
+## block at rsi, 64-bit words at rcx: Q3_K 16 sums `sum((u - 4) * x)` a block, the others `sumi` and `summs` (two words). A chunk of
+## 32 columns is unpacked to bytes `u`, `vpmaddubsw` by the activations (at most 7 * 128 * 2, 31 * 128 * 2 for Q5_K), Q3_K takes off
+## `4 * sum(x)` (the pair sums of the activations shifted left 2), and `vpmaddwd` by ones gives doublewords, four to a group, of which
+## four chunks reduce as in `gen_q6k_kernel`. Q5_K and Q2_K multiply the eight group sums of a half (`kq_tree`) by their scales
+## (`vpmulld` against the bytes of the block's scales widened and put in the same order, `vpmovzxbd`, `vpermd`) into ymm14, and the
+## group sums of the activations (a second pass) by the mins into ymm15; ymm14 and ymm15 sum to the two stored words.
+fn gen_kq_row(mut a Asm, kind int)
+    kq_consts(mut a, kind)
+    if kind != 5
+        a.alu_ri("sub", RSP, 96)
+        kq_frame_consts(mut a, kind)
+    top := a.label()
+    a.bind(top)
+    if kind != 5
+        kq_tables(mut a, kind, RDI)
+        a.vpxor(1, 14, 14, 14)
+        a.vpxor(1, 15, 15, 15)
+    for h in 0..2
+        for j in 0..4
+            kq_chunk(mut a, kind, RDI, 4 * h + j, 7)
+            a.vmovdqu_rm(1, 11, at(RSI, 128 * h + 32 * j))
+            a.vpmaddubsw(1, 12, 7, 11)
+            if kind == 5
+                a.vpmaddubsw(1, 13, 9, 11)
+                a.vpsllw_i(1, 13, 13, 2)
+                a.vpsubw(1, 12, 12, 13)
+            a.vpmaddwd(1, j, 12, 10)
+        if kind == 5
+            kq_reduce(mut a, 64 * h)
+        else
+            kq_tree(mut a)
+            kq_weigh(mut a, kind, h, 32, 14)
+    if kind != 5
+        for h in 0..2
+            for j in 0..4
+                a.vmovdqu_rm(1, 11, at(RSI, 128 * h + 32 * j))
+                a.vpmaddubsw(1, 12, 9, 11)
+                a.vpmaddwd(1, j, 12, 10)
+            kq_tree(mut a)
+            kq_weigh(mut a, kind, h, 48, 15)
+        a.vextracti128_i(4, 14, 1)
+        a.vpaddd(0, 14, 14, 4)
+        a.vextracti128_i(5, 15, 1)
+        a.vpaddd(0, 15, 15, 5)
+        a.vphaddd(0, 14, 14, 15)
+        a.vphaddd(0, 14, 14, 14)
+        a.vpmovsxdq_r(0, 14, 14)
+        a.vmovdqu_mr(0, at(RCX, 0), 14)
+    a.alu_ri("add", RDI, if kind == 5 then 110 else if kind == 4 then 176 else 84)
+    a.alu_ri("add", RSI, 256)
+    a.alu_ri("add", RCX, if kind == 5 then 128 else 16)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    if kind != 5
+        a.alu_ri("add", RSP, 96)
+    a.vzeroupper()
+    a.ret()
+
+## `acc += ymm0 * scales` of half `h`: the eight scale bytes at `rsp + tab` (+ 8 h for Q2_K, + 4 h for Q5_K) as doublewords, put in the
+## order of the group sums by the index at rsp + 0. Uses ymm4 to ymm6.
+fn kq_weigh(mut a Asm, kind int, h int, tab int, acc int)
+    a.vpmovzxbd_m(1, 5, at(RSP, tab + (if kind == 4 then 4 * h else 8 * h)))
+    a.vmovdqu_rm(1, 4, at(RSP, 0))
+    a.vpermd(6, 4, 5)
+    a.vpmulld(1, 6, 0, 6)
+    a.vpaddd(1, acc, acc, 6)
+
+## The stored 64-bit words of the doublewords of ymm`src` (`l` 0: four lanes, 1: eight) at `[r11 + o]`.
+fn kq_store(mut a Asm, l int, src int, o int)
+    a.vpmovsxdq_r(1, 4, src)
+    a.vmovdqu_mr(1, at(R11, o), 4)
+    if l == 1
+        a.vextracti128_i(5, src, 1)
+        a.vpmovsxdq_r(1, 5, 5)
+        a.vmovdqu_mr(1, at(R11, o + 32), 5)
+
+## The dword tables of the scales (rsp + 1344, 4 bytes a group for Q2_K, a sub-block for Q5_K) and mins (rsp + 1472) of the block at r10.
+fn kq_mtables(mut a Asm, kind int)
+    if kind == 4
+        a.mov32_rm(R9, at(R10, 4))
+        a.mov32_rm(RCX, at(R10, 12))
+        kq_unpack5(mut a, R9, RCX, false)
+        a.vmovq_xr(4, RAX)
+        a.vpmovzxbd_r(1, 4, 4)
+        a.vmovdqu_mr(1, at(RSP, 1344), 4)
+        a.mov32_rm(R9, at(R10, 8))
+        a.mov32_rm(RCX, at(R10, 12))
+        kq_unpack5(mut a, R9, RCX, true)
+        a.vmovq_xr(4, RAX)
+        a.vpmovzxbd_r(1, 4, 4)
+        a.vmovdqu_mr(1, at(RSP, 1472), 4)
+    else
+        a.vmovdqu_rm(0, 4, at(R10, 0))
+        a.vpsrlw_i(0, 5, 4, 4)
+        a.vpand_m(0, 4, 4, at(RSP, 1536))
+        a.vpand_m(0, 5, 5, at(RSP, 1536))
+        a.vpmovzxbd_r(1, 6, 4)
+        a.vmovdqu_mr(1, at(RSP, 1344), 6)
+        a.vpsrldq_i(0, 4, 4, 8)
+        a.vpmovzxbd_r(1, 6, 4)
+        a.vmovdqu_mr(1, at(RSP, 1376), 6)
+        a.vpmovzxbd_r(1, 6, 5)
+        a.vmovdqu_mr(1, at(RSP, 1472), 6)
+        a.vpsrldq_i(0, 5, 5, 8)
+        a.vpmovzxbd_r(1, 6, 5)
+        a.vmovdqu_mr(1, at(RSP, 1504), 6)
+
+## The body for `tw` tokens (`l`, `nch` as `mq6k_body`). Frame: the row's weights 256 bytes at rsp, then for Q3_K the negated
+## `4 * sum(x)` of each group (as `mq6k_body`), for the others the sum of `x` of each group, 64 bytes a group, then rows, row stride,
+## output row stride, activation block stride and blocks left at 1280 to 1312, and for Q5_K and Q2_K the scale and min tables.
+fn kq_mbody(mut a Asm, kind int, l int, nch int, tw int)
+    top := a.label()
+    rowtop := a.label()
+    per := if kind == 5 then 128 else 16
+    a.bind(top)
+    for g in 0..16
+        for tc in 0..nch
+            for k in 0..4
+                x := at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc)
+                if k == 0
+                    a.vpmaddubsw_m(l, 0, 9, x)
+                else
+                    a.vpmaddubsw_m(l, 1, 9, x)
+                    a.vpaddw(l, 0, 0, 1)
+            a.vpmaddwd(l, 0, 0, 10)
+            if kind == 5
+                a.vpslld_i(l, 0, 0, 2)
+                a.vpxor(l, 1, 1, 1)
+                a.vpsubd(l, 0, 1, 0)
+            a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
+    a.mov_rr(R10, RDI)
+    a.mov_rr(R11, RDX)
+    a.mov_rm(R8, at(RSP, 1280))
+    a.bind(rowtop)
+    for ci in 0..8
+        kq_chunk(mut a, kind, R10, ci, 7)
+        a.vmovdqu_mr(1, at(RSP, 32 * ci), 7)
+    if kind != 5
+        kq_mtables(mut a, kind)
+        for tc in 0..nch
+            a.vpxor(1, 11 + tc, 11 + tc, 11 + tc)
+            a.vpxor(1, 13 + tc, 13 + tc, 13 + tc)
+    for g in 0..16
+        for tc in 0..nch
+            for pair in 0..2
+                for k in 0..2
+                    cq := 4 * g + 2 * pair + k
+                    a.vpbroadcastd_m(l, 4, at(RSP, 4 * cq))
+                    x := at(RSI, (cq * tw) * 4 + 32 * tc)
+                    if k == 0
+                        a.vpmaddubsw_m(l, 5, 4, x)
+                    else
+                        a.vpmaddubsw_m(l, 6, 4, x)
+                        a.vpaddw(l, 5, 5, 6)
+                a.vpmaddwd(l, 5, 5, 10)
+                if pair == 0 and kind == 5
+                    a.vpaddd_m(l, 2 + tc, 5, at(RSP, 256 + 64 * g + 32 * tc))
+                elif pair == 0
+                    a.vmovdqa_rr(l, 2 + tc, 5)
+                else
+                    a.vpaddd(l, 2 + tc, 2 + tc, 5)
+        if kind == 5
+            for tc in 0..nch
+                kq_store(mut a, l, 2 + tc, 8 * tw * g + 64 * tc)
+        else
+            idx := if kind == 4 then 4 * (g / 2) else 4 * g
+            for tc in 0..nch
+                a.vpbroadcastd_m(l, 15, at(RSP, 1344 + idx))
+                a.vpmulld(l, 7, 2 + tc, 15)
+                a.vpaddd(l, 11 + tc, 11 + tc, 7)
+                a.vmovdqu_rm(l, 7, at(RSP, 256 + 64 * g + 32 * tc))
+                a.vpbroadcastd_m(l, 15, at(RSP, 1472 + idx))
+                a.vpmulld(l, 7, 7, 15)
+                a.vpaddd(l, 13 + tc, 13 + tc, 7)
+    if kind != 5
+        for tc in 0..nch
+            kq_store(mut a, l, 11 + tc, 64 * tc)
+            kq_store(mut a, l, 13 + tc, 8 * tw + 64 * tc)
+    a.alu_rm("add", R10, at(RSP, 1288))
+    a.alu_rm("add", R11, at(RSP, 1296))
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, if kind == 5 then 110 else if kind == 4 then 176 else 84)
+    a.alu_ri("add", RDX, per * tw)
+    a.alu_rm("add", RSI, at(RSP, 1304))
+    a.alu_mi("sub", at(RSP, 1312), 1)
+    a.jcc(CC_NE, top)
+    a.alu_ri("add", RSP, 1600)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_mq3k(p, x, d, nb, rows, tw)`, `rt.vec_mq5k` and `rt.vec_mq2k` (rdi, rsi, rdx, rcx, r8, r9; `tw` 4, 8 or 16): as
+## `rt.vec_mq6k`, the 16 sums (Q3_K) or `sumi` and `summs` (the others) of every token of every row and block at
+## `d + 8 * (((r * nb + b) * per + g) * tw + l)`. The group sums are weighted by the scales (broadcast from the frame, `vpmulld`)
+## into ymm11 and ymm12 (`sumi`) and the group sums of `x` by the mins into ymm13 and ymm14. ymm8 = the weight mask, ymm9 = one bytes,
+## ymm10 = one words, ymm15 the broadcast.
+fn gen_kq_multi(mut a Asm, kind int)
+    stride := if kind == 5 then 110 else if kind == 4 then 176 else 84
+    a.alu_ri("sub", RSP, 1600)
+    a.mov_mr(at(RSP, 1280), R8)
+    a.mov_mr(at(RSP, 1312), RCX)
+    a.imul_rri(RAX, RCX, stride)
+    a.mov_mr(at(RSP, 1288), RAX)
+    a.mov_rr(RAX, RCX)
+    a.imul_rr(RAX, R9)
+    a.shift_ri("shl", RAX, if kind == 5 then 7 else 4)
+    a.mov_mr(at(RSP, 1296), RAX)
+    a.mov_rr(RAX, R9)
+    a.shift_ri("shl", RAX, 8)
+    a.mov_mr(at(RSP, 1304), RAX)
+    kq_consts(mut a, kind)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.mov_mr(at(RSP, 1536), RAX)
+    a.mov_mr(at(RSP, 1544), RAX)
+    l16 := a.label()
+    l8 := a.label()
+    a.alu_ri("cmp", R9, 16)
+    a.jcc(CC_E, l16)
+    a.alu_ri("cmp", R9, 8)
+    a.jcc(CC_E, l8)
+    kq_mbody(mut a, kind, 0, 1, 4)
+    a.bind(l8)
+    kq_mbody(mut a, kind, 1, 1, 8)
+    a.bind(l16)
+    kq_mbody(mut a, kind, 1, 2, 16)
+
+pub fn gen_kq_kernel(mut a Asm, name str)
+    kind := kq_kind(name)
+    if name == "rt.vec_q3k" or name == "rt.vec_q5k" or name == "rt.vec_q2k"
+        gen_kq_row(mut a, kind)
+    elif name == "rt.vec_mq3k" or name == "rt.vec_mq5k" or name == "rt.vec_mq2k"
+        gen_kq_multi(mut a, kind)
+    else
+        unreachable("x64: no kernel {name}")

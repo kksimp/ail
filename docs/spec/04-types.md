@@ -1701,6 +1701,48 @@ fn main()
     print(out)                           # [96, 64, 0, 0, 96, 64, 0, 0]
 ```
 
+**type.bytes.32** — *(experimental)* `ys.rows_u4i8(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` on a `List[float]` runs the
+block product of `type.bytes.24` for rows `r0` to `r1 - 1` (`w`, `rb`, `g`, `xt` as there) and folds its sums with the
+scales, pushing the finished `float` of every row and token after the elements `ys` already has, `(r1 - r0) * k` of them,
+the token the faster index (`k = sx.len() / (rb / g)`, 1 to 16). `sc` and `bi` are `bytes` of 2-byte half-precision numbers
+(`type.bytes.20`), one a group of a row from the first row of `w`: `sc[2 * (row * (rb / g) + group)]` and the same in `bi`.
+`sx`, `cx` and `xs` hold a number for a group and a token at `group * k + token`. For each row and token the groups are
+added in order, as `acc = acc + term`, every product and sum rounded on its own (never fused), so the bits are the same on
+every target. With `cx` empty the token's sum is three digit planes in lanes `3 * token` to `3 * token + 2` of `xt` (the
+planes of `type.bytes.29`), `v = s0 + 256 * s1 + 65536 * s2` read as `fold_planes` reads it, and `term = s * sx * v + b * xs`;
+with `cx` as long as `sx`, one lane a token holds `v` and `term = s * (sx * v + cx) + b * xs`. `s` and `b` are the group's
+scale and bias. `w`, `sc` and `bi` written as slices of a variable or of a field are read in place. A shape that does not
+fit (the cases of `type.bytes.24`, scales or biases short of `r1` rows, a `sx`, `cx` or `xs` of another length, more than 16
+tokens or more lanes than `xt` has, more than 2^27 results) traps. *(ADR 1346)*
+
+**type.bytes.33** — *(experimental)* `ys.rows_q4_0(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q8_0(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q4_k(w, xt, sx, cx, nb, r0, r1)` on a
+`List[float]` are the same for the GGUF rows of `type.bytes.30`: `(r1 - r0) * k` floats pushed, `k = sx.len() / nb`, element
+`row * k + token`, `sx` and `cx` at `block * k + token`. The scale `d` is the half-precision number at the start of the block.
+Q4_0 and Q8_0 with `cx` empty (three lanes a token): `term = d * sx * v`; with `cx` as long as `sx` (one lane a token):
+`term = d * (sx * v + cx)`. Q4_K, one lane a token and `cx` empty (else a trap): `term = sx * (d * sumi - dmin * summs)`, `d`
+and `dmin` the first two half-precision numbers of the super-block and `sumi`, `summs` the two sums of `type.bytes.30`.
+Every row and token adds its blocks in order as `acc = acc + term`, unfused. Traps as for `type.bytes.32`. *(ADR 1346)*
+
+```ail rules=type.bytes.32,type.bytes.33
+fn main()
+    w := b"\x21\x43\x21\x43"
+    acts := b"\x01\x02\x03\x04\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01"
+    mut one := List[u8]()
+    one.push_f16_le(1.0)
+    mut zero := List[u8]()
+    zero.push_f16_le(0.0)
+    sc := bytes.from_list(one)
+    bi := bytes.from_list(zero)
+    mut ys := List[float]()
+    # Two tokens (sums 34 and 20 as in type.bytes.24): 1 * (0.5 * 34 + 0), 1 * (1.0 * 20 + 0).
+    ys.rows_u4i8(w, sc, bi, acts.block_i8(8), [0.5, 1.0], [0.0, 0.0], [0.0, 0.0], 4, 4, 0, 1)
+    print(ys)                            # [17.0, 20.0]
+    q := bytes.from_list([(if k % 18 == 1 then 0x3c else if k % 18 < 2 then 0 else 0x99).to_u8() for k in 0..36])
+    xt := bytes.from_list([(3).to_u8() for _k in 0..32]).concat(bytes.from_list([(2).to_u8() for _k in 0..32])).block_i8(32)
+    ys.rows_q4_0(q, xt, [1.0, 0.5], [0.0, 0.0], 1, 0, 2)
+    print(ys[2..])                       # sums 96 and 64: [96.0, 32.0, 96.0, 32.0]
+```
+
 **type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
 `out.sums_q2_k(w, x)` on a `List[int]` store the exact integer sums of a row of GGUF K-quant super-blocks `w` (256 weights
 each) against the `i8` activations `x` (256 bytes a block, `x[256b..256b + 256]` meets block `b`), as `type.bytes.25` does for
