@@ -1130,3 +1130,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1349](1349-gpu-integer-kernels.md) | Integer kernels on Metal: `block_u4i8` as a `std.gpu` dispatch *(delegated)* | Accepted | 2026-11-29 |
 | [1350](1350-k-quant-block-sums.md) | `sums_q6_k`, `sums_q5_k`, `sums_q3_k`, `sums_q2_k` and the matching `block_*`: the block sums of the remaining GGUF K formats, read in place (`type.bytes.34`, `type.bytes.35`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1381](1381-list-u8-copy-forward.md) | `xs.copy_forward(from, to, n)` on a `List[u8]`: the LZ match copy, forward byte order, in words (`type.bytes.45`) *(delegated)* | Accepted | 2026-11-29 |
+| [1382](1382-list-u8-reads-and-common-prefix.md) | The binary reads of `bytes` on a `List[u8]` (`type.bytes.15`) and `xs.common_prefix(a, b, limit)`, the match length in words (`type.bytes.46`) *(delegated)* | Accepted | 2026-11-29 |

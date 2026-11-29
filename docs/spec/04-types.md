@@ -1431,7 +1431,10 @@ significant first. The kinds are `u8` and `i8` (one byte, so no order suffix:
 is an `int`, except that `u64_le` and `u64_be` give a `u64` and `f32` and `f64`
 a `float` (an `f32` widened exactly). `at` is an `int`; the read traps unless
 `0 <= at` and `at + w <= b.len()` for its width `w`, like the slice
-`b[at..at + w]`. *(ADR 1215)*
+`b[at..at + w]`. A `List[u8]` has the same reads, with the same names, results and
+bounds rule, on its current bytes (`xs.u32_le(at)`), so a buffer being built or
+decoded is read in place; these and the reads of `type.bytes.20` are the ones a
+`List[u8]` has (not `uvarint` or the bulk reads). *(ADR 1215, ADR 1382)*
 
 **type.bytes.16** — `b.uvarint(at)` is an `(int, int)?`: the unsigned LEB128
 number that starts at index `at` (seven bits a byte, low bits first, the top
@@ -1788,6 +1791,18 @@ fn main()
     mut xs := [97.to_u8(), 98.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()]
     xs.copy_forward(0, 2, 4)
     print(bytes.from_list(xs).text())    # ababab
+```
+
+**type.bytes.46** — `xs.common_prefix(a, b, limit)` on a `List[u8]` is the number of bytes from `a` and from `b` that are
+equal before the first pair that differs, at most `limit`: the largest `n <= limit` with `xs[a + i] == xs[b + i]` for every
+`i` below `n` (the match length of an LZ match finder). The ranges may overlap. It traps when `a`, `b` or `limit` is negative
+or either `limit`-byte range ends past `xs.len()`. *(ADR 1382)*
+
+```ail rules=type.bytes.46,type.bytes.15
+fn main()
+    xs := [1.to_u8(), 2.to_u8(), 3.to_u8(), 9.to_u8(), 1.to_u8(), 2.to_u8(), 3.to_u8(), 4.to_u8()]
+    print(xs.common_prefix(0, 4, 4))    # 3
+    print(xs.u32_le(0))                 # 151190017
 ```
 
 ## Characters
