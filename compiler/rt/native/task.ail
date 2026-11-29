@@ -881,7 +881,7 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     if load64(p + P_CLASSES) != 0
         ent = load64(p + P_CLASSES) + 64 * (id % SITE_TBL)
         kc = par_wpick(p, ent, w)
-        w = par_wwidth(p, kc, w)
+        w = par_wwidth(p, kc % 8, w)
     mut chunks := 4 * w
     if chunks > n
         chunks = n
@@ -942,7 +942,7 @@ fn g_ent(grp int) int
 ## performance cores when the system reports fewer of them than that.
 fn par_wcands(p int, w int) int
     pc := load64(p + P_PCORES)
-    if pc >= 2 and pc < w then 3 else 2
+    if pc >= 2 and pc < w and pc != par_wwidth(p, 1, w) then 3 else 2
 
 fn par_wwidth(p int, k int, w int) int
     if k == 0
@@ -951,24 +951,28 @@ fn par_wwidth(p int, k int, w int) int
         return if w / 2 < 2 then 2 else w / 2
     load64(p + P_PCORES)
 
-## Which count the region `ent` tries now: each twice, then the one with the lowest time
-## per iteration so far, and all again every 512 runs (sizes and the machine's load change).
-## The entry: word 0 runs, words 4 to 6 the nanoseconds per 1024 iterations of each count.
+## Which count the region `ent` tries now. The first run is a warm-up and counts for
+## nothing (`kc` of 8 and more: `par_wait` records no time for it). Then each count runs
+## three times; after that the full count is kept unless another is at least 10% faster per
+## iteration, and all are tried again every 512 runs (sizes and the machine's load change).
+## The entry: word 0 runs, words 4 to 6 the fastest nanoseconds per 1024 iterations of each count.
 fn par_wpick(p int, ent int, w int) int
     nc := par_wcands(p, w)
     mut runs := load64(ent)
     if runs >= 512
-        runs = 0
+        runs = 1
         for c in 0..3
             store64(ent + 32 + 8 * c, 0)
     store64(ent, runs + 1)
-    if runs < 2 * nc
-        return runs % nc
+    if runs == 0
+        return 8
+    if runs <= 3 * nc
+        return (runs - 1) % nc
     mut best := 0
     mut bt := load64(ent + 32)
     for c in 1..nc
         t := load64(ent + 32 + 8 * c)
-        if t != 0 and (bt == 0 or t < bt)
+        if t != 0 and t * 10 < bt * 9
             best = c
             bt = t
     best
@@ -1079,13 +1083,14 @@ fn par_wait(grp int) bool
     now := time_mono_ns()
     store64(p + P_LASTREG, now)
     ent := load64(g_ent(grp))
-    if ent != 0
+    if ent != 0 and load64(g_ent(grp) + 8) < 8
         iters := load64(g_ent(grp) + 16)
         dt := now - load64(g_ent(grp) + 24)
         per := (if dt < 1 then 1 else dt) * 1024 / (if iters < 1 then 1 else iters)
         slot := ent + 32 + 8 * load64(g_ent(grp) + 8)
         old := load64(slot)
-        store64(slot, if old == 0 then per else (old + per) / 2)
+        # The fastest run counts: a wake after a pause or a busy core only makes one slower.
+        store64(slot, if old == 0 or per < old then per else old)
     if target() == 3
         par_win_note(grp)
     ok
