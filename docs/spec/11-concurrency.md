@@ -888,6 +888,15 @@ fn main()
     print("{total}")
 ```
 
+**conc.par.23** — With `AIL_PAR_CLASSES=1` in the environment (off by default) a region learns
+how many workers suit it. Each region tries three worker counts, twice each: the one
+`conc.par.17` chose, half of it, and the number of performance cores when the system reports
+fewer than that (macOS, `hw.perflevel0.logicalcpu`). It then keeps the count with the lowest time
+per iteration, and tries all again every 512 runs. On macOS the first workers, up to the
+performance cores the main thread leaves, run at the interactive quality-of-service class and the
+others at a lower one. Only the time of a region changes: results, traps and effects are those of
+`conc.par.1`. *(ADR 1327, amended)*
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next

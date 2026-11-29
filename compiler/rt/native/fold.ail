@@ -1,0 +1,66 @@
+## `fs.fold_planes(src, tw, k, planes)` on a `List[float]` (type.bytes.29, ADR 1343): the digit planes of
+## `block_u4i8`'s sums folded to one number a token, in one pass.
+
+## Why a call did not run: 0 is no reason, else the code of `fold_trap`.
+fn fold_check(src List[int], tw int, k int, planes int) int
+    n := load64(list_addr(src))
+    if planes < 1 or planes > 4 or k < 1 or tw < planes * k or tw > 16777216
+        return 1
+    if n % tw != 0
+        return 2
+    if n / tw * k > 134217728
+        return 3
+    0
+
+fn fold_trap(code int, head str, tail str)
+    flush()
+    out_str(head)
+    if code == 1
+        out_str("`fold_planes` needs `planes` from 1 to 4, `k >= 1` tokens and `tw >= planes * k`\n")
+    elif code == 2
+        out_str("`fold_planes` needs the length of the list to be a multiple of `tw`\n")
+    else
+        out_str("`fold_planes` would make more than 134217728 numbers; take fewer\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## `fs` is made `src.len() / tw * k` long; element `blk * k + j` is the `float` of the wrapping sum over `p <
+## planes` of `src[blk * tw + planes * j + p] << (8 * p)` (checked by `fold_check`). `fs` keeps its room.
+fn fold_planes(fs List[float], src List[int], tw int, k int, planes int)
+    n := load64(list_addr(src))
+    blocks := n / tw
+    total := blocks * k
+    q := list_addr(fs)
+    if total > load64(q + 8)
+        store64(q + 16, alloc_raw(8 * total, data_kind(8)))
+        store64(q + 8, total)
+    store64(q, total)
+    s := load64(list_addr(src) + 16)
+    d := load64(q + 16)
+    mut so := s
+    mut do := d
+    mut b := 0
+    while b < blocks
+        mut a := so
+        mut o := do
+        if planes == 3
+            for _j in 0..k
+                v := load64(a)
+                    .wrapping_add(load64(a + 8).shl(8))
+                    .wrapping_add(load64(a + 16).shl(16))
+                storef(o, v.to_float())
+                a += 24
+                o += 8
+        else
+            for _j in 0..k
+                mut v := load64(a)
+                for p in 1..planes
+                    v = v.wrapping_add(load64(a + 8 * p).shl(8 * p))
+                storef(o, v.to_float())
+                a += 8 * planes
+                o += 8
+        so += 8 * tw
+        do += 8 * k
+        b += 1

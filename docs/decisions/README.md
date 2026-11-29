@@ -1119,4 +1119,6 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1338](1338-http2-multiplexing.md) | HTTP/2 multiplexing in the native `std.net` client: streams share one connection, pool borrow, dial gate *(delegated)* | Accepted | 2026-11-28 |
 | [1339](1339-tls-session-resumption.md) | TLS 1.3 session resumption in the native client: tickets cached per origin, `psk_dhe_ke`, no 0-RTT *(delegated)* | Accepted | 2026-11-28 |
 | [1340](1340-gate-fanout.md) | The gate fanned out over containers, with one build per head *(delegated)* | Accepted | 2026-11-28 |
+| [1341](1341-descriptor-file-handles.md) | `std.file` Reader and Writer hold a descriptor, over new `fs.fd_open`/`fd_read`/`fd_write`/`fd_close`; partly supersedes ADR 1071 *(delegated)* | Accepted | 2026-11-29 |
 | [1342](1342-tls-write-lock.md) | A TLS write lock (a record and a KeyUpdate answer never interleave between tasks) and a resend of streams a GOAWAY left unprocessed *(delegated)* | Accepted | 2026-11-29 |
+| [1343](1343-fold-planes.md) | `fs.fold_planes(src, tw, k, planes)`: the digit planes of a `block_u4i8` result folded to floats in one pass (`type.bytes.29`), experimental *(delegated)* | Accepted | 2026-11-29 |
