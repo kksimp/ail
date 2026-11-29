@@ -269,3 +269,53 @@ fn bk_row(kind int, p int, q int, nb int, out int)
 ## block at `q`, the 16 exact sums `sum((q - 32) * x)` of the groups of 16 weights, 64-bit words from `out + 128 b`.
 fn vec_q6k(p int, q int, nb int, out int)
     bk_row(3, p, q, nb, out)
+
+## `vec_q6k` with the dot product instructions (assembled on ARM64 only, and only called when `dotprod_ok` is 1).
+fn vec_q6k_dp(p int, q int, nb int, out int)
+    bk_row(3, p, q, nb, out)
+
+## 1 when the kernels of Q3_K, Q5_K and Q2_K are assembled for this target: x86-64, and ARM64 with the dot product instructions.
+fn kq_fast() int
+    t := target()
+    if t == 1 or t == 2
+        return dotprod_ok()
+    1
+
+## The row kernel of `kind` 4 (Q5_K), 5 (Q3_K) or 6 (Q2_K), by the kernel of the CPU (`kq_fast` is 1).
+fn kq_row(kind int, p int, q int, nb int, d int)
+    dp := dotprod_ok() == 1
+    if kind == 5
+        if dp
+            vec_q3k_dp(p, q, nb, d)
+        else
+            vec_q3k(p, q, nb, d)
+    elif kind == 4
+        if dp
+            vec_q5k_dp(p, q, nb, d)
+        else
+            vec_q5k(p, q, nb, d)
+    elif dp
+        vec_q2k_dp(p, q, nb, d)
+    else
+        vec_q2k(p, q, nb, d)
+
+## `rt.vec_q3k(p, q, nb, out)`: the 16 sums of `bk_block` (kind 5) of each of `nb` blocks, 64-bit words from `out + 128 b`;
+## `rt.vec_q5k` and `rt.vec_q2k` the two sums (`sumi`, `summs`) of each block (kinds 4 and 6), words from `out + 16 b`. AVX2 kernels
+## on x86-64, and the `_dp` forms `sdot` kernels on ARM64 (only called when `dotprod_ok` is 1).
+fn vec_q3k(p int, q int, nb int, out int)
+    bk_row(5, p, q, nb, out)
+
+fn vec_q5k(p int, q int, nb int, out int)
+    bk_row(4, p, q, nb, out)
+
+fn vec_q2k(p int, q int, nb int, out int)
+    bk_row(6, p, q, nb, out)
+
+fn vec_q3k_dp(p int, q int, nb int, out int)
+    bk_row(5, p, q, nb, out)
+
+fn vec_q5k_dp(p int, q int, nb int, out int)
+    bk_row(4, p, q, nb, out)
+
+fn vec_q2k_dp(p int, q int, nb int, out int)
+    bk_row(6, p, q, nb, out)
