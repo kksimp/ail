@@ -4,7 +4,7 @@ use codegen
 
 ## The kernels this file assembles.
 pub fn is_mq4k_kernel(name str) bool
-    name == "rt.vec_mq4k"
+    name == "rt.vec_mq4k" or name == "rt.vec_mq4k_dp"
 
 ## The 6-bit scales or mins of sub-blocks 0 to 7 (`bq_sm` of compiler/rt/native/bdot_q.ail) from the first (`f`, which
 ## is destroyed: x12) and third (x13) group of four of the 12 scale bytes, widened to words in `lo` (sub-blocks 0 to 3)
@@ -105,6 +105,9 @@ fn mq4k_body(mut a Asm, tw int, nq int)
 ## and v0 (4 to 7), mins in v3 and v2. v4 = 0x0f bytes. x6 to x8: the row's weights, output and rows left; x9 the
 ## weight bytes of a row, x10 the output bytes of a row, x11 the activation bytes of a block.
 pub fn gen_mq4k_kernel(mut a Asm, name str)
+    if name == "rt.vec_mq4k_dp"
+        gen_mq4k_dp(mut a)
+        return
     if name != "rt.vec_mq4k"
         unreachable("a64: no kernel {name}")
     a.vmovi_0f(4)
@@ -127,3 +130,97 @@ pub fn gen_mq4k_kernel(mut a Asm, name str)
     mq4k_body(mut a, 8, 2)
     a.bind(l16)
     mq4k_body(mut a, 16, 2)
+
+## The body of `rt.vec_mq4k_dp` for `tw` (4, 8 or 16) tokens, `nq = tw / 4` registers of four tokens, one row at a time.
+## The weights of a chunk of 32 bytes are loaded once (v2, v3) and split into the nibbles of the sub-block (v5, v6, one
+## `and` or `ushr` each); a column group of four weights is one word of v5 or v6, the activations of four columns of four
+## tokens are one `ldr`, and `sdot` by element does 16 multiply-adds: the dot of the sub-block into v24 + t, and,
+## against the sub-block's min in every byte (v31), the min times the activation sum into `summs` (v20 + t, summed
+## over sub-blocks as it goes). The sub-block's dot is multiplied by its scale (`mla`, v1 for sub-blocks 0 to 3 and v0
+## for 4 to 7) into `sumi` (v16 + t). Exact: a nibble, a min and a scale are at most 63, an activation 128 in size.
+fn mq4k_dp_body(mut a Asm, tw int)
+    nq := tw / 4
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    a.mov_rr(6, 0)
+    a.mov_rr(7, 2)
+    a.mov_rr(8, 4)
+    a.bind(rowtop)
+    a.ldr_w_off(12, 6, 1)
+    a.ldr_w_off(13, 6, 3)
+    mq4k_unpack(mut a, false, 1, 0)
+    a.ldr_w_off(12, 6, 2)
+    a.ldr_w_off(13, 6, 3)
+    mq4k_unpack(mut a, true, 3, 2)
+    for t in 0..nq
+        a.vzero(16 + t)
+        a.vzero(20 + t)
+    for j in 0..8
+        c := j / 2
+        if j % 2 == 0
+            a.ldr_q(2, 6, 16 + 32 * c)
+            a.ldr_q(3, 6, 32 + 32 * c)
+            a.vand(5, 2, 4)
+            a.vand(6, 3, 4)
+        else
+            a.vushr16b(5, 2, 4)
+            a.vushr16b(6, 3, 4)
+        a.shift_ri("lsr", 15, 14, 8 * j)
+        a.logic_ri("and", 15, 15, 255)
+        a.vdup16b_w(31, 15)
+        for t in 0..nq
+            a.vzero(24 + t)
+        for g in 0..8
+            for t in 0..nq
+                a.ldr_q(7, 1, (8 * j + g) * tw * 4 + 16 * t)
+                a.vsdot_elem(24 + t, 7, 5 + g / 4, g % 4)
+                a.vsdot_elem(20 + t, 7, 31, 0)
+        sc := if j < 4 then 1 else 0
+        for t in 0..nq
+            a.vmla_elem(16 + t, 24 + t, sc, j % 4)
+    for h in 0..2
+        for t in 0..nq
+            o := 8 * tw * h + 32 * t
+            a.vsxtl2d(28, 16 + 4 * h + t)
+            a.vsxtl2d_hi(29, 16 + 4 * h + t)
+            a.str_q(28, 7, o)
+            a.str_q(29, 7, o + 16)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_rr("add", 7, 7, 10)
+    a.alu_ri("sub", 8, 8, 1)
+    a.cbnz(8, rowtop)
+    a.alu_ri("add", 0, 0, 144)
+    a.alu_ri("add", 2, 2, 16 * tw)
+    a.alu_rr("add", 1, 1, 11)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, top)
+    a.ret()
+
+## `rt.vec_mq4k_dp(p, x, d, nb, rows, tw)`: `rt.vec_mq4k` with the dot product instructions, called only when
+## `rt.dotprod_ok` is 1. x0 to x5 as there; x6 to x8 the row's weights, output and rows left; x9 the weight bytes of a row,
+## x10 the output bytes of a row, x11 the activation bytes of a block; v4 = 0x0f bytes.
+fn gen_mq4k_dp(mut a Asm)
+    a.vmovi_0f(4)
+    a.mov_ri(16, 1061109567)
+    a.mov_ri(17, 252645135)
+    a.mov_ri(12, 144)
+    a.mul(9, 3, 12)
+    a.mul(10, 3, 5)
+    a.shift_ri("lsl", 10, 10, 4)
+    a.mov_rr(11, 5)
+    a.shift_ri("lsl", 11, 11, 8)
+    l16 := a.label()
+    l8 := a.label()
+    a.cmp_ri(5, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(5, 8)
+    a.b_cond(EQ, l8)
+    a.mov_ri(5, 50529027)
+    mq4k_dp_body(mut a, 4)
+    a.bind(l8)
+    a.mov_ri(5, 50529027)
+    mq4k_dp_body(mut a, 8)
+    a.bind(l16)
+    a.mov_ri(5, 50529027)
+    mq4k_dp_body(mut a, 16)
