@@ -59,6 +59,13 @@ length traps. *(ADR 1332)*
 not inlined, or on a target without a lowering) is the struct of std.lane.1 and every operation on it is correct; it
 is slower. *(ADR 1332)*
 
+**std.lane.13** — `ail explain --lanes FILE` prints, for the program as the optimiser leaves it, each function that
+still has a lane value as a struct: one that takes or returns one and stays a call, with the reason (a loop, a cycle
+of calls, a call of a function value no copy was made for, more than 200 instructions, `main`, an address taken, the
+caller's call budget); and each lane struct object that was built and kept, with how it escapes (stored in a list or a
+struct, passed to a call that stayed a call, returned, or carried across a join). With none it prints that every lane
+value is in a vector register. It changes no code; the exit status is 0, or 1 when the program does not lower. *(ADR 1332)*
+
 ## Examples
 
 ```ail

@@ -1,0 +1,136 @@
+## `ail explain --lanes FILE` (std.lane.13, ADR 1332 rule 3): the lane values of a program that were not kept in a
+## vector register, with the reason. The module is as the optimiser leaves it: a lane value that is still a struct
+## (an object built with `rt.obj_new`, a parameter or a result of a function that stayed a call) is slow and correct.
+## Nothing here changes the code.
+
+## Lines of the report: one group per function that still has lane structs.
+pub fn lane_report(m Module) List[str]
+    rec := recursive_names(m)
+    mut calls := Map[str, int]()
+    mut taken := Set[str]()
+    for f in m.funcs
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "call"
+                    calls[i.name] = (calls.get(i.name) else 0) + 1
+                elif i.op == "fnaddr"
+                    taken.add(i.name)
+    mut out := List[str]()
+    for f in m.funcs
+        if f.name.starts_with("rt.")
+            continue
+        mut lines := List[str]()
+        sig := lr_signature(f)
+        if sig != "" and ((calls.get(f.name) else 0) > 0 or taken.contains(f.name))
+            lines.push("{sig} and stays a call: {lr_why_stays(f, rec, taken)}")
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "call"
+                    and i.name == "rt.obj_new"
+                    and i.dst >= 0
+                    and lr_is_lane(f.vals[i.dst])
+                    lines.push("{lr_ty_label(f.vals[i.dst])} `{lr_label(f, i.dst)}` is built as a struct object: {lr_escape(f, i.dst)}")
+        if lines.len() > 0
+            out.push("{f.name}:")
+            for l in lines
+                out.push("  {l}")
+    out
+
+fn lr_is_lane(t Ty) bool
+    match t
+        Struct(_) => ty_has_lane(t)
+        _ => false
+
+fn lr_ty_label(t Ty) str
+    match t
+        Struct(name) =>
+            parts := name.split(".")
+            parts[parts.len() - 1]
+        _ => t.name()
+
+fn lr_label(f Func, v int) str
+    n := f.names[v]
+    if n == "" then "v{v}" else n
+
+## "takes `w` and returns a U8x32", or "" when no parameter or result is a lane value.
+fn lr_signature(f Func) str
+    mut ps := List[str]()
+    mut ret := lr_is_lane(f.ret)
+    for p in f.params
+        if lr_is_lane(f.vals[p])
+            if f.names[p] == "out"
+                # The result object `sret_convert` passes in (native.stack.2).
+                ret = true
+            else
+                ps.push("`{lr_label(f, p)}`")
+    if ps.is_empty() and not ret
+        return ""
+    mut s := "{f.name} "
+    if not ps.is_empty()
+        s = "{s}takes lane value {ps.join(", ")}"
+    if ret
+        s = if ps.is_empty() then "{s}returns a {lr_ty_label(f.ret)}" else "{s} and returns a {lr_ty_label(f.ret)}"
+    s
+
+## Why a function with lane values in its signature was not copied into its callers.
+fn lr_why_stays(f Func, rec Set[str], taken Set[str]) str
+    if f.name == "main"
+        return "it is `main`"
+    if rec.contains(f.name)
+        return "it is on a cycle of calls (native.inline.1)"
+    mut n := 0
+    mut indirect := false
+    mut frame := false
+    mut entry := false
+    for blk in f.blocks
+        n += blk.insts.len()
+        for i in blk.insts
+            if i.op == "icall"
+                indirect = true
+            if i.op == "prim" and frame_prim(i.name)
+                frame = true
+        for t in blk.term.targets
+            if t == 0
+                entry = true
+    if indirect
+        return "it calls a function value that no copy was made for (native.inline.2 needs a literal or a declared function)"
+    if frame or entry
+        return "it reads its own frame or jumps back to its entry"
+    if find_loops(f).len() > 0
+        return "it has a loop"
+    if n > LANE_LIMIT
+        return "it has {n} instructions, over {LANE_LIMIT} (native.inline.2)"
+    if taken.contains(f.name)
+        return "its address is taken"
+    "the inliner's call budget for the caller ran out"
+
+## What the struct does after it is built: the first use that keeps it an object.
+fn lr_escape(f Func, v int) str
+    for blk in f.blocks
+        for i in blk.insts
+            mut used := false
+            for a in i.operands()
+                if a == v
+                    used = true
+            if not used or i.op == "load"
+                continue
+            if i.op == "store" or i.op == "prim" and i.name.starts_with("store")
+                # The first operand is the address: filling in a new object is not an escape.
+                if i.arg(i.argc() - 1) != v or i.arg(0) == v
+                    continue
+                return "stored in a struct or a list element"
+            if i.op == "call"
+                if i.name.starts_with("rt.list_")
+                    return "stored in a list"
+                if i.name.starts_with("rt.")
+                    return "passed to `{i.name}`"
+                return "passed to `{i.name}`, which stayed a call"
+            if i.op == "icall"
+                return "passed to a function value"
+        if blk.term.kind == "return" and blk.term.value == v
+            return "returned from `{f.name}`"
+        for edge in blk.term.args
+            for a in edge
+                if a == v
+                    return "carried across a join or loop edge as a block parameter"
+    "read field by field, but the object was kept"
