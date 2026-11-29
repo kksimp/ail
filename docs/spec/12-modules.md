@@ -102,8 +102,7 @@ pub fn Account.open(owner str) Account
 
 The error names every private field one module uses of a struct once, with
 the `pub` lines to write. A struct literal outside the module gets the same
-lines; its fix writes them only when no field of the struct is `pub`
-(ADR 1356):
+lines in its help (ADR 1356):
 
 ```ail pkg=private_fields tool=check,DIR status=2 expect=`sku`, rules=mod.vis.1
 ```

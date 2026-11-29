@@ -25,7 +25,6 @@ forms already had a certain fix. These did not, and each has exactly one AIL mea
 | `use store.Item` | mod.use.4, generic help | `use store` |
 | `use store` twice | mod.use.6, help says `as OTHER` | the second line removed |
 | `Item(...)` where an imported module declares a private `Item` | expr.name.1 "no type named" | `store.Item(...)`; mod.vis.1 then marks it `pub` |
-| `store.Item(sku: ...)` where no field of `Item` is `pub` | mod.vis.1, help only | every field marked `pub` |
 
 No model run was used: the forms come from the reviews and from drafts written by hand in other languages' habits.
 A two-module draft written the Python way (`from store import Item`, bare names, no `pub`) now reaches a clean
@@ -44,9 +43,8 @@ build in one `ail run`.
   same module under the same name is removed; a clash of two different modules keeps its help.
 - **A private item named bare** is qualified when exactly one imported module declares it. The existing
   mod.vis.1 fix then marks it `pub`, as it does for a qualified use.
-- **A struct literal outside the module** marks the fields `pub` only when none of them is `pub`. A struct with
-  some fields `pub` and some not has a boundary its author chose: it keeps the help, which now shows the `pub`
-  lines.
+- **A struct literal outside the module** of a struct with private fields keeps its error; the help now shows the
+  `pub` lines.
 
 ## Options considered
 
@@ -54,8 +52,6 @@ build in one `ail run`.
   first one, which is 61% of failed compiles (verdict, section 1).
 - **Accept the forms in the language** (`if c: stmt`, type letters): rejected. It is a syntax change, which needs
   the designer, and two spellings cost AI understanding (criterion 1).
-- **Mark private fields `pub` for every struct literal outside the module:** rejected. A partly public struct is
-  the one case where privacy is clearly meant (mod.vis.3's own example).
 - **`from m import X` rewritten straight to `use m`:** rejected. The parser can't tell an item from a submodule
   (`from std import fs` is `use std.fs`); the loader can, so it makes that step.
 

@@ -44,9 +44,7 @@ fn Checker.with_private_module_item(self, d Diag, n str, at ast.Pos) Diag?
     helped.with_sure_fix("write `{q}`", [fix.replace(at, n, q)])
 
 ## mod.vis.1: `T(...)` for struct `s` of another module with a private field. The help shows the `pub` lines to
-## write. When no field of the struct is `pub`, its author set no boundary inside it, and building it from outside
-## says the fields are meant to be seen: the certain fix marks them all. A struct with some fields `pub` and some
-## not keeps the others private on purpose, so it gets the help only.
+## write. No fix: a private field may be there to keep the type from being built outside its module.
 fn Checker.private_literal_diag(mut self, s int, at ast.Pos)
     decl := prog.structs[s]
     mut private := List[int]()
@@ -57,17 +55,10 @@ fn Checker.private_literal_diag(mut self, s int, at ast.Pos)
         return
     module := module_at(prog, decl.pos)
     first := decl.fields[private[0]]
-    names := ["`{decl.fields[j].name}`" for j in private].join(", ")
     lines := ["`{pub_line(module, decl.fields[j])}`" for j in private].join(", ")
-    mut d := new_diag(
+    d := new_diag(
         "mod.vis.1",
         at,
         "`{decl.name}` can't be built here: its field `{first.name}` is private to its module",
     ).with_help("mark every field `pub` in {file_path_at(prog, decl.pos)} to build it here: {lines}; or call a `pub` function of its module that builds it")
-    if prog.public.contains(decl.pos.line) and private.len() == decl.fields.len()
-        mut marks := List[fix.Edit]()
-        for j in private
-            f := decl.fields[j]
-            marks.push(fix.replace(f.pos, f.name, "pub {f.name}"))
-        d = d.with_sure_fix("mark {names} `pub`", marks)
     diags.push(d)
