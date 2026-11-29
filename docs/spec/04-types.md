@@ -1656,6 +1656,25 @@ fn main()
     print(bytes.from_list(out).f64s_le(0, 2))   # [1.0, 2.0]
 ```
 
+**type.bytes.29** — *(experimental)* `fs.fold_planes(src, tw, k, planes)` on a `List[float]`, with `src` a
+`List[int]`, folds digit planes to one number a token. `src` is read as blocks of `tw` elements (the lanes of `type.bytes.24`), and `tw >= planes * k`, `planes` from 1 to 4, `k >= 1`. `fs` is
+cleared and made `src.len() / tw * k` long (its room is kept); element `b * k + j` is the `float` of the
+wrapping sum over `p < planes` of `src[b * tw + planes * j + p]` shifted left by `8 * p` bits. So with tokens
+split into three base-256 digit planes (token `j` in lanes `3 * j` to `3 * j + 2`), the three sums of
+`block_u4i8` become the token's sum in one pass, with no checked arithmetic and no range scan on the caller's
+side. A `src.len()` that is not a multiple of `tw`, a `planes`, `k` or `tw` outside those ranges, or more than
+2^27 results traps. *(ADR 1343)*
+
+```ail rules=type.bytes.29
+fn main()
+    src := [1, 2, 3, 0, 0, 0, 4, 5, 6, 0, 0, 0]
+    mut fs := List[float]()
+    fs.fold_planes(src, 6, 1, 3)
+    print(fs)                            # [197121.0, 394500.0]
+    fs.fold_planes(src, 6, 2, 3)
+    print(fs.len())                      # 4: 2 blocks of 2 tokens
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
