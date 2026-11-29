@@ -1,6 +1,6 @@
 # 1071. Streaming file handles: `std.file` and `io.read_exact`
 
-- **Status:** Accepted
+- **Status:** Accepted; partly superseded by [1341](1341-descriptor-file-handles.md) (Option B, descriptor handles, was adopted after the Mac measurements of ail#1663)
 - **Date:** 2026-11-12
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** Standard library (`std.file`, `std.io`)
@@ -18,7 +18,7 @@
 - **Pros:** the same source on macOS, Linux and Windows, no runtime, lowering or checker change, no new global slot, no new shared scratch state (OQ on the two-thread scratch buffers of `os.ail` stays as it is). A handle holds no descriptor, so it cannot leak one and the file can be renamed or removed while a handle names it.
 - **Cons:** one open per 64 KiB chunk or flush, not one per handle; a reader sees the file as it is now, not as it was when opened.
 
-### Option B: descriptor handles in the runtime
+### Option B: descriptor handles in the runtime (rejected here, adopted by [ADR 1341](1341-descriptor-file-handles.md))
 - **Pros:** one open per handle, snapshot-like reads of a replaced file.
 - **Cons:** three OS arms (open flags differ between macOS and Linux, Windows needs `CreateFileW`), a lowering entry, a record/replay entry, a leak path if a trap skips a close, and none of it measured to matter.
 

@@ -61,6 +61,10 @@ STD_FUNCTIONS := [
         "unlock",
         "watch",
         "write_at",
+        "fd_open",
+        "fd_read",
+        "fd_write",
+        "fd_close",
         "write_bytes",
         "write_text",
     ],
@@ -379,6 +383,21 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Unit))
     if key == "fs.write_at"
         return StdSig(params: [text, Ty.Int, Ty.Bytes], ret: self.fails_with("fs.IoError", Ty.Unit))
+    # std.fs.45-48 (ADR 1341): descriptor handles under `std.file`.
+    if key == "fs.fd_open"
+        return StdSig(params: [text, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Int))
+    if key == "fs.fd_read"
+        return StdSig(
+            params: [Ty.Int, text, Ty.Int, Ty.Int],
+            ret: self.fails_with("fs.IoError", Ty.Bytes),
+        )
+    if key == "fs.fd_write"
+        return StdSig(
+            params: [Ty.Int, text, Ty.Int, Ty.Bytes],
+            ret: self.fails_with("fs.IoError", Ty.Unit),
+        )
+    if key == "fs.fd_close"
+        return StdSig(params: [Ty.Int], ret: Ty.Unit)
     if key == "fs.read_link"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", text))
     if key == "fs.symlink"
