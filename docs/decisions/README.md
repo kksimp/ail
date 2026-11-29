@@ -1119,3 +1119,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1338](1338-http2-multiplexing.md) | HTTP/2 multiplexing in the native `std.net` client: streams share one connection, pool borrow, dial gate *(delegated)* | Accepted | 2026-11-28 |
 | [1339](1339-tls-session-resumption.md) | TLS 1.3 session resumption in the native client: tickets cached per origin, `psk_dhe_ke`, no 0-RTT *(delegated)* | Accepted | 2026-11-28 |
 | [1340](1340-gate-fanout.md) | The gate fanned out over containers, with one build per head *(delegated)* | Accepted | 2026-11-28 |
+| [1343](1343-fold-planes.md) | `fs.fold_planes(src, tw, k, planes)`: the digit planes of a `block_u4i8` result folded to floats in one pass (`type.bytes.29`), experimental *(delegated)* | Accepted | 2026-11-29 |
