@@ -28,3 +28,5 @@ Using it is the program's explicit choice, so `--accel` is not involved; `--acce
 
 Not done yet: Q4_0, Q8_0 and Q4_K kernels, a faster (SIMD-group) form of the kernel, activations quantised on the device,
 and the finished float of a row. The kernel is untested on a GPU; the Mac run decides its speed work.
+
+See also [ADR 1352](1352-gpu-quant-kernels.md): the Q4_0, Q8_0 and Q4_K kernels (`std.gpu.quant`).

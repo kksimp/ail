@@ -1,0 +1,153 @@
+## The decode-step methods of a `List[float]` (type.bytes.38, type.bytes.39, ADR 1361): `sc.scores_f16(q, qb, rep, kc,
+## kb, step, hd, n, scale)`, `ys.softmax_rows(w)`, `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)`, `x.rms_norm(w, eps)`,
+## `v.rope(nh, hd, cs, sn)` and `g.silu_mul(u, a, b)`: by the runtime functions of rt/native/nn.ail, each after its
+## check (`rt.nn_*_check`); a failure is a call of `rt.nn_trap` in a cold block.
+use ast
+
+## The methods of a `List[float]` this file lowers, with their number of arguments.
+fn nn_arity(name str) int
+    if name == "scores_f16"
+        return 9
+    if name == "softmax_rows"
+        return 1
+    if name == "mix_f16"
+        return 7
+    if name == "rms_norm"
+        return 2
+    if name == "rope"
+        return 4
+    if name == "silu_mul"
+        return 3
+    -1
+
+fn is_nn_name(name str) bool
+    nn_arity(name) >= 0
+
+fn Lower.nn_guard(mut self, code int, name str, rule str, npos ast.Pos)
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts(rule, npos)
+    call("rt.nn_trap", [code, self.str_value(name), texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+
+## The `List[float]` the expression `e` gives, or none.
+fn Lower.nn_floats(mut self, e ast.Expr) Val?
+    v := deref_use(self.lower_value(e, Ty.List(Ty.Float))?, expr_pos(e))
+    if v.ty != Ty.List(Ty.Float)
+        return none
+    v
+
+fn Lower.nn_int(mut self, e ast.Expr) Val?
+    v := self.lower_value(e, Ty.Int)?
+    if v.ty != Ty.Int
+        return none
+    v
+
+## The length of the list or bytes `xs`.
+fn Lower.nn_len(mut self, xs Val) Val
+    Val(id: op("len", [xs.id], Ty.Int), ty: Ty.Int)
+
+## `xs.<name>(...)`; none (not this call) for a receiver or arguments it does not take.
+fn Lower.nn_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
+    if args.len() != nn_arity(name)
+        return none
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    xs := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if xs.ty != Ty.List(Ty.Float)
+        return none
+    if name == "scores_f16"
+        q := self.nn_floats(args[0].value)?
+        qb := self.nn_int(args[1].value)?
+        rep := self.nn_int(args[2].value)?
+        kc := self.lower_value(args[3].value, Ty.Bytes)?
+        kb := self.nn_int(args[4].value)?
+        step := self.nn_int(args[5].value)?
+        hd := self.nn_int(args[6].value)?
+        n := self.nn_int(args[7].value)?
+        scale := self.lower_value(args[8].value, Ty.Float)?
+        if kc.ty != Ty.Bytes or scale.ty != Ty.Float
+            return none
+        code := call(
+            "rt.nn_scores_check",
+            [self.nn_len(q).id, qb.id, rep.id, self.nn_len(kc).id, kb.id, step.id, hd.id, n.id],
+            Ty.Int,
+        )
+        self.nn_guard(code, name, "type.bytes.38", npos)
+        call(
+            "rt.nn_scores_f16",
+            [xs.id, q.id, qb.id, rep.id, kc.id, kb.id, step.id, hd.id, n.id, scale.id],
+            Ty.Unit,
+        )
+        return Val(id: -1, ty: Ty.Unit)
+    if name == "softmax_rows"
+        w := self.nn_int(args[0].value)?
+        code := call("rt.nn_softmax_check", [self.nn_len(xs).id, w.id], Ty.Int)
+        self.nn_guard(code, name, "type.bytes.38", npos)
+        call("rt.nn_softmax", [xs.id, w.id], Ty.Unit)
+        return Val(id: -1, ty: Ty.Unit)
+    if name == "mix_f16"
+        wt := self.nn_floats(args[0].value)?
+        t0 := self.nn_int(args[1].value)?
+        wstride := self.nn_int(args[2].value)?
+        rep := self.nn_int(args[3].value)?
+        vc := self.lower_value(args[4].value, Ty.Bytes)?
+        vb := self.nn_int(args[5].value)?
+        vrow := self.nn_int(args[6].value)?
+        if vc.ty != Ty.Bytes
+            return none
+        code := call(
+            "rt.nn_mix_check",
+            [
+                self.nn_len(xs).id,
+                self.nn_len(wt).id,
+                t0.id,
+                wstride.id,
+                rep.id,
+                self.nn_len(vc).id,
+                vb.id,
+                vrow.id,
+            ],
+            Ty.Int,
+        )
+        self.nn_guard(code, name, "type.bytes.38", npos)
+        call(
+            "rt.nn_mix_f16",
+            [xs.id, wt.id, t0.id, wstride.id, rep.id, vc.id, vb.id, vrow.id],
+            Ty.Unit,
+        )
+        return Val(id: -1, ty: Ty.Unit)
+    if name == "rms_norm"
+        w := self.nn_floats(args[0].value)?
+        eps := self.lower_value(args[1].value, Ty.Float)?
+        if eps.ty != Ty.Float
+            return none
+        code := call("rt.nn_rms_check", [self.nn_len(xs).id, self.nn_len(w).id], Ty.Int)
+        self.nn_guard(code, name, "type.bytes.39", npos)
+        r := call("rt.nn_rms_norm", [xs.id, w.id, eps.id], Ty.List(Ty.Float))
+        return Val(id: r, ty: Ty.List(Ty.Float))
+    if name == "rope"
+        nh := self.nn_int(args[0].value)?
+        hd := self.nn_int(args[1].value)?
+        cs := self.nn_floats(args[2].value)?
+        sn := self.nn_floats(args[3].value)?
+        code := call(
+            "rt.nn_rope_check",
+            [self.nn_len(xs).id, nh.id, hd.id, self.nn_len(cs).id, self.nn_len(sn).id],
+            Ty.Int,
+        )
+        self.nn_guard(code, name, "type.bytes.39", npos)
+        call("rt.nn_rope", [xs.id, nh.id, hd.id, cs.id, sn.id], Ty.Unit)
+        return Val(id: -1, ty: Ty.Unit)
+    u := self.nn_floats(args[0].value)?
+    a := self.nn_int(args[1].value)?
+    b := self.nn_int(args[2].value)?
+    code := call("rt.nn_silu_check", [self.nn_len(xs).id, self.nn_len(u).id, a.id, b.id], Ty.Int)
+    self.nn_guard(code, name, "type.bytes.39", npos)
+    r := call("rt.nn_silu_mul", [xs.id, u.id, a.id, b.id], Ty.List(Ty.Float))
+    Val(id: r, ty: Ty.List(Ty.Float))
