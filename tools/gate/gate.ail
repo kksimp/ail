@@ -2073,6 +2073,19 @@ fn Gate.build_cache(mut self, tmp str)
     build_with(bin, backend, cache, prog, "{d}/fresh", "")
     if cache_entries(cache) != 3
         self.red("build cache", "any .ail file of the package is part of the key")
+    # A module directory linked in from elsewhere is part of the key too: an edit behind the link is a new
+    # entry, not the old executable. Not on Windows, where a link needs a privilege.
+    if (env.get("OS") else "") != "Windows_NT"
+        sh_run("mkdir -p {d}/linked/a {d}/linked/lib/m; ln -s ../lib/m {d}/linked/a/m")
+        fs.write_text("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
+        lprog := "{d}/linked/a/main.ail"
+        fs.write_text(lprog, "use m\n\nfn main()\n    print(m.word())\n") else return
+        build_with(bin, backend, cache, lprog, "{d}/linked/one", "")
+        fs.write_text("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
+        build_with(bin, backend, cache, lprog, "{d}/linked/two", "")
+        ran := sh_run("{d}/linked/two")
+        if ran.out.trim() != "two"
+            self.red("build cache", "an edit behind a linked module directory gave the old executable: {ran.out}")
     sh_run("rm -rf {d} {backend}")
 
 fn build_with(bin str, backend str, cache str, prog str, out str, extra str) proc.Output
