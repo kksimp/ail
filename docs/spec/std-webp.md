@@ -243,7 +243,6 @@ The first pixel predicts from black, the rest of the first row from L, the first
 #### More on std.webp.8
 
 The subtract-green transform adds green to red and blue.
->>>>>>> bc575fcf8f118dc20fb32e73e79108f29d1289e7
 
 #### More on std.webp.1
 
