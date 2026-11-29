@@ -1735,11 +1735,33 @@ fn fs_map(path str, at str) str
         os_fail_errno(m)
         os_error(path, os_kind(), at)
         return ""
+    # The head block's first words mark the view for `fs.unmap`: a tag and the file's size.
+    store64(base, 4704375180457170481)
+    store64(base + 8, size)
     s := base + head - 16
     store64(s, size)
     store64(s + 8, size)
     os_succeed()
     str_at(s)
+
+## `fs.unmap(b)` (std.fs.44, ADR 1331): releases what a `fs.map` view holds. The file's pages and the file itself
+## go (the range is mapped again, anonymous and with no access), and the view is marked unmapped, so a second call
+## does nothing. A copy of the `bytes` that is read afterwards faults and stops the program; nothing is read or
+## written wrongly, which is why the address range stays reserved (it holds no memory) instead of being freed for
+## reuse. A `bytes` that is not a view of this kind is left alone (the tag in the head block says which is one),
+## and Windows does nothing.
+fn fs_unmap(b str)
+    data := str_addr(b) + 16
+    if target() == 3 or data % 4096 != 0
+        return
+    base := data - 16384
+    size := load64(base + 8)
+    if load64(base) != 4704375180457170481 or size <= 0 or size != load64(str_addr(b))
+        return
+    store64(base, 0)
+    span := (size + 16383) / 16384 * 16384
+    # PROT_NONE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS over the file's pages.
+    syscall(os_pick(9, 222, 197), data, span, 0, os_pick(50, 50, 4114), 0 - 1, 0)
 
 ## The whole pages that hold the `n` bytes of the view `b` from `at`, clipped to the view: the address of the
 ## first page when `which` is 0, its length in bytes when 1, and 0 for both when the range is empty (`n` not

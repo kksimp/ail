@@ -19,7 +19,26 @@ A pure-AIL model runner keeps its key and value cache as `List[float]`: 114.7 KB
 - **`fs.will_need(view, at, n)`** (std.fs.42) is `madvise(MADV_WILLNEED)` over the pages of the range, clipped to the view; an `n` that is not positive, or a range with nothing in it, does nothing, and a refusal is ignored. It has no result, so no output depends on it. On Windows it does nothing: `PrefetchVirtualMemory` wants a range handle this view layout does not keep, and a hint that cannot change results is safe to leave out.
 - **`fs.drop(view, at, n)`, `fs.lock(view, at, n) ! IoError` and `fs.unlock`** (std.fs.43; kksimp/ail#1645, folded in): `madvise(MADV_DONTNEED)`, `mlock` and `munlock` over the same page range. Dropping a page of a private read-only file mapping is safe: it is read again from the file. A refused lock fails with the error's kind; Windows fails with `other` (a `VirtualLock` wiring is a follow-up) and `drop` is a no-op there. The ranges are `(at, n)`, as `fs.will_need`'s, and the functions take the view (not methods), as `fs.map`'s siblings do.
 - All of these are experimental in 0.3 (ADR 1305).
-- **Not done here: `fs.unmap` and `fs.map_shared` (#1645).** An unmap leaves every copy of the `bytes` pointing at freed address space unless the collector owns the mapping, and a writable shared buffer needs a mutable type that `bytes` is not. Both are design choices for the designer; see the pull request.
+- **`fs.unmap(view)`** (std.fs.44, #1645; the coordinator chose this form for the designer): the range is mapped again, anonymous and with no access, so the file's pages and the file are released and a stale copy of the `bytes` faults instead of reading freed memory. The address range stays reserved (it holds no memory), which keeps it safe without collector support. A view is recognised by a tag the map writes in its head block, so a `bytes` that is no view is left alone. Windows does nothing.
+- **Not done here: a writable `fs.map_shared` (#1645).** It needs a mutable buffer type that `bytes` is not: a core type, for the designer after 0.3.
+
+## Amendment 2026-11-28: fast reads of half-precision numbers
+
+ail-llm measured `b.bf16_le(at)` at about 9 ns against 1 ns for a table lookup. The cause was the widening itself: `rt.bytes_conv_f32_bits` allocated 8 bytes to turn a single's bits into a `float`, for both `bf16_le` and the normal numbers of `f16_le`. Now:
+
+- **Scalar reads** (`bytes_conv_f16_bits`, new `bytes_conv_bf16_bits`) are integer arithmetic on the double's bits (`bits_float`): a normal number rebiases its exponent, a subnormal is its mantissa times a power of two (exact), an all-ones exponent maps to 2047. No allocation: about 2 ns a read (a 65,536-entry table is about 1 ns, and its 512 KB evicts the cache in a hot kernel).
+- **`b.f16s_le(at, n)` and `b.bf16s_le(at, n)`** (type.bytes.28) give a `List[float]` of a run: one range test and one call, and a vector kernel (`rt.vec_f16w`, `rt.vec_bf16w`: `vcvtph2ps` or `vpmovzxwd`+`vpslld` then `vcvtps2pd` on x86-64; `fcvtl`/`fcvtl2` or `shll`/`shll2` then `fcvtl` on ARM64) for blocks of 8. About 1 ns a number including the list. A kernel's AIL body is its definition. NaN payloads: the hardware widening quiets a signaling NaN and the arithmetic does not, so the payload of a NaN read is not defined (type.bytes.20).
+- Rejected: **a table inside the runtime** (the cache cost above), and **bulk forms returning `List[f32]`** (ail-llm's lists are `List[float]` today; the packed `List[f32]` is a separate change).
+
+| Read | before | after |
+|---|---|---|
+| `b.bf16_le(at)` | 9 ns | 2.0 ns |
+| `b.f16_le(at)` | 9 ns | 2.2 ns |
+| table lookup `tab[b.u16_le(at)]` | | 0.9 ns |
+| `b.bf16s_le(at, 4096)` per number | | 1.0 ns |
+| `b.f16s_le(at, 4096)` per number | | 0.95 ns |
+
+(`tools/perfbench/micro/half_read.ail`, x86-64 Linux cloud Xeon.) Tests: `bytes_f16_bulk` (all 65,536 patterns against numpy's float16 and the hardware's single-precision read), `bytes_f16_bulk_trap`; the existing `bytes_f16` golden is unchanged. The ARM64 kernels are untested here (no ARM64 runner); their encodings were checked with llvm-mc.
 
 ## Measurements
 
@@ -45,4 +64,5 @@ Not measured here: the cold first-token time with and without `fs.will_need`, be
 - **An overload of `dot` taking `bytes`.** The element kind would be implicit; as in ADR 1324 the name says what the bytes hold, and `dot_f16_le` says the byte order too.
 - **`f16` and `bf16` types or a packed `List[f16]`.** A type-system design ADR 1325 left open; the `bytes` form covers the cache and a mapped file with no new type.
 - **`push_f16_le` through `vcvtps2ph` or `fcvt`.** Those convert from `f32`: a double rounded to `f32` and then to half can round twice, and the two targets would need a pinned rounding mode. The integer conversion is exact and the same everywhere; a kernel for a bulk push can follow if a profile asks.
+- **Collector-owned mappings (unmap when unreachable).** Frees the address space too, but touches the collector's finalisation, which this change does not need.
 - **A `will_need: true` argument of `fs.map`.** It hints only at map time, before the program knows which tensor comes first, and changes the signature of a function that is not experimental.
