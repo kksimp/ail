@@ -1428,7 +1428,20 @@ fn Gen.call(mut self, i mir.Inst)
     if codegen.is_push(i)
         self.push(i)
         return
+    if codegen.is_poll(i)
+        self.poll(i)
+        return
     self.call_out(i)
+
+## A loop's stop point (mem.gc.2): the collector's request word is zero but
+## while a collection waits, which parks here on the cold path.
+fn Gen.poll(mut self, i mir.Inst)
+    slow := self.a.label()
+    done := self.a.label()
+    self.a.alu_mi("cmp", at_sym("globals", 8 * mir.GC_REQ_SLOT), 0)
+    self.a.jcc(CC_NE, slow)
+    self.a.bind(done)
+    self.colds.push(ColdPush(slow: slow, done: done, inst: i))
 
 ## `xs.push(v)` with room to spare is a store and a length update; only a
 ## full list calls the runtime, which grows it (native-abi.md §2).
