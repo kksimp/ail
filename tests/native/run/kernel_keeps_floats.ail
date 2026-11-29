@@ -1,6 +1,6 @@
 # native-abi.md §1 (ADR 0385): a call keeps the callee-saved float registers (xmm8 to xmm13 on x86-64, d8 to d15 on
 # ARM64). The assembled kernels behind `sums_q*`, `block_q*`, `block_u4i8`, `dot_u4i8` and `rows_*` (type.bytes.23 to
-# type.bytes.35) work in those registers, so each call here sits between eight live floats of the caller, and the
+# type.bytes.35) and `scores_f16` and `mix_f16` (type.bytes.38) work in those registers, so each call here sits between eight live floats of the caller, and the
 # floats must come back as a run with no call gives them. Prints the calls that changed a float, then `ok`.
 fn noise(n int, seed int) bytes
     mut x := seed
@@ -75,6 +75,18 @@ fn call(
     elif op == 34
         ys.clear()
         ys.rows_q4_k(w, xt, sx, [], nb, 0, 1)
+    elif op == 40
+        # type.bytes.38: two query heads of `g` numbers (`sx`) against three keys of `w`, by `rt.vec_dot16hx2`.
+        ys.clear()
+        ys.scores_f16(sx, 0, 2, w, 0, 2 * g, g, 3, 0.5)
+    elif op == 41
+        # The same kernel through `mix_f16`: two heads of two numbers, value rows of `g` numbers.
+        ys.clear()
+        ys.push(0.0)
+        ys.push(0.0)
+        ys.push(0.0)
+        ys.push(0.0)
+        ys.mix_f16(sx, 0, g, 2, w, 0, g)
     0
 
 fn run(
@@ -174,4 +186,10 @@ fn main()
             r := run(op, noise(nb * strides(op - 32), 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
             if r != want()
                 print("changed: rows_q op {op} k {k}: {r}")
+    for op in [40, 41]
+        for g in [16, 17, 32, 48]
+            sx := [0.25 * i.to_float() for i in 0..2 * g]
+            r := run(op, halves(6 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
+            if r != want()
+                print("changed: nn_dot2 op {op} g {g}: {r}")
     print("ok")
