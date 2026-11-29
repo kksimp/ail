@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # The Mac gate in one command, printing only what failed (ADR 0842).
 #   tools/gate/mac-gate.sh [SUITE...]    from the repository root, on the branch under test
+#   tools/gate/mac-gate.sh --changed [BASE]  partial gate: only the suites tools/gate/changed-suites.sh names for the diff against
+#                                        BASE (default origin/main); FULL (any compiler, runtime, tools or unknown path) runs everything.
+#                                        The verdict says PARTIAL. Not for a seed, a tag or the release gate (ADR 0925).
 #   tools/gate/mac-gate.sh --failed      only the suites that were red in the last run (their gate_*.rc files); for a
 #                                        fix that touches nothing but what those suites read. The release gate is a full run.
 # Native only (ADR 0865): runs gate.ail's suites, which build and run everything with
@@ -40,10 +43,21 @@ export AIL_NATIVE_FRESH=1
 export AIL_FIX=0
 # check.tests.6 (ADR 1190): a suite's `ail check` checks only.
 export AIL_CHECK_TESTS=0
-jobs=${GATE_JOBS:-}
-case "$jobs" in '' | *[!0-9]* | 0) jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2); [ "$jobs" -gt "${GATE_JOBS_MAX:-4}" ] && jobs=${GATE_JOBS_MAX:-4} ;; esac
+# GATE_JOBS=N fixes the width. Otherwise it is dynamic (tools/gate/gate-width.sh): from free memory, the swap trend and the
+# load, between 1 and a ceiling of one per core, at most GATE_JOBS_MAX (default 6). The MLX training job is never touched.
+jobs=${GATE_JOBS:-}; dynamic=0
+case "$jobs" in '' | *[!0-9]* | 0)
+  dynamic=1; jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2); [ "$jobs" -gt "${GATE_JOBS_MAX:-6}" ] && jobs=${GATE_JOBS_MAX:-6} ;; esac
+# shellcheck source=tools/gate/gate-width.sh
+. tools/gate/gate-width.sh
+maxw=0; hold_ticks=0
 base=${TMPDIR:-/tmp}; base=${base%/}
 # `--failed`: the suites whose last run was red (a missing or non-zero .rc), before the old logs are cleared.
+if [ "${1:-}" = --changed ]; then
+  shift; b=origin/main; [ $# -gt 0 ] && { b=$1; shift; }
+  sel_list=$(tools/gate/changed-suites.sh "$b")
+  if [ "$sel_list" = FULL ]; then echo "changed paths need the FULL gate"; else set -- $sel_list; echo "PARTIAL gate: $*"; partial=1; fi
+fi
 rerun=""
 if [ "${1:-}" = --failed ]; then
   shift
@@ -75,13 +89,20 @@ start() { # start SUITE: in the background, under the 4800 second alarm
   pids="$pids $!"
 }
 pool() { # pool WIDTH SUITE...
-  width=$1; shift; limit=1; pids=""
+  width=$1; shift; limit=1; pids=""; started_one=0
   while [ $# -gt 0 ] || [ -n "$pids" ]; do
     live=""; n=0
     for p in $pids; do
-      if kill -0 "$p" 2>/dev/null; then live="$live $p"; n=$((n+1)); else limit=$width; fi
+      if kill -0 "$p" 2>/dev/null; then live="$live $p"; n=$((n+1)); else started_one=1; fi
     done
     pids=$live
+    # After the first suite ends: the fixed width, or the dynamic one. A hold stops NEW starts only; no job is ever killed.
+    if [ "$started_one" = 1 ]; then
+      if [ "$dynamic" = 1 ] && [ "$width" -gt 1 ]; then
+        if gate_hold; then limit=$n; hold_ticks=$((hold_ticks+1)); else limit=$(gate_width "$width"); fi
+      else limit=$width; fi
+      [ "$n" -gt "$maxw" ] && maxw=$n
+    fi
     while [ $# -gt 0 ] && [ "$n" -lt "$limit" ]; do
       # A nativex shard waits for stage 1 (selfhost1) to finish, pass or fail; the other suites go on filling the pool.
       case "$1" in nativex*) if [ -n "$sel" ] && [ -f "$out/gate_selfhost1.name" ] && [ ! -f "$out/gate_selfhost1.rc" ]; then break; fi ;; esac
@@ -144,9 +165,10 @@ if [ "$fullrun" = 1 ] && [ "$fails" = 0 ]; then
   if [ -n "$bad" ]; then fails=$((fails+1)); echo "RED shards do not cover their suite exactly once"; echo "$bad"; fi
 fi
 sort -rn "$out/times.unsorted" >"$out/times.log" 2>/dev/null; rm -f "$out/times.unsorted"
+[ "$dynamic" = 1 ] && echo "# gate workers: ceiling $jobs, most at once $maxw, new starts held $hold_ticks ticks" >>"$out/times.log"
 # Every native binary must start (dyld/kernel32 mix-ups once aborted all of them).
 if [ "$arith_ok" = 1 ]; then
   "$out/hello" >/dev/null 2>&1 || { fails=$((fails+1)); echo "RED native binaries do not start"; }
 else fails=$((fails+1)); echo "RED native build of arith.ail"; fi
-[ "$fails" = 0 ] && echo "GATE GREEN${skipped:+ (not run:$skipped)}" || echo "GATE RED ($fails failures); logs in $out"
+[ "$fails" = 0 ] && echo "GATE GREEN${partial:+ (PARTIAL: not a release gate)}${skipped:+ (not run:$skipped)}" || echo "GATE RED ($fails failures); logs in $out"
 exit $((fails > 0))
