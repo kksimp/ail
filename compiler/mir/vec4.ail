@@ -8,7 +8,7 @@
 ##   two-lane loop uses (ADR 1142);
 ## - `vfadd vfsub vfmul vfdiv`: one operation per half, operands in the same order, so each lane has the bits of
 ##   the scalar operation;
-## - `viadd visub vand vor vxor` (native.vec.6) and `vfcmp vround vshl` (native.vec.7): one operation per half
+## - `viadd visub vand vor vxor` (native.vec.6), `vfma` and `vfcmp vround vshl` (native.vec.7 and native.vec.8): one operation per half
 ##   too, with the same `imm`;
 ## - `vsplat`: one `Vec2`, which serves as both halves;
 ## - `vsign`: of the two halves ORed;
@@ -46,7 +46,7 @@ pub fn split_vec4(f0 Func) Func
             g.blocks[b].params = ps
         mut wide := false
         for i in g.blocks[b].insts
-            if i.op == "vend" or vec4_inst(was, i)
+            if i.op == "vend" or vec4_inst(was, i) or (is_lane_op(i.op) and lane_wide(was, i))
                 wide = true
                 break
         if not wide
@@ -58,6 +58,9 @@ pub fn split_vec4(f0 Func) Func
         mut plus16 := Map[int, int]()
         for i in before
             if i.op == "vend"
+                continue
+            if is_lane_op(i.op) and lane_wide(was, i)
+                split_lane_ops(mut g, i, mut upper, mut out)
                 continue
             if not vec4_inst(was, i)
                 out.push(i)
@@ -71,6 +74,8 @@ pub fn split_vec4(f0 Func) Func
                 hs := vec4_use(was, mut g, mut upper, i.arg(0))
                 out.push(inst(both, "vor", [i.arg(0), hs]))
                 out.push(inst(i.dst, "vsign", [both]))
+            elif is_lane_split(i.op)
+                split_lane(mut g, mut out, mut upper, i)
             elif i.op == "vldx" or i.op == "vstx"
                 idx := i.arg(1)
                 mut far := plus16.get(idx) else -1
@@ -89,12 +94,14 @@ pub fn split_vec4(f0 Func) Func
                     hd := vec4_half(mut g, mut upper, i.dst)
                     mut ld := inst(hd, "vldx", [i.arg(0), far])
                     ld.imm = i.imm
+                    ld.fimm = i.fimm
                     out.push(ld)
                 else
                     out.push(i)
                     hv := vec4_use(was, mut g, mut upper, i.arg(2))
                     mut st := inst(-1, "vstx", [i.arg(0), far, hv])
                     st.imm = i.imm
+                    st.fimm = i.fimm
                     out.push(st)
             else
                 g.vals[i.dst] = Ty.Vec2
@@ -147,7 +154,7 @@ fn vec4_half(mut g Func, mut upper Map[int, int], v int) int
 
 ## Whether `i` makes, stores or tests a `Vec4`.
 fn vec4_inst(was List[bool], i Inst) bool
-    if i.op == "vsign"
+    if i.op == "vsign" or i.op == "lhsum" or i.op == "lext"
         return i.arg(0) < was.len() and was[i.arg(0)]
     if i.dst >= 0
         return i.dst < was.len() and was[i.dst]

@@ -1,0 +1,32 @@
+# `mul_add` in element loops (native.vec.8): each lane is fused as the scalar one is, so the bits are
+# the scalar loop's. Short and odd lengths, a fixed offset, a constant, and values where fusing differs
+# from a multiply then an add.
+fn axpy(mut c List[float], a List[float], b List[float], k float)
+    for i in 0..a.len()
+        c[i] = a[i].mul_add(k, b[i])
+
+fn grow(mut out List[float], vc List[float], b int, w float)
+    for i in 0..out.len()
+        out[i] = w.mul_add(vc[b + i], out[i])
+
+fn poly(mut ys List[float], xs List[float])
+    for i in 0..xs.len()
+        ys[i] = xs[i].mul_add(xs[i].mul_add(0.5, 1.25), -3.0)
+
+fn run(n int)
+    a := [x.to_float() * 0.1 + 1.0 / 3.0 for x in 0..n]
+    b := [1.0 - x.to_float() * 0.7 for x in 0..n]
+    mut c := [0.0 for _ in 0..n]
+    axpy(mut c, a, b, 0.1)
+    print("n {n} axpy {c}")
+    vc := [1.0 + x.to_float() / 7.0 for x in 0..n + 12]
+    mut out := [x.to_float() * 1e-3 for x in 0..n]
+    grow(mut out, vc, 11, 0.3)
+    print("grow {out}")
+    mut ys := [0.0 for _ in 0..n]
+    poly(mut ys, a)
+    print("poly {ys}")
+
+fn main()
+    for n in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 33]
+        run(n)

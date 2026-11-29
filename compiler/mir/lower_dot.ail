@@ -4,6 +4,8 @@
 ## checked as a slice's are (type.coll.4), and no list is made.
 use ast
 
+## `xs.dot_rows(m, stride, n)` (type.coll.38): `n` dots of `xs` against the rows of `m` that start `stride`
+## elements apart, as one list. Both operands may be slices of a place, read in place, as for `dot`.
 ## One operand of `dot`: the list, the index of its first element and one past its last.
 struct DotSide
     list int
@@ -116,3 +118,34 @@ fn Lower.dot_sum(mut self, a DotSide, b DotSide, e Ty, npos ast.Pos) Val?
     if e == Ty.F32
         return Val(id: self.f32_round(s), ty: Ty.F32)
     Val(id: s, ty: Ty.Float)
+
+## `recv.dot_rows(m, stride, n)` for a receiver `dot_call` takes; none for any other, which `list_method`
+## lowers with its operands whole.
+fn Lower.dot_rows_call(mut self, recv ast.Expr, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    if dot_slice_base(recv) == none and not dot_place(recv)
+        return none
+    base := dot_slice_base(recv) else recv
+    l := deref_use(self.lower_value(base, none)?, expr_pos(base))
+    e := l.ty.elem() else return none
+    if l.ty != Ty.List(e) or (e != Ty.Float and e != Ty.F32)
+        return none
+    a := self.dot_side(l, recv)?
+    m := self.dot_operand(args[0].value, l.ty)?
+    stride := self.lower_value(args[1].value, Ty.Int)?
+    n := self.lower_value(args[2].value, Ty.Int)?
+    self.dot_rows_sum(a, m, stride.id, n.id, e, npos)
+
+fn Lower.dot_rows_sum(mut self, a DotSide, m DotSide, stride int, n int, e Ty, npos ast.Pos) Val?
+    texts := trap_texts("type.coll.38", npos)
+    xn := op("sub", [a.to, a.from], Ty.Int)
+    yn := op("sub", [m.to, m.from], Ty.Int)
+    single := konst(if e == Ty.F32 then 1 else 0, Ty.Int)
+    r := call(
+        "rt.list_dot_rows",
+        [a.list, a.from, xn, m.list, m.from, yn, stride, n, single, texts[0], texts[1]],
+        Ty.List(e),
+    )
+    Val(id: r, ty: Ty.List(e))

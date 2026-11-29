@@ -1,0 +1,60 @@
+## GGUF Q8_0 on std.lane. A block is 34 bytes: a 2-byte scale `d` (not read here) and 32 signed `i8` weights `qs`;
+## activations are `i8`, 32 per block. std.lane has `dot4_u8i8` (unsigned first operand), so the weights are biased:
+## `w' = w + 128` is `w` with the top bit flipped (`bit_xor(splat(128))`), and `sum(w * x) = sum(w' * x) - 128 * sum(x)`.
+## The result for one block is the exact `sum(w * x)`; `xs` is `common.block_sums(x, 32)`.
+
+## The biased weights of the block at byte `at` of `w` (its `qs` start at `at + 2`).
+fn q80_biased(w bytes, at int) lane.U8x32
+    lane.U8x32.load(w, at + 2).bit_xor(lane.U8x32.splat(128))
+
+## Rows of `nb` blocks each (row stride `34 * nb`). `out[r * nb + b]` is `sum(w * x)` of block `b` of row `r`.
+pub fn q80_rows(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
+    zero := lane.I32x8.splat(0)
+    mut out := List[int]()
+    for r in 0..rows
+        for b in 0..nb
+            wb := q80_biased(w, (r * nb + b) * 34)
+            out.push(wb.dot4_u8i8(lane.I8x32.load(x, 32 * b), zero).sum() - 128 * xs[b])
+    out
+
+## Eight blocks at a time, reduced with `hsum8` (`nb` is a multiple of 8).
+pub fn q80_rows8(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
+    zero := lane.I32x8.splat(0)
+    mut out := List[int]()
+    for r in 0..rows
+        for g in 0..nb / 8
+            mut vs := List[lane.I32x8]()
+            for i in 0..8
+                b := 8 * g + i
+                vs.push(
+                    q80_biased(w, (r * nb + b) * 34).dot4_u8i8(lane.I8x32.load(x, 32 * b), zero),
+                )
+            sums := lane.hsum8(vs).to_list()
+            for i in 0..8
+                out.push(sums[i] - 128 * xs[8 * g + i])
+    out
+
+## The scalar loop that defines the result.
+pub fn q80_ref(w bytes, rows int, nb int, x bytes) List[int]
+    mut out := List[int]()
+    for r in 0..rows
+        for b in 0..nb
+            at := (r * nb + b) * 34 + 2
+            mut s := 0
+            for j in 0..32
+                s += i8_at(w, at + j) * i8_at(x, 32 * b + j)
+            out.push(s)
+    out
+
+## The `madd_u8i8` + `madd_i16` form (`vpmaddubsw`, `vpmaddwd`). NOT exact for Q8_0: the biased weight reaches 255 and a
+## pair `255 * 127 * 2 = 64770` saturates `i16` (std.lane.8), so this equals `q80_rows` only when no pair saturates.
+## Kept to show the limit; the proof kernels are the `dot4_u8i8` forms above.
+pub fn q80_rows_madd(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
+    ones := lane.I16x16.splat(1)
+    mut out := List[int]()
+    for r in 0..rows
+        for b in 0..nb
+            wb := q80_biased(w, (r * nb + b) * 34)
+            s := wb.madd_u8i8(lane.I8x32.load(x, 32 * b)).madd_i16(ones).sum()
+            out.push(s - 128 * xs[b])
+    out

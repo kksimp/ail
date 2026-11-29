@@ -1,0 +1,48 @@
+## Q8_0 proof kernels against the scalar loop (ints equal): random blocks and the extreme blocks where a `u8 * i8`
+## pair sum would saturate (std.lane.8), which the biased `dot4_u8i8` kernels must not.
+## `ail test tests/lanes/test_q80.ail`.
+use qk
+
+## `rows` rows of `nb` Q8_0 blocks whose scale bytes are 0 and whose weights are all the byte `v`.
+fn const_weights(rows int, nb int, v int) bytes
+    mut xs := List[u8]()
+    for _ in 0..rows * nb
+        xs.push_u8(0)
+        xs.push_u8(0)
+        for _ in 0..32
+            xs.push_u8(v)
+    bytes.from_list(xs)
+
+fn const_acts(n int, v int) bytes
+    bytes.from_list([v.to_u8() for _ in 0..n])
+
+fn all_equal(w bytes, x bytes, rows int, nb int)
+    xs := qk.block_sums(x, 32)
+    want := qk.q80_ref(w, rows, nb, x)
+    assert(qk.q80_rows(w, rows, nb, x, xs) == want)
+    assert(qk.q80_rows8(w, rows, nb, x, xs) == want)
+
+@test fn q80_random()
+    nb := 16
+    rows := 3
+    all_equal(qk.rand_bytes(21, rows * nb * 34), qk.rand_bytes(22, nb * 32), rows, nb)
+
+@test fn q80_extremes()
+    nb := 16
+    rows := 3
+    for wv in [0x80, 0x7f, 0xff, 0x00]
+        for xv in [0x80, 0x7f, 0xff, 0x00]
+            all_equal(const_weights(rows, nb, wv), const_acts(nb * 32, xv), rows, nb)
+
+## The madd form saturates: all weights 0x7f (biased 255) times activations 0x7f gives the wrong sum, so it is not a
+## proof kernel (qk.q80_rows_madd); on small values it agrees.
+@test fn q80_madd_limit()
+    nb := 8
+    w := const_weights(1, nb, 0x7f)
+    x := const_acts(nb * 32, 0x7f)
+    xs := qk.block_sums(x, 32)
+    assert(qk.q80_rows_madd(w, 1, nb, x, xs) != qk.q80_ref(w, 1, nb, x))
+    w2 := const_weights(1, nb, 3)
+    x2 := const_acts(nb * 32, 5)
+    xs2 := qk.block_sums(x2, 32)
+    assert(qk.q80_rows_madd(w2, 1, nb, x2, xs2) == qk.q80_ref(w2, 1, nb, x2))
