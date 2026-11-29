@@ -2197,6 +2197,9 @@ fn Lower.lower_method(
         return Val(id: self.call("rt.args", [], t), ty: t)
     if name == "select" and self.tk.on and self.is_module(recv, "task")
         return lower_chan_select(args, npos)
+    if name == "vec" and self.is_module(recv, "gpu")
+        if v := self.try_gpu_vec(args, npos, want)
+            return v
     om := os_module(recv)
     if om != ""
         return lower_os_method(om, name, npos, args)
@@ -2259,6 +2262,9 @@ fn Lower.lower_method(
             return d
     if is_bmq_name(name) and args.len() == 5
         if d := self.bmq_call(recv, name, args, npos)
+            return d
+    if is_rows_name(name)
+        if d := self.rows_call(recv, name, args, npos)
             return d
     if name == "block_u4i8" and args.len() == 6
         if d := self.bblock_call(recv, args, npos)
