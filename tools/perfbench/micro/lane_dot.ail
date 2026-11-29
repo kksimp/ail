@@ -1,0 +1,53 @@
+## `std.lane` (ADR 1332): a dot product of `u8` weights and `i8` activations in blocks of 32 through `dot4_u8i8`,
+## against `dot_u8i8` per block and against the loop written out. ns per multiply-add and GMAC/s; the three
+## sums must agree.
+fn lane_dot(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        acc = lane.U8x32.load(w, i).dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn block_dot(w bytes, x bytes, n int) int
+    mut t := 0
+    mut i := 0
+    while i < n
+        t += w[i..i + 32].dot_u8i8(x[i..i + 32])
+        i += 32
+    t
+
+fn loop_dot(w bytes, x bytes, n int) int
+    mut t := 0
+    for i in 0..n
+        t += w.u8(i) * x.i8(i)
+    t
+
+fn fill(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed
+    for _ in 0..n
+        s = (s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) & 0x7fffffffffffffff
+        xs.push_u8((s >> 24) % 256)
+    bytes.from_list(xs)
+
+fn main()
+    n := 1 << 20
+    w := fill(n, 1)
+    x := fill(n, 2)
+    want := loop_dot(w, x, n)
+    reps := 200
+    t0 := time.mono_ns()
+    mut a := 0
+    for _ in 0..reps
+        a = lane_dot(w, x, n)
+    t1 := time.mono_ns()
+    mut b := 0
+    for _ in 0..reps
+        b = block_dot(w, x, n)
+    t2 := time.mono_ns()
+    print("agree {a == want and b == want}")
+    lane_ns := (t1 - t0).to_float() / (reps * n).to_float()
+    block_ns := (t2 - t1).to_float() / (reps * n).to_float()
+    print("lane dot4: {lane_ns} ns per MAC, {1.0 / lane_ns} GMAC/s")
+    print("dot_u8i8 per block: {block_ns} ns per MAC, {1.0 / block_ns} GMAC/s")
