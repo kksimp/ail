@@ -1777,7 +1777,7 @@ fn main()
     print(out[0])                        # one token, one lane: -992
 ```
 
-**type.bytes.36** — *(experimental)* The attention of a decode step over a half-precision cache, as three methods on
+**type.bytes.38** — *(experimental)* The attention of a decode step over a half-precision cache, as three methods on
 a `List[float]`. `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)` pushes `rep * n` numbers after the elements `sc`
 has: those of query head `j` (`q[qb + j * hd..][..hd]`, `j < rep`) come before those of head `j + 1`, and number `t` of
 head `j` is `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale` (`type.bytes.22`), so the same bits
@@ -1789,18 +1789,18 @@ element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, 
 numbers each (the positions of one dimension, a transposed value cache), `i` below `m / rep`. A key, weight or value row that
 is not inside its list or bytes, `hd`, `vrow` or `rep` out of range (`rep` is 1 to 1024), a list that is not whole rows of
 `w`, or more than 2^27 numbers traps. No product is fused with a sum, so the results are the same on every target.
-*(ADR 1353)*
+*(ADR 1361)*
 
-**type.bytes.37** — *(experimental)* `x.rms_norm(w, eps)` on a `List[float]` is a new list of `x[i] * k * w[i]` (`x[i] * k`
+**type.bytes.39** — *(experimental)* `x.rms_norm(w, eps)` on a `List[float]` is a new list of `x[i] * k * w[i]` (`x[i] * k`
 rounded first), `k = 1.0 / (x.dot(x) / n + eps).sqrt()` with `n = x.len()`, the sum of squares in the order of `dot`
 (`type.coll.36`); the lists must have one length, and an empty `x` gives an empty list. `v.rope(nh, hd, cs, sn)` turns each
 of the `nh` heads of `hd` numbers (even, from 2) at the start of `v`, with `a = v[b + i]` and `c = v[b + i + hd / 2]` for `i`
 below `hd / 2`: `v[b + i] = a * cs[i] - c * sn[i]` and `v[b + i + hd / 2] = c * cs[i] + a * sn[i]`, each product rounded
 before the sum; `cs` and `sn` need `hd / 2` numbers. `g.silu_mul(u, a, b)` is a new list with, for `i` in `a..b`,
 `g[i] / (1.0 + (-g[i]).exp()) * u[i]`, the division rounded before the product (`0 <= a <= b`, both lists at least `b` long).
-Out-of-range arguments trap. *(ADR 1353)*
+Out-of-range arguments trap. *(ADR 1361)*
 
-```ail rules=type.bytes.36,type.bytes.37
+```ail rules=type.bytes.38,type.bytes.39
 fn main()
     q := [1.0, 2.0, 3.0, 4.0]
     mut kb := List[u8]()

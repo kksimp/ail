@@ -1,10 +1,10 @@
-# 1353. Decode-step kernels on the CPU: attention over a half-precision cache, `softmax_rows`, `rms_norm`, `rope`, `silu_mul`
+# 1361. Decode-step kernels on the CPU: attention over a half-precision cache, `softmax_rows`, `rms_norm`, `rope`, `silu_mul`
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-11-29
-- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority (kksimp/ail#1698, ail-llm's decode time outside the matrix products). The number is provisional until the integrator assigns it.
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority (kksimp/ail#1698, ail-llm's decode time outside the matrix products). Numbers assigned by the integrator.
 - **Topic:** 04 — Types; Language models
-- **Spec rules:** type.bytes.36, type.bytes.37 ([04-types.md](../spec/04-types.md)); provisional numbers
+- **Spec rules:** type.bytes.38, type.bytes.39 ([04-types.md](../spec/04-types.md));
 - **Relates to:** [ADR 1331](1331-f16-stores-and-map-hints.md), [ADR 1316](1316-list-dot-and-mul-add.md), [ADR 0827](0827-tensor-softmax.md)
 
 ## Context
@@ -22,14 +22,14 @@ operation that already gives the same bits on x86-64 and ARM64 (`dot`'s 16 parti
 operation per elementwise step), so the results are the same on both targets with no fused multiply-add and a fixed
 order of sums, and `scores_f16` and `mix_f16` are bit for bit the loops a caller writes with `dot_f16_le`.
 
-- **`sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)`** (type.bytes.36) pushes the scores of `rep` query heads
+- **`sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)`** (type.bytes.38) pushes the scores of `rep` query heads
   (grouped-query attention: the heads of one key head are contiguous) against `n` keys `step` bytes apart, head by head.
 - **`ys.softmax_rows(w)`** replaces each row of `w` by its softmax, the softmax of ADR 0827: the shift
   by the largest element, `exp`, the sum in element order, the division.
 - **`out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)`** adds the weighted sum of value rows for `rep` heads. The value cache
   is the transposed one ail-llm keeps (the positions of a dimension are contiguous), so each output number is one
   `dot_f16_le` of the weights and a row.
-- **`x.rms_norm(w, eps)`**, **`v.rope(nh, hd, cs, sn)`** and **`g.silu_mul(u, a, b)`** (type.bytes.37). `rms_norm` takes the
+- **`x.rms_norm(w, eps)`**, **`v.rope(nh, hd, cs, sn)`** and **`g.silu_mul(u, a, b)`** (type.bytes.39). `rms_norm` takes the
   sum of squares in `dot`'s order (a change from a left-to-right sum, because that order can be vectorised and is the
   one `dot` already fixes); a caller that must keep its old bits keeps its loop.
 - **A new kernel `rt.vec_dot16hx2`** (new files `compiler/x64/kernels_nn.ail` and `compiler/a64/kernels_nn.ail`, one
