@@ -1,0 +1,76 @@
+# ADR 1346: `rows_q4_0` and `rows_q4_k` against `block_*` plus the fold a caller writes, one token, 2048 rows of 1,536
+# columns. `./ail run tools/perfbench/micro/rows_fold_q.ail`.
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn run(kind int, name str)
+    rows := 2048
+    nb := if kind == 0 then 48 else 6
+    stride := if kind == 0 then 18 else 144
+    xk := if kind == 0 then 32 else 256
+    per := if kind == 0 then 1 else 2
+    mut wl := List[u8]()
+    body := noise(rows * nb * stride, 5)
+    for b in 0..rows * nb
+        wl.push_f16_le(0.01 + (b % 7).to_float() * 0.003)
+        wl.push_f16_le(0.02)
+        for i in 4..stride
+            wl.push(body[b * stride + i])
+    w := bytes.from_list(wl)
+    xt := noise(nb * xk, 9)
+    sx := [0.01 * (h % 5 + 1).to_float() for h in 0..nb]
+    cx := if kind == 0 then [0.5 for _h in 0..nb] else []
+    mut out := List[int]()
+    mut ys := List[float]()
+    mut best_k := 1000000000000
+    mut best_f := 1000000000000
+    mut best_r := 1000000000000
+    for _rep in 0..25
+        t0 := time.mono_ns()
+        for a in 0..rows / 128
+            if kind == 0
+                out.block_q4_0(w, xt, nb, a * 128, a * 128 + 128)
+            else
+                out.block_q4_k(w, xt, nb, a * 128, a * 128 + 128)
+        t1 := time.mono_ns()
+        ys.clear()
+        for a in 0..rows / 128
+            if kind == 0
+                out.block_q4_0(w, xt, nb, a * 128, a * 128 + 128)
+            else
+                out.block_q4_k(w, xt, nb, a * 128, a * 128 + 128)
+            mut o := 0
+            for r in a * 128..a * 128 + 128
+                mut acc := 0.0
+                for h in 0..nb
+                    d := w.f16_le((r * nb + h) * stride)
+                    if kind == 0
+                        acc += d * (sx[h] * out[o].to_float() + cx[h])
+                    else
+                        acc += sx[h]
+                            * (d * out[o].to_float() - w.f16_le((r * nb + h) * stride + 2) * out[o + 1].to_float())
+                    o += per
+                ys.push(acc)
+        t2 := time.mono_ns()
+        mut zs := List[float]()
+        for a in 0..rows / 128
+            if kind == 0
+                zs.rows_q4_0(w, xt, sx, cx, nb, a * 128, a * 128 + 128)
+            else
+                zs.rows_q4_k(w, xt, sx, cx, nb, a * 128, a * 128 + 128)
+        t3 := time.mono_ns()
+        if zs.len() != ys.len() or zs[7] != ys[7]
+            print("MISMATCH")
+        best_k = best_k.min(t1 - t0)
+        best_f = best_f.min(t2 - t1)
+        best_r = best_r.min(t3 - t2)
+    print("{name}: kernel {best_k / 1000} us, kernel + AIL fold {best_f / 1000} us, rows {best_r / 1000} us")
+
+fn main()
+    run(0, "q4_0")
+    run(2, "q4_k")
