@@ -1,6 +1,6 @@
 # The Q4_0, Q8_0 and Q4_K kernels on the GPU against the CPU (std.gpu.14, std.gpu.15, ADR 1352), model-sized: an MLP matrix
 # (8960 rows of 1536 columns) and the output head (151,936 rows), 1 and 8 tokens. Weights are uploaded once; each timing is
-# one `run_all` that waits (best of 5, us), with GMAC/s (a weight is one multiply-add per token). The sums are compared with
+# one `run_all` that waits (best of 5), with GMAC/s, for the one-row-a-lane kernel (gpu) and 1, 2, 4 and 8 rows a thread (rowsN) (a weight is one multiply-add per token). The sums are compared with
 # the CPU's `block_q*`. Prints nothing but `no metal` where there is no Metal.
 # `ail build tools/perfbench/micro/gpu_quant.ail -o gpu_quant && ./gpu_quant`.
 use std.gpu
@@ -15,7 +15,15 @@ fn fill(n int, seed int) bytes
         xs.push_u8((x >> 33) & 255)
     bytes.from_list(xs)
 
-fn bench(dev gpu.Device, p gpu.Pipeline, fmt int, name str, rows int, t int) ! gpu.GpuError
+fn time_job(dev gpu.Device, job gpu.Job) int ! gpu.GpuError
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all([job])?
+        best = best.min(time.mono_ns() - t0)
+    best
+
+fn bench(dev gpu.Device, fmt int, name str, rows int, t int) ! gpu.GpuError
     bsz := [18, 34, 144][fmt]
     cols := if fmt == 2 then 256 else 32
     nb := 1536 / cols
@@ -26,35 +34,44 @@ fn bench(dev gpu.Device, p gpu.Pipeline, fmt int, name str, rows int, t int) ! g
     wb := dev.upload(w)?
     xb := dev.upload(x)?
     n := rows * nb * tw * (if fmt == 2 then 2 else 1)
-    ob := dev.buffer(n * 4)?
-    job := if fmt == 0 then quant.q4_0_job(p, wb, xb, ob, nb, 0, rows, tw) else if fmt == 1 then quant.q8_0_job(p, wb, xb, ob, nb, 0, rows, tw) else quant.q4_k_job(p, wb, xb, ob, nb, 0, rows, tw)
-    mut gpu_best := 1000000000000
-    mut cpu_best := 1000000000000
     mut want := List[int]()
+    mut cpu_best := 1000000000000
     for _r in 0..5
         t0 := time.mono_ns()
-        dev.run_all([job])?
-        t1 := time.mono_ns()
         if fmt == 0
             want.block_q4_0(w, x, nb, 0, rows)
         elif fmt == 1
             want.block_q8_0(w, x, nb, 0, rows)
         else
             want.block_q4_k(w, x, nb, 0, rows)
-        t2 := time.mono_ns()
-        gpu_best = gpu_best.min(t1 - t0)
-        cpu_best = cpu_best.min(t2 - t1)
-    same := ob.read_sums(n) == want
+        cpu_best = cpu_best.min(time.mono_ns() - t0)
     macs := rows * k * t
-    print("{name} tokens {t}: gpu {gpu_best / 1000} us ({macs / gpu_best} GMAC/s), cpu {cpu_best / 1000} us ({macs / cpu_best} GMAC/s), sums {if same then "equal" else "DIFFER"}")
+    mut line := "{name} tokens {t}: cpu {cpu_best / 1000} us ({macs / cpu_best} GMAC/s)"
+    mut all_same := true
+    # rpt 0 is the one-thread-a-(row, block, lane) kernel; 1, 2, 4 and 8 the multi-row ones (std.gpu.17).
+    for rpt in [0, 1, 2, 4, 8]
+        ob := dev.buffer(n * 4)?
+        job := if rpt == 0
+            if fmt == 0 then quant.q4_0_job(quant.q4_0_pipeline(dev)?, wb, xb, ob, nb, 0, rows, tw) else if fmt == 1 then quant.q8_0_job(quant.q8_0_pipeline(dev)?, wb, xb, ob, nb, 0, rows, tw) else quant.q4_k_job(quant.q4_k_pipeline(dev)?, wb, xb, ob, nb, 0, rows, tw)
+        elif fmt == 0
+            quant.q4_0_rows_job(quant.q4_0_rows_pipeline(dev, rpt)?, wb, xb, ob, nb, 0, rows, tw, rpt)
+        elif fmt == 1
+            quant.q8_0_rows_job(quant.q8_0_rows_pipeline(dev, rpt)?, wb, xb, ob, nb, 0, rows, tw, rpt)
+        else
+            quant.q4_k_rows_job(quant.q4_k_rows_pipeline(dev, rpt)?, wb, xb, ob, nb, 0, rows, tw, rpt)
+        best := time_job(dev, job)?
+        if ob.read_sums(n) != want
+            all_same = false
+        label := if rpt == 0 then "gpu" else "rows{rpt}"
+        line = "{line}, {label} {macs / best} GMAC/s"
+    print("{line}, sums {if all_same then "equal" else "DIFFER"}")
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("no metal")
         return
-    ps := [quant.q4_0_pipeline(dev)?, quant.q8_0_pipeline(dev)?, quant.q4_k_pipeline(dev)?]
     names := ["q4_0", "q8_0", "q4_k"]
     for fmt in 0..3
         for t in [1, 8]
-            bench(dev, ps[fmt], fmt, "{names[fmt]} mlp 8960 rows", 8960, t)?
-            bench(dev, ps[fmt], fmt, "{names[fmt]} head 151936 rows", 151936, t)?
+            bench(dev, fmt, "{names[fmt]} mlp 8960 rows", 8960, t)?
+            bench(dev, fmt, "{names[fmt]} head 151936 rows", 151936, t)?

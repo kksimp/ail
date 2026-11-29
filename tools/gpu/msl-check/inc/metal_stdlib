@@ -10,15 +10,31 @@ typedef uint8_t uchar; typedef uint16_t ushort; typedef uint32_t uint; typedef u
 namespace metal {}
 struct uchar4 { uchar x, y, z, w; };
 struct char4 { int8_t x, y, z, w; };
+// short4 wraps at 16 bits as the GPU's does, so an overflow of a 16-bit sum shows as a wrong sum.
+struct short4 {
+    int16_t x, y, z, w;
+    short4() : x(0), y(0), z(0), w(0) {}
+    explicit short4(int v) : x((int16_t)v), y((int16_t)v), z((int16_t)v), w((int16_t)v) {}
+    explicit short4(uchar4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
+    explicit short4(char4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
+};
+inline short4 sk(int a, int b, int c, int d) { short4 r; r.x = (int16_t)a; r.y = (int16_t)b; r.z = (int16_t)c; r.w = (int16_t)d; return r; }
+inline short4 operator*(short4 a, short4 b) { return sk(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w); }
+inline short4 operator+(short4 a, short4 b) { return sk(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+inline short4 operator-(short4 a, short4 b) { return sk(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
+inline short4& operator+=(short4& a, short4 b) { a = a + b; return a; }
+inline uint min(uint a, uint b) { return a < b ? a : b; }
 struct int4 {
     int x, y, z, w;
     int4() : x(0), y(0), z(0), w(0) {}
     explicit int4(int v) : x(v), y(v), z(v), w(v) {}
     explicit int4(uchar4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
     explicit int4(char4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
+    explicit int4(short4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
 };
 inline int4 mk(int a, int b, int c, int d) { int4 r; r.x = a; r.y = b; r.z = c; r.w = d; return r; }
 inline int4 operator*(int4 a, int4 b) { return mk(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w); }
 inline int4 operator+(int4 a, int4 b) { return mk(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
 inline int4 operator-(int4 a, int4 b) { return mk(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
 template <class T, class U> inline T as_type(U v) { static_assert(sizeof(T) == sizeof(U), "size"); T t; memcpy(&t, &v, sizeof(T)); return t; }
+inline int4& operator+=(int4& a, int4 b) { a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w; return a; }

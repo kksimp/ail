@@ -25,6 +25,15 @@ The arithmetic and indexing of the kernels are checked off a Mac by `tools/gpu/m
 `quant.ail` and runs it thread by thread in C++ against the sums of `type.bytes.25` (a stand-in for the Metal vector types;
 it does not compile MSL). `tests/cases/std_gpu_quant.ail` compares the real GPU with the CPU on a Mac.
 
+Slice 2 (rule std.gpu.17), after the M2 run of slice 1 (head, one token: Q4_0 70, Q8_0 53, Q4_K 67 GMAC/s against the CPU's
+28, 37 and 24; eight tokens: Q4_K 86 against 19, but Q4_0 85 and Q8_0 60 behind the CPU's 108 and 111): `*_rows` kernels, the form
+the `block_u4i8` lane found fastest (4 rows a thread, 16-bit products, 130 against 85 GMAC/s). A thread is (group of `rpt` rows,
+block) and loops over the lanes, so the weights are loaded and unpacked once and the activations once for `rpt` rows. Q4_0
+(`(nib - 8) * x`, at most 1024) and Q4_K (`nib * x`, at most 1920) sums stay in `short` lanes (8 products a lane); Q8_0 products
+(up to 16384) are widened to `int` before adding, since two of them can reach 32768. `rpt` is a `#define` put before the source.
+`tools/perfbench/micro/gpu_quant.ail` times the one-row kernel and `rpt` 1, 2, 4 and 8 side by side; the M2 table picks the
+default for ail-llm.
+
 ## Rejected alternatives
 
 - **Add the kernels to `std/gpu/gpu.ail`:** the u4i8 lane edits that file; a new module has no merge conflicts.
@@ -33,5 +42,5 @@ it does not compile MSL). `tests/cases/std_gpu_quant.ail` compares the real GPU 
 
 ## Consequences
 
-Not done yet: speed work from the M2 numbers (SIMD-group reduction, a one-lane form), activations quantised on the device, and
+Not done yet: choosing the default `rpt` from the M2 table, a SIMD-group form, activations quantised on the device, and
 the finished float of a row (Metal has no `double`, see ADR 1349). Unmeasured until the Mac run of `gpu_quant.ail`.
