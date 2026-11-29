@@ -3589,14 +3589,26 @@ fn Parser.interpolation(mut self, parts List[Part], pos ast.Pos) ast.Expr?
                     ok = false
     if ok then ast.Expr.Interp(parts: out, pos: pos) else none
 
+## Whether `code` has a generic name followed by `[`.
+fn Parser.names_generic_index(self, code List[Token]) bool
+    for k in 1..code.len()
+        if tok_tag(code[k].tok) == "sym"
+            and tok_text(code[k].tok) == "["
+            and tok_tag(code[k - 1].tok) == "id"
+            and self.generic_names.contains(tok_text(code[k - 1].tok))
+            return true
+    false
+
 ## The expression of one interpolated part, parsed on its own; `none` if
 ## it has a mistake, which is reported.
 fn Parser.sub_expression(mut self, code List[Token]) ast.Expr?
     mut sub := new_parser(code, [])
     sub.in_interp = true
     sub.generic_names = self.generic_names
-    sub.outer = if self.in_interp then self.outer else self.tokens
-    sub.outer_at = if self.in_interp then self.outer_at else self.i
+    # Only a part that names a generic name before `[` needs the enclosing tokens; copying them for every part is slow.
+    if self.names_generic_index(code)
+        sub.outer = if self.in_interp then self.outer else self.tokens
+        sub.outer_at = if self.in_interp then self.outer_at else self.i
     sub.aliases = self.aliases
     sub.misnamed = self.misnamed
     e := sub.expression()
