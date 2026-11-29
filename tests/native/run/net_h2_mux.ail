@@ -1,0 +1,286 @@
+# std.net.31 (ADR 1338): requests to one https origin share one HTTP/2 connection. The program is the
+# HTTP/2 server (`listen_tls_alpn` with `h2`, a test CA) and runs itself as the client, with SSL_CERT_FILE
+# naming the CA. Eight tasks and two large POSTs go out together and every one gets its own body back over
+# one TCP connection (the server names the client's port in each answer); a stream that times out is
+# cancelled alone and the connection serves the next; a GOAWAY that leaves one of two streams unprocessed
+# sends that request again on a new connection. Ports and the temporary directory vary, so they are not printed.
+use std.env
+use std.fs
+use std.net
+use std.net.http2
+use std.proc
+use std.time
+
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+## The first server's handler: the path, the size of a body and the client's address.
+fn answer(r net.Request) net.Response
+    if r.path == "/slow" or r.path == "/hang"
+        time.sleep_ms(if r.path == "/hang" then 1500 else 60)
+    body := "{r.method} {r.path} {r.body.len()} from {r.peer}"
+    net.Response(status: 200, headers: {"x-h2": "yes"}, body: body)
+
+## The second, raw server: the first connection answers the first request it sees, then sends GOAWAY
+## naming that stream as the last and closes; the second connection is an ordinary server.
+struct Frames
+    conn net.Conn
+    buf bytes
+
+fn Frames.complete(self) bool
+    if self.buf.len() < 9
+        return false
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    self.buf.len() >= 9 + n
+
+## The next frame as type, flags, stream and payload; type -1 when the client is gone or quiet.
+fn Frames.next(mut self) Got
+    while not self.complete()
+        chunk := self.conn.read_bytes(65536) else err
+            return Got(ty: -1, flags: 0, sid: 0, data: b"")
+        if chunk.len() == 0
+            return Got(ty: -1, flags: 0, sid: 0, data: b"")
+        self.buf = self.buf + chunk
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    g := Got(
+        ty: self.buf[3].to_int(),
+        flags: self.buf[4].to_int(),
+        sid: self.buf.u32_be(5),
+        data: self.buf[9..9 + n],
+    )
+    self.buf = self.buf[9 + n..self.buf.len()]
+    g
+
+struct Got
+    ty int
+    flags int
+    sid int
+    data bytes
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn goaway_first(conn net.Conn)
+    conn.set_timeout(600)
+    mut f := Frames(conn: conn, buf: b"")
+    # The preface (24 bytes) first.
+    mut pre := b""
+    while pre.len() < 24
+        chunk := conn.read_bytes(24 - pre.len()) else err
+            conn.close()
+            return
+        if chunk.len() == 0
+            conn.close()
+            return
+        pre = pre + chunk
+    mut ids := List[int]()
+    mut first := 0
+    while ids.len() < 2
+        g := f.next()
+        if g.ty < 0
+            break
+        if g.ty == 4 and g.flags == 0
+            conn.write_bytes(frame(4, 0, 0, b"") + frame(4, 1, 0, b"")) else err
+                conn.close()
+                return
+        if g.ty == 1
+            ids.push(g.sid)
+            if first == 0
+                first = g.sid
+    if first == 0
+        conn.close()
+        return
+    head := http2.encode([
+        http2.Field(name: ":status", value: "200"),
+        http2.Field(name: "content-type", value: "text/plain"),
+    ])
+    mut p := List[u8]()
+    p.push_u32_be(first)
+    p.push_u32_be(0)
+    conn.write_bytes(
+        frame(1, 4, first, head) + frame(0, 1, first, b"c1") + frame(7, 0, 0, bytes.from_list(p)),
+    ) else err
+        conn.close()
+        return
+    conn.close()
+
+## Serves two connections: the raw one above, then an ordinary one.
+fn goaway_server(l net.Listener)
+    c1 := l.accept() else err
+        return
+    goaway_first(c1)
+    c2 := l.accept() else err
+        return
+    http2.serve_conn(c2, answer_c2) else err
+        return
+
+fn answer_c2(r net.Request) net.Response
+    net.Response(status: 200, headers: {}, body: "c2")
+
+## One request: the status, the body and the client's port in the answer.
+fn get_one(port str, path str, body str) str
+    r := net.request(
+        if body == "" then "GET" else "POST",
+        "https://127.0.0.1:{port}{path}",
+        opts(body),
+    ) else err
+        return "err {err.kind}"
+    "{r.status}|{r.body}|{r.headers.get("x-h2") else "-"}"
+
+fn opts(body str) net.Options
+    mut o := net.options()
+    o.body = body
+    o
+
+fn peer_of(text str) str
+    text.split(" from ")[1]
+
+## A request that times out after 200 ms while the server sleeps.
+fn hang_one(port str) str
+    mut o := net.options()
+    o.timeout_ms = 200
+    r := net.request("GET", "https://127.0.0.1:{port}/hang", o) else err
+        return "hang {err.kind}"
+    "hang {r.status}"
+
+fn client(p1 str, p2 str) ! Trapped
+    mut g := TaskGroup[str]()
+    for i in 0..8
+        g.add(spawn get_one(p1, if i % 3 == 0 then "/slow" else "/fast{i}", ""))
+    g.add(spawn get_one(p1, "/echo", "x".repeat(200000)))
+    g.add(spawn get_one(p1, "/echo2", "y".repeat(70000)))
+    rs := g.wait_all()?
+    mut peers := Map[str, int]()
+    mut i := 0
+    for r in rs
+        parts := r.split("|")
+        text := parts[1]
+        print("req {i} {parts[0]} {text.split(" from ")[0]} {parts[2]}")
+        peers[peer_of(text)] = 1
+        i += 1
+    print("connections {peers.len()}")
+    # A stream that times out is cancelled alone: the next request gets its answer.
+    h := hang_one(p1)
+    print(h)
+    print(get_one(p1, "/after", "").split(" from ")[0])
+    # GOAWAY: the first stream is answered, the other goes again on a new connection.
+    mut g2 := TaskGroup[str]()
+    g2.add(spawn get_one(p2, "/a", ""))
+    g2.add(spawn get_one(p2, "/b", ""))
+    mut c1 := 0
+    mut c2 := 0
+    for r in g2.wait_all()?
+        if r == "200|c1|-"
+            c1 += 1
+        elif r == "200|c2|-"
+            c2 += 1
+        else
+            print("goaway other {r}")
+    print("goaway c1 {c1} c2 {c2}")
+
+fn main() !
+    args := env.args()
+    if args.len() == 3 and args[0] == "client"
+        client(args[1], args[2]) else err
+            print("client failed: {err}")
+            return err
+        return
+    serve() else err
+        print("failed: {err}")
+        return err
+
+fn port_of(addr str) str
+    addr.split(":")[1]
+
+fn serve() !
+    dir := fs.make_temp_dir("ail-h2mux-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    fs.write_text("{dir}/ec.pem", ec_pem())?
+    fs.write_text("{dir}/ec.key", ec_key())?
+    l1 := net.listen_tls_alpn("127.0.0.1:0", "{dir}/ec.pem", "{dir}/ec.key", ["h2"])?
+    l2 := net.listen_tls_alpn("127.0.0.1:0", "{dir}/ec.pem", "{dir}/ec.key", ["h2"])?
+    t1 := spawn run_h2(l1)
+    t2 := spawn goaway_server(l2)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 120000
+    out := proc.run_with(env.program(), ["client", port_of(l1.addr()), port_of(l2.addr())], opts)?
+    for line in out.out.trim().split("\n")
+        print(line)
+    print("client exit {out.status}")
+    if out.status != 0
+        print("client stderr: {out.err.trim()}")
+    l1.close()
+    l2.close()
+    t1.wait()?
+    t2.wait()?
+    for f in ["ca.pem", "ec.pem", "ec.key"]
+        fs.remove("{dir}/{f}")?
+    fs.remove(dir)?
+
+fn run_h2(l net.Listener) ! Trapped
+    http2.run(l, answer)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBkzCCATmgAwIBAgIUEC8xXZV0aV5xNmeNjyuo1jlEQ1AwCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLQUlMIFRlc3QgQ0EwIBcNMjYxMTI3MDcxMjU5WhgPMjEyNjEx",
+        "MDMwNzEyNTlaMBYxFDASBgNVBAMMC0FJTCBUZXN0IENBMFkwEwYHKoZIzj0CAQYI",
+        "KoZIzj0DAQcDQgAEdNl0skkDyBKVCm8pnh9DLMDADAU+umzzKHys8nBWRCOO9iVR",
+        "cxLGUtQh59/R/SCubRqstSrRNJEebPkGsqjLQqNjMGEwHQYDVR0OBBYEFFCNBRwA",
+        "s7FV9WICae8aH6nljlTBMB8GA1UdIwQYMBaAFFCNBRwAs7FV9WICae8aH6nljlTB",
+        "MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gA",
+        "MEUCIQCGwlEd0fZVMp+1p4MFGkYcIgCpNYCz4QmVI8IYPDUG6gIgWhyxlxuLeZ78",
+        "idTGyViByLTqc1NR2OIK1ZuiK+WaZM4=",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `localhost` and 127.0.0.1 with an ECDSA P-256 key, issued by the test CA.
+fn ec_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBuzCCAWGgAwIBAgIUJMCwBl7k/XXETkWoS2SZEcKrMF8wCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLQUlMIFRlc3QgQ0EwIBcNMjYxMTI3MDcxMjU5WhgPMjEyNjEx",
+        "MDMwNzEyNTlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG",
+        "SM49AwEHA0IABAD9Qq25hOzk+f571w06OGb3OXQWyqwYnC37lD1rB/U6pidGjZ3L",
+        "3qNZYJGItcOFY3gX0pL73I8whmJT7rsR41ajgYwwgYkwGgYDVR0RBBMwEYIJbG9j",
+        "YWxob3N0hwR/AAABMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAsGA1UdDwQEAwIHgDAJ",
+        "BgNVHRMEAjAAMB0GA1UdDgQWBBS7DjTOoe2cfczmGqn+oFaVTTJ5SDAfBgNVHSME",
+        "GDAWgBRQjQUcALOxVfViAmnvGh+p5Y5UwTAKBggqhkjOPQQDAgNIADBFAiEAnocv",
+        "jlbv2JmRaCFhsXk+7RTcA0Ig+2vCWxv+kcIL+eECIGTf6ErR9utI5iYsdrYdZZiM",
+        "rjOIIgIF4qWTbeYvCkxG",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn ec_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSIOlhzTazaO6J4i/",
+        "iImaA/PkWTS6M/Su4n6wBWMhH0ahRANCAAQA/UKtuYTs5Pn+e9cNOjhm9zl0Fsqs",
+        "GJwt+5Q9awf1OqYnRo2dy96jWWCRiLXDhWN4F9KS+9yPMIZiU+67EeNW",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## The same key, SEC 1 (`EC PRIVATE KEY`).
+fn ec_key_sec1() str
+    [
+        "-----BEGIN EC PRIVATE KEY-----",
+        "MHcCAQEEIEiDpYc02s2juieIv4iJmgPz5Fk0ujP0ruJ+sAVjIR9GoAoGCCqGSM49",
+        "AwEHoUQDQgAEAP1CrbmE7OT5/nvXDTo4Zvc5dBbKrBicLfuUPWsH9TqmJ0aNncve",
+        "o1lgkYi1w4VjeBfSkvvcjzCGYlPuuxHjVg==",
+        "-----END EC PRIVATE KEY-----",
+        "",
+    ].join("\n")
