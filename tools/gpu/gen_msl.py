@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the generated tail of std/gpu/ops.ail: the MSL of tools/gpu/msl/sf64.h and ops.h as one string constant
+"""Writes the generated tail of std/gpu/decode.ail: the MSL of tools/gpu/msl/sf64.h and ops.h as one string constant
 (std.gpu.10, ADR 1351). `--check` fails when the file is out of date. Run from the repository root."""
 import sys, pathlib
 
@@ -9,13 +9,13 @@ src = (root / "tools/gpu/msl/sf64.h").read_text() + "\n" + (root / "tools/gpu/ms
 # Keep only what Metal compiles: the C++ branch of each #ifdef is dropped by the Metal preprocessor itself.
 lit = src.replace("\\", "\\\\").replace('"', '\\"').replace("{", "\\{").replace("\n", "\\n")
 tail = MARK + 'OPS_MSL := "' + lit + '"\n'
-path = root / "std/gpu/ops.ail"
+path = root / "std/gpu/decode.ail"
 cur = path.read_text()
 head = cur.split(MARK)[0]
 new = head + tail
 if "--check" in sys.argv:
     if new != cur:
-        print("std/gpu/ops.ail is out of date: run tools/gpu/gen_msl.py")
+        print("std/gpu/decode.ail is out of date: run tools/gpu/gen_msl.py")
         sys.exit(1)
 else:
     path.write_text(new)

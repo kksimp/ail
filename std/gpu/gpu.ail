@@ -200,8 +200,8 @@ fn copy_out(base int, n int) bytes
         mem.free(tmp)
     bytes.from_list(xs)
 
-## The first `n` bytes of the buffer.
-fn Buffer.take(self, n int) bytes
+## The first `n` bytes of the buffer (std.gpu.10).
+pub fn Buffer.take(self, n int) bytes
     copy_out(self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
@@ -501,7 +501,13 @@ pub fn Device.library(self, source str) Library ! GpuError
     unsafe
         err := mem.alloc(1, 0)
         opts := compile_options()
-        lib := msg3(self.dev, "newLibraryWithSource:options:error:", ns_string(source), opts, addr_int(err))
+        lib := msg3(
+            self.dev,
+            "newLibraryWithSource:options:error:",
+            ns_string(source),
+            opts,
+            addr_int(err),
+        )
         if opts != 0
             msg0(opts, "release")
         if lib == 0
@@ -525,4 +531,9 @@ pub fn Library.pipeline(self, dev Device, entry str) Pipeline ! GpuError
             return GpuError(why: "std.gpu.4: {text}")
         mem.free(err)
         msg0(self.lib, "retain")
-        Pipeline(lib: self.lib, func: func, pso: pso, width: msg0(pso, "maxTotalThreadsPerThreadgroup"))
+        Pipeline(
+            lib: self.lib,
+            func: func,
+            pso: pso,
+            width: msg0(pso, "maxTotalThreadsPerThreadgroup"),
+        )

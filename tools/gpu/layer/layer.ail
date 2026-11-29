@@ -10,9 +10,9 @@
 ##                                                    `dump DIR model` writes the two model-sized ones
 ##   ./ail run tools/gpu/layer/layer.ail bench [POS]  model-sized: ms an op and a layer on Metal, and the CPU's
 ##
-## The kernels are those compiled into `std.gpu`, `std.gpu.ops` and `std.gpu.layer`.
+## The kernels are those compiled into `std.gpu`, `std.gpu.decode` and `std.gpu.layer`.
 use std.gpu
-use std.gpu.ops
+use std.gpu.decode
 use std.gpu.layer
 
 ## The shape of a layer and of the step: `pos` positions are in the cache already.
@@ -85,7 +85,7 @@ struct Layer
 
 ## The sum of `|xi|` a group's inputs are scaled to, so that a lane sum of `block_u4i8` stays under 2^25.
 fn pack_lim(group int) int
-    gpulayer.pack_lim(group)
+    layer.pack_lim(group)
 
 ## A product's inputs as integers: the three digit planes as three tokens of `block_u4i8`, a scale a group and the
 ## sum of every group.
@@ -630,8 +630,8 @@ fn plan_file(p Plan) bytes
 ## The pipeline of a kernel by its name in tools/gpu/msl.
 fn pipeline(
     dev gpu.Device,
-    ops gpuops.Ops,
-    lk gpulayer.Kernels,
+    ops decode.Ops,
+    lk layer.Kernels,
     kernel str,
 ) gpu.Pipeline ! gpu.GpuError
     match kernel
@@ -653,7 +653,7 @@ struct Loaded
     bufs List[gpu.Buffer]
     jobs List[gpu.Job]
 
-fn load(dev gpu.Device, ops gpuops.Ops, lk gpulayer.Kernels, p Plan) Loaded ! gpu.GpuError
+fn load(dev gpu.Device, ops decode.Ops, lk layer.Kernels, p Plan) Loaded ! gpu.GpuError
     mut bufs := List[gpu.Buffer]()
     for b in p.bufs
         if b.init.len() > 0
@@ -699,8 +699,8 @@ fn check() !
     dev := gpu.open() else
         print("layer: no metal")
         return
-    ops := gpuops.open(dev)?
-    lk := gpulayer.open(dev)?
+    ops := decode.open(dev)?
+    lk := layer.open(dev)?
     mut failed := 0
     for c in small_cases()
         cs := make_case(c)
@@ -748,8 +748,8 @@ fn bench(pos int) !
     dev := gpu.open() else
         print("layer: no metal")
         return
-    ops := gpuops.open(dev)?
-    lk := gpulayer.open(dev)?
+    ops := decode.open(dev)?
+    lk := layer.open(dev)?
     for f16 in [true, false]
         c := model_cfg(f16, pos)
         cs := make_case(c)

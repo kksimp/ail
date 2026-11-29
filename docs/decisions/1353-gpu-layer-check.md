@@ -16,7 +16,7 @@ Metal run is one job at a time on one Mac, so a layout or constant mistake found
 
 ## Decision
 
-- `std.gpu.layer` (`gpulayer`) adds `pack` (std.gpu.17): the scale and sum of each group and the three signed base-256
+- `std.gpu.layer` (`layer`) adds `pack` (std.gpu.17): the scale and sum of each group and the three signed base-256
   digit planes in `block_i8` layout, written by the device from a buffer of doubles in the CPU's order of operations
   (`x.round()` is exact: truncate, compare the exact remainder with a half). It also adds `kv_append64` and `attn64`
   (std.gpu.18) for a binary64 cache, position-major as ADR 1351's half-precision one. The kernels are
@@ -24,7 +24,7 @@ Metal run is one job at a time on one Mac, so a layout or constant mistake found
 - `tools/gpu/layer/layer.ail` builds one pre-norm layer as a **plan**: a list of buffers and dispatches (kernel name,
   buffers, constants, threads, threadgroup size), 30 dispatches with no read back. It computes the same layer in AIL
   `float` and records 15 vectors (every op's output and both cache rows) as the plan's expectations. `check` runs the
-  plan on Metal with the pipelines of `std.gpu`, `std.gpu.ops` and `std.gpu.layer`; `dump` writes it to a file.
+  plan on Metal with the pipelines of `std.gpu`, `std.gpu.decode` and `std.gpu.layer`; `dump` writes it to a file.
 - `tools/gpu/layer/replay.cpp` runs a dumped plan with the same kernel sources compiled as C++, one OS thread a thread of a
   threadgroup, and compares the expectations. So the plan Metal runs (layouts, constants, thread counts, order) is
   checked in the cloud before it reaches the Mac; only Metal's own compile and execution remain for the Mac run.

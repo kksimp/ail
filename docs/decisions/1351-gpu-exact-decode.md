@@ -21,7 +21,7 @@ in the CPU's order: the row fold adds the groups in order, the 16-lane `dot` ord
 partial sum with the same halving, the softmax sum is serial. The same source compiles as C++, and
 `tools/gpu/test_msl.sh` checks the arithmetic against hardware doubles (16 million operand pairs, edge cases, every
 conversion), `exp` against AIL's (30,000 arguments) and each kernel against the CPU's expression, with no GPU. The
-generated MSL string lives in `std/gpu/ops.ail` (`tools/gpu/gen_msl.py`, `--check`). Ops are `gpu.Job`s over device
+generated MSL string lives in `std/gpu/decode.ail` (`tools/gpu/gen_msl.py`, `--check`). Ops are `gpu.Job`s over device
 buffers, chained in one `run_all`; `Job.tg` sets the threadgroup size. The fold takes the sums of any integer kernel,
 so the Q4_0, Q8_0 and Q4_K lanes need no fold of their own.
 

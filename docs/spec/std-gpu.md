@@ -154,12 +154,12 @@ fn main()
     print(mv([1.0, 2.0, 3.0, 4.0], m, [1.0, 1.0]))
 ```
 
-**std.gpu.10** — `use std.gpu.ops` *(experimental)*: the ops of a decode token with the CPU's bits. A number is 8 bytes of
+**std.gpu.10** — `use std.gpu.decode` *(experimental)*: the ops of a decode token with the CPU's bits. A number is 8 bytes of
 binary64 in a device buffer (`Buffer.write_f64(xs)`, `Buffer.read_f64(n)`, `gpu.f64_halves(x)` for a scalar constant).
 Metal has no `double`, so the kernels do each operation in software on the bit pattern (`tools/gpu/msl/sf64.h`): add,
 subtract, multiply, divide, square root, comparison, conversion from integers, halves and bfloat16, and `exp` (fdlibm's, as
 `x.exp()` computes it on every host). Each rounds to nearest even and is never fused, so a result equals the CPU's
-expression operation for operation. `gpuops.open(dev)` compiles the library once (`Device.library(source)`,
+expression operation for operation. `decode.open(dev)` compiles the library once (`Device.library(source)`,
 `Library.pipeline(dev, entry)`). An op is a `gpu.Job`; `Job.tg` is its threadgroup size (0: the widest allowed up to `n`; a
 size the pipeline does not allow is a `GpuError` that starts `std.gpu.10`). `ops.rms(x, w, y, n, eps, mode)` is
 `y[i] = x[i] * k * w[i]` with `k = 1.0 / (ss / n + eps).sqrt()` and `ss` added in order (mode 0) or as `x.dot(x)` (mode 1,
@@ -185,13 +185,13 @@ against the CPU's expression with no GPU. *(ADR 1351)*
 
 ```ail rules=std.gpu.10,std.gpu.12,std.gpu.13 norun
 use std.gpu
-use std.gpu.ops
+use std.gpu.decode
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("no metal")
         return
-    ops := gpuops.open(dev)?
+    ops := decode.open(dev)?
     x := dev.buffer(8 * 4)?
     w := dev.buffer(8 * 4)?
     y := dev.buffer(8 * 4)?
@@ -203,13 +203,13 @@ fn main() ! gpu.GpuError
 
 ```ail rules=std.gpu.11 norun
 use std.gpu
-use std.gpu.ops
+use std.gpu.decode
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("no metal")
         return
-    ops := gpuops.open(dev)?
+    ops := decode.open(dev)?
     sums := dev.buffer(4)?
     sc := dev.buffer(2)?
     bi := dev.buffer(2)?
@@ -217,15 +217,15 @@ fn main() ! gpu.GpuError
     cx := dev.buffer(8)?
     xs := dev.buffer(8)?
     out := dev.buffer(8)?
-    s := gpuops.FoldScales(soff: 0, srow: 1, sgrp: 1, boff: 0, brow: 1, bgrp: 1)
+    s := decode.FoldScales(soff: 0, srow: 1, sgrp: 1, boff: 0, brow: 1, bgrp: 1)
     dev.run_all([ops.fold(sums, sc, bi, sx, cx, xs, out, 1, 1, 1, 1, 1, 1, s, 0)])?
     print(out.read_f64(1))
 ```
 
-**std.gpu.17** — `use std.gpu.layer` *(experimental)*: `gpulayer.open(dev)` compiles the kernels a whole layer needs beside
-`std.gpu.ops`, with the same software binary64 (`std.gpu.10`). `lk.pack(x, xt, sx, xs, cols, group)` packs the `cols` doubles
+**std.gpu.17** — `use std.gpu.layer` *(experimental)*: `layer.open(dev)` compiles the kernels a whole layer needs beside
+`std.gpu.decode`, with the same software binary64 (`std.gpu.10`). `lk.pack(x, xt, sx, xs, cols, group)` packs the `cols` doubles
 of `x` for a 4-bit product on the device, `group` inputs (a multiple of 16) to a scale: for group `g`, `sx[g]` is
-`sa / gpulayer.pack_lim(group)` with `sa` the sum of the magnitudes added in order (`1.0` when it is zero), `xs[g]` the sum
+`sa / layer.pack_lim(group)` with `sa` the sum of the magnitudes added in order (`1.0` when it is zero), `xs[g]` the sum
 of the inputs added in order, and each input becomes the integer `(x * (1.0 / sx[g])).round()` (`type.num.9`), written as
 three digits `d0 + 256 * d1 + 65536 * d2`, each from -128 to 127. `xt` (`4 * cols` bytes) holds the digit planes as three
 tokens of `acts.block_i8(cols)` (`type.bytes.24`: 4 lanes, the fourth zero), a group's even inputs before its odd ones,
@@ -247,7 +247,7 @@ fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("no metal")
         return
-    lk := gpulayer.open(dev)?
+    lk := layer.open(dev)?
     x := dev.buffer(8 * 16)?
     x.write_f64([0.5 * i.to_float() - 3.0 for i in 0..16])
     xt := dev.buffer(4 * 16)?
