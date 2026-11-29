@@ -74,6 +74,54 @@ fn main() ! gpu.GpuError
     print(a.read_f32(4))
 ```
 
+**std.gpu.8** — `gpu.vec([f(..) par for r in 0..n])` is a `gpu.Vec`, a list of `float` that may stay on the GPU. Offloaded
+under `--accel` as in std.gpu.6, the dispatch joins the thread's open command buffer and returns at once with no wait,
+so a pass of many kernels commits once; elsewhere the vector holds the list, so one program runs on every host. A kernel
+call takes a vector as `v.as_list()` and binds its buffer without a copy (the dispatches run in program order); when
+that call is not offloaded the vector's numbers are read first. `v.to_list()`, `v.get(i)` and `gpu.flush()` commit and
+wait; `v.len()` does not. `v.free()` gives the device buffer back. `v.as_list()` traps on a vector that is still on the
+device and is read by a call that was not offloaded. A device failure traps at the wait with a message that starts
+`std.gpu.8`. Only `float` results; `int` and `f16` vectors and a `par for` that writes a vector are later steps.
+*(kksimp/ail#1649, ADR 1322)*
+
+```ail rules=std.gpu.8
+use std.gpu
+
+fn twice(x List[float], i int) float
+    x[i] * 2.0
+
+fn main()
+    base := [1.0, 2.0, 3.0]
+    a := gpu.vec([twice(base, i) par for i in 0..3])
+    b := gpu.vec([twice(a.as_list(), i) par for i in 0..3])
+    print(b.to_list())
+    a.free()
+    b.free()
+```
+
+**std.gpu.9** — *(experimental, provisional rule number)* `dev.upload(data bytes) Buffer ! GpuError` copies `data` once into
+device memory. `dev.u4i8_pipeline()` is the pipeline of the integer kernel of `out.block_u4i8(w, xt, rb, g, r0, r1)`
+(`type.bytes.24`), and `gpu.u4i8_job(p, w, xt, out, rb, g, r0, r1, tw)` is its dispatch for `run_all`: `w` the uploaded
+packed weights, `xt` the uploaded `acts.block_i8(2 * rb)` (`tw` lanes), `out` a buffer of `(r1 - r0) * (rb / g) * tw` 32-bit
+integers, equal element for element to the CPU's `List[int]`, read with `out.read_sums(n)`. The kernel does integer math only,
+so it needs no `--accel` to be exact, but the module is only usable where Metal is. Several jobs chain in one command buffer
+with no read back between them. *(kksimp/ail#1599, ADR 1349)*
+
+```ail rules=std.gpu.9 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    w := dev.upload(b"\x21\x43\x21\x43")?
+    x := dev.upload(b"\x01\x02\x03\x04\x01\x01\x01\x01".block_i8(8))?
+    out := dev.buffer(4)?
+    p := dev.u4i8_pipeline()?
+    dev.run_all([gpu.u4i8_job(p, w, x, out, 4, 4, 0, 1, 1)])?
+    print(out.read_sums(1))
+```
+
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
