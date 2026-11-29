@@ -1,0 +1,88 @@
+## Slices of `bytes` read in place (type.bytes.4, ADR 1358's sibling #1727): `w := d[a..b]` followed by
+## `out.block_u4i8(w, ...)` copies `d[a..b]` (`rt.bytes_slice`), where `out.block_u4i8(d[a..b], ...)` reads it in
+## place (type.bytes.24). When every use of the slice's value is one of
+##   - a `len` (becomes `end - a`), or
+##   - the list operand of a kernel that takes a `(list, from)` pair, with `from` the constant 0
+##     (the pair becomes `(d, a)`),
+## the copy is dropped. The slice's bounds were checked before the copy, and `bytes` are immutable, so what the
+## kernels read is the bytes they read after the copy. A slice with any other use (a block parameter, a copy, a
+## call that wants the value) keeps its copy.
+##
+## `AIL_OPT_OFF=sliceview` turns the pass off.
+
+## The kernels that take a `bytes` as a list and its first byte, and the positions of the lists in their operands:
+## the first byte is the next operand.
+fn view_lists(name str) List[int]
+    match name
+        "rt.bblock_u4i8" => [1]
+        "rt.bmq_run" => [2]
+        "rt.rows_q" => [2]
+        "rt.rows_u4i8" => [1, 3, 5]
+        "rt.bytes_dot" | "rt.bytes_dot4" => [0, 2]
+        _ => []
+
+pub fn slice_views(f Func) Func
+    if opt_off("sliceview") or f.name.starts_with("rt.")
+        return f
+    mut slices := Map[int, Inst]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call" and i.name == "rt.bytes_slice" and i.dst >= 0 and i.argc() == 3
+                slices[i.dst] = i
+    if slices.len() == 0
+        return f
+    defs := defs_of(f)
+    mut ok := Set[int]()
+    for v in slices.keys()
+        ok.add(v)
+    # Every use of a slice's value must be one the pass rewrites.
+    for blk in f.blocks
+        for p in blk.term.args
+            for v in p
+                ok.remove(v)
+        if blk.term.cond >= 0
+            ok.remove(blk.term.cond)
+        if blk.term.value >= 0
+            ok.remove(blk.term.value)
+        for i in blk.insts
+            keep := rewritable(f, defs, i)
+            for k in 0..i.argc()
+                v := i.arg(k)
+                if ok.contains(v) and not keep.contains(k)
+                    ok.remove(v)
+    if ok.len() == 0
+        return f
+    mut g := f
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "call" and i.name == "rt.bytes_slice" and ok.contains(i.dst)
+                continue
+            if i.op == "len" and ok.contains(i.arg(0))
+                s := slices[i.arg(0)]
+                out.push(inst(i.dst, "sub", [s.arg(2), s.arg(1)]))
+                continue
+            mut j := i
+            if i.op == "call"
+                for k in view_lists(i.name)
+                    s := slices.get(j.arg(k)) else continue
+                    if ok.contains(j.arg(k))
+                        j = j.with_arg(k, s.arg(0)).with_arg(k + 1, s.arg(1))
+            out.push(j)
+        g.blocks[b].insts = out
+    g
+
+## The operand positions of `i` that are a slice's value the pass can rewrite: a `len`'s operand, and the list operands
+## of a kernel whose first byte is the constant 0.
+fn rewritable(f Func, defs List[Def], i Inst) Set[int]
+    mut keep := Set[int]()
+    if i.op == "len"
+        keep.add(0)
+        return keep
+    if i.op != "call"
+        return keep
+    for k in view_lists(i.name)
+        if z := const_of(f, defs, i.arg(k + 1))
+            if z == 0
+                keep.add(k)
+    keep
