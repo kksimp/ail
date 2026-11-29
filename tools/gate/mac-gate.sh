@@ -69,6 +69,14 @@ if [ "${1:-}" = --failed ]; then
   [ -n "$rerun" ] || { echo "no red suites in the last run (logs in $out)"; exit 0; }
 fi
 rm -f "$out"/gate_*.log "$out"/gate_*.rc "$out"/gate_*.name "$out/times.unsorted"
+# GATE_PREBUILT_COMPILER=PATH (tools/gate/fanout.sh): the stage-1 native compiler was built once for this head and the
+# cache holds it (its build is the `selfhost1` check, recorded green in the cache manifest). Use it instead of building
+# it again: no `selfhost1` job runs here, and nativex reuses the copy.
+prebuilt=""
+if [ -n "${GATE_PREBUILT_COMPILER:-}" ]; then
+  [ -x "$GATE_PREBUILT_COMPILER" ] || { echo "RED GATE_PREBUILT_COMPILER=$GATE_PREBUILT_COMPILER isn't an executable"; exit 1; }
+  cp "$GATE_PREBUILT_COMPILER" "$out/native-compiler" && echo 0 >"$out/gate_selfhost1.rc" && prebuilt=1
+fi
 pids=""
 tag() { printf '%s' "$1" | tr '@/' '__'; } # a suite name as a file name: `cases@1/4` is `cases_1_4`
 start() { # start SUITE: in the background, under the 4800 second alarm
@@ -131,6 +139,7 @@ fi
 sel=""
 for s in $native_suites; do case "$s" in nativex*) sel=selfhost1 ;; esac; done
 case " $native_suites " in *" selfhost1 "*) sel="" ;; esac
+[ -z "$prebuilt" ] || sel=""
 # checkfuzz times 300 generated programs under one alarm: it runs alone after the pool, so the other suites' load can't
 # push it past the alarm (a red under load on 2026-11-15).
 late=""; early=""
@@ -160,8 +169,7 @@ if [ "$fullrun" = 1 ] && [ "$fails" = 0 ]; then
   logs=""
   for nf in "$out"/gate_*.name; do [ -f "$nf" ] || continue; t=${nf##*/gate_}; logs="$logs $out/gate_${t%.name}.log"; done
   # shellcheck disable=SC2086 # $logs is a list of paths without spaces ($TMPDIR has none on the gate hosts)
-  bad=$(cat $logs 2>/dev/null | grep -h '^SHARD ' | awk '{ split($3, a, "/"); k = $2; n[k] = a[2]; seen[k, a[1]]++; cnt[k]++; sum[k] += $7; tots[k] = tots[k] " " a[1] ":" $5; if ($7 == 0) zero[k] = zero[k] " " a[1]; if (!(k in tot)) tot[k] = $5; else if (tot[k] != $5) mism[k] = 1 }
-    END { for (k in n) { if (zero[k] != "") print k ": shard" zero[k] " ran 0 items"; if (cnt[k] != n[k] || sum[k] != tot[k] || mism[k]) print k ": " cnt[k] " of " n[k] " shards, ran " sum[k] " of " tot[k] " (totals, shard:total:" tots[k] ")"; for (j = 0; j < n[k]; j++) if (seen[k, j] != 1) print k ": shard " j " ran " seen[k, j] + 0 " times" } }')
+  bad=$(cat $logs 2>/dev/null | grep -h '^SHARD ' | awk -f tools/gate/shardcover.awk)
   if [ -n "$bad" ]; then fails=$((fails+1)); echo "RED shards do not cover their suite exactly once"; echo "$bad"; fi
 fi
 sort -rn "$out/times.unsorted" >"$out/times.log" 2>/dev/null; rm -f "$out/times.unsorted"

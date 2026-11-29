@@ -1118,3 +1118,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1337](1337-bulk-bytes-number-runs.md) | Bulk reads and pushes of number runs on `bytes` (`f64s_le`, `push_f64s_le` and kin) *(delegated)* | Accepted | 2026-11-28 |
 | [1338](1338-http2-multiplexing.md) | HTTP/2 multiplexing in the native `std.net` client: streams share one connection, pool borrow, dial gate *(delegated)* | Accepted | 2026-11-28 |
 | [1339](1339-tls-session-resumption.md) | TLS 1.3 session resumption in the native client: tickets cached per origin, `psk_dhe_ke`, no 0-RTT *(delegated)* | Accepted | 2026-11-28 |
+| [1340](1340-gate-fanout.md) | The gate fanned out over containers, with one build per head *(delegated)* | Accepted | 2026-11-28 |
