@@ -18,7 +18,7 @@ of them from one read of a weight.
 ## Decision
 
 - **Layout, `acts.block_i8(k)`** on `bytes` holding `t` tokens' `k` `i8` activations one after the other (`t` 1 to 16, `k` a
-  multiple of 4). The result has `tw * k` bytes, `tw` = 4 for up to 4 tokens (xmm registers, one 16-byte load a step), 8 for up to 8 and 16 for more: column group `c / 4` holds
+  multiple of 4). The result has `tw * k` bytes, `tw` = 1 for one token (the layout is the activations as they are: no copy, no padding), 4 for up to 4 tokens (xmm registers, one 16-byte load a step), 8 for up to 8 and 16 for more: column group `c / 4` holds
   `tw` lanes of 4 bytes, lane `l` the 4 columns `c..c + 3` of token `l` (0 past the last token). It is made once for a block
   and shared by every row of every matrix that takes those activations. The MLX evens-then-odds order is the caller's, as for
   `dot_u4i8`.
@@ -32,8 +32,11 @@ of them from one read of a weight.
   as one with no conversion, and the kernel stores them already widened, so the buffer is read straight from AIL. A
   receiver that changes follows the pushes of a `List[u8]` (type.bytes.17), so no new calling form (`mut` arguments to a
   built-in) is needed.
-- **Kernels** (`rt.vec_blk_u4i8_8` and `_16`, one group of one row each; the loop over rows and groups is the runtime's;
-  `bblock_body` in `rt/native/bblock.ail` is the definition). x86-64 AVX2: the 4 weight bytes of a step are broadcast to
+- **In place.** `w` written as a slice of a variable or of a field (`m.w[a..b]`) is read where it is, as `dot_i8` does
+  (slice bounds checked, type.bytes.4); the lowering (`lower_bblock.ail`) takes it before the arguments are made values.
+- **Kernels** (`rt.vec_blk_u4i8_1`, `_4`, `_8`, `_16`; one call runs every group of every row, the loops are in the
+  kernel, which reads its numbers from a block of words the runtime fills; `bblock_loops` and `bblock_body` in
+  `rt/native/bblock.ail` are the definition). Calling the kernel for each group cost about 4 of the 8 ns a group took. The one-token kernel takes groups of a multiple of 16 bytes; another `g` runs the AIL definition (exact, slower). x86-64 AVX2: the 4 weight bytes of a step are broadcast to
   every lane, split with `vpand` and `vpsrlw`, and multiplied (`vpmaddubsw`, unsigned nibble times signed byte, never
   saturating: a pair is at most 3840 in size) by the column group of the low half and of the high half; the word sums
   fold into doubleword lanes (`vpmaddwd` by ones) every 4 steps (4 steps of 7680 stay under 2^15), where lane `l` is
@@ -50,18 +53,20 @@ of them from one read of a weight.
 ## Measurements
 
 x86-64 Linux (cloud Xeon at 2.3 GHz, one core), `tools/perfbench/micro/block_u4.ail`: 512 rows of 768 bytes (1,536 columns) in groups
-of 32 bytes (an MLX group of 64), weights resident in the cache, billions of multiply-adds a second counting every lane:
+of 32 bytes (an MLX group of 64), weights resident in the cache and passed as a slice, ns a row and billions of multiply-adds
+a second counting every lane:
 
-| | lanes | GMAC/s |
-|---|---|---|
-| `block_u4i8` | 8 | 50 |
-| `block_u4i8` | 16 | 65 |
-| `dot_u4i8`, one token a call | 1 | 9.8 |
+| tokens | lanes | ns a row | GMAC/s |
+|---|---|---|---|
+| 1 | 1 | 47 | 32 |
+| 2 to 4 | 4 | 158 | 39 |
+| 5 to 8 | 8 | 190 | 65 |
+| 9 to 16 | 16 | 272 | 90 |
+| 1, `dot_u4i8` a group | | 129 | 12 |
 
-A block of 16 tokens takes 193 µs a pass against 80 µs for one token: 12 µs a token, 6.6 times faster. The one-row
-kernel is not yet register-blocked over rows (the issue measured 4 rows sharing an `xT` load); it is compute-bound here, not
-call-bound, so the gain is left for after ail-llm adopts this. ARM64 was checked for exactness under qemu only; no speed
-was measured there.
+One token takes 47 ns a row against 129 for one `dot_u4i8` a group (2.7 times): the call and slice checks of a group are gone,
+and a row's 24 group sums are made in one call. Sixteen tokens take 272 ns a row, 17 ns a token. The kernels are not
+yet register-blocked over rows. ARM64 was checked for exactness under qemu only; no speed was measured there.
 
 ## Rejected alternatives
 
