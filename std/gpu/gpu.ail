@@ -11,6 +11,9 @@
 use std.mem
 
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
+extern c "ail:rt" fn gpu_vec_sync() int
+extern c "ail:rt" fn gpu_vec_ptr(tok int) int
+extern c "ail:rt" fn gpu_vec_free(tok int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
@@ -186,16 +189,20 @@ fn Buffer.put(self, xs List[u8])
         memcpy(self.base, addr_of(tmp), xs.len())
         mem.free(tmp)
 
-## The first `n` bytes of the buffer.
-fn Buffer.take(self, n int) bytes
+## `n` bytes at the address `base`.
+fn copy_out(base int, n int) bytes
     mut xs := List[u8]()
     unsafe
         tmp := mem.alloc(n, 0.to_u8())
-        memcpy(addr_of(tmp), self.base, n)
+        memcpy(addr_of(tmp), base, n)
         for i in 0..n
             xs.push(tmp.offset(i).read())
         mem.free(tmp)
     bytes.from_list(xs)
+
+## The first `n` bytes of the buffer.
+fn Buffer.take(self, n int) bytes
+    copy_out(self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
 ## (std.gpu.3). Traps when they do not fit.
@@ -329,3 +336,67 @@ pub fn Device.run_all(self, jobs List[Job]) ! GpuError
         if not some
             return
         self.finish(cmd)?
+
+## A list of `float` that may stay on the GPU (std.gpu.8). `gpu.vec([f(..) par for i in 0..n])` offloaded under
+## `--accel` is queued with the other dispatches of the pass and returns at once; the numbers are in `dev`'s buffer
+## until `to_list`, `get` or `gpu.flush()` waits for them. Where the loop is not offloaded the vector holds the
+## list in `host`, so one program runs everywhere. A kernel call takes a vector as `v.as_list()` and binds its buffer
+## without a copy.
+pub struct Vec
+    pub dev int
+    pub n int
+    pub host List[float]
+
+## A vector of the result buffer `dev` of `n` floats (made by the compiler for `gpu.vec`).
+pub fn vec_dev(dev int, n int) Vec
+    Vec(dev: dev, n: n, host: [])
+
+## A vector held on the host (the loop ran there).
+pub fn vec_host(xs List[float]) Vec
+    Vec(dev: 0, n: xs.len(), host: xs)
+
+## Waits for every queued dispatch (std.gpu.8). Traps when the device failed to run them.
+pub fn flush()
+    unsafe
+        if gpu_vec_sync() == 0
+            assert(false, "std.gpu.8: the queued kernels did not complete")
+
+## The vector wrapping a list that is not a comprehension the compiler can offload.
+pub fn vec(xs List[float]) Vec
+    vec_host(xs)
+
+## The host list of a kernel argument, for a call of `[f(.., v.as_list(), ..) par for i in 0..n]`: the compiler
+## binds the vector's buffer and never calls this. It traps for a vector still on the device, which means the
+## comprehension was not offloaded (std.gpu.8); use `to_list()` outside a comprehension.
+pub fn Vec.as_list(self) List[float]
+    assert(
+        self.dev == 0,
+        "std.gpu.8: a device vector read in a kernel call that was not offloaded; use to_list()",
+    )
+    self.host
+
+pub fn Vec.len(self) int
+    self.n
+
+## The numbers, waiting for the device first.
+pub fn Vec.to_list(self) List[float]
+    if self.dev == 0
+        return self.host
+    unsafe
+        base := gpu_vec_ptr(self.dev)
+        assert(base != 0, "std.gpu.8: the queued kernels did not complete")
+        b := copy_out(base, self.n * 4)
+        mut out := []
+        for i in 0..self.n
+            out.push(b.f32_le(i * 4))
+        out
+
+## The `i`th number; traps outside `0..len`.
+pub fn Vec.get(self, i int) float
+    self.to_list()[i]
+
+## Gives the device buffer back. The vector is not used afterwards.
+pub fn Vec.free(self)
+    if self.dev != 0
+        unsafe
+            gpu_vec_free(self.dev)
