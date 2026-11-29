@@ -1,0 +1,255 @@
+# type.bytes.23 to type.bytes.35: every assembled block-sum kernel against its definition. The golden was written by a
+# build in which the kernels are not assembled, so each number is what the AIL bodies in compiler/rt/native give
+# (bdot_q.ail, bmq.ail, bblock.ail, rows.ail); a kernel that differs on any row count, group size, token count, slice
+# offset or extreme byte changes a line. One line a format and call shape: the count of results and their hash.
+# To rewrite the golden: build this file with `x64/gen.ail` and `a64/gen.ail` changed to skip `is_kernel` for the
+# `rt.vec_q*`, `rt.vec_mq*`, `rt.vec_blk_*`, `rt.vec_fold*` and `rt.vec_dot_*` names, never with the kernels on.
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn same(n int, v int) bytes
+    bytes.from_list([v.to_u8() for _i in 0..n])
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0
+        return noise(n, seed)
+    if mode == 1
+        return harsh(n, seed)
+    if mode == 2
+        return same(n, 0x80)
+    if mode == 3
+        return same(n, 0xff)
+    same(n, 0x7f)
+
+fn h(xs List[int]) int
+    mut a := 1469598103934665603
+    for v in xs
+        a = (a ^ v).wrapping_mul(1099511628211)
+    a
+
+## The hash of the bits of `ys`.
+fn hf(ys List[float]) int
+    mut b := List[u8]()
+    b.push_f64s_le(ys)
+    mut a := 1469598103934665603
+    for v in b
+        a = (a ^ v.to_int()).wrapping_mul(1099511628211)
+    a
+
+fn stride(kind int) int
+    [18, 34, 144, 210, 176, 110, 84][kind]
+
+fn xcols(kind int) int
+    if kind < 2
+        return 32
+    256
+
+fn sums(kind int, mut out List[int], w bytes, x bytes)
+    if kind == 0
+        out.sums_q4_0(w, x)
+    elif kind == 1
+        out.sums_q8_0(w, x)
+    elif kind == 2
+        out.sums_q4_k(w, x)
+    elif kind == 3
+        out.sums_q6_k(w, x)
+    elif kind == 4
+        out.sums_q5_k(w, x)
+    elif kind == 5
+        out.sums_q3_k(w, x)
+    else
+        out.sums_q2_k(w, x)
+
+fn block(kind int, mut out List[int], w bytes, xt bytes, nb int, r0 int, r1 int)
+    if kind == 0
+        out.block_q4_0(w, xt, nb, r0, r1)
+    elif kind == 1
+        out.block_q8_0(w, xt, nb, r0, r1)
+    elif kind == 2
+        out.block_q4_k(w, xt, nb, r0, r1)
+    elif kind == 3
+        out.block_q6_k(w, xt, nb, r0, r1)
+    elif kind == 4
+        out.block_q5_k(w, xt, nb, r0, r1)
+    elif kind == 5
+        out.block_q3_k(w, xt, nb, r0, r1)
+    else
+        out.block_q2_k(w, xt, nb, r0, r1)
+
+fn row_tests()
+    mut out := List[int]()
+    mut acc := List[int]()
+    for kind in 0..7
+        acc.clear()
+        for nb in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33]
+            for wm in 0..5
+                for xm in 0..5
+                    if wm > 1 and xm > 1 and nb > 4
+                        continue
+                    w := gen(wm, nb * stride(kind) + 3, 17 * nb + kind + wm)
+                    x := gen(xm, nb * xcols(kind) + 5, 31 * nb + kind + xm)
+                    sums(kind, mut out, w[3..], x[5..])
+                    acc.push(out.len())
+                    acc.push(h(out))
+        print("sums kind {kind} {acc.len()} {h(acc)}")
+    acc.clear()
+    # dot_ forms
+    for nb in [1, 3, 6]
+        w := noise(nb * 144, nb)
+        x := harsh(nb * 256, nb)
+        acc.push(h(w[0..18 * nb].dot_q4_0(x[0..32 * nb])))
+        acc.push(h(w[0..34 * nb].dot_q8_0(x[0..32 * nb])))
+        acc.push(h(w.dot_q4_k(x)))
+    print("dot {acc.len()} {h(acc)}")
+
+fn block_tests()
+    mut out := List[int]()
+    mut acc := List[int]()
+    for kind in 0..7
+        for nb in [1, 2, 3, 5, 8]
+            acc.clear()
+            rows := 5
+            for m in 0..3
+                wm := [0, 1, 0][m]
+                xm := [0, 1, 2][m]
+                w := gen(wm, rows * nb * stride(kind) + 1, 5 * nb + kind)
+                for t in [1, 2, 3, 4, 5, 7, 8, 9, 13, 16]
+                    if m > 0 and t != 1 and t != 4 and t != 7 and t != 16
+                        continue
+                    k := nb * xcols(kind)
+                    acts := gen(xm, t * k, 77 * t + nb + kind)
+                    xt := acts.block_i8(k)
+                    for span in [[0, 5], [1, 2], [2, 5], [0, 4], [3, 3]]
+                        block(kind, mut out, w[1..], xt, nb, span[0], span[1])
+                        acc.push(out.len())
+                        acc.push(h(out))
+            print("block kind {kind} nb {nb} {acc.len()} {h(acc)}")
+
+fn u4_tests()
+    mut out := List[int]()
+    mut acc := List[int]()
+    for g in [4, 8, 12, 16, 20, 28, 32, 36, 48, 64, 96, 100, 128, 256]
+        acc.clear()
+        for gpr in [1, 2, 3, 5]
+            rb := g * gpr
+            rows := 5
+            for m in 0..3
+                wm := [0, 1, 3][m]
+                xm := [0, 1, 2][m]
+                w := gen(wm, rows * rb + 1, g + gpr)
+                for t in [1, 2, 3, 4, 5, 8, 9, 16]
+                    acts := gen(xm, t * 2 * rb, 3 * t + g)
+                    xt := acts.block_i8(2 * rb)
+                    for span in [[0, 5], [1, 2], [2, 5], [0, 4]]
+                        out.block_u4i8(w[1..], xt, rb, g, span[0], span[1])
+                        acc.push(out.len())
+                        acc.push(h(out))
+        print("block_u4i8 g {g} {acc.len()} {h(acc)}")
+    acc.clear()
+    for n in [1, 2, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 257]
+        for m in 0..3
+            w := gen([0, 1, 3][m], n + 1, n)
+            x := gen([0, 1, 2][m], 2 * n + 3, n + 9)
+            acc.push(w[1..].dot_u4i8(x[3..]))
+    print("dot_u4i8 {acc.len()} {h(acc)}")
+
+fn halves(n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    mut out := List[u8]()
+    for i in 0..n
+        out.push_f16_le(pool[(i * 7 + seed) % pool.len()])
+    bytes.from_list(out)
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn rows_u4(mut acc List[int], k int, planes int, rows int, g int, gpr int, xm int)
+    rb := g * gpr
+    lanes := k * planes
+    w := noise(rows * rb, 7 + g)
+    sc := halves(rows * gpr, 1)
+    bi := halves(rows * gpr, 4)
+    xt := gen(xm, lanes * 2 * rb, 100 + k).block_i8(2 * rb)
+    sx := fl(gpr * k, 1)
+    xs := fl(gpr * k, 5)
+    cx := if planes == 1 then fl(gpr * k, 9) else []
+    mut ys := List[float]()
+    for span in [[0, rows], [1, rows], [1, 2], [0, rows - 1], [2, 2]]
+        ys.clear()
+        ys.rows_u4i8(w, sc, bi, xt, sx, cx, xs, rb, g, span[0], span[1])
+        acc.push(hf(ys))
+
+fn rows_q(mut acc List[int], kind int, k int, planes int, rows int, nb int, xm int)
+    st := stride(kind)
+    xk := xcols(kind)
+    mut wl := List[u8]()
+    body := noise(rows * nb * st, 3 + nb)
+    hs := halves(rows * nb * 2, 2)
+    for b in 0..rows * nb
+        for i in 0..st
+            wl.push(if i < 4 and (i < 2 or kind == 2) then hs[(b * 4 + i) % hs.len()] else body[b * st + i])
+    w := bytes.from_list(wl)
+    lanes := k * planes
+    xt := gen(xm, lanes * nb * xk, 200 + k).block_i8(nb * xk)
+    sx := fl(nb * k, 2)
+    cx := if planes == 1 and kind != 2 then fl(nb * k, 6) else []
+    mut ys := List[float]()
+    for span in [[0, rows], [1, rows], [1, 2], [0, rows - 1]]
+        ys.clear()
+        if kind == 0
+            ys.rows_q4_0(w, xt, sx, cx, nb, span[0], span[1])
+        elif kind == 1
+            ys.rows_q8_0(w, xt, sx, cx, nb, span[0], span[1])
+        else
+            ys.rows_q4_k(w, xt, sx, cx, nb, span[0], span[1])
+        acc.push(hf(ys))
+
+fn rows_tests()
+    mut acc := List[int]()
+    for xm in [0, 1, 2]
+        for g in [4, 8, 16, 32, 64]
+            acc.clear()
+            for gpr in [1, 2, 3, 4]
+                for rows in [3, 4, 6]
+                    rows_u4(mut acc, 1, 3, rows, g, gpr, xm)
+                    rows_u4(mut acc, 1, 1, rows, g, gpr, xm)
+                    rows_u4(mut acc, 5, 1, rows, g, gpr, xm)
+                    rows_u4(mut acc, 16, 1, rows, g, gpr, xm)
+                    rows_u4(mut acc, 2, 3, rows, g, gpr, xm)
+                    rows_u4(mut acc, 5, 3, rows, g, gpr, xm)
+                    rows_u4(mut acc, 4, 1, rows, g, gpr, xm)
+                    rows_u4(mut acc, 8, 1, rows, g, gpr, xm)
+                    rows_u4(mut acc, 13, 1, rows, g, gpr, xm)
+            print("rows_u4i8 x {xm} g {g} {acc.len()} {h(acc)}")
+        for kind in 0..3
+            acc.clear()
+            for nb in [1, 2, 3, 5]
+                for rows in [3, 4]
+                    for k in [1, 2, 4, 5, 7, 8, 13, 16]
+                        rows_q(mut acc, kind, k, 1, rows, nb, xm)
+                    if kind != 2
+                        rows_q(mut acc, kind, 1, 3, rows, nb, xm)
+                        rows_q(mut acc, kind, 2, 3, rows, nb, xm)
+                        rows_q(mut acc, kind, 5, 3, rows, nb, xm)
+            print("rows_q x {xm} kind {kind} {acc.len()} {h(acc)}")
+
+fn main()
+    row_tests()
+    block_tests()
+    u4_tests()
+    rows_tests()
