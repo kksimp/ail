@@ -199,7 +199,7 @@ shader compiler): `dev.u4i8_pipeline()` is the `block_u4i8` kernel of std.gpu.9 
 `dev.quant_pipeline(kind)` (`dev.vulkan()` tells the hosts apart), with the same sums as Metal and the CPU; weight
 matrices must be under 8 GiB (Q8_0, Q4_0) or 16 GiB (Q4_K). `u4i8_pipeline_1()` and `u4i8_pipeline_simd()` return the
 same pipeline there, and `gpu.u4i8_simd_job` makes the one-lane job of it. The Vulkan kernel needs `rb` and `g` to be
-multiples of 4 (`gpu.u4i8_job` traps otherwise). `Device.pipeline(msl, entry)` is a `GpuError` that starts `std.gpu.4`
+multiples of 4 (`gpu.u4i8_job` traps otherwise). The decode ops of `std.gpu.decode` (std.gpu.10 to std.gpu.13) are SPIR-V there too, with the CPU's bits: native binary64 where the device has `shaderFloat64` and `shaderInt64`, otherwise the same arithmetic in 32-bit integer math (`tools/gpu/msl/sf64.h`, much slower), which `dev.force_soft_f64()` selects on any device. `Device.pipeline(msl, entry)` is a `GpuError` that starts `std.gpu.4`
 on Vulkan. Using the module is the program's explicit choice, so `--accel`, which offloads `par` loops under ADR 1322,
 stays Metal-only and opt-in. *(ADR 1354, ADR 1349, ADR 0010)*
 

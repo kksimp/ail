@@ -53,8 +53,17 @@ Amendment 2026-11-29 (decode ops): the eight decode ops of `std.gpu.decode` (ADR
 64-bit integers (`shaderFloat64`, `shaderInt64`), with `NoContraction` on every add, subtract and multiply so no fused
 multiply-add changes a bit. `exp` is a branch-free port of the CPU's fdlibm routine, `floor`, `ceil` and `sqrt` come from GLSL.std.450,
 and half-float conversions use integer arithmetic. The 16-bit KV cache is written with atomic AND and OR on 32-bit words.
-A device without those two features gets a `GpuError` from `decode_pipeline`; a soft-f64 fallback is not done.
+A device without those two features gets the same ops in software (below).
 `tests/cases/std_gpu_ops.ail` matches the CPU bit for bit on lavapipe.
+
+Amendment 2026-11-29 (soft binary64): a device without `shaderFloat64` or `shaderInt64` (most integrated GPUs) runs the decode ops
+with binary64 done in 32-bit integer math. A value is a `uvec2`, and `add`, `mul`, `div`, `sqrt`, comparisons, `floor`, the
+integer conversions and the half and bfloat16 conversions are SPIR-V functions built once per module, a line-for-line port
+of `tools/gpu/msl/sf64.h` (round to nearest even, subnormals, infinities and NaN). The kernel generators are the same code: their
+`double` helpers pick the native or the software form, so `exp`, RMSNorm, attention and the fold are unchanged. `Device.force_soft_f64`
+selects it on any device. `tests/cases/std_gpu_ops_soft.ail` runs every op through it, and `tests/cases/std_gpu_soft.ail` compares each
+operation with the CPU's `float` on about 113,000 pairs of special and random bit patterns. Both match bit for bit on lavapipe,
+which has native doubles, so the soft path is verified without a device that lacks them. Slow by design: `div` and `sqrt` loop 63 times.
 
 Not done: the SIMD-group (subgroup) form of the kernels, the `par` offload and `gpu.Vec` on
 Vulkan, Windows (Vulkan loader `vulkan-1.dll`), and a device-local staging path for discrete GPUs (buffers are

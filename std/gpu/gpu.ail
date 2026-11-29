@@ -666,6 +666,10 @@ struct Spv
     psb_u int
     psb_i int
     u0 int
+    soft bool = false
+    funcs List[int] = []
+    lib Map[int, int] = Map[int, int]()
+    fm Map[str, int] = Map[str, int]()
 
 fn spv_new() Spv
     Spv(
@@ -693,6 +697,12 @@ fn spv_new() Spv
         psb_i: 0,
         u0: 0,
     )
+
+## A module under construction that does its binary64 in software when `soft` (no `Float64` or `Int64`).
+fn spv_new_s(soft bool) Spv
+    mut m := spv_new()
+    m.soft = soft
+    m
 
 ## A fresh result id.
 fn Spv.id(mut self) int
@@ -780,12 +790,16 @@ fn Spv.half(mut self, v int, h int) int
 ## The 64-bit types, made when first used (they need the `Float64` and `Int64` capabilities, which `spv_begin` declares for
 ## a kernel with a binary64 buffer).
 fn Spv.tyd(mut self) int
+    if self.soft
+        return self.tyv2()
     if self.td == 0
         self.td = self.id()
         self.g(SPV_OP_TYPE_FLOAT, [self.td, 64])
     self.td
 
 fn Spv.tyl(mut self) int
+    if self.soft
+        return self.tyv2()
     if self.tl == 0
         self.tl = self.id()
         self.g(SPV_OP_TYPE_INT, [self.tl, 64, 0])
@@ -811,6 +825,15 @@ fn Spv.const64(mut self, ty int, v int) int
     if self.dm.contains(key)
         return self.dm[key]
     id := self.id()
+    if self.soft
+        self.g(SPV_OP_CONSTANT_COMPOSITE, [
+            ty,
+            id,
+            self.cu(v.bit_and(4294967295)),
+            self.cu(v.shr(32).bit_and(4294967295)),
+        ])
+        self.dm[key] = id
+        return id
     self.g(SPV_OP_CONSTANT, [ty, id, v.bit_and(4294967295), v.shr(32).bit_and(4294967295)])
     self.dm[key] = id
     id
@@ -838,49 +861,107 @@ fn Spv.fop(mut self, op int, a int, b int) int
     r
 
 fn Spv.dadd(mut self, a int, b int) int
+    if self.soft
+        return self.sf2(SPV_SF_ADD, a, b)
     self.fop(SPV_OP_FADD, a, b)
 
 fn Spv.dsub(mut self, a int, b int) int
+    if self.soft
+        return self.sf2(SPV_SF_ADD, a, self.dneg(b))
     self.fop(SPV_OP_FSUB, a, b)
 
 fn Spv.dmul(mut self, a int, b int) int
+    if self.soft
+        return self.sf2(SPV_SF_MUL, a, b)
     self.fop(SPV_OP_FMUL, a, b)
 
 fn Spv.ddiv(mut self, a int, b int) int
+    if self.soft
+        return self.sf2(SPV_SF_DIV, a, b)
     self.fop(SPV_OP_FDIV, a, b)
 
 fn Spv.dneg(mut self, a int) int
+    if self.soft
+        return self.mk(self.xl(a), self.u(SPV_OP_BITWISE_XOR, self.xh(a), self.cu(2147483648)))
     self.r(SPV_OP_F_NEGATE, self.tyd(), [a])
 
 ## A GLSL.std.450 instruction on binary64 operands.
 fn Spv.dext(mut self, op int, args List[int]) int
+    if self.soft
+        x := args[0]
+        if op == 4
+            return self.mk(self.xl(x), self.u(SPV_OP_BITWISE_AND, self.xh(x), self.cu(2147483647)))
+        if op == SPV_GL_FLOOR
+            return self.sf1(SPV_SF_FLOOR, x)
+        if op == SPV_GL_CEIL
+            return self.dneg(self.sf1(SPV_SF_FLOOR, self.dneg(x)))
+        return self.sf1(SPV_SF_SQRT, x)
     mut a := [self.ext, op]
     a.extend(args)
     self.r(SPV_OP_EXT_INST, self.tyd(), a)
 
 fn Spv.dlt(mut self, a int, b int) int
+    if self.soft
+        return self.sf_lt(a, b)
     self.r(SPV_OP_FORD_LESS, self.tb, [a, b])
 
 fn Spv.dgt(mut self, a int, b int) int
+    if self.soft
+        return self.sf_lt(b, a)
     self.r(SPV_OP_FORD_GREATER, self.tb, [a, b])
 
 fn Spv.dle(mut self, a int, b int) int
+    if self.soft
+        nn := self.lnot(self.lor(self.s_isnan(a), self.s_isnan(b)))
+        return self.land(nn, self.lnot(self.sf_lt(b, a)))
     self.r(SPV_OP_FORD_LESS_EQUAL, self.tb, [a, b])
 
 fn Spv.sel(mut self, ty int, c int, a int, b int) int
+    if self.v2 != 0
+        if ty == self.v2
+            lo := self.r(SPV_OP_SELECT, self.tu, [c, self.xl(a), self.xl(b)])
+            hi := self.r(SPV_OP_SELECT, self.tu, [c, self.xh(a), self.xh(b)])
+            return self.mk(lo, hi)
     self.r(SPV_OP_SELECT, ty, [c, a, b])
 
 ## The binary64 bits of a `ulong` as a `double`, and back.
 fn Spv.l2d(mut self, x int) int
+    if self.soft
+        return x
     self.r(SPV_OP_BITCAST, self.tyd(), [x])
 
 fn Spv.d2l(mut self, x int) int
+    if self.soft
+        return x
     self.r(SPV_OP_BITCAST, self.tyl(), [x])
 
 ## The `double` with the low and high words `lo` and `hi` (`uint` ids).
 fn Spv.dbits(mut self, lo int, hi int) int
     v := self.r(SPV_OP_COMPOSITE_CONSTRUCT, self.tyv2(), [lo, hi])
+    if self.soft
+        return v
     self.r(SPV_OP_BITCAST, self.tyd(), [v])
+
+## Whether the `double` `x` is NaN; its integer part as an `int` (`|x|` below 2^31); the `double` of a `uint` and of an `int`.
+fn Spv.d_isnan(mut self, x int) int
+    if self.soft
+        return self.s_isnan(x)
+    self.r(SPV_OP_IS_NAN, self.tb, [x])
+
+fn Spv.d_to_i32(mut self, x int) int
+    if self.soft
+        return self.bi(self.xl(self.sf1(SPV_SF_TO_I64, x)))
+    self.r(SPV_OP_CONVERT_F_TO_S, self.ti, [x])
+
+fn Spv.d_from_u32(mut self, x int) int
+    if self.soft
+        return self.sf1(SPV_SF_FROM_I64, self.mk(x, self.u0))
+    self.r(SPV_OP_CONVERT_U_TO_F, self.tyd(), [x])
+
+fn Spv.d_from_i32(mut self, x int) int
+    if self.soft
+        return self.sf1(SPV_SF_FROM_I64, self.psext(x))
+    self.r(SPV_OP_CONVERT_S_TO_F, self.tyd(), [x])
 
 ## The pointer to element `idx` of the buffer variable `v` of kind `kind`.
 fn Spv.bptr(mut self, kind int, v int, idx int) int
@@ -1020,6 +1101,689 @@ struct Sk
     body int
     done int
 
+## ---- Soft binary64 (std.gpu.22): the decode ops for a device without `shaderFloat64` or `shaderInt64`, in 32-bit integer math
+## only. A binary64 value (and a 64-bit integer) is a `uvec2`, low word first; tools/gpu/msl/sf64.h is the model, step
+## for step, so the bits are the CPU's. Each operation is a SPIR-V function built once and called.
+
+SPV_OP_CONSTANT_COMPOSITE := 44
+SPV_OP_FUNCTION_PARAMETER := 55
+SPV_OP_FUNCTION_CALL := 57
+SPV_OP_U_MUL_EXTENDED := 151
+SPV_OP_SHIFT_RIGHT_ARITH := 195
+SPV_OP_BITWISE_XOR := 198
+SPV_OP_RETURN_VALUE := 254
+SPV_GL_FIND_UMSB := 75
+SPV_SF_ADD := 1
+SPV_SF_MUL := 2
+SPV_SF_DIV := 3
+SPV_SF_SQRT := 4
+SPV_SF_LT := 5
+SPV_SF_FLOOR := 6
+SPV_SF_PACK := 7
+SPV_SF_FROM_I64 := 8
+SPV_SF_TO_I64 := 9
+SPV_SF_TO_F16 := 10
+SPV_SF_FROM_F16 := 11
+SPV_SF_FROM_F32 := 12
+
+## A function under construction: its id, parameter ids and the main function's state to put back when it ends.
+struct Fs
+    fid int
+    params List[int]
+    scode List[int]
+    svars List[int]
+    sfhead List[int]
+
+## `uint` binary operation, and a `bool` one.
+fn Spv.u(mut self, op int, a int, b int) int
+    self.r(op, self.tu, [a, b])
+
+fn Spv.bb(mut self, op int, a int, b int) int
+    self.r(op, self.tb, [a, b])
+
+fn Spv.lnot(mut self, a int) int
+    self.r(SPV_OP_LOGICAL_NOT, self.tb, [a])
+
+fn Spv.land(mut self, a int, b int) int
+    self.r(SPV_OP_LOGICAL_AND, self.tb, [a, b])
+
+fn Spv.lor(mut self, a int, b int) int
+    self.r(SPV_OP_LOGICAL_OR, self.tb, [a, b])
+
+## 1 or 0 as a `uint`, from a `bool`.
+fn Spv.b2u(mut self, c int) int
+    self.sel(self.tu, c, self.cu(1), self.u0)
+
+fn Spv.xl(mut self, x int) int
+    self.r(SPV_OP_COMPOSITE_EXTRACT, self.tu, [x, 0])
+
+fn Spv.xh(mut self, x int) int
+    self.r(SPV_OP_COMPOSITE_EXTRACT, self.tu, [x, 1])
+
+fn Spv.mk(mut self, lo int, hi int) int
+    self.r(SPV_OP_COMPOSITE_CONSTRUCT, self.tyv2(), [lo, hi])
+
+## 64-bit integer operations on pairs. A shift count `n` is a `uint` below 64.
+fn Spv.padd(mut self, a int, b int) int
+    tu := self.tu
+    lo := self.add(tu, self.xl(a), self.xl(b))
+    c := self.bb(SPV_OP_ULESS_THAN, lo, self.xl(a))
+    hs := self.add(tu, self.xh(a), self.xh(b))
+    self.mk(lo, self.add(tu, hs, self.b2u(c)))
+
+fn Spv.psub(mut self, a int, b int) int
+    tu := self.tu
+    lo := self.u(SPV_OP_ISUB, self.xl(a), self.xl(b))
+    br := self.bb(SPV_OP_ULESS_THAN, self.xl(a), self.xl(b))
+    hs := self.u(SPV_OP_ISUB, self.xh(a), self.xh(b))
+    self.mk(lo, self.u(SPV_OP_ISUB, hs, self.b2u(br)))
+
+fn Spv.pand(mut self, a int, b int) int
+    self.r(SPV_OP_BITWISE_AND, self.tyv2(), [a, b])
+
+fn Spv.por(mut self, a int, b int) int
+    self.r(SPV_OP_BITWISE_OR, self.tyv2(), [a, b])
+
+fn Spv.pnot(mut self, a int) int
+    self.r(SPV_OP_NOT, self.tyv2(), [a])
+
+fn Spv.pshl(mut self, a int, n int) int
+    tu := self.tu
+    ns := self.u(SPV_OP_BITWISE_AND, n, self.cu(31))
+    big := self.bb(SPV_OP_UGREATER_EQUAL, n, self.cu(32))
+    al := self.xl(a)
+    ah := self.xh(a)
+    carry := self.u(
+        SPV_OP_SHIFT_RIGHT_LOGICAL,
+        self.u(SPV_OP_SHIFT_RIGHT_LOGICAL, al, self.cu(1)),
+        self.u(SPV_OP_ISUB, self.cu(31), ns),
+    )
+    hi_a := self.u(SPV_OP_BITWISE_OR, self.u(SPV_OP_SHIFT_LEFT_LOGICAL, ah, ns), carry)
+    sl := self.u(SPV_OP_SHIFT_LEFT_LOGICAL, al, ns)
+    self.mk(self.sel(tu, big, self.u0, sl), self.sel(tu, big, sl, hi_a))
+
+fn Spv.pshr(mut self, a int, n int) int
+    tu := self.tu
+    ns := self.u(SPV_OP_BITWISE_AND, n, self.cu(31))
+    big := self.bb(SPV_OP_UGREATER_EQUAL, n, self.cu(32))
+    al := self.xl(a)
+    ah := self.xh(a)
+    carry := self.u(
+        SPV_OP_SHIFT_LEFT_LOGICAL,
+        self.u(SPV_OP_SHIFT_LEFT_LOGICAL, ah, self.cu(1)),
+        self.u(SPV_OP_ISUB, self.cu(31), ns),
+    )
+    lo_a := self.u(SPV_OP_BITWISE_OR, self.u(SPV_OP_SHIFT_RIGHT_LOGICAL, al, ns), carry)
+    sh := self.u(SPV_OP_SHIFT_RIGHT_LOGICAL, ah, ns)
+    self.mk(self.sel(tu, big, sh, lo_a), self.sel(tu, big, self.u0, sh))
+
+## `a << k` and `a >> k` for a constant `k` below 64.
+fn Spv.pshlc(mut self, a int, k int) int
+    self.pshl(a, self.cu(k))
+
+fn Spv.pshrc(mut self, a int, k int) int
+    self.pshr(a, self.cu(k))
+
+fn Spv.pz(mut self, a int) int
+    self.bb(SPV_OP_IEQUAL, self.u(SPV_OP_BITWISE_OR, self.xl(a), self.xh(a)), self.u0)
+
+fn Spv.peq(mut self, a int, b int) int
+    self.land(
+        self.bb(SPV_OP_IEQUAL, self.xl(a), self.xl(b)),
+        self.bb(SPV_OP_IEQUAL, self.xh(a), self.xh(b)),
+    )
+
+fn Spv.pne(mut self, a int, b int) int
+    self.lnot(self.peq(a, b))
+
+fn Spv.pult(mut self, a int, b int) int
+    hl := self.bb(SPV_OP_ULESS_THAN, self.xh(a), self.xh(b))
+    he := self.bb(SPV_OP_IEQUAL, self.xh(a), self.xh(b))
+    self.lor(hl, self.land(he, self.bb(SPV_OP_ULESS_THAN, self.xl(a), self.xl(b))))
+
+## Leading zeros of a `uint` (32 for 0) and of a pair (64 for 0).
+fn Spv.clz32(mut self, x int) int
+    msb := self.r(SPV_OP_EXT_INST, self.tu, [self.ext, SPV_GL_FIND_UMSB, x])
+    self.u(SPV_OP_ISUB, self.cu(31), msb)
+
+fn Spv.pclz(mut self, a int) int
+    hz := self.bb(SPV_OP_IEQUAL, self.xh(a), self.u0)
+    lz := self.add(self.tu, self.cu(32), self.clz32(self.xl(a)))
+    self.sel(self.tu, hz, lz, self.clz32(self.xh(a)))
+
+## The 64-bit product of two `uint`s as `[low, high]`.
+fn Spv.umx(mut self, x int, y int) List[int]
+    if not self.dm.contains(-8)
+        id := self.id()
+        self.g(SPV_OP_TYPE_STRUCT, [id, self.tu, self.tu])
+        self.dm[-8] = id
+    p := self.r(SPV_OP_U_MUL_EXTENDED, self.dm[-8], [x, y])
+    [
+        self.r(SPV_OP_COMPOSITE_EXTRACT, self.tu, [p, 0]),
+        self.r(SPV_OP_COMPOSITE_EXTRACT, self.tu, [p, 1]),
+    ]
+
+## `x + y` and its carry (1 or 0).
+fn Spv.addc(mut self, x int, y int) List[int]
+    s := self.add(self.tu, x, y)
+    [s, self.b2u(self.bb(SPV_OP_ULESS_THAN, s, x))]
+
+## The 128-bit product of two pairs as `[high, low]` pairs.
+fn Spv.pmul128(mut self, a int, b int) List[int]
+    tu := self.tu
+    a0 := self.xl(a)
+    a1 := self.xh(a)
+    b0 := self.xl(b)
+    b1 := self.xh(b)
+    p00 := self.umx(a0, b0)
+    p01 := self.umx(a0, b1)
+    p10 := self.umx(a1, b0)
+    p11 := self.umx(a1, b1)
+    t1 := self.addc(p00[1], p01[0])
+    t2 := self.addc(t1[0], p10[0])
+    c := self.add(tu, t1[1], t2[1])
+    u1 := self.addc(p01[1], p10[1])
+    u2 := self.addc(u1[0], p11[0])
+    u3 := self.addc(u2[0], c)
+    r3 := self.add(tu, self.add(tu, p11[1], u1[1]), self.add(tu, u2[1], u3[1]))
+    [self.mk(u3[0], r3), self.mk(p00[0], t2[0])]
+
+## The `int` `x` sign-extended to a pair.
+fn Spv.psext(mut self, x int) int
+    hi := self.r(SPV_OP_BITCAST, self.tu, [self.r(
+        SPV_OP_SHIFT_RIGHT_ARITH,
+        self.ti,
+        [x, self.ci(31)],
+    )])
+    self.mk(self.r(SPV_OP_BITCAST, self.tu, [x]), hi)
+
+## Function building: the function's own code and variables replace the main function's until `fn_end`.
+fn Spv.fnty(mut self, ret int, ptys List[int]) int
+    mut key := "{ret}"
+    for t in ptys
+        key = "{key},{t}"
+    if self.fm.contains(key)
+        return self.fm[key]
+    id := self.id()
+    mut a := [id, ret]
+    a.extend(ptys)
+    self.g(SPV_OP_TYPE_FUNCTION, a)
+    self.fm[key] = id
+    id
+
+fn Spv.fn_begin(mut self, ret int, ptys List[int]) Fs
+    fid := self.id()
+    fty := self.fnty(ret, ptys)
+    mut params := List[int]()
+    mut head := spv_words(SPV_OP_FUNCTION, [ret, fid, 0, fty])
+    for t in ptys
+        p := self.id()
+        params.push(p)
+        head.extend(spv_words(SPV_OP_FUNCTION_PARAMETER, [t, p]))
+    head.extend(spv_words(SPV_OP_LABEL, [self.id()]))
+    fs := Fs(fid: fid, params: params, scode: self.code, svars: self.vars, sfhead: self.fhead)
+    self.fhead = head
+    self.vars = []
+    self.code = []
+    fs
+
+fn Spv.fn_end(mut self, fs Fs, rv int)
+    self.c(SPV_OP_RETURN_VALUE, [rv])
+    self.c(SPV_OP_FUNCTION_END, [])
+    self.funcs.extend(self.fhead)
+    self.funcs.extend(self.vars)
+    self.funcs.extend(self.code)
+    self.fhead = fs.sfhead
+    self.vars = fs.svars
+    self.code = fs.scode
+
+## Calls the library function `key` (built on the first call).
+fn Spv.lcall(mut self, key int, ret int, ptys List[int], args List[int]) int
+    if not self.lib.contains(key)
+        fs := self.fn_begin(ret, ptys)
+        r := sf_body(mut self, key, fs.params)
+        self.fn_end(fs, r)
+        self.lib[key] = fs.fid
+    mut a := [self.lib[key]]
+    a.extend(args)
+    self.r(SPV_OP_FUNCTION_CALL, ret, a)
+
+fn Spv.sf2(mut self, key int, a int, b int) int
+    v2 := self.tyv2()
+    self.lcall(key, v2, [v2, v2], [a, b])
+
+fn Spv.sf1(mut self, key int, a int) int
+    v2 := self.tyv2()
+    self.lcall(key, v2, [v2], [a])
+
+fn Spv.sf_pack(mut self, s int, e int, mm int) int
+    v2 := self.tyv2()
+    self.lcall(SPV_SF_PACK, v2, [self.tu, self.ti, v2], [s, e, mm])
+
+fn Spv.sf_lt(mut self, a int, b int) int
+    v2 := self.tyv2()
+    self.lcall(SPV_SF_LT, self.tb, [v2, v2], [a, b])
+
+## Classes of a binary64 pair: NaN, infinite, zero.
+fn Spv.s_isnan(mut self, a int) int
+    h := self.u(SPV_OP_BITWISE_AND, self.xh(a), self.cu(2147483647))
+    over := self.bb(SPV_OP_UGREATER, h, self.cu(2146435072))
+    eqh := self.bb(SPV_OP_IEQUAL, h, self.cu(2146435072))
+    self.lor(over, self.land(eqh, self.bb(SPV_OP_INOT_EQUAL, self.xl(a), self.u0)))
+
+fn Spv.s_isinf(mut self, a int) int
+    h := self.u(SPV_OP_BITWISE_AND, self.xh(a), self.cu(2147483647))
+    self.land(
+        self.bb(SPV_OP_IEQUAL, h, self.cu(2146435072)),
+        self.bb(SPV_OP_IEQUAL, self.xl(a), self.u0),
+    )
+
+fn Spv.s_iszero(mut self, a int) int
+    h := self.u(SPV_OP_BITWISE_AND, self.xh(a), self.cu(2147483647))
+    self.bb(SPV_OP_IEQUAL, self.u(SPV_OP_BITWISE_OR, h, self.xl(a)), self.u0)
+
+## The sign bit (0 or 1) of a binary64 pair.
+fn Spv.s_sign(mut self, a int) int
+    self.u(SPV_OP_SHIFT_RIGHT_LOGICAL, self.xh(a), self.cu(31))
+
+## `[exponent, significand]` of a finite nonzero operand, the significand with bit 52 set (`sf_unpack`).
+fn Spv.sf_unpack(mut self, a int) List[int]
+    tu := self.tu
+    ti := self.ti
+    v2 := self.tyv2()
+    ef := self.ux(self.xh(a), 20, 11)
+    f := self.mk(self.xl(a), self.ux(self.xh(a), 0, 20))
+    exz := self.bb(SPV_OP_IEQUAL, ef, self.u0)
+    z := self.u(SPV_OP_ISUB, self.pclz(f), self.cu(11))
+    sig_sub := self.pshl(f, z)
+    sig_norm := self.por(f, self.mk(self.u0, self.cu(1048576)))
+    sig := self.sel(v2, exz, sig_sub, sig_norm)
+    e_sub := self.r(SPV_OP_ISUB, ti, [self.ci(-1022), self.bi(z)])
+    e_norm := self.r(SPV_OP_ISUB, ti, [self.bi(ef), self.ci(1023)])
+    [self.sel(ti, exz, e_sub, e_norm), sig]
+
+## `(-1)^s * m * 2^(e - 62)` rounded to a binary64 (`sf_pack`).
+fn sfb_pack(mut m Spv, s int, e int, mm int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    be := m.add(ti, e, m.ci(1023))
+    low := m.bb(179, be, m.ci(0))
+    sh := m.r(SPV_OP_ISUB, ti, [m.ci(1), be])
+    big := m.bb(173, sh, m.ci(63))
+    shc := m.sel(ti, big, m.ci(63), sh)
+    shn := m.sel(ti, m.bb(173, shc, m.ci(0)), shc, m.ci(0))
+    shu := m.r(SPV_OP_BITCAST, tu, [shn])
+    lost := m.pand(mm, m.psub(m.pshl(one, shu), one))
+    sticky := m.mk(m.b2u(m.pne(lost, m.cl(0))), m.u0)
+    shifted := m.por(m.pshr(mm, shu), sticky)
+    st1 := m.mk(m.b2u(m.pne(mm, m.cl(0))), m.u0)
+    m1 := m.sel(v2, low, m.sel(v2, big, st1, shifted), mm)
+    be1 := m.sel(ti, low, m.ci(0), be)
+    rbw := m.u(SPV_OP_BITWISE_AND, m.xl(m1), m.cu(1023))
+    q := m.pshr(m1, m.cu(10))
+    gt := m.bb(SPV_OP_UGREATER, rbw, m.cu(512))
+    eq := m.bb(SPV_OP_IEQUAL, rbw, m.cu(512))
+    odd := m.bb(SPV_OP_INOT_EQUAL, m.u(SPV_OP_BITWISE_AND, m.xl(q), m.cu(1)), m.u0)
+    inc := m.lor(gt, m.land(eq, odd))
+    q2 := m.padd(q, m.mk(m.b2u(inc), m.u0))
+    pos := m.bb(173, be1, m.ci(0))
+    hi := m.u(SPV_OP_SHIFT_LEFT_LOGICAL, m.bi(m.r(SPV_OP_ISUB, ti, [be1, m.ci(1)])), m.cu(20))
+    bits := m.sel(v2, pos, m.padd(m.mk(m.u0, hi), q2), q2)
+    ge := m.bb(SPV_OP_UGREATER_EQUAL, m.xh(bits), m.cu(2146435072))
+    bits2 := m.sel(v2, ge, m.cl(SPV_C_INF), bits)
+    m.por(bits2, m.mk(m.u0, m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31))))
+
+fn sfb_add(mut m Spv, a int, b int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    nan := m.lor(m.s_isnan(a), m.s_isnan(b))
+    sa := m.s_sign(a)
+    sb := m.s_sign(b)
+    ia := m.s_isinf(a)
+    ib := m.s_isinf(b)
+    za := m.s_iszero(a)
+    zb := m.s_iszero(b)
+    ea0 := m.ux(m.xh(a), 20, 11)
+    eb0 := m.ux(m.xh(b), 20, 11)
+    fa := m.mk(m.xl(a), m.ux(m.xh(a), 0, 20))
+    fb := m.mk(m.xl(b), m.ux(m.xh(b), 0, 20))
+    implb := m.mk(m.u0, m.cu(1048576))
+    eaz := m.bb(SPV_OP_IEQUAL, ea0, m.u0)
+    ebz := m.bb(SPV_OP_IEQUAL, eb0, m.u0)
+    ea := m.sel(tu, eaz, m.cu(1), ea0)
+    eb := m.sel(tu, ebz, m.cu(1), eb0)
+    ma := m.pshlc(m.sel(v2, eaz, fa, m.por(fa, implb)), 10)
+    mb := m.pshlc(m.sel(v2, ebz, fb, m.por(fb, implb)), 10)
+    swap := m.lor(m.bb(SPV_OP_ULESS_THAN, ea, eb), m.land(
+        m.bb(SPV_OP_IEQUAL, ea, eb),
+        m.pult(ma, mb),
+    ))
+    ea2 := m.sel(tu, swap, eb, ea)
+    eb2 := m.sel(tu, swap, ea, eb)
+    ma2 := m.sel(v2, swap, mb, ma)
+    mb2 := m.sel(v2, swap, ma, mb)
+    sa2 := m.sel(tu, swap, sb, sa)
+    sb2 := m.sel(tu, swap, sa, sb)
+    d := m.u(SPV_OP_ISUB, ea2, eb2)
+    big := m.bb(SPV_OP_UGREATER, d, m.cu(63))
+    dc := m.sel(tu, big, m.cu(63), d)
+    lost := m.pand(mb2, m.psub(m.pshl(one, dc), one))
+    sh := m.por(m.pshr(mb2, dc), m.mk(m.b2u(m.pne(lost, m.cl(0))), m.u0))
+    mbs := m.sel(v2, big, m.mk(m.b2u(m.pne(mb2, m.cl(0))), m.u0), sh)
+    same := m.bb(SPV_OP_IEQUAL, sa2, sb2)
+    r := m.sel(v2, same, m.padd(ma2, mbs), m.psub(ma2, mbs))
+    rz := m.pz(r)
+    e0 := m.r(SPV_OP_ISUB, ti, [m.bi(ea2), m.ci(1023)])
+    top := m.bb(SPV_OP_UGREATER_EQUAL, m.xh(r), m.cu(2147483648))
+    rtop := m.por(m.pshrc(r, 1), m.pand(r, one))
+    z := m.u(SPV_OP_ISUB, m.pclz(r), m.cu(1))
+    zc := m.sel(tu, top, m.u0, z)
+    r2 := m.sel(v2, top, rtop, m.pshl(r, zc))
+    e2 := m.sel(ti, top, m.add(ti, e0, m.ci(1)), m.r(SPV_OP_ISUB, ti, [e0, m.bi(zc)]))
+    packed := m.sf_pack(sa2, e2, r2)
+    nanv := m.cl(SPV_C_NAN)
+    signv := m.cl(SPV_C_SIGN)
+    mut res := m.sel(v2, rz, m.cl(0), packed)
+    res = m.sel(v2, zb, a, res)
+    res = m.sel(v2, za, b, res)
+    both0 := m.sel(
+        v2,
+        m.land(m.bb(SPV_OP_IEQUAL, sa, m.cu(1)), m.bb(SPV_OP_IEQUAL, sb, m.cu(1))),
+        signv,
+        m.cl(0),
+    )
+    res = m.sel(v2, m.land(za, zb), both0, res)
+    infs := m.sel(
+        v2,
+        m.land(ia, ib),
+        m.sel(v2, m.bb(SPV_OP_IEQUAL, sa, sb), a, nanv),
+        m.sel(v2, ia, a, b),
+    )
+    res = m.sel(v2, m.lor(ia, ib), infs, res)
+    m.sel(v2, nan, nanv, res)
+
+fn sfb_mul(mut m Spv, a int, b int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    nan := m.lor(m.s_isnan(a), m.s_isnan(b))
+    s := m.u(SPV_OP_BITWISE_XOR, m.s_sign(a), m.s_sign(b))
+    ia := m.s_isinf(a)
+    ib := m.s_isinf(b)
+    zz := m.lor(m.s_iszero(a), m.s_iszero(b))
+    ua := m.sf_unpack(a)
+    ub := m.sf_unpack(b)
+    pr := m.pmul128(ua[1], ub[1])
+    hi := pr[0]
+    lo := pr[1]
+    top := m.bb(SPV_OP_INOT_EQUAL, m.u(SPV_OP_SHIFT_RIGHT_LOGICAL, m.xh(hi), m.cu(9)), m.u0)
+    mt := m.por(m.pshlc(hi, 21), m.pshrc(lo, 43))
+    stt := m.pand(lo, m.psub(m.pshlc(one, 43), one))
+    mn := m.por(m.pshlc(hi, 22), m.pshrc(lo, 42))
+    stn := m.pand(lo, m.psub(m.pshlc(one, 42), one))
+    mm0 := m.sel(v2, top, mt, mn)
+    st := m.sel(v2, top, stt, stn)
+    mm := m.por(mm0, m.mk(m.b2u(m.pne(st, m.cl(0))), m.u0))
+    e := m.add(ti, m.add(ti, ua[0], ub[0]), m.bi(m.b2u(top)))
+    packed := m.sf_pack(s, e, mm)
+    sgn0 := m.mk(m.u0, m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31)))
+    infs := m.mk(m.u0, m.u(
+        SPV_OP_BITWISE_OR,
+        m.cu(2146435072),
+        m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31)),
+    ))
+    nanv := m.cl(SPV_C_NAN)
+    mut res := m.sel(v2, zz, sgn0, packed)
+    res = m.sel(v2, m.lor(ia, ib), m.sel(v2, zz, nanv, infs), res)
+    m.sel(v2, nan, nanv, res)
+
+fn sfb_div(mut m Spv, a int, b int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    nan := m.lor(m.s_isnan(a), m.s_isnan(b))
+    s := m.u(SPV_OP_BITWISE_XOR, m.s_sign(a), m.s_sign(b))
+    ia := m.s_isinf(a)
+    ib := m.s_isinf(b)
+    za := m.s_iszero(a)
+    zb := m.s_iszero(b)
+    ua := m.sf_unpack(a)
+    ub := m.sf_unpack(b)
+    siga := ua[1]
+    sgb := ub[1]
+    lt := m.pult(siga, sgb)
+    rem0 := m.sel(v2, lt, m.pshlc(siga, 1), siga)
+    e := m.r(SPV_OP_ISUB, ti, [m.r(SPV_OP_ISUB, ti, [ua[0], ub[0]]), m.bi(m.b2u(lt))])
+    remv := m.var(v2)
+    qv := m.var(v2)
+    m.vst(remv, rem0)
+    m.vst(qv, m.cl(0))
+    lp := m.loop_start(tu, m.u0, m.cu(63))
+    rem := m.vld(v2, remv)
+    q := m.vld(v2, qv)
+    ge := m.lnot(m.pult(rem, sgb))
+    rem2 := m.sel(v2, ge, m.psub(rem, sgb), rem)
+    m.vst(qv, m.por(m.pshlc(q, 1), m.mk(m.b2u(ge), m.u0)))
+    m.vst(remv, m.pshlc(rem2, 1))
+    m.loop_end(lp, m.cu(1))
+    qf := m.vld(v2, qv)
+    rf := m.vld(v2, remv)
+    qs := m.por(qf, m.mk(m.b2u(m.pne(rf, m.cl(0))), m.u0))
+    packed := m.sf_pack(s, e, qs)
+    sgn0 := m.mk(m.u0, m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31)))
+    infs := m.mk(m.u0, m.u(
+        SPV_OP_BITWISE_OR,
+        m.cu(2146435072),
+        m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31)),
+    ))
+    nanv := m.cl(SPV_C_NAN)
+    mut res := m.sel(v2, za, sgn0, packed)
+    res = m.sel(v2, zb, m.sel(v2, za, nanv, infs), res)
+    res = m.sel(v2, ib, sgn0, res)
+    res = m.sel(v2, ia, m.sel(v2, ib, nanv, infs), res)
+    m.sel(v2, nan, nanv, res)
+
+fn sfb_sqrt(mut m Spv, a int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    nan := m.s_isnan(a)
+    ua := m.sf_unpack(a)
+    odd := m.bb(SPV_OP_INOT_EQUAL, m.u(SPV_OP_BITWISE_AND, m.bi_u(ua[0]), m.cu(1)), m.u0)
+    sig := m.sel(v2, odd, m.pshlc(ua[1], 1), ua[1])
+    e := m.sel(ti, odd, m.r(SPV_OP_ISUB, ti, [ua[0], m.ci(1)]), ua[0])
+    nh := m.pshlc(sig, 8)
+    rv := m.var(v2)
+    m.vst(rv, m.cl(0))
+    lp := m.loop_start(tu, m.u0, m.cu(63))
+    bit := m.u(SPV_OP_ISUB, m.cu(62), lp.cur)
+    r := m.vld(v2, rv)
+    c := m.por(r, m.pshl(one, bit))
+    pr := m.pmul128(c, c)
+    ok := m.lor(m.pult(pr[0], nh), m.land(m.peq(pr[0], nh), m.pz(pr[1])))
+    m.vst(rv, m.sel(v2, ok, c, r))
+    m.loop_end(lp, m.cu(1))
+    rf := m.vld(v2, rv)
+    pf := m.pmul128(rf, rf)
+    inexact := m.lor(m.pne(pf[0], nh), m.pne(pf[1], m.cl(0)))
+    rs := m.por(rf, m.mk(m.b2u(inexact), m.u0))
+    half := m.r(SPV_OP_SHIFT_RIGHT_ARITH, ti, [e, m.ci(1)])
+    packed := m.sf_pack(m.u0, half, rs)
+    nanv := m.cl(SPV_C_NAN)
+    neg := m.bb(SPV_OP_INOT_EQUAL, m.s_sign(a), m.u0)
+    mut res := m.sel(v2, m.s_isinf(a), a, packed)
+    res = m.sel(v2, neg, nanv, res)
+    res = m.sel(v2, m.s_iszero(a), a, res)
+    m.sel(v2, nan, nanv, res)
+
+## `a < b`, false with a NaN, `-0` equal to `+0`.
+fn sfb_lt(mut m Spv, a int, b int) int
+    nan := m.lor(m.s_isnan(a), m.s_isnan(b))
+    both0 := m.land(m.s_iszero(a), m.s_iszero(b))
+    na := m.bb(SPV_OP_INOT_EQUAL, m.s_sign(a), m.u0)
+    nb := m.bb(SPV_OP_INOT_EQUAL, m.s_sign(b), m.u0)
+    diff := m.lor(m.land(na, m.lnot(nb)), m.land(m.lnot(na), nb))
+    same := m.sel(m.tb, na, m.pult(b, a), m.pult(a, b))
+    r := m.sel(m.tb, diff, na, same)
+    m.land(r, m.lnot(m.lor(both0, nan)))
+
+## floor of a finite or infinite `a` (`sf_floor`).
+fn sfb_floor(mut m Spv, a int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    ef := m.ux(m.xh(a), 20, 11)
+    neg := m.bb(SPV_OP_INOT_EQUAL, m.s_sign(a), m.u0)
+    sh := m.r(SPV_OP_ISUB, ti, [m.ci(1075), m.bi(ef)])
+    shc := m.sel(ti, m.bb(173, sh, m.ci(63)), m.ci(63), sh)
+    shn := m.sel(ti, m.bb(173, shc, m.ci(0)), shc, m.ci(0))
+    mask := m.psub(m.pshl(one, m.bi_u(shn)), one)
+    frac0 := m.pz(m.pand(a, mask))
+    t := m.pand(a, m.pnot(mask))
+    tneg := m.sf2(SPV_SF_ADD, t, m.cl(-4616189618054758400))
+    mid := m.sel(v2, frac0, a, m.sel(v2, neg, tneg, t))
+    small := m.sel(v2, m.s_iszero(a), a, m.sel(v2, neg, m.cl(-4616189618054758400), m.cl(0)))
+    big := m.bb(SPV_OP_UGREATER_EQUAL, ef, m.cu(1075))
+    lt1 := m.bb(SPV_OP_ULESS_THAN, ef, m.cu(1023))
+    m.sel(v2, big, a, m.sel(v2, lt1, small, mid))
+
+## The `int` bits as a `uint` and back.
+fn Spv.bi_u(mut self, x int) int
+    self.r(SPV_OP_BITCAST, self.tu, [x])
+
+## The binary64 of the 64-bit integer `v` (`sf_from_i64`).
+fn sfb_from_i64(mut m Spv, v int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    neg := m.bb(SPV_OP_UGREATER_EQUAL, m.xh(v), m.cu(2147483648))
+    mag := m.sel(v2, neg, m.psub(m.cl(0), v), v)
+    t := m.r(SPV_OP_ISUB, ti, [m.ci(63), m.bi(m.pclz(mag))])
+    le62 := m.bb(179, t, m.ci(62))
+    amt := m.sel(ti, le62, m.r(SPV_OP_ISUB, ti, [m.ci(62), t]), m.ci(0))
+    mm := m.sel(v2, le62, m.pshl(mag, m.bi_u(amt)), m.por(m.pshrc(mag, 1), m.pand(mag, m.cl(1))))
+    packed := m.sf_pack(m.b2u(neg), t, mm)
+    m.sel(v2, m.pz(v), m.cl(0), packed)
+
+## The 64-bit integer part of `a` toward zero, for `|a| < 2^62` (else 0) (`sf_to_i64`).
+fn sfb_to_i64(mut m Spv, a int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    ef := m.ux(m.xh(a), 20, 11)
+    ok := m.land(
+        m.bb(SPV_OP_UGREATER_EQUAL, ef, m.cu(1023)),
+        m.bb(SPV_OP_ULESS_EQUAL, ef, m.cu(1084)),
+    )
+    sig := m.mk(m.xl(a), m.u(SPV_OP_BITWISE_OR, m.ux(m.xh(a), 0, 20), m.cu(1048576)))
+    sh := m.r(SPV_OP_ISUB, ti, [m.bi(ef), m.ci(1075)])
+    nonneg := m.bb(175, sh, m.ci(0))
+    la := m.sel(ti, m.bb(173, sh, m.ci(63)), m.ci(63), sh)
+    shl_n := m.sel(ti, nonneg, la, m.ci(0))
+    nsh := m.r(SPV_OP_ISUB, ti, [m.ci(0), sh])
+    ra := m.sel(ti, m.bb(173, nsh, m.ci(63)), m.ci(63), nsh)
+    shr_n := m.sel(ti, nonneg, m.ci(0), ra)
+    mag := m.sel(v2, nonneg, m.pshl(sig, m.bi_u(shl_n)), m.pshr(sig, m.bi_u(shr_n)))
+    neg := m.bb(SPV_OP_UGREATER_EQUAL, m.xh(a), m.cu(2147483648))
+    r := m.sel(v2, neg, m.psub(m.cl(0), mag), mag)
+    m.sel(v2, ok, r, m.cl(0))
+
+## The binary64 of a small float's fields: sign `s`, exponent field `ex`, fraction `fr`, with the implicit bit `implb`, the
+## all-ones exponent `exmax` and the offset `bias` (`sf_from_f16`, `sf_from_f32`).
+fn sfb_fromx(mut m Spv, s int, ex int, fr int, exmax int, implb int, bias int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    isx := m.bb(SPV_OP_IEQUAL, ex, m.cu(exmax))
+    frnz := m.bb(SPV_OP_INOT_EQUAL, fr, m.u0)
+    sbit := m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31))
+    infnan := m.sel(v2, frnz, m.cl(SPV_C_NAN), m.mk(m.u0, m.u(
+        SPV_OP_BITWISE_OR,
+        m.cu(2146435072),
+        sbit,
+    )))
+    exz := m.bb(SPV_OP_IEQUAL, ex, m.u0)
+    frz := m.bb(SPV_OP_IEQUAL, fr, m.u0)
+    f2 := m.sel(tu, exz, fr, m.u(SPV_OP_BITWISE_OR, fr, m.cu(implb)))
+    ex2 := m.sel(tu, exz, m.cu(1), ex)
+    t := m.r(SPV_OP_EXT_INST, tu, [m.ext, SPV_GL_FIND_UMSB, f2])
+    sh := m.u(SPV_OP_ISUB, m.cu(62), t)
+    mm := m.pshl(m.mk(f2, m.u0), sh)
+    e := m.add(ti, m.add(ti, m.bi(t), m.bi(ex2)), m.ci(0 - bias))
+    packed := m.sf_pack(s, e, mm)
+    zero := m.mk(m.u0, sbit)
+    res := m.sel(v2, m.land(exz, frz), zero, packed)
+    m.sel(v2, isx, infnan, res)
+
+## The half-precision bits of `a`: nearest, ties to even (`sf_to_f16`).
+fn sfb_to_f16(mut m Spv, a int) int
+    tu := m.tu
+    ti := m.ti
+    one := m.cl(1)
+    hi := m.xh(a)
+    s := m.u(SPV_OP_SHIFT_LEFT_LOGICAL, m.u(SPV_OP_SHIFT_RIGHT_LOGICAL, hi, m.cu(31)), m.cu(15))
+    nan := m.s_isnan(a)
+    abhi := m.u(SPV_OP_BITWISE_AND, hi, m.cu(2147483647))
+    ge_inf := m.bb(SPV_OP_UGREATER_EQUAL, abhi, m.cu(2146435072))
+    ua := m.sf_unpack(a)
+    he := m.add(ti, ua[0], m.ci(15))
+    extra := m.sel(ti, m.bb(179, he, m.ci(0)), m.r(SPV_OP_ISUB, ti, [m.ci(1), he]), m.ci(0))
+    shift := m.add(ti, m.ci(42), extra)
+    toobig := m.bb(173, shift, m.ci(63))
+    shu := m.bi_u(m.sel(ti, toobig, m.ci(63), shift))
+    q := m.pshr(ua[1], shu)
+    rem := m.pand(ua[1], m.psub(m.pshl(one, shu), one))
+    half := m.pshl(one, m.u(SPV_OP_ISUB, shu, m.cu(1)))
+    odd := m.bb(SPV_OP_INOT_EQUAL, m.u(SPV_OP_BITWISE_AND, m.xl(q), m.cu(1)), m.u0)
+    inc := m.lor(m.pult(half, rem), m.land(m.peq(rem, half), odd))
+    q2 := m.xl(m.padd(q, m.mk(m.b2u(inc), m.u0)))
+    normal := m.bb(173, he, m.ci(0))
+    v := m.add(
+        tu,
+        m.u(SPV_OP_SHIFT_LEFT_LOGICAL, m.bi_u(m.r(SPV_OP_ISUB, ti, [he, m.ci(1)])), m.cu(10)),
+        q2,
+    )
+    ovf := m.bb(SPV_OP_UGREATER_EQUAL, v, m.cu(31744))
+    bits := m.sel(tu, normal, m.sel(tu, ovf, m.cu(31744), v), q2)
+    mut res := m.sel(tu, toobig, s, m.u(SPV_OP_BITWISE_OR, s, bits))
+    res = m.sel(tu, m.s_iszero(a), s, res)
+    res = m.sel(tu, ge_inf, m.u(SPV_OP_BITWISE_OR, s, m.cu(31744)), res)
+    m.sel(tu, nan, m.u(SPV_OP_BITWISE_OR, s, m.cu(32256)), res)
+
+fn sf_body(mut m Spv, key int, p List[int]) int
+    if key == SPV_SF_ADD
+        return sfb_add(mut m, p[0], p[1])
+    if key == SPV_SF_MUL
+        return sfb_mul(mut m, p[0], p[1])
+    if key == SPV_SF_DIV
+        return sfb_div(mut m, p[0], p[1])
+    if key == SPV_SF_SQRT
+        return sfb_sqrt(mut m, p[0])
+    if key == SPV_SF_LT
+        return sfb_lt(mut m, p[0], p[1])
+    if key == SPV_SF_FLOOR
+        return sfb_floor(mut m, p[0])
+    if key == SPV_SF_PACK
+        return sfb_pack(mut m, p[0], p[1], p[2])
+    if key == SPV_SF_FROM_I64
+        return sfb_from_i64(mut m, p[0])
+    if key == SPV_SF_TO_I64
+        return sfb_to_i64(mut m, p[0])
+    if key == SPV_SF_TO_F16
+        return sfb_to_f16(mut m, p[0])
+    if key == SPV_SF_FROM_F16
+        h := p[0]
+        return sfb_fromx(mut m, m.ux(h, 15, 1), m.ux(h, 10, 5), m.ux(h, 0, 10), 31, 1024, 25)
+    f := m.u(SPV_OP_SHIFT_LEFT_LOGICAL, p[0], m.cu(16))
+    sfb_fromx(mut m, m.ux(f, 31, 1), m.ux(f, 23, 8), m.ux(f, 0, 23), 255, 8388608, 150)
+
 ## The start every kernel shares: capabilities (`Float64` and `Int64` when a buffer is binary64), the GLSL.std.450 import,
 ## one storage buffer a binding of the given element `kinds` (bindings 0, 1, ...), push constants of `npc` 32-bit members,
 ## the entry point of `local` threads, and the guard that skips a thread past the count, the last push constant. The
@@ -1028,7 +1792,7 @@ fn spv_begin(mut m Spv, kinds List[int], npc int, local int) Sk
     mut wide := false
     for kd in kinds
         if kd == SPV_KD
-            wide = true
+            wide = not m.soft
     m.h(SPV_OP_CAPABILITY, [1])
     if wide
         m.h(SPV_OP_CAPABILITY, [10])
@@ -1151,6 +1915,7 @@ fn spv_finish(mut m Spv, k Sk) List[int]
     out.extend(m.head)
     out.extend(m.deco)
     out.extend(m.glob)
+    out.extend(m.funcs)
     out.extend(m.fhead)
     out.extend(m.vars)
     out.extend(m.code)
@@ -1375,6 +2140,12 @@ SPV_C_NEG1E300 := -128383115725867620
 
 ## The `double` whose bits are `2^k` for an `int` `k` in the normal range: `(k + 1023) << 52`.
 fn spv_pow2(mut m Spv, k int) int
+    if m.soft
+        return m.mk(m.u0, m.u(
+            SPV_OP_SHIFT_LEFT_LOGICAL,
+            m.bi_u(m.add(m.ti, k, m.ci(1023))),
+            m.cu(20),
+        ))
     kb := m.r(SPV_OP_BITCAST, m.tu, [m.add(m.ti, k, m.ci(1023))])
     l := m.r(SPV_OP_U_CONVERT, m.tyl(), [kb])
     m.l2d(m.r(SPV_OP_SHIFT_LEFT_LOGICAL, m.tyl(), [l, m.cu(52)]))
@@ -1398,7 +2169,7 @@ fn spv_exp(mut m Spv, x int) int
     half := m.cd(SPV_C_HALF)
     zero := m.cd(0)
     ax := m.dext(4, [x])
-    isnan := m.r(SPV_OP_IS_NAN, tb, [x])
+    isnan := m.d_isnan(x)
     nbig := m.dlt(ax, m.cd(SPV_C_T700))
     big := m.r(SPV_OP_LOGICAL_NOT, tb, [nbig])
     over := m.r(SPV_OP_LOGICAL_AND, tb, [big, m.dgt(x, m.cd(SPV_C_OVER))])
@@ -1421,7 +2192,7 @@ fn spv_exp(mut m Spv, x int) int
     r2 := m.dsub(hi, lo)
     c2 := spv_exp_c(mut m, r2)
     y := m.dsub(one, m.dsub(m.dsub(lo, m.ddiv(m.dmul(r2, c2), m.dsub(two, c2))), hi))
-    kk := m.r(SPV_OP_CONVERT_F_TO_S, m.ti, [kf])
+    kk := m.d_to_i32(kf)
     small_res := m.dmul(y, spv_pow2(mut m, kk))
     # ldexp(y, k) for |x| >= 700: at most one step of 2^1000 each way.
     c1 := m.r(173, tb, [kk, m.ci(1000)])
@@ -1438,8 +2209,32 @@ fn spv_exp(mut m Spv, x int) int
     a4 := m.sel(td, over, m.cd(SPV_C_INF), a3)
     m.sel(td, isnan, x, a4)
 
+## 64-bit integer helpers of the fold kernel, native or on pairs: the `int` sign-extended, a sum, a product with `2^sh`, and the
+## `double` of a 64-bit integer.
+fn Spv.sext64(mut self, x int) int
+    if self.soft
+        return self.psext(x)
+    self.r(114, self.tyl(), [x])
+
+fn Spv.add64(mut self, a int, b int) int
+    if self.soft
+        return self.padd(a, b)
+    self.add(self.tyl(), a, b)
+
+fn Spv.mul64c(mut self, a int, sh int) int
+    if self.soft
+        return self.pshlc(a, sh)
+    self.mul(self.tyl(), self.cl(1.shl(sh)), a)
+
+fn Spv.d_from_i64(mut self, v int) int
+    if self.soft
+        return self.sf1(SPV_SF_FROM_I64, v)
+    self.r(SPV_OP_CONVERT_S_TO_F, self.tyd(), [v])
+
 ## The `double` of the half-precision bits `h` (a `uint` of at most 16 bits), exactly.
 fn spv_f16_to_d(mut m Spv, h int) int
+    if m.soft
+        return m.lcall(SPV_SF_FROM_F16, m.tyv2(), [m.tu], [h])
     td := m.tyd()
     tb := m.tb
     s := m.ux(h, 15, 1)
@@ -1464,6 +2259,8 @@ fn spv_f16_to_d(mut m Spv, h int) int
 ## The half-precision bits (a `uint`) of the `double` `d`: nearest, ties to even, once from the double, overflow to
 ## infinity (`sf_to_f16`).
 fn spv_d_to_f16(mut m Spv, d int) int
+    if m.soft
+        return m.lcall(SPV_SF_TO_F16, m.tu, [m.tyv2()], [d])
     tu := m.tu
     tl := m.tyl()
     tb := m.tb
@@ -1514,6 +2311,8 @@ fn spv_d_to_f16(mut m Spv, d int) int
 
 ## The `double` of the bfloat16 bits `h`: the number whose single-precision bits are `h << 16`.
 fn spv_bf16_to_d(mut m Spv, h int) int
+    if m.soft
+        return m.lcall(SPV_SF_FROM_F32, m.tyv2(), [m.tu], [h])
     tf := m.tyf()
     f := m.r(SPV_OP_BITCAST, tf, [m.r(SPV_OP_SHIFT_LEFT_LOGICAL, m.tu, [h, m.cu(16)])])
     m.r(SPV_OP_F_CONVERT, m.tyd(), [f])
@@ -1529,8 +2328,8 @@ fn spv_halve16(mut m Spv, p List[int]) int
     m.dadd(m.dadd(s[0], s[2]), m.dadd(s[1], s[3]))
 
 ## `y[i] = a[i] + b[i]`.
-fn spv_add_f64() List[int]
-    mut m := spv_new()
+fn spv_add_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
     k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 1, 64)
     x := m.bld(SPV_KD, k.vars[0], k.i)
     y := m.bld(SPV_KD, k.vars[1], k.i)
@@ -1538,8 +2337,8 @@ fn spv_add_f64() List[int]
     spv_finish(mut m, k)
 
 ## `out[i] = g[i] / (1.0 + exp(-g[i])) * u[i]`.
-fn spv_swiglu_f64() List[int]
-    mut m := spv_new()
+fn spv_swiglu_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
     k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 1, 64)
     g := m.bld(SPV_KD, k.vars[0], k.i)
     u := m.bld(SPV_KD, k.vars[1], k.i)
@@ -1548,8 +2347,8 @@ fn spv_swiglu_f64() List[int]
     spv_finish(mut m, k)
 
 ## RoPE in place: `v[b+i] = a*cs[i] - c*sn[i]`, `v[b+i+half] = c*cs[i] + a*sn[i]`; one thread for each (head, i < hd / 2).
-fn spv_rope_f64() List[int]
-    mut m := spv_new()
+fn spv_rope_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
     k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 2, 64)
     tu := m.tu
     hd := k.pcs[0]
@@ -1579,8 +2378,8 @@ fn spv_store_half(mut m Spv, v int, idx int, h int)
     m.r(SPV_OP_ATOMIC_OR, tu, [p, m.cu(1), m.u0, m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [h, sh])])
 
 ## Appends a position to the half caches: `kc[pos * w + i]` and `vc[pos * w + i]` are the halves of `k[i]` and `v[i]`.
-fn spv_kv_append_f16() List[int]
-    mut m := spv_new()
+fn spv_kv_append_f16(soft bool) List[int]
+    mut m := spv_new_s(soft)
     k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KU, SPV_KU], 3, 64)
     pos := k.pcs[0]
     w := k.pcs[1]
@@ -1591,8 +2390,8 @@ fn spv_kv_append_f16() List[int]
 
 ## RMSNorm: `y[i] = x[i] * k * w[i]`, `k = 1 / sqrt(ss / n + eps)`; one workgroup of 64. Mode 0 sums `ss` in order; mode 1 is
 ## `x.dot(x)` (16 partial sums by 16 threads, halved, then the tail), as the CPU's.
-fn spv_rms_f64() List[int]
-    mut m := spv_new()
+fn spv_rms_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
     k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 5, 64)
     tu := m.tu
     td := m.tyd()
@@ -1636,7 +2435,7 @@ fn spv_rms_f64() List[int]
     m.vst(ss, m.dadd(m.vld(td, ss), m.dmul(xv3, xv3)))
     m.loop_end(lp3, m.cu(1))
     m.if_end(ids[1])
-    nf := m.r(SPV_OP_CONVERT_U_TO_F, td, [n])
+    nf := m.d_from_u32(n)
     eps := m.dbits(k.pcs[1], k.pcs[2])
     mm := m.dadd(m.ddiv(m.vld(td, ss), nf), eps)
     m.sst(kk, m.u0, m.ddiv(m.cd(SPV_C_ONE), m.dext(SPV_GL_SQRT, [mm])))
@@ -1651,8 +2450,8 @@ fn spv_rms_f64() List[int]
 
 ## The index of the first largest of `x[0..n)` to `out[0]`: one workgroup of 256, each thread the best of its strided
 ## elements, thread 0 the best of those (the lowest index on a tie).
-fn spv_argmax_f64() List[int]
-    mut m := spv_new()
+fn spv_argmax_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
     k := spv_begin(mut m, [SPV_KD, SPV_KI], 2, 256)
     tu := m.tu
     ti := m.ti
@@ -1702,8 +2501,8 @@ fn spv_argmax_f64() List[int]
 ## Attention of the query head of the workgroup (64 threads) over positions `0..n-1` of the half caches: scores with the
 ## std.tensor.5 dot order, `exp(score - max) / sum` with the sum in order, the output summed over blocks of 16 positions
 ## (`attn_f16` of tools/gpu/msl/ops.h). `sc` is `maxn` doubles of scratch a head.
-fn spv_attn_f16() List[int]
-    mut m := spv_new()
+fn spv_attn_f16(soft bool) List[int]
+    mut m := spv_new_s(soft)
     k := spv_begin(mut m, [SPV_KD, SPV_KU, SPV_KU, SPV_KD, SPV_KD], 8, 64)
     tu := m.tu
     td := m.tyd()
@@ -1804,8 +2603,8 @@ fn spv_attn_f16() List[int]
 
 ## The finished double of each (row, lane) from the integer sums of a kernel, the groups added in order with the CPU's
 ## expression for the `mode` (`fold_f64` of tools/gpu/msl/ops.h).
-fn spv_fold_f64() List[int]
-    mut m := spv_new()
+fn spv_fold_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
     k := spv_begin(mut m, [SPV_KI, SPV_KU, SPV_KU, SPV_KD, SPV_KD, SPV_KD, SPV_KD], 13, 64)
     tu := m.tu
     td := m.tyd()
@@ -1848,25 +2647,25 @@ fn spv_fold_f64() List[int]
     mg4 := m.if_start(m.r(SPV_OP_IEQUAL, tb, [mode, m.cu(4)]))
     bh := m.half(bi, bidx)
     dmin := m.sel(td, isbf, spv_bf16_to_d(mut m, bh), spv_f16_to_d(mut m, bh))
-    fa := m.r(SPV_OP_CONVERT_S_TO_F, td, [m.bld(SPV_KI, sums, at)])
-    fb := m.r(SPV_OP_CONVERT_S_TO_F, td, [m.bld(SPV_KI, sums, m.add(tu, pstride, at))])
+    fa := m.d_from_i32(m.bld(SPV_KI, sums, at))
+    fb := m.d_from_i32(m.bld(SPV_KI, sums, m.add(tu, pstride, at)))
     m.vst(term, m.dmul(sxg, m.dsub(m.dmul(s, fa), m.dmul(dmin, fb))))
     m.if_end(mg4)
     mlt := m.r(SPV_OP_ULESS_THAN, tb, [mode, m.cu(4)])
     mg5 := m.if_start(mlt)
     vv := m.var(tl)
-    m.vst(vv, m.r(114, tl, [m.bld(SPV_KI, sums, at)]))
+    m.vst(vv, m.sext64(m.bld(SPV_KI, sums, at)))
     is02 := m.r(SPV_OP_LOGICAL_OR, tb, [
         m.r(SPV_OP_IEQUAL, tb, [mode, m.u0]),
         m.r(SPV_OP_IEQUAL, tb, [mode, m.cu(2)]),
     ])
     mg6 := m.if_start(is02)
-    s1 := m.r(114, tl, [m.bld(SPV_KI, sums, m.add(tu, pstride, at))])
-    s2 := m.r(114, tl, [m.bld(SPV_KI, sums, m.add(tu, m.mul(tu, m.cu(2), pstride), at))])
-    v1 := m.add(tl, m.vld(tl, vv), m.mul(tl, m.cl(256), s1))
-    m.vst(vv, m.add(tl, v1, m.mul(tl, m.cl(65536), s2)))
+    s1 := m.sext64(m.bld(SPV_KI, sums, m.add(tu, pstride, at)))
+    s2 := m.sext64(m.bld(SPV_KI, sums, m.add(tu, m.mul(tu, m.cu(2), pstride), at)))
+    v1 := m.add64(m.vld(tl, vv), m.mul64c(s1, 8))
+    m.vst(vv, m.add64(v1, m.mul64c(s2, 16)))
     m.if_end(mg6)
-    fv := m.r(SPV_OP_CONVERT_S_TO_F, td, [m.vld(tl, vv)])
+    fv := m.d_from_i64(m.vld(tl, vv))
     mgA := m.if_start(m.r(SPV_OP_IEQUAL, tb, [mode, m.u0]))
     bh0 := m.half(bi, bidx)
     b0 := m.sel(td, isbf, spv_bf16_to_d(mut m, bh0), spv_f16_to_d(mut m, bh0))
@@ -1909,33 +2708,82 @@ pub fn Device.quant_pipeline(self, kind str) Pipeline ! GpuError
 pub fn Device.vulkan(self) bool
     self.vk != 0
 
+## A test kernel of the arithmetic (std.gpu.22): `out[i] = op(a[i], b[i])` for the operation number in the first constant (0 add,
+## 1 sub, 2 mul, 3 div, 4 sqrt, 5 less-than as 1.0 or 0.0, 6 floor, 7 ceil, 8 exp, 9 a rounded to half precision and back, 10
+## the integer part as a `double`), the count the second; the soft and the native `double` give the same bits for each.
+fn spv_sftest(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 2, 64)
+    td := m.tyd()
+    tb := m.tb
+    a := m.bld(SPV_KD, k.vars[0], k.i)
+    b := m.bld(SPV_KD, k.vars[1], k.i)
+    res := m.var(td)
+    m.vst(res, m.cd(0))
+    for c in 0..11
+        mg := m.if_start(m.r(SPV_OP_IEQUAL, tb, [k.pcs[0], m.cu(c)]))
+        mut v := a
+        if c == 0
+            v = m.dadd(a, b)
+        if c == 1
+            v = m.dsub(a, b)
+        if c == 2
+            v = m.dmul(a, b)
+        if c == 3
+            v = m.ddiv(a, b)
+        if c == 4
+            v = m.dext(SPV_GL_SQRT, [a])
+        if c == 5
+            v = m.sel(td, m.dlt(a, b), m.cd(SPV_C_ONE), m.cd(0))
+        if c == 6
+            v = m.dext(SPV_GL_FLOOR, [a])
+        if c == 7
+            v = m.dext(SPV_GL_CEIL, [a])
+        if c == 8
+            v = spv_exp(mut m, a)
+        if c == 9
+            v = spv_f16_to_d(mut m, spv_d_to_f16(mut m, a))
+        if c == 10
+            v = m.d_from_i32(m.d_to_i32(a))
+        m.vst(res, v)
+        m.if_end(mg)
+    m.bst(SPV_KD, k.vars[2], k.i, m.vld(td, res))
+    spv_finish(mut m, k)
+
 ## The SPIR-V pipeline of a decode op (`rms`, `rope`, `add`, `swiglu`, `kv`, `attn`, `argmax`, `fold`; std.gpu.10 to
 ## std.gpu.13), for `std.gpu.decode`. Binary64 buffers need `shaderFloat64` and `shaderInt64` on the device. A `GpuError`
 ## where the host is not Vulkan.
 pub fn Device.decode_pipeline(self, kind str) Pipeline ! GpuError
     if self.vk == 0
         return GpuError(why: "std.gpu.22: decode_pipeline is the Vulkan host's; Metal has its own MSL")
-    if vk_st(self.vk, 7) == 0
-        return GpuError(why: "std.gpu.22: the decode ops need a device with 64-bit floats and integers")
+    soft := vk_st(self.vk, 7) == 0
     if kind == "rms"
-        return self.vk_pipeline_local(spv_rms_f64(), 3, 4, 64)
+        return self.vk_pipeline_local(spv_rms_f64(soft), 3, 4, 64)
     if kind == "rope"
-        return self.vk_pipeline_local(spv_rope_f64(), 3, 1, 64)
+        return self.vk_pipeline_local(spv_rope_f64(soft), 3, 1, 64)
     if kind == "add"
-        return self.vk_pipeline_local(spv_add_f64(), 3, 0, 64)
+        return self.vk_pipeline_local(spv_add_f64(soft), 3, 0, 64)
     if kind == "swiglu"
-        return self.vk_pipeline_local(spv_swiglu_f64(), 3, 0, 64)
+        return self.vk_pipeline_local(spv_swiglu_f64(soft), 3, 0, 64)
     if kind == "kv"
-        return self.vk_pipeline_local(spv_kv_append_f16(), 4, 2, 64)
+        return self.vk_pipeline_local(spv_kv_append_f16(soft), 4, 2, 64)
     if kind == "attn"
-        return self.vk_pipeline_local(spv_attn_f16(), 5, 7, 64)
+        return self.vk_pipeline_local(spv_attn_f16(soft), 5, 7, 64)
     if kind == "argmax"
-        return self.vk_pipeline_local(spv_argmax_f64(), 2, 1, 256)
+        return self.vk_pipeline_local(spv_argmax_f64(soft), 2, 1, 256)
     if kind == "fold"
-        return self.vk_pipeline_local(spv_fold_f64(), 7, 12, 64)
+        return self.vk_pipeline_local(spv_fold_f64(soft), 7, 12, 64)
+    if kind == "sftest"
+        return self.vk_pipeline_local(spv_sftest(soft), 3, 1, 64)
     GpuError(why: "std.gpu.22: no decode op `{kind}`")
 
-## The module's bytes, 32-bit words in little-endian order.
+## Makes this device's decode ops use the software binary64 (std.gpu.22) even where the device has native 64-bit floats and
+## integers, so the software path is testable anywhere. Call it before `decode.open`.
+pub fn Device.force_soft_f64(self)
+    if self.vk != 0
+        unsafe
+            vk_words(self.vk + 56).write(0)
+
 fn spv_bytes(words List[int]) bytes
     mut xs := List[u8]()
     for w in words
