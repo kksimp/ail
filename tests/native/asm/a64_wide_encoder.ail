@@ -1,0 +1,25 @@
+## Test driver for the ARM64 widening byte-lane encoders (`compiler/a64/asm_wide.ail`, ADR 1332), run by the `asm`
+## gate suite (tools/gate/asm.ail). Prints `intent|bytes` per case; the harness checks each against llvm-mc.
+
+use a64.asm
+
+fn emit(text str, a asm.Asm)
+    mut s := ""
+    for b in a.code
+        s = "{s} {b}"
+    print("{text}|{s}")
+
+fn main()
+    for k in 0..40
+        d := k % 32
+        n := (k * 7 + 3) % 32
+        m := (k * 11 + 5) % 32
+        mut a := asm.new_asm()
+        a.wmul8h(d, n, m)
+        emit("mul v{d}.8h, v{n}.8h, v{m}.8h", a)
+        mut b := asm.new_asm()
+        b.wsmull4s(d, n, m)
+        emit("smull v{d}.4s, v{n}.4h, v{m}.4h", b)
+        mut c := asm.new_asm()
+        c.wsmull2_4s(d, n, m)
+        emit("smull2 v{d}.4s, v{n}.8h, v{m}.8h", c)
