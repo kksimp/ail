@@ -1,0 +1,50 @@
+## Kernels that work in xmm8 to xmm13 (ADR 0385: callee-saved between AIL functions, native-abi.md §1) get an entry
+## that keeps them: the entry saves the six registers, calls the kernel's body, which follows it, and puts them back.
+## Without it a caller that holds a `float` in one of them across `out.sums_q4_0(w, x)` reads another number after
+## the call. A kernel that saves what it uses itself (the `rt.vec_blk_u4i8_*` kernels) is not listed. The AVX-VNNI
+## multi-token kernels (`rt.vec_mq*_dp`) and `rt.vec_fold_mlxk` are listed ahead of the changes that assemble them.
+use codegen
+
+## Whether the kernel `name` (for a `_dz` kernel the name of its `_dp` form) uses xmm8 to xmm13 and does not save them itself.
+pub fn kernel_keeps_xmm(name str) bool
+    name == "rt.vec_q40"
+        or name == "rt.vec_q40_dp"
+        or name == "rt.vec_q4k"
+        or name == "rt.vec_q4k_dp"
+        or name == "rt.vec_q6k"
+        or name == "rt.vec_q3k"
+        or name == "rt.vec_q5k"
+        or name == "rt.vec_q2k"
+        or name == "rt.vec_mq40"
+        or name == "rt.vec_mq80"
+        or name == "rt.vec_mq4k"
+        or name == "rt.vec_mq6k"
+        or name == "rt.vec_mq3k"
+        or name == "rt.vec_mq5k"
+        or name == "rt.vec_mq2k"
+        or name == "rt.vec_mq40_dp"
+        or name == "rt.vec_mq80_dp"
+        or name == "rt.vec_mq4k_dp"
+        or name == "rt.vec_mq6k_dp"
+        or name == "rt.vec_mq3k_dp"
+        or name == "rt.vec_mq5k_dp"
+        or name == "rt.vec_mq2k_dp"
+        or name == "rt.vec_fold_mlxk"
+
+## The entry: 104 bytes of stack (six registers; the body starts with the stack as a direct call leaves it, 8 past a
+## multiple of 16), the saves, a call of the body that is assembled next, the restores, `ret`. The argument registers
+## are not touched; the body's `vzeroupper` has run before the 128-bit restores.
+pub fn kernel_save_xmm(mut a Asm)
+    body := a.label()
+    a.alu_ri("sub", RSP, 104)
+    for r in 0..6
+        a.vmovups_mr128(at(RSP, 16 * r), 8 + r)
+    start := a.code.len()
+    a.byte(232)
+    a.rel_label(body)
+    a.keep_in_window(start)
+    for r in 0..6
+        a.vmovups_rm128(8 + r, at(RSP, 16 * r))
+    a.alu_ri("add", RSP, 104)
+    a.ret()
+    a.bind(body)

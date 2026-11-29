@@ -37,7 +37,31 @@ fn gc_find(w int) int
         return pb
     if tag == 3
         return base + t.shr(8) * PAGE
+    if tag >= 4
+        return gc_find_mid(w, pi, t)
     0
+
+## `gc_find` for a mid-size span (heap.ail `mid_span`): `pi` is the page of
+## `w` and `t` its table entry, tag 4 for the span's first page, 5 after it.
+fn gc_find_mid(w int, pi int, t int) int
+    base := hs(H_BASE)
+    mut first := pi
+    mut e := t
+    if t.bit_and(255) == 5
+        first = t.shr(8)
+        e = load64(hs(H_PAGES) + 8 * first)
+    if e.bit_and(255) != 4
+        return 0
+    sb := base + first * PAGE
+    csz := e.shr(16).bit_and(65535)
+    bs := sb + (w - sb) / csz * csz
+    if bs + csz > sb + e.shr(32).bit_and(255) * PAGE
+        return 0
+    idx := e.shr(8).bit_and(255)
+    if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+        return 0
+    store8(hs(H_PMARK) + first, 1)
+    bs
 
 ## A mark stack is three words: the entries' address, their capacity, and
 ## the count. The collector's is the state block's `H_MARKS` words; each
@@ -144,6 +168,28 @@ fn gc_drain_in(c int)
             gc_par_spill(c)
             top = load64(c + 16)
 
+## The sweep of one mid-size span at `pb` of `per` blocks of `csz`: as a small
+## page, chaining the free blocks onto the class's list when any block is
+## live. Returns the live blocks.
+fn gc_sweep_span(pb int, per int, csz int, idx int) int
+    mut marked := 0
+    mut head := hs(H_HEADS + idx)
+    mut k := per - 1
+    while k >= 0
+        bs := pb + k * csz
+        h := load64(bs)
+        if h.bit_and(256) != 0 and (bs < hs(200 + idx) or bs >= hs(240 + idx))
+            store64(bs, h.bit_xor(256))
+            marked += 1
+        else
+            store64(bs, 0)
+            store64(bs + 8, head)
+            head = bs
+        k -= 1
+    if marked != 0
+        hset(H_HEADS + idx, head)
+    marked
+
 ## Free what is unmarked, clear the marks, and rebuild the free lists.
 ## A page with no live block goes back to the page pool; one that no pointer
 ## reached does so without being read (`H_PMARK`).
@@ -219,6 +265,20 @@ fn gc_sweep()
                 for k in 0..np
                     store64(pt + 8 * (pi + k), 0)
             pi += np
+        elif tag == 4
+            np := t.shr(32).bit_and(255)
+            idx := t.shr(8).bit_and(255)
+            csz := t.shr(16).bit_and(65535)
+            mut marked := 0
+            if load8(pm + pi) != 0
+                store8(pm + pi, 0)
+                marked = gc_sweep_span(pb, np * PAGE / csz, csz, idx)
+            if marked == 0
+                for k in 0..np
+                    store64(pt + 8 * (pi + k), 0)
+            else
+                live += marked * csz
+            pi += np
         else
             pi += 1
     hset(H_LIVE, live)
@@ -276,7 +336,7 @@ fn gc_verify_chains()
     base := hs(H_BASE)
     top := hs(H_TOP)
     pt := hs(H_PAGES)
-    for idx in 1..37
+    for idx in 1..40
         mut node := hs(H_HEADS + idx)
         mut prev := base + 16
         mut steps := 0
@@ -284,10 +344,17 @@ fn gc_verify_chains()
             if node < base or node >= top
                 gc_bad_header(prev, prev, 0, 4)
             pi := (node - base) / PAGE
-            t := load64(pt + 8 * pi)
-            pb := base + pi * PAGE
-            csz := t.shr(16).bit_and(65535)
-            if t.bit_and(255) != 1 or t.shr(8).bit_and(255) != idx
+            mut t := load64(pt + 8 * pi)
+            mut pb := base + pi * PAGE
+            csz := class_size(idx)
+            if idx > 36
+                # A mid-size span: the entry is on its first page.
+                f := if t.bit_and(255) == 5 then t.shr(8) else pi
+                t = load64(pt + 8 * f)
+                pb = base + f * PAGE
+                if t.bit_and(255) != 4 or t.shr(8).bit_and(255) != idx
+                    gc_bad_header(prev, prev, csz, 5)
+            elif t.bit_and(255) != 1 or t.shr(8).bit_and(255) != idx
                 gc_bad_header(prev, prev, csz, 5)
             if (node - pb) % csz != 0
                 gc_bad_header(prev, prev, csz, 6)
@@ -329,6 +396,20 @@ fn gc_verify()
             if h.shr(16) > np * PAGE - 8 or h.bit_and(65280) != 0
                 gc_bad_header(pb, pb, np * PAGE, 3)
             pi += np
+        elif tag == 4
+            np := t.shr(32).bit_and(255)
+            idx := t.shr(8).bit_and(255)
+            csz := t.shr(16).bit_and(65535)
+            for k in 0..np * PAGE / csz
+                bs := pb + k * csz
+                h := load64(bs)
+                fresh := bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+                if h != 0 and not fresh
+                    if h.shr(16) > csz - 8
+                        gc_bad_header(bs, if k > 0 then bs - csz else bs, csz, 1)
+                    if h.bit_and(65280) != 0
+                        gc_bad_header(bs, if k > 0 then bs - csz else bs, csz, 2)
+            pi += np
         else
             pi += 1
 
@@ -364,6 +445,16 @@ fn gc_census()
                 kind := h.bit_and(63)
                 hset(300 + kind, hs(300 + kind) + np * PAGE)
                 hset(380 + kind, hs(380 + kind) + 1)
+            pi += np
+        elif tag == 4
+            np := t.shr(32).bit_and(255)
+            csz := t.shr(16).bit_and(65535)
+            for k in 0..np * PAGE / csz
+                h := load64(pb + k * csz)
+                if h.bit_and(256) != 0
+                    kind := h.bit_and(63)
+                    hset(300 + kind, hs(300 + kind) + csz)
+                    hset(380 + kind, hs(380 + kind) + 1)
             pi += np
         else
             pi += 1

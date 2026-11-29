@@ -310,6 +310,15 @@ fn win_unlink(path int, dir bool) int
             if import_call("SetFileAttributesW", w, a.bit_and(-2), 0, 0) != 0
                 if import_call("DeleteFileW", w, 0, 0, 0) != 0
                     return 0
+        # A sharing or lock violation (or a refusal) while a scanner or indexer has the file open without
+        # FILE_SHARE_DELETE lasts milliseconds, longer on a loaded host: ask again for up to a second (issue #1711).
+        if e == -13 and not (a >= 0 and a.bit_and(1) != 0)
+            mut tries := 0
+            while tries < 20
+                import_call("Sleep", 50, 0, 0, 0)
+                if import_call("DeleteFileW", w, 0, 0, 0) != 0
+                    return 0
+                tries += 1
         return e
     0
 
