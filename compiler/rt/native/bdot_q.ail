@@ -123,7 +123,10 @@ fn bq_run(kind int, out List[int], nb int, p int, q int)
         else
             vec_q6k(p, q, nb, d)
     elif kind == 5 and kq_fast()
-        vec_q3k(p, q, nb, d)
+        if dotprod_ok() == 1
+            vec_q3k_dp(p, q, nb, d)
+        else
+            vec_q3k(p, q, nb, d)
     elif kq_fast()
         kq_row_folded(kind, p, q, nb, d)
     else
@@ -290,11 +293,11 @@ fn vec_q6k(p int, q int, nb int, out int)
 fn vec_q6k_dp(p int, q int, nb int, out int)
     bk_row(3, p, q, nb, out)
 
-## 1 when the kernels of Q3_K, Q5_K and Q2_K are assembled for this target: x86-64 (every target but ARM64).
+## 1 when the kernels of Q3_K, Q5_K and Q2_K are assembled for this target: x86-64, and ARM64 with the dot product instructions.
 fn kq_fast() int
     t := target()
     if t == 1 or t == 2
-        return 0
+        return dotprod_ok()
     1
 
 ## `rt.vec_q3k(p, q, nb, out)`: the 16 sums of `bk_block` (kind 5) of each of `nb` blocks, 64-bit words from `out + 128 b`. An
@@ -326,6 +329,16 @@ fn vec_q2g(p int, q int, nb int, out int)
     for b in 0..nb
         bk_groups(6, p + 84 * b, q, 1, 0, 256 * b, out + 256 * b, 1)
 
+## The same with the dot product instructions (assembled on ARM64 only, and only called when `dotprod_ok` is 1).
+fn vec_q3k_dp(p int, q int, nb int, out int)
+    bk_row(5, p, q, nb, out)
+
+fn vec_q5g_dp(p int, q int, nb int, out int)
+    vec_q5g(p, q, nb, out)
+
+fn vec_q2g_dp(p int, q int, nb int, out int)
+    vec_q2g(p, q, nb, out)
+
 ## The scales (words `g`) and mins (words 16 + `g`) of the 16 groups of the Q5_K (`kind` 4) or Q2_K (6) block at `w`, stored at `s`:
 ## those of Q5_K are those of sub-block `g / 2` (`bq_sm`), of Q2_K the low and high nibbles of scale byte `g`.
 fn bk_scales(kind int, w int, s int)
@@ -353,8 +366,12 @@ fn bk_fold(t int, s int, tw int, l int, d int, dst int)
 fn kq_row_folded(kind int, p int, q int, nb int, out int)
     tmp := list_new(32 * nb)
     t := load64(list_addr(tmp) + 16)
-    if kind == 4
+    if kind == 4 and dotprod_ok() == 1
+        vec_q5g_dp(p, q, nb, t)
+    elif kind == 4
         vec_q5g(p, q, nb, t)
+    elif dotprod_ok() == 1
+        vec_q2g_dp(p, q, nb, t)
     else
         vec_q2g(p, q, nb, t)
     sc := load64(list_addr(list_new(32)) + 16)

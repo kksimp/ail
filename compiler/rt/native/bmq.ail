@@ -104,7 +104,10 @@ fn bmq_run(kind int, out List[int], w str, wo int, xt str, nb int, span int)
         else
             vec_mq6k(p, x, d, nb, rows, tw)
     elif kind == 5 and kq_fast()
-        vec_mq3k(p, x, d, nb, rows, tw)
+        if dotprod_ok() == 1
+            vec_mq3k_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq3k(p, x, d, nb, rows, tw)
     elif kq_fast()
         bmq_folded(kind, p, x, d, nb, rows, tw)
     else
@@ -130,6 +133,15 @@ fn vec_mq5g(p int, x int, d int, nb int, rows int, tw int)
 fn vec_mq2g(p int, x int, d int, nb int, rows int, tw int)
     bmq_groups(6, p, x, d, nb, rows, tw)
 
+fn vec_mq3k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(5, p, x, d, nb, rows, tw)
+
+fn vec_mq5g_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_groups(4, p, x, d, nb, rows, tw)
+
+fn vec_mq2g_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_groups(6, p, x, d, nb, rows, tw)
+
 fn bmq_groups(kind int, p int, x int, d int, nb int, rows int, tw int)
     for r in 0..rows
         for b in 0..nb
@@ -152,8 +164,12 @@ fn bmq_folded(kind int, p int, x int, d int, nb int, rows int, tw int)
     sc := load64(list_addr(list_new(32)) + 16)
     for r in 0..rows
         pr := p + r * nb * bq_stride(kind)
-        if kind == 4
+        if kind == 4 and dotprod_ok() == 1
+            vec_mq5g_dp(pr, x, t, nb, 1, tw)
+        elif kind == 4
             vec_mq5g(pr, x, t, nb, 1, tw)
+        elif dotprod_ok() == 1
+            vec_mq2g_dp(pr, x, t, nb, 1, tw)
         else
             vec_mq2g(pr, x, t, nb, 1, tw)
         for b in 0..nb

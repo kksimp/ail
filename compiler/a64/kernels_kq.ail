@@ -1,0 +1,194 @@
+## The Q3_K, Q5_K and Q2_K block-sum kernels with the dot product instructions (type.bytes.34, type.bytes.35, ADR 1350): the ARM64
+## forms of compiler/x64/kernels_kq.ail, `rt.vec_q3k_dp` and `rt.vec_mq3k_dp` (the final 16 sums a block) and `rt.vec_q5g_dp`,
+## `rt.vec_q2g_dp` and their `mq` forms (16 sums `sum(u * x)` of the groups of 16 columns, then the 16 sums `sum(x)`, which `bk_fold`
+## of compiler/rt/native/bdot_q.ail weights by the scales and mins). Only called when `dotprod_ok` is 1. The AIL bodies are the
+## definitions and the reference of the bit-for-bit test (tests/native/run/bytes_kquants.ail).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_kq_kernel(name str) bool
+    name == "rt.vec_q3k_dp"
+        or name == "rt.vec_mq3k_dp"
+        or name == "rt.vec_q5g_dp"
+        or name == "rt.vec_mq5g_dp"
+        or name == "rt.vec_q2g_dp"
+        or name == "rt.vec_mq2g_dp"
+
+## The `kind` (5 Q3_K, 4 Q5_K, 6 Q2_K) of a kernel `name`.
+fn kq_kind(name str) int
+    if name == "rt.vec_q3k_dp" or name == "rt.vec_mq3k_dp"
+        return 5
+    if name == "rt.vec_q5g_dp" or name == "rt.vec_mq5g_dp"
+        return 4
+    6
+
+## `dst = src >> n` on byte lanes (a copy for 0).
+fn kq_srl(mut a Asm, dst int, src int, n int)
+    if n == 0
+        a.vmov(dst, src)
+    else
+        a.lushr16b(dst, src, n)
+
+## The constants: v28 the weight mask (3 bytes, 15 for Q5_K), v29 one bytes, v30 four bytes (Q3_K's offset).
+fn kq_consts(mut a Asm, kind int)
+    a.lmovi16b(28, if kind == 4 then 15 else 3)
+    a.lmovi16b(29, 1)
+    a.lmovi16b(30, 4)
+
+## The 16 weights of group `g` of the block at `base` as bytes in v`g` (unsigned `u` for Q5_K and Q2_K, `u - 4` for Q3_K), by the layout
+## of `bk_q3`, `bk_q5` and `bk_q2` of bdot_q.ail; uses v22 to v25.
+fn kq_group(mut a Asm, kind int, base int, g int)
+    h := g / 8
+    u := g % 8
+    j := u / 2
+    half := u % 2
+    if kind == 5
+        a.ldr_q(24, base, 32 + 32 * h + 16 * half)
+        kq_srl(mut a, 22, 24, 2 * j)
+        a.vand(22, 22, 28)
+        a.ldr_q(25, base, 16 * half)
+        kq_srl(mut a, 23, 25, 4 * h + j)
+        a.vand(23, 23, 29)
+        a.lshl16b(23, 23, 2)
+        a.vorr(22, 22, 23)
+        a.vsub16b(g, 22, 30)
+    elif kind == 6
+        a.ldr_q(24, base, 16 + 32 * h + 16 * half)
+        kq_srl(mut a, 22, 24, 2 * j)
+        a.vand(g, 22, 28)
+    else
+        sb := g / 2
+        a.ldr_q(24, base, 48 + 32 * (sb / 2) + 16 * half)
+        kq_srl(mut a, 22, 24, 4 * (sb % 2))
+        a.vand(22, 22, 28)
+        a.ldr_q(25, base, 16 + 16 * half)
+        kq_srl(mut a, 23, 25, sb)
+        a.vand(23, 23, 29)
+        a.lshl16b(23, 23, 4)
+        a.vorr(g, 22, 23)
+
+## The weights of the 16 groups of the block at `base` in v0 to v15.
+fn kq_unpack(mut a Asm, kind int, base int)
+    for g in 0..16
+        kq_group(mut a, kind, base, g)
+
+## Eight accumulators v16 to v23 (words of the groups `gi` 0 to 7 of a half) to the eight sums as 64-bit words at `[x3 + off]`: two
+## `addp` levels and `sxtl` (as `gen_q6k_kernel`).
+fn kq_reduce(mut a Asm, off int)
+    a.laddp4s(16, 16, 17)
+    a.laddp4s(17, 18, 19)
+    a.laddp4s(18, 20, 21)
+    a.laddp4s(19, 22, 23)
+    a.laddp4s(16, 16, 17)
+    a.laddp4s(18, 18, 19)
+    a.vsxtl2d(20, 16)
+    a.vsxtl2d_hi(21, 16)
+    a.vsxtl2d(22, 18)
+    a.vsxtl2d_hi(23, 18)
+    a.str_q(20, 3, off)
+    a.str_q(21, 3, off + 16)
+    a.str_q(22, 3, off + 32)
+    a.str_q(23, 3, off + 48)
+
+## `rt.vec_q3k_dp(p, q, nb, out)`, `rt.vec_q5g_dp` and `rt.vec_q2g_dp` (x0 to x3): the row kernel. A block's weights are unpacked to
+## v0 to v15, and `sdot` of each group with 16 activations gives its four words; the groups of a half reduce as in `gen_q6k_kernel`.
+## The group sums of the activations of Q5_K and Q2_K are a second pass (`sdot` against one bytes, v29).
+fn gen_kq_row(mut a Asm, kind int)
+    kq_consts(mut a, kind)
+    top := a.label()
+    a.bind(top)
+    kq_unpack(mut a, kind, 0)
+    for h in 0..2
+        for gi in 0..8
+            a.ldr_q(24, 1, 16 * (8 * h + gi))
+            a.vzero(16 + gi)
+            a.lsdot(16 + gi, 8 * h + gi, 24)
+        kq_reduce(mut a, 64 * h)
+    if kind != 5
+        for h in 0..2
+            for gi in 0..8
+                a.ldr_q(24, 1, 16 * (8 * h + gi))
+                a.vzero(16 + gi)
+                a.lsdot(16 + gi, 29, 24)
+            kq_reduce(mut a, 128 + 64 * h)
+    a.alu_ri("add", 0, 0, if kind == 5 then 110 else if kind == 4 then 176 else 84)
+    a.alu_ri("add", 1, 1, 256)
+    a.alu_ri("add", 3, 3, if kind == 5 then 128 else 256)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()
+
+## The body of the multi-token kernel for `tw` (4, 8 or 16) tokens, `nq = tw / 4` registers of four tokens, one row at a time
+## (`mq6k_dp_body`): the group sums at x7 + 8 * tw * g, for Q5_K and Q2_K the sums of the activations (`sdot` by element against
+## one bytes, v29 word 0) at `g` 16 to 31. v16 + t and v24 + t the accumulators, v20 the activations, v21 and v22 temporaries.
+fn kq_mbody(mut a Asm, kind int, tw int)
+    nq := tw / 4
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    a.mov_rr(6, 0)
+    a.mov_rr(7, 2)
+    a.mov_rr(8, 4)
+    a.bind(rowtop)
+    kq_unpack(mut a, kind, 6)
+    for g in 0..16
+        for t in 0..nq
+            a.vzero(16 + t)
+            if kind != 5
+                a.vzero(24 + t)
+            for k in 0..4
+                a.ldr_q(20, 1, (4 * g + k) * tw * 4 + 16 * t)
+                a.vsdot_elem(16 + t, 20, g, k)
+                if kind != 5
+                    a.vsdot_elem(24 + t, 20, 29, 0)
+            a.vsxtl2d(21, 16 + t)
+            a.vsxtl2d_hi(22, 16 + t)
+            a.str_q(21, 7, 8 * tw * g + 32 * t)
+            a.str_q(22, 7, 8 * tw * g + 32 * t + 16)
+            if kind != 5
+                a.vsxtl2d(21, 24 + t)
+                a.vsxtl2d_hi(22, 24 + t)
+                a.str_q(21, 7, 8 * tw * (16 + g) + 32 * t)
+                a.str_q(22, 7, 8 * tw * (16 + g) + 32 * t + 16)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_rr("add", 7, 7, 10)
+    a.alu_ri("sub", 8, 8, 1)
+    a.cbnz(8, rowtop)
+    a.alu_ri("add", 0, 0, if kind == 5 then 110 else if kind == 4 then 176 else 84)
+    a.alu_ri("add", 2, 2, (if kind == 5 then 128 else 256) * tw)
+    a.alu_rr("add", 1, 1, 11)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, top)
+    a.ret()
+
+## `rt.vec_mq3k_dp(p, x, d, nb, rows, tw)`, `rt.vec_mq5g_dp` and `rt.vec_mq2g_dp` (x0 to x5; `tw` 4, 8 or 16). x6 to x8: the row's
+## weights, output and rows left; x9 the weight bytes of a row, x10 the output bytes of a row, x11 the activation bytes of a block.
+fn gen_kq_multi(mut a Asm, kind int)
+    stride := if kind == 5 then 110 else if kind == 4 then 176 else 84
+    kq_consts(mut a, kind)
+    a.mov_ri(12, stride)
+    a.mul(9, 3, 12)
+    a.mul(10, 3, 5)
+    a.shift_ri("lsl", 10, 10, if kind == 5 then 7 else 8)
+    a.mov_rr(11, 5)
+    a.shift_ri("lsl", 11, 11, 8)
+    l16 := a.label()
+    l8 := a.label()
+    a.cmp_ri(5, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(5, 8)
+    a.b_cond(EQ, l8)
+    kq_mbody(mut a, kind, 4)
+    a.bind(l8)
+    kq_mbody(mut a, kind, 8)
+    a.bind(l16)
+    kq_mbody(mut a, kind, 16)
+
+pub fn gen_kq_kernel(mut a Asm, name str)
+    kind := kq_kind(name)
+    if name == "rt.vec_q3k_dp" or name == "rt.vec_q5g_dp" or name == "rt.vec_q2g_dp"
+        gen_kq_row(mut a, kind)
+    elif name == "rt.vec_mq3k_dp" or name == "rt.vec_mq5g_dp" or name == "rt.vec_mq2g_dp"
+        gen_kq_multi(mut a, kind)
+    else
+        unreachable("a64: no kernel {name}")
