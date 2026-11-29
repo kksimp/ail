@@ -30,8 +30,14 @@ pub fn is_kernel(name str) bool
         or name == "rt.vec_dot_i8"
         or name == "rt.vec_dot_u8i8"
         or name == "rt.vec_dot_u4i8"
+        or name == "rt.vec_blk_u4i8_4"
+        or name == "rt.vec_blk_u4i8_8"
+        or name == "rt.vec_blk_u4i8_16"
         or is_aes_kernel(name)
         or is_sha_kernel(name)
+        or is_q40_kernel(name)
+        or is_q80_kernel(name)
+        or is_q4k_kernel(name)
         or is_ffi_kernel(name)
 
 ## Add the kernel `name` to `img`.
@@ -57,9 +63,15 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_dot_i8" => kernel_dot_i8(mut a, false)
         "rt.vec_dot_u8i8" => kernel_dot_i8(mut a, true)
         "rt.vec_dot_u4i8" => kernel_dot_u4i8(mut a)
+        "rt.vec_blk_u4i8_4" => kernel_blk_u4i8(mut a, 4)
+        "rt.vec_blk_u4i8_8" => kernel_blk_u4i8(mut a, 8)
+        "rt.vec_blk_u4i8_16" => kernel_blk_u4i8(mut a, 16)
         "rt.aes_hw_blocks" | "rt.aes_hw_ghash" => gen_aes_kernel(mut a, name)
         "rt.sha_hw_blocks" => gen_sha_kernel(mut a, name)
         "rt.vec_scal" => kernel_scal(mut a)
+        "rt.vec_q40" => gen_q40_kernel(mut a, name)
+        "rt.vec_q80" => gen_q80_kernel(mut a, name)
+        "rt.vec_q4k" => gen_q4k_kernel(mut a, name)
         "rt.ffi_ccall" | "rt.ffi_ccall_win" => kernel_ffi_ccall(mut a)
         _ => unreachable("a64: unknown kernel {name}")
     a.resolve_labels()
@@ -719,7 +731,7 @@ fn kernel_dot16(mut a Asm, half bool)
     top := a.label()
     a.bind(top)
     if half
-        # `rt.vec_dot16h` (type.bytes.22): 16 half-precision numbers of `q` (two quadwords, v18 and v19) widened
+        # `rt.vec_dot16h` (type.bytes.24): 16 half-precision numbers of `q` (two quadwords, v18 and v19) widened
         # exactly to singles (`fcvtl`, `fcvtl2`) and then to doubles, two to a register, in v22..v25 for each.
         a.ldr_q_post(18, 1)
         a.ldr_q_post(19, 1)
@@ -849,6 +861,52 @@ fn kernel_dot_u4i8(mut a Asm)
     a.vadd4s(0, 0, 1)
     a.vsaddlv4s(0, 0)
     a.fmov_xd(0, 0)
+    a.ret()
+
+## `rt.vec_blk_u4i8_8(p, x, o, g)` and `rt.vec_blk_u4i8_16` (type.bytes.24, ADR 1333): the sums of one group of a
+## packed row against `tw` (8 or 16) token lanes, as on x86-64 (x64/kernels.ail): `g` (a multiple of 4) bytes at
+## `p`, the layout of `bytes.block_i8` at `x` (low nibbles' `g` columns), `x + g * tw` (the high nibbles'). A step
+## splits the 4 weight bytes (`and`, `ushr`), repeated in every word lane, and multiplies them with the 16 bytes
+## of 4 tokens' 4 columns (`smull` and `smull2`: a nibble fits `i8`, exact); `sadalp` adds the products in pairs
+## into word lanes, two lanes a token; at the end `addp` joins the two, and `sshll` widens the sums to
+## doublewords stored at `o`. x0 = p, x1 = x, x2 = o, x3 = g; v0 to v7 are the sums, v23 the mask.
+fn kernel_blk_u4i8(mut a Asm, tw int)
+    nb := tw / 4
+    a.vmovi_0f(23)
+    for r in 0..2 * nb
+        a.vzero(r)
+    a.alu_rr("add", 4, 3, 3)
+    a.alu_rr("add", 4, 4, 4)
+    if tw >= 8
+        a.alu_rr("add", 4, 4, 4)
+    if tw == 16
+        a.alu_rr("add", 4, 4, 4)
+    a.alu_rr("add", 4, 4, 1)
+    top := a.label()
+    a.bind(top)
+    a.ldr_w(5, 0)
+    a.vdup4w(16, 5)
+    a.alu_ri("add", 0, 0, 4)
+    a.vushr16b(17, 16, 4)
+    a.vand(16, 16, 23)
+    for b in 0..nb
+        for h in 0..2
+            base := if h == 0 then 1 else 4
+            a.ldr_q(18, base, 16 * b)
+            a.vsmull8(19, 18, 16 + h)
+            a.vsmull8_hi(20, 18, 16 + h)
+            a.vsadalp(2 * b, 19)
+            a.vsadalp(2 * b + 1, 20)
+    a.alu_ri("add", 1, 1, tw * 4)
+    a.alu_ri("add", 4, 4, tw * 4)
+    a.alu_ri("sub", 3, 3, 4)
+    a.cbnz(3, top)
+    for b in 0..nb
+        a.vaddp4s(21, 2 * b, 2 * b + 1)
+        a.vsxtl2d(24, 21)
+        a.vsxtl2d_hi(25, 21)
+        a.str_q(24, 2, 32 * b)
+        a.str_q(25, 2, 32 * b + 16)
     a.ret()
 
 ## `rt.vec_escape(cr, out, n, max, keep; ci, thr)` (native.vec.2): escape counts

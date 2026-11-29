@@ -39,7 +39,7 @@ fn narrow_set(p int, size int, w int)
 fn list_widen(xs List[int], size int) List[int]
     p := list_addr(xs)
     n := load64(p)
-    out := list_alloc(n, 8)
+    out := list_news(n)
     q := list_addr(out)
     src := load64(p + 16)
     dst := load64(q + 16)
@@ -421,9 +421,12 @@ fn list_flatten(xs List[int], size int) List[int]
     p := list_addr(xs)
     data := load64(p + 16)
     mut total := 0
+    mut scalar := size == 8 and load64(p) > 0
     for i in 0..load64(p)
         total += load64(load64(data + 8 * i))
-    q := list_addr(list_alloc(total, size))
+        if scalar and not list_data_atomic(load64(data + 8 * i))
+            scalar = false
+    q := list_addr(if scalar then list_news(total) else list_alloc(total, size))
     mut at := 0
     for i in 0..load64(p)
         inner := load64(data + 8 * i)

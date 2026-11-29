@@ -1,0 +1,43 @@
+## std.gpu.7: a batch of dispatches in one command buffer runs in order and each sees what the ones before wrote.
+## Prints `gpu batch ok` on every host: where there is no Metal it stops there.
+use std.gpu
+
+fn source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void addk(device const float* x [[buffer(0)]], device float* out [[buffer(1)]], constant int& k [[buffer(2)]], uint i [[thread_position_in_grid]]) \{",
+        "    out[i] = x[i] + float(k);",
+        "}",
+    ]
+    lines.join("\n")
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu batch ok")
+        return
+    n := 64
+    mut xs := []
+    for i in 0..n
+        xs.push(i.to_float())
+    a := dev.buffer(n * 4)?
+    b := dev.buffer(n * 4)?
+    a.write_f32(xs)
+    p := dev.pipeline(source(), "addk")?
+    # a -> b (+1), b -> a (+10), a -> b (+100): b = x + 111 only if the order holds.
+    dev.run_all([
+        gpu.Job(p: p, bufs: [a, b], consts: [1], n: n),
+        gpu.Job(p: p, bufs: [b, a], consts: [10], n: n),
+        gpu.Job(p: p, bufs: [a, b], consts: [100], n: n),
+        gpu.Job(p: p, bufs: [a, b], consts: [0], n: 0),
+    ])?
+    got := b.read_f32(n)
+    mut bad := 0
+    for i in 0..n
+        if got[i] != xs[i] + 111.0
+            bad += 1
+    dev.run_all([])?
+    if bad == 0
+        print("gpu batch ok")
+    else
+        print("gpu batch mismatches {bad}")
