@@ -316,7 +316,7 @@ block and the stack top; the runtime's slots are 0-63 and the program's constant
 **Global slots.** The runtime's globals are 64 eight-byte slots (`global(k)`,
 `Image.globals`): 0-15 `core.ail`, 16-31 the heap and collector, 32-39
 `os.ail` (status, scratch area, output descriptor, input buffer, terminal
-flag), 40 `net.ail` (the table of sockets, ADR 0830), 41 `net_http.ail` (the pool of idle HTTP connections, std.net.19), 42 `tls_client.ail` (the cache of trusted roots, ADR 0852), 44 `memtab.ail` (the table of `std.mem` blocks, unsafe.ptr.5-6), 48 `unwind.ail` (cleanups on a trap, own.uniq.3), 45-47, 49-51 and 55 `limits.ail` (run limits, ADR 0726), 52-54 `fmt.ail` (the byte builder), 56 `instr.ail` (the hit table of an instrumented build, native.instr.2), 31 `err.ail` (the shared boxes of the `int` values -1 to 1023, which every present `int?`, `char?`, `bool?` and fieldless-enum optional of those values points to instead of a new box), the rest free (the concurrency slots of #194 take 16-24, channels 25-30). Each slot is a
+flag), 40 `net.ail` (the table of sockets, ADR 0830), 41 `net_http.ail` (the pool of idle HTTP connections, std.net.19), 42 `tls_client.ail` (the cache of trusted roots, ADR 0852), 44 `memtab.ail` (the table of `std.mem` blocks, unsafe.ptr.5-6), 48 `unwind.ail` (cleanups on a trap, own.uniq.3), 45-47, 49, 50 and 55 `limits.ail` (run limits, ADR 0726), 51 `policy.ail` (the `AIL_ALLOW` text, read once, eff.allow.1), 52-54 `fmt.ail` (the byte builder), 56 `instr.ail` (the hit table of an instrumented build, native.instr.2), 31 `err.ail` (the shared boxes of the `int` values -1 to 1023, which every present `int?`, `char?`, `bool?` and fieldless-enum optional of those values points to instead of a new box), the rest free (the concurrency slots of #194 take 16-24, channels 25-30). Each slot is a
 constant `NAME := N` read as `global(NAME)`; two names may share a slot only
 if the doc comment says it `shares` it (`TRAP_LEN` and `PARSE_OK`).
 `77592931:bootstrap/tests/native_globals.rs` fails on two names in one slot, a slot
@@ -570,7 +570,7 @@ of the runtime of a program whose source mentions `spawn `, `par for` or
 - **Globals** 16–24: `TASKS` (the pool block), `MULTI` (1 once the pool
   exists: `alloc` then uses the thread's cache and takes `ALLOC_LOCK` only to refill it), `ALLOC_LOCK`, `OUT_LOCK`,
   `OUT_OWNER` and `OUT_DEPTH` (the reentrant output lock), `STACKS`. The image
-  has 74 slots (68 to 73 are named in compiler/rt/native: `BR_DICT`, `GPU_ST`, `LANE_ISA`, `TLS_TICKETS`, `DOTPROD_OK`, `POL_SPEC` (the `AIL_ALLOW` text, read once, #1769); 64–67 are unused scratch slots, which `tests/native/driver/mem_write_read` writes).
+  has 73 slots (68 to 72 are named in compiler/rt/native: `BR_DICT`, `GPU_ST`, `LANE_ISA`, `TLS_TICKETS`, `DOTPROD_OK`; 64–67 are unused scratch slots, which `tests/native/driver/mem_write_read` writes).
 - **Task record** (8-byte words): 0 state (0 queued or running, 2 done,
   3 trapped), 1 function id, 2 result, 3 next in the queue, 4–6 the trap's
   kind and operands, 7 its head string, 8 its operator, 9 its source
