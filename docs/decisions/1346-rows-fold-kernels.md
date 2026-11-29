@@ -33,6 +33,7 @@ half-precision scales a group, converts them and does the float arithmetic with 
   - `sx`, `cx`, `xs` hold a number for each group and token, at `group * k + token`, `k = sx.len() / groups`.
 - **The runtime body is AIL** in the new file `compiler/rt/native/rows.ail`, calling `rt.bblock_u4i8` and `rt.bmq_run`
   unchanged, so any kernel those dispatch to (sdot, VNNI, Metal later) is used with no change here.
+- **Assembled fold, one token, MLX** (`rt.vec_fold_mlx`, new files `compiler/x64/kernels_fold.ail` and `compiler/a64/kernels_fold.ail`, AIL definition in `rows.ail`): for `k == 1` the fold of two rows at a time is assembled on x86-64 (scalar AVX, two rows interleaved) and ARM64 (scalar `fmul`/`fadd`), with the scales widened in bulk by `vec_f16w` first. Same expressions and order as the AIL fold, so the same bits (checked on both targets, odd row counts included). On x86-64 the fold costs about 35% less than the AIL fold (1 plane, 2048 rows by 48 groups: kernel 217 us, whole call 410 us against 524 us with the caller's fold); it is still about as large as the kernel. A vector fold across rows needs strided gathers of the sums and scales and measured no cheaper on paper; the remaining cost is the widening and the serial adds.
 - Slices of a variable or a field as `w`, `sc`, `bi` are read in place. Traps are listed in `type.bytes.32` and `.33`.
 
 ## Rejected alternatives
