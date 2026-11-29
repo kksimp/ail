@@ -1,0 +1,135 @@
+## The multi-token Q4_0 block-sum kernel of `out.block_q4_0` (type.bytes.30, ADR 1344): `rt.vec_mq40` of
+## compiler/rt/native/bmq.ail, whose AIL body is its definition. rdi = p, rsi = x, rdx = d, rcx = nb, r8 = rows,
+## r9 = tw (4, 8 or 16).
+##
+## Tokens are in the lanes: 4 columns of every token are `4 * tw` contiguous bytes of `x` (one dword a token). For each
+## group of 4 columns the 4 weight bytes of a row are broadcast to every lane (`vpbroadcastd`), masked or shifted to
+## the nibbles 0..15 and multiplied into the activations in pairs (`vpmaddubsw`: a pair is at most 3840 in size, so
+## the eight groups of a block add in words without saturating, at most 30720). One `vpmaddwd` by ones widens the
+## words to the dword of a token; the activations summed the same way (`vpmaddubsw` by ones bytes, then `vpmaddwd` by
+## 8) are subtracted, which is the `- 8` of every nibble. Two rows share each load of the activations. A chunk is 8
+## tokens in a ymm register (`tw` 4 uses xmm, 16 two chunks). The dwords are stored sign-extended to 64 bits.
+## Registers: ymm15 = 0x0f bytes, ymm14 = one bytes, ymm13 = one words, ymm12 = eight words, ymm0..3 the word sums
+## of row r chunk c at `2 * r + c`, ymm4..5 activations, ymm6 weights, ymm8..9 temporaries, ymm10..11 activation sums.
+## r10 = bytes of a row of weights, rax = bytes of a row of sums.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_mq40_kernel(name str) bool
+    name == "rt.vec_mq40"
+
+## One block of `rows` (1 or 2) rows, `chunks` chunks of 8 tokens (`l` 1) or one of 4 (`l` 0), `tw` tokens.
+fn mq40_block(mut a Asm, l int, chunks int, rows int, tw int)
+    for r in 0..rows
+        for c in 0..chunks
+            a.vpxor(l, 2 * r + c, 2 * r + c, 2 * r + c)
+    for c in 0..chunks
+        a.vpxor(l, 10 + c, 10 + c, 10 + c)
+    for g in 0..8
+        for c in 0..chunks
+            a.vmovdqu_rm(l, 4 + c, at(RSI, g * tw * 4 + 32 * c))
+            a.vpmaddubsw(l, 8, 14, 4 + c)
+            a.vpaddw(l, 10 + c, 10 + c, 8)
+        for r in 0..rows
+            disp := 2 + 4 * (g % 4)
+            if r == 0
+                a.vpbroadcastd_m(l, 6, at(RDI, disp))
+            else
+                a.vpbroadcastd_m(l, 6, at_index(RDI, R10, 1, disp))
+            if g >= 4
+                a.vpsrld_i(l, 6, 6, 4)
+            a.vpand(l, 6, 6, 15)
+            for c in 0..chunks
+                a.vpmaddubsw(l, 8, 6, 4 + c)
+                a.vpaddw(l, 2 * r + c, 2 * r + c, 8)
+    for c in 0..chunks
+        a.vpmaddwd(l, 10 + c, 10 + c, 12)
+    for r in 0..rows
+        for c in 0..chunks
+            acc := 2 * r + c
+            a.vpmaddwd(l, acc, acc, 13)
+            a.vpsubd(l, acc, acc, 10 + c)
+            off := 64 * c
+            if r == 0
+                a.vpmovsxdq(8, acc)
+                a.vmovups_mr(at(RDX, off), 8)
+            else
+                a.vpmovsxdq(8, acc)
+                a.vmovups_mr(at_index(RDX, RAX, 1, off), 8)
+            if l == 1
+                a.vextracti128_hi(9, acc)
+                a.vpmovsxdq(9, 9)
+                if r == 0
+                    a.vmovups_mr(at(RDX, off + 32), 9)
+                else
+                    a.vmovups_mr(at_index(RDX, RAX, 1, off + 32), 9)
+
+## The loop over the rows in groups of `rows`, then over the `nb` blocks of each.
+fn mq40_rows(mut a Asm, l int, chunks int, rows int, tw int, done int)
+    top := a.label()
+    blk := a.label()
+    a.bind(top)
+    a.alu_ri("cmp", R8, rows)
+    a.jcc(CC_B, done)
+    a.mov_rr(R11, RCX)
+    a.bind(blk)
+    mq40_block(mut a, l, chunks, rows, tw)
+    a.alu_ri("add", RDI, 18)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", RDX, 8 * tw)
+    a.alu_ri("sub", R11, 1)
+    a.jcc(CC_NE, blk)
+    # back to the first block of the activations; on to the next group of rows
+    a.mov_rr(R11, RAX)
+    a.shift_ri("shl", R11, 2)
+    a.alu_rr("sub", RSI, R11)
+    if rows == 2
+        a.alu_rr("add", RDI, R10)
+        a.alu_rr("add", RDX, RAX)
+    a.alu_ri("sub", R8, rows)
+    a.jmp(top)
+
+pub fn gen_mq40_kernel(mut a Asm, name str)
+    if name != "rt.vec_mq40"
+        unreachable("x64: no kernel {name} yet")
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_ri(RAX, 72340172838076673)
+    a.vmovq_xr(14, RAX)
+    a.vpbroadcastq(14, 14)
+    a.mov_ri(RAX, 281479271743489)
+    a.vmovq_xr(13, RAX)
+    a.vpbroadcastq(13, 13)
+    a.mov_ri(RAX, 2251834173947912)
+    a.vmovq_xr(12, RAX)
+    a.vpbroadcastq(12, 12)
+    a.mov_rr(R10, RCX)
+    a.mov_rr(RAX, RCX)
+    a.alu_rr("add", RAX, RAX)
+    a.shift_ri("shl", R10, 4)
+    a.alu_rr("add", R10, RAX)
+    done := a.label()
+    p8 := a.label()
+    p16 := a.label()
+    a.alu_ri("cmp", R9, 8)
+    a.jcc(CC_E, p8)
+    a.alu_ri("cmp", R9, 16)
+    a.jcc(CC_E, p16)
+    mq40_path(mut a, 0, 1, 4, 5, done)
+    a.bind(p8)
+    mq40_path(mut a, 1, 1, 8, 6, done)
+    a.bind(p16)
+    mq40_path(mut a, 1, 2, 16, 7, done)
+    a.bind(done)
+    a.vzeroupper()
+    a.ret()
+
+## The code for one `tw`: rax = `nb << sh` (8 * tw bytes a block of sums), pairs of rows, then a last single row.
+fn mq40_path(mut a Asm, l int, chunks int, tw int, sh int, done int)
+    a.mov_rr(RAX, RCX)
+    a.shift_ri("shl", RAX, sh)
+    one := a.label()
+    mq40_rows(mut a, l, chunks, 2, tw, one)
+    a.bind(one)
+    mq40_rows(mut a, l, chunks, 1, tw, done)

@@ -1,0 +1,161 @@
+## The multi-token Q4_K block-sum kernel of `out.block_q4_k` (type.bytes.30, ADR 1344): `rt.vec_mq4k` of
+## compiler/rt/native/bmq.ail, whose AIL body is its definition and the reference of the bit-for-bit test.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_mq4k_kernel(name str) bool
+    name == "rt.vec_mq4k"
+
+## Four bytes of a block's 12 packed scale bytes in `first` and `lo`; the 6-bit scales (`mins` false) or mins of
+## sub-blocks 0 to 7 as eight bytes in rax (`bq_sm` of compiler/rt/native/bdot_q.ail, four bytes at a time).
+fn mq4k_unpack(mut a Asm, first int, lo int, mins bool)
+    a.mov_rr(RAX, first)
+    a.alu_ri("and", RAX, 1061109567)
+    if mins
+        a.shift_ri("shr", lo, 4)
+    a.alu_ri("and", lo, 252645135)
+    a.shift_ri("shr", first, 6)
+    a.alu_ri("and", first, 50529027)
+    a.shift_ri("shl", first, 4)
+    a.alu_rr("or", lo, first)
+    a.shift_ri("shl", lo, 32)
+    a.alu_rr("or", RAX, lo)
+
+## The sub-blocks' scales and mins of the super-block at `r10` as doublewords holding a number twice as two words,
+## scales at rsp + 0 and mins at rsp + 32 (uses rax, rcx, r9, xmm6 to xmm9).
+fn mq4k_scales(mut a Asm)
+    a.mov32_rm(R9, at(R10, 4))
+    a.mov32_rm(RCX, at(R10, 12))
+    mq4k_unpack(mut a, R9, RCX, false)
+    a.vmovq_xr(6, RAX)
+    a.mov32_rm(R9, at(R10, 8))
+    a.mov32_rm(RCX, at(R10, 12))
+    mq4k_unpack(mut a, R9, RCX, true)
+    a.vmovq_xr(8, RAX)
+    a.vint_rr(0, 2, 48, 6, 0, 6)
+    a.vint_rr(0, 1, 97, 7, 6, 6)
+    a.vint_rr(0, 1, 105, 6, 6, 6)
+    a.vmovups_mr128(at(RSP, 0), 7)
+    a.vmovups_mr128(at(RSP, 16), 6)
+    a.vint_rr(0, 2, 48, 8, 0, 8)
+    a.vint_rr(0, 1, 97, 9, 8, 8)
+    a.vint_rr(0, 1, 105, 8, 8, 8)
+    a.vmovups_mr128(at(RSP, 32), 9)
+    a.vmovups_mr128(at(RSP, 48), 8)
+
+## The body for `tw` tokens: `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of 8 tokens (1 or 2).
+fn mq4k_body(mut a Asm, l int, nch int, tw int)
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    # the sums of each sub-block's activations (words, pairs of columns), the same for every row: rsp + 64 + 64 j + 32 tc
+    for j in 0..8
+        for tc in 0..nch
+            for m in 0..8
+                x := at(RSI, (8 * j + m) * tw * 4 + 32 * tc)
+                if m == 0
+                    a.vpmaddubsw_m(l, 0, 14, x)
+                else
+                    a.vpmaddubsw_m(l, 1, 14, x)
+                    a.vpaddw(l, 0, 0, 1)
+            a.vmovdqu_mr(l, at(RSP, 64 + 64 * j + 32 * tc), 0)
+    a.mov_rr(R10, RDI)
+    a.mov_rr(R11, RDX)
+    a.mov_rm(R8, at(RSP, 576))
+    a.bind(rowtop)
+    mq4k_scales(mut a)
+    for tc in 0..nch
+        a.vpd_rrr(87, 8 + tc, 8 + tc, 8 + tc)
+        a.vpd_rrr(87, 10 + tc, 10 + tc, 10 + tc)
+    for c in 0..4
+        for m in 0..8
+            a.vpbroadcastd_m(l, 2, at(R10, 16 + 32 * c + 4 * m))
+            a.vpand(l, 3, 2, 15)
+            a.vpsrlw_i(l, 2, 2, 4)
+            a.vpand(l, 6, 2, 15)
+            for tc in 0..nch
+                lo := at(RSI, (8 * (2 * c) + m) * tw * 4 + 32 * tc)
+                hi := at(RSI, (8 * (2 * c + 1) + m) * tw * 4 + 32 * tc)
+                if m == 0
+                    a.vpmaddubsw_m(l, tc, 3, lo)
+                    a.vpmaddubsw_m(l, 4 + tc, 6, hi)
+                else
+                    a.vpmaddubsw_m(l, 7, 3, lo)
+                    a.vpaddw(l, tc, tc, 7)
+                    a.vpmaddubsw_m(l, 7, 6, hi)
+                    a.vpaddw(l, 4 + tc, 4 + tc, 7)
+        for h in 0..2
+            j := 2 * c + h
+            a.vpbroadcastd_m(l, 12, at(RSP, 4 * j))
+            a.vpbroadcastd_m(l, 13, at(RSP, 32 + 4 * j))
+            for tc in 0..nch
+                a.vpmaddwd(l, 7, 4 * h + tc, 12)
+                a.vpaddd(l, 8 + tc, 8 + tc, 7)
+                a.vpmaddwd_m(l, 7, 13, at(RSP, 64 + 64 * j + 32 * tc))
+                a.vpaddd(l, 10 + tc, 10 + tc, 7)
+    for h in 0..2
+        for tc in 0..nch
+            s := 8 + 2 * h + tc
+            o := 8 * tw * h + 64 * tc
+            a.vpmovsxdq_r(1, 12, s)
+            a.vmovdqu_mr(1, at(R11, o), 12)
+            if l == 1
+                a.vextracti128_i(13, s, 1)
+                a.vpmovsxdq_r(1, 13, 13)
+                a.vmovdqu_mr(1, at(R11, o + 32), 13)
+    a.alu_rm("add", R10, at(RSP, 584))
+    a.alu_rm("add", R11, at(RSP, 592))
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, 144)
+    a.alu_ri("add", RDX, 16 * tw)
+    a.alu_rm("add", RSI, at(RSP, 600))
+    a.alu_mi("sub", at(RSP, 608), 1)
+    a.jcc(CC_NE, top)
+    a.alu_ri("add", RSP, 640)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_mq4k(p, x, d, nb, rows, tw)` (rdi, rsi, rdx, rcx, r8, r9; `tw` 4, 8 or 16): for each of the `nb` 144-byte
+## super-blocks and the `rows` rows, the 64-bit `sumi` and `summs` of every token (lane) at
+## `d + 8 * (((r * nb + b) * 2 + h) * tw + l)`. The tokens are the vector lanes: four weight columns of a row are
+## broadcast (`vpbroadcastd`), split into low and high nibbles (`vpand`, `vpsrlw`; the unsigned weights are the first
+## operand of `vpmaddubsw`, a pair at most 15 * 128 * 2) and multiplied against the `tw * 4` activation bytes of the
+## same columns; eight such groups (a sub-block's 32 columns) stay under 8 * 3840 in a word lane (`vpaddw`), and
+## `vpmaddwd` by the scale as a pair of words widens and scales them into the doubleword lanes of `sumi` (ymm8 and 9).
+## The sums of the sub-block's activations, the same for every row, are made once a super-block (`vpmaddubsw` by one
+## bytes) into the frame at rsp + 64 and multiplied by the mins into `summs` (ymm10 and 11). Frame: scales and mins
+## 64 bytes, activation sums 512, then rows, row stride, output row stride, activation block stride, blocks left.
+## ymm14 = one bytes, ymm15 = 0x0f bytes.
+pub fn gen_mq4k_kernel(mut a Asm, name str)
+    if name != "rt.vec_mq4k"
+        unreachable("x64: no kernel {name}")
+    a.alu_ri("sub", RSP, 640)
+    a.mov_mr(at(RSP, 576), R8)
+    a.mov_mr(at(RSP, 608), RCX)
+    a.imul_rri(RAX, RCX, 144)
+    a.mov_mr(at(RSP, 584), RAX)
+    a.mov_rr(RAX, RCX)
+    a.imul_rr(RAX, R9)
+    a.shift_ri("shl", RAX, 4)
+    a.mov_mr(at(RSP, 592), RAX)
+    a.mov_rr(RAX, R9)
+    a.shift_ri("shl", RAX, 8)
+    a.mov_mr(at(RSP, 600), RAX)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_ri(RAX, 72340172838076673)
+    a.vmovq_xr(14, RAX)
+    a.vpbroadcastq(14, 14)
+    l16 := a.label()
+    l8 := a.label()
+    a.alu_ri("cmp", R9, 16)
+    a.jcc(CC_E, l16)
+    a.alu_ri("cmp", R9, 8)
+    a.jcc(CC_E, l8)
+    mq4k_body(mut a, 0, 1, 4)
+    a.bind(l8)
+    mq4k_body(mut a, 1, 1, 8)
+    a.bind(l16)
+    mq4k_body(mut a, 1, 2, 16)
