@@ -1,0 +1,40 @@
+# conc.par.24: blocks of 232 to 8192 bytes (lists of 30 to 1000 elements, task records)
+# come from the running thread's own cache once a refill has filled it, with no lock.
+# Tasks build and drop many such lists, the main thread keeps a large one alive across
+# the collections they set off, and the results are the sequential ones.
+fn row(i int, n int) float
+    mut v := List[float]()
+    for k in 0..n
+        v.push((k % 7).to_float() + i.to_float())
+    mut a := 0.0
+    for x in v
+        a += x
+    a
+
+fn rows(seed int, rounds int) float
+    mut keep := List[List[int]]()
+    for j in 0..40
+        mut r := List[int]()
+        for k in 0..64
+            r.push(seed + j * k)
+        keep.push(r)
+    mut total := 0.0
+    for r in 0..rounds
+        total += row(seed + r, 30 + r % 200)
+    mut kept := 0
+    for r in keep
+        kept += r[63]
+    total + kept.to_float()
+
+fn main()
+    big := [row(i, 100) for i in 0..20000]
+    mut out := [0.0 for _ in 0..16]
+    par for i in 0..16
+        out[i] = rows(i, 3000)
+    print(out)
+    mut sum := 0.0
+    for x in big
+        sum += x
+    print(sum)
+    sizes := [row(1, 29), row(1, 30), row(1, 31), row(1, 1000), row(1, 1020), row(1, 1100)]
+    print(sizes)

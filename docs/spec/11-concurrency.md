@@ -866,14 +866,15 @@ The chunks of a region are not queued one by one: a task record holds each, and 
 worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
 counter. The main thread runs chunks as one more worker and waits only when none is left, and the
 last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
-worker with nothing to run looks at the queue for 100 microseconds before it sleeps, when a region
-began or ended within the last 500 microseconds; an idle program sleeps at once and uses no
-processor time. This changes how long a region takes and nothing else: the chunks, their order
+worker with nothing to run looks at the queue for 200 microseconds before it sleeps, when the
+previous region ended within the last 500 microseconds (the workers of a pool with fewer cores than
+workers, the last one, sleep at once); an idle program sleeps at once and uses no processor time.
+A region reads no clock on the way in, and a spinning thread reads it once in 256 looks. This changes how long a region takes and nothing else: the chunks, their order
 and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
 is reported after the chunks before it ended, so it is still the trap of the first failing
 iteration in order. A region of a split loop (`conc.par.20`) is the exception: the main thread
 runs no chunk of it, because after a trap the block must run in order, for the tail's output before
-the trap. *(ADR 1327)*
+the trap. *(ADR 1327, ADR 1348)*
 
 ```ail rules=conc.par.22
 fn main()
@@ -896,6 +897,31 @@ per iteration, and tries all again every 512 runs. On macOS the first workers, u
 performance cores the main thread leaves, run at the interactive quality-of-service class and the
 others at a lower one. Only the time of a region changes: results, traps and effects are those of
 `conc.par.1`. *(ADR 1327, amended)*
+
+
+**conc.par.24** — A block of 232 to 8192 bytes (a list of 30 to 1000 numbers, a task record) a
+task allocates comes from the running thread's own cache, as a small block does (ADR 0943),
+and no lock is taken once a refill has put blocks in it; a refill takes up to 16 KiB of such blocks
+at a time. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
+is as large as the performance cores, and its workers ask for the interactive quality of service.
+This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348)*
+
+```ail rules=conc.par.24
+fn row(i int, n int) float
+    mut v := List[float]()
+    for k in 0..n
+        v.push((k % 7).to_float() + i.to_float())
+    mut a := 0.0
+    for x in v
+        a += x
+    a
+
+fn main()
+    mut out := [0.0 for _ in 0..8]
+    par for i in 0..8
+        out[i] = row(i, 96)
+    print(out)
+```
 
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
