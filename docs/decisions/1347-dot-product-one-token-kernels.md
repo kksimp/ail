@@ -36,7 +36,7 @@ sum a block.
   4) on Linux x86-64, once, and keeps the answer in global slot 72 (`DOTPROD_OK`): on Linux `dotprod_ok` walks the auxiliary
   vector, and a row of `sums_q4_0` is worth less than that. `LANE_ISA` (slot 70) was not reused: its probe runs only in
   programs that use `ldot4`. `RT_GLOBALS` is 73. Block sums with groups that are not a multiple of 16 bytes keep their
-  earlier paths. Windows keeps the earlier kernels.
+  earlier paths. Windows x86-64 joined later (see the amendments).
 
 ## Rejected alternatives
 
