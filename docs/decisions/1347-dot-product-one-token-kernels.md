@@ -93,3 +93,10 @@ target (native-abi.md §1, ADR 0385), and the Win64 adapters of `extern` calls a
 a kernel needs nothing Windows-specific. The kernels that work in xmm8 to xmm13 get the save and restore entry of
 compiler/x64/kernels_save.ail (kksimp/ail#1726); the seven multi-token `_dp` kernels and their `_dz` forms are listed there.
 `dp_ok` runs `rt.vnni_ok` on Linux and Windows x86-64 (`target()` 0 and 3). Not run on Windows hardware.
+
+### General dots
+
+`bytes.dot_u8i8`, `dot_i8` and `dot_u4i8` (type.bytes.19, type.bytes.23) have x86-64 `_dp` and `_dz` kernels too
+(compiler/x64/kernels_dp2.ail): `vpdpbusd` replaces the widening and `vpmaddwd`; `dot_i8` biases `p` by 0x80 and takes
+`128 * sum(q)` off; `dot_u8i8` runs four accumulators. They use ymm0 to ymm7 only. Cloud Xeon, `tools/perfbench/micro/dot_u4.ail`,
+4096 bytes: `dot_u8i8` 41.6 to 81.1 Gweights/s; `dot_u4i8` unchanged at large sizes (40 and 38) and 30 to 37 at 512 bytes.

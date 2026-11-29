@@ -84,3 +84,50 @@ fn vec_blk_u4i8_16_dz(blk int)
 
 fn vec_q80_dz(p int, q int, nb int, out int)
     vec_q80(p, q, nb, out)
+
+## The VNNI forms of the general dot kernels (x86-64 only; `x86_dp`, `dp_z`): the same definitions as `vec_dot_*`.
+fn vec_dot_i8_dp(p int, q int, n int) int
+    vec_dot_i8(p, q, n)
+
+fn vec_dot_u8i8_dp(p int, q int, n int) int
+    vec_dot_u8i8(p, q, n)
+
+fn vec_dot_u4i8_dp(p int, q int, n int, h int) int
+    vec_dot_u4i8(p, q, n, h)
+
+fn vec_dot_i8_dz(p int, q int, n int) int
+    vec_dot_i8(p, q, n)
+
+fn vec_dot_u8i8_dz(p int, q int, n int) int
+    vec_dot_u8i8(p, q, n)
+
+fn vec_dot_u4i8_dz(p int, q int, n int, h int) int
+    vec_dot_u4i8(p, q, n, h)
+
+## True on x86-64 (Linux or Windows) when the VNNI kernels may run: `dp_ok` is also true on ARM64, where there are no such
+## kernels.
+fn x86_dp() bool
+    t := target()
+    (t == 0 or t == 3) and dp_ok()
+
+## The general dot kernels by the CPU: the `_dz` form with AVX512-VNNI only, the `_dp` form with AVX-VNNI, else the AVX2 or `sdot`-free kernel.
+fn dot_i8_k(p int, q int, n int) int
+    if dp_z()
+        return vec_dot_i8_dz(p, q, n)
+    if x86_dp()
+        return vec_dot_i8_dp(p, q, n)
+    vec_dot_i8(p, q, n)
+
+fn dot_u8i8_k(p int, q int, n int) int
+    if dp_z()
+        return vec_dot_u8i8_dz(p, q, n)
+    if x86_dp()
+        return vec_dot_u8i8_dp(p, q, n)
+    vec_dot_u8i8(p, q, n)
+
+fn dot_u4i8_k(p int, q int, n int, h int) int
+    if dp_z()
+        return vec_dot_u4i8_dz(p, q, n, h)
+    if x86_dp()
+        return vec_dot_u4i8_dp(p, q, n, h)
+    vec_dot_u4i8(p, q, n, h)
