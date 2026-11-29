@@ -1,0 +1,184 @@
+# ADR 1361: the decode-step methods against the loops a caller writes, at the sizes of a 28-layer model with 12 query
+# heads, 2 key and value heads of 128 numbers, 1536 features, 8960 hidden features: ns per call, best of 300.
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn halves(n int) bytes
+    mut out := List[u8]()
+    for i in 0..n
+        out.push_f16_le(((i * 7) % 11).to_float() * 0.25 - 1.0)
+    bytes.from_list(out)
+
+## Six query heads share one key and value head (12 query heads, 2 key heads), 512 positions.
+fn sc_loop(q List[float], kc bytes) float
+    mut sc := List[float]()
+    for j in 0..6
+        for t in 0..512
+            b := 2 * (t * 2 + 1) * 128
+            sc.push(q[(6 + j) * 128..(7 + j) * 128].dot_f16_le(kc[b..b + 256]) * 0.088)
+    sc[3]
+
+fn sc_new(q List[float], kc bytes) float
+    mut sc := List[float]()
+    sc.scores_f16(q, 6 * 128, 6, kc, 256, 512, 128, 512, 0.088)
+    sc[3]
+
+fn sm_loop(base List[float]) float
+    mut tot := 0.0
+    for j in 0..6
+        mut sc := base[j * 512..(j + 1) * 512]
+        mut mx := -1.0e300
+        for s in sc
+            if s > mx
+                mx = s
+        mut sum := 0.0
+        for t in 0..512
+            e := (sc[t] - mx).exp()
+            sc[t] = e
+            sum += e
+        wt := [sc[t] / sum for t in 0..512]
+        tot += wt[3]
+    tot
+
+fn sm_new(base List[float]) float
+    mut sc := base.slice(0)
+    sc.softmax_rows(512)
+    sc[3]
+
+fn mx_loop(wt List[float], vc bytes) float
+    mut out := [0.0 for _i in 0..6 * 128]
+    for j in 0..6
+        for i in 0..128
+            b := 2 * (128 + i) * 512
+            out[j * 128 + i] += wt[j * 512..(j + 1) * 512].dot_f16_le(vc[b..b + 1024])
+    out[3]
+
+fn mx_new(wt List[float], vc bytes) float
+    mut out := [0.0 for _i in 0..6 * 128]
+    out.mix_f16(wt, 0, 512, 6, vc, 2 * 128 * 512, 512)
+    out[3]
+
+fn rms_loop(x List[float], w List[float]) float
+    mut ss := 0.0
+    for v in x
+        ss += v * v
+    k := 1.0 / (ss / 1536.0 + 0.00001).sqrt()
+    y := [x[i] * k * w[i] for i in 0..1536]
+    y[3]
+
+fn rms_new(x List[float], w List[float]) float
+    y := x.rms_norm(w, 0.00001)
+    y[3]
+
+fn rope_loop(v0 List[float], cs List[float], sn List[float]) float
+    mut v := v0.slice(0)
+    for h in 0..14
+        b := h * 128
+        for i in 0..64
+            a := v[b + i]
+            c := v[b + i + 64]
+            v[b + i] = a * cs[i] - c * sn[i]
+            v[b + i + 64] = c * cs[i] + a * sn[i]
+    v[3]
+
+fn rope_new(v0 List[float], cs List[float], sn List[float]) float
+    mut v := v0.slice(0)
+    v.rope(14, 128, cs, sn)
+    v[3]
+
+fn sw_loop(g List[float], u List[float]) float
+    y := [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..8960]
+    y[3]
+
+fn sw_new(g List[float], u List[float]) float
+    y := g.silu_mul(u, 0, 8960)
+    y[3]
+
+fn main()
+    q := fl(128 * 12, 3)
+    kc := halves(512 * 2 * 128)
+    vc := halves(2 * 128 * 512)
+    base := fl(6 * 512, 4)
+    wt := fl(6 * 512, 6)
+    x := fl(1536, 3)
+    w := fl(1536, 5)
+    cs := fl(64, 2)
+    sn := fl(64, 9)
+    v0 := fl(14 * 128, 7)
+    g := fl(8960, 1)
+    u := fl(8960, 4)
+    mut sink := 0.0
+    mut b565802 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += sc_loop(q, kc)
+        b565802 = b565802.min(time.mono_ns() - t0)
+    print("scores, caller loop (6 heads, 512 positions): {b565802} ns")
+    mut b790811 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += sc_new(q, kc)
+        b790811 = b790811.min(time.mono_ns() - t0)
+    print("scores, scores_f16: {b790811} ns")
+    mut b921550 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += sm_loop(base)
+        b921550 = b921550.min(time.mono_ns() - t0)
+    print("softmax, caller loop (6 rows of 512): {b921550} ns")
+    mut b896617 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += sm_new(base)
+        b896617 = b896617.min(time.mono_ns() - t0)
+    print("softmax, softmax_rows: {b896617} ns")
+    mut b296809 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += mx_loop(wt, vc)
+        b296809 = b296809.min(time.mono_ns() - t0)
+    print("mix, caller loop (6 heads, 128 rows of 512): {b296809} ns")
+    mut b296911 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += mx_new(wt, vc)
+        b296911 = b296911.min(time.mono_ns() - t0)
+    print("mix, mix_f16: {b296911} ns")
+    mut b884757 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += rms_loop(x, w)
+        b884757 = b884757.min(time.mono_ns() - t0)
+    print("rms, caller loop (1536): {b884757} ns")
+    mut b464923 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += rms_new(x, w)
+        b464923 = b464923.min(time.mono_ns() - t0)
+    print("rms, rms_norm: {b464923} ns")
+    mut b862851 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += rope_loop(v0, cs, sn)
+        b862851 = b862851.min(time.mono_ns() - t0)
+    print("rope, caller loop (14 heads of 128): {b862851} ns")
+    mut b625601 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += rope_new(v0, cs, sn)
+        b625601 = b625601.min(time.mono_ns() - t0)
+    print("rope, rope: {b625601} ns")
+    mut b703136 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += sw_loop(g, u)
+        b703136 = b703136.min(time.mono_ns() - t0)
+    print("swiglu, caller loop (8960): {b703136} ns")
+    mut b930590 := 1000000000000
+    for _r in 0..300
+        t0 := time.mono_ns()
+        sink += sw_new(g, u)
+        b930590 = b930590.min(time.mono_ns() - t0)
+    print("swiglu, silu_mul: {b930590} ns")
+    print("{sink}")

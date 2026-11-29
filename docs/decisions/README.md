@@ -1128,5 +1128,8 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1347](1347-dot-product-one-token-kernels.md) | `sdot` and AVX-VNNI forms of the one-token and few-token block-sum kernels *(delegated)* | Accepted | 2026-11-29 |
 | [1348](1348-par-region-cache-and-spin.md) | Cheaper par regions, part 2: mid-size blocks from the thread cache, no clock on the way in, a spin that outlasts the gap, P-core pool on Apple Silicon (`conc.par.22`, `conc.par.24`) *(delegated)* | Accepted | 2026-11-29 |
 | [1349](1349-gpu-integer-kernels.md) | Integer kernels on Metal: `block_u4i8` as a `std.gpu` dispatch *(delegated)* | Accepted | 2026-11-29 |
-| [1352](1352-gpu-quant-kernels.md) | Q4_0, Q8_0 and Q4_K kernels on Metal as `std.gpu.quant` *(delegated)* | Accepted | 2026-11-29 |
 | [1350](1350-k-quant-block-sums.md) | `sums_q6_k`, `sums_q5_k`, `sums_q3_k`, `sums_q2_k` and the matching `block_*`: the block sums of the remaining GGUF K formats, read in place (`type.bytes.34`, `type.bytes.35`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1352](1352-gpu-quant-kernels.md) | Q4_0, Q8_0 and Q4_K kernels on Metal as `std.gpu.quant` *(delegated)* | Accepted | 2026-11-29 |
+| [1359](1359-mid-size-blocks-in-spans.md) | Native heap: blocks of 8 to 14 KB come from three mid-size classes packed in spans of 5, 3 and 7 pages instead of one block to a 17 KB page (`matmul1400` 62 to 51 MB, same speed) *(delegated)* | Accepted | 2026-11-29 |
+| [1360](1360-slice-views.md) | A slice bound to a local is read in place when its only uses are `len` and kernel operands (`type.bytes.4`, `type.coll.4`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1361](1361-decode-step-kernels.md) | Decode-step kernels: `scores_f16`, `softmax_rows`, `mix_f16`, `rms_norm`, `rope`, `silu_mul` and a two-head half-precision dot kernel (`type.bytes.38`, `type.bytes.39`), experimental *(delegated)* | Accepted | 2026-11-29 |
