@@ -55,43 +55,51 @@ LANE_ISA := 70
 ## Probe the CPU once and cache the answer in `LANE_ISA`. CPUID leaf 7, sub-leaf 1, eax bit 4 is AVX-VNNI; the leaf
 ## and sub-leaf are checked to exist first. The registers CPUID uses are saved, so the value of every vector and
 ## integer register is the same after it, and the flags are all it changes. Every thread that probes stores the same value.
-fn Gen.lane_isa_probe(mut self)
+pub fn lane_isa_probe(mut a Asm)
     flag := at_sym("globals", 8 * LANE_ISA)
-    known := self.a.label()
-    no_vnni := self.a.label()
-    done := self.a.label()
-    self.a.alu_mi("cmp", flag, 0)
-    self.a.jcc(CC_NE, known)
+    known := a.label()
+    no_vnni := a.label()
+    done := a.label()
+    a.alu_mi("cmp", flag, 0)
+    a.jcc(CC_NE, known)
     for r in [RAX, RBX, RCX, RDX]
-        self.a.push(r)
-    self.a.mov_ri(RAX, 0)
-    self.a.cpuid()
-    self.a.alu_ri("cmp", RAX, 7)
-    self.a.jcc(CC_B, no_vnni)
-    self.a.mov_ri(RAX, 7)
-    self.a.mov_ri(RCX, 0)
-    self.a.cpuid()
-    self.a.alu_ri("cmp", RAX, 1)
-    self.a.jcc(CC_B, no_vnni)
-    self.a.mov_ri(RAX, 7)
-    self.a.mov_ri(RCX, 1)
-    self.a.cpuid()
-    self.a.alu_ri("and", RAX, 16)
-    self.a.jcc(CC_E, no_vnni)
-    self.a.mov_mi(flag, 1)
-    self.a.jmp(done)
-    self.a.bind(no_vnni)
-    self.a.mov_mi(flag, 2)
-    self.a.bind(done)
+        a.push(r)
+    a.mov_ri(RAX, 0)
+    a.cpuid()
+    a.alu_ri("cmp", RAX, 7)
+    a.jcc(CC_B, no_vnni)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 0)
+    a.cpuid()
+    a.alu_ri("cmp", RAX, 1)
+    a.jcc(CC_B, no_vnni)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 1)
+    a.cpuid()
+    a.alu_ri("and", RAX, 16)
+    a.jcc(CC_E, no_vnni)
+    a.mov_mi(flag, 1)
+    a.jmp(done)
+    a.bind(no_vnni)
+    a.mov_mi(flag, 2)
+    a.bind(done)
     for r in [RDX, RCX, RBX, RAX]
-        self.a.pop(r)
-    self.a.bind(known)
+        a.pop(r)
+    a.bind(known)
+
+## True when the module has an `ldot4`: its `_start` then runs `lane_isa_probe` once, so no `ldot4` tests for it.
+pub fn uses_ldot4(m mir.Module) bool
+    for f in m.funcs
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "ldot4"
+                    return true
+    false
 
 ## `ldot4` (std.lane.10): the AVX-VNNI form `vpdpbusd` where `LANE_ISA` says it exists, else the widening form.
 ## `vpdpbusd` adds the four products of each lane's bytes (`a` unsigned, `b` signed) to the 32-bit lane of its
 ## destination, wrapping, which is the AIL body's result bit for bit.
 fn Gen.lane_dot4(mut self, i mir.Inst)
-    self.lane_isa_probe()
     slow := self.a.label()
     done := self.a.label()
     self.a.alu_mi("cmp", at_sym("globals", 8 * LANE_ISA), 1)
@@ -109,7 +117,16 @@ fn Gen.lane_dot4_vnni(mut self, i mir.Inst)
     ra := self.lane_reg(i.arg(0))
     if d == pa or d == pb
         # The destination is also an operand: accumulate in a spare register and move the result.
-        t := self.lane_spares(1, [pa, pb, ra, d])
+        # The scratch registers X0 and X1 are free unless an operand was loaded into them: no save and restore then.
+        mut free := -1
+        for c in [X0, X1]
+            if free < 0 and c != pa and c != pb and c != ra and c != d
+                free = c
+        mut t := List[int]()
+        if free >= 0
+            t.push(free)
+        else
+            t = self.lane_spares(1, [pa, pb, ra, d])
         if ra >= 0
             self.a.vmovdqa_rr(1, t[0], ra)
         else
@@ -117,7 +134,8 @@ fn Gen.lane_dot4_vnni(mut self, i mir.Inst)
         self.a.vpdpbusd(1, t[0], pa, pb)
         self.a.vmovdqa_rr(1, d, t[0])
         self.put_vec(i.dst, d)
-        self.lane_release(t)
+        if free < 0
+            self.lane_release(t)
         return
     if d != ra
         if ra >= 0
