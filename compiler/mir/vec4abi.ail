@@ -1,0 +1,170 @@
+## Vector arguments and results by hidden pointer (ADR 1332, native.vec.8). The backends have no vector argument
+## or result registers, so after inlining every `Vec2` or `Vec4` that crosses a call is passed through memory, the
+## same on every target:
+##
+## - a parameter of vector type becomes an `int` parameter, the address of a buffer, and the entry block loads the
+##   vector from it (`vldx` with a byte index, `imm` 1);
+## - a result of vector type becomes one more `int` parameter, at the end, the address to write it to; the callee
+##   stores it (`vstx`) before each `return`, and its own result is `Unit`;
+## - a `call` or `icall` gives each vector argument and each vector result a buffer in its frame (`salloc`), stores
+##   the arguments into theirs before the call and loads the result from its own after it.
+##
+## The conversion follows from the types of the operands alone, so an indirect call and the function it reaches
+## agree without either one knowing the other. `main` and the runtime (`rt.`) are never converted: no vector
+## crosses their boundary. A callee that a loop jumps back to the entry of gets a new entry block first.
+## `AIL_OPT_OFF=vec4abi` is not a switch: without the pass a vector call would not compile.
+
+## The bytes a vector takes in memory.
+fn abi_bytes(t Ty) int
+    if t.is_vec4()
+        return 32
+    16
+
+fn abi_val(mut f Func, t Ty) int
+    f.vals.push(t)
+    f.names.push("")
+    f.vals.len() - 1
+
+fn abi_const0(mut f Func, mut out List[Inst]) int
+    z := abi_val(mut f, Ty.Int)
+    mut c := inst(z, "const", [])
+    c.imm = 0
+    out.push(c)
+    z
+
+## `vldx dst, ptr[0]`: the vector at the address in `ptr`.
+fn abi_load(mut f Func, mut out List[Inst], dst int, ptr int)
+    z := abi_const0(mut f, mut out)
+    mut ld := inst(dst, "vldx", [ptr, z])
+    ld.imm = 1
+    out.push(ld)
+
+## `vstx ptr[0], v`.
+fn abi_store(mut f Func, mut out List[Inst], ptr int, v int)
+    z := abi_const0(mut f, mut out)
+    mut st := inst(-1, "vstx", [ptr, z, v])
+    st.imm = 1
+    out.push(st)
+
+fn abi_buffer(mut f Func, mut out List[Inst], t Ty) int
+    o := abi_val(mut f, Ty.Int)
+    mut sa := inst(o, "salloc", [])
+    sa.imm = abi_bytes(t)
+    out.push(sa)
+    o
+
+## Whether a function takes or returns a vector.
+fn abi_takes(f Func) bool
+    if f.ret.is_vec()
+        return true
+    for p in f.params
+        if f.vals[p].is_vec()
+            return true
+    false
+
+pub fn vec4_abi(mut m Module)
+    for k in 0..m.funcs.len()
+        mut f := m.funcs[k]
+        abi_calls(mut f)
+        if f.name != "main" and not f.name.starts_with("rt.") and abi_takes(f)
+            abi_callee(mut f)
+        m.funcs[k] = f
+
+## Each `call` and `icall` with a vector operand or result.
+fn abi_calls(mut f Func)
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        mut changed := false
+        for i in f.blocks[b].insts
+            if i.op != "call" and i.op != "icall"
+                out.push(i)
+                continue
+            mut args := i.operands()
+            mut some := i.dst >= 0 and f.vals[i.dst].is_vec()
+            for a in args
+                if a >= 0 and f.vals[a].is_vec()
+                    some = true
+            if not some
+                out.push(i)
+                continue
+            changed = true
+            for j in 0..args.len()
+                a := args[j]
+                if a >= 0 and f.vals[a].is_vec()
+                    o := abi_buffer(mut f, mut out, f.vals[a])
+                    abi_store(mut f, mut out, o, a)
+                    args[j] = o
+            mut after := List[Inst]()
+            mut c := i
+            if i.dst >= 0 and f.vals[i.dst].is_vec()
+                o := abi_buffer(mut f, mut out, f.vals[i.dst])
+                args.push(o)
+                abi_load(mut f, mut after, i.dst, o)
+                c = i.with_args(args)
+                c.dst = -1
+            else
+                c = i.with_args(args)
+            out.push(c)
+            out.extend(after)
+        if changed
+            f.blocks[b].insts = out
+
+## Give `f` its pointer parameters and result pointer.
+fn abi_callee(mut f Func)
+    mut back := false
+    for blk in f.blocks
+        for t in blk.term.targets
+            if t == 0
+                back = true
+    # The parameters as the entry receives them: a vector as the address of one.
+    mut head := List[int]()
+    mut loads := List[Inst]()
+    mut pass := List[int]()
+    for p in f.params
+        if f.vals[p].is_vec()
+            q := abi_val(mut f, Ty.Int)
+            head.push(q)
+            if back
+                v := abi_val(mut f, f.vals[p])
+                abi_load(mut f, mut loads, v, q)
+                pass.push(v)
+            else
+                abi_load(mut f, mut loads, p, q)
+        else
+            if back
+                q := abi_val(mut f, f.vals[p])
+                head.push(q)
+                pass.push(q)
+            else
+                head.push(p)
+    mut out := -1
+    if f.ret.is_vec()
+        out = abi_val(mut f, Ty.Int)
+        head.push(out)
+    ret_t := f.ret
+    if back
+        # A new entry block: the old one stays a loop header.
+        for b in 0..f.blocks.len()
+            for e in 0..f.blocks[b].term.targets.len()
+                f.blocks[b].term.targets[e] += 1
+        entry := Block(params: head, insts: loads, term: jump_to(1, pass))
+        mut blocks := [entry]
+        blocks.extend(f.blocks)
+        f.blocks = blocks
+    else
+        mut insts := loads
+        insts.extend(f.blocks[0].insts)
+        f.blocks[0].insts = insts
+        f.blocks[0].params = head
+    f.params = head
+    if ret_t.is_vec()
+        for b in 0..f.blocks.len()
+            if f.blocks[b].term.kind == "return"
+                v := f.blocks[b].term.value
+                mut tail := List[Inst]()
+                abi_store(mut f, mut tail, out, v)
+                mut insts := f.blocks[b].insts
+                insts.extend(tail)
+                f.blocks[b].insts = insts
+                f.blocks[b].term = return_of(-1)
+        f.ret = Ty.Unit
