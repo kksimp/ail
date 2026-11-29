@@ -1,0 +1,141 @@
+# type.bytes.36 and type.bytes.37 (ADR 1353): the decode-step methods are bit for bit the loops a caller writes with
+# `dot_f16_le`, `exp`, and plain arithmetic, apart from `rms_norm`, whose sum of squares is `dot`'s.
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+## `n` half-precision numbers, with a subnormal, a negative, a zero and a large one among them.
+fn halves(n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    mut out := List[u8]()
+    for i in 0..n
+        out.push_f16_le(pool[(i * 7 + seed) % pool.len()])
+    bytes.from_list(out)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+fn check(what str, ok bool)
+    print("{what}: {if ok then "same" else "DIFFERENT"}")
+
+fn scores_case(hd int, n int, step int, kb int, rep int)
+    q := fl(rep * hd + 5, 3)
+    kc := halves(kb + step * n + 2 * hd, 2)
+    mut got := [0.25, 0.5]
+    got.scores_f16(q, 5, rep, kc, kb, step, hd, n, 0.125)
+    mut want := [0.25, 0.5]
+    for j in 0..rep
+        for t in 0..n
+            b := kb + t * step
+            want.push(q[5 + j * hd..5 + (j + 1) * hd].dot_f16_le(kc[b..b + 2 * hd]) * 0.125)
+    check("scores hd {hd} n {n} step {step} rep {rep}", same(got, want))
+
+## Rows of `w`: each is `exp(x - top) / total`, with `top` the largest and `total` the sum in order.
+fn softmax_case(rows int, w int)
+    mut got := fl(rows * w, 4)
+    got.softmax_rows(w)
+    xs := fl(rows * w, 4)
+    mut want := List[float]()
+    for r in 0..rows
+        mut mx := -1.0e300
+        for i in 0..w
+            if xs[r * w + i] > mx
+                mx = xs[r * w + i]
+        mut sum := 0.0
+        mut e := List[float]()
+        for i in 0..w
+            e.push((xs[r * w + i] - mx).exp())
+            sum += e[e.len() - 1]
+        for v in e
+            want.push(v / sum)
+    check("softmax {rows} x {w}", same(got, want))
+
+## Scores far apart: the small ones underflow to zero, the shift by the largest keeps the large ones finite.
+fn softmax_wide()
+    xs := [0.0, -800.0, -1000.0, 5.0, 745.0, -745.0, 710.0]
+    mut got := xs.slice(0)
+    got.softmax_rows(7)
+    mut mx := -1.0e300
+    for s in xs
+        if s > mx
+            mx = s
+    mut sum := 0.0
+    mut e := List[float]()
+    for s in xs
+        e.push((s - mx).exp())
+        sum += e[e.len() - 1]
+    want := [v / sum for v in e]
+    check("softmax wide", same(got, want))
+
+fn mix_case(m int, vrow int, t0 int, vb int, rep int, wstride int)
+    wt := fl(t0 + (rep - 1) * wstride + vrow + 3, 6)
+    vc := halves(vb + 2 * m * vrow, 5)
+    mut got := fl(rep * m, 8)
+    got.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)
+    mut want := fl(rep * m, 8)
+    for j in 0..rep
+        for i in 0..m
+            b := vb + 2 * i * vrow
+            w0 := t0 + j * wstride
+            want[j * m + i] += wt[w0..w0 + vrow].dot_f16_le(vc[b..b + 2 * vrow])
+    check("mix {rep} x {m} x {vrow}", same(got, want))
+
+fn rms_case(n int)
+    x := fl(n, 3)
+    w := fl(n, 5)
+    got := x.rms_norm(w, 0.00001)
+    k := 1.0 / (x.dot(x) / n.to_float() + 0.00001).sqrt()
+    want := [x[i] * k * w[i] for i in 0..n]
+    check("rms {n}", same(got, want))
+
+fn rope_case(nh int, hd int)
+    cs := fl(hd / 2, 2)
+    sn := fl(hd / 2, 9)
+    mut got := fl(nh * hd + 3, 7)
+    got.rope(nh, hd, cs, sn)
+    mut want := fl(nh * hd + 3, 7)
+    half := hd / 2
+    for h in 0..nh
+        b := h * hd
+        for i in 0..half
+            a := want[b + i]
+            c := want[b + i + half]
+            want[b + i] = a * cs[i] - c * sn[i]
+            want[b + i + half] = c * cs[i] + a * sn[i]
+    check("rope {nh} x {hd}", same(got, want))
+
+fn silu_case(n int, a int, b int)
+    g := fl(n, 1)
+    u := fl(n, 4)
+    got := g.silu_mul(u, a, b)
+    want := [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in a..b]
+    check("silu {n} {a}..{b}", same(got, want))
+
+fn main()
+    for hd in [1, 2, 15, 16, 17, 64, 128]
+        for rep in [1, 2, 3, 6]
+            scores_case(hd, 5, 2 * hd + 6, 4, rep)
+    scores_case(8, 0, 16, 0, 2)
+    scores_case(32, 300, 64, 0, 6)
+    for rows in [0, 1, 2, 5]
+        for w in [1, 2, 3, 4, 5, 7, 31, 64, 300]
+            softmax_case(rows, w)
+    softmax_wide()
+    for m in [0, 1, 3, 8]
+        for vrow in [1, 15, 16, 33, 64]
+            for rep in [1, 2, 3, 6]
+                mix_case(m, vrow, 2, 6, rep, vrow + 3)
+    for n in [0, 1, 3, 16, 17, 100, 1536]
+        rms_case(n)
+    for nh in [0, 1, 2, 5]
+        for hd in [2, 4, 6, 16, 18, 64, 128]
+            rope_case(nh, hd)
+    silu_case(70, 0, 70)
+    silu_case(70, 3, 66)
+    silu_case(70, 5, 5)
+    silu_case(9, 0, 9)

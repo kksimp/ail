@@ -1,0 +1,262 @@
+## Decode-step kernels of a language model on the CPU (type.bytes.36 and type.bytes.37, ADR 1353): attention over a
+## half-precision key and value cache, `softmax`, RMS norm, rotary embeddings and SwiGLU, on `List[float]`.
+##
+## Nothing here has an arithmetic of its own. Every number is made by a function that already gives the same bits
+## on x86-64 and ARM64: `list_dot_f16` (`dot`'s 16 partial sums, the halves widened exactly), `exp_in_place`
+## (`exp` of fdlibm, step for step), and the elementwise kernels `vec_zip` and `vec_scal` (one IEEE operation each,
+## so no multiply is ever fused with an add). The calls only remove what a caller's loop pays for each position, head
+## and element: a call, two slices and a push.
+
+## Why a call did not run: 0 is no reason, else the code `nn_trap` takes.
+## `scores_f16`: `qn`, `kn` are the lengths of `q` and of the key bytes; `rep` query heads of `hd` numbers from `qb`
+## are read, the keys are `n` rows of `2 * hd` bytes from byte `kb`, `step` bytes apart.
+fn nn_scores_check(qn int, qb int, rep int, kn int, kb int, step int, hd int, n int) int
+    if hd < 1
+        or hd > 1048576
+        or n < 0
+        or n > 134217728
+        or step < 0
+        or step > 1099511627776
+        or kb < 0
+        or kb > 1099511627776
+        return 1
+    if rep < 1 or rep > 1024 or rep * n > 134217728
+        return 10
+    if qb < 0 or qb > qn or rep * hd > qn - qb
+        return 2
+    if n > 0 and kb + (n - 1) * step + 2 * hd > kn
+        return 3
+    0
+
+## The sum of the products of the `n` doubles at `p` and the `n` half-precision numbers at `q`, as `list_dot_f16`
+## makes it.
+fn nn_dot1(p int, q int, n int) float
+    body := n / 16 * 16
+    mut acc := 0.0
+    if body > 0
+        acc = vec_dot16h(p, q, body)
+    for i in body..n
+        h := load8(q + 2 * i) + load8(q + 2 * i + 1) * 256
+        acc = acc + loadf(p + 8 * i) * bytes_conv_f16_bits(h)
+    acc
+
+## `nn_dot1` of `p` and of `r` against the numbers at `q`, stored at `out` and `out + 8`: the body of 16s in one
+## kernel call that widens each half once.
+fn nn_dot2(p int, r int, q int, n int, out int)
+    body := n / 16 * 16
+    mut a := 0.0
+    mut b := 0.0
+    if body > 0
+        vec_dot16hx2(p, q, r, body, out)
+        a = loadf(out)
+        b = loadf(out + 8)
+    for i in body..n
+        h := load8(q + 2 * i) + load8(q + 2 * i + 1) * 256
+        x := bytes_conv_f16_bits(h)
+        a = a + loadf(p + 8 * i) * x
+        b = b + loadf(r + 8 * i) * x
+    storef(out, a)
+    storef(out + 8, b)
+
+## `rt.vec_dot16h` of the doubles at `p` and at `r` with the `n` (a multiple of 16, not 0) half-precision numbers at
+## `q`, the sums stored at `out` and `out + 8` (an assembled kernel on x86-64 and ARM64; this body is its definition).
+fn vec_dot16hx2(p int, q int, r int, n int, out int)
+    storef(out, vec_dot16h(p, q, n))
+    storef(out + 8, vec_dot16h(r, q, n))
+
+## `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)`: pushes `rep * n` numbers to `sc`, the `n` of query head
+## `j` (`q[qb + j * hd..][..hd]`) before those of head `j + 1`; number `t` of head `j` is
+## `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale`. Two heads at a time read each key once.
+fn nn_scores_f16(
+    sc List[int],
+    q List[int],
+    qb int,
+    rep int,
+    kc str,
+    kb int,
+    step int,
+    hd int,
+    n int,
+    scale float,
+)
+    list_reserve(sc, 0, rep * n, 1, 8)
+    p := list_addr(sc)
+    len := load64(p)
+    d := load64(p + 16)
+    qd := load64(list_addr(q) + 16) + 8 * qb
+    kd := str_addr(kc) + 16 + kb
+    both := alloc(16, KIND_ATOMIC)
+    mut j := 0
+    while j + 2 <= rep
+        for t in 0..n
+            nn_dot2(qd + 8 * j * hd, qd + 8 * (j + 1) * hd, kd + t * step, hd, both)
+            storef(d + 8 * (len + j * n + t), loadf(both) * scale)
+            storef(d + 8 * (len + (j + 1) * n + t), loadf(both + 8) * scale)
+        j += 2
+    if j < rep
+        for t in 0..n
+            storef(d + 8 * (len + j * n + t), nn_dot1(qd + 8 * j * hd, kd + t * step, hd) * scale)
+    store64(p, len + rep * n)
+
+## `ys.softmax_rows(w)`: `w` from 1, and the length of `ys` a multiple of it.
+fn nn_softmax_check(n int, w int) int
+    if w < 1 or n % w != 0
+        return 11
+    0
+
+## `ys.softmax_rows(w)`: each row of `w` elements becomes `exp(x - top) / total`: `top` the largest element of the
+## row (a NaN skipped), `total` the sum of the `exp` terms in element order; the function of `t.softmax()` on a
+## tensor of rows (std.tensor.24).
+fn nn_softmax(ys List[int], w int)
+    n := load64(list_addr(ys))
+    if n == 0
+        return
+    d := load64(list_addr(ys) + 16)
+    softmax_rows(1, d, d, w, 0, n / w)
+
+## `mix_f16`: `m` is the length of `out`, `wn` that of `wt`, `vn` the bytes of `vc`. `rep` rows of weights `wstride`
+## apart start at `t0`, each `vrow` long; `out` is `rep` heads of `m / rep` numbers; value row `i` is the `vrow`
+## half-precision numbers from byte `vb + 2 * i * vrow`.
+fn nn_mix_check(m int, wn int, t0 int, wstride int, rep int, vn int, vb int, vrow int) int
+    if vrow < 1
+        or vrow > 134217728
+        or vb < 0
+        or m > 1048576
+        or wstride < 0
+        or wstride > 1099511627776
+        return 1
+    if rep < 1 or rep > 1024 or m % rep != 0
+        return 12
+    if t0 < 0 or t0 > wn or vrow > wn - t0 or (rep > 1 and t0 + (rep - 1) * wstride + vrow > wn)
+        return 4
+    if m > 0 and vb + 2 * (m / rep) * vrow > vn
+        return 5
+    0
+
+## `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)`: for head `j` of `rep`, `i` below `m / rep`:
+## `out[j * (m / rep) + i] += wt[t0 + j * wstride..][..vrow].dot_f16_le(vc[vb + 2 * i * vrow..][..2 * vrow])`.
+## Two heads at a time read each row of values once.
+fn nn_mix_f16(out List[int], wt List[int], t0 int, wstride int, rep int, vc str, vb int, vrow int)
+    m := load64(list_addr(out))
+    hd := m / rep
+    d := load64(list_addr(out) + 16)
+    wd := load64(list_addr(wt) + 16) + 8 * t0
+    vd := str_addr(vc) + 16 + vb
+    both := alloc(16, KIND_ATOMIC)
+    mut j := 0
+    while j + 2 <= rep
+        for i in 0..hd
+            nn_dot2(wd + 8 * j * wstride, wd + 8 * (j + 1) * wstride, vd + 2 * i * vrow, vrow, both)
+            storef(d + 8 * (j * hd + i), loadf(d + 8 * (j * hd + i)) + loadf(both))
+            storef(d + 8 * ((j + 1) * hd + i), loadf(d + 8 * ((j + 1) * hd + i)) + loadf(both + 8))
+        j += 2
+    if j < rep
+        for i in 0..hd
+            storef(
+                d + 8 * (j * hd + i),
+                loadf(d + 8 * (j * hd + i)) + nn_dot1(wd + 8 * j * wstride, vd + 2 * i * vrow, vrow),
+            )
+
+## `rms_norm`: the lists must have one length.
+fn nn_rms_check(xn int, wn int) int
+    if xn != wn
+        return 6
+    0
+
+## `x.rms_norm(w, eps)`: a new list, `x[i] * k * w[i]` (the product `x[i] * k` rounded first) with
+## `k = 1.0 / (x.dot(x) / n + eps).sqrt()`. The sum of squares has `dot`'s order (type.coll.36).
+fn nn_rms_norm(x List[int], w List[int], eps float) List[int]
+    n := load64(list_addr(x))
+    out := list_news(n)
+    if n == 0
+        return out
+    store64(list_addr(out), n)
+    ss := list_dot(x, 0, x, 0, n)
+    k := 1.0 / (ss / n.to_float() + eps).sqrt()
+    o := load64(list_addr(out) + 16)
+    vec_scal(2, o, load64(list_addr(x) + 16), n, 0, 0, k)
+    vec_zip(2, o, o, load64(list_addr(w) + 16), n, 0)
+    out
+
+## `rope`: `nh` heads of `hd` numbers (an even number) in `v`; `cs` and `sn` hold `hd / 2` numbers at least.
+fn nn_rope_check(vn int, nh int, hd int, cn int, sn int) int
+    if hd < 2 or hd % 2 != 0 or hd > 1048576 or nh < 0 or nh > 1048576
+        return 7
+    if nh * hd > vn or hd / 2 > cn or hd / 2 > sn
+        return 8
+    0
+
+## `v.rope(nh, hd, cs, sn)`: for each head, with `a = v[b + i]`, `c = v[b + i + hd / 2]`: `v[b + i] = a * cs[i] -
+## c * sn[i]` and `v[b + i + hd / 2] = c * cs[i] + a * sn[i]`, every product rounded before the sum.
+fn nn_rope(v List[int], nh int, hd int, cs List[int], sn List[int])
+    half := hd / 2
+    d := load64(list_addr(v) + 16)
+    c := load64(list_addr(cs) + 16)
+    s := load64(list_addr(sn) + 16)
+    for h in 0..nh
+        b := d + 8 * h * hd
+        for i in 0..half
+            x := loadf(b + 8 * i)
+            y := loadf(b + 8 * (i + half))
+            cc := loadf(c + 8 * i)
+            ss := loadf(s + 8 * i)
+            storef(b + 8 * i, x * cc - y * ss)
+            storef(b + 8 * (i + half), y * cc + x * ss)
+
+## `silu_mul`: features `a` to `b` of both lists.
+fn nn_silu_check(gn int, un int, a int, b int) int
+    if a < 0 or b < a or b > gn or b > un
+        return 9
+    0
+
+## `g.silu_mul(u, a, b)`: a new list of `b - a` numbers, `g[i] / (1.0 + (-g[i]).exp()) * u[i]` for `i` in `a..b`.
+fn nn_silu_mul(g List[int], u List[int], a int, b int) List[int]
+    n := b - a
+    out := list_news(n)
+    if n == 0
+        return out
+    store64(list_addr(out), n)
+    o := load64(list_addr(out) + 16)
+    p := load64(list_addr(g) + 16) + 8 * a
+    q := load64(list_addr(u) + 16) + 8 * a
+    t := alloc(8 * n, KIND_ATOMIC)
+    vec_scal(2, t, p, n, 0, 0, -1.0)
+    exp_in_place(t, n)
+    vec_scal(0, t, t, n, 0, 0, 1.0)
+    vec_zip(3, o, p, t, n, 0)
+    vec_zip(2, o, o, q, n, 0)
+    out
+
+fn nn_trap(code int, name str, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`")
+    out_str(name)
+    if code == 1
+        out_str("` needs `hd` from 1 to 1048576, `n` from 0 to 134217728 and offsets and strides that are not negative\n")
+    elif code == 2
+        out_str("` needs `q[qb..qb + hd]` to be inside the query list\n")
+    elif code == 3
+        out_str("` needs every key, `hd` half-precision numbers from `kb + t * step`, to be inside the cache bytes\n")
+    elif code == 4
+        out_str("` needs `wt[t0..t0 + vrow]` to be inside the weights\n")
+    elif code == 5
+        out_str("` needs every row of values, `vrow` half-precision numbers from `vb + 2 * i * vrow`, to be inside the cache bytes\n")
+    elif code == 6
+        out_str("` needs two lists of one length\n")
+    elif code == 7
+        out_str("` needs `hd` an even number from 2 to 1048576 and `nh` from 0 to 1048576\n")
+    elif code == 8
+        out_str("` needs `nh * hd` numbers in the list and `hd / 2` in each of `cs` and `sn`\n")
+    elif code == 10
+        out_str("` needs `rep` from 1 to 1024 heads, and at most 134217728 numbers\n")
+    elif code == 11
+        out_str("` needs `w` from 1 and a list of a whole number of rows of `w`\n")
+    elif code == 12
+        out_str("` needs `rep` from 1 to 1024 and `out` a whole number of heads\n")
+    else
+        out_str("` needs `0 <= a <= b` inside both lists\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)

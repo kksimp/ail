@@ -1,0 +1,46 @@
+## `rt.vec_dot16hx2(p, q, r, n, out)` (type.bytes.36, ADR 1353): `rt.vec_dot16h` of the doubles at `p` with the `n` (a
+## multiple of 16, not 0) half-precision numbers at `q`, and of the doubles at `r` with the same numbers, at once; the
+## two sums are stored at `out` and `out + 8`. Each block of 16 halves is widened once (`fcvtl`, `fcvtl2`, then to
+## doubles) for both queries. Each sum's products and additions are those of `rt.vec_dot16h`, bit for bit (`fmul` then
+## `fadd`, never `fmla`): the 16 partial sums of `p` are in v16..v23 and those of `r` in v24..v31 (v8..v15 are
+## callee-saved), v0..v7 are scratch. The AIL body in compiler/rt/native/nn.ail is the definition.
+## x0 = p, x1 = q, x2 = r, x3 = n, x4 = out.
+pub fn is_nn_kernel(name str) bool
+    name == "rt.vec_dot16hx2"
+
+pub fn gen_nn_kernel(mut a Asm, name str)
+    kernel_dot16hx2(mut a)
+
+fn kernel_dot16hx2(mut a Asm)
+    for k in 0..16
+        a.vzero(16 + k)
+    top := a.label()
+    a.bind(top)
+    a.ldr_q_post(0, 1)
+    a.ldr_q_post(1, 1)
+    for r in 0..2
+        a.vcvtl_h(2, r)
+        a.vcvtl2_h(3, r)
+        a.vcvtl(4, 2)
+        a.vcvtl2(5, 2)
+        a.vcvtl(6, 3)
+        a.vcvtl2(7, 3)
+        for j in 0..4
+            a.ldr_q_post(2, 0)
+            a.vop("fmul", 2, 2, 4 + j)
+            a.vop("fadd", 16 + 4 * r + j, 16 + 4 * r + j, 2)
+            a.ldr_q_post(3, 2)
+            a.vop("fmul", 3, 3, 4 + j)
+            a.vop("fadd", 24 + 4 * r + j, 24 + 4 * r + j, 3)
+    a.alu_ri("sub", 3, 3, 16)
+    a.cbnz(3, top)
+    for r in 0..2
+        b := 16 + 8 * r
+        for k in 0..4
+            a.vop("fadd", b + k, b + k, b + k + 4)
+        a.vop("fadd", b, b, b + 2)
+        a.vop("fadd", b + 1, b + 1, b + 3)
+        a.vop("fadd", b, b, b + 1)
+        a.faddp_d(b, b)
+        a.str_d(b, 4, 8 * r)
+    a.ret()
