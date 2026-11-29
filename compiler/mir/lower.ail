@@ -2197,6 +2197,9 @@ fn Lower.lower_method(
         return Val(id: self.call("rt.args", [], t), ty: t)
     if name == "select" and self.tk.on and self.is_module(recv, "task")
         return lower_chan_select(args, npos)
+    if name == "vec" and self.is_module(recv, "gpu")
+        if v := self.try_gpu_vec(args, npos, want)
+            return v
     om := os_module(recv)
     if om != ""
         return lower_os_method(om, name, npos, args)
@@ -2227,9 +2230,6 @@ fn Lower.lower_method(
     if cal := qualified_generic_callee(recv, name, npos)
         return lower_generic_callee(cal, args, npos, want)
     if m := self.module_name(recv)
-        if name == "vec" and m == "gpu"
-            if v := self.try_gpu_vec(args, npos, want)
-                return v
         if self.structs.contains("{m}.{name}")
             return new_struct("{m}.{name}", args, npos)
         return struct_call("{m}.{name}", none, args, expr_pos(recv))
