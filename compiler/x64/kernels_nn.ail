@@ -1,0 +1,42 @@
+## `rt.vec_dot16hx2(p, q, r, n, out)` (type.bytes.38, ADR 1361): `rt.vec_dot16h` of the doubles at `p` with the `n` (a
+## multiple of 16, not 0) half-precision numbers at `q`, and of the doubles at `r` with the same numbers, at once; the
+## two sums are stored at `out` and `out + 8`. Each block of 16 halves is widened once (`vcvtph2ps`, `vcvtps2pd`) for
+## both queries, so a key read by two query heads is converted once. Each sum's products and additions are those of
+## `rt.vec_dot16h`, bit for bit (the partial sums of `p` in ymm0..ymm3, of `r` in ymm4..ymm7, ymm14 and ymm15 scratch: AIL keeps xmm8 to xmm13 across
+## a call, so they are left alone; no fused multiply-add).
+## The AIL body in compiler/rt/native/nn.ail is the definition. rdi = p, rsi = q, rdx = r, rcx = n, r8 = out.
+pub fn is_nn_kernel(name str) bool
+    name == "rt.vec_dot16hx2"
+
+pub fn gen_nn_kernel(mut a Asm, name str)
+    kernel_dot16hx2(mut a)
+
+fn kernel_dot16hx2(mut a Asm)
+    for k in 0..8
+        a.vpd_rrr(87, k, k, k)
+    top := a.label()
+    a.bind(top)
+    for k in 0..4
+        a.vcvtph2ps_rm(14, at(RSI, 8 * k))
+        a.vcvtps2pd(14, 14)
+        a.vpd256_rrm("fmul", 15, 14, at(RDI, 32 * k))
+        a.vpd256_rrr("fadd", k, k, 15)
+        a.vpd256_rrm("fmul", 15, 14, at(RDX, 32 * k))
+        a.vpd256_rrr("fadd", 4 + k, 4 + k, 15)
+    a.alu_ri("add", RDI, 128)
+    a.alu_ri("add", RDX, 128)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("sub", RCX, 16)
+    a.jcc(CC_NE, top)
+    for r in 0..2
+        b := 4 * r
+        a.vpd256_rrr("fadd", b, b, b + 2)
+        a.vpd256_rrr("fadd", b + 1, b + 1, b + 3)
+        a.vpd256_rrr("fadd", b, b, b + 1)
+        a.vextractf128_hi(b + 1, b)
+        a.vpd_op("fadd", b, b, b + 1)
+        a.vunpckhpd(b + 1, b, b)
+        a.vsd_rrr("fadd", b, b, b + 1)
+        a.vmovsd_mr(at(R8, 8 * r), b)
+    a.vzeroupper()
+    a.ret()

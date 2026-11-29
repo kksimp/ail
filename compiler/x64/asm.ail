@@ -73,6 +73,9 @@ pub struct Asm
     ## runs it and a conditional jump right after it as one operation.
     pub fuse int
     pub fuse_end int
+    ## When true, `vpdpbusd` is assembled as EVEX (AVX512-VNNI with AVX512VL, on registers 0 to 15) instead of VEX (AVX-VNNI):
+    ## the kernels the `_dz` names of compiler/rt/native/bdp.ail stand for (ADR 1347).
+    pub evex bool
 
 ## The bytes of a line of code for `Asm.window`: processors of 2015 to 2019
 ## decode a jump that crosses or ends on a 32-byte line many times slower
@@ -82,7 +85,7 @@ pub struct Asm
 pub JUMP_LINE := 32
 
 pub fn new_asm() Asm
-    Asm(code: [], labels: [], fixups: [], window: 0, fuse: -1, fuse_end: -1)
+    Asm(code: [], labels: [], fixups: [], window: 0, fuse: -1, fuse_end: -1, evex: false)
 
 ## The instruction emitted since `start` sets the flags a jump may read.
 fn Asm.flags_from(mut self, start int)
@@ -928,6 +931,53 @@ pub fn Asm.vint_rr(mut self, l int, map int, op int, dst int, a int, b int)
     self.vex_prefix_l(1, map, 0, dst, 0, b, a, l)
     self.byte(op)
     self.modrm_reg(dst, b)
+
+## The EVEX prefix of a 128-bit (`l` 0) or 256-bit (`l` 1) instruction with W0, pp 01 (66) on registers 0 to 15, no mask:
+## `dst` the ModRM reg, `x` and `b` the index and base (or rm) registers, `a` the second source.
+fn Asm.evex_prefix(mut self, l int, map int, dst int, x int, b int, a int)
+    self.byte(98)
+    self.byte((1 - ext(dst)) * 128 + (1 - ext(x)) * 64 + (1 - ext(b)) * 32 + 16 + map)
+    self.byte((15 - a.bit_and(15)) * 8 + 5)
+    self.byte(8 + 32 * l)
+
+pub fn Asm.evex_rr(mut self, l int, map int, op int, dst int, a int, b int)
+    self.evex_prefix(l, map, dst, 0, b, a)
+    self.byte(op)
+    self.modrm_reg(dst, b)
+
+## The memory form: EVEX scales a one-byte displacement by the vector size `n` (16 or 32 bytes), so a displacement that is
+## a multiple of `n` in range takes one byte, any other four.
+pub fn Asm.evex_rm(mut self, l int, map int, op int, dst int, a int, m Mem)
+    self.evex_prefix(l, map, dst, index_of(m), base_of(m), a)
+    self.byte(op)
+    n := if l == 1 then 32 else 16
+    r := low(dst) * 8
+    need_sib := m.index >= 0 or low(m.base) == 4
+    rm := if need_sib then 4 else low(m.base)
+    mut md := 2
+    if m.disp == 0 and low(m.base) != 5
+        md = 0
+    elif m.disp / n * n == m.disp and fits8(m.disp / n)
+        md = 1
+    self.byte(md * 64 + r + rm)
+    if need_sib
+        idx := if m.index >= 0 then low(m.index) else 4
+        ss := match m.scale
+            2 => 1
+            4 => 2
+            8 => 3
+            _ => 0
+        self.byte(ss * 64 + idx * 8 + low(m.base))
+    if md == 1
+        self.byte(m.disp / n)
+    elif md == 2
+        self.u32(m.disp)
+
+## `xgetbv` (ecx = 0): XCR0 in edx:eax.
+pub fn Asm.xgetbv(mut self)
+    self.byte(15)
+    self.byte(1)
+    self.byte(208)
 
 pub fn Asm.vint_rm(mut self, l int, map int, op int, dst int, a int, m Mem)
     self.vex_prefix_l(1, map, 0, dst, index_of(m), base_of(m), a, l)
