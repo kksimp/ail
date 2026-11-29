@@ -1,0 +1,73 @@
+## expr.name.1 for a bare name that an imported module declares without `pub` (ADR 1356): the first draft of a
+## split program names another module's type as if it were its own. The certain fix qualifies the name; the
+## mod.vis.1 report that follows marks the item `pub`.
+use ast
+use fix
+
+## Whether the qualified name `key` is a top-level struct, enum, function or constant.
+fn Checker.declared_item(self, key str) bool
+    for s in prog.structs
+        if s.name == key
+            return true
+    for e in prog.enums
+        if e.name == key
+            return true
+    for f in prog.fns
+        if f.name == key and f.owner == none
+            return true
+    for c in prog.consts
+        if c.name == key
+            return true
+    false
+
+## `d` with the help and certain fix for a bare name `n` that exactly one module imported by the file of `at`
+## declares, public or not.
+fn Checker.with_private_module_item(self, d Diag, n str, at ast.Pos) Diag?
+    if n.contains(".")
+        return none
+    here := file_of(at)
+    mut found := List[str]()
+    mut module := ""
+    for u in prog.uses
+        if u.path.len() == 0 or u.path[0].name == "std" or file_of(u.pos) != here
+            continue
+        dotted := [p.name for p in u.path].join(".")
+        alias := u.alias?.name else u.path[u.path.len() - 1].name
+        spelled := "{alias}.{n}"
+        if self.declared_item("{dotted}.{n}") and not found.contains(spelled)
+            found.push(spelled)
+            module = dotted
+    if found.len() != 1
+        return none
+    q := found[0]
+    helped := d.with_help("`{n}` is declared in module `{module}` without `pub`: mark it `pub` there and write `{q}` (mod.vis.1, mod.use.1)")
+    helped.with_sure_fix("write `{q}`", [fix.replace(at, n, q)])
+
+## mod.vis.1: `T(...)` for struct `s` of another module with a private field. The help shows the `pub` lines to
+## write. When no field of the struct is `pub`, its author set no boundary inside it, and building it from outside
+## says the fields are meant to be seen: the certain fix marks them all. A struct with some fields `pub` and some
+## not keeps the others private on purpose, so it gets the help only.
+fn Checker.private_literal_diag(mut self, s int, at ast.Pos)
+    decl := prog.structs[s]
+    mut private := List[int]()
+    for j in 0..decl.fields.len()
+        if hidden(prog, decl.fields[j].pos, at)
+            private.push(j)
+    if private.len() == 0
+        return
+    module := module_at(prog, decl.pos)
+    first := decl.fields[private[0]]
+    names := ["`{decl.fields[j].name}`" for j in private].join(", ")
+    lines := ["`{pub_line(module, decl.fields[j])}`" for j in private].join(", ")
+    mut d := new_diag(
+        "mod.vis.1",
+        at,
+        "`{decl.name}` can't be built here: its field `{first.name}` is private to its module",
+    ).with_help("mark every field `pub` in {file_path_at(prog, decl.pos)} to build it here: {lines}; or call a `pub` function of its module that builds it")
+    if prog.public.contains(decl.pos.line) and private.len() == decl.fields.len()
+        mut marks := List[fix.Edit]()
+        for j in private
+            f := decl.fields[j]
+            marks.push(fix.replace(f.pos, f.name, "pub {f.name}"))
+        d = d.with_sure_fix("mark {names} `pub`", marks)
+    diags.push(d)

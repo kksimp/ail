@@ -237,6 +237,9 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
                     if alt.module != module and alt.module != "" and items.contains(alt.module)
                         target = Target.Module(alt.module)
                         edges.push((module, alt.module, head.pos))
+            # `use store.Item`: an item is not imported, its module is (mod.use.2, ADR 1356).
+            if not d.fixed
+                item_import(mut d, packages, module, u)
             found.push(d)
         if first := imports[fi].get(nm.name)
             both_std := match first
@@ -244,12 +247,16 @@ fn resolve(prog ast.Program, diags List[syntax.Diag], packages pkg.Packages) Loa
                 Module(_) => false
             if both_std and not unresolved[fi].contains(nm.name)
                 continue # std.use.3
-            found.push(diag(
+            mut again := diag(
                 "mod.use.6",
                 nm.pos,
                 "`{nm.name}` is already imported in this file",
                 "write `use {dotted} as OTHER` to give it another name",
-            ))
+            )
+            # The same module under the same name: the line repeats an import (ADR 1356).
+            if target == first
+                repeated_use(mut again, u)
+            found.push(again)
             continue
         if has_item(items, module, nm.name)
             found.push(diag(

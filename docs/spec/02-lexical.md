@@ -345,7 +345,10 @@ character literals. The specification is
   `.decimals`, and `,` doesn't combine with `x`, `b` or `e`.
 
 Anything else is a compile-time error whose help shows the grammar. There is
-no `{x!r}` or `#` form. *(ADR 0173, ADR 1087)*
+no `{x!r}` or `#` form, and no type letter: a specification that is valid
+without a final `f` (after `.decimals`), `d` or `s`, as printf and Python
+write it (`{x:.2f}`, `{n:5d}`), is reported with the fix that drops the
+letter. *(ADR 0173, ADR 1087, ADR 1356)*
 
 ```ail fragment
 n := 255
