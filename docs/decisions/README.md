@@ -1125,3 +1125,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1344](1344-block-q-multi-token.md) | `out.block_q4_0`, `block_q8_0` and `block_q4_k`: the block sums of GGUF rows for a block of tokens (`type.bytes.30`, `type.bytes.31`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1345](1345-reader-read-into.md) | `Reader.read_into(buf, n)` and `fs.fd_read_into`: reading into a caller-owned `List[u8]` so a read loop reuses one buffer *(delegated)* | Accepted | 2026-11-29 |
 | [1349](1349-gpu-integer-kernels.md) | Integer kernels on Metal: `block_u4i8` as a `std.gpu` dispatch *(delegated)* | Accepted | 2026-11-29 |
+| [1352](1352-gpu-quant-kernels.md) | Q4_0, Q8_0 and Q4_K kernels on Metal as `std.gpu.quant` *(delegated)* | Accepted | 2026-11-29 |

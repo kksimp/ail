@@ -1,0 +1,24 @@
+// A C++ stand-in for the few Metal types the integer kernels of std.gpu.quant use, so the kernels' arithmetic
+// and indexing can be checked on any host (tools/gpu/msl-check/run.sh). It is not Metal.
+#pragma once
+#include <cstdint>
+#include <cstring>
+typedef uint8_t uchar; typedef uint16_t ushort; typedef uint32_t uint; typedef uint64_t ulong;
+#define device
+#define constant
+#define kernel
+namespace metal {}
+struct uchar4 { uchar x, y, z, w; };
+struct char4 { int8_t x, y, z, w; };
+struct int4 {
+    int x, y, z, w;
+    int4() : x(0), y(0), z(0), w(0) {}
+    explicit int4(int v) : x(v), y(v), z(v), w(v) {}
+    explicit int4(uchar4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
+    explicit int4(char4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
+};
+inline int4 mk(int a, int b, int c, int d) { int4 r; r.x = a; r.y = b; r.z = c; r.w = d; return r; }
+inline int4 operator*(int4 a, int4 b) { return mk(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w); }
+inline int4 operator+(int4 a, int4 b) { return mk(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+inline int4 operator-(int4 a, int4 b) { return mk(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
+template <class T, class U> inline T as_type(U v) { static_assert(sizeof(T) == sizeof(U), "size"); T t; memcpy(&t, &v, sizeof(T)); return t; }

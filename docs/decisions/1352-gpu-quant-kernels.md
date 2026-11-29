@@ -1,0 +1,37 @@
+# 1352. Q4_0, Q8_0 and Q4_K kernels on Metal as `std.gpu.quant`
+
+- **Status:** Accepted (slice 1)
+- **Date:** 2026-11-29
+- **Decided by:** AI (delegated, ADR 0076)
+- **Topic:** GPU
+- **Spec rules:** std.gpu.14, std.gpu.15, std.gpu.16 ([std-gpu.md](../spec/std-gpu.md))
+- **Extends:** [ADR 1349](1349-gpu-integer-kernels.md), [ADR 1322](1322-accel-capability-offload.md); kksimp/ail#1599, #1698 item 4
+
+## Context
+
+ADR 1349 put `block_u4i8` on Metal. ail-llm also reads GGUF files (Q4_0, Q8_0, Q4_K), whose CPU kernels are `block_q4_0`,
+`block_q8_0` and `block_q4_k` ([ADR 1344](1344-block-q-multi-token.md)). The GPU is the road past the CPU memory wall.
+
+## Decision
+
+A new module `std.gpu.quant` (`std/gpu/quant.ail`, so `std/gpu/gpu.ail` and the u4i8 lane's files are not touched) holds one
+MSL kernel a format and its `Job` builders. A thread is one (row, block, lane); its output index is its thread number, which
+is the CPU's `List[int]` layout (Q4_K: two sums a block, `sumi` then `summs`). Integer math only, exact against
+`type.bytes.30`. Blocks of 18 and 34 bytes are read as 16-bit halves (they are only 2-byte aligned); Q4_K blocks (144 bytes) as
+32-bit words. A free function, not a `Device` method, makes each pipeline and job, since a method cannot be added to another
+module's type. Weights are uploaded once and the jobs chain in one `run_all`; `--accel` is not involved.
+
+The arithmetic and indexing of the kernels are checked off a Mac by `tools/gpu/msl-check/run.sh`, which extracts the MSL from
+`quant.ail` and runs it thread by thread in C++ against the sums of `type.bytes.25` (a stand-in for the Metal vector types;
+it does not compile MSL). `tests/cases/std_gpu_quant.ail` compares the real GPU with the CPU on a Mac.
+
+## Rejected alternatives
+
+- **Add the kernels to `std/gpu/gpu.ail`:** the u4i8 lane edits that file; a new module has no merge conflicts.
+- **A Q4_0 kernel that works on `sum(nib * x) - 8 * sum(x)`:** the same integers but a second pass over `x`; the direct form is as exact.
+- **SIMD-group kernels first:** speed work waits for a measurement on the M2.
+
+## Consequences
+
+Not done yet: speed work from the M2 numbers (SIMD-group reduction, a one-lane form), activations quantised on the device, and
+the finished float of a row (Metal has no `double`, see ADR 1349). Unmeasured until the Mac run of `gpu_quant.ail`.
