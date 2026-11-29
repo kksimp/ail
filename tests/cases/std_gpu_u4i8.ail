@@ -19,6 +19,7 @@ fn main() ! gpu.GpuError
     w := weights(rows, rb)
     wb := dev.upload(w)?
     p := dev.u4i8_pipeline()?
+    p1 := dev.u4i8_pipeline_1()?
     for t in [1, 3, 8, 11]
         x := acts(t, 2 * rb).block_i8(2 * rb)
         tw := x.len() / (2 * rb)
@@ -29,4 +30,8 @@ fn main() ! gpu.GpuError
         mut want := List[int]()
         want.block_u4i8(w, x, rb, g, 1, rows)
         assert(ob.read_sums(n) == want, "u4i8 sums differ for {t} tokens")
+        if tw == 1
+            ob1 := dev.buffer(n * 4)?
+            dev.run_all([gpu.u4i8_job(p1, wb, xb, ob1, rb, g, 1, rows, tw)])?
+            assert(ob1.read_sums(n) == want, "u4i8 16-byte sums differ")
     print("gpu u4i8 ok")

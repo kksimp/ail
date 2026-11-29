@@ -458,3 +458,10 @@ pub fn Device.u4i8_pipeline(self) Pipeline ! GpuError
 ## The first `n` 32-bit integers of the buffer, as the sums a kernel wrote (std.gpu.9).
 pub fn Buffer.read_sums(self, n int) List[int]
     self.read_i32(n)
+
+U4I8_1_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int dot4(uint wv, uint xl, uint xh) \{\n    uint wl = wv & 0x0F0F0F0Fu;\n    uint wh = (wv >> 4) & 0x0F0F0F0Fu;\n    int4 a = int4(as_type<uchar4>(wl)) * int4(as_type<char4>(xl)) + int4(as_type<uchar4>(wh)) * int4(as_type<char4>(xh));\n    return a.x + a.y + a.z + a.w;\n}\nkernel void u4i8_1(device const uchar* w [[buffer(0)]], device const uint4* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& rb [[buffer(3)]], constant int& g [[buffer(4)]], constant int& r0 [[buffer(5)]], constant int& groups [[buffer(6)]], constant int& tw [[buffer(7)]], uint i [[thread_position_in_grid]]) \{\n    uint group = i % uint(groups);\n    ulong row = ulong(i / uint(groups)) + ulong(r0);\n    device const uint4* wp = (device const uint4*)(w + row * ulong(rb) + ulong(group) * ulong(g));\n    device const uint4* xl = xt + (group * 2u * uint(g)) / 16u;\n    device const uint4* xh = xl + uint(g) / 16u;\n    int acc = 0;\n    for (uint k = 0; k < uint(g) / 16u; k++) \{\n        uint4 wv = wp[k];\n        uint4 lo = xl[k];\n        uint4 hi = xh[k];\n        acc += dot4(wv.x, lo.x, hi.x) + dot4(wv.y, lo.y, hi.y) + dot4(wv.z, lo.z, hi.z) + dot4(wv.w, lo.w, hi.w);\n    }\n    out[i] = acc;\n}\n"
+
+## The pipeline of the one-lane `block_u4i8` kernel (std.gpu.9): 16-byte loads, for `tw` 1 and a `g` that is a multiple of 16
+## (and so `rb`); use it with `gpu.u4i8_job` in place of `Device.u4i8_pipeline` there.
+pub fn Device.u4i8_pipeline_1(self) Pipeline ! GpuError
+    self.pipeline(U4I8_1_MSL, "u4i8_1")
