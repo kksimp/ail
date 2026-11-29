@@ -84,22 +84,77 @@ fn bmq_run(kind int, out List[int], w str, wo int, xt str, nb int, span int)
             bq_run_at(kind, p + r * nb * bq_stride(kind), x, nb, d + 8 * r * per)
         return
     if kind == 0
-        if dotprod_ok() == 1
+        if arm_dp()
             vec_mq40_dp(p, x, d, nb, rows, tw)
         else
             vec_mq40(p, x, d, nb, rows, tw)
     elif kind == 1
-        if dotprod_ok() == 1
+        if arm_dp()
             vec_mq80_dp(p, x, d, nb, rows, tw)
         else
             vec_mq80(p, x, d, nb, rows, tw)
     elif kind == 2
-        if dotprod_ok() == 1
+        if arm_dp()
             vec_mq4k_dp(p, x, d, nb, rows, tw)
         else
             vec_mq4k(p, x, d, nb, rows, tw)
+    elif kind == 3
+        if arm_dp()
+            vec_mq6k_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq6k(p, x, d, nb, rows, tw)
+    elif kq_fast() == 1
+        kq_block(kind, p, x, d, nb, rows, tw)
     else
         bmq_ref_k(kind, p, x, d, nb, rows, tw)
+
+## `block_q6_k` for 4, 8 or 16 tokens: the 16 group sums of `bk_block` for every row, block and token, `out[((r * nb + b) * 16 + g)
+## * tw + l]`. An AVX2 kernel on x86-64.
+fn vec_mq6k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(3, p, x, d, nb, rows, tw)
+
+## `vec_mq6k` with the dot product instructions (assembled on ARM64 only, and only called when `dotprod_ok` is 1).
+fn vec_mq6k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(3, p, x, d, nb, rows, tw)
+
+## The block kernel of `kind` 4 (Q5_K), 5 (Q3_K) or 6 (Q2_K), by the kernel of the CPU (`kq_fast` is 1).
+fn kq_block(kind int, p int, x int, d int, nb int, rows int, tw int)
+    dp := arm_dp()
+    if kind == 5
+        if dp
+            vec_mq3k_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq3k(p, x, d, nb, rows, tw)
+    elif kind == 4
+        if dp
+            vec_mq5k_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq5k(p, x, d, nb, rows, tw)
+    elif dp
+        vec_mq2k_dp(p, x, d, nb, rows, tw)
+    else
+        vec_mq2k(p, x, d, nb, rows, tw)
+
+## `vec_mq3k(p, x, d, nb, rows, tw)`: the 16 sums of `bk_block` (kind 5) of every row, block and token, `d[((r * nb + b) * 16 + g) * tw
+## + l]`; `vec_mq5k` and `vec_mq2k` the two sums a block as Q4_K, `d[((r * nb + b) * 2 + h) * tw + l]`. AVX2 kernels on x86-64, the
+## `_dp` forms `sdot` kernels on ARM64.
+fn vec_mq3k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(5, p, x, d, nb, rows, tw)
+
+fn vec_mq5k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(4, p, x, d, nb, rows, tw)
+
+fn vec_mq2k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(6, p, x, d, nb, rows, tw)
+
+fn vec_mq3k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(5, p, x, d, nb, rows, tw)
+
+fn vec_mq5k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(4, p, x, d, nb, rows, tw)
+
+fn vec_mq2k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(6, p, x, d, nb, rows, tw)
 
 ## `block_q6_k`, `block_q5_k`, `block_q3_k` and `block_q2_k` (`kind` 3 to 6): the sums of `bk_block` (bdot_q.ail) for every
 ## row, block and token, `out[((r * nb + b) * per + h) * tw + l]` as for Q4_K.
@@ -143,14 +198,26 @@ fn dotprod_linux_arm() int
 
 ## The row kernel of `kind` over `nb` blocks at `p` and `q` into `d`.
 fn bq_run_at(kind int, p int, q int, nb int, d int)
-    if kind == 0
+    if kind <= 2 and dp_ok()
+        if kind == 0
+            vec_q40_dp(p, q, nb, d)
+        elif kind == 1
+            vec_q80_dp(p, q, nb, d)
+        else
+            vec_q4k_dp(p, q, nb, d)
+    elif kind == 0
         vec_q40(p, q, nb, d)
     elif kind == 1
         vec_q80(p, q, nb, d)
     elif kind == 2
         vec_q4k(p, q, nb, d)
     elif kind == 3
-        vec_q6k(p, q, nb, d)
+        if arm_dp()
+            vec_q6k_dp(p, q, nb, d)
+        else
+            vec_q6k(p, q, nb, d)
+    elif kq_fast() == 1
+        kq_row(kind, p, q, nb, d)
     else
         bk_row(kind, p, q, nb, d)
 
