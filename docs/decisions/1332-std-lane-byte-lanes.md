@@ -63,7 +63,8 @@ and a declarative block description (form 2) was not chosen. The kernels must be
    compiles to the same executable as before (compared byte for byte on `examples/`, `tools/perfbench/` and
    `tests/native/run/`). The 200-instruction rule is in `inline_wide.ail` (`LANE_LIMIT`). The test
    `tests/native/run/inline_lane_closure.ail` uses a struct named `U8x32` until PR 2 makes the real type lowerable.
-   `ail explain --lanes` (the other half of PR 5) follows in its own change.
+   `ail explain --lanes` is rule std.lane.13 (`compiler/mir/lane_report.ail`, dispatched in `compiler/main.ail`;
+   amendment of this ADR, no new ADR, 2026-11-29): it lists each lane value that stayed a struct with the reason.
 6. **Ranges** are not required: the saturating and wrapping definitions are total. #1639 later supplies facts that
    let the compiler pick `vpmaddubsw` for `dot4_u8i8` or narrower lanes; this ADR gives it the hook (rule 4), not the
    analysis.

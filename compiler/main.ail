@@ -137,6 +137,8 @@ fn main() !
                 print(aug.text)
                 print(aug.origin)
         "explain" =>
+            if args.len() > 1 and args[1] == "--lanes"
+                io.exit(lanes_command(args[2..]))
             io.exit(explain.command(args[1..]))
         "perf" =>
             io.exit(perf_command(args[1..]))
@@ -287,6 +289,28 @@ fn standalone(args List[str])
     if out.err != ""
         io.eprint(chop(out.err))
     io.exit(out.status)
+
+## `ail explain --lanes FILE` (std.lane.13, ADR 1332): the lane values of FILE that stayed structs, and why.
+fn lanes_command(rest List[str]) int
+    if rest.len() != 1 or rest[0].starts_with("-")
+        io.eprint("usage: ail explain --lanes FILE")
+        return 2
+    file := rest[0]
+    dir := compiler_dir()
+    std := path.join(path.dir(dir), "std")
+    rt := runtime_with(path.join(dir, "rt/native"), file, "0", "0") else err
+        io.eprint("error[native.build.3]: can't read the runtime: {err}")
+        return 2
+    m := lower_file(file, rt, std) else err
+        io.eprint("error[native.build.3]: {err}")
+        return 1
+    lines := mir.lane_report(m)
+    print("lanes ({file})")
+    if lines.is_empty()
+        print("  every lane value is in a vector register")
+    for l in lines
+        print(l)
+    0
 
 PERF_USAGE := "usage: ail perf FILE [ARGS...] | ail perf --explain FN FILE"
 
