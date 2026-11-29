@@ -190,6 +190,25 @@ fn main()
     print("{seen} {keep.len()}")           # 12000 3
 ```
 
+**mem.gc.6** — [definitional] An object whose block is above 8,192 bytes and at
+most 14,336 bytes (header word included) comes from one of three mid-size
+classes of 10,240, 12,288 and 14,336 bytes, packed several to a span of pages
+(5, 3 and 7 pages), so a block above half a page does not take a whole page.
+A larger object takes whole pages as `mem.gc.4` says. A thread takes
+mid-size blocks from the shared heap under the lock, not from its cache.
+Nothing a program observes changes except its memory use. *(ADR 1359)*
+
+```ail rules=mem.gc.6
+fn main()
+    mut rows := List[List[int]]()
+    for i in 0..400
+        mut r := List[int]()
+        for j in 0..1300                   # 10,400 bytes: a mid-size block
+            r.push(i + j)
+        rows.push(r)
+    print("{rows.len()} {rows[399][1299]}")    # 400 1698
+```
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT
