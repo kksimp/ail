@@ -36,19 +36,30 @@ fn lane_op(mut g Func, mut out List[Inst], op str, args List[int], imm int) int
     d
 
 ## One lane op of a `Vec4` as ops on the halves; `upper` maps a `Vec4` value to its high half.
-pub fn split_lane_ops(mut g Func, i Inst, mut upper Map[int, int], mut out List[Inst])
+pub fn split_lane_ops(
+    was List[bool],
+    mut g Func,
+    i Inst,
+    mut upper Map[int, int],
+    mut out List[Inst],
+)
     match i.op
         "lload" | "lbcast16" =>
             g.vals[i.dst] = Ty.Vec2
             mut l := inst(i.dst, "lload", [i.arg(0), i.arg(1)])
             out.push(l)
-            if i.op == "lbcast16"
-                upper[i.dst] = i.dst
-            else
-                upper[i.dst] = lane_op(mut g, mut out, "lload", [i.arg(0), i.arg(1)], 16)
+            hd := vec4_half(mut g, mut upper, i.dst)
+            mut h := inst(hd, "lload", [i.arg(0), i.arg(1)])
+            if i.op == "lload"
+                h.imm = 16
+            out.push(h)
         "lstore" =>
             out.push(inst(-1, "lstore", [i.arg(0), i.arg(1), i.arg(2)]))
-            mut h := inst(-1, "lstore", [i.arg(0), i.arg(1), half_of(upper, i.arg(2))])
+            mut h := inst(-1, "lstore", [
+                i.arg(0),
+                i.arg(1),
+                vec4_use(was, mut g, mut upper, i.arg(2)),
+            ])
             h.imm = 16
             out.push(h)
         "ltbl" =>
@@ -57,20 +68,22 @@ pub fn split_lane_ops(mut g Func, i Inst, mut upper Map[int, int], mut out List[
             m := lane_op(mut g, mut out, "lmovi", [], 143)
             g.vals[i.dst] = Ty.Vec2
             ml := lane_op(mut g, mut out, "vand", [i.arg(1), m], 0)
-            mh := lane_op(mut g, mut out, "vand", [half_of(upper, i.arg(1)), m], 0)
+            mh := lane_op(mut g, mut out, "vand", [vec4_use(was, mut g, mut upper, i.arg(1)), m], 0)
             out.push(inst(i.dst, "ltbl", [i.arg(0), ml]))
-            upper[i.dst] = lane_op(mut g, mut out, "ltbl", [half_of(upper, i.arg(0)), mh], 0)
+            out.push(inst(vec4_half(mut g, mut upper, i.dst), "ltbl", [
+                vec4_use(was, mut g, mut upper, i.arg(0)),
+                mh,
+            ]))
         _ =>
             # Per half, the same op: `lshl lshr lashr ladd lsatadd`.
             g.vals[i.dst] = Ty.Vec2
             out.push(i)
-            mut high := inst(lane_new(mut g, Ty.Vec2), i.op, [
-                upper.get(a) else a
+            mut high := inst(vec4_half(mut g, mut upper, i.dst), i.op, [
+                vec4_use(was, mut g, mut upper, a)
                 for a in i.operands()
             ])
             high.imm = i.imm
             out.push(high)
-            upper[i.dst] = high.dst
 
 ## The high half of the `Vec4` `x` (`x` itself for a splat).
 fn half_of(upper Map[int, int], x int) int

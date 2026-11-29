@@ -13,36 +13,34 @@
 fn is_lane_split(op str) bool
     op == "lpack" or op == "lext" or op == "lwiden" or op == "lhsum" or op == "lhsum8"
 
-fn split_lane(mut g Func, mut out List[Inst], mut upper Map[int, int], i Inst)
+fn split_lane(was List[bool], mut g Func, mut out List[Inst], mut upper Map[int, int], i Inst)
     match i.op
         "lpack" =>
             g.vals[i.dst] = Ty.Vec2
             out.push(inst(i.dst, "lpack", [i.arg(0), i.arg(1)]))
-            hd := vec4_val(mut g, Ty.Vec2)
+            hd := vec4_half(mut g, mut upper, i.dst)
             out.push(inst(hd, "lpack", [i.arg(2), i.arg(3)]))
-            upper[i.dst] = hd
         "lext" =>
             mut half := i.arg(0)
             if i.imm >= 2
-                half = upper.get(i.arg(0)) else i.arg(0)
+                half = vec4_use(was, mut g, mut upper, i.arg(0))
             mut e := inst(i.dst, "lext", [half])
             e.imm = i.imm.bit_and(1)
             out.push(e)
         "lwiden" =>
             mut s := i.arg(0)
             if i.imm.bit_and(1) == 1
-                s = upper.get(i.arg(0)) else i.arg(0)
+                s = vec4_use(was, mut g, mut upper, i.arg(0))
             g.vals[i.dst] = Ty.Vec2
             mut lo := inst(i.dst, "lwiden", [s])
             lo.imm = i.imm.bit_and(2)
             out.push(lo)
-            hd := vec4_val(mut g, Ty.Vec2)
+            hd := vec4_half(mut g, mut upper, i.dst)
             mut hi := inst(hd, "lwiden", [s])
             hi.imm = i.imm.bit_and(2) + 4
             out.push(hi)
-            upper[i.dst] = hd
         "lhsum" =>
-            hs := upper.get(i.arg(0)) else i.arg(0)
+            hs := vec4_use(was, mut g, mut upper, i.arg(0))
             t1 := vec4_val(mut g, Ty.Int)
             out.push(inst(t1, "lhsum", [i.arg(0)]))
             t2 := vec4_val(mut g, Ty.Int)
@@ -54,8 +52,7 @@ fn split_lane(mut g Func, mut out List[Inst], mut upper Map[int, int], i Inst)
             mut ops := List[int]()
             for k in 0..8
                 ops.push(i.arg(k))
-                ops.push(upper.get(i.arg(k)) else i.arg(k))
+                ops.push(vec4_use(was, mut g, mut upper, i.arg(k)))
             out.push(inst(i.dst, "lhsum4", ops[0..8]))
-            hd := vec4_val(mut g, Ty.Vec2)
+            hd := vec4_half(mut g, mut upper, i.dst)
             out.push(inst(hd, "lhsum4", ops[8..16]))
-            upper[i.dst] = hd
