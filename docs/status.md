@@ -254,6 +254,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - `std.net.http` gzip responses (ADR 1230, `http.gzip.1-3`): `r.gzip()` and `http.accepts_gzip`.
 - `std.args` subcommands, environment fallbacks and `--version` (ADR 1231, `std.args.9-11`).
 - `Json.pointer` and `Json.merge` (ADR 1232, `json.pointer.1`, `json.merge.1` in [std-json](spec/std-json.md)).
+- Other libraries' names for standard functions (ADR 1357): `fs.mkdir`, `json.loads`, `yaml.load`, `uuid.uuid4`, `log.error` and about 550 other spellings are renamed by a certain fix when the arguments are the same, and get help naming the AIL form otherwise (`fs.is_dir`, `time.sleep`, `random.choice`, `math.sqrt`); the help for an unknown item of a standard module lists only its `pub` items. `Json.pretty(indent)` (`json.print.4`) and `Logger.debug_kv`/`warn_kv` (`std.log.6`).
 - `std.throttle` (ADR 1235, [std-throttle](spec/std-throttle.md)): token bucket, sliding-window limiter, paced channels.
 - `std.lru` (std-gap lane 23, ADR 1234, `std.lru.1-9` in [std-lru](spec/std-lru.md)): `lru.Cache[K, V]` (least recently used eviction) and `lru.Ttl[K, V]` (entries also expire), written in AIL on one `Map` and index-linked arrays. Written without a build; the first Mac gate is its first compile.
 - `std.decimal` (std lane, ADR 1245, `std.decimal.1-12` in [std-decimal](spec/std-decimal.md)): exact base-10 `Decimal` on `std.bigint` with `+ - *`, comparison by value, `divide` and `round` with an explicit scale and one of seven rounding modes, written in AIL.

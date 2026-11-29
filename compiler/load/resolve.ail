@@ -537,15 +537,41 @@ fn Resolver.item(mut self, m str, alias str, item str, at ast.Pos) str
             d.edits = [fix.insert(ast.Pos(line: decl.line, col: 1), "pub ")]
             self.diags.push(d)
     else
-        names := self.mods.get(m) else Map[str, ast.Pos]()
-        keys := names.keys().sorted()
+        keys := self.item_names(m)
         help := if s := check.suggest(
             item,
             keys,
         ) then "did you mean `{alias}.{s}`?" else if keys.len()
             == 0 then "module `{m}` has no public items" else "the module's items include {["`{alias}.{n}`" for n in keys[..keys.len().min(12)]].join(", ")}"
-        self.diags.push(diag("mod.use.2", at, "module `{m}` has no item `{item}`", help))
+        mut d := diag("mod.use.2", at, "module `{m}` has no item `{item}`", help)
+        # Another library's name for an item of a standard module (ADR 1357).
+        if g := check.std_item_guess(m, item)
+            if g.fixable
+                d.help = "write `{alias}.{g.new}`: {g.why}"
+                d.fixed = true
+                d.fix = "{fix.STD_ITEM_FIX}`{g.new}`"
+                d.edits = [fix.replace(at, item, g.new)]
+            else
+                d.help = "write `{g.new}`: {g.why}"
+        self.diags.push(d)
     qualified(m, item)
+
+## The item names of module `m` for the help of mod.use.2, sorted, functions
+## before types and constants. A standard module shows only its `pub` items:
+## its private helpers are not the reader's to use (ADR 1357).
+fn Resolver.item_names(self, m str) List[str]
+    names := self.mods.get(m) else Map[str, ast.Pos]()
+    mut fns := List[str]()
+    mut rest := List[str]()
+    for k in names.keys().sorted()
+        if m.starts_with("std.") and not self.public.contains(names[k].line)
+            continue
+        first := k.chars()[0]
+        if first >= 'a' and first <= 'z'
+            fns.push(k)
+        else
+            rest.push(k)
+    fns.concat(rest)
 
 ## A type or trait name as written: `T`, or `m.T` through an import.
 fn Resolver.type_name(mut self, name str, at ast.Pos) str

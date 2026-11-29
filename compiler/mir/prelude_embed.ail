@@ -371,7 +371,9 @@ fn JsonParser.unicode(mut self, at int) !str
     if code >= 0xDC00 and code <= 0xDFFF
         return self.fail_at(at, "unpaired surrogate escape")
     if code >= 0xD800 and code <= 0xDBFF
-        if self.cur() != 92 or self.pos + 1 >= self.data.len() or self.data[self.pos + 1].to_int() != 117
+        if self.cur() != 92
+            or self.pos + 1 >= self.data.len()
+            or self.data[self.pos + 1].to_int() != 117
             return self.fail_at(at, "unpaired surrogate escape")
         low_at := self.pos
         self.pos += 2
@@ -582,6 +584,53 @@ fn Json.write_text(self, mut out List[str])
                 out.push(":")
                 m.value.write_text(mut out)
             out.push("}")
+
+## Indented text (json.print.4): every array element and object member on a
+## line of its own, `indent` spaces deeper per level, `": "` after a key, and
+## no line break at the end. An empty array or object stays `[]` or `\{}`. A
+## negative `indent` is 0. The values are written as `to_text` writes them.
+fn Json.pretty(self, indent int) str
+    mut out := List[str]()
+    self.write_pretty(mut out, " ".repeat(indent.max(0)), "\n")
+    out.join("")
+
+## Appends the indented text to `out`; `lead` is the line break and the
+## indentation of this value's own line.
+fn Json.write_pretty(self, mut out List[str], step str, lead str)
+    match self
+        Arr(items) =>
+            if items.is_empty()
+                out.push("[]")
+                return
+            inner := "{lead}{step}"
+            out.push("[")
+            mut first := true
+            for item in items
+                if not first
+                    out.push(",")
+                first = false
+                out.push(inner)
+                item.write_pretty(mut out, step, inner)
+            out.push(lead)
+            out.push("]")
+        Obj(members) =>
+            if members.is_empty()
+                out.push("\{}")
+                return
+            inner := "{lead}{step}"
+            out.push("\{")
+            mut first := true
+            for m in members
+                if not first
+                    out.push(",")
+                first = false
+                out.push(inner)
+                json_quote_into(m.key, mut out)
+                out.push(": ")
+                m.value.write_pretty(mut out, step, inner)
+            out.push(lead)
+            out.push("}")
+        Null | Bool | Num | Str => self.write_text(mut out)
 
 ## The text form is the JSON text, so `j.to_str()`, `print(j)` and `"{j}"` write JSON
 ## (json.print.3, trait.std.3).

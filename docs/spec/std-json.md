@@ -107,6 +107,29 @@ fn main()
     print(v.to_text())
 ```
 
+**json.print.4** — `Json.pretty(self, indent int) str` gives indented text:
+every element of an array and every member of an object on a line of its own,
+`indent` spaces deeper for each level, with `": "` after a key and no line
+break at the end. An empty array is `[]` and an empty object `{}`. A negative
+`indent` is 0, which keeps the line breaks. Strings and numbers are written as
+`to_text` writes them (`json.print.1`, `json.print.2`), so
+`parse_json(j.pretty(n))` is `j`. The text is that of Python's
+`json.dumps(v, indent=n, ensure_ascii=False)`. *(ADR 1357)*
+
+```ail rules=json.print.4
+fn main()
+    v := parse_json("\{\"name\": \"ada\", \"tags\": [\"a\", \"b\"], \"none\": []}") else return
+    print(v.pretty(2))
+    # {
+    #   "name": "ada",
+    #   "tags": [
+    #     "a",
+    #     "b"
+    #   ],
+    #   "none": []
+    # }
+```
+
 **json.parse.2** — A number whose value doesn't fit a finite `float`
 (`1e999`) fails with the message `number out of range` at its first
 character, so a `Json.Num` read from text is always finite. *(ADR 0464)*
