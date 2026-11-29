@@ -74,6 +74,31 @@ fn main() ! gpu.GpuError
     print(a.read_f32(4))
 ```
 
+**std.gpu.8** — `gpu.vec([f(..) par for r in 0..n])` is a `gpu.Vec`, a list of `float` that may stay on the GPU. Offloaded
+under `--accel` as in std.gpu.6, the dispatch joins the thread's open command buffer and returns at once with no wait,
+so a pass of many kernels commits once; elsewhere the vector holds the list, so one program runs on every host. A kernel
+call takes a vector as `v.as_list()` and binds its buffer without a copy (the dispatches run in program order); when
+that call is not offloaded the vector's numbers are read first. `v.to_list()`, `v.get(i)` and `gpu.flush()` commit and
+wait; `v.len()` does not. `v.free()` gives the device buffer back. `v.as_list()` traps on a vector that is still on the
+device and is read by a call that was not offloaded. A device failure traps at the wait with a message that starts
+`std.gpu.8`. Only `float` results; `int` and `f16` vectors and a `par for` that writes a vector are later steps.
+*(kksimp/ail#1649, ADR 1322)*
+
+```ail rules=std.gpu.8
+use std.gpu
+
+fn twice(x List[float], i int) float
+    x[i] * 2.0
+
+fn main()
+    base := [1.0, 2.0, 3.0]
+    a := gpu.vec([twice(base, i) par for i in 0..3])
+    b := gpu.vec([twice(a.as_list(), i) par for i in 0..3])
+    print(b.to_list())
+    a.free()
+    b.free()
+```
+
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
