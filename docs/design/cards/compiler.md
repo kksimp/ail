@@ -4,7 +4,7 @@ tests: 12 (`ail test` lists them)
 
 ## (root) (82 items)
 
-## a64 (137 items)
+## a64 (140 items)
 
 ## api (346 items)
 

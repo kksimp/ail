@@ -33,6 +33,8 @@ describe, and Q4_K needs sub-block scales and the two nibble halves apart. The r
   sub-block's min in every byte), chosen at run time by `dotprod_ok` (macOS: always; Linux: AT_HWCAP ASIMDDP, read as `sha_hw_ok` reads
   its bit), with `rt.vec_mq4k` the kernel where it is absent. This is the "later dispatch level behind the same method" of ADR 1326; the
   results are the same integers.
+  `rt.vec_mq40_dp` and `rt.vec_mq80_dp` do the same for Q4_0 (nibbles less 8 in signed bytes) and Q8_0: two weight registers per block, one
+  `sdot` per column group and four tokens, no widening before the final 64-bit sums. The smull kernels stay for CPUs without the instructions.
 - **Traps** (`type.bytes.31`): `nb` from 1 to 1048576, rows inside `w`, `xt` over `nb` blocks of columns, at most 134217728 sums.
 - Experimental in 0.3. No new syntax or type.
 
