@@ -1,5 +1,5 @@
 # compiler: fmt
-tests: fmt.fmt.keeps_the_space_before_a_variadic_dots
+tests: fmt.fmt.keeps_the_space_before_a_variadic_dots, fmt.fmt.no_trailing_comma_after_a_last_argument_ending_in_return
 
 ## fmt
 ```
@@ -13,4 +13,4 @@ pub struct fmt.Formatted  ## The result of `format`: `status` 0 is done and `tex
 pub fn fmt.format(original str) fmt.Formatted  ## The canonical form of `original`. Inside a method or an invariant a bare member
 ```
 
-trimmed to fit 2000 tokens (~195); dropped: private items
+trimmed to fit 2000 tokens (~212); dropped: private items
