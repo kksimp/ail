@@ -9,7 +9,7 @@
 ## stand beside.
 
 ## The runtime global caching `dotprod_ok` (ADR 1347): 0 not asked yet, 1 the CPU has the dot product instructions, 2 it
-## has not. Threads that ask at the same time store the same value.
+## has not, 3 it has them and `smmla` too (ADR 1365). Threads that ask at the same time store the same value.
 DOTPROD_OK := 72
 
 ## True when the dot product kernels may run. `dotprod_ok` (bmq.ail) walks the process's auxiliary vector on Linux, so
@@ -24,8 +24,47 @@ fn dp_ok() bool
         else
             ok = dotprod_ok()
         v = if ok == 1 then 1 else 2
+        if v == 1 and target() != 0 and i8mm_ok() == 1
+            v = 3
         store64(p, v)
-    v == 1
+    v == 1 or v == 3
+
+## True on ARM64 when the CPU also has the 8-bit integer matrix multiply (`smmla`, FEAT_I8MM): `DOTPROD_OK` is 3 (ADR 1365).
+fn mm_ok() bool
+    t := target()
+    (t == 1 or t == 2) and (dp_ok() and load64(global(DOTPROD_OK)) == 3)
+
+## 1 when the CPU has FEAT_I8MM, as the kernels of kernels_mm.ail need: macOS asks `sysctlbyname` for
+## `hw.optional.arm.FEAT_I8MM` (the M1 has none, the M2 and later do), Linux reads AT_HWCAP2 (26) of the auxiliary vector
+## for HWCAP2_I8MM (bit 13). 0 elsewhere, and 0 where the environment has `AIL_I8MM=0` (a switch for benchmarks and tests of the
+## `sdot` kernels beside it).
+fn i8mm_ok() int
+    t := target()
+    if (t == 1 or t == 2) and env_raw("AIL_I8MM") == "0"
+        return 0
+    if t == 2
+        buf := alloc_raw(16, KIND_BYTES)
+        store64(buf, 0)
+        store64(buf + 8, 8)
+        r := import_call(
+            "_sysctlbyname",
+            os_cstr(OS_PATH_A, "hw.optional.arm.FEAT_I8MM"),
+            buf,
+            buf + 8,
+            0,
+            0,
+        )
+        return if r == 0 and load64(buf) == 1 then 1 else 0
+    if t == 1
+        mut e := os_envp()
+        while load64(e) != 0
+            e += 8
+        mut a := e + 8
+        while load64(a) != 0
+            if load64(a) == 26
+                return if load64(a + 8).bit_and(8192) == 8192 then 1 else 0
+            a += 16
+    0
 
 ## True on ARM64 when the CPU has the dot product instructions: `dotprod_ok() == 1`, with the answer kept in `DOTPROD_OK`
 ## by `dp_ok`, so a row kernel can ask it on every row.
@@ -62,3 +101,14 @@ fn vec_q80_dp(p int, q int, nb int, out int)
 
 fn vec_q4k_dp(p int, q int, nb int, out int)
     vec_q4k(p, q, nb, out)
+
+## The `smmla` forms (compiler/a64/kernels_mm.ail, ARM64 only, called only where `mm_ok` is true, ADR 1365): the AIL
+## bodies are the definitions of their sums. `blk[72]` is the token count `bblock_u4i8` stores for the kernel.
+fn vec_blk_u4i8_mm(blk int)
+    bblock_loops(blk, load64(blk + 72))
+
+fn vec_mq40_mm(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq40(p, x, d, nb, rows, tw)
+
+fn vec_mq80_mm(p int, x int, d int, nb int, rows int, tw int)
+    vec_mq80(p, x, d, nb, rows, tw)
