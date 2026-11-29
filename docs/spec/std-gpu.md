@@ -154,12 +154,12 @@ fn main()
     print(mv([1.0, 2.0, 3.0, 4.0], m, [1.0, 1.0]))
 ```
 
-**std.gpu.10** — `use std.gpu.ops` *(experimental)*: the ops of a decode token with the CPU's bits. A number is 8 bytes of
+**std.gpu.10** — `use std.gpu.decode` *(experimental)*: the ops of a decode token with the CPU's bits. A number is 8 bytes of
 binary64 in a device buffer (`Buffer.write_f64(xs)`, `Buffer.read_f64(n)`, `gpu.f64_halves(x)` for a scalar constant).
 Metal has no `double`, so the kernels do each operation in software on the bit pattern (`tools/gpu/msl/sf64.h`): add,
 subtract, multiply, divide, square root, comparison, conversion from integers, halves and bfloat16, and `exp` (fdlibm's, as
 `x.exp()` computes it on every host). Each rounds to nearest even and is never fused, so a result equals the CPU's
-expression operation for operation. `gpuops.open(dev)` compiles the library once (`Device.library(source)`,
+expression operation for operation. `decode.open(dev)` compiles the library once (`Device.library(source)`,
 `Library.pipeline(dev, entry)`). An op is a `gpu.Job`; `Job.tg` is its threadgroup size (0: the widest allowed up to `n`; a
 size the pipeline does not allow is a `GpuError` that starts `std.gpu.10`). `ops.rms(x, w, y, n, eps, mode)` is
 `y[i] = x[i] * k * w[i]` with `k = 1.0 / (ss / n + eps).sqrt()` and `ss` added in order (mode 0) or as `x.dot(x)` (mode 1,
@@ -185,13 +185,13 @@ against the CPU's expression with no GPU. *(ADR 1351)*
 
 ```ail rules=std.gpu.10,std.gpu.12,std.gpu.13 norun
 use std.gpu
-use std.gpu.ops
+use std.gpu.decode
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("no metal")
         return
-    ops := gpuops.open(dev)?
+    ops := decode.open(dev)?
     x := dev.buffer(8 * 4)?
     w := dev.buffer(8 * 4)?
     y := dev.buffer(8 * 4)?
@@ -203,13 +203,13 @@ fn main() ! gpu.GpuError
 
 ```ail rules=std.gpu.11 norun
 use std.gpu
-use std.gpu.ops
+use std.gpu.decode
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("no metal")
         return
-    ops := gpuops.open(dev)?
+    ops := decode.open(dev)?
     sums := dev.buffer(4)?
     sc := dev.buffer(2)?
     bi := dev.buffer(2)?
@@ -217,7 +217,7 @@ fn main() ! gpu.GpuError
     cx := dev.buffer(8)?
     xs := dev.buffer(8)?
     out := dev.buffer(8)?
-    s := gpuops.FoldScales(soff: 0, srow: 1, sgrp: 1, boff: 0, brow: 1, bgrp: 1)
+    s := decode.FoldScales(soff: 0, srow: 1, sgrp: 1, boff: 0, brow: 1, bgrp: 1)
     dev.run_all([ops.fold(sums, sc, bi, sx, cx, xs, out, 1, 1, 1, 1, 1, 1, s, 0)])?
     print(out.read_f64(1))
 ```

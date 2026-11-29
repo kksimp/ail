@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the device math of std.gpu.10-13 without a GPU: sf64.h against hardware doubles, every kernel of ops.h
-# run as C++ against the CPU's expressions, and the generated MSL in std/gpu/ops.ail up to date. From the repo root.
+# run as C++ against the CPU's expressions, and the generated MSL in std/gpu/decode.ail up to date. From the repo root.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=$(mktemp -d)
