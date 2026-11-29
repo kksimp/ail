@@ -103,6 +103,10 @@ fn bmq_run(kind int, out List[int], w str, wo int, xt str, nb int, span int)
             vec_mq6k_dp(p, x, d, nb, rows, tw)
         else
             vec_mq6k(p, x, d, nb, rows, tw)
+    elif kind == 5 and kq_fast()
+        vec_mq3k(p, x, d, nb, rows, tw)
+    elif kq_fast()
+        bmq_folded(kind, p, x, d, nb, rows, tw)
     else
         bmq_ref_k(kind, p, x, d, nb, rows, tw)
 
@@ -114,6 +118,48 @@ fn vec_mq6k(p int, x int, d int, nb int, rows int, tw int)
 ## `vec_mq6k` with the dot product instructions (assembled on ARM64 only, and only called when `dotprod_ok` is 1).
 fn vec_mq6k_dp(p int, x int, d int, nb int, rows int, tw int)
     bmq_ref_k(3, p, x, d, nb, rows, tw)
+
+## `vec_mq3k(p, x, d, nb, rows, tw)`: the 16 sums of `bk_block` (kind 5) of every row, block and token, `d[((r * nb + b) * 16 + g) * tw
+## + l]`; `vec_mq5g` and `vec_mq2g` the 32 words a block of `bk_groups`. AVX2 kernels on x86-64.
+fn vec_mq3k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(5, p, x, d, nb, rows, tw)
+
+fn vec_mq5g(p int, x int, d int, nb int, rows int, tw int)
+    bmq_groups(4, p, x, d, nb, rows, tw)
+
+fn vec_mq2g(p int, x int, d int, nb int, rows int, tw int)
+    bmq_groups(6, p, x, d, nb, rows, tw)
+
+fn bmq_groups(kind int, p int, x int, d int, nb int, rows int, tw int)
+    for r in 0..rows
+        for b in 0..nb
+            for l in 0..tw
+                bk_groups(
+                    kind,
+                    p + (r * nb + b) * bq_stride(kind),
+                    x,
+                    tw,
+                    l,
+                    256 * b,
+                    d + 8 * ((r * nb + b) * 32 * tw + l),
+                    tw,
+                )
+
+## Q5_K and Q2_K blocks of tokens: per row the group sums by the kernel into a scratch list, then `bk_fold` for every block and token.
+fn bmq_folded(kind int, p int, x int, d int, nb int, rows int, tw int)
+    tmp := list_new(32 * nb * tw)
+    t := load64(list_addr(tmp) + 16)
+    sc := load64(list_addr(list_new(32)) + 16)
+    for r in 0..rows
+        pr := p + r * nb * bq_stride(kind)
+        if kind == 4
+            vec_mq5g(pr, x, t, nb, 1, tw)
+        else
+            vec_mq2g(pr, x, t, nb, 1, tw)
+        for b in 0..nb
+            bk_scales(kind, pr + b * bq_stride(kind), sc)
+            for l in 0..tw
+                bk_fold(t + 8 * b * 32 * tw, sc, tw, l, d + 8 * (((r * nb + b) * 2) * tw + l), tw)
 
 ## `block_q6_k`, `block_q5_k`, `block_q3_k` and `block_q2_k` (`kind` 3 to 6): the sums of `bk_block` (bdot_q.ail) for every
 ## row, block and token, `out[((r * nb + b) * per + h) * tw + l]` as for Q4_K.

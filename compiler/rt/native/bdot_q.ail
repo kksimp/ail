@@ -122,6 +122,10 @@ fn bq_run(kind int, out List[int], nb int, p int, q int)
             vec_q6k_dp(p, q, nb, d)
         else
             vec_q6k(p, q, nb, d)
+    elif kind == 5 and kq_fast()
+        vec_q3k(p, q, nb, d)
+    elif kq_fast()
+        kq_row_folded(kind, p, q, nb, d)
     else
         bk_row(kind, p, q, nb, d)
     store64(list_addr(out), nb * bq_per(kind))
@@ -285,3 +289,75 @@ fn vec_q6k(p int, q int, nb int, out int)
 ## `vec_q6k` with the dot product instructions (assembled on ARM64 only, and only called when `dotprod_ok` is 1).
 fn vec_q6k_dp(p int, q int, nb int, out int)
     bk_row(3, p, q, nb, out)
+
+## 1 when the kernels of Q3_K, Q5_K and Q2_K are assembled for this target: x86-64 (every target but ARM64).
+fn kq_fast() int
+    t := target()
+    if t == 1 or t == 2
+        return 0
+    1
+
+## `rt.vec_q3k(p, q, nb, out)`: the 16 sums of `bk_block` (kind 5) of each of `nb` blocks, 64-bit words from `out + 128 b`. An
+## AVX2 kernel on x86-64.
+fn vec_q3k(p int, q int, nb int, out int)
+    bk_row(5, p, q, nb, out)
+
+## The group sums of the Q5_K (`kind` 4) or Q2_K (6) block at `w` against token `l` of the `tw`-lane layout at `x` (columns from
+## `col0`): `sum(u * x)` of each group of 16 columns as words at `d + 8 g dst` and the sums of `x` of the groups at `g` 16 to 31.
+fn bk_groups(kind int, w int, x int, tw int, l int, col0 int, d int, dst int)
+    for g in 0..16
+        mut dot := 0
+        mut xs := 0
+        for t in 0..16
+            xv := bmq_x(x, tw, l, col0 + 16 * g + t)
+            uv := if kind == 4 then bk_q5(w, g / 2, 16 * (g % 2) + t) else bk_q2(w, g, t)
+            dot = dot + uv * xv
+            xs = xs + xv
+        store64(d + 8 * g * dst, dot)
+        store64(d + 8 * (16 + g) * dst, xs)
+
+## `rt.vec_q5g(p, q, nb, out)` and `rt.vec_q2g`: `bk_groups` for each of `nb` blocks, 32 words a block from `out + 256 b`. AVX2
+## kernels on x86-64.
+fn vec_q5g(p int, q int, nb int, out int)
+    for b in 0..nb
+        bk_groups(4, p + 176 * b, q, 1, 0, 256 * b, out + 256 * b, 1)
+
+fn vec_q2g(p int, q int, nb int, out int)
+    for b in 0..nb
+        bk_groups(6, p + 84 * b, q, 1, 0, 256 * b, out + 256 * b, 1)
+
+## The scales (words `g`) and mins (words 16 + `g`) of the 16 groups of the Q5_K (`kind` 4) or Q2_K (6) block at `w`, stored at `s`:
+## those of Q5_K are those of sub-block `g / 2` (`bq_sm`), of Q2_K the low and high nibbles of scale byte `g`.
+fn bk_scales(kind int, w int, s int)
+    for g in 0..16
+        if kind == 4
+            store64(s + 8 * g, bq_sm(w, g / 2, 0))
+            store64(s + 8 * (16 + g), bq_sm(w, g / 2, 1))
+        else
+            v := load8(w + g)
+            store64(s + 8 * g, v & 15)
+            store64(s + 8 * (16 + g), v >> 4)
+
+## The `sumi` (stored at `d`) and `summs` (at `d + 8 dst`) from the group sums at `t` (`bk_groups`' layout with `tw` lanes, token
+## `l`) and the scales and mins at `s` (`bk_scales`): `sumi = sum_g scale * G_g` and `summs = sum_g min * X_g`.
+fn bk_fold(t int, s int, tw int, l int, d int, dst int)
+    mut sumi := 0
+    mut summs := 0
+    for g in 0..16
+        sumi = sumi + load64(s + 8 * g) * load64(t + 8 * (g * tw + l))
+        summs = summs + load64(s + 8 * (16 + g)) * load64(t + 8 * ((16 + g) * tw + l))
+    store64(d, sumi)
+    store64(d + 8 * dst, summs)
+
+## The row kernel of Q5_K or Q2_K: the group sums by the kernel into a scratch list, then `bk_fold` of each block.
+fn kq_row_folded(kind int, p int, q int, nb int, out int)
+    tmp := list_new(32 * nb)
+    t := load64(list_addr(tmp) + 16)
+    if kind == 4
+        vec_q5g(p, q, nb, t)
+    else
+        vec_q2g(p, q, nb, t)
+    sc := load64(list_addr(list_new(32)) + 16)
+    for b in 0..nb
+        bk_scales(kind, p + bq_stride(kind) * b, sc)
+        bk_fold(t + 256 * b, sc, 1, 0, out + 16 * b, 1)
