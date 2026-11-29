@@ -1,0 +1,77 @@
+## The Q6_K block-sum kernel of `out.sums_q6_k` with the dot product instructions (type.bytes.34, ADR 1350): `rt.vec_q6k_dp` of
+## compiler/rt/native/bdot_q.ail, whose AIL body (`bk_block`) is its definition and the reference of the bit-for-bit test
+## (tests/native/run/bytes_kquants.ail). Only called when `dotprod_ok` is 1 (`sdot` is FEAT_DotProd).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_q6k_kernel(name str) bool
+    name == "rt.vec_q6k_dp"
+
+## `rt.vec_q6k_dp(p, q, nb, out)`: for each of the `nb` (not 0) 210-byte Q6_K blocks at x0 and the 256 `i8` activations a
+## block at x1, the 16 sums `sum((q - 32) * x)` of the groups of 16 weights as 64-bit words at x3 + 128 b. A half of a
+## block (128 weights) loads `ql[0..32]` (v16, v17), `ql[32..64]` (v18, v19) and `qh[0..32]` (v20, v21); the four quarters
+## of 32 weights are `A & 15 | (H << 4) & 48`, `B & 15 | (H << 2) & 48`, `A >> 4 | H & 48` and `B >> 4 | (H >> 2) & 48`
+## in byte lanes (0 to 63), minus 32 (`sub`, exact in `i8`), and `sdot` of each 16 bytes with 16 activations gives the
+## four words of a group in v0 to v7 (group `2 quarter + half`). Two `addp` levels sum each group's words, in order,
+## into words 0 to 3 of v0 (groups 0 to 3) and v2 (4 to 7), and `sxtl` widens them to the stored words. v28 = 15 bytes,
+## v29 = 48 bytes, v30 = 32 bytes.
+fn gen_q6k_kernel(mut a Asm, name str)
+    if name != "rt.vec_q6k_dp"
+        unreachable("a64: no kernel {name}")
+    a.vmovi_0f(28)
+    a.lmovi16b(29, 48)
+    a.lmovi16b(30, 32)
+    top := a.label()
+    a.bind(top)
+    for h in 0..2
+        a.ldr_q(16, 0, 64 * h)
+        a.ldr_q(17, 0, 64 * h + 16)
+        a.ldr_q(18, 0, 64 * h + 32)
+        a.ldr_q(19, 0, 64 * h + 48)
+        a.ldr_q(20, 0, 128 + 32 * h)
+        a.ldr_q(21, 0, 128 + 32 * h + 16)
+        for qt in 0..4
+            for half in 0..2
+                src := (if qt % 2 == 0 then 16 else 18) + half
+                hq := 20 + half
+                acc := 2 * qt + half
+                if qt < 2
+                    a.vand(22, src, 28)
+                else
+                    a.lushr16b(22, src, 4)
+                if qt == 0
+                    a.lshl16b(23, hq, 4)
+                    a.vand(23, 23, 29)
+                elif qt == 1
+                    a.lshl16b(23, hq, 2)
+                    a.vand(23, 23, 29)
+                elif qt == 2
+                    a.vand(23, hq, 29)
+                else
+                    a.lushr16b(23, hq, 2)
+                    a.vand(23, 23, 29)
+                a.vorr(22, 22, 23)
+                a.vsub16b(22, 22, 30)
+                a.ldr_q(24, 1, 128 * h + 32 * qt + 16 * half)
+                a.vzero(acc)
+                a.lsdot(acc, 22, 24)
+        a.laddp4s(0, 0, 1)
+        a.laddp4s(1, 2, 3)
+        a.laddp4s(2, 4, 5)
+        a.laddp4s(3, 6, 7)
+        a.laddp4s(0, 0, 1)
+        a.laddp4s(2, 2, 3)
+        a.vsxtl2d(4, 0)
+        a.vsxtl2d_hi(5, 0)
+        a.vsxtl2d(6, 2)
+        a.vsxtl2d_hi(7, 2)
+        a.str_q(4, 3, 64 * h)
+        a.str_q(5, 3, 64 * h + 16)
+        a.str_q(6, 3, 64 * h + 32)
+        a.str_q(7, 3, 64 * h + 48)
+    a.alu_ri("add", 0, 0, 210)
+    a.alu_ri("add", 1, 1, 256)
+    a.alu_ri("add", 3, 3, 128)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()
