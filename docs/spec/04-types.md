@@ -1780,6 +1780,54 @@ fn main()
     print(out[0])                        # one token, one lane: -992
 ```
 
+**type.bytes.38** — *(experimental)* The attention of a decode step over a half-precision cache, as three methods on
+a `List[float]`. `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)` pushes `rep * n` numbers after the elements `sc`
+has: those of query head `j` (`q[qb + j * hd..][..hd]`, `j < rep`) come before those of head `j + 1`, and number `t` of
+head `j` is `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale` (`type.bytes.22`), so the same bits
+as that expression, each key widened once for two heads. `ys.softmax_rows(w)` replaces each row of `w` elements by
+`exp(x - top) / total`, `top` the largest element of the row (a NaN skipped) and `total` the sum of the `exp` terms in
+element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)` with
+`out` of `rep` heads of `m / rep` numbers adds to `out[j * (m / rep) + i]` the number
+`wt[t0 + j * wstride..][..vrow].dot_f16_le(vc[vb + 2 * i * vrow..][..2 * vrow])`: the value rows are `vrow` half-precision
+numbers each (the positions of one dimension, a transposed value cache), `i` below `m / rep`. A key, weight or value row that
+is not inside its list or bytes, `hd`, `vrow` or `rep` out of range (`rep` is 1 to 1024), a list that is not whole rows of
+`w`, or more than 2^27 numbers traps. No product is fused with a sum, so the results are the same on every target.
+*(ADR 1361)*
+
+**type.bytes.39** — *(experimental)* `x.rms_norm(w, eps)` on a `List[float]` is a new list of `x[i] * k * w[i]` (`x[i] * k`
+rounded first), `k = 1.0 / (x.dot(x) / n + eps).sqrt()` with `n = x.len()`, the sum of squares in the order of `dot`
+(`type.coll.36`); the lists must have one length, and an empty `x` gives an empty list. `v.rope(nh, hd, cs, sn)` turns each
+of the `nh` heads of `hd` numbers (even, from 2) at the start of `v`, with `a = v[b + i]` and `c = v[b + i + hd / 2]` for `i`
+below `hd / 2`: `v[b + i] = a * cs[i] - c * sn[i]` and `v[b + i + hd / 2] = c * cs[i] + a * sn[i]`, each product rounded
+before the sum; `cs` and `sn` need `hd / 2` numbers. `g.silu_mul(u, a, b)` is a new list with, for `i` in `a..b`,
+`g[i] / (1.0 + (-g[i]).exp()) * u[i]`, the division rounded before the product (`0 <= a <= b`, both lists at least `b` long).
+Out-of-range arguments trap. *(ADR 1361)*
+
+```ail rules=type.bytes.38,type.bytes.39
+fn main()
+    q := [1.0, 2.0, 3.0, 4.0]
+    mut kb := List[u8]()
+    for x in [1.0, 0.5, 0.25, 0.0, 2.0, 1.0, 0.0, 0.5]
+        kb.push_f16_le(x)
+    kc := bytes.from_list(kb)
+    mut sc := List[float]()
+    # One head of 4 numbers against two keys: 1 + 1 + 0.75 + 0 = 2.75 and 2 + 2 + 0 + 2 = 6.
+    sc.scores_f16(q, 0, 1, kc, 0, 8, 4, 2, 1.0)
+    print(sc)                            # [2.75, 6.0]
+    sc.softmax_rows(2)
+    print(sc[0] < sc[1])                 # true
+    mut out := [0.0, 0.0]
+    vc := b"\x00\x3c\x00\x40\x00\x40\x00\x44"
+    # Weights 0.5 and 0.25 against the value rows [1, 2] and [2, 4]: 1.0 and 2.0.
+    out.mix_f16([0.5, 0.25], 0, 2, 1, vc, 0, 2)
+    print(out)                           # [1.0, 2.0]
+    print([3.0, 4.0].rms_norm([1.0, 1.0], 0.0)[0] > 0.84)   # true
+    mut v := [1.0, 0.0, 0.0, 1.0]
+    v.rope(1, 4, [0.0, 1.0], [1.0, 0.0])
+    print(v)                             # [0.0, 0.0, 1.0, 1.0]
+    print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
