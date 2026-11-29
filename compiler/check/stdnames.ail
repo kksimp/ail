@@ -1,0 +1,694 @@
+## More names that programs from other languages guess for the standard
+## library (std.use.2, expr.name.1, mod.use.2; ADR 1357): `fs.mkdir`,
+## `json.loads`, `math.sqrt`, `yaml.load`. `std_guess` falls through to
+## `std_guess_more` for a dotted name; `std_item_guess` serves the standard
+## modules written in AIL. A guess is `fixable` only when the AIL function
+## takes the same arguments in the same order and unit, so the rewrite never
+## changes what a call means.
+
+fn renamed(new str, why str) StdGuess?
+    StdGuess(new: new, why: why, fixable: true)
+
+fn hinted(new str, why str) StdGuess?
+    StdGuess(new: new, why: why, fixable: false)
+
+WHY_METADATA := "`fs.metadata(path)` gives `Metadata ! IoError` with `is_dir`, `size` and `modified_ms`, so a path's kind is `m.is_dir` after `m := fs.metadata(path)?`; `fs.exists(path)` tests presence only (std.fs.10)"
+WHY_RUN := "`proc.run(\"git\", [\"status\"])` waits and gives `Output ! ProcError` with `status`, `out` and `err`; there is no shell, so each argument is its own list element (std.proc.1)"
+WHY_REGEX := "compile once with `re := regex.compile(pattern)?`, then `regex.is_match(re, text)`, `regex.find(re, text)`, `regex.find_all(re, text)` or `regex.replace(re, text, rep)`: the regex comes first, then the text (std.regex.1)"
+WHY_TO_TEXT := "a `Json` value's compact text is `j.to_text()` and `j.pretty(2)` indents it; a struct gets `to_json()` from `impl ToJson for T` with no body (json.print.1)"
+WHY_STR := "text functions are methods of `str`: `xs.join(sep)`, `s.split(sep)`, `s.contains(x)`, `s.starts_with(x)`, `s.trim()`, `s.to_upper()`, `s.replace(a, b)`, `s.repeat(n)`, `s.to_int()` (type.str.4)"
+
+## The AIL form of `head.name` as another library spells it; `none` when
+## the table has no entry.
+pub fn std_guess_more(name str) StdGuess?
+    if name.starts_with("math.") or name.starts_with("Math.")
+        return math_guess(name.slice(5, name.len()))
+    if name.starts_with("strings.") or name.starts_with("strconv.") or name.starts_with("string.")
+        return hinted("s.METHOD()", WHY_STR)
+    match name
+        "fs.mkdir" | "fs.mkdirs" | "fs.makedirs" | "fs.make_dirs" | "fs.create_dir" | "fs.create_dir_all" | "fs.mkdir_all" | "fs.mkdir_p" | "os.mkdir" | "os.makedirs" => renamed(
+            "fs.make_dir",
+            "`fs.make_dir(path)` creates a directory and any missing parents; an existing directory is not a failure (std.fs.7)",
+        )
+        "fs.delete" | "fs.unlink" | "fs.rm" | "fs.remove_file" | "fs.delete_file" | "fs.rmdir" | "fs.remove_dir" | "os.unlink" | "os.rmdir" => renamed(
+            "fs.remove",
+            "`fs.remove(path)` removes a file or an empty directory (std.fs.6)",
+        )
+        "fs.rmtree" | "fs.remove_all" | "fs.remove_dir_all" | "fs.rm_rf" | "shutil.rmtree" => hinted(
+            "fs.trash(path)",
+            "nothing removes a tree: `fs.remove(path)` takes a file or an empty directory, and `fs.trash(path)` moves a file or a whole directory to the system trash (std.fs.6, std.fs.26)",
+        )
+        "fs.move" | "fs.mv" | "shutil.move" => renamed(
+            "fs.rename",
+            "`fs.rename(from, to)` moves a file or directory, replacing a file at `to` (std.fs.11)",
+        )
+        "fs.read_file" | "fs.read_to_string" | "fs.read_string" | "fs.read" | "fs.read_all" | "fs.slurp" => renamed(
+            "fs.read_text",
+            "`fs.read_text(path)` gives the whole file as `str ! IoError`; `fs.read_bytes(path)` gives `bytes` (std.fs.1)",
+        )
+        "fs.write_file" | "fs.write_string" | "fs.write" => renamed(
+            "fs.write_text",
+            "`fs.write_text(path, text)` creates the file or replaces its contents; `fs.write_bytes(path, data)` writes `bytes` (std.fs.2)",
+        )
+        "fs.append" | "fs.append_file" | "fs.append_string" => renamed(
+            "fs.append_text",
+            "`fs.append_text(path, text)` creates the file or adds to its end (std.fs.3)",
+        )
+        "fs.listdir" | "fs.ls" | "fs.read_dir" | "fs.readdir" | "fs.list" | "fs.dir" | "os.listdir" => renamed(
+            "fs.list_dir",
+            "`fs.list_dir(path)` gives the names (not paths) of a directory's entries, sorted (std.fs.5)",
+        )
+        "fs.stat" | "fs.info" | "fs.file_info" | "os.stat" => renamed("fs.metadata", WHY_METADATA)
+        "fs.cp" | "fs.copy_file" | "shutil.copy" | "shutil.copyfile" => renamed(
+            "fs.copy",
+            "`fs.copy(from, to)` copies a file, replacing a file at `to` (std.fs.12)",
+        )
+        "fs.chmod" | "os.chmod" => renamed(
+            "fs.set_mode",
+            "`fs.set_mode(path, mode)` sets the permission bits (std.fs.29)",
+        )
+        "fs.exist" | "fs.is_exist" | "fs.file_exists" | "fs.path_exists" | "fs.existsSync" => renamed(
+            "fs.exists",
+            "`fs.exists(path)` is whether anything exists at the path (std.fs.4)",
+        )
+        "fs.is_dir" | "fs.isdir" | "fs.is_directory" | "fs.is_file" | "fs.isfile" | "fs.size" | "fs.file_size" | "fs.getsize" | "fs.mtime" | "fs.modified" | "path.is_dir" | "path.isdir" | "path.is_file" | "path.isfile" | "path.getsize" => hinted(
+            "fs.metadata(path)",
+            WHY_METADATA,
+        )
+        "fs.read_lines" | "fs.lines" | "fs.readlines" => hinted(
+            "fs.read_text(path)?.lines()",
+            "`fs.read_text(path)` gives the whole file and `s.lines()` its lines, without the line ends (std.fs.1)",
+        )
+        "fs.read_json" | "json.load" => hinted(
+            "parse_json(fs.read_text(path)?)?",
+            "`parse_json(text)` reads one JSON document as `Json ! JsonError`; `load_json[T](path)` reads a file into a type with `impl FromJson for T` (json.parse.1)",
+        )
+        "fs.touch" => hinted(
+            "fs.append_text(path, \"\")",
+            "appending nothing creates the file when it is missing and leaves its contents alone (std.fs.3)",
+        )
+        "fs.temp_file" | "fs.mktemp" | "fs.tempfile" | "fs.mkdtemp" | "tempfile.mkdtemp" => hinted(
+            "fs.make_temp_dir(prefix)",
+            "`fs.make_temp_dir(prefix)` creates a new empty directory for temporary files and gives its path; put the file in it (std.fs.37)",
+        )
+        "fs.cwd" | "fs.getcwd" | "os.getcwd" | "env.getcwd" | "env.current_dir" | "env.pwd" | "path.cwd" => renamed(
+            "env.cwd",
+            "`env.cwd()` is the working directory (std.env.3)",
+        )
+        "fs.abs" | "fs.absolute" | "fs.realpath" | "path.abspath" | "path.absolute" => renamed(
+            "path.abs",
+            "`path.abs(p)` is `p` made absolute against the working directory and cleaned; links are not resolved (std.path.8)",
+        )
+        "time.sleep" | "time.Sleep" | "time.delay" | "time.wait" => hinted(
+            "time.sleep_ms(ms)",
+            "`time.sleep_ms(ms)` pauses for milliseconds: one second is `time.sleep_ms(1000)` (std.time.2)",
+        )
+        "time.unix_ms" | "time.millis" | "time.now_millis" | "time.current_ms" | "Date.now" => renamed(
+            "time.now_ms",
+            "`time.now_ms()` is the time in milliseconds since 1970-01-01T00:00:00Z (std.time.1)",
+        )
+        "time.now" | "time.time" | "time.unix" | "time.now_s" | "time.timestamp" | "time.epoch" | "time.Now" => hinted(
+            "time.now_ms()",
+            "`time.now_ms()` is milliseconds since 1970-01-01T00:00:00Z, so seconds are `time.now_ms() / 1000`; a calendar time is `date.now()` (std.time.1)",
+        )
+        "time.monotonic" | "time.perf_counter" | "time.mono" | "time.now_ns" | "time.monotonic_ns" | "time.elapsed" | "time.clock" => hinted(
+            "time.mono_ns()",
+            "`time.mono_ns()` is a monotonic clock in nanoseconds, and `time.since_ms(start_ns)` the milliseconds since an earlier reading (std.time.3)",
+        )
+        "datetime.now" | "datetime.utcnow" | "datetime.today" | "date.utcnow" => hinted(
+            "date.now()",
+            "`date.now()` is the current instant in UTC and `date.now_local()` in the system zone, each a `DateTime`; its day is `dt.date` (std.date.11)",
+        )
+        "random.choice" | "random.pick" | "random.choose" => hinted(
+            "xs[random.int(0, xs.len() - 1)]",
+            "`random.int(lo, hi)` includes both ends, so this is one element of a list that is not empty (std.random.2)",
+        )
+        "random.sample" => hinted(
+            "random.shuffle(mut ys)",
+            "shuffle a `mut` copy of the list and take its first `n` elements, `ys[..n]` (std.random.4)",
+        )
+        "random.randrange" | "random.range" | "random.below" | "random.int_below" | "random.uniform_int" => hinted(
+            "random.int(lo, hi)",
+            "`hi` is included: a number from `a` up to but not `b` is `random.int(a, b - 1)` (std.random.2)",
+        )
+        "random.uniform" | "random.float_range" | "random.float_between" => hinted(
+            "lo + random.float() * (hi - lo)",
+            "`random.float()` is a `float` from 0.0 up to but not 1.0 (std.random.2)",
+        )
+        "random.rand" | "random.next_float" | "random.random_float" | "random.float01" => renamed(
+            "random.float",
+            "`random.float()` is a `float` from 0.0 up to but not 1.0 (std.random.2)",
+        )
+        "random.bool" | "random.coin" | "random.boolean" => hinted(
+            "random.int(0, 1) == 1",
+            "`random.int(lo, hi)` includes both ends (std.random.2)",
+        )
+        "random.bytes" | "random.random_bytes" | "os.urandom" | "secrets.token_bytes" => renamed(
+            "crypto.random_bytes",
+            "`crypto.random_bytes(n)` gives `n` bytes from the system's secure generator (std.crypto.2)",
+        )
+        "hash.md5" | "hash.md5_hex" => renamed(
+            "hash.md5_legacy",
+            "MD5 is `hash.md5_legacy(s)`, named so because it is broken against collisions and not for security (std.hash.2)",
+        )
+        "hash.sha1" | "hash.sha1_hex" => renamed(
+            "hash.sha1_legacy",
+            "SHA-1 is `hash.sha1_legacy(s)`, named so because it is broken against collisions and not for security (std.hash.2)",
+        )
+        "hash.sha256_hex" | "hash.sha2" | "hash.sha_256" => renamed(
+            "hash.sha256",
+            "`hash.sha256(s)` takes `str` or `bytes` and gives the digest as lower-case hex (std.hash.2)",
+        )
+        "hashlib.sha256" | "hashlib.md5" | "hashlib.sha1" | "hashlib.sha512" => hinted(
+            "hash.sha256(text)",
+            "`hash.sha256(s)` takes `str` or `bytes` and gives the digest as lower-case hex with no further call; `sha512`, `sha1_legacy` and `md5_legacy` do the same and the `_bytes` forms give raw bytes (std.hash.2)",
+        )
+        "env.getenv" | "env.var" | "env.get_var" | "env.get_env" | "env.lookup" | "os.getenv" | "os.Getenv" => renamed(
+            "env.get",
+            "`env.get(name)` gives `str?`: `none` when the variable is not set, so write `env.get(name) else \"default\"` (std.env.2)",
+        )
+        "env.environ" | "env.all" | "env.list" | "os.environ" => hinted(
+            "env.vars()",
+            "`env.vars()` is every environment variable as a `Map[str, str]`, and `env.get(name)` one of them as `str?` (std.env.5)",
+        )
+        "env.home_dir" | "env.home_directory" | "path.home" | "os.home" => renamed(
+            "env.home",
+            "`env.home()` is the user's home directory as `str?` (std.env.6)",
+        )
+        "env.set" | "env.setenv" | "env.set_var" | "env.put" | "os.setenv" | "os.putenv" => hinted(
+            "proc.options()",
+            "a program does not change its own environment; a child's is set on `mut opts := proc.options()` with `opts.env[\"KEY\"] = \"value\"`, then `proc.run_with(cmd, args, opts)` (std.proc.13)",
+        )
+        "path.basename" | "path.filename" | "path.file_name" | "path.name" => renamed(
+            "path.base",
+            "`path.base(p)` is the text after the last separator (std.path.2)",
+        )
+        "path.dirname" | "path.parent" => renamed(
+            "path.dir",
+            "`path.dir(p)` is `p` without its last component (std.path.2)",
+        )
+        "path.extname" | "path.extension" | "path.suffix" => hinted(
+            "path.ext(p)",
+            "`path.ext(\"a.txt\")` is `txt`, without the dot (std.path.3)",
+        )
+        "path.splitext" | "path.split_extension" => hinted(
+            "path.split_ext(p)",
+            "`path.split_ext(\"a.txt\")` is the pair `(\"a\", \"txt\")`, the extension without its dot (std.path.3)",
+        )
+        "path.normalize" | "path.normpath" => renamed(
+            "path.clean",
+            "`path.clean(p)` drops empty and `.` components and resolves `..` by the text alone (std.path.7)",
+        )
+        "path.isabs" | "path.is_absolute" | "path.isAbsolute" => renamed(
+            "path.is_abs",
+            "`path.is_abs(p)` is whether `p` starts at a root (std.path.6)",
+        )
+        "path.relpath" | "path.relative" | "path.relative_to" => hinted(
+            "path.rel(base, target)",
+            "the base comes first and the result is `str?`: `none` when no relative path leads from `base` to `target` (std.path.11)",
+        )
+        "path.split" | "path.components" | "path.segments" => hinted(
+            "path.parts(p)",
+            "`path.parts(p)` is the root and each component as a `List[str]`; `path.dir(p)` and `path.base(p)` are the two halves (std.path.9)",
+        )
+        "path.expanduser" | "path.expand_user" | "path.expand" => renamed(
+            "path.expand_home",
+            "`path.expand_home(p)` is `p` with a leading `~` replaced by the home directory (std.path.14)",
+        )
+        "os.path" => hinted(
+            "path.join(a, b)",
+            "`os.path.NAME` is `path.NAME` in AIL: `path.join(a, b)`, `path.base(p)`, `path.dir(p)`, `path.ext(p)`, `path.abs(p)`; `os.path.exists(p)` is `fs.exists(p)` (std.path.1)",
+        )
+        "proc.exec" | "proc.execute" | "proc.call" | "proc.check_output" | "proc.system" | "proc.command" | "proc.sh" | "proc.shell" | "proc.output" | "subprocess.run" | "subprocess.check_output" | "subprocess.call" | "os.system" => hinted(
+            "proc.run(cmd, args)",
+            WHY_RUN,
+        )
+        "proc.spawn" | "proc.popen" | "subprocess.Popen" => hinted(
+            "proc.start(cmd, args)",
+            "`proc.start(cmd, args)` returns a `Child ! ProcError` at once, with its output as channels, and `proc.wait(move child)` gives its exit status; `proc.run(cmd, args)` waits and gives the whole output (std.proc.4)",
+        )
+        "proc.getpid" | "os.getpid" | "proc.id" => renamed(
+            "proc.pid",
+            "`proc.pid()` is the process id of the running program (std.proc.15)",
+        )
+        "io.readline" | "io.input" | "io.read_ln" | "io.readln" | "io.get_line" | "io.gets" => renamed(
+            "io.read_line",
+            "`io.read_line()` gives one line as `str?`, `none` at the end of input (std.io.1)",
+        )
+        "io.read" | "io.read_to_string" | "io.read_stdin" | "io.stdin_text" => renamed(
+            "io.read_all",
+            "`io.read_all()` is the rest of standard input as `str` (std.io.2)",
+        )
+        "io.read_lines" | "io.readlines" | "io.lines" | "io.stdin" | "io.stdin_lines" | "sys.stdin" => hinted(
+            "io.read_all().lines()",
+            "`io.read_all()` is the rest of standard input and `s.lines()` its lines; `io.read_line()` reads one line as `str?` (std.io.2)",
+        )
+        "io.write" | "io.put" | "io.print_raw" | "io.stdout" | "sys.stdout" | "io.write_str" => hinted(
+            "io.write_bytes(text.to_bytes())",
+            "`print(value)` adds a newline; text with no newline added is `io.write_bytes(text.to_bytes())` (std.io.6)",
+        )
+        "regex.new" | "regex.parse" | "regex.build" | "regex.make" | "re.compile" => renamed(
+            "regex.compile",
+            "`regex.compile(pattern)` gives `Regex ! RegexError` (std.regex.2)",
+        )
+        "regex.test" | "regex.has_match" | "regex.contains" => renamed(
+            "regex.is_match",
+            "`regex.is_match(re, text)` is whether the regex matches anywhere in the text (std.regex.1)",
+        )
+        "regex.search" | "regex.first" | "regex.find_first" => renamed(
+            "regex.find",
+            "`regex.find(re, text)` is the leftmost match as `Match?` (std.regex.4)",
+        )
+        "regex.sub" | "regex.gsub" | "regex.replace_all" | "regex.substitute" => hinted(
+            "regex.replace(re, text, rep)",
+            "`regex.replace(re, text, rep)` replaces every match, and the text comes before the replacement; `regex.replace_first` replaces one (std.regex.7)",
+        )
+        "re.sub" | "re.search" | "re.match" | "re.findall" | "re.split" | "re.fullmatch" | "re.finditer" => hinted(
+            "regex.find(re, text)",
+            WHY_REGEX,
+        )
+        "json.loads" | "json.parse" | "JSON.parse" | "json.decode" | "json.unmarshal" | "json.from_str" | "json.parse_json" => renamed(
+            "parse_json",
+            "`parse_json(text)` reads one JSON document as `Json ! JsonError`; it needs no module (json.parse.1)",
+        )
+        "json.dumps" | "json.dump" | "JSON.stringify" | "json.encode" | "json.stringify" | "json.marshal" | "json.to_string" | "json.to_text" => hinted(
+            "j.to_text()",
+            WHY_TO_TEXT,
+        )
+        "base64.encode" | "base64.b64encode" | "base64.encode_to_string" | "base64.encodebytes" | "base64.standard_b64encode" => hinted(
+            "b.base64()",
+            "base64 is a method of `bytes`: `s.to_bytes().base64()` gives the text, and `bytes.from_base64(text)` reads it back as `bytes?` (type.bytes.12)",
+        )
+        "base64.decode" | "base64.b64decode" | "base64.decodebytes" | "base64.decode_string" => hinted(
+            "bytes.from_base64(text)",
+            "`bytes.from_base64(text)` is `bytes?`: `none` unless the text is standard base64 with its padding (type.bytes.13)",
+        )
+        "hex.encode" | "hex.encode_to_string" | "binascii.hexlify" | "hex.EncodeToString" => hinted(
+            "b.hex()",
+            "`b.hex()` on `bytes` is two lower-case hexadecimal digits per byte, and `bytes.from_hex(text)` reads them back as `bytes?` (type.bytes.11)",
+        )
+        "hex.decode" | "binascii.unhexlify" | "hex.DecodeString" => hinted(
+            "bytes.from_hex(text)",
+            "`bytes.from_hex(text)` is `bytes?`: `none` unless the text is an even number of hexadecimal digits (type.bytes.13)",
+        )
+        "regex.match" | "regex.matches" | "regex.fullmatch" | "regex.full_match" => hinted(
+            "regex.is_match(re, text)",
+            "`regex.is_match(re, text)` is whether the regex matches anywhere in the text, and `regex.find(re, text)` the leftmost match as `Match?`; anchor the pattern with `^` and `$` to match the whole text (std.regex.5)",
+        )
+        "net.fetch" | "net.http_get" | "net.get_url" | "net.download" => hinted(
+            "net.get(url)",
+            "`net.get(url)` gives `Response ! NetError` with `status`, `headers` and `body`; any status is a success (std.net.2)",
+        )
+        "path.resolve" => renamed(
+            "path.abs",
+            "`path.abs(p)` is `p` made absolute against the working directory and cleaned; links are not resolved (std.path.8)",
+        )
+        "path.realpath" | "path.canonicalize" => hinted(
+            "path.abs(p)",
+            "`path.abs(p)` is `p` made absolute and cleaned; links are not resolved, and `fs.read_link(p)` reads one link (std.path.8)",
+        )
+        "task.sleep" | "thread.sleep" | "os.sleep" | "io.sleep" => hinted(
+            "time.sleep_ms(ms)",
+            "`time.sleep_ms(ms)` takes milliseconds, so one second is `time.sleep_ms(1000)` (std.time.2)",
+        )
+        "compress.gzip_compress" | "compress.gzip_encode" => renamed(
+            "compress.gzip",
+            "`compress.gzip(data)` takes `bytes` or `str` and gives the gzip stream as `bytes` (std.compress.1)",
+        )
+        "compress.gzip_decompress" | "compress.gzip_decode" | "compress.ungzip" => renamed(
+            "compress.gunzip",
+            "`compress.gunzip(data)` gives `bytes ! CompressError`; `.to_str()` makes text of it (std.compress.2)",
+        )
+        "compress.compress" | "compress.decompress" | "zlib.compress" | "zlib.decompress" | "gzip.compress" | "gzip.decompress" => hinted(
+            "compress.gzip(data)",
+            "each format has its pair: `compress.gzip` and `gunzip`, `compress.zlib` and `unzlib`, `compress.deflate` and `inflate`, `compress.zstd` and `unzstd`, `compress.brotli` and `unbrotli` (std.compress.1, std.compress.7)",
+        )
+        "glob.glob" | "glob.iglob" => renamed(
+            "fs.glob",
+            "`fs.glob(pattern)` gives the existing paths that match, sorted (std.fs.9)",
+        )
+        "requests.get" | "urllib.urlopen" | "http.Get" | "axios.get" => hinted(
+            "net.get(url)",
+            "`net.get(url)` sends an HTTP `GET` and gives `Response ! NetError` with `status`, `headers` and `body` (std.net.2)",
+        )
+        "requests.post" | "http.Post" | "axios.post" => hinted(
+            "net.post(url, body, content_type)",
+            "`net.post(url, body, content_type)` sends an HTTP `POST` and gives `Response ! NetError` (std.net.3)",
+        )
+        "Object.keys" => hinted(
+            "m.keys()",
+            "a map's keys are `m.keys()`, in insertion order (type.map.1)",
+        )
+        "Object.values" => hinted(
+            "m.values()",
+            "a map's values are `m.values()`, in insertion order (type.map.1)",
+        )
+        "Object.entries" => hinted(
+            "for k, v in m",
+            "a map is walked in insertion order with `for k, v in m` (type.map.1)",
+        )
+        _ => none
+
+## `math.NAME` and `Math.NAME`: the number methods and constants (type.num.9,
+## type.num.12, type.num.16-18).
+fn math_guess(n str) StdGuess?
+    match n
+        "sqrt" | "floor" | "ceil" | "round" | "abs" => hinted(
+            "x.{n}()",
+            "the math functions are methods of the number: `x.{n}()`; `floor`, `ceil` and `round` give a `float`, so add `.to_int()` for an `int` (type.num.9)",
+        )
+        "sin" | "cos" | "tan" | "atan" | "exp" | "log10" | "cbrt" => hinted(
+            "x.{n}()",
+            "the math functions are methods of a `float`: `x.{n}()` (type.num.16)",
+        )
+        "log2" => hinted(
+            "x.log2()",
+            "`x.log2()` is a method: the base-2 logarithm of a `float`, and its floor for an `int` (type.num.18)",
+        )
+        "log" | "ln" => hinted(
+            "x.ln()",
+            "the natural logarithm is the method `x.ln()`; `x.log2()` and `x.log10()` are the others (type.num.16)",
+        )
+        "fabs" => hinted("x.abs()", "the absolute value is the method `x.abs()` (type.num.9)")
+        "pow" => hinted(
+            "x.pow(y)",
+            "a power is the method `x.pow(y)`, on two `int`s or two `float`s (type.num.12)",
+        )
+        "min" | "max" => hinted(
+            "a.{n}(b)",
+            "`a.{n}(b)` takes two numbers, and `xs.{n}()` gives a list's as `T?` (type.num.12)",
+        )
+        "trunc" => hinted(
+            "x.to_int()",
+            "`x.to_int()` cuts a `float` toward zero and gives an `int` (type.num.9)",
+        )
+        "pi" | "PI" | "Pi" => hinted(
+            "float.PI",
+            "the constants are `float.PI`, `float.E`, `float.TAU`, `float.INF` and `float.NAN` (type.num.18)",
+        )
+        "e" | "E" => hinted(
+            "float.E",
+            "the constants are `float.PI`, `float.E`, `float.TAU`, `float.INF` and `float.NAN` (type.num.18)",
+        )
+        "tau" | "TAU" => hinted(
+            "float.TAU",
+            "the constants are `float.PI`, `float.E`, `float.TAU`, `float.INF` and `float.NAN` (type.num.18)",
+        )
+        "inf" | "Inf" | "INF" | "Infinity" => hinted(
+            "float.INF",
+            "the constants are `float.PI`, `float.E`, `float.TAU`, `float.INF` and `float.NAN` (type.num.18)",
+        )
+        "nan" | "NaN" | "NAN" => hinted(
+            "float.NAN",
+            "the constants are `float.PI`, `float.E`, `float.TAU`, `float.INF` and `float.NAN` (type.num.18)",
+        )
+        "isnan" | "is_nan" | "isNaN" => hinted(
+            "x.is_nan()",
+            "`x.is_nan()` and `x.is_finite()` classify a `float` (type.num.18)",
+        )
+        "gcd" | "lcm" => hinted(
+            "a.{n}(b)",
+            "`a.gcd(b)` and `a.lcm(b)` are methods of `int` (type.num.17)",
+        )
+        "isqrt" => hinted(
+            "n.isqrt()",
+            "`n.isqrt()` is the integer square root, a method of `int` (type.num.17)",
+        )
+        "hypot" => hinted("x.hypot(y)", "`x.hypot(y)` is a method of `float` (type.num.16)")
+        "atan2" => hinted(
+            "y.atan2(x)",
+            "`y.atan2(x)` is a method of `float`, the receiver being `y` (type.num.16)",
+        )
+        "random" => hinted(
+            "random.float()",
+            "`random.float()` is a `float` from 0.0 up to but not 1.0, and `random.int(lo, hi)` an `int` with both ends included (std.random.2)",
+        )
+        _ => hinted(
+            "x.METHOD()",
+            "there is no `math` module: the math functions are methods of the number (`x.sqrt()`, `x.floor()`, `x.abs()`, `x.pow(y)`, `a.min(b)`) and the constants are `float.PI` and `float.E` (type.num.9)",
+        )
+
+## Another library's name for an item of a standard module written in AIL
+## (mod.use.2): `module` is the full name (`std.yaml`) and `item` the name
+## that is missing. `new` is the item to write after the module's name when
+## `fixable`, and the whole expression otherwise.
+pub fn std_item_guess(module str, item str) StdGuess?
+    match "{module}.{item}"
+        "std.yaml.load" | "std.yaml.loads" | "std.yaml.safe_load" | "std.yaml.decode" | "std.yaml.unmarshal" | "std.yaml.read" | "std.yaml.from_str" => renamed(
+            "parse",
+            "`yaml.parse(text)` reads YAML text as `Json ! YamlError` (std.yaml.1)",
+        )
+        "std.yaml.dump" | "std.yaml.dumps" | "std.yaml.safe_dump" | "std.yaml.encode" | "std.yaml.stringify" | "std.yaml.marshal" | "std.yaml.to_str" | "std.yaml.to_string" => renamed(
+            "write",
+            "`yaml.write(j)` is the YAML text of a `Json` value (std.yaml.11)",
+        )
+        "std.toml.load" | "std.toml.loads" | "std.toml.decode" | "std.toml.unmarshal" | "std.toml.read" | "std.toml.from_str" => renamed(
+            "parse",
+            "`toml.parse(text)` reads TOML text as `Json ! TomlError` (std.toml.1)",
+        )
+        "std.toml.dump" | "std.toml.dumps" | "std.toml.encode" | "std.toml.stringify" | "std.toml.marshal" | "std.toml.to_str" | "std.toml.to_string" => renamed(
+            "write",
+            "`toml.write(j)` is the TOML text of a `Json` object, `str ! TomlWriteError` (std.toml.9)",
+        )
+        "std.ini.load" | "std.ini.loads" | "std.ini.read" | "std.ini.decode" | "std.ini.from_str" => renamed(
+            "parse",
+            "`ini.parse(text)` reads INI text as `Json ! IniError`, one object per section (std.ini.1)",
+        )
+        "std.ini.dump" | "std.ini.dumps" | "std.ini.encode" | "std.ini.to_str" | "std.ini.to_string" => renamed(
+            "write",
+            "`ini.write(j)` is the INI text of a `Json` object (std.ini.8)",
+        )
+        "std.ini.load_env" | "std.ini.dotenv" | "std.ini.parse_dotenv" | "std.ini.env" => renamed(
+            "parse_env",
+            "`ini.parse_env(text)` reads `.env` text as `Map[str, str] ! IniError` (std.ini.5)",
+        )
+        "std.csv.reader" | "std.csv.read" | "std.csv.load" | "std.csv.loads" | "std.csv.parse_csv" | "std.csv.decode" | "std.csv.read_all" | "std.csv.from_str" => renamed(
+            "parse",
+            "`csv.parse(text)` gives the rows as `List[List[str]] ! CsvError`; `csv.records(text)` gives one `Map[str, str]` per row under the header, and `csv.open(path)` reads a file row by row (std.csv.1)",
+        )
+        "std.csv.DictReader" | "std.csv.dict_reader" | "std.csv.read_records" | "std.csv.read_dicts" | "std.csv.parse_records" => renamed(
+            "records",
+            "`csv.records(text)` gives one `Map[str, str]` per row, keyed by the header (std.csv.2)",
+        )
+        "std.csv.writer" | "std.csv.dump" | "std.csv.dumps" | "std.csv.encode" | "std.csv.format" | "std.csv.to_str" | "std.csv.to_string" | "std.csv.stringify" => renamed(
+            "write",
+            "`csv.write(rows)` is the CSV text of a `List[List[str]]`, quoting the fields that need it (std.csv.3)",
+        )
+        "std.uuid.uuid4" | "std.uuid.new" | "std.uuid.new_v4" | "std.uuid.random" | "std.uuid.generate" | "std.uuid.v4_str" | "std.uuid.uuid" | "std.uuid.NewRandom" => renamed(
+            "v4",
+            "`uuid.v4()` is a random `Uuid`; its text is `\"\{u}\"` (std.uuid.3)",
+        )
+        "std.uuid.uuid7" | "std.uuid.new_v7" | "std.uuid.NewV7" => renamed(
+            "v7",
+            "`uuid.v7()` is a time-ordered `Uuid` (std.uuid.4)",
+        )
+        "std.uuid.from_str" | "std.uuid.from_string" | "std.uuid.UUID" | "std.uuid.Parse" => renamed(
+            "parse",
+            "`uuid.parse(text)` gives `Uuid ! UuidError` (std.uuid.6)",
+        )
+        "std.log.error" | "std.log.Error" | "std.log.exception" | "std.log.critical" => renamed(
+            "err",
+            "the error level is `log.err(message)`, because `error` is a keyword (std.log.2)",
+        )
+        "std.log.warning" | "std.log.Warn" | "std.log.Warning" => renamed(
+            "warn",
+            "the warning level is `log.warn(message)` (std.log.2)",
+        )
+        "std.log.log" | "std.log.print" | "std.log.println" | "std.log.Info" | "std.log.Println" | "std.log.Printf" | "std.log.msg" => renamed(
+            "info",
+            "the levels are `log.debug`, `log.info`, `log.warn` and `log.err`, each taking the message (std.log.2)",
+        )
+        "std.semver.valid" | "std.semver.validate" => renamed(
+            "is_valid",
+            "`semver.is_valid(text)` is whether the text is a version (std.semver.2)",
+        )
+        "std.semver.cmp" | "std.semver.compare_versions" => renamed(
+            "compare",
+            "`semver.compare(a, b)` is -1, 0 or 1 for two parsed `Version`s (std.semver.3)",
+        )
+        "std.semver.gt" | "std.semver.lt" | "std.semver.eq" | "std.semver.gte" | "std.semver.lte" | "std.semver.sort" => hinted(
+            "semver.compare(a, b)",
+            "`semver.compare(a, b)` is -1, 0 or 1 for two parsed `Version`s (std.semver.3)",
+        )
+        "std.stats.stddev" | "std.stats.std" | "std.stats.std_dev" | "std.stats.sd" => renamed(
+            "stdev",
+            "`stats.stdev(xs)` is the sample standard deviation and `stats.pstdev(xs)` the population one, each `float?` (std.stats.5)",
+        )
+        "std.stats.var" | "std.stats.var_sample" => renamed(
+            "variance",
+            "`stats.variance(xs)` is the sample variance and `stats.pvariance(xs)` the population one, each `float?` (std.stats.5)",
+        )
+        "std.stats.avg" | "std.stats.average" | "std.stats.fmean" => renamed(
+            "mean",
+            "`stats.mean(xs)` is `float?`: `none` for an empty list (std.stats.2)",
+        )
+        "std.stats.quantile" | "std.stats.pct" => hinted(
+            "stats.percentile(xs, p)",
+            "`stats.percentile(xs, p)` takes `p` from 0 to 100, not a fraction: the median is `stats.percentile(xs, 50.0)` (std.stats.6)",
+        )
+        "std.stats.min" | "std.stats.max" | "std.stats.range" => hinted(
+            "stats.min_max(xs)",
+            "`stats.min_max(xs)` is the pair `(smallest, largest)?`; a list also has `xs.min()` and `xs.max()` (std.stats.8)",
+        )
+        "std.stats.sum" | "std.stats.count" => hinted(
+            "xs.sum()",
+            "a list has `xs.sum()` and `xs.len()` itself (std.stats.2)",
+        )
+        "std.textdiff.diff" | "std.textdiff.compare" | "std.textdiff.diff_lines" | "std.textdiff.ndiff" => renamed(
+            "lines",
+            "`textdiff.lines(a, b)` gives the edits as `List[Edit]`, and `textdiff.unified(a, b, name_a, name_b, context)` the text of a unified diff (std.textdiff.1)",
+        )
+        "std.textdiff.unified_diff" => hinted(
+            "textdiff.unified(a, b, name_a, name_b, context)",
+            "`textdiff.unified` takes the two texts, their two names and the lines of context (3 is usual), and gives the diff as `str` (std.textdiff.4)",
+        )
+        "std.textdiff.levenshtein" | "std.textdiff.edit_distance" | "std.textdiff.lev" => renamed(
+            "distance",
+            "`textdiff.distance(a, b)` is the Levenshtein distance in characters (std.textdiff.6)",
+        )
+        "std.textdiff.ratio" | "std.textdiff.similar" => renamed(
+            "similarity",
+            "`textdiff.similarity(a, b)` is from 0.0 to 1.0 (std.textdiff.7)",
+        )
+        "std.textdiff.patch" | "std.textdiff.apply_patch" => renamed(
+            "apply",
+            "`textdiff.apply(text, patch)` applies a unified diff and gives `str ! PatchError` (std.textdiff.8)",
+        )
+        "std.textwrap.shorten" | "std.textwrap.ellipsis" | "std.textwrap.clip" => renamed(
+            "truncate",
+            "`textwrap.truncate(s, cols)` cuts to `cols` terminal columns and ends with `…` (std.textwrap.4)",
+        )
+        "std.textwrap.strip_color" | "std.textwrap.strip_colors" | "std.textwrap.uncolor" => renamed(
+            "strip_ansi",
+            "`textwrap.strip_ansi(s)` is `s` without its escape sequences (std.textwrap.3)",
+        )
+        "std.textwrap.display_width" | "std.textwrap.wcwidth" | "std.textwrap.wcswidth" | "std.textwrap.len" => renamed(
+            "width",
+            "`textwrap.width(s)` is the terminal columns `s` takes (std.textwrap.2)",
+        )
+        "std.url.quote" | "std.url.escape" | "std.url.encode_component" | "std.url.percent_encode" | "std.url.urlencode_component" => renamed(
+            "encode",
+            "`url.encode(s)` percent-encodes one component; `url.encode_form(s)` writes a space as `+` (std.url.7)",
+        )
+        "std.url.unquote" | "std.url.unescape" | "std.url.decode_component" | "std.url.percent_decode" => renamed(
+            "decode",
+            "`url.decode(s)` is `str?`: `none` for a bad escape (std.url.7)",
+        )
+        "std.url.urlparse" | "std.url.urlsplit" | "std.url.Parse" | "std.url.from_str" | "std.url.new" => renamed(
+            "parse",
+            "`url.parse(s)` gives `Url ! UrlError` with `scheme`, `host`, `port`, `path`, `query` and `fragment` (std.url.2)",
+        )
+        "std.url.urljoin" | "std.url.join" => renamed(
+            "resolve",
+            "`url.resolve(base, ref)` finds a link against the page it is on and gives `str ! UrlError` (std.url.5)",
+        )
+        "std.url.parse_qs" | "std.url.parse_qsl" | "std.url.query_params" | "std.url.params" => hinted(
+            "url.query_map(u.query)",
+            "`url.query_map(query)` is a `Map[str, str]` of the decoded pairs and `url.parse_query(query)` every pair in order (std.url.9)",
+        )
+        "std.url.urlencode" | "std.url.encode_query" | "std.url.query_string" => renamed(
+            "build_query",
+            "`url.build_query(pairs)` writes a `List[(str, str)]` as `a=1&b=2`, encoded (std.url.9)",
+        )
+        "std.time.date.today" | "std.time.date.Today" => hinted(
+            "date.now_local().date",
+            "`date.now()` is the instant in UTC and `date.now_local()` in the system zone; its calendar day is the field `date` (std.date.11)",
+        )
+        "std.time.date.utcnow" | "std.time.date.now_utc" | "std.time.date.utc_now" => renamed(
+            "now",
+            "`date.now()` is the current instant in UTC (std.date.11)",
+        )
+        "std.time.date.parse" | "std.time.date.fromisoformat" | "std.time.date.from_iso" | "std.time.date.strptime" | "std.time.date.from_str" => hinted(
+            "date.parse_iso(text)",
+            "`date.parse_iso(text)` reads a time with its offset, `date.parse_date(text)` reads `YYYY-MM-DD`, and `date.parse_format_in(text, pattern, zone)` reads a `%Y-%m-%d` style pattern in a zone, the text first (std.date.14)",
+        )
+        "std.time.date.from_unix" | "std.time.date.fromtimestamp" | "std.time.date.from_timestamp" | "std.time.date.from_ms" | "std.time.date.from_unix_ms" | "std.time.date.unix" => hinted(
+            "date.utc(ms)",
+            "`date.utc(ms)` takes milliseconds since 1970, so Unix seconds are `date.utc(seconds * 1000)`; `date.at(ms, zone)` reads them in a zone (std.date.7)",
+        )
+        "std.time.date.strftime" | "std.time.date.format" => hinted(
+            "dt.format(pattern)",
+            "`format` is a method of a `Date` or `DateTime`: `dt.format(\"%Y-%m-%d %H:%M\")` (std.date.10)",
+        )
+        "std.net.http.get" | "std.net.http.Get" | "std.net.http.fetch" | "std.net.http.request" => hinted(
+            "net.get(url)",
+            "the HTTP client is `std.net`: `net.get(url)` gives `Response ! NetError` with `status`, `headers` and `body`; `std.net.http` is the server side (std.net.2)",
+        )
+        "std.net.http.post" | "std.net.http.Post" => hinted(
+            "net.post(url, body, content_type)",
+            "the HTTP client is `std.net`: `net.post(url, body, content_type)` gives `Response ! NetError`; `std.net.http` is the server side (std.net.3)",
+        )
+        "std.xml.fromstring" | "std.xml.parse_string" | "std.xml.load" | "std.xml.loads" | "std.xml.from_str" => renamed(
+            "parse",
+            "`xml.parse(text)` gives the root `Node ! XmlError` (std.xml.1)",
+        )
+        "std.xml.tostring" | "std.xml.dump" | "std.xml.dumps" | "std.xml.to_string" | "std.xml.to_str" | "std.xml.serialize" => hinted(
+            "xml.write(node, 2)",
+            "`xml.write(node, indent)` is the text of a node, indented by `indent` spaces per level (0 for one line) (std.xml.11)",
+        )
+        "std.html.fromstring" | "std.html.load" | "std.html.loads" | "std.html.parse_html" | "std.html.from_str" => renamed(
+            "parse",
+            "`html.parse(text)` reads a whole document and gives its `html` element (std.html.1)",
+        )
+        "std.html.escape_html" | "std.html.quote" => renamed(
+            "escape",
+            "`html.escape(s)` writes `&`, `<`, `>`, `\"` and `'` as character references (std.html.17)",
+        )
+        "std.markdown.to_html" | "std.markdown.render_html" | "std.markdown.markdown" | "std.markdown.convert" => renamed(
+            "html",
+            "`markdown.html(text)` is the HTML of CommonMark text (std.markdown.9)",
+        )
+        "std.template.format" | "std.template.substitute" | "std.template.fill" | "std.template.expand" => renamed(
+            "render",
+            "`template.render(tpl, data)` fills `\{\{name}}` tags from a `Json` object, escaping for HTML; `render_text` does not escape (std.template.2)",
+        )
+        "std.lru.new" | "std.lru.cache" | "std.lru.lru_cache" | "std.lru.LruCache" | "std.lru.Lru" => hinted(
+            "lru.Cache[K, V].new(capacity)",
+            "a cache is built by its type: `mut c := lru.Cache[str, int].new(100)`, then `c.put(k, v)` and `c.get(k)` (`V?`) (std.lru.1)",
+        )
+        _ => none
+
+## `j.name(...)` on a `Json` where `name` is another library's word for one of its methods
+## (expr.name.1): `new` is the method when `fixable`, the whole expression otherwise.
+pub fn json_method_guess(name str) StdGuess?
+    match name
+        "as_list" | "as_array" | "as_vec" | "to_list" | "as_items" => renamed(
+            "as_arr",
+            "`j.as_arr()` is `List[Json]?`, `none` when `j` is not an array (json.query.1)",
+        )
+        "as_dict" | "as_map" | "as_object" | "to_dict" | "to_map" => renamed(
+            "as_obj",
+            "`j.as_obj()` is `List[JsonMember]?`, the members in order, each with `key` and `value`; `j.get(key)` reads one (json.query.1)",
+        )
+        "as_string" | "as_text" => renamed(
+            "as_str",
+            "`j.as_str()` is `str?`, `none` when `j` is not a string (json.query.1)",
+        )
+        "as_float" | "as_number" | "as_f64" | "as_double" => renamed(
+            "as_num",
+            "`j.as_num()` is `float?` and `j.as_int()` is `int?` (json.query.1, json.query.4)",
+        )
+        "as_boolean" => renamed("as_bool", "`j.as_bool()` is `bool?` (json.query.1)")
+        "dumps" | "dump" | "stringify" | "to_json" | "serialize" | "encode" | "to_json_string" => renamed(
+            "to_text",
+            "`j.to_text()` is the compact JSON text and `j.pretty(2)` the indented one (json.print.1, json.print.4)",
+        )
+        "keys" => hinted(
+            "[m.key for m in (j.as_obj() else [])]",
+            "`j.as_obj()` is the members of an object in order, each with `key` and `value` (json.query.1)",
+        )
+        "is_null" | "is_none" => hinted(
+            "j == Json.Null",
+            "`Json` values compare with `==` (json.type.1)",
+        )
+        "has" | "contains" | "has_key" | "contains_key" => hinted(
+            "j.get(key) != none",
+            "`j.get(key)` is the member as `Json?`, `none` when it is missing or `j` is not an object (json.query.1)",
+        )
+        _ => none
+
+## `json_method_guess` when `rt` is `Json` and the program has no method `n` of its own on it.
+fn Checker.json_guess(self, rt Ty, n str) StdGuess?
+    if show(rt) != "`Json`"
+        return none
+    json_method_guess(n)

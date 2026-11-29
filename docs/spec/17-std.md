@@ -116,7 +116,14 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 **std.use.2** — A standard module's functions and types are referred to by
 qualified name, `fs.read_text(path)` and `fs.IoError` (`mod.use.2`). A
 module is not a value, and naming a function or type the
-module doesn't have is a compile-time error. *(ADR 0157)*
+module doesn't have is a compile-time error. When the name is another
+library's spelling of a standard function that takes the same arguments
+(`fs.mkdir` for `fs.make_dir`, `json.loads` for `parse_json`, `yaml.load` for
+`yaml.parse`), the diagnostic's fix is the rename and it is certain
+(`fix.auto.1`). When the AIL form differs in shape or unit (`fs.is_dir`,
+`time.sleep`, `random.choice`, `math.sqrt`), the help names the form and
+nothing is rewritten. The help for an unknown item of a standard module lists
+the module's `pub` items, functions first. *(ADR 0157, ADR 1357)*
 
 **std.use.3** — Two imports in one file MUST NOT make modules available under
 the same name. A local may reuse the name of a module imported with `use`; it
@@ -219,10 +226,13 @@ starts with a separator is everywhere. In a component, `*` matches any run of
 characters and `?` exactly one, and neither matches a leading `.` unless
 the component starts with `.`; any other character matches itself. A whole
 component `**` matches zero or more directories (not starting with `.`),
-and a trailing `**` matches everything below. A pattern starting with `/`
+and a trailing `**` matches everything below. A component with `*` or `?`
+goes through a link to a directory, as a literal one does; `**` does not. A
+pattern that ends in `/` matches directories only (links to one included),
+returned without the `/`. A pattern starting with `/`
 is absolute; otherwise paths are relative to the working directory and are
 returned without a leading `./`. Directories that can't be read are
-skipped, so `glob` never fails. *(ADR 0281)*
+skipped, so `glob` never fails. *(ADR 0281, ADR 1362)*
 
 **std.fs.10** — `metadata(path str) Metadata ! IoError` returns
 `struct Metadata { size int, modified_ms int, is_dir bool }`: the size in
@@ -4144,8 +4154,8 @@ order. Keys and values are JSON-escaped. *(ADR 1228)*
 **std.log.6** — `log.fields(map)` gives a `Logger` that adds `map` to every line
 before any per-call fields; `l.fields(more)` gives a copy that also carries
 `more` (a repeated key takes the new value). A `Logger` has `debug`, `info`,
-`warn`, `err`, `info_kv` and `err_kv`, filtered and formatted as the functions
-above. *(ADR 1228)*
+`warn`, `err`, `debug_kv`, `info_kv`, `warn_kv` and `err_kv`, filtered and
+formatted as the functions above. *(ADR 1228, ADR 1357)*
 
 **std.log.7** — `log.to_file(path) Logger ! fs.IoError` creates `path` if
 needed and gives a `Logger` that appends each line to it, in either format, and
