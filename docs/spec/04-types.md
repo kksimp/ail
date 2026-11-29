@@ -1777,6 +1777,19 @@ fn main()
     print(out[0])                        # one token, one lane: -992
 ```
 
+**type.bytes.45** — `xs.copy_forward(from, to, n)` on a `mut` `List[u8]` copies `n` bytes inside the list, one at a
+time from the first: for `i` from 0 to `n - 1`, `xs[to + i] = xs[from + i]`. When the source starts below the destination
+and the ranges overlap, the copy repeats the first `to - from` bytes of the source (the match copy of an LZ decoder:
+distance 1 repeats one byte). It traps, before any byte changes, when `from`, `to` or `n` is negative or either range
+ends past `xs.len()`. *(ADR 1381)*
+
+```ail rules=type.bytes.45
+fn main()
+    mut xs := [97.to_u8(), 98.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()]
+    xs.copy_forward(0, 2, 4)
+    print(bytes.from_list(xs).text())    # ababab
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
