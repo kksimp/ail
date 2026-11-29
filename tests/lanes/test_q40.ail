@@ -12,3 +12,23 @@ use qk
     assert(qk.block_sums_ref(x, 32) == xs)
     assert(qk.q40_rows(w, rows, nb, x, xs) == want)
     assert(qk.q40_rows8(w, rows, nb, x, xs) == want)
+
+@test fn q40_zero_padded_matches_scalar()
+    nb := 16
+    rows := 3
+    w := qk.rand_bytes(21, rows * nb * 18)
+    x := qk.rand_bytes(22, nb * 32)
+    xz := qk.q40_arrange(x)
+    xs := qk.block_sums(x, 32)
+    want := qk.q40_ref(w, rows, nb, x)
+    assert(qk.q40_rows_z(w, rows, nb, xz, xs) == want)
+    assert(qk.q40_rows8_z(w, rows, nb, xz, xs) == want)
+
+@test fn q40_plain_load_matches_scalar()
+    nb := 16
+    rows := 3
+    w := qk.rand_bytes(23, rows * nb * 18)
+    x := qk.rand_bytes(24, nb * 32)
+    xs := qk.block_sums(x, 32)
+    wp := w + b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert(qk.q40_rows8_p(wp, rows, nb, qk.q40_arrange_p(x), xs) == qk.q40_ref(w, rows, nb, x))

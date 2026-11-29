@@ -1,0 +1,102 @@
+## The multi-token Q8_0 block-sum kernel of `out.block_q8_0` (type.bytes.30, ADR 1344): `rt.vec_mq80` of
+## compiler/rt/native/bmq.ail, whose AIL body is its definition. Tokens sit in the lanes. For each four columns of a
+## block, the four `i8` weights of a row are repeated in every word (`ld1r`), multiplied by the sixteen bytes of `xt`
+## (four columns of four tokens) as halfwords (`smull`, `smull2`: exact, signed times signed) and added in pairs into
+## word lanes (`sadalp`), two words a token, over the eight steps of the block (under 2^20 in all). `addp` joins the two
+## pair sums of a token and `sxtl` makes the 64-bit words stored at `d + 8 * ((r * nb + b) * tw + l)`. Several rows
+## (2 for 16 tokens, else 4) share the activation loads; the code is made for 4, 8 and 16 tokens.
+## x0 = p, x1 = x, x2 = d, x3 = nb, x4 = rows, x5 = tw. No stack.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_mq80_kernel(name str) bool
+    name == "rt.vec_mq80"
+
+pub fn gen_mq80_kernel(mut a Asm, name str)
+    a.mov_ri(6, 34)
+    a.mul(6, 3, 6)
+    a.mov_rr(8, 1)
+    l8 := a.label()
+    l4 := a.label()
+    a.cmp_ri(5, 8)
+    a.b_cond(EQ, l8)
+    a.cmp_ri(5, 4)
+    a.b_cond(EQ, l4)
+    mq80_variant(mut a, 4, 2)
+    a.bind(l8)
+    mq80_variant(mut a, 2, 4)
+    a.bind(l4)
+    mq80_variant(mut a, 1, 4)
+
+## The row loop for `g` groups of four tokens: `rows` rows at a time (x10.. weights, x14.. sums), then one at a time.
+## x6 = the bytes of a row of weights, x7 = the bytes of a row of sums, x8 = the activations, x9 = the block counter.
+fn mq80_variant(mut a Asm, g int, rows int)
+    tw := 4 * g
+    a.mov_ri(7, 8 * tw)
+    a.mul(7, 3, 7)
+    top := a.label()
+    tail := a.label()
+    top1 := a.label()
+    done := a.label()
+    a.bind(top)
+    a.cmp_ri(4, rows)
+    a.b_cond(LO, tail)
+    mq80_blocks(mut a, g, rows)
+    a.alu_ri("sub", 4, 4, rows)
+    a.b(top)
+    a.bind(tail)
+    a.cbz(4, done)
+    a.bind(top1)
+    mq80_blocks(mut a, g, 1)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, top1)
+    a.bind(done)
+    a.ret()
+
+## The blocks of `rows` rows against `g` groups of four tokens: x0 and x2 are the next row's weights and sums and move on.
+## Accumulators: v16 + 2 * (`r * g + j`) for the first two tokens of group `j` of row `r`, the next one for the other two;
+## the activations of the step v0..; the weights of row `r` v`g + r`; products v6, v7.
+fn mq80_blocks(mut a Asm, g int, rows int)
+    tw := 4 * g
+    for r in 0..rows
+        if r == 0
+            a.mov_rr(10, 0)
+            a.mov_rr(14, 2)
+        else
+            a.alu_rr("add", 10 + r, 9 + r, 6)
+            a.alu_rr("add", 14 + r, 13 + r, 7)
+    a.mov_rr(1, 8)
+    a.mov_rr(9, 3)
+    top := a.label()
+    a.bind(top)
+    for i in 0..2 * rows * g
+        a.vzero(16 + i)
+    for r in 0..rows
+        a.alu_ri("add", 10 + r, 10 + r, 2)
+    for s in 0..8
+        for j in 0..g
+            a.ldr_q(j, 1, s * tw * 4 + 16 * j)
+        for r in 0..rows
+            a.vld1r4s_post(g + r, 10 + r)
+        for r in 0..rows
+            for j in 0..g
+                acc := 16 + 2 * (r * g + j)
+                a.vsmull8(6, g + r, j)
+                a.vsmull8_hi(7, g + r, j)
+                a.vsadalp(acc, 6)
+                a.vsadalp(acc + 1, 7)
+    for r in 0..rows
+        for j in 0..g
+            acc := 16 + 2 * (r * g + j)
+            a.vaddp4s(0, acc, acc + 1)
+            a.vsxtl2d(1, 0)
+            a.vsxtl2d_hi(2, 0)
+            a.str_q(1, 14 + r, 32 * j)
+            a.str_q(2, 14 + r, 32 * j + 16)
+    a.alu_ri("add", 1, 1, 32 * tw)
+    for r in 0..rows
+        a.alu_ri("add", 14 + r, 14 + r, 8 * tw)
+    a.alu_ri("sub", 9, 9, 1)
+    a.cbnz(9, top)
+    a.mov_rr(0, 9 + rows)
+    a.mov_rr(2, 13 + rows)

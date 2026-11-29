@@ -46,7 +46,10 @@ TS_ROLE := 384
 # A client's resumption secret, and the key its session tickets are cached under (ADR 1339).
 TS_RES := 392
 TS_KEY := 400
-TS_BYTES := 408
+# The write lock word (ADR 1342): a record is sealed with the write key and sequence number and
+# written under it, and a KeyUpdate answer switches the key under it, so tasks never interleave.
+TS_WLK := 440
+TS_BYTES := 448
 
 # Global slot 71: the cache of session tickets (tr_cache, ADR 1339).
 TLS_TICKETS := 71
@@ -351,7 +354,30 @@ fn tc_hex2(v int) str
     s.slice(2, 4)
 
 ## Write `n` bytes at `p` as records of type `ty`.
+## Take the write lock of the connection state `st`: a futex mutex that sleeps in slices, so a task
+## on a deterministic schedule gives the turn away instead of blocking it.
+fn tc_wlock(st int)
+    w := st + TS_WLK
+    while atomic_cas(w, 0, 1) != 0
+        if det_on()
+            det_relax()
+        else
+            futex_wait_timed(w, 1, 20)
+
+fn tc_wunlock(st int)
+    w := st + TS_WLK
+    atomic_store(w, 0)
+    futex_wake(w, 1)
+
 fn tc_write_record(o int, ty int, p int, n int) int
+    st := load64(o + NET_TLS)
+    tc_wlock(st)
+    r := tc_write_record_locked(o, ty, p, n)
+    tc_wunlock(st)
+    r
+
+## `tc_write_record` holding the write lock.
+fn tc_write_record_locked(o int, ty int, p int, n int) int
     st := load64(o + NET_TLS)
     mut done := 0
     mut first := true
@@ -1360,11 +1386,16 @@ fn tc_post(o int) int
                 store8(ku + 2, 0)
                 store8(ku + 3, 1)
                 store8(ku + 4, 0)
-                w := tc_write_record(o, 22, ku, 5)
+                # The answer and our key change go out as one step: a writer's record
+                # never falls between them (ADR 1342).
+                tc_wlock(st)
+                w := tc_write_record_locked(o, 22, ku, 5)
+                if w >= 0
+                    kdh_expand_label(hl, st + TS_WSEC, "traffic upd", 0, 0, hl, nx)
+                    tc_set_keys(st, false, nx)
+                tc_wunlock(st)
                 if w < 0
                     return w
-                kdh_expand_label(hl, st + TS_WSEC, "traffic upd", 0, 0, hl, nx)
-                tc_set_keys(st, false, nx)
         elif ty == 4
             if load64(st + TS_ROLE) == 0
                 tc_ticket(st, hs + 4, len)

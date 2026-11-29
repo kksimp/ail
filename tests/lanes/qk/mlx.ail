@@ -44,21 +44,50 @@ pub fn mlx_rows_madd(w bytes, rows int, ng int, xa bytes, xs List[int]) List[int
             out.push(a.madd_i16(ones).wrapping_add(b.madd_i16(ones)).sum())
     out
 
-## Eight groups at a time: eight accumulators reduced with `hsum8` (`ng` a multiple of 8).
+## Eight groups at a time: eight named accumulators reduced with `hsum8` (`ng` a multiple of 8); written out so no
+## lane value crosses a call.
 pub fn mlx_rows8(w bytes, rows int, ng int, xa bytes, xs List[int]) List[int]
     zero := lane.I32x8.splat(0)
     low := lane.U8x32.splat(15)
     mut out := List[int]()
     for r in 0..rows
         for t in 0..ng / 8
-            mut vs := List[lane.I32x8]()
-            for i in 0..8
-                g := 8 * t + i
-                v := lane.U8x32.load(w, (r * ng + g) * 32)
-                acc := v.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, 64 * g), zero)
-                vs.push(v.shr(4).dot4_u8i8(lane.I8x32.load(xa, 64 * g + 32), acc))
-            for s in lane.hsum8(vs).to_list()
-                out.push(s)
+            g := 8 * t
+            at := (r * ng + g) * 32
+            xo := 64 * g
+            v0 := lane.U8x32.load(w, at + 0)
+            c0 := v0.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 0), zero)
+            a0 := v0.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 32), c0)
+            v1 := lane.U8x32.load(w, at + 32)
+            c1 := v1.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 64), zero)
+            a1 := v1.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 96), c1)
+            v2 := lane.U8x32.load(w, at + 64)
+            c2 := v2.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 128), zero)
+            a2 := v2.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 160), c2)
+            v3 := lane.U8x32.load(w, at + 96)
+            c3 := v3.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 192), zero)
+            a3 := v3.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 224), c3)
+            v4 := lane.U8x32.load(w, at + 128)
+            c4 := v4.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 256), zero)
+            a4 := v4.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 288), c4)
+            v5 := lane.U8x32.load(w, at + 160)
+            c5 := v5.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 320), zero)
+            a5 := v5.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 352), c5)
+            v6 := lane.U8x32.load(w, at + 192)
+            c6 := v6.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 384), zero)
+            a6 := v6.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 416), c6)
+            v7 := lane.U8x32.load(w, at + 224)
+            c7 := v7.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 448), zero)
+            a7 := v7.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 480), c7)
+            s := lane.hsum8(a0, a1, a2, a3, a4, a5, a6, a7)
+            out.push(s.get(0))
+            out.push(s.get(1))
+            out.push(s.get(2))
+            out.push(s.get(3))
+            out.push(s.get(4))
+            out.push(s.get(5))
+            out.push(s.get(6))
+            out.push(s.get(7))
     out
 
 ## The scalar loop that defines the result, over the original activation order `x`.

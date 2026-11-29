@@ -1,0 +1,112 @@
+## The multi-token Q8_0 block-sum kernel of `out.block_q8_0` (type.bytes.30, ADR 1344): `rt.vec_mq80` of
+## compiler/rt/native/bmq.ail, whose AIL body is its definition. Tokens sit in the lanes. For each four columns of a
+## block, the four `i8` weights of a row are widened to words and repeated for four tokens (`vpbroadcastd`,
+## `vpmovsxbw`), the four columns of four tokens (16 bytes of `xt`) are widened to words (`vpmovsxbw`), and
+## `vpmaddwd` gives per token the two pair sums (exact: signed times signed in words, a pair is at most 2^15) which
+## `vpaddd` adds over the eight steps of the block. A `vphaddd` joins the two pair sums of a token, `vpermq` puts the
+## tokens in order and `vpmovsxdq` makes the 64-bit words stored at `d + 8 * ((r * nb + b) * tw + l)`. Two rows share
+## the activation loads; the code is made for 4, 8 and 16 tokens.
+## rdi = p, rsi = x, rdx = d, rcx = nb, r8 = rows, r9 = tw.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_mq80_kernel(name str) bool
+    name == "rt.vec_mq80"
+
+pub fn gen_mq80_kernel(mut a Asm, name str)
+    a.mov_rr(R11, RCX)
+    a.imul_rri(R11, R11, 34)
+    a.mov_rr(RAX, RSI)
+    l8 := a.label()
+    l4 := a.label()
+    a.alu_ri("cmp", R9, 8)
+    a.jcc(CC_E, l8)
+    a.alu_ri("cmp", R9, 4)
+    a.jcc(CC_E, l4)
+    mq80_variant(mut a, 4)
+    a.bind(l8)
+    mq80_variant(mut a, 2)
+    a.bind(l4)
+    mq80_variant(mut a, 1)
+
+## The row loop for `g` groups of four tokens: two rows at a time, then the last one.
+fn mq80_variant(mut a Asm, g int)
+    tw := 4 * g
+    a.imul_rri(R9, RCX, 8 * tw)
+    top2 := a.label()
+    tail := a.label()
+    top1 := a.label()
+    done := a.label()
+    a.bind(top2)
+    a.alu_ri("cmp", R8, 2)
+    a.jcc(CC_B, tail)
+    mq80_blocks(mut a, g, 2)
+    a.alu_rr("add", RDI, R11)
+    a.alu_rr("add", RDX, R9)
+    a.alu_ri("sub", R8, 2)
+    a.jmp(top2)
+    a.bind(tail)
+    a.alu_ri("cmp", R8, 0)
+    a.jcc(CC_E, done)
+    a.bind(top1)
+    mq80_blocks(mut a, g, 1)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, top1)
+    a.bind(done)
+    a.vzeroupper()
+    a.ret()
+
+## The blocks of `rows` (1 or 2) rows against `g` groups of four tokens. Accumulator of row `r`, group `j`: ymm `r * g + j`;
+## the widened activations of the step: ymm 8 + `j`; the widened weights of row `r`: ymm 12 + `r`; products: ymm 14.
+fn mq80_blocks(mut a Asm, g int, rows int)
+    tw := 4 * g
+    a.mov_rr(R10, RCX)
+    a.mov_rr(RSI, RAX)
+    top := a.label()
+    a.bind(top)
+    for i in 0..rows * g
+        a.vpxor(1, i, i, i)
+    for s in 0..8
+        for j in 0..g
+            a.vpmovsxbw_m(1, 8 + j, at(RSI, s * tw * 4 + 16 * j))
+        for r in 0..rows
+            m := if r == 0 then at(RDI, 2 + 4 * s) else at_index(RDI, R11, 1, 2 + 4 * s)
+            a.vpbroadcastd_m(0, 12 + r, m)
+            a.vpmovsxbw_r(1, 12 + r, 12 + r)
+        for r in 0..rows
+            for j in 0..g
+                a.vpmaddwd(1, 14, 12 + r, 8 + j)
+                a.vpaddd(1, r * g + j, r * g + j, 14)
+    for r in 0..rows
+        for j in 0..g / 2
+            mq80_store(mut a, r, r * g + 2 * j, at_row(r, 64 * j))
+        if g == 1
+            a.vphaddd(1, 8, r, r)
+            a.vpermq(8, 8, 8)
+            a.vpmovsxdq_r(1, 8, 8)
+            a.vmovdqu_mr(1, at_row(r, 0), 8)
+    a.alu_ri("add", RDI, 34)
+    a.alu_ri("add", RSI, 32 * tw)
+    a.alu_ri("add", RDX, 8 * tw)
+    a.alu_ri("sub", R10, 1)
+    a.jcc(CC_NE, top)
+
+## The output address of row `r` of the pair at byte `off` from the block's first sum.
+fn at_row(r int, off int) Mem
+    if r == 0
+        return at(RDX, off)
+    at_index(RDX, R9, 1, off)
+
+## Eight tokens' sums, the accumulators `acc` and `acc + 1`, as eight 64-bit words at `m` and `m + 32`.
+fn mq80_store(mut a Asm, r int, acc int, m Mem)
+    a.vphaddd(1, 8, acc, acc + 1)
+    a.vpermq(8, 8, 216)
+    a.vextracti128_i(9, 8, 1)
+    a.vpmovsxdq_r(1, 8, 8)
+    a.vpmovsxdq_r(1, 9, 9)
+    a.vmovdqu_mr(1, m, 8)
+    a.vmovdqu_mr(
+        1,
+        Mem(base: m.base, index: m.index, scale: m.scale, disp: m.disp + 32, sym: ""),
+        9,
+    )

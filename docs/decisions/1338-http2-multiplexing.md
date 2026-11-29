@@ -5,6 +5,7 @@
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** standard library; networking
 - **Spec rules:** `std.net.31` (extended)
+- **Amended by:** [ADR 1342](1342-tls-write-lock.md) (the KeyUpdate gap below is closed)
 - **Builds on:** [ADR 0913](0913-http2-client-over-alpn.md), kksimp/ail#1331, #1636
 
 ## Context
@@ -41,7 +42,7 @@ real locking.
 ## Consequences
 
 - Overlapping requests to one origin cost one TLS handshake and one socket.
-- Known gap: a server's TLS KeyUpdate that asks for ours is answered by the
+- Known gap (closed by [ADR 1342](1342-tls-write-lock.md)): a server's TLS KeyUpdate that asks for ours is answered by the
   reader without the write lock (`tc_post`), so it could interleave with a
   writer's record; servers rarely send it.
 - The write lock is held across a socket write, which can wait for the peer

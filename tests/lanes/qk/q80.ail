@@ -13,25 +13,62 @@ pub fn q80_rows(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
     mut out := List[int]()
     for r in 0..rows
         for b in 0..nb
-            wb := q80_biased(w, (r * nb + b) * 34)
+            wb := lane.U8x32.load(w, (r * nb + b) * 34 + 2).bit_xor(lane.U8x32.splat(128))
             out.push(wb.dot4_u8i8(lane.I8x32.load(x, 32 * b), zero).sum() - 128 * xs[b])
     out
 
-## Eight blocks at a time, reduced with `hsum8` (`nb` is a multiple of 8).
+## Eight blocks at a time, eight named accumulators reduced with `hsum8` (`nb` is a multiple of 8); written out so no
+## lane value crosses a call.
 pub fn q80_rows8(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
     zero := lane.I32x8.splat(0)
+    bias := lane.U8x32.splat(128)
     mut out := List[int]()
     for r in 0..rows
         for g in 0..nb / 8
-            mut vs := List[lane.I32x8]()
-            for i in 0..8
-                b := 8 * g + i
-                vs.push(
-                    q80_biased(w, (r * nb + b) * 34).dot4_u8i8(lane.I8x32.load(x, 32 * b), zero),
-                )
-            sums := lane.hsum8(vs).to_list()
-            for i in 0..8
-                out.push(sums[i] - 128 * xs[8 * g + i])
+            b := 8 * g
+            at := (r * nb + b) * 34
+            xa := 32 * b
+            a0 := lane.U8x32
+                .load(w, at + 2)
+                .bit_xor(bias)
+                .dot4_u8i8(lane.I8x32.load(x, xa + 0), zero)
+            a1 := lane.U8x32
+                .load(w, at + 36)
+                .bit_xor(bias)
+                .dot4_u8i8(lane.I8x32.load(x, xa + 32), zero)
+            a2 := lane.U8x32
+                .load(w, at + 70)
+                .bit_xor(bias)
+                .dot4_u8i8(lane.I8x32.load(x, xa + 64), zero)
+            a3 := lane.U8x32
+                .load(w, at + 104)
+                .bit_xor(bias)
+                .dot4_u8i8(lane.I8x32.load(x, xa + 96), zero)
+            a4 := lane.U8x32
+                .load(w, at + 138)
+                .bit_xor(bias)
+                .dot4_u8i8(lane.I8x32.load(x, xa + 128), zero)
+            a5 := lane.U8x32
+                .load(w, at + 172)
+                .bit_xor(bias)
+                .dot4_u8i8(lane.I8x32.load(x, xa + 160), zero)
+            a6 := lane.U8x32
+                .load(w, at + 206)
+                .bit_xor(bias)
+                .dot4_u8i8(lane.I8x32.load(x, xa + 192), zero)
+            a7 := lane.U8x32
+                .load(w, at + 240)
+                .bit_xor(bias)
+                .dot4_u8i8(lane.I8x32.load(x, xa + 224), zero)
+            s := lane.hsum8(a0, a1, a2, a3, a4, a5, a6, a7)
+            out.push(s.get(0) - 128 * xs[b + 0])
+            out.push(s.get(1) - 128 * xs[b + 1])
+            out.push(s.get(2) - 128 * xs[b + 2])
+            out.push(s.get(3) - 128 * xs[b + 3])
+            out.push(s.get(4) - 128 * xs[b + 4])
+            out.push(s.get(5) - 128 * xs[b + 5])
+            out.push(s.get(6) - 128 * xs[b + 6])
+            out.push(s.get(7) - 128 * xs[b + 7])
     out
 
 ## The scalar loop that defines the result.

@@ -1,0 +1,54 @@
+# Multi-token Q4_0 block sums (type.bytes.30, ADR 1344): `out.block_q4_0(w, xt, nb, 0, 256)` over 256 rows of 48 blocks
+# (1,536 columns, 221 KiB, resident in the cache) against 16 tokens, best of 10, against the same sums written as a
+# scalar loop of `u8` and `i8` reads over 4 rows (timed, scaled to 256). Prints billions of multiply-adds a second.
+# `ail build tools/perfbench/micro/block_mq40.ail -o block_mq40 && ./block_mq40`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## The sums of `rows` rows against the 16 tokens of `toks` (each `k` bytes), one token at a time.
+fn scalar(w bytes, toks bytes, nb int, rows int) int
+    mut t := 0
+    for l in 0..16
+        for r in 0..rows
+            for b in 0..nb
+                mut s := 0
+                for j in 0..16
+                    q := w.u8((r * nb + b) * 18 + 2 + j)
+                    s += ((q & 15) - 8) * toks.i8(l * nb * 32 + 32 * b + j)
+                    s += ((q >> 4) - 8) * toks.i8(l * nb * 32 + 32 * b + 16 + j)
+                t += s
+    t
+
+fn main()
+    nb := 48
+    rows := 256
+    k := nb * 32
+    w := fill(rows * nb * 18, 3)
+    toks := fill(16 * k, 5)
+    xt := toks.block_i8(k)
+    mut out := List[int]()
+    mut best := 1000000000000
+    for _r in 0..10
+        t0 := time.mono_ns()
+        out.block_q4_0(w, xt, nb, 0, rows)
+        t1 := time.mono_ns()
+        if t1 - t0 < best
+            best = t1 - t0
+    mut bs := 1000000000000
+    mut keep := 0
+    for _r in 0..3
+        t0 := time.mono_ns()
+        keep += scalar(w, toks, nb, 4)
+        t1 := time.mono_ns()
+        if (t1 - t0) * 64 < bs
+            bs = (t1 - t0) * 64
+    macs := rows * k * 16
+    print("kernel {best} ns a pass, {macs.to_float() / best.to_float()} GMAC/s ({out[5] % 7})")
+    print("scalar loop {bs} ns a pass, {macs.to_float() / bs.to_float()} GMAC/s ({keep % 7})")

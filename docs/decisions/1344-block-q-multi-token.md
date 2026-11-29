@@ -1,0 +1,38 @@
+# 1344. `out.block_q4_0`, `block_q8_0` and `block_q4_k`: the block sums of GGUF rows for a block of tokens
+
+- **Status:** Accepted (experimental in 0.3)
+- **Date:** 2026-11-29
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority and asked for the multi-token forms of the fixed kernels (kksimp/ail#1653)
+- **Topic:** 04 — Types
+- **Spec rules:** [type.bytes.30](../spec/04-types.md), [type.bytes.31](../spec/04-types.md)
+- **Relates to:** [ADR 1336](1336-bytes-gguf-block-sums.md), [ADR 1333](1333-bytes-block-nibble-product.md)
+
+## Context
+
+Decode is bound by memory once the row kernel is a plain AVX2 one, so the tokens a pass over the weights serves are the lever
+(#1653): a second token costs about 16%. ADR 1333 made that form for packed 4-bit weights in groups (`block_u4i8`), but GGUF
+Q4_0, Q8_0 and Q4_K have a scale header in every block (18, 34 and 144 bytes), which a group of contiguous nibbles does not
+describe, and Q4_K needs sub-block scales and the two nibble halves apart. The row kernels of ADR 1336 are one token a call.
+
+## Decision
+
+- **Three methods on `List[int]`, the receiver the output, as `block_u4i8`:** `out.block_q4_0(w, xt, nb, r0, r1)`,
+  `block_q8_0` and `block_q4_k` for rows `r0..r1` of `w`, rows of `nb` blocks, against `xt` from `acts.block_i8(k)` (the layout
+  of ADR 1333: tokens in the lanes, 4 columns of every token adjacent). The sums are exactly those of ADR 1336 for each token
+  alone (`out[((row - r0) * nb + block) * tw + token]`, and for Q4_K `h`, 0 for `sumi` and 1 for `summs`, between block and
+  token), so "a token alone equals a token in a block" holds bit for bit, and a lane past the last token is 0.
+- **Weights read in place.** `w` is the whole matrix (or a slice of a variable or field, read in place as `dot_i8`); the rows are
+  named by `r0` and `r1`, so no row is copied.
+- **Kernels.** The AIL bodies of `rt.vec_mq40`, `rt.vec_mq80` and `rt.vec_mq4k` (`compiler/rt/native/bmq.ail`) are the definitions;
+  x86-64 AVX2 and ARM64 NEON kernels run for 4, 8 and 16 lanes (one token is the row kernels of ADR 1336, row by row): the 4 weights
+  of a column group broadcast against the `tw * 4` activation bytes (`vpmaddubsw` for nibbles, widened words for Q8_0, whose
+  signed products `vpmaddubsw` saturates), so no horizontal reduction is needed and the weights stay in the file's layout.
+- **Traps** (`type.bytes.31`): `nb` from 1 to 1048576, rows inside `w`, `xt` over `nb` blocks of columns, at most 134217728 sums.
+- Experimental in 0.3. No new syntax or type.
+
+## Rejected alternatives
+
+- **Extending `block_u4i8` with block headers.** One method with a stride, a header and a format switch is harder to read
+  and check than three that each say their format; `block_u4i8` stays the format-free packed-nibble form.
+- **A new activation layout.** `block_i8` already serves all formats; a second layout is one more thing to learn.
+- **Per-token calls of the row kernels.** Each token re-reads the weights, which is the cost this form removes.
