@@ -62,3 +62,16 @@ x86-64 Linux (cloud Xeon at 2.3 GHz, AVX-VNNI present, one core, best of 4), `to
 The cloud machine is shared and noisy and `dot_q8_0` is bound by memory there. ARM64 was checked for exactness under
 qemu only (`bytes_block4`, `bytes_block_q`, `bytes_qdot`, with the `sdot` kernels confirmed in the binary); the M2
 timings (`ail-llm kernels MODEL 30`, the same micro benchmarks) are in the pull request.
+
+## Amendment 2026-11-29: AVX-VNNI multi-token kernels
+
+The block-product kernels of ADR 1344 and ADR 1350 also have AVX-VNNI `_dp` forms on x86-64: `rt.vec_mq80_dp`, `_mq40_dp`,
+`_mq4k_dp`, `_mq6k_dp`, `_mq3k_dp`, `_mq5k_dp`, `_mq2k_dp`, chosen by `dp_ok` (bdp.ail), with the same integers as the AVX2
+kernels. Tokens are the lanes, so `vpdpbusd` adds four products straight into a token's doubleword: no `vpmaddubsw`/`vpmaddwd`
+pair, no word sums and no horizontal fold. Q8_0 biases the signed weights by 0x80 and takes `128 * sum(x)` off. Q4_0 and
+Q4_K split a broadcast weight word with `vpand` 0x0f and `vpxor` (the high nibbles times 16, undone by `vpsrad` 4), so the
+high nibbles cost no shift. The sums of the activations come from `vpdpbusd` against constants. One-token Q4_0, Q4_K, Q6_K
+and the K formats keep their AVX2 kernels: counted per block, VNNI saves no instruction there (the unpack dominates).
+Measured on a cloud Xeon with AVX-VNNI, one core, in GMAC/s (tools/perfbench/micro/block_mq*.ail, 16 tokens):
+Q8_0 27 to 78, Q4_0 41 to 52, Q4_K 53 to 79, Q6_K 28 to 36, Q5_K 30 to 39, Q3_K 28 to 32, Q2_K 35 to 63.
+Not done: AVX512-VNNI forms for CPUs without AVX-VNNI (Zen 4, Ice Lake) and Windows (`dp_ok` is Linux x86-64 only).

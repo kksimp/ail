@@ -12,12 +12,15 @@ pub fn is_kq_kernel(name str) bool
         or name == "rt.vec_mq5k"
         or name == "rt.vec_q2k"
         or name == "rt.vec_mq2k"
+        or name == "rt.vec_mq3k_dp"
+        or name == "rt.vec_mq5k_dp"
+        or name == "rt.vec_mq2k_dp"
 
 ## The `kind` (5 Q3_K, 4 Q5_K, 6 Q2_K) and whether it is the multi-token form of a kernel `name`.
 fn kq_kind(name str) int
-    if name == "rt.vec_q3k" or name == "rt.vec_mq3k"
+    if name == "rt.vec_q3k" or name == "rt.vec_mq3k" or name == "rt.vec_mq3k_dp"
         return 5
-    if name == "rt.vec_q5k" or name == "rt.vec_mq5k"
+    if name == "rt.vec_q5k" or name == "rt.vec_mq5k" or name == "rt.vec_mq5k_dp"
         return 4
     6
 
@@ -263,25 +266,33 @@ fn kq_mtables(mut a Asm, kind int)
 ## The body for `tw` tokens (`l`, `nch` as `mq6k_body`). Frame: the row's weights 256 bytes at rsp, then for Q3_K the negated
 ## `4 * sum(x)` of each group (as `mq6k_body`), for the others the sum of `x` of each group, 64 bytes a group, then rows, row stride,
 ## output row stride, activation block stride and blocks left at 1280 to 1312, and for Q5_K and Q2_K the scale and min tables.
-fn kq_mbody(mut a Asm, kind int, l int, nch int, tw int)
+fn kq_mbody(mut a Asm, kind int, l int, nch int, tw int, dp bool)
     top := a.label()
     rowtop := a.label()
     per := if kind == 5 then 128 else 16
     a.bind(top)
     for g in 0..16
         for tc in 0..nch
-            for k in 0..4
-                x := at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc)
-                if k == 0
-                    a.vpmaddubsw_m(l, 0, 9, x)
-                else
-                    a.vpmaddubsw_m(l, 1, 9, x)
-                    a.vpaddw(l, 0, 0, 1)
-            a.vpmaddwd(l, 0, 0, 10)
-            if kind == 5
-                a.vpslld_i(l, 0, 0, 2)
-                a.vpxor(l, 1, 1, 1)
-                a.vpsubd(l, 0, 1, 0)
+            if dp
+                a.vpxor(l, 0, 0, 0)
+                for k in 0..4
+                    a.vpdpbusd_m(l, 0, if kind == 5 then 10 else 9, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
+                if kind == 5
+                    a.vpxor(l, 1, 1, 1)
+                    a.vpsubd(l, 0, 1, 0)
+            else
+                for k in 0..4
+                    x := at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc)
+                    if k == 0
+                        a.vpmaddubsw_m(l, 0, 9, x)
+                    else
+                        a.vpmaddubsw_m(l, 1, 9, x)
+                        a.vpaddw(l, 0, 0, 1)
+                a.vpmaddwd(l, 0, 0, 10)
+                if kind == 5
+                    a.vpslld_i(l, 0, 0, 2)
+                    a.vpxor(l, 1, 1, 1)
+                    a.vpsubd(l, 0, 1, 0)
             a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
     a.mov_rr(R10, RDI)
     a.mov_rr(R11, RDX)
@@ -296,24 +307,35 @@ fn kq_mbody(mut a Asm, kind int, l int, nch int, tw int)
             a.vpxor(1, 11 + tc, 11 + tc, 11 + tc)
             a.vpxor(1, 13 + tc, 13 + tc, 13 + tc)
     for g in 0..16
-        for tc in 0..nch
-            for pair in 0..2
-                for k in 0..2
-                    cq := 4 * g + 2 * pair + k
-                    a.vpbroadcastd_m(l, 4, at(RSP, 4 * cq))
-                    x := at(RSI, (cq * tw) * 4 + 32 * tc)
-                    if k == 0
-                        a.vpmaddubsw_m(l, 5, 4, x)
-                    else
-                        a.vpmaddubsw_m(l, 6, 4, x)
-                        a.vpaddw(l, 5, 5, 6)
-                a.vpmaddwd(l, 5, 5, 10)
-                if pair == 0 and kind == 5
-                    a.vpaddd_m(l, 2 + tc, 5, at(RSP, 256 + 64 * g + 32 * tc))
-                elif pair == 0
-                    a.vmovdqa_rr(l, 2 + tc, 5)
+        if dp
+            for tc in 0..nch
+                if kind == 5
+                    a.vmovdqu_rm(l, 2 + tc, at(RSP, 256 + 64 * g + 32 * tc))
                 else
-                    a.vpaddd(l, 2 + tc, 2 + tc, 5)
+                    a.vpxor(l, 2 + tc, 2 + tc, 2 + tc)
+            for k in 0..4
+                a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
+                for tc in 0..nch
+                    a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
+        else
+            for tc in 0..nch
+                for pair in 0..2
+                    for k in 0..2
+                        cq := 4 * g + 2 * pair + k
+                        a.vpbroadcastd_m(l, 4, at(RSP, 4 * cq))
+                        x := at(RSI, (cq * tw) * 4 + 32 * tc)
+                        if k == 0
+                            a.vpmaddubsw_m(l, 5, 4, x)
+                        else
+                            a.vpmaddubsw_m(l, 6, 4, x)
+                            a.vpaddw(l, 5, 5, 6)
+                    a.vpmaddwd(l, 5, 5, 10)
+                    if pair == 0 and kind == 5
+                        a.vpaddd_m(l, 2 + tc, 5, at(RSP, 256 + 64 * g + 32 * tc))
+                    elif pair == 0
+                        a.vmovdqa_rr(l, 2 + tc, 5)
+                    else
+                        a.vpaddd(l, 2 + tc, 2 + tc, 5)
         if kind == 5
             for tc in 0..nch
                 kq_store(mut a, l, 2 + tc, 8 * tw * g + 64 * tc)
@@ -349,7 +371,7 @@ fn kq_mbody(mut a Asm, kind int, l int, nch int, tw int)
 ## `d + 8 * (((r * nb + b) * per + g) * tw + l)`. The group sums are weighted by the scales (broadcast from the frame, `vpmulld`)
 ## into ymm11 and ymm12 (`sumi`) and the group sums of `x` by the mins into ymm13 and ymm14. ymm8 = the weight mask, ymm9 = one bytes,
 ## ymm10 = one words, ymm15 the broadcast.
-fn gen_kq_multi(mut a Asm, kind int)
+fn gen_kq_multi(mut a Asm, kind int, dp bool)
     stride := if kind == 5 then 110 else if kind == 4 then 176 else 84
     a.alu_ri("sub", RSP, 1600)
     a.mov_mr(at(RSP, 1280), R8)
@@ -364,6 +386,11 @@ fn gen_kq_multi(mut a Asm, kind int)
     a.shift_ri("shl", RAX, 8)
     a.mov_mr(at(RSP, 1304), RAX)
     kq_consts(mut a, kind)
+    if dp and kind == 5
+        # 4 bytes: `vpdpbusd` against them sums `4 * x`
+        a.mov_ri(RAX, 289360691352306692)
+        a.vmovq_xr(10, RAX)
+        a.vpbroadcastq(10, 10)
     a.mov_ri(RAX, 1085102592571150095)
     a.mov_mr(at(RSP, 1536), RAX)
     a.mov_mr(at(RSP, 1544), RAX)
@@ -373,17 +400,19 @@ fn gen_kq_multi(mut a Asm, kind int)
     a.jcc(CC_E, l16)
     a.alu_ri("cmp", R9, 8)
     a.jcc(CC_E, l8)
-    kq_mbody(mut a, kind, 0, 1, 4)
+    kq_mbody(mut a, kind, 0, 1, 4, dp)
     a.bind(l8)
-    kq_mbody(mut a, kind, 1, 1, 8)
+    kq_mbody(mut a, kind, 1, 1, 8, dp)
     a.bind(l16)
-    kq_mbody(mut a, kind, 1, 2, 16)
+    kq_mbody(mut a, kind, 1, 2, 16, dp)
 
 pub fn gen_kq_kernel(mut a Asm, name str)
     kind := kq_kind(name)
     if name == "rt.vec_q3k" or name == "rt.vec_q5k" or name == "rt.vec_q2k"
         gen_kq_row(mut a, kind)
     elif name == "rt.vec_mq3k" or name == "rt.vec_mq5k" or name == "rt.vec_mq2k"
-        gen_kq_multi(mut a, kind)
+        gen_kq_multi(mut a, kind, false)
+    elif name == "rt.vec_mq3k_dp" or name == "rt.vec_mq5k_dp" or name == "rt.vec_mq2k_dp"
+        gen_kq_multi(mut a, kind, true)
     else
         unreachable("x64: no kernel {name}")
