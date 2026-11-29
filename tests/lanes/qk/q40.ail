@@ -86,6 +86,78 @@ pub fn q40_rows8(w bytes, rows int, nb int, x bytes, xs List[int]) List[int]
             out.push(s.get(7) - 8 * xs[b + 7])
     out
 
+## Activations for the zero-padded form: per block 64 bytes, `x[0..16]` then 16 zero bytes, then 16 zero bytes then
+## `x[16..32]`. Made once per activation row, like `mlx_arrange`. With it a block is two dots, low nibbles against the
+## first 32 bytes and high nibbles against the second, so the blend of `lo_hi` (two ands, a shift and an or) goes away.
+pub fn q40_arrange(x bytes) bytes
+    mut xs := List[u8]()
+    for b in 0..x.len() / 32
+        for j in 0..16
+            xs.push_u8(x[32 * b + j].to_int())
+        for _ in 0..32
+            xs.push_u8(0)
+        for j in 0..16
+            xs.push_u8(x[32 * b + 16 + j].to_int())
+    bytes.from_list(xs)
+
+## `q40_rows` on `xz = q40_arrange(x)`; the same ints.
+pub fn q40_rows_z(w bytes, rows int, nb int, xz bytes, xs List[int]) List[int]
+    zero := lane.I32x8.splat(0)
+    lo := lane.U8x32.splat(15)
+    mut out := List[int]()
+    for r in 0..rows
+        for b in 0..nb
+            v := lane.U8x32.bcast16(w, (r * nb + b) * 18 + 2)
+            c := v.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, 64 * b), zero)
+            acc := v.shr(4).dot4_u8i8(lane.I8x32.load(xz, 64 * b + 32), c)
+            out.push(acc.sum() - 8 * xs[b])
+    out
+
+## `q40_rows8` on `xz = q40_arrange(x)`; the same ints.
+pub fn q40_rows8_z(w bytes, rows int, nb int, xz bytes, xs List[int]) List[int]
+    zero := lane.I32x8.splat(0)
+    lo := lane.U8x32.splat(15)
+    mut out := List[int]()
+    for r in 0..rows
+        for g in 0..nb / 8
+            b := 8 * g
+            at := (r * nb + b) * 18
+            za := 64 * b
+            v0 := lane.U8x32.bcast16(w, at + 2)
+            c0 := v0.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, za + 0), zero)
+            a0 := v0.shr(4).dot4_u8i8(lane.I8x32.load(xz, za + 32), c0)
+            v1 := lane.U8x32.bcast16(w, at + 20)
+            c1 := v1.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, za + 64), zero)
+            a1 := v1.shr(4).dot4_u8i8(lane.I8x32.load(xz, za + 96), c1)
+            v2 := lane.U8x32.bcast16(w, at + 38)
+            c2 := v2.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, za + 128), zero)
+            a2 := v2.shr(4).dot4_u8i8(lane.I8x32.load(xz, za + 160), c2)
+            v3 := lane.U8x32.bcast16(w, at + 56)
+            c3 := v3.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, za + 192), zero)
+            a3 := v3.shr(4).dot4_u8i8(lane.I8x32.load(xz, za + 224), c3)
+            v4 := lane.U8x32.bcast16(w, at + 74)
+            c4 := v4.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, za + 256), zero)
+            a4 := v4.shr(4).dot4_u8i8(lane.I8x32.load(xz, za + 288), c4)
+            v5 := lane.U8x32.bcast16(w, at + 92)
+            c5 := v5.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, za + 320), zero)
+            a5 := v5.shr(4).dot4_u8i8(lane.I8x32.load(xz, za + 352), c5)
+            v6 := lane.U8x32.bcast16(w, at + 110)
+            c6 := v6.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, za + 384), zero)
+            a6 := v6.shr(4).dot4_u8i8(lane.I8x32.load(xz, za + 416), c6)
+            v7 := lane.U8x32.bcast16(w, at + 128)
+            c7 := v7.bit_and(lo).dot4_u8i8(lane.I8x32.load(xz, za + 448), zero)
+            a7 := v7.shr(4).dot4_u8i8(lane.I8x32.load(xz, za + 480), c7)
+            s := lane.hsum8(a0, a1, a2, a3, a4, a5, a6, a7)
+            out.push(s.get(0) - 8 * xs[b + 0])
+            out.push(s.get(1) - 8 * xs[b + 1])
+            out.push(s.get(2) - 8 * xs[b + 2])
+            out.push(s.get(3) - 8 * xs[b + 3])
+            out.push(s.get(4) - 8 * xs[b + 4])
+            out.push(s.get(5) - 8 * xs[b + 5])
+            out.push(s.get(6) - 8 * xs[b + 6])
+            out.push(s.get(7) - 8 * xs[b + 7])
+    out
+
 ## The scalar loop that defines the result.
 pub fn q40_ref(w bytes, rows int, nb int, x bytes) List[int]
     mut out := List[int]()
