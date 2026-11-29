@@ -51,7 +51,9 @@ kernel void rms_f64(
     if (lid == 0) {
         sf_u64 ss;
         if (mode == 1) {
-            ss = ops_halve16(part);
+            sf_u64 loc[16];
+            for (int l = 0; l < 16; l++) loc[l] = part[l];
+            ss = ops_halve16(loc);
             for (int j = body; j < n; j++) ss = sf_add(ss, sf_mul(x[j], x[j]));
         } else {
             ss = 0ul;
@@ -142,7 +144,7 @@ kernel void attn_f16(
     constant int &scale_hi [[buffer(11)]],
     OPS_ARGS)
 {
-    threadgroup sf_u64 shared[2];
+    threadgroup sf_u64 sumbuf[2];
     int h = int(gid);
     int kvh = h / rep;
     sf_u64 scale = ops_f64(uint(scale_lo), uint(scale_hi));
@@ -168,10 +170,10 @@ kernel void attn_f16(
             s[t] = e;
             sum = sf_add(sum, e);
         }
-        shared[0] = sum;
+        sumbuf[0] = sum;
     }
     threadgroup_barrier(mem_flags::mem_device);
-    sf_u64 sum = shared[0];
+    sf_u64 sum = sumbuf[0];
     for (int t = int(lid); t < n; t += 64) s[t] = sf_div(s[t], sum);
     threadgroup_barrier(mem_flags::mem_device);
     int nb = (n + 15) / 16;
@@ -226,7 +228,11 @@ kernel void argmax_f64(
 //   mode 2 (Q4_0, Q8_0, 3 planes): acc += d[g] * sx[g] * float(v)       (d is `sc`)
 //   mode 3 (Q4_0, Q8_0, 1 plane):  acc += d[g] * (sx[g] * float(v) + cx[g])
 //   mode 4 (Q4_K): acc += sx[g] * (d[g] * float(A) - dmin[g] * float(B))  (d is `sc`, dmin `bi`, A plane 0, B plane 1)
-// out[row * tw + lane] is the double, starting from 0.0.
+// `lanes` lanes are folded (thread i is row i / lanes, lane i % lanes; `tw` is only the sums' stride per group, so a
+// one-token fold of a `tw` 4 kernel has lanes 1) and out[i] is the double, starting from 0.0. `sfmt` 0 reads the scales and
+// biases as IEEE halves, 1 as bfloat16.
+static inline sf_u64 sfld(ushort h, int sfmt) { return sfmt == 1 ? sf_from_bf16(sf_u32(h)) : sf_from_f16(sf_u32(h)); }
+
 kernel void fold_f64(
     device const int *sums [[buffer(0)]],
     device const ushort *sc [[buffer(1)]],
@@ -245,18 +251,20 @@ kernel void fold_f64(
     constant int &boff [[buffer(14)]],
     constant int &brow [[buffer(15)]],
     constant int &bgrp [[buffer(16)]],
+    constant int &lanes [[buffer(17)]],
+    constant int &sfmt [[buffer(18)]],
     OPS_ARGS)
 {
-    int lane = int(i) % tw;
-    int row = int(i) / tw;
+    int lane = int(i) % lanes;
+    int row = int(i) / lanes;
     sf_u64 acc = 0ul;
     for (int g = 0; g < groups; g++) {
         int at = (row * groups + g) * tw + lane;
         sf_u64 sxg = sx[lane * groups + g];
-        sf_u64 s = sf_from_f16(sc[soff + row * srow + g * sgrp]);
+        sf_u64 s = sfld(sc[soff + row * srow + g * sgrp], sfmt);
         sf_u64 term;
         if (mode == 4) {
-            sf_u64 dmin = sf_from_f16(bi[boff + row * brow + g * bgrp]);
+            sf_u64 dmin = sfld(bi[boff + row * brow + g * bgrp], sfmt);
             sf_u64 fa = sf_from_i64(sf_i64(sums[at]));
             sf_u64 fb = sf_from_i64(sf_i64(sums[pstride + at]));
             term = sf_mul(sxg, sf_sub(sf_mul(s, fa), sf_mul(dmin, fb)));
@@ -265,10 +273,10 @@ kernel void fold_f64(
             if (mode == 0 || mode == 2) v += 256 * sf_i64(sums[pstride + at]) + 65536 * sf_i64(sums[2 * pstride + at]);
             sf_u64 fv = sf_from_i64(v);
             if (mode == 0) {
-                sf_u64 b = sf_from_f16(bi[boff + row * brow + g * bgrp]);
+                sf_u64 b = sfld(bi[boff + row * brow + g * bgrp], sfmt);
                 term = sf_add(sf_mul(sf_mul(s, sxg), fv), sf_mul(b, xs[lane * groups + g]));
             } else if (mode == 1) {
-                sf_u64 b = sf_from_f16(bi[boff + row * brow + g * bgrp]);
+                sf_u64 b = sfld(bi[boff + row * brow + g * bgrp], sfmt);
                 term = sf_add(sf_mul(s, sf_add(sf_mul(sxg, fv), cx[lane * groups + g])), sf_mul(b, xs[lane * groups + g]));
             } else if (mode == 2) {
                 term = sf_mul(sf_mul(s, sxg), fv);

@@ -389,3 +389,20 @@ SF_FN sf_u64 sf_exp(sf_u64 x) {
     if (big) return sf_ldexp(y, k);
     return sf_mul(y, sf_pow2(k));
 }
+
+// The double of the single-precision number with bits `f`, exactly (a bfloat16 is the number whose bits are `h << 16`).
+SF_FN sf_u64 sf_from_f32(sf_u32 f) {
+    sf_u32 s = (f >> 31) & 1u;
+    int ex = int((f >> 23) & 255u);
+    sf_u64 fr = f & 0x7FFFFFu;
+    if (ex == 255) return fr != 0 ? SF_NAN : (SF_INF | (sf_u64(s) << 63));
+    if (ex == 0) {
+        if (fr == 0) return sf_u64(s) << 63;
+        ex = 1;
+    } else {
+        fr |= 0x800000ul;
+    }
+    int t = 63 - sf_clz(fr);
+    return sf_pack(s, t + ex - 150, fr << (62 - t));
+}
+SF_FN sf_u64 sf_from_bf16(sf_u32 h) { return sf_from_f32(h << 16); }

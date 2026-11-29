@@ -1,0 +1,53 @@
+## std.gpu.10-13: the decode ops on the GPU give the CPU's bits, op by op and chained in one command buffer.
+## Prints `gpu ops ok` on every host: where there is no Metal it stops there.
+use std.gpu
+use std.gpu.ops
+
+fn vals(n int, mul float) List[float]
+    [((i * 37 + 11) % 101).to_float() / 50.0 * mul - mul for i in 0..n]
+
+fn cpu_rms(x List[float], w List[float], eps float, mode int) List[float]
+    mut ss := 0.0
+    if mode == 1
+        ss = x.dot(x)
+    else
+        for v in x
+            ss += v * v
+    k := 1.0 / (ss / x.len().to_float() + eps).sqrt()
+    [x[i] * k * w[i] for i in 0..x.len()]
+
+fn cpu_swiglu(g List[float], u List[float]) List[float]
+    [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..g.len()]
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu ops ok")
+        return
+    ops := gpuops.open(dev)?
+    n := 100
+    x := dev.buffer(8 * n)?
+    w := dev.buffer(8 * n)?
+    y := dev.buffer(8 * n)?
+    z := dev.buffer(8 * n)?
+    xs := vals(n, 3.0)
+    ws := vals(n, 2.0)
+    x.write_f64(xs)
+    w.write_f64(ws)
+    for mode in [0, 1]
+        dev.run_all([ops.rms(x, w, y, n, 0.000001, mode)])?
+        assert(y.read_f64(n) == cpu_rms(xs, ws, 0.000001, mode), "rms mode {mode} differs")
+    # chained: rms, then the residual and SwiGLU of its output, with no read back between
+    dev.run_all([ops.rms(x, w, y, n, 0.000001, 1), ops.add(x, y, z, n), ops.swiglu(z, y, w, n)])?
+    yc := cpu_rms(xs, ws, 0.000001, 1)
+    zc := [xs[i] + yc[i] for i in 0..n]
+    assert(z.read_f64(n) == zc, "chained add differs")
+    assert(w.read_f64(n) == cpu_swiglu(zc, yc), "chained swiglu differs")
+    # argmax
+    o := dev.buffer(4)?
+    dev.run_all([ops.argmax(x, o, n)])?
+    mut best := 0
+    for i in 1..n
+        if xs[i] > xs[best]
+            best = i
+    assert(o.read_i32(1) == [best], "argmax differs")
+    print("gpu ops ok")
