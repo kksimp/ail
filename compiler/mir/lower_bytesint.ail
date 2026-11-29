@@ -59,6 +59,8 @@ fn bytesint_want(name str, e Ty) Ty
     if e != Ty.Sized("u8") or not name.starts_with("push_")
         return Ty.Int
     rest := name.slice(5, name.len())
+    if bytesbulk_push_kind(rest) != none
+        return bytesbulk_want(rest)
     if rest == "bytes"
         return Ty.Bytes
     if k := bytesint_kind(rest)
@@ -168,6 +170,8 @@ fn Lower.bytesint_room(mut self, xs int, w int) int
 fn Lower.bytesint_push(mut self, r Val, name str, vs List[Val], npos ast.Pos) Val?
     unit := Val(id: -1, ty: Ty.Unit)
     rest := name.slice(5, name.len())
+    if bytesbulk_push_kind(rest) != none
+        return self.bytesbulk_push(r, rest, vs, npos)
     if vs.len() != 1
         return self.unsupported(npos, "`.{name}()` with these arguments")
     v := vs[0]
@@ -214,7 +218,10 @@ fn Lower.bytesint_push(mut self, r Val, name str, vs List[Val], npos ast.Pos) Va
             bits := self.rawop("pload32", [addr], Ty.Int)
             self.rawop("pstore32", [addr, self.rawop("bswap32", [bits], Ty.Int)], Ty.Unit)
         return unit
-    mut x := if k == "f64" then self.rawop("float_bits", [v.id], Ty.Int) else v.id
+    mut x := if k == "f64" or k == "f16" then self.rawop("float_bits", [v.id], Ty.Int) else v.id
+    if k == "f16"
+        # Rounded once from the double, ties to even (type.bytes.21).
+        x = self.call("rt.bytes_conv_f16_pack", [x], Ty.Int)
     if big and w > 1
         x = self.rawop("bswap{w * 8}", [x], Ty.Int)
     put := if w == 1 then "store8" else if w == 8 then "store64" else "pstore{w * 8}"

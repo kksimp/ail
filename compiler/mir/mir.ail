@@ -77,8 +77,9 @@ pub enum Ty
     ## dominates (ADR 1145).
     Vec2
     ## Four `float`s or `int`s, lane 0 lowest (native.vec.5, ADR 1144): one 256-bit register on x86-64; on ARM64 `vec4.ail`
-    ## splits it into two `Vec2`s before registers are allocated. Only `vecmap.ail` makes one, under the rules
-    ## of a `Vec2`.
+    ## splits it into two `Vec2`s before registers are allocated. `vecmap.ail` makes one, under the rules
+    ## of a `Vec2`; std.lane (ADR 1332) also holds its 32-byte values in one, with the `l*` ops, and a lane value
+    ## may then be a block parameter, a call argument and a result (lane G of the plan).
     Vec4
 
 pub fn Ty.is_ref(self) bool
@@ -236,7 +237,7 @@ pub fn Ty.name(self) str
 ## | `load` | object | the 8-byte slot at byte offset `imm` (a struct field) |
 ## | `store` | object, value | writes the slot at byte offset `imm` |
 ## | `salloc` | | the address of the second word of `imm / 8 + 1` words in the function's frame (native.stack.1); the first word is the object header; written by the `stackify` pass, never by lowering |
-## | `vldx` | base, index | a `Vec2` of the elements `index + fimm` (lane 0) and `index + fimm + 1` (lane 1) of the 8-byte elements at `base`; not checked, not aligned (native.vec.3); `imm` 1: `index` is a byte offset (`8 * i`, vecmap.ail), `fimm` 0 |
+## | `vldx` | base, index | a `Vec2` of the elements `index + fimm` (lane 0) and `index + fimm + 1` (lane 1) of the 8-byte elements at `base`; not checked, not aligned (native.vec.3); `imm` 1: `index` is a byte offset (`8 * i`, vecmap.ail), `fimm` the whole number of elements to add to the index (vecmap.ail, native.vec.8) |
 ## | `vstx` | base, index, value | writes a `Vec2` to those two elements |
 ## | `vfadd vfsub vfmul vfdiv` | a, b | `float` arithmetic on each lane of two `Vec2`s, operands in this order, never fused |
 ## | `vsplat` | a | a `Vec2` with the `float` `a` in both lanes |
@@ -246,8 +247,28 @@ pub fn Ty.name(self) str
 ## | `vldx vstx vfadd vfsub vfmul vfdiv vsplat` | as above | with a `Vec4` result (`vstx`: value): the same on four lanes, elements `index` to `index + 3` (native.vec.5) |
 ## | `viadd visub vand vor vxor` | a, b | on each 64-bit lane of two vectors: wrapping `int` add and subtract, and the bitwise three (native.vec.6) |
 ## | `vsplat` | a | with an `int` `a`: the vector with `a` in every lane |
+## | `vfma` | a, b, c | `a * b + c` on each lane of three `Vec2`s (or `Vec4`s), each lane rounded once, as the scalar `fma` (native.vec.8) |
+## | `vfcmp` | a, b | on each lane of two vectors of `float`s: all ones where `a < b` (`imm` 0), `a <= b` (1) or `a > b` (2), else zero; zero for a NaN (native.vec.7) |
+## | `vround` | a | on each lane of a vector of `float`s: `floor` (`imm` 0) or `ceil` (1) (native.vec.7) |
+## | `vshl` | a | on each 64-bit lane: `a << imm`, `imm` in 1..63 (native.vec.7) |
 ## | `vsign` | a | an `int` that is not 0 when a lane of the vector `a` has its sign bit set (the overflow mask of a pass, native.vec.6) |
 ## | `vend` | | after the last `Vec4` operation of a loop: clears the upper halves of the 256-bit registers on x86-64 (`vzeroupper`), so code outside AIL pays nothing for them; no code on ARM64 |
+## | `lpack` | w0, w1, w2, w3 | a `Vec4` (byte lanes, std.lane, ADR 1332) of four `int` words, word `k` in 64-bit lane `k` |
+## | `lext` | a | the `int` in 64-bit lane `imm` (0 to 3) of a `Vec4` |
+## | `lload` | base, index | the 32 bytes at address `base + index` as a `Vec4`; unaligned, not checked (the lowering checked the bounds); reads memory, never removed or moved |
+## | `lbcast16` | base, index | the 16 bytes at `base + index` in both 128-bit halves; reads memory like `lload` |
+## | `lstore` | base, index, value | writes the 32 bytes of a `Vec4` at `base + index`; not checked |
+## | `lshl lshr lashr` | a | on each lane of width `imm / 256` bits (8, 16, 32 or 64): shift left, logical right or arithmetic right by `imm % 256` (below the width); `lashr` needs a width of 16 or 32 |
+## | `ladd` | a, b | wrapping add on each lane of `imm` bits (8, 16 or 32) |
+## | `lsatadd` | a, b | saturating add: `imm` 0 unsigned 8-bit lanes, 1 signed 8-bit, 2 signed 16-bit |
+## | `ltbl` | table, index | byte `i` is 0 when byte `i` of `index` is 128 or more, else the byte at `index[i] & 15` of the 16-byte half of `table` that holds `i` (`vpshufb`, `tbl`) |
+## | `lwiden` | a | 16 bytes of `a` as sixteen 16-bit lanes: `imm` bit 0 selects the low (0) or high (1) 16 bytes, bit 1 reads them as signed |
+## | `lmaddubs` | a, b | on the bytes of `a` (unsigned) and `b` (signed): lane `k` of 16 bits is `a[2k] * b[2k] + a[2k+1] * b[2k+1]` saturated to 16 bits (`vpmaddubsw`) |
+## | `lmaddwd` | a, b | on 16-bit lanes (signed): lane `k` of 32 bits is `a[2k] * b[2k] + a[2k+1] * b[2k+1]`, wrapped to 32 bits (`vpmaddwd`) |
+## | `ldot4` | acc, a, b | `acc` (eight 32-bit lanes) plus, per lane, the four products of the bytes of `a` (unsigned) and `b` (signed), wrapped to 32 bits |
+## | `lhsum` | a | the `int` sum of the eight signed 32-bit lanes of `a` |
+## | `lhsum8` | a0 to a7 | eight vectors to one whose 32-bit lane `j` is the wrapped sum of the lanes of `aj` |
+## | `lhsum4` | lo0, hi0 to lo3, hi3 | ARM64 only, made by `vec4_wide.ail` from `lhsum8`: the four-lane halves of four vectors to a `Vec2` whose 32-bit lane `j` is the wrapped sum of the eight lanes of vector `j` |
 ## | `select` | cond, a, b | `a` if the `bool` `cond` holds, else `b`; `imm` 1 adds 1 to `b`, 2 to `a` (native.select.1) |
 ## | `trap` | a, b | traps at `site`: the runtime's message `imm` (native-abi.md §7) on `a`, `b` and the text `name`; ends its block |
 pub struct Inst
@@ -457,7 +478,10 @@ pub fn Inst.is_pure(self) bool
         "fneg" | "not" | "itof" | "sqrt" | "abs" | "floor" | "ceil" | "len" | "cap" | "copy" => true
         "band" | "bor" | "bxor" | "bnot" | "select" | "fma" => true
         "vfadd" | "vfsub" | "vfmul" | "vfdiv" | "vsplat" | "vpack" | "vlane" | "vhadd" => true
-        "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" => true
+        "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" | "vfma" => true
+        "vfcmp" | "vround" | "vshl" => true
+        "lpack" | "lext" | "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "ltbl" | "lwiden" => true
+        "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum8" | "lhsum4" => true
         "add" | "sub" | "mul" | "neg" | "shl" | "shr" | "div" | "rem" => self.site < 0
         _ => false
 

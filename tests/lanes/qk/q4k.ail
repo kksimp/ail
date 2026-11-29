@@ -1,0 +1,93 @@
+## GGUF Q4_K on std.lane. A super-block is 144 bytes for 256 weights: `d` and `dmin` (f16, not read here), 12 bytes of
+## packed 6-bit scales and mins (offset 4, ggml `get_scale_min_k4`) and 128 bytes `qs` (offset 16): four chunks of 32
+## bytes, chunk `c` holding in its low nibbles the 32 weights of sub-block `2c` and in its high nibbles those of `2c + 1`
+## (activations `x[64c..+32]` and `x[64c+32..+32]`). The value is `d * sc[j] * q - dmin * m[j]`; the integer kernel gives
+## per super-block `sumi = sum_j sc[j] * sum(q * x)` and `summs = sum_j m[j] * xsum[j]`.
+
+## The 8 scales then the 8 mins of the super-block at byte `at` of `w`.
+pub fn q4k_scales(w bytes, at int) List[int]
+    mut sc := List[int]()
+    mut mn := List[int]()
+    for j in 0..8
+        if j < 4
+            sc.push(w[at + 4 + j].to_int() & 63)
+            mn.push(w[at + 4 + j + 4].to_int() & 63)
+        else
+            sc.push((w[at + 4 + j + 4].to_int() & 15) | ((w[at + 4 + j - 4].to_int() >> 6) << 4))
+            mn.push((w[at + 4 + j + 4].to_int() >> 4) | ((w[at + 4 + j].to_int() >> 6) << 4))
+    for m in mn
+        sc.push(m)
+    sc
+
+## Scales carried in the multiply: nibbles times activations by `madd_u8i8` (a pair is at most 2 * 15 * 128, no
+## saturation), then `madd_i16` against the scale in every lane, accumulated with `wrapping_add`, one `sum()` a
+## super-block. `xs` is `common.block_sums(x, 32)`.
+pub fn q4k_rows(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int]
+    lo := lane.U8x32.splat(15)
+    mut out := List[int]()
+    for r in 0..rows
+        for s in 0..nsb
+            at := (r * nsb + s) * 144
+            sm := q4k_scales(w, at)
+            mut acc := lane.I32x8.splat(0)
+            mut summs := 0
+            for c in 0..4
+                v := lane.U8x32.load(w, at + 16 + 32 * c)
+                xb := s * 256 + 64 * c
+                p0 := v.bit_and(lo).madd_u8i8(lane.I8x32.load(x, xb))
+                p1 := v.shr(4).madd_u8i8(lane.I8x32.load(x, xb + 32))
+                acc = acc.wrapping_add(p0.madd_i16(lane.I16x16.splat(sm[2 * c])))
+                acc = acc.wrapping_add(p1.madd_i16(lane.I16x16.splat(sm[2 * c + 1])))
+            for j in 0..8
+                summs += sm[8 + j] * xs[8 * s + j]
+            out.push(acc.sum())
+            out.push(summs)
+    out
+
+## The same with `dot4_u8i8` per sub-block and the scale multiplied as a number.
+pub fn q4k_rows_dot4(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int]
+    lo := lane.U8x32.splat(15)
+    zero := lane.I32x8.splat(0)
+    mut out := List[int]()
+    for r in 0..rows
+        for s in 0..nsb
+            at := (r * nsb + s) * 144
+            sm := q4k_scales(w, at)
+            mut sumi := 0
+            mut summs := 0
+            for c in 0..4
+                v := lane.U8x32.load(w, at + 16 + 32 * c)
+                xb := s * 256 + 64 * c
+                d0 := v.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xb), zero).sum()
+                d1 := v.shr(4).dot4_u8i8(lane.I8x32.load(x, xb + 32), zero).sum()
+                sumi += sm[2 * c] * d0 + sm[2 * c + 1] * d1
+            for j in 0..8
+                summs += sm[8 + j] * xs[8 * s + j]
+            out.push(sumi)
+            out.push(summs)
+    out
+
+## The scalar loop that defines the result.
+pub fn q4k_ref(w bytes, rows int, nsb int, x bytes) List[int]
+    mut out := List[int]()
+    for r in 0..rows
+        for s in 0..nsb
+            at := (r * nsb + s) * 144
+            sm := q4k_scales(w, at)
+            mut sumi := 0
+            mut summs := 0
+            for j in 0..8
+                c := j / 2
+                mut dot := 0
+                mut xsum := 0
+                for k in 0..32
+                    q := w[at + 16 + 32 * c + k].to_int()
+                    qv := if j % 2 == 0 then q & 15 else q >> 4
+                    xv := i8_at(x, s * 256 + 32 * j + k)
+                    dot += qv * xv
+                    xsum += xv
+                sumi += sm[j] * dot
+                summs += sm[8 + j] * xsum
+            out.push(sumi)
+            out.push(summs)
+    out

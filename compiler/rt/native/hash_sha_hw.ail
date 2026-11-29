@@ -1,0 +1,39 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Hardware SHA-256 (issue #1652): the kernels below are assembled on x86-64
+## (SHA-NI, compiler/x64/kernels_sha.ail) and on ARM64 (the SHA2 extension,
+## `rt.sha_hw_blocks` only, compiler/a64/kernels_sha.ail); the AIL bodies are
+## the fallback. `sha_hw_ok` is 0 where no kernel exists or the CPU lacks the
+## instructions, and the scalar code of hash.ail runs instead (std.hash.2).
+
+## 1 when the CPU has the instructions the kernels use. x86-64 assembles this
+## as a CPUID check; here, ARM64 on macOS (every core there has SHA2) and ARM64
+## on Linux, which reads the kernel's AT_HWCAP.
+fn sha_hw_ok() int
+    t := target()
+    if t == 2
+        return 1
+    if t == 1
+        return sha_hw_linux_arm()
+    0
+
+## Linux ARM64: AT_HWCAP (16) of the auxiliary vector, which follows the
+## environment's NULL on the initial stack, has HWCAP_SHA2 (bit 6) set.
+fn sha_hw_linux_arm() int
+    mut e := os_envp()
+    while load64(e) != 0
+        e += 8
+    mut a := e + 8
+    while load64(a) != 0
+        if load64(a) == 16
+            caps := load64(a + 8)
+            return if caps.bit_and(64) == 64 then 1 else 0
+        a += 16
+    0
+
+## Never called while `sha_hw_ok` is 0; the body only keeps the signature.
+## Compress the `n` 64-byte blocks at `p` into the state at `h`: eight 32-bit
+## words a..h, little-endian.
+fn sha_hw_blocks(h int, p int, n int)
+    store64(h, p + n)

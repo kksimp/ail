@@ -1,0 +1,91 @@
+## Bulk binary reads on `bytes` and bulk pushes onto a `List[u8]` (type.bytes.26-27,
+## ADR 1337): `b.f64s_le(at, n)` is a list of `n` numbers, and
+## `out.push_f64s_le(xs)` adds a whole list. A read tests the range once and calls
+## one runtime function (`rt.bytes_bulk_*`, bytes_bulk.ail) that copies or converts
+## the whole run; a push is one call.
+use ast
+
+## The element type of the bulk read `name`, and the runtime function: `f64s_le`
+## and `i64s_le` (8 bytes), `f32s_le` and `i32s_le` (4 bytes).
+fn bytesbulk_kind(name str) str?
+    if name == "f64s_le" or name == "f32s_le" or name == "i64s_le" or name == "i32s_le"
+        return name.slice(0, 3)
+    none
+
+## Whether `name` is a bulk read on `bytes` (type.bytes.26).
+fn bytesbulk_read_name(name str) bool
+    bytesbulk_kind(name) != none
+
+## The width in bytes of one element of kind `k` (`f64`, `i64`, `f32`, `i32`).
+fn bytesbulk_width(k str) int
+    if k == "f64" or k == "i64"
+        return 8
+    4
+
+## The list type a bulk read of kind `k` gives: `List[float]`, `List[f32]` or `List[int]`.
+fn bytesbulk_ty(k str) Ty
+    if k == "f64"
+        return Ty.List(Ty.Float)
+    if k == "f32"
+        return Ty.List(Ty.F32)
+    Ty.List(Ty.Int)
+
+## The kind of the bulk push `name` without its `push_`: `f64s_le`, `i64s_le` or `f32s_le`.
+fn bytesbulk_push_kind(rest str) str?
+    if rest == "f64s_le" or rest == "i64s_le" or rest == "f32s_le"
+        return rest.slice(0, 3)
+    none
+
+## The argument type of the bulk push of `rest` (type.bytes.27), or `int` when it is not one.
+fn bytesbulk_want(rest str) Ty
+    if k := bytesbulk_push_kind(rest)
+        return bytesbulk_ty(k)
+    Ty.Int
+
+## `b.f64s_le(at, n)` and its kin (type.bytes.26): the range `at..at + n * w` must lie in `b`.
+fn Lower.bytesbulk_read(mut self, r Val, name str, vs List[Val], npos ast.Pos) Val?
+    if vs.len() != 2 or vs[0].ty != Ty.Int or vs[1].ty != Ty.Int
+        return self.unsupported(npos, "`.{name}()` with these arguments")
+    k := bytesbulk_kind(name) else return self.unsupported(npos, "`.{name}()` on `bytes`")
+    w := bytesbulk_width(k)
+    at := vs[0].id
+    cnt := vs[1].id
+    len := self.op("len", [r.id], Ty.Int)
+    shift := self.konst(if w == 8 then 3 else 2, Ty.Int)
+    fail := self.new_block()
+    # `n` at most `len / w` first, so `n * w` cannot overflow before the last test.
+    self.check(self.op("le", [self.konst(0, Ty.Int), at], Ty.Bool), fail)
+    self.check(self.op("le", [self.konst(0, Ty.Int), cnt], Ty.Bool), fail)
+    self.check(self.op("le", [cnt, self.op("shr", [len, shift], Ty.Int)], Ty.Bool), fail)
+    size := self.op("mul", [cnt, self.konst(w, Ty.Int)], Ty.Int)
+    self.check(self.op("le", [at, self.op("sub", [len, size], Ty.Int)], Ty.Bool), fail)
+    good := self.cur
+    self.seal(fail)
+    self.cur = fail
+    self.call("rt.note_len", [len], Ty.Unit)
+    stop := self.op("add", [at, self.op("mul", [cnt, self.konst(w, Ty.Int)], Ty.Int)], Ty.Int)
+    mut t := inst(-1, "trap", [at, stop])
+    t.imm = 13
+    t.name = ".."
+    t.site = self.site("type.bytes.26", "slice", "..", npos)
+    self.emit_void(t)
+    self.finish(unreachable_term())
+    self.cur = good
+    fname := if k
+        == "f32" then "rt.bytes_bulk_f32s" else if k
+        == "i32" then "rt.bytes_bulk_i32s" else "rt.bytes_bulk_words"
+    ty := bytesbulk_ty(k)
+    Val(id: self.call(fname, [r.id, at, cnt], ty), ty: ty)
+
+## `out.push_f64s_le(xs)`, `out.push_i64s_le(xs)` and `out.push_f32s_le(xs)` (type.bytes.27).
+fn Lower.bytesbulk_push(mut self, r Val, rest str, vs List[Val], npos ast.Pos) Val?
+    unit := Val(id: -1, ty: Ty.Unit)
+    k := bytesbulk_push_kind(rest) else return self.unsupported(
+        npos,
+        "`.push_{rest}()` on `List[u8]`",
+    )
+    if vs.len() != 1 or vs[0].ty != bytesbulk_ty(k)
+        return self.unsupported(npos, "`.push_{rest}()` with these arguments")
+    fname := if k == "f32" then "rt.bytes_bulk_push_f32s" else "rt.bytes_bulk_push_words"
+    self.call(fname, [r.id, vs[0].id], Ty.Unit)
+    unit

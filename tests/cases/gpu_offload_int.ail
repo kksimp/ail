@@ -1,0 +1,38 @@
+## `--accel`: a parallel comprehension over `int` lists and `bytes` read with `i64_le` returns integers equal to the
+## CPU's, bit for bit, with or without a GPU (std.gpu.6). Prints the same on every host.
+struct Dim
+    rows int
+    words int
+
+fn row(d bytes, pk List[int], m Dim, r int) int
+    mut s := 0
+    for w in 0..m.words
+        v := d.i64_le(8 * (r * m.words + w))
+        s = s.wrapping_add((v & 64424509455).wrapping_mul(pk[w]))
+    s
+
+fn mv(d bytes, pk List[int], m Dim) List[int]
+    [row(d, pk, m, r) par for r in 0..m.rows]
+
+fn main()
+    m := Dim(rows: 5000, words: 4)
+    mut raw := []
+    for r in 0..m.rows * m.words
+        raw.push((r * 2654435761) % 4294967296)
+    mut pk := []
+    for w in 0..m.words
+        pk.push(w + 3)
+    mut bl := List[u8]()
+    for v in raw
+        bl.push_i64_le(v)
+    d := bytes.from_list(bl)
+    got := mv(d, pk, m)
+    mut bad := 0
+    for r in 0..m.rows
+        mut s := 0
+        for w in 0..m.words
+            s = s.wrapping_add((raw[r * m.words + w] & 64424509455).wrapping_mul(pk[w]))
+        if got[r] != s
+            bad += 1
+    print(got.len())
+    print(bad)

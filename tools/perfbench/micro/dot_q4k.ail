@@ -1,0 +1,35 @@
+# Q4_K block sums on bytes (type.bytes.25, ADR 1336): `w.dot_q4_k(x)` over a row of 1,536 weights (6 super-blocks of 144 bytes against
+# 1,536 `i8` activations, all in cache), best of 20 batches of 20,000 rows. Prints billions of weights (multiply-adds) a second;
+# the scalar definition (`rt.vec_q4k`'s AIL body) runs with the kernel off, so compare against a build with `is_q4k_kernel` false.
+# `ail build tools/perfbench/micro/dot_q4k.ail -o dot_q4k && ./dot_q4k`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn rows(w bytes, x bytes, n int) int
+    mut t := 0
+    for _i in 0..n
+        s := w.dot_q4_k(x)
+        t += s[0] + s[11]
+    t
+
+fn main()
+    w := fill(144 * 6, 3)
+    x := fill(256 * 6, 5)
+    n := 20000
+    mut best := 1000000000000
+    mut keep := 0
+    for _r in 0..20
+        t0 := time.mono_ns()
+        keep += rows(w, x, n)
+        t1 := time.mono_ns()
+        if t1 - t0 < best
+            best = t1 - t0
+    weights := 1536 * n
+    print("dot_q4_k: {best.to_float() / n.to_float()} ns/row {weights.to_float() / best.to_float()} GMAC/s ({keep % 7})")

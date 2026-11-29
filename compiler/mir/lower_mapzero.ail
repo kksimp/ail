@@ -1,0 +1,31 @@
+## The value a missing key starts from in `m[k] op= x` (type.map.7): `0` for an `int` or a
+## `float`, and `bigint.from_int(0)` for a `std.bigint.BigInt`, built field by field (no limbs, not
+## negative) so that no call into the module is needed.
+use ast
+
+BIGINT_TYPE := "std.bigint.BigInt"
+
+## The zero of `vt`, or none when `vt` has none.
+fn Lower.map_zero(mut self, vt Ty) int?
+    match vt
+        Float => fconst(0.0)
+        Int => konst(0, Ty.Int)
+        Struct(n) =>
+            if n != BIGINT_TYPE or not structs.contains(n)
+                return none
+            slots := structs[n]
+            mut vs := List[int]()
+            for sl in slots
+                match sl.ty
+                    Bool => vs.push(konst(0, Ty.Bool))
+                    List(_) => vs.push(call("rt.list_new", [konst(0, Ty.Int)], sl.ty))
+                    _ => return none
+            obj := call(
+                "rt.obj_new",
+                [konst(8 * slots.len(), Ty.Int), konst(OBJ_STRUCT, Ty.Int)],
+                vt,
+            )
+            for k in 0..vs.len()
+                self.store(obj, k, vs[k])
+            obj
+        _ => none

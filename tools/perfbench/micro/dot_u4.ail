@@ -1,0 +1,52 @@
+# Packed-nibble dot on bytes (ADR 1326): `w[a..a + n].dot_u4i8(x[c..c + 2 * n])` over a 1 MiB weight row in blocks of
+# 16 bytes (32 weights, a Q4_0 block) up to 4,096 (the activations are 8 KiB and stay in L1), against `dot_u8i8` on one byte per weight. Prints ns a call and
+# billions of weights a second for each block. `ail build tools/perfbench/micro/dot_u4.ail -o dot_u4 && ./dot_u4`.
+use std.time
+
+fn blocks4(w bytes, x bytes, n int, blk int) int
+    mut t := 0
+    mut at := 0
+    for _i in 0..n / blk
+        xo := (2 * at) % 8192
+        t += w[at..at + blk].dot_u4i8(x[xo..xo + 2 * blk])
+        at += blk
+    t
+
+fn blocks8(w bytes, x bytes, n int, blk int) int
+    mut t := 0
+    mut at := 0
+    for _i in 0..n / blk
+        xo := at % 8192
+        t += w[at..at + blk].dot_u8i8(x[xo..xo + blk])
+        at += blk
+    t
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main()
+    n := 1048576
+    w := fill(n, 3)
+    x := fill(16384, 5)
+    for blk in [16, 32, 64, 128, 512, 4096]
+        mut b4 := 1000000000000
+        mut b8 := 1000000000000
+        mut keep := 0
+        for _r in 0..20
+            t0 := time.mono_ns()
+            keep += blocks4(w, x, n, blk)
+            t1 := time.mono_ns()
+            keep += blocks8(w, x, n, 2 * blk)
+            t2 := time.mono_ns()
+            if t1 - t0 < b4
+                b4 = t1 - t0
+            if t2 - t1 < b8
+                b8 = t2 - t1
+        calls := n / blk
+        weights := 2 * n
+        print("{blk} bytes: dot_u4i8 {b4.to_float() / calls.to_float()} ns/call {weights.to_float() / b4.to_float()} Gweights/s; dot_u8i8 over the same weights {weights.to_float() / b8.to_float()} ({keep % 7})")

@@ -3683,7 +3683,7 @@ fn oracle_said(outcome str, quoted bool) str
 
 ## test.oracle.3: function `k` of both builds on `cases` generated inputs, the stream of a property test with
 ## the same seed. The input reported is the first that differs, made smaller while the two versions still
-## differ on it. None when a run passed its time allowance.
+## differ on it, only when `shrink` is set. None when a run passed its time allowance.
 fn oracle_compare(
     wn World,
     old_exe str,
@@ -3693,6 +3693,7 @@ fn oracle_compare(
     cases int,
     seed int,
     deadline int,
+    shrink bool,
 ) ODiff?
     mut tys := List[Ty]()
     for p in fo.params
@@ -3722,7 +3723,7 @@ fn oracle_compare(
     mut vals := inputs[at]
     mut was := before[at]
     mut now := after[at]
-    mut budget := ORACLE_SHRINKS
+    mut budget := if shrink then ORACLE_SHRINKS else 0
     mut again := true
     while again and budget > 0
         again = false
@@ -3868,6 +3869,7 @@ fn edit_oracle(
         built = oracle_build(wo, old_lines, fns, mut dropped, old_copy, old_exe)
     mut diffs := List[ODiff]()
     mut same := List[str]()
+    mut differ_at := List[int]()
     mut ran := 0
     if built
         deadline := time.now_ms() + ORACLE_BUDGET_MS
@@ -3884,6 +3886,7 @@ fn edit_oracle(
                 cases,
                 seed_for(fo.name, has_seed, seed_given),
                 deadline,
+                false,
             ) else
                 oracle_why("{fo.name}: a run passed its time allowance")
                 continue
@@ -3892,7 +3895,27 @@ fn edit_oracle(
                 same.push(fo.name)
             else
                 diffs.push(d)
+                differ_at.push(k)
                 explained.add(fo.name)
+        # Shrinking (test.oracle.3) runs only after every function had its first comparison, so it never
+        # uses the time a later function needs; when the time is gone the first differing input stands.
+        for i in 0..diffs.len()
+            if time.now_ms() >= deadline
+                break
+            k := differ_at[i]
+            fo := fns[k]
+            if small := oracle_compare(
+                wn,
+                old_exe,
+                new_exe,
+                k,
+                fo,
+                cases,
+                seed_for(fo.name, has_seed, seed_given),
+                deadline,
+                true,
+            )
+                diffs[i] = small
     for scrap in [new_copy, new_exe, old_copy, old_exe]
         rm_file(scrap)
     if against.is_empty()
