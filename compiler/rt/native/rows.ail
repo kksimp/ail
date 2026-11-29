@@ -6,8 +6,8 @@
 ## multiply-add), so the bits are the same on every target. The kernels are the ones of `block_u4i8`, `block_q4_0`,
 ## `block_q8_0` and `block_q4_k`, called through `rt.bblock_u4i8` and `rt.bmq_run`.
 
-## Words of sums one kernel call makes at most (12 KiB, inside the first-level cache).
-ROWS_CHUNK := 1536
+## Words of sums one kernel call makes at most (48 KiB).
+ROWS_CHUNK := 6144
 
 ## Why a call did not run: 0 is no reason, else the code of `rows_trap`. `wn`, `scn` and `bin` are the bytes of the
 ## weights, the scales and the biases from their first row.
@@ -191,8 +191,17 @@ fn rows_u4i8(
     xsd := load64(list_addr(xs) + 16)
     scp := str_addr(sc) + 16 + so
     bip := str_addr(bi) + 16 + bo
-    step := (ROWS_CHUNK / (tw * gpr)).max(1)
+    mut step := (ROWS_CHUNK / (tw * gpr)).max(1)
+    # Pairs of rows go to the fold kernel when there is one token: an even number of rows a pass.
+    if k == 1 and step > 1
+        step -= step % 2
     out := list_news(1)
+    blk := alloc_raw(96, KIND_ATOMIC)
+    store64(blk + 8, gpr)
+    store64(blk + 56, sxd)
+    store64(blk + 64, if one then cxd else 0)
+    store64(blk + 72, xsd)
+    store64(blk + 88, 8 * gpr)
     # The scales and biases of a chunk's rows widened once, in bulk (an assembled kernel), then read as doubles.
     hf := list_news(2 * step.min(rows) * gpr)
     mut a := r0
@@ -209,7 +218,23 @@ fn rows_u4i8(
         mut o := load64(list_addr(out) + 16)
         mut sp := scf
         mut zp := zf
-        for _r in a..b
+        mut done := 0
+        if k == 1 and b - a >= 2
+            pairs := (b - a) / 2
+            store64(blk, o)
+            store64(blk + 16, pairs)
+            store64(blk + 24, 8 * tw)
+            store64(blk + 32, 8 * gpr * tw)
+            store64(blk + 40, scf)
+            store64(blk + 48, 8 * n)
+            store64(blk + 80, yo)
+            vec_fold_mlx(blk)
+            done = 2 * pairs
+            yo += 8 * done
+            o += 8 * gpr * tw * done
+            sp += 8 * gpr * done
+            zp += 8 * gpr * done
+        for _r in done..(b - a)
             if k == 1
                 mut acc := 0.0
                 mut oo := o
@@ -329,3 +354,36 @@ fn rows_q(
             o += 8 * nb * per * tw
         store64(yq, load64(yq) + (b - a) * k)
         a = b
+
+## The fold of the sums of `block_u4i8` for one token and pairs of rows (the words of `blk` are described in
+## compiler/x64/kernels_fold.ail): for each of `blk[16]` pairs, the two rows' finished numbers stored at `blk[80]` (which
+## moves on). This body is the definition the assembled kernels (x86-64 and ARM64) are checked against.
+fn vec_fold_mlx(blk int)
+    mut sums := load64(blk)
+    gpr := load64(blk + 8)
+    gb := load64(blk + 24)
+    rb := load64(blk + 32)
+    mut sc := load64(blk + 40)
+    bo := load64(blk + 48)
+    sxd := load64(blk + 56)
+    cxd := load64(blk + 64)
+    xsd := load64(blk + 72)
+    mut out := load64(blk + 80)
+    for _p in 0..load64(blk + 16)
+        for i in 0..2
+            mut acc := 0.0
+            for h in 0..gpr
+                at := sums + rb * i + gb * h
+                s := loadf(sc + 8 * gpr * i + 8 * h)
+                z := loadf(sc + bo + 8 * gpr * i + 8 * h)
+                sx := loadf(sxd + 8 * h)
+                xs := loadf(xsd + 8 * h)
+                if cxd != 0
+                    acc = acc + (s * (sx * load64(at).to_float() + loadf(cxd + 8 * h)) + z * xs)
+                else
+                    acc = acc + (s * sx * rows_v3(at, 0) + z * xs)
+            storef(out, acc)
+            out += 8
+        sums += 2 * rb
+        sc += 16 * gpr
+    store64(blk + 80, out)
