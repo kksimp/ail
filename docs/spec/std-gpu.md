@@ -124,6 +124,46 @@ fn main() ! gpu.GpuError
     print(out.read_sums(1))
 ```
 
+**std.gpu.14** — *(experimental)* `use std.gpu.quant` gives the integer kernels of `out.block_q4_0(w, xt, nb, r0, r1)` and
+`out.block_q8_0(w, xt, nb, r0, r1)` (`type.bytes.30`) as dispatches for `run_all`: `quant.q4_0_pipeline(dev)` and
+`quant.q8_0_pipeline(dev)` make the pipelines, and `quant.q4_0_job(p, w, xt, out, nb, r0, r1, tw)` and
+`quant.q8_0_job(...)` the jobs. `w` is the uploaded matrix (`dev.upload`, rows of `nb` blocks of 18 or 34 bytes), `xt` the
+uploaded `acts.block_i8(32 * nb)` with `tw` lanes, and `out` a buffer of `(r1 - r0) * nb * tw` 32-bit integers, equal element
+for element to the CPU's `List[int]`, read with `out.read_sums(n)`. The math is integer only, so the sums equal the CPU's
+without `--accel`; the module is only usable where Metal is. *(ADR 1352, kksimp/ail#1599)*
+
+**std.gpu.15** — *(experimental)* `quant.q4_k_pipeline(dev)` and `quant.q4_k_job(p, w, xt, out, nb, r0, r1, tw)` are the same
+for `out.block_q4_k` (144-byte super-blocks, `acts.block_i8(256 * nb)`); `out` holds `(r1 - r0) * nb * 2 * tw` integers,
+`sumi` then `summs` of a block as `type.bytes.30` lays them out. *(ADR 1352)*
+
+**std.gpu.16** — A job of `std.gpu.14` or `std.gpu.15` traps unless `nb >= 1`, `0 <= r0 <= r1` and `tw` is 1, 4, 8 or 16.
+Chained jobs, and the kernels of `std.gpu.9`, share one `run_all` with no read back between them. *(ADR 1352)*
+
+**std.gpu.23** — *(experimental)* `quant.q8_0_rows_pipeline(dev, rpt)`, `quant.q4_0_rows_pipeline(dev, rpt)` and
+`quant.q4_k_rows_pipeline(dev, rpt)` (`rpt` 1 to 8) make kernels that do `rpt` rows a thread, and
+`quant.q8_0_rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)` (and `q4_0_`, `q4_k_`) dispatch them with the `out` layout of
+`std.gpu.14` and `std.gpu.15`, so the sums are the same integers. A thread loads the weights of its rows once and the
+activations of each lane once for all of them, and adds Q4_0 and Q4_K products in 16-bit lanes (the sums fit). `quant.q8_0_rows_f_pipeline(dev, rpt)` is the Q8_0 kernel with its products in `float` (exact: a block's sums stay below 2^24), dispatched by `q8_0_rows_job`. `quant.q4_0_default_rpt(tw)`, `q8_0_default_rpt(tw)` and `q4_k_default_rpt(tw)` give the `rpt` that was fastest on an Apple M2. A last
+group of fewer than `rpt` rows is allowed. `rpt` outside 1 to 8 traps. *(ADR 1352)*
+
+```ail rules=std.gpu.14,std.gpu.15,std.gpu.16 norun
+use std.gpu
+use std.gpu.quant
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    w := bytes.from_list([(if k % 18 < 2 then 0 else 0x99).to_u8() for k in 0..36])
+    x := bytes.from_list([(3).to_u8() for _k in 0..32]).block_i8(32)
+    wb := dev.upload(w)?
+    xb := dev.upload(x)?
+    out := dev.buffer(8)?
+    p := quant.q4_0_pipeline(dev)?
+    dev.run_all([quant.q4_0_job(p, wb, xb, out, 1, 0, 2, 1)])?
+    print(out.read_sums(2))              # [96, 96]
+```
+
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one

@@ -1,0 +1,123 @@
+## The AVX-VNNI forms of the general dot kernels (ADR 1347, amended): `rt.vec_dot_u8i8_dp`, `rt.vec_dot_i8_dp` and
+## `rt.vec_dot_u4i8_dp`, the kernels behind `bytes.dot_u8i8`, `dot_i8` and `dot_u4i8` (type.bytes.19, type.bytes.23). Their AIL
+## bodies are those of `vec_dot_*` in compiler/rt/native/bdot.ail; the `_dz` forms are the same code with the EVEX
+## `vpdpbusd`. `vpdpbusd` adds four products of an unsigned and a signed byte into a doubleword lane, so the word widening and
+## the `vpmaddwd` of the kernels in kernels.ail are gone. They use ymm0 to ymm7 only (xmm8 to xmm13 are callee-saved). Integer
+## sums are exact, so the results are those of the kernels beside them (a lane stays under 2^31: 2^18 bytes of `u8` times
+## `i8`, and 2^20 packed bytes).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_dp2_kernel(name str) bool
+    name == "rt.vec_dot_u8i8_dp" or name == "rt.vec_dot_i8_dp" or name == "rt.vec_dot_u4i8_dp"
+
+pub fn gen_dp2_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_dot_u8i8_dp" => dp2_dot8(mut a, false)
+        "rt.vec_dot_i8_dp" => dp2_dot8(mut a, true)
+        _ => dp2_dot4(mut a)
+
+## The doublewords of ymm0 summed as quadwords, to rax; returns.
+fn dp2_finish(mut a Asm)
+    a.vextracti128_hi(3, 0)
+    a.vpmovsxdq(2, 0)
+    a.vpmovsxdq(3, 3)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vextracti128_hi(3, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vpunpckhqdq_rrr(3, 2, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vmovq_rx(RAX, 2)
+    a.vzeroupper()
+    a.ret()
+
+## One 32-byte step at byte offset `off` into accumulator ymm`k`. The signed form biases `p` by 0x80 (`vpxor` with ymm6) to
+## `p + 128` and sums `128 * q` into ymm`4 + k % 2`.
+fn dp2_step8(mut a Asm, signed bool, k int, off int)
+    a.vmovdqu_rm(1, 7, at(RDI, off))
+    if signed
+        a.vpxor(1, 7, 7, 6)
+    a.vpdpbusd_m(1, k, 7, at(RSI, off))
+    if signed
+        a.vpdpbusd_m(1, 4 + k % 2, 6, at(RSI, off))
+
+## `rt.vec_dot_u8i8_dp(p, q, n)` and `rt.vec_dot_i8_dp` (rdi, rsi, rdx; `n` a multiple of 32, not 0, at most 2^18): 128 bytes a
+## pass into four accumulators (ymm0 to ymm3), then 32 at a time. The signed form takes the sums of `128 * q` off at the end:
+## `sum((p + 128) * q) - 128 * sum(q) = sum(p * q)`, exact for every signed byte.
+fn dp2_dot8(mut a Asm, signed bool)
+    if signed
+        a.mov_ri(RAX, -9187201950435737472)
+        a.vmovq_xr(6, RAX)
+        a.vpbroadcastq(6, 6)
+    for r in 0..6
+        a.vpd_rrr(87, r, r, r)
+    top4 := a.label()
+    top1 := a.label()
+    done := a.label()
+    a.bind(top4)
+    a.alu_ri("cmp", RDX, 128)
+    a.jcc(CC_B, top1)
+    for k in 0..4
+        dp2_step8(mut a, signed, k, 32 * k)
+    a.alu_ri("add", RDI, 128)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("sub", RDX, 128)
+    a.jmp(top4)
+    a.bind(top1)
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, done)
+    dp2_step8(mut a, signed, 0, 0)
+    a.alu_ri("add", RDI, 32)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("sub", RDX, 32)
+    a.jmp(top1)
+    a.bind(done)
+    a.vpaddd_rrr(0, 0, 1)
+    a.vpaddd_rrr(2, 2, 3)
+    a.vpaddd_rrr(0, 0, 2)
+    if signed
+        a.vpaddd_rrr(4, 4, 5)
+        a.vpsubd(1, 0, 0, 4)
+    dp2_finish(mut a)
+
+## `rt.vec_dot_u4i8_dp(p, q, n, h)` (rdi, rsi, rdx, rcx; `n` a multiple of 16, not 0, at most 2^20): 32 bytes a step split into
+## their low and high nibbles (`vpand` by 0x0f in ymm4, `vpsrlw`, `vpand`), each added by `vpdpbusd` against the 32 activations
+## at `q` (low nibbles, into ymm0) and at `q + h` (high, into ymm5); a last 16 bytes on xmm registers into ymm1.
+fn dp2_dot4(mut a Asm)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(4, RAX)
+    a.vpbroadcastq(4, 4)
+    for r in [0, 1, 5]
+        a.vpd_rrr(87, r, r, r)
+    a.mov_rr(R8, RSI)
+    a.alu_rr("add", R8, RCX)
+    top := a.label()
+    tail := a.label()
+    done := a.label()
+    a.bind(top)
+    a.alu_ri("cmp", RDX, 32)
+    a.jcc(CC_B, tail)
+    a.vmovdqu_rm(1, 2, at(RDI, 0))
+    a.vpand(1, 3, 2, 4)
+    a.vpsrlw_ri(1, 2, 2, 4)
+    a.vpand(1, 2, 2, 4)
+    a.vpdpbusd_m(1, 0, 3, at(RSI, 0))
+    a.vpdpbusd_m(1, 5, 2, at(R8, 0))
+    a.alu_ri("add", RDI, 32)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", R8, 32)
+    a.alu_ri("sub", RDX, 32)
+    a.jmp(top)
+    a.bind(tail)
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, done)
+    a.vmovdqu_rm(0, 2, at(RDI, 0))
+    a.vpand(0, 3, 2, 4)
+    a.vpsrlw_ri(0, 2, 2, 4)
+    a.vpand(0, 2, 2, 4)
+    a.vpdpbusd_m(0, 1, 3, at(RSI, 0))
+    a.vpdpbusd_m(0, 1, 2, at(R8, 0))
+    a.bind(done)
+    a.vpaddd_rrr(0, 0, 1)
+    a.vpaddd_rrr(0, 0, 5)
+    dp2_finish(mut a)

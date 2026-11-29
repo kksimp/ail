@@ -204,6 +204,18 @@ fn rows_u4i8(
     store64(blk + 88, 8 * gpr)
     # The scales and biases of a chunk's rows widened once, in bulk (an assembled kernel), then read as doubles.
     hf := list_news(2 * step.min(rows) * gpr)
+    # Several tokens of one plane: `vec_fold_mlxk` does the first `4 * (k / 4)` of them, four lanes at a time.
+    kv := if one and k >= 4 then k / 4 * 4 else 0
+    blkk := alloc_raw(112, KIND_ATOMIC)
+    store64(blkk + 8, gpr)
+    store64(blkk + 24, 8 * tw)
+    store64(blkk + 32, 8 * gpr * tw)
+    store64(blkk + 56, sxd)
+    store64(blkk + 64, cxd)
+    store64(blkk + 72, xsd)
+    store64(blkk + 88, 8 * k)
+    store64(blkk + 96, kv / 4)
+    store64(blkk + 104, 8 * gpr)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
@@ -234,6 +246,13 @@ fn rows_u4i8(
             o += 8 * gpr * tw * done
             sp += 8 * gpr * done
             zp += 8 * gpr * done
+        if kv > 0
+            store64(blkk, o)
+            store64(blkk + 16, b - a)
+            store64(blkk + 40, scf)
+            store64(blkk + 48, 8 * n)
+            store64(blkk + 80, yo)
+            vec_fold_mlxk(blkk)
         for _r in done..(b - a)
             if k == 1
                 mut acc := 0.0
@@ -261,7 +280,7 @@ fn rows_u4i8(
                         oo += 8 * tw
                 storef(yo, acc)
             else
-                for j in 0..k
+                for j in kv..k
                     mut acc := 0.0
                     mut oo := o
                     for h in 0..gpr
@@ -282,6 +301,35 @@ fn rows_u4i8(
             o += 8 * gpr * tw
         store64(yq, load64(yq) + (b - a) * k)
         a = b
+
+## The fold of the sums of `block_u4i8` for `4 * blk[96]` tokens of one plane and each of `blk[16]` rows (the words of `blk`
+## are described in compiler/x64/kernels_fold.ail): token `j` of row `r` is stored at `blk[80] + blk[88] * r + 8 * j`, the sum
+## of its groups added in order as `acc = acc + (s * (sx * v + cx) + z * xs)`. This body is the definition the assembled
+## kernel (x86-64) is checked against; it does not move the words of `blk` on.
+fn vec_fold_mlxk(blk int)
+    gpr := load64(blk + 8)
+    gb := load64(blk + 24)
+    sxd := load64(blk + 56)
+    cxd := load64(blk + 64)
+    xsd := load64(blk + 72)
+    bo := load64(blk + 48)
+    kb := load64(blk + 88)
+    nt := 4 * load64(blk + 96)
+    mut sums := load64(blk)
+    mut sc := load64(blk + 40)
+    mut out := load64(blk + 80)
+    for _r in 0..load64(blk + 16)
+        for j in 0..nt
+            mut acc := 0.0
+            for h in 0..gpr
+                v := load64(sums + gb * h + 8 * j).to_float()
+                i := kb * h + 8 * j
+                acc = acc
+                    + (loadf(sc + 8 * h) * (loadf(sxd + i) * v + loadf(cxd + i)) + loadf(sc + bo + 8 * h) * loadf(xsd + i))
+            storef(out + 8 * j, acc)
+        sums += load64(blk + 32)
+        sc += load64(blk + 104)
+        out += kb
 
 ## The `n` half-precision numbers at `src` widened to doubles at `dst` (`vec_f16w` for the runs of 8, the rest one at a time).
 fn rows_halves(src int, dst int, n int)
@@ -321,8 +369,22 @@ fn rows_q(
     sxd := load64(list_addr(sx) + 16)
     cxd := load64(list_addr(cx) + 16)
     wp := str_addr(w) + 16 + wo
-    step := (ROWS_CHUNK / (tw * nb * per)).max(1)
+    mut step := (ROWS_CHUNK / (tw * nb * per)).max(1)
+    # Pairs of rows go to the fold kernel when there is one token: an even number of rows a pass.
+    if k == 1 and step > 1
+        step -= step % 2
     out := list_news(1)
+    blk := alloc_raw(112, KIND_ATOMIC)
+    store64(blk + 8, nb)
+    store64(blk + 24, 8 * per * tw)
+    store64(blk + 32, 8 * nb * per * tw)
+    store64(blk + 48, stride)
+    store64(blk + 56, sxd)
+    store64(blk + 64, if one then cxd else 0)
+    store64(blk + 72, if kind == 2 then 2 else if one then 0 else 1)
+    store64(blk + 88, 8 * nb)
+    store64(blk + 96, nb * stride)
+    store64(blk + 104, 8 * tw)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
@@ -330,7 +392,18 @@ fn rows_q(
         yq := list_addr(ys)
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)
-        for r in a..b
+        mut done := 0
+        if k == 1 and b - a >= 2
+            pairs := (b - a) / 2
+            store64(blk, o)
+            store64(blk + 16, pairs)
+            store64(blk + 40, wp + a * nb * stride)
+            store64(blk + 80, yo)
+            vec_fold_q(blk)
+            done = 2 * pairs
+            yo += 8 * done
+            o += 8 * nb * per * tw * done
+        for r in (a + done)..b
             bp := wp + r * nb * stride
             for j in 0..k
                 mut acc := 0.0
@@ -386,4 +459,41 @@ fn vec_fold_mlx(blk int)
             out += 8
         sums += 2 * rb
         sc += 16 * gpr
+    store64(blk + 80, out)
+
+## The fold of the sums of `block_q4_0`, `block_q8_0` and `block_q4_k` for one token and pairs of rows (the words of `blk`
+## are described in compiler/x64/kernels_fold.ail), as `vec_fold_mlx`: the definition of the assembled kernels.
+fn vec_fold_q(blk int)
+    mut sums := load64(blk)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    rb := load64(blk + 32)
+    mut wp := load64(blk + 40)
+    ws := load64(blk + 48)
+    sxd := load64(blk + 56)
+    cxd := load64(blk + 64)
+    mode := load64(blk + 72)
+    mut out := load64(blk + 80)
+    rw := load64(blk + 96)
+    sb := load64(blk + 104)
+    for _p in 0..load64(blk + 16)
+        for i in 0..2
+            mut acc := 0.0
+            for h in 0..nb
+                at := sums + rb * i + gb * h
+                bp := wp + rw * i + ws * h
+                d := rows_f16(bp)
+                sx := loadf(sxd + 8 * h)
+                if mode == 2
+                    sumi := load64(at).to_float()
+                    summs := load64(at + sb).to_float()
+                    acc = acc + sx * (d * sumi - rows_f16(bp + 2) * summs)
+                elif mode == 0
+                    acc = acc + d * (sx * load64(at).to_float() + loadf(cxd + 8 * h))
+                else
+                    acc = acc + d * sx * rows_v3(at, 0)
+            storef(out, acc)
+            out += 8
+        sums += 2 * rb
+        wp += 2 * rw
     store64(blk + 80, out)
