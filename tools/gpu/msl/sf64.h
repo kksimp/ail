@@ -4,13 +4,15 @@
 // NaN (NaN results are the canonical quiet NaN), and equals hardware double arithmetic with no fused
 // multiply-add. The same text compiles as C++ (tools/gpu/test_msl.sh checks it against hardware) and as MSL.
 #ifdef __METAL_VERSION__
+#include <metal_stdlib>
+using namespace metal;
 #define SF_THREAD thread
 typedef ulong sf_u64;
 typedef uint sf_u32;
 typedef long sf_i64;
 #define SF_FN static inline
-static inline void sf_mul128(sf_u64 a, sf_u64 b, SF_THREAD sf_u64 &hi, SF_THREAD sf_u64 &lo) { hi = mulhi(a, b); lo = a * b; }
-static inline int sf_clz(sf_u64 x) { return int(clz(x)); }
+static inline void sf_mul128(sf_u64 a, sf_u64 b, SF_THREAD sf_u64 &hi, SF_THREAD sf_u64 &lo) { hi = metal::mulhi(a, b); lo = a * b; }
+static inline int sf_clz(sf_u64 x) { return int(metal::clz(x)); }
 #else
 #define SF_THREAD
 #include <stdint.h>
@@ -298,8 +300,8 @@ SF_FN sf_u32 sf_to_f16(sf_u64 a) {
     if (shift > 63) return s;
     sf_u64 q = sig >> shift;
     sf_u64 rem = sig & ((1ul << shift) - 1ul);
-    sf_u64 half = 1ul << (shift - 1);
-    if (rem > half || (rem == half && (q & 1ul) != 0)) q += 1;
+    sf_u64 mid = 1ul << (shift - 1);
+    if (rem > mid || (rem == mid && (q & 1ul) != 0)) q += 1;
     sf_u32 bits;
     if (he > 0) {
         // q has bit 10 set (1024..2048); the exponent field is he, a carry into bit 11 bumps it
