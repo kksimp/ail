@@ -570,7 +570,7 @@ of the runtime of a program whose source mentions `spawn `, `par for` or
 - **Globals** 16–24: `TASKS` (the pool block), `MULTI` (1 once the pool
   exists: `alloc` then uses the thread's cache and takes `ALLOC_LOCK` only to refill it), `ALLOC_LOCK`, `OUT_LOCK`,
   `OUT_OWNER` and `OUT_DEPTH` (the reentrant output lock), `STACKS`. The image
-  has 73 slots (68 to 72 are named in compiler/rt/native: `BR_DICT`, `GPU_ST`, `LANE_ISA`, `TLS_TICKETS`, `DOTPROD_OK`; 64–67 are unused scratch slots, which `tests/native/driver/mem_write_read` writes).
+  has 74 slots (68 to 73 are named in compiler/rt/native: `BR_DICT`, `GPU_ST`, `LANE_ISA`, `TLS_TICKETS`, `DOTPROD_OK`, `POL_SPEC` (the `AIL_ALLOW` text, read once, #1769); 64–67 are unused scratch slots, which `tests/native/driver/mem_write_read` writes).
 - **Task record** (8-byte words): 0 state (0 queued or running, 2 done,
   3 trapped), 1 function id, 2 result, 3 next in the queue, 4–6 the trap's
   kind and operands, 7 its head string, 8 its operator, 9 its source
