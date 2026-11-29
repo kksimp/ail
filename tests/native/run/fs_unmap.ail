@@ -1,0 +1,31 @@
+# std.fs.44 (ADR 1331): `fs.unmap(view)` releases a mapped view's file pages. Another view of the file, a copy
+# read with `read_bytes`, a second call and a `bytes` that is no view are unaffected; the view's length stays.
+fn main()
+    base := env.get("AIL_TEST_DIR") else return
+    root := "{base}/unmap"
+    fs.make_dir(root) else return
+    f := "{root}/u.bin"
+    fs.write_text(f, "ab".repeat(30000)) else return
+    a := fs.map(f) else err
+        print("failed {err.kind}")
+        return
+    b := fs.map(f) else err
+        print("failed {err.kind}")
+        return
+    print("before {a[0]} {a[59999]}")
+    fs.unmap(a)
+    fs.unmap(a)
+    fs.unmap(b"copy")
+    copy := fs.read_bytes(f) else return
+    fs.unmap(copy)
+    print("len {a.len()} {b.len()} {copy.len()}")
+    print("other {b[0]} {b[59999]} {copy[1]}")
+    mut total := 0
+    for i in 0..200
+        v := fs.map(f) else return
+        total += v[i].to_int()
+        fs.unmap(v)
+    print("many {total}")
+    fs.will_need(a, 0, 10)
+    fs.drop(a, 0, 10)
+    print("done")

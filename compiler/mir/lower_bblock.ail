@@ -22,20 +22,31 @@ fn Lower.bblock_pack(mut self, r Val, k Val, npos ast.Pos) Val?
     self.bblock_guard(code, npos)
     Val(id: call("rt.bblock_pack", [r.id, k.id], Ty.Bytes), ty: Ty.Bytes)
 
-## `out.block_u4i8(w, xt, rb, g, r0, r1)`: `vs` are the six arguments.
-fn Lower.bblock_u4i8(mut self, out Val, vs List[Val], npos ast.Pos) Val?
-    if vs[0].ty != Ty.Bytes or vs[1].ty != Ty.Bytes
-        return self.unsupported(npos, "`.block_u4i8()` with these arguments")
+## `out.block_u4i8(w, xt, rb, g, r0, r1)`. `w` written as a slice of a variable or of a field (`m.w[a..b]`) is read
+## in place, as for `dot_i8` (its bounds are checked as a slice's are, type.bytes.4, and no `bytes` is made).
+## `recv` must be a `List[int]`; none (not this call) otherwise.
+fn Lower.bblock_call(mut self, recv ast.Expr, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    out := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if out.ty != Ty.List(Ty.Int)
+        return none
+    w := self.bdot_operand(args[0].value)?
+    xt := self.lower_value(args[1].value, Ty.Bytes)?
+    mut n := List[Val]()
     for i in 2..6
-        if vs[i].ty != Ty.Int
+        n.push(self.lower_value(args[i].value, Ty.Int)?)
+    if xt.ty != Ty.Bytes
+        return self.unsupported(npos, "`.block_u4i8()` with these arguments")
+    for v in n
+        if v.ty != Ty.Int
             return self.unsupported(npos, "`.block_u4i8()` with these arguments")
-    code := call(
-        "rt.bblock_check",
-        [vs[0].id, vs[1].id, vs[2].id, vs[3].id, vs[4].id, vs[5].id],
-        Ty.Int,
-    )
+    wn := op("sub", [w.to, w.from], Ty.Int)
+    code := call("rt.bblock_check", [wn, xt.id, n[0].id, n[1].id, n[2].id, n[3].id], Ty.Int)
     self.bblock_guard(code, npos)
-    # The rows travel as one word, `r0 * 2^32 + r1` (both are in range now).
-    span := op("add", [op("mul", [vs[4].id, konst(4294967296, Ty.Int)], Ty.Int), vs[5].id], Ty.Int)
-    call("rt.bblock_u4i8", [out.id, vs[0].id, vs[1].id, vs[2].id, vs[3].id, span], Ty.Unit)
+    # `rb` and `g` travel as one word, `rb * 2^17 + g`, and the rows as `r0 * 2^32 + r1` (all in range now).
+    rbg := op("add", [op("mul", [n[0].id, konst(131072, Ty.Int)], Ty.Int), n[1].id], Ty.Int)
+    span := op("add", [op("mul", [n[2].id, konst(4294967296, Ty.Int)], Ty.Int), n[3].id], Ty.Int)
+    call("rt.bblock_u4i8", [out.id, w.list, w.from, xt.id, rbg, span], Ty.Unit)
     Val(id: -1, ty: Ty.Unit)

@@ -590,11 +590,15 @@ POOL_PER_HOST := 4
 POOL_TOTAL := 32
 POOL_IDLE_MS := 30000
 
+## Dial gates after the entries and the lock word: `DIAL_SLOTS` pairs of words
+## (a hash of the origin's key, and when the gate lapses).
+DIAL_SLOTS := 16
+
 ## The pool object. Made once: threads that race to make it keep the winner's.
 fn pool_get() int
     p := load64(global(NET_POOL))
     if p == 0
-        q := obj_new(16 + 32 * POOL_TOTAL, 4)
+        q := obj_new(16 + 32 * POOL_TOTAL + 16 * DIAL_SLOTS, 4)
         atomic_cas(global(NET_POOL), 0, q)
         p = load64(global(NET_POOL))
     p
@@ -651,47 +655,186 @@ fn pool_take(key str) int
             return h
     0
 
-## Keep the open connection `h` to `key` for `ms`, closing the oldest idle
-## ones beyond 4 for the origin and 32 in all. `state` is the state of an
-## HTTP/2 connection, else 0.
-fn pool_put_state(key str, h int, ms int, state int)
+## The oldest idle entry of `key` (of any key when `wild`): its index, or -1. An
+## HTTP/2 connection is idle when no stream uses it. Holding the lock.
+fn pool_idle_index(p int, key str, wild bool) int
+    n := load64(p)
+    for i in 0..n
+        e := p + 8 + 32 * i
+        if wild or str_at(load64(e + 8)) == key
+            st := load64(e + 24)
+            if st == 0 or atomic_load(st + H2_USE) == 0
+                return i
+    -1
+
+## Close a connection that left the pool: an HTTP/2 one (its state `st`) is
+## marked dead and closed.
+fn pool_drop(h int, st int)
+    if h != 0
+        if st != 0
+            atomic_store(st + H2_DEAD, 1)
+            h2_close(st)
+        else
+            net_close(h)
+
+## Add the open connection `h` to `key`, making room by forgetting the oldest
+## idle ones beyond 4 for the origin and 32 in all; false when every entry is
+## busy (the connection is not added). `state` is the state of an HTTP/2
+## connection, else 0.
+fn pool_insert(key str, h int, ms int, state int) bool
     p := pool_get()
     lw := pool_lock_word(p)
     mut drop1 := 0
+    mut drop1s := 0
     mut drop2 := 0
+    mut drop2s := 0
+    mut stored := true
     lock(lw)
     mut same := 0
-    mut first := -1
     for i in 0..load64(p)
         if str_at(load64(p + 8 + 32 * i + 8)) == key
             same += 1
-            if first < 0
-                first = i
     if same >= POOL_PER_HOST
-        drop1 = load64(p + 8 + 32 * first)
-        pool_forget(p, first)
-    if load64(p) >= POOL_TOTAL
-        drop2 = load64(p + 8)
-        pool_forget(p, 0)
-    n := load64(p)
-    e := p + 8 + 32 * n
-    store64(e, h)
-    store64(e + 8, str_addr(key))
-    store64(e + 16, time_mono_ms() + ms)
-    store64(e + 24, state)
-    store64(p, n + 1)
+        i := pool_idle_index(p, key, false)
+        if i >= 0
+            drop1 = load64(p + 8 + 32 * i)
+            drop1s = load64(p + 8 + 32 * i + 24)
+            pool_forget(p, i)
+        else
+            stored = false
+    if stored and load64(p) >= POOL_TOTAL
+        j := pool_idle_index(p, "", true)
+        if j >= 0
+            drop2 = load64(p + 8 + 32 * j)
+            drop2s = load64(p + 8 + 32 * j + 24)
+            pool_forget(p, j)
+        else
+            stored = false
+    if stored
+        n := load64(p)
+        e := p + 8 + 32 * n
+        store64(e, h)
+        store64(e + 8, str_addr(key))
+        store64(e + 16, time_mono_ms() + ms)
+        store64(e + 24, state)
+        store64(p, n + 1)
     unlock(lw)
-    if drop1 != 0
-        net_close(drop1)
-    if drop2 != 0
-        net_close(drop2)
+    pool_drop(drop1, drop1s)
+    pool_drop(drop2, drop2s)
+    stored
+
+## Keep the open connection `h` to `key` for `ms`; one that finds no room is closed.
+fn pool_put_state(key str, h int, ms int, state int)
+    if not pool_insert(key, h, ms, state)
+        pool_drop(h, state)
 
 fn pool_put(key str, h int, ms int)
     pool_put_state(key, h, ms, 0)
 
-## `pool_put` for an HTTP/2 connection with its state `c`.
-fn pool_put_h2(key str, h int, ms int, c int)
-    pool_put_state(key, h, ms, c)
+## An HTTP/2 connection `h` (state `c`, already counted as used) joins the
+## pool; false when the pool has no room for it.
+fn pool_add_h2(key str, h int, c int) bool
+    pool_insert(key, h, POOL_IDLE_MS, c)
+
+## Forget the HTTP/2 connection `c`: it takes no new streams.
+fn pool_remove_h2(c int)
+    p := pool_get()
+    lw := pool_lock_word(p)
+    lock(lw)
+    mut i := load64(p) - 1
+    while i >= 0
+        if load64(p + 8 + 32 * i + 24) == c
+            pool_forget(p, i)
+        i -= 1
+    unlock(lw)
+
+## `c` has no stream any more: it may idle for `POOL_IDLE_MS` from now.
+fn pool_idle(c int)
+    p := pool_get()
+    lw := pool_lock_word(p)
+    lock(lw)
+    for i in 0..load64(p)
+        e := p + 8 + 32 * i
+        if load64(e + 24) == c
+            store64(e + 16, time_mono_ms() + POOL_IDLE_MS)
+    unlock(lw)
+
+## The state of an HTTP/2 connection to `key` with a free stream slot, with a
+## use counted for the caller (release it with `h2_unuse`), or 0. The
+## connection stays in the pool while streams use it (std.net.31). One that
+## was idle is checked first: expired, closed by the server or with a GOAWAY
+## pending, it is closed and skipped.
+fn pool_borrow_h2(key str) int
+    p := pool_get()
+    lw := pool_lock_word(p)
+    while true
+        lock(lw)
+        mut c := 0
+        mut u0 := 0
+        mut exp := 0
+        mut i := load64(p) - 1
+        while i >= 0 and c == 0
+            e := p + 8 + 32 * i
+            st := load64(e + 24)
+            if st != 0 and str_at(load64(e + 8)) == key and atomic_load(st + H2_DEAD) == 0
+                u := atomic_load(st + H2_USE)
+                if u < atomic_load(st + H2_MAXS) and atomic_cas(st + H2_USE, u, u + 1) == u
+                    c = st
+                    u0 = u
+                    exp = load64(e + 16)
+            i -= 1
+        unlock(lw)
+        if c == 0
+            return 0
+        if atomic_load(c + H2_DEAD) != 0
+            h2_unuse(c)
+            continue
+        if u0 == 0
+            if time_mono_ms() >= exp or not h2_idle_ok(c)
+                h2_kill(c)
+                h2_unuse(c)
+                continue
+        return c
+    0
+
+## Dial gates: tasks that start at once to an origin with no connection yet
+## should share the one connection that the first dials (HTTP/2), so the
+## first takes the gate and the others wait for it to open, then look at the
+## pool again. A gate lapses after 30 seconds, whatever happened to its owner.
+fn dial_hash(key str) int
+    p := str_addr(key)
+    mut hv := 7
+    for i in 0..load64(p)
+        hv = (hv * 131 + load8(p + 16 + i)) % 2147483629
+    hv + 1
+
+## The gate's address when the caller took it (give it to `dial_release`), or 0
+## after waiting for another task's dial to end.
+fn dial_gate(key str) int
+    if det_on()
+        return 0
+    p := pool_get()
+    hv := dial_hash(key)
+    slot := p + 16 + 32 * POOL_TOTAL + 16 * (hv % DIAL_SLOTS)
+    while true
+        if atomic_cas(slot, 0, hv) == 0
+            store64(slot + 8, time_mono_ms() + 30000)
+            return slot
+        cur := atomic_load(slot)
+        if cur == 0
+            continue
+        if time_mono_ms() >= load64(slot + 8)
+            atomic_cas(slot, cur, 0)
+            continue
+        while atomic_load(slot) == cur and time_mono_ms() < load64(slot + 8)
+            futex_wait_timed(slot, cur.bit_and(4294967295), 50)
+        return 0
+    0
+
+fn dial_release(gate int)
+    if gate != 0
+        atomic_store(gate, 0)
+        futex_wake(gate, 2147483647)
 
 ## One request, on a pooled connection when there is one (std.net.19). A
 ## pooled connection that fails before a response byte arrives is dropped and
@@ -741,13 +884,23 @@ fn http_exchange_on(
     key2 := "{key} h2"
     mut h := 0
     mut h2c := 0
-    if not fresh and not http_closes(if spec == 0 then 0 else load64(spec))
+    closes0 := http_closes(if spec == 0 then 0 else load64(spec))
+    if not fresh and not closes0
         if h2ok
-            h = pool_take(key2)
-            if h != 0
-                h2c = load64(net_obj(h) + NET_H2)
+            h2c = pool_borrow_h2(key2)
+            if h2c != 0
+                h = load64(h2c + H2_H)
         if h == 0
             h = pool_take(key)
+    # Tasks that start together at an origin with no connection yet wait for
+    # the first to dial, then share its HTTP/2 connection.
+    mut gate := 0
+    if h == 0 and h2ok and not fresh and not closes0
+        gate = dial_gate(key2)
+        if gate == 0
+            h2c = pool_borrow_h2(key2)
+            if h2c != 0
+                h = load64(h2c + H2_H)
     reused := h != 0
     if h == 0 and px != 0
         h = net_dial_ms(
@@ -760,18 +913,24 @@ fn http_exchange_on(
     elif h == 0
         h = net_dial_ms(host, port, url, if cms > 0 then cms else timeout, at)
     if h == 0
+        dial_release(gate)
         return 0
     o := net_obj(h)
-    store64(o + NET_TIMEOUT, timeout)
-    tms := if spec == 0 then 0 else load64(spec + 48)
-    store64(o + NET_DEADLINE, if tms > 0 then time_mono_ms() + tms else 0)
+    # A connection that other requests share keeps no deadline of its own: each
+    # HTTP/2 stream has its own (`h2_request`).
+    if h2c == 0
+        store64(o + NET_TIMEOUT, timeout)
+        tms := if spec == 0 then 0 else load64(spec + 48)
+        store64(o + NET_DEADLINE, if tms > 0 then time_mono_ms() + tms else 0)
     if scheme == "https" and not reused and px != 0
         if not proxy_tunnel(h, host, port, px, url, at)
+            dial_release(gate)
             return 0
     h2 := h2ok and not reused
     if scheme == "https" and not reused
         te := tc_connect_alpn(o, host, if h2 then 1 else 0)
         if te != 0
+            dial_release(gate)
             if te <= -1000000
                 msg := str_at(load64(load64(o + NET_TLS) + TS_MSG))
                 net_close(h)
@@ -780,11 +939,12 @@ fn http_exchange_on(
             net_close(h)
             return 0
         if h2 and load64(load64(o + NET_TLS) + TS_ALPN) == 2
-            return h2_exchange(h, method, url, body, ctype, spec, next, u, key2, at)
+            return h2_exchange(h, method, url, body, ctype, spec, next, u, key2, at, gate)
+        dial_release(gate)
         why := if h2 then "" else " (h2 not offered)"
         net_debug("net: http/1.1 {method} {url}{why}")
     if h2c != 0
-        return h2_request(h2c, method, body, ctype, spec, next, u, again, true, key2, at)
+        return h2_request(h2c, method, url, body, ctype, spec, next, u, again, true, at)
     # The request.
     hdrs := if spec == 0 then 0 else load64(spec)
     strip := spec != 0 and load64(spec + 24) != 0
