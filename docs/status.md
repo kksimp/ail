@@ -67,6 +67,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - Native optionals and results (ADRs 0574-0576): `T?` (a pointer or 0, scalars boxed), `none`, `if v := o`, `o else d`, `o?`, `T ! E` with message-only `error struct`s, `?`, `else`, `else err`, and a failing `main` reporting like `ail run`, on x86-64 and ARM64. Error enums and structs with fields wait for lane 120's layouts.
 - Native trap stacks (ADRs 0641–0644, trace.frame.1–2): a trap in an `ail build` executable prints the interpreter's stack without values (`  at LINE:COL in NAME(..)`, ten-line report), by walking frame pointers over a call table in the code; checks inlined from a callee keep their frame; no run-time cost, 2–6 KB of code. `tests/native/run/trace_stack_*.ail` compare every frame with `ail run` on x86-64 and aarch64 (qemu).
 - Native BCE for `xs[y + k]` (native.bce.10, ADR 0816 item 13): nbody 49.3M → 38.0M instructions.
+- A comprehension of zeros (`[0 for _ in 0..n]`, `0.to_u8()` and the other sized zeros, `0.0`, `false`) is one zeroed allocation, `rt.list_zeroed` (expr.comp.1, ADR 1383): 1 MiB lists 7x faster as `u8`, 6x as `u32`, 2.6x as `int` on x86-64 (`compiler/mir/lower_zeroed.ail`, case `comp_zeroed`).
 - Native unchecked `mul` in place (ADR 0816 item 14): spectralnorm 52.9M → 47.9M instructions.
 - Native `join("")` on characters in one pass (ADR 0816 item 15): fasta 36.1M → 33.4M instructions.
 - Native register holes for values idle in a loop, and checked `mul` products in their own register (ADR 0848): matmul 116.0M → 100.2M instructions.

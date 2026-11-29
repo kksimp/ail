@@ -464,6 +464,7 @@ sizes := {w: w.chars().len() for w in ["a", "bc"]}  # a Map[str, int]
 ```
 
 Loop variables end with it; `?` and `return` leave the function, `break` ends it.
+A list of `n` zeros, `[0 for _ in 0..n]` (or `0.to_u8()`, `0.0`, `false`), is one zeroed allocation, not a loop.
 
 Independent loops use every core automatically (no output, no
 `break`/`return`/`?`; writes only to locals, `out[i]` or an `int` total with
