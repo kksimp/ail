@@ -1675,6 +1675,32 @@ fn main()
     print(fs.len())                      # 4: 2 blocks of 2 tokens
 ```
 
+**type.bytes.30** — *(experimental)* `out.block_q4_0(w, xt, nb, r0, r1)`, `out.block_q8_0(w, xt, nb, r0, r1)` and
+`out.block_q4_k(w, xt, nb, r0, r1)` on a `List[int]` store, for rows `r0` to `r1 - 1` of a GGUF matrix `w` whose rows are
+`nb` blocks (`nb` super-blocks for Q4_K) of the format of `type.bytes.25`, the exact block sums of that rule for every
+token of a block of up to 16 tokens, for prefill. `xt` is `acts.block_i8(k)` (`type.bytes.24`) with `k` the columns of a
+row, 32 a block (256 a Q4_K super-block). `out` is made as long as the sums: for Q4_0 and Q8_0
+`out[((row - r0) * nb + block) * tw + token]` is the block's sum for that token, and for Q4_K
+`out[(((row - r0) * nb + block) * 2 + h) * tw + token]` with `h` 0 for `sumi` and 1 for `summs`, `tw` being the lanes of
+`xt` (1, 4, 8 or 16) and a lane past the last token 0. Each sum equals the one `dot_q4_0`, `dot_q8_0` and `dot_q4_k` give for
+that row and that token alone, so a token in a block equals the token alone, bit for bit. `w` written as a slice of a
+variable or of a field is read in place. *(ADR 1344)*
+
+**type.bytes.31** — A call of `type.bytes.30` traps unless `nb` is from 1 to 1048576, `0 <= r0 <= r1 <= 2147483647`
+and the rows lie inside `w` (`r1 * nb` blocks), `xt` holds 1, 4, 8 or 16 lanes of `nb` blocks of columns, and the sums are
+at most 134217728. *(ADR 1344)*
+
+```ail rules=type.bytes.30,type.bytes.31
+fn main()
+    w := bytes.from_list([(if k % 18 < 2 then 0 else 0x99).to_u8() for k in 0..36])
+    a := bytes.from_list([(3).to_u8() for _k in 0..32])
+    b := bytes.from_list([(2).to_u8() for _k in 0..32])
+    xt := a.concat(b).block_i8(32)
+    mut out := List[int]()
+    out.block_q4_0(w, xt, 1, 0, 2)       # two rows, one block, two tokens in 4 lanes
+    print(out)                           # [96, 64, 0, 0, 96, 64, 0, 0]
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It

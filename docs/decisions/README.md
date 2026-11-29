@@ -1121,3 +1121,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1340](1340-gate-fanout.md) | The gate fanned out over containers, with one build per head *(delegated)* | Accepted | 2026-11-28 |
 | [1341](1341-descriptor-file-handles.md) | `std.file` Reader and Writer hold a descriptor, over new `fs.fd_open`/`fd_read`/`fd_write`/`fd_close`; partly supersedes ADR 1071 *(delegated)* | Accepted | 2026-11-29 |
 | [1343](1343-fold-planes.md) | `fs.fold_planes(src, tw, k, planes)`: the digit planes of a `block_u4i8` result folded to floats in one pass (`type.bytes.29`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1344](1344-block-q-multi-token.md) | `out.block_q4_0`, `block_q8_0` and `block_q4_k`: the block sums of GGUF rows for a block of tokens (`type.bytes.30`, `type.bytes.31`), experimental *(delegated)* | Accepted | 2026-11-29 |
