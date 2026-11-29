@@ -28,6 +28,7 @@ med "AIL  read_bytes    " "$d/rd" read_bytes "$d/big.bin"
 for c in 65536 1048576 4194304; do
   med "C    reader $c" "$d/c_rd" reader "$d/big.bin" $c
   med "AIL  reader $c" "$d/rd" reader "$d/big.bin" $c
+  med "AIL  read_into $c" "$d/rd" into "$d/big.bin" $c
 done
 med "C    write_bytes   " "$d/c_rd" write_bytes "$d/big.bin" "$d/o.bin"
 med "AIL  write_bytes   " "$d/rd" write_bytes "$d/big.bin" "$d/o.bin"

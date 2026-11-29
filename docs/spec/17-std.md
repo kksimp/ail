@@ -415,6 +415,22 @@ negative `off` writes at the descriptor's own position, which for `mode` 3 is th
 **std.fs.48** — `fd_close(fd int)` releases the descriptor and cannot fail. A second use of the descriptor is a
 program error; `std.file` never makes one. *(ADR 1341)*
 
+**std.fs.49** — *(experimental)* `fd_read_into(fd int, path str, off int, buf List[u8], n int) int ! IoError` reads up to `n`
+bytes from byte `off` into `buf`, which then holds exactly what was read (empty at the end of the file), and returns the
+count. `buf` keeps its capacity and grows only when it is smaller than what the file can give; a file is never read past its
+size. A negative `off` or `n` traps. `path` only names the file in a failure. *(ADR 1345)*
+
+```ail norun rules=std.fs.49
+use std.fs
+
+fn main() !
+    fd := fs.fd_open("in.bin", 0)?
+    mut buf := List[u8]()
+    n := fs.fd_read_into(fd, "in.bin", 0, buf, 4096)?
+    print("{n} {buf.len()}")
+    fs.fd_close(fd)
+```
+
 ```ail norun rules=std.fs.45,std.fs.46,std.fs.47,std.fs.48
 use std.fs
 
@@ -2955,6 +2971,31 @@ sync. *(ADR 1098)*
 A writer made by `create` or `update` that is open when its path is removed keeps writing to
 the removed file without an error. A program that reads a file a writer is still buffering
 sees only what has been flushed (`std.file.7`). *(ADR 1341)*
+
+**std.file.12** — *(experimental)* `r.read_into(buf List[u8], n int) int ! fs.IoError` reads up to `n` bytes from the
+position into `buf`, replaces its contents with them, moves the position past them and returns the count: `n` unless the
+file ends, and 0 with an empty `buf` at the end. A loop that passes the same list reads with no new buffer each time. A
+read of 262144 bytes or more goes from the file into the list in one call (`std.fs.49`); a smaller one is served as `r.read(n)`
+is, so mixing `read` and `read_into` keeps one position. A negative `n` traps. *(ADR 1345)*
+
+```ail rules=std.file.12
+use std.file
+
+fn main() !
+    path := "{fs.temp_dir()}/read-into-example.bin"
+    fs.write_bytes(path, bytes.zeros(600000))?
+    mut r := file.open(path)?
+    mut buf := List[u8]()
+    mut total := 0
+    while true
+        n := r.read_into(mut buf, 262144)?
+        if n == 0
+            break
+        total += n
+    print(total)
+    r.close()
+    fs.remove(path)?
+```
 
 ```ail norun rules=std.file.6,std.file.7,std.file.8,std.file.9,std.file.10,std.file.11
 use std.file
