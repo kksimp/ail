@@ -17,7 +17,7 @@
 | 6 | Optimizer maturation | Keeps making generated code faster on the benchmark suite, using thresholds the designer sets. | **Ongoing.** An optimizing backend ships (CSE, inlining, bounds-check elimination, vectorisation, auto-parallel loops). Speed work continues; see [benchmarks.md](benchmarks.md) for the numbers. |
 | 7 | *(merged into Stage 4 by ADR 0018)* | — | — |
 | 8 | Complete the AI semantic interface (started in Stage 2) | All brief §12 queries are answerable. | **Done for v0.1.0.** `ail api`, `ask`, `context`, `explain`, `fix`, `review`, `try`, `task` and the MCP server answer the queries of the founding brief ([status.md](status.md)). |
-| 9 | Advanced optimisation, profiling, debugging, cross-platform tooling | Profile-guided optimisation, debugger, and profilers on all targets. | **Partly done.** Profiling (`ail perf`, tracing, coverage), time-travel record and replay, and live attach ship. Debug info (DWARF and PDB, ADR 0021) and profile-guided optimisation are planned for 0.3. |
+| 9 | Advanced optimisation, profiling, debugging, cross-platform tooling | Profile-guided optimisation, debugger, and profilers on all targets. | **Partly done.** Profiling (`ail perf`, tracing, coverage), time-travel record and replay, and live attach ship. Debug info (DWARF and PDB, ADR 0021) and profile-guided optimisation are planned, and are not in 0.3. |
 
 ## Proposed refinements (history: decided long ago)
 
@@ -143,15 +143,26 @@ Current release: v0.2.0. v0.1.0 (2026-11-15) was the first public tag; its list 
 
 ## Toward 0.3
 
-Each item is a plan, not a promise; status.md says what exists.
+Each item is a plan, not a promise; status.md says what exists. The changelog's "Unreleased (0.3)" entry is the
+user-facing list of what has landed.
 
-- **0.2.1, first:** on Windows x86-64 an automatically parallel loop of the `collatz` shape runs about 18 times slower with the default thread count than with `AIL_THREADS=1`; find and fix the cause ([benchmarks.md](benchmarks.md)).
+Landed since 0.2.0:
+
+- **Windows:** the `collatz` slowdown with default threads is fixed ([benchmark-gaps](design/benchmark-gaps.md)).
+- **Agents:** more first-draft mistakes are certain fixes or card lines (ADRs 1173, 1175, 1202, 1203, 1206, 1211); the public corpus of correct programs and mistake/fix pairs is in `corpus/` (ADR 1174); `ail ask NAME`, `ail eval`, `ail mv`, the edit oracle and affected tests inside `ail check` (ADRs 1177, 1184, 1196, 1189, 1190).
+- **Standard library:** 59 new import paths, all experimental in 0.3 (ADR 1305), among them a TLS 1.3 server (ADR 1237), an HTTP/2 server and gRPC (ADRs 1285, 1286), an embedded SQL database (ADR 1207) and database clients.
+- **Numeric kernels:** exact integer dot products on `bytes` for quantized weights (ADRs 1324, 1326, 1333, 1336, 1344), `std.lane` byte lanes (ADR 1332) and float `dot` and `mul_add` (ADR 1316).
+- **Hardware:** GPU compute, step 1: the Metal host and `--accel` offload of parallel comprehensions on macOS (ADRs 1319, 1322).
+- **Runtime:** an adaptive heap goal with pages returned to the system (ADR 1187), parallel regions that learn their cost (ADR 1317), descriptor file handles (ADR 1341).
+
+Still planned, not in 0.3 unless a later line of status.md says so:
+
 - **Speed:** the gaps in [benchmarks.md](benchmarks.md#known-gaps) (`fasta`, `lzr`, and the text rows `floatparse`, `charat`, `charwalk`), and on Windows `WaitOnAddress` in place of the polling waits.
-- **Agents:** more of the first-draft mistakes become certain fixes or card lines; a public corpus of correct AIL programs and mistake/fix pairs; agent-specific kits (`ail new --agent NAME`).
-- **Language:** const expressions (`N + 1`), `Array[T, N]`, SIMD vectors on const generics, `export c` library output, methods on distinct types (OQ-144).
+- **Agents:** agent-specific kits (`ail new --agent NAME`); a new agent benchmark run.
+- **Language:** const expressions (`N + 1`), `Array[T, N]`, SIMD vectors on const generics (`std.lane` is not that design), `export c` library output, methods on distinct types (OQ-144).
 - **Toolchain:** debug info (`ail build -g`, DWARF and PDB, ADR 0021) and profile-guided optimisation; one native launcher, so routing leaves `ail` and `ail.ps1` and the scripts only fetch the seed and build; a prebuilt `ail` per release.
 - **Gate:** a gate suite for `ail merge`, and a Linux ARM64 and a Windows ARM64 machine in the gate.
-- **Hardware:** GPU compute (#1104), Linux ARM64 on hardware, Windows ARM64, a TLS server (needs constant-time signing first, ADR 0959).
+- **Hardware:** GPU compute on Linux and Windows (Vulkan, ADRs 0958 and 1073), Linux ARM64 on hardware, Windows ARM64.
 - **Apps** are in their own repositories and projects, not planned here: Garlic, Garlic Press, ail-edit, Clove, Husk, Gridrun and ail-kernel. What they need from the language and std (video, canvas, a window path) is planned here.
 
 ## Documentation roadmap

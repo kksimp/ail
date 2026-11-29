@@ -14,7 +14,7 @@ floor="${SEED_INDEX_FLOOR:-seed-2026.11.14b}"
 kc() { security find-generic-password -s ail-seed-r2 -a "$1" -w 2>/dev/null || true; }
 acct="${R2_ACCOUNT_ID:-$(kc account-id)}"; key="${R2_ACCESS_KEY_ID:-$(kc access-key-id)}"; secret="${R2_SECRET_ACCESS_KEY:-$(kc secret-access-key)}"
 [ -n "$acct" ] && [ -n "$key" ] && [ -n "$secret" ] || { echo "seed-index: no R2 credentials (tools/release/seed-credentials.sh)" >&2; exit 2; }
-ep="https://$acct.r2.cloudflarestorage.com/$bucket"
+ep="${R2_ENDPOINT:-https://$acct.r2.cloudflarestorage.com}/$bucket"
 s3() { curl -fsS --aws-sigv4 "aws:amz:auto:s3" --user "$key:$secret" "$@"; }
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 # Tags, newest first. Tag names start with the date, so a reverse sort puts 2026.10.25b before 2026.10.25.

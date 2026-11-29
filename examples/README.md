@@ -100,3 +100,8 @@ with `./ail fmt`.
 | `tool_replay_check.ail` | Agent task: a run recorded with `ail run --record`, replayed with `--replay`, and the two outputs compared. |
 
 Data files used by the examples are in `data/` and `configs/`.
+| `quant_dot.ail` | Quantized dot products on `bytes` (experimental): `dot_i8`, packed 4-bit `dot_u4i8` and GGUF Q4_0 block sums with `dot_q4_0`, each checked against a plain loop. |
+| `std_lane.ail` | `std.lane` (experimental): a packed 4-bit dot product written with 32-byte lane values, a table lookup, saturating and exact multiply-adds. |
+| `file_chunks.ail` | `std.file`: a three-megabyte file read in chunks through one buffer with `r.read_into` (experimental). |
+| `par_rows.ail` | A parallel comprehension over the rows of a matrix and a `TaskGroup[int]`; the comprehension is the form `--accel` may run on the GPU on macOS. |
+| `http2_hello.ail` | An HTTP/2 server on 127.0.0.1 (`std.net.http2`, experimental): two requests answered on one connection, HPACK with `http2.encode` and `http2.decoder`. Runs offline. |

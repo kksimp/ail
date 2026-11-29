@@ -1633,7 +1633,7 @@ kind (`type.bytes.15`) would, and give them as a list: `List[float]`, `List[f32]
 exactly), `List[int]` and `List[int]` (each sign-extended). `at` and `n` are `int`; the read traps, as the
 slice `at..at + n * w` would (`type.bytes.4`), unless `0 <= at`, `0 <= n` and `at + n * w <= b.len()`. `n == 0`
 gives an empty list. On every target (all are little-endian) `f64s_le` and `i64s_le` are one block copy.
-*(ADR 1340)*
+*(ADR 1337)*
 
 ```ail rules=type.bytes.26
 fn main()
@@ -1647,7 +1647,7 @@ fn main()
 **type.bytes.27** — *(experimental)* `out.push_f64s_le(xs)`, `out.push_f32s_le(xs)` and `out.push_i64s_le(xs)`
 on a `List[u8]` add the little-endian bytes of every element of a `List[float]`, a `List[f32]` and a `List[int]`:
 8, 4 and 8 bytes each, so `xs.len() * 8` (or `* 4`) bytes in all, the same as `push_f64_le` (`push_f32_le`,
-`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1340)*
+`push_i64_le`) of each element in order. `xs` is not changed. *(ADR 1337)*
 
 ```ail rules=type.bytes.27
 fn main()
@@ -1701,6 +1701,40 @@ fn main()
     mut out := List[int]()
     out.block_q4_0(w, xt, 1, 0, 2)       # two rows, one block, two tokens in 4 lanes
     print(out)                           # [96, 64, 0, 0, 96, 64, 0, 0]
+```
+
+**type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
+`out.sums_q2_k(w, x)` on a `List[int]` store the exact integer sums of a row of GGUF K-quant super-blocks `w` (256 weights
+each) against the `i8` activations `x` (256 bytes a block, `x[256b..256b + 256]` meets block `b`), as `type.bytes.25` does for
+the formats it names, into `out` (its old elements dropped, its room reused, the same trap unless `w` is a whole number of
+blocks and `x` 256 bytes a block). The weights are read where they lie, no unpacked copy is made; scales are not applied. A
+**Q6_K** block is 210 bytes (`ql` 128, `qh` 64, 16 `i8` scales, `d`) and a **Q3_K** block 110 bytes (`hmask` 32, `qs` 64, 12
+bytes of packed scales, `d`), each giving 16 numbers, one for every group of 16 weights, `sum(weight * x)` with the weight as
+`ggml`'s `dequantize_row_q6_K` (`q - 32`, 6 bits) and `dequantize_row_q3_K` (2 bits of `qs` minus 4 where the bit of `hmask` is
+clear) decode it, before the scale (group `g` meets `x[16g..16g + 16]`; the caller multiplies by the group's scale and `d`). A
+**Q5_K** block is 176 bytes (`d`, `dmin`, 12 bytes of scales and mins, `qh` 32, `qs` 128) and a **Q2_K** block 84 bytes (16
+scale bytes, each a 4-bit scale and a 4-bit min, `qs` 64, `d`, `dmin`), each giving two numbers as Q4_K does, `sumi = sum
+scale * sum(q * x)` and `summs = sum min * sum(x)`, over the 8 sub-blocks of 32 weights (Q5_K; the weight is the Q4_K nibble plus
+16 where bit `j` of `qh` is set; scales as `type.bytes.25`) or the 16 groups of 16 (Q2_K). Sums are exact on every target.
+*(ADR 1350)*
+
+**type.bytes.35** — *(experimental)* `out.block_q6_k(w, xt, nb, r0, r1)`, `out.block_q5_k`, `out.block_q3_k` and
+`out.block_q2_k` store, for rows `r0` to `r1 - 1` of a matrix `w` whose rows are `nb` super-blocks, the sums of
+`type.bytes.34` for every token of a block `xt` from `acts.block_i8(256 * nb)`, as `type.bytes.30` does: with `per` 16 for Q6_K
+and Q3_K and 2 for Q5_K and Q2_K, `out[(((row - r0) * nb + block) * per + h) * tw + token]` is number `h` of the block for that
+token, a lane past the last token 0, and each sum equals the one `sums_*` gives for that row and token alone. The conditions and
+the trap are those of `type.bytes.31`. *(ADR 1350)*
+
+```ail rules=type.bytes.34,type.bytes.35
+fn main()
+    w := bytes.from_list([(if k < 128 then 0x11 else 0).to_u8() for k in 0..210])
+    x := bytes.from_list([(2).to_u8() for _k in 0..256])
+    mut out := List[int]()
+    out.sums_q6_k(w, x)
+    print(out[0])                        # 16 weights of (1 - 32) * 2 = -992
+    print(out.len())                     # 16 groups
+    out.block_q6_k(w, x.block_i8(256), 1, 0, 1)
+    print(out[0])                        # one token, one lane: -992
 ```
 
 ## Characters
