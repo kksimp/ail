@@ -1663,7 +1663,8 @@ and returns `struct Response { status int, headers Map[str, str], body str }`:
 the status code, the headers with names in lowercase in the order they
 arrived (a repeated header's values joined with `, `), and the body as
 text, with bytes that aren't UTF-8 as U+FFFD. A response with any status is
-a success; only a request that gets no response fails. Redirects (`301`,
+a success; only a request that gets no response fails. A host name is
+found without regard to the case of its letters. Redirects (`301`,
 `302`, `303`, `307`, `308` with a `Location`) are followed, at most five.
 Connecting, and each read and write, time out after 30 seconds.
 *(ADR 0283)*
@@ -1812,8 +1813,10 @@ handle are used from one task at a time (`Server.accept` excepted). After
 and runs the TLS 1.3 handshake of `std.net.5` for `host`, with the same
 certificate rules, and returns a `Conn` that reads and writes the
 decrypted stream. Failures are kind `tls`, or the transport's kind during
-the handshake. The server side is `serve_tls` and `listen_tls`
-(`std.net.46`). *(ADR 0421, ADR 0360, ADR 1237)*
+the handshake. Closing a TLS connection, on either side, first sends the
+`close_notify` alert (RFC 8446, 6.1), so the peer can tell the end of the
+stream from a cut connection. The server side is `serve_tls` and `listen_tls`
+(`std.net.46`). *(ADR 0421, ADR 0360, ADR 1237, ADR 1367)*
 
 **std.net.14** — Serving needs a capability of its own. `serve` and
 `listen` have the effects `net`, `net.serve` and `io`; every other `std.net`
