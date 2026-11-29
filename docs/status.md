@@ -1,6 +1,6 @@
 # Project status
 
-_Last updated: 2026-11-20_
+_Last updated: 2026-11-29_
 
 **Current stage:** 2 — native self-hosting. The Rust bootstrap and interpreter are
 deleted ([ADR 0904](decisions/0904-rust-bootstrap-deleted.md)); the compiler, checker
@@ -12,7 +12,7 @@ suite list, `tools/gate/suites.txt`) must pass on Windows before every release (
 v0.1.0 was published on 2026-11-15 (the first public tag; seed trust is set in [ADR 0976](decisions/0976-public-release-and-seed-trust.md) and the freeze in [ADR 1035](decisions/1035-v0-1-0-freeze-and-release-candidate.md)), with [SECURITY.md](../SECURITY.md) and [CONTRIBUTING.md](../CONTRIBUTING.md) at the root; versions and the changelog follow [ADR 1043](decisions/1043-versions-tags-changelog.md). 0.2.0 was released on 2026-11-21 (see "0.2.0" below). Landed 2026-11-08 and 2026-11-09: FLAC decoding and Opus CELT (`std.audio`), the VP9 decoder (`std.video.vp9`), gamepad input, `try_recv`/`recv_for`, coverage-guided `ail test --fuzz`, `ail test --mutate`, `ail context` and `ail infer --contracts` (all gated in the `agent_tools` suite). See
 [language-card.md](language-card.md) for the supported subset, and [roadmap.md](roadmap.md) for what comes next.
 
-For 0.3 (2026-11-27): the 57 standard import paths first released after 0.2.0 are experimental ([ADR 1305](decisions/1305-experimental-std-modules.md), listed in [17-std.md](spec/17-std.md)); the full card names them on one index line and is back within its 16,000-token budget ([ADR 1306](decisions/1306-card-std-index-line.md)); the `.enumerate()` loop fix is no longer certain ([ADR 1304](decisions/1304-enumerate-loop-fix-not-certain.md)).
+For 0.3 (2026-11-29): the changelog's "Unreleased (0.3)" entry is the user-facing list of what has landed since 0.2.0, and `examples/` has a program for byte lanes, the quantized dot products, `read_into`, a parallel comprehension and the HTTP/2 server. The 59 standard import paths first released after 0.2.0 are experimental ([ADR 1305](decisions/1305-experimental-std-modules.md), listed in [17-std.md](spec/17-std.md)); the full card names them on one index line and is back within its 16,000-token budget ([ADR 1306](decisions/1306-card-std-index-line.md)); the `.enumerate()` loop fix is no longer certain ([ADR 1304](decisions/1304-enumerate-loop-fix-not-certain.md)).
 
 ## 0.2.0 (released 2026-11-21)
 
@@ -221,6 +221,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - `acts.block_i8(k)` and `out.block_u4i8(w, xt, rb, g, r0, r1)` (experimental): packed 4-bit weights against a block of up to 16 tokens, the tokens in the SIMD lanes, exact group sums into a reused `List[int]`; AVX2 and NEON kernels, 65 billion multiply-adds a second a core in cache on x86-64 at 16 tokens, 6.6 times a token of `dot_u4i8` (type.bytes.24, ADR 1333).
 - `fs.fold_planes(src, tw, k, planes)` on a `List[float]` (experimental): the digit planes of a `block_u4i8` result folded to one `float` a token in one pass, about 145 ns a row against 255 for the checked scalar read (type.bytes.29, ADR 1343).
 - `out.block_q4_0(w, xt, nb, r0, r1)`, `block_q8_0` and `block_q4_k` on a `List[int]` (experimental): the exact block sums of `dot_q4_0`, `dot_q8_0` and `dot_q4_k` for rows `r0..r1` of a GGUF matrix against a block of up to 16 tokens from `acts.block_i8(k)`, one token to a lane, weights read in place (type.bytes.30-31, ADR 1344).
+- `ys.rows_u4i8(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` and `ys.rows_q4_0`, `rows_q8_0`, `rows_q4_k(w, xt, sx, cx, nb, r0, r1)` on a `List[float]` (experimental): the block kernels followed by the scale fold in group order, one finished `float` a row and token pushed, no sums returned to the caller (type.bytes.32-33, ADR 1346).
 - `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` on `bytes` (experimental): the exact integer sums of a row of GGUF blocks against `i8` activations as a `List[int]` (one per block, `[sumi, summs]` per super-block for Q4_K), scales left to the caller; `out.sums_q4_0(w, x)` (and `q8_0`, `q4_k`) store them into a reused `List[int]`; one call a row, AVX2 and NEON kernels (type.bytes.25, ADR 1336).
 - `out.sums_q6_k(w, x)`, `sums_q5_k`, `sums_q3_k`, `sums_q2_k` and `out.block_q6_k(w, xt, nb, r0, r1)` and its three siblings on a `List[int]` (experimental): the exact block sums of the remaining GGUF K formats read in place (Q6_K and Q3_K one sum a group of 16, Q5_K and Q2_K `sumi` and `summs`), so a Q4_K_M file needs no unpacked weights; written in AIL, bit-equal on every target (type.bytes.34, type.bytes.35, ADR 1350).
 - Float math methods `sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `ln`, `log10`, `pow`, `hypot`, `cbrt`: interpreter via the platform libm, native in AIL (fdlibm-derived, ADR 0592; type.num.16).
@@ -236,7 +237,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - `compress.zstd` and `compress.brotli` compress with LZ77, Huffman and FSE (zstd) or prefix codes (Brotli) at levels 1-9 (ADRs 1274, 1303); output read by the reference decoders.
 - `std.cloud.s3`: an S3-compatible object storage client with SigV4 (ADR 1275).
 - `fs.watch` (ADR 1252, `std.fs.39-41`): changes under a directory as a channel of events.
-- `std.lane` (ADR 1332, [std-lane](spec/std-lane.md), experimental): fixed-width byte-lane values for packed-weight kernels; scalar definitions in AIL, vector lowering in later changes.
+- `std.lane` (ADR 1332, [std-lane](spec/std-lane.md), experimental): fixed-width byte-lane values for packed-weight kernels; the AIL bodies are the definitions, and a lane value stays in a vector register on x86-64 and ARM64 where the optimiser can keep it there (`compiler/mir/lower_lane.ail`, `lanefuse.ail`; `ail explain --lanes FILE` lists the rest, std.lane.13). Example `examples/std_lane.ail`.
 - `std.bitset` and `std.bloom` (ADR 1246, [std-bitset](spec/std-bitset.md), [std-bloom](spec/std-bloom.md)): a dense bit set and a Bloom filter, written in AIL.
 - `std.time.date` patterns (ADR 1247): `format` and `parse` with patterns, RFC 3339 and RFC 2822 text.
 - `std.cbor` and `std.msgpack` (ADR 1248, [std-cbor](spec/std-cbor.md), [std-msgpack](spec/std-msgpack.md)): binary encodings to and from `Json`, written in AIL.
