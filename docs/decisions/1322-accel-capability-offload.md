@@ -56,3 +56,14 @@ pass `MTLCompileOptions` with `mathMode` safe and `mathFloatingPointFunctions` p
 `setMathMode:` is missing), and every emitted source starts with `#pragma METAL fp contract(off)`. Not verified on a Mac
 yet. Parts 2 and 3 (an exact offload class, calls in kernels) wait for the designer (they change what `--deterministic`
 permits).
+
+## Amendment 2026-11-29 (kksimp/ail#1649 part 1)
+
+`gpu.vec([f(..) par for r in 0..n])` keeps an offloaded result on the device as a `gpu.Vec` and queues the dispatch in the
+thread's open command buffer (std.gpu.8); a later `to_list`, `get`, `gpu.flush()` or a plain offload commits and waits once.
+A kernel call names a vector `v.as_list()` and its buffer is bound with no copy. The write is a `gpu.vec` call, not a
+comprehension typed by its expected type, so no checker or syntax change is needed, and `v.get(i)` replaces `v[i]` because
+std types have no index operator. The std module reaches the runtime through `extern c "ail:rt" fn gpu_vec_*`, which the
+lowering turns into calls of the runtime's own functions. Rejected: hidden laziness behind a `List` (the type should say
+where the data is); a `Vec` finalizer (the collector has none, so `free()` is explicit and a forgotten vector keeps one
+pooled buffer until exit).

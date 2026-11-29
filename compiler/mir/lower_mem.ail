@@ -48,6 +48,16 @@ fn Lower.lower_extern(mut self, f ast.FnDecl, name str, params List[int])
         return
     if f.ext == none
         return
+    # `extern c "ail:rt" fn gpu_vec_NAME(..)` is a call of the runtime's own `gpu_vec_NAME` (std.gpu.8).
+    mut ext_lib := ""
+    if e := f.ext
+        if l := e.lib
+            ext_lib = l
+    if ext_lib == "ail:rt" and f.name.starts_with("gpu_vec_")
+        r := call("rt.{f.name}", params, ret)
+        finish(return_of(r))
+        end_fn(name, f.pos)
+        return
     if ffi_known(f)
         r := call("rt.ffi_{f.name}", params, ret)
         finish(return_of(if ret.is_unit() then -1 else r))

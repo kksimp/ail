@@ -1,0 +1,22 @@
+## std.gpu.8: a `gpu.Vec` from a parallel comprehension, read back through a kernel that takes it as `v.as_list()`.
+## The same program on every host: where the loop is not offloaded the vector holds the list. Exact products of
+## small integers, so the GPU and the CPU print the same.
+use std.gpu
+
+fn twice(x List[float], i int) float
+    x[i] * 2.0
+
+fn plus(a List[float], b List[float], i int) float
+    a[i] + b[i]
+
+fn main()
+    n := 8
+    base := [i.to_float() for i in 0..n]
+    a := gpu.vec([twice(base, i) par for i in 0..n])
+    b := gpu.vec([plus(a.as_list(), base, i) par for i in 0..n])
+    gpu.flush()
+    print(b.to_list())
+    print(b.len())
+    print(b.get(3))
+    a.free()
+    b.free()
