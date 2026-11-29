@@ -31,8 +31,8 @@ runs two kernel passes, because only Q4_0, Q8_0 and Q4_K have block-sum kernels.
 - Kernels: the AIL definitions run everywhere. `rt.vec_q6k` and `rt.vec_mq6k` (the 4, 8 and 16 token Q6_K block) have AVX2 kernels
   (`compiler/x64/kernels_q6k.ail`), and `rt.vec_q6k_dp` and `rt.vec_mq6k_dp` `sdot` kernels for ARM64 with the dot product
   instructions (`compiler/a64/kernels_q6k.ail`, chosen by `dotprod_ok` as ADR 1344 does), the AVX2 ones checked bit for bit against the definition here, the ARM64 ones on the Mac gate.
-  Q3_K has AVX2 row and block kernels (`compiler/x64/kernels_kq.ail`); Q5_K and Q2_K have AVX2 kernels for the group sums of the
-  weights and of the activations, and the scales and mins are folded in AIL (`bk_fold`). The same three have `sdot` kernels for ARM64
+  Q3_K has AVX2 row and block kernels (`compiler/x64/kernels_kq.ail`); Q5_K and Q2_K have AVX2 kernels that weight the group sums by the scales and mins and give `sumi` and `summs`
+  directly (an AIL fold was 5 to 8 GMAC/s; the kernels reach about 50 GMAC/s at 16 tokens). The same three have `sdot` kernels for ARM64
   (`compiler/a64/kernels_kq.ail`). ARM64 without `sdot` runs the AIL definitions (correct, slower); no speed target here.
 
 ## Rejected alternatives
