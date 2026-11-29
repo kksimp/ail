@@ -136,6 +136,26 @@ pub BYTE_LIST_METHODS := [
 BINARY_KINDS := ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "f32", "f64", "f16", "bf16"]
 
 ## The number kind a binary read `n` names: `u32` for `u32_le` and `u32_be`, `u8` for `u8`.
+## type.bytes.30: the block products of GGUF rows against a block of tokens, on a `List[int]`.
+fn is_block_q_name(n str) bool
+    n == "block_q4_0"
+        or n == "block_q8_0"
+        or n == "block_q4_k"
+        or n == "block_q6_k"
+        or n == "block_q5_k"
+        or n == "block_q3_k"
+        or n == "block_q2_k"
+
+## type.bytes.25: the block sums of a row of GGUF blocks, on a `List[int]`.
+fn is_sums_q_name(n str) bool
+    n == "sums_q4_0"
+        or n == "sums_q8_0"
+        or n == "sums_q4_k"
+        or n == "sums_q6_k"
+        or n == "sums_q5_k"
+        or n == "sums_q3_k"
+        or n == "sums_q2_k"
+
 fn binary_kind(n str) str?
     for k in BINARY_KINDS
         if k == "u8" or k == "i8"
@@ -656,7 +676,7 @@ fn read(params List[Ty], result Ty) Builtin?
             if e == Ty.Float and n == "fold_planes"
                 return make(true, [Ty.ListOf(Ty.Int), Ty.Int, Ty.Int, Ty.Int], Ty.Unit, Need.NoNeed)
             # type.bytes.30: the block sums of a row of GGUF blocks against a block of tokens, into the list.
-            if e == Ty.Int and (n == "block_q4_0" or n == "block_q8_0" or n == "block_q4_k")
+            if e == Ty.Int and is_block_q_name(n)
                 return make(
                     true,
                     [Ty.Bytes, Ty.Bytes, Ty.Int, Ty.Int, Ty.Int],
@@ -672,7 +692,7 @@ fn read(params List[Ty], result Ty) Builtin?
                     Need.NoNeed,
                 )
             # type.bytes.25: the sums of a row of GGUF blocks, into the list.
-            if e == Ty.Int and (n == "sums_q4_0" or n == "sums_q8_0" or n == "sums_q4_k")
+            if e == Ty.Int and is_sums_q_name(n)
                 return make(true, [Ty.Bytes, Ty.Bytes], Ty.Unit, Need.NoNeed)
             # type.bytes.17-18: binary pushes onto a `List[u8]`.
             if e == Ty.Num("u8")
