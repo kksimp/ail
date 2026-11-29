@@ -1,0 +1,30 @@
+## std.gpu.8: device vectors of 8192 and 8191 floats read back with `get` and `to_list`. Under `--accel` on Metal the
+## three kernels are queued and the read copies 32768 bytes out of the device buffer through `std.mem` blocks; the
+## runtime's own blocks used to stay live in the table of `std.mem` blocks after they were released, and the copy
+## trapped with unsafe.ptr.5. The same lines on every host (the values are exact in single precision).
+use std.gpu
+
+fn scale(x List[float], k float, i int) float
+    x[i] * k
+
+fn add(x List[float], y List[float], i int) float
+    x[i] + y[i]
+
+fn chain(n int)
+    base := [(i % 64).to_float() for i in 0..n]
+    doubled := gpu.vec([scale(base, 2.0, i) par for i in 0..n])
+    halved := gpu.vec([scale(base, 0.5, i) par for i in 0..n])
+    sum := gpu.vec([add(doubled.as_list(), halved.as_list(), i) par for i in 0..n])
+    print("len    {sum.len()}")
+    print("at 3   {sum.get(3)}")
+    out := sum.to_list()
+    print("first  {out[..5]}")
+    print("total  {out.sum()}")
+    doubled.free()
+    halved.free()
+    sum.free()
+
+fn main()
+    chain(8192)
+    chain(8191)
+    chain(8192)

@@ -11,7 +11,9 @@
 # Global slot 44 (integrator item 261).
 MEM_TAB := 44
 
-## Record a new block `[p, p + bytes)`; a freed entry it reuses is dropped.
+## Record a new block `[p, p + bytes)`. An entry its mapping overlaps is dropped, freed or not: the system gave these
+## addresses out again, so that block is gone, whether or not its owner marked it freed (a block the runtime released
+## with `mem_free` alone used to stay live here, and a later check or `free` at the same address met it first).
 fn memtab_add(p int, bytes int)
     mut t := load64(global(MEM_TAB))
     if t == 0
@@ -20,7 +22,7 @@ fn memtab_add(p int, bytes int)
     mut k := 0
     while k < n
         e := t + 16 + 24 * k
-        if load64(e + 16) == 0 and load64(e) < p + bytes and p < load64(e + 8)
+        if load64(e) - 16 < p + bytes and p - 16 < load64(e + 8)
             n -= 1
             last := t + 16 + 24 * n
             store64(e, load64(last))
@@ -56,15 +58,21 @@ fn memtab_check(a int, w int) int
         return 0
     n := load64(t)
     mut freed := false
+    mut edge := false
     for k in 0..n
         e := t + 16 + 24 * k
         lo := load64(e)
         hi := load64(e + 8)
         if load64(e + 16) != 0
-            if lo <= a and a <= hi
+            if lo <= a and a < hi
                 return if a + w <= hi then 0 else 1
+            # Exactly at a block's end: past it, unless another live block starts here.
+            if a == hi and lo <= a
+                edge = true
         elif lo <= a and a < hi
             freed = true
+    if edge
+        return 1
     if freed then 2 else 0
 
 ## Before `mem.free(p)`: 0 for a live block, which is now marked freed; 2 for
