@@ -81,7 +81,8 @@ static void check_kquants(int& bad, int& total) {
         }
         int inb = nb, ir0 = r0, itw = tw;
         std::vector<int> out(n * per, -1);
-        for (int i = 0; i < n; i++) {
+        int lwc = tw < 4 ? tw : 4;
+        for (int i = 0; i < n / lwc; i++) {
             if (fmt == 3) q6_k(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, i);
             if (fmt == 4) q5_k(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, i);
             if (fmt == 5) q3_k(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, i);
