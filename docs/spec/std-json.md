@@ -407,7 +407,8 @@ fn main()
 ## Availability
 
 **json.prelude.1** — The items above are read only when the program mentions
-`Json`, `JsonMember`, `JsonError`, `parse_json`, `ToJson` or `FromJson`. A
+`Json`, `JsonMember`, `JsonError`, `parse_json`, `ToJson` or `FromJson`, in code or
+inside a string's `{...}`. A
 program that declares one of those names itself gets its own and none of the
 module's. The other prelude modules work the same way, one at a time: a
 program with its own `struct Heap` gets no prelude `Heap` but still gets

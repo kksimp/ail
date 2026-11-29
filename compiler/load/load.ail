@@ -464,8 +464,30 @@ fn assemble(
                                 if ["fn", "struct", "enum", "trait"].contains(w)
                                     declared = true
                             _ => 0
+            Interp(ps) =>
+                if interp_names(ps, names)
+                    named = true
             _ => 0
     named and not declared
+
+## Whether an embedded expression of an interpolated string names one of `names`: `"{Json.Str(s).to_text()}"`
+## needs the json part of the prelude as much as the same call outside a string (json.prelude.1).
+@allow("expr.match.3") fn interp_names(parts List[syntax.Part], names List[str]) bool
+    for p in parts
+        toks := match p
+            Lit(_) => List[syntax.Token]()
+            Code(ts) => ts
+            Fmt(ts, _) => ts
+        for t in toks
+            match t.tok
+                Ident(n) =>
+                    if names.contains(n)
+                        return true
+                Interp(inner) =>
+                    if interp_names(inner, names)
+                        return true
+                _ => 0
+    false
 
 ## The always-read prelude, plus the optional modules the program names
 ## (json.prelude.1, ADR 0161): `json`, `jsonderive`, `default`, `argsderive`, `derive`,

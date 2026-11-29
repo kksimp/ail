@@ -4,7 +4,7 @@
 - **Date:** 2026-11-29
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 17 Standard library, 22 Tools
-- **Spec rules:** [std.use.2, std.log.6](../spec/17-std.md), [json.print.4](../spec/std-json.md), [fix.auto.1](../spec/22-tools.md)
+- **Spec rules:** [std.use.2, std.log.6](../spec/17-std.md), [json.print.4, json.prelude.1](../spec/std-json.md), [fix.auto.1](../spec/22-tools.md)
 
 ## Context
 
@@ -36,12 +36,20 @@ agent's first guess at a name fails with help that does not lead to the right on
 3. `Json.pretty(indent int) str` (`json.print.4`), a prelude method beside `to_text`: the text of Python's
    `json.dumps(v, indent=n, ensure_ascii=False)` and, for 2 and 4, of JavaScript's `JSON.stringify(v, null, n)`.
 4. `Logger.debug_kv` and `Logger.warn_kv`, so a `Logger` has the four `_kv` forms the module's functions have.
+5. The same table names `Json` methods by another library's word (`expr.name.1`): `j.as_list()` is `j.as_arr()`,
+   `j.as_dict()` is `j.as_obj()`, `j.dumps()` and `j.stringify()` are `j.to_text()` (renames); `j.keys()` and
+   `j.is_null()` get a hint. `j["key"]` (`type.coll.4`) gets help naming `j.get(key)` and `j.at(i)`.
+6. A prelude name written only inside a string's `{...}` counts as a mention (`json.prelude.1`):
+   `print("{Json.Str(s).to_text()}")` in a program that names `Json` nowhere else was an unknown name.
 
 ## Consequences
 
 - A first draft that uses a rename compiles: `ail check` writes the AIL name and says so (`fix.auto.2`).
 - The table is data: a new entry is one `match` arm. A rename must keep the arguments and the unit, or it is a hint.
 - No checker rule, lowering or runtime code changed, and no function was added to a built-in module.
+- A second survey (regex against Go's RE2 engine on 4,000 random patterns, digests, HMAC, DEFLATE, gzip and zlib
+  against Python on 8,336 cases, Unicode normalization and case mapping on 140,000 strings, `proc.run` and the HTTP
+  client against scripted edge cases) found no wrong result; the one difference in `fs.glob` is [ADR 1362](1362-glob-trailing-slash-and-links.md).
 
 ## Rejected alternatives
 

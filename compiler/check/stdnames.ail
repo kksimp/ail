@@ -291,6 +291,38 @@ pub fn std_guess_more(name str) StdGuess?
             "bytes.from_hex(text)",
             "`bytes.from_hex(text)` is `bytes?`: `none` unless the text is an even number of hexadecimal digits (type.bytes.13)",
         )
+        "regex.match" | "regex.matches" | "regex.fullmatch" | "regex.full_match" => hinted(
+            "regex.is_match(re, text)",
+            "`regex.is_match(re, text)` is whether the regex matches anywhere in the text, and `regex.find(re, text)` the leftmost match as `Match?`; anchor the pattern with `^` and `$` to match the whole text (std.regex.5)",
+        )
+        "net.fetch" | "net.http_get" | "net.get_url" | "net.download" => hinted(
+            "net.get(url)",
+            "`net.get(url)` gives `Response ! NetError` with `status`, `headers` and `body`; any status is a success (std.net.2)",
+        )
+        "path.resolve" | "path.absolute" => renamed(
+            "path.abs",
+            "`path.abs(p)` is `p` made absolute against the working directory and cleaned; links are not resolved (std.path.8)",
+        )
+        "path.realpath" | "path.canonicalize" => hinted(
+            "path.abs(p)",
+            "`path.abs(p)` is `p` made absolute and cleaned; links are not resolved, and `fs.read_link(p)` reads one link (std.path.8)",
+        )
+        "task.sleep" | "thread.sleep" | "os.sleep" | "io.sleep" => hinted(
+            "time.sleep_ms(ms)",
+            "`time.sleep_ms(ms)` takes milliseconds, so one second is `time.sleep_ms(1000)` (std.time.2)",
+        )
+        "compress.gzip_compress" | "compress.gzip_encode" => renamed(
+            "compress.gzip",
+            "`compress.gzip(data)` takes `bytes` or `str` and gives the gzip stream as `bytes` (std.compress.1)",
+        )
+        "compress.gzip_decompress" | "compress.gzip_decode" | "compress.ungzip" => renamed(
+            "compress.gunzip",
+            "`compress.gunzip(data)` gives `bytes ! CompressError`; `.to_str()` makes text of it (std.compress.2)",
+        )
+        "compress.compress" | "compress.decompress" | "zlib.compress" | "zlib.decompress" | "gzip.compress" | "gzip.decompress" => hinted(
+            "compress.gzip(data)",
+            "each format has its pair: `compress.gzip` and `gunzip`, `compress.zlib` and `unzlib`, `compress.deflate` and `inflate`, `compress.zstd` and `unzstd`, `compress.brotli` and `unbrotli` (std.compress.1, std.compress.7)",
+        )
         "glob.glob" | "glob.iglob" => renamed(
             "fs.glob",
             "`fs.glob(pattern)` gives the existing paths that match, sorted (std.fs.9)",
@@ -615,3 +647,48 @@ pub fn std_item_guess(module str, item str) StdGuess?
             "a cache is built by its type: `mut c := lru.Cache[str, int].new(100)`, then `c.put(k, v)` and `c.get(k)` (`V?`) (std.lru.1)",
         )
         _ => none
+
+## `j.name(...)` on a `Json` where `name` is another library's word for one of its methods
+## (expr.name.1): `new` is the method when `fixable`, the whole expression otherwise.
+pub fn json_method_guess(name str) StdGuess?
+    match name
+        "as_list" | "as_array" | "as_vec" | "to_list" | "as_items" => renamed(
+            "as_arr",
+            "`j.as_arr()` is `List[Json]?`, `none` when `j` is not an array (json.query.1)",
+        )
+        "as_dict" | "as_map" | "as_object" | "to_dict" | "to_map" => renamed(
+            "as_obj",
+            "`j.as_obj()` is `List[JsonMember]?`, the members in order, each with `key` and `value`; `j.get(key)` reads one (json.query.1)",
+        )
+        "as_string" | "as_text" => renamed(
+            "as_str",
+            "`j.as_str()` is `str?`, `none` when `j` is not a string (json.query.1)",
+        )
+        "as_float" | "as_number" | "as_f64" | "as_double" => renamed(
+            "as_num",
+            "`j.as_num()` is `float?` and `j.as_int()` is `int?` (json.query.1, json.query.4)",
+        )
+        "as_boolean" => renamed("as_bool", "`j.as_bool()` is `bool?` (json.query.1)")
+        "dumps" | "dump" | "stringify" | "to_json" | "serialize" | "encode" | "to_json_string" => renamed(
+            "to_text",
+            "`j.to_text()` is the compact JSON text and `j.pretty(2)` the indented one (json.print.1, json.print.4)",
+        )
+        "keys" => hinted(
+            "[m.key for m in (j.as_obj() else [])]",
+            "`j.as_obj()` is the members of an object in order, each with `key` and `value` (json.query.1)",
+        )
+        "is_null" | "is_none" => hinted(
+            "j == Json.Null",
+            "`Json` values compare with `==` (json.type.1)",
+        )
+        "has" | "contains" | "has_key" | "contains_key" => hinted(
+            "j.get(key) != none",
+            "`j.get(key)` is the member as `Json?`, `none` when it is missing or `j` is not an object (json.query.1)",
+        )
+        _ => none
+
+## `json_method_guess` when `rt` is `Json` and the program has no method `n` of its own on it.
+fn Checker.json_guess(self, rt Ty, n str) StdGuess?
+    if show(rt) != "`Json`"
+        return none
+    json_method_guess(n)

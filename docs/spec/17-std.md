@@ -226,10 +226,13 @@ starts with a separator is everywhere. In a component, `*` matches any run of
 characters and `?` exactly one, and neither matches a leading `.` unless
 the component starts with `.`; any other character matches itself. A whole
 component `**` matches zero or more directories (not starting with `.`),
-and a trailing `**` matches everything below. A pattern starting with `/`
+and a trailing `**` matches everything below. A component with `*` or `?`
+goes through a link to a directory, as a literal one does; `**` does not. A
+pattern that ends in `/` matches directories only (links to one included),
+returned without the `/`. A pattern starting with `/`
 is absolute; otherwise paths are relative to the working directory and are
 returned without a leading `./`. Directories that can't be read are
-skipped, so `glob` never fails. *(ADR 0281)*
+skipped, so `glob` never fails. *(ADR 0281, ADR 1362)*
 
 **std.fs.10** — `metadata(path str) Metadata ! IoError` returns
 `struct Metadata { size int, modified_ms int, is_dir bool }`: the size in
