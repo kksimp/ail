@@ -968,10 +968,12 @@ type of `e` (`type.opt.5`). A comparison `x == none` or `x != none` before
 then does not count as a use: the local stays untyped and the comparison is a
 `bool`. As one operand of another binary operator (not `and` / `or`) whose
 other operand has a type `T` and does not read the local, it takes the type
-`T?` there, as an assignment of that operand would give. Any other use before
-then, or none at all, is a compile-time error whose help asks for an
-assignment. The local is not a `none`-typed value in between.
-*(ADR 0468, ADR 1198)*
+`T?` there, as an assignment of that operand would give. Read as `x else d`
+with a fallback `d` that is a literal (with an optional `-`) or another local
+of a known type `T`, it takes the type `T?` there too. Any other use before
+then, or none at all, is a compile-time error whose help names these forms.
+The local is not a `none`-typed value in between.
+*(ADR 0468, ADR 1198, ADR 1355)*
 
 ```ail fragment
 fn first_word(s str) str?
