@@ -35,12 +35,21 @@ pub fn gc_polls(mut m Module)
         if not m.funcs[k].name.starts_with("rt.")
             gc_poll_loops(mut m.funcs[k])
 
+## A counted loop that runs at most this many times per entry gets no stop
+## point: its turns are bounded, and the loop around it, if any, has one.
+SHORT_LOOP := 4096
+
 ## Put a stop point at the end of each block that jumps back to a loop's
 ## header, before its jump, so the header stays the compare and branch the
 ## code generators rotate.
 fn gc_poll_loops(mut f Func)
+    defs := defs_of(f)
     mut done := Set[int]()
     for lp in find_loops(f)
+        if c := counted_multi(f, defs, lp)
+            if n := const_of(f, defs, c.bound)
+                if n <= SHORT_LOOP
+                    continue
         for b in lp.latches
             if not done.contains(b)
                 done.add(b)
