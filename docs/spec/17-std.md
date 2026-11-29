@@ -245,7 +245,8 @@ For `rename` and `copy`, a failure's
 
 **std.fs.13** — `read_bytes(path str) bytes ! IoError` reads the whole file
 as `bytes`, whatever it holds. It fails as `read_text` does, and never because
-of the contents. *(ADR 0415)*
+of the contents. A regular file of any size is read into one allocation of its
+size. *(ADR 0415)*
 
 **std.fs.14** — `write_bytes(path str, data bytes) ! IoError` writes `data`
 to the file, creating it or replacing its contents; `append_bytes(path str,
@@ -2835,7 +2836,9 @@ too. No file is held open, so the file may be renamed or removed meanwhile.
 
 **std.file.2** — `r.read(n int) bytes ! fs.IoError` returns up to `n` bytes
 from the position and moves it past them. It returns fewer than `n` only when
-the file ends, and empty bytes at the end. A negative `n` traps. *(ADR 1071)*
+the file ends, and empty bytes at the end. A negative `n` traps. A read of
+262144 bytes or more is one read of the file, with no copy after it.
+*(ADR 1071)*
 
 **std.file.3** — `r.read_exact(n int) bytes? ! fs.IoError` returns exactly `n`
 bytes, or `none` when fewer remain; then the position is unchanged, so a
@@ -2880,8 +2883,9 @@ can patch it. They fail as `fs.write_bytes` does. *(ADR 1071)*
 **std.file.7** — `w.write(text str)`, `w.write_line(text str)` (adds `\n`) and
 `w.write_bytes(data bytes)`, each `! fs.IoError`, add to a buffer. At 65536
 bytes held the buffer is written, and `w.flush() ! fs.IoError` writes it at
-once; after a failed flush the bytes stay buffered. A reader of the file sees
-only what has been flushed. *(ADR 1071)*
+once; after a failed flush the bytes stay buffered. A `write_bytes` of 65536
+bytes or more writes what is held, then its own bytes, with no copy. A reader
+of the file sees only what has been flushed. *(ADR 1071)*
 
 **std.file.8** — `w.tell() int` is the offset the next byte will have,
 counting what is buffered; `w.seek(pos int) ! fs.IoError` flushes and moves the

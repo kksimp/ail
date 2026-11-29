@@ -4,6 +4,55 @@
 ## as a slice's are (type.bytes.4), and no `bytes` is made.
 use ast
 
+## The methods of `bytes` this file lowers: the dots (type.bytes.19, .23) and the block sums of a row (type.bytes.25).
+fn is_bdot_name(name str) bool
+    name == "dot_i8"
+        or name == "dot_u8i8"
+        or name == "dot_u4i8"
+        or name == "dot_q4_0"
+        or name == "dot_q8_0"
+        or name == "dot_q4_k"
+
+## The methods of a `List[int]` that store the block sums of a row into it (type.bytes.25).
+fn is_qsums_name(name str) bool
+    name == "sums_q4_0" or name == "sums_q8_0" or name == "sums_q4_k"
+
+## `out.sums_q4_0(w, x)`, `sums_q8_0` or `sums_q4_k`: `bytes_qdot`'s sums stored into `out`. The row `w` and the
+## activations `x` are read in place when they are slices of variables or fields; none for a receiver or arguments
+## this does not take.
+fn Lower.qsums_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    out := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if out.ty != Ty.List(Ty.Int)
+        return none
+    w := self.bdot_operand(args[0].value)?
+    x := self.bdot_operand(args[1].value)?
+    mut kind := 2
+    if name == "sums_q4_0"
+        kind = 0
+    elif name == "sums_q8_0"
+        kind = 1
+    textsq := trap_texts("type.bytes.25", npos)
+    call(
+        "rt.bytes_qdot_into",
+        [
+            konst(kind, Ty.Int),
+            out.id,
+            w.list,
+            w.from,
+            op("sub", [w.to, w.from], Ty.Int),
+            x.list,
+            x.from,
+            op("sub", [x.to, x.from], Ty.Int),
+            textsq[0],
+            textsq[1],
+        ],
+        Ty.Unit,
+    )
+    Val(id: -1, ty: Ty.Unit)
+
 ## `recv.dot_i8(arg)` or `recv.dot_u8i8(arg)` when `recv` is `bytes` that `dot_place` or `dot_slice_base` takes;
 ## none for any other receiver, which `bytes_method` lowers with its operands whole.
 fn Lower.bdot_call(mut self, recv ast.Expr, name str, arg ast.Arg, npos ast.Pos) Val?
@@ -101,6 +150,21 @@ fn Lower.bdot_sum(mut self, a DotSide, b DotSide, name str, npos ast.Pos) Val?
         cur = good
         s4 := call("rt.bytes_dot4", [a.list, a.from, b.list, b.from, na], Ty.Int)
         return Val(id: s4, ty: Ty.Int)
+    if name == "dot_q4_0" or name == "dot_q8_0" or name == "dot_q4_k"
+        # One call for the row: the runtime checks that both counts are whole matching blocks.
+        mut kind := 2
+        if name == "dot_q4_0"
+            kind = 0
+        elif name == "dot_q8_0"
+            kind = 1
+        textsq := trap_texts("type.bytes.25", npos)
+        t := Ty.List(Ty.Int)
+        sq := call(
+            "rt.bytes_qdot",
+            [konst(kind, Ty.Int), a.list, a.from, na, b.list, b.from, nb, textsq[0], textsq[1]],
+            t,
+        )
+        return Val(id: sq, ty: t)
     unsigned := name == "dot_u8i8"
     texts := trap_texts("type.bytes.19", npos)
     n := call("rt.bytes_dot_len", [na, nb, texts[0], texts[1]], Ty.Int)
