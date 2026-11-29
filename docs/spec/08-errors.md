@@ -887,13 +887,16 @@ fn smallest(nums List[int]) int
 count := (m.get(k) else 0) + 1
 ```
 
-**err.else.7** — When `e else return ...`, `e else break` or `e else
-continue` is the last statement of a block whose value is used (a function
+**err.else.7** — When `e else return ...`, `e else break`, `e else
+continue`, or `e else` or `e else name` followed by an indented block is the
+last statement of a block whose value is used (a function
 body, an `if` branch or a `match` arm that gives a value), it is the
 expression of `err.else.6`: its value is `e`'s success value. So a
-function may end with `m.get(key) else return Missing(key: key)`. Anywhere
+function may end with `m.get(key) else return Missing(key: key)`. The
+indented block is `err.else.2`'s: it MUST leave or end in a value of `e`'s
+success type. Anywhere
 else the statement form stays, and a value it would give must be bound
-(`err.else.4`). *(ADR 1095)*
+(`err.else.4`). *(ADR 1095, ADR NNNN)*
 
 ```ail rules=err.else.7
 error enum CfgError
@@ -904,6 +907,24 @@ fn need(m Map[str, str], key str) str ! CfgError
 
 fn main()
     print(need({"port": "80"}, "port") else "none")    # 80
+```
+
+```ail rules=err.else.7
+fn parse(s str) int ! str
+    n := s.to_int() else return "bad number"
+    n
+
+fn size(kind str, s str) int
+    match kind
+        "exact" =>
+            parse(s) else e
+                print("size: {e}")
+                return -1
+        _ => 0
+
+fn main()
+    print(size("exact", "40"))    # 40
+    print(size("exact", "x"))     # size: bad number, then -1
 ```
 **err.else.8** — `target = e else` followed by an indented block (and `target op= e else` with a block) is `err.else.1-3` for a value that is then assigned: the block runs only when `e` is absent or failed, it MUST leave the enclosing block or end in a value of `e`'s success type (`err.else.2`), and `else name` binds the error (`err.else.3`). The target may be a name, a field or an index. `e` is evaluated before the target's own parts. *(ADR 1128)*
 
