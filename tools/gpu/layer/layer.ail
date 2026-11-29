@@ -663,15 +663,30 @@ fn load(dev gpu.Device, ops decode.Ops, lk layer.Kernels, p Plan) Loaded ! gpu.G
     mut pipes := Map[str, gpu.Pipeline]()
     mut jobs := List[gpu.Job]()
     for s in p.steps
+        sb := [bufs[i] for i in s.bufs]
+        # The product takes the fastest measured kernel (std.gpu.9) where its groups allow (`g` a multiple of 16).
+        if s.kernel == "u4i8" and s.consts[1] % 16 == 0
+            tw := s.consts[4]
+            rows := s.n / (s.consts[3] * tw)
+            key := "u4i8 fast {tw} {rows}"
+            if not pipes.contains(key)
+                pipes[key] = dev.u4i8_pipeline_fast(tw, rows)?
+            r0 := s.consts[2]
+            jobs.push(gpu.u4i8_fast_job(
+                pipes[key],
+                sb[0],
+                sb[1],
+                sb[2],
+                s.consts[0],
+                s.consts[1],
+                r0,
+                r0 + rows,
+                tw,
+            ))
+            continue
         if not pipes.contains(s.kernel)
             pipes[s.kernel] = pipeline(dev, ops, lk, s.kernel)?
-        jobs.push(gpu.Job(
-            p: pipes[s.kernel],
-            bufs: [bufs[i] for i in s.bufs],
-            consts: s.consts,
-            n: s.n,
-            tg: s.tg,
-        ))
+        jobs.push(gpu.Job(p: pipes[s.kernel], bufs: sb, consts: s.consts, n: s.n, tg: s.tg))
     Loaded(bufs: bufs, jobs: jobs)
 
 ## The first `n` bytes of a device buffer.
