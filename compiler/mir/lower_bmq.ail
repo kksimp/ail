@@ -1,4 +1,4 @@
-## `out.block_q4_0(w, xt, nb, r0, r1)`, `block_q8_0` and `block_q4_k` on a `List[int]` (type.bytes.30, ADR 1344): the
+## `out.block_q4_0(w, xt, nb, r0, r1)`, `block_q8_0`, `block_q4_k`, `block_q6_k`, `block_q5_k`, `block_q3_k` and `block_q2_k` on a `List[int]` (type.bytes.30, ADR 1344): the
 ## block sums of ADR 1336 for rows `r0..r1` against a block of tokens, by `rt.bmq_run` (rt/native/bmq.ail). `w` written
 ## as a slice of a variable or of a field is read in place, as for `dot_i8`. The conditions are checked first by
 ## `rt.bmq_check`, and a failure is a call of `rt.bmq_trap` in a cold block (type.bytes.31).
@@ -6,7 +6,13 @@ use ast
 
 ## The methods of a `List[int]` this file lowers.
 fn is_bmq_name(name str) bool
-    name == "block_q4_0" or name == "block_q8_0" or name == "block_q4_k"
+    name == "block_q4_0"
+        or name == "block_q8_0"
+        or name == "block_q4_k"
+        or name == "block_q6_k"
+        or name == "block_q5_k"
+        or name == "block_q3_k"
+        or name == "block_q2_k"
 
 ## `recv` must be a `List[int]`; none (not this call) otherwise.
 fn Lower.bmq_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
@@ -31,6 +37,14 @@ fn Lower.bmq_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos as
         kind = 0
     elif name == "block_q8_0"
         kind = 1
+    elif name == "block_q6_k"
+        kind = 3
+    elif name == "block_q5_k"
+        kind = 4
+    elif name == "block_q3_k"
+        kind = 5
+    elif name == "block_q2_k"
+        kind = 6
     k := konst(kind, Ty.Int)
     wn := op("sub", [w.to, w.from], Ty.Int)
     code := call("rt.bmq_check", [k, wn, xt.id, n[0].id, n[1].id, n[2].id], Ty.Int)
@@ -39,7 +53,7 @@ fn Lower.bmq_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos as
     good := cur
     seal(fail)
     cur = fail
-    texts := trap_texts("type.bytes.31", npos)
+    texts := trap_texts(if kind >= 3 then "type.bytes.35" else "type.bytes.31", npos)
     call("rt.bmq_trap", [code, k, texts[0], texts[1]], Ty.Unit)
     finish(unreachable_term())
     cur = good

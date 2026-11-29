@@ -47,6 +47,14 @@ fn bq_tag(kind int) str
         return "q4_0"
     if kind == 1
         return "q8_0"
+    if kind == 3
+        return "q6_k"
+    if kind == 4
+        return "q5_k"
+    if kind == 5
+        return "q3_k"
+    if kind == 6
+        return "q2_k"
     "q4_k"
 
 ## `out.block_q4_0(w, xt, nb, r0, r1)` and its siblings (`span` is `r0 * 2^32 + r1`, checked): the sums of rows `r0..r1`
@@ -85,10 +93,86 @@ fn bmq_run(kind int, out List[int], w str, wo int, xt str, nb int, span int)
             vec_mq80_dp(p, x, d, nb, rows, tw)
         else
             vec_mq80(p, x, d, nb, rows, tw)
-    elif dotprod_ok() == 1
-        vec_mq4k_dp(p, x, d, nb, rows, tw)
+    elif kind == 2
+        if dotprod_ok() == 1
+            vec_mq4k_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq4k(p, x, d, nb, rows, tw)
+    elif kind == 3
+        if dotprod_ok() == 1
+            vec_mq6k_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq6k(p, x, d, nb, rows, tw)
+    elif kq_fast() == 1
+        kq_block(kind, p, x, d, nb, rows, tw)
     else
-        vec_mq4k(p, x, d, nb, rows, tw)
+        bmq_ref_k(kind, p, x, d, nb, rows, tw)
+
+## `block_q6_k` for 4, 8 or 16 tokens: the 16 group sums of `bk_block` for every row, block and token, `out[((r * nb + b) * 16 + g)
+## * tw + l]`. An AVX2 kernel on x86-64.
+fn vec_mq6k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(3, p, x, d, nb, rows, tw)
+
+## `vec_mq6k` with the dot product instructions (assembled on ARM64 only, and only called when `dotprod_ok` is 1).
+fn vec_mq6k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(3, p, x, d, nb, rows, tw)
+
+## The block kernel of `kind` 4 (Q5_K), 5 (Q3_K) or 6 (Q2_K), by the kernel of the CPU (`kq_fast` is 1).
+fn kq_block(kind int, p int, x int, d int, nb int, rows int, tw int)
+    dp := dotprod_ok() == 1
+    if kind == 5
+        if dp
+            vec_mq3k_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq3k(p, x, d, nb, rows, tw)
+    elif kind == 4
+        if dp
+            vec_mq5k_dp(p, x, d, nb, rows, tw)
+        else
+            vec_mq5k(p, x, d, nb, rows, tw)
+    elif dp
+        vec_mq2k_dp(p, x, d, nb, rows, tw)
+    else
+        vec_mq2k(p, x, d, nb, rows, tw)
+
+## `vec_mq3k(p, x, d, nb, rows, tw)`: the 16 sums of `bk_block` (kind 5) of every row, block and token, `d[((r * nb + b) * 16 + g) * tw
+## + l]`; `vec_mq5k` and `vec_mq2k` the two sums a block as Q4_K, `d[((r * nb + b) * 2 + h) * tw + l]`. AVX2 kernels on x86-64, the
+## `_dp` forms `sdot` kernels on ARM64.
+fn vec_mq3k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(5, p, x, d, nb, rows, tw)
+
+fn vec_mq5k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(4, p, x, d, nb, rows, tw)
+
+fn vec_mq2k(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(6, p, x, d, nb, rows, tw)
+
+fn vec_mq3k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(5, p, x, d, nb, rows, tw)
+
+fn vec_mq5k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(4, p, x, d, nb, rows, tw)
+
+fn vec_mq2k_dp(p int, x int, d int, nb int, rows int, tw int)
+    bmq_ref_k(6, p, x, d, nb, rows, tw)
+
+## `block_q6_k`, `block_q5_k`, `block_q3_k` and `block_q2_k` (`kind` 3 to 6): the sums of `bk_block` (bdot_q.ail) for every
+## row, block and token, `out[((r * nb + b) * per + h) * tw + l]` as for Q4_K.
+fn bmq_ref_k(kind int, p int, x int, d int, nb int, rows int, tw int)
+    per := bq_per(kind)
+    for r in 0..rows
+        for b in 0..nb
+            for l in 0..tw
+                bk_block(
+                    kind,
+                    p + (r * nb + b) * bq_stride(kind),
+                    x,
+                    tw,
+                    l,
+                    256 * b,
+                    d + 8 * ((r * nb + b) * per * tw + l),
+                    tw,
+                )
 
 ## 1 when the CPU has the dot product instructions (`sdot`) the kernel `vec_mq4k_dp` uses: ARM64 on macOS (every core
 ## there has them) and on Linux when the kernel's AT_HWCAP has ASIMDDP (bit 20), as `sha_hw_ok` reads it. 0 elsewhere.
@@ -125,8 +209,17 @@ fn bq_run_at(kind int, p int, q int, nb int, d int)
         vec_q40(p, q, nb, d)
     elif kind == 1
         vec_q80(p, q, nb, d)
-    else
+    elif kind == 2
         vec_q4k(p, q, nb, d)
+    elif kind == 3
+        if dotprod_ok() == 1
+            vec_q6k_dp(p, q, nb, d)
+        else
+            vec_q6k(p, q, nb, d)
+    elif kq_fast() == 1
+        kq_row(kind, p, q, nb, d)
+    else
+        bk_row(kind, p, q, nb, d)
 
 ## Column `c` of token `l` in the `tw`-lane layout of `block_i8` at `x`, as a signed number.
 fn bmq_x(x int, tw int, l int, c int) int
