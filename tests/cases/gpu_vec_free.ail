@@ -1,0 +1,22 @@
+## std.gpu.8: a device vector freed while the dispatch that wrote it is still queued. Its buffer must not go to the
+## next call's list before the queue has run, or that call reads what the queued kernel wrote. The same output on
+## every host; under `--accel` with `AIL_GPU_MIN=1` on Metal the three loops are queued or offloaded.
+use std.gpu
+
+fn twice(x List[float], i int) float
+    x[i] * 2.0
+
+fn plus(a List[float], b List[float], i int) float
+    a[i] + b[i]
+
+fn main()
+    n := 8
+    base := [i.to_float() for i in 0..n]
+    other := [100.0 + i.to_float() for i in 0..n]
+    a := gpu.vec([twice(base, i) par for i in 0..n])
+    b := gpu.vec([plus(a.as_list(), base, i) par for i in 0..n])
+    a.free()
+    c := [plus(other, base, i) par for i in 0..n]
+    print(c)
+    print(b.to_list())
+    b.free()
