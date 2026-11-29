@@ -103,14 +103,21 @@ static void test_kv(int w, int pos) {
     dispatch(w, 1, [&](uint i, uint l, uint g) { kv_append_f16(k.data(), v.data(), kc.data(), vc.data(), pos, w, i, l, g); });
     for (int j = 0; j < w; j++) { same("kc", j, kc[pos * w + j], f16bits(dbl(k[j]))); same("vc", j, vc[pos * w + j], f16bits(dbl(v[j]))); }
 }
-static void test_attn(int heads, int nkv, int hd, int n) {
+static void test_attn(int heads, int nkv, int hd, int n, bool fast = false) {
     int rep = heads / nkv, maxn = n + 5;
-    auto q = vec(heads * hd, 1.5); std::vector<sf_u64> sc(heads * maxn), out(heads * hd);
+    auto q = vec(heads * hd, 1.5); std::vector<sf_u64> sc(heads * (maxn + hd * ((maxn + 15) / 16))), out(heads * hd);
     std::vector<ushort> kc(n * nkv * hd), vc(n * nkv * hd);
     for (auto &x : kc) x = f16bits(rnd(2.0));
     for (auto &x : vc) x = f16bits(rnd(1.0));
     double scale = 1.0 / std::sqrt((double)hd);
     int lo = (int)(uint)(bits(scale) & 0xFFFFFFFF), hi = (int)(uint)(bits(scale) >> 32);
+    if (fast) {
+        int blocks = (n + 3) / 4, nb = (n + 15) / 16;
+        dispatch(heads * blocks * 64, 64, [&](uint i, uint l, uint g) { attn_scores_f16(q.data(), kc.data(), sc.data(), n, nkv, rep, hd, maxn, lo, hi, i, l, g); });
+        dispatch(heads * 64, 64, [&](uint i, uint l, uint g) { attn_softmax_f16(sc.data(), n, hd, maxn, i, l, g); });
+        dispatch(heads * hd * nb, 1, [&](uint i, uint l, uint g) { attn_blocks_f16(vc.data(), sc.data(), n, nkv, rep, hd, maxn, i, l, g); });
+        dispatch(heads * hd, 1, [&](uint i, uint l, uint g) { attn_sum_f16(sc.data(), out.data(), n, hd, maxn, i, l, g); });
+    } else
     dispatch(heads * 64, 64, [&](uint i, uint l, uint g) { attn_f16(q.data(), kc.data(), vc.data(), sc.data(), out.data(), n, nkv, rep, hd, maxn, lo, hi, i, l, g); });
     for (int h = 0; h < heads; h++) {
         int kvh = h / rep;
@@ -154,7 +161,7 @@ static void test_fold(int mode, int rows, int groups, int tw) {
     std::vector<ushort> sc(rows * groups + 64), bi(rows * groups + 64);
     for (auto &x : sc) x = f16bits(rnd(0.1)); for (auto &x : bi) x = f16bits(rnd(0.5));
     auto sx = vec(tw * groups, 0.01), cx = vec(tw * groups, 3.0), xs = vec(tw * groups, 20.0); std::vector<sf_u64> out(rows * tw);
-    dispatch(rows * tw, 1, [&](uint i, uint l, uint g) { fold_f64(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, i, l, g); });
+    dispatch(rows * tw * 32, 32, [&](uint i, uint l, uint g) { fold_f64(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, i, l, g); });
     for (int r = 0; r < rows; r++) for (int lane = 0; lane < tw; lane++) {
         double acc = 0.0;
         for (int g = 0; g < groups; g++) {
@@ -176,8 +183,8 @@ int main() {
     test_rope(3, 8); test_rope(4, 128);
     test_elem(2000);
     test_kv(40, 0); test_kv(40, 7);
-    for (int n : {1, 2, 15, 16, 17, 33, 70}) { test_attn(4, 2, 16, n); test_attn(2, 1, 40, n); test_attn(4, 2, 12, n); }
-    test_attn(6, 2, 128, 200);
+    for (int n : {1, 2, 15, 16, 17, 33, 70}) { for (bool f : {false, true}) { test_attn(4, 2, 16, n, f); test_attn(2, 1, 40, n, f); test_attn(4, 2, 12, n, f); } }
+    test_attn(6, 2, 128, 200); test_attn(6, 2, 128, 200, true);
     for (int n : {1, 5, 255, 256, 257, 1000, 30000}) { test_argmax(n, false); test_argmax(n, true); }
     for (int mode = 0; mode < 5; mode++) { test_fold(mode, 9, 12, 1); test_fold(mode, 5, 48, 4); test_fold(mode, 3, 7, 8); }
     printf("%ld checks, %ld failures\n", checks, fails);

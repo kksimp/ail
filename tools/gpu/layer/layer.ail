@@ -404,8 +404,8 @@ fn Plan.matvec(mut self, m DevMat, p DevPack, out int, group int)
         "fold_f64",
         [m.sums, m.sc, m.bi, p.sx, p.sx, p.xs, out],
         [groups, 4, 0, 1, 0, groups, 1, 0, groups, 1, 1, 0],
-        m.rows,
-        0,
+        m.rows * 32,
+        32,
     )
     if m.bias >= 0
         self.step("add", "add_f64", [out, m.bias, out], [], m.rows, 0)
@@ -466,12 +466,40 @@ fn layer_plan(l Layer, c Cfg, x List[float], kv Kv, cs List[float], sn List[floa
     p.step("rope", "rope_f64", [kb, csb, snb], [c.hd], c.nkv * c.hd / 2, 0)
     tail := if c.f16 then "f16" else "f64"
     p.step("kv_append", "kv_append_{tail}", [kb, vb, kc, vc], [c.pos, w], w, 0)
-    ac := [maxn, c.nkv, c.nh / c.nkv, c.hd, maxn, sc[0], sc[1], c.atg]
+    nb := (maxn + 15) / 16
+    rep := c.nh / c.nkv
+    # Scratch for the attention of std.gpu.19 (`attn16`), which the bench times beside the plan's.
+    blk := p.zero("blocks", c.nh * c.hd * nb * 8)
     if c.f16
-        blk := p.zero("blocks", c.nh * c.hd * ((maxn + 15) / 16) * 8)
-        p.step("attn", "attn_wide_f16", [qb, kc, vc, scr, blk, att], ac, c.nh * c.atg, c.atg)
+        # `Ops.attn_fast` (std.gpu.12): scores, softmax, block dots, block sums.
+        fast := p.zero("attn scratch", c.nh * (maxn + c.hd * nb) * 8)
+        p.step(
+            "attn",
+            "attn_scores_f16",
+            [qb, kc, fast],
+            [maxn, c.nkv, rep, c.hd, maxn, sc[0], sc[1]],
+            c.nh * ((maxn + 3) / 4) * 64,
+            64,
+        )
+        p.step("attn", "attn_softmax_f16", [fast], [maxn, c.hd, maxn], c.nh * 64, 64)
+        p.step(
+            "attn",
+            "attn_blocks_f16",
+            [vc, fast],
+            [maxn, c.nkv, rep, c.hd, maxn],
+            c.nh * c.hd * nb,
+            0,
+        )
+        p.step("attn", "attn_sum_f16", [fast, att], [maxn, c.hd, maxn], c.nh * c.hd, 0)
     else
-        p.step("attn", "attn_f64", [qb, kc, vc, scr, att], ac, c.nh * c.atg, c.atg)
+        p.step(
+            "attn",
+            "attn_f64",
+            [qb, kc, vc, scr, att],
+            [maxn, c.nkv, rep, c.hd, maxn, sc[0], sc[1], c.atg],
+            c.nh * c.atg,
+            c.atg,
+        )
     p2 := p.pack("p2", att, c.dim, c.group)
     p.matvec(mo, p2, ob, c.group)
     p.step("add", "add_f64", [xb, ob, x2], [], c.dim, 0)
@@ -652,6 +680,10 @@ fn pipeline(
         "kv_append_f64" => lk.kv64_p
         "attn_f64" => lk.attn64_p
         "attn_wide_f16" => lk.attn16_p
+        "attn_scores_f16" => ops.scores_p
+        "attn_softmax_f16" => ops.softmax_p
+        "attn_blocks_f16" => ops.blocks_p
+        "attn_sum_f16" => ops.asum_p
         _ => unreachable("no kernel named {kernel}")
 
 ## The plan's buffers and jobs on a device.
@@ -803,60 +835,60 @@ fn bench(pos int) !
         for label in labels
             print("  {label:<10} {count[label]:>2} dispatches {ms(cost[label]):>10} ms (each waited for alone)")
 
-        attn_widths(dev, ops, cs, ld)?
+        attn_widths(dev, ops, lk, cs, ld)?
 
-## Times the attention of a loaded case at several threadgroup sizes, each checked against the CPU's vectors, then the
-## whole layer at the fastest; for a half-precision cache also `Ops.attn` (std.gpu.12, 64 threads) for comparison.
-fn attn_widths(dev gpu.Device, ops decode.Ops, cs Case, ld Loaded) ! gpu.GpuError
+## Times the attention of a loaded case: the plan's own, `Ops.attn` (std.gpu.12, one kernel) for a half cache, and
+## `attn16` or `attn64` at several threadgroup sizes, each checked against the CPU's vectors; then the whole layer with
+## the fastest of those in the plan's place.
+fn attn_widths(dev gpu.Device, ops decode.Ops, lk layer.Kernels, cs Case, ld Loaded) ! gpu.GpuError
     c := cs.c
-    mut ai := 0
+    n := c.pos + 1
+    mut before := List[gpu.Job]()
+    mut mine := List[gpu.Job]()
+    mut after := List[gpu.Job]()
     for i in 0..cs.plan.steps.len()
         if cs.plan.steps[i].label == "attn"
-            ai = i
-    j := ld.jobs[ai]
+            mine.push(ld.jobs[i])
+        elif mine.is_empty()
+            before.push(ld.jobs[i])
+        else
+            after.push(ld.jobs[i])
+    q := ld.bufs[buf_named(cs.plan, "qv")]
+    kc := ld.bufs[buf_named(cs.plan, "kcache")]
+    vc := ld.bufs[buf_named(cs.plan, "vcache")]
+    scr := ld.bufs[buf_named(cs.plan, "scores")]
+    blk := ld.bufs[buf_named(cs.plan, "blocks")]
+    att := ld.bufs[buf_named(cs.plan, "att")]
+    plan_ns := best_of(dev, mine)?
+    print("  attn as in the plan ({mine.len()} dispatches, one wait): {ms(plan_ns)} ms")
     if c.f16
-        old := ops.attn(
-            j.bufs[0],
-            j.bufs[1],
-            j.bufs[2],
-            j.bufs[3],
-            j.bufs[5],
-            c.pos + 1,
-            c.nh,
-            c.nkv,
-            c.hd,
-            c.pos + 1,
-        )
-        print("  attn, std.gpu.12 kernel, 64 threads a head: {ms(best_of(dev, [old])?)} ms")
+        one := ops.attn(q, kc, vc, scr, att, n, c.nh, c.nkv, c.hd, n)
+        print("  attn, std.gpu.12 one kernel, 64 threads a head: {ms(best_of(dev, [one])?)} ms")
     mut best_tg := 0
     mut best_ns := 1000000000000
     for tg in [16, 32, 64, 128, 256, 512, 1024]
-        wide := gpu.Job(
-            p: j.p,
-            bufs: j.bufs,
-            consts: j.consts[..7].concat([tg]),
-            n: c.nh * tg,
-            tg: tg,
-        )
+        wide := if c.f16
+            lk.attn16(q, kc, vc, scr, blk, att, n, c.nh, c.nkv, c.hd, n, tg)
+        else
+            lk.attn64(q, kc, vc, scr, att, n, c.nh, c.nkv, c.hd, n, tg)
         ns := best_of(dev, [wide]) else err
-            print("  attn, {tg} threads a head: not run ({err})")
+            print("  attn, one kernel of std.gpu.19, {tg} threads a head: not run ({err})")
             continue
         same := differences(cs.plan, ld).is_empty()
-        print("  attn, {tg} threads a head: {ms(ns)} ms, bits {if same then "equal" else "DIFFER"}")
+        print("  attn, one kernel of std.gpu.19, {tg} threads a head: {ms(ns)} ms, bits {if same then "equal" else "DIFFER"}")
         if same and ns < best_ns
             best_ns = ns
             best_tg = tg
     if best_tg == 0
         return
-    mut jobs := ld.jobs
-    jobs[ai] = gpu.Job(
-        p: j.p,
-        bufs: j.bufs,
-        consts: j.consts[..7].concat([best_tg]),
-        n: c.nh * best_tg,
-        tg: best_tg,
-    )
-    print("  layer with {best_tg} threads a head in the attention: {ms(best_of(dev, jobs)?)} ms")
+    best := if c.f16
+        lk.attn16(q, kc, vc, scr, blk, att, n, c.nh, c.nkv, c.hd, n, best_tg)
+    else
+        lk.attn64(q, kc, vc, scr, att, n, c.nh, c.nkv, c.hd, n, best_tg)
+    mut jobs := before
+    jobs.push(best)
+    jobs.extend(after)
+    print("  layer with that kernel at {best_tg} threads a head: {ms(best_of(dev, jobs)?)} ms")
 
 ## The fastest of five runs of `jobs` in one command buffer, in nanoseconds.
 fn best_of(dev gpu.Device, jobs List[gpu.Job]) int ! gpu.GpuError

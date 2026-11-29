@@ -130,6 +130,10 @@ fn main() ! gpu.GpuError
                 acc += wt[j * 16..j * 16 + 16].dot(col)
             want.push(acc)
     assert(ob.read_f64(heads * hd) == want, "attention differs")
+    sc2 := dev.buffer(8 * heads * (npos + hd * ((npos + 15) / 16)))?
+    ob2 := dev.buffer(8 * heads * hd)?
+    dev.run_all(ops.attn_fast(qb, kc, vc, sc2, ob2, npos, heads, nkv, hd, npos))?
+    assert(ob2.read_f64(heads * hd) == want, "fast attention differs")
     lib := dev.library("#include <metal_stdlib>\nusing namespace metal;\nkernel void one(device float* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = 1.0f; }")?
     pone := lib.pipeline(dev, "one")?
     pone.release()
