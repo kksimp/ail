@@ -258,6 +258,29 @@ fn main()
     print(ran)                                # false
 ```
 
+**mem.gc.9** — A program can trade memory for collections. `AIL_GC_GOAL_MB` is the least
+number of megabytes allocated between two collections, and `AIL_GC_GROWTH` is the growth
+in percent of the live bytes (the bytes allowed between collections are the live bytes
+times it, so 50 keeps the heap near one and a half times the live data). Each is a
+positive whole number or the program exits 2 (`run.limit.4`). `gc.tune(goal_mb int,
+growth int)` of `std.gc` sets the same two while the program runs; 0 leaves one of them
+automatic, and a goal over 1,048,576 megabytes or a growth over 100,000 percent traps. A
+setting replaces the matching part of the adaptive heap goal (`mem.gc.5`): the others keep
+adapting. The least takes effect at once, the growth at the next collection. Neither
+changes what a program prints or returns, and neither needs a capability. *(ADR 1414)*
+
+```ail rules=mem.gc.9
+use std.gc
+
+fn main()
+    gc.tune(64, 50)                           # at least 64 MB between collections, growth 50%
+    mut keep := List[int]()
+    for i in 0..1000
+        keep.push(i)
+    gc.tune(0, 0)                             # back to the adaptive goal
+    print(keep.len())                         # 1000
+```
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT
@@ -364,6 +387,8 @@ program prints or returns.
 | `AIL_THREADS` | Size of the task pool, 1 to 64; anything else is ignored | `native.task.1`, `conc.par.17`, ADR 0599 |
 | `AIL_PARALLEL=0` | Runs `par for` and tensor regions in order | `conc.par.8` |
 | `AIL_GC_STATS` | Before each sweep, live bytes and blocks per object kind on standard error | ADR 0564 |
+| `AIL_GC_GOAL_MB` | The least megabytes allocated between collections; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
+| `AIL_GC_GROWTH` | Heap growth in percent of the live bytes; a positive whole number, else exit 2 | `mem.gc.9`, ADR 1414 |
 | `AIL_GC_VERIFY` | `1` checks the heap at each collection; `LO,HI,STRIDE` also checks during allocation, and every allocation takes the counted, shared path | ADR 0943, ADR 0944 |
 | `AIL_LEAK` | `1`, `json`, `all` or `all,json`: the leak report | `san.leak.3`, ADR 0969 |
 
@@ -377,7 +402,7 @@ fn main()
 
 The names are read by `compiler/rt/native/`; no other `AIL_` variable tunes
 memory. The collector's constants (the heap goal's floor, slack and time
-share, the 32 MB parallel-marking threshold) are not settings. *(ADR 0564, ADR 0726,
+share, the 32 MB parallel-marking threshold) are not settings except as `mem.gc.9` says. *(ADR 0564, ADR 0726,
 ADR 0943, ADR 0944, ADR 0969)*
 
 ## ADRs used
