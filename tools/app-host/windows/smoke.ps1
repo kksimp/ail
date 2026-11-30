@@ -78,7 +78,7 @@ $mmf = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew($name, $total)
 $view = $mmf.CreateViewAccessor()
 for ($i = 0; $i -lt $w * $h; $i++) { $view.Write($guard + $i * 4, [uint32]4278190335) } # R=255 G=0 B=0 A=255 in buffer 0
 $p.StandardInput.WriteLine('{"v":1,"t":"view","title":"surface","focus":"","hover":true,"tree":{"kind":"Canvas","id":"gfx","w":64,"h":48,"ops":[]}}')
-$p.StandardInput.WriteLine("{`"v`":1,`"t`":`"surface`",`"id`":`"gfx`",`"w`":$w,`"h`":$h,`"stride`":$stride,`"offset`":$guard,`"count`":2,`"name`":`"$name`"}")
+$p.StandardInput.WriteLine("{`"v`":1,`"t`":`"surface`",`"id`":`"gfx`",`"w`":$w,`"h`":$h,`"stride`":$stride,`"offset`":$guard,`"count`":2,`"name`":`"$($name.Replace('\', '\\'))`"}") # the backslash of Local\ is escaped in JSON
 $p.StandardInput.WriteLine('{"v":1,"t":"text","id":"gfx","items":[{"x":2,"y":2,"s":"ok","size":12,"color":16777215}]}')
 $p.StandardInput.WriteLine('{"v":1,"t":"present","id":"gfx","buf":0}')
 $p.StandardInput.Flush()

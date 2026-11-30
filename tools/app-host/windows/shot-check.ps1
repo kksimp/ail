@@ -3,6 +3,7 @@
 # must win), then one with no size (1000x720). Each must write a PNG of the whole window, and
 # the widths must grow in that order by about the points asked for.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\app-host\windows\shot-check.ps1
+$ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $exe = Join-Path $here 'build\AILAppHost.exe'
 if (-not (Test-Path $exe)) { Write-Output 'shot-check: build the host first (run.ps1)'; exit 2 }
@@ -28,8 +29,8 @@ function Shot($name, $line, $size) {
     $img = [System.Drawing.Image]::FromFile($png)
     $r = @($img.Width, $img.Height)
     $img.Dispose()
-    Write-Output "shot-check: $name $($r[0])x$($r[1]) pixels"
-    return $r
+    Write-Host "shot-check: $name $($r[0])x$($r[1]) pixels"
+    return ,$r
 }
 $a = Shot 'asked' $sized $null
 $e = Shot 'env' $sized '700x400'
