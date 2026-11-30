@@ -123,13 +123,13 @@ fn fold_row1(mut a Asm, p int, s int, z int, acc int)
 fn vscvtf(mut a Asm, d int, n int)
     a.word(1315035136 + n * 32 + d)
 
-## `rt.vec_fold_mlxk(blk)` (ADR 1346): the one-plane fold of `rt.vec_fold_mlx` for several tokens a row, two tokens (one
+## `rt.vec_fold_mlxk(blk)` (ADR 1346, 1389): the one-plane fold of `rt.vec_fold_mlx` for several tokens a row, two tokens (one
 ## `v.2d`) at a time, one row at a time, `4 * blk[96]` tokens in all (v0 to v7 the sums of a row). The words of `blk` and the
 ## arithmetic are those of the x86-64 kernel (compiler/x64/kernels_fold.ail): per group `acc = acc + (s * (sx * v + cx) + z
 ## * xs)` in every lane, each multiply and add one `fmul` or `fadd` (never `fmla`), so each lane equals the scalar
 ## definition in rows.ail bit for bit. x0 = blk, x1 = the sums, x2 = sx, x3 = cx, x4 = xs, x5 = the scales, x6 = the biases,
 ## x7 = the groups left, x8 = out, x9 = `blk[88]`, x10 = `blk[24]`, x11 and x12 scratch; v16 and v17 scratch, v30 and v31 the
-## scale and bias of the group in both lanes. Only v0 to v7 and v16 to v31 are used (v8 to v15 are callee-saved).
+## scale and bias of the group in both lanes. With `blk[64]` 0 the term is `(s * sx) * v + z * xs` (three plane form). Only v0 to v7 and v16 to v31 are used (v8 to v15 are callee-saved).
 fn fold_mlxk(mut a Asm)
     row := a.label()
     grp := a.label()
@@ -144,6 +144,7 @@ fn fold_mlxk(mut a Asm)
     a.alu_rr("add", 6, 5, 11)
     a.ldr(2, 0, 56)
     a.ldr(3, 0, 64)
+    a.mov_rr(12, 3)
     a.ldr(4, 0, 72)
     a.ldr(7, 0, 8)
     for u in 0..8
@@ -158,13 +159,23 @@ fn fold_mlxk(mut a Asm)
             a.ldr(11, 0, 96)
             a.cmp_ri(11, u / 2)
             a.b_cond(LS, endgrp)
+        three := a.label()
+        both := a.label()
         a.ldr_q(16, 1, 16 * u)
         vscvtf(mut a, 16, 16)
+        a.cbz(12, three)
         a.ldr_q(17, 2, 16 * u)
         a.vop("fmul", 16, 16, 17)
         a.ldr_q(17, 3, 16 * u)
         a.vop("fadd", 16, 16, 17)
         a.vop("fmul", 16, 16, 30)
+        a.b(both)
+        # No `cx` (the three plane form, ADR 1389): `(s * sx) * v`.
+        a.bind(three)
+        a.ldr_q(17, 2, 16 * u)
+        a.vop("fmul", 17, 17, 30)
+        a.vop("fmul", 16, 16, 17)
+        a.bind(both)
         a.ldr_q(17, 4, 16 * u)
         a.vop("fmul", 17, 17, 31)
         a.vop("fadd", 16, 16, 17)

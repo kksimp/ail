@@ -1148,4 +1148,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1369](1369-gpu-f32-profile.md) | An f32 decode profile on the GPU, kept beside the exact binary64 one *(delegated)* | Accepted | 2026-11-30 |
 | [1371](1371-gpu-fused-fold-kernels.md) | Fused dot and fold kernels on Metal *(delegated)* | Accepted | 2026-11-30 |
 | [1388](1388-weight-prefetch-one-token-kernels.md) | Prefetch of the weights ahead in the one-token kernels *(delegated)* | Accepted | 2026-11-30 |
+| [1389](1389-multi-token-fold-exact-mode.md) | `rows_u4i8`: the assembled fold for every token count and for the three plane (exact) form *(delegated)* | Accepted | 2026-11-30 |
 | [1372](1372-std-gaps-from-ail-llm-issues.md) | Std gaps from a browser's issues: the TLS ticket cache is scanned (concurrent resumption), a read buffer grows only when full, connect timeouts on the raw calls and websocket (`std.net.77`), `zstd` content encoding, `net.stats()` (`std.net.78`), a verified-signature cache (`std.net.79`) *(delegated)* | Accepted | 2026-11-30 |
