@@ -639,6 +639,11 @@ fn gcdbg_roots(post int)
         mut r := p + P_REGS + 80 * t
         if t == me
             r = heap_state() + 8 * H_REGS
+        if post == 0
+            if t == me
+                gcdbg_stack(t, gc_regs(heap_state() + 8 * H_REGS), stack_end_self())
+            else
+                gcdbg_stack(t, load64(p + P_PARK + 8 * t), if t == 0 then load64(global(STACK_TOP)) else load64(global(STACKS)) + t * STACK_SZ)
         out_str(" t=")
         out_int(t)
         out_str(" park=")
@@ -659,3 +664,39 @@ fn gcdbg_roots(post int)
                 out_str(if load64(bs).bit_and(256) != 0 then ":M" else ":U")
         out_str("\n")
     flush_to(2)
+
+## Debug: the block of a tag-1 page holding `w`, with no side effect (0 if none).
+fn gcdbg_blk(w int) int
+    base := hs(H_BASE)
+    if w < base or w >= hs(H_TOP)
+        return 0
+    pi := (w - base) / PAGE
+    t := load64(hs(H_PAGES) + 8 * pi)
+    if t.bit_and(255) != 1
+        return 0
+    pb := base + pi * PAGE
+    csz := t.shr(16).bit_and(65535)
+    bs := pb + ((w - pb) * t.shr(32)).shr(32) * csz
+    if bs + csz > pb + PAGE
+        return 0
+    bs
+
+## Debug: words of [from, to) that point at a list header block (kind LIST) not marked.
+fn gcdbg_stack(t int, from int, to int)
+    mut p := from
+    mut shown := 0
+    while p < to and shown < 8
+        w := load64(p)
+        bs := gcdbg_blk(w)
+        if bs != 0 and load64(bs).bit_and(255) == KIND_LIST and load64(bs).bit_and(256) == 0
+            out_str("  UNMARKED-LIST t=")
+            out_int(t)
+            out_str(" at=")
+            out_int(p)
+            out_str(" w=")
+            out_int(w)
+            out_str(" bs=")
+            out_int(bs)
+            out_str("\n")
+            shown += 1
+        p += 8
