@@ -56,6 +56,8 @@ served() { # name args...: the request is answered
   local name=$1; shift
   out=$(talk "$@")
   echo "$out" | grep -q "hello over tls /x" || fail "$name" "$out"
+  # The server says goodbye before it closes (close_notify, RFC 8446 6.1): OpenSSL reports a cut stream otherwise.
+  if echo "$out" | grep -q "unexpected eof"; then fail "$name: no close_notify" "$out"; fi
   echo "ok $name"
 }
 refused() { # name args...: the handshake fails

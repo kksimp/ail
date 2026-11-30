@@ -34,6 +34,7 @@ runs two kernel passes, because only Q4_0, Q8_0 and Q4_K have block-sum kernels.
   Q3_K has AVX2 row and block kernels (`compiler/x64/kernels_kq.ail`); Q5_K and Q2_K have AVX2 kernels that weight the group sums by the scales and mins and give `sumi` and `summs`
   directly (an AIL fold was 5 to 8 GMAC/s; the kernels reach about 50 GMAC/s at 16 tokens). The same three have `sdot` kernels for ARM64
   (`compiler/a64/kernels_kq.ail`). ARM64 without `sdot` runs the AIL definitions (correct, slower); no speed target here.
+  `tools/perfbench/micro/block_kq_floor.ail` exits 1 when a block kernel takes over 6 times `block_q4_k`'s time, which the scalar AIL definitions do (200 times or more).
 
 ## Rejected alternatives
 
