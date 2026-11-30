@@ -43,6 +43,7 @@ namespace precise { static float sqrt(float x) { return std::sqrt(x); } }
 #undef SF_THREAD
 #include "../msl/ops32.h"
 #include "../msl/layer32.h"
+#include "../msl/prefill32.h"
 
 typedef std::function<void(uint, uint, uint)> K;
 static void dispatch(uint total, uint tg, K k) {
@@ -131,6 +132,16 @@ static int replay(const char *path) {
         else if (k == "fold_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_f32((int *)b[0], U16(1), U16(2), F32(3), F32(4), F32(5), F32(6), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], i, l, g); });
         else if (k == "kv_append_at_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { kv_append_at_f32(F32(0), U16(1), U16(2), c[0], c[1], c[2], i, l, g); });
         else if (k == "swiglu_at_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { swiglu_at_f32(F32(0), F32(1), c[0], i, l, g); });
+        else if (k == "rms_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rms_tok_f32(F32(0), F32(1), F32(2), c[0], c[1], c[2], c[3], i, l, g); });
+        else if (k == "pack_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { pack_tok_f32(F32(0), b[1], F32(2), F32(3), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
+        else if (k == "fold_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_tok_f32((int *)b[0], U16(1), U16(2), F32(3), F32(4), F32(5), F32(6), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
+        else if (k == "rope_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rope_tok_f32(F32(0), F32(1), F32(2), c[0], c[1], c[2], i, l, g); });
+        else if (k == "kv_append_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { kv_append_tok_f32(F32(0), U16(1), U16(2), c[0], c[1], c[2], c[3], i, l, g); });
+        else if (k == "attn_scores_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_scores_tok_f32(F32(0), U16(1), F32(2), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], i, l, g); });
+        else if (k == "attn_softmax_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_softmax_tok_f32(F32(0), c[0], c[1], c[2], c[3], i, l, g); });
+        else if (k == "attn_blocks_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_blocks_tok_f32(U16(0), F32(1), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
+        else if (k == "attn_sum_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_sum_tok_f32(F32(0), F32(1), c[0], c[1], c[2], c[3], i, l, g); });
+        else if (k == "swiglu_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { swiglu_tok_f32(F32(0), F32(1), c[0], i, l, g); });
         else if (k == "argmax_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { argmax_f32(F32(0), (int *)b[1], c[0], i, l, g); });
         else if (k == "rms_pack_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rms_pack_f32(F32(0), F32(1), b[2], F32(3), F32(4), c[0], c[1], c[2], c[3], c[4], i, l, g); });
         else if (k == "swiglu_pack_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { swiglu_pack_f32(F32(0), b[1], F32(2), F32(3), c[0], c[1], c[2], c[3], i, l, g); });
