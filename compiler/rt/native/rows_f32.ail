@@ -2,10 +2,10 @@
 ## f32 profile. The block sums are those of `block_u4i8` (`bblock_u4i8`); a group's term is `fold32_term` of
 ## tools/gpu/msl/fold32.h (modes 0 and 1), every multiply and add one correctly rounded `f32` operation (a `float` operation
 ## and `f32_round`, never fused), and a row's value is the tree of its group terms: padded with `+0.0` to a power of two,
-## then adjacent pairs added level by level (std.gpu.42). The checks and traps are those of `rows_u4i8`.
+## at least four, then adjacent pairs added level by level (std.gpu.42). The checks and traps are those of `rows_u4i8`.
 
-## The tree sum of the `n` `f32` terms at `buf` (room for `p`, the smallest power of two that is at least `n`, doubles):
-## the terms from `n` to `p` become `+0.0`, then `level[i] = level[2i] + level[2i + 1]` until one is left. The buffer is
+## The tree sum of the `n` `f32` terms at `buf` (doubles; room for `p`, the smallest power of two that is at least `n` and at least
+## four): the terms from `n` to `p` become `+0.0`, then `level[i] = level[2i] + level[2i + 1]` until one is left. The buffer is
 ## overwritten.
 fn f32_tree(buf int, n int, p int) float
     for i in n..p
@@ -17,6 +17,44 @@ fn f32_tree(buf int, n int, p int) float
             storef(buf + 8 * i, f32_round(loadf(buf + 16 * i) + loadf(buf + 16 * i + 8)))
         len = half
     loadf(buf)
+
+## The fold of one token for `blk[96]` rows (the words are described in compiler/x64/kernels_fold32.ail): row `r`'s value is stored as a
+## double at `blk[80] + r * blk[88]`. This body is the definition the assembled kernel is checked against; `blk[112]` is a
+## scratch of `8 * 4 * blk[120]` bytes.
+fn vec_fold_f32(blk int)
+    gpr := load64(blk + 104)
+    p3 := load64(blk + 24) != 0
+    p := 4 * load64(blk + 120)
+    buf := load64(blk + 112)
+    mut sums := load64(blk)
+    mut sc := load64(blk + 32)
+    mut zc := load64(blk + 40)
+    mut out := load64(blk + 80)
+    for _r in 0..load64(blk + 96)
+        for h in 0..gpr
+            at := sums + h * load64(blk + 16)
+            mut v := load64(at)
+            if p3
+                v = v.wrapping_add(load64(at + 8).shl(8)).wrapping_add(load64(at + 16).shl(16))
+            fv := f32_round(v.to_float())
+            s := loadf(sc + 8 * h)
+            z := loadf(zc + 8 * h)
+            sxv := loadf(load64(blk + 56) + 8 * h)
+            xsv := loadf(load64(blk + 72) + 8 * h)
+            mut t := 0.0
+            if p3
+                m1 := f32_round(s * sxv)
+                t = f32_round(f32_round(m1 * fv) + f32_round(z * xsv))
+            else
+                m1 := f32_round(sxv * fv)
+                m2 := f32_round(m1 + loadf(load64(blk + 64) + 8 * h))
+                t = f32_round(f32_round(s * m2) + f32_round(z * xsv))
+            storef(buf + 8 * h, t)
+        storef(out, f32_tree(buf, gpr, p))
+        sums += load64(blk + 8)
+        sc += load64(blk + 48)
+        zc += load64(blk + 48)
+        out += load64(blk + 88)
 
 fn rows_u4i8_f32(
     ys List[float],
@@ -47,18 +85,43 @@ fn rows_u4i8_f32(
     rows_room(ys, rows * k)
     if rows == 0
         return
-    sxd := load64(list_addr(sx) + 16)
-    cxd := load64(list_addr(cx) + 16)
-    xsd := load64(list_addr(xs) + 16)
     scp := str_addr(sc) + 16 + so
     bip := str_addr(bi) + 16 + bo
     step := (ROWS_CHUNK / (tw * gpr)).max(1)
     out := list_news(1)
-    hf := list_news(2 * step.min(rows) * gpr)
-    mut p := 1
+    # The scales and biases of a chunk's rows as doubles, with room for the three past the last that a block of four reads.
+    hf := list_news(2 * step.min(rows) * gpr + 8)
+    gp := (gpr + 3) / 4 * 4
+    # The factors of each token, group by group, padded with zeros to a multiple of four.
+    fx := list_news(3 * k * gp)
+    xd := load64(list_addr(fx) + 16)
+    for j in 0..k
+        for h in 0..gp
+            storef(
+                xd + 8 * (j * gp + h),
+                if h < gpr then loadf(load64(list_addr(sx) + 16) + 8 * (h * k + j)) else 0.0,
+            )
+            storef(
+                xd + 8 * ((k + j) * gp + h),
+                if one and h < gpr then loadf(load64(list_addr(cx) + 16) + 8 * (h * k + j)) else 0.0,
+            )
+            storef(
+                xd + 8 * ((2 * k + j) * gp + h),
+                if h < gpr then loadf(load64(list_addr(xs) + 16) + 8 * (h * k + j)) else 0.0,
+            )
+    mut p := 4
     while p < gpr
         p = p * 2
     buf := alloc_raw(8 * p, KIND_ATOMIC)
+    blk := alloc_raw(128, KIND_ATOMIC)
+    store64(blk + 8, 8 * tw * gpr)
+    store64(blk + 16, 8 * tw)
+    store64(blk + 24, if one then 0 else 1)
+    store64(blk + 48, 8 * gpr)
+    store64(blk + 88, 8 * k)
+    store64(blk + 104, gpr)
+    store64(blk + 112, buf)
+    store64(blk + 120, p / 4)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
@@ -71,31 +134,15 @@ fn rows_u4i8_f32(
         yq := list_addr(ys)
         yo := load64(yq + 16) + 8 * load64(yq)
         o := load64(list_addr(out) + 16)
-        for r in 0..(b - a)
-            for j in 0..k
-                for h in 0..gpr
-                    at := o + 8 * tw * (r * gpr + h)
-                    mut v := 0
-                    if one
-                        v = load64(at + 8 * j)
-                    else
-                        v = load64(at + 24 * j)
-                            .wrapping_add(load64(at + 24 * j + 8).shl(8))
-                            .wrapping_add(load64(at + 24 * j + 16).shl(16))
-                    fv := f32_round(v.to_float())
-                    s := loadf(scf + 8 * (r * gpr + h))
-                    z := loadf(zf + 8 * (r * gpr + h))
-                    sxv := loadf(sxd + 8 * (h * k + j))
-                    xsv := loadf(xsd + 8 * (h * k + j))
-                    mut t := 0.0
-                    if one
-                        m1 := f32_round(sxv * fv)
-                        m2 := f32_round(m1 + loadf(cxd + 8 * (h * k + j)))
-                        t = f32_round(f32_round(s * m2) + f32_round(z * xsv))
-                    else
-                        m1 := f32_round(s * sxv)
-                        t = f32_round(f32_round(m1 * fv) + f32_round(z * xsv))
-                    storef(buf + 8 * h, t)
-                storef(yo + 8 * (r * k + j), f32_tree(buf, gpr, p))
+        store64(blk + 32, scf)
+        store64(blk + 40, zf)
+        store64(blk + 96, b - a)
+        for j in 0..k
+            store64(blk, o + (if one then 8 * j else 24 * j))
+            store64(blk + 56, xd + 8 * j * gp)
+            store64(blk + 64, xd + 8 * (k + j) * gp)
+            store64(blk + 72, xd + 8 * (2 * k + j) * gp)
+            store64(blk + 80, yo + 8 * j)
+            vec_fold_f32(blk)
         store64(yq, load64(yq) + (b - a) * k)
         a = b
