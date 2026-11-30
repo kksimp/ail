@@ -1,0 +1,40 @@
+## Methods of a `List[u8]` beside its pushes: the binary reads of `bytes`
+## (`xs.u32_le(at)` and kin, type.bytes.15), one range test and one load as on
+## `bytes` (lower_bytesint.ail); `xs.common_prefix(a, b, limit)`
+## (type.bytes.46, ADR 1382) and `xs.copy_forward(from, to, n)` (type.bytes.45,
+## ADR 1381), runtime calls (`rt/native/bytelist.ail`) that test the ranges
+## once and work in 8-byte words.
+use ast
+
+## Whether `name` is one of the `List[u8]` methods here.
+fn is_bytelist_name(name str) bool
+    name == "copy_forward" or name == "common_prefix" or bytesint_kind(name) != none
+
+## A method of the `List[u8]` `r`.
+fn Lower.bytelist_method(mut self, r Val, name str, vs List[Val], npos ast.Pos) Val?
+    for v in vs
+        if v.ty != Ty.Int
+            return self.unsupported(npos, "`.{name}()` with these arguments")
+    if k := bytesint_kind(name)
+        if vs.len() != 1
+            return self.unsupported(npos, "`.{name}()` with these arguments")
+        # type.bytes.15: the bytes at `at` of the list's data.
+        w := bytesint_width(k)
+        at := vs[0].id
+        self.bytesint_test(self.op("len", [r.id], Ty.Int), at, w, npos)
+        p := self.rawop("list_addr", [r.id], Ty.Int)
+        data := self.rawop("load64", [self.op("add", [p, self.konst(16, Ty.Int)], Ty.Int)], Ty.Int)
+        return self.bytesint_load(name, k, self.op("add", [data, at], Ty.Int))
+    if vs.len() != 3
+        return self.unsupported(npos, "`.{name}()` with these arguments")
+    if name == "common_prefix"
+        texts := self.trap_texts("type.bytes.46", npos)
+        args := [r.id, vs[0].id, vs[1].id, vs[2].id, texts[0], texts[1]]
+        return Val(id: self.call("rt.bytelist_common_prefix", args, Ty.Int), ty: Ty.Int)
+    texts := self.trap_texts("type.bytes.45", npos)
+    self.call(
+        "rt.bytelist_copy_forward",
+        [r.id, vs[0].id, vs[1].id, vs[2].id, texts[0], texts[1]],
+        Ty.Unit,
+    )
+    Val(id: -1, ty: Ty.Unit)

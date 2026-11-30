@@ -292,7 +292,29 @@ fn main() !
     print(b.tasks.wait_all()?)
 ```
 
+**conc.task.11** — *(experimental)* `task.stack_left() int` is the number of bytes of native stack the calling thread
+has left: the distance from its stack pointer to the end of its stack. The main thread's stack ends at its size limit
+less the runtime's reserve, a worker's at the bottom of its own stack, and it is right in a task and out of one, and
+before and after the first task starts. It reads no state a task could change, so it has no effect. A recursive
+interpreter compares it with the most one call of its own needs and raises its own error before the runtime's stack
+check, or the guard page, ends the program. *(ADR 1374)*
+
+```ail rules=conc.task.11
+fn depth(n int) int
+    if task.stack_left() < 65536
+        return n
+    depth(n + 1)
+
+fn main()
+    start := task.stack_left()
+    print(start > 65536)                    # true
+    print(depth(0) > 100)                   # true
+    print(task.stack_left() > start - 4096) # true: back where it was
+```
+
 ## Cancellation
+
+
 
 **conc.cancel.1** — `t.cancel()` asks task `t` to stop, and `g.cancel()`
 asks every task of group `g` to stop, including tasks added to it later.
@@ -832,13 +854,15 @@ kernel uses one worker per 65536 operations of its work (the cost model of
 chunks per worker, so a loop that scales runs on 16 cores rather than 8 and a
 small one stays on few. A body with a loop, or a call of a function that has one
 or reaches itself, has work the count only bounds from below: such a region uses
-the whole pool. `AIL_THREADS` still sets the pool's size. With
+the whole pool, as does a written `par for` whose body calls a method or a
+function the count can't price (one of another module). `AIL_THREADS` still sets the pool's size. With
 `AIL_PAR_LOG` set, each region prints `par: N iterations of about W operations
 -> K of T workers, C chunks (conc.par.17)` on standard error. Results never
 depend on the number of workers (`conc.par.1`). *(ADR 0946)*
 
 **conc.par.21** — A region of a written `par for`, or of a loop the compiler chose that no
-loop encloses, learns what it costs. The first runs go to the pool (`conc.par.14`). One that
+loop encloses (in its function, or in a chunk, reached by a call, of a region with at least as many chunks as the pool has
+threads: such a loop runs in order there), learns what it costs. The first runs go to the pool (`conc.par.14`). One that
 finished within 400 microseconds is timed once in order on its next run; from then on the
 region takes the pool only when its iterations, at the nanoseconds each took in order (the
 mean of its last two runs in order), would take at least 80 microseconds, and else runs in

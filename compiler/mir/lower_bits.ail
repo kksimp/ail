@@ -1,0 +1,30 @@
+## The bit counts of an integer (type.num.17): `x.leading_zeros()`,
+## `x.trailing_zeros()` and `x.count_ones()` on `int` and the sized integers,
+## counted in the width of the type and defined for 0 (the width). Each is one
+## prim: `clz64` (`lzcnt` on x86-64-v3, `clz` on arm64), `ctz64` (`tzcnt`;
+## `rbit` and `clz`) or `popcnt64` (`popcnt`; `cnt` and `addv` on a vector
+## register). A narrow value is masked to its width first, since a signed one
+## lives sign-extended (lower_sized.ail).
+use ast
+
+## Whether `name` with `nargs` arguments is one of the bit counts.
+fn bits_name(name str, nargs int) bool
+    nargs == 0 and (name == "leading_zeros" or name == "trailing_zeros" or name == "count_ones")
+
+## `r.leading_zeros()`, `r.trailing_zeros()` or `r.count_ones()` (type.num.17).
+fn Lower.int_bits(mut self, r Val, name str) Val
+    w := if r.ty == Ty.Int then 64 else sized_bits(sized_kind(r.ty))
+    mut x := r.id
+    if name == "trailing_zeros"
+        # A bit just above the width stops the count at the width for 0.
+        if w < 64
+            x = self.op("bor", [x, self.konst(1.shl(w), Ty.Int)], Ty.Int)
+        return Val(id: self.rawop("ctz64", [x], Ty.Int), ty: Ty.Int)
+    if w < 64
+        x = self.op("band", [x, self.konst(1.shl(w) - 1, Ty.Int)], Ty.Int)
+    if name == "count_ones"
+        return Val(id: self.rawop("popcnt64", [x], Ty.Int), ty: Ty.Int)
+    n := self.rawop("clz64", [x], Ty.Int)
+    if w == 64
+        return Val(id: n, ty: Ty.Int)
+    Val(id: self.op("sub", [n, self.konst(64 - w, Ty.Int)], Ty.Int), ty: Ty.Int)

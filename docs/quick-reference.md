@@ -376,7 +376,7 @@ so it takes no `mut` parameters, `mut self`, `defer` or contracts.
   chained: write `a < b and b < c`.
 - `and`, `or`, `not` (not `&&`, `||`, `!`). Conditions must be `bool`: write
   `if n != 0`, not `if n`.
-- `float`: `+ - * /` (no `%`), never traps (`1.0 / 0.0` is `inf`). Math methods (`std.math`, type.num.16): `x.sin()`, `cos`, `tan`, `atan`, `exp`, `ln`, `log10`, `cbrt`; `x.atan2(y)`, `x.pow(y)`, `x.hypot(y)`, `x.log2()`; `x.is_nan()`, `is_finite()`, `is_infinite()`; constants `float.PI`, `E`, `TAU`, `INF`, `NAN` (type.num.18). `int`: `a.gcd(b)`, `lcm(b)`, `n.isqrt()`, `is_pow2()`, `n.log2()` (type.num.17). No mixing
+- `float`: `+ - * /` (no `%`), never traps (`1.0 / 0.0` is `inf`). Math methods (`std.math`, type.num.16): `x.sin()`, `cos`, `tan`, `atan`, `exp`, `ln`, `log10`, `cbrt`; `x.atan2(y)`, `x.pow(y)`, `x.hypot(y)`, `x.log2()`; `x.is_nan()`, `is_finite()`, `is_infinite()`; constants `float.PI`, `E`, `TAU`, `INF`, `NAN` (type.num.18). `int`: `a.gcd(b)`, `lcm(b)`, `n.isqrt()`, `is_pow2()`, `n.log2()`; on every integer type `x.leading_zeros()`, `trailing_zeros()`, `count_ones()` in the type's width, one instruction each (type.num.17). No mixing
   with `int`: `n.to_float()`, `x.to_int()` (truncates; traps on NaN); an int literal works where a float is expected.
   `2.5.round()` is `3.0` (halves away from zero). Floats print like Python: `0.1 + 0.2` is `0.30000000000000004`.
 - Sized numbers `i8 i16 i32 u8 u16 u32 u64 f32` (`i64` is `int`, `f64` is `float`). A literal takes its
@@ -411,7 +411,7 @@ print("{n:>6}|{r:.2}|{n:08}|{n:b}|{n:,}|{r:e}|{n:+}|{s:^8}|{s:*<5}")  # width, d
 - `xs.join(", ")` joins any list. `char`: `is_digit()` (ASCII), `is_alpha()`, `is_space()`, `to_upper()`, `to_digit(10)` (`int?`), `code()`, `char.from_code(n)`. Padding never cuts; a whole `float` prints `2.0`.
 - `bytes` is immutable binary data (ADR 0412): `b"GET /\r\n\x00"`, `s.to_bytes()`, `b.len()`, `b[i]` (a `u8`), `b[a..b]`, `a + b`,
   `for x in b`, `b.to_str()` (`str?`), `b.text()` (lossy), `find`, `hex()`, `base64()`, `bytes.from_hex(s)` (`bytes?`). No `b[i] = x`.
-- Binary data (type.bytes.15-18): `b.u32_le(at)`, `b.i16_be(at)`, `b.f64_le(at)` and their kin read a number at an offset (`int`; `u64_*` a `u64`, `f32_*`/`f64_*` a `float`), `b.uvarint(at)` is `(value, length)?`; build with `mut xs := List[u8]()`, `xs.push_u32_le(x)` (same names with `push_`), `xs.push_bytes(b)`, `xs.push_uvarint(x)`, then `bytes.from_list(xs)`. A run at once (type.bytes.26-27): `b.f64s_le(at, n)`, `f32s_le`, `i64s_le`, `i32s_le` give a list; `xs.push_f64s_le(ys)`, `push_f32s_le`, `push_i64s_le` add a whole list.
+- Binary data (type.bytes.15-18): `b.u32_le(at)`, `b.i16_be(at)`, `b.f64_le(at)` and their kin read a number at an offset (`int`; `u64_*` a `u64`, `f32_*`/`f64_*` a `float`), `b.uvarint(at)` is `(value, length)?`; build with `mut xs := List[u8]()`, `xs.push_u32_le(x)` (same names with `push_`), `xs.push_bytes(b)`, `xs.push_uvarint(x)`, then `bytes.from_list(xs)`. `xs.copy_forward(from, to, n)` copies inside a `List[u8]` byte by byte forward, so an overlap repeats the pattern (an LZ match copy; type.bytes.45). A `List[u8]` has the fixed-width reads of `bytes` too (`xs.u32_le(at)`, type.bytes.15), and `xs.common_prefix(a, b, limit)` is the match length of two ranges, compared 8 bytes at a time (type.bytes.46). A run at once (type.bytes.26-27): `b.f64s_le(at, n)`, `f32s_le`, `i64s_le`, `i32s_le` give a list; `xs.push_f64s_le(ys)`, `push_f32s_le`, `push_i64s_le` add a whole list.
 
 ## Lists
 
@@ -464,6 +464,7 @@ sizes := {w: w.chars().len() for w in ["a", "bc"]}  # a Map[str, int]
 ```
 
 Loop variables end with it; `?` and `return` leave the function, `break` ends it.
+A list of `n` zeros, `[0 for _ in 0..n]` (or `0.to_u8()`, `0.0`, `false`), is one zeroed allocation, not a loop.
 
 Independent loops use every core automatically (no output, no
 `break`/`return`/`?`; writes only to locals, `out[i]` or an `int` total with

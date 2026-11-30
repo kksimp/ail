@@ -32,11 +32,11 @@ static inline int fq_u4i8(device const uint *wp, device const uint *xt, uint c0,
 }
 
 // Q4_0 block `b` of the row at `wp` (16-bit halves; 18 bytes a block): the sum of (nibble - 8) * x.
-static inline int fq_q40(device const ushort *wp, device const uint *xt, uint block, uint lanes, uint lane) {
+static inline int fq_q40(thread const uint *wv, device const uint *xt, uint block, uint lanes, uint lane) {
     short4 s = short4(0);
     uint xi = block * 8u * lanes + lane;
     for (uint k = 0; k < 4u; k++) {
-        uint v = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);
+        uint v = wv[k];
         short4 xl = short4(as_type<char4>(xt[xi + k * lanes]));
         short4 xh = short4(as_type<char4>(xt[xi + (k + 4u) * lanes]));
         s += (short4(as_type<uchar4>(v & 0x0F0F0F0Fu)) - short4(8)) * xl + (short4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)) - short4(8)) * xh;
@@ -45,11 +45,11 @@ static inline int fq_q40(device const ushort *wp, device const uint *xt, uint bl
 }
 
 // Q8_0 block `b`: the sum of w * x, in float (a block's products and sums stay below 2^24, so each is exact).
-static inline int fq_q80(device const ushort *wp, device const uint *xt, uint block, uint lanes, uint lane) {
+static inline int fq_q80(thread const uint *wv, device const uint *xt, uint block, uint lanes, uint lane) {
     float4 acc = float4(0.0f);
     uint xi = block * 8u * lanes + lane;
     for (uint k = 0; k < 8u; k++) {
-        uint v = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);
+        uint v = wv[k];
         acc = fma(float4(as_type<char4>(v)), float4(as_type<char4>(xt[xi + k * lanes])), acc);
     }
     return int((acc.x + acc.y) + (acc.z + acc.w));
@@ -57,19 +57,18 @@ static inline int fq_q80(device const ushort *wp, device const uint *xt, uint bl
 
 // Q4_K sub-block `j` (0..7) of super-block `block` (144 bytes; 4-byte aligned): sc * sum(q * x) and m * sum(x), as one
 // iteration of block_q4_k. Their sums over j are sumi and summs (integers: the order of the sum does not matter).
-static inline void fq_q4k_sub(device const uint *wu, device const uint *xt, uint block, uint lanes, uint lane, uint j, thread int &sumi, thread int &summs) {
-    uint s0 = wu[1];
-    uint s1 = wu[2];
-    uint s2 = wu[3];
+static inline void fq_q4k_sub(thread const uint *ws, thread const uint *wq, device const uint *xt, uint block, uint lanes, uint lane, uint j, thread int &sumi, thread int &summs) {
+    uint s0 = ws[0];
+    uint s1 = ws[1];
+    uint s2 = ws[2];
     uint xi = block * 64u * lanes + lane;
     uint shift = (j & 1u) * 4u;
-    uint qo = 4u + (j >> 1) * 8u;
     short4 dt = short4(0);
     short4 xs = short4(0);
     for (uint k = 0; k < 8u; k++) {
         short4 x = short4(as_type<char4>(xt[xi + (j * 8u + k) * lanes]));
         xs += x;
-        dt += short4(as_type<uchar4>((wu[qo + k] >> shift) & 0x0F0F0F0Fu)) * x;
+        dt += short4(as_type<uchar4>((wq[k] >> shift) & 0x0F0F0F0Fu)) * x;
     }
     int sc;
     int m;
@@ -100,12 +99,13 @@ static inline void fq_q4k_sub(device const uint *wu, device const uint *xt, uint
 // every lane reuses them. Thread `t` of a round does group `g0 + t` for each lane in turn (SUMS sets `a0`, `a1`, `a2` from
 // `wp`, `lane`, `g`), the terms go to `terms[lane * 32 + t]`, and thread `l` < `lanes` adds the terms of lane `l` in group
 // order from 0.0f. `lanes` is at most 16, so `terms` is 2 KB.
-#define FQ_FOLD(SUMS)                                                                                                  \
+#define FQ_FOLD(PRE, SUMS)                                                                                                  \
     threadgroup float terms[32 * 16];                                                                                   \
     int row = int(gid);                                                                                                 \
     float acc = 0.0f;                                                                                                   \
     for (int g0 = 0; g0 < groups; g0 += 32) {                                                                           \
         int g = g0 + int(lid);                                                                                          \
+        PRE                                                                                                             \
         for (int lane = 0; lane < lanes; lane++) {                                                                      \
             float term = 0.0f;                                                                                          \
             if (g < groups) {                                                                                           \
@@ -134,7 +134,7 @@ static inline void fq_q4k_sub(device const uint *wu, device const uint *xt, uint
 // the group's columns are `2 * gb` wide, the low nibbles meet the first `gb` of them (type.bytes.24).
 kernel void fold_u4i8(FQ_PARAMS, constant int &rb [[buffer(21)]], constant int &gb [[buffer(22)]], FQ_ARGS) {
     FQ_FOLD(
-        device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));
+        device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));,
         uint c0 = uint(g) * 2u * uint(gb);
         a0 = fq_u4i8(wp, x0, c0, uint(gb), uint(lanes), uint(lane));
         if (mode == 0) {
@@ -147,11 +147,16 @@ kernel void fold_u4i8(FQ_PARAMS, constant int &rb [[buffer(21)]], constant int &
 // Q4_0 (modes 2 and 3): `groups` blocks of 18 bytes a row; `sc` is the weight buffer (the scale is the block's first half).
 kernel void fold_q4_0(FQ_PARAMS, FQ_ARGS) {
     FQ_FOLD(
-        device const ushort *wp = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g)) * 18ul + 2ul);
-        a0 = fq_q40(wp, x0, uint(g), uint(lanes), uint(lane));
+        uint wv[4];
+        if (g < groups) {
+            device const ushort *wp = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g)) * 18ul + 2ul);
+            for (uint k = 0; k < 4u; k++)
+                wv[k] = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);
+        },
+        a0 = fq_q40(wv, x0, uint(g), uint(lanes), uint(lane));
         if (mode == 2) {
-            a1 = fq_q40(wp, x1, uint(g), uint(lanes), uint(lane));
-            a2 = fq_q40(wp, x2, uint(g), uint(lanes), uint(lane));
+            a1 = fq_q40(wv, x1, uint(g), uint(lanes), uint(lane));
+            a2 = fq_q40(wv, x2, uint(g), uint(lanes), uint(lane));
         }
     )
 }
@@ -159,11 +164,16 @@ kernel void fold_q4_0(FQ_PARAMS, FQ_ARGS) {
 // Q8_0 (modes 2 and 3): blocks of 34 bytes.
 kernel void fold_q8_0(FQ_PARAMS, FQ_ARGS) {
     FQ_FOLD(
-        device const ushort *wp = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g)) * 34ul + 2ul);
-        a0 = fq_q80(wp, x0, uint(g), uint(lanes), uint(lane));
+        uint wv[8];
+        if (g < groups) {
+            device const ushort *wp = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g)) * 34ul + 2ul);
+            for (uint k = 0; k < 8u; k++)
+                wv[k] = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);
+        },
+        a0 = fq_q80(wv, x0, uint(g), uint(lanes), uint(lane));
         if (mode == 2) {
-            a1 = fq_q80(wp, x1, uint(g), uint(lanes), uint(lane));
-            a2 = fq_q80(wp, x2, uint(g), uint(lanes), uint(lane));
+            a1 = fq_q80(wv, x1, uint(g), uint(lanes), uint(lane));
+            a2 = fq_q80(wv, x2, uint(g), uint(lanes), uint(lane));
         }
     )
 }
@@ -180,13 +190,21 @@ kernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) {
     float acc = 0.0f;
     for (int g0 = 0; g0 < groups; g0 += 4) {
         int gt = g0 + int(lid) / 8;
+        uint ws[3];
+        uint wq[8];
+        if (gt < groups) {
+            device const uint *wu = (device const uint *)(w + (ulong(row + r0) * ulong(groups) + ulong(gt)) * 144ul);
+            uint j = uint(lid) & 7u;
+            for (uint k = 0; k < 3u; k++)
+                ws[k] = wu[1u + k];
+            for (uint k = 0; k < 8u; k++)
+                wq[k] = wu[4u + (j >> 1) * 8u + k];
+        }
         for (int lane = 0; lane < lanes; lane++) {
             int pi = 0;
             int ps = 0;
-            if (gt < groups) {
-                device const uint *wu = (device const uint *)(w + (ulong(row + r0) * ulong(groups) + ulong(gt)) * 144ul);
-                fq_q4k_sub(wu, x0, uint(gt), uint(lanes), uint(lane), uint(lid) & 7u, pi, ps);
-            }
+            if (gt < groups)
+                fq_q4k_sub(ws, wq, x0, uint(gt), uint(lanes), uint(lane), uint(lid) & 7u, pi, ps);
             pa[lane * 32 + int(lid)] = pi;
             pb[lane * 32 + int(lid)] = ps;
         }
