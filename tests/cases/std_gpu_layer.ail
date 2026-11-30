@@ -293,6 +293,31 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.Gp
                     "product with a residual differs: {groups} groups, mode {mode}, {tpr} threads a row",
                 )
 
+## `Kernels32.attn_softmax16`: the weights of each head, their sum `dot32` of the `exp32` values and ones.
+fn check_softmax16(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
+    heads := 2
+    hd := 16
+    for n in [5, 16, 37]
+        stride := n + hd * ((n + 15) / 16)
+        scores := [v.to_f32() for v in vals(heads * stride, 4.0, 31)]
+        sb := dev.buffer(4 * heads * stride)?
+        sb.write_f32([v.to_float() for v in scores])
+        dev.run_all([k32.attn_softmax16(sb, n, heads, hd, n)])?
+        got := sb.read_f32(heads * stride)
+        for h in 0..heads
+            sc := scores[h * stride..h * stride + n]
+            mut mx := (-1.0e30).to_f32()
+            for v in sc
+                if v > mx
+                    mx = v
+            e := [decode.exp32(v - mx) for v in sc]
+            sum := decode.dot32(e, [1.0.to_f32() for _t in 0..n])
+            want := [(v / sum).to_float() for v in e]
+            assert(
+                got[h * stride..h * stride + n] == want,
+                "softmax16 differs: {n} positions, head {h}",
+            )
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu layer ok")
@@ -563,6 +588,7 @@ fn main() ! gpu.GpuError
                     "attention differs, hd {hd}, {n} positions, {tg} threads",
                 )
             check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
+    check_softmax16(dev, k32)?
     check_product(dev, k32, o32)?
     assert(
         layer.product_slot(24) == 0 and layer.product_slot(33) == 1 and layer.product_slot(512) == 4,

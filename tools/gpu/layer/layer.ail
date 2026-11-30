@@ -432,7 +432,8 @@ fn rope32(mut v List[f32], nh int, hd int, cs List[f32], sn List[f32])
             v[b + i + half] = c * cs[i] + a * sn[i]
 
 ## One query head over every position of a half-precision cache, in the f32 profile (std.gpu.25).
-fn head_out32(q List[f32], n int, kh bytes, vp bytes, h int, c Cfg) List[f32]
+## `sm` 1 takes the sum of the weights in the 16-lane order (`Kernels32.attn_softmax16`).
+fn head_out32(q List[f32], n int, kh bytes, vp bytes, h int, c Cfg, sm int) List[f32]
     kvh := h / (c.nh / c.nkv)
     hd := c.hd
     zero := 0.0.to_f32()
@@ -451,6 +452,8 @@ fn head_out32(q List[f32], n int, kh bytes, vp bytes, h int, c Cfg) List[f32]
         e := decode.exp32(sc[t] - mx)
         sc[t] = e
         sum = sum + e
+    if sm == 1
+        sum = decode.dot32(sc, [1.0.to_f32() for _t in 0..n])
     mut wt := [sc[t] / sum for t in 0..n]
     while wt.len() % 16 != 0
         wt.push(zero)
@@ -496,7 +499,7 @@ fn layer_cpu32(
     kv.push(to64(k), to64(v))
     kh := bytes.from_list(kv.kh)
     vp := bytes.from_list(kv.vp)
-    att := [head_out32(q, kv.n, kh, vp, hh, c) for hh in 0..c.nh].flatten()
+    att := [head_out32(q, kv.n, kh, vp, hh, c, 0) for hh in 0..c.nh].flatten()
     tr.add("att", to64(att))
     o := matvec32(l.o, c.group, pack32(att, c.group))
     tr.add("o", to64(o))
@@ -1015,6 +1018,7 @@ fn pipeline(
         "fold_f32" => o32.fold_p
         "attn_scores_f32" => o32.scores_p
         "attn_softmax_f32" => o32.softmax_p
+        "attn_softmax16_f32" => k32.softmax16_p
         "attn_blocks_f32" => o32.blocks_p
         "attn_blocks4_f32" => k32.blocks4_p
         "attn_sum_f32" => o32.asum_p
@@ -1208,7 +1212,7 @@ fn tlayer_cpu(
     kv.push(to64(qkv[c.dim..c.dim + w]), to64(qkv[c.dim + w..c.dim + 2 * w]))
     kh := bytes.from_list(kv.kh)
     vp := bytes.from_list(kv.vp)
-    att := [head_out32(qkv, kv.n, kh, vp, hh, c) for hh in 0..c.nh].flatten()
+    att := [head_out32(qkv, kv.n, kh, vp, hh, c, rm) for hh in 0..c.nh].flatten()
     o := matvec32(l.o, c.group, pack32p(att, c.group, pl))
     x2 := [x[i] + o[i] for i in 0..c.dim]
     h2 := rms32m(x2, l.ln2, eps, rm)
@@ -1459,7 +1463,14 @@ fn Plan.flayer(
         c.nh * ((maxn + 3) / 4) * 64,
         64,
     )
-    self.step("attn softmax", "attn_softmax_f32", [fast], [maxn, c.hd, maxn], c.nh * 64, 64)
+    self.step(
+        "attn softmax",
+        if rm == 1 then "attn_softmax16_f32" else "attn_softmax_f32",
+        [fast],
+        [maxn, c.hd, maxn],
+        c.nh * 64,
+        64,
+    )
     self.step(
         "attn blocks",
         "attn_blocks4_f32",

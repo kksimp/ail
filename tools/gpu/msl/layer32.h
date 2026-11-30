@@ -350,6 +350,50 @@ kernel void rope_qkv_f32(
     }
 }
 
+// `attn_softmax_f32` of ops32.h with the sum of the weights in the 16-lane order of `dot32` (std.gpu.21): the sum is
+// `dot32` of the `exp32` values and ones, so no thread adds `n` numbers alone. The rest is that kernel. A threadgroup
+// of 64 threads is one head.
+kernel void attn_softmax16_f32(
+    device float *sc [[buffer(0)]],
+    constant int &n [[buffer(1)]],
+    constant int &hd [[buffer(2)]],
+    constant int &maxn [[buffer(3)]],
+    OPS_ARGS)
+{
+    threadgroup float red[64];
+    threadgroup float part[17];
+    device float *s = sc + int(gid) * (maxn + hd * ((maxn + 15) / 16));
+    float mx = -1.0e30f;
+    for (int t = int(lid); t < n; t += 64) if (s[t] > mx) mx = s[t];
+    red[lid] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        for (int l = 1; l < 64; l++) if (red[l] > mx) mx = red[l];
+        red[0] = mx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (int t = int(lid); t < n; t += 64) s[t] = e32_exp(s[t] - mx);
+    threadgroup_barrier(mem_flags::mem_device);
+    int body = (n / 16) * 16;
+    if (lid < 16) {
+        float acc = 0.0f;
+        for (int t = int(lid); t < body; t += 16) acc = acc + s[t];
+        part[lid] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        float loc[16];
+        for (int l = 0; l < 16; l++) loc[l] = part[l];
+        float sum = body > 0 ? e32_halve16(loc) : 0.0f;
+        for (int t = body; t < n; t++) sum = sum + s[t];
+        part[16] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = part[16];
+    for (int t = int(lid); t < n; t += 64) s[t] = s[t] / sum;
+}
+
 #ifdef __METAL_VERSION__
 // `attn_blocks_f32` of ops32.h with four outputs a thread (std.gpu.21): thread i is outputs f4 * 4 .. f4 * 4 + 3
 // (f4 = i % (hd / 4)) of block j = (i / (hd / 4)) % nb of head i / (hd / 4 * nb). The weights of the block are read

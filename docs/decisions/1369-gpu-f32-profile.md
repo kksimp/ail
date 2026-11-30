@@ -133,6 +133,13 @@ the sums 1.2. The dots run at about 6 GMAC/s, a tenth of a product's rate: a thr
 value cache, and its neighbours read other rows. `k32.attn_blocks` makes four outputs a thread and orders the threads
 so that neighbours read the same rows. Not measured yet.
 
+**Twelfth run (2026-11-30, 756fb5eb).** With `k32.attn_blocks`: position 1023 31.6 ms (from 36.8), 255 28.2, bits
+equal. The softmax is now the slowest attention kernel at 1023 (2.7 ms of the token; a cut dispatch costs 91 us where
+the others cost 25): one thread adds the 1,024 `exp32` values in order. `k32.attn_softmax16` takes that sum in the
+16-lane order (`dot32` of the values and ones), as mode 1 of the RMSNorm does: the fused forms of the token plan use it
+and their CPU reference does the same. It changes the numbers by the order of one sum, so it is a choice beside
+`Ops32.attn_fast`, not a replacement. Not measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

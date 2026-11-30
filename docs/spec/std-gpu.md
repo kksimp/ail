@@ -351,7 +351,9 @@ output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, n, group, 
 then `+ bias[row]` and `res[row] +` where asked.
 `k32.rope_qkv(qkv, cs, sn, kc, vc, bias, heads, nkv, hd, pos, has_bias)` is `Ops32.rope` over the q of a stacked output and
 `Ops32.rope_kv` over its k and v in one job; with `has_bias` it first adds `bias` (as long as the stacked output) as
-`Ops32.add` would, and without it `bias` is not read. `k32.attn_blocks(vc, scratch, n, heads, nkv, hd, maxn)` replaces the third job of `Ops32.attn_fast` and makes four
+`Ops32.add` would, and without it `bias` is not read. `k32.attn_softmax16(scratch, n, heads, hd, maxn)` replaces the second job of `Ops32.attn_fast`: the weights are
+`exp32(score - max) / sum` with `sum` the `decode.dot32` of the `exp32` values and ones (the 16-lane order), so its
+numbers differ from that job's by the order of one sum; a program and its CPU reference pick one of the two. `k32.attn_blocks(vc, scratch, n, heads, nkv, hd, maxn)` replaces the third job of `Ops32.attn_fast` and makes four
 outputs a thread (`hd` a multiple of 4), the same bits. `k32.product(bufs, rows, groups, mode, rb, gb, scales, tpr, rpt, res, has_res)` is the fused product of `std.gpu.37` for one lane (the
 buffers, `rb`, `gb` and `scales` of `quant.fused_u4i8_job`) with the layout of its threads a choice: a threadgroup is `rpt`
 rows of `tpr` threads (`rpt * groups` at most 512, `rpt * tpr` at most 1024). A row's first thread adds the terms in
