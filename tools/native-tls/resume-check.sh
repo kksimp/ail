@@ -3,7 +3,8 @@
 # `openssl s_server`: the first request is a full handshake and keeps the
 # NewSessionTicket the server sends, the second resumes with it (`AIL_NET_DEBUG`
 # names the handshake), for AES-128, AES-256 and ChaCha20 suites, and against a
-# server that sends no tickets (every handshake stays full).
+# server that sends no tickets (every handshake stays full), and from six tasks at
+# once (#1739: no request fails, and most handshakes resume).
 # Run from anywhere: tools/native-tls/resume-check.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -52,7 +53,33 @@ fn main()
             return
         print("{r.status}")
 P
+cat > "$tmp/race.ail" <<'P'
+use std.net
+
+fn lane(queue Channel[int])
+    mut o := net.options()
+    o.headers["Connection"] = "close"
+    for i in queue
+        r := net.request_bytes("GET", "{env.args()[0]}r{i}", o) else err
+            print("ERR {err.message}")
+            continue
+        if r.status != 200
+            print("status {r.status}")
+
+fn main()
+    queue := Channel[int](60)
+    for i in 0..60
+        queue.send(i)
+    queue.close()
+    g := TaskGroup()
+    for _ in 0..6
+        g.add(spawn lane(queue))
+    g.wait_all() else return
+    st := net.stats()
+    print("stats {st["tls_full_handshakes"]} {st["tls_resumed_handshakes"]}")
+P
 ./ail build "$tmp/get.ail" -o "$tmp/x64" > /dev/null
+./ail build "$tmp/race.ail" -o "$tmp/race" > /dev/null
 ./ail build "$tmp/stale.ail" -o "$tmp/stale" > /dev/null
 check() {
   name=$1; want=$2; shift 2
@@ -69,6 +96,21 @@ check "AES-128-GCM" "tls: full handshake 200 tls: resumed handshake 200 tls: res
 check "AES-256-GCM (SHA-384)" "tls: full handshake 200 tls: resumed handshake 200 tls: resumed handshake 200 " -ciphersuites TLS_AES_256_GCM_SHA384
 check "ChaCha20-Poly1305" "tls: full handshake 200 tls: resumed handshake 200 tls: resumed handshake 200 " -ciphersuites TLS_CHACHA20_POLY1305_SHA256
 check "no tickets sent" "tls: full handshake 200 tls: full handshake 200 tls: full handshake 200 " -num_tickets 0
+# Six tasks to one host with tickets on: no request fails (the ticket entry used to be a bytes block the
+# collector did not scan, so a ticket's key could be freed mid-handshake), and at least half resume.
+port=$((20000 + RANDOM % 20000))
+openssl s_server -accept $port -cert "$tmp/leaf.pem" -key "$tmp/leaf.key" -www -tls1_3 > "$tmp/srv.log" 2>&1 &
+srv=$!
+sleep 1
+out=$(SSL_CERT_FILE="$tmp/ca.pem" AIL_NET_DEBUG=1 AIL_HTTP2=0 "$tmp/race" "https://localhost:$port/" 2>&1)
+kill $srv 2>/dev/null || true; wait $srv 2>/dev/null || true; srv=""
+errs=$(printf '%s\n' "$out" | grep -c -E "^ERR|^status" || true)
+res=$(printf '%s\n' "$out" | grep -c "resumed handshake" || true)
+if [ "$errs" != 0 ] || [ "$res" -lt 30 ]; then echo "FAIL six tasks: $errs errors, $res resumed"; exit 1; fi
+# net.stats() (std.net.78) counts the same handshakes the debug lines name.
+full=$(printf '%s\n' "$out" | grep -c "full handshake" || true)
+if ! printf '%s\n' "$out" | grep -q "^stats $full $res$"; then echo "FAIL net.stats: want 'stats $full $res'"; printf '%s\n' "$out" | grep "^stats"; exit 1; fi
+echo "ok six tasks: 0 errors, $res resumed"
 # A server restarted between the requests no longer knows the ticket: the client
 # offers it, the server ignores it and the handshake is full again.
 port=$((20000 + RANDOM % 20000))
