@@ -253,7 +253,8 @@ mode 1 (one plane) `acc += s * (sx * float(v) + cx) + b * xs`; modes 2 and 3 (Q4
 `acc += d * (sx * float(v) + cx)`; mode 4 (Q4_K) `acc += sx * (d * float(A) - dmin * float(B))`, with `v = s0 + 256 * s1 +
 65536 * s2`. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
 
-**std.gpu.12** — `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
+**std.gpu.12** — `ops.attn_fast` is `ops.attn` in four dispatches (scores, softmax, block dots, block sums; `scratch` is
+`heads * (maxn + hd * ((maxn + 15) / 16))` doubles) with the same numbers and far more threads. `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
 position `pos` of caches `kc` and `vc`; `ops.attn(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn)` is the CPU's attention
 over a half-precision cache: scores `q.dot_f16_le(k) * (1.0 / hd.sqrt())`, weights `exp(score - max) / sum` with the sum
 added in order, output the sum over blocks of 16 positions of the half-valued dot of the weights (`std.tensor.5`'s
@@ -300,4 +301,40 @@ fn main() ! gpu.GpuError
     s := decode.FoldScales(soff: 0, srow: 1, sgrp: 1, boff: 0, brow: 1, bgrp: 1)
     dev.run_all([ops.fold(sums, sc, bi, sx, cx, xs, out, 1, 1, 1, 1, 1, 1, s, 0)])?
     print(out.read_f64(1))
+```
+
+**std.gpu.25** — `decode.open32(dev)` *(experimental)*: the ops of std.gpu.10-12 with single-precision numbers, which the GPU does
+natively, so a token costs a small part of the exact profile's. The profile is its order of operations: every `+ - * /` and
+`sqrt` is one correctly rounded `f32` operation (Metal's `float` with fast math off and contraction off; AIL's `f32` on the
+CPU), `exp` is `exp32` (std.gpu.26), a dot is the 16-lane order of std.tensor.5 with each product and sum rounded to `f32`
+(`dot32`), the other sums are added in order. A buffer holds 4 bytes a number (`Buffer.write_f32`, `read_f32`). `Ops32` has
+`rms`, `rope`, `add`, `swiglu`, `kv_append`, `attn_fast`, `argmax` and `fold` with the meanings of their `Ops` namesakes,
+constants as `f32` (`decode.f32_bits(x)`), and `rope_kv`, `rope` on the keys and `kv_append` in one dispatch. The exact profile stays: a
+program picks one by opening `Ops` or `Ops32`. A fused kernel of another module takes the profile's expressions from
+`tools/gpu/msl/fold32.h` (`OPS32_FOLD_MSL`): `fold32_term` is the term a group adds to its row, `rms32_k` the factor of an
+RMSNorm, `e32_scale` and `e32_halve16` the helpers, so a kernel that folds or normalises in registers gives the bits of the
+separate ops. *(ADR 1369)*
+
+**std.gpu.26** — `decode.exp32(x f32) f32` and `decode.dot32(xs, ys) f32` are the CPU definitions the f32 kernels equal bit for
+bit. `exp32` is 0 below -87, infinity from 88 on, NaN for NaN, otherwise Cephes' `expf` with explicit operations (within about 2
+units of the last place of the true value); `dot32` adds product `i` to partial sum `i % 16` for the first `16 * (n / 16)`, halves
+the sums (8, 4, then `(s0 + s2) + (s1 + s3)`) and adds the other products in order, every step rounded to `f32`.
+`List[f32].dot` is not `dot32`: it adds in `float`. *(ADR 1369)*
+
+```ail rules=std.gpu.25,std.gpu.26 norun
+use std.gpu
+use std.gpu.decode
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print(decode.exp32(1.0.to_f32()))
+        return
+    ops := decode.open32(dev)?
+    x := dev.buffer(4 * 4)?
+    w := dev.buffer(4 * 4)?
+    y := dev.buffer(4 * 4)?
+    x.write_f32([1.0, 2.0, 3.0, 4.0])
+    w.write_f32([1.0, 1.0, 1.0, 1.0])
+    dev.run_all([ops.rms(x, w, y, 4, 0.000001.to_f32(), 0)])?
+    print(y.read_f32(4))
 ```

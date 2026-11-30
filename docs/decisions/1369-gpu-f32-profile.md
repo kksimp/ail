@@ -1,0 +1,41 @@
+# 1369. An f32 decode profile on the GPU, kept beside the exact binary64 one
+
+- **Status:** Accepted (slice 1)
+- **Date:** 2026-11-30
+- **Decided by:** the designer chose the fastest path with the exact one kept as an option (2026-11-30); the rest AI (delegated, ADR 0076)
+- **Topic:** GPU
+- **Spec rules:** std.gpu.25 and std.gpu.26 ([std-gpu.md](../spec/std-gpu.md))
+- **Extends:** [ADR 1351](1351-gpu-exact-decode.md); kksimp/ail#1599
+
+## Context
+
+ADR 1351's exact profile gives the CPU's bits, and on the M2 it is far from the target: software 64-bit integer arithmetic holds the
+row fold to about 0.5 G group terms a second (the 151,936-row head fold takes 14.7 ms, a whole token's folds about 100 ms), and
+attention and norms cost milliseconds more. A token at 70 tok/s has 14 ms.
+
+## Decision
+
+A second profile, `f32`, with the same ops in single precision. It is defined by its order of operations, which CPU and GPU share, so
+`samebits` holds inside the profile: every `+ - * /` and `sqrt` is a correctly rounded `f32` operation (Metal `float` with fast math
+and contraction off; AIL's `f32` type on the CPU, whose `f32` operations are correctly rounded), `exp` is `exp32` (Cephes' `expf`
+with explicit operations, `x >= 88` gives infinity, `x < -87` gives 0), a dot is the 16-lane order with every product and sum rounded
+to `f32` (`dot32`; `List[f32].dot` adds in `float` and is not it), the other sums are in order, and `float(v)` of an integer sum
+rounds to nearest even. The kernels are `tools/gpu/msl/ops32.h`, checked as C++ against the CPU expressions
+(`tools/gpu/test_msl.sh`), with `exp32` and `dot32` in AIL checked bit for bit against the C++ (3,000 arguments). The exact profile
+stays selectable: a program opens `Ops` or `Ops32`. Hashes of the f32 profile differ from the exact one's and are the same on every host.
+
+Accuracy at model shapes with random data (`tools/gpu/accuracy32.cpp`), largest error relative to the largest magnitude of the
+vector: RMSNorm 1.2e-7, SwiGLU 1.3e-7, MLX fold of 48 groups 2.2e-7, attention over 512 positions 5.2e-7. A check on a real model
+(logits and tokens against the exact profile) belongs to the ail-llm integration.
+
+## Rejected alternatives
+
+- **Exact only:** the target speed is out of reach on this hardware.
+- **f32 only:** loses the bit-for-bit link to today's CPU hashes, which Kaleb wants kept as an option.
+- **`List[f32].dot` as the f32 dot:** it adds in `float`, which the GPU cannot do.
+- **f16 activations between ops:** smaller traffic, but each op rounds to 11 bits; not measured, left for later.
+
+## Consequences
+
+Not done: packing activations in f32 on the device (the layer lane), the model-level accuracy check, wiring into ail-llm, Mac timings of the
+kernels (`tools/perfbench/micro/gpu_ops32.ail`).
