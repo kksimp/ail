@@ -1,5 +1,5 @@
 # The fused K-format dot + f32 fold kernels (std.gpu.39, ADR 1375) against std.gpu.24's block kernel alone (it writes the sums and
-# does no fold), model-sized: an MLP matrix of 8,960 rows of 1,536 columns (6 super-blocks a row), 1 and 8 lanes. 16
+# does no fold) and against block kernel + std.gpu.25's fold, the pair it replaces, model-sized: an MLP matrix of 8,960 rows of 1,536 columns (6 super-blocks a row), 1 and 8 lanes. 16
 # jobs in one `run_all`, best of 5, microseconds a job and GMAC/s. The results are checked by tests/cases/std_gpu_fused_k.ail. Prints `no metal` where there is
 # no Metal.
 # `ail build tools/perfbench/micro/gpu_fused_k.ail -o gpu_fused_k && ./gpu_fused_k`.
@@ -90,7 +90,28 @@ fn bench(dev gpu.Device, ops decode.Ops32, fmt int, name str, rows int, lanes in
         pb = quant.q2_k_pipeline(dev)?
         blk = quant.q2_k_job(pb, wb, xb, sumb, groups, 0, rows, lanes)
     t_blk := best_of(dev, [blk])?
-    line = "{line}, block kernel alone {t_blk / 1000} us"
+    # the fold of std.gpu.25 alone (mode 4, over the block kernel's buffer: the values are not meaningful, the cost is): block + fold
+    # is what the fused kernel replaces
+    fj := ops.fold(
+        sumb,
+        wb,
+        wb,
+        sxb,
+        cxb,
+        xsb,
+        got,
+        rows,
+        groups,
+        lanes,
+        lanes,
+        4,
+        rows * groups * lanes,
+        fs,
+        0,
+    )
+    t_fold := best_of(dev, [fj])?
+    t_both := best_of(dev, [blk, fj])?
+    line = "{line}, block alone {t_blk / 1000} us, fold alone {t_fold / 1000} us, block + fold {t_both / 1000} us"
     print(line)
 
 fn main() ! gpu.GpuError

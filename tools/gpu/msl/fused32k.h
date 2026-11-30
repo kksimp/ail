@@ -9,19 +9,30 @@
 // Buffers and constants are those of fused32.h (plane 0 of the activations only), which comes first (the generator and the test
 // put it in front: it defines FQ_PARAMS and FQ_ARGS).
 
-// Weights are decoded once per thread and round (PRE) into `wv`, then every lane only does its dot (SUMS), as fused32.h does.
+// Four bytes at the even byte offset `off` of a block, as one word (blocks start at even addresses; 210 and 110 are not multiples of 4,
+// so the words are two 16-bit halves). The decoders below read 4 weights' bytes with one load instead of 4.
+static inline uint fk_ld(device const uchar *b, uint off) {
+    device const ushort *p = (device const ushort *)(b + off);
+    return uint(p[0]) | (uint(p[1]) << 16);
+}
 
-// The 16 weights of Q6_K group `g` (16 columns; q - 32) of the block at `b` into `wv`.
+// Byte `i` (0 to 3) of a word, as an int.
+static inline int fk_by(uint v, uint i) {
+    return int((v >> (8u * i)) & 255u);
+}
+
+// The 16 weights of Q6_K group `g` (16 columns; q - 32) of the block at `b` into `wv`: 16 low or high nibbles of `ql` and 16 pairs of `qh`.
 static inline void fk_q6_w(device const uchar *b, uint g, thread int *wv) {
     uint n = g / 8u;
     uint quarter = (g % 8u) / 2u;
     uint lo = (g % 2u) * 16u;
-    for (uint m = 0; m < 16u; m++) {
-        uint ll = lo + m;
-        uint qlb = uint(b[64u * n + (quarter & 1u) * 32u + ll]);
-        uint nib = quarter < 2u ? (qlb & 15u) : (qlb >> 4);
-        uint hv = (uint(b[128u + 32u * n + ll]) >> (2u * quarter)) & 3u;
-        wv[m] = int(nib | (hv << 4)) - 32;
+    for (uint k = 0; k < 4u; k++) {
+        uint ql = fk_ld(b, 64u * n + (quarter & 1u) * 32u + lo + 4u * k);
+        uint qh = fk_ld(b, 128u + 32u * n + lo + 4u * k);
+        uint nib = quarter < 2u ? (ql & 0x0F0F0F0Fu) : ((ql >> 4) & 0x0F0F0F0Fu);
+        uint v = nib | (((qh >> (2u * quarter)) & 0x03030303u) << 4);
+        for (uint i = 0; i < 4u; i++)
+            wv[4u * k + i] = fk_by(v, i) - 32;
     }
 }
 
@@ -30,11 +41,11 @@ static inline void fk_q3_w(device const uchar *b, uint g, thread int *wv) {
     uint n = g / 8u;
     uint j = (g % 8u) / 2u;
     uint lo = (g % 2u) * 16u;
-    uint mask = 1u << (4u * n + j);
-    for (uint m = 0; m < 16u; m++) {
-        uint l = lo + m;
-        int q = int((uint(b[32u + 32u * n + l]) >> (2u * j)) & 3u);
-        wv[m] = q - ((uint(b[l]) & mask) != 0u ? 0 : 4);
+    for (uint k = 0; k < 4u; k++) {
+        uint q = (fk_ld(b, 32u + 32u * n + lo + 4u * k) >> (2u * j)) & 0x03030303u;
+        uint hm = (fk_ld(b, lo + 4u * k) >> (4u * n + j)) & 0x01010101u;
+        for (uint i = 0; i < 4u; i++)
+            wv[4u * k + i] = fk_by(q, i) - 4 + 4 * fk_by(hm, i);
     }
 }
 
@@ -51,8 +62,11 @@ static inline void fk_q2_w(device const uchar *b, uint g, thread int *wv) {
     uint n = g / 8u;
     uint j = (g % 8u) / 2u;
     uint lo = (g % 2u) * 16u;
-    for (uint m = 0; m < 16u; m++)
-        wv[m] = int((uint(b[16u + 32u * n + lo + m]) >> (2u * j)) & 3u);
+    for (uint k = 0; k < 4u; k++) {
+        uint q = (fk_ld(b, 16u + 32u * n + lo + 4u * k) >> (2u * j)) & 0x03030303u;
+        for (uint i = 0; i < 4u; i++)
+            wv[4u * k + i] = fk_by(q, i);
+    }
 }
 
 // The 32 weights of Q5_K sub-block `j` (the 4-bit value plus 16 where its `qh` bit is set), and its scale and min as
@@ -64,10 +78,12 @@ static inline void fk_q5_w(device const uchar *b, uint j, thread int *wv, thread
     uint s2 = wu[3];
     uint jj = j / 2u;
     uint sub = j % 2u;
-    uint hbit = 1u << (2u * jj + sub);
-    for (uint l = 0; l < 32u; l++) {
-        int q = int((uint(b[48u + 32u * jj + l]) >> (4u * sub)) & 15u);
-        wv[l] = q + ((uint(b[16u + l]) & hbit) != 0u ? 16 : 0);
+    for (uint k = 0; k < 8u; k++) {
+        uint q = (wu[12u + 8u * jj + k] >> (4u * sub)) & 0x0F0F0F0Fu;
+        uint h = ((wu[4u + k] >> (2u * jj + sub)) & 0x01010101u) << 4;
+        uint v = q | h;
+        for (uint i = 0; i < 4u; i++)
+            wv[4u * k + i] = fk_by(v, i);
     }
     if (j < 4u) {
         sc = int((s0 >> (8u * (j & 3u))) & 63u);
