@@ -1025,7 +1025,6 @@ fn pipeline(
         "rms_tok_f32" => pf.rms_p
         "pack_tok_f32" => pf.pack_p
         "fold_tok_f32" => pf.fold_p
-        "prod_tok_u4i8_f32" => pf.prod_p
         "rope_tok_f32" => pf.rope_p
         "kv_append_tok_f32" => pf.kv_p
         "attn_scores_tok_f32" => pf.scores_p
@@ -1180,18 +1179,17 @@ fn dump(dir str, model bool) !
         fs.write_bytes("{dir}/case{i}.plan", plan_file(cs.plan))?
         i += 1
     if model
-        for form in [(3, 0), (1, 0), (3, 1), (1, 1)]
-            planes := form.0
+        for planes in [3, 1]
             tc := TokCfg(
                 c: model_cfg(true, 40, 64, true),
                 layers: 1,
                 vocab: 1000,
                 fused: false,
                 planes: planes,
-                tpr: form.1,
+                tpr: 0,
             )
             fs.write_bytes(
-                "{dir}/prefill-model{planes}-{form.1}.plan",
+                "{dir}/prefill-model{planes}.plan",
                 plan_file(make_prefill(tc, 6, true).plan),
             )?
             i += 1
@@ -1883,17 +1881,6 @@ fn Plan.pmatvec(
     planes int,
 )
     groups := m.cols / group
-    if sums < 0
-        # The product and the fold in one kernel, with no sums in memory (std.gpu.42).
-        self.step(
-            "prod",
-            "prod_tok_u4i8_f32",
-            [m.w, xt, m.sc, m.bi, sx, xs, if bias >= 0 then bias else sx, out],
-            [groups, ntok, m.rows, if bias >= 0 then 1 else 0, 0, planes, m.cols / 2, group / 2],
-            m.rows * ((ntok + 15) / 16) * 32,
-            32,
-        )
-        return
     tw := planes * ntok
     self.step(
         "u4i8",
@@ -2068,8 +2055,10 @@ fn make_prefill(tc TokCfg, ntok int, cpu bool) Token
         c.dim * (c.ffn / c.group),
     ].max() else 0
     # The head product is for the last token only (one lane).
-    # `tpr` not 0 runs the fused product, which has none.
-    psums := if tc.tpr != 0 then -1 else p.zero("prefill sums", (biggest * ntok).max(tc.vocab * gd) * tc.planes * 4)
+    psums := p.zero(
+        "prefill sums",
+        (biggest * ntok).max(tc.vocab * gd) * tc.planes * 4,
+    )
     mut xs := [to32(r.floats(c.dim, 2.0)) for _t in 0..ntok]
     mut xb := p.floats("x", to64(xs.flatten()))
     mut cpu_ns := 0
@@ -2123,14 +2112,12 @@ fn make_prefill(tc TokCfg, ntok int, cpu bool) Token
 ## empty, lengths that do not fill a block of 16 or 4 positions, a head size that is not a multiple of 16).
 fn small_prefills() List[(TokCfg, int)]
     mut out := List[(TokCfg, int)]()
-    for form in [(3, 0), (1, 0), (3, 1), (1, 1)]
-        planes := form.0
-        fp := form.1
+    for planes in [3, 1]
         base := small_token(false, planes, 0)
         for spec in [(0, 1), (0, 5), (21, 1), (21, 7), (13, 20), (40, 33)]
             mut c := base.c
             c.pos = spec.0
-            out.push((TokCfg(c: c, layers: 2, vocab: 300, fused: false, planes: planes, tpr: fp), spec.1))
+            out.push((TokCfg(c: c, layers: 2, vocab: 300, fused: false, planes: planes, tpr: 0), spec.1))
         mut c20 := base.c
         c20.hd = 20
         c20.dim = 80
@@ -2139,24 +2126,24 @@ fn small_prefills() List[(TokCfg, int)]
         c20.ffn = 112
         c20.group = 16
         c20.pos = 9
-        out.push((TokCfg(c: c20, layers: 2, vocab: 257, fused: false, planes: planes, tpr: fp), 6))
+        out.push((TokCfg(c: c20, layers: 2, vocab: 257, fused: false, planes: planes, tpr: 0), 6))
     out
 
 ## A model-sized prefill on Metal (ADR 1370): `ntok` prompt tokens at positions `pos ..` through `layers` layers of the shape
 ## of a 1.5B model, the last token's logits and its argmax, as one plan in one command buffer: milliseconds, tokens a second,
 ## the time by op, and (`verify`) every vector against the CPU's decode tokens run one after the other.
-fn prefill_bench(pos int, ntok int, layers int, planes int, verify bool, fused bool) !
+fn prefill_bench(pos int, ntok int, layers int, planes int, verify bool) !
     tc := TokCfg(
         c: model_cfg(true, pos, 64, true),
         layers: layers,
         vocab: 151936,
         fused: false,
         planes: planes,
-        tpr: if fused then 1 else 0,
+        tpr: 0,
     )
     t0 := time.mono_ns()
     tk := make_prefill(tc, ntok, verify)
-    print("prefill ({planes} digits{if fused then ", fused product" else ""}): {ntok} tokens at position {pos}, {layers} layers and the head; built in {ms(time.mono_ns() - t0)} ms{if verify then "; CPU reference {ms(tk.cpu_ns)} ms (one core)" else ""}")
+    print("prefill ({planes} digits): {ntok} tokens at position {pos}, {layers} layers and the head; built in {ms(time.mono_ns() - t0)} ms{if verify then "; CPU reference {ms(tk.cpu_ns)} ms (one core)" else ""}")
     dev := gpu.open() else
         print("layer: no metal")
         return
@@ -2222,10 +2209,9 @@ fn main() !
             (args.get(3) else "28").to_int() else 28,
             (args.get(4) else "3").to_int() else 3,
             (args.get(5) else "verify") == "verify",
-            (args.get(6) else "") == "fused",
         )?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else
-        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [THREADS_A_GROUP [ROWS_A_THREADGROUP [EXPERIMENT]]]]]]] | prefill [POS [NTOK [LAYERS [PLANES [verify|nocheck [fused]]]]]]")
+        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [THREADS_A_GROUP [ROWS_A_THREADGROUP [EXPERIMENT]]]]]]] | prefill [POS [NTOK [LAYERS [PLANES [verify|nocheck]]]]]")
         io.exit(2)
