@@ -253,7 +253,8 @@ mode 1 (one plane) `acc += s * (sx * float(v) + cx) + b * xs`; modes 2 and 3 (Q4
 `acc += d * (sx * float(v) + cx)`; mode 4 (Q4_K) `acc += sx * (d * float(A) - dmin * float(B))`, with `v = s0 + 256 * s1 +
 65536 * s2`. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
 
-**std.gpu.12** — `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
+**std.gpu.12** — `ops.attn_fast` is `ops.attn` in four dispatches (scores, softmax, block dots, block sums; `scratch` is
+`heads * (maxn + hd * ((maxn + 15) / 16))` doubles) with the same numbers and far more threads. `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
 position `pos` of caches `kc` and `vc`; `ops.attn(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn)` is the CPU's attention
 over a half-precision cache: scores `q.dot_f16_le(k) * (1.0 / hd.sqrt())`, weights `exp(score - max) / sum` with the sum
 added in order, output the sum over blocks of 16 positions of the half-valued dot of the weights (`std.tensor.5`'s
@@ -301,3 +302,130 @@ fn main() ! gpu.GpuError
     dev.run_all([ops.fold(sums, sc, bi, sx, cx, xs, out, 1, 1, 1, 1, 1, 1, s, 0)])?
     print(out.read_f64(1))
 ```
+
+**std.gpu.17** — `use std.gpu.layer` *(experimental)*: `layer.open(dev)` compiles the kernels a whole layer needs beside
+`std.gpu.decode`, with the same software binary64 (`std.gpu.10`). `lk.pack(x, xt, sx, xs, cols, group)` packs the `cols` doubles
+of `x` for a 4-bit product on the device, `group` inputs (a multiple of 16) to a scale: for group `g`, `sx[g]` is
+`sa / layer.pack_lim(group)` with `sa` the sum of the magnitudes added in order (`1.0` when it is zero), `xs[g]` the sum
+of the inputs added in order, and each input becomes the integer `(x * (1.0 / sx[g])).round()` (`type.num.9`), written as
+three digits `d0 + 256 * d1 + 65536 * d2`, each from -128 to 127. `xt` (`4 * cols` bytes) holds the digit planes as three
+tokens of `acts.block_i8(cols)` (`type.bytes.24`: 4 lanes, the fourth zero), a group's even inputs before its odd ones,
+so it is the `xt` of `gpu.u4i8_job` with `tw` 4, and `ops.fold` with `lanes` 1, `mode` 0 and `pstride` 1 reads the sums,
+`sx` and `xs`. `pack_lim(group)` is `33554431 / 15 - group / 2`, which keeps a lane sum under 2^25. *(ADR 1353)*
+
+**std.gpu.18** — `lk.kv_append64(k, v, kc, vc, pos, w)` copies `w` doubles to position `pos` of the binary64 caches `kc` and
+`vc` (`w` doubles a position, one position after the other). `lk.attn64(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn, tg)` is
+`ops.attn` (`std.gpu.12`) over those caches: scores `q.dot(k) * (1.0 / hd.sqrt())` (`type.coll.36`'s order), weights
+`exp(score - max) / sum` with the sum added in order, and feature `f` of a head's output `0.0 + w[0] * v[0][f] + w[1] *
+v[1][f] + ...` added in order. `tools/gpu/layer/run.sh` runs a whole layer of these and the ops of `std.gpu.9` to
+`std.gpu.13` and compares every vector with the CPU's, on Metal and, with the kernels compiled as C++, on any host. *(ADR 1353)*
+
+**std.gpu.19** — `lk.attn16(q, kc, vc, scratch, blocks, out, n, heads, nkv, hd, maxn, tg)` gives the numbers of `ops.attn`
+(`std.gpu.12`) over half-precision caches with every thread of a head's threadgroup at work: each `exp` and each division
+is taken on its own thread, the maximum by all of them (the same number in any order), and the dot of every (feature, block
+of 16 positions) on its own before a feature's blocks are added in order; only the sum of the weights, which the CPU's
+order fixes, is one thread's. `blocks` is scratch of `heads * hd * ((maxn + 15) / 16)` doubles. `tg`, here and in `attn64`,
+is the threads of a head's threadgroup, from 1 to 1024 and no more than the device allows for the kernel (more is a
+`GpuError` that starts `std.gpu.10`); the result does not depend on it. `layer.ATTN_TG` is a default. *(ADR 1353)*
+
+**std.gpu.20** — `layer.open32(dev)` *(experimental)* compiles the packing of the f32 profile (`std.gpu.25`), and
+`k32.pack(x, xt, sx, xs, cols, group)` is `lk.pack` (`std.gpu.17`) in it: `x`, `sx` and `xs` hold 4 bytes a number, every
+`+ * /` is one correctly rounded `f32` operation in the same order, the rounding to an integer is to nearest with halves away
+from zero, and `xt` has the same digits layout. `sx` and `xs` are read by `Ops32.fold` with `lanes` 1, `mode` 0 and `pstride` 1.
+With it a whole layer of the f32 profile stays on the device, and `tools/gpu/layer/layer.ail` compares every vector of that
+layer with the same expressions in AIL's `f32`, bit for bit. *(ADR 1369)*
+
+**std.gpu.21** — *(experimental)* Products that share an input may run as one product whose rows are theirs one after the
+other (a row's number does not depend on the other rows). Two kernels of `layer.open32` read such an output:
+`k32.kv_append_at(qkv, kc, vc, pos, w, off)` is `Ops32.kv_append` with the key at `qkv[off..off + w]` and the value in the
+`w` numbers after it, and `k32.swiglu_at(gu, out, n)` is `Ops32.swiglu` with the gate at `gu[..n]` and the up product at
+`gu[n..2 * n]`. `Ops32.rope` over `heads + nkv` heads rotates q and k of a stacked q, k, v output in one job, and
+`Ops32.attn_fast` reads q at its start. Four more jobs fuse neighbours with the same expressions, so the bits are those of
+the separate jobs: `k32.rms_pack(x, w, xt, sx, xs, n, eps, group, planes)` is `Ops32.rms` (mode 0) then the packing of its
+output, which is not stored; `k32.swiglu_pack(gu, xt, sx, xs, n, group, planes)` is `swiglu_at` then the packing;
+`k32.attn_sum_pack(scratch, xt, sx, xs, n, heads, hd, maxn, group, planes)` replaces the last job of `Ops32.attn_fast` and
+packs the attention's output; `k32.fold_rows(sums, sc, bi, sx, xs, bias, res, out, rows, groups, planes, has_bias, has_res)`
+is mode 0 of `Ops32.fold`, then `+ bias[row]` and `res[row] +` where asked. `k32.rope_qkv(qkv, cs, sn, kc, vc, heads, nkv, hd, pos)` is
+`Ops32.rope` over the q of a stacked output and `Ops32.rope_kv` over its k and v in one job. `group` is from 16 to 64 (a threadgroup
+is a group) and an RMSNorm's `n` at most 4096 in these. `planes` 3 is the packing of `std.gpu.20` (a product with `tw` 4). `planes` 1 packs one digit from -127 to 127 for
+a product with `tw` 1: `sx[g]` is the group's largest magnitude over 127 (1.0 when that is zero), `xt` holds one byte an
+input, and the product costs a third of the integer work at 8 bits an activation in place of 24. *(ADR 1369)*
+
+```ail rules=std.gpu.17,std.gpu.18,std.gpu.19,std.gpu.20,std.gpu.21 norun
+use std.gpu
+use std.gpu.layer
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    lk := layer.open(dev)?
+    x := dev.buffer(8 * 16)?
+    x.write_f64([0.5 * i.to_float() - 3.0 for i in 0..16])
+    xt := dev.buffer(4 * 16)?
+    sx := dev.buffer(8)?
+    xs := dev.buffer(8)?
+    dev.run_all([lk.pack(x, xt, sx, xs, 16, 16)])?
+    print(xs.read_f64(1))                # [12.0]
+    q := dev.buffer(8 * 16)?
+    kc := dev.buffer(8 * 16)?
+    vc := dev.buffer(8 * 16)?
+    scratch := dev.buffer(8)?
+    out := dev.buffer(8 * 16)?
+    dev.run_all([lk.kv_append64(x, x, kc, vc, 0, 16), lk.attn64(q, kc, vc, scratch, out, 1, 1, 1, 16, 1, layer.ATTN_TG)])?
+    print(out.read_f64(16) == x.read_f64(16))   # true: one position has weight 1.0
+    k32 := layer.open32(dev)?
+    x32 := dev.buffer(4 * 16)?
+    x32.write_f32([0.5 * i.to_float() - 3.0 for i in 0..16])
+    sx32 := dev.buffer(4)?
+    xs32 := dev.buffer(4)?
+    dev.run_all([k32.pack(x32, xt, sx32, xs32, 16, 16)])?
+    print(xs32.read_f32(1))              # [12.0]
+    gu := dev.buffer(4 * 4)?
+    gu.write_f32([0.0, 2.0, 3.0, 5.0])
+    act := dev.buffer(4 * 2)?
+    kc16 := dev.buffer(2 * 2)?
+    vc16 := dev.buffer(2 * 2)?
+    dev.run_all([k32.swiglu_at(gu, act, 2), k32.kv_append_at(gu, kc16, vc16, 0, 1, 2)])?
+    print(act.read_f32(1))               # [0.0]: 0.0 / (1.0 + exp32(0.0)) * 3.0
+```
+
+**std.gpu.25** — `decode.open32(dev)` *(experimental)*: the ops of std.gpu.10-12 with single-precision numbers, which the GPU does
+natively, so a token costs a small part of the exact profile's. The profile is its order of operations: every `+ - * /` and
+`sqrt` is one correctly rounded `f32` operation (Metal's `float` with fast math off and contraction off; AIL's `f32` on the
+CPU), `exp` is `exp32` (std.gpu.26), a dot is the 16-lane order of std.tensor.5 with each product and sum rounded to `f32`
+(`dot32`), the other sums are added in order. A buffer holds 4 bytes a number (`Buffer.write_f32`, `read_f32`). `Ops32` has
+`rms`, `rope`, `add`, `swiglu`, `kv_append`, `attn_fast`, `argmax` and `fold` with the meanings of their `Ops` namesakes,
+constants as `f32` (`decode.f32_bits(x)`), and `rope_kv`, `rope` on the keys and `kv_append` in one dispatch. The exact profile stays: a
+program picks one by opening `Ops` or `Ops32`. A fused kernel of another module takes the profile's expressions from
+`tools/gpu/msl/fold32.h` (`OPS32_FOLD_MSL`): `fold32_term` is the term a group adds to its row, `rms32_k` the factor of an
+RMSNorm, `e32_scale` and `e32_halve16` the helpers, so a kernel that folds or normalises in registers gives the bits of the
+separate ops. *(ADR 1369)*
+
+**std.gpu.26** — `decode.exp32(x f32) f32` and `decode.dot32(xs, ys) f32` are the CPU definitions the f32 kernels equal bit for
+bit. `exp32` is 0 below -87, infinity from 88 on, NaN for NaN, otherwise Cephes' `expf` with explicit operations (within about 2
+units of the last place of the true value); `dot32` adds product `i` to partial sum `i % 16` for the first `16 * (n / 16)`, halves
+the sums (8, 4, then `(s0 + s2) + (s1 + s3)`) and adds the other products in order, every step rounded to `f32`.
+`List[f32].dot` is not `dot32`: it adds in `float`. *(ADR 1369)*
+
+```ail rules=std.gpu.25,std.gpu.26 norun
+use std.gpu
+use std.gpu.decode
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print(decode.exp32(1.0.to_f32()))
+        return
+    ops := decode.open32(dev)?
+    x := dev.buffer(4 * 4)?
+    w := dev.buffer(4 * 4)?
+    y := dev.buffer(4 * 4)?
+    x.write_f32([1.0, 2.0, 3.0, 4.0])
+    w.write_f32([1.0, 1.0, 1.0, 1.0])
+    dev.run_all([ops.rms(x, w, y, 4, 0.000001.to_f32(), 0)])?
+    print(y.read_f32(4))
+```
+
+**std.gpu.37** — The fused kernels of `std.gpu.quant` (`fused_u4i8_job`, `fused_q_job`, `fused_q4_k_job`, *experimental*) give, for each (row, lane), the `f32` that `Ops32.fold` (std.gpu.25) gives for the integer sums of the matching block kernel (`block_u4i8`, `block_q4_0`, `block_q8_0`, `block_q4_k`), bit for bit, and write one `f32` per output with no integer sums in memory. Group terms are added in group order from `0.0f` (ADR 1371).
+
+**std.gpu.38** — A fused job needs `rows >= 0`, `groups >= 1`, `r0 >= 0`, `lanes` one of 1, 4, 8, 16, a mode valid for its format (u4i8: 0 and 1; Q4_0 and Q8_0: 2 and 3) and, for u4i8, `rb` and `gb` multiples of 16; otherwise the call traps with the rule ID.
