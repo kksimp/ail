@@ -95,40 +95,47 @@ static inline void fq_q4k_sub(thread const uint *ws, thread const uint *wq, devi
     constant int &sgrp [[buffer(15)]], constant int &boff [[buffer(16)]], constant int &brow [[buffer(17)]], \
     constant int &bgrp [[buffer(18)]], constant int &sfmt [[buffer(19)]], constant int &r0 [[buffer(20)]]
 
-// A threadgroup of 32 threads makes the `lanes` outputs of one row (`row = gid`), so the weights of the row are read once and
-// every lane reuses them. Thread `t` of a round does group `g0 + t` for each lane in turn (SUMS sets `a0`, `a1`, `a2` from
-// `wp`, `lane`, `g`), the terms go to `terms[lane * 32 + t]`, and thread `l` < `lanes` adds the terms of lane `l` in group
-// order from 0.0f. `lanes` is at most 16, so `terms` is 2 KB.
-#define FQ_FOLD(PRE, SUMS)                                                                                                  \
-    threadgroup float terms[32 * 16];                                                                                   \
-    int row = int(gid);                                                                                                 \
+// `FQ_R` (1, 2 or 4; a pipeline compiles it in, `#define FQ_R n` in front) rows a threadgroup, with `FQ_R * lanes <= 32` and
+// `rows` a multiple of `FQ_R`. A threadgroup of 32 threads makes the `lanes` outputs of each of its rows (`row = gid * FQ_R + rr`),
+// so the weights of a row are read once and every lane reuses them. Thread `t` of a round does group `g0 + t` for each row and
+// lane in turn (PRE loads the group's weights into registers; SUMS sets `a0`, `a1`, `a2` from them, `lane` and `g`), the terms
+// go to `terms[(rr * lanes + lane) * 32 + t]`, and thread `u` < `FQ_R * lanes` adds the terms of (row `u / lanes`, lane
+// `u % lanes`) in group order from 0.0f: the adds of different rows run on different threads at once.
+#ifndef FQ_R
+#define FQ_R 1
+#endif
+#define FQ_FOLD(PRE, SUMS)                                                                                             \
+    threadgroup float terms[32 * 32];                                                                                   \
     float acc = 0.0f;                                                                                                   \
     for (int g0 = 0; g0 < groups; g0 += 32) {                                                                           \
         int g = g0 + int(lid);                                                                                          \
-        PRE                                                                                                             \
-        for (int lane = 0; lane < lanes; lane++) {                                                                      \
-            float term = 0.0f;                                                                                          \
-            if (g < groups) {                                                                                           \
-                int a0 = 0;                                                                                             \
-                int a1 = 0;                                                                                             \
-                int a2 = 0;                                                                                             \
-                SUMS                                                                                                    \
-                float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                            \
-                float b = (mode == 1 || mode == 0 || mode == 4) ? e32_scale(bi[boff + row * brow + g * bgrp], sfmt) : 0.0f; \
-                term = fold32_term(mode, a0, a1, a2, s, b, sx[lane * groups + g], cx[lane * groups + g], xs[lane * groups + g]); \
+        for (int rr = 0; rr < FQ_R; rr++) {                                                                             \
+            int row = int(gid) * FQ_R + rr;                                                                             \
+            PRE                                                                                                         \
+            for (int lane = 0; lane < lanes; lane++) {                                                                  \
+                float term = 0.0f;                                                                                      \
+                if (g < groups) {                                                                                       \
+                    int a0 = 0;                                                                                         \
+                    int a1 = 0;                                                                                         \
+                    int a2 = 0;                                                                                         \
+                    SUMS                                                                                                \
+                    float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                        \
+                    float b = (mode == 1 || mode == 0 || mode == 4) ? e32_scale(bi[boff + row * brow + g * bgrp], sfmt) : 0.0f; \
+                    term = fold32_term(mode, a0, a1, a2, s, b, sx[lane * groups + g], cx[lane * groups + g], xs[lane * groups + g]); \
+                }                                                                                                       \
+                terms[(rr * lanes + lane) * 32 + int(lid)] = term;                                                      \
             }                                                                                                           \
-            terms[lane * 32 + int(lid)] = term;                                                                         \
         }                                                                                                               \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
-        if (int(lid) < lanes) {                                                                                         \
+        if (int(lid) < FQ_R * lanes) {                                                                                  \
             int cnt = groups - g0 < 32 ? groups - g0 : 32;                                                              \
             for (int k = 0; k < cnt; k++)                                                                               \
                 acc = acc + terms[int(lid) * 32 + k];                                                                   \
         }                                                                                                               \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
     }                                                                                                                   \
-    if (int(lid) < lanes)                                                                                               \
-        out[row * lanes + int(lid)] = acc;
+    if (int(lid) < FQ_R * lanes)                                                                                        \
+        out[int(gid) * FQ_R * lanes + int(lid)] = acc;
 
 // MLX 4-bit (modes 0 and 1): `rb` bytes a row (multiple of 16), `gb` bytes a group of packed weights (multiple of 16);
 // the group's columns are `2 * gb` wide, the low nibbles meet the first `gb` of them (type.bytes.24).
@@ -183,34 +190,39 @@ kernel void fold_q8_0(FQ_PARAMS, FQ_ARGS) {
 // partials in `pa` and `pb`; then thread `u` (u < 4 * lanes) adds the 8 partials of (lane `u / 4`, block `u % 4`), exactly
 // (they are integers), and forms the term. The terms are added by thread `l` in block order, as in FQ_FOLD.
 kernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) {
-    threadgroup int pa[32 * 16];
-    threadgroup int pb[32 * 16];
-    threadgroup float terms[4 * 16];
-    int row = int(gid);
+    threadgroup int pa[32 * 32];
+    threadgroup int pb[32 * 32];
+    threadgroup float terms[4 * 32];
     float acc = 0.0f;
     for (int g0 = 0; g0 < groups; g0 += 4) {
         int gt = g0 + int(lid) / 8;
-        uint ws[3];
-        uint wq[8];
-        if (gt < groups) {
-            device const uint *wu = (device const uint *)(w + (ulong(row + r0) * ulong(groups) + ulong(gt)) * 144ul);
-            uint j = uint(lid) & 7u;
-            for (uint k = 0; k < 3u; k++)
-                ws[k] = wu[1u + k];
-            for (uint k = 0; k < 8u; k++)
-                wq[k] = wu[4u + (j >> 1) * 8u + k];
-        }
-        for (int lane = 0; lane < lanes; lane++) {
-            int pi = 0;
-            int ps = 0;
-            if (gt < groups)
-                fq_q4k_sub(ws, wq, x0, uint(gt), uint(lanes), uint(lane), uint(lid) & 7u, pi, ps);
-            pa[lane * 32 + int(lid)] = pi;
-            pb[lane * 32 + int(lid)] = ps;
+        for (int rr = 0; rr < FQ_R; rr++) {
+            int row = int(gid) * FQ_R + rr;
+            uint ws[3];
+            uint wq[8];
+            if (gt < groups) {
+                device const uint *wu = (device const uint *)(w + (ulong(row + r0) * ulong(groups) + ulong(gt)) * 144ul);
+                uint j = uint(lid) & 7u;
+                for (uint k = 0; k < 3u; k++)
+                    ws[k] = wu[1u + k];
+                for (uint k = 0; k < 8u; k++)
+                    wq[k] = wu[4u + (j >> 1) * 8u + k];
+            }
+            for (int lane = 0; lane < lanes; lane++) {
+                int pi = 0;
+                int ps = 0;
+                if (gt < groups)
+                    fq_q4k_sub(ws, wq, x0, uint(gt), uint(lanes), uint(lane), uint(lid) & 7u, pi, ps);
+                pa[(rr * lanes + lane) * 32 + int(lid)] = pi;
+                pb[(rr * lanes + lane) * 32 + int(lid)] = ps;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int u = int(lid); u < 4 * lanes; u += 32) {
-            int lane = u / 4;
+        for (int u = int(lid); u < 4 * FQ_R * lanes; u += 32) {
+            int rl = u / 4;
+            int rr = rl / lanes;
+            int lane = rl % lanes;
+            int row = int(gid) * FQ_R + rr;
             int bk = u % 4;
             int g = g0 + bk;
             float term = 0.0f;
@@ -218,23 +230,23 @@ kernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) {
                 int a0 = 0;
                 int a1 = 0;
                 for (int j = 0; j < 8; j++) {
-                    a0 += pa[lane * 32 + bk * 8 + j];
-                    a1 += pb[lane * 32 + bk * 8 + j];
+                    a0 += pa[rl * 32 + bk * 8 + j];
+                    a1 += pb[rl * 32 + bk * 8 + j];
                 }
                 float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
                 float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
                 term = fold32_term(mode, a0, a1, 0, s, b, sx[lane * groups + g], cx[lane * groups + g], xs[lane * groups + g]);
             }
-            terms[lane * 4 + bk] = term;
+            terms[rl * 4 + bk] = term;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (int(lid) < lanes) {
+        if (int(lid) < FQ_R * lanes) {
             int cnt = groups - g0 < 4 ? groups - g0 : 4;
             for (int k = 0; k < cnt; k++)
                 acc = acc + terms[int(lid) * 4 + k];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (int(lid) < lanes)
-        out[row * lanes + int(lid)] = acc;
+    if (int(lid) < FQ_R * lanes)
+        out[int(gid) * FQ_R * lanes + int(lid)] = acc;
 }
