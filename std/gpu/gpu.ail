@@ -277,10 +277,10 @@ pub struct Job
     pub consts List[int]
     pub n int
 
-## Encodes one dispatch of `p` into `cmd` (a command buffer), after the dispatches already there.
-fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int], n int)
+## Encodes one dispatch of `p` into the compute encoder `enc`, after the dispatches already there (a serial encoder: a
+## dispatch sees what the ones before it wrote, for the buffers `Device.buffer` makes, which Metal tracks).
+fn Device.dispatch(self, enc int, p Pipeline, bufs List[Buffer], consts List[int], n int)
     unsafe
-        enc := msg0(cmd, "computeCommandEncoder")
         msg1(enc, "setComputePipelineState:", p.pso)
         for i in 0..bufs.len()
             msg3(enc, "setBuffer:offset:atIndex:", bufs[i].obj, 0, i)
@@ -300,6 +300,12 @@ fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int],
         msg2(enc, "dispatchThreads:threadsPerThreadgroup:", addr_int(grid), addr_int(group))
         mem.free(grid)
         mem.free(group)
+
+## Encodes one dispatch of `p` into `cmd` (a command buffer) in an encoder of its own.
+fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int], n int)
+    unsafe
+        enc := msg0(cmd, "computeCommandEncoder")
+        self.dispatch(enc, p, bufs, consts, n)
         msg0(enc, "endEncoding")
 
 ## Commits `cmd`, waits for it and reports a failure.
@@ -323,18 +329,22 @@ pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) 
         self.encode(cmd, p, bufs, consts, n)
         self.finish(cmd)?
 
-## Runs every job of `jobs` in order in one command buffer and waits once (std.gpu.7). A dispatch sees what
-## the ones before it wrote. A job of no threads is skipped.
+## Runs every job of `jobs` in order in one command buffer, one compute encoder, and waits once (std.gpu.7). A dispatch
+## sees what the ones before it wrote. A job of no threads is skipped.
 pub fn Device.run_all(self, jobs List[Job]) ! GpuError
+    mut some := false
+    for j in jobs
+        if j.n > 0
+            some = true
+    if not some
+        return
     unsafe
         cmd := msg0(self.queue, "commandBuffer")
-        mut some := false
+        enc := msg0(cmd, "computeCommandEncoder")
         for j in jobs
             if j.n > 0
-                self.encode(cmd, j.p, j.bufs, j.consts, j.n)
-                some = true
-        if not some
-            return
+                self.dispatch(enc, j.p, j.bufs, j.consts, j.n)
+        msg0(enc, "endEncoding")
         self.finish(cmd)?
 
 ## A list of `float` that may stay on the GPU (std.gpu.8). `gpu.vec([f(..) par for i in 0..n])` offloaded under
