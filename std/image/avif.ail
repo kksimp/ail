@@ -1,0 +1,218 @@
+## std.image.avif (spec std.avif.1-5, ADR 1408): what an AVIF file says about its
+## picture, read from the HEIF container (ISO 14496-12 boxes, ISO 23008-12) without
+## decoding the AV1 data: the size, bit depth, chroma format, whether it has
+## an alpha plane and whether it is an image sequence. There is no pixel decoder yet:
+## AV1 intra decoding is a separate, much larger piece of work (issue 1759).
+##
+##     i := avif.info(fs.read_bytes("a.avif")?)?
+##     print("{i.width}x{i.height} {i.depth}-bit {i.chroma} alpha {i.alpha}")
+
+## Why an AVIF file could not be read (std.avif.5).
+pub error struct AvifError "avif: {self.why}"
+    pub kind AvifKind
+    pub why str
+
+## The class of a failure (std.avif.5).
+pub enum AvifKind
+    NotAvif
+    Truncated
+    BadBox
+    Unsupported
+    BadImage
+
+## What the container says about the primary image (std.avif.2). `depth` is 8, 10
+## or 12; `chroma` is "4:0:0", "4:2:0", "4:2:2" or "4:4:4"; `alpha` is whether an
+## auxiliary alpha image is attached; `animated` is whether the brands include
+## `avis` (an image sequence; `width` and `height` are the first image's).
+pub struct Info
+    pub width int
+    pub height int
+    pub depth int
+    pub chroma str
+    pub alpha bool
+    pub animated bool
+
+struct Box
+    kind str
+    body int
+    end int
+
+## One property of the `ipco` box, in order (item property indices count from 1).
+struct Prop
+    kind str
+    body int
+    end int
+
+fn bad(k AvifKind, why str) AvifError
+    AvifError(kind: k, why: why)
+
+## The box that starts at `pos` inside `limit`.
+fn read_box(data bytes, pos int, limit int) Box ! AvifError
+    if pos + 8 > limit
+        return bad(AvifKind.Truncated, "the data ends inside a box header")
+    size := data.u32_be(pos)
+    kind := data[pos + 4..pos + 8].text()
+    mut head := 8
+    mut total := size
+    if size == 1
+        if pos + 16 > limit
+            return bad(AvifKind.Truncated, "the data ends inside a box header")
+        if data.u32_be(pos + 8) != 0
+            return bad(AvifKind.Unsupported, "a box of 4 GiB or more")
+        total = data.u32_be(pos + 12)
+        head = 16
+    elif size == 0
+        total = limit - pos
+    if total < head
+        return bad(AvifKind.BadBox, "the {kind} box is {total} bytes, shorter than its header")
+    if pos + total > limit
+        return bad(AvifKind.Truncated, "the data ends inside a {kind} box")
+    Box(kind: kind, body: pos + head, end: pos + total)
+
+## The child boxes between `from` and `to`.
+fn children(data bytes, from int, to int) List[Box] ! AvifError
+    mut out := List[Box]()
+    mut pos := from
+    while pos < to
+        b := read_box(data, pos, to)?
+        out.push(b)
+        pos = b.end
+    out
+
+fn find(boxes List[Box], kind str) Box?
+    for b in boxes
+        if b.kind == kind
+            return b
+    none
+
+## Whether `data` starts with an `ftyp` box naming the brand `avif` or `avis` (std.avif.1).
+pub fn is_avif(data bytes) bool
+    brands(data) != ""
+
+## The brands of the first box, joined by spaces, when one of them is `avif` or `avis`, else "".
+fn brands(data bytes) str
+    if data.len() < 16 or data[4..8].text() != "ftyp"
+        return ""
+    size := data.u32_be(0)
+    if size < 16 or size > data.len()
+        return ""
+    mut found := data[8..12].text()
+    mut at := 16
+    while at + 4 <= size
+        found = "{found} {data[at..at + 4].text()}"
+        at += 4
+    if found.split(" ").contains("avif") or found.split(" ").contains("avis")
+        return found
+    ""
+
+## One item's id from a `u16` (version 0) or `u32` field at `at`.
+fn item_id(data bytes, at int, wide bool) int
+    if wide
+        return data.u32_be(at)
+    data.u16_be(at)
+
+## The brands, size, bit depth, chroma format and alpha of an AVIF file, read from its boxes (std.avif.2).
+pub fn info(data bytes) Info ! AvifError
+    found := brands(data)
+    if found == ""
+        return bad(AvifKind.NotAvif, "the data has no ftyp box naming avif or avis")
+    top := children(data, 0, data.len())?
+    m := find(top, "meta") else return bad(AvifKind.BadImage, "there is no meta box")
+    inner := children(data, m.body + 4, m.end)?
+    pitm := find(inner, "pitm") else return bad(AvifKind.BadImage, "there is no pitm box")
+    primary := item_id(data, pitm.body + 4, data[pitm.body].to_int() != 0)
+    iprp := find(inner, "iprp") else return bad(AvifKind.BadImage, "there is no iprp box")
+    parts := children(data, iprp.body, iprp.end)?
+    ipco := find(parts, "ipco") else return bad(AvifKind.BadImage, "there is no ipco box")
+    ipma := find(parts, "ipma") else return bad(AvifKind.BadImage, "there is no ipma box")
+    mut props := List[Prop]()
+    for b in children(data, ipco.body, ipco.end)?
+        props.push(Prop(kind: b.kind, body: b.body, end: b.end))
+    # item id -> the properties associated with it
+    version := data[ipma.body].to_int()
+    flags := data[ipma.body + 3].to_int()
+    count := data.u32_be(ipma.body + 4)
+    mut at := ipma.body + 8
+    mut assoc := Map[int, List[int]]()
+    for _ in 0..count
+        if at + 3 > ipma.end
+            return bad(AvifKind.Truncated, "the ipma box ends inside an entry")
+        id := item_id(data, at, version != 0)
+        at += if version != 0 then 4 else 2
+        n := data[at].to_int()
+        at += 1
+        mut list := List[int]()
+        for _ in 0..n
+            if (flags & 1) != 0
+                list.push(data.u16_be(at) & 32767)
+                at += 2
+            else
+                list.push(data[at].to_int() & 127)
+                at += 1
+        assoc[id] = list
+    # the references: kind -> (from, to) pairs
+    mut auxl := List[(int, int)]()
+    mut dimg := List[(int, int)]()
+    iref := find(inner, "iref")
+    if iref != none
+        r := iref else return bad(AvifKind.BadImage, "there is no iref box")
+        wide := data[r.body].to_int() != 0
+        w := if wide then 4 else 2
+        for b in children(data, r.body + 4, r.end)?
+            from := item_id(data, b.body, wide)
+            n := data.u16_be(b.body + w)
+            for i in 0..n
+                to := item_id(data, b.body + w + 2 + i * w, wide)
+                if b.kind == "auxl"
+                    auxl.push((from, to))
+                elif b.kind == "dimg"
+                    dimg.push((from, to))
+    mut width := 0
+    mut height := 0
+    mut have_size := false
+    mut av1c := -1
+    for p in assoc.get(primary) else []
+        pr := props.get(p - 1) else continue
+        if pr.kind == "ispe" and pr.end - pr.body >= 12
+            width = data.u32_be(pr.body + 4)
+            height = data.u32_be(pr.body + 8)
+            have_size = true
+        elif pr.kind == "av1C"
+            av1c = pr.body
+    if not have_size
+        return bad(AvifKind.BadImage, "the primary item has no ispe property")
+    if av1c < 0
+        # a grid or other derived image: the codec configuration is on its first input
+        for pair in dimg
+            if pair.0 == primary and av1c < 0
+                for p in assoc.get(pair.1) else []
+                    pr := props.get(p - 1) else continue
+                    if pr.kind == "av1C"
+                        av1c = pr.body
+    if av1c < 0
+        return bad(AvifKind.BadImage, "the primary item has no av1C property")
+    if width < 1 or height < 1
+        return bad(AvifKind.BadImage, "the size {width}x{height} is not positive")
+    b2 := data[av1c + 2].to_int()
+    depth := if (b2 & 32) != 0 then 12 elif (b2 & 64) != 0 then 10 else 8
+    ssx := (b2 >> 3) & 1
+    ssy := (b2 >> 2) & 1
+    chroma := if (b2 & 16) != 0 then "4:0:0" elif ssx == 1
+        and ssy == 1 then "4:2:0" elif ssx == 1 then "4:2:2" else "4:4:4"
+    mut alpha := false
+    for pair in auxl
+        if pair.1 == primary
+            for p in assoc.get(pair.0) else []
+                pr := props.get(p - 1) else continue
+                if pr.kind == "auxC"
+                    urn := data[pr.body + 4..pr.end].text()
+                    if urn.contains("alpha")
+                        alpha = true
+    Info(
+        width: width,
+        height: height,
+        depth: depth,
+        chroma: chroma,
+        alpha: alpha,
+        animated: found.split(" ").contains("avis"),
+    )
