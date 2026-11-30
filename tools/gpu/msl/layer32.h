@@ -273,28 +273,19 @@ kernel void fold_rows_f32(
     constant int &has_res [[buffer(12)]],
     OPS_ARGS)
 {
-    threadgroup float terms[32];
+    threadgroup float terms[E32_TREE_CAP];
     int row = int(gid);
-    float acc = 0.0f;
-    for (int g0 = 0; g0 < groups; g0 += 32) {
-        int g = g0 + int(lid);
-        float term = 0.0f;
-        if (g < groups) {
-            int at = (row * groups + g) * tw;
-            int a1 = planes == 3 ? sums[at + 1] : 0;
-            int a2 = planes == 3 ? sums[at + 2] : 0;
-            float s = e32_scale(sc[row * groups + g], 0);
-            float b = e32_scale(bi[row * groups + g], 0);
-            term = fold32_term(0, sums[at], a1, a2, s, b, sx[g], 0.0f, xs[g]);
-        }
-        terms[lid] = term;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lid == 0) {
-            int cnt = groups - g0 < 32 ? groups - g0 : 32;
-            for (int k = 0; k < cnt; k++) acc = acc + terms[k];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int g = int(lid); g < groups; g += 32) {
+        int at = (row * groups + g) * tw;
+        int a1 = planes == 3 ? sums[at + 1] : 0;
+        int a2 = planes == 3 ? sums[at + 2] : 0;
+        float s = e32_scale(sc[row * groups + g], 0);
+        float b = e32_scale(bi[row * groups + g], 0);
+        float term = fold32_term(0, sums[at], a1, a2, s, b, sx[g], 0.0f, xs[g]);
+        terms[g] = term;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc = e32_tree(terms, groups, lid, 32);
     if (lid == 0) {
         if (has_bias != 0) acc = acc + bias[row];
         if (has_res != 0) acc = res[row] + acc;
@@ -361,7 +352,6 @@ kernel void attn_softmax16_f32(
     OPS_ARGS)
 {
     threadgroup float red[64];
-    threadgroup float part[17];
     device float *s = sc + int(gid) * (maxn + hd * ((maxn + 15) / 16));
     float mx = -1.0e30f;
     for (int t = int(lid); t < n; t += 64) if (s[t] > mx) mx = s[t];
@@ -375,22 +365,7 @@ kernel void attn_softmax16_f32(
     mx = red[0];
     for (int t = int(lid); t < n; t += 64) s[t] = e32_exp(s[t] - mx);
     threadgroup_barrier(mem_flags::mem_device);
-    int body = (n / 16) * 16;
-    if (lid < 16) {
-        float acc = 0.0f;
-        for (int t = int(lid); t < body; t += 16) acc = acc + s[t];
-        part[lid] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lid == 0) {
-        float loc[16];
-        for (int l = 0; l < 16; l++) loc[l] = part[l];
-        float sum = body > 0 ? e32_halve16(loc) : 0.0f;
-        for (int t = body; t < n; t++) sum = sum + s[t];
-        part[16] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sum = part[16];
+    float sum = e32_tree_dev(s, n, lid, 64, red);
     for (int t = int(lid); t < n; t += 64) s[t] = s[t] / sum;
 }
 
@@ -552,7 +527,8 @@ kernel void NAME(                                                               
     int nr = rounds != 0 ? (groups + tpr - 1) / tpr : 1;                                                                \
     int run = rounds != 0 ? 1 : (groups + tpr - 1) / tpr;                                                               \
     bool alone = tpr == 1 && rounds == 0;                                                                               \
-    float acc = 0.0f;                                                                                                   \
+    E32Acc acc;                                                                                                         \
+    e32_acc_init(acc);                                                                                                  \
     for (int r = 0; r < nr; r++) {                                                                                      \
         int base = r * span;                                                                                            \
         int lim = base + span < groups ? base + span : groups;                                                          \
@@ -578,7 +554,7 @@ kernel void NAME(                                                               
             float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);                                                \
             float term = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);                                      \
             if (alone)                                                                                                  \
-                acc = acc + term;                                                                                       \
+                e32_acc_push(acc, term);                                                                                \
             else                                                                                                        \
                 terms[rl * span + g - base] = term;                                                                     \
         }                                                                                                               \
@@ -588,13 +564,15 @@ kernel void NAME(                                                               
         if (t == 0 && live) {                                                                                           \
             int cnt = xp == 1 ? 1 : lim - base;                                                                         \
             for (int k = 0; k < cnt; k++)                                                                               \
-                acc = acc + terms[rl * span + k];                                                                       \
+                e32_acc_push(acc, terms[rl * span + k]);                                                                \
         }                                                                                                               \
         if (nr > 1)                                                                                                     \
             threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
     }                                                                                                                   \
-    if (t == 0 && live)                                                                                                 \
-        out[row] = has_res != 0 ? res[row] + acc : acc;                                                                 \
+    if (t == 0 && live) {                                                                                               \
+        float total = e32_acc_done(acc);                                                                                \
+        out[row] = has_res != 0 ? res[row] + total : total;                                                             \
+    }                                                                                                                   \
 }
 LAYER32_PRODUCT(product_u4i8_f32_c32, 32)
 LAYER32_PRODUCT(product_u4i8_f32_c64, 64)

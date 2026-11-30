@@ -1,0 +1,105 @@
+## `ldot4` whose unsigned operand is masked or shifted to at most 127 may use `vpmaddubsw` (compiler/mir/laneranges.ail, #1639):
+## the sums equal the loop written out, for extreme weights and activations, and for masks of 128 and 255 that keep the
+## widening form. Each kernel has its constants written out so the bound is known where the `ldot4` is.
+
+fn k_m15(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        u := lane.U8x32.load(w, i).bit_and(lane.U8x32.splat(15))
+        acc = u.dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn k_m63(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        u := lane.U8x32.load(w, i).bit_and(lane.U8x32.splat(63))
+        acc = u.dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn k_m127(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        u := lane.U8x32.load(w, i).bit_and(lane.U8x32.splat(127))
+        acc = u.dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn k_m128(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        u := lane.U8x32.load(w, i).bit_and(lane.U8x32.splat(128))
+        acc = u.dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn k_m255(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        u := lane.U8x32.load(w, i).bit_and(lane.U8x32.splat(255))
+        acc = u.dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn k_s1(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        u := lane.U8x32.load(w, i).shr(1).bit_and(lane.U8x32.splat(255))
+        acc = u.dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn k_s4(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        u := lane.U8x32.load(w, i).shr(4).bit_and(lane.U8x32.splat(255))
+        acc = u.dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn k_s5(w bytes, x bytes, n int) int
+    mut acc := lane.I32x8.splat(0)
+    mut i := 0
+    while i < n
+        u := lane.U8x32.load(w, i).shr(5).bit_and(lane.U8x32.splat(255))
+        acc = u.dot4_u8i8(lane.I8x32.load(x, i), acc)
+        i += 32
+    acc.sum()
+
+fn want(w bytes, x bytes, n int, mask int, shift int) int
+    mut t := 0
+    for i in 0..n
+        t += ((w.u8(i) >> shift) & mask) * x.i8(i)
+    t
+
+fn fill(n int, seed int, hi bool) bytes
+    mut xs := List[u8]()
+    mut s := seed
+    for k in 0..n
+        s = (s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)) & 0x7fffffffffffffff
+        v := (s >> 24) % 256
+        # every third byte is an extreme: 255 or 128 for weights, 128 (-128) or 127 for activations
+        e := if hi then 255 - (k / 3) % 2 * 127 else 128 - (k / 3) % 2
+        xs.push_u8(if k % 3 == 0 then e else v)
+    bytes.from_list(xs)
+
+fn main()
+    n := 4096
+    w := fill(n, 1, true)
+    x := fill(n, 2, false)
+    print("m15: {k_m15(w, x, n) == want(w, x, n, 15, 0)}")
+    print("m63: {k_m63(w, x, n) == want(w, x, n, 63, 0)}")
+    print("m127: {k_m127(w, x, n) == want(w, x, n, 127, 0)}")
+    print("m128: {k_m128(w, x, n) == want(w, x, n, 128, 0)}")
+    print("m255: {k_m255(w, x, n) == want(w, x, n, 255, 0)}")
+    print("s1: {k_s1(w, x, n) == want(w, x, n, 255, 1)}")
+    print("s4: {k_s4(w, x, n) == want(w, x, n, 255, 4)}")
+    print("s5: {k_s5(w, x, n) == want(w, x, n, 255, 5)}")

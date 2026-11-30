@@ -29,8 +29,8 @@ static inline float e32_exp(float x) {
     return y * e32_pow2(int(fx));
 }
 
-// RMSNorm (std.gpu.25): y[i] = x[i] * k * w[i], k = 1 / sqrt(ss / n + eps); mode 0 sums x[i] * x[i] in order, mode 1 in the
-// dot order of 16 lanes. One threadgroup of 64.
+// RMSNorm (std.gpu.25): y[i] = x[i] * k * w[i], k = 1 / sqrt(ss / n + eps); mode 0 sums x[i] * x[i] in order, mode 1 as the tree
+// of std.gpu.42. One threadgroup of 64.
 kernel void rms_f32(
     device const float *x [[buffer(0)]],
     device const float *w [[buffer(1)]],
@@ -42,7 +42,6 @@ kernel void rms_f32(
 {
     threadgroup float sq[4096];
     threadgroup float part[17];
-    threadgroup float kk[1];
     float eps = as_type<float>(eps_bits);
     if (n <= 4096) {
         float k = rms32_k(x, n, eps, mode, lid, 64, sq, part);
@@ -50,30 +49,22 @@ kernel void rms_f32(
         return;
     }
     // Longer than the threadgroup's memory: the squares go through y.
-    int body = (n / 16) * 16;
     for (int j = int(lid); j < n; j += 64) y[j] = x[j] * x[j];
     threadgroup_barrier(mem_flags::mem_device);
-    if (mode == 1 && lid < 16) {
-        float acc = 0.0f;
-        for (int j = int(lid); j < body; j += 16) acc = acc + y[j];
-        part[lid] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lid == 0) {
-        float ss;
-        if (mode == 1) {
-            float loc[16];
-            for (int l = 0; l < 16; l++) loc[l] = part[l];
-            ss = e32_halve16(loc);
-            for (int j = body; j < n; j++) ss = ss + y[j];
-        } else {
-            ss = 0.0f;
-            for (int j = 0; j < n; j++) ss = ss + y[j];
+    float ss;
+    if (mode == 1) {
+        ss = e32_tree_dev(y, n, lid, 64, sq);
+    } else {
+        if (lid == 0) {
+            float acc = 0.0f;
+            for (int j = 0; j < n; j++) acc = acc + y[j];
+            part[16] = acc;
         }
-        kk[0] = 1.0f / f32_sqrt(ss / float(n) + eps);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ss = part[16];
     }
+    float k = 1.0f / f32_sqrt(ss / float(n) + eps);
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    float k = kk[0];
     for (int j = int(lid); j < n; j += 64) y[j] = x[j] * k * w[j];
 }
 
@@ -203,7 +194,6 @@ kernel void attn_softmax_f32(
     OPS_ARGS)
 {
     threadgroup float red[64];
-    threadgroup float sumbuf[1];
     device float *s = sc + int(gid) * (maxn + hd * ((maxn + 15) / 16));
     float mx = -1.0e30f;
     for (int t = int(lid); t < n; t += 64) if (s[t] > mx) mx = s[t];
@@ -217,13 +207,7 @@ kernel void attn_softmax_f32(
     mx = red[0];
     for (int t = int(lid); t < n; t += 64) s[t] = e32_exp(s[t] - mx);
     threadgroup_barrier(mem_flags::mem_device);
-    if (lid == 0) {
-        float sum = 0.0f;
-        for (int t = 0; t < n; t++) sum = sum + s[t];
-        sumbuf[0] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-    float sum = sumbuf[0];
+    float sum = e32_tree_dev(s, n, lid, 64, red);
     for (int t = int(lid); t < n; t += 64) s[t] = s[t] / sum;
 }
 
@@ -317,32 +301,23 @@ kernel void fold_f32(
     constant int &sfmt [[buffer(18)]],
     OPS_ARGS)
 {
-    threadgroup float terms[32];
+    threadgroup float terms[E32_TREE_CAP];
     int idx = int(gid);
     int lane = idx % lanes;
     int row = idx / lanes;
-    float acc = 0.0f;
-    for (int g0 = 0; g0 < groups; g0 += 32) {
-        int g = g0 + int(lid);
-        float term = 0.0f;
-        if (g < groups) {
-            int at = (row * groups + g) * tw + lane;
-            float sxg = sx[lane * groups + g];
-            float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
-            float b = mode == 2 || mode == 3 ? 0.0f : e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
-            int a1 = mode == 1 || mode == 3 ? 0 : sums[pstride + at];
-            int a2 = mode == 0 || mode == 2 ? sums[2 * pstride + at] : 0;
-            float cxg = mode == 1 || mode == 3 ? cx[lane * groups + g] : 0.0f;
-            float xsg = mode <= 1 ? xs[lane * groups + g] : 0.0f;
-            term = fold32_term(mode, sums[at], a1, a2, s, b, sxg, cxg, xsg);
-        }
-        terms[lid] = term;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lid == 0) {
-            int cnt = groups - g0 < 32 ? groups - g0 : 32;
-            for (int k = 0; k < cnt; k++) acc = acc + terms[k];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int g = int(lid); g < groups; g += 32) {
+        int at = (row * groups + g) * tw + lane;
+        float sxg = sx[lane * groups + g];
+        float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
+        float b = mode == 2 || mode == 3 ? 0.0f : e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
+        int a1 = mode == 1 || mode == 3 ? 0 : sums[pstride + at];
+        int a2 = mode == 0 || mode == 2 ? sums[2 * pstride + at] : 0;
+        float cxg = mode == 1 || mode == 3 ? cx[lane * groups + g] : 0.0f;
+        float xsg = mode <= 1 ? xs[lane * groups + g] : 0.0f;
+        float term = fold32_term(mode, sums[at], a1, a2, s, b, sxg, cxg, xsg);
+        terms[g] = term;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc = e32_tree(terms, groups, lid, 32);
     if (lid == 0) out[idx] = acc;
 }

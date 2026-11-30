@@ -79,7 +79,7 @@ static void u4i8(const uchar *w, const signed char *xt, int *out, int rb, int g,
 }
 
 // The fused product of tools/gpu/msl/fused32.h (std.gpu.37) for one lane, written out: its integer sums are exact in any
-// order, and the terms are `fold32_term`'s, added in group order.
+// order, and the terms are `fold32_term`'s, summed as the tree of std.gpu.42.
 static void fold_u4i8_rows(std::vector<uchar *> &b, std::vector<int> &c, uint rows) {
     int groups = c[0], lanes = c[1], mode = c[2], soff = c[3], srow = c[4], sgrp = c[5], boff = c[6], brow = c[7], bgrp = c[8];
     int sfmt = c[9], r0 = c[10], rb = c[11], gb = c[12];
@@ -89,7 +89,8 @@ static void fold_u4i8_rows(std::vector<uchar *> &b, std::vector<int> &c, uint ro
     const float *sx = (float *)b[6], *cx = (float *)b[7], *xs = (float *)b[8];
     float *out = (float *)b[9];
     for (uint row = 0; row < rows; row++) {
-        float acc = 0.0f;
+        E32Acc acc;
+        e32_acc_init(acc);
         for (int g = 0; g < groups; g++) {
             const uchar *wp = b[0] + (size_t)(row + r0) * rb + (size_t)g * gb;
             int a[3] = {0, 0, 0};
@@ -97,9 +98,9 @@ static void fold_u4i8_rows(std::vector<uchar *> &b, std::vector<int> &c, uint ro
                 for (int k = 0; k < gb; k++) a[pl] += (wp[k] & 15) * x[pl][g * 2 * gb + k] + (wp[k] >> 4) * x[pl][g * 2 * gb + gb + k];
             float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
             float bb = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
-            acc = acc + fold32_term(mode, a[0], a[1], a[2], s, bb, sx[g], cx[g], xs[g]);
+            e32_acc_push(acc, fold32_term(mode, a[0], a[1], a[2], s, bb, sx[g], cx[g], xs[g]));
         }
-        out[row] = acc;
+        out[row] = e32_acc_done(acc);
     }
 }
 
