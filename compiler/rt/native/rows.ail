@@ -398,11 +398,12 @@ fn rows_u4i8(
         store64(yq, load64(yq) + (b - a) * k)
         a = b
 
-## Whether the fused kernels of `rows4_run` are assembled on this target and CPU: x86-64 with AVX-VNNI (the `vpdpbusd` of
-## `rt.vec_blk_u4i8_1_dp`). `vec_rows4_ok` is assembled on x86-64 to return 1; this body (0) is what any other target runs.
+## Whether the fused kernels of `rows4_run` and `rows4k_run` are assembled on this target and CPU: x86-64 with AVX-VNNI (the
+## `vpdpbusd` of `rt.vec_blk_u4i8_1_dp`, compiler/x64/kernels_rows4.ail) or ARM64 with the dot product (`sdot`,
+## compiler/a64/kernels_rows4.ail). `vec_rows4_ok` is assembled on both to return 1; this body (0) is what any other target
+## runs. `AIL_ROWS4=0` in the environment turns them off (`rows4_on`, rt/native/bdp.ail), for timing.
 fn rows4_ok() bool
-    t := target()
-    (t == 0 or t == 3) and dp_ok() and not dp_z() and vec_rows4_ok() == 1
+    dp_ok() and not dp_z() and rows4_on() and vec_rows4_ok() == 1
 
 fn vec_rows4_ok() int
     0
@@ -913,7 +914,7 @@ fn lanes_ok(xt str, rb int, g int) bool
     n == 32 + 16 * rb * ((t * planes + 7) / 8)
 
 ## `rows_u4i8` for the `t` tokens of `xt` from `block_i8_lanes` (kksimp/ail#1799): four rows at a time in one kernel where it is
-## assembled (x86-64 with AVX-VNNI, groups a row a multiple of 4), the rest in `rows4k_def`. The weights of four rows are read and
+## assembled (`rows4_ok`: x86-64 with AVX-VNNI, ARM64 with `sdot`; groups a row a multiple of 4), the rest in `rows4k_def`. The weights of four rows are read and
 ## split once a pass and every token's lanes are dotted against them; per group and row, each token's term is the one of
 ## `rows_u4i8` alone, added in group order, every multiply and add on its own: a token gets the bits it gets alone.
 fn rows4k_run(
