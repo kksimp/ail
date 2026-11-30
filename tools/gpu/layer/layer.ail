@@ -1322,7 +1322,7 @@ fn Plan.matf(mut self, name str, m Mat) DevMat
 
 ## A product as one job: the fused integer dot and fold of `std.gpu.quant` (std.gpu.37), mode 0 over three digits or
 ## mode 1 over one.
-fn Plan.fproduct(mut self, what str, m DevMat, p Planes, out int, group int, planes int, tpr int)
+fn Plan.fproduct(mut self, what str, m DevMat, p Planes, out int, group int, planes int, lay int)
     groups := m.cols / group
     mut consts := [
         groups,
@@ -1339,16 +1339,38 @@ fn Plan.fproduct(mut self, what str, m DevMat, p Planes, out int, group int, pla
         m.cols / 2,
         group / 2,
     ]
-    if tpr > 0
-        consts.push(tpr)
+    if lay == 0
+        self.step(
+            "product {what}",
+            "fold_u4i8",
+            [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out],
+            consts,
+            m.rows * 32,
+            32,
+        )
+        return
+    # The layout code of `layout`: threads a row, threads a group, rows a threadgroup, the experiment.
+    split := lay / 1000 % 100
+    threads := if split > 0 then groups * split else lay % 1000
+    rpt := (lay / 100000 % 100).max(1).min(1024 / threads.max(groups))
+    consts.push(threads)
+    consts.push(split)
+    consts.push(rpt)
+    consts.push(m.rows)
+    consts.push(lay / 10000000)
     self.step(
         "product {what}",
-        if tpr > 0 then "product_u4i8_f32" else "fold_u4i8",
+        "product_u4i8_f32",
         [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out],
         consts,
-        m.rows * (if tpr > 0 then tpr else 32),
-        if tpr > 0 then tpr else 32,
+        (m.rows + rpt - 1) / rpt * rpt * threads,
+        rpt * threads,
     )
+
+## The layout of `Kernels32.product` as one number (0 is `fold_u4i8`): `tpr` threads a row, or `split` threads a group
+## where that is not 0, `rpt` rows a threadgroup, and the timing experiment `xp` of the kernel.
+fn layout(tpr int, split int, rpt int, xp int) int
+    tpr + 1000 * split + 100000 * rpt + 10000000 * xp
 
 ## `Plan.tlayer` with the fused jobs.
 fn Plan.flayer(
@@ -1562,8 +1584,10 @@ fn token_variants() List[Variant]
         Variant(name: "plain", fused: false, planes: 3, tpr: 0),
         Variant(name: "fused", fused: true, planes: 3, tpr: 0),
         Variant(name: "fused1", fused: true, planes: 1, tpr: 0),
-        Variant(name: "fused-t1", fused: true, planes: 3, tpr: 1),
-        Variant(name: "fused1-t2", fused: true, planes: 1, tpr: 2),
+        Variant(name: "fused-t1", fused: true, planes: 3, tpr: layout(1, 0, 1, 0)),
+        Variant(name: "fused1-t2r3", fused: true, planes: 1, tpr: layout(2, 0, 3, 0)),
+        Variant(name: "fused-s2r4", fused: true, planes: 3, tpr: layout(0, 2, 4, 0)),
+        Variant(name: "fused1-s4", fused: true, planes: 1, tpr: layout(0, 4, 1, 0)),
     ]
 
 fn small_token(fused bool, planes int, tpr int) TokCfg
@@ -1601,7 +1625,7 @@ fn token_bench(pos int, layers int, variant str, tpr int) !
     )
     t0 := time.mono_ns()
     tk := make_token(tc)
-    how := if tpr > 0 then "{tpr} threads a row" else "fold_u4i8"
+    how := if tpr > 0 then "layout {tpr % 1000} threads a row, {tpr / 1000 % 100} a group, {tpr / 100000 % 100} rows a threadgroup, experiment {tpr / 10000000}" else "fold_u4i8"
     print("token ({variant}, {tc.planes} digits, {how}): {layers} layers and the head at position {pos}; built in {ms(time.mono_ns() - t0)} ms; plain CPU reference {ms(tk.cpu_ns)} ms (one core)")
     dev := gpu.open() else
         print("layer: no metal")
@@ -1801,10 +1825,15 @@ fn main() !
             (args.get(1) else "255").to_int() else 255,
             (args.get(2) else "28").to_int() else 28,
             args.get(3) else "fused",
-            (args.get(4) else "0").to_int() else 0,
+            layout(
+                (args.get(4) else "0").to_int() else 0,
+                (args.get(5) else "0").to_int() else 0,
+                (args.get(6) else "0").to_int() else 0,
+                (args.get(7) else "0").to_int() else 0,
+            ),
         )?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else
-        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW]]]]")
+        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [THREADS_A_GROUP [ROWS_A_THREADGROUP [EXPERIMENT]]]]]]]")
         io.exit(2)

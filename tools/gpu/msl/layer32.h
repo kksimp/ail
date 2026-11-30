@@ -351,13 +351,14 @@ kernel void rope_qkv_f32(
 }
 
 #ifdef __METAL_VERSION__
-// The integer sum of one group of packed 4-bit weights (`gw` words at `wp`) against its activation bytes (the words at
-// `xt`: the low nibbles' first, then the high nibbles'): `block_u4i8`'s sum, exact in any order.
-static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uint gw) {
+// The integer sum of words `wa` to `wz` of one group of packed 4-bit weights (`gw` words at `wp`) against its activation
+// bytes (the words at `xt`: the low nibbles' first, then the high nibbles'): a part of `block_u4i8`'s sum, exact in any order.
+static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uint gw, uint wa, uint wz) {
     int total = 0;
-    for (uint k0 = 0; k0 < gw; k0 += 4u) {
+    for (uint k0 = wa; k0 < wz; k0 += 4u) {
         short4 s = short4(0);
-        for (uint k = k0; k < k0 + 4u; k++) {
+        uint k1 = k0 + 4u < wz ? k0 + 4u : wz;
+        for (uint k = k0; k < k1; k++) {
             uint wv = wp[k];
             s += short4(as_type<uchar4>(wv & 0x0F0F0F0Fu)) * short4(as_type<char4>(xt[k]))
                + short4(as_type<uchar4>((wv >> 4) & 0x0F0F0F0Fu)) * short4(as_type<char4>(xt[gw + k]));
@@ -367,11 +368,16 @@ static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uin
     return total;
 }
 
-// A one-token product with its fold (std.gpu.21): `fold_u4i8` of fused32.h for one lane, with the threads of a row a
-// choice of the caller. A threadgroup of `tpr` threads is one row; thread t forms the terms of a run of
-// ceil(groups / tpr) groups with `fold32_term`, and thread 0 adds all the terms in group order from 0.0f, so the bits
-// are `fold_u4i8`'s. With `tpr` 1 the one thread adds as it goes and nothing is shared. Buffers and the first 13
-// constants are `fold_u4i8`'s (lanes is 1); `groups` is at most 512.
+// A one-token product with its fold (std.gpu.21): `fold_u4i8` of fused32.h for one lane, with the layout of the threads
+// a choice of the caller. A threadgroup is `rpt` rows of `tpr` threads (at most 1024 threads): thread `lid` is thread
+// `lid % tpr` of row `gid * rpt + lid / tpr`.
+//   split 0: thread t forms the terms of a run of ceil(groups / tpr) groups.
+//   split 1, 2 or 4 (tpr = groups * split): thread t sums part `t % split` of group `t / split` (integers, exact), and
+//     the group's first thread adds the parts and forms the term.
+// Every term is `fold32_term`'s, and the row's first thread adds them in group order from 0.0f, so the bits are
+// `fold_u4i8`'s whatever the layout. Buffers and the first 13 constants are `fold_u4i8`'s (lanes is 1); `groups` is at
+// most 1024 / rpt. `xp` is 0; 1 and 2 are timing experiments with wrong numbers (1: the terms are not added, 2: the
+// weights are not read).
 kernel void product_u4i8_f32(
     device const uchar *w [[buffer(0)]],
     device const uint *x0 [[buffer(1)]],
@@ -397,42 +403,83 @@ kernel void product_u4i8_f32(
     constant int &rb [[buffer(21)]],
     constant int &gb [[buffer(22)]],
     constant int &tpr [[buffer(23)]],
+    constant int &split [[buffer(24)]],
+    constant int &rpt [[buffer(25)]],
+    constant int &rows [[buffer(26)]],
+    constant int &xp [[buffer(27)]],
     uint lid [[thread_position_in_threadgroup]],
     uint gid [[threadgroup_position_in_grid]])
 {
-    threadgroup float terms[512];
-    int row = int(gid);
-    int run = (groups + tpr - 1) / tpr;
-    int ga = int(lid) * run;
-    int gz = ga + run < groups ? ga + run : groups;
+    threadgroup float terms[1024];
+    threadgroup int parts[3 * 1024];
+    int rl = int(lid) / tpr;
+    int t = int(lid) % tpr;
+    int row = int(gid) * rpt + rl;
+    bool live = row < rows;
     uint gw = uint(gb) / 4u;
-    float acc = 0.0f;
-    for (int g = ga; g < gz; g++) {
-        device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));
-        uint c0 = uint(g) * 2u * gw;
-        int a0 = layer32_u4i8(wp, x0 + c0, gw);
+    if (split > 0) {
+        int g = t / split;
+        int sub = t % split;
+        int a0 = 0;
         int a1 = 0;
         int a2 = 0;
-        if (mode == 0) {
-            a1 = layer32_u4i8(wp, x1 + c0, gw);
-            a2 = layer32_u4i8(wp, x2 + c0, gw);
+        device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));
+        uint c0 = uint(g) * 2u * gw;
+        if (live && g < groups && xp != 2) {
+            uint wa = uint(sub) * gw / uint(split);
+            uint wz = uint(sub + 1) * gw / uint(split);
+            a0 = layer32_u4i8(wp, x0 + c0, gw, wa, wz);
+            if (mode == 0) {
+                a1 = layer32_u4i8(wp, x1 + c0, gw, wa, wz);
+                a2 = layer32_u4i8(wp, x2 + c0, gw, wa, wz);
+            }
         }
-        float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
-        float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
-        float term = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);
-        if (tpr == 1)
-            acc = acc + term;
-        else
-            terms[g] = term;
-    }
-    if (tpr == 1) {
-        out[row] = acc;
-        return;
+        if (split > 1) {
+            parts[3 * int(lid)] = a0;
+            parts[3 * int(lid) + 1] = a1;
+            parts[3 * int(lid) + 2] = a2;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sub == 0) {
+                for (int k = 1; k < split; k++) {
+                    a0 += parts[3 * (int(lid) + k)];
+                    a1 += parts[3 * (int(lid) + k) + 1];
+                    a2 += parts[3 * (int(lid) + k) + 2];
+                }
+            }
+        }
+        if (sub == 0 && live && g < groups) {
+            float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
+            float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
+            terms[rl * groups + g] = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);
+        }
+    } else {
+        int run = (groups + tpr - 1) / tpr;
+        int ga = t * run;
+        int gz = ga + run < groups ? ga + run : groups;
+        for (int g = ga; g < gz && live; g++) {
+            device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));
+            uint c0 = uint(g) * 2u * gw;
+            int a0 = 0;
+            int a1 = 0;
+            int a2 = 0;
+            if (xp != 2) {
+                a0 = layer32_u4i8(wp, x0 + c0, gw, 0u, gw);
+                if (mode == 0) {
+                    a1 = layer32_u4i8(wp, x1 + c0, gw, 0u, gw);
+                    a2 = layer32_u4i8(wp, x2 + c0, gw, 0u, gw);
+                }
+            }
+            float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
+            float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
+            terms[rl * groups + g] = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (lid == 0) {
-        for (int g = 0; g < groups; g++)
-            acc = acc + terms[g];
+    if (t == 0 && live) {
+        float acc = 0.0f;
+        int cnt = xp == 1 ? 1 : groups;
+        for (int g = 0; g < cnt; g++)
+            acc = acc + terms[rl * groups + g];
         out[row] = acc;
     }
 }

@@ -240,11 +240,32 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
                 fs,
                 0,
             )])?
-            for tpr in [1, 2, 4, 8, 16, 32]
-                dev.run_all([k32.product(gbufs, rows, groups, mode, groups * gb, gb, fs, tpr)])?
+            for lay in [
+                (1, 0, 1),
+                (4, 0, 1),
+                (32, 0, 1),
+                (8, 0, 2),
+                (32, 0, 4),
+                (0, 1, 1),
+                (0, 2, 3),
+                (0, 4, 4),
+            ]
+                tpr, split, rpt := lay
+                dev.run_all([k32.product(
+                    gbufs,
+                    rows,
+                    groups,
+                    mode,
+                    groups * gb,
+                    gb,
+                    fs,
+                    tpr,
+                    split,
+                    rpt,
+                )])?
                 assert(
                     got.read_f32(rows) == want.read_f32(rows),
-                    "product differs: {groups} groups, mode {mode}, {tpr} threads a row",
+                    "product differs: {groups} groups, mode {mode}, layout {tpr} {split} {rpt}",
                 )
 
 fn main() ! gpu.GpuError

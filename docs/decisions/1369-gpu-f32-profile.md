@@ -88,7 +88,15 @@ without its products takes 15.6 ms: the products are 33 of the 48 ms, 1.5 GMAC a
 alone measured 131. A row of the usual products has 24 groups, so a threadgroup of 32 gives a thread 64 weights and then
 two barriers. `k32.product` is the same product with the threads of a row a constant (1 to 32; with 1 nothing is shared
 and there is no barrier), and `layer.ail token POS LAYERS FORM THREADS` times a token with it, by product (q, k, v;
-output; gate and up; down; head). Its Mac times are not measured yet.
+output; gate and up; down; head).
+
+**Sixth run: threads a row (2026-11-30, 8c9c90fb).** One digit, position 255, bits equal in every setting: 1 thread a row
+378 ms, 2 213, 4 117, 8 73.3, 32 45.4 (22.0 tokens a second), `fold_u4i8` 47.2. A thread's own speed is the limit, not
+the barriers: the time falls with every thread added, and at 32 a row only 24 work (a row has 24 groups). So
+`k32.product` also takes `split` (1, 2 or 4 threads a group: the parts of a group's integer sum are exact, so the bits
+stay) and `rpt` (rows a threadgroup, which the fused kernels of ADR 1371 found worth 12 to 28% on the head), and the
+kernel has two timing probes with wrong numbers (the terms not added; the weights not read) to say what the ordered sum
+and the memory cost. Not measured yet.
 
 ## Rejected alternatives
 
