@@ -112,8 +112,9 @@ kernel void pack_tok_f32(
 }
 
 // ---- std.gpu.29: the finished floats of a product of `ntok` tokens from the sums of `u4i8` with `planes * ntok` lanes: `fold_f32`
-// in mode 0 (`planes` 3 or 1, `pstride` `ntok`), the bias (when `hasb`) added after the sum as `add_f32` adds it, and the
-// output token-major (`out[t * rows + row]`). Threadgroups of 32, one per (row, token).
+// in mode 0 (`planes` 3 or 1, `pstride` `ntok`), the groups added in order from 0.0f, the bias (when `hasb`) added after
+// the sum as `add_f32` adds it, and the output token-major (`out[t * rows + row]`). One thread a (row, token), the token the
+// fastest index so a SIMD group reads adjacent sums; the order of the additions is the one-token fold's, which is the CPU's.
 kernel void fold_tok_f32(
     device const int *sums [[buffer(0)]],
     device const ushort *sc [[buffer(1)]],
@@ -130,34 +131,23 @@ kernel void fold_tok_f32(
     constant int &planes [[buffer(12)]],
     OPS_ARGS)
 {
-    threadgroup float terms[32];
-    int idx = int(gid);
-    int lane = idx % ntok;
-    int row = idx / ntok;
+    int lane = int(i) % ntok;
+    int row = int(i) / ntok;
+    if (row >= rows) return;
     int tw = planes * ntok;
     float acc = 0.0f;
-    for (int g0 = 0; g0 < groups; g0 += 32) {
-        int g = g0 + int(lid);
-        float term = 0.0f;
-        if (g < groups) {
-            int at = (row * groups + g) * tw + lane;
-            float sxg = sx[lane * groups + g];
-            float s = e32_scale(sc[row * groups + g], sfmt);
-            float b = e32_scale(bi[row * groups + g], sfmt);
-            long v = long(sums[at]);
-            if (planes == 3) v += 256 * long(sums[ntok + at]) + 65536 * long(sums[2 * ntok + at]);
-            float fv = float(v);
-            term = s * sxg * fv + b * xs[lane * groups + g];
-        }
-        terms[lid] = term;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lid == 0) {
-            int cnt = groups - g0 < 32 ? groups - g0 : 32;
-            for (int k = 0; k < cnt; k++) acc = acc + terms[k];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int g = 0; g < groups; g++) {
+        int at = (row * groups + g) * tw + lane;
+        float sxg = sx[lane * groups + g];
+        float s = e32_scale(sc[row * groups + g], sfmt);
+        float b = e32_scale(bi[row * groups + g], sfmt);
+        long v = long(sums[at]);
+        if (planes == 3) v += 256 * long(sums[ntok + at]) + 65536 * long(sums[2 * ntok + at]);
+        float fv = float(v);
+        float term = s * sxg * fv + b * xs[lane * groups + g];
+        acc = acc + term;
     }
-    if (lid == 0) out[lane * rows + row] = hasb != 0 ? acc + bias[row] : acc;
+    out[lane * rows + row] = hasb != 0 ? acc + bias[row] : acc;
 }
 
 // ---- std.gpu.30: RoPE of the first `heads` heads of each token of a batch (the q and k heads of a stacked product, rows of

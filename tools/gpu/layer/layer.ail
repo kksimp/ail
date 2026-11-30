@@ -1814,8 +1814,8 @@ fn Plan.pmatvec(
         "fold_tok_f32",
         [sums, m.sc, m.bi, sx, xs, if bias >= 0 then bias else sx, out],
         [groups, ntok, m.rows, if bias >= 0 then 1 else 0, 0, planes],
-        m.rows * ntok * 32,
-        32,
+        m.rows * ntok,
+        0,
     )
 
 ## The packing of `ntok` tokens from row `tok0` of `x` and the product of the result: `out` is token-major.
@@ -1972,9 +1972,12 @@ fn make_prefill(tc TokCfg, ntok int, cpu bool) Token
         c.dim * gd,
         2 * c.ffn * gd,
         c.dim * (c.ffn / c.group),
-        tc.vocab * gd,
     ].max() else 0
-    psums := p.zero("prefill sums", biggest * tc.planes * ntok * 4)
+    # The head product is for the last token only (one lane).
+    psums := p.zero(
+        "prefill sums",
+        (biggest * ntok).max(tc.vocab * gd) * tc.planes * 4,
+    )
     mut xs := [to32(r.floats(c.dim, 2.0)) for _t in 0..ntok]
     mut xb := p.floats("x", to64(xs.flatten()))
     mut cpu_ns := 0

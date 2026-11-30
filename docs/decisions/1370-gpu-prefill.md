@@ -63,3 +63,12 @@ layer with both forms, no difference; changing the causal length in the attentio
 Not done: Mac timings (the job is `tools/gpu/layer/run.sh prefill`), the choice of batch size and chunking in ail-llm, a
 tiled attention for long prompts (the scores of a token still run in blocks of 4 positions), and the model-level accuracy check
 of ADR 1369. The kernels are Metal-only for now; Vulkan has no f32 profile.
+
+## Mac run 1 and what changed (2026-11-30)
+
+The first Mac run passed every bit check (8 tokens, 2 layers, both digit forms) but a 128-token, 28-layer, 3-digit batch failed with
+`std.gpu.3` (a 5.6 GB sums buffer): the head's 151,936 rows were sized for the whole batch though the head runs the last token only.
+The shared sums buffer is now `max(biggest layer product * ntok, head rows * 1 token) * planes * 4`. `fold_tok_f32` is one thread a
+(row, token) with the token as the fastest index (it was one 32-thread group a pair, mostly idle). The job script no longer stops at
+the first failed case. At 3 digits the product work is three times a token's, so about 45 tokens/s is the ceiling of that form; the
+1-digit form (scale from the maximum magnitude) runs the product once and is the fast path.

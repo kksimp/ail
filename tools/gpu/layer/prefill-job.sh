@@ -5,19 +5,19 @@
 # 3. a model-sized prefill, checked against the CPU on a short batch, then timed on longer ones, in both digit forms.
 # Prints only what is needed to judge it: a line a step, and the timing tables. Safe to run unattended (no network, no writes
 # outside the temp dir).
-set -euo pipefail
+set -uo pipefail
 cd "$(dirname "$0")/../../.."
 echo "== plans: replay and Metal"
-tools/gpu/layer/run.sh
+tools/gpu/layer/run.sh || echo "FAILED: plans"
 echo "== model-sized prefill, 3 digits then 1 digit: 8 tokens, 2 layers, checked against the CPU"
-./ail run tools/gpu/layer/layer.ail prefill 40 8 2 3 verify
-./ail run tools/gpu/layer/layer.ail prefill 40 8 2 1 verify
+./ail run tools/gpu/layer/layer.ail prefill 40 8 2 3 verify || echo "FAILED: verify"
+./ail run tools/gpu/layer/layer.ail prefill 40 8 2 1 verify || echo "FAILED: verify"
 echo "== model-sized prefill timings: 28 layers, no CPU check (positions 0, batch of 8, 32, 128)"
 for planes in 3 1; do
     for n in 8 32 128; do
-        ./ail run tools/gpu/layer/layer.ail prefill 0 "$n" 28 "$planes" nocheck
+        ./ail run tools/gpu/layer/layer.ail prefill 0 "$n" 28 "$planes" nocheck || echo "FAILED: prefill $n x $planes"
     done
 done
 echo "== the decode token for comparison (fused1 and fused, position 255)"
-./ail run tools/gpu/layer/layer.ail token 255 28 fused1
-./ail run tools/gpu/layer/layer.ail token 255 28 fused
+./ail run tools/gpu/layer/layer.ail token 255 28 fused1 || echo "FAILED: decode fused1"
+./ail run tools/gpu/layer/layer.ail token 255 28 fused || echo "FAILED: decode fused"
