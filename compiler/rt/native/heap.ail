@@ -170,6 +170,7 @@ fn heap_init(top int)
     if pages < 0
         fail(1, 0, 0)
     hset(H_PAGES, pages)
+    hr_init()
     hset(H_PMARK, pages + (size / PAGE + 1) * 8)
     # Windows commits what it reserves: no leaf pages there (`alloc_str`).
     if target() != 3
@@ -256,7 +257,16 @@ fn heap_pages_try(np int, tried int, zero int) int
     mut i := hint
     mut run := 0
     mut start := 0
-    if nofit == 0 or np < nofit
+    if hr_ready()
+        # The free-run index (heap_runs.ail): the lowest run that fits, else
+        # the run at the top, which new pages continue.
+        s := hr_take(np)
+        if s >= 0
+            start = s
+            run = np
+        else
+            run = hr_take_tail(top_i)
+    elif nofit == 0 or np < nofit
         # Whole spans are stepped over by their first page's count.
         mut lowest := -1
         while i < top_i and run < np

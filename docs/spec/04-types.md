@@ -1898,6 +1898,29 @@ fn main()
     print(xs.u32_le(0))                 # 151190017
 ```
 
+**type.bytes.49** — *(experimental)* `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` on a `List[float]` pack the activations
+`x` for the block product and return the digits as `bytes`; `group` is an even number from 2 to 65536 that divides `x.len()`
+(at most 2^27 numbers; otherwise it traps). `sx` is cleared and filled, and keeps its room. For each group, in order, the sum
+`sa` of the magnitudes (added in order) and the scale `s`. `pack_planes`: `s = sa / lim` with `lim = 33554431 / 15 - group / 2`
+(1.0 when `sa` is 0); `xi = (x * (1.0 / s)).round()` (`type.num.9`) is written as the digits `d0 + 256 * d1 + 65536 * d2`, each
+from -128 to 127, as in `std.gpu.17`; the result is the three planes of `d0`, `d1` and `d2` bytes, `x.len()` each, one after
+the other, a group's even inputs before its odd ones, so `result.block_i8(x.len())` is the `xt` of
+`type.bytes.24` for three tokens; `sx` holds the `x.len() / group` scales. `pack_i8`: `s` is the largest magnitude over 127.0
+(1.0 when it is 0), `xi` is as above (from -127 to 127), the result is the `xi` as `i8` bytes in the same order, and `sx` holds
+the scales followed by the `x.len() / group` corrections `7.5 * (sum - s * k)`, `sum` the group's inputs added in order and
+`k` the group's `xi` added. A NaN or an `xi` out of range traps as `to_int` does. The results are those of the loops the
+rule describes written out, on every target. *(ADR 1411)*
+
+```ail rules=type.bytes.49
+fn main()
+    mut sx := List[float]()
+    xs := [1.0, -2.0, 4.0, 0.0]
+    d := sx.pack_i8(xs, 4)
+    print(d.len())
+    print(sx.len())
+    print(d.i8(0))                      # 32: x[0] over the scale 4 / 127
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
