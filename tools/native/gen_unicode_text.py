@@ -50,6 +50,10 @@ EAW = ["N", "A", "H", "Na", "W", "F"]
 LB = ["AL", "BA", "BB", "BK", "CB", "CL", "CM", "CP", "CR", "EB", "EM", "EX", "GL", "H2", "H3", "HL",
       "HY", "ID", "IN", "IS", "JL", "JT", "JV", "LF", "NL", "NS", "NU", "OP", "PO", "PR", "QU", "RI",
       "SP", "SY", "WJ", "ZW", "ZWJ", "B2", "AK", "AP", "AS", "VF", "VI", "QP", "QF", "XP"]
+# Bidirectional classes (UAX #9, DerivedBidiClass.txt); L is the default and is not stored.
+BD = ["L", "R", "AL", "EN", "ES", "ET", "AN", "CS", "NSM", "BN", "B", "S", "WS", "ON", "LRE", "LRO", "RLE",
+      "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"]
+BD_LONG = {"Left_To_Right": "L", "Right_To_Left": "R", "Arabic_Letter": "AL", "European_Terminator": "ET"}
 # Word break classes (UAX #29); Other is the default. EXTPICT is Extended_Pictographic (rule WB3c)
 # and ALETTERPICT an ALetter that is also Extended_Pictographic.
 WB = ["Other", "CR", "LF", "Newline", "Extend", "ZWJ", "Regional_Indicator", "Format", "Katakana",
@@ -259,6 +263,35 @@ def read_wb(ucd, pict):
     return out
 
 
+def read_bidi(ucd):
+    """The Bidi_Class of every code point not L: the @missing defaults, then the listed ranges."""
+    out = {}
+    path = os.path.join(ucd, "DerivedBidiClass.txt")
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if line.startswith("# @missing:"):
+                rng, name = [p.strip() for p in line[len("# @missing:"):].split(";")]
+                lo, hi = code_range(rng)
+                for c in range(lo, hi + 1):
+                    out[c] = BD.index(BD_LONG[name])
+    for f in data_lines(path):
+        lo, hi = code_range(f[0])
+        v = BD.index(f[1].split()[0])
+        for c in range(lo, hi + 1):
+            out[c] = v
+    return {c: v for c, v in out.items() if v != 0}
+
+
+def read_brackets(ucd):
+    """code -> [paired code, 1 for an opening bracket and 2 for a closing one]."""
+    return {int(f[0], 16): [int(f[1], 16), 1 if f[2].split()[0] == "o" else 2]
+            for f in data_lines(os.path.join(ucd, "BidiBrackets.txt"))}
+
+
+def read_mirroring(ucd):
+    return {int(f[0], 16): [int(f[1].split()[0], 16)] for f in data_lines(os.path.join(ucd, "BidiMirroring.txt"))}
+
+
 # ---------------------------------------------------------------- tables
 
 
@@ -395,6 +428,9 @@ def build(ucd):
         "EMOJI": range_nums(ranges({c: 0 for c in read_emoji(ucd, "Emoji")}), with_value=False),
         "LB": range_nums(ranges(read_lb(ucd, gc, pict, eaw))),
         "WB": range_nums(ranges(read_wb(ucd, pict))),
+        "BIDI": range_nums(ranges(read_bidi(ucd))),
+        "BRACKET": map_nums(read_brackets(ucd)),
+        "MIRROR": map_nums(read_mirroring(ucd)),
     }
     return {k: encode(v) for k, v in tables.items()}
 
@@ -887,10 +923,11 @@ def write_module(path, enc):
     body = [f"## Written by tools/native/gen_unicode_text.py from the Unicode {VERSION} character",
             "## database. Do not edit; run the generator.",
             f'UNICODE_VERSION := "{VERSION}"']
-    for prefix, names in (("EAW", EAW), ("LB", LB), ("WB", WB)):
+    for prefix, names in (("EAW", EAW), ("LB", LB), ("WB", WB), ("BD", BD)):
         body.append(f"# {prefix} classes: " + (" ".join(names)))
         for i, n in enumerate(names):
             body.append(f"{prefix}_{n.upper()} := {i}")
+    body.append(f'BD_NAMES := "{" ".join(BD)}".split(" ")')
     for name, s in enc.items():
         body.append(f'T_{name} := "{s}"')
     with open(path, "w", encoding="utf-8") as f:
@@ -1055,6 +1092,158 @@ def write_segments_test(path, ucd):
         f.write(f"line breaks: {len(lines_)} lines, 0 failing\nword breaks: {len(words)} lines, 0 failing\n")
 
 
+# Every Nth line of BidiTest.txt (per directions bitset) and of BidiCharacterTest.txt goes into the AIL test;
+# the first lines of BidiCharacterTest.txt (the examples of UAX #9) go whole.
+BIDI_CLASS_STEP = 500
+BIDI_CHAR_STEP = 90
+BIDI_CHAR_HEAD = 120
+
+
+def bidi_class_cases(ucd):
+    levels, reorder, n = "", "", 0
+    out = []
+    with open(os.path.join(ucd, "BidiTest.txt"), encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("@Levels:"):
+                levels = line.split(":", 1)[1].strip()
+            elif line.startswith("@Reorder:"):
+                reorder = line.split(":", 1)[1].strip()
+            elif line.startswith("@"):
+                continue
+            else:
+                n += 1
+                if n % BIDI_CLASS_STEP == 0:
+                    classes, bits = [p.strip() for p in line.split(";")]
+                    out.append(";".join([classes, bits, levels, reorder]))
+    return out
+
+
+def bidi_char_cases(ucd):
+    out = []
+    with open(os.path.join(ucd, "BidiCharacterTest.txt"), encoding="utf-8") as f:
+        n = 0
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            n += 1
+            if n <= BIDI_CHAR_HEAD or n % BIDI_CHAR_STEP == 0:
+                out.append(line)
+    return out
+
+
+# One character of each class for BidiTest.txt, which lists classes.
+BIDI_SAMPLE = {"L": 0x61, "R": 0x5D0, "AL": 0x627, "EN": 0x30, "ES": 0x2B, "ET": 0x24, "AN": 0x660, "CS": 0x2C,
+               "NSM": 0x300, "BN": 0xAD, "B": 0x2029, "S": 0x9, "WS": 0x20, "ON": 0x21, "LRE": 0x202A,
+               "LRO": 0x202D, "RLE": 0x202B, "RLO": 0x202E, "PDF": 0x202C, "LRI": 0x2066, "RLI": 0x2067,
+               "FSI": 0x2068, "PDI": 0x2069}
+
+
+def write_bidi_test(path, ucd):
+    cls = bidi_class_cases(ucd)
+    chars = bidi_char_cases(ucd)
+    lines = [
+        "## std.unicode.13-18 against the Unicode " + VERSION + " conformance data: BidiTest.txt (every "
+        + str(BIDI_CLASS_STEP) + "th line, each in the directions it lists) and BidiCharacterTest.txt (its first "
+        + str(BIDI_CHAR_HEAD) + " lines, the examples of UAX #9, and every " + str(BIDI_CHAR_STEP) + "th after).",
+        "## The whole files run through `tools/native/unicode-text/bidi_conformance.ail`.",
+        "## Written by tools/native/gen_unicode_text.py. Do not edit; run the generator.",
+        "",
+        "## One character of each bidirectional class, for the lines of BidiTest.txt.",
+        "fn sample(name str) str",
+        "    code := match name",
+    ]
+    for name, cp in BIDI_SAMPLE.items():
+        lines.append(f'        "{name}" => {cp}')
+    lines += [
+        "        _ => 0x61",
+        "    \"{char.from_code(code) else ' '}\"",
+        "",
+        "fn text(hex str) str",
+        "    mut cs := List[char]()",
+        "    for w in hex.words()",
+        "        n := w.to_int(16) else 0",
+        "        cs.push(char.from_code(n) else ' ')",
+        "    cs.join(\"\")",
+        "",
+        "fn ints(xs List[int]) str",
+        "    [if x < 0 then \"x\" else \"{x}\" for x in xs].join(\" \")",
+        "",
+        "## The expected levels and the visual order of a case, or the first difference.",
+        "fn check(s str, dir unicode.BidiDir, want_levels str, want_order str) str",
+        "    levels := unicode.bidi_levels(s, dir)",
+        "    order := unicode.bidi_order(levels)",
+        "    if ints(levels) != want_levels",
+        "        return \"levels {ints(levels)}, want {want_levels}\"",
+        "    if ints(order) != want_order",
+        "        return \"order {ints(order)}, want {want_order}\"",
+        "    \"\"",
+        "",
+        "## The direction a test file numbers 0 (left to right), 1 (right to left) or 2 (automatic).",
+        "fn direction(n int) unicode.BidiDir",
+        "    match n",
+        "        0 => unicode.BidiDir.Ltr",
+        "        1 => unicode.BidiDir.Rtl",
+        "        _ => unicode.BidiDir.Auto",
+        "",
+        "fn paragraph_level(s str, dir unicode.BidiDir, given int) int",
+        "    if dir != unicode.BidiDir.Auto",
+        "        return given",
+        "    if unicode.bidi_direction(s) == unicode.BidiDir.Rtl then 1 else 0",
+        "",
+        "fn classes_failing() int",
+        "    mut bad := 0",
+        "    for line in CLASSES.lines()",
+        "        f := line.split(\";\")",
+        "        s := [sample(c) for c in f[0].words()].join(\"\")",
+        "        bits := f[1].to_int(16) else 0",
+        "        for d in 0..3",
+        "            if bits.shr(d).bit_and(1) == 0",
+        "                continue",
+        "            dir := direction([2, 0, 1][d])",
+        "            why := check(s, dir, f[2].trim(), f[3].trim())",
+        "            if why != \"\"",
+        "                if bad < 5",
+        "                    print(\"{f[0]} (direction {d}): {why}\")",
+        "                bad += 1",
+        "    bad",
+        "",
+        "fn chars_failing() int",
+        "    mut bad := 0",
+        "    for line in CHARS.lines()",
+        "        f := line.split(\";\")",
+        "        s := text(f[0])",
+        "        dir := direction(f[1].to_int() else 2)",
+        "        want_para := f[2].to_int() else 0",
+        "        para := paragraph_level(s, dir, want_para)",
+        "        mut why := check(s, dir, f[3].trim(), f[4].trim())",
+        "        if why == \"\" and para != want_para",
+        "            why = \"paragraph level {para}, want {want_para}\"",
+        "        if why != \"\"",
+        "            if bad < 5",
+        "                print(\"{f[0]}: {why}\")",
+        "            bad += 1",
+        "    bad",
+        "",
+        "fn main()",
+        "    print(\"classes: {CLASSES.lines().len()} lines, {classes_failing()} failing\")",
+        "    print(\"characters: {CHARS.lines().len()} lines, {chars_failing()} failing\")",
+        "",
+        "CLASSES := \"\"\"",
+    ]
+    lines += ["    " + x for x in cls]
+    lines += ["    \"\"\"", "", "CHARS := \"\"\""]
+    lines += ["    " + x for x in chars]
+    lines += ["    \"\"\""]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    with open(path[:-4] + ".out", "w", encoding="utf-8") as f:
+        f.write(f"classes: {len(cls)} lines, 0 failing\ncharacters: {len(chars)} lines, 0 failing\n")
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -1065,6 +1254,7 @@ def main():
     write_module(os.path.join(root, "std", "unicode", "unicode.ail"), enc)
     write_test(os.path.join(root, "tests", "cases", "std_unicode_conformance.ail"), ucd)
     write_segments_test(os.path.join(root, "tests", "cases", "std_unicode_segments.ail"), ucd)
+    write_bidi_test(os.path.join(root, "tests", "cases", "std_unicode_bidi.ail"), ucd)
     sizes = ", ".join(f"{k} {len(v)}" for k, v in enc.items())
     print(f"Unicode {VERSION}: {sizes} characters")
 
