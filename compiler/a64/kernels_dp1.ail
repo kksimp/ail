@@ -24,6 +24,10 @@ pub fn is_dp1_kernel(name str) bool
         or name == "rt.vec_blk_u4i8_4_dp"
         or name == "rt.vec_blk_u4i8_8_dp"
         or name == "rt.vec_blk_u4i8_16_dp"
+        or name == "rt.vec_blk_u8i8_1_mm"
+        or name == "rt.vec_blk_u8i8_4_mm"
+        or name == "rt.vec_blk_u8i8_8_mm"
+        or name == "rt.vec_blk_u8i8_16_mm"
         or name == "rt.vec_q40_dp"
         or name == "rt.vec_q80_dp"
         or name == "rt.vec_q4k_dp"
@@ -34,6 +38,10 @@ pub fn gen_dp1_kernel(mut a Asm, name str)
         "rt.vec_blk_u4i8_4_dp" => dp1_blkn(mut a, 4)
         "rt.vec_blk_u4i8_8_dp" => dp1_blkn(mut a, 8)
         "rt.vec_blk_u4i8_16_dp" => dp1_blkn(mut a, 16)
+        "rt.vec_blk_u8i8_1_mm" => dp8_blk1(mut a)
+        "rt.vec_blk_u8i8_4_mm" => dp8_blkn(mut a, 4)
+        "rt.vec_blk_u8i8_8_mm" => dp8_blkn(mut a, 8)
+        "rt.vec_blk_u8i8_16_mm" => dp8_blkn(mut a, 16)
         "rt.vec_q40_dp" => dp1_q0(mut a, true)
         "rt.vec_q80_dp" => dp1_q0(mut a, false)
         _ => dp1_q4k(mut a)
@@ -152,6 +160,100 @@ fn dp1_blkn(mut a Asm, tw int)
         a.str_q(25, 2, 32 * b + 16)
     a.alu_ri("add", 2, 2, tw * 8)
     a.alu_ri("add", 1, 4, 0)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, grptop)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, rowtop)
+    a.ret()
+
+## `rt.vec_blk_u8i8_1_mm(blk)`, the one-token block product of `block_u8i8` (ADR 1394) with `usdot` (FEAT_I8MM: the weights are
+## unsigned bytes, the activations signed): a group is `blk[24]` passes of 64 bytes (four independent accumulators) and
+## `blk[56]` steps of 16. Groups of a multiple of 16 bytes. x0 = blk, x9 = the weights, x1 = the activations, x2 = out,
+## x3 = the passes left, x5 = the steps left, x6 = the groups left in a row, x7 = the rows left.
+fn dp8_blk1(mut a Asm)
+    a.ldr(9, 0, 0)
+    a.ldr(2, 0, 16)
+    a.ldr(7, 0, 48)
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    tail := a.label()
+    steps := a.label()
+    fin := a.label()
+    a.bind(rowtop)
+    a.ldr(1, 0, 8)
+    a.ldr(6, 0, 40)
+    a.bind(grptop)
+    for k in 0..4
+        a.vzero(k)
+    a.ldr(3, 0, 24)
+    a.cbz(3, tail)
+    a.bind(top)
+    for k in 0..4
+        a.ldr_q_post(16 + k, 9)
+        a.ldr_q_post(20 + k, 1)
+        a.lusdot(k, 16 + k, 20 + k)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, top)
+    a.bind(tail)
+    a.ldr(5, 0, 56)
+    a.cbz(5, fin)
+    a.bind(steps)
+    a.ldr_q_post(16, 9)
+    a.ldr_q_post(20, 1)
+    a.lusdot(0, 16, 20)
+    a.alu_ri("sub", 5, 5, 1)
+    a.cbnz(5, steps)
+    a.bind(fin)
+    a.vadd4s(0, 0, 1)
+    a.vadd4s(2, 2, 3)
+    a.vadd4s(0, 0, 2)
+    a.vsaddlv4s(0, 0)
+    a.fmov_xd(8, 0)
+    a.str(8, 2, 0)
+    a.alu_ri("add", 2, 2, 8)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, grptop)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, rowtop)
+    a.ret()
+
+## `rt.vec_blk_u8i8_4_mm(blk)`, `_8_mm`, `_16_mm`: the block product of `block_u8i8` against `tw` token lanes with `sudot` by
+## element: the 16 weight bytes of a step (unsigned, v16) are four words of four weights, and `sudot vd.4s, vx.16b,
+## v16.4b[i]` adds to each token's word the exact sum of its 4 columns (signed) against them, the sums in token order. The
+## activations of a group follow each other (no high half). Groups of a multiple of 16 bytes. x0 = blk, x9 = the weights,
+## x1 = the activations, x2 = out, x3 = the bytes left in a group, x6 = the groups left in a row, x7 = the rows left;
+## v0 to v3 are the sums (tokens 4 a register).
+fn dp8_blkn(mut a Asm, tw int)
+    nb := tw / 4
+    a.ldr(9, 0, 0)
+    a.ldr(2, 0, 16)
+    a.ldr(7, 0, 48)
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    a.bind(rowtop)
+    a.ldr(1, 0, 8)
+    a.ldr(6, 0, 40)
+    a.bind(grptop)
+    for r in 0..nb
+        a.vzero(r)
+    a.ldr(3, 0, 64)
+    a.bind(top)
+    a.ldr_q_post(16, 9)
+    for i in 0..4
+        for b in 0..nb
+            a.ldr_q(19, 1, 4 * tw * i + 16 * b)
+            a.vsudot_elem(b, 19, 16, i)
+    a.alu_ri("add", 1, 1, tw * 16)
+    a.alu_ri("sub", 3, 3, 16)
+    a.cbnz(3, top)
+    for b in 0..nb
+        a.vsxtl2d(24, b)
+        a.vsxtl2d_hi(25, b)
+        a.str_q(24, 2, 32 * b)
+        a.str_q(25, 2, 32 * b + 16)
+    a.alu_ri("add", 2, 2, tw * 8)
     a.alu_ri("sub", 6, 6, 1)
     a.cbnz(6, grptop)
     a.alu_ri("sub", 7, 7, 1)
