@@ -4,7 +4,7 @@
 - **Date:** 2026-11-30
 - **Decided by:** AI (delegated, ADR 0076), requested by the designer through the coordinator
 - **Topic:** 23 — Compiler architecture
-- **Amends:** the page search of `mem.gc.4` ([ADR 0562](0562-native-heap.md)); issue #1755
+- **Amends:** the page search of `mem.gc.4` ([ADR 0562](0562-native-heap-size-classes-and-header.md)); issue #1755
 
 ## Context
 
