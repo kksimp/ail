@@ -1132,6 +1132,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1351](1351-gpu-exact-decode.md) | A decode token on the GPU with the CPU's bits: software binary64 in MSL *(delegated)* | Accepted | 2026-11-29 |
 | [1369](1369-gpu-f32-profile.md) | An f32 decode profile on the GPU, kept beside the exact binary64 one *(delegated)* | Accepted | 2026-11-30 |
 | [1352](1352-gpu-quant-kernels.md) | Q4_0, Q8_0 and Q4_K kernels on Metal as `std.gpu.quant` *(delegated)* | Accepted | 2026-11-29 |
+| [1353](1353-gpu-layer-check.md) | A whole layer on the GPU checked against the CPU: device packing, binary64 attention, plans replayed in the cloud *(delegated)* | Accepted | 2026-11-29 |
 | [1354](1354-gpu-vulkan-spirv-linux.md) | `std.gpu` on Linux: a Vulkan host and an in-house SPIR-V emitter (`block_u4i8`) *(delegated)* | Accepted | 2026-11-29 |
 | [1355](1355-none-local-typed-by-its-else-fallback.md) | A `none` local read as `x else d` before its first assignment takes its type from a literal or typed-local fallback (type.opt.9); `c = c else 5` no longer traps the checker *(delegated)* | Accepted | 2026-11-29 |
 | [1356](1356-first-draft-forms-and-module-habits.md) | Certain fixes for a statement on a block header's line, `a, b := x, y`, `{x:.2f}`, `mod::name`, `from m import X`, `use m.Item`, a repeated `use` and another module's private type named bare; `examples/inventory/`, a program of three modules *(delegated)* | Accepted | 2026-11-29 |
