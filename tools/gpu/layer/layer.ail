@@ -835,10 +835,14 @@ fn bench(pos int) !
         for label in labels
             print("  {label:<10} {count[label]:>2} dispatches {ms(cost[label]):>10} ms (each waited for alone)")
 
-        attn_widths(dev, ops, lk, cs, ld)?
+        # The timing above ran in-place steps (rope, the bias add) again, so the attention's inputs are no longer the
+        # layer's: the widths are checked on the buffers of a fresh run.
+        fresh := load(dev, ops, lk, cs.plan)?
+        dev.run_all(fresh.jobs)?
+        attn_widths(dev, ops, lk, cs, fresh)?
 
 ## Times the attention of a loaded case: the plan's own, `Ops.attn` (std.gpu.12, one kernel) for a half cache, and
-## `attn16` or `attn64` at several threadgroup sizes, each checked against the CPU's vectors; then the whole layer with
+## `attn16` or `attn64` at several threadgroup sizes, each checked against the CPU's attention output; then the whole layer with
 ## the fastest of those in the plan's place.
 fn attn_widths(dev gpu.Device, ops decode.Ops, lk layer.Kernels, cs Case, ld Loaded) ! gpu.GpuError
     c := cs.c
@@ -864,6 +868,9 @@ fn attn_widths(dev gpu.Device, ops decode.Ops, lk layer.Kernels, cs Case, ld Loa
     if c.f16
         one := ops.attn(q, kc, vc, scr, att, n, c.nh, c.nkv, c.hd, n)
         print("  attn, std.gpu.12 one kernel, 64 threads a head: {ms(best_of(dev, [one])?)} ms")
+    mut zeros := List[float]()
+    for _i in 0..c.nh * c.hd
+        zeros.push(0.0)
     mut best_tg := 0
     mut best_ns := 1000000000000
     for tg in [16, 32, 64, 128, 256, 512, 1024]
@@ -871,10 +878,11 @@ fn attn_widths(dev gpu.Device, ops decode.Ops, lk layer.Kernels, cs Case, ld Loa
             lk.attn16(q, kc, vc, scr, blk, att, n, c.nh, c.nkv, c.hd, n, tg)
         else
             lk.attn64(q, kc, vc, scr, att, n, c.nh, c.nkv, c.hd, n, tg)
+        att.write_f64(zeros)
         ns := best_of(dev, [wide]) else err
             print("  attn, one kernel of std.gpu.19, {tg} threads a head: not run ({err})")
             continue
-        same := differences(cs.plan, ld).is_empty()
+        same := att_equal(cs.plan, ld)
         print("  attn, one kernel of std.gpu.19, {tg} threads a head: {ms(ns)} ms, bits {if same then "equal" else "DIFFER"}")
         if same and ns < best_ns
             best_ns = ns
@@ -889,6 +897,14 @@ fn attn_widths(dev gpu.Device, ops decode.Ops, lk layer.Kernels, cs Case, ld Loa
     jobs.push(best)
     jobs.extend(after)
     print("  layer with that kernel at {best_tg} threads a head: {ms(best_of(dev, jobs)?)} ms")
+
+## Whether the device's attention output is the CPU's.
+fn att_equal(p Plan, ld Loaded) bool
+    at := buf_named(p, "att")
+    for e in p.expects
+        if e.buf == at
+            return buf_bytes(ld.bufs[at], e.want.len()) == e.want
+    false
 
 ## The fastest of five runs of `jobs` in one command buffer, in nanoseconds.
 fn best_of(dev gpu.Device, jobs List[gpu.Job]) int ! gpu.GpuError
