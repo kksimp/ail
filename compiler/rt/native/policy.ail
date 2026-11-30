@@ -12,9 +12,11 @@
 ## or `NAME=SCOPE`: `fs`, `fs.read`, `fs.write` (path prefixes), `net` (`HOST[:PORT]`,
 ## `*.DOMAIN`), `net.serve` (`PORT` or `HOST:PORT`), `proc` (program names), `env`
 ## (variable names, a trailing `*` makes a prefix). With no `AIL_ALLOW` (or an empty
-## one) nothing is checked and the cost of a check is one scan of the environment.
-## An entry that names nothing known matches nothing, so the program fails closed.
-## No global slots: the list is read from the environment at each check.
+## one) nothing is checked. An entry that names nothing known matches nothing, so the
+## program fails closed. The list is read from the environment once, at the first check,
+## and kept in global slot 51 (the native runtime has no `setenv`, so the environment
+## can't change during a run; a list fixed at start also can't be loosened by the
+## program it limits). Before, every check scanned the whole environment (#1769).
 
 fn pol_len(s str) int
     load64(str_addr(s))
@@ -22,12 +24,20 @@ fn pol_len(s str) int
 fn pol_sub(s str, a int, b int) str
     str_sub(str_addr(s), a, b)
 
-## The policy text, "" when there is none.
+## The policy text, read once: 0 until the first check, then the text's address.
+POL_SPEC := 51
+
+## The policy text, "" when there is none. Threads that race on the first check
+## store the same text; the collector keeps it alive from the slot.
 fn pol_spec() str
-    s := os_env_get("AIL_ALLOW")
-    if os_ok()
-        return s
-    ""
+    at := atomic_load(global(POL_SPEC))
+    if at != 0
+        return str_at(at)
+    mut s := os_env_get("AIL_ALLOW")
+    if not os_ok()
+        s = ""
+    atomic_store(global(POL_SPEC), str_addr(s))
+    s
 
 ## `kind` given by entry `e`: "" for another capability, "u" for no limit, else "s" and the scope.
 fn pol_scope(e str, kind str) str

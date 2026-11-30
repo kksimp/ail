@@ -1,0 +1,40 @@
+## type.bytes.15 on a `List[u8]`, and type.bytes.46: `common_prefix` equals the byte loop.
+fn by_bytes(xs List[u8], a int, b int, limit int) int
+    mut n := 0
+    while n < limit and xs[a + n] == xs[b + n]
+        n += 1
+    n
+
+fn main()
+    mut xs := List[u8]()
+    xs.push_u32_le(305419896)
+    xs.push_u64_be(1311768467463790320.to_u64())
+    xs.push_i16_le(0 - 2)
+    xs.push_f64_le(2.5)
+    print(xs.u32_le(0))
+    print(xs.u64_be(4))
+    print(xs.i16_le(12))
+    print(xs.f64_le(14))
+    print(xs.u8(0))
+    print(xs.u16_be(0))
+    b := bytes.from_list(xs)
+    print(b.u32_le(1) == xs.u32_le(1) and b.u64_le(3) == xs.u64_le(3) and b.i32_be(9) == xs.i32_be(9))
+    # A pattern with runs, so prefixes of every length 0..40 occur.
+    mut ys := List[u8]()
+    for i in 0..96
+        ys.push((if i % 23 < 17 then i % 5 else i).to_u8())
+    mut bad := 0
+    mut runs := 0
+    mut longest := 0
+    for a in 0..96
+        for c in 0..96
+            limit := 96 - (if a > c then a else c)
+            for l in [0, 1, 7, 8, 9, 15, 16, 17, limit]
+                if l <= limit
+                    got := ys.common_prefix(a, c, l)
+                    if got != by_bytes(ys, a, c, l)
+                        bad += 1
+                    if got > longest
+                        longest = got
+                    runs += 1
+    print("{runs} prefixes, {bad} differ, longest {longest}")

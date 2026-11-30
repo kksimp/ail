@@ -79,6 +79,8 @@ struct ColdPush
     float bool
 
 struct Stub
+    ## Where a worker's stack check goes back to when the stack is deep enough; -1 for a trap that doesn't return.
+    back int
     label int
     kind int
     a int
@@ -94,6 +96,14 @@ struct Stub
 INT_ARGS := 8
 ## The runtime global holding the stack limit (`rt.STACK_LIMIT`, ADR 0535).
 STACK_LIMIT := 15
+
+## The runtime global holding the start of the worker stacks (`rt.STACKS`), their count (`MAXW`) and the size of each
+## slot (`STACK_SZ`, a multiple of which the region starts on), and the reserve a stack check leaves (`STACK_RESERVE`).
+## The stack check's slow path measures a worker's stack pointer against its slot (err.trap.1, #1741).
+STACKS_SLOT := 22
+STACK_WORKERS := 64
+STACK_SLOT_SZ := 8388608
+STACK_KEEP := 1048576
 
 struct Gen
     a Asm
@@ -964,7 +974,8 @@ fn Gen.tail_block(self, to int) bool
 fn Gen.rotates(self, to int) bool
     h := self.f.blocks[to]
     n := h.insts.len()
-    if h.term.kind != "branch" or n == 0
+    # The copy would skip the register saves that start the wrap block (ADR 0625).
+    if to == self.wrap or h.term.kind != "branch" or n == 0
         return false
     # Constants rebuilt at each use cost nothing to repeat.
     for k in 0..n - 1
@@ -1026,7 +1037,15 @@ fn Gen.stub(mut self, kind int, x int, y int, site int, op str) int
     # A std module's `unreachable("RULE: why")` names its own rule.
     if kind == 14 and self.sites.list[site].rule == "std.unreachable"
         k = 17
-    self.stubs.push(Stub(label: l, kind: k, a: x, b: y, site: site, op: op, undo: 0))
+    self.stubs.push(Stub(back: -1, label: l, kind: k, a: x, b: y, site: site, op: op, undo: 0))
+    l
+
+## The stack check's stub, which a worker thread (its stack below the main limit) enters on every
+## recursive call: it goes back to `back` unless the stack pointer is in the last `STACK_KEEP` bytes of
+## its slot, or outside the worker stacks (#1741).
+fn Gen.stack_stub(mut self, site int, back int) int
+    l := self.stub(11, -1, -1, site, self.sites.list[site].op)
+    self.stubs[self.stubs.len() - 1].back = back
     l
 
 fn Gen.gen_inst(mut self, i mir.Inst)
@@ -1373,7 +1392,21 @@ fn Gen.call(mut self, i mir.Inst)
     if codegen.is_push(i)
         self.push(i)
         return
+    if codegen.is_poll(i)
+        self.poll(i)
+        return
     self.call_out(i)
+
+## A loop's stop point (mem.gc.2): the collector's request word is zero but
+## while a collection waits, which parks here on the cold path.
+fn Gen.poll(mut self, i mir.Inst)
+    slow := self.a.label()
+    done := self.a.label()
+    self.a.adr_sym(S1, "globals")
+    self.a.ldr(S1, S1, 8 * mir.GC_REQ_SLOT)
+    self.a.cbnz(S1, slow)
+    self.a.bind(done)
+    self.colds.push(ColdPush(slow: slow, done: done, name: i.name, l: -1, r: -1, float: false))
 
 ## `xs.push(v)` with room to spare is a store and a length update; only a
 ## full list calls the runtime, which grows it (native-abi.md §2).
@@ -1411,11 +1444,13 @@ fn Gen.gen_colds(mut self)
         self.a.bind(c.slow)
         # The runtime may use any caller-saved register: keep ours around it.
         # Spill slots are `sp`-relative, so the arguments go to scratch first.
-        self.a.mov_rr(S1, c.l)
-        if c.float
-            self.a.fop1("fmov", X1, c.r)
-        else
-            self.a.mov_rr(S0, c.r)
+        # A poll (`l` -1) passes none.
+        if c.l >= 0
+            self.a.mov_rr(S1, c.l)
+            if c.float
+                self.a.fop1("fmov", X1, c.r)
+            else
+                self.a.mov_rr(S0, c.r)
         n := self.caller_used.len()
         # A vector register keeps its 16 bytes (a `Vec2` lives in it), 16-aligned; the others 8.
         mut offs := List[int]()
@@ -1434,11 +1469,12 @@ fn Gen.gen_colds(mut self)
             self.adjust_sp("sub", size)
         for k in 0..n
             self.save_at(self.caller_used[k], offs[k], wide[k], true)
-        self.a.mov_rr(0, S1)
-        if c.float
-            self.a.fop1("fmov", 0, X1)
-        else
-            self.a.mov_rr(1, S0)
+        if c.l >= 0
+            self.a.mov_rr(0, S1)
+            if c.float
+                self.a.fop1("fmov", 0, X1)
+            else
+                self.a.mov_rr(1, S0)
         self.a.bl(c.name)
         for k in 0..n
             self.save_at(self.caller_used[k], offs[k], wide[k], false)
@@ -1452,7 +1488,9 @@ fn Gen.call_out(mut self, i mir.Inst)
         self.a.adr_sym(S0, "globals")
         self.a.ldr(S0, S0, 8 * STACK_LIMIT)
         self.a.cmp_sp(S0)
-        self.a.b_cond(LO, self.stub(11, -1, -1, i.site, self.sites.list[i.site].op))
+        back := self.a.label()
+        self.a.b_cond(LO, self.stack_stub(i.site, back))
+        self.a.bind(back)
     mut moves := List[Move]()
     mut ni := 0
     mut nf := 0
@@ -1771,6 +1809,22 @@ fn Gen.prim(mut self, i mir.Inst)
             if i.name != "bswap64"
                 self.a.shift_ri("lsr", d, d, if i.name == "bswap16" then 48 else 32)
             self.put_gpr(i.dst, d)
+        "clz64" | "ctz64" | "popcnt64" =>
+            # The bit counts (type.num.17): `clz`, `rbit` then `clz`, or the
+            # byte counts summed on a vector register.
+            d := self.out_gpr(i.dst, S1)
+            x := self.gpr(i.arg(0), S0)
+            if i.name == "clz64"
+                self.a.clz_x(d, x)
+            elif i.name == "ctz64"
+                self.a.rbit_x(d, x)
+                self.a.clz_x(d, d)
+            else
+                self.a.fmov_dx(X0, x)
+                self.a.cnt_8b(X0, X0)
+                self.a.addv_8b(X0, X0)
+                self.a.fmov_xd(d, X0)
+            self.put_gpr(i.dst, d)
         "float_bits" =>
             d := self.out_gpr(i.dst, S1)
             self.a.fmov_xd(d, self.fpr(i.arg(0), X0))
@@ -1952,6 +2006,22 @@ fn Gen.store_elem(mut self, r int, base int, x int, k int, w int)
 fn Gen.gen_stubs(mut self)
     for s in self.stubs
         self.a.bind(s.label)
+        if s.back >= 0
+            # A worker's own limit: its offset in its slot must be past the reserve (S0 and S1 are dead here).
+            trap := self.a.label()
+            self.a.mov_rr(S0, SP)
+            self.a.adr_sym(S1, "globals")
+            self.a.ldr(S1, S1, 8 * STACKS_SLOT)
+            self.a.alu_rr("sub", S0, S0, S1)
+            self.a.mov_ri(S1, STACK_WORKERS * STACK_SLOT_SZ)
+            self.a.cmp_rr(S0, S1)
+            self.a.b_cond(HS, trap)
+            self.a.mov_ri(S1, STACK_SLOT_SZ - 1)
+            self.a.alu_rr("and", S0, S0, S1)
+            self.a.mov_ri(S1, STACK_KEEP)
+            self.a.cmp_rr(S0, S1)
+            self.a.b_cond(HS, s.back)
+            self.a.bind(trap)
         mut moves := List[Move]()
         moves.push(Move(dst: 0, src: -1, imm: s.kind, sym: "", float: false, vec: false))
         if s.kind == 4
