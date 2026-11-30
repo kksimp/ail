@@ -2343,7 +2343,7 @@ The tests are `tests/native/run/net_grpc.ail` (the protocol layer) and `tests/na
 
 **std.net.75** — `u.recv(timeout_ms int) Datagram? ! NetError` waits for the next datagram and returns `struct Datagram { data bytes, from str }`: its bytes, and the sender's `ip:port`, so a reply is `u.send_to(d.from, ...)`. It is absent when none arrived within `timeout_ms` milliseconds; `0` takes only one already waiting, and a negative timeout waits without a limit. Datagrams keep their boundaries: each `recv` returns exactly one. *(ADR 1239)*
 
-**std.net.76** — `lookup(host str) List[str] ! NetError` gives every IPv4 address of `host` as `a.b.c.d` text, in the resolver's order and without repeats. An address gives itself, `localhost` gives `127.0.0.1`, and a name in the hosts file the address there. Any other name goes to the system resolver (`getaddrinfo`) on macOS, and on Linux and Windows to the `A` records (RFC 1035) from the first of up to three DNS servers that knows the name, those of `/etc/resolv.conf` on Linux and of the system's settings on Windows. A name with no address, or an empty one, fails with kind `NotFound`. `connect`, `get` and `send_to` use the first address. *(ADR 1239)*
+**std.net.76** — `lookup(host str) List[str] ! NetError` gives every IPv4 address of `host` as `a.b.c.d` text, in the resolver's order and without repeats. An address gives itself, `localhost` gives `127.0.0.1`, and a name in the hosts file the address there. Any other name goes to the system resolver (`getaddrinfo`) on macOS, and on Linux and Windows to the `A` records (RFC 1035) from the first of up to three DNS servers that knows the name, those of `/etc/resolv.conf` on Linux and of the system's settings on Windows. A name with no address, or an empty one, fails with kind `NotFound`. `send_to` uses the first address; `connect`, `connect_tls` and `get` try them all (std.net.88). It gives IPv4 addresses only, so a program written before IPv6 sees what it saw; `lookup_v6` and `lookup_all` (std.net.85) give the others. *(ADR 1239, ADR 1376)*
 
 ```ail rules=std.net.73,std.net.74,std.net.75,std.net.76
 use std.net
@@ -2401,6 +2401,32 @@ fn main() !
     # A later handshake that gets the same chain skips the chain's signature checks.
     net.get("https://example.com/")?
     print("ok")
+
+**std.net.85** — `lookup_v6(host str) List[str] ! NetError` gives every IPv6 address of `host`, and `lookup_all(host str) List[str] ! NetError` every address of both families with the IPv6 ones first, each family in the resolver's order and without repeats; both fail with kind `NotFound` for a name with none of the family asked for. `lookup` keeps giving IPv4 addresses only. *(ADR 1376)*
+
+**std.net.86** — an IPv6 address is written as RFC 4291 section 2.2 has it: up to eight groups of one to four hex digits, one `::` for a run of zero groups, and the last 32 bits as `a.b.c.d` if wanted; no zone (`%eth0`). Its text from `lookup_v6`, `lookup_all`, `Conn.peer` and `Listener.addr` is the form of RFC 5952: lower case, no leading zeros, the longest run of two or more zero groups (the first of equals) as `::`, and `::ffff:a.b.c.d` for an IPv4-mapped address. A literal is not looked up: it gives itself, so `lookup_all("[::1]")` is `["::1"]` and `lookup("::1")` fails with `NotFound`. A name with a colon that is not a literal is `NotFound`. *(ADR 1376)*
+
+**std.net.87** — an IPv6 host is written in brackets wherever a port follows it: `net.listen("[::1]:8080")`, `net.udp` excepted (std.net.73 stays IPv4), `http://[::1]:8080/`, `ws://[::1]/`, `net.connect("::1", 8080)` (here the host is its own argument and the brackets are optional). `[::]` listens on every IPv6 address and takes IPv4 connections too; a listener on a name keeps its IPv4 address. A `HOST:PORT` whose host has a colon and no brackets is a `BadUrl`. A `Host` header and the TLS certificate check keep the bracketed form (an IP address entry of the certificate is matched, std.tls.2). `Conn.peer` and `Listener.addr` read `[v6]:port` for an IPv6 address. *(ADR 1376)*
+
+**std.net.88** — `connect`, `connect_tls`, `get` and every other call that opens a connection to a name try its addresses as RFC 8305 (Happy Eyeballs) says: IPv6 first, then the families alternate; the first attempt starts at once, the next 250 ms later, or at once when an attempt fails; the first to connect wins and the others close. The time limit (`connect_within`, std.net.77) covers the whole race; one address is a plain connect. A host without IPv6 support skips the IPv6 addresses without waiting. When every attempt fails, the error is that of the last. *(ADR 1376)*
+
+**std.net.89** — name resolution gives both families: `localhost` is `::1` and `127.0.0.1`; the hosts file gives every address of a name; macOS asks `getaddrinfo`; Linux and Windows ask the first of up to three IPv4 DNS servers that knows the name for its `AAAA` records and then its `A` records (RFC 3596). An answer with no record of the type asked for ends that query at once. DNS servers with an IPv6 address are not used. *(ADR 1376)*
+
+```ail rules=std.net.85,std.net.86,std.net.87,std.net.88,std.net.89
+use std.net
+
+fn main() !
+    print(net.lookup_all("[2001:DB8:0:0:0:0:0:1]")?.join(","))  # 2001:db8::1
+    print(net.lookup_all("::ffff:1.2.3.4")?.join(","))          # ::ffff:1.2.3.4
+    print(net.lookup_v6("localhost")?.join(","))                # ::1
+    print(net.lookup_all("localhost")?.join(","))               # ::1,127.0.0.1
+    print(net.lookup("localhost")?.join(","))                   # 127.0.0.1
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    c := net.connect("localhost", port)?                        # ::1 first, then 127.0.0.1
+    print(c.peer().starts_with("127.0.0.1:"))                   # true
+    c.close()
+    l.close()
 ```
 
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*

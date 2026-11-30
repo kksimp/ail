@@ -733,11 +733,16 @@ pub fn call_options() CallOptions
 ## knowledge, no TLS: the TLS client does not offer `h2` on a `Conn` yet) and
 ## sends the connection preface and SETTINGS.
 pub fn connect(addr str) Client ! GrpcError
-    parts := addr.split(":")
-    if parts.len() != 2
+    # An IPv6 host is `[v6]` (std.net.87).
+    colon := addr.rfind(":") else return status_error(Code.InvalidArgument, "not HOST:PORT: {addr}")
+    host := addr.slice(0, colon)
+    if host == "" or (host.contains(":") and not (host.starts_with("[") and host.ends_with("]")))
         return status_error(Code.InvalidArgument, "not HOST:PORT: {addr}")
-    port := parts[1].to_int() else return status_error(Code.InvalidArgument, "bad port in {addr}")
-    conn := net.connect(parts[0], port) else err
+    port := addr.slice(colon + 1, addr.len()).to_int() else return status_error(
+        Code.InvalidArgument,
+        "bad port in {addr}",
+    )
+    conn := net.connect(host, port) else err
         return net_fail(err, false)
     mut ch := Client(
         conn: conn,

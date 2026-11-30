@@ -4,7 +4,8 @@
 ## The DNS client for Linux (std.net.5): an `A` query over UDP to the
 ## servers of `/etc/resolv.conf` (RFC 1035), used by `net_resolve` after the
 ## literal, `localhost` and `/etc/hosts` checks, and by `net.lookup`
-## (std.net.76, every `A` record). IPv4 only, no search list, no TCP fallback;
+## (std.net.76, every `A` record) and `net.lookup_v6`/`lookup_all` (std.net.85, `AAAA` too).
+## Name servers are reached over IPv4; no search list, no TCP fallback;
 ## a CNAME chain is followed inside one answer. macOS asks
 ## `getaddrinfo` instead (net.ail).
 
@@ -15,6 +16,10 @@ DNS_TRIES := 2
 ## The query for `host`'s `A` record with id `id` at `q`: its length, or 0 when
 ## the name has a label over 63 bytes or the whole is over 255.
 fn dns_query(host str, id int, q int) int
+    dns_query_t(host, id, q, 1)
+
+## `dns_query` for record type `qt` (1 `A`, 28 `AAAA`).
+fn dns_query_t(host str, id int, q int, qt int) int
     n := load64(str_addr(host))
     if n == 0 or n > 253
         return 0
@@ -44,7 +49,7 @@ fn dns_query(host str, id int, q int) int
         i += 1
     store8(q + o, 0)
     store8(q + o + 1, 0)
-    store8(q + o + 2, 1)
+    store8(q + o + 2, qt)
     store8(q + o + 3, 0)
     store8(q + o + 4, 1)
     o + 5
@@ -67,6 +72,17 @@ fn dns_skip(m int, n int, o0 int) int
 ## Every IPv4 address in the answer, in its order (std.net.76); none for a
 ## malformed answer or one with an error code.
 fn dns_answers(m int, n int, id int) List[int]
+    xs := dns_answers_t(m, n, id, 1)
+    mut ips := List[int]()
+    mut k := 0
+    while k + 2 < xs.len()
+        ips.push(xs[k + 1])
+        k += 3
+    ips
+
+## The addresses of record type `qt` (1 `A`, 28 `AAAA`) in the answer, as the triples of
+## net_v6.ail, in its order; none for a malformed answer or one with an error code.
+fn dns_answers_t(m int, n int, id int, qt int) List[int]
     mut ips := List[int]()
     if n < 12 or load8(m) * 256 + load8(m + 1) != id
         return ips
@@ -90,14 +106,29 @@ fn dns_answers(m int, n int, id int) List[int]
         o += 10
         if o + rl > n
             return ips
-        if ty == 1 and cl == 1 and rl == 4
-            ips.push(load8(m + o).bit_or(load8(m + o + 1).shl(8)).bit_or(load8(m + o + 2).shl(16)).bit_or(load8(m + o + 3).shl(24)))
+        if qt == 1 and ty == 1 and cl == 1 and rl == 4
+            ips = na_cat(
+                ips,
+                na_list4(load8(m + o).bit_or(load8(m + o + 1).shl(8)).bit_or(load8(m + o + 2).shl(16)).bit_or(load8(m + o + 3).shl(24))),
+            )
+        if qt == 28 and ty == 28 and cl == 1 and rl == 16
+            ips = na_cat(ips, na_list6(m + o))
         o += rl
     ips
 
 ## Ask the server at `ns` (an IPv4 address) for `host`: its addresses, none
 ## when it has none or the server did not answer.
 fn dns_ask(ns int, host str) List[int]
+    xs := dns_ask_t(ns, host, 1)
+    mut ips := List[int]()
+    mut k := 0
+    while k + 2 < xs.len()
+        ips.push(xs[k + 1])
+        k += 3
+    ips
+
+## `dns_ask` for record type `qt`: the addresses as triples.
+fn dns_ask_t(ns int, host str, qt int) List[int]
     mut ips := List[int]()
     fd := net_sys_dgram()
     if fd < 0
@@ -109,7 +140,7 @@ fn dns_ask(ns int, host str) List[int]
         return ips
     q := alloc_raw(320, KIND_BYTES)
     id := (time_now_ms() * 40503 + ns).bit_and(65535)
-    qn := dns_query(host, id, q)
+    qn := dns_query_t(host, id, q, qt)
     ans := alloc_raw(1536, KIND_BYTES)
     if qn > 0
         mut tries := 0
@@ -126,8 +157,13 @@ fn dns_ask(ns int, host str) List[int]
                     break
                 r := net_sys_recv(fd, ans, 1536)
                 if r > 0
-                    ips = dns_answers(ans, r, id)
-                    if ips.len() == 0 and load8(ans + 3).bit_and(15) != 0 and r >= 12
+                    ips = dns_answers_t(ans, r, id, qt)
+                    # An answer to this query with no address (an error code, or no record of the
+                    # type, as most names have no `AAAA`) is final: no second wait for it.
+                    if ips.len() == 0
+                        and r >= 12
+                        and load8(ans) * 256 + load8(ans + 1) == id
+                        and load8(ans + 2).bit_and(128) != 0
                         tries = DNS_TRIES
                         break
                 waited += time_now_ms() - t0 + 1
@@ -200,5 +236,45 @@ fn net_dns_all(host str) List[int]
                 ips := dns_ask(ns, host)
                 if ips.len() > 0
                     return ips
+        i = j + 1
+    empty
+
+## Every address of the families `want` (4, 6, or 0 for both; std.net.85) that `host` has
+## from the first name server of `/etc/resolv.conf` that knows it (of the first three; IPv4
+## servers only): the `AAAA` records, then the `A` records, as the triples of net_v6.ail.
+fn net_dns_na(host str, want int) List[int]
+    mut empty := List[int]()
+    if load64(str_addr(host)) == 0
+        return empty
+    buf := alloc_raw(8192, KIND_BYTES)
+    n := dns_conf_read(buf)
+    if n < 0
+        return empty
+    mut asked := 0
+    mut i := 0
+    while i < n and asked < 3
+        mut j := i
+        while j < n and load8(buf + j) != 10
+            j += 1
+        if j - i > 11 and os_str_from(
+            buf + i,
+            10,
+        ) == "nameserver" and (load8(buf + i + 10) == 32 or load8(buf + i + 10) == 9)
+            mut a := i + 11
+            while a < j and (load8(buf + a) == 32 or load8(buf + a) == 9)
+                a += 1
+            mut b := a
+            while b < j and load8(buf + b) != 32 and load8(buf + b) != 9 and load8(buf + b) != 13
+                b += 1
+            ns := net_ipv4(os_str_from(buf + a, b - a))
+            if ns >= 0
+                asked += 1
+                mut xs := List[int]()
+                if want != 4
+                    xs = dns_ask_t(ns, host, 28)
+                if want != 6
+                    xs = na_cat(xs, dns_ask_t(ns, host, 1))
+                if xs.len() > 0
+                    return xs
         i = j + 1
     empty

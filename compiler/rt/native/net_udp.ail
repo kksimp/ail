@@ -4,8 +4,7 @@
 ## UDP sockets and name lookup for the native subset (std.net.73-76, ADR 1239):
 ## `net.udp`, the methods of `net.Udp`, and `net.lookup`. A `Udp` is a socket
 ## object of `net.ail` (kind `NET_UDP`) behind a one-field struct, as a `Conn`
-## is; `addr` and `close` are the `Conn` ones. IPv4 only, like the rest of
-## `std.net`. Linux, macOS and Windows: the system calls are the two
+## is; `addr` and `close` are the `Conn` ones. UDP is IPv4 only (ADR 1376). Linux, macOS and Windows: the system calls are the two
 ## `net_udp_sys_*` functions, Winsock's `sendto` and `recvfrom` on Windows
 ## (win_net.ail).
 
@@ -166,33 +165,29 @@ fn net_udp_recv(h int, ms int, at str) int
 fn net_ip_text(ip int) str
     "{ip.bit_and(255)}.{ip.shr(8).bit_and(255)}.{ip.shr(16).bit_and(255)}.{ip.shr(24).bit_and(255)}"
 
+## The text of every address of `host` of the families `want` (4, 6, 0 both), without repeats;
+## fails with kind `not_found` when it has none (std.net.76, std.net.85).
+fn net_lookup_family(host str, want int, at str) List[str]
+    xs := na_unique(net_resolve_na(host, want))
+    mut out := List[str]()
+    mut k := 0
+    while k + 2 < xs.len()
+        out.push(net_na_text(xs, k))
+        k += 3
+    if out.len() == 0
+        net_fail(host, "not_found", "can't find host `{host}`", at)
+    out
+
 ## `net.lookup(host)` (std.net.76): every IPv4 address of `host`, as text, in
 ## the order the resolver gave them and without repeats; fails with kind
 ## `not_found` when it has none.
 fn net_lookup(host str, at str) List[str]
-    mut ips := List[int]()
-    ip := net_ipv4(host)
-    if ip >= 0
-        ips.push(ip)
-    elif host == "localhost"
-        ips.push(16777343)
-    elif load64(str_addr(host)) > 0
-        found := net_hosts(host)
-        if found >= 0
-            ips.push(found)
-        elif target() == 2
-            ips = net_getaddrinfo_all(host)
-        else
-            ips = net_dns_all(host)
-    mut out := List[str]()
-    mut i := 0
-    while i < ips.len()
-        mut k := 0
-        while k < i and ips[k] != ips[i]
-            k += 1
-        if k == i
-            out.push(net_ip_text(ips[i]))
-        i += 1
-    if out.len() == 0
-        net_fail(host, "not_found", "can't find host `{host}`", at)
-    out
+    net_lookup_family(host, 4, at)
+
+## `net.lookup_v6(host)` (std.net.85): every IPv6 address of `host`.
+fn net_lookup_v6(host str, at str) List[str]
+    net_lookup_family(host, 6, at)
+
+## `net.lookup_all(host)` (std.net.85): every address of `host`, IPv6 first.
+fn net_lookup_all(host str, at str) List[str]
+    net_lookup_family(host, 0, at)
