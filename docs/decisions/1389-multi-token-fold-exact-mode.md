@@ -32,8 +32,6 @@ tokens against kernels of 574 and 802 us, so at 5 tokens the fold was more than 
 ## Rejected alternatives
 
 - **A separate kernel for the three plane form.** One kernel with a mode word is less code to keep identical on two targets.
-- **Joining the planes inside the kernel** (gathers on x86-64, `ld3` on ARM64). Likely faster still (the join is now an AIL loop and is the
-  largest part of what is left of the fold); left for a follow-up with its own numbers.
 - **Reading past the end of the token lists for the pad lanes.** Works in practice but reads outside the object; the copy is a few
   hundred bytes a call.
 
@@ -48,3 +46,15 @@ and under qemu aarch64 (default and `-cpu cortex-a76`). M2 timings: the pull req
 
 Lane padding in the kernel (three exact tokens are nine lanes and run as sixteen), the lane kernels of `block_q8_0` and `block_q4_0`
 (issue 1799 item 3), `block_u8i8` (item 4) and the interval mode (item 5): each its own change.
+
+## Amendment 2026-11-30: the join as a kernel, the fold split by mode
+
+- `rt.vec_join3` (compiler/x64/kernels_fold.ail, compiler/a64/kernels_fold.ail; the AIL body in rows.ail is its definition) does the
+  plane join in place for a chunk of rows in one call, replacing the AIL loop. It is scalar, about nine instructions a token and
+  group; a vector join (permutes on x86-64, `ld3` on ARM64) would be about half that and is not done.
+- The fold kernel's group loop is emitted twice (one plane, three planes), chosen once a row, so no mode test remains in the loop.
+- Measured on x86-64 (same shape, best of runs, shared box): the fold alone 309 to 250 us at 2 tokens, 360 to 290 at 3, 385 to 300 at
+  4, 524 to 439 at 5; the whole call at 5 tokens 996 to 896 us. The kernel is 470 us there, so the fold is still 45% of the call.
+- **Lanes a call runs.** The kernels take 4, 8 or 16 lanes, so 3 exact tokens (9 lanes) and 4 exact tokens (12 lanes) run as 16: kernel
+  470 us against 317 at 2 tokens (6 lanes, run as 8). A 12-lane block needs every multi-token kernel (Q4_0, Q8_0 and the K formats, the
+  `_dp` and `_dz` forms, `block_i8`'s layout) to take `tw` 12; not done. Draft sizes of 2 and 5 exact tokens (8 and 16 lanes) lose nothing.

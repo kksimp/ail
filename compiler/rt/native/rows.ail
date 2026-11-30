@@ -154,10 +154,18 @@ fn rows_v3(o int, j int) float
     a := o + 24 * j
     load64(a).wrapping_add(load64(a + 8).shl(8)).wrapping_add(load64(a + 16).shl(16)).to_float()
 
-## `rows_v3` as the integer (wrapping): the value `vec_fold_mlxk` reads for a token of the three plane form.
-fn rows_v3i(o int, j int) int
-    a := o + 24 * j
-    load64(a).wrapping_add(load64(a + 8).shl(8)).wrapping_add(load64(a + 16).shl(16))
+## The plane join of the exact form in place (ADR 1389): for `blk[16]` groups of sums at `blk[0]`, `blk[24]` bytes apart, token
+## `j < blk[8]` gets the wrapping `s0 + (s1 << 8) + (s2 << 16)` of the lanes `3j..3j+2` of its group, stored at lane `j` (token
+## `j` after the earlier ones, whose lanes lie below the sources of the later). This body is the definition the assembled kernel
+## runs in its place; it reads the three lanes before it writes the one.
+fn vec_join3(blk int)
+    mut g := load64(blk)
+    for _h in 0..load64(blk + 16)
+        for j in 0..load64(blk + 8)
+            a := g + 24 * j
+            v := load64(a).wrapping_add(load64(a + 8).shl(8)).wrapping_add(load64(a + 16).shl(16))
+            store64(g + 8 * j, v)
+        g += load64(blk + 24)
 
 ## `n` doubles at `src` (a list's data) copied to `dst` as groups of `k` padded with zeros to `kp` each.
 fn rows_pad(src int, dst int, groups int, k int, kp int)
@@ -220,6 +228,9 @@ fn rows_u4i8(
     # a token (`rows_v3i`) and passes no `cx` (ADR 1389).
     kp := if k >= 2 then (k + 3) / 4 * 4 else 0
     padded := kp > k
+    blkj := alloc_raw(32, KIND_ATOMIC)
+    store64(blkj + 8, k)
+    store64(blkj + 24, 8 * tw)
     blkk := alloc_raw(112, KIND_ATOMIC)
     store64(blkk + 8, gpr)
     store64(blkk + 24, 8 * tw)
@@ -271,12 +282,9 @@ fn rows_u4i8(
             zp += 8 * gpr * done
         if kp > 0
             if not one
-                mut vo := o
-                for _r in 0..(b - a)
-                    for _h in 0..gpr
-                        for j in 0..k
-                            store64(vo + 8 * j, rows_v3i(vo, j))
-                        vo += 8 * tw
+                store64(blkj, o)
+                store64(blkj + 16, (b - a) * gpr)
+                vec_join3(blkj)
             store64(blkk, o)
             store64(blkk + 16, b - a)
             store64(blkk + 40, scf)
