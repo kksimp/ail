@@ -104,12 +104,12 @@ fn sc_join(dir str, name int, nlen int) str
     copy_bytes(s + 16 + dn + sep, name, nlen)
     str_at(s)
 
-## An `fs.Entry` (nine words) for `path` from the values in the buffer. A
+## An `fs.Entry` (ten words) for `path` from the values in the buffer. A
 ## directory's length is 0 (std.fs.23).
 fn sc_entry(ws int, path str) int
     v := load64(ws) + SC_VALS
     kind := load64(v + 48)
-    e := obj_new(72, 4)
+    e := obj_new(80, 4)
     store64(e, str_addr(path))
     store64(e + 8, if kind == 1 then 0 else load64(v))
     store64(e + 16, load64(v + 8))
@@ -119,6 +119,7 @@ fn sc_entry(ws int, path str) int
     store64(e + 48, load64(v + 40))
     store64(e + 56, if kind == 1 then 1 else 0)
     store64(e + 64, if kind == 2 then 1 else 0)
+    store64(e + 72, load64(v + 56))
     e
 
 ## Shell sort of the entries in `data[0..n]` by their paths' bytes.
@@ -185,6 +186,7 @@ fn sc_read_linux(ws int, dir str, ents List[int]) int
             store64(v + 32, sc_u32(st + 136) * 4294967296 + sc_u32(st + 140))
             store64(v + 40, sc_u32(st + 16))
             store64(v + 48, kind)
+            store64(v + 56, (load8(st + 28) + load8(st + 29) * 256).bit_and(4095))
             ents.push(sc_entry(ws, sc_join(dir, name, nlen)))
     os_close(fd)
     res
@@ -204,7 +206,7 @@ fn sc_read_mac(ws int, dir str, ents List[int]) int
     buf := load64(ws)
     al := buf + SC_ALIST
     store64(al, 5)
-    sc_put32(al + 4, 2181039115)
+    sc_put32(al + 4, 2181170187)
     store64(al + 8, 0)
     store64(al + 16, 0)
     sc_put32(al + 16, 517)
@@ -232,7 +234,7 @@ fn sc_mac_entry(ws int, dir str, e int, ents List[int])
     rc := sc_u32(e + 4)
     rf := sc_u32(e + 16)
     v := load64(ws) + SC_VALS
-    for i in 0..7
+    for i in 0..8
         store64(v + 8 * i, 0)
     # ATTR_CMN_ERROR: the entry could not be read.
     if rc.bit_and(536870912) != 0
@@ -258,6 +260,10 @@ fn sc_mac_entry(ws int, dir str, e int, ents List[int])
     if rc.bit_and(1024) != 0
         store64(v + 16, load64(cur) * 1000 + load64(cur + 8) / 1000000)
         cur += 16
+    # ATTR_CMN_ACCESSMASK: the permission bits.
+    if rc.bit_and(131072) != 0
+        store64(v + 56, sc_u32(cur).bit_and(4095))
+        cur += 4
     if rc.bit_and(33554432) != 0
         store64(v + 24, load64(cur))
         cur += 8

@@ -73,6 +73,31 @@ term its own thread and leave one thread only the sums the order fixes: `fold_ro
 (`fold32_term`, as `fold_f32`), and the three packing kernels a threadgroup a group, each thread bringing its own number and
 writing its own digits. Rejected: one thread a row or a group (what was measured); adding terms in a tree (changes the bits).
 
+**Fourth token run and the fused product (2026-11-30, 7bb88f47, load 2 to 3, 452 dispatches).** All bits equal. Position
+255: fused 73.0 ms, one digit 48.5 ms (20.6 tokens a second); position 1023: 80.1 and 56.5 ms. Inside the one-digit token
+the integer product cost about 16 ms, the folds 17, RMSNorm and packing 9, attention 7. The product and its fold are
+therefore replaced by the one kernel of std.gpu.37 (`fold_u4i8`, ADR 1371), which never stores the integer sums: the
+packing kernels write a plane a buffer, as that kernel reads them, the q, k, v bias moves into `rope_qkv`, and the fused
+forms take the RMSNorm's sum of squares in the 16-lane order (mode 1) so that no thread adds 1,536 numbers alone. A layer
+is 14 dispatches, a 28-layer token 395. The cloud replay gives the CPU's bits for the three forms; the Mac time is not
+measured yet.
+
+**Fifth token run (2026-11-30, 8e5e095b, load 2.6 to 4.2, 395 dispatches).** All bits equal; position 255: three digits
+73.5 ms, one digit 48.4 ms: the times of the run before, so storing the integer sums was not the cost. The one-digit token
+without its products takes 15.6 ms: the products are 33 of the 48 ms, 1.5 GMAC at about 47 GMAC/s where the block kernel
+alone measured 131. A row of the usual products has 24 groups, so a threadgroup of 32 gives a thread 64 weights and then
+two barriers. `k32.product` is the same product with the threads of a row a constant (1 to 32; with 1 nothing is shared
+and there is no barrier), and `layer.ail token POS LAYERS FORM THREADS` times a token with it, by product (q, k, v;
+output; gate and up; down; head).
+
+**Sixth run: threads a row (2026-11-30, 8c9c90fb).** One digit, position 255, bits equal in every setting: 1 thread a row
+378 ms, 2 213, 4 117, 8 73.3, 32 45.4 (22.0 tokens a second), `fold_u4i8` 47.2. A thread's own speed is the limit, not
+the barriers: the time falls with every thread added, and at 32 a row only 24 work (a row has 24 groups). So
+`k32.product` also takes `split` (1, 2 or 4 threads a group: the parts of a group's integer sum are exact, so the bits
+stay) and `rpt` (rows a threadgroup, which the fused kernels of ADR 1371 found worth 12 to 28% on the head), and the
+kernel has two timing probes with wrong numbers (the terms not added; the weights not read) to say what the ordered sum
+and the memory cost. Not measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

@@ -31,6 +31,14 @@ INT_ARGS := [7, 6, 2, 1, 8, 9]
 ## The runtime global holding the stack limit (`rt.STACK_LIMIT`, ADR 0535).
 STACK_LIMIT := 15
 
+## The runtime global holding the start of the worker stacks (`rt.STACKS`), their count (`MAXW`) and the size of each
+## slot (`STACK_SZ`, a multiple of which the region starts on), and the reserve a stack check leaves (`STACK_RESERVE`).
+## The stack check's slow path measures a worker's stack pointer against its slot (err.trap.1, #1741).
+STACKS_SLOT := 22
+STACK_WORKERS := 64
+STACK_SLOT_SZ := 8388608
+STACK_KEEP := 1048576
+
 ## A move of the parallel moves at an edge or a call: into location `dst`
 ## from location `src`, or from a constant (`imm`) or a symbol's address.
 struct Move
@@ -45,6 +53,8 @@ struct Move
 
 ## A trap stub: where checks jump, and what it passes to `rt.trap`.
 struct Stub
+    ## Where a worker's stack check goes back to when the stack is deep enough; -1 for a trap that doesn't return.
+    back int
     label int
     kind int
     a int
@@ -963,7 +973,15 @@ fn Gen.stub(mut self, kind int, x int, y int, site int, op str) int
     # A std module's `unreachable("RULE: why")` names its own rule.
     if kind == 14 and self.sites.list[site].rule == "std.unreachable"
         k = 17
-    self.stubs.push(Stub(label: l, kind: k, a: x, b: y, site: site, op: op, undo: 0))
+    self.stubs.push(Stub(back: -1, label: l, kind: k, a: x, b: y, site: site, op: op, undo: 0))
+    l
+
+## The stack check's stub, which a worker thread (its stack below the main limit) enters on every
+## recursive call: it goes back to `back` unless the stack pointer is in the last `STACK_KEEP` bytes of
+## its slot, or outside the worker stacks (#1741).
+fn Gen.stack_stub(mut self, site int, back int) int
+    l := self.stub(11, -1, -1, site, self.sites.list[site].op)
+    self.stubs[self.stubs.len() - 1].back = back
     l
 
 fn Gen.gen_inst(mut self, i mir.Inst)
@@ -1428,7 +1446,20 @@ fn Gen.call(mut self, i mir.Inst)
     if codegen.is_push(i)
         self.push(i)
         return
+    if codegen.is_poll(i)
+        self.poll(i)
+        return
     self.call_out(i)
+
+## A loop's stop point (mem.gc.2): the collector's request word is zero but
+## while a collection waits, which parks here on the cold path.
+fn Gen.poll(mut self, i mir.Inst)
+    slow := self.a.label()
+    done := self.a.label()
+    self.a.alu_mi("cmp", at_sym("globals", 8 * mir.GC_REQ_SLOT), 0)
+    self.a.jcc(CC_NE, slow)
+    self.a.bind(done)
+    self.colds.push(ColdPush(slow: slow, done: done, inst: i))
 
 ## `xs.push(v)` with room to spare is a store and a length update; only a
 ## full list calls the runtime, which grows it (native-abi.md §2).
@@ -1530,7 +1561,9 @@ fn Gen.call_out(mut self, i mir.Inst)
     if i.site >= 0 and self.sites.list[i.site].kind != "frame"
         # The stack check of err.trap.1 (ADR 0535): below the limit, trap.
         self.a.alu_rm("cmp", RSP, at_sym("globals", 8 * STACK_LIMIT))
-        self.a.jcc(CC_B, self.stub(11, -1, -1, i.site, self.sites.list[i.site].op))
+        back := self.a.label()
+        self.a.jcc(CC_B, self.stack_stub(i.site, back))
+        self.a.bind(back)
     mut moves := List[Move]()
     mut ni := 0
     mut nf := 0
@@ -1844,6 +1877,12 @@ fn Gen.prim(mut self, i mir.Inst)
             if i.name != "bswap64"
                 self.a.shift_ri("shr", d, if i.name == "bswap16" then 48 else 32)
             self.put_gpr(i.dst, d)
+        "clz64" | "ctz64" | "popcnt64" =>
+            # The bit counts (type.num.17): one `lzcnt`, `tzcnt` or `popcnt`.
+            code := if i.name == "clz64" then 189 else if i.name == "ctz64" then 188 else 184
+            d := self.out_gpr(i.dst, S1)
+            self.a.bitcount(code, d, self.gpr(i.arg(0), S0))
+            self.put_gpr(i.dst, d)
         "float_bits" =>
             d := self.out_gpr(i.dst, S1)
             self.a.vmovq_rx(d, self.xmm(i.arg(0), X0))
@@ -2012,6 +2051,17 @@ fn Gen.store_byte(mut self, mem Mem, v int)
 fn Gen.gen_stubs(mut self)
     for s in self.stubs
         self.a.bind(s.label)
+        if s.back >= 0
+            # A worker's own limit: its offset in its slot must be past the reserve (S0 is dead here).
+            trap := self.a.label()
+            self.a.mov_rr(S0, RSP)
+            self.a.alu_rm("sub", S0, at_sym("globals", 8 * STACKS_SLOT))
+            self.a.alu_ri("cmp", S0, STACK_WORKERS * STACK_SLOT_SZ)
+            self.a.jcc(CC_AE, trap)
+            self.a.alu_ri("and", S0, STACK_SLOT_SZ - 1)
+            self.a.alu_ri("cmp", S0, STACK_KEEP)
+            self.a.jcc(CC_AE, s.back)
+            self.a.bind(trap)
         mut moves := List[Move]()
         moves.push(Move(dst: RDI, src: -1, imm: s.kind, sym: "", float: false, vec: 0))
         if s.kind == 4

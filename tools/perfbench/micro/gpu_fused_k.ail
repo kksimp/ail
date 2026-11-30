@@ -1,0 +1,124 @@
+# The fused K-format dot + f32 fold kernels (std.gpu.39, ADR 1375) against std.gpu.24's block kernel alone (it writes the sums and
+# does no fold) and against block kernel + std.gpu.25's fold, the pair it replaces, model-sized: an MLP matrix of 8,960 rows of 1,536 columns (6 super-blocks a row), 1 and 8 lanes. 16
+# jobs in one `run_all`, best of 5, microseconds a job and GMAC/s. The results are checked by tests/cases/std_gpu_fused_k.ail. Prints `no metal` where there is
+# no Metal.
+# `ail build tools/perfbench/micro/gpu_fused_k.ail -o gpu_fused_k && ./gpu_fused_k`.
+use std.gpu
+use std.gpu.decode
+use std.gpu.quant
+use std.time
+
+fn fill(n int, seed int) List[u8]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    xs
+
+fn vals(n int, mul float, seed int) List[float]
+    [((((i + seed) * 37 + 11) % 101).to_float() / 50.0 - 1.0) * mul for i in 0..n]
+
+fn best_of(dev gpu.Device, jobs List[gpu.Job]) int ! gpu.GpuError
+    mut chain := List[gpu.Job]()
+    for _c in 0..16
+        for j in jobs
+            chain.push(j)
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(chain)?
+        best = best.min(time.mono_ns() - t0)
+    best / 16
+
+fn bench(dev gpu.Device, ops decode.Ops32, fmt int, name str, rows int, lanes int) ! gpu.GpuError
+    groups := 6
+    cols := groups * 256
+    bsz := [210, 176, 110, 84][fmt]
+    doff := [208, 0, 108, 80][fmt]
+    hasmin := fmt == 1 or fmt == 3
+    mut wl := fill(rows * groups * bsz, 3)
+    for b in 0..rows * groups
+        wl[b * bsz + doff] = 0
+        wl[b * bsz + doff + 1] = 0x2c
+        if hasmin
+            wl[b * bsz + doff + 2] = 0
+            wl[b * bsz + doff + 3] = 0x2c
+    w := bytes.from_list(wl)
+    x := bytes.from_list(fill(lanes * cols, 5)).block_i8(cols)
+    wb := dev.upload(w)?
+    xb := dev.upload(x)?
+    hp := bsz / 2
+    fs := decode.FoldScales(
+        soff: doff / 2,
+        srow: groups * hp,
+        sgrp: hp,
+        boff: doff / 2 + (if hasmin then 1 else 0),
+        brow: groups * hp,
+        bgrp: hp,
+    )
+    sxb := dev.buffer(4 * lanes * groups)?
+    cxb := dev.buffer(4 * lanes * groups)?
+    xsb := dev.buffer(4 * lanes * groups)?
+    sxb.write_f32(vals(lanes * groups, 0.01, 1))
+    cxb.write_f32(vals(lanes * groups, 3.0, 2))
+    xsb.write_f32(vals(lanes * groups, 20.0, 3))
+    got := dev.buffer(4 * rows * lanes)?
+    bufs := [wb, xb, xb, xb, wb, wb, sxb, cxb, xsb, got]
+    mut p := quant.fused_q6_k_pipeline(dev)?
+    if fmt == 1
+        p = quant.fused_q5_k_pipeline(dev)?
+    elif fmt == 2
+        p = quant.fused_q3_k_pipeline(dev)?
+    elif fmt == 3
+        p = quant.fused_q2_k_pipeline(dev)?
+    fused := quant.fused_k_job(p, bufs, rows, groups, lanes, 0, fs, 0)
+    t_fused := best_of(dev, [fused])?
+    macs := (rows * cols * lanes).to_float()
+    mut line := "{name} {lanes} lanes: fused {t_fused / 1000} us ({macs / t_fused.to_float()} GMAC/s)"
+    # the block kernel of std.gpu.24 alone (it writes the integer sums, no fold): the fused kernel's cost over it is the fold
+    sumb := dev.buffer(4 * rows * groups * 16 * lanes)?
+    mut pb := quant.q6_k_pipeline(dev)?
+    mut blk := quant.q6_k_job(pb, wb, xb, sumb, groups, 0, rows, lanes)
+    if fmt == 1
+        pb = quant.q5_k_pipeline(dev)?
+        blk = quant.q5_k_job(pb, wb, xb, sumb, groups, 0, rows, lanes)
+    elif fmt == 2
+        pb = quant.q3_k_pipeline(dev)?
+        blk = quant.q3_k_job(pb, wb, xb, sumb, groups, 0, rows, lanes)
+    elif fmt == 3
+        pb = quant.q2_k_pipeline(dev)?
+        blk = quant.q2_k_job(pb, wb, xb, sumb, groups, 0, rows, lanes)
+    t_blk := best_of(dev, [blk])?
+    # the fold of std.gpu.25 alone (mode 4, over the block kernel's buffer: the values are not meaningful, the cost is): block + fold
+    # is what the fused kernel replaces
+    fj := ops.fold(
+        sumb,
+        wb,
+        wb,
+        sxb,
+        cxb,
+        xsb,
+        got,
+        rows,
+        groups,
+        lanes,
+        lanes,
+        4,
+        rows * groups * lanes,
+        fs,
+        0,
+    )
+    t_fold := best_of(dev, [fj])?
+    t_both := best_of(dev, [blk, fj])?
+    line = "{line}, block alone {t_blk / 1000} us, fold alone {t_fold / 1000} us, block + fold {t_both / 1000} us"
+    print(line)
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    ops := decode.open32(dev)?
+    for lanes in [1, 8]
+        for fmt in 0..4
+            bench(dev, ops, fmt, ["q6_k", "q5_k", "q3_k", "q2_k"][fmt], 8960, lanes)?
