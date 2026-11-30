@@ -1,0 +1,20 @@
+## std.gpu.7: jobs chained in one `run_all` (one command buffer, one encoder) each see what the ones before wrote: 40
+## increments of one buffer in one batch give 40. Prints `gpu chain ok` on every host: where there is no Metal it stops there.
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu chain ok")
+        return
+    src := "#include <metal_stdlib>\nusing namespace metal;\nkernel void bump(device int* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = a[i] + 1; }"
+    p := dev.pipeline(src, "bump")?
+    a := dev.buffer(4096 * 4)?
+    mut jobs := List[gpu.Job]()
+    for _c in 0..40
+        jobs.push(gpu.Job(p: p, bufs: [a], consts: [], n: 4096))
+    dev.run_all(jobs)?
+    got := a.read_i32(4096)
+    for i in 0..4096
+        assert(got[i] == 40, "a chained dispatch did not see the one before at {i}: {got[i]}")
+    dev.run_all([])?
+    print("gpu chain ok")
