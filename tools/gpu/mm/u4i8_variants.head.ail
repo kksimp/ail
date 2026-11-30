@@ -1,0 +1,100 @@
+## Variants of the integer product of the f32 profile (std.gpu.9) on a layer-sized matrix, to see what bounds it on the
+## GPU: the kernel the layer uses, the same with the multiplies left out (the memory floor), the same on one row's weights
+## (the arithmetic floor), and a matrix-unit kernel (`simdgroup_matrix`), each checked against the layer's kernel (exact
+## integers) and timed. Run with `tools/gpu/mm/run.sh [ROWS [TW]]` on a Mac; one line for each variant. ADR 1419 follow-up.
+## This file is generated: edit tools/gpu/mm/gen.py and run it.
+use std.env
+use std.gpu
+use std.time
+
+fn weights(rows int, rb int) bytes
+    mut x := 88172645463325252
+    mut out := List[u8]()
+    for _i in 0..rows * rb
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push_u8((x >> 33) & 255)
+    bytes.from_list(out)
+
+## `tw` lanes of `n` columns of int8, in the layout of `block_i8(n)`.
+fn acts(n int, tw int) bytes
+    mut x := 4242
+    mut out := List[u8]()
+    for _i in 0..n * tw
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push_u8((x >> 33) & 255)
+    bytes.from_list(out).block_i8(n)
+
+fn best_of(dev gpu.Device, jobs List[gpu.Job]) int ! gpu.GpuError
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        best = best.min(time.mono_ns() - t0)
+    best
+
+## One variant: compile, run once and compare with `want`, then time 10 runs in one command buffer.
+fn variant(
+    dev gpu.Device,
+    label str,
+    src str,
+    entry str,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    consts List[int],
+    n int,
+    tg int,
+    want List[int],
+    wbytes int,
+    macs int,
+) ! gpu.GpuError
+    p := dev.pipeline(src, entry) else err
+        print("  {label}: not run ({err})")
+        return
+    job := gpu.Job(p: p, bufs: [w, xt, out], consts: consts, n: n, tg: tg)
+    dev.run_all([job])?
+    got := out.read_i32(want.len())
+    mut bad := 0
+    for i in 0..want.len()
+        if got[i] != want[i]
+            bad += 1
+    ten := [job for _k in 0..10]
+    ns := best_of(dev, ten)? / 10
+    secs := ns.to_float() / 1000000000.0
+    print("  {label:<34} {ns.to_float() / 1000000.0:.3} ms  {wbytes.to_float() / secs / 1000000000.0:.1} GB/s of weights  {macs.to_float() / secs / 1000000000.0:.1} GMAC/s  {if bad == 0 then "sums equal" else "sums differ in {bad}"}")
+
+fn main() !
+    dev := gpu.open() else
+        print("u4i8_variants: no metal")
+        return
+    args := env.args()
+    rows := (args.get(0) else "17920").to_int() else 17920
+    tw := (args.get(1) else "3").to_int() else 3
+    cols := 1536
+    rb := cols / 2
+    g := 32
+    groups := rb / g
+    w := dev.upload(weights(rows, rb))?
+    xt := dev.upload(acts(2 * rb, tw))?
+    out := dev.buffer(rows * groups * tw * 4)?
+    wbytes := rows * rb
+    macs := rows * rb * 2 * tw
+    print("u4i8 variants: {rows} rows x {cols} columns, groups of {2 * g} columns, {tw} lanes; weights {wbytes / 1000000} MB")
+    base := dev.u4i8_pipeline_fast(tw, rows)?
+    bj := gpu.u4i8_fast_job(base, w, xt, out, rb, g, 0, rows, tw)
+    dev.run_all([bj])?
+    want := out.read_i32(rows * groups * tw)
+    ten := [bj for _k in 0..10]
+    ns := best_of(dev, ten)? / 10
+    secs := ns.to_float() / 1000000000.0
+    name := "layer kernel (u4i8_pipeline_fast)"
+    print("  {name:<34} {ns.to_float() / 1000000.0:.3} ms  {wbytes.to_float() / secs / 1000000000.0:.1} GB/s of weights  {macs.to_float() / secs / 1000000000.0:.1} GMAC/s")
+    consts := [rb, g, 0, groups, rows, tw]
+    rpt := 2
+    nrows := (rows + rpt - 1) / rpt * groups * tw
+    variant(dev, "rowsw rpt 2 (copy of the kernel)", ROWSW_MSL, "rowsw", w, xt, out, consts, nrows, 0, want, wbytes, macs)?
+    variant(dev, "floor: weights read, no multiply", "#define FLOOR 1\n{ROWSW_MSL}", "rowsw", w, xt, out, consts, nrows, 0, want, wbytes, macs)?
+    variant(dev, "floor: multiply, one row's weights", "#define SAMEROW 1\n{ROWSW_MSL}", "rowsw", w, xt, out, consts, nrows, 0, want, wbytes, macs)?
+    tiles := (rows + 7) / 8
+    variant(dev, "matrix unit, half tiles", MMA_MSL, "mma", w, xt, out, consts, tiles * 32, 32, want, wbytes, macs)?
+    variant(dev, "matrix unit, float tiles", "#define TT float\n{MMA_MSL}", "mma", w, xt, out, consts, tiles * 32, 32, want, wbytes, macs)?

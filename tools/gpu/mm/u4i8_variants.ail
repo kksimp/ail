@@ -1,0 +1,173 @@
+## Variants of the integer product of the f32 profile (std.gpu.9) on a layer-sized matrix, to see what bounds it on the
+## GPU: the kernel the layer uses, the same with the multiplies left out (the memory floor), the same on one row's weights
+## (the arithmetic floor), and a matrix-unit kernel (`simdgroup_matrix`), each checked against the layer's kernel (exact
+## integers) and timed. Run with `tools/gpu/mm/run.sh [ROWS [TW]]` on a Mac; one line for each variant. ADR 1419 follow-up.
+## This file is generated: edit tools/gpu/mm/gen.py and run it.
+use std.env
+use std.gpu
+use std.time
+
+fn weights(rows int, rb int) bytes
+    mut x := 88172645463325252
+    mut out := List[u8]()
+    for _i in 0..rows * rb
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push_u8((x >> 33) & 255)
+    bytes.from_list(out)
+
+## `tw` lanes of `n` columns of int8, in the layout of `block_i8(n)`.
+fn acts(n int, tw int) bytes
+    mut x := 4242
+    mut out := List[u8]()
+    for _i in 0..n * tw
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push_u8((x >> 33) & 255)
+    bytes.from_list(out).block_i8(n)
+
+fn best_of(dev gpu.Device, jobs List[gpu.Job]) int ! gpu.GpuError
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        best = best.min(time.mono_ns() - t0)
+    best
+
+## One variant: compile, run once and compare with `want`, then time 10 runs in one command buffer.
+fn variant(
+    dev gpu.Device,
+    label str,
+    src str,
+    entry str,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    consts List[int],
+    n int,
+    tg int,
+    want List[int],
+    wbytes int,
+    macs int,
+) ! gpu.GpuError
+    p := dev.pipeline(src, entry) else err
+        print("  {label}: not run ({err})")
+        return
+    job := gpu.Job(p: p, bufs: [w, xt, out], consts: consts, n: n, tg: tg)
+    dev.run_all([job])?
+    got := out.read_i32(want.len())
+    mut bad := 0
+    for i in 0..want.len()
+        if got[i] != want[i]
+            bad += 1
+    ten := [job for _k in 0..10]
+    ns := best_of(dev, ten)? / 10
+    secs := ns.to_float() / 1000000000.0
+    print("  {label:<34} {ns.to_float() / 1000000.0:.3} ms  {wbytes.to_float() / secs / 1000000000.0:.1} GB/s of weights  {macs.to_float() / secs / 1000000000.0:.1} GMAC/s  {if bad == 0 then "sums equal" else "sums differ in {bad}"}")
+
+fn main() !
+    dev := gpu.open() else
+        print("u4i8_variants: no metal")
+        return
+    args := env.args()
+    rows := (args.get(0) else "17920").to_int() else 17920
+    tw := (args.get(1) else "3").to_int() else 3
+    cols := 1536
+    rb := cols / 2
+    g := 32
+    groups := rb / g
+    w := dev.upload(weights(rows, rb))?
+    xt := dev.upload(acts(2 * rb, tw))?
+    out := dev.buffer(rows * groups * tw * 4)?
+    wbytes := rows * rb
+    macs := rows * rb * 2 * tw
+    print("u4i8 variants: {rows} rows x {cols} columns, groups of {2 * g} columns, {tw} lanes; weights {wbytes / 1000000} MB")
+    base := dev.u4i8_pipeline_fast(tw, rows)?
+    bj := gpu.u4i8_fast_job(base, w, xt, out, rb, g, 0, rows, tw)
+    dev.run_all([bj])?
+    want := out.read_i32(rows * groups * tw)
+    ten := [bj for _k in 0..10]
+    ns := best_of(dev, ten)? / 10
+    secs := ns.to_float() / 1000000000.0
+    name := "layer kernel (u4i8_pipeline_fast)"
+    print("  {name:<34} {ns.to_float() / 1000000.0:.3} ms  {wbytes.to_float() / secs / 1000000000.0:.1} GB/s of weights  {macs.to_float() / secs / 1000000000.0:.1} GMAC/s")
+    consts := [rb, g, 0, groups, rows, tw]
+    rpt := 2
+    nrows := (rows + rpt - 1) / rpt * groups * tw
+    variant(
+        dev,
+        "rowsw rpt 2 (copy of the kernel)",
+        ROWSW_MSL,
+        "rowsw",
+        w,
+        xt,
+        out,
+        consts,
+        nrows,
+        0,
+        want,
+        wbytes,
+        macs,
+    )?
+    variant(
+        dev,
+        "floor: weights read, no multiply",
+        "#define FLOOR 1\n{ROWSW_MSL}",
+        "rowsw",
+        w,
+        xt,
+        out,
+        consts,
+        nrows,
+        0,
+        want,
+        wbytes,
+        macs,
+    )?
+    variant(
+        dev,
+        "floor: multiply, one row's weights",
+        "#define SAMEROW 1\n{ROWSW_MSL}",
+        "rowsw",
+        w,
+        xt,
+        out,
+        consts,
+        nrows,
+        0,
+        want,
+        wbytes,
+        macs,
+    )?
+    tiles := (rows + 7) / 8
+    variant(
+        dev,
+        "matrix unit, half tiles",
+        MMA_MSL,
+        "mma",
+        w,
+        xt,
+        out,
+        consts,
+        tiles * 32,
+        32,
+        want,
+        wbytes,
+        macs,
+    )?
+    variant(
+        dev,
+        "matrix unit, float tiles",
+        "#define TT float\n{MMA_MSL}",
+        "mma",
+        w,
+        xt,
+        out,
+        consts,
+        tiles * 32,
+        32,
+        want,
+        wbytes,
+        macs,
+    )?
+
+ROWSW_MSL := "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n\n#ifndef FLOOR\n#define FLOOR 0\n#endif\n#ifndef SAMEROW\n#define SAMEROW 0\n#endif\n#define RPT 2\nstatic int chunk(uint4 wv, uint4 xl, uint4 xh) \{\n#if FLOOR\n    return int(wv.x ^ wv.y ^ wv.z ^ wv.w);\n#else\n    uint4 wl = wv & 0x0F0F0F0Fu;\n    uint4 wh = (wv >> 4) & 0x0F0F0F0Fu;\n    short4 s = short4(as_type<uchar4>(wl.x)) * short4(as_type<char4>(xl.x)) + short4(as_type<uchar4>(wh.x)) * short4(as_type<char4>(xh.x));\n    s += short4(as_type<uchar4>(wl.y)) * short4(as_type<char4>(xl.y)) + short4(as_type<uchar4>(wh.y)) * short4(as_type<char4>(xh.y));\n    s += short4(as_type<uchar4>(wl.z)) * short4(as_type<char4>(xl.z)) + short4(as_type<uchar4>(wh.z)) * short4(as_type<char4>(xh.z));\n    s += short4(as_type<uchar4>(wl.w)) * short4(as_type<char4>(xl.w)) + short4(as_type<uchar4>(wh.w)) * short4(as_type<char4>(xh.w));\n    return int(s.x) + int(s.y) + int(s.z) + int(s.w);\n#endif\n}\nkernel void rowsw(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& rb [[buffer(3)]], constant int& g [[buffer(4)]], constant int& r0 [[buffer(5)]], constant int& groups [[buffer(6)]], constant int& rows [[buffer(7)]], constant int& tw [[buffer(8)]], uint i [[thread_position_in_grid]]) \{\n    uint lane = i % uint(tw);\n    uint j = i / uint(tw);\n    uint group = j % uint(groups);\n    uint row0 = (j / uint(groups)) * RPT;\n    uint xl = (group * 2u * uint(g)) / 4u;\n    uint xh = xl + uint(g) / 4u;\n    int acc[RPT];\n    device const uchar* wr[RPT];\n    for (uint r = 0; r < RPT; r++) \{\n        acc[r] = 0;\n        uint rr = SAMEROW ? 0u : min(row0 + r, uint(rows) - 1u);\n        wr[r] = w + ulong(rr + uint(r0)) * ulong(rb) + ulong(group) * ulong(g);\n    }\n    for (uint k = 0; k < uint(g) / 16u; k++) \{\n        uint c = k * 4u;\n        uint4 lo = uint4(xt[(xl + c) * uint(tw) + lane], xt[(xl + c + 1u) * uint(tw) + lane], xt[(xl + c + 2u) * uint(tw) + lane], xt[(xl + c + 3u) * uint(tw) + lane]);\n        uint4 hi = uint4(xt[(xh + c) * uint(tw) + lane], xt[(xh + c + 1u) * uint(tw) + lane], xt[(xh + c + 2u) * uint(tw) + lane], xt[(xh + c + 3u) * uint(tw) + lane]);\n        for (uint r = 0; r < RPT; r++)\n            acc[r] += chunk(((device const uint4*)wr[r])[k], lo, hi);\n    }\n    for (uint r = 0; r < RPT; r++)\n        if (row0 + r < uint(rows))\n            out[((row0 + r) * uint(groups) + group) * uint(tw) + lane] = acc[r];\n}\n"
+MMA_MSL := "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\nusing namespace metal;\n\n#ifndef TT\n#define TT half\n#endif\nkernel void mma(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& rb [[buffer(3)]], constant int& g [[buffer(4)]], constant int& r0 [[buffer(5)]], constant int& groups [[buffer(6)]], constant int& rows [[buffer(7)]], constant int& tw [[buffer(8)]], uint tid [[thread_index_in_threadgroup]], uint tile [[threadgroup_position_in_grid]]) \{\n    threadgroup TT A[8 * 128];\n    threadgroup TT B[128 * 8];\n    threadgroup float D[64];\n    uint G = uint(g);\n    uint K = 2u * G;\n    for (uint e = tid; e < K * 8u; e += 32u) B[e] = TT(0);\n    simdgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint group = 0; group < uint(groups); group++) \{\n        for (uint e = tid; e < 8u * (G / 4u); e += 32u) \{\n            uint row = e / (G / 4u);\n            uint wi = e % (G / 4u);\n            uint rr = min(tile * 8u + row, uint(rows) - 1u);\n            uint wv = ((device const uint*)(w + ulong(rr + uint(r0)) * ulong(rb) + ulong(group) * ulong(G)))[wi];\n            for (uint c = 0; c < 4u; c++) \{\n                A[row * K + wi * 4u + c] = TT((wv >> (8u * c)) & 15u);\n                A[row * K + G + wi * 4u + c] = TT((wv >> (8u * c + 4u)) & 15u);\n            }\n        }\n        for (uint e = tid; e < (K / 4u) * uint(tw); e += 32u) \{\n            uint j = e / uint(tw);\n            uint lane = e % uint(tw);\n            char4 xv = as_type<char4>(xt[((group * 2u * G) / 4u + j) * uint(tw) + lane]);\n            for (uint c = 0; c < 4u; c++) B[(j * 4u + c) * 8u + lane] = TT(xv[c]);\n        }\n        simdgroup_barrier(mem_flags::mem_threadgroup);\n        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n        for (uint kb = 0; kb < K; kb += 8u) \{\n            simdgroup_matrix<TT, 8, 8> a;\n            simdgroup_matrix<TT, 8, 8> b;\n            simdgroup_load(a, A + kb, K);\n            simdgroup_load(b, B + kb * 8u, 8);\n            simdgroup_multiply_accumulate(acc, a, b, acc);\n        }\n        simdgroup_store(acc, D, 8);\n        simdgroup_barrier(mem_flags::mem_threadgroup);\n        for (uint e = tid; e < 8u * uint(tw); e += 32u) \{\n            uint row = e / uint(tw);\n            uint lane = e % uint(tw);\n            uint r = tile * 8u + row;\n            if (r < uint(rows))\n                out[(r * uint(groups) + group) * uint(tw) + lane] = int(D[row * 8u + lane]);\n        }\n        simdgroup_barrier(mem_flags::mem_threadgroup);\n    }\n}\n"
