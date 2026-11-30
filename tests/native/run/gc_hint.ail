@@ -1,0 +1,36 @@
+# mem.gc.8: `gc.hint()` collects only when a collection is nearly due; `gc.stats()` counts and times the pauses.
+use std.gc
+
+fn stat(m Map[str, int], key str) int
+    m.get(key) else -1
+
+fn churn(n int) int
+    mut total := 0
+    for i in 0..n
+        row := [i, i + 1, i + 2, i + 3]
+        total += row.len()
+    total
+
+fn main()
+    s0 := gc.stats()
+    print(stat(s0, "collections") >= 0)
+    # Nothing allocated yet: the hint does nothing.
+    print(gc.hint())
+    mut keep := List[List[int]]()
+    for i in 0..400_000
+        keep.push([i, i, i, i, i, i, i, i])
+    mut ran := false
+    for _ in 0..40
+        if gc.hint()
+            ran = true
+        keep.push([1, 2, 3, 4, 5, 6, 7, 8])
+        _ := churn(100_000)
+    s1 := gc.stats()
+    print(stat(s1, "collections") >= 1)
+    print(stat(s1, "pause_us") >= 0)
+    print(stat(s1, "max_pause_us") <= stat(s1, "pause_us"))
+    print(stat(s1, "live_bytes") > 0)
+    print(stat(s1, "hinted") >= 0)
+    print(ran)
+    print(ran == (stat(s1, "hinted") > 0))
+    print(keep.len() > 400_000)
