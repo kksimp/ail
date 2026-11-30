@@ -47,6 +47,9 @@ token 128 and 120 (Q4_0, Q8_0) against 50 and 39. The MLP shape (8960 rows) at o
 not the kernel. A SIMD-group or threadgroup form does not touch that. The fix is fewer, larger dispatches: matrices that share
 the activations (gate and up, q, k and v) are uploaded stacked in one buffer and run as one job over the stacked rows, with
 the existing kernels and the same sums. `gpu_quant.ail` measures the stacked sizes (`mlp x2`, `mlp x4`).
+Measured (M2, chained, GMAC/s, one token; CPU about 40 to 50): MLP alone Q4_0 51, Q8_0 56, Q4_K 67; stacked x2 99, 64, 80; stacked x4
+113, 71, 102. At eight tokens stacked x4 gives Q4_0 176, Q8_0 154, Q4_K 123 against the CPU's 105, 122 and 24. So ail-llm should stack gate and
+up (and q, k, v) in one uploaded buffer.
 
 ## Rejected alternatives
 
