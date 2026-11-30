@@ -723,11 +723,21 @@ fn net_connect_tls(host str, port int, at str) int
 ## handshake reads each give up after `ms` milliseconds; the connection then has the default timeout.
 fn net_connect_tls_within(host str, port int, ms int, at str) int
     pol_net(host, port, "net.connect_tls")
-    h := net_dial_ms(host, port, "{host}:{port}", ms, at)
+    # std.net.13, std.net.30: `HTTPS_PROXY` and `NO_PROXY` apply as for an `https://` request.
+    px := proxy_find("https", host, port, "{host}:{port}", at)
+    if failed()
+        return 0
+    mut h := 0
+    if px != 0
+        h = net_dial_ms(str_at(load64(px)), load64(px + 8), "{host}:{port}", ms, at)
+    else
+        h = net_dial_ms(host, port, "{host}:{port}", ms, at)
     if h == 0
         return 0
     o := net_obj(h)
     store64(o + NET_TIMEOUT, ms)
+    if px != 0 and not proxy_tunnel(h, host, port, px, "{host}:{port}", at)
+        return 0
     te := tc_connect(o, host)
     store64(o + NET_TIMEOUT, NET_DEFAULT_MS)
     if te != 0

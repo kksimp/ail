@@ -40,6 +40,26 @@ fn lane_form(t str, name str, n int?) LaneForm?
             f.imm = if t == "U8x32" then 0 elif t == "I8x32" then 1 else 2
         "tbl" =>
             f.mop = "ltbl"
+        "wrapping_sub" =>
+            if bits == 8
+                return none
+            f.mop = "lalu"
+            f.imm = if bits == 16 then 1 else 2
+        "sat_sub" =>
+            if t != "I16x16"
+                return none
+            f.mop = "lalu"
+            f.imm = 3
+        "wrapping_mul" =>
+            if bits == 8
+                return none
+            f.mop = "lalu"
+            f.imm = if bits == 16 then 4 else 5
+        "mulhi" =>
+            if t != "I16x16"
+                return none
+            f.mop = "lalu"
+            f.imm = 6
         "madd_u8i8" =>
             f.mop = "lmaddubs"
             f.args = ["I8x32"]
@@ -105,6 +125,8 @@ fn Lower.lane_call(mut self, s str, name str, r Val, args List[ast.Arg], npos as
     if not is_lane_struct(s)
         return none
     t := s.split(".").last() else ""
+    if name == "store_u8" and t == "I16x16" and args.len() == 2
+        return self.lane_list_store(s, r, args, npos)
     count := if args.len() == 1 then lane_count(args[0]) else none
     if name == "get"
         return self.lane_get(t, r, count)
@@ -158,6 +180,8 @@ fn Lower.lane_obj(mut self, t Ty, x int) int
 ## `T.load(b, at)` of `U8x32` and `I8x32` (std.lane.3): when the 32 bytes at `at` are inside `b`, one `lload`; otherwise
 ## the call of the AIL body, which traps (a cold block, so the hot path has two compares and no call).
 fn Lower.lane_static(mut self, n str, name str, args List[ast.Arg], npos ast.Pos) Val?
+    if name == "load_u8" and n.ends_with(".I16x16") and args.len() == 2
+        return self.lane_list_load(n, args, npos)
     bcast := name == "bcast16"
     if (name != "load" and not bcast)
         or args.len() != 2
@@ -229,3 +253,47 @@ fn Lower.lane_get(mut self, t str, r Val, count int?) Val?
             x = op("shr", [x, konst(s, Ty.Int)], Ty.Int)
         x = op("band", [x, konst((1 << bits) - 1, Ty.Int)], Ty.Int)
     Val(id: x, ty: Ty.Int)
+
+## The 32 bytes of the `List[u8]` `xs` from `at`, when they are wholly inside it (std.lane.14): the data pointer of the
+## list and the two compares of the bounds test; a failure is the call of `rt.lane_list_trap` in a cold block.
+fn Lower.lane_list_ptr(mut self, xs int, at int, npos ast.Pos) int
+    last := op("sub", [op("len", [xs], Ty.Int), konst(32, Ty.Int)], Ty.Int)
+    fail := new_block()
+    self.check(op("le", [konst(0, Ty.Int), at], Ty.Bool), fail)
+    self.check(op("le", [at, last], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("std.lane.14", npos)
+    call("rt.lane_list_trap", [texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    p := self.rawop("list_addr", [xs], Ty.Int)
+    self.rawop("load64", [op("add", [p, konst(16, Ty.Int)], Ty.Int)], Ty.Int)
+
+## `I16x16.load_u8(xs, at)`: one `lload` from the data of the list.
+fn Lower.lane_list_load(mut self, n str, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    xs := lower_value(args[0].value, Ty.List(Ty.Sized("u8")))?
+    at := lower_value(args[1].value, Ty.Int)?
+    if xs.ty != Ty.List(Ty.Sized("u8")) or at.ty != Ty.Int
+        return none
+    data := self.lane_list_ptr(xs.id, at.id, npos)
+    x := op("lload", [data, at.id], Ty.Vec4)
+    t := Ty.Struct(n)
+    Val(id: self.lane_obj(t, x), ty: t)
+
+## `v.store_u8(mut xs, at)` on an `I16x16`: one `lstore` into the data of the list.
+fn Lower.lane_list_store(mut self, s str, r Val, args List[ast.Arg], npos ast.Pos) Val?
+    if args[0].label != none or not args[0].mutable or args[1].label != none or args[1].mutable
+        return none
+    xs := deref_use(lower_value(args[0].value, Ty.List(Ty.Sized("u8")))?, npos)
+    at := lower_value(args[1].value, Ty.Int)?
+    if xs.ty != Ty.List(Ty.Sized("u8")) or at.ty != Ty.Int
+        return none
+    v := self.lane_vec(r.id)
+    data := self.lane_list_ptr(xs.id, at.id, npos)
+    emit(inst(-1, "lstore", [data, at.id, v]), Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)
