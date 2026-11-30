@@ -284,6 +284,7 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
         hints: hints,
         apart: apart,
         arrive: arrive,
+        soft: soft_compares(f),
         weight: [],
         weighed: false,
         hot: [],
@@ -637,6 +638,9 @@ struct Scan
     apart List[List[int]]
     ## The register a parameter arrived in, else -1.
     arrive List[int]
+    ## Whether a value is a comparison only the next `select` or the block's branch reads: the code generators set
+    ## the flags and read them, so it holds no register, and it must not push another value out of one (#1791).
+    soft List[bool]
     ## How much a value costs to keep in memory: its definitions and uses,
     ## each counted 8 times over for every loop it sits in.
     weight List[int]
@@ -742,6 +746,9 @@ fn Scan.assign(mut self, v int, float bool, t Target)
             if self.free(r, v)
                 pick = r
                 break
+    if pick < 0 and self.soft[v]
+        self.loc[v] = self.slot_for(v)
+        return
     if pick < 0 and not self.weighed
         self.weight = use_weights(self.func)
         self.hot = in_loops(self.func)
@@ -776,6 +783,31 @@ fn Scan.assign(mut self, v int, float bool, t Target)
     if (t.int_callee.contains(pick) or t.float_callee.contains(pick))
         and not self.saved.contains(pick)
         self.saved.push(pick)
+
+## The comparisons that only the instruction after them (a `select`) or the branch ending their block reads.
+fn soft_compares(f mir.Func) List[bool]
+    mut uses := [0 for _ in 0..f.vals.len()]
+    for blk in f.blocks
+        for i in blk.insts
+            for a in i.operands()
+                uses[a] += 1
+        for a in blk.term.uses()
+            uses[a] += 1
+    mut out := [false for _ in 0..f.vals.len()]
+    for blk in f.blocks
+        n := blk.insts.len()
+        for k in 0..n
+            i := blk.insts[k]
+            if i.dst < 0 or uses[i.dst] != 1 or not COMPARES.contains(i.op)
+                continue
+            if k + 1 < n
+                if blk.insts[k + 1].op == "select" and blk.insts[k + 1].arg(0) == i.dst
+                    out[i.dst] = true
+            elif blk.term.kind == "branch" and blk.term.cond == i.dst
+                out[i.dst] = true
+    out
+
+COMPARES := ["eq", "ne", "lt", "le", "gt", "ge"]
 
 ## What spilling `v` costs per position of register it would free: its
 ## weight over the length of its interval. A temporary read on the next
