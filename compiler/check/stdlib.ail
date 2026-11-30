@@ -119,7 +119,17 @@ STD_FUNCTIONS := [
     ],
     ["hw", "at", "fence", "fence_io"],
     ["mem", "alloc", "c_fn", "cast", "cstr", "free", "from_cstr", "null"],
-    ["io", "eprint", "exit", "read_all", "read_bytes", "read_exact", "read_line", "write_bytes"],
+    [
+        "io",
+        "eprint",
+        "exit",
+        "input_ready",
+        "read_all",
+        "read_bytes",
+        "read_exact",
+        "read_line",
+        "write_bytes",
+    ],
     [
         "net",
         "connect",
@@ -132,6 +142,8 @@ STD_FUNCTIONS := [
         "listen_tls",
         "listen_tls_alpn",
         "lookup",
+        "lookup_all",
+        "lookup_v6",
         "open",
         "options",
         "post",
@@ -195,7 +207,7 @@ STD_FUNCTIONS := [
     ],
     ["tensor", "from", "from_fn", "zeros"],
     ["task", "cancelled", "check", "select", "set_threads", "stack_left", "threads"],
-    ["time", "mono_ns", "now_ms", "since_ms", "sleep_ms"],
+    ["time", "cpu_ms", "mono_ns", "now_ms", "since_ms", "sleep_ms"],
     ["tz", "offset", "system"],
     ["ui", "clipboard_get", "clipboard_set", "key_code", "open"],
 ]
@@ -505,6 +517,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.io.7: `read_exact` reads a given number of bytes, or none at the end.
     if key == "io.read_exact"
         return StdSig(params: [Ty.Int], ret: Ty.Opt(Ty.Bytes))
+    # std.io.8: `input_ready` says whether a read of standard input would not wait.
+    if key == "io.input_ready"
+        return StdSig(params: [Ty.Int], ret: Ty.Bool)
     # std.io.6: `write_bytes` writes raw bytes to standard output.
     if key == "io.write_bytes"
         return StdSig(params: [Ty.Bytes], ret: Ty.Unit)
@@ -643,7 +658,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
             "net.NetError",
             self.std_struct("net.Udp"),
         ))
-    if key == "net.lookup"
+    if key == "net.lookup" or key == "net.lookup_v6" or key == "net.lookup_all"
         return StdSig(params: [text], ret: self.fails_with("net.NetError", Ty.ListOf(text)))
     if key == "regex.compile"
         return StdSig(params: [text], ret: Ty.Res(
@@ -690,7 +705,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: Ty.Int)
     if key == "time.sleep_ms"
         return StdSig(params: [Ty.Int], ret: Ty.Unit)
-    if key == "time.mono_ns"
+    if key == "time.mono_ns" or key == "time.cpu_ms"
         return StdSig(params: [], ret: Ty.Int)
     if key == "time.since_ms"
         return StdSig(params: [Ty.Int], ret: Ty.Int)

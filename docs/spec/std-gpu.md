@@ -351,11 +351,16 @@ output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, n, group, 
 then `+ bias[row]` and `res[row] +` where asked.
 `k32.rope_qkv(qkv, cs, sn, kc, vc, bias, heads, nkv, hd, pos, has_bias)` is `Ops32.rope` over the q of a stacked output and
 `Ops32.rope_kv` over its k and v in one job; with `has_bias` it first adds `bias` (as long as the stacked output) as
-`Ops32.add` would, and without it `bias` is not read. `k32.product(bufs, rows, groups, mode, rb, gb, scales, tpr, split, rpt)` is the fused product of `std.gpu.37` for one lane
-(the buffers, `rb`, `gb` and `scales` of `quant.fused_u4i8_job`) with the layout of its threads a choice: a threadgroup is
-`rpt` rows, and a row has `tpr` threads (`split` 0) or `split` threads a group (1, 2 or 4), at most 1024 threads a
-threadgroup. A group's integer sum is exact in any order and a row's first thread adds the terms in group order, so the
-bits do not depend on the layout. `group` is from 16 to 64 (a threadgroup is a group) and an RMSNorm's
+`Ops32.add` would, and without it `bias` is not read. `k32.attn_softmax16(scratch, n, heads, hd, maxn)` replaces the second job of `Ops32.attn_fast`: the weights are
+`exp32(score - max) / sum` with `sum` the `decode.dot32` of the `exp32` values and ones (the 16-lane order), so its
+numbers differ from that job's by the order of one sum; a program and its CPU reference pick one of the two. `k32.attn_blocks(vc, scratch, n, heads, nkv, hd, maxn)` replaces the third job of `Ops32.attn_fast` and makes four
+outputs a thread (`hd` a multiple of 4), the same bits. `k32.product(bufs, rows, groups, mode, rb, gb, scales, tpr, rpt, res, has_res, rounds)` is the fused product of `std.gpu.37` for one lane (the
+buffers, `rb`, `gb` and `scales` of `quant.fused_u4i8_job`) with the layout of its threads a choice: a threadgroup is `rpt`
+rows of `tpr` threads (`rpt * groups` at most 512, `rpt * tpr` at most 1024). A row's first thread adds the terms in
+group order, so the bits do not depend on the layout. The job runs the kernel compiled with the smallest threadgroup
+memory that holds its terms (`layer.product_slot(rpt * groups)`: 32, 64, 128, 256 or 512 terms). With `has_res` the output is `res[row]` plus the product, the
+bits of `Ops32.add` after it; without it `res` is not read. With `rounds` a thread does one group of each round of `tpr` groups
+(then `rpt * tpr` is at most 512), the same bits. `group` is from 16 to 64 (a threadgroup is a group) and an RMSNorm's
 `n` at most 4096 in these. `planes` 3 is the packing of `std.gpu.20`. `planes` 1 packs one digit from -127 to 127 into `x0`
 alone (`x1` and `x2` are not written): `sx[g]` is the group's largest magnitude over 127 (1.0 when that is zero), and the
 product costs a third of the integer work at 8 bits an activation in place of 24. *(ADR 1369)*
@@ -499,3 +504,28 @@ fn main() ! gpu.GpuError
 **std.gpu.37** — The fused kernels of `std.gpu.quant` (`fused_u4i8_job`, `fused_q_job`, `fused_q4_k_job`, *experimental*) give, for each (row, lane), the `f32` that `Ops32.fold` (std.gpu.25) gives for the integer sums of the matching block kernel (`block_u4i8`, `block_q4_0`, `block_q8_0`, `block_q4_k`), bit for bit, and write one `f32` per output with no integer sums in memory. Group terms are added in group order from `0.0f` (ADR 1371).
 
 **std.gpu.38** — A fused job needs `rows >= 0`, `groups >= 1`, `r0 >= 0`, `lanes` one of 1, 4, 8, 16, a mode valid for its format (u4i8: 0 and 1; Q4_0 and Q8_0: 2 and 3) and, for u4i8, `rb` and `gb` multiples of 16; otherwise the call traps with the rule ID.
+
+**std.gpu.40** — `gpu.offload([f(..) par for r in 0..n])` and `gpu.offload_int(..)` *(experimental)* mark one parallel comprehension as offloadable; the call returns its argument (a `List[float]`, or a `List[int]` for `offload_int`). A marked comprehension is offloaded under the conditions of std.gpu.6 and falls back to the CPU loop in the same cases; the result type the call names (`float` for `offload`, `int` for `offload_int`) must be the type `f` returns, else the comprehension is not offloaded. *(ADR 1386, kksimp/ail#1802)*
+
+**std.gpu.41** — A build with `--accel=marked` (`AIL_ACCEL=marked`) offloads only a comprehension that is the argument of `gpu.offload`, `gpu.offload_int` or `gpu.vec`; every other comprehension runs on the CPU as written, so one process holds an exact CPU path and a GPU path. `--accel` offloads every eligible comprehension as std.gpu.6 says. A marked comprehension that the compiler does not offload (a function outside the kernel subset, a range that is not `0..n`, an argument that is not a name, a field or a number, and so on) gives a warning `warning[std.gpu.41]` at build and at run that names the reason, and runs on the CPU as written. Without either flag, and under `--deny accel` or `--deterministic`, nothing is offloaded. *(ADR 1386, ADR 1322)*
+
+```ail rules=std.gpu.40,std.gpu.41 norun
+use std.gpu
+
+fn dot(w List[float], x List[float], r int) float
+    mut acc := 0.0
+    for c in 0..x.len()
+        acc += w[r * x.len() + c] * x[c]
+    acc
+
+fn draft(w List[float], x List[float], rows int) List[float]
+    gpu.offload([dot(w, x, r) par for r in 0..rows])   # the GPU under --accel=marked
+
+fn exact(w List[float], x List[float], rows int) List[float]
+    [dot(w, x, r) par for r in 0..rows]                # always the CPU under --accel=marked
+
+fn main()
+    w := [1.0, 2.0, 3.0, 4.0]
+    x := [1.0, 1.0]
+    print(draft(w, x, 2) == exact(w, x, 2))    # true
+```

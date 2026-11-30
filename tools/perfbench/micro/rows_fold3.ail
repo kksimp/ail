@@ -1,0 +1,44 @@
+# ADR 1389: `rows_u4i8` in the exact mode (three digit planes a token, `cx` empty) for 1, 2, 3, 5 and 7 tokens against
+# `block_u4i8` alone (the lanes the planes take, 3 a token, in 4, 8 or 16 lanes), 2048 rows of 768 bytes in groups of 32: what the fold adds.
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main()
+    rows := 2048
+    rb := 768
+    g := 32
+    gpr := rb / g
+    w := noise(rows * rb, 7)
+    mut sl := List[u8]()
+    for i in 0..rows * gpr
+        sl.push_f16_le(0.01 + (i % 7).to_float() * 0.003)
+    sc := bytes.from_list(sl)
+    for k in [1, 2, 3, 4, 5]
+        mut acts := noise(0, 1)
+        for t in 0..3 * k
+            acts = acts.concat(noise(2 * rb, 100 + t))
+        xt := acts.block_i8(2 * rb)
+        sx := [0.01 * ((h * k + j) % 5 + 1).to_float() for h in 0..gpr for j in 0..k]
+        xs := [0.1 * ((h + j) % 3).to_float() for h in 0..gpr for j in 0..k]
+        mut out := List[int]()
+        mut best_k := 1000000000000
+        mut best_r := 1000000000000
+        for _rep in 0..15
+            t0 := time.mono_ns()
+            for a in 0..rows / 32
+                out.block_u4i8(w, xt, rb, g, a * 32, a * 32 + 32)
+            t1 := time.mono_ns()
+            mut zs := List[float]()
+            for a in 0..rows / 32
+                zs.rows_u4i8(w, sc, sc, xt, sx, [], xs, rb, g, a * 32, a * 32 + 32)
+            t2 := time.mono_ns()
+            best_k = best_k.min(t1 - t0)
+            best_r = best_r.min(t2 - t1)
+        print("{k} tokens ({3 * k} lanes): kernel {best_k / 1000} us, rows_u4i8 {best_r / 1000} us, fold {(best_r - best_k) / 1000} us")

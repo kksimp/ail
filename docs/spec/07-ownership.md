@@ -275,6 +275,14 @@ assert(a.n == 1)
 assert(a == b)
 ```
 
+**own.ref.8** — A `ref T` is accepted where a `T` is expected by a declaration (an
+argument, a returned value, a field or element being built, an assignment or a
+typed binding), when `T` is a number, `bool`, `char`, `str`, `bytes`, a struct,
+list, map or set. It reads the cell: the value is the cell's contents at that
+point, independent of the cell afterwards (`own.val.1`), and the cell is
+checked as for any use through a `ref` (`own.ref.7`). A `T` where a `ref T` is
+expected is still an error, and operators on a `ref` are unchanged. *(ADR 1390)*
+
 ## Unique types and cleanup
 
 **own.uniq.1** — A struct or enum declaration prefixed with `unique` declares
@@ -570,6 +578,20 @@ fn main()
 fn main()
     # The language has no lifetime parameters: a borrow is the call it is passed to.
     print("no lifetimes")
+```
+
+```ail rules=own.ref.8
+struct Cfg
+    n int
+
+fn show(c Cfg) int
+    c.n
+
+fn main()
+    r := ref Cfg(n: 3)
+    print(show(r))      # 3: the contents of the cell
+    r.n = 4
+    print(show(r))      # 4
 ```
 
 ```ail rules=own.ref.1

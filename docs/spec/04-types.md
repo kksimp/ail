@@ -1626,6 +1626,24 @@ fn main()
     print(out.len())                     # 1 row * 1 group * 4 lanes
 ```
 
+**type.bytes.47** — *(experimental)* `out.block_u8i8(w, xt, rb, g, r0, r1)` on a `List[int]` is `type.bytes.24` for weights of
+one unsigned byte each (the 8-bit rows of an MLX model): the rows `r0` to `r1 - 1` of `w` have `rb` bytes, `rb` a multiple of
+`g`, and `xt` is made by `block_i8(rb)`, one column to a byte. Element `((row - r0) * (rb / g) + group) * tw + token` of `out`
+is the sum of `type.bytes.19` for group `group` (`g` bytes, a multiple of 4 up to 65536, against `g` columns) of row `row` and
+token `token`, exact, equal to `w[a..a + g].dot_u8i8(x[c..c + g])` for that token's `x`, and 0 for a lane past the last token.
+`out`, `w` read in place and the traps are those of `type.bytes.24`; an `xt` not made over `rb` columns also traps. *(ADR 1394)*
+
+```ail rules=type.bytes.47
+fn main()
+    w := b"\x01\x02\xff\x80"
+    acts := b"\x03\x04\x05\x02\x01\x01\x01\x01"
+    mut out := List[int]()
+    out.block_u8i8(w, acts.block_i8(4), 4, 4, 0, 1)
+    print(out[0])                        # token 0: 1*3 + 2*4 + 255*5 + 128*2 = 1542
+    print(out[1])                        # token 1: 1 + 2 + 255 + 128 = 386
+    print(out.len())                     # 1 row * 1 group * 4 lanes
+```
+
 **type.bytes.25** — *(experimental)* `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` on two `bytes` are the
 exact integer sums of a row of GGUF blocks of that format (`w`) against the `i8` activations `x`, one `int` a block in a
 `List[int]`; the scales are not read, the caller multiplies them in. A Q4_0 block is 18 bytes (a 2-byte scale, then 16
