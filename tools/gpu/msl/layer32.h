@@ -484,6 +484,9 @@ static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, 
 // (`_c32` to `_c512`: room for `rpt * groups` terms): on the M2 the time of a dispatch grows with the memory its
 // threadgroups declare (ADR 1369), so a job takes the smallest that fits. `xp` is 0; 1 and 2 are timing experiments
 // with wrong numbers (1: the terms are not added, 2: the weights are not read).
+// With `rounds` a thread does one group of each round of `tpr` groups, and the row's first thread adds a round's terms
+// before the next (the layout of `fold_u4i8`, which is the faster one for a row of many groups); the memory is then
+// `rpt * tpr` terms.
 // Buffer 10 is `res`: with `has_res` the output is `res[row] + sum` (`add_f32` of the residual), else it is not read.
 #define LAYER32_PRODUCT(NAME, CAP)                                                                                      \
 kernel void NAME(                                                                                                       \
@@ -516,6 +519,7 @@ kernel void NAME(                                                               
     constant int &rows [[buffer(26)]],                                                                                  \
     constant int &xp [[buffer(27)]],                                                                                    \
     constant int &has_res [[buffer(28)]],                                                                               \
+    constant int &rounds [[buffer(29)]],                                                                                \
     uint lid [[thread_position_in_threadgroup]],                                                                        \
     uint gid [[threadgroup_position_in_grid]])                                                                          \
 {                                                                                                                       \
@@ -525,37 +529,46 @@ kernel void NAME(                                                               
     int row = int(gid) * rpt + rl;                                                                                      \
     bool live = row < rows;                                                                                             \
     uint gw = uint(gb) / 4u;                                                                                            \
-    int run = (groups + tpr - 1) / tpr;                                                                                 \
-    int ga = t * run;                                                                                                   \
-    int gz = ga + run < groups ? ga + run : groups;                                                                     \
-    for (int g = ga; g < gz && live; g++) {                                                                             \
-        device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));          \
-        uint c0 = uint(g) * 2u * gw;                                                                                    \
-        int a0 = 0;                                                                                                     \
-        int a1 = 0;                                                                                                     \
-        int a2 = 0;                                                                                                     \
-        if (xp != 2) {                                                                                                  \
-            if (mode == 0) {                                                                                            \
-                int3 a = layer32_u4i8x3(wp, x0 + c0, x1 + c0, x2 + c0, gw);                                             \
-                a0 = a.x;                                                                                               \
-                a1 = a.y;                                                                                               \
-                a2 = a.z;                                                                                               \
-            } else {                                                                                                    \
-                a0 = layer32_u4i8(wp, x0 + c0, gw, 0u, gw);                                                             \
+    int span = rounds != 0 ? tpr : groups;                                                                              \
+    int nr = rounds != 0 ? (groups + tpr - 1) / tpr : 1;                                                                \
+    int run = rounds != 0 ? 1 : (groups + tpr - 1) / tpr;                                                               \
+    float acc = 0.0f;                                                                                                   \
+    for (int r = 0; r < nr; r++) {                                                                                      \
+        int base = r * span;                                                                                            \
+        int lim = base + span < groups ? base + span : groups;                                                          \
+        int ga = base + t * run;                                                                                        \
+        int gz = ga + run < lim ? ga + run : lim;                                                                       \
+        for (int g = ga; g < gz && live; g++) {                                                                         \
+            device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));      \
+            uint c0 = uint(g) * 2u * gw;                                                                                \
+            int a0 = 0;                                                                                                 \
+            int a1 = 0;                                                                                                 \
+            int a2 = 0;                                                                                                 \
+            if (xp != 2) {                                                                                              \
+                if (mode == 0) {                                                                                        \
+                    int3 a = layer32_u4i8x3(wp, x0 + c0, x1 + c0, x2 + c0, gw);                                         \
+                    a0 = a.x;                                                                                           \
+                    a1 = a.y;                                                                                           \
+                    a2 = a.z;                                                                                           \
+                } else {                                                                                                \
+                    a0 = layer32_u4i8(wp, x0 + c0, gw, 0u, gw);                                                         \
+                }                                                                                                       \
             }                                                                                                           \
+            float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                                \
+            float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);                                                \
+            terms[rl * span + g - base] = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);                     \
         }                                                                                                               \
-        float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                                    \
-        float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);                                                    \
-        terms[rl * groups + g] = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);                              \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
+        if (t == 0 && live) {                                                                                           \
+            int cnt = xp == 1 ? 1 : lim - base;                                                                         \
+            for (int k = 0; k < cnt; k++)                                                                               \
+                acc = acc + terms[rl * span + k];                                                                       \
+        }                                                                                                               \
+        if (nr > 1)                                                                                                     \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
     }                                                                                                                   \
-    threadgroup_barrier(mem_flags::mem_threadgroup);                                                                    \
-    if (t == 0 && live) {                                                                                               \
-        float acc = 0.0f;                                                                                               \
-        int cnt = xp == 1 ? 1 : groups;                                                                                 \
-        for (int g = 0; g < cnt; g++)                                                                                   \
-            acc = acc + terms[rl * groups + g];                                                                         \
+    if (t == 0 && live)                                                                                                 \
         out[row] = has_res != 0 ? res[row] + acc : acc;                                                                 \
-    }                                                                                                                   \
 }
 LAYER32_PRODUCT(product_u4i8_f32_c32, 32)
 LAYER32_PRODUCT(product_u4i8_f32_c64, 64)

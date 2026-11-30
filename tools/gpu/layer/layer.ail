@@ -1343,8 +1343,12 @@ fn Plan.fproduct(
     res int,
 )
     groups := m.cols / group
-    # -1: the layout measured best on the M2 (ADR 1369): 4 rows a threadgroup while that is 128 terms, else 1.
-    lay := if lay0 >= 0 then lay0 else layout(0, if 4 * groups <= 128 then 4 else 1, 0)
+    # -1: the layout measured best on the M2 (ADR 1369): 4 rows a threadgroup while that is 128 terms, else rounds of
+    # 32 groups. A layout with rounds applies to the rows of more groups than a round only; the others keep that choice.
+    best := if 4 * groups <= 128 then layout(0, 4, 0, 0) else layout(32, 1, 0, 1)
+    mut lay := if lay0 >= 0 then lay0 else best
+    if lay / 100000000 == 1 and groups <= lay % 1000
+        lay = best
     mut consts := [
         groups,
         1,
@@ -1372,17 +1376,20 @@ fn Plan.fproduct(
         if res >= 0
             self.step("add", "add_f32", [res, out, out], [], m.rows, 0)
         return
-    # The layout code of `layout`: threads a row (0: one a group), rows a threadgroup, the experiment.
+    # The layout code of `layout`: threads a row (0: one a group), rows a threadgroup, the experiment, rounds.
+    rounds := lay / 100000000 == 1
     threads := if lay % 1000 == 0 then groups else lay % 1000
-    rpt := (lay / 100000 % 100).max(1).min(512 / groups).min(1024 / threads)
+    span := if rounds then threads else groups
+    rpt := (lay / 100000 % 100).max(1).min(512 / span).min(1024 / threads)
     consts.push(threads)
     consts.push(rpt)
     consts.push(m.rows)
-    consts.push(lay / 10000000)
+    consts.push(lay / 10000000 % 10)
     consts.push(if res >= 0 then 1 else 0)
+    consts.push(if rounds then 1 else 0)
     self.step(
         "product {what}",
-        "product_u4i8_f32_c{32 << layer.product_slot(rpt * groups)}",
+        "product_u4i8_f32_c{32 << layer.product_slot(rpt * span)}",
         [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out, if res >= 0 then res else out],
         consts,
         (m.rows + rpt - 1) / rpt * rpt * threads,
@@ -1390,11 +1397,11 @@ fn Plan.fproduct(
     )
 
 ## The layout of `Kernels32.product` as one number (0 is `fold_u4i8`): `tpr` threads a row (0: one a group), `rpt` rows
-## a threadgroup (at least 1), and the timing experiment `xp` of the kernel.
-fn layout(tpr int, rpt int, xp int) int
+## a threadgroup (at least 1), the timing experiment `xp` of the kernel, and `rounds` 1 for rounds of `tpr` groups.
+fn layout(tpr int, rpt int, xp int, rounds int) int
     if tpr == 0 and rpt == 0
         return 0
-    tpr + 100000 * rpt.max(1) + 10000000 * xp
+    tpr + 100000 * rpt.max(1) + 10000000 * xp + 100000000 * rounds
 
 ## `Plan.tlayer` with the fused jobs.
 fn Plan.flayer(
@@ -1611,12 +1618,13 @@ fn token_variants() List[Variant]
         Variant(name: "plain", fused: false, planes: 3, tpr: 0),
         Variant(name: "fused", fused: true, planes: 3, tpr: 0),
         Variant(name: "fused1", fused: true, planes: 1, tpr: 0),
-        Variant(name: "fused-t1", fused: true, planes: 3, tpr: layout(1, 1, 0)),
-        Variant(name: "fused1-t2r3", fused: true, planes: 1, tpr: layout(2, 3, 0)),
-        Variant(name: "fused-r4", fused: true, planes: 3, tpr: layout(0, 4, 0)),
-        Variant(name: "fused1-r1", fused: true, planes: 1, tpr: layout(0, 1, 0)),
+        Variant(name: "fused-t1", fused: true, planes: 3, tpr: layout(1, 1, 0, 0)),
+        Variant(name: "fused1-t2r3", fused: true, planes: 1, tpr: layout(2, 3, 0, 0)),
+        Variant(name: "fused-r4", fused: true, planes: 3, tpr: layout(0, 4, 0, 0)),
+        Variant(name: "fused1-r1", fused: true, planes: 1, tpr: layout(0, 1, 0, 0)),
         Variant(name: "fused-auto", fused: true, planes: 3, tpr: -1),
         Variant(name: "fused1-auto", fused: true, planes: 1, tpr: -1),
+        Variant(name: "fused-rounds", fused: true, planes: 3, tpr: layout(4, 2, 0, 1)),
     ]
 
 fn small_token(fused bool, planes int, tpr int) TokCfg
@@ -1654,7 +1662,7 @@ fn token_bench(pos int, layers int, variant str, tpr int) !
     )
     t0 := time.mono_ns()
     tk := make_token(tc)
-    how := if tpr > 0 then "{tpr % 1000} threads a row (0: one a group), {tpr / 100000 % 100} rows a threadgroup, experiment {tpr / 10000000}" elif tpr < 0 then "the best layout" else "fold_u4i8"
+    how := if tpr > 0 then "{tpr % 1000} threads a row (0: one a group), {tpr / 100000 % 100} rows a threadgroup, experiment {tpr / 10000000 % 10}, rounds {tpr / 100000000}" elif tpr < 0 then "the best layout" else "fold_u4i8"
     print("token ({variant}, {tc.planes} digits, {how}): {layers} layers and the head at position {pos}; built in {ms(time.mono_ns() - t0)} ms; plain CPU reference {ms(tk.cpu_ns)} ms (one core)")
     dev := gpu.open() else
         print("layer: no metal")
@@ -1872,6 +1880,30 @@ fn best_of(dev gpu.Device, jobs List[gpu.Job]) int ! gpu.GpuError
         best = best.min(time.mono_ns() - t0)
     best
 
+STREAM_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void stream_fill(device uint *w [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ w[i] = i * 2654435761u; }\nkernel void stream_read(device const uint *w [[buffer(0)]], device uint *out [[buffer(1)]], constant int &words [[buffer(2)]], uint i [[thread_position_in_grid]]) \{ uint a = 0u; for (int k = 0; k < words; k++) a += w[i * uint(words) + uint(k)]; out[i] = a; }\nkernel void stream_read4(device const uint4 *w [[buffer(0)]], device uint *out [[buffer(1)]], constant int &words [[buffer(2)]], uint i [[thread_position_in_grid]]) \{ uint4 a = uint4(0u); for (int k = 0; k < words / 4; k++) a += w[i * uint(words / 4) + uint(k)]; out[i] = a.x + a.y + a.z + a.w; }\n"
+
+## What the GPU reads a second with nothing else to do: threads that each add `words` 32-bit words of a `mb` MB buffer
+## and store one, for a few sizes of a thread's share. The ceiling for a kernel that reads every weight once.
+fn stream(mb int) !
+    dev := gpu.open() else
+        print("layer: no metal")
+        return
+    lib := dev.library(STREAM_MSL)?
+    fill := lib.pipeline(dev, "stream_fill")?
+    total := mb * 1048576 / 4
+    w := dev.buffer(4 * total)?
+    out := dev.buffer(4 * (total / 8))?
+    dev.run_all([gpu.Job(p: fill, bufs: [w], consts: [], n: total)])?
+    for name in ["stream_read", "stream_read4"]
+        p := lib.pipeline(dev, name)?
+        for words in [8, 16, 64, 256, 1024]
+            job := gpu.Job(p: p, bufs: [w, out], consts: [words], n: total / words)
+            ns := best_of(dev, [job])?
+            four := best_of(dev, [job, job, job, job])?
+            gbs := mb.to_float() / 1024.0 / (ns.to_float() / 1000000000.0)
+            gbs4 := 4.0 * mb.to_float() / 1024.0 / (four.to_float() / 1000000000.0)
+            print("{name}, {mb} MB, {words} words a thread: {ms(ns)} ms, {gbs:.1} GB/s; four times in one command buffer {ms(four)} ms, {gbs4:.1} GB/s")
+
 fn main() !
     args := env.args()
     mode := args.first() else "check"
@@ -1888,10 +1920,13 @@ fn main() !
                 (args.get(4) else "0").to_int() else 0,
                 (args.get(5) else "0").to_int() else 0,
                 (args.get(6) else "0").to_int() else 0,
+                (args.get(7) else "0").to_int() else 0,
             ) else -1,
         )?
+    elif mode == "stream"
+        stream((args.get(1) else "256").to_int() else 256)?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else
-        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [ROWS_A_THREADGROUP [EXPERIMENT]]]]]]")
+        io.eprint("usage: layer check | stream [MB] | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [ROWS_A_THREADGROUP [EXPERIMENT [ROUNDS]]]]]]]")
         io.exit(2)

@@ -354,12 +354,13 @@ then `+ bias[row]` and `res[row] +` where asked.
 `Ops32.add` would, and without it `bias` is not read. `k32.attn_softmax16(scratch, n, heads, hd, maxn)` replaces the second job of `Ops32.attn_fast`: the weights are
 `exp32(score - max) / sum` with `sum` the `decode.dot32` of the `exp32` values and ones (the 16-lane order), so its
 numbers differ from that job's by the order of one sum; a program and its CPU reference pick one of the two. `k32.attn_blocks(vc, scratch, n, heads, nkv, hd, maxn)` replaces the third job of `Ops32.attn_fast` and makes four
-outputs a thread (`hd` a multiple of 4), the same bits. `k32.product(bufs, rows, groups, mode, rb, gb, scales, tpr, rpt, res, has_res)` is the fused product of `std.gpu.37` for one lane (the
+outputs a thread (`hd` a multiple of 4), the same bits. `k32.product(bufs, rows, groups, mode, rb, gb, scales, tpr, rpt, res, has_res, rounds)` is the fused product of `std.gpu.37` for one lane (the
 buffers, `rb`, `gb` and `scales` of `quant.fused_u4i8_job`) with the layout of its threads a choice: a threadgroup is `rpt`
 rows of `tpr` threads (`rpt * groups` at most 512, `rpt * tpr` at most 1024). A row's first thread adds the terms in
 group order, so the bits do not depend on the layout. The job runs the kernel compiled with the smallest threadgroup
 memory that holds its terms (`layer.product_slot(rpt * groups)`: 32, 64, 128, 256 or 512 terms). With `has_res` the output is `res[row]` plus the product, the
-bits of `Ops32.add` after it; without it `res` is not read. `group` is from 16 to 64 (a threadgroup is a group) and an RMSNorm's
+bits of `Ops32.add` after it; without it `res` is not read. With `rounds` a thread does one group of each round of `tpr` groups
+(then `rpt * tpr` is at most 512), the same bits. `group` is from 16 to 64 (a threadgroup is a group) and an RMSNorm's
 `n` at most 4096 in these. `planes` 3 is the packing of `std.gpu.20`. `planes` 1 packs one digit from -127 to 127 into `x0`
 alone (`x1` and `x2` are not written): `sx[g]` is the group's largest magnitude over 127 (1.0 when that is zero), and the
 product costs a third of the integer work at 8 bits an activation in place of 24. *(ADR 1369)*

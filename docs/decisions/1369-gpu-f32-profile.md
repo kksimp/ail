@@ -149,6 +149,13 @@ dispatch. Rejected by measurement: a head's scores, weights and value dots in on
 (10 dispatches a layer in place of 12): 29.3 ms at position 255 and 36.3 at 1023 against 28.1 and 30.0, bits equal.
 Twelve threadgroups leave most of the GPU idle, and the saved dispatches are worth less than that.
 
+**By op at b084fdf5 (the token without the op, position 255, one digit, 27.9 ms).** Gate and up 9.1 ms, down 7.3, head
+2.5, q, k, v 1.5, output 1.5: the products are 21.8 ms, 1.54 GMAC at 71 GMAC/s. RMSNorm and packing 1.9, attention 2.1,
+SwiGLU 0.6, rotation 0.2. The down product does half the work of gate and up in four fifths of its time: its rows have
+140 groups, one thread a group, and `fold_u4i8` (rounds of 32 groups) was the faster kernel for it (5.8 ms). So
+`k32.product` takes `rounds`, and the plan uses rounds of 32 for a row of more than 32 groups. `layer.ail stream` times a
+kernel that only reads a buffer, for the rate the memory gives a product. Neither is measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.
