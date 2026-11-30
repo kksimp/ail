@@ -858,7 +858,17 @@ fn os_in_fill(rule str) bool
         b = alloc(OS_IN_SIZE, KIND_BYTES)
         store64(global(IN_BUF), b)
     while true
+        # Parked for the collector while the read waits for input (native-abi.md
+        # §10), as in a sleep or a network wait: a collection another thread
+        # asks for must not wait for a line to arrive. The buffer is allocated
+        # above, so nothing allocates between enter and leave.
+        multi := load64(global(MULTI)) != 0
+        mut parked := 0
+        if multi
+            parked = blocked_enter()
         r := os_read(0, b, OS_IN_SIZE)
+        if multi
+            blocked_leave(parked)
         if r == -4
             continue
         if r < 0 and r != -9
@@ -1124,6 +1134,37 @@ fn io_read_exact(n int) str
         got += take
         store64(global(IN_POS), pos + take)
     str_at(r)
+
+## `io.input_ready(ms)` (std.io.8): whether a read of standard input would not wait: input is
+## buffered, or `poll` on descriptor 0 says it is readable (or at its end) within `ms`
+## milliseconds. A failed poll counts as ready: the read reports it. The thread is parked for
+## the collector while it waits, as in a read (native-abi.md §10).
+fn io_input_ready(ms int) bool
+    if ms < 0
+        os_usage_trap("std.io.8", "a negative wait")
+    if load64(global(IN_POS)) < load64(global(IN_LEN))
+        return true
+    if target() == 3
+        return win_stdin_ready(ms)
+    # The pollfd (descriptor 0, POLLIN) and a timespec, allocated before parking.
+    pfd := alloc_raw(24, KIND_BYTES)
+    store64(pfd, 1.shl(32))
+    store64(pfd + 8, ms / 1000)
+    store64(pfd + 16, ms % 1000 * 1000000)
+    multi := load64(global(MULTI)) != 0
+    mut parked := 0
+    if multi
+        parked = blocked_enter()
+    mut r := 0
+    if target() == 0
+        r = syscall(7, pfd, 1, ms, 0, 0, 0)
+    elif target() == 1
+        r = syscall(73, pfd, 1, pfd + 8, 0, 8, 0)
+    else
+        r = syscall(230, pfd, 1, ms, 0, 0, 0)
+    if multi
+        blocked_leave(parked)
+    r != 0
 
 # ---- the lowering's entry points (lower_os.ail) ----
 
