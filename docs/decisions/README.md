@@ -1137,3 +1137,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1380](1380-integer-bit-counts.md) | `leading_zeros`, `trailing_zeros` and `count_ones` on every integer type, one instruction each (`type.num.17`) *(delegated)* | Accepted | 2026-11-29 |
 | [1381](1381-list-u8-copy-forward.md) | `xs.copy_forward(from, to, n)` on a `List[u8]`: the LZ match copy, forward byte order, in words (`type.bytes.45`) *(delegated)* | Accepted | 2026-11-29 |
 | [1382](1382-list-u8-reads-and-common-prefix.md) | The binary reads of `bytes` on a `List[u8]` (`type.bytes.15`) and `xs.common_prefix(a, b, limit)`, the match length in words (`type.bytes.46`) *(delegated)* | Accepted | 2026-11-29 |
+| [1383](1383-zeroed-list-comprehension.md) | `[0 for _ in 0..n]` and the other zero comprehensions are one zeroed allocation (`rt.list_zeroed`) *(delegated)* | Accepted | 2026-11-29 |
