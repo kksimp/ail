@@ -1,0 +1,122 @@
+## Interop CLI for net.open over HTTP/2 (std.net.90), against server.py (a real h2 server).
+##   cli BASE CASE [ARG]    prints the result of one case; BASE is https://localhost:PORT
+use std.net
+
+## The bytes left in `b`, checked against the server's pattern from byte `from` on.
+fn sum(b net.Body, from int) int ! net.NetError
+    mut total := from
+    mut bad := 0
+    while true
+        part := b.read_bytes(30000)?
+        if part.len() == 0
+            break
+        for i in 0..part.len()
+            if part[i].to_int() != (total + i) % 251
+                bad += 1
+        total += part.len()
+    if bad > 0
+        print("{bad} wrong bytes")
+    total - from
+
+fn opts(ms int) net.Options
+    mut o := net.options()
+    o.timeout_ms = ms
+    o
+
+fn main() !
+    a := env.args()
+    base := a[0]
+    match a[1]
+        "big" =>
+            b := net.open("GET", "{base}/big?n={a[2]}", net.options())?
+            print("{b.status} {b.headers["server"]}")
+            print("read {sum(b, 0)?}")
+        "slow" =>
+            # The first piece is read long before the body ends.
+            t0 := time.mono_ns() / 1000000
+            b := net.open("GET", "{base}/slow?n=5000&ms=200", net.options())?
+            first := b.read_bytes(100000)?
+            print("first {first.len()} early {(time.mono_ns() / 1000000 - t0) < 600}")
+            print("rest {sum(b, first.len())? + first.len()}")
+        "small" =>
+            b := net.open("GET", "{base}/small", net.options())?
+            print("{b.status} {b.read_bytes(100)?.len()}")
+            print("end {b.read_bytes(100)?.len()}")
+        "redirect" =>
+            b := net.open("GET", "{base}/redirect", net.options())?
+            print("{b.status} {b.read_bytes(100)?.len()}")
+        "noredirect" =>
+            mut o := net.options()
+            o.max_redirects = 0
+            b := net.open("GET", "{base}/redirect", o)?
+            print("{b.status} {b.headers["location"]}")
+        "nothing" =>
+            b := net.open("GET", "{base}/nothing", net.options())?
+            print("{b.status} {b.read_bytes(100)?.len()}")
+        "missing" =>
+            b := net.open("GET", "{base}/missing", net.options())?
+            print("{b.status} {b.read_bytes(100)?.len()}")
+        "multiplex" =>
+            # A body is open while other requests share the connection.
+            b := net.open("GET", "{base}/big?n=2000000", net.options())?
+            first := b.read_bytes(1000)?
+            r := net.request("GET", "{base}/small", net.options())?
+            print("small {r.status} {r.body}")
+            c := net.open("GET", "{base}/big?n=300000", net.options())?
+            print("second {sum(c, 0)?}")
+            print("first {first.len() + sum(b, first.len())?}")
+        "close" =>
+            # Closing early cancels the stream; the connection serves the next request.
+            b := net.open("GET", "{base}/big?n=20000000", net.options())?
+            b.read_bytes(100)?
+            b.close()
+            r := net.request("GET", "{base}/small", net.options())?
+            print("after close {r.status} {r.body}")
+            gone := b.read_bytes(1) else err
+                print("read after close: {err.kind}")
+                bytes.zeros(0)
+            print(gone.len())
+        "unread" =>
+            # A body nobody reads stops the server at the stream window; the
+            # connection and its other streams go on.
+            b := net.open("GET", "{base}/big?n=20000000", net.options())?
+            r := net.request("GET", "{base}/small", net.options())?
+            print("small {r.status}")
+            print("read {sum(b, 0)?}")
+        "stall" =>
+            b := net.open("GET", "{base}/hold", opts(1000))?
+            print("head {b.status}")
+            n := sum(b, 0) else err
+                print("stalled: {err.kind}")
+                return
+            print("end {n}")
+        "tasks" =>
+            mut g := TaskGroup[int]()
+            for i in 0..6
+                g.add(spawn sumurl("{base}/big?n={100000 * (i + 1)}"))
+            rs := g.wait_all()?
+            mut all := 0
+            for r in rs
+                all += r
+            print("six streams {all}")
+        "rtasks" =>
+            mut g := TaskGroup[int]()
+            for i in 0..6
+                g.add(spawn rsum("{base}/big?n={100000 * (i + 1)}"))
+            rs := g.wait_all()?
+            mut all := 0
+            for r in rs
+                all += r
+            print("six requests {all}")
+        _ => print("unknown case")
+
+fn sumurl(url str) int
+    b := net.open("GET", url, net.options()) else err
+        return -1
+    sum(b, 0) else err
+        return -2
+
+fn rsum(url str) int
+    r := net.request_bytes("GET", url, net.options()) else err
+        return -1
+    r.data.len()
