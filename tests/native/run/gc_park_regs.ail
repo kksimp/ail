@@ -1,0 +1,25 @@
+# mem.gc.2: a thread parking at a loop's stop point keeps its callee-saved registers as roots. `grow`
+# holds its list's header in a register for the whole loop; the other task allocates garbage, so
+# collections start while `grow` is parked in the loop. A header the collector missed has its page
+# freed and reused (seen on macOS ARM64 with a 256 MiB reservation beside a second task).
+fn grow(n int) int
+    mut xs := [0]
+    for i in 0..n
+        xs.push(i)
+    xs.len() + xs[n]
+
+fn garbage(rounds int) int
+    mut t := 0
+    for r in 0..rounds
+        ys := [r, r + 1, r + 2, r + 3, r + 4, r + 5, r + 6, r + 7]
+        s := "round {r} {ys[3]}"
+        t += s.len() + ys[7] - r
+    t
+
+fn main()
+    a := spawn grow(3000000)
+    b := spawn garbage(2000000)
+    c := spawn grow(2000000)
+    print(a.wait() else -1)
+    print(b.wait() else -2)
+    print(c.wait() else -3)
