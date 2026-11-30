@@ -6,6 +6,7 @@
 ## is not involved (it stays the opt-in for the `par` offload, ADR 1322).
 
 use std.gpu
+use std.gpu.decode
 
 ## Q8_0 (std.gpu.14): one thread for one (row, block, lane). A block is 34 bytes (a 2-byte scale, then 32 `i8` weights),
 ## read as 16-bit halves, since 34 is not a multiple of 4; the sum is `w * x` over its 32 weights. A lane's `i8` of
@@ -21,6 +22,17 @@ Q4_0_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void q4_0(d
 ## `out[(rb * 2 + 1) * tw + lane]`, `rb = (row - r0) * nb + block`: the layout of `out.block_q4_k`. The 6-bit
 ## scales and mins are unpacked as ggml's `get_scale_min_k4`.
 Q4_K_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic uint sbyte(uint s0, uint s1, uint s2, uint j) \{\n    uint s = j < 4u ? s0 : (j < 8u ? s1 : s2);\n    return (s >> (8u * (j & 3u))) & 255u;\n}\nkernel void q4_k(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& nb [[buffer(3)]], constant int& r0 [[buffer(4)]], constant int& tw [[buffer(5)]], uint i [[thread_position_in_grid]]) \{\n    uint lane = i % uint(tw);\n    uint rb = i / uint(tw);\n    uint block = rb % uint(nb);\n    ulong blk = ulong(rb) + ulong(r0) * ulong(nb);\n    device const uint* wu = (device const uint*)(w + blk * 144ul);\n    uint s0 = wu[1];\n    uint s1 = wu[2];\n    uint s2 = wu[3];\n    uint xi = block * 64u * uint(tw) + lane;\n    int sumi = 0;\n    int summs = 0;\n    for (uint j = 0; j < 8u; j++) \{\n        int sc;\n        int m;\n        if (j < 4u) \{\n            sc = int(sbyte(s0, s1, s2, j) & 63u);\n            m = int(sbyte(s0, s1, s2, j + 4u) & 63u);\n        } else \{\n            uint lo = sbyte(s0, s1, s2, j + 4u);\n            sc = int((lo & 15u) | ((sbyte(s0, s1, s2, j - 4u) >> 6) << 4));\n            m = int((lo >> 4) | ((sbyte(s0, s1, s2, j) >> 6) << 4));\n        }\n        uint shift = (j & 1u) * 4u;\n        device const uint* q = wu + 4u + (j >> 1) * 8u;\n        int dot = 0;\n        int xs = 0;\n        for (uint k = 0; k < 8u; k++) \{\n            int4 a = int4(as_type<uchar4>((q[k] >> shift) & 0x0F0F0F0Fu));\n            int4 x = int4(as_type<char4>(xt[xi + (j * 8u + k) * uint(tw)]));\n            int4 p = a * x;\n            dot += p.x + p.y + p.z + p.w;\n            xs += x.x + x.y + x.z + x.w;\n        }\n        sumi += sc * dot;\n        summs += m * xs;\n    }\n    out[(rb * 2u) * uint(tw) + lane] = sumi;\n    out[(rb * 2u + 1u) * uint(tw) + lane] = summs;\n}\n"
+
+## The K-format kernels (std.gpu.24; ADR 1364): the integer block kernels of `out.block_q6_k`, `block_q3_k`, `block_q5_k` and
+## `block_q2_k` (type.bytes.34 and .35), one thread for one (row, block) and up to 4 lanes (the weights of a block are decoded once for all of them), 32-bit integer math, the
+## weights read in place from bytes (the blocks are 210, 110, 176 and 84 bytes). Q6_K and Q3_K write the 16 sums of a block,
+## one for each group of 16 columns, to `out[(rb * 16 + g) * tw + lane]`; Q5_K and Q2_K write `sumi` and `summs` to
+## `out[(rb * 2) * tw + lane]` and `out[(rb * 2 + 1) * tw + lane]`, `rb = (row - r0) * nb + block`. The 6-bit scales of Q5_K
+## are unpacked as `get_scale_min_k4`, and Q2_K's scale and min are the low and high nibbles of its scale bytes.
+Q6_K_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void q6_k(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& nb [[buffer(3)]], constant int& r0 [[buffer(4)]], constant int& tw [[buffer(5)]], uint i [[thread_position_in_grid]]) \{\n    uint lw = min(uint(tw), 4u);\n    uint chunks = uint(tw) / lw;\n    uint lane0 = (i % chunks) * lw;\n    uint rb = i / chunks;\n    uint block = rb % uint(nb);\n    ulong blk = ulong(rb) + ulong(r0) * ulong(nb);\n    device const uchar* b = w + blk * 210ul;\n    uint xi = block * 64u * uint(tw) + lane0;\n    for (uint g = 0; g < 16u; g++) \{\n        uint n = g / 8u;\n        uint quarter = (g % 8u) / 2u;\n        uint lo = (g % 2u) * 16u;\n        int wv[16];\n        for (uint m = 0; m < 16u; m++) \{\n            uint ll = lo + m;\n            uint qlb = uint(b[64u * n + (quarter & 1u) * 32u + ll]);\n            uint nib = quarter < 2u ? (qlb & 15u) : (qlb >> 4);\n            uint hv = (uint(b[128u + 32u * n + ll]) >> (2u * quarter)) & 3u;\n            wv[m] = int(nib | (hv << 4)) - 32;\n        }\n        for (uint l = 0; l < 4u; l++) \{\n            if (l < lw) \{\n                int d = 0;\n                for (uint k = 0; k < 4u; k++) \{\n                    char4 x = as_type<char4>(xt[xi + l + (g * 4u + k) * uint(tw)]);\n                    d += wv[4u * k] * int(x.x) + wv[4u * k + 1u] * int(x.y) + wv[4u * k + 2u] * int(x.z) + wv[4u * k + 3u] * int(x.w);\n                }\n                out[(rb * 16u + g) * uint(tw) + lane0 + l] = d;\n            }\n        }\n    }\n}\n"
+Q5_K_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic uint sbyte3(uint s0, uint s1, uint s2, uint j) \{\n    uint s = j < 4u ? s0 : (j < 8u ? s1 : s2);\n    return (s >> (8u * (j & 3u))) & 255u;\n}\nkernel void q5_k(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& nb [[buffer(3)]], constant int& r0 [[buffer(4)]], constant int& tw [[buffer(5)]], uint i [[thread_position_in_grid]]) \{\n    uint lw = min(uint(tw), 4u);\n    uint chunks = uint(tw) / lw;\n    uint lane0 = (i % chunks) * lw;\n    uint rb = i / chunks;\n    uint block = rb % uint(nb);\n    ulong blk = ulong(rb) + ulong(r0) * ulong(nb);\n    device const uchar* b = w + blk * 176ul;\n    uint xi = block * 64u * uint(tw) + lane0;\n    device const uint* wu = (device const uint*)(w + blk * 176ul);\n    uint s0 = wu[1];\n    uint s1 = wu[2];\n    uint s2 = wu[3];\n    int sumi[4] = \{0, 0, 0, 0};\n    int summs[4] = \{0, 0, 0, 0};\n    for (uint j = 0; j < 8u; j++) \{\n        int sc;\n        int mn;\n        if (j < 4u) \{\n            sc = int(sbyte3(s0, s1, s2, j) & 63u);\n            mn = int(sbyte3(s0, s1, s2, j + 4u) & 63u);\n        } else \{\n            uint lo = sbyte3(s0, s1, s2, j + 4u);\n            sc = int((lo & 15u) | ((sbyte3(s0, s1, s2, j - 4u) >> 6) << 4));\n            mn = int((lo >> 4) | ((sbyte3(s0, s1, s2, j) >> 6) << 4));\n        }\n        uint jj = j / 2u;\n        uint sub = j % 2u;\n        uint hbit = 1u << (2u * jj + sub);\n        int wv[32];\n        for (uint m = 0; m < 32u; m++) \{\n            int q = int((uint(b[48u + 32u * jj + m]) >> (4u * sub)) & 15u);\n            wv[m] = q + ((uint(b[16u + m]) & hbit) != 0u ? 16 : 0);\n        }\n        for (uint l = 0; l < 4u; l++) \{\n            if (l < lw) \{\n                int d = 0;\n                int xsum = 0;\n                for (uint k = 0; k < 8u; k++) \{\n                    char4 x = as_type<char4>(xt[xi + l + (j * 8u + k) * uint(tw)]);\n                    d += wv[4u * k] * int(x.x) + wv[4u * k + 1u] * int(x.y) + wv[4u * k + 2u] * int(x.z) + wv[4u * k + 3u] * int(x.w);\n                    xsum += int(x.x) + int(x.y) + int(x.z) + int(x.w);\n                }\n                sumi[l] += sc * d;\n                summs[l] += mn * xsum;\n            }\n        }\n    }\n    for (uint l = 0; l < 4u; l++) \{\n        if (l < lw) \{\n            out[(rb * 2u) * uint(tw) + lane0 + l] = sumi[l];\n            out[(rb * 2u + 1u) * uint(tw) + lane0 + l] = summs[l];\n        }\n    }\n}\n"
+Q3_K_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void q3_k(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& nb [[buffer(3)]], constant int& r0 [[buffer(4)]], constant int& tw [[buffer(5)]], uint i [[thread_position_in_grid]]) \{\n    uint lw = min(uint(tw), 4u);\n    uint chunks = uint(tw) / lw;\n    uint lane0 = (i % chunks) * lw;\n    uint rb = i / chunks;\n    uint block = rb % uint(nb);\n    ulong blk = ulong(rb) + ulong(r0) * ulong(nb);\n    device const uchar* b = w + blk * 110ul;\n    uint xi = block * 64u * uint(tw) + lane0;\n    for (uint g = 0; g < 16u; g++) \{\n        uint n = g / 8u;\n        uint j = (g % 8u) / 2u;\n        uint lo = (g % 2u) * 16u;\n        uint mask = 1u << (4u * n + j);\n        int wv[16];\n        for (uint m = 0; m < 16u; m++) \{\n            uint ll = lo + m;\n            int q = int((uint(b[32u + 32u * n + ll]) >> (2u * j)) & 3u);\n            wv[m] = q - ((uint(b[ll]) & mask) != 0u ? 0 : 4);\n        }\n        for (uint l = 0; l < 4u; l++) \{\n            if (l < lw) \{\n                int d = 0;\n                for (uint k = 0; k < 4u; k++) \{\n                    char4 x = as_type<char4>(xt[xi + l + (g * 4u + k) * uint(tw)]);\n                    d += wv[4u * k] * int(x.x) + wv[4u * k + 1u] * int(x.y) + wv[4u * k + 2u] * int(x.z) + wv[4u * k + 3u] * int(x.w);\n                }\n                out[(rb * 16u + g) * uint(tw) + lane0 + l] = d;\n            }\n        }\n    }\n}\n"
+Q2_K_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void q2_k(device const uchar* w [[buffer(0)]], device const uint* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& nb [[buffer(3)]], constant int& r0 [[buffer(4)]], constant int& tw [[buffer(5)]], uint i [[thread_position_in_grid]]) \{\n    uint lw = min(uint(tw), 4u);\n    uint chunks = uint(tw) / lw;\n    uint lane0 = (i % chunks) * lw;\n    uint rb = i / chunks;\n    uint block = rb % uint(nb);\n    ulong blk = ulong(rb) + ulong(r0) * ulong(nb);\n    device const uchar* b = w + blk * 84ul;\n    uint xi = block * 64u * uint(tw) + lane0;\n    int sumi[4] = \{0, 0, 0, 0};\n    int summs[4] = \{0, 0, 0, 0};\n    for (uint g = 0; g < 16u; g++) \{\n        int sc = int(uint(b[g]) & 15u);\n        int mn = int(uint(b[g]) >> 4);\n        uint n = g / 8u;\n        uint j = (g % 8u) / 2u;\n        uint lo = (g % 2u) * 16u;\n        int wv[16];\n        for (uint m = 0; m < 16u; m++)\n            wv[m] = int((uint(b[16u + 32u * n + lo + m]) >> (2u * j)) & 3u);\n        for (uint l = 0; l < 4u; l++) \{\n            if (l < lw) \{\n                int d = 0;\n                int xsum = 0;\n                for (uint k = 0; k < 4u; k++) \{\n                    char4 x = as_type<char4>(xt[xi + l + (g * 4u + k) * uint(tw)]);\n                    d += wv[4u * k] * int(x.x) + wv[4u * k + 1u] * int(x.y) + wv[4u * k + 2u] * int(x.z) + wv[4u * k + 3u] * int(x.w);\n                    xsum += int(x.x) + int(x.y) + int(x.z) + int(x.w);\n                }\n                sumi[l] += sc * d;\n                summs[l] += mn * xsum;\n            }\n        }\n    }\n    for (uint l = 0; l < 4u; l++) \{\n        if (l < lw) \{\n            out[(rb * 2u) * uint(tw) + lane0 + l] = sumi[l];\n            out[(rb * 2u + 1u) * uint(tw) + lane0 + l] = summs[l];\n        }\n    }\n}\n"
 
 ## The pipeline of the Q8_0 kernel (std.gpu.14).
 pub fn q8_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
@@ -39,6 +51,42 @@ pub fn q4_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
     if dev.vulkan()
         return dev.quant_pipeline("q4_k")
     dev.pipeline(Q4_K_MSL, "q4_k")
+
+## The pipeline of the Q6_K kernel (std.gpu.24).
+pub fn q6_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q6_K_MSL, "q6_k")
+
+## The pipeline of the Q5_K kernel (std.gpu.24).
+pub fn q5_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q5_K_MSL, "q5_k")
+
+## The pipeline of the Q3_K kernel (std.gpu.24).
+pub fn q3_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q3_K_MSL, "q3_k")
+
+## The pipeline of the Q2_K kernel (std.gpu.24).
+pub fn q2_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(Q2_K_MSL, "q2_k")
+
+## The dispatch of a K-format kernel (std.gpu.24): a thread is one (row, block, group of `min(tw, 4)` lanes), so the weights of a
+## block are decoded once for up to 4 lanes. Same traps as `job`.
+fn kjob(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
+    assert(nb >= 1 and r0 >= 0 and r0 <= r1, "std.gpu.16: need nb >= 1 and 0 <= r0 <= r1")
+    assert(
+        tw == 1 or tw == 4 or tw == 8 or tw == 16,
+        "std.gpu.16: tw is the lanes of xt: 1, 4, 8 or 16",
+    )
+    lw := if tw < 4 then tw else 4
+    gpu.Job(p: p, bufs: [w, xt, out], consts: [nb, r0, tw], n: (r1 - r0) * nb * (tw / lw))
 
 ## The dispatch of one of the kernels (std.gpu.16): traps unless `nb` is at least 1, `0 <= r0 <= r1` and `tw` is 1, 4, 8 or 16.
 fn job(
@@ -101,6 +149,61 @@ pub fn q4_k_job(
     tw int,
 ) gpu.Job
     job(p, w, xt, out, nb, r0, r1, tw)
+
+## `out.block_q6_k(w, xt, nb, r0, r1)` as a dispatch (std.gpu.24): `w` rows of `nb` super-blocks of 210 bytes, `xt` the uploaded
+## `acts.block_i8(256 * nb)`, `out` a buffer of `(r1 - r0) * nb * 16 * tw` integers, the 16 group sums of a block as `type.bytes.34`
+## lays them out; `p` is `q6_k_pipeline(dev)`.
+pub fn q6_k_job(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
+    kjob(p, w, xt, out, nb, r0, r1, tw)
+
+## `out.block_q3_k(w, xt, nb, r0, r1)` as a dispatch (std.gpu.24), blocks of 110 bytes, the `out` of `q6_k_job`; `p` is `q3_k_pipeline(dev)`.
+pub fn q3_k_job(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
+    kjob(p, w, xt, out, nb, r0, r1, tw)
+
+## `out.block_q5_k(w, xt, nb, r0, r1)` as a dispatch (std.gpu.24), blocks of 176 bytes, `out` of `(r1 - r0) * nb * 2 * tw` integers
+## (`sumi` then `summs` as `type.bytes.35` lays them out); `p` is `q5_k_pipeline(dev)`.
+pub fn q5_k_job(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
+    kjob(p, w, xt, out, nb, r0, r1, tw)
+
+## `out.block_q2_k(w, xt, nb, r0, r1)` as a dispatch (std.gpu.24), blocks of 84 bytes, the `out` of `q5_k_job`; `p` is `q2_k_pipeline(dev)`.
+pub fn q2_k_job(
+    p gpu.Pipeline,
+    w gpu.Buffer,
+    xt gpu.Buffer,
+    out gpu.Buffer,
+    nb int,
+    r0 int,
+    r1 int,
+    tw int,
+) gpu.Job
+    kjob(p, w, xt, out, nb, r0, r1, tw)
 
 ## The multi-row kernels (std.gpu.23), after the `#define RPT` that `quant.q8_0_rows_pipeline(dev, rpt)` and its siblings put first:
 ## one thread for one (group of `RPT` rows, block). It loads the weights of its rows once, then runs over the lanes of `xt`
@@ -213,3 +316,101 @@ pub fn q8_0_default_rpt(tw int) int
 
 pub fn q4_k_default_rpt(tw int) int
     if tw == 1 then 2 else 1
+
+## The fused kernels (std.gpu.37, ADR 1371). `bufs` of a job is `[w, x0, x1, x2, sc, bi, sx, cx, xs, out]`. The integer dot of a group and the f32 fold term in one threadgroup of 32 a row (the weights read once for all lanes), one finished
+## `f32` a (row, lane) and no integer sums in memory. The result equals `Ops32.fold` (std.gpu.25) of the sums of the block
+## kernels above, bit for bit (tools/gpu/test_fused32.cpp checks it against `fold_f32`). `w` is the uploaded matrix, `x0`, `x1` and
+## `x2` the uploaded activations of digit plane 0, 1 and 2 (`acts.block_i8(k)` with `lanes` lanes; modes 1, 3 and 4 read plane 0
+## only, so pass it three times), `sc`, `bi` the scale buffers of `Ops32.fold` (the weight buffer itself for the GGUF formats), `sx`,
+## `cx` and `xs` `f32` buffers of `lanes * groups`, `out` a buffer of `rows * lanes` `f32`; `s` and `sfmt` as in `Ops32.fold`
+## (`soff` counts from row `0` of the output, and the weights are read from row `r0 + row`). `mode` is 0 or 1 for `u4i8`, 2 or
+## 3 for Q4_0 and Q8_0, 4 for Q4_K; `groups` are blocks (super-blocks for Q4_K) a row.
+fn fused_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    mode int,
+    r0 int,
+    s decode.FoldScales,
+    sfmt int,
+    more List[int],
+) gpu.Job
+    assert(
+        rows >= 0 and groups >= 1 and r0 >= 0,
+        "std.gpu.38: need rows >= 0, groups >= 1 and r0 >= 0",
+    )
+    assert(
+        lanes == 1 or lanes == 4 or lanes == 8 or lanes == 16,
+        "std.gpu.38: lanes is the lanes of xt: 1, 4, 8 or 16",
+    )
+    mut consts := [groups, lanes, mode, s.soff, s.srow, s.sgrp, s.boff, s.brow, s.bgrp, sfmt, r0]
+    for m in more
+        consts.push(m)
+    gpu.Job(p: p, bufs: bufs, consts: consts, n: rows * 32, tg: 32)
+
+## The pipeline of the fused MLX 4-bit kernel (`block_u4i8` and the fold, modes 0 and 1).
+pub fn fused_u4i8_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(FUSED32_MSL, "fold_u4i8")
+
+## The pipeline of the fused Q4_0 kernel (modes 2 and 3).
+pub fn fused_q4_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(FUSED32_MSL, "fold_q4_0")
+
+## The pipeline of the fused Q8_0 kernel (modes 2 and 3).
+pub fn fused_q8_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(FUSED32_MSL, "fold_q8_0")
+
+## The pipeline of the fused Q4_K kernel (mode 4).
+pub fn fused_q4_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    dev.pipeline(FUSED32_MSL, "fold_q4_k")
+
+## The dispatch of `fused_u4i8_pipeline`: `rb` bytes a row and `gb` bytes a group of packed weights, both multiples of 16.
+pub fn fused_u4i8_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    mode int,
+    r0 int,
+    rb int,
+    gb int,
+    s decode.FoldScales,
+    sfmt int,
+) gpu.Job
+    assert(mode == 0 or mode == 1, "std.gpu.38: the u4i8 modes are 0 and 1")
+    assert(rb % 16 == 0 and gb % 16 == 0 and gb > 0, "std.gpu.38: rb and gb are multiples of 16")
+    fused_job(p, bufs, rows, groups, lanes, mode, r0, s, sfmt, [rb, gb])
+
+## The dispatch of `fused_q4_0_pipeline` or `fused_q8_0_pipeline` (modes 2 and 3).
+pub fn fused_q_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    mode int,
+    r0 int,
+    s decode.FoldScales,
+    sfmt int,
+) gpu.Job
+    assert(mode == 2 or mode == 3, "std.gpu.38: the Q4_0 and Q8_0 modes are 2 and 3")
+    fused_job(p, bufs, rows, groups, lanes, mode, r0, s, sfmt, [])
+
+## The dispatch of `fused_q4_k_pipeline` (mode 4).
+pub fn fused_q4_k_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    r0 int,
+    s decode.FoldScales,
+    sfmt int,
+) gpu.Job
+    fused_job(p, bufs, rows, groups, lanes, 4, r0, s, sfmt, [])
+
+# --- generated by tools/gpu/gen_quant_msl.py from tools/gpu/msl/*.h; do not edit below this line ---
+FUSED32_MSL := "// Shared pieces of the f32 decode profile (std.gpu.25, ADR 1369): everything a kernel needs to finish a row from integer sums\n// or to normalise with the profile's bits. `ops32.h` (the separate ops) and any fused kernel (an integer dot that folds in\n// registers, an RMSNorm that packs) include this one file, so the expressions exist once. `OPS32_FOLD_MSL` in\n// std/gpu/decode.ail is this file with `pre32.h` in front: prepend it to a kernel string of your own.\n#ifndef FOLD32_H\n#define FOLD32_H\n// The preamble of the f32 decode profile's MSL (std.gpu.25): the Metal headers, no fused multiply-add, the names the C++ shim\n// of tools/gpu/test_ops32.cpp also defines. Included once (guarded) by fold32.h and ops32.h.\n#ifndef PRE32_H\n#define PRE32_H\n#ifdef __METAL_VERSION__\n#include <metal_stdlib>\nusing namespace metal;\n#pragma METAL fp contract(off)\n#define OPS_ARGS uint i [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]\n#define SF_THREAD thread\nstatic inline float f32_sqrt(float x) \{ return precise::sqrt(x); }\n#else\n#ifndef OPS_ARGS\n#define OPS_ARGS uint i, uint lid, uint gid\n#endif\n#define SF_THREAD\nstatic inline float f32_sqrt(float x) \{ return precise::sqrt(x); }\n#endif\n#ifdef __METAL_VERSION__\n#define TG threadgroup\n#else\n#define TG\n#endif\n#endif\n\n// Halves 16 partial sums, then the std.tensor.5 final two steps: ((s0 + s2) + (s1 + s3)).\nstatic inline float e32_halve16(SF_THREAD float *s) \{\n    for (int l = 0; l < 8; l++) s[l] = s[l] + s[l + 8];\n    for (int l = 0; l < 4; l++) s[l] = s[l] + s[l + 4];\n    return (s[0] + s[2]) + (s[1] + s[3]);\n}\n\n// A scale or bias held as 16 bits: `sfmt` 0 is an f16, 1 a bf16.\nstatic inline float e32_scale(ushort h, int sfmt) \{\n    return sfmt == 1 ? as_type<float>(uint(h) << 16) : float(as_type<half>(h));\n}\n\n// The term one group adds to its row's sum (std.gpu.25; `fold_f32` adds the terms of g = 0, 1, ... in order from 0.0f).\n//   a0, a1, a2  the integer sums of the group: planes 0, 1, 2 (modes 0 and 2 read three, mode 4 two, modes 1 and 3 one)\n//   s           the scale of (row, group), already `e32_scale`d; b the bias (modes 0, 1) or dmin (mode 4)\n//   sx          the activation scale of (lane, group); cx the correction (modes 1, 3); xs the activation sum (modes 0, 1)\n// mode 0: s * sx * v + b * xs, v = a0 + 256 * a1 + 65536 * a2      mode 1: s * (sx * v + cx) + b * xs, v = a0\n// mode 2: s * sx * v, v as mode 0                                    mode 3: s * (sx * v + cx), v = a0\n// mode 4: sx * (s * float(a0) - b * float(a1))\n// `float(v)` rounds the integer to nearest even; every operation is one correctly rounded f32 operation, no fusing.\nstatic inline float fold32_term(int mode, int a0, int a1, int a2, float s, float b, float sx, float cx, float xs) \{\n    if (mode == 4) return sx * (s * float(a0) - b * float(a1));\n    long v = long(a0);\n    if (mode == 0 || mode == 2) v += 256 * long(a1) + 65536 * long(a2);\n    float fv = float(v);\n    if (mode == 0) return s * sx * fv + b * xs;\n    if (mode == 1) return s * (sx * fv + cx) + b * xs;\n    if (mode == 2) return s * sx * fv;\n    return s * (sx * fv + cx);\n}\n\n// The factor k = 1 / sqrt(ss / n + eps) of an RMSNorm over x[0..n) (std.gpu.25; `rms_f32` is y[j] = x[j] * k * w[j]); `ss` is\n// the sum of squares in order (mode 0) or in the 16-lane order of `dot32` (mode 1). Every thread of the threadgroup calls it\n// with the same arguments and gets the same k; `nt` >= 16 is the threadgroup's size, `sq` has room for n <= 4096 floats and\n// `part` for 17. A fused kernel calls it, then normalises its own elements: no separate dispatch, the same bits.\nstatic inline float rms32_k(device const float *x, int n, float eps, int mode, uint lid, uint nt, TG float *sq, TG float *part) \{\n    int body = (n / 16) * 16;\n    for (int j = int(lid); j < n; j += int(nt)) sq[j] = x[j] * x[j];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (mode == 1 && lid < 16) \{\n        float acc = 0.0f;\n        for (int j = int(lid); j < body; j += 16) acc = acc + sq[j];\n        part[lid] = acc;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float ss;\n        if (mode == 1) \{\n            float loc[16];\n            for (int l = 0; l < 16; l++) loc[l] = part[l];\n            ss = e32_halve16(loc);\n            for (int j = body; j < n; j++) ss = ss + sq[j];\n        } else \{\n            ss = 0.0f;\n            for (int j = 0; j < n; j++) ss = ss + sq[j];\n        }\n        part[16] = 1.0f / f32_sqrt(ss / float(n) + eps);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return part[16];\n}\n#endif\n\n// Fused integer dot and fold kernels of the f32 decode profile (std.gpu.37, ADR 1371): one threadgroup of 32 threads makes the `lanes` outputs of a row, one\n// finished `f32` each from the weights and the quantised activations, with no integer sums in memory. Thread `t`\n// of a round does the integer sum of group `g0 + t` exactly as the block kernels do (`block_u4i8`, `block_q4_0`, `block_q8_0`,\n// `block_q4_k`), forms its term with `fold32_term` (fold32.h, the one definition of the term) and thread 0 adds the 32 terms in group order, from 0.0f: the\n// order of `fold_f32`, so the result equals `Ops32.fold` of the same sums, bit for bit.\n// Buffers: 0 weights, 1 to 3 the activations of plane 0, 1 and 2 (`acts.block_i8`, `lanes` lanes; modes 1, 3 and 4 read only\n// plane 0 and 0 and 2 need all three), 4 `sc`, 5 `bi` (the `Ops32.fold` scale buffers, read as 16-bit halves; for Q4_0, Q8_0 and\n// Q4_K they are the weight buffer itself), 6 `sx`, 7 `cx`, 8 `xs` (`f32`, `lanes * groups`), 9 `out` (`rows * lanes` `f32`).\n// Constants from 10: groups, lanes, mode, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, then `rb` and `gb` (u4i8: bytes of a\n// row, bytes of a group; a multiple of 16 each) where the format has them. A thread group is one row: `row = gid`, the outputs `row * lanes + lane`.\n#define FQ_ARGS uint lid [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]\n#ifndef __METAL_VERSION__\n#undef FQ_ARGS\n#define FQ_ARGS uint lid, uint gid\n#endif\n\n// The sum of `gb` packed 4-bit weights against `gb` activation bytes at the low and `gb` at the high nibbles: block_u4i8.\nstatic inline int fq_u4i8(device const uint *wp, device const uint *xt, uint c0, uint gb, uint lanes, uint lane) \{\n    int total = 0;\n    for (uint k0 = 0; k0 < gb / 4u; k0 += 4u) \{\n        short4 s = short4(0);\n        for (uint k = k0; k < k0 + 4u; k++) \{\n            uint wv = wp[k];\n            short4 lo = short4(as_type<char4>(xt[(c0 / 4u + k) * lanes + lane]));\n            short4 hi = short4(as_type<char4>(xt[(c0 / 4u + gb / 4u + k) * lanes + lane]));\n            s += short4(as_type<uchar4>(wv & 0x0F0F0F0Fu)) * lo + short4(as_type<uchar4>((wv >> 4) & 0x0F0F0F0Fu)) * hi;\n        }\n        total += int(s.x) + int(s.y) + int(s.z) + int(s.w);\n    }\n    return total;\n}\n\n// Q4_0 block `b` of the row at `wp` (16-bit halves; 18 bytes a block): the sum of (nibble - 8) * x.\nstatic inline int fq_q40(device const ushort *wp, device const uint *xt, uint block, uint lanes, uint lane) \{\n    short4 s = short4(0);\n    uint xi = block * 8u * lanes + lane;\n    for (uint k = 0; k < 4u; k++) \{\n        uint v = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);\n        short4 xl = short4(as_type<char4>(xt[xi + k * lanes]));\n        short4 xh = short4(as_type<char4>(xt[xi + (k + 4u) * lanes]));\n        s += (short4(as_type<uchar4>(v & 0x0F0F0F0Fu)) - short4(8)) * xl + (short4(as_type<uchar4>((v >> 4) & 0x0F0F0F0Fu)) - short4(8)) * xh;\n    }\n    return int(s.x) + int(s.y) + int(s.z) + int(s.w);\n}\n\n// Q8_0 block `b`: the sum of w * x, in float (a block's products and sums stay below 2^24, so each is exact).\nstatic inline int fq_q80(device const ushort *wp, device const uint *xt, uint block, uint lanes, uint lane) \{\n    float4 acc = float4(0.0f);\n    uint xi = block * 8u * lanes + lane;\n    for (uint k = 0; k < 8u; k++) \{\n        uint v = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);\n        acc = fma(float4(as_type<char4>(v)), float4(as_type<char4>(xt[xi + k * lanes])), acc);\n    }\n    return int((acc.x + acc.y) + (acc.z + acc.w));\n}\n\n// Q4_K sub-block `j` (0..7) of super-block `block` (144 bytes; 4-byte aligned): sc * sum(q * x) and m * sum(x), as one\n// iteration of block_q4_k. Their sums over j are sumi and summs (integers: the order of the sum does not matter).\nstatic inline void fq_q4k_sub(device const uint *wu, device const uint *xt, uint block, uint lanes, uint lane, uint j, thread int &sumi, thread int &summs) \{\n    uint s0 = wu[1];\n    uint s1 = wu[2];\n    uint s2 = wu[3];\n    uint xi = block * 64u * lanes + lane;\n    uint shift = (j & 1u) * 4u;\n    uint qo = 4u + (j >> 1) * 8u;\n    short4 dt = short4(0);\n    short4 xs = short4(0);\n    for (uint k = 0; k < 8u; k++) \{\n        short4 x = short4(as_type<char4>(xt[xi + (j * 8u + k) * lanes]));\n        xs += x;\n        dt += short4(as_type<uchar4>((wu[qo + k] >> shift) & 0x0F0F0F0Fu)) * x;\n    }\n    int sc;\n    int m;\n    if (j < 4u) \{\n        sc = int((s0 >> (8u * (j & 3u))) & 63u);\n        m = int((s1 >> (8u * (j & 3u))) & 63u);\n    } else \{\n        uint lo = (s2 >> (8u * (j & 3u))) & 255u;\n        uint hi = (s0 >> (8u * (j & 3u))) & 255u;\n        uint mh = (s1 >> (8u * (j & 3u))) & 255u;\n        sc = int((lo & 15u) | ((hi >> 6) << 4));\n        m = int((lo >> 4) | ((mh >> 6) << 4));\n    }\n    sumi = sc * (int(dt.x) + int(dt.y) + int(dt.z) + int(dt.w));\n    summs = m * (int(xs.x) + int(xs.y) + int(xs.z) + int(xs.w));\n}\n\n#define FQ_PARAMS \\\n    device const uchar *w [[buffer(0)]], device const uint *x0 [[buffer(1)]], device const uint *x1 [[buffer(2)]], \\\n    device const uint *x2 [[buffer(3)]], device const ushort *sc [[buffer(4)]], device const ushort *bi [[buffer(5)]], \\\n    device const float *sx [[buffer(6)]], device const float *cx [[buffer(7)]], device const float *xs [[buffer(8)]], \\\n    device float *out [[buffer(9)]], constant int &groups [[buffer(10)]], constant int &lanes [[buffer(11)]], \\\n    constant int &mode [[buffer(12)]], constant int &soff [[buffer(13)]], constant int &srow [[buffer(14)]], \\\n    constant int &sgrp [[buffer(15)]], constant int &boff [[buffer(16)]], constant int &brow [[buffer(17)]], \\\n    constant int &bgrp [[buffer(18)]], constant int &sfmt [[buffer(19)]], constant int &r0 [[buffer(20)]]\n\n// A threadgroup of 32 threads makes the `lanes` outputs of one row (`row = gid`), so the weights of the row are read once and\n// every lane reuses them. Thread `t` of a round does group `g0 + t` for each lane in turn (SUMS sets `a0`, `a1`, `a2` from\n// `wp`, `lane`, `g`), the terms go to `terms[lane * 32 + t]`, and thread `l` < `lanes` adds the terms of lane `l` in group\n// order from 0.0f. `lanes` is at most 16, so `terms` is 2 KB.\n#define FQ_FOLD(SUMS)                                                                                                  \\\n    threadgroup float terms[32 * 16];                                                                                   \\\n    int row = int(gid);                                                                                                 \\\n    float acc = 0.0f;                                                                                                   \\\n    for (int g0 = 0; g0 < groups; g0 += 32) \{                                                                           \\\n        int g = g0 + int(lid);                                                                                          \\\n        for (int lane = 0; lane < lanes; lane++) \{                                                                      \\\n            float term = 0.0f;                                                                                          \\\n            if (g < groups) \{                                                                                           \\\n                int a0 = 0;                                                                                             \\\n                int a1 = 0;                                                                                             \\\n                int a2 = 0;                                                                                             \\\n                SUMS                                                                                                    \\\n                float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                            \\\n                float b = (mode == 1 || mode == 0 || mode == 4) ? e32_scale(bi[boff + row * brow + g * bgrp], sfmt) : 0.0f; \\\n                term = fold32_term(mode, a0, a1, a2, s, b, sx[lane * groups + g], cx[lane * groups + g], xs[lane * groups + g]); \\\n            }                                                                                                           \\\n            terms[lane * 32 + int(lid)] = term;                                                                         \\\n        }                                                                                                               \\\n        threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \\\n        if (int(lid) < lanes) \{                                                                                         \\\n            int cnt = groups - g0 < 32 ? groups - g0 : 32;                                                              \\\n            for (int k = 0; k < cnt; k++)                                                                               \\\n                acc = acc + terms[int(lid) * 32 + k];                                                                   \\\n        }                                                                                                               \\\n        threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \\\n    }                                                                                                                   \\\n    if (int(lid) < lanes)                                                                                               \\\n        out[row * lanes + int(lid)] = acc;\n\n// MLX 4-bit (modes 0 and 1): `rb` bytes a row (multiple of 16), `gb` bytes a group of packed weights (multiple of 16);\n// the group's columns are `2 * gb` wide, the low nibbles meet the first `gb` of them (type.bytes.24).\nkernel void fold_u4i8(FQ_PARAMS, constant int &rb [[buffer(21)]], constant int &gb [[buffer(22)]], FQ_ARGS) \{\n    FQ_FOLD(\n        device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));\n        uint c0 = uint(g) * 2u * uint(gb);\n        a0 = fq_u4i8(wp, x0, c0, uint(gb), uint(lanes), uint(lane));\n        if (mode == 0) \{\n            a1 = fq_u4i8(wp, x1, c0, uint(gb), uint(lanes), uint(lane));\n            a2 = fq_u4i8(wp, x2, c0, uint(gb), uint(lanes), uint(lane));\n        }\n    )\n}\n\n// Q4_0 (modes 2 and 3): `groups` blocks of 18 bytes a row; `sc` is the weight buffer (the scale is the block's first half).\nkernel void fold_q4_0(FQ_PARAMS, FQ_ARGS) \{\n    FQ_FOLD(\n        device const ushort *wp = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g)) * 18ul + 2ul);\n        a0 = fq_q40(wp, x0, uint(g), uint(lanes), uint(lane));\n        if (mode == 2) \{\n            a1 = fq_q40(wp, x1, uint(g), uint(lanes), uint(lane));\n            a2 = fq_q40(wp, x2, uint(g), uint(lanes), uint(lane));\n        }\n    )\n}\n\n// Q8_0 (modes 2 and 3): blocks of 34 bytes.\nkernel void fold_q8_0(FQ_PARAMS, FQ_ARGS) \{\n    FQ_FOLD(\n        device const ushort *wp = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g)) * 34ul + 2ul);\n        a0 = fq_q80(wp, x0, uint(g), uint(lanes), uint(lane));\n        if (mode == 2) \{\n            a1 = fq_q80(wp, x1, uint(g), uint(lanes), uint(lane));\n            a2 = fq_q80(wp, x2, uint(g), uint(lanes), uint(lane));\n        }\n    )\n}\n\n// Q4_K (mode 4): super-blocks of 144 bytes; `sc` and `bi` are the weight buffer (d and dmin are the block's first two halves).\n// A round is 4 super-blocks: thread `t` does sub-block `t & 7` of block `g0 + t / 8` for each lane and keeps the two integer\n// partials in `pa` and `pb`; then thread `u` (u < 4 * lanes) adds the 8 partials of (lane `u / 4`, block `u % 4`), exactly\n// (they are integers), and forms the term. The terms are added by thread `l` in block order, as in FQ_FOLD.\nkernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) \{\n    threadgroup int pa[32 * 16];\n    threadgroup int pb[32 * 16];\n    threadgroup float terms[4 * 16];\n    int row = int(gid);\n    float acc = 0.0f;\n    for (int g0 = 0; g0 < groups; g0 += 4) \{\n        int gt = g0 + int(lid) / 8;\n        for (int lane = 0; lane < lanes; lane++) \{\n            int pi = 0;\n            int ps = 0;\n            if (gt < groups) \{\n                device const uint *wu = (device const uint *)(w + (ulong(row + r0) * ulong(groups) + ulong(gt)) * 144ul);\n                fq_q4k_sub(wu, x0, uint(gt), uint(lanes), uint(lane), uint(lid) & 7u, pi, ps);\n            }\n            pa[lane * 32 + int(lid)] = pi;\n            pb[lane * 32 + int(lid)] = ps;\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        for (int u = int(lid); u < 4 * lanes; u += 32) \{\n            int lane = u / 4;\n            int bk = u % 4;\n            int g = g0 + bk;\n            float term = 0.0f;\n            if (g < groups) \{\n                int a0 = 0;\n                int a1 = 0;\n                for (int j = 0; j < 8; j++) \{\n                    a0 += pa[lane * 32 + bk * 8 + j];\n                    a1 += pb[lane * 32 + bk * 8 + j];\n                }\n                float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);\n                float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);\n                term = fold32_term(mode, a0, a1, 0, s, b, sx[lane * groups + g], cx[lane * groups + g], xs[lane * groups + g]);\n            }\n            terms[lane * 4 + bk] = term;\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n        if (int(lid) < lanes) \{\n            int cnt = groups - g0 < 4 ? groups - g0 : 4;\n            for (int k = 0; k < cnt; k++)\n                acc = acc + terms[int(lid) * 4 + k];\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    if (int(lid) < lanes)\n        out[row * lanes + int(lid)] = acc;\n}\n"

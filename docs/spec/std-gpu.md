@@ -55,7 +55,7 @@ fn main() ! gpu.GpuError
 ```
 
 **std.gpu.7** — `Device.run_all(jobs List[Job]) ! GpuError` runs every `Job(p, bufs, consts, n)` of `jobs` in order in one
-command buffer and waits once, so a pass of many small kernels costs one wait instead of one each. A dispatch sees what
+command buffer and one compute encoder and waits once, so a pass of many small kernels costs one wait instead of one each. A dispatch sees what
 the ones before it wrote; a job of `n` 0 is skipped; a failure is a `GpuError` that starts `std.gpu.5`. *(kksimp/ail#1649)*
 
 ```ail rules=std.gpu.7 norun
@@ -145,6 +145,13 @@ Chained jobs, and the kernels of `std.gpu.9`, share one `run_all` with no read b
 `std.gpu.14` and `std.gpu.15`, so the sums are the same integers. A thread loads the weights of its rows once and the
 activations of each lane once for all of them, and adds Q4_0 and Q4_K products in 16-bit lanes (the sums fit). `quant.q8_0_rows_f_pipeline(dev, rpt)` is the Q8_0 kernel with its products in `float` (exact: a block's sums stay below 2^24), dispatched by `q8_0_rows_job`; it is the fastest Q8_0 form on an Apple M2. `quant.q4_0_default_rpt(tw)`, `q8_0_default_rpt(tw)` and `q4_k_default_rpt(tw)` give the `rpt` that was fastest on an Apple M2. A last
 group of fewer than `rpt` rows is allowed. `rpt` outside 1 to 8 traps. *(ADR 1352)*
+
+**std.gpu.24** — *(experimental)* `quant.q6_k_pipeline(dev)`, `q5_k_pipeline`, `q3_k_pipeline` and `q2_k_pipeline`, with
+`quant.q6_k_job(p, w, xt, out, nb, r0, r1, tw)` and its `q5_k_`, `q3_k_` and `q2_k_` siblings, are the kernels of
+`out.block_q6_k`, `block_q5_k`, `block_q3_k` and `block_q2_k` (`type.bytes.34`, `type.bytes.35`): `w` rows of `nb` blocks of 210,
+176, 110 and 84 bytes, `xt` the uploaded `acts.block_i8(256 * nb)`. `out` holds `(r1 - r0) * nb * 16 * tw` integers for Q6_K
+and Q3_K (the group sums) and `(r1 - r0) * nb * 2 * tw` for Q5_K and Q2_K (`sumi`, `summs`), element for element the CPU's
+`List[int]`. The checks of `std.gpu.16` apply. *(ADR 1364)*
 
 ```ail rules=std.gpu.14,std.gpu.15,std.gpu.16 norun
 use std.gpu
@@ -470,3 +477,7 @@ fn main() ! gpu.GpuError
     dev.run_all([pf.rms(x, w, y, 64, decode.f32_bits(0.000001.to_f32()), 0, 0, 4)])?
     print(y.read_f32(4))
 ```
+
+**std.gpu.37** — The fused kernels of `std.gpu.quant` (`fused_u4i8_job`, `fused_q_job`, `fused_q4_k_job`, *experimental*) give, for each (row, lane), the `f32` that `Ops32.fold` (std.gpu.25) gives for the integer sums of the matching block kernel (`block_u4i8`, `block_q4_0`, `block_q8_0`, `block_q4_k`), bit for bit, and write one `f32` per output with no integer sums in memory. Group terms are added in group order from `0.0f` (ADR 1371).
+
+**std.gpu.38** — A fused job needs `rows >= 0`, `groups >= 1`, `r0 >= 0`, `lanes` one of 1, 4, 8, 16, a mode valid for its format (u4i8: 0 and 1; Q4_0 and Q8_0: 2 and 3) and, for u4i8, `rb` and `gb` multiples of 16; otherwise the call traps with the rule ID.
