@@ -144,7 +144,7 @@ scans its stack. In a program that may start threads, each turn of a loop in
 program code is a stop point, except a counted loop of at most 4,096 turns
 (the loop around it, if any, stops); recursion that never allocates is not,
 and delays a collection until it allocates or loops. *(ADR 0562, ADR 0563,
-ADR 1368)*
+ADR 1375)*
 
 **mem.gc.3** — [definitional] A scalar that happens to look like a heap address
 can keep a block alive. The cost is memory, never correctness, and a program
