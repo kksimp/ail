@@ -1143,3 +1143,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1363](1363-leaf-pages-for-strings.md) | Native heap: strings of up to 232 bytes live in leaf pages whose marks are bytes of a side table, so a collection never touches a live string (gcchurn 1.41 to 1.34 s) *(delegated)* | Accepted | 2026-11-29 |
 | [1367](1367-static-path-decoding-host-case-close-notify.md) | Static files percent-decode each path segment, with the refusals judged on the decoded name (`http.serve.2`, `http.file.1`); host names resolve without regard to case; a TLS connection sends `close_notify` before it closes (`std.net.13`) *(delegated)* | Accepted | 2026-11-29 |
 | [1371](1371-gpu-fused-fold-kernels.md) | Fused dot and fold kernels on Metal *(delegated)* | Accepted | 2026-11-30 |
+| [1375](1375-gpu-fused-k-quant-kernels.md) | Fused dot and fold kernels for the K formats on Metal *(delegated)* | Accepted | 2026-11-30 |

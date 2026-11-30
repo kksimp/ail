@@ -1,4 +1,4 @@
-// Fused integer dot and fold kernels of the K formats (std.gpu.39; ADR 1372): Q6_K, Q5_K, Q3_K and Q2_K as `fold_q4_k` is for Q4_K
+// Fused integer dot and fold kernels of the K formats (std.gpu.39; ADR 1375): Q6_K, Q5_K, Q3_K and Q2_K as `fold_q4_k` is for Q4_K
 // (fused32.h): one threadgroup of 32 threads makes the `lanes` outputs of a row, one finished `f32` each, with no integer sums in
 // memory. Every format folds with mode 4 of `fold32_term` (fold32.h): `a0` is the sum over a super-block of scale times dot (Q5_K,
 // Q2_K: `sumi`, with `a1` = `summs`, the mins times the activation sums; Q6_K and Q3_K: the sum of the signed group scales times
