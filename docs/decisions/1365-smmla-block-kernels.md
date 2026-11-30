@@ -1,4 +1,4 @@
-# 1365. `smmla` (FEAT_I8MM) forms of the multi-token `block_u4i8`, `block_q4_0` and `block_q8_0` kernels on ARM64
+# 1365. `smmla` (FEAT_I8MM) form of the four-token `block_u4i8` kernel on ARM64
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-11-29
@@ -15,8 +15,12 @@ block of words (FEAT_I8MM: M2 and later, ARMv8.6; not the M1).
 
 ## Decision
 
+- **Where it is used (after the M2 bench of 5c345ba0).** `rt.vec_blk_u4i8_mm` only, and only at 4 tokens (`bblock_u4i8` with
+  `tw == 4`). On the M2: 4 tokens 112 GMAC/s against 93 to 101 for `sdot`; 8 tokens 108.4 against 108.9 (a tie); 16 tokens 91
+  against 118 (worse); Q4_0 and Q8_0 multi-token 55 against 110 and 107 (half). `rt.vec_mq40_mm` and `rt.vec_mq80_mm` stay
+  in the tree, tested but not called (`bmq` uses the `sdot` kernels); a faster operand layout may revive them.
 - **Kernels** `rt.vec_blk_u4i8_mm`, `rt.vec_mq40_mm` and `rt.vec_mq80_mm` (compiler/a64/kernels_mm.ail; AIL definitions
-  in compiler/rt/native/bdp.ail), chosen where `mm_ok()` is true; the `sdot` kernels of ADR 1347 and ADR 1344 stay as the
+  in compiler/rt/native/bdp.ail), `rt.vec_blk_u4i8_mm` chosen where `mm_ok()` is true and `tw == 4`; the `sdot` kernels of ADR 1347 and ADR 1344 stay as the
   fallback, the `smull` kernels under them. The sums are exact in 32 bits and are the same integers, so goldens match bit for bit.
 - **Shape.** Tokens are taken 4 at a time (a quarter of a 16-lane block): their 8-column operands come from the `block_i8`
   layout (4 columns of every lane in a word) as two `zip` of two column groups, once for 8 weight rows. A row pair's 16

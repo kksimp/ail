@@ -1133,4 +1133,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1359](1359-mid-size-blocks-in-spans.md) | Native heap: blocks of 8 to 14 KB come from three mid-size classes packed in spans of 5, 3 and 7 pages instead of one block to a 17 KB page (`matmul1400` 62 to 51 MB, same speed) *(delegated)* | Accepted | 2026-11-29 |
 | [1360](1360-slice-views.md) | A slice bound to a local is read in place when its only uses are `len` and kernel operands (`type.bytes.4`, `type.coll.4`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1361](1361-decode-step-kernels.md) | Decode-step kernels: `scores_f16`, `softmax_rows`, `mix_f16`, `rms_norm`, `rope`, `silu_mul` and a two-head half-precision dot kernel (`type.bytes.38`, `type.bytes.39`), experimental *(delegated)* | Accepted | 2026-11-29 |
-| [1365](1365-smmla-block-kernels.md) | `smmla` (FEAT_I8MM) forms of the multi-token `block_u4i8`, `block_q4_0` and `block_q8_0` kernels on ARM64 *(delegated)* | Accepted | 2026-11-29 |
+| [1365](1365-smmla-block-kernels.md) | `smmla` (FEAT_I8MM) form of the four-token `block_u4i8` kernel on ARM64 *(delegated)* | Accepted | 2026-11-29 |
