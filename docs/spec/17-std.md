@@ -1954,7 +1954,7 @@ and `total_ms` the whole request including the reading. *(ADR 0716)*
 **std.net.26** — Content encodings. `get`, `post` and `request` (and the
 `_bytes` forms) send `Accept-Encoding: gzip, deflate, br, zstd` unless the program sets
 an `Accept-Encoding` header, and undo a `Content-Encoding` of `gzip`,
-`x-gzip`, `deflate` (zlib or raw), `br` (`std.compress.12`) or `zstd` (`std.compress.14`) on the final response, up to 256 MiB,
+`x-gzip`, `deflate` (zlib or raw), `br` (`std.compress.12`) or `zstd` (`std.compress.14`) on the final response, up to 256 MiB (ADR 1372),
 dropping `Content-Encoding` and `Content-Length` from its headers. A body
 that does not decode fails with kind `protocol`. A program that sets
 `Accept-Encoding` gets the body as sent, with its headers, and decodes it
@@ -2297,6 +2297,18 @@ fn main() !
     print(net.lookup("localhost")?.join(","))  # 127.0.0.1
     a.close()
     b.close()
+```
+
+**std.net.77** — `connect_within(host str, port int, ms int) Conn ! NetError` and `connect_tls_within(host str, port int, ms int) Conn ! NetError` are `connect` and `connect_tls` (`std.net.12`) whose connect step gives up after `ms` milliseconds with kind `TimedOut`, as `connect_ms` does for the HTTP calls (`std.net.27`); `connect_tls_within` also gives each read of the TLS handshake `ms` milliseconds. The connection that results has the default timeout of 30000 ms (`c.set_timeout`). `websocket.connect_within(url str, ms int) WebSocket ! WsError` is `websocket.connect` (`std.net.33`) the same way, and fails with kind `TimedOut`. `ms` is not checked: 0 or less fails at once with `TimedOut` unless the connect completes immediately. *(ADR 1372)*
+
+```ail norun rules=std.net.77
+use std.net
+
+fn main() !
+    c := net.connect_within("example.com", 80, 3000) else err
+        print("gave up: {err.kind}")      # TimedOut when the host drops the packets
+        return
+    c.close()
 ```
 
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
