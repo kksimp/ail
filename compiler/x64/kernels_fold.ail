@@ -130,7 +130,7 @@ fn fold_row1(mut a Asm, p int, s int, z int, acc int)
     a.vsd_rrr("fadd", 5, 5, 14)
     a.vsd_rrr("fadd", acc, acc, 5)
 
-## `rt.vec_fold_mlxk(blk)` (ADR 1346): the one-plane fold of `rt.vec_fold_mlx` for several tokens a row, four tokens (one
+## `rt.vec_fold_mlxk(blk)` (ADR 1346, 1389): the one-plane fold of `rt.vec_fold_mlx` for several tokens a row, four tokens (one
 ## ymm of doubles) at a time, one row at a time: per group `acc = acc + (s * (sx * v + cx) + z * xs)` in every lane, the
 ## sums `v` the 64-bit integers of the token lanes of `block_u4i8` (token `j` of group `h` at `sums + h * gb + 8 * j`) read
 ## as doubles exactly (`vpaddq` of 1.5 * 2^52 as an integer, `vsubpd` of it as a double: exact below 2^51, and a group's sum
@@ -142,7 +142,8 @@ fn fold_row1(mut a Asm, p int, s int, z int, acc int)
 ## lists and of a row out), 96 the number of ymm of tokens (1 to 4), 104 `8 * groups`. Out takes `4 * blk[96]` doubles a row
 ## at stride `blk[88]`. rdi = blk, rsi = sums, r8 = sx, r9 = cx, r10 = xs, r11 = scale, rcx = bias, rdx = groups left,
 ## rax scratch; ymm0 to ymm3 the sums of the rows, ymm4 and ymm5 scratch, ymm6 and ymm7 the scale and bias of a group (ymm8 to ymm13 are callee-saved),
-## ymm15 = 1.5 * 2^52 in every lane.
+## ymm15 = 1.5 * 2^52 in every lane. With `blk[64]` (`cx`) 0 the term is `(s * sx) * v + z * xs` (the three plane form, ADR 1389: the
+## caller has joined the planes into one lane a token).
 fn fold_mlxk(mut a Asm)
     a.mov_ri(RAX, 4843621399236968448)
     a.vmovq_xr(15, RAX)
@@ -170,12 +171,23 @@ fn fold_mlxk(mut a Asm)
         if q > 0
             a.alu_mi("cmp", at(RDI, 96), q)
             a.jcc(CC_BE, endgrp)
+        three := a.label()
+        both := a.label()
         a.vmovdqu_rm(1, 4, at(RSI, 32 * q))
         a.vpaddq_rrr(4, 4, 15)
         a.vpd256_rrr("fsub", 4, 4, 15)
+        a.alu_mi("cmp", at(RDI, 64), 0)
+        a.jcc(CC_E, three)
         a.vpd256_rrm("fmul", 4, 4, at(R8, 32 * q))
         a.vpd256_rrm("fadd", 4, 4, at(R9, 32 * q))
         a.vpd256_rrr("fmul", 4, 4, 6)
+        a.jmp(both)
+        # No `cx` (the three plane form, `v` already the joined planes): `(s * sx) * v`.
+        a.bind(three)
+        a.vmovupd_rm(5, at(R8, 32 * q))
+        a.vpd256_rrr("fmul", 5, 5, 6)
+        a.vpd256_rrr("fmul", 4, 4, 5)
+        a.bind(both)
         a.vmovupd_rm(5, at(R10, 32 * q))
         a.vpd256_rrr("fmul", 5, 5, 7)
         a.vpd256_rrr("fadd", 4, 4, 5)
