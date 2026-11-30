@@ -2330,9 +2330,10 @@ fn main() !
 use std.net
 
 fn main() !
-    for _ in 0..2
-        r := net.get("https://example.com/")?     # the second full handshake skips the chain's signature checks
-        print(r.status)
+    net.get("https://example.com/")?
+    # A later handshake that gets the same chain skips the chain's signature checks.
+    net.get("https://example.com/")?
+    print("ok")
 ```
 
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
