@@ -1651,6 +1651,26 @@ fn token_bench(pos int, layers int, variant str, tpr int) !
             print("  token {got} and not {tk.tok}")
     tps := 1000000000.0 / whole.to_float()
     print("token on the device: {ld.jobs.len()} dispatches in one command buffer, {ms(whole)} ms, {tps:.1} tokens a second; bits {if bad.is_empty() then "equal" else "DIFFER"} ({tk.plan.expects.len()} vectors)")
+    # Two probes of what is not the kernels' work (the numbers they leave are wrong; the checks above are done).
+    # (1) Every dispatch cut to one threadgroup: what 395 dispatches cost with next to no work.
+    floor := [
+        gpu.Job(p: j.p, bufs: j.bufs, consts: j.consts, n: if j.tg > 0 then j.tg else 1, tg: j.tg)
+        for j in ld.jobs
+    ]
+    print("  probe: every dispatch cut to one threadgroup {ms(best_of(dev, floor)?)} ms")
+    # (2) The token two and four times in one command buffer: what a command buffer costs however much it holds.
+    mut twice := List[gpu.Job]()
+    for _k in 0..2
+        for j in ld.jobs
+            twice.push(j)
+    mut four := List[gpu.Job]()
+    for _k in 0..2
+        for j in twice
+            four.push(j)
+    t2 := best_of(dev, twice)?
+    t4 := best_of(dev, four)?
+    print("  probe: two tokens in one command buffer {ms(t2)} ms, four {ms(t4)} ms ({ms((t4 - t2) / 2)} ms a token more)")
+    dev.run_all(ld.jobs)?
     mut labels := List[str]()
     mut cost := Map[str, int]()
     mut count := Map[str, int]()
