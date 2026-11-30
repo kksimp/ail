@@ -1483,6 +1483,14 @@ fn Checker.no_method(mut self, rt Ty, n str, at ast.Pos, recv ast.Expr, swap boo
     if absent != "" and is_opt(rt)
         d = d.with_help("compare the value with `none`, e.g. `x != none`")
         d = d.with_sure_fix("compare with `none`", [fix.replace(dot, ".{n}()", absent)])
+    elif jg := self.json_guess(rt, n)
+        # Another library's word for a `Json` method (ADR 1357): the table in stdnames.ail.
+        if jg.fixable
+            d = d
+                .with_help("write `.{jg.new}()`: {jg.why}")
+                .with_sure_fix("write `{jg.new}`", [fix.replace(at, n, jg.new)])
+        else
+            d = d.with_help("write `{jg.new}`: {jg.why}")
     elif helper := self.free_call_edits(rt, n, at)
         # `x.f(a)` where a function `f` takes the receiver first (ADR 1172): the call written as `f(x, a)`.
         d = d
@@ -1880,7 +1888,19 @@ fn Checker.has_field(self, t Ty, n str) bool
             diags.push(d)
             Ty.Unknown
         _ =>
-            err("type.coll.4", expr_pos(recv), "only lists and maps can be indexed, not {show(rt)}")
+            if show(rt) == "`Json`"
+                err_help(
+                    "type.coll.4",
+                    expr_pos(recv),
+                    "only lists and maps can be indexed, not {show(rt)}",
+                    "write `j.get(key)` for a member of an object or `j.at(i)` for an element of an array; each is a `Json?`, `none` when it is missing (json.query.1)",
+                )
+            else
+                err(
+                    "type.coll.4",
+                    expr_pos(recv),
+                    "only lists and maps can be indexed, not {show(rt)}",
+                )
             Ty.Unknown
 
 ## ---- Testing (testing.rs) ----
