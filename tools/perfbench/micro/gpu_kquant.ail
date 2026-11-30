@@ -1,6 +1,6 @@
 # The Q6_K, Q5_K, Q3_K and Q2_K kernels on the GPU against the CPU (std.gpu.24, ADR 1364): an MLP matrix (8960 rows of 1536 columns,
 # 6 super-blocks a row), 1 and 8 tokens, weights uploaded once, each timing one `run_all` that waits (best of 5), with GMAC/s, against the
-# CPU's `block_q*` (best of 5). The sums are compared. Prints `no metal` where there is none.
+# CPU's `block_q*` (best of 5), and the same job chained 16 times in one `run_all` (the rate without the launch and wait of each). The sums are compared. Prints `no metal` where there is none.
 # `ail build tools/perfbench/micro/gpu_kquant.ail -o gpu_kquant && ./gpu_kquant`.
 use std.gpu
 use std.gpu.quant
@@ -51,9 +51,18 @@ fn bench(dev gpu.Device, kf int, name str, p gpu.Pipeline, rows int, t int) ! gp
         t0 := time.mono_ns()
         dev.run_all([job])?
         best = best.min(time.mono_ns() - t0)
+    # 16 jobs in one `run_all` (how ail-llm runs a token): the launch and the wait are paid once, so this is the kernel's own rate.
+    mut chain := List[gpu.Job]()
+    for _j in 0..16
+        chain.push(job)
+    mut chain_best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(chain)?
+        chain_best = chain_best.min(time.mono_ns() - t0)
     same := ob.read_sums(n) == want
     macs := (rows * k * t).to_float()
-    print("{name} {t} tokens: gpu {macs / best.to_float()} GMAC/s, cpu {macs / cpu_best.to_float()} GMAC/s, same {same}")
+    print("{name} {t} tokens: gpu {macs / best.to_float()} GMAC/s, cpu {macs / cpu_best.to_float()} GMAC/s, chained x16 {(rows * k * t * 16).to_float() / chain_best.to_float()} GMAC/s, same {same}")
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
