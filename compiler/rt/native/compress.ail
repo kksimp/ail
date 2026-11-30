@@ -994,6 +994,15 @@ fn cz_inflate_data(data str, st int, at str) str
 fn compress_inflate(data str, at str) str
     cz_inflate_data(data, cz_words(8), at)
 
+## `compress.inflate_lenient(data)` (std.compress.18): stops after the final
+## block and ignores every byte that follows it.
+fn compress_inflate_lenient(data str, at str) str
+    st := cz_words(8)
+    p := str_addr(data)
+    if not cz_inflate(p + 16, load64(p), 1073741824, st)
+        return cz_report(st, at)
+    str_at(cz_rd(st, 5))
+
 ## `compress.unzlib(data)` (std.compress.7).
 fn cz_unzlib(data str, st int, at str) str
     p := str_addr(data)
@@ -1025,6 +1034,25 @@ fn cz_unzlib(data str, st int, at str) str
 
 fn compress_unzlib(data str, at str) str
     cz_unzlib(data, cz_words(8), at)
+
+## `compress.unzlib_lenient(data)` (std.compress.18): the zlib header is
+## checked as for `unzlib`; the Adler-32 and every byte after the final block
+## are ignored.
+fn compress_unzlib_lenient(data str, at str) str
+    st := cz_words(8)
+    p := str_addr(data)
+    n := load64(p)
+    if n < 2
+        return cz_raise(st, 1, "not zlib data", at)
+    cmf := load8(p + 16)
+    flg := load8(p + 17)
+    if cmf.bit_and(15) != 8 or cmf.shr(4) > 7 or (cmf.shl(8).bit_or(flg)) % 31 != 0
+        return cz_raise(st, 1, "not zlib data", at)
+    if flg.bit_and(32) != 0
+        return cz_raise(st, 4, "zlib preset dictionaries are not supported", at)
+    if not cz_inflate(p + 18, n - 2, 1073741824, st)
+        return cz_report(st, at)
+    str_at(cz_rd(st, 5))
 
 ## `compress.gunzip(data)` (std.compress.2-4, 8): every member, header
 ## fields skipped, the CRC-32 and size of each checked.
