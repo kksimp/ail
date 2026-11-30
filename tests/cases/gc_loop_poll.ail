@@ -1,0 +1,41 @@
+# mem.gc.2: a loop that neither allocates nor calls the runtime is a stop
+# point for the collector, so one pooled iteration can collect while the
+# others loop. The looping ones keep their lists in registers across each
+# stop; a collection must leave those lists and the values intact.
+struct Model
+    t List[int]
+    h int
+
+fn new_model(n int) Model
+    Model(t: [0 for _ in 0..n], h: 0)
+
+fn churn(rounds int) int
+    mut keep := List[str]()
+    mut kept := 0
+    for r in 0..rounds
+        s := "row {r}"
+        kept += s.len()
+        if r % 1000 == 0
+            keep.push(s)
+    kept + keep.len()
+
+fn spin(seed int, n int) int
+    mut md := new_model(65536)
+    mut i := 0
+    while i < n
+        md.h = (md.h * 773 + (i * 31 + seed) % 256 + 1) % 65536
+        md.t[md.h] = md.t[md.h] + i % 8
+        i += 1
+    mut sum := 0
+    for v in md.t
+        sum += v
+    sum
+
+fn main()
+    mut out := [0, 0, 0, 0]
+    par for k in 0..4
+        if k == 0
+            out[k] = churn(400000)
+        else
+            out[k] = spin(k, 20000000)
+    print(out)

@@ -48,6 +48,7 @@ struct Entry  ## std.fs.23 (ADR 0927): one entry of `fs.scan`, and the scan.
     links int
     is_dir bool
     is_link bool
+    mode int
 struct Scan
     entries List[fs.Entry]
     skipped List[str]
