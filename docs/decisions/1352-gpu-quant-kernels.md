@@ -41,6 +41,13 @@ M2 table of slice 2 (head, GMAC/s, one token / eight tokens; CPU in brackets): Q
 
 Slice 3 measured the `float` Q8_0 form (head, 8 tokens: rowsf2 154, rowsf4 157 GMAC/s against rows4 90 and the CPU's 103; one token 68, as rows4): it is the Q8_0 kernel to use, with `rpt` 4. The sums are equal on the M2.
 
+Chained (16 jobs in one `run_all`, M2, head, 8 tokens): Q4_0 181, Q8_0 161, Q4_K 125 GMAC/s against the CPU's 106, 110 and 20; one
+token 128 and 120 (Q4_0, Q8_0) against 50 and 39. The MLP shape (8960 rows) at one token only ties the CPU (51, 56, 67 against 50,
+44, 40): about 200 to 270 us a job for 14M multiply-adds, half the head's rate, so each dispatch costs a fixed time of its own,
+not the kernel. A SIMD-group or threadgroup form does not touch that. The fix is fewer, larger dispatches: matrices that share
+the activations (gate and up, q, k and v) are uploaded stacked in one buffer and run as one job over the stacked rows, with
+the existing kernels and the same sums. `gpu_quant.ail` measures the stacked sizes (`mlp x2`, `mlp x4`).
+
 ## Rejected alternatives
 
 - **Add the kernels to `std/gpu/gpu.ail`:** the u4i8 lane edits that file; a new module has no merge conflicts.
