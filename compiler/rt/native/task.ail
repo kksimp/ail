@@ -99,7 +99,11 @@ T_WVAL := 248
 # A chunk of a parallel region (conc.par.22): the region's group, and the chunk's place in it.
 T_GRP := 256
 T_IDX := 264
-T_SIZE := 272
+# The task's allocation budget (run.limit.7): 0 none, -1 spent, else the bytes left plus 1;
+# and the limit it was given, for the message.
+T_BUDGET := 272
+T_LIMIT := 280
+T_SIZE := 288
 # The `T_ID` of a record that is not a task but a runner: it takes chunks of the group in
 # its first argument until none is left.
 PAR_RUNNER := 1073741826
@@ -487,8 +491,10 @@ fn trapped_error(rec int, at str)
     # The message is written to the output buffer, then taken back out of it.
     out_lock()
     flush()
-    out_bytes(d + j + 1, t - j - 2)
-    out_byte(32)
+    # A trap from the runtime has no `L:C: ` before `trap[`.
+    if t >= 3
+        out_bytes(d + j + 1, t - j - 2)
+        out_byte(32)
     trap_body(
         load64(rec + T_KIND),
         load64(rec + T_A),
@@ -587,8 +593,10 @@ fn report_trapped(rec int, at1 str, at2 str)
         e += 1
     out_bytes(d + t + 5, e - t - 5)
     out_str("\", message: \"")
-    out_bytes(d + j + 1, t - j - 2)
-    out_byte(32)
+    # A trap from the runtime has no `L:C: ` before `trap[`.
+    if t >= 3
+        out_bytes(d + j + 1, t - j - 2)
+        out_byte(32)
     trap_body(
         load64(rec + T_KIND),
         load64(rec + T_A),
@@ -1657,6 +1665,46 @@ fn cur_task() int
     if k < 0
         return 0
     load64(pool() + P_CUR + 8 * k)
+
+## `task.limit_alloc(bytes)` (run.limit.7, ADR 1401): the running task may take `bytes` more from the allocator;
+## 0 or less lifts the limit. The main task has no limit of this kind (`--max-memory` is its limit).
+fn task_limit_alloc(bytes int)
+    rec := cur_task()
+    if rec == 0
+        trap_begin("trap[run.limit.7]: ")
+        out_str("`task.limit_alloc` limits a task started with `spawn`; the main task has `--max-memory`")
+        trap_end("")
+    if bytes <= 0
+        store64(rec + T_BUDGET, 0)
+        store64(rec + T_LIMIT, 0)
+        return
+    store64(rec + T_LIMIT, bytes)
+    store64(rec + T_BUDGET, bytes + 1)
+
+## The allocator handed the running task `bytes` more (a cache refill or a large block): charged
+## against its budget. Nothing is stopped here (the allocator's lock is held); `budget_check` ends the task.
+fn budget_charge(bytes int)
+    rec := cur_task()
+    if rec == 0
+        return
+    v := load64(rec + T_BUDGET)
+    if v <= 0
+        return
+    left := v - 1 - bytes
+    store64(rec + T_BUDGET, if left < 0 then 0 - 1 else left + 1)
+
+## Called as an allocation enters its slow path, before the allocator's lock: a task whose budget is spent
+## traps (run.limit.7); the trap is the task's result, so `t.wait() else` sees it and the process goes on.
+fn budget_check()
+    rec := cur_task()
+    if rec == 0 or load64(rec + T_BUDGET) != 0 - 1
+        return
+    store64(rec + T_BUDGET, 0)
+    trap_begin("trap[run.limit.7]: ")
+    out_str("this task took more than ")
+    out_int(load64(rec + T_LIMIT))
+    out_str(" bytes from the allocator (`task.limit_alloc`): raise the limit or find what grows")
+    trap_end("")
 
 ## `task.cancelled()`.
 fn task_cancelled() bool
