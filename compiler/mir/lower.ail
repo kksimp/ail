@@ -751,7 +751,7 @@ fn is_const_expr(e ast.Expr) bool
 ## unwrapping it into a `mut` binding copies it (own.val.1).
 fn is_shared_opt(t Ty) bool
     inner := t.opt_inner() else return false
-    if needs_copy(inner)
+    if needs_copy(inner) or inner.is_ref()
         return true
     is_number(inner) or inner == Ty.Str or is_enum(inner) or is_shared_opt(inner)
 
@@ -1084,6 +1084,9 @@ fn Lower.end_fn(mut self, name str, pos ast.Pos)
 ## The value as the type the context expects: an `int` literal already
 ## became a `float` where one was expected; anything else must match.
 fn Lower.convert(mut self, v Val, want Ty, pos ast.Pos) int
+    if v.ty.is_ref() and not want.is_ref() and want.opt_inner() == none and not want.is_unknown()
+        # own.ref.8: a `ref T` where a `T` is expected is a read of the cell, copied like any value read from a place.
+        return self.convert(self.read_ref(v, pos), want, pos)
     if want.opt_inner() != none and not v.ty.is_unknown()
         return convert_opt(v, want, pos)
     if settle_by_want(v, want)
@@ -1600,7 +1603,9 @@ fn stmt_mutates(s ast.Stmt, name str) bool
                 return true
             o := other else return false
             else_mutates(o, name)
-        Assign(target, _, value, _) => root_is(target, name) or expr_mutates(value, name)
+        Assign(target, _, value, _) => root_is(target, name)
+            or name == "#store" and stores_through(target)
+            or expr_mutates(value, name)
         While(cond, body, _) => expr_mutates(cond, name) or block_mutates(body, name)
         For(_, _, _, mutable, it, body, _) => for_mutates(mutable, it, body, name)
         Return(v, _) =>
@@ -1619,6 +1624,12 @@ fn stmt_mutates(s ast.Stmt, name str) bool
 ## A `for mut` changes its list through the variable.
 fn for_mutates(mutable bool, it ast.Expr, body List[ast.Stmt], name str) bool
     mutable and root_is(it, name) or expr_mutates(it, name) or block_mutates(body, name)
+
+## Whether assigning to `e` writes a field or element, not a variable: another name may reach it ("#store").
+fn stores_through(e ast.Expr) bool
+    match e
+        Name => false
+        _ => true
 
 fn root_is(e ast.Expr, name str) bool
     match e
@@ -2135,7 +2146,7 @@ fn out_fn(t Ty) str
         Bytes => "rt.out_bytes_lit"
         List(e) =>
             if e.is_sized() and e.elem_bytes() < 8
-                return narrow_out_fn(e.elem_bytes())
+                return narrow_out_fn(e.elem_bytes(), e.is_i32())
             match e
                 Int | Sized(_) => "rt.out_list_int"
                 Float => "rt.out_list_float"
@@ -2166,7 +2177,7 @@ fn Lower.out(mut self, v Val, pos ast.Pos) Val?
             F32 => 5
             _ => -1
         if leaf.is_sized() and leaf.elem_bytes() < 8
-            k = narrow_leaf(leaf.elem_bytes())
+            k = narrow_leaf(leaf.elem_bytes(), leaf.is_i32())
         if k >= 0 and (depth > 0 or k >= 3)
             self.call(
                 "rt.out_list_deep",
@@ -2203,6 +2214,9 @@ fn Lower.lower_method(
         return lower_chan_select(args, npos)
     if name == "vec" and self.is_module(recv, "gpu")
         if v := self.try_gpu_vec(args, npos, want)
+            return v
+    if (name == "offload" or name == "offload_int") and self.is_module(recv, "gpu")
+        if v := self.try_gpu_offload(args, npos, want, if name == "offload" then "float" else "int")
             return v
     om := os_module(recv)
     if om != ""
@@ -2273,8 +2287,8 @@ fn Lower.lower_method(
     if is_rows_name(name)
         if d := self.rows_call(recv, name, args, npos)
             return d
-    if name == "block_u4i8" and args.len() == 6
-        if d := self.bblock_call(recv, args, npos)
+    if (name == "block_u4i8" or name == "block_u8i8") and args.len() == 6
+        if d := self.bblock_call(recv, name, args, npos)
             return d
     mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
     if e := atomic_elem(r.ty)

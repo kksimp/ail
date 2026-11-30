@@ -134,6 +134,15 @@ fn os_fstat(fd int, buf int) int
         return win_fstat(fd, buf)
     syscall(os_pick(5, 80, 189), fd, buf, 0, 0, 0, 0)
 
+## `stat` of the NUL-terminated `path` into `buf`, without opening it (fs.metadata
+## needs no read access, ADR 1387); the same layout as `os_fstat`. Not on Windows.
+fn os_stat(path int, buf int) int
+    if target() == 2
+        return syscall(188, path, buf, 0, 0, 0, 0)
+    if os_pick(1, 0, 0) == 1
+        return syscall(4, path, buf, 0, 0, 0, 0)
+    syscall(79, -100, path, buf, 0, 0, 0)
+
 ## `open` flags: 0 read, 1 create and truncate for writing, 2 create and append.
 fn os_open_flags(mode int) int
     if mode == 0
@@ -858,7 +867,17 @@ fn os_in_fill(rule str) bool
         b = alloc(OS_IN_SIZE, KIND_BYTES)
         store64(global(IN_BUF), b)
     while true
+        # Parked for the collector while the read waits for input (native-abi.md
+        # §10), as in a sleep or a network wait: a collection another thread
+        # asks for must not wait for a line to arrive. The buffer is allocated
+        # above, so nothing allocates between enter and leave.
+        multi := load64(global(MULTI)) != 0
+        mut parked := 0
+        if multi
+            parked = blocked_enter()
         r := os_read(0, b, OS_IN_SIZE)
+        if multi
+            blocked_leave(parked)
         if r == -4
             continue
         if r < 0 and r != -9
@@ -1125,6 +1144,37 @@ fn io_read_exact(n int) str
         store64(global(IN_POS), pos + take)
     str_at(r)
 
+## `io.input_ready(ms)` (std.io.8): whether a read of standard input would not wait: input is
+## buffered, or `poll` on descriptor 0 says it is readable (or at its end) within `ms`
+## milliseconds. A failed poll counts as ready: the read reports it. The thread is parked for
+## the collector while it waits, as in a read (native-abi.md §10).
+fn io_input_ready(ms int) bool
+    if ms < 0
+        os_usage_trap("std.io.8", "a negative wait")
+    if load64(global(IN_POS)) < load64(global(IN_LEN))
+        return true
+    if target() == 3
+        return win_stdin_ready(ms)
+    # The pollfd (descriptor 0, POLLIN) and a timespec, allocated before parking.
+    pfd := alloc_raw(24, KIND_BYTES)
+    store64(pfd, 1.shl(32))
+    store64(pfd + 8, ms / 1000)
+    store64(pfd + 16, ms % 1000 * 1000000)
+    multi := load64(global(MULTI)) != 0
+    mut parked := 0
+    if multi
+        parked = blocked_enter()
+    mut r := 0
+    if target() == 0
+        r = syscall(7, pfd, 1, ms, 0, 0, 0)
+    elif target() == 1
+        r = syscall(73, pfd, 1, pfd + 8, 0, 8, 0)
+    else
+        r = syscall(230, pfd, 1, ms, 0, 0, 0)
+    if multi
+        blocked_leave(parked)
+    r != 0
+
 # ---- the lowering's entry points (lower_os.ail) ----
 
 ## `s` as the interpreter quotes it inside a value: `"`, `\`, `\n`, `\t`,
@@ -1285,14 +1335,18 @@ fn fs_metadata(path str, at str) int
         os_fail_kind(K_NOT_FOUND)
         os_error(path, os_kind(), at)
         return 0
-    fd := os_open(p, 0, 0)
-    if fd < 0
-        os_fail_errno(fd)
-        os_error(path, os_kind(), at)
-        return 0
     buf := os_scratch(OS_TMP)
-    r := os_fstat(fd, buf)
-    os_close(fd)
+    mut r := 0
+    if target() == 3
+        fd := os_open(p, 0, 0)
+        if fd < 0
+            os_fail_errno(fd)
+            os_error(path, os_kind(), at)
+            return 0
+        r = os_fstat(fd, buf)
+        os_close(fd)
+    else
+        r = os_stat(p, buf)
     if r < 0
         os_fail_errno(r)
         os_error(path, os_kind(), at)

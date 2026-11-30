@@ -1,0 +1,33 @@
+# The one-token block product of packed 4-bit weights with the weights in memory, not in the cache (ADR 1388, kksimp/ail#1800):
+# `out.block_u4i8` over 262,144 rows of 768 bytes (192 MiB, far past the caches; groups of 32 bytes) for 1 token, and the same
+# with 512 rows (384 KiB, resident), so the cost of a row from memory shows next to a row from the cache. Prints ns a row and
+# the GB/s of weights read. `ail build tools/perfbench/micro/block_u4_mem.ail -o block_u4_mem && ./block_u4_mem`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn pass(w bytes, xt bytes, rows int, rb int, label str)
+    mut out := List[int]()
+    mut best := 1000000000000
+    for _r in 0..8
+        t0 := time.mono_ns()
+        out.block_u4i8(w[0..rows * rb], xt, rb, 32, 0, rows)
+        t1 := time.mono_ns()
+        if t1 - t0 < best
+            best = t1 - t0
+    gb := (rows * rb).to_float() / best.to_float()
+    print("{label}: {best / rows} ns a row, {gb} GB/s of weights ({out[3] % 7})")
+
+fn main()
+    rb := 768
+    big := 262144
+    w := fill(big * rb, 3)
+    xt := fill(2 * rb, 5).block_i8(2 * rb)
+    pass(w, xt, 512, rb, "resident, 512 rows")
+    pass(w, xt, big, rb, "memory, 262144 rows")

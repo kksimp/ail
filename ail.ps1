@@ -180,6 +180,7 @@ if ($cmd -eq 'run') {
                 $checkOpts += @('--deny', $v); $k += 2; continue
             }
             '^--accel$' { $env:AIL_ACCEL = '1'; $k++; continue }
+            '^--accel=marked$' { $env:AIL_ACCEL = 'marked'; $k++; continue }
             '^--allow$' {
                 if (-not $v) { Fail 'error[eff.allow.2]: `--allow` needs a list, e.g. `--allow fs.read=./data,net=api.example.com:443` or `--allow none` (eff.allow.2)' }
                 if ($v -match '\s') { Fail 'error[eff.allow.2]: `--allow` entries can''t hold spaces (eff.allow.2)' }
@@ -439,6 +440,10 @@ if ($route) {
             }
             $unsafe = @()
             for ($j = 0; $j -lt $rest.Count - 1; $j++) { if ($rest[$j] -eq '--unsafe' -and $rest[$j + 1] -eq 'driver') { $unsafe = @('--unsafe', 'driver') } }
+            # native.build.5: a build that fails leaves no earlier executable at `-o OUT`, so a script can't run stale code.
+            for ($j = 0; $j -lt $rest.Count - 1; $j++) {
+                if ($rest[$j] -eq '-o' -and (Test-Path -LiteralPath $rest[$j + 1] -PathType Leaf) -and $rest[$j + 1] -ne $f) { Remove-Item -Force -LiteralPath $rest[$j + 1] -ErrorAction SilentlyContinue }
+            }
             # A warning on standard error is not an error of this script (see 'check').
             $ErrorActionPreference = 'Continue'
             if ($f) { & $native check-program @unsafe $f; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }

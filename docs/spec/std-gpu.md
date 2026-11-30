@@ -499,3 +499,28 @@ fn main() ! gpu.GpuError
 **std.gpu.37** — The fused kernels of `std.gpu.quant` (`fused_u4i8_job`, `fused_q_job`, `fused_q4_k_job`, *experimental*) give, for each (row, lane), the `f32` that `Ops32.fold` (std.gpu.25) gives for the integer sums of the matching block kernel (`block_u4i8`, `block_q4_0`, `block_q8_0`, `block_q4_k`), bit for bit, and write one `f32` per output with no integer sums in memory. Group terms are added in group order from `0.0f` (ADR 1371).
 
 **std.gpu.38** — A fused job needs `rows >= 0`, `groups >= 1`, `r0 >= 0`, `lanes` one of 1, 4, 8, 16, a mode valid for its format (u4i8: 0 and 1; Q4_0 and Q8_0: 2 and 3) and, for u4i8, `rb` and `gb` multiples of 16; otherwise the call traps with the rule ID.
+
+**std.gpu.40** — `gpu.offload([f(..) par for r in 0..n])` and `gpu.offload_int(..)` *(experimental)* mark one parallel comprehension as offloadable; the call returns its argument (a `List[float]`, or a `List[int]` for `offload_int`). A marked comprehension is offloaded under the conditions of std.gpu.6 and falls back to the CPU loop in the same cases; the result type the call names (`float` for `offload`, `int` for `offload_int`) must be the type `f` returns, else the comprehension is not offloaded. *(ADR 1386, kksimp/ail#1802)*
+
+**std.gpu.41** — A build with `--accel=marked` (`AIL_ACCEL=marked`) offloads only a comprehension that is the argument of `gpu.offload`, `gpu.offload_int` or `gpu.vec`; every other comprehension runs on the CPU as written, so one process holds an exact CPU path and a GPU path. `--accel` offloads every eligible comprehension as std.gpu.6 says. A marked comprehension that the compiler does not offload (a function outside the kernel subset, a range that is not `0..n`, an argument that is not a name, a field or a number, and so on) gives a warning `warning[std.gpu.41]` at build and at run that names the reason, and runs on the CPU as written. Without either flag, and under `--deny accel` or `--deterministic`, nothing is offloaded. *(ADR 1386, ADR 1322)*
+
+```ail rules=std.gpu.40,std.gpu.41 norun
+use std.gpu
+
+fn dot(w List[float], x List[float], r int) float
+    mut acc := 0.0
+    for c in 0..x.len()
+        acc += w[r * x.len() + c] * x[c]
+    acc
+
+fn draft(w List[float], x List[float], rows int) List[float]
+    gpu.offload([dot(w, x, r) par for r in 0..rows])   # the GPU under --accel=marked
+
+fn exact(w List[float], x List[float], rows int) List[float]
+    [dot(w, x, r) par for r in 0..rows]                # always the CPU under --accel=marked
+
+fn main()
+    w := [1.0, 2.0, 3.0, 4.0]
+    x := [1.0, 1.0]
+    print(draft(w, x, 2) == exact(w, x, 2))    # true
+```

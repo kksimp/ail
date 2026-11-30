@@ -1,0 +1,24 @@
+## std.gpu.40 and std.gpu.41: `gpu.offload` and `gpu.offload_int` mark one comprehension as offloadable. Built without `--accel`, or
+## where there is no Metal, the comprehension runs on the CPU as written, so every host prints the same lines; under
+## `--accel=marked` only these two run on the GPU (exact products of small integers, so the output is the same).
+use std.gpu
+
+fn scale(x List[float], k float, i int) float
+    x[i] * k
+
+fn square(i int) int
+    i * i
+
+fn cpu_only(x List[float], i int) float
+    x[i] + 1.0
+
+fn main()
+    n := 5000
+    base := [i.to_float() for i in 0..n]
+    a := gpu.offload([scale(base, 2.0, i) par for i in 0..n])
+    b := gpu.offload_int([square(i) par for i in 0..n])
+    c := [cpu_only(base, i) par for i in 0..n]
+    print(a.len())
+    print(a[4999])
+    print(b[70])
+    print(c[3])

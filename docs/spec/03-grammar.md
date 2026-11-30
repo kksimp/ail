@@ -201,7 +201,9 @@ fn load(path str) Result[Map[str, User], DbError]
 **gram.attr.2** — Attributes precede the declaration they apply to, on the same
 line. The canonical formatter moves them to their own preceding line only when
 the line would otherwise exceed the line-length limit. A newline may separate
-an attribute from the next attribute or the declaration. *(ADR 0083, ADR 0324)*
+an attribute from the next attribute or the declaration. For a public
+function `pub` follows the attributes: `@caps(none) pub fn f()`, or `pub fn` on
+the next line. *(ADR 0083, ADR 0324)*
 
 ```ail fragment
 @inline fn hash(x u64) u64
@@ -368,6 +370,18 @@ fn sq(x int) int
 
 fn main()
     print(sq(3))        # 9, with a deprecation warning
+```
+
+```ail rules=gram.attr.2
+@caps(none)
+pub fn sq(x int) int      # the attribute comes before `pub`
+    x * x
+
+@inline pub fn cube(x int) int
+    x * x * x
+
+fn main()
+    print(sq(3) + cube(2))   # 17
 ```
 
 ```ail rules=gram.attr.3

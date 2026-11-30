@@ -154,6 +154,25 @@ fn rows_v3(o int, j int) float
     a := o + 24 * j
     load64(a).wrapping_add(load64(a + 8).shl(8)).wrapping_add(load64(a + 16).shl(16)).to_float()
 
+## The plane join of the exact form in place (ADR 1389): for `blk[16]` groups of sums at `blk[0]`, `blk[24]` bytes apart, token
+## `j < blk[8]` gets the wrapping `s0 + (s1 << 8) + (s2 << 16)` of the lanes `3j..3j+2` of its group, stored at lane `j` (token
+## `j` after the earlier ones, whose lanes lie below the sources of the later). This body is the definition the assembled kernel
+## runs in its place; it reads the three lanes before it writes the one.
+fn vec_join3(blk int)
+    mut g := load64(blk)
+    for _h in 0..load64(blk + 16)
+        for j in 0..load64(blk + 8)
+            a := g + 24 * j
+            v := load64(a).wrapping_add(load64(a + 8).shl(8)).wrapping_add(load64(a + 16).shl(16))
+            store64(g + 8 * j, v)
+        g += load64(blk + 24)
+
+## `n` doubles at `src` (a list's data) copied to `dst` as groups of `k` padded with zeros to `kp` each.
+fn rows_pad(src int, dst int, groups int, k int, kp int)
+    for h in 0..groups
+        for j in 0..kp
+            storef(dst + 8 * (h * kp + j), if j < k then loadf(src + 8 * (h * k + j)) else 0.0)
+
 ## Rows `r0..r1` of the packed 4-bit matrix `w` (from byte `wo`, rows of `rb` bytes in groups of `g` bytes), scales
 ## `sc` from byte `so` and biases `bi` from byte `bo` (2 bytes a group of a row from the first row of the matrix), against
 ## `xt`; `sx`, `cx`, `xs` hold `k = sx.len() / groups` numbers a group (token `j` of group `h` at `h * k + j`).
@@ -204,18 +223,33 @@ fn rows_u4i8(
     store64(blk + 88, 8 * gpr)
     # The scales and biases of a chunk's rows widened once, in bulk (an assembled kernel), then read as doubles.
     hf := list_news(2 * step.min(rows) * gpr)
-    # Several tokens of one plane: `vec_fold_mlxk` does the first `4 * (k / 4)` of them, four lanes at a time.
-    kv := if one and k >= 4 then k / 4 * 4 else 0
+    # Two or more tokens: `vec_fold_mlxk` folds all of them four lanes at a time, the tokens padded with zero lanes to `kp`
+    # (lists padded the same, the results of the pad lanes dropped); the three plane form first joins its planes into one lane
+    # a token (`rows_v3i`) and passes no `cx` (ADR 1389).
+    kp := if k >= 2 then (k + 3) / 4 * 4 else 0
+    padded := kp > k
+    blkj := alloc_raw(32, KIND_ATOMIC)
+    store64(blkj + 8, k)
+    store64(blkj + 24, 8 * tw)
     blkk := alloc_raw(112, KIND_ATOMIC)
     store64(blkk + 8, gpr)
     store64(blkk + 24, 8 * tw)
     store64(blkk + 32, 8 * gpr * tw)
     store64(blkk + 56, sxd)
-    store64(blkk + 64, cxd)
+    store64(blkk + 64, if one then cxd else 0)
     store64(blkk + 72, xsd)
-    store64(blkk + 88, 8 * k)
-    store64(blkk + 96, kv / 4)
+    store64(blkk + 88, 8 * kp)
+    store64(blkk + 96, kp / 4)
     store64(blkk + 104, 8 * gpr)
+    sxp := list_news(if padded then gpr * kp else 1)
+    cxp := list_news(if padded and one then gpr * kp else 1)
+    xsp := list_news(if padded then gpr * kp else 1)
+    ysb := list_news(if padded then step.min(rows) * kp else 1)
+    if padded
+        rows_pad(sxd, load64(list_addr(sxp) + 16), gpr, k, kp)
+        if one
+            rows_pad(cxd, load64(list_addr(cxp) + 16), gpr, k, kp)
+        rows_pad(xsd, load64(list_addr(xsp) + 16), gpr, k, kp)
     mut a := r0
     while a < r1
         b := r1.min(a + step)
@@ -246,13 +280,32 @@ fn rows_u4i8(
             o += 8 * gpr * tw * done
             sp += 8 * gpr * done
             zp += 8 * gpr * done
-        if kv > 0
+        if kp > 0
+            if not one
+                store64(blkj, o)
+                store64(blkj + 16, (b - a) * gpr)
+                vec_join3(blkj)
             store64(blkk, o)
             store64(blkk + 16, b - a)
             store64(blkk + 40, scf)
             store64(blkk + 48, 8 * n)
-            store64(blkk + 80, yo)
-            vec_fold_mlxk(blkk)
+            if padded
+                store64(blkk + 56, load64(list_addr(sxp) + 16))
+                if one
+                    store64(blkk + 64, load64(list_addr(cxp) + 16))
+                store64(blkk + 72, load64(list_addr(xsp) + 16))
+                yb := load64(list_addr(ysb) + 16)
+                store64(blkk + 80, yb)
+                vec_fold_mlxk(blkk)
+                for r in 0..(b - a)
+                    for j in 0..k
+                        storef(yo + 8 * (r * k + j), loadf(yb + 8 * (r * kp + j)))
+            else
+                store64(blkk + 80, yo)
+                vec_fold_mlxk(blkk)
+            store64(yq, load64(yq) + (b - a) * k)
+            a = b
+            continue
         for _r in done..(b - a)
             if k == 1
                 mut acc := 0.0
@@ -279,30 +332,12 @@ fn rows_u4i8(
                         hz += 8
                         oo += 8 * tw
                 storef(yo, acc)
-            else
-                for j in kv..k
-                    mut acc := 0.0
-                    mut oo := o
-                    for h in 0..gpr
-                        s := loadf(sp + 8 * h)
-                        z := loadf(zp + 8 * h)
-                        xz := loadf(xsd + 8 * (h * k + j))
-                        sxv := loadf(sxd + 8 * (h * k + j))
-                        if one
-                            v := load64(oo + 8 * j).to_float()
-                            acc = acc + (s * (sxv * v + loadf(cxd + 8 * (h * k + j))) + z * xz)
-                        else
-                            acc = acc + (s * sxv * rows_v3(oo, j) + z * xz)
-                        oo += 8 * tw
-                    storef(yo + 8 * j, acc)
-                sp += 8 * gpr
-                zp += 8 * gpr
             yo += 8 * k
             o += 8 * gpr * tw
         store64(yq, load64(yq) + (b - a) * k)
         a = b
 
-## The fold of the sums of `block_u4i8` for `4 * blk[96]` tokens of one plane and each of `blk[16]` rows (the words of `blk`
+## The fold of the sums of `block_u4i8` for `4 * blk[96]` tokens of one lane each (one plane, or the three planes joined with `blk[64]` 0, ADR 1389) and each of `blk[16]` rows (the words of `blk`
 ## are described in compiler/x64/kernels_fold.ail): token `j` of row `r` is stored at `blk[80] + blk[88] * r + 8 * j`, the sum
 ## of its groups added in order as `acc = acc + (s * (sx * v + cx) + z * xs)`. This body is the definition the assembled
 ## kernel (x86-64) is checked against; it does not move the words of `blk` on.
@@ -324,8 +359,12 @@ fn vec_fold_mlxk(blk int)
             for h in 0..gpr
                 v := load64(sums + gb * h + 8 * j).to_float()
                 i := kb * h + 8 * j
-                acc = acc
-                    + (loadf(sc + 8 * h) * (loadf(sxd + i) * v + loadf(cxd + i)) + loadf(sc + bo + 8 * h) * loadf(xsd + i))
+                if cxd == 0
+                    acc = acc
+                        + (loadf(sc + 8 * h) * loadf(sxd + i) * v + loadf(sc + bo + 8 * h) * loadf(xsd + i))
+                else
+                    acc = acc
+                        + (loadf(sc + 8 * h) * (loadf(sxd + i) * v + loadf(cxd + i)) + loadf(sc + bo + 8 * h) * loadf(xsd + i))
             storef(out + 8 * j, acc)
         sums += load64(blk + 32)
         sc += load64(blk + 104)

@@ -40,7 +40,7 @@ fn Lower.lower_new_ref(mut self, value ast.Expr, pos ast.Pos, want Ty?) Val?
             _ => inner = Ty.Unknown
     v := lower_value(value, if inner.is_unknown() then none else inner)?
     match v.ty
-        Struct => Val(id: copy_value(v), ty: Ty.Ref(v.ty))
+        Struct => Val(id: copy_if_place(value, v), ty: Ty.Ref(v.ty))
         List | Map | Set => Val(id: copy_if_place(value, v), ty: Ty.Ref(v.ty))
         _ =>
             if not ref_scalar(v.ty)
@@ -48,3 +48,14 @@ fn Lower.lower_new_ref(mut self, value ast.Expr, pos ast.Pos, want Ty?) Val?
             cell := call("rt.obj_new", [konst(8, Ty.Int), konst(OBJ_STRUCT, Ty.Int)], Ty.Ref(v.ty))
             store(cell, 0, v.id)
             Val(id: cell, ty: Ty.Ref(v.ty))
+
+## `v` of type `ref T` as a value of `T` (own.ref.8): the busy check of the cell (own.ref.7), then its contents, a
+## copy for a struct, list, map or set so the two stay independent (own.val.1). A number or text is read from the
+## cell's one slot.
+fn Lower.read_ref(mut self, v Val, pos ast.Pos) Val
+    d := self.deref_use(v, pos)
+    if d.ty.is_coll()
+        return Val(id: self.copy_coll(d), ty: d.ty)
+    if needs_copy(d.ty)
+        return Val(id: self.copy_value(d), ty: d.ty)
+    d

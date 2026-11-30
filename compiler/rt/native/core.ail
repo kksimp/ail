@@ -794,6 +794,10 @@ fn out_list_u16(xs List[int])
 fn out_list_u32(xs List[int])
     out_list_n(xs, 4)
 
+## A `List[i32]`: four bytes per element, each printed as a signed number.
+fn out_list_i32(xs List[int])
+    out_list_n(xs, -4)
+
 fn out_list_bool(xs List[int])
     p := list_addr(xs)
     n := load64(p)
@@ -893,6 +897,8 @@ fn out_list_deep(xs List[int], depth int, leaf int)
             out_list_u16(xs)
         elif leaf == 8
             out_list_u32(xs)
+        elif leaf == 9
+            out_list_i32(xs)
         else
             p := list_addr(xs)
             data := load64(p + 16)
@@ -919,7 +925,7 @@ fn list_slice(xs List[int], lo int, hi int, size int) List[int]
     p := list_addr(xs)
     n := hi - lo
     q := list_addr(list_alloc_like(n, size, p))
-    copy_bytes(load64(q + 16), load64(p + 16) + size * lo, size * n)
+    copy_list(load64(q + 16), load64(p + 16) + size * lo, size * n)
     store64(q, n)
     list_at(q)
 
@@ -1050,6 +1056,28 @@ fn copy_list(dst int, src int, n int)
         copy_big(dst, src, n)
     else
         copy_bytes(dst, src, n)
+
+## `n` bytes from `src` to `dst` where `dst` lies above `src` and the blocks
+## may overlap (a list's tail moving up for `insert`): from the end, so no byte
+## is overwritten before it is read. `copy_list` is the same for `dst` below `src`.
+fn copy_back(dst int, src int, n int)
+    mut i := n
+    while i >= 32
+        i -= 32
+        t3 := load64(src + i + 24)
+        t2 := load64(src + i + 16)
+        t1 := load64(src + i + 8)
+        t0 := load64(src + i)
+        store64(dst + i + 24, t3)
+        store64(dst + i + 16, t2)
+        store64(dst + i + 8, t1)
+        store64(dst + i, t0)
+    while i >= 8
+        i -= 8
+        store64(dst + i, load64(src + i))
+    while i > 0
+        i -= 1
+        store8(dst + i, load8(src + i))
 
 fn list_grow(p int, size int)
     old := load64(p + 8)

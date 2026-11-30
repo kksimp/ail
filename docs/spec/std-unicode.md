@@ -10,7 +10,8 @@ matching (The Unicode Standard, section 3.13), mark stripping, extended
 grapheme clusters and word segmentation
 ([UAX #29](https://www.unicode.org/reports/tr29/)), display width
 ([UAX #11](https://www.unicode.org/reports/tr11/)) and line breaking
-([UAX #14](https://www.unicode.org/reports/tr14/)). Every
+([UAX #14](https://www.unicode.org/reports/tr14/)) and the bidirectional
+algorithm ([UAX #9](https://www.unicode.org/reports/tr9/)). Every
 function is pure (`eff.infer.1`) and total: any `str` is valid input and no
 call fails or traps. The module is in scope without `use` (`std.use.4`).
 
@@ -122,6 +123,80 @@ fn main()
     print(unicode.graphemes("ab").join("|"))                          # a|b
 ```
 
+## Bidirectional text
+
+**std.unicode.13** — `bidi_class(c char) str` is the Bidi_Class of `c` in the Unicode Bidirectional Algorithm
+([UAX #9](https://www.unicode.org/reports/tr9/)): `"L"`, `"R"`, `"AL"`, `"EN"`, `"ES"`, `"ET"`, `"AN"`, `"CS"`,
+`"NSM"`, `"BN"`, `"B"`, `"S"`, `"WS"`, `"ON"`, `"LRE"`, `"LRO"`, `"RLE"`, `"RLO"`, `"PDF"`, `"LRI"`, `"RLI"`,
+`"FSI"` or `"PDI"`. Code points the version leaves unassigned have the class UAX #44 gives their block
+(`"R"` in the Hebrew block, `"AL"` in the Arabic ones). *(ADR 1379)*
+
+```ail rules=std.unicode.13
+fn main()
+    print(unicode.bidi_class('a'))          # L
+    print(unicode.bidi_class('\u{5D0}'))    # R: a Hebrew letter
+    print(unicode.bidi_class('\u{627}'))    # AL: an Arabic letter
+    print(unicode.bidi_class('7'))          # EN
+    print(unicode.bidi_class(' '))          # WS
+```
+
+**std.unicode.14** — `bidi_mirror(c char) char?` is the character that takes the place of `c` in a right-to-left
+run (rule L4, `BidiMirroring.txt`): `(` gives `)`. It is `none` for a character with no mirror. Characters that
+mirror by shape alone (`Bidi_Mirrored` without an entry) are `none` too. *(ADR 1379)*
+
+```ail rules=std.unicode.14
+fn main()
+    print(unicode.bidi_mirror('(') else '?')    # )
+    print(unicode.bidi_mirror('<') else '?')    # >
+    print(unicode.bidi_mirror('a') else '?')    # ?
+```
+
+**std.unicode.15** — `bidi_direction(s str) BidiDir` is the base direction rules P2 and P3 give `s`: `Rtl` when
+the first strong character of its first paragraph is `R` or `AL`, `Ltr` otherwise (also when there is none).
+Text between an isolate initiator and its matching PDI is skipped. The type `BidiDir` has the variants `Ltr`,
+`Rtl` and `Auto`, the last meaning "decide by P2 and P3". *(ADR 1379)*
+
+```ail rules=std.unicode.15
+fn main()
+    print(unicode.bidi_direction("abc \u{5D0}") == unicode.BidiDir.Ltr)       # true
+    print(unicode.bidi_direction("123 \u{5D0}\u{5D1}") == unicode.BidiDir.Rtl)   # true
+    print(unicode.bidi_direction("") == unicode.BidiDir.Ltr)                   # true
+```
+
+**std.unicode.16** — `bidi_levels(s str, dir BidiDir) List[int]` is the resolved embedding level of each
+character of `s`, which it takes as one line: paragraphs are split after each paragraph separator (rule P1),
+the explicit embeddings, overrides and isolates (X1 to X8, at most 125 deep), the isolating run sequences
+(X10), the weak and neutral rules (W1 to W7, N0 to N2, with paired brackets), the implicit levels (I1, I2) and the
+trailing white space and separators (L1) are applied. A character that rule X9 removes (the embedding and
+override controls, `PDF` and `BN`) gets level -1. The list has one entry per character of `s`. *(ADR 1379)*
+
+```ail rules=std.unicode.16
+fn main()
+    s := "abc \u{5D0}\u{5D1}\u{5D2} 123"
+    print(unicode.bidi_levels(s, unicode.BidiDir.Auto))    # [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2]
+    print(unicode.bidi_levels("\u{5D0}\u{202A}b", unicode.BidiDir.Ltr))    # [1, -1, 2]
+```
+
+**std.unicode.17** — `bidi_order(levels List[int]) List[int]` is the order the characters of one line appear in,
+left to right, by rule L2: from the highest level down to the lowest odd one, each run at that level or above is
+reversed. `levels` are those of `bidi_levels`; an entry of -1 is left out of the result. *(ADR 1379)*
+
+```ail rules=std.unicode.17
+fn main()
+    levels := unicode.bidi_levels("a\u{5D0}\u{5D1}b", unicode.BidiDir.Rtl)
+    print(unicode.bidi_order(levels))    # [3, 2, 1, 0]
+```
+
+**std.unicode.18** — `bidi_runs(s str, dir BidiDir) List[BidiRun]` is the maximal runs of characters of `s` with
+one level, in logical order: each `BidiRun` has `start` and `end` (character indices, `end` excluded) and `level`.
+A character that rule X9 removes joins the run around it and has none of its own. *(ADR 1379)*
+
+```ail rules=std.unicode.18
+fn main()
+    for r in unicode.bidi_runs("abc \u{5D0}\u{5D1}\u{5D2} 123", unicode.BidiDir.Auto)
+        print("{r.start}..{r.end} level {r.level}")    # 0..4 level 0, 4..8 level 1, 8..11 level 2
+```
+
 ### `std.unicode` reference
 
 Details moved out of the numbered rules above, so `ail explain` stays short.
@@ -224,6 +299,20 @@ fn main()
 
 ## Word segmentation
 
+**std.unicode.19** — *(experimental)* `line_segments_web(s str) List[str]` is `line_segments` (`std.unicode.11`) with the tailoring that browsers
+apply (ICU's default line break rules): no break after a solidus, or any other class SY character, when a letter or a
+digit follows it (classes AL, HL and NU), so `and/or` and the path of a URL stay whole. Every other rule is as in
+`std.unicode.11`; a space after the solidus still allows the break. The untailored `line_segments` is unchanged and stays
+the one that follows UAX #14 exactly. Only this one tailoring is made; ICU's others (quotation marks, hyphen and
+number-sign cases) are not. *(ADR 1387)*
+
+```ail rules=std.unicode.19
+fn main()
+    print(unicode.line_segments("and/or").join("|"))           # and/|or
+    print(unicode.line_segments_web("and/or").join("|"))       # and/or
+    print(unicode.line_segments_web("a/ b").join("|"))         # a/ |b
+```
+
 **std.unicode.12** — `word_segments(s str) List[str]` cuts `s` at every word
 boundary of [UAX #29](https://www.unicode.org/reports/tr29/) (rules WB3 to
 WB999): each word, each run of spaces, each punctuation mark and each
@@ -235,3 +324,15 @@ fn main()
     print(unicode.words("Hello, world! 3.14 can't").join("|"))     # Hello|world|3.14|can't
     print(unicode.words("... ---").len())                          # 0
 ```
+
+#### More on std.unicode.15 to std.unicode.18
+
+`tests/cases/std_unicode_bidi.ail` runs a sample of `BidiTest.txt` and `BidiCharacterTest.txt` (Unicode 16.0.0) through
+these functions, and `tools/native/unicode-text/bidi_conformance.ail` runs both files whole: every level and every
+visual order matches, including the examples with paired brackets. The tables (classes, paired brackets,
+mirroring) are written by `tools/native/gen_unicode_text.py`. The rules L3 (combining marks after their base) and L4 are
+not applied to a string: `bidi_mirror` gives the mirrored character for a caller that draws, and `bidi_order` leaves
+a combining mark where it is. `bidi_levels` and `bidi_order` treat `s` as one line; to lay text out in several lines,
+break it first (`line_segments`) and run the functions on each line, which gives each line the levels the
+paragraph would give its characters only when the line starts a paragraph. For a mix of left-to-right and right-to-left text in a
+paragraph, `dir` is usually `Auto`.
