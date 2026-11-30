@@ -18,10 +18,12 @@ F14 := 14
 F15 := 15
 
 pub fn is_fold_kernel(name str) bool
-    name == "rt.vec_fold_mlx" or name == "rt.vec_fold_mlxk" or name == "rt.vec_fold_q"
+    name == "rt.vec_fold_mlx" or name == "rt.vec_fold_mlxk" or name == "rt.vec_fold_q" or name == "rt.vec_join3"
 
 pub fn gen_fold_kernel(mut a Asm, name str)
-    if name == "rt.vec_fold_mlxk"
+    if name == "rt.vec_join3"
+        join3(mut a)
+    elif name == "rt.vec_fold_mlxk"
         fold_mlxk(mut a)
     elif name == "rt.vec_fold_q"
         fold_q(mut a)
@@ -149,8 +151,8 @@ fn fold_mlxk(mut a Asm)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
     row := a.label()
-    grp := a.label()
-    endgrp := a.label()
+    three := a.label()
+    store := a.label()
     a.bind(row)
     a.mov_rm(RSI, at(RDI, 0))
     a.mov_rm(R11, at(RDI, 40))
@@ -162,45 +164,13 @@ fn fold_mlxk(mut a Asm)
     a.mov_rm(RDX, at(RDI, 8))
     for q in 0..4
         a.vpd_rrr(87, q, q, q)
-    a.bind(grp)
-    a.vmovsd_rm(6, at(R11, 0))
-    a.vbroadcastsd(6, 6)
-    a.vmovsd_rm(7, at(RCX, 0))
-    a.vbroadcastsd(7, 7)
-    for q in 0..4
-        if q > 0
-            a.alu_mi("cmp", at(RDI, 96), q)
-            a.jcc(CC_BE, endgrp)
-        three := a.label()
-        both := a.label()
-        a.vmovdqu_rm(1, 4, at(RSI, 32 * q))
-        a.vpaddq_rrr(4, 4, 15)
-        a.vpd256_rrr("fsub", 4, 4, 15)
-        a.alu_mi("cmp", at(RDI, 64), 0)
-        a.jcc(CC_E, three)
-        a.vpd256_rrm("fmul", 4, 4, at(R8, 32 * q))
-        a.vpd256_rrm("fadd", 4, 4, at(R9, 32 * q))
-        a.vpd256_rrr("fmul", 4, 4, 6)
-        a.jmp(both)
-        # No `cx` (the three plane form, `v` already the joined planes): `(s * sx) * v`.
-        a.bind(three)
-        a.vmovupd_rm(5, at(R8, 32 * q))
-        a.vpd256_rrr("fmul", 5, 5, 6)
-        a.vpd256_rrr("fmul", 4, 4, 5)
-        a.bind(both)
-        a.vmovupd_rm(5, at(R10, 32 * q))
-        a.vpd256_rrr("fmul", 5, 5, 7)
-        a.vpd256_rrr("fadd", 4, 4, 5)
-        a.vpd256_rrr("fadd", q, q, 4)
-    a.bind(endgrp)
-    a.alu_rm("add", RSI, at(RDI, 24))
-    a.alu_rm("add", R8, at(RDI, 88))
-    a.alu_rm("add", R9, at(RDI, 88))
-    a.alu_rm("add", R10, at(RDI, 88))
-    a.alu_ri("add", R11, 8)
-    a.alu_ri("add", RCX, 8)
-    a.alu_ri("sub", RDX, 1)
-    a.jcc(CC_NE, grp)
+    a.alu_ri("cmp", R9, 0)
+    a.jcc(CC_E, three)
+    mlxk_groups(mut a, false)
+    a.jmp(store)
+    a.bind(three)
+    mlxk_groups(mut a, true)
+    a.bind(store)
     a.mov_rm(RAX, at(RDI, 80))
     done := a.label()
     for q in 0..4
@@ -221,6 +191,46 @@ fn fold_mlxk(mut a Asm)
     a.jcc(CC_NE, row)
     a.vzeroupper()
     a.ret()
+
+## The group loop of `fold_mlxk` for one row: the one plane term, or (`three`, `cx` 0) `(s * sx) * v + z * xs`. Two copies, so the
+## mode is not tested in the loop.
+fn mlxk_groups(mut a Asm, three bool)
+    grp := a.label()
+    endgrp := a.label()
+    a.bind(grp)
+    a.vmovsd_rm(6, at(R11, 0))
+    a.vbroadcastsd(6, 6)
+    a.vmovsd_rm(7, at(RCX, 0))
+    a.vbroadcastsd(7, 7)
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, endgrp)
+        a.vmovdqu_rm(1, 4, at(RSI, 32 * q))
+        a.vpaddq_rrr(4, 4, 15)
+        a.vpd256_rrr("fsub", 4, 4, 15)
+        if three
+            a.vmovupd_rm(5, at(R8, 32 * q))
+            a.vpd256_rrr("fmul", 5, 5, 6)
+            a.vpd256_rrr("fmul", 4, 4, 5)
+        else
+            a.vpd256_rrm("fmul", 4, 4, at(R8, 32 * q))
+            a.vpd256_rrm("fadd", 4, 4, at(R9, 32 * q))
+            a.vpd256_rrr("fmul", 4, 4, 6)
+        a.vmovupd_rm(5, at(R10, 32 * q))
+        a.vpd256_rrr("fmul", 5, 5, 7)
+        a.vpd256_rrr("fadd", 4, 4, 5)
+        a.vpd256_rrr("fadd", q, q, 4)
+    a.bind(endgrp)
+    a.alu_rm("add", RSI, at(RDI, 24))
+    a.alu_rm("add", R8, at(RDI, 88))
+    if not three
+        a.alu_rm("add", R9, at(RDI, 88))
+    a.alu_rm("add", R10, at(RDI, 88))
+    a.alu_ri("add", R11, 8)
+    a.alu_ri("add", RCX, 8)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, grp)
 
 ## `rt.vec_fold_q(blk)` (ADR 1346): the same for the GGUF formats, one token, two rows at a time: the term of a block is
 ## `blk[72]` 0 (Q4_0 or Q8_0, one lane): `d * (sx * v + cx)`; 1 (three lanes, `v` as above): `d * sx * v`; 2 (Q4_K, sumi at
@@ -355,3 +365,35 @@ fn fold_q_row4(mut a Asm, p int, w int, acc int)
     a.vsd_rrr("fsub", 14, 14, 15)
     a.vsd_rrr("fmul", 14, 14, 2)
     a.vsd_rrr("fadd", acc, acc, 14)
+
+## `rt.vec_join3(blk)` (ADR 1389): the plane join of the exact form in place, for `blk[16]` groups of sums at `blk[0]`, `blk[24]`
+## bytes apart: token `j < blk[8]` gets `s0 + (s1 << 8) + (s2 << 16)` (wrapping) of the lanes `3j..3j+2` of its group, written
+## to lane `j` (ascending, so a lane is written after the lanes of the later tokens' sources, which are above it).
+## rdi = blk, rsi = the group, rdx = the groups left, r9 = the group stride, r11 = the source, rax = the destination, rcx = the
+## tokens left, r8 and r10 scratch. General registers only.
+fn join3(mut a Asm)
+    grp := a.label()
+    tok := a.label()
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RDX, at(RDI, 16))
+    a.mov_rm(R9, at(RDI, 24))
+    a.bind(grp)
+    a.mov_rr(R11, RSI)
+    a.mov_rr(RAX, RSI)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.bind(tok)
+    a.mov_rm(R10, at(R11, 8))
+    a.shift_ri("shl", R10, 8)
+    a.alu_rm("add", R10, at(R11, 0))
+    a.mov_rm(R8, at(R11, 16))
+    a.shift_ri("shl", R8, 16)
+    a.alu_rr("add", R10, R8)
+    a.mov_mr(at(RAX, 0), R10)
+    a.alu_ri("add", R11, 24)
+    a.alu_ri("add", RAX, 8)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, tok)
+    a.alu_rr("add", RSI, R9)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, grp)
+    a.ret()

@@ -9,10 +9,12 @@
 use codegen
 
 pub fn is_fold_kernel(name str) bool
-    name == "rt.vec_fold_mlx" or name == "rt.vec_fold_mlxk" or name == "rt.vec_fold_q"
+    name == "rt.vec_fold_mlx" or name == "rt.vec_fold_mlxk" or name == "rt.vec_fold_q" or name == "rt.vec_join3"
 
 pub fn gen_fold_kernel(mut a Asm, name str)
-    if name == "rt.vec_fold_mlxk"
+    if name == "rt.vec_join3"
+        join3(mut a)
+    elif name == "rt.vec_fold_mlxk"
         fold_mlxk(mut a)
     elif name == "rt.vec_fold_q"
         fold_q(mut a)
@@ -132,8 +134,8 @@ fn vscvtf(mut a Asm, d int, n int)
 ## scale and bias of the group in both lanes. With `blk[64]` 0 the term is `(s * sx) * v + z * xs` (three plane form). Only v0 to v7 and v16 to v31 are used (v8 to v15 are callee-saved).
 fn fold_mlxk(mut a Asm)
     row := a.label()
-    grp := a.label()
-    endgrp := a.label()
+    three := a.label()
+    store := a.label()
     done := a.label()
     a.bind(row)
     a.ldr(9, 0, 88)
@@ -144,51 +146,16 @@ fn fold_mlxk(mut a Asm)
     a.alu_rr("add", 6, 5, 11)
     a.ldr(2, 0, 56)
     a.ldr(3, 0, 64)
-    a.mov_rr(12, 3)
     a.ldr(4, 0, 72)
     a.ldr(7, 0, 8)
     for u in 0..8
         a.scvtf(u, 31)
-    a.bind(grp)
-    a.ldr_d(30, 5, 0)
-    a.vdup(30, 30)
-    a.ldr_d(31, 6, 0)
-    a.vdup(31, 31)
-    for u in 0..8
-        if u > 0 and u % 2 == 0
-            a.ldr(11, 0, 96)
-            a.cmp_ri(11, u / 2)
-            a.b_cond(LS, endgrp)
-        three := a.label()
-        both := a.label()
-        a.ldr_q(16, 1, 16 * u)
-        vscvtf(mut a, 16, 16)
-        a.cbz(12, three)
-        a.ldr_q(17, 2, 16 * u)
-        a.vop("fmul", 16, 16, 17)
-        a.ldr_q(17, 3, 16 * u)
-        a.vop("fadd", 16, 16, 17)
-        a.vop("fmul", 16, 16, 30)
-        a.b(both)
-        # No `cx` (the three plane form, ADR 1389): `(s * sx) * v`.
-        a.bind(three)
-        a.ldr_q(17, 2, 16 * u)
-        a.vop("fmul", 17, 17, 30)
-        a.vop("fmul", 16, 16, 17)
-        a.bind(both)
-        a.ldr_q(17, 4, 16 * u)
-        a.vop("fmul", 17, 17, 31)
-        a.vop("fadd", 16, 16, 17)
-        a.vop("fadd", u, u, 16)
-    a.bind(endgrp)
-    a.alu_rr("add", 1, 1, 10)
-    a.alu_rr("add", 2, 2, 9)
-    a.alu_rr("add", 3, 3, 9)
-    a.alu_rr("add", 4, 4, 9)
-    a.alu_ri("add", 5, 5, 8)
-    a.alu_ri("add", 6, 6, 8)
-    a.alu_ri("sub", 7, 7, 1)
-    a.cbnz(7, grp)
+    a.cbz(3, three)
+    mlxk_groups(mut a, false)
+    a.b(store)
+    a.bind(three)
+    mlxk_groups(mut a, true)
+    a.bind(store)
     a.ldr(8, 0, 80)
     for u in 0..8
         if u > 0 and u % 2 == 0
@@ -212,6 +179,48 @@ fn fold_mlxk(mut a Asm)
     a.str(11, 0, 16)
     a.cbnz(11, row)
     a.ret()
+
+## The group loop of `fold_mlxk` for one row: the one plane term, or (`three`, `cx` 0) `(s * sx) * v + z * xs`; two copies, so the
+## mode is not tested in the loop.
+fn mlxk_groups(mut a Asm, three bool)
+    grp := a.label()
+    endgrp := a.label()
+    a.bind(grp)
+    a.ldr_d(30, 5, 0)
+    a.vdup(30, 30)
+    a.ldr_d(31, 6, 0)
+    a.vdup(31, 31)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(11, 0, 96)
+            a.cmp_ri(11, u / 2)
+            a.b_cond(LS, endgrp)
+        a.ldr_q(16, 1, 16 * u)
+        vscvtf(mut a, 16, 16)
+        if three
+            a.ldr_q(17, 2, 16 * u)
+            a.vop("fmul", 17, 17, 30)
+            a.vop("fmul", 16, 16, 17)
+        else
+            a.ldr_q(17, 2, 16 * u)
+            a.vop("fmul", 16, 16, 17)
+            a.ldr_q(17, 3, 16 * u)
+            a.vop("fadd", 16, 16, 17)
+            a.vop("fmul", 16, 16, 30)
+        a.ldr_q(17, 4, 16 * u)
+        a.vop("fmul", 17, 17, 31)
+        a.vop("fadd", 16, 16, 17)
+        a.vop("fadd", u, u, 16)
+    a.bind(endgrp)
+    a.alu_rr("add", 1, 1, 10)
+    a.alu_rr("add", 2, 2, 9)
+    if not three
+        a.alu_rr("add", 3, 3, 9)
+    a.alu_rr("add", 4, 4, 9)
+    a.alu_ri("add", 5, 5, 8)
+    a.alu_ri("add", 6, 6, 8)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, grp)
 
 ## `rt.vec_fold_q(blk)` (ADR 1346): the same for the GGUF formats, one token, two rows at a time; the words of `blk` and the
 ## three forms of the term are described in compiler/x64/kernels_fold.ail. `d` and `dmin` are the half-precision numbers at
@@ -348,3 +357,34 @@ fn foldq_row4(mut a Asm, p int, w int, acc int)
     a.fop("fsub", 6, 6, 16)
     a.fop("fmul", 6, 6, 2)
     a.fop("fadd", acc, acc, 6)
+
+## `rt.vec_join3(blk)` (ADR 1389): the plane join of the exact form in place (the words of `blk` and the order are those of the
+## x86-64 kernel, compiler/x64/kernels_fold.ail). x0 = blk, x1 = the group, x2 = the groups left, x3 = the group stride, x4 = the
+## tokens left, x5 = the source, x6 = the destination, x7 and x8 scratch.
+fn join3(mut a Asm)
+    grp := a.label()
+    tok := a.label()
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 16)
+    a.ldr(3, 0, 24)
+    a.bind(grp)
+    a.alu_ri("add", 5, 1, 0)
+    a.alu_ri("add", 6, 1, 0)
+    a.ldr(4, 0, 8)
+    a.bind(tok)
+    a.ldr(7, 5, 8)
+    a.shift_ri("lsl", 7, 7, 8)
+    a.ldr(8, 5, 0)
+    a.alu_rr("add", 7, 7, 8)
+    a.ldr(8, 5, 16)
+    a.shift_ri("lsl", 8, 8, 16)
+    a.alu_rr("add", 7, 7, 8)
+    a.str(7, 6, 0)
+    a.alu_ri("add", 5, 5, 24)
+    a.alu_ri("add", 6, 6, 8)
+    a.alu_ri("sub", 4, 4, 1)
+    a.cbnz(4, tok)
+    a.alu_rr("add", 1, 1, 3)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, grp)
+    a.ret()
