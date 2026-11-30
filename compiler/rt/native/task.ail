@@ -188,9 +188,12 @@ fn pool() int
         fail(1, 0, 0)
     store64(q + P_SITES, sites)
     # Windows threads run on stacks the system makes (`start_thread`).
-    stacks := if target() == 3 then 0 else sys_mmap_lazy(MAXW * STACK_SZ)
-    if stacks < 0
+    # The region starts on a multiple of `STACK_SZ`, so the stack check can tell how far down a worker is from its
+    # stack pointer alone (err.trap.1, `Gen.call_out`).
+    raw := if target() == 3 then 0 else sys_mmap_lazy((MAXW + 1) * STACK_SZ)
+    if raw < 0
         fail(1, 0, 0)
+    stacks := if raw == 0 then 0 else (raw + STACK_SZ - 1) / STACK_SZ * STACK_SZ
     store64(global(STACKS), stacks)
     det_init(q)
     store64(global(TASKS), q)
@@ -198,9 +201,12 @@ fn pool() int
     tb_init()
     store64(global(MULTI), 1)
     # The stack check compares against the main stack's limit, and a worker's
-    # stack lies below it, so every recursive call in a task would trap. With
-    # threads there is no limit; deep recursion meets the guard page instead.
-    store64(global(STACK_LIMIT), 0)
+    # stack lies below it: a worker's call lands in the check's slow path, which
+    # measures the stack pointer against the worker's own slot (`STACKS`, `STACK_SZ`).
+    # Windows threads have stacks of the system's making, so there is no limit there;
+    # deep recursion meets the guard page instead.
+    if target() == 3
+        store64(global(STACK_LIMIT), 0)
     q
 
 ## The performance cores of a machine with two kinds of core, else 0 (conc.par.23). Only
