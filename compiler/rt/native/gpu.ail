@@ -254,7 +254,7 @@ fn gpu_pipeline(st int, src str, entry str, out int) int
         err,
         0,
     )
-    mem_free(err)
+    mem_drop(err)
     if lib == 0
         return 0
     fn_obj := gpu_msg(st, lib, "newFunctionWithName:", gpu_nsstring(st, entry), 0, 0, 0)
@@ -270,7 +270,7 @@ fn gpu_pipeline(st int, src str, entry str, out int) int
         0,
         0,
     )
-    mem_free(err2)
+    mem_drop(err2)
     if pso == 0 or n >= GPU_PSO_MAX
         return pso
     w := gpu_msg(st, pso, "maxTotalThreadsPerThreadgroup", 0, 0, 0, 0)
@@ -439,7 +439,7 @@ fn gpu_arg_f32(h int, x float)
     cell := mem_alloc(8)
     storef32(cell, x)
     v := load64(cell)
-    mem_free(cell)
+    mem_drop(cell)
     gpu_push(h, GK_F32, v)
 
 ## The kernel's result list: `n` floats.
@@ -496,7 +496,7 @@ fn gpu_run(h int) int
     wbox := mem_alloc(8)
     pso := gpu_pipeline(st, str_at(load64(h + 8 * GC_SRC)), str_at(load64(h + 8 * GC_ENTRY)), wbox)
     width := load64(wbox)
-    mem_free(wbox)
+    mem_drop(wbox)
     if pso == 0
         store64(st, 2)
         gpu_log(h, "the CPU (the kernel did not compile)")
@@ -551,7 +551,7 @@ fn gpu_encode(st int, cmd int, h int, pso int, width int)
     store64(group + 16, 1)
     gpu_msg(st, enc, "dispatchThreads:threadsPerThreadgroup:", grid, group, 0, 0)
     gpu_msg(st, enc, "endEncoding", 0, 0, 0, 0)
-    mem_free(tmp)
+    mem_drop(tmp)
 
 ## A device vector argument (std.gpu.8): the vector's buffer when it is on the device (`tok` not 0), else the
 ## host list `xs` as `gpu_arg_list` takes it.
@@ -578,7 +578,7 @@ fn gpu_enqueue(h int) int
     wbox := mem_alloc(8)
     pso := gpu_pipeline(st, str_at(load64(h + 8 * GC_SRC)), str_at(load64(h + 8 * GC_ENTRY)), wbox)
     width := load64(wbox)
-    mem_free(wbox)
+    mem_drop(wbox)
     if pso == 0
         store64(st, 2)
         gpu_log(h, "the CPU (the kernel did not compile)")
@@ -667,7 +667,7 @@ fn gpu_release_args(st int, h int, keep bool)
             gpu_unscratch(st, v)
 
 fn gpu_free(h int)
-    mem_free(h)
+    mem_drop(h)
 
 ## The result of a successful `gpu_run` (`ok` 1): a list of `n` floats, widened exactly from `f32`, typed `List[int]`
 ## here and as `List[float]` by the caller. An empty list when `ok` is not 1.
