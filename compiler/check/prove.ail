@@ -113,6 +113,9 @@ struct PvFacts
     colls Set[str]
     ## Every local in scope, so a call of one isn't taken for a function.
     locals Set[str]
+    ## An interval every element of a collection is within (`result.all(|v| ...)` of a
+    ## callee's `ensures`), by the collection's name.
+    elems Map[str, PvIv]
 
 ## How a condition's names are read: as the function's own (`direct`), or through `env`.
 struct PvCtx
@@ -132,6 +135,7 @@ fn pv_none() PvFacts
         ints: Set[str](),
         colls: Set[str](),
         locals: Set[str](),
+        elems: {},
     )
 
 fn pv_direct() PvCtx
@@ -322,6 +326,7 @@ fn pv_forget(f PvFacts, n str) PvFacts
     g.colls.remove(n)
     g.ivs.remove(n)
     g.ivs.remove(lk)
+    g.elems.remove(n)
     g.rels = [r for r in f.rels if r.a != n and r.b != n and r.a != lk and r.b != lk]
     g
 
@@ -362,18 +367,27 @@ fn pv_env_int(cx PvCtx, n str) PvVal?
             if cx.direct
                 return f.ints.contains(n)
             pv_env_int(cx, n) != none
-        Method(
-            recv,
-            name,
-            _,
-            args,
-        ) => name == "len" and args.len() == 0 and pv_coll_key(f, recv, cx) != none
+        Method(recv, name, _, args) =>
+            if name == "abs" and args.len() == 0
+                return pv_is_int(f, recv, cx)
+            name == "len" and args.len() == 0 and pv_coll_key(f, recv, cx) != none
         Unary(op, x, _) =>
             match op
                 Neg => pv_is_int(f, x, cx)
                 _ => false
         Binary(op, l, r, _) => pv_arith(op) and (pv_is_int(f, l, cx) or pv_is_int(f, r, cx))
+        Index(recv, _, _) => pv_elem_of(f, recv, cx) != none
         _ => false
+
+## The interval the elements of the collection named by `e` are within, when known
+## (only for the function's own names: `cx.direct`).
+@allow("expr.match.3") fn pv_elem_of(f PvFacts, e ast.Expr, cx PvCtx) PvIv?
+    if not cx.direct
+        return none
+    n := match e
+        Name(x, _) => x
+        _ => return none
+    f.elems.get(n)
 
 ## Integer literals and arithmetic on them, which are `int` with nothing else to go by
 ## (type.num.3).
@@ -387,6 +401,16 @@ fn pv_env_int(cx PvCtx, n str) PvVal?
         Binary(op, l, r, _) => pv_arith(op) and pv_lit_only(l) and pv_lit_only(r)
         _ => false
 
+## `x.abs()` of a value with both bounds known: its interval, and no key.
+fn pv_abs(v PvVal) PvVal
+    if not (pv_lo_known(v.lo) and pv_hi_known(v.hi))
+        return pv_unknown()
+    if v.lo >= 0
+        return PvVal(key: "", off: 0, lo: v.lo, hi: v.hi, safe: v.safe)
+    if v.hi <= 0
+        return PvVal(key: "", off: 0, lo: 0 - v.hi, hi: 0 - v.lo, safe: v.safe)
+    PvVal(key: "", off: 0, lo: 0, hi: if 0 - v.lo > v.hi then 0 - v.lo else v.hi, safe: v.safe)
+
 @allow("expr.match.3") fn pv_value(f PvFacts, e ast.Expr, cx PvCtx) PvVal
     match e
         Int(text, _) =>
@@ -399,10 +423,15 @@ fn pv_env_int(cx PvCtx, n str) PvVal?
                 return pv_unknown()
             pv_env_int(cx, n) else pv_unknown()
         Method(recv, name, _, args) =>
+            if name == "abs" and args.len() == 0 and pv_is_int(f, recv, cx)
+                return pv_abs(pv_value(f, recv, cx))
             if name != "len" or args.len() > 0
                 return pv_unknown()
             k := pv_coll_key(f, recv, cx) else return pv_unknown()
             pv_term(f, "{k}.len()")
+        Index(recv, _, _) =>
+            iv := pv_elem_of(f, recv, cx) else return pv_unknown()
+            PvVal(key: "", off: 0, lo: iv.lo, hi: iv.hi, safe: false)
         Unary(op, x, _) =>
             match op
                 Neg => pv_neg(pv_value(f, x, cx))
@@ -497,12 +526,25 @@ fn pv_compare(f PvFacts, op ast.BinOp, l ast.Expr, r ast.Expr, cx PvCtx) PvDec
         Ne => ast.BinOp.Eq
         _ => op
 
-@allow("expr.match.3")
+@allow("expr.match.3") @allow("expr.match.3") fn pv_abs_arg(e ast.Expr) ast.Expr?
+    match e
+        Method(recv, name, _, args) => if name == "abs" and args.len() == 0 then recv else none
+        _ => none
+
 fn pv_assume_cmp(f PvFacts, op ast.BinOp, l ast.Expr, r ast.Expr, cx PvCtx) PvFacts
     if not (pv_is_int(f, l, cx) or pv_is_int(f, r, cx))
         return f
     a := pv_value(f, l, cx)
     b := pv_value(f, r, cx)
+    # `x.abs() <= b` and `x.abs() < b`: `x` is between `-b` and `b`.
+    if x := pv_abs_arg(l)
+        if op == ast.BinOp.Le or op == ast.BinOp.Lt
+            c := if op == ast.BinOp.Le then 0 else -1
+            xv := pv_value(f, x, cx)
+            if xv.key != "" and pv_hi_known(b.hi)
+                m := b.hi + c
+                return pv_cap_lo(pv_cap_hi(f, xv.key, m - xv.off), xv.key, 0 - m - xv.off)
+            return pv_le(f, xv, b, c)
     match op
         Lt => pv_le(f, a, b, -1)
         Le => pv_le(f, a, b, 0)
@@ -611,6 +653,12 @@ fn pv_param(f PvFacts, p ast.Param) PvFacts
             x := pv_term(g, var)
             g = pv_le(g, pv_value(f, first, pv_direct()), x, 0)
             pv_le(g, x, pv_value(f, last, pv_direct()), if inclusive then 0 else -1)
+        Name(n, _) =>
+            iv := f.elems.get(n) else return g
+            g.terms.add(var)
+            g.ints.add(var)
+            g.ivs[var] = iv
+            g
         _ => g
 
 ## The names a pattern binds go out of the facts.
@@ -687,6 +735,40 @@ fn pv_call_env(f PvFacts, callee ast.FnDecl, args List[ast.Arg]) Map[str, PvBoun
             if k := pv_coll_key(f, a.value, pv_direct())
                 env[p.name] = PvBound.CollB(key: k)
     env
+
+## `result.all(|v| COND)`: the closure's parameter and condition.
+struct PvAll
+    param str
+    cond ast.Expr
+
+@allow("expr.match.3") fn pv_all_form(e ast.Expr) PvAll?
+    match e
+        Method(recv, name, _, args) =>
+            if name != "all" or args.len() != 1
+                return none
+            match recv
+                Name(r, _) =>
+                    if r != "result"
+                        return none
+                _ => return none
+            match args[0].value
+                Closure(ps, body, _) =>
+                    if ps.len() != 1
+                        return none
+                    PvAll(param: ps[0].name, cond: body)
+                _ => none
+        _ => none
+
+## The interval an element must be in for `v` of `result.all(|v| COND)` to hold: the bounds
+## `COND` puts on a fresh `int` term standing for `v`.
+fn pv_elem_iv(a PvAll) PvIv
+    mut g := pv_none()
+    g.terms.add("$e")
+    g.ints.add("$e")
+    mut env := Map[str, PvBound]()
+    env[a.param] = PvBound.IntB(v: pv_term(g, "$e"))
+    h := pv_assume(g, a.cond, true, PvCtx(direct: false, env: env))
+    pv_iv(h, "$e")
 
 ## The value a call of `callee` returns, read off its body at the arguments' values `env`
 ## (`pv_call_env`): a body of immutable `int` lets and one final `int` expression (or
@@ -888,6 +970,17 @@ fn PvProver.bind_let(mut self, f PvFacts, name str, mutable bool, value ast.Expr
         g.colls.add(name)
         return g
     called := self.called_fn(value, f)
+    # A collection a function returns: what its `ensures result.all(|v| ...)` says every
+    # element is within (it held when the function returned).
+    if cc := called
+        if rt := cc.ret
+            if pv_coll_type(rt)
+                g.colls.add(name)
+                for c in cc.contracts
+                    if c.is_ensures and c.olds.len() == 0
+                        if af := pv_all_form(c.cond)
+                            g.elems[name] = pv_elem_iv(af)
+                return g
     from_call := if c := called then pv_ret_int(c.ret) else false
     if not (pv_is_int(f, value, pv_direct()) or pv_lit_only(value) or from_call)
         return g
@@ -1136,6 +1229,42 @@ fn PvProver.see_return(mut self, f PvFacts, value ast.Expr?)
     cx := PvCtx(direct: false, env: env)
     for k in 0..self.goals.len()
         if self.holds[k]
+            if af := pv_all_form(self.goals[k].cond)
+                self.holds[k] = pv_all_holds(f, af, value)
+                continue
             d := pv_decide(facts, self.goals[k].cond, cx)
             if d.v != 1 or not d.safe
                 self.holds[k] = false
+
+## Whether `result.all(|v| COND)` holds for the collection `value` returned: a list
+## literal or a list comprehension over one `for` whose elements are `int`s, each element
+## read at the facts of its loop (contract.prove.2).
+@allow("expr.match.3") fn pv_all_holds(f PvFacts, a PvAll, value ast.Expr?) bool
+    e := value else return false
+    match e
+        ListLit(items, _) =>
+            for it in items
+                if not pv_elem_ok(f, a, it)
+                    return false
+            true
+        Comp(form, elem, v, clauses, _) =>
+            if form != ast.CompKind.ListComp or v != none or clauses.len() != 1
+                return false
+            c := clauses[0]
+            if c.unpack.len() > 0
+                return false
+            mut g := pv_loop(f, c.var, false, c.iter)
+            if cd := c.cond
+                g = pv_assume(g, cd, true, pv_direct())
+            pv_elem_ok(g, a, elem)
+        _ => false
+
+fn pv_elem_ok(g PvFacts, a PvAll, elem ast.Expr) bool
+    if not (pv_is_int(g, elem, pv_direct()) or pv_lit_only(elem))
+        return false
+    mut v := pv_value(g, elem, pv_direct())
+    v.safe = true
+    mut env := Map[str, PvBound]()
+    env[a.param] = PvBound.IntB(v: v)
+    d := pv_decide(g, a.cond, PvCtx(direct: false, env: env))
+    d.v == 1 and d.safe
