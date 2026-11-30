@@ -1162,3 +1162,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1386](1386-accel-marked-offload.md) | `--accel=marked` and `gpu.offload`: offload of one comprehension *(delegated)* | Accepted | 2026-11-30 |
 | [1388](1388-weight-prefetch-one-token-kernels.md) | Prefetch of the weights ahead in the one-token kernels *(delegated)* | Accepted | 2026-11-30 |
 | [1389](1389-multi-token-fold-exact-mode.md) | `rows_u4i8`: the assembled fold for every token count and for the three plane (exact) form *(delegated)* | Accepted | 2026-11-30 |
+| [1394](1394-block-u8i8.md) | `block_u8i8`: the block product for 8-bit rows (MLX 8-bit), read in place *(delegated)* | Accepted | 2026-11-30 |
