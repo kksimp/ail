@@ -79,6 +79,17 @@ fn os_lseek(fd int, off int, whence int) int
         return win_lseek(fd, off, whence)
     syscall(os_pick(8, 62, 199), fd, off, whence, 0, 0, 0)
 
+## `n` bytes at the offset `off` into `p`, the file's own position untouched:
+## one `pread` (Linux, macOS), or a seek then a read on Windows. The count, or
+## `-errno` (std.fs.25, ADR 1373).
+fn os_pread(fd int, p int, n int, off int) int
+    if target() == 3
+        r := os_lseek(fd, off, 0)
+        if r < 0
+            return r
+        return os_read(fd, p, n)
+    syscall(os_pick(17, 67, 153), fd, p, n, off, 0, 0)
+
 fn os_access(path int) int
     if target() == 3
         return win_access(path)
@@ -1452,6 +1463,22 @@ fn fs_make_dir(path str, at str)
     if not os_ok()
         os_error(path, os_kind(), at)
 
+## `fs.make_dir_one(path)` (std.fs.52, ADR 1373): one `mkdir`, no parents. A
+## missing parent is `not_found`, an existing path of any kind is `exists`.
+fn fs_make_dir_one(path str, at str)
+    pol_fs(path, true, "fs.make_dir_one")
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        os_fail_kind(K_NOT_FOUND)
+        os_error(path, K_NOT_FOUND, at)
+        return
+    r := os_mkdir(p)
+    if r < 0
+        os_fail_errno(r)
+        os_error(path, os_kind(), at)
+        return
+    os_succeed()
+
 ## `fs.temp_dir()` (std.fs.35): `TMPDIR`, else `TEMP`, else `/tmp`; a variable
 ## that is empty counts as unset.
 fn fs_temp_dir() str
@@ -1641,10 +1668,8 @@ fn fs_read_range(path str, off int, len int, at str) str
     mut s := str_new(want + 1, 0)
     mut n := 0
     mut r := 0
-    if want > 0 or off == 0
-        r = os_lseek(fd, off, 0)
     while r >= 0 and n < want
-        r = os_read(fd, s + 16 + n, want - n)
+        r = os_pread(fd, s + 16 + n, want - n, off + n)
         if r == -4
             r = 0
             continue

@@ -294,7 +294,8 @@ above. A program that reads `other` gets the path and the kind, not the OS text.
 **std.fs.23** — `scan(root str, same_device bool) Scan ! IoError` walks the
 tree below `root` once and returns `struct Scan { entries List[Entry], skipped
 List[str] }`, with `struct Entry { path str, size int, alloc int, modified_ms
-int, inode int, device int, links int, is_dir bool, is_link bool }`. It lists
+int, inode int, device int, links int, is_dir bool, is_link bool, mode int }`
+(`mode`: std.fs.50). It lists
 every file, directory and link below `root` (not `root` itself) in pre-order,
 each directory's names sorted by bytes, each `path` being `root` joined with
 the path below it (`path.join`). Links are not followed: an entry that is a
@@ -451,6 +452,46 @@ fn main() !
     rd := fs.fd_open("out.bin", 0)?
     print(fs.fd_read(rd, "out.bin", 1, 8)?.len())      # 2
     fs.fd_close(rd)
+```
+
+**std.fs.50** — *(experimental)* `Entry` of `scan` (std.fs.23) has a last field `mode int`: the permission
+bits (0 to 4095) of the entry itself, read from the stat the scan already makes, so a program that stores modes does not
+call `fs.mode` (std.fs.28) per file. A link has its own bits, not its target's (`fs.mode` follows links). On Windows it is
+what `fs.mode` gives: 292 for a read-only entry, else 438. *(ADR 1373)*
+
+**std.fs.51** — *(experimental)* `sync_volume(path str) ! IoError` puts every change made so far on the file system that
+holds `path` on the disk, in one call, so a program that has written many files calls it once before its commit point
+instead of `sync` (std.fs.38) per file. `path` names a file or directory that exists. Linux: `syncfs`. macOS: `sync`, then
+`fcntl(F_FULLFSYNC)`. Windows cannot flush a volume without administrator rights: the call fails with kind `other`, and
+`sync` per file is the way there. It fails as `sync` does for a missing path (`not_found`) or one it may not open
+(`permission`). It needs `fs` or `fs.write`. *(ADR 1373)*
+
+**std.fs.52** — *(experimental)* `make_dir_one(path str) ! IoError` creates one directory and no parents: one system
+call. It fails with `not_found` when the parent is missing and with `exists` when the path is taken, by a directory too,
+where `make_dir` (std.fs.7) succeeds. An extractor that has made the parent uses it per entry. It needs `fs` or
+`fs.write`. *(ADR 1373)*
+
+```ail rules=std.fs.50,std.fs.51,std.fs.52
+use std.fs
+
+fn main() !
+    root := fs.make_temp_dir("fs-batch")?
+    fs.make_dir_one("{root}/a")?
+    fs.make_dir_one("{root}/a") else err
+        print(err.kind)                                     # exists
+    fs.make_dir_one("{root}/x/y") else err
+        print(err.kind)                                     # not_found
+    fs.write_text("{root}/a/f.txt", "hi")?
+    fs.set_mode("{root}/a/f.txt", 416)?
+    s := fs.scan(root, false)?
+    for e in s.entries
+        if not e.is_dir
+            print(e.mode)                                   # 416 (0o640)
+    fs.sync_volume(root) else err
+        print("sync_volume: {err.kind}")
+    fs.remove("{root}/a/f.txt")?
+    fs.remove("{root}/a")?
+    fs.remove(root)?
 ```
 
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
@@ -2990,6 +3031,28 @@ position into `buf`, replaces its contents with them, moves the position past th
 file ends, and 0 with an empty `buf` at the end. A loop that passes the same list reads with no new buffer each time. A
 read of 262144 bytes or more goes from the file into the list in one call (`std.fs.49`); a smaller one is served as `r.read(n)`
 is, so mixing `read` and `read_into` keeps one position. A negative `n` traps. *(ADR 1345)*
+
+**std.file.13** — *(experimental)* `r.read_at(off int, n int) bytes ! fs.IoError` returns up to `n` bytes at byte `off`,
+fewer only where the file ends and none past it. It moves nothing: the position and what the reader has buffered stay
+as they were, and it is one positioned read (`pread`) on the descriptor the reader holds, so a program that reads many
+ranges of one archive opens it once and does not pay `fs.read_range`'s open, size check and close per range. A negative `off` or `n`
+traps. *(ADR 1373)*
+
+```ail rules=std.file.13
+use std.file
+
+fn main() !
+    path := "{fs.temp_dir()}/read-at-example.bin"
+    fs.write_bytes(path, b"0123456789")?
+    mut r := file.open(path)?
+    print(r.read(2)?.len())              # 2
+    print(r.read_at(6, 3)?.len())        # 3
+    print(r.read_at(8, 9)?.len())        # 2
+    print(r.read_at(20, 4)?.len())       # 0
+    print(r.tell())                      # 2: unchanged
+    r.close()
+    fs.remove(path)?
+```
 
 ```ail rules=std.file.12
 use std.file

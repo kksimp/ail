@@ -491,7 +491,30 @@ fn map_remove(m int, k int) bool
     store64(e + 8, 0)
     store64(e + 16, 0)
     store64(m, load64(m) - 1)
+    # A big table emptied one key at a time starts over (std: ADR 1374): its
+    # dead entries and stale index would slow every later insert and lookup.
+    if load64(m) == 0 and load64(m + 16) > 64
+        map_clear(m)
     true
+
+## `m.clear()` and `s.clear()` (type.map.13, type.coll.39): no entries, and
+## a table of a fresh map's size. A small table is emptied in place, so a map
+## reused in a loop allocates nothing; a big one is replaced.
+fn map_clear(m int)
+    ecap := load64(m + 16)
+    store64(m + 72, 0)
+    store64(m + 80, 0)
+    store64(m + 88, 0)
+    store64(m + 96, if load64(m + 32) == 1 or load64(m + 32) > 15 then 0 else map_hash_int(0))
+    store64(m, 0)
+    store64(m + 8, 0)
+    if ecap > 64
+        map_tables(m, 8)
+        return
+    if load64(m + 32) == 1
+        map_zero(m + MAP_KCACHE, 32)
+    map_zero(load64(m + 40), ecap * 3)
+    map_zero(load64(m + 48), ecap * 2)
 
 # ---- lists out of a map ----
 

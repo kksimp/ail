@@ -1214,6 +1214,24 @@ fn main()
     print("été".find('é', 1))     # 2
 ```
 
+**type.str.22** — *(experimental)* `s.starts_with_at(i, p)` is whether the characters of `s` from character index `i`
+begin with the `str` `p`. It compares where the text lies and makes no string, so a lexer asks it at every position
+where `s.slice(i, i + p.len()) == p` would allocate one. An `i` outside `0..=s.len()` gives `false` and never traps; an empty
+`p` gives `true` inside that range. On a string of one byte per character the offset is a lookup; elsewhere the call
+walks `i` characters, as `slice` does. `for c in s.chars()` already walks the text in place, with no list (`expr.loop.3`).
+*(ADR 1374)*
+
+```ail rules=type.str.22
+fn main()
+    src := "let x = 1; let y"
+    print(src.starts_with_at(0, "let"))     # true
+    print(src.starts_with_at(4, "let"))     # false
+    print(src.starts_with_at(11, "let"))    # true
+    print(src.starts_with_at(14, "let"))    # false: the text ends
+    print(src.starts_with_at(99, ""))       # false
+    print("été".starts_with_at(1, "té"))    # true
+```
+
 **type.coll.20** — `xs.is_empty()` on a list, map or set is `xs.len() == 0`.
 *(ADR 0630)*
 
@@ -2152,6 +2170,26 @@ fn main()
     xs := [3, 1, 2]
     print(xs.reversed())                    # [2, 1, 3]
     print(xs.sorted().reversed())           # [3, 2, 1]
+```
+
+**type.map.13** — *(experimental)* `m.clear()` (`mut self`) removes every entry of a map and leaves a map that behaves as a
+new empty one: later inserts, lookups and iteration cost what a fresh map's do, whatever the map held before. A map
+emptied by `remove` is made the same way once its last key goes and it has grown past a small size. *(ADR 1374)*
+
+**type.coll.39** — *(experimental)* `s.clear()` (`mut self`) removes every element of a set, as `m.clear()` does a map
+(`type.map.13`). A `List` already has `clear`. *(ADR 1374)*
+
+```ail rules=type.map.13,type.coll.39
+fn main()
+    mut m := {"a": 1, "b": 2}
+    m.clear()
+    print(m.len())                          # 0
+    m["c"] = 3
+    print(m.keys())                         # ["c"]
+    mut s := Set[int]()
+    s.add(1)
+    s.clear()
+    print(s.len())                          # 0
 ```
 
 **type.coll.28** — One vocabulary serves every collection: a method has the
