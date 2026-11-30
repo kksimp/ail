@@ -1,0 +1,30 @@
+## `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` on a `List[float]` (type.bytes.49, ADR 1411): by
+## `rt.pack_planes` and `rt.pack_i8` (rt/native/pack.ail), after `rt.pack_check`; a failure is a call of `rt.pack_trap` in a
+## cold block.
+use ast
+
+## The call; none (not this call) for a receiver or arguments it does not take.
+fn Lower.pack_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    sx := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if sx.ty != Ty.List(Ty.Float)
+        return none
+    x := deref_use(self.lower_value(args[0].value, none)?, expr_pos(args[0].value))
+    if x.ty != Ty.List(Ty.Float)
+        return none
+    g := self.lower_value(args[1].value, Ty.Int)?
+    if g.ty != Ty.Int
+        return self.unsupported(npos, "`.{name}()` with these arguments")
+    code := call("rt.pack_check", [x.id, g.id], Ty.Int)
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.bytes.49", npos)
+    call("rt.pack_trap", [code, texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    Val(id: call("rt.{name}", [sx.id, x.id, g.id], Ty.Bytes), ty: Ty.Bytes)

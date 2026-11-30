@@ -156,7 +156,10 @@ space (up to 16 GiB, halved until the system accepts it) cut into pages of
 included, come from 36 size classes; larger ones take whole pages. Every object
 has a header word before its first byte: the kind in bits 0 to 7, the mark in
 bit 8 and the payload size in bits 16 to 63. Memory returned by an allocation
-is zeroed. *(ADR 0562)*
+is zeroed. A run of whole pages for a large object is the lowest run of free pages
+that is long enough, found from an index of the free runs, not by walking the page
+table, so the cost of a large allocation does not grow with the size of the heap.
+Nothing a program observes changes. *(ADR 0562, ADR 1413)*
 
 **mem.gc.5** — [definitional] A collection runs when the bytes allocated since
 the last one exceed the heap goal: the live bytes after it, and at least
