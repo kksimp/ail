@@ -1,4 +1,4 @@
-## std.gpu.17 and std.gpu.18: the activation packing and the binary64 attention on the GPU give the CPU's bits.
+## std.gpu.17 to std.gpu.20: the activation packing (binary64 and f32) and the attention on the GPU give the CPU's bits.
 ## Prints `gpu layer ok` on every host: where there is no Metal it stops there.
 use std.gpu
 use std.gpu.decode
@@ -27,6 +27,40 @@ fn cpu_pack(x List[float], group int)(bytes, List[float], List[float])
             mut j := g + odd
             while j < g + group
                 mut xi := (x[j] * (1.0 / s)).round().to_int()
+                for pl in 0..3
+                    d := ((xi + 128) & 255) - 128
+                    planes[pl].push_u8(d & 255)
+                    xi = (xi - d) >> 8
+                j += 2
+        g += group
+    mut all := List[u8]()
+    for pl in planes
+        all.extend(pl)
+    (bytes.from_list(all).block_i8(x.len()), sx, xs)
+
+## `cpu_pack` in the f32 profile: every operation one `f32` operation. The scales and sums come back as `float`.
+fn cpu_pack32(x List[f32], group int)(bytes, List[float], List[float])
+    lim := layer.pack_lim(group).to_f32()
+    zero := 0.0.to_f32()
+    one := 1.0.to_f32()
+    mut planes := [List[u8](), List[u8](), List[u8]()]
+    mut sx := List[float]()
+    mut xs := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut sa := zero
+        mut sum := zero
+        for j in g..g + group
+            sa = sa + (if x[j] < zero then -x[j] else x[j])
+            sum = sum + x[j]
+        s := if sa > zero then sa / lim else one
+        inv := one / s
+        sx.push(s.to_float())
+        xs.push(sum.to_float())
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                mut xi := (x[j] * inv).to_float().round().to_int()
                 for pl in 0..3
                     d := ((xi + 128) & 255) - 128
                     planes[pl].push_u8(d & 255)
@@ -132,6 +166,24 @@ fn main() ! gpu.GpuError
         assert(buf_bytes(xt, 4 * cols) == want_xt, "pack digits differ, group {group}")
         assert(sx.read_f64(cols / group) == want_sx, "pack scales differ, group {group}")
         assert(xs.read_f64(cols / group) == want_xs, "pack sums differ, group {group}")
+    # std.gpu.20: the same packing in the f32 profile
+    k32 := layer.open32(dev)?
+    for group in [16, 64]
+        cols := 192
+        mut x := [v.to_f32() for v in vals(cols, 3.0, 37)]
+        x[5] = 0.0.to_f32()
+        for j in 64..64 + group
+            x[j] = 0.0.to_f32()
+        xb := dev.buffer(4 * cols)?
+        xb.write_f32([v.to_float() for v in x])
+        xt := dev.buffer(4 * cols)?
+        sx := dev.buffer(4 * (cols / group))?
+        xs := dev.buffer(4 * (cols / group))?
+        dev.run_all([k32.pack(xb, xt, sx, xs, cols, group)])?
+        want_xt, want_sx, want_xs := cpu_pack32(x, group)
+        assert(buf_bytes(xt, 4 * cols) == want_xt, "f32 pack digits differ, group {group}")
+        assert(sx.read_f32(cols / group) == want_sx, "f32 pack scales differ, group {group}")
+        assert(xs.read_f32(cols / group) == want_xs, "f32 pack sums differ, group {group}")
     heads := 4
     nkv := 2
     for hd in [16, 20]

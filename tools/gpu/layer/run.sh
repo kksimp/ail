@@ -12,7 +12,7 @@ fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 python3 tools/gpu/gen_layer_msl.py --check
-c++ -O1 -std=c++17 -pthread -o "$out/replay" tools/gpu/layer/replay.cpp
+c++ -O1 -std=c++17 -pthread -ffp-contract=off -o "$out/replay" tools/gpu/layer/replay.cpp
 ./ail run tools/gpu/layer/layer.ail dump "$out"
 "$out/replay" "$out"/*.plan
 ./ail run tools/gpu/layer/layer.ail check

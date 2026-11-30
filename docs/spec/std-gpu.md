@@ -290,7 +290,14 @@ order fixes, is one thread's. `blocks` is scratch of `heads * hd * ((maxn + 15) 
 is the threads of a head's threadgroup, from 1 to 1024 and no more than the device allows for the kernel (more is a
 `GpuError` that starts `std.gpu.10`); the result does not depend on it. `layer.ATTN_TG` is a default. *(ADR 1353)*
 
-```ail rules=std.gpu.17,std.gpu.18,std.gpu.19 norun
+**std.gpu.20** — `layer.open32(dev)` *(experimental)* compiles the packing of the f32 profile (`std.gpu.25`), and
+`k32.pack(x, xt, sx, xs, cols, group)` is `lk.pack` (`std.gpu.17`) in it: `x`, `sx` and `xs` hold 4 bytes a number, every
+`+ * /` is one correctly rounded `f32` operation in the same order, the rounding to an integer is to nearest with halves away
+from zero, and `xt` has the same digits layout. `sx` and `xs` are read by `Ops32.fold` with `lanes` 1, `mode` 0 and `pstride` 1.
+With it a whole layer of the f32 profile stays on the device, and `tools/gpu/layer/layer.ail` compares every vector of that
+layer with the same expressions in AIL's `f32`, bit for bit. *(ADR 1369)*
+
+```ail rules=std.gpu.17,std.gpu.18,std.gpu.19,std.gpu.20 norun
 use std.gpu
 use std.gpu.layer
 
@@ -313,6 +320,15 @@ fn main() ! gpu.GpuError
     out := dev.buffer(8 * 16)?
     dev.run_all([lk.kv_append64(x, x, kc, vc, 0, 16), lk.attn64(q, kc, vc, scratch, out, 1, 1, 1, 16, 1, layer.ATTN_TG)])?
     print(out.read_f64(16) == x.read_f64(16))   # true: one position has weight 1.0
+    k32 := layer.open32(dev)?
+    x32 := dev.buffer(4 * 16)?
+    x32.write_f32([0.5 * i.to_float() - 3.0 for i in 0..16])
+    sx32 := dev.buffer(4)?
+    xs32 := dev.buffer(4)?
+    dev.run_all([k32.pack(x32, xt, sx32, xs32, 16, 16)])?
+    print(xs32.read_f32(1))              # [12.0]
+```
+
 **std.gpu.25** — `decode.open32(dev)` *(experimental)*: the ops of std.gpu.10-12 with single-precision numbers, which the GPU does
 natively, so a token costs a small part of the exact profile's. The profile is its order of operations: every `+ - * /` and
 `sqrt` is one correctly rounded `f32` operation (Metal's `float` with fast math off and contraction off; AIL's `f32` on the

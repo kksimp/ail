@@ -28,6 +28,14 @@ Accuracy at model shapes with random data (`tools/gpu/accuracy32.cpp`), largest 
 vector: RMSNorm 1.2e-7, SwiGLU 1.3e-7, MLX fold of 48 groups 2.2e-7, attention over 512 positions 5.2e-7. A check on a real model
 (logits and tokens against the exact profile) belongs to the ail-llm integration.
 
+**A whole layer in the profile (2026-11-30, the layer lane).** `std.gpu.layer` gains `open32` and `Kernels32.pack`
+(std.gpu.20, `tools/gpu/msl/layer32.h`): the activation packing of a 4-bit product with `f32` numbers, the same expressions as
+std.gpu.17. The rounding to an integer is exact in `f32`: the scaled input is under 2^24 in magnitude, so its integer part and its
+fraction are both representable. The whole-layer check of [ADR 1353](1353-gpu-layer-check.md) has an f32 profile: the CPU side is
+the layer written in AIL's `f32` (`layer_cpu32` of `tools/gpu/layer/layer.ail`), the device side the same plan with the kernels of
+`Ops32` and `Kernels32`, and the 15 vectors must be equal bit for bit. In the cloud the plan replays as C++ compiled with
+`-ffp-contract=off`: three small shapes and the model shape (1536 wide, 12 heads, position 80), no difference.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.
@@ -37,5 +45,5 @@ vector: RMSNorm 1.2e-7, SwiGLU 1.3e-7, MLX fold of 48 groups 2.2e-7, attention o
 
 ## Consequences
 
-Not done: packing activations in f32 on the device (the layer lane), the model-level accuracy check, wiring into ail-llm, Mac timings of the
+Not done: the model-level accuracy check, wiring into ail-llm, Mac timings of the
 kernels (`tools/perfbench/micro/gpu_ops32.ail`).

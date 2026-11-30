@@ -35,6 +35,14 @@ static void shim_barrier() {
 #include "../msl/sf64.h"
 #include "../msl/ops.h"
 #include "../msl/layer.h"
+// The f32 profile (ADR 1369): compiled with -ffp-contract=off, so every operation is one f32 operation.
+#include <cmath>
+typedef _Float16 half;
+template <class T, class U> static T as_type(U u) { T t; static_assert(sizeof(T) == sizeof(U), "size"); memcpy(&t, &u, sizeof t); return t; }
+namespace precise { static float sqrt(float x) { return std::sqrt(x); } }
+#undef SF_THREAD
+#include "../msl/ops32.h"
+#include "../msl/layer32.h"
 
 typedef std::function<void(uint, uint, uint)> K;
 static void dispatch(uint total, uint tg, K k) {
@@ -95,6 +103,7 @@ static int replay(const char *path) {
         uint n = r.u32(), tg = r.u32();
 #define U64(j) ((sf_u64 *)b[j])
 #define U16(j) ((ushort *)b[j])
+#define F32(j) ((float *)b[j])
         if (k == "u4i8") dispatch(n, 0, [&](uint i, uint, uint) { u4i8(b[0], (signed char *)b[1], (int *)b[2], c[0], c[1], c[2], c[3], c[4], i); });
         else if (k == "rms_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { rms_f64(U64(0), U64(1), U64(2), c[0], c[1], c[2], c[3], i, l, g); });
         else if (k == "rope_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { rope_f64(U64(0), U64(1), U64(2), c[0], i, l, g); });
@@ -109,6 +118,17 @@ static int replay(const char *path) {
         else if (k == "attn_softmax_f16") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_softmax_f16(U64(0), c[0], c[1], c[2], i, l, g); });
         else if (k == "attn_blocks_f16") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_blocks_f16(U16(0), U64(1), c[0], c[1], c[2], c[3], c[4], i, l, g); });
         else if (k == "attn_sum_f16") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_sum_f16(U64(0), U64(1), c[0], c[1], c[2], i, l, g); });
+        else if (k == "rms_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rms_f32(F32(0), F32(1), F32(2), c[0], c[1], c[2], i, l, g); });
+        else if (k == "rope_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rope_f32(F32(0), F32(1), F32(2), c[0], i, l, g); });
+        else if (k == "add_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { add_f32(F32(0), F32(1), F32(2), i, l, g); });
+        else if (k == "swiglu_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { swiglu_f32(F32(0), F32(1), F32(2), i, l, g); });
+        else if (k == "kv_append_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { kv_append_f32(F32(0), F32(1), U16(2), U16(3), c[0], c[1], i, l, g); });
+        else if (k == "attn_scores_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_scores_f32(F32(0), U16(1), F32(2), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
+        else if (k == "attn_softmax_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_softmax_f32(F32(0), c[0], c[1], c[2], i, l, g); });
+        else if (k == "attn_blocks_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_blocks_f32(U16(0), F32(1), c[0], c[1], c[2], c[3], c[4], i, l, g); });
+        else if (k == "attn_sum_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_sum_f32(F32(0), F32(1), c[0], c[1], c[2], i, l, g); });
+        else if (k == "pack_planes_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { pack_planes_f32(F32(0), b[1], F32(2), F32(3), c[0], c[1], i, l, g); });
+        else if (k == "fold_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_f32((int *)b[0], U16(1), U16(2), F32(3), F32(4), F32(5), F32(6), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], i, l, g); });
         else if (k == "pack_planes_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { pack_planes_f64(U64(0), b[1], U64(2), U64(3), c[0], c[1], i, l, g); });
         else if (k == "fold_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_f64((int *)b[0], U16(1), U16(2), U64(3), U64(4), U64(5), U64(6), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], i, l, g); });
         else { printf("%s: no kernel %s\n", path, k.c_str()); return 1; }
