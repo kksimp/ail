@@ -614,5 +614,42 @@ fn gc_collect()
             gc_drain()
     if hs(25) != 0
         gc_census()
+    gcdbg_roots()
     gc_sweep()
     gc_start_world()
+
+## Debug (not for merge): who is parked, and whether each thread's x19 block got marked.
+fn gcdbg_roots()
+    if load64(global(MULTI)) == 0
+        return
+    p := load64(global(TASKS))
+    me := thread_slot()
+    n := 1 + load64(p + P_LIVE)
+    out_str("gcdbg me=")
+    out_int(me)
+    out_str(" n=")
+    out_int(n)
+    out_str(" req=")
+    out_int(atomic_load(global(GC_REQ)))
+    out_str(" par=")
+    out_int(hs(H_TOP) - hs(H_BASE))
+    out_str("\n")
+    for t in 0..n
+        mut r := p + P_REGS + 80 * t
+        if t == me
+            r = heap_state() + 8 * H_REGS
+        out_str(" t=")
+        out_int(t)
+        out_str(" park=")
+        out_int(if t == me then 1 else load64(p + P_PARK + 8 * t))
+        for k in 0..10
+            w := load64(r + 8 * k)
+            bs := gc_find(w)
+            if bs != 0
+                out_str(" x")
+                out_int(19 + k)
+                out_str("=")
+                out_int(w)
+                out_str(if load64(bs).bit_and(256) != 0 then ":M" else ":U")
+        out_str("\n")
+    flush_to(2)
