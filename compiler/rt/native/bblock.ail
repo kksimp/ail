@@ -65,6 +65,20 @@ fn bblock_check(wn int, xt str, rb int, g int, r0 int, r1 int) int
         return 4
     0
 
+## `bblock_check` for `block_u8i8` (type.bytes.47): `xt` is over `rb` columns, 1, 4, 8 or 16 lanes of them. The codes are those of
+## `bblock_trap` plus 10.
+fn bblock_check8(wn int, xt str, rb int, g int, r0 int, r1 int) int
+    if g < 4 or g > 65536 or (g & 3) != 0 or rb < g or rb % g != 0 or rb > 1099511627776
+        return 11
+    if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * rb > wn
+        return 12
+    n := load64(str_addr(xt))
+    if n != rb and n != 4 * rb and n != 8 * rb and n != 16 * rb
+        return 13
+    if (r1 - r0) * (rb / g) * (n / rb) > 134217728
+        return 14
+    0
+
 fn bblock_trap(code int, head str, tail str)
     flush()
     out_str(head)
@@ -76,6 +90,14 @@ fn bblock_trap(code int, head str, tail str)
         out_str("`block_u4i8` needs `xt` from `block_i8` over `2 * rb` columns\n")
     elif code == 4
         out_str("`block_u4i8` would make more than 134217728 sums; take fewer rows\n")
+    elif code == 11
+        out_str("`block_u8i8` needs `g`, the bytes of a group, a multiple of 4 up to 65536 that divides `rb`, the bytes of a row\n")
+    elif code == 12
+        out_str("`block_u8i8` needs rows `r0 <= r1` inside the weights (`r1 * rb` bytes of `w`)\n")
+    elif code == 13
+        out_str("`block_u8i8` needs `xt` from `block_i8` over `rb` columns\n")
+    elif code == 14
+        out_str("`block_u8i8` would make more than 134217728 sums; take fewer rows\n")
     elif code == 5
         out_str("`block_i8` needs `k`, the columns of a token, a multiple of 4\n")
     else
@@ -201,3 +223,61 @@ fn vec_blk_u4i8_8(blk int)
 
 fn vec_blk_u4i8_16(blk int)
     bblock_loops(blk, 16)
+
+## `out.block_u8i8(w, xt, rb, g, r0, r1)` (type.bytes.47, ADR 1394): the sums of rows `r0..r1` of the 8-bit matrix `w` (rows of `rb`
+## bytes, groups of `g` bytes, one unsigned byte a weight) against the block `xt` over `rb` columns: `out[((row - r0) * groups +
+## group) * tw + token]` is the exact dot product of the group's bytes (unsigned) and the token's `i8` activations, as
+## `dot_u8i8` sums it. The words of the block are those of `bblock_u4i8`, with 32 the bytes of a group's columns in `xt`
+## (`g * tw`) and 24 the steps (`g / 16`, for the kernels).
+fn bblock_u8i8(out List[int], w str, wo int, xt str, rbg int, span int)
+    rb := rbg.shr(17)
+    g := rbg.bit_and(131071)
+    r0 := span.shr(32)
+    r1 := span.bit_and(4294967295)
+    tw := load64(str_addr(xt)) / rb
+    groups := rb / g
+    rows := r1 - r0
+    total := rows * groups * tw
+    q := list_addr(out)
+    if total > load64(q + 8)
+        store64(q + 16, alloc_raw(8 * total, data_kind(8)))
+        store64(q + 8, total)
+    store64(q, total)
+    if rows == 0
+        return
+    blk := alloc_raw(80, data_kind(8))
+    store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+    store64(blk + 8, str_addr(xt) + 16)
+    store64(blk + 16, load64(q + 16))
+    store64(blk + 32, g * tw)
+    store64(blk + 40, groups)
+    store64(blk + 48, rows)
+    store64(blk + 64, g)
+    store64(blk + 72, tw)
+    bblock8_loops(blk, tw)
+
+## The rows and groups of a `block_u8i8` block one group at a time (the definition the kernels are checked against).
+fn bblock8_loops(blk int, tw int)
+    mut wp := load64(blk)
+    xb := load64(blk + 8)
+    mut o := load64(blk + 16)
+    gtw := load64(blk + 32)
+    groups := load64(blk + 40)
+    rows := load64(blk + 48)
+    g := load64(blk + 64)
+    for _row in 0..rows
+        mut x := xb
+        for _grp in 0..groups
+            bblock8_body(wp, x, o, g, tw)
+            wp += g
+            x += gtw
+            o += 8 * tw
+
+## The `tw` sums of one group: `g` bytes at `p` against the `tw` lanes of `g` columns at `x` (the layout of `bblock_pack`).
+fn bblock8_body(p int, x int, o int, g int, tw int)
+    for t in 0..tw
+        mut s := 0
+        for j in 0..g
+            xv := load8(x + j / 4 * tw * 4 + t * 4 + j % 4)
+            s += load8(p + j) * (if xv < 128 then xv else xv - 256)
+        store64(o + 8 * t, s)

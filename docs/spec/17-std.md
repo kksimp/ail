@@ -35,7 +35,7 @@ The full set of import paths, which the compiler's module list
 | `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
-| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.quant`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
 compile-time error that lists the modules. *(ADR 0157, ADR 1126)*
@@ -49,7 +49,7 @@ its signatures.
 **Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
 and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
 `std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
-`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.graphql`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
@@ -141,11 +141,10 @@ declares a type, trait, function or constant with its name, or the file
 imports something else under it. A local with the name hides the module to
 the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
-not in the index (`std.attach.serve`, `std.audio.device`, `std.db.redis`, `std.db.mysql`, `std.cloud.s3`, `std.db.postgres`, `std.gfx.host`, `std.gpu.quant`, `std.gfx.watch`,
-`std.net.jar`, `std.net.http2`, `std.net.web`, `std.net.smtp`, `std.net.sse`, `std.net.websocket`, `std.screen.pixels`, `std.screen.cells`, `std.screen.view`,
-not in the index (`std.attach.serve`, `std.audio.device`, `std.db.redis`, `std.db.postgres`, `std.db.mysql`, `std.gfx.host`, `std.gpu.quant`, `std.gfx.watch`,
-`std.net.grpc`, `std.net.http2`, `std.net.jar`, `std.net.websocket`, `std.screen.pixels`, `std.screen.cells`, `std.screen.view`,
-`std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.websocket`, `std.screen.pixels`, `std.screen.cells`, `std.screen.view`,
+not in the index (`std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
+`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`,
+`std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
+`std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
 *(ADR 0277, ADR 1126)*
 
@@ -1405,6 +1404,24 @@ fn main()
     print(body.len())
 ```
 
+**std.io.8** — `input_ready(ms int) bool` says whether a read of standard input would not
+wait: input is already buffered, or standard input becomes readable (or reaches its end)
+within `ms` milliseconds. `0` only looks. It reads nothing, so a program with one thread can
+interleave work and input: `while not io.input_ready(0)` do a slice of work, then
+`io.read_line()`. A negative `ms` traps. While it waits the thread is parked for the collector
+(native-abi.md §10: another thread's collection does not wait for it). On Windows a console
+counts as ready on any input event. *(#1798)*
+
+```ail rules=std.io.8
+use std.io
+
+fn main()
+    if io.input_ready(0)
+        print(io.read_line() else "")
+    else
+        print("no input yet")
+```
+
 ## Processes: `std.proc`
 
 **std.proc.1** — `run(cmd str, args List[str], input str?, timeout_ms int?) Output ! ProcError`
@@ -2343,7 +2360,7 @@ The tests are `tests/native/run/net_grpc.ail` (the protocol layer) and `tests/na
 
 **std.net.75** — `u.recv(timeout_ms int) Datagram? ! NetError` waits for the next datagram and returns `struct Datagram { data bytes, from str }`: its bytes, and the sender's `ip:port`, so a reply is `u.send_to(d.from, ...)`. It is absent when none arrived within `timeout_ms` milliseconds; `0` takes only one already waiting, and a negative timeout waits without a limit. Datagrams keep their boundaries: each `recv` returns exactly one. *(ADR 1239)*
 
-**std.net.76** — `lookup(host str) List[str] ! NetError` gives every IPv4 address of `host` as `a.b.c.d` text, in the resolver's order and without repeats. An address gives itself, `localhost` gives `127.0.0.1`, and a name in the hosts file the address there. Any other name goes to the system resolver (`getaddrinfo`) on macOS, and on Linux and Windows to the `A` records (RFC 1035) from the first of up to three DNS servers that knows the name, those of `/etc/resolv.conf` on Linux and of the system's settings on Windows. A name with no address, or an empty one, fails with kind `NotFound`. `connect`, `get` and `send_to` use the first address. *(ADR 1239)*
+**std.net.76** — `lookup(host str) List[str] ! NetError` gives every IPv4 address of `host` as `a.b.c.d` text, in the resolver's order and without repeats. An address gives itself, `localhost` gives `127.0.0.1`, and a name in the hosts file the address there. Any other name goes to the system resolver (`getaddrinfo`) on macOS, and on Linux and Windows to the `A` records (RFC 1035) from the first of up to three DNS servers that knows the name, those of `/etc/resolv.conf` on Linux and of the system's settings on Windows. A name with no address, or an empty one, fails with kind `NotFound`. `send_to` uses the first address; `connect`, `connect_tls` and `get` try them all (std.net.88). It gives IPv4 addresses only, so a program written before IPv6 sees what it saw; `lookup_v6` and `lookup_all` (std.net.85) give the others. *(ADR 1239, ADR 1376)*
 
 ```ail rules=std.net.73,std.net.74,std.net.75,std.net.76
 use std.net
@@ -2401,6 +2418,33 @@ fn main() !
     # A later handshake that gets the same chain skips the chain's signature checks.
     net.get("https://example.com/")?
     print("ok")
+```
+
+**std.net.85** — `lookup_v6(host str) List[str] ! NetError` gives every IPv6 address of `host`, and `lookup_all(host str) List[str] ! NetError` every address of both families with the IPv6 ones first, each family in the resolver's order and without repeats; both fail with kind `NotFound` for a name with none of the family asked for. `lookup` keeps giving IPv4 addresses only. *(ADR 1376)*
+
+**std.net.86** — an IPv6 address is written as RFC 4291 section 2.2 has it: up to eight groups of one to four hex digits, one `::` for a run of zero groups, and the last 32 bits as `a.b.c.d` if wanted; no zone (`%eth0`). Its text from `lookup_v6`, `lookup_all`, `Conn.peer` and `Listener.addr` is the form of RFC 5952: lower case, no leading zeros, the longest run of two or more zero groups (the first of equals) as `::`, and `::ffff:a.b.c.d` for an IPv4-mapped address. A literal is not looked up: it gives itself, so `lookup_all("[::1]")` is `["::1"]` and `lookup("::1")` fails with `NotFound`. A name with a colon that is not a literal is `NotFound`. *(ADR 1376)*
+
+**std.net.87** — an IPv6 host is written in brackets wherever a port follows it: `net.listen("[::1]:8080")`, `net.udp` excepted (std.net.73 stays IPv4), `http://[::1]:8080/`, `ws://[::1]/`, `net.connect("::1", 8080)` (here the host is its own argument and the brackets are optional). `[::]` listens on every IPv6 address and takes IPv4 connections too; a listener on a name keeps its IPv4 address. A `HOST:PORT` whose host has a colon and no brackets is a `BadUrl`. A `Host` header and the TLS certificate check keep the bracketed form (an IP address entry of the certificate is matched, std.tls.2). `Conn.peer` and `Listener.addr` read `[v6]:port` for an IPv6 address. *(ADR 1376)*
+
+**std.net.88** — `connect`, `connect_tls`, `get` and every other call that opens a connection to a name try its addresses as RFC 8305 (Happy Eyeballs) says: IPv6 first, then the families alternate; the first attempt starts at once, the next 250 ms later, or at once when an attempt fails; the first to connect wins and the others close. The time limit (`connect_within`, std.net.77) covers the whole race; one address is a plain connect. A host without IPv6 support skips the IPv6 addresses without waiting. When every attempt fails, the error is that of the last. *(ADR 1376)*
+
+**std.net.89** — name resolution gives both families: `localhost` is `::1` and `127.0.0.1`; the hosts file gives every address of a name; macOS asks `getaddrinfo`; Linux and Windows ask the first of up to three IPv4 DNS servers that knows the name for its `AAAA` records and then its `A` records (RFC 3596). An answer with no record of the type asked for ends that query at once. DNS servers with an IPv6 address are not used. *(ADR 1376)*
+
+```ail rules=std.net.85,std.net.86,std.net.87,std.net.88,std.net.89
+use std.net
+
+fn main() !
+    print(net.lookup_all("[2001:DB8:0:0:0:0:0:1]")?.join(","))  # 2001:db8::1
+    print(net.lookup_all("::ffff:1.2.3.4")?.join(","))          # ::ffff:1.2.3.4
+    print(net.lookup_v6("localhost")?.join(","))                # ::1
+    print(net.lookup_all("localhost")?.join(","))               # ::1,127.0.0.1
+    print(net.lookup("localhost")?.join(","))                   # 127.0.0.1
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    c := net.connect("localhost", port)?                        # ::1 first, then 127.0.0.1
+    print(c.peer().starts_with("127.0.0.1:"))                   # true
+    c.close()
+    l.close()
 ```
 
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
@@ -4072,6 +4116,27 @@ fn main() !
         print(err)   # invalid digit 'x'
         b
     print(bad.to_text())
+```
+
+**std.bigint.11** — *(experimental)* `a.bit_and(b)`, `a.bit_or(b)`, `a.bit_xor(b)` and `a.bit_not()` act on the infinite
+two's complement form of the values: a negative number has an infinite run of one bits above its magnitude's complement,
+so `(-1).bit_and(x)` is `x` and `a.bit_not()` is `-a - 1`. The result is a `BigInt`. *(ADR 1387)*
+
+**std.bigint.12** — *(experimental)* `a.shl(n int) BigInt ! BigIntError` is `a * 2^n`, and `a.shr(n int) BigInt ! BigIntError` is
+`floor(a / 2^n)`, the arithmetic shift: a negative value rounds toward negative infinity, so `(-7).shr(3)` is `-1`. A
+negative `n` is the error `negative shift`. The limbs of a `BigInt` are decimal, so these convert the magnitude to
+32-bit words and back, one pass each; a pair of values that fit an `int` skips that for the operations of
+`std.bigint.11`. *(ADR 1387)*
+
+```ail rules=std.bigint.11,std.bigint.12
+use std.bigint
+
+fn main() !
+    a := bigint.parse("123456789012345678901234567890")?
+    print(a.bit_and(bigint.from_int(255)))      # 210
+    print(a.shl(10)?)                           # 126419751948641975194864197519360
+    print(bigint.from_int(-7).shr(3)?)          # -1
+    print(bigint.from_int(5).bit_not())         # -6
 ```
 
 ## Command-line arguments: `std.args`

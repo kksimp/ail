@@ -1,4 +1,4 @@
-## std.lane (spec std.lane.1-12, ADR 1332, experimental): fixed-width lane values for packed-weight kernels.
+## std.lane (spec std.lane.1-16, ADR 1332, ADR 1387, experimental): fixed-width lane values for packed-weight kernels.
 ## A lane value is a plain struct of 64-bit words; every operation here is written out lane by lane in AIL, and
 ## that body is the operation's meaning on every target. The compiler may keep a lane value in a vector register
 ## and use one instruction for an operation (later changes of ADR 1332); the bits never differ.
@@ -414,3 +414,94 @@ pub fn hsum8(a I32x8, b I32x8, c I32x8, d I32x8, e I32x8, f I32x8, g I32x8, h I3
         32,
         4,
     ))
+
+## Mixer operations (std.lane.14 to std.lane.16, ADR 1387): loads and stores in a mutable list, the high half of
+## a product, subtraction and multiplication. Every body is the definition; a lowering to one instruction
+## (`vpmulhw`, `vpmaddwd`, `smull`, `sqdmulh`) must give the same bits.
+
+## The 16 numbers of `xs` from `at`, each in the `i16` range, else traps (std.lane.14).
+pub fn I16x16.load_ints(xs List[int], at int) I16x16
+    requires in_bounds(xs.len(), at, 16)
+    I16x16.from_list(xs[at..at + 16])
+
+## The 8 numbers of `xs` from `at`, each in the `i32` range, else traps (std.lane.14).
+pub fn I32x8.load_ints(xs List[int], at int) I32x8
+    requires in_bounds(xs.len(), at, 8)
+    I32x8.from_list(xs[at..at + 8])
+
+## The 32 bytes of `xs` from `at` as 16 little-endian 16-bit lanes (std.lane.14).
+pub fn I16x16.load_u8(xs List[u8], at int) I16x16
+    requires in_bounds(xs.len(), at, 32)
+    mut ws := List[int]()
+    for k in 0..4
+        mut w := 0
+        for j in 0..8
+            w = w | (xs[at + 8 * k + j].to_int() << (8 * j))
+        ws.push(w)
+    i16x16_of(ws)
+
+## Writes the 16 lanes into `xs` from `at`, as numbers (std.lane.14); a write past the end traps.
+pub fn I16x16.store_ints(self, mut xs List[int], at int)
+    requires in_bounds(xs.len(), at, 16)
+    v := self.to_list()
+    for i in 0..16
+        xs[at + i] = v[i]
+
+pub fn I32x8.store_ints(self, mut xs List[int], at int)
+    requires in_bounds(xs.len(), at, 8)
+    v := self.to_list()
+    for i in 0..8
+        xs[at + i] = v[i]
+
+## Writes the 32 bytes of the lanes, little-endian, into `xs` from `at` (std.lane.14).
+pub fn I16x16.store_u8(self, mut xs List[u8], at int)
+    requires in_bounds(xs.len(), at, 32)
+    ws := self.words()
+    for k in 0..4
+        for j in 0..8
+            xs[at + 8 * k + j] = ((ws[k] >> (8 * j)) & 255).to_u8()
+
+## Lane-wise `(a * b) >> 16` with an arithmetic shift, the high half of the 32-bit product (`vpmulhw`), and the
+## rounded form `(a * b + 16384) >> 15` (`vpmulhrsw`) (std.lane.15).
+pub fn I16x16.mulhi(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([(a[i] * b[i]) >> 16 for i in 0..16], 16, 4))
+
+pub fn I16x16.mulhrs(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([(a[i] * b[i] + 16384) >> 15 for i in 0..16], 16, 4))
+
+## Lane-wise difference keeping the low bits, and saturating at the lane range (std.lane.15).
+pub fn I16x16.wrapping_sub(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([a[i] - b[i] for i in 0..16], 16, 4))
+
+pub fn I16x16.sat_sub(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    I16x16.from_list([clamp(a[i] - b[i], -32768, 32767) for i in 0..16])
+
+## Lane-wise product keeping the low 16 bits (`vpmullw`) (std.lane.16).
+pub fn I16x16.wrapping_mul(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([a[i] * b[i] for i in 0..16], 16, 4))
+
+## The `I32x8` forms: difference and product keeping the low 32 bits (`vpmulld`) (std.lane.16).
+pub fn I32x8.wrapping_sub(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    i32x8_of(words_of([a[i] - b[i] for i in 0..8], 32, 4))
+
+pub fn I32x8.wrapping_mul(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    i32x8_of(words_of([a[i] * b[i] for i in 0..8], 32, 4))
+
+pub fn I32x8.sat_sub(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    I32x8.from_list([clamp(a[i] - b[i], -2147483648, 2147483647) for i in 0..8])

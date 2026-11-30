@@ -284,6 +284,164 @@ fn divmod_signed(a BigInt, b BigInt) QuoRem
     r := divmod_mag(a.limbs, b.limbs)
     QuoRem(quo: make(a.neg != b.neg, r.quo.limbs), rem: make(a.neg, r.rem.limbs))
 
+# ---- bit operations (std.bigint.11, std.bigint.12) ----
+#
+# The limbs are decimal, so a bit operation works on a copy in 32-bit limbs
+# (least significant first, in `int`s): the magnitude is converted in and out
+# with one pass per limb, and the operation then runs on whole words.
+
+BIN := 4294967296
+MASK := 4294967295
+
+## The magnitude `a` (base 10^9) as 32-bit limbs.
+fn to_bin(a List[int]) List[int]
+    mut out := List[int]()
+    mut i := a.len() - 1
+    while i >= 0
+        mut carry := a[i]
+        for k in 0..out.len()
+            v := out[k] * BASE + carry
+            out[k] = v.bit_and(MASK)
+            carry = v.shr(32)
+        while carry > 0
+            out.push(carry.bit_and(MASK))
+            carry = carry.shr(32)
+        i -= 1
+    out
+
+## The 32-bit limbs `b` as a magnitude in base 10^9, with no zero top limb.
+fn from_bin(b List[int]) List[int]
+    mut cur := b
+    while cur.len() > 0 and cur[cur.len() - 1] == 0
+        cur.pop()
+    mut out := List[int]()
+    while cur.len() > 0
+        mut rem := 0
+        mut k := cur.len() - 1
+        while k >= 0
+            v := rem * BIN + cur[k]
+            cur[k] = v / BASE
+            rem = v % BASE
+            k -= 1
+        out.push(rem)
+        while cur.len() > 0 and cur[cur.len() - 1] == 0
+            cur.pop()
+    out
+
+## `x` in two's complement on `width` 32-bit limbs, sign-extended: a negative
+## value is `~(|x| - 1)`.
+fn to_twos(x BigInt, width int) List[int]
+    mut m := to_bin(x.limbs)
+    if x.neg
+        mut i := 0
+        while m[i] == 0
+            m[i] = MASK
+            i += 1
+        m[i] -= 1
+        for k in 0..m.len()
+            m[k] = m[k].bit_xor(MASK)
+    fill := if x.neg then MASK else 0
+    while m.len() < width
+        m.push(fill)
+    m
+
+## The value of `w`, two's complement on its own width (its top bit is the sign).
+fn from_twos(w List[int]) BigInt
+    if w.len() == 0 or w[w.len() - 1].bit_and(2147483648) == 0
+        return make(false, from_bin(w))
+    mut m := List[int]()
+    mut carry := 1
+    for k in 0..w.len()
+        v := w[k].bit_xor(MASK) + carry
+        m.push(v.bit_and(MASK))
+        carry = v.shr(32)
+    make(true, from_bin(m))
+
+## `kind` 0 and, 1 or, 2 xor, on the infinite two's complement forms.
+fn bit_op(a BigInt, b BigInt, kind int) BigInt
+    # A decimal limb holds under 32 bits, so this many words hold either value and a sign.
+    width := (if a.limbs.len() > b.limbs.len() then a.limbs.len() else b.limbs.len()) + 2
+    wa := to_twos(a, width)
+    wb := to_twos(b, width)
+    mut out := List[int]()
+    for k in 0..width
+        if kind == 0
+            out.push(wa[k].bit_and(wb[k]))
+        elif kind == 1
+            out.push(wa[k].bit_or(wb[k]))
+        else
+            out.push(wa[k].bit_xor(wb[k]))
+    from_twos(out)
+
+## `self & o` on two's complement values of any size (std.bigint.11).
+pub fn BigInt.bit_and(self, o BigInt) BigInt
+    if x := self.as_int()
+        if y := o.as_int()
+            return from_int(x.bit_and(y))
+    bit_op(self, o, 0)
+
+## `self | o` (std.bigint.11).
+pub fn BigInt.bit_or(self, o BigInt) BigInt
+    if x := self.as_int()
+        if y := o.as_int()
+            return from_int(x.bit_or(y))
+    bit_op(self, o, 1)
+
+## `self ^ o` (std.bigint.11).
+pub fn BigInt.bit_xor(self, o BigInt) BigInt
+    if x := self.as_int()
+        if y := o.as_int()
+            return from_int(x.bit_xor(y))
+    bit_op(self, o, 2)
+
+## `~self`, which is `-self - 1` (std.bigint.11).
+pub fn BigInt.bit_not(self) BigInt
+    self.negate() - from_int(1)
+
+## `self * 2^n` (std.bigint.12); a negative `n` is an error.
+pub fn BigInt.shl(self, n int) BigInt ! BigIntError
+    if n < 0
+        return BigIntError(why: "negative shift")
+    m := to_bin(self.limbs)
+    if m.len() == 0
+        return self
+    q := n / 32
+    r := n % 32
+    mut out := [0 for _ in 0..q]
+    mut carry := 0
+    for k in 0..m.len()
+        v := m[k].shl(r) + carry
+        out.push(v.bit_and(MASK))
+        carry = v.shr(32)
+    out.push(carry)
+    make(self.neg, from_bin(out))
+
+## `floor(self / 2^n)`, the arithmetic shift: a negative value rounds toward
+## negative infinity (std.bigint.12). A negative `n` is an error.
+pub fn BigInt.shr(self, n int) BigInt ! BigIntError
+    if n < 0
+        return BigIntError(why: "negative shift")
+    m := to_bin(self.limbs)
+    q := n / 32
+    r := n % 32
+    mut lost := false
+    for k in 0..m.len()
+        if k < q and m[k] != 0
+            lost = true
+    mut out := List[int]()
+    for k in q..m.len()
+        if r == 0
+            out.push(m[k])
+        else
+            hi := if k + 1 < m.len() then m[k + 1].shl(32 - r).bit_and(MASK) else 0
+            out.push(m[k].shr(r).bit_or(hi))
+    if r > 0 and q < m.len() and m[q].bit_and(1.shl(r) - 1) != 0
+        lost = true
+    mag := make(false, from_bin(out))
+    if self.neg
+        return (if lost then mag + from_int(1) else mag).negate()
+    mag
+
 ## `self` to the power `n`, for `n >= 0` (std.bigint.6).
 pub fn BigInt.pow(self, n int) BigInt ! BigIntError
     if n < 0
