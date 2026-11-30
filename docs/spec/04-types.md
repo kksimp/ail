@@ -1757,7 +1757,8 @@ planes of `type.bytes.29`), `v = s0 + 256 * s1 + 65536 * s2` read as `fold_plane
 with `cx` as long as `sx`, one lane a token holds `v` and `term = s * (sx * v + cx) + b * xs`. `s` and `b` are the group's
 scale and bias. `w`, `sc` and `bi` written as slices of a variable or of a field are read in place. A shape that does not
 fit (the cases of `type.bytes.24`, scales or biases short of `r1` rows, a `sx`, `cx` or `xs` of another length, more than 16
-tokens or more lanes than `xt` has, more than 2^27 results) traps. *(ADR 1346)*
+tokens or more lanes than `xt` has, more than 2^27 results) traps. `ys.rows_u4i8_bf16(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` takes the same arguments and
+reads `sc` and `bi` as bfloat16 numbers (`b.bf16_le`) in place of half-precision ones; everything else, bit for bit, is as above. *(ADR 1346, ADR 1409)*
 
 **type.bytes.33** — *(experimental)* `ys.rows_q4_0(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q8_0(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q4_k(w, xt, sx, cx, nb, r0, r1)` on a
 `List[float]` are the same for the GGUF rows of `type.bytes.30`: `(r1 - r0) * k` floats pushed, `k = sx.len() / nb`, element
