@@ -529,3 +529,11 @@ fn main()
     x := [1.0, 1.0]
     print(draft(w, x, 2) == exact(w, x, 2))    # true
 ```
+
+**std.gpu.42** — *(experimental)* The tree sum of the `f32` profile (`std.gpu.25`). The sum of terms `t[0..n)` (a row's group terms, the weights of one attention
+head, the squares of an RMSNorm) is the one element left after padding to `P` terms, `P` the smallest power of two that is at least `n` and at least 4 (so a sum
+of fewer than four terms is still a tree of two levels), with `+0.0f` for `t[i]`, `n <= i < P`, and then, level by level, replacing the terms by the sums of adjacent pairs
+`t[2i] + t[2i + 1]`, each one correctly rounded `f32` addition, never fused (`0.0f` for `n = 0`; an `n` of 0 has `P` = 4). `f32` addition is
+commutative, so a device that adds pairs with a butterfly gives the same bits as a CPU that keeps partial sums in registers. The
+CPU kernel `rows_u4i8_f32` (`type.bytes.50`) sums a row's groups so; the device kernels that still add in order (`std.gpu.25`) move to
+it in a later change of ADR 1417, and until then they differ from it in the last bits. *(ADR 1417)*

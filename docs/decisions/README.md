@@ -1191,3 +1191,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1415](1415-a64-register-blocked-f32-matmul.md) | `Tensor[f32].matmul`: a register-blocked ARM64 kernel, same bits *(delegated)* | Accepted | 2026-11-30 |
 | [1411](1411-pack-planes-pack-i8.md) | `pack_planes` and `pack_i8`: activation packing for the block product on the CPU *(delegated)* | Accepted | 2026-11-30 |
 | [1418](1418-parked-registers-are-the-callers.md) | The registers a parking thread publishes are its caller's, whatever the routine's code uses (`gc_regs` reads the save slots); mem.gc.10 *(decided by AI)* |
+| [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
