@@ -3,7 +3,7 @@
 Chapter key: `std`
 
 > **Status:** Drafted. Written in AIL in `std/image/jpeg.ail` (ADR 1301) and tested by `tests/cases/std_image_jpeg.ail`,
-> `std_image_jpeg_progressive.ail` and `std_image_jpeg_info.ail`.
+> `std_image_jpeg_progressive.ail`, `std_image_jpeg_scaled.ail` and `std_image_jpeg_info.ail`.
 
 JPEG decoding (ITU-T T.81, JFIF, Adobe and EXIF markers) into the `image.Image` of [std-image](std-image.md). Every
 function is pure (`eff.infer.1`); the module is in scope without `use` and is named `jpeg`. It reads no files: pass it
@@ -11,7 +11,7 @@ function is pure (`eff.infer.1`); the module is in scope without `use` and is na
 
 ## The module
 
-**std.jpeg.1** — `jpeg` provides `decode`, `decode_upright`, `info` and `orient`, and the types `JpegError`,
+**std.jpeg.1** — `jpeg` provides `decode`, `decode_scaled`, `decode_upright`, `info` and `orient`, and the types `JpegError`,
 `JpegKind` and `Info`. It reads baseline and extended Huffman frames (SOF0, SOF1) and progressive frames (SOF2) with
 8-bit samples: 1 component (gray), 3 (YCbCr or RGB) or 4 (CMYK or YCCK), each sampled by whole factors 1 to 4 of the
 largest, with restart intervals. Markers it does not use (comments, other APP segments) are skipped. *(ADR 1301)*
@@ -49,6 +49,14 @@ fn main() !
 fn sample() bytes
     return bytes.from_hex("ffd8ffdb00430001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101ffc0000b080001000201011100ffc40014000100000000000000000000000000000009ffc4001a1000010501000000000000000000000000080006073878b7ffda0008010100003f0068021a5c21e5f8079434d7ffd9") else b""
 ```
+
+**std.jpeg.TBD** — `decode_scaled(data bytes, denom int) image.Image ! JpegError` decodes at 1/`denom` of the size, `denom` 1, 2, 4 or 8
+(any other value fails with `Unsupported`). The IDCT itself is scaled, so a large picture decodes in a fraction of the
+time and memory of a full decode followed by a downscale. The size is each side divided by `denom`, rounded up. The pixels
+equal libjpeg-turbo's with `scale_num = 1`, `scale_denom = denom` byte for byte: libjpeg's reduced 4x4, 2x2 and 1x1 inverse
+DCTs (`jidctred.c`), subsampled components decoded at a larger DCT size where the sampling allows so they need no upsampling
+(`jdmaster.c`), and fancy upsampling only when the scale is above 1/8. `denom` 1 is `decode`. The orientation is not applied;
+turn the result with `orient`. *(ADR TBD)*
 
 **std.jpeg.4** — `decode_upright(data bytes) image.Image ! JpegError` decodes like `decode` and then applies the EXIF
 orientation with `orient`, giving the picture as a photo viewer shows it. *(ADR 1301)*
