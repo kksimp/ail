@@ -359,11 +359,28 @@ fn fused_rows_pipeline(dev gpu.Device, entry str, rpt int, outputs int) gpu.Pipe
     assert(rpt == 1 or rpt == 2 or rpt == 4, "std.gpu.38: rpt is 1, 2 or 4")
     dev.pipeline("#define FQ_R {rpt}\n#define FQ_NO {outputs}\n{FUSED32_MSL}", entry)
 
-## The `rpt` that measured fastest on an Apple M2 for the fused kernels (std.gpu.38, ADR 1371): the largest of 4, 2 and 1 with
-## `rpt * lanes <= 32` (u4i8 head, one lane: 4365, 3526 and 3156 us for rpt 1, 2 and 4). On the M2 the fused Q4_K kernel is
-## slower than `q4_k_rows_job` and the fold (head, one lane: 5573 against 2955 us), so use the two jobs for Q4_K.
-pub fn fused_default_rpt(lanes int) int
+## The `rpt` that measured fastest on an Apple M2 for each fused kernel and the lanes of `xt` (std.gpu.38, ADR 1371), for
+## pipelines made by `fused_*_sized_pipeline(dev, rpt, lanes)`. `rpt * lanes` stays at most 32.
+## u4i8 (head, microseconds, rpt 1, 2 and 4): 1 lane 3025, 2761, 2598; 8 lanes 19999, 19975, 22333 (block + fold: 3573, 27399).
+pub fn fused_u4i8_default_rpt(lanes int) int
+    if lanes == 1 then 4 else 2
+
+## Q8_0 (8 lanes, head: 28474, 27329, 26909 against 27850 for block + fold). Not measured at other lanes, so the trend.
+pub fn fused_q8_0_default_rpt(lanes int) int
     if lanes <= 8 then 4 else 2
+
+## Q4_0: not measured in the table of ADR 1371; the same shape as Q8_0 (4 rows, 2 at 16 lanes).
+pub fn fused_q4_0_default_rpt(lanes int) int
+    if lanes <= 8 then 4 else 2
+
+## Q4_K (head: 1 lane 3549, 3159, 2889 for rpt 1, 2, 4 against 2938 for `q4_k_rows_job` and the fold, so fused wins by little at rpt 4;
+## 8 lanes 20078, 22819, 29725 against 20418, so rpt 1 only just ties and rpt 4 loses by half). For lanes other than 1 use rpt 1.
+pub fn fused_q4_k_default_rpt(lanes int) int
+    if lanes == 1 then 4 else 1
+
+## `fused_u4i8_default_rpt`, kept under its first name.
+pub fn fused_default_rpt(lanes int) int
+    fused_u4i8_default_rpt(lanes)
 
 ## The pipeline of the fused MLX 4-bit kernel (`block_u4i8` and the fold, modes 0 and 1).
 pub fn fused_u4i8_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError

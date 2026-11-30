@@ -32,3 +32,19 @@ their arguments (std.gpu.38). The MSL is generated from `tools/gpu/msl/foldterm3
 
 Per-row work is one extra threadgroup of 32 threads per output; a multi-row form is left for the Mac numbers. The K formats
 other than Q4_K follow when their block kernels land.
+
+## Amendment 2026-11-30: rows a threadgroup, sized threadgroup memory, defaults
+
+Measured on an Apple M2 (head of 151936 rows, microseconds, block kernel + fold against fused):
+
+- Fused u4i8: 1 lane rpt 1, 2, 4: 3025, 2761, 2598 (block + fold 3573); 8 lanes 19999, 19975, 22333 (27399).
+- Fused Q8_0, 8 lanes: 28474, 27329, 26909 (27850), a win from rpt 2.
+- Fused Q4_K, 1 lane: 3549, 3159, 2889 (2938); 8 lanes: 20078, 22819, 29725 (20418).
+- Q4_0 was not in the visible output; its default follows Q8_0's shape and awaits a table.
+
+Two changes made these numbers. The threadgroup makes `rpt` (1, 2 or 4) rows, so the in-order adds of different rows run on
+different threads at once (the add order of each output is unchanged). The threadgroup arrays are sized by `rpt * lanes`,
+compiled into the pipeline by `fused_*_sized_pipeline`, because a dispatch pays for the threadgroup memory a kernel declares
+(2 KB against 16 KB took a layer kernel from 45 to 133 ms). A staged copy of the weights through threadgroup memory was
+slower and was reverted. `fused_*_default_rpt(lanes)` give the measured choices. Q4_K at 8 lanes stays on the two-job form
+unless rpt 1 is wanted (a tie).
