@@ -71,89 +71,6 @@ fn sig_curve_n(curve int) str
         return "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
     "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
 
-# ---- points: [x, y, z] residues in Jacobian coordinates, z = 0 at infinity ----
-
-fn ec_inf(f List[List[int]]) List[List[int]]
-    [f[3], f[3], tbig_zero(f[0].len())]
-
-fn ec_double(f List[List[int]], p List[List[int]]) List[List[int]]
-    if tbig_is_zero(p[2])
-        return p
-    x := p[0]
-    y := p[1]
-    z := p[2]
-    delta := mont_mul(f, z, z)
-    gamma := mont_mul(f, y, y)
-    beta := mont_mul(f, x, gamma)
-    t := mont_mul(f, mont_sub(f, x, delta), mont_add(f, x, delta))
-    alpha := mont_add(f, mont_add(f, t, t), t)
-    beta2 := mont_add(f, beta, beta)
-    beta4 := mont_add(f, beta2, beta2)
-    beta8 := mont_add(f, beta4, beta4)
-    x3 := mont_sub(f, mont_mul(f, alpha, alpha), beta8)
-    yz := mont_add(f, y, z)
-    z3 := mont_sub(f, mont_sub(f, mont_mul(f, yz, yz), gamma), delta)
-    g2 := mont_mul(f, gamma, gamma)
-    g4 := mont_add(f, g2, g2)
-    g8 := mont_add(f, mont_add(f, g4, g4), mont_add(f, g4, g4))
-    y3 := mont_sub(f, mont_mul(f, alpha, mont_sub(f, beta4, x3)), g8)
-    [x3, y3, z3]
-
-fn ec_add(f List[List[int]], p List[List[int]], q List[List[int]]) List[List[int]]
-    if tbig_is_zero(p[2])
-        return q
-    if tbig_is_zero(q[2])
-        return p
-    z1z1 := mont_mul(f, p[2], p[2])
-    z2z2 := mont_mul(f, q[2], q[2])
-    u1 := mont_mul(f, p[0], z2z2)
-    u2 := mont_mul(f, q[0], z1z1)
-    s1 := mont_mul(f, mont_mul(f, p[1], q[2]), z2z2)
-    s2 := mont_mul(f, mont_mul(f, q[1], p[2]), z1z1)
-    h := mont_sub(f, u2, u1)
-    r0 := mont_sub(f, s2, s1)
-    if tbig_is_zero(h)
-        if tbig_is_zero(r0)
-            return ec_double(f, p)
-        return ec_inf(f)
-    h2 := mont_add(f, h, h)
-    i := mont_mul(f, h2, h2)
-    j := mont_mul(f, h, i)
-    r := mont_add(f, r0, r0)
-    v := mont_mul(f, u1, i)
-    x3 := mont_sub(f, mont_sub(f, mont_mul(f, r, r), j), mont_add(f, v, v))
-    s1j := mont_mul(f, s1, j)
-    y3 := mont_sub(f, mont_mul(f, r, mont_sub(f, v, x3)), mont_add(f, s1j, s1j))
-    zz := mont_add(f, p[2], q[2])
-    z3 := mont_mul(f, mont_sub(f, mont_sub(f, mont_mul(f, zz, zz), z1z1), z2z2), h)
-    [x3, y3, z3]
-
-## `u1 * g + u2 * q` by interleaved double-and-add.
-fn ec_double_mul(
-    f List[List[int]],
-    g List[List[int]],
-    u1 List[int],
-    u2 List[int],
-    q List[List[int]],
-) List[List[int]]
-    gq := ec_add(f, g, q)
-    mut acc := ec_inf(f)
-    b1 := tbig_bits(u1)
-    b2 := tbig_bits(u2)
-    mut i := (if b1 > b2 then b1 else b2) - 1
-    while i >= 0
-        acc = ec_double(f, acc)
-        a := tbig_bit(u1, i)
-        b := tbig_bit(u2, i)
-        if a and b
-            acc = ec_add(f, acc, gq)
-        elif a
-            acc = ec_add(f, acc, g)
-        elif b
-            acc = ec_add(f, acc, q)
-        i -= 1
-    acc
-
 ## The first byte of the `n` bytes at `p` that is not zero (or `n`).
 fn sig_skip_zeros(p int, n int) int
     mut i := 0
@@ -182,47 +99,86 @@ fn ecdsa_verify(
     so := sig_skip_zeros(s, sn)
     if rn - ro > size or sn - so > size or rn == ro or sn == so
         return false
-    p := sig_big_hex(sig_curve_p(curve), k)
-    n := sig_big_hex(sig_curve_n(curve), k)
+    pl := sig_big_hex(sig_curve_p(curve), k)
+    nl := sig_big_hex(sig_curve_n(curve), k)
     x := tbig_from_be(public + 1, size, k)
     y := tbig_from_be(public + 1 + size, size, k)
-    if tbig_cmp(x, p) >= 0 or tbig_cmp(y, p) >= 0
+    if tbig_cmp(x, pl) >= 0 or tbig_cmp(y, pl) >= 0
         return false
-    f := mont_new(p)
-    b := mont_to(f, sig_big_hex(sig_curve_b(curve), k))
-    qx := mont_to(f, x)
-    qy := mont_to(f, y)
-    # y^2 = x^3 - 3x + b
-    x3 := mont_mul(f, mont_mul(f, qx, qx), qx)
-    three_x := mont_add(f, mont_add(f, qx, qx), qx)
-    rhs := mont_add(f, mont_sub(f, x3, three_x), b)
-    if tbig_cmp(mont_mul(f, qy, qy), rhs) != 0
-        return false
-    q := [qx, qy, f[3]]
     rv := tbig_from_be(r + ro, rn - ro, k)
     sv := tbig_from_be(s + so, sn - so, k)
-    if tbig_cmp(rv, n) >= 0 or tbig_cmp(sv, n) >= 0
+    if tbig_cmp(rv, nl) >= 0 or tbig_cmp(sv, nl) >= 0
         return false
-    nm := mont_new(n)
-    w := mont_inv(nm, mont_to(nm, sv))
+    # The fixed-limb arithmetic of tls_ecv.ail (ADR 1404): `f` is the field, `nm` the scalars.
+    f := ecv_ctx(pl)
+    nm := ecv_ctx(nl)
+    w := 8 * k
     mut e := tbig_from_be(hash, if hn < size then hn else size, k)
-    if tbig_cmp(e, n) >= 0
-        e = tbig_sub(e, n)
-    u1 := mont_from(nm, mont_mul(nm, mont_to(nm, e), w))
-    u2 := mont_from(nm, mont_mul(nm, mont_to(nm, rv), w))
-    g := [
-        mont_to(f, sig_big_hex(sig_curve_gx(curve), k)),
-        mont_to(f, sig_big_hex(sig_curve_gy(curve), k)),
-        f[3],
-    ]
-    pt := ec_double_mul(f, g, u1, u2, q)
-    if tbig_is_zero(pt[2])
+    if tbig_cmp(e, nl) >= 0
+        e = tbig_sub(e, nl)
+    # The numbers: 0 public x, 1 public y, 2 b, 3 gx, 4 gy.
+    nums := alloc_raw(w * 8 + 8, KIND_BYTES)
+    for i in 0..8 * k
+        store64(nums + 8 * i, 0)
+    ecv_load(nums, x)
+    ecv_load(nums + w, y)
+    ecv_load(nums + 2 * w, sig_big_hex(sig_curve_b(curve), k))
+    ecv_load(nums + 3 * w, sig_big_hex(sig_curve_gx(curve), k))
+    ecv_load(nums + 4 * w, sig_big_hex(sig_curve_gy(curve), k))
+    ecv_load(nums + 5 * w, e)
+    ecv_load(nums + 6 * w, rv)
+    ecv_load(nums + 7 * w, sv)
+    # Points `q` and `g` in Montgomery form, `z = R mod p`.
+    q := alloc_raw(3 * w + 8, KIND_BYTES)
+    g := alloc_raw(3 * w + 8, KIND_BYTES)
+    ecv_to(f, q, nums)
+    ecv_to(f, q + w, nums + w)
+    ecv_copy(q + 2 * w, f + 32 + 16 * k, k)
+    ecv_to(f, g, nums + 3 * w)
+    ecv_to(f, g + w, nums + 4 * w)
+    ecv_copy(g + 2 * w, f + 32 + 16 * k, k)
+    bm := alloc_raw(w + 8, KIND_BYTES)
+    ecv_to(f, bm, nums + 2 * w)
+    # y^2 = x^3 - 3x + b
+    t1 := alloc_raw(w + 8, KIND_BYTES)
+    t2 := alloc_raw(w + 8, KIND_BYTES)
+    t3 := alloc_raw(w + 8, KIND_BYTES)
+    ecv_mul(f, t1, q, q)
+    ecv_mul(f, t1, t1, q)
+    ecv_add(f, t2, q, q)
+    ecv_add(f, t2, t2, q)
+    ecv_sub(f, t1, t1, t2)
+    ecv_add(f, t1, t1, bm)
+    ecv_mul(f, t3, q + w, q + w)
+    if ecv_cmp(t1, t3, k) != 0
         return false
-    zi := mont_inv(f, pt[2])
-    mut px := mont_from(f, mont_mul(f, pt[0], mont_mul(f, zi, zi)))
-    if tbig_cmp(px, n) >= 0
-        px = tbig_sub(px, n)
-    tbig_cmp(px, rv) == 0
+    # w = s^-1 mod n; u1 = e w, u2 = r w.
+    sm := alloc_raw(w + 8, KIND_BYTES)
+    wi := alloc_raw(w + 8, KIND_BYTES)
+    ecv_to(nm, sm, nums + 7 * w)
+    ecv_inv(nm, wi, sm)
+    u1 := alloc_raw(w + 8, KIND_BYTES)
+    u2 := alloc_raw(w + 8, KIND_BYTES)
+    ecv_to(nm, t1, nums + 5 * w)
+    ecv_mul(nm, t1, t1, wi)
+    ecv_from(nm, u1, t1)
+    ecv_to(nm, t2, nums + 6 * w)
+    ecv_mul(nm, t2, t2, wi)
+    ecv_from(nm, u2, t2)
+    pt := alloc_raw(3 * w + 8, KIND_BYTES)
+    ecv_double_mul(f, pt, g, u1, u2, q)
+    if ecv_is_zero(pt + 2 * w, k)
+        return false
+    zi := alloc_raw(w + 8, KIND_BYTES)
+    ecv_inv(f, zi, pt + 2 * w)
+    ecv_mul(f, zi, zi, zi)
+    ecv_mul(f, t1, pt, zi)
+    ecv_from(f, t2, t1)
+    ecv_load(t3, nl)
+    if ecv_cmp(t2, t3, k) >= 0
+        ecv_sub_raw(t2, t2, t3, k)
+    ecv_load(t3, rv)
+    ecv_cmp(t2, t3, k) == 0
 
 # ---- RSA ----
 

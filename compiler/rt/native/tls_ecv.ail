@@ -1,0 +1,321 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Fixed-limb arithmetic for ECDSA verification on P-256 and P-384 (ADR 1404): a field element or scalar is `k` limbs of 28 bits, one per
+## 8-byte word of raw memory, least significant first (`k` is 10 for P-256
+## and 14 for P-384). Montgomery arithmetic (CIOS) as in tls_big.ail, but on
+## one block of memory made per verification, so no operation allocates and
+## no index is bounds-checked. Points are Jacobian `[x, y, z]` (`a = -3`),
+## `z = 0` at infinity. Only public values go through here (certificates,
+## signatures, public keys), so nothing is constant time; the secret-key side
+## is p256_sign.ail.
+##
+## A context is a block of words: `[k, -1/m mod 2^28, scratch, 0]`, then `m`,
+## `R^2 mod m`, `R mod m` (`k` words each), the multiplication buffer
+## (`k + 2` words), and `ECV_TEMPS` scratch numbers of `k` words.
+
+ECV_TEMPS := 12
+
+## The context for the odd modulus `m` (limbs of tls_big.ail).
+fn ecv_ctx(m List[int]) int
+    k := m.len()
+    words := 4 + 3 * k + (k + 2) + ECV_TEMPS * k
+    c := alloc_raw(8 * words + 8, KIND_BYTES)
+    for i in 0..words
+        store64(c + 8 * i, 0)
+    store64(c, k)
+    m0 := m[0]
+    mut inv := m0
+    for i in 0..5
+        inv = (inv * (2 - m0 * inv).bit_and(BIG_MASK)).bit_and(BIG_MASK)
+    store64(c + 8, (268435456 - inv).bit_and(BIG_MASK))
+    store64(c + 16, c + 32 + 8 * (3 * k + k + 2))
+    for i in 0..k
+        store64(c + 32 + 8 * i, m[i])
+    # R^2 mod m: 1 doubled 56k times.
+    r2 := c + 32 + 8 * k
+    store64(r2, 1)
+    for i in 0..2 * BIG_BITS * k
+        ecv_add(c, r2, r2, r2)
+    # R mod m: R^2 / R.
+    one := c + 32 + 16 * k
+    p1 := ecv_temp(c, 11)
+    ecv_set_small(p1, 1, k)
+    ecv_mul(c, one, p1, r2)
+    c
+
+fn ecv_temp(c int, i int) int
+    load64(c + 16) + 8 * load64(c) * i
+
+fn ecv_set_small(a int, v int, k int)
+    store64(a, v)
+    for i in 1..k
+        store64(a + 8 * i, 0)
+
+fn ecv_copy(d int, a int, k int)
+    for i in 0..k
+        store64(d + 8 * i, load64(a + 8 * i))
+
+fn ecv_is_zero(a int, k int) bool
+    for i in 0..k
+        if load64(a + 8 * i) != 0
+            return false
+    true
+
+## -1, 0 or 1 as `a` is below, equal to or above `b`.
+fn ecv_cmp(a int, b int, k int) int
+    mut i := k - 1
+    while i >= 0
+        x := load64(a + 8 * i)
+        y := load64(b + 8 * i)
+        if x != y
+            return if x < y then -1 else 1
+        i -= 1
+    0
+
+## `d = a - b` over `k` limbs; the final borrow (0 or 1).
+fn ecv_sub_raw(d int, a int, b int, k int) int
+    mut borrow := 0
+    for i in 0..k
+        v := load64(a + 8 * i) - load64(b + 8 * i) - borrow
+        borrow = v.shr(63).bit_and(1)
+        store64(d + 8 * i, v.bit_and(BIG_MASK))
+    borrow
+
+fn ecv_add(c int, d int, a int, b int)
+    k := load64(c)
+    m := c + 32
+    mut carry := 0
+    for i in 0..k
+        v := load64(a + 8 * i) + load64(b + 8 * i) + carry
+        store64(d + 8 * i, v.bit_and(BIG_MASK))
+        carry = v.shr(BIG_BITS)
+    if carry != 0 or ecv_cmp(d, m, k) >= 0
+        ecv_sub_raw(d, d, m, k)
+
+fn ecv_sub(c int, d int, a int, b int)
+    k := load64(c)
+    m := c + 32
+    mut borrow := 0
+    for i in 0..k
+        v := load64(a + 8 * i) - load64(b + 8 * i) - borrow
+        borrow = v.shr(63).bit_and(1)
+        store64(d + 8 * i, v.bit_and(BIG_MASK))
+    if borrow != 0
+        mut carry := 0
+        for i in 0..k
+            w := load64(d + 8 * i) + load64(m + 8 * i) + carry
+            store64(d + 8 * i, w.bit_and(BIG_MASK))
+            carry = w.shr(BIG_BITS)
+
+## `d = a * b / R mod m` (CIOS); `d` may be `a` or `b`.
+fn ecv_mul(c int, d int, a int, b int)
+    k := load64(c)
+    minv := load64(c + 8)
+    m := c + 32
+    t := c + 32 + 24 * k
+    tk := t + 8 * k
+    for i in 0..k + 1
+        store64(t + 8 * i, 0)
+    kb := 8 * k
+    for i in 0..k
+        ai := load64(a + 8 * i)
+        s0 := load64(t) + ai * load64(b)
+        mi := (s0 * minv).bit_and(BIG_MASK)
+        mut carry := (s0 + mi * load64(m)).shr(BIG_BITS)
+        mut o := 8
+        while o < kb
+            v := load64(t + o) + ai * load64(b + o) + mi * load64(m + o) + carry
+            store64(t + o - 8, v.bit_and(BIG_MASK))
+            carry = v.shr(BIG_BITS)
+            o += 8
+        w := load64(tk) + carry
+        store64(tk - 8, w.bit_and(BIG_MASK))
+        store64(tk, w.shr(BIG_BITS))
+    if load64(tk) != 0 or ecv_cmp(t, m, k) >= 0
+        ecv_sub_raw(d, t, m, k)
+    else
+        ecv_copy(d, t, k)
+
+## The bit `i` of `a`.
+fn ecv_bit(a int, i int) bool
+    load64(a + 8 * (i / BIG_BITS)).shr(i % BIG_BITS).bit_and(1) == 1
+
+## The number of significant bits of `a`.
+fn ecv_bits(a int, k int) int
+    mut i := k - 1
+    while i >= 0
+        x := load64(a + 8 * i)
+        if x != 0
+            mut n := 0
+            mut y := x
+            while y != 0
+                n += 1
+                y = y.shr(1)
+            return i * BIG_BITS + n
+        i -= 1
+    0
+
+## `d = a^(m - 2)`: the inverse of a nonzero residue `a` (`d` is not `a`).
+fn ecv_inv(c int, d int, a int)
+    k := load64(c)
+    e := ecv_temp(c, 10)
+    ecv_copy(e, c + 32, k)
+    store64(e, load64(e) - 2)
+    ecv_copy(d, c + 32 + 16 * k, k)
+    mut i := ecv_bits(e, k) - 1
+    while i >= 0
+        ecv_mul(c, d, d, d)
+        if ecv_bit(e, i)
+            ecv_mul(c, d, d, a)
+        i -= 1
+
+# ---- points: x, y, z at p, p + 8k, p + 16k ----
+
+## `r = 2 p` (dbl-2001-b); `r` may be `p`.
+fn ecv_dbl(c int, r int, p int)
+    k := load64(c)
+    w := 8 * k
+    if ecv_is_zero(p + 2 * w, k)
+        ecv_copy(r, p, 3 * k)
+        return
+    x := p
+    y := p + w
+    z := p + 2 * w
+    t0 := ecv_temp(c, 0)
+    t1 := ecv_temp(c, 1)
+    t2 := ecv_temp(c, 2)
+    t3 := ecv_temp(c, 3)
+    t4 := ecv_temp(c, 4)
+    t5 := ecv_temp(c, 5)
+    t6 := ecv_temp(c, 6)
+    ecv_mul(c, t0, z, z)
+    ecv_mul(c, t1, y, y)
+    ecv_mul(c, t2, x, t1)
+    ecv_sub(c, t4, x, t0)
+    ecv_add(c, t5, x, t0)
+    ecv_mul(c, t3, t4, t5)
+    ecv_add(c, t4, t3, t3)
+    ecv_add(c, t3, t4, t3)
+    ecv_add(c, t4, t2, t2)
+    ecv_add(c, t4, t4, t4)
+    ecv_add(c, t5, t4, t4)
+    ecv_mul(c, t6, t3, t3)
+    ecv_sub(c, t6, t6, t5)
+    ecv_add(c, t5, y, z)
+    ecv_mul(c, t5, t5, t5)
+    ecv_sub(c, t5, t5, t1)
+    ecv_sub(c, t5, t5, t0)
+    ecv_sub(c, t4, t4, t6)
+    ecv_mul(c, t4, t3, t4)
+    ecv_mul(c, t1, t1, t1)
+    ecv_add(c, t1, t1, t1)
+    ecv_add(c, t1, t1, t1)
+    ecv_add(c, t1, t1, t1)
+    ecv_sub(c, t4, t4, t1)
+    ecv_copy(r, t6, k)
+    ecv_copy(r + w, t4, k)
+    ecv_copy(r + 2 * w, t5, k)
+
+## `r = p + q` (add-2007-bl); `r` may be `p` or `q`.
+fn ecv_add_pt(c int, r int, p int, q int)
+    k := load64(c)
+    w := 8 * k
+    if ecv_is_zero(p + 2 * w, k)
+        ecv_copy(r, q, 3 * k)
+        return
+    if ecv_is_zero(q + 2 * w, k)
+        ecv_copy(r, p, 3 * k)
+        return
+    z1 := p + 2 * w
+    z2 := q + 2 * w
+    t0 := ecv_temp(c, 0)
+    t1 := ecv_temp(c, 1)
+    t2 := ecv_temp(c, 2)
+    t3 := ecv_temp(c, 3)
+    t4 := ecv_temp(c, 4)
+    t5 := ecv_temp(c, 5)
+    t6 := ecv_temp(c, 6)
+    t7 := ecv_temp(c, 7)
+    t8 := ecv_temp(c, 8)
+    t9 := ecv_temp(c, 9)
+    ecv_mul(c, t0, z1, z1)
+    ecv_mul(c, t1, z2, z2)
+    ecv_mul(c, t2, p, t1)
+    ecv_mul(c, t3, q, t0)
+    ecv_mul(c, t4, p + w, z2)
+    ecv_mul(c, t4, t4, t1)
+    ecv_mul(c, t5, q + w, z1)
+    ecv_mul(c, t5, t5, t0)
+    ecv_sub(c, t6, t3, t2)
+    ecv_sub(c, t7, t5, t4)
+    if ecv_is_zero(t6, k)
+        if ecv_is_zero(t7, k)
+            ecv_dbl(c, r, p)
+        else
+            ecv_set_small(r, 0, k)
+            ecv_set_small(r + w, 0, k)
+            ecv_set_small(r + 2 * w, 0, k)
+        return
+    ecv_add(c, t3, t6, t6)
+    ecv_mul(c, t3, t3, t3)
+    ecv_mul(c, t5, t6, t3)
+    ecv_add(c, t7, t7, t7)
+    ecv_mul(c, t3, t2, t3)
+    ecv_mul(c, t2, t7, t7)
+    ecv_sub(c, t2, t2, t5)
+    ecv_add(c, t8, t3, t3)
+    ecv_sub(c, t2, t2, t8)
+    ecv_sub(c, t8, t3, t2)
+    ecv_mul(c, t8, t7, t8)
+    ecv_mul(c, t4, t4, t5)
+    ecv_add(c, t4, t4, t4)
+    ecv_sub(c, t8, t8, t4)
+    ecv_add(c, t9, z1, z2)
+    ecv_mul(c, t9, t9, t9)
+    ecv_sub(c, t9, t9, t0)
+    ecv_sub(c, t9, t9, t1)
+    ecv_mul(c, t9, t9, t6)
+    ecv_copy(r, t2, k)
+    ecv_copy(r + w, t8, k)
+    ecv_copy(r + 2 * w, t9, k)
+
+## `r = u1 * g + u2 * q` by interleaved double-and-add (`r` is a point of
+## three numbers; `gq` is `g + q`).
+fn ecv_double_mul(c int, r int, g int, u1 int, u2 int, q int)
+    k := load64(c)
+    gq := alloc_raw(24 * k + 8, KIND_BYTES)
+    ecv_add_pt(c, gq, g, q)
+    ecv_set_small(r, 0, k)
+    ecv_set_small(r + 8 * k, 0, k)
+    ecv_set_small(r + 16 * k, 0, k)
+    b1 := ecv_bits(u1, k)
+    b2 := ecv_bits(u2, k)
+    mut i := (if b1 > b2 then b1 else b2) - 1
+    while i >= 0
+        ecv_dbl(c, r, r)
+        a := ecv_bit(u1, i)
+        b := ecv_bit(u2, i)
+        if a and b
+            ecv_add_pt(c, r, r, gq)
+        elif a
+            ecv_add_pt(c, r, r, g)
+        elif b
+            ecv_add_pt(c, r, r, q)
+        i -= 1
+
+## The limbs `a` (tls_big.ail list) into `k` words at `d`.
+fn ecv_load(d int, a List[int])
+    for i in 0..a.len()
+        store64(d + 8 * i, a[i])
+
+## `d` as a number of the fixed-limb context `c` in Montgomery form.
+fn ecv_to(c int, d int, a int)
+    k := load64(c)
+    ecv_mul(c, d, a, c + 32 + 8 * k)
+
+fn ecv_from(c int, d int, a int)
+    k := load64(c)
+    one := ecv_temp(c, 11)
+    ecv_set_small(one, 1, k)
+    ecv_mul(c, d, a, one)
