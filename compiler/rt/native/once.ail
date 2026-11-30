@@ -1,0 +1,88 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Process-wide constants (conc.par.25, ADR 1398): `once.set(name, v)` records
+## an `int` under a name once, and `once.get(name)` reads it from anywhere,
+## a `par` body included. The table is 64 entries of 64 bytes (the state, 2 once
+## the value is published; the value; the name's length; the name, at most 40
+## bytes) in a page of its own, made on first use.
+
+# The heap state word that holds the table's address.
+ONCE_TAB := 484
+ONCE_MAX := 64
+ONCE_NAME := 40
+
+fn once_table() int
+    m := heap_state()
+    p := atomic_load(m + 8 * ONCE_TAB)
+    if p == 0
+        q := sys_mmap(4096)
+        if q < 0
+            os_usage_trap("conc.par.25", "no memory for a process-wide constant")
+        atomic_cas(m + 8 * ONCE_TAB, 0, q)
+        p = atomic_load(m + 8 * ONCE_TAB)
+    p
+
+## Whether entry `e` is published under the `n` bytes at `a`.
+fn once_is(e int, a int, n int) bool
+    if load64(e + 16) != n
+        return false
+    for i in 0..n
+        if load8(e + 24 + i) != load8(a + 16 + i)
+            return false
+    true
+
+## The entry of the name, or the first free one, or -1 when the table is full.
+fn once_find(t int, a int, n int) int
+    for i in 0..ONCE_MAX
+        e := t + 64 * i
+        if atomic_load(e) == 0
+            return e
+        if once_is(e, a, n)
+            return e
+    0 - 1
+
+fn once_check_name(name str)
+    n := load64(str_addr(name))
+    if n == 0 or n > ONCE_NAME
+        os_usage_trap("conc.par.25", "a constant's name is 1 to 40 bytes")
+
+## `once.set(name, v)`: the first set of a name publishes `v`; a set of the same
+## value again does nothing; a set of another value traps (conc.par.25).
+fn once_set(name str, v int)
+    once_check_name(name)
+    t := once_table()
+    a := str_addr(name)
+    n := load64(a)
+    lock(global(ALLOC_LOCK))
+    e := once_find(t, a, n)
+    if e < 0
+        unlock(global(ALLOC_LOCK))
+        os_usage_trap("conc.par.25", "more than 64 process-wide constants")
+    if atomic_load(e) == 0
+        store64(e + 8, v)
+        store64(e + 16, n)
+        for i in 0..n
+            store8(e + 24 + i, load8(a + 16 + i))
+        atomic_store(e, 2)
+        unlock(global(ALLOC_LOCK))
+        return
+    old := load64(e + 8)
+    unlock(global(ALLOC_LOCK))
+    if old != v
+        os_usage_trap("conc.par.25", "the constant `{name}` is already set to {old}")
+
+## `once.get(name)`: the value, or a trap when the name was never set.
+fn once_get(name str) int
+    once_check_name(name)
+    t := once_table()
+    a := str_addr(name)
+    n := load64(a)
+    for i in 0..ONCE_MAX
+        e := t + 64 * i
+        if atomic_load(e) != 2
+            break
+        if once_is(e, a, n)
+            return load64(e + 8)
+    os_usage_trap("conc.par.25", "the constant `{name}` is not set")
+    0
