@@ -1277,7 +1277,7 @@ fn Plan.packbufs(mut self, name str, cols int, group int) DevPack
         xs: self.zero("{name}.xs", groups * 4),
     )
 
-## A product with the fused fold of std.gpu.21: the integer sums, then one thread a row folds them, adds the bias and
+## A product with the fused fold of std.gpu.21: the integer sums, then one threadgroup a row folds them, adds the bias and
 ## the residual `res` (-1: none).
 fn Plan.product(mut self, m DevMat, p DevPack, out int, group int, planes int, res int)
     groups := m.cols / group
@@ -1304,8 +1304,8 @@ fn Plan.product(mut self, m DevMat, p DevPack, out int, group int, planes int, r
             out,
         ],
         [groups, tw, planes, if m.bias >= 0 then 1 else 0, if res >= 0 then 1 else 0],
-        m.rows,
-        0,
+        m.rows * 32,
+        32,
     )
 
 ## `Plan.tlayer` with the fused jobs.
@@ -1353,8 +1353,8 @@ fn Plan.flayer(
         "rms_pack_f32",
         [xb, ln1, p1.xt, p1.sx, p1.xs],
         [c.dim, eb, c.group, lim, pl],
-        32,
-        32,
+        c.dim,
+        c.group,
     )
     self.product(mqkv, p1, qkv, c.group, pl, -1)
     self.step(
@@ -1388,8 +1388,8 @@ fn Plan.flayer(
         "attn_sum_pack_f32",
         [fast, p2.xt, p2.sx, p2.xs],
         [maxn, c.hd, maxn, c.group, lim, pl],
-        c.dim / c.group,
-        0,
+        c.dim,
+        c.group,
     )
     self.product(mo, p2, x2, c.group, pl, xb)
     p3 := self.packbufs("{pre}p3", c.dim, c.group)
@@ -1398,8 +1398,8 @@ fn Plan.flayer(
         "rms_pack_f32",
         [x2, ln2, p3.xt, p3.sx, p3.xs],
         [c.dim, eb, c.group, lim, pl],
-        32,
-        32,
+        c.dim,
+        c.group,
     )
     self.product(mgu, p3, gu, c.group, pl, -1)
     p4 := self.packbufs("{pre}p4", c.ffn, c.group)
@@ -1408,8 +1408,8 @@ fn Plan.flayer(
         "swiglu_pack_f32",
         [gu, p4.xt, p4.sx, p4.xs],
         [c.ffn, c.group, lim, pl],
-        c.ffn / c.group,
-        0,
+        c.ffn,
+        c.group,
     )
     self.product(md, p4, out, c.group, pl, x2)
     out
@@ -1476,8 +1476,8 @@ fn make_token(tc TokCfg) Token
             "rms_pack_f32",
             [xb, lnb, ph.xt, ph.sx, ph.xs],
             [c.dim, rc[1], c.group, pack_lim(c.group), tc.planes],
-            32,
-            32,
+            c.dim,
+            c.group,
         )
         p.product(mh, ph, logits, c.group, tc.planes, -1)
     else
