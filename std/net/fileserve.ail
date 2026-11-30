@@ -11,6 +11,7 @@
 use std.fs
 use std.path
 use std.time.date
+use std.url
 
 ## http.file.2: content types by extension.
 TYPES := {
@@ -201,8 +202,15 @@ pub fn answer(method str, rel str, root str, headers Map[str, str], opts Options
         return refuse(405, "method not allowed", {"allow": "GET, HEAD"})
     # http.file.1: nothing that can leave `root`.
     mut file := root
-    for seg in rel.split("/")
-        if seg == ".." or seg.contains("\\") or seg.contains(":")
+    for sent in rel.split("/")
+        # A segment is percent-decoded first, so `a%20b.txt` names `a b.txt`; the checks are on the decoded name,
+        # where `%2e%2e` is `..` and `%2f` a `/`.
+        seg := url.decode(sent) else return refuse(404, "not found", Map[str, str]())
+        if seg == ".."
+            or seg.contains("\\")
+            or seg.contains(":")
+            or seg.contains("/")
+            or seg.contains("\0")
             return refuse(403, "forbidden", Map[str, str]())
         if seg != "" and seg != "."
             file = path.join(file, seg)

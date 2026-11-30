@@ -144,7 +144,7 @@ scans its stack. In a program that may start threads, each turn of a loop in
 program code is a stop point, except a counted loop of at most 4,096 turns
 (the loop around it, if any, stops); recursion that never allocates is not,
 and delays a collection until it allocates or loops. *(ADR 0562, ADR 0563,
-ADR 1351)*
+ADR 1368)*
 
 **mem.gc.3** — [definitional] A scalar that happens to look like a heap address
 can keep a block alive. The cost is memory, never correctness, and a program
@@ -207,6 +207,27 @@ fn main()
             r.push(i + j)
         rows.push(r)
     print("{rows.len()} {rows[399][1299]}")    # 400 1698
+```
+
+**mem.gc.7** — [definitional] A string whose block is 232 bytes or fewer
+(header word included) comes from classes of its own, kept in pages of their own
+on the native targets other than Windows. The collector records that such a
+string is reachable in a table beside the heap and never reads or writes the
+string, so a collection costs nothing per live string beyond the pointer to it.
+Nothing a program observes changes except its run time and memory use; the leak
+report (`mem.tune.1`) and `AIL_GC_VERIFY` allocate strings in the ordinary
+classes. *(ADR 1363)*
+
+```ail rules=mem.gc.7
+fn main()
+    mut names := List[str]()
+    for i in 0..2000
+        names.push("name {i}")
+    for i in 0..200000
+        junk := "{i}"                      # short-lived: never kept
+        if junk.len() > 99
+            names.push(junk)
+    print("{names.len()} {names[1999]}")   # 2000 name 1999
 ```
 
 ## What a program may not rely on

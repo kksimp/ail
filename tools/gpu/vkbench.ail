@@ -1,0 +1,53 @@
+## Timing of the Vulkan host (std.gpu.22) next to the default device (Metal on macOS): the `block_u4i8` kernel on a weight matrix,
+## and the soft-binary64 SwiGLU and RMSNorm ops. Run by tools/gpu/vk-mac.sh; prints one line for each measurement.
+use std.gpu
+use std.gpu.decode
+use std.time
+
+fn weights(rows int, rb int) bytes
+    bytes.from_list([((i * 37 + 11) % 256).to_u8() for i in 0..rows * rb])
+
+fn vals(n int) List[float]
+    [((i * 37 + 11) % 101).to_float() / 50.0 - 1.0 for i in 0..n]
+
+fn bench(label str, dev gpu.Device) ! gpu.GpuError
+    rows := 2048
+    rb := 4096
+    g := 32
+    w := dev.upload(weights(rows, rb))?
+    x := dev.upload(
+        bytes.from_list([((i * 53 + 7) % 256).to_u8() for i in 0..2 * rb]).block_i8(2 * rb),
+    )?
+    out := dev.buffer(rows * (rb / g) * 4)?
+    p := dev.u4i8_pipeline()?
+    job := gpu.u4i8_job(p, w, x, out, rb, g, 0, rows, 1)
+    dev.run_all([job])?
+    t0 := time.mono_ns()
+    for i in 0..20
+        dev.run_all([job])?
+    ms := (time.mono_ns() - t0).to_float() / 20000000.0
+    print("{label} {dev.name()} u4i8 {rows}x{rb}: {ms} ms per run")
+    if dev.vulkan()
+        dev.force_soft_f64()
+    ops := decode.open(dev)?
+    n := 4096
+    a := dev.buffer(8 * n)?
+    b := dev.buffer(8 * n)?
+    c := dev.buffer(8 * n)?
+    a.write_f64(vals(n))
+    b.write_f64(vals(n))
+    for rep in 0..2
+        t1 := time.mono_ns()
+        for i in 0..5
+            dev.run_all([ops.swiglu(a, b, c, n)])?
+        print("{label} ops swiglu {n}: {(time.mono_ns() - t1).to_float() / 5000000.0} ms per run")
+        t2 := time.mono_ns()
+        for i in 0..5
+            dev.run_all([ops.rms(a, b, c, n, 0.000001, 1)])?
+        print("{label} ops rms {n}: {(time.mono_ns() - t2).to_float() / 5000000.0} ms per run")
+
+fn main() ! gpu.GpuError
+    d := gpu.open()?
+    bench("default", d)?
+    v := gpu.open_vulkan()?
+    bench("vulkan", v)?

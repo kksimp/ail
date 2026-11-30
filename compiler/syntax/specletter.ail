@@ -1,0 +1,35 @@
+## lex.str.7 (ADR 1356): a format specification that ends in the type letter of printf or Python (`{x:.2f}`,
+## `{n:5d}`, `{s:>8s}`) and is valid without it. AIL takes the type from the value, so the fix drops the letter;
+## `{n:d}` loses its `:` too.
+use ast
+use fix
+
+## Report the specification `line[colon + 1..close]` when dropping a final `f`, `d` or `s` makes it valid.
+fn Lexer.printf_spec_letter(mut self, line List[char], colon int, close int, line_no int) bool
+    if close - colon < 2
+        return false
+    letter := line[close - 1]
+    if letter != 'f' and letter != 'd' and letter != 's'
+        return false
+    rest := line[colon + 1..close - 1]
+    if rest.len() > 0 and parse_spec(rest) == none
+        return false
+    # `.2d` and `.2s` are not AIL's rounding, and `5f` is not a float form without its `.N`.
+    if rest.contains('.') != (letter == 'f')
+        return false
+    shown := line[colon + 1..close].join("")
+    kept := rest.join("")
+    to := if rest.len() == 0 then "no specification" else "`:{kept}`"
+    self.diag_fix(
+        "lex.str.7",
+        ast.Pos(line: line_no, col: colon + 2),
+        "invalid format specification `{shown}`: AIL has no type letter `{letter}`",
+        "the value's type decides the form: write {to}; `.N` rounds a `float`, a width pads (`\{n:>8}`, `\{n:08}`)",
+        fix.SPEC_LETTER_FIX,
+    )
+    from := if rest.len() == 0 then colon + 1 else close
+    self.attach([fix.delete(
+        ast.Pos(line: line_no, col: from),
+        ast.Pos(line: line_no, col: close + 1),
+    )])
+    true
