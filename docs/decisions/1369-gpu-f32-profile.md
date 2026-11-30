@@ -140,6 +140,15 @@ the others cost 25): one thread adds the 1,024 `exp32` values in order. `k32.att
 and their CPU reference does the same. It changes the numbers by the order of one sum, so it is a choice beside
 `Ops32.attn_fast`, not a replacement. Not measured yet.
 
+**Thirteenth run (2026-11-30, b084fdf5, then a patch on da6fd748).** With `attn_softmax16`: one digit 27.9 ms at
+position 255 (35.8 tokens a second) and 30.0 at 1023; three digits 49.6 and 51.1; bits equal. What is left is the weights
+(10.7 ms at the memory's rate) and the dispatches (about 8 ms for 339). A layer cannot be one or two dispatches: the
+threads of different threadgroups cannot wait for each other, a threadgroup has at most 1,024 threads, and a product
+needs hundreds of thousands, so each change of shape (a vector's sum, a product's rows, a head's positions) is a
+dispatch. Rejected by measurement: a head's scores, weights and value dots in one threadgroup of up to 1,024 threads
+(10 dispatches a layer in place of 12): 29.3 ms at position 255 and 36.3 at 1023 against 28.1 and 30.0, bits equal.
+Twelve threadgroups leave most of the GPU idle, and the saved dispatches are worth less than that.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.
