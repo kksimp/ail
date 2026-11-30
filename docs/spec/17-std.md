@@ -3948,6 +3948,27 @@ fn main() !
     print(bad.to_text())
 ```
 
+**std.bigint.11** — *(experimental)* `a.bit_and(b)`, `a.bit_or(b)`, `a.bit_xor(b)` and `a.bit_not()` act on the infinite
+two's complement form of the values: a negative number has an infinite run of one bits above its magnitude's complement,
+so `(-1).bit_and(x)` is `x` and `a.bit_not()` is `-a - 1`. The result is a `BigInt`. *(ADR 1387)*
+
+**std.bigint.12** — *(experimental)* `a.shl(n int) BigInt ! BigIntError` is `a * 2^n`, and `a.shr(n int) BigInt ! BigIntError` is
+`floor(a / 2^n)`, the arithmetic shift: a negative value rounds toward negative infinity, so `(-7).shr(3)` is `-1`. A
+negative `n` is the error `negative shift`. The limbs of a `BigInt` are decimal, so these convert the magnitude to
+32-bit words and back, one pass each; a pair of values that fit an `int` skips that for the operations of
+`std.bigint.11`. *(ADR 1387)*
+
+```ail rules=std.bigint.11,std.bigint.12
+use std.bigint
+
+fn main() !
+    a := bigint.parse("123456789012345678901234567890")?
+    print(a.bit_and(bigint.from_int(255)))      # 210
+    print(a.shl(10)?)                           # 126419751948641975194864197519360
+    print(bigint.from_int(-7).shr(3)?)          # -1
+    print(bigint.from_int(5).bit_not())         # -6
+```
+
 ## Command-line arguments: `std.args`
 
 **std.args.1** — `use std.args` provides the spec makers `flag(name, short,
