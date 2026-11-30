@@ -847,7 +847,17 @@ fn os_in_fill(rule str) bool
         b = alloc(OS_IN_SIZE, KIND_BYTES)
         store64(global(IN_BUF), b)
     while true
+        # Parked for the collector while the read waits for input (native-abi.md
+        # §10), as in a sleep or a network wait: a collection another thread
+        # asks for must not wait for a line to arrive. The buffer is allocated
+        # above, so nothing allocates between enter and leave.
+        multi := load64(global(MULTI)) != 0
+        mut parked := 0
+        if multi
+            parked = blocked_enter()
         r := os_read(0, b, OS_IN_SIZE)
+        if multi
+            blocked_leave(parked)
         if r == -4
             continue
         if r < 0 and r != -9
