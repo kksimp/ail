@@ -244,6 +244,11 @@ func readViews(onView: @escaping (String, String, Node) -> Void, onEnd: @escapin
             let title = obj["title"] as? String ?? "AIL"
             let focus = obj["focus"] as? String ?? ""
             let tree = decodeNode(obj["tree"])
+            // std.app.35: the size the app asks for, from the first view line.
+            if let z = obj["size"] as? [String: Any], let w = (z["w"] as? NSNumber)?.intValue, let h = (z["h"] as? NSNumber)?.intValue,
+               WindowSize.requested == nil {
+                WindowSize.requested = (w, h)
+            }
             DispatchQueue.main.async { onView(title, focus, tree) }
         }
         DispatchQueue.main.async { onEnd() }

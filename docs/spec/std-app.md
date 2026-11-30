@@ -269,6 +269,14 @@ height `h` at `y + (h - sans_line * size / 13) / 2` with no per-platform
 constant; `0` when the host does not say, and an app then uses its own
 constant. `event(kind)` makes it `0`. *(ADR 1034)*
 
+**std.app.35** — `trait App` has `size(self) WindowSize?` (default `none`);
+`struct WindowSize` is `w` and `h` (ints, points). When it is `some`, the
+`view` line carries `"size":{"w":W,"h":H}`. A host reads it from the first
+`view` line only and opens its window at that size (clamped to its minimum
+and to the screen); later lines never resize the window. The environment
+variable `AIL_APP_SIZE=WxH` overrides it. A host that cannot size its window
+ignores the field. *(ADR 1405)*
+
 **std.app.36** — `Op.StrSpaced(x, y, text, font, size, fg, bold, italic,
 underline, spacing)` is `Str` with `spacing` (float, points, may be negative)
 added after each grapheme (CSS `letter-spacing`). The host lays the run out as
@@ -562,6 +570,29 @@ fn main()
     print(spaced.to_json().to_text().contains("\"spacing\":1.5"))
     print(clip.to_json().to_text().contains("\"radii\":[8,8,0,0]"))
     print(app.outline(app.canvas("c", 0.0, 0.0, [clip, spaced, app.Op.Unclip])))
+```
+
+```ail rules=std.app.35
+use std.app
+
+## An app that asks for a 640 by 400 window.
+struct Sized
+    n int
+
+impl app.App for Sized
+    fn update(mut self, ev app.Event)
+        n += 1
+
+    fn view(self) app.Node
+        app.label("hi")
+
+    fn size(self) app.WindowSize?
+        app.WindowSize(w: 640, h: 400)
+
+fn main()
+    s := Sized(n: 0)
+    line := app.frame(s)
+    print(line.contains("\"size\":\{\"w\":640,\"h\":400}"))
 ```
 
 ```ail rules=std.app.26

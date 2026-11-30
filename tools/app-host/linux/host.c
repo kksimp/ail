@@ -8,6 +8,7 @@
 #include <gtk/gtk.h>
 #include <gdk/gdkkeysyms.h>
 #include <fontconfig/fontconfig.h>
+#include <pango/pangofc-fontmap.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -357,6 +358,9 @@ static void webfont_store(const char *id, const char *b64) {
                 FcChar8 *fam = NULL;
                 if (FcPatternGetString(set->fonts[0], FC_FAMILY, 0, &fam) == FcResultMatch && fam) {
                     FcConfigAppFontAddFile(NULL, (const FcChar8 *)path);
+                    /* Pango caches the font list: without this it never sees the added face (kksimp/ail#1862). */
+                    PangoFontMap *fm = pango_cairo_font_map_get_default();
+                    if (PANGO_IS_FC_FONT_MAP(fm)) pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(fm));
                     g_hash_table_replace(webfonts, g_strdup(id), g_strdup((const char *)fam));
                 }
             }
@@ -662,6 +666,8 @@ static void placeholder(cairo_t *cr, const Op *op) {
 static const char *cid(GtkWidget *w);
 static void surface_draw(cairo_t *cr, GtkWidget *wd);
 
+static void shot_arm(void);
+
 /* std.app.37: the clip rectangle with a circular radius per corner (tl, tr, br, bl). Radii that would
    overlap on a side are scaled down together, as CSS does. */
 static void clip_path(cairo_t *cr, const Op *op) {
@@ -689,6 +695,7 @@ static void clip_path(cairo_t *cr, const Op *op) {
 
 static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
     Node *n = data;
+    shot_arm();
     /* The canvas's own first fill is its background (so a dark app has no light flash); else the theme's. */
     gboolean painted = FALSE;
     for (int i = 0; i < n->nops && !painted; i++) {
@@ -1880,9 +1887,43 @@ static void show_pick(const JVal *obj) {
     gtk_widget_show(dlg);
 }
 
+/* `AIL_APP_SHOT=FILE.png` (kksimp/ail#1752): once the app has been idle (no protocol line and no draw) for
+   a moment, the window is written to FILE as a PNG; with `AIL_APP_SHOT_EXIT=1` the host then exits. */
+static guint shot_timer = 0;
+static gboolean shooting = FALSE;
+
+static gboolean shot_now(gpointer d) {
+    (void)d;
+    shot_timer = 0;
+    const char *path = g_getenv("AIL_APP_SHOT");
+    if (!path || !*path || !gtk_widget_get_realized(window)) return G_SOURCE_REMOVE;
+    int sf = gtk_widget_get_scale_factor(window), w = gtk_widget_get_allocated_width(window), h = gtk_widget_get_allocated_height(window);
+    cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w * sf, h * sf);
+    cairo_surface_set_device_scale(img, sf, sf);
+    cairo_t *cr = cairo_create(img);
+    shooting = TRUE;
+    gtk_widget_draw(window, cr);
+    shooting = FALSE;
+    cairo_destroy(cr);
+    cairo_status_t st = cairo_surface_write_to_png(img, path);
+    cairo_surface_destroy(img);
+    if (st != CAIRO_STATUS_SUCCESS) fprintf(stderr, "AIL App Host: cannot write %s\n", path);
+    const char *ex = g_getenv("AIL_APP_SHOT_EXIT");
+    if ((ex && !strcmp(ex, "1")) || st != CAIRO_STATUS_SUCCESS) gtk_main_quit();
+    return G_SOURCE_REMOVE;
+}
+
+static void shot_arm(void) {
+    if (shooting) return;
+    const char *path = g_getenv("AIL_APP_SHOT");
+    if (!path || !*path) return;
+    if (shot_timer) g_source_remove(shot_timer);
+    shot_timer = g_timeout_add(400, shot_now, NULL);
+}
+
 /* ---- Reading views from standard input (std.app.7) ---- */
 
-static gboolean first_view = TRUE, started = FALSE;
+static gboolean first_view = TRUE, started = FALSE, size_seen = FALSE, size_from_env = FALSE;
 
 static void handle_line(const char *line) {
     const char *p = line;
@@ -1923,6 +1964,12 @@ static void handle_line(const char *line) {
         }
         JVal *title = jget(obj, "title");
         hover_on = jflag(obj, "hover");
+        if (!size_seen) { /* the app's requested size, first view only; AIL_APP_SIZE wins */
+            size_seen = TRUE;
+            JVal *z = jget(obj, "size");
+            int zw = z ? (int)jnum(z, "w") : 0, zh = z ? (int)jnum(z, "h") : 0;
+            if (!size_from_env && zw >= 320 && zh >= 200 && zw <= 16384 && zh <= 16384) gtk_window_resize(GTK_WINDOW(window), zw, zh);
+        }
         Node *tree = decode_node(jget(obj, "tree"));
         show_view(title && title->kind == J_STR ? title->str : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
         if (!started) {
@@ -1933,6 +1980,7 @@ static void handle_line(const char *line) {
         }
     }
     jfree(obj);
+    if (!first_view) shot_arm();
 }
 
 static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
@@ -1982,7 +2030,14 @@ int main(int argc, char **argv) {
 
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "AIL");
-    gtk_window_set_default_size(GTK_WINDOW(window), 1000, 720);
+    int win_w = 1000, win_h = 720;
+    const char *sz = g_getenv("AIL_APP_SIZE"); /* WxH, in points (kksimp/ail#1752) */
+    if (sz) {
+        int sw, sh;
+        if (sscanf(sz, "%dx%d", &sw, &sh) == 2 && sw >= 320 && sh >= 200 && sw <= 16384 && sh <= 16384) { win_w = sw; win_h = sh; size_from_env = TRUE; }
+        else fprintf(stderr, "AIL App Host: AIL_APP_SIZE must be WIDTHxHEIGHT, at least 320x200; using 1000x720\n");
+    }
+    gtk_window_set_default_size(GTK_WINDOW(window), win_w, win_h);
     const char *icon = g_getenv("AIL_APP_ICON"); /* a PNG; run.sh sets it for Garlic */
     if (icon && *icon) gtk_window_set_icon_from_file(GTK_WINDOW(window), icon, NULL);
     GdkGeometry g = { .min_width = 320, .min_height = 200 };
