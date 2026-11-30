@@ -1,0 +1,52 @@
+# std.lane.14-16 lowered to vector code (ADR 1387, lane mixer): a weight row in a `List[u8]` loaded and stored in place, the
+# update `w = sat_add(w, mulhi(x, err))`, subtract and multiply, against the scalar model, and a list read after a store.
+fn model(w int, x int, e int) int
+    h := (x * e) >> 16
+    s := w + h
+    if s > 32767
+        return 32767
+    if s < -32768
+        return -32768
+    s
+
+fn lane_of(xs List[u8], at int, k int) int
+    v := xs[at + 2 * k].to_int() + 256 * xs[at + 2 * k + 1].to_int()
+    if v >= 32768 then v - 65536 else v
+
+fn step(mut xs List[u8], x lane.I16x16, e lane.I16x16, at int)
+    row := lane.I16x16.load_u8(xs, at)
+    row.sat_add(x.mulhi(e)).store_u8(mut xs, at)
+
+fn main()
+    mut xs := [((i * 37 + 11) % 256).to_u8() for i in 0..96]
+    xv := [(i * 331) % 4095 - 2047 for i in 0..16]
+    ev := [(i * 977) % 32001 - 16000 for i in 0..16]
+    x := lane.I16x16.from_list(xv)
+    e := lane.I16x16.from_list(ev)
+    mut bad := 0
+    for at in [0, 3, 32, 64]
+        mut want := List[int]()
+        for k in 0..16
+            want.push(model(lane_of(xs, at, k), xv[k], ev[k]))
+        step(mut xs, x, e, at)
+        # Read back through ordinary element reads, after the vector store.
+        for k in 0..16
+            if lane_of(xs, at, k) != want[k]
+                bad += 1
+    # The arithmetic forms against the scalar model, through a list.
+    a := lane.I16x16.from_list([1000, -1000, 32767, -32768, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    b := lane.I16x16.from_list([-1, 2, -3, 4, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300])
+    mut ys := [0.to_u8() for _ in 0..96]
+    a.wrapping_sub(b).store_u8(mut ys, 0)
+    a.sat_sub(b).store_u8(mut ys, 32)
+    a.wrapping_mul(b).store_u8(mut ys, 64)
+    print(lane.I16x16.load_u8(ys, 0).to_list())
+    print(lane.I16x16.load_u8(ys, 32).to_list())
+    print(lane.I16x16.load_u8(ys, 64).to_list())
+    print(lane.I32x8.from_list([2147483647, -2147483648, 100000, 7, 1, 2, 3, 4]).wrapping_sub(
+        lane.I32x8.from_list([-1, 1, 100000, 7, 1, 1, 1, 1]),
+    ).to_list())
+    print(lane.I32x8.from_list([65536, -3, 100000, 7, 1, 2, 3, 4]).wrapping_mul(
+        lane.I32x8.from_list([65536, 5, 100000, 7, 9, 9, 9, 9]),
+    ).to_list())
+    print("bad {bad}")
