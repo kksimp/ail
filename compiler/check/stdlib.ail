@@ -122,6 +122,8 @@ STD_FUNCTIONS := [
         "net",
         "connect",
         "connect_tls",
+        "connect_tls_within",
+        "connect_within",
         "get",
         "get_bytes",
         "listen",
@@ -138,6 +140,7 @@ STD_FUNCTIONS := [
         "request_bytes",
         "serve",
         "serve_tls",
+        "stats",
         "udp",
     ],
     ["os", "hostname", "signals"],
@@ -583,6 +586,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: u8_ptr)
     if key == "net.options"
         return StdSig(params: [], ret: self.std_struct("net.Options"))
+    if key == "net.stats"
+        return StdSig(params: [], ret: Ty.MapOf(key: text, value: Ty.Int))
     # std.net.25: a response whose body is read in pieces.
     if key == "net.open"
         return StdSig(
@@ -618,6 +623,11 @@ fn Checker.std_signature(self, module str, f str) StdSig
     if key == "net.connect" or key == "net.connect_tls"
         return StdSig(
             params: [text, Ty.Int],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
+        )
+    if key == "net.connect_within" or key == "net.connect_tls_within"
+        return StdSig(
+            params: [text, Ty.Int, Ty.Int],
             ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
         )
     # std.net.73, std.net.76 (ADR 1239): a UDP socket, and every address of a name.
