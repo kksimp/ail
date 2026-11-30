@@ -1,0 +1,43 @@
+# ADR 1412 (#1884 pts 1-2): what a fused fold that gathers the sums of 4 rows would pay, measured instead of argued. The sums of a
+# chunk of 128 rows of 48 groups, one token (the layout of `block_u4i8`, 8 bytes a sum): read one row after the other (the fold of
+# `vec_fold_mlx`: unit stride) and four rows at once with one group's sum from each (what a 4-row vector kernel reads: stride
+# `48 * 8` bytes, four streams). Both add the integers, so the loads are all that differs. Prints picoseconds a sum.
+# Run with `rows_fold.ail` (kernel, kernel + fold, `rows_u4i8`): the fold's share is the most a fused kernel can save.
+# `ail build tools/perfbench/micro/rows_gather.ail -o rows_gather && ./rows_gather`.
+use std.time
+
+fn main()
+    rows := 128
+    gpr := 48
+    for tw in [1, 4]
+        mut sums := List[int]()
+        for i in 0..rows * gpr * tw
+            sums.push((i * 7919) % 100003)
+        mut best_a := 1000000000000
+        mut best_b := 1000000000000
+        mut k := 0
+        for _rep in 0..200
+            t0 := time.mono_ns()
+            mut acc := 0
+            for r in 0..rows
+                for h in 0..gpr
+                    acc += sums[(r * gpr + h) * tw]
+            t1 := time.mono_ns()
+            mut a0 := 0
+            mut a1 := 0
+            mut a2 := 0
+            mut a3 := 0
+            mut r := 0
+            while r < rows
+                for h in 0..gpr
+                    a0 += sums[(r * gpr + h) * tw]
+                    a1 += sums[((r + 1) * gpr + h) * tw]
+                    a2 += sums[((r + 2) * gpr + h) * tw]
+                    a3 += sums[((r + 3) * gpr + h) * tw]
+                r += 4
+            t2 := time.mono_ns()
+            k += acc + a0 + a1 + a2 + a3
+            best_a = best_a.min(t1 - t0)
+            best_b = best_b.min(t2 - t1)
+        n := rows * gpr
+        print("tw {tw}: one row at a time {best_a * 1000 / n} ps a sum, four rows at once {best_b * 1000 / n} ps a sum ({k % 3})")
