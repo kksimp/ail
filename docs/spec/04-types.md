@@ -1613,7 +1613,10 @@ bytes of packed weights, `rb` a multiple of `g`) and `xt` made by `block_i8(2 * 
 `w[a..a + g].dot_u4i8(x[c..c + 2 * g])` for that token's `x`, and 0 for a lane past the last token. `out` is
 cleared and filled, and keeps its room for the next call; it must be mutable. `w` written as a slice of a variable or
 of a field is read in place, as for `type.bytes.19`, with no copy. A `g`, a row range, an `xt` or an output
-(more than 2^27 sums) that does not fit traps. *(ADR 1333)*
+(more than 2^27 sums) that does not fit traps. *(ADR 1333)* An `xt` of `6 * rb` bytes is also taken (and by
+`type.bytes.32` with `cx` empty): the three digit planes of one token, each made by `block_i8(2 * rb)` of one token, one
+after the other. The sums are those of the four lane form, plane `p` in lane `p` and lane 3 0, so `out` is `(r1 - r0) *
+(rb / g) * 4` long; the planes are read in one pass over the weights. *(ADR 1410)*
 
 ```ail rules=type.bytes.24
 fn main()

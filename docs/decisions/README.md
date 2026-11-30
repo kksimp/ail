@@ -1181,3 +1181,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1399](1399-tensor-f32-from-bytes.md) | `tensor.from_f32_le(b, shape)`: a `Tensor[f32]` from `bytes` in one copy (`std.tensor.26`), experimental *(delegated)* | Accepted | 2026-11-30 |
 | [1400](1400-fs-map-shared-and-will-need-ranges.md) | `fs.map_shared(path, len)` and `fs.will_need_ranges(view, ranges)` for mapped caches (`std.fs.56`), experimental *(delegated)* | Accepted | 2026-11-30 |
 | [1409](1409-rows-u4i8-bf16.md) | `rows_u4i8_bf16`: the fold of `rows_u4i8` with bfloat16 scales and biases *(delegated)* | Accepted | 2026-11-30 |
+| [1410](1410-block-u4i8-three-planes.md) | `block_u4i8` with the three digit planes of one token: one pass over the weights *(delegated)* | Accepted | 2026-11-30 |
