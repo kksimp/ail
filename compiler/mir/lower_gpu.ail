@@ -136,6 +136,15 @@ fn Lower.try_gpu_comp(
                 _ => return none
         _ => return none
 
+## A marked comprehension the compiler does not offload says why, once, as a warning of the build (std.gpu.41); an
+## unmarked one under `--accel` stays silent.
+fn Lower.gpu_decline(mut self, marked bool, pos ast.Pos, why str) Val?
+    if marked
+        note := "{self.file_paths[self.file]}:{pos.line}:{pos.col}: warning[std.gpu.41]: this comprehension is not offloaded: {why}"
+        if not self.tk.notes.contains(note)
+            self.tk.notes.push(note)
+    none
+
 fn Lower.gpu_offload(
     mut self,
     f ast.FnDecl,
@@ -149,37 +158,71 @@ fn Lower.gpu_offload(
     as_vec bool,
     need str,
 ) Val?
+    marked := need != "" or as_vec
+    mark_name := if need == "int" then "gpu.offload_int" else "gpu.offload"
     if args.len() != f.params.len() or f.params.is_empty()
-        return none
+        return self.gpu_decline(
+            marked,
+            pos,
+            "`{f.name}` is called with a different number of arguments than it has parameters, or has none",
+        )
     mut loop_param := ""
     for i in 0..args.len()
         if not plain_arg(args[i].value) or args[i].label != none or args[i].mutable
-            return none
+            return self.gpu_decline(
+                marked,
+                pos,
+                "an argument of `{f.name}` is not a name, a field, a number or `v.as_list()`, or is labelled or `mut`",
+            )
         match args[i].value
             Name(n, _) =>
                 if n == c.var
                     loop_param = f.params[i].name
             _ => continue
     if loop_param.is_empty()
-        return none
-    ret := f.ret else return none
+        return self.gpu_decline(
+            marked,
+            pos,
+            "no argument of `{f.name}` is the loop variable `{c.var}` by itself",
+        )
+    ret := f.ret else return self.gpu_decline(marked, pos, "`{f.name}` returns nothing")
     rname := msl.type_name(ret)
     if rname != "float" and rname != "int"
-        return none
+        return self.gpu_decline(
+            marked,
+            pos,
+            "`{f.name}` returns `{rname}`; a kernel returns a `float` or an `int`",
+        )
     if as_vec and rname != "float"
-        return none
+        return self.gpu_decline(marked, pos, "`gpu.vec` takes a function that returns a `float`")
     if need != "" and rname != need
-        return none
+        return self.gpu_decline(
+            marked,
+            pos,
+            "`{f.name}` returns `{rname}`, but the call is `{mark_name}`",
+        )
     kernel := msl.kernel_decls("k_{f.name}", f, loop_param, self.struct_decls())
     if not kernel.ok
-        return none
+        return self.gpu_decline(
+            marked,
+            pos,
+            "`{f.name}` is outside the kernel subset: {kernel.why}",
+        )
     for p in kernel.params
         if p.kind == "in" or p.kind == "out"
             if p.ty != "float" and p.ty != "int"
-                return none
+                return self.gpu_decline(
+                    marked,
+                    pos,
+                    "the list `{p.name}` holds `{p.ty}`; a kernel reads lists of `float` or `int`",
+                )
         elif p.kind == "scalar"
             if p.ty != "int" and p.ty != "float"
-                return none
+                return self.gpu_decline(
+                    marked,
+                    pos,
+                    "the scalar `{p.name}` is a `{p.ty}`; a kernel takes `int` and `float`",
+                )
     # The host call: begin, one argument per kernel parameter in order, run.
     n := self.lower_expr(hi, none) else return none
     src := str_value(kernel.source)
@@ -343,7 +386,7 @@ fn Lower.gpu_offload(
 fn Lower.try_gpu_vec(mut self, args List[ast.Arg], pos ast.Pos, want Ty?) Val?
     if self.gpu_busy or self.is_rt or not gpu_marked_allowed() or args.len() != 1
         return none
-    self.gpu_vec_comp(args[0].value, pos, want, true, "")
+    self.gpu_marked(args[0].value, pos, want, true, "")
 
 ## `gpu.offload([f(..) par for r in 0..n])` and `gpu.offload_int(..)` (std.gpu.40 and std.gpu.41): this one comprehension is offloaded as
 ## `--accel` offloads every one, and it is the only one under `--accel=marked`. `need` is the result type the call names
@@ -351,7 +394,19 @@ fn Lower.try_gpu_vec(mut self, args List[ast.Arg], pos ast.Pos, want Ty?) Val?
 fn Lower.try_gpu_offload(mut self, args List[ast.Arg], pos ast.Pos, want Ty?, need str) Val?
     if self.gpu_busy or self.is_rt or not gpu_marked_allowed() or args.len() != 1
         return none
-    self.gpu_vec_comp(args[0].value, pos, want, false, need)
+    self.gpu_marked(args[0].value, pos, want, false, need)
+
+## `gpu_vec_comp` for a marked comprehension: when the compiler has no reason of its own, the shape of the argument is wrong.
+fn Lower.gpu_marked(mut self, e ast.Expr, pos ast.Pos, want Ty?, as_vec bool, need str) Val?
+    before := self.tk.notes.len()
+    out := self.gpu_vec_comp(e, pos, want, as_vec, need)
+    if out == none and self.tk.notes.len() == before
+        self.gpu_decline(
+            true,
+            pos,
+            "the argument is not `[f(..) par for r in 0..n]`: one `par for` over `0..n` with `n` a name, a field or a number, no `if`, and the element a call of a function by name",
+        )
+    out
 
 fn Lower.gpu_vec_comp(mut self, e ast.Expr, pos ast.Pos, want Ty?, as_vec bool, need str) Val?
     match e
