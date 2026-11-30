@@ -459,16 +459,25 @@ token): `Ops32.rope` per token. *(ADR 1370)*
 **std.gpu.31** — `Prefill32.kv_append(qkv, kc, vc, pos0, w, off, stride, ntok)` writes the keys (`qkv[t * stride + off ..]`) and values
 (`w` numbers later) of the batch as halves at positions `pos0 + t` of the position-major caches: `Kernels32.kv_append_at` per token. *(ADR 1370)*
 
-**std.gpu.32** to **std.gpu.35** — `Prefill32.attn(q, kc, vc, scratch, out, pos0, ntok, nh, nkv, hd, qstride, scale_bits)` returns
+**std.gpu.32** — `Prefill32.attn(q, kc, vc, scratch, out, pos0, ntok, nh, nkv, hd, qstride, scale_bits)` returns
 the four jobs of causal attention (scores, softmax, blocks, sums) of the ops of `Ops32.attn_fast`, token `t` attending
 positions `0 .. pos0 + t` of the caches (its own included, so the keys and values of the batch are appended first). The
 scratch holds `ntok * nh * (maxn + hd * nb)` floats with `maxn = pos0 + ntok` and `nb = (maxn + 15) / 16`; the sums are
 `out[t * nh * hd ..]`. The grids are sized for `maxn` and the threads past a token's length do nothing. *(ADR 1370)*
 
+**std.gpu.33** — The first job of `Prefill32.attn` gives the scores: for each token, head and position it attends, the dot
+of the query with the cached key, times `scale_bits` read as an f32, as `Ops32.attn_fast` computes them. *(ADR 1370)*
+
+**std.gpu.34** — The second job of `Prefill32.attn` is the softmax of each token's and head's scores over the positions it
+attends; the third combines the values in blocks of 16 positions, as `Ops32.attn_fast` does. *(ADR 1370)*
+
+**std.gpu.35** — The fourth job of `Prefill32.attn` sums the blocks of each token and head into `out`, in the order of
+`Ops32.attn_fast`, so the result is bit-equal to decoding the tokens one at a time. *(ADR 1370)*
+
 **std.gpu.36** — `Prefill32.swiglu(gu, out, n, ntok)` is `Kernels32.swiglu_at` for each token of the stacked gate and up product
 (`2 * n` numbers a token). *(ADR 1370)*
 
-```ail rules=std.gpu.27,std.gpu.28,std.gpu.29,std.gpu.30,std.gpu.31,std.gpu.32,std.gpu.36 norun
+```ail rules=std.gpu.27,std.gpu.28,std.gpu.29,std.gpu.30,std.gpu.31,std.gpu.32,std.gpu.33,std.gpu.34,std.gpu.35,std.gpu.36 norun
 use std.gpu
 use std.gpu.decode
 use std.gpu.layer
