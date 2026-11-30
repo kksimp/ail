@@ -395,7 +395,9 @@ fn Lower.body_place_tail(self, body List[ast.Stmt], any_name bool) bool
 ## stored element `get`, `first` or `last` hands out, through `?` or `else` (own.val.1).
 fn aliases_place(e ast.Expr) bool
     match e
-        Name | Index | Member => true
+        # `xs[a..b]` is a new list (lower_slice copies it, deep when needed): nothing to copy again (#1882).
+        Index(_, ix, _) => not is_range(ix)
+        Name | Member => true
         Try(x, _, _) => aliases_place(x)
         OrElse(x, _, _) => aliases_place(x)
         Method(_, name, _, _) => name == "get" or name == "first" or name == "last"
