@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** Standard library, speed
 - **Spec rules:** std.bigint.11, std.bigint.12, std.unicode.19, std.lane.14, std.lane.15, std.lane.16
-- **Issues:** ail#1808, ail#1811, ail#1839, ail#1816; ail#1809 and ail#1837 examined (below)
+- **Issues:** ail#1808, ail#1811, ail#1839, ail#1816; ail#1837 fixed; ail#1809 examined (below)
 
 ## Decision
 
@@ -17,7 +17,7 @@
 ## Examined, no change
 
 - **ail#1809 (`net.Options.data`).** `data` is already sent: `net.request` takes it when it is not empty (std.net.16) on HTTP/1.1 and HTTP/2, and a local server received the four bytes `ff fe 00 80`. The header comment of `net_http.ail` still said it was not built; the comment is corrected.
-- **ail#1837 (macOS arm64 `file.append("/dev/stdout")`).** The same program does not fault on Linux x86-64 or on aarch64-linux under qemu. The fault needs a Mac to find; a probe is in the project files.
+- **ail#1837 (`file.append` on a write-only file or `/dev/stdout`).** Two faults, found as a non-root user on a mode-0200 file on Linux. First, `fs.metadata` opened the path for reading to `fstat` it, so a path that can be written but not read failed with a permission error; it now uses `stat` (Linux, macOS) and no open. Second, when `?` left a function with a live `unique` local, the release (here `Writer.drop`, which runs a fallible `flush`) ran over the pending error and lost it, so the caller's `else` did not run and the caller used a null writer. A failing `?`, `return` of a failing call and `return` of an error now set the pending error aside while the open blocks' `defer`s and releases run, and restore it after (`drop_keeps_err` test). Windows still opens for `fstat`.
 
 ## Rejected alternatives
 

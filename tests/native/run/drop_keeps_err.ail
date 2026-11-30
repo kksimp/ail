@@ -1,0 +1,29 @@
+# A `?` failure keeps its error while a fallible Drop runs (ADR 1387, err.prop.1).
+error struct Boom "boom"
+error struct Other "other"
+
+unique struct H
+    fd int
+
+fn flush_fails() ! Other
+    return Other()
+
+impl Drop for H
+    fn drop(mut self)
+        flush_fails() else err
+            print("drop {self.fd} saw {err}")
+
+fn fails() int ! Boom
+    return Boom()
+
+fn open(n int) H ! Boom
+    mut h := H(fd: n)
+    m := fails()?
+    h.fd = m
+    h
+
+fn main()
+    h := open(3) else
+        print("caught")
+        return
+    print(h.fd)
