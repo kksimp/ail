@@ -294,81 +294,6 @@ fn dp1_g32(mut a Asm, k int, acc int, pf bool)
     a.lsdot(acc, 24, 19)
     a.lsdot(acc, 25, 21)
 
-## Four rows of `rt.vec_blk_u4i8_1_dp` for groups of 32 bytes at once, the activations of a group loaded once for the four rows
-## (6 loads a row-group fall to 3). x9 to x12 are the four rows' weights (x13 = a row's bytes), x2 to x5 their outputs
-## (x14 = a row's output bytes), x1 the activations. Four groups a pass (`ng` = 4: accumulators v0 to v15, joined by `addp`
-## and stored as 32 bytes a row) or one group (`ng` = 1: `saddlv`, 8 bytes a row). v31 = 0x0f bytes.
-fn dp1_rows_pass(mut a Asm, ng int)
-    for k in 0..ng
-        for i in 0..4
-            a.ldr_q(16 + i, 1, 64 * k + 16 * i)
-        for r in 0..4
-            acc := r * ng + k
-            a.ldr_q(20, 9 + r, 32 * k)
-            a.ldr_q(21, 9 + r, 32 * k + 16)
-            a.vand(22, 20, 31)
-            a.vushr16b(23, 20, 4)
-            a.vand(24, 21, 31)
-            a.vushr16b(25, 21, 4)
-            a.vzero(acc)
-            a.lsdot(acc, 22, 16)
-            a.lsdot(acc, 23, 18)
-            a.lsdot(acc, 24, 17)
-            a.lsdot(acc, 25, 19)
-    for r in 0..4
-        b := r * ng
-        if ng == 4
-            a.vaddp4s(b, b, b + 1)
-            a.vaddp4s(b + 2, b + 2, b + 3)
-            a.vaddp4s(b, b, b + 2)
-            a.vsxtl2d(20, b)
-            a.vsxtl2d_hi(21, b)
-            a.str_q(20, 2 + r, 0)
-            a.str_q(21, 2 + r, 16)
-        else
-            a.vsaddlv4s(b, b)
-            a.str_d(b, 2 + r, 0)
-        a.alu_ri("add", 9 + r, 9 + r, 32 * ng)
-        a.alu_ri("add", 2 + r, 2 + r, 8 * ng)
-    a.alu_ri("add", 1, 1, 64 * ng)
-    a.alu_ri("sub", 6, 6, ng)
-
-fn dp1_rows4(mut a Asm)
-    top := a.label()
-    pass4 := a.label()
-    tail := a.label()
-    one := a.label()
-    next := a.label()
-    done := a.label()
-    a.vmovi_0f(31)
-    a.ldr(15, 0, 40)
-    a.shift_ri("lsl", 13, 15, 5)
-    a.shift_ri("lsl", 14, 15, 3)
-    a.bind(top)
-    a.cmp_ri(7, 4)
-    a.b_cond(LO, done)
-    a.ldr(1, 0, 8)
-    a.ldr(6, 0, 40)
-    for r in 1..4
-        a.alu_rr("add", 9 + r, 8 + r, 13)
-        a.alu_rr("add", 2 + r, 1 + r, 14)
-    a.bind(pass4)
-    a.cmp_ri(6, 4)
-    a.b_cond(LO, tail)
-    dp1_rows_pass(mut a, 4)
-    a.b(pass4)
-    a.bind(tail)
-    a.cbz(6, next)
-    a.bind(one)
-    dp1_rows_pass(mut a, 1)
-    a.cbnz(6, one)
-    a.bind(next)
-    a.alu_ri("add", 9, 12, 0)
-    a.alu_ri("add", 2, 5, 0)
-    a.alu_ri("sub", 7, 7, 4)
-    a.b(top)
-    a.bind(done)
-
 ## `rt.vec_blk_u4i8_1_dp` for groups of 32 bytes (an MLX group of 64 columns, the usual one), a straight run with nothing
 ## read from the block in a group: eight groups a pass while there are eight (then four), their accumulators joined by `addp` into one register whose lane `k`
 ## is group `k`'s sum, widened by `sxtl` and stored as 32 bytes; the groups of a row left one at a time (`saddlv`). The
@@ -380,9 +305,6 @@ fn dp1_blk1_g32(mut a Asm)
     fasttail := a.label()
     one := a.label()
     next := a.label()
-    finish := a.label()
-    dp1_rows4(mut a)
-    a.cbz(7, finish)
     a.bind(fastrow)
     a.ldr(1, 0, 8)
     a.ldr(6, 0, 40)
@@ -439,5 +361,4 @@ fn dp1_blk1_g32(mut a Asm)
     a.bind(next)
     a.alu_ri("sub", 7, 7, 1)
     a.cbnz(7, fastrow)
-    a.bind(finish)
     a.ret()
