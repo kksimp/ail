@@ -1173,3 +1173,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1394](1394-block-u8i8.md) | `block_u8i8`: the block product for 8-bit rows (MLX 8-bit), read in place *(delegated)* | Accepted | 2026-11-30 |
 | [1395](1395-edit-oracle-module-functions.md) | The edit oracle follows edits into the program's own modules, makes kernel-sized `List[float]`, `List[int]` and `bytes` inputs from `requires`, and compares floats by bits *(delegated)* | Accepted | 2026-11-30 |
 | [1396](1396-gpu-prefill-fused-product.md) | A fused product and fold kernel for batched prefill: tried, 3 to 5 times slower, dropped *(delegated)* | Rejected | 2026-11-30 |
+| [1403](1403-lane-mixer-vector-forms.md) | Vector forms of the mixer lane operations: `lalu`, and `List[u8]` loads and stores of an `I16x16` *(delegated)* | Accepted | 2026-11-30 |
