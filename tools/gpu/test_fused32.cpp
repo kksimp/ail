@@ -55,7 +55,6 @@ struct float4 {
 static float4 fma(float4 a, float4 b, float4 c) { float4 r; r.x = a.x * b.x + c.x; r.y = a.y * b.y + c.y; r.z = a.z * b.z + c.z; r.w = a.w * b.w + c.w; return r; }
 #pragma GCC diagnostic ignored "-Wattributes"
 #include "msl/ops32.h"
-#include "msl/foldterm32.h"
 #define thread
 #include "msl/fused32.h"
 #undef thread
@@ -158,7 +157,7 @@ static void run(int fmt, int mode, int rows, int groups, int lanes, int sfmt, in
         fold_f32(sums.data(), scp, bip, sx.data(), cx.data(), xs.data(), want.data(), groups, lanes, mode, pstride, soff, srow, sgrp, boff, brow, bgrp, lanes, sfmt, i, l, g);
     });
     const uint *xp0 = (const uint *)xt[0].data(), *xp1 = (const uint *)xt[1].data(), *xp2 = (const uint *)xt[2].data();
-    dispatch(rows * lanes * 32, 32, [&](uint i, uint l, uint g) {
+    dispatch(rows * 32, 32, [&](uint i, uint l, uint g) {
         const unsigned char *wb = w.data();
         if (fmt == U4I8) fold_u4i8(wb, xp0, xp1, xp2, scp, bip, sx.data(), cx.data(), xs.data(), got.data(), groups, lanes, mode, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, rbytes, gb, l, g);
         if (fmt == Q40) fold_q4_0(wb, xp0, xp1, xp2, scp, bip, sx.data(), cx.data(), xs.data(), got.data(), groups, lanes, mode, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, l, g);
