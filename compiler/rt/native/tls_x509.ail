@@ -634,12 +634,65 @@ fn x_verify(key List[int], alg int, msg int, mn int, sp int, sn int) bool
         )
     false
 
+# Global slot 73: signatures already checked (#1743). Whether a certificate's signature verifies
+# under another certificate's key depends on those two certificates alone, so a success is kept
+# for the process: a lock word, a count, a next slot, then `XS_MAX` pairs of SHA-256 digests (the
+# signed certificate's, the issuer's), 64 bytes each. A new entry takes the oldest slot.
+XS_SLOT := 73
+XS_MAX := 256
+
+fn xs_cache() int
+    p := load64(global(XS_SLOT))
+    if p == 0
+        q := obj_new(24 + 64 * XS_MAX, KIND_ATOMIC)
+        atomic_cas(global(XS_SLOT), 0, q)
+        p = load64(global(XS_SLOT))
+    p
+
+## The key of `x` under `issuer`: 64 bytes at the result.
+fn xs_key(x List[int], issuer List[int]) int
+    k := alloc_raw(64, KIND_BYTES)
+    hash_sha256_raw(x[X_DER], x[X_LEN], k)
+    hash_sha256_raw(issuer[X_DER], issuer[X_LEN], k + 32)
+    k
+
+fn xs_find(p int, k int) bool
+    lock(p)
+    n := load64(p + 8)
+    mut found := false
+    mut i := 0
+    while i < n and not found
+        e := p + 24 + 64 * i
+        mut same := true
+        for w in 0..8
+            if load64(e + 8 * w) != load64(k + 8 * w)
+                same = false
+        found = same
+        i += 1
+    unlock(p)
+    found
+
+fn xs_put(p int, k int)
+    lock(p)
+    n := load64(p + 8)
+    slot := if n < XS_MAX then n else load64(p + 16)
+    copy_bytes(p + 24 + 64 * slot, k, 64)
+    if n < XS_MAX
+        store64(p + 8, n + 1)
+    store64(p + 16, (slot + 1) % XS_MAX)
+    unlock(p)
+
 ## `x` signed by `issuer`'s key: "" or the failure message.
 fn x_signed_by(x List[int], issuer List[int]) str
     if x[X_ALG] == 0
         name := x_alg_name(x[X_DER], x[X_ALGOID], x[X_ALGOIDN])
         return "`{x_name(x)}` is signed with {name}, which AIL's TLS doesn't support"
     p := x[X_DER]
+    cache := xs_cache()
+    key := xs_key(x, issuer)
+    if xs_find(cache, key)
+        return ""
     if x_verify(issuer, x[X_ALG], p + x[X_TBS], x[X_TBSN], p + x[X_SIG], x[X_SIGN])
+        xs_put(cache, key)
         return ""
     "the signature on `{x_name(x)}` doesn't verify"
