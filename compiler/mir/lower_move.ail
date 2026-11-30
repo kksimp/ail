@@ -94,22 +94,29 @@ fn Lower.unchanged_rest(self, value ast.Expr) bool
 
 ## Before statement `at` of `body`: when it is `x := place` without `mut`,
 ## the place isn't already stable, and its root is a local holding its own
-## object (`facts.locals`) that no later statement of the block changes,
-## note it so `bind_let` reads the place in place. The binding lives only to
-## the end of the block, so those statements are every change it could see;
-## `stmt_mutates` answers yes to anything it can't follow.
+## object (`facts.locals`) or a `mut` parameter of a function whose
+## parameters hold no shared object (`facts.mut_roots`), note it so
+## `bind_let` reads the place in place when no statement from the next one to
+## the last that mentions `x` changes the root. After that statement nothing
+## reads the binding, so the root may change (`stmt_mutates` answers yes to
+## anything it can't follow; `stmt_reads` answers yes likewise, and a `defer`
+## runs at the block's end, so its text reads to the end).
 fn Lower.note_let_rest(mut self, body List[ast.Stmt], at int)
     facts.rest_ok = ""
     match body[at]
-        Let(_, _, mutable, value, other) =>
+        Let(binder, _, mutable, value, other) =>
             if mutable or other != none or not is_place(value) or self.stable_place(value)
                 return
             root := path_root(value) else return
             key := lookup(root) else return
+            mut last := at
+            for k in at + 1..body.len()
+                if stmt_reads(body[k], binder)
+                    last = if stmt_defers(body[k]) then body.len() - 1 else k
             if self.ref_path(value)
                 # A place behind a `ref`: any call or store through another name may change it
-                # (own.ref.1), so only a rest of the block with neither lets the binding read it in place.
-                for k in at + 1..body.len()
+                # (own.ref.1), so only a binding whose uses come with neither lets it read in place.
+                for k in at + 1..last + 1
                     if stmt_mutates(body[k], root)
                         or stmt_mutates(body[k], "#call")
                         or stmt_mutates(body[k], "#store")
@@ -117,9 +124,12 @@ fn Lower.note_let_rest(mut self, body List[ast.Stmt], at int)
                 p := expr_pos(value)
                 facts.rest_ok = "{fname}|{p.line}:{p.col}"
                 return
-            if not facts.locals.contains("{fname}|{key}") or self.path_ty(value) == none
+            rkey := "{fname}|{key}"
+            if not (facts.locals.contains(rkey) or facts.mut_roots.contains(rkey))
                 return
-            for k in at + 1..body.len()
+            if self.path_ty(value) == none
+                return
+            for k in at + 1..last + 1
                 if stmt_mutates(body[k], root)
                     return
             p := expr_pos(value)
@@ -394,4 +404,71 @@ fn aliases_place(e ast.Expr) bool
 fn is_branchy(e ast.Expr) bool
     match e
         If | Match => true
+        _ => false
+
+## Record the `mut` parameters of `f` (the receiver included) as roots a
+## binding may read in place, when no parameter's type can hold a `ref`, a
+## pointer or a closure (`ref_free`).
+fn Lower.note_mut_roots(mut self, f ast.FnDecl, params List[Ty])
+    for t in params
+        if not self.ref_free(t, 0)
+            return
+    if f.owner != none
+        if recv := f.receiver
+            if recv.mutable
+                if key := lookup("self")
+                    facts.mut_roots.add("{fname}|{key}")
+    for p in f.params
+        if p.mutable
+            if key := lookup(p.name)
+                facts.mut_roots.add("{fname}|{key}")
+
+## Whether a value of type `t` holds no `ref`, pointer, closure or other
+## shared object, however deep.
+fn Lower.ref_free(self, t Ty, depth int) bool
+    if depth > 6
+        return false
+    match t
+        Int | Float | Bool | Str | Bytes | Byte | Char | F32 | Unit => true
+        List(e) => self.ref_free(e, depth + 1)
+        Set(e) => self.ref_free(e, depth + 1)
+        Opt(e) => self.ref_free(e, depth + 1)
+        Map(a, b) => self.ref_free(a, depth + 1) and self.ref_free(b, depth + 1)
+        Tuple(es) =>
+            for e in es
+                if not self.ref_free(e, depth + 1)
+                    return false
+            true
+        Struct(n) =>
+            slots := structs.get(n) else return false
+            for s in slots
+                if not self.ref_free(s.ty, depth + 1)
+                    return false
+            true
+        Enum(n) =>
+            cases := enums.get(n) else return false
+            for c in cases
+                for s in c.fields
+                    if not self.ref_free(s.ty, depth + 1)
+                        return false
+            true
+        _ => false
+
+## Whether statement `s` may read the local `n`: yes for anything the walk
+## doesn't follow.
+@allow("expr.match.3") fn stmt_reads(s ast.Stmt, n str) bool
+    match s
+        Let(_, _, _, value, other) => other != none or reads_name(value, n)
+        Assign(target, _, value, _) => reads_name(target, n) or reads_name(value, n)
+        Eval(e) => reads_name(e, n)
+        Return(v, _) =>
+            e := v else return false
+            reads_name(e, n)
+        Break | Continue => false
+        While(cond, body, _) => reads_name(cond, n) or block_reads(body, n)
+        _ => true
+
+fn stmt_defers(s ast.Stmt) bool
+    match s
+        Defer => true
         _ => false
