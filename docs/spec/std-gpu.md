@@ -414,3 +414,55 @@ fn main() ! gpu.GpuError
     dev.run_all([ops.rms(x, w, y, 4, 0.000001.to_f32(), 0)])?
     print(y.read_f32(4))
 ```
+
+**std.gpu.27** — `layer.open_prefill(dev)` *(experimental)* compiles the token-batched kernels of prefill, the f32 profile's ops with a
+token dimension. A batch is `ntok` prompt tokens at positions `pos0 .. pos0 + ntok - 1`, held token-major (`x[t * n + j]`), and
+token `t` of a batch gets, in every op, exactly the bits the one-token f32 op gives that token at position `pos0 + t`: the
+kernels add a token to the grid and to the offsets and change no operation. A cache a batch fills is therefore equal to the
+cache the decode step fills when it is run on the same tokens one at a time. `Prefill32.rms(x, w, y, n, eps_bits, mode, base,
+ntok)` is `Ops32.rms` of tokens `base .. base + ntok - 1`, in and out at the token's row. *(ADR 1370)*
+
+**std.gpu.28** — `Prefill32.pack(x, xt, sx, xs, cols, group, ntok, tok0, planes)` packs rows `tok0 ..` of `x` for one product of
+`planes * ntok` lanes of the integer kernel (`block_u4i8` on the device, `tw = planes * ntok`): the expressions of
+`Kernels32.pack` (`planes` 3) or of `planes` 1 of std.gpu.21 (one digit from -127 to 127, the scale the group's largest
+magnitude over 127). The digits of token `t`, plane `p`, are lane `p * ntok + t` (plane-major), 4 inputs a lane word as in
+the one-token layout; `sx` and `xs` hold `cols / group` numbers a token, token-major. *(ADR 1370)*
+
+**std.gpu.29** — `Prefill32.fold(sums, sc, bi, sx, xs, bias, out, groups, ntok, rows, hasb, sfmt, planes)` is `Ops32.fold` mode 0 for
+the sums of such a product, the groups added in order from 0.0, then the bias (`hasb` 1) as `Ops32.add` adds it; `out[t * rows + row]`.
+The weights are read once for all `ntok` tokens, which is what prefill gains over decoding the tokens one at a time. *(ADR 1370)*
+
+**std.gpu.30** — `Prefill32.rope(v, cs, sn, hd, stride, heads, ntok)` rotates the first `heads` heads of each row of `stride`
+numbers (the q and k heads of a stacked product) with the cosines and sines of row `t` of `cs` and `sn` (`hd / 2` numbers a
+token): `Ops32.rope` per token. *(ADR 1370)*
+
+**std.gpu.31** — `Prefill32.kv_append(qkv, kc, vc, pos0, w, off, stride, ntok)` writes the keys (`qkv[t * stride + off ..]`) and values
+(`w` numbers later) of the batch as halves at positions `pos0 + t` of the position-major caches: `Kernels32.kv_append_at` per token. *(ADR 1370)*
+
+**std.gpu.32** to **std.gpu.35** — `Prefill32.attn(q, kc, vc, scratch, out, pos0, ntok, nh, nkv, hd, qstride, scale_bits)` returns
+the four jobs of causal attention (scores, softmax, blocks, sums) of the ops of `Ops32.attn_fast`, token `t` attending
+positions `0 .. pos0 + t` of the caches (its own included, so the keys and values of the batch are appended first). The
+scratch holds `ntok * nh * (maxn + hd * nb)` floats with `maxn = pos0 + ntok` and `nb = (maxn + 15) / 16`; the sums are
+`out[t * nh * hd ..]`. The grids are sized for `maxn` and the threads past a token's length do nothing. *(ADR 1370)*
+
+**std.gpu.36** — `Prefill32.swiglu(gu, out, n, ntok)` is `Kernels32.swiglu_at` for each token of the stacked gate and up product
+(`2 * n` numbers a token). *(ADR 1370)*
+
+```ail rules=std.gpu.27,std.gpu.28,std.gpu.29,std.gpu.30,std.gpu.31,std.gpu.32,std.gpu.36 norun
+use std.gpu
+use std.gpu.decode
+use std.gpu.layer
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    pf := layer.open_prefill(dev)?
+    x := dev.buffer(4 * 4 * 64)?
+    w := dev.buffer(4 * 64)?
+    y := dev.buffer(4 * 4 * 64)?
+    x.write_f32([0.5 for _i in 0..4 * 64])
+    w.write_f32([1.0 for _i in 0..64])
+    dev.run_all([pf.rms(x, w, y, 64, decode.f32_bits(0.000001.to_f32()), 0, 0, 4)])?
+    print(y.read_f32(4))
+```

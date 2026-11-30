@@ -1133,7 +1133,7 @@ fn check() !
             for line in tbad
                 print("  {line}")
     for sp in small_prefills()
-        pf := make_prefill(sp.0, sp.1)
+        pf := make_prefill(sp.0, sp.1, true)
         pl := load(dev, kt, pf.plan)?
         dev.run_all(pl.jobs)?
         pbad := differences(pf.plan, pl)
@@ -1160,6 +1160,20 @@ fn dump(dir str, model bool) !
         cs := make_case(c)
         fs.write_bytes("{dir}/case{i}.plan", plan_file(cs.plan))?
         i += 1
+    if model
+        for planes in [3, 1]
+            tc := TokCfg(
+                c: model_cfg(true, 40, 64, true),
+                layers: 1,
+                vocab: 1000,
+                fused: false,
+                planes: planes,
+            )
+            fs.write_bytes(
+                "{dir}/prefill-model{planes}.plan",
+                plan_file(make_prefill(tc, 6, true).plan),
+            )?
+            i += 1
     if not model
         for v in token_variants()
             fs.write_bytes("{dir}/token-{v.name}.plan", plan_file(
@@ -1168,7 +1182,9 @@ fn dump(dir str, model bool) !
             i += 1
         mut pi := 0
         for sp in small_prefills()
-            fs.write_bytes("{dir}/prefill{pi}.plan", plan_file(make_prefill(sp.0, sp.1).plan))?
+            fs.write_bytes("{dir}/prefill{pi}.plan", plan_file(
+                make_prefill(sp.0, sp.1, true).plan,
+            ))?
             pi += 1
             i += 1
     print("{i} plans in {dir}")
@@ -1754,7 +1770,7 @@ fn best_of(dev gpu.Device, jobs List[gpu.Job]) int ! gpu.GpuError
 ## A product of `ntok` tokens: the integer sums with `3 * ntok` lanes (std.gpu.9), the fold to finished floats, token-major.
 fn Plan.pmatvec(
     mut self,
-    pre str,
+    sums int,
     m DevMat,
     xt int,
     sx int,
@@ -1767,7 +1783,6 @@ fn Plan.pmatvec(
 )
     groups := m.cols / group
     tw := planes * ntok
-    sums := self.zero("{pre}.psums", m.rows * groups * tw * 4)
     self.step(
         "u4i8",
         "u4i8",
@@ -1816,6 +1831,7 @@ fn Plan.playerp(
     eps_bits int,
     ntok int,
     planes int,
+    sums int,
 ) int
     w := c.nkv * c.hd
     pos0 := c.pos
@@ -1851,7 +1867,7 @@ fn Plan.playerp(
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     self.step("rms", "rms_tok_f32", [xb, ln1, h], [c.dim, eps_bits, 0, 0], ntok * 64, 64)
     p1 := self.ppack("{pre}p1", h, c.dim, c.group, ntok, 0, planes)
-    self.pmatvec("{pre}qkv", mqkv, p1.xt, p1.sx, p1.xs, qkv, c.group, ntok, mqkv.bias, planes)
+    self.pmatvec(sums, mqkv, p1.xt, p1.sx, p1.xs, qkv, c.group, ntok, mqkv.bias, planes)
     self.step(
         "rope",
         "rope_tok_f32",
@@ -1901,20 +1917,20 @@ fn Plan.playerp(
         0,
     )
     p2 := self.ppack("{pre}p2", att, c.dim, c.group, ntok, 0, planes)
-    self.pmatvec("{pre}o", mo, p2.xt, p2.sx, p2.xs, ob, c.group, ntok, -1, planes)
+    self.pmatvec(sums, mo, p2.xt, p2.sx, p2.xs, ob, c.group, ntok, -1, planes)
     self.step("add", "add_f32", [xb, ob, x2], [], ntok * c.dim, 0)
     self.step("rms", "rms_tok_f32", [x2, ln2, h2], [c.dim, eps_bits, 0, 0], ntok * 64, 64)
     p3 := self.ppack("{pre}p3", h2, c.dim, c.group, ntok, 0, planes)
-    self.pmatvec("{pre}gu", mgu, p3.xt, p3.sx, p3.xs, gu, c.group, ntok, -1, planes)
+    self.pmatvec(sums, mgu, p3.xt, p3.sx, p3.xs, gu, c.group, ntok, -1, planes)
     self.step("swiglu", "swiglu_tok_f32", [gu, ab], [c.ffn], ntok * c.ffn, 0)
     p4 := self.ppack("{pre}p4", ab, c.ffn, c.group, ntok, 0, planes)
-    self.pmatvec("{pre}down", md, p4.xt, p4.sx, p4.xs, dn, c.group, ntok, -1, planes)
+    self.pmatvec(sums, md, p4.xt, p4.sx, p4.xs, dn, c.group, ntok, -1, planes)
     self.step("add", "add_f32", [x2, dn, out], [], ntok * c.dim, 0)
     out
 
 ## A prefill plan with the CPU's vectors as expectations: every layer's output for every token, the logits of the last
 ## token and its argmax. `tc.c.pos` positions are in each layer's cache before the batch.
-fn make_prefill(tc TokCfg, ntok int) Token
+fn make_prefill(tc TokCfg, ntok int, cpu bool) Token
     c := tc.c
     mut r := Rng(s: 20261201 + c.dim * 7 + c.pos + tc.layers + ntok * 131)
     w := c.nkv * c.hd
@@ -1931,6 +1947,16 @@ fn make_prefill(tc TokCfg, ntok int) Token
     csb := p.floats("cos", to64(cs.flatten()))
     snb := p.floats("sin", to64(sn.flatten()))
     eps_bits := decode.f32_bits(eps)
+    # One buffer holds the integer sums of every product, the largest of them: the products run one after the other.
+    gd := c.dim / c.group
+    biggest := [
+        (c.dim + 2 * w) * gd,
+        c.dim * gd,
+        2 * c.ffn * gd,
+        c.dim * (c.ffn / c.group),
+        tc.vocab * gd,
+    ].max() else 0
+    psums := p.zero("prefill sums", biggest * tc.planes * ntok * 4)
     mut xs := [to32(r.floats(c.dim, 2.0)) for _t in 0..ntok]
     mut xb := p.floats("x", to64(xs.flatten()))
     mut cpu_ns := 0
@@ -1946,12 +1972,13 @@ fn make_prefill(tc TokCfg, ntok int) Token
         mut kv := Kv(f16: true, w: w, n: 0, kh: [], vp: [], vt: [], kf: [], vf: [])
         for _t in 0..c.pos
             kv.push(r.floats(w, 3.0), r.floats(w, 1.5))
-        ob := p.playerp("L{li} ", l, c, xb, kv, csb, snb, eps_bits, ntok, tc.planes)
-        t0 := time.mono_ns()
-        for t in 0..ntok
-            xs[t] = tlayer_cpu(l, c, xs[t], mut kv, cs[t], sn[t], eps, tc.planes)
-        cpu_ns += time.mono_ns() - t0
-        p.expect(ob, to64(xs.flatten()))
+        ob := p.playerp("L{li} ", l, c, xb, kv, csb, snb, eps_bits, ntok, tc.planes, psums)
+        if cpu
+            t0 := time.mono_ns()
+            for t in 0..ntok
+                xs[t] = tlayer_cpu(l, c, xs[t], mut kv, cs[t], sn[t], eps, tc.planes)
+            cpu_ns += time.mono_ns() - t0
+            p.expect(ob, to64(xs.flatten()))
         xb = ob
     lnf := to32([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])
     head := make_mat(mut r, tc.vocab, c.dim, c.group, false)
@@ -1962,8 +1989,10 @@ fn make_prefill(tc TokCfg, ntok int) Token
     tokb := p.zero("token", 8)
     p.step("rms", "rms_tok_f32", [xb, lnb, hf], [c.dim, eps_bits, 0, ntok - 1], 64, 64)
     ph := p.ppack("head", hf, c.dim, c.group, 1, ntok - 1, tc.planes)
-    p.pmatvec("head", mh, ph.xt, ph.sx, ph.xs, logits, c.group, 1, -1, tc.planes)
+    p.pmatvec(psums, mh, ph.xt, ph.sx, ph.xs, logits, c.group, 1, -1, tc.planes)
     p.step("argmax", "argmax_f32", [logits, tokb], [tc.vocab], 256, 256)
+    if not cpu
+        return Token(tc: tc, plan: p, cpu_ns: 0, tok: -1)
     t0 := time.mono_ns()
     lg := matvec32(head, c.group, pack32p(rms32(xs[ntok - 1], lnf, eps), c.group, tc.planes))
     mut best := 0
@@ -1998,6 +2027,59 @@ fn small_prefills() List[(TokCfg, int)]
         out.push((TokCfg(c: c20, layers: 2, vocab: 257, fused: false, planes: planes), 6))
     out
 
+## A model-sized prefill on Metal (ADR 1370): `ntok` prompt tokens at positions `pos ..` through `layers` layers of the shape
+## of a 1.5B model, the last token's logits and its argmax, as one plan in one command buffer: milliseconds, tokens a second,
+## the time by op, and (`verify`) every vector against the CPU's decode tokens run one after the other.
+fn prefill_bench(pos int, ntok int, layers int, planes int, verify bool) !
+    tc := TokCfg(
+        c: model_cfg(true, pos, 64, true),
+        layers: layers,
+        vocab: 151936,
+        fused: false,
+        planes: planes,
+    )
+    t0 := time.mono_ns()
+    tk := make_prefill(tc, ntok, verify)
+    print("prefill ({planes} digits): {ntok} tokens at position {pos}, {layers} layers and the head; built in {ms(time.mono_ns() - t0)} ms{if verify then "; CPU reference {ms(tk.cpu_ns)} ms (one core)" else ""}")
+    dev := gpu.open() else
+        print("layer: no metal")
+        return
+    kt := kit(dev)?
+    ld := load(dev, kt, tk.plan)?
+    dev.run_all(ld.jobs)?
+    bad := differences(tk.plan, ld)
+    for line in bad
+        print("  {line}")
+    tokb := ld.bufs[buf_named(tk.plan, "token")]
+    mut whole := 1000000000000
+    for _r in 0..3
+        t1 := time.mono_ns()
+        dev.run_all(ld.jobs)?
+        got := tokb.read_i32(1)
+        whole = whole.min(time.mono_ns() - t1)
+        if verify and got != [tk.tok]
+            print("  token {got} and not {tk.tok}")
+    tps := ntok.to_float() * 1000000000.0 / whole.to_float()
+    print("prefill on the device: {ld.jobs.len()} dispatches in one command buffer, {ms(whole)} ms, {tps:.1} prompt tokens a second; bits {if not verify then "not checked" elif bad.is_empty() then "equal" else "DIFFER"} ({tk.plan.expects.len()} vectors)")
+    mut labels := List[str]()
+    mut cost := Map[str, int]()
+    mut count := Map[str, int]()
+    for i in 0..ld.jobs.len()
+        label := tk.plan.steps[i].label
+        mut best := 1000000000000
+        for _r in 0..3
+            t1 := time.mono_ns()
+            dev.run_all([ld.jobs[i]])?
+            best = best.min(time.mono_ns() - t1)
+        if not cost.contains(label)
+            labels.push(label)
+        cost[label] += best
+        count[label] += 1
+    for label in labels
+        print("  {label:<11} {count[label]:>3} dispatches {ms(cost[label]):>10} ms (each waited for alone)")
+    if bad.len() > 0
+        io.exit(1)
+
 fn main() !
     args := env.args()
     mode := args.first() else "check"
@@ -2011,8 +2093,16 @@ fn main() !
             (args.get(2) else "28").to_int() else 28,
             args.get(3) else "fused",
         )?
+    elif mode == "prefill"
+        prefill_bench(
+            (args.get(1) else "0").to_int() else 0,
+            (args.get(2) else "64").to_int() else 64,
+            (args.get(3) else "28").to_int() else 28,
+            (args.get(4) else "3").to_int() else 3,
+            (args.get(5) else "verify") == "verify",
+        )?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else
-        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1]]]")
+        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1]]] | prefill [POS [NTOK [LAYERS [PLANES [verify|nocheck]]]]]")
         io.exit(2)
