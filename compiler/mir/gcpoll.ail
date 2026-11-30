@@ -1,0 +1,58 @@
+## Stop points on loops (mem.gc.2, ADR 1351, issue #1732): in a program
+## that links the task runtime, every loop of a user function looks at the
+## collector's request word (`GC_REQ`, global slot 23) once per turn and
+## parks there when a collection waits for it. Without it a thread in a loop
+## that neither allocates nor calls the runtime keeps every other thread
+## waiting until the loop ends, so a pooled region ran one iteration at a time.
+##
+## The check is a call of `rt.gc_poll` that the code generators emit as a
+## compare of the word with zero and a branch that is not taken; only a
+## waiting collection runs the call, on a slow path at the end of the
+## function that saves the caller-saved registers (codegen.is_poll), so no
+## value leaves a register for it. The pass runs last, after every loop
+## pass, and leaves the runtime's functions alone (the collector parks no
+## one inside itself).
+
+## The runtime's `GC_REQ` slot (rt/native/core.ail), which the code
+## generators read for a poll.
+pub GC_REQ_SLOT := 23
+
+## The runtime function a poll calls when a collection waits (task.ail).
+pub GC_POLL := "rt.gc_poll"
+
+pub fn gc_polls(mut m Module)
+    mut polls := false
+    mut pool := false
+    for f in m.funcs
+        if f.name == GC_POLL
+            polls = true
+        elif f.name == "rt.worker_main"
+            pool = true
+    # Only the task runtime has other threads to wait for (notask.ail).
+    if not polls or not pool or opt_off("gcpoll")
+        return
+    for k in 0..m.funcs.len()
+        if not m.funcs[k].name.starts_with("rt.")
+            gc_poll_loops(mut m.funcs[k])
+
+## A counted loop that runs at most this many times per entry gets no stop
+## point: its turns are bounded, and the loop around it, if any, has one.
+SHORT_LOOP := 4096
+
+## Put a stop point at the end of each block that jumps back to a loop's
+## header, before its jump, so the header stays the compare and branch the
+## code generators rotate.
+fn gc_poll_loops(mut f Func)
+    defs := defs_of(f)
+    mut done := Set[int]()
+    for lp in find_loops(f)
+        if c := counted_multi(f, defs, lp)
+            if n := const_of(f, defs, c.bound)
+                if n <= SHORT_LOOP
+                    continue
+        for b in lp.latches
+            if not done.contains(b)
+                done.add(b)
+                mut park := inst(-1, "call", [])
+                park.name = GC_POLL
+                f.blocks[b].insts.push(park)
