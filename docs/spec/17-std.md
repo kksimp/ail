@@ -95,6 +95,7 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `protobuf` | Protocol Buffers wire format, `.proto` schemas, typed messages as `Json` | [std-protobuf.md](std-protobuf.md) |
 | `stats` | mean, median, stdev, percentile, histogram | [std-stats.md](std-stats.md) |
 | `throttle` | token bucket, sliding-window limiter, paced channels | [std-throttle.md](std-throttle.md) |
+| `pick` | run the fastest of several equal forms, timed per site | [std-pick.md](std-pick.md) |
 | `bitset`, `bloom` | dense bit sets, Bloom filters | [std-bitset.md](std-bitset.md), [std-bloom.md](std-bloom.md) |
 | `encoding` | WHATWG text encodings: decode and encode Shift_JIS, GBK, Big5, EUC-JP, EUC-KR, ISO-8859-x, windows-125x, UTF-16; streaming decoder | [std-encoding.md](std-encoding.md) |
 | `jobs` | background job queue: workers, priorities, delays, retries, recurring jobs | [std-jobs.md](std-jobs.md) |
