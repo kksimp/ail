@@ -25,6 +25,8 @@ def expanded():
 path = root / "std/gpu/quant.ail"
 cur = path.read_text()
 new = cur.split(MARK)[0] + MARK + 'FUSED32_MSL := "' + lit(expanded()) + '"\n'
+# the K-format fused kernels (std.gpu.39): fused32k.h after the whole of the above, whose FQ_PARAMS and FQ_ARGS it uses
+new += 'FUSED32K_MSL := "' + lit(expanded() + "\n" + read("fused32k.h")) + '"\n'
 if "--check" in sys.argv:
     if new != cur:
         print("std/gpu/quant.ail is out of date: run tools/gpu/gen_quant_msl.py")
