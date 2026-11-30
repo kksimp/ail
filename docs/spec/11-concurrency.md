@@ -838,7 +838,8 @@ the whole pool. `AIL_THREADS` still sets the pool's size. With
 depend on the number of workers (`conc.par.1`). *(ADR 0946)*
 
 **conc.par.21** — A region of a written `par for`, or of a loop the compiler chose that no
-loop encloses, learns what it costs. The first runs go to the pool (`conc.par.14`). One that
+loop encloses (in its function, or in the chunk of a region that reached it by a call:
+such a loop runs in order there), learns what it costs. The first runs go to the pool (`conc.par.14`). One that
 finished within 400 microseconds is timed once in order on its next run; from then on the
 region takes the pool only when its iterations, at the nanoseconds each took in order (the
 mean of its last two runs in order), would take at least 80 microseconds, and else runs in

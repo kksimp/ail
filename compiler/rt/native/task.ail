@@ -711,6 +711,10 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
     # conc.par.9: with one thread the loop runs as if there were no pool.
     if n < 2 or t < 2
         return false
+    # conc.par.21: a loop the compiler chose, reached from a chunk of a region
+    # on the pool (a called function's loop), runs in order in that chunk.
+    if auto != 0 and in_chunk()
+        return false
     # conc.par.19: on Windows short regions cost more than they save, heavy
     # iterations or not (a loop of heavy iterations in short blocks, as collatz
     # is, runs hundreds of regions). Only loops the compiler chose.
@@ -735,6 +739,16 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
     if auto == 2
         return n >= (PAR_COUNTED + priced - 1) / priced
     n >= PAR_MIN_WORK / work
+
+## Whether this thread is running a chunk of a parallel region: a worker whose
+## current record belongs to a region's group, or the main thread running one.
+fn in_chunk() bool
+    p := pool()
+    k := worker_index()
+    if k < 0
+        return load64(p + P_MCHUNK) != 0
+    rec := load64(p + P_CUR + 8 * k)
+    rec != 0 and load64(rec + T_GRP) != 0
 
 ## Whether `n` more calls of a fork-join run may start as tasks (conc.par.15):
 ## not in a deterministic run, and while fewer than twice as many tasks as
