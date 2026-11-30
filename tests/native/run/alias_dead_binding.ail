@@ -1,0 +1,59 @@
+# own.val.1, own.param.1: a binding `s := place` from a local or a `mut`
+# parameter reads the place in place when nothing changes the root up to the
+# binding's last use. A change after that last use is not seen by anyone; a
+# change before it still leaves the binding its own copy.
+struct Scope
+    names Map[str, int]
+    tags List[int]
+
+struct Parser
+    scopes List[Scope]
+
+fn has(s Scope, k str) bool
+    s.names.contains(k)
+
+fn Parser.declare(mut self, k str, v int)
+    top := self.scopes.len() - 1
+    s := self.scopes[top]
+    if has(s, k)
+        return
+    self.scopes[top].names[k] = v
+
+fn Parser.live_after(mut self, k str)
+    top := self.scopes.len() - 1
+    s := self.scopes[top]
+    self.scopes[top].names[k] = 1
+    print("{s.names.len()} {self.scopes[top].names.len()}")
+
+fn Parser.deferred(mut self, k str)
+    top := self.scopes.len() - 1
+    s := self.scopes[top]
+    defer print("{s.tags} {self.scopes[top].tags}")
+    self.scopes[top].tags.push(7)
+
+fn grow(mut p Parser)
+    top := p.scopes.len() - 1
+    s := p.scopes[top]
+    n := s.tags.len()
+    p.scopes[top].tags.push(n)
+    p.scopes[top].tags.push(s.tags.len())
+    print("{n} {s.tags} {p.scopes[top].tags}")
+
+fn local_dead()
+    mut p := Parser(scopes: [Scope(names: Map[str, int](), tags: [1])])
+    top := 0
+    s := p.scopes[top]
+    print("{s.tags}")
+    p.scopes[top].tags.push(2)
+    print("{p.scopes[top].tags}")
+
+fn main()
+    mut p := Parser(scopes: [Scope(names: Map[str, int](), tags: [1])])
+    for i in 0..300
+        p.declare("n{i % 100}", i)
+    print("{p.scopes[0].names.len()}")
+    p.live_after("x")
+    p.live_after("y")
+    p.deferred("z")
+    grow(mut p)
+    local_dead()
