@@ -1,0 +1,133 @@
+## Lists passed to a function that copies them (#1882): a parameter that only gets copied
+## (`fn mk(xs List[int]) W` returning `W(xs: xs)` copies `xs` because the caller may still read it) costs a
+## whole copy when the caller's argument is a list built just for the call (`mk(build(5))`, `mk([1, 2, 3])`) and
+## read by nobody afterwards. For each such function a second body, `NAME$own<k>`, takes parameter `k` as its own
+## and uses it where the copy was. A call whose argument `k` is provably a last use calls the second body.
+##
+## A parameter qualifies when its only use in the function is the first operand of an `rt.list_copy` or
+## `rt.list_copy_deep` (the copy is replaced by the value itself). An argument qualifies when it is the result of
+## a call to `rt.list_new*` or of a user function that returns a list (returns are owned, own.val.1), defined in
+## the call's block, and every other use is a `push` onto it earlier in that block: nothing reads it after the
+## call, and it is not an operand of the call twice.
+##
+## `AIL_OPT_OFF=ownarg` turns the pass off.
+
+## The calls that fill a list under construction.
+fn fills_list(name str) bool
+    is_push_name(name) or name == "rt.list_reserve"
+
+fn is_list_ty(t Ty) bool
+    match t
+        List(_) => true
+        _ => false
+
+fn makes_list(name str) bool
+    name == "rt.list_new"
+        or name == "rt.list_news"
+        or name == "rt.list_new_for"
+        or name == "rt.list_new_fors"
+
+## How many times each value of `f` is read, over instructions and terminators.
+fn use_counts(f Func) List[int]
+    mut n := [0 for _ in f.vals]
+    for b in f.blocks
+        for i in b.insts
+            for k in 0..i.argc()
+                n[i.arg(k)] += 1
+        for u in b.term.uses()
+            n[u] += 1
+    n
+
+## The parameter indexes of `f` that only get copied, and where.
+fn copied_params(f Func) List[int]
+    mut out := List[int]()
+    if f.name.starts_with("rt.") or f.name.starts_with("copy.") or f.name.contains("$")
+        return out
+    n := use_counts(f)
+    for k in 0..f.params.len()
+        p := f.params[k]
+        if not is_list_ty(f.vals[p]) or n[p] != 1
+            continue
+        for b in f.blocks
+            for i in b.insts
+                if i.op == "call"
+                    and (i.name == "rt.list_copy" or i.name == "rt.list_copy_deep")
+                    and i.arg(0) == p
+                    out.push(k)
+    out
+
+## `f` with the copy of its parameter `k` replaced by the value itself.
+fn owning_body(f Func, k int) Func
+    mut g := f
+    p := f.params[k]
+    g.name = "{f.name}$own{k}"
+    for b in 0..g.blocks.len()
+        for j in 0..g.blocks[b].insts.len()
+            i := g.blocks[b].insts[j]
+            if i.op == "call"
+                and (i.name == "rt.list_copy" or i.name == "rt.list_copy_deep")
+                and i.arg(0) == p
+                g.blocks[b].insts[j] = inst(i.dst, "copy", [p])
+    g
+
+## Whether the argument `v` of the call at `at` in block `b` of `f` is a list nobody reads again.
+fn last_use_arg(f Func, n List[int], b int, at int, v int, returns_list Set[str]) bool
+    if n[v] < 1
+        return false
+    mut def := -1
+    for j in 0..at
+        i := f.blocks[b].insts[j]
+        if i.dst == v
+            if i.op != "call" or not (makes_list(i.name) or returns_list.contains(i.name))
+                return false
+            def = j
+    if def < 0
+        return false
+    mut reads := 0
+    for j in def + 1..at
+        i := f.blocks[b].insts[j]
+        for k in 0..i.argc()
+            if i.arg(k) == v
+                if not (k == 0 and i.op == "call" and fills_list(i.name))
+                    return false
+                reads += 1
+    # The call itself reads it once; nothing else may.
+    mut at_call := 0
+    for k in 0..f.blocks[b].insts[at].argc()
+        if f.blocks[b].insts[at].arg(k) == v
+            at_call += 1
+    at_call == 1 and n[v] == reads + 1
+
+pub fn own_args(mut m Module)
+    if opt_off("ownarg")
+        return
+    mut owned := Map[str, List[int]]()
+    mut returns_list := Set[str]()
+    for f in m.funcs
+        if not f.name.starts_with("rt.") and not f.name.starts_with("copy.") and is_list_ty(f.ret)
+            returns_list.add(f.name)
+        ks := copied_params(f)
+        if ks.len() > 0
+            owned[f.name] = ks
+    if owned.len() == 0
+        return
+    mut used := Set[str]()
+    for q in 0..m.funcs.len()
+        if m.funcs[q].name.contains("$")
+            continue
+        n := use_counts(m.funcs[q])
+        for b in 0..m.funcs[q].blocks.len()
+            for j in 0..m.funcs[q].blocks[b].insts.len()
+                i := m.funcs[q].blocks[b].insts[j]
+                if i.op != "call" or not owned.contains(i.name)
+                    continue
+                for k in owned[i.name]
+                    if k < i.argc() and last_use_arg(m.funcs[q], n, b, j, i.arg(k), returns_list)
+                        m.funcs[q].blocks[b].insts[j].name = "{i.name}$own{k}"
+                        used.add("{i.name}$own{k}")
+                        break
+    for f in m.funcs
+        if owned.contains(f.name)
+            for k in owned[f.name]
+                if used.contains("{f.name}$own{k}")
+                    m.funcs.push(owning_body(f, k))
