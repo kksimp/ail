@@ -70,6 +70,25 @@ fn u8_put(p int, c int) int
 fn u8_skip(p int, at int, k int) int
     mut i := at
     mut left := k
+    # Eight bytes at a time while at least eight characters are left (so the
+    # word is inside the string): a word of ASCII is eight characters, else
+    # its characters are the bytes that are not continuation bytes. A word
+    # that ends inside a character leaves `i` on its continuation bytes, which
+    # the last loop steps over.
+    while left >= 8
+        w := load64(p + 16 + i)
+        if w.bit_and(-9187201950435737472) == 0
+            i += 8
+            left -= 8
+        else
+            c := 8 - u8_cont8(w)
+            if c > left
+                break
+            i += 8
+            left -= c
+    n := load64(p)
+    while i < n and load8(p + 16 + i).bit_and(192) == 128
+        i += 1
     while left > 0
         i += u8_width(load8(p + 16 + i))
         left -= 1
