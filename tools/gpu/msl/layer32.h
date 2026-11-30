@@ -368,6 +368,28 @@ static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uin
     return total;
 }
 
+// `layer32_u4i8` for the three digit planes at once: the weights are read once.
+static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, device const uint *xb, device const uint *xc, uint gw) {
+    int3 total = int3(0);
+    for (uint k0 = 0; k0 < gw; k0 += 4u) {
+        short4 sa = short4(0);
+        short4 sb = short4(0);
+        short4 sc = short4(0);
+        uint k1 = k0 + 4u < gw ? k0 + 4u : gw;
+        for (uint k = k0; k < k1; k++) {
+            uint wv = wp[k];
+            short4 lo = short4(as_type<uchar4>(wv & 0x0F0F0F0Fu));
+            short4 hi = short4(as_type<uchar4>((wv >> 4) & 0x0F0F0F0Fu));
+            sa += lo * short4(as_type<char4>(xa[k])) + hi * short4(as_type<char4>(xa[gw + k]));
+            sb += lo * short4(as_type<char4>(xb[k])) + hi * short4(as_type<char4>(xb[gw + k]));
+            sc += lo * short4(as_type<char4>(xc[k])) + hi * short4(as_type<char4>(xc[gw + k]));
+        }
+        total += int3(int(sa.x) + int(sa.y) + int(sa.z) + int(sa.w), int(sb.x) + int(sb.y) + int(sb.z) + int(sb.w),
+                      int(sc.x) + int(sc.y) + int(sc.z) + int(sc.w));
+    }
+    return total;
+}
+
 // A one-token product with its fold (std.gpu.21): `fold_u4i8` of fused32.h for one lane, with the layout of the threads
 // a choice of the caller. A threadgroup is `rpt` rows of `tpr` threads: thread `lid` is thread `lid % tpr` of row
 // `gid * rpt + lid / tpr`, and forms the terms of a run of ceil(groups / tpr) groups with `fold32_term`. The row's first
@@ -427,10 +449,13 @@ kernel void NAME(                                                               
         int a1 = 0;                                                                                                     \
         int a2 = 0;                                                                                                     \
         if (xp != 2) {                                                                                                  \
-            a0 = layer32_u4i8(wp, x0 + c0, gw, 0u, gw);                                                                 \
             if (mode == 0) {                                                                                            \
-                a1 = layer32_u4i8(wp, x1 + c0, gw, 0u, gw);                                                             \
-                a2 = layer32_u4i8(wp, x2 + c0, gw, 0u, gw);                                                             \
+                int3 a = layer32_u4i8x3(wp, x0 + c0, x1 + c0, x2 + c0, gw);                                             \
+                a0 = a.x;                                                                                               \
+                a1 = a.y;                                                                                               \
+                a2 = a.z;                                                                                               \
+            } else {                                                                                                    \
+                a0 = layer32_u4i8(wp, x0 + c0, gw, 0u, gw);                                                             \
             }                                                                                                           \
         }                                                                                                               \
         float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                                    \
