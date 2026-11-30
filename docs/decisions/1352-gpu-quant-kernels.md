@@ -39,6 +39,8 @@ M2 table of slice 2 (head, GMAC/s, one token / eight tokens; CPU in brackets): Q
 (`q*_default_rpt`) follow it. Q8_0 with eight tokens still trails the CPU's sdot, so slice 3 adds a `float` form of the Q8_0 kernel
 (`fma` on exact integers: 32 products of at most 16384 stay below 2^24), measured by the same bench (`rowsf`).
 
+Slice 3 measured the `float` Q8_0 form (head, 8 tokens: rowsf2 154, rowsf4 157 GMAC/s against rows4 90 and the CPU's 103; one token 68, as rows4): it is the Q8_0 kernel to use, with `rpt` 4. The sums are equal on the M2.
+
 ## Rejected alternatives
 
 - **Add the kernels to `std/gpu/gpu.ail`:** the u4i8 lane edits that file; a new module has no merge conflicts.

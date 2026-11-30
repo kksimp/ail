@@ -286,18 +286,41 @@ fn dp1_g32(mut a Asm, k int, acc int)
     a.lsdot(acc, 25, 21)
 
 ## `rt.vec_blk_u4i8_1_dp` for groups of 32 bytes (an MLX group of 64 columns, the usual one), a straight run with nothing
-## read from the block in a group: four groups a pass, their accumulators joined by `addp` into one register whose lane `k`
+## read from the block in a group: eight groups a pass while there are eight (then four), their accumulators joined by `addp` into one register whose lane `k`
 ## is group `k`'s sum, widened by `sxtl` and stored as 32 bytes; the groups of a row left one at a time (`saddlv`). The
 ## registers are the generic loop's: x9 the weights, x1 the activations, x2 out, x6 the groups left in a row, x7 the rows left.
 fn dp1_blk1_g32(mut a Asm)
     fastrow := a.label()
     fast4 := a.label()
+    fast8 := a.label()
     fasttail := a.label()
     one := a.label()
     next := a.label()
     a.bind(fastrow)
     a.ldr(1, 0, 8)
     a.ldr(6, 0, 40)
+    a.bind(fast8)
+    a.cmp_ri(6, 8)
+    a.b_cond(LO, fast4)
+    for k in 0..8
+        dp1_g32(mut a, k, 8 + k)
+    for k in 0..4
+        a.vaddp4s(8 + 2 * k, 8 + 2 * k, 9 + 2 * k)
+    a.vaddp4s(8, 8, 10)
+    a.vaddp4s(12, 12, 14)
+    a.vsxtl2d(26, 8)
+    a.vsxtl2d_hi(27, 8)
+    a.vsxtl2d(28, 12)
+    a.vsxtl2d_hi(29, 12)
+    a.str_q(26, 2, 0)
+    a.str_q(27, 2, 16)
+    a.str_q(28, 2, 32)
+    a.str_q(29, 2, 48)
+    a.alu_ri("add", 9, 9, 256)
+    a.alu_ri("add", 1, 1, 512)
+    a.alu_ri("add", 2, 2, 64)
+    a.alu_ri("sub", 6, 6, 8)
+    a.b(fast8)
     a.bind(fast4)
     a.cmp_ri(6, 4)
     a.b_cond(LO, fasttail)

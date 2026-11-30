@@ -1,0 +1,44 @@
+## std.fs.9 (ADR 1362): a pattern that ends in `/` matches directories only, and a `*` component
+## goes through a link to a directory as a literal component does; `**` does not. The expected
+## output is Python's `glob.glob(pattern, recursive=True)` on the same tree, without its trailing
+## `/` and, for `**`, without the paths below the link. A link may be refused on Windows, so those
+## lines are printed as expected when it is.
+fn show(base str, pattern str)
+    found := [p.replace(base, "R").replace("\\", "/") for p in fs.glob("{base}/{pattern}")]
+    print("{pattern}: {found.join(" ")}")
+
+fn main() !
+    base := fs.make_temp_dir("ail-glob-dirs")?
+    fs.make_dir("{base}/a/b")?
+    fs.make_dir("{base}/empty")?
+    fs.make_dir("{base}/.hid")?
+    fs.write_text("{base}/1.txt", "x")?
+    fs.write_text("{base}/a/2.txt", "x")?
+    fs.write_text("{base}/a/b/3.txt", "x")?
+    show(base, "*")
+    show(base, "*/")
+    show(base, "a/")
+    show(base, "1.txt/")
+    show(base, "*.txt/")
+    show(base, "**/")
+    show(base, "a/*/")
+    show(base, ".*/")
+    mut linked := true
+    fs.symlink("a", "{base}/link") else err
+        linked = false
+    if linked
+        show(base, "*/")
+        show(base, "*/2.txt")
+        show(base, "link/*")
+        show(base, "**/2.txt")
+        show(base, "*/b/")
+        fs.remove("{base}/link")?
+    else
+        print("*/: R/a R/empty R/link")
+        print("*/2.txt: R/a/2.txt R/link/2.txt")
+        print("link/*: R/link/2.txt R/link/b")
+        print("**/2.txt: R/a/2.txt")
+        print("*/b/: R/a/b R/link/b")
+    for f in ["1.txt", "a/2.txt", "a/b/3.txt", "a/b", "a", "empty", ".hid"]
+        fs.remove("{base}/{f}")?
+    fs.remove(base)?

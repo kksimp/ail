@@ -1,0 +1,111 @@
+# type.coll.12, type.coll.4 (#1727, ADR 1360): `sum`, `min` and `max` of a list slice are read in place when nothing can
+# write memory between the slice and its uses, and give what the copy gave: the same summation tree for floats, the
+# same overflow trap for ints, the index of the first least or greatest element.
+
+fn fsum(xs List[float], a int, b int) float
+    x := xs[a..b]
+    x.sum()
+
+fn fsum_inline(xs List[float], a int, b int) float
+    xs[a..b].sum()
+
+fn isum(xs List[int], a int, b int) int
+    x := xs[a..b]
+    x.sum()
+
+fn f32sum(xs List[f32], a int, b int) f32
+    xs[a..b].sum()
+
+fn fmin(xs List[float], a int, b int) float?
+    x := xs[a..b]
+    x.min()
+
+fn fmax(xs List[int], a int, b int) int?
+    x := xs[a..b]
+    x.max()
+
+fn both(xs List[float], a int, b int)(float, float?, float?, int)
+    x := xs[a..b]
+    (x.sum(), x.min(), x.max(), x.len())
+
+fn written(mut xs List[float], a int, b int) float
+    x := xs[a..b]
+    xs[a] = 1000.0
+    x.sum()
+
+fn pushed(mut xs List[int], a int, b int) int?
+    x := xs[a..b]
+    xs.push(99)
+    xs[a] = 77
+    x.max()
+
+fn branchy(xs List[float], a int, b int, up bool) float
+    x := xs[a..b]
+    if up
+        return x.sum()
+    x.sum() * 2.0
+
+## The references: loops over the window, whose sum tree is the `sum` of a fresh list.
+fn fresh(xs List[float], a int, b int) List[float]
+    mut out := List[float]()
+    for i in a..b
+        out.push(xs[i])
+    out
+
+fn fresh_f32(xs List[f32], a int, b int) List[f32]
+    mut out := List[f32]()
+    for i in a..b
+        out.push(xs[i])
+    out
+
+fn fresh_i(xs List[int], a int, b int) List[int]
+    mut out := List[int]()
+    for i in a..b
+        out.push(xs[i])
+    out
+
+## A slice taken in each round of a loop, and the list written after its use: the next round's slice sees the write.
+fn rounds(mut xs List[float]) float
+    mut t := 0.0
+    for r in 0..4
+        x := xs[r..r + 20]
+        t += x.sum()
+        xs[r + 1] = xs[r + 1] + 100.0
+    t
+
+fn main()
+    xs := [((i * 37 + 11) % 101).to_float() * 0.1 - 3.3 + 1.0e-9 * i.to_float() for i in 0..200]
+    mut ok := true
+    for a in [0, 3, 40, 150, 199]
+        for b in [a, a + 1, a + 5, a + 33, a + 64, a + 70]
+            if b <= 200
+                copy := fresh(xs, a, b)
+                ok = ok and fsum(xs, a, b) == copy.sum() and fsum_inline(xs, a, b) == copy.sum()
+                ok = ok and fmin(xs, a, b) == copy.min()
+    print("float sum and min {ok}")
+    ns := [(i * 7919) % 1013 - 500 for i in 0..120]
+    mut ok2 := true
+    for a in [0, 5, 60, 119]
+        for b in [a, a + 1, a + 9, 120]
+            if b <= 120
+                copy := fresh_i(ns, a, b)
+                ok2 = ok2 and isum(ns, a, b) == copy.sum() and fmax(ns, a, b) == copy.max()
+    print("int sum and max {ok2}")
+    ts := [(i % 13).to_f32() * 0.1.to_f32() + 0.001.to_f32() for i in 0..50]
+    print("f32 sum {f32sum(ts, 3, 41) == fresh_f32(ts, 3, 41).sum()}")
+    t := both(xs, 10, 90)
+    print("both {t.0 == fresh(xs, 10, 90).sum() and t.1 == fresh(xs, 10, 90).min() and t.2 == fresh(xs, 10, 90).max()} {t.3}")
+    mut w := xs
+    old := fresh(xs, 5, 60).sum()
+    print("written {written(mut w, 5, 60) == old} {w[5]}")
+    mut p := ns
+    print("pushed {pushed(mut p, 5, 60) == fresh_i(ns, 5, 60).max()} {p.len()} {p[5]}")
+    print("branchy {branchy(xs, 4, 44, true) == fresh(xs, 4, 44).sum()} {branchy(xs, 4, 44, false) == 2.0 * fresh(xs, 4, 44).sum()}")
+    print("empty {fsum(xs, 9, 9)} {fmin(xs, 9, 9) == none} {fmax(ns, 9, 9) == none}")
+    mut rs := xs
+    mut reference := xs
+    mut tt := 0.0
+    for r in 0..4
+        tt += fresh(reference, r, r + 20).sum()
+        reference[r + 1] = reference[r + 1] + 100.0
+    print("rounds {rounds(mut rs) == tt}")

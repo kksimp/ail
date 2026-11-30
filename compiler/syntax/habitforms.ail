@@ -1,0 +1,124 @@
+## Statement forms from other languages that have one AIL spelling, each reported as gram.foreign.1 with a
+## certain fix (ADR 1356): a statement on a block header's line (`if c: return x`, `if c return x`,
+## `if c then return x`), `a, b := x, y`, and `mod::name` inside an expression.
+use ast
+use fix
+
+## The index of the first token on the line of token `k`.
+fn Parser.line_first(self, k int) int
+    mut j := k
+    while j > 0 and tokens[j - 1].pos.line == tokens[k].pos.line
+        t := tok_tag(tokens[j - 1].tok)
+        if t == "nl" or t == "indent" or t == "dedent"
+            break
+        j -= 1
+    j
+
+## Whether a keyword that would continue the header's statement (`else`, `elif`) is on the rest of the line.
+fn Parser.line_has_else(self, from int) bool
+    mut k := from
+    while k < tokens.len() and tokens[k].tok != Tok.Newline and tokens[k].tok != Tok.Eof
+        if tokens[k].tok == Tok.Kw("else") or tokens[k].tok == Tok.Kw("elif")
+            return true
+        k += 1
+    false
+
+## Whether token `k` starts a statement that leaves: `return`, `break`, `continue`.
+fn Parser.leaves_at(self, k int) bool
+    k < tokens.len()
+        and (tokens[k].tok == Tok.Kw("return") or tokens[k].tok == Tok.Kw("break") or tokens[k].tok == Tok.Kw("continue"))
+
+## At the token after a block header's condition or `for` header: a statement on the same line, after a `:`,
+## after `then`, or with nothing between when it is `return`, `break` or `continue`. The fix moves the
+## statement to its own line, indented under the header. Returns whether it reported.
+fn Parser.one_line_body(mut self) bool
+    k0 := i
+    colon := sym_at(0) == ":"
+    then := tokens[k0].tok == Tok.Ident("then")
+    body := if colon or then then k0 + 1 else k0
+    if body >= tokens.len() or tokens[body].tok == Tok.Newline or tokens[body].tok == Tok.Eof
+        return false
+    if not colon and not self.leaves_at(body)
+        return false
+    if tokens[body].pos.line != tokens[k0].pos.line or self.line_has_else(body)
+        return false
+    head := self.line_first(k0)
+    indent := " ".repeat(tokens[head].pos.col + 3)
+    # The blanks before the `:`, `then` or keyword go too: `trim_before` takes them with the token's first character.
+    at := tok_pos(k0)
+    next := ast.Pos(line: at.line, col: at.col + 1)
+    rest := if colon or then
+        fix.span(next, tok_pos(body), "\n{indent}")
+    else
+        fix.insert(next, "\n{indent}{tok_text(tokens[k0].tok).slice(0, 1)}")
+    what := if colon then "a `:` and a statement" elif then then "`then` and a statement" else "a statement"
+    error_fix(
+        "gram.foreign.1",
+        tok_pos(k0),
+        "AIL doesn't put {what} on a block header's line",
+        "the header ends its line and the statement goes on the next line, indented 4 spaces; only a value takes the one-line form, `x := if c then a else b`",
+        "move the statement to its own line",
+        [fix.trim_before(at), rest],
+    )
+    true
+
+## `a, b := x, y` at the `,` after the first value; `start` is the statement's first token. The values of a
+## declaration that takes a tuple apart are one tuple, so the fix adds its parentheses.
+fn Parser.tuple_decl_values(mut self, start int) bool
+    if sym_at(0) != ","
+        return false
+    mut names := 1
+    mut assign := -1
+    mut k := start
+    while k < i and assign < 0
+        if tokens[k].tok == Tok.Sym(":=")
+            assign = k
+        elif tokens[k].tok == Tok.Sym(",")
+            names += 1
+        elif tok_tag(tokens[k].tok) != "id"
+            return false
+        k += 1
+    if assign < 0 or names < 2
+        return false
+    # The values: one more per `,` outside brackets, to the end of the line.
+    mut values := 1
+    mut depth := 0
+    k = assign + 1
+    while k < tokens.len() and tokens[k].tok != Tok.Newline and tokens[k].tok != Tok.Eof
+        t := tokens[k].tok
+        if t == Tok.Sym("(") or t == Tok.Sym("[") or t == Tok.Sym("\{")
+            depth += 1
+        elif t == Tok.Sym(")") or t == Tok.Sym("]") or t == Tok.Sym("}")
+            depth -= 1
+        elif t == Tok.Sym(",") and depth == 0
+            values += 1
+        k += 1
+    if values != names or depth != 0
+        return false
+    first := tok_pos(assign + 1)
+    error_fix(
+        "gram.foreign.1",
+        tok_pos(start),
+        "`a, b := x, y` needs its values as one tuple",
+        "`a, b := e` takes the tuple `e` apart: write the values in parentheses, `a, b := (x, y)`, or declare each name on its own line",
+        "make the values a tuple",
+        [fix.insert(first, "("), fix.at_line_end(first, ")")],
+    )
+    true
+
+## `mod::name` where an expression was expected: the parser stands at the second `:`.
+fn Parser.path_colons(mut self) bool
+    if sym_at(0) != ":" or i < 2 or tokens[i - 1].tok != Tok.Sym(":") or not adjacent(i - 1)
+        return false
+    if tok_tag(tokens[i - 2].tok) != "id"
+        return false
+    p := tok_pos(i - 1)
+    error_fix(
+        "gram.foreign.1",
+        p,
+        "AIL writes paths with `.`, not `::`",
+        "write `Color.Red`, `store.load(x)`",
+        "write `.`",
+        [fix.span(p, ast.Pos(line: p.line, col: p.col + 2), ".")],
+    )
+    true

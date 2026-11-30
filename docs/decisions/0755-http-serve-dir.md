@@ -1,6 +1,6 @@
 # 0755. `http.serve_dir` serves a directory
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 1367](1367-static-path-decoding-host-case-close-notify.md) (path segments are percent-decoded)
 - **Date:** 2026-10-21
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** 17 — Standard library

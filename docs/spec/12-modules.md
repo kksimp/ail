@@ -101,7 +101,8 @@ pub fn Account.open(owner str) Account
 ```
 
 The error names every private field one module uses of a struct once, with
-the `pub` lines to write:
+the `pub` lines to write. A struct literal outside the module gets the same
+lines in its help (ADR 1356):
 
 ```ail pkg=private_fields tool=check,DIR status=2 expect=`sku`, rules=mod.vis.1
 ```
@@ -125,8 +126,11 @@ declarations. An import applies to the file that declares it.
 **mod.use.4** — `use a.b` requires a directory `a/b` under the package root
 that contains at least one `.ail` file; otherwise it is a compile-time
 error. `use std.NAME` names a standard module instead (`std.use.1`), and
-the standard modules need no `use` at all (`std.use.4`).
-*(ADR 0153)*
+the standard modules need no `use` at all (`std.use.4`). A path whose last
+part is an item of the module the rest names (`use store.Item`) is this
+error too; its fix imports the module (`use store`), and the item is written
+`store.Item` (`mod.use.2`).
+*(ADR 0153, ADR 1356)*
 
 A file `store.ail` where the directory `store/` should be is named in the
 error, with where to move it:
@@ -138,8 +142,10 @@ error, with where to move it:
 The error names the cycle. *(ADR 0153)*
 
 **mod.use.6** — An import name MUST differ from the file's other import names
-and from the module's top-level names. `use a.b as c` resolves a clash.
-*(ADR 0154)*
+and from the module's top-level names. `use a.b as c` resolves a clash. A
+line that imports the same module again under the same name is this error
+too; its fix removes the line.
+*(ADR 0154, ADR 1356)*
 
 **Note:** The standard modules (`use std.fs` and others) are in
 [chapter 17](17-std.md).

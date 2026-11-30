@@ -502,7 +502,7 @@ program uses it.
 doc := parse_json("\{\"a\": [1, \"x\"]}")?   # Json ! JsonError; err.at is the char offset
 doc.get("a")?.at(1)?.as_str()                  # str?  (get, at, as_str/as_num/as_bool/as_arr/as_obj)
 doc.str("id")                                  # str?: also num, bool, arr (a member of that kind)
-doc.set("id", Json.Str("x"))                   # replace or add a member (mut doc); also to_text(), text(k, default), flag(k, default)
+doc.set("id", Json.Str("x"))                   # replace or add a member (mut doc); also to_text(), pretty(2), text(k, default), flag(k, default)
 parse_json_lines("1\nbad\n\"x\"\n")          # List[Json]: every line that parses
 load_json[List[U]](path)?                      # a file decoded as T (FromJson); print_json(v) prints v as JSON (json.load.1-2)
 ```
