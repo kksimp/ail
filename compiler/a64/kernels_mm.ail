@@ -1,0 +1,207 @@
+## The `smmla` forms of the multi-token block-sum kernels (ADR 1365, kksimp/ail#1698): `rt.vec_blk_u4i8_mm` (the block
+## product of `out.block_u4i8` for 4, 8 or 16 token lanes), `rt.vec_mq40_mm` and `rt.vec_mq80_mm` (`out.block_q4_0` and
+## `block_q8_0`). The sums are those of the `sdot` kernels (the AIL bodies in compiler/rt/native/bdp.ail are the
+## definitions); they are called only where `rt.i8mm_ok` says the CPU has FEAT_I8MM (M2 and later, ARMv8.6).
+##
+## `smmla` does the products of two rows of 8 weights against two tokens' 8 columns, 32 multiply-adds, and sums them into
+## a 2 by 2 block of words, so the tokens are paired and the weight rows are paired. A pass takes the tokens 4 at a time
+## (a quarter of the lane block): their columns come from the layout of `acts.block_i8` (4 columns of every lane in a
+## word) as two `zip` of two column groups, into the registers v0 to v7 (token pair `tp`, 8 columns `c`: v(4 tp + c)),
+## shared by 8 weight rows (4 row pairs); a row pair's 16 weight bytes of two rows become 4 registers of 8 columns of
+## each row (`zip` of the doublewords), and each product adds into the accumulator v(10 + 2 rp + tp). A 16-byte step is 32
+## columns: the low nibbles are the first 16 (columns 0 to 15) and the high ones the next 16 (Q4_0 and `block_u4i8`; for
+## Q4_0 less 8), or for Q8_0 the first and the second 16 bytes. After the steps of a group the accumulators' doublewords
+## are the row's four sums (token pairs 0 and 1) and the next row's, widened and stored as 64-bit numbers. An odd last row
+## is paired with itself (its row stride is 0) and its second row is not stored.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_mm_kernel(name str) bool
+    name == "rt.vec_blk_u4i8_mm" or name == "rt.vec_mq40_mm" or name == "rt.vec_mq80_mm"
+
+pub fn gen_mm_kernel(mut a Asm, name str)
+    kind := if name == "rt.vec_blk_u4i8_mm" then 0 else if name == "rt.vec_mq40_mm" then 1 else 2
+    for p in 0..5
+        a.push_pair(19 + 2 * p, 20 + 2 * p)
+    a.alu_ri("sub", SP, SP, 32)
+    i8_prologue(mut a, kind)
+    i8_body(mut a, kind)
+    a.alu_ri("add", SP, SP, 32)
+    for p in 0..5
+        q := 4 - p
+        a.pop_pair(19 + 2 * q, 20 + 2 * q)
+    a.ret()
+
+## Constants in x19 to x27 and the frame: x19 the bytes of a row of weights, x20 the weight bytes a step, x21 the groups of a
+## row, x22 the steps a group, x23 the bytes from a group's low columns to its high ones, x24 the bytes of a column group
+## (`4 tw`), x25 `8 tw` (the bytes of a group's sums, and two column groups), x26 the bytes of a row's sums, x27 the token
+## passes (`tw / 4`). Frame: [sp] the weights, [sp + 8] the activations, [sp + 16] the sums, [sp + 24] the rows.
+## For `block_u4i8` x0 is the block of words of `bblock_u4i8` (rt/native/bblock.ail, `blk[72]` is `tw`); for the Q4_0 and
+## Q8_0 kernels x0 to x5 are the weights, the activations, the sums, the blocks of a row, the rows and `tw`.
+fn i8_prologue(mut a Asm, kind int)
+    if kind == 0
+        a.ldr(15, 0, 64)
+        a.ldr(5, 0, 72)
+        a.ldr(21, 0, 40)
+        a.mul(19, 15, 21)
+        a.mov_ri(20, 16)
+        a.shift_ri("lsr", 22, 15, 4)
+        a.ldr(23, 0, 32)
+        a.ldr(1, 0, 8)
+        a.ldr(2, 0, 16)
+        a.ldr(4, 0, 48)
+        a.ldr(3, 0, 0)
+    else
+        stride := if kind == 1 then 18 else 34
+        a.mov_rr(21, 3)
+        a.mov_ri(15, stride)
+        a.mul(19, 3, 15)
+        a.mov_ri(20, stride)
+        a.mov_ri(22, 1)
+        a.shift_ri("lsl", 23, 5, 4)
+        a.alu_ri("add", 3, 0, 2)
+    # x3 = the weights, x1 the activations, x2 the sums, x4 the rows, x5 = tw
+    a.str(3, SP, 0)
+    a.str(1, SP, 8)
+    a.str(2, SP, 16)
+    a.str(4, SP, 24)
+    a.shift_ri("lsl", 24, 5, 2)
+    a.shift_ri("lsl", 25, 5, 3)
+    a.mul(26, 25, 21)
+    a.shift_ri("lsr", 27, 5, 2)
+
+## Move the row block pointers on by `rows` rows: x1 the weights, x5 the sums.
+fn i8_advance(mut a Asm, rows int)
+    for _r in 0..rows
+        a.alu_rr("add", 1, 1, 19)
+        a.alu_rr("add", 5, 5, 26)
+
+## The passes over the token quads, and in each the row blocks of 8 rows, then pairs, then the odd row. x0 the pass,
+## x1 the weights of the row block, x3 the pass's activations, x4 the rows left, x5 the sums of the row block.
+fn i8_body(mut a Asm, kind int)
+    a.vmovi_0f(30)
+    a.vmovi_08(31)
+    a.mov_ri(0, 0)
+    quad := a.label()
+    rb8 := a.label()
+    rb2 := a.label()
+    odd := a.label()
+    qend := a.label()
+    a.bind(quad)
+    a.ldr(1, SP, 0)
+    a.ldr(3, SP, 8)
+    a.shift_ri("lsl", 15, 0, 4)
+    a.alu_rr("add", 3, 3, 15)
+    a.ldr(5, SP, 16)
+    a.shift_ri("lsl", 15, 0, 5)
+    a.alu_rr("add", 5, 5, 15)
+    a.ldr(4, SP, 24)
+    a.bind(rb8)
+    a.cmp_ri(4, 8)
+    a.b_cond(LO, rb2)
+    i8_rowblock(mut a, kind, 4, false)
+    i8_advance(mut a, 8)
+    a.alu_ri("sub", 4, 4, 8)
+    a.b(rb8)
+    a.bind(rb2)
+    a.cmp_ri(4, 2)
+    a.b_cond(LO, odd)
+    i8_rowblock(mut a, kind, 1, false)
+    i8_advance(mut a, 2)
+    a.alu_ri("sub", 4, 4, 2)
+    a.b(rb2)
+    a.bind(odd)
+    a.cbz(4, qend)
+    a.mov_rr(28, 19)
+    a.mov_ri(19, 0)
+    i8_rowblock(mut a, kind, 1, true)
+    a.mov_rr(19, 28)
+    a.bind(qend)
+    a.alu_ri("add", 0, 0, 1)
+    a.cmp_rr(0, 27)
+    a.b_cond(LO, quad)
+
+## One row block of `rp` row pairs over every group of a row: the weights of its rows are x1 + 2 k x19 and x1 + (2 k + 1) x19
+## (x8 to x11 hold the first, the second is x19 on), the sums go to x5 + the same multiples of x26 (x14 the group's).
+fn i8_rowblock(mut a Asm, kind int, rp int, odd bool)
+    grp := a.label()
+    step := a.label()
+    a.mov_rr(8, 1)
+    for k in 1..rp
+        a.alu_rr("add", 8 + k, 7 + k, 19)
+        a.alu_rr("add", 8 + k, 8 + k, 19)
+    a.mov_rr(6, 3)
+    a.alu_rr("add", 7, 3, 23)
+    a.mov_rr(14, 5)
+    a.mov_rr(13, 21)
+    a.bind(grp)
+    for r in 0..2 * rp
+        a.vzero(10 + r)
+    a.mov_rr(12, 22)
+    a.bind(step)
+    for h in 0..2
+        base := if h == 0 then 6 else 7
+        for c in 0..2
+            a.ldr_q(8, base, 0)
+            a.ldr_q_reg(9, base, 24)
+            a.vzip1_4s(2 * h + c, 8, 9)
+            a.vzip2_4s(4 + 2 * h + c, 8, 9)
+            a.alu_rr("add", base, base, 25)
+    for k in 0..rp
+        i8_rowpair(mut a, kind, 8 + k, k)
+        a.alu_rr("add", 8 + k, 8 + k, 20)
+    a.alu_ri("sub", 12, 12, 1)
+    a.cbnz(12, step)
+    i8_store(mut a, rp, odd)
+    a.mov_rr(6, 7)
+    a.alu_rr("add", 7, 7, 23)
+    a.alu_rr("add", 14, 14, 25)
+    a.alu_ri("sub", 13, 13, 1)
+    a.cbnz(13, grp)
+
+## The products of the row pair whose first row is at x`p`, into the accumulators v(10 + 2 rp) and v(11 + 2 rp), against
+## v0 to v7: the 16 bytes of each row, split into the low nibbles v20 and v21 and the high ones v22 and v23 (Q4_0 less 8)
+## or, for Q8_0, the first and the second 16 bytes; `zip` of the doublewords gives the 8 columns of both rows in v24 to v27.
+fn i8_rowpair(mut a Asm, kind int, p int, rp int)
+    if kind == 2
+        a.ldr_q(20, p, 0)
+        a.ldr_q(22, p, 16)
+        a.alu_rr("add", 15, p, 19)
+        a.ldr_q(21, 15, 0)
+        a.ldr_q(23, 15, 16)
+    else
+        a.ldr_q(18, p, 0)
+        a.ldr_q_reg(19, p, 19)
+        a.vand(20, 18, 30)
+        a.vand(21, 19, 30)
+        a.vushr16b(22, 18, 4)
+        a.vushr16b(23, 19, 4)
+        if kind == 1
+            for r in 20..24
+                a.vsub16b(r, r, 31)
+    a.vzip1_2d(24, 20, 21)
+    a.vzip2_2d(25, 20, 21)
+    a.vzip1_2d(26, 22, 23)
+    a.vzip2_2d(27, 22, 23)
+    for tp in 0..2
+        for c in 0..4
+            a.vsmmla(10 + 2 * rp + tp, 24 + c, 4 * tp + c)
+
+## The sums of the row pairs of a row block at the end of a group: for each, the rows' tokens 0 to 3 are the low (the first
+## row) and high (the second) doublewords of the two accumulators, widened and stored from x14 (the first row) and x14 + x26.
+fn i8_store(mut a Asm, rp int, odd bool)
+    a.mov_rr(15, 14)
+    for k in 0..rp
+        a.vzip1_2d(28, 10 + 2 * k, 11 + 2 * k)
+        a.vzip2_2d(29, 10 + 2 * k, 11 + 2 * k)
+        a.vsxtl2d(18, 28)
+        a.vsxtl2d_hi(19, 28)
+        a.str_q(18, 15, 0)
+        a.str_q(19, 15, 16)
+        a.alu_rr("add", 15, 15, 26)
+        if not odd
+            a.vsxtl2d(20, 29)
+            a.vsxtl2d_hi(21, 29)
+            a.str_q(20, 15, 0)
+            a.str_q(21, 15, 16)
+            a.alu_rr("add", 15, 15, 26)

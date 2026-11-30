@@ -104,4 +104,5 @@ Data files used by the examples are in `data/` and `configs/`.
 | `std_lane.ail` | `std.lane` (experimental): a packed 4-bit dot product written with 32-byte lane values, a table lookup, saturating and exact multiply-adds. |
 | `file_chunks.ail` | `std.file`: a three-megabyte file read in chunks through one buffer with `r.read_into` (experimental). |
 | `par_rows.ail` | A parallel comprehension over the rows of a matrix and a `TaskGroup[int]`; the comprehension is the form `--accel` may run on the GPU on macOS. |
+| `gpu_vec.ail` | `std.gpu` (experimental): a chain of three kernels on `gpu.Vec`, whose results stay on the GPU under `--accel` on macOS and are plain lists elsewhere; same output on every host. |
 | `http2_hello.ail` | An HTTP/2 server on 127.0.0.1 (`std.net.http2`, experimental): two requests answered on one connection, HPACK with `http2.encode` and `http2.decoder`. Runs offline. |

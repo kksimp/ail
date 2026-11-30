@@ -1,0 +1,79 @@
+# The Q6_K, Q5_K, Q3_K and Q2_K kernels on the GPU against the CPU (std.gpu.24, ADR 1364): an MLP matrix (8960 rows of 1536 columns,
+# 6 super-blocks a row), 1 and 8 tokens, weights uploaded once, each timing one `run_all` that waits (best of 5), with GMAC/s, against the
+# CPU's `block_q*` (best of 5), and the same job chained 16 times in one `run_all` (the rate without the launch and wait of each). The sums are compared. Prints `no metal` where there is none.
+# `ail build tools/perfbench/micro/gpu_kquant.ail -o gpu_kquant && ./gpu_kquant`.
+use std.gpu
+use std.gpu.quant
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn bench(dev gpu.Device, kf int, name str, p gpu.Pipeline, rows int, t int) ! gpu.GpuError
+    bsz := [210, 176, 110, 84][kf]
+    per := [16, 2, 16, 2][kf]
+    nb := 6
+    k := nb * 256
+    w := fill(rows * nb * bsz, 3)
+    x := fill(t * k, 5).block_i8(k)
+    tw := x.len() / k
+    wb := dev.upload(w)?
+    xb := dev.upload(x)?
+    n := rows * nb * per * tw
+    ob := dev.buffer(n * 4)?
+    mut job := quant.q6_k_job(p, wb, xb, ob, nb, 0, rows, tw)
+    if kf == 1
+        job = quant.q5_k_job(p, wb, xb, ob, nb, 0, rows, tw)
+    elif kf == 2
+        job = quant.q3_k_job(p, wb, xb, ob, nb, 0, rows, tw)
+    elif kf == 3
+        job = quant.q2_k_job(p, wb, xb, ob, nb, 0, rows, tw)
+    mut want := List[int]()
+    mut cpu_best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        if kf == 0
+            want.block_q6_k(w, x, nb, 0, rows)
+        elif kf == 1
+            want.block_q5_k(w, x, nb, 0, rows)
+        elif kf == 2
+            want.block_q3_k(w, x, nb, 0, rows)
+        else
+            want.block_q2_k(w, x, nb, 0, rows)
+        cpu_best = cpu_best.min(time.mono_ns() - t0)
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all([job])?
+        best = best.min(time.mono_ns() - t0)
+    # 16 jobs in one `run_all` (how ail-llm runs a token): the launch and the wait are paid once, so this is the kernel's own rate.
+    mut chain := List[gpu.Job]()
+    for _j in 0..16
+        chain.push(job)
+    mut chain_best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(chain)?
+        chain_best = chain_best.min(time.mono_ns() - t0)
+    same := ob.read_sums(n) == want
+    macs := (rows * k * t).to_float()
+    print("{name} {t} tokens: gpu {macs / best.to_float()} GMAC/s, cpu {macs / cpu_best.to_float()} GMAC/s, chained x16 {(rows * k * t * 16).to_float() / chain_best.to_float()} GMAC/s, same {same}")
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    ps := [
+        quant.q6_k_pipeline(dev)?,
+        quant.q5_k_pipeline(dev)?,
+        quant.q3_k_pipeline(dev)?,
+        quant.q2_k_pipeline(dev)?,
+    ]
+    for kf in 0..4
+        for t in [1, 8]
+            bench(dev, kf, ["q6_k", "q5_k", "q3_k", "q2_k"][kf], ps[kf], 8960, t)?
