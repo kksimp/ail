@@ -169,16 +169,23 @@ fn ecdsa_verify(
     ecv_double_mul(f, pt, g, u1, u2, q)
     if ecv_is_zero(pt + 2 * w, k)
         return false
-    zi := alloc_raw(w + 8, KIND_BYTES)
-    ecv_inv(f, zi, pt + 2 * w)
-    ecv_mul(f, zi, zi, zi)
-    ecv_mul(f, t1, pt, zi)
-    ecv_from(f, t2, t1)
-    ecv_load(t3, nl)
-    if ecv_cmp(t2, t3, k) >= 0
-        ecv_sub_raw(t2, t2, t3, k)
+    # The x coordinate is `X / Z^2`: it equals `r` (mod n) when `X = r Z^2` or, if `r + n < p`,
+    # `X = (r + n) Z^2`; no inversion.
+    zz := alloc_raw(w + 8, KIND_BYTES)
+    ecv_mul(f, zz, pt + 2 * w, pt + 2 * w)
     ecv_load(t3, rv)
-    ecv_cmp(t2, t3, k) == 0
+    ecv_to(f, t1, t3)
+    ecv_mul(f, t1, t1, zz)
+    if ecv_cmp(t1, pt, k) == 0
+        return true
+    ecv_load(t3, rv)
+    ecv_load(t2, nl)
+    ecv_add_raw(t3, t3, t2, k)
+    if ecv_cmp(t3, f + 32, k) >= 0
+        return false
+    ecv_to(f, t1, t3)
+    ecv_mul(f, t1, t1, zz)
+    ecv_cmp(t1, pt, k) == 0
 
 # ---- RSA ----
 

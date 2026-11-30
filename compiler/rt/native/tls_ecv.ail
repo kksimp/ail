@@ -82,6 +82,14 @@ fn ecv_sub_raw(d int, a int, b int, k int) int
         store64(d + 8 * i, v.bit_and(BIG_MASK))
     borrow
 
+## `d = a + b` over `k` limbs, with no reduction (the sum must fit).
+fn ecv_add_raw(d int, a int, b int, k int)
+    mut carry := 0
+    for i in 0..k
+        v := load64(a + 8 * i) + load64(b + 8 * i) + carry
+        store64(d + 8 * i, v.bit_and(BIG_MASK))
+        carry = v.shr(BIG_BITS)
+
 fn ecv_add(c int, d int, a int, b int)
     k := load64(c)
     m := c + 32
@@ -280,29 +288,172 @@ fn ecv_add_pt(c int, r int, p int, q int)
     ecv_copy(r + w, t8, k)
     ecv_copy(r + 2 * w, t9, k)
 
-## `r = u1 * g + u2 * q` by interleaved double-and-add (`r` is a point of
-## three numbers; `gq` is `g + q`).
+## `r = p + q` for an affine `q` (`z = 1`; madd-2007-bl): 11 products instead of 16. `r` may be `p`.
+## `qx` and `qy` are the coordinates of `q`.
+fn ecv_madd(c int, r int, p int, qx int, qy int)
+    k := load64(c)
+    w := 8 * k
+    z1 := p + 2 * w
+    if ecv_is_zero(z1, k)
+        ecv_copy(r, qx, k)
+        ecv_copy(r + w, qy, k)
+        ecv_copy(r + 2 * w, c + 32 + 16 * k, k)
+        return
+    t0 := ecv_temp(c, 0)
+    t1 := ecv_temp(c, 1)
+    t2 := ecv_temp(c, 2)
+    t3 := ecv_temp(c, 3)
+    t4 := ecv_temp(c, 4)
+    t5 := ecv_temp(c, 5)
+    t6 := ecv_temp(c, 6)
+    ecv_mul(c, t0, z1, z1)
+    ecv_mul(c, t1, qx, t0)
+    ecv_mul(c, t2, qy, z1)
+    ecv_mul(c, t2, t2, t0)
+    ecv_sub(c, t1, t1, p)
+    ecv_sub(c, t2, t2, p + w)
+    if ecv_is_zero(t1, k)
+        if ecv_is_zero(t2, k)
+            ecv_dbl(c, r, p)
+        else
+            ecv_set_small(r, 0, k)
+            ecv_set_small(r + w, 0, k)
+            ecv_set_small(r + 2 * w, 0, k)
+        return
+    # t1 = h, t2 = s2 - y1
+    ecv_mul(c, t3, t1, t1)
+    ecv_add(c, t3, t3, t3)
+    ecv_add(c, t3, t3, t3)
+    ecv_mul(c, t4, t1, t3)
+    ecv_add(c, t2, t2, t2)
+    ecv_mul(c, t3, p, t3)
+    ecv_mul(c, t5, t2, t2)
+    ecv_sub(c, t5, t5, t4)
+    ecv_add(c, t6, t3, t3)
+    ecv_sub(c, t5, t5, t6)
+    ecv_sub(c, t3, t3, t5)
+    ecv_mul(c, t3, t2, t3)
+    ecv_mul(c, t4, p + w, t4)
+    ecv_add(c, t4, t4, t4)
+    ecv_sub(c, t3, t3, t4)
+    ecv_add(c, t6, z1, t1)
+    ecv_mul(c, t6, t6, t6)
+    ecv_sub(c, t6, t6, t0)
+    ecv_mul(c, t0, t1, t1)
+    ecv_sub(c, t6, t6, t0)
+    ecv_copy(r, t5, k)
+    ecv_copy(r + w, t3, k)
+    ecv_copy(r + 2 * w, t6, k)
+
+## `a -= d` for a small `d > 0` that is at most the number.
+fn ecv_sub_small(a int, k int, d int)
+    mut borrow := d
+    mut i := 0
+    while borrow != 0 and i < k
+        v := load64(a + 8 * i) - borrow
+        borrow = v.shr(63).bit_and(1)
+        store64(a + 8 * i, v.bit_and(BIG_MASK))
+        i += 1
+
+fn ecv_add_small(a int, k int, d int)
+    mut carry := d
+    mut i := 0
+    while carry != 0 and i < k
+        v := load64(a + 8 * i) + carry
+        carry = v.shr(BIG_BITS)
+        store64(a + 8 * i, v.bit_and(BIG_MASK))
+        i += 1
+
+fn ecv_shr1(a int, k int)
+    for i in 0..k
+        hi := if i + 1 < k then load64(a + 8 * (i + 1)).bit_and(1) else 0
+        store64(a + 8 * i, load64(a + 8 * i).shr(1).bit_or(hi.shl(BIG_BITS - 1)))
+
+## The width-5 signed digits of `a` (destroyed): odd values from -15 to 15 or 0, least significant
+## first, at `out`; the count.
+fn ecv_wnaf(a int, k int, out int) int
+    mut n := 0
+    while not ecv_is_zero(a, k)
+        mut d := 0
+        lo := load64(a)
+        if lo.bit_and(1) == 1
+            d = lo.bit_and(31)
+            if d >= 16
+                d -= 32
+            if d > 0
+                ecv_sub_small(a, k, d)
+            else
+                ecv_add_small(a, k, 0 - d)
+        store64(out + 8 * n, d)
+        n += 1
+        ecv_shr1(a, k)
+    n
+
+## The affine table of `1p, 3p, ..., 15p` for the affine `(px, py)` (Jacobian entries `jt`, 8 points
+## of three numbers, before the shared inversion).
+fn ecv_table(c int, jt int, px int, py int)
+    k := load64(c)
+    w := 8 * k
+    ecv_copy(jt, px, k)
+    ecv_copy(jt + w, py, k)
+    ecv_copy(jt + 2 * w, c + 32 + 16 * k, k)
+    p2 := alloc_raw(3 * w + 8, KIND_BYTES)
+    ecv_dbl(c, p2, jt)
+    for j in 1..8
+        ecv_add_pt(c, jt + 3 * w * j, jt + 3 * w * (j - 1), p2)
+
+## `r = u1 * g + u2 * q` (`g` and `q` affine: x at the address, y at the address + 8k) by interleaved
+## width-5 signed digits over two tables made affine with one inversion.
 fn ecv_double_mul(c int, r int, g int, u1 int, u2 int, q int)
     k := load64(c)
-    gq := alloc_raw(24 * k + 8, KIND_BYTES)
-    ecv_add_pt(c, gq, g, q)
-    ecv_set_small(r, 0, k)
-    ecv_set_small(r + 8 * k, 0, k)
-    ecv_set_small(r + 16 * k, 0, k)
-    b1 := ecv_bits(u1, k)
-    b2 := ecv_bits(u2, k)
-    mut i := (if b1 > b2 then b1 else b2) - 1
+    w := 8 * k
+    jt := alloc_raw(16 * 3 * w + 8, KIND_BYTES)
+    ecv_table(c, jt, g, g + w)
+    ecv_table(c, jt + 8 * 3 * w, q, q + w)
+    # Montgomery's trick: one inversion for the 16 `z` values.
+    pre := alloc_raw(16 * w + 8, KIND_BYTES)
+    acc := alloc_raw(w + 8, KIND_BYTES)
+    ecv_copy(acc, c + 32 + 16 * k, k)
+    for i in 0..16
+        ecv_copy(pre + w * i, acc, k)
+        ecv_mul(c, acc, acc, jt + 3 * w * i + 2 * w)
+    inv := alloc_raw(w + 8, KIND_BYTES)
+    ecv_inv(c, inv, acc)
+    aff := alloc_raw(16 * 2 * w + 8, KIND_BYTES)
+    zi := alloc_raw(w + 8, KIND_BYTES)
+    z2 := alloc_raw(w + 8, KIND_BYTES)
+    mut i := 15
     while i >= 0
-        ecv_dbl(c, r, r)
-        a := ecv_bit(u1, i)
-        b := ecv_bit(u2, i)
-        if a and b
-            ecv_add_pt(c, r, r, gq)
-        elif a
-            ecv_add_pt(c, r, r, g)
-        elif b
-            ecv_add_pt(c, r, r, q)
+        ecv_mul(c, zi, inv, pre + w * i)
+        ecv_mul(c, inv, inv, jt + 3 * w * i + 2 * w)
+        ecv_mul(c, z2, zi, zi)
+        ecv_mul(c, aff + 2 * w * i, jt + 3 * w * i, z2)
+        ecv_mul(c, z2, z2, zi)
+        ecv_mul(c, aff + 2 * w * i + w, jt + 3 * w * i + w, z2)
         i -= 1
+    d1 := alloc_raw(8 * 400, KIND_BYTES)
+    d2 := alloc_raw(8 * 400, KIND_BYTES)
+    n1 := ecv_wnaf(u1, k, d1)
+    n2 := ecv_wnaf(u2, k, d2)
+    ng := alloc_raw(w + 8, KIND_BYTES)
+    ecv_set_small(r, 0, k)
+    ecv_set_small(r + w, 0, k)
+    ecv_set_small(r + 2 * w, 0, k)
+    mut j := (if n1 > n2 then n1 else n2) - 1
+    while j >= 0
+        ecv_dbl(c, r, r)
+        for t in 0..2
+            d := if t == 0 then (if j < n1 then load64(d1 + 8 * j) else 0) else (if j < n2 then load64(d2 + 8 * j) else 0)
+            if d != 0
+                mag := if d < 0 then 0 - d else d
+                e := aff + 2 * w * (8 * t + (mag - 1) / 2)
+                if d < 0
+                    ecv_set_small(ng, 0, k)
+                    ecv_sub(c, ng, ng, e + w)
+                    ecv_madd(c, r, r, e, ng)
+                else
+                    ecv_madd(c, r, r, e, e + w)
+        j -= 1
 
 ## The limbs `a` (tls_big.ail list) into `k` words at `d`.
 fn ecv_load(d int, a List[int])
