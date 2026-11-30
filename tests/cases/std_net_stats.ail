@@ -1,0 +1,25 @@
+## std.net.78 (#1758): net.stats() counts connections, reused connections, handshakes, requests and bytes.
+use std.net
+
+fn serve(srv net.Server) !
+    for _ in 0..3
+        ex := srv.accept()?
+        ex.respond(net.Response(status: 200, headers: {}, body: "hello"))?
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    t := spawn serve(srv)
+    base := "http://{srv.addr()}"
+    before := net.stats()
+    print(before.len())
+    for _ in 0..3
+        r := net.get("{base}/")?
+        print("{r.status} {r.body}")
+    t.wait()?
+    after := net.stats()
+    print("opened {after["connections_opened"] - before["connections_opened"] >= 1}")
+    print("reused {after["connections_reused"] - before["connections_reused"] >= 1}")
+    print("h1 {after["http1_requests"] - before["http1_requests"]}")
+    print("out {after["bytes_out"] - before["bytes_out"] > 0}")
+    print("in {after["bytes_in"] - before["bytes_in"] >= 15}")
+    print("tls {after["tls_full_handshakes"] - before["tls_full_handshakes"]}")
