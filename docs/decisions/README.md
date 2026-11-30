@@ -1147,4 +1147,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1368](1368-else-block-as-a-block-value.md) | `e else name` with an indented block, as the last statement of a block whose value is used, gives `e`'s success value (err.else.7); the err.else.4 `_ :=` fix no longer breaks a match arm *(delegated)* | Accepted | 2026-11-29 |
 | [1369](1369-gpu-f32-profile.md) | An f32 decode profile on the GPU, kept beside the exact binary64 one *(delegated)* | Accepted | 2026-11-30 |
 | [1371](1371-gpu-fused-fold-kernels.md) | Fused dot and fold kernels on Metal *(delegated)* | Accepted | 2026-11-30 |
+| [1372](1372-std-gaps-from-ail-llm-issues.md) | Std gaps from a browser's issues: the TLS ticket cache is scanned (concurrent resumption), a read buffer grows only when full, connect timeouts on the raw calls and websocket (`std.net.77`), `zstd` content encoding, `net.stats()` (`std.net.78`), a verified-signature cache (`std.net.79`) *(delegated)* | Accepted | 2026-11-30 |
 | [1375](1375-gpu-fused-k-quant-kernels.md) | Fused dot and fold kernels for the K formats on Metal *(delegated)* | Accepted | 2026-11-30 |
