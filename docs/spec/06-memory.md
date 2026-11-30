@@ -230,6 +230,31 @@ fn main()
     print("{names.len()} {names[1999]}")   # 2000 name 1999
 ```
 
+**mem.gc.8** — `std.gc` gives a program a say in when the collector runs and a view of
+what it cost. `gc.hint() bool` is "now is a cheap moment": when at least half of the
+bytes the heap goal allows have been allocated since the last collection it collects now
+and returns `true`; otherwise it does nothing and returns `false`. It never collects
+sooner than that, so calling it in a loop costs a load and a compare. `gc.stats()` returns
+a `Map[str, int]` with `collections` (since the start), `pause_us` (all pauses),
+`max_pause_us` (the longest), `hinted` (collections a hint started) and `live_bytes`
+(after the last collection). Neither needs a capability. The time of a collection stays
+unspecified (`mem.nospec.1`); a hint changes when, not whether, memory is reclaimed.
+*(ADR 1397)*
+
+```ail rules=mem.gc.8
+use std.gc
+
+fn main()
+    mut keep := List[List[int]]()
+    for i in 0..1000
+        keep.push([i, i])
+    ran := gc.hint()                          # false: little allocated since the start
+    s := gc.stats()
+    print(keep.len())                         # 1000
+    print((s.get("collections") else -1) >= 0)  # true
+    print(ran)                                # false
+```
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT
