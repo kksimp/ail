@@ -8,6 +8,7 @@ fn main() ! [clock env fail fs io net proc random]
 STANDALONE_HELP := ...
 fn standalone_root() str [env fs io]
 fn standalone(args List[str]) [env fs io proc]
+fn lanes_command(rest List[str]) int [clock env fs io proc]
 PERF_USAGE := "usage: ail perf FILE [ARGS...] | ail perf --explain FN FILE"
 struct PerfLine
     path str
@@ -26,6 +27,8 @@ fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool
 fn cache_store(file str, exe str, target str, ms str, mb str, attach bool) [clock env fs io proc random]
 fn cached_copy(exe str, out str, target str) bool [fs io]
 fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool) [clock env fs io proc random]
+fn build_hex(path str, rt ast.Program?, std str, target str) !str [clock env fail fs io proc random]
+    fails with fs.IoError
 IMAGE_NOTE := "image\tdump"
 fn image_on(target str) bool [env io proc]
 fn image_make(code codegen.Image, ident str) List[u8] [clock env fs io proc random]
@@ -78,12 +81,15 @@ fn prelude_generic_names() Set[str]
 fn parse_text(module str, path str, text str) mir.Source [io]
 PRELUDE_GENERIC := ...
 fn parse_with(module str, path str, text str, names Set[str]) mir.Source [io]
+fn parse_aliased(module str, path str, text str, names Set[str], aliases Set[str]) mir.Source [io]
 CACHE_KEEP := 64
 fn cache_dir() str [env]
 fn tree_stamp(tag str, root str) str [fs io]
+fn stamp_tree(mut lines List[str], tag str, root str, depth int) [fs io mutates]
 fn sched_points() bool [env]
 fn exe_ext(target str) str
 fn cache_key(file str, target str, ms str, mb str, attach bool) str [env fs io]
+fn own_build() str [env fs io]
 fn cache_touch(exe str) bool [clock fs io]
 fn cache_trim(dir str) [fs io]
 fn cli_prepare(file str) str [clock env fs io proc random]
@@ -97,4 +103,4 @@ fn api_syntax(rest List[str]) [clock env fs io proc]
 fn api_cmd(rest List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1639); dropped: private items, doc comments
+trimmed to fit 2000 tokens (~1775); dropped: private items, doc comments

@@ -48,6 +48,7 @@ struct Entry  ## std.fs.23 (ADR 0927): one entry of `fs.scan`, and the scan.
     links int
     is_dir bool
     is_link bool
+    mode int
 struct Scan
     entries List[fs.Entry]
     skipped List[str]
@@ -81,6 +82,13 @@ unique struct Child  ## std.proc.4 (ADR 0424): a child; `stdin` takes `send` and
     stdin Channel[str]
     out Channel[str]
     err Channel[str]
+struct RunOptions  ## std.proc.11 (ADR 1213): how `run_with`, `run_bytes_with` and `start_with` start a program.
+    cwd str?
+    env Map[str, str]
+    clear_env bool
+    input str?
+    data bytes?
+    timeout_ms int?
 struct Response  ## std.net (ADR 0283)
     status int
     headers Map[str, str]
@@ -138,6 +146,11 @@ struct Listener  ## std.net.12: raw TCP.
     handle int
 struct Conn
     handle int
+struct Udp  ## std.net.73-75 (ADR 1239): a UDP socket, and one datagram it received.
+    handle int
+struct Datagram
+    data bytes
+    from str
 struct Window  ## std.ui (ADR 0177). A window is a handle; its cells live in the bootstrap.
     handle int
 struct Size

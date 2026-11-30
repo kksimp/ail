@@ -1,0 +1,73 @@
+# Scalar-fallback floor for the K-quant block kernels (type.bytes.34, .35, ADR 1350): `out.block_q6_k`, `block_q5_k`, `block_q3_k` and
+# `block_q2_k` over 256 rows of 6 super-blocks at 1, 4, 8 and 16 tokens, best of 5, against `block_q4_k` on the same rows. Exit status 1 and a
+# `SLOW` line when one takes over 6 times Q4_K's time: the assembled kernels run within about 2.5 times, the AIL definitions (the scalar
+# fallback) 200 times or more. On ARM64 without the dot product instructions (`/proc/cpuinfo` lists `Features` and no `asimddp`) the K formats have
+# no assembled kernel, so it prints the reason and exits 0 (ADR 1347, `dp_ok`). Both sides run the same machine in one process, so the ratio holds on a loaded box.
+# `ail build tools/perfbench/micro/block_kq_floor.ail -o b && ./b`.
+use std.io
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn pass(kind int, w bytes, xt bytes, nb int, rows int) int
+    mut out := List[int]()
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        if kind == 3
+            out.block_q6_k(w, xt, nb, 0, rows)
+        elif kind == 4
+            out.block_q5_k(w, xt, nb, 0, rows)
+        elif kind == 5
+            out.block_q3_k(w, xt, nb, 0, rows)
+        elif kind == 6
+            out.block_q2_k(w, xt, nb, 0, rows)
+        else
+            out.block_q4_k(w, xt, nb, 0, rows)
+        t1 := time.mono_ns()
+        if t1 - t0 < best
+            best = t1 - t0
+    best
+
+fn stride(kind int) int
+    if kind == 3
+        return 210
+    if kind == 4
+        return 176
+    if kind == 5
+        return 110
+    if kind == 6
+        return 84
+    144
+
+## True on an ARM64 Linux host whose CPU lacks the dot product instructions: the K-format block kernels are the AIL definitions there.
+fn no_dotprod() bool
+    text := fs.read_text("/proc/cpuinfo") else return false
+    text.contains("Features") and not text.contains("asimddp")
+
+fn main()
+    if no_dotprod()
+        print("skipped: this ARM64 CPU has no dot product instructions, so the K formats have no assembled kernel")
+        return
+    nb := 6
+    k := 256 * nb
+    rows := 256
+    mut slow := 0
+    for t in [1, 4, 8, 16]
+        xt := fill(t * k, 5).block_i8(k)
+        base := pass(2, fill(rows * nb * stride(2), 3), xt, nb, rows)
+        for kind in [3, 4, 5, 6]
+            ns := pass(kind, fill(rows * nb * stride(kind), 3), xt, nb, rows)
+            ratio := ns.to_float() / base.to_float()
+            bad := ns > 6 * base
+            print("{t} tokens, kind {kind}: {ns} ns, {ratio} of block_q4_k{if bad then " SLOW" else ""}")
+            if bad
+                slow += 1
+    if slow > 0
+        io.exit(1)

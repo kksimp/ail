@@ -64,8 +64,14 @@ if (Test-Path $native) {
 # runs alone, so gate.ail is built once and the rest start from the build cache. nativex starts one process per core
 # itself, so it runs alone after the others. times.log has the seconds each suite took, slowest first.
 $suites = @(Get-Content (Join-Path $PSScriptRoot 'suites.txt') | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
-if ($args.Count -gt 0) { $suites = $args }
+# A suite list passed as one quoted argument ("cases spec") is split: a space in a suite name would put spaces in its TMPDIR.
+if ($args.Count -gt 0) { $suites = @($args | ForEach-Object { "$_" -split '\s+' } | Where-Object { $_ -ne '' }) }
 $jobs = if ("$env:GATE_JOBS" -match '^[1-9]\d*$') { [int]$env:GATE_JOBS } else { [Math]::Min($(if ("$env:GATE_JOBS_MAX" -match '^[1-9]\d*$') { [int]$env:GATE_JOBS_MAX } else { 4 }), [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)) }
+# One suite per 2 GB of RAM at most (ail-win has 5 GB and hung under 3-4 at once on 2026-11-29; issue #1711). An explicit GATE_JOBS wins.
+if ("$env:GATE_JOBS" -notmatch '^[1-9]\d*$') {
+    $ramGb = try { [int]((Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory / 1GB) } catch { 0 }
+    if ($ramGb -gt 0) { $jobs = [Math]::Max(1, [Math]::Min($jobs, [int][Math]::Floor($ramGb / 2))) }
+}
 $tmpBase = $env:TMPDIR.TrimEnd('/')
 $times = @()
 

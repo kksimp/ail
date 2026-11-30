@@ -43,9 +43,9 @@ checker rejects is reported as for `ail check` (exit 2) and no test runs.
 `ail test DIR` tests `DIR/main.ail`, or the one `.ail` file of `DIR`; any other
 directory is refused with its files listed (exit 2). *(ADR 0167, ADR 1185)*
 It also runs the parameterless `@test` functions of each module the file
-imports from its package, under the name the import gives the module
-(`mod.use.1`): `use a.b` runs those of `a/b` as `b.NAME`, and `use a.b as c`
-as `c.NAME`. *(ADR 0167)*
+imports from its package, or that those modules import, under the name the
+import gives the module (`mod.use.1`): `use a.b` runs those of `a/b` as `b.NAME`,
+`use a.b as c` as `c.NAME`, and a module only another module imports as `a.b.NAME`. *(ADR 0167)*
 
 ```ail tool=test,FILE expect=passed rules=test.run.1
 @test
@@ -53,7 +53,7 @@ fn one()
     assert(1 == 1)
 ```
 
-```ail pkg=test_modules tool=test,--json,FILE expect="passed":3,"failed":0 rules=test.run.1
+```ail pkg=test_modules tool=test,--json,FILE expect="passed":4,"failed":0 rules=test.run.1
 ```
 
 **test.run.2** — Each test runs in isolation. A trap (including a failed
@@ -161,6 +161,25 @@ come before the summary: `{"oracle":"changed","fn","input","was","now","differ",
 `--record`, `--replay` or `--list`. `AIL_TEST_ORACLE=why` says on standard error why nothing was
 compared.
 
+**test.oracle.7** — The oracle also follows an edit into the program's modules. When a `.ail` file in a
+subdirectory of `FILE`'s directory differs from `HEAD`, the `pub` functions of that module that the edit
+reaches (`api.impact.2`) are compared as `test.oracle.2` says, by a driver that imports the module in git's
+copy of the package and in the working tree, whether or not `FILE` itself changed. A function is reported
+as `MODULE.NAME`. Modules are followed against `HEAD`, not with `--against`.
+
+**test.oracle.8** — A module function's inputs are made from its `requires` lines
+([ADR 1395](../decisions/1395-edit-oracle-module-functions.md)). `int`, `float`, `bool`, `str`,
+`List[float]`, `List[int]` and `bytes` parameters are generated; a list or `bytes` has a length of 0 to
+8,960 (the sizes of a kernel, multiples of 64 among them), cut to what `A.len() == B.len()`, `A.len() % N
+== 0`, `A.len()` against a number, and an `int` against a number or a length say. Every `requires` is
+checked on the inputs made, and a case that fails one is skipped; a function none of whose cases passes
+its `requires` is not reported. The inputs come from the seed and the case number inside the driver, the
+same in both versions. The report shows the lengths of the lists and their first three elements.
+
+**test.oracle.9** — Outcomes are compared as text, so two floats differ when their bits do: a float
+prints as the shortest text that reads back the same (`-0.0` and `nan` included). A generated `List[float]`
+holds `-0.0` now and then.
+
 ```ail pkg=test_oracle tool=test,--against,old/prices.ail,new/prices.ail expect=changed rules=test.oracle.1,test.oracle.2,test.oracle.3,test.oracle.4,test.oracle.5
 ```
 
@@ -179,7 +198,7 @@ compared.
 `PATTERN` and says `filter: N of M tests` on standard error. A pattern matches a name that
 contains it; a `*` in the pattern stands for any run of characters. The name is the function's name,
 `MODULE.NAME` for a test of an imported module, and `doc:NAME` for a doc example (`test.doc.3`).
-`--filter` can be given several times, and a test that matches any pattern runs. Everything else is as
+`--filter` can be given several times, and `|` in a pattern separates alternatives (`--filter 'adds|subs'`); a test that matches any pattern runs. Everything else is as
 `test.run.1-4`. A pattern that matches no test is an error (exit 2) that says how many tests the file has.
 ([ADR 1075](../decisions/1075-test-filter-and-fixtures.md))
 
@@ -197,6 +216,20 @@ fn fails()
 @test
 fn adds()
     assert_eq(1 + 1, 2)
+```
+
+```ail tool=test,--filter,adds|subs,--json,FILE expect="test":"subs" rules=test.filter.1
+@test
+fn adds()
+    assert_eq(1 + 1, 2)
+
+@test
+fn subs()
+    assert_eq(2 - 1, 1)
+
+@test
+fn fails()
+    assert(false)
 ```
 
 **test.filter.2** — With `--filter`, only the matching tests are built and run, and the rest are not
@@ -421,7 +454,7 @@ no other list (`@needs` is the way to widen one test), and `ail task verify` run
 
 ## Stubs
 
-**test.stub.1** — `use std.test` provides stubs for one test: `files`, `env`, `clock`, `advance` and `http`. A stub is
+**test.stub.1** — `use std.test` provides stubs for one test: `files`, `env`, `clock`, `advance` and `http`; `test.temp_dir`, `test.temp_files` and `test.golden` follow. A stub is
 active from the call until the test ends, and each test starts with none. They are for tests run by `ail test`
 (`test.run.1`); anywhere else a call fails with a message that says so. A stub answers without the sandbox
 (`test.sandbox.1`) asking: a stubbed request needs no `@needs(net)`. *(ADR 1101)*
@@ -436,8 +469,9 @@ variables, `env.vars()` and `env.home()` are unchanged. *(ADR 1101)*
 
 **test.stub.4** — `test.clock(ms int)` fixes the clock: `time.now_ms()` and everything built on it return `ms`, which
 stands still. `time.sleep_ms(n)` then returns at once and moves the clock on by `n`, and `test.advance(ms)` moves it
-on by `ms`. `test.advance` before `test.clock`, and a negative time, are failures of the test. The monotonic clock
-that deadlines use is not stubbed. *(ADR 1101)*
+on by `ms`. `test.advance` before `test.clock`, and a negative time, are failures of the test. `time.mono_ns()` and
+`time.since_ms` follow the same clock (`ms` is `ms * 1000000` nanoseconds). The monotonic clock the runtime's own
+deadlines use (a channel timeout, a network timeout) is not stubbed. *(ADR 1101, ADR 1221)*
 
 **test.stub.5** — `test.http(call str, status int, body str)` makes a request `call`, written `METHOD URL` with the
 method in capitals and the URL as the program writes it (`"GET https://api.example.com/items"`), answer with `status`,
@@ -473,6 +507,12 @@ use std.test
     assert_eq(time.now_ms(), 1500)
     test.advance(250)
     assert_eq(time.now_ms(), 1750)
+
+@test fn the_monotonic_clock_follows_it()
+    test.clock(1000)
+    start := time.mono_ns()
+    time.sleep_ms(500)
+    assert_eq(time.since_ms(start), 500)
 ```
 
 ```ail tool=test,FILE expect=passed rules=test.stub.5
@@ -490,6 +530,64 @@ use std.test
 
 @test fn the_call_needs_a_method()
     test.http("https://api.example.com/items", 200, "x")
+```
+
+## Temporary directories and golden files
+
+**test.temp.1** — `test.temp_dir() str` makes a new empty directory inside the test's temporary directory
+(`fs.temp_dir()`, `test.sandbox.1`) and returns its path; the name starts with `fixture-`. The runner removes it with
+the rest when the test ends, so the test writes there without `@needs(fs)`. Each call returns a different directory.
+*(ADR 1229)*
+
+**test.temp.2** — `test.temp_files(content Map[str, str]) str` makes a `test.temp_dir()` and writes each file of
+`content` (relative path to text) in it, making the directories on the way. It returns the directory. A path that is
+empty, absolute or has a `.`, `..` or empty part, a backslash or a `:` fails the test. *(ADR 1229)*
+
+```ail tool=test,FILE expect=passed rules=test.temp.1,test.temp.2
+use std.test
+
+@test fn a_fixture_directory_holds_its_files() !
+    dir := test.temp_files({"a.txt": "one", "sub/b.txt": "two"})
+    assert_eq(fs.read_text("{dir}/sub/b.txt")?, "two")
+    assert(test.temp_dir() != dir)
+```
+
+**test.golden.1** — `test.golden(name str, actual str)` compares `actual` with the file `testdata/NAME.golden` in the
+directory of the test file (`ail test` passes it to the test as `AIL_TEST_DIR`; the file is read under
+`test.sandbox.1`'s read limit with no `@needs`). Outside `ail test` the call fails with a message that says so.
+*(ADR 1229)*
+
+**test.golden.2** — When `AIL_UPDATE_GOLDEN=1` is in the environment of `ail test`, `test.golden` writes `actual` to the
+file instead (making `testdata/` first) and passes. Only then does the sandbox allow writes to that `testdata/`
+directory. A normal run never writes it. *(ADR 1229)*
+
+**test.golden.3** — Otherwise the text must equal the file's exactly, newlines included. A difference, or a missing
+file, fails the test with the file's path, the first differing line (`line N: expected "A", got "B"`) and the
+`AIL_UPDATE_GOLDEN=1 ail test` line that accepts the new output. *(ADR 1229)*
+
+**test.golden.4** — `name` is a plain file name: not empty, and with no `/`, `\`, `:` or `..` part. Anything else
+fails the test. *(ADR 1229)*
+
+```ail tool=test,FILE status=1 expect=test.golden.3 rules=test.golden.1,test.golden.3
+use std.test
+
+@test fn a_missing_golden_file_fails()
+    test.golden("spec_no_such_golden", "text")
+```
+
+```ail tool=test,FILE status=1 expect=test.golden.4 rules=test.golden.4
+use std.test
+
+@test fn the_name_is_a_plain_file_name()
+    test.golden("../escape", "text")
+```
+
+```ail fragment norun rules=test.golden.1,test.golden.2
+use std.test
+
+# Run once as `AIL_UPDATE_GOLDEN=1 ail test`, which writes testdata/summary.golden; later runs compare.
+@test fn summary_is_stable()
+    test.golden("summary", "total: 3\nok: 3\n")
 ```
 
 ## Assertions

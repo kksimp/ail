@@ -79,6 +79,17 @@ fn os_lseek(fd int, off int, whence int) int
         return win_lseek(fd, off, whence)
     syscall(os_pick(8, 62, 199), fd, off, whence, 0, 0, 0)
 
+## `n` bytes at the offset `off` into `p`, the file's own position untouched:
+## one `pread` (Linux, macOS), or a seek then a read on Windows. The count, or
+## `-errno` (std.fs.25, ADR 1373).
+fn os_pread(fd int, p int, n int, off int) int
+    if target() == 3
+        r := os_lseek(fd, off, 0)
+        if r < 0
+            return r
+        return os_read(fd, p, n)
+    syscall(os_pick(17, 67, 153), fd, p, n, off, 0, 0)
+
 fn os_access(path int) int
     if target() == 3
         return win_access(path)
@@ -122,6 +133,15 @@ fn os_fstat(fd int, buf int) int
     if target() == 3
         return win_fstat(fd, buf)
     syscall(os_pick(5, 80, 189), fd, buf, 0, 0, 0, 0)
+
+## `stat` of the NUL-terminated `path` into `buf`, without opening it (fs.metadata
+## needs no read access, ADR 1387); the same layout as `os_fstat`. Not on Windows.
+fn os_stat(path int, buf int) int
+    if target() == 2
+        return syscall(188, path, buf, 0, 0, 0, 0)
+    if os_pick(1, 0, 0) == 1
+        return syscall(4, path, buf, 0, 0, 0, 0)
+    syscall(79, -100, path, buf, 0, 0, 0)
 
 ## `open` flags: 0 read, 1 create and truncate for writing, 2 create and append.
 fn os_open_flags(mode int) int
@@ -314,11 +334,18 @@ fn fs_exists(path str) bool
 ## length (`chars` is left for the caller); a negative `errno` on failure.
 fn os_read_fd(fd int) int
     mut cap := 65536
+    # A regular file's size is trusted at any size, so a file of 1 GiB or more
+    # is allocated once, not doubled with a copy each time (std.fs.13); a
+    # directory reports a huge size and keeps the doubling.
+    st := os_scratch(OS_TMP)
+    mut regular := false
+    if os_fstat(fd, st) >= 0
+        moff := os_pick(24, 16, 8)
+        regular = (load8(st + moff) + load8(st + moff + 1) * 256).bit_and(61440) == 32768
     size := os_lseek(fd, 0, 2)
-    # A directory reports a huge size; trust only a plausible one.
     if size >= 0
         os_lseek(fd, 0, 0)
-        if size > 0 and size < 1073741824
+        if size > 0 and (size < 1073741824 or (regular and size < 1099511627776))
             cap = size + 1
     mut s := str_new(cap, 0)
     mut n := 0
@@ -386,11 +413,14 @@ fn os_fs_read_bytes(path str) str
 fn os_write_all(fd int, p int, n int) int
     mut done := 0
     while done < n
-        r := if target() == 3 then win_write(fd, p + done, n - done) else syscall(
+        # At most 64 MiB a call: on macOS, 64 MiB pieces ran a whole-file write
+        # in 667 to 800 ms where one call took 701 to 2,134 ms (ail#1663).
+        m := if n - done > 67108864 then 67108864 else n - done
+        r := if target() == 3 then win_write(fd, p + done, m) else syscall(
             os_pick(1, 64, 4),
             fd,
             p + done,
-            n - done,
+            m,
             0,
             0,
             0,
@@ -700,27 +730,37 @@ fn time_now_ms() int
     syscall(os_pick(228, 113, 0), 0, ts, 0, 0, 0, 0)
     load64(ts) * 1000 + load64(ts + 8) / 1000000
 
-## A monotonic clock for deadlines (a runtime entry point; `std.time` has no
-## monotonic call): nanoseconds from `CLOCK_MONOTONIC` on Linux, unaffected by
-## changes of the wall clock. NOT monotonic on macOS: there it reads the wall
-## clock (`gettimeofday`), which can step backwards or jump, so a deadline built
-## on it can fire early or late. Follow-up for the Mac gate: read
-## `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` or `mach_continuous_time` through
-## libSystem (ADR 0534, `import_call`) and drop this branch.
+## The monotonic clock (std.time.3), and the one deadlines use: nanoseconds
+## from `CLOCK_MONOTONIC` on Linux, `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` of
+## libSystem on macOS (ADR 0534, `import_call`; 8 is `CLOCK_UPTIME_RAW`) and the
+## performance counter on Windows. None steps back when the wall clock changes.
 fn time_mono_ns() int
     if target() == 3
         return win_mono_ns()
+    if target() == 2
+        return import_call("_clock_gettime_nsec_np", 8, 0, 0, 0)
     # Not the shared scratch area (see `time_now_ms`).
     ts := alloc_raw(16, KIND_BYTES)
-    if target() == 2
-        syscall(116, ts, 0, 0, 0, 0, 0)
-        return load64(ts) * 1000000000 + load64(ts + 8).bit_and(4294967295) * 1000
     syscall(os_pick(228, 113, 0), 1, ts, 0, 0, 0, 0)
     load64(ts) * 1000000000 + load64(ts + 8)
 
 ## The same clock in milliseconds.
 fn time_mono_ms() int
     time_mono_ns() / 1000000
+
+## `time.mono_ns()` (std.time.3). In `ail test` after `test.clock` it is the
+## stubbed clock in nanoseconds (test.stub.4); the deadlines of the runtime call
+## `time_mono_ns` and are never stubbed.
+fn time_user_mono_ns() int
+    stubbed := stub_clock()
+    if stubbed >= 0
+        return stubbed * 1000000
+    time_mono_ns()
+
+## `time.since_ms(start_ns)` (std.time.4): whole milliseconds from `start_ns`
+## to now on the clock of `time_user_mono_ns`.
+fn time_since_ms(start_ns int) int
+    (time_user_mono_ns() - start_ns) / 1000000
 
 ## `time.sleep_ms(ms)` (std.time.2). A negative `ms` is reported without the
 ## source excerpt (the check's trap site comes with lane 120's next slice).
@@ -827,7 +867,17 @@ fn os_in_fill(rule str) bool
         b = alloc(OS_IN_SIZE, KIND_BYTES)
         store64(global(IN_BUF), b)
     while true
+        # Parked for the collector while the read waits for input (native-abi.md
+        # §10), as in a sleep or a network wait: a collection another thread
+        # asks for must not wait for a line to arrive. The buffer is allocated
+        # above, so nothing allocates between enter and leave.
+        multi := load64(global(MULTI)) != 0
+        mut parked := 0
+        if multi
+            parked = blocked_enter()
         r := os_read(0, b, OS_IN_SIZE)
+        if multi
+            blocked_leave(parked)
         if r == -4
             continue
         if r < 0 and r != -9
@@ -1094,6 +1144,37 @@ fn io_read_exact(n int) str
         store64(global(IN_POS), pos + take)
     str_at(r)
 
+## `io.input_ready(ms)` (std.io.8): whether a read of standard input would not wait: input is
+## buffered, or `poll` on descriptor 0 says it is readable (or at its end) within `ms`
+## milliseconds. A failed poll counts as ready: the read reports it. The thread is parked for
+## the collector while it waits, as in a read (native-abi.md §10).
+fn io_input_ready(ms int) bool
+    if ms < 0
+        os_usage_trap("std.io.8", "a negative wait")
+    if load64(global(IN_POS)) < load64(global(IN_LEN))
+        return true
+    if target() == 3
+        return win_stdin_ready(ms)
+    # The pollfd (descriptor 0, POLLIN) and a timespec, allocated before parking.
+    pfd := alloc_raw(24, KIND_BYTES)
+    store64(pfd, 1.shl(32))
+    store64(pfd + 8, ms / 1000)
+    store64(pfd + 16, ms % 1000 * 1000000)
+    multi := load64(global(MULTI)) != 0
+    mut parked := 0
+    if multi
+        parked = blocked_enter()
+    mut r := 0
+    if target() == 0
+        r = syscall(7, pfd, 1, ms, 0, 0, 0)
+    elif target() == 1
+        r = syscall(73, pfd, 1, pfd + 8, 0, 8, 0)
+    else
+        r = syscall(230, pfd, 1, ms, 0, 0, 0)
+    if multi
+        blocked_leave(parked)
+    r != 0
+
 # ---- the lowering's entry points (lower_os.ail) ----
 
 ## `s` as the interpreter quotes it inside a value: `"`, `\`, `\n`, `\t`,
@@ -1254,14 +1335,18 @@ fn fs_metadata(path str, at str) int
         os_fail_kind(K_NOT_FOUND)
         os_error(path, os_kind(), at)
         return 0
-    fd := os_open(p, 0, 0)
-    if fd < 0
-        os_fail_errno(fd)
-        os_error(path, os_kind(), at)
-        return 0
     buf := os_scratch(OS_TMP)
-    r := os_fstat(fd, buf)
-    os_close(fd)
+    mut r := 0
+    if target() == 3
+        fd := os_open(p, 0, 0)
+        if fd < 0
+            os_fail_errno(fd)
+            os_error(path, os_kind(), at)
+            return 0
+        r = os_fstat(fd, buf)
+        os_close(fd)
+    else
+        r = os_stat(p, buf)
     if r < 0
         os_fail_errno(r)
         os_error(path, os_kind(), at)
@@ -1431,6 +1516,22 @@ fn fs_make_dir(path str, at str)
     os_fs_make_dir(path)
     if not os_ok()
         os_error(path, os_kind(), at)
+
+## `fs.make_dir_one(path)` (std.fs.52, ADR 1373): one `mkdir`, no parents. A
+## missing parent is `not_found`, an existing path of any kind is `exists`.
+fn fs_make_dir_one(path str, at str)
+    pol_fs(path, true, "fs.make_dir_one")
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        os_fail_kind(K_NOT_FOUND)
+        os_error(path, K_NOT_FOUND, at)
+        return
+    r := os_mkdir(p)
+    if r < 0
+        os_fail_errno(r)
+        os_error(path, os_kind(), at)
+        return
+    os_succeed()
 
 ## `fs.temp_dir()` (std.fs.35): `TMPDIR`, else `TEMP`, else `/tmp`; a variable
 ## that is empty counts as unset.
@@ -1621,16 +1722,28 @@ fn fs_read_range(path str, off int, len int, at str) str
     mut s := str_new(want + 1, 0)
     mut n := 0
     mut r := 0
-    if want > 0 or off == 0
-        r = os_lseek(fd, off, 0)
     while r >= 0 and n < want
-        r = os_read(fd, s + 16 + n, want - n)
+        r = os_pread(fd, s + 16 + n, want - n, off + n)
         if r == -4
             r = 0
             continue
         if r <= 0
             break
         n += r
+    # A read of 64 KiB or more is taken as part of a sequential stream, and
+    # the next range is asked for ahead (Linux `readahead`, macOS `F_RDADVISE`): a reader opens the
+    # file afresh for each part, so the kernel has no stream to extend, and the
+    # disk would idle while the program uses the part (ail#1663). Not an error
+    # if refused; it changes no result.
+    if n >= 65536 and n == want
+        if target() == 2
+            # macOS `fcntl(fd, F_RDADVISE, &radvisory)`: an `off_t` offset, then an `int` count.
+            ra := os_scratch(OS_TMP)
+            store64(ra, off + n)
+            store64(ra + 8, n.bit_and(2147483647))
+            syscall(92, fd, 44, ra, 0, 0, 0)
+        elif target() != 3
+            syscall(os_pick(187, 213, 0), fd, off + n, n, 0, 0, 0)
     os_close(fd)
     if r < 0
         os_fail_errno(r)
@@ -1689,7 +1802,16 @@ fn fs_map(path str, at str) str
         return str_at(wv)
     head := 16384
     span := (size + 16383) / 16384 * 16384
-    base := sys_mmap(head + span)
+    # The page hints and locks (`fs_page_span`) round to 16384 bytes on ARM64
+    # Linux, where the system hands out only page-aligned blocks (4096 under
+    # a 4 KiB-page kernel or qemu-user): the view starts on a 16384 boundary
+    # inside a block that has that much to spare, so a hint on the first page
+    # never reaches the head block that holds the length (ail#1763).
+    slack := os_pick(0, 16384, 0)
+    raw := sys_mmap(head + span + slack)
+    mut base := raw
+    if raw >= 0 and slack > 0
+        base = (raw + head + slack - 1) / slack * slack - head
     if base < 0
         os_close(fd)
         os_fail_kind(K_OTHER)
@@ -1700,15 +1822,99 @@ fn fs_map(path str, at str) str
     m := syscall(k, base + head, size, 1, 18, fd, 0)
     os_close(fd)
     if m < 0
-        syscall(os_pick(11, 215, 73), base, head + span, 0, 0, 0, 0)
+        syscall(os_pick(11, 215, 73), raw, head + span + slack, 0, 0, 0, 0)
         os_fail_errno(m)
         os_error(path, os_kind(), at)
         return ""
+    # The head block's first words mark the view for `fs.unmap`: a tag and the file's size.
+    store64(base, 4704375180457170481)
+    store64(base + 8, size)
     s := base + head - 16
     store64(s, size)
     store64(s + 8, size)
     os_succeed()
     str_at(s)
+
+## `fs.unmap(b)` (std.fs.44, ADR 1331): releases what a `fs.map` view holds. The file's pages and the file itself
+## go (the range is mapped again, anonymous and with no access), and the view is marked unmapped, so a second call
+## does nothing. A copy of the `bytes` that is read afterwards faults and stops the program; nothing is read or
+## written wrongly, which is why the address range stays reserved (it holds no memory) instead of being freed for
+## reuse. A `bytes` that is not a view of this kind is left alone (the tag in the head block says which is one),
+## and Windows does nothing.
+fn fs_unmap(b str)
+    data := str_addr(b) + 16
+    if target() == 3 or data % 4096 != 0
+        return
+    base := data - 16384
+    size := load64(base + 8)
+    if load64(base) != 4704375180457170481 or size <= 0 or size != load64(str_addr(b))
+        return
+    store64(base, 0)
+    span := (size + 16383) / 16384 * 16384
+    # PROT_NONE, MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS over the file's pages.
+    syscall(os_pick(9, 222, 197), data, span, 0, os_pick(50, 50, 4114), 0 - 1, 0)
+
+## The whole pages that hold the `n` bytes of the view `b` from `at`, clipped to the view: the address of the
+## first page when `which` is 0, its length in bytes when 1, and 0 for both when the range is empty (`n` not
+## positive, nothing inside the view, or Windows, which these hints do not reach). `madvise`, `mlock` and
+## `munlock` all take whole pages (std.fs.42, std.fs.43).
+fn fs_page_span(b str, at int, n int, which int) int
+    len := load64(str_addr(b))
+    mut lo := at
+    if lo < 0
+        lo = 0
+    mut hi := at + n
+    if hi > len
+        hi = len
+    if n <= 0 or lo >= hi or target() == 3
+        return 0
+    page := os_pick(4096, 16384, 16384)
+    first := (str_addr(b) + 16 + lo) / page * page
+    if which == 0
+        return first
+    (str_addr(b) + 16 + hi + page - 1) / page * page - first
+
+## `fs.will_need(b, at, n)` (std.fs.42, ADR 1331): asks the system to page in the `n` bytes of the view `b`
+## from `at` before they are touched (`madvise` with `MADV_WILLNEED`, which on macOS also starts the file read).
+## A refusal is ignored: it never changes a result.
+fn fs_will_need(b str, at int, n int)
+    first := fs_page_span(b, at, n, 0)
+    if first != 0
+        syscall(os_pick(28, 233, 75), first, fs_page_span(b, at, n, 1), 3, 0, 0, 0)
+
+## `fs.drop(b, at, n)` (std.fs.43, ADR 1331): lets the system take the pages of the range out of memory
+## (`madvise` with `MADV_DONTNEED`, 4 on Linux and macOS). The mapping is private and read-only, so a page
+## touched again is read from the file again with the same contents; a refusal is ignored.
+fn fs_drop(b str, at int, n int)
+    first := fs_page_span(b, at, n, 0)
+    if first != 0
+        syscall(os_pick(28, 233, 75), first, fs_page_span(b, at, n, 1), 4, 0, 0, 0)
+
+## `fs.lock(b, at, n)` and `fs.unlock(b, at, n)` (std.fs.43, ADR 1331): `mlock` and `munlock` over the pages of
+## the range. A lock the system refuses (the limit on locked memory, or no permission) fails with the kind of
+## its error; Windows fails with `other` (`VirtualLock` is not wired to a view yet). An empty range succeeds.
+fn fs_lock(b str, at int, n int, on bool, where str)
+    if target() == 3
+        os_fail_kind(K_OTHER)
+        os_error("", K_OTHER, where)
+        return
+    first := fs_page_span(b, at, n, 0)
+    if first == 0
+        os_succeed()
+        return
+    k := if on then os_pick(149, 228, 203) else os_pick(150, 229, 204)
+    r := syscall(k, first, fs_page_span(b, at, n, 1), 0, 0, 0, 0)
+    if r < 0
+        os_fail_errno(r)
+        os_error("", os_kind(), where)
+        return
+    os_succeed()
+
+fn fs_lock_pages(b str, at int, n int, where str)
+    fs_lock(b, at, n, true, where)
+
+fn fs_unlock_pages(b str, at int, n int, where str)
+    fs_lock(b, at, n, false, where)
 
 ## `fs.map` on Windows (ADR 1016, amended 2026-11-10): a read-only view of
 ## the `size` bytes of the open file `fd`, as the address of a string object,

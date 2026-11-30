@@ -1,0 +1,541 @@
+## std.gpu.17 to std.gpu.21: the activation packing (binary64 and f32) and the attention on the GPU give the CPU's bits.
+## Prints `gpu layer ok` on every host: where there is no Metal it stops there.
+use std.gpu
+use std.gpu.decode
+use std.gpu.layer
+use std.gpu.quant
+
+fn vals(n int, mul float, step int) List[float]
+    [((i * step + 11) % 211).to_float() / 105.0 * mul - mul for i in 0..n]
+
+## The digits of `pack` on the CPU, as the three planes one after the other, and the scales and sums.
+fn cpu_pack(x List[float], group int)(bytes, List[float], List[float])
+    lim := layer.pack_lim(group).to_float()
+    mut planes := [List[u8](), List[u8](), List[u8]()]
+    mut sx := List[float]()
+    mut xs := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut sa := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+            sum += x[j]
+        s := if sa > 0.0 then sa / lim else 1.0
+        sx.push(s)
+        xs.push(sum)
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                mut xi := (x[j] * (1.0 / s)).round().to_int()
+                for pl in 0..3
+                    d := ((xi + 128) & 255) - 128
+                    planes[pl].push_u8(d & 255)
+                    xi = (xi - d) >> 8
+                j += 2
+        g += group
+    mut all := List[u8]()
+    for pl in planes
+        all.extend(pl)
+    (bytes.from_list(all).block_i8(x.len()), sx, xs)
+
+## `cpu_pack` in the f32 profile: every operation one `f32` operation. The scales and sums come back as `float`.
+fn cpu_pack32(x List[f32], group int)(bytes, List[float], List[float])
+    lim := layer.pack_lim(group).to_f32()
+    zero := 0.0.to_f32()
+    one := 1.0.to_f32()
+    mut planes := [List[u8](), List[u8](), List[u8]()]
+    mut sx := List[float]()
+    mut xs := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut sa := zero
+        mut sum := zero
+        for j in g..g + group
+            sa = sa + (if x[j] < zero then -x[j] else x[j])
+            sum = sum + x[j]
+        s := if sa > zero then sa / lim else one
+        inv := one / s
+        sx.push(s.to_float())
+        xs.push(sum.to_float())
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                mut xi := (x[j] * inv).to_float().round().to_int()
+                for pl in 0..3
+                    d := ((xi + 128) & 255) - 128
+                    planes[pl].push_u8(d & 255)
+                    xi = (xi - d) >> 8
+                j += 2
+        g += group
+    mut all := List[u8]()
+    for pl in planes
+        all.extend(pl)
+    (bytes.from_list(all).block_i8(x.len()), sx, xs)
+
+## The three buffers a packing of the f32 profile writes.
+struct Pack32
+    xt gpu.Buffer
+    sx gpu.Buffer
+    xs gpu.Buffer
+
+fn Pack32.make(dev gpu.Device, cols int, groups int) Pack32 ! gpu.GpuError
+    Pack32(xt: dev.buffer(4 * cols)?, sx: dev.buffer(4 * groups)?, xs: dev.buffer(4 * groups)?)
+
+## The buffers a fused packing writes: a buffer a digit plane.
+struct Planes32
+    x0 gpu.Buffer
+    x1 gpu.Buffer
+    x2 gpu.Buffer
+    sx gpu.Buffer
+    xs gpu.Buffer
+
+fn Planes32.make(dev gpu.Device, cols int, groups int) Planes32 ! gpu.GpuError
+    Planes32(
+        x0: dev.buffer(cols)?,
+        x1: dev.buffer(cols)?,
+        x2: dev.buffer(cols)?,
+        sx: dev.buffer(4 * groups)?,
+        xs: dev.buffer(4 * groups)?,
+    )
+
+## The planes of `o` hold the digits of `self.xt` (4 lanes: plane p of column c is byte (c / 4) * 16 + c % 4 + 4 * p).
+fn Pack32.same(self, o Planes32, cols int, groups int, what str)
+    xt := buf_bytes(self.xt, 4 * cols)
+    planes := [buf_bytes(o.x0, cols), buf_bytes(o.x1, cols), buf_bytes(o.x2, cols)]
+    for c in 0..cols
+        for pl in 0..3
+            assert(
+                planes[pl][c] == xt[c / 4 * 16 + c % 4 + 4 * pl],
+                "{what}: digit {pl} of column {c} differs",
+            )
+    assert(self.sx.read_f32(groups) == o.sx.read_f32(groups), "{what}: scales differ")
+    assert(self.xs.read_f32(groups) == o.xs.read_f32(groups), "{what}: sums differ")
+
+fn buf_bytes(b gpu.Buffer, n int) bytes
+    mut l := List[u8]()
+    for v in b.read_i32(n / 4)
+        l.push_i32_le(v)
+    bytes.from_list(l)
+
+fn cpu_attn(
+    q List[float],
+    kc List[float],
+    vc List[float],
+    n int,
+    heads int,
+    nkv int,
+    hd int,
+) List[float]
+    mut out := List[float]()
+    scale := 1.0 / hd.to_float().sqrt()
+    for h in 0..heads
+        kvh := h / (heads / nkv)
+        mut sc := List[float]()
+        for t in 0..n
+            b := (t * nkv + kvh) * hd
+            sc.push(q[h * hd..h * hd + hd].dot(kc[b..b + hd]) * scale)
+        mut mx := -1.0e300
+        for s in sc
+            if s > mx
+                mx = s
+        mut sum := 0.0
+        for t in 0..n
+            sc[t] = (sc[t] - mx).exp()
+            sum += sc[t]
+        for f in 0..hd
+            mut o := 0.0
+            for t in 0..n
+                o += sc[t] / sum * vc[(t * nkv + kvh) * hd + f]
+            out.push(o)
+    out
+
+## `attn16` against `Ops.attn` of std.gpu.12 on the same half-precision caches: the same bits at two threadgroup sizes.
+fn check16(
+    dev gpu.Device,
+    lk layer.Kernels,
+    q List[float],
+    ks List[float],
+    vs List[float],
+    n int,
+    heads int,
+    nkv int,
+    hd int,
+) ! gpu.GpuError
+    ops := decode.open(dev)?
+    mut kh := List[u8]()
+    mut vh := List[u8]()
+    for x in ks
+        kh.push_f16_le(x)
+    for x in vs
+        vh.push_f16_le(x)
+    kc := dev.upload(bytes.from_list(kh))?
+    vc := dev.upload(bytes.from_list(vh))?
+    qb := dev.buffer(8 * heads * hd)?
+    qb.write_f64(q)
+    scratch := dev.buffer(8 * heads * n)?
+    blocks := dev.buffer(8 * heads * hd * ((n + 15) / 16))?
+    want := dev.buffer(8 * heads * hd)?
+    out := dev.buffer(8 * heads * hd)?
+    dev.run_all([ops.attn(qb, kc, vc, scratch, want, n, heads, nkv, hd, n)])?
+    for tg in [layer.ATTN_TG, 5]
+        dev.run_all([lk.attn16(qb, kc, vc, scratch, blocks, out, n, heads, nkv, hd, n, tg)])?
+        assert(
+            out.read_f64(heads * hd) == want.read_f64(heads * hd),
+            "half attention differs, hd {hd}, {n} positions, {tg} threads",
+        )
+
+## `Kernels32.product` gives the numbers of `quant.fused_u4i8_job` with one lane, whatever the threads of a row.
+fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
+    rows := 7
+    gb := 16
+    for groups in [1, 5, 40]
+        cols := groups * 2 * gb
+        mut wl := List[u8]()
+        for i in 0..rows * groups * gb
+            wl.push_u8((i * 73 + 19) % 256)
+        mut halves := List[u8]()
+        for i in 0..2 * rows * groups
+            h := (if i % 3 == 0 then 47104 else 14336) + i * 37 % 2048
+            halves.push_u8(h % 256)
+            halves.push_u8(h / 256)
+        mut planes := List[gpu.Buffer]()
+        for pl in 0..3
+            mut xl := List[u8]()
+            for c in 0..cols
+                xl.push_u8((c * (29 + 12 * pl) + 5 * pl) % 255 + (if c % 2 == 0 then 0 else 1))
+            planes.push(dev.upload(bytes.from_list(xl))?)
+        wb := dev.upload(bytes.from_list(wl))?
+        hb := dev.upload(bytes.from_list(halves))?
+        sxb := dev.buffer(4 * groups)?
+        cxb := dev.buffer(4 * groups)?
+        xsb := dev.buffer(4 * groups)?
+        sxb.write_f32([v.to_f32().to_float() for v in vals(groups, 0.01, 7)])
+        cxb.write_f32([v.to_f32().to_float() for v in vals(groups, 3.0, 2)])
+        xsb.write_f32([v.to_f32().to_float() for v in vals(groups, 20.0, 3)])
+        fs := decode.FoldScales(
+            soff: 0,
+            srow: groups,
+            sgrp: 1,
+            boff: rows * groups,
+            brow: groups,
+            bgrp: 1,
+        )
+        want := dev.buffer(4 * rows)?
+        got := dev.buffer(4 * rows)?
+        fp := quant.fused_u4i8_pipeline(dev)?
+        for mode in [0, 1]
+            wbufs := [wb, planes[0], planes[1], planes[2], hb, hb, sxb, cxb, xsb, want]
+            gbufs := [wb, planes[0], planes[1], planes[2], hb, hb, sxb, cxb, xsb, got]
+            dev.run_all([quant.fused_u4i8_job(
+                fp,
+                wbufs,
+                rows,
+                groups,
+                1,
+                mode,
+                0,
+                groups * gb,
+                gb,
+                fs,
+                0,
+            )])?
+            for lay in [
+                (1, 0, 1),
+                (4, 0, 1),
+                (32, 0, 1),
+                (8, 0, 2),
+                (32, 0, 4),
+                (0, 1, 1),
+                (0, 2, 3),
+                (0, 4, 4),
+            ]
+                tpr, split, rpt := lay
+                dev.run_all([k32.product(
+                    gbufs,
+                    rows,
+                    groups,
+                    mode,
+                    groups * gb,
+                    gb,
+                    fs,
+                    tpr,
+                    split,
+                    rpt,
+                )])?
+                assert(
+                    got.read_f32(rows) == want.read_f32(rows),
+                    "product differs: {groups} groups, mode {mode}, layout {tpr} {split} {rpt}",
+                )
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu layer ok")
+        return
+    lk := layer.open(dev)?
+    for group in [16, 64]
+        cols := 192
+        mut x := vals(cols, 3.0, 37)
+        x[5] = 0.0
+        for j in 64..64 + group
+            x[j] = 0.0
+        xb := dev.buffer(8 * cols)?
+        xb.write_f64(x)
+        xt := dev.buffer(4 * cols)?
+        sx := dev.buffer(8 * (cols / group))?
+        xs := dev.buffer(8 * (cols / group))?
+        dev.run_all([lk.pack(xb, xt, sx, xs, cols, group)])?
+        want_xt, want_sx, want_xs := cpu_pack(x, group)
+        assert(buf_bytes(xt, 4 * cols) == want_xt, "pack digits differ, group {group}")
+        assert(sx.read_f64(cols / group) == want_sx, "pack scales differ, group {group}")
+        assert(xs.read_f64(cols / group) == want_xs, "pack sums differ, group {group}")
+    # std.gpu.20: the same packing in the f32 profile
+    k32 := layer.open32(dev)?
+    for group in [16, 64]
+        cols := 192
+        mut x := [v.to_f32() for v in vals(cols, 3.0, 37)]
+        x[5] = 0.0.to_f32()
+        for j in 64..64 + group
+            x[j] = 0.0.to_f32()
+        xb := dev.buffer(4 * cols)?
+        xb.write_f32([v.to_float() for v in x])
+        xt := dev.buffer(4 * cols)?
+        sx := dev.buffer(4 * (cols / group))?
+        xs := dev.buffer(4 * (cols / group))?
+        dev.run_all([k32.pack(xb, xt, sx, xs, cols, group)])?
+        want_xt, want_sx, want_xs := cpu_pack32(x, group)
+        assert(buf_bytes(xt, 4 * cols) == want_xt, "f32 pack digits differ, group {group}")
+        assert(sx.read_f32(cols / group) == want_sx, "f32 pack scales differ, group {group}")
+        assert(xs.read_f32(cols / group) == want_xs, "f32 pack sums differ, group {group}")
+    # std.gpu.21: the stacked forms give the numbers of `Ops32.kv_append` and `Ops32.swiglu`
+    o32 := decode.open32(dev)?
+    sw := 24
+    soff := 40
+    st := [v.to_f32().to_float() for v in vals(soff + 2 * sw, 2.5, 59)]
+    stb := dev.buffer(4 * (soff + 2 * sw))?
+    stb.write_f32(st)
+    kb32 := dev.buffer(4 * sw)?
+    vb32 := dev.buffer(4 * sw)?
+    kb32.write_f32(st[soff..soff + sw])
+    vb32.write_f32(st[soff + sw..soff + 2 * sw])
+    kc1 := dev.buffer(2 * 3 * sw)?
+    vc1 := dev.buffer(2 * 3 * sw)?
+    kc2 := dev.buffer(2 * 3 * sw)?
+    vc2 := dev.buffer(2 * 3 * sw)?
+    half_n := soff / 2 + sw
+    sw1 := dev.buffer(4 * half_n)?
+    sw2 := dev.buffer(4 * half_n)?
+    gb32 := dev.buffer(4 * half_n)?
+    ub32 := dev.buffer(4 * half_n)?
+    gb32.write_f32(st[..half_n])
+    ub32.write_f32(st[half_n..])
+    dev.run_all([
+        k32.kv_append_at(stb, kc1, vc1, 2, sw, soff),
+        o32.kv_append(kb32, vb32, kc2, vc2, 2, sw),
+        k32.swiglu_at(stb, sw1, half_n),
+        o32.swiglu(gb32, ub32, sw2, half_n),
+    ])?
+    assert(kc1.take(2 * 3 * sw) == kc2.take(2 * 3 * sw), "stacked kv_append keys differ")
+    assert(vc1.take(2 * 3 * sw) == vc2.take(2 * 3 * sw), "stacked kv_append values differ")
+    assert(sw1.read_f32(half_n) == sw2.read_f32(half_n), "stacked swiglu differs")
+    # std.gpu.21: the fused jobs give the bytes of the separate ones
+    fcols := 128
+    fgroup := 32
+    fgroups := fcols / fgroup
+    eps := 0.000001.to_f32()
+    xr := dev.buffer(4 * fcols)?
+    wr := dev.buffer(4 * fcols)?
+    yr := dev.buffer(4 * fcols)?
+    xr.write_f32([v.to_f32().to_float() for v in vals(fcols, 2.0, 41)])
+    wr.write_f32([v.to_f32().to_float() for v in vals(fcols, 1.5, 67)])
+    a1 := Pack32.make(dev, fcols, fgroups)?
+    a2 := Planes32.make(dev, fcols, fgroups)?
+    dev.run_all([
+        o32.rms(xr, wr, yr, fcols, eps, 0),
+        k32.pack(yr, a1.xt, a1.sx, a1.xs, fcols, fgroup),
+        k32.rms_pack(xr, wr, a2.x0, a2.x1, a2.x2, a2.sx, a2.xs, fcols, eps, 0, fgroup, 3),
+    ])?
+    a1.same(a2, fcols, fgroups, "rms_pack")
+    gub := dev.buffer(4 * 2 * fcols)?
+    gub.write_f32([v.to_f32().to_float() for v in vals(2 * fcols, 3.0, 73)])
+    b1 := Pack32.make(dev, fcols, fgroups)?
+    b2 := Planes32.make(dev, fcols, fgroups)?
+    dev.run_all([
+        k32.swiglu_at(gub, yr, fcols),
+        k32.pack(yr, b1.xt, b1.sx, b1.xs, fcols, fgroup),
+        k32.swiglu_pack(gub, b2.x0, b2.x1, b2.x2, b2.sx, b2.xs, fcols, fgroup, 3),
+    ])?
+    b1.same(b2, fcols, fgroups, "swiglu_pack")
+    # one digit: every byte of a group is a digit from -127 to 127, and the largest magnitude is 127
+    c1 := Planes32.make(dev, fcols, fgroups)?
+    dev.run_all([k32.swiglu_pack(gub, c1.x0, c1.x0, c1.x0, c1.sx, c1.xs, fcols, fgroup, 1)])?
+    one_digit := buf_bytes(c1.x0, fcols)
+    mut top := 0
+    for i in 0..fgroup
+        d := one_digit.i8(i).abs()
+        top = top.max(d)
+    assert(top == 127, "one-digit packing: the largest digit is {top}")
+    frows := 3
+    sums := dev.buffer(4 * frows * fgroups * 4)?
+    sums.write_i32([
+        (i * 7919 % 4001 - 2000) * (if i % 4 == 3 then 0 else 1)
+        for i in 0..frows * fgroups * 4
+    ])
+    mut hs := List[u8]()
+    mut hb := List[u8]()
+    for i in 0..frows * fgroups
+        hs.push_f16_le(((i * 31 % 17) - 8).to_float() * 0.01)
+        hb.push_f16_le(((i * 17 % 13) - 6).to_float() * 0.02)
+    scb := dev.upload(bytes.from_list(hs))?
+    bib := dev.upload(bytes.from_list(hb))?
+    biasb := dev.buffer(4 * frows)?
+    resb := dev.buffer(4 * frows)?
+    biasb.write_f32([0.25, -1.5, 3.0])
+    resb.write_f32([10.0, 20.0, -30.0])
+    f1 := dev.buffer(4 * frows)?
+    f2 := dev.buffer(4 * frows)?
+    f3 := dev.buffer(4 * frows)?
+    fsc := decode.FoldScales(soff: 0, srow: fgroups, sgrp: 1, boff: 0, brow: fgroups, bgrp: 1)
+    dev.run_all([
+        o32.fold(sums, scb, bib, a1.sx, a1.sx, a1.xs, f1, frows, fgroups, 4, 1, 0, 1, fsc, 0),
+        o32.add(f1, biasb, f1, frows),
+        o32.add(resb, f1, f3, frows),
+        k32.fold_rows(sums, scb, bib, a1.sx, a1.xs, biasb, resb, f2, frows, fgroups, 3, true, true),
+    ])?
+    assert(f2.read_f32(frows) == f3.read_f32(frows), "fold_rows differs")
+    # the attention's last pass with the packing
+    ah := 2
+    ahd := 32
+    apos := 5
+    aw := ahd
+    akc := dev.buffer(2 * apos * aw)?
+    avc := dev.buffer(2 * apos * aw)?
+    akb := dev.buffer(4 * aw)?
+    avb := dev.buffer(4 * aw)?
+    for pos in 0..apos
+        akb.write_f32([v.to_f32().to_float() for v in vals(aw, 1.0 + pos.to_float() * 0.1, 29)])
+        avb.write_f32([v.to_f32().to_float() for v in vals(aw, 0.5 + pos.to_float() * 0.05, 43)])
+        dev.run_all([o32.kv_append(akb, avb, akc, avc, pos, aw)])?
+    aq := dev.buffer(4 * ah * ahd)?
+    aq.write_f32([v.to_f32().to_float() for v in vals(ah * ahd, 1.5, 53)])
+    ascr := dev.buffer(4 * ah * (apos + ahd * ((apos + 15) / 16)))?
+    aout := dev.buffer(4 * ah * ahd)?
+    d1 := Pack32.make(dev, ah * ahd, 2)?
+    d2 := Planes32.make(dev, ah * ahd, 2)?
+    mut plain := o32.attn_fast(aq, akc, avc, ascr, aout, apos, ah, 1, ahd, apos)
+    plain.push(k32.pack(aout, d1.xt, d1.sx, d1.xs, ah * ahd, 32))
+    dev.run_all(plain)?
+    mut fused := o32.attn_fast(aq, akc, avc, ascr, aout, apos, ah, 1, ahd, apos)
+    fused[3] = k32.attn_sum_pack(
+        ascr,
+        d2.x0,
+        d2.x1,
+        d2.x2,
+        d2.sx,
+        d2.xs,
+        apos,
+        ah,
+        ahd,
+        apos,
+        32,
+        3,
+    )
+    dev.run_all(fused)?
+    d1.same(d2, ah * ahd, 2, "attn_sum_pack")
+    # mode 1 of the RMSNorm: the factor of `Ops32.rms` with the 16-lane sum
+    a3 := Pack32.make(dev, fcols, fgroups)?
+    a4 := Planes32.make(dev, fcols, fgroups)?
+    dev.run_all([
+        o32.rms(xr, wr, yr, fcols, eps, 1),
+        k32.pack(yr, a3.xt, a3.sx, a3.xs, fcols, fgroup),
+        k32.rms_pack(xr, wr, a4.x0, a4.x1, a4.x2, a4.sx, a4.xs, fcols, eps, 1, fgroup, 3),
+    ])?
+    a3.same(a4, fcols, fgroups, "rms_pack mode 1")
+    # rope_qkv: q rotated in place, the rotated key and the value appended as halves
+    rh := 3
+    rhd := 16
+    rw := rhd
+    rq := [v.to_f32().to_float() for v in vals(rh * rhd + 2 * rw, 1.5, 61)]
+    rcs := dev.buffer(4 * (rhd / 2))?
+    rsn := dev.buffer(4 * (rhd / 2))?
+    rcs.write_f32([v.to_f32().to_float() for v in vals(rhd / 2, 1.0, 13)])
+    rsn.write_f32([v.to_f32().to_float() for v in vals(rhd / 2, 0.9, 17)])
+    rq1 := dev.buffer(4 * rh * rhd)?
+    rk1 := dev.buffer(4 * rw)?
+    rv1 := dev.buffer(4 * rw)?
+    rq1.write_f32(rq[..rh * rhd])
+    rk1.write_f32(rq[rh * rhd..rh * rhd + rw])
+    rv1.write_f32(rq[rh * rhd + rw..])
+    rq2 := dev.buffer(4 * (rh * rhd + 2 * rw))?
+    rq2.write_f32(rq)
+    rkc1 := dev.buffer(2 * 2 * rw)?
+    rvc1 := dev.buffer(2 * 2 * rw)?
+    rkc2 := dev.buffer(2 * 2 * rw)?
+    rvc2 := dev.buffer(2 * 2 * rw)?
+    dev.run_all([
+        o32.rope(rq1, rcs, rsn, rh, rhd),
+        o32.rope_kv(rk1, rv1, rcs, rsn, rkc1, rvc1, 1, rhd, 1),
+        k32.rope_qkv(rq2, rcs, rsn, rkc2, rvc2, rq2, rh, 1, rhd, 1, false),
+    ])?
+    assert(rq2.read_f32(rh * rhd) == rq1.read_f32(rh * rhd), "rope_qkv: q differs")
+    assert(rkc2.take(2 * 2 * rw) == rkc1.take(2 * 2 * rw), "rope_qkv: keys differ")
+    assert(rvc2.take(2 * 2 * rw) == rvc1.take(2 * 2 * rw), "rope_qkv: values differ")
+    # with the bias: `Ops32.add` of the bias first
+    rbias := [v.to_f32().to_float() for v in vals(rh * rhd + 2 * rw, 0.5, 23)]
+    rbq := dev.buffer(4 * rh * rhd)?
+    rbk := dev.buffer(4 * rw)?
+    rbv := dev.buffer(4 * rw)?
+    rball := dev.buffer(4 * (rh * rhd + 2 * rw))?
+    rbq.write_f32(rbias[..rh * rhd])
+    rbk.write_f32(rbias[rh * rhd..rh * rhd + rw])
+    rbv.write_f32(rbias[rh * rhd + rw..])
+    rball.write_f32(rbias)
+    rq1.write_f32(rq[..rh * rhd])
+    rq2.write_f32(rq)
+    dev.run_all([
+        o32.add(rq1, rbq, rq1, rh * rhd),
+        o32.add(rk1, rbk, rk1, rw),
+        o32.add(rv1, rbv, rv1, rw),
+        o32.rope(rq1, rcs, rsn, rh, rhd),
+        o32.rope_kv(rk1, rv1, rcs, rsn, rkc1, rvc1, 1, rhd, 0),
+        k32.rope_qkv(rq2, rcs, rsn, rkc2, rvc2, rball, rh, 1, rhd, 0, true),
+    ])?
+    assert(rq2.read_f32(rh * rhd) == rq1.read_f32(rh * rhd), "rope_qkv with bias: q differs")
+    assert(rkc2.take(2 * 2 * rw) == rkc1.take(2 * 2 * rw), "rope_qkv with bias: keys differ")
+    assert(rvc2.take(2 * 2 * rw) == rvc1.take(2 * 2 * rw), "rope_qkv with bias: values differ")
+    heads := 4
+    nkv := 2
+    for hd in [16, 20]
+        for n in [1, 17, 70]
+            w := nkv * hd
+            q := vals(heads * hd, 1.5, 53)
+            ks := vals((n - 1) * w, 2.0, 29)
+            vs := vals((n - 1) * w, 1.0, 71)
+            k := vals(w, 2.0, 31)
+            v := vals(w, 1.0, 43)
+            qb := dev.buffer(8 * heads * hd)?
+            kb := dev.buffer(8 * w)?
+            vb := dev.buffer(8 * w)?
+            kc := dev.buffer(8 * n * w)?
+            vc := dev.buffer(8 * n * w)?
+            scratch := dev.buffer(8 * heads * n)?
+            out := dev.buffer(8 * heads * hd)?
+            qb.write_f64(q)
+            kb.write_f64(k)
+            vb.write_f64(v)
+            if n > 1
+                kc.write_f64(ks)
+                vc.write_f64(vs)
+            want := cpu_attn(q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)
+            for tg in [layer.ATTN_TG, 5]
+                dev.run_all([
+                    lk.kv_append64(kb, vb, kc, vc, n - 1, w),
+                    lk.attn64(qb, kc, vc, scratch, out, n, heads, nkv, hd, n, tg),
+                ])?
+                assert(
+                    out.read_f64(heads * hd) == want,
+                    "attention differs, hd {hd}, {n} positions, {tg} threads",
+                )
+            check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
+    check_product(dev, k32)?
+    print("gpu layer ok")

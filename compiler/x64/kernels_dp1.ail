@@ -1,0 +1,300 @@
+## The AVX-VNNI forms of the one-token and few-token kernels (ADR 1347, kksimp/ail#1698, #1647): `rt.vec_blk_u4i8_1_dp`,
+## `_4_dp`, `_8_dp`, `_16_dp` (the block product of `out.block_u4i8`, type.bytes.24) and `rt.vec_q80_dp` (the row sums of
+## `sums_q8_0`, type.bytes.25), with `vpdpbusd` (an unsigned byte times a signed one, four products added into a doubleword
+## lane: `vpmaddubsw` and `vpmaddwd` in one instruction, no fold every few steps). `rt.vec_q40_dp` and `rt.vec_q4k_dp`
+## are the kernels of kernels_q40.ail and kernels_q4k.ail (no gain from VNNI there). The multi-token kernels `rt.vec_mq40_dp`,
+## `_mq80_dp`, `_mq4k_dp`, `_mq6k_dp`, `_mq3k_dp`, `_mq5k_dp` and `_mq2k_dp` are assembled in their own files. Their AIL bodies are in
+## compiler/rt/native/bdp.ail; they are called only where `rt.vnni_ok` says the CPU has AVX-VNNI (CPUID leaf 7 sub-leaf 1,
+## eax bit 4, as `lane_isa_probe` reads it); the kernels without `_dp` run elsewhere. Integer sums are exact, so the
+## results are those of the kernels they stand beside.
+use codegen
+
+## How far ahead of the weights being read the one-token kernels prefetch, in bytes (ADR 1388, kksimp/ail#1800); see
+## compiler/a64/kernels_dp1.ail.
+PF_AHEAD := 4096
+
+## The kernels this file assembles.
+pub fn is_dp1_kernel(name str) bool
+    name == "rt.vec_blk_u4i8_1_dp"
+        or name == "rt.vec_blk_u4i8_4_dp"
+        or name == "rt.vec_blk_u4i8_8_dp"
+        or name == "rt.vec_blk_u4i8_16_dp"
+        or name == "rt.vec_q80_dp"
+        or name == "rt.vec_q40_dp"
+        or name == "rt.vec_q4k_dp"
+        or name == "rt.vnni_ok"
+
+pub fn gen_dp1_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_blk_u4i8_1_dp" => dp1_blk1(mut a)
+        "rt.vec_blk_u4i8_4_dp" => dp1_blkn(mut a, 4)
+        "rt.vec_blk_u4i8_8_dp" => dp1_blkn(mut a, 8)
+        "rt.vec_blk_u4i8_16_dp" => dp1_blkn(mut a, 16)
+        "rt.vec_q80_dp" => dp1_q80(mut a)
+        "rt.vec_q40_dp" => gen_q40_kernel(mut a, "rt.vec_q40")
+        "rt.vec_q4k_dp" => gen_q4k_kernel(mut a, "rt.vec_q4k")
+        _ => dp1_ok(mut a)
+
+## `rt.vnni_ok() int`: 1 when the CPU has AVX-VNNI (CPUID leaf 7, sub-leaf 1, eax bit 4; the leaf and the sub-leaf are checked
+## to exist first), else 3 when it has AVX512-VNNI on 256-bit vectors (leaf 7 sub-leaf 0: ebx bit 16 AVX512F and bit 31
+## AVX512VL, ecx bit 11 AVX512_VNNI; and the operating system saves the state: leaf 1 ecx bit 27 OSXSAVE, `xgetbv` bits 1, 2, 5,
+## 6 and 7 of XCR0), else 0. rbx is callee-saved, so cpuid's use of it is bracketed.
+fn dp1_ok(mut a Asm)
+    done := a.label()
+    avx512 := a.label()
+    a.push(RBX)
+    a.mov_ri(R8, 0)
+    a.mov_ri(RAX, 0)
+    a.cpuid()
+    a.alu_ri("cmp", RAX, 7)
+    a.jcc(CC_B, done)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 0)
+    a.cpuid()
+    a.mov_rr(R10, RBX)
+    a.mov_rr(R11, RCX)
+    a.alu_ri("cmp", RAX, 1)
+    a.jcc(CC_B, avx512)
+    a.mov_ri(RAX, 7)
+    a.mov_ri(RCX, 1)
+    a.cpuid()
+    a.alu_ri("and", RAX, 16)
+    a.jcc(CC_E, avx512)
+    a.mov_ri(R8, 1)
+    a.jmp(done)
+    a.bind(avx512)
+    a.mov_rr(R9, R10)
+    a.shift_ri("shr", R9, 31)
+    a.jcc(CC_E, done)
+    a.mov_rr(R9, R10)
+    a.alu_ri("and", R9, 65536)
+    a.jcc(CC_E, done)
+    a.mov_rr(R9, R11)
+    a.alu_ri("and", R9, 2048)
+    a.jcc(CC_E, done)
+    a.mov_ri(RAX, 1)
+    a.cpuid()
+    a.alu_ri("and", RCX, 134217728)
+    a.jcc(CC_E, done)
+    a.mov_ri(RCX, 0)
+    a.xgetbv()
+    a.alu_ri("and", RAX, 230)
+    a.alu_ri("cmp", RAX, 230)
+    a.jcc(CC_NE, done)
+    a.mov_ri(R8, 3)
+    a.bind(done)
+    a.mov_rr(RAX, R8)
+    a.pop(RBX)
+    a.ret()
+
+## `rt.vec_blk_u4i8_1_dp(blk)`: `rt.vec_blk_u4i8_1` with `vpdpbusd`: a step of 32 bytes splits them (`vpand`,
+## `vpsrlw`, `vpand`) and adds the low nibbles against the low columns into the doublewords of ymm0 and the high ones
+## against the high columns into ymm1; a last step of 16 on xmm (into ymm5, so the upper lanes of ymm0 stay) when `blk[56]`
+## is 1. rax = blk, rdi = the weights, rsi = the low columns, r8 = the high ones, rdx = out, rcx = the 32-byte steps
+## left, r9 = the groups left in a row, r11 = the rows left. ymm0 to ymm5 only.
+fn dp1_blk1(mut a Asm)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(4, RAX)
+    a.vpbroadcastq(4, 4)
+    a.mov_rr(RAX, RDI)
+    a.mov_rm(RDI, at(RAX, 0))
+    a.mov_rm(RSI, at(RAX, 8))
+    a.mov_rm(RDX, at(RAX, 16))
+    a.mov_rm(R11, at(RAX, 48))
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    tail := a.label()
+    done := a.label()
+    a.bind(rowtop)
+    a.mov_rm(R9, at(RAX, 40))
+    a.bind(grptop)
+    a.vpd_rrr(87, 0, 0, 0)
+    a.vpd_rrr(87, 1, 1, 1)
+    a.mov_rm(RCX, at(RAX, 24))
+    a.mov_rm(R8, at(RAX, 32))
+    a.alu_rr("add", R8, RSI)
+    a.alu_ri("cmp", RCX, 0)
+    a.jcc(CC_E, tail)
+    a.bind(top)
+    a.prefetch(at(RDI, PF_AHEAD), 1)
+    a.vmovdqu_rm(1, 2, at(RDI, 0))
+    a.vint_rr(1, 1, 219, 3, 2, 4)
+    a.vpsrlw_ri(1, 2, 2, 4)
+    a.vint_rr(1, 1, 219, 2, 2, 4)
+    a.vpdpbusd_m(1, 0, 3, at(RSI, 0))
+    a.vpdpbusd_m(1, 1, 2, at(R8, 0))
+    a.alu_ri("add", RDI, 32)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", R8, 32)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+    a.bind(tail)
+    a.mov_rm(R10, at(RAX, 56))
+    a.alu_ri("cmp", R10, 0)
+    a.jcc(CC_E, done)
+    a.vmovdqu_rm(0, 2, at(RDI, 0))
+    a.vint_rr(0, 1, 219, 3, 2, 4)
+    a.vpsrlw_ri(0, 2, 2, 4)
+    a.vint_rr(0, 1, 219, 2, 2, 4)
+    a.vpd_rrr(87, 5, 5, 5)
+    a.vpdpbusd_m(0, 5, 3, at(RSI, 0))
+    a.vpdpbusd_m(0, 5, 2, at(R8, 0))
+    a.vpaddd_rrr(0, 0, 5)
+    a.alu_ri("add", RDI, 16)
+    a.alu_ri("add", R8, 16)
+    a.bind(done)
+    a.vpaddd_rrr(0, 0, 1)
+    a.vextracti128_hi(3, 0)
+    a.vpmovsxdq(2, 0)
+    a.vpmovsxdq(3, 3)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vextracti128_hi(3, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vpunpckhqdq_rrr(3, 2, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vmovq_rx(R10, 2)
+    a.mov_mr(at(RDX, 0), R10)
+    a.alu_ri("add", RDX, 8)
+    a.mov_rr(RSI, R8)
+    a.alu_ri("sub", R9, 1)
+    a.jcc(CC_NE, grptop)
+    a.mov_rm(RSI, at(RAX, 8))
+    a.alu_ri("sub", R11, 1)
+    a.jcc(CC_NE, rowtop)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_blk_u4i8_4_dp(blk)`, `_8_dp`, `_16_dp`: the block product against `tw` token lanes. A step takes the 4 bytes
+## of 4 packed weights, broadcast to every lane, splits them and adds the low and the high nibbles times the 4 columns of
+## every lane straight into the doublewords of ymm2 (ymm3 for the lanes 8 to 15): lane `l` is token `l`'s sum, so there is
+## no fold. The registers of `rt.vec_blk_u4i8_4`: rax = blk, rdi = the weights, rsi = x, rdx = out, rcx = the steps left
+## in a group, r8 = the high columns, r9 = the groups left in a row, r11 = the rows left; ymm0 = the mask, ymm6 to ymm9
+## scratch (saved: xmm6 and xmm7 for Windows, xmm8 and xmm9 for AIL).
+fn dp1_blkn(mut a Asm, tw int)
+    l := if tw == 4 then 0 else 1
+    nreg := if tw == 16 then 2 else 1
+    a.alu_ri("sub", RSP, 64)
+    for r in 0..4
+        a.vmovups_mr128(at(RSP, 16 * r), 6 + r)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(0, RAX)
+    a.vpbroadcastq(0, 0)
+    a.mov_rr(RAX, RDI)
+    a.mov_rm(RDI, at(RAX, 0))
+    a.mov_rm(RSI, at(RAX, 8))
+    a.mov_rm(RDX, at(RAX, 16))
+    a.mov_rm(R11, at(RAX, 48))
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    a.bind(rowtop)
+    a.mov_rm(R9, at(RAX, 40))
+    a.bind(grptop)
+    for r in 2..(2 + nreg)
+        a.vpd_rrr(87, r, r, r)
+    a.mov_rm(RCX, at(RAX, 24))
+    a.mov_rm(R8, at(RAX, 32))
+    a.alu_rr("add", R8, RSI)
+    a.bind(top)
+    a.vint_rm(l, 2, 88, 6, 0, at(RDI, 0))
+    a.vpsrlw_ri(l, 7, 6, 4)
+    a.vint_rr(l, 1, 219, 7, 7, 0)
+    a.vint_rr(l, 1, 219, 6, 6, 0)
+    for h in 0..2
+        base := if h == 0 then RSI else R8
+        reg := 6 + h
+        a.vpdpbusd_m(l, 2, reg, at(base, 0))
+        if tw == 16
+            a.vpdpbusd_m(l, 3, reg, at(base, 32))
+    a.alu_ri("add", RDI, 4)
+    a.alu_ri("add", RSI, tw * 4)
+    a.alu_ri("add", R8, tw * 4)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+    for r in 0..nreg
+        a.vpmovsxdq(8, 2 + r)
+        a.vmovupd_mr(at(RDX, 64 * r), 8)
+        if tw >= 8
+            a.vextracti128_hi(9, 2 + r)
+            a.vpmovsxdq(9, 9)
+            a.vmovupd_mr(at(RDX, 64 * r + 32), 9)
+    a.alu_ri("add", RDX, tw * 8)
+    a.mov_rr(RSI, R8)
+    a.alu_ri("sub", R9, 1)
+    a.jcc(CC_NE, grptop)
+    a.mov_rm(RSI, at(RAX, 8))
+    a.alu_ri("sub", R11, 1)
+    a.jcc(CC_NE, rowtop)
+    for r in 0..4
+        a.vmovups_rm128(6 + r, at(RSP, 16 * r))
+    a.alu_ri("add", RSP, 64)
+    a.vzeroupper()
+    a.ret()
+
+## Block `k` of four into ymm `k`: the eight doubleword sums of its products. The signed weights are biased to unsigned
+## bytes (`vpxor` by 0x80 in ymm7: `w + 128`), so `vpdpbusd` gives `sum((w + 128) * x)`, and `vpdpbusd` of 128 against
+## the activations `128 * sum(x)` (ymm6, cleared first), which the `vpsubd` takes off: `sum(w * x)`, exact for every
+## signed byte, where `vpsignb` would wrap an activation of -128. ymm4 = the weights, ymm5 = the activations.
+fn dp1_q80_block(mut a Asm, k int)
+    a.vmovdqu_rm(1, 4, at(RDI, 34 * k))
+    a.vmovdqu_rm(1, 5, at(RSI, 32 * k))
+    a.vint_rr(1, 1, 239, 4, 4, 7)
+    a.vpd_rrr(87, k, k, k)
+    a.vpd_rrr(87, 6, 6, 6)
+    a.vpdpbusd(1, k, 4, 5)
+    a.vpdpbusd(1, 6, 7, 5)
+    a.vint_rr(1, 1, 250, k, k, 6)
+
+## `rt.vec_q80_dp(p, q, nb, out)`: the sums of `rt.vec_q80` (rdi = p, rsi = q, rdx = nb (not 0), rcx = out): four blocks a
+## pass, folded and stored as in kernels_q80.ail, then the blocks left one at a time. ymm0 to ymm7 only.
+fn dp1_q80(mut a Asm)
+    a.alu_ri("add", RDI, 2)
+    a.mov_ri(RAX, -9187201950435737472)
+    a.vmovq_xr(7, RAX)
+    a.vpbroadcastq(7, 7)
+    top4 := a.label()
+    tail := a.label()
+    top := a.label()
+    done := a.label()
+    a.bind(top4)
+    a.alu_ri("cmp", RDX, 4)
+    a.jcc(CC_B, tail)
+    a.prefetch(at(RDI, PF_AHEAD), 1)
+    a.prefetch(at(RDI, PF_AHEAD + 64), 1)
+    for k in 0..4
+        dp1_q80_block(mut a, k)
+    a.vphaddd_rrr(0, 0, 1)
+    a.vphaddd_rrr(2, 2, 3)
+    a.vphaddd_rrr(0, 0, 2)
+    a.vextracti128_hi(3, 0)
+    a.vpaddd_rrr(0, 0, 3)
+    a.vpmovsxdq(0, 0)
+    a.vmovdqu_mr(1, at(RCX, 0), 0)
+    a.alu_ri("add", RDI, 136)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("sub", RDX, 4)
+    a.jmp(top4)
+    a.bind(tail)
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, done)
+    a.bind(top)
+    dp1_q80_block(mut a, 0)
+    a.vextracti128_hi(3, 0)
+    a.vpaddd_rrr(0, 0, 3)
+    a.vpunpckhqdq_rrr(3, 0, 0)
+    a.vpaddd_rrr(0, 0, 3)
+    a.vpmovsxdq(2, 0)
+    a.vpunpckhqdq_rrr(3, 2, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vmovq_rx(RAX, 2)
+    a.mov_mr(at(RCX, 0), RAX)
+    a.alu_ri("add", RDI, 34)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RCX, 8)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.bind(done)
+    a.vzeroupper()
+    a.ret()

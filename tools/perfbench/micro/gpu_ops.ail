@@ -1,0 +1,100 @@
+# The exact device ops (std.gpu.10-13, ADR 1351) at model-sized shapes (1.5B: dim 1536, ffn 8960, 12 heads, 2 KV heads,
+# head size 128, vocabulary 151,936): the best of 5 `run_all` that waits, for 28 copies of the op (one decode token's
+# layers), in microseconds an op. Prints nothing but `no metal` where there is no Metal.
+# `ail build tools/perfbench/micro/gpu_ops.ail -o gpu_ops && ./gpu_ops`.
+use std.gpu
+use std.gpu.decode
+use std.time
+
+fn vals(n int, mul float) List[float]
+    [((i * 37 + 11) % 101).to_float() / 50.0 * mul - mul for i in 0..n]
+
+fn best(dev gpu.Device, name str, jobs List[gpu.Job], per int) ! gpu.GpuError
+    mut b := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        b = b.min(time.mono_ns() - t0)
+    print("{name}: {b / 1000 / per} us an op ({jobs.len()} ops in one buffer)")
+
+fn rep(j gpu.Job, k int) List[gpu.Job]
+    [j for _i in 0..k]
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    ops := decode.open(dev)?
+    dim := 1536
+    ffn := 8960
+    x := dev.buffer(8 * ffn)?
+    y := dev.buffer(8 * ffn)?
+    z := dev.buffer(8 * ffn)?
+    x.write_f64(vals(ffn, 3.0))
+    y.write_f64(vals(ffn, 2.0))
+    best(dev, "rms mode 0 (serial sum), dim", rep(ops.rms(x, y, z, dim, 0.000001, 0), 28), 28)?
+    best(dev, "rms mode 1 (16 lanes), dim", rep(ops.rms(x, y, z, dim, 0.000001, 1), 28), 28)?
+    best(dev, "swiglu, ffn", rep(ops.swiglu(x, y, z, ffn), 28), 28)?
+    best(dev, "add, dim", rep(ops.add(x, y, z, dim), 28), 28)?
+    cs := dev.buffer(8 * 64)?
+    sn := dev.buffer(8 * 64)?
+    cs.write_f64(vals(64, 1.0))
+    sn.write_f64(vals(64, 1.0))
+    best(dev, "rope, 12 heads", rep(ops.rope(x, cs, sn, 12, 128), 28), 28)?
+    heads := 12
+    nkv := 2
+    hd := 128
+    for n in [128, 512, 2048]
+        kc := dev.buffer(2 * n * nkv * hd)?
+        vc := dev.buffer(2 * n * nkv * hd)?
+        sc := dev.buffer(8 * heads * n)?
+        best(
+            dev,
+            "attention, {n} positions",
+            rep(ops.attn(x, kc, vc, sc, z, n, heads, nkv, hd, n), 28),
+            28,
+        )?
+        sc4 := dev.buffer(8 * heads * (n + hd * ((n + 15) / 16)))?
+        mut jobs := List[gpu.Job]()
+        for _l in 0..28
+            jobs.extend(ops.attn_fast(x, kc, vc, sc4, z, n, heads, nkv, hd, n))
+        best(dev, "attention fast, {n} positions", jobs, 28)?
+    out := dev.buffer(4)?
+    lg := dev.buffer(8 * 151936)?
+    best(dev, "argmax, 151936", [ops.argmax(lg, out, 151936)], 1)?
+    # the fold of an MLP matrix (8960 rows, 48 groups, one token, three planes)
+    rows := 8960
+    groups := 48
+    sums := dev.buffer(4 * 3 * rows * groups)?
+    sc := dev.buffer(2 * rows * groups)?
+    bi := dev.buffer(2 * rows * groups)?
+    sx := dev.buffer(8 * groups)?
+    cx := dev.buffer(8 * groups)?
+    xs := dev.buffer(8 * groups)?
+    fo := dev.buffer(8 * rows)?
+    s := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+    best(
+        dev,
+        "fold mode 0, 8960 rows x 48 groups",
+        [ops.fold(sums, sc, bi, sx, cx, xs, fo, rows, groups, 1, 1, 0, rows * groups, s, 0)],
+        1,
+    )?
+    best(
+        dev,
+        "fold mode 1, 8960 rows x 48 groups",
+        [ops.fold(sums, sc, bi, sx, cx, xs, fo, rows, groups, 1, 1, 1, rows * groups, s, 0)],
+        1,
+    )?
+    # the output head: 151,936 rows
+    hrows := 151936
+    hs := dev.buffer(4 * 3 * hrows * groups)?
+    hsc := dev.buffer(2 * hrows * groups)?
+    hbi := dev.buffer(2 * hrows * groups)?
+    hfo := dev.buffer(8 * hrows)?
+    hsc2 := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+    best(
+        dev,
+        "fold mode 0, head 151936 rows x 48 groups",
+        [ops.fold(hs, hsc, hbi, sx, cx, xs, hfo, hrows, groups, 1, 1, 0, hrows * groups, hsc2, 0)],
+        1,
+    )?

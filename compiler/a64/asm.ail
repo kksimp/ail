@@ -335,6 +335,26 @@ pub fn Asm.neg(mut self, d int, m int)
 pub fn Asm.negs(mut self, d int, m int)
     self.alu_rr("subs", d, XZR, m)
 
+## `rev xd, xn`: the eight bytes of `xn` in the other order (type.bytes.15).
+pub fn Asm.rev_x(mut self, d int, n int)
+    self.word(3670019072 + n * 32 + d)
+
+## `clz d, n` and `rbit d, n` on 64 bits (type.num.17).
+pub fn Asm.clz_x(mut self, d int, n int)
+    self.word(3670020096 + n * 32 + d)
+
+pub fn Asm.rbit_x(mut self, d int, n int)
+    self.word(3670016000 + n * 32 + d)
+
+## `cnt vd.8b, vn.8b` and `addv bd, vn.8b`: the set bits of each byte, and their
+## sum in the low byte (the rest of the register is zeroed); ARMv8.2-A has no
+## scalar popcount (type.num.17).
+pub fn Asm.cnt_8b(mut self, d int, n int)
+    self.word(237000704 + n * 32 + d)
+
+pub fn Asm.addv_8b(mut self, d int, n int)
+    self.word(238139392 + n * 32 + d)
+
 ## `mvn d, m` (`orn d, xzr, m`).
 pub fn Asm.mvn(mut self, d int, m int)
     self.word(rrr(2854223872, d, XZR, m))
@@ -471,6 +491,13 @@ pub fn Asm.strh_idx(mut self, t int, n int, m int)
 pub fn Asm.ldr_w_idx(mut self, t int, n int, m int)
     self.word(rrr(3093329920, t, n, m))
 
+## `ldrsw xt, [xn, #4 * k]` and `ldrsw xt, [xn, xm, lsl #2]`: signed 32-bit loads.
+pub fn Asm.ldrsw_off(mut self, t int, n int, k int)
+    self.word(3112173568 + k * 1024 + n * 32 + t)
+
+pub fn Asm.ldrsw_idx(mut self, t int, n int, m int)
+    self.word(rrr(3097524224, t, n, m))
+
 pub fn Asm.str_w_idx(mut self, t int, n int, m int)
     self.word(rrr(3089135616, t, n, m))
 
@@ -546,6 +573,56 @@ pub fn Asm.ldr_q_post(mut self, t int, n int)
 pub fn Asm.str_q_post(mut self, t int, n int)
     self.word(1015088128 + n * 32 + t)
 
+## `str qt, [xn, #-16]!`: push two doubles (`ldr_q_post` pops them).
+pub fn Asm.str_q_pre(mut self, t int, n int)
+    self.word(1017056256 + n * 32 + t)
+
+## The integer dot kernels' NEON instructions (ADR 1324): `smull vd.8h, vn.8b, vm.8b` and `smull2` (the high
+## eight bytes), `sadalp vd.4s, vn.8h` (add pairs of halfwords into the words of `d`), `ushll` and `sshll vd.8h,
+## vn.8b, #0` and their `2` forms (widen the low or high eight bytes), `smlal vd.4s, vn.4h, vm.4h` and `smlal2`
+## (the high four halfwords), `add vd.4s, vn.4s, vm.4s` and `saddlv dd, vn.4s` (the sum of the four words, a
+## doubleword).
+pub fn Asm.vsmull8(mut self, d int, n int, m int)
+    self.word(rrr(237027328, d, n, m))
+
+pub fn Asm.vsmull8_hi(mut self, d int, n int, m int)
+    self.word(rrr(1310769152, d, n, m))
+
+pub fn Asm.vsadalp(mut self, d int, n int)
+    self.word(1314940928 + n * 32 + d)
+
+pub fn Asm.vushll(mut self, d int, n int)
+    self.word(789095424 + n * 32 + d)
+
+pub fn Asm.vushll_hi(mut self, d int, n int)
+    self.word(1862837248 + n * 32 + d)
+
+pub fn Asm.vsshll(mut self, d int, n int)
+    self.word(252224512 + n * 32 + d)
+
+pub fn Asm.vsshll_hi(mut self, d int, n int)
+    self.word(1325966336 + n * 32 + d)
+
+pub fn Asm.vsmlal(mut self, d int, n int, m int)
+    self.word(rrr(241205248, d, n, m))
+
+pub fn Asm.vsmlal_hi(mut self, d int, n int, m int)
+    self.word(rrr(1314947072, d, n, m))
+
+pub fn Asm.vadd4s(mut self, d int, n int, m int)
+    self.word(rrr(1319142400, d, n, m))
+
+pub fn Asm.vsaddlv4s(mut self, d int, n int)
+    self.word(1320171520 + n * 32 + d)
+
+## `fmadd dd, dn, dm, da`: `d = a + n * m`, rounded once (type.num.19).
+pub fn Asm.fmadd(mut self, d int, n int, m int, a int)
+    self.word(rrr(524288000, d, n, m) + a * 1024)
+
+## `faddp dd, vn.2d`: the sum of the two doubles of `vn`.
+pub fn Asm.faddp_d(mut self, d int, n int)
+    self.word(2121324544 + n * 32 + d)
+
 ## `fadd`, `fsub`, `fmul`, `fdiv` on `v.2d`.
 pub fn Asm.vop(mut self, op str, d int, n int, m int)
     base := match op
@@ -554,6 +631,10 @@ pub fn Asm.vop(mut self, op str, d int, n int, m int)
         "fmul" => 1851841536
         _ => 1851849728
     self.word(rrr(base, d, n, m))
+
+## `fmla vd.2d, vn.2d, vm.2d`: `d = d + n * m` on both lanes, rounded once (native.vec.8).
+pub fn Asm.vfmla(mut self, d int, n int, m int)
+    self.word(rrr(1314966528, d, n, m))
 
 ## `dup vd.2d, vn.d[0]`.
 pub fn Asm.vdup(mut self, d int, n int)
@@ -619,6 +700,22 @@ pub fn Asm.vcvtn2(mut self, d int, n int)
 
 pub fn Asm.vcvtl2(mut self, d int, n int)
     self.word(1315010560 + n * 32 + d)
+
+## `fcvtl vd.4s, vn.4h` and `fcvtl2 vd.4s, vn.8h`: four half-precision numbers (the low or the high half of
+## `vn`) widened exactly to singles.
+pub fn Asm.vcvtl_h(mut self, d int, n int)
+    self.word(237074432 + n * 32 + d)
+
+pub fn Asm.vcvtl2_h(mut self, d int, n int)
+    self.word(1310816256 + n * 32 + d)
+
+## `shll vd.4s, vn.4h, #16` and `shll2 vd.4s, vn.8h, #16`: four bfloat16 numbers (the low or the high half of
+## `vn`) shifted into the high half of a single, which is the single.
+pub fn Asm.vshll16(mut self, d int, n int)
+    self.word(778123264 + n * 32 + d)
+
+pub fn Asm.vshll16_hi(mut self, d int, n int)
+    self.word(1851865088 + n * 32 + d)
 
 ## Integer NEON for `rt.vec_axpyi` (ADR 0942): `xtn vd.2s, vn.2d` and
 ## `xtn2 vd.4s, vn.2d` (the low 32 bits of each lane), `smull vd.2d, vn.2s,
@@ -818,6 +915,24 @@ pub fn Asm.vshl4(mut self, d int, n int, k int)
 pub fn Asm.vushr4(mut self, d int, n int, k int)
     self.word(1862272000 + (64 - k) * 65536 + n * 32 + d)
 
+## `ushr vd.16b, vn.16b, #k` (byte lanes, `k` 1 to 8) and `movi vd.16b, #0x0f`.
+pub fn Asm.vushr16b(mut self, d int, n int, k int)
+    self.word(1862272000 + (16 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.vmovi_0f(mut self, d int)
+    self.word(1325458912 + d)
+
+## The packed-nibble block kernel's (ADR 1333): `addp vd.4s, vn.4s, vm.4s` and `sshll vd.2d, vn.2s, #0` (`sxtl`)
+## with its `2` form (the high two words).
+pub fn Asm.vaddp4s(mut self, d int, n int, m int)
+    self.word(rrr(1319156736, d, n, m))
+
+pub fn Asm.vsxtl2d(mut self, d int, n int)
+    self.word(253797376 + n * 32 + d)
+
+pub fn Asm.vsxtl2d_hi(mut self, d int, n int)
+    self.word(1327539200 + n * 32 + d)
+
 ## `rev64 vd.16b, vn.16b`: the bytes of each half reversed.
 pub fn Asm.vrev64(mut self, d int, n int)
     self.word(1310722048 + n * 32 + d)
@@ -839,6 +954,20 @@ pub fn Asm.vbsl(mut self, d int, n int, m int)
 
 pub fn Asm.vand(mut self, d int, n int, m int)
     self.word(rrr(1310727168, d, n, m))
+
+## `fcmge vd.2d, vn.2d, vm.2d`, `frintm` and `frintp vd.2d, vn.2d` (floor, ceil) and `shl vd.2d, vn.2d, #k` for
+## `k` in 1..63 (native.vec.7).
+pub fn Asm.vfcmge(mut self, d int, n int, m int)
+    self.word(rrr(1851843584, d, n, m))
+
+pub fn Asm.vfrintm(mut self, d int, n int)
+    self.word(1315018752 + n * 32 + d)
+
+pub fn Asm.vfrintp(mut self, d int, n int)
+    self.word(1323403264 + n * 32 + d)
+
+pub fn Asm.vshl2d(mut self, d int, n int, k int)
+    self.word(1325421568 + (64 + k) * 65536 + n * 32 + d)
 
 pub fn Asm.vbic(mut self, d int, n int, m int)
     self.word(rrr(1314921472, d, n, m))

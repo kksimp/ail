@@ -1,0 +1,59 @@
+## Text to `model` values. Every failure names the line it is on.
+use model
+
+pub error enum ParseError
+    BadLine(line int, text str) "line {line}: expected `KIND SKU QTY`, found `{text}`"
+    BadKind(line int, word str) "line {line}: unknown movement `{word}`"
+    BadNumber(line int, word str) "line {line}: `{word}` is not a whole number"
+
+## The price list: one `SKU CENTS` pair per line.
+pub fn prices(text str) Map[str, int] ! ParseError
+    mut out := Map[str, int]()
+    for n, line in text.lines().enumerate()
+        if line.trim().is_empty()
+            continue
+        words := line.words()
+        if words.len() != 2
+            return BadLine(line: n + 1, text: line)
+        out[words[0]] = number(words[1], n + 1)?
+    out
+
+## The movement log: one `KIND SKU QTY` triple per line; blank lines and `#` comments are skipped.
+pub fn movements(text str) List[model.Movement] ! ParseError
+    mut out := List[model.Movement]()
+    for n, line in text.lines().enumerate()
+        if line.trim().is_empty() or line.trim().starts_with("#")
+            continue
+        words := line.words()
+        if words.len() != 3
+            return BadLine(line: n + 1, text: line)
+        out.push(model.Movement(
+            kind: kind(words[0], n + 1)?,
+            sku: words[1],
+            qty: number(words[2], n + 1)?,
+        ))
+    out
+
+# Private to this module: no `pub`, so `main` can't call them.
+fn kind(word str, line int) model.Kind ! ParseError
+    match word
+        "in" => model.Kind.In
+        "out" => model.Kind.Out
+        "count" => model.Kind.Count
+        _ => BadKind(line: line, word: word)
+
+fn number(word str, line int) int ! ParseError
+    n := word.to_int() else return BadNumber(line: line, word: word)
+    if n < 0
+        return BadNumber(line: line, word: word)
+    n
+
+@test fn reads_a_movement()
+    ms := movements("in bolt 40\n# note\nout bolt 3")?
+    assert_eq(ms.len(), 2)
+    assert_eq(ms[1].kind, model.Kind.Out)
+    assert_eq(ms[1].qty, 3)
+
+@test fn names_the_bad_line()
+    assert_err(movements("in bolt 40\nlost bolt 1"), ParseError.BadKind)
+    assert_err(prices("bolt 12 extra"), ParseError.BadLine)

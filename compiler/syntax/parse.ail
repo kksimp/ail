@@ -65,6 +65,10 @@ struct Parser
     ## The operators of unparenthesized `else a OP b` fallbacks (`Program.else_ops`, expr.prec.1).
     else_ops List[ast.Pos]
     generic_names Set[str]
+    ## An interpolated part's parser: the enclosing parser's tokens and the index its part came from, so a local
+    ## of the function shadows a generic name inside the `{...}` too.
+    outer List[Token]
+    outer_at int
     ## Parsing an `ensures` condition, and its `old(e)` calls (contract.ens.3).
     in_ensures bool
     ## Statements a statement leaves behind for its block to add after it (`x = e else` and a block, err.else.8).
@@ -86,6 +90,8 @@ struct Parser
     ## Keywords already reported as a binding's name: later uses read as that
     ## name, so the one `lex.kw.1` with its rename fix is the only error (ADR 1085).
     misnamed Set[str]
+    ## `word@N`: the keyword `word` was renamed through the function whose header is token `N` (lex.kw.1, ADR 1211).
+    renamed Set[str]
     ## How deep the expression being parsed nests (`NEST_LIMIT`).
     nest int
 
@@ -173,6 +179,8 @@ fn new_parser(tokens List[Token], generic List[str]) Parser
         asks: [],
         else_ops: [],
         generic_names: Set[str](),
+        outer: [],
+        outer_at: 0,
         in_ensures: false,
         after_stmts: [],
         olds: [],
@@ -185,6 +193,7 @@ fn new_parser(tokens List[Token], generic List[str]) Parser
         uses: [],
         member_owner: "",
         misnamed: Set[str](),
+        renamed: Set[str](),
         loops: [],
         nest: 0,
     )
@@ -196,7 +205,14 @@ pub fn parse(tokens List[Token]) Parsed
 ## `parse` of a file whose module's other files declare generic names too:
 ## `extra` are theirs (`absent[int]()` in a file that doesn't declare `absent`).
 pub fn parse_with(tokens List[Token], extra Set[str]) Parsed
+    parse_with_aliases(tokens, extra, Set[str]())
+
+## `parse_with` of a file that names modules it has no `use` for: `aliases` are the
+## standard modules the loader imports for it (std.use.4), so `lru.Cache[str, int]`
+## starts type arguments as it does after `use std.lru` (gen.infer.2).
+pub fn parse_with_aliases(tokens List[Token], extra Set[str], aliases Set[str]) Parsed
     mut p := new_parser(tokens, [])
+    p.aliases = aliases
     p.generic_names = generic_names(tokens)
     for n in extra.sorted()
         p.generic_names.add(n)
@@ -735,17 +751,25 @@ fn Parser.keyword_as_name(mut self, k int)
     word := tok_text(self.tokens[k].tok)
     pos := self.tokens[k].pos
     msg := "`{word}` is a keyword and can't be used as a name"
-    better := keyword_rename(word)
+    mut better := keyword_rename(word)
     if better == ""
         self.error_text("lex.kw.1", pos, msg, "choose a different name", "")
         return
+    # A name no word of the file uses, so the rename can't merge two bindings (ADR 1211).
+    better = self.fresh_name(better)
     help := "choose a different name, such as `{better}`; a keyword is a name only as a field, after `.` or as a label (lex.kw.3)"
+    head := self.function_head(k)
+    if head >= 0 and self.renamed.contains("{word}@{head}")
+        # An earlier report's rename already runs through this function and rewrites this declaration too.
+        return
     if not rename_is_safe(word) and self.used_later(k, word)
         # A word the language itself uses in bodies, written again later in the function: which of those are the
         # name is the author's call, so there is no fix; renaming the declaration alone would leave the uses broken
         # (fix.apply.1, checkbench ADR 1111).
         self.error_text("lex.kw.1", pos, msg, help, "")
         return
+    # Certain (fix.auto.1) only inside a function, where the rename reaches every use (ADR 1211).
+    scoped := if head >= 0 then fix.KEYWORD_RENAME_SCOPE else ""
     if not rename_is_safe(word)
         # A word the language itself uses in bodies, declared and never written again: rename the declaration.
         self.error_fix(
@@ -753,19 +777,70 @@ fn Parser.keyword_as_name(mut self, k int)
             pos,
             msg,
             help,
-            "rename `{word}` to `{better}` here",
+            "rename `{word}` to `{better}` here{scoped}",
             [rename_edit(pos, word, better)],
         )
         return
     self.misnamed.add(word)
+    if head >= 0
+        self.renamed.add("{word}@{head}")
     self.error_fix(
         "lex.kw.1",
         pos,
         msg,
         help,
-        "rename `{word}` to `{better}`",
+        "rename `{word}` to `{better}`{scoped}",
         self.rename_edits(k, word, better),
     )
+
+## The token of the header of the function that holds token `k` (`fn` or `pub fn` or a test at column 1), or -1 when
+## `k` is not inside one: a module item, or a type or `impl` body, where a rename can't reach every use (ADR 1211).
+fn Parser.function_head(self, k int) int
+    mut j := k
+    while j >= 0
+        t := self.tokens[j]
+        tag := tok_tag(t.tok)
+        if t.pos.col == 1 and (tag == "id" or tag == "kw" or tag == "sym")
+            if j == k
+                return -1
+            w := tok_text(t.tok)
+            if w == "fn" or w == "test"
+                if j + 1 == k and w == "fn"
+                    return -1
+                return j
+            if w == "pub" and j + 1 < k and tok_text(self.tokens[j + 1].tok) == "fn"
+                if j + 2 == k
+                    return -1
+                return j
+            return -1
+        j -= 1
+    -1
+
+## `name` when no word of the file is spelled so, else `name_`, `name__`, ... (ADR 1211).
+fn Parser.fresh_name(self, name str) str
+    mut n := name
+    while tokens_spell(self.tokens, n)
+        n = "{n}_"
+    n
+
+fn tokens_spell(toks List[Token], name str) bool
+    for t in toks
+        match t.tok
+            Ident(w) =>
+                if w == name
+                    return true
+            Interp(parts) =>
+                for part in parts
+                    match part
+                        Lit(_) => continue
+                        Code(code) =>
+                            if tokens_spell(code, name)
+                                return true
+                        Fmt(code, _) =>
+                            if tokens_spell(code, name)
+                                return true
+            Kw(_) | Sym(_) | Str(_) | Bytes(_) | Char(_) | Int(_) | IntMin | Float(_) | Newline | Indent | Dedent | Eof => continue
+    false
 
 ## The tokens of the keywords among the names of `a, b := e` that starts at token `k`; none when the line is not
 ## such a declaration.
@@ -848,9 +923,37 @@ fn rename_uses(toks List[Token], j int, word str, better str, mut edits List[fix
             if word == "match"
                 and (toks[j + 1].tok == Tok.Sym("-") or toks[j + 1].tok == Tok.Sym("[") or toks[j + 1].tok == Tok.Sym("\{") or toks[j + 1].tok == Tok.Sym("|"))
                 return
+            # A label in a call or literal (`Outcome(error: e)`) is the field's name, not this binding (lex.kw.3).
+            if toks[j + 1].tok == Tok.Sym(":") and in_call_parens(toks, j)
+                return
+            # `x * par for x in xs`: after an operand, `for` opens a comprehension, so `par` is a name.
+            if word == "par"
+                and toks[j + 1].tok == Tok.Kw("for")
+                and j > 0
+                and not stmt_start(toks[j - 1].tok)
+                edits.push(rename_edit(toks[j].pos, word, better))
+                return
             if name_use_follows(toks[j + 1].tok)
                 edits.push(rename_edit(toks[j].pos, word, better))
         Ident(_) | Sym(_) | Str(_) | Bytes(_) | Char(_) | Int(_) | IntMin | Float(_) | Newline | Indent | Dedent | Eof => return
+
+## Whether token `j` stands directly inside parentheses (the nearest unclosed bracket before it is `(`).
+fn in_call_parens(toks List[Token], j int) bool
+    mut depth := 0
+    mut i := j - 1
+    while i >= 0
+        t := toks[i].tok
+        if t == Tok.Sym(")") or t == Tok.Sym("]") or t == Tok.Sym("}")
+            depth += 1
+        elif t == Tok.Sym("(") or t == Tok.Sym("[") or t == Tok.Sym("\{")
+            if depth == 0
+                return t == Tok.Sym("(")
+            depth -= 1
+        i -= 1
+    false
+
+fn stmt_start(t Tok) bool
+    t == Tok.Newline or t == Tok.Indent or t == Tok.Dedent
 
 fn name_use_follows(t Tok) bool
     match t
@@ -858,6 +961,10 @@ fn name_use_follows(t Tok) bool
         Kw(w) => w == "and" or w == "or" or w == "else" or w == "in"
         Newline | Dedent | Eof => true
         Ident(_) | Str(_) | Bytes(_) | Interp(_) | Char(_) | Int(_) | IntMin | Float(_) | Indent => false
+
+## The keywords agents use for a closure parameter or a pattern binding, which the rename fix can reach (ADR 1211).
+fn renamable_keyword(w str) bool
+    ["error", "todo", "any", "with", "par", "unique"].contains(w)
 
 ## A name to write instead of the keyword `word`, or "" (lex.kw.1, ADR 1085).
 fn keyword_rename(word str) str
@@ -943,6 +1050,15 @@ fn Parser.function(mut self, within ast.Within) ast.FnDecl?
         self.skip_statement()
     f
 
+## The help for an attribute with no function after it (gram.attr.2). `@derive(...)`
+## is a habit from other languages: AIL derives with an empty `impl` (trait.derive.1,
+## json.derive.1-2).
+fn attr_help(attrs List[ast.Attr]) str
+    for a in attrs
+        if a.name == "derive"
+            return "AIL has no `@derive`: write an `impl` with no body under the type, `impl ToJson for T`, `impl FromJson for T`, `impl Eq for T`, `impl Ord for T` or `impl ToStr for T` (trait.derive.1, json.derive.1)"
+    "write `@test fn name()` or put the function on the next line"
+
 ## `@name` or `@name(args)`, repeated, then a function (gram.attr.1-2).
 fn Parser.attributed_function(mut self) ast.FnDecl?
     mut attrs := List[ast.Attr]()
@@ -991,8 +1107,11 @@ fn Parser.attributed_function(mut self) ast.FnDecl?
         attrs.push(ast.Attr(name: a.name, pos: a.pos, arg: arg))
         # gram.attr.2: an attribute may sit on its own line above its function.
         while self.at_newline()
-            and (self.sym_at(1) == "@" or self.kw_at(1) == "fn" or self.kw_at(1) == "unsafe" or self.kw_at(1) == "extern")
+            and (self.sym_at(1) == "@" or self.kw_at(1) == "fn" or self.kw_at(1) == "unsafe" or self.kw_at(1) == "extern" or self.kw_at(1) == "pub")
             self.i += 1
+    # `@attr pub fn` (gram.attr.2): the attribute comes first, then the visibility of the function.
+    if self.at_kw("pub") and (self.kw_at(1) == "fn" or self.kw_at(1) == "extern")
+        self.pub_marker()
     if not self.at_kw("fn")
         and not (self.at_kw("unsafe") and self.kw_at(1) == "fn")
         and not self.at_extern_fn()
@@ -1000,7 +1119,7 @@ fn Parser.attributed_function(mut self) ast.FnDecl?
             "gram.attr.2",
             self.here(),
             "an attribute applies to the function declared right after it",
-            "write `@test fn name()` or put the function on the next line",
+            attr_help(attrs),
             "",
         )
         self.skip_statement()
@@ -2551,7 +2670,7 @@ fn Parser.closure(mut self) ast.Expr?
     if not self.eat_sym("||")
         self.i += 1
         while not self.at_sym("|")
-            if self.tag_at(0) != "id"
+            if self.tag_at(0) != "id" and not renamable_keyword(self.kw_at(0))
                 # A `|` where an operand is expected and no parameter follows (ADR 1067).
                 self.error_text(
                     "type.fn.4",
@@ -3043,12 +3162,43 @@ fn Parser.type_args(mut self) List[ast.TypeRef]?
     self.expect_sym("]", "`]` or `,` in the type arguments", "gen.infer.2")?
     args
 
+## Whether the name just before the `[` at the cursor is a local of the enclosing
+## function: a parameter (`run List[int]`), a `run :=` binding or a `for run in`
+## variable written earlier in it. Such a name is indexed, not given type
+## arguments, although a generic `fn run[T]` exists (gen.infer.2).
+fn Parser.local_shadows(self, name str) bool
+    if shadowed_in(self.tokens, self.i - 2, name)
+        return true
+    self.in_interp and shadowed_in(self.outer, self.outer_at, name)
+
+## Whether `name` is bound by a token at or before `from`, back to the start of the function.
+fn shadowed_in(tokens List[Token], from int, name str) bool
+    mut j := from.min(tokens.len() - 1)
+    while j >= 0
+        t := tokens[j].tok
+        if tok_tag(t) == "kw" and tok_text(t) == "fn"
+            return false
+        if tok_tag(t) == "id" and tok_text(t) == name
+            nxt := if j + 1 < tokens.len() then tokens[j + 1].tok else t
+            prev := if j > 0 then tokens[j - 1].tok else t
+            if tok_tag(nxt) == "sym" and tok_text(nxt) == ":="
+                return true
+            if tok_tag(prev) == "kw" and (tok_text(prev) == "for" or tok_text(prev) == "mut")
+                return true
+            # A parameter: the name, then its type (`run List[int]`), after `(` or `,`.
+            if tok_tag(nxt) == "id"
+                and tok_tag(prev) == "sym"
+                and (tok_text(prev) == "(" or tok_text(prev) == ",")
+                return true
+        j -= 1
+    false
+
 ## Calls, fields, methods and indexing (expr.prec.1 level 1).
 fn Parser.postfix(mut self) ast.Expr?
     mut e := self.primary()?
     # `f[int](x)`, `Stack[int].new()`: type arguments after a generic name (gen.infer.2).
     if n := name_of(e)
-        if self.at_sym("[") and self.generic_names.contains(n)
+        if self.at_sym("[") and self.generic_names.contains(n) and not self.local_shadows(n)
             pos := name_pos(e)
             args := self.type_args()?
             e = ast.Expr.TypeArgs(name: n, args: args, pos: pos)
@@ -3342,6 +3492,8 @@ fn Parser.primary(mut self) ast.Expr?
                 )
                 return none
         Newline | Indent | Dedent | Eof => self.i += 0
+    if self.path_colons()
+        return none
     self.unexpected("an expression", "gram.syntax.1")
     none
 
@@ -3442,12 +3594,26 @@ fn Parser.interpolation(mut self, parts List[Part], pos ast.Pos) ast.Expr?
                     ok = false
     if ok then ast.Expr.Interp(parts: out, pos: pos) else none
 
+## Whether `code` has a generic name followed by `[`.
+fn Parser.names_generic_index(self, code List[Token]) bool
+    for k in 1..code.len()
+        if tok_tag(code[k].tok) == "sym"
+            and tok_text(code[k].tok) == "["
+            and tok_tag(code[k - 1].tok) == "id"
+            and self.generic_names.contains(tok_text(code[k - 1].tok))
+            return true
+    false
+
 ## The expression of one interpolated part, parsed on its own; `none` if
 ## it has a mistake, which is reported.
 fn Parser.sub_expression(mut self, code List[Token]) ast.Expr?
     mut sub := new_parser(code, [])
     sub.in_interp = true
     sub.generic_names = self.generic_names
+    # Only a part that names a generic name before `[` needs the enclosing tokens; copying them for every part is slow.
+    if self.names_generic_index(code)
+        sub.outer = if self.in_interp then self.outer else self.tokens
+        sub.outer_at = if self.in_interp then self.outer_at else self.i
     sub.aliases = self.aliases
     sub.misnamed = self.misnamed
     e := sub.expression()
@@ -3480,6 +3646,8 @@ fn Parser.if_expr(mut self) ast.Expr?
     cond := self.condition()?
     if n := self.ident()
         if n == "then"
+            if self.one_line_body()
+                return none
             return self.if_then(cond, pos)
     body := self.block("the `if` condition", "expr.if.1")?
     mut branches := [ast.Branch(cond: cond, body: body)]
@@ -3851,6 +4019,10 @@ fn Parser.plain_pattern(mut self) ast.Pattern?
             if k == "true" or k == "false"
                 self.i += 1
                 return ast.Pattern.Literal(value: ast.Literal.BoolLit(k == "true"), pos: pos)
+            if renamable_keyword(k)
+                # `Bad(error) => ...`: a keyword where a pattern binds a name (lex.kw.1, ADR 1211).
+                self.keyword_as_name(self.i)
+                return none
         Float(_) =>
             self.diags.push(Diag(
                 rule: "expr.match.7",

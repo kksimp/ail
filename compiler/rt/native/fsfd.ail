@@ -1,0 +1,147 @@
+## Descriptor handles for `std.file` (std.fs.45-48, ADR 1341): `fs.fd_open`,
+## `fs.fd_read`, `fs.fd_write` and `fs.fd_close` over the platform arms of
+## `os.ail` (`os_open`, `os_read`, `os_write_all`, `os_lseek`, `os_close`, which
+## `win_*` serve on Windows). A handle holds one descriptor for its life, so a
+## stream pays one open, not one per part. The path is passed to each call only
+## to name it in a failure's `fs.IoError`.
+
+## `fs.fd_open(path, mode)` (std.fs.45): the descriptor, `mode` 0 to read, 1 to
+## write from an empty file, 2 to write in place (no truncation), 3 to add at
+## the end. A mode outside 0 to 3 traps.
+fn fs_fd_open(path str, mode int, at str) int
+    pol_fs(path, mode != 0, "fs.fd_open")
+    if mode < 0 or mode > 3
+        flush()
+        out_str("trap[std.fs.45]: file mode must be 0 to 3\n")
+        flush_to(2)
+        sys_exit(1)
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        os_fail_kind(K_NOT_FOUND)
+        os_error(path, K_NOT_FOUND, at)
+        return -1
+    mut flags := 0
+    if mode == 1
+        flags = os_open_flags(1)
+    elif mode == 2
+        # O_WRONLY | O_CREAT (the Linux bits; macOS 513), as `fs.write_at` opens.
+        flags = if target() == 2 then 513 else 65
+    elif mode == 3
+        flags = os_open_flags(2)
+    fd := os_open(p, flags, 438)
+    if fd < 0
+        fsattr_fail(path, fd, at)
+        return -1
+    os_succeed()
+    fd
+
+## `fs.fd_read(fd, path, off, len)` (std.fs.46): up to `len` bytes from `off`,
+## fewer at the end of the file, none past it; a fresh `bytes` of exactly what
+## was read. As `fs.read_range`, it never allocates more than the file holds.
+fn fs_fd_read(fd int, path str, off int, len int, at str) str
+    if off < 0 or len < 0
+        flush()
+        out_str("trap[std.fs.46]: negative offset or length\n")
+        flush_to(2)
+        sys_exit(1)
+    mut want := len
+    st := os_scratch(OS_TMP)
+    mut known := false
+    if os_fstat(fd, st) >= 0
+        size := load64(st + os_pick(48, 48, 72))
+        if size >= 0 and size < 1099511627776
+            known = true
+            want = if off >= size then 0 else (if len < size - off then len else size - off)
+    # An unknown size (a pipe, a device) is read at most 1 GiB at once.
+    if not known and want > 1073741824
+        want = 1073741824
+    mut s := str_new(want + 1, 0)
+    mut n := 0
+    mut r := 0
+    while r >= 0 and n < want
+        r = os_pread(fd, s + 16 + n, want - n, off + n)
+        if r == -4
+            r = 0
+            continue
+        if r <= 0
+            break
+        n += r
+    if r < 0
+        fsattr_fail(path, r, at)
+        return ""
+    store64(s, n)
+    store64(s + 8, n)
+    os_succeed()
+    str_at(s)
+
+## `buf` made to hold `n` bytes copied from `src`, reusing its capacity; `n`.
+fn fsfd_fill_list(buf List[int], src int, n int) int
+    p := list_addr(buf)
+    store64(p, 0)
+    list_reserve(buf, 0, n, 1, 1)
+    copy_bytes(load64(p + 16), src, n)
+    store64(p, n)
+    n
+
+## `fs.fd_read_into(fd, path, off, buf, n)` (std.fs.49): up to `n` bytes from
+## `off` into the `List[u8]` `buf`, which then holds exactly what was read
+## (empty at the end of the file); the count. The list keeps its capacity, and
+## grows only when it is smaller than what the file can give.
+fn fs_fd_read_into(fd int, path str, off int, buf List[int], n int, at str) int
+    if off < 0 or n < 0
+        flush()
+        out_str("trap[std.fs.49]: negative offset or length\n")
+        flush_to(2)
+        sys_exit(1)
+    mut want := n
+    st := os_scratch(OS_TMP)
+    mut known := false
+    if os_fstat(fd, st) >= 0
+        size := load64(st + os_pick(48, 48, 72))
+        if size >= 0 and size < 1099511627776
+            known = true
+            want = if off >= size then 0 else (if n < size - off then n else size - off)
+    if not known and want > 1073741824
+        want = 1073741824
+    p := list_addr(buf)
+    store64(p, 0)
+    list_reserve(buf, 0, want, 1, 1)
+    data := load64(p + 16)
+    mut got := 0
+    mut r := 0
+    if want > 0 or off == 0
+        r = os_lseek(fd, off, 0)
+    while r >= 0 and got < want
+        r = os_read(fd, data + got, want - got)
+        if r == -4
+            r = 0
+            continue
+        if r <= 0
+            break
+        got += r
+    if r < 0
+        fsattr_fail(path, r, at)
+        return -1
+    store64(p, got)
+    os_succeed()
+    got
+
+## `fs.fd_write(fd, path, off, data)` (std.fs.47): `data` over the bytes from
+## `off`; a negative `off` writes at the descriptor's own position, which for a
+## handle opened to add is the end of the file.
+fn fs_fd_write(fd int, path str, off int, data str, at str)
+    mut r := 0
+    if off >= 0
+        r = os_lseek(fd, off, 0)
+    if r >= 0
+        q := str_addr(data)
+        r = os_write_all(fd, q + 16, load64(q))
+    if r < 0
+        fsattr_fail(path, r, at)
+        return
+    os_succeed()
+
+## `fs.fd_close(fd)` (std.fs.48): releases the descriptor; it has no result.
+fn fs_fd_close(fd int)
+    if fd >= 0
+        os_close(fd)

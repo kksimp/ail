@@ -28,6 +28,10 @@ pub struct Target
     pub int_callee List[int]
     pub float_caller List[int]
     pub float_callee List[int]
+    ## Callee-saved vector registers a `Vec2` or `Vec4` may also take (its whole register saved in the prologue):
+    ## no vector lives in a register across a call (`Scan.assign` gives it slots), so only the save and restore
+    ## of the caller's value matter (native.vec.5).
+    pub vec_callee List[int]
     ## The registers the first integer and float arguments arrive in.
     pub int_args List[int]
     pub float_args List[int]
@@ -79,12 +83,18 @@ pub fn is_remat(i mir.Inst) bool
 ## the registers itself, so values stay in caller-saved registers across it.
 pub fn is_call(i mir.Inst) bool
     if i.op == "call"
-        return not is_push(i)
+        return not is_push(i) and not is_poll(i)
     i.op == "icall"
         or i.op == "prim" and (i.name == "syscall" or i.name == "clone" or i.name == "restart" or i.name == "sigreturn")
 
 pub fn is_push(i mir.Inst) bool
     i.op == "call" and mir.is_push_name(i.name)
+
+## A loop's stop point for the collector (mir/gcpoll.ail, mem.gc.2): a look
+## at the request word; only a waiting collection calls the runtime, on a
+## slow path that saves the registers itself, as a full `push` does.
+pub fn is_poll(i mir.Inst) bool
+    i.op == "call" and i.name == mir.GC_POLL
 
 ## The caller-saved registers that hold some value of the function.
 pub fn caller_used(al Alloc, t Target) List[int]
@@ -235,7 +245,7 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
     for b in order
         mut at := bstart[b] + 2
         for i in f.blocks[b].insts
-            if i.op == "call" and not is_push(i)
+            if is_call(i) and i.op == "call"
                 mut ni2 := 0
                 mut nf2 := 0
                 for a in i.operands()
@@ -280,8 +290,10 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
         hints: hints,
         apart: apart,
         arrive: arrive,
+        soft: soft_compares(f),
         weight: [],
         weighed: false,
+        hot: [],
         func: f,
     )
     for v in queue
@@ -398,7 +410,9 @@ fn carve_holes(
         for fl in [false, true]
             mut live := 0
             for v in live_in[lp.header]
-                if not remat[v] and f.vals[v].is_float() == fl
+                # A vector takes a float register too: the splats of a vectorised loop (native.vec.4) crowd it as
+                # eight floats do.
+                if not remat[v] and f.vals[v].in_float_reg() == fl
                     live += 1
             regs := if fl then t.float_caller.len()
                 + t.float_callee.len() else t.int_caller.len()
@@ -469,6 +483,23 @@ fn use_weights(f mir.Func) List[int]
             for a in e
                 w[a] += unit
     w
+
+## The values defined or used in a loop.
+fn in_loops(f mir.Func) List[bool]
+    mut h := [false for _ in 0..f.vals.len()]
+    for lp in mir.find_loops(f)
+        for b in lp.blocks
+            blk := f.blocks[b]
+            for p in blk.params
+                h[p] = true
+            for i in blk.insts
+                if i.dst >= 0
+                    h[i.dst] = true
+                for a in i.operands()
+                    h[a] = true
+            for a in blk.term.uses()
+                h[a] = true
+    h
 
 struct Wrap
     wrap int
@@ -613,12 +644,17 @@ struct Scan
     apart List[List[int]]
     ## The register a parameter arrived in, else -1.
     arrive List[int]
+    ## Whether a value is a comparison only the next `select` or the block's branch reads: the code generators set
+    ## the flags and read them, so it holds no register, and it must not push another value out of one (#1791).
+    soft List[bool]
     ## How much a value costs to keep in memory: its definitions and uses,
     ## each counted 8 times over for every loop it sits in.
     weight List[int]
     ## Whether `weight` has been computed: only a function that runs out of
     ## registers needs it.
     weighed bool
+    ## Whether a value is defined or used inside a loop.
+    hot List[bool]
     func mir.Func
 
 ## Whether `v` is live across a call, so it needs a callee-saved register.
@@ -678,9 +714,15 @@ fn Scan.assign(mut self, v int, float bool, t Target)
     cross := self.crosses(v) or self.partner_crosses(v)
     mut pool := List[int]()
     if self.func.vals[v].is_vec()
-        # A `Vec2` never lives across a call (native.vec.3), and a callee-saved register keeps only its low
-        # half (AAPCS64) or is saved as one `float` (Windows x86-64).
+        # A vector live across a call lives in its stack slots: a callee keeps a vector register only in
+        # its low half (AAPCS64), or as one `float` (Windows x86-64), or not at all (System V), and may
+        # itself use the whole register for a `Vec4`. A vector may live in a register across a `push`: its
+        # slow path saves whole registers (ADR 1332).
+        if self.crosses(v)
+            self.loc[v] = self.slot_for(v)
+            return
         pool.extend(t.float_caller)
+        pool.extend(t.vec_callee)
     elif float
         if not cross
             pool.extend(t.float_caller)
@@ -710,8 +752,12 @@ fn Scan.assign(mut self, v int, float bool, t Target)
             if self.free(r, v)
                 pick = r
                 break
+    if pick < 0 and self.soft[v]
+        self.loc[v] = self.slot_for(v)
+        return
     if pick < 0 and not self.weighed
         self.weight = use_weights(self.func)
+        self.hot = in_loops(self.func)
         self.weighed = true
     if pick < 0
         # Spill whichever of `v` and the values in its way is cheapest to
@@ -724,10 +770,10 @@ fn Scan.assign(mut self, v int, float bool, t Target)
                 and self.allowed(self.loc[a], v)
                 and overlaps(self.ranges[a], self.ranges[v])
                 and self.sole(a, v)
-                and (victim < 0 or self.weight[a] < self.weight[victim] or (self.weight[a] == self.weight[victim] and self.end[a] > self.end[victim]))
+                and (victim < 0 or self.cost(a) < self.cost(victim) or (self.cost(a) == self.cost(victim) and self.end[a] > self.end[victim]))
                 victim = a
         if victim >= 0
-            and (self.weight[victim] < self.weight[v] or (self.weight[victim] == self.weight[v] and self.end[victim] > self.end[v]))
+            and (self.cost(victim) < self.cost(v) or (self.cost(victim) == self.cost(v) and self.end[victim] > self.end[v]))
             pick = self.loc[victim]
             self.loc[victim] = self.slot_for(victim)
             mut rest := List[int]()
@@ -743,6 +789,41 @@ fn Scan.assign(mut self, v int, float bool, t Target)
     if (t.int_callee.contains(pick) or t.float_callee.contains(pick))
         and not self.saved.contains(pick)
         self.saved.push(pick)
+
+## The comparisons that only the instruction after them (a `select`) or the branch ending their block reads.
+fn soft_compares(f mir.Func) List[bool]
+    mut uses := [0 for _ in 0..f.vals.len()]
+    for blk in f.blocks
+        for i in blk.insts
+            for a in i.operands()
+                uses[a] += 1
+        for a in blk.term.uses()
+            uses[a] += 1
+    mut out := [false for _ in 0..f.vals.len()]
+    for blk in f.blocks
+        n := blk.insts.len()
+        for k in 0..n
+            i := blk.insts[k]
+            if i.dst < 0 or uses[i.dst] != 1 or not COMPARES.contains(i.op)
+                continue
+            if k + 1 < n
+                if blk.insts[k + 1].op == "select" and blk.insts[k + 1].arg(0) == i.dst
+                    out[i.dst] = true
+            elif blk.term.kind == "branch" and blk.term.cond == i.dst
+                out[i.dst] = true
+    out
+
+COMPARES := ["eq", "ne", "lt", "le", "gt", "ge"]
+
+## What spilling `v` costs per position of register it would free: its
+## weight over the length of its interval. A temporary read on the next
+## instruction frees a register for two positions and costs a store and a
+## load, so it outranks a value held across the loop (a chain of
+## accumulator versions otherwise goes through memory one by one).
+fn Scan.cost(self, v int) int
+    if self.end[v] - self.start[v] <= 64
+        return self.weight[v] * 8
+    self.weight[v]
 
 ## Whether `a` is the only active value whose use of its register meets `v`.
 fn Scan.sole(self, a int, v int) bool

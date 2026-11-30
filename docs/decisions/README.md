@@ -985,5 +985,190 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1204](1204-task-group-results.md) | `TaskGroup[T]()` holds tasks that return `T`; `g.wait_all()?` returns their results as a `List[T]` in the order added (extends conc.task.8) *(delegated)* | Accepted | 2026-11-26 |
 | [1205](1205-audit-agent-gaps.md) | Audit gaps: `fs=@tmp` for new projects (eff.allow.13), a warning for `e else a OP b` (expr.prec.1), `ail card full` named first in the kit and docs, `push(spawn ...)` help names `TaskGroup[T]` *(delegated)* | Accepted | 2026-11-26 |
 | [1206](1206-more-certain-fixes-from-the-mistakes-corpus.md) | Certain fixes for `a, b = e1, e2` (through a temporary), a module's error type in the `main` signature fix, and `.unwrap()` on a call *(delegated)* | Accepted | 2026-11-26 |
+| [1207](1207-std-db.md) | `std.db`: an embedded SQL database written in AIL; strict column types, `?` parameters, typed rows, transactions, a crash-safe log file *(delegated)* | Accepted | 2026-11-26 |
 | [1208](1208-checkout-ail-is-stage-2.md) | In a checkout `./ail` runs stage 2 (stage 1, built by the seed, rebuilds the tree); `AIL_USE_SEED=1` keeps stage 1; amends ADR 0855 *(delegated)* | Accepted | 2026-11-26 |
+| [1209](1209-fallible-task-groups.md) | `TaskGroup[T ! E]()` holds tasks that can fail; `wait_all()` fails with the first failure in add order and cancels the tasks after it; a `unique` struct may hold a `TaskGroup[T]` (amends conc.task.8, conc.task.10) *(delegated)* | Accepted | 2026-11-26 |
 | [1210](1210-seed-mirror-voltare.md) | Seeds mirrored on seeds.voltare.us (immutable tags, manifest); fetch tries the mirror, then the GitHub release; pinned hashes stay the trust root | Accepted | 2026-11-26 |
+| [1211](1211-keyword-names-and-silent-surprises.md) | A keyword used as a name is renamed by a certain fix inside a function; `s.to_int()` where an `int` is wanted gets help and an `else 0` fix; `x ^ 2` warns *(delegated)* | Accepted | 2026-11-26 |
+| [1212](1212-std-xml.md) | `std.xml`: `parse` to a `Node` tree, slash-path `find`/`find_all`, `write`, `escape`; DOCTYPE refused so no entity expansion *(delegated)* | Accepted | 2026-11-26 |
+| [1213](1213-proc-run-options.md) | `proc.options()` and `run_with`, `run_bytes_with`, `start_with` (working directory, environment, input, time limit); `proc.pid`, `os.hostname` *(delegated)* | Accepted | 2026-11-26 |
+| [1214](1214-std-url.md) | `std.url`, written in AIL: RFC 3986 `parse` into a `Url`, `to_str`, `resolve`, `join_path`, percent and form codecs, query pairs; used as `url` *(delegated)* | Accepted | 2026-11-26 |
+| [1215](1215-bytes-binary-reads-and-pushes.md) | Fixed-width integer and float reads on `bytes` (`u32_le(at)` and kin, `uvarint`) and binary pushes onto a `List[u8]` *(delegated)* | Accepted | 2026-11-26 |
+| [1216](1216-path-completion.md) | `std.path` gains `is_abs`, `clean`, `abs`, `parts`, `join_all`, `rel`, `with_ext`, `split_ext`, `match` (glob with `[a-z]` classes) and `expand_home` (std.path.6–14) *(delegated)* | Accepted | 2026-11-26 |
+| [1217](1217-http-router.md) | `std.net.http` router: `http.router()` with `:name` and `*name` patterns, 404 and 405 with `allow`, static mounts, a hook; `http.Req` with `param`, `json`, `form`; response helpers `text`, `html`, `json`, `redirect`, `not_found`, `mime_type` *(delegated)* | Accepted | 2026-11-26 |
+| [1218](1218-std-textdiff.md) | `std.textdiff` in AIL: Myers shortest line diff (`lines`), `diff -u` text (`unified`), strict `apply` with a `PatchError`, `stat`, Levenshtein `distance` and `similarity` *(delegated)* | Accepted | 2026-11-26 |
+| [1219](1219-std-semver.md) | `std.semver`: SemVer 2.0.0 `Version` (parse, `compare`, `Ord`, `bump`) and npm-style ranges (`parse_range`, `satisfies`, `max_satisfying`), written in AIL *(delegated)* | Accepted | 2026-11-26 |
+| [1220](1220-std-ini.md) | `std.ini`: `ini.parse` reads INI into `Json` (all values `Str`), `ini.write`, `ini.parse_env` reads `.env` into a `Map` with `${VAR}` from the file; a duplicate is an error *(delegated)* | Accepted | 2026-11-26 |
+| [1221](1221-monotonic-clock-and-durations.md) | `time.mono_ns()` and `time.since_ms(start_ns)` (monotonic on Linux, macOS and Windows; the runtime's deadline clock too), `date.duration_text(ms)` and `date.parse_duration(text)`; `test.clock` covers `mono_ns` *(delegated)* | Accepted | 2026-11-26 |
+| [1222](1222-std-net-websocket.md) | `std.net.websocket`: a WebSocket client and server (RFC 6455) in AIL over `Conn`; `recv` joins fragments, answers ping and close, enforces the RFC rules (std.net.33-41) *(delegated)* | Accepted | 2026-11-26 |
+| [1223](1223-std-textwrap.md) | `std.textwrap`: display width, wrap, dedent, indent, aligned tables, natural sort key, written in AIL *(delegated)* | Accepted | 2026-11-26 |
+| [1224](1224-std-stats.md) | `std.stats`: mean, median, mode, variance, stdev, percentile, quantiles, histogram, correlation, moving average on a `List[float]`; `none` for empty input *(delegated)* | Accepted | 2026-11-26 |
+| [1225](1225-channels-look-longer-before-sleeping.md) | Runtime: a thread looks at a channel 50,000 times (was 8,000) before it sleeps; a pool of one worker goes from 0.92 s to 0.72 s *(delegated)* | Accepted | 2026-11-26 |
+| [1297](1297-std-validate.md) | `std.validate`, written in AIL: email with IDNA domains, Punycode, E.164 phone, IP and CIDR, host names, Luhn and card numbers; used as `validate` *(delegated)* | Accepted | 2026-11-27 |
+| [1226](1226-compiler-wider-heap-goal.md) | The toolchain's own compiler (`compiler/main.ail`) may widen its heap goal to five times the live bytes; programs keep ADR 1187's three *(delegated)* | Accepted | 2026-11-26 |
+| [1237](1237-tls-server.md) | A TLS 1.3 server: `net.serve_tls`, `net.listen_tls`, `listen_tls_alpn`, `Conn.alpn`, `http.serve_tls`, `Router.serve_tls`; ECDSA P-256 and RSA-PSS keys from PEM files, HelloRetryRequest, unaudited signing (std.net.46-49) *(delegated)* | Accepted | 2026-11-27 |
+| [1227](1227-int-and-float-math-helpers.md) | `int` `gcd`, `lcm`, `isqrt`, `is_pow2`, `log2`; `float` `log2`, `is_nan`, `is_finite`, `is_infinite` and `float.PI`, `E`, `TAU`, `INF`, `NAN` *(delegated)* | Accepted | 2026-11-27 |
+| [1228](1228-std-log-fields.md) | `std.log`: `key=value` fields, JSON lines and a file target, opt-in; amends 0628 *(delegated)* | Accepted | 2026-11-27 |
+| [1229](1229-test-golden-and-temp-fixtures.md) | `std.test` golden files (`AIL_UPDATE_GOLDEN=1`) and temporary fixture directories *(delegated)* | Accepted | 2026-11-27 |
+| [1230](1230-http-gzip-responses.md) | `std.net.http`: `r.gzip()` answers text bodies with gzip when the client accepts it *(delegated)* | Accepted | 2026-11-27 |
+| [1231](1231-args-subcommands-env-version.md) | `std.args`: subcommands, environment fallbacks (`Spec.from_env`) and `--version` *(delegated)* | Accepted | 2026-11-27 |
+| [1232](1232-json-pointer-and-merge-patch.md) | `Json.pointer` (RFC 6901) and `Json.merge` (RFC 7386) as prelude methods *(delegated)* | Accepted | 2026-11-27 |
+| [1233](1233-http-client-helpers-and-retry.md) | `std.net.http` client helpers: `get_json`, `post_json`, `post_form`, multipart, `retry` with jittered backoff *(delegated)* | Accepted | 2026-11-27 |
+| [1234](1234-std-lru.md) | `std.lru`: `Cache` (least recently used eviction) and `Ttl` (entries also expire) on one `Map` and index-linked arrays, written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1235](1235-std-throttle.md) | `std.throttle`: token bucket, sliding-window limiter and `pace` over channels, written in AIL on `time.mono_ns` *(delegated)* | Accepted | 2026-11-27 |
+| [1240](1240-std-compress-unzstd.md) | `compress.unzstd`: an in-house Zstandard (RFC 8878) decoder; every frame, skippable frames, content size and XXH64 checksum checked; dictionaries `unsupported` (std.compress.14) *(delegated)* | Accepted | 2026-11-27 |
+| [1241](1241-brotli-decompression.md) | `compress.unbrotli`: an in-house Brotli decoder (RFC 7932) in the native runtime, static dictionary generated from the RFC data and inflated once per process (std.compress.12-13) *(delegated)* | Accepted | 2026-11-27 |
+| [1242](1242-std-uuid-base32-base58.md) | `std.uuid` (v4, v7, parse, order), `std.base32` (RFC 4648, extended hex, Crockford) and `std.base58` (Bitcoin), written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1243](1243-std-template.md) | `std.template`: `{{name}}` text templates over `Json` with `#each`, `#if` and HTML escaping on by default *(delegated)* | Accepted | 2026-11-27 |
+| [1244](1244-std-hash-raw-digests.md) | `std.hash`: `_bytes` forms that return the raw digest as `bytes` *(delegated)* | Accepted | 2026-11-27 |
+| [1245](1245-std-decimal.md) | `std.decimal`: exact base-10 `Decimal` on `std.bigint` (`+ - *`, comparison by value, `divide` and `round` with an explicit scale and one of seven rounding modes), written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1246](1246-std-bitset-bloom.md) | `std.bitset` (dense set of 0 to n - 1 in 64-bit words) and `std.bloom` (Bloom filter on it), written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1247](1247-date-patterns-and-rfc-text.md) | `std.time.date`: `format`/`parse` with patterns, RFC 3339 and RFC 2822 text *(delegated)* | Accepted | 2026-11-27 |
+| [1248](1248-std-cbor-msgpack.md) | `std.cbor` and `std.msgpack`: `encode(j Json) bytes` and `decode(data bytes) Json` for CBOR and MessagePack; byte strings read as base64 `Str`, non-text keys and `ext` are refused *(delegated)* | Accepted | 2026-11-27 |
+| [1249](1249-std-cron.md) | `std.cron` in AIL: `cron.parse` (five or six fields, names, steps, `@daily` macros), `next`, `prev`, `upcoming`, `matches` and `in_zone` for time zones, with skipped and repeated wall times defined *(delegated)* | Accepted | 2026-11-27 |
+| [1250](1250-std-image-png.md) | `std.image` (RGBA8 `Image`) and `std.image.png`: PNG decode (all color types, depths, tRNS, Adam7) and encode, written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1251](1251-std-tar.md) | `std.tar`: `read`/`write` of a `List[Entry]` (ustar, pax, GNU long names, gzip by magic), `list`, `extract` that refuses unsafe paths and links before writing, `create`, written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1252](1252-fs-watch.md) | `fs.watch`: changes under a directory as a channel of events *(delegated)* | Accepted | 2026-11-27 |
+| [1253](1253-std-net-sse.md) | `std.net.sse`: Server-Sent Events server streams and a reconnecting client *(delegated)* | Accepted | 2026-11-27 |
+| [1254](1254-std-term-progress-and-prompts.md) | `std.term`: styled text, progress bars, spinners and prompts *(delegated)* | Accepted | 2026-11-27 |
+| [1255](1255-std-jwt.md) | `std.jwt`: JSON Web Tokens, HMAC signing and claim checks (unaudited) *(delegated)* | Accepted | 2026-11-27 |
+| [1256](1256-std-unicode.md) | `std.unicode`: normalization, case folding, mark stripping, grapheme clusters *(delegated)* | Accepted | 2026-11-27 |
+| [1257](1257-std-config-writers.md) | `toml.write` and `yaml.write`, and `inf`/`nan` in the TOML and YAML readers *(delegated)* | Accepted | 2026-11-27 |
+| [1258](1258-std-markdown.md) | `std.markdown`: CommonMark and GFM tables to a tree and to escaped HTML *(delegated)* | Accepted | 2026-11-27 |
+| [1259](1259-std-csv-writer.md) | `std.csv`: dialects, streaming, and struct rows by derive *(delegated)* | Accepted | 2026-11-27 |
+| [1260](1260-std-ordcoll.md) | `std.ordcoll`: ordered map, ordered set and indexed priority queue *(delegated)* | Accepted | 2026-11-27 |
+| [1261](1261-std-imageops.md) | `std.image.ops`: resize, crop, rotate, flip, grayscale, compositing and drawing *(delegated)* | Accepted | 2026-11-27 |
+| [1262](1262-std-net-smtp.md) | `std.net.smtp`: an SMTP client and MIME builder *(delegated)* | Accepted | 2026-11-27 |
+| [1263](1263-regex-literal-prefix-scan.md) | std.regex scans for a literal prefix before the DFA and the Pike VM *(delegated)* | Accepted | 2026-11-27 |
+| [1264](1264-std-humanize.md) | `std.humanize`: locale-aware numbers, percentages, compact numbers, byte sizes, ordinals and relative times, written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1265](1265-std-kv-scan-batch.md) | `std.kv`: sorted scans and all-or-nothing batches *(delegated)* | Accepted | 2026-11-27 |
+| [1266](1266-semver-resolve.md) | `semver.resolve`: a dependency resolver in `std.semver` *(delegated)* | Accepted | 2026-11-27 |
+| [1267](1267-std-oauth2.md) | `std.oauth2`: an OAuth 2.0 client written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1268](1268-std-textdiff-words-patience.md) | `std.textdiff` gains a word diff and a patience line diff *(delegated)* | Accepted | 2026-11-27 |
+| [1269](1269-std-net-web.md) | `std.net.web`: cookies, sessions, CSRF, CORS and uploads for the HTTP server *(delegated)* | Accepted | 2026-11-27 |
+| [1270](1270-std-resilience.md) | `std.resilience`: retry with backoff and jitter, circuit breaker, deadlines *(delegated)* | Accepted | 2026-11-27 |
+| [1271](1271-std-postgres.md) | `std.db.postgres`: a PostgreSQL client in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1272](1272-std-html.md) | `std.html`, written in AIL: browser-rule `parse` and `parse_fragment` that never fail, CSS selector `select`, readable `to_text`, `write`, `escape`/`unescape`, allowlist `sanitize` *(delegated)* | Accepted | 2026-11-27 |
+| [1273](1273-std-i18n.md) | `std.i18n`: message catalogs *(delegated)* | Accepted | 2026-11-27 |
+| [1274](1274-zstd-brotli-writers.md) | `compress.zstd` and `compress.brotli` write valid frames without a match search *(delegated)* | Accepted | 2026-11-27 |
+| [1275](1275-std-cloud-s3.md) | `std.cloud.s3`: an S3-compatible object storage client with SigV4 *(delegated)* | Accepted | 2026-11-27 |
+| [1276](1276-std-net-http-middleware.md) | `std.net.http` router middleware, groups and built-ins *(delegated)* | Accepted | 2026-11-27 |
+| [1277](1277-std-graphql.md) | `std.graphql`: `graphql.parse` reads query documents into a tree, `write` prints it, a `Client` posts a query as JSON over `std.net` and decodes `data` and `errors`; replies with errors are replies *(delegated)* | Accepted | 2026-11-27 |
+| [1278](1278-std-qr.md) | `std.qr`: QR Code Model 2 encoder (modes, versions 1-40, levels, masks) with matrix, text art and SVG output, written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1279](1279-std-barcode.md) | `std.barcode`: Code 128, Code 39, EAN-13, UPC-A and Interleaved 2 of 5 as bar-width lists, check digits, decoding from widths, text art and SVG, written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1280](1280-router-hijack-websocket-upgrade.md) | A router route can take over its connection: `Exchange.hijack`, `Router.upgrade`, `websocket.upgrade` *(delegated)* | Accepted | 2026-11-27 |
+| [1281](1281-std-jobs.md) | `std.jobs`: an in-process job queue and scheduler *(delegated)* | Accepted | 2026-11-27 |
+| [1282](1282-std-feed.md) | `std.feed`: RSS 2.0, RSS 1.0, Atom and JSON Feed read into one `Feed`/`Item` model, date parsing, enclosures; RSS 2.0, Atom and JSON Feed written *(delegated)* | Accepted | 2026-11-27 |
+| [1283](1283-std-mysql.md) | `std.db.mysql`: a MySQL and MariaDB client in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1284](1284-std-db-tls.md) | TLS for `std.db.postgres` and `std.db.mysql` *(delegated)* | Accepted | 2026-11-27 |
+| [1285](1285-std-net-http2-server.md) | `std.net.http2`: an HTTP/2 server *(delegated)* | Accepted | 2026-11-27 |
+| [1286](1286-std-net-grpc.md) | `std.net.grpc`: gRPC over HTTP/2 *(delegated)* | Accepted | 2026-11-27 |
+| [1287](1287-std-net-static-files.md) | `std.net.fileserve`: validators, ranges and precompressed files for static serving *(delegated)* | Accepted | 2026-11-27 |
+| [1288](1288-std-db-redis.md) | `std.db.redis`: a Redis client in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1289](1289-std-image-gif-webp.md) | `std.image.gif` (GIF decode to whole-canvas RGBA8 frames with delays and loop count) and `std.image.webp` (lossless VP8L decode), written in AIL *(delegated)* | Accepted | 2026-11-27 |
+| [1298](1298-std-webp-lossy-alpha-animation.md) | `std.image.webp` lossy (VP8 key frames), alpha (`ALPH`) and animation (`ANIM`/`ANMF`) decode, with `webp.decode_animation` *(delegated)* | Accepted | 2026-11-27 |
+| [1290](1290-std-wasm.md) | `std.wasm`: WebAssembly binary modules, read, checked and written *(delegated)* | Accepted | 2026-11-27 |
+| [1291](1291-std-net-imap.md) | `std.net.imap`: an IMAP client and MIME parser *(delegated)* | Accepted | 2026-11-27 |
+| [1292](1292-deflate-flush-compressed-websocket-send.md) | `compress.deflate_flush` and compressed WebSocket sends *(delegated)* | Accepted | 2026-11-27 |
+| [1293](1293-std-protobuf.md) | `std.protobuf`: proto3 wire format (`decode`, `encode`), a dynamic `Message` by field number with unknown fields kept, `.proto` schemas (`parse_schema`), typed `to_json` and `from_json` *(delegated)* | Accepted | 2026-11-27 |
+| [1294](1294-std-sqlite.md) | `std.sqlite`: read SQLite 3 database files in AIL (schema, tables by scan and rowid, index entries, overflow pages); no SQL, no writes *(delegated)* | Accepted | 2026-11-27 |
+| [1295](1295-std-toml-yaml-conformance.md) | `std.toml` and `std.yaml` against the official test suites *(delegated)* | Accepted | 2026-11-27 |
+| [1296](1296-std-unicode-layout.md) | `std.unicode` layout: display width, line breaking and word segmentation *(delegated)* | Accepted | 2026-11-27 |
+| [1236](1236-std-crypto-signing.md) | `std.crypto` signing and key agreement: Ed25519, ECDSA P-256 with RFC 6979 nonces, X25519, on unaudited in-house code; bad secrets trap, bad outside input is `false` or `none` (std.crypto.5-8) *(delegated)* | Accepted | 2026-11-27 |
+| [1238](1238-std-crypto-seal-open.md) | `std.crypto` authenticated encryption: `seal`/`open` (ChaCha20-Poly1305) and `seal_aes_gcm`/`open_aes_gcm` (AES-256-GCM), random nonce prepended, `bytes?` on any mismatch; labelled unaudited | Accepted | 2026-11-27 |
+| [1239](1239-udp-sockets-and-name-lookup.md) | `std.net` UDP: `net.udp(addr)`, `u.send_to(addr, data)`, `u.recv(timeout_ms)` giving `Datagram? { data, from }`; `net.lookup(host)` gives every IPv4 address *(delegated)* | Accepted | 2026-11-27 |
+| [1299](1299-std-png-apng.md) | `std.image.png` APNG: `png.decode_animation` (whole-canvas frames, dispose and blend ops), `png.encode_animation` and `png.is_animated` *(delegated)* | Accepted | 2026-11-27 |
+| [1300](1300-std-xml-xpath.md) | `std.xml`: XPath 1.0 queries (`xpath`, `select`, `xpath_ns`), namespace-aware names and a pull `Reader` with `read_element`/`skip`; amends std.xml.14 and .16 *(delegated)* | Accepted | 2026-11-27 |
+| [1301](1301-std-image-jpeg.md) | `std.image.jpeg`: baseline and progressive JPEG decode in AIL, equal to libjpeg-turbo's output, EXIF orientation *(delegated)* | Accepted | 2026-11-27 |
+| [1302](1302-json-nesting-limit.md) | `parse_json` limits nesting to 512 levels; `parse_json_with` changes it *(delegated)* | Accepted | 2026-11-27 |
+| [1303](1303-real-zstd-brotli-compression.md) | `compress.zstd` and `compress.brotli` compress with LZ77, Huffman and FSE at levels 1-9; amends ADR 1274 *(delegated)* | Accepted | 2026-11-27 |
+| [1304](1304-enumerate-loop-fix-not-certain.md) | The `.enumerate()` loop fix of `type.tuple.5` is not certain; `ail check` no longer applies it *(delegated)* | Accepted | 2026-11-27 |
+| [1305](1305-experimental-std-modules.md) | Standard modules first released after 0.2.0 are experimental in 0.3 | Accepted | 2026-11-27 |
+| [1306](1306-card-std-index-line.md) | The full language card names the newer standard modules on one index line (budget 16,000 tokens) *(delegated)* | Accepted | 2026-11-27 |
+| [1307](1307-outside-test-kit-and-joined-literal-fix.md) | An outside-test kit (`tools/outside-test/`), and `"n" + "{x}"` joins in one certain fix *(delegated)* | Accepted | 2026-11-27 |
+| [1308](1308-check-hides-std-warnings.md) | `ail check` hides warnings located in standard-module files (check.out.5); the map `.to_owned()` fix drops the call *(delegated)* | Accepted | 2026-11-27 |
+| [1309](1309-new-std-how-tos-and-habit-help.md) | How-tos for the new std surface; help, not a fix, for `Json.Int` and `@derive` *(delegated)* | Accepted | 2026-11-27 |
+| [1310](1310-quick-reference-std-table-moved.md) | The quick reference's std table moves to `docs/std-modules.md` (budget 12,518 tokens) *(delegated)* | Accepted | 2026-11-27 |
+| [1311](1311-large-lists-grow-in-place.md) | Large lists grow in place; never-scanned blocks weigh less in the GC goal; small-heap widening is a trial *(delegated)* | Accepted | 2026-11-27 |
+| [1312](1312-std-sqlite-write.md) | `std.sqlite`: a writer that builds and rewrites SQLite 3 files *(delegated)* | Accepted | 2026-11-27 |
+| [1313](1313-network-interop-and-two-hang-fixes.md) | SMTP, SSE, S3 and OAuth 2 checked against real implementations; two runtime hangs fixed *(delegated)* | Accepted | 2026-11-27 |
+| [1314](1314-explain-text-cut-380.md) | `ail explain` cuts a rule's text at 380 characters (mean entry under 400) *(delegated)* | Accepted | 2026-11-28 |
+| [1315](1315-c-calls-more-than-six-integer-arguments.md) | C calls with more than six integer-like arguments; the rest go on the stack per platform ABI *(delegated)* | Accepted | 2026-11-28 |
+| [1316](1316-list-dot-and-mul-add.md) | `xs.dot(ys)` on lists of floats in the fixed 16-partial-sum order (slices read in place) and `a.mul_add(b, c)` *(delegated)* | Accepted | 2026-11-28 |
+| [1317](1317-par-regions-learn-their-cost.md) | Native: a parallel region that finished fast on the pool is timed once in order, then stays in order while its iterations would take under 80 us there (adds conc.par.21, amends conc.par.8 and 17) *(delegated)* | Accepted | 2026-11-28 |
+| [1318](1318-bounds-checks-second-loop-carried-index.md) | Bounds checks dropped for a second loop-carried index that grows by a constant (`native.bce.19`) *(delegated)* | Accepted | 2026-11-28 |
+| [1319](1319-gpu-metal-host.md) | `std.gpu`: the Metal host runtime (step 1 of GPU offload; kernels stay AIL `par` loops) *(delegated)* | Accepted | 2026-11-28 |
+| [1320](1320-struct-field-list-loads-hoisted.md) | A list held in a struct field is loaded once before a loop that cannot change it (`native.bce.20`) *(delegated)* | Accepted | 2026-11-28 |
+| [1321](1321-spill-choice-favours-short-loop-temporaries.md) | The register allocator keeps short temporaries in loops out of memory *(delegated)* | Accepted | 2026-11-28 |
+| [1322](1322-accel-capability-offload.md) | `--accel` and the `accel` capability: offload of parallel comprehensions to the GPU | Accepted | 2026-11-28 |
+| [1323](1323-small-counted-loops-unrolled.md) | Small counted loops that carry an accumulator are unrolled (`native.unroll.1`) *(delegated)* | Accepted | 2026-11-28 |
+| [1324](1324-bytes-integer-dot.md) | `a.dot_i8(b)` and `a.dot_u8i8(b)` on `bytes`: exact integer dot products with AVX2 and NEON kernels (`type.bytes.19`) *(delegated)* | Accepted | 2026-11-28 |
+| [1325](1325-bytes-f16-reads.md) | `bytes` reads of half-precision and bfloat16 numbers *(delegated)* | Accepted | 2026-11-28 |
+| [1326](1326-bytes-packed-nibble-dot.md) | `w.dot_u4i8(x)` on `bytes`: exact dot product of packed 4-bit weights and `i8` activations, one call per block (`type.bytes.23`), experimental *(delegated)* | Accepted | 2026-11-28 |
+| [1327](1327-par-region-runners-caller-runs-chunks.md) | A parallel region: runners take chunks, the caller runs chunks, one wake, workers look before they sleep (`conc.par.22`) *(delegated)* | Accepted | 2026-11-28 |
+| [1328](1328-tensor-f32-matmul-register-blocked.md) | `Tensor[f32].matmul`: a register-blocked x86-64 kernel, same bits *(delegated)* | Accepted | 2026-11-28 |
+| [1329](1329-vector-offsets-fma-dot-rows.md) | Vector loops at a fixed offset and with `mul_add` (`native.vec.7`), and `v.dot_rows(m, stride, n)` (`type.coll.38`) *(delegated)* | Accepted | 2026-11-28 |
+| [1330](1330-vector-exp-and-vector-registers.md) | `exp` in vector lanes with the scalar bits, vectors in the callee-saved registers on x86-64, `ail perf --explain` on modules *(delegated)* | Accepted | 2026-11-28 |
+| [1331](1331-f16-stores-and-map-hints.md) | Half-precision stores (`push_f16_le`), `xs.dot_f16_le(b)` and `fs.will_need` for a model runner's KV cache *(delegated)* | Accepted | 2026-11-28 |
+| [1332](1332-std-lane-byte-lanes.md) | `std.lane`: fixed-width byte-lane values (ordinary std types, no syntax) so one AIL kernel covers every quantized format; plan in seven PRs *(delegated)* | Proposed | 2026-11-28 |
+| [1333](1333-bytes-block-nibble-product.md) | `acts.block_i8(k)` and `out.block_u4i8(...)`: packed 4-bit weights against a block of up to 16 tokens, tokens in the lanes (`type.bytes.24`), experimental *(delegated)* | Accepted | 2026-11-28 |
+| [1334](1334-scalar-lists-never-scanned.md) | Lists of `int` and `float` are never scanned and weigh an eighth in the GC goal *(delegated)* | Accepted | 2026-11-28 |
+| [1335](1335-sha256-hardware-kernels.md) | `hash.sha256` on SHA-NI and the ARM64 SHA2 extension, faster scalar path *(delegated)* | Accepted | 2026-11-28 |
+| [1336](1336-bytes-gguf-block-sums.md) | `w.dot_q4_0(x)`, `dot_q8_0` and `dot_q4_k` on `bytes`: exact per-block integer sums of a row of GGUF blocks, one call a row (`type.bytes.25`), experimental *(delegated)* | Accepted | 2026-11-28 |
+| [1337](1337-bulk-bytes-number-runs.md) | Bulk reads and pushes of number runs on `bytes` (`f64s_le`, `push_f64s_le` and kin) *(delegated)* | Accepted | 2026-11-28 |
+| [1338](1338-http2-multiplexing.md) | HTTP/2 multiplexing in the native `std.net` client: streams share one connection, pool borrow, dial gate *(delegated)* | Accepted | 2026-11-28 |
+| [1339](1339-tls-session-resumption.md) | TLS 1.3 session resumption in the native client: tickets cached per origin, `psk_dhe_ke`, no 0-RTT *(delegated)* | Accepted | 2026-11-28 |
+| [1340](1340-gate-fanout.md) | The gate fanned out over containers, with one build per head *(delegated)* | Accepted | 2026-11-28 |
+| [1341](1341-descriptor-file-handles.md) | `std.file` Reader and Writer hold a descriptor, over new `fs.fd_open`/`fd_read`/`fd_write`/`fd_close`; partly supersedes ADR 1071 *(delegated)* | Accepted | 2026-11-29 |
+| [1342](1342-tls-write-lock.md) | A TLS write lock (a record and a KeyUpdate answer never interleave between tasks) and a resend of streams a GOAWAY left unprocessed *(delegated)* | Accepted | 2026-11-29 |
+| [1343](1343-fold-planes.md) | `fs.fold_planes(src, tw, k, planes)`: the digit planes of a `block_u4i8` result folded to floats in one pass (`type.bytes.29`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1344](1344-block-q-multi-token.md) | `out.block_q4_0`, `block_q8_0` and `block_q4_k`: the block sums of GGUF rows for a block of tokens (`type.bytes.30`, `type.bytes.31`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1345](1345-reader-read-into.md) | `Reader.read_into(buf, n)` and `fs.fd_read_into`: reading into a caller-owned `List[u8]` so a read loop reuses one buffer *(delegated)* | Accepted | 2026-11-29 |
+| [1346](1346-rows-fold-kernels.md) | `ys.rows_u4i8`, `rows_q4_0`, `rows_q8_0` and `rows_q4_k`: the finished float of a row, scales folded in order after the block kernels (`type.bytes.32`, `type.bytes.33`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1347](1347-dot-product-one-token-kernels.md) | `sdot` and AVX-VNNI forms of the one-token and few-token block-sum kernels *(delegated)* | Accepted | 2026-11-29 |
+| [1348](1348-par-region-cache-and-spin.md) | Cheaper par regions, part 2: mid-size blocks from the thread cache, no clock on the way in, a spin that outlasts the gap, P-core pool on Apple Silicon (`conc.par.22`, `conc.par.24`) *(delegated)* | Accepted | 2026-11-29 |
+| [1349](1349-gpu-integer-kernels.md) | Integer kernels on Metal: `block_u4i8` as a `std.gpu` dispatch *(delegated)* | Accepted | 2026-11-29 |
+| [1350](1350-k-quant-block-sums.md) | `sums_q6_k`, `sums_q5_k`, `sums_q3_k`, `sums_q2_k` and the matching `block_*`: the block sums of the remaining GGUF K formats, read in place (`type.bytes.34`, `type.bytes.35`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1351](1351-gpu-exact-decode.md) | A decode token on the GPU with the CPU's bits: software binary64 in MSL *(delegated)* | Accepted | 2026-11-29 |
+| [1352](1352-gpu-quant-kernels.md) | Q4_0, Q8_0 and Q4_K kernels on Metal as `std.gpu.quant` *(delegated)* | Accepted | 2026-11-29 |
+| [1353](1353-gpu-layer-check.md) | A whole layer on the GPU checked against the CPU: device packing, binary64 attention, plans replayed in the cloud *(delegated)* | Accepted | 2026-11-29 |
+| [1354](1354-gpu-vulkan-spirv-linux.md) | `std.gpu` on Linux: a Vulkan host and an in-house SPIR-V emitter (`block_u4i8`) *(delegated)* | Accepted | 2026-11-29 |
+| [1355](1355-none-local-typed-by-its-else-fallback.md) | A `none` local read as `x else d` before its first assignment takes its type from a literal or typed-local fallback (type.opt.9); `c = c else 5` no longer traps the checker *(delegated)* | Accepted | 2026-11-29 |
+| [1356](1356-first-draft-forms-and-module-habits.md) | Certain fixes for a statement on a block header's line, `a, b := x, y`, `{x:.2f}`, `mod::name`, `from m import X`, `use m.Item`, a repeated `use` and another module's private type named bare; `examples/inventory/`, a program of three modules *(delegated)* | Accepted | 2026-11-29 |
+| [1357](1357-std-names-from-other-libraries.md) | Other libraries' names for standard functions (`fs.mkdir`, `json.loads`, `yaml.load`) are renamed by a certain fix or get help naming the AIL form; `mod.use.2` help lists a standard module's `pub` items only; `Json.pretty(indent)` (`json.print.4`); `Logger.debug_kv`, `warn_kv` *(delegated)* | Accepted | 2026-11-29 |
+| [1359](1359-mid-size-blocks-in-spans.md) | Native heap: blocks of 8 to 14 KB come from three mid-size classes packed in spans of 5, 3 and 7 pages instead of one block to a 17 KB page (`matmul1400` 62 to 51 MB, same speed) *(delegated)* | Accepted | 2026-11-29 |
+| [1360](1360-slice-views.md) | A slice bound to a local is read in place when its only uses are `len` and kernel operands (`type.bytes.4`, `type.coll.4`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1361](1361-decode-step-kernels.md) | Decode-step kernels: `scores_f16`, `softmax_rows`, `mix_f16`, `rms_norm`, `rope`, `silu_mul` and a two-head half-precision dot kernel (`type.bytes.38`, `type.bytes.39`), experimental *(delegated)* | Accepted | 2026-11-29 |
+| [1362](1362-glob-trailing-slash-and-links.md) | `fs.glob`: a pattern ending in `/` matches directories only, and a `*` component goes through a link to a directory; `**` still does not (`std.fs.9`) *(delegated)* | Accepted | 2026-11-29 |
+| [1363](1363-leaf-pages-for-strings.md) | Native heap: strings of up to 232 bytes live in leaf pages whose marks are bytes of a side table, so a collection never touches a live string (gcchurn 1.41 to 1.34 s) *(delegated)* | Accepted | 2026-11-29 |
+| [1364](1364-gpu-k-quant-kernels.md) | Q6_K, Q5_K, Q3_K and Q2_K kernels on Metal in `std.gpu.quant` *(delegated)* | Accepted | 2026-11-29 |
+| [1365](1365-smmla-block-kernels.md) | `smmla` (FEAT_I8MM) form of the four-token `block_u4i8` kernel on ARM64 *(delegated)* | Accepted | 2026-11-29 |
+| [1367](1367-static-path-decoding-host-case-close-notify.md) | Static files percent-decode each path segment, with the refusals judged on the decoded name (`http.serve.2`, `http.file.1`); host names resolve without regard to case; a TLS connection sends `close_notify` before it closes (`std.net.13`) *(delegated)* | Accepted | 2026-11-29 |
+| [1368](1368-else-block-as-a-block-value.md) | `e else name` with an indented block, as the last statement of a block whose value is used, gives `e`'s success value (err.else.7); the err.else.4 `_ :=` fix no longer breaks a match arm *(delegated)* | Accepted | 2026-11-29 |
+| [1369](1369-gpu-f32-profile.md) | An f32 decode profile on the GPU, kept beside the exact binary64 one *(delegated)* | Accepted | 2026-11-30 |
+| [1370](1370-gpu-prefill.md) | Prefill on the GPU: a batch of prompt tokens through the f32 profile with a token dimension in every kernel, bit-equal to decoding the tokens one at a time *(delegated)* | Accepted | 2026-11-30 |
+| [1371](1371-gpu-fused-fold-kernels.md) | Fused dot and fold kernels on Metal *(delegated)* | Accepted | 2026-11-30 |
+| [1372](1372-std-gaps-from-ail-llm-issues.md) | Std gaps from a browser's issues: the TLS ticket cache is scanned (concurrent resumption), a read buffer grows only when full, connect timeouts on the raw calls and websocket (`std.net.77`), `zstd` content encoding, `net.stats()` (`std.net.78`), a verified-signature cache (`std.net.79`) *(delegated)* | Accepted | 2026-11-30 |
+| [1373](1373-fs-batch-mode-sync-volume-make-dir-one-read-at.md) | std.fs for archivers: `Entry.mode`, `fs.sync_volume`, `fs.make_dir_one`, `Reader.read_at`, `pread` in range reads, and an aligned `fs.map` on ARM64 Linux (`std.fs.50`-`52`, `std.file.13`) *(delegated)* | Accepted | 2026-11-30 |
+| [1374](1374-map-set-clear-str-starts-with-at-regex-at-stack-left.md) | `Map.clear`, `Set.clear`, `str.starts_with_at`, `Regex.captures_at` and `find_at`, `task.stack_left` (`type.map.13`, `type.coll.39`, `type.str.22`, `std.regex.28`-`29`, `conc.task.11`); no shared `Regex` handle *(delegated)* | Accepted | 2026-11-30 |
+| [1375](1375-gpu-fused-k-quant-kernels.md) | Fused dot and fold kernels for the K formats on Metal *(delegated)* | Accepted | 2026-11-30 |
+| [1376](1376-ipv6-in-std-net.md) | IPv6 in `std.net`: `lookup_v6`, `lookup_all`, `[v6]` literals and URLs, `AAAA`, v6 sockets, Happy Eyeballs (std.net.85-89); `lookup` stays IPv4 *(delegated)* | Accepted | 2026-11-30 |
+| [1377](1377-net-open-over-http2.md) | `net.open` offers HTTP/2: the body is the stream's DATA frames read as they arrive, the stream window credited as the program reads, `close` cancels the stream alone (`std.net.90`-`92`) *(delegated)* | Accepted | 2026-11-30 |
+| [1378](1378-std-encoding.md) | `std.encoding`: the WHATWG legacy text encodings (Shift_JIS, EUC-JP, GBK, gb18030, Big5, EUC-KR, ISO-8859-x, windows-125x, UTF-16), decode, encode and a streaming decoder, tables from the Standard's own indexes (`std.encoding.1-12`) *(delegated)* | Accepted | 2026-11-30 |
+| [1379](1379-std-unicode-bidi.md) | `std.unicode` gets the Unicode Bidirectional Algorithm: classes, levels, visual order, runs (`std.unicode.13-18`) *(delegated)* | Accepted | 2026-11-30 |
+| [1380](1380-integer-bit-counts.md) | `leading_zeros`, `trailing_zeros` and `count_ones` on every integer type, one instruction each (`type.num.17`) *(delegated)* | Accepted | 2026-11-29 |
+| [1381](1381-list-u8-copy-forward.md) | `xs.copy_forward(from, to, n)` on a `List[u8]`: the LZ match copy, forward byte order, in words (`type.bytes.45`) *(delegated)* | Accepted | 2026-11-29 |
+| [1382](1382-list-u8-reads-and-common-prefix.md) | The binary reads of `bytes` on a `List[u8]` (`type.bytes.15`) and `xs.common_prefix(a, b, limit)`, the match length in words (`type.bytes.46`) *(delegated)* | Accepted | 2026-11-29 |
+| [1383](1383-zeroed-list-comprehension.md) | `[0 for _ in 0..n]` and the other zero comprehensions are one zeroed allocation (`rt.list_zeroed`) *(delegated)* | Accepted | 2026-11-29 |
+| [1384](1384-loop-stop-points-for-the-collector.md) | Loops are stop points for the collector: a compare and a not-taken branch per loop turn in programs that may start threads, slow path out of line (`mem.gc.2`, #1732) *(delegated)* | Accepted | 2026-11-29 |
+| [1385](1385-list-i32-four-bytes.md) | Native `List[i32]` holds four bytes per element, loads sign-extend *(delegated)* | Accepted | 2026-11-30 |
+| [1386](1386-accel-marked-offload.md) | `--accel=marked` and `gpu.offload`: offload of one comprehension *(delegated)* | Accepted | 2026-11-30 |
+| [1387](1387-std-platform-batch-list-moves-bigint-bits-web-line-breaks-mixer-lanes.md) | List tail moves as block moves; `BigInt` bit operations and shifts (`std.bigint.11`-`12`); `unicode.line_segments_web` (`std.unicode.19`); mixer lane operations (`std.lane.14`-`16`) *(delegated)* | Accepted | 2026-11-30 |
+| [1388](1388-weight-prefetch-one-token-kernels.md) | Prefetch of the weights ahead in the one-token kernels *(delegated)* | Accepted | 2026-11-30 |
+| [1389](1389-multi-token-fold-exact-mode.md) | `rows_u4i8`: the assembled fold for every token count and for the three plane (exact) form *(delegated)* | Accepted | 2026-11-30 |
+| [1390](1390-ref-read-as-value.md) | A `ref T` is accepted where a `T` is expected, as an implicit read of the cell with value semantics (own.ref.8) *(delegated)* | Accepted | 2026-11-30 |
+| [1391](1391-enum-objects-in-the-frame.md) | Enum values that are only matched or lent live in the frame, as structs do (native.stack.5) *(delegated)* | Accepted | 2026-11-30 |
+| [1392](1392-list-bounds-from-value-ranges.md) | The bounds check of a list access is dropped when its value range is below a length the branches before it gave a list whose length nothing in the function changes (native.range.4) *(delegated)* | Accepted | 2026-11-30 |
+| [1393](1393-spill-cost-short-temporaries.md) | Short temporaries outrank long idle values when the allocator spills *(delegated)* | Accepted | 2026-11-30 |
+| [1394](1394-block-u8i8.md) | `block_u8i8`: the block product for 8-bit rows (MLX 8-bit), read in place *(delegated)* | Accepted | 2026-11-30 |
+| [1395](1395-edit-oracle-module-functions.md) | The edit oracle follows edits into the program's own modules, makes kernel-sized `List[float]`, `List[int]` and `bytes` inputs from `requires`, and compares floats by bits *(delegated)* | Accepted | 2026-11-30 |

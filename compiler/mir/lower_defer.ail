@@ -53,6 +53,19 @@ fn Lower.defer_all(mut self)
     if facts.defers.len() > 0
         self.defer_run_from(0)
 
+## A failure leaves the function: the pending error is set aside while the open
+## blocks' `defer`s and releases run, so a fallible `Drop` or `defer` that
+## succeeds or fails cannot lose it (err.prop.1, own.uniq.7, ADR 1387).
+fn Lower.defer_all_failing(mut self)
+    mut has := false
+    for sts in facts.defers
+        has = has or sts.len() > 0
+    if not has
+        return
+    b := call("rt.err_box", [], Ty.Int)
+    self.defer_run_from(0)
+    call("rt.err_restore", [b], Ty.Unit)
+
 ## `break` or `continue` leaves the blocks of the innermost loop.
 fn Lower.defer_loop_exit(mut self)
     self.defer_loop_exit_to(loops.len())

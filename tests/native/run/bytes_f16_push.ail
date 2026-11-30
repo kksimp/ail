@@ -1,0 +1,55 @@
+# type.bytes.21 (ADR 1331): `xs.push_f16_le(x)` and `xs.push_f16_be(x)` round a float to IEEE half precision,
+# nearest, ties to even, once from the double. The expected values are numpy's `float16(x)` of the same doubles.
+fn halves(xs List[float]) List[int]
+    mut b := List[u8]()
+    for x in xs
+        b.push_f16_le(x)
+    c := bytes.from_list(b)
+    mut out := List[int]()
+    for i in 0..xs.len()
+        out.push(c.u16_le(2 * i))
+    out
+
+## Values of every size, from far below the smallest subnormal to far above the largest number.
+fn wild(n int, seed int) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = (x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
+        m := ((x >> 20) & 1048575).to_float() / 1048576.0
+        e := (x >> 44) & 63
+        mut v := m
+        for _j in 0..e
+            v = v * 2.0
+        for _j in 0..(((x >> 50) & 31))
+            v = v * 0.5
+        out.push(if ((x >> 60) & 1) == 1 then -v else v)
+    out
+
+fn main()
+    edge := [0.0, -0.0, 1.0, -2.0, 65504.0, 65519.99, 65520.0, 65536.0, 1.0e10, 0.0001, 0.1, 0.333251953125, 6.103515625e-05, 6.097555160522461e-05, 6.100535392761230e-05, 5.960464477539063e-08, 2.98023223876953125e-08, 2.9802322387695316e-08, 8.9406967163085938e-08, 1.0e-9, 2049.0, 2051.0, 2050.0, 1.0009765625, 1.00048828125, 1.0004882812500002, 1.001464843750, 3.4028234663852886e+38, 1.0e300]
+    for h in halves(edge)
+        print(h)
+    big := halves(wild(20000, 12345))
+    mut fold := 0
+    for h in big
+        fold = (fold * 31 + h) % 1000000007
+    print(fold)
+    mut b := List[u8]()
+    b.push_f16_be(1.5)
+    b.push_f16_be(-0.1)
+    b.push_f16_le(1.5)
+    print(bytes.from_list(b).hex())
+    print(bytes.from_list(b).f16_be(0))
+    print(bytes.from_list(b).f16_be(2))
+    print(bytes.from_list(b).f16_le(4))
+    # Not a number and the infinities keep their kind.
+    z := 0.0
+    mut n := List[u8]()
+    n.push_f16_le(z / z)
+    n.push_f16_le(1.0 / z)
+    n.push_f16_le(-1.0 / z)
+    nb := bytes.from_list(n)
+    print(nb.f16_le(0).is_nan())
+    print(nb.f16_le(2))
+    print(nb.f16_le(4))

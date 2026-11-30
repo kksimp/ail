@@ -1,0 +1,33 @@
+## `fs.fold_planes(src, tw, k, planes)` on a `List[float]` (type.bytes.29, ADR 1343): by `rt.fold_planes`
+## (rt/native/fold.ail), after `rt.fold_check`; a failure is a call of `rt.fold_trap` in a cold block.
+use ast
+
+## `fs.fold_planes(src, tw, k, planes)`; none (not this call) for a receiver or arguments it does not take.
+fn Lower.fold_call(mut self, recv ast.Expr, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    fs := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if fs.ty != Ty.List(Ty.Float)
+        return none
+    src := deref_use(self.lower_value(args[0].value, none)?, expr_pos(args[0].value))
+    if src.ty != Ty.List(Ty.Int)
+        return none
+    mut n := List[Val]()
+    for i in 1..4
+        n.push(self.lower_value(args[i].value, Ty.Int)?)
+    for v in n
+        if v.ty != Ty.Int
+            return self.unsupported(npos, "`.fold_planes()` with these arguments")
+    code := call("rt.fold_check", [src.id, n[0].id, n[1].id, n[2].id], Ty.Int)
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.bytes.29", npos)
+    call("rt.fold_trap", [code, texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    call("rt.fold_planes", [fs.id, src.id, n[0].id, n[1].id, n[2].id], Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)

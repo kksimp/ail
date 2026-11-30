@@ -12,6 +12,7 @@ INLINE_LIMIT := 40
 INLINE_BUDGET := 64
 
 pub fn inline_module(mut out Module)
+    specialise_closures(mut out)
     if not opt_off("stack") and not opt_off("optret")
         optret_convert(mut out)
     mut by_name := Map[str, int]()
@@ -68,10 +69,10 @@ pub fn inline_module(mut out Module)
             # `ail perf --explain FN` keeps what the passes decided for FN's loops (ADR 1021).
             want := perf != "" and rk_matches(f.name, perf)
             orig := f
-            vf := vec_loops(f)
+            vf := vec_loops(slice_views(f))
             xf := interchange(vf)
             mut loop_notes := List[RkNote]()
-            sized := known_lists(mark_nonneg(xf))
+            sized := known_lists(mark_nonneg(unroll_loops(xf)))
             f = forwarded(hoist_headers(fill_loops(
                 kept_lengths(
                     iv_sums(bce_noting(sized, reserve, grow_only, want, mut loop_notes)),
@@ -94,6 +95,7 @@ pub fn inline_module(mut out Module)
                 out.notes.extend(lines)
             if not opt_off("fold")
                 fold_addresses(mut f)
+            lane_fuse(mut f)
             vec_maps(mut f)
             if not opt_off("slp")
                 slp_pairs(mut f)
@@ -110,7 +112,11 @@ pub fn inline_module(mut out Module)
         memoize(mut out)
     if not opt_off("reuse")
         reuse_lists(mut out)
+    vec4_late(mut out)
+    scalar_lists(mut out)
     drop_unused(mut out, wide.sizes)
+    # Last, after every loop pass (mem.gc.2).
+    gc_polls(mut out)
 
 fn forwarded(f Func) Func
     if opt_off("forward") then f else forward_loads(f)
@@ -268,6 +274,7 @@ fn inlinable_upto(f Func, allocs bool, limit int) bool
     if f.name.starts_with("rt.vec_")
         or f.name == "rt.fill"
         or f.name.starts_with("rt.aes_hw_")
+        or f.name.starts_with("rt.sha_hw_")
         or f.name.starts_with("rt.ffi_ccall")
         return false
     mut n := 0

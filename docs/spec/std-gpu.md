@@ -1,0 +1,526 @@
+# Standard library: `std.gpu`
+
+Chapter key: `std`
+
+> **Status:** Experimental (ADR 1319, kksimp/ail#1599). Step 1 of
+> ADR 0958: the Metal host runtime, written in AIL over the Objective-C runtime
+> and the Metal framework. Metal is macOS only. The MSL generator for `par`
+> loops and the offload policy are later steps. Linux has a Vulkan host with SPIR-V kernels (std.gpu.22).
+
+The host side of GPU compute: open the device, make buffers in shared memory,
+compile Metal Shading Language (MSL) source at run time, and run a kernel.
+Kernel source is a `str` for now; step 2 generates it from `par for` loops.
+
+**std.gpu.1** — `open() Device ! GpuError` opens the system's default GPU and
+makes one command queue. On Linux it opens a Vulkan device (std.gpu.22). On a host with neither (Windows, or Linux without a
+Vulkan loader and device) it fails with `GpuError` and a message that starts `std.gpu.1`.
+`Device.name() str` is the device's name. *(ADR 1319)*
+
+**std.gpu.2** — A `Device`, `Buffer` and `Pipeline` are plain values holding
+Objective-C objects; they are not freed unless the program calls `release`.
+*(ADR 1319)*
+
+**std.gpu.3** — `Device.buffer(size) Buffer ! GpuError` makes `size` bytes of
+shared memory, zeroed, that the CPU and GPU both see; a non-positive size is a
+`GpuError`. `b.size()`, `b.release()`, `b.write_f32(xs)` and `b.read_f32(n)`
+(single-precision, `xs` rounded as `to_f32` does), `b.write_i32(xs)` and
+`b.read_i32(n)` access the memory from the start of the buffer.
+*(ADR 1319)*
+
+**std.gpu.4** — `Device.pipeline(source, entry) Pipeline ! GpuError` compiles
+the MSL `source` and makes a pipeline of its kernel `entry`. A compile error,
+or a missing kernel, is a `GpuError` that starts `std.gpu.4` and carries the
+Metal compiler's text. `p.release()` frees it. *(ADR 1319)*
+
+**std.gpu.5** — `Device.run(p, bufs, consts, n) ! GpuError` runs `p` over `n`
+threads and waits for it to finish. `bufs` are bound to buffer indices
+0, 1, ... in order and `consts` (32-bit integers) to the indices after them. A
+kernel reads its thread number as `uint i [[thread_position_in_grid]]`. A
+kernel that does not complete is a `GpuError` that starts `std.gpu.5`.
+*(ADR 1319)*
+
+```ail rules=std.gpu.1,std.gpu.3,std.gpu.4,std.gpu.5 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    src := "#include <metal_stdlib>\nusing namespace metal;\nkernel void twice(device float* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = a[i] * 2.0f; }"
+    a := dev.buffer(16)?
+    a.write_f32([1.0, 2.0, 3.0, 4.0])
+    p := dev.pipeline(src, "twice")?
+    dev.run(p, [a], [], 4)?
+    print(a.read_f32(4))
+```
+
+**std.gpu.7** — `Device.run_all(jobs List[Job]) ! GpuError` runs every `Job(p, bufs, consts, n)` of `jobs` in order in one
+command buffer and one compute encoder and waits once, so a pass of many small kernels costs one wait instead of one each. A dispatch sees what
+the ones before it wrote; a job of `n` 0 is skipped; a failure is a `GpuError` that starts `std.gpu.5`. *(kksimp/ail#1649)*
+
+```ail rules=std.gpu.7 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    src := "#include <metal_stdlib>\nusing namespace metal;\nkernel void twice(device float* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = a[i] * 2.0f; }"
+    a := dev.buffer(16)?
+    a.write_f32([1.0, 2.0, 3.0, 4.0])
+    p := dev.pipeline(src, "twice")?
+    job := gpu.Job(p: p, bufs: [a], consts: [], n: 4)
+    dev.run_all([job, job])?
+    print(a.read_f32(4))
+```
+
+**std.gpu.8** — `gpu.vec([f(..) par for r in 0..n])` is a `gpu.Vec`, a list of `float` that may stay on the GPU. Offloaded
+under `--accel` as in std.gpu.6, the dispatch joins the thread's open command buffer and returns at once with no wait,
+so a pass of many kernels commits once; elsewhere the vector holds the list, so one program runs on every host. A kernel
+call takes a vector as `v.as_list()` and binds its buffer without a copy (the dispatches run in program order); when
+that call is not offloaded the vector's numbers are read first. `v.to_list()`, `v.get(i)` and `gpu.flush()` commit and
+wait; `v.len()` does not. `v.free()` gives the device buffer back. `v.as_list()` traps on a vector that is still on the
+device and is read by a call that was not offloaded. A device failure traps at the wait with a message that starts
+`std.gpu.8`. Only `float` results; `int` and `f16` vectors and a `par for` that writes a vector are later steps.
+*(kksimp/ail#1649, ADR 1322)*
+
+```ail rules=std.gpu.8
+use std.gpu
+
+fn twice(x List[float], i int) float
+    x[i] * 2.0
+
+fn main()
+    base := [1.0, 2.0, 3.0]
+    a := gpu.vec([twice(base, i) par for i in 0..3])
+    b := gpu.vec([twice(a.as_list(), i) par for i in 0..3])
+    print(b.to_list())
+    a.free()
+    b.free()
+```
+
+**std.gpu.9** — *(experimental, provisional rule number)* `dev.upload(data bytes) Buffer ! GpuError` copies `data` once into
+device memory. `dev.u4i8_pipeline()` is the pipeline of the integer kernel of `out.block_u4i8(w, xt, rb, g, r0, r1)`
+(`type.bytes.24`), and `gpu.u4i8_job(p, w, xt, out, rb, g, r0, r1, tw)` is its dispatch for `run_all`: `w` the uploaded
+packed weights, `xt` the uploaded `acts.block_i8(2 * rb)` (`tw` lanes), `out` a buffer of `(r1 - r0) * (rb / g) * tw` 32-bit
+integers, equal element for element to the CPU's `List[int]`, read with `out.read_sums(n)`. The kernel does integer math only,
+so it needs no `--accel` to be exact, but the module is only usable where Metal is. Several jobs chain in one command buffer
+with no read back between them. `dev.u4i8_pipeline_fast(tw, rows)` and `gpu.u4i8_fast_job(p, w, xt, out, rb, g, r0, r1, tw)` are the
+fastest measured form for any `tw` (several rows a thread, 16-bit partial products; `g` a multiple of 16, `rows` is `r1 - r0`), with the same
+sums. *(kksimp/ail#1599, ADR 1349)*
+
+```ail rules=std.gpu.9 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    w := dev.upload(b"\x21\x43\x21\x43")?
+    x := dev.upload(b"\x01\x02\x03\x04\x01\x01\x01\x01".block_i8(8))?
+    out := dev.buffer(4)?
+    p := dev.u4i8_pipeline()?
+    dev.run_all([gpu.u4i8_job(p, w, x, out, 4, 4, 0, 1, 1)])?
+    print(out.read_sums(1))
+```
+
+**std.gpu.14** — *(experimental)* `use std.gpu.quant` gives the integer kernels of `out.block_q4_0(w, xt, nb, r0, r1)` and
+`out.block_q8_0(w, xt, nb, r0, r1)` (`type.bytes.30`) as dispatches for `run_all`: `quant.q4_0_pipeline(dev)` and
+`quant.q8_0_pipeline(dev)` make the pipelines, and `quant.q4_0_job(p, w, xt, out, nb, r0, r1, tw)` and
+`quant.q8_0_job(...)` the jobs. `w` is the uploaded matrix (`dev.upload`, rows of `nb` blocks of 18 or 34 bytes), `xt` the
+uploaded `acts.block_i8(32 * nb)` with `tw` lanes, and `out` a buffer of `(r1 - r0) * nb * tw` 32-bit integers, equal element
+for element to the CPU's `List[int]`, read with `out.read_sums(n)`. The math is integer only, so the sums equal the CPU's
+without `--accel`; the module is only usable where Metal is. *(ADR 1352, kksimp/ail#1599)*
+
+**std.gpu.15** — *(experimental)* `quant.q4_k_pipeline(dev)` and `quant.q4_k_job(p, w, xt, out, nb, r0, r1, tw)` are the same
+for `out.block_q4_k` (144-byte super-blocks, `acts.block_i8(256 * nb)`); `out` holds `(r1 - r0) * nb * 2 * tw` integers,
+`sumi` then `summs` of a block as `type.bytes.30` lays them out. *(ADR 1352)*
+
+**std.gpu.16** — A job of `std.gpu.14` or `std.gpu.15` traps unless `nb >= 1`, `0 <= r0 <= r1` and `tw` is 1, 4, 8 or 16.
+Chained jobs, and the kernels of `std.gpu.9`, share one `run_all` with no read back between them. *(ADR 1352)*
+
+**std.gpu.23** — *(experimental)* `quant.q8_0_rows_pipeline(dev, rpt)`, `quant.q4_0_rows_pipeline(dev, rpt)` and
+`quant.q4_k_rows_pipeline(dev, rpt)` (`rpt` 1 to 8) make kernels that do `rpt` rows a thread, and
+`quant.q8_0_rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)` (and `q4_0_`, `q4_k_`) dispatch them with the `out` layout of
+`std.gpu.14` and `std.gpu.15`, so the sums are the same integers. A thread loads the weights of its rows once and the
+activations of each lane once for all of them, and adds Q4_0 and Q4_K products in 16-bit lanes (the sums fit). `quant.q8_0_rows_f_pipeline(dev, rpt)` is the Q8_0 kernel with its products in `float` (exact: a block's sums stay below 2^24), dispatched by `q8_0_rows_job`; it is the fastest Q8_0 form on an Apple M2. `quant.q4_0_default_rpt(tw)`, `q8_0_default_rpt(tw)` and `q4_k_default_rpt(tw)` give the `rpt` that was fastest on an Apple M2. A last
+group of fewer than `rpt` rows is allowed. `rpt` outside 1 to 8 traps. *(ADR 1352)*
+
+**std.gpu.24** — *(experimental)* `quant.q6_k_pipeline(dev)`, `q5_k_pipeline`, `q3_k_pipeline` and `q2_k_pipeline`, with
+`quant.q6_k_job(p, w, xt, out, nb, r0, r1, tw)` and its `q5_k_`, `q3_k_` and `q2_k_` siblings, are the kernels of
+`out.block_q6_k`, `block_q5_k`, `block_q3_k` and `block_q2_k` (`type.bytes.34`, `type.bytes.35`): `w` rows of `nb` blocks of 210,
+176, 110 and 84 bytes, `xt` the uploaded `acts.block_i8(256 * nb)`. `out` holds `(r1 - r0) * nb * 16 * tw` integers for Q6_K
+and Q3_K (the group sums) and `(r1 - r0) * nb * 2 * tw` for Q5_K and Q2_K (`sumi`, `summs`), element for element the CPU's
+`List[int]`. The checks of `std.gpu.16` apply. *(ADR 1364)*
+
+```ail rules=std.gpu.14,std.gpu.15,std.gpu.16 norun
+use std.gpu
+use std.gpu.quant
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    w := bytes.from_list([(if k % 18 < 2 then 0 else 0x99).to_u8() for k in 0..36])
+    x := bytes.from_list([(3).to_u8() for _k in 0..32]).block_i8(32)
+    wb := dev.upload(w)?
+    xb := dev.upload(x)?
+    out := dev.buffer(8)?
+    p := quant.q4_0_pipeline(dev)?
+    dev.run_all([quant.q4_0_job(p, wb, xb, out, 1, 0, 2, 1)])?
+    print(out.read_sums(2))              # [96, 96]
+```
+
+**std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
+`[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
+body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
+kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le` or `i64_le`) are copied once and
+kept (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
+constants, and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
+from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and denormal handling, and an `int` computation that would trap on
+the CPU (overflow, division by zero) is not trapped. The loop is offloaded only when `n`
+is at least 4096 (`AIL_GPU_MIN=N` sets another minimum); if Metal is missing, the kernel does not compile or the run fails, the
+comprehension runs on the CPU as it was written, and no later loop retries a failed
+host. `--deny accel` and `--deterministic` keep every loop on the CPU, whatever `--accel` says.
+Without `--accel` nothing is offloaded. *(ADR 1322, ADR 0247, ADR 0958)*
+
+```ail rules=std.gpu.6 norun
+struct Lin
+    rows int
+    cols int
+
+fn dot(w List[float], m Lin, x List[float], r int) float
+    mut acc := 0.0
+    for c in 0..m.cols
+        acc += w[r * m.cols + c] * x[c]
+    acc
+
+fn mv(w List[float], m Lin, x List[float]) List[float]
+    [dot(w, m, x, r) par for r in 0..m.rows]
+
+fn main()
+    m := Lin(rows: 2, cols: 2)
+    print(mv([1.0, 2.0, 3.0, 4.0], m, [1.0, 1.0]))
+```
+
+**std.gpu.22** — *(experimental, provisional rule number)* On Linux `gpu.open()` opens a Vulkan device (the loader
+`libvulkan.so`, major version 1, loaded on first use; the best of discrete, integrated, virtual, other and CPU devices that has a
+compute queue) instead of failing, and `Device`, `Buffer`, `Pipeline`, `Job`, `run`, `run_all` and `upload` are the
+same API as on Metal: buffers are host-visible coherent memory, zeroed, and `run_all` records every job into one
+command buffer with a compute barrier after each and waits for the queue. Without a loader, or a device with a compute
+queue, `open` fails with a `GpuError` that starts `std.gpu.1`. The shaders are SPIR-V built by the module itself (no
+shader compiler): `dev.u4i8_pipeline()` is the `block_u4i8` kernel of std.gpu.9 as SPIR-V, with the same thread for
+(row, group, lane) and the same `out` order, and its sums equal the CPU's `out.block_u4i8` exactly (integer math only,
+32-bit index arithmetic, so a weight buffer of under 16 GiB). The kernels of `std.gpu.quant` (std.gpu.14 and std.gpu.15: Q8_0, Q4_0, Q4_K) are SPIR-V there too, made by
+`dev.quant_pipeline(kind)` (`dev.vulkan()` tells the hosts apart), with the same sums as Metal and the CPU; weight
+matrices must be under 8 GiB (Q8_0, Q4_0) or 16 GiB (Q4_K). `u4i8_pipeline_1()` and `u4i8_pipeline_simd()` return the
+same pipeline there, and `gpu.u4i8_simd_job` makes the one-lane job of it. The Vulkan kernel needs `rb` and `g` to be
+multiples of 4 (`gpu.u4i8_job` traps otherwise). The decode ops of `std.gpu.decode` (std.gpu.10 to std.gpu.13) are SPIR-V there too, with the CPU's bits: native binary64 where the device has `shaderFloat64` and `shaderInt64`, otherwise the same arithmetic in 32-bit integer math (`tools/gpu/msl/sf64.h`, much slower), which `dev.force_soft_f64()` selects on any device. `Device.pipeline(msl, entry)` is a `GpuError` that starts `std.gpu.4`
+on Vulkan. Using the module is the program's explicit choice, so `--accel`, which offloads `par` loops under ADR 1322,
+stays Metal-only and opt-in. *(ADR 1354, ADR 1349, ADR 0010)*
+
+```ail rules=std.gpu.22 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no GPU")
+        return
+    w := dev.upload(b"\x21\x43\x21\x43")?
+    x := dev.upload(b"\x01\x02\x03\x04\x01\x01\x01\x01".block_i8(8))?
+    out := dev.buffer(4)?
+    p := dev.u4i8_pipeline()?
+    dev.run_all([gpu.u4i8_job(p, w, x, out, 4, 4, 0, 1, 1)])?
+    print(out.read_sums(1))
+```
+
+**std.gpu.10** — `use std.gpu.decode` *(experimental)*: the ops of a decode token with the CPU's bits. A number is 8 bytes of
+binary64 in a device buffer (`Buffer.write_f64(xs)`, `Buffer.read_f64(n)`, `gpu.f64_halves(x)` for a scalar constant).
+Metal has no `double`, so the kernels do each operation in software on the bit pattern (`tools/gpu/msl/sf64.h`): add,
+subtract, multiply, divide, square root, comparison, conversion from integers, halves and bfloat16, and `exp` (fdlibm's, as
+`x.exp()` computes it on every host). Each rounds to nearest even and is never fused, so a result equals the CPU's
+expression operation for operation. `decode.open(dev)` compiles the library once (`Device.library(source)`,
+`Library.pipeline(dev, entry)`). An op is a `gpu.Job`; `Job.tg` is its threadgroup size (0: the widest allowed up to `n`; a
+size the pipeline does not allow is a `GpuError` that starts `std.gpu.10`). `ops.rms(x, w, y, n, eps, mode)` is
+`y[i] = x[i] * k * w[i]` with `k = 1.0 / (ss / n + eps).sqrt()` and `ss` added in order (mode 0) or as `x.dot(x)` (mode 1,
+`std.tensor.5`'s order); `ops.rope(v, cs, sn, heads, hd)` rotates in place; `ops.add(a, b, out, n)` and
+`ops.swiglu(g, u, out, n)` (`g / (1.0 + (-g).exp()) * u`) are elementwise. *(ADR 1351)*
+
+**std.gpu.11** — `ops.fold(sums, sc, bi, sx, cx, xs, out, rows, groups, tw, lanes, mode, pstride, scales, sfmt)` is the
+finished double of each (row, lane) from the 32-bit sums of an integer kernel (`block_u4i8` or another), added over the
+groups of the row in order with the CPU's expression: mode 0 (MLX 4-bit, three planes) `acc += s * sx * float(v) + b * xs`;
+mode 1 (one plane) `acc += s * (sx * float(v) + cx) + b * xs`; modes 2 and 3 (Q4_0, Q8_0) `acc += d * sx * float(v)` and
+`acc += d * (sx * float(v) + cx)`; mode 4 (Q4_K) `acc += sx * (d * float(A) - dmin * float(B))`, with `v = s0 + 256 * s1 +
+65536 * s2`. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
+
+**std.gpu.12** — `ops.attn_fast` is `ops.attn` in four dispatches (scores, softmax, block dots, block sums; `scratch` is
+`heads * (maxn + hd * ((maxn + 15) / 16))` doubles) with the same numbers and far more threads. `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at
+position `pos` of caches `kc` and `vc`; `ops.attn(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn)` is the CPU's attention
+over a half-precision cache: scores `q.dot_f16_le(k) * (1.0 / hd.sqrt())`, weights `exp(score - max) / sum` with the sum
+added in order, output the sum over blocks of 16 positions of the half-valued dot of the weights (`std.tensor.5`'s
+order); `ops.argmax(x, out, n)` writes the index of the first largest number. *(ADR 1351)*
+
+**std.gpu.13** — The ops are explicit: using them is the program's choice, `--accel` is not involved, and no op changes
+a result of the CPU. `tools/gpu/test_msl.sh` runs the software arithmetic against hardware doubles and every kernel
+against the CPU's expression with no GPU. *(ADR 1351)*
+
+```ail rules=std.gpu.10,std.gpu.12,std.gpu.13 norun
+use std.gpu
+use std.gpu.decode
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    ops := decode.open(dev)?
+    x := dev.buffer(8 * 4)?
+    w := dev.buffer(8 * 4)?
+    y := dev.buffer(8 * 4)?
+    x.write_f64([1.0, 2.0, 3.0, 4.0])
+    w.write_f64([1.0, 1.0, 1.0, 1.0])
+    dev.run_all([ops.rms(x, w, y, 4, 0.000001, 0)])?
+    print(y.read_f64(4))
+```
+
+```ail rules=std.gpu.11 norun
+use std.gpu
+use std.gpu.decode
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    ops := decode.open(dev)?
+    sums := dev.buffer(4)?
+    sc := dev.buffer(2)?
+    bi := dev.buffer(2)?
+    sx := dev.buffer(8)?
+    cx := dev.buffer(8)?
+    xs := dev.buffer(8)?
+    out := dev.buffer(8)?
+    s := decode.FoldScales(soff: 0, srow: 1, sgrp: 1, boff: 0, brow: 1, bgrp: 1)
+    dev.run_all([ops.fold(sums, sc, bi, sx, cx, xs, out, 1, 1, 1, 1, 1, 1, s, 0)])?
+    print(out.read_f64(1))
+```
+
+**std.gpu.17** — `use std.gpu.layer` *(experimental)*: `layer.open(dev)` compiles the kernels a whole layer needs beside
+`std.gpu.decode`, with the same software binary64 (`std.gpu.10`). `lk.pack(x, xt, sx, xs, cols, group)` packs the `cols` doubles
+of `x` for a 4-bit product on the device, `group` inputs (a multiple of 16) to a scale: for group `g`, `sx[g]` is
+`sa / layer.pack_lim(group)` with `sa` the sum of the magnitudes added in order (`1.0` when it is zero), `xs[g]` the sum
+of the inputs added in order, and each input becomes the integer `(x * (1.0 / sx[g])).round()` (`type.num.9`), written as
+three digits `d0 + 256 * d1 + 65536 * d2`, each from -128 to 127. `xt` (`4 * cols` bytes) holds the digit planes as three
+tokens of `acts.block_i8(cols)` (`type.bytes.24`: 4 lanes, the fourth zero), a group's even inputs before its odd ones,
+so it is the `xt` of `gpu.u4i8_job` with `tw` 4, and `ops.fold` with `lanes` 1, `mode` 0 and `pstride` 1 reads the sums,
+`sx` and `xs`. `pack_lim(group)` is `33554431 / 15 - group / 2`, which keeps a lane sum under 2^25. *(ADR 1353)*
+
+**std.gpu.18** — `lk.kv_append64(k, v, kc, vc, pos, w)` copies `w` doubles to position `pos` of the binary64 caches `kc` and
+`vc` (`w` doubles a position, one position after the other). `lk.attn64(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn, tg)` is
+`ops.attn` (`std.gpu.12`) over those caches: scores `q.dot(k) * (1.0 / hd.sqrt())` (`type.coll.36`'s order), weights
+`exp(score - max) / sum` with the sum added in order, and feature `f` of a head's output `0.0 + w[0] * v[0][f] + w[1] *
+v[1][f] + ...` added in order. `tools/gpu/layer/run.sh` runs a whole layer of these and the ops of `std.gpu.9` to
+`std.gpu.13` and compares every vector with the CPU's, on Metal and, with the kernels compiled as C++, on any host. *(ADR 1353)*
+
+**std.gpu.19** — `lk.attn16(q, kc, vc, scratch, blocks, out, n, heads, nkv, hd, maxn, tg)` gives the numbers of `ops.attn`
+(`std.gpu.12`) over half-precision caches with every thread of a head's threadgroup at work: each `exp` and each division
+is taken on its own thread, the maximum by all of them (the same number in any order), and the dot of every (feature, block
+of 16 positions) on its own before a feature's blocks are added in order; only the sum of the weights, which the CPU's
+order fixes, is one thread's. `blocks` is scratch of `heads * hd * ((maxn + 15) / 16)` doubles. `tg`, here and in `attn64`,
+is the threads of a head's threadgroup, from 1 to 1024 and no more than the device allows for the kernel (more is a
+`GpuError` that starts `std.gpu.10`); the result does not depend on it. `layer.ATTN_TG` is a default. *(ADR 1353)*
+
+**std.gpu.20** — `layer.open32(dev)` *(experimental)* compiles the packing of the f32 profile (`std.gpu.25`), and
+`k32.pack(x, xt, sx, xs, cols, group)` is `lk.pack` (`std.gpu.17`) in it: `x`, `sx` and `xs` hold 4 bytes a number, every
+`+ * /` is one correctly rounded `f32` operation in the same order, the rounding to an integer is to nearest with halves away
+from zero, and `xt` has the same digits layout. `sx` and `xs` are read by `Ops32.fold` with `lanes` 1, `mode` 0 and `pstride` 1.
+With it a whole layer of the f32 profile stays on the device, and `tools/gpu/layer/layer.ail` compares every vector of that
+layer with the same expressions in AIL's `f32`, bit for bit. *(ADR 1369)*
+
+**std.gpu.21** — *(experimental)* Products that share an input may run as one product whose rows are theirs one after the
+other (a row's number does not depend on the other rows). Two kernels of `layer.open32` read such an output:
+`k32.kv_append_at(qkv, kc, vc, pos, w, off)` is `Ops32.kv_append` with the key at `qkv[off..off + w]` and the value in the
+`w` numbers after it, and `k32.swiglu_at(gu, out, n)` is `Ops32.swiglu` with the gate at `gu[..n]` and the up product at
+`gu[n..2 * n]`. `Ops32.rope` over `heads + nkv` heads rotates q and k of a stacked q, k, v output in one job, and
+`Ops32.attn_fast` reads q at its start. Five more jobs fuse neighbours with the same expressions, so the bits are those of
+the separate jobs. The three that pack write a digit plane a buffer (`x0`, `x1`, `x2`: byte `c` of plane `p` is digit `p` of
+column `c` in the order of `std.gpu.20`), the form the fused product of `std.gpu.37` reads:
+`k32.rms_pack(x, w, x0, x1, x2, sx, xs, n, eps, mode, group, planes)` is `Ops32.rms` in `mode` then the packing of its
+output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, n, group, planes)` is `swiglu_at` then the packing;
+`k32.attn_sum_pack(scratch, x0, x1, x2, sx, xs, n, heads, hd, maxn, group, planes)` replaces the last job of
+`Ops32.attn_fast` and packs the attention's output.
+`k32.fold_rows(sums, sc, bi, sx, xs, bias, res, out, rows, groups, planes, has_bias, has_res)` is mode 0 of `Ops32.fold`,
+then `+ bias[row]` and `res[row] +` where asked.
+`k32.rope_qkv(qkv, cs, sn, kc, vc, bias, heads, nkv, hd, pos, has_bias)` is `Ops32.rope` over the q of a stacked output and
+`Ops32.rope_kv` over its k and v in one job; with `has_bias` it first adds `bias` (as long as the stacked output) as
+`Ops32.add` would, and without it `bias` is not read. `k32.product(bufs, rows, groups, mode, rb, gb, scales, tpr, split, rpt)` is the fused product of `std.gpu.37` for one lane
+(the buffers, `rb`, `gb` and `scales` of `quant.fused_u4i8_job`) with the layout of its threads a choice: a threadgroup is
+`rpt` rows, and a row has `tpr` threads (`split` 0) or `split` threads a group (1, 2 or 4), at most 1024 threads a
+threadgroup. A group's integer sum is exact in any order and a row's first thread adds the terms in group order, so the
+bits do not depend on the layout. `group` is from 16 to 64 (a threadgroup is a group) and an RMSNorm's
+`n` at most 4096 in these. `planes` 3 is the packing of `std.gpu.20`. `planes` 1 packs one digit from -127 to 127 into `x0`
+alone (`x1` and `x2` are not written): `sx[g]` is the group's largest magnitude over 127 (1.0 when that is zero), and the
+product costs a third of the integer work at 8 bits an activation in place of 24. *(ADR 1369)*
+
+```ail rules=std.gpu.17,std.gpu.18,std.gpu.19,std.gpu.20,std.gpu.21 norun
+use std.gpu
+use std.gpu.layer
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    lk := layer.open(dev)?
+    x := dev.buffer(8 * 16)?
+    x.write_f64([0.5 * i.to_float() - 3.0 for i in 0..16])
+    xt := dev.buffer(4 * 16)?
+    sx := dev.buffer(8)?
+    xs := dev.buffer(8)?
+    dev.run_all([lk.pack(x, xt, sx, xs, 16, 16)])?
+    print(xs.read_f64(1))                # [12.0]
+    q := dev.buffer(8 * 16)?
+    kc := dev.buffer(8 * 16)?
+    vc := dev.buffer(8 * 16)?
+    scratch := dev.buffer(8)?
+    out := dev.buffer(8 * 16)?
+    dev.run_all([lk.kv_append64(x, x, kc, vc, 0, 16), lk.attn64(q, kc, vc, scratch, out, 1, 1, 1, 16, 1, layer.ATTN_TG)])?
+    print(out.read_f64(16) == x.read_f64(16))   # true: one position has weight 1.0
+    k32 := layer.open32(dev)?
+    x32 := dev.buffer(4 * 16)?
+    x32.write_f32([0.5 * i.to_float() - 3.0 for i in 0..16])
+    sx32 := dev.buffer(4)?
+    xs32 := dev.buffer(4)?
+    dev.run_all([k32.pack(x32, xt, sx32, xs32, 16, 16)])?
+    print(xs32.read_f32(1))              # [12.0]
+    gu := dev.buffer(4 * 4)?
+    gu.write_f32([0.0, 2.0, 3.0, 5.0])
+    act := dev.buffer(4 * 2)?
+    kc16 := dev.buffer(2 * 2)?
+    vc16 := dev.buffer(2 * 2)?
+    dev.run_all([k32.swiglu_at(gu, act, 2), k32.kv_append_at(gu, kc16, vc16, 0, 1, 2)])?
+    print(act.read_f32(1))               # [0.0]: 0.0 / (1.0 + exp32(0.0)) * 3.0
+```
+
+**std.gpu.25** — `decode.open32(dev)` *(experimental)*: the ops of std.gpu.10-12 with single-precision numbers, which the GPU does
+natively, so a token costs a small part of the exact profile's. The profile is its order of operations: every `+ - * /` and
+`sqrt` is one correctly rounded `f32` operation (Metal's `float` with fast math off and contraction off; AIL's `f32` on the
+CPU), `exp` is `exp32` (std.gpu.26), a dot is the 16-lane order of std.tensor.5 with each product and sum rounded to `f32`
+(`dot32`), the other sums are added in order. A buffer holds 4 bytes a number (`Buffer.write_f32`, `read_f32`). `Ops32` has
+`rms`, `rope`, `add`, `swiglu`, `kv_append`, `attn_fast`, `argmax` and `fold` with the meanings of their `Ops` namesakes,
+constants as `f32` (`decode.f32_bits(x)`), and `rope_kv`, `rope` on the keys and `kv_append` in one dispatch. The exact profile stays: a
+program picks one by opening `Ops` or `Ops32`. A fused kernel of another module takes the profile's expressions from
+`tools/gpu/msl/fold32.h` (`OPS32_FOLD_MSL`): `fold32_term` is the term a group adds to its row, `rms32_k` the factor of an
+RMSNorm, `e32_scale` and `e32_halve16` the helpers, so a kernel that folds or normalises in registers gives the bits of the
+separate ops. *(ADR 1369)*
+
+**std.gpu.26** — `decode.exp32(x f32) f32` and `decode.dot32(xs, ys) f32` are the CPU definitions the f32 kernels equal bit for
+bit. `exp32` is 0 below -87, infinity from 88 on, NaN for NaN, otherwise Cephes' `expf` with explicit operations (within about 2
+units of the last place of the true value); `dot32` adds product `i` to partial sum `i % 16` for the first `16 * (n / 16)`, halves
+the sums (8, 4, then `(s0 + s2) + (s1 + s3)`) and adds the other products in order, every step rounded to `f32`.
+`List[f32].dot` is not `dot32`: it adds in `float`. *(ADR 1369)*
+
+```ail rules=std.gpu.25,std.gpu.26 norun
+use std.gpu
+use std.gpu.decode
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print(decode.exp32(1.0.to_f32()))
+        return
+    ops := decode.open32(dev)?
+    x := dev.buffer(4 * 4)?
+    w := dev.buffer(4 * 4)?
+    y := dev.buffer(4 * 4)?
+    x.write_f32([1.0, 2.0, 3.0, 4.0])
+    w.write_f32([1.0, 1.0, 1.0, 1.0])
+    dev.run_all([ops.rms(x, w, y, 4, 0.000001.to_f32(), 0)])?
+    print(y.read_f32(4))
+```
+
+**std.gpu.27** — `layer.open_prefill(dev)` *(experimental)* compiles the token-batched kernels of prefill, the f32 profile's ops with a
+token dimension. A batch is `ntok` prompt tokens at positions `pos0 .. pos0 + ntok - 1`, held token-major (`x[t * n + j]`), and
+token `t` of a batch gets, in every op, exactly the bits the one-token f32 op gives that token at position `pos0 + t`: the
+kernels add a token to the grid and to the offsets and change no operation. A cache a batch fills is therefore equal to the
+cache the decode step fills when it is run on the same tokens one at a time. `Prefill32.rms(x, w, y, n, eps_bits, mode, base,
+ntok)` is `Ops32.rms` of tokens `base .. base + ntok - 1`, in and out at the token's row. *(ADR 1370)*
+
+**std.gpu.28** — `Prefill32.pack(x, xt, sx, xs, cols, group, ntok, tok0, planes)` packs rows `tok0 ..` of `x` for one product of
+`planes * ntok` lanes of the integer kernel (`block_u4i8` on the device, `tw = planes * ntok`): the expressions of
+`Kernels32.pack` (`planes` 3) or of `planes` 1 of std.gpu.21 (one digit from -127 to 127, the scale the group's largest
+magnitude over 127). The digits of token `t`, plane `p`, are lane `p * ntok + t` (plane-major), 4 inputs a lane word as in
+the one-token layout; `sx` and `xs` hold `cols / group` numbers a token, token-major. *(ADR 1370)*
+
+**std.gpu.29** — `Prefill32.fold(sums, sc, bi, sx, xs, bias, out, groups, ntok, rows, hasb, sfmt, planes)` is `Ops32.fold` mode 0 for
+the sums of such a product, the groups added in order from 0.0, then the bias (`hasb` 1) as `Ops32.add` adds it; `out[t * rows + row]`.
+The weights are read once for all `ntok` tokens, which is what prefill gains over decoding the tokens one at a time. *(ADR 1370)*
+
+**std.gpu.30** — `Prefill32.rope(v, cs, sn, hd, stride, heads, ntok)` rotates the first `heads` heads of each row of `stride`
+numbers (the q and k heads of a stacked product) with the cosines and sines of row `t` of `cs` and `sn` (`hd / 2` numbers a
+token): `Ops32.rope` per token. *(ADR 1370)*
+
+**std.gpu.31** — `Prefill32.kv_append(qkv, kc, vc, pos0, w, off, stride, ntok)` writes the keys (`qkv[t * stride + off ..]`) and values
+(`w` numbers later) of the batch as halves at positions `pos0 + t` of the position-major caches: `Kernels32.kv_append_at` per token. *(ADR 1370)*
+
+**std.gpu.32** — `Prefill32.attn(q, kc, vc, scratch, out, pos0, ntok, nh, nkv, hd, qstride, scale_bits)` returns
+the four jobs of causal attention (scores, softmax, blocks, sums) of the ops of `Ops32.attn_fast`, token `t` attending
+positions `0 .. pos0 + t` of the caches (its own included, so the keys and values of the batch are appended first). The
+scratch holds `ntok * nh * (maxn + hd * nb)` floats with `maxn = pos0 + ntok` and `nb = (maxn + 15) / 16`; the sums are
+`out[t * nh * hd ..]`. The grids are sized for `maxn` and the threads past a token's length do nothing. *(ADR 1370)*
+
+**std.gpu.33** — The first job of `Prefill32.attn` gives the scores: for each token, head and position it attends, the dot
+of the query with the cached key, times `scale_bits` read as an f32, as `Ops32.attn_fast` computes them. *(ADR 1370)*
+
+**std.gpu.34** — The second job of `Prefill32.attn` is the softmax of each token's and head's scores over the positions it
+attends; the third combines the values in blocks of 16 positions, as `Ops32.attn_fast` does. *(ADR 1370)*
+
+**std.gpu.35** — The fourth job of `Prefill32.attn` sums the blocks of each token and head into `out`, in the order of
+`Ops32.attn_fast`, so the result is bit-equal to decoding the tokens one at a time. *(ADR 1370)*
+
+**std.gpu.36** — `Prefill32.swiglu(gu, out, n, ntok)` is `Kernels32.swiglu_at` for each token of the stacked gate and up product
+(`2 * n` numbers a token). *(ADR 1370)*
+
+```ail rules=std.gpu.27,std.gpu.28,std.gpu.29,std.gpu.30,std.gpu.31,std.gpu.32,std.gpu.33,std.gpu.34,std.gpu.35,std.gpu.36 norun
+use std.gpu
+use std.gpu.decode
+use std.gpu.layer
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    pf := layer.open_prefill(dev)?
+    x := dev.buffer(4 * 4 * 64)?
+    w := dev.buffer(4 * 64)?
+    y := dev.buffer(4 * 4 * 64)?
+    x.write_f32([0.5 for _i in 0..4 * 64])
+    w.write_f32([1.0 for _i in 0..64])
+    dev.run_all([pf.rms(x, w, y, 64, decode.f32_bits(0.000001.to_f32()), 0, 0, 4)])?
+    print(y.read_f32(4))
+```
+
+**std.gpu.37** — The fused kernels of `std.gpu.quant` (`fused_u4i8_job`, `fused_q_job`, `fused_q4_k_job`, *experimental*) give, for each (row, lane), the `f32` that `Ops32.fold` (std.gpu.25) gives for the integer sums of the matching block kernel (`block_u4i8`, `block_q4_0`, `block_q8_0`, `block_q4_k`), bit for bit, and write one `f32` per output with no integer sums in memory. Group terms are added in group order from `0.0f` (ADR 1371).
+
+**std.gpu.38** — A fused job needs `rows >= 0`, `groups >= 1`, `r0 >= 0`, `lanes` one of 1, 4, 8, 16, a mode valid for its format (u4i8: 0 and 1; Q4_0 and Q8_0: 2 and 3) and, for u4i8, `rb` and `gb` multiples of 16; otherwise the call traps with the rule ID.
+
+**std.gpu.40** — `gpu.offload([f(..) par for r in 0..n])` and `gpu.offload_int(..)` *(experimental)* mark one parallel comprehension as offloadable; the call returns its argument (a `List[float]`, or a `List[int]` for `offload_int`). A marked comprehension is offloaded under the conditions of std.gpu.6 and falls back to the CPU loop in the same cases; the result type the call names (`float` for `offload`, `int` for `offload_int`) must be the type `f` returns, else the comprehension is not offloaded. *(ADR 1386, kksimp/ail#1802)*
+
+**std.gpu.41** — A build with `--accel=marked` (`AIL_ACCEL=marked`) offloads only a comprehension that is the argument of `gpu.offload`, `gpu.offload_int` or `gpu.vec`; every other comprehension runs on the CPU as written, so one process holds an exact CPU path and a GPU path. `--accel` offloads every eligible comprehension as std.gpu.6 says. A marked comprehension that the compiler does not offload (a function outside the kernel subset, a range that is not `0..n`, an argument that is not a name, a field or a number, and so on) gives a warning `warning[std.gpu.41]` at build and at run that names the reason, and runs on the CPU as written. Without either flag, and under `--deny accel` or `--deterministic`, nothing is offloaded. *(ADR 1386, ADR 1322)*
+
+```ail rules=std.gpu.40,std.gpu.41 norun
+use std.gpu
+
+fn dot(w List[float], x List[float], r int) float
+    mut acc := 0.0
+    for c in 0..x.len()
+        acc += w[r * x.len() + c] * x[c]
+    acc
+
+fn draft(w List[float], x List[float], rows int) List[float]
+    gpu.offload([dot(w, x, r) par for r in 0..rows])   # the GPU under --accel=marked
+
+fn exact(w List[float], x List[float], rows int) List[float]
+    [dot(w, x, r) par for r in 0..rows]                # always the CPU under --accel=marked
+
+fn main()
+    w := [1.0, 2.0, 3.0, 4.0]
+    x := [1.0, 1.0]
+    print(draft(w, x, 2) == exact(w, x, 2))    # true
+```

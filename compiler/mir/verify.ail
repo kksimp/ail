@@ -62,7 +62,14 @@ fn register_kind(t Ty) str
         return "opt"
     if t == Ty.F32
         return "float"
-    t.name()
+    # A `ref` of a struct, list, map or set is the object's own pointer (own.ref.3), and a copy of
+    # the object that `ref e` makes is typed as the object: both are one pointer register (#1784).
+    match t
+        Ref(inner) =>
+            match inner
+                Struct | List | Map | Set => return inner.name()
+                _ => return t.name()
+        _ => return t.name()
 
 fn check_use(f Func, dom Doms, db List[int], di List[int], u int, b int, k int, mut errs List[str])
     if u < 0 or u >= f.vals.len() or db[u] < 0
@@ -80,9 +87,9 @@ fn check_types(f Func, i Inst, mut errs List[str])
         "add" | "sub" | "mul" | "div" | "rem" | "neg" | "itof" | "lt" | "le" | "gt" | "ge" => "int"
         "band" | "bor" | "bxor" | "bnot" | "shl" | "shr" => "int"
         "fadd" | "fsub" | "fmul" | "fdiv" | "fneg" | "ftoi" | "sqrt" | "abs" | "floor" | "ceil" => "float"
-        "feq" | "fne" | "flt" | "fle" | "fgt" | "fge" => "float"
+        "feq" | "fne" | "flt" | "fle" | "fgt" | "fge" | "fma" => "float"
         "not" => "bool"
-        "vfadd" | "vfsub" | "vfmul" | "vfdiv" | "vlane" | "vhadd" => "float2"
+        "vfadd" | "vfsub" | "vfmul" | "vfdiv" | "vfma" | "vlane" | "vhadd" => "float2"
         # `vsplat` takes a `float` or an `int` (native.vec.6).
         "vpack" => "float"
         _ => ""

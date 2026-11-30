@@ -18,8 +18,10 @@ with yield`.
 that asks (`expr.hole.3`); where `uhwhatnow` alone stands as an expression,
 the error carries a fix that adds the `?`. In the positions of `lex.kw.3` a
 keyword is a name. The error's help names a replacement; for `error`, `todo`,
-`any`, `ref`, `enum`, `struct`, `use` and `pub` its fix renames the binding and
-each later use of the word in the function. *(ADR 1085, ADR 1102, ADR 1067, ADR 0114, ADR 0120, ADR 0147, ADR 0210, ADR 0237, ADR 0301, ADR 0305, ADR 0872, ADR 1073)*
+`any`, `ref`, `enum`, `struct`, `use` and `pub` (and every other word that has no use in a body) its fix renames
+the binding and each later use of the word in the function, to a name no word of the file spells; a label
+(`Outcome(error: e)`) is not a use. Inside a function that fix is certain (`fix.auto.1`); for a keyword declared in an
+item or an `impl` it is a guess. A second declaration of the word in the function is covered by the first fix. *(ADR 1211, ADR 1085, ADR 1102, ADR 1067, ADR 0114, ADR 0120, ADR 0147, ADR 0210, ADR 0237, ADR 0301, ADR 0305, ADR 0872, ADR 1073)*
 
 ```ail error=lex.kw.1
 fn main()
@@ -343,7 +345,10 @@ character literals. The specification is
   `.decimals`, and `,` doesn't combine with `x`, `b` or `e`.
 
 Anything else is a compile-time error whose help shows the grammar. There is
-no `{x!r}` or `#` form. *(ADR 0173, ADR 1087)*
+no `{x!r}` or `#` form, and no type letter: a specification that is valid
+without a final `f` (after `.decimals`), `d` or `s`, as printf and Python
+write it (`{x:.2f}`, `{n:5d}`), is reported with the fix that drops the
+letter. *(ADR 0173, ADR 1087, ADR 1356)*
 
 ```ail fragment
 n := 255

@@ -32,9 +32,9 @@ applies. *(ADR 0108)*
 **gram.foreign.1** — A construct that other languages have and AIL doesn't
 (`//` comments, `def`, `class`, `import`, `try`, `switch`, `x++`, `a ? b : c`,
 `<>`, `Color::Red`, `Point{...}`, `new`, braces around blocks, `:` after a
-block header, a line-ending `\`, `f"..."`, `assert a == b` with no parentheses) is reported once, at its first token. The message says what AIL
+block header, a statement on a block header's line (`if c: return x`, `if c return x`), `a, b := x, y`, a line-ending `\`, `f"..."`, `assert a == b` with no parentheses) is reported once, at its first token. The message says what AIL
 has instead, and the diagnostic carries a fix when the AIL spelling can be
-written without knowing more than the source shows. *(ADR 0262, ADR 1092, ADR 1185)*
+written without knowing more than the source shows. *(ADR 0262, ADR 1092, ADR 1185, ADR 1356)*
 
 ```ail error=gram.foreign.1
 fn main()
@@ -201,7 +201,9 @@ fn load(path str) Result[Map[str, User], DbError]
 **gram.attr.2** — Attributes precede the declaration they apply to, on the same
 line. The canonical formatter moves them to their own preceding line only when
 the line would otherwise exceed the line-length limit. A newline may separate
-an attribute from the next attribute or the declaration. *(ADR 0083, ADR 0324)*
+an attribute from the next attribute or the declaration. For a public
+function `pub` follows the attributes: `@caps(none) pub fn f()`, or `pub fn` on
+the next line. *(ADR 0083, ADR 0324)*
 
 ```ail fragment
 @inline fn hash(x u64) u64
@@ -368,6 +370,18 @@ fn sq(x int) int
 
 fn main()
     print(sq(3))        # 9, with a deprecation warning
+```
+
+```ail rules=gram.attr.2
+@caps(none)
+pub fn sq(x int) int      # the attribute comes before `pub`
+    x * x
+
+@inline pub fn cube(x int) int
+    x * x * x
+
+fn main()
+    print(sq(3) + cube(2))   # 17
 ```
 
 ```ail rules=gram.attr.3

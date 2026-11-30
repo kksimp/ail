@@ -1,0 +1,195 @@
+# native-abi.md §1 (ADR 0385): a call keeps the callee-saved float registers (xmm8 to xmm13 on x86-64, d8 to d15 on
+# ARM64). The assembled kernels behind `sums_q*`, `block_q*`, `block_u4i8`, `dot_u4i8` and `rows_*` (type.bytes.23 to
+# type.bytes.35) and `scores_f16` and `mix_f16` (type.bytes.38) work in those registers, so each call here sits between eight live floats of the caller, and the
+# floats must come back as a run with no call gives them. Prints the calls that changed a float, then `ok`.
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn halves(n int) bytes
+    mut out := List[u8]()
+    for i in 0..n
+        out.push_f16_le(0.5 + i.to_float())
+    bytes.from_list(out)
+
+fn call(
+    op int,
+    mut out List[int],
+    mut ys List[float],
+    w bytes,
+    x bytes,
+    xt bytes,
+    sc bytes,
+    sx List[float],
+    nb int,
+    g int,
+) int
+    if op == 0
+        out.sums_q4_0(w, x)
+    elif op == 1
+        out.sums_q8_0(w, x)
+    elif op == 2
+        out.sums_q4_k(w, x)
+    elif op == 3
+        out.sums_q6_k(w, x)
+    elif op == 4
+        out.sums_q5_k(w, x)
+    elif op == 5
+        out.sums_q3_k(w, x)
+    elif op == 6
+        out.sums_q2_k(w, x)
+    elif op == 10
+        out.block_q4_0(w, xt, nb, 0, 1)
+    elif op == 11
+        out.block_q8_0(w, xt, nb, 0, 1)
+    elif op == 12
+        out.block_q4_k(w, xt, nb, 0, 1)
+    elif op == 13
+        out.block_q6_k(w, xt, nb, 0, 1)
+    elif op == 14
+        out.block_q5_k(w, xt, nb, 0, 1)
+    elif op == 15
+        out.block_q3_k(w, xt, nb, 0, 1)
+    elif op == 16
+        out.block_q2_k(w, xt, nb, 0, 1)
+    elif op == 20
+        out.block_u4i8(w, xt, w.len(), g, 0, 1)
+    elif op == 21
+        return w.dot_u4i8(x)
+    elif op == 30
+        ys.clear()
+        ys.rows_u4i8(w, sc, sc, xt, sx, [], sx, w.len(), g, 0, 1)
+    elif op == 31
+        ys.clear()
+        ys.rows_u4i8(w, sc, sc, xt, sx, sx, sx, w.len(), g, 0, 1)
+    elif op == 32
+        ys.clear()
+        ys.rows_q4_0(w, xt, sx, sx, nb, 0, 1)
+    elif op == 33
+        ys.clear()
+        ys.rows_q8_0(w, xt, sx, sx, nb, 0, 1)
+    elif op == 34
+        ys.clear()
+        ys.rows_q4_k(w, xt, sx, [], nb, 0, 1)
+    elif op == 40
+        # type.bytes.38: two query heads of `g` numbers (`sx`) against three keys of `w`, by `rt.vec_dot16hx2`.
+        ys.clear()
+        ys.scores_f16(sx, 0, 2, w, 0, 2 * g, g, 3, 0.5)
+    elif op == 41
+        # The same kernel through `mix_f16`: two heads of two numbers, value rows of `g` numbers.
+        ys.clear()
+        ys.push(0.0)
+        ys.push(0.0)
+        ys.push(0.0)
+        ys.push(0.0)
+        ys.mix_f16(sx, 0, g, 2, w, 0, g)
+    0
+
+fn run(
+    op int,
+    w bytes,
+    x bytes,
+    xt bytes,
+    sc bytes,
+    sx List[float],
+    nb int,
+    g int,
+    a float,
+    b float,
+) float
+    mut out := List[int]()
+    mut ys := List[float]()
+    mut acc := a
+    mut f1 := b
+    mut f2 := a * 2.0
+    mut f3 := b * 2.0
+    mut f4 := a * 3.0
+    mut f5 := b * 5.0
+    mut f6 := a * 7.0
+    mut f7 := b * 11.0
+    for i in 0..3
+        call(op, mut out, mut ys, w, x, xt, sc, sx, nb, g)
+        acc = acc + f1 + f2 + f3 + f4 + f5 + f6 + f7 + i.to_float()
+        f1 += 1.0
+        f2 += 2.0
+        f3 += 3.0
+        f4 += 4.0
+        f5 += 5.0
+        f6 += 6.0
+        f7 += 7.0
+    acc
+
+## What `run` gives when no call touches the floats.
+fn want() float
+    run(99, b"", b"", b"", b"", [], 0, 0, 1.5, 2.5)
+
+fn strides(k int) int
+    [18, 34, 144, 210, 176, 110, 84][k]
+
+fn main()
+    for op in 0..7
+        for nb in [1, 3, 4, 5, 8]
+            xc := if op < 2 then 32 else 256
+            r := run(
+                op,
+                noise(nb * strides(op), 3),
+                noise(nb * xc, 4),
+                b"",
+                b"",
+                [],
+                nb,
+                0,
+                1.5,
+                2.5,
+            )
+            if r != want()
+                print("changed: sums kind {op} nb {nb}: {r}")
+    for op in 10..17
+        for nb in [1, 2, 5]
+            for t in [1, 3, 8, 13]
+                xc := if op < 12 then 32 else 256
+                xt := noise(t * nb * xc, 5).block_i8(nb * xc)
+                r := run(op, noise(nb * strides(op - 10), 3), b"", xt, b"", [], nb, 0, 1.5, 2.5)
+                if r != want()
+                    print("changed: block kind {op - 10} nb {nb} t {t}: {r}")
+    for g in [4, 16, 20, 32, 48, 64]
+        for t in [1, 3, 8, 13]
+            rb := 2 * g
+            xt := noise(t * 2 * rb, 5).block_i8(2 * rb)
+            r := run(20, noise(rb, 3), b"", xt, b"", [], 0, g, 1.5, 2.5)
+            if r != want()
+                print("changed: block_u4i8 g {g} t {t}: {r}")
+    for n in [8, 16, 40, 64, 100]
+        r := run(21, noise(n, 3), noise(2 * n, 4), b"", b"", [], 0, 0, 1.5, 2.5)
+        if r != want()
+            print("changed: dot_u4i8 n {n}: {r}")
+    for g in [8, 16, 32]
+        rb := 2 * g
+        for op in [30, 31]
+            for k in [1, 5]
+                lanes := if op == 30 then 3 * k else k
+                xt := noise(lanes * 2 * rb, 5).block_i8(2 * rb)
+                sx := [0.25 * i.to_float() for i in 0..2 * k]
+                r := run(op, noise(rb, 3), b"", xt, halves(2), sx, 0, g, 1.5, 2.5)
+                if r != want()
+                    print("changed: rows_u4i8 op {op} g {g} k {k}: {r}")
+    for op in [32, 33, 34]
+        for k in [1, 5]
+            nb := 2
+            xc := if op == 34 then 256 else 32
+            xt := noise(k * nb * xc, 5).block_i8(nb * xc)
+            sx := [0.25 * i.to_float() for i in 0..nb * k]
+            r := run(op, noise(nb * strides(op - 32), 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
+            if r != want()
+                print("changed: rows_q op {op} k {k}: {r}")
+    for op in [40, 41]
+        for g in [16, 17, 32, 48]
+            sx := [0.25 * i.to_float() for i in 0..2 * g]
+            r := run(op, halves(6 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
+            if r != want()
+                print("changed: nn_dot2 op {op} g {g}: {r}")
+    print("ok")

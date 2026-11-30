@@ -557,7 +557,10 @@ fn Parser.field_pub(mut self, rule str)
 fn Parser.derive_trait(mut self) bool
     if tag_at(1) != "id" or tok_text(peek_at(1)) != "derive"
         return false
-    shape := sym_at(2) == "(" and tag_at(3) == "id" and sym_at(4) == ")" and kw_at(5) == "trait"
+    shape := sym_at(2) == "("
+        and tag_at(3) == "id"
+        and sym_at(4) == ")"
+        and (kw_at(5) == "trait" or kw_at(5) == "pub" and kw_at(6) == "trait")
     if not shape
         mut k := i
         mut has_trait := false
@@ -579,6 +582,9 @@ fn Parser.derive_trait(mut self) bool
     name := tok_text(peek_at(3))
     pos := tokens[i + 3].pos
     i += 5
+    # `@derive(f) pub trait Name`: the generator's trait is exported like any trait (mod.vis.1).
+    if at_kw("pub")
+        public.add(bump().pos.line)
     before := traits.len()
     trait_decl()
     if traits.len() > before
@@ -697,14 +703,22 @@ fn Parser.from_import(mut self) bool
         "",
     )
     if k + 2 < tokens.len() and tok_tag(tokens[k + 1].tok) == "id"
-        if end := tok_end(k + 1)
-            after := tokens[k + 2].tok
+        # `from store import Item, load`: every name is an item of the one module (ADR 1356).
+        mut last := k + 1
+        while last + 2 < tokens.len()
+            and tokens[last + 1].tok == Tok.Sym(",")
+            and tok_tag(tokens[last + 2].tok) == "id"
+            last += 2
+        if end := tok_end(last)
+            after := tokens[last + 1].tok
             if after == Tok.Newline or after == Tok.Eof
-                attach("write a `use`", [fix.span(
-                    here(),
-                    end,
-                    "use {path.join(".")}.{tok_text(tokens[k + 1].tok)}",
-                )])
+                # One `use` per name: a name that is an item, not a module, is mod.use.4's to fix.
+                mut uses := List[str]()
+                mut j := k + 1
+                while j <= last
+                    uses.push("use {path.join(".")}.{tok_text(tokens[j].tok)}")
+                    j += 2
+                attach("write a `use`", [fix.span(here(), end, uses.join("\n"))])
     skip_statement()
     true
 
@@ -802,6 +816,9 @@ fn Parser.header_tail(mut self, after str) Header
                 "handle a failure with `v := f() else err` and a block, or `v := f() else return`; test an optional with `if x := e`",
                 "",
             )
+        return Header.Reported
+    # `if c: return x`, `if c return x` (ADR 1356)
+    if (cond or after.contains("`for`")) and self.one_line_body()
         return Header.Reported
     if s == ":" and (not cond or tag_at(1) == "nl")
         # `if c:` ends the line; `fn f() : int` goes on to the type.
@@ -910,6 +927,9 @@ fn Parser.stray_after_statement(mut self, start int) bool
             "start a task with `t := spawn work(1)` and wait for it with `t.wait()`; a task handle must be waited or added to a `TaskGroup` (conc.task.2)",
             "",
         )
+        return true
+    # `a, b := x, y` (ADR 1356)
+    if self.tuple_decl_values(start)
         return true
     # `a, b = b, a`
     if tok_tag(tokens[start].tok) == "id"

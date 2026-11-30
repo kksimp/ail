@@ -381,7 +381,7 @@ fn main()
 ```
 
 ## collect results from many tasks
-Words: parallel fan out gather join all results spawn list of tasks handles wait all map concurrently workers threads
+Words: parallel fan out gather join all results spawn list of tasks handles wait all map concurrently workers threads errors first error fail fast errgroup
 
 A task handle can't go in a list (conc.task.5). Run one call per element on
 all cores and keep the results, in order, with a `par` comprehension. To
@@ -409,6 +409,26 @@ fn main() !
     g := TaskGroup[int]()
     for n in [3, 4, 5]
         g.add(spawn square(n))
+    print(g.wait_all()?)
+```
+
+Tasks that can fail go in a `TaskGroup[T ! E]`, with the errors named.
+`wait_all()` fails with the first error in the order the tasks were added and
+cancels the tasks added after that one (conc.task.8).
+
+```ail
+error struct BadInput "bad input {n}"
+    n int
+
+fn parse(n int) int ! BadInput
+    if n < 0
+        return BadInput(n: n)
+    n * 10
+
+fn main() !
+    g := TaskGroup[int ! BadInput]()
+    for n in [1, 2, 3]
+        g.add(spawn parse(n))
     print(g.wait_all()?)
 ```
 
@@ -474,4 +494,246 @@ fn main()
     doc.set("tags", Json.Arr([Json.Str("a")]))
     print(doc.to_text())
     print(doc)
+```
+
+## serve HTTP: a web server
+Words: http server listen port handler respond web request response status bind accept
+
+`http.run(srv, handler)` answers every request with `handler` (a function from
+`net.Request` to `net.Response`) until `srv.close()`. `http.serve(addr, handler)?`
+listens and runs in one call. `net.serve("127.0.0.1:0")` takes a free port;
+`srv.addr()` is the address. A spawn takes a call of a declared function
+(conc.task.1), so the loop sits in its own `fn`.
+
+```ail
+use std.net
+use std.net.http
+
+fn hello(req net.Request) net.Response
+    http.text(200, "hello {req.path}")
+
+# A spawn takes a call of a declared function (conc.task.1).
+fn serve_all(srv net.Server) ! Trapped
+    http.run(srv, hello)?
+
+fn main() !
+    srv := net.serve("127.0.0.1:0")?
+    t := spawn serve_all(srv)
+    print(net.get("http://{srv.addr()}/hi")?.body)
+    srv.close()
+    t.wait()?
+```
+
+## HTTP routes with parameters and JSON
+Words: http router route get post put delete path parameter :id json api rest body request web service endpoint
+
+`mut r := http.router()` collects routes in order; the first match answers. A
+pattern's `:id` is `req.param("id")` (`str?`), `*rest` takes the rest of the
+path, `req.json()?` and `req.form()` read the body, `http.json(status, j)`,
+`http.text`, `http.html`, `http.redirect` and `http.not_found()` build the
+response. No route is `404`, a wrong method `405` with `allow`. `r.run(srv)?`
+serves on a `net.Server`; `r.serve(addr)?` listens too.
+
+```ail
+use std.net
+use std.net.http
+
+struct Note
+    id int
+    text str
+
+impl ToJson for Note
+
+fn list(notes List[Note]) net.Response
+    http.json(200, notes.to_json())
+
+fn one(r http.Req, notes List[Note]) net.Response
+    id := (r.param("id") else "").to_int() else
+        return http.text(400, "id must be a number")
+    for n in notes
+        if n.id == id
+            return http.json(200, n.to_json())
+    http.not_found()
+
+fn add(r http.Req) net.Response
+    body := r.json() else err
+        return http.text(400, "bad json: {err.message}")
+    text := body.str("text") else
+        return http.text(422, "missing text")
+    http.json(201, Note(id: 3, text: text).to_json())
+
+fn serve_all(r http.Router, srv net.Server) ! Trapped
+    r.run(srv)?
+
+fn main() !
+    notes := [Note(id: 1, text: "milk"), Note(id: 2, text: "eggs")]
+    mut r := http.router()
+    r.get("/notes", |q| list(notes))
+    r.get("/notes/:id", |q| one(q, notes))
+    r.post("/notes", add)
+    srv := net.serve("127.0.0.1:0")?
+    t := spawn serve_all(r, srv)
+    base := "http://{srv.addr()}"
+    print(net.get("{base}/notes/2")?.body)
+    made := net.post("{base}/notes", "\{\"text\": \"tea\"}", "application/json")?
+    print("{made.status} {made.body}")
+    print(net.get("{base}/notes/9")?.status)
+    srv.close()
+    t.wait()?
+```
+
+## test an HTTP router in a unit test
+Words: http router test request handle unit test no sockets mock status 404 405 allow response check
+
+`r.handle(request)` is the response a router gives a `net.Request`, with no
+socket, so a test builds the request and checks the status and body.
+`net.Request` has all nine fields: `method`, `path`, `query`, `headers`, `body`,
+`peer`, `data` and `server` (`-1` for none).
+
+```ail
+use std.net
+use std.net.http
+
+fn ask(method str, path str, body str) net.Request
+    net.Request(method: method, path: path, query: {}, headers: {}, body: body, peer: "", data: b"", server: -1)
+
+fn show(r http.Req) net.Response
+    http.text(200, "user {r.param("id") else "?"}")
+
+@test
+fn routes_answer()
+    mut r := http.router()
+    r.get("/users/:id", show)
+    ok := r.handle(ask("GET", "/users/7", ""))
+    assert(ok.status == 200)
+    assert_eq(ok.body, "user 7")
+    assert(r.handle(ask("GET", "/nope", "")).status == 404)
+    wrong := r.handle(ask("POST", "/users/7", ""))
+    assert(wrong.status == 405)
+    assert_eq(wrong.headers["allow"], "GET, HEAD")
+
+fn main()
+    mut r := http.router()
+    r.get("/users/:id", show)
+    print(r.handle(ask("GET", "/users/7", "")).body)
+```
+
+## JSON for your own struct
+Words: json derive tojson fromjson struct serialize deserialize encode decode to_json from_json impl number Json.Num attribute
+
+There is no `@derive`. An `impl ToJson for T` and an `impl FromJson for T`
+with no body write the conversions (json.derive.1-2). `Json` has the variants
+`Null`, `Bool`, `Num(float)`, `Str`, `Arr` and `Obj`, and no `Int`: a number is
+`Json.Num(0.5)`, and `n.to_json()` turns an `int`. `j.set(k, v)` adds a member
+to a `mut Json`.
+
+```ail
+struct Job
+    id int
+    title str
+    tags List[str]
+    done bool
+
+impl ToJson for Job
+impl FromJson for Job
+
+fn main() !
+    t := Job(id: 1, title: "ship", tags: ["a", "b"], done: false)
+    text := t.to_json().to_text()
+    print(text)
+    back := Job.from_json(parse_json(text)?)?
+    print(back.title)
+    mut doc := Json.Obj([])
+    doc.set("count", 3.to_json())
+    doc.set("ratio", Json.Num(0.5))
+    doc.set("name", Json.Str("x"))
+    print(doc)
+```
+
+## keep data in a database file
+Words: database db sql sqlite table insert select query rows store persist file open exec transaction
+
+`std.db` is a small SQL database in one file of its own format (not SQLite: other
+tools can't open it, and `std.sqlite` only reads SQLite files). `db.open(path)?`
+makes the file when it is missing, `db.memory()` keeps it in memory. `d.exec(sql,
+params)?` runs statements and gives the rows changed, `d.query(sql, params)?` gives
+`List[Row]`. `?` takes the values in `params`: `Text(s)`, `Int(n)`, `Real(x)`,
+`Blob(b)` and `Null`. A column is read as an optional: `r.int("id")`, `r.str`,
+`r.float`, `r.bytes`, `r.bool`. `d.begin()?` and `d.commit()?` group changes.
+
+```ail
+fn main() !
+    mut d := db.memory()
+    d.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL, stars INTEGER)", [])?
+    d.exec("INSERT INTO notes (title, stars) VALUES (?, ?)", [Text("milk"), Int(3)])?
+    print(d.last_id())
+    for r in d.query("SELECT id, title, stars FROM notes WHERE stars >= ? ORDER BY id", [Int(1)])?
+        print("{r.int("id") else 0} {r.str("title") else ""}")
+    d.close()
+```
+
+## sort a map's keys or values
+Words: map sorted keys sort order dictionary count top by value largest sorted()
+
+A map has no `sorted`. Sort its keys: `m.keys().sorted()` for key order,
+`m.keys().sorted(by: |k| -m[k])` for the largest value first; `m.top(n)` gives
+the `n` keys with the largest counts.
+
+```ail
+fn main()
+    counts := {"pear": 2, "apple": 5, "fig": 2}
+    for k in counts.keys().sorted()
+        print("{k} {counts[k]}")
+    by_count := counts.keys().sorted(by: |k| -counts[k])
+    print(by_count)
+```
+
+## read a large file in chunks
+Words: read file chunks buffer stream large big binary read_into reuse fixed size blocks bytes at a time
+
+`r.read_into(mut buf, n)?` (experimental) replaces the contents of a `List[u8]`
+the caller keeps with up to `n` bytes and returns the count, 0 at the end, so
+the loop makes no new buffer for each chunk (std.file.12). `r.read(n)?` gives a
+new `bytes` each time and shares the same position.
+
+```ail
+use std.file
+
+fn main() !
+    path := "{fs.temp_dir()}/how-to-chunks.bin"
+    fs.write_bytes(path, bytes.zeros(600000))?
+    mut r := file.open(path)?
+    mut buf := List[u8]()
+    mut total := 0
+    while true
+        n := r.read_into(mut buf, 262144)?
+        if n == 0
+            break
+        total += n
+    r.close()
+    fs.remove(path)?
+    print(total)
+```
+
+## dot product of 8-bit or 4-bit weights
+Words: dot product quantized int8 i8 u8 4-bit nibble packed weights activations bytes GGUF Q4_0 Q8_0 Q4_K integer sum kernel
+
+On two `bytes`, `w.dot_i8(x)` is the exact `int` sum of the signed products and
+`w.dot_u8i8(x)` reads `w` as unsigned (type.bytes.19). `w.dot_u4i8(x)`
+(experimental) takes 4-bit weights packed two to a byte against `2 * w.len()`
+activations: low nibbles meet the first half of `x`, high nibbles the second
+(type.bytes.23). A slice such as `w[a..b]` is read in place. Lengths that do not
+match trap. A row of GGUF blocks is one call, `w.dot_q4_0(x)`, `dot_q8_0` or
+`dot_q4_k`, giving one sum a block (type.bytes.25); the caller multiplies in
+the scales.
+
+```ail
+fn main()
+    w := b"\x01\x02\xff\x80"
+    x := b"\x03\x04\x05\x02"
+    print(w.dot_i8(x))
+    print(w.dot_u8i8(x))
+    print(w[..2].dot_i8(x[2..]))
+    packed := b"\x21\x43"
+    print(packed.dot_u4i8(x))
 ```

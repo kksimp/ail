@@ -43,30 +43,94 @@ STD_MODULES := [
     ("std.audio", "audio/audio.ail"),
     ("std.audio.device", "audio/device.ail"),
     ("std.audio.opus", "audio/opus.ail"),
+    ("std.base32", "base32/base32.ail"),
+    ("std.base58", "base58/base58.ail"),
+    ("std.barcode", "barcode/barcode.ail"),
     ("std.bigint", "bigint/bigint.ail"),
+    ("std.bitset", "bitset/bitset.ail"),
+    ("std.bloom", "bloom/bloom.ail"),
+    ("std.encoding", "encoding/encoding.ail"),
+    ("std.encoding.tables", "encoding/tables.ail"),
     ("std.attach", "attach/attach.ail"),
     ("std.attach.serve", "attach/serve.ail"),
+    ("std.cbor", "cbor/cbor.ail"),
+    ("std.cron", "cron/cron.ail"),
+    ("std.cloud.s3", "cloud/s3.ail"),
     ("std.csv", "csv/csv.ail"),
+    ("std.db", "db/db.ail"),
+    ("std.decimal", "decimal/decimal.ail"),
+    ("std.db.postgres", "db/postgres.ail"),
+    ("std.feed", "feed/feed.ail"),
+    ("std.db.mysql", "db/mysql.ail"),
+    ("std.db.redis", "db/redis.ail"),
     ("std.file", "file/file.ail"),
     ("std.gfx", "gfx/gfx.ail"),
+    ("std.gpu", "gpu/gpu.ail"),
+    ("std.gpu.quant", "gpu/quant.ail"),
+    ("std.gpu.decode", "gpu/decode.ail"),
+    ("std.gpu.layer", "gpu/layer.ail"),
     ("std.gfx.host", "gfx/host.ail"),
     ("std.gfx.watch", "gfx/watch.ail"),
+    ("std.image", "image/image.ail"),
+    ("std.image.jpeg", "image/jpeg.ail"),
+    ("std.image.ops", "image/ops.ail"),
+    ("std.image.gif", "image/gif.ail"),
+    ("std.image.png", "image/png.ail"),
+    ("std.humanize", "humanize/humanize.ail"),
+    ("std.html", "html/html.ail"),
+    ("std.i18n", "i18n/i18n.ail"),
+    ("std.graphql", "graphql/graphql.ail"),
+    ("std.image.webp", "image/webp.ail"),
+    ("std.ini", "ini/ini.ail"),
+    ("std.jwt", "jwt/jwt.ail"),
+    ("std.jobs", "jobs/jobs.ail"),
     ("std.kv", "kv/kv.ail"),
+    ("std.lane", "lane/lane.ail"),
     ("std.log", "log/log.ail"),
+    ("std.lru", "lru/lru.ail"),
+    ("std.markdown", "markdown/markdown.ail"),
     ("std.mcp", "mcp/mcp.ail"),
     ("std.media.webm", "media/webm.ail"),
+    ("std.msgpack", "msgpack/msgpack.ail"),
+    ("std.net.fileserve", "net/fileserve.ail"),
     ("std.net.http", "net/http.ail"),
+    ("std.qr", "qr/qr.ail"),
+    ("std.net.http2", "net/http2.ail"),
     ("std.screen", "screen/screen.ail"),
     ("std.screen.pixels", "screen/pixels.ail"),
     ("std.screen.cells", "screen/cells.ail"),
     ("std.screen.view", "screen/view.ail"),
+    ("std.sqlite", "sqlite/sqlite.ail"),
+    ("std.stats", "stats/stats.ail"),
+    ("std.throttle", "throttle/throttle.ail"),
+    ("std.net.imap", "net/imap.ail"),
     ("std.net.jar", "net/jar.ail"),
+    ("std.net.smtp", "net/smtp.ail"),
+    ("std.net.web", "net/web.ail"),
+    ("std.net.grpc", "net/grpc.ail"),
+    ("std.net.websocket", "net/websocket.ail"),
+    ("std.net.sse", "net/sse.ail"),
+    ("std.ordcoll", "ordcoll/ordcoll.ail"),
+    ("std.oauth2", "oauth2/oauth2.ail"),
+    ("std.resilience", "resilience/resilience.ail"),
+    ("std.protobuf", "protobuf/protobuf.ail"),
+    ("std.semver", "semver/semver.ail"),
+    ("std.template", "template/template.ail"),
+    ("std.tar", "tar/tar.ail"),
     ("std.term", "term/term.ail"),
     ("std.time.date", "time/date.ail"),
     ("std.test", "test/test.ail"),
+    ("std.textwrap", "textwrap/textwrap.ail"),
+    ("std.textdiff", "textdiff/textdiff.ail"),
     ("std.toml", "toml/toml.ail"),
     ("std.ui.widgets", "ui/widgets.ail"),
+    ("std.unicode", "unicode/unicode.ail"),
+    ("std.url", "url/url.ail"),
+    ("std.uuid", "uuid/uuid.ail"),
+    ("std.validate", "validate/validate.ail"),
     ("std.video.vp9", "video/vp9.ail"),
+    ("std.wasm", "wasm/wasm.ail"),
+    ("std.xml", "xml/xml.ail"),
     ("std.yaml", "yaml/yaml.ail"),
 ]
 
@@ -93,8 +157,11 @@ STD_TYPES := {
     "Body": "net",
     "Listener": "net",
     "Conn": "net",
+    "Udp": "net",
+    "Datagram": "net",
     "Output": "proc",
     "Child": "proc",
+    "RunOptions": "proc",
     "ProcError": "proc",
     "ProcKind": "proc",
     "Window": "ui",
@@ -277,7 +344,17 @@ fn at_line(d syntax.Diag, base int) syntax.Diag
         fixed: d.fixed,
         help: d.help,
         fix: d.fix,
-        edits: d.edits,
+        # The fix's edits are at program positions too, so a fix names the file its error is in (#1786).
+        edits: [
+            fix.Edit(
+                pos: ast.Pos(line: e.pos.line + base, col: e.pos.col),
+                end: ast.Pos(line: e.end.line + base, col: e.end.col),
+                old: e.old,
+                anchor: e.anchor,
+                text: e.text,
+            )
+            for e in d.edits
+        ],
     )
 
 ## The tokens with every line moved down by `base`, in interpolations too.
@@ -347,7 +424,11 @@ fn assemble(
 ) Loaded ! LoadError
     mut all := prelude_tokens(tokens)
     all.extend(tokens)
-    parsed := syntax.parse(all)
+    # std.use.4: `lru.Cache[str, int]` starts type arguments without `use std.lru` (gen.infer.2).
+    mut names := Set[str]()
+    for u in implicit
+        names.add(if a := u.alias then a.name else u.path[u.path.len() - 1].name)
+    parsed := syntax.parse_with_aliases(all, Set[str](), names)
     mut prog := parsed.program
     # std.use.4: the implicit imports whose names the files' own imports leave free.
     kept := keep_implicit(implicit, prog.uses, FILE_LINES)
@@ -398,8 +479,30 @@ fn assemble(
                                 if ["fn", "struct", "enum", "trait"].contains(w)
                                     declared = true
                             _ => 0
+            Interp(ps) =>
+                if interp_names(ps, names)
+                    named = true
             _ => 0
     named and not declared
+
+## Whether an embedded expression of an interpolated string names one of `names`: `"{Json.Str(s).to_text()}"`
+## needs the json part of the prelude as much as the same call outside a string (json.prelude.1).
+@allow("expr.match.3") fn interp_names(parts List[syntax.Part], names List[str]) bool
+    for p in parts
+        toks := match p
+            Lit(_) => List[syntax.Token]()
+            Code(ts) => ts
+            Fmt(ts, _) => ts
+        for t in toks
+            match t.tok
+                Ident(n) =>
+                    if names.contains(n)
+                        return true
+                Interp(inner) =>
+                    if interp_names(inner, names)
+                        return true
+                _ => 0
+    false
 
 ## The always-read prelude, plus the optional modules the program names
 ## (json.prelude.1, ADR 0161): `json`, `jsonderive`, `default`, `argsderive`, `derive`,

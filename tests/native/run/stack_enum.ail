@@ -1,0 +1,44 @@
+# An enum built with its payload and only matched or lent to a call may live in the frame; one that is kept, returned
+# or compared stays on the heap, and the results are the same.
+enum V
+    Num(n float)
+    Text(s str)
+    Pair(a int, b int)
+    Nil
+
+fn weight(v V) int
+    match v
+        Num(n) => n.to_int()
+        Text(s) => s.len()
+        Pair(a, b) => a * b
+        Nil => 0
+
+fn keep(mut xs List[V], v V)
+    xs.push(v)
+
+fn make(i int) V
+    if i % 2 == 0
+        return V.Num(i.to_float())
+    V.Text("x{i}")
+
+fn main()
+    mut kept := List[V]()
+    mut total := 0
+    for i in 0..10
+        total += weight(V.Num(i.to_float()))
+        total += weight(V.Pair(a: i, b: 2))
+        total += weight(V.Text("ab"))
+        v := V.Pair(a: i, b: i)
+        match v
+            Pair(a, b) => total += a + b
+            Num(_) | Text(_) | Nil => total += 0
+        keep(mut kept, V.Num(i.to_float()))
+        w := V.Text("t{i}")
+        kept.push(w)
+        e := make(i)
+        total += weight(e)
+        total += if V.Nil == V.Nil then 1 else 0
+        total += if V.Num(1.0) == V.Num(1.0) then 1 else 0
+    print(total)
+    print(kept.len())
+    print(weight(kept[3]) + weight(kept[4]))

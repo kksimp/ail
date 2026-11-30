@@ -1,0 +1,96 @@
+# `block_u4i8` on the GPU against the CPU (std.gpu.9, ADR 1349), model-sized: an MLP matrix (8960 rows of 1536 columns) and the
+# output head (151,936 rows), 4-bit weights, groups of 32 bytes. Weights are uploaded once; each timing is one `run_all` that waits
+# (best of 5, us), with GMAC/s (a weight is one multiply-add per token). At 1 token it times every kernel variant: the plain one
+# (`u4i8_pipeline`), 16-byte loads, a SIMD group a row, `rpt` rows a thread with 16-bit or 32-bit products, and a row a thread.
+# At 8 tokens it times the plain kernel. Each result is compared with the CPU's sums.
+# Prints nothing but `no metal` where there is no Metal. `ail build tools/perfbench/micro/gpu_u4i8.ail -o gpu_u4i8 && ./gpu_u4i8`.
+use std.gpu
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## One timing of `job` (best of 5) and whether its sums equal `want`.
+fn time_job(
+    dev gpu.Device,
+    job gpu.Job,
+    ob gpu.Buffer,
+    n int,
+    want List[int],
+)(int, bool) ! gpu.GpuError
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all([job])?
+        best = best.min(time.mono_ns() - t0)
+    (best, ob.read_sums(n) == want)
+
+fn line(name str, us_ns int, same bool, macs int) str
+    "  {name}: {us_ns / 1000} us ({macs / us_ns} GMAC/s){if same then "" else " SUMS DIFFER"}"
+
+fn bench(dev gpu.Device, p gpu.Pipeline, name str, rows int, t int) ! gpu.GpuError
+    rb := 768
+    g := 32
+    w := fill(rows * rb, 3)
+    x := fill(t * 2 * rb, 5).block_i8(2 * rb)
+    tw := x.len() / (2 * rb)
+    wb := dev.upload(w)?
+    xb := dev.upload(x)?
+    n := rows * (rb / g) * tw
+    ob := dev.buffer(n * 4)?
+    macs := rows * rb * 2 * t
+    mut want := List[int]()
+    mut cpu_best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        want.block_u4i8(w, x, rb, g, 0, rows)
+        cpu_best = cpu_best.min(time.mono_ns() - t0)
+    print("{name} tokens {t}:")
+    print(line("cpu", cpu_best, true, macs))
+    b0, s0 := time_job(dev, gpu.u4i8_job(p, wb, xb, ob, rb, g, 0, rows, tw), ob, n, want)?
+    print(line("gpu plain", b0, s0, macs))
+    if tw != 1
+        for rpt in [1, 2, 4]
+            pw := dev.u4i8_pipeline_rowsw(rpt, true)?
+            bw, sw := time_job(
+                dev,
+                gpu.u4i8_rowsw_job(pw, wb, xb, ob, rb, g, 0, rows, rpt, tw),
+                ob,
+                n,
+                want,
+            )?
+            print(line("gpu {rpt} rows a thread, 16-bit products", bw, sw, macs))
+        return
+    p1 := dev.u4i8_pipeline_1()?
+    b1, s1 := time_job(dev, gpu.u4i8_job(p1, wb, xb, ob, rb, g, 0, rows, 1), ob, n, want)?
+    print(line("gpu 16-byte loads", b1, s1, macs))
+    ps := dev.u4i8_pipeline_simd()?
+    b2, s2 := time_job(dev, gpu.u4i8_simd_job(ps, wb, xb, ob, rb, g, 0, rows), ob, n, want)?
+    print(line("gpu SIMD group a row", b2, s2, macs))
+    for rpt, short in [(1, true), (2, false), (2, true), (4, false), (4, true), (8, true)]
+        pr := dev.u4i8_pipeline_rows(rpt, short)?
+        b, s := time_job(dev, gpu.u4i8_rows_job(pr, wb, xb, ob, rb, g, 0, rows, rpt), ob, n, want)?
+        print(line(
+            "gpu {rpt} rows a thread, {if short then "16-bit" else "32-bit"} products",
+            b,
+            s,
+            macs,
+        ))
+    for short in [false, true]
+        pw := dev.u4i8_pipeline_row(short)?
+        b, s := time_job(dev, gpu.u4i8_row_job(pw, wb, xb, ob, rb, g, 0, rows), ob, n, want)?
+        print(line("gpu row a thread, {if short then "16-bit" else "32-bit"} products", b, s, macs))
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    p := dev.u4i8_pipeline()?
+    for t in [1, 8]
+        bench(dev, p, "mlp 8960 rows", 8960, t)?
+        bench(dev, p, "head 151936 rows", 151936, t)?

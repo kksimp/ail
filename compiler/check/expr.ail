@@ -42,6 +42,7 @@ use fix
         Try(inner, context, at) => self.try_expr(inner, context, at)
         # err.else.6: the value, or the fallback when it's absent or failed.
         OrElse(value, otherwise, _) =>
+            self.settle_by_fallback(value, otherwise)
             open := self.pending_get_name(value)
             vt := else_value(value, otherwise)
             self.fix_get_else(open, value, otherwise)
@@ -873,6 +874,9 @@ fn Checker.binary(mut self, op ast.BinOp, lhs ast.Expr, rhs ast.Expr, at ast.Pos
                 .with_help("a character is written in single quotes: 'a'")
                 .with_sure_fix("write a character literal", [fix.char_literal(expr_pos(rhs))]),
         )
+        return if is_arithmetic(op) then Ty.Unknown else Ty.Bool
+    # type.opt.5: `s.to_int()` beside an `int` (ADR 1207).
+    if self.to_int_operand(op, lhs, rhs, lt, rt, at)
         return if is_arithmetic(op) then Ty.Unknown else Ty.Bool
     self.operator(op, lt, rt, at)
 
@@ -1762,6 +1766,8 @@ fn Checker.unknown_name(mut self, n str, at ast.Pos, nargs int?)
                     in_assoc = true
                     assoc_fields = [x.name for x in st.fields]
     if q := self.with_module_item(d, n, at)
+        d = q
+    elif q := self.with_private_module_item(d, n, at)
         d = q
     elif w := name_word(n)
         d = d.with_help(w.help).with_sure_fix("write `{w.new}`", [fix.replace(at, n, w.new)])

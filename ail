@@ -183,6 +183,14 @@ native_run=
 run_opts=
 budget_opts=
 run_skip=0
+# `ail build FILE --accel` is `AIL_ACCEL=1 ail build FILE` (std.gpu.6, kksimp/ail#1623 item 8).
+if [ "${1:-}" = build ]; then
+    build_args=()
+    for build_arg in "$@"; do
+        if [ "$build_arg" = --accel ]; then export AIL_ACCEL=1; elif [ "$build_arg" = --accel=marked ]; then export AIL_ACCEL=marked; else build_args+=("$build_arg"); fi
+    done
+    set -- "${build_args[@]}"
+fi
 check_opts=
 allow_list=
 if [ "${1:-}" = run ]; then
@@ -243,7 +251,10 @@ if [ "${1:-}" = run ]; then
             --deny)
                 v="${run_args[$((k + 1))]-}"
                 [ -n "$v" ] || die "\`--deny\` needs a list of capabilities, e.g. \`--deny fs,proc\`"
+                case ",$v," in *,accel,* | *,all,*) export AIL_ACCEL_DENY=1 ;; esac
                 check_opts="$check_opts --deny $v"; k=$((k + 2)) ;;
+            --accel) export AIL_ACCEL=1; k=$((k + 1)) ;;
+            --accel=marked) export AIL_ACCEL=marked; k=$((k + 1)) ;;
             --allow)
                 v="${run_args[$((k + 1))]-}"
                 [ -n "$v" ] || die "error[eff.allow.2]: \`--allow\` needs a list, e.g. \`--allow fs.read=./data,net=api.example.com:443\` or \`--allow none\` (eff.allow.2)"
@@ -426,6 +437,9 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
         if [ -n "$file" ] && [ -d "$file" ] && [ -z "$has_out" ]; then
             set -- "$@" -o "$file/$(basename "$(cd "$file" && pwd)")"
         fi
+        # native.build.5: a build that fails leaves no earlier executable at `-o OUT`, so a script can't run stale code.
+        out_arg=; prev=; for a in "${@:2}"; do if [ "$prev" = -o ]; then out_arg="$a"; fi; prev="$a"; done
+        if [ -n "$out_arg" ] && [ -f "$out_arg" ] && [ "$out_arg" != "$file" ]; then rm -f "$out_arg"; fi
         unsafe_driver=
         prev=; for a in "${@:2}"; do if [ "$prev" = --unsafe ] && [ "$a" = driver ]; then unsafe_driver="--unsafe driver"; fi; prev="$a"; done
         [ -z "$file" ] || AIL_ROOT="$root" AIL_COMPILER="$root/compiler" "$native" check-program $unsafe_driver "$file" || exit $?
@@ -451,7 +465,7 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
             rm -rf "$pf_tmp"; exit "$pf_rc"
         fi
         pfile="${3:-}"
-        [ -z "$pfile" ] || [ ! -f "$pfile" ] || AIL_ROOT="$root" AIL_COMPILER="$root/compiler" "$native" check-program "$pfile" || exit $?
+        [ -z "$pfile" ] || [ ! -f "$pfile" ] || AIL_ROOT="$root" AIL_COMPILER="$root/compiler" "$native" check-program --lib "$pfile" || exit $?
         AIL_PERF_EXPLAIN="${2:-}" AIL_ROOT="$root" AIL_COMPILER="$root/compiler" exec "$native" perf "$@"
     fi
     if [ "$1" = explain ] || [ "$1" = edit ] || [ "$1" = ask ] || [ "$1" = card ] || [ "$1" = prove ] || [ "$1" = context ] || [ "$1" = review ] || [ "$1" = attach ] || [ "$1" = new ]; then c="$1"; shift; AIL="$root/ail" AIL_ROOT="$root" AIL_COMPILER="$root/compiler" exec "$native" "$c" "$@"; fi
@@ -536,6 +550,8 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
     prep_err="$(mktemp)"
     # shellcheck disable=SC2086
     if exe="$(AIL_COMPILER="$root/compiler" "$native" prepare $run_opts "$run_file" 2>"$prep_err")"; then
+        # std.gpu.41: a marked comprehension that is not offloaded says why, on a run as on a build.
+        grep 'warning\[std.gpu.41\]' "$prep_err" >&2 || true
         rm -f "$prep_err"
         shift "$run_skip"
         # eff.allow.1: the scoped capabilities reach the program only, not the compiler that ran before it.

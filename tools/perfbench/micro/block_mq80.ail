@@ -1,0 +1,43 @@
+# Multi-token Q8_0 block sums (type.bytes.30, ADR 1344): `out.block_q8_0(w, xt, nb, 0, rows)` over 256 rows of 48
+# blocks (1,536 columns) against 16 tokens, best of 10, in billions of multiply-adds a second. The scalar line is the AIL
+# body of `rt.vec_mq80` run by 16 calls of `dot_q8_0` (one token each), the same sums. `ail build tools/perfbench/micro/block_mq80.ail -o block_mq80 && ./block_mq80`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main()
+    rows := 256
+    k := 1536
+    nb := k / 32
+    tokens := 16
+    w := fill(rows * nb * 34, 3)
+    acts := fill(tokens * k, 5)
+    xt := acts.block_i8(k)
+    mut out := List[int]()
+    mut best := 1000000000000
+    for _r in 0..10
+        t0 := time.mono_ns()
+        out.block_q8_0(w, xt, nb, 0, rows)
+        t1 := time.mono_ns()
+        if t1 - t0 < best
+            best = t1 - t0
+    macs := rows * k * tokens
+    print("block_q8_0, 16 tokens: {best} ns, {macs.to_float() / best.to_float()} GMAC/s ({out[5] % 7})")
+    mut best1 := 1000000000000
+    mut keep := 0
+    for _r in 0..10
+        t0 := time.mono_ns()
+        for l in 0..tokens
+            x := acts[l * k..(l + 1) * k]
+            for row in 0..rows
+                keep += w[row * nb * 34..(row + 1) * nb * 34].dot_q8_0(x)[0]
+        t1 := time.mono_ns()
+        if t1 - t0 < best1
+            best1 = t1 - t0
+    print("dot_q8_0 a token at a time: {best1} ns, {macs.to_float() / best1.to_float()} GMAC/s ({keep % 7})")

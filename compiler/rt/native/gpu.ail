@@ -1,0 +1,711 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The Metal host for loops the compiler offloads (ADR 1322, kksimp/ail#1599; std.gpu is the same
+## calls for programs). `gpu_begin`, `gpu_arg_*` and `gpu_run` run one kernel made by
+## compiler/msl: lists of `float` become `f32` buffers, `bytes` are copied once into a cached
+## buffer, scalars are constants, and the result is a list of `float`. Every step can decline
+## (no Metal, a small loop, a compile error, a failed run): `gpu_run` then returns 0 and the
+## program runs the CPU loop it was compiled with. The Objective-C runtime is reached through
+## `dlsym` and the frame kernel of ffi_struct.ail, so nothing is linked into a program that
+## never offloads. The state block is the one `GPU_ST` points to.
+
+## The global slot holding the state block (0 until the first use).
+GPU_ST := 69
+## State: 0 status (0 untried, 1 ready, 2 unavailable), then the frame, the functions, the device and
+## queue, the selectors cache, the pipeline table and the buffer table.
+GS_STATUS := 0
+GS_FRAME := 1
+GS_MSG := 2
+GS_CLASS := 3
+GS_SEL := 4
+GS_DEV := 5
+GS_QUEUE := 6
+GS_NPSO := 7
+GS_PSO := 8
+GS_NBUF := 9
+GS_BUF := 10
+GS_SELS := 12
+GS_NSEL := 13
+GS_POOL := 14
+GS_NPOOL := 15
+GS_MIN := 16
+GS_SEEN := 18
+GS_NSEEN := 19
+GS_TMP := 20
+GS_OPTS := 21
+GS_CMD := 22
+GS_PEND := 23
+GS_NPEND := 24
+GS_WORDS := 25
+## Scratch buffers an open command buffer still reads, given back when it has run (device vectors, std.gpu.8).
+GPU_PEND_MAX := 256
+## Selectors kept (name address, selector) and scratch buffers kept (capacity, buffer, in use).
+GPU_SEL_MAX := 128
+GPU_POOL_MAX := 64
+## Pipelines kept (source address, pipeline, width) and weight buffers kept (address, length, sample, buffer).
+GPU_PSO_MAX := 64
+GPU_BUF_MAX := 512
+## Content hashes of long lists seen once (a ring): a list is kept only when it is seen again unchanged.
+GPU_SEEN_MAX := 64
+## A loop of fewer iterations stays on the CPU.
+GPU_MIN_N := 4096
+## Call block words: n, entry name, source, argument count, status, then (kind, value) pairs.
+GC_N := 0
+GC_ENTRY := 1
+GC_SRC := 2
+GC_ARGC := 3
+GC_OK := 4
+GC_T0 := 5
+GC_WAIT := 6
+GC_ARGS := 7
+GPU_MAX_ARGS := 24
+
+fn gpu_state() int
+    mut st := load64(global(GPU_ST))
+    if st == 0
+        # A heap block, so the collector scans it: the kept `bytes` addresses in its buffer table
+        # keep those objects alive and their addresses cannot be recycled (std.gpu.6).
+        st = alloc(8 * GS_WORDS, KIND_LDATA)
+        store64(global(GPU_ST), st)
+    if load64(st) == 0
+        store64(st, if gpu_init(st) then 1 else 2)
+    if load64(st) == 1 then st else 0
+
+## `ffi_dlsym` of a name given as text.
+fn gpu_sym(h int, name str) int
+    c := mem_cstr(name)
+    p := ffi_dlsym(h, c)
+    ffi_free_name(c)
+    p
+
+## One C call through the frame kernel: up to six integer arguments, an integer result.
+fn gpu_ccall(st int, f int, a int, b int, c int, d int, e int, g int) int
+    fr := load64(st + 8 * GS_FRAME)
+    store64(fr, f)
+    store64(fr + 8 * FW_INT, a)
+    store64(fr + 8 * (FW_INT + 1), b)
+    store64(fr + 8 * (FW_INT + 2), c)
+    store64(fr + 8 * (FW_INT + 3), d)
+    store64(fr + 8 * (FW_INT + 4), e)
+    store64(fr + 8 * (FW_INT + 5), g)
+    ffi_ccall(fr)
+    load64(fr + 8 * FW_RI)
+
+fn gpu_init(st int) bool
+    if target() != 2
+        return false
+    objc := ffi_open_lib("/usr/lib/libobjc.A.dylib")
+    metal := ffi_open_lib("/System/Library/Frameworks/Metal.framework/Metal")
+    if objc == 0 or metal == 0
+        return false
+    store64(st + 8 * GS_FRAME, mem_alloc(8 * 27))
+    store64(st + 8 * GS_SELS, mem_alloc(8 * 2 * GPU_SEL_MAX))
+    store64(st + 8 * GS_MSG, gpu_sym(objc, "objc_msgSend"))
+    store64(st + 8 * GS_CLASS, gpu_sym(objc, "objc_getClass"))
+    store64(st + 8 * GS_SEL, gpu_sym(objc, "sel_registerName"))
+    mk := gpu_sym(metal, "MTLCreateSystemDefaultDevice")
+    if load64(st + 8 * GS_MSG) == 0
+        or load64(st + 8 * GS_CLASS) == 0
+        or load64(st + 8 * GS_SEL) == 0
+        or mk == 0
+        return false
+    dev := gpu_ccall(st, mk, 0, 0, 0, 0, 0, 0)
+    if dev == 0
+        return false
+    store64(st + 8 * GS_DEV, dev)
+    q := gpu_msg(st, dev, "newCommandQueue", 0, 0, 0, 0)
+    if q == 0
+        return false
+    store64(st + 8 * GS_QUEUE, q)
+    store64(st + 8 * GS_PSO, mem_alloc(8 * 3 * GPU_PSO_MAX))
+    store64(st + 8 * GS_POOL, mem_alloc(8 * 3 * GPU_POOL_MAX))
+    store64(st + 8 * GS_MIN, gpu_min_n())
+    store64(st + 8 * GS_BUF, alloc(8 * 4 * GPU_BUF_MAX, KIND_LDATA))
+    store64(st + 8 * GS_SEEN, mem_alloc(8 * 2 * GPU_SEEN_MAX))
+    store64(st + 8 * GS_PEND, mem_alloc(8 * GPU_PEND_MAX))
+    true
+
+fn gpu_selector(st int, name str) int
+    key := str_addr(name)
+    tab := load64(st + 8 * GS_SELS)
+    n := load64(st + 8 * GS_NSEL)
+    for i in 0..n
+        if load64(tab + 16 * i) == key
+            return load64(tab + 16 * i + 8)
+    c := mem_cstr(name)
+    sel := gpu_ccall(st, load64(st + 8 * GS_SEL), c, 0, 0, 0, 0, 0)
+    ffi_free_name(c)
+    if n < GPU_SEL_MAX
+        store64(tab + 16 * n, key)
+        store64(tab + 16 * n + 8, sel)
+        store64(st + 8 * GS_NSEL, n + 1)
+    sel
+
+## The smallest loop offloaded: `AIL_GPU_MIN` (digits) or `GPU_MIN_N`.
+fn gpu_min_n() int
+    t := os_env_get("AIL_GPU_MIN")
+    a := str_addr(t)
+    n := load64(a)
+    if n == 0 or n > 9
+        return GPU_MIN_N
+    mut v := 0
+    for i in 0..n
+        c := load8(a + 16 + i)
+        if c < 48 or c > 57
+            return GPU_MIN_N
+        v = v * 10 + c - 48
+    v
+
+## `[o name:a :b :c :d]`, an integer or pointer result.
+fn gpu_msg(st int, o int, name str, a int, b int, c int, d int) int
+    s := gpu_selector(st, name)
+    gpu_ccall(st, load64(st + 8 * GS_MSG), o, s, a, b, c, d)
+
+fn gpu_nsstring(st int, text str) int
+    c := mem_cstr(text)
+    name := mem_cstr("NSString")
+    cls := gpu_ccall(st, load64(st + 8 * GS_CLASS), name, 0, 0, 0, 0, 0)
+    ffi_free_name(name)
+    s := gpu_msg(st, cls, "stringWithUTF8String:", c, 0, 0, 0)
+    ffi_free_name(c)
+    s
+
+## The `MTLCompileOptions` every kernel is compiled with, made once: safe math and precise library
+## functions (macOS 15), or fast math off before that, so no reassociation and no assumption that a value
+## is not a NaN (std.gpu.6, kksimp/ail#1650 part 1). 0 when the class is missing (the default options).
+fn gpu_options(st int) int
+    have := load64(st + 8 * GS_OPTS)
+    if have != 0
+        return if have == 1 then 0 else have
+    name := mem_cstr("MTLCompileOptions")
+    cls := gpu_ccall(st, load64(st + 8 * GS_CLASS), name, 0, 0, 0, 0, 0)
+    ffi_free_name(name)
+    opts := if cls == 0 then 0 else gpu_msg(st, cls, "new", 0, 0, 0, 0)
+    if opts != 0
+        if gpu_msg(
+            st,
+            opts,
+            "respondsToSelector:",
+            gpu_selector(st, "setMathMode:"),
+            0,
+            0,
+            0,
+        ).bit_and(255) != 0
+            gpu_msg(st, opts, "setMathMode:", 0, 0, 0, 0)
+            gpu_msg(st, opts, "setMathFloatingPointFunctions:", 1, 0, 0, 0)
+        else
+            gpu_msg(st, opts, "setFastMathEnabled:", 0, 0, 0, 0)
+    store64(st + 8 * GS_OPTS, if opts == 0 then 1 else opts)
+    opts
+
+## A shared-memory buffer of `size` bytes, or 0.
+fn gpu_buffer(st int, size int) int
+    gpu_msg(st, load64(st + 8 * GS_DEV), "newBufferWithLength:options:", size, 0, 0, 0)
+
+## A scratch buffer of at least `size` bytes, reused between calls (`gpu_unscratch` gives it back), or 0.
+fn gpu_scratch(st int, size int) int
+    tab := load64(st + 8 * GS_POOL)
+    n := load64(st + 8 * GS_NPOOL)
+    for i in 0..n
+        e := tab + 24 * i
+        if load64(e + 16) == 0 and load64(e) >= size and load64(e) <= 4 * size + 4096
+            store64(e + 16, 1)
+            return load64(e + 8)
+    cap := size + size / 4 + 256
+    buf := gpu_buffer(st, cap)
+    if buf == 0 or n >= GPU_POOL_MAX
+        return buf
+    e := tab + 24 * n
+    store64(e, cap)
+    store64(e + 8, buf)
+    store64(e + 16, 1)
+    store64(st + 8 * GS_NPOOL, n + 1)
+    buf
+
+## Gives a buffer of `gpu_scratch` back; a buffer outside the pool is released.
+fn gpu_unscratch(st int, buf int)
+    tab := load64(st + 8 * GS_POOL)
+    n := load64(st + 8 * GS_NPOOL)
+    for i in 0..n
+        e := tab + 24 * i
+        if load64(e + 8) == buf
+            store64(e + 16, 0)
+            return
+    gpu_msg(st, buf, "release", 0, 0, 0, 0)
+
+## The pipeline of kernel `entry` in `src`, kept by the source's address; 0 when it does not compile.
+## `out` word 0 gets the pipeline's thread-group width.
+fn gpu_pipeline(st int, src str, entry str, out int) int
+    key := str_addr(src)
+    tab := load64(st + 8 * GS_PSO)
+    n := load64(st + 8 * GS_NPSO)
+    for i in 0..n
+        if load64(tab + 24 * i) == key
+            store64(out, load64(tab + 24 * i + 16))
+            return load64(tab + 24 * i + 8)
+    err := mem_alloc(8)
+    lib := gpu_msg(
+        st,
+        load64(st + 8 * GS_DEV),
+        "newLibraryWithSource:options:error:",
+        gpu_nsstring(st, src),
+        gpu_options(st),
+        err,
+        0,
+    )
+    mem_drop(err)
+    if lib == 0
+        return 0
+    fn_obj := gpu_msg(st, lib, "newFunctionWithName:", gpu_nsstring(st, entry), 0, 0, 0)
+    if fn_obj == 0
+        return 0
+    err2 := mem_alloc(8)
+    pso := gpu_msg(
+        st,
+        load64(st + 8 * GS_DEV),
+        "newComputePipelineStateWithFunction:error:",
+        fn_obj,
+        err2,
+        0,
+        0,
+    )
+    mem_drop(err2)
+    if pso == 0 or n >= GPU_PSO_MAX
+        return pso
+    w := gpu_msg(st, pso, "maxTotalThreadsPerThreadgroup", 0, 0, 0, 0)
+    store64(tab + 24 * n, key)
+    store64(tab + 24 * n + 8, pso)
+    store64(tab + 24 * n + 16, w)
+    store64(st + 8 * GS_NPSO, n + 1)
+    store64(out, w)
+    pso
+
+## A call block for a kernel of `src` (entry `entry`) over `n` threads.
+fn gpu_begin(src str, entry str, n int) int
+    h := mem_alloc(8 * (GC_ARGS + 2 * GPU_MAX_ARGS))
+    store64(h + 8 * GC_N, n)
+    store64(h + 8 * GC_SRC, str_addr(src))
+    store64(h + 8 * GC_ENTRY, str_addr(entry))
+    st := gpu_state()
+    store64(h + 8 * GC_OK, if st != 0 and n >= load64(st + 8 * GS_MIN) then 1 else 0)
+    store64(h + 8 * GC_T0, time_mono_ns())
+    h
+
+fn gpu_push(h int, kind int, v int)
+    k := load64(h + 8 * GC_ARGC)
+    if k >= GPU_MAX_ARGS
+        store64(h + 8 * GC_OK, 0)
+        return
+    store64(h + 8 * (GC_ARGS + 2 * k), kind)
+    store64(h + 8 * (GC_ARGS + 2 * k + 1), v)
+    store64(h + 8 * GC_ARGC, k + 1)
+
+## Argument kinds.
+GK_BUF := 1
+GK_INT := 2
+GK_F32 := 3
+GK_OUT := 4
+GK_KEEP := 5
+
+## Two independent hashes of every word of a list's data (a content key; no word is skipped, so a
+## changed list never matches a kept buffer). The first is returned, the second stored at `out`.
+fn gpu_list_hash(data int, n int, out int) int
+    mut s := n
+    mut t := n + 7
+    for i in 0..n
+        w := load64(data + 8 * i)
+        s = s * 1099511628211 + w
+        t = (t + w) * 6364136223846793005 + 1442695040888963407
+    store64(out, t)
+    s
+
+## A list of `float` as an `f32` buffer argument. A long list is looked up by its content, not its
+## address (an address can be recycled by a different list), and kept only once it has been seen twice
+## unchanged, so activations that change on every call never fill the cache (std.gpu.6).
+fn gpu_arg_list(h int, xs List[int])
+    gpu_list_arg(h, xs, false)
+
+## A list of `int` as a buffer of 64-bit integers: the same kept-by-content rule, copied as it is.
+fn gpu_arg_ilist(h int, xs List[int])
+    gpu_list_arg(h, xs, true)
+
+fn gpu_list_arg(h int, xs List[int], wide bool)
+    if load64(h + 8 * GC_OK) == 0
+        return
+    tag := if wide then 1099511627776 else 0
+    st := gpu_state()
+    p := list_addr(xs)
+    n := load64(p)
+    data := load64(p + 16)
+    long := n >= 4096
+    mut hash := 0
+    mut hash2 := 0
+    mut keep := false
+    if long
+        hash = gpu_list_hash(data, n, st + 8 * GS_TMP)
+        hash2 = load64(st + 8 * GS_TMP)
+        tab := load64(st + 8 * GS_BUF)
+        cnt := load64(st + 8 * GS_NBUF)
+        for i in 0..cnt
+            e := tab + 32 * i
+            if load64(e + 8) == -n - tag and load64(e + 16) == hash and load64(e) == hash2
+                gpu_push(h, GK_KEEP, load64(e + 24))
+                return
+        seen := load64(st + 8 * GS_SEEN)
+        for i in 0..GPU_SEEN_MAX
+            if load64(seen + 16 * i) == hash and load64(seen + 16 * i + 8) == hash2
+                keep = true
+        if not keep
+            at := load64(st + 8 * GS_NSEEN)
+            store64(seen + 16 * (at % GPU_SEEN_MAX), hash)
+            store64(seen + 16 * (at % GPU_SEEN_MAX) + 8, hash2)
+            store64(st + 8 * GS_NSEEN, at + 1)
+    width := if wide then 8 else 4
+    buf := if keep then gpu_buffer(st, width * n + 8) else gpu_scratch(st, width * n + 8)
+    if buf == 0
+        store64(h + 8 * GC_OK, 0)
+        return
+    dst := gpu_msg(st, buf, "contents", 0, 0, 0, 0)
+    if wide
+        copy_bytes(dst, data, 8 * n)
+    else
+        for i in 0..n
+            storef32(dst + 4 * i, loadf(data + 8 * i))
+    if keep
+        tab := load64(st + 8 * GS_BUF)
+        cnt := load64(st + 8 * GS_NBUF)
+        if cnt < GPU_BUF_MAX
+            e := tab + 32 * cnt
+            store64(e, hash2)
+            store64(e + 8, -n - tag)
+            store64(e + 16, hash)
+            store64(e + 24, buf)
+            store64(st + 8 * GS_NBUF, cnt + 1)
+            gpu_push(h, GK_KEEP, buf)
+            return
+    gpu_push(h, GK_BUF, buf)
+
+## A cheap summary of a block, to notice a kept buffer's memory was reused.
+fn gpu_sample(p int, n int) int
+    mut s := n
+    mut i := 0
+    while i < 32
+        mut at := (n - 8) / 31 * i
+        if at < 0
+            at = 0
+        s = s * 1099511628211 + load64(p + at)
+        i += 1
+    s
+
+## A `bytes` argument: copied once into a buffer that later calls reuse while the object is the same.
+fn gpu_arg_bytes(h int, b str)
+    if load64(h + 8 * GC_OK) == 0
+        return
+    st := gpu_state()
+    p := str_addr(b)
+    n := load64(p)
+    if n < 16
+        store64(h + 8 * GC_OK, 0)
+        return
+    tab := load64(st + 8 * GS_BUF)
+    cnt := load64(st + 8 * GS_NBUF)
+    sample := gpu_sample(p + 16, n)
+    for i in 0..cnt
+        e := tab + 32 * i
+        if load64(e) == p and load64(e + 8) == n and load64(e + 16) == sample
+            gpu_push(h, GK_KEEP, load64(e + 24))
+            return
+    buf := gpu_buffer(st, n)
+    if buf == 0
+        store64(h + 8 * GC_OK, 0)
+        return
+    copy_bytes(gpu_msg(st, buf, "contents", 0, 0, 0, 0), p + 16, n)
+    if cnt < GPU_BUF_MAX
+        e := tab + 32 * cnt
+        store64(e, p)
+        store64(e + 8, n)
+        store64(e + 16, sample)
+        store64(e + 24, buf)
+        store64(st + 8 * GS_NBUF, cnt + 1)
+        gpu_push(h, GK_KEEP, buf)
+        return
+    gpu_push(h, GK_BUF, buf)
+
+fn gpu_arg_int(h int, v int)
+    gpu_push(h, GK_INT, v)
+
+fn gpu_arg_f32(h int, x float)
+    cell := mem_alloc(8)
+    storef32(cell, x)
+    v := load64(cell)
+    mem_drop(cell)
+    gpu_push(h, GK_F32, v)
+
+## The kernel's result list: `n` floats.
+fn gpu_arg_out(h int)
+    gpu_push(h, GK_OUT, 4)
+
+## The result of 64-bit integers (the buffer's element size is the argument's first value).
+fn gpu_arg_iout(h int)
+    gpu_push(h, GK_OUT, 8)
+
+## Binds `v` of kind `kind` at index `i`.
+fn gpu_bind(st int, enc int, h int, k int, tmp int)
+    kind := load64(h + 8 * (GC_ARGS + 2 * k))
+    v := load64(h + 8 * (GC_ARGS + 2 * k + 1))
+    if kind == GK_BUF or kind == GK_KEEP or kind == GK_OUT
+        gpu_msg(st, enc, "setBuffer:offset:atIndex:", v, 0, k, 0)
+    elif kind == GK_INT
+        store64(tmp, v)
+        gpu_msg(st, enc, "setBytes:length:atIndex:", tmp, 8, k, 0)
+    else
+        store64(tmp, v)
+        gpu_msg(st, enc, "setBytes:length:atIndex:", tmp, 4, k, 0)
+
+## `AIL_PAR_LOG` set: one line on standard error for an offload decision (std.gpu.6).
+fn gpu_log(h int, what str)
+    if os_env_get("AIL_PAR_LOG") == ""
+        return
+    out_lock()
+    flush()
+    out_str("gpu: ")
+    out_str(str_at(load64(h + 8 * GC_ENTRY)))
+    out_str(", ")
+    out_int(load64(h + 8 * GC_N))
+    out_str(" threads, ")
+    out_int((time_mono_ns() - load64(h + 8 * GC_T0)) / 1000)
+    out_str(" us (")
+    out_int(load64(h + 8 * GC_WAIT) / 1000)
+    out_str(" us waiting) -> ")
+    out_str(what)
+    out_str(" (std.gpu.6)\n")
+    flush_to(2)
+    out_unlock()
+
+## Runs the kernel and returns 1 when the result is ready for `gpu_result`; 0 when the CPU loop must run.
+## The call block is freed either way except for the result buffer, which `gpu_result` frees.
+fn gpu_run(h int) int
+    if load64(h + 8 * GC_OK) == 0
+        gpu_log(h, "the CPU (declined: no Metal, a small loop or an argument that does not fit)")
+        gpu_free(h)
+        return 0
+    st := gpu_state()
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
+    wbox := mem_alloc(8)
+    pso := gpu_pipeline(st, str_at(load64(h + 8 * GC_SRC)), str_at(load64(h + 8 * GC_ENTRY)), wbox)
+    width := load64(wbox)
+    mem_drop(wbox)
+    if pso == 0
+        store64(st, 2)
+        gpu_log(h, "the CPU (the kernel did not compile)")
+        gpu_free(h)
+        return 0
+    mut out_buf := 0
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_OUT
+            out_buf = gpu_scratch(st, load64(h + 8 * (GC_ARGS + 2 * k + 1)) * n + 8)
+            store64(h + 8 * (GC_ARGS + 2 * k + 1), out_buf)
+    if out_buf == 0
+        gpu_log(h, "the CPU (no result buffer)")
+        gpu_free(h)
+        return 0
+    gpu_vec_sync()
+    cmd := gpu_msg(st, load64(st + 8 * GS_QUEUE), "commandBuffer", 0, 0, 0, 0)
+    gpu_encode(st, cmd, h, pso, width)
+    gpu_msg(st, cmd, "commit", 0, 0, 0, 0)
+    w0 := time_mono_ns()
+    gpu_msg(st, cmd, "waitUntilCompleted", 0, 0, 0, 0)
+    store64(h + 8 * GC_WAIT, time_mono_ns() - w0)
+    status := gpu_msg(st, cmd, "status", 0, 0, 0, 0)
+    ok := status == 4
+    if ok
+        store64(h + 8 * GC_OK, out_buf)
+    else
+        store64(st, 2)
+    gpu_release_args(st, h, ok)
+    gpu_log(h, if ok then "the GPU" else "the CPU (the run failed)")
+    if not ok
+        gpu_free(h)
+    if ok then 1 else 0
+
+## Encodes the call `h` as one dispatch into the command buffer `cmd`.
+fn gpu_encode(st int, cmd int, h int, pso int, width int)
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
+    enc := gpu_msg(st, cmd, "computeCommandEncoder", 0, 0, 0, 0)
+    gpu_msg(st, enc, "setComputePipelineState:", pso, 0, 0, 0)
+    tmp := mem_alloc(8 + 48)
+    for k in 0..argc
+        gpu_bind(st, enc, h, k, tmp)
+    store64(tmp, n)
+    gpu_msg(st, enc, "setBytes:length:atIndex:", tmp, 8, argc, 0)
+    grid := tmp + 8
+    store64(grid, n)
+    store64(grid + 8, 1)
+    store64(grid + 16, 1)
+    group := tmp + 32
+    store64(group, if width < n then width else n)
+    store64(group + 8, 1)
+    store64(group + 16, 1)
+    gpu_msg(st, enc, "dispatchThreads:threadsPerThreadgroup:", grid, group, 0, 0)
+    gpu_msg(st, enc, "endEncoding", 0, 0, 0, 0)
+    mem_drop(tmp)
+
+## A device vector argument (std.gpu.8): the vector's buffer when it is on the device (`tok` not 0), else the
+## host list `xs` as `gpu_arg_list` takes it.
+fn gpu_arg_vecl(h int, tok int, xs List[int])
+    if tok == 0
+        gpu_list_arg(h, xs, false)
+    elif load64(h + 8 * GC_OK) != 0
+        gpu_push(h, GK_KEEP, tok)
+
+## Like `gpu_run`, but the dispatch joins the thread's open command buffer and nothing waits (std.gpu.8). Returns
+## the result buffer, kept on the device for a `std.gpu.Vec` (0 when the CPU loop must run). A later `gpu_run`, read
+## or `gpu_vec_sync` commits the buffer.
+fn gpu_enqueue(h int) int
+    if load64(h + 8 * GC_OK) == 0
+        gpu_log(
+            h,
+            "the CPU (queued call declined: no Metal, a small loop or an argument that does not fit)",
+        )
+        gpu_free(h)
+        return 0
+    st := gpu_state()
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
+    wbox := mem_alloc(8)
+    pso := gpu_pipeline(st, str_at(load64(h + 8 * GC_SRC)), str_at(load64(h + 8 * GC_ENTRY)), wbox)
+    width := load64(wbox)
+    mem_drop(wbox)
+    if pso == 0
+        store64(st, 2)
+        gpu_log(h, "the CPU (the kernel did not compile)")
+        gpu_free(h)
+        return 0
+    if load64(st + 8 * GS_NPEND) + argc > GPU_PEND_MAX
+        gpu_vec_sync()
+    mut out_buf := 0
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_OUT
+            out_buf = gpu_scratch(st, load64(h + 8 * (GC_ARGS + 2 * k + 1)) * n + 8)
+            store64(h + 8 * (GC_ARGS + 2 * k + 1), out_buf)
+    if out_buf == 0
+        gpu_log(h, "the CPU (no result buffer)")
+        gpu_free(h)
+        return 0
+    mut cmd := load64(st + 8 * GS_CMD)
+    if cmd == 0
+        cmd = gpu_msg(st, load64(st + 8 * GS_QUEUE), "commandBuffer", 0, 0, 0, 0)
+        store64(st + 8 * GS_CMD, cmd)
+    gpu_encode(st, cmd, h, pso, width)
+    # The scratch buffers of this dispatch stay in use until the command buffer has run.
+    np := load64(st + 8 * GS_NPEND)
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_BUF
+            store64(load64(st + 8 * GS_PEND) + 8 * np, load64(h + 8 * (GC_ARGS + 2 * k + 1)))
+            np += 1
+    store64(st + 8 * GS_NPEND, np)
+    gpu_log(h, "the GPU, queued")
+    gpu_free(h)
+    out_buf
+
+## Commits the open command buffer and waits for it; 1 when it ran, 0 when it failed (every later offload then
+## declines). Nothing open is 1.
+fn gpu_vec_sync() int
+    st := load64(global(GPU_ST))
+    if st == 0
+        return 1
+    cmd := load64(st + 8 * GS_CMD)
+    if cmd == 0
+        return 1
+    store64(st + 8 * GS_CMD, 0)
+    gpu_msg(st, cmd, "commit", 0, 0, 0, 0)
+    gpu_msg(st, cmd, "waitUntilCompleted", 0, 0, 0, 0)
+    status := gpu_msg(st, cmd, "status", 0, 0, 0, 0)
+    np := load64(st + 8 * GS_NPEND)
+    for i in 0..np
+        gpu_unscratch(st, load64(load64(st + 8 * GS_PEND) + 8 * i))
+    store64(st + 8 * GS_NPEND, 0)
+    if status != 4
+        store64(st, 2)
+        return 0
+    1
+
+## The address of a device vector's `f32` data, once the work that wrote it has run; 0 when that failed.
+fn gpu_vec_ptr(tok int) int
+    if gpu_vec_sync() == 0
+        return 0
+    gpu_msg(load64(global(GPU_ST)), tok, "contents", 0, 0, 0, 0)
+
+## Gives a device vector's buffer back to the pool.
+fn gpu_vec_free(tok int) int
+    st := load64(global(GPU_ST))
+    if st == 0 or tok == 0
+        return 0
+    # A queued dispatch may still write the buffer or read it: the pool gets it back when the command buffer has run,
+    # or the next call's list could be copied into it and then overwritten on the device.
+    if load64(st + 8 * GS_CMD) != 0
+        if load64(st + 8 * GS_NPEND) >= GPU_PEND_MAX
+            gpu_vec_sync()
+        else
+            np := load64(st + 8 * GS_NPEND)
+            store64(load64(st + 8 * GS_PEND) + 8 * np, tok)
+            store64(st + 8 * GS_NPEND, np + 1)
+            return 0
+    gpu_unscratch(st, tok)
+    0
+
+## Releases the temporary buffers of a call (kept weight buffers stay); the result buffer too when `keep` is false.
+fn gpu_release_args(st int, h int, keep bool)
+    argc := load64(h + 8 * GC_ARGC)
+    for k in 0..argc
+        kind := load64(h + 8 * (GC_ARGS + 2 * k))
+        v := load64(h + 8 * (GC_ARGS + 2 * k + 1))
+        if kind == GK_BUF or (kind == GK_OUT and not keep)
+            gpu_unscratch(st, v)
+
+fn gpu_free(h int)
+    mem_drop(h)
+
+## The result of a successful `gpu_run` (`ok` 1): a list of `n` floats, widened exactly from `f32`, typed `List[int]`
+## here and as `List[float]` by the caller. An empty list when `ok` is not 1.
+fn gpu_result(h int, ok int) List[int]
+    if ok != 1
+        return list_alloc(0, 8)
+    st := gpu_state()
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
+    mut buf := 0
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_OUT
+            buf = load64(h + 8 * (GC_ARGS + 2 * k + 1))
+    src := gpu_msg(st, buf, "contents", 0, 0, 0, 0)
+    out := list_alloc(n, 8)
+    dst := load64(list_addr(out) + 16)
+    for i in 0..n
+        storef(dst + 8 * i, loadf32(src + 4 * i))
+    store64(list_addr(out), n)
+    gpu_unscratch(st, buf)
+    gpu_free(h)
+    out
+
+## The same for a kernel of 64-bit integer results: a list of `n` integers copied as they are.
+fn gpu_result_int(h int, ok int) List[int]
+    if ok != 1
+        return list_alloc(0, 8)
+    st := gpu_state()
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
+    mut buf := 0
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_OUT
+            buf = load64(h + 8 * (GC_ARGS + 2 * k + 1))
+    src := gpu_msg(st, buf, "contents", 0, 0, 0, 0)
+    out := list_alloc(n, 8)
+    copy_bytes(load64(list_addr(out) + 16), src, 8 * n)
+    store64(list_addr(out), n)
+    gpu_unscratch(st, buf)
+    gpu_free(h)
+    out

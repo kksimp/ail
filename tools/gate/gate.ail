@@ -126,6 +126,16 @@ fn Gate.examples(mut self, tmp str)
                 "exit {got.status}; output differs from {stem}.out (got {got.out.len()} bytes, want {want.len()})\n{got.out}{got.err}",
             )
 
+    # A program of several modules is a directory: `examples/NAME/main.ail` and `examples/NAME/expected.out` (ADR 1356).
+    for name in fs.list_dir("examples") else []
+        at := "examples/{name}"
+        if not fs.exists("{at}/expected.out")
+            continue
+        if why := run_case(at, "{at}/expected.")
+            self.red(at, why)
+        else
+            self.built += 1
+
 ## The public corpus (ADR 1174; the format is corpus/README.md): each program builds natively, prints its `.out`, and passes
 ## its own `@test`s. The `.out` is the Python twin's output, so the twin is the oracle (tools/corpus/corpus.py check --twins).
 ## `corpus` is the first set, corpus/NAME/{NAME.ail, NAME.py, NAME.out}; `corpus_sets` is every corpus/sets/SET/NAME/.
@@ -329,6 +339,13 @@ fn slurp(p str) str
 fn ail_run(args List[str]) proc.Output ! proc.ProcError
     proc.run("sh", cat(
         ["-c", "exec perl -e 'alarm 120; exec @ARGV' \"$PWD/ail\" \"$@\"", "sh"],
+        args,
+    ))
+
+## `ail_run` with an alarm of `secs` seconds, for a step known to take longer than 120 s on a loaded host.
+fn ail_run_for(secs int, args List[str]) proc.Output ! proc.ProcError
+    proc.run("sh", cat(
+        ["-c", "exec perl -e 'alarm {secs}; exec @ARGV' \"$PWD/ail\" \"$@\"", "sh"],
         args,
     ))
 
@@ -872,6 +889,25 @@ fn Gate.auto_fix(mut self, scratch str)
         self.red("auto-fix guess", "a did-you-mean fix was applied\n{g.err}")
     self.auto_fix_slips(work)
     self.auto_fix_habits(work)
+    self.auto_fix_dep(scratch)
+
+## fix.auto.2 (#1786): a certain fix of an error in a dependency's file is written to that file, never to the
+## root's file at the same line and column.
+fn Gate.auto_fix_dep(mut self, scratch str)
+    root := "{scratch}/dep_root"
+    sh_run("rm -rf {root}; mkdir -p {root}/dep")
+    main_src := "use dep\n\nfn main()\n    print(dep.hi())\n    print(\"ok\")\n"
+    dep_src := "pub fn hi() str\n    x := 1\n    \"a\{id(\\\"b\\\")}\"\n\nfn id(s str) str\n    s\n"
+    fs.write_text("{root}/main.ail", main_src) else return
+    fs.write_text("{root}/dep/dep.ail", dep_src) else return
+    r := ail_run_fixing(["check", "{root}/main.ail"]) else return
+    if slurp("{root}/main.ail") != main_src
+        self.red(
+            "auto-fix dependency",
+            "the root file changed\n{slurp("{root}/main.ail")}\n{r.err}",
+        )
+    if slurp("{root}/dep/dep.ail") == dep_src
+        self.red("auto-fix dependency", "the dependency's fix was not written\n{r.err}")
 
 ## The string slips of ADR 1138 are certain fixes: a `\{` that only text can follow, `\}`, `sep.join(xs)` and `+` with
 ## a character literal in brackets are written by `check` itself; `{n` (a forgotten closer) is a guess and is not.
@@ -1974,6 +2010,7 @@ fn Gate.diff(mut self, tmp str)
             self.red("diff --rev nosuchrev", "exit {bad.status}\n{bad.err}")
     sh_run("rm -rf {d}")
     self.edit_oracle(tmp)
+    self.edit_oracle_modules(tmp)
 
 ## The edit oracle of `ail test` against git's `HEAD` (test.oracle.1-6, ADR 1189): a changed pure function is
 ## reported with an input, its caller is not reported again, an equal rewrite is named as the same, a function
@@ -2022,6 +2059,53 @@ fn Gate.edit_oracle(mut self, tmp str)
         self.red("edit oracle: scratch files left", left.out)
     sh_run("rm -rf {g}")
 
+## The edit oracle for the functions of an imported module (test.oracle.7-9, ADR 1395): a changed module file is
+## compared although the file run is unchanged, the lists are made from the `requires` lines (a length that is a
+## multiple of 64, equal lengths), a float result that differs only in its sign of zero or its last bit is a
+## difference, and an equal rewrite is the same.
+fn Gate.edit_oracle_modules(mut self, tmp str)
+    if proc.which("git") == none
+        return
+    g := "{tmp}/oracle_mod"
+    bin := bin_path(repo_root())
+    dot := "pub fn dot(a List[float], b List[float]) float\n    requires a.len() == b.len()\n    requires a.len() % 64 == 0\n    mut s := 0.0\n    for i in 0..a.len()\n        s += a[i] * b[i]\n    s\n"
+    old_ops := "pub fn zero(a List[float]) float\n    0.0\n\npub fn twice(x float) float\n    x + x\n"
+    sh_run("rm -rf {g}; mkdir -p {g}/llm")
+    fs.write_text(
+        "{g}/main.ail",
+        "use llm\n\nfn main()\n    print(llm.dot([1.0], [1.0]))\n",
+    ) else return
+    fs.write_text("{g}/llm/dot.ail", dot) else return
+    fs.write_text("{g}/llm/ops.ail", old_ops) else return
+    s1 := sh_run("cd {g} && git init -q && git add -A && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m old")
+    if s1.status != 0
+        self.red("edit oracle modules", "git setup failed: {s1.err}")
+        return
+    clean := sh_run("cd {g} && {bin} test main.ail")
+    if clean.out.contains("behaviour")
+        self.red("edit oracle modules: unchanged package", clean.out)
+    # Two accumulators change the bits of a long sum; `-0.0` and `0.0` are equal numbers and different bits.
+    new_dot := "pub fn dot(a List[float], b List[float]) float\n    requires a.len() == b.len()\n    requires a.len() % 64 == 0\n    mut s0 := 0.0\n    mut s1 := 0.0\n    mut i := 0\n    while i < a.len()\n        s0 += a[i] * b[i]\n        s1 += a[i + 1] * b[i + 1]\n        i += 2\n    s0 + s1\n"
+    new_ops := "pub fn zero(a List[float]) float\n    -0.0\n\npub fn twice(x float) float\n    2.0 * x\n"
+    fs.write_text("{g}/llm/dot.ail", new_dot) else return
+    fs.write_text("{g}/llm/ops.ail", new_ops) else return
+    r := sh_run("cd {g} && AIL_TEST_ORACLE=why {bin} test main.ail")
+    self.want("edit oracle modules", r.out, [
+        "changed behaviour: llm.dot(a: ",
+        "changed behaviour: llm.zero(a: ",
+        "was 0.0, now -0.0",
+        "same behaviour: llm.twice (old against new on generated inputs)\n",
+    ])
+    j := sh_run("cd {g} && {bin} test --json main.ail")
+    last := j.out.lines().last() else ""
+    if not last.starts_with("\{\"summary\":true,")
+        or not j.out.contains("\{\"oracle\":\"changed\",\"fn\":\"llm.dot\",")
+        self.red("edit oracle modules --json", "{j.out}{j.err}")
+    left := sh_run("cd {g} && ls -A . | grep ail-test; ls -A .. | grep ail-test-old")
+    if not left.out.trim().is_empty()
+        self.red("edit oracle modules: scratch files left", left.out)
+    sh_run("rm -rf {g}")
+
 ## The `ail build` cache (build_cache.rs, ported; ADR 0655, native.build.5).
 fn cache_entries(dir str) int
     # A Windows entry is the 64-digit key with `.exe`.
@@ -2066,6 +2150,22 @@ fn Gate.build_cache(mut self, tmp str)
     build_with(bin, backend, cache, prog, "{d}/fresh", "")
     if cache_entries(cache) != 3
         self.red("build cache", "any .ail file of the package is part of the key")
+    # A module directory linked in from elsewhere is part of the key too: an edit behind the link is a new
+    # entry, not the old executable. Not on Windows, where a link needs a privilege.
+    if (env.get("OS") else "") != "Windows_NT"
+        sh_run("mkdir -p {d}/linked/a {d}/linked/lib/m; ln -s ../lib/m {d}/linked/a/m")
+        fs.write_text("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"one\"\n") else return
+        lprog := "{d}/linked/a/main.ail"
+        fs.write_text(lprog, "use m\n\nfn main()\n    print(m.word())\n") else return
+        build_with(bin, backend, cache, lprog, "{d}/linked/one", "")
+        fs.write_text("{d}/linked/lib/m/m.ail", "pub fn word() str\n    \"two\"\n") else return
+        build_with(bin, backend, cache, lprog, "{d}/linked/two", "")
+        ran := sh_run("{d}/linked/two")
+        if ran.out.trim() != "two"
+            self.red(
+                "build cache",
+                "an edit behind a linked module directory gave the old executable: {ran.out}",
+            )
     sh_run("rm -rf {d} {backend}")
 
 fn build_with(bin str, backend str, cache str, prog str, out str, extra str) proc.Output
@@ -2912,7 +3012,8 @@ fn Gate.asm(mut self)
         self.red("asm", "{r.out}{r.err}")
 
 fn Gate.native_misc(mut self)
-    r := ail_run(["test", "compiler/rt/rt.ail"]) else return
+    # The runtime's own tests build and run many programs: a loaded 4-core container passes 120 s.
+    r := ail_run_for(600, ["test", "compiler/rt/rt.ail"]) else return
     if r.status != 0 or not r.out.contains(" 0 failed")
         self.red("native runtime tests", "{r.out}{r.err}")
     mixed := "tests/native_test/mixed.ail"
@@ -2930,6 +3031,14 @@ fn Gate.native_misc(mut self)
     sb := native_run(["test", "tests/native_test/stubs.ail"]) else return
     if sb.status != 0 or not sb.out.contains(" 0 failed")
         self.red("std.test stubs", "exit {sb.status}\n{sb.out}{sb.err}")
+    # test.golden.1-4, test.temp.1-2 (ADR 1229): golden files and fixture directories work in a test run.
+    gd := native_run(["test", "tests/native_test/golden.ail"]) else return
+    if gd.status != 0 or not gd.out.contains(" 0 failed")
+        self.red("std.test golden", "exit {gd.status}\n{gd.out}{gd.err}")
+    # test.run.1 (#1790): a directory operand is built with its sibling files.
+    un := native_run(["test", "tests/native_test/unit"]) else return
+    if un.status != 0 or not un.out.contains("1 passed, 0 failed")
+        self.red("test of a directory", "exit {un.status}\n{un.out}{un.err}")
     st := native_run(["selftest", "--test", "x"]) else return
     if st.status != 2 or not st.err.contains("ADR 0900")
         self.red("selftest --test refusal", "exit {st.status}\n{st.out}{st.err}")
@@ -3066,6 +3175,23 @@ fn Gate.std(mut self, tmp str)
                     break
             mut name := head
             mut calls := ["{stem}.{head}(", "{parent}.{head}("]
+            # `pub fn Cache[K, V].put(` is a method of a generic type; `pub fn pace[T](` a generic
+            # function, called as `throttle.pace(` or `throttle.pace[int](`.
+            after := rest.slice(head.len(), rest.len())
+            if after.starts_with("[")
+                close := after.find("]") else 0
+                tail := after.slice(close + 1, after.len())
+                if tail.starts_with(".")
+                    mut meth := ""
+                    for ch in tail.slice(1, tail.len()).chars()
+                        if is_word(ch)
+                            meth = "{meth}{ch}"
+                        else
+                            break
+                    head = "{head}.{meth}"
+                else
+                    calls.push("{stem}.{head}[")
+                    calls.push("{parent}.{head}[")
             if dot := head.find(".")
                 name = head.slice(dot + 1, head.len())
                 calls = [".{name}("]
@@ -4610,8 +4736,9 @@ fn Gate.agent_tools(mut self, tmp str)
     self.tool("bare run", "{base}/new/kit", ["run"], 0, ["Hello, world!"])
     self.tool("bare test", "{base}/new/kit", ["test"], 0, ["passed"])
     self.tool("bare build", "{base}/new/kit", ["build"], 0, [])
-    if not fs.exists("{base}/new/kit/kit")
-        self.red("bare build", "no executable kit/kit (native.build.3)")
+    kit_exe := if (env.get("OS") else "") == "Windows_NT" then "kit.exe" else "kit"
+    if not fs.exists("{base}/new/kit/{kit_exe}")
+        self.red("bare build", "no executable kit/{kit_exe} (native.build.3)")
     self.tool(
         "bare check outside a package",
         "{base}/empty",
@@ -4702,11 +4829,22 @@ fn Gate.agent_tools(mut self, tmp str)
         0,
         ["499500", "statements run", "work", "hot.ail:4"],
     )
+    # std.lane.13 (ADR 1332): `explain --lanes` names the lane values that stayed structs, and why.
+    fs.write_text(
+        "{base}/here/lanes.ail",
+        "fn rec(a lane.U8x32, n int) lane.U8x32\n    if n == 0\n        return a\n    rec(a.bit_xor(a), n - 1)\n\nfn main()\n    print(rec(lane.U8x32.splat(7), 2).get(0))\n",
+    ) else return
+    self.tool("explain --lanes", "{base}/here", ["explain", "--lanes", "lanes.ail"], 0, [
+        "rec takes lane value `a` and returns a U8x32",
+        "on a cycle of calls",
+        "built as a struct object",
+    ])
     sh_run("rm -rf {base}")
 
 ## The `crypto` suite (docs/design/crypto-assurance.md): the native TLS primitives against the published and
 ## OpenSSL vectors, a short mutation fuzz of the X.509 and ServerHello parsers, and the client against a server
-## that sends mutated flights. `ail selftest crypto`; the long runs are tools/native-tls/fuzz-check.sh N SEED
+## that sends mutated flights, the public std.crypto calls against Wycheproof, and the server's signatures against
+## OpenSSL. `ail selftest crypto`; the long runs are tools/native-tls/fuzz-check.sh N SEED
 ## and wire-fuzz.sh N SEED.
 fn Gate.crypto(mut self)
     v := sh_run("bash tools/native-tls/prim-check.sh 2>&1")
@@ -4718,6 +4856,12 @@ fn Gate.crypto(mut self)
     w := sh_run("bash tools/native-tls/wire-fuzz.sh 60 1 2>&1")
     if w.status != 0
         self.red("crypto wire fuzz", "exit {w.status}\n{w.out}")
+    a := sh_run("bash tools/native-tls/api-check.sh 2>&1")
+    if a.status != 0 or not a.out.contains(" 0 failed")
+        self.red("crypto api vectors", "exit {a.status}\n{a.out}")
+    g := sh_run("bash tools/native-tls/server-sign-check.sh 2>&1")
+    if g.status != 0 or not g.out.contains(" 0 failed")
+        self.red("crypto server signatures", "exit {g.status}\n{g.out}")
 
 ## The checker fuzz in its fast form (fuzz.chk.1-3, ADR 1112): 300 mutants, the extremes, and files of
 ## five functions with one mistake each. `ail check` must neither hang nor trap, and must report all five.

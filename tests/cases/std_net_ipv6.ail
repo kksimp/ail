@@ -1,0 +1,24 @@
+use std.net
+
+# std.net.85-88 (ADR 1376): IPv6 literals and lookup, and a connect to a name that has both families.
+fn show(h str)
+    a := net.lookup_all(h) else err
+        print("{h}: {err.kind}")
+        return
+    print("{h}: {a}")
+
+fn main() !
+    # RFC 5952 text of literals: lower case, no leading zeros, the longest zero run as `::`.
+    for h in ["::1", "::", "[2001:DB8::1]", "2001:0db8:0000:0000:0000:0000:0000:0001", "1:0:0:2:0:0:0:3", "1:2:3:4:5:6:7:8", "::ffff:1.2.3.4", "1:2:3:4:5:6:1.2.3.4", "fe80::0:0:1"]
+        show(h)
+    # Not literals: too many groups, two `::`, a bad digit, a stray colon, no brackets for a port.
+    for h in ["1::2::3", "1:2:3:4:5:6:7:8:9", "g::1", ":1", "1:", ":::", "1.2.3.4.5", "12345::1"]
+        show(h)
+    # `lookup` keeps giving IPv4 only; `lookup_v6` IPv6 only.
+    print(net.lookup("localhost")?)
+    print(net.lookup_v6("localhost")?)
+    print(net.lookup_all("localhost")?)
+    v4 := net.lookup("::1") else err
+        print("lookup of an IPv6 literal: {err.kind}")
+        return
+    print("unexpected {v4}")

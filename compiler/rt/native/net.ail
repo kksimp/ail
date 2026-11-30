@@ -2,9 +2,9 @@
 ## under the Runtime Exception (see LICENSE).
 ##
 ## Raw TCP for the native subset (std.net.12): `net.listen`, `net.connect`,
-## and the methods of `net.Listener` and `net.Conn`. IPv4 only: an address is
-## `A.B.C.D:PORT`, `localhost:PORT` (127.0.0.1) or a name in `/etc/hosts`; any
-## other name fails with kind `not_found` (no DNS client yet). Every socket is
+## and the methods of `net.Listener` and `net.Conn`; UDP is net_udp.ail. IPv4
+## only: an address is `A.B.C.D:PORT`, `localhost:PORT` (127.0.0.1), a name in
+## `/etc/hosts`, or a name the resolver knows (`net_resolve`). Every socket is
 ## non-blocking, and a wait is `poll` with the connection's timeout
 ## (`set_timeout`, default 30000 ms); a wait does not yet let other tasks run
 ## (std.net.8).
@@ -23,7 +23,7 @@ NET_TAB := 40
 # Global slot 41: the pool of idle HTTP connections (net_http.ail, std.net.19).
 NET_POOL := 41
 
-# A socket object: fifteen words.
+# A socket object: sixteen words.
 NET_FD := 0
 NET_TIMEOUT := 8
 NET_BUF := 16
@@ -37,22 +37,70 @@ NET_CAP := 72
 NET_TLS := 80
 NET_STREAM := 88
 NET_DEADLINE := 96
-NET_BYTES := 120
+NET_H2 := 128
+NET_BYTES := 136
 # The handle of the object itself, and (a listener's) its readiness set
 # (ready.ail, std.net.32): 0 none, negative unavailable.
 NET_HANDLE := 104
 NET_POLLER := 112
+# A TLS listener's certificate and key (tls_keys.ail, std.net.46), else 0.
+NET_TLS_CFG := 120
 
 # `NET_FLAGS` bits.
 NET_EOF := 1
 NET_SHUT := 2
 
-# `NET_KIND`: 0 a connection, 1 a listener.
+# `NET_KIND`: 0 a connection, 1 a listener, 2 a UDP socket (`NET_UDP`, net_udp.ail).
 NET_CONN := 0
 NET_LISTENER := 1
 
 NET_BUF_SIZE := 16384
 NET_DEFAULT_MS := 30000
+
+# ---- statistics (std.net.78) ----
+
+# Global slot 74: the counters of `net.stats()`, eight words in a block with no pointers.
+NET_STATS := 74
+NS_OPENED := 0
+NS_REUSED := 1
+NS_TLS_FULL := 2
+NS_TLS_RESUMED := 3
+NS_H1 := 4
+NS_H2 := 5
+NS_IN := 6
+NS_OUT := 7
+
+fn net_stats_block() int
+    p := load64(global(NET_STATS))
+    if p == 0
+        q := obj_new(64, KIND_ATOMIC)
+        atomic_cas(global(NET_STATS), 0, q)
+        p = load64(global(NET_STATS))
+    p
+
+## Count `n` more of the counter `i`.
+fn net_count(i int, n int)
+    atomic_add(net_stats_block() + 8 * i, n)
+
+## `net.stats()` (std.net.78): the counters as a `Map[str, int]`.
+fn net_stats() int
+    b := net_stats_block()
+    m := map_new(1, 0, 0)
+    names := [
+        "connections_opened",
+        "connections_reused",
+        "tls_full_handshakes",
+        "tls_resumed_handshakes",
+        "http1_requests",
+        "h2_streams",
+        "bytes_in",
+        "bytes_out",
+    ]
+    mut i := 0
+    for nm in names
+        map_set(m, str_addr(nm), atomic_load(b + 8 * i))
+        i += 1
+    m
 
 # ---- system calls: one name per operation, three numbers (native-abi.md §4) ----
 
@@ -73,10 +121,10 @@ fn net_errno_kind(e int) str
         return "bind"
     "other"
 
-fn net_sys_socket() int
+fn net_sys_socket(fam int) int
     if target() == 3
-        return wnet_socket(1)
-    fd := syscall(os_pick(41, 198, 97), 2, 1, 0, 0, 0, 0)
+        return wnet_socket(1, net_af(fam))
+    fd := syscall(os_pick(41, 198, 97), net_af(fam), 1, 0, 0, 0, 0)
     if fd < 0
         return fd
     # Non-blocking: F_SETFL (4) with O_NONBLOCK (Linux 0o4000, macOS 4).
@@ -88,14 +136,14 @@ fn net_sys_socket() int
         syscall(105, fd, 65535, 4130, p, 4, 0)
     fd
 
-## A new non-blocking UDP socket (the DNS client), or a negative `errno`.
+## A new non-blocking UDP socket (the DNS client, `net.udp`), or a negative `errno`.
 fn net_sys_dgram() int
     if target() == 3
-        return wnet_socket(2)
+        return wnet_socket(2, 2)
     fd := syscall(os_pick(41, 198, 97), 2, 2, 0, 0, 0, 0)
     if fd < 0
         return fd
-    syscall(os_pick(72, 25, 92), fd, 4, 2048, 0, 0, 0)
+    syscall(os_pick(72, 25, 92), fd, 4, if target() == 2 then 4 else 2048, 0, 0, 0)
     fd
 
 ## What a connection from `accept` needs: non-blocking, like every socket here (no SIGPIPE on macOS).
@@ -110,9 +158,10 @@ fn net_sys_accepted(r int)
 
 ## Read from a socket: the count, 0 at the end, or a negative `errno`.
 fn net_sys_recv(fd int, p int, n int) int
-    if target() == 3
-        return wnet_recv(fd, p, n)
-    os_read(fd, p, n)
+    r := if target() == 3 then wnet_recv(fd, p, n) else os_read(fd, p, n)
+    if r > 0
+        net_count(NS_IN, r)
+    r
 
 fn net_sys_close(fd int)
     if target() == 3
@@ -148,12 +197,12 @@ fn net_sys_soerr(fd int) int
 fn net_sys_connect(fd int, sa int) int
     if target() == 3
         return wnet_connect(fd, sa)
-    syscall(os_pick(42, 203, 98), fd, sa, 16, 0, 0, 0)
+    syscall(os_pick(42, 203, 98), fd, sa, net_sa_len(sa), 0, 0, 0)
 
 fn net_sys_bind(fd int, sa int) int
     if target() == 3
         return wnet_bind(fd, sa)
-    syscall(os_pick(49, 200, 104), fd, sa, 16, 0, 0, 0)
+    syscall(os_pick(49, 200, 104), fd, sa, net_sa_len(sa), 0, 0, 0)
 
 fn net_sys_listen(fd int) int
     if target() == 3
@@ -190,11 +239,29 @@ fn net_sys_reuse(fd int)
         0,
     )
 
+## Let the IPv6 socket `fd` take IPv4 connections too (IPV6_V6ONLY off; Windows has it on).
+fn net_sys_dual(fd int)
+    p := alloc_raw(8, KIND_BYTES)
+    store64(p, 0)
+    if target() == 3
+        wnet_setopt(fd, 41, 27, p)
+        return
+    syscall(os_pick(54, 208, 105), fd, 41, if target() == 2 then 27 else 26, p, 4, 0)
+
 ## Send up to `n` bytes; the count, or a negative `errno`.
 fn net_sys_send(fd int, p int, n int) int
-    if target() == 3
-        return wnet_send(fd, p, n)
-    syscall(os_pick(44, 206, 133), fd, p, n, if target() == 2 then 0 else 16384, 0, 0)
+    r := if target() == 3 then wnet_send(fd, p, n) else syscall(
+        os_pick(44, 206, 133),
+        fd,
+        p,
+        n,
+        if target() == 2 then 0 else 16384,
+        0,
+        0,
+    )
+    if r > 0
+        net_count(NS_OUT, r)
+    r
 
 ## Wait for `events` (1 readable, 4 writable) on `fd` for `ms` milliseconds
 ## (negative: forever): 1 ready, 0 timed out, or a negative `errno`.
@@ -294,12 +361,17 @@ fn net_add(fd int, kind int, peer str, addr str) int
     store64(o + NET_DEADLINE, 0)
     store64(o + NET_HANDLE, 0)
     store64(o + NET_POLLER, 0)
+    store64(o + NET_TLS_CFG, 0)
+    store64(o + NET_H2, 0)
     # The table is shared by every thread: entry 0 holds the lock word that
     # serialises additions.
     mut t := load64(global(NET_TAB))
     if t == 0
         xs := list_new(8)
-        list_push(xs, alloc_raw(8, KIND_BYTES))
+        # `alloc_raw` reuses freed blocks without clearing them: zero the lock.
+        lw := alloc_raw(8, KIND_BYTES)
+        store64(lw, 0)
+        list_push(xs, lw)
         atomic_cas(global(NET_TAB), 0, list_addr(xs))
         t = load64(global(NET_TAB))
     lk := load64(load64(t + 16))
@@ -383,17 +455,10 @@ fn net_ipv4(host str) int
 
 ## A name in `/etc/hosts`: its IPv4 address, or -1.
 fn net_hosts(host str) int
-    path := alloc_raw(16, KIND_BYTES)
-    store64(path, 8317981589517919535)
-    store8(path + 8, 111)
-    store8(path + 9, 115)
-    store8(path + 10, 116)
-    store8(path + 11, 115)
-    store8(path + 12, 0)
-    hosts := if target() == 3 then os_cstr(
+    hosts := os_cstr(
         OS_PATH_A,
-        "C:/Windows/System32/drivers/etc/hosts",
-    ) else path
+        if target() == 3 then "C:/Windows/System32/drivers/etc/hosts" else "/etc/hosts",
+    )
     fd := os_open(hosts, 0, 0)
     if fd < 0
         return -1
@@ -449,7 +514,9 @@ fn net_hosts(host str) int
 ## The IPv4 address of `host`, or -1 (a name that isn't `localhost` or in
 ## `/etc/hosts` goes to the DNS servers of `/etc/resolv.conf` on Linux
 ## (net_dns.ail) and to the system resolver on macOS).
-fn net_resolve(host str) int
+fn net_resolve(name str) int
+    # Host names compare without case (RFC 4343): `LOCALHOST` and a hosts-file name in capitals are found.
+    host := http_lower_str(name)
     ip := net_ipv4(host)
     if ip >= 0
         return ip
@@ -467,6 +534,15 @@ fn net_resolve(host str) int
 ## `struct addrinfo` there is flags, family, socktype, protocol, addrlen (4
 ## bytes each, padded), then `ai_canonname`, `ai_addr` and `ai_next`.
 fn net_getaddrinfo(host str) int
+    ips := net_getaddrinfo_all(host)
+    if ips.len() == 0
+        return -1
+    ips[0]
+
+## Every IPv4 address `getaddrinfo` gives for `host`, in its order (macOS,
+## std.net.76); `ai_next` is at 40.
+fn net_getaddrinfo_all(host str) List[int]
+    mut ips := List[int]()
     n := load64(str_addr(host))
     name := alloc_raw(n + 8, KIND_BYTES)
     copy_bytes(name, str_addr(host) + 16, n)
@@ -482,17 +558,16 @@ fn net_getaddrinfo(host str) int
     store64(res, 0)
     r := import_call("_getaddrinfo", name, 0, hints, res)
     if r != 0 or load64(res) == 0
-        return -1
-    ai := load64(res)
-    sa := load64(ai + 32)
-    mut ip := -1
-    if sa != 0 and load8(sa + 1) == 2
-        ip = load8(sa + 4)
-            .bit_or(load8(sa + 5).shl(8))
-            .bit_or(load8(sa + 6).shl(16))
-            .bit_or(load8(sa + 7).shl(24))
-    import_call("_freeaddrinfo", ai, 0, 0, 0)
-    ip
+        return ips
+    first := load64(res)
+    mut ai := first
+    while ai != 0
+        sa := load64(ai + 32)
+        if sa != 0 and load8(sa + 1) == 2
+            ips.push(load8(sa + 4).bit_or(load8(sa + 5).shl(8)).bit_or(load8(sa + 6).shl(16)).bit_or(load8(sa + 7).shl(24)))
+        ai = load64(ai + 40)
+    import_call("_freeaddrinfo", first, 0, 0, 0)
+    ips
 
 ## A `sockaddr_in` for `ip` and `port` (16 bytes; macOS has a length byte).
 fn net_sockaddr(ip int, port int) int
@@ -515,6 +590,8 @@ fn net_sockaddr(ip int, port int) int
 
 ## `"a.b.c.d:port"` for a `sockaddr_in`.
 fn net_addr_text(sa int) str
+    if net_sa_v6(sa)
+        return net_addr_text6(sa)
     sb_reset()
     for i in 0..4
         if i > 0
@@ -530,7 +607,7 @@ fn net_name(fd int, peer bool) str
     lenp := alloc_raw(8, KIND_BYTES)
     store64(sa, 0)
     store64(sa + 8, 0)
-    store64(lenp, 16)
+    store64(lenp, 32)
     net_sys_sockname(fd, sa, lenp, peer)
     net_addr_text(sa)
 
@@ -543,6 +620,13 @@ fn net_split(addr str, out int) int
     while i >= 0 and load8(p + 16 + i) != 58
         i -= 1
     if i <= 0 or i == n - 1
+        return -1
+    # An IPv6 host is written `[v6]` (std.net.87): a colon in the host belongs inside brackets.
+    mut colons := 0
+    for q in 0..i
+        if load8(p + 16 + q) == 58
+            colons += 1
+    if colons > 0 and not (load8(p + 16) == 91 and load8(p + 15 + i) == 93)
         return -1
     mut port := 0
     for k in i + 1..n
@@ -566,14 +650,21 @@ fn net_listen(addr str, at str) int
     if port < 0
         return net_fail(addr, "bad_url", "`{addr}` is not an address (HOST:PORT)", at)
     host := os_str_from(str_addr(addr) + 16, load64(out))
-    ip := net_resolve(host)
-    if ip < 0
+    # A name listens on its IPv4 address, as it always has; an IPv6 literal (`[::]` takes IPv4
+    # connections too) on that one (std.net.87).
+    xs := net_resolve_na(
+        host,
+        if net_ip6(net_unbracket(host), alloc_raw(16, KIND_BYTES)) then 6 else 4,
+    )
+    if xs.len() == 0
         return net_fail(addr, "not_found", "`{addr}` has no address", at)
-    fd := net_sys_socket()
+    fd := net_sys_socket(xs[0])
     if fd < 0
         return net_fail(addr, net_errno_kind(-fd), "can't listen on {addr}", at)
     net_sys_reuse(fd)
-    r := net_sys_bind(fd, net_sockaddr(ip, port))
+    if xs[0] == NA_V6 and xs[1] == 0 and xs[2] == 0
+        net_sys_dual(fd)
+    r := net_sys_bind(fd, net_sockaddr_na(xs, 0, port))
     if r < 0
         net_sys_close(fd)
         return net_fail(addr, net_errno_kind(-r), "can't listen on {addr}", at)
@@ -592,41 +683,33 @@ fn net_dial(host str, port int, url str, at str) int
 fn net_dial_ms(host str, port int, url str, ms int, at str) int
     if port < 0 or port > 65535
         return net_fail(url, "bad_url", "{port} is not a port; use 0 to 65535", at)
-    ip := net_resolve(host)
-    if ip < 0
+    xs := net_resolve_na(host, 0)
+    if xs.len() == 0
         return net_fail(url, "not_found", "can't find host `{host}`", at)
-    fd := net_sys_socket()
+    # std.net.88: a name with both families is raced (RFC 8305); one address is a plain connect.
+    err := alloc_raw(8, KIND_BYTES)
+    fd := net_race(xs, port, ms, err)
+    if fd == -2
+        return net_fail(
+            url,
+            "timed_out",
+            "can't connect to {host}:{port}: connection timed out",
+            at,
+        )
     if fd < 0
-        return net_fail(url, net_errno_kind(-fd), "can't connect to {url}", at)
-    r := net_sys_connect(fd, net_sockaddr(ip, port))
-    if r < 0
-        # In progress (Linux 115, macOS 36): wait to become writable.
-        if r != -115 and r != -36
-            net_sys_close(fd)
-            return net_fail(url, net_errno_kind(-r), "can't connect to {url}", at)
-        w := if target() == 3 then wnet_connect_wait(fd, ms) else net_wait(fd, 4, ms)
-        if w == 0
-            net_sys_close(fd)
-            return net_fail(
-                url,
-                "timed_out",
-                "can't connect to {host}:{port}: connection timed out",
-                at,
-            )
-        if w < 0
-            net_sys_close(fd)
-            return net_fail(url, net_errno_kind(-w), "can't connect to {url}", at)
-        # The outcome of the connect: SO_ERROR.
-        se := net_sys_soerr(fd)
-        if se != 0
-            net_sys_close(fd)
-            return net_fail(url, net_errno_kind(se), "can't connect to {url}", at)
+        return net_fail(url, net_errno_kind(-load64(err)), "can't connect to {url}", at)
+    net_count(NS_OPENED, 1)
     net_add(fd, NET_CONN, net_name(fd, true), "")
 
 ## `net.connect(host, port)` (std.net.12): the `Conn`, or 0.
 fn net_connect(host str, port int, at str) int
+    net_connect_within(host, port, NET_DEFAULT_MS, at)
+
+## `net.connect_within(host, port, ms)` (std.net.77): `net.connect` that gives up on the connect
+## after `ms` milliseconds (kind `timed_out`).
+fn net_connect_within(host str, port int, ms int, at str) int
     pol_net(host, port, "net.connect")
-    h := net_dial(host, port, "{host}:{port}", at)
+    h := net_dial_ms(host, port, "{host}:{port}", ms, at)
     if h == 0
         return 0
     net_wrap(h)
@@ -634,12 +717,19 @@ fn net_connect(host str, port int, at str) int
 ## `net.connect_tls(host, port)` (std.net.12): the `Conn` of a TLS session
 ## (the client of `tls_client.ail`), or 0.
 fn net_connect_tls(host str, port int, at str) int
+    net_connect_tls_within(host, port, NET_DEFAULT_MS, at)
+
+## `net.connect_tls_within(host, port, ms)` (std.net.77): `net.connect_tls` whose connect and
+## handshake reads each give up after `ms` milliseconds; the connection then has the default timeout.
+fn net_connect_tls_within(host str, port int, ms int, at str) int
     pol_net(host, port, "net.connect_tls")
-    h := net_dial(host, port, "{host}:{port}", at)
+    h := net_dial_ms(host, port, "{host}:{port}", ms, at)
     if h == 0
         return 0
     o := net_obj(h)
+    store64(o + NET_TIMEOUT, ms)
     te := tc_connect(o, host)
+    store64(o + NET_TIMEOUT, NET_DEFAULT_MS)
     if te != 0
         if te <= -1000000
             msg := str_at(load64(load64(o + NET_TLS) + TS_MSG))
@@ -650,27 +740,64 @@ fn net_connect_tls(host str, port int, at str) int
         return 0
     net_wrap(h)
 
+## `c.start_tls(host)` (std.net.35): run the TLS 1.3 client handshake over an
+## open plain connection, for `host`; later reads and writes use the session.
+## It fails with kind `protocol` while bytes already read are unused, so
+## nothing the peer sent before the handshake can be taken as encrypted.
+fn net_start_tls(h int, host str, at str)
+    o := net_obj(h)
+    if o == 0
+        net_closed("connection", at)
+        return
+    peer := str_at(load64(o + NET_PEER))
+    if load64(o + NET_TLS) != 0
+        net_fail(peer, "other", "the connection already uses TLS", at)
+        return
+    if load64(o + NET_POS) != load64(o + NET_LEN)
+        net_fail(peer, "protocol", "bytes arrived before the TLS handshake", at)
+        return
+    te := tc_connect(o, host)
+    if te != 0
+        net_io_fail(o, te, at)
+
 ## `l.accept()` (std.net.12): the handle of the next `Conn`, or 0.
 fn net_accept(h int, at str) int
     o := net_obj(h)
     if o == 0 or load64(o + NET_KIND) != NET_LISTENER
         return net_closed("listener", at)
-    fd := load64(o + NET_FD)
+    mut fd := load64(o + NET_FD)
     sa := alloc_raw(32, KIND_BYTES)
     lenp := alloc_raw(8, KIND_BYTES)
     while true
-        store64(lenp, 16)
+        # `l.close()` on another task must end this wait (std.net.12): closing a
+        # descriptor does not wake a `poll` on it, so the wait is a slice and the
+        # listener is looked at again after each.
+        fd := load64(o + NET_FD)
+        if fd < 0
+            return net_closed("listener", at)
+        store64(lenp, 32)
         r := net_sys_accept(fd, sa, lenp)
         if r >= 0
             net_sys_accepted(r)
-            return net_wrap(net_add(r, NET_CONN, net_addr_text(sa), ""))
+            c := net_add(r, NET_CONN, net_addr_text(sa), "")
+            # std.net.46: a TLS listener's handshake fails quietly; wait for the next client.
+            if load64(o + NET_TLS_CFG) != 0 and not ts_accept_handshake(c, load64(o + NET_TLS_CFG))
+                continue
+            return net_wrap(c)
         if r == -4
             continue
         if r != -11 and r != -35
             return net_fail("", net_errno_kind(-r), "can't accept a connection", at)
-        w := net_wait(fd, 1, -1)
+        # std.net.12: `l.close()` from another task closes the descriptor, which
+        # wakes no `poll` on Linux, so the wait is bounded and the handle rechecked.
+        w := net_wait(fd, 1, 250)
+        if load64(o + NET_FD) != fd
+            return net_closed("listener", at)
         if w < 0
             return net_fail("", net_errno_kind(-w), "can't accept a connection", at)
+        fd = load64(o + NET_FD)
+        if fd < 0
+            return net_closed("listener", at)
     0
 
 fn net_addr(h int) str
@@ -688,6 +815,7 @@ fn net_peer(h int) str
 fn net_close(h int)
     o := net_obj(h)
     if o != 0
+        tc_bye(o)
         net_sys_close(load64(o + NET_FD))
         store64(o + NET_FD, -1)
         ep := load64(o + NET_POLLER)
@@ -723,6 +851,9 @@ fn net_room(o int)
         copy_bytes(buf, buf + pos, len - pos)
         store64(o + NET_POS, 0)
         store64(o + NET_LEN, len - pos)
+        return
+    # Room left (a peer that sends tiny records): read into it, never double (#1740).
+    if len < cap
         return
     nbuf := alloc_raw(cap * 2, KIND_BYTES)
     copy_bytes(nbuf, load64(o + NET_BUF), len)

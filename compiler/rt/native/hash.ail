@@ -180,21 +180,34 @@ fn hash_put_be(p int, v int, w int)
         store8(p + i, v.shr(8 * (w - 1 - i)).bit_and(255))
         i += 1
 
-## One 64-byte SHA-256 block at `blk` into the eight words at `h`.
-fn hash_sha256_block(h int, blk int, w int, k List[int])
+## One 64-byte SHA-256 block at `blk` into the eight words at `h`. `w` holds
+## the 64 message words and `kw` the words plus round constants, 8 bytes each;
+## `k` is the 64 round constants the same way. Rotations are shifts of the word
+## doubled into the high half, and values are masked to 32 bits only where a
+## later step needs them clean: the garbage above bit 31 of a sum never reaches
+## the low half.
+fn hash_sha256_block(h int, blk int, w int, kw int, k int)
     mut t := 0
     while t < 16
-        store64(w + 8 * t, hash_be(blk + 4 * t, 4))
+        p := blk + 4 * t
+        x := load8(p)
+            .shl(24)
+            .bit_or(load8(p + 1).shl(16))
+            .bit_or(load8(p + 2).shl(8))
+            .bit_or(load8(p + 3))
+        store64(w + 8 * t, x)
+        store64(kw + 8 * t, x + load64(k + 8 * t))
         t += 1
     while t < 64
         x := load64(w + 8 * (t - 15))
         y := load64(w + 8 * (t - 2))
-        s0 := hash_rotr32(x, 7).bit_xor(hash_rotr32(x, 18)).bit_xor(x.shr(3))
-        s1 := hash_rotr32(y, 17).bit_xor(hash_rotr32(y, 19)).bit_xor(y.shr(10))
-        store64(
-            w + 8 * t,
-            (load64(w + 8 * (t - 16)) + s0 + load64(w + 8 * (t - 7)) + s1).bit_and(M32),
-        )
+        xx := x.bit_or(x.shl(32))
+        yy := y.bit_or(y.shl(32))
+        s0 := xx.shr(7).bit_xor(xx.shr(18)).bit_xor(x.shr(3))
+        s1 := yy.shr(17).bit_xor(yy.shr(19)).bit_xor(y.shr(10))
+        x2 := (load64(w + 8 * (t - 16)) + s0 + load64(w + 8 * (t - 7)) + s1).bit_and(M32)
+        store64(w + 8 * t, x2)
+        store64(kw + 8 * t, x2 + load64(k + 8 * t))
         t += 1
     mut a := load64(h)
     mut b := load64(h + 8)
@@ -206,21 +219,71 @@ fn hash_sha256_block(h int, blk int, w int, k List[int])
     mut hh := load64(h + 56)
     t = 0
     while t < 64
-        s1 := hash_rotr32(e, 6).bit_xor(hash_rotr32(e, 11)).bit_xor(hash_rotr32(e, 25))
-        ch := e.bit_and(f).bit_xor(e.bit_not().bit_and(M32).bit_and(g))
-        t1 := (hh + s1 + ch + k[t] + load64(w + 8 * t)).bit_and(M32)
-        s0 := hash_rotr32(a, 2).bit_xor(hash_rotr32(a, 13)).bit_xor(hash_rotr32(a, 22))
-        maj := a.bit_and(b).bit_xor(a.bit_and(c)).bit_xor(b.bit_and(c))
-        t2 := (s0 + maj).bit_and(M32)
-        hh = g
-        g = f
-        f = e
-        e = (d + t1).bit_and(M32)
-        d = c
-        c = b
-        b = a
-        a = (t1 + t2).bit_and(M32)
-        t += 1
+        xe0 := e.bit_or(e.shl(32))
+        t0 := hh
+            + xe0.shr(6).bit_xor(xe0.shr(11)).bit_xor(xe0.shr(25))
+            + g.bit_xor(e.bit_and(f.bit_xor(g)))
+            + load64(kw + 8 * t + 0)
+        xa0 := a.bit_or(a.shl(32))
+        d = (d + t0).bit_and(M32)
+        hh = (t0 + xa0.shr(2).bit_xor(xa0.shr(13)).bit_xor(xa0.shr(22)) + a.bit_and(b).bit_or(c.bit_and(a.bit_or(b)))).bit_and(M32)
+        xe1 := d.bit_or(d.shl(32))
+        t1 := g
+            + xe1.shr(6).bit_xor(xe1.shr(11)).bit_xor(xe1.shr(25))
+            + f.bit_xor(d.bit_and(e.bit_xor(f)))
+            + load64(kw + 8 * t + 8)
+        xa1 := hh.bit_or(hh.shl(32))
+        c = (c + t1).bit_and(M32)
+        g = (t1 + xa1.shr(2).bit_xor(xa1.shr(13)).bit_xor(xa1.shr(22)) + hh.bit_and(a).bit_or(b.bit_and(hh.bit_or(a)))).bit_and(M32)
+        xe2 := c.bit_or(c.shl(32))
+        t2 := f
+            + xe2.shr(6).bit_xor(xe2.shr(11)).bit_xor(xe2.shr(25))
+            + e.bit_xor(c.bit_and(d.bit_xor(e)))
+            + load64(kw + 8 * t + 16)
+        xa2 := g.bit_or(g.shl(32))
+        b = (b + t2).bit_and(M32)
+        f = (t2 + xa2.shr(2).bit_xor(xa2.shr(13)).bit_xor(xa2.shr(22)) + g.bit_and(hh).bit_or(a.bit_and(g.bit_or(hh)))).bit_and(M32)
+        xe3 := b.bit_or(b.shl(32))
+        t3 := e
+            + xe3.shr(6).bit_xor(xe3.shr(11)).bit_xor(xe3.shr(25))
+            + d.bit_xor(b.bit_and(c.bit_xor(d)))
+            + load64(kw + 8 * t + 24)
+        xa3 := f.bit_or(f.shl(32))
+        a = (a + t3).bit_and(M32)
+        e = (t3 + xa3.shr(2).bit_xor(xa3.shr(13)).bit_xor(xa3.shr(22)) + f.bit_and(g).bit_or(hh.bit_and(f.bit_or(g)))).bit_and(M32)
+        xe4 := a.bit_or(a.shl(32))
+        t4 := d
+            + xe4.shr(6).bit_xor(xe4.shr(11)).bit_xor(xe4.shr(25))
+            + c.bit_xor(a.bit_and(b.bit_xor(c)))
+            + load64(kw + 8 * t + 32)
+        xa4 := e.bit_or(e.shl(32))
+        hh = (hh + t4).bit_and(M32)
+        d = (t4 + xa4.shr(2).bit_xor(xa4.shr(13)).bit_xor(xa4.shr(22)) + e.bit_and(f).bit_or(g.bit_and(e.bit_or(f)))).bit_and(M32)
+        xe5 := hh.bit_or(hh.shl(32))
+        t5 := c
+            + xe5.shr(6).bit_xor(xe5.shr(11)).bit_xor(xe5.shr(25))
+            + b.bit_xor(hh.bit_and(a.bit_xor(b)))
+            + load64(kw + 8 * t + 40)
+        xa5 := d.bit_or(d.shl(32))
+        g = (g + t5).bit_and(M32)
+        c = (t5 + xa5.shr(2).bit_xor(xa5.shr(13)).bit_xor(xa5.shr(22)) + d.bit_and(e).bit_or(f.bit_and(d.bit_or(e)))).bit_and(M32)
+        xe6 := g.bit_or(g.shl(32))
+        t6 := b
+            + xe6.shr(6).bit_xor(xe6.shr(11)).bit_xor(xe6.shr(25))
+            + a.bit_xor(g.bit_and(hh.bit_xor(a)))
+            + load64(kw + 8 * t + 48)
+        xa6 := c.bit_or(c.shl(32))
+        f = (f + t6).bit_and(M32)
+        b = (t6 + xa6.shr(2).bit_xor(xa6.shr(13)).bit_xor(xa6.shr(22)) + c.bit_and(d).bit_or(e.bit_and(c.bit_or(d)))).bit_and(M32)
+        xe7 := f.bit_or(f.shl(32))
+        t7 := a
+            + xe7.shr(6).bit_xor(xe7.shr(11)).bit_xor(xe7.shr(25))
+            + hh.bit_xor(f.bit_and(g.bit_xor(hh)))
+            + load64(kw + 8 * t + 56)
+        xa7 := b.bit_or(b.shl(32))
+        e = (e + t7).bit_and(M32)
+        a = (t7 + xa7.shr(2).bit_xor(xa7.shr(13)).bit_xor(xa7.shr(22)) + b.bit_and(c).bit_or(d.bit_and(b.bit_or(c)))).bit_and(M32)
+        t += 8
     store64(h, (load64(h) + a).bit_and(M32))
     store64(h + 8, (load64(h + 8) + b).bit_and(M32))
     store64(h + 16, (load64(h + 16) + c).bit_and(M32))
@@ -230,8 +293,33 @@ fn hash_sha256_block(h int, blk int, w int, k List[int])
     store64(h + 48, (load64(h + 48) + g).bit_and(M32))
     store64(h + 56, (load64(h + 56) + hh).bit_and(M32))
 
+## SHA-256 of the `n` bytes at `src` on the CPU's SHA instructions
+## (hash_sha_hw.ail): the state is eight packed 32-bit words.
+fn hash_sha256_hw(src int, n int, out int)
+    h := alloc(32, KIND_BYTES)
+    store64(h, -4942790177982912921)
+    store64(h + 8, -6534734903820487822)
+    store64(h + 16, -7276294671082564993)
+    store64(h + 24, 6620516960021240235)
+    full := n - n % 64
+    sha_hw_blocks(h, src, full / 64)
+    rest := n - full
+    blocks := if rest < 56 then 1 else 2
+    tail := hash_zeros(128)
+    copy_bytes(tail, src + full, rest)
+    store8(tail + rest, 128)
+    hash_put_be(tail + 64 * blocks - 8, n * 8, 8)
+    sha_hw_blocks(h, tail, blocks)
+    mut i := 0
+    while i < 8
+        hash_put_be(out + 4 * i, load64(h + 8 * (i / 2)).shr(32 * (i % 2)).bit_and(M32), 4)
+        i += 1
+
 ## SHA-256 of the `n` bytes at `src`: the 32-byte digest goes to `out`.
 fn hash_sha256_raw(src int, n int, out int)
+    if sha_hw_ok() != 0
+        hash_sha256_hw(src, n, out)
+        return
     k := [
         1116352408,
         1899447441,
@@ -314,10 +402,16 @@ fn hash_sha256_raw(src int, n int, out int)
         store64(h + 8 * i, iv[i])
         i += 1
     w := alloc(512, KIND_BYTES)
+    kw := alloc(512, KIND_BYTES)
+    kp := alloc(512, KIND_BYTES)
+    i = 0
+    while i < 64
+        store64(kp + 8 * i, k[i])
+        i += 1
     full := n - n % 64
     mut off := 0
     while off < full
-        hash_sha256_block(h, src + off, w, k)
+        hash_sha256_block(h, src + off, w, kw, kp)
         off += 64
     rest := n - full
     blocks := if rest < 56 then 1 else 2
@@ -325,9 +419,9 @@ fn hash_sha256_raw(src int, n int, out int)
     copy_bytes(tail, src + full, rest)
     store8(tail + rest, 128)
     hash_put_be(tail + 64 * blocks - 8, n * 8, 8)
-    hash_sha256_block(h, tail, w, k)
+    hash_sha256_block(h, tail, w, kw, kp)
     if blocks == 2
-        hash_sha256_block(h, tail + 64, w, k)
+        hash_sha256_block(h, tail + 64, w, kw, kp)
     i = 0
     while i < 8
         hash_put_be(out + 4 * i, load64(h + 8 * i), 4)
@@ -516,26 +610,44 @@ fn hash_sha512_raw(src int, n int, out int, wide bool)
         i += 1
 
 ## std.hash.2: `sha256`, `sha384` and `sha512` as lower-case hex.
-fn hash_sha256(s str) str
+fn hash_sha256_digest(s str) int
     a := str_addr(s)
     out := alloc(32, KIND_BYTES)
     hash_sha256_raw(a + 16, load64(a), out)
-    hash_hex(out, 32)
+    out
 
-fn hash_sha384(s str) str
+fn hash_sha256(s str) str
+    hash_hex(hash_sha256_digest(s), 32)
+
+fn hash_sha256_bytes(s str) str
+    crypto_bytes_of(hash_sha256_digest(s), 32)
+
+fn hash_sha384_digest(s str) int
     a := str_addr(s)
     out := alloc(64, KIND_BYTES)
     hash_sha512_raw(a + 16, load64(a), out, false)
-    hash_hex(out, 48)
+    out
 
-fn hash_sha512(s str) str
+fn hash_sha384(s str) str
+    hash_hex(hash_sha384_digest(s), 48)
+
+fn hash_sha384_bytes(s str) str
+    crypto_bytes_of(hash_sha384_digest(s), 48)
+
+fn hash_sha512_digest(s str) int
     a := str_addr(s)
     out := alloc(64, KIND_BYTES)
     hash_sha512_raw(a + 16, load64(a), out, true)
-    hash_hex(out, 64)
+    out
+
+fn hash_sha512(s str) str
+    hash_hex(hash_sha512_digest(s), 64)
+
+fn hash_sha512_bytes(s str) str
+    crypto_bytes_of(hash_sha512_digest(s), 64)
 
 ## std.hash.2: HMAC-SHA-256 (RFC 2104) as lower-case hex.
-fn hash_hmac_sha256(key str, s str) str
+fn hash_hmac_sha256_digest(key str, s str) int
     kp := str_addr(key)
     kn := load64(kp)
     block := hash_zeros(64)
@@ -561,17 +673,28 @@ fn hash_hmac_sha256(key str, s str) str
     copy_bytes(outer + 64, digest, 32)
     mac := alloc(32, KIND_BYTES)
     hash_sha256_raw(outer, 96, mac)
-    hash_hex(mac, 32)
+    mac
+
+fn hash_hmac_sha256(key str, s str) str
+    hash_hex(hash_hmac_sha256_digest(key, s), 32)
+
+fn hash_hmac_sha256_bytes(key str, s str) str
+    crypto_bytes_of(hash_hmac_sha256_digest(key, s), 32)
 
 ## std.hash.5: HMAC-SHA-384 and HMAC-SHA-512 (RFC 2104, RFC 4231), 128-byte
 ## blocks. `wide` picks SHA-512; the tag is `hl` bytes (64 or 48) as hex.
-fn hash_hmac_wide(key str, s str, wide bool) str
+fn hash_hmac_wide(key str, s str, wide bool) int
     hl := if wide then 64 else 48
     kp := str_addr(key)
     kn := load64(kp)
     block := hash_zeros(128)
     if kn > 128
         hash_sha512_raw(kp + 16, kn, block, wide)
+        # The raw digest writes all eight words; SHA-384's tag is the first 48 bytes, so clear the rest (RFC 2104).
+        mut z := hl
+        while z < 64
+            store8(block + z, 0)
+            z += 1
     else
         copy_bytes(block, kp + 16, kn)
     sp := str_addr(s)
@@ -592,13 +715,19 @@ fn hash_hmac_wide(key str, s str, wide bool) str
     copy_bytes(outer + 128, digest, hl)
     mac := alloc(64, KIND_BYTES)
     hash_sha512_raw(outer, 128 + hl, mac, wide)
-    hash_hex(mac, hl)
+    mac
 
 fn hash_hmac_sha384(key str, s str) str
-    hash_hmac_wide(key, s, false)
+    hash_hex(hash_hmac_wide(key, s, false), 48)
 
 fn hash_hmac_sha512(key str, s str) str
-    hash_hmac_wide(key, s, true)
+    hash_hex(hash_hmac_wide(key, s, true), 64)
+
+fn hash_hmac_sha384_bytes(key str, s str) str
+    crypto_bytes_of(hash_hmac_wide(key, s, false), 48)
+
+fn hash_hmac_sha512_bytes(key str, s str) str
+    crypto_bytes_of(hash_hmac_wide(key, s, true), 64)
 
 # ---- SHA-1, MD5 and SHA-3 (std.hash.6, ADR 0959). Not for new security uses:
 # SHA-1 and MD5 are broken for collisions and exist for formats and protocols. ----
@@ -676,7 +805,7 @@ fn hash_sha1_block(h int, blk int, w int)
 
 ## std.hash.6: SHA-1 (FIPS 180-4) as lower-case hex. Broken against collisions:
 ## not for security, so the public name is `sha1_legacy`.
-fn hash_sha1_legacy(s str) str
+fn hash_sha1_legacy_digest(s str) int
     a := str_addr(s)
     src := a + 16
     n := load64(a)
@@ -706,7 +835,13 @@ fn hash_sha1_legacy(s str) str
     while i < 5
         hash_put_be(out + 4 * i, load64(h + 8 * i), 4)
         i += 1
-    hash_hex(out, 20)
+    out
+
+fn hash_sha1_legacy(s str) str
+    hash_hex(hash_sha1_legacy_digest(s), 20)
+
+fn hash_sha1_legacy_bytes(s str) str
+    crypto_bytes_of(hash_sha1_legacy_digest(s), 20)
 
 ## One 64-byte MD5 block at `blk` into the four words at `h` (RFC 1321).
 fn hash_md5_block(h int, blk int, k List[int], sh List[int])
@@ -743,7 +878,7 @@ fn hash_md5_block(h int, blk int, k List[int], sh List[int])
 
 ## std.hash.6: MD5 (RFC 1321) as lower-case hex. Broken against collisions:
 ## not for security, so the public name is `md5_legacy`.
-fn hash_md5_legacy(s str) str
+fn hash_md5_legacy_digest(s str) int
     k := [
         3614090360,
         3905402710,
@@ -903,7 +1038,13 @@ fn hash_md5_legacy(s str) str
     while i < 4
         hash_put_le(out + 4 * i, load64(h + 8 * i), 4)
         i += 1
-    hash_hex(out, 16)
+    out
+
+fn hash_md5_legacy(s str) str
+    hash_hex(hash_md5_legacy_digest(s), 16)
+
+fn hash_md5_legacy_bytes(s str) str
+    crypto_bytes_of(hash_md5_legacy_digest(s), 16)
 
 ## Keccak-f[1600] on the 25 lanes at `st` (FIPS 202); `b` is 200 bytes of scratch.
 fn hash_keccak_f(st int, b int, rc List[int], rot List[int])
@@ -953,7 +1094,7 @@ fn hash_keccak_f(st int, b int, rc List[int], rot List[int])
         r += 1
 
 ## SHA-3 with rate `rate` bytes and an `hl`-byte digest, as lower-case hex.
-fn hash_sha3(s str, rate int, hl int) str
+fn hash_sha3(s str, rate int, hl int) int
     rc := [
         1,
         32898,
@@ -1031,11 +1172,17 @@ fn hash_sha3(s str, rate int, hl int) str
         store64(st + 8 * j, load64(st + 8 * j).bit_xor(load64(tail + 8 * j)))
         j += 1
     hash_keccak_f(st, b, rc, rot)
-    hash_hex(st, hl)
+    st
 
 ## std.hash.6: SHA3-256 and SHA3-512 (FIPS 202).
 fn hash_sha3_256(s str) str
-    hash_sha3(s, 136, 32)
+    hash_hex(hash_sha3(s, 136, 32), 32)
 
 fn hash_sha3_512(s str) str
-    hash_sha3(s, 72, 64)
+    hash_hex(hash_sha3(s, 72, 64), 64)
+
+fn hash_sha3_256_bytes(s str) str
+    crypto_bytes_of(hash_sha3(s, 136, 32), 32)
+
+fn hash_sha3_512_bytes(s str) str
+    crypto_bytes_of(hash_sha3(s, 72, 64), 64)

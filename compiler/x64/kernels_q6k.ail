@@ -1,0 +1,280 @@
+## The Q6_K block-sum kernel of `out.sums_q6_k` (type.bytes.34, ADR 1350): `rt.vec_q6k` of compiler/rt/native/bdot_q.ail, whose AIL
+## body (`bk_block`) is its definition and the reference of the bit-for-bit test (tests/native/run/bytes_kquants.ail).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_q6k_kernel(name str) bool
+    name == "rt.vec_q6k"
+
+## `rt.vec_q6k(p, q, nb, out)`: for each of the `nb` (not 0) 210-byte Q6_K blocks at `p` and the 256 `i8` activations a block at
+## `q`, the 16 sums `sum((q - 32) * x)` of the groups of 16 weights as 64-bit words at `out + 128 b`. A half of a block (128
+## weights) loads `ql[0..32]` (A), `ql[32..64]` (B) and `qh[0..32]` (H); the four quarters are `A & 15 | (H << 4) & 48`,
+## `B & 15 | (H << 2) & 48`, `A >> 4 & 15 | H & 48` and `B >> 4 & 15 | (H >> 2) & 48` (bytes 0 to 63). A quarter times its 32
+## activations is `vpmaddubsw` (at most 63 * 128 * 2 = 16,128, no saturation) minus 32 times the pair sums of the activations
+## (`vpmaddubsw` with ones, shifted left 5), as words, then `vpmaddwd` with ones gives doublewords of 4 per group. Two
+## `vphaddd` levels sum the four quarters' groups to one doubleword each, lane 0 holding groups 0, 2, 4, 6 and lane 1 groups
+## 1, 3, 5, 7 of the half, which `vpunpck[lh]dq` puts in order and `vpmovsxdq` widens to the stored words.
+## ymm8 = 15 bytes, ymm9 = 48 bytes, ymm10 = one bytes, ymm11 = one words. rdi = p, rsi = q, rdx = nb, rcx = out.
+fn gen_q6k_kernel(mut a Asm, name str)
+    if name != "rt.vec_q6k"
+        unreachable("x64: no kernel {name}")
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(8, RAX)
+    a.vpbroadcastq(8, 8)
+    a.mov_ri(RAX, 3472328296227680304)
+    a.vmovq_xr(9, RAX)
+    a.vpbroadcastq(9, 9)
+    a.mov_ri(RAX, 72340172838076673)
+    a.vmovq_xr(10, RAX)
+    a.vpbroadcastq(10, 10)
+    a.mov_ri(RAX, 281479271743489)
+    a.vmovq_xr(11, RAX)
+    a.vpbroadcastq(11, 11)
+    top := a.label()
+    a.bind(top)
+    for h in 0..2
+        a.vmovdqu_rm(1, 4, at(RDI, 64 * h))
+        a.vmovdqu_rm(1, 5, at(RDI, 64 * h + 32))
+        a.vmovdqu_rm(1, 6, at(RDI, 128 + 32 * h))
+        for qt in 0..4
+            # ymm7 = the quarter's weights as bytes 0 to 63
+            src := if qt % 2 == 0 then 4 else 5
+            if qt < 2
+                a.vpand(1, 7, src, 8)
+            else
+                a.vpsrlw_i(1, 7, src, 4)
+                a.vpand(1, 7, 7, 8)
+            if qt == 0
+                a.vpsllw_i(1, 12, 6, 4)
+            elif qt == 1
+                a.vpsllw_i(1, 12, 6, 2)
+            elif qt == 2
+                a.vmovdqa_rr(1, 12, 6)
+            else
+                a.vpsrlw_i(1, 12, 6, 2)
+            a.vpand(1, 12, 12, 9)
+            a.vpor(1, 7, 7, 12)
+            # the quarter's activations
+            a.vmovdqu_rm(1, 13, at(RSI, 128 * h + 32 * qt))
+            a.vpmaddubsw(1, 7, 7, 13)
+            a.vpmaddubsw(1, 13, 10, 13)
+            a.vpsllw_i(1, 13, 13, 5)
+            a.vpsubw(1, 7, 7, 13)
+            a.vpmaddwd(1, qt, 7, 11)
+        a.vphaddd(1, 0, 0, 1)
+        a.vphaddd(1, 2, 2, 3)
+        a.vphaddd(1, 0, 0, 2)
+        a.vextracti128_i(1, 0, 1)
+        a.vpunpckldq(0, 2, 0, 1)
+        a.vpunpckhdq(0, 3, 0, 1)
+        a.vpmovsxdq_r(1, 2, 2)
+        a.vpmovsxdq_r(1, 3, 3)
+        a.vmovdqu_mr(1, at(RCX, 64 * h), 2)
+        a.vmovdqu_mr(1, at(RCX, 64 * h + 32), 3)
+    a.alu_ri("add", RDI, 210)
+    a.alu_ri("add", RSI, 256)
+    a.alu_ri("add", RCX, 128)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, top)
+    a.vzeroupper()
+    a.ret()
+
+## The kernels of `out.block_q6_k` (type.bytes.35): `rt.vec_mq6k` of compiler/rt/native/bmq.ail.
+pub fn is_mq6k_kernel(name str) bool
+    name == "rt.vec_mq6k" or name == "rt.vec_mq6k_dp"
+
+## The unsigned 6-bit weights of the 256 columns of the Q6_K block at `r10` as bytes at rsp + 0 .. 255 in column order
+## (`gen_q6k_kernel`'s quarters). ymm15 = 15 bytes, ymm14 = 48 bytes; uses ymm4 to ymm8.
+fn mq6k_row(mut a Asm)
+    for h in 0..2
+        a.vmovdqu_rm(1, 4, at(R10, 64 * h))
+        a.vmovdqu_rm(1, 5, at(R10, 64 * h + 32))
+        a.vmovdqu_rm(1, 6, at(R10, 128 + 32 * h))
+        for qt in 0..4
+            src := if qt % 2 == 0 then 4 else 5
+            if qt < 2
+                a.vpand(1, 7, src, 15)
+            else
+                a.vpsrlw_i(1, 7, src, 4)
+                a.vpand(1, 7, 7, 15)
+            if qt == 0
+                a.vpsllw_i(1, 8, 6, 4)
+            elif qt == 1
+                a.vpsllw_i(1, 8, 6, 2)
+            elif qt == 2
+                a.vmovdqa_rr(1, 8, 6)
+            else
+                a.vpsrlw_i(1, 8, 6, 2)
+            a.vpand(1, 8, 8, 14)
+            a.vpor(1, 7, 7, 8)
+            a.vmovdqu_mr(1, at(RSP, 128 * h + 32 * qt), 7)
+
+## `mq6k_body` with AVX-VNNI (`rt.vec_mq6k_dp`): `vpdpbusd` adds the four products of a lane's token (the unsigned weights
+## first, the activations second) into the doubleword lane directly, so there are no word sums and no `vpmaddwd`. A group's
+## accumulator starts at the negated `32 * sum(x)` of the frame, which the first pass makes with `vpdpbusd` against 32 bytes
+## (ymm13). ymm13 = 32 bytes, ymm14 = 48 bytes, ymm15 = 15 bytes.
+fn mq6k_dp_body(mut a Asm, l int, nch int, tw int)
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    for g in 0..16
+        for tc in 0..nch
+            a.vpxor(l, 0, 0, 0)
+            for k in 0..4
+                a.vpdpbusd_m(l, 0, 13, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
+            a.vpxor(l, 1, 1, 1)
+            a.vpsubd(l, 0, 1, 0)
+            a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
+    a.mov_rr(R10, RDI)
+    a.mov_rr(R11, RDX)
+    a.mov_rm(R8, at(RSP, 1280))
+    a.bind(rowtop)
+    mq6k_row(mut a)
+    for g in 0..16
+        for tc in 0..nch
+            a.vmovdqu_rm(l, 2 + tc, at(RSP, 256 + 64 * g + 32 * tc))
+        for k in 0..4
+            a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
+            for tc in 0..nch
+                a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
+        for tc in 0..nch
+            o := 8 * tw * g + 64 * tc
+            a.vpmovsxdq_r(1, 4, 2 + tc)
+            a.vmovdqu_mr(1, at(R11, o), 4)
+            if l == 1
+                a.vextracti128_i(5, 2 + tc, 1)
+                a.vpmovsxdq_r(1, 5, 5)
+                a.vmovdqu_mr(1, at(R11, o + 32), 5)
+    mq6k_next(mut a, rowtop, top, tw)
+
+## The next row, then the next super-block of the activations; the end of the kernel.
+fn mq6k_next(mut a Asm, rowtop int, top int, tw int)
+    a.alu_rm("add", R10, at(RSP, 1288))
+    a.alu_rm("add", R11, at(RSP, 1296))
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, 210)
+    a.alu_ri("add", RDX, 128 * tw)
+    a.alu_rm("add", RSI, at(RSP, 1304))
+    a.alu_mi("sub", at(RSP, 1312), 1)
+    a.jcc(CC_NE, top)
+    a.alu_ri("add", RSP, 1344)
+    a.vzeroupper()
+    a.ret()
+
+## The body for `tw` tokens: `l` 0 (xmm, 4 tokens) or 1 (ymm), `nch` chunks of 8 tokens (1 or 2). The activation block of a
+## super-block holds column quad `cq` of token `t` at `x + (cq * tw + t) * 4`. A group of 16 columns is four quads; the sum
+## of a group is `sum(q * x) - 32 * sum(x)`, the second made once a super-block (frame rsp + 256 + 64 g + 32 tc, negated).
+fn mq6k_body(mut a Asm, l int, nch int, tw int)
+    top := a.label()
+    rowtop := a.label()
+    a.bind(top)
+    for g in 0..16
+        for tc in 0..nch
+            for k in 0..4
+                x := at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc)
+                if k == 0
+                    a.vpmaddubsw_m(l, 0, 13, x)
+                else
+                    a.vpmaddubsw_m(l, 1, 13, x)
+                    a.vpaddw(l, 0, 0, 1)
+            a.vpmaddwd(l, 0, 0, 12)
+            a.vpslld_i(l, 0, 0, 5)
+            a.vpxor(l, 1, 1, 1)
+            a.vpsubd(l, 0, 1, 0)
+            a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
+    a.mov_rr(R10, RDI)
+    a.mov_rr(R11, RDX)
+    a.mov_rm(R8, at(RSP, 1280))
+    a.bind(rowtop)
+    mq6k_row(mut a)
+    for g in 0..16
+        for tc in 0..nch
+            for pair in 0..2
+                for k in 0..2
+                    cq := 4 * g + 2 * pair + k
+                    a.vpbroadcastd_m(l, 4, at(RSP, 4 * cq))
+                    x := at(RSI, (cq * tw) * 4 + 32 * tc)
+                    if k == 0
+                        a.vpmaddubsw_m(l, 5, 4, x)
+                    else
+                        a.vpmaddubsw_m(l, 6, 4, x)
+                        a.vpaddw(l, 5, 5, 6)
+                a.vpmaddwd(l, 5, 5, 12)
+                if pair == 0
+                    a.vpaddd_m(l, 2 + tc, 5, at(RSP, 256 + 64 * g + 32 * tc))
+                else
+                    a.vpaddd(l, 2 + tc, 2 + tc, 5)
+        for tc in 0..nch
+            o := 8 * tw * g + 64 * tc
+            a.vpmovsxdq_r(1, 4, 2 + tc)
+            a.vmovdqu_mr(1, at(R11, o), 4)
+            if l == 1
+                a.vextracti128_i(5, 2 + tc, 1)
+                a.vpmovsxdq_r(1, 5, 5)
+                a.vmovdqu_mr(1, at(R11, o + 32), 5)
+    a.alu_rm("add", R10, at(RSP, 1288))
+    a.alu_rm("add", R11, at(RSP, 1296))
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, rowtop)
+    a.alu_ri("add", RDI, 210)
+    a.alu_ri("add", RDX, 128 * tw)
+    a.alu_rm("add", RSI, at(RSP, 1304))
+    a.alu_mi("sub", at(RSP, 1312), 1)
+    a.jcc(CC_NE, top)
+    a.alu_ri("add", RSP, 1344)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_mq6k(p, x, d, nb, rows, tw)` (rdi, rsi, rdx, rcx, r8, r9; `tw` 4, 8 or 16): for each of the `nb` 210-byte
+## super-blocks and the `rows` rows, the 16 group sums of every token (lane) at `d + 8 * (((r * nb + b) * 16 + g) * tw + l)`.
+## The row's weights are unpacked once to bytes in the frame; four columns are broadcast (`vpbroadcastd`) against the `tw * 4`
+## activation bytes of the same columns (`vpmaddubsw`, the unsigned weights first, a pair at most 63 * 128 * 2), two quads are
+## added in words (at most 32,256) and widened with `vpmaddwd` by ones into the doubleword lanes that start at the negated
+## `32 * sum(x)` of the group. Frame: weights 256 bytes, the negated activation sums 1,024, then rows, row stride, output
+## row stride, activation block stride and blocks left. ymm12 = one words, ymm13 = one bytes, ymm14 = 48 bytes, ymm15 = 15 bytes.
+pub fn gen_mq6k_kernel(mut a Asm, name str)
+    if not is_mq6k_kernel(name)
+        unreachable("x64: no kernel {name}")
+    dp := name == "rt.vec_mq6k_dp"
+    a.alu_ri("sub", RSP, 1344)
+    a.mov_mr(at(RSP, 1280), R8)
+    a.mov_mr(at(RSP, 1312), RCX)
+    a.imul_rri(RAX, RCX, 210)
+    a.mov_mr(at(RSP, 1288), RAX)
+    a.mov_rr(RAX, RCX)
+    a.imul_rr(RAX, R9)
+    a.shift_ri("shl", RAX, 7)
+    a.mov_mr(at(RSP, 1296), RAX)
+    a.mov_rr(RAX, R9)
+    a.shift_ri("shl", RAX, 8)
+    a.mov_mr(at(RSP, 1304), RAX)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_ri(RAX, 3472328296227680304)
+    a.vmovq_xr(14, RAX)
+    a.vpbroadcastq(14, 14)
+    a.mov_ri(RAX, if dp then 2314885530818453536 else 72340172838076673)
+    a.vmovq_xr(13, RAX)
+    a.vpbroadcastq(13, 13)
+    a.mov_ri(RAX, 281479271743489)
+    a.vmovq_xr(12, RAX)
+    a.vpbroadcastq(12, 12)
+    l16 := a.label()
+    l8 := a.label()
+    a.alu_ri("cmp", R9, 16)
+    a.jcc(CC_E, l16)
+    a.alu_ri("cmp", R9, 8)
+    a.jcc(CC_E, l8)
+    mq6k_pick(mut a, dp, 0, 1, 4)
+    a.bind(l8)
+    mq6k_pick(mut a, dp, 1, 1, 8)
+    a.bind(l16)
+    mq6k_pick(mut a, dp, 1, 2, 16)
+
+fn mq6k_pick(mut a Asm, dp bool, l int, nch int, tw int)
+    if dp
+        mq6k_dp_body(mut a, l, nch, tw)
+    else
+        mq6k_body(mut a, l, nch, tw)

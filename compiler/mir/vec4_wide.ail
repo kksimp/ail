@@ -1,0 +1,58 @@
+## The byte-lane ops of `std.lane` that `split_vec4` (vec4.ail) cannot split with one operation per half
+## (ADR 1332, lane C). `lmaddubs`, `lmaddwd`, `ldot4` and the `l*` ops that work within a lane do split that way.
+##
+## - `lpack w0 w1 w2 w3`: `lpack w0 w1` for the low half and `lpack w2 w3` for the high one;
+## - `lext a`: of the low half for lane 0 and 1, of the high half (`imm - 2`) for lane 2 and 3;
+## - `lwiden a`, `imm` bit 0 selecting the low or high half `h` of `a`: the sixteen 16-bit lanes are the low
+##   result (the first eight bytes of `h`, `imm` bit 2 clear) and the high result (the last eight, bit 2 set);
+## - `lhsum a`: the sums of the two halves added;
+## - `lhsum8 a0 .. a7`: `lhsum4` of `a0` to `a3` (both halves of each, `lo0 hi0 lo1 hi1 ..`) for the low result
+##   and of `a4` to `a7` for the high one.
+
+## Whether `op` is split by `split_lane`.
+fn is_lane_split(op str) bool
+    op == "lpack" or op == "lext" or op == "lwiden" or op == "lhsum" or op == "lhsum8"
+
+fn split_lane(was List[bool], mut g Func, mut out List[Inst], mut upper Map[int, int], i Inst)
+    match i.op
+        "lpack" =>
+            g.vals[i.dst] = Ty.Vec2
+            out.push(inst(i.dst, "lpack", [i.arg(0), i.arg(1)]))
+            hd := vec4_half(mut g, mut upper, i.dst)
+            out.push(inst(hd, "lpack", [i.arg(2), i.arg(3)]))
+        "lext" =>
+            mut half := i.arg(0)
+            if i.imm >= 2
+                half = vec4_use(was, mut g, mut upper, i.arg(0))
+            mut e := inst(i.dst, "lext", [half])
+            e.imm = i.imm.bit_and(1)
+            out.push(e)
+        "lwiden" =>
+            mut s := i.arg(0)
+            if i.imm.bit_and(1) == 1
+                s = vec4_use(was, mut g, mut upper, i.arg(0))
+            g.vals[i.dst] = Ty.Vec2
+            mut lo := inst(i.dst, "lwiden", [s])
+            lo.imm = i.imm.bit_and(2)
+            out.push(lo)
+            hd := vec4_half(mut g, mut upper, i.dst)
+            mut hi := inst(hd, "lwiden", [s])
+            hi.imm = i.imm.bit_and(2) + 4
+            out.push(hi)
+        "lhsum" =>
+            hs := vec4_use(was, mut g, mut upper, i.arg(0))
+            t1 := vec4_val(mut g, Ty.Int)
+            out.push(inst(t1, "lhsum", [i.arg(0)]))
+            t2 := vec4_val(mut g, Ty.Int)
+            out.push(inst(t2, "lhsum", [hs]))
+            # Four lanes of 32 bits each: no overflow.
+            out.push(inst(i.dst, "add", [t1, t2]))
+        _ =>
+            g.vals[i.dst] = Ty.Vec2
+            mut ops := List[int]()
+            for k in 0..8
+                ops.push(i.arg(k))
+                ops.push(vec4_use(was, mut g, mut upper, i.arg(k)))
+            out.push(inst(i.dst, "lhsum4", ops[0..8]))
+            hd := vec4_half(mut g, mut upper, i.dst)
+            out.push(inst(hd, "lhsum4", ops[8..16]))

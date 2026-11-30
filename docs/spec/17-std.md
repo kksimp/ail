@@ -15,22 +15,27 @@ failures are values (ADR 0157). There is no string-typed shell.
 under the name `NAME`, or under `d` with `use std.NAME as d` (`mod.use.1`).
 The modules built into the compiler are `compress`, `crypto`, `env`, `fs`,
 `hash`, `hw`, `io`, `mem`, `net`, `os`, `path`, `proc`, `random`, `regex`,
-`task`, `tensor`, `time`, `tz` and `ui`. The modules written in AIL are
-`std.app`, `std.args`, `std.attach`, `std.audio`, `std.bigint`, `std.csv`,
-`std.file`, `std.gfx`, `std.kv`, `std.log`, `std.mcp`, `std.net.http`,
-`std.screen`, `std.term`, `std.test`, `std.time.date`, `std.toml`,
-`std.yaml` and the submodules in the index below; they are imported by their
-whole path (`use std.time.date`) and used under the last name (`date`).
+`task`, `tensor`, `time`, `tz` and `ui`.
+The modules written in AIL are `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`,
+`std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`,
+`std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`,
+`std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`,
+`std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.net.http`, `std.oauth2`, `std.ordcoll`,
+`std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`,
+`std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`,
+`std.time.date`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`,
+`std.xml` and `std.yaml`, and the submodules in the index below; they are imported by their whole
+path (`use std.time.date`) and used under the last name (`date`).
 Those in the index below need no `use` either (`std.use.4`).
 The full set of import paths, which the compiler's module list
 (`AIL_STD_MODULES`) holds, and the name each is used under:
 
 | Import path | Used as |
 |---|---|
-| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.bigint`, `std.csv`, `std.file`, `std.gfx`, `std.kv`, `std.log`, `std.mcp`, `std.screen`, `std.term`, `std.test`, `std.toml`, `std.yaml` | the last name (`csv`) |
+| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
-| `std.media.webm`, `std.video.vp9`, `std.audio.opus` | `webm`, `vp9`, `opus` |
-| `std.attach.serve`, `std.audio.device`, `std.gfx.host`, `std.gfx.watch`, `std.net.jar`, `std.screen.pixels`, `std.screen.cells`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
+| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
 compile-time error that lists the modules. *(ADR 0157, ADR 1126)*
@@ -41,24 +46,85 @@ One line per module: what it is for, and the rules that define it. `ail ask
 std WORDS` finds a function by what it does, and `ail card std.NAME` prints
 its signatures.
 
+**Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
+and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
+`std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.graphql`,
+`std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
+`std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
+`std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
+`std.net.web`, `std.net.websocket`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
+`std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
+`std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm` and `std.xml`. The signing,
+key exchange and authenticated encryption of `std.crypto` (`std.crypto.5` to `std.crypto.11`) and the TLS
+server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and unaudited ([ADR
+1305](../decisions/1305-experimental-std-modules.md)).
+
 | Module | For | Rules |
 |---|---|---|
-| `fs`, `file`, `kv` | files, streaming files, a key-value file | `std.fs`, `std.file`, `std.kv` |
+| `fs`, `file`, `kv`, `db` | files, streaming files, a key-value file, an SQL database | `std.fs`, `std.file`, `std.kv`, `std.db` (PostgreSQL and MySQL clients: [std-postgres.md](std-postgres.md), [std-mysql.md](std-mysql.md)) (a PostgreSQL client: [std-postgres.md](std-postgres.md)) |
+| `redis` | a Redis client: RESP2 and RESP3, typed commands, pipelines, pub/sub, a pool (`use std.db.redis`) | [std-redis.md](std-redis.md) |
 | `env`, `path`, `os`, `proc` | environment, paths, signals, processes | `std.env`, `std.path`, `std.os`, `std.proc` |
 | `hash`, `crypto`, `compress`, `bigint` | digests, keys, zip and gzip, big integers | `std.hash`, `std.crypto`, `std.compress`, `std.bigint` |
 | `io`, `log`, `args`, `term`, `test` | standard streams, logging, flags, terminal, test fixtures | `std.io`, `std.log`, `std.args`, `std.term`, `test.stub` ([19](19-testing.md)) |
-| `net`, `net.http`, `mcp` | TCP, TLS, HTTP, tool servers | `std.net`, [std-net-http.md](std-net-http.md), `std.mcp` |
+| `net`, `net.http`, `net.smtp`, `mcp` | TCP, TLS, HTTP, routing, mail, tool servers | `std.net`, [std-net-http.md](std-net-http.md), [std-net-smtp.md](std-net-smtp.md), `std.mcp` |
+| `net.web` | cookies, sessions, CSRF, CORS, file uploads | [std-net-web.md](std-net-web.md) |
+| `net`, `net.http`, `mcp` | TCP, TLS, HTTP, HTTP/2 server, routing, tool servers | `std.net`, [std-net-http.md](std-net-http.md), [std-net-http2.md](std-net-http2.md) (`use std.net.http2`), `std.mcp` |
+| `net`, `net.http`, `net.imap`, `mcp` | TCP, TLS, HTTP, routing, mail reading, tool servers | `std.net`, [std-net-http.md](std-net-http.md), [std-net-imap.md](std-net-imap.md), `std.mcp` |
+| `net`, `net.http`, `net.imap`, `net.smtp`, `mcp` | TCP, TLS, HTTP, routing, mail, tool servers | `std.net`, [std-net-http.md](std-net-http.md), [std-net-imap.md](std-net-imap.md), [std-net-smtp.md](std-net-smtp.md), `std.mcp` |
 | `time`, `time.date`, `tz`, `random` | clock, calendar, zones, randomness | `std.time`, `std.date`, `std.tz`, `std.random` |
-| `csv`, `toml`, `yaml`, `regex`, `Json` | text formats and patterns | `std.csv`, `std.toml`, `std.yaml`, [std-regex.md](std-regex.md), [std-json.md](std-json.md) |
+| `csv`, `toml`, `yaml`, `xml`, `feed`, `html`, `ini`, `markdown`, `regex`, `Json` | text formats and patterns | `std.csv`, [std-feed.md](std-feed.md), `std.toml`, `std.yaml`, [std-xml.md](std-xml.md), [std-html.md](std-html.md), [std-ini.md](std-ini.md), [std-markdown.md](std-markdown.md), [std-regex.md](std-regex.md), [std-json.md](std-json.md) |
+| `cbor`, `msgpack` | binary formats into and out of `Json` | [std-cbor.md](std-cbor.md), [std-msgpack.md](std-msgpack.md) |
+| `csv`, `toml`, `yaml`, `xml`, `feed`, `ini`, `graphql`, `regex`, `Json` | text formats and patterns | `std.csv`, [std-feed.md](std-feed.md), `std.toml`, `std.yaml`, [std-xml.md](std-xml.md), [std-ini.md](std-ini.md), [std-graphql.md](std-graphql.md), [std-regex.md](std-regex.md), [std-json.md](std-json.md) |
+| `csv`, `toml`, `yaml`, `xml`, `html`, `ini`, `markdown`, `regex`, `Json` | text formats and patterns | `std.csv`, `std.toml`, `std.yaml`, [std-xml.md](std-xml.md), [std-html.md](std-html.md), [std-ini.md](std-ini.md), [std-markdown.md](std-markdown.md), [std-regex.md](std-regex.md), [std-json.md](std-json.md) |
+| `textwrap` | display width, wrap, indent, aligned tables, natural sort | [std-textwrap.md](std-textwrap.md) |
+| `textdiff` | line, patience and word diffs, unified patches, edit distance | [std-textdiff.md](std-textdiff.md) |
+| `decimal` | exact base-10 numbers for money, rounding modes | [std-decimal.md](std-decimal.md) |
+| `cron` | cron expressions: parse, next and previous firing, time zones | [std-cron.md](std-cron.md) |
+| `ordcoll` | ordered map and set (floor, ceiling, range), indexed priority queue with decrease-key | [std-ordcoll.md](std-ordcoll.md) |
+| `humanize` | thousands separators and decimal marks for five locales, percentages, compact numbers, byte sizes, ordinals, relative times | [std-humanize.md](std-humanize.md) |
+| `oauth2` | OAuth 2.0 client: PKCE, code, client credentials, refresh, device flow | [std-oauth2.md](std-oauth2.md) |
+| `qr` | QR codes: encode text or bytes, matrix, text art, SVG | [std-qr.md](std-qr.md) |
+| `semver` | versions and version ranges | [std-semver.md](std-semver.md) |
+| `lru` | bounded least-recently-used and expiring caches | [std-lru.md](std-lru.md) |
+| `tar` | tar archives, plain and gzipped | [std-tar.md](std-tar.md) |
+| `jwt` | signed tokens (JWS): HMAC, hooks for EdDSA and ES256, claims checks (unaudited) | [std-jwt.md](std-jwt.md) |
+| `resilience` | retry with backoff, circuit breaker, deadlines | [std-resilience.md](std-resilience.md) |
+| `barcode` | 1D barcodes: Code 128, Code 39, EAN-13, UPC-A, 2 of 5; widths, decode, text art, SVG | [std-barcode.md](std-barcode.md) |
+| `wasm` | WebAssembly binary modules: read, check, write | [std-wasm.md](std-wasm.md) |
+| `protobuf` | Protocol Buffers wire format, `.proto` schemas, typed messages as `Json` | [std-protobuf.md](std-protobuf.md) |
+| `stats` | mean, median, stdev, percentile, histogram | [std-stats.md](std-stats.md) |
+| `throttle` | token bucket, sliding-window limiter, paced channels | [std-throttle.md](std-throttle.md) |
+| `bitset`, `bloom` | dense bit sets, Bloom filters | [std-bitset.md](std-bitset.md), [std-bloom.md](std-bloom.md) |
+| `encoding` | WHATWG text encodings: decode and encode Shift_JIS, GBK, Big5, EUC-JP, EUC-KR, ISO-8859-x, windows-125x, UTF-16; streaming decoder | [std-encoding.md](std-encoding.md) |
+| `jobs` | background job queue: workers, priorities, delays, retries, recurring jobs | [std-jobs.md](std-jobs.md) |
+| `sqlite` | rows of SQLite 3 database files: tables, rowids, indexes (no SQL) | [std-sqlite.md](std-sqlite.md) |
+| `url` | URLs: parse, resolve, percent-encoding, queries | [std-url.md](std-url.md) |
+| `validate` | email, IDNA and Punycode, E.164 phone, IP and CIDR, host names, Luhn and card numbers | [std-validate.md](std-validate.md) |
+| `uuid`, `base32`, `base58` | UUIDs v4 and v7; Base32 and Base58 text for bytes | [std-uuid.md](std-uuid.md), [std-base32.md](std-base32.md), [std-base58.md](std-base58.md) |
+| `template` | text templates: `{{name}}`, `#each`, `#if`, HTML escaping on by default | [std-template.md](std-template.md) |
+| `net.sse` | Server-Sent Events: server streams and a reconnecting client | [std-sse.md](std-sse.md) |
+| `unicode` | normalization (NFC, NFD), case folding, grapheme clusters, display width, line and word breaking | [std-unicode.md](std-unicode.md) |
+| `i18n` | message catalogs: `.po`, `.mo`, JSON, plural rules, fallback, `{name}` holes | [std-i18n.md](std-i18n.md) |
+| `cloud.s3` | S3-compatible object storage: SigV4, get/put/list, multipart, presigned URLs | [std-cloud-s3.md](std-cloud-s3.md) |
 | `tensor`, `mem`, `hw` | arrays of numbers, memory for C, fences | `std.tensor`, `std.mem`, [13](13-unsafe.md), [14](14-ffi.md) |
 | `ui`, `app`, `gfx`, `screen`, `audio`, `attach` | windows, apps, graphics, sound, agent control | `std.ui`, [std-app.md](std-app.md), [std-gfx.md](std-gfx.md), [std-screen.md](std-screen.md), [std-audio.md](std-audio.md), [std-attach.md](std-attach.md) |
 | `webm`, `vp9`, `opus` | media formats | [std-webm.md](std-webm.md), [std-vp9.md](std-vp9.md), [std-opus.md](std-opus.md) |
+| `image`, `imageops`, `png` | an RGBA8 image; resize, crop, rotate, composite and draw on it; PNG decode and encode, APNG animation | [std-image.md](std-image.md), [std-imageops.md](std-imageops.md), [std-png.md](std-png.md) |
+| `jpeg` | JPEG decode (baseline, progressive) and EXIF orientation | [std-jpeg.md](std-jpeg.md) |
 | `Heap`, `Deque`, `Grid` | collections in the prelude, no `use` | `type.heap`, `type.deque` ([04](04-types.md)) |
 
 **std.use.2** — A standard module's functions and types are referred to by
 qualified name, `fs.read_text(path)` and `fs.IoError` (`mod.use.2`). A
 module is not a value, and naming a function or type the
-module doesn't have is a compile-time error. *(ADR 0157)*
+module doesn't have is a compile-time error. When the name is another
+library's spelling of a standard function that takes the same arguments
+(`fs.mkdir` for `fs.make_dir`, `json.loads` for `parse_json`, `yaml.load` for
+`yaml.parse`), the diagnostic's fix is the rename and it is certain
+(`fix.auto.1`). When the AIL form differs in shape or unit (`fs.is_dir`,
+`time.sleep`, `random.choice`, `math.sqrt`), the help names the form and
+nothing is rewritten. The help for an unknown item of a standard module lists
+the module's `pub` items, functions first. *(ADR 0157, ADR 1357)*
 
 **std.use.3** — Two imports in one file MUST NOT make modules available under
 the same name. A local may reuse the name of a module imported with `use`; it
@@ -75,8 +141,10 @@ declares a type, trait, function or constant with its name, or the file
 imports something else under it. A local with the name hides the module to
 the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
-not in the index (`std.attach.serve`, `std.audio.device`, `std.gfx.host`, `std.gfx.watch`,
-`std.net.jar`, `std.screen.pixels`, `std.screen.cells`, `std.screen.view`,
+not in the index (`std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
+`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`,
+`std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
+`std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
 *(ADR 0277, ADR 1126)*
 
@@ -158,10 +226,13 @@ starts with a separator is everywhere. In a component, `*` matches any run of
 characters and `?` exactly one, and neither matches a leading `.` unless
 the component starts with `.`; any other character matches itself. A whole
 component `**` matches zero or more directories (not starting with `.`),
-and a trailing `**` matches everything below. A pattern starting with `/`
+and a trailing `**` matches everything below. A component with `*` or `?`
+goes through a link to a directory, as a literal one does; `**` does not. A
+pattern that ends in `/` matches directories only (links to one included),
+returned without the `/`. A pattern starting with `/`
 is absolute; otherwise paths are relative to the working directory and are
 returned without a leading `./`. Directories that can't be read are
-skipped, so `glob` never fails. *(ADR 0281)*
+skipped, so `glob` never fails. *(ADR 0281, ADR 1362)*
 
 **std.fs.10** — `metadata(path str) Metadata ! IoError` returns
 `struct Metadata { size int, modified_ms int, is_dir bool }`: the size in
@@ -184,7 +255,8 @@ For `rename` and `copy`, a failure's
 
 **std.fs.13** — `read_bytes(path str) bytes ! IoError` reads the whole file
 as `bytes`, whatever it holds. It fails as `read_text` does, and never because
-of the contents. *(ADR 0415)*
+of the contents. A regular file of any size is read into one allocation of its
+size. *(ADR 0415)*
 
 **std.fs.14** — `write_bytes(path str, data bytes) ! IoError` writes `data`
 to the file, creating it or replacing its contents; `append_bytes(path str,
@@ -222,7 +294,8 @@ above. A program that reads `other` gets the path and the kind, not the OS text.
 **std.fs.23** — `scan(root str, same_device bool) Scan ! IoError` walks the
 tree below `root` once and returns `struct Scan { entries List[Entry], skipped
 List[str] }`, with `struct Entry { path str, size int, alloc int, modified_ms
-int, inode int, device int, links int, is_dir bool, is_link bool }`. It lists
+int, inode int, device int, links int, is_dir bool, is_link bool, mode int }`
+(`mode`: std.fs.50). It lists
 every file, directory and link below `root` (not `root` itself) in pre-order,
 each directory's names sorted by bytes, each `path` being `root` joined with
 the path below it (`path.join`). Links are not followed: an entry that is a
@@ -282,6 +355,143 @@ use std.fs
 fn main() !
     log := fs.map("big.log")?                 # no read yet
     print(log.find(b"ERROR"))                 # pages in what the search touches
+```
+
+**std.fs.42** — `will_need(view bytes, at int, n int)` asks the system to page in the `n` bytes of `view` from
+index `at` before the program touches them, for a `view` that `map` (`std.fs.36`) returned: `madvise` with
+`MADV_WILLNEED` on Linux and macOS (the range widened to whole pages). A range outside the view is clipped,
+and an `n` that is not positive or a range with nothing in it does nothing. It has no result and never changes what the view
+holds, so a program's output does not depend on it; the system may ignore it, and on Windows it does nothing. On
+bytes that are not a view it is harmless. It is experimental in 0.3 (`std.fs.42` may change in a minor release). *(ADR 1331)*
+
+```ail norun rules=std.fs.42
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?
+    fs.will_need(w, 0, w.len())               # start reading the whole file
+    fs.will_need(w, 4096, 1048576)            # or one tensor's pages
+    print(w[0])
+```
+
+**std.fs.43** — `drop(view bytes, at int, n int)` lets the system take the pages of the range out of memory
+(`madvise` with `MADV_DONTNEED`): the mapping is private and read-only, so a page touched again is read from the
+file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
+memory (`mlock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
+(`munlock`). The range is clipped to the view and widened to whole pages as in `std.fs.42`, and an empty range
+does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
+error; on Windows `lock` and `unlock` fail with kind `other` and `drop` does nothing. None changes what a view
+holds. They need `fs` like the other `fs` functions and are experimental in 0.3. *(ADR 1331)*
+
+```ail norun rules=std.fs.43
+use std.fs
+
+fn main() !
+    w := fs.map("model.bin")?
+    fs.lock(w, 0, 1048576)?                   # keep the first MiB resident
+    fs.drop(w, 1048576, 4194304)              # let the next 4 MiB go
+    fs.unlock(w, 0, 1048576)?
+    print(w[0])
+```
+
+**std.fs.44** — `unmap(view bytes)` releases a view that `map` returned: its file pages and its hold on the file
+go, so a server that maps files as they come and go does not keep them. The view's length stays readable, but every
+copy of the `bytes` is unusable afterwards: reading an element of it faults and ends the program (the address range
+stays reserved with no access, not freed for reuse, so nothing is ever read or written wrongly). A second `unmap` of
+the same view, and an `unmap` of a `bytes` that is not a view (`read_bytes`, a literal), do nothing. On Windows
+it does nothing. It is experimental in 0.3. *(ADR 1331)*
+
+```ail norun rules=std.fs.44
+use std.fs
+
+fn main() !
+    cache := fs.map("prefix.cache")?
+    print(cache[0])
+    fs.unmap(cache)                           # `cache` must not be read again
+```
+
+**std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
+must `fd_close`; it is the primitive under `std.file`, which a program normally uses instead. `mode` 0 opens for
+reading, 1 creates the file or empties it, 2 creates it if missing and writes in place (nothing is emptied), 3 creates
+it if missing and adds at the end. A `mode` outside 0 to 3 traps. Failures are those of `read_range` and `write_bytes`
+(`not_found`, `permission`, `is_dir`). It acts the same on macOS, Linux and Windows. *(ADR 1341)*
+
+**std.fs.46** — `fd_read(fd int, path str, off int, len int) bytes ! IoError` returns up to `len` bytes of the file
+from byte `off`: fewer at the end of the file, none past it. It never allocates more than the file holds, and the
+result is a fresh `bytes`. A negative `off` or `len` traps. `path` only names the file in a failure. *(ADR 1341)*
+
+**std.fs.47** — `fd_write(fd int, path str, off int, data bytes) ! IoError` writes all of `data` at byte `off`; a
+negative `off` writes at the descriptor's own position, which for `mode` 3 is the end of the file. *(ADR 1341)*
+
+**std.fs.48** — `fd_close(fd int)` releases the descriptor and cannot fail. A second use of the descriptor is a
+program error; `std.file` never makes one. *(ADR 1341)*
+
+**std.fs.49** — *(experimental)* `fd_read_into(fd int, path str, off int, buf List[u8], n int) int ! IoError` reads up to `n`
+bytes from byte `off` into `buf`, which then holds exactly what was read (empty at the end of the file), and returns the
+count. `buf` keeps its capacity and grows only when it is smaller than what the file can give; a file is never read past its
+size. A negative `off` or `n` traps. `path` only names the file in a failure. *(ADR 1345)*
+
+```ail norun rules=std.fs.49
+use std.fs
+
+fn main() !
+    fd := fs.fd_open("in.bin", 0)?
+    mut buf := List[u8]()
+    n := fs.fd_read_into(fd, "in.bin", 0, buf, 4096)?
+    print("{n} {buf.len()}")
+    fs.fd_close(fd)
+```
+
+```ail norun rules=std.fs.45,std.fs.46,std.fs.47,std.fs.48
+use std.fs
+
+fn main() !
+    fd := fs.fd_open("out.bin", 1)?
+    fs.fd_write(fd, "out.bin", 0, b"abc")?
+    fs.fd_close(fd)
+    rd := fs.fd_open("out.bin", 0)?
+    print(fs.fd_read(rd, "out.bin", 1, 8)?.len())      # 2
+    fs.fd_close(rd)
+```
+
+**std.fs.50** — *(experimental)* `Entry` of `scan` (std.fs.23) has a last field `mode int`: the permission
+bits (0 to 4095) of the entry itself, read from the stat the scan already makes, so a program that stores modes does not
+call `fs.mode` (std.fs.28) per file. A link has its own bits, not its target's (`fs.mode` follows links). On Windows it is
+what `fs.mode` gives: 292 for a read-only entry, else 438. *(ADR 1373)*
+
+**std.fs.51** — *(experimental)* `sync_volume(path str) ! IoError` puts every change made so far on the file system that
+holds `path` on the disk, in one call, so a program that has written many files calls it once before its commit point
+instead of `sync` (std.fs.38) per file. `path` names a file or directory that exists. Linux: `syncfs`. macOS: `sync`, then
+`fcntl(F_FULLFSYNC)`. Windows cannot flush a volume without administrator rights: the call fails with kind `other`, and
+`sync` per file is the way there. It fails as `sync` does for a missing path (`not_found`) or one it may not open
+(`permission`). It needs `fs` or `fs.write`. *(ADR 1373)*
+
+**std.fs.52** — *(experimental)* `make_dir_one(path str) ! IoError` creates one directory and no parents: one system
+call. It fails with `not_found` when the parent is missing and with `exists` when the path is taken, by a directory too,
+where `make_dir` (std.fs.7) succeeds. An extractor that has made the parent uses it per entry. It needs `fs` or
+`fs.write`. *(ADR 1373)*
+
+```ail rules=std.fs.50,std.fs.51,std.fs.52
+use std.fs
+
+fn main() !
+    root := fs.make_temp_dir("fs-batch")?
+    fs.make_dir_one("{root}/a")?
+    fs.make_dir_one("{root}/a") else err
+        print(err.kind)                                     # exists
+    fs.make_dir_one("{root}/x/y") else err
+        print(err.kind)                                     # not_found
+    fs.write_text("{root}/a/f.txt", "hi")?
+    fs.set_mode("{root}/a/f.txt", 416)?
+    s := fs.scan(root, false)?
+    for e in s.entries
+        if not e.is_dir
+            print(e.mode)                                   # 416 (0o640)
+    fs.sync_volume(root) else err
+        print("sync_volume: {err.kind}")
+    fs.remove("{root}/a/f.txt")?
+    fs.remove("{root}/a")?
+    fs.remove(root)?
 ```
 
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
@@ -384,6 +594,45 @@ fn main() !
     fs.truncate("archive.bin", 1048576)?
     fs.write_at("out.bin", 4096, b"tail")?
     fs.sync("out.bin")?
+```
+
+**std.fs.39** — `watch(dir str) Channel[str] ! IoError` watches the directory
+`dir` and everything below it, and the channel receives the path of each file
+or directory that is made, written, removed, renamed (both names) or has its
+attributes changed: `dir` as given, a trailing separator dropped, joined with
+`/` and the path below it. Directories made later are watched too. Receiving
+uses the ordinary channel methods (`recv`, `recv_for`, `try_recv`,
+`task.select`) and, like a signal channel (std.os.1), needs no task. A path
+MAY arrive more than once for one change, and a change that comes and goes
+between two looks MAY arrive as one path, so a receiver reads the entry again
+(`exists`, `metadata`) rather than counting values. `dir` missing fails with
+kind `not_found`, and a path that is not a directory with `not_dir`. It uses
+inotify on Linux, FSEvents on macOS and `ReadDirectoryChangesW` on Windows, and
+needs `fs` or `fs.read` ([18-effects](18-effects.md)). *(ADR 1252)*
+
+**std.fs.40** — When the system loses changes (its queue filled before the
+program looked), the channel receives `dir` itself: the receiver looks at the
+whole tree again. *(ADR 1252)*
+
+**std.fs.41** — `ch.close()` stops watching and ends the channel: paths
+already queued can still be received, then `recv` gives `none`. When `dir`
+itself is removed or moved, the channel receives `dir` and ends the same way.
+`ch.send(v)` on the channel has no effect. *(ADR 1252)*
+
+```ail norun rules=std.fs.39,std.fs.40,std.fs.41
+use std.fs
+
+fn main() !
+    changes := fs.watch("src")?
+    for _ in 0..10
+        p := changes.recv() else break
+        if p == "src"
+            print("look at everything again")
+        elif fs.exists(p)
+            print("changed: {p}")
+        else
+            print("removed: {p}")
+    changes.close()
 ```
 
 ```ail rules=std.fs.20
@@ -551,7 +800,9 @@ fn main()
 ## Paths: `std.path`
 
 **std.path.1** — `std.path` works on path text only: it never touches the
-file system, so its functions have no effects (`eff.infer.4`). *(ADR 0253)*
+file system, so its functions have no effects (`eff.infer.4`), except `abs` and
+`expand_home`, which read the environment (`std.path.8`, `std.path.14`).
+*(ADR 0253, ADR 1216)*
 
 **std.path.2** — A separator is `/`, and also `\` on Windows.
 `dir(p str) str` is the text before the last separator: `.` when there is
@@ -582,6 +833,79 @@ fn main()
     print(path.ext("archive.tar.gz"))          # gz
     print(path.join("examples", "data"))       # examples/data
     print(path.stem("archive.tar.gz"))         # archive.tar
+```
+
+**std.path.6** — `is_abs(p str) bool` is true when `p` starts with a separator;
+on Windows also when it starts with a drive and a separator (`C:\`). `""` and
+`C:x` are not absolute. *(ADR 1216)*
+
+**std.path.7** — `clean(p str) str` is `p` read lexically: empty components and
+`.` are dropped, and each `..` removes the component before it. A `..` with
+nothing to remove is dropped in an absolute path and kept in a relative one;
+the result is `.` for an empty relative path and the root for a bare root. The
+text is rebuilt with `/` on every target (`join` does the same), after a root
+`/` or, on Windows, `X:` or `X:/`. `clean` never looks at the file system, so
+it doesn't resolve links. *(ADR 1216)*
+
+**std.path.8** — `abs(p str) str` is `clean(p)` when `p` is absolute, else
+`clean(join(env.cwd(), p))`. It has the `env` effect and, as `env.cwd`
+(`std.env.3`), traps when the working directory can't be read. A Windows path
+with a drive and no separator (`C:x`) is cleaned but not made absolute.
+*(ADR 1216)*
+
+**std.path.9** — `parts(p str) List[str]` is the root (`/`, or `C:/` and `C:`
+on Windows) when there is one, then each non-empty component as written (`.`
+and `..` stay). `parts("")` is empty. *(ADR 1216)*
+
+**std.path.10** — `join_all(xs List[str]) str` is `join` over the elements
+that are not empty, from the first; `join_all([])` is `""`. *(ADR 1216)*
+
+**std.path.11** — `rel(base str, target str) str?` is the relative path that
+leads from `base` to `target`, with both cleaned first (`.` when they are the
+same). It is `none` when one is absolute and the other not, when the roots
+differ (a Windows drive, compared without regard to case), and when `base`
+needs a `..` it can't resolve (`rel("../a", "b")`). Components compare by
+bytes. *(ADR 1216)*
+
+**std.path.12** — `with_ext(p str, ext str) str` replaces the extension of
+`base(p)` (`std.path.3`) with `ext`; a leading `.` of `ext` is ignored, and an
+empty `ext` removes the extension. A path whose base name is empty (`a/`, `""`)
+is returned as it is. `split_ext(p str) (str, str)` is `p` without the dot and
+extension of its base name, and `ext(p)`; `("a/b.tar", "gz")` for `a/b.tar.gz`,
+`(".bashrc", "")` for `.bashrc`. The pair doesn't tell `x.` from `x`: both give
+an empty extension. *(ADR 1216)*
+
+**std.path.13** — `match(pattern str, p str) bool` is true when the whole of
+`p` matches `pattern`, component by component, with the rules of `fs.glob`
+(`std.fs.9`) and nothing read from disk. In a component `*` is any run of
+characters, `?` one character, and `[abc]`, `[a-z]` and `[!abc]` (also `[^abc]`)
+one ASCII byte from or outside the class (`]` first is a member; a `[` with no
+closing `]` is an ordinary character); a name that starts with `.` matches only
+a pattern component that starts with `.`. A component `**` stands for any number of
+directories, and never crosses a name that starts with `.`; at the end of the
+pattern it needs at least one name. Both texts need the same root. `fs.glob`
+has no classes: a `[` there is an ordinary character. *(ADR 1216)*
+
+**std.path.14** — `expand_home(p str) str` is `p` with a leading `~` or `~/`
+replaced by `env.home()`; any other text (`~bob/x`, `a/~`), or no home
+directory, gives `p` unchanged. It has the `env` effect. *(ADR 1216)*
+
+```ail rules=std.path.6,std.path.7,std.path.8,std.path.9,std.path.10,std.path.11,std.path.12,std.path.13,std.path.14
+use std.path
+
+fn main()
+    print(path.is_abs("/etc"))                          # true
+    print(path.clean("a/b/../c/./d"))                   # a/c/d
+    print(path.is_abs(path.abs("src/../lib")))          # true
+    print(path.parts("/usr/bin/ail"))                   # ["/", "usr", "bin", "ail"]
+    print(path.join_all(["a", "", "b"]))                # a/b
+    r := path.rel("/a/b", "/a/c/d") else "none"
+    print(r)                                            # ../c/d
+    print(path.with_ext("notes.txt", "md"))             # notes.md
+    stem, ext := path.split_ext("a/archive.tar.gz")
+    print("{stem} {ext}")                               # a/archive.tar gz
+    print(path.match("src/**/*.ail", "src/x/y.ail"))    # true
+    print(path.expand_home("a/~"))                      # a/~
 ```
 
 ## Hashing: `std.hash`
@@ -615,6 +939,14 @@ for signatures, certificates, password storage or integrity against an attacker.
 They exist for file formats and protocols that require them (git objects, ETags,
 legacy checksums), and the `_legacy` suffix is the only way to name them. They
 have no effects. *(ADR 0959)*
+
+**std.hash.7** — `sha256_bytes(s str) bytes` and the `_bytes` form of every other digest function return the raw
+digest as `bytes` instead of hex: `sha384_bytes`, `sha512_bytes`,
+`sha3_256_bytes`, `sha3_512_bytes`, `sha1_legacy_bytes`, `md5_legacy_bytes`,
+`hmac_sha256_bytes`, `hmac_sha384_bytes` and `hmac_sha512_bytes` (32, 48, 64, 32,
+64, 20, 16, 32, 48 and 64 bytes). They take the arguments of the hex forms
+(std.hash.1) and have no effects. Use them to chain digests and to build UUID v5,
+Base58Check and JWT signatures without a hex round trip. *(ADR 1244)*
 
 ```ail
 use std.hash
@@ -741,6 +1073,92 @@ fn main()
         print("{err.kind}: {err.message}")   # corrupt: not a zip archive
 ```
 
+**std.compress.12** — `unbrotli(data bytes) bytes ! compress.CompressError`
+decodes a Brotli stream (RFC 7932), as servers send for `Content-Encoding:
+br`: every meta-block kind, the static dictionary with its 121 word
+transforms, and windows of 10 to 24 bits. Details: [below](#more-on-stdcompress12). *(ADR 1241)*
+
+```ail rules=std.compress.12
+use std.compress
+
+fn main() !
+    print(compress.unbrotli(b"\x0b\x02\x80hello\x03")?.to_str() else "binary")   # hello
+```
+
+**std.compress.13** — Brotli failures: `unbrotli` fails with `unsupported`
+and `large-window Brotli is not supported` for a large-window stream, and
+otherwise with `corrupt` and exactly one of these messages: `unexpected end
+of compressed data`, `padding bits are not zero`, `reserved bit is set`,
+`metadata length has a zero top byte`, `meta-block length has a zero top
+nibble`, `empty prefix code`, `over-subscribed prefix code`, `incomplete
+prefix code`, `invalid prefix code`, `prefix code symbol out of range`,
+`repeated symbol in a simple prefix code`, `invalid code length code`,
+`code length repeat overruns the alphabet`, `invalid code lengths`,
+`context map repeat overruns the map`, `insert length passes the
+meta-block`, `copy length passes the meta-block`, `invalid distance`,
+`invalid dictionary reference`, `invalid dictionary transform`, `the static
+dictionary does not inflate`, or `extra bytes after the end of the
+compressed data`. *(ADR 1241)*
+
+```ail rules=std.compress.13
+use std.compress
+
+fn main()
+    a := compress.unbrotli(b"\x06\x00") else err
+        print("{err.kind}: {err.message}")   # corrupt: extra bytes after the end of the compressed data
+        b""
+    print(a.len())
+```
+
+**std.compress.14** — `unzstd(data bytes) bytes ! compress.CompressError`
+decodes Zstandard (RFC 8878): every frame in a row, each frame's output
+appended, skippable frames passed over, and each frame's content size and
+content checksum (XXH64) checked when present. Details: [below](#more-on-stdcompress14). *(ADR 1240)*
+```ail rules=std.compress.14
+use std.compress
+
+fn main()
+    z := b"\x28\xb5\x2f\xfd\x20\x05\x29\x00\x00\x68\x65\x6c\x6c\x6f"
+    print(compress.unzstd(z) else b"")         # b"hello"
+    bad := compress.unzstd(b"plain") else err
+        print(err.message)                     # not zstd data
+        b""
+    print(bad.len())                           # 0
+```
+
+**std.compress.15** — `zstd(data bytes, level int = 3) bytes` writes one Zstandard frame
+(RFC 8878) holding `data` (a `str` is also accepted, as its UTF-8 bytes), compressed at `level` 1 (fastest) to 9 (smallest); 0 or out of range is 3. Details: [below](#more-on-stdcompress15). *(ADRs 1274, 1303)*
+```ail rules=std.compress.15
+use std.compress
+
+fn main()
+    z := compress.zstd("abc")
+    print(z.len())   # 12
+```
+
+**std.compress.16** — `brotli(data bytes, level int = 3) bytes` writes one Brotli stream
+(RFC 7932) holding `data`, compressed at the same levels as `zstd`, with a 1 MiB window. Details: [below](#more-on-stdcompress16). *(ADRs 1274, 1303)*
+```ail rules=std.compress.16
+use std.compress
+
+fn main()
+    z := compress.brotli("abc")
+    print(z.len())   # 7
+```
+
+**std.compress.17** — `deflate_flush(data bytes, history bytes) bytes` (either may be a `str`) compresses `data` as the next piece of a DEFLATE stream that is not finished: the blocks are not final and a sync flush (RFC 1951; an empty stored block, so the output ends with `00 00 ff ff` and on a byte boundary) follows them. Details: [below](#more-on-stdcompress17). *(ADR 1292)*
+
+```ail rules=std.compress.17
+use std.compress
+
+fn main() !
+    first := compress.deflate_flush("hello hello hello ", b"")
+    second := compress.deflate_flush("hello hello hello ", b"hello hello hello ")
+    print(first.hex().ends_with("0000ffff"))           # true
+    print(second.len() < first.len())                  # true: it matches the first message
+    print(compress.inflate(first + second + b"\x03\x00")?.text())   # hello hello hello hello hello hello 
+```
+
 **std.compress.6** — Output is read by the system `gzip` and `unzip` and
 their output is read back; the project's tests check this when the tools
 exist and say so when they don't. *(ADR 0445)*
@@ -786,6 +1204,114 @@ fn main()
     print(crypto.hkdf_sha256(b"key", b"salt", b"info", 8).len())   # 8
     print(crypto.pbkdf2_sha256(b"password", b"salt", 1, 32).hex())
     # 120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b
+```
+
+The signing and key-agreement calls below (std.crypto.5-8) are written for
+AIL and have had no independent audit. Their secret paths have no branch or
+table index that depends on a secret, and they pass the RFC test vectors, but
+a program that needs audited cryptography should not rely on them yet.
+*(ADR 1236)*
+
+**std.crypto.5** — `ed25519_public(seed bytes) bytes`, `ed25519_sign(seed bytes,
+msg bytes) bytes` and `ed25519_verify(public bytes, msg bytes, sig bytes) bool`:
+Ed25519 (RFC 8032). `ed25519_public` is the 32-byte public key of a 32-byte
+seed; a new seed is `crypto.random_bytes(32)`, and the seed is the secret key.
+`ed25519_sign` is the 64-byte signature, the same for the same seed and
+message. `ed25519_verify` is true only for a valid signature: a key or signature of the
+wrong length, a key that encodes no point or does not encode it canonically,
+and a signature whose S is not below the group order are all `false`. A seed
+that is not 32 bytes traps. They have no effects. *(ADR 1236)*
+
+**std.crypto.6** — `x25519(secret bytes, peer bytes) bytes?` and
+`x25519_public(secret bytes) bytes`: X25519 (RFC 7748). `x25519_public` is the
+32-byte public key of a 32-byte secret (from `crypto.random_bytes(32)`).
+`x25519` is the 32-byte shared secret with
+the peer's public key, or `none` when `peer` is not 32 bytes or the result is
+all zero (a low-order peer key, RFC 7748 section 6.1). Pass the shared secret
+through `hkdf_sha256` before using it as a key. A secret that is not 32 bytes
+traps. They have no effects. *(ADR 1236)*
+
+**std.crypto.7** — `p256_secret() bytes` and `p256_public(secret bytes) bytes`:
+P-256 keys (SEC 1). `p256_secret` is a new 32-byte secret key from the system
+generator, with the effect `random`. `p256_public` is its 65-byte public key `04 || x || y`,
+with no effects. A secret that is not 32 bytes, or whose big-endian value is
+not from 1 to the group order minus 1, traps. *(ADR 1236)*
+
+**std.crypto.8** — `ecdsa_p256_sign(secret bytes, msg bytes) bytes` and
+`ecdsa_p256_verify(public bytes, msg bytes, sig bytes) bool`: ECDSA P-256 with
+SHA-256 (FIPS 186-4). `ecdsa_p256_sign` hashes `msg` with SHA-256
+and returns the 64-byte signature `r || s` (each 32 bytes, big-endian). The
+nonce is derived from the key and the hash (RFC 6979), so the signature is
+the same for the same key and message and needs no random source.
+`ecdsa_p256_verify` is true only for a valid signature by the 65-byte public key; a malformed key or signature is
+`false`. A secret as in std.crypto.7 traps. They have no effects.
+*(ADR 1236)*
+
+**std.crypto.11** — `p256_ecdh(secret bytes, peer bytes) bytes?`: P-256 key
+agreement (ECDH, SEC 1 section 3.3.1), the 32-byte shared secret (the
+x coordinate of the product point) of a secret as in std.crypto.7 and the
+peer's 65-byte public key, or `none` when `peer` is not 65 bytes, does not
+start with `04`, has a coordinate that is not below the field prime, or is not
+on the curve. Pass the shared secret through `hkdf_sha256` before using it
+as a key. A secret as in std.crypto.7 traps. It has no effects. Unaudited.
+*(ADR 1236)*
+
+```ail rules=std.crypto.5,std.crypto.6,std.crypto.7,std.crypto.8,std.crypto.11
+use std.crypto
+
+fn main()
+    seed := crypto.random_bytes(32)
+    pk := crypto.ed25519_public(seed)
+    sig := crypto.ed25519_sign(seed, b"hello")
+    print(crypto.ed25519_verify(pk, b"hello", sig))             # true
+    a := crypto.random_bytes(32)
+    b := crypto.random_bytes(32)
+    ab := crypto.x25519(a, crypto.x25519_public(b)) else b""
+    ba := crypto.x25519(b, crypto.x25519_public(a)) else b"x"
+    print(crypto.ct_eq(ab, ba))                                   # true
+    key := crypto.p256_secret()
+    signed := crypto.ecdsa_p256_sign(key, b"hello")
+    print(crypto.ecdsa_p256_verify(crypto.p256_public(key), b"hello", signed))   # true
+    other := crypto.p256_secret()
+    k1 := crypto.p256_ecdh(key, crypto.p256_public(other)) else b""
+    k2 := crypto.p256_ecdh(other, crypto.p256_public(key)) else b"x"
+    print(crypto.ct_eq(k1, k2))                                   # true
+```
+
+**std.crypto.9** — `seal(key bytes, plaintext bytes, aad bytes) bytes`
+encrypts and authenticates `plaintext` with ChaCha20-Poly1305 (RFC 8439)
+under the 32-byte `key`, and `seal_aes_gcm` does the same with AES-256-GCM
+(NIST SP 800-38D). Each call takes a fresh 12-byte nonce from the system
+generator (std.crypto.2), so the program never chooses or reuses one. The
+result is the nonce, the ciphertext and the 16-byte tag: 28 bytes longer than
+`plaintext`. `aad` is authenticated but not encrypted and not part of the
+result (`b""` for none); `open` needs the same `aad`. A key that is not 32
+bytes, or a `plaintext` over 68719476704 bytes, traps. A key comes from
+`random_bytes(32)` or `hkdf_sha256`. Random nonces keep one key safe for about
+2^32 messages. It has the effect `random`. **The code is unaudited**: it is the
+TLS client's, checked against published vectors, with no third-party review
+([crypto assurance](../design/crypto-assurance.md)). *(ADR 1238)*
+
+**std.crypto.10** — `open(key bytes, sealed bytes, aad bytes) bytes?` gives
+the plaintext of a `seal` result, and `open_aes_gcm` of a `seal_aes_gcm`
+result. It gives `none` when `sealed` is shorter than 28 bytes, or when the key,
+the `aad` or any byte of `sealed` differs from the sealing: it checks the tag in
+constant time before it decrypts, and it never says which part failed. A key
+that is not 32 bytes traps. It has no effects. Unaudited, as std.crypto.9.
+*(ADR 1238)*
+
+```ail rules=std.crypto.9,std.crypto.10
+use std.crypto
+
+fn main()
+    key := crypto.random_bytes(32)
+    sealed := crypto.seal(key, b"meet at noon", b"msg-1")
+    print(sealed.len())                                         # 40
+    plain := crypto.open(key, sealed, b"msg-1") else b""
+    print(plain.to_str() else "")                               # meet at noon
+    print(crypto.open(key, sealed, b"msg-2") == none)           # true
+    g := crypto.seal_aes_gcm(key, b"meet at noon", b"")
+    print(crypto.open_aes_gcm(key, g, b"") != none)             # true
 ```
 
 ## Standard input and output: `std.io`
@@ -878,6 +1404,24 @@ fn main()
     print(body.len())
 ```
 
+**std.io.8** — `input_ready(ms int) bool` says whether a read of standard input would not
+wait: input is already buffered, or standard input becomes readable (or reaches its end)
+within `ms` milliseconds. `0` only looks. It reads nothing, so a program with one thread can
+interleave work and input: `while not io.input_ready(0)` do a slice of work, then
+`io.read_line()`. A negative `ms` traps. While it waits the thread is parked for the collector
+(native-abi.md §10: another thread's collection does not wait for it). On Windows a console
+counts as ready on any input event. *(#1798)*
+
+```ail rules=std.io.8
+use std.io
+
+fn main()
+    if io.input_ready(0)
+        print(io.read_line() else "")
+    else
+        print("no input yet")
+```
+
 ## Processes: `std.proc`
 
 **std.proc.1** — `run(cmd str, args List[str], input str?, timeout_ms int?) Output ! ProcError`
@@ -887,7 +1431,7 @@ waits for it. `cmd` is found on `PATH` unless it contains a path separator.
 On Windows the search also tries each extension of `PATHEXT`, so `"npm"`
 starts `npm.cmd` (ADR 0504). A batch file (`.cmd`, `.bat`) runs through the
 system's command interpreter and fails as a `ProcError` when an argument has
-characters the system won't pass to it. The process inherits the working directory and the environment, reads an
+characters the system won't pass to it. The process inherits the working directory and the environment (`run_with` changes them, std.proc.11-13), reads an
 empty standard input, and its standard output and standard error are
 captured. The result is `struct Output { status int, out str, err str }`:
 the exit status (128 plus the signal number if a signal ended it, as shells
@@ -1010,6 +1554,72 @@ fn main() !
     print(r.text().len() > 0)             # true
 ```
 
+**std.proc.11** —
+`run_with(cmd, args, opts RunOptions) Output ! ProcError`,
+`run_bytes_with(cmd, args, opts) RawOutput ! ProcError`,
+`start_with(cmd, args, opts) Child ! ProcError` and `options() RunOptions`
+run a command in a directory or with a child environment: `options()` gives
+`struct RunOptions { cwd str?, env Map[str, str], clear_env bool, input str?,
+data bytes?, timeout_ms int? }` with no directory, no variables, `clear_env`
+false, no input and no time limit. Each `_with` form is its plain form with
+those options and everything else unchanged. The input is `input` or `data`,
+whichever is set (either works with both `run` forms); a call with both set
+traps. `timeout_ms` is the time limit of `std.proc.2` and `std.proc.4`; a
+negative value traps. The struct can also be written in full,
+`proc.RunOptions(...)`. *(ADR 1213)*
+
+**std.proc.12** — With `cwd`, the process starts in that directory. A `cmd`
+that names a relative path (it has a separator) is found under `cwd`; a bare
+name is still found on the program's own `PATH`. A `cwd` that isn't a
+directory the process can enter is a `ProcError` whose `cmd` is the directory,
+of kind `not_found`, `not_dir` or `permission`. *(ADR 1213)*
+
+**std.proc.13** — The process inherits the environment, except that each
+variable of `env` is set, replacing an inherited one of the same name (letter
+case ignored on Windows, `std.env.5`). With `clear_env` it gets only the
+variables of `env`. A name that is empty or holds `=` traps; a name or value
+that holds a NUL is a `ProcError` of kind `other`. *(ADR 1213)*
+
+```ail rules=std.proc.11,std.proc.12,std.proc.13
+use std.proc
+
+fn main() !
+    mut opts := proc.options()
+    opts.cwd = "/"
+    opts.env = {"GREETING": "hello"}
+    opts.input = "b\na\n"
+    opts.timeout_ms = 5000
+    r := proc.run_with("sh", ["-c", "pwd; echo $GREETING; sort"], opts)?
+    print(r.out)                           # /, hello, a, b on four lines
+```
+
+**std.proc.14** — `start_with` starts a child as `start` does (`std.proc.4`)
+in `cwd` with the environment of `std.proc.13` and the time limit
+`timeout_ms`. Its input goes through `c.stdin` (`std.proc.5`), so options with
+`input` or `data` set trap. *(ADR 1213)*
+
+```ail rules=std.proc.14
+use std.proc
+
+fn main() !
+    mut opts := proc.options()
+    opts.env = {"NAME": "child"}
+    c := proc.start_with("sh", ["-c", "echo $NAME"], opts)?
+    for line in c.out
+        print(line)                        # child
+    print(proc.wait(move c)?)              # 0
+```
+
+**std.proc.15** — `pid() int` is the process id of the running program. Needs
+the `env` capability. *(ADR 1213)*
+
+```ail rules=std.proc.15
+use std.proc
+
+fn main()
+    print(proc.pid() > 0)                  # true
+```
+
 ## Signals: `std.os`
 
 **std.os.1** — `signals(names List[str]) Channel[str]` returns a channel that
@@ -1046,6 +1656,17 @@ fn main()
     name := stop.recv() else return
     print("{name}: shutting down")
     stop.close()
+```
+
+**std.os.5** — `hostname() str` is the machine's host name as the system
+reports it (`gethostname`; the DNS host name on Windows), or `""` when it
+gives none. Needs the `env` capability. *(ADR 1213)*
+
+```ail rules=std.os.5
+use std.os
+
+fn main()
+    print(os.hostname().len() > 0)         # true
 ```
 
 ## Counting: `Map[K, int]`
@@ -1101,7 +1722,8 @@ and returns `struct Response { status int, headers Map[str, str], body str }`:
 the status code, the headers with names in lowercase in the order they
 arrived (a repeated header's values joined with `, `), and the body as
 text, with bytes that aren't UTF-8 as U+FFFD. A response with any status is
-a success; only a request that gets no response fails. Redirects (`301`,
+a success; only a request that gets no response fails. A host name is
+found without regard to the case of its letters. Redirects (`301`,
 `302`, `303`, `307`, `308` with a `Location`) are followed, at most five.
 Connecting, and each read and write, time out after 30 seconds.
 *(ADR 0283)*
@@ -1129,7 +1751,11 @@ its validity dates and allow server authentication, and its names
 fails with kind `tls` and a message naming the cause (for example, an
 expired certificate, the names it does cover, or an untrusted issuer). The
 trusted roots are the platform's, or the PEM file named by the environment
-variable `SSL_CERT_FILE` when it is set. A server that doesn't speak TLS
+variable `SSL_CERT_FILE` when it is set. The client offers the key exchange groups X25519 and secp256r1
+(P-256), sends an X25519 share, and answers a HelloRetryRequest that asks
+for secp256r1 with a P-256 share, so a server that accepts only NIST curves
+(PostgreSQL and MySQL by default) connects; a request for any other group
+fails with kind `tls`, naming it. A server that doesn't speak TLS
 1.3 fails with kind `tls`. Redirects may move between `http` and `https`.
 *(ADR 0360, ADR 0366–0369)*
 
@@ -1228,7 +1854,8 @@ is never answered keeps its connection until the program ends. *(ADR 0419)*
 
 **std.net.12** — `listen(addr str) Listener ! NetError` and `connect(host
 str, port int) Conn ! NetError` are raw TCP. `l.accept() Conn ! NetError`
-(any number of tasks may wait), `l.addr() str` and `l.close()` match
+(any number of tasks may wait; `l.close()` on another task ends a waiting
+`accept` with kind `Closed` within 200 ms), `l.addr() str` and `l.close()` match
 `Server`. A `Conn` has `c.read(max int) str ! NetError`: waits for at
 least one byte and returns up to `max` bytes as text, never splitting a
 character across two reads (so it may return up to three bytes more), and
@@ -1245,15 +1872,18 @@ handle are used from one task at a time (`Server.accept` excepted). After
 and runs the TLS 1.3 handshake of `std.net.5` for `host`, with the same
 certificate rules, and returns a `Conn` that reads and writes the
 decrypted stream. Failures are kind `tls`, or the transport's kind during
-the handshake. There is no TLS server. *(ADR 0421, ADR 0360)*
+the handshake. Closing a TLS connection, on either side, first sends the
+`close_notify` alert (RFC 8446, 6.1), so the peer can tell the end of the
+stream from a cut connection. The server side is `serve_tls` and `listen_tls`
+(`std.net.46`). *(ADR 0421, ADR 0360, ADR 1237, ADR 1367)*
 
 **std.net.14** — Serving needs a capability of its own. `serve` and
 `listen` have the effects `net`, `net.serve` and `io`; every other `std.net`
-function and the methods of `Server`, `Exchange`, `Listener` and `Conn` have
-`net` and `io`. `--deny net.serve` refuses a program that can start a
+function and the methods of `Server`, `Exchange`, `Listener`, `Conn` and `Udp`
+have `net` and `io`. `--deny net.serve` refuses a program that can start a
 server and still lets it be a client; `--deny net` and `--deterministic`
 refuse both, and a package's `caps` list names `net.serve` separately
-(`eff.cap.4–5`). *(ADR 0422)*
+(`eff.cap.4–5`). *(ADR 0422, ADR 1239)*
 
 **std.net.15** — Targets: Linux x86-64 and macOS ARM64 run the same code
 over the platform's sockets. On Windows the sockets are Winsock, called
@@ -1303,7 +1933,9 @@ seconds (less if the server's `Keep-Alive: timeout=` says so). The next
 request to the same origin, redirects included, uses it; a pooled connection
 the server has closed is dropped when found, and a request that fails on one
 before any response byte arrived (a reset or end of file) is sent again, once, on a new
-connection, whatever its method, as browsers do (ADR 0915); a failure after a response
+connection, whatever its method, as browsers do (ADR 0915); a request that an HTTP/2 server
+says it did not process (GOAWAY below the stream's id, REFUSED_STREAM) is also sent again once,
+whatever the connection (ADR 1342); a failure after a response
 byte, or on a new connection, is not. The header
 `Connection: close` in `opts.headers` sends that header and keeps nothing.
 The header `Transfer-Encoding: chunked` sends the body of `POST`, `PUT` and
@@ -1312,7 +1944,9 @@ responses (except `101`) are skipped. `connect_ms` (0: use `timeout_ms`)
 bounds the connection attempt and `total_ms` (0: no limit) bounds the whole
 request across redirects: past it a read or write fails with kind
 `timed_out`, and `timeout_ms` still bounds each wait. `connect_ms` or
-`total_ms` below 0 traps. *(ADR 0637)*
+`total_ms` below 0 traps. The pool is safe across tasks: a connection is taken
+by one request at a time, so requests from several tasks reuse idle
+connections and never share a live one. *(ADR 0637)*
 
 **std.net.20** — `use std.net.jar` gives a cookie jar, `jar.new() Jar`
 (RFC 6265 basics). `j.set_cookie(url, line) bool` stores one `Set-Cookie`
@@ -1374,12 +2008,13 @@ whatever the framing (length, chunks, or up to the end of the connection).
 `b.close()` ends it early and closes the connection; a body read to its end
 returns its connection to the pool (`std.net.19`). Reading after `close`
 fails with kind `closed`. `timeout_ms` bounds each wait for the next piece
-and `total_ms` the whole request including the reading. *(ADR 0716)*
+and `total_ms` the whole request including the reading. Over HTTP/2
+(`std.net.90`) the body is the stream's DATA frames. *(ADR 0716, ADR 1377)*
 
 **std.net.26** — Content encodings. `get`, `post` and `request` (and the
-`_bytes` forms) send `Accept-Encoding: gzip, deflate` unless the program sets
+`_bytes` forms) send `Accept-Encoding: gzip, deflate, br, zstd` unless the program sets
 an `Accept-Encoding` header, and undo a `Content-Encoding` of `gzip`,
-`x-gzip` or `deflate` (zlib or raw) on the final response, up to 256 MiB,
+`x-gzip`, `deflate` (zlib or raw), `br` (`std.compress.12`) or `zstd` (`std.compress.14`) on the final response, up to 256 MiB (ADR 1372),
 dropping `Content-Encoding` and `Content-Length` from its headers. A body
 that does not decode fails with kind `protocol`. A program that sets
 `Accept-Encoding` gets the body as sent, with its headers, and decodes it
@@ -1421,7 +2056,7 @@ fn main()
     print(r.status)
 ```
 
-**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless the body streams, `net.open`, or `AIL_HTTP2=0` is set). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. The native client only. *(ADR 0913)*
+**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless `AIL_HTTP2=0` is set; `net.open` too, `std.net.90`). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. Requests to one origin that overlap, from several tasks, are streams of one connection (up to the server's `MAX_CONCURRENT_STREAMS`, 100 until its SETTINGS arrive; tasks that start together at an origin with no connection wait for the first to dial); each response goes to its own request, and a request's timeout (`timeout_ms`, `total_ms`) cancels only its stream (`RST_STREAM`). A server's GOAWAY ends new streams on the connection; a request it did not process, or that was refused (`REFUSED_STREAM`), is sent again once on a new connection. The native client only. *(ADR 0913, ADR 1338, ADR 1377)*
 
 ```ail norun rules=std.net.31
 use std.net
@@ -1432,6 +2067,30 @@ fn main()
         print(err.kind)
         return
     print(r.status)
+```
+
+**std.net.90** — `net.open` over HTTP/2: on `https://` it offers ALPN `h2` as `net.request` does (`std.net.31`; `AIL_HTTP2=0` turns it off). When the server picks `h2` the request is one stream of the origin's HTTP/2 connection, the same one the other calls of the origin use (idle, pooled, or shared by tasks that overlap), and `open` returns when the response's HEADERS arrive. `b.read_bytes(max)` gives the next 1 to `max` bytes of the stream's DATA, in the order they arrived, and no bytes once the stream has ended; no read waits for more than the next frame. A server that picks `http/1.1` gets the HTTP/1.1 streamed body of `std.net.25`. Redirects of `GET` and `HEAD` are followed as in `std.net.25`: the redirecting stream is cancelled, not read out. The `Body` is the same type over both protocols. The native client only. *(ADR 1377)*
+
+**std.net.91** — Flow control of a streamed HTTP/2 body: the client grants the server its stream window of 6 MiB and credits it again as the program reads, so a body nobody reads stalls the server once the window is used and holds at most 6 MiB in memory. The connection window is credited when the frames arrive, so one unread body never holds up the other streams of the connection. `b.close()` before the end sends `RST_STREAM(CANCEL)` for that stream alone: the connection stays in the pool and serves the next request, and frames the server had already sent for the stream are dropped. A body read to its end leaves the connection as it was. A body that is neither read to its end nor closed keeps its stream, and so one of the connection's `MAX_CONCURRENT_STREAMS`, open. *(ADR 1377)*
+
+**std.net.92** — Failures of a streamed HTTP/2 body: `timeout_ms` bounds each wait for the next frame of the stream, `total_ms` the whole stream including the reading, and either one cancels that stream only (kind `timed_out`, `std.net.31`). A connection failure, a `GOAWAY` that leaves the stream unprocessed, `RST_STREAM` from the server, or a malformed frame fails the next `read_bytes` with the kind `std.net.31` names (`closed`, `tls` or `protocol`) after the bytes already received have been read; a body is never completed with missing bytes. A response over the window sizes of `std.net.91` fails the stream with kind `protocol`. *(ADR 1377)*
+
+```ail norun rules=std.net.90,std.net.91,std.net.92
+use std.net
+
+fn main() !
+    # One HTTP/2 stream: the first bytes arrive before the body ends.
+    b := net.open("GET", "https://example.test/video", net.options())?
+    mut total := 0
+    while true
+        part := b.read_bytes(65536)?
+        if part.len() == 0
+            break
+        total += part.len()
+        if total > 1000000
+            b.close()
+            break
+    print("{b.status} {total}")
 ```
 
 **std.net.32** — Readiness sets: the server waits for its listener and its parked keep-alive connections (`std.net.22`) in an `epoll` set on Linux, a `kqueue` set on macOS and a completion port on Windows, so the cost of a wait does not grow with the number of idle connections. Nothing a program can observe changes: the same requests get the same answers in any order, a quiet connection holds up no other, and the deadlines of `std.net.10` and `std.net.22` still apply. A wait on a single connection (a client call, `read`) stays `poll`. If the system gives no set, the server falls back to a `poll` loop over its connections. The native runtime only. *(ADR 1009)*
@@ -1446,6 +2105,348 @@ fn main() !
     ex.respond(net.Response(status: 200, headers: {}, body: "ok"))?
 ```
 
+**std.net.33** — `use std.net.websocket` gives a WebSocket client and server (RFC 6455) over `net.Conn`, used as `websocket`. `connect(url str) WebSocket ! WsError` opens `ws://HOST[:PORT][/PATH][?QUERY]` (port 80) or `wss://...` (port 443, TLS 1.3 as `std.net.13`). It sends a random `Sec-WebSocket-Key` and succeeds only when the answer is `101` with `Upgrade: websocket`, `Connection: Upgrade` and the right `Sec-WebSocket-Accept` (the SHA-1 of the key and the RFC's GUID, base64); anything else fails with kind `Handshake`, a URL of another form or a port outside 1 to 65535 with `BadUrl`. `ws.path` is the request target and `ws.headers` the response's headers, names in lower case. Every function has the effects `net` and `io`; `listen` and `Server.accept` also `net.serve` (`std.net.14`). *(ADR 1222)*
+
+**std.net.34** — `listen(addr str) Server ! WsError` listens as `net.listen` does (`std.net.12`); `s.addr() str` and `s.close()` match `Listener`. `s.accept() WebSocket ! WsError` waits for a client and answers its handshake: `GET`, HTTP/1.1, `Upgrade: websocket`, a `Connection` that has `upgrade`, `Sec-WebSocket-Version: 13` and a key that is 16 bytes in base64. A request that is not one is answered `400` (`426` for another version) and the call fails with kind `Handshake`; the server is still listening, so call `accept` again. A server is plain `ws`: it does not run over `net.listen_tls` (`std.net.46`). On the accepted socket `ws.path` is the request target and `ws.headers` the request's headers, e.g. `origin`. *(ADR 1222)*
+
+**std.net.35** — `ws.send_text(text str) ! WsError` and `ws.send_binary(data bytes) ! WsError` send one message in one frame. A client masks every frame with a fresh random 4-byte key; a server never masks. After a close, or once the connection failed, they fail with kind `Closed`. *(ADR 1222)*
+
+**std.net.36** — Fragmentation (RFC 6455 5.4): `ws.send_text_parts(parts List[str])` and `ws.send_binary_parts(parts List[bytes])` send one message as one frame per part, the first with the message's opcode and the last with FIN; a part may be empty and the list must not be. `recv` joins the fragments of a message before it returns it. *(ADR 1222)*
+
+**std.net.37** — `ws.ping(data bytes)` and `ws.pong(data bytes)` send a ping or an unsolicited pong of at most 125 bytes (more is kind `Protocol`). `recv` answers every ping it reads with a pong of the same data, and still returns it, so a program may count heartbeats. A control frame may arrive between the fragments of a message. *(ADR 1222)*
+
+**std.net.38** — `ws.recv() Message ! WsError` waits for the next message: `struct Message { kind Kind, data bytes, code int, reason str }`, `kind` one of `Kind.Text`, `Binary`, `Close`, `Ping` and `Pong`. `m.text()` is `data` as text; for `Text` it is valid UTF-8 (anything else closes with 1007 and fails with kind `BadText`). For a `Close`, `code` is the peer's status code (1005 when it sent none) and `reason` its text; `recv` has already sent the answering close and closed the connection, and every later call fails with kind `Closed`. A read that waits longer than `ws.set_timeout(ms)` (default 30000, as `Conn.set_timeout`) fails with kind `TimedOut`. *(ADR 1222)*
+
+**std.net.39** — `ws.close(code int, reason str)` sends a close frame (1000 is a normal close; 1005 sends no code; the reason is at most 123 bytes), waits for the peer's close while discarding what else arrives, until the timeout, and closes the connection. It never fails and may be called again. *(ADR 1222)*
+
+**std.net.40** — A peer that breaks the protocol is answered with a close frame and the call fails. Code 1002, kind `Protocol`: reserved bits set, a reserved opcode, a control frame that is fragmented or has more than 125 bytes, a continuation with no message to continue, a new message inside a fragmented one, a frame from a client that is not masked or from a server that is, a length with the top bit set, a close payload of 1 byte, or a close code outside 1000 to 1003, 1007 to 1011 and 3000 to 4999. Code 1009, kind `TooBig`: a frame or message of more than `max_size` bytes, set with `ws.set_max_size(n)` (default 16 MiB). Code 1007, kind `BadText`: std.net.38. *(ADR 1222)*
+
+**std.net.41** — A failure is `error struct WsError { kind WsKind, message str }`; `WsKind` is `BadUrl`, `Handshake`, `Protocol`, `TooBig`, `BadText`, `Closed` (the connection is closed, the peer went away, or the server was closed), `TimedOut` or `Net` (connecting, TLS, reading or writing failed). A `WebSocket` is used from one task at a time, as a `Conn` is. Not supported: subprotocols, and extensions other than `permessage-deflate` (`std.net.51`, `std.net.52`). *(ADR 1222)*
+
+**std.net.46** — `serve_tls(addr str, cert str, key str) Server ! NetError`
+and `listen_tls(addr str, cert str, key str) Listener ! NetError` are `serve`
+and `listen` (`std.net.9`, `std.net.12`) over TLS 1.3. `cert` is a PEM file
+of the certificate chain, the server's own certificate first; `key` is a PEM
+file of its unencrypted private key: ECDSA P-256 (`PRIVATE KEY` or `EC PRIVATE
+KEY`) or RSA of 2048 to 8192 bits (`PRIVATE KEY` or `RSA PRIVATE KEY`). Both
+files are read once, before listening; a file that can't be read, holds no
+certificate or key, holds an encrypted key or another kind of key, or a key
+that is not the first certificate's fails with kind `tls` and a message
+naming the file and the cause. On a `Server` the handshake runs inside
+`accept` between other connections' requests, and the requests and answers
+are those of `std.net.9-11` and `std.net.22`; on a `Listener`, `accept`
+returns a `Conn` (`std.net.12`) after a finished handshake. A client whose
+handshake fails is told why with an alert and dropped, and `accept` waits for
+the next one; a client that sends plain HTTP gets a plain-text `400`. Both
+have the effects `net`, `net.serve`, `io` and `fs` (`std.net.14`). The
+server's certificate is not checked: its dates and names are the clients'
+concern. *(ADR 1237)*
+
+**std.net.47** — The server speaks TLS 1.3 only (RFC 8446), with the
+client's choice among TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and
+TLS_AES_256_GCM_SHA384, X25519 key exchange (with a HelloRetryRequest when the
+client offered X25519 without a key share), and CertificateVerify by
+ECDSA P-256 with SHA-256 (deterministic nonces, RFC 6979) or RSASSA-PSS with
+SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older, none
+of these suites, no X25519 or none of these signature schemes gets an alert
+and is dropped. There is no session resumption, no early data and no client
+certificate. The signing code is AIL's own and unaudited; its private-key
+operations do not branch on the key. *(ADR 1237)*
+
+**std.net.48** — `use std.net.http` gives `http.serve_tls(addr str, cert str,
+key str, handler fn(net.Request) net.Response) ! net.NetError | Trapped` and
+`r.serve_tls(addr, cert, key)` on a `Router`: `serve` and `Router.serve`
+(`std.net.18`, `http.route.4`) over `net.serve_tls`. A client offering ALPN
+protocols gets `http/1.1`; one offering protocols without `http/1.1` gets
+the alert `no_application_protocol`. *(ADR 1237)*
+
+**std.net.49** — `listen_tls_alpn(addr str, cert str, key str, protocols
+List[str]) Listener ! NetError` is `listen_tls` choosing an application
+protocol by ALPN (RFC 7301): the first of `protocols` the client offers. A
+client that offers protocols but none of these gets the alert
+`no_application_protocol`; one that offers none is accepted with none. A
+protocol name that is empty or longer than 255 bytes fails with kind
+`bad_request`. `c.alpn() str` on a `Conn` is the protocol agreed, or `""`
+(none agreed, or not TLS). *(ADR 1237)*
+
+```ail norun rules=std.net.46,std.net.47,std.net.48
+use std.net.http
+
+fn hello(r net.Request) net.Response
+    http.text(200, "hello {r.path}")
+
+fn main() ! net.NetError | Trapped
+    http.serve_tls("0.0.0.0:8443", "cert.pem", "key.pem", hello)?
+```
+
+```ail norun rules=std.net.46,std.net.49
+use std.net
+
+fn main() ! net.NetError
+    l := net.listen_tls_alpn("127.0.0.1:0", "cert.pem", "key.pem", ["h2", "http/1.1"])?
+    c := l.accept()?
+    print("agreed on `{c.alpn()}`")
+    line := c.read_line()? else "none"
+    c.write("echo {line}\n")?
+    c.close()
+```
+
+**std.net.50** — `c.start_tls(host str) ! NetError` runs the TLS 1.3 client handshake of `std.net.13`, for `host`, over a `Conn` that was opened in the clear, and makes the connection read and write the decrypted stream from then on; it is the upgrade of SMTP `STARTTLS` and its kin. The certificate rules are `std.net.5`'s. It fails with kind `protocol` when bytes were read from the connection and not yet used (nothing the peer sent in the clear may be taken as part of the session), with kind `other` when the connection already uses TLS, with kind `closed` on a closed connection, and with kind `tls` (or the transport's kind) when the handshake fails; after a failed handshake the connection is only fit to `close`. A program that reads with `read_line` should read the reply that precedes the upgrade and nothing more. *(ADR 1262)*
+
+```ail rules=std.net.50
+use std.net
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    c := net.connect("127.0.0.1", port)?
+    c.close()
+    c.start_tls("localhost") else err
+        print("start_tls failed: {err.message.len() > 0}")
+    l.close()
+```
+
+**std.net.51** — `websocket.upgrade_deflate(conn, method, path, headers)` is `upgrade` that also agrees `permessage-deflate` (RFC 7692) when the client offers it with parameters among `server_no_context_takeover`, `client_no_context_takeover`, `client_max_window_bits` and `server_max_window_bits`; an offer of `server_max_window_bits` other than 15 is passed over (`std.net.52`). Details: [below](#more-on-stdnet51). *(ADR 1292)*
+
+**std.net.52** — On a socket that agreed `permessage-deflate` (`std.net.51`), `send_text` and `send_binary` send each message compressed: one frame with RSV1 set whose payload is `compress.deflate_flush` (`std.compress.17`) of the message with the last four bytes (`00 00 ff ff`) cut (RFC 7692 7.2.1). Details: [below](#more-on-stdnet52). *(ADR 1292)*
+
+```ail rules=std.net.51,std.net.52
+use std.compress
+use std.net
+use std.net.http
+use std.net.websocket
+
+fn zip(req http.Req, conn net.Conn)
+    mut ws := websocket.upgrade_deflate(conn, req.method, req.path, req.headers) else err
+        return
+    while true
+        m := ws.recv() else err
+            return
+        if m.kind == websocket.Kind.Text
+            ws.send_text(m.text()) else err
+                return
+        else
+            return
+
+fn serve_routes(r http.Router, srv net.Server) ! Trapped
+    r.run(srv)?
+
+fn take(c net.Conn, n int) bytes ! net.NetError
+    mut out := b""
+    while out.len() < n
+        out = out + c.read_bytes(n - out.len())?
+    out
+
+fn main() !
+    mut r := http.router()
+    r.upgrade("/zip", zip)
+    srv := net.serve("127.0.0.1:0")?
+    t := spawn serve_routes(r, srv)
+    parts := srv.addr().split(":")
+    d := net.connect(parts[0], parts[1].to_int() else 0)?
+    d.write("GET /zip HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n")?
+    while true
+        got := d.read_line()?
+        line := got else break
+        text := line.trim()
+        if text == ""
+            break
+        if text.to_lower().starts_with("sec-websocket-extensions")
+            print(text)
+    # a masked, compressed "Hello" (RFC 7692 7.2.3.1); the reply is RSV1 and one deflate stream
+    d.write_bytes(bytes.from_hex("c18700000000f248cdc9c90700") else b"")?
+    head := take(d, 2)?
+    print("frame {head[0].to_int()}")
+    part := take(d, head[1].to_int())?
+    sync := bytes.from_hex("0000ffff") else b""
+    print((compress.inflate(part + sync + b"\x03\x00") else b"").text())
+    d.write_bytes(bytes.from_hex("88820000000003e8") else b"")?
+    d.close()
+    srv.close()
+    t.wait()?
+```
+
+**std.net.53** — `ex.hijack() net.Conn ! NetError` gives the caller the connection of a request taken with `srv.accept()` and not yet answered. Details: [below](#more-on-stdnet53). *(ADR 1280)*
+
+```ail rules=std.net.33,std.net.34,std.net.35,std.net.36,std.net.37,std.net.38,std.net.39,std.net.40,std.net.41
+use std.net
+use std.net.websocket
+
+fn echo(srv websocket.Server)
+    mut ws := srv.accept() else err
+        return
+    while true
+        m := ws.recv() else err
+            return
+        if m.kind == websocket.Kind.Text
+            ws.send_text("echo:{m.text()}") else err
+                return
+        elif m.kind == websocket.Kind.Close
+            return
+
+fn main() !
+    srv := websocket.listen("127.0.0.1:0")?
+    t := spawn echo(srv)
+    mut ws := websocket.connect("ws://{srv.addr()}/chat")?
+    ws.send_text("hello")?
+    print(ws.recv()?.text())                       # echo:hello
+    ws.send_text_parts(["he", "llo"])?
+    print(ws.recv()?.text())                       # echo:hello
+    ws.ping(b"hi")?
+    print(ws.recv()?.data.text())                  # hi (the pong)
+    ws.close(1000, "done")
+    srv.close()
+    t.wait()?
+```
+
+**std.net.60** — `use std.net.grpc` gives the gRPC protocol layer (used as `grpc`): status codes, metadata, message framing, deadlines and the header blocks of a call. The pure functions have no effects. A message body is `bytes`; the module never looks inside one. *(ADR 1286)*
+
+**std.net.61** — `enum Code` has the 17 gRPC codes (`Ok`, `Cancelled`, `Unknown`, `InvalidArgument`, `DeadlineExceeded`, `NotFound`, `AlreadyExists`, `PermissionDenied`, `ResourceExhausted`, `FailedPrecondition`, `Aborted`, `OutOfRange`, `Unimplemented`, `Internal`, `Unavailable`, `DataLoss`, `Unauthenticated`). Details: [below](#more-on-stdnet61). *(ADR 1286)*
+
+**std.net.62** — `metadata()` is an ordered list of `Pair { name, value }`; `add` lower-cases the name and a name may repeat. `get` gives the first value, `get_all` every value. `add_bin` and `get_bin` carry a `-bin` entry as unpadded base64. *(ADR 1286)*
+
+**std.net.63** — `frame(body)` prefixes a message with a flag byte 0 and its length as 4 bytes big-endian. A `Decoder` joins chunks into messages: `feed(chunk)`, then `next()` gives a whole message or none. Details: [below](#more-on-stdnet63). *(ADR 1286)*
+
+**std.net.64** — `format_timeout(ms)` writes a `grpc-timeout` value of at most 8 digits (`1500m`; a longer time uses `S`, `M` or `H`); `parse_timeout(v)` reads units `H M S m u n` into milliseconds, rounding up, and is none for anything else. Details: [below](#more-on-stdnet64). *(ADR 1286)*
+
+**std.net.65** — `request_headers(path, authority, tls, timeout_ms, md)` is the request header list (`:method POST`, `:scheme`, `:path`, `:authority`, `content-type: application/grpc`, `te: trailers`, `grpc-timeout` when `timeout_ms > 0`, then the metadata). `response_headers(md)` and `trailers(status, md)` are the server's; `status_from(h)` reads `grpc-status` and `grpc-message` from a trailer block, and is `Unknown` when `grpc-status` is missing. `code_from_http(status)` maps the HTTP status of a response that is not gRPC. *(ADR 1286)*
+
+```ail rules=std.net.60,std.net.61,std.net.62,std.net.63,std.net.64,std.net.65
+use std.net.grpc
+
+fn main() !
+    mut d := grpc.decoder()
+    d.feed(grpc.frame(b"hello") + grpc.frame(b"x"))
+    first := d.next()?
+    print((first else b"").text())                      # hello
+    print(grpc.format_timeout(1500))                    # 1500m
+    st := grpc.status_from(grpc.trailers(grpc.Status(code: grpc.Code.NotFound, message: "no 100%"), grpc.metadata()))
+    print("{st.code.name()} {st.message}")              # NOT_FOUND no 100%
+```
+
+**std.net.66** — `server()` is a gRPC server; `s.handle(path, handler)` answers calls to `/pkg.Service/Method` with `handler fn(Call) ! GrpcError`; a handler fails a call with `status_error(code, message)`, the `GrpcError` of that status. One handler shape covers unary and the three streaming kinds. Details: [below](#more-on-stdnet66). *(ADR 1286)*
+
+**std.net.67** — A `Call` has `path`, `peer`, `metadata` (custom entries only: no pseudo-header fields, `content-type`, `te` or `grpc-*`) and `timeout_ms` (the `grpc-timeout`, 0 when none; the server does not cancel a handler at the deadline). Details: [below](#more-on-stdnet67). *(ADR 1286)*
+
+**std.net.68** — The call ends with a trailer block of `grpc-status`, `grpc-message` (escaped, `std.net.64`) and the entries of `set_trailer`, also when it failed before any message (the headers are sent first, so a status always comes in the trailers). Details: [below](#more-on-stdnet68). *(ADR 1286)*
+
+**std.net.69** — `s.run(l net.Listener) ! Trapped` serves every connection `l` accepts, each on a task of its own, until `l.close()` (connections still open are served until they end); `s.serve(addr)` listens first. Details: [below](#more-on-stdnet69). *(ADR 1286)*
+
+**std.net.70** — `connect(addr str) Client ! GrpcError` opens `HOST:PORT` over h2c (HTTP/2 with prior knowledge, no TLS yet: the TLS client has no way to offer `h2` on a `Conn`) and sends the preface and SETTINGS. `ch.close()` closes it. Details: [below](#more-on-stdnet70). *(ADR 1286)*
+
+**std.net.71** — `ch.start(path, opts) ! GrpcError` sends the request headers (`std.net.65`); `opts` is `call_options()` with `timeout_ms` (0: none) and `metadata`. `ch.send(msg)` sends a message, `ch.close_send()` ends the request, `ch.recv() bytes? ! GrpcError` gives the next response message and none when the call ended with `Ok`; a call that ends with another status fails with it (from the trailers, or from the headers of a trailers-only answer; a response with HTTP status other than 200 and no `grpc-status` maps as `code_from_http`; a reset stream is `Cancelled` for CANCEL and `Unavailable` otherwise). `ch.header(name)` and `ch.trailer(name)` read response metadata, `ch.cancel()` sends RST_STREAM CANCEL. *(ADR 1286)*
+
+**std.net.72** — `ch.unary(path, req, opts) bytes ! GrpcError` is `start`, `send`, `close_send` and one `recv`; no message or more than one fails with `Internal`. Details: [below](#more-on-stdnet72). *(ADR 1286)*
+
+```ail norun rules=std.net.66,std.net.67,std.net.68,std.net.69,std.net.70,std.net.71,std.net.72
+use std.net.grpc
+
+fn hello(call grpc.Call) ! grpc.GrpcError
+    name := call.recv()? else b"world"
+    call.send(b"hello " + name)?
+
+fn main() !
+    mut s := grpc.server()
+    s.handle("/greet.Greeter/SayHello", hello)
+    s.serve("127.0.0.1:50051")?
+```
+
+The tests are `tests/native/run/net_grpc.ail` (the protocol layer) and `tests/native/run/net_grpc_server.ail` (calls over raw HTTP/2 frames) and `tests/native/run/net_grpc_client.ail` (the client against the server); `tools/grpc-interop/run.sh` checks the server against Python grpcio (unary, all streaming kinds, errors, a 1 MB message).
+
+
+**std.net.73** — `udp(addr str) Udp ! NetError` opens a UDP socket bound to `addr`, `HOST:PORT` as for `listen` (`std.net.12`): port 0 takes a free port, host `0.0.0.0` every interface. `u.addr() str` is the bound `ip:port`. `u.close()` closes the socket; after it every call fails with kind `Closed`. Like the rest of `std.net` it is IPv4 only, and a `Udp` is used from one task at a time. The effects are `net` and `io` (`std.net.1`): a socket is a client until it sends. Under `--allow` (`eff.allow.4`) binding a port other than 0 needs `net.serve` for that port, since other programs send to it. *(ADR 1239)*
+
+**std.net.74** — `u.send_to(addr str, data bytes) ! NetError` sends `data` as one datagram to `HOST:PORT`, the host resolved as for `connect`. A datagram holds at most 65507 bytes (more fails with kind `Other`) and may be empty. Sending does not mean arriving: a datagram can be lost, repeated or reordered, and a send to a port where nothing listens still succeeds. A name that has no address fails with kind `NotFound`, a malformed address with `BadUrl`. Under `--allow` the destination needs `net` for its host and port. *(ADR 1239)*
+
+**std.net.75** — `u.recv(timeout_ms int) Datagram? ! NetError` waits for the next datagram and returns `struct Datagram { data bytes, from str }`: its bytes, and the sender's `ip:port`, so a reply is `u.send_to(d.from, ...)`. It is absent when none arrived within `timeout_ms` milliseconds; `0` takes only one already waiting, and a negative timeout waits without a limit. Datagrams keep their boundaries: each `recv` returns exactly one. *(ADR 1239)*
+
+**std.net.76** — `lookup(host str) List[str] ! NetError` gives every IPv4 address of `host` as `a.b.c.d` text, in the resolver's order and without repeats. An address gives itself, `localhost` gives `127.0.0.1`, and a name in the hosts file the address there. Any other name goes to the system resolver (`getaddrinfo`) on macOS, and on Linux and Windows to the `A` records (RFC 1035) from the first of up to three DNS servers that knows the name, those of `/etc/resolv.conf` on Linux and of the system's settings on Windows. A name with no address, or an empty one, fails with kind `NotFound`. `send_to` uses the first address; `connect`, `connect_tls` and `get` try them all (std.net.88). It gives IPv4 addresses only, so a program written before IPv6 sees what it saw; `lookup_v6` and `lookup_all` (std.net.85) give the others. *(ADR 1239, ADR 1376)*
+
+```ail rules=std.net.73,std.net.74,std.net.75,std.net.76
+use std.net
+
+fn main() !
+    a := net.udp("127.0.0.1:0")?
+    b := net.udp("127.0.0.1:0")?
+    a.send_to(b.addr(), b"ping")?
+    d := b.recv(2000)? else return
+    print(d.data.text())                       # ping
+    b.send_to(d.from, b"pong")?
+    if r := a.recv(2000)?
+        print(r.data.text())                   # pong
+    if late := b.recv(10)?
+        print("more from {late.from}")
+    else
+        print("nothing more")                  # nothing more
+    print(net.lookup("localhost")?.join(","))  # 127.0.0.1
+    a.close()
+    b.close()
+```
+
+**std.net.77** — `connect_within(host str, port int, ms int) Conn ! NetError` and `connect_tls_within(host str, port int, ms int) Conn ! NetError` are `connect` and `connect_tls` (`std.net.12`) whose connect step gives up after `ms` milliseconds with kind `TimedOut`, as `connect_ms` does for the HTTP calls (`std.net.27`); `connect_tls_within` also gives each read of the TLS handshake `ms` milliseconds. The connection that results has the default timeout of 30000 ms (`c.set_timeout`). `websocket.connect_within(url str, ms int) WebSocket ! WsError` is `websocket.connect` (`std.net.33`) the same way, and fails with kind `TimedOut`. `ms` is not checked: 0 or less fails at once with `TimedOut` unless the connect completes immediately. *(ADR 1372)*
+
+```ail norun rules=std.net.77
+use std.net
+
+fn main() !
+    c := net.connect_within("example.com", 80, 3000) else err
+        print("gave up: {err.kind}")      # TimedOut when the host drops the packets
+        return
+    c.close()
+```
+
+**std.net.78** — `stats() Map[str, int]` gives the counters of the process's network use since it started, for tests and network panels: `connections_opened` (connections the process dialled, TCP only, any protocol), `connections_reused` (HTTP requests served by a connection from the pool, `std.net.19`), `tls_full_handshakes` and `tls_resumed_handshakes` (client handshakes, `std.tls.5`), `http1_requests` (HTTP/1.1 requests written, a request sent again counts again), `h2_streams` (HTTP/2 streams that ended with a response, `std.net.31`), and `bytes_in` and `bytes_out` (bytes the process's sockets received and sent, TLS records included). Every key is always present. The counters are shared by all tasks and only grow; the call has no effects (`std.net.1`) and is not recorded: under replay it reports the replaying process's own counters. *(ADR 1372)*
+
+```ail norun rules=std.net.78
+use std.net
+
+fn main() !
+    before := net.stats()
+    net.get("http://example.com/")?
+    after := net.stats()
+    print(after["bytes_in"] - before["bytes_in"] > 0)    # true
+    print(after["http1_requests"] - before["http1_requests"])  # 1
+```
+
+**std.net.79** — A signature that a certificate's issuer made is checked once per process: the TLS client keeps the pairs (certificate, issuer certificate) whose signature verified, as SHA-256 digests of their DER bytes, up to 256 pairs, oldest replaced first, behind a lock. The result depends on those two certificates alone, so a later handshake that sends the same chain skips the signature checks of the chain and still checks everything else (dates, names, usage, constraints, trust) and the server's own CertificateVerify signature. *(ADR 1372)*
+
+```ail norun rules=std.net.79
+use std.net
+
+fn main() !
+    net.get("https://example.com/")?
+    # A later handshake that gets the same chain skips the chain's signature checks.
+    net.get("https://example.com/")?
+    print("ok")
+```
+
+**std.net.85** — `lookup_v6(host str) List[str] ! NetError` gives every IPv6 address of `host`, and `lookup_all(host str) List[str] ! NetError` every address of both families with the IPv6 ones first, each family in the resolver's order and without repeats; both fail with kind `NotFound` for a name with none of the family asked for. `lookup` keeps giving IPv4 addresses only. *(ADR 1376)*
+
+**std.net.86** — an IPv6 address is written as RFC 4291 section 2.2 has it: up to eight groups of one to four hex digits, one `::` for a run of zero groups, and the last 32 bits as `a.b.c.d` if wanted; no zone (`%eth0`). Its text from `lookup_v6`, `lookup_all`, `Conn.peer` and `Listener.addr` is the form of RFC 5952: lower case, no leading zeros, the longest run of two or more zero groups (the first of equals) as `::`, and `::ffff:a.b.c.d` for an IPv4-mapped address. A literal is not looked up: it gives itself, so `lookup_all("[::1]")` is `["::1"]` and `lookup("::1")` fails with `NotFound`. A name with a colon that is not a literal is `NotFound`. *(ADR 1376)*
+
+**std.net.87** — an IPv6 host is written in brackets wherever a port follows it: `net.listen("[::1]:8080")`, `net.udp` excepted (std.net.73 stays IPv4), `http://[::1]:8080/`, `ws://[::1]/`, `net.connect("::1", 8080)` (here the host is its own argument and the brackets are optional). `[::]` listens on every IPv6 address and takes IPv4 connections too; a listener on a name keeps its IPv4 address. A `HOST:PORT` whose host has a colon and no brackets is a `BadUrl`. A `Host` header and the TLS certificate check keep the bracketed form (an IP address entry of the certificate is matched, std.tls.2). `Conn.peer` and `Listener.addr` read `[v6]:port` for an IPv6 address. *(ADR 1376)*
+
+**std.net.88** — `connect`, `connect_tls`, `get` and every other call that opens a connection to a name try its addresses as RFC 8305 (Happy Eyeballs) says: IPv6 first, then the families alternate; the first attempt starts at once, the next 250 ms later, or at once when an attempt fails; the first to connect wins and the others close. The time limit (`connect_within`, std.net.77) covers the whole race; one address is a plain connect. A host without IPv6 support skips the IPv6 addresses without waiting. When every attempt fails, the error is that of the last. *(ADR 1376)*
+
+**std.net.89** — name resolution gives both families: `localhost` is `::1` and `127.0.0.1`; the hosts file gives every address of a name; macOS asks `getaddrinfo`; Linux and Windows ask the first of up to three IPv4 DNS servers that knows the name for its `AAAA` records and then its `A` records (RFC 3596). An answer with no record of the type asked for ends that query at once. DNS servers with an IPv6 address are not used. *(ADR 1376)*
+
+```ail rules=std.net.85,std.net.86,std.net.87,std.net.88,std.net.89
+use std.net
+
+fn main() !
+    print(net.lookup_all("[2001:DB8:0:0:0:0:0:1]")?.join(","))  # 2001:db8::1
+    print(net.lookup_all("::ffff:1.2.3.4")?.join(","))          # ::ffff:1.2.3.4
+    print(net.lookup_v6("localhost")?.join(","))                # ::1
+    print(net.lookup_all("localhost")?.join(","))               # ::1,127.0.0.1
+    print(net.lookup("localhost")?.join(","))                   # 127.0.0.1
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    c := net.connect("localhost", port)?                        # ::1 first, then 127.0.0.1
+    print(c.peer().starts_with("127.0.0.1:"))                   # true
+    c.close()
+    l.close()
+```
+
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
 
 **std.tls.2** — certificate check failures: A certificate that is malformed, has a bad time, a trailing byte, a non-minimal length or an unexpected element, or that does not match the server, fails with kind `tls` as a `TlsError` of kind `Certificate`. *(ADR 0360)*
@@ -1453,6 +2454,19 @@ fn main() !
 **std.tls.3** — protocol and root-store failures: A protocol error that is not a record error, and a root-store error passed through, fail with kind `tls` as a `TlsError` of kind `Protocol`. *(ADR 0360)*
 
 **std.tls.4** — crypto primitive failures: a primitive's failure surfaces only as a TLS failure of kind `tls`, never as a separate error of its own. *(ADR 0360)*
+
+**std.tls.5** — session resumption: the TLS client keeps the session tickets (RFC 8446 section 4.6.1) a server sends and offers the newest unexpired one for the same host, peer address and ALPN choice on its next handshake (`psk_dhe_ke`, a binder over the hello). A server that accepts it skips the certificate exchange; one that ignores it or sends no tickets gets a full handshake, with the same checks as before. A ticket is used once, kept for at most the server's lifetime or 7 days, 2 per origin and 16 in all, and is dropped when a HelloRetryRequest follows. The cache is shared by every task, behind a lock. With `AIL_NET_DEBUG` set a line `tls: HOST resumed handshake` or `full handshake` names the outcome. 0-RTT early data is never sent. *(ADR 1339)*
+
+```ail norun rules=std.tls.5
+use std.net
+
+fn main() !
+    mut o := net.options()
+    o.headers["Connection"] = "close"
+    for _ in 0..2
+        r := net.request("GET", "https://example.com/", o)?
+        print(r.status)          # the second handshake resumes the first one's ticket
+```
 
 ```ail norun rules=std.net.27
 use std.net
@@ -1663,10 +2677,32 @@ fn main()
     print("woke")
 ```
 
+**std.time.3** — `mono_ns() int` is a monotonic clock in nanoseconds: it never
+goes back when the wall clock is set, so it measures elapsed time and sets
+deadlines. Its zero is not defined (not the epoch), so only differences of two
+readings mean anything. It reads `CLOCK_MONOTONIC` on Linux,
+`clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` on macOS (it stops while the machine
+sleeps) and the performance counter on Windows. It needs the `clock`
+capability, like `now_ms`. In a test after `test.clock(ms)` it is `ms` in
+nanoseconds (test.stub.4). *(ADR 1221)*
+
+**std.time.4** — `since_ms(start_ns int) int` is the whole milliseconds from
+the reading `start_ns` of `mono_ns()` to now, truncated toward zero. *(ADR 1221)*
+
+```ail rules=std.time.3,std.time.4
+use std.time
+
+fn main()
+    start := time.mono_ns()
+    time.sleep_ms(5)
+    print(time.mono_ns() >= start + 5_000_000)   # true
+    print(time.since_ms(start) >= 5)             # true
+```
+
 ## Calendar: `std.time.date`
 
 A standard module written in AIL (`use std.time.date`, ADR 0447). A
-**duration** is an `int` of milliseconds; the constants `date.SEC`, `MIN`,
+**duration** is an `int` of milliseconds (`duration_text` writes one, `parse_duration` reads one); the constants `date.SEC`, `MIN`,
 `HOUR` and `DAY` name the usual ones. A **zone** is a `str`: `"UTC"` (or
 `"Z"`), a fixed offset such as `"+05:30"` (`±HH`, `±HHMM` or `±HH:MM`), or an
 IANA name such as `"America/New_York"` read from the platform's tz database
@@ -1718,7 +2754,7 @@ with a space, `%j` day of year, `%H` hour, `%I` 12-hour, `%p` AM or PM, `%M`
 minute, `%S` second, `%f` milliseconds, `%a` and `%A` weekday name, `%b` and
 `%B` month name (English), `%z` `+0530`, `%:z` `+05:30`, `%Z` the zone text,
 `%s` Unix seconds, `%%` a percent sign. An unknown token such as `%q` is kept
-as written. *(ADR 0451)*
+as written. *(ADR 0451, extended by std.date.23)*
 
 **std.date.11** — `date.now()` is the current instant in UTC and
 `date.now_local()` the current instant in the system zone (`tz.system()`, UTC
@@ -1825,6 +2861,104 @@ fn zone_why(zone str) str
 fn main()
     print(zone_why("Mars/Base"))  # unknown zone
 ```
+
+**std.date.21** — `date.duration_text(ms int) str` writes a duration as days,
+hours, minutes, seconds and milliseconds, largest first and separated by a
+space, with the zero parts left out: `3723000` is `1h 2m 3s`, `86401500` is `1d
+1s 500ms`. Zero is `0s`. A negative duration is the text of its size with a
+leading `-`. *(ADR 1221)*
+
+**std.date.22** — `date.parse_duration(text str) int ! DateError` reads
+`NUMBER UNIT` pairs, optionally separated by spaces and in any order, and adds
+them: units `d`, `h`, `m`, `s` and `ms` (`90s`, `1h30m`, `2d`, `1h 2m 3s`). A
+leading `-` makes the sum negative. The result is milliseconds. Text with no
+pair, a number with no unit, a unit with no number, a unit that is not one of
+the five, or a sum over 10^18 milliseconds fails with `DateError` and a `why`
+of `expected a duration such as 1h30m`, `expected a unit after the number`,
+`expected a number before the unit`, ``unknown unit `U` (write d, h, m, s or
+ms)`` or `duration too large`. `parse_duration(duration_text(n))` is `n`.
+*(ADR 1221)*
+
+```ail rules=std.date.21,std.date.22
+use std.time.date
+
+fn why(text str) str
+    ms := date.parse_duration(text) else err
+        return err.why
+    return "{ms}"
+
+fn main()
+    print(date.duration_text(3723000))  # 1h 2m 3s
+    print(why("1h30m"))                 # 5400000
+    print(why("5x"))                    # unknown unit `x` (write d, h, m, s or ms)
+```
+**std.date.23** — `dt.format(pattern)` also replaces `%C` century, `%k` hour and `%l` 12-hour
+padded with a space, `%P` am or pm, `%h` (as `%b`), `%u` weekday 1-7 from Monday, `%w` weekday 0-6
+from Sunday, `%U` and `%W` week of the year (Sunday or Monday first, 00-53), `%G`, `%g` and `%V`
+the ISO 8601 week year, its last two digits and the week (01-53), and these shorthands: `%F`
+`%Y-%m-%d`, `%T` and `%X` `%H:%M:%S`, `%R` `%H:%M`, `%D` and `%x` `%m/%d/%y`, `%r` `%I:%M:%S %p`,
+`%c` `%a %b %e %H:%M:%S %Y`, `%n` a newline, `%t` a tab. The names and shorthands are those of
+the C locale. A `-` after the `%` drops the padding of a number token (`%-d` is `5` for the fifth)
+and `_` pads it with spaces (`%_m`); both leave a name token as it is. An unknown token, with or
+without a flag, is kept as written. *(ADR 1247)*
+
+**std.date.24** — `dt.rfc2822()` is `Tue, 20 Oct 2026 17:01:52 +0000` in the offset of `dt`, and
+`dt.http_date()` is `Tue, 20 Oct 2026 17:01:52 GMT`, the instant in UTC, the form of the HTTP
+`Date`, `Last-Modified` and `Expires` headers (RFC 9110). RFC 3339 text is `dt.iso()`
+(std.date.9). *(ADR 1247)*
+
+**std.date.25** — `date.parse_rfc3339(text)` reads an RFC 3339 timestamp: `YYYY-MM-DDTHH:MM:SS`,
+an optional fraction and an offset, with `T` or `t` between the date and the time and `Z` or `z`
+for UTC. It is stricter than `parse_iso` (std.date.14): seconds and an offset are required and a
+space is refused. `date.parse_rfc2822(text)` reads `[Tue,] 20 Oct 2026 17:01[:52] ZONE` as in an
+email or HTTP `Date` header, with `±HHMM`, `Z`, `UT`, `UTC`, `GMT` or a North American name
+(`EST`, `EDT`, `CST`, `CDT`, `MST`, `MDT`, `PST`, `PDT`) as the zone; the weekday is not checked
+and a trailing `(comment)` is dropped. Both fail with `DateError` (std.date.15), the `why` being
+that of the failed step. *(ADR 1247)*
+
+**std.date.26** — `date.parse_format(text, pattern)` reads `text` by a pattern in the tokens of
+`format` and returns the `DateTime` in the text's own offset; `date.parse_format_in(text,
+pattern, zone)` reads text with no offset in `zone` (std.date.14: an offset in the text still
+wins). Readable tokens: `%Y` (four digits), `%y` (00-68 is 2000-2068, 69-99 is 1969-1999), `%m`,
+`%d`, `%e`, `%j`, `%H`, `%k`, `%I`, `%l`, `%M`, `%S`, `%f` (one to nine digits, kept to
+milliseconds), `%p` and `%P` (AM or PM in any case), `%b`, `%B`, `%h`, `%a` and `%A` (a full
+name or its first three letters in any case; the weekday is not checked), `%z` (`Z`, `UT`,
+`UTC`, `GMT`, `±HH:MM`, `±HHMM`), `%s` (Unix seconds, giving UTC), the shorthands `%F`, `%T`, `%R`,
+`%D` and `%r`, `%n` and `%t` (whitespace) and `%%`. A number token takes one or two digits
+(three for `%j`), so `%Y%m%d` reads `20261020`. A space in the pattern matches any run of
+spaces and tabs, including none; every other pattern character must match. The date must come
+from `%Y` with `%m` and `%d` (or `%j`); hour, minute, second and fraction default to 0.
+*(ADR 1247)*
+
+**std.date.27** — `parse_format` and `parse_format_in` fail with `DateError` (std.date.15) and
+a `why` of `no such day`, `time out of range`, `12-hour clock goes 1 to 12`, `%I needs %p`
+(a 12-hour hour with no `%p`), `no offset (use %z, or parse_format_in)`, `the pattern has no
+year (add %Y)`, `the pattern has no month and day (add %m and %d, or %j)`, `unexpected text
+after the pattern`, `expected \`C\`` for a pattern character `C` the text lacks, `expected a
+4-digit year`, `expected a month name`, `expected a weekday name`, `expected AM or PM`,
+`expected an offset such as Z, +HH:MM or +HHMM`, `offset out of range`, `unknown zone` or
+`can't read the token \`%X\` (std.date.26 lists the ones that can be read)`; a number token with
+no digit fails with `expected` and what it reads (`a month`, `a day`, `an hour`...). *(ADR 1247)*
+
+```ail rules=std.date.23,std.date.24,std.date.25,std.date.26,std.date.27
+use std.time.date
+
+fn read(text str, pattern str) str
+    d := date.parse_format(text, pattern) else err
+        return "{err}"
+    return d.iso()
+
+fn main()
+    t := date.parse_rfc3339("2026-10-20T17:01:52Z") else return
+    print(t.format("%F %T, week %V, %-d %B"))  # 2026-10-20 17:01:52, week 43, 20 October
+    print(t.rfc2822())                         # Tue, 20 Oct 2026 17:01:52 +0000
+    print(t.http_date())                       # Tue, 20 Oct 2026 17:01:52 GMT
+    print(read("5/10/2026 9:30 pm +0200", "%d/%m/%Y %I:%M %p %z"))  # 2026-10-05T21:30:00+02:00
+    print(read("2026-02-30 Z", "%F %z"))       # no such day: `2026-02-30 Z`
+    m := date.parse_rfc2822("Tue, 20 Oct 2026 13:01 EDT") else return
+    print(m.http_date())                       # Tue, 20 Oct 2026 17:01:00 GMT
+```
+
 ## Zones: `std.tz`
 
 **std.tz.1** — `tz.offset(zone, secs)` is the UTC offset in seconds of IANA
@@ -1910,22 +3044,26 @@ fn main()
 ## Streaming files: `std.file`
 
 `use std.file` opens a file as a handle read or written a piece at a time;
-`std.fs` reads and writes whole files. The handles are written over
-`std.fs` (`read_range`, `write_at`, `append_bytes`), so they hold no operating-system
-resource and act the same on macOS, Linux and Windows. Both are `unique`
-(`own.uniq.1`). A failure is the `fs.IoError` of `std.fs` (`std.err.1`);
+`std.fs` reads and writes whole files. Each handle holds one descriptor from its
+open to its end (`fd_open`, `fd_read`, `fd_write`, `fd_close`, `std.fs.45` to
+`std.fs.48`), so a stream pays one open, not one per part, and acts the same on macOS,
+Linux and Windows. Both are `unique` (`own.uniq.1`). A failure is the `fs.IoError` of `std.fs` (`std.err.1`);
 misuse by the program (a negative offset or count, `seek` on an appending
-writer) traps. *(ADR 1071)*
+writer) traps. *(ADR 1071, ADR 1341)*
 
 **std.file.1** — `open(path str) Reader ! fs.IoError` opens `path` for reading
 at byte 0 and fails as `fs.read_range` does (`not_found`, `permission`,
 `is_dir`). `r.close()` ends the reader; a reader that goes out of scope ends
-too. No file is held open, so the file may be renamed or removed meanwhile.
-*(ADR 1071)*
+too, so a reader cannot leak its descriptor. The reader keeps the file it opened:
+renaming, removing or replacing the path meanwhile does not change what it reads
+(on Windows the system may refuse such a change while the file is open). A read
+after `close` fails with `fs.IoError`. *(ADR 1071, ADR 1341)*
 
 **std.file.2** — `r.read(n int) bytes ! fs.IoError` returns up to `n` bytes
 from the position and moves it past them. It returns fewer than `n` only when
-the file ends, and empty bytes at the end. A negative `n` traps. *(ADR 1071)*
+the file ends, and empty bytes at the end. A negative `n` traps. A read of
+262144 bytes or more is one read of the file, with no copy after it.
+*(ADR 1071, ADR 1341)*
 
 **std.file.3** — `r.read_exact(n int) bytes? ! fs.IoError` returns exactly `n`
 bytes, or `none` when fewer remain; then the position is unchanged, so a
@@ -1965,13 +3103,15 @@ each give `Writer ! fs.IoError`. `create` makes the file or empties it and
 writes from byte 0; `append` makes it when missing and adds at the end, each
 flush being one append, so several writers may add to one file; `update`
 makes it when missing, empties nothing and writes from byte 0 so that `seek`
-can patch it. They fail as `fs.write_bytes` does. *(ADR 1071)*
+can patch it. They fail as `fs.write_bytes` does. The file stays open from the
+call until `close` or `drop`. *(ADR 1071, ADR 1341)*
 
 **std.file.7** — `w.write(text str)`, `w.write_line(text str)` (adds `\n`) and
 `w.write_bytes(data bytes)`, each `! fs.IoError`, add to a buffer. At 65536
 bytes held the buffer is written, and `w.flush() ! fs.IoError` writes it at
-once; after a failed flush the bytes stay buffered. A reader of the file sees
-only what has been flushed. *(ADR 1071)*
+once; after a failed flush the bytes stay buffered. A `write_bytes` of 65536
+bytes or more writes what is held, then its own bytes, with no copy. A reader
+of the file sees only what has been flushed. *(ADR 1071)*
 
 **std.file.8** — `w.tell() int` is the offset the next byte will have,
 counting what is buffered; `w.seek(pos int) ! fs.IoError` flushes and moves the
@@ -1979,16 +3119,68 @@ write position (bytes between the old end and a position past it are zero). A
 negative `pos`, or `seek` on a writer made by `append`, traps. *(ADR 1071)*
 
 **std.file.9** — `w.close() ! fs.IoError` flushes and ends the writer, and is
-the way to see a failure. A writer that goes out of scope is flushed by its
-`drop` (`own.uniq.3`) on every path, a trap included, but a `drop` cannot
-report a failure, so write `w.close()?` where the data matters. *(ADR 1071)*
+the way to see a failure, and closes the descriptor. A writer that goes out of scope is
+flushed and closed by its `drop` (`own.uniq.3`) on every path, a trap included, but a `drop`
+cannot report a failure, so write `w.close()?` where the data matters. *(ADR 1071, ADR 1341)*
 
 **std.file.10** — `w.sync() ! fs.IoError` flushes the writer and then asks the
 operating system to put the file on the disk (`fs.sync`, `std.fs.38`), so the
 data written so far survives a power failure. `close` and `drop` flush but do not
 sync. *(ADR 1098)*
 
-```ail norun rules=std.file.6,std.file.7,std.file.8,std.file.9,std.file.10
+**std.file.11** — A write to a handle goes to the file it opened, as with any open file.
+A writer made by `create` or `update` that is open when its path is removed keeps writing to
+the removed file without an error. A program that reads a file a writer is still buffering
+sees only what has been flushed (`std.file.7`). *(ADR 1341)*
+
+**std.file.12** — *(experimental)* `r.read_into(buf List[u8], n int) int ! fs.IoError` reads up to `n` bytes from the
+position into `buf`, replaces its contents with them, moves the position past them and returns the count: `n` unless the
+file ends, and 0 with an empty `buf` at the end. A loop that passes the same list reads with no new buffer each time. A
+read of 262144 bytes or more goes from the file into the list in one call (`std.fs.49`); a smaller one is served as `r.read(n)`
+is, so mixing `read` and `read_into` keeps one position. A negative `n` traps. *(ADR 1345)*
+
+**std.file.13** — *(experimental)* `r.read_at(off int, n int) bytes ! fs.IoError` returns up to `n` bytes at byte `off`,
+fewer only where the file ends and none past it. It moves nothing: the position and what the reader has buffered stay
+as they were, and it is one positioned read (`pread`) on the descriptor the reader holds, so a program that reads many
+ranges of one archive opens it once and does not pay `fs.read_range`'s open, size check and close per range. A negative `off` or `n`
+traps. *(ADR 1373)*
+
+```ail rules=std.file.13
+use std.file
+
+fn main() !
+    path := "{fs.temp_dir()}/read-at-example.bin"
+    fs.write_bytes(path, b"0123456789")?
+    mut r := file.open(path)?
+    print(r.read(2)?.len())              # 2
+    print(r.read_at(6, 3)?.len())        # 3
+    print(r.read_at(8, 9)?.len())        # 2
+    print(r.read_at(20, 4)?.len())       # 0
+    print(r.tell())                      # 2: unchanged
+    r.close()
+    fs.remove(path)?
+```
+
+```ail rules=std.file.12
+use std.file
+
+fn main() !
+    path := "{fs.temp_dir()}/read-into-example.bin"
+    fs.write_bytes(path, bytes.zeros(600000))?
+    mut r := file.open(path)?
+    mut buf := List[u8]()
+    mut total := 0
+    while true
+        n := r.read_into(mut buf, 262144)?
+        if n == 0
+            break
+        total += n
+    print(total)
+    r.close()
+    fs.remove(path)?
+```
+
+```ail norun rules=std.file.6,std.file.7,std.file.8,std.file.9,std.file.10,std.file.11
 use std.file
 
 fn main() !
@@ -2095,6 +3287,84 @@ fn main()
     print(rows.len())
 ```
 
+**std.csv.8** — `Dialect` has the public fields `sep char`, `quote char`,
+`backslash bool`, `eol str` and `always bool`. Details: [below](#more-on-stdcsv8). *(ADR 1259)*
+
+**std.csv.9** — `parse_with(text, d)` and `records_with(text, d)` read as
+`parse` and `records` do, with `d.sep` between fields and `d.quote` around
+them. Details: [below](#more-on-stdcsv9). *(ADR 1259)*
+
+**std.csv.10** — `quote_with(field, d)`, `row_text(row, d)`,
+`write_with(rows, d)` and `write_records_with(header, recs, d)` write as
+`quote`, `write` and `write_records` do. Details: [below](#more-on-stdcsv10). *(ADR 1259)*
+
+```ail rules=std.csv.8,std.csv.9,std.csv.10
+use std.csv
+
+fn main() !
+    rows := csv.parse_with("a;b\n\"x;y\";2\n", csv.semicolon())?
+    print(rows[1][0])                     # x;y
+    mut d := csv.tsv()
+    d.eol = "\r\n"
+    print(csv.write_with(rows, d).len())   # 12
+```
+
+**std.csv.11** — `write_row(mut w, row, d) ! fs.IoError` writes one row and its
+line ending to a `file.Writer` (`std.file.6`), so a table
+larger than memory is written as it is produced. *(ADR 1259)*
+
+**std.csv.12** — `open(path)` and `open_with(path, d)` give a `Rows` reader
+`! fs.IoError | CsvError`. `r.next()` returns the next row, or `none` at the
+end; `r.next_record()` returns it as a map keyed by the first row, read on the
+first call. Details: [below](#more-on-stdcsv12). *(ADR 1259)*
+
+```ail norun rules=std.csv.11,std.csv.12
+use std.csv
+use std.file
+
+fn main() !
+    mut w := file.create("out.csv")?
+    csv.write_row(mut w, ["name", "qty"], csv.dialect())?
+    csv.write_row(mut w, ["bolt", "4"], csv.dialect())?
+    w.close()?
+    mut r := csv.open("out.csv")?
+    while true
+        rec := r.next_record()? else break
+        print(rec["name"])
+```
+
+**std.csv.13** — `col_str`, `col_int`, `col_float` and `col_bool(rec, name)`
+read one column of a record `! CsvError` (a missing column, or text that is
+not that type, with `row` 0); `col_opt_str`, `col_opt_int`, `col_opt_float` and
+`col_opt_bool` give `none` for an empty column. *(ADR 1259)*
+
+**std.csv.14** — `impl CsvRow for T` with no body derives, for a struct whose
+fields are `str`, `int`, `float`, `bool` or one of those with `?`:
+`T.csv_header() List[str]` (the field names), `t.to_csv_row() List[str]` and
+`T.from_csv_row(rec) T ! CsvError`, which reads each field by its name with
+`col_*`; `none` is an empty field. Details: [below](#more-on-stdcsv14). *(ADR 1259)*
+
+**std.csv.15** — `read_as[T CsvRow](text)` gives one `T` per row after the
+header, and `write_as(items)` writes the header and then each `to_csv_row`;
+`read_as_with` and `write_as_with` take a `Dialect`. A row whose column fails
+reports its row number. *(ADR 1259)*
+
+```ail rules=std.csv.13,std.csv.14,std.csv.15
+use std.csv
+
+struct Item
+    name str
+    qty int
+    note str?
+
+impl csv.CsvRow for Item
+
+fn main() !
+    items := csv.read_as[Item]("name,qty,note\nbolt,4,\n")?
+    print(items[0].qty)                   # 4
+    print(csv.write_as(items).trim())     # name,qty,note and bolt,4,
+```
+
 ## Configuration files: `std.toml`
 
 **std.toml.1** — `use std.toml` provides `parse(text str) Json ! TomlError`,
@@ -2111,8 +3381,10 @@ of a line drops the break and the blanks after it. Literal strings (`'...'`,
 
 **std.toml.3** — Integers (decimal, `0x`, `0o`, `0b`, `_` between digits, a
 leading `+` or `-`) and floats read as `Num`, so an integer beyond 2^53 loses
-precision. A date, time or date-time (`1979-05-27`, `07:32:00`,
-`1979-05-27 07:32:00Z`) is kept as the `Str` of its TOML spelling. *(ADR 0901)*
+precision. `inf`, `+inf`, `-inf`, `nan`, `+nan` and `-nan` are the
+infinite and NaN `Num`s (`std.toml.11`). A date, time or date-time
+(`1979-05-27`, `07:32:00`, `1979-05-27 07:32:00Z`) is kept as the `Str` of its
+TOML spelling. *(ADR 0901, ADR 1257)*
 
 **std.toml.4** — A key is bare (letters, digits, `_`, `-`), `"quoted"` or
 `'literal'`; dots between parts name nested tables (`a.b = 1`). *(ADR 0901)*
@@ -2160,6 +3432,64 @@ fn main()
     print(doc.to_text())
 ```
 
+**std.toml.9** — `write(j Json) str ! TomlWriteError` gives TOML text for an
+`Obj`: first the members that are values, one `key = value` line each, then
+each `Obj` member as a `[a.b]` table and each non-empty array of `Obj`s as one
+`[[a]]` table per item, in member order. Details: [below](#more-on-stdtoml9). *(ADR 1257)*
+
+**std.toml.10** — A key is bare when it is not empty and holds only ASCII
+letters, digits, `_` and `-`; any other key is written as a basic string. Details: [below](#more-on-stdtoml10). *(ADR 1257)*
+
+**std.toml.11** — A `Str` is a basic string with `"`, `\` and the control
+characters escaped (`\n`, `\t`, `\r`, `\b`, `\f`, else `\uXXXX`); it is never
+written as a date, so a date read by `parse` is written back as a quoted
+string. Details: [below](#more-on-stdtoml11). *(ADR 1257)*
+
+**std.toml.12** — TOML has no null, and the root must be a table: `write`
+fails with `TomlWriteError`, an error with `why str` and `path str`, for a
+`Null` anywhere (path `a.b`, or `xs[1]` inside an array) and for a root that is
+not an `Obj` (path `(root)`). Its text is `WHY (at PATH)`. *(ADR 1257)*
+
+```ail rules=std.toml.9,std.toml.10,std.toml.11,std.toml.12
+use std.toml
+
+fn main() !
+    doc := Json.Obj([
+        JsonMember("name", Json.Str("a\"b")),
+        JsonMember("a.b", Json.Num(8000.0)),
+        JsonMember("pt", Json.Obj([JsonMember("x", Json.Num(0.25))])),
+        JsonMember("rows", Json.Arr([Json.Obj([JsonMember("id", Json.Num(1.0))])])),
+    ])
+    print(toml.write(doc)?.trim_end())
+    bad := toml.write(Json.Obj([JsonMember("a", Json.Null)])) else err
+        print(err)   # null has no TOML value: leave the key out (at a)
+        ""
+    print(bad)
+```
+
+**std.toml.13** — A document that TOML 1.0 forbids fails with `TomlError`; it is
+never read leniently. Details: [below](#more-on-stdtoml13). *(ADR 1295)*
+**std.toml.14** — A table is defined once. Details: [below](#more-on-stdtoml14). *(ADR 1295)*
+```ail rules=std.toml.13,std.toml.14
+use std.toml
+
+fn show(src str)
+    doc := toml.parse(src) else err
+        print(err)
+        return
+    print(doc.to_text())
+
+fn main()
+    show("a = 0x_1")             # invalid value '0x_1' (line 1)
+    show("a = 1__0")             # invalid value '1__0' (line 1)
+    show("a = 1.")               # invalid value '1.' (line 1)
+    show("d = 2023-02-29")       # invalid date or time '2023-02-29' (line 1)
+    show("s = \"a\u{1}b\"")      # control character in a string (line 1)
+    show("[a]\nb = 1\n[a]")      # table 'a' is already defined (line 3)
+    show("a = \{ b = 1 }\na.c = 2")    # 'a' is an inline table or a fixed array and cannot be extended (line 2)
+    show("[a.b.c]\n[a]\nx = 1")  # {"a":{"b":{"c":{}},"x":1}}
+```
+
 ## Configuration files: `std.yaml`
 
 **std.yaml.1** — `use std.yaml` provides `parse(text str) Json ! YamlError`,
@@ -2182,8 +3512,10 @@ nest. Double-quoted strings take the escapes `\0 \a \b \t \n \v \f \r \e \"
 `NULL`, `~` or empty is `Null`; `true`/`True`/`TRUE` and `false`/`False`/`FALSE`
 are `Bool`; decimal integers (a leading `+` or `-`), `0x` and `0o` integers
 and floats (`.5`, `1e3`) are `Num`; anything else is `Str`. `yes`, `no`, `on`,
-`off` and `1.2.3` are strings. A quoted scalar is always a `Str`. An integer
-beyond 2^53 loses precision. *(ADR 1090)*
+`off` and `1.2.3` are strings. `.inf`, `+.inf`, `-.inf` and `.nan` (also
+`.Inf`, `.INF`, `.NaN`, `.NAN`) are the infinite and NaN `Num`s. A quoted
+scalar is always a `Str`. An integer beyond 2^53 loses precision.
+*(ADR 1090, ADR 1257)*
 
 **std.yaml.4** — `#` starts a comment at the start of a line or after a blank,
 outside quotes; `a#b` is not a comment. *(ADR 1090)*
@@ -2235,6 +3567,63 @@ fn main()
             print(err)   # duplicate key 'a' (line 2), then the anchor and tab errors
             Json.Null
         print(doc.to_text())
+```
+
+**std.yaml.11** — `write(j Json) str` gives YAML text in block style: a map is
+`key: value` lines, a list is `- item` lines, two spaces a level, in member
+order, and the text ends in a line break. A map in a list starts on the
+dash's line (`- key: v`). Details: [below](#more-on-stdyaml11). *(ADR 1257)*
+
+**std.yaml.12** — A `Str` is written plain when reading it back gives the same
+string, and in `"..."` otherwise: empty or with outer blanks, one that
+resolves to another type (`"no"`, `"3"`, `"null"`), one that starts with an
+indicator (`-?:,[]{}#&*!|>'"%@` or `` ` `` or `.`), holds `: ` or ` #`, ends in
+`:`, holds a control character, or, inside `[...]` or `{...}`, holds `,[]{}`.
+`yes`, `no`, `on` and `off` in any case are quoted too, for readers that take
+them as booleans. Keys follow the same rule. Inside quotes `"`, `\` and the
+control characters are escaped. A string with a line break is written on one
+line with `\n`. *(ADR 1257)*
+
+**std.yaml.13** — A `Num` that is whole and below 1e15 in size is written
+without a fraction; infinity and NaN are `.inf`, `-.inf` and `.nan`.
+`parse(write(j))` has the value of `j`. *(ADR 1257)*
+
+**std.yaml.14** — `write` never fails: every `Json` value has a YAML text.
+Comments, anchors and block scalars are not written. *(ADR 1257)*
+
+```ail rules=std.yaml.11,std.yaml.12,std.yaml.13,std.yaml.14
+use std.yaml
+
+fn main() !
+    doc := Json.Obj([
+        JsonMember("name", Json.Str("no")),
+        JsonMember("n", Json.Num(3.0)),
+        JsonMember("tags", Json.Arr([Json.Str("a"), Json.Str("b c")])),
+        JsonMember("rows", Json.Arr([Json.Obj([JsonMember("id", Json.Num(1.0))])])),
+    ])
+    text := yaml.write(doc)
+    print(text.trim_end())
+    print(yaml.parse(text)?.to_text() == doc.to_text())
+```
+
+**std.yaml.15** — Text YAML 1.2 forbids fails with `YamlError`. Details: [below](#more-on-stdyaml15). *(ADR 1295)*
+```ail rules=std.yaml.15
+use std.yaml
+
+fn show(src str)
+    doc := yaml.parse(src) else err
+        print(err)
+        return
+    print(doc.to_text())
+
+fn main()
+    show("[a,, b]")                # empty entry before ',' (line 1)
+    show("a: [-, b]")              # a lone '-' in a flow collection must be quoted (line 1)
+    show("k: [a,\nb]")             # a flow collection must be indented more than its key (line 2)
+    show("a: |\n   \n  x\n")       # a blank line is indented more than the first line of the block (line 3)
+    show("a: |+\n  x\n\nb: 1\n")   # {"a":"x\n\n","b":1}
+    show("a:\tb")                  # {"a":"b"}
+    show("...\n")                  # null
 ```
 
 ## Key-value files: `std.kv`
@@ -2290,6 +3679,52 @@ together, so it suits small data. *(ADR 1098)*
 
 **std.kv.9** — `KvError` is an error with `why str`; its text is `why`.
 *(ADR 1098)*
+
+**std.kv.10** — `scan(prefix str) List[str]` lists the keys that start with
+`prefix` (`""` lists all), and `range(lo, hi str) List[str]` the keys `k` with
+`lo <= k < hi`; both are sorted and read memory only. *(ADR 1265)*
+
+**std.kv.11** — `kv.batch() Batch` makes an empty batch; `Batch.set(mut self,
+key, value bytes)` and `Batch.remove(mut self, key)` add changes to it, and
+`len() int` counts them. Nothing is written until `Store.apply`. *(ADR 1265)*
+
+**std.kv.12** — `apply(mut self, b Batch) ! fs.IoError | KvError` writes all of
+the batch's changes as one record: a `klen` of `0xFFFFFFFF`, the body length,
+the changes (each as in `std.kv.5` but with no checksum of its own) and one
+CRC-32 of all of it. Details: [below](#more-on-stdkv12). *(ADR 1265)*
+
+**std.kv.13** — `open` treats a batch record like any record: one that is cut
+short or fails its checksum, and everything after it, is cut off the file.
+*(ADR 1259)*
+
+**std.kv.14** — `compact` writes one plain record per key, so the log of a
+compacted store holds no batch record. *(ADR 1265)*
+
+```ail rules=std.kv.10,std.kv.11,std.kv.12,std.kv.13,std.kv.14
+use std.kv
+
+fn main() !
+    dir := fs.make_temp_dir("ail-kv-doc-")?
+    path := "{dir}/shop.kv"
+    mut s := kv.open(path)?
+    s.set("cart:1", b"pen")?
+    s.set("cart:2", b"ink")?
+    s.set("user:1", b"al")?
+    print(s.scan("cart:").join(","))            # cart:1,cart:2
+    print(s.range("a", "d").join(","))          # cart:1,cart:2
+    mut b := kv.batch()
+    b.remove("cart:1")
+    b.set("order:1", b"pen,ink")
+    s.apply(b)?                                 # both changes or neither
+    print(s.keys().sorted().join(","))          # cart:2,order:1,user:1
+    s.compact()?
+    s.close()
+    mut again := kv.open(path)?
+    print(again.scan("").len())                 # 3
+    again.close()
+    fs.remove(path)?
+    fs.remove(dir)?
+```
 
 ```ail rules=std.kv.1,std.kv.2,std.kv.3,std.kv.4,std.kv.8
 use std.kv
@@ -2349,6 +3784,270 @@ fn main() !
     fs.remove(path)?
     fs.remove(dir)?
 ```
+
+## SQL databases: `std.db`
+
+**std.db.1** — `use std.db` (or no `use`, `std.use.4`) provides
+`open(path str) Db ! DbError`, which opens the database kept in the file
+`path` and makes it when the file is missing or empty, and `memory() Db`, a
+database that lives only in memory (`open(":memory:")` is the same). A `Db`
+is a `unique struct` (`own.uniq.1`): a file has one handle at a time.
+`close(move self)` ends the use; dropping the handle does the same. The
+engine is written in AIL over `std.fs` and behaves the same on every target.
+*(ADR 1207)*
+
+**std.db.2** — `CREATE` and `DROP` of tables and indexes change the schema; without `IF [NOT] EXISTS` a repeat or missing name fails with kind `Schema`. Details: [Schema and statements](#schema-and-statements). *(ADR 1207)*
+
+**std.db.3** — `exec(mut self, sql str, params List[Value]) int ! DbError`
+runs the statements of `sql`, separated by `;`, and returns the number of rows
+they inserted, changed or deleted. `query(self, sql str, params List[Value])
+List[Row] ! DbError` runs exactly one `SELECT` and returns its rows. Each `?`
+in the text takes the next value of `params` in order and `?N` takes value
+`N` (from 1); a parameter is a value, never SQL text, so it cannot change the
+statement. When the number of parameters and values differ, or `query` gets
+another statement, the call fails with kind `Usage` and runs nothing. Named
+parameters (`:name`) are a `Syntax` error. *(ADR 1207)*
+
+**std.db.4** — A `Value` is `Null`, `Int(n int)`, `Real(x float)`,
+`Text(s str)` or `Blob(b bytes)`; in a `List[Value]` argument the variants
+need no `db.Value.` prefix (`type.enum.3`): `[Text("ann"), Int(31)]`. A `Row`
+has `columns List[str]` and `values List[Value]`, in the order of the SELECT
+list. `r.get(col) Value` reads a column by name (exact, then ignoring case,
+as `r.index(col) int?` finds its place);
+a name that is not a column stops the program, like `m[k]` on a missing key.
+`r.int(col) int?`, `r.float(col) float?` (from a REAL or an INTEGER),
+`r.str(col) str?`, `r.bytes(col) bytes?` and `r.bool(col) bool?` (an INTEGER
+other than 0 is true) are `none` when the value is NULL or of another type;
+`r.is_null(col)` tests for NULL. `r.to_json()` is the row as a JSON object, so a
+struct with `impl FromJson` reads it with `T.from_json(r.to_json())?` (an
+INTEGER becomes a JSON number, exact up to 2^53, and a BLOB base64 text). A row
+prints as that JSON text, and a value as SQL shows it (`NULL`, `42`, `2.5`, the
+text, `X'0102'`). *(ADR 1207)*
+
+**std.db.5** — Columns are typed strictly: a wrong type fails with kind `Mismatch`, a broken `NOT NULL` or unique key with kind `Constraint`. Details: [Column types and constraints](#column-types-and-constraints). *(ADR 1207)*
+
+**std.db.6** — Statements other than queries, changes, schema and transaction statements are `Syntax` errors. Details: [Schema and statements](#schema-and-statements). *(ADR 1207)*
+
+**std.db.7** — `INSERT` takes `VALUES` rows or `DEFAULT VALUES`, with `OR IGNORE` and `OR REPLACE`; `last_id() int` is the last row id. Details: [INSERT and file layout](#insert-and-file-layout). *(ADR 1207)*
+
+**std.db.8** — `UPDATE t SET col = expr, ... [WHERE cond]` sets the columns of
+each row where `cond` is true; the expressions see the row as it was. `DELETE
+FROM t [WHERE cond]` deletes them. Both return the number of rows. *(ADR 1207)*
+
+**std.db.9** — `SELECT` has joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and the usual aggregates; subqueries and `UNION` are `Syntax` errors. Details: [SELECT](#select). *(ADR 1207)*
+
+**std.db.10** — Expressions and scalar functions follow SQLite; a comparison with NULL is NULL, and INTEGER overflow fails with kind `Mismatch`. Details: [Expressions and functions](#expressions-and-functions). *(ADR 1207)*
+
+**std.db.11** — A statement runs whole or not at all; `begin`, `commit` and `rollback` group statements, and misuse fails with kind `Transaction`. Details: [Transactions](#transactions). *(ADR 1207)*
+
+**std.db.12** — The file is a checksummed log that `open` replays; `sync` and `compact` keep it durable and small. Details: [INSERT and file layout](#insert-and-file-layout). *(ADR 1207)*
+
+**std.db.13** — A non-empty file that does not start with the header, or
+with the start of it, is not a database: `open` fails with kind `Corrupt` and
+leaves the file alone. *(ADR 1207)*
+
+**std.db.14** — The whole database is held in memory: its memory is about
+the size of its rows, so it suits data smaller than the machine's memory.
+*(ADR 1207)*
+
+**std.db.15** — `DbError` is an error with `kind DbKind` and `why str`; its
+text is `why`. `DbKind` is `Syntax`, `Schema`, `Constraint`, `Mismatch`,
+`Usage`, `Transaction`, `Io` or `Corrupt`: test it with `err.kind ==
+Constraint`, never the text. *(ADR 1207)*
+
+**std.db.16** — A WHERE that is `col = value`, alone or under AND, on the row
+id or a one-column unique key, reads only the matching row; a join `ON
+a.x = b.y` builds a map of the second table, so neither scans every row.
+Other conditions scan the table. *(ADR 1207)*
+
+```ail rules=std.db.1,std.db.2,std.db.3,std.db.4,std.db.6,std.db.7,std.db.14
+fn main() !
+    mut d := db.memory()
+    d.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER)", [])?
+    d.exec("INSERT INTO users (name, age) VALUES (?, ?), (?, ?)", [Text("ann"), Int(31), Text("bob"), Null])?
+    print(d.last_id())                       # 2
+    for r in d.query("SELECT id, name, age FROM users ORDER BY name", [])?
+        print("{r.int("id") else 0} {r.str("name") else ""} {r.int("age") else -1}")
+    print(d.tables())                        # ["users"]
+    d.close()
+```
+
+```ail rules=std.db.5,std.db.15
+fn main() !
+    mut d := db.memory()
+    d.exec("CREATE TABLE t (email TEXT UNIQUE, n INTEGER)", [])?
+    d.exec("INSERT INTO t VALUES ('a@x', 1)", [])?
+    dup := d.exec("INSERT INTO t VALUES ('a@x', 2)", []) else err
+        print(err)                           # UNIQUE constraint failed: t.email (std.db.5)
+        print(err.kind == Constraint)        # true
+        0
+    bad := d.exec("INSERT INTO t VALUES ('b@x', 'two')", []) else err
+        print(err.kind.name())               # Mismatch
+        0
+    print(dup + bad)                         # 0: neither row went in
+    d.exec("INSERT OR REPLACE INTO t VALUES ('a@x', 3)", [])?
+    rows := d.query("SELECT n FROM t", [])?
+    print(rows[0].int("n") else 0)           # 3
+```
+
+```ail rules=std.db.8,std.db.9,std.db.10,std.db.16
+fn main() !
+    mut d := db.memory()
+    d.exec("""
+        CREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE emp (id INTEGER PRIMARY KEY, dept INTEGER, pay INTEGER);
+        INSERT INTO dept (name) VALUES ('eng'), ('ops');
+        INSERT INTO emp (dept, pay) VALUES (1, 100), (1, 120), (2, 90), (NULL, 50)
+        """, [])?
+    print(d.exec("UPDATE emp SET pay = pay + 10 WHERE dept = ?", [Int(2)])?)    # 1
+    rows := d.query("""
+        SELECT dept.name AS team, COUNT(*) AS n, SUM(emp.pay) AS total
+        FROM emp LEFT JOIN dept ON emp.dept = dept.id
+        GROUP BY dept.name ORDER BY total DESC
+        """, [])?
+    for r in rows
+        print(r)
+    print(d.exec("DELETE FROM emp WHERE pay < 60 OR dept IS NULL", [])?)       # 1
+```
+
+```ail rules=std.db.11,std.db.12,std.db.13
+fn main() !
+    dir := fs.make_temp_dir("ail-db-doc-")?
+    path := "{dir}/app.db"
+    mut d := db.open(path)?
+    d.exec("CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER)", [])?
+    d.begin()?
+    d.exec("INSERT INTO kv VALUES ('a', 1)", [])?
+    d.rollback()?                            # the insert is undone
+    d.begin()?
+    d.exec("INSERT INTO kv VALUES ('b', 2)", [])?
+    d.commit()?                              # one record in the file
+    d.sync()?
+    d.close()
+    mut again := db.open(path)?
+    print(again.query("SELECT k FROM kv", [])?.len())   # 1
+    again.compact()?
+    again.close()
+    fs.write_text("{dir}/notes.txt", "just text")?
+    if other := db.open("{dir}/notes.txt")
+        other.close()
+    else err
+        print(err.kind.name())               # Corrupt
+    fs.remove("{dir}/notes.txt")?
+    fs.remove(path)?
+    fs.remove(dir)?
+```
+
+### `std.db` reference
+
+The detail behind `std.db.2`, `std.db.5` to `std.db.7` and `std.db.9` to `std.db.12`. *(ADR 1207)*
+
+#### Schema and statements
+
+`CREATE TABLE`, `CREATE INDEX`, `DROP TABLE` and `DROP INDEX`
+change the schema; `IF NOT EXISTS` and `IF EXISTS` make the repeat or the
+missing name a no-op, and without them it fails with kind `Schema`. Table,
+column and index names are matched without regard to case; quote a name that
+is an SQL keyword (`"order"`, `` `order` ``, `[order]`). `tables() List[str]`
+lists the tables in the order they were made.
+
+The statements are `SELECT`, `INSERT`, `UPDATE`, `DELETE`,
+`CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `DROP TABLE`, `DROP INDEX`, `BEGIN`,
+`COMMIT` (or `END`) and `ROLLBACK`. Any other statement (`ALTER`, `PRAGMA`,
+`CREATE VIEW`, ...) is a `Syntax` error that names the ones std.db runs.
+`--` and `/* */` are comments.
+
+#### Column types and constraints
+
+Columns are typed strictly. A declared type is INTEGER when its
+name contains `INT` or `BOOL`, TEXT when it contains `CHAR`, `CLOB`, `TEXT`,
+`STRING`, `DATE`, `TIME`, `UUID` or `JSON`, BLOB for `BLOB`, `BINARY` or
+`BYTEA`, REAL for `REAL`, `FLOA`, `DOUB`, `NUMERIC` or `DECIMAL`, and ANY when
+it is missing or `ANY`; any other name is a `Syntax` error. An INTEGER column
+takes a REAL with no fraction as the INTEGER, a REAL column takes an INTEGER
+as the REAL, and any other value of the wrong type fails with kind `Mismatch`;
+nothing is converted from or to text. A single-column INTEGER `PRIMARY KEY` is
+the row id: an insert without it (or with NULL) gets one more than the largest
+id the table has had, so ids are never reused. Any other `PRIMARY KEY`,
+`UNIQUE` (on a column or `UNIQUE (a, b)`) and `CREATE UNIQUE INDEX` are unique
+keys: two rows may not have the same values in them, except where a value is
+NULL. `PRIMARY KEY` columns are `NOT NULL`. A `NOT NULL` or key that would be
+broken fails with kind `Constraint` and the message SQLite gives (`NOT NULL
+constraint failed: users.name`, `UNIQUE constraint failed: users.email`).
+`DEFAULT` takes a constant. `REFERENCES` is recorded but not checked, as in
+SQLite without `PRAGMA foreign_keys`; its `ON DELETE` actions, `CHECK`,
+`COLLATE` and generated columns are `Syntax` errors.
+
+#### SELECT
+
+`SELECT [DISTINCT] items [FROM t [AS a] [[LEFT] JOIN u [AS b]
+ON cond | CROSS JOIN u | , u]...] [WHERE cond] [GROUP BY exprs] [HAVING cond]
+[ORDER BY expr [ASC|DESC], ...] [LIMIT n [OFFSET m]]`. An item is `*`, `t.*`
+or an expression with an optional alias; a result column is named by its
+alias, else by its column name, else by its text. ORDER BY takes an alias or
+a 1-based result position. Without ORDER BY the rows come in the order they
+were inserted. Values order NULL first, then numbers by value, text by its
+bytes, blobs by their bytes; DESC reverses that. A name that two tables have
+must be written `t.col`. The aggregates are `COUNT(*)`, `COUNT(x)`, `SUM`,
+`TOTAL`, `AVG`, `MIN`, `MAX` and `GROUP_CONCAT(x [, sep])`, each with an
+optional `DISTINCT`; they skip NULLs, `SUM`, `AVG`, `MIN` and `MAX` of no
+values are NULL and `COUNT` is 0. With no GROUP BY, a SELECT with an aggregate
+gives one row. Subqueries, `UNION`, `RIGHT` and `FULL` joins and `USING` are
+`Syntax` errors.
+
+#### Expressions and functions
+
+Expressions have literals (`42`, `2.5`, `'it''s'`,
+`X'0102'`, `NULL`, `TRUE`, `FALSE`), `?`, columns, `+ - * / %`, `||` (joins
+text), `= == != <> < <= > >=`, `IS [NOT]`, `IS NULL`, `[NOT] IN (...)`,
+`[NOT] LIKE` (`%` and `_`, ASCII case ignored), `[NOT] BETWEEN`, `AND`, `OR`,
+`NOT`, `CASE` and `CAST(x AS type)`. A comparison with NULL is NULL, and a
+WHERE that is NULL drops the row. INTEGER arithmetic stays INTEGER and fails
+with kind `Mismatch` on overflow; `/` and `%` by zero give NULL; `/` rounds
+toward zero. Arithmetic on TEXT or BLOB, and a condition that is TEXT, fail
+with kind `Mismatch`. The functions are `lower`, `upper`, `length`, `abs`,
+`round(x [, digits])`, `substr(s, start [, len])`, `trim`, `ltrim`,
+`rtrim`, `replace`, `instr`, `coalesce`, `ifnull`, `nullif`, `typeof`, and
+`min` and `max` of two or more values; another name fails with kind `Usage`.
+Time functions and `CURRENT_TIMESTAMP` are `Syntax` errors: pass the time as a
+parameter.
+
+#### Transactions
+
+Each statement runs whole or not at all: when one fails, the
+rows it changed are put back. `begin(mut self) ! DbError` starts a
+transaction; `commit` keeps its changes as one record of the file and
+`rollback` undoes them (`BEGIN`, `COMMIT` and `ROLLBACK` in `exec` do the same).
+A failed statement inside a transaction leaves the transaction open with the
+earlier changes. A second `begin`, and `commit` or `rollback` with none open,
+fail with kind `Transaction`. Dropping or closing the handle with a
+transaction open drops its changes. `in_transaction() bool` tells. Group
+many inserts in one transaction: outside one, each statement is one write to
+the file.
+
+#### INSERT and file layout
+
+`INSERT INTO t (cols) VALUES (...), (...)` inserts each row;
+columns left out take their `DEFAULT`, or NULL. `INSERT INTO t VALUES (...)`
+gives every column in table order, and `DEFAULT VALUES` none. `INSERT OR
+IGNORE` skips a row that would break a unique key or the row id; `INSERT OR
+REPLACE` deletes the rows it would clash with first. `last_id() int` is the row
+id of the last row inserted (0 before any). `INSERT ... SELECT`, `ON CONFLICT`
+and `RETURNING` are `Syntax` errors.
+
+The file is a log: the 7 bytes `AILDB1\n`, then one record per
+statement or transaction that changed something (its length as a 4-byte
+little-endian integer, the changes, and their CRC-32). `open` replays the
+records and stops at the first that is cut short or fails its checksum; it
+cuts the file back to the end of the last good record, so a stop in the middle
+of a write loses that statement or transaction and nothing before it. A
+change survives the program stopping or being killed when the call returns;
+`sync(self) ! DbError` puts it on the disk, so it survives a power failure
+too. `compact(mut self) ! DbError` rewrites the log with one change per
+table, index and row through `PATH.compact` and a rename, and `exec` does it by
+itself when the log holds more than four changes per live row plus 1000. When
+a write to the file fails, the handle refuses every later call with kind `Io`
+until the database is opened again.
 
 ## Integers of any size: `std.bigint`
 
@@ -2417,6 +4116,27 @@ fn main() !
         print(err)   # invalid digit 'x'
         b
     print(bad.to_text())
+```
+
+**std.bigint.11** — *(experimental)* `a.bit_and(b)`, `a.bit_or(b)`, `a.bit_xor(b)` and `a.bit_not()` act on the infinite
+two's complement form of the values: a negative number has an infinite run of one bits above its magnitude's complement,
+so `(-1).bit_and(x)` is `x` and `a.bit_not()` is `-a - 1`. The result is a `BigInt`. *(ADR 1387)*
+
+**std.bigint.12** — *(experimental)* `a.shl(n int) BigInt ! BigIntError` is `a * 2^n`, and `a.shr(n int) BigInt ! BigIntError` is
+`floor(a / 2^n)`, the arithmetic shift: a negative value rounds toward negative infinity, so `(-7).shr(3)` is `-1`. A
+negative `n` is the error `negative shift`. The limbs of a `BigInt` are decimal, so these convert the magnitude to
+32-bit words and back, one pass each; a pair of values that fit an `int` skips that for the operations of
+`std.bigint.11`. *(ADR 1387)*
+
+```ail rules=std.bigint.11,std.bigint.12
+use std.bigint
+
+fn main() !
+    a := bigint.parse("123456789012345678901234567890")?
+    print(a.bit_and(bigint.from_int(255)))      # 210
+    print(a.shl(10)?)                           # 126419751948641975194864197519360
+    print(bigint.from_int(-7).shr(3)?)          # -1
+    print(bigint.from_int(5).bit_not())         # -6
 ```
 
 ## Command-line arguments: `std.args`
@@ -2488,6 +4208,79 @@ numbers, isn't one); `Args.int(name) int ! ArgsError` and
 `Args.float(name) float ! ArgsError` fail on text that isn't a number. The
 derive calls them. *(ADR 0777)*
 
+**std.args.9** — `command(name, help, specs) Command` makes a subcommand.
+`parse_commands(name, version, about, cmds, words) Parsed ! ArgsError` takes
+the first word as the command name and parses the rest against that command's
+specs, as `parse` does; `Parsed.command` is the name and `Parsed.opts` the
+`Args`. `--help`, `-h` and `help` print `commands_usage(name, version, about,
+cmds)`, the command list, and exit 0; `help CMD` and `CMD --help` print that
+command's usage. No word, or a word that names no command, is an `ArgsError`.
+`parse_commands_in` is the same with the environment given (std.args.10).
+*(ADR 1231)*
+
+**std.args.10** — `Spec.from_env(key) Spec` names environment variable `key`
+as the fallback for an option or switch. The command line wins over the
+variable, and the variable wins over the default. An option takes the
+variable's text and counts as given (`Args.has`); a switch is on when the
+variable is `1`, `true`, `yes` or `on` in any case. `usage` marks it
+`(env KEY)`. `parse` and `parse_commands` read the process environment;
+`parse_in` and `parse_commands_in` take it as a `Map[str, str]`. Positionals
+and the rest spec have no fallback. *(ADR 1231)*
+
+**std.args.11** — `parse_versioned(name, version, about, specs, words)`,
+`parse_in` and `parse_commands` with a non-empty `version` accept `--version`
+and `-V` as the first command word or anywhere in `words`: they print
+`NAME VERSION` and exit 0, and the usage text gains a `-V, --version` line. An
+empty `version` turns this off, and then `-V` is an ordinary unknown option.
+*(ADR 1231)*
+
+**std.args.12** — `count(name, short, help)` is a switch that may repeat
+(`-vvv`, `--verbose --verbose`); `Args.count(name) int` is how many times (0
+when absent) and `Args.flag` is true from 1. Details: [below](#more-on-stdargs12). *(ADR 1231)*
+
+**std.args.13** — An unknown long option, or command, within about a third of
+its length of a known name says so: `unknown option --verbos, did you mean
+--verbose?`, `unknown command biuld, did you mean build?`. Details: [below](#more-on-stdargs13). *(ADR 1231)*
+
+**std.args.14** — `completion(shell, name, specs) str ! ArgsError` and
+`completion_commands(shell, name, cmds) str ! ArgsError` return a completion
+script for `bash`, `zsh` or `fish`: the long and short names of the specs and,
+for the second, the command names first and then each command's own options. Details: [below](#more-on-stdargs14). *(ADR 1231)*
+
+```ail rules=std.args.12,std.args.13,std.args.14
+use std.args
+
+fn main()
+    spec := [args.count("verbose", "v", "more output"), args.many("tag", "t", "a tag")]
+    a := args.parse("tool", "demo", spec, ["-vv", "-t", "x", "-t", "y"]) else err
+        print(err.why)
+        return
+    print("{a.count("verbose")} {a.all("tag")}")  # 2 ["x", "y"]
+    cmds := [args.command("build", "compile it", [args.flag("release", "r", "optimise")])]
+    script := args.completion_commands("fish", "tool", cmds) else err
+        print(err.why)
+        return
+    print(script)
+```
+
+```ail rules=std.args.9,std.args.10,std.args.11
+use std.args
+
+fn main() !
+    cmds := [
+        args.command("add", "add a file", [args.pos("file", "what to add")]),
+        args.command("list", "list files", [args.opt("sort", "s", "order", "name").from_env("TOOL_SORT")]),
+    ]
+    p := args.parse_commands_in("tool", "1.0", "demo", cmds, ["list"], {"TOOL_SORT": "size"})?
+    print("{p.command} {p.opts.get("sort")}")
+    q := args.parse_commands_in("tool", "1.0", "demo", cmds, ["add", "a.txt"], Map[str, str]())?
+    print("{q.command} {q.opts.get("file")}")
+    r := args.parse_commands_in("tool", "1.0", "demo", cmds, ["nope"], Map[str, str]()) else err
+        print(err.why)
+        return
+    print(r.command)
+```
+
 ```ail rules=std.args.1,std.args.2,std.args.3,std.args.4
 use std.args
 
@@ -2540,13 +4333,100 @@ taking a `str`. A message at or above the level is written to standard error as
 `LEVEL message` and a line break; the others are dropped. `err` is not named
 `error` because that is a keyword. *(ADR 0628)*
 
-```ail rules=std.log.1,std.log.2
+**std.log.3** — `debug_kv`, `info_kv`, `warn_kv` and `err_kv` take a message and
+a `Map[str, str]` of fields. The text line is `LEVEL message k=v k2=v2`, the
+fields in the map's insertion order. *(ADR 1228)*
+
+**std.log.4** — In the text form a field value is written bare, except that an
+empty value, or one with a space, `"`, `=`, `\` or a control character, is
+written as a quoted JSON string. *(ADR 1228)*
+
+**std.log.5** — When `LOG_FORMAT` is `json` (case-insensitive), each line is one
+JSON object: `level` (lower case), `msg`, then the fields, each a string, in that
+order. Keys and values are JSON-escaped. *(ADR 1228)*
+
+**std.log.6** — `log.fields(map)` gives a `Logger` that adds `map` to every line
+before any per-call fields; `l.fields(more)` gives a copy that also carries
+`more` (a repeated key takes the new value). A `Logger` has `debug`, `info`,
+`warn`, `err`, `debug_kv`, `info_kv`, `warn_kv` and `err_kv`, filtered and
+formatted as the functions above. *(ADR 1228, ADR 1357)*
+
+**std.log.7** — `log.to_file(path) Logger ! fs.IoError` creates `path` if
+needed and gives a `Logger` that appends each line to it, in either format, and
+writes nothing to standard error. It fails when the file cannot be written. A
+write that fails later puts a note and the line on standard error. *(ADR 1228)*
+
+**std.log.8** — When `LOG_FILE` names a file, the functions and loggers without
+a file of their own append there instead of writing to standard error. When
+`LOG_TIME` is set to anything but empty or `0`, each line carries the UTC time
+(`date.utc(...).iso()`), first on a text line and as `time` first in a JSON
+object. Without these variables output has no time and is deterministic.
+*(ADR 1228)*
+
+**std.log.9** — When `LOG_FILE_MAX` is a positive number of bytes and a file
+target is not empty, a line that would take it past that size first rotates the
+file: `path.K` (`K` is `LOG_FILE_KEEP`, default 3, at least 1) is removed, each
+`path.i` is renamed to `path.i+1`, and `path` is renamed to `path.1`; the line
+starts a new `path`. A line longer than the limit is written whole. A rotation
+that fails leaves the files as they are and the line is still written.
+*(ADR 0628)*
+
+```ail rules=std.log.1,std.log.2,std.log.3,std.log.4,std.log.6,std.log.7
+use std.fs
 use std.log
 
-fn main()
+fn main() !
     log.debug("hidden at the default level")
     log.info("shown on standard error")
+    log.info_kv("starting", {"jobs": "3", "name": "two words"})
+    app := log.fields({"app": "demo"})
+    app.err_kv("failed", {"code": "7"})
+    sink := log.to_file("std_log_spec_example.tmp")?
+    sink.info("written to the file")
+    fs.remove("std_log_spec_example.tmp")?
     print("done")
+```
+
+A program can't set its own environment, so a program that shows `LOG_FORMAT`,
+`LOG_FILE` or `LOG_TIME` starts `ail run` on a small child with `proc.run_with`
+and sets them in `opts.env` (`std.proc.13`). The child is a temporary file; the
+launcher `ail` exports `AIL_ROOT`, the directory that holds it.
+
+```ail rules=std.log.5,std.log.8,std.log.9
+use std.fs
+use std.log
+use std.proc
+
+fn child(dir str, vars Map[str, str]) proc.Output ! proc.ProcError
+    mut opts := proc.options()
+    opts.env = vars
+    opts.timeout_ms = 60000
+    root := env.get("AIL_ROOT") else "."
+    proc.run_with("{root}/ail", ["run", "{dir}/child.ail"], opts)?
+
+fn main() !
+    dir := fs.make_temp_dir("ail-log-spec-")?
+    fs.write_text("{dir}/child.ail", "use std.log\nfn main()\n    log.info_kv(\"start\", \{\"job\": \"a b\"})\n    log.err(\"plain\")\n")?
+    # std.log.5: one JSON object per line.
+    json := child(dir, {"LOG_FORMAT": "json"})?
+    print(json.err)
+    # std.log.8: LOG_FILE sends the lines to the file and nothing to standard error.
+    file := "{dir}/out.log"
+    quiet := child(dir, {"LOG_FILE": file})?
+    print(quiet.err.is_empty())
+    print(fs.read_text(file)?)
+    # std.log.8: LOG_TIME puts a UTC time first on a text line.
+    stamped := child(dir, {"LOG_TIME": "1"})?
+    print(stamped.err.starts_with("20") and stamped.err.contains(" INFO start job=\"a b\""))
+    fs.remove(file)?
+    # std.log.9: LOG_FILE_MAX rotates by size and LOG_FILE_KEEP bounds the old files.
+    child(dir, {"LOG_FILE": file, "LOG_FILE_MAX": "40", "LOG_FILE_KEEP": "1"})?
+    child(dir, {"LOG_FILE": file, "LOG_FILE_MAX": "40", "LOG_FILE_KEEP": "1"})?
+    print(fs.exists("{file}.1") and not fs.exists("{file}.2"))
+    fs.remove("{file}.1")?
+    fs.remove(file)?
+    fs.remove("{dir}/child.ail")?
+    fs.remove(dir)?
 ```
 
 ## Windows: `std.ui`
@@ -3431,7 +5311,7 @@ fn main()
 
 ## Examples for the hash, compression, date, zone, net and process rules
 
-```ail rules=std.hash.1,std.hash.2,std.hash.3,std.hash.4,std.hash.5,std.hash.6
+```ail rules=std.hash.1,std.hash.2,std.hash.3,std.hash.4,std.hash.5,std.hash.6,std.hash.7
 use std.hash
 
 fn main()
@@ -3447,6 +5327,8 @@ fn main()
     print(hash.sha3_512("abc").len())   # 128
     print(hash.crc32("abc"))          # 891568578
     print(hash.hash64("abc") == hash.hash64("abc"))   # true: the same on every run
+    print(hash.sha256_bytes("abc").len())   # 32: the raw digest as bytes
+    print(hash.sha256_bytes("abc").hex() == hash.sha256("abc"))   # true
 ```
 
 ```ail rules=std.compress.1,std.compress.2,std.compress.3,std.compress.7
@@ -3699,3 +5581,163 @@ fn main() !
     print(mcp.text(r))
     c.close()
 ```
+
+### `std.csv` reference
+
+Details moved out of the numbered rules above, so `ail explain` stays short.
+
+#### More on std.csv.10
+
+A field is quoted when it holds `d.sep`, `d.quote`, `\n` or `\r`, a backslash under `d.backslash`, or always under `d.always`; each row ends with `d.eol`. A row of one empty field is written as two quote characters. `write` is `write_with(rows, dialect())`.
+
+#### More on std.csv.12
+
+Only the current row is held, so memory does not grow with the file. Blank lines add no row; a quoted field may span lines, and each break reads as `\n`. The errors and their `row` numbers are those of `parse` and `records`. `r.close()` ends the reader; dropping it does the same. A bare `\r` inside a line is not a line ending here.
+
+#### More on std.csv.8
+
+`csv.dialect()` is comma, `"`, doubled quotes, `"\n"`, quote only when needed; `csv.tsv()` has `'\t'` as the separator and `csv.semicolon()` `';'`. Change a field of a `mut` copy.
+
+#### More on std.csv.9
+
+With `d.backslash`, a backslash inside quotes takes the next character literally and a doubled quote is no longer one quote. `parse(text)` is `parse_with(text, dialect())`. Reading is linear in the text.
+
+#### More on std.csv.14
+
+Any other field type is a compile-time error naming the field.
+
+### `std.toml` reference
+
+Details moved out of the numbered rules above, so `ail explain` stays short.
+
+#### More on std.toml.10
+
+An array is written on one line, `[1, "a"]`, and an `Obj` inside an array or below an array that is not an array of tables is an inline table `{ k = v }`, `{}` when empty.
+
+#### More on std.toml.9
+
+A blank line goes before each header, none at the top, and the text ends in a line break. An empty `Obj` gives `""`. Because values come before tables, a member that sat after a table in `j` comes first when the text is read again; every other member keeps its place, so `parse(write(j))` has the members of `j`.
+
+#### More on std.toml.11
+
+A `Num` that is whole and below 1e15 in size is an integer (`8000`), any other is a float (`0.25`, `1e-7`); infinity and NaN are `inf`, `-inf` and `nan`. A `Bool` is `true` or `false`.
+
+#### More on std.toml.13
+
+Integers have no leading zeros (`01`), and a `_` sits only between two digits (`1__0`, `_1`, `1_`); an integer that does not fit 64 bits fails. A float has digits on both sides of its point (`1.`, `.5`) and after its exponent. `inf` and `nan` (with an optional sign) read as `Num`. A date, time or date-time has two-digit fields in range (a day that exists in its month and year, an hour below 24, a minute below 60, a second up to 60) and one `T`, `t` or space between date and time; a time needs seconds, and a date alone takes no offset. A control character other than a tab, in a string or a comment, fails, as does a carriage return that is not part of a line break and a backslash before a space in a `"""` string unless it ends the line. A multi-line string may end in one or two quotes before the closing three. A bare key is ASCII letters, digits, `_` and `-`. An inline table has no trailing comma.
+
+#### More on std.toml.14
+
+The following fail: `[a]` twice, `[a.b]` after `a.b` was made by a dotted key, a dotted key into a table a header defined, a key or header that extends an inline table or a fixed array (`a = []` then `[[a]]`), `[[a]]` on a name that holds a table or a fixed array, and a duplicate key. A header may still add a sub-table to a table made by dotted keys (`[a]`, `b.c = 1`, `[a.b.d]`), and `[a.b.c]` may come before `[a]`.
+
+### `std.yaml` reference
+
+Details moved out of the numbered rules above, so `ail explain` stays short.
+
+#### More on std.yaml.11
+
+Any value that is not a non-empty map or list is written on one line: `null`, `true`, a number, a string, `{}`, `[]`. A list inside a list, and a map or list inside a one-line list or map, is written in flow style (`[a, b]`, `{k: v}`). A scalar document is one line.
+
+#### More on std.yaml.15
+
+A flow collection has no empty entry (`[a,, b]`, `[, a]`), no lone `-` or `?` entry (quote it), and its continuation lines are indented more than the key that holds it (a top-level flow collection may continue at column 0); `---` and `...` cannot sit inside one. A plain scalar does not start with `#`, `%`, `@` or a backtick. A block scalar whose leading blank lines hold more spaces than its first text line fails. A block scalar keeps the spaces of a line that reach past its indentation, so such a line of spaces is text, and `|+` keeps exactly the blank lines that follow it. `-` and `:` may be followed by a tab instead of a space, but a tab cannot separate `-` from a nested map or list. A lone `...` is an empty document, and `---` followed by another document marker is several documents (refused, std.yaml.7).
+
+### `std.compress` reference
+
+Details moved out of the numbered rules above, so `ail explain` stays short.
+
+#### More on std.compress.12
+
+The whole stream must be one Brotli stream with zero padding bits. It has no effects and, like `inflate`, fails with `too_big` past 2^30 bytes (`std.compress.4`). There is no Brotli encoder.
+
+#### More on std.compress.14
+
+It has no effects. A frame that needs a dictionary fails with `unsupported` and `zstd dictionaries are not supported`; a content checksum mismatch fails with `checksum` and `zstd content checksum mismatch`; output past `std.compress.4`'s limit fails with `too_big` and `output exceeds the size limit`. Other malformed input fails with `corrupt` and exactly one of: `not zstd data` (no frame magic at the start), `unexpected end of compressed data`, `reserved zstd header bit set`, `invalid block type`, `block too large`, `invalid literals header`, `invalid Huffman table`, `invalid FSE table`, `missing previous Huffman table`, `missing previous FSE table`, `corrupt bitstream`, `invalid sequence`, `sequence uses more literals than the block has`, `offset reaches before the start of the output`, `frame content size mismatch`, or `extra bytes after the end of the compressed data`.
+
+#### More on std.compress.15
+
+It never fails, has no effects and gives the same bytes on every platform. The frame is made of blocks of up to 128 KiB, each the smallest of raw, RLE and compressed, so the output is never much larger than the input. A compressed block has Huffman-coded literals and its sequences coded with FSE (the smaller of the predefined tables and tables fitted to the block); matches come from LZ77 over hash chains with a 1 MiB window, greedy at level 1 and with one step of lazy matching from level 3, searching deeper as the level rises. The frame has no checksum. Up to 8 MiB it is a single segment; beyond that it declares a 1 MiB window. Every conforming decoder reads it. Ratio is within a few per cent of the reference encoder's at the same level (repeat offsets are not used).
+
+#### More on std.compress.16
+
+It never fails, has no effects and gives the same bytes on every platform. Each meta-block of up to 256 KiB is the smaller of compressed and uncompressed. A compressed one has one block type per category, one prefix code each for literals, commands and distances, no context modelling and no static dictionary, and matches from the same finder as `zstd`; the output is never more than 3 bytes per meta-block and 2 more than `data`. Every conforming decoder reads it.
+
+#### More on std.compress.17
+
+`history` is the bytes the stream already carries; matches may reach into its last 32 KiB (the stream's context), and they are not written again. The pieces from successive calls, each given the bytes before it as `history`, are concatenated and closed by a final block (`03 00` is an empty one) to make one valid stream, which `inflate` and any DEFLATE decoder read. With an empty `history` the piece stands alone. It never fails, has no effects, and the same input gives the same output on every platform.
+
+### `std.kv` reference
+
+Details moved out of the numbered rules above, so `ail explain` stays short.
+
+#### More on std.kv.12
+
+After a stop the file holds every change of the batch or none (`std.kv.5`: a cut-short or corrupt record ends the replay). The changes apply in order, so the last change on a key wins. An empty batch writes nothing. On a failure the store is as it was. A body of 4 GiB or more fails with `KvError`. A file with a batch record is not readable by a version of `std.kv` older than this rule.
+
+### `std.args` reference
+
+Details moved out of the numbered rules above, so `ail explain` stays short.
+
+#### More on std.args.12
+
+`many(name, short, help)` is an option that may repeat; `Args.all(name) List[str]` gives every value in order (empty when absent) and `Args.get` the last; `usage` marks it `(repeatable)`. `from_env` works on both. A short word may bundle switches (`-vq`) and may end in an option, whose value is the rest of the word (`-j4`) or the next word. An unknown switch inside a bundle is `unknown option -x in -vx`.
+
+#### More on std.args.13
+
+`--help` counts as a known option and `help` as a known command. Nothing close gives the plain message.
+
+#### More on std.args.14
+
+Another shell is an `ArgsError`.
+
+### `std.net` reference
+
+Details moved out of the numbered rules above, so `ail explain` stays short.
+
+#### More on std.net.51
+
+The answer is `permessage-deflate; client_no_context_takeover`, with `server_no_context_takeover` added when the client offered it. `recv` then accepts a data message with RSV1 set, inflates it, and applies `max_size` to the inflated length (kind `TooBig`, code 1009); one that does not inflate closes with 1002 (`Protocol`). RSV1 on a control or continuation frame, or without the extension, is a protocol violation (`std.net.40`). Messages this side sends are compressed (`std.net.52`).
+
+#### More on std.net.52
+
+The compressor's window is the 32 KiB last sent, carried from message to message (context takeover), unless the client offered `server_no_context_takeover`, when every message stands alone. `send_text_parts` and `send_binary_parts` join the parts and send one compressed frame, since the extension compresses messages, not fragments. Pings, pongs and close frames are never compressed. A peer's own context takeover is not offered: the answer carries `client_no_context_takeover` (`std.net.51`).
+
+#### More on std.net.53
+
+The server no longer manages it: it is not kept alive, has the default timeout (`std.net.10`), and the caller reads and writes it and closes it. Bytes the client sent after the request are returned by the first reads. The exchange counts as answered, so `ex.respond` fails with kind `other`, and so does a second `hijack`. `websocket.upgrade(conn, method, path, headers) WebSocket ! WsError` answers the opening handshake of a request that was already read, as `Server.accept` does (`std.net.34`); a bad one is answered `400` or `426` and `conn` closed.
+
+#### More on std.net.61
+
+`c.number()` is the wire number 0 to 16, `c.name()` the name as `NOT_FOUND`, and `code_from_number(n)` is `Unknown` outside 0 to 16. A call that ends with a code other than `Ok` fails with `error struct GrpcError { status Status }`, `Status { code, message }`.
+
+#### More on std.net.63
+
+A flag byte other than 0 or 1 fails with `Internal`, the flag 1 (compressed) with `Unimplemented`, and a length over `max_size` (4 MiB by default) with `ResourceExhausted`. `pending()` is true when part of a message is buffered.
+
+#### More on std.net.64
+
+`encode_message` and `decode_message` escape a `grpc-message`: bytes outside 0x20 to 0x7e, and `%`, become `%XX`.
+
+#### More on std.net.66
+
+A handler that returns normally ends the call with `Ok`, one that fails with a `GrpcError` ends it with that status, and a path with no handler ends with `Unimplemented`. A request that is not `POST` with `content-type` `application/grpc` (or `application/grpc+...`) is answered `415`.
+
+#### More on std.net.67
+
+`call.recv() bytes? ! GrpcError` gives the client's next message, none after the last; a stream that fails is `Unavailable`, one that ends inside a message `Internal`, and the framing failures are those of `std.net.63`. `call.send(msg)` sends the response headers (status 200, `content-type: application/grpc`, and the entries of `call.set_header`) before the first message, then the framed message. `call.set_header` fails with `Internal` once headers are sent; `call.set_trailer` adds a trailer.
+
+#### More on std.net.68
+
+`s.serve_conn(conn net.Conn) ! http2.H2Error` serves one connection with `http2.serve_streams` (`std.net.http2.12`), one call at a time.
+
+#### More on std.net.69
+
+`l` is `net.listen(addr)` for h2c, or `net.listen_tls_alpn(addr, cert, key, ["h2"])` for gRPC over TLS.
+
+#### More on std.net.70
+
+A `Client` runs one call at a time; `start` while a call is unfinished fails with `FailedPrecondition`. The client handles SETTINGS, WINDOW_UPDATE, PING, GOAWAY, RST_STREAM and CONTINUATION, and respects the server's flow-control windows when it sends.
+
+#### More on std.net.72
+
+Unary, server-streaming, client-streaming and bidirectional calls are all `start` with `send` and `recv` in the order the method needs. A deadline (`timeout_ms`) is checked with `time.mono_ns()` before every read; when it passes the call sends RST_STREAM CANCEL and fails with `DeadlineExceeded`.

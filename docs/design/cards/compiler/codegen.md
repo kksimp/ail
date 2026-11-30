@@ -11,6 +11,7 @@ pub struct codegen.Target  ## The registers a target lets the allocator use, bes
     pub int_callee List[int]
     pub float_caller List[int]
     pub float_callee List[int]
+    pub vec_callee List[int]  ## Callee-saved vector registers a `Vec2` or `Vec4` may also take (its whole register saved in the prologue):
     pub int_args List[int]  ## The registers the first integer and float arguments arrive in.
     pub float_args List[int]
     pub div_regs List[int]  ## The registers a `div` or `rem` overwrites (x86-64 `idiv` and `mul`
@@ -32,6 +33,7 @@ pub struct codegen.Hole  ## A value kept in a stack slot across a loop that neve
 pub fn codegen.is_remat(i mir.Inst) bool  ## Whether an instruction's value is rebuilt at each use instead of held.
 pub fn codegen.is_call(i mir.Inst) bool  ## Whether an instruction clobbers the caller-saved registers. A `push`
 pub fn codegen.is_push(i mir.Inst) bool
+pub fn codegen.is_poll(i mir.Inst) bool  ## A loop's stop point for the collector (mir/gcpoll.ail, mem.gc.2): a look
 pub fn codegen.caller_used(al codegen.Alloc, t codegen.Target) List[int]  ## The caller-saved registers that hold some value of the function.
 pub fn codegen.allocate(f mir.Func, t codegen.Target) codegen.Alloc
 pub struct codegen.Reloc  ## A field of the code to patch once addresses are known: `kind` is "rel32"
@@ -74,4 +76,4 @@ pub fn codegen.wrap_block(f mir.Func, order List[int], dom mir.Doms, blocks List
 pub fn codegen.div_magic(d int) List[int]  ## Division by the constant `d` (3 <= d < 2^31) with a multiply, after
 ```
 
-trimmed to fit 2000 tokens (~1509); dropped: private items
+trimmed to fit 2000 tokens (~1594); dropped: private items

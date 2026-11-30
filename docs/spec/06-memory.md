@@ -139,9 +139,12 @@ conservatively: a word that points anywhere inside an allocated block keeps that
 block alive, interior pointers included, and a pointer one past the end of a
 block does not. Objects are scanned precisely by kind (a string or a block of
 scalars holds no pointers). With tasks on threads, every other thread parks at
-its next allocation, lock wait or task wait before the collector scans its
-stack, so a thread that never allocates delays a collection until it does.
-*(ADR 0562, ADR 0563)*
+its next allocation, lock wait, task wait or loop turn before the collector
+scans its stack. In a program that may start threads, each turn of a loop in
+program code is a stop point, except a counted loop of at most 4,096 turns
+(the loop around it, if any, stops); recursion that never allocates is not,
+and delays a collection until it allocates or loops. *(ADR 0562, ADR 0563,
+ADR 1384)*
 
 **mem.gc.3** — [definitional] A scalar that happens to look like a heap address
 can keep a block alive. The cost is memory, never correctness, and a program
@@ -159,13 +162,21 @@ is zeroed. *(ADR 0562)*
 the last one exceed the heap goal: the live bytes after it, and at least
 4 MiB, so the heap peaks near twice the live data. While collecting takes
 more than about 6% of recent run time the goal widens, to at most three times
-the live bytes and 32 MiB, and it narrows again when the share falls. After a
+the live bytes and 32 MiB, and it narrows again when the share falls. On a
+heap under 48 MiB a widening is a trial: it is undone, and not tried again for
+a while, when the run time per allocated byte rose by more than 1% over the
+next few collections; the
+toolchain's own compiler (`compiler/main.ail`) may widen to five times. After a
 collection, free pages the next goal does not need go back to the system
-(Linux and macOS). When the process has
+(Linux and macOS). Blocks the collector never scans (strings, bytes and lists
+of bytes, bools, `int`s or `float`s) count an eighth of their size toward the live bytes the goal
+is taken from. A list whose element block is larger than a size class grows
+where it stands when the pages after it are free, and otherwise moves, so a
+growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
 parked for the collection help mark. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187)*
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()
@@ -177,6 +188,46 @@ fn main()
         if i % 1000 == 0
             keep.push(row)                 # reachable: survives every collection
     print("{seen} {keep.len()}")           # 12000 3
+```
+
+**mem.gc.6** — [definitional] An object whose block is above 8,192 bytes and at
+most 14,336 bytes (header word included) comes from one of three mid-size
+classes of 10,240, 12,288 and 14,336 bytes, packed several to a span of pages
+(5, 3 and 7 pages), so a block above half a page does not take a whole page.
+A larger object takes whole pages as `mem.gc.4` says. A thread takes
+mid-size blocks from the shared heap under the lock, not from its cache.
+Nothing a program observes changes except its memory use. *(ADR 1359)*
+
+```ail rules=mem.gc.6
+fn main()
+    mut rows := List[List[int]]()
+    for i in 0..400
+        mut r := List[int]()
+        for j in 0..1300                   # 10,400 bytes: a mid-size block
+            r.push(i + j)
+        rows.push(r)
+    print("{rows.len()} {rows[399][1299]}")    # 400 1698
+```
+
+**mem.gc.7** — [definitional] A string whose block is 232 bytes or fewer
+(header word included) comes from classes of its own, kept in pages of their own
+on the native targets other than Windows. The collector records that such a
+string is reachable in a table beside the heap and never reads or writes the
+string, so a collection costs nothing per live string beyond the pointer to it.
+Nothing a program observes changes except its run time and memory use; the leak
+report (`mem.tune.1`) and `AIL_GC_VERIFY` allocate strings in the ordinary
+classes. *(ADR 1363)*
+
+```ail rules=mem.gc.7
+fn main()
+    mut names := List[str]()
+    for i in 0..2000
+        names.push("name {i}")
+    for i in 0..200000
+        junk := "{i}"                      # short-lived: never kept
+        if junk.len() > 99
+            names.push(junk)
+    print("{names.len()} {names[1999]}")   # 2000 name 1999
 ```
 
 ## What a program may not rely on

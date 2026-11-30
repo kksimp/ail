@@ -73,6 +73,9 @@ pub struct Asm
     ## runs it and a conditional jump right after it as one operation.
     pub fuse int
     pub fuse_end int
+    ## When true, `vpdpbusd` is assembled as EVEX (AVX512-VNNI with AVX512VL, on registers 0 to 15) instead of VEX (AVX-VNNI):
+    ## the kernels the `_dz` names of compiler/rt/native/bdp.ail stand for (ADR 1347).
+    pub evex bool
 
 ## The bytes of a line of code for `Asm.window`: processors of 2015 to 2019
 ## decode a jump that crosses or ends on a 32-byte line many times slower
@@ -82,7 +85,7 @@ pub struct Asm
 pub JUMP_LINE := 32
 
 pub fn new_asm() Asm
-    Asm(code: [], labels: [], fixups: [], window: 0, fuse: -1, fuse_end: -1)
+    Asm(code: [], labels: [], fixups: [], window: 0, fuse: -1, fuse_end: -1, evex: false)
 
 ## The instruction emitted since `start` sets the flags a jump may read.
 fn Asm.flags_from(mut self, start int)
@@ -311,6 +314,14 @@ pub fn Asm.mov8_mi(mut self, m Mem, v int)
     self.modrm_mem(0, m, 1)
     self.byte(v)
 
+## `prefetcht0 [m]` (`hint` 1), `prefetcht1` (2), `prefetcht2` (3) or `prefetchnta` (0): a prefetch of the line at `m`. It never faults
+## (ADR 1388, kksimp/ail#1800).
+pub fn Asm.prefetch(mut self, m Mem, hint int)
+    self.rex(0, 0, index_of(m), base_of(m), false)
+    self.byte(15)
+    self.byte(24)
+    self.modrm_mem(hint, m, 0)
+
 pub fn Asm.movzx8_rm(mut self, dst int, m Mem)
     self.rex(0, dst, index_of(m), base_of(m), false)
     self.byte(15)
@@ -452,6 +463,21 @@ pub fn Asm.neg(mut self, r int)
     self.rex(1, 0, 0, r, false)
     self.byte(247)
     self.modrm_reg(3, r)
+
+## `bswap r64`: the eight bytes of `r` in the other order (type.bytes.15).
+pub fn Asm.bswap(mut self, r int)
+    self.rex(1, 0, 0, r, false)
+    self.byte(15)
+    self.byte(200 + low(r))
+
+## `lzcnt`, `tzcnt` or `popcnt` `dst, src` on 64 bits (type.num.17): `F3 REX.W 0F op /r`,
+## with `op` 189, 188 or 184. All three are in x86-64-v3 (ADR 0005).
+pub fn Asm.bitcount(mut self, op int, dst int, src int)
+    self.byte(243)
+    self.rex(1, dst, 0, src, false)
+    self.byte(15)
+    self.byte(op)
+    self.modrm_reg(dst, src)
 
 pub fn Asm.not_reg(mut self, r int)
     self.rex(1, 0, 0, r, false)
@@ -725,6 +751,31 @@ pub fn Asm.vsd_rrr(mut self, op str, dst int, a int, b int)
 pub fn Asm.vsd_rrm(mut self, op str, dst int, a int, m Mem)
     self.vex_rm(3, 1, 0, sd_opcode(op), dst, a, m, 0)
 
+## `vfmadd213sd dst, b, c`: `dst = dst * b + c`, rounded once (FMA3, x86-64-v3; type.num.19).
+pub fn Asm.vfmadd213sd_rr(mut self, dst int, b int, c int)
+    self.vex_rr(1, 2, 1, 169, dst, b, c)
+
+pub fn Asm.vfmadd213sd_rm(mut self, dst int, b int, m Mem)
+    self.vex_rm(1, 2, 1, 169, dst, b, m, 0)
+
+## `vfmadd213pd dst, b, c`: `dst = dst * b + c` on each double, rounded once (FMA3); `wide` for the ymm form.
+pub fn Asm.vfmadd213pd_rr(mut self, dst int, b int, c int, wide bool)
+    self.vex_prefix_l(1, 2, 1, dst, 0, c, b, if wide then 1 else 0)
+    self.byte(168)
+    self.modrm_reg(dst, c)
+
+pub fn Asm.vfmadd213pd_rm(mut self, dst int, b int, m Mem, wide bool)
+    self.vex_prefix_l(1, 2, 1, dst, index_of(m), base_of(m), b, if wide then 1 else 0)
+    self.byte(168)
+    self.modrm_mem(dst, m, 0)
+
+## `vextractf128 xmm dst, ymm src, 1`: the high two doubles of `src`.
+pub fn Asm.vextractf128_hi(mut self, dst int, src int)
+    self.vex_prefix_l(1, 3, 0, src, 0, dst, 0, 1)
+    self.byte(25)
+    self.modrm_reg(src, dst)
+    self.byte(1)
+
 ## `vxorpd` (87) and `vandpd` (84): `dst = a op b`, all registers.
 pub fn Asm.vpd_rrr(mut self, op int, dst int, a int, b int)
     self.vex_rr(1, 1, 0, op, dst, a, b)
@@ -856,6 +907,19 @@ pub fn Asm.vpmuldq_rrr(mut self, dst int, a int, b int)
 pub fn Asm.vpbroadcastq(mut self, dst int, src int)
     self.vex256_rr(1, 2, 89, dst, 0, src)
 
+## The 128-bit forms of `vcmppd`, `vroundpd` and `vpsllq` (a `Vec2`, native.vec.7).
+pub fn Asm.vcmppd128(mut self, dst int, a int, b int, pred int)
+    self.vex_rr(1, 1, 0, 194, dst, a, b)
+    self.byte(pred)
+
+pub fn Asm.vroundpd128(mut self, dst int, src int, mode int)
+    self.vex_rr(1, 3, 0, 9, dst, 0, src)
+    self.byte(mode)
+
+pub fn Asm.vpsllq128(mut self, dst int, src int, imm int)
+    self.vex_rr(1, 1, 0, 115, 6, dst, src)
+    self.byte(imm)
+
 ## `vpaddq dst, a, [m]` and `vpsllq dst, src, imm` on ymm registers.
 pub fn Asm.vpaddq_rrm(mut self, dst int, a int, m Mem)
     self.vex256_rm(1, 1, 212, dst, a, m)
@@ -863,6 +927,102 @@ pub fn Asm.vpaddq_rrm(mut self, dst int, a int, m Mem)
 pub fn Asm.vpsllq(mut self, dst int, src int, imm int)
     self.vex256_rr(1, 1, 115, 6, dst, src)
     self.byte(imm)
+
+## The integer dot kernels' instructions (ADR 1324), on ymm registers: `vpmovsxbw` and `vpmovzxbw` (sixteen
+## bytes from `[m]` widened to sixteen words), `vpmaddwd` (the products of signed words added in pairs to
+## doublewords), `vpaddd`, `vextracti128 xmm dst, ymm src, 1` and `vpunpckhqdq`.
+## The packed-nibble dot kernel's instructions (ADR 1326), on ymm registers (`l` 1) or xmm registers (`l` 0):
+## `vmovdqu dst, [m]`, `vpand` (219), `vpaddw` (253), `vpmaddubsw dst, a, b` (the unsigned bytes of `a` times
+## the signed bytes of `b`, added in pairs to saturating words; the memory form takes `b` from `[m]`) and
+## `vpsrlw dst, src, imm`.
+pub fn Asm.vint_rr(mut self, l int, map int, op int, dst int, a int, b int)
+    self.vex_prefix_l(1, map, 0, dst, 0, b, a, l)
+    self.byte(op)
+    self.modrm_reg(dst, b)
+
+## The EVEX prefix of a 128-bit (`l` 0) or 256-bit (`l` 1) instruction with W0, pp 01 (66) on registers 0 to 15, no mask:
+## `dst` the ModRM reg, `x` and `b` the index and base (or rm) registers, `a` the second source.
+fn Asm.evex_prefix(mut self, l int, map int, dst int, x int, b int, a int)
+    self.byte(98)
+    self.byte((1 - ext(dst)) * 128 + (1 - ext(x)) * 64 + (1 - ext(b)) * 32 + 16 + map)
+    self.byte((15 - a.bit_and(15)) * 8 + 5)
+    self.byte(8 + 32 * l)
+
+pub fn Asm.evex_rr(mut self, l int, map int, op int, dst int, a int, b int)
+    self.evex_prefix(l, map, dst, 0, b, a)
+    self.byte(op)
+    self.modrm_reg(dst, b)
+
+## The memory form: EVEX scales a one-byte displacement by the vector size `n` (16 or 32 bytes), so a displacement that is
+## a multiple of `n` in range takes one byte, any other four.
+pub fn Asm.evex_rm(mut self, l int, map int, op int, dst int, a int, m Mem)
+    self.evex_prefix(l, map, dst, index_of(m), base_of(m), a)
+    self.byte(op)
+    n := if l == 1 then 32 else 16
+    r := low(dst) * 8
+    need_sib := m.index >= 0 or low(m.base) == 4
+    rm := if need_sib then 4 else low(m.base)
+    mut md := 2
+    if m.disp == 0 and low(m.base) != 5
+        md = 0
+    elif m.disp / n * n == m.disp and fits8(m.disp / n)
+        md = 1
+    self.byte(md * 64 + r + rm)
+    if need_sib
+        idx := if m.index >= 0 then low(m.index) else 4
+        ss := match m.scale
+            2 => 1
+            4 => 2
+            8 => 3
+            _ => 0
+        self.byte(ss * 64 + idx * 8 + low(m.base))
+    if md == 1
+        self.byte(m.disp / n)
+    elif md == 2
+        self.u32(m.disp)
+
+## `xgetbv` (ecx = 0): XCR0 in edx:eax.
+pub fn Asm.xgetbv(mut self)
+    self.byte(15)
+    self.byte(1)
+    self.byte(208)
+
+pub fn Asm.vint_rm(mut self, l int, map int, op int, dst int, a int, m Mem)
+    self.vex_prefix_l(1, map, 0, dst, index_of(m), base_of(m), a, l)
+    self.byte(op)
+    self.modrm_mem(dst, m, 0)
+
+pub fn Asm.vmovdqu_rm(mut self, l int, dst int, m Mem)
+    self.vex_prefix_l(2, 1, 0, dst, index_of(m), base_of(m), 0, l)
+    self.byte(111)
+    self.modrm_mem(dst, m, 0)
+
+pub fn Asm.vpsrlw_ri(mut self, l int, dst int, src int, imm int)
+    self.vex_prefix_l(1, 1, 0, 2, 0, src, dst, l)
+    self.byte(113)
+    self.modrm_reg(2, src)
+    self.byte(imm)
+
+pub fn Asm.vpmovsxbw_rm(mut self, dst int, m Mem)
+    self.vex256_rm(1, 2, 32, dst, 0, m)
+
+pub fn Asm.vpmovzxbw_rm(mut self, dst int, m Mem)
+    self.vex256_rm(1, 2, 48, dst, 0, m)
+
+pub fn Asm.vpmaddwd_rrr(mut self, dst int, a int, b int)
+    self.vex256_rr(1, 1, 245, dst, a, b)
+
+pub fn Asm.vpaddd_rrr(mut self, dst int, a int, b int)
+    self.vex256_rr(1, 1, 254, dst, a, b)
+
+pub fn Asm.vextracti128_hi(mut self, dst int, src int)
+    self.vex_prefix_l(1, 3, 0, src, 0, dst, 0, 1)
+    self.byte(57)
+    self.modrm_reg(src, dst)
+    self.byte(1)
+
+pub fn Asm.vpunpckhqdq_rrr(mut self, dst int, a int, b int)
+    self.vex256_rr(1, 1, 109, dst, a, b)
 
 ## `vmovmskpd r32, ymm`: the four sign bits.
 pub fn Asm.vmovmskpd(mut self, dst int, src int)
@@ -891,6 +1051,22 @@ pub fn Asm.vps256_rrr(mut self, op str, dst int, a int, b int)
 pub fn Asm.vbroadcastss(mut self, dst int, src int)
     self.vex256_rr(1, 2, 24, dst, 0, src)
 
+## `vbroadcastss ymm, [m]`: the single at `m` in all eight lanes.
+pub fn Asm.vbroadcastss_rm(mut self, dst int, m Mem)
+    self.vex256_rm(1, 2, 24, dst, 0, m)
+
+## `vmaskmovps ymm, mask, [m]` and `vmaskmovps [m], mask, ymm`: the lanes whose `mask` sign bit is set are
+## loaded (the rest become 0.0 and cannot fault) or stored (the rest are left alone).
+pub fn Asm.vmaskmovps_rm(mut self, dst int, mask int, m Mem)
+    self.vex_prefix_l(1, 2, 0, dst, index_of(m), base_of(m), mask, 1)
+    self.byte(44)
+    self.modrm_mem(dst, m, 0)
+
+pub fn Asm.vmaskmovps_mr(mut self, m Mem, mask int, src int)
+    self.vex_prefix_l(1, 2, 0, src, index_of(m), base_of(m), mask, 1)
+    self.byte(46)
+    self.modrm_mem(src, m, 0)
+
 ## `vbroadcastsd ymm, xmm`: the low double in all four lanes.
 pub fn Asm.vbroadcastsd(mut self, dst int, src int)
     self.vex256_rr(1, 2, 25, dst, 0, src)
@@ -910,6 +1086,19 @@ pub fn Asm.vcvtpd2ps(mut self, dst int, src int)
 
 pub fn Asm.vcvtps2pd(mut self, dst int, src int)
     self.vex256_rr(0, 1, 90, dst, 0, src)
+
+## `vcvtph2ps xmm, m64` (F16C, in x86-64-v3): four half-precision numbers from memory to four singles.
+pub fn Asm.vcvtph2ps_rm(mut self, dst int, m Mem)
+    self.vex_rm(1, 2, 0, 19, dst, 0, m, 0)
+
+## `vpmovzxwd xmm, m64` (four words from memory to four doublewords) and `vpslld xmm, xmm, imm`: a bfloat16 is the
+## high half of a single, so zero-extended and shifted left 16 it is the single.
+pub fn Asm.vpmovzxwd_rm128(mut self, dst int, m Mem)
+    self.vex_rm(1, 2, 0, 51, dst, 0, m, 0)
+
+pub fn Asm.vpslld_i128(mut self, dst int, src int, imm int)
+    self.vex_rr(1, 1, 0, 114, 6, dst, src)
+    self.byte(imm)
 
 pub fn Asm.vzeroupper(mut self)
     self.byte(197)

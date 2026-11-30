@@ -1,0 +1,165 @@
+## std.gpu.14, std.gpu.15, std.gpu.24: the Q8_0, Q4_0 and Q4_K kernels on the GPU give the CPU's integer sums (`out.block_q8_0`,
+## `out.block_q4_0`, `out.block_q4_k`, type.bytes.30), for 1, 4, 8 and 16 lanes, from weights uploaded once, with two
+## products chained in one command buffer, and the 2, 3 and 4 rows a thread forms (std.gpu.23); and the Q6_K, Q5_K, Q3_K and
+## Q2_K kernels (std.gpu.24) give `out.block_q6_k` etc. (type.bytes.34, .35).
+## Prints `gpu quant ok` on every host: where there is neither Metal nor Vulkan it stops there.
+use std.gpu
+use std.gpu.quant
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn main() ! gpu.GpuError
+    # The measured rows a thread (std.gpu.23) hold on every host.
+    assert(
+        quant.q4_0_default_rpt(1) == 4 and quant.q8_0_default_rpt(16) == 4,
+        "q4_0 and q8_0 take 4 rows a thread",
+    )
+    assert(
+        quant.q4_k_default_rpt(1) == 2 and quant.q4_k_default_rpt(8) == 1,
+        "q4_k takes 2 rows for one lane, 1 for more",
+    )
+    dev := gpu.open() else
+        print("gpu quant ok")
+        return
+    rows := 7
+    nb := 3
+    p80 := quant.q8_0_pipeline(dev)?
+    p40 := quant.q4_0_pipeline(dev)?
+    p4k := quant.q4_k_pipeline(dev)?
+    for fmt in 0..3
+        bsz := [18, 34, 144][fmt]
+        cols := if fmt == 2 then 256 else 32
+        k := nb * cols
+        w := fill(rows * nb * bsz, 10 + fmt)
+        wb := dev.upload(w)?
+        for t in [1, 3, 8, 11]
+            x := fill(t * k, 20 + t).block_i8(k)
+            tw := x.len() / k
+            xb := dev.upload(x)?
+            n := (rows - 1) * nb * tw * (if fmt == 2 then 2 else 1)
+            ob := dev.buffer(n * 4)?
+            ob2 := dev.buffer(n * 4)?
+            mut want := List[int]()
+            if fmt == 0
+                dev.run_all([
+                    quant.q4_0_job(p40, wb, xb, ob, nb, 1, rows, tw),
+                    quant.q4_0_job(p40, wb, xb, ob2, nb, 1, rows, tw),
+                ])?
+                want.block_q4_0(w, x, nb, 1, rows)
+            elif fmt == 1
+                dev.run_all([
+                    quant.q8_0_job(p80, wb, xb, ob, nb, 1, rows, tw),
+                    quant.q8_0_job(p80, wb, xb, ob2, nb, 1, rows, tw),
+                ])?
+                want.block_q8_0(w, x, nb, 1, rows)
+            else
+                dev.run_all([
+                    quant.q4_k_job(p4k, wb, xb, ob, nb, 1, rows, tw),
+                    quant.q4_k_job(p4k, wb, xb, ob2, nb, 1, rows, tw),
+                ])?
+                want.block_q4_k(w, x, nb, 1, rows)
+            assert(ob.read_sums(n) == want, "format {fmt}: sums differ for {t} tokens")
+            assert(ob2.read_sums(n) == want, "format {fmt}: chained sums differ for {t} tokens")
+            # the rows-a-thread Metal kernels have no Vulkan form
+            for rpt in (if dev.vulkan() then List[int]() else [2, 3, 4])
+                orr := dev.buffer(n * 4)?
+                if fmt == 0
+                    dev.run_all([quant.q4_0_rows_job(
+                        quant.q4_0_rows_pipeline(dev, rpt)?,
+                        wb,
+                        xb,
+                        orr,
+                        nb,
+                        1,
+                        rows,
+                        tw,
+                        rpt,
+                    )])?
+                elif fmt == 1
+                    dev.run_all([quant.q8_0_rows_job(
+                        quant.q8_0_rows_pipeline(dev, rpt)?,
+                        wb,
+                        xb,
+                        orr,
+                        nb,
+                        1,
+                        rows,
+                        tw,
+                        rpt,
+                    )])?
+                else
+                    dev.run_all([quant.q4_k_rows_job(
+                        quant.q4_k_rows_pipeline(dev, rpt)?,
+                        wb,
+                        xb,
+                        orr,
+                        nb,
+                        1,
+                        rows,
+                        tw,
+                        rpt,
+                    )])?
+                assert(
+                    orr.read_sums(n) == want,
+                    "format {fmt}: sums of {rpt} rows a thread differ for {t} tokens",
+                )
+                if fmt == 1
+                    ofl := dev.buffer(n * 4)?
+                    dev.run_all([quant.q8_0_rows_job(
+                        quant.q8_0_rows_f_pipeline(dev, rpt)?,
+                        wb,
+                        xb,
+                        ofl,
+                        nb,
+                        1,
+                        rows,
+                        tw,
+                        rpt,
+                    )])?
+                    assert(
+                        ofl.read_sums(n) == want,
+                        "format 1: float sums of {rpt} rows a thread differ for {t} tokens",
+                    )
+    # The K-format kernels (std.gpu.24) are MSL; Vulkan has no SPIR-V form of them yet.
+    if dev.vulkan()
+        print("gpu quant ok")
+        return
+    pk := [
+        quant.q6_k_pipeline(dev)?,
+        quant.q5_k_pipeline(dev)?,
+        quant.q3_k_pipeline(dev)?,
+        quant.q2_k_pipeline(dev)?,
+    ]
+    for kf in 0..4
+        ksz := [210, 176, 110, 84][kf]
+        per := [16, 2, 16, 2][kf]
+        k := nb * 256
+        w := fill(rows * nb * ksz, 30 + kf)
+        wb := dev.upload(w)?
+        for t in [1, 3, 8, 11]
+            x := fill(t * k, 40 + t).block_i8(k)
+            tw := x.len() / k
+            xb := dev.upload(x)?
+            n := (rows - 1) * nb * per * tw
+            ob := dev.buffer(n * 4)?
+            mut want := List[int]()
+            if kf == 0
+                dev.run_all([quant.q6_k_job(pk[0], wb, xb, ob, nb, 1, rows, tw)])?
+                want.block_q6_k(w, x, nb, 1, rows)
+            elif kf == 1
+                dev.run_all([quant.q5_k_job(pk[1], wb, xb, ob, nb, 1, rows, tw)])?
+                want.block_q5_k(w, x, nb, 1, rows)
+            elif kf == 2
+                dev.run_all([quant.q3_k_job(pk[2], wb, xb, ob, nb, 1, rows, tw)])?
+                want.block_q3_k(w, x, nb, 1, rows)
+            else
+                dev.run_all([quant.q2_k_job(pk[3], wb, xb, ob, nb, 1, rows, tw)])?
+                want.block_q2_k(w, x, nb, 1, rows)
+            assert(ob.read_sums(n) == want, "K format {kf}: sums differ for {t} tokens")
+    print("gpu quant ok")

@@ -1,0 +1,187 @@
+# type.bytes.25 (ADR 1336): `w.dot_q4_0(x)`, `w.dot_q8_0(x)` and `w.dot_q4_k(x)` give the exact integer sums of a row of
+# GGUF blocks against `i8` activations, on every target and path, equal to the loops written out here (the scales are
+# not read); rows are read in place as slices of variables and fields.
+
+## The pseudo-random bytes of the test.
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn same(n int, v int) bytes
+    bytes.from_list([v.to_u8() for _i in 0..n])
+
+## `n` blocks of `block` bytes whose bytes from `skip` on are all `v` and whose first `skip` bytes are `lead`.
+fn blocks(n int, block int, skip int, lead int, v int) bytes
+    mut xs := List[u8]()
+    for _b in 0..n
+        for k in 0..block
+            xs.push_u8(if k < skip then lead else v)
+    bytes.from_list(xs)
+
+fn q40_ref(w bytes, x bytes) List[int]
+    mut out := List[int]()
+    for b in 0..w.len() / 18
+        mut s := 0
+        for j in 0..16
+            q := w.u8(18 * b + 2 + j)
+            s += ((q & 15) - 8) * x.i8(32 * b + j) + ((q >> 4) - 8) * x.i8(32 * b + 16 + j)
+        out.push(s)
+    out
+
+fn q80_ref(w bytes, x bytes) List[int]
+    mut out := List[int]()
+    for b in 0..w.len() / 34
+        mut s := 0
+        for j in 0..32
+            s += w.i8(34 * b + 2 + j) * x.i8(32 * b + j)
+        out.push(s)
+    out
+
+fn scale_min(w bytes, at int, j int) List[int]
+    s := at + 4
+    if j < 4
+        return [w.u8(s + j) & 63, w.u8(s + j + 4) & 63]
+    lo := w.u8(s + j + 4)
+    [(lo & 15) | ((w.u8(s + j - 4) >> 6) << 4), (lo >> 4) | ((w.u8(s + j) >> 6) << 4)]
+
+fn q4k_ref(w bytes, x bytes) List[int]
+    mut out := List[int]()
+    for b in 0..w.len() / 144
+        at := 144 * b
+        mut sumi := 0
+        mut summs := 0
+        for j in 0..8
+            sm := scale_min(w, at, j)
+            mut dot := 0
+            mut xs := 0
+            for k in 0..32
+                q := w.u8(at + 16 + 32 * (j / 2) + k)
+                nib := if j % 2 == 0 then q & 15 else q >> 4
+                v := x.i8(256 * b + 32 * j + k)
+                dot += nib * v
+                xs += v
+            sumi += sm[0] * dot
+            summs += sm[1] * xs
+        out.push(sumi)
+        out.push(summs)
+    out
+
+struct Model
+    w bytes
+    x bytes
+    row int
+
+fn check(name str, ok bool) int
+    if ok
+        return 0
+    print("mismatch: {name}")
+    1
+
+fn main()
+    mut bad := 0
+    # Random rows of 0, 1, 2, 3, 7, 8, 9 and 40 blocks.
+    for n in [0, 1, 2, 3, 7, 8, 9, 40]
+        w0 := noise(18 * n, 3 + n)
+        x0 := noise(32 * n, 5 + n)
+        bad += check("q4_0 {n}", w0.dot_q4_0(x0) == q40_ref(w0, x0))
+        w8 := noise(34 * n, 7 + n)
+        bad += check("q8_0 {n}", w8.dot_q8_0(x0) == q80_ref(w8, x0))
+        wk := noise(144 * n, 11 + n)
+        xk := noise(256 * n, 13 + n)
+        bad += check("q4_k {n}", wk.dot_q4_k(xk) == q4k_ref(wk, xk))
+    for n in [4, 5, 6, 10, 11, 13, 16, 17]
+        w0 := noise(18 * n, 31 + n)
+        x0 := noise(32 * n, 33 + n)
+        bad += check("q4_0 more {n}", w0.dot_q4_0(x0) == q40_ref(w0, x0))
+    # The extremes: the scale and min bytes all ones (63, and the high bits set), every nibble and byte 0 and 15 and
+    # the largest and smallest, against -128 and 127 (a pair of byte products must not saturate or wrap).
+    n := 9
+    for wv in [0x00, 0x0f, 0xf0, 0xff, 0x7f, 0x80, 0x88, 0x77]
+        for xv in [0x80, 0x7f, 0xff, 0x00, 0x01]
+            x32 := same(32 * n, xv)
+            x256 := same(256 * n, xv)
+            bad += check(
+                "q4_0 w {wv} x {xv}",
+                blocks(n, 18, 2, 0x55, wv).dot_q4_0(x32) == q40_ref(blocks(n, 18, 2, 0x55, wv), x32),
+            )
+            bad += check(
+                "q8_0 w {wv} x {xv}",
+                blocks(n, 34, 2, 0x55, wv).dot_q8_0(x32) == q80_ref(blocks(n, 34, 2, 0x55, wv), x32),
+            )
+            for lead in [0x00, 0xff, 0x3f, 0xc0]
+                wk := blocks(n, 144, 16, lead, wv)
+                bad += check(
+                    "q4_k w {wv} x {xv} lead {lead}",
+                    wk.dot_q4_k(x256) == q4k_ref(wk, x256),
+                )
+    # Rows in place: slices of a variable and of a field, one row of 8 blocks at a time out of a matrix of 5 rows.
+    rows := 5
+    wm := noise(rows * 8 * 18, 21)
+    xm := noise(8 * 32, 22)
+    m := Model(w: wm, x: xm, row: 2)
+    for r in 0..rows
+        at := r * 8 * 18
+        want := q40_ref(wm[at..at + 144], xm)
+        bad += check("q4_0 row {r}", wm[at..at + 144].dot_q4_0(xm) == want)
+    bad += check(
+        "q4_0 field",
+        m.w[m.row * 144..(m.row + 1) * 144].dot_q4_0(m.x[..]) == q40_ref(wm[288..432], xm),
+    )
+    wq := noise(rows * 4 * 34, 23)
+    bad += check(
+        "q8_0 window",
+        wq[34 * 4..34 * 8].dot_q8_0(xm[..128]) == q80_ref(wq[136..272], xm[..128]),
+    )
+    wkm := noise(rows * 2 * 144, 24)
+    xkm := noise(2 * 256, 25)
+    bad += check("q4_k window", wkm[288..576].dot_q4_k(xkm) == q4k_ref(wkm[288..576], xkm))
+    # Q4_K: single blocks at the very end of a buffer, and random rows of 4 to 6 blocks against extreme activations.
+    wend := noise(144 * 3 + 7, 31)
+    xend := noise(256, 32)
+    bad += check(
+        "q4_k last block",
+        wend[144 * 2 + 7..].dot_q4_k(xend) == q4k_ref(wend[144 * 2 + 7..], xend),
+    )
+    for nb in [4, 5, 6]
+        wr := noise(144 * nb, 40 + nb)
+        for xv in [0x80, 0x7f]
+            xr := same(256 * nb, xv)
+            bad += check("q4_k {nb} blocks x {xv}", wr.dot_q4_k(xr) == q4k_ref(wr, xr))
+    # Q8_0 (the four-block loop and its tail): more counts, and alternating extremes.
+    for n8 in [4, 5, 6, 10, 11, 12, 13, 16, 17]
+        w8 := noise(34 * n8, 31 + n8)
+        x8 := noise(32 * n8, 37 + n8)
+        bad += check("q8_0 count {n8}", w8.dot_q8_0(x8) == q80_ref(w8, x8))
+        ext := bytes.from_list([
+            (if k % 3 == 0 then 0x80 elif k % 3 == 1 then 0x7f else 0xff).to_u8()
+            for k in 0..34 * n8
+        ])
+        xe := bytes.from_list([(if k % 2 == 0 then 0x80 else 0x7f).to_u8() for k in 0..32 * n8])
+        bad += check("q8_0 extremes {n8}", ext.dot_q8_0(xe) == q80_ref(ext, xe))
+        bad += check("q8_0 tail {n8}", ext[34..].dot_q8_0(xe[32..]) == q80_ref(ext[34..], xe[32..]))
+    # `out.sums_FMT(w, x)` stores the same sums into a reused list: long, short, empty, and rows read in place.
+    mut buf := List[int]()
+    for c in [8, 3, 0, 40, 1]
+        w0 := noise(18 * c, 51 + c)
+        w8 := noise(34 * c, 52 + c)
+        wk := noise(144 * c, 53 + c)
+        x0 := noise(32 * c, 54 + c)
+        xk := noise(256 * c, 55 + c)
+        buf.sums_q4_0(w0, x0)
+        bad += check("sums_q4_0 {c}", buf == q40_ref(w0, x0))
+        buf.sums_q8_0(w8, x0)
+        bad += check("sums_q8_0 {c}", buf == q80_ref(w8, x0))
+        buf.sums_q4_k(wk, xk)
+        bad += check("sums_q4_k {c}", buf == q4k_ref(wk, xk))
+    mut row := List[int]()
+    for r in 0..rows
+        at := r * 8 * 18
+        row.sums_q4_0(wm[at..at + 144], xm)
+        bad += check("sums_q4_0 row {r}", row == q40_ref(wm[at..at + 144], xm))
+    row.sums_q4_k(wkm[288..576], xkm)
+    bad += check("sums_q4_k window", row == q4k_ref(wkm[288..576], xkm))
+    print(bad)

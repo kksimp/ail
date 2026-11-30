@@ -568,7 +568,10 @@ fn contains_line(lines List[str], want str) bool
 ## The module is built from a scratch copy of the directory, where the test is made `pub`
 ## so the dispatcher in the file's copy can call it as `NAME.test()`.
 struct ModTest
+    ## The name shown, and filtered on: `a` for `use a`, `x.util` for a module only another module uses.
     module str
+    ## The name the file's copy calls it by: the same as `module`, or a hidden alias.
+    via str
     file str
     t TestFn
 
@@ -577,6 +580,8 @@ struct ModFiles
     tests List[ModTest]
     skipped List[Skipped]
     lines Map[str, List[str]]
+    ## The `use PATH as ail_mod_..` lines the file's copy needs for modules it imports only through others.
+    hidden List[str]
 
 ## A module the file imports: `name` is how the file refers to it, `path` its directory.
 struct UseMod
@@ -616,23 +621,42 @@ fn module_tests(lines List[str], dir str) ModFiles
         tests: [],
         skipped: [],
         lines: Map[str, List[str]](),
+        hidden: [],
     )
     base := if dir.is_empty() then "." else dir
-    for u in use_names(lines)
-        m := u.name
+    # A module's tests run whoever imports it: the modules the file imports, then the ones those import (mod.use.1).
+    mut queue := use_names(lines)
+    ndirect := queue.len()
+    mut seen := Set[str]()
+    for u in queue
+        seen.add(u.path)
+    mut qi := 0
+    while qi < queue.len()
+        u := queue[qi]
+        qi += 1
+        direct := qi <= ndirect
+        label := if direct then u.name else u.path.split("/").join(".")
+        via := if direct then u.name else "ail_mod_{u.path.split("/").join("_")}"
+        mut has_tests := false
+        m := label
         for f in (fs.list_dir("{base}/{u.path}") else []).sorted()
             if not f.ends_with(".ail")
                 continue
             src := (fs.read_text("{base}/{u.path}/{f}") else "").lines()
+            for n in use_names(src)
+                if not seen.contains(n.path)
+                    seen.add(n.path)
+                    queue.push(n)
             found := find_tests(src)
             if found.tests.is_empty() and found.skipped.is_empty()
                 continue
+            has_tests = true
             key := "{u.path}/{f}"
             out.lines[key] = src
             out.fixtures[key] = found.fixtures
             for t in found.tests
                 if t.params.is_empty()
-                    out.tests.push(ModTest(module: m, file: key, t: t))
+                    out.tests.push(ModTest(module: m, via: via, file: key, t: t))
                 else
                     out.skipped.push(Skipped(
                         name: "{m}.{t.name}",
@@ -640,6 +664,8 @@ fn module_tests(lines List[str], dir str) ModFiles
                     ))
             for s in found.skipped
                 out.skipped.push(Skipped(name: "{m}.{s.name}", why: s.why))
+        if has_tests and not direct
+            out.hidden.push("use {u.path.split("/").join(".")} as {via}")
     out
 
 ## The function that runs test `t` with its fixtures (test.fixture.4): each is set up in the order
@@ -741,7 +767,9 @@ fn rewrite(
     mut out := List[str]()
     mut origin := List[int]()
     # Hidden aliases: a user's own `env` or `io` (a parameter, say) must never clash with the runner's (expr.bind.5).
-    for l in ["use std.env as ail_env", "use std.io as ail_io"]
+    mut hidden := ["use std.env as ail_env", "use std.io as ail_io"]
+    hidden.extend(mf.hidden)
+    for l in hidden
         out.push(l)
         origin.push(-1)
     lead := out.len()
@@ -774,7 +802,7 @@ fn rewrite(
         if mdropped.contains(i)
             continue
         mt := mf.tests[i]
-        tail = "{tail}    if k == {slot}\n        {mt.module}.ail_run_{mt.t.name}()\n        ail_io.exit(0)\n"
+        tail = "{tail}    if k == {slot}\n        {mt.via}.ail_run_{mt.t.name}()\n        ail_io.exit(0)\n"
         slot += 1
     tail = "{tail}    ail_io.exit(4)\n"
     if snap_lines > 0
@@ -949,6 +977,8 @@ struct World
     decls Map[str, Decl]
     ## The directories a sandboxed test may read: the package root, the test file's directory and `.` (test.sandbox.1).
     roots List[str]
+    ## The directory of the test file, `test.golden` reads and writes `testdata/` there (test.golden.1).
+    dir str
 
 ODD := ['\n', '\t', 'é', 'λ', '日', '"', '\\']
 
@@ -1943,6 +1973,11 @@ fn read_roots(file str) List[str]
         d = "{d}/.."
     roots
 
+## The directory of the test file (`.` for a bare file name), where `testdata/` lives (test.golden.1).
+fn test_dir(file str) str
+    d := path.dir(file)
+    if d.is_empty() then "." else d
+
 ## A test's sandbox: its own temporary directory, and the environment that confines the test to it.
 struct Box
     dir str
@@ -1964,6 +1999,11 @@ fn box_open(w World, exe str, caps str) Box
         envs.push("TMPDIR={dir}")
         envs.push("TEMP={dir}")
         envs.push("TMP={dir}")
+    # test.golden.1: `std.test` finds the test file's directory here; golden files sit in `testdata/` beside it.
+    envs.push("AIL_TEST_DIR={w.dir}")
+    update := (env.get("AIL_UPDATE_GOLDEN") else "") == "1"
+    if update
+        envs.push("AIL_UPDATE_GOLDEN=1")
     if caps.split(",").contains("all")
         return Box(dir: dir, envs: envs)
     mut entries := ["env"]
@@ -1972,6 +2012,9 @@ fn box_open(w World, exe str, caps str) Box
     else
         for r in w.roots
             entries.push("fs.read={r}")
+        # test.golden.2: only a run with AIL_UPDATE_GOLDEN=1 may write the golden files.
+        if update
+            entries.push("fs.write={w.dir}/testdata")
         if not dir.is_empty()
             entries.push("fs={dir}")
         # What the runner's own flags make a test binary write beside itself.
@@ -3125,6 +3168,7 @@ fn report(
     vs List[Verdict],
     json bool,
     src List[str],
+    mod_src Map[str, List[str]],
     traces Map[str, List[str]],
     at_pos Map[str, (int, int)],
     no_tests bool,
@@ -3134,6 +3178,8 @@ fn report(
     mut failed := 0
     mut skipped := 0
     for v in vs
+        # A module's test fails at a line of the module's file, not of FILE.
+        vsrc := mod_src.get(v.name) else src
         if v.status == "pass"
             passed += 1
         elif v.status == "fail"
@@ -3166,7 +3212,7 @@ fn report(
                 and not v.frames.is_empty()
                 and msg.starts_with("trap[")
                 if w := where_at(v.message)
-                    ex := snap_excerpt(src, w.0, w.1)
+                    ex := snap_excerpt(vsrc, w.0, w.1)
                     if not ex.is_empty()
                         snap = ",\"snapshot\":{json_str("{ex}\n{v.frames}")}"
             print("\{\"test\":{json_str(v.name)},\"status\":\"{v.status}\"{at},\"message\":{json_str(msg)}{extra}{input}{snap}{shown}}")
@@ -3175,7 +3221,7 @@ fn report(
         elif v.status == "fail"
             print("FAIL {v.name}: {v.message}{tail}")
             if w := where_at(v.message)
-                shown := excerpt(src, w.0, w.1)
+                shown := excerpt(vsrc, w.0, w.1)
                 if not shown.is_empty()
                     print(shown)
             # trace.snap.1: the call stack of a trap, as the JSON snapshot carries it.
@@ -3637,7 +3683,7 @@ fn oracle_said(outcome str, quoted bool) str
 
 ## test.oracle.3: function `k` of both builds on `cases` generated inputs, the stream of a property test with
 ## the same seed. The input reported is the first that differs, made smaller while the two versions still
-## differ on it. None when a run passed its time allowance.
+## differ on it, only when `shrink` is set. None when a run passed its time allowance.
 fn oracle_compare(
     wn World,
     old_exe str,
@@ -3647,6 +3693,7 @@ fn oracle_compare(
     cases int,
     seed int,
     deadline int,
+    shrink bool,
 ) ODiff?
     mut tys := List[Ty]()
     for p in fo.params
@@ -3676,7 +3723,7 @@ fn oracle_compare(
     mut vals := inputs[at]
     mut was := before[at]
     mut now := after[at]
-    mut budget := ORACLE_SHRINKS
+    mut budget := if shrink then ORACLE_SHRINKS else 0
     mut again := true
     while again and budget > 0
         again = false
@@ -3712,11 +3759,11 @@ fn oracle_compare(
         cases: count,
     )
 
-## The edit oracle (test.oracle.1-6, ADR 1189): when `file` differs from git's `HEAD`, the changed pure
+## The file's part of the edit oracle (test.oracle.1-6, ADR 1189): when `file` differs from git's `HEAD`, the changed pure
 ## functions and their pure callers run in the old and the new version on the same generated inputs. One
 ## line says where a function's outcomes differ, one names the functions that gave the same outcomes. The
 ## lines are information: they never change the exit status. Empty when there is nothing to compare.
-fn edit_oracle(
+fn file_oracle(
     file str,
     text str,
     against str,
@@ -3724,8 +3771,8 @@ fn edit_oracle(
     cases int,
     has_seed bool,
     seed_given int,
-) List[str]
-    mut out := List[str]()
+) OReport
+    mut out := OReport(diffs: [], same: [], ran: 0)
     if against.is_empty() and (path.base(file).starts_with(".ail-") or not oracle_dirty(file))
         return out
     base := if against.is_empty() then ["--rev", "HEAD"] else ["--against", against]
@@ -3748,8 +3795,8 @@ fn edit_oracle(
         old_text = given
     new_lines := text.lines()
     old_lines := old_text.lines()
-    wn := World(decls: parse_decls(new_lines), roots: [])
-    wo := World(decls: parse_decls(old_lines), roots: [])
+    wn := World(decls: parse_decls(new_lines), roots: [], dir: ".")
+    wo := World(decls: parse_decls(old_lines), roots: [], dir: ".")
     found := find_tests(new_lines)
     mut skip := Set[str]()
     skip.add("main")
@@ -3822,6 +3869,7 @@ fn edit_oracle(
         built = oracle_build(wo, old_lines, fns, mut dropped, old_copy, old_exe)
     mut diffs := List[ODiff]()
     mut same := List[str]()
+    mut differ_at := List[int]()
     mut ran := 0
     if built
         deadline := time.now_ms() + ORACLE_BUDGET_MS
@@ -3838,6 +3886,7 @@ fn edit_oracle(
                 cases,
                 seed_for(fo.name, has_seed, seed_given),
                 deadline,
+                false,
             ) else
                 oracle_why("{fo.name}: a run passed its time allowance")
                 continue
@@ -3846,11 +3895,674 @@ fn edit_oracle(
                 same.push(fo.name)
             else
                 diffs.push(d)
+                differ_at.push(k)
                 explained.add(fo.name)
+        # Shrinking (test.oracle.3) runs only after every function had its first comparison, so it never
+        # uses the time a later function needs; when the time is gone the first differing input stands.
+        for i in 0..diffs.len()
+            if time.now_ms() >= deadline
+                break
+            k := differ_at[i]
+            fo := fns[k]
+            if small := oracle_compare(
+                wn,
+                old_exe,
+                new_exe,
+                k,
+                fo,
+                cases,
+                seed_for(fo.name, has_seed, seed_given),
+                deadline,
+                true,
+            )
+                diffs[i] = small
     for scrap in [new_copy, new_exe, old_copy, old_exe]
         rm_file(scrap)
     if against.is_empty()
         remove_scrap(old_dir)
+    OReport(diffs: diffs, same: same, ran: ran)
+
+## ---- Module functions (test.oracle.7-9, ADR 1395) ----
+
+## What the oracle found in all: the functions that differ, the ones that gave the same outcomes, and the
+## most cases any one function ran.
+struct OReport
+    diffs List[ODiff]
+    same List[str]
+    ran int
+
+## A function of an imported module that the oracle calls in both versions: its parameters, its result and
+## the conditions of its `requires` lines.
+struct MFn
+    mod str
+    name str
+    params List[Param]
+    result str
+    dist int
+    conds List[str]
+
+## List and bytes parameters that a `requires` ties to one length (test.oracle.8): the length is a multiple
+## of `mult`, from `lo` to `hi`. A group a union took over has no names.
+struct LenGroup
+    names List[str]
+    mult int
+    lo int
+    hi int
+
+## What a `requires` says about an `int` parameter, as expressions of the driver: lower bounds, upper
+## bounds, or the one value (`eq`).
+struct IntBound
+    lo List[str]
+    hi List[str]
+    eq str
+
+## One `LHS OP RHS` comparison of a `requires`.
+struct Atom
+    lhs str
+    op str
+    rhs str
+
+## What a driver run gave for one case: the inputs as text, and the outcome (`= TEXT`, `fails: TEXT`,
+## `skip` or `traps (WHY)`).
+struct MCase
+    desc str
+    outcome str
+
+## The static part of a module driver: the generator of the inputs. It runs in both versions from the same
+## numbers, so an input is never passed on the command line, however long (test.oracle.8).
+MOD_HELPERS := [
+    "struct AilRng",
+    "    s int",
+    "",
+    "fn ail_next(mut r AilRng) int",
+    "    r.s = (r.s * 48271) % 2147483647",
+    "    r.s",
+    "",
+    "fn ail_len(i int, mult int, lo int, hi int) int",
+    "    t := [0, 1, 2, 3, 7, 8, 63, 64, 65, 128, 256, 512, 1024, 4096, 8960]",
+    "    mut n := t[i % 15].max(lo).min(hi)",
+    "    n = n - n % mult",
+    "    if n < lo",
+    "        n += mult",
+    "    n",
+    "",
+    "fn ail_int(mut r AilRng, lo int, hi int) int",
+    "    if hi <= lo",
+    "        return lo",
+    "    lo + ail_next(mut r) % (hi - lo + 1)",
+    "",
+    "fn ail_float(mut r AilRng) float",
+    "    (ail_next(mut r) % 20001 - 10000).to_float() / 100.0",
+    "",
+    "fn ail_floats(mut r AilRng, n int) List[float]",
+    "    mut xs := List[float]()",
+    "    for _ in 0..n",
+    "        v := ail_next(mut r)",
+    "        xs.push(if v % 97 == 0 then -0.0 else (v % 20001 - 10000).to_float() / 10000.0)",
+    "    xs",
+    "",
+    "fn ail_ints(mut r AilRng, n int) List[int]",
+    "    mut xs := List[int]()",
+    "    for _ in 0..n",
+    "        xs.push(ail_next(mut r) % 2001 - 1000)",
+    "    xs",
+    "",
+    "fn ail_bytes(mut r AilRng, n int) bytes",
+    "    mut xs := List[u8]()",
+    "    for _ in 0..n",
+    "        xs.push_u8(ail_next(mut r) % 256)",
+    "    bytes.from_list(xs)",
+    "",
+    "fn ail_str(mut r AilRng) str",
+    "    cs := \"ab cdXY09\".chars()",
+    "    mut s := \"\"",
+    "    for _ in 0..ail_next(mut r) % 12",
+    "        s = \"\{s}\{cs[ail_next(mut r) % cs.len()]}\"",
+    "    s",
+    "",
+    "fn ail_dl(n int, head List[str], what str) str",
+    "    if n == 0",
+    "        return \"0 \{what}\"",
+    "    \"\{n} \{what} [\{head.join(\", \")}\{if n > 3 then \", ...\" else \"\"}]\"",
+]
+
+## `e` without one pair of outer parentheses.
+fn mod_unwrap(e str) str
+    t := e.trim()
+    if t.starts_with("(") and t.ends_with(")")
+        return t.slice(1, t.len() - 1).trim()
+    t
+
+## The comparisons of the `and`-joined `cond`; a part that is not a comparison is left out.
+fn mod_atoms(cond str) List[Atom]
+    mut out := List[Atom]()
+    for part in mod_unwrap(cond).split(" and ")
+        piece := mod_unwrap(part)
+        for op in ["==", ">=", "<=", ">", "<"]
+            at := piece.find(op) else continue
+            out.push(Atom(
+                lhs: piece.slice(0, at).trim(),
+                op: op,
+                rhs: piece.slice(at + op.len(), piece.len()).trim(),
+            ))
+            break
+    out
+
+fn mod_gcd(a int, b int) int
+    mut x := a
+    mut y := b
+    while y != 0
+        t := x % y
+        x = y
+        y = t
+    x
+
+## `X` of `X.len()`; "" for any other text.
+fn mod_len_of(e str) str
+    t := e.trim()
+    if t.ends_with(".len()")
+        return t.slice(0, t.len() - 6).trim()
+    ""
+
+## test.oracle.8: the driver lines that make the arguments of `f` for case `ail_i` from `ail_r`, check the
+## `requires` lines and print the inputs; none when a parameter is of a type this runner doesn't generate. The
+## `requires` lines choose the lengths and the ranges, and every one is still checked on the inputs made:
+## a case that fails one is skipped (`skip`).
+fn mod_plan(f MFn) List[str]?
+    mut kinds := Map[str, str]()
+    mut group_of := Map[str, int]()
+    mut groups := List[LenGroup]()
+    for p in f.params
+        t := p.ty.trim()
+        if t == "List[float]" or t == "List[int]" or t == "bytes"
+            group_of[p.name] = groups.len()
+            groups.push(LenGroup(names: [p.name], mult: 1, lo: 0, hi: 1000000))
+        elif t != "int" and t != "float" and t != "bool" and t != "str"
+            return none
+        kinds[p.name] = t
+    mut atoms := List[Atom]()
+    for c in f.conds
+        atoms.extend(mod_atoms(c))
+    # `A.len() == B.len()` makes one group.
+    for a in atoms
+        x := mod_len_of(a.lhs)
+        y := mod_len_of(a.rhs)
+        if a.op == "==" and not x.is_empty() and not y.is_empty()
+            ga := group_of.get(x) else continue
+            gb := group_of.get(y) else continue
+            if ga == gb
+                continue
+            for n in groups[gb].names
+                group_of[n] = ga
+                groups[ga].names.push(n)
+            groups[ga].mult = groups[ga].mult * groups[gb].mult / mod_gcd(
+                groups[ga].mult,
+                groups[gb].mult,
+            )
+            groups[ga].lo = groups[ga].lo.max(groups[gb].lo)
+            groups[ga].hi = groups[ga].hi.min(groups[gb].hi)
+            groups[gb].names = List[str]()
+    mut bounds := Map[str, IntBound]()
+    for a in atoms
+        mark := a.lhs.find(".len() %")
+        if m := mark
+            x := a.lhs.slice(0, m).trim()
+            n := a.lhs.slice(m + 8, a.lhs.len()).trim().to_int() else continue
+            g := group_of.get(x) else continue
+            if a.op == "==" and a.rhs == "0" and n > 0
+                groups[g].mult = groups[g].mult * n / mod_gcd(groups[g].mult, n)
+            continue
+        x := mod_len_of(a.lhs)
+        if not x.is_empty()
+            g := group_of.get(x) else continue
+            c := a.rhs.to_int() else continue
+            if a.op == "=="
+                groups[g].lo = groups[g].lo.max(c)
+                groups[g].hi = groups[g].hi.min(c)
+            elif a.op == ">="
+                groups[g].lo = groups[g].lo.max(c)
+            elif a.op == ">"
+                groups[g].lo = groups[g].lo.max(c + 1)
+            elif a.op == "<="
+                groups[g].hi = groups[g].hi.min(c)
+            else
+                groups[g].hi = groups[g].hi.min(c - 1)
+            continue
+        if kinds.get(a.lhs) != "int"
+            continue
+        mut e := ""
+        if c := a.rhs.to_int()
+            e = "{c}"
+        else
+            y := mod_len_of(a.rhs)
+            if gy := group_of.get(y)
+                e = "ail_g{gy}"
+        if e.is_empty()
+            continue
+        mut ib := bounds.get(a.lhs) else IntBound(lo: [], hi: [], eq: "")
+        if a.op == "=="
+            ib.eq = e
+        elif a.op == ">="
+            ib.lo.push(e)
+        elif a.op == ">"
+            ib.lo.push("({e} + 1)")
+        elif a.op == "<="
+            ib.hi.push(e)
+        else
+            ib.hi.push("({e} - 1)")
+        bounds[a.lhs] = ib
+    mut out := List[str]()
+    for gi in 0..groups.len()
+        g := groups[gi]
+        if not g.names.is_empty()
+            out.push("ail_g{gi} := ail_len(ail_i, {g.mult}, {g.lo}, {g.hi})")
+    mut elems := List[str]()
+    mut args := List[str]()
+    for pi in 0..f.params.len()
+        n := f.params[pi].name
+        t := kinds[n]
+        args.push(n)
+        if t == "int"
+            ib := bounds.get(n) else IntBound(lo: [], hi: [], eq: "")
+            if ib.eq.is_empty()
+                mut lo := "0"
+                mut hi := "32"
+                for e in ib.lo
+                    lo = "({lo}).max({e})"
+                for e in ib.hi
+                    hi = "({hi}).min({e})"
+                out.push("{n} := ail_int(mut ail_r, {lo}, {hi})")
+            else
+                out.push("{n} := {ib.eq}")
+            elems.push("\"{n}: \{{n}}\"")
+        elif t == "float"
+            out.push("{n} := ail_float(mut ail_r)")
+            elems.push("\"{n}: \{{n}}\"")
+        elif t == "bool"
+            out.push("{n} := ail_next(mut ail_r) % 2 == 0")
+            elems.push("\"{n}: \{{n}}\"")
+        elif t == "str"
+            out.push("{n} := ail_str(mut ail_r)")
+            elems.push("\"{n}: \\\"\{{n}}\\\"\"")
+        else
+            gi := group_of[n]
+            what := if t
+                == "List[float]" then "floats" else if t
+                == "List[int]" then "ints" else "bytes"
+            make := if t
+                == "List[float]" then "ail_floats" else if t
+                == "List[int]" then "ail_ints" else "ail_bytes"
+            out.push("{n} := {make}(mut ail_r, ail_g{gi})")
+            out.push("ail_h{pi} := [\"\{{n}[k]}\" for k in 0..{n}.len().min(3)]")
+            elems.push("\"{n}: \{ail_dl({n}.len(), ail_h{pi}, \"{what}\")}\"")
+    out.push("ail_d := [{elems.join(", ")}].join(\", \")")
+    out.push("print(\"\\u\{1e}\{ail_d}\")")
+    for c in f.conds
+        out.push("if not ({c})")
+        out.push("    print(\"skip\")")
+        out.push("    continue")
+    call := "{f.mod}.{f.name}({args.join(", ")})"
+    mut ok_ty := f.result
+    if bang := f.result.find("!")
+        ok_ty = f.result.slice(0, bang).trim()
+        out.push("ail_x := {call} else ail_e")
+        out.push("    print(\"fails: \{ail_e}\")")
+        out.push("    continue")
+    else
+        out.push("ail_x := {call}")
+    if ok_ty.ends_with("?")
+        out.push("if ail_v := ail_x")
+        out.push("    print(\"= \{ail_v}\")")
+        out.push("else")
+        out.push("    print(\"= none\")")
+    else
+        out.push("print(\"= \{ail_x}\")")
+    out
+
+## One version's driver for module functions (test.oracle.7): `main` takes the function number, the number of
+## cases, the seed and the first case, and runs each case from numbers of its own (the same in both versions).
+fn mod_driver(fns List[MFn], plans List[List[str]], dropped Set[int]) ODriver
+    mut out := ["use std.env as ail_env"]
+    mut mods := Set[str]()
+    for f in fns
+        if not mods.contains(f.mod)
+            mods.add(f.mod)
+            out.push("use {f.mod}")
+    out.push("")
+    out.extend(MOD_HELPERS)
+    out.push("")
+    out.push("fn main()")
+    out.push("    ail_args := ail_env.args()")
+    out.push("    ail_slot := ail_args[0].to_int() else 0")
+    out.push("    ail_n := ail_args[1].to_int() else 0")
+    out.push("    ail_seed := ail_args[2].to_int() else 0")
+    out.push("    ail_start := ail_args[3].to_int() else 0")
+    mut spans := List[Span]()
+    for k in 0..fns.len()
+        first := out.len() + 1
+        if not dropped.contains(k)
+            out.push("    if ail_slot == {k + 1}")
+            out.push("        for ail_i in ail_start..ail_start + ail_n")
+            out.push("            mut ail_r := AilRng(s: (ail_seed.abs() % 1000003 * 7919 + ail_i * 104729) % 2147483646 + 1)")
+            for l in plans[k]
+                out.push("            {l}")
+        spans.push(Span(first: first, last: out.len()))
+    ODriver(text: "{out.join("\n")}\n", spans: spans)
+
+## Builds the module driver at `copy` into `exe`, as `oracle_build` does for a file's.
+fn mod_build(fns List[MFn], plans List[List[str]], mut dropped Set[int], copy str, exe str) bool
+    for _ in 0..4
+        if dropped.len() >= fns.len()
+            return false
+        d := mod_driver(fns, plans, dropped)
+        fs.write_text(copy, d.text) else return false
+        b := proc.run(ail_path(), build_args(List[str](), "", copy, exe)) else return false
+        if b.status == 0
+            return true
+        mut progressed := false
+        for l in b.err.lines()
+            pos := l.find(": error[") else continue
+            parts := l.slice(0, pos).split(":")
+            if parts.len() < 3 or not parts[parts.len() - 3].ends_with(path.base(copy))
+                continue
+            ln := parts[parts.len() - 2].to_int() else continue
+            for k in 0..d.spans.len()
+                if ln >= d.spans[k].first and ln <= d.spans[k].last and not dropped.contains(k)
+                    dropped.add(k)
+                    progressed = true
+        if not progressed
+            oracle_why("the build of {copy} failed: {short(b.err.trim())}")
+            return false
+    false
+
+## The cases `first` to `count` of function `slot` in `exe`, 16 to a run; a trap ends a run and the cases after
+## it go in the next. None when a run passes its time allowance or its output can't be read.
+fn mod_outcomes(exe str, slot int, count int, seed int, deadline int) List[MCase]?
+    mut out := List[MCase]()
+    while out.len() < count
+        if time.now_ms() > deadline
+            return none
+        batch := (count - out.len()).min(16)
+        r := proc.run(
+            exe,
+            ["{slot}", "{batch}", "{seed}", "{out.len()}"],
+            none,
+            ORACLE_BATCH_MS,
+        ) else return none
+        mut got := List[MCase]()
+        for rec in oracle_records(r.out)
+            if nl := rec.find("\n")
+                got.push(MCase(desc: rec.slice(0, nl), outcome: rec.slice(nl + 1, rec.len())))
+            else
+                got.push(MCase(desc: rec, outcome: ""))
+        if r.status == 0
+            if got.len() != batch
+                return none
+        else
+            if got.len() > batch
+                return none
+            if not got.is_empty() and got[got.len() - 1].outcome.is_empty()
+                got[got.len() - 1].outcome = oracle_trap(r)
+            else
+                got.push(MCase(desc: "", outcome: oracle_trap(r)))
+        out.extend(got)
+    out
+
+## test.oracle.7-9: function `k` of both builds on `cases` inputs from the same numbers. The outcomes are
+## compared as text, so two floats differ when their bits do (a float prints as the shortest text that reads back
+## the same, `-0.0` and `nan` included). The input reported is the first that differs. `cases` is 0 in the result
+## when every input failed a `requires`.
+fn mod_compare(old_exe str, new_exe str, k int, f MFn, cases int, seed int, deadline int) ODiff?
+    before := mod_outcomes(old_exe, k + 1, cases, seed, deadline) else return none
+    after := mod_outcomes(new_exe, k + 1, cases, seed, deadline) else return none
+    mut ran := 0
+    mut differ := 0
+    mut at := -1
+    for i in 0..cases
+        if before[i].outcome == "skip" and after[i].outcome == "skip"
+            continue
+        ran += 1
+        if before[i].outcome != after[i].outcome
+            differ += 1
+            if at < 0
+                at = i
+    name := "{f.mod}.{f.name}"
+    if at < 0
+        return ODiff(name: name, input: "", was: "", now: "", differ: 0, cases: ran)
+    quoted := f.result == "str" or f.result.starts_with("str !")
+    ODiff(
+        name: name,
+        input: after[at].desc,
+        was: oracle_said(before[at].outcome, quoted),
+        now: oracle_said(after[at].outcome, quoted),
+        differ: differ,
+        cases: ran,
+    )
+
+## The file of module `mod` in `pkg_dir` that defines `pub fn name(`, by its name in the directory; "" when none does.
+fn mod_find(pkg_dir str, mod str, name str) str
+    for n in (fs.list_dir("{pkg_dir}/{mod}") else []).sorted()
+        if not n.ends_with(".ail")
+            continue
+        text := fs.read_text("{pkg_dir}/{mod}/{n}") else continue
+        for l in text.lines()
+            if l.starts_with("pub fn {name}(")
+                return n
+    ""
+
+## The conditions of the `requires` lines under the header of `name` in `lines`.
+fn mod_requires(lines List[str], name str) List[str]
+    mut out := List[str]()
+    for i in 0..lines.len()
+        t := lines[i].strip_prefix("pub ") else lines[i]
+        if t.starts_with("fn {name}(")
+            mut j := i + 1
+            while j < lines.len()
+                and indent(lines[j]) > 0
+                and lines[j].trim().starts_with("requires ")
+                c := lines[j].trim()
+                out.push(c.slice(9, c.len()))
+                j += 1
+            return out
+    out
+
+## test.oracle.7: the functions of the modules of this package that the edit changed or that reach a changed
+## declaration, and that `file` imports; `modules` names the directories with a changed file. Each is `pub`,
+## has the same header in both versions (`old_dir` holds git's copy of the package), returns a value, has no
+## effects, and takes only parameters `mod_plan` generates; at most 8, nearest the change first.
+fn mod_fns(
+    pkg_dir str,
+    old_dir str,
+    modules Set[str],
+    impact str,
+    mut plans List[List[str]],
+) List[MFn]
+    changed := oracle_strs(impact, "\"changed\":")
+    affected := oracle_strs(impact, "\"affected\":")
+    next := oracle_via(impact)
+    mut fx_changed := Set[str]()
+    pieces := impact.split("\"id\":\"")
+    for pi in 1..pieces.len()
+        fx_changed.add(pieces[pi].slice(0, pieces[pi].find("\"") else 0))
+    mut all := List[MFn]()
+    mut all_plans := List[List[str]]()
+    for id in affected
+        full := id.strip_prefix("fn:") else continue
+        dot := full.find(".") else continue
+        mod := full.slice(0, dot)
+        name := full.slice(dot + 1, full.len())
+        if name.contains(".") or not modules.contains(mod) or fx_changed.contains(id)
+            continue
+        file := mod_find(pkg_dir, mod, name)
+        if file.is_empty()
+            continue
+        new_lines := (fs.read_text("{pkg_dir}/{mod}/{file}") else continue).lines()
+        hdr := oracle_header(new_lines, name)
+        if hdr != oracle_header(
+            (fs.read_text("{old_dir}/{mod}/{file}") else continue).lines(),
+            name,
+        )
+            oracle_why("{full}: its header changed, so it is compared through its callers")
+            continue
+        sig := hdr.slice(3, hdr.len())
+        open := sig.find("(") else continue
+        parts := paren_parts(sig, open) else continue
+        if parts.1.is_empty() or parts.1.starts_with("!")
+            oracle_why("{full}: no result to compare")
+            continue
+        params := parse_params(parts.0)
+        mut plain := true
+        for p in params
+            if p.name == "mut" or p.name == "move"
+                plain = false
+        f := MFn(
+            mod: mod,
+            name: name,
+            params: params,
+            result: parts.1,
+            dist: 0,
+            conds: mod_requires(new_lines, name),
+        )
+        plan := mod_plan(f) else
+            oracle_why("{full}: a parameter this runner does not generate")
+            continue
+        if not plain
+            oracle_why("{full}: a parameter this runner does not generate")
+            continue
+        mut dist := 0
+        mut cur := id
+        while not changed.contains(cur) and dist < 64
+            n := next.get(cur) else break
+            cur = n
+            dist += 1
+        all.push(MFn(
+            mod: mod,
+            name: name,
+            params: params,
+            result: parts.1,
+            dist: dist,
+            conds: f.conds,
+        ))
+        all_plans.push(plan)
+    mut out := List[MFn]()
+    for d in 0..65
+        for i in 0..all.len()
+            if all[i].dist == d and out.len() < ORACLE_MAX_FNS
+                out.push(all[i])
+                plans.push(all_plans[i])
+    out
+
+## The module part of the edit oracle (test.oracle.7-9, ADR 1395): when a file of an imported module differs from
+## git's `HEAD`, the functions of that module that the edit reaches run in both versions on inputs made from
+## their `requires` lines. Empty when there is nothing to compare.
+fn module_oracle(file str, cases int, has_seed bool, seed_given int) OReport
+    mut rep := OReport(diffs: [], same: [], ran: 0)
+    if path.base(file).starts_with(".ail-")
+        return rep
+    dir := path.dir(file)
+    pkg_dir := if dir.is_empty() then "." else dir
+    ch := proc.run("git", [
+        "-C",
+        pkg_dir,
+        "diff",
+        "--name-only",
+        "--relative",
+        "HEAD",
+        "--",
+        ".",
+    ]) else return rep
+    if ch.status != 0
+        return rep
+    mut modules := Set[str]()
+    for l in ch.out.lines()
+        slash := l.find("/") else continue
+        if l.ends_with(".ail") and not l.starts_with(".")
+            modules.add(l.slice(0, slash))
+    if modules.is_empty()
+        return rep
+    imp := proc.run(ail_path(), [
+        "ask",
+        file,
+        "--affected",
+        "--json",
+        "--rev",
+        "HEAD",
+    ]) else return rep
+    if imp.status != 0
+        oracle_why("`ail ask --affected` failed: {short(imp.err.trim())}")
+        return rep
+    old_dir := oracle_old_tree(pkg_dir)
+    if old_dir.is_empty()
+        oracle_why("can't unpack the `HEAD` version with git archive and tar")
+        return rep
+    mut plans := List[List[str]]()
+    mut fns := mod_fns(pkg_dir, old_dir, modules, imp.out, mut plans)
+    if fns.is_empty()
+        oracle_why("no changed module function to compare")
+        remove_scrap(old_dir)
+        return rep
+    mark := "{time.now_ms()}-{random.int(0, 999999999)}"
+    new_copy := "{pkg_dir}/.ail-test-{path.stem(file)}-modules-{mark}.ail"
+    new_exe := "{new_copy}.bin"
+    old_copy := "{old_dir}/.ail-test-{path.stem(file)}-modules-old-{mark}.ail"
+    old_exe := "{old_copy}.bin"
+    mut dropped := Set[int]()
+    probe := mod_driver(fns, plans, dropped)
+    fs.write_text(new_copy, probe.text) else
+        remove_scrap(old_dir)
+        return rep
+    fxr := proc.run(ail_path(), ["effects", "--json", new_copy]) else proc.Output(
+        status: 127,
+        out: "",
+        err: "can't run ail effects",
+    )
+    if fxr.status != 0
+        oracle_why("`ail effects` failed: {short(fxr.err.trim())}")
+    for k in 0..fns.len()
+        fx := effects_of(fxr.out, "{fns[k].mod}.{fns[k].name}") else "unknown"
+        if fx != "" and fx != "\"fail\""
+            oracle_why("{fns[k].mod}.{fns[k].name}: has effects ({fx.replace("\"", "")})")
+            dropped.add(k)
+    mut built := mod_build(fns, plans, mut dropped, new_copy, new_exe)
+    if built
+        built = mod_build(fns, plans, mut dropped, old_copy, old_exe)
+    if built
+        deadline := time.now_ms() + ORACLE_BUDGET_MS
+        for k in 0..fns.len()
+            f := fns[k]
+            if dropped.contains(k)
+                continue
+            d := mod_compare(
+                old_exe,
+                new_exe,
+                k,
+                f,
+                cases,
+                seed_for("{f.mod}.{f.name}", has_seed, seed_given),
+                deadline,
+            ) else
+                oracle_why("{f.mod}.{f.name}: a run passed its time allowance")
+                continue
+            if d.cases == 0
+                oracle_why("{f.mod}.{f.name}: no generated input meets its `requires`")
+                continue
+            rep.ran = d.cases.max(rep.ran)
+            if d.differ == 0
+                rep.same.push(d.name)
+            else
+                rep.diffs.push(d)
+    for scrap in [new_copy, new_exe]
+        rm_file(scrap)
+    remove_scrap(old_dir)
+    rep
+
+## The lines of the oracle's report (test.oracle.5): one for each differing function, at most 5 and then a
+## count, and one that names the functions with no difference.
+fn oracle_lines(rep OReport, json bool) List[str]
+    mut out := List[str]()
+    diffs := rep.diffs
+    same := rep.same
+    ran := rep.ran
     for i in 0..diffs.len()
         d := diffs[i]
         if json
@@ -3871,6 +4583,25 @@ fn edit_oracle(
                 more = " and {same.len() - 6} more"
             out.push("same behaviour: {names.join(", ")}{more} (old against new on generated inputs)")
     out
+
+## The edit oracle (test.oracle.1-9, ADR 1189, ADR 1395): the file's own functions, when `file` differs from git's
+## `HEAD`, and the functions of the imported modules whose files differ. Empty when there is nothing to compare.
+fn edit_oracle(
+    file str,
+    text str,
+    against str,
+    json bool,
+    cases int,
+    has_seed bool,
+    seed_given int,
+) List[str]
+    mut rep := file_oracle(file, text, against, json, cases, has_seed, seed_given)
+    if against.is_empty()
+        more := module_oracle(file, cases, has_seed, seed_given)
+        rep.diffs.extend(more.diffs)
+        rep.same.extend(more.same)
+        rep.ran = rep.ran.max(more.ran)
+    oracle_lines(rep, json)
 
 fn usage() int
     io.eprint("usage: ailtest [--json] [--no-oracle] [--against OLD] [--affected [--since REV]] [--bundle-failure[=DIR]] [--bundle FILE] [--contracts] [--update [--dry-run]] [--coverage[=lines]] [--trace[=calls]] [--trace-limit N] [--timeout MS] [--values] [--cases N] [--seed S] [--fuzz NAME [--time MS] [--corpus DIR]] [--mutate [--max N]] [--filter PATTERN]... [--list] [--allow all] FILE")
@@ -3982,7 +4713,12 @@ fn main() !
         elif a == "--mutate"
             mutating = true
         elif want == "--filter"
-            filters.push(a)
+            # test.filter.1: `a|b` is two patterns.
+            for alt in a.split("|")
+                if not alt.is_empty()
+                    filters.push(alt)
+            if filters.is_empty()
+                filters.push(a)
             want = ""
         elif a == "--filter"
             want = a
@@ -4111,7 +4847,7 @@ fn main() !
         oracle = false
     if not (fuzz.is_empty() and coverage.is_empty() and filters.is_empty() and (rec_mode.is_empty() or own_rec))
         oracle = false
-    checked := proc.run(ail_path(), ["check", "--no-tests", file])? "running ail check"
+    checked := proc.run(ail_path(), ["check", "--no-tests", files[0]])? "running ail check"
     if checked.status != 0 and not checked.err.contains("error[mod.main.1]")
         io.eprint(checked.err)
         io.exit(2)
@@ -4216,7 +4952,7 @@ fn main() !
         found.tests = keep
         found.skipped = [k for k in found.skipped if name_matches(k.name, filters)]
         skipped_contracts = [k for k in skipped_contracts if name_matches(k.name, filters)]
-    w := World(decls: parse_decls(lines), roots: read_roots(file))
+    w := World(decls: parse_decls(lines), roots: read_roots(file), dir: test_dir(file))
     for t in found.tests
         if t.header < lines.len()
             col := (lines[t.header].find(t.name) else 0) + 1
@@ -4236,6 +4972,7 @@ fn main() !
             tests: [],
             skipped: [],
             lines: Map[str, List[str]](),
+            hidden: [],
         )
     mut mfilt := Set[int]()
     mut mwhy := Map[int, str]()
@@ -4300,7 +5037,7 @@ fn main() !
         if json
             for l in alone
                 print(l)
-        rc := report(verdicts, json, text.lines(), {}, at_pos, verdicts.len() == 0, file)
+        rc := report(verdicts, json, text.lines(), {}, {}, at_pos, verdicts.len() == 0, file)
         if not json
             for l in alone
                 print(l)
@@ -4310,7 +5047,14 @@ fn main() !
     # overwrite each other's copy and executable.
     copy_name := ".ail-test-{stem}-{time.now_ms()}-{random.int(0, 999999999)}.ail"
     mut scratch := ""
-    if not mf.tests.is_empty()
+    # test.run.1: a directory operand is a whole package unit (mod.unit.1), so the file under test is
+    # built with its siblings, from a scratch copy of the directory where its copy takes the file's place (#1790).
+    mut unit := false
+    if files[0] != file
+        for n in fs.list_dir(files[0]) else []
+            if n.ends_with(".ail") and n != path.base(file) and not n.starts_with(".ail-test-")
+                unit = true
+    if unit or not mf.tests.is_empty()
         # The directory is copied so the modules' tests can be made `pub` without touching the tree.
         # Beside the directory, so its package's relative `dep ... path ../x` lines still find their modules.
         pkg_dir := if dir.is_empty() then "." else dir
@@ -4318,8 +5062,8 @@ fn main() !
         fs.make_dir(scratch)? "creating {scratch}"
         fs.copy(pkg_dir, scratch)? "copying {dir}"
     plain_copy := if dir.is_empty() then copy_name else "{dir}/{copy_name}"
-    copy := if scratch.is_empty() then plain_copy else "{scratch}/{copy_name}"
-    exe := "{copy}.bin"
+    copy := if scratch.is_empty() then plain_copy else if unit then "{scratch}/{path.base(file)}" else "{scratch}/{copy_name}"
+    exe := if unit then "{scratch}/.ail-test.bin" else "{copy}.bin"
     mut mdropped := mfilt
     mut with_main := not coverage.is_empty()
     mut dropped := Set[int]()
@@ -4363,7 +5107,7 @@ fn main() !
         cmd.extend(build_args(
             if modes.is_empty() then List[str]() else ["--no-cache"],
             timeout,
-            copy,
+            if unit then scratch else copy,
             exe,
         ))
         b := proc.run(prog, cmd)? "running ail build"
@@ -4639,7 +5383,10 @@ fn main() !
     if json
         for l in said
             print(l)
-    mut code := report(verdicts, json, text.lines(), traces, at_pos, false, file)
+    mut mod_src := Map[str, List[str]]()
+    for mt in mf.tests
+        mod_src["{mt.module}.{mt.t.name}"] = mf.lines.get(mt.file) else []
+    mut code := report(verdicts, json, text.lines(), mod_src, traces, at_pos, false, file)
     if not json
         for l in said
             print(l)

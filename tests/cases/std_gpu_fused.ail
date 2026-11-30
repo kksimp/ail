@@ -1,0 +1,330 @@
+## std.gpu.37: each fused kernel (the integer dot and the f32 fold in one threadgroup) gives, bit for bit, what `Ops32.fold` gives
+## from the sums of the CPU's block kernels (`block_u4i8`, `block_q4_0`, `block_q8_0`, `block_q4_k`): MLX 4-bit modes 0 and 1,
+## Q4_0 and Q8_0 modes 2 and 3, Q4_K mode 4, for 1 and 4 lanes. Prints `gpu fused ok` on every host: where there is no Metal it
+## stops there.
+use std.gpu
+use std.gpu.decode
+use std.gpu.quant
+
+fn fill(n int, seed int) List[u8]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    xs
+
+fn fl(xs List[f32]) List[float]
+    [x.to_float() for x in xs]
+
+fn vals(n int, mul float, seed int) List[float]
+    [((((i + seed) * 37 + 11) % 101).to_float() / 50.0 - 1.0) * mul for i in 0..n]
+
+# Weights of `rows * groups` blocks of `bsz` bytes whose first `head` halves are small f16 scales.
+fn gguf(rows int, groups int, bsz int, head int, seed int) bytes
+    r := fill(rows * groups * bsz, seed)
+    mut out := List[u8]()
+    for b in 0..rows * groups
+        for h in 0..head
+            out.push_f16_le(((b * 7 + h * 3) % 11 + 1).to_float() * 0.03)
+        for k in 2 * head..bsz
+            out.push_u8(r[b * bsz + k].to_int())
+    bytes.from_list(out)
+
+## rpt 1 uses the plain pipeline, 2 the one sized for 32 outputs, 4 the one sized for `rpt * lanes`: the same kernel.
+fn u4i8_pipe(dev gpu.Device, rpt int, lanes int) gpu.Pipeline ! gpu.GpuError
+    if rpt == 1
+        return quant.fused_u4i8_pipeline(dev)?
+    if rpt == 2
+        return quant.fused_u4i8_rows_pipeline(dev, rpt)?
+    quant.fused_u4i8_sized_pipeline(dev, rpt, lanes)?
+
+## rpt 1 uses the plain pipeline, 2 the one sized for 32 outputs, 4 the one sized for `rpt * lanes`: the same kernel.
+fn q4_k_pipe(dev gpu.Device, rpt int, lanes int) gpu.Pipeline ! gpu.GpuError
+    if rpt == 1
+        return quant.fused_q4_k_pipeline(dev)?
+    if rpt == 2
+        return quant.fused_q4_k_rows_pipeline(dev, rpt)?
+    quant.fused_q4_k_sized_pipeline(dev, rpt, lanes)?
+
+## rpt 1 uses the plain pipeline, 2 the one sized for 32 outputs, 4 the one sized for `rpt * lanes`: the same kernel.
+fn q8_0_pipe(dev gpu.Device, rpt int, lanes int) gpu.Pipeline ! gpu.GpuError
+    if rpt == 1
+        return quant.fused_q8_0_pipeline(dev)?
+    if rpt == 2
+        return quant.fused_q8_0_rows_pipeline(dev, rpt)?
+    quant.fused_q8_0_sized_pipeline(dev, rpt, lanes)?
+
+## rpt 1 uses the plain pipeline, 2 the one sized for 32 outputs, 4 the one sized for `rpt * lanes`: the same kernel.
+fn q4_0_pipe(dev gpu.Device, rpt int, lanes int) gpu.Pipeline ! gpu.GpuError
+    if rpt == 1
+        return quant.fused_q4_0_pipeline(dev)?
+    if rpt == 2
+        return quant.fused_q4_0_rows_pipeline(dev, rpt)?
+    quant.fused_q4_0_sized_pipeline(dev, rpt, lanes)?
+
+## rpt 1 dispatches through the plain job, which is the rows job with rpt 1.
+fn q_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    mode int,
+    r0 int,
+    s decode.FoldScales,
+    sfmt int,
+    rpt int,
+) gpu.Job
+    if rpt
+        == 1 then quant.fused_q_job(p, bufs, rows, groups, lanes, mode, r0, s, sfmt) else quant.fused_q_job_rows(
+            p,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            r0,
+            s,
+            sfmt,
+            rpt,
+        )
+
+fn k_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    r0 int,
+    s decode.FoldScales,
+    sfmt int,
+    rpt int,
+) gpu.Job
+    if rpt
+        == 1 then quant.fused_q4_k_job(p, bufs, rows, groups, lanes, r0, s, sfmt) else quant.fused_q4_k_job_rows(
+            p,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            r0,
+            s,
+            sfmt,
+            rpt,
+        )
+
+fn u_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    mode int,
+    r0 int,
+    rb int,
+    gb int,
+    s decode.FoldScales,
+    sfmt int,
+    rpt int,
+) gpu.Job
+    if rpt
+        == 1 then quant.fused_u4i8_job(p, bufs, rows, groups, lanes, mode, r0, rb, gb, s, sfmt) else quant.fused_u4i8_job_rows(
+            p,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            r0,
+            rb,
+            gb,
+            s,
+            sfmt,
+            rpt,
+        )
+
+fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int) ! gpu.GpuError
+    rows := 8
+    groups := if fmt == 3 then 3 else 12
+    mut cols := if fmt == 3 then groups * 256 else if fmt == 2 then groups * 256 else groups * 32
+    gb := 16
+    bsz := [18, 34, 144, 16][fmt]
+    mut w := bytes.from_list(fill(rows * groups * gb, 5))
+    if fmt == 3
+        # MLX 4-bit: 16 bytes a group (32 columns), scales and biases in their own buffers
+        cols = groups * 2 * gb
+    else
+        w = gguf(rows, groups, bsz, if fmt == 2 then 2 else 1, 9 + fmt)
+    planes := if mode == 0 or mode == 2 then 3 else 1
+    mut xts := List[bytes]()
+    for p in 0..3
+        xts.push(bytes.from_list(fill(lanes * cols, 20 + p * 3 + lanes)).block_i8(cols))
+    mut sums := List[int]()
+    mut pstride := rows * groups * lanes
+    mut want := List[int]()
+    for p in 0..(if fmt == 2 then 1 else planes)
+        want = List[int]()
+        if fmt == 0
+            want.block_q4_0(w, xts[p], groups, 0, rows)
+        elif fmt == 1
+            want.block_q8_0(w, xts[p], groups, 0, rows)
+        elif fmt == 2
+            want.block_q4_k(w, xts[0], groups, 0, rows)
+        else
+            want.block_u4i8(w, xts[p], groups * gb, gb, 0, rows)
+        if fmt == 2
+            # block_q4_k lays sumi and summs out as (block * 2 + h) * lanes + lane: plane 0 is sumi, plane 1 summs
+            for h in 0..2
+                for r in 0..rows * groups
+                    for l in 0..lanes
+                        sums.push(want[(r * 2 + h) * lanes + l])
+        else
+            for v in want
+                sums.push(v)
+    for _pad in 0..3 * pstride
+        sums.push(0)
+    sumb := dev.buffer(4 * sums.len())?
+    sumb.write_i32(sums)
+    wb := dev.upload(w)?
+    mut scb := wb
+    mut bib := wb
+    mut fs := decode.FoldScales(
+        soff: 0,
+        srow: groups * bsz / 2,
+        sgrp: bsz / 2,
+        boff: 1,
+        brow: groups * bsz / 2,
+        bgrp: bsz / 2,
+    )
+    if fmt == 3
+        mut hs := List[u8]()
+        mut hb := List[u8]()
+        for i in 0..rows * groups
+            hs.push_f16_le(((i * 31 % 17) - 8).to_float() * 0.01)
+            hb.push_f16_le(((i * 17 % 13) - 6).to_float() * 0.02)
+        scb = dev.upload(bytes.from_list(hs))?
+        bib = dev.upload(bytes.from_list(hb))?
+        fs = decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+    elif fmt != 2
+        fs = decode.FoldScales(
+            soff: 0,
+            srow: groups * bsz / 2,
+            sgrp: bsz / 2,
+            boff: 0,
+            brow: groups * bsz / 2,
+            bgrp: bsz / 2,
+        )
+    sxb := dev.buffer(4 * lanes * groups)?
+    cxb := dev.buffer(4 * lanes * groups)?
+    xsb := dev.buffer(4 * lanes * groups)?
+    sxb.write_f32(vals(lanes * groups, 0.01, 1))
+    cxb.write_f32(vals(lanes * groups, 3.0, 2))
+    xsb.write_f32(vals(lanes * groups, 20.0, 3))
+    xb0 := dev.upload(xts[0])?
+    xb1 := dev.upload(xts[1])?
+    xb2 := dev.upload(xts[2])?
+    mut x1 := xb0
+    mut x2 := xb0
+    if planes == 3
+        x1 = xb1
+        x2 = xb2
+    refb := dev.buffer(4 * rows * lanes)?
+    got := dev.buffer(4 * rows * lanes)?
+    dev.run_all([ops.fold(
+        sumb,
+        scb,
+        bib,
+        sxb,
+        cxb,
+        xsb,
+        refb,
+        rows,
+        groups,
+        lanes,
+        lanes,
+        mode,
+        pstride,
+        fs,
+        0,
+    )])?
+    bufs := [wb, xb0, x1, x2, scb, bib, sxb, cxb, xsb, got]
+    if fmt == 3
+        dev.run_all([u_job(
+            u4i8_pipe(dev, rpt, lanes)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            groups * gb,
+            gb,
+            fs,
+            0,
+            rpt,
+        )])?
+    elif fmt == 2
+        dev.run_all([k_job(q4_k_pipe(dev, rpt, lanes)?, bufs, rows, groups, lanes, 0, fs, 0, rpt)])?
+    elif fmt == 1
+        dev.run_all([q_job(
+            q8_0_pipe(dev, rpt, lanes)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            fs,
+            0,
+            rpt,
+        )])?
+    else
+        dev.run_all([q_job(
+            q4_0_pipe(dev, rpt, lanes)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            fs,
+            0,
+            rpt,
+        )])?
+    assert(
+        got.read_f32(rows * lanes) == refb.read_f32(rows * lanes),
+        "fused format {fmt} mode {mode} lanes {lanes} rpt {rpt} differs",
+    )
+
+fn main() ! gpu.GpuError
+    # The measured defaults (std.gpu.38): pure, so every host checks them.
+    assert(
+        quant.fused_u4i8_default_rpt(1) == 2 and quant.fused_default_rpt(8) == 2,
+        "u4i8 default rpt",
+    )
+    assert(
+        quant.fused_q8_0_default_rpt(8) == 4 and quant.fused_q8_0_default_rpt(16) == 2,
+        "q8_0 default rpt",
+    )
+    assert(
+        quant.fused_q4_0_default_rpt(1) == 4 and quant.fused_q4_0_default_rpt(4) == 2,
+        "q4_0 default rpt",
+    )
+    assert(
+        quant.fused_q4_k_default_rpt(1) == 4 and quant.fused_q4_k_default_rpt(8) == 1,
+        "q4_k default rpt",
+    )
+    dev := gpu.open() else
+        print("gpu fused ok")
+        return
+    ops := decode.open32(dev)?
+    for lanes in [1, 4]
+        for rpt in [1, 2, 4]
+            for mode in [2, 3]
+                check(dev, ops, 0, mode, lanes, rpt)?
+                check(dev, ops, 1, mode, lanes, rpt)?
+            check(dev, ops, 2, 4, lanes, rpt)?
+            for mode in [0, 1]
+                check(dev, ops, 3, mode, lanes, rpt)?
+    print("gpu fused ok")

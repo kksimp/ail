@@ -44,7 +44,7 @@ libSystem but import nothing, and are signed ad hoc by the backend
 All values are 64-bit and little-endian (ADR 0007). In registers and in list
 elements each scalar takes 8 bytes, except that a `List[bool]` element takes
 one byte, 0 or 1 (ADR 0391), a `List[u8]` element one byte, 0 to 255
-(ADR 0907), a `List[u16]` element two bytes and a `List[u32]` element four
+(ADR 0907), a `List[u16]` element two bytes and a `List[u32]` or `List[i32]` element four
 (ADR 0912). A list's length never decreases in the native
 subset, and the optimiser relies on it (ADR 0578): an operation that
 shortens a list must be added to the optimiser's decision first.
@@ -79,7 +79,7 @@ the object is built, which makes `s.len()` free and byte indexing impossible.
 ```text
 +0   u64  len     elements in use
 +8   u64  cap     elements allocated
-+16  ptr  data    cap * 8 bytes (cap, 2 cap, 4 cap bytes for List[bool] and List[u8], List[u16], List[u32]), separate allocation
++16  ptr  data    cap * 8 bytes (cap, 2 cap, 4 cap bytes for List[bool] and List[u8], List[u16], List[u32] and List[i32]), separate allocation
 ```
 
 `data` is separate so `push` can grow without moving the header the caller
@@ -122,7 +122,7 @@ that reached `main` first (`error: TEXT`, the trace, status 1).
 pointer minus 8: bits 0-7 kind, bit 8 mark (collector only), bits 9-15
 reserved, bits 16-63 payload bytes. Kinds: 1 string, 2 list header, 3 list
 data, 4 struct, 5 enum payload, 6 closure, 7 map, 8 set, 9 bytes, 10 boxed
-optional/result, 11 pointer-free words (the data of `List[bool]`, `List[u8]`, `List[u16]` and `List[u32]`), 33-63 the data of a list of in-place structs of 1 to 31 words that may hold pointers, the rest reserved.
+optional/result, 11 pointer-free words (the data of `List[bool]`, `List[u8]`, `List[u16]`, `List[u32]` and `List[i32]`), 33-63 the data of a list of in-place structs of 1 to 31 words that may hold pointers, the rest reserved.
 The object pointer is 8-byte aligned (16-byte blocks start 8 bytes before it).
 Literals in read-only data have no header and are never freed.
 
@@ -303,7 +303,7 @@ memory traps `run.limit.2`.
 
 The collector (`compiler/rt/native/gc.ail`) is stop-the-world mark and sweep,
 run from `alloc` when the bytes allocated since the last collection exceed
-the heap goal (mem.gc.5, ADR 1187). Roots: the stack from the stack pointer to the
+the heap goal (mem.gc.5, ADR 1187). Other threads park at an allocation, a lock or task wait, or a loop turn: a loop's stop point is `cmp [globals + 8 * GC_REQ], 0` and a branch to a cold call of `rt.gc_poll` that saves the caller-saved registers (ADR 1384). Roots: the stack from the stack pointer to the
 `argv` address saved by `rt.init`, the callee-saved registers (primitive
 `gc_regs`), and the global slots, all read as possible pointers, interior
 pointers included. Objects are scanned by kind (list headers: the data
@@ -316,7 +316,7 @@ block and the stack top; the runtime's slots are 0-63 and the program's constant
 **Global slots.** The runtime's globals are 64 eight-byte slots (`global(k)`,
 `Image.globals`): 0-15 `core.ail`, 16-31 the heap and collector, 32-39
 `os.ail` (status, scratch area, output descriptor, input buffer, terminal
-flag), 40 `net.ail` (the table of sockets, ADR 0830), 41 `net_http.ail` (the pool of idle HTTP connections, std.net.19), 42 `tls_client.ail` (the cache of trusted roots, ADR 0852), 44 `memtab.ail` (the table of `std.mem` blocks, unsafe.ptr.5-6), 48 `unwind.ail` (cleanups on a trap, own.uniq.3), 45-47, 49-51 and 55 `limits.ail` (run limits, ADR 0726), 52-54 `fmt.ail` (the byte builder), 56 `instr.ail` (the hit table of an instrumented build, native.instr.2), 31 `err.ail` (the shared boxes of the `int` values -1 to 1023, which every present `int?`, `char?`, `bool?` and fieldless-enum optional of those values points to instead of a new box), the rest free (the concurrency slots of #194 take 16-24, channels 25-30). Each slot is a
+flag), 40 `net.ail` (the table of sockets, ADR 0830), 41 `net_http.ail` (the pool of idle HTTP connections, std.net.19), 42 `tls_client.ail` (the cache of trusted roots, ADR 0852), 44 `memtab.ail` (the table of `std.mem` blocks, unsafe.ptr.5-6), 48 `unwind.ail` (cleanups on a trap, own.uniq.3), 45-47, 49, 50 and 55 `limits.ail` (run limits, ADR 0726), 51 `policy.ail` (the `AIL_ALLOW` text, read once, eff.allow.1), 52-54 `fmt.ail` (the byte builder), 56 `instr.ail` (the hit table of an instrumented build, native.instr.2), 31 `err.ail` (the shared boxes of the `int` values -1 to 1023, which every present `int?`, `char?`, `bool?` and fieldless-enum optional of those values points to instead of a new box), the rest free (the concurrency slots of #194 take 16-24, channels 25-30). Each slot is a
 constant `NAME := N` read as `global(NAME)`; two names may share a slot only
 if the doc comment says it `shares` it (`TRAP_LEN` and `PARSE_OK`).
 `77592931:bootstrap/tests/native_globals.rs` fails on two names in one slot, a slot
@@ -428,9 +428,8 @@ and `kind_name`; `fmt.ail` provides the byte builder (`sb_*`), `put_*`,
 its value and, on failure, sets the error slot (global 8) to the display text
 of an `fs.IoError` and returns zero (ADR 0580); `env_get`, `env_home` and
 `io_read_line` return a string or 0. Runtime code that needs a deadline calls
-`time_mono_ns()` or `time_mono_ms()` (`CLOCK_MONOTONIC` on Linux; on macOS it is NOT
-monotonic yet, it reads the wall clock, until the libSystem switch moves it to
-`clock_gettime_nsec_np` or `mach_continuous_time`: a follow-up for the Mac gate); `time_now_ms()` is the wall clock of `time.now_ms`.
+`time_mono_ns()` or `time_mono_ms()` (`CLOCK_MONOTONIC` on Linux, `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` on macOS, the
+performance counter on Windows; ADR 1221). `time_user_mono_ns()` is `time.mono_ns` and follows `test.clock`; `time_now_ms()` is the wall clock of `time.now_ms`.
 
 **Strings and characters (lane 172, ADRs 0565-0567).** `compiler/rt/native/str.ail`
 adds: `str_cat`, `str_eq`, `str_cmp`, `str_int`, `str_hex`, `str_bool`,
@@ -475,7 +474,7 @@ blocks and a fixed libc subset (`hypot abs toupper strlen atoi memset memcpy
 strtod`) as runtime functions; any other `extern c fn` is `ffi.native.1`.
 
 **Source of truth for the call shape.** The checker already limits a C call to
-six integer-like and eight float arguments (`ffi.decl.3`) and types it with
+eight float arguments (`ffi.decl.3`; integer-like arguments past the registers go on the stack through the call frame of `ffi.struct.2`) and types it with
 `int`/`float`/`bool`/sized numbers/`*T` (`ffi.map.1`). A native call is
 therefore the platform's register convention of §1 with no thunk and no stack
 arguments:
@@ -571,7 +570,7 @@ of the runtime of a program whose source mentions `spawn `, `par for` or
 - **Globals** 16–24: `TASKS` (the pool block), `MULTI` (1 once the pool
   exists: `alloc` then uses the thread's cache and takes `ALLOC_LOCK` only to refill it), `ALLOC_LOCK`, `OUT_LOCK`,
   `OUT_OWNER` and `OUT_DEPTH` (the reentrant output lock), `STACKS`. The image
-  has 72 slots (64–71 are unused scratch slots, which `tests/native/driver/mem_write_read` writes).
+  has 75 slots (68 to 74 are named in compiler/rt/native: `BR_DICT`, `GPU_ST`, `LANE_ISA`, `TLS_TICKETS`, `DOTPROD_OK`, `XS_SLOT`, `NET_STATS`; 64–67 are unused scratch slots, which `tests/native/driver/mem_write_read` writes).
 - **Task record** (8-byte words): 0 state (0 queued or running, 2 done,
   3 trapped), 1 function id, 2 result, 3 next in the queue, 4–6 the trap's
   kind and operands, 7 its head string, 8 its operator, 9 its source

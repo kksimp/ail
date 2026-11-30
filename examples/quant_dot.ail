@@ -1,0 +1,54 @@
+# Quantized dot products on `bytes` (type.bytes.19, 23 and 25, experimental):
+# 8-bit and packed 4-bit weights against 8-bit activations. Every sum is an
+# exact `int`, so each kernel is checked here against a plain loop.
+
+## The same sum as `w.dot_i8(x)`, one byte at a time.
+fn slow_i8(w bytes, x bytes) int
+    mut sum := 0
+    for i in 0..w.len()
+        sum += w.i8(i) * x.i8(i)
+    sum
+
+## The same sum as `w.dot_u4i8(x)`: low nibbles meet the first half of `x`,
+## high nibbles the second half.
+fn slow_u4i8(w bytes, x bytes) int
+    n := w.len()
+    mut sum := 0
+    for k in 0..n
+        lo := w.u8(k).bit_and(15)
+        hi := w.u8(k) >> 4
+        sum += lo * x.i8(k) + hi * x.i8(n + k)
+    sum
+
+## One Q4_0 block: a 2-byte scale (not read by the kernel), then 16 bytes of
+## nibbles, each weight stored as its value plus 8.
+fn q4_0_block(weights List[int]) bytes
+    mut out := List[u8]()
+    out.push_u8(0)
+    out.push_u8(0)
+    for j in 0..16
+        out.push_u8(weights[j] + 8 + (weights[j + 16] + 8) * 16)
+    bytes.from_list(out)
+
+fn main()
+    w := bytes.from_list([(i * 37 % 256).to_u8() for i in 0..64])
+    x := bytes.from_list([(i * 91 % 256).to_u8() for i in 0..64])
+    print("dot_i8    {w.dot_i8(x)} {w.dot_i8(x) == slow_i8(w, x)}")
+
+    # A slice is read in place: no `bytes` is made for a row of a matrix.
+    print("row 1     {w[32..].dot_i8(x[..32])}")
+
+    packed := w[..32]
+    print("dot_u4i8  {packed.dot_u4i8(x)} {packed.dot_u4i8(x) == slow_u4i8(packed, x)}")
+
+    # A row of two Q4_0 blocks against 64 activations: one sum a block. The
+    # caller multiplies each sum by its block's scale.
+    ws := [i % 16 - 8 for i in 0..32]
+    row := q4_0_block(ws).concat(q4_0_block(ws))
+    sums := row.dot_q4_0(x)
+    mut want := 0
+    for i in 0..32
+        want += ws[i] * x.i8(i)
+    print("dot_q4_0  {sums} {sums[0] == want}")
+    scale := 0.05
+    print("scaled    {sums[0].to_float() * scale:.2}")

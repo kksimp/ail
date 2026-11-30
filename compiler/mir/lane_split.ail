@@ -1,0 +1,95 @@
+## The `std.lane` ops of the MIR table that `split_vec4` (vec4.ail) cuts into one 128-bit op per half on ARM64
+## (ADR 1332): memory access, table lookup, shifts and adds. A `Vec4` is its low half (the same value number, now a
+## `Vec2`, bytes 0 to 15) and a new `Vec2` for the high half (bytes 16 to 31). The widening ops (`lpack lext
+## lwiden lmaddubs lmaddwd ldot4 lhsum lhsum8`) are split by vec4_wide.ail. Ops that exist only after the split:
+##
+## - `lload base, index` and `lstore base, index, v`: 16 bytes at `base + index + imm` (`imm` 0 or 16);
+## - `lmovi`: every byte `imm`;
+## - `ltbl t, i`: `tbl` on one 16-byte table (an index of 16 or more reads 0).
+## `lshl lshr lashr ladd lsatadd` and `vand vor vxor` keep their meaning on each half.
+
+## Whether `op` is one of the `std.lane` ops of the MIR table.
+pub fn is_lane_op(op str) bool
+    match op
+        "lload" | "lbcast16" | "lstore" | "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "ltbl" => true
+        _ => false
+
+## Whether the lane op `i` makes, reads or stores a `Vec4`.
+pub fn lane_wide(was List[bool], i Inst) bool
+    if i.dst >= 0 and i.dst < was.len() and was[i.dst]
+        return true
+    for a in i.operands()
+        if a < was.len() and was[a]
+            return true
+    false
+
+fn lane_new(mut g Func, t Ty) int
+    g.vals.push(t)
+    g.names.push("")
+    g.vals.len() - 1
+
+fn lane_op(mut g Func, mut out List[Inst], op str, args List[int], imm int) int
+    d := lane_new(mut g, Ty.Vec2)
+    mut n := inst(d, op, args)
+    n.imm = imm
+    out.push(n)
+    d
+
+## One lane op of a `Vec4` as ops on the halves; `upper` maps a `Vec4` value to its high half.
+pub fn split_lane_ops(
+    was List[bool],
+    mut g Func,
+    i Inst,
+    mut upper Map[int, int],
+    mut out List[Inst],
+)
+    match i.op
+        "lload" | "lbcast16" =>
+            g.vals[i.dst] = Ty.Vec2
+            mut l := inst(i.dst, "lload", [i.arg(0), i.arg(1)])
+            out.push(l)
+            hd := vec4_half(mut g, mut upper, i.dst)
+            mut h := inst(hd, "lload", [i.arg(0), i.arg(1)])
+            if i.op == "lload"
+                h.imm = 16
+            out.push(h)
+        "lstore" =>
+            out.push(inst(-1, "lstore", [i.arg(0), i.arg(1), i.arg(2)]))
+            mut h := inst(-1, "lstore", [
+                i.arg(0),
+                i.arg(1),
+                vec4_use(was, mut g, mut upper, i.arg(2)),
+            ])
+            h.imm = 16
+            out.push(h)
+        "ltbl" =>
+            # The definition reads 0 for an index of 128 or more and the low four bits of any other, as
+            # `vpshufb` does; `tbl` reads 0 for 16 or more, so the bits 4 to 6 go first.
+            m := lane_op(mut g, mut out, "lmovi", [], 143)
+            g.vals[i.dst] = Ty.Vec2
+            ml := lane_op(mut g, mut out, "vand", [i.arg(1), m], 0)
+            mh := lane_op(mut g, mut out, "vand", [vec4_use(was, mut g, mut upper, i.arg(1)), m], 0)
+            out.push(inst(i.dst, "ltbl", [i.arg(0), ml]))
+            out.push(inst(vec4_half(mut g, mut upper, i.dst), "ltbl", [
+                vec4_use(was, mut g, mut upper, i.arg(0)),
+                mh,
+            ]))
+        _ =>
+            # Per half, the same op: `lshl lshr lashr ladd lsatadd`.
+            g.vals[i.dst] = Ty.Vec2
+            out.push(i)
+            mut high := inst(vec4_half(mut g, mut upper, i.dst), i.op, [
+                vec4_use(was, mut g, mut upper, a)
+                for a in i.operands()
+            ])
+            high.imm = i.imm
+            out.push(high)
+
+## The high half of the `Vec4` `x` (`x` itself for a splat).
+fn half_of(upper Map[int, int], x int) int
+    upper.get(x) else x
+
+fn mk(dst int, op str, args List[int], imm int) Inst
+    mut n := inst(dst, op, args)
+    n.imm = imm
+    n

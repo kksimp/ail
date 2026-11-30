@@ -150,6 +150,8 @@ struct Lower
     ## The struct whose invariants the current `mut self` method must keep.
     inv_key str
     fn_decl Map[str, ast.FnDecl]
+    ## Lowering the CPU fallback of an offloaded comprehension (lower_gpu.ail).
+    gpu_busy bool
     fn_file Map[str, int]
     ## Lowering code that checks no contracts: a condition, or the `.nc`
     ## copy of a function a condition calls (contract.run.2, ADR 0612).
@@ -335,6 +337,7 @@ fn lower_round(
         inv_file: {},
         inv_key: "",
         fn_decl: {},
+        gpu_busy: false,
         fn_file: {},
         unchecked: false,
         unchecked_list: [],
@@ -484,7 +487,10 @@ RT_ROOTS := [
     "rt.vec_axpyf",
     "rt.vec_escape",
     "rt.list_new_for",
+    "rt.list_news",
+    "rt.list_new_fors",
     "rt.fill",
+    "rt.gc_poll",
 ]
 
 ## Lower the runtime functions the program reaches, and those they reach
@@ -507,6 +513,8 @@ fn Lower.lower_rt(mut self, r ast.Program)
                 for i in blk.insts
                     if (i.op == "call" or i.op == "fnaddr") and decls.contains(i.name)
                         queue.push(i.name)
+                        # The in-place variant `sliceview.ail` may switch the call to (ADR 1360).
+                        queue.push(ranged_name(i.name))
                     # Code the generator calls or takes the address of: the
                     # thread entry points (native-abi.md §10, §11).
                     if i.op == "prim" and (i.name == "clone" or i.name == "restart")
@@ -743,7 +751,7 @@ fn is_const_expr(e ast.Expr) bool
 ## unwrapping it into a `mut` binding copies it (own.val.1).
 fn is_shared_opt(t Ty) bool
     inner := t.opt_inner() else return false
-    if needs_copy(inner)
+    if needs_copy(inner) or inner.is_ref()
         return true
     is_number(inner) or inner == Ty.Str or is_enum(inner) or is_shared_opt(inner)
 
@@ -974,6 +982,7 @@ fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
         note_mut_param(p, self.lookup(p.name) else "", params[k + i])
         note_stable_param(p.name, p.mutable)
         self.borrowed.add(self.lookup(p.name) else "")
+    note_mut_roots(f, sig.params)
     body := f.body else
         lower_extern(f, name, params)
         return
@@ -984,6 +993,7 @@ fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
     uniq_params(f)
     instr_call(f, sig.params, params)
     race_enter()
+    heapwide_enter()
     want := not self.ret.is_unit()
     if want
         self.tail_want = self.ret
@@ -1074,6 +1084,9 @@ fn Lower.end_fn(mut self, name str, pos ast.Pos)
 ## The value as the type the context expects: an `int` literal already
 ## became a `float` where one was expected; anything else must match.
 fn Lower.convert(mut self, v Val, want Ty, pos ast.Pos) int
+    if v.ty.is_ref() and not want.is_ref() and want.opt_inner() == none and not want.is_unknown()
+        # own.ref.8: a `ref T` where a `T` is expected is a read of the cell, copied like any value read from a place.
+        return self.convert(self.read_ref(v, pos), want, pos)
     if want.opt_inner() != none and not v.ty.is_unknown()
         return convert_opt(v, want, pos)
     if settle_by_want(v, want)
@@ -1590,7 +1603,9 @@ fn stmt_mutates(s ast.Stmt, name str) bool
                 return true
             o := other else return false
             else_mutates(o, name)
-        Assign(target, _, value, _) => root_is(target, name) or expr_mutates(value, name)
+        Assign(target, _, value, _) => root_is(target, name)
+            or name == "#store" and stores_through(target)
+            or expr_mutates(value, name)
         While(cond, body, _) => expr_mutates(cond, name) or block_mutates(body, name)
         For(_, _, _, mutable, it, body, _) => for_mutates(mutable, it, body, name)
         Return(v, _) =>
@@ -1609,6 +1624,12 @@ fn stmt_mutates(s ast.Stmt, name str) bool
 ## A `for mut` changes its list through the variable.
 fn for_mutates(mutable bool, it ast.Expr, body List[ast.Stmt], name str) bool
     mutable and root_is(it, name) or expr_mutates(it, name) or block_mutates(body, name)
+
+## Whether assigning to `e` writes a field or element, not a variable: another name may reach it ("#store").
+fn stores_through(e ast.Expr) bool
+    match e
+        Name => false
+        _ => true
 
 fn root_is(e ast.Expr, name str) bool
     match e
@@ -1791,10 +1812,11 @@ fn Lower.lower_name(mut self, name str, pos ast.Pos, want Ty?) Val?
 fn Lower.lower_call_expr(mut self, callee ast.Expr, args List[ast.Arg], pos ast.Pos, want Ty?) Val?
     if ordered := label_ordered(callee, args)
         return self.lower_call_expr(callee, ordered, pos, want)
-    if is_generic_callee(callee)
-        return lower_generic_callee(callee, args, pos, want)
+    # A variant of the expected enum wins over a generic prelude type of the same name (`Seq`).
     if v := call_variant(callee, want)
         return new_variant(v, args, pos)
+    if is_generic_callee(callee)
+        return lower_generic_callee(callee, args, pos, want)
     self.lower_call(callee, args, pos)
 
 fn Lower.unsupported(mut self, pos ast.Pos, what str) Val?
@@ -2124,7 +2146,7 @@ fn out_fn(t Ty) str
         Bytes => "rt.out_bytes_lit"
         List(e) =>
             if e.is_sized() and e.elem_bytes() < 8
-                return narrow_out_fn(e.elem_bytes())
+                return narrow_out_fn(e.elem_bytes(), e.is_i32())
             match e
                 Int | Sized(_) => "rt.out_list_int"
                 Float => "rt.out_list_float"
@@ -2155,7 +2177,7 @@ fn Lower.out(mut self, v Val, pos ast.Pos) Val?
             F32 => 5
             _ => -1
         if leaf.is_sized() and leaf.elem_bytes() < 8
-            k = narrow_leaf(leaf.elem_bytes())
+            k = narrow_leaf(leaf.elem_bytes(), leaf.is_i32())
         if k >= 0 and (depth > 0 or k >= 3)
             self.call(
                 "rt.out_list_deep",
@@ -2190,6 +2212,12 @@ fn Lower.lower_method(
         return Val(id: self.call("rt.args", [], t), ty: t)
     if name == "select" and self.tk.on and self.is_module(recv, "task")
         return lower_chan_select(args, npos)
+    if name == "vec" and self.is_module(recv, "gpu")
+        if v := self.try_gpu_vec(args, npos, want)
+            return v
+    if (name == "offload" or name == "offload_int") and self.is_module(recv, "gpu")
+        if v := self.try_gpu_offload(args, npos, want, if name == "offload" then "float" else "int")
+            return v
     om := os_module(recv)
     if om != ""
         return lower_os_method(om, name, npos, args)
@@ -2216,17 +2244,53 @@ fn Lower.lower_method(
         assoc_instance(recv, name)
         return struct_call("{a}.{name}", none, args, expr_pos(recv))
     if n := self.type_name(recv)
+        if l := self.lane_static(n, name, args, npos)
+            return l
         return struct_call("{n}.{name}", none, args, expr_pos(recv))
     if cal := qualified_generic_callee(recv, name, npos)
         return lower_generic_callee(cal, args, npos, want)
     if m := self.module_name(recv)
         if self.structs.contains("{m}.{name}")
             return new_struct("{m}.{name}", args, npos)
+        if l := self.lane_module_call(m, name, args, npos)
+            return l
         return struct_call("{m}.{name}", none, args, expr_pos(recv))
     if name == "sum" and args.len() == 0
         if ws := tensor_widen_sum(recv)
             return ws
-    r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
+    if name == "dot" and args.len() == 1
+        if d := self.dot_call(recv, args[0], npos)
+            return d
+    if name == "dot_rows" and args.len() == 3
+        if d := self.dot_rows_call(recv, args, npos)
+            return d
+    if is_qsums_name(name) and args.len() == 2
+        if d := self.qsums_call(recv, name, args, npos)
+            return d
+    if is_bdot_name(name) and args.len() == 1
+        if d := self.bdot_call(recv, name, args[0], npos)
+            return d
+    if hs := self.hoist_touching_args(recv, args)
+        return self.lower_method(recv, name, npos, hs, want)
+    if name == "dot_f16_le" and args.len() == 1
+        if d := self.hdot_call(recv, args[0], npos)
+            return d
+    if is_nn_name(name)
+        if d := self.nn_call(recv, name, args, npos)
+            return d
+    if name == "fold_planes" and args.len() == 4
+        if d := self.fold_call(recv, args, npos)
+            return d
+    if is_bmq_name(name) and args.len() == 5
+        if d := self.bmq_call(recv, name, args, npos)
+            return d
+    if is_rows_name(name)
+        if d := self.rows_call(recv, name, args, npos)
+            return d
+    if (name == "block_u4i8" or name == "block_u8i8") and args.len() == 6
+        if d := self.bblock_call(recv, name, args, npos)
+            return d
+    mut r := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
     if e := atomic_elem(r.ty)
         return lower_atomic_method(r.id, e, name, npos, args)
     if chan_elem(r.ty) != none
@@ -2246,6 +2310,8 @@ fn Lower.lower_method(
     if r.ty.is_tensor()
         return lower_tensor_method(r, name, npos, args)
     if s := struct_name(r.ty)
+        if l := self.lane_call(s, name, r, args, npos)
+            return l
         set_receiver(recv, "{s}.{name}")
         return struct_call("{s}.{name}", r, args, npos)
     if is_enum_name(r.ty, name, args)
@@ -2261,7 +2327,7 @@ fn Lower.lower_method(
             return self.unsupported(npos, "this method call")
         mut arg_want := str_arg_want(r.ty, name)
         if e := r.ty.elem()
-            arg_want = if name == "push" then e else Ty.Int
+            arg_want = if name == "push" then e else bytesint_want(name, e)
             if name == "join"
                 arg_want = Ty.Str
         vs.push(self.lower_value(a.value, if arg_want.is_unknown() then none else arg_want)?)

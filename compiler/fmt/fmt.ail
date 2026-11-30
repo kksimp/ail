@@ -245,7 +245,7 @@ fn attributes_canonical(toks List[str]) List[str]
                 if i < toks.len()
                     and toks[i] == "nl"
                     and i + 1 < toks.len()
-                    and (toks[i + 1] == at or toks[i + 1] == "kw:fn")
+                    and (toks[i + 1] == at or toks[i + 1] == "kw:fn" or toks[i + 1] == "kw:pub")
                     i += 1
             # A stable sort by the name token.
             mut sorted_groups := List[List[str]]()
@@ -959,13 +959,29 @@ fn layout_lists(toks List[FTok], depth int, one str) List[str]
         group = inner
     mut lines := ["{indent(depth)}{flat(toks[..=group.open])}"]
     comp := comprehension(toks, group.open, group.close)
-    for e in elements(toks, group.open, group.close)
+    els := elements(toks, group.open, group.close)
+    for ei in 0..els.len()
+        e := els[ei]
         mut rendered := layout(toks[e.from..e.to], depth + 1)
-        if not comp
+        # No comma added after a last element that ends in `return EXPR`: the
+        # parser would read it as a second value of the return (lex.stmt.1).
+        if not comp and not (ei == els.len() - 1 and returns_at_top(toks, e))
             rendered[rendered.len() - 1] = "{rendered[rendered.len() - 1]},"
         lines.extend(rendered)
     lines.push("{indent(depth)}{flat(toks[group.close..])}")
     lines
+
+## Whether `return` appears at the top level of the element `e`.
+fn returns_at_top(toks List[FTok], e Span) bool
+    mut level := 0
+    for t in toks[e.from..e.to]
+        if t.opens()
+            level += 1
+        elif t.closes()
+            level -= 1
+        elif level == 0 and t.kind == KW and t.text == "return"
+            return true
+    false
 
 ## The splittable groups at the top level of `toks[from..to]`. A group of
 ## one element with no list inside it gains nothing from a split and is left out.
@@ -1030,6 +1046,12 @@ fn elements(toks List[FTok], open int, close int) List[Span]
     if start < close
         out.push(Span(from: start, to: close))
     out
+
+@test fn no_trailing_comma_after_a_last_argument_ending_in_return()
+    src := "fn f(d int, m Map[str, int], path str) int!\n    toks := g(d, m.get(\"tokenizer.ggml.tokens\") else return Fail(msg: \"no tokenizer.ggml.tokens x\"))?\n    toks\n"
+    out := format(src).text
+    assert(not out.contains("tokens x\"),"))
+    assert_eq(format(out).text, out)
 
 @test fn keeps_the_space_before_a_variadic_dots()
     src := "extern c fn sprintf(buf *u8, fmt *u8, ...) i32\n"

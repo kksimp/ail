@@ -8,14 +8,13 @@
 
 ```sh
 ./ail run [ARGS...] FILE.ail        # DIR runs a package; words after FILE are env.args()
-./ail check [--json] FILE|DIR       # clean: one `ok FILE: N functions, M warnings` line, exit 0, then the tests an edit can affect run: `tests: 2 run, 2 pass (40 cached)`, a failing test is exit 1 (`--no-tests`: check only); errors: exit 2, each ends `next: ail fix FILE` or `next: ail explain RULE`
+./ail check [--json] FILE|DIR       # clean: `ok FILE: N functions, M warnings`, exit 0, then the tests an edit can affect run (`--no-tests`: check only); errors: exit 2, each ends `next: ail fix FILE` or `next: ail explain RULE`
 ./ail build FILE.ail [-o OUT]       # native executable
 ./ail test [--json] FILE.ail        # @test functions; also --filter PATTERN, --list, --fuzz NAME, --mutate, --contracts
-                                    # on an edited file it also prints `changed behaviour: f(x: 0) was 1, now 2`: old against new on generated inputs
-./ail fix [--dry-run] FILE.ail      # apply the fixes diagnostics carry; check/build/run/test write certain fixes themselves (`--no-fix`, `AIL_FIX=0` to stop)
+./ail fix [--dry-run] FILE.ail      # apply the fixes diagnostics carry; check/build/run/test write certain ones themselves (`--no-fix` stops)
 ./ail fmt [--check] FILE.ail
 ./ail explain [RULE]                # a rule's meaning, ADRs and example; no RULE lists all
-ail card [TOPIC]                  # the core card, `full` for all of it, or one topic (`std.fs`, `errors`); `ail ask std WORDS` finds a std function
+ail card [TOPIC]                  # the core card, `full`, or one topic (`std.fs`, `errors`)
 ./ail api [--json] [--card] FILE|DIR     # a program's public signatures
 ./ail ask FILE who writes field F   # also: who reads F, what calls f, what does f call, which effects reach f, who uses T
 ./ail context FILE f --budget 800   # what an edit to f needs, cut to 800 tokens
@@ -377,7 +376,7 @@ so it takes no `mut` parameters, `mut self`, `defer` or contracts.
   chained: write `a < b and b < c`.
 - `and`, `or`, `not` (not `&&`, `||`, `!`). Conditions must be `bool`: write
   `if n != 0`, not `if n`.
-- `float`: `+ - * /` (no `%`), never traps (`1.0 / 0.0` is `inf`). Math methods (`std.math`, type.num.16): `x.sin()`, `cos`, `tan`, `atan`, `exp`, `ln`, `log10`, `cbrt`; `x.atan2(y)`, `x.pow(y)`, `x.hypot(y)`. No mixing
+- `float`: `+ - * /` (no `%`), never traps (`1.0 / 0.0` is `inf`). Math methods (`std.math`, type.num.16): `x.sin()`, `cos`, `tan`, `atan`, `exp`, `ln`, `log10`, `cbrt`; `x.atan2(y)`, `x.pow(y)`, `x.hypot(y)`, `x.log2()`; `x.is_nan()`, `is_finite()`, `is_infinite()`; constants `float.PI`, `E`, `TAU`, `INF`, `NAN` (type.num.18). `int`: `a.gcd(b)`, `lcm(b)`, `n.isqrt()`, `is_pow2()`, `n.log2()`; on every integer type `x.leading_zeros()`, `trailing_zeros()`, `count_ones()` in the type's width, one instruction each (type.num.17). No mixing
   with `int`: `n.to_float()`, `x.to_int()` (truncates; traps on NaN); an int literal works where a float is expected.
   `2.5.round()` is `3.0` (halves away from zero). Floats print like Python: `0.1 + 0.2` is `0.30000000000000004`.
 - Sized numbers `i8 i16 i32 u8 u16 u32 u64 f32` (`i64` is `int`, `f64` is `float`). A literal takes its
@@ -412,6 +411,7 @@ print("{n:>6}|{r:.2}|{n:08}|{n:b}|{n:,}|{r:e}|{n:+}|{s:^8}|{s:*<5}")  # width, d
 - `xs.join(", ")` joins any list. `char`: `is_digit()` (ASCII), `is_alpha()`, `is_space()`, `to_upper()`, `to_digit(10)` (`int?`), `code()`, `char.from_code(n)`. Padding never cuts; a whole `float` prints `2.0`.
 - `bytes` is immutable binary data (ADR 0412): `b"GET /\r\n\x00"`, `s.to_bytes()`, `b.len()`, `b[i]` (a `u8`), `b[a..b]`, `a + b`,
   `for x in b`, `b.to_str()` (`str?`), `b.text()` (lossy), `find`, `hex()`, `base64()`, `bytes.from_hex(s)` (`bytes?`). No `b[i] = x`.
+- Binary data (type.bytes.15-18): `b.u32_le(at)`, `b.i16_be(at)`, `b.f64_le(at)` and their kin read a number at an offset (`int`; `u64_*` a `u64`, `f32_*`/`f64_*` a `float`), `b.uvarint(at)` is `(value, length)?`; build with `mut xs := List[u8]()`, `xs.push_u32_le(x)` (same names with `push_`), `xs.push_bytes(b)`, `xs.push_uvarint(x)`, then `bytes.from_list(xs)`. `xs.copy_forward(from, to, n)` copies inside a `List[u8]` byte by byte forward, so an overlap repeats the pattern (an LZ match copy; type.bytes.45). A `List[u8]` has the fixed-width reads of `bytes` too (`xs.u32_le(at)`, type.bytes.15), and `xs.common_prefix(a, b, limit)` is the match length of two ranges, compared 8 bytes at a time (type.bytes.46). A run at once (type.bytes.26-27): `b.f64s_le(at, n)`, `f32s_le`, `i64s_le`, `i32s_le` give a list; `xs.push_f64s_le(ys)`, `push_f32s_le`, `push_i64s_le` add a whole list.
 
 ## Lists
 
@@ -464,6 +464,7 @@ sizes := {w: w.chars().len() for w in ["a", "bc"]}  # a Map[str, int]
 ```
 
 Loop variables end with it; `?` and `return` leave the function, `break` ends it.
+A list of `n` zeros, `[0 for _ in 0..n]` (or `0.to_u8()`, `0.0`, `false`), is one zeroed allocation, not a loop.
 
 Independent loops use every core automatically (no output, no
 `break`/`return`/`?`; writes only to locals, `out[i]` or an `int` total with
@@ -475,7 +476,7 @@ prove; a parallel map is `[f(x) par for x in xs]`.
 ```ail
 mut ages := {"ann": 31, "bob": 27}     # Map[str, int]; keeps insertion order
 ages["cy"] = 40                        # inserts or replaces
-ages["ann"] += 1                       # `op=` on a missing key starts from 0 (number values only)
+ages["ann"] += 1                       # `op=` on a missing key starts from 0 (number or BigInt values)
 mut counts := {}                       # typed by first use: counts[w] += 1
 counts["x"] += 1
 b := ages.get("dan") else 0            # a key that may be missing: `get` gives an optional
@@ -501,7 +502,7 @@ program uses it.
 doc := parse_json("\{\"a\": [1, \"x\"]}")?   # Json ! JsonError; err.at is the char offset
 doc.get("a")?.at(1)?.as_str()                  # str?  (get, at, as_str/as_num/as_bool/as_arr/as_obj)
 doc.str("id")                                  # str?: also num, bool, arr (a member of that kind)
-doc.set("id", Json.Str("x"))                   # replace or add a member (mut doc); also to_text(), text(k, default), flag(k, default)
+doc.set("id", Json.Str("x"))                   # replace or add a member (mut doc); also to_text(), pretty(2), text(k, default), flag(k, default)
 parse_json_lines("1\nbad\n\"x\"\n")          # List[Json]: every line that parses
 load_json[List[U]](path)?                      # a file decoded as T (FromJson); print_json(v) prints v as JSON (json.load.1-2)
 ```
@@ -629,25 +630,24 @@ A package root may hold `ail.pkg` (spec `mod.pkg.*`): `package notes caps fs`, `
 
 Standard modules are in scope without `use` (spec 17-std, ADR 0277); a local or item with the module's name hides it. Failures are values: `fs.IoError(path, kind)`, `proc.ProcError(cmd, kind)`, `net.NetError(url, kind, message)`. Every `kind` is an enum (ADR 1068): `fs.IoKind` is `NotFound`, `Permission`, `Exists`, `IsDir`, `NotDir`, `NotEmpty`, `InvalidUtf8`, `Other`; `proc.ProcKind` adds `TimedOut`, `Cancelled`; test with `err.kind == NotFound` or an exhaustive `match err.kind` (a string there is type.enum.7, and `ail fix` rewrites it).
 
-Every signature is one command away: `ail card std.MODULE` lists a module's functions, `ail ask std WORDS` finds one by what it does. This table names each module and what is not in its signatures.
+Every signature is one command away: `ail card std.MODULE` lists a module's functions, `ail ask std WORDS` finds one by what it does. This table names the modules most programs use and what is not in their signatures.
 
 | Module | Use, and what the signatures do not say |
 |---|---|
-| `std.fs` | whole files (`read_text(p)?`, `write_text(p, s)?`, `read_bytes`, `walk`, `glob(pat)`, `copy`, `rename`, `remove`, `make_dir`, `metadata`, `scan`, `temp_dir`); all but `exists`, `glob`, `scan_count`, `temp_dir` are `! fs.IoError`; `trash(p)` is recoverable, never permanent; `sync(p)` survives power loss |
-| `std.file` | `unique` handles (never copied): `mut r := file.open(p)?`, `r.read_line()` (`str?`), `r.read_exact(n)` (`bytes?`), `r.seek(pos)`; `mut w := file.create(p)?` (or `append`, `update`), `w.write_line(s)?`; a writer leaving scope is flushed but cannot report a failure, so `w.close()?` |
-| `std.mem`, `std.task` | `mem.cstr`, `from_cstr`, `alloc`, `free` for C calls (`unsafe`); `task.threads()`, `task.set_threads(n)`, `task.cancelled()`, `task.check()?` |
-| `std.io`, `std.env`, `std.path` | `io.read_line() str?`, `read_all()`, `eprint(v)` (stderr), `exit(code)` (flushes stdout first); `env.args()` is the words after the program; `env.get(name) str?`; `path.join(a, b)`, `base`, `dir`, `ext`, `stem` are text only |
-| `std.args`, `std.log` | `args.parse("tool", "about", specs, env.args())?` or `impl FromArgs for Opts` (`bool` switch, `T?` option, else positional); `a.has`, `a.opt`, `a.int`, `a.float`, `a.opt_int`, `a.opt_float` read typed values; `--help` prints usage and exits 0; `log.info(m)` writes `LEVEL m` to stderr, `LOG_LEVEL` filters |
-| `std.proc`, `std.os` | `proc.run(cmd, args, input?, timeout_ms?)? proc.Output` (`status`, `out`, `err`); `start` gives a `Child` with `stdin`, `out`, `err` channels; `which(name) str?`; `os.signals(["INT", "TERM"])` is a `Channel[str]` |
-| `std.net`, `std.net.http`, `std.net.jar` | `net.get(url)?`, `post(url, body, content_type)?` give `Response { status, headers, body }`; any status succeeds; `http://` and `https://` (TLS 1.3); `request(method, url, opts)` with `net.options()`; `net.serve(addr)?`, `srv.accept()?`, `ex.respond(...)?`; `std.net.http` handler form (`http.serve(addr, handler)`); cookies `std.net.jar` (`jar.new()`, `j.get(url)?`); raw TCP `net.connect(host, port)?` |
-| `std.hash`, `std.crypto` | `sha256(data)` (hex `str`), `hmac_sha256`, `crc32`; `md5_legacy` and `sha1_legacy` are broken: old formats only; `crypto.ct_eq(a, b)` is constant time: use it, never `==`, for MACs and tags; `random_bytes(n)` needs effect `random` |
-| `std.compress`, `std.csv`, `std.toml`, `std.yaml` | `gzip`/`gunzip`, `deflate`/`inflate`, `zip_dir`/`unzip` `! compress.CompressError`; `csv.parse(text)?`, `records`, `write`; `toml.parse` and `yaml.parse` give `Json` (`Obj`, `Arr`, `Num`, `Str`; yaml refuses anchors, tags and several documents) |
-| `std.kv`, `std.bigint`, `std.random`, `std.tensor` | `mut s := kv.open(path)?` (`unique`; `get`, `set`, `remove`, `sync`); `bigint.parse(text)?` with `+ - * / %` (`/` and `%` trap on zero); `random.int(lo, hi)` (both inclusive), `float()`; `tensor.from(xs, shape)` with `+ *`, `matmul`, `dot`, `sum` (shape mismatch and overflow trap) |
-| `std.regex` | `regex.compile(r"(\d+)")?` then `re.is_match(s)`, `find`, `find_all`, `captures`, `replace(s, "$1")`, `split`; RE2 syntax, linear time, no backreferences or lookaround; offsets count characters |
-| `std.time`, `std.time.date`, `std.tz` | `time.now_ms()`, `sleep_ms(ms)`; `date.utc(ms)`, `date.now()`, `parse_iso(text)`, `format("%Y-%m-%d")`; durations are `int` ms; zones are `"UTC"`, `"+05:30"` or a name; `tz.system()` |
-| `std.test`, `std.mcp` | `std.test` stubs `files`, `env`, `clock`, `http` for one `ail test` run; tests are sandboxed (no net, proc or files outside the package) unless `@needs(net)`, `@needs(proc)`, `@needs(fs)` (test.sandbox.1-4, test.stub.1-6); `mcp.connect(cmd, args)?` calls another tool's MCP server (`c.set_timeout(ms)`, default 30 s) |
-| `std.term`, `std.ui`, `std.ui.widgets` | `term.open(mouse)?` raw terminal (`defer t.close()`), `t.poll(ms) Event?`; style and cursor helpers (`bold`, `fg`, `rgb`, `clear_line`, `hide_cursor`, `enter_alt`, `is_tty()`); `ui.open(title, cols, rows)? ui.Window` with `put`, `present`, `next_event`; widgets `TextField`, `ListView`, `Button`, `Dialog`, `Pane`, `Tree`; `widgets.text_rows` prints a screen headless |
-| `std.hw`, `std.app`, `std.gfx`, `std.gfx.host`, `std.gfx.watch`, `std.screen`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.audio`, `std.audio.device`, `std.audio.opus`, `std.attach`, `std.attach.serve`, `std.media.webm`, `std.video.vp9` | `hw.at(addr, 0)`, `hw.fence()`, `hw.fence_io()` (`unsafe driver`); the rest have a spec chapter each (the `std-` files in the spec folder): `ail card std.NAME`, `ail ask std WORDS` |
+| `std.fs` | whole files (`read_text(p)?`, `write_text(p, s)?`, `read_bytes`, `walk`, `glob(pat)`, `copy`, `rename`, `remove`, `make_dir`, `metadata`, `scan`, `temp_dir`); all but `exists`, `glob`, `scan_count`, `temp_dir` are `! fs.IoError`; `trash(p)` is recoverable; `watch(dir)` is a `Channel[str]` of changed paths |
+| `std.file` | `unique` handles (never copied): `mut r := file.open(p)?`, `r.read_line()` (`str?`), `r.read_exact(n)` (`bytes?`); `mut w := file.create(p)?` (or `append`, `update`), `w.write_line(s)?`; a writer leaving scope is flushed but cannot report a failure, so `w.close()?` |
+| `std.io`, `std.env`, `std.path` | `io.read_line() str?`, `read_all()`, `eprint(v)` (stderr), `exit(code)` (flushes stdout first); `env.args()` is the words after the program; `env.get(name) str?`; `path.join(a, b)`, `base`, `dir`, `ext`, `stem`, `clean`, `parts`, `with_ext(p, e)`, `is_abs`, `match(pattern, p)` are text only; `path.abs(p)` and `expand_home(p)` read the environment |
+| `std.proc`, `std.os` | `proc.run(cmd, args, input?, timeout_ms?)? proc.Output` (`status`, `out`, `err`); `start` gives a `Child` with `stdin`, `out`, `err` channels; `which(name) str?`; `proc.options()` (`cwd`, `env`, `input`, `timeout_ms`) for `run_with`, `start_with`; `os.signals(["INT", "TERM"])` is a `Channel[str]` |
+| `std.net`, `std.net.http` | `net.get(url)?`, `post(url, body, content_type)?` give `Response { status, headers, body }`; any status succeeds; `http://` and `https://` (TLS 1.3); `request(method, url, opts)` with `net.options()`; handler form `http.serve(addr, handler)`; router `mut r := http.router()`, `r.get("/users/:id", f)`, `req.param("id")`, `spawn serve(r, srv)` with `fn serve(r http.Router, srv net.Server) ! Trapped` calling `r.run(srv)?`; raw TCP `net.connect(host, port)?` (`net.connect_within(host, port, ms)?`, `connect_tls_within` and `websocket.connect_within(url, ms)?` give up on the connect after `ms`), counters `net.stats()` (`Map[str, int]`) |
+| `std.time`, `std.time.date`, `std.tz` | `time.now_ms()`, `sleep_ms(ms)`, `mono_ns()` (monotonic, for elapsed time), `since_ms(start_ns)`; `date.utc(ms)`, `date.now()`, `parse_iso(text)`, `format("%Y-%m-%d")` (also `%F %T %-d %V`); durations are `int` ms (`date.parse_duration("1h30m")`, `date.duration_text(ms)`); zones are `"UTC"`, `"+05:30"` or a name; `tz.system()` |
+| `std.test`, `std.mcp` | `std.test` stubs `files`, `env`, `clock`, `http` for one `ail test` run, and gives `test.temp_dir()` and `test.golden(name, text)` (`testdata/NAME.golden`, `AIL_UPDATE_GOLDEN=1` rewrites); tests are sandboxed (no net, proc or files outside the package) unless `@needs(net)`, `@needs(proc)`, `@needs(fs)` (test.sandbox.1-4, test.stub.1-6, test.temp.1-2, test.golden.1-4); `mcp.connect(cmd, args)?` calls another tool's MCP server |
+
+More modules, each with a row in [std-modules.md](std-modules.md) (`use` where it says so) and a card, `ail card std.NAME`:
+
+- Text and data formats: `args`, `log`, `csv`, `ini`, `toml`, `yaml`, `xml`, `html`, `markdown`, `template`, `textwrap`, `textdiff`, `unicode`, `regex`, `i18n`, `feed`, `graphql`, `protobuf`, `cbor`, `msgpack`, `url`, `validate`, `qr`, `barcode`, `humanize`, `decimal`, `semver`, `uuid`, `base32`, `base58`, `compress`, `tar`, `wasm`.
+- Data and state: `hash`, `crypto` (`ct_eq`, never `==`, for MACs), `mem`, `task`, `db` (not SQLite), `db.postgres`, `db.mysql`, `db.redis`, `sqlite` (read a file), `kv`, `lru`, `ordcoll`, `bitset`, `bloom`, `bigint`, `random`, `stats`, `tensor`.
+- Network and services: `net.http2`, `net.grpc`, `net.web` (cookies, sessions), `net.websocket`, `net.sse`, `net.imap`, `net.smtp`, `net.jar`, `cloud.s3`, `oauth2`, `jwt` (unaudited), `jobs`, `cron`, `throttle`, `resilience`.
+- Terminal, graphics and hardware: `term`, `ui`, `ui.widgets`, `app`, `gfx`, `screen`, `audio`, `image`, `media.webm`, `video.vp9`, `attach`, `hw`.
 
 ## Tests and assertions
 
@@ -691,6 +691,8 @@ g.wait_all()?
 rs := TaskGroup[int]()         # tasks that return an int
 rs.add(spawn load(3))
 sums := rs.wait_all()?        # List[int], in the order added
+fs := TaskGroup[int ! Bad]()   # tasks that return int ! Bad
+xs := fs.wait_all()?          # fails with the first error in add order; the rest are cancelled
 ch := Channel[int](8)         # bounded: send waits while full
 ch.send(1)
 v := ch.recv() else break     # none once closed and empty

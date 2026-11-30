@@ -165,7 +165,7 @@ error, never turned into code. *(ADR 0384)*
 program as `ail check` does and stops on its errors, then reports
 native.subset.1 problems, then writes an executable to OUT (default: FILE's
 name without `.ail`, in the current directory; for a directory `DIR`, the file
-`DIR/NAME` where NAME is the directory's name). T is `x86_64-linux`,
+`DIR/NAME` where NAME is the directory's name, `DIR/NAME.exe` on Windows). T is `x86_64-linux`,
 `aarch64-linux` or `aarch64-macos` (a signed Mach-O); the default is the
 host's. A host with no target of its own and no `--target`, or a failure to
 write the file, is reported under this rule. A natively built compiler takes the
@@ -186,7 +186,9 @@ target, the `.ail` sources of the backend and of the program's directory tree
 (a tree over 4,000 files or 32 MB is not cached), and the build of `ail`
 itself. Building again with the same key writes the stored bytes to OUT and
 runs nothing else; the check of native.build.3 still runs first. A build
-with problems is never stored. `--no-cache` or `AIL_NO_CACHE` reads and
+with problems is never stored, and it leaves no earlier file at `-o OUT`: `ail`
+removes an existing regular file there before it checks, so a script that runs
+OUT after a failed build cannot run stale code. `--no-cache` or `AIL_NO_CACHE` reads and
 writes nothing. The cache is in `$AIL_CACHE_DIR`, else
 `$XDG_CACHE_HOME/ail/build`, else `%LOCALAPPDATA%\ail\build` or `~/.cache/ail/build`, and keeps the 64 most
 recently used entries. A cached and an uncached build are the same bytes.
@@ -370,6 +372,33 @@ fn main()
     print(dot([1, 2, 3], [4, 5, 6], 3))
 ```
 
+**native.bce.20** — A list read out of a field of a struct or tuple (`m.pk`)
+in a loop that calls nothing, makes no raw store and stores to no field at that
+offset is the same list on every pass, whatever the loop does to its elements.
+The field load moves in front of the loop (native.fwd.4), and native.bce.11
+then reads the list's length and element pointer once, as for a list
+parameter. A value is independent of every other (ADR 0060 to 0063): only a
+store to a field of that offset, or a call that pushes to the list, can change
+which list the field holds or how long it is, and either rules the loop out.
+Each check keeps its place, its index and its site, so a trap is the same.
+*(ADR 1320)*
+
+```ail rules=native.bce.20
+struct Model
+    pk List[int]
+
+fn row(m Model, words int) int
+    mut c := 0
+    mut s := 0
+    for _w in 0..words
+        s += m.pk[c] + m.pk[c + 1]
+        c += 2
+    s
+
+fn main()
+    print(row(Model(pk: [1, 2, 3, 4]), 2))
+```
+
 **native.bce.12** — In a counted loop at least two loops deep, an `int` read
 from a list, or from a row of a list of lists, that no call, `push` or
 assignment can change in an enclosing loop may be taken to lie within
@@ -513,6 +542,54 @@ fn main()
     print(ps[3].a)
 ```
 
+**native.bce.19** — In a counted loop (native.bce.1) that steps its counter by
+1, a second loop-carried `int` `m` that starts at a value `m0` fixed before the
+loop and grows by the same constant `S` (1 to 64) on every pass is `m0 + S * j`
+on pass `j`. The check on `xs[m + k]` (`k` a constant from 0 to 64, or `xs[m]`),
+and the overflow check of `m + k`, may be removed where the guard tests `0 <=
+m0`, that the loop's bound and start are within 2^30 of 0, and that
+`S * (hi - lo - 1) + m0 + k < xs.len()`. The guard covers every pass the bound
+allows, so a loop that would run past the list's end, or start below 0, runs
+with its checks and traps where it did, after the same effects.
+`AIL_OPT_OFF=ivstep` keeps the checks. *(ADR 1318)*
+
+```ail rules=native.bce.19
+fn row(pk List[int], words int) int
+    mut c := 0
+    mut s := 0
+    for _w in 0..words
+        s += pk[c] + pk[c + 1] * 2 + pk[c + 2] * 3 + pk[c + 3] * 4
+        c += 4
+    s
+
+fn main()
+    print(row([i for i in 0..12], 3))
+```
+
+**native.bce.21** — In a counted loop (native.bce.1), the test of a `bytes` read
+(`b.u8(at)`, `b.u32_le(at)` and the other reads of `type.bytes.15`) is one more
+access the guard covers, when `b` is defined outside the loop and `at` is the
+counter `i`, a value `a` fixed in the loop, a constant, or `a + i`. The guard
+tests `0 <= at` and `at + w <= b.len()` (`w` the read's width in bytes) for
+every pass the loop's bound allows, and the copy of the loop runs without the
+test and without the overflow check of `a + i`. A loop that would read past
+the end, or below 0, runs with its tests and traps (`type.bytes.15`) where it
+did, with the same range in the message, after the same effects.
+`AIL_OPT_OFF=bytesbce` keeps the tests. *(ADR 1330)*
+
+```ail rules=native.bce.21
+fn row(a bytes, b bytes, base int, n int) int
+    mut s := 0
+    for i in 0..n
+        s += a.u8(base + i) * b.i8(i)
+    s
+
+fn main()
+    a := bytes.zeros(64)
+    b := bytes.zeros(32)
+    print(row(a, b, 8, 32))
+```
+
 **native.promote.1** — In a counted loop (native.bce.1) that has no loop inside
 it, whose every operation is unchecked (no trap can happen in it) and calls
 nothing, the elements `xs[x + k]` it assigns, with `xs` and `x` unchanged by
@@ -538,6 +615,28 @@ fn main()
     mut s := [1.0, 0.0, 0.0, 4.0, 0.0, 0.0, 9.0, 0.0, 0.0]
     kick(mut s, 3)
     print(s)
+```
+
+**native.unroll.1** — A counted loop that runs at most 16 passes, from a
+constant to a constant by 1, and carries a value besides its counter (an
+accumulator) may be replaced by that many copies of its body, in order, with
+the counter a constant in each. The loop must be innermost, leave only from its
+header, have one path back, and not `return`, and `passes * instructions` must be
+at most 400. The copies keep the loop's checks and trap sites in the same order,
+so a result and a trap are those of the loop, and the shifts, offsets and
+addresses that depend on the counter fold to constants before the later passes
+(native.bce.1, native.fwd.1) run. A loop that carries nothing is left to
+native.vec.4. `AIL_OPT_OFF=unrollloop` keeps the loop. *(issue #1598)*
+
+```ail rules=native.unroll.1
+fn nibbles(v int, w List[int]) int
+    mut s := 0
+    for k in 0..8
+        s = s.wrapping_add(((v >> (4 * k)) & 15).wrapping_mul(w[k]))
+    s
+
+fn main()
+    print(nibbles(0x76543210, [1, 2, 3, 4, 5, 6, 7, 8]))
 ```
 
 **native.fwd.1** — An access `xs[i]` or `xs[i] = v` may run without its bounds
@@ -698,6 +797,27 @@ fn split(n int) int
 
 fn main()
     print(split(1037))
+```
+
+**native.range.4** — The bounds check of `xs[i]` or `xs[i] = v` may be omitted when the
+interval of `i` (native.range.1) lies within `0` and the length that the branches
+before it give `xs`, where nothing in the function changes `xs`'s length: `xs` is a
+parameter or the result of a call, and only `len`, `get`, `set`, `cap` and `data`
+read it (a call, a store, a jump or a return that takes it ends the rule for it).
+Every other access keeps its check and its trap. `AIL_OPT_OFF=vrbounds` turns it
+off. *(ADR 1392)*
+
+```ail rules=native.range.4
+fn sum(m List[int], c int) int
+    if m.len() < 300
+        return 0
+    mut s := 0
+    for i in 0..8
+        s += m[i * 20 + c.bit_and(15)]
+    s
+
+fn main()
+    print(sum([1 for _ in 0..400], 3))
 ```
 
 **native.select.1** — A two-way branch whose arms are at most three
@@ -930,7 +1050,9 @@ a time while four remain, then two at a time, then one: on x86-64 with one
 the first store's element is on a 32-byte boundary (at most three). Each lane
 still performs its scalar operation with the operands in the written order,
 so every result has the bits of the scalar loop, and the conditions of
-native.vec.4 are unchanged. *(ADR 1144)*
+native.vec.4 are unchanged. On x86-64 a vector may live in any of the 14
+allocatable vector registers, the callee-saved ones included (each saved whole
+in the prologue), since no vector is live across a call. *(ADR 1144, ADR 1330)*
 
 ```ail rules=native.vec.5
 fn blend(mut c List[float], a List[float], b List[float], k float)
@@ -967,6 +1089,46 @@ fn main()
     mut c := [0 for _ in 0..11]
     total(mut c, a, b, 7)
     print(c)
+```
+
+**native.vec.7** — A loop of native.vec.4 and native.vec.5 may also call `exp` on a `float` computed in the
+body, and negate or take the `abs` of one. A lane of `exp` runs the operations of the scalar `exp` (fdlibm's
+e_exp.c, as `float_exp` does them), in the same order and without fused multiply-add, with its branches made
+masks and selects: `|x| <= ln 2 / 2` takes the general path with `k = 0`, which is the same number as the short
+path, and `|x| < 2^-28` gives `1 + x`. So every lane has the bits of the scalar `exp`. A pass in which a lane
+has `|x| >= 700` or a NaN writes nothing and leaves the vector loops, as an overflow does (native.vec.6), and
+the remaining iterations run one at a time with the scalar `exp`. A body with `exp` may not store before it.
+`AIL_OPT_OFF=vexp` keeps such a loop scalar. *(ADR 1330)*
+
+```ail rules=native.vec.7
+fn swish(g List[float], u List[float]) List[float]
+    [g[i] / (1.0 + (-g[i]).exp()) * u[i] for i in 0..g.len()]
+
+fn main()
+    g := [x.to_float() * 0.5 - 2.0 for x in 0..9]
+    u := [1.0 for _ in 0..9]
+    print(swish(g, u))
+```
+
+**native.vec.8** — The loops of native.vec.4 to native.vec.6 may also read and write elements at a counter
+plus an offset: an index `i + c` where `c` is a constant, or a value that does not change in the loop, as
+`out[i] += w * vc[b + i]` has it, and where bounds-check versioning (native.bce.1) already left no check. The
+offset is added once per pass, in bytes, and the peeled iterations (native.vec.5) run with it. A list that is
+stored to is read at another offset, or at another counter, only when the two are known to be different lists
+(native.fwd.4), so a lane never meets an element that an earlier iteration of the scalar loop wrote. A `float`
+body may also use `a.mul_add(b, c)` (type.num.19): each lane is fused, as the scalar one is, so every result
+has the bits of the scalar loop. `AIL_OPT_OFF=vmap` turns both off. *(ADR 1329)*
+
+```ail rules=native.vec.8
+fn mix(mut out List[float], vc List[float], b int, w float)
+    for i in 0..out.len()
+        out[i] = w.mul_add(vc[b + i], out[i])
+
+fn main()
+    vc := [x.to_float() * 0.5 for x in 0..20]
+    mut out := [1.0 for _ in 0..9]
+    mix(mut out, vc, 6, 0.25)
+    print(out)
 ```
 
 **native.match.1** — A `match` over an `int` or an enum whose arms each test
@@ -1035,6 +1197,40 @@ fn area(w int, h int) int
 fn main()
     for k in 1..3
         print(area(k, 4))
+```
+
+**native.inline.2** — A function value passed for a `fn` parameter of a
+function that works on `std.lane` values (a lane type is among the types of its
+values, or of the function value's own) is inlined: the call is made to a copy
+of that function made for the function value's code, where each call of the
+parameter is a direct call of that code, copied in whatever its size. This
+holds when the argument is a function literal or a declared function used as
+a value (`type.fn.2`) and the call names it, directly or through a parameter
+another such copy was made for; any other argument stays an indirect call. A
+callee with a lane type among its parameters or its result, no loop and at most
+200 instructions is also copied into its callers, at any call and outside the
+growth budget of `native.inline.1`. Results never differ: this changes where
+the code runs, not what it does. A function over no lane type is left as it is.
+`AIL_OPT_OFF=specialise` turns the copies off. *(ADR 1332)*
+
+```ail rules=native.inline.2
+struct U8x32
+    w0 int
+    w1 int
+
+fn halve(v U8x32) U8x32
+    U8x32(w0: v.w0 / 2, w1: v.w1 / 2)
+
+fn sum_of(xs List[int], unpack fn(U8x32) U8x32) int
+    mut s := 0
+    for x in xs
+        r := unpack(U8x32(w0: x, w1: x + 2))
+        s = s + r.w0 + r.w1
+    s
+
+fn main()
+    print(sum_of([2, 4, 6], halve))                              # 15
+    print(sum_of([2, 4, 6], |v U8x32| U8x32(w0: v.w0, w1: 0)))   # 12
 ```
 
 **native.map.1** — A lookup in a `Map` or `Set` (`m.get(k)`, `m[k]`,
@@ -1334,6 +1530,32 @@ fn main()
         if i % 3 == 0
             best = c
         total += best else 1
+    print(total)
+```
+
+**native.stack.5** — An enum variant built with a payload that nothing but matches
+and calls sees may live in the function's frame, as a struct does under
+`native.stack.1`: every use is a read or write of its tag or a payload slot, or an
+argument for a parameter that the callee only reads. A variant that is returned,
+stored, compared by identity or given to the runtime keeps its heap object. The
+value, the traps and their order are those of the heap object.
+`AIL_OPT_OFF=stackenum` turns it off. *(ADR 1391)*
+
+```ail rules=native.stack.5
+enum V
+    Num(n float)
+    Nil
+
+fn weight(v V) float
+    match v
+        Num(n) => n
+        Nil => 0.0
+
+fn main()
+    mut total := 0.0
+    for i in 0..10
+        v := V.Num(i.to_float())
+        total += weight(v)
     print(total)
 ```
 

@@ -204,6 +204,29 @@ fn worker_index() int
         return (s - base) / STACK_SZ
     -1
 
+## `task.stack_left()` (conc.stack.1, ADR 1374): the bytes between this thread's
+## stack pointer and the end of its stack. The main thread's stack ends at its
+## The bytes a worker's stack check keeps free at the bottom of its slot (x64 and a64 `STACK_KEEP`).
+WORKER_STACK_KEEP := 1048576
+
+## size limit less the runtime's reserve (`stack_use`), a worker's at the bottom
+## of its slice of the stack region less the reserve its stack check keeps
+## (`WORKER_STACK_KEEP`, the code generators' `STACK_KEEP`, #1741), a Windows
+## thread's at its own limit.
+fn stack_left() int
+    here := sp()
+    if target() == 3
+        p := alloc(16, KIND_ATOMIC)
+        import_call("GetCurrentThreadStackLimits", p, p + 8, 0, 0)
+        return here - load64(p)
+    w := worker_index()
+    if w >= 0
+        return here - (load64(global(STACKS)) + w * STACK_SZ) - WORKER_STACK_KEEP
+    lim := load64(global(STACK_LIMIT))
+    if lim != 0
+        return here - lim
+    here - (load64(global(STACK_TOP)) - stack_use())
+
 ## This thread's slot: 0 for the main thread, `k + 1` for worker `k`.
 fn thread_slot() int
     worker_index() + 1
@@ -547,7 +570,7 @@ fn out_str(s str)
 
 ## A string object of `n` bytes, uninitialised, with `chars` characters.
 fn str_new(n int, chars int) int
-    p := alloc_raw(16 + n, KIND_STR)
+    p := alloc_str(16 + n)
     store64(p, n)
     store64(p + 8, chars)
     p
@@ -771,6 +794,10 @@ fn out_list_u16(xs List[int])
 fn out_list_u32(xs List[int])
     out_list_n(xs, 4)
 
+## A `List[i32]`: four bytes per element, each printed as a signed number.
+fn out_list_i32(xs List[int])
+    out_list_n(xs, -4)
+
 fn out_list_bool(xs List[int])
     p := list_addr(xs)
     n := load64(p)
@@ -870,6 +897,8 @@ fn out_list_deep(xs List[int], depth int, leaf int)
             out_list_u16(xs)
         elif leaf == 8
             out_list_u32(xs)
+        elif leaf == 9
+            out_list_i32(xs)
         else
             p := list_addr(xs)
             data := load64(p + 16)
@@ -895,8 +924,8 @@ fn note_len(n int)
 fn list_slice(xs List[int], lo int, hi int, size int) List[int]
     p := list_addr(xs)
     n := hi - lo
-    q := list_addr(list_alloc(n, size))
-    copy_bytes(load64(q + 16), load64(p + 16) + size * lo, size * n)
+    q := list_addr(list_alloc_like(n, size, p))
+    copy_list(load64(q + 16), load64(p + 16) + size * lo, size * n)
     store64(q, n)
     list_at(q)
 
@@ -933,6 +962,20 @@ fn list_alloc(cap int, size int) List[int]
 
 fn list_new(cap int) List[int]
     list_alloc(cap, 8)
+
+## `list_alloc(cap, 8)` for a list whose elements hold no reference (a
+## `List[int]` or `List[float]`): its element block is never scanned and counts
+## an eighth toward the heap goal, like a string's (mem.gc.5, ADR 1334). The
+## code generator calls this in place of `list_new` where the element type is
+## known (`mir/scalar_lists.ail`); growth keeps the kind (`list_grow`).
+fn list_news(cap int) List[int]
+    p := alloc_raw(24, KIND_LIST)
+    c := if cap < 1 then 1 else cap
+    store64(p, 0)
+    store64(p + 8, c)
+    store64(p + 16, 0)
+    store64(p + 16, alloc_raw(8 * c, KIND_ATOMIC))
+    list_at(p)
 
 ## The most elements `list_new_for` and `list_reserve` make room for: 256 MiB
 ## worth of them, whatever their size (ADR 1064; it was 8 MiB, so a 150 M
@@ -979,11 +1022,62 @@ fn list_new_for(lo int, hi int, per int, size int) List[int]
         want = 0
     list_alloc(want * per, size)
 
+## `list_new_for` for a list of elements that hold no reference (`list_news`).
+fn list_new_fors(lo int, hi int, per int) List[int]
+    mut want := hi - lo
+    most := list_most(8)
+    if want > most
+        want = most
+    if want < 0
+        want = 0
+    list_news(want * per)
+
+## Whether the element block of the list at `p` is never scanned.
+fn list_data_atomic(p int) bool
+    d := load64(p + 16)
+    d >= hs(H_BASE) + 8 and d < hs(H_TOP) and load64(d - 8).bit_and(255) == KIND_ATOMIC
+
+## The kind of the block for the grown element block of the list at `p`: the
+## old block's, when it is never scanned and the elements are 8 bytes.
+fn list_grown_kind(p int, size int) int
+    if size == 8 and list_data_atomic(p)
+        return KIND_ATOMIC
+    data_kind(size)
+
+## `list_alloc(cap, size)` for a list made from the list at `p` (a slice, a
+## copy): its element block is never scanned when `p`'s is (ADR 1334).
+fn list_alloc_like(cap int, size int, p int) List[int]
+    if size == 8 and list_data_atomic(p)
+        return list_news(cap)
+    list_alloc(cap, size)
+
 fn copy_list(dst int, src int, n int)
     if n >= 256
         copy_big(dst, src, n)
     else
         copy_bytes(dst, src, n)
+
+## `n` bytes from `src` to `dst` where `dst` lies above `src` and the blocks
+## may overlap (a list's tail moving up for `insert`): from the end, so no byte
+## is overwritten before it is read. `copy_list` is the same for `dst` below `src`.
+fn copy_back(dst int, src int, n int)
+    mut i := n
+    while i >= 32
+        i -= 32
+        t3 := load64(src + i + 24)
+        t2 := load64(src + i + 16)
+        t1 := load64(src + i + 8)
+        t0 := load64(src + i)
+        store64(dst + i + 24, t3)
+        store64(dst + i + 16, t2)
+        store64(dst + i + 8, t1)
+        store64(dst + i, t0)
+    while i >= 8
+        i -= 8
+        store64(dst + i, load64(src + i))
+    while i > 0
+        i -= 1
+        store8(dst + i, load8(src + i))
 
 fn list_grow(p int, size int)
     old := load64(p + 8)
@@ -992,7 +1086,10 @@ fn list_grow(p int, size int)
         cap = 4
     elif old < 8
         cap = 16
-    data := alloc_raw(size * cap, data_kind(size))
+    elif old >= 4096 and he_extend(load64(p + 16), size, cap) != 0
+        store64(p + 8, cap)
+        return
+    data := alloc_raw(size * cap, list_grown_kind(p, size))
     copy_list(data, load64(p + 16), size * load64(p))
     store64(p + 8, cap)
     store64(p + 16, data)
@@ -1016,7 +1113,10 @@ fn list_reserve(xs List[int], lo int, hi int, per int, size int)
     mut cap := need
     if cap < 2 * load64(p + 8)
         cap = 2 * load64(p + 8)
-    data := alloc_raw(size * cap, data_kind(size))
+    if load64(p + 8) >= 4096 and he_extend(load64(p + 16), size, cap) != 0
+        store64(p + 8, cap)
+        return
+    data := alloc_raw(size * cap, list_grown_kind(p, size))
     copy_list(data, load64(p + 16), size * load64(p))
     store64(p + 8, cap)
     store64(p + 16, data)
@@ -1080,7 +1180,7 @@ fn list_pushd(xs List[int], b u32)
 fn list_copy(xs List[int], size int) List[int]
     p := list_addr(xs)
     n := load64(p)
-    q := list_addr(list_alloc(n, size))
+    q := list_addr(list_alloc_like(n, size, p))
     copy_bytes(load64(q + 16), load64(p + 16), size * n)
     store64(q, n)
     list_at(q)

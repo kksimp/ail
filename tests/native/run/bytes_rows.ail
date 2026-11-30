@@ -1,0 +1,194 @@
+# type.bytes.32 and type.bytes.33 (ADR 1346): `ys.rows_u4i8(...)`, `rows_q4_0`, `rows_q8_0` and `rows_q4_k` push the folded
+# floats of the block products, bit for bit what a loop over `block_u4i8` / `block_q*` sums with the scales gives.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## `n` half-precision numbers, with a subnormal, a negative, a zero and a large one among them.
+fn halves(n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    mut out := List[u8]()
+    for i in 0..n
+        out.push_f16_le(pool[(i * 7 + seed) % pool.len()])
+    bytes.from_list(out)
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+## The loop a caller writes without `rows_u4i8`.
+fn ref_u4(
+    w bytes,
+    sc bytes,
+    bi bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    xs List[float],
+    rb int,
+    g int,
+    r0 int,
+    r1 int,
+) List[float]
+    gpr := rb / g
+    k := sx.len() / gpr
+    mut out := List[int]()
+    out.block_u4i8(w, xt, rb, g, r0, r1)
+    tw := out.len() / ((r1 - r0) * gpr)
+    mut ys := List[float]()
+    for r in r0..r1
+        for j in 0..k
+            mut acc := 0.0
+            for h in 0..gpr
+                o := ((r - r0) * gpr + h) * tw
+                s := sc.f16_le(2 * (r * gpr + h))
+                z := bi.f16_le(2 * (r * gpr + h))
+                if cx.len() == 0
+                    v := out[o + 3 * j]
+                        .wrapping_add(out[o + 3 * j + 1] << 8)
+                        .wrapping_add(out[o + 3 * j + 2] << 16)
+                    acc += s * sx[h * k + j] * v.to_float() + z * xs[h * k + j]
+                else
+                    acc += s * (sx[h * k + j] * out[o + j].to_float() + cx[h * k + j])
+                        + z * xs[h * k + j]
+            ys.push(acc)
+    ys
+
+fn u4(label str, k int, planes int, rows int, g int)
+    rb := 64
+    gpr := rb / g
+    lanes := k * planes
+    w := noise(rows * rb, 7)
+    sc := halves(rows * gpr, 1)
+    bi := halves(rows * gpr, 4)
+    mut acts := noise(0, 1)
+    for t in 0..lanes
+        acts = acts.concat(noise(2 * rb, 100 + t))
+    xt := acts.block_i8(2 * rb)
+    sx := fl(gpr * k, 1)
+    xs := fl(gpr * k, 5)
+    cx := if planes == 1 then fl(gpr * k, 9) else []
+    mut ys := [0.5]
+    ys.clear()
+    ys.rows_u4i8(w, sc, bi, xt, sx, cx, xs, rb, g, 1, rows)
+    print("{label} {same(ys, ref_u4(w, sc, bi, xt, sx, cx, xs, rb, g, 1, rows))} {ys.len()}")
+    # Rows pushed after another call and read in place from slices.
+    mut zs := [1.25]
+    zs.rows_u4i8(w[rb..], sc[2 * gpr..], bi[2 * gpr..], xt, sx, cx, xs, rb, g, 0, rows - 1)
+    print("{label} slices {same(zs[1..], ys)} {zs[0]}")
+
+## The loop a caller writes without `rows_q4_0`, `rows_q8_0` and `rows_q4_k`.
+fn ref_q(
+    kind int,
+    w bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+) List[float]
+    k := sx.len() / nb
+    mut out := List[int]()
+    if kind == 0
+        out.block_q4_0(w, xt, nb, r0, r1)
+    elif kind == 1
+        out.block_q8_0(w, xt, nb, r0, r1)
+    else
+        out.block_q4_k(w, xt, nb, r0, r1)
+    per := if kind == 2 then 2 else 1
+    stride := if kind == 0 then 18 else if kind == 1 then 34 else 144
+    tw := out.len() / ((r1 - r0) * nb * per)
+    mut ys := List[float]()
+    for r in r0..r1
+        for j in 0..k
+            mut acc := 0.0
+            for h in 0..nb
+                o := ((r - r0) * nb + h) * per * tw
+                d := w.f16_le((r * nb + h) * stride)
+                if kind == 2
+                    dmin := w.f16_le((r * nb + h) * stride + 2)
+                    acc += sx[h * k + j]
+                        * (d * out[o + j].to_float() - dmin * out[o + tw + j].to_float())
+                elif cx.len() == 0
+                    v := out[o + 3 * j]
+                        .wrapping_add(out[o + 3 * j + 1] << 8)
+                        .wrapping_add(out[o + 3 * j + 2] << 16)
+                    acc += d * sx[h * k + j] * v.to_float()
+                else
+                    acc += d * (sx[h * k + j] * out[o + j].to_float() + cx[h * k + j])
+            ys.push(acc)
+    ys
+
+fn q(label str, kind int, k int, planes int, rows int)
+    nb := 2
+    stride := if kind == 0 then 18 else if kind == 1 then 34 else 144
+    xk := if kind == 2 then 256 else 32
+    # Half-precision scales at the start of every block, noise after them.
+    mut wl := List[u8]()
+    body := noise(rows * nb * stride, 3)
+    hs := halves(rows * nb * 2, 2)
+    for b in 0..rows * nb
+        for i in 0..stride
+            wl.push(if i < 4 and (i < 2 or kind == 2) then hs[b * 2 + i % 2 + (i / 2) * 2 * rows * nb % 2] else body[b * stride + i])
+    w := bytes.from_list(wl)
+    lanes := k * planes
+    mut acts := noise(0, 1)
+    for t in 0..lanes
+        acts = acts.concat(noise(nb * xk, 200 + t))
+    xt := acts.block_i8(nb * xk)
+    sx := fl(nb * k, 2)
+    cx := if planes == 1 and kind != 2 then fl(nb * k, 6) else []
+    mut ys := List[float]()
+    if kind == 0
+        ys.rows_q4_0(w, xt, sx, cx, nb, 1, rows)
+    elif kind == 1
+        ys.rows_q8_0(w, xt, sx, cx, nb, 1, rows)
+    else
+        ys.rows_q4_k(w, xt, sx, cx, nb, 1, rows)
+    print("{label} {same(ys, ref_q(kind, w, xt, sx, cx, nb, 1, rows))} {ys.len()}")
+
+fn main()
+    u4("u4 one token three planes", 1, 3, 5, 16)
+    u4("u4 one token one plane", 1, 1, 5, 32)
+    u4("u4 5 tokens", 5, 1, 4, 16)
+    u4("u4 16 tokens", 16, 1, 3, 8)
+    u4("u4 4 tokens", 4, 1, 9, 16)
+    u4("u4 8 tokens", 8, 1, 7, 32)
+    u4("u4 12 tokens", 12, 1, 6, 8)
+    u4("u4 15 tokens", 15, 1, 11, 16)
+    u4("u4 7 tokens", 7, 1, 5, 32)
+    u4("u4 3 tokens", 3, 1, 5, 16)
+    u4("u4 3 planes 5 tokens", 1, 3, 2, 32)
+    u4("u4 two tokens three planes", 2, 3, 5, 32)
+    u4("u4 three tokens three planes", 3, 3, 7, 16)
+    u4("u4 four tokens three planes", 4, 3, 9, 32)
+    u4("u4 five tokens three planes", 5, 3, 6, 8)
+    u4("u4 two tokens one plane", 2, 1, 5, 16)
+    u4("u4 six tokens one plane", 6, 1, 11, 32)
+    u4("u4 one token three planes odd rows", 1, 3, 8, 16)
+    u4("u4 one token one plane odd rows", 1, 1, 10, 8)
+    q("q4_0 3 planes", 0, 1, 3, 4)
+    q("q4_0 1 plane", 0, 1, 1, 4)
+    q("q4_0 7 tokens", 0, 7, 1, 3)
+    q("q8_0 3 planes", 1, 1, 3, 4)
+    q("q8_0 1 plane 16 tokens", 1, 16, 1, 3)
+    q("q4_k 1 token", 2, 1, 1, 4)
+    q("q4_k 9 tokens", 2, 9, 1, 3)
+    q("q4_0 one token odd rows", 0, 1, 1, 8)
+    q("q4_0 three planes odd rows", 0, 1, 3, 8)
+    q("q8_0 one token odd rows", 1, 1, 1, 10)
+    q("q8_0 three planes odd rows", 1, 1, 3, 6)
+    q("q4_k one token odd rows", 2, 1, 1, 8)

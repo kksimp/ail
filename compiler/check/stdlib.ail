@@ -7,16 +7,21 @@ use fix
 STD_FUNCTIONS := [
     [
         "compress",
+        "brotli",
         "deflate",
+        "deflate_flush",
         "gunzip",
         "gunzip_file",
         "gzip",
         "gzip_file",
         "inflate",
+        "unbrotli",
         "unzip",
         "unzlib",
+        "unzstd",
         "zip_dir",
         "zlib",
+        "zstd",
     ],
     ["env", "args", "cwd", "get", "home", "program", "vars"],
     [
@@ -49,7 +54,20 @@ STD_FUNCTIONS := [
         "symlink",
         "truncate",
         "sync",
+        "sync_volume",
+        "make_dir_one",
+        "will_need",
+        "drop",
+        "unmap",
+        "lock",
+        "unlock",
+        "watch",
         "write_at",
+        "fd_open",
+        "fd_read",
+        "fd_read_into",
+        "fd_write",
+        "fd_close",
         "write_bytes",
         "write_text",
     ],
@@ -58,27 +76,74 @@ STD_FUNCTIONS := [
         "crc32",
         "hash64",
         "hmac_sha256",
+        "hmac_sha256_bytes",
         "hmac_sha384",
+        "hmac_sha384_bytes",
         "hmac_sha512",
+        "hmac_sha512_bytes",
         "md5_legacy",
+        "md5_legacy_bytes",
         "sha1_legacy",
+        "sha1_legacy_bytes",
         "sha256",
-        "sha3_256",
-        "sha3_512",
+        "sha256_bytes",
         "sha384",
+        "sha384_bytes",
+        "sha3_256",
+        "sha3_256_bytes",
+        "sha3_512",
+        "sha3_512_bytes",
         "sha512",
+        "sha512_bytes",
     ],
-    ["crypto", "ct_eq", "hkdf_sha256", "pbkdf2_sha256", "random_bytes"],
+    [
+        "crypto",
+        "ct_eq",
+        "ecdsa_p256_sign",
+        "ecdsa_p256_verify",
+        "ed25519_public",
+        "ed25519_sign",
+        "ed25519_verify",
+        "hkdf_sha256",
+        "open",
+        "open_aes_gcm",
+        "p256_ecdh",
+        "p256_public",
+        "p256_secret",
+        "pbkdf2_sha256",
+        "random_bytes",
+        "seal",
+        "seal_aes_gcm",
+        "x25519",
+        "x25519_public",
+    ],
     ["hw", "at", "fence", "fence_io"],
     ["mem", "alloc", "c_fn", "cast", "cstr", "free", "from_cstr", "null"],
-    ["io", "eprint", "exit", "read_all", "read_bytes", "read_exact", "read_line", "write_bytes"],
+    [
+        "io",
+        "eprint",
+        "exit",
+        "input_ready",
+        "read_all",
+        "read_bytes",
+        "read_exact",
+        "read_line",
+        "write_bytes",
+    ],
     [
         "net",
         "connect",
         "connect_tls",
+        "connect_tls_within",
+        "connect_within",
         "get",
         "get_bytes",
         "listen",
+        "listen_tls",
+        "listen_tls_alpn",
+        "lookup",
+        "lookup_all",
+        "lookup_v6",
         "open",
         "options",
         "post",
@@ -86,18 +151,53 @@ STD_FUNCTIONS := [
         "request",
         "request_bytes",
         "serve",
+        "serve_tls",
+        "stats",
+        "udp",
     ],
-    ["os", "signals"],
-    ["path", "base", "dir", "ext", "join", "stem"],
-    ["proc", "kill", "run", "run_bytes", "start", "wait", "which"],
+    ["os", "hostname", "signals"],
+    [
+        "path",
+        "abs",
+        "base",
+        "clean",
+        "dir",
+        "expand_home",
+        "ext",
+        "is_abs",
+        "join",
+        "join_all",
+        "match",
+        "parts",
+        "rel",
+        "split_ext",
+        "stem",
+        "with_ext",
+    ],
+    [
+        "proc",
+        "kill",
+        "options",
+        "pid",
+        "run",
+        "run_bytes",
+        "run_bytes_with",
+        "run_with",
+        "start",
+        "start_with",
+        "wait",
+        "which",
+    ],
     ["random", "float", "int", "seed", "shuffle"],
     [
         "regex",
         "captures",
+        "captures_at",
         "compile",
         "escape",
         "find",
         "find_all",
+        "find_at",
         "group_all",
         "is_match",
         "replace",
@@ -105,8 +205,8 @@ STD_FUNCTIONS := [
         "split",
     ],
     ["tensor", "from", "from_fn", "zeros"],
-    ["task", "cancelled", "check", "select", "set_threads", "threads"],
-    ["time", "now_ms", "sleep_ms"],
+    ["task", "cancelled", "check", "select", "set_threads", "stack_left", "threads"],
+    ["time", "mono_ns", "now_ms", "since_ms", "sleep_ms"],
     ["tz", "offset", "system"],
     ["ui", "clipboard_get", "clipboard_set", "key_code", "open"],
 ]
@@ -187,7 +287,8 @@ fn Checker.std_call(mut self, head str, n str, at ast.Pos, args List[ast.Arg], e
         return tensor_call(n, args, at, expect)
     if module == "io" and n == "eprint"
         return self.eprint_call(args, at)
-    if module == "hash" or (module == "compress" and ["deflate", "gzip", "zlib"].contains(n))
+    if module == "hash"
+        or (module == "compress" and ["brotli", "deflate", "deflate_flush", "gzip", "zlib", "zstd"].contains(n))
         return self.bytes_like_call(module, n, args, at)
     if module == "random" and n == "shuffle"
         return self.shuffle_call(args, at)
@@ -271,6 +372,23 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text, Ty.Int, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Bytes))
     if key == "fs.map"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Bytes))
+    # std.fs.42 (ADR 1331): a paging hint on a view, no result.
+    if key == "fs.will_need"
+        return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Unit)
+    # std.fs.44 (ADR 1331): releases a view.
+    if key == "fs.unmap"
+        return StdSig(params: [Ty.Bytes], ret: Ty.Unit)
+    if key == "fs.drop"
+        return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Unit)
+    # std.fs.43 (ADR 1331): lock the pages of a range in memory, or let them go.
+    if key == "fs.lock" or key == "fs.unlock"
+        return StdSig(
+            params: [Ty.Bytes, Ty.Int, Ty.Int],
+            ret: self.fails_with("fs.IoError", Ty.Unit),
+        )
+    # std.fs.39-41 (ADR 1252): changes under a directory.
+    if key == "fs.watch"
+        return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Conc("Channel", text)))
     if key == "fs.trash"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Unit))
     if key == "fs.temp_dir"
@@ -281,10 +399,30 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Int))
     if key == "fs.set_mode" or key == "fs.set_modified" or key == "fs.truncate"
         return StdSig(params: [text, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Unit))
-    if key == "fs.sync"
+    if key == "fs.sync" or key == "fs.sync_volume" or key == "fs.make_dir_one"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Unit))
     if key == "fs.write_at"
         return StdSig(params: [text, Ty.Int, Ty.Bytes], ret: self.fails_with("fs.IoError", Ty.Unit))
+    # std.fs.45-48 (ADR 1341): descriptor handles under `std.file`.
+    if key == "fs.fd_open"
+        return StdSig(params: [text, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Int))
+    if key == "fs.fd_read"
+        return StdSig(
+            params: [Ty.Int, text, Ty.Int, Ty.Int],
+            ret: self.fails_with("fs.IoError", Ty.Bytes),
+        )
+    if key == "fs.fd_read_into"
+        return StdSig(
+            params: [Ty.Int, text, Ty.Int, Ty.ListOf(Ty.Num("u8")), Ty.Int],
+            ret: self.fails_with("fs.IoError", Ty.Int),
+        )
+    if key == "fs.fd_write"
+        return StdSig(
+            params: [Ty.Int, text, Ty.Int, Ty.Bytes],
+            ret: self.fails_with("fs.IoError", Ty.Unit),
+        )
+    if key == "fs.fd_close"
+        return StdSig(params: [Ty.Int], ret: Ty.Unit)
     if key == "fs.read_link"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", text))
     if key == "fs.symlink"
@@ -307,6 +445,24 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [Ty.Bytes, Ty.Bytes, Ty.Bytes, Ty.Int], ret: Ty.Bytes)
     if key == "crypto.pbkdf2_sha256"
         return StdSig(params: [Ty.Bytes, Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Bytes)
+    # std.crypto.5-8 (ADR 1236): keys, messages and signatures are `bytes`.
+    if key == "crypto.ed25519_public"
+        or key == "crypto.x25519_public"
+        or key == "crypto.p256_public"
+        return StdSig(params: [Ty.Bytes], ret: Ty.Bytes)
+    if key == "crypto.ed25519_sign" or key == "crypto.ecdsa_p256_sign"
+        return StdSig(params: [Ty.Bytes, Ty.Bytes], ret: Ty.Bytes)
+    if key == "crypto.ed25519_verify" or key == "crypto.ecdsa_p256_verify"
+        return StdSig(params: [Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Bool)
+    if key == "crypto.x25519" or key == "crypto.p256_ecdh"
+        return StdSig(params: [Ty.Bytes, Ty.Bytes], ret: Ty.Opt(Ty.Bytes))
+    if key == "crypto.p256_secret"
+        return StdSig(params: [], ret: Ty.Bytes)
+    # std.crypto.9-10 (ADR 1238): key, plaintext or sealed value, associated data.
+    if key == "crypto.seal" or key == "crypto.seal_aes_gcm"
+        return StdSig(params: [Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Bytes)
+    if key == "crypto.open" or key == "crypto.open_aes_gcm"
+        return StdSig(params: [Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Opt(Ty.Bytes))
     if key == "env.args"
         return StdSig(params: [], ret: Ty.ListOf(text))
     if key == "env.get"
@@ -317,7 +473,13 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: text)
     if key == "env.vars"
         return StdSig(params: [], ret: Ty.MapOf(key: text, value: text))
-    if ["compress.inflate", "compress.gunzip", "compress.unzlib"].contains(key)
+    if [
+        "compress.inflate",
+        "compress.gunzip",
+        "compress.unzlib",
+        "compress.unbrotli",
+        "compress.unzstd",
+    ].contains(key)
         return StdSig(params: [Ty.Bytes], ret: self.fails_with("compress.CompressError", Ty.Bytes))
     if [
         "compress.gzip_file",
@@ -328,8 +490,23 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text, text], ret: self.fails_with("compress.CompressError", Ty.Unit))
     if ["path.dir", "path.base", "path.ext", "path.stem"].contains(key)
         return StdSig(params: [text], ret: text)
-    if key == "path.join"
+    if key == "path.join" or key == "path.with_ext"
         return StdSig(params: [text, text], ret: text)
+    # std.path.6-14 (ADR 1216).
+    if ["path.abs", "path.clean", "path.expand_home"].contains(key)
+        return StdSig(params: [text], ret: text)
+    if key == "path.is_abs"
+        return StdSig(params: [text], ret: Ty.Bool)
+    if key == "path.parts"
+        return StdSig(params: [text], ret: Ty.ListOf(text))
+    if key == "path.join_all"
+        return StdSig(params: [Ty.ListOf(text)], ret: text)
+    if key == "path.rel"
+        return StdSig(params: [text, text], ret: Ty.Opt(text))
+    if key == "path.match"
+        return StdSig(params: [text, text], ret: Ty.Bool)
+    if key == "path.split_ext"
+        return StdSig(params: [text], ret: Ty.Tuple([text, text]))
     if key == "io.read_line"
         return StdSig(params: [], ret: Ty.Opt(text))
     if key == "io.read_all"
@@ -339,6 +516,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.io.7: `read_exact` reads a given number of bytes, or none at the end.
     if key == "io.read_exact"
         return StdSig(params: [Ty.Int], ret: Ty.Opt(Ty.Bytes))
+    # std.io.8: `input_ready` says whether a read of standard input would not wait.
+    if key == "io.input_ready"
+        return StdSig(params: [Ty.Int], ret: Ty.Bool)
     # std.io.6: `write_bytes` writes raw bytes to standard output.
     if key == "io.write_bytes"
         return StdSig(params: [Ty.Bytes], ret: Ty.Unit)
@@ -369,6 +549,28 @@ fn Checker.std_signature(self, module str, f str) StdSig
         )
     if key == "proc.kill"
         return StdSig(params: [self.std_struct("proc.Child")], ret: Ty.Int)
+    # std.proc.11-14 (ADR 1213): options for the working directory, the environment, the
+    # input and the time limit, given to the `_with` forms.
+    if key == "proc.options"
+        return StdSig(params: [], ret: self.std_struct("proc.RunOptions"))
+    if key == "proc.run_with"
+        return StdSig(
+            params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
+            ret: self.fails_with("proc.ProcError", self.std_struct("proc.Output")),
+        )
+    if key == "proc.run_bytes_with"
+        return StdSig(
+            params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
+            ret: self.fails_with("proc.ProcError", self.std_struct("proc.RawOutput")),
+        )
+    if key == "proc.start_with"
+        return StdSig(
+            params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
+            ret: self.fails_with("proc.ProcError", self.std_struct("proc.Child")),
+        )
+    # std.proc.15 (ADR 1213): the program's own process id.
+    if key == "proc.pid"
+        return StdSig(params: [], ret: Ty.Int)
     if ["net.get", "net.get_bytes"].contains(key)
         return StdSig(params: [text], ret: self.fails_with(
             "net.NetError",
@@ -401,6 +603,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: u8_ptr)
     if key == "net.options"
         return StdSig(params: [], ret: self.std_struct("net.Options"))
+    if key == "net.stats"
+        return StdSig(params: [], ret: Ty.MapOf(key: text, value: Ty.Int))
     # std.net.25: a response whose body is read in pieces.
     if key == "net.open"
         return StdSig(
@@ -417,11 +621,40 @@ fn Checker.std_signature(self, module str, f str) StdSig
             "net.NetError",
             self.std_struct("net.Listener"),
         ))
+    # std.net.46: a TLS server or listener, from PEM certificate and key files.
+    if key == "net.serve_tls"
+        return StdSig(
+            params: [text, text, text],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Server")),
+        )
+    if key == "net.listen_tls"
+        return StdSig(
+            params: [text, text, text],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Listener")),
+        )
+    if key == "net.listen_tls_alpn"
+        return StdSig(
+            params: [text, text, text, Ty.ListOf(text)],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Listener")),
+        )
     if key == "net.connect" or key == "net.connect_tls"
         return StdSig(
             params: [text, Ty.Int],
             ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
         )
+    if key == "net.connect_within" or key == "net.connect_tls_within"
+        return StdSig(
+            params: [text, Ty.Int, Ty.Int],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
+        )
+    # std.net.73, std.net.76 (ADR 1239): a UDP socket, and every address of a name.
+    if key == "net.udp"
+        return StdSig(params: [text], ret: self.fails_with(
+            "net.NetError",
+            self.std_struct("net.Udp"),
+        ))
+    if key == "net.lookup" or key == "net.lookup_v6" or key == "net.lookup_all"
+        return StdSig(params: [text], ret: self.fails_with("net.NetError", Ty.ListOf(text)))
     if key == "regex.compile"
         return StdSig(params: [text], ret: Ty.Res(
             re_ty,
@@ -437,6 +670,10 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [re_ty, text, Ty.Int], ret: Ty.ListOf(text))
     if key == "regex.captures"
         return StdSig(params: [re_ty, text], ret: Ty.Opt(self.std_struct("regex.Captures")))
+    if key == "regex.find_at"
+        return StdSig(params: [re_ty, text, Ty.Int], ret: Ty.Opt(self.std_struct("regex.Match")))
+    if key == "regex.captures_at"
+        return StdSig(params: [re_ty, text, Ty.Int], ret: Ty.Opt(self.std_struct("regex.Captures")))
     if key == "regex.replace" or key == "regex.replace_first"
         return StdSig(params: [re_ty, text, text], ret: text)
     if key == "regex.split"
@@ -455,7 +692,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
     if key == "task.check"
         return StdSig(params: [], ret: Ty.Res(Ty.Unit, Errs.ErrSet([self.std_struct("Cancelled")])))
     # conc.par.18
-    if key == "task.threads"
+    if key == "task.threads" or key == "task.stack_left"
         return StdSig(params: [], ret: Ty.Int)
     if key == "task.set_threads"
         return StdSig(params: [Ty.Int], ret: Ty.Unit)
@@ -463,8 +700,15 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: Ty.Int)
     if key == "time.sleep_ms"
         return StdSig(params: [Ty.Int], ret: Ty.Unit)
+    if key == "time.mono_ns"
+        return StdSig(params: [], ret: Ty.Int)
+    if key == "time.since_ms"
+        return StdSig(params: [Ty.Int], ret: Ty.Int)
     if key == "os.signals"
         return StdSig(params: [Ty.ListOf(text)], ret: Ty.Conc("Channel", text))
+    # std.os.5 (ADR 1213): the machine's host name.
+    if key == "os.hostname"
+        return StdSig(params: [], ret: text)
     if key == "tz.offset"
         return StdSig(params: [text, Ty.Int], ret: Ty.Opt(Ty.Int))
     if key == "tz.system"
@@ -615,15 +859,18 @@ fn other_name(module str, n str) str
     ""
 
 ## std.hash.1, std.compress.1: the data arguments of `std.hash` and of
-## `deflate`, `gzip` and `zlib` are `bytes` or `str` (its UTF-8 bytes).
+## `deflate`, `deflate_flush`, `gzip`, `zlib`, `zstd` and `brotli` are `bytes` or `str` (its UTF-8 bytes).
 fn Checker.bytes_like_call(mut self, module str, f str, args List[ast.Arg], at ast.Pos) Ty
     rule := if module == "hash" then "std.hash.1" else "std.compress.1"
-    want := if f.starts_with("hmac_") then 2 else 1
-    if args.len() != want
+    want := if f.starts_with("hmac_") or f == "deflate_flush" then 2 else 1
+    leveled := module == "compress" and (f == "zstd" or f == "brotli")
+    most := if leveled then 2 else want
+    if args.len() < want or args.len() > most
         args_only(args)
         err(rule, at, "`{module}.{f}` takes {want} argument(s), but {was_were(args.len())} given")
     else
-        for a in args
+        for i in 0..args.len()
+            a := args[i]
             if a.mutable
                 err_help(
                     "own.param.2",
@@ -632,7 +879,15 @@ fn Checker.bytes_like_call(mut self, module str, f str, args List[ast.Arg], at a
                     "remove the `mut`",
                 )
             t := expr(a.value, none, true)
-            if t != Ty.Str and t != Ty.Bytes and t != Ty.Unknown
+            if leveled and i == 1
+                if t != Ty.Int and t != Ty.Unknown
+                    err_help(
+                        "std.compress.15",
+                        expr_pos(a.value),
+                        "the level of `{module}.{f}` is an `int`, not {ty_name(t)}",
+                        "write a level from 1 (fastest) to 9 (smallest)",
+                    )
+            elif t != Ty.Str and t != Ty.Bytes and t != Ty.Unknown
                 err_help(
                     rule,
                     expr_pos(a.value),
@@ -641,7 +896,13 @@ fn Checker.bytes_like_call(mut self, module str, f str, args List[ast.Arg], at a
                 )
     if f == "crc32" or f == "hash64"
         return Ty.Int
-    if f == "deflate" or f == "gzip" or f == "zlib"
+    if f == "deflate"
+        or f == "deflate_flush"
+        or f == "gzip"
+        or f == "zlib"
+        or f == "zstd"
+        or f == "brotli"
+        or (module == "hash" and f.ends_with("_bytes"))
         return Ty.Bytes
     Ty.Str
 

@@ -228,7 +228,10 @@ fn Lower.enum_compare(mut self, o ast.BinOp, a Val, b Val, pos ast.Pos) Val
     if name != "eq" and name != "ne"
         # expr.cmp.1: variants order by their position, then by their fields.
         if self.is_flat(n)
-            return Val(id: op(name, [a.id, b.id], Ty.Bool), ty: Ty.Bool)
+            return Val(
+                id: op(name, [self.index_reg(a.id), self.index_reg(b.id)], Ty.Bool),
+                ty: Ty.Bool,
+            )
         return tuple_compare(o, a, b, pos)
     if k := self.user_eq(a.ty)
         eq := call(k, [a.id, b.id], Ty.Bool)
@@ -492,7 +495,13 @@ fn Lower.gen_eq(mut self, fkey str, n str)
     yes := new_block()
     no := new_block()
     diff := new_block()
-    branch(op("eq", [a, b], Ty.Bool), yes, [], diff, [])
+    # The same object is equal to itself unless a payload can hold NaN, which is
+    # not equal to itself (trait.auto.1).
+    mut seen := Set[str]()
+    if self.holds_float(t, mut seen)
+        jump(diff, [])
+    else
+        branch(op("eq", [a, b], Ty.Bool), yes, [], diff, [])
     cur = diff
     ta := load(a, 0, Ty.Int)
     tb := load(b, 0, Ty.Int)
@@ -521,6 +530,38 @@ fn Lower.gen_eq(mut self, fkey str, n str)
     # A variant without fields: the same index is enough.
     jump(yes, [])
     self.end_eq(fkey, yes, no)
+
+## Whether a value of `t` can hold a float, so equal bits are not enough for `==`.
+fn Lower.holds_float(self, t Ty, mut seen Set[str]) bool
+    if t.is_float()
+        return true
+    if inner := t.opt_inner()
+        return self.holds_float(inner, mut seen)
+    if e := t.elem()
+        return self.holds_float(e, mut seen)
+    if xs := tuple_elems(t)
+        for x in xs
+            if self.holds_float(x, mut seen)
+                return true
+        return false
+    if s := struct_name(t)
+        if seen.contains(s)
+            return false
+        seen.add(s)
+        for sl in structs[s]
+            if self.holds_float(sl.ty, mut seen)
+                return true
+        return false
+    if n := enum_name(t)
+        if seen.contains(n)
+            return false
+        seen.add(n)
+        for c in enums[n]
+            for fd in c.fields
+                if self.holds_float(fd.ty, mut seen)
+                    return true
+        return false
+    t.is_coll() or t.is_tensor()
 
 ## `eq.List[T](a, b)`: the same length and equal elements.
 fn Lower.gen_list_eq(mut self, fkey str, t Ty, e Ty)

@@ -1,0 +1,372 @@
+## The `sdot` forms of the one-token and few-token kernels (ADR 1347, kksimp/ail#1698, #1647): `rt.vec_blk_u4i8_1_dp`,
+## `_4_dp`, `_8_dp`, `_16_dp` (the block product of `out.block_u4i8`, type.bytes.24), `rt.vec_q40_dp`, `rt.vec_q80_dp` and
+## `rt.vec_q4k_dp` (the row sums of `sums_q4_0`, `sums_q8_0`, `sums_q4_k` and the one-token `block_q*`, type.bytes.25).
+## The AIL bodies in compiler/rt/native/bdp.ail are their definitions. They give the same integers as the `smull`/`sadalp`
+## kernels (the sums are exact in 32 bits), and are called only where `rt.dotprod_ok` says the CPU has `sdot` (ARMv8.2-A
+## dot product: every Apple core, and Linux with HWCAP ASIMDDP); there the earlier kernels run.
+use codegen
+
+## How far ahead of the weights being read the one-token kernels prefetch, in bytes (ADR 1388, kksimp/ail#1800): a row read from
+## memory costs 2.3 times a row in the cache without it. A prefetch past the end of the weights is harmless.
+PF_AHEAD := 4096
+
+## ARM64 does not prefetch: on the M2 every distance from 1 K to 16 K was equal or slower than none (38.8 GB/s without, 37.0 at 4 K,
+## 28.2 from memory at 16 K), as its hardware prefetcher already covers a linear read (ADR 1388). x86-64 keeps it.
+PF_ON := false
+
+fn pf_a64(mut a Asm, base int, off int)
+    if PF_ON
+        a.lprfm(base, off, 1)
+
+## The kernels this file assembles.
+pub fn is_dp1_kernel(name str) bool
+    name == "rt.vec_blk_u4i8_1_dp"
+        or name == "rt.vec_blk_u4i8_4_dp"
+        or name == "rt.vec_blk_u4i8_8_dp"
+        or name == "rt.vec_blk_u4i8_16_dp"
+        or name == "rt.vec_q40_dp"
+        or name == "rt.vec_q80_dp"
+        or name == "rt.vec_q4k_dp"
+
+pub fn gen_dp1_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_blk_u4i8_1_dp" => dp1_blk1(mut a)
+        "rt.vec_blk_u4i8_4_dp" => dp1_blkn(mut a, 4)
+        "rt.vec_blk_u4i8_8_dp" => dp1_blkn(mut a, 8)
+        "rt.vec_blk_u4i8_16_dp" => dp1_blkn(mut a, 16)
+        "rt.vec_q40_dp" => dp1_q0(mut a, true)
+        "rt.vec_q80_dp" => dp1_q0(mut a, false)
+        _ => dp1_q4k(mut a)
+
+## One step of 16 weight bytes for one token: the 16 bytes at x9 (post-increment), the 16 low columns at x1 and the 16
+## high ones at x4 (the layout of `acts.block_i8` for one token is the activations). The low nibbles against the low
+## columns go into v`lo`, the high ones into v`hi`; a nibble is 0 to 15, a positive signed byte. v4 = 0x0f bytes.
+fn dp1_step1(mut a Asm, lo int, hi int)
+    a.ldr_q_post(16, 9)
+    a.ldr_q_post(17, 1)
+    a.ldr_q_post(18, 4)
+    a.vand(19, 16, 4)
+    a.vushr16b(20, 16, 4)
+    a.lsdot(lo, 19, 17)
+    a.lsdot(hi, 20, 18)
+
+## `rt.vec_blk_u4i8_1_dp(blk)`: `rt.vec_blk_u4i8_1` with `sdot`. Groups of a multiple of 16 bytes: `blk[24]` steps of 32
+## bytes (two of 16, four accumulators) and a step of 16 when `blk[56]` is 1. x0 = blk, x9 = the weights, x1 = the low
+## columns, x4 = the high ones, x2 = out, x3 = the 32-byte steps left, x6 = the groups left in a row, x7 = the rows left.
+fn dp1_blk1(mut a Asm)
+    a.vmovi_0f(4)
+    a.ldr(9, 0, 0)
+    a.ldr(2, 0, 16)
+    a.ldr(7, 0, 48)
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    tail := a.label()
+    fin := a.label()
+    generic := a.label()
+    a.ldr(10, 0, 64)
+    a.cmp_ri(10, 32)
+    a.b_cond(NE, generic)
+    dp1_blk1_g32(mut a)
+    a.bind(generic)
+    a.bind(rowtop)
+    a.ldr(1, 0, 8)
+    a.ldr(6, 0, 40)
+    a.bind(grptop)
+    a.vzero(0)
+    a.vzero(1)
+    a.vzero(2)
+    a.vzero(3)
+    a.ldr(3, 0, 24)
+    a.ldr(4, 0, 32)
+    a.alu_rr("add", 4, 4, 1)
+    a.cbz(3, tail)
+    a.bind(top)
+    pf_a64(mut a, 9, PF_AHEAD)
+    dp1_step1(mut a, 0, 1)
+    dp1_step1(mut a, 2, 3)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, top)
+    a.bind(tail)
+    a.ldr(5, 0, 56)
+    a.cbz(5, fin)
+    dp1_step1(mut a, 0, 1)
+    a.bind(fin)
+    a.vadd4s(0, 0, 1)
+    a.vadd4s(2, 2, 3)
+    a.vadd4s(0, 0, 2)
+    a.vsaddlv4s(0, 0)
+    a.fmov_xd(8, 0)
+    a.str(8, 2, 0)
+    a.alu_ri("add", 2, 2, 8)
+    a.alu_ri("add", 1, 4, 0)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, grptop)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, rowtop)
+    a.ret()
+
+## `rt.vec_blk_u4i8_4_dp(blk)`, `_8_dp`, `_16_dp`: the block product against `tw` token lanes with `sdot` by element. The
+## 16 weight bytes of a step are split into the low nibbles (v17) and the high ones (v18); the word `i` of each is four
+## weights, and `sdot vd.4s, vx.16b, v17.4b[i]` adds to each token's word the exact sum of its 4 columns against them.
+## The 16 bytes of 4 tokens' 4 columns are one load (the layout of `acts.block_i8`), so the sums are in token order with
+## no reduction; `sxtl` widens them for the store. Groups of a multiple of 16 bytes. x0 = blk, x9 = the weights, x1 = the
+## low columns, x4 = the high ones, x2 = out, x3 = the bytes left in a group, x6 = the groups left in a row, x7 = the rows
+## left; v0 to v3 are the sums (tokens 4 a register), v23 the mask.
+fn dp1_blkn(mut a Asm, tw int)
+    nb := tw / 4
+    a.vmovi_0f(23)
+    a.ldr(9, 0, 0)
+    a.ldr(2, 0, 16)
+    a.ldr(7, 0, 48)
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    a.bind(rowtop)
+    a.ldr(1, 0, 8)
+    a.ldr(6, 0, 40)
+    a.bind(grptop)
+    for r in 0..nb
+        a.vzero(r)
+    a.ldr(3, 0, 64)
+    a.ldr(4, 0, 32)
+    a.alu_rr("add", 4, 4, 1)
+    a.bind(top)
+    a.ldr_q_post(16, 9)
+    a.vand(17, 16, 23)
+    a.vushr16b(18, 16, 4)
+    for i in 0..4
+        for b in 0..nb
+            a.ldr_q(19, 1, 16 * tw * i / 4 + 16 * b)
+            a.vsdot_elem(b, 19, 17, i)
+            a.ldr_q(20, 4, 16 * tw * i / 4 + 16 * b)
+            a.vsdot_elem(b, 20, 18, i)
+    a.alu_ri("add", 1, 1, tw * 16)
+    a.alu_ri("add", 4, 4, tw * 16)
+    a.alu_ri("sub", 3, 3, 16)
+    a.cbnz(3, top)
+    for b in 0..nb
+        a.vsxtl2d(24, b)
+        a.vsxtl2d_hi(25, b)
+        a.str_q(24, 2, 32 * b)
+        a.str_q(25, 2, 32 * b + 16)
+    a.alu_ri("add", 2, 2, tw * 8)
+    a.alu_ri("add", 1, 4, 0)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, grptop)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, rowtop)
+    a.ret()
+
+## One block of a Q4_0 (`q4`) or Q8_0 row into the word lanes of v`acc`, whose sum is the block's: its 32 weights at
+## `[x0 + off + 2]` against the 32 `i8` activations at `[x1 + xoff]`. Q4_0 takes 8 off every nibble (`sub`, v5 = 8 in
+## every byte; the low nibbles are weights 0 to 15, the high ones 16 to 31), so a weight is a signed byte in -8..7.
+## v4 = 0x0f bytes. v`t` to v`t` + 3 are scratch.
+fn dp1_block(mut a Asm, q4 bool, off int, xoff int, acc int, t int)
+    a.vzero(acc)
+    a.ldr_q(t + 2, 1, xoff)
+    a.ldr_q(t + 3, 1, xoff + 16)
+    if q4
+        a.ldur_q(t, 0, off + 2)
+        a.vand(t + 1, t, 4)
+        a.vushr16b(t, t, 4)
+        a.vsub16b(t + 1, t + 1, 5)
+        a.vsub16b(t, t, 5)
+        a.lsdot(acc, t + 1, t + 2)
+        a.lsdot(acc, t, t + 3)
+    else
+        a.ldur_q(t, 0, off + 2)
+        a.ldur_q(t + 1, 0, off + 18)
+        a.lsdot(acc, t, t + 2)
+        a.lsdot(acc, t + 1, t + 3)
+
+## `rt.vec_q40_dp(p, q, nb, out)` and `rt.vec_q80_dp` (x0 = p, x1 = q, x2 = nb (not 0), x3 = out): the sums of
+## `rt.vec_q40` and `rt.vec_q80`, one 64-bit number a block. Four blocks a pass: their word lanes are joined by `addp`
+## into one register whose lane `k` is block `k`'s sum, widened by `sxtl` and stored as 32 bytes; the blocks left one
+## at a time (`saddlv`). A block's sum is at most 32 * 128 * 128 in size.
+fn dp1_q0(mut a Asm, q4 bool)
+    stride := if q4 then 18 else 34
+    a.vmovi_0f(4)
+    a.vmovi_08(5)
+    top := a.label()
+    tail := a.label()
+    one := a.label()
+    done := a.label()
+    a.bind(top)
+    a.cmp_ri(2, 4)
+    a.b_cond(LO, tail)
+    pf_a64(mut a, 0, PF_AHEAD)
+    for k in 0..4
+        dp1_block(mut a, q4, stride * k, 32 * k, 8 + k, 16 + 4 * k)
+    a.vaddp4s(8, 8, 9)
+    a.vaddp4s(10, 10, 11)
+    a.vaddp4s(8, 8, 10)
+    a.vsxtl2d(24, 8)
+    a.vsxtl2d_hi(25, 8)
+    a.str_q(24, 3, 0)
+    a.str_q(25, 3, 16)
+    a.alu_ri("add", 0, 0, 4 * stride)
+    a.alu_ri("add", 1, 1, 128)
+    a.alu_ri("add", 3, 3, 32)
+    a.alu_ri("sub", 2, 2, 4)
+    a.b(top)
+    a.bind(tail)
+    a.cbz(2, done)
+    a.bind(one)
+    dp1_block(mut a, q4, 0, 0, 8, 16)
+    a.vsaddlv4s(8, 8)
+    a.str_d(8, 3, 0)
+    a.alu_ri("add", 0, 0, stride)
+    a.alu_ri("add", 1, 1, 32)
+    a.alu_ri("add", 3, 3, 8)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, one)
+    a.bind(done)
+    a.ret()
+
+## `rt.vec_q4k_dp(p, q, nb, out)`: `rt.vec_q4k` with `sdot` (x0 = p, x1 = q, x2 = nb (not 0), x3 = out; the scales are
+## unpacked as there, scales in v1 and v0, mins in v3 and v2). A sub-block of 32 weights: `sdot` of its nibbles against the
+## 32 activations is four word lanes, `sdot` of the activations against ones (v6) the same for their sum; both are
+## multiplied by the sub-block's scale and min (`mla` by element) into v20 (`sumi`) and v21 (`summs`), which a block
+## keeps under 2^25 in size, and summed by `saddlv` at the end of the block: the lanes differ from `rt.vec_q4k`'s, the
+## sums do not.
+fn dp1_q4k(mut a Asm)
+    a.vmovi_0f(4)
+    a.mov_ri(15, 72340172838076673)
+    a.vdup16b_w(6, 15)
+    a.mov_ri(10, 1061109567)
+    a.mov_ri(11, 252645135)
+    a.mov_ri(12, 50529027)
+    top := a.label()
+    a.bind(top)
+    pf_a64(mut a, 0, PF_AHEAD)
+    a.ldr_w_off(4, 0, 1)
+    a.ldr_w_off(5, 0, 2)
+    a.ldr_w_off(6, 0, 3)
+    q4k_unpack(mut a, 4, false, 1, 0)
+    q4k_unpack(mut a, 5, true, 3, 2)
+    a.vzero(20)
+    a.vzero(21)
+    for c in 0..4
+        a.ldr_q(16, 0, 16 + 32 * c)
+        a.ldr_q(17, 0, 32 + 32 * c)
+        a.vand(18, 16, 4)
+        a.vand(19, 17, 4)
+        a.vushr16b(22, 16, 4)
+        a.vushr16b(23, 17, 4)
+        for h in 0..2
+            j := 2 * c + h
+            n0 := 18 + 4 * h
+            n1 := n0 + 1
+            a.ldr_q(24, 1, 32 * j)
+            a.ldr_q(25, 1, 32 * j + 16)
+            a.vzero(26)
+            a.vzero(27)
+            a.lsdot(26, n0, 24)
+            a.lsdot(26, n1, 25)
+            a.lsdot(27, 24, 6)
+            a.lsdot(27, 25, 6)
+            sc := if j < 4 then 1 else 0
+            mn := if j < 4 then 3 else 2
+            a.vmla_elem(20, 26, sc, j % 4)
+            a.vmla_elem(21, 27, mn, j % 4)
+    a.vsaddlv4s(20, 20)
+    a.vsaddlv4s(21, 21)
+    a.str_d(20, 3, 0)
+    a.str_d(21, 3, 8)
+    a.alu_ri("add", 0, 0, 144)
+    a.alu_ri("add", 1, 1, 256)
+    a.alu_ri("add", 3, 3, 16)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, top)
+    a.ret()
+
+## One group of 32 weight bytes for one token into the word lanes of v`acc`: the 32 bytes at `[x9 + 32 k]` against the 64
+## activations at `[x1 + 64 k]` (32 low columns, then 32 high ones). v4 = 0x0f bytes; v16 to v25 are scratch.
+fn dp1_g32(mut a Asm, k int, acc int, pf bool)
+    if pf
+        pf_a64(mut a, 9, 32 * k + PF_AHEAD)
+    a.ldr_q(16, 9, 32 * k)
+    a.ldr_q(17, 9, 32 * k + 16)
+    a.ldr_q(18, 1, 64 * k)
+    a.ldr_q(19, 1, 64 * k + 16)
+    a.ldr_q(20, 1, 64 * k + 32)
+    a.ldr_q(21, 1, 64 * k + 48)
+    a.vand(22, 16, 4)
+    a.vushr16b(23, 16, 4)
+    a.vand(24, 17, 4)
+    a.vushr16b(25, 17, 4)
+    a.vzero(acc)
+    a.lsdot(acc, 22, 18)
+    a.lsdot(acc, 23, 20)
+    a.lsdot(acc, 24, 19)
+    a.lsdot(acc, 25, 21)
+
+## `rt.vec_blk_u4i8_1_dp` for groups of 32 bytes (an MLX group of 64 columns, the usual one), a straight run with nothing
+## read from the block in a group: eight groups a pass while there are eight (then four), their accumulators joined by `addp` into one register whose lane `k`
+## is group `k`'s sum, widened by `sxtl` and stored as 32 bytes; the groups of a row left one at a time (`saddlv`). The
+## registers are the generic loop's: x9 the weights, x1 the activations, x2 out, x6 the groups left in a row, x7 the rows left.
+fn dp1_blk1_g32(mut a Asm)
+    fastrow := a.label()
+    fast4 := a.label()
+    fast8 := a.label()
+    fasttail := a.label()
+    one := a.label()
+    next := a.label()
+    a.bind(fastrow)
+    a.ldr(1, 0, 8)
+    a.ldr(6, 0, 40)
+    a.bind(fast8)
+    a.cmp_ri(6, 8)
+    a.b_cond(LO, fast4)
+    for k in 0..8
+        dp1_g32(mut a, k, 8 + k, k % 4 == 0)
+    for k in 0..4
+        a.vaddp4s(8 + 2 * k, 8 + 2 * k, 9 + 2 * k)
+    a.vaddp4s(8, 8, 10)
+    a.vaddp4s(12, 12, 14)
+    a.vsxtl2d(26, 8)
+    a.vsxtl2d_hi(27, 8)
+    a.vsxtl2d(28, 12)
+    a.vsxtl2d_hi(29, 12)
+    a.str_q(26, 2, 0)
+    a.str_q(27, 2, 16)
+    a.str_q(28, 2, 32)
+    a.str_q(29, 2, 48)
+    a.alu_ri("add", 9, 9, 256)
+    a.alu_ri("add", 1, 1, 512)
+    a.alu_ri("add", 2, 2, 64)
+    a.alu_ri("sub", 6, 6, 8)
+    a.b(fast8)
+    a.bind(fast4)
+    a.cmp_ri(6, 4)
+    a.b_cond(LO, fasttail)
+    for k in 0..4
+        dp1_g32(mut a, k, 8 + k, k == 0)
+    a.vaddp4s(8, 8, 9)
+    a.vaddp4s(10, 10, 11)
+    a.vaddp4s(8, 8, 10)
+    a.vsxtl2d(26, 8)
+    a.vsxtl2d_hi(27, 8)
+    a.str_q(26, 2, 0)
+    a.str_q(27, 2, 16)
+    a.alu_ri("add", 9, 9, 128)
+    a.alu_ri("add", 1, 1, 256)
+    a.alu_ri("add", 2, 2, 32)
+    a.alu_ri("sub", 6, 6, 4)
+    a.b(fast4)
+    a.bind(fasttail)
+    a.cbz(6, next)
+    a.bind(one)
+    dp1_g32(mut a, 0, 8, false)
+    a.vsaddlv4s(8, 8)
+    a.str_d(8, 2, 0)
+    a.alu_ri("add", 9, 9, 32)
+    a.alu_ri("add", 1, 1, 64)
+    a.alu_ri("add", 2, 2, 8)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, one)
+    a.bind(next)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, fastrow)
+    a.ret()

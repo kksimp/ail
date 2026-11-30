@@ -4,8 +4,8 @@
 ## The native TLS 1.3 client (ADR 0836, ADR 0852), a port of
 ## 77592931:bootstrap/src/net/tls/{record,client}.rs with its messages: the record
 ## layer, the handshake with the certificate checks of tls_verify.ail, and the
-## post-handshake messages. One suite (TLS_CHACHA20_POLY1305_SHA256), X25519
-## only, no HelloRetryRequest, no resumption. A connection's state hangs off
+## post-handshake messages. Suites TLS_CHACHA20_POLY1305_SHA256 (and the AES-GCM ones), key
+## exchange X25519, or secp256r1 after a HelloRetryRequest. A connection's state hangs off
 ## its socket object (`NET_TLS`); net.ail reads and writes through
 ## `tc_read` and `tc_write` when it is set. Errors are codes: 0 is good, a
 ## negative `errno` is an I/O failure, and `TC_ERR - kind` (kind 0 protocol,
@@ -41,7 +41,18 @@ TS_RAK := 352
 TS_WAK := 360
 TS_ALPN := 368
 TS_ALPNO := 376
-TS_BYTES := 384
+# 1 on a connection a server accepted (tls_server.ail), else 0.
+TS_ROLE := 384
+# A client's resumption secret, and the key its session tickets are cached under (ADR 1339).
+TS_RES := 392
+TS_KEY := 400
+# The write lock word (ADR 1342): a record is sealed with the write key and sequence number and
+# written under it, and a KeyUpdate answer switches the key under it, so tasks never interleave.
+TS_WLK := 440
+TS_BYTES := 448
+
+# Global slot 71: the cache of session tickets (tr_cache, ADR 1339).
+TLS_TICKETS := 71
 
 # Global slot 42: the cache of trusted roots (tc_cached_roots).
 TLS_ROOTS := 42
@@ -77,13 +88,18 @@ fn tc_hex(v int, digits int) str
         sh -= 4
     sb_str()
 
-## Fail with `msg`: kind 0 is a protocol failure, 1 a certificate failure.
+## Fail with `msg`: kind 0 is a protocol failure, 1 a certificate failure, 2
+## (a server's) a client that didn't speak TLS at all.
 fn tc_err(st int, kind int, msg str) int
     store64(st + TS_MSG, str_addr(msg))
     TC_ERR - kind
 
+## Who is at the other end of the connection, for messages.
+fn tc_peer(st int) str
+    if load64(st + TS_ROLE) == 1 then "the client" else "the server"
+
 fn tc_bad(st int, what str) int
-    tc_err(st, 0, "the server sent a malformed {what} (decode_error)")
+    tc_err(st, 0, "{tc_peer(st)} sent a malformed {what} (decode_error)")
 
 fn tc_alert_name(code int) str
     if code == 0
@@ -145,9 +161,13 @@ fn tc_alert_name(code int) str
 ## The error for an alert record body `[level, code]` during the handshake.
 fn tc_alert(st int, p int, n int) int
     if n != 2
-        return tc_err(st, 0, "the server sent a malformed alert")
+        return tc_err(st, 0, "{tc_peer(st)} sent a malformed alert")
     code := load8(p + 1)
     name := tc_alert_name(code)
+    if load64(st + TS_ROLE) == 1
+        if code == 0 or code == 90
+            return tc_err(st, 0, "the client closed the connection during the handshake")
+        return tc_err(st, 0, "the client refused the handshake: alert {name} ({code})")
     if code == 0
         return tc_err(st, 0, "the server closed the connection during the handshake")
     if code == 70
@@ -261,12 +281,18 @@ fn tc_read_record(o int) int
     if r == 1
         return 1
     if r == 2
-        return tc_err(st, 0, "the server closed the connection during the TLS exchange")
+        return tc_err(st, 0, "{tc_peer(st)} closed the connection during the TLS exchange")
     if r < 0
         return r
     ty := load8(hdr)
     len := tc_r16(hdr + 3)
     if load8(hdr + 1) != 3
+        if load64(st + TS_ROLE) == 1
+            return tc_err(
+                st,
+                2,
+                "the client didn't speak TLS (its first bytes were {tc_hex2(load8(hdr))} {tc_hex2(load8(hdr + 1))} {tc_hex2(load8(hdr + 2))}); it may be sending `http://` to this TLS port",
+            )
         return tc_err(
             st,
             0,
@@ -275,18 +301,18 @@ fn tc_read_record(o int) int
     protected := load64(st + TS_RON) != 0
     limit := if protected and ty == 23 then TC_REC_MAX else 16384
     if len > limit
-        return tc_err(st, 0, "the server sent a {len}-byte record (record_overflow)")
+        return tc_err(st, 0, "{tc_peer(st)} sent a {len}-byte record (record_overflow)")
     if len > 0
         r2 := tc_raw_read(o, rec, len)
         if r2 == 1 or r2 == 2
-            return tc_err(st, 0, "the server closed the connection during the TLS exchange")
+            return tc_err(st, 0, "{tc_peer(st)} closed the connection during the TLS exchange")
         if r2 < 0
             return r2
     store64(st + TS_TYPE, ty)
     store64(st + TS_PPOS, 0)
     if not protected
         if ty == 23
-            return tc_err(st, 0, "the server sent encrypted data before the keys were agreed")
+            return tc_err(st, 0, "{tc_peer(st)} sent encrypted data before the keys were agreed")
         store64(st + TS_PLAIN, rec)
         store64(st + TS_PLEN, len)
         return 0
@@ -298,22 +324,26 @@ fn tc_read_record(o int) int
         return tc_err(
             st,
             0,
-            "the server sent an unprotected record of type {ty} after the keys were agreed (unexpected_message)",
+            "{tc_peer(st)} sent an unprotected record of type {ty} after the keys were agreed (unexpected_message)",
         )
     nonce := alloc_raw(16, KIND_BYTES)
     seq := load64(st + TS_RSEQ)
     tc_nonce(st + TS_RIV, seq, nonce)
     pbuf := load64(st + TS_PBUF)
     if tc_open(st, nonce, hdr, rec, len, pbuf) != 0
-        return tc_err(st, 0, "a record from the server failed authentication (bad_record_mac)")
+        return tc_err(st, 0, "a record from {tc_peer(st)} failed authentication (bad_record_mac)")
     store64(st + TS_RSEQ, seq + 1)
     mut end := len - 16
     while end > 0 and load8(pbuf + end - 1) == 0
         end -= 1
     if end == 0
-        return tc_err(st, 0, "the server sent a record with no content type (unexpected_message)")
+        return tc_err(
+            st,
+            0,
+            "{tc_peer(st)} sent a record with no content type (unexpected_message)",
+        )
     if end - 1 > 16384
-        return tc_err(st, 0, "the server sent an oversized record (record_overflow)")
+        return tc_err(st, 0, "{tc_peer(st)} sent an oversized record (record_overflow)")
     store64(st + TS_TYPE, load8(pbuf + end - 1))
     store64(st + TS_PLAIN, pbuf)
     store64(st + TS_PLEN, end - 1)
@@ -324,7 +354,56 @@ fn tc_hex2(v int) str
     s.slice(2, 4)
 
 ## Write `n` bytes at `p` as records of type `ty`.
+## Take the write lock of the connection state `st`: a futex mutex that sleeps in slices, so a task
+## on a deterministic schedule gives the turn away instead of blocking it.
+fn tc_wlock(st int)
+    w := st + TS_WLK
+    while atomic_cas(w, 0, 1) != 0
+        if det_on()
+            det_relax()
+        else
+            futex_wait_timed(w, 1, 20)
+
+fn tc_wunlock(st int)
+    w := st + TS_WLK
+    atomic_store(w, 0)
+    futex_wake(w, 1)
+
 fn tc_write_record(o int, ty int, p int, n int) int
+    st := load64(o + NET_TLS)
+    tc_wlock(st)
+    r := tc_write_record_locked(o, ty, p, n)
+    tc_wunlock(st)
+    r
+
+## Say goodbye before the socket of `o` closes (RFC 8446, 6.1): a `close_notify` alert under the write keys,
+## so the peer can tell an ended stream from a cut one. One send and no waiting: a peer that isn't reading, or
+## has gone, is closed on as before. Nothing is sent before the keys are on or on a closed socket.
+fn tc_bye(o int)
+    st := load64(o + NET_TLS)
+    fd := load64(o + NET_FD)
+    if st == 0 or fd < 0 or load64(st + TS_WON) == 0
+        return
+    tc_wlock(st)
+    inner := alloc_raw(8, KIND_BYTES)
+    store8(inner, 1)
+    store8(inner + 1, 0)
+    store8(inner + 2, 21)
+    out := alloc_raw(64, KIND_BYTES)
+    store8(out, 23)
+    store8(out + 1, 3)
+    store8(out + 2, 3)
+    tc_w16(out, 3, 19)
+    nonce := alloc_raw(16, KIND_BYTES)
+    seq := load64(st + TS_WSEQ)
+    tc_nonce(st + TS_WIV, seq, nonce)
+    tc_seal(st, nonce, out, inner, 3, out + 5)
+    store64(st + TS_WSEQ, seq + 1)
+    net_sys_send(fd, out, 24)
+    tc_wunlock(st)
+
+## `tc_write_record` holding the write lock.
+fn tc_write_record_locked(o int, ty int, p int, n int) int
     st := load64(o + NET_TLS)
     mut done := 0
     mut first := true
@@ -373,13 +452,13 @@ fn tc_msg(o int, ccs bool) int
         if n >= 4
             len := tc_r24(hs + 1)
             if len > 131072
-                return tc_err(st, 0, "the server sent a {len}-byte handshake message")
+                return tc_err(st, 0, "{tc_peer(st)} sent a {len}-byte handshake message")
             if n >= 4 + len
                 store64(st + TS_MLEN, 4 + len)
                 return 0
         r := tc_read_record(o)
         if r == 1
-            return tc_err(st, 0, "the server closed the connection during the TLS exchange")
+            return tc_err(st, 0, "{tc_peer(st)} closed the connection during the TLS exchange")
         if r != 0
             return r
         ty := load64(st + TS_TYPE)
@@ -387,7 +466,7 @@ fn tc_msg(o int, ccs bool) int
         pp := load64(st + TS_PLAIN)
         if ty == 22 and pl > 0
             if n + pl > TC_HS_MAX
-                return tc_err(st, 0, "the server sent too much handshake data")
+                return tc_err(st, 0, "{tc_peer(st)} sent too much handshake data")
             copy_bytes(hs + n, pp, pl)
             store64(st + TS_HSN, n + pl)
         elif ty == 20 and ccs and pl == 1 and load8(pp) == 1
@@ -398,7 +477,7 @@ fn tc_msg(o int, ccs bool) int
             return tc_err(
                 st,
                 0,
-                "the server sent a record of type {ty} in the middle of the handshake (unexpected_message)",
+                "{tc_peer(st)} sent a record of type {ty} in the middle of the handshake (unexpected_message)",
             )
     0
 
@@ -534,7 +613,17 @@ fn tc_cached_roots(st int) List[List[int]]
 
 # ---- the handshake ----
 
-fn tc_client_hello(ch int, host str, rnd int, pubkey int, cookie int, cookien int, alpn int) int
+fn tc_client_hello(
+    ch int,
+    host str,
+    rnd int,
+    group int,
+    pubkey int,
+    cookie int,
+    cookien int,
+    alpn int,
+    psk int,
+) int
     mut b := 4
     b = tc_w16(ch, b, 771)
     copy_bytes(ch + b, rnd, 32)
@@ -564,9 +653,10 @@ fn tc_client_hello(ch int, host str, rnd int, pubkey int, cookie int, cookien in
     b = tc_w8(ch, b, 2)
     b = tc_w16(ch, b, 772)
     b = tc_w16(ch, b, 10)
+    b = tc_w16(ch, b, 6)
     b = tc_w16(ch, b, 4)
-    b = tc_w16(ch, b, 2)
     b = tc_w16(ch, b, 29)
+    b = tc_w16(ch, b, 23)
     b = tc_w16(ch, b, 13)
     b = tc_w16(ch, b, 18)
     b = tc_w16(ch, b, 16)
@@ -583,19 +673,42 @@ fn tc_client_hello(ch int, host str, rnd int, pubkey int, cookie int, cookien in
         b = tc_w8(ch, b, 8)
         copy_bytes(ch + b, str_addr("http/1.1") + 16, 8)
         b += 8
+    kn := if group == 23 then 65 else 32
     b = tc_w16(ch, b, 51)
-    b = tc_w16(ch, b, 38)
-    b = tc_w16(ch, b, 36)
-    b = tc_w16(ch, b, 29)
-    b = tc_w16(ch, b, 32)
-    copy_bytes(ch + b, pubkey, 32)
-    b += 32
+    b = tc_w16(ch, b, kn + 6)
+    b = tc_w16(ch, b, kn + 4)
+    b = tc_w16(ch, b, group)
+    b = tc_w16(ch, b, kn)
+    copy_bytes(ch + b, pubkey, kn)
+    b += kn
     if cookien > 0
         b = tc_w16(ch, b, 44)
         b = tc_w16(ch, b, cookien + 2)
         b = tc_w16(ch, b, cookien)
         copy_bytes(ch + b, cookie, cookien)
         b += cookien
+    if psk != 0
+        # psk_dhe_ke only, then the ticket and a binder to fill in (RFC 8446
+        # section 4.2.9, 4.2.11); `pre_shared_key` is the last extension.
+        tn := load64(psk + TR_TLEN)
+        phl := tr_hl(psk)
+        age := (time_mono_ms() - load64(psk + TR_ISS) + load64(psk + TR_AGE)).bit_and(4294967295)
+        b = tc_w16(ch, b, 45)
+        b = tc_w16(ch, b, 2)
+        b = tc_w8(ch, b, 1)
+        b = tc_w8(ch, b, 1)
+        b = tc_w16(ch, b, 41)
+        b = tc_w16(ch, b, tn + phl + 11)
+        b = tc_w16(ch, b, tn + 6)
+        b = tc_w16(ch, b, tn)
+        copy_bytes(ch + b, load64(psk + TR_TICKET), tn)
+        b += tn
+        b = tc_w16(ch, b, age.shr(16))
+        b = tc_w16(ch, b, age.bit_and(65535))
+        b = tc_w16(ch, b, phl + 1)
+        b = tc_w8(ch, b, phl)
+        for i in 0..phl
+            b = tc_w8(ch, b, 0)
     tc_w16(ch, ext, b - ext - 2)
     store8(ch, 1)
     store8(ch + 1, 0)
@@ -666,6 +779,14 @@ fn tc_server_hello(st int, p int, n int, sid int, share int, ck int) int
                 copy_bytes(cb, p + off + 2, cn)
                 store64(ck, cb)
                 store64(ck + 8, cn)
+            elif ty == 41 and not retry and load64(ck + 32) == 1
+                if dl != 2 or tc_r16(p + off) != 0
+                    return tc_err(
+                        st,
+                        0,
+                        "the server selected a pre-shared key we didn't offer (illegal_parameter)",
+                    )
+                store64(ck + 32, 2)
             elif ty == 51 and retry
                 seen_k = true
                 if dl != 2
@@ -676,7 +797,7 @@ fn tc_server_hello(st int, p int, n int, sid int, share int, ck int) int
                 if dl < 4
                     return tc_bad(st, "ServerHello extension")
                 group := tc_r16(p + off)
-                if group != 29
+                if group != load64(ck + 24)
                     return tc_err(
                         st,
                         0,
@@ -685,13 +806,13 @@ fn tc_server_hello(st int, p int, n int, sid int, share int, ck int) int
                 kl := tc_r16(p + off + 2)
                 if kl + 4 != dl
                     return tc_bad(st, "ServerHello extension")
-                if kl != 32
+                if kl != (if group == 23 then 65 else 32)
                     return tc_err(
                         st,
                         0,
-                        "the server's X25519 key share has the wrong length (illegal_parameter)",
+                        "the server's key share has the wrong length for group {tc_hex(group, 4)} (illegal_parameter)",
                     )
-                copy_bytes(share, p + off + 4, 32)
+                copy_bytes(share, p + off + 4, kl)
                 have_share = true
             else
                 return tc_err(
@@ -729,6 +850,12 @@ fn tc_server_hello(st int, p int, n int, sid int, share int, ck int) int
         )
     store64(st + TS_SUITE, suite)
     store64(st + TS_HL, if suite == 4866 then 48 else 32)
+    if load64(ck + 32) == 2 and load64(st + TS_HL) != load64(ck + 40)
+        return tc_err(
+            st,
+            0,
+            "the server resumed with a cipher suite of another hash (illegal_parameter)",
+        )
     if retry
         return 1
     if not have_share
@@ -800,14 +927,34 @@ fn tc_connect_alpn(o int, host str, alpn int) int
     for i in 0..4096
         store64(anchor + 8 * i, 0)
     store64(st + TS_ANCHOR, anchor)
+    ckey := "{host}|{str_at(load64(o + NET_PEER))}|{alpn}"
+    store64(st + TS_KEY, str_addr(ckey))
+    mut psk := 0
+    # Kind 4, scanned: the entry holds pointers to the ticket and the key, which a bytes block would
+    # leave to the collector to free mid-handshake (#1739).
+    ent := obj_new(72, 4)
+    if tr_take(ckey, ent)
+        psk = ent
     rnd := alloc_raw(96, KIND_BYTES)
     rr := tc_random(rnd, 96)
     if rr < 0
         return tc_err(st, 0, "no secure random numbers")
     pubkey := alloc_raw(32, KIND_BYTES)
     x25519_base(pubkey, rnd + 64)
-    ch := alloc_raw(900, KIND_BYTES)
-    chn := tc_client_hello(ch, host, rnd, pubkey, 0, 0, alpn)
+    ch := alloc_raw(900 + (if psk != 0 then load64(psk + TR_TLEN) + 128 else 0), KIND_BYTES)
+    chn := tc_client_hello(ch, host, rnd, 29, pubkey, 0, 0, alpn, psk)
+    if psk != 0
+        # The binder: an HMAC over the hello up to the binders (section 4.2.11.2).
+        phl := tr_hl(psk)
+        z := alloc_raw(128, KIND_BYTES)
+        for i in 0..16
+            store64(z + 8 * i, 0)
+        bsec := alloc_raw(256, KIND_BYTES)
+        kdh_extract(phl, z, 0, load64(psk + TR_PSK), phl, bsec)
+        kdh_hash(phl, z, 0, bsec + 64)
+        kdh_derive_secret(phl, bsec, "res binder", bsec + 64, bsec + 128)
+        kdh_hash(phl, ch, chn - 3 - phl, bsec + 192)
+        tc_finished(phl, bsec + 128, bsec + 192, ch + chn - phl)
     w := tc_write_record(o, 22, ch, chn)
     if w < 0
         return w
@@ -821,10 +968,19 @@ fn tc_connect_alpn(o int, host str, alpn int) int
     e = tc_expect(st, 2, "ServerHello")
     if e != 0
         return e
-    peer := alloc_raw(32, KIND_BYTES)
-    ck := alloc_raw(32, KIND_BYTES)
-    for i in 0..4
+    peer := alloc_raw(72, KIND_BYTES)
+    ck := alloc_raw(48, KIND_BYTES)
+    for i in 0..6
         store64(ck + 8 * i, 0)
+    # ck + 32: 1 once a ticket was offered, 2 when the server chose it; ck + 40: its hash length.
+    if psk != 0
+        store64(ck + 32, 1)
+        store64(ck + 40, tr_hl(psk))
+    # The group whose share the ServerHello may choose: X25519 first, and
+    # secp256r1 after a HelloRetryRequest asks for it (RFC 8446 section 4.2.8).
+    store64(ck + 24, 29)
+    mut group := 29
+    mut p256sec := 0
     e = tc_server_hello(st, hs + 4, load64(st + TS_MLEN) - 4, rnd + 32, peer, ck)
     if e < 0
         return e
@@ -838,13 +994,13 @@ fn tc_connect_alpn(o int, host str, alpn int) int
                 0,
                 "the server asked again for X25519, which was already offered (illegal_parameter)",
             )
-        if asked != 0
+        if asked != 0 and asked != 23
             return tc_err(
                 st,
                 0,
-                "the server requires key exchange group {tc_hex(asked, 4)}; AIL's TLS supports only X25519",
+                "the server requires key exchange group {tc_hex(asked, 4)}; AIL's TLS supports only X25519 and secp256r1",
             )
-        if load64(ck + 8) == 0
+        if asked == 0 and load64(ck + 8) == 0
             return tc_err(
                 st,
                 0,
@@ -866,8 +1022,25 @@ fn tc_connect_alpn(o int, host str, alpn int) int
         if e != 0
             return e
         tc_drop(st)
-        ch2 := alloc_raw(900 + load64(ck + 8), KIND_BYTES)
-        ch2n := tc_client_hello(ch2, host, rnd, pubkey, load64(ck), load64(ck + 8), alpn)
+        mut share2 := pubkey
+        if asked == 23
+            # A fresh P-256 key (1 <= x < n; a draw outside has odds of 2^-32).
+            p256sec = alloc_raw(32, KIND_BYTES)
+            copy_bytes(p256sec, rnd + 64, 32)
+            while not p256_secret_ok(p256sec)
+                if tc_random(p256sec, 32) < 0
+                    return tc_err(st, 0, "no secure random numbers")
+            share2 = alloc_raw(72, KIND_BYTES)
+            p256_public_raw(share2, p256sec)
+            group = 23
+        ck_cookie := load64(ck)
+        ck_cookien := load64(ck + 8)
+        store64(ck + 16, 0)
+        store64(ck + 24, group)
+        # A ticket is not offered again after a HelloRetryRequest.
+        store64(ck + 32, 0)
+        ch2 := alloc_raw(1000 + ck_cookien, KIND_BYTES)
+        ch2n := tc_client_hello(ch2, host, rnd, group, share2, ck_cookie, ck_cookien, alpn, 0)
         w = tc_write_record(o, 22, ch2, ch2n)
         if w < 0
             return w
@@ -896,13 +1069,17 @@ fn tc_connect_alpn(o int, host str, alpn int) int
         return e
     tc_drop(st)
     shared := alloc_raw(32, KIND_BYTES)
-    x25519_raw(shared, rnd + 64, peer)
-    mut zero := true
-    for i in 0..32
-        if load8(shared + i) != 0
-            zero = false
-    if zero
-        return tc_err(st, 0, "the server's X25519 key share is invalid (illegal_parameter)")
+    if group == 23
+        if not p256_ecdh_raw(shared, p256sec, peer)
+            return tc_err(st, 0, "the server's secp256r1 key share is invalid (illegal_parameter)")
+    else
+        x25519_raw(shared, rnd + 64, peer)
+        mut zero := true
+        for i in 0..32
+            if load8(shared + i) != 0
+                zero = false
+        if zero
+            return tc_err(st, 0, "the server's X25519 key share is invalid (illegal_parameter)")
     if load64(st + TS_HSN) != 0
         return tc_err(
             st,
@@ -918,7 +1095,11 @@ fn tc_connect_alpn(o int, host str, alpn int) int
     eh := sec + 320
     kdh_hash(hl, zeros, 0, eh)
     early := sec
-    kdh_extract(hl, zeros, 0, zeros, hl, early)
+    resumed := load64(ck + 32) == 2
+    if resumed
+        kdh_extract(hl, zeros, 0, load64(psk + TR_PSK), hl, early)
+    else
+        kdh_extract(hl, zeros, 0, zeros, hl, early)
     derived := sec + 64
     kdh_derive_secret(hl, early, "derived", eh, derived)
     hsec := sec + 128
@@ -953,115 +1134,120 @@ fn tc_connect_alpn(o int, host str, alpn int) int
         return e
     mut ctxn := -1
     ctx := alloc_raw(264, KIND_BYTES)
-    if load8(hs) == 13
+    if not resumed
+        if load8(hs) == 13
+            m = load64(st + TS_MLEN)
+            ctxn = load8(hs + 4)
+            if m < 5 or 5 + ctxn > m
+                return tc_bad(st, "CertificateRequest")
+            copy_bytes(ctx, hs + 5, ctxn)
+            e = tc_tr_add(st, hs, m)
+            if e != 0
+                return e
+            tc_drop(st)
+            e = tc_msg(o, true)
+            if e != 0
+                return e
+        e = tc_expect(st, 11, "Certificate")
+        if e != 0
+            return e
         m = load64(st + TS_MLEN)
-        ctxn = load8(hs + 4)
-        if m < 5 or 5 + ctxn > m
-            return tc_bad(st, "CertificateRequest")
-        copy_bytes(ctx, hs + 5, ctxn)
+        # Certificate: context, then a list of (cert, extensions).
+        if m < 8
+            return tc_bad(st, "Certificate")
+        cl := load8(hs + 4)
+        if cl != 0
+            return tc_err(
+                st,
+                0,
+                "the server's Certificate has a request context (illegal_parameter)",
+            )
+        if m < 8 or tc_r24(hs + 5) + 8 != m
+            return tc_bad(st, "Certificate")
+        copy := alloc_raw(m + 8, KIND_BYTES)
+        copy_bytes(copy, hs, m)
+        store64(anchor + 8 * 4095, copy)
+        mut chain := List[List[int]]()
+        mut off := 8
+        while off < m
+            if off + 3 > m
+                return tc_bad(st, "Certificate")
+            dn := tc_r24(copy + off)
+            off += 3
+            if off + dn + 2 > m
+                return tc_bad(st, "Certificate")
+            if dn == 0
+                return tc_err(st, 0, "the server sent an empty certificate (decode_error)")
+            xl := tc_r16(copy + off + dn)
+            chain.push([copy + off, dn])
+            off += dn + 2 + xl
+            if off > m
+                return tc_bad(st, "Certificate")
+        if chain.len() == 0
+            return tc_err(st, 1, "the server sent no certificate")
         e = tc_tr_add(st, hs, m)
         if e != 0
             return e
         tc_drop(st)
+
         e = tc_msg(o, true)
         if e != 0
             return e
-    e = tc_expect(st, 11, "Certificate")
-    if e != 0
-        return e
-    m = load64(st + TS_MLEN)
-    # Certificate: context, then a list of (cert, extensions).
-    if m < 8
-        return tc_bad(st, "Certificate")
-    cl := load8(hs + 4)
-    if cl != 0
-        return tc_err(st, 0, "the server's Certificate has a request context (illegal_parameter)")
-    if m < 8 or tc_r24(hs + 5) + 8 != m
-        return tc_bad(st, "Certificate")
-    copy := alloc_raw(m + 8, KIND_BYTES)
-    copy_bytes(copy, hs, m)
-    store64(anchor + 8 * 4095, copy)
-    mut chain := List[List[int]]()
-    mut off := 8
-    while off < m
-        if off + 3 > m
-            return tc_bad(st, "Certificate")
-        dn := tc_r24(copy + off)
-        off += 3
-        if off + dn + 2 > m
-            return tc_bad(st, "Certificate")
-        if dn == 0
-            return tc_err(st, 0, "the server sent an empty certificate (decode_error)")
-        xl := tc_r16(copy + off + dn)
-        chain.push([copy + off, dn])
-        off += dn + 2 + xl
-        if off > m
-            return tc_bad(st, "Certificate")
-    if chain.len() == 0
-        return tc_err(st, 1, "the server sent no certificate")
-    e = tc_tr_add(st, hs, m)
-    if e != 0
-        return e
-    tc_drop(st)
-
-    e = tc_msg(o, true)
-    if e != 0
-        return e
-    e = tc_expect(st, 15, "CertificateVerify")
-    if e != 0
-        return e
-    m = load64(st + TS_MLEN)
-    if m < 8
-        return tc_bad(st, "CertificateVerify")
-    scheme := tc_r16(hs + 4)
-    sl := tc_r16(hs + 6)
-    if sl + 8 != m
-        return tc_bad(st, "CertificateVerify")
-    sig := alloc_raw(sl + 8, KIND_BYTES)
-    copy_bytes(sig, hs + 8, sl)
-    alg := tc_scheme_alg(scheme)
-    if alg == 0
-        return tc_err(
-            st,
-            0,
-            "the server signed with scheme {tc_hex(scheme, 4)}, which wasn't offered (illegal_parameter)",
-        )
-    signed := alloc_raw(192, KIND_BYTES)
-    for i in 0..64
-        store8(signed + i, 32)
-    copy_bytes(signed + 64, str_addr("TLS 1.3, server CertificateVerify") + 16, 33)
-    store8(signed + 97, 0)
-    tc_tr_hash(st, signed + 98)
-    signedn := 98 + hl
-    roots := tc_cached_roots(st)
-    if load64(st + TS_MSG) != 0
-        return TC_ERR - 1
-    verdict := tv_chain(chain, roots, host, time_now_ms() / 1000)
-    if verdict != ""
-        return tc_err(st, 1, verdict)
-    leaf := x_parse(chain[0][0], chain[0][1])
-    if alg >= 7
-        want := if alg == 7 then 0 else 1
-        if leaf[X_KT] != 2 or leaf[X_CURVE] != want
+        e = tc_expect(st, 15, "CertificateVerify")
+        if e != 0
+            return e
+        m = load64(st + TS_MLEN)
+        if m < 8
+            return tc_bad(st, "CertificateVerify")
+        scheme := tc_r16(hs + 4)
+        sl := tc_r16(hs + 6)
+        if sl + 8 != m
+            return tc_bad(st, "CertificateVerify")
+        sig := alloc_raw(sl + 8, KIND_BYTES)
+        copy_bytes(sig, hs + 8, sl)
+        alg := tc_scheme_alg(scheme)
+        if alg == 0
+            return tc_err(
+                st,
+                0,
+                "the server signed with scheme {tc_hex(scheme, 4)}, which wasn't offered (illegal_parameter)",
+            )
+        signed := alloc_raw(192, KIND_BYTES)
+        for i in 0..64
+            store8(signed + i, 32)
+        copy_bytes(signed + 64, str_addr("TLS 1.3, server CertificateVerify") + 16, 33)
+        store8(signed + 97, 0)
+        tc_tr_hash(st, signed + 98)
+        signedn := 98 + hl
+        roots := tc_cached_roots(st)
+        if load64(st + TS_MSG) != 0
+            return TC_ERR - 1
+        verdict := tv_chain(chain, roots, host, time_now_ms() / 1000)
+        if verdict != ""
+            return tc_err(st, 1, verdict)
+        leaf := x_parse(chain[0][0], chain[0][1])
+        if alg >= 7
+            want := if alg == 7 then 0 else 1
+            if leaf[X_KT] != 2 or leaf[X_CURVE] != want
+                return tc_err(
+                    st,
+                    1,
+                    "the server signed with scheme {tc_hex(scheme, 4)}, which doesn't match its certificate's key",
+                )
+        if not x_verify(leaf, alg, signed, signedn, sig, sl)
             return tc_err(
                 st,
                 1,
-                "the server signed with scheme {tc_hex(scheme, 4)}, which doesn't match its certificate's key",
+                "the server's handshake signature doesn't match its certificate (decrypt_error)",
             )
-    if not x_verify(leaf, alg, signed, signedn, sig, sl)
-        return tc_err(
-            st,
-            1,
-            "the server's handshake signature doesn't match its certificate (decrypt_error)",
-        )
-    e = tc_tr_add(st, hs, m)
-    if e != 0
-        return e
-    tc_drop(st)
+        e = tc_tr_add(st, hs, m)
+        if e != 0
+            return e
+        tc_drop(st)
 
-    e = tc_msg(o, true)
-    if e != 0
-        return e
+        e = tc_msg(o, true)
+        if e != 0
+            return e
     e = tc_expect(st, 20, "Finished")
     if e != 0
         return e
@@ -1128,10 +1314,19 @@ fn tc_connect_alpn(o int, host str, alpn int) int
     w = tc_write_record(o, 22, fin, 4 + hl)
     if w < 0
         return w
+    e = tc_tr_add(st, fin, 4 + hl)
+    if e != 0
+        return e
+    tc_tr_hash(st, th)
+    res := alloc_raw(64, KIND_BYTES)
+    kdh_derive_secret(hl, master, "res master", th, res)
+    store64(st + TS_RES, res)
     tc_set_keys(st, true, s_ap)
     tc_set_keys(st, false, c_ap)
+    net_count(if resumed then NS_TLS_RESUMED else NS_TLS_FULL, 1)
+    net_debug("tls: {host} {if resumed then "resumed" else "full"} handshake")
     # Keep the certificate bytes, roots and secrets alive to here.
-    if load8(copy) + load8(sec) + load8(anchor) < 0
+    if load8(sec) + load8(anchor) < 0
         return -1
     0
 
@@ -1161,7 +1356,7 @@ fn tc_read(o int, p int, n int) int
             continue
         if ty == 21
             if load64(st + TS_PLEN) != 2
-                return tc_err(st, 0, "the server sent a malformed alert")
+                return tc_err(st, 0, "{tc_peer(st)} sent a malformed alert")
             return tc_alert_app(st, load64(st + TS_PLAIN))
         if ty == 22
             e := tc_post(o)
@@ -1172,7 +1367,7 @@ fn tc_read(o int, p int, n int) int
         return tc_err(
             st,
             0,
-            "the server sent a record of type {ty} after the handshake (unexpected_message)",
+            "{tc_peer(st)} sent a record of type {ty} after the handshake (unexpected_message)",
         )
     0
 
@@ -1182,7 +1377,7 @@ fn tc_alert_app(st int, p int) int
     if code == 0
         store64(st + TS_CLOSED, 1)
         return 0
-    tc_err(st, 0, "the server sent the alert {tc_alert_name(code)} ({code})")
+    tc_err(st, 0, "{tc_peer(st)} sent the alert {tc_alert_name(code)} ({code})")
 
 ## Process the handshake data of the record just read: tickets are ignored,
 ## a KeyUpdate rolls the read keys (and ours when asked).
@@ -1192,13 +1387,13 @@ fn tc_post(o int) int
     n0 := load64(st + TS_HSN)
     pl := load64(st + TS_PLEN)
     if n0 + pl > TC_HS_MAX
-        return tc_err(st, 0, "the server sent an oversized post-handshake message")
+        return tc_err(st, 0, "{tc_peer(st)} sent an oversized post-handshake message")
     copy_bytes(hs + n0, load64(st + TS_PLAIN), pl)
     store64(st + TS_HSN, n0 + pl)
     while load64(st + TS_HSN) >= 4
         len := tc_r24(hs + 1)
         if len > 131072
-            return tc_err(st, 0, "the server sent an oversized post-handshake message")
+            return tc_err(st, 0, "{tc_peer(st)} sent an oversized post-handshake message")
         if load64(st + TS_HSN) < 4 + len
             return 0
         store64(st + TS_MLEN, 4 + len)
@@ -1207,7 +1402,7 @@ fn tc_post(o int) int
             if load64(st + TS_HSN) != 4 + len
                 return tc_err(st, 0, "a KeyUpdate spanned a key change (unexpected_message)")
             if len != 1 or load8(hs + 4) > 1
-                return tc_err(st, 0, "the server sent a malformed KeyUpdate (decode_error)")
+                return tc_err(st, 0, "{tc_peer(st)} sent a malformed KeyUpdate (decode_error)")
             asked := load8(hs + 4) == 1
             hl := load64(st + TS_HL)
             nx := alloc_raw(64, KIND_BYTES)
@@ -1220,19 +1415,145 @@ fn tc_post(o int) int
                 store8(ku + 2, 0)
                 store8(ku + 3, 1)
                 store8(ku + 4, 0)
-                w := tc_write_record(o, 22, ku, 5)
+                # The answer and our key change go out as one step: a writer's record
+                # never falls between them (ADR 1342).
+                tc_wlock(st)
+                w := tc_write_record_locked(o, 22, ku, 5)
+                if w >= 0
+                    kdh_expand_label(hl, st + TS_WSEC, "traffic upd", 0, 0, hl, nx)
+                    tc_set_keys(st, false, nx)
+                tc_wunlock(st)
                 if w < 0
                     return w
-                kdh_expand_label(hl, st + TS_WSEC, "traffic upd", 0, 0, hl, nx)
-                tc_set_keys(st, false, nx)
-        elif ty != 4
+        elif ty == 4
+            if load64(st + TS_ROLE) == 0
+                tc_ticket(st, hs + 4, len)
+        else
             return tc_err(
                 st,
                 0,
-                "the server sent handshake message {ty} after the handshake (unexpected_message)",
+                "{tc_peer(st)} sent handshake message {ty} after the handshake (unexpected_message)",
             )
         tc_drop(st)
     0
 
 fn tc_write(o int, p int, n int) int
     tc_write_record(o, 23, p, n)
+
+# ---- session tickets (std.tls.5, ADR 1339, RFC 8446 section 4.6.1) ----
+#
+# The cache is one object in global slot 71: a lock word, a count, then up to
+# TR_MAX entries of eight words. A ticket is used once (taken out); the server
+# sends fresh ones on every connection.
+
+TR_KEY := 0
+TR_SUITE := 8
+TR_AGE := 16
+TR_EXP := 24
+TR_ISS := 32
+TR_TICKET := 40
+TR_TLEN := 48
+TR_PSK := 56
+TR_MAX := 16
+TR_PER_KEY := 2
+TR_LIFE_MAX := 604800
+
+fn tr_hl(e int) int
+    if load64(e + TR_SUITE) == 4866
+        return 48
+    32
+
+fn tr_cache() int
+    p := load64(global(TLS_TICKETS))
+    if p == 0
+        q := obj_new(16 + 64 * TR_MAX, 4)
+        atomic_cas(global(TLS_TICKETS), 0, q)
+        p = load64(global(TLS_TICKETS))
+    p
+
+## Forget entry `i` of the cache `p`. Holding the lock.
+fn tr_forget(p int, i int)
+    n := load64(p + 8)
+    for j in i..n - 1
+        copy_bytes(p + 16 + 64 * j, p + 16 + 64 * (j + 1), 64)
+    store64(p + 8, n - 1)
+
+## Keep a ticket for `key`, the oldest of the origin going when it has
+## `TR_PER_KEY` already.
+fn tr_put(key str, suite int, age_add int, life_ms int, ticket int, tn int, psk int)
+    p := tr_cache()
+    now := time_mono_ms()
+    lock(p)
+    mut same := 0
+    mut first := -1
+    mut i := 0
+    while i < load64(p + 8)
+        e := p + 16 + 64 * i
+        if now >= load64(e + TR_EXP)
+            tr_forget(p, i)
+        else
+            if str_at(load64(e + TR_KEY)) == key
+                same += 1
+                if first < 0
+                    first = i
+            i += 1
+    if same >= TR_PER_KEY
+        tr_forget(p, first)
+    if load64(p + 8) >= TR_MAX
+        tr_forget(p, 0)
+    n := load64(p + 8)
+    e := p + 16 + 64 * n
+    store64(e + TR_KEY, str_addr(key))
+    store64(e + TR_SUITE, suite)
+    store64(e + TR_AGE, age_add)
+    store64(e + TR_EXP, now + life_ms)
+    store64(e + TR_ISS, now)
+    store64(e + TR_TICKET, ticket)
+    store64(e + TR_TLEN, tn)
+    store64(e + TR_PSK, psk)
+    store64(p + 8, n + 1)
+    unlock(p)
+
+## Take the newest unexpired ticket for `key` out of the cache into the eight
+## words at `out`.
+fn tr_take(key str, out int) bool
+    p := tr_cache()
+    now := time_mono_ms()
+    lock(p)
+    mut found := false
+    mut i := load64(p + 8) - 1
+    while i >= 0 and not found
+        e := p + 16 + 64 * i
+        if now >= load64(e + TR_EXP)
+            tr_forget(p, i)
+        elif str_at(load64(e + TR_KEY)) == key
+            copy_bytes(out, e, 64)
+            tr_forget(p, i)
+            found = true
+        i -= 1
+    unlock(p)
+    found
+
+## A NewSessionTicket of `n` bytes at `p` (the message with its header):
+## keep it with the pre-shared key it names. A malformed one is ignored.
+fn tc_ticket(st int, p int, n int)
+    res := load64(st + TS_RES)
+    key := load64(st + TS_KEY)
+    if res == 0 or key == 0 or n < 9
+        return
+    mut life := tc_r16(p) * 65536 + tc_r16(p + 2)
+    age := tc_r16(p + 4) * 65536 + tc_r16(p + 6)
+    nl := load8(p + 8)
+    if 9 + nl + 2 > n
+        return
+    tn := tc_r16(p + 9 + nl)
+    if tn == 0 or 11 + nl + tn > n or life == 0
+        return
+    hl := load64(st + TS_HL)
+    psk := alloc_raw(64, KIND_BYTES)
+    kdh_expand_label(hl, res, "resumption", p + 9, nl, hl, psk)
+    t := alloc_raw(tn + 8, KIND_BYTES)
+    copy_bytes(t, p + 11 + nl, tn)
+    if life > TR_LIFE_MAX
+        life = TR_LIFE_MAX
+    tr_put(str_at(key), load64(st + TS_SUITE), age, life * 1000, t, tn, psk)

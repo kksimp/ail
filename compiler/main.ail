@@ -41,6 +41,7 @@ use doctor
 use explain
 use load
 use mir
+use msl
 use obj
 use pkg
 use scaffold
@@ -136,6 +137,8 @@ fn main() !
                 print(aug.text)
                 print(aug.origin)
         "explain" =>
+            if args.len() > 1 and args[1] == "--lanes"
+                io.exit(lanes_command(args[2..]))
             io.exit(explain.command(args[1..]))
         "perf" =>
             io.exit(perf_command(args[1..]))
@@ -178,6 +181,8 @@ fn main() !
             check_cmd(args[1..])
         "pkg" =>
             io.exit(pkg.command(args[1..]))
+        "gpu-msl" =>
+            io.exit(msl.command(args[1..]))
         "header" =>
             io.exit(load.header_command(args[1..], path.join(path.dir(compiler_dir()), "std")))
         "effects" =>
@@ -230,7 +235,7 @@ fn main() !
             for path in args[6..]
                 print("== {path}")
                 rt := runtime_with(args[1], path, args[3], args[4])?
-                print(executable_hex(lower_file(path, rt, args[5])?, path, args[2]))
+                print(build_hex(path, rt, args[5], args[2])?)
         "test" | "task" | "try" | "mcp" | "lsp" | "sanitize" | "leak" | "infer" | "merge" | "selftest" | "version" =>
             # tool.path.2: these are programs the launcher runs; the compiler binary alone has none of them.
             io.eprint(STANDALONE_HELP.replace("CMD", args[0]))
@@ -284,6 +289,28 @@ fn standalone(args List[str])
     if out.err != ""
         io.eprint(chop(out.err))
     io.exit(out.status)
+
+## `ail explain --lanes FILE` (std.lane.13, ADR 1332): the lane values of FILE that stayed structs, and why.
+fn lanes_command(rest List[str]) int
+    if rest.len() != 1 or rest[0].starts_with("-")
+        io.eprint("usage: ail explain --lanes FILE")
+        return 2
+    file := rest[0]
+    dir := compiler_dir()
+    std := path.join(path.dir(dir), "std")
+    rt := runtime_with(path.join(dir, "rt/native"), file, "0", "0") else err
+        io.eprint("error[native.build.3]: can't read the runtime: {err}")
+        return 2
+    m := lower_file(file, rt, std) else err
+        io.eprint("error[native.build.3]: {err}")
+        return 1
+    lines := mir.lane_report(m)
+    print("lanes ({file})")
+    if lines.is_empty()
+        print("  every lane value is in a vector register")
+    for l in lines
+        print(l)
+    0
 
 PERF_USAGE := "usage: ail perf FILE [ARGS...] | ail perf --explain FN FILE"
 
@@ -559,6 +586,20 @@ fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool)
         io.exit(2)
         return
     write_exe(exe, out, target)
+
+## The executable of the program at `path` as hex, with its start-up image when the build may keep one
+## (ADR 1191), as `compile_fresh` makes it: `build-many` gives the bytes `ail build` gives (ADR 0814).
+fn build_hex(path str, rt ast.Program?, std str, target str) !str
+    mode := if image_on(target) then mir.IMAGE_ON else ""
+    m := lower_file_mode(path, rt, std, "", mode)?
+    if not m.notes.contains(IMAGE_NOTE)
+        return executable_hex(m, path, target)
+    name := path.split("/").last() else path
+    ident := name.replace(".ail", "")
+    code := a64.generate(m, a64.MACOS)
+    image := image_make(code, ident)
+    list := if image.len() > 0 then obj.macho_with(code, ident, image) else obj.macho(code, ident)
+    obj.hex(list)
 
 ## The note the lowering leaves when the program can write a start-up image (`mir.IMAGE_ON`).
 IMAGE_NOTE := "image\tdump"
@@ -899,7 +940,10 @@ fn lower_file_mode(path_arg str, rt ast.Program?, std str, over str, mode str) !
         ].len() > 0
             # The implicit imports (std.use.4) are not in the text: keep them.
             kept_uses := [u for u in srcs[i].prog.uses if load.is_implicit_use(u)]
-            srcs[i] = parse_with(srcs[i].module, srcs[i].path, srcs[i].text, generics)
+            mut implicit := Set[str]()
+            for u in kept_uses
+                implicit.add(if a := u.alias then a.name else u.path[u.path.len() - 1].name)
+            srcs[i] = parse_aliased(srcs[i].module, srcs[i].path, srcs[i].text, generics, implicit)
             srcs[i].prog.uses.extend(kept_uses)
     # Imports name modules by their place in the program (`shapes` in package
     # `geo` is `geo.shapes`), keeping the name the file uses for them.
@@ -959,7 +1003,7 @@ fn lower_file_mode(path_arg str, rt ast.Program?, std str, over str, mode str) !
         # `ail perf --explain` reads its own lines (tool.perf.1).
         if not note.starts_with("perf\t") and note != IMAGE_NOTE
             io.eprint(note)
-    m
+    mir.lane_probes(m)
 
 ## Source bytes past which the loop proof is skipped (ADR 0911).
 PROOF_MAX_BYTES := 1500000
@@ -1184,6 +1228,10 @@ fn user_main_renamed(s mir.Source) mir.Source
 ## the generators don't build (the checker reports why).
 fn user_derive_texts(loaded load.Loaded, path_arg str) Map[str, str]
     mut srcs := List[mir.Source]()
+    # ct.derive.1: a job needs a trait with a generator (`@derive(f) trait`). With none in the loaded program
+    # there is nothing to run, and the files are not parsed a second time.
+    if [t for t in loaded.program.traits if t.derive != none].len() == 0
+        return Map[str, str]()
     for k in 0..loaded.program.files.len()
         f := loaded.program.files[k]
         if k < loaded.texts.len() and f.path.ends_with(".ail")
@@ -1287,11 +1335,15 @@ fn parse_text(module str, path str, text str) mir.Source
 PRELUDE_GENERIC := ["load_json", "print_json"]
 
 fn parse_with(module str, path str, text str, names Set[str]) mir.Source
+    parse_aliased(module, path, text, names, Set[str]())
+
+## `parse_with`, knowing the modules the loader imports for the file (std.use.4).
+fn parse_aliased(module str, path str, text str, names Set[str], aliases Set[str]) mir.Source
     lexed := syntax.lex(text)
     mut generic := names
     for n in PRELUDE_GENERIC
         generic.add(n)
-    parsed := syntax.parse_with(lexed.tokens, generic)
+    parsed := syntax.parse_with_aliases(lexed.tokens, generic, aliases)
     mut diags := lexed.diags
     diags.extend(parsed.diags)
     report := syntax.report_text(path, text, diags)
@@ -1345,12 +1397,22 @@ fn cache_dir() str
 ## sorted, for the cache key.
 fn tree_stamp(tag str, root str) str
     mut lines := List[str]()
+    stamp_tree(mut lines, tag, root, 0)
+    lines.join("\n")
+
+## native.build.5: `fs.walk` lists a symbolic link to a directory without following it (std.fs.8), so a
+## module directory linked in from elsewhere is walked here, up to 8 links deep; without it an edit
+## behind the link left the key as it was and the old executable came back.
+fn stamp_tree(mut lines List[str], tag str, root str, depth int)
     files := fs.walk(root) else []
     for f in files.sorted()
         if f.ends_with(".ail")
             text := fs.read_text(f) else continue
             lines.push("{tag} {f} {hash.sha256(text)}")
-    lines.join("\n")
+        elif depth < 8
+            meta := fs.metadata(f) else continue
+            if meta.is_dir
+                stamp_tree(mut lines, tag, f, depth + 1)
 
 ## `--schedule=random` builds atomic operations with switch points (conc.sched.1); the build
 ## cache tells those executables apart. Other builds pay nothing.
@@ -1374,13 +1436,21 @@ fn cache_key(file str, target str, ms str, mb str, attach bool) str
     lock := "{fs.read_text(path.join(root, "ail.lock")) else ""}{fs.read_text(path.join(file, "ail.lock")) else ""}"
     std := path.join(path.dir(dir), "std")
     parts := [
-        "ail-native-cache-3 {target} {ms} {mb} {attach} {file} {sched_points()} {parallel_on()} {env.get("AIL_INSTRUMENT") else ""} {env.get("AIL_SANITIZE") else ""} {env.get("AIL_OPT_OFF") else ""}",
+        "ail-native-cache-3 {target} {ms} {mb} {attach} {file} {sched_points()} {parallel_on()} {env.get("AIL_INSTRUMENT") else ""} {env.get("AIL_SANITIZE") else ""} {env.get("AIL_OPT_OFF") else ""} accel {env.get("AIL_ACCEL") else ""}{env.get("AIL_ACCEL_DENY") else ""}",
         tree_stamp("backend", dir),
         tree_stamp("program", root),
         "lock {hash.sha256(lock)}",
         tree_stamp("std", std),
+        "ail {own_build()}",
     ]
     hash.sha256(parts.join("\n"))
+
+## native.build.5: the build of `ail` itself is in the key, as its executable's size and modification time.
+## Without it the seed's build of the compiler and the build that compiler makes of the same tree had one key,
+## and a stage-2 `ail` (ADR 1208) was the stage-1 bytes from the cache.
+fn own_build() str
+    meta := fs.metadata(env.program()) else return ""
+    "{meta.size} {meta.modified_ms}"
 
 ## A hit refreshes the entry's modification time, so `cache_trim` drops the least recently used entry and not
 ## the oldest stored one (native.build.5). False when the entry can't be touched (best effort).
@@ -1510,6 +1580,9 @@ fn check_cmd(rest List[str])
     mut force_tests := false
     mut fix_rounds := 0
     mut summary := false
+    # `--lib` (the launcher's `ail perf --explain`, tool.perf.1): a file that is a module has no `main`, and
+    # `mod.main.1` is not an error for what is asked about its functions.
+    mut lib := false
     mut deny := List[str]()
     mut allow_given := false
     mut allow_text := ""
@@ -1523,6 +1596,8 @@ fn check_cmd(rest List[str])
             json = true
         elif a == "--fix"
             repair = true
+        elif a == "--lib"
+            lib = true
         elif a == "--no-fix"
             no_fix = true
         elif a == "--no-tests"
@@ -1593,14 +1668,18 @@ fn check_cmd(rest List[str])
         if user.len() > 0
             loaded = load.load_derived(paths[0], std, user) else loaded
     mut found := [load.shown_syntax(d) for d in loaded.diags]
+    # check.tests.1: the tests step keys its tests by the effect sets of this one check.
+    mut fx_sets := List[List[str]]()
     if loaded.diags.len() == 0
         mut program := loaded.program
         if driver
             # unsafe.hw.1: `--unsafe driver` lets the root package reach hardware.
             program.driver_allowed.push("")
+        ck_one := check.analyze_effects(program, deny, summary and not json and not no_tests)
+        fx_sets = ck_one.effects
         found = [
             load.shown_check(d)
-            for d in check.analyze_denying(program, false, deny).report.diags
+            for d in ck_one.report.diags if not (lib and d.rule == "mod.main.1")
         ]
     else
         # gram.rec.4: the checker's errors from the declarations that parsed cleanly.
@@ -1621,6 +1700,8 @@ fn check_cmd(rest List[str])
         again.push("--fix-round")
         check_cmd(again)
         return
+    # check.out.5: warnings located in standard-module files are not the program's own; drop them.
+    found = [d for d in found if not load.std_warning(loaded.program.files, d)]
     # check.out.1: `run`, `build` and `test` check without `--summary`; there the catch-all style warnings
     # (expr.match.3) are one line, and `ail check` keeps their full text. Errors and other warnings are shown as ever.
     mut shown := found
@@ -1648,7 +1729,7 @@ fn check_cmd(rest List[str])
         count := [f for f in loaded.program.fns if f.pos.line < 1073741824].len()
         print("ok {paths[0]}: {count} functions, {n_warn} warnings")
         # check.tests.1 (ADR 1190): the tests with no stored pass run now; a failing test is exit status 1.
-        if not no_tests and checktests.run(loaded, paths[0], force_tests) != 0
+        if not no_tests and checktests.run(loaded, paths[0], force_tests, fx_sets) != 0
             io.exit(1)
     if n_err > 0
         io.exit(2)

@@ -40,9 +40,17 @@ H_PMARK := 31
 ## (`gc_par.ail`). Words 14-23 are taken: the collector saves registers there.
 H_TBLK := 280
 H_HEADS := 32
-H_BUMP := 72
-H_BEND := 112
-H_DIRTY := 152
+H_BUMP := 88
+H_BEND := 144
+H_DIRTY := 200
+## Class numbers 41 to 55 are the leaf classes: the classes 1 to 15 for strings of
+## 232 bytes or fewer (`alloc_str`), in pages of their own whose marks are bytes
+## of a side map (`H_LMAP`) and not header bits, so a collection never reads or
+## writes a live string (mem.gc.7). Each of the four tables has 56 slots.
+LEAF := 40
+## The side map: `LMAP_STRIDE` bytes a page, one a block, 1 once a pointer reached it.
+H_LMAP := 505
+LMAP_STRIDE := 1064
 ## Windows only: the end of the committed part of the heap region. Not in 300-443
 ## (the `AIL_GC_STATS` census tables) or 450 (the leak report's block): the census
 ## once zeroed it, and the next commit then started from address 0.
@@ -58,20 +66,31 @@ H_COMMIT := 500
 # up to 6 apart, either way round, at least 512 bytes from each other there.
 PAGE := 16960
 MAX_SMALL := 8192
+## Blocks above `MAX_SMALL` up to this are mid-size: classes 37-39 (10240,
+## 12288, 14336 bytes), packed in spans of several pages (`mid_pages`) so a
+## block above half a page does not take a whole page. Larger ones are large
+## spans. Mid-size blocks are taken under the allocation lock, never from a
+## thread's cache.
+MID_MAX := 14336
 MIN_THRESH := 33554432
 ## A thread's allocation cache: words laid out as the state block's
 ## `H_HEADS`, `H_BUMP`, `H_BEND`, `H_DIRTY` (and
 ## `H_MARKS` for its mark stack), so the fast path reads either one. 24 cache
 ## lines, so two threads' caches never share one.
-TB_SIZE := 1536
+TB_SIZE := 2048
 ## About this many bytes of a class's shared free list move to a thread's
 ## cache at a time.
 TB_TAKE := 4096
+## The same for a class of more than 256 bytes: a refill takes the lock once for more blocks.
+TB_TAKE_MID := 16384
 
 # Page table tags (low byte): 0 free, 1 small page (bits 8-15 class, 16-31
 # block size, 32-63 reciprocal),
+# 6 small leaf page (as 1, class 41 to 55),
 # 2 first page of a large span (page count), 3 later page of one (the
-# first page's index).
+# first page's index), 4 first page of a mid-size span (bits 8-15 class,
+# 16-31 block size, 32-39 page count), 5 later page of one (the first page's
+# index).
 KIND_STR := 1
 KIND_LIST := 2
 KIND_LDATA := 3
@@ -130,7 +149,7 @@ fn hset(k int, v int)
 
 ## Set up the heap; `top` is the stack address above every frame.
 fn heap_init(top int)
-    m := sys_mmap(4096)
+    m := sys_mmap(8192)
     if m < 0
         fail(1, 0, 0)
     store64(global(HEAP), m)
@@ -152,6 +171,12 @@ fn heap_init(top int)
         fail(1, 0, 0)
     hset(H_PAGES, pages)
     hset(H_PMARK, pages + (size / PAGE + 1) * 8)
+    # Windows commits what it reserves: no leaf pages there (`alloc_str`).
+    if target() != 3
+        lmap := heap_reserve((size / PAGE + 1) * LMAP_STRIDE)
+        if lmap < 0
+            fail(1, 0, 0)
+        hset(H_LMAP, lmap)
     # Windows commits it all now, so the queue starts smaller there.
     mut cap := if target() == 3 then 33554432 else 536870912
     mut marks := heap_reserve(cap)
@@ -172,6 +197,8 @@ fn heap_init(top int)
 # then four per doubling up to 8192 (classes 17-36).
 
 fn class_size(idx int) int
+    if idx > LEAF
+        return (idx - LEAF) * 16
     if idx <= 16
         return idx * 16
     g := (idx - 17) / 4
@@ -179,6 +206,15 @@ fn class_size(idx int) int
     one := 256
     base := one.shl(g)
     base + (j + 1) * (base / 4)
+
+## Pages in one span of mid-size class `idx`: the blocks per span waste under
+## 4% of it (8 of 10240 in 5 pages, 4 of 12288 in 3, 8 of 14336 in 7).
+fn mid_pages(idx int) int
+    if idx == 37
+        return 5
+    if idx == 38
+        return 3
+    7
 
 fn class_of(need int) int
     if need <= 256
@@ -412,6 +448,12 @@ fn alloc_slow(n int, kind int, zero int) int
     # refills its own cache under it (ADR 0599, ADR 0943).
     if load64(global(MULTI)) == 0
         return alloc_locked(n, kind, zero)
+    # A block of a larger class (a list of 64 floats, a task record) comes from the
+    # thread's own cache too, with no lock, once a refill has put some there (conc.par.24, ADR 1348).
+    if n > 232
+        b := tb_mid(n, kind, zero)
+        if b != 0
+            return b
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     mut p := 0
@@ -423,16 +465,79 @@ fn alloc_slow(n int, kind int, zero int) int
     unlock(global(ALLOC_LOCK))
     p
 
+## `alloc_slow` for a string of 232 bytes or fewer (`alloc_str`): from the leaf
+## classes, except under the leak report and the heap checks, which read a mark in
+## every header: there the leaf tables stay empty and every string lands here.
+fn alloc_slow_leaf(n int) int
+    if hs(26) != 0 or hs(LK_STATE) != 0
+        return alloc_slow(n, KIND_STR, 0)
+    if load64(global(MULTI)) == 0
+        return alloc_locked_in(n, KIND_STR, 0, LEAF)
+    lock(global(ALLOC_LOCK))
+    atomic_store(global(ALLOC_OWNER), thread_id())
+    p := tb_alloc_in(n, KIND_STR, 0, LEAF)
+    atomic_store(global(ALLOC_OWNER), 0)
+    unlock(global(ALLOC_LOCK))
+    p
+
+## A string object of `n` payload bytes (kind `KIND_STR`, contents unspecified, as
+## `alloc_raw`). Up to 232 bytes it comes from the leaf classes, so its page is
+## marked in the side map, not in headers (mem.gc.7).
+fn alloc_str(n int) int
+    if n <= 232 and load64(global(LIM_TICK)) == 0 and target() != 3
+        idx := (n + 23).shr(4)
+        csz := idx.shl(4)
+        m := load64(global(HEAP))
+        a := load64(m + 8 * H_ALLOCD) + csz
+        if a <= load64(m + 8 * H_FASTLIM)
+            s := m + (idx + LEAF).shl(3)
+            b := load64(s + 8 * H_HEADS)
+            if b != 0
+                store64(s + 8 * H_HEADS, load64(b + 8))
+                store64(m + 8 * H_ALLOCD, a)
+                store64(b, KIND_STR + n.shl(16))
+                return b + 8
+            c := load64(s + 8 * H_BUMP)
+            if c != 0 and c + csz <= load64(s + 8 * H_BEND)
+                store64(s + 8 * H_BUMP, c + csz)
+                store64(m + 8 * H_ALLOCD, a)
+                store64(c, KIND_STR + n.shl(16))
+                return c + 8
+        elif load64(global(MULTI)) != 0
+            d := sp() - load64(global(STACKS))
+            mut k := 0
+            if d >= 0 and d < MAXW * STACK_SZ
+                k = d.shr(23) + 1
+            t := load64(m + 8 * H_TBLK) + k * TB_SIZE + (idx + LEAF).shl(3)
+            b := load64(t + 8 * H_HEADS)
+            if b != 0
+                store64(t + 8 * H_HEADS, load64(b + 8))
+                store64(b, KIND_STR + n.shl(16))
+                return b + 8
+            c := load64(t + 8 * H_BUMP)
+            if c != 0 and c + csz <= load64(t + 8 * H_BEND)
+                store64(t + 8 * H_BUMP, c + csz)
+                store64(c, KIND_STR + n.shl(16))
+                return c + 8
+        if load64(global(LIM_TICK)) == 0
+            return alloc_slow_leaf(n)
+    alloc_raw(n, KIND_STR)
+
 fn alloc_locked(n int, kind int, zero int) int
+    alloc_locked_in(n, kind, zero, 0)
+
+## `alloc_locked` for class number `leaf` + the class of `n` (`LEAF` for a string
+## of 232 bytes or fewer in a leaf page, else 0).
+fn alloc_locked_in(n int, kind int, zero int, leaf int) int
     if hs(26) != 0
         gv_tick()
     tick := load64(global(LIM_TICK))
     if tick != 0
         limits_tick(tick)
     need := (n + 23) / 16 * 16
-    if need > MAX_SMALL
+    if need > MID_MAX
         return alloc_large(n, kind, zero)
-    idx := class_of(need)
+    idx := class_of(need) + leaf
     csz := class_size(idx)
     heap_account(csz)
     mut b := hs(H_HEADS + idx)
@@ -445,21 +550,41 @@ fn alloc_locked(n int, kind int, zero int) int
         if b == 0 or b + csz > hs(H_BEND + idx)
             # The page is not zeroed here; blocks carved from a reused page
             # are zeroed one by one when a zeroed block is asked for.
-            b = heap_pages(1, 0)
-            hset(H_DIRTY + idx, hs(H_REUSED))
-            first := (b - hs(H_BASE)) / PAGE
-            # tag, class, block size, and ceil(2^32 / size) so the collector
-            # finds a block start without dividing (exact below 2^14 bytes)
-            store64(
-                hs(H_PAGES) + 8 * first,
-                1 + idx * 256 + csz * 65536 + (4294967296 / csz + 1) * 4294967296,
-            )
-            hset(H_BEND + idx, b + PAGE / csz * csz)
+            if idx > 36 and idx <= 39
+                b = mid_span(idx, csz)
+            else
+                b = heap_pages(1, 0)
+                hset(H_DIRTY + idx, hs(H_REUSED))
+                first := (b - hs(H_BASE)) / PAGE
+                # tag, class, block size, and ceil(2^32 / size) so the collector
+                # finds a block start without dividing (exact below 2^14 bytes)
+                store64(
+                    hs(H_PAGES) + 8 * first,
+                    (if leaf != 0 then 6 else 1)
+                        + idx * 256
+                        + csz * 65536
+                        + (4294967296 / csz + 1) * 4294967296,
+                )
+                hset(H_BEND + idx, b + PAGE / csz * csz)
         hset(H_BUMP + idx, b + csz)
         if zero != 0 and hs(H_DIRTY + idx) != 0
             zero_words(b + 8, csz - 8)
     store64(b, kind + n * 65536)
     b + 8
+
+## A new span for mid-size class `idx`: its first block's address. The span
+## is carved like a page being filled (`H_BUMP`, `H_BEND`).
+fn mid_span(idx int, csz int) int
+    np := mid_pages(idx)
+    b := heap_pages(np, 0)
+    hset(H_DIRTY + idx, hs(H_REUSED))
+    first := (b - hs(H_BASE)) / PAGE
+    pt := hs(H_PAGES)
+    store64(pt + 8 * first, 4 + idx * 256 + csz * 65536 + np * 4294967296)
+    for k in 1..np
+        store64(pt + 8 * (first + k), 5 + first * 256)
+    hset(H_BEND + idx, b + np * PAGE / csz * csz)
+    b
 
 # ---- per-thread caches (ADR 0943) ----
 
@@ -512,10 +637,13 @@ fn tb_init()
 ## A small object from this thread's cache, refilled first when the class has
 ## nothing ready; the caller holds the allocation lock.
 fn tb_alloc(n int, kind int, zero int) int
+    tb_alloc_in(n, kind, zero, 0)
+
+fn tb_alloc_in(n int, kind int, zero int, leaf int) int
     tick := load64(global(LIM_TICK))
     if tick != 0
         limits_tick(tick)
-    idx := class_of((n + 23) / 16 * 16)
+    idx := class_of((n + 23) / 16 * 16) + leaf
     csz := class_size(idx)
     m := heap_state()
     s := heap_tb(m) + 8 * idx
@@ -535,6 +663,35 @@ fn tb_alloc(n int, kind int, zero int) int
     store64(b, kind + n * 65536)
     b + 8
 
+## A block of more than 232 bytes and at most `MAX_SMALL` from this thread's cache, or 0
+## when the class has none ready, a collection or a limit check is due, or the heap
+## is counting every block (`hs(26)`): then `tb_alloc` serves it under the lock. Like the
+## small fast path it has no safe point, so no collection starts while it runs.
+fn tb_mid(n int, kind int, zero int) int
+    if load64(global(LIM_TICK)) != 0 or hs(26) != 0
+        return 0
+    size := (n + 23) / 16 * 16
+    if size > MAX_SMALL
+        return 0
+    idx := class_of(size)
+    csz := class_size(idx)
+    s := heap_tb(load64(global(HEAP))) + 8 * idx
+    b := load64(s + 8 * H_HEADS)
+    if b != 0
+        store64(s + 8 * H_HEADS, load64(b + 8))
+        if zero != 0
+            zero_words(b + 8, csz - 8)
+        store64(b, kind + n * 65536)
+        return b + 8
+    c := load64(s + 8 * H_BUMP)
+    if c != 0 and c + csz <= load64(s + 8 * H_BEND)
+        store64(s + 8 * H_BUMP, c + csz)
+        if zero != 0 and load64(s + 8 * H_DIRTY) != 0
+            zero_words(c + 8, csz - 8)
+        store64(c, kind + n * 65536)
+        return c + 8
+    0
+
 ## Whether the cache's class words at `s` hold a block of `csz` bytes.
 fn tb_ready(s int, csz int) bool
     if load64(s + 8 * H_HEADS) != 0
@@ -549,7 +706,8 @@ fn tb_refill(m int, s int, idx int, csz int)
     g := m + 8 * idx
     head := load64(g + 8 * H_HEADS)
     if head != 0
-        want := if csz < TB_TAKE then TB_TAKE / csz else 1
+        want := if csz
+            <= 256 then TB_TAKE / csz else if csz < TB_TAKE_MID then TB_TAKE_MID / csz else 1
         mut last := head
         mut next := load64(head + 8)
         mut k := 1
@@ -576,7 +734,10 @@ fn tb_refill(m int, s int, idx int, csz int)
     first := (b - hs(H_BASE)) / PAGE
     store64(
         hs(H_PAGES) + 8 * first,
-        1 + idx * 256 + csz * 65536 + (4294967296 / csz + 1) * 4294967296,
+        (if idx > LEAF then 6 else 1)
+            + idx * 256
+            + csz * 65536
+            + (4294967296 / csz + 1) * 4294967296,
     )
     store64(s + 8 * H_DIRTY, hs(H_REUSED))
     store64(s + 8 * H_BUMP, b)
@@ -593,7 +754,7 @@ fn tb_flush()
         return
     t := hs(H_TBLK)
     for k in 0..MAXW + 1
-        for c in 1..37
+        for c in 1..56
             s := t + k * TB_SIZE + 8 * c
             mut b := load64(s + 8 * H_BUMP)
             e := load64(s + 8 * H_BEND)

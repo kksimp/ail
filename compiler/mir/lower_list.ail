@@ -40,7 +40,9 @@ fn elem_bytes(e Ty) int
 ## so: a `List[u8]`, `List[u16]` or `List[u32]` is widened into a copy (ADRs 0907, 0912).
 fn Lower.words_of(mut self, r Val, e Ty) int
     if e.elem_bytes() < 8
-        return call("rt.list_widen", [r.id, konst(e.elem_bytes(), Ty.Int)], r.ty)
+        # An `i32`'s elements are sign-extended: its size is passed negative.
+        size := if e.is_i32() then 0 - e.elem_bytes() else e.elem_bytes()
+        return call("rt.list_widen", [r.id, konst(size, Ty.Int)], r.ty)
     r.id
 
 ## The value `v` for a narrow list slot: the code generators size a store by
@@ -63,14 +65,18 @@ fn push_fn_of(n int) str
         return "rt.list_pushd"
     "rt.list_push"
 
-fn narrow_out_fn(n int) str
+fn narrow_out_fn(n int, signed bool) str
+    if signed
+        return "rt.out_list_i32"
     if n == 1
         return "rt.out_list_u8"
     if n == 2
         return "rt.out_list_u16"
     "rt.out_list_u32"
 
-fn narrow_leaf(n int) int
+fn narrow_leaf(n int, signed bool) int
+    if signed
+        return 9
     if n == 1
         return 6
     if n == 2
@@ -184,6 +190,8 @@ fn Lower.lower_list_edit(
         mut w := convert(vs[0], e, npos)
         if e.is_float()
             w = self.list_prim("float_bits", [w], Ty.Int)
+        if e.is_i32()
+            w = op("band", [w, konst(4294967295, Ty.Int)], Ty.Int)
         return Val(
             id: call("rt.list_contains", [r.id, w, konst(k, Ty.Int), size], Ty.Bool),
             ty: Ty.Bool,
@@ -271,6 +279,8 @@ fn Lower.lower_list_edit(
         mut w := convert(vs[0], e, npos)
         if e.is_float()
             w = self.list_prim("float_bits", [w], Ty.Int)
+        if e.is_i32()
+            w = op("band", [w, konst(4294967295, Ty.Int)], Ty.Int)
         idx := call("rt.list_index_of", [r.id, w, konst(k, Ty.Int), size], Ty.Int)
         found := op("le", [konst(0, Ty.Int), idx], Ty.Bool)
         return self.opt_at(r, found, idx, Ty.Int, true, npos)
@@ -464,8 +474,32 @@ fn Lower.list_method(
         return self.list_get_opt(r, vs[0], e, npos)
     if name == "concat" and vs.len() == 1
         return self.list_concat(r, e, args[0].value, vs[0], npos)
+    # type.coll.36 (lower_dot.ail).
+    if name == "dot" and vs.len() == 1 and (e == Ty.Float or e == Ty.F32)
+        return self.dot_lists(r, vs[0], e, npos)
+    if name == "dot_rows" and vs.len() == 3 and (e == Ty.Float or e == Ty.F32)
+        return self.dot_rows_sum(
+            self.dot_whole(r),
+            self.dot_whole(vs[0]),
+            vs[1].id,
+            vs[2].id,
+            e,
+            npos,
+        )
+    # type.bytes.22 (lower_hdot.ail).
+    if name == "dot_f16_le"
+        and vs.len() == 1
+        and vs[0].ty == Ty.Bytes
+        and (e == Ty.Float or e == Ty.F32)
+        return self.hdot_lists(r, vs[0], e, npos)
     if is_list_edit(name)
         return self.lower_list_edit(r, e, name, npos, args, vs)
+    # type.bytes.17-18 (lower_bytesint.ail).
+    if e == Ty.Sized("u8") and name.starts_with("push_")
+        return self.bytesint_push(r, name, vs, npos)
+    # type.bytes.15, type.bytes.45-46 (lower_bytelist.ail).
+    if e == Ty.Sized("u8") and is_bytelist_name(name)
+        return self.bytelist_method(r, name, vs, npos)
     if name == "push" and vs.len() == 1
         mut el := e
         if e.is_unknown()

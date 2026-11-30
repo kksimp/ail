@@ -1,6 +1,6 @@
 # Examples
 
-Each example is a program (`NAME.ail`) with its expected output (`NAME.out`); the programs that need a window or a display have a `NAME.rules` file instead or as well.
+Each example is a program (`NAME.ail`) with its expected output (`NAME.out`), or a directory of modules (`NAME/main.ail`, `NAME/expected.out`); the programs that need a window or a display have a `NAME.rules` file instead or as well.
 Run one with `./ail run examples/NAME.ail`. Every example is kept formatted
 with `./ail fmt`.
 
@@ -11,6 +11,7 @@ with `./ail fmt`.
 | `shapes.ail` | Traits, `any`, generics and the standard traits. |
 | `config.ail` | Reading an agent's service config: maps, optionals and enums. |
 | `json.ail` | A JSON parser, printer and query tool. |
+| `inventory/` | A program of three modules (`model`, `parse`, `stock`): `pub` items, qualified names, a module in two files, error types crossing modules, tests in each module. Run `./ail run examples/inventory/main.ail`; the expected output is `inventory/expected.out`. |
 | `interp.ail` | A small scripting language: tokenizer, parser and evaluator. |
 | `sheet.ail` | A spreadsheet engine: formulas, dependencies, cycle detection. |
 | `parallel.ail` | Loops the checker proves independent (`conc.par.2`–`4`). |
@@ -38,6 +39,7 @@ with `./ail fmt`.
 | `compress.ail` | Compression (`std.compress`): gzip a log, check it shrinks, gunzip it back; bad input is refused. |
 | `regex.ail` | Regular expressions (`std.regex`): find, capture groups, replacement with `${name}`, split. |
 | `loopback.ail` | An HTTP round trip on 127.0.0.1 (`std.net` server and client). Runs offline. |
+| `http_router.ail` | A small JSON service on a router (`std.net.http`): route parameters, a form post, a redirect and a 404, on 127.0.0.1. Runs offline. |
 | `app_todo.ail` | A to-do list in a native window (`std.app`). Needs the app host; see `app_todo.rules`. |
 | `ui_hello.ail` | A window that says hello (`std.ui`). Needs a display; see `ui_hello.rules`. |
 | `bits.ail` | Bit operations on `int`: flags, a bitset, a hash mix; `shr` keeps the sign. |
@@ -98,3 +100,9 @@ with `./ail fmt`.
 | `tool_replay_check.ail` | Agent task: a run recorded with `ail run --record`, replayed with `--replay`, and the two outputs compared. |
 
 Data files used by the examples are in `data/` and `configs/`.
+| `quant_dot.ail` | Quantized dot products on `bytes` (experimental): `dot_i8`, packed 4-bit `dot_u4i8` and GGUF Q4_0 block sums with `dot_q4_0`, each checked against a plain loop. |
+| `std_lane.ail` | `std.lane` (experimental): a packed 4-bit dot product written with 32-byte lane values, a table lookup, saturating and exact multiply-adds. |
+| `file_chunks.ail` | `std.file`: a three-megabyte file read in chunks through one buffer with `r.read_into` (experimental). |
+| `par_rows.ail` | A parallel comprehension over the rows of a matrix and a `TaskGroup[int]`; the comprehension is the form `--accel` may run on the GPU on macOS. |
+| `gpu_vec.ail` | `std.gpu` (experimental): a chain of three kernels on `gpu.Vec`, whose results stay on the GPU under `--accel` on macOS and are plain lists elsewhere; same output on every host. |
+| `http2_hello.ail` | An HTTP/2 server on 127.0.0.1 (`std.net.http2`, experimental): two requests answered on one connection, HPACK with `http2.encode` and `http2.decoder`. Runs offline. |

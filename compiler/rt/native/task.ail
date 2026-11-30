@@ -28,6 +28,9 @@ P_HEAD := 8
 P_TAIL := 16
 P_SEQ := 24
 P_LIVE := 32
+## macOS: 128 bytes per worker slot for `pthread_attr_t` and the new thread id
+## (start_pthread); the same bytes are `P_WTMP` on Windows, 64 slots to 28928.
+P_ATTR := 20736
 P_BLOCKED := 40
 P_IDLE := 48
 P_TARGET := 56
@@ -38,6 +41,19 @@ P_LOG := 64
 P_REGION := 72
 # Windows: parallel regions in a row that ended within `WIN_SHORT_MS` (conc.par.19).
 P_WSHORT := 80
+# The table of what each region has learned about its own cost (conc.par.21): 16 bytes a
+# site (`SITE_TBL` of them), the state and the nanoseconds per 1024 iterations of a run in order.
+P_SITES := 88
+# The chunk of a region the main thread runs itself now (0 when none): a trap in it
+# reports the first trapped chunk in order (conc.par.22).
+P_MCHUNK := 96
+# When the last region ended (`time_mono_ns`): a worker spins for work only when a region
+# ended a moment before the one it is in or was woken by (conc.par.22).
+P_LASTREG := 104
+# `AIL_PAR_CLASSES=1` (conc.par.23): the address of the table of worker counts each region has
+# learned (64 bytes a site), else 0; and the performance cores the system reports, else 0.
+P_CLASSES := 112
+P_PCORES := 120
 P_CUR := 128
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
@@ -80,13 +96,24 @@ T_RACE := 232
 # isn't) and the value it sleeps while the word holds (conc.task.7).
 T_WADDR := 240
 T_WVAL := 248
-T_SIZE := 256
+# A chunk of a parallel region (conc.par.22): the region's group, and the chunk's place in it.
+T_GRP := 256
+T_IDX := 264
+T_SIZE := 272
+# The `T_ID` of a record that is not a task but a runner: it takes chunks of the group in
+# its first argument until none is left.
+PAR_RUNNER := 1073741826
 
 ## The cores this process may run on, 1 to `MAXW` (`sched_getaffinity`).
 fn cores() int
     n := env_threads()
     if n > 0
         return n
+    # Apple Silicon with performance and efficiency cores: the efficiency cores only slow a
+    # region down (a chunk on one finishes last), so the pool is the performance cores (conc.par.24).
+    pc := perf_cores()
+    if pc >= 2 and pc < hw_cores()
+        return pc
     hw_cores()
 
 ## `AIL_THREADS` as a whole number of 1 to `MAXW` (conc.par.9, ADR 0272); 0 when it is
@@ -150,10 +177,23 @@ fn pool() int
     store64(q + P_TARGET, cores())
     if os_env_get("AIL_PAR_LOG") != ""
         store64(q + P_LOG, 1)
-    # Windows threads run on stacks the system makes (`start_thread`).
-    stacks := if target() == 3 then 0 else sys_mmap_lazy(MAXW * STACK_SZ)
-    if stacks < 0
+    store64(q + P_PCORES, perf_cores())
+    if os_env_get("AIL_PAR_CLASSES") == "1"
+        wt := sys_mmap(64 * SITE_TBL)
+        if wt < 0
+            fail(1, 0, 0)
+        store64(q + P_CLASSES, wt)
+    sites := sys_mmap(16 * SITE_TBL)
+    if sites < 0
         fail(1, 0, 0)
+    store64(q + P_SITES, sites)
+    # Windows threads run on stacks the system makes (`start_thread`).
+    # The region starts on a multiple of `STACK_SZ`, so the stack check can tell how far down a worker is from its
+    # stack pointer alone (err.trap.1, `Gen.call_out`).
+    raw := if target() == 3 then 0 else sys_mmap_lazy((MAXW + 1) * STACK_SZ)
+    if raw < 0
+        fail(1, 0, 0)
+    stacks := if raw == 0 then 0 else (raw + STACK_SZ - 1) / STACK_SZ * STACK_SZ
     store64(global(STACKS), stacks)
     det_init(q)
     store64(global(TASKS), q)
@@ -161,10 +201,33 @@ fn pool() int
     tb_init()
     store64(global(MULTI), 1)
     # The stack check compares against the main stack's limit, and a worker's
-    # stack lies below it, so every recursive call in a task would trap. With
-    # threads there is no limit; deep recursion meets the guard page instead.
-    store64(global(STACK_LIMIT), 0)
+    # stack lies below it: a worker's call lands in the check's slow path, which
+    # measures the stack pointer against the worker's own slot (`STACKS`, `STACK_SZ`).
+    # Windows threads have stacks of the system's making, so there is no limit there;
+    # deep recursion meets the guard page instead.
+    if target() == 3
+        store64(global(STACK_LIMIT), 0)
     q
+
+## The performance cores of a machine with two kinds of core, else 0 (conc.par.23). Only
+## macOS reports them here: `hw.perflevel0.logicalcpu` is the count of the fastest level.
+fn perf_cores() int
+    if target() != 2
+        return 0
+    buf := alloc_raw(16, KIND_BYTES)
+    store64(buf, 0)
+    store64(buf + 8, 8)
+    r := import_call(
+        "_sysctlbyname",
+        os_cstr(OS_PATH_A, "hw.perflevel0.logicalcpu"),
+        buf,
+        buf + 8,
+        0,
+        0,
+    )
+    if r != 0 or load64(buf) < 1 or load64(buf) >= hw_cores()
+        return 0
+    load64(buf)
 
 ## A task record for function `id` of `dispatch`; the caller stores the
 ## arguments from `T_ARGS` and calls `task_start`.
@@ -235,8 +298,14 @@ fn start_thread(p int, idx int)
 ## stack region; the guard is the stack's lowest page (16 KiB here).
 ## `low` is the first byte above the guard; macOS pages are 16 KiB, and
 ## `pthread_attr_setstack` refuses an address or size that isn't aligned.
+##
+## Nothing here may allocate: the slot `idx` is already counted in `P_LIVE`,
+## so a collection started from an allocation would wait for a thread that
+## does not exist yet, while this thread waits for the collection. The
+## attributes and the thread id live in the slot's own words of the pool
+## block (`P_ATTR`, which Windows uses as `P_WTMP`).
 fn start_pthread(low int, idx int)
-    attr := alloc(80, KIND_BYTES)
+    attr := load64(global(TASKS)) + P_ATTR + 128 * idx
     import_call("_pthread_attr_init", attr, 0, 0, 0)
     size := (load64(global(STACKS)) + (idx + 1) * STACK_SZ) - low
     if import_call("_pthread_attr_setstack", attr, low, size, 0) != 0
@@ -250,6 +319,14 @@ fn start_pthread(low int, idx int)
 fn thread_entry(idx int) int
     p := load64(global(TASKS))
     store64(p + P_TOP + 8 * idx, sp())
+    # conc.par.23: the main thread takes one performance core, so the first workers up to
+    # the rest of them run at the interactive class and the others at a lower one.
+    pc := load64(p + P_PCORES)
+    if load64(p + P_CLASSES) != 0 and pc > 0
+        import_call("_pthread_set_qos_class_self_np", if idx < pc - 1 then 33 else 17, 0, 0, 0)
+    elif pc > 0
+        # The default pool fits the performance cores: ask for them (conc.par.24).
+        import_call("_pthread_set_qos_class_self_np", 33, 0, 0, 0)
     worker_main(idx)
     0
 
@@ -266,6 +343,7 @@ fn worker_main(idx int)
     if load64(p + P_DET + D_MODE) != 0
         det_worker(idx)
         return
+    mut spun := false
     while true
         # Between tasks is a safe point: park if a collection wants the world.
         if atomic_load(global(GC_REQ)) != 0
@@ -280,8 +358,12 @@ fn worker_main(idx int)
             if next == 0
                 store64(p + P_TAIL, 0)
             unlock(p + P_LOCK)
+            spun = false
             store64(p + P_CUR + 8 * idx, rec)
-            dispatch(load64(rec + T_ID), rec)
+            if load64(rec + T_ID) == PAR_RUNNER
+                par_run(rec, idx)
+            else
+                dispatch(load64(rec + T_ID), rec)
             store64(p + P_CUR + 8 * idx, 0)
             held_release(idx + 1)
             if failed()
@@ -291,6 +373,14 @@ fn worker_main(idx int)
             else
                 finish_task(rec, 2)
         else
+            if not spun
+                # Regions follow each other in a program that runs them: look for the
+                # next one for a moment before sleeping (conc.par.22). The queue is
+                # looked at again under the lock before the worker sleeps.
+                unlock(p + P_LOCK)
+                spun = true
+                spin_for_work(p, idx)
+                continue
             s := load64(p + P_SEQ)
             store64(p + P_IDLE, load64(p + P_IDLE) + 1)
             unlock(p + P_LOCK)
@@ -301,6 +391,9 @@ fn worker_main(idx int)
 
 ## Publish a task's end (its result is already stored) and wake its waiters.
 fn finish_task(rec int, state int)
+    if load64(rec + T_GRP) != 0
+        chunk_end(rec, state)
+        return
     atomic_xchg(rec + T_STATE, state)
     futex_wake(rec + T_STATE, 2147483647)
     det_wake(rec + T_STATE)
@@ -314,6 +407,9 @@ fn finish_task(rec int, state int)
 fn on_trap(kind int, a int, b int, head str, op str, tail str)
     k := worker_index()
     if k < 0
+        p := load64(global(TASKS))
+        if p != 0 and load64(p + P_MCHUNK) != 0
+            main_chunk_trap(p, kind, a, b, head, op, tail)
         return
     p := load64(global(TASKS))
     rec := load64(p + P_CUR + 8 * k)
@@ -558,10 +654,10 @@ fn tensor_chunk(rec int)
         # Rows `lo..hi` of a matrix product: n = word 5, k = word 6.
         n := load64(env + 40)
         k := load64(env + 48)
-        for i in lo..hi
-            if kind == 2
-                vec_mm32(out + 4 * i * n, da + 4 * i * k, db, n, k)
-            else
+        if kind == 2
+            vec_mm32b(out + 4 * lo * n, da + 4 * lo * k, db, n, k, hi - lo)
+        else
+            for i in lo..hi
                 vec_mm(out + 8 * i * n, da + 8 * i * k, db, n, k, 0)
     elif job == 1
         # Elements `lo..hi` of `a op b`: op = word 5.
@@ -621,6 +717,11 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
     # conc.par.9: with one thread the loop runs as if there were no pool.
     if n < 2 or t < 2
         return false
+    # conc.par.21: a loop the compiler chose, reached from a chunk of a region
+    # that keeps every worker busy (a called function's loop), runs in order in
+    # that chunk.
+    if auto != 0 and in_busy_chunk()
+        return false
     # conc.par.19: on Windows short regions cost more than they save, heavy
     # iterations or not (a loop of heavy iterations in short blocks, as collatz
     # is, runs hundreds of regions). Only loops the compiler chose.
@@ -645,6 +746,18 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
     if auto == 2
         return n >= (PAR_COUNTED + priced - 1) / priced
     n >= PAR_MIN_WORK / work
+
+## Whether this thread is running a chunk of a parallel region that keeps every
+## worker busy: a region of at least as many chunks as the pool has threads. A
+## region of fewer chunks leaves workers idle for a loop inside it to use.
+fn in_busy_chunk() bool
+    p := pool()
+    k := worker_index()
+    rec := if k < 0 then load64(p + P_MCHUNK) else load64(p + P_CUR + 8 * k)
+    if rec == 0
+        return false
+    grp := load64(rec + T_GRP)
+    grp != 0 and load64(grp) >= load64(p + P_TARGET)
 
 ## Whether `n` more calls of a fork-join run may start as tasks (conc.par.15):
 ## not in a deterministic run, and while fewer than twice as many tasks as
@@ -678,6 +791,79 @@ fn par_width(n int, work int) int
         w = 2
     w
 
+# ---- regions that learn their own cost (conc.par.21, ADR 1317) ----
+
+## Regions the table of learned costs tells apart; a site is its task id modulo this.
+SITE_TBL := 1024
+
+## A pooled region that finished within this many nanoseconds was small enough to be
+## worth timing in order, once: a run in order of such a region takes at most a
+## few milliseconds.
+PAR_PROBE_NS := 400000
+
+## A region whose run in order would take at least this many nanoseconds (the
+## cost of starting a region is 25 to 60 microseconds) goes to the pool.
+PAR_LEARN_NS := 80000
+
+## The entry of region `id`: word 0 is its state (0 not timed yet, 1 to be timed in
+## order on its next run, 2 timed), word 8 the nanoseconds per 1024 iterations of its last runs in order.
+fn par_site(id int) int
+    load64(pool() + P_SITES) + 16 * (id % SITE_TBL)
+
+## Whether a region of `n` iterations that `par_worth` accepted goes to the pool:
+## not when what it learned from runs in order says it would take under
+## `PAR_LEARN_NS` there. A region not timed yet goes (conc.par.21).
+fn par_learn(id int, n int) bool
+    s := par_site(id)
+    state := load64(s)
+    if state == 0
+        return true
+    per := load64(s + 8)
+    k := if n > 1000000000 then 1000000000 else n
+    est := per / 1024 * k + per % 1024 * k / 1024
+    big := state == 2 and est >= PAR_LEARN_NS
+    if not big and load64(pool() + P_LOG) != 0
+        out_lock()
+        flush()
+        out_str("par: ")
+        out_int(n)
+        out_str(" iterations in order, about ")
+        out_int(if state == 2 then est else 0)
+        out_str(" ns learned (conc.par.21)\n")
+        flush_to(2)
+        out_unlock()
+    big
+
+## The clock a region in order is timed by (nanoseconds).
+fn par_clock() int
+    time_mono_ns()
+
+## The start of a pooled region of a site not timed yet, else 0.
+fn par_p0(id int) int
+    if load64(par_site(id)) == 0
+        return time_mono_ns()
+    0
+
+## After a pooled region: one that was over quickly is timed in order next run.
+fn par_pooled(id int, t0 int)
+    if t0 == 0
+        return
+    if time_mono_ns() - t0 < PAR_PROBE_NS
+        s := par_site(id)
+        if load64(s) == 0
+            store64(s, 1)
+
+## After a run in order of `n` iterations that began at `t0` (0: not timed).
+fn par_seq_done(id int, n int, t0 int)
+    if t0 == 0 or n < 2
+        return
+    t := time_mono_ns() - t0
+    per := (if t < 1 then 1 else t) * 1024 / n
+    s := par_site(id)
+    old := load64(s + 8)
+    store64(s + 8, if load64(s) == 2 then (old + per) / 2 else per)
+    store64(s, 2)
+
 ## `AIL_PAR_LOG` set: one line on standard error for a region (conc.par.17).
 fn par_log(n int, work int, w int, chunks int)
     p := pool()
@@ -700,21 +886,49 @@ fn par_log(n int, work int, w int, chunks int)
     out_unlock()
 
 ## Split `lo..hi` into chunks, four per worker the region uses (`par_width`),
-## queue them, and give back the group: word 0 the chunk count, then the
-## task records in order. `work` is the operations of one iteration.
+## and give back the group: word 0 the chunk count, then the task records in
+## order, one word for Windows (conc.par.19) and three of the region's own
+## (`G_NEXT`, `G_DONE`, `G_FIN`). `work` is the operations of one iteration.
+## The chunks are not queued: one runner per worker the region uses, less the
+## caller when it is the main thread, takes chunks from the group (conc.par.22).
 fn par_start(id int, env int, lo int, hi int, work int) int
-    atomic_add(pool() + P_REGION, 1)
+    par_start_in(id, env, lo, hi, work, false)
+
+## `par_start` for a region whose trap must leave the caller to run the block in order
+## (a split loop, conc.par.20: the tail's output before the trap): the main thread
+## runs no chunk of it, so a trap is always a worker's and ends the chunk only.
+fn par_start_held(id int, env int, lo int, hi int, work int) int
+    par_start_in(id, env, lo, hi, work, true)
+
+fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
+    p := pool()
+    atomic_add(p + P_REGION, 1)
+    # No clock read on the way in: the start time is only for the learned worker counts
+    # (conc.par.23), and workers look at the end of the last region (`par_wait`).
+    t0 := if load64(p + P_CLASSES) != 0 then time_mono_ns() else 0
     n := hi - lo
-    w := par_width(n, work)
+    mut w := par_width(n, work)
+    # conc.par.23: with `AIL_PAR_CLASSES=1` the region tries a few worker counts and keeps the fastest.
+    mut ent := 0
+    mut kc := 0
+    if load64(p + P_CLASSES) != 0
+        ent = load64(p + P_CLASSES) + 64 * (id % SITE_TBL)
+        kc = par_wpick(p, ent, w)
+        w = par_wwidth(p, kc % 8, w)
     mut chunks := 4 * w
     if chunks > n
         chunks = n
     size := (n + chunks - 1) / chunks
     chunks = (n + size - 1) / size
     par_log(n, work, w, chunks)
-    # One word past the records: when the region started (Windows, conc.par.19).
-    grp := alloc(8 * chunks + 16, KIND_ENV)
+    grp := alloc(8 * chunks + 88, KIND_ENV)
     store64(grp, chunks)
+    store64(g_ent(grp), ent)
+    store64(g_ent(grp) + 8, kc)
+    store64(g_ent(grp) + 16, n)
+    store64(g_ent(grp) + 24, t0)
+    if held
+        store64(g_held(grp), 1)
     if target() == 3
         store64(grp + 8 + 8 * chunks, win_tick())
     for c in 0..chunks
@@ -724,22 +938,222 @@ fn par_start(id int, env int, lo int, hi int, work int) int
         store64(rec + T_ARGS, env)
         store64(rec + T_ARGS + 8, lo + off)
         store64(rec + T_ARGS + 16, lo + off + len)
+        store64(rec + T_GRP, grp)
+        store64(rec + T_IDX, c)
         store64(grp + 8 + 8 * c, rec)
-        task_start(rec)
+    # The main thread runs chunks in `par_wait`; a worker that waits for the region sleeps.
+    mut runners := if worker_index() < 0 and not held then w - 1 else w
+    if runners > chunks
+        runners = chunks
+    for _ in 0..runners
+        r := task_new(PAR_RUNNER)
+        store64(r + T_ARGS, grp)
+        task_start(r)
     grp
 
-## Wait for every chunk; whether none trapped.
+## The words of a group after its records (`chunks` of them, and `win_tick`'s):
+## the next chunk to take, the chunks that have ended, and the word the caller
+## sleeps on (0 until the last chunk ends), then 1 when it sleeps.
+fn g_next(grp int) int
+    grp + 16 + 8 * load64(grp)
+
+fn g_done(grp int) int
+    grp + 24 + 8 * load64(grp)
+
+fn g_fin(grp int) int
+    grp + 32 + 8 * load64(grp)
+
+fn g_sleep(grp int) int
+    grp + 40 + 8 * load64(grp)
+
+## The learned-width entry of the region (0 when off), the width tried, the iterations and
+## the start time, four words (conc.par.23).
+fn g_ent(grp int) int
+    grp + 56 + 8 * load64(grp)
+
+## Worker counts a region tries (conc.par.23): the cost model's, half of it, and the
+## performance cores when the system reports fewer of them than that.
+fn par_wcands(p int, w int) int
+    pc := load64(p + P_PCORES)
+    if pc >= 2 and pc < w and pc != par_wwidth(p, 1, w) then 3 else 2
+
+fn par_wwidth(p int, k int, w int) int
+    if k == 0
+        return w
+    if k == 1
+        return if w / 2 < 2 then 2 else w / 2
+    load64(p + P_PCORES)
+
+## Which count the region `ent` tries now. The first run is a warm-up and counts for
+## nothing (`kc` of 8 and more: `par_wait` records no time for it). Then each count runs
+## three times; after that the full count is kept unless another is at least 10% faster per
+## iteration, and all are tried again every 512 runs (sizes and the machine's load change).
+## The entry: word 0 runs, words 4 to 6 the fastest nanoseconds per 1024 iterations of each count.
+fn par_wpick(p int, ent int, w int) int
+    nc := par_wcands(p, w)
+    mut runs := load64(ent)
+    if runs >= 512
+        runs = 1
+        for c in 0..3
+            store64(ent + 32 + 8 * c, 0)
+    store64(ent, runs + 1)
+    if runs == 0
+        return 8
+    if runs <= 3 * nc
+        return (runs - 1) % nc
+    mut best := 0
+    mut bt := load64(ent + 32)
+    for c in 1..nc
+        t := load64(ent + 32 + 8 * c)
+        if t != 0 and t * 10 < bt * 9
+            best = c
+            bt = t
+    best
+
+## 1 when the main thread runs no chunk of the group (`par_start_held`).
+fn g_held(grp int) int
+    grp + 48 + 8 * load64(grp)
+
+## A runner (`PAR_RUNNER`) on worker `idx`: take chunks of the group in its first
+## argument and run each as a task of its own, until none is left. A trap in a chunk
+## ends the runner (`on_trap` ends the chunk, which is `P_CUR` while it runs).
+fn par_run(rec int, idx int)
+    grp := load64(rec + T_ARGS)
+    p := load64(global(TASKS))
+    n := load64(grp)
+    while true
+        c := atomic_add(g_next(grp), 1)
+        if c >= n
+            return
+        if atomic_load(global(GC_REQ)) != 0
+            gc_park()
+        crec := load64(grp + 8 + 8 * c)
+        store64(p + P_CUR + 8 * idx, crec)
+        dispatch(load64(crec + T_ID), crec)
+        store64(p + P_CUR + 8 * idx, rec)
+        chunk_end(crec, 2)
+
+## A chunk ended in `state` (2 done, 3 trapped): publish it, count it, and when it was
+## the last of the group wake the caller, if it sleeps. A trapped chunk ends its runner,
+## which was counted as a live task.
+fn chunk_end(rec int, state int)
+    atomic_xchg(rec + T_STATE, state)
+    grp := load64(rec + T_GRP)
+    if state == 3 and worker_index() >= 0
+        atomic_add(global(TASKS_LIVE), -1)
+    if atomic_add(g_done(grp), 1) + 1 == load64(grp)
+        atomic_xchg(g_fin(grp), 1)
+        if atomic_load(g_sleep(grp)) != 0
+            futex_wake(g_fin(grp), 2147483647)
+
+## How long the caller of a region looks at the end of its chunks before it sleeps, and
+## how long a worker looks for the next task after a region ended (conc.par.22), in
+## nanoseconds; a worker looks only within `SPIN_AFTER_NS` of the end of a region.
+SPIN_CALLER_NS := 100000
+SPIN_NS := 200000
+SPIN_AFTER_NS := 500000
+
+## A worker with nothing to do: if a region ended a moment ago, look at the queue
+## for `SPIN_NS` before sleeping; it is a wait of microseconds in a program that runs
+## regions one after another, and an idle program never gets here soon after a region.
+fn spin_for_work(p int, idx int)
+    last := load64(p + P_LASTREG)
+    if last == 0
+        return
+    # The main thread runs chunks too: with a worker to a core, the last one would
+    # share a core with a runner, and every spinner makes a runner late.
+    if idx + 1 >= load64(p + P_TARGET)
+        return
+    t0 := time_mono_ns()
+    if t0 - last > SPIN_AFTER_NS
+        return
+    mut i := 0
+    while atomic_load(p + P_HEAD) == 0 and atomic_load(global(GC_REQ)) == 0
+        i += 1
+        if i % 256 == 0 and time_mono_ns() - t0 > SPIN_NS
+            return
+
+## Wait for every chunk; whether none trapped. The main thread runs chunks itself
+## first, as a worker of the region; it then looks at the last ones for a moment and
+## sleeps (one wake, from the last chunk to end).
 fn par_wait(grp int) bool
+    p := pool()
+    n := load64(grp)
+    k := worker_index()
+    if k < 0 and atomic_load(g_held(grp)) == 0
+        while true
+            c := atomic_add(g_next(grp), 1)
+            if c >= n
+                break
+            if atomic_load(global(GC_REQ)) != 0
+                gc_park()
+            crec := load64(grp + 8 + 8 * c)
+            store64(p + P_MCHUNK, crec)
+            dispatch(load64(crec + T_ID), crec)
+            store64(p + P_MCHUNK, 0)
+            chunk_end(crec, 2)
+    if atomic_load(g_fin(grp)) == 0
+        if k < 0
+            t0 := time_mono_ns()
+            mut i := 0
+            while atomic_load(g_fin(grp)) == 0
+                if atomic_load(global(GC_REQ)) != 0
+                    gc_park()
+                i += 1
+                if i % 256 == 0 and time_mono_ns() - t0 > SPIN_CALLER_NS
+                    break
+        if atomic_load(g_fin(grp)) == 0
+            if k >= 0
+                wait_enter()
+            atomic_store(g_sleep(grp), 1)
+            while atomic_load(g_fin(grp)) == 0
+                prog_wait(g_fin(grp), 0, "a parallel loop", false)
+            if k >= 0
+                wait_leave()
     mut ok := true
-    for c in 0..load64(grp)
-        rec := load64(grp + 8 + 8 * c)
-        wait_done(rec)
-        if atomic_load(rec + T_STATE) != 2
+    for c in 0..n
+        crec := load64(grp + 8 + 8 * c)
+        race_join(load64(crec + T_RACE))
+        if atomic_load(crec + T_STATE) != 2
             ok = false
-    atomic_add(pool() + P_REGION, -1)
+    atomic_add(p + P_REGION, -1)
+    now := time_mono_ns()
+    store64(p + P_LASTREG, now)
+    ent := load64(g_ent(grp))
+    if ent != 0 and load64(g_ent(grp) + 8) < 8
+        iters := load64(g_ent(grp) + 16)
+        dt := now - load64(g_ent(grp) + 24)
+        per := (if dt < 1 then 1 else dt) * 1024 / (if iters < 1 then 1 else iters)
+        slot := ent + 32 + 8 * load64(g_ent(grp) + 8)
+        old := load64(slot)
+        # The fastest run counts: a wake after a pause or a busy core only makes one slower.
+        store64(slot, if old == 0 or per < old then per else old)
     if target() == 3
         par_win_note(grp)
     ok
+
+## The main thread's chunk trapped (conc.par.11, conc.par.22): the trap to report is the
+## first one in order, and the chunks before this one have all been taken. Wait for them;
+## when one of them trapped, report the lowest such and end the process; else this
+## trap is the first and `trap` goes on to report it.
+fn main_chunk_trap(p int, kind int, a int, b int, head str, op str, tail str)
+    rec := load64(p + P_MCHUNK)
+    store64(p + P_MCHUNK, 0)
+    store64(rec + T_KIND, kind)
+    store64(rec + T_A, a)
+    store64(rec + T_B, b)
+    store64(rec + T_HEAD, str_addr(head))
+    store64(rec + T_OP, str_addr(op))
+    store64(rec + T_TAIL, str_addr(tail))
+    grp := load64(rec + T_GRP)
+    idx := load64(rec + T_IDX)
+    for c in 0..idx
+        wait_done(load64(grp + 8 + 8 * c))
+    for c in 0..idx
+        if atomic_load(load64(grp + 8 + 8 * c) + T_STATE) == 3
+            unwind_run()
+            # `par_fail` reports the lowest trapped chunk.
+            par_fail(grp)
 
 ## A region that ends within this many milliseconds is short on Windows: two
 ## timer ticks (about 31 ms) go to waking the workers and noticing they are
@@ -901,6 +1315,12 @@ fn blocked_leave(s int)
 ## Park here until the collection that was asked for is over.
 fn gc_park()
     blocked_leave(blocked_enter())
+
+## A loop's stop point found a collection waiting (mem.gc.2, mir/gcpoll.ail):
+## the code generators call this only when `GC_REQ` is set.
+fn gc_poll()
+    if load64(global(MULTI)) != 0
+        gc_park()
 
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.
@@ -1119,11 +1539,11 @@ fn group_add(g int, rec int)
         task_cancel(rec)
 
 ## `g.wait_all()` on a `TaskGroup[T]`: how many results there are to collect
-## after `group_wait`: none when a task trapped.
+## after `group_wait`: none when a task trapped or failed.
 fn group_count(g int) int
     n := load64(g)
     for i in 0..n
-        if atomic_load(load64(load64(g + 16) + 8 * i) + T_STATE) == 3
+        if atomic_load(load64(load64(g + 16) + 8 * i) + T_STATE) >= 3
             return 0
     n
 
@@ -1131,20 +1551,31 @@ fn group_count(g int) int
 fn group_result(g int, i int) int
     load64(load64(load64(g + 16) + 8 * i) + T_RESULT)
 
-## `g.wait_all()`: waits for every task; the first trapped one is the failure
-## `Trapped` in the error slot (conc.task.8).
-fn group_wait(g int, at str)
+## `g.wait_all()`: waits for every task. The first task, in add order, that
+## trapped (state 3) or failed (state 4) is the failure in the error slot, and
+## the tasks after it are cancelled (conc.task.8, ADR 1209). `own`: the tasks
+## have an error type of their own, which can't hold a `Trapped`, so a trap
+## ends the program as `t.wait()` of such a task does (`task_try`).
+fn group_wait(g int, at str, own int)
     n := load64(g)
     mut bad := 0
     for i in 0..n
         rec := load64(load64(g + 16) + 8 * i)
         if wait_done_dl(rec, true)
             return
-        if bad == 0 and atomic_load(rec + T_STATE) == 3
+        if bad == 0 and atomic_load(rec + T_STATE) >= 3
             bad = rec
+            for j in i + 1..n
+                task_cancel(load64(load64(g + 16) + 8 * j))
     store64(g + 8, 1)
-    if bad != 0
-        trapped_error(bad, at)
+    if bad == 0
+        return
+    if atomic_load(bad + T_STATE) == 4
+        err_restore(load64(bad + T_RESULT))
+        return
+    if own != 0
+        report_trapped(bad, at, at)
+    trapped_error(bad, at)
 
 ## The block that holds the group ends: wait for the tasks, and a trap in one
 ## that `wait_all` didn't report ends this task too (conc.task.8).
@@ -1154,7 +1585,9 @@ fn group_end(g int)
     store64(g + G_OWNER, 2)
     group_finish(g)
 
-## Wait for every task of `g`; a trap that `wait_all` didn't report ends this task.
+## Wait for every task of `g`; a trap that `wait_all` didn't report ends this
+## task, and an error it didn't report ends the program as an error that
+## reached `main` does (conc.task.8, ADR 1209).
 fn group_finish(g int)
     n := load64(g)
     mut bad := 0
@@ -1162,10 +1595,15 @@ fn group_finish(g int)
         rec := load64(load64(g + 16) + 8 * i)
         if wait_done_dl(rec, true)
             return
-        if bad == 0 and atomic_load(rec + T_STATE) == 3
+        if bad == 0 and atomic_load(rec + T_STATE) >= 3
             bad = rec
-    if bad != 0 and load64(g + 8) == 0
-        group_trap(bad)
+    if bad == 0 or load64(g + 8) != 0
+        return
+    if atomic_load(bad + T_STATE) == 4
+        err_restore(load64(bad + T_RESULT))
+        err_context("a task of a `TaskGroup` failed and `wait_all()` never read its error (conc.task.8)")
+        err_report()
+    group_trap(bad)
 
 ## End this task with the trap of task `rec`, if it trapped.
 fn group_trap(rec int)

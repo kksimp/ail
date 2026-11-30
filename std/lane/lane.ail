@@ -1,0 +1,507 @@
+## std.lane (spec std.lane.1-16, ADR 1332, ADR 1387, experimental): fixed-width lane values for packed-weight kernels.
+## A lane value is a plain struct of 64-bit words; every operation here is written out lane by lane in AIL, and
+## that body is the operation's meaning on every target. The compiler may keep a lane value in a vector register
+## and use one instruction for an operation (later changes of ADR 1332); the bits never differ.
+##
+##     w := lane.U8x32.load(weights, at)
+##     x := lane.I8x32.load(acts, at)
+##     sums := w.dot4_u8i8(x, lane.I32x8.splat(0))      # eight sums of four products each
+##     total := sums.sum()
+
+## The low `bits` bits (`bits` below 64).
+fn mask(bits int) int
+    (1 << bits) - 1
+
+## `v`, a `bits`-bit lane read as unsigned, as a signed number.
+fn sext(v int, bits int) int
+    if v >= (1 << (bits - 1))
+        return v - (1 << bits)
+    v
+
+fn clamp(v int, lo int, hi int) int
+    if v < lo
+        return lo
+    if v > hi
+        return hi
+    v
+
+## `v` as an `i32` lane does it (std.lane.9).
+fn wrap32(v int) int
+    sext(v & mask(32), 32)
+
+## Lane `i` of `bits` bits in the words `ws`, as an unsigned number.
+fn lane_get(ws List[int], bits int, i int) int
+    per := 64 / bits
+    (ws[i / per] >> ((i % per) * bits)) & mask(bits)
+
+## The `count` lanes of `bits` bits in `ws`, signed when `signed`.
+fn lanes_of(ws List[int], bits int, count int, signed bool) List[int]
+    mut out := List[int]()
+    for i in 0..count
+        v := lane_get(ws, bits, i)
+        out.push(if signed then sext(v, bits) else v)
+    out
+
+## Whether every value fits a `bits`-bit lane.
+fn fits(vals List[int], bits int, signed bool) bool
+    lo := if signed then 0 - (1 << (bits - 1)) else 0
+    hi := if signed then (1 << (bits - 1)) - 1 else mask(bits)
+    for v in vals
+        if v < lo or v > hi
+            return false
+    true
+
+## The words that hold `vals` as `bits`-bit lanes (each value reduced to its low `bits` bits).
+fn words_of(vals List[int], bits int, nwords int) List[int]
+    per := 64 / bits
+    mut ws := List[int]()
+    for _ in 0..nwords
+        ws.push(0)
+    for i in 0..vals.len()
+        k := i / per
+        ws[k] = ws[k] | ((vals[i] & mask(bits)) << ((i % per) * bits))
+    ws
+
+## The 64-bit word `w` shifted logically right by `n` (0 to 63).
+fn lshr64(w int, n int) int
+    if n == 0
+        return w
+    (w >> n) & mask(64 - n)
+
+## The words `ws` as lanes of `bits` bits (16, 32 or 64), each shifted by `n`, left or right, logically.
+fn shift_lanes(ws List[int], bits int, n int, left bool) List[int]
+    mut out := List[int]()
+    if bits == 64
+        for w in ws
+            out.push(if left then w << n else lshr64(w, n))
+        return out
+    vals := lanes_of(ws, bits, ws.len() * 64 / bits, false)
+    shifted := [if left then v << n else v >> n for v in vals]
+    words_of(shifted, bits, ws.len())
+
+## Where a 32-byte read or write of `bytes` at `at` is in range (type.bytes.4 states bounds).
+fn in_bounds(len int, at int, n int) bool
+    at >= 0 and at <= len - n
+
+fn write_words(mut out List[u8], ws List[int])
+    for w in ws
+        out.push_i64_le(w)
+
+## 32 unsigned bytes (std.lane.1).
+pub struct U8x32
+    w0 int
+    w1 int
+    w2 int
+    w3 int
+
+## 32 signed bytes (std.lane.1).
+pub struct I8x32
+    w0 int
+    w1 int
+    w2 int
+    w3 int
+
+## Sixteen signed 16-bit lanes (std.lane.1).
+pub struct I16x16
+    w0 int
+    w1 int
+    w2 int
+    w3 int
+
+## Eight signed 32-bit lanes (std.lane.1).
+pub struct I32x8
+    w0 int
+    w1 int
+    w2 int
+    w3 int
+
+fn U8x32.words(self) List[int]
+    [self.w0, self.w1, self.w2, self.w3]
+
+fn I8x32.words(self) List[int]
+    [self.w0, self.w1, self.w2, self.w3]
+
+fn I16x16.words(self) List[int]
+    [self.w0, self.w1, self.w2, self.w3]
+
+fn I32x8.words(self) List[int]
+    [self.w0, self.w1, self.w2, self.w3]
+
+fn u8x32_of(ws List[int]) U8x32
+    U8x32(w0: ws[0], w1: ws[1], w2: ws[2], w3: ws[3])
+
+fn i8x32_of(ws List[int]) I8x32
+    I8x32(w0: ws[0], w1: ws[1], w2: ws[2], w3: ws[3])
+
+fn i16x16_of(ws List[int]) I16x16
+    I16x16(w0: ws[0], w1: ws[1], w2: ws[2], w3: ws[3])
+
+fn i32x8_of(ws List[int]) I32x8
+    I32x8(w0: ws[0], w1: ws[1], w2: ws[2], w3: ws[3])
+
+## Constructors and reads (std.lane.2). `from_list` takes one number per lane, in the type's range, else traps.
+
+pub fn U8x32.from_list(xs List[int]) U8x32
+    requires xs.len() == 32 and fits(xs, 8, false)
+    u8x32_of(words_of(xs, 8, 4))
+
+pub fn I8x32.from_list(xs List[int]) I8x32
+    requires xs.len() == 32 and fits(xs, 8, true)
+    i8x32_of(words_of(xs, 8, 4))
+
+pub fn I16x16.from_list(xs List[int]) I16x16
+    requires xs.len() == 16 and fits(xs, 16, true)
+    i16x16_of(words_of(xs, 16, 4))
+
+pub fn I32x8.from_list(xs List[int]) I32x8
+    requires xs.len() == 8 and fits(xs, 32, true)
+    i32x8_of(words_of(xs, 32, 4))
+
+pub fn U8x32.to_list(self) List[int]
+    lanes_of(self.words(), 8, 32, false)
+
+pub fn I8x32.to_list(self) List[int]
+    lanes_of(self.words(), 8, 32, true)
+
+pub fn I16x16.to_list(self) List[int]
+    lanes_of(self.words(), 16, 16, true)
+
+pub fn I32x8.to_list(self) List[int]
+    lanes_of(self.words(), 32, 8, true)
+
+pub fn U8x32.get(self, i int) int
+    requires i >= 0 and i < 32
+    lane_get(self.words(), 8, i)
+
+pub fn I8x32.get(self, i int) int
+    requires i >= 0 and i < 32
+    sext(lane_get(self.words(), 8, i), 8)
+
+pub fn I16x16.get(self, i int) int
+    requires i >= 0 and i < 16
+    sext(lane_get(self.words(), 16, i), 16)
+
+pub fn I32x8.get(self, i int) int
+    requires i >= 0 and i < 8
+    sext(lane_get(self.words(), 32, i), 32)
+
+## `v` in every lane (std.lane.2); `v` must be in the type's range. Built from words, with no list, so that a call is
+## inlined and the value can stay in a vector register.
+pub fn U8x32.splat(v int) U8x32
+    requires v >= 0 and v <= 255
+    w := v.wrapping_mul(72340172838076673)
+    U8x32(w0: w, w1: w, w2: w, w3: w)
+
+pub fn I8x32.splat(v int) I8x32
+    requires v >= -128 and v <= 127
+    w := (v & 255).wrapping_mul(72340172838076673)
+    I8x32(w0: w, w1: w, w2: w, w3: w)
+
+pub fn I16x16.splat(v int) I16x16
+    requires v >= -32768 and v <= 32767
+    w := (v & 65535).wrapping_mul(281479271743489)
+    I16x16(w0: w, w1: w, w2: w, w3: w)
+
+pub fn I32x8.splat(v int) I32x8
+    requires v >= -2147483648 and v <= 2147483647
+    lo := v & 4294967295
+    w := lo | (lo << 32)
+    I32x8(w0: w, w1: w, w2: w, w3: w)
+
+## Memory (std.lane.3): the 32 bytes of `b` from `at`, little-endian lanes, in place; a read past either end traps.
+
+pub fn U8x32.load(b bytes, at int) U8x32
+    requires in_bounds(b.len(), at, 32)
+    U8x32(w0: b.i64_le(at), w1: b.i64_le(at + 8), w2: b.i64_le(at + 16), w3: b.i64_le(at + 24))
+
+pub fn I8x32.load(b bytes, at int) I8x32
+    requires in_bounds(b.len(), at, 32)
+    I8x32(w0: b.i64_le(at), w1: b.i64_le(at + 8), w2: b.i64_le(at + 16), w3: b.i64_le(at + 24))
+
+## The 16 bytes at `at` in both halves of a `U8x32` (the form a table lookup wants, std.lane.5).
+pub fn U8x32.bcast16(b bytes, at int) U8x32
+    requires in_bounds(b.len(), at, 16)
+    lo := b.i64_le(at)
+    hi := b.i64_le(at + 8)
+    U8x32(w0: lo, w1: hi, w2: lo, w3: hi)
+
+## Appends the 32 bytes to `out` (std.lane.3).
+pub fn U8x32.push_to(self, mut out List[u8])
+    write_words(mut out, self.words())
+
+pub fn I8x32.push_to(self, mut out List[u8])
+    write_words(mut out, self.words())
+
+## Bitwise (std.lane.4): the same on any lane width.
+
+pub fn U8x32.bit_and(self, o U8x32) U8x32
+    U8x32(w0: self.w0 & o.w0, w1: self.w1 & o.w1, w2: self.w2 & o.w2, w3: self.w3 & o.w3)
+
+pub fn U8x32.bit_or(self, o U8x32) U8x32
+    U8x32(w0: self.w0 | o.w0, w1: self.w1 | o.w1, w2: self.w2 | o.w2, w3: self.w3 | o.w3)
+
+pub fn U8x32.bit_xor(self, o U8x32) U8x32
+    U8x32(w0: self.w0 ^ o.w0, w1: self.w1 ^ o.w1, w2: self.w2 ^ o.w2, w3: self.w3 ^ o.w3)
+
+## Shifts by a constant `n` (std.lane.4): `shl` and `shr` shift each byte (`n` 0 to 7, bits shifted out are lost,
+## `shr` is logical); `shl16`, `shr16`, `shl32`, `shr32`, `shl64` and `shr64` shift each 16-, 32- or 64-bit lane of
+## the bytes read little-endian (`n` below the lane width), the form that splits packed nibbles and bit planes.
+
+pub fn U8x32.shl(self, n int) U8x32
+    requires n >= 0 and n < 8
+    u8x32_of(words_of([v << n for v in self.to_list()], 8, 4))
+
+pub fn U8x32.shr(self, n int) U8x32
+    requires n >= 0 and n < 8
+    u8x32_of(words_of([v >> n for v in self.to_list()], 8, 4))
+
+pub fn U8x32.shl16(self, n int) U8x32
+    requires n >= 0 and n < 16
+    u8x32_of(shift_lanes(self.words(), 16, n, true))
+
+pub fn U8x32.shr16(self, n int) U8x32
+    requires n >= 0 and n < 16
+    u8x32_of(shift_lanes(self.words(), 16, n, false))
+
+pub fn U8x32.shl32(self, n int) U8x32
+    requires n >= 0 and n < 32
+    u8x32_of(shift_lanes(self.words(), 32, n, true))
+
+pub fn U8x32.shr32(self, n int) U8x32
+    requires n >= 0 and n < 32
+    u8x32_of(shift_lanes(self.words(), 32, n, false))
+
+pub fn U8x32.shl64(self, n int) U8x32
+    requires n >= 0 and n < 64
+    u8x32_of(shift_lanes(self.words(), 64, n, true))
+
+pub fn U8x32.shr64(self, n int) U8x32
+    requires n >= 0 and n < 64
+    u8x32_of(shift_lanes(self.words(), 64, n, false))
+
+## Signed lanes shift left (bits lost) and right (arithmetic) by `n` (std.lane.4).
+
+pub fn I16x16.shl(self, n int) I16x16
+    requires n >= 0 and n < 16
+    i16x16_of(words_of([v << n for v in self.to_list()], 16, 4))
+
+pub fn I16x16.shr(self, n int) I16x16
+    requires n >= 0 and n < 16
+    i16x16_of(words_of([v >> n for v in self.to_list()], 16, 4))
+
+pub fn I32x8.shl(self, n int) I32x8
+    requires n >= 0 and n < 32
+    i32x8_of(words_of([v << n for v in self.to_list()], 32, 4))
+
+pub fn I32x8.shr(self, n int) I32x8
+    requires n >= 0 and n < 32
+    i32x8_of(words_of([v >> n for v in self.to_list()], 32, 4))
+
+## Table lookup (std.lane.5), `pshufb`: lane `i` is 0 when byte `i` of `idx` is 128 or more, else the byte of
+## `self` at `idx[i] & 15` within the same 16-byte half as lane `i`. `self` is the table, one per half.
+pub fn U8x32.tbl(self, idx U8x32) U8x32
+    t := self.to_list()
+    x := idx.to_list()
+    mut out := List[int]()
+    for i in 0..32
+        out.push(if x[i] >= 128 then 0 else t[(i / 16) * 16 + (x[i] & 15)])
+    U8x32.from_list(out)
+
+## Arithmetic in lanes (std.lane.6): `wrapping_add` keeps the low bits; `sat_add` stops at the type's range. No
+## lane operation traps.
+
+pub fn U8x32.wrapping_add(self, o U8x32) U8x32
+    a := self.to_list()
+    b := o.to_list()
+    u8x32_of(words_of([a[i] + b[i] for i in 0..32], 8, 4))
+
+pub fn U8x32.sat_add(self, o U8x32) U8x32
+    a := self.to_list()
+    b := o.to_list()
+    U8x32.from_list([clamp(a[i] + b[i], 0, 255) for i in 0..32])
+
+pub fn I8x32.wrapping_add(self, o I8x32) I8x32
+    a := self.to_list()
+    b := o.to_list()
+    i8x32_of(words_of([a[i] + b[i] for i in 0..32], 8, 4))
+
+pub fn I8x32.sat_add(self, o I8x32) I8x32
+    a := self.to_list()
+    b := o.to_list()
+    I8x32.from_list([clamp(a[i] + b[i], -128, 127) for i in 0..32])
+
+pub fn I16x16.wrapping_add(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([a[i] + b[i] for i in 0..16], 16, 4))
+
+pub fn I16x16.sat_add(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    I16x16.from_list([clamp(a[i] + b[i], -32768, 32767) for i in 0..16])
+
+pub fn I32x8.wrapping_add(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    i32x8_of(words_of([a[i] + b[i] for i in 0..8], 32, 4))
+
+## Widening and products (std.lane.7 to std.lane.9). Every result is defined for every input.
+
+## `half` 0 or 1 selects bytes 0 to 15 or 16 to 31; each becomes a 16-bit lane (std.lane.7).
+pub fn U8x32.widen(self, half int) I16x16
+    requires half == 0 or half == 1
+    v := self.to_list()
+    I16x16.from_list([v[half * 16 + i] for i in 0..16])
+
+pub fn I8x32.widen(self, half int) I16x16
+    requires half == 0 or half == 1
+    v := self.to_list()
+    I16x16.from_list([v[half * 16 + i] for i in 0..16])
+
+## Lane `k` is `self[2k] * b[2k] + self[2k+1] * b[2k+1]`, saturated to `i16` (std.lane.8, `vpmaddubsw`). `self` is
+## unsigned and `b` signed; a pair can reach 2 * 255 * 127 = 64770 or -2 * 255 * 128, so the saturation is real:
+## it is defined here, not left out.
+pub fn U8x32.madd_u8i8(self, b I8x32) I16x16
+    x := self.to_list()
+    y := b.to_list()
+    I16x16.from_list([
+        clamp(x[2 * k] * y[2 * k] + x[2 * k + 1] * y[2 * k + 1], -32768, 32767)
+        for k in 0..16
+    ])
+
+## Lane `k` is `self[2k] * b[2k] + self[2k+1] * b[2k+1]` as an `i32`, exact except for the one case
+## `-32768 * -32768` twice, which wraps to -2^31 (std.lane.9, `vpmaddwd`).
+pub fn I16x16.madd_i16(self, b I16x16) I32x8
+    x := self.to_list()
+    y := b.to_list()
+    i32x8_of(words_of([x[2 * k] * y[2 * k] + x[2 * k + 1] * y[2 * k + 1] for k in 0..8], 32, 4))
+
+## Lane `j` of `acc` plus the four products `self[4j+t] * b[4j+t]` (`t` 0 to 3), self unsigned and `b` signed,
+## exact, then wrapped as an `i32` lane (std.lane.10, `vpdpbusd`, `usdot`). Never saturates in the products.
+pub fn U8x32.dot4_u8i8(self, b I8x32, acc I32x8) I32x8
+    x := self.to_list()
+    y := b.to_list()
+    a := acc.to_list()
+    mut out := List[int]()
+    for j in 0..8
+        mut s := a[j]
+        for t in 0..4
+            s += x[4 * j + t] * y[4 * j + t]
+        out.push(s)
+    i32x8_of(words_of(out, 32, 4))
+
+## The sum of the eight lanes as an `int` (std.lane.11).
+pub fn I32x8.sum(self) int
+    mut s := 0
+    for v in self.to_list()
+        s += v
+    s
+
+## Eight vectors in, one out: lane `j` of the result is the wrapped sum of the lanes of the `j`th argument
+## (std.lane.11).
+pub fn hsum8(a I32x8, b I32x8, c I32x8, d I32x8, e I32x8, f I32x8, g I32x8, h I32x8) I32x8
+    i32x8_of(words_of(
+        [
+            wrap32(a.sum()),
+            wrap32(b.sum()),
+            wrap32(c.sum()),
+            wrap32(d.sum()),
+            wrap32(e.sum()),
+            wrap32(f.sum()),
+            wrap32(g.sum()),
+            wrap32(h.sum()),
+        ],
+        32,
+        4,
+    ))
+
+## Mixer operations (std.lane.14 to std.lane.16, ADR 1387): loads and stores in a mutable list, the high half of
+## a product, subtraction and multiplication. Every body is the definition; a lowering to one instruction
+## (`vpmulhw`, `vpmaddwd`, `smull`, `sqdmulh`) must give the same bits.
+
+## The 16 numbers of `xs` from `at`, each in the `i16` range, else traps (std.lane.14).
+pub fn I16x16.load_ints(xs List[int], at int) I16x16
+    requires in_bounds(xs.len(), at, 16)
+    I16x16.from_list(xs[at..at + 16])
+
+## The 8 numbers of `xs` from `at`, each in the `i32` range, else traps (std.lane.14).
+pub fn I32x8.load_ints(xs List[int], at int) I32x8
+    requires in_bounds(xs.len(), at, 8)
+    I32x8.from_list(xs[at..at + 8])
+
+## The 32 bytes of `xs` from `at` as 16 little-endian 16-bit lanes (std.lane.14).
+pub fn I16x16.load_u8(xs List[u8], at int) I16x16
+    requires in_bounds(xs.len(), at, 32)
+    mut ws := List[int]()
+    for k in 0..4
+        mut w := 0
+        for j in 0..8
+            w = w | (xs[at + 8 * k + j].to_int() << (8 * j))
+        ws.push(w)
+    i16x16_of(ws)
+
+## Writes the 16 lanes into `xs` from `at`, as numbers (std.lane.14); a write past the end traps.
+pub fn I16x16.store_ints(self, mut xs List[int], at int)
+    requires in_bounds(xs.len(), at, 16)
+    v := self.to_list()
+    for i in 0..16
+        xs[at + i] = v[i]
+
+pub fn I32x8.store_ints(self, mut xs List[int], at int)
+    requires in_bounds(xs.len(), at, 8)
+    v := self.to_list()
+    for i in 0..8
+        xs[at + i] = v[i]
+
+## Writes the 32 bytes of the lanes, little-endian, into `xs` from `at` (std.lane.14).
+pub fn I16x16.store_u8(self, mut xs List[u8], at int)
+    requires in_bounds(xs.len(), at, 32)
+    ws := self.words()
+    for k in 0..4
+        for j in 0..8
+            xs[at + 8 * k + j] = ((ws[k] >> (8 * j)) & 255).to_u8()
+
+## Lane-wise `(a * b) >> 16` with an arithmetic shift, the high half of the 32-bit product (`vpmulhw`), and the
+## rounded form `(a * b + 16384) >> 15` (`vpmulhrsw`) (std.lane.15).
+pub fn I16x16.mulhi(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([(a[i] * b[i]) >> 16 for i in 0..16], 16, 4))
+
+pub fn I16x16.mulhrs(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([(a[i] * b[i] + 16384) >> 15 for i in 0..16], 16, 4))
+
+## Lane-wise difference keeping the low bits, and saturating at the lane range (std.lane.15).
+pub fn I16x16.wrapping_sub(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([a[i] - b[i] for i in 0..16], 16, 4))
+
+pub fn I16x16.sat_sub(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    I16x16.from_list([clamp(a[i] - b[i], -32768, 32767) for i in 0..16])
+
+## Lane-wise product keeping the low 16 bits (`vpmullw`) (std.lane.16).
+pub fn I16x16.wrapping_mul(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([a[i] * b[i] for i in 0..16], 16, 4))
+
+## The `I32x8` forms: difference and product keeping the low 32 bits (`vpmulld`) (std.lane.16).
+pub fn I32x8.wrapping_sub(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    i32x8_of(words_of([a[i] - b[i] for i in 0..8], 32, 4))
+
+pub fn I32x8.wrapping_mul(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    i32x8_of(words_of([a[i] * b[i] for i in 0..8], 32, 4))
+
+pub fn I32x8.sat_sub(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    I32x8.from_list([clamp(a[i] - b[i], -2147483648, 2147483647) for i in 0..8])

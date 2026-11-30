@@ -14,8 +14,16 @@ use ast
 
 OBJ_ANY := 4
 
+## A trait's method declaration and the prefix of its file, kept to give a dispatcher its signature
+## when nothing implements the trait (#1785).
+struct TraitMethod
+    f ast.FnDecl
+    pre str
+
 ## The state of `any T` lowering (ADR 0616).
 pub struct Traits
+    ## Each trait's methods, by `T.m`.
+    decls Map[str, TraitMethod]
     ## Each trait's implementing structs, in tag order.
     impls Map[str, List[str]]
     ## The `any.T.m` dispatchers asked for: their trait and method.
@@ -33,6 +41,12 @@ pub struct Traits
     ## The object of the `ref` the method call being lowered is on, or -1
     ## (own.ref.7, lower_gtd_refcell.ail).
     ref_obj int
+    ## The `ref` objects already checked in block `ref_ok_block` with no call since the instruction
+    ## `ref_ok_at` (own.ref.7: a later use of the cell there needs no second check).
+    ref_ok_fn str
+    ref_ok_block int
+    ref_ok_at int
+    ref_ok_objs List[int]
     ## The types whose `ref` text is being checked (`ref_text_ok`).
     ref_seen Set[str]
     ## How many of `texts` `gen_texts` has generated.
@@ -40,6 +54,7 @@ pub struct Traits
 
 pub fn new_traits() Traits
     Traits(
+        decls: {},
         impls: {},
         dispatch: {},
         mut_self: Set[str](),
@@ -49,6 +64,10 @@ pub fn new_traits() Traits
         stmt_pos: none,
         texts: [],
         ref_obj: -1,
+        ref_ok_fn: "",
+        ref_ok_block: -1,
+        ref_ok_at: 0,
+        ref_ok_objs: [],
         ref_seen: Set[str](),
         texts_done: 0,
     )
@@ -60,6 +79,8 @@ fn Lower.declare_traits(mut self, prog ast.Program)
         key := "{prefix}{t.name}"
         if not traits.impls.contains(key)
             traits.impls[key] = []
+        for m in t.methods
+            traits.decls["{key}.{prog.fns[m].name}"] = TraitMethod(f: prog.fns[m], pre: prefix)
     for imp in prog.impls
         key := self.trait_key(imp.trait_name)
         if imp.target.params != none
@@ -137,13 +158,33 @@ fn Lower.box_any(mut self, v Val, t str, pos ast.Pos) Val?
     store(b, 1, payload)
     Val(id: b, ty: ty)
 
+## The signature of a trait's method `f` that nothing implements: the box first, then the
+## written parameters and result. Only plain types qualify.
+fn Lower.bare_sig(mut self, f ast.FnDecl, t str) Sig?
+    mut ps := [Ty.Any(t)]
+    for p in f.params
+        if p.mutable
+            return none
+        ps.push(self.type_of(p.ty)?)
+    mut rty := Ty.Unit
+    if r := f.ret
+        if is_fallible(r)
+            return none
+        rty = self.type_of(r)?
+    Sig(params: ps, ret: rty, fails: false)
+
 ## `x.m(args)` on an `any T`: a call of the dispatcher `any.T.m`, which has
 ## the signature of the implementations' `S.m`.
 fn Lower.any_call(mut self, t str, r Val, name str, args List[ast.Arg], pos ast.Pos) Val?
     impls := traits.impls.get(t) else []
+    # Nothing implements `T`, so no `any T` value exists: the dispatcher has the trait method's
+    # signature and no arm, so the call is unreachable (trait.any.1, #1785).
+    mut sig := Sig(params: [], ret: Ty.Unit, fails: false)
     if impls.len() == 0
-        return unsupported(pos, "`.{name}()` on `any {t}`, which nothing implements")
-    sig := sigs.get("{impls[0]}.{name}") else return unsupported(pos, "`.{name}()` on `any {t}`")
+        d := traits.decls.get("{t}.{name}") else return unsupported(pos, "`.{name}()` on `any {t}`")
+        sig = self.bare_sig(d.f, t) else return unsupported(pos, "`.{name}()` on `any {t}`")
+    else
+        sig = sigs.get("{impls[0]}.{name}") else return unsupported(pos, "`.{name}()` on `any {t}`")
     key := "any.{t}.{name}"
     if not sigs.contains(key)
         mut ps := [Ty.Any(t)]
@@ -162,6 +203,8 @@ fn Lower.gen_dispatch(mut self)
         ps := begin_fn(key, sig.ret, sig.params)
         tag := load(ps[0], 0, Ty.Int)
         impls := traits.impls[t]
+        if impls.len() == 0
+            finish(unreachable_term())
         for k in 0..impls.len()
             s := impls[k]
             m := "{s}.{name}"

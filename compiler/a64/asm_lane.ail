@@ -1,0 +1,182 @@
+## The ARM64 byte-lane instructions of `std.lane` (ADR 1332, native.lane.*): the NEON forms that lower the MIR `l*`
+## ops on a pair of 16-byte registers. Each wrapper is named for its instruction and byte-tested against llvm-mc
+## (tests/native/asm/a64_lane_encoder.ail, the `asm` gate suite). Registers `v0`-`v31` are numbered 0-31 as in
+## `asm.ail`. `usdot` needs FEAT_I8MM and `sdot`/`udot` FEAT_DotProd; the caller decides when they are legal.
+## A shift count outside the range its form allows is not checked here: the lowering picks the form.
+
+## `tbl vd.16b, {vn.16b ..}, vm.16b` with a table of `len` consecutive registers (1 to 4, wrapping past v31); an
+## index of 16*len or more reads 0. `tbx` keeps `vd`'s byte for such an index instead.
+pub fn Asm.ltbl(mut self, d int, n int, m int, len int)
+    self.word(rrr(1308622848 + (len - 1) * 8192, d, n, m))
+
+pub fn Asm.ltbx(mut self, d int, n int, m int, len int)
+    self.word(rrr(1308626944 + (len - 1) * 8192, d, n, m))
+
+## `add` per lane (wrapping): `add vd.16b, vn.16b, vm.16b` and `.8h`; `sub` on `.16b`, `.8h` and `.4s`.
+pub fn Asm.ladd16b(mut self, d int, n int, m int)
+    self.word(rrr(1310753792, d, n, m))
+
+pub fn Asm.ladd8h(mut self, d int, n int, m int)
+    self.word(rrr(1314948096, d, n, m))
+
+pub fn Asm.lsub16b(mut self, d int, n int, m int)
+    self.word(rrr(1847624704, d, n, m))
+
+pub fn Asm.lsub8h(mut self, d int, n int, m int)
+    self.word(rrr(1851819008, d, n, m))
+
+pub fn Asm.lsub4s(mut self, d int, n int, m int)
+    self.word(rrr(1856013312, d, n, m))
+
+## Saturating adds: `uqadd` (unsigned) and `sqadd` (signed) on `.16b` and `.8h`.
+pub fn Asm.luqadd16b(mut self, d int, n int, m int)
+    self.word(rrr(1847593984, d, n, m))
+
+pub fn Asm.luqadd8h(mut self, d int, n int, m int)
+    self.word(rrr(1851788288, d, n, m))
+
+pub fn Asm.lsqadd16b(mut self, d int, n int, m int)
+    self.word(rrr(1310723072, d, n, m))
+
+pub fn Asm.lsqadd8h(mut self, d int, n int, m int)
+    self.word(rrr(1314917376, d, n, m))
+
+## Dot products into the words of `vd`: `usdot vd.4s, vn.16b, vm.16b` (`vn` unsigned bytes, `vm` signed), `sdot`
+## (both signed) and `udot` (both unsigned). Each word gains the exact sum of four byte products.
+pub fn Asm.lusdot(mut self, d int, n int, m int)
+    self.word(rrr(1317051392, d, n, m))
+
+pub fn Asm.lsdot(mut self, d int, n int, m int)
+    self.word(rrr(1317049344, d, n, m))
+
+pub fn Asm.ludot(mut self, d int, n int, m int)
+    self.word(rrr(1853920256, d, n, m))
+
+## `addp vd.T, vn.T, vm.T`: adjacent pairs of `vn`, then of `vm`, summed; `.16b`, `.8h`, `.4s`, `.2d`.
+pub fn Asm.laddp16b(mut self, d int, n int, m int)
+    self.word(rrr(1310768128, d, n, m))
+
+pub fn Asm.laddp8h(mut self, d int, n int, m int)
+    self.word(rrr(1314962432, d, n, m))
+
+pub fn Asm.laddp4s(mut self, d int, n int, m int)
+    self.word(rrr(1319156736, d, n, m))
+
+pub fn Asm.laddp2d(mut self, d int, n int, m int)
+    self.word(rrr(1323351040, d, n, m))
+
+## Saturating narrows. `sqxtn vd.8b, vn.8h` writes the low half of `vd` and zeroes the high half; `sqxtn2
+## vd.16b, vn.8h` writes the high half and keeps the low. The `4h` and `8h` forms narrow words to halfwords.
+## `uqxtn` saturates unsigned to unsigned and `sqxtun` signed to unsigned.
+pub fn Asm.lsqxtn8b(mut self, d int, n int)
+    self.word(237062144 + n * 32 + d)
+
+pub fn Asm.lsqxtn2_16b(mut self, d int, n int)
+    self.word(1310803968 + n * 32 + d)
+
+pub fn Asm.lsqxtn4h(mut self, d int, n int)
+    self.word(241256448 + n * 32 + d)
+
+pub fn Asm.lsqxtn2_8h(mut self, d int, n int)
+    self.word(1314998272 + n * 32 + d)
+
+pub fn Asm.luqxtn8b(mut self, d int, n int)
+    self.word(773933056 + n * 32 + d)
+
+pub fn Asm.luqxtn2_16b(mut self, d int, n int)
+    self.word(1847674880 + n * 32 + d)
+
+pub fn Asm.lsqxtun8b(mut self, d int, n int)
+    self.word(773924864 + n * 32 + d)
+
+pub fn Asm.lsqxtun2_16b(mut self, d int, n int)
+    self.word(1847666688 + n * 32 + d)
+
+## Pairwise widening adds: `uaddlp` and `saddlp vd.8h, vn.16b` (bytes to halfwords) and `vd.4s, vn.8h`.
+pub fn Asm.luaddlp8h(mut self, d int, n int)
+    self.word(1847601152 + n * 32 + d)
+
+pub fn Asm.luaddlp4s(mut self, d int, n int)
+    self.word(1851795456 + n * 32 + d)
+
+pub fn Asm.lsaddlp8h(mut self, d int, n int)
+    self.word(1310730240 + n * 32 + d)
+
+pub fn Asm.lsaddlp4s(mut self, d int, n int)
+    self.word(1314924544 + n * 32 + d)
+
+## Shifts by an immediate: `ushr` (logical right) and `sshr` (arithmetic right) take `k` in 1..lane bits, `shl`
+## takes `k` in 0..lane bits - 1. Forms: `.16b` (8-bit lanes), `.8h`, `.4s`, `.2d`.
+pub fn Asm.lushr16b(mut self, d int, n int, k int)
+    self.word(1862272000 + (16 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.lushr8h(mut self, d int, n int, k int)
+    self.word(1862272000 + (32 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.lushr4s(mut self, d int, n int, k int)
+    self.word(1862272000 + (64 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.lushr2d(mut self, d int, n int, k int)
+    self.word(1862272000 + (128 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.lsshr16b(mut self, d int, n int, k int)
+    self.word(1325401088 + (16 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.lsshr8h(mut self, d int, n int, k int)
+    self.word(1325401088 + (32 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.lsshr4s(mut self, d int, n int, k int)
+    self.word(1325401088 + (64 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.lsshr2d(mut self, d int, n int, k int)
+    self.word(1325401088 + (128 - k) * 65536 + n * 32 + d)
+
+pub fn Asm.lshl16b(mut self, d int, n int, k int)
+    self.word(1325421568 + (8 + k) * 65536 + n * 32 + d)
+
+pub fn Asm.lshl8h(mut self, d int, n int, k int)
+    self.word(1325421568 + (16 + k) * 65536 + n * 32 + d)
+
+pub fn Asm.lshl4s(mut self, d int, n int, k int)
+    self.word(1325421568 + (32 + k) * 65536 + n * 32 + d)
+
+pub fn Asm.lshl2d(mut self, d int, n int, k int)
+    self.word(1325421568 + (64 + k) * 65536 + n * 32 + d)
+
+## `dup vd.16b, wn` and `dup vd.8h, wn`: the low byte or halfword of a general register in every lane.
+pub fn Asm.ldup16b(mut self, d int, n int)
+    self.word(1308691456 + n * 32 + d)
+
+pub fn Asm.ldup8h(mut self, d int, n int)
+    self.word(1308756992 + n * 32 + d)
+
+## `movi vd.16b, #0x80`: every byte 0x80 (-128 as a signed byte).
+pub fn Asm.lmovi16b_80(mut self, d int)
+    self.word(1325720576 + d)
+
+## `mrs xd, ID_AA64ISAR0_EL1` (`k` 0) or `ID_AA64ISAR1_EL1` (`k` 1): the instruction-set feature registers. Linux
+## (and qemu user mode) answer them for EL0; macOS and Windows do not, so only the Linux path reads them.
+pub fn Asm.lmrs_isar(mut self, d int, k int)
+    self.word(3577218560 + k * 32 + d)
+
+## `ubfx xd, xn, #lsb, #width`.
+pub fn Asm.lubfx(mut self, d int, n int, lsb int, width int)
+    self.word(3544186880 + lsb * 65536 + (lsb + width - 1) * 1024 + n * 32 + d)
+
+## `prfm pldl1strm, [xn, #off]` (`kind` 1) or `prfm pldl1keep, [xn, #off]` (`kind` 0): a prefetch of the line at `xn + off` for a
+## load. `off` is a multiple of 8 from 0 to 32760. A prefetch never faults, so one past the end of a buffer is harmless
+## (ADR 1388, kksimp/ail#1800).
+pub fn Asm.lprfm(mut self, n int, off int, kind int)
+    self.word(4185915392 + (off / 8) * 1024 + n * 32 + kind)
+
+## `ld3 {vn.2d, vn+1.2d, vn+2.2d}`-style de-interleave for the plane join (ADR 1389): `ld3 {v<t>.2d, v<t+1>.2d, v<t+2>.2d}, [x<n>], #48`
+## (six doublewords: element `i` of the three registers is doubleword `3i`, `3i+1`, `3i+2`), `add vd.2d, vn.2d, vm.2d` and
+## `st1 {v<t>.2d}, [x<n>], #16`.
+pub fn Asm.lld3_2d(mut self, n int, t int)
+    self.word(1289702400 + n * 32 + t)
+
+pub fn Asm.ladd2d(mut self, d int, n int, m int)
+    self.word(1323336704 + m * 65536 + n * 32 + d)
+
+pub fn Asm.lst1_2d(mut self, n int, t int)
+    self.word(1285520384 + n * 32 + t)

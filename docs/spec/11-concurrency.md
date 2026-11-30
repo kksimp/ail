@@ -188,10 +188,19 @@ reported in a blocked task and names what it waits for. *(ADR 0186)*
 `g.wait_all()` waits for every task in the group and returns `! Trapped`,
 failing with the first trapped task's `Trapped`. `TaskGroup[T]()` is a group
 of tasks whose function returns `T`: `wait_all()` returns `List[T] ! Trapped`,
-the results in the order the tasks were added. *(ADR 1204)* When the block that holds
-the group ends, it waits for the tasks not yet waited; if one of them
-trapped, that trap ends the owner's task too, since nothing else would
-report it. *(ADR 0187)*
+the results in the order the tasks were added. *(ADR 1204)*
+`TaskGroup[T ! E]()` holds tasks whose function returns `T`, or `T ! F` where
+every error of `F` is one of `E`; `TaskGroup[! E]()` the same for tasks that
+return nothing. The errors are named: `TaskGroup[!T]` is an error.
+`wait_all()` returns `List[T] ! E | Trapped` (`! E | Trapped`), and its
+failure is that of the first task, in the order added, that failed or
+trapped; the tasks added after that one are cancelled (`conc.cancel.1`) and
+still waited. A trap in a task of such a group ends the program, as
+`t.wait()` of a task with errors of its own does. *(ADR 1209)* When the block
+that holds the group ends, it waits for the tasks not yet waited; if one of
+them trapped, that trap ends the owner's task too, since nothing else would
+report it; if one failed and `wait_all` never reported it, the error ends the
+program as an error that reached `main` does. *(ADR 0187, ADR 1209)*
 
 ```ail rules=conc.task.4,conc.task.8
 fn work(id int)
@@ -215,6 +224,25 @@ fn main() !
     print(g.wait_all()?)
 ```
 
+```ail rules=conc.task.8
+error struct BadInput "bad input {n}"
+    n int
+
+fn parse(n int) int ! BadInput
+    if n < 0
+        return BadInput(n: n)
+    n * 10
+
+fn main() !
+    g := TaskGroup[int ! BadInput]()
+    for n in [1, -2, 3]
+        g.add(spawn parse(n))
+    xs := g.wait_all() else err
+        print("failed: {err}")
+        List[int]()
+    print(xs.len())
+```
+
 **conc.task.10** — A field of a `unique` struct (`own.uniq.1`) may be a
 `TaskGroup`; a field of a struct that isn't `unique`, or of an enum variant,
 can't. The struct owns the group: tasks added through the field run until
@@ -222,8 +250,9 @@ the struct is released (`own.uniq.3`, `own.uniq.7`), and its release waits for
 them as the end of a group's block does (`conc.task.8`), so every task is
 waited exactly once (`conc.task.5`). The field can't be assigned. A task added
 to a group whose owner was already released, through a copy of the group made
-before, is waited at once. A field holds a `TaskGroup()` of tasks that return
-nothing, not a `TaskGroup[T]`. *(ADR 0996, ADR 1204)*
+before, is waited at once. The field may be a `TaskGroup[T]` or
+`TaskGroup[T ! E]`, whose `wait_all()` is called through the field.
+*(ADR 0996, ADR 1209)*
 
 ```ail rules=conc.task.10
 unique struct Pool
@@ -246,7 +275,46 @@ fn main()
     print(a + b)
 ```
 
+```ail rules=conc.task.10
+fn square(n int) int
+    n * n
+
+unique struct Batch
+    tasks TaskGroup[int]
+
+fn Batch.start(mut self, n int)
+    self.tasks.add(spawn square(n))
+
+fn main() !
+    mut b := Batch(tasks: TaskGroup[int]())
+    for i in 1..=3
+        b.start(i)
+    print(b.tasks.wait_all()?)
+```
+
+**conc.task.11** — *(experimental)* `task.stack_left() int` is the number of bytes of native stack the calling thread
+has left: the distance from its stack pointer to the end of its stack. The main thread's stack ends at its size limit
+less the runtime's reserve, a worker's at the bottom of its own stack, and it is right in a task and out of one, and
+before and after the first task starts. It reads no state a task could change, so it has no effect. A recursive
+interpreter compares it with the most one call of its own needs and raises its own error before the runtime's stack
+check, or the guard page, ends the program. *(ADR 1374)*
+
+```ail rules=conc.task.11
+fn depth(n int) int
+    if task.stack_left() < 65536
+        return n
+    depth(n + 1)
+
+fn main()
+    start := task.stack_left()
+    print(start > 65536)                    # true
+    print(depth(0) > 100)                   # true
+    print(task.stack_left() > start - 4096) # true: back where it was
+```
+
 ## Cancellation
+
+
 
 **conc.cancel.1** — `t.cancel()` asks task `t` to stop, and `g.cancel()`
 asks every task of group `g` to stop, including tasks added to it later.
@@ -701,7 +769,7 @@ thread pool. So does every loop `conc.par.2–4` prove independent, unless
 must also write only list elements, `int` accumulators, each accumulator by
 one `+=` outside nested loops, and lists it builds (`conc.par.16`); any other loop, a loop that captures a handle
 or a `ref`, and a loop with fewer than twice as many iterations as the workers
-it would use (`conc.par.17`), runs in order. Its body may read fields, `match`, bind with
+it would use (`conc.par.17`), runs in order, as does one `conc.par.21` has learned is too small. Its body may read fields, `match`, bind with
 `if x :=`, `x := e else ...` and `a, b := e`, and make tuples, maps, sets and comprehensions; it
 may not use `?`, read a field as `self.f`, or write a field of a variable it doesn't declare.
 A loop the judge keeps in order may still run its head on the pool (`conc.par.20`).
@@ -786,10 +854,98 @@ kernel uses one worker per 65536 operations of its work (the cost model of
 chunks per worker, so a loop that scales runs on 16 cores rather than 8 and a
 small one stays on few. A body with a loop, or a call of a function that has one
 or reaches itself, has work the count only bounds from below: such a region uses
-the whole pool. `AIL_THREADS` still sets the pool's size. With
+the whole pool, as does a written `par for` whose body calls a method or a
+function the count can't price (one of another module). `AIL_THREADS` still sets the pool's size. With
 `AIL_PAR_LOG` set, each region prints `par: N iterations of about W operations
 -> K of T workers, C chunks (conc.par.17)` on standard error. Results never
 depend on the number of workers (`conc.par.1`). *(ADR 0946)*
+
+**conc.par.21** — A region of a written `par for`, or of a loop the compiler chose that no
+loop encloses (in its function, or in a chunk, reached by a call, of a region with at least as many chunks as the pool has
+threads: such a loop runs in order there), learns what it costs. The first runs go to the pool (`conc.par.14`). One that
+finished within 400 microseconds is timed once in order on its next run; from then on the
+region takes the pool only when its iterations, at the nanoseconds each took in order (the
+mean of its last two runs in order), would take at least 80 microseconds, and else runs in
+order and is timed again. Sizes change from run to run, so the estimate is per iteration.
+This only chooses between the pool and the order of `conc.par.5`: results, traps and the
+effects seen never depend on it (`conc.par.1`). With `AIL_PAR_LOG` set, a region run in
+order says `par: N iterations in order, about T ns learned (conc.par.21)` on standard error.
+*(ADR 1317)*
+
+```ail rules=conc.par.21
+fn main()
+    mut out := List[int]()
+    for _ in 0..12
+        out.push(0)
+    mut total := 0
+    for k in 0..200
+        par for i in 0..12
+            out[i] = i * k
+        total += out[11]
+    print("{total}")
+```
+
+**conc.par.22** — A parallel region costs as little beyond its work as the runtime can make it.
+The chunks of a region are not queued one by one: a task record holds each, and one runner per
+worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
+counter. The main thread runs chunks as one more worker and waits only when none is left, and the
+last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
+worker with nothing to run looks at the queue for 200 microseconds before it sleeps, when the
+previous region ended within the last 500 microseconds (the workers of a pool with fewer cores than
+workers, the last one, sleep at once); an idle program sleeps at once and uses no processor time.
+A region reads no clock on the way in, and a spinning thread reads it once in 256 looks. This changes how long a region takes and nothing else: the chunks, their order
+and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
+is reported after the chunks before it ended, so it is still the trap of the first failing
+iteration in order. A region of a split loop (`conc.par.20`) is the exception: the main thread
+runs no chunk of it, because after a trap the block must run in order, for the tail's output before
+the trap. *(ADR 1327, ADR 1348)*
+
+```ail rules=conc.par.22
+fn main()
+    mut out := List[int]()
+    for _ in 0..4000
+        out.push(0)
+    mut total := 0
+    for k in 0..300
+        par for i in 0..4000
+            out[i] = i * k
+        total += out[3999]
+    print("{total}")
+```
+
+**conc.par.23** — With `AIL_PAR_CLASSES=1` in the environment (off by default) a region learns
+how many workers suit it. Each region tries three worker counts, twice each: the one
+`conc.par.17` chose, half of it, and the number of performance cores when the system reports
+fewer than that (macOS, `hw.perflevel0.logicalcpu`). It then keeps the count with the lowest time
+per iteration, and tries all again every 512 runs. On macOS the first workers, up to the
+performance cores the main thread leaves, run at the interactive quality-of-service class and the
+others at a lower one. Only the time of a region changes: results, traps and effects are those of
+`conc.par.1`. *(ADR 1327, amended)*
+
+
+**conc.par.24** — A block of 232 to 8192 bytes (a list of 30 to 1000 numbers, a task record) a
+task allocates comes from the running thread's own cache, as a small block does (ADR 0943),
+and no lock is taken once a refill has put blocks in it; a refill takes up to 16 KiB of such blocks
+at a time. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
+is as large as the performance cores, and its workers ask for the interactive quality of service.
+This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348)*
+
+```ail rules=conc.par.24
+fn row(i int, n int) float
+    mut v := List[float]()
+    for k in 0..n
+        v.push((k % 7).to_float() + i.to_float())
+    mut a := 0.0
+    for x in v
+        a += x
+    a
+
+fn main()
+    mut out := [0.0 for _ in 0..8]
+    par for i in 0..8
+        out[i] = row(i, 96)
+    print(out)
+```
 
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).

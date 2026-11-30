@@ -1,0 +1,113 @@
+# type.bytes.30 (ADR 1344): `out.block_q4_0(w, xt, nb, r0, r1)`, `block_q8_0` and `block_q4_k` give, for every row and
+# block, the sums of `w.dot_q4_0(x)` (ADR 1336) for every token of a block of tokens laid out by `acts.block_i8(k)`, a
+# lane past the last token 0, with the rows read in place from `w`.
+
+## The pseudo-random bytes of the test.
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn same(n int, v int) bytes
+    bytes.from_list([v.to_u8() for _i in 0..n])
+
+## The sums of one row (`kind` 0 to 2, `nb` blocks) against token `l`: the row kernels of ADR 1336.
+fn row_sums(kind int, w bytes, at int, x bytes, nb int) List[int]
+    if kind == 0
+        return w[at..at + 18 * nb].dot_q4_0(x)
+    if kind == 1
+        return w[at..at + 34 * nb].dot_q8_0(x)
+    w[at..at + 144 * nb].dot_q4_k(x)
+
+fn strides(kind int) int
+    if kind == 0
+        return 18
+    if kind == 1
+        return 34
+    144
+
+fn xcols(kind int) int
+    if kind == 2
+        return 256
+    32
+
+## The block product of rows `r0..r1`.
+fn product(kind int, w bytes, xt bytes, nb int, r0 int, r1 int) List[int]
+    mut out := List[int]()
+    if kind == 0
+        out.block_q4_0(w, xt, nb, r0, r1)
+    elif kind == 1
+        out.block_q8_0(w, xt, nb, r0, r1)
+    else
+        out.block_q4_k(w, xt, nb, r0, r1)
+    out
+
+## `t` tokens of `nb` blocks: the product against the per-token row sums, 0 in the lanes past the last token.
+fn check_case(kind int, nb int, t int, w bytes, toks List[bytes], r0 int, r1 int) int
+    k := nb * xcols(kind)
+    mut all := List[u8]()
+    for x in toks
+        for i in 0..k
+            all.push_u8(x.u8(i))
+    xt := bytes.from_list(all).block_i8(k)
+    tw := xt.len() / k
+    out := product(kind, w, xt, nb, r0, r1)
+    per := if kind == 2 then 2 * nb else nb
+    if out.len() != (r1 - r0) * per * tw
+        print("length kind {kind} nb {nb} t {t}: {out.len()}")
+        return 1
+    mut bad := 0
+    for r in r0..r1
+        for l in 0..tw
+            want := if l < t then row_sums(
+                kind,
+                w,
+                r * nb * strides(kind),
+                toks[l],
+                nb,
+            ) else [0 for _i in 0..per]
+            for p in 0..per
+                if out[((r - r0) * per + p) * tw + l] != want[p]
+                    bad += 1
+    if bad > 0
+        print("mismatch kind {kind} nb {nb} t {t}: {bad}")
+    bad
+
+fn main()
+    mut bad := 0
+    for kind in [0, 1, 2]
+        for nb in [1, 2, 3, 5, 8]
+            rows := 4
+            w := noise(rows * nb * strides(kind), 11 + kind)
+            for t in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16]
+                mut toks := List[bytes]()
+                for l in 0..t
+                    toks.push(noise(nb * xcols(kind), 100 + 7 * l + nb))
+                bad += check_case(kind, nb, t, w, toks, 1, 3)
+                bad += check_case(kind, nb, t, w, toks, 0, rows)
+                bad += check_case(kind, nb, t, w, toks, 2, 2)
+                bad += check_case(kind, nb, t, w, toks, 1, 4)
+    # Row counts around the blocks of 8 and the pairs of the `smmla` kernels (ADR 1365), windows in the middle.
+    for kind in [0, 1]
+        nb := 3
+        w := noise(19 * nb * strides(kind), 41 + kind)
+        for t in [4, 5, 16]
+            mut toks := List[bytes]()
+            for l in 0..t
+                toks.push(noise(nb * xcols(kind), 200 + 7 * l))
+            for win in [[0, 19], [0, 8], [3, 12], [1, 2], [0, 9], [5, 16], [0, 17], [0, 7], [2, 5]]
+                bad += check_case(kind, nb, t, w, toks, win[0], win[1])
+    # The extremes: every weight byte 0x00, 0xff, 0x80, 0x7f against -128 and 127 in every lane.
+    for kind in [0, 1, 2]
+        nb := 4
+        for wv in [0x00, 0xff, 0x80, 0x7f, 0x88]
+            w := same(2 * nb * strides(kind), wv)
+            for xv in [0x80, 0x7f]
+                mut toks := List[bytes]()
+                for _l in 0..16
+                    toks.push(same(nb * xcols(kind), xv))
+                bad += check_case(kind, nb, 16, w, toks, 0, 2)
+    print(bad)

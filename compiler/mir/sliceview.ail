@@ -1,0 +1,250 @@
+## Slices read in place (type.bytes.4, type.coll.4; #1727): `w := d[a..b]` followed by
+## `out.block_u4i8(w, ...)` copies `d[a..b]` (`rt.bytes_slice`), where `out.block_u4i8(d[a..b], ...)` reads it in
+## place (type.bytes.24). When every use of the slice's value is one of
+##   - a `len` (becomes `end - a`), or
+##   - the list operand of a kernel that takes a `(list, from)` pair, with `from` the constant 0
+##     (the pair becomes `(d, a)`), or
+##   - the operand of a list reduction (`sum` of `int`, `float` or `f32`, `min`, `max`), which becomes the variant that
+##     takes `(d, a, b)` and sums or compares the same elements in the same order (type.coll.12; `min` and `max` give an
+##     index in `d`, and the `get` of that index reads `d`),
+## the copy is dropped. The slice's bounds were checked before the copy, and `bytes` are immutable, so what the
+## kernels read is the bytes they read after the copy. A slice with any other use (a block parameter, a copy, a
+## call that wants the value) keeps its copy.
+##
+## `AIL_OPT_OFF=sliceview` turns the pass off.
+
+## The kernels that take a `bytes` as a list and its first byte, and the positions of the lists in their operands:
+## the first byte is the next operand.
+fn view_lists(name str) List[int]
+    match name
+        "rt.bblock_u4i8" | "rt.bblock_u8i8" => [1]
+        "rt.bmq_run" => [2]
+        "rt.rows_q" => [2]
+        "rt.rows_u4i8" => [1, 3, 5]
+        "rt.bytes_dot" | "rt.bytes_dot4" => [0, 2]
+        "rt.list_dot" | "rt.list_dot_f16" => [0, 2]
+        _ => []
+
+## Whether a list is only read by `name`, or by an instruction that cannot write memory: what may sit between a list's
+## slice and its uses for the slice to be read in place (a list, unlike `bytes`, can change under the window).
+fn reads_only(i Inst) bool
+    if i.op == "call"
+        return i.name == "rt.list_dot_len"
+            or i.name == "rt.list_dot_f16_len"
+            or i.name == "rt.list_dot"
+            or i.name == "rt.list_dot_f16"
+            or i.name == "rt.note_len"
+            or ranged_name(i.name) != ""
+            or ranged_name_of(i.name)
+    match i.op
+        "const" | "add" | "sub" | "mul" | "len" | "get" | "lt" | "le" | "gt" | "ge" | "eq" | "ne" | "and" | "or" | "not" | "neg" | "bounds" | "str" => true
+        _ => false
+
+## The variant of a list reduction that reads the window `(d, a, b)` of a list in place, else "".
+pub fn ranged_name(name str) str
+    match name
+        "rt.list_sum_float" => "rt.list_sum_float_r"
+        "rt.list_sum_f32" => "rt.list_sum_f32_r"
+        "rt.list_sum_int" => "rt.list_sum_int_r"
+        "rt.list_extreme" => "rt.list_extreme_r"
+        _ => ""
+
+fn ranged_name_of(name str) bool
+    name == "rt.list_sum_float_r"
+        or name == "rt.list_sum_f32_r"
+        or name == "rt.list_sum_int_r"
+        or name == "rt.list_extreme_r"
+
+pub fn slice_views(f Func) Func
+    if opt_off("sliceview") or f.name.starts_with("rt.")
+        return f
+    mut slices := Map[int, Inst]()
+    mut lists := Set[int]()
+    mut ext := Map[int, int]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call" and i.dst >= 0
+                if i.name == "rt.bytes_slice" and i.argc() == 3
+                    slices[i.dst] = i
+                elif i.name == "rt.list_slice" and i.argc() == 4
+                    slices[i.dst] = i
+                    lists.add(i.dst)
+    if slices.len() == 0
+        return f
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call"
+                and i.name == "rt.list_extreme"
+                and i.dst >= 0
+                and lists.contains(i.arg(0))
+                ext[i.dst] = i.arg(0)
+    defs := defs_of(f)
+    mut ok := Set[int]()
+    for v in slices.keys()
+        ok.add(v)
+    # Every use of a slice's value must be one the pass rewrites; `uses` has the (block, position) of each use of a
+    # list slice, whose reads must see no write.
+    mut uses := Map[int, List[int]]()
+    mut home := Map[int, List[int]]()
+    for b in 0..f.blocks.len()
+        blk := f.blocks[b]
+        for k in 0..blk.insts.len()
+            i := blk.insts[k]
+            if lists.contains(i.dst) and i.op == "call"
+                home[i.dst] = [b, k]
+                uses[i.dst] = []
+            for q in 0..i.argc()
+                v := i.arg(q)
+                if lists.contains(v) and v != i.dst
+                    mut us := uses.get(v) else
+                        ok.remove(v)
+                        continue
+                    us.push(b)
+                    us.push(k)
+                    uses[v] = us
+        for p in blk.term.args
+            for v in p
+                ok.remove(v)
+        if blk.term.cond >= 0
+            ok.remove(blk.term.cond)
+        if blk.term.value >= 0
+            ok.remove(blk.term.value)
+        for i in blk.insts
+            keep := rewritable(f, defs, ext, i)
+            for k in 0..i.argc()
+                v := i.arg(k)
+                if ok.contains(v) and not keep.contains(k)
+                    ok.remove(v)
+    mut preds := [[0] for _ in 0..f.blocks.len()]
+    for b in 0..f.blocks.len()
+        preds[b].clear()
+    for b in 0..f.blocks.len()
+        for t in f.blocks[b].term.targets
+            preds[t].push(b)
+    for v in slices.keys()
+        if not lists.contains(v) or not ok.contains(v)
+            continue
+        h := home[v]
+        if not quiet(f, preds, h[0], h[1], uses[v])
+            ok.remove(v)
+    if ok.len() == 0
+        return f
+    mut g := f
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        for i in f.blocks[b].insts
+            if i.op == "call"
+                and (i.name == "rt.bytes_slice" or i.name == "rt.list_slice")
+                and ok.contains(i.dst)
+                continue
+            if i.op == "len" and ok.contains(i.arg(0))
+                s := slices[i.arg(0)]
+                out.push(inst(i.dst, "sub", [s.arg(2), s.arg(1)]))
+                continue
+            if i.op == "get" and ok.contains(i.arg(0)) and ext.contains(i.arg(1))
+                s := slices[i.arg(0)]
+                out.push(i.with_arg(0, s.arg(0)))
+                continue
+            mut j := i
+            if i.op == "call" and ranged_name(i.name) != "" and ok.contains(i.arg(0))
+                s := slices[i.arg(0)]
+                mut args := [s.arg(0), s.arg(1), s.arg(2)]
+                for k in 1..i.argc()
+                    args.push(i.arg(k))
+                j = i.with_args(args)
+                j.name = ranged_name(i.name)
+                out.push(j)
+                continue
+            if i.op == "call"
+                for k in view_lists(i.name)
+                    s := slices.get(j.arg(k)) else continue
+                    if ok.contains(j.arg(k))
+                        j = j.with_arg(k, s.arg(0)).with_arg(k + 1, s.arg(1))
+            out.push(j)
+        g.blocks[b].insts = out
+    g
+
+## Whether nothing but reads can run between the list slice at (`sb`, `sk`) and its uses (`uses`: block and position
+## pairs), on any path from the slice to a use: the blocks that can be reached from the slice and can reach a use are
+## checked whole, the slice's own block after the slice, and a block with a last use up to that use.
+fn quiet(f Func, preds List[List[int]], sb int, sk int, uses List[int]) bool
+    mut last := Map[int, int]()
+    mut q := 0
+    while q < uses.len()
+        b := uses[q]
+        k := uses[q + 1]
+        cur := last.get(b) else -1
+        if k > cur
+            last[b] = k
+        q += 2
+    # What can run after the slice, before a use, without passing the slice again: the blocks reached by at least one
+    # edge, and the blocks from which a use is reached by at least one edge. A path that comes back to the slice's own
+    # block takes the slice again, so it doesn't count.
+    mut after := Set[int]()
+    mut work := List[int]()
+    for t in f.blocks[sb].term.targets
+        work.push(t)
+    while work.len() > 0
+        b := work.pop() else break
+        if b == sb or after.contains(b)
+            continue
+        after.add(b)
+        for t in f.blocks[b].term.targets
+            work.push(t)
+    mut before := Set[int]()
+    mut sb_through := false
+    for b in last.keys()
+        if b == sb
+            continue
+        for p in preds[b]
+            work.push(p)
+    while work.len() > 0
+        b := work.pop() else break
+        if b == sb
+            sb_through = true
+            continue
+        if before.contains(b)
+            continue
+        before.add(b)
+        for p in preds[b]
+            work.push(p)
+    for b in last.keys()
+        if b != sb and not after.contains(b)
+            return false
+    for b in 0..f.blocks.len()
+        if b != sb and not after.contains(b)
+            continue
+        through := if b == sb then sb_through else before.contains(b)
+        if not through and not last.contains(b)
+            continue
+        insts := f.blocks[b].insts
+        from := if b == sb then sk + 1 else 0
+        to := if through then insts.len() else last[b]
+        for k in from..to
+            if not reads_only(insts[k])
+                return false
+    true
+
+## The operand positions of `i` that are a slice's value the pass can rewrite: a `len`'s operand, the list operand of a
+## reduction, the list operand of the `get` of an index a `min` or `max` of the slice found, and the list operands of
+## a kernel whose first byte is the constant 0.
+fn rewritable(f Func, defs List[Def], ext Map[int, int], i Inst) Set[int]
+    mut keep := Set[int]()
+    if i.op == "len"
+        keep.add(0)
+        return keep
+    if i.op == "get"
+        e := ext.get(i.arg(1)) else return keep
+        if e == i.arg(0)
+            keep.add(0)
+        return keep
+    if i.op != "call"
+        return keep
+    if ranged_name(i.name) != ""
+        keep.add(0)
+        return keep
+    for k in view_lists(i.name)
+        if z := const_of(f, defs, i.arg(k + 1))
+            if z == 0
+                keep.add(k)
+    keep

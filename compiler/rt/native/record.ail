@@ -593,6 +593,20 @@ fn rec_time_now_ms() int
     rec_w_int("time.now_ms", r)
     r
 
+fn rec_time_user_mono_ns() int
+    if rec_mode() == 2
+        return rec_r_int("time.mono_ns")
+    r := time_user_mono_ns()
+    rec_w_int("time.mono_ns", r)
+    r
+
+fn rec_time_since_ms(start_ns int) int
+    if rec_mode() == 2
+        return rec_r_int("time.since_ms")
+    r := time_since_ms(start_ns)
+    rec_w_int("time.since_ms", r)
+    r
+
 fn rec_time_sleep_ms(ms int)
     if rec_mode() == 2
         rec_r_unit("time.sleep_ms", "")
@@ -862,7 +876,7 @@ fn rec_fs_trash(path str, at str)
     rec_w_unit("fs.trash", 1)
 
 ## `fs.scan` (std.fs.23): `{"struct":"fs.Scan","fields":[[ENTRY,...],[PATH,...]]}`
-## with each entry the array of its nine fields.
+## with each entry the array of its ten fields.
 fn rec_fs_scan(root str, same_device bool, at str) int
     if rec_mode() == 2
         p := rec_next("fs.scan")
@@ -901,7 +915,9 @@ fn rec_fs_scan(root str, same_device bool, at str) int
                     rec_byte(s, 44)
                     rec_int(s, load64(e + 8 * k))
                 rec_text(s, if load64(e + 56) != 0 then ",true" else ",false")
-                rec_text(s, if load64(e + 64) != 0 then ",true]" else ",false]")
+                rec_text(s, if load64(e + 64) != 0 then ",true," else ",false,")
+                rec_int(s, load64(e + 72))
+                rec_byte(s, 93)
             rec_text(s, "],")
             rec_w_strs_body(s, list_at(load64(r + 8)))
             rec_text(s, "]}")
@@ -911,7 +927,7 @@ fn rec_fs_scan(root str, same_device bool, at str) int
 ## One entry of a recorded scan; the cursor is at its `[`.
 fn rec_c_scan_entry() int
     rec_c_open()
-    e := obj_new(72, 4)
+    e := obj_new(80, 4)
     store64(e, str_addr(rec_c_str()))
     for k in 1..7
         rec_c_next()
@@ -920,6 +936,8 @@ fn rec_c_scan_entry() int
     store64(e + 56, if rec_c_bool() then 1 else 0)
     rec_c_next()
     store64(e + 64, if rec_c_bool() then 1 else 0)
+    rec_c_next()
+    store64(e + 72, rec_c_int())
     rec_c_next()
     e
 
@@ -988,12 +1006,83 @@ fn rec_fs_sync(path str, at str)
     fs_sync(path, at)
     rec_w_unit("fs.sync", 1)
 
+fn rec_fs_sync_volume(path str, at str)
+    if rec_mode() == 2
+        rec_r_unit("fs.sync_volume", at)
+        return
+    fs_sync_volume(path, at)
+    rec_w_unit("fs.sync_volume", 1)
+
+fn rec_fs_make_dir_one(path str, at str)
+    if rec_mode() == 2
+        rec_r_unit("fs.make_dir_one", at)
+        return
+    fs_make_dir_one(path, at)
+    rec_w_unit("fs.make_dir_one", 1)
+
 fn rec_fs_write_at(path str, off int, data str, at str)
     if rec_mode() == 2
         rec_r_unit("fs.write_at", at)
         return
     fs_write_at(path, off, data, at)
     rec_w_unit("fs.write_at", 1)
+
+## `fs.fd_open`, `fs.fd_read`, `fs.fd_write` and `fs.fd_close` (std.fs.45-48): a replay
+## hands back the recorded descriptor number and bytes and touches no file, so a
+## close never releases a descriptor the replaying program does not own.
+fn rec_fs_fd_open(path str, mode int, at str) int
+    if rec_mode() == 2
+        p := rec_next("fs.fd_open")
+        if rec_failed(p)
+            rec_raise(p, at)
+            return -1
+        mut i := p
+        mut v := 0
+        while load8(i) >= 48 and load8(i) <= 57
+            v = v * 10 + load8(i) - 48
+            i += 1
+        return v
+    r := fs_fd_open(path, mode, at)
+    s := rec_begin("fs.fd_open", 1)
+    if s != 0
+        if failed()
+            rec_fail(s)
+        else
+            rec_int(s, r)
+        rec_end(s)
+    r
+
+fn rec_fs_fd_read(fd int, path str, off int, len int, at str) str
+    if rec_mode() == 2
+        return rec_r_bytes("fs.fd_read", at)
+    r := fs_fd_read(fd, path, off, len, at)
+    rec_w_bytes("fs.fd_read", r)
+    r
+
+fn rec_fs_fd_read_into(fd int, path str, off int, buf List[int], n int, at str) int
+    if rec_mode() == 2
+        s := rec_r_bytes("fs.fd_read_into", at)
+        return fsfd_fill_list(buf, str_addr(s) + 16, load64(str_addr(s)))
+    r := fs_fd_read_into(fd, path, off, buf, n, at)
+    if r >= 0
+        p := list_addr(buf)
+        t := str_new(r + 1, r)
+        copy_bytes(t + 16, load64(p + 16), r)
+        store64(t, r)
+        rec_w_bytes("fs.fd_read_into", str_at(t))
+    r
+
+fn rec_fs_fd_write(fd int, path str, off int, data str, at str)
+    if rec_mode() == 2
+        rec_r_unit("fs.fd_write", at)
+        return
+    fs_fd_write(fd, path, off, data, at)
+    rec_w_unit("fs.fd_write", 1)
+
+fn rec_fs_fd_close(fd int)
+    if rec_mode() == 2
+        return
+    fs_fd_close(fd)
 
 fn rec_env_vars() int
     if rec_mode() == 2

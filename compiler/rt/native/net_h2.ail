@@ -1,62 +1,118 @@
 ## Runtime: part of the AIL native runtime; linked into user executables
 ## under the Runtime Exception (see LICENSE).
 ##
-## The HTTP/2 client (ADR 0913, std.net.31; RFC 9113, RFC 7541): one request on a fresh
-## TLS connection whose ALPN choice was `h2` (`TS_ALPN` of tls_client.ail).
-## The connection preface and SETTINGS go first, then the request's HEADERS
-## (pseudo-headers in the order :method, :authority, :scheme, :path, then the
-## regular headers in a stable browser-like order, `h2_rank`) and DATA, within
-## the server's flow-control windows. The response's HEADERS (with HPACK, the
-## dynamic table and Huffman coding), CONTINUATION, DATA, SETTINGS, PING,
-## WINDOW_UPDATE, GOAWAY and RST_STREAM are handled until stream 1 ends. The
-## connection is then closed, not pooled. A server that doesn't choose `h2`
-## never gets here: `net_http.ail` sends HTTP/1.1 as before. Not built yet:
-## server push (refused with ENABLE_PUSH 0), several streams, Huffman coding
-## of what we send, pooling.
+## The HTTP/2 client (ADR 0913, std.net.31; RFC 9113, RFC 7541) on a TLS
+## connection whose ALPN choice was `h2` (`TS_ALPN` of tls_client.ail). The
+## connection preface and SETTINGS go first. Each request is a stream: its
+## HEADERS (pseudo-headers in the order :method, :authority, :scheme, :path,
+## then the regular headers in a stable browser-like order, `h2_rank`) and DATA
+## within the server's flow-control windows; the response's HEADERS (with
+## HPACK, the dynamic table and Huffman coding), CONTINUATION, DATA, SETTINGS,
+## PING, WINDOW_UPDATE, GOAWAY and RST_STREAM are routed by stream id.
+##
+## Several requests share one connection (std.net.19, std.net.31, ADR 1338).
+## The connection stays in the pool while streams are open, up to the server's
+## MAX_CONCURRENT_STREAMS (`H2_MAXS`). Tasks run on real threads, so:
+##  - `H2_SLK` (a short lock) guards the stream table, the send windows and the
+##    use count's neighbours; nothing blocking happens under it.
+##  - `H2_WLK` orders writes: a request's HEADERS and CONTINUATION frames, and
+##    the stream ids, go out under it, one frame at a time otherwise.
+##  - `H2_RTOK` is the reader's token. The task that holds it reads frames and
+##    routes them to the streams of every task; the others sleep on `H2_EVT`
+##    and look at their own stream's `H2S_DONE`, taking the token when it frees.
+## A connection failure fails every open stream with the same error; a stream's
+## own timeout cancels only that stream (RST_STREAM). GOAWAY stops new streams
+## and fails those above its last id, to be sent again once (ADR 0915). Not
+## built yet: server push (refused with ENABLE_PUSH 0), Huffman coding of what
+## we send, MAX_FRAME_SIZE above 16384.
 
 # The state of one connection: words of an object.
 H2_O := 0
 H2_H := 8
-H2_URL := 16
-H2_AT := 24
-H2_RB := 32
-H2_WB := 40
-H2_SWIN := 48
-H2_TWIN := 56
-H2_IWIN := 64
-H2_CRCV := 72
-H2_TRCV := 80
-H2_DYN := 88
-H2_DN := 96
-H2_DSZ := 104
-H2_DMAX := 112
-H2_SN := 120
-H2_SV := 128
-H2_TRIE := 136
-H2_POS := 144
-H2_ERR := 152
-H2_STATUS := 160
-H2_FINAL := 168
-H2_KEEP := 176
-H2_HEADERS := 184
-H2_ALL := 192
-H2_BODY := 200
-H2_BLK := 208
-H2_INBLK := 216
-H2_ENDS := 224
-H2_DONE := 232
-H2_SEND := 240
-H2_SENDPOS := 248
-H2_FT := 256
-H2_FF := 264
-H2_FS := 272
-H2_FL := 280
-H2_SID := 288
-H2_NEXT := 296
-H2_NOREUSE := 304
-H2_GOT := 312
-H2_RETRY := 320
-H2_BYTES := 328
+H2_RB := 16
+H2_SWIN := 24
+H2_IWIN := 32
+H2_CRCV := 40
+H2_DYN := 48
+H2_DN := 56
+H2_DSZ := 64
+H2_DMAX := 72
+H2_SN := 80
+H2_SV := 88
+H2_TRIE := 96
+H2_POS := 104
+H2_ERR := 112
+H2_KEEP := 120
+H2_BLK := 128
+H2_INBLK := 136
+H2_ENDS := 144
+H2_FT := 152
+H2_FF := 160
+H2_FS := 168
+H2_FL := 176
+H2_NEXT := 184
+H2_STREAMS := 192
+H2_USE := 200
+H2_MAXS := 208
+H2_DEAD := 216
+H2_CLOSED := 224
+H2_SLK := 232
+H2_WLK := 240
+H2_RTOK := 248
+H2_EVT := 256
+H2_WAITERS := 264
+H2_FKIND := 272
+H2_FMSG := 280
+H2_CUR := 288
+H2_BSID := 296
+H2_NOPOOL := 304
+H2_BYTES := 312
+
+# One stream: words of an object. `H2S_DONE` is 0 while it runs, 1 when the
+# response is complete and 2 after a failure (`H2S_KIND`, `H2S_MSG`); the
+# reader sets it last, with an atomic store, and the owner reads the rest after.
+H2S_ID := 0
+H2S_STATUS := 8
+H2S_FINAL := 16
+H2S_HEADERS := 24
+H2S_ALL := 32
+H2S_BODY := 40
+H2S_DONE := 48
+H2S_SEND := 56
+H2S_SENDPOS := 64
+H2S_TRCV := 72
+H2S_TWIN := 80
+H2S_KIND := 88
+H2S_MSG := 96
+H2S_RETRY := 104
+H2S_GOT := 112
+H2S_ACT := 120
+H2S_TIMEOUT := 128
+H2S_DEADLINE := 136
+H2S_STREAM := 144
+H2S_QH := 152
+H2S_QT := 160
+H2S_AVAIL := 168
+H2S_CONS := 176
+H2S_BYTES := 184
+
+# `net.open` over HTTP/2 (std.net.25, std.net.90): a stream with `H2S_STREAM` 1
+# keeps its body as a queue of the DATA payloads, for the caller to read. The
+# reader (whoever holds the token) is the one producer and the caller the one
+# consumer, so no lock is needed: a node is three words (next, payload, offset
+# taken), the reader links it with an atomic store, `H2S_QH` is the consumer's
+# last node and `H2S_QT` the producer's. `H2S_AVAIL` is the bytes queued and
+# `H2S_CONS` the bytes taken and not yet credited. The stream window is
+# credited as the caller reads, so a body nobody reads stops the server at the
+# stream window; the connection window is credited on arrival.
+Q_NEXT := 0
+Q_DATA := 8
+Q_OFF := 16
+
+# The most streams open on one connection, and what we assume of the server's
+# MAX_CONCURRENT_STREAMS until its SETTINGS arrive.
+H2_SLOTS := 128
+H2_MAXS_DFLT := 100
 
 # Our SETTINGS: INITIAL_WINDOW_SIZE, and the connection window we open.
 H2_RWIN := 6291456
@@ -77,9 +133,6 @@ fn h2_pow2(bits int) int
     for _ in 0..bits
         v = v * 2
     v
-
-fn h2_fail(c int, msg str) int
-    net_fail(str_at(load64(c + H2_URL)), "protocol", msg, str_at(load64(c + H2_AT)))
 
 ## Remember the first decoding error.
 fn h2_seterr(c int, msg str)
@@ -266,7 +319,7 @@ fn h2_build(
     if not http_given(hdrs, "accept")
         cnt = h2_add(names, vals, ranks, cnt, "accept", "*/*")
     if not http_given(hdrs, "accept-encoding")
-        cnt = h2_add(names, vals, ranks, cnt, "accept-encoding", "gzip, deflate")
+        cnt = h2_add(names, vals, ranks, cnt, "accept-encoding", "gzip, deflate, br, zstd")
     if load64(str_addr(ctype)) > 0 and not http_given(hdrs, "content-type")
         cnt = h2_add(names, vals, ranks, cnt, "content-type", ctype)
     if has_body
@@ -454,10 +507,12 @@ fn h2_dyn_add(c int, name str, value str)
     store64(c + H2_DN, n + 1)
     store64(c + H2_DSZ, load64(c + H2_DSZ) + sz)
 
-## A decoded header field: `:status` sets the status, other fields of the
-## response's head go to the maps; interim (1xx) heads and trailers are
-## decoded for the table's sake and dropped.
+## A decoded header field of the block of the stream `H2_CUR` (0 when that
+## stream is gone: the field is decoded for the table's sake and dropped):
+## `:status` sets the status, other fields of the response's head go to the
+## maps; interim (1xx) heads and trailers are dropped.
 fn h2_emit(c int, name str, value str)
+    s := load64(c + H2_CUR)
     np := str_addr(name)
     if load64(np) == 0
         h2_seterr(c, "a header has an empty name")
@@ -468,20 +523,21 @@ fn h2_emit(c int, name str, value str)
             if st < 100
                 h2_seterr(c, "the :status `{value}` is not a status")
                 return
-            if load64(c + H2_KEEP) != 0
-                store64(c + H2_STATUS, st)
+            if s != 0 and load64(c + H2_KEEP) != 0
+                store64(s + H2S_STATUS, st)
                 if st >= 200
-                    store64(c + H2_FINAL, 1)
+                    store64(s + H2S_FINAL, 1)
                 else
                     store64(c + H2_KEEP, 0)
         return
-    if load64(c + H2_KEEP) != 0 and load64(c + H2_FINAL) != 0
-        http_header(load64(c + H2_HEADERS), load64(c + H2_ALL), name, value)
+    if s != 0 and load64(c + H2_KEEP) != 0 and load64(s + H2S_FINAL) != 0
+        http_header(load64(s + H2S_HEADERS), load64(s + H2S_ALL), name, value)
 
 ## Decode the header block of `n` bytes at `p`: 1, or 0 with the error in `c`.
 fn h2_decode(c int, p int, n int) int
     store64(c + H2_POS, 0)
-    store64(c + H2_KEEP, if load64(c + H2_FINAL) == 0 then 1 else 0)
+    cur := load64(c + H2_CUR)
+    store64(c + H2_KEEP, if cur != 0 and load64(cur + H2S_FINAL) == 0 then 1 else 0)
     while load64(c + H2_POS) < n and load64(c + H2_ERR) == 0
         b := load8(p + load64(c + H2_POS))
         if b.bit_and(128) != 0
@@ -516,12 +572,195 @@ fn h2_decode(c int, p int, n int) int
         return 0
     1
 
+# ---- the streams of a connection ----
+
+## A new stream with its own timeouts: `timeout` ms without progress, and the
+## absolute `deadline` (`time_mono_ms`, 0 for none).
+fn h2_stream_new(timeout int, deadline int) int
+    s := obj_new(H2S_BYTES, 4)
+    for i in 0..H2S_BYTES / 8
+        store64(s + 8 * i, 0)
+    store64(s + H2S_HEADERS, map_new(1, 0, 0))
+    store64(s + H2S_ALL, map_new(1, 1, 8))
+    store64(s + H2S_BODY, hb_new())
+    store64(s + H2S_TIMEOUT, timeout)
+    store64(s + H2S_DEADLINE, deadline)
+    store64(s + H2S_ACT, time_mono_ms())
+    dummy := obj_new(24, 4)
+    for i in 0..3
+        store64(dummy + 8 * i, 0)
+    store64(s + H2S_QH, dummy)
+    store64(s + H2S_QT, dummy)
+    s
+
+## Put `s` (its id set) in the table of `c`: false when the connection no
+## longer takes streams or the table is full.
+fn h2_register(c int, s int) bool
+    lock(c + H2_SLK)
+    mut ok := false
+    if atomic_load(c + H2_DEAD) == 0
+        tab := load64(c + H2_STREAMS)
+        mut i := 0
+        while i < H2_SLOTS and not ok
+            if load64(tab + 8 * i) == 0
+                store64(tab + 8 * i, s)
+                store64(s + H2S_TWIN, load64(c + H2_IWIN))
+                ok = true
+            i += 1
+    unlock(c + H2_SLK)
+    ok
+
+## Take `s` out of the table (when it is not there, nothing happens).
+fn h2_stream_end(c int, s int)
+    lock(c + H2_SLK)
+    tab := load64(c + H2_STREAMS)
+    mut i := 0
+    while i < H2_SLOTS
+        if load64(tab + 8 * i) == s
+            store64(tab + 8 * i, 0)
+        i += 1
+    unlock(c + H2_SLK)
+
+## The open stream `id`, or 0.
+fn h2_stream_find(c int, id int) int
+    lock(c + H2_SLK)
+    tab := load64(c + H2_STREAMS)
+    mut r := 0
+    mut i := 0
+    while i < H2_SLOTS and r == 0
+        s := load64(tab + 8 * i)
+        if s != 0 and load64(s + H2S_ID) == id
+            r = s
+        i += 1
+    unlock(c + H2_SLK)
+    r
+
+## Wake the tasks that sleep on the connection: a stream ended, a window
+## opened, the connection failed, or the reader's token is free.
+fn h2_signal(c int)
+    atomic_add(c + H2_EVT, 1)
+    if atomic_load(c + H2_WAITERS) != 0
+        futex_wake(c + H2_EVT, 2147483647)
+
+## Sleep until `h2_signal` (the event word is no longer `seen`) or `ms`.
+fn h2_nap(c int, seen int, ms int)
+    if det_on()
+        det_relax()
+        return
+    atomic_add(c + H2_WAITERS, 1)
+    if atomic_load(c + H2_EVT) == seen
+        low := seen.bit_and(4294967295)
+        if load64(global(MULTI)) != 0 and worker_index() >= 0
+            wait_enter()
+            futex_wait_timed(c + H2_EVT, low, ms)
+            wait_leave()
+        else
+            futex_wait_timed(c + H2_EVT, low, ms)
+    atomic_add(c + H2_WAITERS, -1)
+
+## The write lock: a futex mutex that sleeps in slices, so a task on a
+## deterministic schedule gives the turn away instead of blocking it.
+fn h2_wlock(c int)
+    w := c + H2_WLK
+    while atomic_cas(w, 0, 1) != 0
+        if det_on()
+            det_relax()
+        else
+            futex_wait_timed(w, 1, 20)
+
+fn h2_wunlock(c int)
+    w := c + H2_WLK
+    atomic_store(w, 0)
+    futex_wake(w, 1)
+
+## The stream `s` fails with `kind` and `msg` (once: a finished stream stays
+## as it is). `retry`: the server did not process it (GOAWAY, REFUSED_STREAM),
+## so it goes again on a new connection (`H2S_RETRY` 1; 2 is a request that
+## got no frame before the connection closed, sent again only when the
+## connection was reused).
+fn h2_stream_fail(c int, s int, kind str, msg str, retry bool)
+    store64(s + H2S_KIND, str_addr(kind))
+    store64(s + H2S_MSG, str_addr(msg))
+    store64(s + H2S_RETRY, if retry then 1 else 0)
+    if atomic_cas(s + H2S_DONE, 0, 2) == 0
+        h2_signal(c)
+
+fn h2_stream_done(c int, s int)
+    if atomic_cas(s + H2S_DONE, 0, 1) == 0
+        h2_signal(c)
+
+## Any frame of the stream arrived: it did something.
+fn h2_touch(s int)
+    store64(s + H2S_GOT, 1)
+    store64(s + H2S_ACT, time_mono_ms())
+
+## Close the socket once (the last stream is over, or nobody used it).
+fn h2_close(c int)
+    if atomic_cas(c + H2_CLOSED, 0, 1) == 0
+        pool_remove_h2(c)
+        net_close(load64(c + H2_H))
+
+## No new streams on `c`; out of the pool; closed at once if idle.
+fn h2_kill(c int)
+    atomic_store(c + H2_DEAD, 1)
+    pool_remove_h2(c)
+    if atomic_load(c + H2_USE) == 0
+        h2_close(c)
+
+## One user of the connection is done: the last one closes a dead connection
+## and refreshes the idle time of a live one.
+fn h2_unuse(c int)
+    if atomic_add(c + H2_USE, -1) == 1
+        if atomic_load(c + H2_DEAD) != 0
+            h2_close(c)
+        else
+            pool_idle(c)
+
+## The connection failed: every open stream fails with the same error, and the
+## connection takes no more. A stream that had no frame yet on a connection the
+## server closed may be sent again (ADR 0915). Always 0.
+fn h2_fatal(c int, kind str, msg str) int
+    lock(c + H2_SLK)
+    if load64(c + H2_FMSG) == 0
+        store64(c + H2_FKIND, str_addr(kind))
+        store64(c + H2_FMSG, str_addr(msg))
+    tab := load64(c + H2_STREAMS)
+    for i in 0..H2_SLOTS
+        s := load64(tab + 8 * i)
+        if s != 0 and atomic_load(s + H2S_DONE) == 0
+            store64(s + H2S_KIND, str_addr(kind))
+            store64(s + H2S_MSG, str_addr(msg))
+            store64(s + H2S_RETRY, if kind == "closed" and load64(s + H2S_GOT) == 0 then 2 else 0)
+            atomic_store(s + H2S_DONE, 2)
+    unlock(c + H2_SLK)
+    h2_kill(c)
+    h2_signal(c)
+    0
+
+fn h2_proto(c int, msg str) int
+    h2_fatal(c, "protocol", msg)
+
+## A failed read or write (`e` as `net_io_fail` takes it) fails the connection.
+fn h2_io_fatal(c int, e int) int
+    o := load64(c + H2_O)
+    if e <= -1000000
+        return h2_fatal(c, "tls", str_at(load64(load64(o + NET_TLS) + TS_MSG)))
+    if e == -1000
+        return h2_fatal(c, "closed", "the connection closed before the whole response arrived")
+    if e == -110
+        return h2_fatal(
+            c,
+            "timed_out",
+            "the server made no progress for {load64(o + NET_TIMEOUT)} ms",
+        )
+    h2_fatal(c, net_errno_kind(-e), "the connection failed")
+
 # ---- frames ----
 
-## Send one frame of `n` payload bytes at `p` (at most `H2_MAXF`): 1, or 0
-## with the error set.
-fn h2_frame(c int, ty int, flags int, stream int, p int, n int) int
-    w := load64(c + H2_WB)
+## Write one frame of `n` payload bytes at `p` (at most `H2_MAXF`): 0, or a
+## negative error. The caller holds the write lock, or owns the connection.
+fn h2_wire(c int, ty int, flags int, stream int, p int, n int) int
+    w := alloc_raw(n + 16, KIND_BYTES)
     store8(w, n.shr(16).bit_and(255))
     store8(w + 1, n.shr(8).bit_and(255))
     store8(w + 2, n.bit_and(255))
@@ -530,37 +769,45 @@ fn h2_frame(c int, ty int, flags int, stream int, p int, n int) int
     h2_w32(w + 5, stream)
     if n > 0
         copy_bytes(w + 9, p, n)
-    o := load64(c + H2_O)
-    e := tc_write(o, w, 9 + n)
+    tc_write(load64(c + H2_O), w, 9 + n)
+
+## `h2_wire` that fails the connection on an error: 1, or 0.
+fn h2_frame(c int, ty int, flags int, stream int, p int, n int) int
+    e := h2_wire(c, ty, flags, stream, p, n)
     if e < 0
-        net_io_fail(o, e, str_at(load64(c + H2_AT)))
+        h2_io_fatal(c, e)
         return 0
     1
+
+## One frame under the write lock.
+fn h2_send(c int, ty int, flags int, stream int, p int, n int) int
+    h2_wlock(c)
+    r := h2_frame(c, ty, flags, stream, p, n)
+    h2_wunlock(c)
+    r
 
 fn h2_window_update(c int, stream int, inc int) int
     t := alloc_raw(8, KIND_BYTES)
     h2_w32(t, inc)
-    h2_frame(c, 8, 0, stream, t, 4)
+    h2_send(c, 8, 0, stream, t, 4)
 
 ## Read one frame into the read buffer: its type, flags, stream and length
-## go to the state; the payload is at `H2_RB` + 9. 1, or 0 with the error set.
+## go to the state; the payload is at `H2_RB` + 9. 1, or 0 with the connection
+## failed. Only the reader calls it.
 fn h2_read(c int) int
     rb := load64(c + H2_RB)
     o := load64(c + H2_O)
     store64(rb + 8, 0)
     e := http_take(o, rb, 9)
     if e < 0
-        http_read_fail(o, e, str_at(load64(c + H2_URL)), str_at(load64(c + H2_AT)))
-        return 0
+        return h2_io_fatal(c, e)
     p := load64(rb)
     n := load8(p) * 65536 + load8(p + 1) * 256 + load8(p + 2)
     if n > H2_MAXF
-        h2_fail(
+        return h2_proto(
             c,
             "the server sent a frame of {n} bytes, over the 16384 allowed (FRAME_SIZE_ERROR)",
         )
-        return 0
-    store64(c + H2_GOT, 1)
     store64(c + H2_FT, load8(p + 3))
     store64(c + H2_FF, load8(p + 4))
     store64(c + H2_FS, h2_r32(p + 5).bit_and(2147483647))
@@ -568,39 +815,44 @@ fn h2_read(c int) int
     if n > 0
         e2 := http_take(o, rb, n)
         if e2 < 0
-            http_read_fail(o, e2, str_at(load64(c + H2_URL)), str_at(load64(c + H2_AT)))
-            return 0
+            return h2_io_fatal(c, e2)
     1
 
-## Send as much of the request body as the windows allow: 1, or 0 on a
-## write failure.
-fn h2_pump(c int) int
-    s := load64(c + H2_SEND)
-    if s == 0
+## Send as much of the request body of `s` as the windows allow: 1, or 0 on a
+## write failure (the connection has failed).
+fn h2_pump(c int, s int) int
+    sd := load64(s + H2S_SEND)
+    if sd == 0
         return 1
-    total := load64(s)
-    while load64(c + H2_SENDPOS) < total
-        pos := load64(c + H2_SENDPOS)
+    total := load64(sd)
+    while load64(s + H2S_SENDPOS) < total
+        pos := load64(s + H2S_SENDPOS)
+        lock(c + H2_SLK)
         sw := load64(c + H2_SWIN)
-        tw := load64(c + H2_TWIN)
-        win := if sw < tw then sw else tw
-        if win <= 0
-            return 1
+        tw := load64(s + H2S_TWIN)
         mut k := total - pos
-        if k > win
-            k = win
+        if k > sw
+            k = sw
+        if k > tw
+            k = tw
         if k > H2_MAXF
             k = H2_MAXF
+        if k > 0
+            store64(c + H2_SWIN, sw - k)
+            store64(s + H2S_TWIN, tw - k)
+        unlock(c + H2_SLK)
+        if k <= 0
+            return 1
         last := pos + k == total
-        if h2_frame(c, 0, if last then 1 else 0, load64(c + H2_SID), s + 16 + pos, k) == 0
+        if h2_send(c, 0, if last then 1 else 0, load64(s + H2S_ID), sd + 16 + pos, k) == 0
             return 0
-        store64(c + H2_SWIN, sw - k)
-        store64(c + H2_TWIN, tw - k)
-        store64(c + H2_SENDPOS, pos + k)
+        store64(s + H2S_SENDPOS, pos + k)
+        store64(s + H2S_ACT, time_mono_ms())
     1
 
-## Send the header block `blk` as HEADERS and CONTINUATION frames.
-fn h2_send_headers(c int, blk int, end_stream bool) int
+## Send the header block `blk` of stream `sid` as HEADERS and CONTINUATION
+## frames, under the write lock.
+fn h2_send_headers(c int, sid int, blk int, end_stream bool) int
     p := load64(blk)
     n := load64(blk + 8)
     mut off := 0
@@ -613,107 +865,203 @@ fn h2_send_headers(c int, blk int, end_stream bool) int
         mut fl := if last then 4 else 0
         if first and end_stream
             fl += 1
-        if h2_frame(c, if first then 1 else 9, fl, load64(c + H2_SID), p + off, k) == 0
+        if h2_frame(c, if first then 1 else 9, fl, sid, p + off, k) == 0
             return 0
         off += k
         first = false
     1
 
-## The header block is complete: decode it, and finish the stream if it
-## carried END_STREAM.
+## The header block is complete: decode it for its stream (the table must
+## see every block, even of a stream that is gone), and finish the stream if
+## the block carried END_STREAM.
 fn h2_block_done(c int) int
     store64(c + H2_INBLK, 0)
+    s := h2_stream_find(c, load64(c + H2_BSID))
+    store64(c + H2_CUR, s)
     blk := load64(c + H2_BLK)
     if h2_decode(c, load64(blk), load64(blk + 8)) == 0
-        return h2_fail(c, "a bad header block: {str_at(load64(c + H2_ERR))} (COMPRESSION_ERROR)")
-    if load64(c + H2_ENDS) != 0
-        if load64(c + H2_FINAL) == 0
-            return h2_fail(c, "the stream ended before a final response status (PROTOCOL_ERROR)")
-        store64(c + H2_DONE, 1)
+        return h2_proto(c, "a bad header block: {str_at(load64(c + H2_ERR))} (COMPRESSION_ERROR)")
+    if s != 0
+        h2_touch(s)
+        if load64(c + H2_ENDS) != 0
+            if load64(s + H2S_FINAL) == 0
+                h2_stream_fail(
+                    c,
+                    s,
+                    "protocol",
+                    "the stream ended before a final response status (PROTOCOL_ERROR)",
+                    false,
+                )
+            else
+                h2_stream_done(c, s)
+    1
+
+## Queue `len` bytes at `p` as the next piece of the streamed body of `s`.
+fn h2_queue(s int, p int, len int)
+    if len == 0
+        return
+    data := str_new(len, len)
+    copy_bytes(data + 16, p, len)
+    node := obj_new(24, 4)
+    store64(node + Q_NEXT, 0)
+    store64(node + Q_DATA, data)
+    store64(node + Q_OFF, 0)
+    atomic_add(s + H2S_AVAIL, len)
+    atomic_store(load64(s + H2S_QT) + Q_NEXT, node)
+    store64(s + H2S_QT, node)
+
+## Take up to `max` queued bytes of the streamed body of `s` as a `bytes`, or 0
+## when none are queued. Only the one reading the body calls it.
+fn h2_unqueue(s int, max int) int
+    head := load64(s + H2S_QH)
+    node := atomic_load(head + Q_NEXT)
+    if node == 0
+        return 0
+    data := load64(node + Q_DATA)
+    off := load64(node + Q_OFF)
+    left := load64(data) - off
+    n := if max < left then max else left
+    r := str_new(n, n)
+    copy_bytes(r + 16, data + 16 + off, n)
+    atomic_add(s + H2S_AVAIL, 0 - n)
+    if n == left
+        store64(s + H2S_QH, node)
+    else
+        store64(node + Q_OFF, off + n)
+    r
+
+## Credit `n` bytes of the stream window that the reader of a streamed body took.
+fn h2_stream_credit(c int, s int, n int) int
+    cons := load64(s + H2S_CONS) + n
+    if cons >= H2_RWIN / 4 and atomic_load(s + H2S_DONE) == 0
+        store64(s + H2S_CONS, 0)
+        return h2_window_update(c, load64(s + H2S_ID), cons)
+    store64(s + H2S_CONS, cons)
     1
 
 ## Credit what was received, once a good part of a window is used.
-fn h2_credit(c int) int
+fn h2_credit(c int, s int) int
     if load64(c + H2_CRCV) >= H2_CWIN / 4
-        if h2_window_update(c, 0, load64(c + H2_CRCV)) == 0
-            return 0
+        n := load64(c + H2_CRCV)
         store64(c + H2_CRCV, 0)
-    if load64(c + H2_TRCV) >= H2_RWIN / 4 and load64(c + H2_DONE) == 0
-        if h2_window_update(c, load64(c + H2_SID), load64(c + H2_TRCV)) == 0
+        if h2_window_update(c, 0, n) == 0
             return 0
-        store64(c + H2_TRCV, 0)
+    if s != 0 and load64(s + H2S_TRCV) >= H2_RWIN / 4 and atomic_load(s + H2S_DONE) == 0
+        n := load64(s + H2S_TRCV)
+        store64(s + H2S_TRCV, 0)
+        if h2_window_update(c, load64(s + H2S_ID), n) == 0
+            return 0
     1
 
-## Act on the frame just read: 1 to go on, 0 with the error set.
+## GOAWAY: no new streams; those above the last id were not processed.
+fn h2_goaway(c int, last int, code int) int
+    atomic_store(c + H2_DEAD, 1)
+    pool_remove_h2(c)
+    lock(c + H2_SLK)
+    tab := load64(c + H2_STREAMS)
+    for i in 0..H2_SLOTS
+        s := load64(tab + 8 * i)
+        if s != 0 and load64(s + H2S_ID) > last and atomic_load(s + H2S_DONE) == 0
+            store64(s + H2S_KIND, str_addr("protocol"))
+            store64(
+                s + H2S_MSG,
+                str_addr("the server won't process the request: GOAWAY, {h2_err_name(code)} ({code})"),
+            )
+            store64(s + H2S_RETRY, 1)
+            atomic_store(s + H2S_DONE, 2)
+    unlock(c + H2_SLK)
+    h2_signal(c)
+    1
+
+## Act on the frame just read: 1 to go on, 0 with the connection failed.
 fn h2_handle(c int) int
     ty := load64(c + H2_FT)
     fl := load64(c + H2_FF)
-    s := load64(c + H2_FS)
+    sid := load64(c + H2_FS)
     n := load64(c + H2_FL)
     p := load64(load64(c + H2_RB)) + 9
-    sid := load64(c + H2_SID)
     if load64(c + H2_INBLK) != 0 and ty != 9
-        return h2_fail(
+        return h2_proto(
             c,
             "the server interrupted a header block with a frame of type {ty} (PROTOCOL_ERROR)",
         )
     if ty == 0
-        if s == 0
-            return h2_fail(c, "the server sent DATA on stream 0 (PROTOCOL_ERROR)")
+        if sid == 0
+            return h2_proto(c, "the server sent DATA on stream 0 (PROTOCOL_ERROR)")
         mut off := 0
         mut len := n
         if fl.bit_and(8) != 0
             if n < 1 or load8(p) >= n
-                return h2_fail(c, "the server sent bad padding (PROTOCOL_ERROR)")
+                return h2_proto(c, "the server sent bad padding (PROTOCOL_ERROR)")
             off = 1
             len = n - 1 - load8(p)
         store64(c + H2_CRCV, load64(c + H2_CRCV) + n)
-        if s == sid
-            store64(c + H2_TRCV, load64(c + H2_TRCV) + n)
-            if load64(c + H2_FINAL) == 0
-                return h2_fail(
+        s := h2_stream_find(c, sid)
+        if s != 0 and atomic_load(s + H2S_DONE) == 0
+            h2_touch(s)
+            streamed := load64(s + H2S_STREAM) != 0
+            # A streamed body is credited when it is read; only the padding is now.
+            store64(s + H2S_TRCV, load64(s + H2S_TRCV) + (if streamed then n - len else n))
+            body := load64(s + H2S_BODY)
+            if load64(s + H2S_FINAL) == 0
+                h2_stream_fail(
                     c,
+                    s,
+                    "protocol",
                     "the server sent DATA before the response's headers (PROTOCOL_ERROR)",
+                    false,
                 )
-            body := load64(c + H2_BODY)
-            if load64(body + 8) + len > 268435456
-                return h2_fail(c, "the response body is over 256 MiB")
-            hb_add(body, p + off, len)
-            if fl.bit_and(1) != 0
-                store64(c + H2_DONE, 1)
-        return h2_credit(c)
+            elif not streamed and load64(body + 8) + len > 268435456
+                h2_stream_fail(c, s, "protocol", "the response body is over 256 MiB", false)
+            elif streamed and atomic_load(s + H2S_AVAIL) + len > H2_RWIN
+                h2_stream_fail(
+                    c,
+                    s,
+                    "protocol",
+                    "the server sent more than the stream window (FLOW_CONTROL_ERROR)",
+                    false,
+                )
+            else
+                if streamed
+                    h2_queue(s, p + off, len)
+                else
+                    hb_add(body, p + off, len)
+                if fl.bit_and(1) != 0
+                    h2_stream_done(c, s)
+        return h2_credit(c, s)
     if ty == 1
-        if s != sid
-            return h2_fail(c, "the server sent HEADERS on stream {s} (PROTOCOL_ERROR)")
+        if sid == 0
+            return h2_proto(c, "the server sent HEADERS on stream 0 (PROTOCOL_ERROR)")
         mut off := 0
         mut len := n
         if fl.bit_and(8) != 0
             if n < 1 or load8(p) >= n
-                return h2_fail(c, "the server sent bad padding (PROTOCOL_ERROR)")
+                return h2_proto(c, "the server sent bad padding (PROTOCOL_ERROR)")
             off = 1
             len = n - 1 - load8(p)
         if fl.bit_and(32) != 0
             off += 5
             len -= 5
         if len < 0
-            return h2_fail(c, "a HEADERS frame is too short (FRAME_SIZE_ERROR)")
+            return h2_proto(c, "a HEADERS frame is too short (FRAME_SIZE_ERROR)")
         blk := load64(c + H2_BLK)
         store64(blk + 8, 0)
         hb_add(blk, p + off, len)
         store64(c + H2_ENDS, fl.bit_and(1))
+        store64(c + H2_BSID, sid)
         if fl.bit_and(4) != 0
             return h2_block_done(c)
         store64(c + H2_INBLK, 1)
         return 1
     if ty == 9
-        if load64(c + H2_INBLK) == 0 or s != sid
-            return h2_fail(
+        if load64(c + H2_INBLK) == 0 or sid != load64(c + H2_BSID)
+            return h2_proto(
                 c,
                 "the server sent a CONTINUATION without a header block (PROTOCOL_ERROR)",
             )
         blk := load64(c + H2_BLK)
         if load64(blk + 8) + n > HTTP_MAX_HEAD
-            return h2_fail(c, "the response headers are too long")
+            return h2_proto(c, "the response headers are too long")
         hb_add(blk, p, n)
         if fl.bit_and(4) != 0
             return h2_block_done(c)
@@ -722,82 +1070,258 @@ fn h2_handle(c int) int
         if fl.bit_and(1) != 0
             return 1
         if n % 6 != 0
-            return h2_fail(c, "the server sent a SETTINGS frame of {n} bytes (FRAME_SIZE_ERROR)")
+            return h2_proto(c, "the server sent a SETTINGS frame of {n} bytes (FRAME_SIZE_ERROR)")
         mut i := 0
         while i < n
             id := load8(p + i) * 256 + load8(p + i + 1)
             v := h2_r32(p + i + 2)
+            if id == 3
+                lock(c + H2_SLK)
+                store64(c + H2_MAXS, if v < H2_SLOTS then v else H2_SLOTS)
+                unlock(c + H2_SLK)
             if id == 4
                 if v > 2147483647
-                    return h2_fail(
+                    return h2_proto(
                         c,
                         "the server's initial window is over 2^31 - 1 (FLOW_CONTROL_ERROR)",
                     )
-                tw := load64(c + H2_TWIN) + v - load64(c + H2_IWIN)
-                if tw > 2147483647
-                    return h2_fail(c, "the server's window is over 2^31 - 1 (FLOW_CONTROL_ERROR)")
-                store64(c + H2_TWIN, tw)
+                # The new initial window moves the window of every open stream.
+                lock(c + H2_SLK)
+                delta := v - load64(c + H2_IWIN)
+                tab := load64(c + H2_STREAMS)
+                mut bad := false
+                for j in 0..H2_SLOTS
+                    s := load64(tab + 8 * j)
+                    if s != 0
+                        tw := load64(s + H2S_TWIN) + delta
+                        if tw > 2147483647
+                            bad = true
+                        store64(s + H2S_TWIN, tw)
                 store64(c + H2_IWIN, v)
+                unlock(c + H2_SLK)
+                if bad
+                    return h2_proto(c, "the server's window is over 2^31 - 1 (FLOW_CONTROL_ERROR)")
+                h2_signal(c)
             i += 6
-        return h2_frame(c, 4, 1, 0, p, 0)
+        return h2_send(c, 4, 1, 0, p, 0)
     if ty == 6
         if n != 8
-            return h2_fail(c, "the server sent a PING of {n} bytes (FRAME_SIZE_ERROR)")
+            return h2_proto(c, "the server sent a PING of {n} bytes (FRAME_SIZE_ERROR)")
         if fl.bit_and(1) == 0
-            return h2_frame(c, 6, 1, 0, p, 8)
+            return h2_send(c, 6, 1, 0, p, 8)
         return 1
     if ty == 8
         if n != 4
-            return h2_fail(c, "the server sent a WINDOW_UPDATE of {n} bytes (FRAME_SIZE_ERROR)")
+            return h2_proto(c, "the server sent a WINDOW_UPDATE of {n} bytes (FRAME_SIZE_ERROR)")
         inc := h2_r32(p).bit_and(2147483647)
         if inc == 0
-            return h2_fail(c, "the server sent a WINDOW_UPDATE of 0 (PROTOCOL_ERROR)")
-        if s == 0
+            return h2_proto(c, "the server sent a WINDOW_UPDATE of 0 (PROTOCOL_ERROR)")
+        if sid == 0
+            lock(c + H2_SLK)
             w := load64(c + H2_SWIN) + inc
+            store64(c + H2_SWIN, w)
+            unlock(c + H2_SLK)
             if w > 2147483647
-                return h2_fail(
+                return h2_proto(
                     c,
                     "the server's connection window is over 2^31 - 1 (FLOW_CONTROL_ERROR)",
                 )
-            store64(c + H2_SWIN, w)
-        elif s == sid
-            w := load64(c + H2_TWIN) + inc
-            if w > 2147483647
-                return h2_fail(
-                    c,
-                    "the server's stream window is over 2^31 - 1 (FLOW_CONTROL_ERROR)",
-                )
-            store64(c + H2_TWIN, w)
+            h2_signal(c)
+        else
+            s := h2_stream_find(c, sid)
+            if s != 0
+                lock(c + H2_SLK)
+                w := load64(s + H2S_TWIN) + inc
+                store64(s + H2S_TWIN, w)
+                unlock(c + H2_SLK)
+                if w > 2147483647
+                    return h2_proto(
+                        c,
+                        "the server's stream window is over 2^31 - 1 (FLOW_CONTROL_ERROR)",
+                    )
+                h2_signal(c)
         return 1
     if ty == 7
         if n < 8
-            return h2_fail(c, "the server sent a GOAWAY of {n} bytes (FRAME_SIZE_ERROR)")
-        last := h2_r32(p).bit_and(2147483647)
-        code := h2_r32(p + 4)
-        store64(c + H2_NOREUSE, 1)
-        if last < sid
-            store64(c + H2_RETRY, 1)
-            return h2_fail(
+            return h2_proto(c, "the server sent a GOAWAY of {n} bytes (FRAME_SIZE_ERROR)")
+        return h2_goaway(c, h2_r32(p).bit_and(2147483647), h2_r32(p + 4))
+    if ty == 3
+        if n != 4
+            return h2_proto(c, "the server sent a RST_STREAM of {n} bytes (FRAME_SIZE_ERROR)")
+        s := h2_stream_find(c, sid)
+        if s != 0
+            code := h2_r32(p)
+            h2_stream_fail(
                 c,
-                "the server won't process the request: GOAWAY, {h2_err_name(code)} ({code})",
+                s,
+                "protocol",
+                "the server reset the stream: {h2_err_name(code)} ({code})",
+                code == 7,
             )
         return 1
-    if ty == 3
-        if s == sid
-            if n != 4
-                return h2_fail(c, "the server sent a RST_STREAM of {n} bytes (FRAME_SIZE_ERROR)")
-            code := h2_r32(p)
-            return h2_fail(c, "the server reset the stream: {h2_err_name(code)} ({code})")
-        return 1
     if ty == 5
-        return h2_fail(c, "the server pushed a stream we refused (PROTOCOL_ERROR)")
+        return h2_proto(c, "the server pushed a stream we refused (PROTOCOL_ERROR)")
     1
+
+# ---- reading and waiting ----
+
+## Whether a frame's bytes are already in hand: no socket wait is needed.
+fn h2_buffered(o int) bool
+    if load64(o + NET_POS) < load64(o + NET_LEN)
+        return true
+    st := load64(o + NET_TLS)
+    load64(st + TS_PPOS) < load64(st + TS_PLEN) and load64(st + TS_TYPE) == 23
+
+## How long the reader may wait on the socket for stream `s`: a slice, so the
+## stream's own timers and its body's window are looked at often.
+fn h2_slice(s int) int
+    now := time_mono_ms()
+    mut ms := 50
+    dl := load64(s + H2S_DEADLINE)
+    if dl != 0 and dl - now < ms
+        ms = dl - now
+    idle := load64(s + H2S_ACT) + load64(s + H2S_TIMEOUT) - now
+    if idle < ms
+        ms = idle
+    if ms < 1
+        ms = 1
+    ms
+
+## RST_STREAM CANCEL for `s`, best effort, when the connection still takes frames.
+fn h2_cancel(c int, s int)
+    if atomic_load(c + H2_DEAD) == 0
+        t := alloc_raw(8, KIND_BYTES)
+        h2_w32(t, 8)
+        h2_wlock(c)
+        h2_wire(c, 3, 0, load64(s + H2S_ID), t, 4)
+        h2_wunlock(c)
+
+## Whether a caller waiting on `s` has more to wait for: `mode` 0 is the end of
+## the stream, 1 the response head, 2 a queued piece of a streamed body or the end.
+fn h2_waiting(s int, mode int) bool
+    if atomic_load(s + H2S_DONE) != 0
+        return false
+    if mode == 1
+        return load64(s + H2S_FINAL) == 0
+    if mode == 2
+        return atomic_load(s + H2S_AVAIL) == 0
+    true
+
+## A stream's own time ran out: it is cancelled alone (RST_STREAM CANCEL,
+## best effort) and the connection goes on. 1 when it expired.
+fn h2_expired(c int, s int) int
+    now := time_mono_ms()
+    dl := load64(s + H2S_DEADLINE)
+    mut msg := ""
+    if dl != 0 and now >= dl
+        msg = "the request's total time ran out"
+    elif now - load64(s + H2S_ACT) >= load64(s + H2S_TIMEOUT)
+        msg = "the server made no progress for {load64(s + H2S_TIMEOUT)} ms"
+    else
+        return 0
+    h2_stream_fail(c, s, "timed_out", msg, false)
+    h2_cancel(c, s)
+    1
+
+## The reader's loop, with the token held: send what the windows allow, read
+## and route frames, until `s` ends (or the connection fails).
+fn h2_drive(c int, s int, mode int)
+    o := load64(c + H2_O)
+    store64(o + NET_TIMEOUT, load64(s + H2S_TIMEOUT))
+    while h2_waiting(s, mode)
+        if h2_pump(c, s) == 0
+            return
+        if h2_expired(c, s) != 0
+            return
+        if not h2_buffered(o)
+            w := net_wait(load64(o + NET_FD), 1, h2_slice(s))
+            if w < 0
+                h2_io_fatal(c, w)
+                return
+            if w == 0
+                continue
+        if h2_read(c) == 0 or h2_handle(c) == 0
+            return
+
+## Wait for `s` (`h2_waiting` says for what): read frames when no other task
+## does, else sleep until something happens.
+fn h2_await(c int, s int, mode int)
+    while h2_waiting(s, mode)
+        if h2_pump(c, s) == 0
+            continue
+        if h2_expired(c, s) != 0
+            break
+        seen := atomic_load(c + H2_EVT)
+        if atomic_cas(c + H2_RTOK, 0, 1) == 0
+            h2_drive(c, s, mode)
+            atomic_store(c + H2_RTOK, 0)
+            h2_signal(c)
+        elif h2_waiting(s, mode)
+            h2_nap(c, seen, h2_slice(s))
+
+## The streamed body of `s` is over (read to its end, failed or closed): the
+## stream leaves the table and the connection has one user fewer.
+fn h2_body_end(c int, s int)
+    h2_stream_end(c, s)
+    h2_unuse(c)
+
+## `Body.read_bytes(max)` of a streamed HTTP/2 response (std.net.90): the next 1
+## to `max` bytes, an empty string at the end of the body, 0 after an error
+## (set). The caller says it is over (`h2_body_end` was called) with 0 in `ended`.
+fn h2_body_read(c int, s int, max int, ended int, at str) int
+    store64(s + H2S_ACT, time_mono_ms())
+    while true
+        d := atomic_load(s + H2S_DONE)
+        r := h2_unqueue(s, max)
+        if r != 0
+            h2_stream_credit(c, s, load64(r))
+            return r
+        if d == 1
+            h2_body_end(c, s)
+            store64(ended, 1)
+            return str_new(0, 0)
+        if d == 2
+            kind := str_at(load64(s + H2S_KIND))
+            msg := str_at(load64(s + H2S_MSG))
+            h2_body_end(c, s)
+            store64(ended, 1)
+            net_fail("", kind, msg, at)
+            return 0
+        h2_await(c, s, 2)
+    0
+
+## `Body.close()` before the end: the stream is cancelled, its connection stays.
+fn h2_body_close(c int, s int)
+    if atomic_load(s + H2S_DONE) == 0
+        h2_cancel(c, s)
+        atomic_cas(s + H2S_DONE, 0, 2)
+    h2_body_end(c, s)
+
+## A connection taken from the pool after it was idle: frames that arrived
+## meanwhile (SETTINGS, PING, a GOAWAY) are handled, and end of file is seen.
+## False when the connection is no good.
+fn h2_idle_ok(c int) bool
+    o := load64(c + H2_O)
+    if atomic_cas(c + H2_RTOK, 0, 1) != 0
+        return true
+    store64(o + NET_TIMEOUT, 5000)
+    mut n := 0
+    while atomic_load(c + H2_DEAD) == 0 and n < 64
+        if not h2_buffered(o) and net_wait(load64(o + NET_FD), 1, 0) == 0
+            break
+        if h2_read(c) == 0 or h2_handle(c) == 0
+            break
+        n += 1
+    atomic_store(c + H2_RTOK, 0)
+    h2_signal(c)
+    atomic_load(c + H2_DEAD) == 0
 
 # ---- the exchange ----
 
 ## One request over HTTP/2 on the new TLS connection `h` (ALPN chose `h2`):
 ## the response object as `http_exchange_on` makes it, or 0 after a failure.
-## The connection then waits in the pool under `key2` (see `h2_request`).
+## The connection joins the pool under `key2` at once, so that requests that
+## follow share it; `gate` (see `dial_gate`) is released then.
 fn h2_exchange(
     h int,
     method str,
@@ -809,30 +1333,48 @@ fn h2_exchange(
     u int,
     key2 str,
     at str,
+    gate int,
+    again bool,
 ) int
-    c := h2_open(h, url, at)
+    c := h2_open(h, at)
     if c == 0
+        dial_release(gate)
         return 0
-    h2_request(c, method, body, ctype, spec, next, u, false, false, key2, at)
+    h2_publish(key2, h, c)
+    dial_release(gate)
+    # A stream that GOAWAY leaves unprocessed goes again on a new connection (the
+    # server's own word that it did nothing); a closed one is not, as `reused` is false.
+    h2_request(c, method, url, body, ctype, spec, next, u, again, false, at)
+
+## The connection is in use by its first request and waits in the pool for the
+## next ones; with the pool full of busy connections it is this request's alone.
+fn h2_publish(key2 str, h int, c int)
+    o := load64(c + H2_O)
+    store64(o + NET_H2, c)
+    store64(o + NET_DEADLINE, 0)
+    atomic_store(c + H2_USE, 1)
+    if not pool_add_h2(key2, h, c)
+        store64(c + H2_NOPOOL, 1)
 
 ## The state of a connection `h`, with the preface and our SETTINGS sent; 0
 ## after a write failure (the connection is closed).
-fn h2_open(h int, url str, at str) int
+fn h2_open(h int, at str) int
     o := net_obj(h)
     c := obj_new(H2_BYTES, 4)
     for i in 0..H2_BYTES / 8
         store64(c + 8 * i, 0)
     store64(c + H2_O, o)
     store64(c + H2_H, h)
-    store64(c + H2_URL, str_addr(url))
-    store64(c + H2_AT, str_addr(at))
     store64(c + H2_RB, hb_new())
-    store64(c + H2_WB, alloc_raw(H2_MAXF + 64, KIND_BYTES))
     store64(c + H2_SWIN, 65535)
-    store64(c + H2_TWIN, 65535)
     store64(c + H2_IWIN, 65535)
     store64(c + H2_DMAX, 4096)
     store64(c + H2_NEXT, 1)
+    store64(c + H2_MAXS, H2_MAXS_DFLT)
+    tab := obj_new(8 * H2_SLOTS, 4)
+    for i in 0..H2_SLOTS
+        store64(tab + 8 * i, 0)
+    store64(c + H2_STREAMS, tab)
     dyn := obj_new(8 * 260, 4)
     for i in 0..260
         store64(dyn + 8 * i, 0)
@@ -868,28 +1410,44 @@ fn h2_open(h int, url str, at str) int
     store8(st + 12, 0)
     store8(st + 13, 6)
     h2_w32(st + 14, 262144)
-    if h2_frame(c, 4, 0, 0, st, 18) == 0 or h2_window_update(c, 0, H2_CWIN - 65535) == 0
+    w := alloc_raw(8, KIND_BYTES)
+    h2_w32(w, H2_CWIN - 65535)
+    e2 := h2_wire(c, 4, 0, 0, st, 18)
+    e3 := if e2 < 0 then e2 else h2_wire(c, 8, 0, 0, w, 4)
+    if e3 < 0
+        net_io_fail(o, e3, at)
         net_close(h)
         return 0
     c
 
-## A failed request on `c`: the connection is closed. A reused connection
-## that the server had closed, or a request it says it did not process
-## (GOAWAY), is -1, to be sent again on a new connection when `again`.
-fn h2_abort(c int, again bool, reused bool) int
-    net_close(load64(c + H2_H))
-    if reused and again
-        if load64(c + H2_RETRY) != 0 or (load64(c + H2_GOT) == 0 and http_conn_lost())
-            err_clear()
-            return -1
-    0
+## The response head of a streamed request is in. A redirect that `net.open`
+## follows cancels the stream (`next` is set and the response is not used);
+## otherwise the response object of `open_begin_h2` and the stream stays open.
+fn h2_open_head(c int, s int, spec int, next int, url str, reused bool, at str) int
+    status := load64(s + H2S_STATUS)
+    headers := load64(s + H2S_HEADERS)
+    how := if reused then " (pooled connection)" else ""
+    net_debug("net: h2 stream {url} -> {status}{how}")
+    loc := http_get_header(headers, "location")
+    followed := load64(spec + 40) != 0
+        and (status == 301 or status == 302 or status == 303 or status == 307 or status == 308)
+        and load64(str_addr(loc)) > 0
+    if followed
+        store64(next, str_addr(http_resolve(url, loc)))
+        h2_body_close(c, s)
+        return obj_new(48, 4)
+    store64(next, 0)
+    open_begin_h2(c, s, status, headers, load64(s + H2S_ALL))
 
-## One request on the stream `H2_NEXT` of `c`, a new connection or one from
-## the pool (`reused`). After a response that leaves the connection clean and
-## open it waits in the pool under `key2` with its state.
+## One request on a new stream of `c`, a new connection or one borrowed from
+## the pool (`reused`, with its use already counted). The response when the
+## stream ends; 0 after a failure (the error is set); -1 for a request that
+## was not processed on a reused connection, to be sent again on a new one
+## when `again`. The connection stays in the pool for other streams.
 fn h2_request(
     c int,
     method str,
+    url str,
     body str,
     ctype str,
     spec int,
@@ -897,36 +1455,16 @@ fn h2_request(
     u int,
     again bool,
     reused bool,
-    key2 str,
     at str,
 ) int
-    h := load64(c + H2_H)
-    o := load64(c + H2_O)
-    url := str_at(load64(c + H2_URL))
-    store64(c + H2_AT, str_addr(at))
-    for k in [
-        H2_STATUS,
-        H2_FINAL,
-        H2_KEEP,
-        H2_ENDS,
-        H2_INBLK,
-        H2_DONE,
-        H2_SEND,
-        H2_SENDPOS,
-        H2_TRCV,
-        H2_ERR,
-        H2_GOT,
-        H2_RETRY,
-    ]
-        store64(c + k, 0)
-    headers := map_new(1, 0, 0)
-    all := map_new(1, 1, 8)
-    store64(c + H2_HEADERS, headers)
-    store64(c + H2_ALL, all)
-    store64(c + H2_BODY, hb_new())
-    store64(c + H2_SID, load64(c + H2_NEXT))
-    store64(c + H2_NEXT, load64(c + H2_NEXT) + 2)
-    store64(c + H2_TWIN, load64(c + H2_IWIN))
+    timeout := if spec == 0 then NET_DEFAULT_MS else load64(spec + 8)
+    tms := if spec == 0 then 0 else load64(spec + 48)
+    s := h2_stream_new(timeout, if tms > 0 then time_mono_ms() + tms else 0)
+    # `net.open` (std.net.90): the call returns at the response head, the body
+    # is read from the stream's queue.
+    streaming := spec != 0 and load64(spec + 32) != 0
+    if streaming
+        store64(s + H2S_STREAM, 1)
     host := str_at(load64(u + 8))
     port := load64(u + 16)
     path := str_at(load64(u + 24))
@@ -937,17 +1475,43 @@ fn h2_request(
     has_body := blen > 0 or method == "POST" or method == "PUT" or method == "PATCH"
     blk := hb_new()
     h2_build(c, blk, method, h2_authority(hdrs, dflt), path, has_body, blen, ctype, hdrs, strip)
-    if h2_send_headers(c, blk, blen == 0) == 0
-        return h2_abort(c, again, reused)
     if blen > 0
-        store64(c + H2_SEND, str_addr(body))
-    while load64(c + H2_DONE) == 0
-        if h2_pump(c) == 0 or h2_read(c) == 0 or h2_handle(c) == 0
-            return h2_abort(c, again, reused)
-    status := load64(c + H2_STATUS)
+        store64(s + H2S_SEND, str_addr(body))
+    # The stream id and its HEADERS go out in order, under the write lock.
+    h2_wlock(c)
+    sid := load64(c + H2_NEXT)
+    store64(s + H2S_ID, sid)
+    registered := h2_register(c, s)
+    if registered
+        store64(c + H2_NEXT, sid + 2)
+        if load64(c + H2_NOPOOL) != 0
+            atomic_store(c + H2_DEAD, 1)
+        if h2_send_headers(c, sid, blk, blen == 0) != 0 and sid + 2 >= 2000000000
+            h2_kill(c)
+    h2_wunlock(c)
+    if not registered
+        h2_unuse(c)
+        if reused and again
+            return -1
+        return net_fail(url, "closed", "the connection closed before the request was sent", at)
+    h2_await(c, s, if streaming then 1 else 0)
+    if streaming and atomic_load(s + H2S_DONE) != 2
+        return h2_open_head(c, s, spec, next, url, reused, at)
+    h2_stream_end(c, s)
+    if atomic_load(s + H2S_DONE) != 1
+        retry := load64(s + H2S_RETRY)
+        kind := str_at(load64(s + H2S_KIND))
+        msg := str_at(load64(s + H2S_MSG))
+        h2_unuse(c)
+        if (retry == 1 or (retry == 2 and reused)) and again
+            return -1
+        return net_fail(url, kind, msg, at)
+    status := load64(s + H2S_STATUS)
     how := if reused then " (pooled connection)" else ""
+    net_count(NS_H2, 1)
     net_debug("net: h2 {method} {url} -> {status}{how}")
-    b := load64(c + H2_BODY)
+    headers := load64(s + H2S_HEADERS)
+    b := load64(s + H2S_BODY)
     text := net_text(load64(b), load64(b + 8))
     raw := str_new(load64(b + 8), load64(b + 8))
     copy_bytes(raw + 16, load64(b), load64(b + 8))
@@ -955,7 +1519,7 @@ fn h2_request(
     store64(resp, status)
     store64(resp + 8, headers)
     store64(resp + 16, str_addr(text))
-    store64(resp + 24, all)
+    store64(resp + 24, load64(s + H2S_ALL))
     store64(resp + 32, raw)
     loc := http_get_header(headers, "location")
     if (status == 301 or status == 302 or status == 303 or status == 307 or status == 308)
@@ -963,21 +1527,7 @@ fn h2_request(
         store64(next, str_addr(http_resolve(url, loc)))
     else
         store64(next, 0)
-    # Kept for the next request to this origin when nothing is half read:
-    # no GOAWAY, the socket buffer and the TLS record drained, no end of
-    # stream, and streams left to open.
-    st := load64(o + NET_TLS)
-    if load64(c + H2_NOREUSE) == 0
-        and load64(c + H2_NEXT) < 2000000000
-        and load64(o + NET_POS) == load64(o + NET_LEN)
-        and load64(o + NET_FLAGS).bit_and(NET_EOF) == 0
-        and load64(st + TS_PPOS) >= load64(st + TS_PLEN)
-        and load64(st + TS_CLOSED) == 0
-        and load64(c + H2_INBLK) == 0
-        store64(o + NET_DEADLINE, 0)
-        pool_put_h2(key2, h, POOL_IDLE_MS, c)
-    else
-        net_close(h)
+    h2_unuse(c)
     resp
 
 # ---- tables ----

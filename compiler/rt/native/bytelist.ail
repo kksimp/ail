@@ -1,0 +1,100 @@
+## Copies and comparisons inside one `List[u8]` (type.bytes.45-46, ADRs 1381, 1382).
+
+## A range of `xs.copy_forward(from, to, n)` outside the list: the trap of
+## type.bytes.45, with `head` and `tail` the trap's first line and excerpt.
+fn bytelist_range_trap(from int, to int, n int, len int, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`copy_forward` of ")
+    out_int(n)
+    out_str(" bytes from ")
+    out_int(from)
+    out_str(" to ")
+    out_int(to)
+    out_str(" is outside a list of length ")
+    out_int(len)
+    out_str("\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## `xs.copy_forward(from, to, n)` (type.bytes.45): byte `to + i` takes byte
+## `from + i` for `i` from 0 up, so a source that overlaps the destination
+## ahead of it repeats its first `to - from` bytes (an LZ match copy).
+fn bytelist_copy_forward(xs List[int], from int, to int, n int, head str, tail str)
+    p := list_addr(xs)
+    len := load64(p)
+    if from < 0 or to < 0 or n < 0 or from > len - n or to > len - n
+        bytelist_range_trap(from, to, n, len, head, tail)
+    d := to - from
+    if n == 0 or d == 0
+        return
+    data := load64(p + 16)
+    dst := data + to
+    src := data + from
+    if d >= n or d <= 0 - n
+        # The ranges do not overlap: the plain copy.
+        copy_bytes(dst, src, n)
+        return
+    # Overlapping. Below its source (`d < 0`) a forward copy reads every byte
+    # before it is written; above it, byte `to + i` is byte `to + i - d` as
+    # written. Either way a word whose 8 source bytes are final is copied
+    # whole: the source distance is `d`, or for `0 < d < 8` the first multiple
+    # of `d` of at least 8, after a byte copy has laid down that much pattern.
+    mut i := 0
+    mut back := d
+    if d > 0 and d < 8
+        back = d * ((8 + d - 1) / d)
+        while i < back and i < n
+            store8(dst + i, load8(src + i))
+            i += 1
+    while i + 8 <= n
+        store64(dst + i, load64(dst + i - back))
+        i += 8
+    while i < n
+        store8(dst + i, load8(dst + i - d))
+        i += 1
+
+## `xs.common_prefix(a, b, limit)` (type.bytes.46): how many bytes from `a` and
+## from `b` are equal before the first that differs, at most `limit`. Eight
+## bytes are compared at a time; the first differing word is searched by byte.
+fn bytelist_common_prefix(xs List[int], a int, b int, limit int, head str, tail str) int
+    p := list_addr(xs)
+    len := load64(p)
+    if a < 0 or b < 0 or limit < 0 or a > len - limit or b > len - limit
+        bytelist_prefix_trap(a, b, limit, len, head, tail)
+    data := load64(p + 16)
+    pa := data + a
+    pb := data + b
+    mut i := 0
+    while i + 8 <= limit
+        x := load64(pa + i).bit_xor(load64(pb + i))
+        if x != 0
+            mut y := x
+            while y.bit_and(255) == 0
+                y = y.shr(8)
+                i += 1
+            return i
+        i += 8
+    while i < limit and load8(pa + i) == load8(pb + i)
+        i += 1
+    i
+
+## A range of `xs.common_prefix(a, b, limit)` outside the list (type.bytes.46).
+fn bytelist_prefix_trap(a int, b int, limit int, len int, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`common_prefix` of ")
+    out_int(limit)
+    out_str(" bytes at ")
+    out_int(a)
+    out_str(" and ")
+    out_int(b)
+    out_str(" is outside a list of length ")
+    out_int(len)
+    out_str("\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)

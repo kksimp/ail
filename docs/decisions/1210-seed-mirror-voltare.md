@@ -39,3 +39,27 @@ is on every first build.
   which bytes are right.
 - **Mutable tags on the mirror.** Old commits and the apps' `.ail-version` pins name old tags, so a tag's bytes must never
   change.
+
+## Amendment 2026-11-27: index.json for the download page
+
+`tools/release/seed-index.sh` writes `ail/index.json` to the bucket: the manifest of every published tag, newest first.
+`seed-publish.sh` runs it after each publish (and after a `SKIP_LATEST` upload), so the download page on voltare.us lists a
+new seed with no site redeploy. The page shows the pin from `tools/release/seeds.sha256` on main as the trust root and
+marks the mirror's own hashes as unverified. Decided by: Designer (Kaleb, 2026-11-27: the download page updates itself
+with every new seed); detail by AI. Rejected: regenerating and redeploying the static page per seed (a manual step that
+would be forgotten); a Pages function that reads the bucket (more moving parts for the same result).
+
+From 2026-11-27 the mirror carries only seeds from `seed-2026.11.14b` (the seed of v0.1.0) on, and `seed-index.sh` leaves older tags out of `index.json`
+(`SEED_INDEX_FLOOR`). Decided by: Designer (Kaleb, 2026-11-27: drop all pre-0.1 seeds, keep the GitHub release copies). Older commits still
+build through the GitHub fallback. Rejected: deleting the GitHub copies too (old commits would stop building from a fresh clone).
+
+## Amendment 2026-11-29: two-part publish (Mac and Linux first, Windows later)
+
+The Windows gate lags the Mac and Linux gates, so a seed is published in two parts. Decided by: Designer (Kaleb, 2026-11-29: cut Mac and Linux seeds on a green Mac batch and cloud gate, add Windows when its gate passes; `latest.json` moves when all platforms are in); detail by AI (delegated, [ADR 0076](0076-delegated-decisions.md)).
+
+- `seed.sh TAG --platforms macos,linux --voltare` builds and publishes only those seeds (`macos`, `linux` = both Linux targets, `windows`, or a full target name). The manifest gets `"complete":false`, `latest.json` is left alone, and `seeds.sha256` and `SEED_TAG` in the tree are not written, because a pin must name all four hashes. `seed-publish.sh` refuses a subset without `--partial`.
+- `seed.sh TAG --add-platforms windows --voltare` runs later from the tag's own commit (HEAD must equal the manifest's commit). `seed-publish.sh --add` first downloads every published asset and checks it against the tag's `seeds.sha256`, refuses an asset that is already published (no replacement, even by the same bytes) and a different commit, uploads each new asset and checks it as served, and only then rewrites the tag's `seeds.sha256` and `manifest.json` with the merged set. Any failure before that last write leaves the tag as it was. When the merged set is all four, the manifest says `"complete":true`, `latest.json` moves, and `seed.sh` writes the full `tools/release/seeds.sha256` and `SEED_TAG` for the pin commit.
+- The only objects of a published tag that ever change are `seeds.sha256` and `manifest.json`, and only by `--add`. Assets stay immutable. `index.json` is rebuilt after every step and lists a partial tag with its `"complete":false` manifest.
+- `tools/release/test-seed-publish.sh` tests the flow against a local mock of the bucket (`R2_ENDPOINT`, `SEED_HOST`): refused subset, partial, refused re-publish, refused adds (other commit, existing asset, bad hash, unpublished tag; nothing changes), a still-partial add, the completing add, and a normal four-platform publish.
+
+Rejected: publishing Windows as its own tag (two tags for one commit, and the apps' `.ail-version` pins name one); letting `--add` replace an asset (breaks immutability); moving `latest.json` on a partial tag (a Windows user following it would find no seed); writing a three-line pin (the Windows fetch would report no seed for its host).

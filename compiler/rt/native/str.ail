@@ -70,6 +70,25 @@ fn u8_put(p int, c int) int
 fn u8_skip(p int, at int, k int) int
     mut i := at
     mut left := k
+    # Eight bytes at a time while at least eight characters are left (so the
+    # word is inside the string): a word of ASCII is eight characters, else
+    # its characters are the bytes that are not continuation bytes. A word
+    # that ends inside a character leaves `i` on its continuation bytes, which
+    # the last loop steps over.
+    while left >= 8
+        w := load64(p + 16 + i)
+        if w.bit_and(-9187201950435737472) == 0
+            i += 8
+            left -= 8
+        else
+            c := 8 - u8_cont8(w)
+            if c > left
+                break
+            i += 8
+            left -= c
+    n := load64(p)
+    while i < n and load8(p + 16 + i).bit_and(192) == 128
+        i += 1
     while left > 0
         i += u8_width(load8(p + 16 + i))
         left -= 1
@@ -387,6 +406,21 @@ fn str_starts_with(s str, pre str) bool
         return false
     bytes_eq_at(p + 16, q + 16, m)
 
+## `s.starts_with_at(i, pre)` (type.str.22): whether the characters of `s` from
+## character index `i` begin with `pre`. An `i` outside `0..=s.len()` is false.
+## No string is made; the text is compared where it lies.
+fn str_starts_with_at(s str, i int, pre str) bool
+    p := str_addr(s)
+    n := load64(p + 8)
+    if i < 0 or i > n
+        return false
+    at := if load64(p) == n then i else u8_skip(p, 0, i)
+    q := str_addr(pre)
+    m := load64(q)
+    if at + m > load64(p)
+        return false
+    bytes_eq_at(p + 16 + at, q + 16, m)
+
 ## Whether `m` bytes at `a` and at `b` are equal, eight at a time.
 fn bytes_eq_at(a int, b int, m int) bool
     mut k := 0
@@ -512,7 +546,7 @@ fn str_split1(p int, c int) List[int]
 fn str_split_put(lp int, p int, from int, to int, ascii bool)
     m := to - from
     chars := if ascii then m else u8_count(p, from, to)
-    r := alloc_raw(16 + m, KIND_STR)
+    r := alloc_str(16 + m)
     store64(r, m)
     store64(r + 8, chars)
     src := p + 16 + from
@@ -896,8 +930,15 @@ fn str_words(s str) List[int]
     mut start := -1
     mut i := 0
     while i < n
-        w := u8_width(load8(p + 16 + i))
-        if char_is_space(u8_get(p + 16 + i))
+        b := load8(p + 16 + i)
+        mut w := 1
+        mut space := false
+        if b < 128
+            space = b == 32 or b >= 9 and b <= 13
+        else
+            w = u8_width(b)
+            space = char_is_space(u8_get(p + 16 + i))
+        if space
             if start >= 0
                 list_push(out, str_to_obj(str_sub(p, start, i)))
                 start = -1

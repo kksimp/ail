@@ -320,7 +320,11 @@ fn Lower.fallible_call(self, e ast.Expr) bool
                         return fn_value_fails(callee)
                     s := self.callee_sig(n) else return generic_fails(self.callee_key(n))
                     s.fails
-                TypeArgs(n, _, _) => generic_fails(self.callee_key(n))
+                TypeArgs(
+                    n,
+                    _,
+                    _,
+                ) => generic_fails(self.callee_key(n)) or generic_fails("std.{self.callee_key(n)}")
                 _ => fn_value_fails(callee)
         Method(recv, name, _, _) => os_fails(recv, name)
             or self.method_fails(recv, name)
@@ -367,12 +371,23 @@ fn Lower.method_key(self, recv ast.Expr, name str) str?
     match self.recv_ty(recv)?
         Struct(s) => "{s}.{name}"
         Enum(s) => "{s}.{name}"
+        # `r.m()` on a `ref S`: the method of the struct (own.ref.3).
+        Ref(inner) =>
+            match inner
+                Struct(s) => "{s}.{name}"
+                _ => none
         # `x.m()` on an `any T` (trait.any.1): every implementation has the trait's
         # signature, so the first one says whether the call can fail (ADR 1109).
         Any(t) =>
             owners := traits.impls.get(t)?
             one := owners.first()?
             "{one}.{name}"
+        _ => none
+
+## The struct a `ref S` points to.
+fn ref_target(t Ty) Ty?
+    match t
+        Ref(inner) => inner
         _ => none
 
 ## The type of a receiver written as a local, an element `xs[i]` of a list
@@ -390,7 +405,11 @@ fn Lower.recv_ty(self, e ast.Expr) Ty?
             if t.is_unknown() then none else t
         Index(r, _, _) => index_ty(self.recv_ty(r)?)
         Member(r, f, _) =>
-            match self.recv_ty(r)?
+            mut base := self.recv_ty(r)?
+            # A field of a `ref S` is a field of the struct (own.ref.3).
+            if inner := ref_target(base)
+                base = inner
+            match base
                 Struct(s) =>
                     for slot in structs.get(s)?
                         if slot.name == f
@@ -416,7 +435,9 @@ fn Lower.net_fails(self, recv ast.Expr, name str) bool
 
 fn Lower.method_fails(self, recv ast.Expr, name str) bool
     if m := module_name(recv)
+        # A generic function of a std module written in AIL is keyed `std.csv.read_as`, written `csv.read_as[T](..)`.
         s := sigs.get("{m}.{name}") else return generic_fails("{m}.{name}")
+            or generic_fails("std.{m}.{name}")
         return s.fails
     key := self.method_key(recv, name) else return false
     s := sigs.get(key) else
@@ -464,7 +485,7 @@ fn Lower.lower_fail_return(mut self, value ast.Expr?, pos ast.Pos) bool
     call("rt.err_set", [msg, self.trace_line(pos)], Ty.Unit)
     call("rt.err_value", [v.id], Ty.Unit)
     tag_error(v.ty)
-    defer_all()
+    defer_all_failing()
     finish(return_of(self.zero_of(ret)))
     true
 
@@ -473,7 +494,7 @@ fn Lower.lower_fail_return(mut self, value ast.Expr?, pos ast.Pos) bool
 fn Lower.return_fallible_call(mut self, e ast.Expr, pos ast.Pos) bool
     v := lower_expr(e, ret) else return true
     self.note_inferred_err(self.error_type_of_call(e))
-    defer_all()
+    defer_all_failing()
     if ret.is_unit()
         finish(return_of(-1))
     else
@@ -515,7 +536,7 @@ fn Lower.propagate_result(mut self, v Val, context ast.Expr?, pos ast.Pos) Val
     self.text_to_fail()
     self.add_context(context)
     call("rt.err_trace", [self.trace_line(pos)], Ty.Unit)
-    defer_all()
+    defer_all_failing()
     finish(return_of(self.zero_of(ret)))
     cur = good
     v
@@ -533,6 +554,9 @@ fn Lower.lower_try(mut self, e ast.Expr, context ast.Expr?, pos ast.Pos) Val?
         return lower_wait(e, pos)
     if tk.on and is_wait_all(e)
         m := wait_all_maybe(e)?
+        # A group of tasks that can fail passes on their errors and `Trapped` (ADR 1209).
+        if m.err != Ty.Struct(TRAPPED)
+            self.note_inferred_err(Ty.Unknown)
         return self.propagate_result(m.val, context, pos)
     if self.fallible_call(e)
         v := lower_expr(e, none)?
@@ -565,7 +589,7 @@ fn Lower.lower_try(mut self, e ast.Expr, context ast.Expr?, pos ast.Pos) Val?
         call("rt.err_set", [str_value("a value is absent"), self.trace_line(pos)], Ty.Unit)
         tag_absent()
         self.add_context(context)
-        defer_all()
+        defer_all_failing()
         finish(return_of(self.zero_of(ret)))
     else
         problem(
@@ -618,6 +642,8 @@ fn Lower.bind_taken_error(mut self, name str, ty Ty)
 ## `e else ...` (err.else.1-6): the success value, or the `else` part.
 ## A value of type `Unit` when `e` has no success value.
 fn Lower.lower_else(mut self, e ast.Expr, other ast.Else, pos ast.Pos) Val?
+    # type.opt.9: a local still waiting for its type takes it from a plain fallback.
+    self.settle_fallback(e, other)
     if r := str_to_int_recv(e)
         return lower_str_to_int_else(r, other, pos)
     if self.chain_try(e)
@@ -912,7 +938,9 @@ fn Lower.error_type_of_call(self, e ast.Expr) Ty
                     if lookup(n) != none
                         return fn_value_err(callee)
                     fn_errs.get(self.callee_key(n)) else Ty.Unknown
-                TypeArgs(n, _, _) => fn_errs.get(self.callee_key(n)) else Ty.Unknown
+                TypeArgs(n, _, _) =>
+                    k := self.callee_key(n)
+                    fn_errs.get(k) else fn_errs.get("std.{k}") else Ty.Unknown
                 _ => fn_value_err(callee)
         Method(recv, name, _, _) =>
             match recv
@@ -936,7 +964,7 @@ fn Lower.error_type_of_call(self, e ast.Expr) Ty
                     return Ty.Struct(COMPRESS_ERROR)
                 return Ty.Struct(if m == "proc" then PROC_ERROR else IO_ERROR)
             if m := module_name(recv)
-                return fn_errs.get("{m}.{name}") else Ty.Unknown
+                return fn_errs.get("{m}.{name}") else fn_errs.get("std.{m}.{name}") else Ty.Unknown
             key := self.method_key(recv, name) else return Ty.Unknown
             if net_method_fails(key)
                 return Ty.Struct(NET_ERROR)
@@ -976,23 +1004,76 @@ SHOWN_STD_AIL := [
     "std.app.",
     "std.args.",
     "std.audio.",
+    "std.base32.",
+    "std.base58.",
+    "std.barcode.",
     "std.bigint.",
+    "std.bitset.",
+    "std.bloom.",
+    "std.encoding.",
+    "std.cbor.",
+    "std.cron.",
+    "std.cloud.s3.",
     "std.csv.",
+    "std.db.",
+    "std.decimal.",
+    "std.db.postgres.",
+    "std.feed.",
+    "std.db.mysql.",
     "std.file.",
     "std.gfx.",
+    "std.image.",
+    "std.humanize.",
+    "std.html.",
+    "std.i18n.",
+    "std.graphql.",
+    "std.ini.",
+    "std.jwt.",
+    "std.jobs.",
     "std.kv.",
+    "std.lane.",
     "std.log.",
+    "std.lru.",
+    "std.markdown.",
     "std.mcp.",
     "std.media.webm.",
+    "std.msgpack.",
+    "std.net.fileserve.",
     "std.net.http.",
+    "std.ordcoll.",
+    "std.qr.",
+    "std.net.http2.",
     "std.screen.",
+    "std.resilience.",
+    "std.semver.",
+    "std.sqlite.",
+    "std.stats.",
+    "std.throttle.",
+    "std.tar.",
     "std.term.",
+    "std.net.imap.",
     "std.net.jar.",
+    "std.net.smtp.",
+    "std.net.web.",
+    "std.net.grpc.",
+    "std.net.websocket.",
+    "std.net.sse.",
+    "std.oauth2.",
+    "std.protobuf.",
     "std.time.date.",
     "std.test.",
+    "std.template.",
+    "std.textwrap.",
+    "std.textdiff.",
     "std.toml.",
     "std.ui.widgets.",
+    "std.unicode.",
+    "std.url.",
+    "std.uuid.",
+    "std.validate.",
     "std.video.",
+    "std.wasm.",
+    "std.xml.",
     "std.yaml.",
 ]
 

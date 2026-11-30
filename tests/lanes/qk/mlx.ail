@@ -1,0 +1,119 @@
+## MLX 4-bit, group size 64, on std.lane. A group is 32 bytes: weight `2k` is the low nibble of byte `k`, weight
+## `2k + 1` the high nibble (scales and biases are not stored here). The activations are arranged once for all rows
+## (`mlx_arrange`): per group of 64, the 32 even ones then the 32 odd ones (type.bytes.23), so the low nibbles meet the
+## even activations and the high nibbles the odd ones. The result of a group is the exact `sum(q * x)` in the original
+## order, `q` unsigned.
+
+## `x` (a multiple of 64 bytes) with each group of 64 as its 32 even-indexed then its 32 odd-indexed bytes.
+pub fn mlx_arrange(x bytes) bytes
+    mut xs := List[u8]()
+    for g in 0..x.len() / 64
+        for k in 0..32
+            xs.push_u8(x[64 * g + 2 * k].to_int())
+        for k in 0..32
+            xs.push_u8(x[64 * g + 2 * k + 1].to_int())
+    bytes.from_list(xs)
+
+## `rows` rows of `ng` groups (row stride `32 * ng` bytes); `xa` is `mlx_arrange(x)`. `xs` (the block sums of `x`, 64)
+## is not needed for the unsigned sums; it stays in the signature with the other kernels. `out[r * ng + g]`.
+pub fn mlx_rows(w bytes, rows int, ng int, xa bytes, xs List[int]) List[int]
+    zero := lane.I32x8.splat(0)
+    low := lane.U8x32.splat(15)
+    mut out := List[int]()
+    for r in 0..rows
+        for g in 0..ng
+            at := (r * ng + g) * 32
+            v := lane.U8x32.load(w, at)
+            mut acc := v.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, 64 * g), zero)
+            acc = v.shr(4).dot4_u8i8(lane.I8x32.load(xa, 64 * g + 32), acc)
+            out.push(acc.sum())
+    out
+
+## The same with `madd_u8i8` (a nibble pair is at most 2 * 15 * 128, so it never saturates), `madd_i16` by ones, and
+## wrapping adds.
+pub fn mlx_rows_madd(w bytes, rows int, ng int, xa bytes, xs List[int]) List[int]
+    ones := lane.I16x16.splat(1)
+    low := lane.U8x32.splat(15)
+    mut out := List[int]()
+    for r in 0..rows
+        for g in 0..ng
+            at := (r * ng + g) * 32
+            v := lane.U8x32.load(w, at)
+            a := v.bit_and(low).madd_u8i8(lane.I8x32.load(xa, 64 * g))
+            b := v.shr(4).madd_u8i8(lane.I8x32.load(xa, 64 * g + 32))
+            out.push(a.madd_i16(ones).wrapping_add(b.madd_i16(ones)).sum())
+    out
+
+## Eight groups at a time: eight named accumulators reduced with `hsum8` (`ng` a multiple of 8); written out so no
+## lane value crosses a call.
+pub fn mlx_rows8(w bytes, rows int, ng int, xa bytes, xs List[int]) List[int]
+    zero := lane.I32x8.splat(0)
+    low := lane.U8x32.splat(15)
+    mut out := List[int]()
+    for r in 0..rows
+        for t in 0..ng / 8
+            g := 8 * t
+            at := (r * ng + g) * 32
+            xo := 64 * g
+            v0 := lane.U8x32.load(w, at + 0)
+            c0 := v0.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 0), zero)
+            a0 := v0.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 32), c0)
+            v1 := lane.U8x32.load(w, at + 32)
+            c1 := v1.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 64), zero)
+            a1 := v1.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 96), c1)
+            v2 := lane.U8x32.load(w, at + 64)
+            c2 := v2.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 128), zero)
+            a2 := v2.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 160), c2)
+            v3 := lane.U8x32.load(w, at + 96)
+            c3 := v3.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 192), zero)
+            a3 := v3.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 224), c3)
+            v4 := lane.U8x32.load(w, at + 128)
+            c4 := v4.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 256), zero)
+            a4 := v4.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 288), c4)
+            v5 := lane.U8x32.load(w, at + 160)
+            c5 := v5.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 320), zero)
+            a5 := v5.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 352), c5)
+            v6 := lane.U8x32.load(w, at + 192)
+            c6 := v6.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 384), zero)
+            a6 := v6.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 416), c6)
+            v7 := lane.U8x32.load(w, at + 224)
+            c7 := v7.bit_and(low).dot4_u8i8(lane.I8x32.load(xa, xo + 448), zero)
+            a7 := v7.shr(4).dot4_u8i8(lane.I8x32.load(xa, xo + 480), c7)
+            s := lane.hsum8(a0, a1, a2, a3, a4, a5, a6, a7)
+            out.push(s.get(0))
+            out.push(s.get(1))
+            out.push(s.get(2))
+            out.push(s.get(3))
+            out.push(s.get(4))
+            out.push(s.get(5))
+            out.push(s.get(6))
+            out.push(s.get(7))
+    out
+
+## The scalar loop that defines the result, over the original activation order `x`.
+pub fn mlx_ref(w bytes, rows int, ng int, x bytes) List[int]
+    mut out := List[int]()
+    for r in 0..rows
+        for g in 0..ng
+            at := (r * ng + g) * 32
+            mut s := 0
+            for k in 0..32
+                q := w[at + k].to_int()
+                s += (q & 15) * i8_at(x, 64 * g + 2 * k)
+                s += (q >> 4) * i8_at(x, 64 * g + 2 * k + 1)
+            out.push(s)
+    out
+
+## `w.dot_u4i8(x)` (type.bytes.23) on std.lane for `w.len()` 16 or a multiple of 32: the sum over `k` of
+## `lo(w[k]) * x.i8(k) + hi(w[k]) * x.i8(n + k)`.
+pub fn dot_u4i8_lanes(w bytes, x bytes) int
+    n := w.len()
+    if n == 16
+        return lo_hi(w, 0).dot4_u8i8(lane.I8x32.load(x, 0), lane.I32x8.splat(0)).sum()
+    low := lane.U8x32.splat(15)
+    mut acc := lane.I32x8.splat(0)
+    for c in 0..n / 32
+        v := lane.U8x32.load(w, 32 * c)
+        acc = v.bit_and(low).dot4_u8i8(lane.I8x32.load(x, 32 * c), acc)
+        acc = v.shr(4).dot4_u8i8(lane.I8x32.load(x, n + 32 * c), acc)
+    acc.sum()

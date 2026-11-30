@@ -8,17 +8,21 @@ NET_BODY := 3
 
 # Words of the state: the connection's handle (0 once the body is over), the
 # framing, the bytes left in the current length or chunk, the milliseconds to
-# keep the connection when it is over (0 to close it), and the pool key.
+# keep the connection when it is over (0 to close it), the pool key, and for
+# an HTTP/2 stream (`OPEN_H2`, std.net.90) its connection state and stream.
 OPEN_CONN := 0
 OPEN_MODE := 8
 OPEN_LEFT := 16
 OPEN_KEEP := 24
 OPEN_KEY := 32
+OPEN_H2C := 40
+OPEN_H2S := 48
 
 # `OPEN_MODE`: 0 over, 1 by length, 2 in chunks, 3 up to the end of the stream.
 OPEN_LEN := 1
 OPEN_CHUNKS := 2
 OPEN_EOF := 3
+OPEN_H2 := 4
 
 ## The body is over: the connection returns to the pool if it can carry
 ## another request, and is closed otherwise.
@@ -92,6 +96,27 @@ fn open_begin(
     store64(resp + 40, bh)
     resp
 
+## The response head of an HTTP/2 stream `s` of `c` is read: the response
+## object for `net.open` as `open_begin` makes it. The body stays in the
+## stream's queue (`h2_body_read`).
+fn open_begin_h2(c int, s int, status int, headers int, all int) int
+    st := obj_new(56, 4)
+    for i in 0..7
+        store64(st + 8 * i, 0)
+    store64(st + OPEN_MODE, OPEN_H2)
+    store64(st + OPEN_H2C, c)
+    store64(st + OPEN_H2S, s)
+    bh := net_add(0, NET_BODY, "", "")
+    store64(net_obj(bh) + NET_STREAM, st)
+    resp := obj_new(48, 4)
+    store64(resp, status)
+    store64(resp + 8, headers)
+    store64(resp + 16, str_addr(""))
+    store64(resp + 24, all)
+    store64(resp + 32, str_addr(""))
+    store64(resp + 40, bh)
+    resp
+
 ## `net.open(method, url, opts)` (std.net.25): a `Body` (status, headers,
 ## all_headers, handle).
 fn net_open(method str, url str, o int, head6 str, head19 str, tail str, at str) int
@@ -148,6 +173,13 @@ fn open_read(h int, max int, at str) str
     st := load64(o + NET_STREAM)
     c := load64(st + OPEN_CONN)
     mode := load64(st + OPEN_MODE)
+    if mode == OPEN_H2
+        ended := alloc_raw(8, KIND_BYTES)
+        store64(ended, 0)
+        r := h2_body_read(load64(st + OPEN_H2C), load64(st + OPEN_H2S), max, ended, at)
+        if load64(ended) != 0
+            store64(st + OPEN_MODE, 0)
+        return str_at(r)
     if c == 0 or mode == 0
         return str_at(str_new(0, 0))
     co := net_obj(c)
@@ -226,6 +258,11 @@ fn open_close(h int)
     if o == 0
         return
     st := load64(o + NET_STREAM)
+    if load64(st + OPEN_MODE) == OPEN_H2
+        h2_body_close(load64(st + OPEN_H2C), load64(st + OPEN_H2S))
+        store64(st + OPEN_MODE, 0)
+        store64(o + NET_FD, -1)
+        return
     c := load64(st + OPEN_CONN)
     if c != 0
         net_close(c)

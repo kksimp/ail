@@ -1,0 +1,283 @@
+## Closure arguments of lane kernels (ADR 1332 rule 5, native.inline.2): a function value that a call passes for a
+## `fn` parameter is a closure object, and the kernel calls it with `icall`, which no inlining sees through. When the
+## call names the closure's code (a literal, or a declared function used as a value, whose object the caller built),
+## and the kernel or the function value touches a `std.lane` type, the call goes to a copy of the kernel made for that
+## code: each `icall` of the parameter there is a direct call of the closure's function, and that call is inlined
+## whatever its size, so a lane value never crosses a call. The object is still passed (the body reads what it
+## copied from it), so the copy has the signature of the kernel. A kernel that hands the parameter on to another
+## kernel makes that one's copy the same way. `AIL_OPT_OFF=specialise` turns it off.
+
+## The names of the lane types (std/lane/lane.ail), as the last part of a struct's name.
+fn lane_type_name(n str) bool
+    match n
+        "U8x16" | "I8x16" | "U8x32" | "I8x32" | "I16x8" | "I16x16" | "I32x4" | "I32x8" | "F32x4" | "F32x8" => true
+        _ => false
+
+## Whether a lane value is, or is inside, `t`.
+fn ty_has_lane(t Ty) bool
+    match t
+        Struct(name) =>
+            parts := name.split(".")
+            lane_type_name(parts[parts.len() - 1])
+        Vec4 => true
+        List(e) => ty_has_lane(e)
+        Opt(e) => ty_has_lane(e)
+        Fn(ps, r, _) =>
+            for p in ps
+                if ty_has_lane(p)
+                    return true
+            ty_has_lane(r)
+        Tuple(es) =>
+            for e in es
+                if ty_has_lane(e)
+                    return true
+            false
+        _ => false
+
+## Whether `f` has a value of a lane type.
+pub fn func_has_lane(f Func) bool
+    for t in f.vals
+        if ty_has_lane(t)
+            return true
+    false
+
+## The most copies one module may get.
+SPEC_LIMIT := 512
+
+## The most inlined closure calls in one copy.
+SPEC_INLINE := 256
+
+## A copy's name: the kernel, then each closure parameter and the code it is given.
+fn spec_name(callee str, ks List[int], codes List[str]) str
+    mut s := "{callee}@c"
+    for j in 0..ks.len()
+        s = "{s}{ks[j]}={codes[j]}"
+        if j + 1 < ks.len()
+            s = "{s},"
+    s
+
+## The values of `f` by the instruction that defines them.
+fn def_map(f Func) Map[int, Inst]
+    mut defs := Map[int, Inst]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.dst >= 0
+                defs[i.dst] = i
+    defs
+
+## `v` with the `copy`s it passes through removed.
+fn through_copies(defs Map[int, Inst], v int) int
+    mut x := v
+    mut n := 0
+    while n < 16
+        d := defs.get(x) else return x
+        if d.op != "copy" or d.argc() != 1
+            return x
+        x = d.arg(0)
+        n += 1
+    x
+
+## The code of each closure object `f` builds: `rt.fnlit_new` then `store64(obj, fnaddr CODE)`.
+fn built_codes(f Func, defs Map[int, Inst]) Map[int, str]
+    mut codes := Map[int, str]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "prim" and i.name == "store64" and i.argc() == 2
+                o := i.arg(0)
+                d := defs.get(o) else continue
+                if d.op != "call" or d.name != "rt.fnlit_new"
+                    continue
+                c := defs.get(i.arg(1)) else continue
+                if c.op == "fnaddr" and not codes.contains(o)
+                    codes[o] = c.name
+    codes
+
+## The code of the function value `v`, or "".
+fn code_of(defs Map[int, Inst], built Map[int, str], known Map[int, str], v int) str
+    x := through_copies(defs, v)
+    if known.contains(x)
+        return known[x]
+    built.get(x) else ""
+
+## The positions of `f`'s parameters of a function type.
+fn fn_params(f Func) List[int]
+    mut ks := List[int]()
+    for k in 0..f.params.len()
+        match f.vals[f.params[k]]
+            Fn(_, _, _) => ks.push(k)
+            _ => ks.push(-1)
+    [k for k in ks if k >= 0]
+
+## Whether a call of `callee` may be inlined at any size: it is not recursive, is not the runtime's, and has no jump
+## back to its entry or primitive that reads its own frame.
+fn forceable(callee Func) bool
+    if callee.name.starts_with("rt.") or callee.name == "main"
+        return false
+    for blk in callee.blocks
+        for i in blk.insts
+            if i.op == "call" and i.name == callee.name
+                return false
+            if i.op == "prim" and frame_prim(i.name)
+                return false
+        for t in blk.term.targets
+            if t == 0
+                return false
+    true
+
+## Make the copies of the kernels that `out`'s functions call with a known closure, and inline the closure calls in
+## them.
+pub fn specialise_closures(mut out Module)
+    if opt_off("specialise") or opt_off("inline")
+        return
+    instr := env.get("AIL_INSTRUMENT") else ""
+    if instr != ""
+        return
+    mut index := Map[str, int]()
+    mut kernels := Map[str, List[int]]()
+    for k in 0..out.funcs.len()
+        f := out.funcs[k]
+        index[f.name] = k
+        if not f.name.starts_with("rt.") and f.name != "main"
+            ks := fn_params(f)
+            if ks.len() > 0
+                kernels[f.name] = ks
+    if kernels.len() == 0
+        return
+    mut lane := Map[str, bool]()
+    for f in out.funcs
+        if not f.name.starts_with("rt.")
+            lane[f.name] = func_has_lane(f)
+    # Copies by name: the function, and the codes it was made for.
+    mut made := Map[str, bool]()
+    mut known_of := Map[str, Map[int, str]]()
+    mut queue := List[int]()
+    for k in 0..out.funcs.len()
+        queue.push(k)
+    mut copies := 0
+    mut original := Set[str]()
+    mut at := 0
+    while at < queue.len()
+        gi := queue[at]
+        at += 1
+        mut g := out.funcs[gi]
+        if g.name.starts_with("rt.")
+            continue
+        known := known_of.get(g.name) else Map[int, str]()
+        mut changed := false
+        mut budget := SPEC_INLINE
+        mut again := true
+        while again and budget > 0
+            again = false
+            defs := def_map(g)
+            built := built_codes(g, defs)
+            for b in 0..g.blocks.len()
+                for p in 0..g.blocks[b].insts.len()
+                    i := g.blocks[b].insts[p]
+                    if i.op == "icall" and known.len() > 0 and i.argc() >= 2
+                        # `icall load64(obj), obj, args...` of an object whose code is known (a copy's parameter).
+                        d := defs.get(i.arg(0)) else continue
+                        if d.op != "prim" or d.name != "load64" or d.argc() != 1
+                            continue
+                        o := through_copies(defs, d.arg(0))
+                        if through_copies(defs, i.arg(1)) != o or not known.contains(o)
+                            continue
+                        callee_name := known[o]
+                        ci := index.get(callee_name) else continue
+                        callee := out.funcs[ci]
+                        if not forceable(callee) or callee.params.len() != i.argc() - 1
+                            continue
+                        mut call := inst(i.dst, "call", [i.arg(k) for k in 1..i.argc()])
+                        call.name = callee_name
+                        call.imm = i.imm
+                        call.site = i.site
+                        g.blocks[b].insts[p] = call
+                        inline_call(mut g, b, p, callee, mut out.sites)
+                        budget -= 1
+                        changed = true
+                        again = true
+                        break
+                    if i.op == "call"
+                        ks := kernels.get(i.name) else continue
+                        if i.name.contains("@c")
+                            continue
+                        mut use_ks := List[int]()
+                        mut use_codes := List[str]()
+                        for k in ks
+                            if k < i.argc()
+                                c := code_of(defs, built, known, i.arg(k))
+                                if c != "" and index.contains(c)
+                                    use_ks.push(k)
+                                    use_codes.push(c)
+                        if use_ks.len() == 0
+                            continue
+                        mut wanted := lane.get(i.name) else false
+                        for c in use_codes
+                            cl := lane.get(c) else false
+                            if cl
+                                wanted = true
+                        if not wanted
+                            continue
+                        name := spec_name(i.name, use_ks, use_codes)
+                        if not made.contains(name)
+                            if copies >= SPEC_LIMIT
+                                continue
+                            kf := out.funcs[index[i.name]]
+                            mut cf := kf
+                            cf.name = name
+                            mut kn := Map[int, str]()
+                            for j in 0..use_ks.len()
+                                kn[kf.params[use_ks[j]]] = use_codes[j]
+                            known_of[name] = kn
+                            index[name] = out.funcs.len()
+                            queue.push(out.funcs.len())
+                            out.funcs.push(cf)
+                            made[name] = true
+                            original.add(i.name)
+                            lane[name] = lane.get(i.name) else false
+                            copies += 1
+                        g.blocks[b].insts[p].name = name
+                        changed = true
+                        again = true
+                        break
+                if again
+                    break
+        if changed
+            if known.len() > 0
+                drop_dead_loads(mut g)
+            out.funcs[gi] = g
+    drop_specialised(mut out, original)
+
+## Remove the `load64` of a closure's code that no `icall` reads any more.
+fn drop_dead_loads(mut g Func)
+    mut used := Set[int]()
+    for blk in g.blocks
+        for i in blk.insts
+            for a in i.operands()
+                used.add(a)
+        for u in blk.term.uses()
+            used.add(u)
+    for b in 0..g.blocks.len()
+        mut kept := List[Inst]()
+        for i in g.blocks[b].insts
+            if i.op == "prim" and i.name == "load64" and i.dst >= 0 and not used.contains(i.dst)
+                continue
+            kept.push(i)
+        g.blocks[b].insts = kept
+
+## Remove the kernels that every call stopped naming once their calls went to copies.
+fn drop_specialised(mut m Module, original Set[str])
+    if original.len() == 0
+        return
+    mut named := Set[str]()
+    for f in m.funcs
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "call" or i.op == "fnaddr"
+                    named.add(i.name)
+                elif i.op == "prim" and i.name.starts_with("fn_addr:")
+                    named.add(i.name.replace("fn_addr:", ""))
+    mut kept := List[Func]()
+    for f in m.funcs
+        if not original.contains(f.name) or named.contains(f.name)
+            kept.push(f)
+    m.funcs = kept

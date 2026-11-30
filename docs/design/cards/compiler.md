@@ -1,10 +1,10 @@
 # compiler
 entry: main in main.ail
-tests: 12 (`ail test` lists them)
+tests: 13 (`ail test` lists them)
 
-## (root) (78 items)
+## (root) (83 items)
 
-## a64 (96 items)
+## a64 (208 items)
 
 ## api (346 items)
 
@@ -16,11 +16,11 @@ tests: 12 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (641 items)
+## check (670 items)
 
 ## checktests (30 items)
 
-## codegen (56 items)
+## codegen (60 items)
 
 ## derive (45 items)
 
@@ -32,30 +32,32 @@ tests: 12 (`ail test` lists them)
 
 ## explain (53 items)
 
-## fix (124 items)
+## fix (129 items)
 
 ## fixrun (18 items)
 
-## fmt (69 items)
+## fmt (70 items)
 
 ## help (14 items)
 
-## load (178 items)
+## load (182 items)
 
-## mir (1000 items)
+## mir (1209 items)
 
-## obj (68 items)
+## msl (26 items)
+
+## obj (69 items)
 
 ## pkg (58 items)
 
 ## scaffold (9 items)
 
-## std.args (13 items)
+## std.args (40 items)
 
-## syntax (149 items)
+## syntax (156 items)
 
 ## watch (5 items)
 
-## x64 (131 items)
+## x64 (271 items)
 
-trimmed to fit 4000 tokens (~291); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
+trimmed to fit 4000 tokens (~300); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)

@@ -321,6 +321,13 @@ fn vec_mm32(c int, a int, b int, n int, k int)
     for p in 0..k
         vec_axpy32(c, b + 4 * p * n, n, loadf32(a + 4 * p))
 
+## `m` rows of an `f32` matrix product (`c` m x n = `a` m x k times `b` k x n), each row as `vec_mm32` makes it.
+## x86-64 assembles it (`compiler/x64/kernels.ail`) with four rows by sixteen columns of `c` held in registers
+## across the `p` loop (ADR 1328); the sums are the same, element by element.
+fn vec_mm32b(c int, a int, b int, n int, k int, m int)
+    for i in 0..m
+        vec_mm32(c + 4 * i * n, a + 4 * i * k, b, n, k)
+
 ## `out[i] = a[i] op s`, or `s op a[i]` when `left` is 1.
 fn vec_scal(op int, out int, a int, n int, r int, left int, s float)
     for i in 0..n
@@ -811,11 +818,11 @@ fn tensor_matmul(a int, b int) int
             store64(env + 48, k)
             if tensor_par(env, 0, m, m * n * k)
                 return t
+        if kind == 2
+            vec_mm32b(out, da, db, n, k, m)
+            return t
         for i in 0..m
-            if kind == 2
-                vec_mm32(out + 4 * i * n, da + 4 * i * k, db, n, k)
-            else
-                vec_mm(out + 8 * i * n, da + 8 * i * k, db, n, k, 0)
+            vec_mm(out + 8 * i * n, da + 8 * i * k, db, n, k, 0)
         return t
     box := alloc(8, KIND_ATOMIC)
     for i in 0..m

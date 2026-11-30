@@ -330,6 +330,15 @@ fn Run.executables(mut self, target str, runner str)
             if not pending.contains(stem_of(c))
                 live.push(c)
         cases = live
+    # A program that starts itself as a child (`env.program()`) can't under qemu-user: its own path is a foreign
+    # executable the kernel won't start without binfmt (net_tls_serve). The host run covers these.
+    if not runner.is_empty()
+        mut native_only := List[str]()
+        for c in cases
+            text := fs.read_text(c) else ""
+            if not (text.contains("env.program()") and text.contains("proc."))
+                native_only.push(c)
+        cases = native_only
     # A dynamic ELF (dlopen/dlsym of an `extern c fn` outside the libc subset, ADR 0870) under qemu-user needs the
     # target's own dynamic loader; without it qemu exits 255 with nothing printed. The host runs these cases.
     # attach_tool_game imports std.gfx.host, whose `extern c "kernel32"` functions make it a dynamic ELF too.
@@ -417,6 +426,11 @@ fn Run.stack(mut self, target str, runner str)
     for case in list_ext("tests/native/stack", ".ail")
         self.checks += 1
         stem := case.slice(0, case.len() - 4)
+        # qemu-user maps anonymous memory above the guest's main stack, so a worker's stack is above the main limit and
+        # has no check there (on a real host it lies below, #1741); only the host runs the worker case.
+        if not runner.is_empty() and case.contains("worker")
+            self.checks -= 1
+            continue
         exe := "{self.tmp}/stack-{stem_of(case)}"
         b := ail(
             "",
@@ -455,6 +469,15 @@ fn Run.misc_builds(mut self)
         or sh("grep -aq 'GetStdHandle' {mac2}").status == 0
         or sh("grep -aq 'ExitProcess' {mac2}").status == 0
         self.red("macOS imports", a.err)
+    # #1753: the globals' segment of a Linux executable is backed by bytes of the file, which valgrind needs to read the
+    # symbols (its p_filesz, at byte 152 of the file, is not zero).
+    for target in ["x86_64-linux", "aarch64-linux"]
+        self.checks += 1
+        elf := "{self.tmp}/elf-{target}"
+        e := ail("", "build tests/native/run/arith.ail --target {target} -o {elf}")
+        filesz := sh("od -An -t u8 -j 152 -N 8 {elf}").out.trim()
+        if e.status != 0 or filesz == "0" or filesz.is_empty()
+            self.red("{target} executable's globals segment is not file-backed", e.err)
     # The generated files are current.
     for g in [
         ["tools/native/gen_unicode.ail", "compiler/rt/native/unicode.ail"],
