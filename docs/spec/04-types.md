@@ -1214,6 +1214,24 @@ fn main()
     print("été".find('é', 1))     # 2
 ```
 
+**type.str.22** — *(experimental)* `s.starts_with_at(i, p)` is whether the characters of `s` from character index `i`
+begin with the `str` `p`. It compares where the text lies and makes no string, so a lexer asks it at every position
+where `s.slice(i, i + p.len()) == p` would allocate one. An `i` outside `0..=s.len()` gives `false` and never traps; an empty
+`p` gives `true` inside that range. On a string of one byte per character the offset is a lookup; elsewhere the call
+walks `i` characters, as `slice` does. `for c in s.chars()` already walks the text in place, with no list (`expr.loop.3`).
+*(ADR 1374)*
+
+```ail rules=type.str.22
+fn main()
+    src := "let x = 1; let y"
+    print(src.starts_with_at(0, "let"))     # true
+    print(src.starts_with_at(4, "let"))     # false
+    print(src.starts_with_at(11, "let"))    # true
+    print(src.starts_with_at(14, "let"))    # false: the text ends
+    print(src.starts_with_at(99, ""))       # false
+    print("été".starts_with_at(1, "té"))    # true
+```
+
 **type.coll.20** — `xs.is_empty()` on a list, map or set is `xs.len() == 0`.
 *(ADR 0630)*
 
@@ -1436,7 +1454,10 @@ significant first. The kinds are `u8` and `i8` (one byte, so no order suffix:
 is an `int`, except that `u64_le` and `u64_be` give a `u64` and `f32` and `f64`
 a `float` (an `f32` widened exactly). `at` is an `int`; the read traps unless
 `0 <= at` and `at + w <= b.len()` for its width `w`, like the slice
-`b[at..at + w]`. *(ADR 1215)*
+`b[at..at + w]`. A `List[u8]` has the same reads, with the same names, results and
+bounds rule, on its current bytes (`xs.u32_le(at)`), so a buffer being built or
+decoded is read in place; these and the reads of `type.bytes.20` are the ones a
+`List[u8]` has (not `uvarint` or the bulk reads). *(ADR 1215, ADR 1382)*
 
 **type.bytes.16** — `b.uvarint(at)` is an `(int, int)?`: the unsigned LEB128
 number that starts at index `at` (seven bits a byte, low bits first, the top
@@ -1830,6 +1851,31 @@ fn main()
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
 ```
 
+**type.bytes.45** — `xs.copy_forward(from, to, n)` on a `mut` `List[u8]` copies `n` bytes inside the list, one at a
+time from the first: for `i` from 0 to `n - 1`, `xs[to + i] = xs[from + i]`. When the source starts below the destination
+and the ranges overlap, the copy repeats the first `to - from` bytes of the source (the match copy of an LZ decoder:
+distance 1 repeats one byte). It traps, before any byte changes, when `from`, `to` or `n` is negative or either range
+ends past `xs.len()`. *(ADR 1381)*
+
+```ail rules=type.bytes.45
+fn main()
+    mut xs := [97.to_u8(), 98.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8(), 0.to_u8()]
+    xs.copy_forward(0, 2, 4)
+    print(bytes.from_list(xs).text())    # ababab
+```
+
+**type.bytes.46** — `xs.common_prefix(a, b, limit)` on a `List[u8]` is the number of bytes from `a` and from `b` that are
+equal before the first pair that differs, at most `limit`: the largest `n <= limit` with `xs[a + i] == xs[b + i]` for every
+`i` below `n` (the match length of an LZ match finder). The ranges may overlap. It traps when `a`, `b` or `limit` is negative
+or either `limit`-byte range ends past `xs.len()`. *(ADR 1382)*
+
+```ail rules=type.bytes.46,type.bytes.15
+fn main()
+    xs := [1.to_u8(), 2.to_u8(), 3.to_u8(), 9.to_u8(), 1.to_u8(), 2.to_u8(), 3.to_u8(), 4.to_u8()]
+    print(xs.common_prefix(0, 4, 4))    # 3
+    print(xs.u32_le(0))                 # 151190017
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
@@ -2152,6 +2198,26 @@ fn main()
     xs := [3, 1, 2]
     print(xs.reversed())                    # [2, 1, 3]
     print(xs.sorted().reversed())           # [3, 2, 1]
+```
+
+**type.map.13** — *(experimental)* `m.clear()` (`mut self`) removes every entry of a map and leaves a map that behaves as a
+new empty one: later inserts, lookups and iteration cost what a fresh map's do, whatever the map held before. A map
+emptied by `remove` is made the same way once its last key goes and it has grown past a small size. *(ADR 1374)*
+
+**type.coll.39** — *(experimental)* `s.clear()` (`mut self`) removes every element of a set, as `m.clear()` does a map
+(`type.map.13`). A `List` already has `clear`. *(ADR 1374)*
+
+```ail rules=type.map.13,type.coll.39
+fn main()
+    mut m := {"a": 1, "b": 2}
+    m.clear()
+    print(m.len())                          # 0
+    m["c"] = 3
+    print(m.keys())                         # ["c"]
+    mut s := Set[int]()
+    s.add(1)
+    s.clear()
+    print(s.len())                          # 0
 ```
 
 **type.coll.28** — One vocabulary serves every collection: a method has the
@@ -2639,7 +2705,12 @@ sign of the operands is ignored, `gcd(0, 0)` is 0 and `lcm` with a 0 is 0.
 2, 4, 8 and so on and false for 0 and negative values. These trap
 (`expr.arith.1`) when the result is not an `int` (`gcd` of the smallest `int`
 and 0, `lcm` that overflows), for `isqrt` of a negative value, and for `log2`
-of a value of 0 or less. *(ADR 1227)*
+of a value of 0 or less. `x.leading_zeros()`, `x.trailing_zeros()` and
+`x.count_ones()`, on `int` and on every sized integer, count the zero bits above
+the highest set bit, the zero bits below the lowest set bit, and the set bits,
+in the width of the type (64 for `int` and `u64`, 8 for `u8` and `i8`); a
+negative value counts its two's complement bits. All three return an `int`,
+never trap, and give the width for 0. *(ADR 1227, ADR 1380)*
 
 ```ail rules=type.num.17
 fn main()
@@ -2648,6 +2719,10 @@ fn main()
     print(99.isqrt())               # 9
     print(1024.log2())              # 10
     print(96.is_pow2())             # false
+    print(1.leading_zeros())        # 63
+    print(40.trailing_zeros())      # 3
+    print(255.to_u8().count_ones()) # 8
+    print(0.to_u16().trailing_zeros())  # 16: the width for 0
 ```
 
 **type.num.18** — `float` classification and constants. `x.is_nan()`,

@@ -876,7 +876,7 @@ fn rec_fs_trash(path str, at str)
     rec_w_unit("fs.trash", 1)
 
 ## `fs.scan` (std.fs.23): `{"struct":"fs.Scan","fields":[[ENTRY,...],[PATH,...]]}`
-## with each entry the array of its nine fields.
+## with each entry the array of its ten fields.
 fn rec_fs_scan(root str, same_device bool, at str) int
     if rec_mode() == 2
         p := rec_next("fs.scan")
@@ -915,7 +915,9 @@ fn rec_fs_scan(root str, same_device bool, at str) int
                     rec_byte(s, 44)
                     rec_int(s, load64(e + 8 * k))
                 rec_text(s, if load64(e + 56) != 0 then ",true" else ",false")
-                rec_text(s, if load64(e + 64) != 0 then ",true]" else ",false]")
+                rec_text(s, if load64(e + 64) != 0 then ",true," else ",false,")
+                rec_int(s, load64(e + 72))
+                rec_byte(s, 93)
             rec_text(s, "],")
             rec_w_strs_body(s, list_at(load64(r + 8)))
             rec_text(s, "]}")
@@ -925,7 +927,7 @@ fn rec_fs_scan(root str, same_device bool, at str) int
 ## One entry of a recorded scan; the cursor is at its `[`.
 fn rec_c_scan_entry() int
     rec_c_open()
-    e := obj_new(72, 4)
+    e := obj_new(80, 4)
     store64(e, str_addr(rec_c_str()))
     for k in 1..7
         rec_c_next()
@@ -934,6 +936,8 @@ fn rec_c_scan_entry() int
     store64(e + 56, if rec_c_bool() then 1 else 0)
     rec_c_next()
     store64(e + 64, if rec_c_bool() then 1 else 0)
+    rec_c_next()
+    store64(e + 72, rec_c_int())
     rec_c_next()
     e
 
@@ -1001,6 +1005,20 @@ fn rec_fs_sync(path str, at str)
         return
     fs_sync(path, at)
     rec_w_unit("fs.sync", 1)
+
+fn rec_fs_sync_volume(path str, at str)
+    if rec_mode() == 2
+        rec_r_unit("fs.sync_volume", at)
+        return
+    fs_sync_volume(path, at)
+    rec_w_unit("fs.sync_volume", 1)
+
+fn rec_fs_make_dir_one(path str, at str)
+    if rec_mode() == 2
+        rec_r_unit("fs.make_dir_one", at)
+        return
+    fs_make_dir_one(path, at)
+    rec_w_unit("fs.make_dir_one", 1)
 
 fn rec_fs_write_at(path str, off int, data str, at str)
     if rec_mode() == 2

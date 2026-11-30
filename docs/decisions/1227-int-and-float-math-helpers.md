@@ -5,6 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 04 Types (numbers)
 - **Spec rules:** [type.num.17, type.num.18](../spec/04-types.md)
+- **Extended by:** [ADR 1380](1380-integer-bit-counts.md) (bit counts)
 
 ## Context
 

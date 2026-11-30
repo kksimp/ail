@@ -54,6 +54,8 @@ STD_FUNCTIONS := [
         "symlink",
         "truncate",
         "sync",
+        "sync_volume",
+        "make_dir_one",
         "will_need",
         "drop",
         "unmap",
@@ -180,10 +182,12 @@ STD_FUNCTIONS := [
     [
         "regex",
         "captures",
+        "captures_at",
         "compile",
         "escape",
         "find",
         "find_all",
+        "find_at",
         "group_all",
         "is_match",
         "replace",
@@ -191,7 +195,7 @@ STD_FUNCTIONS := [
         "split",
     ],
     ["tensor", "from", "from_fn", "zeros"],
-    ["task", "cancelled", "check", "select", "set_threads", "threads"],
+    ["task", "cancelled", "check", "select", "set_threads", "stack_left", "threads"],
     ["time", "mono_ns", "now_ms", "since_ms", "sleep_ms"],
     ["tz", "offset", "system"],
     ["ui", "clipboard_get", "clipboard_set", "key_code", "open"],
@@ -385,7 +389,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Int))
     if key == "fs.set_mode" or key == "fs.set_modified" or key == "fs.truncate"
         return StdSig(params: [text, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Unit))
-    if key == "fs.sync"
+    if key == "fs.sync" or key == "fs.sync_volume" or key == "fs.make_dir_one"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Unit))
     if key == "fs.write_at"
         return StdSig(params: [text, Ty.Int, Ty.Bytes], ret: self.fails_with("fs.IoError", Ty.Unit))
@@ -653,6 +657,10 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [re_ty, text, Ty.Int], ret: Ty.ListOf(text))
     if key == "regex.captures"
         return StdSig(params: [re_ty, text], ret: Ty.Opt(self.std_struct("regex.Captures")))
+    if key == "regex.find_at"
+        return StdSig(params: [re_ty, text, Ty.Int], ret: Ty.Opt(self.std_struct("regex.Match")))
+    if key == "regex.captures_at"
+        return StdSig(params: [re_ty, text, Ty.Int], ret: Ty.Opt(self.std_struct("regex.Captures")))
     if key == "regex.replace" or key == "regex.replace_first"
         return StdSig(params: [re_ty, text, text], ret: text)
     if key == "regex.split"
@@ -671,7 +679,7 @@ fn Checker.std_signature(self, module str, f str) StdSig
     if key == "task.check"
         return StdSig(params: [], ret: Ty.Res(Ty.Unit, Errs.ErrSet([self.std_struct("Cancelled")])))
     # conc.par.18
-    if key == "task.threads"
+    if key == "task.threads" or key == "task.stack_left"
         return StdSig(params: [], ret: Ty.Int)
     if key == "task.set_threads"
         return StdSig(params: [Ty.Int], ret: Ty.Unit)

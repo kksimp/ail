@@ -1,0 +1,92 @@
+## std.gpu.27, std.gpu.30 and std.gpu.36: the token-batched ops of prefill give, for each token of a batch, the bits of the
+## one-token op: RMSNorm of tokens `base ..`, RoPE with a row of cosines and sines a token, and SwiGLU of the stacked
+## gate and up product. The attention, packing, product and cache kernels are checked end to end against the CPU's decode
+## tokens by `tools/gpu/layer/layer.ail check` and its cloud replay (ADR 1370). Prints `gpu prefill ok` on every host: where
+## there is no Metal it stops there.
+use std.gpu
+use std.gpu.decode
+use std.gpu.layer
+
+fn vals(n int, mul float, seed int) List[f32]
+    [(((i * 37 + seed * 11 + 11) % 101).to_float() / 50.0 * mul - mul).to_f32() for i in 0..n]
+
+fn fl(xs List[f32]) List[float]
+    [x.to_float() for x in xs]
+
+fn cpu_rms(x List[f32], w List[f32], eps f32, mode int) List[f32]
+    mut ss := 0.0.to_f32()
+    if mode == 1
+        ss = decode.dot32(x, x)
+    else
+        for v in x
+            ss = ss + v * v
+    k := 1.0.to_f32() / (ss / x.len().to_f32() + eps).sqrt()
+    [x[i] * k * w[i] for i in 0..x.len()]
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu prefill ok")
+        return
+    if dev.vulkan()
+        print("gpu prefill ok")
+        return
+    pf := layer.open_prefill(dev)?
+    n := 100
+    ntok := 3
+    eps := 0.000001.to_f32()
+    ws := vals(n, 2.0, 9)
+    w := dev.buffer(4 * n)?
+    w.write_f32(fl(ws))
+    rows := [vals(n, 3.0, t) for t in 0..ntok]
+    x := dev.buffer(4 * n * ntok)?
+    y := dev.buffer(4 * n * ntok)?
+    x.write_f32(fl(rows.flatten()))
+    for mode in [0, 1]
+        dev.run_all([pf.rms(x, w, y, n, decode.f32_bits(eps), mode, 0, ntok)])?
+        want := [cpu_rms(rows[t], ws, eps, mode) for t in 0..ntok].flatten()
+        assert(y.read_f32(n * ntok) == fl(want), "batched rms mode {mode} differs")
+    # tokens 1 and 2 only: the rows of the others are not touched
+    y.write_f32(fl([0.0.to_f32() for _i in 0..n * ntok]))
+    dev.run_all([pf.rms(x, w, y, n, decode.f32_bits(eps), 0, 1, 2)])?
+    got := y.read_f32(n * ntok)
+    assert(got[..n] == [0.0 for _i in 0..n], "rms of tokens 1 and 2 wrote token 0")
+    assert(got[n..] == fl([cpu_rms(rows[t], ws, eps, 0) for t in 1..ntok].flatten()), "rms from token 1 differs")
+    # RoPE of 3 heads of 16 in rows of 64 numbers, a row of cosines and sines a token
+    hd := 16
+    heads := 3
+    stride := 64
+    cs := vals(ntok * hd / 2, 1.0, 4)
+    sn := vals(ntok * hd / 2, 1.0, 5)
+    vv := vals(ntok * stride, 2.0, 6)
+    v := dev.buffer(4 * ntok * stride)?
+    csb := dev.buffer(4 * ntok * hd / 2)?
+    snb := dev.buffer(4 * ntok * hd / 2)?
+    v.write_f32(fl(vv))
+    csb.write_f32(fl(cs))
+    snb.write_f32(fl(sn))
+    dev.run_all([pf.rope(v, csb, snb, hd, stride, heads, ntok)])?
+    mut want := vv
+    for t in 0..ntok
+        for h in 0..heads
+            for k in 0..hd / 2
+                b := t * stride + h * hd
+                a := vv[b + k]
+                c := vv[b + k + hd / 2]
+                want[b + k] = a * cs[t * hd / 2 + k] - c * sn[t * hd / 2 + k]
+                want[b + k + hd / 2] = c * cs[t * hd / 2 + k] + a * sn[t * hd / 2 + k]
+    assert(v.read_f32(ntok * stride) == fl(want), "batched rope differs")
+    # SwiGLU of 2 * 40 numbers a token
+    m := 40
+    gu := vals(ntok * 2 * m, 4.0, 7)
+    gb := dev.buffer(4 * ntok * 2 * m)?
+    ob := dev.buffer(4 * ntok * m)?
+    gb.write_f32(fl(gu))
+    dev.run_all([pf.swiglu(gb, ob, m, ntok)])?
+    one := 1.0.to_f32()
+    mut sw := List[f32]()
+    for t in 0..ntok
+        for k in 0..m
+            g := gu[t * 2 * m + k]
+            sw.push(g / (one + decode.exp32(-g)) * gu[t * 2 * m + m + k])
+    assert(ob.read_f32(ntok * m) == fl(sw), "batched swiglu differs")
+    print("gpu prefill ok")
