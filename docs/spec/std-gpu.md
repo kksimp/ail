@@ -351,11 +351,11 @@ output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, n, group, 
 then `+ bias[row]` and `res[row] +` where asked.
 `k32.rope_qkv(qkv, cs, sn, kc, vc, bias, heads, nkv, hd, pos, has_bias)` is `Ops32.rope` over the q of a stacked output and
 `Ops32.rope_kv` over its k and v in one job; with `has_bias` it first adds `bias` (as long as the stacked output) as
-`Ops32.add` would, and without it `bias` is not read. `k32.product(bufs, rows, groups, mode, rb, gb, scales, tpr, split, rpt)` is the fused product of `std.gpu.37` for one lane
-(the buffers, `rb`, `gb` and `scales` of `quant.fused_u4i8_job`) with the layout of its threads a choice: a threadgroup is
-`rpt` rows, and a row has `tpr` threads (`split` 0) or `split` threads a group (1, 2 or 4), at most 1024 threads a
-threadgroup. A group's integer sum is exact in any order and a row's first thread adds the terms in group order, so the
-bits do not depend on the layout. `group` is from 16 to 64 (a threadgroup is a group) and an RMSNorm's
+`Ops32.add` would, and without it `bias` is not read. `k32.product(bufs, rows, groups, mode, rb, gb, scales, tpr, rpt)` is the fused product of `std.gpu.37` for one lane (the
+buffers, `rb`, `gb` and `scales` of `quant.fused_u4i8_job`) with the layout of its threads a choice: a threadgroup is `rpt`
+rows of `tpr` threads (`rpt * groups` at most 512, `rpt * tpr` at most 1024). A row's first thread adds the terms in
+group order, so the bits do not depend on the layout. The job runs the kernel compiled with the smallest threadgroup
+memory that holds its terms (`layer.product_slot(rpt * groups)`: 32, 64, 128, 256 or 512 terms). `group` is from 16 to 64 (a threadgroup is a group) and an RMSNorm's
 `n` at most 4096 in these. `planes` 3 is the packing of `std.gpu.20`. `planes` 1 packs one digit from -127 to 127 into `x0`
 alone (`x1` and `x2` are not written): `sx[g]` is the group's largest magnitude over 127 (1.0 when that is zero), and the
 product costs a third of the integer work at 8 bits an activation in place of 24. *(ADR 1369)*

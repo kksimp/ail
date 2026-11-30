@@ -369,118 +369,83 @@ static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uin
 }
 
 // A one-token product with its fold (std.gpu.21): `fold_u4i8` of fused32.h for one lane, with the layout of the threads
-// a choice of the caller. A threadgroup is `rpt` rows of `tpr` threads (at most 1024 threads): thread `lid` is thread
-// `lid % tpr` of row `gid * rpt + lid / tpr`.
-//   split 0: thread t forms the terms of a run of ceil(groups / tpr) groups.
-//   split 1, 2 or 4 (tpr = groups * split): thread t sums part `t % split` of group `t / split` (integers, exact), and
-//     the group's first thread adds the parts and forms the term.
-// Every term is `fold32_term`'s, and the row's first thread adds them in group order from 0.0f, so the bits are
-// `fold_u4i8`'s whatever the layout. Buffers and the first 13 constants are `fold_u4i8`'s (lanes is 1); `groups` is at
-// most 1024 / rpt. `xp` is 0; 1 and 2 are timing experiments with wrong numbers (1: the terms are not added, 2: the
-// weights are not read).
-kernel void product_u4i8_f32(
-    device const uchar *w [[buffer(0)]],
-    device const uint *x0 [[buffer(1)]],
-    device const uint *x1 [[buffer(2)]],
-    device const uint *x2 [[buffer(3)]],
-    device const ushort *sc [[buffer(4)]],
-    device const ushort *bi [[buffer(5)]],
-    device const float *sx [[buffer(6)]],
-    device const float *cx [[buffer(7)]],
-    device const float *xs [[buffer(8)]],
-    device float *out [[buffer(9)]],
-    constant int &groups [[buffer(10)]],
-    constant int &lanes [[buffer(11)]],
-    constant int &mode [[buffer(12)]],
-    constant int &soff [[buffer(13)]],
-    constant int &srow [[buffer(14)]],
-    constant int &sgrp [[buffer(15)]],
-    constant int &boff [[buffer(16)]],
-    constant int &brow [[buffer(17)]],
-    constant int &bgrp [[buffer(18)]],
-    constant int &sfmt [[buffer(19)]],
-    constant int &r0 [[buffer(20)]],
-    constant int &rb [[buffer(21)]],
-    constant int &gb [[buffer(22)]],
-    constant int &tpr [[buffer(23)]],
-    constant int &split [[buffer(24)]],
-    constant int &rpt [[buffer(25)]],
-    constant int &rows [[buffer(26)]],
-    constant int &xp [[buffer(27)]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint gid [[threadgroup_position_in_grid]])
-{
-    threadgroup float terms[1024];
-    threadgroup int parts[3 * 1024];
-    int rl = int(lid) / tpr;
-    int t = int(lid) % tpr;
-    int row = int(gid) * rpt + rl;
-    bool live = row < rows;
-    uint gw = uint(gb) / 4u;
-    if (split > 0) {
-        int g = t / split;
-        int sub = t % split;
-        int a0 = 0;
-        int a1 = 0;
-        int a2 = 0;
-        device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));
-        uint c0 = uint(g) * 2u * gw;
-        if (live && g < groups && xp != 2) {
-            uint wa = uint(sub) * gw / uint(split);
-            uint wz = uint(sub + 1) * gw / uint(split);
-            a0 = layer32_u4i8(wp, x0 + c0, gw, wa, wz);
-            if (mode == 0) {
-                a1 = layer32_u4i8(wp, x1 + c0, gw, wa, wz);
-                a2 = layer32_u4i8(wp, x2 + c0, gw, wa, wz);
-            }
-        }
-        if (split > 1) {
-            parts[3 * int(lid)] = a0;
-            parts[3 * int(lid) + 1] = a1;
-            parts[3 * int(lid) + 2] = a2;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sub == 0) {
-                for (int k = 1; k < split; k++) {
-                    a0 += parts[3 * (int(lid) + k)];
-                    a1 += parts[3 * (int(lid) + k) + 1];
-                    a2 += parts[3 * (int(lid) + k) + 2];
-                }
-            }
-        }
-        if (sub == 0 && live && g < groups) {
-            float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
-            float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
-            terms[rl * groups + g] = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);
-        }
-    } else {
-        int run = (groups + tpr - 1) / tpr;
-        int ga = t * run;
-        int gz = ga + run < groups ? ga + run : groups;
-        for (int g = ga; g < gz && live; g++) {
-            device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));
-            uint c0 = uint(g) * 2u * gw;
-            int a0 = 0;
-            int a1 = 0;
-            int a2 = 0;
-            if (xp != 2) {
-                a0 = layer32_u4i8(wp, x0 + c0, gw, 0u, gw);
-                if (mode == 0) {
-                    a1 = layer32_u4i8(wp, x1 + c0, gw, 0u, gw);
-                    a2 = layer32_u4i8(wp, x2 + c0, gw, 0u, gw);
-                }
-            }
-            float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
-            float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
-            terms[rl * groups + g] = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t == 0 && live) {
-        float acc = 0.0f;
-        int cnt = xp == 1 ? 1 : groups;
-        for (int g = 0; g < cnt; g++)
-            acc = acc + terms[rl * groups + g];
-        out[row] = acc;
-    }
+// a choice of the caller. A threadgroup is `rpt` rows of `tpr` threads: thread `lid` is thread `lid % tpr` of row
+// `gid * rpt + lid / tpr`, and forms the terms of a run of ceil(groups / tpr) groups with `fold32_term`. The row's first
+// thread adds them in group order from 0.0f, so the bits are `fold_u4i8`'s whatever the layout. Buffers and the first
+// 13 constants are `fold_u4i8`'s (lanes is 1). The kernel is compiled once for each size of the threadgroup's memory
+// (`_c32` to `_c512`: room for `rpt * groups` terms): on the M2 the time of a dispatch grows with the memory its
+// threadgroups declare (ADR 1369), so a job takes the smallest that fits. `xp` is 0; 1 and 2 are timing experiments
+// with wrong numbers (1: the terms are not added, 2: the weights are not read).
+#define LAYER32_PRODUCT(NAME, CAP)                                                                                      \
+kernel void NAME(                                                                                                       \
+    device const uchar *w [[buffer(0)]],                                                                                \
+    device const uint *x0 [[buffer(1)]],                                                                                \
+    device const uint *x1 [[buffer(2)]],                                                                                \
+    device const uint *x2 [[buffer(3)]],                                                                                \
+    device const ushort *sc [[buffer(4)]],                                                                              \
+    device const ushort *bi [[buffer(5)]],                                                                              \
+    device const float *sx [[buffer(6)]],                                                                               \
+    device const float *cx [[buffer(7)]],                                                                               \
+    device const float *xs [[buffer(8)]],                                                                               \
+    device float *out [[buffer(9)]],                                                                                    \
+    constant int &groups [[buffer(10)]],                                                                                \
+    constant int &lanes [[buffer(11)]],                                                                                 \
+    constant int &mode [[buffer(12)]],                                                                                  \
+    constant int &soff [[buffer(13)]],                                                                                  \
+    constant int &srow [[buffer(14)]],                                                                                  \
+    constant int &sgrp [[buffer(15)]],                                                                                  \
+    constant int &boff [[buffer(16)]],                                                                                  \
+    constant int &brow [[buffer(17)]],                                                                                  \
+    constant int &bgrp [[buffer(18)]],                                                                                  \
+    constant int &sfmt [[buffer(19)]],                                                                                  \
+    constant int &r0 [[buffer(20)]],                                                                                    \
+    constant int &rb [[buffer(21)]],                                                                                    \
+    constant int &gb [[buffer(22)]],                                                                                    \
+    constant int &tpr [[buffer(23)]],                                                                                   \
+    constant int &rpt [[buffer(24)]],                                                                                   \
+    constant int &rows [[buffer(25)]],                                                                                  \
+    constant int &xp [[buffer(26)]],                                                                                    \
+    uint lid [[thread_position_in_threadgroup]],                                                                        \
+    uint gid [[threadgroup_position_in_grid]])                                                                          \
+{                                                                                                                       \
+    threadgroup float terms[CAP];                                                                                       \
+    int rl = int(lid) / tpr;                                                                                            \
+    int t = int(lid) % tpr;                                                                                             \
+    int row = int(gid) * rpt + rl;                                                                                      \
+    bool live = row < rows;                                                                                             \
+    uint gw = uint(gb) / 4u;                                                                                            \
+    int run = (groups + tpr - 1) / tpr;                                                                                 \
+    int ga = t * run;                                                                                                   \
+    int gz = ga + run < groups ? ga + run : groups;                                                                     \
+    for (int g = ga; g < gz && live; g++) {                                                                             \
+        device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));          \
+        uint c0 = uint(g) * 2u * gw;                                                                                    \
+        int a0 = 0;                                                                                                     \
+        int a1 = 0;                                                                                                     \
+        int a2 = 0;                                                                                                     \
+        if (xp != 2) {                                                                                                  \
+            a0 = layer32_u4i8(wp, x0 + c0, gw, 0u, gw);                                                                 \
+            if (mode == 0) {                                                                                            \
+                a1 = layer32_u4i8(wp, x1 + c0, gw, 0u, gw);                                                             \
+                a2 = layer32_u4i8(wp, x2 + c0, gw, 0u, gw);                                                             \
+            }                                                                                                           \
+        }                                                                                                               \
+        float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                                    \
+        float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);                                                    \
+        terms[rl * groups + g] = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);                              \
+    }                                                                                                                   \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                                    \
+    if (t == 0 && live) {                                                                                               \
+        float acc = 0.0f;                                                                                               \
+        int cnt = xp == 1 ? 1 : groups;                                                                                 \
+        for (int g = 0; g < cnt; g++)                                                                                   \
+            acc = acc + terms[rl * groups + g];                                                                         \
+        out[row] = acc;                                                                                                 \
+    }                                                                                                                   \
 }
+LAYER32_PRODUCT(product_u4i8_f32_c32, 32)
+LAYER32_PRODUCT(product_u4i8_f32_c64, 64)
+LAYER32_PRODUCT(product_u4i8_f32_c128, 128)
+LAYER32_PRODUCT(product_u4i8_f32_c256, 256)
+LAYER32_PRODUCT(product_u4i8_f32_c512, 512)
 #endif

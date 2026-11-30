@@ -1027,7 +1027,11 @@ fn pipeline(
         "fold_rows_f32" => k32.fold_rows_p
         "rope_qkv_f32" => k32.rope_qkv_p
         "fold_u4i8" => quant.fused_u4i8_pipeline(dev)?
-        "product_u4i8_f32" => k32.product_p
+        "product_u4i8_f32_c32" => k32.product_ps[0]
+        "product_u4i8_f32_c64" => k32.product_ps[1]
+        "product_u4i8_f32_c128" => k32.product_ps[2]
+        "product_u4i8_f32_c256" => k32.product_ps[3]
+        "product_u4i8_f32_c512" => k32.product_ps[4]
         _ => unreachable("no kernel named {kernel}")
 
 ## Every compiled kernel a plan may name.
@@ -1349,28 +1353,28 @@ fn Plan.fproduct(mut self, what str, m DevMat, p Planes, out int, group int, pla
             32,
         )
         return
-    # The layout code of `layout`: threads a row, threads a group, rows a threadgroup, the experiment.
-    split := lay / 1000 % 100
-    threads := if split > 0 then groups * split else lay % 1000
-    rpt := (lay / 100000 % 100).max(1).min(1024 / threads.max(groups))
+    # The layout code of `layout`: threads a row (0: one a group), rows a threadgroup, the experiment.
+    threads := if lay % 1000 == 0 then groups else lay % 1000
+    rpt := (lay / 100000 % 100).max(1).min(512 / groups).min(1024 / threads)
     consts.push(threads)
-    consts.push(split)
     consts.push(rpt)
     consts.push(m.rows)
     consts.push(lay / 10000000)
     self.step(
         "product {what}",
-        "product_u4i8_f32",
+        "product_u4i8_f32_c{32 << layer.product_slot(rpt * groups)}",
         [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out],
         consts,
         (m.rows + rpt - 1) / rpt * rpt * threads,
         rpt * threads,
     )
 
-## The layout of `Kernels32.product` as one number (0 is `fold_u4i8`): `tpr` threads a row, or `split` threads a group
-## where that is not 0, `rpt` rows a threadgroup, and the timing experiment `xp` of the kernel.
-fn layout(tpr int, split int, rpt int, xp int) int
-    tpr + 1000 * split + 100000 * rpt + 10000000 * xp
+## The layout of `Kernels32.product` as one number (0 is `fold_u4i8`): `tpr` threads a row (0: one a group), `rpt` rows
+## a threadgroup (at least 1), and the timing experiment `xp` of the kernel.
+fn layout(tpr int, rpt int, xp int) int
+    if tpr == 0 and rpt == 0
+        return 0
+    tpr + 100000 * rpt.max(1) + 10000000 * xp
 
 ## `Plan.tlayer` with the fused jobs.
 fn Plan.flayer(
@@ -1584,10 +1588,10 @@ fn token_variants() List[Variant]
         Variant(name: "plain", fused: false, planes: 3, tpr: 0),
         Variant(name: "fused", fused: true, planes: 3, tpr: 0),
         Variant(name: "fused1", fused: true, planes: 1, tpr: 0),
-        Variant(name: "fused-t1", fused: true, planes: 3, tpr: layout(1, 0, 1, 0)),
-        Variant(name: "fused1-t2r3", fused: true, planes: 1, tpr: layout(2, 0, 3, 0)),
-        Variant(name: "fused-s2r4", fused: true, planes: 3, tpr: layout(0, 2, 4, 0)),
-        Variant(name: "fused1-s4", fused: true, planes: 1, tpr: layout(0, 4, 1, 0)),
+        Variant(name: "fused-t1", fused: true, planes: 3, tpr: layout(1, 1, 0)),
+        Variant(name: "fused1-t2r3", fused: true, planes: 1, tpr: layout(2, 3, 0)),
+        Variant(name: "fused-r4", fused: true, planes: 3, tpr: layout(0, 4, 0)),
+        Variant(name: "fused1-r1", fused: true, planes: 1, tpr: layout(0, 1, 0)),
     ]
 
 fn small_token(fused bool, planes int, tpr int) TokCfg
@@ -1625,7 +1629,7 @@ fn token_bench(pos int, layers int, variant str, tpr int) !
     )
     t0 := time.mono_ns()
     tk := make_token(tc)
-    how := if tpr > 0 then "layout {tpr % 1000} threads a row, {tpr / 1000 % 100} a group, {tpr / 100000 % 100} rows a threadgroup, experiment {tpr / 10000000}" else "fold_u4i8"
+    how := if tpr > 0 then "{tpr % 1000} threads a row (0: one a group), {tpr / 100000 % 100} rows a threadgroup, experiment {tpr / 10000000}" else "fold_u4i8"
     print("token ({variant}, {tc.planes} digits, {how}): {layers} layers and the head at position {pos}; built in {ms(time.mono_ns() - t0)} ms; plain CPU reference {ms(tk.cpu_ns)} ms (one core)")
     dev := gpu.open() else
         print("layer: no metal")
@@ -1829,11 +1833,10 @@ fn main() !
                 (args.get(4) else "0").to_int() else 0,
                 (args.get(5) else "0").to_int() else 0,
                 (args.get(6) else "0").to_int() else 0,
-                (args.get(7) else "0").to_int() else 0,
             ),
         )?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else
-        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [THREADS_A_GROUP [ROWS_A_THREADGROUP [EXPERIMENT]]]]]]]")
+        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [ROWS_A_THREADGROUP [EXPERIMENT]]]]]]")
         io.exit(2)

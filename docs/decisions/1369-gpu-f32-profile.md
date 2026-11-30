@@ -92,11 +92,15 @@ output; gate and up; down; head).
 
 **Sixth run: threads a row (2026-11-30, 8c9c90fb).** One digit, position 255, bits equal in every setting: 1 thread a row
 378 ms, 2 213, 4 117, 8 73.3, 32 45.4 (22.0 tokens a second), `fold_u4i8` 47.2. A thread's own speed is the limit, not
-the barriers: the time falls with every thread added, and at 32 a row only 24 work (a row has 24 groups). So
-`k32.product` also takes `split` (1, 2 or 4 threads a group: the parts of a group's integer sum are exact, so the bits
-stay) and `rpt` (rows a threadgroup, which the fused kernels of ADR 1371 found worth 12 to 28% on the head), and the
-kernel has two timing probes with wrong numbers (the terms not added; the weights not read) to say what the ordered sum
-and the memory cost. Not measured yet.
+the barriers: the time falls with every thread added, and at 32 a row only 24 work (a row has 24 groups). 
+
+**Seventh run: layouts (2026-11-30, dea3c49f).** The kernel took threads a group and rows a threadgroup, and declared 16
+KB of threadgroup memory for them where it had declared 2. With the layout of the run before (32 threads a row) the token
+went from 45.4 to 133.0 ms, bits equal. One thread a group 128.0, two 120.8, four 119.3; four rows a threadgroup 64.2;
+with the weights not read 97.2, with the terms not added 92.2. So on the M2 a dispatch pays for the threadgroup memory
+its kernel declares, by threadgroup, more than for its arithmetic or its weights. `k32.product` is therefore compiled for
+32, 64, 128, 256 and 512 terms and a job takes the smallest that holds `rpt * groups`; the split of a group over threads
+is dropped (3 to 7%). Not measured yet. Rejected: one kernel with room for the largest product (what was measured).
 
 ## Rejected alternatives
 
