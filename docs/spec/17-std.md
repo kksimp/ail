@@ -2699,6 +2699,29 @@ fn main()
     print(time.since_ms(start) >= 5)             # true
 ```
 
+**std.time.5** — `cpu_ms() int` is the processor time the process has used, user plus
+system, over all its threads, in whole milliseconds. It only grows, and a program that
+waits (a sleep, a blocked read) adds nothing to it, so the difference of two readings
+over a stretch of work, set against `since_ms` over the same stretch, says how much of
+the time the process was running. It reads `getrusage(RUSAGE_SELF)` on Linux and macOS
+and `GetProcessTimes` on Windows. It needs the `clock` capability. It is not stubbed by
+`test.clock`; under record and replay it is a recorded value.
+
+```ail rules=std.time.5
+use std.time
+
+fn main()
+    start := time.cpu_ms()
+    mut x := 0
+    for i in 0..50_000_000
+        x += i % 7
+    print(x > 0)                          # true
+    print(time.cpu_ms() >= start)         # true
+    wall := time.mono_ns()
+    time.sleep_ms(50)
+    print(time.since_ms(wall) >= 50)      # true
+```
+
 ## Calendar: `std.time.date`
 
 A standard module written in AIL (`use std.time.date`, ADR 0447). A
