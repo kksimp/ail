@@ -1188,6 +1188,22 @@ fn main() !
     print(compress.inflate(first + second + b"\x03\x00")?.text())   # hello hello hello hello hello hello 
 ```
 
+**std.compress.18** — `inflate_lenient(data bytes) bytes ! compress.CompressError` and
+`unzlib_lenient(data bytes) bytes ! compress.CompressError` read the DEFLATE stream as `inflate` and `unzlib` do but stop
+after its final block and ignore every byte that follows. `unzlib_lenient` checks the two header bytes (as
+`std.compress.10`) and ignores the Adler-32, so a wrong, missing or truncated trailer and padding after it are not
+errors. A malformed or cut-off DEFLATE stream still fails with `std.compress.9`. They are for data from the web, which
+decoders such as browsers read this way. *(ADR 1406)*
+
+```ail rules=std.compress.18
+use std.compress
+
+fn main() !
+    z := compress.zlib("abc abc abc")
+    bad := z[..z.len() - 1] + b"\x00junk"
+    print(compress.unzlib_lenient(bad)?.text())   # abc abc abc
+```
+
 **std.compress.6** — Output is read by the system `gzip` and `unzip` and
 their output is read back; the project's tests check this when the tools
 exist and say so when they don't. *(ADR 0445)*
