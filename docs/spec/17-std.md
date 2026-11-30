@@ -4832,7 +4832,8 @@ by a `k` by `n` one. Element `(i, j)` adds `a(i, p) * b(p, j)` for `p` from
 0 to `k - 1`, in that order, starting from zero: exactly the plain triple
 loop. Tensors that aren't both 2-D, or whose inner sizes differ, trap. When
 `m * k * n` is at least 64³ the rows are split across the thread pool
-(`conc.par.9`); the result doesn't change. *(ADR 0329)*
+(`conc.par.9`); the result doesn't change. With one column in `b` every element is one chain of adds, so the
+speed is the add latency: use `a.dot(v)` for a single vector (ADR 1399). *(ADR 0329)*
 
 **std.tensor.8** — `t.map(|x| e)` evaluates `e` once per element, in
 row-major order, with `x` bound to the element, and gives a tensor of the
@@ -4996,6 +4997,25 @@ fn main()
     print(a.to_list())             # [1.0, 2.0, 3.0, 4.0]
     print(a.to_float().sum())      # 10.0
     print(a.map(|x| x * x).sum())  # 30.0
+```
+
+**std.tensor.26** — `tensor.from_f32_le(b, shape)` is a `Tensor[f32]` of the given shape whose elements are the
+little-endian `f32` numbers of the `bytes` `b`, in row-major order: element `i` is `b.f32_le(4 * i)`. `b` must hold
+exactly four bytes for every element of `shape`, and `shape` follows std.tensor.2 (no negative size, no more than
+2^40 elements); otherwise the call traps, naming the length that was given. On native targets the data is copied
+once, with no `List[float]` in between, so a row block of weights stored as `f32` in a mapped file
+(`fs.map`) becomes a tensor without the 8-byte round trip of `tensor.from(b.f32s_le(0, n), shape).to_f32()`. The
+elements are the stored bit patterns, so a NaN keeps its payload. Experimental in 0.3
+([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1399)*
+
+```ail rules=std.tensor.26
+fn main()
+    mut raw := List[u8]()
+    for x in [1.5, -2.0, 0.25, 4.0]
+        raw.push_f32_le(x)
+    t := tensor.from_f32_le(bytes.from_list(raw), [2, 2])
+    print(t.sum())          # 3.75
+    print(t.matmul(t))      # tensor.from([1.75, -11.0, 1.375, 15.5], [2, 2]).to_f32()
 ```
 
 **std.tensor.23** — `t.top2(axis)` on a `float` or `f32` tensor gives three

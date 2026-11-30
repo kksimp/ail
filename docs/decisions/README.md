@@ -1177,3 +1177,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1398](1398-std-once-constants.md) | `std.once`: process-wide `int` constants set once, `once.get` readable inside `par` *(delegated)* | Accepted | 2026-11-30 |
 | [1403](1403-lane-mixer-vector-forms.md) | Vector forms of the mixer lane operations: `lalu`, and `List[u8]` loads and stores of an `I16x16` *(delegated)* | Accepted | 2026-11-30 |
 | [1404](1404-std-net-psl-tls-proxy-fixed-limb-ecdsa.md) | `std.net.psl` from the Public Suffix List (`std.net.94`); `connect_tls` follows `HTTPS_PROXY`; ECDSA verification on fixed-limb arithmetic *(delegated)* | Accepted | 2026-11-30 |
+| [1399](1399-tensor-f32-from-bytes.md) | `tensor.from_f32_le(b, shape)`: a `Tensor[f32]` from `bytes` in one copy (`std.tensor.26`), experimental *(delegated)* | Accepted | 2026-11-30 |
