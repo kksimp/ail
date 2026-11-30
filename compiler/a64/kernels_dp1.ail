@@ -6,6 +6,10 @@
 ## dot product: every Apple core, and Linux with HWCAP ASIMDDP); there the earlier kernels run.
 use codegen
 
+## How far ahead of the weights being read the one-token kernels prefetch, in bytes (ADR 1388, kksimp/ail#1800): a row read from
+## memory costs 2.3 times a row in the cache without it. A prefetch past the end of the weights is harmless.
+PF_AHEAD := 4096
+
 ## The kernels this file assembles.
 pub fn is_dp1_kernel(name str) bool
     name == "rt.vec_blk_u4i8_1_dp"
@@ -70,6 +74,7 @@ fn dp1_blk1(mut a Asm)
     a.alu_rr("add", 4, 4, 1)
     a.cbz(3, tail)
     a.bind(top)
+    a.lprfm(9, PF_AHEAD, 1)
     dp1_step1(mut a, 0, 1)
     dp1_step1(mut a, 2, 3)
     a.alu_ri("sub", 3, 3, 1)
@@ -182,6 +187,7 @@ fn dp1_q0(mut a Asm, q4 bool)
     a.bind(top)
     a.cmp_ri(2, 4)
     a.b_cond(LO, tail)
+    a.lprfm(0, PF_AHEAD, 1)
     for k in 0..4
         dp1_block(mut a, q4, stride * k, 32 * k, 8 + k, 16 + 4 * k)
     a.vaddp4s(8, 8, 9)
@@ -225,6 +231,7 @@ fn dp1_q4k(mut a Asm)
     a.mov_ri(12, 50529027)
     top := a.label()
     a.bind(top)
+    a.lprfm(0, PF_AHEAD, 1)
     a.ldr_w_off(4, 0, 1)
     a.ldr_w_off(5, 0, 2)
     a.ldr_w_off(6, 0, 3)
@@ -268,7 +275,9 @@ fn dp1_q4k(mut a Asm)
 
 ## One group of 32 weight bytes for one token into the word lanes of v`acc`: the 32 bytes at `[x9 + 32 k]` against the 64
 ## activations at `[x1 + 64 k]` (32 low columns, then 32 high ones). v4 = 0x0f bytes; v16 to v25 are scratch.
-fn dp1_g32(mut a Asm, k int, acc int)
+fn dp1_g32(mut a Asm, k int, acc int, pf bool)
+    if pf
+        a.lprfm(9, 32 * k + PF_AHEAD, 1)
     a.ldr_q(16, 9, 32 * k)
     a.ldr_q(17, 9, 32 * k + 16)
     a.ldr_q(18, 1, 64 * k)
@@ -303,7 +312,7 @@ fn dp1_blk1_g32(mut a Asm)
     a.cmp_ri(6, 8)
     a.b_cond(LO, fast4)
     for k in 0..8
-        dp1_g32(mut a, k, 8 + k)
+        dp1_g32(mut a, k, 8 + k, k % 4 == 0)
     for k in 0..4
         a.vaddp4s(8 + 2 * k, 8 + 2 * k, 9 + 2 * k)
     a.vaddp4s(8, 8, 10)
@@ -325,7 +334,7 @@ fn dp1_blk1_g32(mut a Asm)
     a.cmp_ri(6, 4)
     a.b_cond(LO, fasttail)
     for k in 0..4
-        dp1_g32(mut a, k, 8 + k)
+        dp1_g32(mut a, k, 8 + k, k == 0)
     a.vaddp4s(8, 8, 9)
     a.vaddp4s(10, 10, 11)
     a.vaddp4s(8, 8, 10)
@@ -341,7 +350,7 @@ fn dp1_blk1_g32(mut a Asm)
     a.bind(fasttail)
     a.cbz(6, next)
     a.bind(one)
-    dp1_g32(mut a, 0, 8)
+    dp1_g32(mut a, 0, 8, false)
     a.vsaddlv4s(8, 8)
     a.str_d(8, 2, 0)
     a.alu_ri("add", 9, 9, 32)
