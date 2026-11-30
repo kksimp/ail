@@ -186,7 +186,9 @@ target, the `.ail` sources of the backend and of the program's directory tree
 (a tree over 4,000 files or 32 MB is not cached), and the build of `ail`
 itself. Building again with the same key writes the stored bytes to OUT and
 runs nothing else; the check of native.build.3 still runs first. A build
-with problems is never stored. `--no-cache` or `AIL_NO_CACHE` reads and
+with problems is never stored, and it leaves no earlier file at `-o OUT`: `ail`
+removes an existing regular file there before it checks, so a script that runs
+OUT after a failed build cannot run stale code. `--no-cache` or `AIL_NO_CACHE` reads and
 writes nothing. The cache is in `$AIL_CACHE_DIR`, else
 `$XDG_CACHE_HOME/ail/build`, else `%LOCALAPPDATA%\ail\build` or `~/.cache/ail/build`, and keeps the 64 most
 recently used entries. A cached and an uncached build are the same bytes.
