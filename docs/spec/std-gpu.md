@@ -430,9 +430,11 @@ fn main() ! gpu.GpuError
 
 **std.gpu.38** — A fused job needs `rows >= 0`, `groups >= 1`, `r0 >= 0`, `lanes` one of 1, 4, 8, 16, a mode valid for its format (u4i8: 0 and 1; Q4_0 and Q8_0: 2 and 3) and, for u4i8, `rb` and `gb` multiples of 16; otherwise the call traps with the rule ID.
 
-**std.gpu.39** — `gpu.offload([f(..) par for r in 0..n])` and `gpu.offload_int(..)` *(experimental)* mark one parallel comprehension as offloadable; the call returns its argument (a `List[float]`, or a `List[int]` for `offload_int`). A build with `--accel` offloads every eligible comprehension as std.gpu.6 says. A build with `--accel=marked` (`AIL_ACCEL=marked`) offloads only a comprehension that is the argument of `gpu.offload`, `gpu.offload_int` or `gpu.vec`, and every other comprehension runs on the CPU as written, so one process holds an exact CPU path and a GPU path. A marked comprehension is offloaded under the conditions of std.gpu.6 and falls back to the CPU loop in the same cases; the result type the call names (`float` for `offload`, `int` for `offload_int`) must be the type `f` returns, else the comprehension is not offloaded. Without either flag, and under `--deny accel` or `--deterministic`, nothing is offloaded. *(ADR 1372, ADR 1322, kksimp/ail#1802)*
+**std.gpu.40** — `gpu.offload([f(..) par for r in 0..n])` and `gpu.offload_int(..)` *(experimental)* mark one parallel comprehension as offloadable; the call returns its argument (a `List[float]`, or a `List[int]` for `offload_int`). A marked comprehension is offloaded under the conditions of std.gpu.6 and falls back to the CPU loop in the same cases; the result type the call names (`float` for `offload`, `int` for `offload_int`) must be the type `f` returns, else the comprehension is not offloaded. *(ADR 1386, kksimp/ail#1802)*
 
-```ail rules=std.gpu.39 norun
+**std.gpu.41** — A build with `--accel=marked` (`AIL_ACCEL=marked`) offloads only a comprehension that is the argument of `gpu.offload`, `gpu.offload_int` or `gpu.vec`; every other comprehension runs on the CPU as written, so one process holds an exact CPU path and a GPU path. `--accel` offloads every eligible comprehension as std.gpu.6 says. Without either flag, and under `--deny accel` or `--deterministic`, nothing is offloaded. *(ADR 1386, ADR 1322)*
+
+```ail rules=std.gpu.40,std.gpu.41 norun
 use std.gpu
 
 fn dot(w List[float], x List[float], r int) float

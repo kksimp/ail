@@ -1147,4 +1147,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1368](1368-else-block-as-a-block-value.md) | `e else name` with an indented block, as the last statement of a block whose value is used, gives `e`'s success value (err.else.7); the err.else.4 `_ :=` fix no longer breaks a match arm *(delegated)* | Accepted | 2026-11-29 |
 | [1369](1369-gpu-f32-profile.md) | An f32 decode profile on the GPU, kept beside the exact binary64 one *(delegated)* | Accepted | 2026-11-30 |
 | [1371](1371-gpu-fused-fold-kernels.md) | Fused dot and fold kernels on Metal *(delegated)* | Accepted | 2026-11-30 |
-| [1372](1372-accel-marked-offload.md) | `--accel=marked` and `gpu.offload`: offload of one comprehension *(delegated)* | Accepted | 2026-11-30 |
+| [1386](1386-accel-marked-offload.md) | `--accel=marked` and `gpu.offload`: offload of one comprehension *(delegated)* | Accepted | 2026-11-30 |

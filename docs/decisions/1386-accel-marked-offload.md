@@ -1,10 +1,10 @@
-# 1372. `--accel=marked` and `gpu.offload`: offload of one comprehension, not the whole build
+# 1386. `--accel=marked` and `gpu.offload`: offload of one comprehension, not the whole build
 
 - **Status:** Accepted
 - **Date:** 2026-11-30
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** GPU; Effects
-- **Spec rules:** std.gpu.39 ([std-gpu.md](../spec/std-gpu.md))
+- **Spec rules:** std.gpu.40, std.gpu.41 ([std-gpu.md](../spec/std-gpu.md))
 - **Extends:** [ADR 1322](1322-accel-capability-offload.md); kksimp/ail#1802
 
 ## Context
