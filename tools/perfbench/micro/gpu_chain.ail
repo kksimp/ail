@@ -1,0 +1,25 @@
+# The fixed cost of a dispatch in `Device.run_all` (std.gpu.7): 1, 16 and 170 small jobs (a decode token is about 170 products)
+# in one batch, best of 5, with the microseconds a job costs. The kernel does almost nothing, so the time is the launch and the
+# hand-off between dispatches. Prints nothing but `no metal` where there is no Metal.
+# `ail build tools/perfbench/micro/gpu_chain.ail -o gpu_chain && ./gpu_chain`.
+use std.gpu
+use std.time
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    src := "#include <metal_stdlib>\nusing namespace metal;\nkernel void bump(device int* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = a[i] + 1; }"
+    p := dev.pipeline(src, "bump")?
+    for n in [4096, 131072]
+        a := dev.buffer(n * 4)?
+        for count in [1, 16, 170]
+            mut jobs := List[gpu.Job]()
+            for _c in 0..count
+                jobs.push(gpu.Job(p: p, bufs: [a], consts: [], n: n))
+            mut best := 1000000000000
+            for _r in 0..5
+                t0 := time.mono_ns()
+                dev.run_all(jobs)?
+                best = best.min(time.mono_ns() - t0)
+            print("{n} threads, {count} jobs in one run_all: {best / 1000} us in all, {best / count / 1000} us a job")
