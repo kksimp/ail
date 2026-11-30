@@ -410,6 +410,32 @@ fn main() !
     fs.unmap(cache)                           # `cache` must not be read again
 ```
 
+**std.fs.56** — *(experimental)* Two additions for mapped files (ADR 1400).
+`fs.will_need_ranges(view bytes, ranges List[int])` is `fs.will_need` (`std.fs.42`) for each pair
+`ranges[2 * i]` (an offset) and `ranges[2 * i + 1]` (a length), in the order of the list, so the system starts
+reading the pages in the order the program will touch them; an unpaired last entry is ignored, and it is a hint with
+no result and no effect on what the program prints. `fs.map_shared(path str, len int) bytes ! IoError` maps the first
+`len` bytes of the file (`len` of 0 or less: the whole file) as `fs.map` does (`std.fs.36`), but the pages are the
+file's own (`MAP_SHARED`, still read-only for the program's reads): bytes written to the file afterwards, by this
+process (`fs.write_at`, `std.fs.34`) or another, show through the view, and the pages live in the system's file
+cache, not in the program's heap, so the system can drop them under pressure. The file must already hold `len`
+bytes, or the call fails with kind `other`: a view past the end of its file would fault. To grow a cache, extend
+the file with `write_at`, map again with the larger `len` and `fs.unmap` (`std.fs.44`) the old view; no bytes are
+copied. A file made shorter while it is mapped faults when the missing part is read, as in any program that maps a
+file. On Windows `map_shared` maps a private view like `fs.map`. *(ADR 1400)*
+
+```ail norun rules=std.fs.56
+use std.fs
+
+fn main() !
+    v := fs.map_shared("prefix.cache", 4096)?
+    fs.will_need_ranges(v, [0, 1024, 3072, 1024])   # the first and last KiB first
+    fs.write_at("prefix.cache", 4096, b"next block")?
+    w := fs.map_shared("prefix.cache", 4106)?      # the same pages, plus the new block
+    fs.unmap(v)
+    print(w[4096])
+```
+
 **std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
 must `fd_close`; it is the primitive under `std.file`, which a program normally uses instead. `mode` 0 opens for
 reading, 1 creates the file or empties it, 2 creates it if missing and writes in place (nothing is emptied), 3 creates
