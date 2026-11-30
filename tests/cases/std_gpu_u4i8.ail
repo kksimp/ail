@@ -9,10 +9,24 @@ fn weights(rows int, rb int) bytes
 fn acts(t int, k int) bytes
     bytes.from_list([((i * 53 + 7) % 256).to_u8() for i in 0..t * k])
 
+## The explicit Vulkan device (std.gpu.22) opens, or fails where there is no loader; on it the Q kernels are SPIR-V.
+fn vulkan_q() ! gpu.GpuError
+    vk := gpu.open_vulkan() else
+        return
+    vk.quant_pipeline("q8_0")?
+
 fn main() ! gpu.GpuError
     # The std.gpu.8 constructors the compiler's `gpu.vec` lowering calls: a host vector and an empty device-less one.
     assert(gpu.vec_host([1.0, 2.0]).to_list() == [1.0, 2.0], "vec_host differs")
     assert(gpu.vec_dev(0, 0).len() == 0, "vec_dev differs")
+    # std.gpu.22: the SPIR-V module of the kernel is built on every host and starts with the SPIR-V magic number.
+    spv := gpu.u4i8_spirv()
+    assert(
+        spv.len() > 20 and spv[0] == 3 and spv[1] == 2 and spv[2] == 35 and spv[3] == 7,
+        "u4i8_spirv is not SPIR-V",
+    )
+    # The explicit Vulkan device opens, or fails with a GpuError where there is no loader; on it the Q kernels build.
+    vulkan_q()?
     dev := gpu.open() else
         print("gpu u4i8 ok")
         return

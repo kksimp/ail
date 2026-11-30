@@ -197,7 +197,7 @@ fn main()
 ```
 
 **std.gpu.22** — *(experimental, provisional rule number)* On Linux `gpu.open()` opens a Vulkan device (the loader
-`libvulkan.so.1`, loaded on first use; the best of discrete, integrated, virtual, other and CPU devices that has a
+`libvulkan.so`, major version 1, loaded on first use; the best of discrete, integrated, virtual, other and CPU devices that has a
 compute queue) instead of failing, and `Device`, `Buffer`, `Pipeline`, `Job`, `run`, `run_all` and `upload` are the
 same API as on Metal: buffers are host-visible coherent memory, zeroed, and `run_all` records every job into one
 command buffer with a compute barrier after each and waits for the queue. Without a loader, or a device with a compute
@@ -225,6 +225,8 @@ fn main() ! gpu.GpuError
     p := dev.u4i8_pipeline()?
     dev.run_all([gpu.u4i8_job(p, w, x, out, 4, 4, 0, 1, 1)])?
     print(out.read_sums(1))
+```
+
 **std.gpu.10** — `use std.gpu.decode` *(experimental)*: the ops of a decode token with the CPU's bits. A number is 8 bytes of
 binary64 in a device buffer (`Buffer.write_f64(xs)`, `Buffer.read_f64(n)`, `gpu.f64_halves(x)` for a scalar constant).
 Metal has no `double`, so the kernels do each operation in software on the bit pattern (`tools/gpu/msl/sf64.h`): add,
