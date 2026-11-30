@@ -440,6 +440,10 @@ if ($route) {
             }
             $unsafe = @()
             for ($j = 0; $j -lt $rest.Count - 1; $j++) { if ($rest[$j] -eq '--unsafe' -and $rest[$j + 1] -eq 'driver') { $unsafe = @('--unsafe', 'driver') } }
+            # native.build.5: a build that fails leaves no earlier executable at `-o OUT`, so a script can't run stale code.
+            for ($j = 0; $j -lt $rest.Count - 1; $j++) {
+                if ($rest[$j] -eq '-o' -and (Test-Path -LiteralPath $rest[$j + 1] -PathType Leaf) -and $rest[$j + 1] -ne $f) { Remove-Item -Force -LiteralPath $rest[$j + 1] -ErrorAction SilentlyContinue }
+            }
             # A warning on standard error is not an error of this script (see 'check').
             $ErrorActionPreference = 'Continue'
             if ($f) { & $native check-program @unsafe $f; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }

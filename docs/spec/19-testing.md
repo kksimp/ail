@@ -179,7 +179,7 @@ compared.
 `PATTERN` and says `filter: N of M tests` on standard error. A pattern matches a name that
 contains it; a `*` in the pattern stands for any run of characters. The name is the function's name,
 `MODULE.NAME` for a test of an imported module, and `doc:NAME` for a doc example (`test.doc.3`).
-`--filter` can be given several times, and a test that matches any pattern runs. Everything else is as
+`--filter` can be given several times, and `|` in a pattern separates alternatives (`--filter 'adds|subs'`); a test that matches any pattern runs. Everything else is as
 `test.run.1-4`. A pattern that matches no test is an error (exit 2) that says how many tests the file has.
 ([ADR 1075](../decisions/1075-test-filter-and-fixtures.md))
 
@@ -197,6 +197,20 @@ fn fails()
 @test
 fn adds()
     assert_eq(1 + 1, 2)
+```
+
+```ail tool=test,--filter,adds|subs,--json,FILE expect="test":"subs" rules=test.filter.1
+@test
+fn adds()
+    assert_eq(1 + 1, 2)
+
+@test
+fn subs()
+    assert_eq(2 - 1, 1)
+
+@test
+fn fails()
+    assert(false)
 ```
 
 **test.filter.2** — With `--filter`, only the matching tests are built and run, and the rest are not

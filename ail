@@ -437,6 +437,9 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
         if [ -n "$file" ] && [ -d "$file" ] && [ -z "$has_out" ]; then
             set -- "$@" -o "$file/$(basename "$(cd "$file" && pwd)")"
         fi
+        # native.build.5: a build that fails leaves no earlier executable at `-o OUT`, so a script can't run stale code.
+        out_arg=; prev=; for a in "${@:2}"; do if [ "$prev" = -o ]; then out_arg="$a"; fi; prev="$a"; done
+        if [ -n "$out_arg" ] && [ -f "$out_arg" ] && [ "$out_arg" != "$file" ]; then rm -f "$out_arg"; fi
         unsafe_driver=
         prev=; for a in "${@:2}"; do if [ "$prev" = --unsafe ] && [ "$a" = driver ]; then unsafe_driver="--unsafe driver"; fi; prev="$a"; done
         [ -z "$file" ] || AIL_ROOT="$root" AIL_COMPILER="$root/compiler" "$native" check-program $unsafe_driver "$file" || exit $?
