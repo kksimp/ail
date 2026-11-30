@@ -25,7 +25,7 @@ same bytes). The profile is opt-in and has not been frozen, so its numbers may s
   `faddp` of two vectors are the next level of the tree in order, and the tree needs no counter stack. A tree of fewer than four
   terms is padded to four so that the first two levels are always one vector. x86-64: 1.5 ns a term in place of 7.8 for the AIL
   body on the cloud box (2,048 rows of 48 groups: 211 against 352 ns a row with the block kernel included).
-- **Device (later stages).** The device folds, attention and RMSNorm switch to the tree in `fold32.h`, checked against the CPU
+- **Device (done in ADR 1419).** The device folds, attention and RMSNorm switch to the tree in `fold32.h`, checked against the CPU
   by the cloud replay and then on the Mac; then the fused one-dispatch product with the packing done by the producer.
 - **Changed bits.** Programs that use the f32 profile see different last bits wherever a sum is now a tree. The exact profile is
   untouched. This is stated in the change so the seed note carries it.

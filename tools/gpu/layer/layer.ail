@@ -390,23 +390,23 @@ fn matvec32m(m Mat, group int, p Packed32, fm int) List[f32]
     mut o := 0
     mut at := 0
     for _r in 0..m.rows
-        mut acc := 0.0.to_f32()
+        mut terms := List[f32]()
         for g in 0..gpr
             s := if tw == 1 then sums[o] else sums[o] + sums[o + 1] * 256 + sums[o + 2] * 65536
             if tw == 1 and fm == 1
                 # One digit: mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with a correction `cx` of zero.
                 one := m.sc.f16_le(at).to_f32() * (p.sx[g] * s.to_f32() + cx[g])
                     + m.bi.f16_le(at).to_f32() * p.xs[g]
-                acc = acc + one
+                terms.push(one)
                 at += 2
                 o += tw
                 continue
             term := m.sc.f16_le(at).to_f32() * p.sx[g] * s.to_f32()
                 + m.bi.f16_le(at).to_f32() * p.xs[g]
-            acc = acc + term
+            terms.push(term)
             at += 2
             o += tw
-        out.push(acc)
+        out.push(decode.tree32(terms))
     if m.bias.len() > 0
         for r in 0..m.rows
             out[r] = out[r] + m.bias[r].to_f32()
@@ -415,11 +415,11 @@ fn matvec32m(m Mat, group int, p Packed32, fm int) List[f32]
 fn rms32(x List[f32], w List[f32], eps f32) List[f32]
     rms32m(x, w, eps, 0)
 
-## RMSNorm of the f32 profile: `mode` 0 adds the squares in order, 1 in the order of `dot32` (std.gpu.25).
+## RMSNorm of the f32 profile: `mode` 0 adds the squares in order, 1 as the tree (std.gpu.25, std.gpu.43).
 fn rms32m(x List[f32], w List[f32], eps f32, mode int) List[f32]
     mut ss := 0.0.to_f32()
     if mode == 1
-        ss = decode.dot32(x, x)
+        ss = decode.tree32([v * v for v in x])
     else
         for v in x
             ss = ss + v * v
@@ -437,7 +437,7 @@ fn rope32(mut v List[f32], nh int, hd int, cs List[f32], sn List[f32])
             v[b + i + half] = c * cs[i] + a * sn[i]
 
 ## One query head over every position of a half-precision cache, in the f32 profile (std.gpu.25).
-## `sm` 1 takes the sum of the weights in the 16-lane order (`Kernels32.attn_softmax16`).
+## The sum of the weights is the tree (std.gpu.43); `sm` stays for the callers of `Kernels32.attn_softmax16`, which is the same.
 fn head_out32(q List[f32], n int, kh bytes, vp bytes, h int, c Cfg, sm int) List[f32]
     kvh := h / (c.nh / c.nkv)
     hd := c.hd
@@ -452,13 +452,9 @@ fn head_out32(q List[f32], n int, kh bytes, vp bytes, h int, c Cfg, sm int) List
     for s in sc
         if s > mx
             mx = s
-    mut sum := zero
     for t in 0..n
-        e := decode.exp32(sc[t] - mx)
-        sc[t] = e
-        sum = sum + e
-    if sm == 1
-        sum = decode.dot32(sc, [1.0.to_f32() for _t in 0..n])
+        sc[t] = decode.exp32(sc[t] - mx)
+    sum := decode.tree32(sc)
     mut wt := [sc[t] / sum for t in 0..n]
     while wt.len() % 16 != 0
         wt.push(zero)
