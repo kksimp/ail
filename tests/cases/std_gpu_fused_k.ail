@@ -1,0 +1,145 @@
+## std.gpu.39: each fused K-format kernel (Q6_K, Q5_K, Q3_K, Q2_K: the integer dot and the f32 fold in one threadgroup) gives, bit for
+## bit, what `Ops32.fold` (mode 4) gives from the sums of the CPU's `block_q6_k`, `block_q5_k`, `block_q3_k` and `block_q2_k`, for
+## 1, 4 and 8 lanes (Q5_K and Q2_K: `sumi` and `summs`; Q6_K and Q3_K: the sum of the signed group scales times the group sums, and
+## 0). Prints `gpu fused k ok` on every host: where there is neither Metal nor Vulkan it stops there.
+use std.gpu
+use std.gpu.decode
+use std.gpu.quant
+
+fn fill(n int, seed int) List[u8]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    xs
+
+fn vals(n int, mul float, seed int) List[float]
+    [((((i + seed) * 37 + 11) % 101).to_float() / 50.0 - 1.0) * mul for i in 0..n]
+
+## `rows * groups` blocks of `bsz` bytes with small f16 `d` at byte `doff` (and `dmin` after it when `hasmin`).
+fn kweights(rows int, groups int, bsz int, doff int, hasmin bool, seed int) bytes
+    r := fill(rows * groups * bsz, seed)
+    mut out := List[u8]()
+    for b in 0..rows * groups
+        mut k := 0
+        while k < bsz
+            if k == doff
+                out.push_f16_le(((b * 7 + 1) % 11 + 1).to_float() * 0.03)
+                k += 2
+            elif hasmin and k == doff + 2
+                out.push_f16_le(((b * 5 + 3) % 11 + 1).to_float() * 0.02)
+                k += 2
+            else
+                out.push_u8(r[b * bsz + k].to_int())
+                k += 1
+    bytes.from_list(out)
+
+## The signed scale of group `g` of the Q3_K block at byte `b` of `w` (ggml's unpacking of the 12 bytes at 96, minus 32).
+fn q3_scale(w bytes, b int, g int) int
+    low := if g < 8 then w.u8(b + 96 + g % 8) & 15 else w.u8(b + 96 + g % 8) >> 4
+    high := (w.u8(b + 104 + g % 4) >> (2 * (g / 4))) & 3
+    (low | (high << 4)) - 32
+
+## 0 Q6_K, 1 Q5_K, 2 Q3_K, 3 Q2_K.
+fn check(dev gpu.Device, ops decode.Ops32, fmt int, lanes int) ! gpu.GpuError
+    rows := 6
+    groups := 6
+    cols := groups * 256
+    bsz := [210, 176, 110, 84][fmt]
+    doff := [208, 0, 108, 80][fmt]
+    hasmin := fmt == 1 or fmt == 3
+    w := kweights(rows, groups, bsz, doff, hasmin, 9 + fmt)
+    mut xts := List[bytes]()
+    xts.push(bytes.from_list(fill(lanes * cols, 20 + lanes)).block_i8(cols))
+    mut want := List[int]()
+    if fmt == 0
+        want.block_q6_k(w, xts[0], groups, 0, rows)
+    elif fmt == 1
+        want.block_q5_k(w, xts[0], groups, 0, rows)
+    elif fmt == 2
+        want.block_q3_k(w, xts[0], groups, 0, rows)
+    else
+        want.block_q2_k(w, xts[0], groups, 0, rows)
+    pstride := rows * groups * lanes
+    mut sums := List[int]()
+    if hasmin
+        # sumi and summs as (block * 2 + h) * lanes + lane: plane 0 is sumi, plane 1 summs
+        for h in 0..2
+            for r in 0..rows * groups
+                for l in 0..lanes
+                    sums.push(want[(r * 2 + h) * lanes + l])
+    else
+        # the 16 group sums of a block, weighted by their signed scales; plane 1 is 0
+        for r in 0..rows * groups
+            for l in 0..lanes
+                mut a0 := 0
+                for g in 0..16
+                    sc := if fmt == 0 then w.i8(r * bsz + 192 + g) else q3_scale(w, r * bsz, g)
+                    a0 += sc * want[(r * 16 + g) * lanes + l]
+                sums.push(a0)
+        for _z in 0..pstride
+            sums.push(0)
+    for _pad in 0..2 * pstride
+        sums.push(0)
+    sumb := dev.buffer(4 * sums.len())?
+    sumb.write_i32(sums)
+    wb := dev.upload(w)?
+    hp := bsz / 2
+    fs := decode.FoldScales(
+        soff: doff / 2,
+        srow: groups * hp,
+        sgrp: hp,
+        boff: doff / 2 + (if hasmin then 1 else 0),
+        brow: groups * hp,
+        bgrp: hp,
+    )
+    sxb := dev.buffer(4 * lanes * groups)?
+    cxb := dev.buffer(4 * lanes * groups)?
+    xsb := dev.buffer(4 * lanes * groups)?
+    sxb.write_f32(vals(lanes * groups, 0.01, 1))
+    cxb.write_f32(vals(lanes * groups, 3.0, 2))
+    xsb.write_f32(vals(lanes * groups, 20.0, 3))
+    xb0 := dev.upload(xts[0])?
+    refb := dev.buffer(4 * rows * lanes)?
+    got := dev.buffer(4 * rows * lanes)?
+    dev.run_all([ops.fold(
+        sumb,
+        wb,
+        wb,
+        sxb,
+        cxb,
+        xsb,
+        refb,
+        rows,
+        groups,
+        lanes,
+        lanes,
+        4,
+        pstride,
+        fs,
+        0,
+    )])?
+    bufs := [wb, xb0, xb0, xb0, wb, wb, sxb, cxb, xsb, got]
+    mut p := quant.fused_q6_k_pipeline(dev)?
+    if fmt == 1
+        p = quant.fused_q5_k_pipeline(dev)?
+    elif fmt == 2
+        p = quant.fused_q3_k_pipeline(dev)?
+    elif fmt == 3
+        p = quant.fused_q2_k_pipeline(dev)?
+    dev.run_all([quant.fused_k_job(p, bufs, rows, groups, lanes, 0, fs, 0)])?
+    assert(
+        got.read_f32(rows * lanes) == refb.read_f32(rows * lanes),
+        "fused K format {fmt} lanes {lanes} differs",
+    )
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu fused k ok")
+        return
+    ops := decode.open32(dev)?
+    for lanes in [1, 4, 8]
+        for fmt in 0..4
+            check(dev, ops, fmt, lanes)?
+    print("gpu fused k ok")
