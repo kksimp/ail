@@ -158,21 +158,30 @@ kernel void fold_tok_f32(
 // the term of group `g0 + t` for each token in turn and the first threads add the 32 terms of a token. The activations are
 // those of `pack_tok_f32` (`planes * ntok` lanes, plane-major). Buffers: 0 weights (rows of `rb` bytes, groups of `gb`), 1
 // activations, 2 `sc`, 3 `bi`, 4 `sx`, 5 `xs`, 6 `bias`, 7 `out` (token-major).
-static inline int pf_u4i8(device const uint *wp, device const uint *xt, uint c0, uint gb, uint tw, uint lane) {
-    int total = 0;
+// The integer sums of the weight words `wv` (`gb` / 4 of them, the low nibbles against the first `gb` columns of the group, the
+// high nibbles against the next `gb`) with the activation bytes of the lanes `lane`, `lane + ntok` and `lane + 2 * ntok` (one
+// lane when `planes` is 1): the three sums of `block_u4i8`, one pass over the weights. Exact in any order.
+static inline void pf_u4i8(SF_THREAD const uint *wv, device const uint *xt, uint c0, uint gb, uint tw, uint lane, uint ntok, int planes, SF_THREAD int *sum) {
+    sum[0] = 0;
+    sum[1] = 0;
+    sum[2] = 0;
     for (uint k = 0; k < gb / 4u; k++) {
-        uint wv = wp[k];
-        uint xl = xt[(c0 / 4u + k) * tw + lane];
-        uint xh = xt[(c0 / 4u + gb / 4u + k) * tw + lane];
-        for (uint j = 0; j < 4u; j++) {
-            int a = int((xl >> (8u * j)) & 255u);
-            int b = int((xh >> (8u * j)) & 255u);
-            a = a >= 128 ? a - 256 : a;
-            b = b >= 128 ? b - 256 : b;
-            total += int((wv >> (8u * j)) & 15u) * a + int((wv >> (8u * j + 4u)) & 15u) * b;
+        uint w = wv[k];
+        for (int p = 0; p < planes; p++) {
+            uint ln = lane + uint(p) * ntok;
+            uint xl = xt[(c0 / 4u + k) * tw + ln];
+            uint xh = xt[(c0 / 4u + gb / 4u + k) * tw + ln];
+            int t = 0;
+            for (uint j = 0; j < 4u; j++) {
+                int a = int((xl >> (8u * j)) & 255u);
+                int b = int((xh >> (8u * j)) & 255u);
+                a = a >= 128 ? a - 256 : a;
+                b = b >= 128 ? b - 256 : b;
+                t += int((w >> (8u * j)) & 15u) * a + int((w >> (8u * j + 4u)) & 15u) * b;
+            }
+            sum[p] += t;
         }
     }
-    return total;
 }
 
 kernel void prod_tok_u4i8_f32(
@@ -203,16 +212,23 @@ kernel void prod_tok_u4i8_f32(
     float acc = 0.0f;
     for (int g0 = 0; g0 < groups; g0 += 32) {
         int g = g0 + int(lid);
+        uint wv[8];
+        uint c0 = 0u;
+        if (g < groups) {
+            device const uint *wp = (device const uint *)(w + ulong(row) * ulong(rb) + ulong(g) * ulong(gb));
+            for (uint k = 0; k < uint(gb) / 4u; k++)
+                wv[k] = wp[k];
+            c0 = uint(g) * 2u * uint(gb);
+        }
         for (int l = 0; l < lanes; l++) {
             float term = 0.0f;
             if (g < groups) {
-                device const uint *wp = (device const uint *)(w + ulong(row) * ulong(rb) + ulong(g) * ulong(gb));
-                uint c0 = uint(g) * 2u * uint(gb);
                 int t = lane0 + l;
-                long v = long(pf_u4i8(wp, xt, c0, uint(gb), tw, uint(t)));
+                int sm[3];
+                pf_u4i8(wv, xt, c0, uint(gb), tw, uint(t), uint(ntok), planes, sm);
+                long v = long(sm[0]);
                 if (planes == 3)
-                    v += 256 * long(pf_u4i8(wp, xt, c0, uint(gb), tw, uint(ntok + t)))
-                        + 65536 * long(pf_u4i8(wp, xt, c0, uint(gb), tw, uint(2 * ntok + t)));
+                    v += 256 * long(sm[1]) + 65536 * long(sm[2]);
                 float s = e32_scale(sc[row * groups + g], sfmt);
                 float b = e32_scale(bi[row * groups + g], sfmt);
                 float sxg = sx[t * groups + g];
