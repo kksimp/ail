@@ -103,7 +103,23 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, lanes int) ! gpu.GpuError
     xb0 := dev.upload(xts[0])?
     refb := dev.buffer(4 * rows * lanes)?
     got := dev.buffer(4 * rows * lanes)?
-    dev.run_all([ops.fold(sumb, wb, wb, sxb, cxb, xsb, refb, rows, groups, lanes, lanes, 4, pstride, fs, 0)])?
+    dev.run_all([ops.fold(
+        sumb,
+        wb,
+        wb,
+        sxb,
+        cxb,
+        xsb,
+        refb,
+        rows,
+        groups,
+        lanes,
+        lanes,
+        4,
+        pstride,
+        fs,
+        0,
+    )])?
     bufs := [wb, xb0, xb0, xb0, wb, wb, sxb, cxb, xsb, got]
     mut p := quant.fused_q6_k_pipeline(dev)?
     if fmt == 1
@@ -113,7 +129,10 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, lanes int) ! gpu.GpuError
     elif fmt == 3
         p = quant.fused_q2_k_pipeline(dev)?
     dev.run_all([quant.fused_k_job(p, bufs, rows, groups, lanes, 0, fs, 0)])?
-    assert(got.read_f32(rows * lanes) == refb.read_f32(rows * lanes), "fused K format {fmt} lanes {lanes} differs")
+    assert(
+        got.read_f32(rows * lanes) == refb.read_f32(rows * lanes),
+        "fused K format {fmt} lanes {lanes} differs",
+    )
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
