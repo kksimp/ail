@@ -102,6 +102,21 @@ its kernel declares, by threadgroup, more than for its arithmetic or its weights
 32, 64, 128, 256 and 512 terms and a job takes the smallest that holds `rpt * groups`; the split of a group over threads
 is dropped (3 to 7%). Not measured yet. Rejected: one kernel with room for the largest product (what was measured).
 
+**Eighth run: no layout wins (2026-11-30, 56f4e546).** With the smallest memory: `fold_u4i8` 46.8 ms, 32 threads a row
+53.2, one thread a group 48.8, with 2, 4 and 8 rows a threadgroup 48.1, 46.7 and 47.3. The terms not added 47.7 (the
+ordered sum costs 1 ms); the weights not read 37.0. So the 16 KB was a cliff and not a slope, and 21 ms of product time
+is neither the weights nor the sums.
+
+**Ninth run: the dispatches themselves (2026-11-30, 2a4895e4 and 137f896d).** Every dispatch cut to one threadgroup: 25.9
+of the token's 47.2 ms. Two and four tokens in one command buffer: 95.1 and 192.4 ms, so a command buffer has no fixed
+cost. A cut dispatch costs 28 us with 3 buffers and no constant (`add`), 57 with 3 and 6, 107 to 133 with 10 and 13 (the
+products): about 5 us a binding. `Device.dispatch` sent one message a buffer and one `setBytes` a constant, each with
+its selector looked up from a string. `Device.run_all` now looks its three selectors up once, keeps one slot a distinct
+constant in a buffer made for the batch, and binds a job's buffers and constants with one
+`setBuffers:offsets:withRange:`: three messages a dispatch. Kernels and their arguments are unchanged. Its Mac time is
+not measured yet. Rejected: packing a kernel's constants in one struct argument (every kernel and its replay would
+change for the same effect).
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

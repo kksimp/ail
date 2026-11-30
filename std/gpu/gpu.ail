@@ -389,6 +389,10 @@ pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) 
         self.encode(cmd, p, bufs, consts, n, 0)
         self.finish(cmd)?
 
+## Bytes between two constants in the buffer `run_all` binds them from: the alignment Metal asks of a buffer bound to
+## a `constant` argument on every Mac.
+CONST_SLOT := 256
+
 ## Runs every job of `jobs` in order in one command buffer, one compute encoder, and waits once (std.gpu.7). A dispatch
 ## sees what the ones before it wrote. A job of no threads is skipped.
 pub fn Device.run_all(self, jobs List[Job]) ! GpuError
@@ -402,13 +406,62 @@ pub fn Device.run_all(self, jobs List[Job]) ! GpuError
             some = true
     if not some
         return
+    # A dispatch is three messages whatever it binds (ADR 1369): the selectors are looked up once, every distinct
+    # constant has one slot in a buffer made for the batch, and the buffers and the constants of a job are bound by one
+    # `setBuffers:offsets:withRange:`. Binding them one message each cost more than the kernels of a decode token.
+    mut slot := Map[int, int]()
+    mut most := 0
+    for j in jobs
+        if j.n > 0
+            most = most.max(j.bufs.len() + j.consts.len())
+            for c in j.consts
+                if not slot.contains(c)
+                    slot[c] = slot.len()
     unsafe
+        s_pso := sel("setComputePipelineState:")
+        s_bind := sel("setBuffers:offsets:withRange:")
+        s_run := sel("dispatchThreads:threadsPerThreadgroup:")
+        cbuf := msg2(self.dev, "newBufferWithLength:options:", CONST_SLOT * slot.len().max(1), 0)
+        if cbuf == 0
+            return GpuError(why: "std.gpu.7: cannot make the buffer of the constants")
+        cbase := msg0(cbuf, "contents")
+        cell := mem.alloc(1, 0.to_i32())
+        for c, k in slot
+            cell.write(c.to_i32())
+            memcpy(cbase + CONST_SLOT * k, addr_i32(cell), 4)
+        mem.free(cell)
+        ids := mem.alloc(most.max(1), 0)
+        offs := mem.alloc(most.max(1), 0)
+        grid := mem.alloc(3, 1)
+        group := mem.alloc(3, 1)
         cmd := msg0(self.queue, "commandBuffer")
         enc := msg0(cmd, "computeCommandEncoder")
+        mut pso := 0
         for j in jobs
-            if j.n > 0
-                self.dispatch(enc, j.p, j.bufs, j.consts, j.n, j.tg)
+            if j.n <= 0
+                continue
+            if j.p.pso != pso
+                pso = j.p.pso
+                objc_msgSend(enc, s_pso, pso, 0, 0, 0)
+            nb := j.bufs.len()
+            for i in 0..nb
+                ids.offset(i).write(j.bufs[i].obj)
+                offs.offset(i).write(0)
+            for k in 0..j.consts.len()
+                ids.offset(nb + k).write(cbuf)
+                offs.offset(nb + k).write(CONST_SLOT * slot[j.consts[k]])
+            if nb + j.consts.len() > 0
+                objc_msgSend(enc, s_bind, addr_int(ids), addr_int(offs), 0, nb + j.consts.len())
+            grid.write(j.n)
+            group.write(if j.tg > 0 then j.tg else j.p.width.min(j.n))
+            objc_msgSend(enc, s_run, addr_int(grid), addr_int(group), 0, 0)
         msg0(enc, "endEncoding")
+        mem.free(ids)
+        mem.free(offs)
+        mem.free(grid)
+        mem.free(group)
+        # The command buffer keeps the buffers it binds until it has run.
+        msg0(cbuf, "release")
         self.finish(cmd)?
 
 ## A list of `float` that may stay on the GPU (std.gpu.8). `gpu.vec([f(..) par for i in 0..n])` offloaded under
