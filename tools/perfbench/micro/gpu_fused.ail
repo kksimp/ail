@@ -30,7 +30,15 @@ fn best_of(dev gpu.Device, job gpu.Job) int ! gpu.GpuError
         best = best.min(time.mono_ns() - t0)
     best / 16
 
-fn bench(dev gpu.Device, ops decode.Ops32, fmt int, name str, rows int, lanes int, rpt int) ! gpu.GpuError
+fn bench(
+    dev gpu.Device,
+    ops decode.Ops32,
+    fmt int,
+    name str,
+    rows int,
+    lanes int,
+    rpt int,
+) ! gpu.GpuError
     bsz := [18, 34, 144, 32][fmt]
     groups := if fmt == 2 then 6 else if fmt == 3 then 24 else 48
     gb := 32
@@ -50,7 +58,14 @@ fn bench(dev gpu.Device, ops decode.Ops32, fmt int, name str, rows int, lanes in
     xb := dev.upload(x)?
     mut scb := wb
     mut bib := wb
-    mut fs := decode.FoldScales(soff: 0, srow: groups * bsz / 2, sgrp: bsz / 2, boff: if fmt == 2 then 1 else 0, brow: groups * bsz / 2, bgrp: bsz / 2)
+    mut fs := decode.FoldScales(
+        soff: 0,
+        srow: groups * bsz / 2,
+        sgrp: bsz / 2,
+        boff: if fmt == 2 then 1 else 0,
+        brow: groups * bsz / 2,
+        bgrp: bsz / 2,
+    )
     if fmt == 3
         mut hs := List[u8]()
         for i in 0..rows * groups
@@ -68,28 +83,121 @@ fn bench(dev gpu.Device, ops decode.Ops32, fmt int, name str, rows int, lanes in
     outf := dev.buffer(4 * rows * lanes)?
     bufs := [wb, xb, xb, xb, scb, bib, sxb, cxb, xsb, outf]
     fjob := if fmt == 3
-        quant.fused_u4i8_job_rows(quant.fused_u4i8_rows_pipeline(dev, rpt)?, bufs, rows, groups, lanes, mode, 0, groups * gb, gb, fs, 0, rpt)
+        quant.fused_u4i8_job_rows(
+            quant.fused_u4i8_rows_pipeline(dev, rpt)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            groups * gb,
+            gb,
+            fs,
+            0,
+            rpt,
+        )
     elif fmt == 2
-        quant.fused_q4_k_job_rows(quant.fused_q4_k_rows_pipeline(dev, rpt)?, bufs, rows, groups, lanes, 0, fs, 0, rpt)
+        quant.fused_q4_k_job_rows(
+            quant.fused_q4_k_rows_pipeline(dev, rpt)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            0,
+            fs,
+            0,
+            rpt,
+        )
     elif fmt == 1
-        quant.fused_q_job_rows(quant.fused_q8_0_rows_pipeline(dev, rpt)?, bufs, rows, groups, lanes, mode, 0, fs, 0, rpt)
+        quant.fused_q_job_rows(
+            quant.fused_q8_0_rows_pipeline(dev, rpt)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            fs,
+            0,
+            rpt,
+        )
     else
-        quant.fused_q_job_rows(quant.fused_q4_0_rows_pipeline(dev, rpt)?, bufs, rows, groups, lanes, mode, 0, fs, 0, rpt)
+        quant.fused_q_job_rows(
+            quant.fused_q4_0_rows_pipeline(dev, rpt)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            fs,
+            0,
+            rpt,
+        )
     sums := dev.buffer(4 * rows * groups * lanes * (if fmt == 2 then 2 else 1))?
     outb := dev.buffer(4 * rows * lanes)?
     brpt := 4
     bjob := if fmt == 3
         gpu.u4i8_job(dev.u4i8_pipeline()?, wb, xb, sums, groups * gb, gb, 0, rows, lanes)
     elif fmt == 2
-        quant.q4_k_rows_job(quant.q4_k_rows_pipeline(dev, 2)?, wb, xb, sums, groups, 0, rows, lanes, 2)
+        quant.q4_k_rows_job(
+            quant.q4_k_rows_pipeline(dev, 2)?,
+            wb,
+            xb,
+            sums,
+            groups,
+            0,
+            rows,
+            lanes,
+            2,
+        )
     elif fmt == 1
-        quant.q8_0_rows_job(quant.q8_0_rows_f_pipeline(dev, brpt)?, wb, xb, sums, groups, 0, rows, lanes, brpt)
+        quant.q8_0_rows_job(
+            quant.q8_0_rows_f_pipeline(dev, brpt)?,
+            wb,
+            xb,
+            sums,
+            groups,
+            0,
+            rows,
+            lanes,
+            brpt,
+        )
     else
-        quant.q4_0_rows_job(quant.q4_0_rows_pipeline(dev, brpt)?, wb, xb, sums, groups, 0, rows, lanes, brpt)
-    fold := ops.fold(sums, scb, bib, sxb, cxb, xsb, outb, rows, groups, lanes, lanes, mode, rows * groups * lanes, fs, 0)
+        quant.q4_0_rows_job(
+            quant.q4_0_rows_pipeline(dev, brpt)?,
+            wb,
+            xb,
+            sums,
+            groups,
+            0,
+            rows,
+            lanes,
+            brpt,
+        )
+    fold := ops.fold(
+        sums,
+        scb,
+        bib,
+        sxb,
+        cxb,
+        xsb,
+        outb,
+        rows,
+        groups,
+        lanes,
+        lanes,
+        mode,
+        rows * groups * lanes,
+        fs,
+        0,
+    )
     dev.run_all([bjob, fold])?
     dev.run_all([fjob])?
-    same := if fmt == 2 then "layouts differ" else if outb.read_f32(rows * lanes) == outf.read_f32(rows * lanes) then "equal" else "DIFFER"
+    same := if fmt
+        == 2 then "layouts differ" else if outb.read_f32(rows * lanes)
+        == outf.read_f32(rows * lanes) then "equal" else "DIFFER"
     fused_us := best_of(dev, fjob)?
     mut two := List[gpu.Job]()
     two.push(bjob)

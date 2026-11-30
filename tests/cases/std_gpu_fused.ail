@@ -76,7 +76,14 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int
     wb := dev.upload(w)?
     mut scb := wb
     mut bib := wb
-    mut fs := decode.FoldScales(soff: 0, srow: groups * bsz / 2, sgrp: bsz / 2, boff: 1, brow: groups * bsz / 2, bgrp: bsz / 2)
+    mut fs := decode.FoldScales(
+        soff: 0,
+        srow: groups * bsz / 2,
+        sgrp: bsz / 2,
+        boff: 1,
+        brow: groups * bsz / 2,
+        bgrp: bsz / 2,
+    )
     if fmt == 3
         mut hs := List[u8]()
         mut hb := List[u8]()
@@ -87,7 +94,14 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int
         bib = dev.upload(bytes.from_list(hb))?
         fs = decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
     elif fmt != 2
-        fs = decode.FoldScales(soff: 0, srow: groups * bsz / 2, sgrp: bsz / 2, boff: 0, brow: groups * bsz / 2, bgrp: bsz / 2)
+        fs = decode.FoldScales(
+            soff: 0,
+            srow: groups * bsz / 2,
+            sgrp: bsz / 2,
+            boff: 0,
+            brow: groups * bsz / 2,
+            bgrp: bsz / 2,
+        )
     sxb := dev.buffer(4 * lanes * groups)?
     cxb := dev.buffer(4 * lanes * groups)?
     xsb := dev.buffer(4 * lanes * groups)?
@@ -104,17 +118,81 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int
         x2 = xb2
     refb := dev.buffer(4 * rows * lanes)?
     got := dev.buffer(4 * rows * lanes)?
-    dev.run_all([ops.fold(sumb, scb, bib, sxb, cxb, xsb, refb, rows, groups, lanes, lanes, mode, pstride, fs, 0)])?
+    dev.run_all([ops.fold(
+        sumb,
+        scb,
+        bib,
+        sxb,
+        cxb,
+        xsb,
+        refb,
+        rows,
+        groups,
+        lanes,
+        lanes,
+        mode,
+        pstride,
+        fs,
+        0,
+    )])?
     bufs := [wb, xb0, x1, x2, scb, bib, sxb, cxb, xsb, got]
     if fmt == 3
-        dev.run_all([quant.fused_u4i8_job_rows(quant.fused_u4i8_rows_pipeline(dev, rpt)?, bufs, rows, groups, lanes, mode, 0, groups * gb, gb, fs, 0, rpt)])?
+        dev.run_all([quant.fused_u4i8_job_rows(
+            quant.fused_u4i8_rows_pipeline(dev, rpt)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            groups * gb,
+            gb,
+            fs,
+            0,
+            rpt,
+        )])?
     elif fmt == 2
-        dev.run_all([quant.fused_q4_k_job_rows(quant.fused_q4_k_rows_pipeline(dev, rpt)?, bufs, rows, groups, lanes, 0, fs, 0, rpt)])?
+        dev.run_all([quant.fused_q4_k_job_rows(
+            quant.fused_q4_k_rows_pipeline(dev, rpt)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            0,
+            fs,
+            0,
+            rpt,
+        )])?
     elif fmt == 1
-        dev.run_all([quant.fused_q_job_rows(quant.fused_q8_0_rows_pipeline(dev, rpt)?, bufs, rows, groups, lanes, mode, 0, fs, 0, rpt)])?
+        dev.run_all([quant.fused_q_job_rows(
+            quant.fused_q8_0_rows_pipeline(dev, rpt)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            fs,
+            0,
+            rpt,
+        )])?
     else
-        dev.run_all([quant.fused_q_job_rows(quant.fused_q4_0_rows_pipeline(dev, rpt)?, bufs, rows, groups, lanes, mode, 0, fs, 0, rpt)])?
-    assert(got.read_f32(rows * lanes) == refb.read_f32(rows * lanes), "fused format {fmt} mode {mode} lanes {lanes} rpt {rpt} differs")
+        dev.run_all([quant.fused_q_job_rows(
+            quant.fused_q4_0_rows_pipeline(dev, rpt)?,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            0,
+            fs,
+            0,
+            rpt,
+        )])?
+    assert(
+        got.read_f32(rows * lanes) == refb.read_f32(rows * lanes),
+        "fused format {fmt} mode {mode} lanes {lanes} rpt {rpt} differs",
+    )
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
