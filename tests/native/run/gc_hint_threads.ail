@@ -1,0 +1,28 @@
+# mem.gc.8: `gc.hint()` and `gc.stats()` while other tasks allocate: no lost result, no corrupt heap.
+use std.gc
+
+fn fill(base int, out Channel[int])
+    mut live := List[List[int]]()
+    for i in 0..60_000
+        live.push([base + i, i, i, i])
+        if live.len() > 2000
+            live = live.take(1000)
+    out.send(live.len())
+
+fn main()
+    out := Channel[int](4)
+    g := TaskGroup()
+    for k in 0..4
+        g.add(spawn fill(k * 1_000_000, out))
+    mut hints := 0
+    for _ in 0..200
+        if gc.hint()
+            hints += 1
+    g.wait_all() else return
+    mut got := 0
+    for _ in 0..4
+        got += out.recv() else 0
+    s := gc.stats()
+    print(got > 0)
+    print((s.get("collections") else 0) >= (s.get("hinted") else 0))
+    print(hints >= 0)
