@@ -19,14 +19,27 @@ enum WindowSize {
     /// The size for a window the host opens itself.
     static var initial: (Int, Int) { env ?? (1000, 720) }
 
-    /// Called once the first view has arrived: resize the window to the app's request.
+    /// Called once the first view has arrived: size the window by AIL_APP_SIZE, else the app's request.
+    /// While AIL_APP_SHOT is set the default is set too, so a screenshot never depends on a frame macOS saved.
     static func applyRequest() {
         if applied { return }
         applied = true
-        // AIL_APP_SIZE wins; set it on the window too, because macOS may restore a saved frame over `defaultSize`.
-        let want = env ?? requested
+        var want = env ?? requested
+        if want == nil, !(ProcessInfo.processInfo.environment["AIL_APP_SHOT"] ?? "").isEmpty { want = initial }
         guard let (w, h) = want, w >= 320, h >= 200, w <= 16384, h <= 16384 else { return }
-        Edge.window(nil)?.setContentSize(NSSize(width: w, height: h))
+        resize(w, h, tries: 20)
+    }
+
+    /// macOS may restore a saved frame over `defaultSize`, so the size is set on the window itself; the window
+    /// may not exist yet, so ask again on the next turn.
+    private static func resize(_ w: Int, _ h: Int, tries: Int) {
+        if let win = Edge.window(nil) {
+            win.isRestorable = false
+            win.setFrameAutosaveName("")
+            win.setContentSize(NSSize(width: w, height: h))
+        } else if tries > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { resize(w, h, tries: tries - 1) }
+        }
     }
 }
 
