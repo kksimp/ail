@@ -33,3 +33,28 @@ fn Lower.open_left_binary(
     self.settle_operand(lhs, b.ty)
     a := self.lower_value(lhs, none)?
     self.binary(o, a, b, pos)
+
+## `x else d` with `x` waiting for its type (ADR 1355): a fallback that is a literal or a typed local types it.
+@allow("expr.match.3") fn Lower.settle_fallback(mut self, x ast.Expr, other ast.Else)
+    if not self.open_opt_name(x)
+        return
+    d := match other
+        Fallback(d) => d
+        _ => return
+    t := self.plain_fallback_ty(d)
+    if not t.is_unknown()
+        self.settle_operand(x, t)
+
+## The type of a fallback read off the expression itself, `Unknown` for any other expression.
+@allow("expr.match.3") fn Lower.plain_fallback_ty(self, d ast.Expr) Ty
+    match d
+        Str | Interp => Ty.Str
+        Int => Ty.Int
+        Float => Ty.Float
+        Char => Ty.Char
+        Bool => Ty.Bool
+        Unary(op, x, _) => if op == ast.UnOp.Neg then self.plain_fallback_ty(x) else Ty.Unknown
+        Name(n, _) =>
+            key := self.lookup(n) else return Ty.Unknown
+            self.var_ty[key]
+        _ => Ty.Unknown

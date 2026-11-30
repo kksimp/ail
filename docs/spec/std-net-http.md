@@ -24,8 +24,9 @@ answers its `index.html`. The `content-type` comes from the extension (`html`,
 `css`, `js`, `json`, `txt`, `md`, `xml`, `svg`, `png`, `jpg`, `gif`, `webp`,
 `ico`, `pdf`, `wasm`), in any case, and is `application/octet-stream`
 otherwise. A path with a `..` segment gets `403`, a missing file or an
-unreadable one `404`, and any other method `405` with `Allow: GET, HEAD`. The path is used as sent: `%XX` is not decoded, and a
-symbolic link inside `root` is followed. *(ADR 0755)*
+unreadable one `404`, and any other method `405` with `Allow: GET, HEAD`. Each path segment is percent-decoded before it names a file (`a%20b.txt` is `a b.txt`; a `+` stays a `+`), once, and the refusals
+are judged on the decoded name; a segment that does not decode gets `404`. A
+symbolic link inside `root` is followed. *(ADR 0755, ADR 1367)*
 
 **http.serve.3** — A response is always framed by `Content-Length`
 (`std.net.11`); there is no chunked response. A client that keeps a
@@ -370,8 +371,8 @@ fn main() !
 `http.run_dir_with`, `http.serve_dir_with` and `r.static_with` take its
 `Options`. A program may call `fileserve.answer` itself.
 **http.file.1** — `fileserve.answer(method, rel, root, headers, opts) Answer`
-is the answer to `method` for the file `rel` (`/`-separated segments, as sent)
-under `root`, given the request's lowercase `headers`. Details: [below](#more-on-httpfile1). *(ADR 1287)*
+is the answer to `method` for the file `rel` (`/`-separated segments as sent, each percent-decoded once)
+under `root`, given the request's lowercase `headers`. Details: [below](#more-on-httpfile1). *(ADR 1287, ADR 1367)*
 **http.file.2** — `fileserve.mime_type(ext)` is the content type for an
 extension, with or without its dot, in any case: the table of `http.serve.2`
 and `map`, `mjs`, `webmanifest`, `csv`, `yaml`, `yml`, `avif`, `bmp`, `tif`,
@@ -433,7 +434,7 @@ Details moved out of the numbered rules above, so `ail explain` stays short.
 
 #### More on http.file.1
 
-`Answer` has `status int`, `headers Map[str, str]` and `data bytes`. Only `GET` and `HEAD` are served; any other method is `405` with `allow: GET, HEAD`. A segment that is `..`, or holds a backslash or a colon, is `403`; a missing file, or a directory with no index file, is `404`. A symbolic link inside `root` is followed.
+`Answer` has `status int`, `headers Map[str, str]` and `data bytes`. Only `GET` and `HEAD` are served; any other method is `405` with `allow: GET, HEAD`. A segment that, once decoded, is `..` or holds a `/`, a backslash, a colon or a NUL is `403`, so `%2e%2e`, `..%2f` and `%5c` leave the root no more than their plain forms; a segment that does not decode (a `%` without two hexadecimal digits, or bytes that are not UTF-8), a missing file, or a directory with no index file, is `404`. A name is decoded once: `%252e%252e` names a file called `%2e%2e`. A symbolic link inside `root` is followed.
 
 #### More on http.file.2
 

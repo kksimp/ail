@@ -22,17 +22,28 @@ times); the source gives no hint.
   `rt.bytes_dot4`, `rt.list_dot`, `rt.list_dot_f16`. Any other use (a block parameter, a copy, a call that wants the value) keeps the copy.
 - **The bounds check stays where the slice is bound**, so the trap site and message are unchanged; only the copy goes.
 - **`bytes` are immutable**, so the pass applies to any block structure. **A list can change under the window**, so a list slice is
-  read in place only when all its uses lie on one straight run of code from the slice (jumps, and branches whose other arm only
-  traps, into blocks with no other way in) and nothing on that run can write memory: arithmetic, `len`, `get`, the checks and the
-  `dot` calls themselves. A `set`, a `push` or any other call between the slice and a use keeps the copy.
+  read in place only when nothing on any path from the slice to a use (the path that does not take the slice again) can write
+  memory: arithmetic, `len`, `get`, the checks and the reading calls themselves. A `set`, a `push` or any other call between the slice and
+  a use keeps the copy.
 - **Measured** (x86-64): 20000 calls of `block_u4i8` on a 900 KB slice bound to a local, 419 ms before, 2 ms after (the slice written in the call: 1 ms).
   200 calls of `x := xs[a..b]; x.dot(ys[a..b])` over 900000 floats, 206 ms before, 103 ms after (written inline: 100 ms). `x.sum()` on a slice
   is unchanged (it is not a kernel).
-- `AIL_OPT_OFF=sliceview` turns the pass off. Tests: `tests/native/run/slice_view.ail`, `slice_view_trap.ail`, `slice_view_list.ail`.
+- **Reductions** (type.coll.12): a list slice whose uses are `len`, `sum` of `int`, `float` or `f32`, and `min` or `max` (and the `get` of the
+  index they found) is read in place by range-taking variants, `rt.list_sum_int_r`, `rt.list_sum_float_r`, `rt.list_sum_f32_r` and
+  `rt.list_extreme_r` (`(d, a, b)`; `min` and `max` return an index in `d`, or -1). They run the same loops as the originals over
+  `a..b`: the same fixed summation tree, the same overflow trap text, the first least or greatest element. The pass lowers
+  the runtime variants by name from the original call (`lower_rt`). The no-write rule is now per path: the blocks between the slice and
+  a use, on any path that does not take the slice again, are checked, so a slice taken in each round of a loop is read in place. Other
+  folds (`any`, `all`, `fold`, `count`) lower to index loops over the list; they are not rewritten (an index shifted by `a` would hide the
+  induction variable from the loop passes), so they still copy. Measured: 100000 rounds of `x := xs[i % 64..i % 64 + 4000]; t += x.sum()`, 740 ms
+  before, 590 ms after.
+- `AIL_OPT_OFF=sliceview` turns the pass off. Tests: `tests/native/run/slice_view_reduce.ail`, `slice_view_reduce_trap.ail`, `tests/native/run/slice_view.ail`, `slice_view_trap.ail`, `slice_view_list.ail`.
 
 ## Rejected alternatives
 
 - **A slice view type for `bytes` and lists.** Interior pointers for the collector and a new type everywhere; much larger than the cases that matter.
 - **Forwarding in the lowering (AST scan of the local's uses).** A walker over every expression form and a hook in `lower.ail`; the MIR
   pass sees the same uses with one use count and needs no change to `lower.ail`.
-- **Reading a list slice in place across any block.** A write in a block between could change what the slice must hold.
+- **Rewriting every `get` of a slice to `get(d, a + i)`.** The shifted index would hide the induction variable from the vectoriser and the bounds
+  pass, which can make a loop over the window slower than over the copy.
+- **Reading a list slice in place without the path check.** A write between could change what the slice must hold.

@@ -33,13 +33,44 @@ fn gc_find(w int) int
         # The sweep reads only the pages a pointer reached (`H_PMARK`).
         store8(hs(H_PMARK) + pi, 1)
         return bs
+    if tag == 6
+        # A leaf page (mem.gc.7): the mark is a byte of the side map, and the
+        # block is never read. Nothing is left to scan, so the answer is 0.
+        csz := t.shr(16).bit_and(65535)
+        k := ((w - pb) * t.shr(32)).shr(32)
+        bs := pb + k * csz
+        if bs + csz > pb + PAGE
+            return 0
+        idx := t.shr(8).bit_and(255)
+        if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+            return 0
+        store8(hs(H_PMARK) + pi, 1)
+        store8(hs(H_LMAP) + pi * LMAP_STRIDE + k, 1)
+        return 0
     if tag == 2
         return pb
     if tag == 3
         return base + t.shr(8) * PAGE
-    if tag >= 4
+    if tag >= 4 and tag <= 5
         return gc_find_mid(w, pi, t)
     0
+
+## `gc_find` that marks nothing: the object that holds `w`, a block of a leaf
+## page too (the leak report and the image dump read headers).
+fn gc_find_pure(w int) int
+    base := hs(H_BASE)
+    if w >= base and w < hs(H_TOP)
+        pi := (w - base) / PAGE
+        t := load64(hs(H_PAGES) + 8 * pi)
+        if t.bit_and(255) == 6
+            pb := base + pi * PAGE
+            csz := t.shr(16).bit_and(65535)
+            bs := pb + ((w - pb) * t.shr(32)).shr(32) * csz
+            idx := t.shr(8).bit_and(255)
+            if bs + csz > pb + PAGE or (bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx))
+                return 0
+            return bs
+    gc_find(w)
 
 ## `gc_find` for a mid-size span (heap.ail `mid_span`): `pi` is the page of
 ## `w` and `t` its table entry, tag 4 for the span's first page, 5 after it.
@@ -168,6 +199,34 @@ fn gc_drain_in(c int)
             gc_par_spill(c)
             top = load64(c + 16)
 
+## Words 600-655 and 656-711 of the state block keep the sweep's windows.
+W_BUMP := 600
+W_BEND := 656
+
+## The sweep of one leaf page at `pb` (page `pi`) of `per` blocks of `csz`: a
+## block is live when its byte in the side map is set, and no live block is read
+## or written. Returns the live blocks.
+fn gc_sweep_leaf(pb int, pi int, per int, csz int, idx int) int
+    lm := hs(H_LMAP) + pi * LMAP_STRIDE
+    w0 := hs(W_BUMP + idx)
+    w1 := hs(W_BEND + idx)
+    mut marked := 0
+    mut head := hs(H_HEADS + idx)
+    mut k := per - 1
+    while k >= 0
+        bs := pb + k * csz
+        if load8(lm + k) != 0 and (bs < w0 or bs >= w1)
+            store8(lm + k, 0)
+            marked += 1
+        else
+            store64(bs, 0)
+            store64(bs + 8, head)
+            head = bs
+        k -= 1
+    if marked != 0
+        hset(H_HEADS + idx, head)
+    marked
+
 ## The sweep of one mid-size span at `pb` of `per` blocks of `csz`: as a small
 ## page, chaining the free blocks onto the class's list when any block is
 ## live. Returns the live blocks.
@@ -178,7 +237,7 @@ fn gc_sweep_span(pb int, per int, csz int, idx int) int
     while k >= 0
         bs := pb + k * csz
         h := load64(bs)
-        if h.bit_and(256) != 0 and (bs < hs(200 + idx) or bs >= hs(240 + idx))
+        if h.bit_and(256) != 0 and (bs < hs(W_BUMP + idx) or bs >= hs(W_BEND + idx))
             store64(bs, h.bit_xor(256))
             marked += 1
         else
@@ -202,9 +261,9 @@ fn gc_sweep()
     # (`BUMP` to `BEND`) hold an old object's words, since a reused page isn't
     # zeroed: they are free whatever their bits say. Words 200-279 of the
     # state block keep the windows through the sweep.
-    for c in 0..40
-        hset(200 + c, hs(H_BUMP + c))
-        hset(240 + c, hs(H_BEND + c))
+    for c in 0..56
+        hset(W_BUMP + c, hs(H_BUMP + c))
+        hset(W_BEND + c, hs(H_BEND + c))
         hset(H_HEADS + c, 0)
         hset(H_BUMP + c, 0)
         hset(H_BEND + c, 0)
@@ -238,7 +297,7 @@ fn gc_sweep()
             while k >= 0
                 bs := pb + k * csz
                 h := load64(bs)
-                if h.bit_and(256) != 0 and (bs < hs(200 + idx) or bs >= hs(240 + idx))
+                if h.bit_and(256) != 0 and (bs < hs(W_BUMP + idx) or bs >= hs(W_BEND + idx))
                     store64(bs, h.bit_xor(256))
                     marked += 1
                 else
@@ -265,6 +324,18 @@ fn gc_sweep()
                 for k in 0..np
                     store64(pt + 8 * (pi + k), 0)
             pi += np
+        elif tag == 6
+            # A leaf page nothing reached goes back unread, as a small page.
+            mut marked := 0
+            if load8(pm + pi) != 0
+                store8(pm + pi, 0)
+                csz := t.shr(16).bit_and(65535)
+                marked = gc_sweep_leaf(pb, pi, PAGE / csz, csz, t.shr(8).bit_and(255))
+            if marked == 0
+                store64(pt + 8 * pi, 0)
+            else
+                live += marked * t.shr(16).bit_and(65535)
+            pi += 1
         elif tag == 4
             np := t.shr(32).bit_and(255)
             idx := t.shr(8).bit_and(255)
@@ -336,7 +407,7 @@ fn gc_verify_chains()
     base := hs(H_BASE)
     top := hs(H_TOP)
     pt := hs(H_PAGES)
-    for idx in 1..40
+    for idx in 1..56
         mut node := hs(H_HEADS + idx)
         mut prev := base + 16
         mut steps := 0
@@ -354,7 +425,7 @@ fn gc_verify_chains()
                 pb = base + f * PAGE
                 if t.bit_and(255) != 4 or t.shr(8).bit_and(255) != idx
                     gc_bad_header(prev, prev, csz, 5)
-            elif t.bit_and(255) != 1 or t.shr(8).bit_and(255) != idx
+            elif t.bit_and(255) != (if idx > LEAF then 6 else 1) or t.shr(8).bit_and(255) != idx
                 gc_bad_header(prev, prev, csz, 5)
             if (node - pb) % csz != 0
                 gc_bad_header(prev, prev, csz, 6)
@@ -376,7 +447,7 @@ fn gc_verify()
         t := load64(pt + 8 * pi)
         tag := t.bit_and(255)
         pb := base + pi * PAGE
-        if tag == 1
+        if tag == 1 or tag == 6
             idx := t.shr(8).bit_and(255)
             csz := t.shr(16).bit_and(65535)
             per := PAGE / csz
@@ -437,6 +508,14 @@ fn gc_census()
                     kind := h.bit_and(63)
                     hset(300 + kind, hs(300 + kind) + csz)
                     hset(380 + kind, hs(380 + kind) + 1)
+            pi += 1
+        elif tag == 6
+            csz := t.shr(16).bit_and(65535)
+            lm := hs(H_LMAP) + pi * LMAP_STRIDE
+            for k in 0..PAGE / csz
+                if load8(lm + k) != 0
+                    hset(300 + KIND_STR, hs(300 + KIND_STR) + csz)
+                    hset(380 + KIND_STR, hs(380 + KIND_STR) + 1)
             pi += 1
         elif tag == 2
             np := t.shr(8)

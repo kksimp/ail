@@ -1,7 +1,7 @@
 ## std.gpu.14, std.gpu.15: the Q8_0, Q4_0 and Q4_K kernels on the GPU give the CPU's integer sums (`out.block_q8_0`,
 ## `out.block_q4_0`, `out.block_q4_k`, type.bytes.30), for 1, 4, 8 and 16 lanes, from weights uploaded once, with two
 ## products chained in one command buffer, and the 2, 3 and 4 rows a thread forms (std.gpu.23).
-## Prints `gpu quant ok` on every host: where there is no Metal it stops there.
+## Prints `gpu quant ok` on every host: where there is neither Metal nor Vulkan it stops there.
 use std.gpu
 use std.gpu.quant
 
@@ -65,7 +65,8 @@ fn main() ! gpu.GpuError
                 want.block_q4_k(w, x, nb, 1, rows)
             assert(ob.read_sums(n) == want, "format {fmt}: sums differ for {t} tokens")
             assert(ob2.read_sums(n) == want, "format {fmt}: chained sums differ for {t} tokens")
-            for rpt in [2, 3, 4]
+            # the rows-a-thread Metal kernels have no Vulkan form
+            for rpt in (if dev.vulkan() then List[int]() else [2, 3, 4])
                 orr := dev.buffer(n * 4)?
                 if fmt == 0
                     dev.run_all([quant.q4_0_rows_job(
