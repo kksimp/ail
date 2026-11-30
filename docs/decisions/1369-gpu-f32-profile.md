@@ -82,6 +82,14 @@ forms take the RMSNorm's sum of squares in the 16-lane order (mode 1) so that no
 is 14 dispatches, a 28-layer token 395. The cloud replay gives the CPU's bits for the three forms; the Mac time is not
 measured yet.
 
+**Fifth token run (2026-11-30, 8e5e095b, load 2.6 to 4.2, 395 dispatches).** All bits equal; position 255: three digits
+73.5 ms, one digit 48.4 ms: the times of the run before, so storing the integer sums was not the cost. The one-digit token
+without its products takes 15.6 ms: the products are 33 of the 48 ms, 1.5 GMAC at about 47 GMAC/s where the block kernel
+alone measured 131. A row of the usual products has 24 groups, so a threadgroup of 32 gives a thread 64 weights and then
+two barriers. `k32.product` is the same product with the threads of a row a constant (1 to 32; with 1 nothing is shared
+and there is no barrier), and `layer.ail token POS LAYERS FORM THREADS` times a token with it, by product (q, k, v;
+output; gate and up; down; head). Its Mac times are not measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

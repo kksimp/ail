@@ -3,6 +3,7 @@
 use std.gpu
 use std.gpu.decode
 use std.gpu.layer
+use std.gpu.quant
 
 fn vals(n int, mul float, step int) List[float]
     [((i * step + 11) % 211).to_float() / 105.0 * mul - mul for i in 0..n]
@@ -183,6 +184,68 @@ fn check16(
             out.read_f64(heads * hd) == want.read_f64(heads * hd),
             "half attention differs, hd {hd}, {n} positions, {tg} threads",
         )
+
+## `Kernels32.product` gives the numbers of `quant.fused_u4i8_job` with one lane, whatever the threads of a row.
+fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
+    rows := 7
+    gb := 16
+    for groups in [1, 5, 40]
+        cols := groups * 2 * gb
+        mut wl := List[u8]()
+        for i in 0..rows * groups * gb
+            wl.push_u8((i * 73 + 19) % 256)
+        mut halves := List[u8]()
+        for i in 0..2 * rows * groups
+            h := (if i % 3 == 0 then 47104 else 14336) + i * 37 % 2048
+            halves.push_u8(h % 256)
+            halves.push_u8(h / 256)
+        mut planes := List[gpu.Buffer]()
+        for pl in 0..3
+            mut xl := List[u8]()
+            for c in 0..cols
+                xl.push_u8((c * (29 + 12 * pl) + 5 * pl) % 255 + (if c % 2 == 0 then 0 else 1))
+            planes.push(dev.upload(bytes.from_list(xl))?)
+        wb := dev.upload(bytes.from_list(wl))?
+        hb := dev.upload(bytes.from_list(halves))?
+        sxb := dev.buffer(4 * groups)?
+        cxb := dev.buffer(4 * groups)?
+        xsb := dev.buffer(4 * groups)?
+        sxb.write_f32([v.to_f32().to_float() for v in vals(groups, 0.01, 7)])
+        cxb.write_f32([v.to_f32().to_float() for v in vals(groups, 3.0, 2)])
+        xsb.write_f32([v.to_f32().to_float() for v in vals(groups, 20.0, 3)])
+        fs := decode.FoldScales(
+            soff: 0,
+            srow: groups,
+            sgrp: 1,
+            boff: rows * groups,
+            brow: groups,
+            bgrp: 1,
+        )
+        want := dev.buffer(4 * rows)?
+        got := dev.buffer(4 * rows)?
+        fp := quant.fused_u4i8_pipeline(dev)?
+        for mode in [0, 1]
+            wbufs := [wb, planes[0], planes[1], planes[2], hb, hb, sxb, cxb, xsb, want]
+            gbufs := [wb, planes[0], planes[1], planes[2], hb, hb, sxb, cxb, xsb, got]
+            dev.run_all([quant.fused_u4i8_job(
+                fp,
+                wbufs,
+                rows,
+                groups,
+                1,
+                mode,
+                0,
+                groups * gb,
+                gb,
+                fs,
+                0,
+            )])?
+            for tpr in [1, 2, 4, 8, 16, 32]
+                dev.run_all([k32.product(gbufs, rows, groups, mode, groups * gb, gb, fs, tpr)])?
+                assert(
+                    got.read_f32(rows) == want.read_f32(rows),
+                    "product differs: {groups} groups, mode {mode}, {tpr} threads a row",
+                )
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
@@ -453,4 +516,5 @@ fn main() ! gpu.GpuError
                     "attention differs, hd {hd}, {n} positions, {tg} threads",
                 )
             check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
+    check_product(dev, k32)?
     print("gpu layer ok")

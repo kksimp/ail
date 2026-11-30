@@ -1027,6 +1027,7 @@ fn pipeline(
         "fold_rows_f32" => k32.fold_rows_p
         "rope_qkv_f32" => k32.rope_qkv_p
         "fold_u4i8" => quant.fused_u4i8_pipeline(dev)?
+        "product_u4i8_f32" => k32.product_p
         _ => unreachable("no kernel named {kernel}")
 
 ## Every compiled kernel a plan may name.
@@ -1125,7 +1126,7 @@ fn check() !
             for line in bad
                 print("  {line}")
     for v in token_variants()
-        tk := make_token(small_token(v.fused, v.planes))
+        tk := make_token(small_token(v.fused, v.planes, v.tpr))
         tl := load(dev, kt, tk.plan)?
         dev.run_all(tl.jobs)?
         tbad := differences(tk.plan, tl)
@@ -1154,7 +1155,7 @@ fn dump(dir str, model bool) !
     if not model
         for v in token_variants()
             fs.write_bytes("{dir}/token-{v.name}.plan", plan_file(
-                make_token(small_token(v.fused, v.planes)).plan,
+                make_token(small_token(v.fused, v.planes, v.tpr)).plan,
             ))?
             i += 1
     print("{i} plans in {dir}")
@@ -1170,6 +1171,8 @@ struct TokCfg
     fused bool
     ## Digits an activation is packed to: 3, or 1 (fused only).
     planes int
+    ## Threads a row of a fused product: 0 is `fold_u4i8` (32), else `Kernels32.product` with that many.
+    tpr int
 
 ## A layer with its stacked matrices; the norm weights are `f32`.
 struct TLayer
@@ -1319,29 +1322,32 @@ fn Plan.matf(mut self, name str, m Mat) DevMat
 
 ## A product as one job: the fused integer dot and fold of `std.gpu.quant` (std.gpu.37), mode 0 over three digits or
 ## mode 1 over one.
-fn Plan.fproduct(mut self, m DevMat, p Planes, out int, group int, planes int)
+fn Plan.fproduct(mut self, what str, m DevMat, p Planes, out int, group int, planes int, tpr int)
     groups := m.cols / group
+    mut consts := [
+        groups,
+        1,
+        if planes == 1 then 1 else 0,
+        0,
+        groups,
+        1,
+        0,
+        groups,
+        1,
+        0,
+        0,
+        m.cols / 2,
+        group / 2,
+    ]
+    if tpr > 0
+        consts.push(tpr)
     self.step(
-        "product",
-        "fold_u4i8",
+        "product {what}",
+        if tpr > 0 then "product_u4i8_f32" else "fold_u4i8",
         [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out],
-        [
-            groups,
-            1,
-            if planes == 1 then 1 else 0,
-            0,
-            groups,
-            1,
-            0,
-            groups,
-            1,
-            0,
-            0,
-            m.cols / 2,
-            group / 2,
-        ],
-        m.rows * 32,
-        32,
+        consts,
+        m.rows * (if tpr > 0 then tpr else 32),
+        if tpr > 0 then tpr else 32,
     )
 
 ## `Plan.tlayer` with the fused jobs.
@@ -1357,6 +1363,7 @@ fn Plan.flayer(
     eb int,
     pl int,
     rm int,
+    tpr int,
 ) int
     w := c.nkv * c.hd
     maxn := c.pos + 1
@@ -1395,7 +1402,7 @@ fn Plan.flayer(
         c.dim,
         c.group,
     )
-    self.fproduct(mqkv, p1, qkv, c.group, pl)
+    self.fproduct("qkv", mqkv, p1, qkv, c.group, pl, tpr)
     self.step(
         "rope+kv",
         "rope_qkv_f32",
@@ -1430,7 +1437,7 @@ fn Plan.flayer(
         c.dim,
         c.group,
     )
-    self.fproduct(mo, p2, ob, c.group, pl)
+    self.fproduct("o", mo, p2, ob, c.group, pl, tpr)
     self.step("add", "add_f32", [xb, ob, x2], [], c.dim, 0)
     p3 := self.planes("{pre}p3", c.dim, c.group, pl)
     self.step(
@@ -1441,7 +1448,7 @@ fn Plan.flayer(
         c.dim,
         c.group,
     )
-    self.fproduct(mgu, p3, gu, c.group, pl)
+    self.fproduct("gu", mgu, p3, gu, c.group, pl, tpr)
     p4 := self.planes("{pre}p4", c.ffn, c.group, pl)
     self.step(
         "swiglu+pack",
@@ -1451,7 +1458,7 @@ fn Plan.flayer(
         c.ffn,
         c.group,
     )
-    self.fproduct(md, p4, dn, c.group, pl)
+    self.fproduct("down", md, p4, dn, c.group, pl, tpr)
     self.step("add", "add_f32", [x2, dn, out], [], c.dim, 0)
     out
 
@@ -1498,7 +1505,7 @@ fn make_token(tc TokCfg) Token
         for _t in 0..c.pos
             kv.push(r.floats(w, 3.0), r.floats(w, 1.5))
         ob := if tc.fused
-            p.flayer("L{li} ", l, c, xb, kv, csb, snb, rc[1], tc.planes, rm)
+            p.flayer("L{li} ", l, c, xb, kv, csb, snb, rc[1], tc.planes, rm, tc.tpr)
         else
             p.tlayer("L{li} ", l, c, xb, kv, csb, snb, rc)
         t0 := time.mono_ns()
@@ -1522,7 +1529,7 @@ fn make_token(tc TokCfg) Token
             c.dim,
             c.group,
         )
-        p.fproduct(mh, ph, logits, c.group, tc.planes)
+        p.fproduct("head", mh, ph, logits, c.group, tc.planes, tc.tpr)
     else
         hf := p.zero("hf", c.dim * 4)
         p.step("rms", "rms_f32", [xb, lnb, hf], rc, 64, 64)
@@ -1548,18 +1555,22 @@ struct Variant
     name str
     fused bool
     planes int
+    tpr int
 
 fn token_variants() List[Variant]
     [
-        Variant(name: "plain", fused: false, planes: 3),
-        Variant(name: "fused", fused: true, planes: 3),
-        Variant(name: "fused1", fused: true, planes: 1),
+        Variant(name: "plain", fused: false, planes: 3, tpr: 0),
+        Variant(name: "fused", fused: true, planes: 3, tpr: 0),
+        Variant(name: "fused1", fused: true, planes: 1, tpr: 0),
+        Variant(name: "fused-t1", fused: true, planes: 3, tpr: 1),
+        Variant(name: "fused1-t2", fused: true, planes: 1, tpr: 2),
     ]
 
-fn small_token(fused bool, planes int) TokCfg
+fn small_token(fused bool, planes int, tpr int) TokCfg
     TokCfg(
         fused: fused,
         planes: planes,
+        tpr: tpr,
         c: Cfg(
             name: "f32 token",
             dim: 96,
@@ -1579,17 +1590,19 @@ fn small_token(fused bool, planes int) TokCfg
 
 ## A model-sized token on Metal: one command buffer for the whole token, its time and the tokens a second that makes
 ## (the embedding row written by the CPU and the token read back are the only traffic), then the time by op.
-fn token_bench(pos int, layers int, variant str) !
+fn token_bench(pos int, layers int, variant str, tpr int) !
     tc := TokCfg(
         c: model_cfg(true, pos, 64, true),
         layers: layers,
         vocab: 151936,
         fused: variant != "plain",
         planes: if variant == "fused1" then 1 else 3,
+        tpr: tpr,
     )
     t0 := time.mono_ns()
     tk := make_token(tc)
-    print("token ({variant}, {tc.planes} digits): {layers} layers and the head at position {pos}; built in {ms(time.mono_ns() - t0)} ms; plain CPU reference {ms(tk.cpu_ns)} ms (one core)")
+    how := if tpr > 0 then "{tpr} threads a row" else "fold_u4i8"
+    print("token ({variant}, {tc.planes} digits, {how}): {layers} layers and the head at position {pos}; built in {ms(time.mono_ns() - t0)} ms; plain CPU reference {ms(tk.cpu_ns)} ms (one core)")
     dev := gpu.open() else
         print("layer: no metal")
         return
@@ -1631,7 +1644,7 @@ fn token_bench(pos int, layers int, variant str) !
     for label in labels
         rest := [ld.jobs[i] for i in 0..ld.jobs.len() if tk.plan.steps[i].label != label]
         without := best_of(dev, rest)?
-        print("  {label:<11} {count[label]:>3} dispatches {ms(cost[label]):>10} ms each waited for alone; the token without them {ms(without)} ms")
+        print("  {label:<12} {count[label]:>3} dispatches {ms(cost[label]):>10} ms each waited for alone; the token without them {ms(without)} ms")
     slow.sort()
     slow.reverse()
     print("  the slowest dispatches alone:")
@@ -1788,9 +1801,10 @@ fn main() !
             (args.get(1) else "255").to_int() else 255,
             (args.get(2) else "28").to_int() else 28,
             args.get(3) else "fused",
+            (args.get(4) else "0").to_int() else 0,
         )?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else
-        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1]]]")
+        io.eprint("usage: layer check | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW]]]]")
         io.exit(2)
