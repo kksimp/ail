@@ -10,6 +10,10 @@
 #include "q4_0_rows.metal"
 #include "q4_k_rows.metal"
 #include "q8_0_rows_f.metal"
+#include "q6_k.metal"
+#include "q5_k.metal"
+#include "q3_k.metal"
+#include "q2_k.metal"
 typedef std::vector<uint8_t> Bytes;
 static uint64_t rng = 88172645463325252ull;
 static uint8_t rnd() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint8_t)(rng >> 24); }
@@ -25,6 +29,70 @@ static int sc_of(const uint8_t* b, int j, int which) {
     if (j < 4) return s[j + 4 * which] & 63;
     if (which == 0) return (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4);
     return (s[j + 4] >> 4) | ((s[j] >> 6) << 4);
+}
+// The 256 weights of a K-format block as ggml's dequantize_row_* loops decode them, scales not applied (Q6_K: q - 32, Q3_K: the
+// 3-bit value minus 4 where hmask is clear), for type.bytes.34 and .35.
+static void kweights(int fmt, const uint8_t* b, int* y) {
+    if (fmt == 3) for (int n = 0; n < 2; n++) { const uint8_t* ql = b + 64 * n; const uint8_t* qh = b + 128 + 32 * n;
+        for (int l = 0; l < 32; l++) {
+            y[128 * n + l] = ((ql[l] & 15) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            y[128 * n + l + 32] = ((ql[l + 32] & 15) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            y[128 * n + l + 64] = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            y[128 * n + l + 96] = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32; } }
+    if (fmt == 4) { int u1 = 1, u2 = 2; for (int jj = 0; jj < 4; jj++) { const uint8_t* ql = b + 48 + 32 * jj;
+        for (int l = 0; l < 32; l++) { y[64 * jj + l] = (ql[l] & 15) + ((b[16 + l] & u1) ? 16 : 0); y[64 * jj + 32 + l] = (ql[l] >> 4) + ((b[16 + l] & u2) ? 16 : 0); }
+        u1 <<= 2; u2 <<= 2; } }
+    if (fmt == 5) { int m = 1, o = 0; for (int n = 0; n < 2; n++) { const uint8_t* q = b + 32 + 32 * n; int shift = 0;
+        for (int j = 0; j < 4; j++) { for (int half = 0; half < 2; half++) for (int l = 0; l < 16; l++)
+            y[o + 16 * half + l] = ((q[16 * half + l] >> shift) & 3) - ((b[16 * half + l] & m) ? 0 : 4);
+            o += 32; shift += 2; m <<= 1; } } }
+    if (fmt == 6) { int o = 0; for (int n = 0; n < 2; n++) { const uint8_t* q = b + 16 + 32 * n; int shift = 0;
+        for (int j = 0; j < 4; j++) { for (int half = 0; half < 2; half++) for (int l = 0; l < 16; l++) y[o + 16 * half + l] = (q[16 * half + l] >> shift) & 3;
+            o += 32; shift += 2; } } }
+}
+// The K formats (fmt 3 Q6_K, 4 Q5_K, 5 Q3_K, 6 Q2_K), the one-row-a-lane kernels only.
+static void check_kquants(int& bad, int& total) {
+    const int rows = 5, r0 = 1;
+    for (int tw : {1, 4, 8, 16}) for (int nb : {1, 3}) for (int fmt = 3; fmt < 7; fmt++) {
+        int bsz = fmt == 3 ? 210 : fmt == 4 ? 176 : fmt == 5 ? 110 : 84, k = nb * 256;
+        int tokens = tw == 1 ? 1 : tw - 1;
+        Bytes w(rows * nb * bsz), acts(tokens * k);
+        for (auto& v : w) v = rnd();
+        for (auto& v : acts) v = rnd();
+        if (tw == 4) for (auto& v : acts) v = (rnd() & 1) ? 0x80 : 0x7f;
+        if (tw == 4) for (auto& v : w) v = (rnd() & 1) ? 0xff : 0x00;
+        Bytes xt = block_i8(acts, tokens, k, tw);
+        int per = (fmt == 3 || fmt == 5) ? 16 : 2;
+        int n = (rows - r0) * nb * tw;
+        std::vector<long> want(n * per, 0);
+        for (int row = r0; row < rows; row++) for (int b = 0; b < nb; b++) for (int l = 0; l < tw; l++) {
+            const uint8_t* blk = w.data() + (size_t)(row * nb + b) * bsz;
+            const uint8_t* x = l < tokens ? acts.data() + l * k + b * 256 : nullptr;
+            int y[256]; kweights(fmt, blk, y);
+            size_t rb = (size_t)(row - r0) * nb + b;
+            if (fmt == 3 || fmt == 5) { for (int g = 0; g < 16; g++) { long s = 0; for (int t = 0; x && t < 16; t++) s += (long)y[16 * g + t] * i8(x[16 * g + t]); want[(rb * 16 + g) * tw + l] = s; } }
+            else { long sumi = 0, summs = 0;
+                int groups = fmt == 4 ? 8 : 16, gl = fmt == 4 ? 32 : 16;
+                for (int g = 0; g < groups; g++) { long dot = 0, xs = 0;
+                    for (int t = 0; x && t < gl; t++) { dot += (long)y[gl * g + t] * i8(x[gl * g + t]); xs += i8(x[gl * g + t]); }
+                    int sc = fmt == 4 ? sc_of(blk, g, 0) : (blk[g] & 15), mn = fmt == 4 ? sc_of(blk, g, 1) : (blk[g] >> 4);
+                    sumi += sc * dot; summs += mn * xs; }
+                want[(rb * 2) * tw + l] = sumi; want[(rb * 2 + 1) * tw + l] = summs; }
+        }
+        int inb = nb, ir0 = r0, itw = tw;
+        std::vector<int> out(n * per, -1);
+        int lwc = tw < 4 ? tw : 4;
+        for (int i = 0; i < n / lwc; i++) {
+            if (fmt == 3) q6_k(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, i);
+            if (fmt == 4) q5_k(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, i);
+            if (fmt == 5) q3_k(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, i);
+            if (fmt == 6) q2_k(w.data(), (const uint*)xt.data(), out.data(), inb, ir0, itw, i);
+        }
+        for (size_t e = 0; e < out.size(); e++) {
+            total++;
+            if (out[e] != want[e]) { bad++; if (bad < 10) printf("DIFF fmt %d tw %d nb %d element %zu: got %d want %ld\n", fmt, tw, nb, e, out[e], want[e]); }
+        }
+    }
 }
 int main() {
     int bad = 0, total = 0;
@@ -77,6 +145,7 @@ int main() {
             }
         }
     }
+    check_kquants(bad, total);
     printf("%d outputs checked, %d differ\n", total, bad);
     return bad != 0;
 }
