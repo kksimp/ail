@@ -38,9 +38,9 @@ other than Q4_K follow when their block kernels land.
 Measured on an Apple M2 (head of 151936 rows, microseconds, block kernel + fold against fused):
 
 - Fused u4i8: 1 lane rpt 1, 2, 4: 3025, 2761, 2598 (block + fold 3573); 8 lanes 19999, 19975, 22333 (27399).
-- Fused Q8_0, 8 lanes: 28474, 27329, 26909 (27850), a win from rpt 2.
+- Fused Q8_0: 1 lane 7030, 5231, 4351 (6122); 8 lanes 28433, 27332, 26905 (27867).
+- Fused Q4_0: 1 lane 5032, 3966, 3450 (4121); 8 lanes 26457, 25758, 28014 (26508), so rpt 4 at 1 lane and rpt 2 above.
 - Fused Q4_K, 1 lane: 3549, 3159, 2889 (2938); 8 lanes: 20078, 22819, 29725 (20418).
-- Q4_0 was not in the visible output; its default follows Q8_0's shape and awaits a table.
 
 Two changes made these numbers. The threadgroup makes `rpt` (1, 2 or 4) rows, so the in-order adds of different rows run on
 different threads at once (the add order of each output is unchanged). The threadgroup arrays are sized by `rpt * lanes`,
