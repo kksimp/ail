@@ -1,0 +1,25 @@
+## std.net.12 (#1740): a response head that arrives a few bytes at a time is read with a buffer that
+## grows only when full; it used to double on every read and end the process out of memory.
+use std.net
+
+fn serve(l net.Listener) !
+    c := l.accept()?
+    c.read_bytes(1024)?
+    head := "HTTP/1.1 200 OK\r\nX-Pad: {"a".repeat(3000)}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+    bs := head.to_bytes()
+    mut i := 0
+    while i < bs.len()
+        c.write_bytes(bs[i..i + 1])?
+        i += 1
+    c.close()
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    t := spawn serve(l)
+    mut o := net.options()
+    o.headers["Connection"] = "close"
+    r := net.request_bytes("GET", "http://127.0.0.1:{port}/", o)?
+    print("{r.status} {r.data.len()}")
+    l.close()
+    t.wait()?
