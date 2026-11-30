@@ -11,12 +11,12 @@ exe="$here/build/AIL App Host.app/Contents/MacOS/AILAppHost"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 body='"title":"shot","focus":"","tree":{"kind":"Canvas","id":"c","w":0,"h":0,"ops":[{"kind":"Fill","x":0,"y":0,"w":4000,"h":4000,"color":2105376}]}}'
 sized='{"v":1,"t":"view",'"$body"
-sized="${sized/\"title\"/\"size\":{\"w\":500,\"h\":300},\"title\"}"
+sized="$(printf '%s' "$sized" | sed 's/"title"/"size":{"w":500,"h":300},"title"/')"
 plain='{"v":1,"t":"view",'"$body"
 
 shot() { # NAME LINE [ENV=VALUE...]
     local name="$1" line="$2"; shift 2
-    ( printf '%s\n' "$line"; sleep 8 ) | env "$@" AIL_APP_SHOT="$tmp/$name.png" AIL_APP_SHOT_EXIT=1 "$exe" >/dev/null 2>"$tmp/$name.err"
+    ( printf '%s\n' "$line"; sleep 8 ) | env "$@" AIL_APP_SHOT="$tmp/$name.png" AIL_APP_SHOT_EXIT=1 "$exe" -ApplePersistenceIgnoreState YES >/dev/null 2>"$tmp/$name.err"
     [ -s "$tmp/$name.png" ] || { echo "shot-check: RED $name wrote no PNG: $(cat "$tmp/$name.err")"; exit 1; }
     pw="$(sips -g pixelWidth "$tmp/$name.png" | awk '/pixelWidth/ {print $2}')"
     ph="$(sips -g pixelHeight "$tmp/$name.png" | awk '/pixelHeight/ {print $2}')"

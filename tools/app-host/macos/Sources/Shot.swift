@@ -23,7 +23,9 @@ enum WindowSize {
     static func applyRequest() {
         if applied { return }
         applied = true
-        guard env == nil, let (w, h) = requested, w >= 320, h >= 200, w <= 16384, h <= 16384 else { return }
+        // AIL_APP_SIZE wins; set it on the window too, because macOS may restore a saved frame over `defaultSize`.
+        let want = env ?? requested
+        guard let (w, h) = want, w >= 320, h >= 200, w <= 16384, h <= 16384 else { return }
         Edge.window(nil)?.setContentSize(NSSize(width: w, height: h))
     }
 }
