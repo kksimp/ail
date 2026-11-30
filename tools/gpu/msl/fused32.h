@@ -104,8 +104,16 @@ static inline void fq_q4k_sub(thread const uint *ws, thread const uint *wq, devi
 #ifndef FQ_R
 #define FQ_R 1
 #endif
+// `FQ_NO` (a pipeline compiles it in) is the most outputs a threadgroup makes: `FQ_R * lanes <= FQ_NO <= 32`. The threadgroup
+// arrays are sized by it, since a dispatch pays for the threadgroup memory its kernel declares (2 KB against 16 KB took one
+// M2 kernel from 45 to 133 ms); a job whose `FQ_R * lanes` is more writes nothing.
+#ifndef FQ_NO
+#define FQ_NO 32
+#endif
 #define FQ_FOLD(PRE, SUMS)                                                                                             \
-    threadgroup float terms[32 * 32];                                                                                   \
+    if (lanes * FQ_R > FQ_NO)                                                                                           \
+        return;                                                                                                         \
+    threadgroup float terms[32 * FQ_NO];                                                                                \
     float acc = 0.0f;                                                                                                   \
     for (int g0 = 0; g0 < groups; g0 += 32) {                                                                           \
         int g = g0 + int(lid);                                                                                          \
@@ -190,9 +198,11 @@ kernel void fold_q8_0(FQ_PARAMS, FQ_ARGS) {
 // partials in `pa` and `pb`; then thread `u` (u < 4 * lanes) adds the 8 partials of (lane `u / 4`, block `u % 4`), exactly
 // (they are integers), and forms the term. The terms are added by thread `l` in block order, as in FQ_FOLD.
 kernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) {
-    threadgroup int pa[32 * 32];
-    threadgroup int pb[32 * 32];
-    threadgroup float terms[4 * 32];
+    if (lanes * FQ_R > FQ_NO)
+        return;
+    threadgroup int pa[32 * FQ_NO];
+    threadgroup int pb[32 * FQ_NO];
+    threadgroup float terms[4 * FQ_NO];
     float acc = 0.0f;
     for (int g0 = 0; g0 < groups; g0 += 4) {
         int gt = g0 + int(lid) / 8;

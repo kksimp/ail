@@ -7,11 +7,11 @@ out=$(mktemp -d)
 g++ -O1 -ffp-contract=off -std=c++17 -o "$out/sf64" tools/gpu/test_sf64.cpp
 g++ -O1 -ffp-contract=off -std=c++17 -pthread -o "$out/ops" tools/gpu/test_ops.cpp
 g++ -O1 -ffp-contract=off -std=c++17 -pthread -o "$out/ops32" tools/gpu/test_ops32.cpp
-for r in 1 2 4; do g++ -O1 -ffp-contract=off -std=c++17 -pthread -DFQ_R=$r -o "$out/fused32_$r" tools/gpu/test_fused32.cpp; done
+for cfg in "1 32" "2 32" "4 32" "1 1" "1 4" "2 8" "4 4"; do set -- $cfg; g++ -O1 -ffp-contract=off -std=c++17 -pthread -DFQ_R=$1 -DFQ_NO=$2 -o "$out/fused32_$1_$2" tools/gpu/test_fused32.cpp; done
 "$out/sf64"
 "$out/ops"
 "$out/ops32"
-for r in 1 2 4; do "$out/fused32_$r"; done
+for cfg in "1 32" "2 32" "4 32" "1 1" "1 4" "2 8" "4 4"; do set -- $cfg; "$out/fused32_$1_$2"; done
 python3 tools/gpu/gen_msl.py --check
 python3 tools/gpu/gen_quant_msl.py --check
 rm -rf "$out"

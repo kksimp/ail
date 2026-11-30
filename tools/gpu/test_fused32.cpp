@@ -59,6 +59,9 @@ static float4 fma(float4 a, float4 b, float4 c) { float4 r; r.x = a.x * b.x + c.
 #ifndef FQ_R
 #define FQ_R 1
 #endif
+#ifndef FQ_NO
+#define FQ_NO 32
+#endif
 #include "msl/fused32.h"
 #undef thread
 typedef std::function<void(uint, uint, uint)> K;
@@ -175,12 +178,12 @@ static void run(int fmt, int mode, int rows, int groups, int lanes, int sfmt, in
 }
 int main() {
     for (int sfmt = 0; sfmt < 2; sfmt++) for (int lanes : {1, 4, 8, 16}) for (int groups : {3, 33, 48}) {
-        if (FQ_R * lanes > 32) continue;
+        if (FQ_R * lanes > FQ_NO) continue;
         int rows = lanes == 1 ? 8 : 4;
         for (int mode : {0, 1}) run(U4I8, mode, rows, groups, lanes, sfmt, 1);
         for (int mode : {2, 3}) { run(Q40, mode, rows, groups, lanes, sfmt, 2); run(Q80, mode, rows, groups, lanes, sfmt, 0); }
         run(Q4K, 4, rows, groups, lanes, sfmt, 1);
     }
-    printf("FQ_R %d: %ld outputs checked, %ld differ\n", FQ_R, checks, fails);
+    printf("FQ_R %d FQ_NO %d: %ld outputs checked, %ld differ\n", FQ_R, FQ_NO, checks, fails);
     return fails != 0;
 }
