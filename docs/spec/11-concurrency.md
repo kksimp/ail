@@ -832,7 +832,8 @@ kernel uses one worker per 65536 operations of its work (the cost model of
 chunks per worker, so a loop that scales runs on 16 cores rather than 8 and a
 small one stays on few. A body with a loop, or a call of a function that has one
 or reaches itself, has work the count only bounds from below: such a region uses
-the whole pool. `AIL_THREADS` still sets the pool's size. With
+the whole pool, as does a written `par for` whose body calls a method or a
+function the count can't price (one of another module). `AIL_THREADS` still sets the pool's size. With
 `AIL_PAR_LOG` set, each region prints `par: N iterations of about W operations
 -> K of T workers, C chunks (conc.par.17)` on standard error. Results never
 depend on the number of workers (`conc.par.1`). *(ADR 0946)*
