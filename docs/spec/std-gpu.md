@@ -518,4 +518,9 @@ fn draft(w List[float], x List[float], rows int) List[float]
 
 fn exact(w List[float], x List[float], rows int) List[float]
     [dot(w, x, r) par for r in 0..rows]                # always the CPU under --accel=marked
+
+fn main()
+    w := [1.0, 2.0, 3.0, 4.0]
+    x := [1.0, 1.0]
+    print(draft(w, x, 2) == exact(w, x, 2))    # true
 ```

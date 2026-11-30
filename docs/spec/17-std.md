@@ -2418,6 +2418,7 @@ fn main() !
     # A later handshake that gets the same chain skips the chain's signature checks.
     net.get("https://example.com/")?
     print("ok")
+```
 
 **std.net.85** — `lookup_v6(host str) List[str] ! NetError` gives every IPv6 address of `host`, and `lookup_all(host str) List[str] ! NetError` every address of both families with the IPv6 ones first, each family in the resolver's order and without repeats; both fail with kind `NotFound` for a name with none of the family asked for. `lookup` keeps giving IPv4 addresses only. *(ADR 1376)*
 

@@ -31,6 +31,119 @@ fn gguf(rows int, groups int, bsz int, head int, seed int) bytes
             out.push_u8(r[b * bsz + k].to_int())
     bytes.from_list(out)
 
+## rpt 1 uses the plain pipeline, 2 the one sized for 32 outputs, 4 the one sized for `rpt * lanes`: the same kernel.
+fn u4i8_pipe(dev gpu.Device, rpt int, lanes int) gpu.Pipeline ! gpu.GpuError
+    if rpt == 1
+        return quant.fused_u4i8_pipeline(dev)?
+    if rpt == 2
+        return quant.fused_u4i8_rows_pipeline(dev, rpt)?
+    quant.fused_u4i8_sized_pipeline(dev, rpt, lanes)?
+
+## rpt 1 uses the plain pipeline, 2 the one sized for 32 outputs, 4 the one sized for `rpt * lanes`: the same kernel.
+fn q4_k_pipe(dev gpu.Device, rpt int, lanes int) gpu.Pipeline ! gpu.GpuError
+    if rpt == 1
+        return quant.fused_q4_k_pipeline(dev)?
+    if rpt == 2
+        return quant.fused_q4_k_rows_pipeline(dev, rpt)?
+    quant.fused_q4_k_sized_pipeline(dev, rpt, lanes)?
+
+## rpt 1 uses the plain pipeline, 2 the one sized for 32 outputs, 4 the one sized for `rpt * lanes`: the same kernel.
+fn q8_0_pipe(dev gpu.Device, rpt int, lanes int) gpu.Pipeline ! gpu.GpuError
+    if rpt == 1
+        return quant.fused_q8_0_pipeline(dev)?
+    if rpt == 2
+        return quant.fused_q8_0_rows_pipeline(dev, rpt)?
+    quant.fused_q8_0_sized_pipeline(dev, rpt, lanes)?
+
+## rpt 1 uses the plain pipeline, 2 the one sized for 32 outputs, 4 the one sized for `rpt * lanes`: the same kernel.
+fn q4_0_pipe(dev gpu.Device, rpt int, lanes int) gpu.Pipeline ! gpu.GpuError
+    if rpt == 1
+        return quant.fused_q4_0_pipeline(dev)?
+    if rpt == 2
+        return quant.fused_q4_0_rows_pipeline(dev, rpt)?
+    quant.fused_q4_0_sized_pipeline(dev, rpt, lanes)?
+
+## rpt 1 dispatches through the plain job, which is the rows job with rpt 1.
+fn q_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    mode int,
+    r0 int,
+    s decode.FoldScales,
+    sfmt int,
+    rpt int,
+) gpu.Job
+    if rpt
+        == 1 then quant.fused_q_job(p, bufs, rows, groups, lanes, mode, r0, s, sfmt) else quant.fused_q_job_rows(
+            p,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            r0,
+            s,
+            sfmt,
+            rpt,
+        )
+
+fn k_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    r0 int,
+    s decode.FoldScales,
+    sfmt int,
+    rpt int,
+) gpu.Job
+    if rpt
+        == 1 then quant.fused_q4_k_job(p, bufs, rows, groups, lanes, r0, s, sfmt) else quant.fused_q4_k_job_rows(
+            p,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            r0,
+            s,
+            sfmt,
+            rpt,
+        )
+
+fn u_job(
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    rows int,
+    groups int,
+    lanes int,
+    mode int,
+    r0 int,
+    rb int,
+    gb int,
+    s decode.FoldScales,
+    sfmt int,
+    rpt int,
+) gpu.Job
+    if rpt
+        == 1 then quant.fused_u4i8_job(p, bufs, rows, groups, lanes, mode, r0, rb, gb, s, sfmt) else quant.fused_u4i8_job_rows(
+            p,
+            bufs,
+            rows,
+            groups,
+            lanes,
+            mode,
+            r0,
+            rb,
+            gb,
+            s,
+            sfmt,
+            rpt,
+        )
+
 fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int) ! gpu.GpuError
     rows := 8
     groups := if fmt == 3 then 3 else 12
@@ -137,8 +250,8 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int
     )])?
     bufs := [wb, xb0, x1, x2, scb, bib, sxb, cxb, xsb, got]
     if fmt == 3
-        dev.run_all([quant.fused_u4i8_job_rows(
-            quant.fused_u4i8_sized_pipeline(dev, rpt, lanes)?,
+        dev.run_all([u_job(
+            u4i8_pipe(dev, rpt, lanes)?,
             bufs,
             rows,
             groups,
@@ -152,20 +265,10 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int
             rpt,
         )])?
     elif fmt == 2
-        dev.run_all([quant.fused_q4_k_job_rows(
-            quant.fused_q4_k_sized_pipeline(dev, rpt, lanes)?,
-            bufs,
-            rows,
-            groups,
-            lanes,
-            0,
-            fs,
-            0,
-            rpt,
-        )])?
+        dev.run_all([k_job(q4_k_pipe(dev, rpt, lanes)?, bufs, rows, groups, lanes, 0, fs, 0, rpt)])?
     elif fmt == 1
-        dev.run_all([quant.fused_q_job_rows(
-            quant.fused_q8_0_sized_pipeline(dev, rpt, lanes)?,
+        dev.run_all([q_job(
+            q8_0_pipe(dev, rpt, lanes)?,
             bufs,
             rows,
             groups,
@@ -177,8 +280,8 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int
             rpt,
         )])?
     else
-        dev.run_all([quant.fused_q_job_rows(
-            quant.fused_q4_0_sized_pipeline(dev, rpt, lanes)?,
+        dev.run_all([q_job(
+            q4_0_pipe(dev, rpt, lanes)?,
             bufs,
             rows,
             groups,
@@ -195,6 +298,23 @@ fn check(dev gpu.Device, ops decode.Ops32, fmt int, mode int, lanes int, rpt int
     )
 
 fn main() ! gpu.GpuError
+    # The measured defaults (std.gpu.38): pure, so every host checks them.
+    assert(
+        quant.fused_u4i8_default_rpt(1) == 2 and quant.fused_default_rpt(8) == 2,
+        "u4i8 default rpt",
+    )
+    assert(
+        quant.fused_q8_0_default_rpt(8) == 4 and quant.fused_q8_0_default_rpt(16) == 2,
+        "q8_0 default rpt",
+    )
+    assert(
+        quant.fused_q4_0_default_rpt(1) == 4 and quant.fused_q4_0_default_rpt(4) == 2,
+        "q4_0 default rpt",
+    )
+    assert(
+        quant.fused_q4_k_default_rpt(1) == 4 and quant.fused_q4_k_default_rpt(8) == 1,
+        "q4_k default rpt",
+    )
     dev := gpu.open() else
         print("gpu fused ok")
         return
