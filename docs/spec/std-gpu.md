@@ -328,3 +328,7 @@ fn main() ! gpu.GpuError
     dev.run_all([ops.rms(x, w, y, 4, 0.000001.to_f32(), 0)])?
     print(y.read_f32(4))
 ```
+
+**std.gpu.37** — The fused kernels of `std.gpu.quant` (`fused_u4i8_job`, `fused_q_job`, `fused_q4_k_job`, *experimental*) give, for each (row, lane), the `f32` that `Ops32.fold` (std.gpu.25) gives for the integer sums of the matching block kernel (`block_u4i8`, `block_q4_0`, `block_q8_0`, `block_q4_k`), bit for bit, and write one `f32` per output with no integer sums in memory. Group terms are added in group order from `0.0f` (ADR 1371).
+
+**std.gpu.38** — A fused job needs `rows >= 0`, `groups >= 1`, `r0 >= 0`, `lanes` one of 1, 4, 8, 16, a mode valid for its format (u4i8: 0 and 1; Q4_0 and Q8_0: 2 and 3) and, for u4i8, `rb` and `gb` multiples of 16; otherwise the call traps with the rule ID.

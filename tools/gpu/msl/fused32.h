@@ -1,4 +1,4 @@
-// Fused integer dot and fold kernels of the f32 decode profile (std.gpu.27, ADR 1352): one threadgroup of 32 threads makes the
+// Fused integer dot and fold kernels of the f32 decode profile (std.gpu.37, ADR 1371): one threadgroup of 32 threads makes the
 // finished `f32` of one (row, lane) from the weights and the quantised activations, with no integer sums in memory. Thread `t`
 // of a round does the integer sum of group `g0 + t` exactly as the block kernels do (`block_u4i8`, `block_q4_0`, `block_q8_0`,
 // `block_q4_k`), forms its term with `ft_term` (foldterm32.h) and thread 0 adds the 32 terms in group order, from 0.0f: the

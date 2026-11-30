@@ -1,4 +1,4 @@
-// Runs the fused fold kernels of msl/fused32.h (std.gpu.27) as C++ and compares every output, bit for bit, with `fold_f32` of
+// Runs the fused fold kernels of msl/fused32.h (std.gpu.37) as C++ and compares every output, bit for bit, with `fold_f32` of
 // msl/ops32.h (std.gpu.25) applied to the integer sums of the same rows, which are computed here from the definitions of
 // type.bytes.24 and type.bytes.25 (not from a kernel). Exit status 1 on any difference.
 #include <cstdio>

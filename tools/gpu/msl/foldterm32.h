@@ -1,5 +1,5 @@
 // The f32 term of one group of a row fold (std.gpu.25 `Ops32.fold`, modes 0 to 4), as one definition for every kernel that
-// folds: `fold_f32` in ops32.h writes the same expressions, and the fused kernels of fused32.h (std.gpu.27) call this one.
+// folds: `fold_f32` in ops32.h writes the same expressions, and the fused kernels of fused32.h (std.gpu.37) call this one.
 // Every `+ - *` is correctly rounded (no fused multiply-add: the pragma below, and the compile options of std.gpu.4 turn fast
 // math off), so a term is the same `f32` bits on every device. `float(long)` rounds to nearest even.
 #ifdef __METAL_VERSION__

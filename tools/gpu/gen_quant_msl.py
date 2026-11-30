@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the generated tail of std/gpu/quant.ail: FUSED32_MSL, the MSL of tools/gpu/msl/foldterm32.h + fused32.h (std.gpu.27,
+"""Writes the generated tail of std/gpu/quant.ail: FUSED32_MSL, the MSL of tools/gpu/msl/foldterm32.h + fused32.h (std.gpu.37,
 ADR 1352), as one string constant. `--check` fails when the file is out of date. Run from the repository root."""
 import sys, pathlib
 
