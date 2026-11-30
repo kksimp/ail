@@ -54,6 +54,11 @@ fn main() ! gpu.GpuError
             rep(ops.attn(x, kc, vc, sc, z, n, heads, nkv, hd, n), 28),
             28,
         )?
+        sc4 := dev.buffer(8 * heads * (n + hd * ((n + 15) / 16)))?
+        mut jobs := List[gpu.Job]()
+        for _l in 0..28
+            jobs.extend(ops.attn_fast(x, kc, vc, sc4, z, n, heads, nkv, hd, n))
+        best(dev, "attention fast, {n} positions", jobs, 28)?
     out := dev.buffer(4)?
     lg := dev.buffer(8 * 151936)?
     best(dev, "argmax, 151936", [ops.argmax(lg, out, 151936)], 1)?
