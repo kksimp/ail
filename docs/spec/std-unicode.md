@@ -299,6 +299,20 @@ fn main()
 
 ## Word segmentation
 
+**std.unicode.19** — *(experimental)* `line_segments_web(s str) List[str]` is `line_segments` (`std.unicode.11`) with the tailoring that browsers
+apply (ICU's default line break rules): no break after a solidus, or any other class SY character, when a letter or a
+digit follows it (classes AL, HL and NU), so `and/or` and the path of a URL stay whole. Every other rule is as in
+`std.unicode.11`; a space after the solidus still allows the break. The untailored `line_segments` is unchanged and stays
+the one that follows UAX #14 exactly. Only this one tailoring is made; ICU's others (quotation marks, hyphen and
+number-sign cases) are not. *(ADR 1387)*
+
+```ail rules=std.unicode.19
+fn main()
+    print(unicode.line_segments("and/or").join("|"))           # and/|or
+    print(unicode.line_segments_web("and/or").join("|"))       # and/or
+    print(unicode.line_segments_web("a/ b").join("|"))         # a/ |b
+```
+
 **std.unicode.12** — `word_segments(s str) List[str]` cuts `s` at every word
 boundary of [UAX #29](https://www.unicode.org/reports/tr29/) (rules WB3 to
 WB999): each word, each run of spaces, each punctuation mark and each

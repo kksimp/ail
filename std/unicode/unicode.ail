@@ -528,7 +528,7 @@ fn lb_text(cs List[char]) LineText
 ## UAX #14. `ls` is the last unit before it that is not a space, `flags` the
 ## regional indicators in a row before it and `nums` 1 after NU (NU|SY|IS)*,
 ## 2 after that and CL or CP, else 0.
-fn lb_decide(t LineText, u int, ls int, flags int, nums int) bool
+fn lb_decide(t LineText, u int, ls int, flags int, nums int, web bool) bool
     m := t.cls.len()
     a := u - 1
     i := t.starts[u]
@@ -554,6 +554,9 @@ fn lb_decide(t LineText, u int, ls int, flags int, nums int) bool
         return false # LB12a
     if cb == LB_CL or cb == LB_CP or cb == LB_EX or cb == LB_SY or lsc == LB_OP
         return false # LB13, LB14
+    # The web tailoring (std.unicode.NN): no break after a solidus before a letter or digit.
+    if web and ca == LB_SY and (cb == LB_AL or cb == LB_HL or cb == LB_NU)
+        return false
     if ls >= 0 and t.qflag[ls]
         return false # LB15a
     if cb_x == LB_QF and lb_closes(nxt)
@@ -637,7 +640,7 @@ fn lb_decide(t LineText, u int, ls int, flags int, nums int) bool
 
 ## For each index `i` from 0 to the length, whether a line may break before the
 ## character `i` (the last entry, the end of the text, is always true).
-fn line_breaks(cs List[char]) List[bool]
+fn line_breaks(cs List[char], web bool) List[bool]
     n := cs.len()
     t := lb_text(cs)
     mut brk := List[bool]()
@@ -653,7 +656,7 @@ fn line_breaks(cs List[char]) List[bool]
         if u > 0
             if t.cls[u - 1] != LB_SP
                 ls = u - 1
-            brk[t.starts[u]] = lb_decide(t, u, ls, flags, nums)
+            brk[t.starts[u]] = lb_decide(t, u, ls, flags, nums, web)
         c := t.cls[u]
         flags = if c == LB_RI then flags + 1 else 0
         nums = if c == LB_NU
@@ -678,7 +681,14 @@ fn cut_segments(cs List[char], brk List[bool]) List[str]
 ## are opportunities. An empty `s` gives `[]`.
 pub fn line_segments(s str) List[str]
     cs := s.chars()
-    cut_segments(cs, line_breaks(cs))
+    cut_segments(cs, line_breaks(cs, false))
+
+## `line_segments` with the tailoring that browsers use (ICU's default line
+## break rules): no break after `/` or any other class SY character when a
+## letter or digit follows, so `and/or` and a URL path stay whole (std.unicode.NN).
+pub fn line_segments_web(s str) List[str]
+    cs := s.chars()
+    cut_segments(cs, line_breaks(cs, true))
 
 fn wb_ah(c int) bool
     c == WB_ALETTER or c == WB_HEBREW_LETTER

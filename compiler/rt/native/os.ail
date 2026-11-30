@@ -134,6 +134,15 @@ fn os_fstat(fd int, buf int) int
         return win_fstat(fd, buf)
     syscall(os_pick(5, 80, 189), fd, buf, 0, 0, 0, 0)
 
+## `stat` of the NUL-terminated `path` into `buf`, without opening it (fs.metadata
+## needs no read access, ADR 1387); the same layout as `os_fstat`. Not on Windows.
+fn os_stat(path int, buf int) int
+    if target() == 2
+        return syscall(188, path, buf, 0, 0, 0, 0)
+    if os_pick(1, 0, 0) == 1
+        return syscall(4, path, buf, 0, 0, 0, 0)
+    syscall(79, -100, path, buf, 0, 0, 0)
+
 ## `open` flags: 0 read, 1 create and truncate for writing, 2 create and append.
 fn os_open_flags(mode int) int
     if mode == 0
@@ -1326,14 +1335,18 @@ fn fs_metadata(path str, at str) int
         os_fail_kind(K_NOT_FOUND)
         os_error(path, os_kind(), at)
         return 0
-    fd := os_open(p, 0, 0)
-    if fd < 0
-        os_fail_errno(fd)
-        os_error(path, os_kind(), at)
-        return 0
     buf := os_scratch(OS_TMP)
-    r := os_fstat(fd, buf)
-    os_close(fd)
+    mut r := 0
+    if target() == 3
+        fd := os_open(p, 0, 0)
+        if fd < 0
+            os_fail_errno(fd)
+            os_error(path, os_kind(), at)
+            return 0
+        r = os_fstat(fd, buf)
+        os_close(fd)
+    else
+        r = os_stat(p, buf)
     if r < 0
         os_fail_errno(r)
         os_error(path, os_kind(), at)

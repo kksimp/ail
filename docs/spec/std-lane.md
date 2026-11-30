@@ -66,6 +66,33 @@ caller's call budget); and each lane struct object that was built and kept, with
 struct, passed to a call that stayed a call, returned, or carried across a join). With none it prints that every lane
 value is in a vector register. It changes no code; the exit status is 0, or 1 when the program does not lower. *(ADR 1332)*
 
+**std.lane.14** — *(experimental)* Mutable lists. `I16x16.load_ints(xs List[int], at)` and `I32x8.load_ints` read 16 or 8
+numbers from `at`, each in the lane type's range, else trap; `v.store_ints(mut xs List[int], at)` writes the lanes as
+numbers. `I16x16.load_u8(xs List[u8], at)` reads 32 bytes as 16 little-endian lanes and `v.store_u8(mut xs List[u8], at)`
+writes them. A range not wholly inside the list traps. A weight row that is updated in place per bit uses these.
+*(ADR 1387)*
+
+**std.lane.15** — *(experimental)* `a.mulhi(b)` (two `I16x16`) is the lane-wise `(a * b) >> 16`, arithmetic, the high half of
+the 32-bit product (`vpmulhw`). `a.mulhrs(b)` is `(a * b + 16384) >> 15` (`vpmulhrsw`). `wrapping_sub` keeps the low
+16 bits of each difference and `sat_sub` stops at the `i16` range (`I16x16`, and `I32x8` for the `i32` range). With
+`wrapping_add` and `sat_add` (`std.lane.6`) they give the mixer update `w += (x * err) >> 16`. *(ADR 1387)*
+
+**std.lane.16** — *(experimental)* `wrapping_mul` of two `I16x16` (`vpmullw`) or two `I32x8` (`vpmulld`) keeps the low
+bits of each lane's product. `I32x8.wrapping_sub` and `sat_sub` are as `std.lane.15`. No lane operation traps on
+overflow (`std.lane.6`). Like every body in `std.lane` these are definitions in AIL; the compiler may lower them to one
+instruction, and until it does they are slower (`std.lane.12`). *(ADR 1387)*
+
+```ail rules=std.lane.14,std.lane.15,std.lane.16
+fn main()
+    mut w := [100, -200, 300, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    x := lane.I16x16.splat(-20000)
+    err := lane.I16x16.splat(3000)
+    row := lane.I16x16.load_ints(w, 0)
+    row.wrapping_add(x.mulhi(err)).store_ints(mut w, 0)
+    print(w[0])                                         # -816: 100 + (-20000 * 3000 >> 16)
+    print(lane.I32x8.splat(70000).wrapping_mul(lane.I32x8.splat(70000)).get(0))   # 605032704
+```
+
 ## Examples
 
 ```ail

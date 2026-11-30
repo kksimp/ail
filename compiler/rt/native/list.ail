@@ -78,8 +78,8 @@ fn list_remove_at(xs List[int], i int, size int)
     p := list_addr(xs)
     n := load64(p)
     data := load64(p + 16)
-    for j in i..n - 1
-        list_set_word(data, size, j, list_get_word(data, size, j + 1))
+    # The tail moves down in one block move (ail#1808).
+    copy_list(data + size * i, data + size * (i + 1), size * (n - 1 - i))
     store64(p, n - 1)
 
 ## `xs.insert(i, w)`, the index already checked (`0 <= i <= len`).
@@ -89,10 +89,7 @@ fn list_insert(xs List[int], i int, w int, size int)
     if n == load64(p + 8)
         list_grow(p, size)
     data := load64(p + 16)
-    mut j := n
-    while j > i
-        list_set_word(data, size, j, list_get_word(data, size, j - 1))
-        j -= 1
+    copy_back(data + size * (i + 1), data + size * i, size * (n - i))
     list_set_word(data, size, i, w)
     store64(p, n + 1)
 
