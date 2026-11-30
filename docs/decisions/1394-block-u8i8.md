@@ -35,8 +35,9 @@ today they take the one-token `dot_u8i8` path, so a prompt reads every weight on
   Used where `(g & 31) == 0` and the CPU has VNNI; otherwise the AIL definition.
 - **ARM64.** `rt.vec_blk_u8i8_{1,4,8,16}_mm` (compiler/a64/kernels_dp1.ail): `usdot` (one token, 64 bytes a pass on four accumulators)
   and `sudot` by element (tokens: the weight bytes are the unsigned element, the activations the signed vector), both FEAT_I8MM,
-  so used where `mm_ok()` and `(g & 15) == 0`. The M1 and other cores without I8MM run the AIL definition for now: a `sdot` form
-  (weights xor 0x80, plus 128 times the activation sum) is not written. `Asm.vsudot_elem` is new; it has no encoder golden
+  so used where `mm_ok()` and `(g & 15) == 0`. Cores with `sdot` and no I8MM (the M1) use `rt.vec_blk_u8i8_{1,4,8,16}_dp`: the weights are xor 0x80 (`w - 128`) and the
+  activation sum is a second `sdot` against 0x80 bytes (-128), taken off the first accumulator, so the sum is `sum(w * x)` exactly (twice the
+  `sdot`s of the `usdot` form). `Asm.vsudot_elem` is new; it has no encoder golden
   (no reference assembler here): qemu with `-cpu max` runs the kernel (27 translation blocks hit) with exact sums, and with `AIL_I8MM=0`
   and `-cpu cortex-a76` the AIL definition gives the same integers.
 - **Measured** (x86-64 cloud Xeon, `tools/perfbench/micro/block_u8_mem.ail`, 512 rows of 768 bytes resident, groups of 64): one
