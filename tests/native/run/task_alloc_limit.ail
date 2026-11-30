@@ -1,0 +1,35 @@
+# run.limit.7: `task.limit_alloc(n)` ends the running task with a trap once it has taken about `n`
+# bytes from the allocator; `wait() else` gets `Trapped`, the other tasks and the process go on.
+fn grow() int
+    task.limit_alloc(8000000)
+    mut xs := [0]
+    for i in 0..100000000000
+        xs.push(i)
+    xs.len()
+
+fn small() int
+    task.limit_alloc(50000000)
+    mut xs := [0]
+    for i in 0..1000
+        xs.push(i)
+    xs.len()
+
+fn unlimited() int
+    mut xs := [0]
+    for i in 0..3000000
+        xs.push(i)
+    xs.len()
+
+fn main()
+    a := spawn grow()
+    b := spawn small()
+    c := spawn unlimited()
+    r := a.wait() else err
+        print("rule: {err.rule}")
+        print("message: {err.message}")
+        -1
+    print(r)
+    print(b.wait() else -2)
+    print(c.wait() else -3)
+    d := spawn grow()
+    print(d.wait() else -4)

@@ -445,6 +445,33 @@ fn main()
         xs.push(i)
 ```
 
+**run.limit.7** — *(experimental)* `task.limit_alloc(bytes int)` gives the task that calls it a budget: once the
+allocator has handed the task about `bytes` more (counted in the allocator's refills and large blocks, so a
+little late, by at most a few KiB per size class, and bytes the task frees again are not given back), the task
+traps with `trap[run.limit.7]` the next time it allocates and the allocator is free to stop it. The trap is
+the task's outcome, as any trap in a task is (`err.trap.2`, `conc.task.6`): `t.wait() else` gets
+`Trapped(rule: "run.limit.7", message)`, other tasks go on, the task's memory is the collector's again, and an
+uncaught `wait()?` ends the program as for any trapped task. The budget is the calling task's: a task started by
+it, and the chunks of its `par for` loops, take no part in it. `bytes` of 0 or less lifts the budget, and the
+main task cannot have one (its limit is `--max-memory`, `run.limit.2`): the call traps. Without a budget a task is
+only limited by `--max-memory` and the system, as before. *(ADR 1401)*
+
+```ail rules=run.limit.7
+fn grow() int
+    task.limit_alloc(1000000)
+    mut xs := [0]
+    for i in 0..100000000
+        xs.push(i)
+    xs.len()
+
+fn main()
+    t := spawn grow()
+    r := t.wait() else err
+        print(err.rule)         # run.limit.7
+        -1
+    print(r)                    # -1
+```
+
 ## Probes
 
 **probe.run.1** — `ail run --at FILE:LINE --show a,b [FILE]` prints, on standard
