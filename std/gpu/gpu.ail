@@ -9,6 +9,7 @@
 ## and selector, so the six-integer limit of `ffi.decl.3` is never hit. A
 ## `MTLSize` is 24 bytes and so travels by reference on arm64.
 use std.mem
+use std.env
 
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "ail:rt" fn gpu_vec_sync() int
@@ -28,12 +29,17 @@ pub struct Device
     dev int
     queue int
     label str
+    ## The Vulkan state block (std.gpu.22); 0 on Metal.
+    vk int
 
 ## A block of shared memory both the CPU and the GPU see (std.gpu.3).
 pub struct Buffer
     obj int
     base int
     size int
+    ## Vulkan only (std.gpu.22): the device memory, and the `VkDevice` (0 for a Metal buffer).
+    vmem int
+    dev int
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -41,6 +47,11 @@ pub struct Pipeline
     func int
     pso int
     width int
+    ## Vulkan only (std.gpu.22): the pipeline layout, the buffers and constants it takes, and the `VkDevice` (0 for Metal).
+    layout int = 0
+    nbufs int = 0
+    nconsts int = 0
+    dev int = 0
 
 ## The address of `p` as an integer.
 fn addr_of(p *u8) int
@@ -144,7 +155,9 @@ fn has_target_metal() bool
 ## there is no Metal.
 pub fn open() Device ! GpuError
     if not has_target_metal()
-        return GpuError(why: "std.gpu.1: Metal is only available on macOS")
+        if fs.exists("/proc/self")
+            return vk_open()
+        return GpuError(why: "std.gpu.1: Metal is only available on macOS, Vulkan on Linux")
     unsafe
         dev := MTLCreateSystemDefaultDevice()
         if dev == 0
@@ -152,7 +165,12 @@ pub fn open() Device ! GpuError
         queue := msg0(dev, "newCommandQueue")
         if queue == 0
             return GpuError(why: "std.gpu.1: cannot make a command queue")
-        Device(dev: dev, queue: queue, label: text_of(msg0(dev, "name")))
+        Device(dev: dev, queue: queue, label: text_of(msg0(dev, "name")), vk: 0)
+
+## Opens the Vulkan device explicitly, on any host that has a Vulkan loader (`libvulkan.so.1`; on macOS a link to MoltenVK in
+## the directory `AIL_VULKAN_DIR`, with `DYLD_LIBRARY_PATH` naming it), for comparing it with Metal (std.gpu.22).
+pub fn open_vulkan() Device ! GpuError
+    vk_open()
 
 ## The device's name, such as `Apple M1` (std.gpu.1).
 pub fn Device.name(self) str
@@ -162,6 +180,8 @@ pub fn Device.name(self) str
 pub fn Device.buffer(self, size int) Buffer ! GpuError
     if size <= 0
         return GpuError(why: "std.gpu.3: a buffer needs a positive size")
+    if self.vk != 0
+        return self.vk_buffer(size)
     unsafe
         obj := msg2(self.dev, "newBufferWithLength:options:", size, 0)
         if obj == 0
@@ -169,7 +189,7 @@ pub fn Device.buffer(self, size int) Buffer ! GpuError
         # Metal returns the memory zeroed, and it is not the program's own (`std.mem`) memory, so it
         # is never touched through a checked pointer: a recycled address can sit in a freed block's range.
         base := msg0(obj, "contents")
-        Buffer(obj: obj, base: base, size: size)
+        Buffer(obj: obj, base: base, size: size, vmem: 0, dev: 0)
 
 ## The size of the buffer in bytes (std.gpu.3).
 pub fn Buffer.size(self) int
@@ -178,6 +198,10 @@ pub fn Buffer.size(self) int
 ## Releases the buffer; it is not used afterwards (std.gpu.3).
 pub fn Buffer.release(self)
     unsafe
+        if self.dev != 0
+            vkDestroyBuffer(self.dev, self.obj, 0)
+            vkFreeMemory(self.dev, self.vmem, 0)
+            return
         msg0(self.obj, "release")
 
 ## Copies `xs` into the buffer from its start.
@@ -186,23 +210,31 @@ fn Buffer.put(self, xs List[u8])
         tmp := mem.alloc(xs.len(), 0.to_u8())
         for i in 0..xs.len()
             tmp.offset(i).write(xs[i])
-        memcpy(self.base, addr_of(tmp), xs.len())
+        copy_in(self.dev != 0, self.base, addr_of(tmp), xs.len())
         mem.free(tmp)
 
+## Copies `n` bytes to `dst`: by `memcpy` into Metal memory, by `vk_copy` where the host is Vulkan (no libc call).
+fn copy_in(vk bool, dst int, src int, n int)
+    unsafe
+        if vk
+            vk_copy(dst, src, n)
+        else
+            memcpy(dst, src, n)
+
 ## `n` bytes at the address `base`.
-fn copy_out(base int, n int) bytes
+fn copy_out(vk bool, base int, n int) bytes
     mut xs := List[u8]()
     unsafe
         tmp := mem.alloc(n, 0.to_u8())
-        memcpy(addr_of(tmp), base, n)
+        copy_in(vk, addr_of(tmp), base, n)
         for i in 0..n
             xs.push(tmp.offset(i).read())
         mem.free(tmp)
     bytes.from_list(xs)
 
-## The first `n` bytes of the buffer.
-fn Buffer.take(self, n int) bytes
-    copy_out(self.base, n)
+## The first `n` bytes of the buffer (std.gpu.10).
+pub fn Buffer.take(self, n int) bytes
+    copy_out(self.dev != 0, self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
 ## (std.gpu.3). Traps when they do not fit.
@@ -238,6 +270,8 @@ pub fn Buffer.read_i32(self, n int) List[int]
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
 ## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
+    if self.vk != 0
+        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan; use `Device.spirv_pipeline` or a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
         src := ns_string(source)
@@ -260,11 +294,26 @@ pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
             mem.free(err)
             return GpuError(why: "std.gpu.4: {text}")
         mem.free(err)
-        Pipeline(lib: lib, func: func, pso: pso, width: msg0(pso, "maxTotalThreadsPerThreadgroup"))
+        Pipeline(
+            lib: lib,
+            func: func,
+            pso: pso,
+            width: msg0(pso, "maxTotalThreadsPerThreadgroup"),
+            layout: 0,
+            nbufs: 0,
+            nconsts: 0,
+            dev: 0,
+        )
 
 ## Releases the pipeline (std.gpu.4).
 pub fn Pipeline.release(self)
     unsafe
+        if self.dev != 0
+            vkDestroyPipeline(self.dev, self.pso, 0)
+            vkDestroyPipelineLayout(self.dev, self.layout, 0)
+            vkDestroyDescriptorSetLayout(self.dev, self.func, 0)
+            vkDestroyShaderModule(self.dev, self.lib, 0)
+            return
         msg0(self.pso, "release")
         msg0(self.func, "release")
         msg0(self.lib, "release")
@@ -276,9 +325,11 @@ pub struct Job
     pub bufs List[Buffer]
     pub consts List[int]
     pub n int
+    ## Threads in a threadgroup; 0 is the widest the pipeline allows up to `n` (std.gpu.10).
+    pub tg int = 0
 
 ## Encodes one dispatch of `p` into `cmd` (a command buffer), after the dispatches already there.
-fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int], n int)
+fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int], n int, tg int)
     unsafe
         enc := msg0(cmd, "computeCommandEncoder")
         msg1(enc, "setComputePipelineState:", p.pso)
@@ -294,7 +345,10 @@ fn Device.encode(self, cmd int, p Pipeline, bufs List[Buffer], consts List[int],
         grid.offset(1).write(1)
         grid.offset(2).write(1)
         group := mem.alloc(3, 0)
-        group.write(p.width.min(n))
+        mut gw := p.width.min(n)
+        if tg > 0
+            gw = tg
+        group.write(gw)
         group.offset(1).write(1)
         group.offset(2).write(1)
         msg2(enc, "dispatchThreads:threadsPerThreadgroup:", addr_int(grid), addr_int(group))
@@ -318,20 +372,26 @@ fn Device.finish(self, cmd int) ! GpuError
 pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) ! GpuError
     if n <= 0
         return
+    if self.vk != 0
+        return self.vk_run([Job(p: p, bufs: bufs, consts: consts, n: n)])
     unsafe
         cmd := msg0(self.queue, "commandBuffer")
-        self.encode(cmd, p, bufs, consts, n)
+        self.encode(cmd, p, bufs, consts, n, 0)
         self.finish(cmd)?
 
 ## Runs every job of `jobs` in order in one command buffer and waits once (std.gpu.7). A dispatch sees what
 ## the ones before it wrote. A job of no threads is skipped.
 pub fn Device.run_all(self, jobs List[Job]) ! GpuError
+    if self.vk != 0
+        return self.vk_run(jobs)
     unsafe
         cmd := msg0(self.queue, "commandBuffer")
         mut some := false
         for j in jobs
             if j.n > 0
-                self.encode(cmd, j.p, j.bufs, j.consts, j.n)
+                if j.tg > j.p.width
+                    return GpuError(why: "std.gpu.10: a threadgroup of {j.tg} threads, but the pipeline allows {j.p.width}")
+                self.encode(cmd, j.p, j.bufs, j.consts, j.n, j.tg)
                 some = true
         if not some
             return
@@ -385,7 +445,7 @@ pub fn Vec.to_list(self) List[float]
     unsafe
         base := gpu_vec_ptr(self.dev)
         assert(base != 0, "std.gpu.8: the queued kernels did not complete")
-        b := copy_out(base, self.n * 4)
+        b := copy_out(false, base, self.n * 4)
         mut out := []
         for i in 0..self.n
             out.push(b.f32_le(i * 4))
@@ -427,7 +487,7 @@ pub fn Device.upload(self, data bytes) Buffer ! GpuError
                     if p < n
                         v = v.bit_or(data.u8(p).shl(8 * t))
                 tmp.offset(j).write(v)
-            memcpy(b.base + at, addr_int(tmp), m)
+            copy_in(b.dev != 0, b.base + at, addr_int(tmp), m)
             at += m
         mem.free(tmp)
     b
@@ -448,11 +508,17 @@ pub fn u4i8_job(
     r1 int,
     tw int,
 ) Job
+    assert(
+        p.dev == 0 or (rb % 4 == 0 and g % 4 == 0),
+        "std.gpu.22: the Vulkan kernel needs `rb` and `g` to be multiples of 4",
+    )
     groups := rb / g
     Job(p: p, bufs: [w, xt, out], consts: [rb, g, r0, groups, tw], n: (r1 - r0) * groups * tw)
 
 ## The pipeline of the `block_u4i8` kernel (std.gpu.9).
 pub fn Device.u4i8_pipeline(self) Pipeline ! GpuError
+    if self.vk != 0
+        return self.vk_pipeline(spv_u4i8(), 3, 5)
     self.pipeline(U4I8_MSL, "u4i8")
 
 ## The first `n` 32-bit integers of the buffer, as the sums a kernel wrote (std.gpu.9).
@@ -464,6 +530,8 @@ U4I8_1_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int dot4(
 ## The pipeline of the one-lane `block_u4i8` kernel (std.gpu.9): 16-byte loads, for `tw` 1 and a `g` that is a multiple of 16
 ## (and so `rb`); use it with `gpu.u4i8_job` in place of `Device.u4i8_pipeline` there.
 pub fn Device.u4i8_pipeline_1(self) Pipeline ! GpuError
+    if self.vk != 0
+        return self.u4i8_pipeline()
     self.pipeline(U4I8_1_MSL, "u4i8_1")
 
 ## The kernel of `Device.u4i8_pipeline_simd` (std.gpu.9): one SIMD group of 32 threads for one row, one lane for one 16-byte
@@ -474,11 +542,2821 @@ U4I8_SIMD_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int do
 ## The pipeline of the SIMD-group `block_u4i8` kernel for one lane (std.gpu.9), to run with `gpu.u4i8_simd_job`: `tw` 1,
 ## `g` a power of two from 16 to 512 (so `rb` is a multiple of 16).
 pub fn Device.u4i8_pipeline_simd(self) Pipeline ! GpuError
+    if self.vk != 0
+        return self.u4i8_pipeline()
     self.pipeline(U4I8_SIMD_MSL, "u4i8_simd")
 
 ## The dispatch of `Device.u4i8_pipeline_simd` (std.gpu.9): the arguments of `gpu.u4i8_job` with `tw` 1; one SIMD group a row.
 pub fn u4i8_simd_job(p Pipeline, w Buffer, xt Buffer, out Buffer, rb int, g int, r0 int, r1 int) Job
+    if p.dev != 0
+        return u4i8_job(p, w, xt, out, rb, g, r0, r1, 1)
     Job(p: p, bufs: [w, xt, out], consts: [rb, g, r0, rb / g, 1], n: (r1 - r0) * 32)
+
+## The SPIR-V module of the `block_u4i8` kernel (std.gpu.22), as the Vulkan host loads it; for tools that check or disassemble it.
+pub fn u4i8_spirv() bytes
+    spv_bytes(spv_u4i8())
+
+## std.gpu SPIR-V emitter (spec std.gpu.22, ADR 1354): the integer kernel of `block_u4i8` as a SPIR-V
+## 1.3 compute module built in AIL, so the Vulkan host needs no shader compiler (the product has no external one).
+## A module is made of word lists, one per section; `Spv.ins` writes one instruction (`length << 16 | opcode`, then
+## its operands) and `Spv.id` hands out the next result id. Only the opcodes this kernel uses are named here.
+
+SPV_OP_EXT_IMPORT := 11
+SPV_OP_EXT_INST := 12
+SPV_OP_MEMORY_MODEL := 14
+SPV_OP_ENTRY_POINT := 15
+SPV_OP_EXECUTION_MODE := 16
+SPV_OP_CAPABILITY := 17
+SPV_OP_TYPE_VOID := 19
+SPV_OP_TYPE_BOOL := 20
+SPV_OP_TYPE_INT := 21
+SPV_OP_TYPE_FLOAT := 22
+SPV_OP_TYPE_VECTOR := 23
+SPV_OP_TYPE_ARRAY := 28
+SPV_OP_TYPE_RUNTIME_ARRAY := 29
+SPV_OP_TYPE_STRUCT := 30
+SPV_OP_TYPE_POINTER := 32
+SPV_OP_TYPE_FUNCTION := 33
+SPV_OP_CONSTANT := 43
+SPV_OP_FUNCTION := 54
+SPV_OP_FUNCTION_END := 56
+SPV_OP_VARIABLE := 59
+SPV_OP_LOAD := 61
+SPV_OP_STORE := 62
+SPV_OP_ACCESS_CHAIN := 65
+SPV_OP_DECORATE := 71
+SPV_OP_MEMBER_DECORATE := 72
+SPV_OP_COMPOSITE_CONSTRUCT := 80
+SPV_OP_COMPOSITE_EXTRACT := 81
+SPV_OP_CONVERT_F_TO_S := 110
+SPV_OP_CONVERT_S_TO_F := 111
+SPV_OP_CONVERT_U_TO_F := 112
+SPV_OP_U_CONVERT := 113
+SPV_OP_F_CONVERT := 115
+SPV_OP_BITCAST := 124
+SPV_OP_F_NEGATE := 127
+SPV_OP_IADD := 128
+SPV_OP_FADD := 129
+SPV_OP_ISUB := 130
+SPV_OP_FSUB := 131
+SPV_OP_IMUL := 132
+SPV_OP_FMUL := 133
+SPV_OP_UDIV := 134
+SPV_OP_FDIV := 136
+SPV_OP_UMOD := 137
+SPV_OP_IS_NAN := 156
+SPV_OP_LOGICAL_OR := 166
+SPV_OP_LOGICAL_AND := 167
+SPV_OP_LOGICAL_NOT := 168
+SPV_OP_SELECT := 169
+SPV_OP_IEQUAL := 170
+SPV_OP_INOT_EQUAL := 171
+SPV_OP_UGREATER := 172
+SPV_OP_UGREATER_EQUAL := 174
+SPV_OP_ULESS_THAN := 176
+SPV_OP_ULESS_EQUAL := 178
+SPV_OP_FORD_LESS := 184
+SPV_OP_FORD_GREATER := 186
+SPV_OP_FORD_LESS_EQUAL := 188
+SPV_OP_SHIFT_RIGHT_LOGICAL := 194
+SPV_OP_SHIFT_LEFT_LOGICAL := 196
+SPV_OP_BITWISE_OR := 197
+SPV_OP_BITWISE_AND := 199
+SPV_OP_NOT := 200
+SPV_OP_BIT_FIELD_S_EXTRACT := 202
+SPV_OP_BIT_FIELD_U_EXTRACT := 203
+SPV_OP_CONTROL_BARRIER := 224
+SPV_OP_ATOMIC_AND := 240
+SPV_OP_ATOMIC_OR := 241
+SPV_OP_PHI := 245
+SPV_OP_LOOP_MERGE := 246
+SPV_OP_SELECTION_MERGE := 247
+SPV_OP_LABEL := 248
+SPV_OP_BRANCH := 249
+SPV_OP_BRANCH_COND := 250
+SPV_OP_RETURN := 253
+## GLSL.std.450 instructions used by the decode kernels.
+SPV_GL_FLOOR := 8
+SPV_GL_CEIL := 9
+SPV_GL_SQRT := 31
+## Buffer element kinds of a kernel: 32-bit unsigned words, 32-bit integers, binary64.
+SPV_KU := 0
+SPV_KI := 1
+SPV_KD := 2
+
+## A module under construction: the next free id, the instruction words of each section (`fhead` the function's first
+## block label, `vars` its local variables, which SPIR-V wants at the top of that block), and the ids the kernels share:
+## the scalar types (`td`, `tl`, `v2` made when first asked for), the pointer types, constants made once (`cm` keyed by
+## type and 32-bit value, `dm` by 64-bit value) and the buffer block types of each element kind (`bp`, `ep`).
+struct Spv
+    next int
+    head List[int]
+    deco List[int]
+    glob List[int]
+    fhead List[int]
+    vars List[int]
+    code List[int]
+    cm Map[int, int]
+    dm Map[int, int]
+    bp Map[int, int]
+    ep Map[int, int]
+    pf Map[int, int]
+    pw Map[int, int]
+    tu int
+    ti int
+    tb int
+    tl int
+    td int
+    v2 int
+    ext int
+    psb_u int
+    psb_i int
+    u0 int
+    soft bool = false
+    funcs List[int] = []
+    lib Map[int, int] = Map[int, int]()
+    fm Map[str, int] = Map[str, int]()
+
+fn spv_new() Spv
+    Spv(
+        next: 1,
+        head: [],
+        deco: [],
+        glob: [],
+        fhead: [],
+        vars: [],
+        code: [],
+        cm: Map[int, int](),
+        dm: Map[int, int](),
+        bp: Map[int, int](),
+        ep: Map[int, int](),
+        pf: Map[int, int](),
+        pw: Map[int, int](),
+        tu: 0,
+        ti: 0,
+        tb: 0,
+        tl: 0,
+        td: 0,
+        v2: 0,
+        ext: 0,
+        psb_u: 0,
+        psb_i: 0,
+        u0: 0,
+    )
+
+## A module under construction that does its binary64 in software when `soft` (no `Float64` or `Int64`).
+fn spv_new_s(soft bool) Spv
+    mut m := spv_new()
+    m.soft = soft
+    m
+
+## A fresh result id.
+fn Spv.id(mut self) int
+    r := self.next
+    self.next += 1
+    r
+
+## The words of an instruction: `(1 + operands) << 16 | op`, then the operands.
+fn spv_words(op int, args List[int]) List[int]
+    mut w := [(args.len() + 1).shl(16).bit_or(op)]
+    w.extend(args)
+    w
+
+fn Spv.h(mut self, op int, args List[int])
+    self.head.extend(spv_words(op, args))
+
+fn Spv.d(mut self, op int, args List[int])
+    self.deco.extend(spv_words(op, args))
+
+fn Spv.g(mut self, op int, args List[int])
+    self.glob.extend(spv_words(op, args))
+
+fn Spv.c(mut self, op int, args List[int])
+    self.code.extend(spv_words(op, args))
+
+## A function-body instruction with a result: `op type result operands..`; returns the result id.
+fn Spv.r(mut self, op int, ty int, args List[int]) int
+    id := self.id()
+    mut a := [ty, id]
+    a.extend(args)
+    self.c(op, a)
+    id
+
+## A 32-bit constant of type `ty`, made once.
+fn Spv.const(mut self, ty int, v int) int
+    key := ty.shl(32).bit_or(v.bit_and(4294967295))
+    if self.cm.contains(key)
+        return self.cm[key]
+    id := self.id()
+    self.g(SPV_OP_CONSTANT, [ty, id, v.bit_and(4294967295)])
+    self.cm[key] = id
+    id
+
+## The `uint` constant `v`.
+fn Spv.cu(mut self, v int) int
+    self.const(self.tu, v)
+
+## The `int` constant `v`.
+fn Spv.ci(mut self, v int) int
+    self.const(self.ti, v)
+
+fn Spv.add(mut self, ty int, a int, b int) int
+    self.r(SPV_OP_IADD, ty, [a, b])
+
+fn Spv.mul(mut self, ty int, a int, b int) int
+    self.r(SPV_OP_IMUL, ty, [a, b])
+
+## The `uint` bits `off .. off + cnt` of `base` (constants).
+fn Spv.ux(mut self, base int, off int, cnt int) int
+    o := self.cu(off)
+    c := self.cu(cnt)
+    self.r(SPV_OP_BIT_FIELD_U_EXTRACT, self.tu, [base, o, c])
+
+## The signed `int` bits `off .. off + cnt` of the `int` `base`.
+fn Spv.sx(mut self, base int, off int, cnt int) int
+    o := self.cu(off)
+    c := self.cu(cnt)
+    self.r(SPV_OP_BIT_FIELD_S_EXTRACT, self.ti, [base, o, c])
+
+## `uint` as `int`, same bits.
+fn Spv.bi(mut self, x int) int
+    self.r(SPV_OP_BITCAST, self.ti, [x])
+
+## Word `idx` of the buffer variable `v` of `uint` words.
+fn Spv.ldw(mut self, v int, idx int) int
+    p := self.r(SPV_OP_ACCESS_CHAIN, self.psb_u, [v, self.u0, idx])
+    self.r(SPV_OP_LOAD, self.tu, [p])
+
+## Half-word `h` (a `uint` index) of the buffer `v`, as a `uint`.
+fn Spv.half(mut self, v int, h int) int
+    w := self.ldw(v, self.r(SPV_OP_SHIFT_RIGHT_LOGICAL, self.tu, [h, self.cu(1)]))
+    sh := self.mul(self.tu, self.r(SPV_OP_BITWISE_AND, self.tu, [h, self.cu(1)]), self.cu(16))
+    self.r(SPV_OP_BIT_FIELD_U_EXTRACT, self.tu, [w, sh, self.cu(16)])
+
+## The 64-bit types, made when first used (they need the `Float64` and `Int64` capabilities, which `spv_begin` declares for
+## a kernel with a binary64 buffer).
+fn Spv.tyd(mut self) int
+    if self.soft
+        return self.tyv2()
+    if self.td == 0
+        self.td = self.id()
+        self.g(SPV_OP_TYPE_FLOAT, [self.td, 64])
+    self.td
+
+fn Spv.tyl(mut self) int
+    if self.soft
+        return self.tyv2()
+    if self.tl == 0
+        self.tl = self.id()
+        self.g(SPV_OP_TYPE_INT, [self.tl, 64, 0])
+    self.tl
+
+fn Spv.tyv2(mut self) int
+    if self.v2 == 0
+        self.v2 = self.id()
+        self.g(SPV_OP_TYPE_VECTOR, [self.v2, self.tu, 2])
+    self.v2
+
+## The element type of buffer kind `kind`.
+fn Spv.elem(mut self, kind int) int
+    if kind == SPV_KU
+        return self.tu
+    if kind == SPV_KI
+        return self.ti
+    self.tyd()
+
+## A 64-bit constant of type `ty` with the bits `v`.
+fn Spv.const64(mut self, ty int, v int) int
+    key := v.bit_xor(ty.shl(56))
+    if self.dm.contains(key)
+        return self.dm[key]
+    id := self.id()
+    if self.soft
+        self.g(SPV_OP_CONSTANT_COMPOSITE, [
+            ty,
+            id,
+            self.cu(v.bit_and(4294967295)),
+            self.cu(v.shr(32).bit_and(4294967295)),
+        ])
+        self.dm[key] = id
+        return id
+    self.g(SPV_OP_CONSTANT, [ty, id, v.bit_and(4294967295), v.shr(32).bit_and(4294967295)])
+    self.dm[key] = id
+    id
+
+## The `double` with the bits `v`.
+fn Spv.cd(mut self, v int) int
+    self.const64(self.tyd(), v)
+
+## The `ulong` constant `v`.
+fn Spv.cl(mut self, v int) int
+    self.const64(self.tyl(), v)
+
+## The single-precision type, made when first used.
+fn Spv.tyf(mut self) int
+    if not self.dm.contains(-7)
+        id := self.id()
+        self.g(SPV_OP_TYPE_FLOAT, [id, 32])
+        self.dm[-7] = id
+    self.dm[-7]
+
+## A binary64 operation that must round alone: `NoContraction` keeps a device from fusing a multiply into an add.
+fn Spv.fop(mut self, op int, a int, b int) int
+    r := self.r(op, self.tyd(), [a, b])
+    self.d(SPV_OP_DECORATE, [r, 42])
+    r
+
+fn Spv.dadd(mut self, a int, b int) int
+    if self.soft
+        return self.sf2(SPV_SF_ADD, a, b)
+    self.fop(SPV_OP_FADD, a, b)
+
+fn Spv.dsub(mut self, a int, b int) int
+    if self.soft
+        return self.sf2(SPV_SF_ADD, a, self.dneg(b))
+    self.fop(SPV_OP_FSUB, a, b)
+
+fn Spv.dmul(mut self, a int, b int) int
+    if self.soft
+        return self.sf2(SPV_SF_MUL, a, b)
+    self.fop(SPV_OP_FMUL, a, b)
+
+fn Spv.ddiv(mut self, a int, b int) int
+    if self.soft
+        return self.sf2(SPV_SF_DIV, a, b)
+    self.fop(SPV_OP_FDIV, a, b)
+
+fn Spv.dneg(mut self, a int) int
+    if self.soft
+        return self.mk(self.xl(a), self.u(SPV_OP_BITWISE_XOR, self.xh(a), self.cu(2147483648)))
+    self.r(SPV_OP_F_NEGATE, self.tyd(), [a])
+
+## A GLSL.std.450 instruction on binary64 operands.
+fn Spv.dext(mut self, op int, args List[int]) int
+    if self.soft
+        x := args[0]
+        if op == 4
+            return self.mk(self.xl(x), self.u(SPV_OP_BITWISE_AND, self.xh(x), self.cu(2147483647)))
+        if op == SPV_GL_FLOOR
+            return self.sf1(SPV_SF_FLOOR, x)
+        if op == SPV_GL_CEIL
+            return self.dneg(self.sf1(SPV_SF_FLOOR, self.dneg(x)))
+        return self.sf1(SPV_SF_SQRT, x)
+    mut a := [self.ext, op]
+    a.extend(args)
+    self.r(SPV_OP_EXT_INST, self.tyd(), a)
+
+fn Spv.dlt(mut self, a int, b int) int
+    if self.soft
+        return self.sf_lt(a, b)
+    self.r(SPV_OP_FORD_LESS, self.tb, [a, b])
+
+fn Spv.dgt(mut self, a int, b int) int
+    if self.soft
+        return self.sf_lt(b, a)
+    self.r(SPV_OP_FORD_GREATER, self.tb, [a, b])
+
+fn Spv.dle(mut self, a int, b int) int
+    if self.soft
+        nn := self.lnot(self.lor(self.s_isnan(a), self.s_isnan(b)))
+        return self.land(nn, self.lnot(self.sf_lt(b, a)))
+    self.r(SPV_OP_FORD_LESS_EQUAL, self.tb, [a, b])
+
+fn Spv.sel(mut self, ty int, c int, a int, b int) int
+    if self.v2 != 0
+        if ty == self.v2
+            lo := self.r(SPV_OP_SELECT, self.tu, [c, self.xl(a), self.xl(b)])
+            hi := self.r(SPV_OP_SELECT, self.tu, [c, self.xh(a), self.xh(b)])
+            return self.mk(lo, hi)
+    self.r(SPV_OP_SELECT, ty, [c, a, b])
+
+## The binary64 bits of a `ulong` as a `double`, and back.
+fn Spv.l2d(mut self, x int) int
+    if self.soft
+        return x
+    self.r(SPV_OP_BITCAST, self.tyd(), [x])
+
+fn Spv.d2l(mut self, x int) int
+    if self.soft
+        return x
+    self.r(SPV_OP_BITCAST, self.tyl(), [x])
+
+## The `double` with the low and high words `lo` and `hi` (`uint` ids).
+fn Spv.dbits(mut self, lo int, hi int) int
+    v := self.r(SPV_OP_COMPOSITE_CONSTRUCT, self.tyv2(), [lo, hi])
+    if self.soft
+        return v
+    self.r(SPV_OP_BITCAST, self.tyd(), [v])
+
+## Whether the `double` `x` is NaN; its integer part as an `int` (`|x|` below 2^31); the `double` of a `uint` and of an `int`.
+fn Spv.d_isnan(mut self, x int) int
+    if self.soft
+        return self.s_isnan(x)
+    self.r(SPV_OP_IS_NAN, self.tb, [x])
+
+fn Spv.d_to_i32(mut self, x int) int
+    if self.soft
+        return self.bi(self.xl(self.sf1(SPV_SF_TO_I64, x)))
+    self.r(SPV_OP_CONVERT_F_TO_S, self.ti, [x])
+
+fn Spv.d_from_u32(mut self, x int) int
+    if self.soft
+        return self.sf1(SPV_SF_FROM_I64, self.mk(x, self.u0))
+    self.r(SPV_OP_CONVERT_U_TO_F, self.tyd(), [x])
+
+fn Spv.d_from_i32(mut self, x int) int
+    if self.soft
+        return self.sf1(SPV_SF_FROM_I64, self.psext(x))
+    self.r(SPV_OP_CONVERT_S_TO_F, self.tyd(), [x])
+
+## The pointer to element `idx` of the buffer variable `v` of kind `kind`.
+fn Spv.bptr(mut self, kind int, v int, idx int) int
+    self.r(SPV_OP_ACCESS_CHAIN, self.ep[kind], [v, self.u0, idx])
+
+fn Spv.bld(mut self, kind int, v int, idx int) int
+    p := self.bptr(kind, v, idx)
+    self.r(SPV_OP_LOAD, self.elem(kind), [p])
+
+fn Spv.bst(mut self, kind int, v int, idx int, x int)
+    p := self.bptr(kind, v, idx)
+    self.c(SPV_OP_STORE, [p, x])
+
+## A function-local variable of type `ty` (`pointer Function ty` made once).
+fn Spv.var(mut self, ty int) int
+    key := ty
+    if not self.pf.contains(key)
+        pt := self.id()
+        self.g(SPV_OP_TYPE_POINTER, [pt, 7, ty])
+        self.pf[key] = pt
+    v := self.id()
+    self.vars.extend(spv_words(SPV_OP_VARIABLE, [self.pf[key], v, 7]))
+    v
+
+fn Spv.vld(mut self, ty int, v int) int
+    self.r(SPV_OP_LOAD, ty, [v])
+
+fn Spv.vst(mut self, v int, x int)
+    self.c(SPV_OP_STORE, [v, x])
+
+## A workgroup array of `n` elements of buffer kind `kind`; returns the variable.
+fn Spv.shared(mut self, kind int, n int) int
+    et := self.elem(kind)
+    at := self.id()
+    self.g(SPV_OP_TYPE_ARRAY, [at, et, self.cu(n)])
+    pt := self.id()
+    self.g(SPV_OP_TYPE_POINTER, [pt, 4, at])
+    v := self.id()
+    self.g(SPV_OP_VARIABLE, [pt, v, 4])
+    ept := self.id()
+    self.g(SPV_OP_TYPE_POINTER, [ept, 4, et])
+    self.pw[v] = ept
+    v
+
+fn Spv.sld(mut self, kind int, v int, idx int) int
+    p := self.r(SPV_OP_ACCESS_CHAIN, self.pw[v], [v, idx])
+    self.r(SPV_OP_LOAD, self.elem(kind), [p])
+
+fn Spv.sst(mut self, v int, idx int, x int)
+    p := self.r(SPV_OP_ACCESS_CHAIN, self.pw[v], [v, idx])
+    self.c(SPV_OP_STORE, [p, x])
+
+## A workgroup barrier that also orders the workgroup's reads and writes of storage buffers.
+fn Spv.barrier(mut self)
+    self.c(SPV_OP_CONTROL_BARRIER, [self.cu(2), self.cu(2), self.cu(328)])
+
+## A `for` loop under construction: the loop variable `iv`, its value `cur` for this pass, the continue and merge labels.
+struct Lp
+    header int
+    iv int
+    cur int
+    cont int
+    merge int
+    ty int
+
+## Opens `for v in init..lim` over `uint` (`ty` the `uint` type) or `int`: `lt` is the unsigned or signed less-than.
+fn Spv.loop_start(mut self, ty int, init int, lim int) Lp
+    iv := self.var(ty)
+    self.vst(iv, init)
+    header := self.id()
+    body := self.id()
+    cont := self.id()
+    merge := self.id()
+    test := self.id()
+    self.c(SPV_OP_BRANCH, [header])
+    self.c(SPV_OP_LABEL, [header])
+    self.c(SPV_OP_LOOP_MERGE, [merge, cont, 0])
+    self.c(SPV_OP_BRANCH, [test])
+    self.c(SPV_OP_LABEL, [test])
+    cur := self.vld(ty, iv)
+    op := if ty == self.tu then SPV_OP_ULESS_THAN else 177
+    more := self.r(op, self.tb, [cur, lim])
+    self.c(SPV_OP_BRANCH_COND, [more, body, merge])
+    self.c(SPV_OP_LABEL, [body])
+    Lp(header: header, iv: iv, cur: cur, cont: cont, merge: merge, ty: ty)
+
+## Closes the loop, adding `step` to its variable.
+fn Spv.loop_end(mut self, lp Lp, step int)
+    self.c(SPV_OP_BRANCH, [lp.cont])
+    self.c(SPV_OP_LABEL, [lp.cont])
+    x := self.vld(lp.ty, lp.iv)
+    nx := self.add(lp.ty, x, step)
+    self.vst(lp.iv, nx)
+    self.c(SPV_OP_BRANCH, [lp.header])
+    self.c(SPV_OP_LABEL, [lp.merge])
+
+## An `if` without `else`: the merge label.
+fn Spv.if_start(mut self, cond int) int
+    thn := self.id()
+    merge := self.id()
+    self.c(SPV_OP_SELECTION_MERGE, [merge, 0])
+    self.c(SPV_OP_BRANCH_COND, [cond, thn, merge])
+    self.c(SPV_OP_LABEL, [thn])
+    merge
+
+fn Spv.if_end(mut self, merge int)
+    self.c(SPV_OP_BRANCH, [merge])
+    self.c(SPV_OP_LABEL, [merge])
+
+## An `if`/`else`: returns `[else label, merge label]`; the `then` code follows, then `if_else`, the `else` code, `if_end`.
+fn Spv.if_else_start(mut self, cond int) List[int]
+    thn := self.id()
+    els := self.id()
+    merge := self.id()
+    self.c(SPV_OP_SELECTION_MERGE, [merge, 0])
+    self.c(SPV_OP_BRANCH_COND, [cond, thn, els])
+    self.c(SPV_OP_LABEL, [thn])
+    [els, merge]
+
+fn Spv.if_else(mut self, ids List[int])
+    self.c(SPV_OP_BRANCH, [ids[1]])
+    self.c(SPV_OP_LABEL, [ids[0]])
+
+## What a kernel's body needs after `spv_begin`: the thread number `i` (`workgroup * local + lid`), the thread's place in
+## its workgroup `lid` and the workgroup number `gid`, the `pc` members loaded (the last is the thread count), the buffer
+## variables in binding order (`wvar`, `xvar`, `ovar` are the first three), the label `body` of the block that runs for a
+## thread inside the count, and `done`.
+struct Sk
+    i int
+    lid int
+    gid int
+    pcs List[int]
+    vars List[int]
+    wvar int
+    xvar int
+    ovar int
+    body int
+    done int
+
+## ---- Soft binary64 (std.gpu.22): the decode ops for a device without `shaderFloat64` or `shaderInt64`, in 32-bit integer math
+## only. A binary64 value (and a 64-bit integer) is a `uvec2`, low word first; tools/gpu/msl/sf64.h is the model, step
+## for step, so the bits are the CPU's. Each operation is a SPIR-V function built once and called.
+
+SPV_OP_CONSTANT_COMPOSITE := 44
+SPV_OP_FUNCTION_PARAMETER := 55
+SPV_OP_FUNCTION_CALL := 57
+SPV_OP_U_MUL_EXTENDED := 151
+SPV_OP_SHIFT_RIGHT_ARITH := 195
+SPV_OP_BITWISE_XOR := 198
+SPV_OP_RETURN_VALUE := 254
+SPV_GL_FIND_UMSB := 75
+SPV_SF_ADD := 1
+SPV_SF_MUL := 2
+SPV_SF_DIV := 3
+SPV_SF_SQRT := 4
+SPV_SF_LT := 5
+SPV_SF_FLOOR := 6
+SPV_SF_PACK := 7
+SPV_SF_FROM_I64 := 8
+SPV_SF_TO_I64 := 9
+SPV_SF_TO_F16 := 10
+SPV_SF_FROM_F16 := 11
+SPV_SF_FROM_F32 := 12
+
+## A function under construction: its id, parameter ids and the main function's state to put back when it ends.
+struct Fs
+    fid int
+    params List[int]
+    scode List[int]
+    svars List[int]
+    sfhead List[int]
+
+## `uint` binary operation, and a `bool` one.
+fn Spv.u(mut self, op int, a int, b int) int
+    self.r(op, self.tu, [a, b])
+
+fn Spv.bb(mut self, op int, a int, b int) int
+    self.r(op, self.tb, [a, b])
+
+fn Spv.lnot(mut self, a int) int
+    self.r(SPV_OP_LOGICAL_NOT, self.tb, [a])
+
+fn Spv.land(mut self, a int, b int) int
+    self.r(SPV_OP_LOGICAL_AND, self.tb, [a, b])
+
+fn Spv.lor(mut self, a int, b int) int
+    self.r(SPV_OP_LOGICAL_OR, self.tb, [a, b])
+
+## 1 or 0 as a `uint`, from a `bool`.
+fn Spv.b2u(mut self, c int) int
+    self.sel(self.tu, c, self.cu(1), self.u0)
+
+fn Spv.xl(mut self, x int) int
+    self.r(SPV_OP_COMPOSITE_EXTRACT, self.tu, [x, 0])
+
+fn Spv.xh(mut self, x int) int
+    self.r(SPV_OP_COMPOSITE_EXTRACT, self.tu, [x, 1])
+
+fn Spv.mk(mut self, lo int, hi int) int
+    self.r(SPV_OP_COMPOSITE_CONSTRUCT, self.tyv2(), [lo, hi])
+
+## 64-bit integer operations on pairs. A shift count `n` is a `uint` below 64.
+fn Spv.padd(mut self, a int, b int) int
+    tu := self.tu
+    lo := self.add(tu, self.xl(a), self.xl(b))
+    c := self.bb(SPV_OP_ULESS_THAN, lo, self.xl(a))
+    hs := self.add(tu, self.xh(a), self.xh(b))
+    self.mk(lo, self.add(tu, hs, self.b2u(c)))
+
+fn Spv.psub(mut self, a int, b int) int
+    tu := self.tu
+    lo := self.u(SPV_OP_ISUB, self.xl(a), self.xl(b))
+    br := self.bb(SPV_OP_ULESS_THAN, self.xl(a), self.xl(b))
+    hs := self.u(SPV_OP_ISUB, self.xh(a), self.xh(b))
+    self.mk(lo, self.u(SPV_OP_ISUB, hs, self.b2u(br)))
+
+fn Spv.pand(mut self, a int, b int) int
+    self.r(SPV_OP_BITWISE_AND, self.tyv2(), [a, b])
+
+fn Spv.por(mut self, a int, b int) int
+    self.r(SPV_OP_BITWISE_OR, self.tyv2(), [a, b])
+
+fn Spv.pnot(mut self, a int) int
+    self.r(SPV_OP_NOT, self.tyv2(), [a])
+
+fn Spv.pshl(mut self, a int, n int) int
+    tu := self.tu
+    ns := self.u(SPV_OP_BITWISE_AND, n, self.cu(31))
+    big := self.bb(SPV_OP_UGREATER_EQUAL, n, self.cu(32))
+    al := self.xl(a)
+    ah := self.xh(a)
+    carry := self.u(
+        SPV_OP_SHIFT_RIGHT_LOGICAL,
+        self.u(SPV_OP_SHIFT_RIGHT_LOGICAL, al, self.cu(1)),
+        self.u(SPV_OP_ISUB, self.cu(31), ns),
+    )
+    hi_a := self.u(SPV_OP_BITWISE_OR, self.u(SPV_OP_SHIFT_LEFT_LOGICAL, ah, ns), carry)
+    sl := self.u(SPV_OP_SHIFT_LEFT_LOGICAL, al, ns)
+    self.mk(self.sel(tu, big, self.u0, sl), self.sel(tu, big, sl, hi_a))
+
+fn Spv.pshr(mut self, a int, n int) int
+    tu := self.tu
+    ns := self.u(SPV_OP_BITWISE_AND, n, self.cu(31))
+    big := self.bb(SPV_OP_UGREATER_EQUAL, n, self.cu(32))
+    al := self.xl(a)
+    ah := self.xh(a)
+    carry := self.u(
+        SPV_OP_SHIFT_LEFT_LOGICAL,
+        self.u(SPV_OP_SHIFT_LEFT_LOGICAL, ah, self.cu(1)),
+        self.u(SPV_OP_ISUB, self.cu(31), ns),
+    )
+    lo_a := self.u(SPV_OP_BITWISE_OR, self.u(SPV_OP_SHIFT_RIGHT_LOGICAL, al, ns), carry)
+    sh := self.u(SPV_OP_SHIFT_RIGHT_LOGICAL, ah, ns)
+    self.mk(self.sel(tu, big, sh, lo_a), self.sel(tu, big, self.u0, sh))
+
+## `a << k` and `a >> k` for a constant `k` below 64.
+fn Spv.pshlc(mut self, a int, k int) int
+    self.pshl(a, self.cu(k))
+
+fn Spv.pshrc(mut self, a int, k int) int
+    self.pshr(a, self.cu(k))
+
+fn Spv.pz(mut self, a int) int
+    self.bb(SPV_OP_IEQUAL, self.u(SPV_OP_BITWISE_OR, self.xl(a), self.xh(a)), self.u0)
+
+fn Spv.peq(mut self, a int, b int) int
+    self.land(
+        self.bb(SPV_OP_IEQUAL, self.xl(a), self.xl(b)),
+        self.bb(SPV_OP_IEQUAL, self.xh(a), self.xh(b)),
+    )
+
+fn Spv.pne(mut self, a int, b int) int
+    self.lnot(self.peq(a, b))
+
+fn Spv.pult(mut self, a int, b int) int
+    hl := self.bb(SPV_OP_ULESS_THAN, self.xh(a), self.xh(b))
+    he := self.bb(SPV_OP_IEQUAL, self.xh(a), self.xh(b))
+    self.lor(hl, self.land(he, self.bb(SPV_OP_ULESS_THAN, self.xl(a), self.xl(b))))
+
+## Leading zeros of a `uint` (32 for 0) and of a pair (64 for 0).
+fn Spv.clz32(mut self, x int) int
+    msb := self.r(SPV_OP_EXT_INST, self.tu, [self.ext, SPV_GL_FIND_UMSB, x])
+    self.u(SPV_OP_ISUB, self.cu(31), msb)
+
+fn Spv.pclz(mut self, a int) int
+    hz := self.bb(SPV_OP_IEQUAL, self.xh(a), self.u0)
+    lz := self.add(self.tu, self.cu(32), self.clz32(self.xl(a)))
+    self.sel(self.tu, hz, lz, self.clz32(self.xh(a)))
+
+## The 64-bit product of two `uint`s as `[low, high]`.
+fn Spv.umx(mut self, x int, y int) List[int]
+    if not self.dm.contains(-8)
+        id := self.id()
+        self.g(SPV_OP_TYPE_STRUCT, [id, self.tu, self.tu])
+        self.dm[-8] = id
+    p := self.r(SPV_OP_U_MUL_EXTENDED, self.dm[-8], [x, y])
+    [
+        self.r(SPV_OP_COMPOSITE_EXTRACT, self.tu, [p, 0]),
+        self.r(SPV_OP_COMPOSITE_EXTRACT, self.tu, [p, 1]),
+    ]
+
+## `x + y` and its carry (1 or 0).
+fn Spv.addc(mut self, x int, y int) List[int]
+    s := self.add(self.tu, x, y)
+    [s, self.b2u(self.bb(SPV_OP_ULESS_THAN, s, x))]
+
+## The 128-bit product of two pairs as `[high, low]` pairs.
+fn Spv.pmul128(mut self, a int, b int) List[int]
+    tu := self.tu
+    a0 := self.xl(a)
+    a1 := self.xh(a)
+    b0 := self.xl(b)
+    b1 := self.xh(b)
+    p00 := self.umx(a0, b0)
+    p01 := self.umx(a0, b1)
+    p10 := self.umx(a1, b0)
+    p11 := self.umx(a1, b1)
+    t1 := self.addc(p00[1], p01[0])
+    t2 := self.addc(t1[0], p10[0])
+    c := self.add(tu, t1[1], t2[1])
+    u1 := self.addc(p01[1], p10[1])
+    u2 := self.addc(u1[0], p11[0])
+    u3 := self.addc(u2[0], c)
+    r3 := self.add(tu, self.add(tu, p11[1], u1[1]), self.add(tu, u2[1], u3[1]))
+    [self.mk(u3[0], r3), self.mk(p00[0], t2[0])]
+
+## The `int` `x` sign-extended to a pair.
+fn Spv.psext(mut self, x int) int
+    hi := self.r(SPV_OP_BITCAST, self.tu, [self.r(
+        SPV_OP_SHIFT_RIGHT_ARITH,
+        self.ti,
+        [x, self.ci(31)],
+    )])
+    self.mk(self.r(SPV_OP_BITCAST, self.tu, [x]), hi)
+
+## Function building: the function's own code and variables replace the main function's until `fn_end`.
+fn Spv.fnty(mut self, ret int, ptys List[int]) int
+    mut key := "{ret}"
+    for t in ptys
+        key = "{key},{t}"
+    if self.fm.contains(key)
+        return self.fm[key]
+    id := self.id()
+    mut a := [id, ret]
+    a.extend(ptys)
+    self.g(SPV_OP_TYPE_FUNCTION, a)
+    self.fm[key] = id
+    id
+
+fn Spv.fn_begin(mut self, ret int, ptys List[int]) Fs
+    fid := self.id()
+    fty := self.fnty(ret, ptys)
+    mut params := List[int]()
+    mut head := spv_words(SPV_OP_FUNCTION, [ret, fid, 0, fty])
+    for t in ptys
+        p := self.id()
+        params.push(p)
+        head.extend(spv_words(SPV_OP_FUNCTION_PARAMETER, [t, p]))
+    head.extend(spv_words(SPV_OP_LABEL, [self.id()]))
+    fs := Fs(fid: fid, params: params, scode: self.code, svars: self.vars, sfhead: self.fhead)
+    self.fhead = head
+    self.vars = []
+    self.code = []
+    fs
+
+fn Spv.fn_end(mut self, fs Fs, rv int)
+    self.c(SPV_OP_RETURN_VALUE, [rv])
+    self.c(SPV_OP_FUNCTION_END, [])
+    self.funcs.extend(self.fhead)
+    self.funcs.extend(self.vars)
+    self.funcs.extend(self.code)
+    self.fhead = fs.sfhead
+    self.vars = fs.svars
+    self.code = fs.scode
+
+## Calls the library function `key` (built on the first call).
+fn Spv.lcall(mut self, key int, ret int, ptys List[int], args List[int]) int
+    if not self.lib.contains(key)
+        fs := self.fn_begin(ret, ptys)
+        r := sf_body(mut self, key, fs.params)
+        self.fn_end(fs, r)
+        self.lib[key] = fs.fid
+    mut a := [self.lib[key]]
+    a.extend(args)
+    self.r(SPV_OP_FUNCTION_CALL, ret, a)
+
+fn Spv.sf2(mut self, key int, a int, b int) int
+    v2 := self.tyv2()
+    self.lcall(key, v2, [v2, v2], [a, b])
+
+fn Spv.sf1(mut self, key int, a int) int
+    v2 := self.tyv2()
+    self.lcall(key, v2, [v2], [a])
+
+fn Spv.sf_pack(mut self, s int, e int, mm int) int
+    v2 := self.tyv2()
+    self.lcall(SPV_SF_PACK, v2, [self.tu, self.ti, v2], [s, e, mm])
+
+fn Spv.sf_lt(mut self, a int, b int) int
+    v2 := self.tyv2()
+    self.lcall(SPV_SF_LT, self.tb, [v2, v2], [a, b])
+
+## Classes of a binary64 pair: NaN, infinite, zero.
+fn Spv.s_isnan(mut self, a int) int
+    h := self.u(SPV_OP_BITWISE_AND, self.xh(a), self.cu(2147483647))
+    over := self.bb(SPV_OP_UGREATER, h, self.cu(2146435072))
+    eqh := self.bb(SPV_OP_IEQUAL, h, self.cu(2146435072))
+    self.lor(over, self.land(eqh, self.bb(SPV_OP_INOT_EQUAL, self.xl(a), self.u0)))
+
+fn Spv.s_isinf(mut self, a int) int
+    h := self.u(SPV_OP_BITWISE_AND, self.xh(a), self.cu(2147483647))
+    self.land(
+        self.bb(SPV_OP_IEQUAL, h, self.cu(2146435072)),
+        self.bb(SPV_OP_IEQUAL, self.xl(a), self.u0),
+    )
+
+fn Spv.s_iszero(mut self, a int) int
+    h := self.u(SPV_OP_BITWISE_AND, self.xh(a), self.cu(2147483647))
+    self.bb(SPV_OP_IEQUAL, self.u(SPV_OP_BITWISE_OR, h, self.xl(a)), self.u0)
+
+## The sign bit (0 or 1) of a binary64 pair.
+fn Spv.s_sign(mut self, a int) int
+    self.u(SPV_OP_SHIFT_RIGHT_LOGICAL, self.xh(a), self.cu(31))
+
+## `[exponent, significand]` of a finite nonzero operand, the significand with bit 52 set (`sf_unpack`).
+fn Spv.sf_unpack(mut self, a int) List[int]
+    tu := self.tu
+    ti := self.ti
+    v2 := self.tyv2()
+    ef := self.ux(self.xh(a), 20, 11)
+    f := self.mk(self.xl(a), self.ux(self.xh(a), 0, 20))
+    exz := self.bb(SPV_OP_IEQUAL, ef, self.u0)
+    z := self.u(SPV_OP_ISUB, self.pclz(f), self.cu(11))
+    sig_sub := self.pshl(f, z)
+    sig_norm := self.por(f, self.mk(self.u0, self.cu(1048576)))
+    sig := self.sel(v2, exz, sig_sub, sig_norm)
+    e_sub := self.r(SPV_OP_ISUB, ti, [self.ci(-1022), self.bi(z)])
+    e_norm := self.r(SPV_OP_ISUB, ti, [self.bi(ef), self.ci(1023)])
+    [self.sel(ti, exz, e_sub, e_norm), sig]
+
+## `(-1)^s * m * 2^(e - 62)` rounded to a binary64 (`sf_pack`).
+fn sfb_pack(mut m Spv, s int, e int, mm int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    be := m.add(ti, e, m.ci(1023))
+    low := m.bb(179, be, m.ci(0))
+    sh := m.r(SPV_OP_ISUB, ti, [m.ci(1), be])
+    big := m.bb(173, sh, m.ci(63))
+    shc := m.sel(ti, big, m.ci(63), sh)
+    shn := m.sel(ti, m.bb(173, shc, m.ci(0)), shc, m.ci(0))
+    shu := m.r(SPV_OP_BITCAST, tu, [shn])
+    lost := m.pand(mm, m.psub(m.pshl(one, shu), one))
+    sticky := m.mk(m.b2u(m.pne(lost, m.cl(0))), m.u0)
+    shifted := m.por(m.pshr(mm, shu), sticky)
+    st1 := m.mk(m.b2u(m.pne(mm, m.cl(0))), m.u0)
+    m1 := m.sel(v2, low, m.sel(v2, big, st1, shifted), mm)
+    be1 := m.sel(ti, low, m.ci(0), be)
+    rbw := m.u(SPV_OP_BITWISE_AND, m.xl(m1), m.cu(1023))
+    q := m.pshr(m1, m.cu(10))
+    gt := m.bb(SPV_OP_UGREATER, rbw, m.cu(512))
+    eq := m.bb(SPV_OP_IEQUAL, rbw, m.cu(512))
+    odd := m.bb(SPV_OP_INOT_EQUAL, m.u(SPV_OP_BITWISE_AND, m.xl(q), m.cu(1)), m.u0)
+    inc := m.lor(gt, m.land(eq, odd))
+    q2 := m.padd(q, m.mk(m.b2u(inc), m.u0))
+    pos := m.bb(173, be1, m.ci(0))
+    hi := m.u(SPV_OP_SHIFT_LEFT_LOGICAL, m.bi(m.r(SPV_OP_ISUB, ti, [be1, m.ci(1)])), m.cu(20))
+    bits := m.sel(v2, pos, m.padd(m.mk(m.u0, hi), q2), q2)
+    ge := m.bb(SPV_OP_UGREATER_EQUAL, m.xh(bits), m.cu(2146435072))
+    bits2 := m.sel(v2, ge, m.cl(SPV_C_INF), bits)
+    m.por(bits2, m.mk(m.u0, m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31))))
+
+fn sfb_add(mut m Spv, a int, b int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    nan := m.lor(m.s_isnan(a), m.s_isnan(b))
+    sa := m.s_sign(a)
+    sb := m.s_sign(b)
+    ia := m.s_isinf(a)
+    ib := m.s_isinf(b)
+    za := m.s_iszero(a)
+    zb := m.s_iszero(b)
+    ea0 := m.ux(m.xh(a), 20, 11)
+    eb0 := m.ux(m.xh(b), 20, 11)
+    fa := m.mk(m.xl(a), m.ux(m.xh(a), 0, 20))
+    fb := m.mk(m.xl(b), m.ux(m.xh(b), 0, 20))
+    implb := m.mk(m.u0, m.cu(1048576))
+    eaz := m.bb(SPV_OP_IEQUAL, ea0, m.u0)
+    ebz := m.bb(SPV_OP_IEQUAL, eb0, m.u0)
+    ea := m.sel(tu, eaz, m.cu(1), ea0)
+    eb := m.sel(tu, ebz, m.cu(1), eb0)
+    ma := m.pshlc(m.sel(v2, eaz, fa, m.por(fa, implb)), 10)
+    mb := m.pshlc(m.sel(v2, ebz, fb, m.por(fb, implb)), 10)
+    swap := m.lor(m.bb(SPV_OP_ULESS_THAN, ea, eb), m.land(
+        m.bb(SPV_OP_IEQUAL, ea, eb),
+        m.pult(ma, mb),
+    ))
+    ea2 := m.sel(tu, swap, eb, ea)
+    eb2 := m.sel(tu, swap, ea, eb)
+    ma2 := m.sel(v2, swap, mb, ma)
+    mb2 := m.sel(v2, swap, ma, mb)
+    sa2 := m.sel(tu, swap, sb, sa)
+    sb2 := m.sel(tu, swap, sa, sb)
+    d := m.u(SPV_OP_ISUB, ea2, eb2)
+    big := m.bb(SPV_OP_UGREATER, d, m.cu(63))
+    dc := m.sel(tu, big, m.cu(63), d)
+    lost := m.pand(mb2, m.psub(m.pshl(one, dc), one))
+    sh := m.por(m.pshr(mb2, dc), m.mk(m.b2u(m.pne(lost, m.cl(0))), m.u0))
+    mbs := m.sel(v2, big, m.mk(m.b2u(m.pne(mb2, m.cl(0))), m.u0), sh)
+    same := m.bb(SPV_OP_IEQUAL, sa2, sb2)
+    r := m.sel(v2, same, m.padd(ma2, mbs), m.psub(ma2, mbs))
+    rz := m.pz(r)
+    e0 := m.r(SPV_OP_ISUB, ti, [m.bi(ea2), m.ci(1023)])
+    top := m.bb(SPV_OP_UGREATER_EQUAL, m.xh(r), m.cu(2147483648))
+    rtop := m.por(m.pshrc(r, 1), m.pand(r, one))
+    z := m.u(SPV_OP_ISUB, m.pclz(r), m.cu(1))
+    zc := m.sel(tu, top, m.u0, z)
+    r2 := m.sel(v2, top, rtop, m.pshl(r, zc))
+    e2 := m.sel(ti, top, m.add(ti, e0, m.ci(1)), m.r(SPV_OP_ISUB, ti, [e0, m.bi(zc)]))
+    packed := m.sf_pack(sa2, e2, r2)
+    nanv := m.cl(SPV_C_NAN)
+    signv := m.cl(SPV_C_SIGN)
+    mut res := m.sel(v2, rz, m.cl(0), packed)
+    res = m.sel(v2, zb, a, res)
+    res = m.sel(v2, za, b, res)
+    both0 := m.sel(
+        v2,
+        m.land(m.bb(SPV_OP_IEQUAL, sa, m.cu(1)), m.bb(SPV_OP_IEQUAL, sb, m.cu(1))),
+        signv,
+        m.cl(0),
+    )
+    res = m.sel(v2, m.land(za, zb), both0, res)
+    infs := m.sel(
+        v2,
+        m.land(ia, ib),
+        m.sel(v2, m.bb(SPV_OP_IEQUAL, sa, sb), a, nanv),
+        m.sel(v2, ia, a, b),
+    )
+    res = m.sel(v2, m.lor(ia, ib), infs, res)
+    m.sel(v2, nan, nanv, res)
+
+fn sfb_mul(mut m Spv, a int, b int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    nan := m.lor(m.s_isnan(a), m.s_isnan(b))
+    s := m.u(SPV_OP_BITWISE_XOR, m.s_sign(a), m.s_sign(b))
+    ia := m.s_isinf(a)
+    ib := m.s_isinf(b)
+    zz := m.lor(m.s_iszero(a), m.s_iszero(b))
+    ua := m.sf_unpack(a)
+    ub := m.sf_unpack(b)
+    pr := m.pmul128(ua[1], ub[1])
+    hi := pr[0]
+    lo := pr[1]
+    top := m.bb(SPV_OP_INOT_EQUAL, m.u(SPV_OP_SHIFT_RIGHT_LOGICAL, m.xh(hi), m.cu(9)), m.u0)
+    mt := m.por(m.pshlc(hi, 21), m.pshrc(lo, 43))
+    stt := m.pand(lo, m.psub(m.pshlc(one, 43), one))
+    mn := m.por(m.pshlc(hi, 22), m.pshrc(lo, 42))
+    stn := m.pand(lo, m.psub(m.pshlc(one, 42), one))
+    mm0 := m.sel(v2, top, mt, mn)
+    st := m.sel(v2, top, stt, stn)
+    mm := m.por(mm0, m.mk(m.b2u(m.pne(st, m.cl(0))), m.u0))
+    e := m.add(ti, m.add(ti, ua[0], ub[0]), m.bi(m.b2u(top)))
+    packed := m.sf_pack(s, e, mm)
+    sgn0 := m.mk(m.u0, m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31)))
+    infs := m.mk(m.u0, m.u(
+        SPV_OP_BITWISE_OR,
+        m.cu(2146435072),
+        m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31)),
+    ))
+    nanv := m.cl(SPV_C_NAN)
+    mut res := m.sel(v2, zz, sgn0, packed)
+    res = m.sel(v2, m.lor(ia, ib), m.sel(v2, zz, nanv, infs), res)
+    m.sel(v2, nan, nanv, res)
+
+fn sfb_div(mut m Spv, a int, b int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    nan := m.lor(m.s_isnan(a), m.s_isnan(b))
+    s := m.u(SPV_OP_BITWISE_XOR, m.s_sign(a), m.s_sign(b))
+    ia := m.s_isinf(a)
+    ib := m.s_isinf(b)
+    za := m.s_iszero(a)
+    zb := m.s_iszero(b)
+    ua := m.sf_unpack(a)
+    ub := m.sf_unpack(b)
+    siga := ua[1]
+    sgb := ub[1]
+    lt := m.pult(siga, sgb)
+    rem0 := m.sel(v2, lt, m.pshlc(siga, 1), siga)
+    e := m.r(SPV_OP_ISUB, ti, [m.r(SPV_OP_ISUB, ti, [ua[0], ub[0]]), m.bi(m.b2u(lt))])
+    remv := m.var(v2)
+    qv := m.var(v2)
+    m.vst(remv, rem0)
+    m.vst(qv, m.cl(0))
+    lp := m.loop_start(tu, m.u0, m.cu(63))
+    rem := m.vld(v2, remv)
+    q := m.vld(v2, qv)
+    ge := m.lnot(m.pult(rem, sgb))
+    rem2 := m.sel(v2, ge, m.psub(rem, sgb), rem)
+    m.vst(qv, m.por(m.pshlc(q, 1), m.mk(m.b2u(ge), m.u0)))
+    m.vst(remv, m.pshlc(rem2, 1))
+    m.loop_end(lp, m.cu(1))
+    qf := m.vld(v2, qv)
+    rf := m.vld(v2, remv)
+    qs := m.por(qf, m.mk(m.b2u(m.pne(rf, m.cl(0))), m.u0))
+    packed := m.sf_pack(s, e, qs)
+    sgn0 := m.mk(m.u0, m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31)))
+    infs := m.mk(m.u0, m.u(
+        SPV_OP_BITWISE_OR,
+        m.cu(2146435072),
+        m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31)),
+    ))
+    nanv := m.cl(SPV_C_NAN)
+    mut res := m.sel(v2, za, sgn0, packed)
+    res = m.sel(v2, zb, m.sel(v2, za, nanv, infs), res)
+    res = m.sel(v2, ib, sgn0, res)
+    res = m.sel(v2, ia, m.sel(v2, ib, nanv, infs), res)
+    m.sel(v2, nan, nanv, res)
+
+fn sfb_sqrt(mut m Spv, a int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    nan := m.s_isnan(a)
+    ua := m.sf_unpack(a)
+    odd := m.bb(SPV_OP_INOT_EQUAL, m.u(SPV_OP_BITWISE_AND, m.bi_u(ua[0]), m.cu(1)), m.u0)
+    sig := m.sel(v2, odd, m.pshlc(ua[1], 1), ua[1])
+    e := m.sel(ti, odd, m.r(SPV_OP_ISUB, ti, [ua[0], m.ci(1)]), ua[0])
+    nh := m.pshlc(sig, 8)
+    rv := m.var(v2)
+    m.vst(rv, m.cl(0))
+    lp := m.loop_start(tu, m.u0, m.cu(63))
+    bit := m.u(SPV_OP_ISUB, m.cu(62), lp.cur)
+    r := m.vld(v2, rv)
+    c := m.por(r, m.pshl(one, bit))
+    pr := m.pmul128(c, c)
+    ok := m.lor(m.pult(pr[0], nh), m.land(m.peq(pr[0], nh), m.pz(pr[1])))
+    m.vst(rv, m.sel(v2, ok, c, r))
+    m.loop_end(lp, m.cu(1))
+    rf := m.vld(v2, rv)
+    pf := m.pmul128(rf, rf)
+    inexact := m.lor(m.pne(pf[0], nh), m.pne(pf[1], m.cl(0)))
+    rs := m.por(rf, m.mk(m.b2u(inexact), m.u0))
+    half := m.r(SPV_OP_SHIFT_RIGHT_ARITH, ti, [e, m.ci(1)])
+    packed := m.sf_pack(m.u0, half, rs)
+    nanv := m.cl(SPV_C_NAN)
+    neg := m.bb(SPV_OP_INOT_EQUAL, m.s_sign(a), m.u0)
+    mut res := m.sel(v2, m.s_isinf(a), a, packed)
+    res = m.sel(v2, neg, nanv, res)
+    res = m.sel(v2, m.s_iszero(a), a, res)
+    m.sel(v2, nan, nanv, res)
+
+## `a < b`, false with a NaN, `-0` equal to `+0`.
+fn sfb_lt(mut m Spv, a int, b int) int
+    nan := m.lor(m.s_isnan(a), m.s_isnan(b))
+    both0 := m.land(m.s_iszero(a), m.s_iszero(b))
+    na := m.bb(SPV_OP_INOT_EQUAL, m.s_sign(a), m.u0)
+    nb := m.bb(SPV_OP_INOT_EQUAL, m.s_sign(b), m.u0)
+    diff := m.lor(m.land(na, m.lnot(nb)), m.land(m.lnot(na), nb))
+    same := m.sel(m.tb, na, m.pult(b, a), m.pult(a, b))
+    r := m.sel(m.tb, diff, na, same)
+    m.land(r, m.lnot(m.lor(both0, nan)))
+
+## floor of a finite or infinite `a` (`sf_floor`).
+fn sfb_floor(mut m Spv, a int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    one := m.cl(1)
+    ef := m.ux(m.xh(a), 20, 11)
+    neg := m.bb(SPV_OP_INOT_EQUAL, m.s_sign(a), m.u0)
+    sh := m.r(SPV_OP_ISUB, ti, [m.ci(1075), m.bi(ef)])
+    shc := m.sel(ti, m.bb(173, sh, m.ci(63)), m.ci(63), sh)
+    shn := m.sel(ti, m.bb(173, shc, m.ci(0)), shc, m.ci(0))
+    mask := m.psub(m.pshl(one, m.bi_u(shn)), one)
+    frac0 := m.pz(m.pand(a, mask))
+    t := m.pand(a, m.pnot(mask))
+    tneg := m.sf2(SPV_SF_ADD, t, m.cl(-4616189618054758400))
+    mid := m.sel(v2, frac0, a, m.sel(v2, neg, tneg, t))
+    small := m.sel(v2, m.s_iszero(a), a, m.sel(v2, neg, m.cl(-4616189618054758400), m.cl(0)))
+    big := m.bb(SPV_OP_UGREATER_EQUAL, ef, m.cu(1075))
+    lt1 := m.bb(SPV_OP_ULESS_THAN, ef, m.cu(1023))
+    m.sel(v2, big, a, m.sel(v2, lt1, small, mid))
+
+## The `int` bits as a `uint` and back.
+fn Spv.bi_u(mut self, x int) int
+    self.r(SPV_OP_BITCAST, self.tu, [x])
+
+## The binary64 of the 64-bit integer `v` (`sf_from_i64`).
+fn sfb_from_i64(mut m Spv, v int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    neg := m.bb(SPV_OP_UGREATER_EQUAL, m.xh(v), m.cu(2147483648))
+    mag := m.sel(v2, neg, m.psub(m.cl(0), v), v)
+    t := m.r(SPV_OP_ISUB, ti, [m.ci(63), m.bi(m.pclz(mag))])
+    le62 := m.bb(179, t, m.ci(62))
+    amt := m.sel(ti, le62, m.r(SPV_OP_ISUB, ti, [m.ci(62), t]), m.ci(0))
+    mm := m.sel(v2, le62, m.pshl(mag, m.bi_u(amt)), m.por(m.pshrc(mag, 1), m.pand(mag, m.cl(1))))
+    packed := m.sf_pack(m.b2u(neg), t, mm)
+    m.sel(v2, m.pz(v), m.cl(0), packed)
+
+## The 64-bit integer part of `a` toward zero, for `|a| < 2^62` (else 0) (`sf_to_i64`).
+fn sfb_to_i64(mut m Spv, a int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    ef := m.ux(m.xh(a), 20, 11)
+    ok := m.land(
+        m.bb(SPV_OP_UGREATER_EQUAL, ef, m.cu(1023)),
+        m.bb(SPV_OP_ULESS_EQUAL, ef, m.cu(1084)),
+    )
+    sig := m.mk(m.xl(a), m.u(SPV_OP_BITWISE_OR, m.ux(m.xh(a), 0, 20), m.cu(1048576)))
+    sh := m.r(SPV_OP_ISUB, ti, [m.bi(ef), m.ci(1075)])
+    nonneg := m.bb(175, sh, m.ci(0))
+    la := m.sel(ti, m.bb(173, sh, m.ci(63)), m.ci(63), sh)
+    shl_n := m.sel(ti, nonneg, la, m.ci(0))
+    nsh := m.r(SPV_OP_ISUB, ti, [m.ci(0), sh])
+    ra := m.sel(ti, m.bb(173, nsh, m.ci(63)), m.ci(63), nsh)
+    shr_n := m.sel(ti, nonneg, m.ci(0), ra)
+    mag := m.sel(v2, nonneg, m.pshl(sig, m.bi_u(shl_n)), m.pshr(sig, m.bi_u(shr_n)))
+    neg := m.bb(SPV_OP_UGREATER_EQUAL, m.xh(a), m.cu(2147483648))
+    r := m.sel(v2, neg, m.psub(m.cl(0), mag), mag)
+    m.sel(v2, ok, r, m.cl(0))
+
+## The binary64 of a small float's fields: sign `s`, exponent field `ex`, fraction `fr`, with the implicit bit `implb`, the
+## all-ones exponent `exmax` and the offset `bias` (`sf_from_f16`, `sf_from_f32`).
+fn sfb_fromx(mut m Spv, s int, ex int, fr int, exmax int, implb int, bias int) int
+    tu := m.tu
+    ti := m.ti
+    v2 := m.tyv2()
+    isx := m.bb(SPV_OP_IEQUAL, ex, m.cu(exmax))
+    frnz := m.bb(SPV_OP_INOT_EQUAL, fr, m.u0)
+    sbit := m.u(SPV_OP_SHIFT_LEFT_LOGICAL, s, m.cu(31))
+    infnan := m.sel(v2, frnz, m.cl(SPV_C_NAN), m.mk(m.u0, m.u(
+        SPV_OP_BITWISE_OR,
+        m.cu(2146435072),
+        sbit,
+    )))
+    exz := m.bb(SPV_OP_IEQUAL, ex, m.u0)
+    frz := m.bb(SPV_OP_IEQUAL, fr, m.u0)
+    f2 := m.sel(tu, exz, fr, m.u(SPV_OP_BITWISE_OR, fr, m.cu(implb)))
+    ex2 := m.sel(tu, exz, m.cu(1), ex)
+    t := m.r(SPV_OP_EXT_INST, tu, [m.ext, SPV_GL_FIND_UMSB, f2])
+    sh := m.u(SPV_OP_ISUB, m.cu(62), t)
+    mm := m.pshl(m.mk(f2, m.u0), sh)
+    e := m.add(ti, m.add(ti, m.bi(t), m.bi(ex2)), m.ci(0 - bias))
+    packed := m.sf_pack(s, e, mm)
+    zero := m.mk(m.u0, sbit)
+    res := m.sel(v2, m.land(exz, frz), zero, packed)
+    m.sel(v2, isx, infnan, res)
+
+## The half-precision bits of `a`: nearest, ties to even (`sf_to_f16`).
+fn sfb_to_f16(mut m Spv, a int) int
+    tu := m.tu
+    ti := m.ti
+    one := m.cl(1)
+    hi := m.xh(a)
+    s := m.u(SPV_OP_SHIFT_LEFT_LOGICAL, m.u(SPV_OP_SHIFT_RIGHT_LOGICAL, hi, m.cu(31)), m.cu(15))
+    nan := m.s_isnan(a)
+    abhi := m.u(SPV_OP_BITWISE_AND, hi, m.cu(2147483647))
+    ge_inf := m.bb(SPV_OP_UGREATER_EQUAL, abhi, m.cu(2146435072))
+    ua := m.sf_unpack(a)
+    he := m.add(ti, ua[0], m.ci(15))
+    extra := m.sel(ti, m.bb(179, he, m.ci(0)), m.r(SPV_OP_ISUB, ti, [m.ci(1), he]), m.ci(0))
+    shift := m.add(ti, m.ci(42), extra)
+    toobig := m.bb(173, shift, m.ci(63))
+    shu := m.bi_u(m.sel(ti, toobig, m.ci(63), shift))
+    q := m.pshr(ua[1], shu)
+    rem := m.pand(ua[1], m.psub(m.pshl(one, shu), one))
+    half := m.pshl(one, m.u(SPV_OP_ISUB, shu, m.cu(1)))
+    odd := m.bb(SPV_OP_INOT_EQUAL, m.u(SPV_OP_BITWISE_AND, m.xl(q), m.cu(1)), m.u0)
+    inc := m.lor(m.pult(half, rem), m.land(m.peq(rem, half), odd))
+    q2 := m.xl(m.padd(q, m.mk(m.b2u(inc), m.u0)))
+    normal := m.bb(173, he, m.ci(0))
+    v := m.add(
+        tu,
+        m.u(SPV_OP_SHIFT_LEFT_LOGICAL, m.bi_u(m.r(SPV_OP_ISUB, ti, [he, m.ci(1)])), m.cu(10)),
+        q2,
+    )
+    ovf := m.bb(SPV_OP_UGREATER_EQUAL, v, m.cu(31744))
+    bits := m.sel(tu, normal, m.sel(tu, ovf, m.cu(31744), v), q2)
+    mut res := m.sel(tu, toobig, s, m.u(SPV_OP_BITWISE_OR, s, bits))
+    res = m.sel(tu, m.s_iszero(a), s, res)
+    res = m.sel(tu, ge_inf, m.u(SPV_OP_BITWISE_OR, s, m.cu(31744)), res)
+    m.sel(tu, nan, m.u(SPV_OP_BITWISE_OR, s, m.cu(32256)), res)
+
+fn sf_body(mut m Spv, key int, p List[int]) int
+    if key == SPV_SF_ADD
+        return sfb_add(mut m, p[0], p[1])
+    if key == SPV_SF_MUL
+        return sfb_mul(mut m, p[0], p[1])
+    if key == SPV_SF_DIV
+        return sfb_div(mut m, p[0], p[1])
+    if key == SPV_SF_SQRT
+        return sfb_sqrt(mut m, p[0])
+    if key == SPV_SF_LT
+        return sfb_lt(mut m, p[0], p[1])
+    if key == SPV_SF_FLOOR
+        return sfb_floor(mut m, p[0])
+    if key == SPV_SF_PACK
+        return sfb_pack(mut m, p[0], p[1], p[2])
+    if key == SPV_SF_FROM_I64
+        return sfb_from_i64(mut m, p[0])
+    if key == SPV_SF_TO_I64
+        return sfb_to_i64(mut m, p[0])
+    if key == SPV_SF_TO_F16
+        return sfb_to_f16(mut m, p[0])
+    if key == SPV_SF_FROM_F16
+        h := p[0]
+        return sfb_fromx(mut m, m.ux(h, 15, 1), m.ux(h, 10, 5), m.ux(h, 0, 10), 31, 1024, 25)
+    f := m.u(SPV_OP_SHIFT_LEFT_LOGICAL, p[0], m.cu(16))
+    sfb_fromx(mut m, m.ux(f, 31, 1), m.ux(f, 23, 8), m.ux(f, 0, 23), 255, 8388608, 150)
+
+## The start every kernel shares: capabilities (`Float64` and `Int64` when a buffer is binary64), the GLSL.std.450 import,
+## one storage buffer a binding of the given element `kinds` (bindings 0, 1, ...), push constants of `npc` 32-bit members,
+## the entry point of `local` threads, and the guard that skips a thread past the count, the last push constant. The
+## thread number is `(wgx + wgy * 32768) * local + lid`, which is what `vk_run`'s dispatch of `x` by `y` groups gives.
+fn spv_begin(mut m Spv, kinds List[int], npc int, local int) Sk
+    mut wide := false
+    for kd in kinds
+        if kd == SPV_KD
+            wide = not m.soft
+    m.h(SPV_OP_CAPABILITY, [1])
+    if wide
+        m.h(SPV_OP_CAPABILITY, [10])
+        m.h(SPV_OP_CAPABILITY, [11])
+    m.ext = m.id()
+    m.h(SPV_OP_EXT_IMPORT, [m.ext, 1280527431, 1685353262, 808793134, 0])
+    m.h(SPV_OP_MEMORY_MODEL, [0, 1])
+    void := m.id()
+    fvoid := m.id()
+    tu := m.id()
+    ti := m.id()
+    tb := m.id()
+    v3 := m.id()
+    pin_v3 := m.id()
+    lidv := m.id()
+    wgv := m.id()
+    pcblk := m.id()
+    ppc := m.id()
+    ppc_u := m.id()
+    pcvar := m.id()
+    main := m.id()
+    m.g(SPV_OP_TYPE_VOID, [void])
+    m.g(SPV_OP_TYPE_FUNCTION, [fvoid, void])
+    m.g(SPV_OP_TYPE_INT, [tu, 32, 0])
+    m.g(SPV_OP_TYPE_INT, [ti, 32, 1])
+    m.g(SPV_OP_TYPE_BOOL, [tb])
+    m.g(SPV_OP_TYPE_VECTOR, [v3, tu, 3])
+    m.g(SPV_OP_TYPE_POINTER, [pin_v3, 1, v3])
+    m.g(SPV_OP_VARIABLE, [pin_v3, lidv, 1])
+    m.g(SPV_OP_VARIABLE, [pin_v3, wgv, 1])
+    mut members := [pcblk]
+    for q in 0..npc
+        members.push(tu)
+    m.g(SPV_OP_TYPE_STRUCT, members)
+    m.g(SPV_OP_TYPE_POINTER, [ppc, 9, pcblk])
+    m.g(SPV_OP_TYPE_POINTER, [ppc_u, 9, tu])
+    m.g(SPV_OP_VARIABLE, [ppc, pcvar, 9])
+    m.tu = tu
+    m.ti = ti
+    m.tb = tb
+    m.u0 = m.cu(0)
+    # One block type and pointer types for each element kind used.
+    mut bvars := List[int]()
+    mut bptr := Map[int, int]()
+    for kd in kinds
+        if not bptr.contains(kd)
+            et := m.elem(kd)
+            rt := m.id()
+            blk := m.id()
+            pb := m.id()
+            pe := m.id()
+            m.g(SPV_OP_TYPE_RUNTIME_ARRAY, [rt, et])
+            m.g(SPV_OP_TYPE_STRUCT, [blk, rt])
+            m.g(SPV_OP_TYPE_POINTER, [pb, 12, blk])
+            m.g(SPV_OP_TYPE_POINTER, [pe, 12, et])
+            m.d(SPV_OP_DECORATE, [rt, 6, if kd == SPV_KD then 8 else 4])
+            m.d(SPV_OP_DECORATE, [blk, 2])
+            m.d(SPV_OP_MEMBER_DECORATE, [blk, 0, 35, 0])
+            bptr[kd] = pb
+            m.ep[kd] = pe
+    m.psb_u = if m.ep.contains(SPV_KU) then m.ep[SPV_KU] else 0
+    m.psb_i = if m.ep.contains(SPV_KI) then m.ep[SPV_KI] else 0
+    mut bi := 0
+    for kd in kinds
+        v := m.id()
+        m.g(SPV_OP_VARIABLE, [bptr[kd], v, 12])
+        m.d(SPV_OP_DECORATE, [v, 34, 0])
+        m.d(SPV_OP_DECORATE, [v, 33, bi])
+        bvars.push(v)
+        bi += 1
+    m.h(SPV_OP_ENTRY_POINT, [5, main, 1852399981, 0, lidv, wgv])
+    m.h(SPV_OP_EXECUTION_MODE, [main, 17, local, 1, 1])
+    m.d(SPV_OP_DECORATE, [lidv, 11, 27])
+    m.d(SPV_OP_DECORATE, [wgv, 11, 26])
+    m.d(SPV_OP_DECORATE, [pcblk, 2])
+    for q in 0..npc
+        m.d(SPV_OP_MEMBER_DECORATE, [pcblk, q, 35, 4 * q])
+    m.fhead.extend(spv_words(SPV_OP_FUNCTION, [void, main, 0, fvoid]))
+    entry := m.id()
+    m.fhead.extend(spv_words(SPV_OP_LABEL, [entry]))
+    tu_ := m.tu
+    lv := m.r(SPV_OP_LOAD, v3, [lidv])
+    wv := m.r(SPV_OP_LOAD, v3, [wgv])
+    lid := m.r(SPV_OP_COMPOSITE_EXTRACT, tu_, [lv, 0])
+    wx := m.r(SPV_OP_COMPOSITE_EXTRACT, tu_, [wv, 0])
+    wy := m.r(SPV_OP_COMPOSITE_EXTRACT, tu_, [wv, 1])
+    gid := m.add(tu_, wx, m.mul(tu_, wy, m.cu(32768)))
+    i := m.add(tu_, m.mul(tu_, gid, m.cu(local)), lid)
+    mut pcs := List[int]()
+    for q in 0..npc
+        kc := m.cu(q)
+        p := m.r(SPV_OP_ACCESS_CHAIN, ppc_u, [pcvar, kc])
+        pcs.push(m.r(SPV_OP_LOAD, tu_, [p]))
+    inside := m.r(SPV_OP_ULESS_THAN, tb, [i, pcs[npc - 1]])
+    body := m.id()
+    done := m.id()
+    m.c(SPV_OP_SELECTION_MERGE, [done, 0])
+    m.c(SPV_OP_BRANCH_COND, [inside, body, done])
+    m.c(SPV_OP_LABEL, [body])
+    Sk(
+        i: i,
+        lid: lid,
+        gid: gid,
+        pcs: pcs,
+        vars: bvars,
+        wvar: bvars[0],
+        xvar: if bvars.len() > 1 then bvars[1] else 0,
+        ovar: if bvars.len() > 2 then bvars[2] else 0,
+        body: body,
+        done: done,
+    )
+
+## Ends the kernel: back to the merge of the thread guard, return.
+fn spv_finish(mut m Spv, k Sk) List[int]
+    m.c(SPV_OP_BRANCH, [k.done])
+    m.c(SPV_OP_LABEL, [k.done])
+    m.c(SPV_OP_RETURN, [])
+    m.c(SPV_OP_FUNCTION_END, [])
+    mut out := [119734787, 66304, 0, m.next, 0]
+    out.extend(m.head)
+    out.extend(m.deco)
+    out.extend(m.glob)
+    out.extend(m.funcs)
+    out.extend(m.fhead)
+    out.extend(m.vars)
+    out.extend(m.code)
+    out
+
+## Stores the `int` `v` at `out[idx]` (the third binding) and finishes the kernel.
+fn spv_end(mut m Spv, k Sk, idx int, v int) List[int]
+    m.bst(SPV_KI, k.ovar, idx, v)
+    spv_finish(mut m, k)
+
+## The `block_u4i8` kernel (std.gpu.22): the same thread for (row, group, lane) as the Metal kernel of `U4I8_MSL`, in
+## 32-bit math. `w` (binding 0) and `xt` (binding 1) are read as 32-bit words, `out` (binding 2) is written; the push
+## constants are `rb, g, r0, groups, tw, n`, and a thread past `n` does nothing. `rb` and `g` are multiples of 4. The byte
+## of each weight word is taken with `BitFieldUExtract`, each activation byte with `BitFieldSExtract`, so a sum is the
+## integer one of `bytes.dot_u4i8` exactly.
+fn spv_u4i8() List[int]
+    mut m := spv_new()
+    k := spv_begin(mut m, [SPV_KU, SPV_KU, SPV_KI], 6, 64)
+    tu := m.tu
+    ti := m.ti
+    rb := k.pcs[0]
+    g := k.pcs[1]
+    r0 := k.pcs[2]
+    groups := k.pcs[3]
+    tw := k.pcs[4]
+    u2 := m.cu(2)
+    lane := m.r(SPV_OP_UMOD, tu, [k.i, tw])
+    gi := m.r(SPV_OP_UDIV, tu, [k.i, tw])
+    group := m.r(SPV_OP_UMOD, tu, [gi, groups])
+    rowq := m.r(SPV_OP_UDIV, tu, [gi, groups])
+    row := m.add(tu, rowq, r0)
+    rbw := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [rb, u2])
+    gw := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [g, u2])
+    wbase := m.add(tu, m.mul(tu, row, rbw), m.mul(tu, group, gw))
+    c0 := m.mul(tu, group, g)
+    c0w := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [m.add(tu, c0, c0), u2])
+    c1w := m.add(tu, c0w, gw)
+    header := m.id()
+    lbody := m.id()
+    cont := m.id()
+    merge := m.id()
+    m.c(SPV_OP_BRANCH, [header])
+    m.c(SPV_OP_LABEL, [header])
+    acc := m.id()
+    kk := m.id()
+    accn := m.id()
+    kn := m.id()
+    i0 := m.ci(0)
+    m.c(SPV_OP_PHI, [ti, acc, i0, k.body, accn, cont])
+    m.c(SPV_OP_PHI, [tu, kk, m.u0, k.body, kn, cont])
+    more := m.r(SPV_OP_ULESS_THAN, m.tb, [kk, gw])
+    m.c(SPV_OP_LOOP_MERGE, [merge, cont, 0])
+    m.c(SPV_OP_BRANCH_COND, [more, lbody, merge])
+    m.c(SPV_OP_LABEL, [lbody])
+    wv := m.ldw(k.wvar, m.add(tu, wbase, kk))
+    lo := m.ldw(k.xvar, m.add(tu, m.mul(tu, m.add(tu, c0w, kk), tw), lane))
+    hi := m.ldw(k.xvar, m.add(tu, m.mul(tu, m.add(tu, c1w, kk), tw), lane))
+    loi := m.bi(lo)
+    hii := m.bi(hi)
+    mut sum := acc
+    for j in 0..4
+        wb := m.ux(wv, 8 * j, 8)
+        wl := m.r(SPV_OP_BITWISE_AND, tu, [wb, m.cu(15)])
+        wh := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [wb, m.cu(4)])
+        pl := m.mul(ti, m.bi(wl), m.sx(loi, 8 * j, 8))
+        ph := m.mul(ti, m.bi(wh), m.sx(hii, 8 * j, 8))
+        sum = m.add(ti, m.add(ti, sum, pl), ph)
+    m.c(SPV_OP_IADD, [ti, accn, sum, i0])
+    m.c(SPV_OP_IADD, [tu, kn, kk, m.cu(1)])
+    m.c(SPV_OP_BRANCH, [cont])
+    m.c(SPV_OP_LABEL, [cont])
+    m.c(SPV_OP_BRANCH, [header])
+    m.c(SPV_OP_LABEL, [merge])
+    spv_end(mut m, k, k.i, acc)
+
+## Thread split of the GGUF kernels: `lane = i % tw`, `rb = i / tw`, `block = rb % nb`, and the weight block number
+## `rb + r0 * nb`. Returns them as `[lane, rb, block, blk]`.
+fn spv_qsplit(mut m Spv, k Sk) List[int]
+    tu := m.tu
+    nb := k.pcs[0]
+    r0 := k.pcs[1]
+    tw := k.pcs[2]
+    lane := m.r(SPV_OP_UMOD, tu, [k.i, tw])
+    rb := m.r(SPV_OP_UDIV, tu, [k.i, tw])
+    block := m.r(SPV_OP_UMOD, tu, [rb, nb])
+    blk := m.add(tu, rb, m.mul(tu, r0, nb))
+    [lane, rb, block, blk]
+
+## The `uint` of weight bytes `4 * kk .. 4 * kk + 3` after the 2-byte scale of a block of `bsz2 * 2` bytes (blocks of 34
+## and 18 bytes are only 2-byte aligned, so it is read as two half-words).
+fn spv_hword(mut m Spv, k Sk, h int, kk int) int
+    tu := m.tu
+    lo := m.half(k.wvar, m.add(tu, h, m.cu(2 * kk)))
+    hi := m.half(k.wvar, m.add(tu, h, m.cu(2 * kk + 1)))
+    m.r(SPV_OP_BITWISE_OR, tu, [lo, m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [hi, m.cu(16)])])
+
+## The Q8_0 kernel (std.gpu.14 on Vulkan): `sum(w * x)` over the 32 `i8` weights of a block of 34 bytes, equal to the
+## Metal kernel's `out[i]`. Push constants `nb, r0, tw, n`; a weight matrix of under 8 GiB.
+fn spv_q8_0() List[int]
+    mut m := spv_new()
+    k := spv_begin(mut m, [SPV_KU, SPV_KU, SPV_KI], 4, 64)
+    tu := m.tu
+    ti := m.ti
+    tw := k.pcs[2]
+    s := spv_qsplit(mut m, k)
+    h := m.add(tu, m.mul(tu, s[3], m.cu(17)), m.cu(1))
+    xi := m.add(tu, m.mul(tu, m.mul(tu, s[2], m.cu(8)), tw), s[0])
+    mut sum := m.ci(0)
+    for kk in 0..8
+        wv := m.bi(spv_hword(mut m, k, h, kk))
+        xv := m.bi(m.ldw(k.xvar, m.add(tu, xi, m.mul(tu, m.cu(kk), tw))))
+        for j in 0..4
+            sum = m.add(ti, sum, m.mul(ti, m.sx(wv, 8 * j, 8), m.sx(xv, 8 * j, 8)))
+    spv_end(mut m, k, k.i, sum)
+
+## The Q4_0 kernel (std.gpu.14 on Vulkan): `sum((nib - 8) * x)` over the 32 weights of a block of 18 bytes, the low
+## nibbles against the first 16 activations of the block and the high ones against the next 16.
+fn spv_q4_0() List[int]
+    mut m := spv_new()
+    k := spv_begin(mut m, [SPV_KU, SPV_KU, SPV_KI], 4, 64)
+    tu := m.tu
+    ti := m.ti
+    tw := k.pcs[2]
+    s := spv_qsplit(mut m, k)
+    h := m.add(tu, m.mul(tu, s[3], m.cu(9)), m.cu(1))
+    xi := m.add(tu, m.mul(tu, m.mul(tu, s[2], m.cu(8)), tw), s[0])
+    m8 := m.ci(-8)
+    mut sum := m.ci(0)
+    for kk in 0..4
+        wv := spv_hword(mut m, k, h, kk)
+        x1 := m.bi(m.ldw(k.xvar, m.add(tu, xi, m.mul(tu, m.cu(kk), tw))))
+        x2 := m.bi(m.ldw(k.xvar, m.add(tu, xi, m.mul(tu, m.cu(kk + 4), tw))))
+        for j in 0..4
+            lo := m.add(ti, m.bi(m.ux(wv, 8 * j, 4)), m8)
+            hi := m.add(ti, m.bi(m.ux(wv, 8 * j + 4, 4)), m8)
+            sum = m.add(ti, sum, m.add(
+                ti,
+                m.mul(ti, lo, m.sx(x1, 8 * j, 8)),
+                m.mul(ti, hi, m.sx(x2, 8 * j, 8)),
+            ))
+    spv_end(mut m, k, k.i, sum)
+
+## Byte `j` (0 to 11) of the packed 12 scale bytes `s0, s1, s2` of a Q4_K block, with `bits` from bit `lsb` of it.
+fn spv_sbyte(mut m Spv, s List[int], j int, lsb int, bits int) int
+    word := if j < 4 then s[0] elif j < 8 then s[1] else s[2]
+    m.ux(word, 8 * (j % 4) + lsb, bits)
+
+## The Q4_K kernel (std.gpu.15 on Vulkan): a thread is one (row, super-block, lane) over a block of 144 bytes (36 words):
+## `sumi = sum_j sc[j] * dot_j` to `out[rb * 2 * tw + lane]` and `summs = sum_j m[j] * xsum_j` to the next `tw`, with the
+## 6-bit scales and mins unpacked as ggml's `get_scale_min_k4`. A weight matrix of under 16 GiB.
+fn spv_q4_k() List[int]
+    mut m := spv_new()
+    k := spv_begin(mut m, [SPV_KU, SPV_KU, SPV_KI], 4, 64)
+    tu := m.tu
+    ti := m.ti
+    tw := k.pcs[2]
+    s := spv_qsplit(mut m, k)
+    wu := m.mul(tu, s[3], m.cu(36))
+    sc3 := [
+        m.ldw(k.wvar, m.add(tu, wu, m.cu(1))),
+        m.ldw(k.wvar, m.add(tu, wu, m.cu(2))),
+        m.ldw(k.wvar, m.add(tu, wu, m.cu(3))),
+    ]
+    xi := m.add(tu, m.mul(tu, m.mul(tu, s[2], m.cu(64)), tw), s[0])
+    mut sumi := m.ci(0)
+    mut summs := m.ci(0)
+    for j in 0..8
+        mut sc := 0
+        mut mn := 0
+        if j < 4
+            sc = m.bi(spv_sbyte(mut m, sc3, j, 0, 6))
+            mn = m.bi(spv_sbyte(mut m, sc3, j + 4, 0, 6))
+        else
+            lo4 := spv_sbyte(mut m, sc3, j + 4, 0, 4)
+            hi4 := spv_sbyte(mut m, sc3, j + 4, 4, 4)
+            sh := m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [spv_sbyte(mut m, sc3, j - 4, 6, 2), m.cu(4)])
+            sh2 := m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [spv_sbyte(mut m, sc3, j, 6, 2), m.cu(4)])
+            sc = m.bi(m.r(SPV_OP_BITWISE_OR, tu, [lo4, sh]))
+            mn = m.bi(m.r(SPV_OP_BITWISE_OR, tu, [hi4, sh2]))
+        shift := (j % 2) * 4
+        q := m.add(tu, wu, m.cu(4 + (j / 2) * 8))
+        mut dot := m.ci(0)
+        mut xs := m.ci(0)
+        for kk in 0..8
+            qw := m.ldw(k.wvar, m.add(tu, q, m.cu(kk)))
+            x := m.bi(m.ldw(k.xvar, m.add(tu, xi, m.mul(tu, m.cu(j * 8 + kk), tw))))
+            for b in 0..4
+                xb := m.sx(x, 8 * b, 8)
+                a := m.bi(m.ux(qw, 8 * b + shift, 4))
+                dot = m.add(ti, dot, m.mul(ti, a, xb))
+                xs = m.add(ti, xs, xb)
+        sumi = m.add(ti, sumi, m.mul(ti, sc, dot))
+        summs = m.add(ti, summs, m.mul(ti, mn, xs))
+    base := m.mul(tu, s[1], m.cu(2))
+    i0 := m.add(tu, m.mul(tu, base, tw), s[0])
+    m.bst(SPV_KI, k.ovar, i0, sumi)
+    i1 := m.add(tu, m.mul(tu, m.add(tu, base, m.cu(1)), tw), s[0])
+    spv_end(mut m, k, i1, summs)
+
+## Binary64 constants of fdlibm's exp (tools/gpu/msl/sf64.h) as signed 64-bit patterns.
+SPV_C_LN2HI := 4604418534311723008
+SPV_C_LN2LO := 4461442080421002358
+SPV_C_INVLN2 := 4609176140021203710
+SPV_C_P1 := 4595172819793696062
+SPV_C_P2 := -4654820494858601069
+SPV_C_P3 := 4544508515198557740
+SPV_C_P4 := -4702957295668925455
+SPV_C_P5 := 4496342204012209360
+SPV_C_T700 := 4649368480934526976
+SPV_C_TSMALL := 4481081629233643520
+SPV_C_T034 := 4599914934686071279
+SPV_C_T104 := 4607361305248770931
+SPV_C_OVER := 4649454530587146735
+SPV_C_UNDER := -4573606559926636462
+SPV_C_ONE := 4607182418800017408
+SPV_C_TWO := 4611686018427387904
+SPV_C_HALF := 4602678819172646912
+SPV_C_SIGN := -9223372036854775808
+SPV_C_INF := 9218868437227405312
+SPV_C_NAN := 9221120237041090560
+SPV_C_NEG1E300 := -128383115725867620
+
+## The `double` whose bits are `2^k` for an `int` `k` in the normal range: `(k + 1023) << 52`.
+fn spv_pow2(mut m Spv, k int) int
+    if m.soft
+        return m.mk(m.u0, m.u(
+            SPV_OP_SHIFT_LEFT_LOGICAL,
+            m.bi_u(m.add(m.ti, k, m.ci(1023))),
+            m.cu(20),
+        ))
+    kb := m.r(SPV_OP_BITCAST, m.tu, [m.add(m.ti, k, m.ci(1023))])
+    l := m.r(SPV_OP_U_CONVERT, m.tyl(), [kb])
+    m.l2d(m.r(SPV_OP_SHIFT_LEFT_LOGICAL, m.tyl(), [l, m.cu(52)]))
+
+## `r - t * (P1 + t * (P2 + ...))` with `t = r * r`: the series of fdlibm's `exp` (`sf_exp_c`).
+fn spv_exp_c(mut m Spv, r int) int
+    t := m.dmul(r, r)
+    mut u := m.dadd(m.cd(SPV_C_P4), m.dmul(t, m.cd(SPV_C_P5)))
+    u = m.dadd(m.cd(SPV_C_P3), m.dmul(t, u))
+    u = m.dadd(m.cd(SPV_C_P2), m.dmul(t, u))
+    u = m.dadd(m.cd(SPV_C_P1), m.dmul(t, u))
+    m.dsub(r, m.dmul(t, u))
+
+## `exp(x)` of the `double` `x`, step for step as the CPU's `exp` (`sf_exp` of tools/gpu/msl/sf64.h): every branch is
+## computed and one result is selected, and every operation rounds alone.
+fn spv_exp(mut m Spv, x int) int
+    tb := m.tb
+    td := m.tyd()
+    one := m.cd(SPV_C_ONE)
+    two := m.cd(SPV_C_TWO)
+    half := m.cd(SPV_C_HALF)
+    zero := m.cd(0)
+    ax := m.dext(4, [x])
+    isnan := m.d_isnan(x)
+    nbig := m.dlt(ax, m.cd(SPV_C_T700))
+    big := m.r(SPV_OP_LOGICAL_NOT, tb, [nbig])
+    over := m.r(SPV_OP_LOGICAL_AND, tb, [big, m.dgt(x, m.cd(SPV_C_OVER))])
+    under := m.r(SPV_OP_LOGICAL_AND, tb, [big, m.dlt(x, m.cd(SPV_C_UNDER))])
+    small := m.r(SPV_OP_LOGICAL_AND, tb, [nbig, m.dlt(ax, m.cd(SPV_C_TSMALL))])
+    mid := m.r(SPV_OP_LOGICAL_AND, tb, [nbig, m.dle(ax, m.cd(SPV_C_T034))])
+    rs := m.dadd(one, x)
+    rr := m.dsub(x, m.cd(SPV_C_SIGN))
+    cc := spv_exp_c(mut m, rr)
+    qq := m.ddiv(m.dmul(rr, cc), m.dsub(cc, two))
+    rm := m.dsub(one, m.dsub(qq, rr))
+    pos := m.dgt(x, zero)
+    t104 := m.r(SPV_OP_LOGICAL_AND, tb, [nbig, m.dlt(ax, m.cd(SPV_C_T104))])
+    kf_a := m.sel(td, pos, one, m.dneg(one))
+    kf_b := m.dext(SPV_GL_FLOOR, [m.dadd(m.dmul(m.cd(SPV_C_INVLN2), x), half)])
+    kf_c := m.dext(SPV_GL_CEIL, [m.dsub(m.dmul(m.cd(SPV_C_INVLN2), x), half)])
+    kf := m.sel(td, t104, kf_a, m.sel(td, pos, kf_b, kf_c))
+    hi := m.dsub(x, m.dmul(kf, m.cd(SPV_C_LN2HI)))
+    lo := m.dmul(kf, m.cd(SPV_C_LN2LO))
+    r2 := m.dsub(hi, lo)
+    c2 := spv_exp_c(mut m, r2)
+    y := m.dsub(one, m.dsub(m.dsub(lo, m.ddiv(m.dmul(r2, c2), m.dsub(two, c2))), hi))
+    kk := m.d_to_i32(kf)
+    small_res := m.dmul(y, spv_pow2(mut m, kk))
+    # ldexp(y, k) for |x| >= 700: at most one step of 2^1000 each way.
+    c1 := m.r(173, tb, [kk, m.ci(1000)])
+    ra := m.sel(td, c1, m.dmul(y, spv_pow2(mut m, m.ci(1000))), y)
+    na := m.sel(m.ti, c1, m.r(SPV_OP_ISUB, m.ti, [kk, m.ci(1000)]), kk)
+    c3 := m.r(177, tb, [na, m.ci(-1000)])
+    rb := m.sel(td, c3, m.dmul(ra, spv_pow2(mut m, m.ci(-1000))), ra)
+    nb := m.sel(m.ti, c3, m.add(m.ti, na, m.ci(1000)), na)
+    big_res := m.dmul(rb, spv_pow2(mut m, nb))
+    gen := m.sel(td, big, big_res, small_res)
+    a1 := m.sel(td, mid, rm, gen)
+    a2 := m.sel(td, small, rs, a1)
+    a3 := m.sel(td, under, zero, a2)
+    a4 := m.sel(td, over, m.cd(SPV_C_INF), a3)
+    m.sel(td, isnan, x, a4)
+
+## 64-bit integer helpers of the fold kernel, native or on pairs: the `int` sign-extended, a sum, a product with `2^sh`, and the
+## `double` of a 64-bit integer.
+fn Spv.sext64(mut self, x int) int
+    if self.soft
+        return self.psext(x)
+    self.r(114, self.tyl(), [x])
+
+fn Spv.add64(mut self, a int, b int) int
+    if self.soft
+        return self.padd(a, b)
+    self.add(self.tyl(), a, b)
+
+fn Spv.mul64c(mut self, a int, sh int) int
+    if self.soft
+        return self.pshlc(a, sh)
+    self.mul(self.tyl(), self.cl(1.shl(sh)), a)
+
+fn Spv.d_from_i64(mut self, v int) int
+    if self.soft
+        return self.sf1(SPV_SF_FROM_I64, v)
+    self.r(SPV_OP_CONVERT_S_TO_F, self.tyd(), [v])
+
+## The `double` of the half-precision bits `h` (a `uint` of at most 16 bits), exactly.
+fn spv_f16_to_d(mut m Spv, h int) int
+    if m.soft
+        return m.lcall(SPV_SF_FROM_F16, m.tyv2(), [m.tu], [h])
+    td := m.tyd()
+    tb := m.tb
+    s := m.ux(h, 15, 1)
+    ex := m.ux(h, 10, 5)
+    f := m.ux(h, 0, 10)
+    zero_ex := m.r(SPV_OP_IEQUAL, tb, [ex, m.u0])
+    fq := m.sel(m.tu, zero_ex, f, m.r(SPV_OP_BITWISE_OR, m.tu, [f, m.cu(1024)]))
+    e := m.sel(m.tu, zero_ex, m.cu(1), ex)
+    p := m.l2d(m.r(SPV_OP_SHIFT_LEFT_LOGICAL, m.tyl(), [
+        m.r(SPV_OP_U_CONVERT, m.tyl(), [m.add(m.tu, e, m.cu(998))]),
+        m.cu(52),
+    ]))
+    val := m.dmul(m.r(SPV_OP_CONVERT_U_TO_F, td, [fq]), p)
+    neg := m.r(SPV_OP_IEQUAL, tb, [s, m.cu(1)])
+    v := m.sel(td, neg, m.dneg(val), val)
+    inf := m.sel(td, neg, m.dneg(m.cd(SPV_C_INF)), m.cd(SPV_C_INF))
+    isinf := m.r(SPV_OP_IEQUAL, tb, [ex, m.cu(31)])
+    fz := m.r(SPV_OP_IEQUAL, tb, [f, m.u0])
+    special := m.sel(td, fz, inf, m.cd(SPV_C_NAN))
+    m.sel(td, isinf, special, v)
+
+## The half-precision bits (a `uint`) of the `double` `d`: nearest, ties to even, once from the double, overflow to
+## infinity (`sf_to_f16`).
+fn spv_d_to_f16(mut m Spv, d int) int
+    if m.soft
+        return m.lcall(SPV_SF_TO_F16, m.tu, [m.tyv2()], [d])
+    tu := m.tu
+    tl := m.tyl()
+    tb := m.tb
+    a := m.d2l(d)
+    sgn := m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [
+        m.r(SPV_OP_U_CONVERT, tu, [m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tl, [a, m.cu(63)])]),
+        m.cu(15),
+    ])
+    ab := m.r(SPV_OP_BITWISE_AND, tl, [a, m.cl(9223372036854775807)])
+    isnan := m.r(SPV_OP_IS_NAN, tb, [d])
+    ge_inf := m.r(SPV_OP_UGREATER_EQUAL, tb, [ab, m.cl(SPV_C_INF)])
+    ef := m.r(SPV_OP_BITWISE_AND, tu, [
+        m.r(SPV_OP_U_CONVERT, tu, [m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tl, [a, m.cu(52)])]),
+        m.cu(2047),
+    ])
+    sig := m.r(SPV_OP_BITWISE_OR, tl, [
+        m.r(SPV_OP_BITWISE_AND, tl, [a, m.cl(4503599627370495)]),
+        m.cl(4503599627370496),
+    ])
+    he := m.r(SPV_OP_ISUB, m.ti, [m.bi(ef), m.ci(1008)])
+    normal := m.r(173, tb, [he, m.ci(0)])
+    extra := m.sel(m.ti, normal, m.ci(0), m.r(SPV_OP_ISUB, m.ti, [m.ci(1), he]))
+    shift := m.add(m.ti, m.ci(42), extra)
+    too := m.r(173, tb, [shift, m.ci(63)])
+    shc := m.sel(m.ti, too, m.ci(63), shift)
+    shu := m.r(SPV_OP_BITCAST, tu, [shc])
+    one := m.cl(1)
+    q := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tl, [sig, shu])
+    mask := m.r(SPV_OP_ISUB, tl, [m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tl, [one, shu]), one])
+    rem := m.r(SPV_OP_BITWISE_AND, tl, [sig, mask])
+    halfv := m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tl, [one, m.r(SPV_OP_ISUB, tu, [shu, m.cu(1)])])
+    gt := m.r(SPV_OP_UGREATER, tb, [rem, halfv])
+    eq := m.r(SPV_OP_IEQUAL, tb, [rem, halfv])
+    odd := m.r(SPV_OP_INOT_EQUAL, tb, [m.r(SPV_OP_BITWISE_AND, tl, [q, one]), m.cl(0)])
+    inc := m.r(SPV_OP_LOGICAL_OR, tb, [gt, m.r(SPV_OP_LOGICAL_AND, tb, [eq, odd])])
+    q2 := m.r(SPV_OP_U_CONVERT, tu, [m.add(tl, q, m.sel(tl, inc, one, m.cl(0)))])
+    hm1 := m.r(SPV_OP_BITCAST, tu, [m.r(SPV_OP_ISUB, m.ti, [he, m.ci(1)])])
+    v := m.add(tu, m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [hm1, m.cu(10)]), q2)
+    ovf := m.r(SPV_OP_UGREATER_EQUAL, tb, [v, m.cu(31744)])
+    nbits := m.sel(tu, ovf, m.cu(31744), v)
+    bits := m.sel(tu, normal, nbits, q2)
+    zero_ef := m.r(SPV_OP_IEQUAL, tb, [ef, m.u0])
+    lost := m.r(SPV_OP_LOGICAL_OR, tb, [zero_ef, too])
+    body := m.sel(tu, lost, sgn, m.r(SPV_OP_BITWISE_OR, tu, [sgn, bits]))
+    infr := m.r(SPV_OP_BITWISE_OR, tu, [sgn, m.cu(31744)])
+    nanr := m.r(SPV_OP_BITWISE_OR, tu, [sgn, m.cu(32256)])
+    m.sel(tu, isnan, nanr, m.sel(tu, ge_inf, infr, body))
+
+## The `double` of the bfloat16 bits `h`: the number whose single-precision bits are `h << 16`.
+fn spv_bf16_to_d(mut m Spv, h int) int
+    if m.soft
+        return m.lcall(SPV_SF_FROM_F32, m.tyv2(), [m.tu], [h])
+    tf := m.tyf()
+    f := m.r(SPV_OP_BITCAST, tf, [m.r(SPV_OP_SHIFT_LEFT_LOGICAL, m.tu, [h, m.cu(16)])])
+    m.r(SPV_OP_F_CONVERT, m.tyd(), [f])
+
+## The 16 partial sums of the std.tensor.5 dot halved in the CPU's order (`ops_halve16`): `s[l] += s[l + 8]`, `s[l] += s[l + 4]`,
+## then `(s0 + s2) + (s1 + s3)`.
+fn spv_halve16(mut m Spv, p List[int]) int
+    mut s := p
+    for l in 0..8
+        s[l] = m.dadd(s[l], s[l + 8])
+    for l in 0..4
+        s[l] = m.dadd(s[l], s[l + 4])
+    m.dadd(m.dadd(s[0], s[2]), m.dadd(s[1], s[3]))
+
+## `y[i] = a[i] + b[i]`.
+fn spv_add_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 1, 64)
+    x := m.bld(SPV_KD, k.vars[0], k.i)
+    y := m.bld(SPV_KD, k.vars[1], k.i)
+    m.bst(SPV_KD, k.vars[2], k.i, m.dadd(x, y))
+    spv_finish(mut m, k)
+
+## `out[i] = g[i] / (1.0 + exp(-g[i])) * u[i]`.
+fn spv_swiglu_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 1, 64)
+    g := m.bld(SPV_KD, k.vars[0], k.i)
+    u := m.bld(SPV_KD, k.vars[1], k.i)
+    e := spv_exp(mut m, m.dneg(g))
+    m.bst(SPV_KD, k.vars[2], k.i, m.dmul(m.ddiv(g, m.dadd(m.cd(SPV_C_ONE), e)), u))
+    spv_finish(mut m, k)
+
+## RoPE in place: `v[b+i] = a*cs[i] - c*sn[i]`, `v[b+i+half] = c*cs[i] + a*sn[i]`; one thread for each (head, i < hd / 2).
+fn spv_rope_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 2, 64)
+    tu := m.tu
+    hd := k.pcs[0]
+    half := m.r(SPV_OP_UDIV, tu, [hd, m.cu(2)])
+    h := m.r(SPV_OP_UDIV, tu, [k.i, half])
+    kk := m.r(SPV_OP_UMOD, tu, [k.i, half])
+    b := m.mul(tu, h, hd)
+    i0 := m.add(tu, b, kk)
+    i1 := m.add(tu, i0, half)
+    a := m.bld(SPV_KD, k.vars[0], i0)
+    c := m.bld(SPV_KD, k.vars[0], i1)
+    cs := m.bld(SPV_KD, k.vars[1], kk)
+    sn := m.bld(SPV_KD, k.vars[2], kk)
+    m.bst(SPV_KD, k.vars[0], i0, m.dsub(m.dmul(a, cs), m.dmul(c, sn)))
+    m.bst(SPV_KD, k.vars[0], i1, m.dadd(m.dmul(c, cs), m.dmul(a, sn)))
+    spv_finish(mut m, k)
+
+## Stores the half `h` at half-word `idx` of the `uint` buffer `v`: clears its 16 bits and sets them, atomically, so
+## two threads writing the two halves of one word do not lose one.
+fn spv_store_half(mut m Spv, v int, idx int, h int)
+    tu := m.tu
+    word := m.r(SPV_OP_SHIFT_RIGHT_LOGICAL, tu, [idx, m.cu(1)])
+    sh := m.mul(tu, m.r(SPV_OP_BITWISE_AND, tu, [idx, m.cu(1)]), m.cu(16))
+    mask := m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [m.cu(65535), sh])
+    p := m.r(SPV_OP_ACCESS_CHAIN, m.psb_u, [v, m.u0, word])
+    m.r(SPV_OP_ATOMIC_AND, tu, [p, m.cu(1), m.u0, m.r(SPV_OP_NOT, tu, [mask])])
+    m.r(SPV_OP_ATOMIC_OR, tu, [p, m.cu(1), m.u0, m.r(SPV_OP_SHIFT_LEFT_LOGICAL, tu, [h, sh])])
+
+## Appends a position to the half caches: `kc[pos * w + i]` and `vc[pos * w + i]` are the halves of `k[i]` and `v[i]`.
+fn spv_kv_append_f16(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KU, SPV_KU], 3, 64)
+    pos := k.pcs[0]
+    w := k.pcs[1]
+    idx := m.add(m.tu, m.mul(m.tu, pos, w), k.i)
+    spv_store_half(mut m, k.vars[2], idx, spv_d_to_f16(mut m, m.bld(SPV_KD, k.vars[0], k.i)))
+    spv_store_half(mut m, k.vars[3], idx, spv_d_to_f16(mut m, m.bld(SPV_KD, k.vars[1], k.i)))
+    spv_finish(mut m, k)
+
+## RMSNorm: `y[i] = x[i] * k * w[i]`, `k = 1 / sqrt(ss / n + eps)`; one workgroup of 64. Mode 0 sums `ss` in order; mode 1 is
+## `x.dot(x)` (16 partial sums by 16 threads, halved, then the tail), as the CPU's.
+fn spv_rms_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 5, 64)
+    tu := m.tu
+    td := m.tyd()
+    tb := m.tb
+    n := k.pcs[0]
+    mode := k.pcs[3]
+    x := k.vars[0]
+    w := k.vars[1]
+    y := k.vars[2]
+    part := m.shared(SPV_KD, 16)
+    kk := m.shared(SPV_KD, 1)
+    zero := m.cd(0)
+    body := m.mul(tu, m.r(SPV_OP_UDIV, tu, [n, m.cu(16)]), m.cu(16))
+    is1 := m.r(SPV_OP_IEQUAL, tb, [mode, m.cu(1)])
+    lt16 := m.r(SPV_OP_ULESS_THAN, tb, [k.lid, m.cu(16)])
+    mg := m.if_start(m.r(SPV_OP_LOGICAL_AND, tb, [is1, lt16]))
+    acc := m.var(td)
+    m.vst(acc, zero)
+    lp := m.loop_start(tu, k.lid, body)
+    xv := m.bld(SPV_KD, x, lp.cur)
+    m.vst(acc, m.dadd(m.vld(td, acc), m.dmul(xv, xv)))
+    m.loop_end(lp, m.cu(16))
+    m.sst(part, k.lid, m.vld(td, acc))
+    m.if_end(mg)
+    m.barrier()
+    mg2 := m.if_start(m.r(SPV_OP_IEQUAL, tb, [k.lid, m.u0]))
+    ss := m.var(td)
+    ids := m.if_else_start(is1)
+    mut ps := List[int]()
+    for l in 0..16
+        ps.push(m.sld(SPV_KD, part, m.cu(l)))
+    m.vst(ss, spv_halve16(mut m, ps))
+    lp2 := m.loop_start(tu, body, n)
+    xv2 := m.bld(SPV_KD, x, lp2.cur)
+    m.vst(ss, m.dadd(m.vld(td, ss), m.dmul(xv2, xv2)))
+    m.loop_end(lp2, m.cu(1))
+    m.if_else(ids)
+    m.vst(ss, zero)
+    lp3 := m.loop_start(tu, m.u0, n)
+    xv3 := m.bld(SPV_KD, x, lp3.cur)
+    m.vst(ss, m.dadd(m.vld(td, ss), m.dmul(xv3, xv3)))
+    m.loop_end(lp3, m.cu(1))
+    m.if_end(ids[1])
+    nf := m.d_from_u32(n)
+    eps := m.dbits(k.pcs[1], k.pcs[2])
+    mm := m.dadd(m.ddiv(m.vld(td, ss), nf), eps)
+    m.sst(kk, m.u0, m.ddiv(m.cd(SPV_C_ONE), m.dext(SPV_GL_SQRT, [mm])))
+    m.if_end(mg2)
+    m.barrier()
+    kv := m.sld(SPV_KD, kk, m.u0)
+    lp4 := m.loop_start(tu, k.lid, n)
+    j := lp4.cur
+    m.bst(SPV_KD, y, j, m.dmul(m.dmul(m.bld(SPV_KD, x, j), kv), m.bld(SPV_KD, w, j)))
+    m.loop_end(lp4, m.cu(64))
+    spv_finish(mut m, k)
+
+## The index of the first largest of `x[0..n)` to `out[0]`: one workgroup of 256, each thread the best of its strided
+## elements, thread 0 the best of those (the lowest index on a tie).
+fn spv_argmax_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KI], 2, 256)
+    tu := m.tu
+    ti := m.ti
+    td := m.tyd()
+    tb := m.tb
+    n := k.pcs[0]
+    x := k.vars[0]
+    out := k.vars[1]
+    bv := m.shared(SPV_KD, 256)
+    bi := m.shared(SPV_KI, 256)
+    best := m.var(tu)
+    m.vst(best, m.sel(tu, m.r(SPV_OP_ULESS_THAN, tb, [k.lid, n]), k.lid, m.u0))
+    lp := m.loop_start(tu, m.add(tu, k.lid, m.cu(256)), n)
+    j := lp.cur
+    xj := m.bld(SPV_KD, x, j)
+    xb := m.bld(SPV_KD, x, m.vld(tu, best))
+    mg := m.if_start(m.dgt(xj, xb))
+    m.vst(best, j)
+    m.if_end(mg)
+    m.loop_end(lp, m.cu(256))
+    b := m.vld(tu, best)
+    m.sst(bv, k.lid, m.bld(SPV_KD, x, b))
+    m.sst(bi, k.lid, m.bi(b))
+    m.barrier()
+    mg2 := m.if_start(m.r(SPV_OP_IEQUAL, tb, [k.lid, m.u0]))
+    bvar := m.var(ti)
+    vvar := m.var(td)
+    m.vst(bvar, m.sld(SPV_KI, bi, m.u0))
+    m.vst(vvar, m.sld(SPV_KD, bv, m.u0))
+    lp2 := m.loop_start(tu, m.cu(1), m.cu(256))
+    bvl := m.sld(SPV_KD, bv, lp2.cur)
+    bil := m.sld(SPV_KI, bi, lp2.cur)
+    v := m.vld(td, vvar)
+    bb := m.vld(ti, bvar)
+    c1 := m.dgt(bvl, v)
+    nl := m.r(SPV_OP_LOGICAL_NOT, tb, [m.dgt(v, bvl)])
+    c2 := m.r(SPV_OP_LOGICAL_AND, tb, [nl, m.r(177, tb, [bil, bb])])
+    mg3 := m.if_start(m.r(SPV_OP_LOGICAL_OR, tb, [c1, c2]))
+    m.vst(vvar, bvl)
+    m.vst(bvar, bil)
+    m.if_end(mg3)
+    m.loop_end(lp2, m.cu(1))
+    m.bst(SPV_KI, out, m.u0, m.vld(ti, bvar))
+    m.if_end(mg2)
+    spv_finish(mut m, k)
+
+## Attention of the query head of the workgroup (64 threads) over positions `0..n-1` of the half caches: scores with the
+## std.tensor.5 dot order, `exp(score - max) / sum` with the sum in order, the output summed over blocks of 16 positions
+## (`attn_f16` of tools/gpu/msl/ops.h). `sc` is `maxn` doubles of scratch a head.
+fn spv_attn_f16(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KU, SPV_KU, SPV_KD, SPV_KD], 8, 64)
+    tu := m.tu
+    td := m.tyd()
+    tb := m.tb
+    q := k.vars[0]
+    kc := k.vars[1]
+    vc := k.vars[2]
+    sc := k.vars[3]
+    out := k.vars[4]
+    m.d(SPV_OP_DECORATE, [sc, 23])
+    n := k.pcs[0]
+    nkv := k.pcs[1]
+    rep := k.pcs[2]
+    hd := k.pcs[3]
+    maxn := k.pcs[4]
+    scale := m.dbits(k.pcs[5], k.pcs[6])
+    zero := m.cd(0)
+    kvh := m.r(SPV_OP_UDIV, tu, [k.gid, rep])
+    sb := m.mul(tu, k.gid, maxn)
+    qb := m.mul(tu, k.gid, hd)
+    body := m.mul(tu, m.r(SPV_OP_UDIV, tu, [hd, m.cu(16)]), m.cu(16))
+    sumbuf := m.shared(SPV_KD, 1)
+    # scores: t strided over the threads
+    lpt := m.loop_start(tu, k.lid, n)
+    t := lpt.cur
+    kp := m.mul(tu, m.add(tu, m.mul(tu, t, nkv), kvh), hd)
+    mut vs := List[int]()
+    for l in 0..16
+        pv := m.var(td)
+        m.vst(pv, zero)
+        lpj := m.loop_start(tu, m.cu(l), body)
+        qv := m.bld(SPV_KD, q, m.add(tu, qb, lpj.cur))
+        kv := spv_f16_to_d(mut m, m.half(kc, m.add(tu, kp, lpj.cur)))
+        m.vst(pv, m.dadd(m.vld(td, pv), m.dmul(qv, kv)))
+        m.loop_end(lpj, m.cu(16))
+        vs.push(pv)
+    mut ps := List[int]()
+    for pv in vs
+        ps.push(m.vld(td, pv))
+    hv := spv_halve16(mut m, ps)
+    acc := m.var(td)
+    m.vst(acc, m.sel(td, m.r(SPV_OP_UGREATER, tb, [body, m.u0]), hv, zero))
+    lpk := m.loop_start(tu, body, hd)
+    qv2 := m.bld(SPV_KD, q, m.add(tu, qb, lpk.cur))
+    kv2 := spv_f16_to_d(mut m, m.half(kc, m.add(tu, kp, lpk.cur)))
+    m.vst(acc, m.dadd(m.vld(td, acc), m.dmul(qv2, kv2)))
+    m.loop_end(lpk, m.cu(1))
+    m.bst(SPV_KD, sc, m.add(tu, sb, t), m.dmul(m.vld(td, acc), scale))
+    m.loop_end(lpt, m.cu(64))
+    m.barrier()
+    # thread 0: the maximum, the exponentials and their sum in order
+    mg := m.if_start(m.r(SPV_OP_IEQUAL, tb, [k.lid, m.u0]))
+    mx := m.var(td)
+    m.vst(mx, m.cd(SPV_C_NEG1E300))
+    lp2 := m.loop_start(tu, m.u0, n)
+    st := m.bld(SPV_KD, sc, m.add(tu, sb, lp2.cur))
+    mg2 := m.if_start(m.dgt(st, m.vld(td, mx)))
+    m.vst(mx, st)
+    m.if_end(mg2)
+    m.loop_end(lp2, m.cu(1))
+    sm := m.var(td)
+    m.vst(sm, zero)
+    lp3 := m.loop_start(tu, m.u0, n)
+    ix := m.add(tu, sb, lp3.cur)
+    e := spv_exp(mut m, m.dsub(m.bld(SPV_KD, sc, ix), m.vld(td, mx)))
+    m.bst(SPV_KD, sc, ix, e)
+    m.vst(sm, m.dadd(m.vld(td, sm), e))
+    m.loop_end(lp3, m.cu(1))
+    m.sst(sumbuf, m.u0, m.vld(td, sm))
+    m.if_end(mg)
+    m.barrier()
+    sum := m.sld(SPV_KD, sumbuf, m.u0)
+    lp4 := m.loop_start(tu, k.lid, n)
+    ix2 := m.add(tu, sb, lp4.cur)
+    m.bst(SPV_KD, sc, ix2, m.ddiv(m.bld(SPV_KD, sc, ix2), sum))
+    m.loop_end(lp4, m.cu(64))
+    m.barrier()
+    nbk := m.r(SPV_OP_UDIV, tu, [m.add(tu, n, m.cu(15)), m.cu(16)])
+    lpf := m.loop_start(tu, k.lid, hd)
+    f := lpf.cur
+    o := m.var(td)
+    m.vst(o, zero)
+    lpb := m.loop_start(tu, m.u0, nbk)
+    mut parts := List[int]()
+    for l in 0..16
+        tt := m.add(tu, m.mul(tu, lpb.cur, m.cu(16)), m.cu(l))
+        valid := m.r(SPV_OP_ULESS_THAN, tb, [tt, n])
+        tc := m.sel(tu, valid, tt, m.u0)
+        wv := m.sel(td, valid, m.bld(SPV_KD, sc, m.add(tu, sb, tc)), zero)
+        vi := m.add(tu, m.mul(tu, m.add(tu, m.mul(tu, tc, nkv), kvh), hd), f)
+        vv := m.sel(td, valid, spv_f16_to_d(mut m, m.half(vc, vi)), zero)
+        parts.push(m.dadd(zero, m.dmul(wv, vv)))
+    m.vst(o, m.dadd(m.vld(td, o), spv_halve16(mut m, parts)))
+    m.loop_end(lpb, m.cu(1))
+    m.bst(SPV_KD, out, m.add(tu, qb, f), m.vld(td, o))
+    m.loop_end(lpf, m.cu(64))
+    spv_finish(mut m, k)
+
+## The finished double of each (row, lane) from the integer sums of a kernel, the groups added in order with the CPU's
+## expression for the `mode` (`fold_f64` of tools/gpu/msl/ops.h).
+fn spv_fold_f64(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KI, SPV_KU, SPV_KU, SPV_KD, SPV_KD, SPV_KD, SPV_KD], 13, 64)
+    tu := m.tu
+    td := m.tyd()
+    tl := m.tyl()
+    tb := m.tb
+    sums := k.vars[0]
+    sc := k.vars[1]
+    bi := k.vars[2]
+    sx := k.vars[3]
+    cx := k.vars[4]
+    xs := k.vars[5]
+    out := k.vars[6]
+    groups := k.pcs[0]
+    tw := k.pcs[1]
+    mode := k.pcs[2]
+    pstride := k.pcs[3]
+    soff := k.pcs[4]
+    srow := k.pcs[5]
+    sgrp := k.pcs[6]
+    boff := k.pcs[7]
+    brow := k.pcs[8]
+    bgrp := k.pcs[9]
+    lanes := k.pcs[10]
+    sfmt := k.pcs[11]
+    zero := m.cd(0)
+    lane := m.r(SPV_OP_UMOD, tu, [k.i, lanes])
+    row := m.r(SPV_OP_UDIV, tu, [k.i, lanes])
+    acc := m.var(td)
+    m.vst(acc, zero)
+    lp := m.loop_start(tu, m.u0, groups)
+    g := lp.cur
+    at := m.add(tu, m.mul(tu, m.add(tu, m.mul(tu, row, groups), g), tw), lane)
+    lg := m.add(tu, m.mul(tu, lane, groups), g)
+    sxg := m.bld(SPV_KD, sx, lg)
+    sh := m.half(sc, m.add(tu, soff, m.add(tu, m.mul(tu, row, srow), m.mul(tu, g, sgrp))))
+    isbf := m.r(SPV_OP_IEQUAL, tb, [sfmt, m.cu(1)])
+    s := m.sel(td, isbf, spv_bf16_to_d(mut m, sh), spv_f16_to_d(mut m, sh))
+    term := m.var(td)
+    bidx := m.add(tu, boff, m.add(tu, m.mul(tu, row, brow), m.mul(tu, g, bgrp)))
+    mg4 := m.if_start(m.r(SPV_OP_IEQUAL, tb, [mode, m.cu(4)]))
+    bh := m.half(bi, bidx)
+    dmin := m.sel(td, isbf, spv_bf16_to_d(mut m, bh), spv_f16_to_d(mut m, bh))
+    fa := m.d_from_i32(m.bld(SPV_KI, sums, at))
+    fb := m.d_from_i32(m.bld(SPV_KI, sums, m.add(tu, pstride, at)))
+    m.vst(term, m.dmul(sxg, m.dsub(m.dmul(s, fa), m.dmul(dmin, fb))))
+    m.if_end(mg4)
+    mlt := m.r(SPV_OP_ULESS_THAN, tb, [mode, m.cu(4)])
+    mg5 := m.if_start(mlt)
+    vv := m.var(tl)
+    m.vst(vv, m.sext64(m.bld(SPV_KI, sums, at)))
+    is02 := m.r(SPV_OP_LOGICAL_OR, tb, [
+        m.r(SPV_OP_IEQUAL, tb, [mode, m.u0]),
+        m.r(SPV_OP_IEQUAL, tb, [mode, m.cu(2)]),
+    ])
+    mg6 := m.if_start(is02)
+    s1 := m.sext64(m.bld(SPV_KI, sums, m.add(tu, pstride, at)))
+    s2 := m.sext64(m.bld(SPV_KI, sums, m.add(tu, m.mul(tu, m.cu(2), pstride), at)))
+    v1 := m.add64(m.vld(tl, vv), m.mul64c(s1, 8))
+    m.vst(vv, m.add64(v1, m.mul64c(s2, 16)))
+    m.if_end(mg6)
+    fv := m.d_from_i64(m.vld(tl, vv))
+    mgA := m.if_start(m.r(SPV_OP_IEQUAL, tb, [mode, m.u0]))
+    bh0 := m.half(bi, bidx)
+    b0 := m.sel(td, isbf, spv_bf16_to_d(mut m, bh0), spv_f16_to_d(mut m, bh0))
+    t0 := m.dadd(m.dmul(m.dmul(s, sxg), fv), m.dmul(b0, m.bld(SPV_KD, xs, lg)))
+    m.vst(term, t0)
+    m.if_end(mgA)
+    mgB := m.if_start(m.r(SPV_OP_IEQUAL, tb, [mode, m.cu(1)]))
+    bh1 := m.half(bi, bidx)
+    b1 := m.sel(td, isbf, spv_bf16_to_d(mut m, bh1), spv_f16_to_d(mut m, bh1))
+    inner := m.dadd(m.dmul(sxg, fv), m.bld(SPV_KD, cx, lg))
+    m.vst(term, m.dadd(m.dmul(s, inner), m.dmul(b1, m.bld(SPV_KD, xs, lg))))
+    m.if_end(mgB)
+    mgC := m.if_start(m.r(SPV_OP_IEQUAL, tb, [mode, m.cu(2)]))
+    m.vst(term, m.dmul(m.dmul(s, sxg), fv))
+    m.if_end(mgC)
+    mgD := m.if_start(m.r(SPV_OP_IEQUAL, tb, [mode, m.cu(3)]))
+    inner3 := m.dadd(m.dmul(sxg, fv), m.bld(SPV_KD, cx, lg))
+    m.vst(term, m.dmul(s, inner3))
+    m.if_end(mgD)
+    m.if_end(mg5)
+    m.vst(acc, m.dadd(m.vld(td, acc), m.vld(td, term)))
+    m.loop_end(lp, m.cu(1))
+    m.bst(SPV_KD, out, k.i, m.vld(td, acc))
+    spv_finish(mut m, k)
+
+## The SPIR-V pipeline of a GGUF kernel (`q8_0`, `q4_0` or `q4_k`; std.gpu.14, std.gpu.15), for `std.gpu.quant`: the
+## buffers `w`, `xt`, `out` and the constants `nb, r0, tw`. A `GpuError` where the host is not Vulkan.
+pub fn Device.quant_pipeline(self, kind str) Pipeline ! GpuError
+    if self.vk == 0
+        return GpuError(why: "std.gpu.22: quant_pipeline is the Vulkan host's; Metal has its own MSL")
+    if kind == "q8_0"
+        return self.vk_pipeline(spv_q8_0(), 3, 3)
+    if kind == "q4_0"
+        return self.vk_pipeline(spv_q4_0(), 3, 3)
+    if kind == "q4_k"
+        return self.vk_pipeline(spv_q4_k(), 3, 3)
+    GpuError(why: "std.gpu.22: no kernel `{kind}`")
+
+## True where the device is a Vulkan one (std.gpu.22).
+pub fn Device.vulkan(self) bool
+    self.vk != 0
+
+## A test kernel of the arithmetic (std.gpu.22): `out[i] = op(a[i], b[i])` for the operation number in the first constant (0 add,
+## 1 sub, 2 mul, 3 div, 4 sqrt, 5 less-than as 1.0 or 0.0, 6 floor, 7 ceil, 8 exp, 9 a rounded to half precision and back, 10
+## the integer part as a `double`), the count the second; the soft and the native `double` give the same bits for each.
+fn spv_sftest(soft bool) List[int]
+    mut m := spv_new_s(soft)
+    k := spv_begin(mut m, [SPV_KD, SPV_KD, SPV_KD], 2, 64)
+    td := m.tyd()
+    tb := m.tb
+    a := m.bld(SPV_KD, k.vars[0], k.i)
+    b := m.bld(SPV_KD, k.vars[1], k.i)
+    res := m.var(td)
+    m.vst(res, m.cd(0))
+    for c in 0..11
+        mg := m.if_start(m.r(SPV_OP_IEQUAL, tb, [k.pcs[0], m.cu(c)]))
+        mut v := a
+        if c == 0
+            v = m.dadd(a, b)
+        if c == 1
+            v = m.dsub(a, b)
+        if c == 2
+            v = m.dmul(a, b)
+        if c == 3
+            v = m.ddiv(a, b)
+        if c == 4
+            v = m.dext(SPV_GL_SQRT, [a])
+        if c == 5
+            v = m.sel(td, m.dlt(a, b), m.cd(SPV_C_ONE), m.cd(0))
+        if c == 6
+            v = m.dext(SPV_GL_FLOOR, [a])
+        if c == 7
+            v = m.dext(SPV_GL_CEIL, [a])
+        if c == 8
+            v = spv_exp(mut m, a)
+        if c == 9
+            v = spv_f16_to_d(mut m, spv_d_to_f16(mut m, a))
+        if c == 10
+            v = m.d_from_i32(m.d_to_i32(a))
+        m.vst(res, v)
+        m.if_end(mg)
+    m.bst(SPV_KD, k.vars[2], k.i, m.vld(td, res))
+    spv_finish(mut m, k)
+
+## The SPIR-V pipeline of a decode op (`rms`, `rope`, `add`, `swiglu`, `kv`, `attn`, `argmax`, `fold`; std.gpu.10 to
+## std.gpu.13), for `std.gpu.decode`. Binary64 buffers need `shaderFloat64` and `shaderInt64` on the device. A `GpuError`
+## where the host is not Vulkan.
+pub fn Device.decode_pipeline(self, kind str) Pipeline ! GpuError
+    if self.vk == 0
+        return GpuError(why: "std.gpu.22: decode_pipeline is the Vulkan host's; Metal has its own MSL")
+    soft := vk_st(self.vk, 7) == 0
+    if kind == "rms"
+        return self.vk_pipeline_local(spv_rms_f64(soft), 3, 4, 64)
+    if kind == "rope"
+        return self.vk_pipeline_local(spv_rope_f64(soft), 3, 1, 64)
+    if kind == "add"
+        return self.vk_pipeline_local(spv_add_f64(soft), 3, 0, 64)
+    if kind == "swiglu"
+        return self.vk_pipeline_local(spv_swiglu_f64(soft), 3, 0, 64)
+    if kind == "kv"
+        return self.vk_pipeline_local(spv_kv_append_f16(soft), 4, 2, 64)
+    if kind == "attn"
+        return self.vk_pipeline_local(spv_attn_f16(soft), 5, 7, 64)
+    if kind == "argmax"
+        return self.vk_pipeline_local(spv_argmax_f64(soft), 2, 1, 256)
+    if kind == "fold"
+        return self.vk_pipeline_local(spv_fold_f64(soft), 7, 12, 64)
+    if kind == "sftest"
+        return self.vk_pipeline_local(spv_sftest(soft), 3, 1, 64)
+    GpuError(why: "std.gpu.22: no decode op `{kind}`")
+
+## Makes this device's decode ops use the software binary64 (std.gpu.22) even where the device has native 64-bit floats and
+## integers, so the software path is testable anywhere. Call it before `decode.open`.
+pub fn Device.force_soft_f64(self)
+    if self.vk != 0
+        unsafe
+            vk_words(self.vk + 56).write(0)
+
+fn spv_bytes(words List[int]) bytes
+    mut xs := List[u8]()
+    for w in words
+        xs.push_u32_le(w)
+    bytes.from_list(xs)
+
+## ---- The Vulkan host (std.gpu.22, ADR 1354): Linux. The same `Device`, `Buffer`, `Pipeline`, `Job` and `run_all` as the
+## Metal host, over the Vulkan loader (`libvulkan.so.1`) with every structure built by hand in std.mem words. A
+## `Device` of this host has a non-zero `vk`, the address of its state block; its buffers and pipelines have a non-zero
+## `dev`. The shaders are SPIR-V from `spv_u4i8`, so no shader compiler is involved.
+
+extern c fn memmove(dst int, src int, n int) int
+extern c fn memset(dst int, c int, n int) int
+extern c "libvulkan.so.1" fn vkCreateInstance(info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkEnumeratePhysicalDevices(inst int, count int, out int) i32
+extern c "libvulkan.so.1" fn vkGetPhysicalDeviceProperties(pd int, out int)
+extern c "libvulkan.so.1" fn vkGetPhysicalDeviceFeatures(pd int, out int)
+extern c "libvulkan.so.1" fn vkGetPhysicalDeviceQueueFamilyProperties(pd int, count int, out int)
+extern c "libvulkan.so.1" fn vkGetPhysicalDeviceMemoryProperties(pd int, out int)
+extern c "libvulkan.so.1" fn vkCreateDevice(pd int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkGetDeviceQueue(dev int, family int, index int, out int)
+extern c "libvulkan.so.1" fn vkCreateCommandPool(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
+extern c "libvulkan.so.1" fn vkFreeCommandBuffers(dev int, pool int, count int, bufs int)
+extern c "libvulkan.so.1" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyBuffer(dev int, buf int, alloc int)
+extern c "libvulkan.so.1" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
+extern c "libvulkan.so.1" fn vkAllocateMemory(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkFreeMemory(dev int, mem int, alloc int)
+extern c "libvulkan.so.1" fn vkBindBufferMemory(dev int, buf int, mem int, offset int) i32
+
+extern c "libvulkan.so.1" fn vkMapMemory(
+    dev int,
+    mem int,
+    offset int,
+    size int,
+    flags int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1" fn vkCreateShaderModule(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyShaderModule(dev int, m int, alloc int)
+extern c "libvulkan.so.1" fn vkCreateDescriptorSetLayout(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyDescriptorSetLayout(dev int, l int, alloc int)
+extern c "libvulkan.so.1" fn vkCreatePipelineLayout(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyPipelineLayout(dev int, l int, alloc int)
+
+extern c "libvulkan.so.1" fn vkCreateComputePipelines(
+    dev int,
+    cache int,
+    count int,
+    infos int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1" fn vkDestroyPipeline(dev int, p int, alloc int)
+extern c "libvulkan.so.1" fn vkCreateDescriptorPool(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1" fn vkDestroyDescriptorPool(dev int, p int, alloc int)
+extern c "libvulkan.so.1" fn vkAllocateDescriptorSets(dev int, info int, out int) i32
+
+extern c "libvulkan.so.1" fn vkUpdateDescriptorSets(
+    dev int,
+    nwrites int,
+    writes int,
+    ncopies int,
+    copies int,
+)
+
+extern c "libvulkan.so.1" fn vkBeginCommandBuffer(cb int, info int) i32
+extern c "libvulkan.so.1" fn vkEndCommandBuffer(cb int) i32
+extern c "libvulkan.so.1" fn vkCmdBindPipeline(cb int, point int, pipe int)
+
+extern c "libvulkan.so.1" fn vkCmdBindDescriptorSets(
+    cb int,
+    point int,
+    layout int,
+    first int,
+    count int,
+    sets int,
+    ndyn int,
+    dyn int,
+)
+
+extern c "libvulkan.so.1" fn vkCmdPushConstants(
+    cb int,
+    layout int,
+    stages int,
+    offset int,
+    size int,
+    values int,
+)
+
+extern c "libvulkan.so.1" fn vkCmdDispatch(cb int, x int, y int, z int)
+
+extern c "libvulkan.so.1" fn vkCmdPipelineBarrier(
+    cb int,
+    src int,
+    dst int,
+    dep int,
+    nmem int,
+    mems int,
+    nbuf int,
+    bufs int,
+    nimg int,
+    imgs int,
+)
+
+extern c "libvulkan.so.1" fn vkQueueSubmit(queue int, count int, infos int, fence int) i32
+extern c "libvulkan.so.1" fn vkQueueWaitIdle(queue int) i32
+
+## Threads of a workgroup in the SPIR-V kernels, and the workgroups of one row of a dispatch (`spv_u4i8` reads
+## `x + y * 2097152` as its thread number: 32768 workgroups of 64).
+VK_GROUP := 64
+VK_ROW_GROUPS := 32768
+## State block words: instance, physical device, device, queue, queue family, command pool, memory type count, then
+## the property flags of each memory type from word 8.
+VK_ST_WORDS := 48
+
+## `n` zeroed words of host memory for a Vulkan structure.
+fn vk_rec(n int) *int
+    unsafe
+        mem.alloc(n, 0)
+
+## The 64-bit words at the address `a`, for reading memory the driver owns.
+fn vk_words(a int) *int
+    unsafe
+        mem.cast(ptr_at(a), 0)
+
+## The 32-bit number at byte `off` of the record at address `a` (`off` a multiple of 4).
+fn vk_u32(a int, off int) int
+    unsafe
+        w := vk_words(a + off.bit_and(-8)).read()
+        w.shr(8 * off.bit_and(4)).bit_and(4294967295)
+
+## The byte at address `a`.
+fn vk_byte(a int) int
+    unsafe
+        w := vk_words(a.bit_and(-8)).read()
+        w.shr(8 * a.bit_and(7)).bit_and(255)
+
+## The 32-bit pair `lo`, `hi` as one word of a structure.
+fn w32(lo int, hi int) int
+    lo.bit_and(4294967295).bit_or(hi.bit_and(4294967295).shl(32))
+
+## The C text of at most `max` bytes at the address `a`.
+fn vk_text(a int, max int) str
+    mut xs := List[u8]()
+    mut i := 0
+    while i < max
+        b := vk_byte(a + i)
+        if b == 0
+            break
+        xs.push(b.to_u8())
+        i += 1
+    bytes.from_list(xs).to_str() else ""
+
+fn vk_check(r i32, what str) ! GpuError
+    code := r.to_int()
+    if code != 0
+        return GpuError(why: "std.gpu.22: {what} failed (VkResult {code})")
+
+## Copies `n` bytes from `src` to `dst` with libc `memmove` (named without a library, so it is the C library's; the driver's
+## memory is never touched through a checked pointer, `unsafe.ptr.6`).
+fn vk_copy(dst int, src int, n int)
+    unsafe
+        memmove(dst, src, n)
+
+## True where a Vulkan loader is installed (the load of an absent library would trap).
+fn vk_loader_present() bool
+    for d in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/lib64",
+        "/usr/local/lib",
+    ]
+        if fs.exists("{d}/libvulkan.so.1")
+            return true
+    # a directory the program names, where a `libvulkan.so.1` (for example a link to MoltenVK on macOS) is found by the loader
+    dir := env.get("AIL_VULKAN_DIR") else ""
+    dir != "" and fs.exists("{dir}/libvulkan.so.1")
+
+## The state word `i` of the Vulkan device `vk`.
+fn vk_st(vk int, i int) int
+    unsafe
+        vk_words(vk + 8 * i).read()
+
+## Opens the best Vulkan device with a compute queue: discrete over integrated over virtual over other over a CPU one.
+fn vk_open() Device ! GpuError
+    if not vk_loader_present()
+        return GpuError(why: "std.gpu.1: no Metal on this host and no Vulkan loader (libvulkan.so.1)")
+    unsafe
+        app := vk_rec(7)
+        app.offset(2).write(addr_of(mem.cstr("ail")))
+        app.offset(5).write(w32(0, 4198400))
+        ci := vk_rec(8)
+        ci.write(1)
+        ci.offset(3).write(addr_int(app))
+        cell := vk_rec(1)
+        vk_check(vkCreateInstance(addr_int(ci), 0, addr_int(cell)), "vkCreateInstance")?
+        inst := cell.read()
+        cnt := vk_rec(1)
+        cnt.write(8)
+        pds := vk_rec(8)
+        r := vkEnumeratePhysicalDevices(inst, addr_int(cnt), addr_int(pds)).to_int()
+        if r != 0 and r != 5
+            return GpuError(why: "std.gpu.1: vkEnumeratePhysicalDevices failed (VkResult {r})")
+        mut best := 0
+        mut best_score := -1
+        mut best_family := 0
+        mut best_name := ""
+        scores := [1, 3, 4, 2, 0]
+        for i in 0..cnt.read()
+            pd := pds.offset(i).read()
+            props := vk_rec(130)
+            vkGetPhysicalDeviceProperties(pd, addr_int(props))
+            fcount := vk_rec(1)
+            fcount.write(32)
+            fams := vk_rec(96)
+            vkGetPhysicalDeviceQueueFamilyProperties(pd, addr_int(fcount), addr_int(fams))
+            mut family := -1
+            for j in 0..fcount.read()
+                if family < 0 and vk_u32(addr_int(fams), 24 * j).bit_and(2) != 0
+                    family = j
+            kind := vk_u32(addr_int(props), 16)
+            score := if kind <= 4 then scores[kind] else 0
+            if family >= 0 and score > best_score
+                best = pd
+                best_score = score
+                best_family = family
+                best_name = vk_text(addr_int(props) + 20, 256)
+        if best == 0
+            return GpuError(why: "std.gpu.1: no Vulkan device with a compute queue")
+        prio := vk_rec(1)
+        prio.write(1065353216)
+        qci := vk_rec(5)
+        qci.write(2)
+        qci.offset(2).write(w32(0, best_family))
+        qci.offset(3).write(1)
+        qci.offset(4).write(addr_int(prio))
+        dci := vk_rec(9)
+        dci.write(3)
+        dci.offset(2).write(w32(0, 1))
+        dci.offset(3).write(addr_int(qci))
+        # shaderFloat64 (feature 39) and shaderInt64 (40), when the device has both: the decode ops' binary64 buffers.
+        have := vk_rec(28)
+        vkGetPhysicalDeviceFeatures(best, addr_int(have))
+        wide := vk_u32(addr_int(have), 156) != 0 and vk_u32(addr_int(have), 160) != 0
+        feat := vk_rec(28)
+        if wide
+            feat.offset(19).write(w32(0, 1))
+            feat.offset(20).write(1)
+            dci.offset(8).write(addr_int(feat))
+        vk_check(vkCreateDevice(best, addr_int(dci), 0, addr_int(cell)), "vkCreateDevice")?
+        dev := cell.read()
+        vkGetDeviceQueue(dev, best_family, 0, addr_int(cell))
+        queue := cell.read()
+        pci := vk_rec(3)
+        pci.write(39)
+        pci.offset(2).write(w32(0, best_family))
+        vk_check(vkCreateCommandPool(dev, addr_int(pci), 0, addr_int(cell)), "vkCreateCommandPool")?
+        pool := cell.read()
+        mp := vk_rec(65)
+        vkGetPhysicalDeviceMemoryProperties(best, addr_int(mp))
+        st := vk_rec(VK_ST_WORDS)
+        st.write(inst)
+        st.offset(1).write(best)
+        st.offset(2).write(dev)
+        st.offset(3).write(queue)
+        st.offset(4).write(best_family)
+        st.offset(5).write(pool)
+        ntypes := vk_u32(addr_int(mp), 0).min(32)
+        st.offset(6).write(ntypes)
+        mut wide_word := 0
+        if wide
+            wide_word = 1
+        st.offset(7).write(wide_word)
+        for t in 0..ntypes
+            st.offset(8 + t).write(vk_u32(addr_int(mp), 4 + 8 * t))
+        Device(dev: dev, queue: queue, label: best_name, vk: addr_int(st))
+
+## A host-visible, coherent Vulkan buffer of `size` bytes (rounded up to whole words), zeroed and mapped for good.
+fn Device.vk_buffer(self, size int) Buffer ! GpuError
+    unsafe
+        words := (size + 7) / 8
+        bci := vk_rec(7)
+        bci.write(12)
+        bci.offset(3).write(words * 8)
+        bci.offset(4).write(32)
+        cell := vk_rec(1)
+        vk_check(vkCreateBuffer(self.dev, addr_int(bci), 0, addr_int(cell)), "vkCreateBuffer")?
+        buf := cell.read()
+        req := vk_rec(3)
+        vkGetBufferMemoryRequirements(self.dev, buf, addr_int(req))
+        bits := vk_u32(addr_int(req), 16)
+        mut idx := -1
+        ntypes := vk_st(self.vk, 6)
+        for pass in 0..2
+            want := if pass == 0 then 7 else 6
+            for t in 0..ntypes
+                if idx < 0 and bits.shr(t).bit_and(1) == 1 and vk_st(
+                    self.vk,
+                    8 + t,
+                ).bit_and(want) == want
+                    idx = t
+        if idx < 0
+            vkDestroyBuffer(self.dev, buf, 0)
+            return GpuError(why: "std.gpu.3: no host-visible coherent memory for a buffer")
+        ai := vk_rec(4)
+        ai.write(5)
+        ai.offset(2).write(req.read())
+        ai.offset(3).write(idx)
+        vk_check(vkAllocateMemory(self.dev, addr_int(ai), 0, addr_int(cell)), "vkAllocateMemory")?
+        memory := cell.read()
+        vk_check(vkBindBufferMemory(self.dev, buf, memory, 0), "vkBindBufferMemory")?
+        vk_check(vkMapMemory(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
+        base := cell.read()
+        memset(base, 0, words * 8)
+        Buffer(obj: buf, base: base, size: size, vmem: memory, dev: self.dev)
+
+## A pipeline of the SPIR-V `code` (entry `main`) over `nbufs` storage buffers at bindings 0.. and `nconsts` 32-bit
+## push constants, then the thread count `n` as one more.
+fn Device.vk_pipeline(self, code List[int], nbufs int, nconsts int) Pipeline ! GpuError
+    self.vk_pipeline_local(code, nbufs, nconsts, VK_GROUP)
+
+## `vk_pipeline` for a kernel of `local` threads a workgroup.
+fn Device.vk_pipeline_local(
+    self,
+    code List[int],
+    nbufs int,
+    nconsts int,
+    local int,
+) Pipeline ! GpuError
+    unsafe
+        arr := vk_rec((code.len() + 1) / 2)
+        for k in 0..code.len()
+            w := arr.offset(k / 2)
+            w.write(w.read().bit_or(code[k].bit_and(4294967295).shl(32 * (k % 2))))
+        smci := vk_rec(5)
+        smci.write(16)
+        smci.offset(3).write(code.len() * 4)
+        smci.offset(4).write(addr_int(arr))
+        cell := vk_rec(1)
+        vk_check(
+            vkCreateShaderModule(self.dev, addr_int(smci), 0, addr_int(cell)),
+            "vkCreateShaderModule",
+        )?
+        module := cell.read()
+        binds := vk_rec(3 * nbufs)
+        for b in 0..nbufs
+            binds.offset(3 * b).write(w32(b, 7))
+            binds.offset(3 * b + 1).write(w32(1, 32))
+        dslci := vk_rec(4)
+        dslci.write(32)
+        dslci.offset(2).write(w32(0, nbufs))
+        dslci.offset(3).write(addr_int(binds))
+        setl := vk_rec(1)
+        vk_check(
+            vkCreateDescriptorSetLayout(self.dev, addr_int(dslci), 0, addr_int(setl)),
+            "vkCreateDescriptorSetLayout",
+        )?
+        range := vk_rec(2)
+        range.write(32)
+        range.offset(1).write((nconsts + 1) * 4)
+        plci := vk_rec(7)
+        plci.write(30)
+        plci.offset(2).write(w32(0, 1))
+        plci.offset(3).write(addr_int(setl))
+        plci.offset(4).write(1)
+        plci.offset(5).write(addr_int(range))
+        vk_check(
+            vkCreatePipelineLayout(self.dev, addr_int(plci), 0, addr_int(cell)),
+            "vkCreatePipelineLayout",
+        )?
+        layout := cell.read()
+        cpci := vk_rec(12)
+        cpci.write(29)
+        cpci.offset(3).write(18)
+        cpci.offset(5).write(w32(0, 32))
+        cpci.offset(6).write(module)
+        cpci.offset(7).write(addr_of(mem.cstr("main")))
+        cpci.offset(9).write(layout)
+        vk_check(
+            vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            "vkCreateComputePipelines",
+        )?
+        Pipeline(
+            lib: module,
+            func: setl.read(),
+            pso: cell.read(),
+            width: local,
+            layout: layout,
+            nbufs: nbufs,
+            nconsts: nconsts,
+            dev: self.dev,
+        )
+
+## Runs the jobs in one command buffer, with a barrier between dispatches, and waits for the queue.
+fn Device.vk_run(self, jobs List[Job]) ! GpuError
+    mut live := List[Job]()
+    for j in jobs
+        if j.n > 0
+            if j.p.dev == 0
+                return GpuError(why: "std.gpu.22: a Metal pipeline was given to the Vulkan host")
+            if j.bufs.len() != j.p.nbufs or j.consts.len() != j.p.nconsts
+                return GpuError(why: "std.gpu.5: the job binds {j.bufs.len()} buffers and {j.consts.len()} constants, its pipeline takes {j.p.nbufs} and {j.p.nconsts}")
+            live.push(j)
+    if live.len() == 0
+        return
+    unsafe
+        mut total := 0
+        for j in live
+            total += j.bufs.len()
+        psz := vk_rec(1)
+        psz.write(w32(7, total))
+        dpci := vk_rec(5)
+        dpci.write(33)
+        dpci.offset(2).write(w32(0, live.len()))
+        dpci.offset(3).write(1)
+        dpci.offset(4).write(addr_int(psz))
+        cell := vk_rec(1)
+        vk_check(
+            vkCreateDescriptorPool(self.dev, addr_int(dpci), 0, addr_int(cell)),
+            "vkCreateDescriptorPool",
+        )?
+        dpool := cell.read()
+        cbai := vk_rec(4)
+        cbai.write(40)
+        cbai.offset(2).write(vk_st(self.vk, 5))
+        cbai.offset(3).write(w32(0, 1))
+        vk_check(
+            vkAllocateCommandBuffers(self.dev, addr_int(cbai), addr_int(cell)),
+            "vkAllocateCommandBuffers",
+        )?
+        cb := vk_rec(1)
+        cb.write(cell.read())
+        begin := vk_rec(4)
+        begin.write(42)
+        begin.offset(2).write(1)
+        vk_check(vkBeginCommandBuffer(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
+        bar := vk_rec(3)
+        bar.write(46)
+        bar.offset(2).write(w32(64, 96))
+        for j in live
+            nb := j.bufs.len()
+            lc := vk_rec(1)
+            lc.write(j.p.func)
+            dsai := vk_rec(5)
+            dsai.write(34)
+            dsai.offset(2).write(dpool)
+            dsai.offset(3).write(1)
+            dsai.offset(4).write(addr_int(lc))
+            set := vk_rec(1)
+            vk_check(
+                vkAllocateDescriptorSets(self.dev, addr_int(dsai), addr_int(set)),
+                "vkAllocateDescriptorSets",
+            )?
+            infos := vk_rec(3 * nb)
+            writes := vk_rec(8 * nb)
+            for b in 0..nb
+                infos.offset(3 * b).write(j.bufs[b].obj)
+                infos.offset(3 * b + 2).write(-1)
+                writes.offset(8 * b).write(35)
+                writes.offset(8 * b + 2).write(set.read())
+                writes.offset(8 * b + 3).write(w32(b, 0))
+                writes.offset(8 * b + 4).write(w32(1, 7))
+                writes.offset(8 * b + 6).write(addr_int(infos) + 24 * b)
+            vkUpdateDescriptorSets(self.dev, nb, addr_int(writes), 0, 0)
+            vkCmdBindPipeline(cb.read(), 1, j.p.pso)
+            vkCmdBindDescriptorSets(cb.read(), 1, j.p.layout, 0, 1, addr_int(set), 0, 0)
+            nc := j.consts.len() + 1
+            pc := vk_rec((nc + 1) / 2)
+            for k in 0..nc
+                v := if k < nc - 1 then j.consts[k] else j.n
+                w := pc.offset(k / 2)
+                w.write(w.read().bit_or(v.bit_and(4294967295).shl(32 * (k % 2))))
+            vkCmdPushConstants(cb.read(), j.p.layout, 32, 0, nc * 4, addr_int(pc))
+            groups := (j.n + j.p.width - 1) / j.p.width
+            vkCmdDispatch(
+                cb.read(),
+                groups.min(VK_ROW_GROUPS),
+                (groups + VK_ROW_GROUPS - 1) / VK_ROW_GROUPS,
+                1,
+            )
+            vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+        hbar := vk_rec(3)
+        hbar.write(46)
+        hbar.offset(2).write(w32(64, 8192))
+        vkCmdPipelineBarrier(cb.read(), 2048, 16384, 0, 1, addr_int(hbar), 0, 0, 0, 0)
+        vk_check(vkEndCommandBuffer(cb.read()), "vkEndCommandBuffer")?
+        si := vk_rec(9)
+        si.write(4)
+        si.offset(5).write(1)
+        si.offset(6).write(addr_int(cb))
+        vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cb))
+        vkDestroyDescriptorPool(self.dev, dpool, 0)
+
+## Writes `xs` to the start of the buffer as binary64, 8 bytes a number (std.gpu.10): the bits a `ulong` kernel reads.
+pub fn Buffer.write_f64(self, xs List[float])
+    mut l := List[u8]()
+    l.push_f64s_le(xs)
+    self.put(l)
+
+## The first `n` binary64 numbers of the buffer, as a kernel of std.gpu.10 wrote them.
+pub fn Buffer.read_f64(self, n int) List[float]
+    unsafe
+        self.take(n * 8).f64s_le(0, n)
+
+## The low and high 32-bit halves of the bits of `x`, as the two constants a kernel puts back together (std.gpu.10).
+pub fn f64_halves(x float) List[int]
+    mut l := List[u8]()
+    l.push_f64_le(x)
+    b := bytes.from_list(l)
+    [b.i32_le(0), b.i32_le(4)]
+
+## A compiled MSL source with many kernels (std.gpu.10): `Library.pipeline` makes a pipeline of each without
+## compiling the source again.
+pub struct Library
+    lib int
+
+## Compiles the MSL `source` once (std.gpu.4).
+pub fn Device.library(self, source str) Library ! GpuError
+    unsafe
+        err := mem.alloc(1, 0)
+        opts := compile_options()
+        lib := msg3(
+            self.dev,
+            "newLibraryWithSource:options:error:",
+            ns_string(source),
+            opts,
+            addr_int(err),
+        )
+        if opts != 0
+            msg0(opts, "release")
+        if lib == 0
+            text := error_text(err.read())
+            mem.free(err)
+            return GpuError(why: "std.gpu.4: {text}")
+        mem.free(err)
+        Library(lib: lib)
+
+## The pipeline of kernel `entry` of the library (std.gpu.4). It holds its own reference: `Pipeline.release` is safe.
+pub fn Library.pipeline(self, dev Device, entry str) Pipeline ! GpuError
+    unsafe
+        func := msg1(self.lib, "newFunctionWithName:", ns_string(entry))
+        if func == 0
+            return GpuError(why: "std.gpu.4: no kernel named `{entry}`")
+        err := mem.alloc(1, 0)
+        pso := msg2(dev.dev, "newComputePipelineStateWithFunction:error:", func, addr_int(err))
+        if pso == 0
+            text := error_text(err.read())
+            mem.free(err)
+            return GpuError(why: "std.gpu.4: {text}")
+        mem.free(err)
+        msg0(self.lib, "retain")
+        Pipeline(
+            lib: self.lib,
+            func: func,
+            pso: pso,
+            width: msg0(pso, "maxTotalThreadsPerThreadgroup"),
+        )
 
 ## The source of the multi-row and row-a-thread `block_u4i8` kernels for one lane (std.gpu.9), after the two `#define`s
 ## `Device.u4i8_pipeline_rows` puts first: `RPT` rows a thread and `SHORT` 1 for 16-bit products (a chunk's sum is at most

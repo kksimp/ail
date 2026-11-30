@@ -206,6 +206,27 @@ fn main()
     print("{rows.len()} {rows[399][1299]}")    # 400 1698
 ```
 
+**mem.gc.7** — [definitional] A string whose block is 232 bytes or fewer
+(header word included) comes from classes of its own, kept in pages of their own
+on the native targets other than Windows. The collector records that such a
+string is reachable in a table beside the heap and never reads or writes the
+string, so a collection costs nothing per live string beyond the pointer to it.
+Nothing a program observes changes except its run time and memory use; the leak
+report (`mem.tune.1`) and `AIL_GC_VERIFY` allocate strings in the ordinary
+classes. *(ADR 1363)*
+
+```ail rules=mem.gc.7
+fn main()
+    mut names := List[str]()
+    for i in 0..2000
+        names.push("name {i}")
+    for i in 0..200000
+        junk := "{i}"                      # short-lived: never kept
+        if junk.len() > 99
+            names.push(junk)
+    print("{names.len()} {names[1999]}")   # 2000 name 1999
+```
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT

@@ -1,0 +1,138 @@
+## std.gpu.22: the software binary64 of the SPIR-V decode ops (32-bit math only) gives the bits of the CPU's `float`, operation by
+## operation, over special values (zeros, subnormals, extremes, infinities, NaN) and random bit patterns.
+## Prints `gpu soft ok`; where the host is not Vulkan it stops there.
+use std.gpu
+
+fn bits(lo int, hi int) float
+    mut xs := List[u8]()
+    xs.push_u32_le(lo)
+    xs.push_u32_le(hi)
+    bytes.from_list(xs).f64_le(0)
+
+fn canon(xs List[float]) bytes
+    mut out := List[u8]()
+    for v in xs
+        if v != v
+            out.push_f64s_le([0.5])
+        else
+            out.push_f64s_le([v])
+    bytes.from_list(out)
+
+fn half(v float) float
+    mut xs := List[u8]()
+    xs.push_f16_le(v)
+    bytes.from_list(xs).f16_le(0)
+
+fn cpu(op int, a float, b float) float
+    if op == 0
+        return a + b
+    if op == 1
+        return a - b
+    if op == 2
+        return a * b
+    if op == 3
+        return a / b
+    if op == 4
+        return a.sqrt()
+    if op == 5
+        return if a < b then 1.0 else 0.0
+    if op == 6
+        return a.floor()
+    if op == 7
+        return a.ceil()
+    if op == 8
+        return a.exp()
+    if op == 9
+        return half(a)
+    a.to_int().to_float()
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu soft ok")
+        return
+    if not dev.vulkan()
+        print("gpu soft ok")
+        return
+    dev.force_soft_f64()
+    p := dev.decode_pipeline("sftest")?
+    inf := 1.0e308 * 10.0
+    mut vs := [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        1.5,
+        -2.5,
+        3.0,
+        0.1,
+        1.0 / 3.0,
+        123456.789,
+        65504.0,
+        65520.0,
+        6.103515625e-5,
+        5.960464477539063e-8,
+        2.9802322387695312e-8,
+        1.0e300,
+        1.0e-300,
+        1.7976931348623157e308,
+        2.2250738585072014e-308,
+        bits(1, 0),
+        bits(0, 1048576),
+        bits(4294967295, 1048575),
+        inf,
+        -inf,
+        100.0,
+        -100.0,
+        709.0,
+        -745.0,
+        710.0,
+        0.3,
+        4.0,
+        2147483647.0,
+        -2147483648.0,
+        4503599627370496.0,
+        0.9999999999999999,
+        1.0000000000000002,
+    ]
+    mut seed := 2463534242
+    for t in 0..300
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        lo := seed
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        hi := seed
+        if t % 3 == 0
+            vs.push(bits(lo, hi))
+        else
+            # an exponent within +-60 of 1 keeps sums and products meaningful
+            vs.push(bits(lo, hi.bit_and(2148532223).bit_or((1023 - 30 + t % 60) * 1048576)))
+    mut xa := List[float]()
+    mut xb := List[float]()
+    for a in vs
+        for b in vs
+            xa.push(a)
+            xb.push(b)
+    n := xa.len()
+    ba := dev.buffer(8 * n)?
+    bb := dev.buffer(8 * n)?
+    bo := dev.buffer(8 * n)?
+    ba.write_f64(xa)
+    bb.write_f64(xb)
+    names := ["add", "sub", "mul", "div", "sqrt", "lt", "floor", "ceil", "exp", "f16", "int"]
+    for op in 0..11
+        dev.run_all([gpu.Job(p: p, bufs: [ba, bb, bo], consts: [op], n: n)])?
+        got := bo.read_f64(n)
+        mut want := List[float]()
+        mut bad := 0
+        for i in 0..n
+            if op == 10 and not (xa[i].abs() < 2147483648.0)
+                want.push(got[i])
+            else
+                want.push(cpu(op, xa[i], xb[i]))
+        if canon(got) != canon(want)
+            for i in 0..n
+                if canon([got[i]]) != canon([want[i]]) and bad < 3
+                    bad += 1
+                    print("{names[op]}: {gpu.f64_halves(xa[i])} {gpu.f64_halves(xb[i])} got {gpu.f64_halves(got[i])} want {gpu.f64_halves(want[i])}")
+            assert(false, "{names[op]} differs")
+    print("gpu soft ok")
