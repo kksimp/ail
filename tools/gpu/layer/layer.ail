@@ -1658,6 +1658,16 @@ fn token_bench(pos int, layers int, variant str, tpr int) !
         for j in ld.jobs
     ]
     print("  probe: every dispatch cut to one threadgroup {ms(best_of(dev, floor)?)} ms")
+    mut seen := List[str]()
+    for i in 0..floor.len()
+        label := tk.plan.steps[i].label
+        if seen.contains(label)
+            continue
+        seen.push(label)
+        mine := [floor[k] for k in 0..floor.len() if tk.plan.steps[k].label == label]
+        st := tk.plan.steps[i]
+        each := best_of(dev, mine)?.to_float() / 1000.0 / mine.len().to_float()
+        print("    {label:<12} {mine.len():>3} cut dispatches, {each:.1} us each ({st.bufs.len()} buffers, {st.consts.len()} constants)")
     # (2) The token two and four times in one command buffer: what a command buffer costs however much it holds.
     mut twice := List[gpu.Job]()
     for _k in 0..2
