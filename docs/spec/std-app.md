@@ -275,7 +275,7 @@ constant. `event(kind)` makes it `0`. *(ADR 1034)*
 `view` line only and opens its window at that size (clamped to its minimum
 and to the screen); later lines never resize the window. The environment
 variable `AIL_APP_SIZE=WxH` overrides it. A host that cannot size its window
-ignores the field. *(ADR 1403)*
+ignores the field. *(ADR 1405)*
 
 ## Examples
 

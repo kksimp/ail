@@ -1,4 +1,4 @@
-# Checks the window size request (std.app.35, ADR 1403) and AIL_APP_SHOT on the Windows host:
+# Checks the window size request (std.app.35, ADR 1405) and AIL_APP_SHOT on the Windows host:
 # one `view` line with "size":{"w":500,"h":300}, then the same with AIL_APP_SIZE=700x400 (which
 # must win), then one with no size (1000x720). Each must write a PNG of the whole window, and
 # the widths must grow in that order by about the points asked for.

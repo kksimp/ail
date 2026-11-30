@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the window size request (std.app.35, ADR 1403) and AIL_APP_SHOT on the macOS host:
+# Checks the window size request (std.app.35, ADR 1405) and AIL_APP_SHOT on the macOS host:
 # plays one `view` line with "size":{"w":500,"h":300} and expects a PNG of 5:3; then the same
 # line with AIL_APP_SIZE=700x400, which must win (7:4); then a line with no size, which must
 # be at least 1000 points wide. Opens windows briefly; run it on the Mac only.

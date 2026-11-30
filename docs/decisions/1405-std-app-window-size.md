@@ -1,4 +1,4 @@
-# 1403. `std.app` initial window size
+# 1405. `std.app` initial window size
 
 - **Status:** Accepted
 - **Date:** 2026-11-30

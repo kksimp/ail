@@ -1,4 +1,4 @@
-// The initial window size (std.app.35, ADR 1403) and the test screenshot
+// The initial window size (std.app.35, ADR 1405) and the test screenshot
 // (`AIL_APP_SHOT`, kksimp/ail#1752).
 
 import AppKit
