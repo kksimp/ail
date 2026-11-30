@@ -75,6 +75,8 @@ fn main()
     for _ in 0..6
         g.add(spawn lane(queue))
     g.wait_all() else return
+    st := net.stats()
+    print("stats {st["tls_full_handshakes"]} {st["tls_resumed_handshakes"]}")
 P
 ./ail build "$tmp/get.ail" -o "$tmp/x64" > /dev/null
 ./ail build "$tmp/race.ail" -o "$tmp/race" > /dev/null
@@ -105,6 +107,9 @@ kill $srv 2>/dev/null || true; wait $srv 2>/dev/null || true; srv=""
 errs=$(printf '%s\n' "$out" | grep -c -E "^ERR|^status" || true)
 res=$(printf '%s\n' "$out" | grep -c "resumed handshake" || true)
 if [ "$errs" != 0 ] || [ "$res" -lt 30 ]; then echo "FAIL six tasks: $errs errors, $res resumed"; exit 1; fi
+# net.stats() (std.net.78) counts the same handshakes the debug lines name.
+full=$(printf '%s\n' "$out" | grep -c "full handshake" || true)
+if ! printf '%s\n' "$out" | grep -q "^stats $full $res$"; then echo "FAIL net.stats: want 'stats $full $res'"; printf '%s\n' "$out" | grep "^stats"; exit 1; fi
 echo "ok six tasks: 0 errors, $res resumed"
 # A server restarted between the requests no longer knows the ticket: the client
 # offers it, the server ignores it and the handshake is full again.

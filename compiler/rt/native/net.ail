@@ -57,6 +57,51 @@ NET_LISTENER := 1
 NET_BUF_SIZE := 16384
 NET_DEFAULT_MS := 30000
 
+# ---- statistics (std.net.78) ----
+
+# Global slot 74: the counters of `net.stats()`, eight words in a block with no pointers.
+NET_STATS := 74
+NS_OPENED := 0
+NS_REUSED := 1
+NS_TLS_FULL := 2
+NS_TLS_RESUMED := 3
+NS_H1 := 4
+NS_H2 := 5
+NS_IN := 6
+NS_OUT := 7
+
+fn net_stats_block() int
+    p := load64(global(NET_STATS))
+    if p == 0
+        q := obj_new(64, KIND_ATOMIC)
+        atomic_cas(global(NET_STATS), 0, q)
+        p = load64(global(NET_STATS))
+    p
+
+## Count `n` more of the counter `i`.
+fn net_count(i int, n int)
+    atomic_add(net_stats_block() + 8 * i, n)
+
+## `net.stats()` (std.net.78): the counters as a `Map[str, int]`.
+fn net_stats() int
+    b := net_stats_block()
+    m := map_new(1, 0, 0)
+    names := [
+        "connections_opened",
+        "connections_reused",
+        "tls_full_handshakes",
+        "tls_resumed_handshakes",
+        "http1_requests",
+        "h2_streams",
+        "bytes_in",
+        "bytes_out",
+    ]
+    mut i := 0
+    for nm in names
+        map_set(m, str_addr(nm), atomic_load(b + 8 * i))
+        i += 1
+    m
+
 # ---- system calls: one name per operation, three numbers (native-abi.md §4) ----
 
 ## The system-call result for a negative `errno`, as a kind of `net.NetError`.
@@ -113,9 +158,10 @@ fn net_sys_accepted(r int)
 
 ## Read from a socket: the count, 0 at the end, or a negative `errno`.
 fn net_sys_recv(fd int, p int, n int) int
-    if target() == 3
-        return wnet_recv(fd, p, n)
-    os_read(fd, p, n)
+    r := if target() == 3 then wnet_recv(fd, p, n) else os_read(fd, p, n)
+    if r > 0
+        net_count(NS_IN, r)
+    r
 
 fn net_sys_close(fd int)
     if target() == 3
@@ -195,9 +241,18 @@ fn net_sys_reuse(fd int)
 
 ## Send up to `n` bytes; the count, or a negative `errno`.
 fn net_sys_send(fd int, p int, n int) int
-    if target() == 3
-        return wnet_send(fd, p, n)
-    syscall(os_pick(44, 206, 133), fd, p, n, if target() == 2 then 0 else 16384, 0, 0)
+    r := if target() == 3 then wnet_send(fd, p, n) else syscall(
+        os_pick(44, 206, 133),
+        fd,
+        p,
+        n,
+        if target() == 2 then 0 else 16384,
+        0,
+        0,
+    )
+    if r > 0
+        net_count(NS_OUT, r)
+    r
 
 ## Wait for `events` (1 readable, 4 writable) on `fd` for `ms` milliseconds
 ## (negative: forever): 1 ready, 0 timed out, or a negative `errno`.
@@ -639,6 +694,7 @@ fn net_dial_ms(host str, port int, url str, ms int, at str) int
         if se != 0
             net_sys_close(fd)
             return net_fail(url, net_errno_kind(se), "can't connect to {url}", at)
+    net_count(NS_OPENED, 1)
     net_add(fd, NET_CONN, net_name(fd, true), "")
 
 ## `net.connect(host, port)` (std.net.12): the `Conn`, or 0.
