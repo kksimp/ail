@@ -32,6 +32,7 @@ pub STR_METHODS := [
     "replace",
     "char_at",
     "starts_with",
+    "starts_with_at",
     "ends_with",
     "strip_prefix",
     "strip_suffix",
@@ -131,6 +132,7 @@ pub BYTE_LIST_METHODS := [
     "push_f32s_le",
     "push_i64s_le",
     "copy_forward",
+    "common_prefix",
 ]
 
 ## The number kinds of the binary reads and pushes (type.bytes.15, type.bytes.17).
@@ -197,18 +199,26 @@ fn byte_push(n str) Builtin?
     none
 
 ## Help for a binary read or push on the wrong type (type.bytes.15-17): reads are
-## on `bytes`, pushes on a `List[u8]`.
+## on `bytes` and a `List[u8]`, pushes on a `List[u8]`.
 @allow("expr.match.3") fn binary_help(t Ty, n str) str?
     if byte_push(n) != none
         match t
             Bytes => return "`bytes` never changes: push onto a `mut xs := List[u8]()` with `xs.{n}(x)`, then make the `bytes` with `bytes.from_list(xs)`"
             ListOf => return "`{n}` is a method of a `List[u8]`; declare the list as `List[u8]()`"
             _ => return none
-    if binary_kind(n) != none or n == "uvarint"
+    if binary_kind(n) != none
         match t
-            ListOf => return "binary reads are methods of `bytes`: write `bytes.from_list(xs).{n}(at)`, or keep the data as `bytes`"
+            ListOf => return "binary reads are methods of `bytes` and of a `List[u8]`; declare the list as `List[u8]()`"
+            _ => return none
+    if n == "uvarint"
+        match t
+            ListOf => return "`uvarint` is a method of `bytes`: write `bytes.from_list(xs).uvarint(at)`, or keep the data as `bytes`"
             _ => return none
     none
+
+## type.num.17: the bit counts of an integer, as an `int`, in the width of its type.
+fn is_bit_count(n str) bool
+    n == "leading_zeros" or n == "trailing_zeros" or n == "count_ones"
 
 pub CHAR_METHODS := [
     "is_digit",
@@ -250,6 +260,9 @@ pub INT_METHODS := [
     "isqrt",
     "is_pow2",
     "log2",
+    "leading_zeros",
+    "trailing_zeros",
+    "count_ones",
     "to_float",
     "to_hex",
     "to_str",
@@ -304,6 +317,9 @@ pub SIZED_INT_METHODS := [
     "saturating_sub",
     "saturating_mul",
     "abs",
+    "leading_zeros",
+    "trailing_zeros",
+    "count_ones",
     "to_int",
     "to_float",
     "to_hex",
@@ -379,6 +395,7 @@ pub MAP_METHODS := [
     "get_or",
     "contains",
     "remove",
+    "clear",
     "keys",
     "values",
     "top",
@@ -397,6 +414,7 @@ pub SET_METHODS := [
     "is_empty",
     "add",
     "remove",
+    "clear",
     "contains",
     "sorted",
     "is_subset",
@@ -471,6 +489,9 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([Ty.Int], Ty.Opt(Ty.Char))
             if n == "starts_with" or n == "ends_with" or n == "contains"
                 return read([Ty.Str], Ty.Bool)
+            # type.str.22: `s.starts_with_at(i, p)`, compared in place.
+            if n == "starts_with_at"
+                return read([Ty.Int, Ty.Str], Ty.Bool)
             if n == "strip_prefix" or n == "strip_suffix"
                 return read([Ty.Str], Ty.Opt(Ty.Str))
             if n == "repeat"
@@ -566,6 +587,8 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([], Ty.Int)
             if n == "is_pow2"
                 return read([], Ty.Bool)
+            if is_bit_count(n)
+                return read([], Ty.Int)
             if [
                 "wrapping_add",
                 "wrapping_sub",
@@ -634,6 +657,8 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([t], Ty.Opt(t))
             if n == "checked_neg" and is_signed(k)
                 return read([], Ty.Opt(t))
+            if is_bit_count(n)
+                return read([], Ty.Int)
             if (n == "wrapping_neg" or n == "abs") and is_signed(k)
                 return read([], t)
             if [
@@ -776,6 +801,12 @@ fn read(params List[Ty], result Ty) Builtin?
                 # type.bytes.45: a forward copy inside the list (an LZ match copy).
                 if n == "copy_forward"
                     return make(true, [Ty.Int, Ty.Int, Ty.Int], Ty.Unit, Need.NoNeed)
+                # type.bytes.46: the length of the common prefix of two ranges of the list.
+                if n == "common_prefix"
+                    return read([Ty.Int, Ty.Int, Ty.Int], Ty.Int)
+                # type.bytes.15: the binary reads of `bytes`, on the list's bytes.
+                if k := binary_kind(n)
+                    return read([Ty.Int], binary_ty(k))
             if n == "swap"
                 return make(true, [Ty.Int, Ty.Int], Ty.Unit, Need.NoNeed)
             if n == "pop"
@@ -852,6 +883,9 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([k], Ty.Bool)
             if n == "remove"
                 return make(true, [k], Ty.Opt(v), Need.NoNeed)
+            # type.map.13: `m.clear()` removes every entry.
+            if n == "clear"
+                return make(true, [], Ty.Unit, Need.NoNeed)
             if n == "keys"
                 return read([], Ty.ListOf(k))
             if n == "values"
@@ -888,6 +922,9 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([], Ty.Int)
             if n == "add" or n == "remove"
                 return make(true, [e], Ty.Bool, Need.NoNeed)
+            # type.coll.39: `s.clear()` removes every element.
+            if n == "clear"
+                return make(true, [], Ty.Unit, Need.NoNeed)
             if n == "contains"
                 return read([e], Ty.Bool)
             if n == "sorted"
@@ -920,6 +957,9 @@ fn byte_list_names() List[str]
         out.push(m)
     for m in BYTE_LIST_METHODS
         out.push(m)
+    for m in BYTES_METHODS
+        if binary_kind(m) != none
+            out.push(m)
     out
 
 @allow("expr.match.3") fn elem_of(t Ty) Ty

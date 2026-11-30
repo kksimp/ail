@@ -188,9 +188,12 @@ fn pool() int
         fail(1, 0, 0)
     store64(q + P_SITES, sites)
     # Windows threads run on stacks the system makes (`start_thread`).
-    stacks := if target() == 3 then 0 else sys_mmap_lazy(MAXW * STACK_SZ)
-    if stacks < 0
+    # The region starts on a multiple of `STACK_SZ`, so the stack check can tell how far down a worker is from its
+    # stack pointer alone (err.trap.1, `Gen.call_out`).
+    raw := if target() == 3 then 0 else sys_mmap_lazy((MAXW + 1) * STACK_SZ)
+    if raw < 0
         fail(1, 0, 0)
+    stacks := if raw == 0 then 0 else (raw + STACK_SZ - 1) / STACK_SZ * STACK_SZ
     store64(global(STACKS), stacks)
     det_init(q)
     store64(global(TASKS), q)
@@ -198,9 +201,12 @@ fn pool() int
     tb_init()
     store64(global(MULTI), 1)
     # The stack check compares against the main stack's limit, and a worker's
-    # stack lies below it, so every recursive call in a task would trap. With
-    # threads there is no limit; deep recursion meets the guard page instead.
-    store64(global(STACK_LIMIT), 0)
+    # stack lies below it: a worker's call lands in the check's slow path, which
+    # measures the stack pointer against the worker's own slot (`STACKS`, `STACK_SZ`).
+    # Windows threads have stacks of the system's making, so there is no limit there;
+    # deep recursion meets the guard page instead.
+    if target() == 3
+        store64(global(STACK_LIMIT), 0)
     q
 
 ## The performance cores of a machine with two kinds of core, else 0 (conc.par.23). Only
@@ -711,6 +717,11 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
     # conc.par.9: with one thread the loop runs as if there were no pool.
     if n < 2 or t < 2
         return false
+    # conc.par.21: a loop the compiler chose, reached from a chunk of a region
+    # that keeps every worker busy (a called function's loop), runs in order in
+    # that chunk.
+    if auto != 0 and in_busy_chunk()
+        return false
     # conc.par.19: on Windows short regions cost more than they save, heavy
     # iterations or not (a loop of heavy iterations in short blocks, as collatz
     # is, runs hundreds of regions). Only loops the compiler chose.
@@ -735,6 +746,18 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
     if auto == 2
         return n >= (PAR_COUNTED + priced - 1) / priced
     n >= PAR_MIN_WORK / work
+
+## Whether this thread is running a chunk of a parallel region that keeps every
+## worker busy: a region of at least as many chunks as the pool has threads. A
+## region of fewer chunks leaves workers idle for a loop inside it to use.
+fn in_busy_chunk() bool
+    p := pool()
+    k := worker_index()
+    rec := if k < 0 then load64(p + P_MCHUNK) else load64(p + P_CUR + 8 * k)
+    if rec == 0
+        return false
+    grp := load64(rec + T_GRP)
+    grp != 0 and load64(grp) >= load64(p + P_TARGET)
 
 ## Whether `n` more calls of a fork-join run may start as tasks (conc.par.15):
 ## not in a deterministic run, and while fewer than twice as many tasks as
@@ -1292,6 +1315,12 @@ fn blocked_leave(s int)
 ## Park here until the collection that was asked for is over.
 fn gc_park()
     blocked_leave(blocked_enter())
+
+## A loop's stop point found a collection waiting (mem.gc.2, mir/gcpoll.ail):
+## the code generators call this only when `GC_REQ` is set.
+fn gc_poll()
+    if load64(global(MULTI)) != 0
+        gc_park()
 
 ## Ask every other thread to park and wait until each has. A thread that
 ## computes without reaching the runtime delays the collection, nothing else.

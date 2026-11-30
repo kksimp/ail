@@ -1,4 +1,4 @@
-## Copies and reads inside one `List[u8]` (type.bytes.45, ADR 1381).
+## Copies and comparisons inside one `List[u8]` (type.bytes.45-46, ADRs 1381, 1382).
 
 ## A range of `xs.copy_forward(from, to, n)` outside the list: the trap of
 ## type.bytes.45, with `head` and `tail` the trap's first line and excerpt.
@@ -55,3 +55,46 @@ fn bytelist_copy_forward(xs List[int], from int, to int, n int, head str, tail s
     while i < n
         store8(dst + i, load8(dst + i - d))
         i += 1
+
+## `xs.common_prefix(a, b, limit)` (type.bytes.46): how many bytes from `a` and
+## from `b` are equal before the first that differs, at most `limit`. Eight
+## bytes are compared at a time; the first differing word is searched by byte.
+fn bytelist_common_prefix(xs List[int], a int, b int, limit int, head str, tail str) int
+    p := list_addr(xs)
+    len := load64(p)
+    if a < 0 or b < 0 or limit < 0 or a > len - limit or b > len - limit
+        bytelist_prefix_trap(a, b, limit, len, head, tail)
+    data := load64(p + 16)
+    pa := data + a
+    pb := data + b
+    mut i := 0
+    while i + 8 <= limit
+        x := load64(pa + i).bit_xor(load64(pb + i))
+        if x != 0
+            mut y := x
+            while y.bit_and(255) == 0
+                y = y.shr(8)
+                i += 1
+            return i
+        i += 8
+    while i < limit and load8(pa + i) == load8(pb + i)
+        i += 1
+    i
+
+## A range of `xs.common_prefix(a, b, limit)` outside the list (type.bytes.46).
+fn bytelist_prefix_trap(a int, b int, limit int, len int, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`common_prefix` of ")
+    out_int(limit)
+    out_str(" bytes at ")
+    out_int(a)
+    out_str(" and ")
+    out_int(b)
+    out_str(" is outside a list of length ")
+    out_int(len)
+    out_str("\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)

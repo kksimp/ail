@@ -1,4 +1,4 @@
-## std.file (spec std.file.1-12, ADR 1071, ADR 1341, ADR 1345): streaming file handles. A
+## std.file (spec std.file.1-13, ADR 1071, ADR 1341, ADR 1345): streaming file handles. A
 ## `Reader` reads a file a piece at a time (bytes, an exact count, lines) and a
 ## `Writer` buffers what is written and puts it in the file in large steps. Each
 ## handle holds one descriptor from its open to its end (`fs.fd_open`,
@@ -197,6 +197,16 @@ fn Reader.line(mut self, complete bool) str? ! fs.IoError
     if parts.len() == 0
         return none
     line_text(join(parts))
+
+## Up to `n` bytes at byte `off`, wherever the position is: the position and
+## what the reader has buffered stay as they are, and the read is one `pread`
+## on the open descriptor, so many ranges of one archive cost one open (std.file.13,
+## ADR 1373). Fewer bytes only at the end of the file, none past it. A negative
+## `off` or `n` traps.
+pub fn Reader.read_at(self, off int, n int) bytes ! fs.IoError
+    if off < 0 or n < 0
+        unreachable("std.file.13: Reader.read_at needs off >= 0 and n >= 0, got {off} and {n}")
+    fs.fd_read(self.fd, self.path, off, n)
 
 ## The byte offset of the next byte to read (std.file.5).
 pub fn Reader.tell(self) int
