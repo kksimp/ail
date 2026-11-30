@@ -50,11 +50,17 @@ Lane padding in the kernel (three exact tokens are nine lanes and run as sixteen
 ## Amendment 2026-11-30: the join as a kernel, the fold split by mode
 
 - `rt.vec_join3` (compiler/x64/kernels_fold.ail, compiler/a64/kernels_fold.ail; the AIL body in rows.ail is its definition) does the
-  plane join in place for a chunk of rows in one call, replacing the AIL loop. It is scalar, about nine instructions a token and
-  group; a vector join (permutes on x86-64, `ld3` on ARM64) would be about half that and is not done.
+  plane join in place for a chunk of rows in one call, replacing the AIL loop. x86-64 is scalar, about nine instructions a token and
+  group. A two-token vector join there (three loads, `vpshufd`, three `vpblendd`, shifts, adds, one store) was built, was exact and
+  measured no different (fold 420 to 424 us at 5 tokens), so the join is not what is left of the fold on x86-64; it was dropped. ARM64 uses
+  `ld3` (two tokens a pass, `Asm.lld3_2d`), not yet timed on the M2.
 - The fold kernel's group loop is emitted twice (one plane, three planes), chosen once a row, so no mode test remains in the loop.
 - Measured on x86-64 (same shape, best of runs, shared box): the fold alone 309 to 250 us at 2 tokens, 360 to 290 at 3, 385 to 300 at
   4, 524 to 439 at 5; the whole call at 5 tokens 996 to 896 us. The kernel is 470 us there, so the fold is still 45% of the call.
 - **Lanes a call runs.** The kernels take 4, 8 or 16 lanes, so 3 exact tokens (9 lanes) and 4 exact tokens (12 lanes) run as 16: kernel
   470 us against 317 at 2 tokens (6 lanes, run as 8). A 12-lane block needs every multi-token kernel (Q4_0, Q8_0 and the K formats, the
   `_dp` and `_dz` forms, `block_i8`'s layout) to take `tw` 12; not done. Draft sizes of 2 and 5 exact tokens (8 and 16 lanes) lose nothing.
+
+**For callers (draft sizes).** The kernels run 4, 8 or 16 lanes, so in the exact form 2 tokens (6 lanes, run as 8) and 5 tokens (15
+lanes, as 16) lose nothing to padding, 1 token is the one-token path, and 3 and 4 tokens (9 and 12 lanes, both run as 16) pay for lanes
+they do not use: kernel 470 us against 317 at 2 tokens (x86-64, 2,048 rows). In the one plane form 4 and 8 tokens fill their lanes.
