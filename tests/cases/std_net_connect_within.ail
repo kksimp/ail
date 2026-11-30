@@ -1,0 +1,41 @@
+## std.net.77 (#1747): connect_within, connect_tls_within and websocket.connect_within take a connect
+## timeout in milliseconds.
+use std.net
+use std.net.websocket
+
+fn serve(l net.Listener) !
+    c := l.accept()?
+    c.write_bytes(b"hello")?
+    c.close()
+
+fn plain(port int) str
+    c := net.connect_within("127.0.0.1", port, 500) else err
+        return "refused: {err.kind}"
+    c.close()
+    "connected"
+
+fn tls(port int) str
+    c := net.connect_tls_within("127.0.0.1", port, 500) else err
+        return "tls refused: {err.kind}"
+    c.close()
+    "connected"
+
+fn ws(port int) str
+    mut w := websocket.connect_within("ws://127.0.0.1:{port}/", 500) else err
+        return "ws refused: {err.kind}"
+    w.close(1000, "")
+    "connected"
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    t := spawn serve(l)
+    c := net.connect_within("127.0.0.1", port, 2000)?
+    print(c.read_bytes(16)?)
+    c.close()
+    t.wait()?
+    l.close()
+    # A closed port refuses at once, whatever the timeout.
+    print(plain(port))
+    print(tls(port))
+    print(ws(port))
