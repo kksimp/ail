@@ -178,13 +178,27 @@ fn parse_url(url str) Target ! WsError
     mut path := rest.slice(end, rest.len())
     if path == "" or path.starts_with("?")
         path = "/{path}"
-    parts := authority.split(":")
-    host := parts[0]
+    # An IPv6 host is `[v6]` (std.net.87); it stays bracketed, as a `Host` header needs it.
+    mut host := authority
     mut port := if tls then 443 else 80
-    if parts.len() == 2
-        port = parts[1].to_int() else return fail(WsKind.BadUrl, "bad port in {url}")
-    elif parts.len() > 2
-        return fail(WsKind.BadUrl, "bad address in {url}")
+    if authority.starts_with("[")
+        close := authority.rfind("]") else return fail(WsKind.BadUrl, "bad address in {url}")
+        host = authority.slice(0, close + 1)
+        tail := authority.slice(close + 1, authority.len())
+        if tail != ""
+            if not tail.starts_with(":")
+                return fail(WsKind.BadUrl, "bad address in {url}")
+            port = tail.slice(1, tail.len()).to_int() else return fail(
+                WsKind.BadUrl,
+                "bad port in {url}",
+            )
+    else
+        parts := authority.split(":")
+        host = parts[0]
+        if parts.len() == 2
+            port = parts[1].to_int() else return fail(WsKind.BadUrl, "bad port in {url}")
+        elif parts.len() > 2
+            return fail(WsKind.BadUrl, "bad address in {url}")
     if host == "" or port < 1 or port > 65535
         return fail(WsKind.BadUrl, "bad address in {url}")
     Target(tls: tls, host: host, port: port, path: path)
