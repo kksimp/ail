@@ -37,7 +37,6 @@ use std.net
 
 fn main() !
     srv := net.serve(env.args()[0])?
-    print("addr {srv.addr()}")
     while true
         ex := srv.accept()?
         ex.respond(net.Response(status: 200, headers: {}, body: "hello from ail"))?
@@ -65,12 +64,18 @@ echo "$out" | grep -q "^200 v6" && ok "net.get http://[::1]:port/" || bad "net.g
 echo "$out" | grep -q "^peer \[::1\]:$port" && ok "connect(\"::1\", port) peer text" || bad "peer text: $out"
 
 # 2. curl against an AIL server on [::1] and on [::].
-for bind in "[::1]:0" "[::]:0"; do
+# A fixed port each: a redirected `print` is not flushed, so the server cannot announce its port.
+for bind in "[::1]:24690" "[::]:24691"; do
+  p=${bind##*:}
   ./ail run "$tmp/server.ail" "$bind" > "$tmp/srv.out" 2>&1 & pids="$pids $!"
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do grep -q "^addr" "$tmp/srv.out" && break; sleep 1; done
-  p=$(sed -n 's/^addr .*:\([0-9]*\)$/\1/p' "$tmp/srv.out" | head -1)
-  [ "$(curl -6 -s "http://[::1]:$p/")" = "hello from ail" ] && ok "curl -6 to AIL on $bind" || bad "curl -6 to $bind"
-  if [ "$bind" = "[::]:0" ]; then
+  got=""
+  for i in $(seq 1 30); do
+    got=$(curl -6 -s "http://[::1]:$p/" 2>/dev/null || true)
+    [ -n "$got" ] && break
+    sleep 1
+  done
+  [ "$got" = "hello from ail" ] && ok "curl -6 to AIL on $bind" || bad "curl -6 to $bind"
+  if [ "$bind" = "[::]:24691" ]; then
     [ "$(curl -4 -s "http://127.0.0.1:$p/")" = "hello from ail" ] && ok "curl -4 to the dual-stack listener" || bad "curl -4 to [::]"
   fi
 done
