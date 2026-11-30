@@ -83,12 +83,18 @@ pub fn is_remat(i mir.Inst) bool
 ## the registers itself, so values stay in caller-saved registers across it.
 pub fn is_call(i mir.Inst) bool
     if i.op == "call"
-        return not is_push(i)
+        return not is_push(i) and not is_poll(i)
     i.op == "icall"
         or i.op == "prim" and (i.name == "syscall" or i.name == "clone" or i.name == "restart" or i.name == "sigreturn")
 
 pub fn is_push(i mir.Inst) bool
     i.op == "call" and mir.is_push_name(i.name)
+
+## A loop's stop point for the collector (mir/gcpoll.ail, mem.gc.2): a look
+## at the request word; only a waiting collection calls the runtime, on a
+## slow path that saves the registers itself, as a full `push` does.
+pub fn is_poll(i mir.Inst) bool
+    i.op == "call" and i.name == mir.GC_POLL
 
 ## The caller-saved registers that hold some value of the function.
 pub fn caller_used(al Alloc, t Target) List[int]
@@ -239,7 +245,7 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
     for b in order
         mut at := bstart[b] + 2
         for i in f.blocks[b].insts
-            if i.op == "call" and not is_push(i)
+            if is_call(i) and i.op == "call"
                 mut ni2 := 0
                 mut nf2 := 0
                 for a in i.operands()
@@ -284,6 +290,7 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
         hints: hints,
         apart: apart,
         arrive: arrive,
+        soft: soft_compares(f),
         weight: [],
         weighed: false,
         hot: [],
@@ -637,6 +644,9 @@ struct Scan
     apart List[List[int]]
     ## The register a parameter arrived in, else -1.
     arrive List[int]
+    ## Whether a value is a comparison only the next `select` or the block's branch reads: the code generators set
+    ## the flags and read them, so it holds no register, and it must not push another value out of one (#1791).
+    soft List[bool]
     ## How much a value costs to keep in memory: its definitions and uses,
     ## each counted 8 times over for every loop it sits in.
     weight List[int]
@@ -742,6 +752,9 @@ fn Scan.assign(mut self, v int, float bool, t Target)
             if self.free(r, v)
                 pick = r
                 break
+    if pick < 0 and self.soft[v]
+        self.loc[v] = self.slot_for(v)
+        return
     if pick < 0 and not self.weighed
         self.weight = use_weights(self.func)
         self.hot = in_loops(self.func)
@@ -776,6 +789,31 @@ fn Scan.assign(mut self, v int, float bool, t Target)
     if (t.int_callee.contains(pick) or t.float_callee.contains(pick))
         and not self.saved.contains(pick)
         self.saved.push(pick)
+
+## The comparisons that only the instruction after them (a `select`) or the branch ending their block reads.
+fn soft_compares(f mir.Func) List[bool]
+    mut uses := [0 for _ in 0..f.vals.len()]
+    for blk in f.blocks
+        for i in blk.insts
+            for a in i.operands()
+                uses[a] += 1
+        for a in blk.term.uses()
+            uses[a] += 1
+    mut out := [false for _ in 0..f.vals.len()]
+    for blk in f.blocks
+        n := blk.insts.len()
+        for k in 0..n
+            i := blk.insts[k]
+            if i.dst < 0 or uses[i.dst] != 1 or not COMPARES.contains(i.op)
+                continue
+            if k + 1 < n
+                if blk.insts[k + 1].op == "select" and blk.insts[k + 1].arg(0) == i.dst
+                    out[i.dst] = true
+            elif blk.term.kind == "branch" and blk.term.cond == i.dst
+                out[i.dst] = true
+    out
+
+COMPARES := ["eq", "ne", "lt", "le", "gt", "ge"]
 
 ## What spilling `v` costs per position of register it would free: its
 ## weight over the length of its interval. A temporary read on the next

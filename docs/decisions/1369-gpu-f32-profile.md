@@ -169,7 +169,12 @@ of 32 threads. In threadgroups of 32 or 64, one digit, position 255, bits equal:
 head (15.2 and 2.3 ms alone against 16.6 and 2.5); 16 threads a row, 2 rows: the fastest down (12.2 against 13.2). So a
 thread that does several groups is faster as long as its threadgroup fills the GPU's groups of 32, and the plan takes 4
 threads a row and 8 rows for a row of up to 32 groups and 16 threads and 2 rows for a longer one. With one thread a row
-`k32.product` now shares nothing and has no barrier, whatever `rpt` is. Neither is measured yet.
+`k32.product` now shares nothing and has no barrier, whatever `rpt` is.
+
+**Sixteenth run: the per-shape default (2026-11-30, the same patches).** One digit: 24.3 ms (41.1 tokens a second) at
+position 255 and 26.0 ms at 1023; three digits 43.9 and 46.0 ms; bits equal to the CPU reference in every one. Forced
+layouts, one digit, position 255: one thread a row and 32 rows 26.3 ms; 2 threads and 16 rows 35.7; 8 threads and 4
+rows 25.9. The per-shape default stays.
 
 ## Rejected alternatives
 
