@@ -504,6 +504,8 @@ static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, 
 // With `rounds` a thread does one group of each round of `tpr` groups, and the row's first thread adds a round's terms
 // before the next (the layout of `fold_u4i8`, which is the faster one for a row of many groups); the memory is then
 // `rpt * tpr` terms.
+// With `tpr` 1 and no rounds a thread does its whole row and adds the terms as it makes them: nothing is shared and
+// there is no barrier, whatever `rpt` is (the threadgroup is then only a way to fill the GPU's groups of 32 threads).
 // Buffer 10 is `res`: with `has_res` the output is `res[row] + sum` (`add_f32` of the residual), else it is not read.
 #define LAYER32_PRODUCT(NAME, CAP)                                                                                      \
 kernel void NAME(                                                                                                       \
@@ -549,6 +551,7 @@ kernel void NAME(                                                               
     int span = rounds != 0 ? tpr : groups;                                                                              \
     int nr = rounds != 0 ? (groups + tpr - 1) / tpr : 1;                                                                \
     int run = rounds != 0 ? 1 : (groups + tpr - 1) / tpr;                                                               \
+    bool alone = tpr == 1 && rounds == 0;                                                                               \
     float acc = 0.0f;                                                                                                   \
     for (int r = 0; r < nr; r++) {                                                                                      \
         int base = r * span;                                                                                            \
@@ -573,8 +576,14 @@ kernel void NAME(                                                               
             }                                                                                                           \
             float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                                \
             float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);                                                \
-            terms[rl * span + g - base] = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);                     \
+            float term = fold32_term(mode, a0, a1, a2, s, b, sx[g], cx[g], xs[g]);                                      \
+            if (alone)                                                                                                  \
+                acc = acc + term;                                                                                       \
+            else                                                                                                        \
+                terms[rl * span + g - base] = term;                                                                     \
         }                                                                                                               \
+        if (alone)                                                                                                      \
+            break;                                                                                                      \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
         if (t == 0 && live) {                                                                                           \
             int cnt = xp == 1 ? 1 : lim - base;                                                                         \

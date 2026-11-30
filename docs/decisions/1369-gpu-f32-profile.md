@@ -162,6 +162,15 @@ reads a 256 MB buffer: 83.4 GB/s reading `uint4` (16 bytes a load), 36 GB/s read
 more. The products read their weights a `uint` at a time and move 35 GB/s. So `layer32_u4i8` and its three-plane form
 now read the weights and the activation bytes as `uint4`. Not measured yet.
 
+**Fifteenth run: full threadgroups (2026-11-30, patches on da6fd748).** The 16-byte loads changed nothing in the token
+(a noisy run; kept, they cost nothing). Every earlier sweep of threads a row used threadgroups that were not multiples
+of 32 threads. In threadgroups of 32 or 64, one digit, position 255, bits equal: one thread a group (24 a row, 4 rows)
+30.2 ms; 8 threads a row 25.7 (39.0 tokens a second); 4 threads a row, 8 rows: 28.4 but the fastest gate and up and
+head (15.2 and 2.3 ms alone against 16.6 and 2.5); 16 threads a row, 2 rows: the fastest down (12.2 against 13.2). So a
+thread that does several groups is faster as long as its threadgroup fills the GPU's groups of 32, and the plan takes 4
+threads a row and 8 rows for a row of up to 32 groups and 16 threads and 2 rows for a longer one. With one thread a row
+`k32.product` now shares nothing and has no barrier, whatever `rpt` is. Neither is measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

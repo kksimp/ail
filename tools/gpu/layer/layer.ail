@@ -1343,9 +1343,10 @@ fn Plan.fproduct(
     res int,
 )
     groups := m.cols / group
-    # -1: the layout measured best on the M2 (ADR 1369): 4 rows a threadgroup while that is 128 terms, else rounds of
-    # 32 groups. A layout with rounds applies to the rows of more groups than a round only; the others keep that choice.
-    best := if 4 * groups <= 128 then layout(0, 4, 0, 0) else layout(32, 1, 0, 1)
+    # -1: the layout measured best on the M2 (ADR 1369), in threadgroups of 32 threads: 4 threads a row and 8 rows for
+    # a row of up to 32 groups, 16 threads and 2 rows for a longer one. A layout with rounds applies to the rows of
+    # more groups than a round only; the others keep that choice.
+    best := if groups <= 32 then layout(4, 8, 0, 0) else layout(16, 2, 0, 0)
     mut lay := if lay0 >= 0 then lay0 else best
     if lay / 100000000 == 1 and groups <= lay % 1000
         lay = best
@@ -1380,7 +1381,8 @@ fn Plan.fproduct(
     rounds := lay / 100000000 == 1
     threads := if lay % 1000 == 0 then groups else lay % 1000
     span := if rounds then threads else groups
-    rpt := (lay / 100000 % 100).max(1).min(512 / span).min(1024 / threads)
+    alone := threads == 1 and not rounds
+    rpt := if alone then (lay / 100000 % 100).max(1) else (lay / 100000 % 100).max(1).min(512 / span).min(1024 / threads)
     consts.push(threads)
     consts.push(rpt)
     consts.push(m.rows)
@@ -1389,7 +1391,7 @@ fn Plan.fproduct(
     consts.push(if rounds then 1 else 0)
     self.step(
         "product {what}",
-        "product_u4i8_f32_c{32 << layer.product_slot(rpt * span)}",
+        "product_u4i8_f32_c{if alone then 32 else 32 << layer.product_slot(rpt * span)}",
         [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out, if res >= 0 then res else out],
         consts,
         (m.rows + rpt - 1) / rpt * rpt * threads,
@@ -1625,6 +1627,7 @@ fn token_variants() List[Variant]
         Variant(name: "fused-auto", fused: true, planes: 3, tpr: -1),
         Variant(name: "fused1-auto", fused: true, planes: 1, tpr: -1),
         Variant(name: "fused-rounds", fused: true, planes: 3, tpr: layout(4, 2, 0, 1)),
+        Variant(name: "fused1-alone", fused: true, planes: 1, tpr: layout(1, 32, 0, 0)),
     ]
 
 fn small_token(fused bool, planes int, tpr int) TokCfg
