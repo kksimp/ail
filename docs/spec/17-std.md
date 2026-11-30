@@ -1953,9 +1953,9 @@ fails with kind `closed`. `timeout_ms` bounds each wait for the next piece
 and `total_ms` the whole request including the reading. *(ADR 0716)*
 
 **std.net.26** — Content encodings. `get`, `post` and `request` (and the
-`_bytes` forms) send `Accept-Encoding: gzip, deflate, br` unless the program sets
+`_bytes` forms) send `Accept-Encoding: gzip, deflate, br, zstd` unless the program sets
 an `Accept-Encoding` header, and undo a `Content-Encoding` of `gzip`,
-`x-gzip`, `deflate` (zlib or raw) or `br` (`std.compress.12`) on the final response, up to 256 MiB,
+`x-gzip`, `deflate` (zlib or raw), `br` (`std.compress.12`) or `zstd` (`std.compress.14`) on the final response, up to 256 MiB (ADR 1372),
 dropping `Content-Encoding` and `Content-Length` from its headers. A body
 that does not decode fails with kind `protocol`. A program that sets
 `Accept-Encoding` gets the body as sent, with its headers, and decodes it
@@ -2298,6 +2298,43 @@ fn main() !
     print(net.lookup("localhost")?.join(","))  # 127.0.0.1
     a.close()
     b.close()
+```
+
+**std.net.77** — `connect_within(host str, port int, ms int) Conn ! NetError` and `connect_tls_within(host str, port int, ms int) Conn ! NetError` are `connect` and `connect_tls` (`std.net.12`) whose connect step gives up after `ms` milliseconds with kind `TimedOut`, as `connect_ms` does for the HTTP calls (`std.net.27`); `connect_tls_within` also gives each read of the TLS handshake `ms` milliseconds. The connection that results has the default timeout of 30000 ms (`c.set_timeout`). `websocket.connect_within(url str, ms int) WebSocket ! WsError` is `websocket.connect` (`std.net.33`) the same way, and fails with kind `TimedOut`. `ms` is not checked: 0 or less fails at once with `TimedOut` unless the connect completes immediately. *(ADR 1372)*
+
+```ail norun rules=std.net.77
+use std.net
+
+fn main() !
+    c := net.connect_within("example.com", 80, 3000) else err
+        print("gave up: {err.kind}")      # TimedOut when the host drops the packets
+        return
+    c.close()
+```
+
+**std.net.78** — `stats() Map[str, int]` gives the counters of the process's network use since it started, for tests and network panels: `connections_opened` (connections the process dialled, TCP only, any protocol), `connections_reused` (HTTP requests served by a connection from the pool, `std.net.19`), `tls_full_handshakes` and `tls_resumed_handshakes` (client handshakes, `std.tls.5`), `http1_requests` (HTTP/1.1 requests written, a request sent again counts again), `h2_streams` (HTTP/2 streams that ended with a response, `std.net.31`), and `bytes_in` and `bytes_out` (bytes the process's sockets received and sent, TLS records included). Every key is always present. The counters are shared by all tasks and only grow; the call has no effects (`std.net.1`) and is not recorded: under replay it reports the replaying process's own counters. *(ADR 1372)*
+
+```ail norun rules=std.net.78
+use std.net
+
+fn main() !
+    before := net.stats()
+    net.get("http://example.com/")?
+    after := net.stats()
+    print(after["bytes_in"] - before["bytes_in"] > 0)    # true
+    print(after["http1_requests"] - before["http1_requests"])  # 1
+```
+
+**std.net.79** — A signature that a certificate's issuer made is checked once per process: the TLS client keeps the pairs (certificate, issuer certificate) whose signature verified, as SHA-256 digests of their DER bytes, up to 256 pairs, oldest replaced first, behind a lock. The result depends on those two certificates alone, so a later handshake that sends the same chain skips the signature checks of the chain and still checks everything else (dates, names, usage, constraints, trust) and the server's own CertificateVerify signature. *(ADR 1372)*
+
+```ail norun rules=std.net.79
+use std.net
+
+fn main() !
+    net.get("https://example.com/")?
+    # A later handshake that gets the same chain skips the chain's signature checks.
+    net.get("https://example.com/")?
+    print("ok")
 ```
 
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
