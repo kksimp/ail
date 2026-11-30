@@ -63,15 +63,32 @@ static float ref_exp(float x) {
     return std::ldexp((float)y, (int)fx);
 }
 static float halve(float *p) { for (int l = 0; l < 8; l++) p[l] = p[l] + p[l + 8]; for (int l = 0; l < 4; l++) p[l] = p[l] + p[l + 4]; return (p[0] + p[2]) + (p[1] + p[3]); }
+// std.gpu.42: terms padded with +0.0f to a power of two (at least 4), adjacent pairs added level by level.
+static float tree_sum(std::vector<float> t) {
+    size_t p = 4; while (p < t.size()) p *= 2;
+    t.resize(p, 0.0f);
+    for (size_t n = p; n > 1; n /= 2) for (size_t i = 0; i < n / 2; i++) t[i] = t[2 * i] + t[2 * i + 1];
+    return t[0];
+}
 static void test_rms(int n, int mode) {
     auto x = vec(n, 3.f), w = vec(n, 2.f), y = vec(n, 0.f);
     float eps = 0.000001f;
     dispatch(64, 64, [&](uint i, uint l, uint g) { rms_f32(x.data(), w.data(), y.data(), n, bitsf(eps), mode, i, l, g); });
     float ss = 0;
     if (mode == 0) { for (int j = 0; j < n; j++) ss = ss + x[j] * x[j]; }
-    else { int body = n / 16 * 16; float p[16] = {0}; for (int j = 0; j < body; j++) p[j % 16] = p[j % 16] + x[j] * x[j]; ss = halve(p); for (int j = body; j < n; j++) ss = ss + x[j] * x[j]; }
+    else { std::vector<float> q(n); for (int j = 0; j < n; j++) q[j] = x[j] * x[j]; ss = tree_sum(q); }
     float k = 1.0f / std::sqrt(ss / (float)n + eps);
     for (int j = 0; j < n; j++) same("rms", j, y[j], x[j] * k * w[j]);
+}
+// `rms32_k` as the fused packing kernels call it: a threadgroup of `nt` threads, which need not be 64.
+static void test_rms_k(int n, uint nt) {
+    auto x = vec(n, 3.f);
+    float eps = 0.000001f;
+    std::vector<float> got(nt, 0.f);
+    dispatch(nt, nt, [&](uint i, uint l, uint g) { threadgroup float sq[4096]; threadgroup float part[17]; got[l] = rms32_k(x.data(), n, eps, 1, l, nt, sq, part); });
+    std::vector<float> q(n); for (int j = 0; j < n; j++) q[j] = x[j] * x[j];
+    float want = 1.0f / std::sqrt(tree_sum(q) / (float)n + eps);
+    for (uint l = 0; l < nt; l++) same("rms_k", l, got[l], want);
 }
 static void test_elem(int n) {
     auto a = vec(n, 30.f), b = vec(n, 5.f), o(a), o2(a);
@@ -128,7 +145,7 @@ static void test_attn(int heads, int nkv, int hd, int n) {
             for (int j = body; j < hd; j++) acc = acc + q[h * hd + j] * h16(kc[(t * nkv + kvh) * hd + j]);
             s[t] = acc * scale; }
         float mx = -1.0e30f; for (float v : s) if (v > mx) mx = v;
-        float sum = 0; for (int t = 0; t < n; t++) { s[t] = ref_exp(s[t] - mx); sum = sum + s[t]; }
+        std::vector<float> ws; for (int t = 0; t < n; t++) { s[t] = ref_exp(s[t] - mx); ws.push_back(s[t]); } float sum = tree_sum(ws);
         std::vector<float> wt(nb * 16, 0.f); for (int t = 0; t < n; t++) wt[t] = s[t] / sum;
         for (int f = 0; f < hd; f++) { float o = 0; for (int j = 0; j < nb; j++) { float p[16]; for (int l = 0; l < 16; l++) { int t = j * 16 + l; p[l] = 0.0f + wt[t] * (t < n ? h16(vc[(t * nkv + kvh) * hd + f]) : 0.f); } o = o + halve(p); } same("attn", h * hd + f, out[h * hd + f], o); }
     }
@@ -148,24 +165,25 @@ static void test_fold(int mode, int rows, int groups, int tw) {
     dispatch(rows * tw * 32, 32, [&](uint i, uint l, uint g) { fold_f32(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, i, l, g); });
     auto h16 = [&](ushort b) { _Float16 h; memcpy(&h, &b, 2); return (float)h; };
     for (int r = 0; r < rows; r++) for (int lane = 0; lane < tw; lane++) {
-        float acc = 0.0f;
+        std::vector<float> tm;
         for (int g = 0; g < groups; g++) { int at = (r * groups + g) * tw + lane;
             float s = h16(sc[3 + r * groups + g]), b = h16(bi[5 + r * groups + g]), sxg = sx[lane * groups + g], cxg = cx[lane * groups + g], xsg = xs[lane * groups + g];
-            if (mode == 4) { acc = acc + sxg * (s * (float)sums[at] - b * (float)sums[pstride + at]); continue; }
+            if (mode == 4) { tm.push_back(sxg * (s * (float)sums[at] - b * (float)sums[pstride + at])); continue; }
             long v = sums[at]; if (planes == 3) v += 256L * sums[pstride + at] + 65536L * sums[2 * pstride + at];
             float fv = (float)v;
-            if (mode == 0) acc = acc + (s * sxg * fv + b * xsg); else if (mode == 1) acc = acc + (s * (sxg * fv + cxg) + b * xsg);
-            else if (mode == 2) acc = acc + s * sxg * fv; else acc = acc + s * (sxg * fv + cxg); }
-        same("fold", r * tw + lane, out[r * tw + lane], acc);
+            if (mode == 0) tm.push_back(s * sxg * fv + b * xsg); else if (mode == 1) tm.push_back(s * (sxg * fv + cxg) + b * xsg);
+            else if (mode == 2) tm.push_back(s * sxg * fv); else tm.push_back(s * (sxg * fv + cxg)); }
+        same("fold", r * tw + lane, out[r * tw + lane], tree_sum(tm));
     }
 }
 int main() {
-    for (int mode : {0, 1}) for (int n : {1, 15, 16, 17, 37, 128, 1536, 4096, 4100}) test_rms(n, mode);
+    for (int mode : {0, 1}) for (int n : {1, 15, 16, 17, 37, 128, 1536, 2049, 3000, 4096, 4100, 9000}) test_rms(n, mode);
+    for (int n : {16, 33, 96, 1536, 4096}) for (uint nt : {16u, 32u, 64u, 48u}) test_rms_k(n, nt);
     test_rope(3, 8); test_rope(4, 128); test_elem(2000); test_kv(40, 0); test_kv(40, 7); test_rope_kv(2, 8, 0); test_rope_kv(2, 128, 5);
     for (int n : {1, 2, 15, 16, 17, 33, 70}) { test_attn(4, 2, 16, n); test_attn(2, 1, 40, n); test_attn(4, 2, 12, n); }
-    test_attn(6, 2, 128, 200);
+    test_attn(6, 2, 128, 200); test_attn(2, 1, 16, 1000); test_attn(2, 1, 16, 4100); test_attn(1, 1, 16, 64); test_attn(1, 1, 16, 65);
     for (int n : {1, 5, 255, 256, 257, 1000, 30000}) { test_argmax(n, false); test_argmax(n, true); }
-    for (int mode = 0; mode < 5; mode++) { test_fold(mode, 9, 12, 1); test_fold(mode, 5, 48, 4); test_fold(mode, 3, 7, 8); }
+    for (int mode = 0; mode < 5; mode++) { test_fold(mode, 9, 12, 1); test_fold(mode, 5, 48, 4); test_fold(mode, 3, 7, 8); test_fold(mode, 2, 1, 1); test_fold(mode, 2, 33, 2); test_fold(mode, 2, 130, 1); test_fold(mode, 1, 300, 1); }
     printf("%ld checks, %ld failures\n", checks, fails);
     return fails != 0;
 }

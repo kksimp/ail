@@ -408,7 +408,7 @@ fn main() ! gpu.GpuError
 natively, so a token costs a small part of the exact profile's. The profile is its order of operations: every `+ - * /` and
 `sqrt` is one correctly rounded `f32` operation (Metal's `float` with fast math off and contraction off; AIL's `f32` on the
 CPU), `exp` is `exp32` (std.gpu.26), a dot is the 16-lane order of std.tensor.5 with each product and sum rounded to `f32`
-(`dot32`), the other sums are added in order. A buffer holds 4 bytes a number (`Buffer.write_f32`, `read_f32`). `Ops32` has
+(`dot32`), the sums of a row's terms, an attention head's weights and an RMSNorm (mode 1) are trees (`std.gpu.43`), the other sums are added in order. A buffer holds 4 bytes a number (`Buffer.write_f32`, `read_f32`). `Ops32` has
 `rms`, `rope`, `add`, `swiglu`, `kv_append`, `attn_fast`, `argmax` and `fold` with the meanings of their `Ops` namesakes,
 constants as `f32` (`decode.f32_bits(x)`), and `rope_kv`, `rope` on the keys and `kv_append` in one dispatch. The exact profile stays: a
 program picks one by opening `Ops` or `Ops32`. A fused kernel of another module takes the profile's expressions from
@@ -535,5 +535,14 @@ head, the squares of an RMSNorm) is the one element left after padding to `P` te
 of fewer than four terms is still a tree of two levels), with `+0.0f` for `t[i]`, `n <= i < P`, and then, level by level, replacing the terms by the sums of adjacent pairs
 `t[2i] + t[2i + 1]`, each one correctly rounded `f32` addition, never fused (`0.0f` for `n = 0`; an `n` of 0 has `P` = 4). `f32` addition is
 commutative, so a device that adds pairs with a butterfly gives the same bits as a CPU that keeps partial sums in registers. The
-CPU kernel `rows_u4i8_f32` (`type.bytes.50`) sums a row's groups so; the device kernels that still add in order (`std.gpu.25`) move to
-it in a later change of ADR 1417, and until then they differ from it in the last bits. *(ADR 1417)*
+CPU kernel `rows_u4i8_f32` (`type.bytes.50`) sums a row's groups so, and so does the device (`std.gpu.43`). *(ADR 1417)*
+
+**std.gpu.43** — *(experimental)* The f32 profile's device kernels sum as the tree of `std.gpu.42` (amending `std.gpu.25`: the sums
+it said were added in order). A row's group terms (the folds of integer sums, fused or not, and the prefill and K-quant folds),
+the attention weights of a head (`attn_softmax_f32`, `attn_softmax16_f32` and the token-batched softmax) and the sum of squares
+of an RMSNorm in mode 1 are each one tree over their terms in order, whatever the layout of the threads; mode 0 of `rms` is still
+the in-order sum, and `dot32`, the attention's weighted sum and the packing's sums keep their orders. Mode 1 of `rms` was the
+16-lane order before. `fold32.h` has the helpers `e32_tree` (terms in threadgroup memory), `e32_tree_dev` and `e32_tree_tg`
+(terms in device or threadgroup memory, any length), `E32Acc` (a thread adding terms as it makes them) and `rms32_k`, all one bit
+pattern; `decode.tree32(xs List[f32]) f32` is the CPU definition, the same padding and pairs, which a program and the cloud replay
+(`tools/gpu/layer/replay.cpp`) check the device kernels against. *(ADR 1419)*

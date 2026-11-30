@@ -114,7 +114,8 @@ static inline void fq_q4k_sub(thread const uint *ws, thread const uint *wq, devi
     if (lanes * FQ_R > FQ_NO)                                                                                           \
         return;                                                                                                         \
     threadgroup float terms[32 * FQ_NO];                                                                                \
-    float acc = 0.0f;                                                                                                   \
+    E32Acc acc;                                                                                                         \
+    e32_acc_init(acc);                                                                                                  \
     for (int g0 = 0; g0 < groups; g0 += 32) {                                                                           \
         int g = g0 + int(lid);                                                                                          \
         for (int rr = 0; rr < FQ_R; rr++) {                                                                             \
@@ -138,12 +139,12 @@ static inline void fq_q4k_sub(thread const uint *ws, thread const uint *wq, devi
         if (int(lid) < FQ_R * lanes) {                                                                                  \
             int cnt = groups - g0 < 32 ? groups - g0 : 32;                                                              \
             for (int k = 0; k < cnt; k++)                                                                               \
-                acc = acc + terms[int(lid) * 32 + k];                                                                   \
+                e32_acc_push(acc, terms[int(lid) * 32 + k]);                                                            \
         }                                                                                                               \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
     }                                                                                                                   \
     if (int(lid) < FQ_R * lanes)                                                                                        \
-        out[int(gid) * FQ_R * lanes + int(lid)] = acc;
+        out[int(gid) * FQ_R * lanes + int(lid)] = e32_acc_done(acc);
 
 // MLX 4-bit (modes 0 and 1): `rb` bytes a row (multiple of 16), `gb` bytes a group of packed weights (multiple of 16);
 // the group's columns are `2 * gb` wide, the low nibbles meet the first `gb` of them (type.bytes.24).
@@ -203,7 +204,8 @@ kernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) {
     threadgroup int pa[32 * FQ_NO];
     threadgroup int pb[32 * FQ_NO];
     threadgroup float terms[4 * FQ_NO];
-    float acc = 0.0f;
+    E32Acc acc;
+    e32_acc_init(acc);
     for (int g0 = 0; g0 < groups; g0 += 4) {
         int gt = g0 + int(lid) / 8;
         for (int rr = 0; rr < FQ_R; rr++) {
@@ -253,10 +255,10 @@ kernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) {
         if (int(lid) < FQ_R * lanes) {
             int cnt = groups - g0 < 4 ? groups - g0 : 4;
             for (int k = 0; k < cnt; k++)
-                acc = acc + terms[int(lid) * 4 + k];
+                e32_acc_push(acc, terms[int(lid) * 4 + k]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (int(lid) < FQ_R * lanes)
-        out[int(gid) * FQ_R * lanes + int(lid)] = acc;
+        out[int(gid) * FQ_R * lanes + int(lid)] = e32_acc_done(acc);
 }
