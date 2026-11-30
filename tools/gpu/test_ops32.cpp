@@ -133,10 +133,8 @@ static void test_fold(int mode, int rows, int groups, int tw) {
     std::vector<int> sums(planes * pstride); for (int i = 0; i < planes * pstride; i++) sums[i] = (int)(rng() % 400001) - 200000 + (i < pstride ? (int)(rng() % 3000000) : 0);
     std::vector<ushort> sc(rows * groups + 64), bi(rows * groups + 64);
     for (auto &x : sc) { _Float16 h = (_Float16)rnd(0.1f); memcpy(&x, &h, 2); } for (auto &x : bi) { _Float16 h = (_Float16)rnd(0.5f); memcpy(&x, &h, 2); }
-    auto sx = vec(tw * groups, 0.01f), cx = vec(tw * groups, 3.f), xs = vec(tw * groups, 20.f); std::vector<float> out(rows * tw + 32);
-    std::vector<float> out2(rows * tw);
-    dispatch(rows * tw * 32, 32, [&](uint i, uint l, uint g) { fold_f32(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out2.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, rows * tw, i, l, g); });
-    dispatch((rows * tw + 31) / 32 * 32, 32, [&](uint i, uint l, uint g) { fold_f32t(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, rows * tw, i, l, g); });
+    auto sx = vec(tw * groups, 0.01f), cx = vec(tw * groups, 3.f), xs = vec(tw * groups, 20.f); std::vector<float> out(rows * tw);
+    dispatch(rows * tw * 32, 32, [&](uint i, uint l, uint g) { fold_f32(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, i, l, g); });
     auto h16 = [&](ushort b) { _Float16 h; memcpy(&h, &b, 2); return (float)h; };
     for (int r = 0; r < rows; r++) for (int lane = 0; lane < tw; lane++) {
         float acc = 0.0f;
@@ -147,7 +145,7 @@ static void test_fold(int mode, int rows, int groups, int tw) {
             float fv = (float)v;
             if (mode == 0) acc = acc + (s * sxg * fv + b * xsg); else if (mode == 1) acc = acc + (s * (sxg * fv + cxg) + b * xsg);
             else if (mode == 2) acc = acc + s * sxg * fv; else acc = acc + s * (sxg * fv + cxg); }
-        same("fold", r * tw + lane, out[r * tw + lane], acc); same("fold1", r * tw + lane, out2[r * tw + lane], acc);
+        same("fold", r * tw + lane, out[r * tw + lane], acc);
     }
 }
 int main() {

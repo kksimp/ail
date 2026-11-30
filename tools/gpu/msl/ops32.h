@@ -289,79 +289,6 @@ static inline float e32_scale(ushort h, int sfmt) {
 }
 
 // The finished float of a row from the sums of an integer kernel (see fold_f64): the same five modes with `f32` terms, the
-// groups added in order from 0.0f; `float(v)` rounds the integer to nearest even. A threadgroup of 32 finishes 32
-// consecutive outputs (row * lanes + lane; faster than fold_f32 below 32768 outputs, slower above): the 32 threads compute the terms of one output's 32 groups together (the loads
-// run along g), then each thread adds its own output's terms in order. `outs` = rows * lanes.
-kernel void fold_f32t(
-    device const int *sums [[buffer(0)]],
-    device const ushort *sc [[buffer(1)]],
-    device const ushort *bi [[buffer(2)]],
-    device const float *sx [[buffer(3)]],
-    device const float *cx [[buffer(4)]],
-    device const float *xs [[buffer(5)]],
-    device float *out [[buffer(6)]],
-    constant int &groups [[buffer(7)]],
-    constant int &tw [[buffer(8)]],
-    constant int &mode [[buffer(9)]],
-    constant int &pstride [[buffer(10)]],
-    constant int &soff [[buffer(11)]],
-    constant int &srow [[buffer(12)]],
-    constant int &sgrp [[buffer(13)]],
-    constant int &boff [[buffer(14)]],
-    constant int &brow [[buffer(15)]],
-    constant int &bgrp [[buffer(16)]],
-    constant int &lanes [[buffer(17)]],
-    constant int &sfmt [[buffer(18)]],
-    constant int &outs [[buffer(19)]],
-    OPS_ARGS)
-{
-    threadgroup float tile[32][33];
-    int base = int(gid) * 32;
-    float acc = 0.0f;
-    for (int g0 = 0; g0 < groups; g0 += 32) {
-        int g = g0 + int(lid);
-        for (int o = 0; o < 32; o++) {
-            int idx = base + o;
-            float term = 0.0f;
-            if (g < groups && idx < outs) {
-                int lane = idx % lanes;
-                int row = idx / lanes;
-                int at = (row * groups + g) * tw + lane;
-                float sxg = sx[lane * groups + g];
-                float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
-                if (mode == 4) {
-                    float dmin = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
-                    float fa = float(sums[at]);
-                    float fb = float(sums[pstride + at]);
-                    term = sxg * (s * fa - dmin * fb);
-                } else {
-                    long v = long(sums[at]);
-                    if (mode == 0 || mode == 2) v += 256 * long(sums[pstride + at]) + 65536 * long(sums[2 * pstride + at]);
-                    float fv = float(v);
-                    if (mode == 0) {
-                        float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
-                        term = s * sxg * fv + b * xs[lane * groups + g];
-                    } else if (mode == 1) {
-                        float b = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
-                        term = s * (sxg * fv + cx[lane * groups + g]) + b * xs[lane * groups + g];
-                    } else if (mode == 2) {
-                        term = s * sxg * fv;
-                    } else {
-                        term = s * (sxg * fv + cx[lane * groups + g]);
-                    }
-                }
-            }
-            tile[o][lid] = term;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        int cnt = groups - g0 < 32 ? groups - g0 : 32;
-        for (int k = 0; k < cnt; k++) acc = acc + tile[lid][k];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (base + int(lid) < outs) out[base + int(lid)] = acc;
-}
-
-// The finished float of a row from the sums of an integer kernel (see fold_f64): the same five modes with `f32` terms, the
 // groups added in order from 0.0f; `float(v)` rounds the integer to nearest even. One threadgroup of 32 an output: the 32 threads compute 32 groups' terms, thread 0 adds them in order.
 kernel void fold_f32(
     device const int *sums [[buffer(0)]],
@@ -383,7 +310,6 @@ kernel void fold_f32(
     constant int &bgrp [[buffer(16)]],
     constant int &lanes [[buffer(17)]],
     constant int &sfmt [[buffer(18)]],
-    constant int &outs [[buffer(19)]],
     OPS_ARGS)
 {
     threadgroup float terms[32];
