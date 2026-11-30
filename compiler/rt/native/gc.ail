@@ -614,18 +614,19 @@ fn gc_collect()
             gc_drain()
     if hs(25) != 0
         gc_census()
-    gcdbg_roots()
+    gcdbg_roots(0)
     gc_sweep()
+    gcdbg_roots(1)
     gc_start_world()
 
 ## Debug (not for merge): who is parked, and whether each thread's x19 block got marked.
-fn gcdbg_roots()
+fn gcdbg_roots(post int)
     if load64(global(MULTI)) == 0
         return
     p := load64(global(TASKS))
     me := thread_slot()
     n := 1 + load64(p + P_LIVE)
-    out_str("gcdbg me=")
+    out_str(if post == 0 then "gcdbg me=" else "gcdbg-post me=")
     out_int(me)
     out_str(" n=")
     out_int(n)
@@ -645,6 +646,11 @@ fn gcdbg_roots()
         for k in 0..10
             w := load64(r + 8 * k)
             bs := gc_find(w)
+            if post == 1 and w >= hs(H_BASE) and w < hs(H_TOP) and (bs == 0 or load64(bs) == 0)
+                out_str(" FREED x")
+                out_int(19 + k)
+                out_str("=")
+                out_int(w)
             if bs != 0
                 out_str(" x")
                 out_int(19 + k)
