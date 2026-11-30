@@ -1194,3 +1194,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1418](1418-parked-registers-are-the-callers.md) | The registers a parking thread publishes are its caller's, whatever the routine's code uses (`gc_regs` reads the save slots); mem.gc.10 *(decided by AI)* |
 | [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
+| [1422](1422-regex-line-terminator-flag.md) | `(?l)`: JavaScript line terminators in `std.regex` (`std.regex.30`) *(delegated)* | Accepted | 2026-11-30 |
