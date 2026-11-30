@@ -72,6 +72,23 @@ fn bench(dev gpu.Device, fmt int, name str, rows int, t int) ! gpu.GpuError
             if ob.read_sums(n) != want
                 all_same = false
             line = "{line}, rowsf{rpt} {macs / best} GMAC/s"
+    # The default kernel, 16 jobs in one `run_all` (how ail-llm runs a token): the launch and the wait are paid once, so the
+    # per-job time is the kernel's own. A small matrix (the MLP's) is dominated by that fixed cost when it runs alone.
+    mut chain := List[gpu.Job]()
+    dpt := if fmt == 0 then quant.q4_0_default_rpt(tw) else if fmt == 1 then quant.q8_0_default_rpt(tw) else quant.q4_k_default_rpt(tw)
+    cob := dev.buffer(n * 4)?
+    dp := if fmt == 0 then quant.q4_0_rows_pipeline(dev, dpt)? else if fmt == 1 then quant.q8_0_rows_f_pipeline(dev, dpt)? else quant.q4_k_rows_pipeline(dev, dpt)?
+    for _c in 0..16
+        if fmt == 1
+            chain.push(quant.q8_0_rows_job(dp, wb, xb, cob, nb, 0, rows, tw, dpt))
+        else
+            chain.push(quant.q4_0_rows_job(dp, wb, xb, cob, nb, 0, rows, tw, dpt))
+    mut chain_best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(chain)?
+        chain_best = chain_best.min(time.mono_ns() - t0)
+    line = "{line}, default x16 chained {chain_best / 16000} us a job ({macs * 16 / chain_best} GMAC/s)"
     print("{line}, sums {if all_same then "equal" else "DIFFER"}")
 
 fn main() ! gpu.GpuError
@@ -82,4 +99,8 @@ fn main() ! gpu.GpuError
     for fmt in 0..3
         for t in [1, 8]
             bench(dev, fmt, "{names[fmt]} mlp 8960 rows", 8960, t)?
+            # Matrices that share the activations (gate and up, or q, k and v) stacked in one buffer are one job: 2 and 4
+            # times the rows, so the fixed cost of a dispatch is paid once for them.
+            bench(dev, fmt, "{names[fmt]} mlp x2 17920 rows", 17920, t)?
+            bench(dev, fmt, "{names[fmt]} mlp x4 35840 rows", 35840, t)?
             bench(dev, fmt, "{names[fmt]} head 151936 rows", 151936, t)?
