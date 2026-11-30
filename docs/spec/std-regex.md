@@ -356,8 +356,8 @@ changes. *(ADR 1263)*
 `from` or later, as a `Captures?`; `re.find_at(text, from)` (**std.regex.29**) is the same for `find`, as a `Match?`. Positions
 count from the start of `text`, not from `from`, and the whole text stays in view: `^` matches only at 0, and `\b` and the
 other assertions see the characters before `from`, so a tokenizer reads on from where its last match ended, as a JavaScript
-`lastIndex` does, with no `text.slice(from)` to copy. A `from` outside `0..=text.len()` gives `none`. They are methods only, with
-no `regex.captures_at` function (`std.regex.25`). Each call reads the text once; a loop over a long text that must not
+`lastIndex` does, with no `text.slice(from)` to copy. A `from` outside `0..=text.len()` gives `none`. Each is also a function with the regex first, as
+`std.regex.25` says. Each call reads the text once; a loop over a long text that must not
 read it again takes `find_all`. *(ADR 1374)*
 
 ```ail rules=std.regex.28,std.regex.29

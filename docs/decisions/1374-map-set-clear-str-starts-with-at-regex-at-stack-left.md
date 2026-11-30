@@ -25,6 +25,5 @@ A `Regex` that copies a reference needs a `ref` cell inside it. A `ref` may not 
 ## Rejected alternatives
 
 - **A `Regex` as `ref Program`:** above.
-- **`regex.captures_at` as a function as well:** one spelling is enough; `std.regex.25` pairs are older.
 - **A `str.chars_iter()`:** the loop form already does it.
 - **Making the main thread's stack check work in tasks (ail#1741):** a runtime change in the collector's thread layout, not part of this batch.
