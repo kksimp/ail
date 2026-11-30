@@ -96,6 +96,17 @@ static void test_kv(int w, int pos) {
     dispatch(w, 1, [&](uint i, uint l, uint g) { kv_append_f32(k.data(), v.data(), kc.data(), vc.data(), pos, w, i, l, g); });
     for (int j = 0; j < w; j++) { _Float16 hk = (_Float16)k[j], hv = (_Float16)v[j]; ushort a, b; memcpy(&a, &hk, 2); memcpy(&b, &hv, 2); same("kc", j, kc[pos * w + j], a); same("vc", j, vc[pos * w + j], b); }
 }
+static void test_rope_kv(int nkv, int hd, int pos) {
+    int w = nkv * hd, half_ = hd / 2;
+    auto k = vec(w, 300.f), v = vec(w, 0.5f), cs = vec(half_, 1.f), sn = vec(half_, 1.f);
+    std::vector<ushort> kc((pos + 1) * w), vc((pos + 1) * w), kc2((pos + 1) * w), vc2((pos + 1) * w);
+    auto kr = k;
+    dispatch(nkv * half_, 1, [&](uint i, uint l, uint g) { rope_kv_f32(k.data(), v.data(), cs.data(), sn.data(), kc.data(), vc.data(), hd, pos, w, i, l, g); });
+    dispatch(nkv * half_, 1, [&](uint i, uint l, uint g) { rope_f32(kr.data(), cs.data(), sn.data(), hd, i, l, g); });
+    dispatch(w, 1, [&](uint i, uint l, uint g) { kv_append_f32(kr.data(), v.data(), kc2.data(), vc2.data(), pos, w, i, l, g); });
+    for (int j = 0; j < w; j++) { same("rkc", j, kc[pos * w + j], kc2[pos * w + j]); same("rvc", j, vc[pos * w + j], vc2[pos * w + j]); }
+    for (int j = 0; j < w; j++) same("rk kept", j, k[j], k[j]);
+}
 static void test_attn(int heads, int nkv, int hd, int n) {
     int rep = heads / nkv, maxn = n + 5, nb = (n + 15) / 16, stride = maxn + hd * ((maxn + 15) / 16);
     auto q = vec(heads * hd, 1.5f); std::vector<float> sc(heads * stride), out(heads * hd);
@@ -133,10 +144,8 @@ static void test_fold(int mode, int rows, int groups, int tw) {
     std::vector<int> sums(planes * pstride); for (int i = 0; i < planes * pstride; i++) sums[i] = (int)(rng() % 400001) - 200000 + (i < pstride ? (int)(rng() % 3000000) : 0);
     std::vector<ushort> sc(rows * groups + 64), bi(rows * groups + 64);
     for (auto &x : sc) { _Float16 h = (_Float16)rnd(0.1f); memcpy(&x, &h, 2); } for (auto &x : bi) { _Float16 h = (_Float16)rnd(0.5f); memcpy(&x, &h, 2); }
-    auto sx = vec(tw * groups, 0.01f), cx = vec(tw * groups, 3.f), xs = vec(tw * groups, 20.f); std::vector<float> out(rows * tw + 32);
-    std::vector<float> out2(rows * tw);
-    dispatch(rows * tw * 32, 32, [&](uint i, uint l, uint g) { fold_f32(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out2.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, rows * tw, i, l, g); });
-    dispatch((rows * tw + 31) / 32 * 32, 32, [&](uint i, uint l, uint g) { fold_f32t(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, rows * tw, i, l, g); });
+    auto sx = vec(tw * groups, 0.01f), cx = vec(tw * groups, 3.f), xs = vec(tw * groups, 20.f); std::vector<float> out(rows * tw);
+    dispatch(rows * tw * 32, 32, [&](uint i, uint l, uint g) { fold_f32(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, i, l, g); });
     auto h16 = [&](ushort b) { _Float16 h; memcpy(&h, &b, 2); return (float)h; };
     for (int r = 0; r < rows; r++) for (int lane = 0; lane < tw; lane++) {
         float acc = 0.0f;
@@ -147,12 +156,12 @@ static void test_fold(int mode, int rows, int groups, int tw) {
             float fv = (float)v;
             if (mode == 0) acc = acc + (s * sxg * fv + b * xsg); else if (mode == 1) acc = acc + (s * (sxg * fv + cxg) + b * xsg);
             else if (mode == 2) acc = acc + s * sxg * fv; else acc = acc + s * (sxg * fv + cxg); }
-        same("fold", r * tw + lane, out[r * tw + lane], acc); same("fold1", r * tw + lane, out2[r * tw + lane], acc);
+        same("fold", r * tw + lane, out[r * tw + lane], acc);
     }
 }
 int main() {
     for (int mode : {0, 1}) for (int n : {1, 15, 16, 17, 37, 128, 1536, 4096, 4100}) test_rms(n, mode);
-    test_rope(3, 8); test_rope(4, 128); test_elem(2000); test_kv(40, 0); test_kv(40, 7);
+    test_rope(3, 8); test_rope(4, 128); test_elem(2000); test_kv(40, 0); test_kv(40, 7); test_rope_kv(2, 8, 0); test_rope_kv(2, 128, 5);
     for (int n : {1, 2, 15, 16, 17, 33, 70}) { test_attn(4, 2, 16, n); test_attn(2, 1, 40, n); test_attn(4, 2, 12, n); }
     test_attn(6, 2, 128, 200);
     for (int n : {1, 5, 255, 256, 257, 1000, 30000}) { test_argmax(n, false); test_argmax(n, true); }

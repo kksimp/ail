@@ -12,12 +12,24 @@ def lit(text):
     return text.replace("\\", "\\\\").replace('"', '\\"').replace("{", "\\{").replace("\n", "\\n")
 
 
-def read(name):
-    return (root / "tools/gpu/msl" / name).read_text()
+def read(name, seen=None):
+    """The file with each `#include "x.h"` line replaced by that file (once), so one string is a whole library."""
+    seen = set() if seen is None else seen
+    seen.add(name)
+    out = []
+    for line in (root / "tools/gpu/msl" / name).read_text().split("\n"):
+        if line.startswith('#include "') and line.endswith('.h"'):
+            inc = line[10:-1]
+            if inc not in seen:
+                out.append(read(inc, seen).rstrip("\n"))
+            continue
+        out.append(line)
+    return "\n".join(out)
 
 
 tail = MARK
 tail += 'OPS_MSL := "' + lit(read("sf64.h") + "\n" + read("ops.h")) + '"\n'
+tail += 'OPS32_FOLD_MSL := "' + lit(read("fold32.h")) + '"\n'
 tail += 'OPS32_MSL := "' + lit(read("ops32.h")) + '"\n'
 path = root / "std/gpu/decode.ail"
 cur = path.read_text()

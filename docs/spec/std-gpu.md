@@ -388,8 +388,11 @@ natively, so a token costs a small part of the exact profile's. The profile is i
 CPU), `exp` is `exp32` (std.gpu.26), a dot is the 16-lane order of std.tensor.5 with each product and sum rounded to `f32`
 (`dot32`), the other sums are added in order. A buffer holds 4 bytes a number (`Buffer.write_f32`, `read_f32`). `Ops32` has
 `rms`, `rope`, `add`, `swiglu`, `kv_append`, `attn_fast`, `argmax` and `fold` with the meanings of their `Ops` namesakes,
-constants as `f32` (`decode.f32_bits(x)`). The exact profile stays: a program picks one by opening `Ops` or `Ops32`.
-*(ADR 1369)*
+constants as `f32` (`decode.f32_bits(x)`), and `rope_kv`, `rope` on the keys and `kv_append` in one dispatch. The exact profile stays: a
+program picks one by opening `Ops` or `Ops32`. A fused kernel of another module takes the profile's expressions from
+`tools/gpu/msl/fold32.h` (`OPS32_FOLD_MSL`): `fold32_term` is the term a group adds to its row, `rms32_k` the factor of an
+RMSNorm, `e32_scale` and `e32_halve16` the helpers, so a kernel that folds or normalises in registers gives the bits of the
+separate ops. *(ADR 1369)*
 
 **std.gpu.26** — `decode.exp32(x f32) f32` and `decode.dot32(xs, ys) f32` are the CPU definitions the f32 kernels equal bit for
 bit. `exp32` is 0 below -87, infinity from 88 on, NaN for NaN, otherwise Cephes' `expf` with explicit operations (within about 2
