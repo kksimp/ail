@@ -28,8 +28,23 @@ pub struct Ops
     pub blocks_p gpu.Pipeline
     pub asum_p gpu.Pipeline
 
-## Compiles the ops (std.gpu.10). Fails with `GpuError` where there is no Metal.
+## Compiles the ops (std.gpu.10); on Vulkan (std.gpu.22) their SPIR-V pipelines. Fails with `GpuError` where there is neither.
 pub fn open(dev gpu.Device) Ops ! gpu.GpuError
+    if dev.vulkan()
+        return Ops(
+            rms_p: dev.decode_pipeline("rms")?,
+            rope_p: dev.decode_pipeline("rope")?,
+            add_p: dev.decode_pipeline("add")?,
+            swiglu_p: dev.decode_pipeline("swiglu")?,
+            kv_p: dev.decode_pipeline("kv")?,
+            attn_p: dev.decode_pipeline("attn")?,
+            argmax_p: dev.decode_pipeline("argmax")?,
+            fold_p: dev.decode_pipeline("fold")?,
+            scores_p: dev.decode_pipeline("attn")?,
+            softmax_p: dev.decode_pipeline("attn")?,
+            blocks_p: dev.decode_pipeline("attn")?,
+            asum_p: dev.decode_pipeline("attn")?,
+        )
     lib := dev.library(OPS_MSL)?
     Ops(
         rms_p: lib.pipeline(dev, "rms_f64")?,
@@ -120,6 +135,8 @@ pub fn Ops.attn_fast(
     hd int,
     maxn int,
 ) List[gpu.Job]
+    if self.attn_p.vulkan()
+        return [self.attn(q, kc, vc, scratch, out, n, heads, nkv, hd, maxn)]
     h := gpu.f64_halves(1.0 / hd.to_float().sqrt())
     rep := heads / nkv
     nb := (n + 15) / 16

@@ -38,3 +38,34 @@ fn Checker.settle_from(mut self, open_side ast.Expr, typed_side ast.Expr)
         return
     k := self.pending_of(n) else return
     self.settle(k, as_opt(vt))
+
+## type.opt.9: `x else d` with `x` still untyped and a fallback `d` that is a literal or a typed local other than
+## `x` fixes `x` as `T?`, `T` being the type of `d` (ADR 1355): the fallback says what the value is.
+@allow("expr.match.3") fn Checker.settle_by_fallback(mut self, value ast.Expr, o ast.Else)
+    n := name_of(value) else return
+    first := self.pending_of(n) else return
+    if not pending[first].opt
+        return
+    d := match o
+        Fallback(d) => d
+        _ => return
+    if not plain_fallback(d) or name_of(d) == n
+        return
+    vt := self.quiet_type(d)
+    if vt == Ty.Unknown or vt == Ty.Unit or vt == Ty.Never
+        return
+    k := self.pending_of(n) else return
+    self.settle(k, as_opt(vt))
+
+## A fallback whose type is read off the expression itself: a literal (with a sign) or a name.
+@allow("expr.match.3") fn plain_fallback(d ast.Expr) bool
+    match d
+        Str | Interp | Int | Float | Char | Bool | Name => true
+        Unary(op, x, _) => op == ast.UnOp.Neg and plain_fallback(x)
+        _ => false
+
+## `x = x else d`: the fallback types `x` before the target is read.
+@allow("expr.match.3") fn Checker.settle_own_fallback(mut self, value ast.Expr)
+    match value
+        OrElse(v, o, _) => self.settle_by_fallback(v, o)
+        _ => return
