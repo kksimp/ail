@@ -889,6 +889,25 @@ fn Gate.auto_fix(mut self, scratch str)
         self.red("auto-fix guess", "a did-you-mean fix was applied\n{g.err}")
     self.auto_fix_slips(work)
     self.auto_fix_habits(work)
+    self.auto_fix_dep(scratch)
+
+## fix.auto.2 (#1786): a certain fix of an error in a dependency's file is written to that file, never to the
+## root's file at the same line and column.
+fn Gate.auto_fix_dep(mut self, scratch str)
+    root := "{scratch}/dep_root"
+    sh_run("rm -rf {root}; mkdir -p {root}/dep")
+    main_src := "use dep\n\nfn main()\n    print(dep.hi())\n    print(\"ok\")\n"
+    dep_src := "pub fn hi() str\n    x := 1\n    \"a\{id(\\\"b\\\")}\"\n\nfn id(s str) str\n    s\n"
+    fs.write_text("{root}/main.ail", main_src) else return
+    fs.write_text("{root}/dep/dep.ail", dep_src) else return
+    r := ail_run_fixing(["check", "{root}/main.ail"]) else return
+    if slurp("{root}/main.ail") != main_src
+        self.red(
+            "auto-fix dependency",
+            "the root file changed\n{slurp("{root}/main.ail")}\n{r.err}",
+        )
+    if slurp("{root}/dep/dep.ail") == dep_src
+        self.red("auto-fix dependency", "the dependency's fix was not written\n{r.err}")
 
 ## The string slips of ADR 1138 are certain fixes: a `\{` that only text can follow, `\}`, `sep.join(xs)` and `+` with
 ## a character literal in brackets are written by `check` itself; `{n` (a forgotten closer) is a guess and is not.
@@ -2952,6 +2971,10 @@ fn Gate.native_misc(mut self)
     gd := native_run(["test", "tests/native_test/golden.ail"]) else return
     if gd.status != 0 or not gd.out.contains(" 0 failed")
         self.red("std.test golden", "exit {gd.status}\n{gd.out}{gd.err}")
+    # test.run.1 (#1790): a directory operand is built with its sibling files.
+    un := native_run(["test", "tests/native_test/unit"]) else return
+    if un.status != 0 or not un.out.contains("1 passed, 0 failed")
+        self.red("test of a directory", "exit {un.status}\n{un.out}{un.err}")
     st := native_run(["selftest", "--test", "x"]) else return
     if st.status != 2 or not st.err.contains("ADR 0900")
         self.red("selftest --test refusal", "exit {st.status}\n{st.out}{st.err}")
