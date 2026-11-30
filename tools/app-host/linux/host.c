@@ -1890,7 +1890,7 @@ static void shot_arm(void) {
 
 /* ---- Reading views from standard input (std.app.7) ---- */
 
-static gboolean first_view = TRUE, started = FALSE;
+static gboolean first_view = TRUE, started = FALSE, size_seen = FALSE, size_from_env = FALSE;
 
 static void handle_line(const char *line) {
     const char *p = line;
@@ -1931,6 +1931,12 @@ static void handle_line(const char *line) {
         }
         JVal *title = jget(obj, "title");
         hover_on = jflag(obj, "hover");
+        if (!size_seen) { /* the app's requested size, first view only; AIL_APP_SIZE wins */
+            size_seen = TRUE;
+            JVal *z = jget(obj, "size");
+            int zw = z ? (int)jnum(z, "w") : 0, zh = z ? (int)jnum(z, "h") : 0;
+            if (!size_from_env && zw >= 320 && zh >= 200 && zw <= 16384 && zh <= 16384) gtk_window_resize(GTK_WINDOW(window), zw, zh);
+        }
         Node *tree = decode_node(jget(obj, "tree"));
         show_view(title && title->kind == J_STR ? title->str : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
         if (!started) {
@@ -1995,7 +2001,7 @@ int main(int argc, char **argv) {
     const char *sz = g_getenv("AIL_APP_SIZE"); /* WxH, in points (kksimp/ail#1752) */
     if (sz) {
         int sw, sh;
-        if (sscanf(sz, "%dx%d", &sw, &sh) == 2 && sw >= 320 && sh >= 200 && sw <= 16384 && sh <= 16384) { win_w = sw; win_h = sh; }
+        if (sscanf(sz, "%dx%d", &sw, &sh) == 2 && sw >= 320 && sh >= 200 && sw <= 16384 && sh <= 16384) { win_w = sw; win_h = sh; size_from_env = TRUE; }
         else fprintf(stderr, "AIL App Host: AIL_APP_SIZE must be WIDTHxHEIGHT, at least 320x200; using 1000x720\n");
     }
     gtk_window_set_default_size(GTK_WINDOW(window), win_w, win_h);
