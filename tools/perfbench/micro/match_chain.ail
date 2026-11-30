@@ -1,0 +1,66 @@
+# #1791: a hash-chain match finder (the hot loop of an LZ compressor). Compare the stack references in `find` (objdump) and the time.
+fn word(xs List[u8], at int) int
+    xs[at].to_int()
+        + xs[at + 1].to_int().shl(8)
+        + xs[at + 2].to_int().shl(16)
+        + xs[at + 3].to_int().shl(24)
+
+fn find(
+    xs List[u8],
+    head List[int],
+    prev List[int],
+    pos int,
+    h int,
+    depth int,
+    limit int,
+    rep int,
+) int
+    mut best_len := 0
+    mut best_dist := 0
+    mut best_score := 0
+    mut cand := head[h]
+    mut left := depth
+    w := word(xs, pos)
+    while cand >= 0 and left > 0
+        if word(xs, cand) == w
+            mut n := 4
+            while n < limit and xs[cand + n] == xs[pos + n]
+                n += 1
+            d := pos - cand
+            mut score := n * 4 - (if d < 256 then 1 else if d < 65536 then 2 else 3)
+            if d == rep
+                score += 3
+            if score > best_score
+                best_score = score
+                best_len = n
+                best_dist = d
+        cand = prev[cand]
+        left -= 1
+    best_len + best_dist * 512
+
+fn main()
+    size := 1048576
+    mut xs := List[u8]()
+    mut seed := 7
+    for i in 0..size
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        r := seed.shr(33)
+        if i >= 300 and r % 6 != 0
+            xs.push(xs[i - 300 + r.bit_and(3)])
+        else
+            xs.push(r.bit_and(15).to_u8())
+    mut head := [0 - 1 for _ in 0..65536]
+    mut prev := [0 - 1 for _ in 0..size]
+    mut total := 0
+    mut rep := 300
+    mut pos := 0
+    while pos < size - 300
+        h := word(xs, pos).wrapping_mul(2654435761).bit_and(4294967295).shr(16)
+        m := find(xs, head, prev, pos, h, 32, 258, rep)
+        total += m.bit_and(511)
+        if m.bit_and(511) >= 4
+            rep = m.shr(9)
+        prev[pos] = head[h]
+        head[h] = pos
+        pos += 1
+    print(total)
