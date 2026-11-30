@@ -1397,12 +1397,22 @@ fn cache_dir() str
 ## sorted, for the cache key.
 fn tree_stamp(tag str, root str) str
     mut lines := List[str]()
+    stamp_tree(mut lines, tag, root, 0)
+    lines.join("\n")
+
+## native.build.5: `fs.walk` lists a symbolic link to a directory without following it (std.fs.8), so a
+## module directory linked in from elsewhere is walked here, up to 8 links deep; without it an edit
+## behind the link left the key as it was and the old executable came back.
+fn stamp_tree(mut lines List[str], tag str, root str, depth int)
     files := fs.walk(root) else []
     for f in files.sorted()
         if f.ends_with(".ail")
             text := fs.read_text(f) else continue
             lines.push("{tag} {f} {hash.sha256(text)}")
-    lines.join("\n")
+        elif depth < 8
+            meta := fs.metadata(f) else continue
+            if meta.is_dir
+                stamp_tree(mut lines, tag, f, depth + 1)
 
 ## `--schedule=random` builds atomic operations with switch points (conc.sched.1); the build
 ## cache tells those executables apart. Other builds pay nothing.
