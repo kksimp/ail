@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the ARM64 follow-up named in ADR 1328 for kksimp/ail#1630
 - **Topic:** 17 — Standard library
 - **Spec rules:** [std.tensor.7](../spec/17-std.md) (unchanged: same order, same bits)
-- **Relates to:** [ADR 1328](1328-tensor-f32-matmul-register-blocked.md), [ADR 0815](0815-native-tensors.md), [ADR 0008](0008-lockstep-architectures.md)
+- **Relates to:** [ADR 1328](1328-tensor-f32-matmul-register-blocked.md), [ADR 0815](0815-native-tensors.md), [ADR 0008](0008-isa-priority-policy.md)
 
 ## Context
 

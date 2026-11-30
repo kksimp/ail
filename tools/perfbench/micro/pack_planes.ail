@@ -1,0 +1,61 @@
+# `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` (ADR 1411) against the AIL loops they replace, for 1,536 and 8,960 inputs in
+# groups of 64. Prints ns a call. `ail build tools/perfbench/micro/pack_planes.ail -o pack_planes && ./pack_planes`.
+use std.time
+
+fn noise(n int) List[float]
+    mut x := 7
+    mut xs := List[float]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push((((x >> 33) & 65535) - 32768).to_float() / 32768.0)
+    xs
+
+fn loops(x List[float], group int) int
+    lim := 33554431 / 15 - group / 2
+    mut a := List[u8]()
+    mut b := List[u8]()
+    mut c := List[u8]()
+    mut sx := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut sa := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+        s := if sa > 0.0 then sa / lim.to_float() else 1.0
+        inv := 1.0 / s
+        sx.push(s)
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                xi := (x[j] * inv).round().to_int()
+                d0 := ((xi + 128) & 255) - 128
+                r1 := (xi - d0) >> 8
+                d1 := ((r1 + 128) & 255) - 128
+                d2 := (r1 - d1) >> 8
+                a.push((d0 & 255).to_u8())
+                b.push((d1 & 255).to_u8())
+                c.push((d2 & 255).to_u8())
+                j += 2
+        g += group
+    a.extend(b)
+    a.extend(c)
+    bytes.from_list(a).len() + sx.len()
+
+fn main()
+    for n in [1536, 2560, 4480, 5440, 8960]
+        x := noise(n)
+        mut sx := List[float]()
+        mut best_a := 1000000000000
+        mut best_b := 1000000000000
+        mut k := 0
+        for _r in 0..200
+            t0 := time.mono_ns()
+            k += loops(x, 64)
+            t1 := time.mono_ns()
+            k += sx.pack_planes(x, 64).len()
+            t2 := time.mono_ns()
+            if t1 - t0 < best_a
+                best_a = t1 - t0
+            if t2 - t1 < best_b
+                best_b = t2 - t1
+        print("{n} inputs: loops {best_a} ns, pack_planes {best_b} ns ({k % 7})")

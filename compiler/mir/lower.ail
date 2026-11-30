@@ -112,6 +112,10 @@ struct Lower
     ## Variables whose list or struct belongs to someone else (parameters,
     ## `for` variables): returning one copies it.
     borrowed Set[str]
+    ## The tail expression of the block just lowered when it names a local: its name and key. The block's scope is
+    ## gone by the time `copy_if_borrowed` looks at the returned name (#1882).
+    tail_local str
+    tail_key str
     ## The generated `copy.T` functions asked for, by name.
     copy_tys Map[str, Ty]
     ## Unique types and their releases (lower_unique.ail).
@@ -316,6 +320,8 @@ fn lower_round(
         hash_uses_of: {},
         self_ty: "",
         borrowed: Set[str](),
+        tail_local: "",
+        tail_key: "",
         copy_tys: {},
         uniq: new_uniq(),
         unw: new_unwind(),
@@ -1135,6 +1141,7 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
                     continue
                 if want
                     result = self.lower_expr(e, tail) else Val(id: -2, ty: Ty.Unit)
+                    self.note_tail_local(e)
                     uniq_take(e)
                     continue
             # An `unsafe` block gives its last expression's value.
@@ -1326,10 +1333,28 @@ fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
         Index(_, ix, _) => if is_range(ix) then v.id else copy_value(v)
         Member => copy_value(v)
         Name(n, _) =>
-            key := self.lookup(n) else return copy_value(v)
+            local := self.tail_local
+            tkey := self.tail_key
+            self.tail_local = ""
+            key := self.lookup(n) else
+                # A local of the block just closed: it is not read again, so it moves out unless it is borrowed.
+                if local == n and tkey != "" and not self.borrowed.contains(tkey)
+                    return v.id
+                return copy_value(v)
             if self.borrowed.contains(key) then copy_value(v) else v.id
         If | Match => if place_tail(e, false) then copy_value(v) else v.id
         _ => v.id
+
+## Remember the local a block's tail expression `e` names, if it names one.
+fn Lower.note_tail_local(mut self, e ast.Expr)
+    self.tail_local = ""
+    self.tail_key = ""
+    match e
+        Name(n, _) =>
+            key := self.lookup(n) else return
+            self.tail_local = n
+            self.tail_key = key
+        _ => return
 
 ## A copy of the list `v`, deep through nested lists (own.val.1).
 fn Lower.copy_list(mut self, v Val) int
@@ -2281,6 +2306,9 @@ fn Lower.lower_method(
             return d
     if name == "fold_planes" and args.len() == 4
         if d := self.fold_call(recv, args, npos)
+            return d
+    if (name == "pack_planes" or name == "pack_i8") and args.len() == 2
+        if d := self.pack_call(recv, name, args, npos)
             return d
     if is_bmq_name(name) and args.len() == 5
         if d := self.bmq_call(recv, name, args, npos)

@@ -1,0 +1,115 @@
+## `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` on a `List[float]` (type.bytes.49, ADR 1411): the scales and the
+## digits of the activations `x` for the block product, with the expressions of ail-llm's `pack_planes` and `pack_act8`,
+## written to the list and the result as raw stores.
+
+## Why a call did not run: 0 is no reason, else the code of `pack_trap`.
+fn pack_check(x List[float], group int) int
+    n := load64(list_addr(x))
+    if group < 2 or group > 65536 or (group & 1) != 0
+        return 1
+    if n % group != 0
+        return 2
+    if n > 134217728
+        return 3
+    0
+
+fn pack_trap(code int, head str, tail str)
+    flush()
+    out_str(head)
+    if code == 1
+        out_str("`pack_planes` and `pack_i8` need `group`, an even number from 2 to 65536\n")
+    elif code == 2
+        out_str("`pack_planes` and `pack_i8` need the length of `x` to be a multiple of `group`\n")
+    else
+        out_str("`pack_planes` and `pack_i8` take at most 134217728 numbers; take fewer\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
+
+## `v.round().to_int()` (type.num.9): the truncation and the remainder are exact, so a remainder of a half or more away from
+## zero adds one; a number past the `int` range or NaN traps as `to_int` does.
+fn pack_round(v float) int
+    t := v.to_int()
+    d := v - t.to_float()
+    if d >= 0.5
+        return t + 1
+    if d <= -0.5
+        return t - 1
+    t
+
+## `sx` made `total` long (it keeps its room); its data address.
+fn pack_room(sx List[float], total int) int
+    q := list_addr(sx)
+    if total > load64(q + 8)
+        store64(q + 16, alloc_raw(8 * total, data_kind(8)))
+        store64(q + 8, total)
+    store64(q, total)
+    load64(q + 16)
+
+## The three planes (`n` bytes each, one after the other) of `x`: per group the scale `sa / lim` (`sa` the magnitudes added
+## in order, 1.0 when 0), `xi = (x * (1.0 / scale)).round()` as digits `d0 + 256 * d1 + 65536 * d2`, each from -128 to 127,
+## the group's even inputs before its odd ones. `sx` is made `n / group` long.
+fn pack_planes(sx List[float], x List[float], group int) str
+    n := load64(list_addr(x))
+    gs := n / group
+    sd := pack_room(sx, gs)
+    xd := load64(list_addr(x) + 16)
+    r := str_new(3 * n, 3 * n)
+    p0 := r + 16
+    p1 := p0 + n
+    p2 := p1 + n
+    lim := (33554431 / 15 - group / 2).to_float()
+    half := group / 2
+    for gi in 0..gs
+        g := gi * group
+        mut sa := 0.0
+        for j in g..g + group
+            sa += loadf(xd + 8 * j).abs()
+        s := if sa > 0.0 then sa / lim else 1.0
+        inv := 1.0 / s
+        storef(sd + 8 * gi, s)
+        for odd in 0..2
+            o := g + odd * half
+            for k in 0..half
+                xi := pack_round(loadf(xd + 8 * (g + 2 * k + odd)) * inv)
+                d0 := ((xi + 128) & 255) - 128
+                r1 := (xi - d0) >> 8
+                d1 := ((r1 + 128) & 255) - 128
+                d2 := (r1 - d1) >> 8
+                store8(p0 + o + k, d0 & 255)
+                store8(p1 + o + k, d1 & 255)
+                store8(p2 + o + k, d2 & 255)
+    str_at(r)
+
+## One plane of `i8` (`n` bytes): per group the scale `max / 127.0` (1.0 when 0), the digit `(x * (1.0 / scale)).round()`, even
+## inputs before odd. `sx` is made `2 * n / group` long: the scales, then the corrections `7.5 * (sum - scale * sum of the
+## digits)` (the sum of the inputs added in order, the digits as a number).
+fn pack_i8(sx List[float], x List[float], group int) str
+    n := load64(list_addr(x))
+    gs := n / group
+    sd := pack_room(sx, 2 * gs)
+    xd := load64(list_addr(x) + 16)
+    r := str_new(n, n)
+    p0 := r + 16
+    half := group / 2
+    for gi in 0..gs
+        g := gi * group
+        mut mx := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            v := loadf(xd + 8 * j)
+            mx = mx.max(v.abs())
+            sum += v
+        s := if mx > 0.0 then mx / 127.0 else 1.0
+        inv := 1.0 / s
+        storef(sd + 8 * gi, s)
+        mut si := 0
+        for odd in 0..2
+            o := g + odd * half
+            for k in 0..half
+                xi := pack_round(loadf(xd + 8 * (g + 2 * k + odd)) * inv)
+                si += xi
+                store8(p0 + o + k, xi & 255)
+        storef(sd + 8 * (gs + gi), 7.5 * (sum - s * si.to_float()))
+    str_at(r)
