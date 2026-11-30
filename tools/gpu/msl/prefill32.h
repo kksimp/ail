@@ -19,26 +19,15 @@ kernel void rms_tok_f32(
     constant int &base [[buffer(6)]],
     OPS_ARGS)
 {
-    threadgroup float part[16];
+    threadgroup float part[64];
     threadgroup float kk[1];
     int off = (base + int(gid)) * n;
-    int body = (n / 16) * 16;
     for (int j = int(lid); j < n; j += 64) y[off + j] = x[off + j] * x[off + j];
     threadgroup_barrier(mem_flags::mem_device);
-    if (mode == 1 && lid < 16) {
-        float acc = 0.0f;
-        for (int j = int(lid); j < body; j += 16) acc = acc + y[off + j];
-        part[lid] = acc;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tsum = mode == 1 ? e32_tree_dev(y + off, n, lid, 64, part) : 0.0f;
     if (lid == 0) {
-        float ss;
-        if (mode == 1) {
-            float loc[16];
-            for (int l = 0; l < 16; l++) loc[l] = part[l];
-            ss = e32_halve16(loc);
-            for (int j = body; j < n; j++) ss = ss + y[off + j];
-        } else {
+        float ss = tsum;
+        if (mode != 1) {
             ss = 0.0f;
             for (int j = 0; j < n; j++) ss = ss + y[off + j];
         }
@@ -135,7 +124,8 @@ kernel void fold_tok_f32(
     int row = int(i) / ntok;
     if (row >= rows) return;
     int tw = planes * ntok;
-    float acc = 0.0f;
+    E32Acc acc;
+    e32_acc_init(acc);
     for (int g = 0; g < groups; g++) {
         int at = (row * groups + g) * tw + lane;
         float sxg = sx[lane * groups + g];
@@ -146,9 +136,10 @@ kernel void fold_tok_f32(
         float fv = float(v);
         // One digit is mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with the correction `cx` 0 (fold32.h).
         float term = planes == 1 ? s * (sxg * fv + 0.0f) + b * xs[lane * groups + g] : s * sxg * fv + b * xs[lane * groups + g];
-        acc = acc + term;
+        e32_acc_push(acc, term);
     }
-    out[lane * rows + row] = hasb != 0 ? acc + bias[row] : acc;
+    float total = e32_acc_done(acc);
+    out[lane * rows + row] = hasb != 0 ? total + bias[row] : total;
 }
 
 // ---- std.gpu.30: RoPE of the first `heads` heads of each token of a batch (the q and k heads of a stacked product, rows of
@@ -254,7 +245,6 @@ kernel void attn_softmax_tok_f32(
     OPS_ARGS)
 {
     threadgroup float red[64];
-    threadgroup float sumbuf[1];
     int n = pos0 + int(gid) / nh + 1;
     device float *s = sc + int(gid) * (maxn + hd * ((maxn + 15) / 16));
     float mx = -1.0e30f;
@@ -269,13 +259,7 @@ kernel void attn_softmax_tok_f32(
     mx = red[0];
     for (int t = int(lid); t < n; t += 64) s[t] = e32_exp(s[t] - mx);
     threadgroup_barrier(mem_flags::mem_device);
-    if (lid == 0) {
-        float sum = 0.0f;
-        for (int t = 0; t < n; t++) sum = sum + s[t];
-        sumbuf[0] = sum;
-    }
-    threadgroup_barrier(mem_flags::mem_device);
-    float sum = sumbuf[0];
+    float sum = e32_tree_dev(s, n, lid, 64, red);
     for (int t = int(lid); t < n; t += 64) s[t] = s[t] / sum;
 }
 

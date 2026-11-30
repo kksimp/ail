@@ -1,0 +1,85 @@
+## Byte ranges of lane values (ADR 1332 hook for kksimp/ail#1639). `vpmaddubsw` adds two products of an
+## unsigned and a signed byte into a 16-bit lane and saturates; with no byte of the unsigned operand above 127
+## a pair is at most 2 * 127 * 128 = 32512 in size and cannot saturate. `lane_ranges` finds the largest byte an
+## `ldot4`'s unsigned operand can hold, from how the vector was made, and when it is 127 or less sets the `ldot4`'s
+## `imm` to 1: the x86-64 form without VNNI then uses `vpmaddubsw` and `vpmaddwd` instead of widening every byte.
+## The result is the same, bit for bit. Every other case keeps `imm` 0.
+##
+## The bound of a vector `v` (every one of its 32 bytes is at most the bound; 255 when nothing is known):
+## - a splat or a pack of constants: the largest byte of the constants;
+## - `vand`: the smaller bound of the two operands;
+## - `vor` and `vxor`: the all-ones value as wide as the larger bound;
+## - `lshr` on 8-bit lanes by `c`: the bound of the operand shifted right by `c`;
+## - `ltbl`: the bound of the table (a byte of the result is a table byte or 0).
+## A block parameter, a load and every other operation give 255.
+
+## The largest byte of the 64-bit word `w`.
+fn lr_word_max(w int) int
+    mut m := 0
+    mut x := w
+    for _ in 0..8
+        b := x.bit_and(255)
+        if b > m
+            m = b
+        x = x.shr(8)
+    m
+
+## The smallest `2^k - 1` that is at least `n`.
+fn lr_ones(n int) int
+    mut m := 1
+    while m < n
+        m = m * 2 + 1
+    m
+
+## The value of `v` when it is a constant or a product of constants (`U8x32.splat(15)` multiplies its argument by
+## 0x0101010101010101, and inlining makes both constant after the folding pass has run).
+fn lr_const(defs Map[int, Inst], v int) int?
+    d := defs.get(v) else return none
+    if d.op == "const"
+        return d.imm
+    if d.op == "mul"
+        a := lr_const(defs, d.arg(0)) else return none
+        b := lr_const(defs, d.arg(1)) else return none
+        return a.wrapping_mul(b)
+    none
+
+fn lr_bound(defs Map[int, Inst], v int, depth int) int
+    if depth > 12
+        return 255
+    d := defs.get(v) else return 255
+    match d.op
+        "vsplat" =>
+            w := lr_const(defs, d.arg(0)) else return 255
+            lr_word_max(w)
+        "lpack" =>
+            mut m := 0
+            for k in 0..4
+                w := lr_const(defs, d.arg(k)) else return 255
+                m = m.max(lr_word_max(w))
+            m
+        "vand" => lr_bound(defs, d.arg(0), depth + 1).min(lr_bound(defs, d.arg(1), depth + 1))
+        "vor" | "vxor" =>
+            lr_ones(lr_bound(defs, d.arg(0), depth + 1).max(lr_bound(defs, d.arg(1), depth + 1)))
+        "lshr" =>
+            if d.imm / 256 != 8
+                return 255
+            lr_bound(defs, d.arg(0), depth + 1).shr(d.imm % 256)
+        "ltbl" => lr_bound(defs, d.arg(0), depth + 1)
+        _ => 255
+
+pub fn lane_ranges(mut f Func)
+    mut defs := Map[int, Inst]()
+    mut has := false
+    for b in f.blocks
+        for i in b.insts
+            if i.dst >= 0
+                defs[i.dst] = i
+            if i.op == "ldot4"
+                has = true
+    if not has
+        return
+    for b in 0..f.blocks.len()
+        for k in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[k]
+            if i.op == "ldot4" and lr_bound(defs, i.arg(1), 0) <= 127
+                f.blocks[b].insts[k].imm = 1

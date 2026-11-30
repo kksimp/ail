@@ -50,7 +50,11 @@ exact except that the sum `2^31` (from `-32768 * -32768` twice) wraps to `-2^31`
 
 **std.lane.10** — `a.dot4_u8i8(b, acc)` (`a` a `U8x32`, `b` an `I8x32`, `acc` an `I32x8`) is an `I32x8` whose lane
 `j` is `acc[j]` plus the exact sum of `a[4j+t] * b[4j+t]` for `t` 0 to 3, wrapped as an `i32` lane (`vpdpbusd`,
-`usdot`). The products never saturate. *(ADR 1332)*
+`usdot`). The products never saturate. On x86-64 without AVX-VNNI, when the compiler can see that no byte of `a` is
+above 127 (`a` is a splat or pack of constants, a `bit_and` with such a value, an 8-bit `shr`, a `bit_or` or `bit_xor` of
+such values, or a `tbl` of such a table), the pair sums come from `vpmaddubsw` (a pair of products is at most 32512 in
+size) and `vpmaddwd`, 2.0 times faster than widening every byte; the result is the same bits. Any other `a` keeps the
+widening form. *(ADR 1332, #1639)*
 
 **std.lane.11** — `I32x8.sum()` is the `int` sum of the eight lanes. `lane.hsum8(a, b, c, d, e, f, g, h)`, eight `I32x8`, is the `I32x8` whose lane `j` is the sum of the lanes of the `j`th argument,
 wrapped as an `i32` lane. *(ADR 1332)*
