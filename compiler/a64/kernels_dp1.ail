@@ -24,6 +24,7 @@ pub fn is_dp1_kernel(name str) bool
         or name == "rt.vec_blk_u4i8_4_dp"
         or name == "rt.vec_blk_u4i8_8_dp"
         or name == "rt.vec_blk_u4i8_16_dp"
+        or name == "rt.vec_blk_u4i8_p3_dp"
         or name == "rt.vec_blk_u8i8_1_dp"
         or name == "rt.vec_blk_u8i8_4_dp"
         or name == "rt.vec_blk_u8i8_8_dp"
@@ -42,6 +43,7 @@ pub fn gen_dp1_kernel(mut a Asm, name str)
         "rt.vec_blk_u4i8_4_dp" => dp1_blkn(mut a, 4)
         "rt.vec_blk_u4i8_8_dp" => dp1_blkn(mut a, 8)
         "rt.vec_blk_u4i8_16_dp" => dp1_blkn(mut a, 16)
+        "rt.vec_blk_u4i8_p3_dp" => dp1_p3(mut a)
         "rt.vec_blk_u8i8_1_dp" => dp8_blk1_sdot(mut a)
         "rt.vec_blk_u8i8_4_dp" => dp8_blkn_sdot(mut a, 4)
         "rt.vec_blk_u8i8_8_dp" => dp8_blkn_sdot(mut a, 8)
@@ -262,6 +264,62 @@ fn dp8_blkn(mut a Asm, tw int)
         a.str_q(24, 2, 32 * b)
         a.str_q(25, 2, 32 * b + 16)
     a.alu_ri("add", 2, 2, tw * 8)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, grptop)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, rowtop)
+    a.ret()
+
+## `rt.vec_blk_u4i8_p3_dp(blk)` (ADR 1410): the block product of one token's three digit planes (which follow each other in `xt`, the
+## plane stride `blk[80]`, groups of a multiple of 32 bytes) in one pass over the weights with `sdot`: a step of 16 weight bytes is split
+## once, and each plane's low and high columns are added into that plane's accumulator (v0 to v2). A group's sums are reduced
+## by `addp` and stored as the four words of the lane form (the fourth 0). x0 = blk, x9 = the weights, x1 = the low columns of
+## plane 0, x4 = its high ones, x11 to x14 = the low and high columns of planes 1 and 2, x10 = the plane stride, x2 = out, x3 =
+## the bytes left in a group, x6 = the groups left in a row, x7 = the rows left; v23 = the mask.
+fn dp1_p3(mut a Asm)
+    a.vmovi_0f(23)
+    a.vzero(27)
+    a.ldr(9, 0, 0)
+    a.ldr(2, 0, 16)
+    a.ldr(7, 0, 48)
+    a.ldr(10, 0, 80)
+    rowtop := a.label()
+    grptop := a.label()
+    top := a.label()
+    a.bind(rowtop)
+    a.ldr(1, 0, 8)
+    a.ldr(6, 0, 40)
+    a.bind(grptop)
+    for r in 0..3
+        a.vzero(r)
+    a.ldr(3, 0, 64)
+    a.alu_rr("add", 4, 1, 3)
+    a.alu_rr("add", 11, 1, 10)
+    a.alu_rr("add", 12, 4, 10)
+    a.alu_rr("add", 13, 11, 10)
+    a.alu_rr("add", 14, 12, 10)
+    a.bind(top)
+    a.ldr_q_post(16, 9)
+    a.vand(17, 16, 23)
+    a.vushr16b(18, 16, 4)
+    for p in 0..3
+        lo := if p == 0 then 1 elif p == 1 then 11 else 13
+        hi := if p == 0 then 4 elif p == 1 then 12 else 14
+        a.ldr_q_post(19, lo)
+        a.ldr_q_post(20, hi)
+        a.lsdot(p, 17, 19)
+        a.lsdot(p, 18, 20)
+    a.alu_ri("sub", 3, 3, 16)
+    a.cbnz(3, top)
+    a.vaddp4s(24, 0, 1)
+    a.vaddp4s(25, 2, 27)
+    a.vaddp4s(24, 24, 25)
+    a.vsxtl2d(25, 24)
+    a.vsxtl2d_hi(26, 24)
+    a.str_q(25, 2, 0)
+    a.str_q(26, 2, 16)
+    a.alu_ri("add", 2, 2, 32)
+    a.alu_ri("add", 1, 4, 0)
     a.alu_ri("sub", 6, 6, 1)
     a.cbnz(6, grptop)
     a.alu_ri("sub", 7, 7, 1)

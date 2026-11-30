@@ -35,9 +35,12 @@ fn rows_u4i8_check(
         or r1 * gpr * 2 > bin
         return 2
     n := load64(str_addr(xt))
-    if n != 2 * rb and n != 8 * rb and n != 16 * rb and n != 32 * rb
+    if n != 2 * rb and n != 6 * rb and n != 8 * rb and n != 16 * rb and n != 32 * rb
         return 3
-    tw := n / (2 * rb)
+    # `6 * rb` bytes: the three planes of one token one after the other (ADR 1410), the sums of four lanes, three planes, no `cx`.
+    if n == 6 * rb and load64(list_addr(cx)) != 0
+        return 3
+    tw := if n == 6 * rb then 4 else n / (2 * rb)
     rows_shape(
         tw,
         gpr,
@@ -199,7 +202,7 @@ fn rows_u4i8(
     r1 := span.bit_and(4294967295)
     rows := r1 - r0
     gpr := rb / g
-    tw := load64(str_addr(xt)) / (2 * rb)
+    tw := if load64(str_addr(xt)) == 6 * rb then 4 else load64(str_addr(xt)) / (2 * rb)
     k := load64(list_addr(sx)) / gpr
     one := load64(list_addr(cx)) != 0
     rows_room(ys, rows * k)
