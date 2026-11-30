@@ -1159,6 +1159,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1382](1382-list-u8-reads-and-common-prefix.md) | The binary reads of `bytes` on a `List[u8]` (`type.bytes.15`) and `xs.common_prefix(a, b, limit)`, the match length in words (`type.bytes.46`) *(delegated)* | Accepted | 2026-11-29 |
 | [1383](1383-zeroed-list-comprehension.md) | `[0 for _ in 0..n]` and the other zero comprehensions are one zeroed allocation (`rt.list_zeroed`) *(delegated)* | Accepted | 2026-11-29 |
 | [1384](1384-loop-stop-points-for-the-collector.md) | Loops are stop points for the collector: a compare and a not-taken branch per loop turn in programs that may start threads, slow path out of line (`mem.gc.2`, #1732) *(delegated)* | Accepted | 2026-11-29 |
+| [1385](1385-list-i32-four-bytes.md) | Native `List[i32]` holds four bytes per element, loads sign-extend *(delegated)* | Accepted | 2026-11-30 |
 | [1386](1386-accel-marked-offload.md) | `--accel=marked` and `gpu.offload`: offload of one comprehension *(delegated)* | Accepted | 2026-11-30 |
 | [1388](1388-weight-prefetch-one-token-kernels.md) | Prefetch of the weights ahead in the one-token kernels *(delegated)* | Accepted | 2026-11-30 |
 | [1389](1389-multi-token-fold-exact-mode.md) | `rows_u4i8`: the assembled fold for every token count and for the three plane (exact) form *(delegated)* | Accepted | 2026-11-30 |

@@ -4,13 +4,18 @@
 ## List methods that edit or search a list (type.coll.9, type.coll.11,
 ## type.coll.14; ADR 0605). Lists are the objects of native-abi.md §2:
 ## +0 len, +8 cap, +16 data. `size` is an element's bytes: 8, or 1 for a
-## `List[bool]` or `List[u8]`, 2 for a `List[u16]`, 4 for a `List[u32]`.
+## `List[bool]` or `List[u8]`, 2 for a `List[u16]`, 4 for a `List[u32]` or a
+## `List[i32]`; -4 where a read must sign-extend an `i32` (`list_widen`, `out_list_i32`).
 
 fn list_get_word(data int, size int, i int) int
     if size == 1
         return load8(data + i)
     if size == 8
         return load64(data + 8 * i)
+    # A negative size is an `i32`'s four bytes, sign-extended.
+    if size < 0
+        w := narrow_get(data + 4 * i, 4)
+        return w.bit_xor(2147483648) - 2147483648
     narrow_get(data + size * i, size)
 
 fn list_set_word(data int, size int, i int, w int)
