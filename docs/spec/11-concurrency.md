@@ -927,7 +927,9 @@ others at a lower one. Only the time of a region changes: results, traps and eff
 task allocates comes from the running thread's own cache, as a small block does (ADR 0943),
 and no lock is taken once a refill has put blocks in it; a refill takes up to 16 KiB of such blocks
 at a time. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
-is as large as the performance cores, and its workers ask for the interactive quality of service.
+is the performance cores and half as many efficiency cores (at most all cores); the workers
+up to the performance cores ask for the interactive quality of service and the rest for the
+user-initiated one.
 This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348)*
 
 ```ail rules=conc.par.24
