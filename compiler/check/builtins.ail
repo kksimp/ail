@@ -131,6 +131,8 @@ pub BYTE_LIST_METHODS := [
     "push_f64s_le",
     "push_f32s_le",
     "push_i64s_le",
+    "copy_forward",
+    "common_prefix",
 ]
 
 ## The number kinds of the binary reads and pushes (type.bytes.15, type.bytes.17).
@@ -197,16 +199,20 @@ fn byte_push(n str) Builtin?
     none
 
 ## Help for a binary read or push on the wrong type (type.bytes.15-17): reads are
-## on `bytes`, pushes on a `List[u8]`.
+## on `bytes` and a `List[u8]`, pushes on a `List[u8]`.
 @allow("expr.match.3") fn binary_help(t Ty, n str) str?
     if byte_push(n) != none
         match t
             Bytes => return "`bytes` never changes: push onto a `mut xs := List[u8]()` with `xs.{n}(x)`, then make the `bytes` with `bytes.from_list(xs)`"
             ListOf => return "`{n}` is a method of a `List[u8]`; declare the list as `List[u8]()`"
             _ => return none
-    if binary_kind(n) != none or n == "uvarint"
+    if binary_kind(n) != none
         match t
-            ListOf => return "binary reads are methods of `bytes`: write `bytes.from_list(xs).{n}(at)`, or keep the data as `bytes`"
+            ListOf => return "binary reads are methods of `bytes` and of a `List[u8]`; declare the list as `List[u8]()`"
+            _ => return none
+    if n == "uvarint"
+        match t
+            ListOf => return "`uvarint` is a method of `bytes`: write `bytes.from_list(xs).uvarint(at)`, or keep the data as `bytes`"
             _ => return none
     none
 
@@ -778,6 +784,15 @@ fn read(params List[Ty], result Ty) Builtin?
             if e == Ty.Num("u8")
                 if b := byte_push(n)
                     return b
+                # type.bytes.45: a forward copy inside the list (an LZ match copy).
+                if n == "copy_forward"
+                    return make(true, [Ty.Int, Ty.Int, Ty.Int], Ty.Unit, Need.NoNeed)
+                # type.bytes.46: the length of the common prefix of two ranges of the list.
+                if n == "common_prefix"
+                    return read([Ty.Int, Ty.Int, Ty.Int], Ty.Int)
+                # type.bytes.15: the binary reads of `bytes`, on the list's bytes.
+                if k := binary_kind(n)
+                    return read([Ty.Int], binary_ty(k))
             if n == "swap"
                 return make(true, [Ty.Int, Ty.Int], Ty.Unit, Need.NoNeed)
             if n == "pop"
@@ -928,6 +943,9 @@ fn byte_list_names() List[str]
         out.push(m)
     for m in BYTE_LIST_METHODS
         out.push(m)
+    for m in BYTES_METHODS
+        if binary_kind(m) != none
+            out.push(m)
     out
 
 @allow("expr.match.3") fn elem_of(t Ty) Ty
