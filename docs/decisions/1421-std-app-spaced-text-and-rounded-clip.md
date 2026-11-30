@@ -26,4 +26,4 @@ A browser draws CSS `letter-spacing` text one character at a time, which costs m
 
 ## Consequences
 
-Existing apps compile and draw unchanged. Garlic can replace its per-character text and painted corners.
+Existing apps compile and draw unchanged. Garlic can replace its per-character text and painted corners. On Windows the spacing is drawn per grapheme at the unspaced advance of the text before it plus the spacing, which keeps kerning but not ligatures, and a rounded clip has hard edges (GDI+ clip regions are not anti-aliased).
