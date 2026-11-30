@@ -125,6 +125,14 @@ weights not read 16.9 ms: the weights and the integer sums are 10.7 ms, 0.77 GB 
 So the token plan now takes `k32.product` with 4 rows a threadgroup while that is 128 terms and 1 otherwise, and the
 product adds the residual itself (`has_res`): 12 dispatches a layer. Not measured yet.
 
+**Eleventh run (2026-11-30, 7d86a0c5 and ea8617fe).** One digit 27.0 ms at position 255 (37.1 tokens a second), 35.4 at
+1023, bits equal, 339 dispatches. Three digits were slower with `k32.product` (66.1 ms against 54.9 with `fold_u4i8`):
+it walked the weights once a plane. Reading each weight word once for the three planes: 49.5 ms. By attention kernel at
+position 1023: the 16-position dots of the weights and the values 7.1 ms of the token, the softmax 2.7, the scores 1.5,
+the sums 1.2. The dots run at about 6 GMAC/s, a tenth of a product's rate: a thread makes one output from 16 rows of the
+value cache, and its neighbours read other rows. `k32.attn_blocks` makes four outputs a thread and orders the threads
+so that neighbours read the same rows. Not measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

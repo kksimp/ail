@@ -150,6 +150,7 @@ static int replay(const char *path) {
         else if (k == "kv_append_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { kv_append_f32(F32(0), F32(1), U16(2), U16(3), c[0], c[1], i, l, g); });
         else if (k == "attn_scores_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_scores_f32(F32(0), U16(1), F32(2), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
         else if (k == "attn_softmax_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_softmax_f32(F32(0), c[0], c[1], c[2], i, l, g); });
+        else if (k == "attn_blocks4_f32") dispatch(n * 4, tg, [&](uint i, uint l, uint g) { attn_blocks_f32(U16(0), F32(1), c[0], c[1], c[2], c[3], c[4], i, l, g); });
         else if (k == "attn_blocks_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_blocks_f32(U16(0), F32(1), c[0], c[1], c[2], c[3], c[4], i, l, g); });
         else if (k == "attn_sum_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_sum_f32(F32(0), F32(1), c[0], c[1], c[2], i, l, g); });
         else if (k == "pack_planes_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { pack_planes_f32(F32(0), b[1], F32(2), F32(3), c[0], c[1], i, l, g); });

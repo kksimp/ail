@@ -351,6 +351,48 @@ kernel void rope_qkv_f32(
 }
 
 #ifdef __METAL_VERSION__
+// `attn_blocks_f32` of ops32.h with four outputs a thread (std.gpu.21): thread i is outputs f4 * 4 .. f4 * 4 + 3
+// (f4 = i % (hd / 4)) of block j = (i / (hd / 4)) % nb of head i / (hd / 4 * nb). The weights of the block are read
+// once for the four, and the threads next to each other read the same 16 rows of the value cache. Every lane of the
+// vectors is that kernel's expression, so the bits are its bits. `hd` is a multiple of 4.
+kernel void attn_blocks4_f32(
+    device const ushort *vc [[buffer(0)]],
+    device float *sc [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    constant int &nkv [[buffer(3)]],
+    constant int &rep [[buffer(4)]],
+    constant int &hd [[buffer(5)]],
+    constant int &maxn [[buffer(6)]],
+    uint i [[thread_position_in_grid]])
+{
+    int nb = (n + 15) / 16;
+    int q4 = hd / 4;
+    int f = (int(i) % q4) * 4;
+    int j = (int(i) / q4) % nb;
+    int h = int(i) / (q4 * nb);
+    int kvh = h / rep;
+    int nbm = (maxn + 15) / 16;
+    device float *s = sc + h * (maxn + hd * nbm);
+    float4 part[16];
+    for (int l = 0; l < 16; l++) {
+        int t = j * 16 + l;
+        float4 term = float4(0.0f);
+        if (t < n) {
+            device const ushort *vp = vc + (t * nkv + kvh) * hd + f;
+            float4 v = float4(e32_f16(vp[0]), e32_f16(vp[1]), e32_f16(vp[2]), e32_f16(vp[3]));
+            term = s[t] * v;
+        }
+        part[l] = float4(0.0f) + term;
+    }
+    for (int l = 0; l < 8; l++) part[l] = part[l] + part[l + 8];
+    for (int l = 0; l < 4; l++) part[l] = part[l] + part[l + 4];
+    float4 r = (part[0] + part[2]) + (part[1] + part[3]);
+    s[maxn + f * nbm + j] = r.x;
+    s[maxn + (f + 1) * nbm + j] = r.y;
+    s[maxn + (f + 2) * nbm + j] = r.z;
+    s[maxn + (f + 3) * nbm + j] = r.w;
+}
+
 // The integer sum of words `wa` to `wz` of one group of packed 4-bit weights (`gw` words at `wp`) against its activation
 // bytes (the words at `xt`: the low nibbles' first, then the high nibbles'): a part of `block_u4i8`'s sum, exact in any order.
 static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uint gw, uint wa, uint wz) {
