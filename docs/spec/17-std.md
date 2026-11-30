@@ -1363,6 +1363,24 @@ fn main()
     print(body.len())
 ```
 
+**std.io.8** — `input_ready(ms int) bool` says whether a read of standard input would not
+wait: input is already buffered, or standard input becomes readable (or reaches its end)
+within `ms` milliseconds. `0` only looks. It reads nothing, so a program with one thread can
+interleave work and input: `while not io.input_ready(0)` do a slice of work, then
+`io.read_line()`. A negative `ms` traps. While it waits the thread is parked for the collector
+(native-abi.md §10: another thread's collection does not wait for it). On Windows a console
+counts as ready on any input event. *(#1798)*
+
+```ail rules=std.io.8
+use std.io
+
+fn main()
+    if io.input_ready(0)
+        print(io.read_line() else "")
+    else
+        print("no input yet")
+```
+
 ## Processes: `std.proc`
 
 **std.proc.1** — `run(cmd str, args List[str], input str?, timeout_ms int?) Output ! ProcError`
