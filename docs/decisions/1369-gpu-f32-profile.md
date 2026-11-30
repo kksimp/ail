@@ -73,6 +73,15 @@ term its own thread and leave one thread only the sums the order fixes: `fold_ro
 (`fold32_term`, as `fold_f32`), and the three packing kernels a threadgroup a group, each thread bringing its own number and
 writing its own digits. Rejected: one thread a row or a group (what was measured); adding terms in a tree (changes the bits).
 
+**Fourth token run and the fused product (2026-11-30, 7bb88f47, load 2 to 3, 452 dispatches).** All bits equal. Position
+255: fused 73.0 ms, one digit 48.5 ms (20.6 tokens a second); position 1023: 80.1 and 56.5 ms. Inside the one-digit token
+the integer product cost about 16 ms, the folds 17, RMSNorm and packing 9, attention 7. The product and its fold are
+therefore replaced by the one kernel of std.gpu.37 (`fold_u4i8`, ADR 1371), which never stores the integer sums: the
+packing kernels write a plane a buffer, as that kernel reads them, the q, k, v bias moves into `rope_qkv`, and the fused
+forms take the RMSNorm's sum of squares in the 16-lane order (mode 1) so that no thread adds 1,536 numbers alone. A layer
+is 14 dispatches, a 28-layer token 395. The cloud replay gives the CPU's bits for the three forms; the Mac time is not
+measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

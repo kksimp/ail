@@ -16,6 +16,7 @@
 use std.gpu
 use std.gpu.decode
 use std.gpu.layer
+use std.gpu.quant
 
 ## The shape of a layer and of the step: `pos` positions are in the cache already.
 struct Cfg
@@ -379,6 +380,7 @@ fn matvec32(m Mat, group int, p Packed32) List[f32]
     mut sums := List[int]()
     sums.block_u4i8(m.w, p.xt, m.cols / 2, group / 2, 0, m.rows)
     tw := sums.len() / (m.rows * gpr)
+    cx := [0.0.to_f32() for _i in 0..gpr]
     mut out := List[f32]()
     mut o := 0
     mut at := 0
@@ -386,6 +388,14 @@ fn matvec32(m Mat, group int, p Packed32) List[f32]
         mut acc := 0.0.to_f32()
         for g in 0..gpr
             s := if tw == 1 then sums[o] else sums[o] + sums[o + 1] * 256 + sums[o + 2] * 65536
+            if tw == 1
+                # One digit: mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with a correction `cx` of zero.
+                one := m.sc.f16_le(at).to_f32() * (p.sx[g] * s.to_f32() + cx[g])
+                    + m.bi.f16_le(at).to_f32() * p.xs[g]
+                acc = acc + one
+                at += 2
+                o += tw
+                continue
             term := m.sc.f16_le(at).to_f32() * p.sx[g] * s.to_f32()
                 + m.bi.f16_le(at).to_f32() * p.xs[g]
             acc = acc + term
@@ -398,9 +408,16 @@ fn matvec32(m Mat, group int, p Packed32) List[f32]
     out
 
 fn rms32(x List[f32], w List[f32], eps f32) List[f32]
+    rms32m(x, w, eps, 0)
+
+## RMSNorm of the f32 profile: `mode` 0 adds the squares in order, 1 in the order of `dot32` (std.gpu.25).
+fn rms32m(x List[f32], w List[f32], eps f32, mode int) List[f32]
     mut ss := 0.0.to_f32()
-    for v in x
-        ss = ss + v * v
+    if mode == 1
+        ss = decode.dot32(x, x)
+    else
+        for v in x
+            ss = ss + v * v
     k := 1.0.to_f32() / (ss / x.len().to_f32() + eps).sqrt()
     [x[i] * k * w[i] for i in 0..x.len()]
 
@@ -1009,6 +1026,7 @@ fn pipeline(
         "attn_sum_pack_f32" => k32.sum_pack_p
         "fold_rows_f32" => k32.fold_rows_p
         "rope_qkv_f32" => k32.rope_qkv_p
+        "fold_u4i8" => quant.fused_u4i8_pipeline(dev)?
         _ => unreachable("no kernel named {kernel}")
 
 ## Every compiled kernel a plan may name.
@@ -1148,7 +1166,7 @@ struct TokCfg
     c Cfg
     layers int
     vocab int
-    ## The fused jobs of std.gpu.21 (16 dispatches a layer and not 24).
+    ## The fused jobs of std.gpu.21 (14 dispatches a layer and not 24).
     fused bool
     ## Digits an activation is packed to: 3, or 1 (fused only).
     planes int
@@ -1172,10 +1190,11 @@ fn tlayer_cpu(
     sn List[f32],
     eps f32,
     pl int,
+    rm int,
 ) List[f32]
     w := c.nkv * c.hd
     one := 1.0.to_f32()
-    h := rms32(x, l.ln1, eps)
+    h := rms32m(x, l.ln1, eps, rm)
     mut qkv := matvec32(l.qkv, c.group, pack32p(h, c.group, pl))
     rope32(mut qkv, c.nh + c.nkv, c.hd, cs, sn)
     kv.push(to64(qkv[c.dim..c.dim + w]), to64(qkv[c.dim + w..c.dim + 2 * w]))
@@ -1184,7 +1203,7 @@ fn tlayer_cpu(
     att := [head_out32(qkv, kv.n, kh, vp, hh, c) for hh in 0..c.nh].flatten()
     o := matvec32(l.o, c.group, pack32p(att, c.group, pl))
     x2 := [x[i] + o[i] for i in 0..c.dim]
-    h2 := rms32(x2, l.ln2, eps)
+    h2 := rms32m(x2, l.ln2, eps, rm)
     gu := matvec32(l.gu, c.group, pack32p(h2, c.group, pl))
     a := [gu[i] / (one + decode.exp32(-gu[i])) * gu[c.ffn + i] for i in 0..c.ffn]
     dn := matvec32(l.down, c.group, pack32p(a, c.group, pl))
@@ -1268,42 +1287,59 @@ fn Plan.tlayer(
     self.step("add", "add_f32", [x2, dn, out], [], c.dim, 0)
     out
 
-## The buffers of a packing, for a fused job to write.
-fn Plan.packbufs(mut self, name str, cols int, group int) DevPack
+## The buffers a fused packing writes: a buffer a digit plane (one for one digit), the scales, the sums, and a zero
+## correction for mode 1 of the fold.
+struct Planes
+    x0 int
+    x1 int
+    x2 int
+    sx int
+    xs int
+    cx int
+
+fn Plan.planes(mut self, name str, cols int, group int, planes int) Planes
     groups := cols / group
-    DevPack(
-        xt: self.zero("{name}.xt", cols * 4),
+    x0 := self.zero("{name}.x0", cols)
+    Planes(
+        x0: x0,
+        x1: if planes == 3 then self.zero("{name}.x1", cols) else x0,
+        x2: if planes == 3 then self.zero("{name}.x2", cols) else x0,
         sx: self.zero("{name}.sx", groups * 4),
         xs: self.zero("{name}.xs", groups * 4),
+        cx: self.zero("{name}.cx", groups * 4),
     )
 
-## A product with the fused fold of std.gpu.21: the integer sums, then one threadgroup a row folds them, adds the bias and
-## the residual `res` (-1: none).
-fn Plan.product(mut self, m DevMat, p DevPack, out int, group int, planes int, res int)
+## A matrix for the fused product: no room for integer sums.
+fn Plan.matf(mut self, name str, m Mat) DevMat
+    w := self.data("{name}.w", m.w)
+    sc := self.data("{name}.scale", m.sc)
+    bi := self.data("{name}.bias16", m.bi)
+    bias := if m.bias.len() > 0 then self.floats("{name}.bias", m.bias) else -1
+    DevMat(rows: m.rows, cols: m.cols, w: w, sc: sc, bi: bi, bias: bias, sums: -1)
+
+## A product as one job: the fused integer dot and fold of `std.gpu.quant` (std.gpu.37), mode 0 over three digits or
+## mode 1 over one.
+fn Plan.fproduct(mut self, m DevMat, p Planes, out int, group int, planes int)
     groups := m.cols / group
-    tw := if planes == 1 then 1 else 4
     self.step(
-        "u4i8",
-        "u4i8",
-        [m.w, p.xt, m.sums],
-        [m.cols / 2, group / 2, 0, groups, tw],
-        m.rows * groups * tw,
-        0,
-    )
-    self.step(
-        "fold",
-        "fold_rows_f32",
+        "product",
+        "fold_u4i8",
+        [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out],
         [
-            m.sums,
-            m.sc,
-            m.bi,
-            p.sx,
-            p.xs,
-            if m.bias >= 0 then m.bias else p.sx,
-            if res >= 0 then res else p.sx,
-            out,
+            groups,
+            1,
+            if planes == 1 then 1 else 0,
+            0,
+            groups,
+            1,
+            0,
+            groups,
+            1,
+            0,
+            0,
+            m.cols / 2,
+            group / 2,
         ],
-        [groups, tw, planes, if m.bias >= 0 then 1 else 0, if res >= 0 then 1 else 0],
         m.rows * 32,
         32,
     )
@@ -1320,6 +1356,7 @@ fn Plan.flayer(
     snb int,
     eb int,
     pl int,
+    rm int,
 ) int
     w := c.nkv * c.hd
     maxn := c.pos + 1
@@ -1328,10 +1365,10 @@ fn Plan.flayer(
     lim := pack_lim(c.group)
     ln1 := self.floats("{pre}ln1", to64(l.ln1))
     ln2 := self.floats("{pre}ln2", to64(l.ln2))
-    mqkv := self.mat("{pre}qkv", l.qkv, c.group)
-    mo := self.mat("{pre}o", l.o, c.group)
-    mgu := self.mat("{pre}gu", l.gu, c.group)
-    md := self.mat("{pre}down", l.down, c.group)
+    mqkv := self.matf("{pre}qkv", l.qkv)
+    mo := self.matf("{pre}o", l.o)
+    mgu := self.matf("{pre}gu", l.gu)
+    md := self.matf("{pre}down", l.down)
     mut kinit := List[u8]()
     mut vinit := List[u8]()
     kinit.push_bytes(bytes.from_list(kv.kh))
@@ -1343,25 +1380,27 @@ fn Plan.flayer(
     vc := self.data("{pre}vcache", bytes.from_list(vinit))
     qkv := self.zero("{pre}qkv out", (c.dim + 2 * w) * 4)
     fast := self.zero("{pre}attn scratch", c.nh * (maxn + c.hd * nb) * 4)
+    ob := self.zero("{pre}ov", c.dim * 4)
     x2 := self.zero("{pre}x2", c.dim * 4)
+    dn := self.zero("{pre}dn", c.dim * 4)
     gu := self.zero("{pre}gu out", 2 * c.ffn * 4)
     out := self.zero("{pre}out", c.dim * 4)
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
-    p1 := self.packbufs("{pre}p1", c.dim, c.group)
+    p1 := self.planes("{pre}p1", c.dim, c.group, pl)
     self.step(
         "rms+pack",
         "rms_pack_f32",
-        [xb, ln1, p1.xt, p1.sx, p1.xs],
-        [c.dim, eb, c.group, lim, pl],
+        [xb, ln1, p1.x0, p1.x1, p1.x2, p1.sx, p1.xs],
+        [c.dim, eb, rm, c.group, lim, pl],
         c.dim,
         c.group,
     )
-    self.product(mqkv, p1, qkv, c.group, pl, -1)
+    self.fproduct(mqkv, p1, qkv, c.group, pl)
     self.step(
         "rope+kv",
         "rope_qkv_f32",
-        [qkv, csb, snb, kc, vc],
-        [c.hd, c.pos, c.nh, w],
+        [qkv, csb, snb, kc, vc, mqkv.bias],
+        [c.hd, c.pos, c.nh, w, 1],
         (c.nh + c.nkv) * c.hd / 2,
         0,
     )
@@ -1382,36 +1421,38 @@ fn Plan.flayer(
         c.nh * c.hd * nb,
         0,
     )
-    p2 := self.packbufs("{pre}p2", c.dim, c.group)
+    p2 := self.planes("{pre}p2", c.dim, c.group, pl)
     self.step(
         "attn",
         "attn_sum_pack_f32",
-        [fast, p2.xt, p2.sx, p2.xs],
+        [fast, p2.x0, p2.x1, p2.x2, p2.sx, p2.xs],
         [maxn, c.hd, maxn, c.group, lim, pl],
         c.dim,
         c.group,
     )
-    self.product(mo, p2, x2, c.group, pl, xb)
-    p3 := self.packbufs("{pre}p3", c.dim, c.group)
+    self.fproduct(mo, p2, ob, c.group, pl)
+    self.step("add", "add_f32", [xb, ob, x2], [], c.dim, 0)
+    p3 := self.planes("{pre}p3", c.dim, c.group, pl)
     self.step(
         "rms+pack",
         "rms_pack_f32",
-        [x2, ln2, p3.xt, p3.sx, p3.xs],
-        [c.dim, eb, c.group, lim, pl],
+        [x2, ln2, p3.x0, p3.x1, p3.x2, p3.sx, p3.xs],
+        [c.dim, eb, rm, c.group, lim, pl],
         c.dim,
         c.group,
     )
-    self.product(mgu, p3, gu, c.group, pl, -1)
-    p4 := self.packbufs("{pre}p4", c.ffn, c.group)
+    self.fproduct(mgu, p3, gu, c.group, pl)
+    p4 := self.planes("{pre}p4", c.ffn, c.group, pl)
     self.step(
         "swiglu+pack",
         "swiglu_pack_f32",
-        [gu, p4.xt, p4.sx, p4.xs],
+        [gu, p4.x0, p4.x1, p4.x2, p4.sx, p4.xs],
         [c.ffn, c.group, lim, pl],
         c.ffn,
         c.group,
     )
-    self.product(md, p4, out, c.group, pl, x2)
+    self.fproduct(md, p4, dn, c.group, pl)
+    self.step("add", "add_f32", [x2, dn, out], [], c.dim, 0)
     out
 
 ## A token's plan with the CPU's vectors as expectations: every layer's output, the logits and the token.
@@ -1439,6 +1480,8 @@ fn make_token(tc TokCfg) Token
     csb := p.floats("cos", to64(cs))
     snb := p.floats("sin", to64(sn))
     rc := [c.dim, decode.f32_bits(eps), 0]
+    # The fused form takes the RMSNorm's sum in the 16-lane order (mode 1): a sixteenth of the serial chain.
+    rm := if tc.fused then 1 else 0
     mut x := to32(r.floats(c.dim, 2.0))
     mut xb := p.floats("x", to64(x))
     mut cpu_ns := 0
@@ -1455,31 +1498,31 @@ fn make_token(tc TokCfg) Token
         for _t in 0..c.pos
             kv.push(r.floats(w, 3.0), r.floats(w, 1.5))
         ob := if tc.fused
-            p.flayer("L{li} ", l, c, xb, kv, csb, snb, rc[1], tc.planes)
+            p.flayer("L{li} ", l, c, xb, kv, csb, snb, rc[1], tc.planes, rm)
         else
             p.tlayer("L{li} ", l, c, xb, kv, csb, snb, rc)
         t0 := time.mono_ns()
-        x = tlayer_cpu(l, c, x, mut kv, cs, sn, eps, tc.planes)
+        x = tlayer_cpu(l, c, x, mut kv, cs, sn, eps, tc.planes, rm)
         cpu_ns += time.mono_ns() - t0
         p.expect(ob, to64(x))
         xb = ob
     lnf := to32([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])
     head := make_mat(mut r, tc.vocab, c.dim, c.group, false)
     lnb := p.floats("lnf", to64(lnf))
-    mh := p.mat("head", head, c.group)
+    mh := if tc.fused then p.matf("head", head) else p.mat("head", head, c.group)
     logits := p.zero("logits", tc.vocab * 4)
     tokb := p.zero("token", 8)
     if tc.fused
-        ph := p.packbufs("head pack", c.dim, c.group)
+        ph := p.planes("head pack", c.dim, c.group, tc.planes)
         p.step(
             "rms+pack",
             "rms_pack_f32",
-            [xb, lnb, ph.xt, ph.sx, ph.xs],
-            [c.dim, rc[1], c.group, pack_lim(c.group), tc.planes],
+            [xb, lnb, ph.x0, ph.x1, ph.x2, ph.sx, ph.xs],
+            [c.dim, rc[1], rm, c.group, pack_lim(c.group), tc.planes],
             c.dim,
             c.group,
         )
-        p.product(mh, ph, logits, c.group, tc.planes, -1)
+        p.fproduct(mh, ph, logits, c.group, tc.planes)
     else
         hf := p.zero("hf", c.dim * 4)
         p.step("rms", "rms_f32", [xb, lnb, hf], rc, 64, 64)
@@ -1487,7 +1530,7 @@ fn make_token(tc TokCfg) Token
         p.matvec(mh, ph, logits, c.group)
     p.step("argmax", "argmax_f32", [logits, tokb], [tc.vocab], 256, 256)
     t0 := time.mono_ns()
-    lg := matvec32(head, c.group, pack32p(rms32(x, lnf, eps), c.group, tc.planes))
+    lg := matvec32(head, c.group, pack32p(rms32m(x, lnf, eps, rm), c.group, tc.planes))
     mut best := 0
     for i in 1..tc.vocab
         if lg[i] > lg[best]
@@ -1499,8 +1542,8 @@ fn make_token(tc TokCfg) Token
     p.expects.push(Expect(buf: tokb, want: bytes.from_list(tb)))
     Token(tc: tc, plan: p, cpu_ns: cpu_ns, tok: best)
 
-## The forms of a token: `plain` (stacked products, 24 dispatches a layer), `fused` (std.gpu.21's fused jobs, 16) and
-## `fused1` (fused, with activations packed to one digit).
+## The forms of a token: `plain` (stacked products, 24 dispatches a layer), `fused` (std.gpu.21's fused jobs and the fused products of std.gpu.37, 14; the RMSNorm sums in the 16-lane order) and
+## `fused1` (fused, with activations packed to one digit and mode 1 of the fold).
 struct Variant
     name str
     fused bool
