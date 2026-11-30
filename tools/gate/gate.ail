@@ -1991,6 +1991,7 @@ fn Gate.diff(mut self, tmp str)
             self.red("diff --rev nosuchrev", "exit {bad.status}\n{bad.err}")
     sh_run("rm -rf {d}")
     self.edit_oracle(tmp)
+    self.edit_oracle_modules(tmp)
 
 ## The edit oracle of `ail test` against git's `HEAD` (test.oracle.1-6, ADR 1189): a changed pure function is
 ## reported with an input, its caller is not reported again, an equal rewrite is named as the same, a function
@@ -2037,6 +2038,53 @@ fn Gate.edit_oracle(mut self, tmp str)
     left := sh_run("cd {g} && ls -A . | grep ail-test; ls -A .. | grep ail-test-old")
     if not left.out.trim().is_empty()
         self.red("edit oracle: scratch files left", left.out)
+    sh_run("rm -rf {g}")
+
+## The edit oracle for the functions of an imported module (test.oracle.7-9, ADR 1395): a changed module file is
+## compared although the file run is unchanged, the lists are made from the `requires` lines (a length that is a
+## multiple of 64, equal lengths), a float result that differs only in its sign of zero or its last bit is a
+## difference, and an equal rewrite is the same.
+fn Gate.edit_oracle_modules(mut self, tmp str)
+    if proc.which("git") == none
+        return
+    g := "{tmp}/oracle_mod"
+    bin := bin_path(repo_root())
+    dot := "pub fn dot(a List[float], b List[float]) float\n    requires a.len() == b.len()\n    requires a.len() % 64 == 0\n    mut s := 0.0\n    for i in 0..a.len()\n        s += a[i] * b[i]\n    s\n"
+    old_ops := "pub fn zero(a List[float]) float\n    0.0\n\npub fn twice(x float) float\n    x + x\n"
+    sh_run("rm -rf {g}; mkdir -p {g}/llm")
+    fs.write_text(
+        "{g}/main.ail",
+        "use llm\n\nfn main()\n    print(llm.dot([1.0], [1.0]))\n",
+    ) else return
+    fs.write_text("{g}/llm/dot.ail", dot) else return
+    fs.write_text("{g}/llm/ops.ail", old_ops) else return
+    s1 := sh_run("cd {g} && git init -q && git add -A && git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q -m old")
+    if s1.status != 0
+        self.red("edit oracle modules", "git setup failed: {s1.err}")
+        return
+    clean := sh_run("cd {g} && {bin} test main.ail")
+    if clean.out.contains("behaviour")
+        self.red("edit oracle modules: unchanged package", clean.out)
+    # Two accumulators change the bits of a long sum; `-0.0` and `0.0` are equal numbers and different bits.
+    new_dot := "pub fn dot(a List[float], b List[float]) float\n    requires a.len() == b.len()\n    requires a.len() % 64 == 0\n    mut s0 := 0.0\n    mut s1 := 0.0\n    mut i := 0\n    while i < a.len()\n        s0 += a[i] * b[i]\n        s1 += a[i + 1] * b[i + 1]\n        i += 2\n    s0 + s1\n"
+    new_ops := "pub fn zero(a List[float]) float\n    -0.0\n\npub fn twice(x float) float\n    2.0 * x\n"
+    fs.write_text("{g}/llm/dot.ail", new_dot) else return
+    fs.write_text("{g}/llm/ops.ail", new_ops) else return
+    r := sh_run("cd {g} && AIL_TEST_ORACLE=why {bin} test main.ail")
+    self.want("edit oracle modules", r.out, [
+        "changed behaviour: llm.dot(a: ",
+        "changed behaviour: llm.zero(a: ",
+        "was 0.0, now -0.0",
+        "same behaviour: llm.twice (old against new on generated inputs)\n",
+    ])
+    j := sh_run("cd {g} && {bin} test --json main.ail")
+    last := j.out.lines().last() else ""
+    if not last.starts_with("\{\"summary\":true,")
+        or not j.out.contains("\{\"oracle\":\"changed\",\"fn\":\"llm.dot\",")
+        self.red("edit oracle modules --json", "{j.out}{j.err}")
+    left := sh_run("cd {g} && ls -A . | grep ail-test; ls -A .. | grep ail-test-old")
+    if not left.out.trim().is_empty()
+        self.red("edit oracle modules: scratch files left", left.out)
     sh_run("rm -rf {g}")
 
 ## The `ail build` cache (build_cache.rs, ported; ADR 0655, native.build.5).

@@ -161,6 +161,25 @@ come before the summary: `{"oracle":"changed","fn","input","was","now","differ",
 `--record`, `--replay` or `--list`. `AIL_TEST_ORACLE=why` says on standard error why nothing was
 compared.
 
+**test.oracle.7** — The oracle also follows an edit into the program's modules. When a `.ail` file in a
+subdirectory of `FILE`'s directory differs from `HEAD`, the `pub` functions of that module that the edit
+reaches (`api.impact.2`) are compared as `test.oracle.2` says, by a driver that imports the module in git's
+copy of the package and in the working tree, whether or not `FILE` itself changed. A function is reported
+as `MODULE.NAME`. Modules are followed against `HEAD`, not with `--against`.
+
+**test.oracle.8** — A module function's inputs are made from its `requires` lines
+([ADR 1395](../decisions/1395-edit-oracle-module-functions.md)). `int`, `float`, `bool`, `str`,
+`List[float]`, `List[int]` and `bytes` parameters are generated; a list or `bytes` has a length of 0 to
+8,960 (the sizes of a kernel, multiples of 64 among them), cut to what `A.len() == B.len()`, `A.len() % N
+== 0`, `A.len()` against a number, and an `int` against a number or a length say. Every `requires` is
+checked on the inputs made, and a case that fails one is skipped; a function none of whose cases passes
+its `requires` is not reported. The inputs come from the seed and the case number inside the driver, the
+same in both versions. The report shows the lengths of the lists and their first three elements.
+
+**test.oracle.9** — Outcomes are compared as text, so two floats differ when their bits do: a float
+prints as the shortest text that reads back the same (`-0.0` and `nan` included). A generated `List[float]`
+holds `-0.0` now and then.
+
 ```ail pkg=test_oracle tool=test,--against,old/prices.ail,new/prices.ail expect=changed rules=test.oracle.1,test.oracle.2,test.oracle.3,test.oracle.4,test.oracle.5
 ```
 
