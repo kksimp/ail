@@ -1,0 +1,178 @@
+# type.bytes.32 (kksimp/ail#1799): `rows_u4i8` and `rows_u4i8_bf16` for several tokens in one pass, `xt` from
+# `block_i8_lanes` (four rows at a time in one kernel where it is assembled, the rest in its definition), each token bit for
+# bit what a call of that token alone gives (one plane in the layout of `block_i8`, or three planes as they are), over token
+# counts that fill one, two or three vectors of lanes, row counts that leave 0 to 3 rows past the last four, groups a row
+# that are and are not a multiple of 4, several group sizes, extreme bytes and slices read in place.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `n` numbers of 2 bytes, half precision (`brain` false) or bfloat16, with subnormals, negatives, zeros and large ones.
+fn nums(n int, seed int, brain bool) bytes
+    pool := [
+        0.0625,
+        -0.5,
+        0.000001,
+        0.0,
+        60000.0,
+        1.5,
+        -0.0009765625,
+        0.3333,
+        7.25,
+        -2.0e-7,
+        1.0e-30,
+        -3.0e20,
+    ]
+    mut out := List[u8]()
+    for i in 0..n
+        x := pool[(i * 7 + seed) % (if brain then pool.len() else 10)]
+        if brain
+            mut one := List[u8]()
+            one.push_f32_le(x)
+            f := bytes.from_list(one)
+            out.push_u8(f.u8(2))
+            out.push_u8(f.u8(3))
+        else
+            out.push_f16_le(x)
+    bytes.from_list(out)
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i].is_nan() and b[i].is_nan())
+            return false
+    true
+
+fn call(
+    mut ys List[float],
+    brain bool,
+    w bytes,
+    sc bytes,
+    bi bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    xs List[float],
+    rb int,
+    g int,
+    r0 int,
+    r1 int,
+)
+    if brain
+        ys.rows_u4i8_bf16(
+            w[3..w.len()],
+            sc[2..sc.len()],
+            bi[2..bi.len()],
+            xt,
+            sx,
+            cx,
+            xs,
+            rb,
+            g,
+            r0,
+            r1,
+        )
+    else
+        ys.rows_u4i8(w[3..w.len()], sc[2..sc.len()], bi[2..bi.len()], xt, sx, cx, xs, rb, g, r0, r1)
+
+fn case(planes int, brain bool, mode int, rows int, rb int, g int, t int) bool
+    gpr := rb / g
+    # Slices from an odd byte, so the rows, scales and biases are read in place at an offset.
+    w := noise(3, 0).concat(gen(mode, rows * rb + 3, 7 + rows))
+    sc := noise(2, 0).concat(nums(rows * gpr + 5, 1 + rows, brain))
+    bi := noise(2, 0).concat(nums(rows * gpr + 5, 4, brain))
+    mut raw := gen(mode, 0, 1)
+    mut sx := List[float]()
+    mut cx := List[float]()
+    mut xs := List[float]()
+    mut want := List[float]()
+    mut alone := List[List[float]]()
+    for j in 0..t
+        mut one := gen(mode, 0, 1)
+        for p in 0..planes
+            one = one.concat(gen(mode, 2 * rb, 100 + 3 * j + p))
+        raw = raw.concat(one)
+        sj := fl(gpr, 1 + j)
+        xj := fl(gpr, 5 + 2 * j)
+        cj := if planes == 1 then fl(gpr, 9 + j) else []
+        mut yj := List[float]()
+        call(
+            mut yj,
+            brain,
+            w,
+            sc,
+            bi,
+            if planes == 1 then one.block_i8(2 * rb) else one,
+            sj,
+            cj,
+            xj,
+            rb,
+            g,
+            1,
+            rows,
+        )
+        alone.push(yj)
+    for h in 0..gpr
+        for j in 0..t
+            sx.push(fl(gpr, 1 + j)[h])
+            xs.push(fl(gpr, 5 + 2 * j)[h])
+            if planes == 1
+                cx.push(fl(gpr, 9 + j)[h])
+    for r in 0..rows - 1
+        for j in 0..t
+            want.push(alone[j][r])
+    mut got := [9.5]
+    call(
+        mut got,
+        brain,
+        w,
+        sc,
+        bi,
+        raw.block_i8_lanes(2 * rb, g, planes),
+        sx,
+        cx,
+        xs,
+        rb,
+        g,
+        1,
+        rows,
+    )
+    got[0] == 9.5 and same(got[1..got.len()], want)
+
+fn main()
+    mut n := 0
+    mut bad := 0
+    for planes in [1, 3]
+        ts := if planes == 1 then [1, 2, 3, 5, 8, 9, 12, 16] else [1, 2, 3, 4, 5, 7, 8]
+        for brain in [false, true]
+            for mode in [0, 1]
+                for shape in [[128, 32], [512, 64], [1536, 32], [96, 32], [256, 128]]
+                    for rows in [2, 5, 8, 10]
+                        for t in ts
+                            n += 1
+                            if not case(planes, brain, mode, rows, shape[0], shape[1], t)
+                                bad += 1
+                                print("differs: planes {planes} bf16 {brain} mode {mode} rb {shape[0]} g {shape[1]} rows {rows} t {t}")
+    print("{n} cases, {bad} differ")
