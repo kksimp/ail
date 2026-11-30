@@ -100,3 +100,16 @@ compiler/x64/kernels_save.ail (kksimp/ail#1726); the seven multi-token `_dp` ker
 (compiler/x64/kernels_dp2.ail): `vpdpbusd` replaces the widening and `vpmaddwd`; `dot_i8` biases `p` by 0x80 and takes
 `128 * sum(q)` off; `dot_u8i8` runs four accumulators. They use ymm0 to ymm7 only. Cloud Xeon, `tools/perfbench/micro/dot_u4.ail`,
 4096 bytes: `dot_u8i8` 41.6 to 81.1 Gweights/s; `dot_u4i8` unchanged at large sizes (40 and 38) and 30 to 37 at 512 bytes.
+
+## Amendment 2026-11-30: four rows at once at one token (ARM64)
+
+The M2 bench of the first `sdot` kernel gave 82 GMAC/s at one token (target 100). A group of 32 bytes is 4 `sdot`, 4 nibble
+operations and 6 loads, four of them the group's activations, which every row of the pass reloads. `rt.vec_blk_u4i8_1_dp` for
+groups of 32 bytes now takes four rows together: the activations of a group are loaded once for four rows (6 loads a
+row-group fall to 3), four groups a pass (16 accumulators, joined by `addp` per row), then single groups; rows left over
+(fewer than four) run the one-row loop. The sums are the same integers. Checked for exactness under qemu aarch64 (rows 1 to
+19, 2 to 19 groups, `bytes_block4`); the M2 timing is in the pull request.
+
+Q4_0 and Q8_0 multi-token `smmla` (ADR 1365) stays unrouted: their sums are per block of 32 weights, so a `smmla` form
+must reduce and store a 2 by 2 result every four steps, where the `sdot` by-element form writes the token lanes directly;
+it measured half the speed (55 against 110 GMAC/s) and no layout of the operands was found that removes that cost.
