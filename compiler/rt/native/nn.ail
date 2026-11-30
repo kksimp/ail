@@ -112,7 +112,25 @@ fn nn_softmax(ys List[int], w int)
     if n == 0
         return
     d := load64(list_addr(ys) + 16)
-    softmax_rows(1, d, d, w, 0, n / w)
+    if os_pick(1, 0, 0) == 1
+        softmax_rows(1, d, d, w, 0, n / w)
+        return
+    # ARM64 has no vector `exp`: one pass of `float_exp` that also sums, then the division; the same operations in
+    # the same order as `softmax_rows`, so the same bits.
+    for row in 0..n / w
+        r := d + 8 * row * w
+        mut top := 0.0 - fm_inf()
+        for j in 0..w
+            x := loadf(r + 8 * j)
+            if x > top
+                top = x
+        mut total := 0.0
+        for j in 0..w
+            e := float_exp(loadf(r + 8 * j) - top)
+            storef(r + 8 * j, e)
+            total += e
+        for j in 0..w
+            storef(r + 8 * j, loadf(r + 8 * j) / total)
 
 ## `mix_f16`: `m` is the length of `out`, `wn` that of `wt`, `vn` the bytes of `vc`. `rep` rows of weights `wstride`
 ## apart start at `t0`, each `vrow` long; `out` is `rep` heads of `m / rep` numbers; value row `i` is the `vrow`
@@ -219,6 +237,12 @@ fn nn_silu_mul(g List[int], u List[int], a int, b int) List[int]
     o := load64(list_addr(out) + 16)
     p := load64(list_addr(g) + 16) + 8 * a
     q := load64(list_addr(u) + 16) + 8 * a
+    if os_pick(1, 0, 0) != 1
+        # ARM64 has no vector `exp`: one fused pass, the same operations per element as the passes below.
+        for i in 0..n
+            x := loadf(p + 8 * i)
+            storef(o + 8 * i, x / (1.0 + float_exp(0.0 - x)) * loadf(q + 8 * i))
+        return out
     t := alloc(8 * n, KIND_ATOMIC)
     vec_scal(2, t, p, n, 0, 0, -1.0)
     exp_in_place(t, n)
