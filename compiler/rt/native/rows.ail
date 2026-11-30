@@ -751,81 +751,124 @@ fn pack_check(x List[float], group int, lim int) int
 ## The three digit planes of `x` in groups of `group`: per group `s = sum(|x|) / lim` (1.0 for a zero group) pushed to `ys`,
 ## each input `xi = round(x * (1 / s))` split into signed bytes `d0 + 256 d1 + 65536 d2` (each from -128 to 127), the inputs
 ## of a group in the order of `block_i8` (the even ones, then the odd ones). Returns the planes one after the other, `n` bytes
-## each: the `xt` of `rows_u4i8` for three planes.
+## each: the `xt` of `rows_u4i8` for three planes. Where `pack_fast` the groups go through the assembled kernel
+## (`vec_pack_planes`) until one whose `sum(|x|)` is not finite; `pack_def` (the definition) takes the rest.
 fn pack_planes(ys List[float], x List[float], group int, lim int) str
-    n := load64(list_addr(x))
-    xd := load64(list_addr(x) + 16)
-    ng := n / group
-    rows_room(ys, ng)
-    yq := list_addr(ys)
-    mut yo := load64(yq + 16) + 8 * load64(yq)
-    r := bytes_new(3 * n)
-    a := r + 16
-    lf := lim.to_float()
-    mut g := 0
-    while g < n
-        mut sa := 0.0
-        for j in g..g + group
-            sa += loadf(xd + 8 * j).abs()
-        s := if sa > 0.0 then sa / lf else 1.0
-        inv := 1.0 / s
-        storef(yo, s)
-        yo += 8
-        mut o := a + g
-        for odd in 0..2
-            mut j := g + odd
-            while j < g + group
-                xi := (loadf(xd + 8 * j) * inv).round().to_int()
-                d0 := ((xi + 128) & 255) - 128
-                r1 := (xi - d0) >> 8
-                d1 := ((r1 + 128) & 255) - 128
-                d2 := (r1 - d1) >> 8
-                store8(o, d0 & 255)
-                store8(o + n, d1 & 255)
-                store8(o + 2 * n, d2 & 255)
-                o += 1
-                j += 2
-        g += group
-    store64(yq, load64(yq) + ng)
+    ng := load64(list_addr(x)) / group
+    r := pack_run(ys, x, group, lim.to_float(), 3, ng)
+    store64(list_addr(ys), load64(list_addr(ys)) + ng)
     str_at(r)
 
 ## One digit a group (the 8-bit activations): `s = max(|x|) / 127` (1.0 for a zero group), `xi = round(x * (1 / s))` as one
 ## byte in the order of `block_i8`; pushes `s` and `sum(x) - s * sum(xi)` (the sums in input order) for each group, two numbers
-## a group. Returns the `n` bytes.
+## a group. Returns the `n` bytes. The kernel (`vec_pack_i8`) as for `pack_planes`, until a group whose `sum(x)` is not
+## finite.
 fn pack_i8(ys List[float], x List[float], group int) str
-    n := load64(list_addr(x))
-    xd := load64(list_addr(x) + 16)
-    ng := n / group
-    rows_room(ys, 2 * ng)
-    yq := list_addr(ys)
-    mut yo := load64(yq + 16) + 8 * load64(yq)
-    r := bytes_new(n)
-    mut o := r + 16
-    mut g := 0
-    while g < n
-        mut mx := 0.0
-        mut sum := 0.0
-        for j in g..g + group
-            v := loadf(xd + 8 * j)
-            mx = mx.max(v.abs())
-            sum += v
-        s := if mx > 0.0 then mx / 127.0 else 1.0
-        inv := 1.0 / s
-        mut si := 0
-        for odd in 0..2
-            mut j := g + odd
-            while j < g + group
-                xi := (loadf(xd + 8 * j) * inv).round().to_int()
-                si += xi
-                store8(o, xi & 255)
-                o += 1
-                j += 2
-        storef(yo, s)
-        storef(yo + 8, sum - s * si.to_float())
-        yo += 16
-        g += group
-    store64(yq, load64(yq) + 2 * ng)
+    ng := load64(list_addr(x)) / group
+    r := pack_run(ys, x, group, 127.0, 1, ng)
+    store64(list_addr(ys), load64(list_addr(ys)) + 2 * ng)
     str_at(r)
+
+## The bytes of `pack_planes` (`planes` 3) or `pack_i8` (1), the scales written past the end of `ys` (room made, its length
+## not changed). The block of the kernel and of `pack_def`: 0 the inputs of the first group, 8 the plane 0 bytes of the
+## first group, 16 `n` (the bytes from one plane to the next), 24 `group`, 32 the groups, 40 the scales out, 48 `lim` (127.0
+## for one plane) as a double.
+fn pack_run(ys List[float], x List[float], group int, lim float, planes int, ng int) int
+    n := load64(list_addr(x))
+    rows_room(ys, (if planes == 3 then 1 else 2) * ng)
+    yq := list_addr(ys)
+    r := bytes_new(planes * n)
+    blk := alloc_raw(56, KIND_ATOMIC)
+    store64(blk, load64(list_addr(x) + 16))
+    store64(blk + 8, r + 16)
+    store64(blk + 16, n)
+    store64(blk + 24, group)
+    store64(blk + 32, ng)
+    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    storef(blk + 48, lim)
+    done := if not pack_fast(group) then 0 elif planes
+        == 3 then vec_pack_planes(blk) else vec_pack_i8(blk)
+    if done < ng
+        store64(blk, load64(blk) + 8 * done * group)
+        store64(blk + 8, load64(blk + 8) + done * group)
+        store64(blk + 32, ng - done)
+        store64(blk + 40, load64(blk + 40) + 8 * (if planes == 3 then 1 else 2) * done)
+        _ := pack_def(blk, planes)
+    r
+
+## Whether the packing kernels are assembled on this target (`vec_pack_ok`; groups a multiple of 16 inputs).
+fn pack_fast(group int) bool
+    group % 16 == 0 and vec_pack_ok() == 1
+
+## 1 where `rt.vec_pack_planes` and `rt.vec_pack_i8` are assembled (x86-64, compiler/x64/kernels_pack.ail); this body is
+## what other targets run.
+fn vec_pack_ok() int
+    0
+
+## The kernels (kksimp/ail#1887); these bodies are their definitions. They return the groups done.
+fn vec_pack_planes(blk int) int
+    pack_def(blk, 3)
+
+fn vec_pack_i8(blk int) int
+    pack_def(blk, 1)
+
+## The packing of the groups of `blk` (`pack_run`), every number by the expression of std.gpu.17 (three planes) or
+## std.gpu.20 (one), in input order.
+fn pack_def(blk int, planes int) int
+    xd := load64(blk)
+    a := load64(blk + 8)
+    n := load64(blk + 16)
+    group := load64(blk + 24)
+    ng := load64(blk + 32)
+    mut yo := load64(blk + 40)
+    lf := loadf(blk + 48)
+    for gi in 0..ng
+        g := gi * group
+        if planes == 3
+            mut sa := 0.0
+            for j in g..g + group
+                sa += loadf(xd + 8 * j).abs()
+            s := if sa > 0.0 then sa / lf else 1.0
+            inv := 1.0 / s
+            storef(yo, s)
+            yo += 8
+            mut o := a + g
+            for odd in 0..2
+                mut j := g + odd
+                while j < g + group
+                    xi := (loadf(xd + 8 * j) * inv).round().to_int()
+                    d0 := ((xi + 128) & 255) - 128
+                    r1 := (xi - d0) >> 8
+                    d1 := ((r1 + 128) & 255) - 128
+                    d2 := (r1 - d1) >> 8
+                    store8(o, d0 & 255)
+                    store8(o + n, d1 & 255)
+                    store8(o + 2 * n, d2 & 255)
+                    o += 1
+                    j += 2
+        else
+            mut mx := 0.0
+            mut sum := 0.0
+            for j in g..g + group
+                v := loadf(xd + 8 * j)
+                mx = mx.max(v.abs())
+                sum += v
+            s := if mx > 0.0 then mx / lf else 1.0
+            inv := 1.0 / s
+            mut si := 0
+            mut o := a + g
+            for odd in 0..2
+                mut j := g + odd
+                while j < g + group
+                    xi := (loadf(xd + 8 * j) * inv).round().to_int()
+                    si += xi
+                    store8(o, xi & 255)
+                    o += 1
+                    j += 2
+            storef(yo, s)
+            storef(yo + 8, sum - s * si.to_float())
+            yo += 16
+    ng
 
 ## `acts.block_i8_lanes(k, g, planes)` (kksimp/ail#1799): `acts` is `t` tokens one after the other, each `planes` planes of `k`
 ## columns as they are (the digit planes `a ++ b ++ c` of `pack_planes`, or one plane of 8-bit activations); the result is
