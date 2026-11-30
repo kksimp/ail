@@ -8,12 +8,28 @@
 use ast
 use msl
 
-## Whether this build may offload (the `accel` capability).
-fn gpu_allowed() bool
+## What this build may offload (the `accel` capability): `"all"` for `AIL_ACCEL=1` (every eligible comprehension),
+## `"marked"` for `AIL_ACCEL=marked` (only a comprehension that is the argument of `gpu.offload`, `gpu.offload_int` or
+## `gpu.vec`, std.gpu.39), and `""` otherwise, always under `--deny accel` and `--deterministic`.
+fn gpu_mode() str
     on := env.get("AIL_ACCEL") else ""
     det := env.get("AIL_DETERMINISTIC") else ""
     denied := env.get("AIL_ACCEL_DENY") else ""
-    on == "1" and det == "" and denied == ""
+    if det != "" or denied != ""
+        return ""
+    if on == "1"
+        return "all"
+    if on == "marked"
+        return "marked"
+    ""
+
+## Whether every eligible comprehension may be offloaded (`--accel`).
+fn gpu_allowed() bool
+    gpu_mode() == "all"
+
+## Whether a marked comprehension may be offloaded (`--accel` or `--accel=marked`).
+fn gpu_marked_allowed() bool
+    gpu_mode() != ""
 
 ## A name argument's expression, or none for anything else (it is evaluated twice).
 fn plain_arg(e ast.Expr) bool
@@ -115,7 +131,7 @@ fn Lower.try_gpu_comp(
             match callee
                 Name(fname, _) =>
                     f := self.fn_decl.get("{self.prefix}{fname}") else return none
-                    return self.gpu_offload(f, args, c, hi, elem, clauses, pos, want, false)
+                    return self.gpu_offload(f, args, c, hi, elem, clauses, pos, want, false, "")
                 _ => return none
         _ => return none
 
@@ -130,6 +146,7 @@ fn Lower.gpu_offload(
     pos ast.Pos,
     want Ty?,
     as_vec bool,
+    need str,
 ) Val?
     if args.len() != f.params.len() or f.params.is_empty()
         return none
@@ -149,6 +166,8 @@ fn Lower.gpu_offload(
     if rname != "float" and rname != "int"
         return none
     if as_vec and rname != "float"
+        return none
+    if need != "" and rname != need
         return none
     kernel := msl.kernel_decls("k_{f.name}", f, loop_param, self.struct_decls())
     if not kernel.ok
@@ -321,11 +340,19 @@ fn Lower.gpu_offload(
 ## `gpu.vec([f(..) par for r in 0..n])` (std.gpu.8): the same offload, but the result stays on the device as a
 ## `gpu.Vec` and the dispatch joins the open command buffer. Anything else is the plain call.
 fn Lower.try_gpu_vec(mut self, args List[ast.Arg], pos ast.Pos, want Ty?) Val?
-    if self.gpu_busy or self.is_rt or not gpu_allowed() or args.len() != 1
+    if self.gpu_busy or self.is_rt or not gpu_marked_allowed() or args.len() != 1
         return none
-    self.gpu_vec_comp(args[0].value, pos, want)
+    self.gpu_vec_comp(args[0].value, pos, want, true, "")
 
-fn Lower.gpu_vec_comp(mut self, e ast.Expr, pos ast.Pos, want Ty?) Val?
+## `gpu.offload([f(..) par for r in 0..n])` and `gpu.offload_int(..)` (std.gpu.39): this one comprehension is offloaded as
+## `--accel` offloads every one, and it is the only one under `--accel=marked`. `need` is the result type the call names
+## (`float` or `int`). Anything the compiler cannot offload is the plain call, which returns its argument.
+fn Lower.try_gpu_offload(mut self, args List[ast.Arg], pos ast.Pos, want Ty?, need str) Val?
+    if self.gpu_busy or self.is_rt or not gpu_marked_allowed() or args.len() != 1
+        return none
+    self.gpu_vec_comp(args[0].value, pos, want, false, need)
+
+fn Lower.gpu_vec_comp(mut self, e ast.Expr, pos ast.Pos, want Ty?, as_vec bool, need str) Val?
     match e
         Comp(form, elem, _, clauses, _) =>
             if form != ast.CompKind.ListComp or clauses.len() != 1
@@ -354,7 +381,7 @@ fn Lower.gpu_vec_comp(mut self, e ast.Expr, pos ast.Pos, want Ty?) Val?
                     match callee
                         Name(fname, _) =>
                             f := self.fn_decl.get("{self.prefix}{fname}") else return none
-                            self.gpu_offload(f, args, c, hi, elem, clauses, pos, want, true)
+                            self.gpu_offload(f, args, c, hi, elem, clauses, pos, want, as_vec, need)
                         _ => none
                 _ => none
         _ => none

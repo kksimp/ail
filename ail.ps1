@@ -180,6 +180,7 @@ if ($cmd -eq 'run') {
                 $checkOpts += @('--deny', $v); $k += 2; continue
             }
             '^--accel$' { $env:AIL_ACCEL = '1'; $k++; continue }
+            '^--accel=marked$' { $env:AIL_ACCEL = 'marked'; $k++; continue }
             '^--allow$' {
                 if (-not $v) { Fail 'error[eff.allow.2]: `--allow` needs a list, e.g. `--allow fs.read=./data,net=api.example.com:443` or `--allow none` (eff.allow.2)' }
                 if ($v -match '\s') { Fail 'error[eff.allow.2]: `--allow` entries can''t hold spaces (eff.allow.2)' }
