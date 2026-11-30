@@ -1,0 +1,60 @@
+# native-abi.md §1, ADR 0625: a function that needs callee-saved registers in a loop saves them where the wrap block
+# starts, and every path into the loop goes through that block. The `if` that sets `lo = 1` used to jump into a copy of
+# the loop test (loop rotation) past the saves, so `fill` clobbered rbx, r12 and r13 and its epilogue restored stack
+# garbage into the caller's live values. `scribble` leaves other values in the stack slots `fill` restores from.
+fn fill(mut m List[int], mut t List[u8], c0 int)
+    tbits := m[18]
+    bmask := (1).shl(tbits - 4) - 1
+    hc := c0.wrapping_mul(40503)
+    mut lo := 0
+    if tbits >= 17
+        m[32] = m[1].bit_and(255).shl(9).wrapping_add(c0.shl(4))
+        lo = 1
+    for i in lo..8
+        h := m[40 + i].wrapping_add(hc).wrapping_mul(2654435761)
+        b := h.shr(20).bit_and(bmask).shl(4).wrapping_add(i.shl(tbits))
+        m[32 + i] = b
+        check := h.shr(44).bit_and(255)
+        if t[b].to_int() != check
+            t[b] = check.to_u8()
+            t[b + 15] = (0).to_u8()
+            t[b + 1] = (0).to_u8()
+
+fn scribble(n int) int
+    a := n * 3 + 1
+    b := n * 5 + 2
+    c := n * 7 + 3
+    d := n * 11 + 4
+    e := n * 13 + 5
+    f := n * 17 + 6
+    if n == 0
+        return a + b + c + d + e + f
+    x := scribble(n - 1)
+    x + a - b + c - d + e - f + n
+
+fn run(tbits int) str
+    mut m := [0 for _ in 0..64]
+    m[18] = tbits
+    for i in 0..8
+        m[40 + i] = i * 1000 + 7
+    mut t := [(0).to_u8() for _ in 0..8 * 131072]
+    mut a := 1 + m[1]
+    mut b := 2 + m[1]
+    mut c := 3 + m[1]
+    mut d := 4 + m[1]
+    mut e := 5 + m[1]
+    mut f := 6 + m[1]
+    _ := scribble(m[3] + 5)
+    for k in 0..10
+        fill(mut m, mut t, k)
+        a = a + b + k
+        b = b + c
+        c = c + d
+        d = d + e
+        e = e + f
+        f = f + a
+    "{a} {b} {c} {d} {e} {f}"
+
+fn main()
+    print(run(17))
+    print(run(12))

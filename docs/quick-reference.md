@@ -411,7 +411,7 @@ print("{n:>6}|{r:.2}|{n:08}|{n:b}|{n:,}|{r:e}|{n:+}|{s:^8}|{s:*<5}")  # width, d
 - `xs.join(", ")` joins any list. `char`: `is_digit()` (ASCII), `is_alpha()`, `is_space()`, `to_upper()`, `to_digit(10)` (`int?`), `code()`, `char.from_code(n)`. Padding never cuts; a whole `float` prints `2.0`.
 - `bytes` is immutable binary data (ADR 0412): `b"GET /\r\n\x00"`, `s.to_bytes()`, `b.len()`, `b[i]` (a `u8`), `b[a..b]`, `a + b`,
   `for x in b`, `b.to_str()` (`str?`), `b.text()` (lossy), `find`, `hex()`, `base64()`, `bytes.from_hex(s)` (`bytes?`). No `b[i] = x`.
-- Binary data (type.bytes.15-18): `b.u32_le(at)`, `b.i16_be(at)`, `b.f64_le(at)` and their kin read a number at an offset (`int`; `u64_*` a `u64`, `f32_*`/`f64_*` a `float`), `b.uvarint(at)` is `(value, length)?`; build with `mut xs := List[u8]()`, `xs.push_u32_le(x)` (same names with `push_`), `xs.push_bytes(b)`, `xs.push_uvarint(x)`, then `bytes.from_list(xs)`. A run at once (type.bytes.26-27): `b.f64s_le(at, n)`, `f32s_le`, `i64s_le`, `i32s_le` give a list; `xs.push_f64s_le(ys)`, `push_f32s_le`, `push_i64s_le` add a whole list.
+- Binary data (type.bytes.15-18): `b.u32_le(at)`, `b.i16_be(at)`, `b.f64_le(at)` and their kin read a number at an offset (`int`; `u64_*` a `u64`, `f32_*`/`f64_*` a `float`), `b.uvarint(at)` is `(value, length)?`; build with `mut xs := List[u8]()`, `xs.push_u32_le(x)` (same names with `push_`), `xs.push_bytes(b)`, `xs.push_uvarint(x)`, then `bytes.from_list(xs)`. `xs.copy_forward(from, to, n)` copies inside a `List[u8]` byte by byte forward, so an overlap repeats the pattern (an LZ match copy; type.bytes.45). A `List[u8]` has the fixed-width reads of `bytes` too (`xs.u32_le(at)`, type.bytes.15), and `xs.common_prefix(a, b, limit)` is the match length of two ranges, compared 8 bytes at a time (type.bytes.46). A run at once (type.bytes.26-27): `b.f64s_le(at, n)`, `f32s_le`, `i64s_le`, `i32s_le` give a list; `xs.push_f64s_le(ys)`, `push_f32s_le`, `push_i64s_le` add a whole list.
 
 ## Lists
 
@@ -464,6 +464,7 @@ sizes := {w: w.chars().len() for w in ["a", "bc"]}  # a Map[str, int]
 ```
 
 Loop variables end with it; `?` and `return` leave the function, `break` ends it.
+A list of `n` zeros, `[0 for _ in 0..n]` (or `0.to_u8()`, `0.0`, `false`), is one zeroed allocation, not a loop.
 
 Independent loops use every core automatically (no output, no
 `break`/`return`/`?`; writes only to locals, `out[i]` or an `int` total with
