@@ -23,8 +23,8 @@ function Shot($name, $line, $size) {
     if ($size) { $psi.EnvironmentVariables['AIL_APP_SIZE'] = $size }
     $p = [System.Diagnostics.Process]::Start($psi)
     $p.StandardInput.WriteLine($line); $p.StandardInput.Flush()
-    if (-not $p.WaitForExit(15000)) { $p.Kill(); Write-Output "shot-check: RED $name: the host did not exit"; exit 1 }
-    if (-not (Test-Path $png)) { Write-Output "shot-check: RED $name wrote no PNG"; exit 1 }
+    if (-not $p.WaitForExit(15000)) { $p.Kill(); Write-Output "shot-check: RED ${name}: the host did not exit"; exit 1 }
+    if (-not (Test-Path $png)) { Write-Output "shot-check: RED ${name} wrote no PNG"; exit 1 }
     $img = [System.Drawing.Image]::FromFile($png)
     $r = @($img.Width, $img.Height)
     $img.Dispose()
