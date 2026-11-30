@@ -4,16 +4,16 @@ Chapter key: `std`
 
 > **Status:** Experimental (ADR 1319, kksimp/ail#1599). Step 1 of
 > ADR 0958: the Metal host runtime, written in AIL over the Objective-C runtime
-> and the Metal framework. Only macOS has Metal. The MSL generator for `par`
-> loops, the offload policy and Vulkan are later steps.
+> and the Metal framework. Metal is macOS only. The MSL generator for `par`
+> loops and the offload policy are later steps. Linux has a Vulkan host with SPIR-V kernels (std.gpu.22).
 
 The host side of GPU compute: open the device, make buffers in shared memory,
 compile Metal Shading Language (MSL) source at run time, and run a kernel.
 Kernel source is a `str` for now; step 2 generates it from `par for` loops.
 
 **std.gpu.1** — `open() Device ! GpuError` opens the system's default GPU and
-makes one command queue. On a host without Metal (every target but macOS) it
-fails with `GpuError` and a message that starts `std.gpu.1`.
+makes one command queue. On Linux it opens a Vulkan device (std.gpu.22). On a host with neither (Windows, or Linux without a
+Vulkan loader and device) it fails with `GpuError` and a message that starts `std.gpu.1`.
 `Device.name() str` is the device's name. *(ADR 1319)*
 
 **std.gpu.2** — A `Device`, `Buffer` and `Pipeline` are plain values holding
@@ -143,7 +143,7 @@ Chained jobs, and the kernels of `std.gpu.9`, share one `run_all` with no read b
 `quant.q4_k_rows_pipeline(dev, rpt)` (`rpt` 1 to 8) make kernels that do `rpt` rows a thread, and
 `quant.q8_0_rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)` (and `q4_0_`, `q4_k_`) dispatch them with the `out` layout of
 `std.gpu.14` and `std.gpu.15`, so the sums are the same integers. A thread loads the weights of its rows once and the
-activations of each lane once for all of them, and adds Q4_0 and Q4_K products in 16-bit lanes (the sums fit). `quant.q8_0_rows_f_pipeline(dev, rpt)` is the Q8_0 kernel with its products in `float` (exact: a block's sums stay below 2^24), dispatched by `q8_0_rows_job`. `quant.q4_0_default_rpt(tw)`, `q8_0_default_rpt(tw)` and `q4_k_default_rpt(tw)` give the `rpt` that was fastest on an Apple M2. A last
+activations of each lane once for all of them, and adds Q4_0 and Q4_K products in 16-bit lanes (the sums fit). `quant.q8_0_rows_f_pipeline(dev, rpt)` is the Q8_0 kernel with its products in `float` (exact: a block's sums stay below 2^24), dispatched by `q8_0_rows_job`; it is the fastest Q8_0 form on an Apple M2. `quant.q4_0_default_rpt(tw)`, `q8_0_default_rpt(tw)` and `q4_k_default_rpt(tw)` give the `rpt` that was fastest on an Apple M2. A last
 group of fewer than `rpt` rows is allowed. `rpt` outside 1 to 8 traps. *(ADR 1352)*
 
 ```ail rules=std.gpu.14,std.gpu.15,std.gpu.16 norun
@@ -194,6 +194,37 @@ fn mv(w List[float], m Lin, x List[float]) List[float]
 fn main()
     m := Lin(rows: 2, cols: 2)
     print(mv([1.0, 2.0, 3.0, 4.0], m, [1.0, 1.0]))
+```
+
+**std.gpu.22** — *(experimental, provisional rule number)* On Linux `gpu.open()` opens a Vulkan device (the loader
+`libvulkan.so`, major version 1, loaded on first use; the best of discrete, integrated, virtual, other and CPU devices that has a
+compute queue) instead of failing, and `Device`, `Buffer`, `Pipeline`, `Job`, `run`, `run_all` and `upload` are the
+same API as on Metal: buffers are host-visible coherent memory, zeroed, and `run_all` records every job into one
+command buffer with a compute barrier after each and waits for the queue. Without a loader, or a device with a compute
+queue, `open` fails with a `GpuError` that starts `std.gpu.1`. The shaders are SPIR-V built by the module itself (no
+shader compiler): `dev.u4i8_pipeline()` is the `block_u4i8` kernel of std.gpu.9 as SPIR-V, with the same thread for
+(row, group, lane) and the same `out` order, and its sums equal the CPU's `out.block_u4i8` exactly (integer math only,
+32-bit index arithmetic, so a weight buffer of under 16 GiB). The kernels of `std.gpu.quant` (std.gpu.14 and std.gpu.15: Q8_0, Q4_0, Q4_K) are SPIR-V there too, made by
+`dev.quant_pipeline(kind)` (`dev.vulkan()` tells the hosts apart), with the same sums as Metal and the CPU; weight
+matrices must be under 8 GiB (Q8_0, Q4_0) or 16 GiB (Q4_K). `u4i8_pipeline_1()` and `u4i8_pipeline_simd()` return the
+same pipeline there, and `gpu.u4i8_simd_job` makes the one-lane job of it. The Vulkan kernel needs `rb` and `g` to be
+multiples of 4 (`gpu.u4i8_job` traps otherwise). The decode ops of `std.gpu.decode` (std.gpu.10 to std.gpu.13) are SPIR-V there too, with the CPU's bits: native binary64 where the device has `shaderFloat64` and `shaderInt64`, otherwise the same arithmetic in 32-bit integer math (`tools/gpu/msl/sf64.h`, much slower), which `dev.force_soft_f64()` selects on any device. `Device.pipeline(msl, entry)` is a `GpuError` that starts `std.gpu.4`
+on Vulkan. Using the module is the program's explicit choice, so `--accel`, which offloads `par` loops under ADR 1322,
+stays Metal-only and opt-in. *(ADR 1354, ADR 1349, ADR 0010)*
+
+```ail rules=std.gpu.22 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no GPU")
+        return
+    w := dev.upload(b"\x21\x43\x21\x43")?
+    x := dev.upload(b"\x01\x02\x03\x04\x01\x01\x01\x01".block_i8(8))?
+    out := dev.buffer(4)?
+    p := dev.u4i8_pipeline()?
+    dev.run_all([gpu.u4i8_job(p, w, x, out, 4, 4, 0, 1, 1)])?
+    print(out.read_sums(1))
 ```
 
 **std.gpu.10** — `use std.gpu.decode` *(experimental)*: the ops of a decode token with the CPU's bits. A number is 8 bytes of

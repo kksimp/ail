@@ -1,5 +1,5 @@
 ## std.gpu.10-13: the decode ops on the GPU give the CPU's bits, op by op and chained in one command buffer.
-## Prints `gpu ops ok` on every host: where there is no Metal it stops there.
+## Prints `gpu ops ok` on every host: where there is neither Metal nor Vulkan it stops there.
 use std.gpu
 use std.gpu.decode
 
@@ -130,6 +130,9 @@ fn main() ! gpu.GpuError
                 acc += wt[j * 16..j * 16 + 16].dot(col)
             want.push(acc)
     assert(ob.read_f64(heads * hd) == want, "attention differs")
+    if dev.vulkan()
+        print("gpu ops ok")
+        return
     sc2 := dev.buffer(8 * heads * (npos + hd * ((npos + 15) / 16)))?
     ob2 := dev.buffer(8 * heads * hd)?
     dev.run_all(ops.attn_fast(qb, kc, vc, sc2, ob2, npos, heads, nkv, hd, npos))?

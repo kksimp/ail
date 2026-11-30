@@ -24,14 +24,20 @@ Q4_K_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic uint sbyte(
 
 ## The pipeline of the Q8_0 kernel (std.gpu.14).
 pub fn q8_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    if dev.vulkan()
+        return dev.quant_pipeline("q8_0")
     dev.pipeline(Q8_0_MSL, "q8_0")
 
 ## The pipeline of the Q4_0 kernel (std.gpu.14).
 pub fn q4_0_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    if dev.vulkan()
+        return dev.quant_pipeline("q4_0")
     dev.pipeline(Q4_0_MSL, "q4_0")
 
 ## The pipeline of the Q4_K kernel (std.gpu.15).
 pub fn q4_k_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
+    if dev.vulkan()
+        return dev.quant_pipeline("q4_k")
     dev.pipeline(Q4_K_MSL, "q4_k")
 
 ## The dispatch of one of the kernels (std.gpu.16): traps unless `nb` is at least 1, `0 <= r0 <= r1` and `tw` is 1, 4, 8 or 16.
@@ -198,7 +204,7 @@ pub fn q4_k_rows_job(
     rows_job(p, w, xt, out, nb, r0, r1, tw, rpt)
 
 ## The `rpt` that measured fastest on an Apple M2 for a format and the lanes of `xt` (std.gpu.23, ADR 1352): 4 rows a thread
-## for Q4_0 and Q8_0; Q4_K 2 for one lane and 1 for more (its 16-bit sums need many registers, and 8 rows is slower than 1).
+## for Q4_0 and Q8_0 (for Q8_0 with the `float` form, `q8_0_rows_f_pipeline`, which is the fastest Q8_0 kernel: 157 GMAC/s at eight tokens on the head against the integer form's 90 and the CPU's 103); Q4_K 2 for one lane and 1 for more (its 16-bit sums need many registers, and 8 rows is slower than 1).
 pub fn q4_0_default_rpt(tw int) int
     4
 

@@ -1,6 +1,6 @@
 ## std.gpu.9: the `block_u4i8` kernel on the GPU gives the CPU's integer sums, for 1, 4, 8 and 16 lanes, from a
 ## weight buffer uploaded once and with a second product chained in the same command buffer.
-## Prints `gpu u4i8 ok` on every host: where there is no Metal it stops there.
+## Prints `gpu u4i8 ok` on every host: where there is neither Metal nor Vulkan it stops there.
 use std.gpu
 
 fn weights(rows int, rb int) bytes
@@ -9,10 +9,24 @@ fn weights(rows int, rb int) bytes
 fn acts(t int, k int) bytes
     bytes.from_list([((i * 53 + 7) % 256).to_u8() for i in 0..t * k])
 
+## The explicit Vulkan device (std.gpu.22) opens, or fails where there is no loader; on it the Q kernels are SPIR-V.
+fn vulkan_q() ! gpu.GpuError
+    vk := gpu.open_vulkan() else
+        return
+    vk.quant_pipeline("q8_0")?
+
 fn main() ! gpu.GpuError
     # The std.gpu.8 constructors the compiler's `gpu.vec` lowering calls: a host vector and an empty device-less one.
     assert(gpu.vec_host([1.0, 2.0]).to_list() == [1.0, 2.0], "vec_host differs")
     assert(gpu.vec_dev(0, 0).len() == 0, "vec_dev differs")
+    # std.gpu.22: the SPIR-V module of the kernel is built on every host and starts with the SPIR-V magic number.
+    spv := gpu.u4i8_spirv()
+    assert(
+        spv.len() > 20 and spv[0] == 3 and spv[1] == 2 and spv[2] == 35 and spv[3] == 7,
+        "u4i8_spirv is not SPIR-V",
+    )
+    # The explicit Vulkan device opens, or fails with a GpuError where there is no loader; on it the Q kernels build.
+    vulkan_q()?
     dev := gpu.open() else
         print("gpu u4i8 ok")
         return
@@ -34,18 +48,19 @@ fn main() ! gpu.GpuError
         mut want := List[int]()
         want.block_u4i8(w, x, rb, g, 1, rows)
         assert(ob.read_sums(n) == want, "u4i8 sums differ for {t} tokens")
-        pf := dev.u4i8_pipeline_fast(tw, rows - 1)?
-        obf := dev.buffer(n * 4)?
-        dev.run_all([gpu.u4i8_fast_job(pf, wb, xb, obf, rb, g, 1, rows, tw)])?
-        assert(obf.read_sums(n) == want, "u4i8 fast sums differ for {t} tokens")
-        for rpt, short in [(1, false), (2, true), (8, true)]
-            pw2 := dev.u4i8_pipeline_rowsw(rpt, short)?
-            obw := dev.buffer(n * 4)?
-            dev.run_all([gpu.u4i8_rowsw_job(pw2, wb, xb, obw, rb, g, 1, rows, rpt, tw)])?
-            assert(
-                obw.read_sums(n) == want,
-                "u4i8 rowsw {rpt} (short {short}) differs for {t} tokens",
-            )
+        if not dev.vulkan()
+            pf := dev.u4i8_pipeline_fast(tw, rows - 1)?
+            obf := dev.buffer(n * 4)?
+            dev.run_all([gpu.u4i8_fast_job(pf, wb, xb, obf, rb, g, 1, rows, tw)])?
+            assert(obf.read_sums(n) == want, "u4i8 fast sums differ for {t} tokens")
+            for rpt, short in [(1, false), (2, true), (8, true)]
+                pw2 := dev.u4i8_pipeline_rowsw(rpt, short)?
+                obw := dev.buffer(n * 4)?
+                dev.run_all([gpu.u4i8_rowsw_job(pw2, wb, xb, obw, rb, g, 1, rows, rpt, tw)])?
+                assert(
+                    obw.read_sums(n) == want,
+                    "u4i8 rowsw {rpt} (short {short}) differs for {t} tokens",
+                )
         if tw == 1
             ob1 := dev.buffer(n * 4)?
             dev.run_all([gpu.u4i8_job(p1, wb, xb, ob1, rb, g, 1, rows, tw)])?
@@ -53,17 +68,36 @@ fn main() ! gpu.GpuError
             ob2 := dev.buffer(n * 4)?
             dev.run_all([gpu.u4i8_simd_job(ps, wb, xb, ob2, rb, g, 1, rows)])?
             assert(ob2.read_sums(n) == want, "u4i8 simd sums differ")
-            for rpt, short in [(1, true), (2, true), (4, false), (4, true), (8, true)]
-                pr := dev.u4i8_pipeline_rows(rpt, short)?
-                ob3 := dev.buffer(n * 4)?
-                dev.run_all([gpu.u4i8_rows_job(pr, wb, xb, ob3, rb, g, 1, rows, rpt)])?
-                assert(
-                    ob3.read_sums(n) == want,
-                    "u4i8 {rpt} rows a thread (short {short}) sums differ",
-                )
-            for short in [false, true]
-                pw := dev.u4i8_pipeline_row(short)?
-                ob4 := dev.buffer(n * 4)?
-                dev.run_all([gpu.u4i8_row_job(pw, wb, xb, ob4, rb, g, 1, rows)])?
-                assert(ob4.read_sums(n) == want, "u4i8 row a thread (short {short}) sums differ")
+            if not dev.vulkan()
+                for rpt, short in [(1, true), (2, true), (4, false), (4, true), (8, true)]
+                    pr := dev.u4i8_pipeline_rows(rpt, short)?
+                    ob3 := dev.buffer(n * 4)?
+                    dev.run_all([gpu.u4i8_rows_job(pr, wb, xb, ob3, rb, g, 1, rows, rpt)])?
+                    assert(
+                        ob3.read_sums(n) == want,
+                        "u4i8 {rpt} rows a thread (short {short}) sums differ",
+                    )
+                for short in [false, true]
+                    pw := dev.u4i8_pipeline_row(short)?
+                    ob4 := dev.buffer(n * 4)?
+                    dev.run_all([gpu.u4i8_row_job(pw, wb, xb, ob4, rb, g, 1, rows)])?
+                    assert(
+                        ob4.read_sums(n) == want,
+                        "u4i8 row a thread (short {short}) sums differ",
+                    )
+    # Other group sizes and a row count whose threads span several workgroups (std.gpu.22 on Vulkan).
+    for shape in [[5, 128, 32, 4], [7, 256, 64, 16], [300, 512, 16, 8]]
+        r := shape[0]
+        b := shape[1]
+        gg := shape[2]
+        w2 := weights(r, b)
+        wb2 := dev.upload(w2)?
+        x2 := acts(shape[3], 2 * b).block_i8(2 * b)
+        tw2 := x2.len() / (2 * b)
+        n2 := r * (b / gg) * tw2
+        ob3 := dev.buffer(n2 * 4)?
+        dev.run_all([gpu.u4i8_job(p, wb2, dev.upload(x2)?, ob3, b, gg, 0, r, tw2)])?
+        mut want2 := List[int]()
+        want2.block_u4i8(w2, x2, b, gg, 0, r)
+        assert(ob3.read_sums(n2) == want2, "u4i8 sums differ for shape {shape}")
     print("gpu u4i8 ok")

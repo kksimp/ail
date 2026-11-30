@@ -62,12 +62,17 @@ kernel void rms_f32(
 {
     threadgroup float part[16];
     threadgroup float kk[1];
+    threadgroup float sq[4096];
     int body = (n / 16) * 16;
-    for (int j = int(lid); j < n; j += 64) y[j] = x[j] * x[j];
-    threadgroup_barrier(mem_flags::mem_device);
+    bool tg_sq = n <= 4096;
+    for (int j = int(lid); j < n; j += 64) {
+        float v = x[j] * x[j];
+        if (tg_sq) sq[j] = v; else y[j] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (mode == 1 && lid < 16) {
         float acc = 0.0f;
-        for (int j = int(lid); j < body; j += 16) acc = acc + y[j];
+        for (int j = int(lid); j < body; j += 16) acc = acc + (tg_sq ? sq[j] : y[j]);
         part[lid] = acc;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -77,15 +82,15 @@ kernel void rms_f32(
             float loc[16];
             for (int l = 0; l < 16; l++) loc[l] = part[l];
             ss = e32_halve16(loc);
-            for (int j = body; j < n; j++) ss = ss + y[j];
+            for (int j = body; j < n; j++) ss = ss + (tg_sq ? sq[j] : y[j]);
         } else {
             ss = 0.0f;
-            for (int j = 0; j < n; j++) ss = ss + y[j];
+            for (int j = 0; j < n; j++) ss = ss + (tg_sq ? sq[j] : y[j]);
         }
         float m = ss / float(n) + as_type<float>(eps_bits);
         kk[0] = 1.0f / f32_sqrt(m);
     }
-    threadgroup_barrier(mem_flags::mem_device);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     float k = kk[0];
     for (int j = int(lid); j < n; j += 64) y[j] = x[j] * k * w[j];
 }
