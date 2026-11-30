@@ -292,9 +292,6 @@ fn main() !
     print(b.tasks.wait_all()?)
 ```
 
-## Cancellation
-
-
 **conc.task.11** — *(experimental)* `task.stack_left() int` is the number of bytes of native stack the calling thread
 has left: the distance from its stack pointer to the end of its stack. The main thread's stack ends at its size limit
 less the runtime's reserve, a worker's at the bottom of its own stack, and it is right in a task and out of one, and
@@ -313,6 +310,11 @@ fn main()
     print(start > 65536)                    # true
     print(depth(0) > 100)                   # true
     print(task.stack_left() > start - 4096) # true: back where it was
+```
+
+## Cancellation
+
+
 
 **conc.cancel.1** — `t.cancel()` asks task `t` to stop, and `g.cancel()`
 asks every task of group `g` to stop, including tasks added to it later.

@@ -353,12 +353,15 @@ searched by scanning for that literal first. The matches and groups are the ones
 changes. *(ADR 1263)*
 
 **std.regex.28** — *(experimental)* `re.captures_at(text, from int)` is `re.captures(text)` for the first match that starts at character
-`from` or later, as a `Captures?`; `re.find_at(text, from)` (**std.regex.29**) is the same for `find`, as a `Match?`. Positions
+`from` or later, as a `Captures?`; `re.find_at(text, from)` is the same for `find`, as a `Match?`. Positions
 count from the start of `text`, not from `from`, and the whole text stays in view: `^` matches only at 0, and `\b` and the
 other assertions see the characters before `from`, so a tokenizer reads on from where its last match ended, as a JavaScript
 `lastIndex` does, with no `text.slice(from)` to copy. A `from` outside `0..=text.len()` gives `none`. Each is also a function with the regex first, as
 `std.regex.25` says. Each call reads the text once; a loop over a long text that must not
 read it again takes `find_all`. *(ADR 1374)*
+
+**std.regex.29** — *(experimental)* `re.find_at(text, from)` is `re.find(text)` from character `from`, as std.regex.28 says for
+`captures_at`: a `Match?` whose positions count from the start of `text`. *(ADR 1374)*
 
 ```ail rules=std.regex.28,std.regex.29
 use std.regex
