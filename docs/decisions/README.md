@@ -1173,6 +1173,16 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1394](1394-block-u8i8.md) | `block_u8i8`: the block product for 8-bit rows (MLX 8-bit), read in place *(delegated)* | Accepted | 2026-11-30 |
 | [1395](1395-edit-oracle-module-functions.md) | The edit oracle follows edits into the program's own modules, makes kernel-sized `List[float]`, `List[int]` and `bytes` inputs from `requires`, and compares floats by bits *(delegated)* | Accepted | 2026-11-30 |
 | [1396](1396-gpu-prefill-fused-product.md) | A fused product and fold kernel for batched prefill: tried, 3 to 5 times slower, dropped *(delegated)* | Rejected | 2026-11-30 |
+| [1407](1407-std-jpeg-scaled.md) | Scaled JPEG decode: `jpeg.decode_scaled` at 1/2, 1/4, 1/8, equal to libjpeg-turbo *(delegated)* | Accepted | 2026-11-30 |
+| [1406](1406-lenient-png-inflate.md) | Lenient PNG and DEFLATE decoding for web data: `png.decode_lenient`, `compress.inflate_lenient`, `compress.unzlib_lenient` *(delegated)* | Accepted | 2026-11-30 |
+| [1408](1408-std-image-avif-info.md) | `std.image.avif`: the AVIF container (size, depth, chroma, alpha) without a pixel decoder *(delegated)* | Accepted | 2026-11-30 |
 | [1397](1397-std-gc-hint-and-stats.md) | `std.gc`: `gc.hint()` collects when half the goal is allocated, `gc.stats()` counts collections and pauses *(delegated)* | Accepted | 2026-11-30 |
 | [1398](1398-std-once-constants.md) | `std.once`: process-wide `int` constants set once, `once.get` readable inside `par` *(delegated)* | Accepted | 2026-11-30 |
 | [1415](1415-a64-register-blocked-f32-matmul.md) | `Tensor[f32].matmul`: a register-blocked ARM64 kernel, same bits *(delegated)* | Accepted | 2026-11-30 |
+| [1403](1403-lane-mixer-vector-forms.md) | Vector forms of the mixer lane operations: `lalu`, and `List[u8]` loads and stores of an `I16x16` *(delegated)* | Accepted | 2026-11-30 |
+| [1404](1404-std-net-psl-tls-proxy-fixed-limb-ecdsa.md) | `std.net.psl` from the Public Suffix List (`std.net.94`); `connect_tls` follows `HTTPS_PROXY`; ECDSA verification on fixed-limb arithmetic *(delegated)* | Accepted | 2026-11-30 |
+| [1399](1399-tensor-f32-from-bytes.md) | `tensor.from_f32_le(b, shape)`: a `Tensor[f32]` from `bytes` in one copy (`std.tensor.26`), experimental *(delegated)* | Accepted | 2026-11-30 |
+| [1400](1400-fs-map-shared-and-will-need-ranges.md) | `fs.map_shared(path, len)` and `fs.will_need_ranges(view, ranges)` for mapped caches (`std.fs.56`), experimental *(delegated)* | Accepted | 2026-11-30 |
+| [1409](1409-rows-u4i8-bf16.md) | `rows_u4i8_bf16`: the fold of `rows_u4i8` with bfloat16 scales and biases *(delegated)* | Accepted | 2026-11-30 |
+| [1410](1410-block-u4i8-three-planes.md) | `block_u4i8` with the three digit planes of one token: one pass over the weights *(delegated)* | Accepted | 2026-11-30 |
+| [1402](1402-std-pick.md) | `std.pick`: run the fastest of several equal forms, timed per site, as a library, with no new syntax *(delegated)* | Accepted | 2026-11-30 |

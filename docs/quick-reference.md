@@ -427,7 +427,7 @@ out.push("a")
 empty := List[int]()   # an empty list of a given type, anywhere
 ```
 
-Also: `slice(a, b)` and `slice(a)` (the same as `xs[a..b]`, `xs[a..]`), `insert(i, x)`, `remove_at(i)`, `extend(ys)`, `clear()`, `reverse()`,
+Also: `slice(a, b)` and `slice(a)` (the same as `xs[a..b]`, `xs[a..]`), `insert(i, x)`, `remove_at(i)`, `extend(ys)`, `clear()` (keeps the storage), `reserve(n)` (room for `n` more), `reverse()`,
 `pop()`/`first()`/`last()`/`min()`/`max()` (`T?`), `contains(x)`, `index_of(x)`
 (`int?`), `sorted()` (copy) and `sort()` (in place), `sum()`,
 `take(n)`, `chunks(n)`/`windows(n)`, `counts()` (`Map[T, int]`),
