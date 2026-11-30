@@ -376,6 +376,7 @@ static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uin
 // (`_c32` to `_c512`: room for `rpt * groups` terms): on the M2 the time of a dispatch grows with the memory its
 // threadgroups declare (ADR 1369), so a job takes the smallest that fits. `xp` is 0; 1 and 2 are timing experiments
 // with wrong numbers (1: the terms are not added, 2: the weights are not read).
+// Buffer 10 is `res`: with `has_res` the output is `res[row] + sum` (`add_f32` of the residual), else it is not read.
 #define LAYER32_PRODUCT(NAME, CAP)                                                                                      \
 kernel void NAME(                                                                                                       \
     device const uchar *w [[buffer(0)]],                                                                                \
@@ -388,23 +389,25 @@ kernel void NAME(                                                               
     device const float *cx [[buffer(7)]],                                                                               \
     device const float *xs [[buffer(8)]],                                                                               \
     device float *out [[buffer(9)]],                                                                                    \
-    constant int &groups [[buffer(10)]],                                                                                \
-    constant int &lanes [[buffer(11)]],                                                                                 \
-    constant int &mode [[buffer(12)]],                                                                                  \
-    constant int &soff [[buffer(13)]],                                                                                  \
-    constant int &srow [[buffer(14)]],                                                                                  \
-    constant int &sgrp [[buffer(15)]],                                                                                  \
-    constant int &boff [[buffer(16)]],                                                                                  \
-    constant int &brow [[buffer(17)]],                                                                                  \
-    constant int &bgrp [[buffer(18)]],                                                                                  \
-    constant int &sfmt [[buffer(19)]],                                                                                  \
-    constant int &r0 [[buffer(20)]],                                                                                    \
-    constant int &rb [[buffer(21)]],                                                                                    \
-    constant int &gb [[buffer(22)]],                                                                                    \
-    constant int &tpr [[buffer(23)]],                                                                                   \
-    constant int &rpt [[buffer(24)]],                                                                                   \
-    constant int &rows [[buffer(25)]],                                                                                  \
-    constant int &xp [[buffer(26)]],                                                                                    \
+    device const float *res [[buffer(10)]],                                                                             \
+    constant int &groups [[buffer(11)]],                                                                                \
+    constant int &lanes [[buffer(12)]],                                                                                 \
+    constant int &mode [[buffer(13)]],                                                                                  \
+    constant int &soff [[buffer(14)]],                                                                                  \
+    constant int &srow [[buffer(15)]],                                                                                  \
+    constant int &sgrp [[buffer(16)]],                                                                                  \
+    constant int &boff [[buffer(17)]],                                                                                  \
+    constant int &brow [[buffer(18)]],                                                                                  \
+    constant int &bgrp [[buffer(19)]],                                                                                  \
+    constant int &sfmt [[buffer(20)]],                                                                                  \
+    constant int &r0 [[buffer(21)]],                                                                                    \
+    constant int &rb [[buffer(22)]],                                                                                    \
+    constant int &gb [[buffer(23)]],                                                                                    \
+    constant int &tpr [[buffer(24)]],                                                                                   \
+    constant int &rpt [[buffer(25)]],                                                                                   \
+    constant int &rows [[buffer(26)]],                                                                                  \
+    constant int &xp [[buffer(27)]],                                                                                    \
+    constant int &has_res [[buffer(28)]],                                                                               \
     uint lid [[thread_position_in_threadgroup]],                                                                        \
     uint gid [[threadgroup_position_in_grid]])                                                                          \
 {                                                                                                                       \
@@ -440,7 +443,7 @@ kernel void NAME(                                                               
         int cnt = xp == 1 ? 1 : groups;                                                                                 \
         for (int g = 0; g < cnt; g++)                                                                                   \
             acc = acc + terms[rl * groups + g];                                                                         \
-        out[row] = acc;                                                                                                 \
+        out[row] = has_res != 0 ? res[row] + acc : acc;                                                                 \
     }                                                                                                                   \
 }
 LAYER32_PRODUCT(product_u4i8_f32_c32, 32)

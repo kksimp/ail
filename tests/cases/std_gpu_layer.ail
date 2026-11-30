@@ -186,7 +186,7 @@ fn check16(
         )
 
 ## `Kernels32.product` gives the numbers of `quant.fused_u4i8_job` with one lane, whatever the threads of a row.
-fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
+fn check_product(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.GpuError
     rows := 7
     gb := 16
     for groups in [1, 5, 40]
@@ -224,6 +224,9 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
         want := dev.buffer(4 * rows)?
         got := dev.buffer(4 * rows)?
         fp := quant.fused_u4i8_pipeline(dev)?
+        resb := dev.buffer(4 * rows)?
+        sumb := dev.buffer(4 * rows)?
+        resb.write_f32([v.to_f32().to_float() for v in vals(rows, 9.0, 5)])
         for mode in [0, 1]
             wbufs := [wb, planes[0], planes[1], planes[2], hb, hb, sxb, cxb, xsb, want]
             gbufs := [wb, planes[0], planes[1], planes[2], hb, hb, sxb, cxb, xsb, got]
@@ -261,10 +264,33 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
                     fs,
                     tpr,
                     rpt,
+                    got,
+                    false,
                 )])?
                 assert(
                     got.read_f32(rows) == want.read_f32(rows),
                     "product differs: {groups} groups, mode {mode}, {tpr} threads a row, {rpt} rows a threadgroup",
+                )
+                # with a residual: `Ops32.add` of it and the product
+                dev.run_all([
+                    k32.product(
+                        gbufs,
+                        rows,
+                        groups,
+                        mode,
+                        groups * gb,
+                        gb,
+                        fs,
+                        tpr,
+                        rpt,
+                        resb,
+                        true,
+                    ),
+                    o32.add(resb, want, sumb, rows),
+                ])?
+                assert(
+                    got.read_f32(rows) == sumb.read_f32(rows),
+                    "product with a residual differs: {groups} groups, mode {mode}, {tpr} threads a row",
                 )
 
 fn main() ! gpu.GpuError
@@ -536,7 +562,7 @@ fn main() ! gpu.GpuError
                     "attention differs, hd {hd}, {n} positions, {tg} threads",
                 )
             check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
-    check_product(dev, k32)?
+    check_product(dev, k32, o32)?
     assert(
         layer.product_slot(24) == 0 and layer.product_slot(33) == 1 and layer.product_slot(512) == 4,
         "product_slot",

@@ -117,6 +117,14 @@ constant in a buffer made for the batch, and binds a job's buffers and constants
 not measured yet. Rejected: packing a kernel's constants in one struct argument (every kernel and its replay would
 change for the same effect).
 
+**Tenth run: after the dispatch fix (2026-11-30, d234f8cd).** All 11 std.gpu tests pass and the bits are equal. One
+digit, position 255: 30.7 ms (32.5 tokens a second, from 48.0); three digits 54.6. The cut dispatches take 9.7 ms (15 us
+with 3 bindings, 29 with 23). With the overhead gone the layouts differ: 4 rows a threadgroup 27.6 ms (36.2 tokens a
+second), 8 the same, 1 30.6; the down product is slower with 3 rows a threadgroup (512 terms of memory). With the
+weights not read 16.9 ms: the weights and the integer sums are 10.7 ms, 0.77 GB at 72 GB/s, which is the memory's rate.
+So the token plan now takes `k32.product` with 4 rows a threadgroup while that is 128 terms and 1 otherwise, and the
+product adds the residual itself (`has_res`): 12 dispatches a layer. Not measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.
