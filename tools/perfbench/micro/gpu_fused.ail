@@ -196,7 +196,7 @@ fn bench(
     dev.run_all([bjob, fold])?
     dev.run_all([fjob])?
     same := if fmt
-        == 2 then "layouts differ" else if outb.read_f32(rows * lanes)
+        == 2 then "unchecked(q4_k: see test)" else if outb.read_f32(rows * lanes)
         == outf.read_f32(rows * lanes) then "equal" else "DIFFER"
     fused_us := best_of(dev, fjob)?
     mut two := List[gpu.Job]()
@@ -212,7 +212,7 @@ fn bench(
         dev.run_all(chain)?
         best = best.min(time.mono_ns() - t0)
     macs := rows * cols * lanes
-    print("{name} lanes {lanes} rpt {rpt}: block kernel + fold {best / 16000} us, fused {fused_us / 1000} us ({macs / fused_us} GMAC/s), results {same}")
+    print("{name} l{lanes} r{rpt}: block+fold {best / 16000} fused {fused_us / 1000} us {macs / fused_us} GMAC/s {same}")
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
@@ -224,5 +224,5 @@ fn main() ! gpu.GpuError
         for lanes in [1, 8]
             for rpt in [1, 2, 4]
                 if rpt * lanes <= 32
-                    bench(dev, ops, fmt, "{names[fmt]} mlp 8960 rows", 8960, lanes, rpt)?
-                    bench(dev, ops, fmt, "{names[fmt]} head 151936 rows", 151936, lanes, rpt)?
+                    bench(dev, ops, fmt, "{names[fmt]} mlp", 8960, lanes, rpt)?
+                    bench(dev, ops, fmt, "{names[fmt]} head", 151936, lanes, rpt)?

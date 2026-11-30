@@ -359,6 +359,12 @@ fn fused_rows_pipeline(dev gpu.Device, entry str, rpt int) gpu.Pipeline ! gpu.Gp
     assert(rpt == 1 or rpt == 2 or rpt == 4, "std.gpu.38: rpt is 1, 2 or 4")
     dev.pipeline("#define FQ_R {rpt}\n{FUSED32_MSL}", entry)
 
+## The `rpt` that measured fastest on an Apple M2 for the fused kernels (std.gpu.38, ADR 1371): the largest of 4, 2 and 1 with
+## `rpt * lanes <= 32` (u4i8 head, one lane: 4365, 3526 and 3156 us for rpt 1, 2 and 4). On the M2 the fused Q4_K kernel is
+## slower than `q4_k_rows_job` and the fold (head, one lane: 5573 against 2955 us), so use the two jobs for Q4_K.
+pub fn fused_default_rpt(lanes int) int
+    if lanes <= 8 then 4 else 2
+
 ## The pipeline of the fused MLX 4-bit kernel (`block_u4i8` and the fold, modes 0 and 1).
 pub fn fused_u4i8_pipeline(dev gpu.Device) gpu.Pipeline ! gpu.GpuError
     fused_rows_pipeline(dev, "fold_u4i8", 1)
