@@ -6,7 +6,11 @@ use ast
 
 ## The methods of a `List[float]` this file lowers.
 fn is_rows_name(name str) bool
-    name == "rows_u4i8" or name == "rows_q4_0" or name == "rows_q8_0" or name == "rows_q4_k"
+    name == "rows_u4i8"
+        or name == "rows_u4i8_bf16"
+        or name == "rows_q4_0"
+        or name == "rows_q8_0"
+        or name == "rows_q4_k"
 
 ## The trap of a check that returned `code` (0 for no failure), for the method `name`.
 fn Lower.rows_guard(mut self, code int, name str, rule str, npos ast.Pos)
@@ -22,7 +26,7 @@ fn Lower.rows_guard(mut self, code int, name str, rule str, npos ast.Pos)
 
 ## `ys.rows_*(...)`; none (not this call) for a receiver or arguments it does not take.
 fn Lower.rows_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
-    want := if name == "rows_u4i8" then 11 else 7
+    want := if name == "rows_u4i8" or name == "rows_u4i8_bf16" then 11 else 7
     if args.len() != want
         return none
     for a in args
@@ -31,8 +35,8 @@ fn Lower.rows_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos a
     ys := deref_use(self.lower_value(recv, none)?, expr_pos(recv))
     if ys.ty != Ty.List(Ty.Float)
         return none
-    if name == "rows_u4i8"
-        return self.rows_u4i8_call(ys, args, npos)
+    if name == "rows_u4i8" or name == "rows_u4i8_bf16"
+        return self.rows_u4i8_call(ys, name, args, npos)
     self.rows_q_call(ys, name, args, npos)
 
 fn Lower.rows_floats(mut self, e ast.Expr) Val?
@@ -41,7 +45,8 @@ fn Lower.rows_floats(mut self, e ast.Expr) Val?
         return none
     v
 
-fn Lower.rows_u4i8_call(mut self, ys Val, args List[ast.Arg], npos ast.Pos) Val?
+## `rows_u4i8_bf16` reads the scales and biases as bfloat16 (type.bytes.32, ADR 1409): the flag travels in bit 60 of the word `rbg`.
+fn Lower.rows_u4i8_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Pos) Val?
     w := self.bdot_operand(args[0].value)?
     sc := self.bdot_operand(args[1].value)?
     bi := self.bdot_operand(args[2].value)?
@@ -53,10 +58,10 @@ fn Lower.rows_u4i8_call(mut self, ys Val, args List[ast.Arg], npos ast.Pos) Val?
     for i in 7..11
         n.push(self.lower_value(args[i].value, Ty.Int)?)
     if xt.ty != Ty.Bytes
-        return self.unsupported(npos, "`.rows_u4i8()` with these arguments")
+        return self.unsupported(npos, "`.{name}()` with these arguments")
     for v in n
         if v.ty != Ty.Int
-            return self.unsupported(npos, "`.rows_u4i8()` with these arguments")
+            return self.unsupported(npos, "`.{name}()` with these arguments")
     wn := op("sub", [w.to, w.from], Ty.Int)
     scn := op("sub", [sc.to, sc.from], Ty.Int)
     bin := op("sub", [bi.to, bi.from], Ty.Int)
@@ -65,9 +70,11 @@ fn Lower.rows_u4i8_call(mut self, ys Val, args List[ast.Arg], npos ast.Pos) Val?
         [wn, scn, bin, xt.id, sx.id, cx.id, xs.id, n[0].id, n[1].id, n[2].id, n[3].id],
         Ty.Int,
     )
-    self.rows_guard(code, "rows_u4i8", "type.bytes.32", npos)
+    self.rows_guard(code, name, "type.bytes.32", npos)
     # `rb` and `g` travel as one word, `rb * 2^17 + g`, and the rows as `r0 * 2^32 + r1` (all in range now).
-    rbg := op("add", [op("mul", [n[0].id, konst(131072, Ty.Int)], Ty.Int), n[1].id], Ty.Int)
+    mut rbg := op("add", [op("mul", [n[0].id, konst(131072, Ty.Int)], Ty.Int), n[1].id], Ty.Int)
+    if name == "rows_u4i8_bf16"
+        rbg = op("add", [rbg, konst(1152921504606846976, Ty.Int)], Ty.Int)
     span := op("add", [op("mul", [n[2].id, konst(4294967296, Ty.Int)], Ty.Int), n[3].id], Ty.Int)
     call(
         "rt.rows_u4i8",

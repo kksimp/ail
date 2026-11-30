@@ -11,7 +11,7 @@ Zlib comes from `compress` ([std.compress.7](17-std.md)) and CRC-32 from `hash` 
 
 ## The module
 
-**std.png.1** — `png` provides `decode`, `encode`, `info`, `is_png`, `decode_animation`, `encode_animation`, `is_animated`, and the types `PngError`, `PngKind`, `Info`, `ColorType`, `Frame` and
+**std.png.1** — `png` provides `decode`, `decode_lenient`, `encode`, `info`, `is_png`, `decode_animation`, `encode_animation`, `is_animated`, and the types `PngError`, `PngKind`, `Info`, `ColorType`, `Frame` and
 `Animation`. `is_png(data bytes) bool` says whether `data` starts with the 8-byte PNG signature. *(ADR 1250)*
 
 **std.png.2** — `info(data bytes) Info ! PngError` reads only the signature and the IHDR chunk, checks IHDR's CRC-32 and
@@ -81,6 +81,11 @@ fn main() !
 
 **std.png.10** — `PngError` has the field `kind`, a `PngKind` (`NotPng`, `Truncated`, `BadChunk`, `BadHeader`, `Checksum`,
 `Corrupt`, `Unsupported`, `BadImage`) and `why`, the reason as text. It shows as `png: ` and the reason. *(ADR 1250)*
+
+**std.png.15** — `decode_lenient(data bytes) image.Image ! PngError` decodes as a browser does: a wrong CRC-32 in any chunk,
+a wrong or missing zlib Adler-32 and bytes after the zlib stream are ignored (`compress.unzlib_lenient`). Every other
+defect (a bad signature, a chunk cut short, a bad header, an unknown critical chunk, corrupt data) fails as in `decode`.
+`decode` is unchanged and still refuses all of these. *(ADR 1406)*
 
 **std.png.11** — `decode_animation(data bytes) Animation ! PngError` returns the frames of an APNG file. `Animation` has `width`,
 `height`, `loops` (the play count of `acTL`; 0 repeats forever) and `frames`, a `List[Frame]`; a `Frame` has `img`, the whole

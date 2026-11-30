@@ -1,0 +1,103 @@
+## std.pick (spec std.pick.1-4, ADR 1402): run whichever of several forms that give
+## the same result is fastest on this machine. A `Picker` is one site: it times each
+## form a few times, then runs the fastest, and times them again now and then.
+##
+##     p := pick.picker(2)
+##     v := p.run([|| dot_in_order(xs, ys), || dot_on_pool(xs, ys)])
+##
+## The forms must return equal values (the program says so by writing them); the
+## picker only changes how long a run takes, as the pool does (conc.par.1). Under
+## `--deterministic` time does not pass, every form measures the same, and the first
+## form is always the one that runs.
+
+use std.time
+
+## How many runs make one round: the first `2 * forms` runs of a round time each form
+## twice, the others run the fastest (std.pick.2).
+ROUND := 512
+
+## A time that no form measured is worse than any that did.
+UNTIMED := 4611686018427387903
+
+## One site's choice (std.pick.1). Share it between tasks freely: its state is behind
+## a `Mutex`.
+pub struct Picker
+    ## The number of forms `run` takes.
+    pub forms int
+    ## `[runs, last0, prior0, last1, prior1, ...]`, -1 for a time not measured yet.
+    lock Mutex[List[int]]
+
+## A picker for `forms` forms, 2 to 16, else it traps (std.pick.1).
+pub fn picker(forms int) Picker
+    requires forms >= 2 and forms <= 16
+    mut s := List[int]()
+    s.push(0)
+    for _ in 0..2 * forms
+        s.push(-1)
+    Picker(forms: forms, lock: Mutex(s))
+
+## The mean of form `i`'s last two timed runs, or of the one it has.
+fn mean_of(s List[int], i int) int
+    last := s[1 + 2 * i]
+    prior := s[2 + 2 * i]
+    if last < 0
+        return UNTIMED
+    if prior < 0
+        return last
+    (last + prior) / 2
+
+## The form with the lowest mean time, the earliest of equals (std.pick.2).
+fn best_of(s List[int], forms int) int
+    mut best := 0
+    mut best_t := mean_of(s, 0)
+    for i in 1..forms
+        t := mean_of(s, i)
+        if t < best_t
+            best = i
+            best_t = t
+    best
+
+## The form `run` would pick now, 0 to `forms - 1` (std.pick.2).
+pub fn Picker.best(self) int
+    lk := self.lock
+    mut b := 0
+    with lk as mut g
+        b = best_of(g, self.forms)
+    b
+
+## How many times `run` has been called (std.pick.2).
+pub fn Picker.runs(self) int
+    lk := self.lock
+    mut n := 0
+    with lk as mut g
+        n = g[0]
+    n
+
+## Calls one of `forms` and returns what it returned: during the first `2 * forms`
+## runs of each round of 512, each form in turn, timed; otherwise the fastest by the
+## mean of its last two timed runs (std.pick.2). `forms` must have the picker's
+## number of forms, else it traps. A trap in a form records no time (std.pick.3).
+pub fn Picker.run[T](self, forms List[fn() T]) T
+    requires forms.len() == self.forms
+    lk := self.lock
+    mut slot := 0
+    mut timing := false
+    with lk as mut g
+        r := g[0]
+        g[0] = r + 1
+        k := r % ROUND
+        if k < 2 * self.forms
+            slot = k % self.forms
+            timing = true
+        else
+            slot = best_of(g, self.forms)
+    f := forms[slot]
+    if not timing
+        return f()
+    t0 := time.mono_ns()
+    v := f()
+    dt := time.mono_ns() - t0
+    with lk as mut g
+        g[2 + 2 * slot] = g[1 + 2 * slot]
+        g[1 + 2 * slot] = dt
+    v
