@@ -77,8 +77,8 @@ pub fn is_png(data bytes) bool
     data.starts_with(SIGNATURE)
 
 ## The chunks of `data`, each one's CRC-32 checked, up to IEND (all of them), or
-## only the first when `first_only`.
-fn read_chunks(data bytes, first_only bool) List[Chunk] ! PngError
+## only the first when `first_only`. With `lenient` a wrong CRC-32 is ignored (std.png.15).
+fn read_chunks(data bytes, first_only bool, lenient bool) List[Chunk] ! PngError
     if not is_png(data)
         return bad(PngKind.NotPng, "the data does not start with the PNG signature")
     last := if first_only then "IHDR" else "IEND"
@@ -95,7 +95,7 @@ fn read_chunks(data bytes, first_only bool) List[Chunk] ! PngError
         kind := data[pos + 4..pos + 8].text()
         want := data.u32_be(pos + 8 + size)
         got := hash.crc32(data[pos + 4..pos + 8 + size])
-        if want != got
+        if want != got and not lenient
             return bad(PngKind.Checksum, "the {kind} chunk fails its CRC-32")
         critical := (data[pos + 4].to_int() & 32) == 0
         out.push(Chunk(kind: kind, at: pos + 8, size: size, critical: critical))
@@ -148,7 +148,7 @@ fn read_header(data bytes, chunks List[Chunk]) Header ! PngError
 
 ## The size, color type and bit depth of a PNG, from its first chunk (std.png.2).
 pub fn info(data bytes) Info ! PngError
-    chunks := read_chunks(data, true)?
+    chunks := read_chunks(data, true, false)?
     hd := read_header(data, chunks)?
     color := if hd.ctype == 0
         ColorType.Gray
@@ -360,9 +360,14 @@ fn read_meta(data bytes, chunks List[Chunk], hd Header) Meta ! PngError
     Meta(plte: plte, trns: trns, idat: bytes.from_list(idat))
 
 ## The RGBA8 pixels of one image of `hd`'s size from its zlib stream `z`.
-fn rgba_of(hd Header, z bytes, plte bytes, trns bytes) bytes ! PngError
-    raw := compress.unzlib(z) else err
-        return bad(PngKind.Corrupt, "the image data is not valid zlib: {err.message}")
+fn rgba_of(hd Header, z bytes, plte bytes, trns bytes, lenient bool) bytes ! PngError
+    mut raw := b""
+    if lenient
+        raw = compress.unzlib_lenient(z) else err
+            return bad(PngKind.Corrupt, "the image data is not valid zlib: {err.message}")
+    else
+        raw = compress.unzlib(z) else err
+            return bad(PngKind.Corrupt, "the image data is not valid zlib: {err.message}")
     bits := channels(hd.ctype) * hd.depth
     bpp := (bits / 8).max(1)
     ps := passes(hd.width, hd.height, hd.interlaced)
@@ -393,10 +398,27 @@ fn rgba_of(hd Header, z bytes, plte bytes, trns bytes) bytes ! PngError
 ## The image in `data` as RGBA8 (std.png.3 to std.png.8). An APNG file gives its
 ## default image (std.png.12).
 pub fn decode(data bytes) image.Image ! PngError
-    chunks := read_chunks(data, false)?
+    chunks := read_chunks(data, false, false)?
     hd := read_header(data, chunks)?
     m := read_meta(data, chunks, hd)?
-    image.Image(width: hd.width, height: hd.height, pixels: rgba_of(hd, m.idat, m.plte, m.trns)?)
+    image.Image(
+        width: hd.width,
+        height: hd.height,
+        pixels: rgba_of(hd, m.idat, m.plte, m.trns, false)?,
+    )
+
+## `decode` as a browser reads a PNG (std.png.15): a wrong CRC-32 in any chunk, a
+## wrong zlib Adler-32 and bytes after the zlib stream are ignored. Every other
+## defect fails as in `decode`.
+pub fn decode_lenient(data bytes) image.Image ! PngError
+    chunks := read_chunks(data, false, true)?
+    hd := read_header(data, chunks)?
+    m := read_meta(data, chunks, hd)?
+    image.Image(
+        width: hd.width,
+        height: hd.height,
+        pixels: rgba_of(hd, m.idat, m.plte, m.trns, true)?,
+    )
 
 ## One frame of an animation (std.png.11): the whole canvas as it looks when the
 ## frame is shown, and how long it stays, in milliseconds.
@@ -427,7 +449,7 @@ struct Fctl
 ## Whether `data` is a valid PNG with an `acTL` chunk before its image data
 ## (std.png.11); false for anything else.
 pub fn is_animated(data bytes) bool
-    chunks := read_chunks(data, false) else return false
+    chunks := read_chunks(data, false, false) else return false
     for i in 1..chunks.len()
         if chunks[i].kind == "IDAT"
             return false
@@ -454,7 +476,7 @@ fn blend_over(mut cv List[u8], di int, src bytes, si int)
 
 ## The frames of an APNG, composed on the canvas (std.png.11 to std.png.13).
 pub fn decode_animation(data bytes) Animation ! PngError
-    chunks := read_chunks(data, false)?
+    chunks := read_chunks(data, false, false)?
     hd := read_header(data, chunks)?
     m := read_meta(data, chunks, hd)?
     cw := hd.width
@@ -520,7 +542,11 @@ pub fn decode_animation(data bytes) Animation ! PngError
                 )
             seq += 1
     if not animated
-        still := image.Image(width: cw, height: ch, pixels: rgba_of(hd, m.idat, m.plte, m.trns)?)
+        still := image.Image(
+            width: cw,
+            height: ch,
+            pixels: rgba_of(hd, m.idat, m.plte, m.trns, false)?,
+        )
         return Animation(width: cw, height: ch, loops: 1, frames: [Frame(img: still, delay_ms: 0)])
     if fcs.len() != count
         return bad(
@@ -558,7 +584,7 @@ pub fn decode_animation(data bytes) Animation ! PngError
             ctype: hd.ctype,
             interlaced: hd.interlaced,
         )
-        sub := rgba_of(fh, z, m.plte, m.trns)?
+        sub := rgba_of(fh, z, m.plte, m.trns, false)?
         before := if f.dispose == 2 and k > 0 then cv else List[u8]()
         for y in 0..f.h
             for x in 0..f.w
