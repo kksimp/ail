@@ -552,6 +552,42 @@ fn gc_census()
     out_str("\n")
     flush_to(2)
 
+## `gc.hint()` (mem.gc.8): collect now when at least half the bytes the goal
+## allows have been allocated since the last collection, else do nothing.
+## True when it collected. With threads it takes the allocation lock as a
+## refill does, so the collection stops the others the usual way.
+fn gc_hint() bool
+    goal := hs(H_THRESH)
+    if goal <= 0 or hs(H_ALLOCD) * 2 < goal
+        return false
+    if load64(global(MULTI)) == 0
+        gc_collect()
+    else
+        lock(global(ALLOC_LOCK))
+        atomic_store(global(ALLOC_OWNER), thread_id())
+        # Another thread may have collected while this one waited.
+        if hs(H_ALLOCD) * 2 < hs(H_THRESH)
+            atomic_store(global(ALLOC_OWNER), 0)
+            unlock(global(ALLOC_LOCK))
+            return false
+        gc_collect()
+        atomic_store(global(ALLOC_OWNER), 0)
+        unlock(global(ALLOC_LOCK))
+    hset(HG_HINTS, hs(HG_HINTS) + 1)
+    true
+
+## `gc.stats()` (mem.gc.8): the collector's counters as a `Map[str, int]`:
+## `collections`, `pause_us` (all pauses), `max_pause_us`, `hinted` (collections
+## a hint started) and `live_bytes` (after the last collection).
+fn gc_stats() int
+    m := map_new(1, 0, 0)
+    map_set(m, str_addr("collections"), hs(HG_NCOLL))
+    map_set(m, str_addr("pause_us"), hs(HG_PAUSE) / 1000)
+    map_set(m, str_addr("max_pause_us"), hs(HG_PMAX) / 1000)
+    map_set(m, str_addr("hinted"), hs(HG_HINTS))
+    map_set(m, str_addr("live_bytes"), hs(H_LIVE))
+    m
+
 ## Collect garbage. Called by `alloc` when enough has been allocated.
 fn gc_collect()
     # With threads, every other one parks first (native-abi.md §10); the
