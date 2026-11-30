@@ -113,7 +113,10 @@ fn cores() int
     # region down (a chunk on one finishes last), so the pool is the performance cores (conc.par.24).
     pc := perf_cores()
     if pc >= 2 and pc < hw_cores()
-        return pc
+        # The performance cores and half as many efficiency cores: on an M2 (4 and 4) six
+        # workers took 592 ms on the decode probe against 651 ms for four and 605 ms for eight.
+        extra := pc / 2
+        return if pc + extra < hw_cores() then pc + extra else hw_cores()
     hw_cores()
 
 ## `AIL_THREADS` as a whole number of 1 to `MAXW` (conc.par.9, ADR 0272); 0 when it is
@@ -325,8 +328,10 @@ fn thread_entry(idx int) int
     if load64(p + P_CLASSES) != 0 and pc > 0
         import_call("_pthread_set_qos_class_self_np", if idx < pc - 1 then 33 else 17, 0, 0, 0)
     elif pc > 0
-        # The default pool fits the performance cores: ask for them (conc.par.24).
-        import_call("_pthread_set_qos_class_self_np", 33, 0, 0, 0)
+        # The default pool is the performance cores and half as many efficiency cores
+        # (conc.par.24): the first workers ask for the interactive class, the rest for
+        # user-initiated work, which the system may place on an efficiency core.
+        import_call("_pthread_set_qos_class_self_np", if idx < pc - 1 then 33 else 25, 0, 0, 0)
     worker_main(idx)
     0
 
