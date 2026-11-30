@@ -962,6 +962,9 @@ fn main()
     print(task.threads())
 ```
 
+A cap for one scope: read the cap, set the smaller one, run, and set the old one back
+(`old := task.threads()`, `task.set_threads(2)`, the work, `task.set_threads(old)`).
+
 **conc.par.19** — On Windows a waiting thread polls, so waking the workers and
 seeing them finish costs a parallel region about two timer ticks (31 ms). After
 two regions in a row that each ended within 40 ms, a loop the compiler chose
