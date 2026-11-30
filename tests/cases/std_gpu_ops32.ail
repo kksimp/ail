@@ -1,0 +1,204 @@
+## std.gpu.25-26: the f32 profile on the GPU gives the CPU's bits: every op equals its `f32` expression in AIL, and the sums
+## of `dot32` and `exp32` are the ones the kernels use. Prints `gpu ops32 ok` on every host: where there is no Metal it stops
+## there.
+use std.gpu
+use std.gpu.decode
+
+fn vals(n int, mul float) List[f32]
+    [(((i * 37 + 11) % 101).to_float() / 50.0 * mul - mul).to_f32() for i in 0..n]
+
+fn fl(xs List[f32]) List[float]
+    [x.to_float() for x in xs]
+
+fn cpu_rms(x List[f32], w List[f32], eps f32, mode int) List[f32]
+    mut ss := 0.0.to_f32()
+    if mode == 1
+        ss = decode.dot32(x, x)
+    else
+        for v in x
+            ss = ss + v * v
+    k := 1.0.to_f32() / (ss / x.len().to_f32() + eps).sqrt()
+    [x[i] * k * w[i] for i in 0..x.len()]
+
+fn main() ! gpu.GpuError
+    # the CPU functions are checked here on every host
+    assert(decode.exp32(0.0.to_f32()) == 1.0.to_f32(), "exp32(0)")
+    assert(decode.exp32(100.0.to_f32()).to_float() > 1.0e38, "exp32 overflows to infinity")
+    assert(decode.exp32((-100.0).to_f32()) == 0.0.to_f32(), "exp32 underflows to 0")
+    e1 := decode.exp32(1.0.to_f32()).to_float()
+    assert((e1 - 2.7182817).abs() < 0.000001, "exp32(1)")
+    assert(
+        decode.dot32(vals(5, 1.0), vals(5, 2.0)) == decode.dot32(vals(5, 1.0), vals(5, 2.0)),
+        "dot32",
+    )
+    assert(decode.f32_bits(1.0.to_f32()) == 1065353216, "f32_bits of 1.0")
+    dev := gpu.open() else
+        print("gpu ops32 ok")
+        return
+    ops := decode.open32(dev)?
+    n := 100
+    x := dev.buffer(4 * n)?
+    w := dev.buffer(4 * n)?
+    y := dev.buffer(4 * n)?
+    z := dev.buffer(4 * n)?
+    xs := vals(n, 3.0)
+    ws := vals(n, 2.0)
+    x.write_f32(fl(xs))
+    w.write_f32(fl(ws))
+    eps := 0.000001.to_f32()
+    for mode in [0, 1]
+        dev.run_all([ops.rms(x, w, y, n, eps, mode)])?
+        assert(y.read_f32(n) == fl(cpu_rms(xs, ws, eps, mode)), "rms32 mode {mode} differs")
+    # chained: rms, residual, SwiGLU
+    dev.run_all([ops.rms(x, w, y, n, eps, 1), ops.add(x, y, z, n), ops.swiglu(z, y, w, n)])?
+    yc := cpu_rms(xs, ws, eps, 1)
+    zc := [xs[i] + yc[i] for i in 0..n]
+    assert(z.read_f32(n) == fl(zc), "chained add32 differs")
+    one := 1.0.to_f32()
+    assert(
+        w.read_f32(n) == fl([zc[i] / (one + decode.exp32(-zc[i])) * yc[i] for i in 0..n]),
+        "chained swiglu32 differs",
+    )
+    # argmax
+    o := dev.buffer(4)?
+    dev.run_all([ops.argmax(x, o, n)])?
+    mut best := 0
+    for i in 1..n
+        if xs[i] > xs[best]
+            best = i
+    assert(o.read_i32(1) == [best], "argmax32 differs")
+    # RoPE
+    heads := 4
+    nkv := 2
+    hd := 24
+    half := hd / 2
+    cs := vals(half, 1.0)
+    sn := vals(half, 0.9)
+    q := vals(heads * hd, 1.5)
+    csb := dev.buffer(4 * half)?
+    snb := dev.buffer(4 * half)?
+    qb := dev.buffer(4 * heads * hd)?
+    csb.write_f32(fl(cs))
+    snb.write_f32(fl(sn))
+    qb.write_f32(fl(q))
+    dev.run_all([ops.rope(qb, csb, snb, heads, hd)])?
+    mut qr := q
+    for h in 0..heads
+        for i in 0..half
+            a := q[h * hd + i]
+            c := q[h * hd + i + half]
+            qr[h * hd + i] = a * cs[i] - c * sn[i]
+            qr[h * hd + i + half] = c * cs[i] + a * sn[i]
+    assert(qb.read_f32(heads * hd) == fl(qr), "rope32 differs")
+    # half caches, then attention over 21 positions
+    wid := nkv * hd
+    npos := 21
+    kc := dev.buffer(2 * npos * wid)?
+    vc := dev.buffer(2 * npos * wid)?
+    kb := dev.buffer(4 * wid)?
+    vb := dev.buffer(4 * wid)?
+    mut kh := List[u8]()
+    mut vh := List[u8]()
+    for pos in 0..npos
+        kp := vals(wid, 1.0 + pos.to_float() * 0.1)
+        vp := vals(wid, 0.5 + pos.to_float() * 0.05)
+        kb.write_f32(fl(kp))
+        vb.write_f32(fl(vp))
+        dev.run_all([ops.kv_append(kb, vb, kc, vc, pos, wid)])?
+        for i in 0..wid
+            kh.push_f16_le(kp[i].to_float())
+            vh.push_f16_le(vp[i].to_float())
+    assert(kc.take(2 * npos * wid) == bytes.from_list(kh), "kv32 keys differ")
+    assert(vc.take(2 * npos * wid) == bytes.from_list(vh), "kv32 values differ")
+    ob := dev.buffer(4 * heads * hd)?
+    sc := dev.buffer(4 * heads * (npos + hd * ((npos + 15) / 16)))?
+    qb.write_f32(fl(q))
+    dev.run_all(ops.attn_fast(qb, kc, vc, sc, ob, npos, heads, nkv, hd, npos))?
+    kbytes := bytes.from_list(kh)
+    vbytes := bytes.from_list(vh)
+    scale := one / hd.to_f32().sqrt()
+    mut want := List[f32]()
+    for h in 0..heads
+        kvh := h / (heads / nkv)
+        mut s := List[f32]()
+        for t in 0..npos
+            b := 2 * (t * nkv + kvh) * hd
+            kt := [kbytes.f16_le(b + 2 * j).to_f32() for j in 0..hd]
+            s.push(decode.dot32(q[h * hd..h * hd + hd], kt) * scale)
+        mut mx := (-1.0e30).to_f32()
+        for v in s
+            if v > mx
+                mx = v
+        mut sum := 0.0.to_f32()
+        for t in 0..npos
+            e := decode.exp32(s[t] - mx)
+            s[t] = e
+            sum = sum + e
+        mut wt := [s[t] / sum for t in 0..npos]
+        while wt.len() % 16 != 0
+            wt.push(0.0.to_f32())
+        for f in 0..hd
+            mut acc := 0.0.to_f32()
+            for j in 0..wt.len() / 16
+                col := [
+                    if j * 16
+                        + l < npos then vbytes.f16_le(2 * ((j * 16 + l) * nkv + kvh) * hd + 2 * f).to_f32() else 0.0.to_f32()
+                    for l in 0..16
+                ]
+                acc = acc + decode.dot32(wt[j * 16..j * 16 + 16], col)
+            want.push(acc)
+    assert(ob.read_f32(heads * hd) == fl(want), "attention32 differs")
+    # the fold of the sums of an integer kernel: MLX one plane (mode 1), 3 rows of 5 groups
+    rows := 3
+    groups := 5
+    sums := dev.buffer(4 * rows * groups)?
+    sxb := dev.buffer(4 * groups)?
+    cxb := dev.buffer(4 * groups)?
+    xsb := dev.buffer(4 * groups)?
+    fo := dev.buffer(4 * rows)?
+    sv := [(i * 7919 % 4001 - 2000) * 13 for i in 0..rows * groups]
+    sums.write_i32(sv)
+    mut hs := List[u8]()
+    mut hb := List[u8]()
+    for i in 0..rows * groups
+        hs.push_f16_le(((i * 31 % 17) - 8).to_float() * 0.01)
+        hb.push_f16_le(((i * 17 % 13) - 6).to_float() * 0.02)
+    sxv := vals(groups, 0.01)
+    cxv := vals(groups, 3.0)
+    xsv := vals(groups, 20.0)
+    sxb.write_f32(fl(sxv))
+    cxb.write_f32(fl(cxv))
+    xsb.write_f32(fl(xsv))
+    sc16 := bytes.from_list(hs)
+    bi16 := bytes.from_list(hb)
+    scb := dev.upload(sc16)?
+    bib := dev.upload(bi16)?
+    fs := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+    dev.run_all([ops.fold(
+        sums,
+        scb,
+        bib,
+        sxb,
+        cxb,
+        xsb,
+        fo,
+        rows,
+        groups,
+        1,
+        1,
+        1,
+        rows * groups,
+        fs,
+        0,
+    )])?
+    mut fwant := List[f32]()
+    for r in 0..rows
+        mut acc := 0.0.to_f32()
+        for g in 0..groups
+            sg := sc16.f16_le(2 * (r * groups + g)).to_f32()
+            bg := bi16.f16_le(2 * (r * groups + g)).to_f32()
+            fv := sv[r * groups + g].to_f32()
+            acc = acc + (sg * (sxv[g] * fv + cxv[g]) + bg * xsv[g])
+        fwant.push(acc)
+    assert(fo.read_f32(rows) == fl(fwant), "fold32 differs")
+    print("gpu ops32 ok")
