@@ -72,6 +72,20 @@ fn cpu_pack32(x List[f32], group int)(bytes, List[float], List[float])
         all.extend(pl)
     (bytes.from_list(all).block_i8(x.len()), sx, xs)
 
+## The three buffers a packing of the f32 profile writes.
+struct Pack32
+    xt gpu.Buffer
+    sx gpu.Buffer
+    xs gpu.Buffer
+
+fn Pack32.make(dev gpu.Device, cols int, groups int) Pack32 ! gpu.GpuError
+    Pack32(xt: dev.buffer(4 * cols)?, sx: dev.buffer(4 * groups)?, xs: dev.buffer(4 * groups)?)
+
+fn Pack32.same(self, o Pack32, cols int, groups int, what str)
+    assert(buf_bytes(self.xt, 4 * cols) == buf_bytes(o.xt, 4 * cols), "{what}: digits differ")
+    assert(self.sx.read_f32(groups) == o.sx.read_f32(groups), "{what}: scales differ")
+    assert(self.xs.read_f32(groups) == o.xs.read_f32(groups), "{what}: sums differ")
+
 fn buf_bytes(b gpu.Buffer, n int) bytes
     mut l := List[u8]()
     for v in b.read_i32(n / 4)
@@ -215,6 +229,97 @@ fn main() ! gpu.GpuError
     assert(kc1.take(2 * 3 * sw) == kc2.take(2 * 3 * sw), "stacked kv_append keys differ")
     assert(vc1.take(2 * 3 * sw) == vc2.take(2 * 3 * sw), "stacked kv_append values differ")
     assert(sw1.read_f32(half_n) == sw2.read_f32(half_n), "stacked swiglu differs")
+    # std.gpu.21: the fused jobs give the bytes of the separate ones
+    fcols := 128
+    fgroup := 32
+    fgroups := fcols / fgroup
+    eps := 0.000001.to_f32()
+    xr := dev.buffer(4 * fcols)?
+    wr := dev.buffer(4 * fcols)?
+    yr := dev.buffer(4 * fcols)?
+    xr.write_f32([v.to_f32().to_float() for v in vals(fcols, 2.0, 41)])
+    wr.write_f32([v.to_f32().to_float() for v in vals(fcols, 1.5, 67)])
+    a1 := Pack32.make(dev, fcols, fgroups)?
+    a2 := Pack32.make(dev, fcols, fgroups)?
+    dev.run_all([
+        o32.rms(xr, wr, yr, fcols, eps, 0),
+        k32.pack(yr, a1.xt, a1.sx, a1.xs, fcols, fgroup),
+        k32.rms_pack(xr, wr, a2.xt, a2.sx, a2.xs, fcols, eps, fgroup, 3),
+    ])?
+    a1.same(a2, fcols, fgroups, "rms_pack")
+    gub := dev.buffer(4 * 2 * fcols)?
+    gub.write_f32([v.to_f32().to_float() for v in vals(2 * fcols, 3.0, 73)])
+    b1 := Pack32.make(dev, fcols, fgroups)?
+    b2 := Pack32.make(dev, fcols, fgroups)?
+    dev.run_all([
+        k32.swiglu_at(gub, yr, fcols),
+        k32.pack(yr, b1.xt, b1.sx, b1.xs, fcols, fgroup),
+        k32.swiglu_pack(gub, b2.xt, b2.sx, b2.xs, fcols, fgroup, 3),
+    ])?
+    b1.same(b2, fcols, fgroups, "swiglu_pack")
+    # one digit: every byte of a group is a digit from -127 to 127, and the largest magnitude is 127
+    c1 := Pack32.make(dev, fcols, fgroups)?
+    dev.run_all([k32.swiglu_pack(gub, c1.xt, c1.sx, c1.xs, fcols, fgroup, 1)])?
+    one_digit := buf_bytes(c1.xt, fcols)
+    mut top := 0
+    for i in 0..fgroup
+        d := one_digit.i8(i).abs()
+        top = top.max(d)
+    assert(top == 127, "one-digit packing: the largest digit is {top}")
+    frows := 3
+    sums := dev.buffer(4 * frows * fgroups * 4)?
+    sums.write_i32([
+        (i * 7919 % 4001 - 2000) * (if i % 4 == 3 then 0 else 1)
+        for i in 0..frows * fgroups * 4
+    ])
+    mut hs := List[u8]()
+    mut hb := List[u8]()
+    for i in 0..frows * fgroups
+        hs.push_f16_le(((i * 31 % 17) - 8).to_float() * 0.01)
+        hb.push_f16_le(((i * 17 % 13) - 6).to_float() * 0.02)
+    scb := dev.upload(bytes.from_list(hs))?
+    bib := dev.upload(bytes.from_list(hb))?
+    biasb := dev.buffer(4 * frows)?
+    resb := dev.buffer(4 * frows)?
+    biasb.write_f32([0.25, -1.5, 3.0])
+    resb.write_f32([10.0, 20.0, -30.0])
+    f1 := dev.buffer(4 * frows)?
+    f2 := dev.buffer(4 * frows)?
+    f3 := dev.buffer(4 * frows)?
+    fsc := decode.FoldScales(soff: 0, srow: fgroups, sgrp: 1, boff: 0, brow: fgroups, bgrp: 1)
+    dev.run_all([
+        o32.fold(sums, scb, bib, a1.sx, a1.sx, a1.xs, f1, frows, fgroups, 4, 1, 0, 1, fsc, 0),
+        o32.add(f1, biasb, f1, frows),
+        o32.add(resb, f1, f3, frows),
+        k32.fold_rows(sums, scb, bib, a1.sx, a1.xs, biasb, resb, f2, frows, fgroups, 3, true, true),
+    ])?
+    assert(f2.read_f32(frows) == f3.read_f32(frows), "fold_rows differs")
+    # the attention's last pass with the packing
+    ah := 2
+    ahd := 32
+    apos := 5
+    aw := ahd
+    akc := dev.buffer(2 * apos * aw)?
+    avc := dev.buffer(2 * apos * aw)?
+    akb := dev.buffer(4 * aw)?
+    avb := dev.buffer(4 * aw)?
+    for pos in 0..apos
+        akb.write_f32([v.to_f32().to_float() for v in vals(aw, 1.0 + pos.to_float() * 0.1, 29)])
+        avb.write_f32([v.to_f32().to_float() for v in vals(aw, 0.5 + pos.to_float() * 0.05, 43)])
+        dev.run_all([o32.kv_append(akb, avb, akc, avc, pos, aw)])?
+    aq := dev.buffer(4 * ah * ahd)?
+    aq.write_f32([v.to_f32().to_float() for v in vals(ah * ahd, 1.5, 53)])
+    ascr := dev.buffer(4 * ah * (apos + ahd * ((apos + 15) / 16)))?
+    aout := dev.buffer(4 * ah * ahd)?
+    d1 := Pack32.make(dev, ah * ahd, 2)?
+    d2 := Pack32.make(dev, ah * ahd, 2)?
+    mut plain := o32.attn_fast(aq, akc, avc, ascr, aout, apos, ah, 1, ahd, apos)
+    plain.push(k32.pack(aout, d1.xt, d1.sx, d1.xs, ah * ahd, 32))
+    dev.run_all(plain)?
+    mut fused := o32.attn_fast(aq, akc, avc, ascr, aout, apos, ah, 1, ahd, apos)
+    fused[3] = k32.attn_sum_pack(ascr, d2.xt, d2.sx, d2.xs, apos, ah, ahd, apos, 32, 3)
+    dev.run_all(fused)?
+    d1.same(d2, ah * ahd, 2, "attn_sum_pack")
     heads := 4
     nkv := 2
     for hd in [16, 20]

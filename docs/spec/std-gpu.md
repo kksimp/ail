@@ -302,7 +302,15 @@ other (a row's number does not depend on the other rows). Two kernels of `layer.
 `k32.kv_append_at(qkv, kc, vc, pos, w, off)` is `Ops32.kv_append` with the key at `qkv[off..off + w]` and the value in the
 `w` numbers after it, and `k32.swiglu_at(gu, out, n)` is `Ops32.swiglu` with the gate at `gu[..n]` and the up product at
 `gu[n..2 * n]`. `Ops32.rope` over `heads + nkv` heads rotates q and k of a stacked q, k, v output in one job, and
-`Ops32.attn_fast` reads q at its start. *(ADR 1369)*
+`Ops32.attn_fast` reads q at its start. Four more jobs fuse neighbours with the same expressions, so the bits are those of
+the separate jobs: `k32.rms_pack(x, w, xt, sx, xs, n, eps, group, planes)` is `Ops32.rms` (mode 0) then the packing of its
+output, which is not stored; `k32.swiglu_pack(gu, xt, sx, xs, n, group, planes)` is `swiglu_at` then the packing;
+`k32.attn_sum_pack(scratch, xt, sx, xs, n, heads, hd, maxn, group, planes)` replaces the last job of `Ops32.attn_fast` and
+packs the attention's output; `k32.fold_rows(sums, sc, bi, sx, xs, bias, res, out, rows, groups, planes, has_bias, has_res)`
+is mode 0 of `Ops32.fold` with one thread a row, then `+ bias[row]` and `res[row] +` where asked. `group` is at most 64 in
+these. `planes` 3 is the packing of `std.gpu.20` (a product with `tw` 4). `planes` 1 packs one digit from -127 to 127 for
+a product with `tw` 1: `sx[g]` is the group's largest magnitude over 127 (1.0 when that is zero), `xt` holds one byte an
+input, and the product costs a third of the integer work at 8 bits an activation in place of 24. *(ADR 1369)*
 
 ```ail rules=std.gpu.17,std.gpu.18,std.gpu.19,std.gpu.20,std.gpu.21 norun
 use std.gpu
