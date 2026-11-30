@@ -457,7 +457,9 @@ fn net_hosts(host str) int
 ## The IPv4 address of `host`, or -1 (a name that isn't `localhost` or in
 ## `/etc/hosts` goes to the DNS servers of `/etc/resolv.conf` on Linux
 ## (net_dns.ail) and to the system resolver on macOS).
-fn net_resolve(host str) int
+fn net_resolve(name str) int
+    # Host names compare without case (RFC 4343): `LOCALHOST` and a hosts-file name in capitals are found.
+    host := http_lower_str(name)
     ip := net_ipv4(host)
     if ip >= 0
         return ip
@@ -741,6 +743,7 @@ fn net_peer(h int) str
 fn net_close(h int)
     o := net_obj(h)
     if o != 0
+        tc_bye(o)
         net_sys_close(load64(o + NET_FD))
         store64(o + NET_FD, -1)
         ep := load64(o + NET_POLLER)

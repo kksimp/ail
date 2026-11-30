@@ -1,6 +1,6 @@
 # Examples
 
-Each example is a program (`NAME.ail`) with its expected output (`NAME.out`); the programs that need a window or a display have a `NAME.rules` file instead or as well.
+Each example is a program (`NAME.ail`) with its expected output (`NAME.out`), or a directory of modules (`NAME/main.ail`, `NAME/expected.out`); the programs that need a window or a display have a `NAME.rules` file instead or as well.
 Run one with `./ail run examples/NAME.ail`. Every example is kept formatted
 with `./ail fmt`.
 
@@ -11,6 +11,7 @@ with `./ail fmt`.
 | `shapes.ail` | Traits, `any`, generics and the standard traits. |
 | `config.ail` | Reading an agent's service config: maps, optionals and enums. |
 | `json.ail` | A JSON parser, printer and query tool. |
+| `inventory/` | A program of three modules (`model`, `parse`, `stock`): `pub` items, qualified names, a module in two files, error types crossing modules, tests in each module. Run `./ail run examples/inventory/main.ail`; the expected output is `inventory/expected.out`. |
 | `interp.ail` | A small scripting language: tokenizer, parser and evaluator. |
 | `sheet.ail` | A spreadsheet engine: formulas, dependencies, cycle detection. |
 | `parallel.ail` | Loops the checker proves independent (`conc.par.2`–`4`). |

@@ -116,7 +116,14 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 **std.use.2** — A standard module's functions and types are referred to by
 qualified name, `fs.read_text(path)` and `fs.IoError` (`mod.use.2`). A
 module is not a value, and naming a function or type the
-module doesn't have is a compile-time error. *(ADR 0157)*
+module doesn't have is a compile-time error. When the name is another
+library's spelling of a standard function that takes the same arguments
+(`fs.mkdir` for `fs.make_dir`, `json.loads` for `parse_json`, `yaml.load` for
+`yaml.parse`), the diagnostic's fix is the rename and it is certain
+(`fix.auto.1`). When the AIL form differs in shape or unit (`fs.is_dir`,
+`time.sleep`, `random.choice`, `math.sqrt`), the help names the form and
+nothing is rewritten. The help for an unknown item of a standard module lists
+the module's `pub` items, functions first. *(ADR 0157, ADR 1357)*
 
 **std.use.3** — Two imports in one file MUST NOT make modules available under
 the same name. A local may reuse the name of a module imported with `use`; it
@@ -219,10 +226,13 @@ starts with a separator is everywhere. In a component, `*` matches any run of
 characters and `?` exactly one, and neither matches a leading `.` unless
 the component starts with `.`; any other character matches itself. A whole
 component `**` matches zero or more directories (not starting with `.`),
-and a trailing `**` matches everything below. A pattern starting with `/`
+and a trailing `**` matches everything below. A component with `*` or `?`
+goes through a link to a directory, as a literal one does; `**` does not. A
+pattern that ends in `/` matches directories only (links to one included),
+returned without the `/`. A pattern starting with `/`
 is absolute; otherwise paths are relative to the working directory and are
 returned without a leading `./`. Directories that can't be read are
-skipped, so `glob` never fails. *(ADR 0281)*
+skipped, so `glob` never fails. *(ADR 0281, ADR 1362)*
 
 **std.fs.10** — `metadata(path str) Metadata ! IoError` returns
 `struct Metadata { size int, modified_ms int, is_dir bool }`: the size in
@@ -1653,7 +1663,8 @@ and returns `struct Response { status int, headers Map[str, str], body str }`:
 the status code, the headers with names in lowercase in the order they
 arrived (a repeated header's values joined with `, `), and the body as
 text, with bytes that aren't UTF-8 as U+FFFD. A response with any status is
-a success; only a request that gets no response fails. Redirects (`301`,
+a success; only a request that gets no response fails. A host name is
+found without regard to the case of its letters. Redirects (`301`,
 `302`, `303`, `307`, `308` with a `Location`) are followed, at most five.
 Connecting, and each read and write, time out after 30 seconds.
 *(ADR 0283)*
@@ -1802,8 +1813,10 @@ handle are used from one task at a time (`Server.accept` excepted). After
 and runs the TLS 1.3 handshake of `std.net.5` for `host`, with the same
 certificate rules, and returns a `Conn` that reads and writes the
 decrypted stream. Failures are kind `tls`, or the transport's kind during
-the handshake. The server side is `serve_tls` and `listen_tls`
-(`std.net.46`). *(ADR 0421, ADR 0360, ADR 1237)*
+the handshake. Closing a TLS connection, on either side, first sends the
+`close_notify` alert (RFC 8446, 6.1), so the peer can tell the end of the
+stream from a cut connection. The server side is `serve_tls` and `listen_tls`
+(`std.net.46`). *(ADR 0421, ADR 0360, ADR 1237, ADR 1367)*
 
 **std.net.14** — Serving needs a capability of its own. `serve` and
 `listen` have the effects `net`, `net.serve` and `io`; every other `std.net`
@@ -4144,8 +4157,8 @@ order. Keys and values are JSON-escaped. *(ADR 1228)*
 **std.log.6** — `log.fields(map)` gives a `Logger` that adds `map` to every line
 before any per-call fields; `l.fields(more)` gives a copy that also carries
 `more` (a repeated key takes the new value). A `Logger` has `debug`, `info`,
-`warn`, `err`, `info_kv` and `err_kv`, filtered and formatted as the functions
-above. *(ADR 1228)*
+`warn`, `err`, `debug_kv`, `info_kv`, `warn_kv` and `err_kv`, filtered and
+formatted as the functions above. *(ADR 1228, ADR 1357)*
 
 **std.log.7** — `log.to_file(path) Logger ! fs.IoError` creates `path` if
 needed and gives a `Logger` that appends each line to it, in either format, and
