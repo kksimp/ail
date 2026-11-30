@@ -294,6 +294,26 @@ fn main() !
 
 ## Cancellation
 
+
+**conc.task.11** — *(experimental)* `task.stack_left() int` is the number of bytes of native stack the calling thread
+has left: the distance from its stack pointer to the end of its stack. The main thread's stack ends at its size limit
+less the runtime's reserve, a worker's at the bottom of its own stack, and it is right in a task and out of one, and
+before and after the first task starts. It reads no state a task could change, so it has no effect. A recursive
+interpreter compares it with the most one call of its own needs and raises its own error before the runtime's stack
+check, or the guard page, ends the program. *(ADR 1374)*
+
+```ail rules=conc.task.11
+fn depth(n int) int
+    if task.stack_left() < 65536
+        return n
+    depth(n + 1)
+
+fn main()
+    start := task.stack_left()
+    print(start > 65536)                    # true
+    print(depth(0) > 100)                   # true
+    print(task.stack_left() > start - 4096) # true: back where it was
+
 **conc.cancel.1** — `t.cancel()` asks task `t` to stop, and `g.cancel()`
 asks every task of group `g` to stop, including tasks added to it later.
 A task started by a cancelled task starts cancelled. Cancelling doesn't end

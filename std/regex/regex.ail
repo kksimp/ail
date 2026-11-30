@@ -2157,6 +2157,38 @@ fn m_captures(re Regex, text str) Captures?
             named[re.names[k]] = t
     Captures(start: vm.res[0], end: vm.res[1], groups: groups, named: named)
 
+## `captures_at` (std.regex.28): `m_captures` from character `from`, the whole
+## text in view, so `^` and `\b` see what lies before it. The
+## positions are those of the whole text. `from` outside 0..=len is none.
+fn m_captures_at(re Regex, text str, from int) Captures?
+    cs := text.chars()
+    if from < 0 or from > cs.len()
+        return none
+    mut vm := new_vm(re, 2 * re.groups)
+    if not exec(re, cs, from, false, mut vm)
+        return none
+    mut groups := List[str?]()
+    for g in 0..re.groups
+        if vm.res[2 * g] >= 0
+            groups.push(cut(text, cs, vm.res[2 * g], vm.res[2 * g + 1]))
+        else
+            groups.push(none)
+    mut named := Map[str, str]()
+    for k in 0..re.names.len()
+        if t := groups[re.name_ix[k]]
+            named[re.names[k]] = t
+    Captures(start: vm.res[0], end: vm.res[1], groups: groups, named: named)
+
+## `find_at` (std.regex.29): `m_find` from character `from`, as `m_captures_at`.
+fn m_find_at(re Regex, text str, from int) Match?
+    cs := text.chars()
+    if from < 0 or from > cs.len()
+        return none
+    mut vm := new_vm(re, 2)
+    if not exec(re, cs, from, false, mut vm)
+        return none
+    Match(start: vm.res[0], end: vm.res[1], text: cut(text, cs, vm.res[0], vm.res[1]))
+
 fn m_find_all(re Regex, text str) List[Match]
     cs := text.chars()
     mut vm := new_vm(re, 2)
@@ -2391,3 +2423,14 @@ pub fn Regex.replace_first(self, text str, rep str) str
 
 pub fn Regex.split(self, text str) List[str]
     m_split(ready(self), text)
+
+## The first match that starts at character `from` or later, with its groups
+## (std.regex.28). Positions count from the start of `text`, and what lies
+## before `from` stays in view for `^` and `\b`, so a tokenizer
+## reads on from where its last match ended without cutting the text.
+pub fn Regex.captures_at(self, text str, from int) Captures?
+    m_captures_at(ready(self), text, from)
+
+## The first match that starts at character `from` or later (std.regex.29).
+pub fn Regex.find_at(self, text str, from int) Match?
+    m_find_at(ready(self), text, from)

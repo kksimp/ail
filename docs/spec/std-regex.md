@@ -352,6 +352,28 @@ fn main() !
 searched by scanning for that literal first. The matches and groups are the ones of `std.regex.4`; only the time
 changes. *(ADR 1263)*
 
+**std.regex.28** — *(experimental)* `re.captures_at(text, from int)` is `re.captures(text)` for the first match that starts at character
+`from` or later, as a `Captures?`; `re.find_at(text, from)` (**std.regex.29**) is the same for `find`, as a `Match?`. Positions
+count from the start of `text`, not from `from`, and the whole text stays in view: `^` matches only at 0, and `\b` and the
+other assertions see the characters before `from`, so a tokenizer reads on from where its last match ended, as a JavaScript
+`lastIndex` does, with no `text.slice(from)` to copy. A `from` outside `0..=text.len()` gives `none`. They are methods only, with
+no `regex.captures_at` function (`std.regex.25`). Each call reads the text once; a loop over a long text that must not
+read it again takes `find_all`. *(ADR 1374)*
+
+```ail rules=std.regex.28,std.regex.29
+use std.regex
+
+fn main() !
+    re := regex.compile(r"\d+")?
+    text := "ab12cd34"
+    print(re.find_at(text, 4))                  # regex.Match(start: 6, end: 8, text: "34")
+    c := re.captures_at(text, 3) else return
+    print("{c.start} {c.end}")                  # 3 4
+    print(re.find_at(text, 8))                  # none
+    print(re.find_at(text, 99))                 # none
+    print(regex.compile(r"^a")?.find_at(text, 1))  # none: `^` is the start of the text
+```
+
 ```ail rules=std.regex.27
 use std.regex
 
