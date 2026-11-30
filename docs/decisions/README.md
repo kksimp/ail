@@ -1175,6 +1175,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1396](1396-gpu-prefill-fused-product.md) | A fused product and fold kernel for batched prefill: tried, 3 to 5 times slower, dropped *(delegated)* | Rejected | 2026-11-30 |
 | [1407](1407-std-jpeg-scaled.md) | Scaled JPEG decode: `jpeg.decode_scaled` at 1/2, 1/4, 1/8, equal to libjpeg-turbo *(delegated)* | Accepted | 2026-11-30 |
 | [1406](1406-lenient-png-inflate.md) | Lenient PNG and DEFLATE decoding for web data: `png.decode_lenient`, `compress.inflate_lenient`, `compress.unzlib_lenient` *(delegated)* | Accepted | 2026-11-30 |
+| [1408](1408-std-image-avif-info.md) | `std.image.avif`: the AVIF container (size, depth, chroma, alpha) without a pixel decoder *(delegated)* | Accepted | 2026-11-30 |
 | [1397](1397-std-gc-hint-and-stats.md) | `std.gc`: `gc.hint()` collects when half the goal is allocated, `gc.stats()` counts collections and pauses *(delegated)* | Accepted | 2026-11-30 |
 | [1398](1398-std-once-constants.md) | `std.once`: process-wide `int` constants set once, `once.get` readable inside `par` *(delegated)* | Accepted | 2026-11-30 |
 | [1403](1403-lane-mixer-vector-forms.md) | Vector forms of the mixer lane operations: `lalu`, and `List[u8]` loads and stores of an `I16x16` *(delegated)* | Accepted | 2026-11-30 |
