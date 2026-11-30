@@ -1,11 +1,10 @@
-# TBD. Scaled JPEG decode: `jpeg.decode_scaled`
+# 1407. Scaled JPEG decode: `jpeg.decode_scaled`
 
 - **Status:** Accepted
 - **Date:** 2026-11-30
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 17 — Standard library
-- **Spec rules:** std.jpeg.TBD
-- **Number:** the integrator assigns it; rename this file and the links when it does.
+- **Spec rules:** std.jpeg.7
 
 ## Context
 

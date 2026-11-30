@@ -50,13 +50,13 @@ fn sample() bytes
     return bytes.from_hex("ffd8ffdb00430001010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101ffc0000b080001000201011100ffc40014000100000000000000000000000000000009ffc4001a1000010501000000000000000000000000080006073878b7ffda0008010100003f0068021a5c21e5f8079434d7ffd9") else b""
 ```
 
-**std.jpeg.TBD** — `decode_scaled(data bytes, denom int) image.Image ! JpegError` decodes at 1/`denom` of the size, `denom` 1, 2, 4 or 8
+**std.jpeg.7** — `decode_scaled(data bytes, denom int) image.Image ! JpegError` decodes at 1/`denom` of the size, `denom` 1, 2, 4 or 8
 (any other value fails with `Unsupported`). The IDCT itself is scaled, so a large picture decodes in a fraction of the
 time and memory of a full decode followed by a downscale. The size is each side divided by `denom`, rounded up. The pixels
 equal libjpeg-turbo's with `scale_num = 1`, `scale_denom = denom` byte for byte: libjpeg's reduced 4x4, 2x2 and 1x1 inverse
 DCTs (`jidctred.c`), subsampled components decoded at a larger DCT size where the sampling allows so they need no upsampling
 (`jdmaster.c`), and fancy upsampling only when the scale is above 1/8. `denom` 1 is `decode`. The orientation is not applied;
-turn the result with `orient`. *(ADR TBD)*
+turn the result with `orient`. *(ADR 1407)*
 
 **std.jpeg.4** — `decode_upright(data bytes) image.Image ! JpegError` decodes like `decode` and then applies the EXIF
 orientation with `orient`, giving the picture as a photo viewer shows it. *(ADR 1301)*
