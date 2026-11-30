@@ -147,16 +147,11 @@ kernel void fold_u4i8(FQ_PARAMS, constant int &rb [[buffer(21)]], constant int &
 // Q4_0 (modes 2 and 3): `groups` blocks of 18 bytes a row; `sc` is the weight buffer (the scale is the block's first half).
 kernel void fold_q4_0(FQ_PARAMS, FQ_ARGS) {
     FQ_FOLD(
-        threadgroup ushort stg[32 * 9];
         uint wv[4];
-        {
-            int cnt = groups - g0 < 32 ? groups - g0 : 32;
-            device const ushort *base = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g0)) * 18ul);
-            for (int i = int(lid); i < cnt * 9; i += 32)
-                stg[i] = base[i];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (g < groups) {
+            device const ushort *wp = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g)) * 18ul + 2ul);
             for (uint k = 0; k < 4u; k++)
-                wv[k] = uint(stg[int(lid) * 9 + 1 + 2 * int(k)]) | (uint(stg[int(lid) * 9 + 2 + 2 * int(k)]) << 16);
+                wv[k] = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);
         },
         a0 = fq_q40(wv, x0, uint(g), uint(lanes), uint(lane));
         if (mode == 2) {
@@ -169,16 +164,11 @@ kernel void fold_q4_0(FQ_PARAMS, FQ_ARGS) {
 // Q8_0 (modes 2 and 3): blocks of 34 bytes.
 kernel void fold_q8_0(FQ_PARAMS, FQ_ARGS) {
     FQ_FOLD(
-        threadgroup ushort stg[32 * 17];
         uint wv[8];
-        {
-            int cnt = groups - g0 < 32 ? groups - g0 : 32;
-            device const ushort *base = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g0)) * 34ul);
-            for (int i = int(lid); i < cnt * 17; i += 32)
-                stg[i] = base[i];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (g < groups) {
+            device const ushort *wp = (device const ushort *)(w + (ulong(row + r0) * ulong(groups) + ulong(g)) * 34ul + 2ul);
             for (uint k = 0; k < 8u; k++)
-                wv[k] = uint(stg[int(lid) * 17 + 1 + 2 * int(k)]) | (uint(stg[int(lid) * 17 + 2 + 2 * int(k)]) << 16);
+                wv[k] = uint(wp[2u * k]) | (uint(wp[2u * k + 1u]) << 16);
         },
         a0 = fq_q80(wv, x0, uint(g), uint(lanes), uint(lane));
         if (mode == 2) {
@@ -193,7 +183,6 @@ kernel void fold_q8_0(FQ_PARAMS, FQ_ARGS) {
 // partials in `pa` and `pb`; then thread `u` (u < 4 * lanes) adds the 8 partials of (lane `u / 4`, block `u % 4`), exactly
 // (they are integers), and forms the term. The terms are added by thread `l` in block order, as in FQ_FOLD.
 kernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) {
-    threadgroup uint stg[4 * 36];
     threadgroup int pa[32 * 16];
     threadgroup int pb[32 * 16];
     threadgroup float terms[4 * 16];
@@ -203,18 +192,13 @@ kernel void fold_q4_k(FQ_PARAMS, FQ_ARGS) {
         int gt = g0 + int(lid) / 8;
         uint ws[3];
         uint wq[8];
-        {
-            int cnt = groups - g0 < 4 ? groups - g0 : 4;
-            device const uint *base = (device const uint *)(w + (ulong(row + r0) * ulong(groups) + ulong(g0)) * 144ul);
-            for (int i = int(lid); i < cnt * 36; i += 32)
-                stg[i] = base[i];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (gt < groups) {
+            device const uint *wu = (device const uint *)(w + (ulong(row + r0) * ulong(groups) + ulong(gt)) * 144ul);
             uint j = uint(lid) & 7u;
-            int o = (int(lid) / 8) * 36;
             for (uint k = 0; k < 3u; k++)
-                ws[k] = stg[o + 1 + int(k)];
+                ws[k] = wu[1u + k];
             for (uint k = 0; k < 8u; k++)
-                wq[k] = stg[o + 4 + int((j >> 1) * 8u + k)];
+                wq[k] = wu[4u + (j >> 1) * 8u + k];
         }
         for (int lane = 0; lane < lanes; lane++) {
             int pi = 0;
