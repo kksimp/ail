@@ -1,0 +1,98 @@
+# type.bytes.49 (ADR 1411): `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` against the loops they replace.
+
+struct Ref
+    d List[u8]
+    sx List[float]
+
+fn noise(n int, seed int, scale float) List[float]
+    mut x := seed
+    mut xs := List[float]()
+    for i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        v := (((x >> 33) & 65535) - 32768).to_float() / 32768.0 * scale
+        xs.push(if i % 37 == 5 then 0.0 else v)
+    xs
+
+fn ref_planes(x List[float], group int) Ref
+    lim := 33554431 / 15 - group / 2
+    mut a := List[u8]()
+    mut b := List[u8]()
+    mut c := List[u8]()
+    mut sx := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut sa := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+        s := if sa > 0.0 then sa / lim.to_float() else 1.0
+        inv := 1.0 / s
+        sx.push(s)
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                xi := (x[j] * inv).round().to_int()
+                d0 := ((xi + 128) & 255) - 128
+                r1 := (xi - d0) >> 8
+                d1 := ((r1 + 128) & 255) - 128
+                d2 := (r1 - d1) >> 8
+                a.push((d0 & 255).to_u8())
+                b.push((d1 & 255).to_u8())
+                c.push((d2 & 255).to_u8())
+                j += 2
+        g += group
+    a.extend(b)
+    a.extend(c)
+    Ref(d: a, sx: sx)
+
+fn ref_i8(x List[float], group int) Ref
+    mut a := List[u8]()
+    mut sx := List[float]()
+    mut cx := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut mx := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            mx = mx.max(x[j].abs())
+            sum += x[j]
+        s := if mx > 0.0 then mx / 127.0 else 1.0
+        inv := 1.0 / s
+        sx.push(s)
+        mut si := 0
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                xi := (x[j] * inv).round().to_int()
+                si += xi
+                a.push((xi & 255).to_u8())
+                j += 2
+        cx.push(7.5 * (sum - s * si.to_float()))
+        g += group
+    sx.extend(cx)
+    Ref(d: a, sx: sx)
+
+fn differ(got bytes, gs List[float], want Ref) int
+    mut bad := 0
+    if got.len() != want.d.len() or gs.len() != want.sx.len()
+        return 1
+    for i in 0..got.len()
+        if got.u8(i) != want.d[i].to_int()
+            bad += 1
+    for i in 0..gs.len()
+        if gs[i] != want.sx[i]
+            bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    mut sx := List[float]()
+    for group in [2, 4, 16, 32, 64, 128]
+        for groups in [0, 1, 3, 24]
+            for scale in [0.0, 1e-3, 1.0, 5e4]
+                x := noise(group * groups, group + groups, scale)
+                mut sa := List[float]()
+                pa := sa.pack_planes(x, group)
+                bad += differ(pa, sa, ref_planes(x, group))
+                pb := sx.pack_i8(x, group)
+                bad += differ(pb, sx, ref_i8(x, group))
+    print("bad {bad}")
