@@ -1155,3 +1155,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1377](1377-net-open-over-http2.md) | `net.open` offers HTTP/2: the body is the stream's DATA frames read as they arrive, the stream window credited as the program reads, `close` cancels the stream alone (`std.net.90`-`92`) *(delegated)* | Accepted | 2026-11-30 |
 | [1381](1381-list-u8-copy-forward.md) | `xs.copy_forward(from, to, n)` on a `List[u8]`: the LZ match copy, forward byte order, in words (`type.bytes.45`) *(delegated)* | Accepted | 2026-11-29 |
 | [1382](1382-list-u8-reads-and-common-prefix.md) | The binary reads of `bytes` on a `List[u8]` (`type.bytes.15`) and `xs.common_prefix(a, b, limit)`, the match length in words (`type.bytes.46`) *(delegated)* | Accepted | 2026-11-29 |
+| [1383](1383-zeroed-list-comprehension.md) | `[0 for _ in 0..n]` and the other zero comprehensions are one zeroed allocation (`rt.list_zeroed`) *(delegated)* | Accepted | 2026-11-29 |
