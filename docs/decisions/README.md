@@ -1159,3 +1159,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1382](1382-list-u8-reads-and-common-prefix.md) | The binary reads of `bytes` on a `List[u8]` (`type.bytes.15`) and `xs.common_prefix(a, b, limit)`, the match length in words (`type.bytes.46`) *(delegated)* | Accepted | 2026-11-29 |
 | [1383](1383-zeroed-list-comprehension.md) | `[0 for _ in 0..n]` and the other zero comprehensions are one zeroed allocation (`rt.list_zeroed`) *(delegated)* | Accepted | 2026-11-29 |
 | [1384](1384-loop-stop-points-for-the-collector.md) | Loops are stop points for the collector: a compare and a not-taken branch per loop turn in programs that may start threads, slow path out of line (`mem.gc.2`, #1732) *(delegated)* | Accepted | 2026-11-29 |
+| [1396](1396-gpu-prefill-fused-product.md) | A fused product and fold kernel for batched prefill, no integer sums in memory *(delegated)* | Accepted | 2026-11-30 |

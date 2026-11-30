@@ -144,10 +144,92 @@ kernel void fold_tok_f32(
         long v = long(sums[at]);
         if (planes == 3) v += 256 * long(sums[ntok + at]) + 65536 * long(sums[2 * ntok + at]);
         float fv = float(v);
-        float term = s * sxg * fv + b * xs[lane * groups + g];
+        // One digit is mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with the correction `cx` 0 (fold32.h).
+        float term = planes == 1 ? s * (sxg * fv + 0.0f) + b * xs[lane * groups + g] : s * sxg * fv + b * xs[lane * groups + g];
         acc = acc + term;
     }
     out[lane * rows + row] = hasb != 0 ? acc + bias[row] : acc;
+}
+
+// ---- std.gpu.42: the product and the fold of `ntok` tokens in one kernel, with no integer sums in memory: for each (row, token)
+// the `f32` that `u4i8` then `fold_tok_f32` give, bit for bit (the integer sums are exact in any order, the terms are formed
+// by the same expressions and added in group order from 0.0f, the bias after the sum). One threadgroup of 32 threads is one
+// row and a block of at most 16 tokens, so the weights of a row are read once for the 16 tokens; thread `t` of a round forms
+// the term of group `g0 + t` for each token in turn and the first threads add the 32 terms of a token. The activations are
+// those of `pack_tok_f32` (`planes * ntok` lanes, plane-major). Buffers: 0 weights (rows of `rb` bytes, groups of `gb`), 1
+// activations, 2 `sc`, 3 `bi`, 4 `sx`, 5 `xs`, 6 `bias`, 7 `out` (token-major).
+static inline int pf_u4i8(device const uint *wp, device const uint *xt, uint c0, uint gb, uint tw, uint lane) {
+    int total = 0;
+    for (uint k = 0; k < gb / 4u; k++) {
+        uint wv = wp[k];
+        uint xl = xt[(c0 / 4u + k) * tw + lane];
+        uint xh = xt[(c0 / 4u + gb / 4u + k) * tw + lane];
+        for (uint j = 0; j < 4u; j++) {
+            int a = int((xl >> (8u * j)) & 255u);
+            int b = int((xh >> (8u * j)) & 255u);
+            a = a >= 128 ? a - 256 : a;
+            b = b >= 128 ? b - 256 : b;
+            total += int((wv >> (8u * j)) & 15u) * a + int((wv >> (8u * j + 4u)) & 15u) * b;
+        }
+    }
+    return total;
+}
+
+kernel void prod_tok_u4i8_f32(
+    device const uchar *w [[buffer(0)]],
+    device const uint *xt [[buffer(1)]],
+    device const ushort *sc [[buffer(2)]],
+    device const ushort *bi [[buffer(3)]],
+    device const float *sx [[buffer(4)]],
+    device const float *xs [[buffer(5)]],
+    device const float *bias [[buffer(6)]],
+    device float *out [[buffer(7)]],
+    constant int &groups [[buffer(8)]],
+    constant int &ntok [[buffer(9)]],
+    constant int &rows [[buffer(10)]],
+    constant int &hasb [[buffer(11)]],
+    constant int &sfmt [[buffer(12)]],
+    constant int &planes [[buffer(13)]],
+    constant int &rb [[buffer(14)]],
+    constant int &gb [[buffer(15)]],
+    OPS_ARGS)
+{
+    threadgroup float terms[32 * 16];
+    int nlb = (ntok + 15) / 16;
+    int row = int(gid) / nlb;
+    int lane0 = (int(gid) % nlb) * 16;
+    int lanes = ntok - lane0 < 16 ? ntok - lane0 : 16;
+    uint tw = uint(planes * ntok);
+    float acc = 0.0f;
+    for (int g0 = 0; g0 < groups; g0 += 32) {
+        int g = g0 + int(lid);
+        for (int l = 0; l < lanes; l++) {
+            float term = 0.0f;
+            if (g < groups) {
+                device const uint *wp = (device const uint *)(w + ulong(row) * ulong(rb) + ulong(g) * ulong(gb));
+                uint c0 = uint(g) * 2u * uint(gb);
+                int t = lane0 + l;
+                long v = long(pf_u4i8(wp, xt, c0, uint(gb), tw, uint(t)));
+                if (planes == 3)
+                    v += 256 * long(pf_u4i8(wp, xt, c0, uint(gb), tw, uint(ntok + t)))
+                        + 65536 * long(pf_u4i8(wp, xt, c0, uint(gb), tw, uint(2 * ntok + t)));
+                float s = e32_scale(sc[row * groups + g], sfmt);
+                float b = e32_scale(bi[row * groups + g], sfmt);
+                float sxg = sx[t * groups + g];
+                term = planes == 1 ? s * (sxg * float(v) + 0.0f) + b * xs[t * groups + g] : s * sxg * float(v) + b * xs[t * groups + g];
+            }
+            terms[l * 32 + int(lid)] = term;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(lid) < lanes) {
+            int cnt = groups - g0 < 32 ? groups - g0 : 32;
+            for (int k = 0; k < cnt; k++)
+                acc = acc + terms[int(lid) * 32 + k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (int(lid) < lanes)
+        out[(lane0 + int(lid)) * rows + row] = hasb != 0 ? acc + bias[row] : acc;
 }
 
 // ---- std.gpu.30: RoPE of the first `heads` heads of each token of a batch (the q and k heads of a stacked product, rows of
