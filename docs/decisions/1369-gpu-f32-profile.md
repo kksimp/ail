@@ -58,6 +58,13 @@ GMAC/s is close to what the memory can deliver. One digit changes the numbers of
 every product's input), so it is offered and measured, not the default; its accuracy on a real model is not measured yet.
 `layer.ail token POS LAYERS plain|fused|fused1` times the three forms.
 
+**Second token run (2026-11-30, 730f0d63, the Mac under load 5 to 7).** All three forms give the CPU's bits. Position 255:
+plain 89.0 ms, fused 103.5 ms, fused with one digit 73.0 ms (13.7 tokens a second). Fewer dispatches did not make the token
+faster, so the time is in the work of a few kernels, not in the count: the one-digit product still took 40 ms for its 113
+dispatches where 1.5 GMAC at the measured rate would be 12. `layer.ail token` therefore also prints what each op costs inside
+the one command buffer (the token without that op's dispatches) and the slowest single dispatches. `rope_qkv` joins the
+fused jobs (16 dispatches a layer), and `rms_pack` takes its factor from `rms32_k` of `fold32.h`.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

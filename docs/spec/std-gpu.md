@@ -338,8 +338,9 @@ the separate jobs: `k32.rms_pack(x, w, xt, sx, xs, n, eps, group, planes)` is `O
 output, which is not stored; `k32.swiglu_pack(gu, xt, sx, xs, n, group, planes)` is `swiglu_at` then the packing;
 `k32.attn_sum_pack(scratch, xt, sx, xs, n, heads, hd, maxn, group, planes)` replaces the last job of `Ops32.attn_fast` and
 packs the attention's output; `k32.fold_rows(sums, sc, bi, sx, xs, bias, res, out, rows, groups, planes, has_bias, has_res)`
-is mode 0 of `Ops32.fold` with one thread a row, then `+ bias[row]` and `res[row] +` where asked. `group` is at most 64 in
-these. `planes` 3 is the packing of `std.gpu.20` (a product with `tw` 4). `planes` 1 packs one digit from -127 to 127 for
+is mode 0 of `Ops32.fold` with one thread a row, then `+ bias[row]` and `res[row] +` where asked. `k32.rope_qkv(qkv, cs, sn, kc, vc, heads, nkv, hd, pos)` is
+`Ops32.rope` over the q of a stacked output and `Ops32.rope_kv` over its k and v in one job. `group` is at most 64 and an
+RMSNorm's `n` at most 4096 in these. `planes` 3 is the packing of `std.gpu.20` (a product with `tw` 4). `planes` 1 packs one digit from -127 to 127 for
 a product with `tw` 1: `sx[g]` is the group's largest magnitude over 127 (1.0 when that is zero), `xt` holds one byte an
 input, and the product costs a third of the integer work at 8 bits an activation in place of 24. *(ADR 1369)*
 
