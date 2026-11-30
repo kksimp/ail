@@ -1175,3 +1175,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1396](1396-gpu-prefill-fused-product.md) | A fused product and fold kernel for batched prefill: tried, 3 to 5 times slower, dropped *(delegated)* | Rejected | 2026-11-30 |
 | [1397](1397-std-gc-hint-and-stats.md) | `std.gc`: `gc.hint()` collects when half the goal is allocated, `gc.stats()` counts collections and pauses *(delegated)* | Accepted | 2026-11-30 |
 | [1398](1398-std-once-constants.md) | `std.once`: process-wide `int` constants set once, `once.get` readable inside `par` *(delegated)* | Accepted | 2026-11-30 |
+| [1415](1415-a64-register-blocked-f32-matmul.md) | `Tensor[f32].matmul`: a register-blocked ARM64 kernel, same bits *(delegated)* | Accepted | 2026-11-30 |
