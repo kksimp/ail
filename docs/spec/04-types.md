@@ -2009,7 +2009,14 @@ print(xs.index_of("b")) # 1
 - `xs.extend(ys)` appends the elements of the `List[T]` `ys`. Receiver
   `mut self`.
 - `xs.clear()` removes every element and `xs.reverse()` reverses in place.
-  Receivers are `mut self`.
+  Receivers are `mut self`. `clear` keeps the list's storage, so a list
+  emptied and filled again does not allocate while it stays within its
+  capacity.
+- `xs.reserve(n)` makes room for `n` more elements, so the next `n` pushes do
+  not grow the list. It changes neither the elements nor the length; an `n`
+  of 0 or less does nothing, and the room made for one call is limited (an
+  implementation MAY make less than `n` for a very large `n`; a push still
+  grows the list). Receiver `mut self`.
 - `xs.first()` returns the first element as a `T?`, or `none` if empty.
 
 `insert` traps unless `0 <= i <= xs.len()` and `remove_at` traps unless
