@@ -48,3 +48,7 @@ compiled into the pipeline by `fused_*_sized_pipeline`, because a dispatch pays 
 (2 KB against 16 KB took a layer kernel from 45 to 133 ms). A staged copy of the weights through threadgroup memory was
 slower and was reverted. `fused_*_default_rpt(lanes)` give the measured choices. Q4_K at 8 lanes stays on the two-job form
 unless rpt 1 is wanted (a tie).
+
+Rerun with the cheaper dispatch (kksimp/ail 3d3da161; mlp / head, microseconds): u4i8 1 lane rpt 1, 2, 4: 208/2909, 190/2642,
+219/2523 (block + fold 249/3462), so the default at 1 lane is rpt 2; Q4_K 1 lane: 231/3533, 240/3133, 202/2799 (212/2851) and
+8 lanes rpt 1 1207/19770 (1362/19971); Q4_0 and Q8_0 as above, 1 lane rpt 4.
