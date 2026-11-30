@@ -150,9 +150,9 @@ Landed since 0.2.0:
 
 - **Windows:** the `collatz` slowdown with default threads is fixed ([benchmark-gaps](design/benchmark-gaps.md)).
 - **Agents:** more first-draft mistakes are certain fixes or card lines (ADRs 1173, 1175, 1202, 1203, 1206, 1211); the public corpus of correct programs and mistake/fix pairs is in `corpus/` (ADR 1174); `ail ask NAME`, `ail eval`, `ail mv`, the edit oracle and affected tests inside `ail check` (ADRs 1177, 1184, 1196, 1189, 1190).
-- **Standard library:** 59 new import paths, all experimental in 0.3 (ADR 1305), among them a TLS 1.3 server (ADR 1237), an HTTP/2 server and gRPC (ADRs 1285, 1286), an embedded SQL database (ADR 1207) and database clients.
+- **Standard library:** 62 new import paths, all experimental in 0.3 (ADR 1305), among them a TLS 1.3 server (ADR 1237), an HTTP/2 server and gRPC (ADRs 1285, 1286), an embedded SQL database (ADR 1207) and database clients.
 - **Numeric kernels:** exact integer dot products on `bytes` for quantized weights (ADRs 1324, 1326, 1333, 1336, 1344), `std.lane` byte lanes (ADR 1332) and float `dot` and `mul_add` (ADR 1316).
-- **Hardware:** GPU compute, step 1: the Metal host and `--accel` offload of parallel comprehensions on macOS (ADRs 1319, 1322).
+- **Hardware:** GPU compute, step 1: the Metal host and `--accel` offload of parallel comprehensions on macOS (ADRs 1319, 1322); integer kernels for quantized weights on Metal and, on Linux, on Vulkan with SPIR-V the module builds itself (ADRs 1349, 1352, 1354, 1364).
 - **Runtime:** an adaptive heap goal with pages returned to the system (ADR 1187), parallel regions that learn their cost (ADR 1317), descriptor file handles (ADR 1341).
 
 Still planned, not in 0.3 unless a later line of status.md says so:
