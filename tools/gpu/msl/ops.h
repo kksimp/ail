@@ -38,10 +38,14 @@ kernel void rms_f64(
     threadgroup sf_u64 part[16];
     threadgroup sf_u64 kk[1];
     int body = (n / 16) * 16;
+    // The products x[j] * x[j] are independent: all threads make them (in `y`, which the last loop overwrites), and
+    // only the additions, whose order is the CPU's, are serial.
+    for (int j = int(lid); j < n; j += 64) y[j] = sf_mul(x[j], x[j]);
+    threadgroup_barrier(mem_flags::mem_device);
     if (mode == 1) {
         if (lid < 16) {
             sf_u64 acc = 0ul;
-            for (int j = int(lid); j < body; j += 16) acc = sf_add(acc, sf_mul(x[j], x[j]));
+            for (int j = int(lid); j < body; j += 16) acc = sf_add(acc, y[j]);
             part[lid] = acc;
         }
     }
@@ -52,16 +56,16 @@ kernel void rms_f64(
             sf_u64 loc[16];
             for (int l = 0; l < 16; l++) loc[l] = part[l];
             ss = ops_halve16(loc);
-            for (int j = body; j < n; j++) ss = sf_add(ss, sf_mul(x[j], x[j]));
+            for (int j = body; j < n; j++) ss = sf_add(ss, y[j]);
         } else {
             ss = 0ul;
-            for (int j = 0; j < n; j++) ss = sf_add(ss, sf_mul(x[j], x[j]));
+            for (int j = 0; j < n; j++) ss = sf_add(ss, y[j]);
         }
         sf_u64 nf = sf_from_i64(sf_i64(n));
         sf_u64 m = sf_add(sf_div(ss, nf), ops_f64(uint(eps_lo), uint(eps_hi)));
         kk[0] = sf_div(SF_ONE, sf_sqrt(m));
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
     sf_u64 k = kk[0];
     for (int j = int(lid); j < n; j += 64) y[j] = sf_mul(sf_mul(x[j], k), w[j]);
 }
@@ -285,4 +289,129 @@ kernel void fold_f64(
         acc = sf_add(acc, term);
     }
     out[i] = acc;
+}
+
+// ---- Attention in four passes with many more threads (the same numbers as `attn_f16`, which stays as the one-kernel
+// reference): scores, softmax, block dots, block sums. `sc` holds, a head after a head, `maxn` weights and then
+// `hd * nb` block dots (nb = (maxn + 15) / 16), so its size is heads * (maxn + hd * nb) doubles.
+
+// Pass 1: score[h][t]. A threadgroup of 64 threads is 4 positions of 16 lanes; lane l adds the products j = l, l + 16, ...
+// below 16 * (hd / 16) in order, and the first lane of a position halves, adds the tail and multiplies by the scale.
+// Dispatch heads * ((n + 3) / 4) threadgroups of 64.
+kernel void attn_scores_f16(
+    device const sf_u64 *q [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device sf_u64 *sc [[buffer(2)]],
+    constant int &n [[buffer(3)]],
+    constant int &nkv [[buffer(4)]],
+    constant int &rep [[buffer(5)]],
+    constant int &hd [[buffer(6)]],
+    constant int &maxn [[buffer(7)]],
+    constant int &scale_lo [[buffer(8)]],
+    constant int &scale_hi [[buffer(9)]],
+    OPS_ARGS)
+{
+    threadgroup sf_u64 tp[64];
+    int blocks = (n + 3) / 4;
+    int h = int(gid) / blocks;
+    int t = (int(gid) % blocks) * 4 + int(lid) / 16;
+    int l = int(lid) % 16;
+    int kvh = h / rep;
+    int body = (hd / 16) * 16;
+    sf_u64 acc = 0ul;
+    if (t < n) {
+        device const ushort *kp = kc + (t * nkv + kvh) * hd;
+        device const sf_u64 *qh = q + h * hd;
+        for (int j = l; j < body; j += 16) acc = sf_add(acc, sf_mul(qh[j], sf_from_f16(kp[j])));
+    }
+    tp[lid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (l == 0 && t < n) {
+        sf_u64 p[16];
+        for (int k = 0; k < 16; k++) p[k] = tp[lid + k];
+        sf_u64 r = body > 0 ? ops_halve16(p) : 0ul;
+        device const ushort *kp = kc + (t * nkv + kvh) * hd;
+        device const sf_u64 *qh = q + h * hd;
+        for (int j = body; j < hd; j++) r = sf_add(r, sf_mul(qh[j], sf_from_f16(kp[j])));
+        sc[h * (maxn + hd * ((maxn + 15) / 16)) + t] = sf_mul(r, ops_f64(uint(scale_lo), uint(scale_hi)));
+    }
+}
+
+// Pass 2: weights in place. One threadgroup of 64 a head: the maximum (any order), exp(score - max) in parallel, the sum
+// added in order by one thread, the division in parallel. Dispatch heads threadgroups of 64.
+kernel void attn_softmax_f16(
+    device sf_u64 *sc [[buffer(0)]],
+    constant int &n [[buffer(1)]],
+    constant int &hd [[buffer(2)]],
+    constant int &maxn [[buffer(3)]],
+    OPS_ARGS)
+{
+    threadgroup sf_u64 red[64];
+    threadgroup sf_u64 sumbuf[1];
+    device sf_u64 *s = sc + int(gid) * (maxn + hd * ((maxn + 15) / 16));
+    sf_u64 mx = SF_NEG1E300;
+    for (int t = int(lid); t < n; t += 64) if (sf_gt(s[t], mx)) mx = s[t];
+    red[lid] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        for (int l = 1; l < 64; l++) if (sf_gt(red[l], mx)) mx = red[l];
+        red[0] = mx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (int t = int(lid); t < n; t += 64) s[t] = sf_exp(sf_sub(s[t], mx));
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lid == 0) {
+        sf_u64 sum = 0ul;
+        for (int t = 0; t < n; t++) sum = sf_add(sum, s[t]);
+        sumbuf[0] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    sf_u64 sum = sumbuf[0];
+    for (int t = int(lid); t < n; t += 64) s[t] = sf_div(s[t], sum);
+}
+
+// Pass 3: the dot of one block of 16 positions, for (head, feature, block): 16 products, halved. Dispatch
+// heads * hd * nb threads, nb = (n + 15) / 16.
+kernel void attn_blocks_f16(
+    device const ushort *vc [[buffer(0)]],
+    device sf_u64 *sc [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    constant int &nkv [[buffer(3)]],
+    constant int &rep [[buffer(4)]],
+    constant int &hd [[buffer(5)]],
+    constant int &maxn [[buffer(6)]],
+    OPS_ARGS)
+{
+    int nb = (n + 15) / 16;
+    int j = int(i) % nb;
+    int f = (int(i) / nb) % hd;
+    int h = int(i) / (nb * hd);
+    int kvh = h / rep;
+    device sf_u64 *s = sc + h * (maxn + hd * ((maxn + 15) / 16));
+    sf_u64 part[16];
+    for (int l = 0; l < 16; l++) {
+        int t = j * 16 + l;
+        sf_u64 wv = t < n ? s[t] : 0ul;
+        part[l] = sf_add(0ul, sf_mul(wv, t < n ? sf_from_f16(vc[(t * nkv + kvh) * hd + f]) : 0ul));
+    }
+    s[maxn + f * ((maxn + 15) / 16) + j] = ops_halve16(part);
+}
+
+// Pass 4: out[h * hd + f] = the block dots added in order. Dispatch heads * hd threads.
+kernel void attn_sum_f16(
+    device const sf_u64 *sc [[buffer(0)]],
+    device sf_u64 *out [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    constant int &hd [[buffer(3)]],
+    constant int &maxn [[buffer(4)]],
+    OPS_ARGS)
+{
+    int f = int(i) % hd;
+    int h = int(i) / hd;
+    device const sf_u64 *s = sc + h * (maxn + hd * ((maxn + 15) / 16)) + maxn + f * ((maxn + 15) / 16);
+    sf_u64 o = 0ul;
+    int nb = (n + 15) / 16;
+    for (int j = 0; j < nb; j++) o = sf_add(o, s[j]);
+    out[i] = o;
 }
