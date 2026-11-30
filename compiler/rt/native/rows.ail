@@ -35,9 +35,12 @@ fn rows_u4i8_check(
         or r1 * gpr * 2 > bin
         return 2
     n := load64(str_addr(xt))
-    if n != 2 * rb and n != 8 * rb and n != 16 * rb and n != 32 * rb
+    if n != 2 * rb and n != 6 * rb and n != 8 * rb and n != 16 * rb and n != 32 * rb
         return 3
-    tw := n / (2 * rb)
+    # `6 * rb` bytes: the three planes of one token one after the other (ADR 1410), the sums of four lanes, three planes, no `cx`.
+    if n == 6 * rb and load64(list_addr(cx)) != 0
+        return 3
+    tw := if n == 6 * rb then 4 else n / (2 * rb)
     rows_shape(
         tw,
         gpr,
@@ -193,13 +196,16 @@ fn rows_u4i8(
     rbg int,
     span int,
 )
-    rb := rbg.shr(17)
-    g := rbg.bit_and(131071)
+    # Bit 60 of `rbg` says the scales and biases are bfloat16 (`rows_u4i8_bf16`), not half precision.
+    bf := rbg.shr(60) == 1
+    rbm := rbg.bit_and(1152921504606846975)
+    rb := rbm.shr(17)
+    g := rbm.bit_and(131071)
     r0 := span.shr(32)
     r1 := span.bit_and(4294967295)
     rows := r1 - r0
     gpr := rb / g
-    tw := load64(str_addr(xt)) / (2 * rb)
+    tw := if load64(str_addr(xt)) == 6 * rb then 4 else load64(str_addr(xt)) / (2 * rb)
     k := load64(list_addr(sx)) / gpr
     one := load64(list_addr(cx)) != 0
     rows_room(ys, rows * k)
@@ -253,12 +259,12 @@ fn rows_u4i8(
     mut a := r0
     while a < r1
         b := r1.min(a + step)
-        bblock_u4i8(out, w, wo, xt, rbg, a.shl(32).bit_or(b))
+        bblock_u4i8(out, w, wo, xt, rbm, a.shl(32).bit_or(b))
         n := (b - a) * gpr
         scf := load64(list_addr(hf) + 16)
         zf := scf + 8 * n
-        rows_halves(scp + 2 * a * gpr, scf, n)
-        rows_halves(bip + 2 * a * gpr, zf, n)
+        rows_halves(scp + 2 * a * gpr, scf, n, bf)
+        rows_halves(bip + 2 * a * gpr, zf, n, bf)
         yq := list_addr(ys)
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)
@@ -370,13 +376,22 @@ fn vec_fold_mlxk(blk int)
         sc += load64(blk + 104)
         out += kb
 
-## The `n` half-precision numbers at `src` widened to doubles at `dst` (`vec_f16w` for the runs of 8, the rest one at a time).
-fn rows_halves(src int, dst int, n int)
+## The `n` half-precision numbers (bfloat16 when `bf`) at `src` widened to doubles at `dst` (`vec_f16w` or `vec_bf16w` for the runs of 8, the rest one at a time).
+fn rows_halves(src int, dst int, n int, bf bool)
     body := n / 8 * 8
     if body > 0
-        vec_f16w(src, dst, body)
+        if bf
+            vec_bf16w(src, dst, body)
+        else
+            vec_f16w(src, dst, body)
     for i in body..n
-        storef(dst + 8 * i, rows_f16(src + 2 * i))
+        if bf
+            storef(
+                dst + 8 * i,
+                bytes_conv_bf16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256),
+            )
+        else
+            storef(dst + 8 * i, rows_f16(src + 2 * i))
 
 ## Rows `r0..r1` of `nb` blocks of `kind` (0 Q4_0, 1 Q8_0, 2 Q4_K) from byte `wo` of `w`, against `xt`; `sx`, `cx` hold
 ## `k = sx.len() / nb` numbers a block. Q4_0 and Q8_0 with an empty `cx` (three lanes a token):

@@ -79,8 +79,12 @@ the 32-bit product (`vpmulhw`). `a.mulhrs(b)` is `(a * b + 16384) >> 15` (`vpmul
 
 **std.lane.16** — *(experimental)* `wrapping_mul` of two `I16x16` (`vpmullw`) or two `I32x8` (`vpmulld`) keeps the low
 bits of each lane's product. `I32x8.wrapping_sub` and `sat_sub` are as `std.lane.15`. No lane operation traps on
-overflow (`std.lane.6`). Like every body in `std.lane` these are definitions in AIL; the compiler may lower them to one
-instruction, and until it does they are slower (`std.lane.12`). *(ADR 1387)*
+overflow (`std.lane.6`). Like every body in `std.lane` these are definitions in AIL, and the native compiler lowers `mulhi`,
+`wrapping_sub`, `sat_sub` (`I16x16`) and `wrapping_mul` to one instruction (`vpmulhw`, `vpsubw`, `vpsubd`, `vpsubsw`, `vpmullw`,
+`vpmulld`; on ARM64 `sub`, `sqsub`, `mul` and `smull`/`smull2` with `uzp2`), and `I16x16.load_u8` and `store_u8` to one 32-byte
+load or store after a bounds test (a range not wholly inside the list traps, `std.lane.14`). The forms not listed (`mulhrs`,
+`load_ints`, `store_ints`, `I32x8.sat_sub`) stay calls of their AIL bodies and are slower (`std.lane.12`). Every result is the
+bits of the AIL body. *(ADR 1387, ADR 1403)*
 
 ```ail rules=std.lane.14,std.lane.15,std.lane.16
 fn main()
