@@ -688,6 +688,54 @@ fn pv_call_env(f PvFacts, callee ast.FnDecl, args List[ast.Arg]) Map[str, PvBoun
                 env[p.name] = PvBound.CollB(key: k)
     env
 
+## The value a call of `callee` returns, read off its body at the arguments' values `env`
+## (`pv_call_env`): a body of immutable `int` lets and one final `int` expression (or
+## `return`) of literals, parameters, those lets and `+ - * / %`. Each name stands for the
+## value computed from the arguments, so `lane_bound(64, 15, 255)` is a constant and a
+## bounded argument gives a bounded result (contract.prove.2). `none` for any other body.
+@allow("expr.match.3") fn pv_eval_call(f PvFacts, callee ast.FnDecl, env Map[str, PvBound]) PvVal?
+    if not pv_provable(callee) or not pv_ret_int(callee.ret)
+        return none
+    body := callee.body else return none
+    if body.len() == 0
+        return none
+    mut local := env
+    for p in callee.params
+        if p.mutable or p.moved or not pv_int_type(p.ty) or env.get(p.name) == none
+            return none
+    for i in 0..body.len()
+        s := body[i]
+        last := i == body.len() - 1
+        match s
+            Let(name, _, mutable, value, otherwise) =>
+                if mutable or otherwise != none or last
+                    return none
+                cx := PvCtx(direct: false, env: local)
+                if not (pv_is_int(f, value, cx) or pv_lit_only(value))
+                    return none
+                v := pv_value(f, value, cx)
+                local[name] = PvBound.IntB(v: v)
+            Return(value, _) =>
+                e := value else return none
+                if not last
+                    return none
+                return pv_eval_tail(f, e, local)
+            Eval(e) =>
+                if not last
+                    return none
+                return pv_eval_tail(f, e, local)
+            _ => return none
+    none
+
+fn pv_eval_tail(f PvFacts, e ast.Expr, local Map[str, PvBound]) PvVal?
+    cx := PvCtx(direct: false, env: local)
+    if not (pv_is_int(f, e, cx) or pv_lit_only(e))
+        return none
+    mut v := pv_value(f, e, cx)
+    # The call has returned: whether computing the value could trap no longer matters.
+    v.safe = true
+    v
+
 # ---- the walk ----
 
 struct PvProver
@@ -844,7 +892,13 @@ fn PvProver.bind_let(mut self, f PvFacts, name str, mutable bool, value ast.Expr
     if not (pv_is_int(f, value, pv_direct()) or pv_lit_only(value) or from_call)
         return g
     g.ints.add(name)
-    v := pv_value(f, value, pv_direct())
+    mut v := pv_value(f, value, pv_direct())
+    # A call of a function whose body is plain arithmetic: its value at these arguments.
+    if cf0 := called
+        if args0 := self.call_args(value)
+            if env0 := pv_call_env(f, cf0, args0)
+                if cv := pv_eval_call(f, cf0, env0)
+                    v = cv
     g.ivs[name] = PvIv(lo: v.lo, hi: v.hi)
     x := pv_term(g, name)
     if v.key != ""
@@ -860,6 +914,11 @@ fn PvProver.bind_let(mut self, f PvFacts, name str, mutable bool, value ast.Expr
         if c.is_ensures and c.olds.len() == 0
             g = pv_assume(g, c.cond, true, PvCtx(direct: false, env: env))
     g
+
+@allow("expr.match.3") fn PvProver.call_args(self, e ast.Expr) List[ast.Arg]?
+    match e
+        Call(_, a, _) => a
+        _ => none
 
 ## The top-level function a call `name(...)` reaches, if `e` is one.
 @allow("expr.match.3") fn PvProver.called_fn(self, e ast.Expr, f PvFacts) ast.FnDecl?
@@ -1060,14 +1119,23 @@ fn PvProver.see_return(mut self, f PvFacts, value ast.Expr?)
             env[p.name] = PvBound.IntB(v: pv_term(f, p.name))
         elif pv_coll_type(p.ty)
             env[p.name] = PvBound.CollB(key: p.name)
+    mut facts := f
     if e := value
         if self.ret_int
-            mut r := pv_value(f, e, pv_direct())
-            r.safe = true
-            env["result"] = PvBound.IntB(v: r)
+            # A call in tail position: the result is bound like `x := f(args)`, so the callee's
+            # `ensures` and its body at these arguments give facts about it.
+            if self.called_fn(e, f) != none
+                facts = self.bind_let(f, "$ret", false, e)
+                mut r0 := pv_term(facts, "$ret")
+                r0.safe = true
+                env["result"] = PvBound.IntB(v: r0)
+            else
+                mut r := pv_value(f, e, pv_direct())
+                r.safe = true
+                env["result"] = PvBound.IntB(v: r)
     cx := PvCtx(direct: false, env: env)
     for k in 0..self.goals.len()
         if self.holds[k]
-            d := pv_decide(f, self.goals[k].cond, cx)
+            d := pv_decide(facts, self.goals[k].cond, cx)
             if d.v != 1 or not d.safe
                 self.holds[k] = false

@@ -41,6 +41,23 @@ fn Gen.lane_mem(mut self, load bool, t int, i mir.Inst)
     a.alu_rr("add", S1, base, x)
     self.vec_mem(load, t, S1, i.imm)
 
+## `lalu` (mir.ail): `imm` 1 and 2 subtract 16-bit and 32-bit lanes, 3 subtracts 16-bit lanes with saturation, 4 and 5 keep the low
+## 16 and 32 bits of each product, 6 is the high half of each signed 16-bit product (`smull` of the low and of the high four
+## lanes, then `uzp2` of the two, the odd halfwords). Bit for bit the AIL bodies of std.lane.15 and std.lane.16.
+fn Gen.lane_alu2(mut self, i mir.Inst, d int, xa int, xb int)
+    match i.imm
+        1 => a.lsub8h(d, xa, xb)
+        2 => a.lsub4s(d, xa, xb)
+        3 => a.lsqsub8h(d, xa, xb)
+        4 => a.wmul8h(d, xa, xb)
+        5 => a.lmul4s(d, xa, xb)
+        _ =>
+            t := self.lane_spares(2, [xa, xb, d])
+            a.wsmull4s(t[0], xa, xb)
+            a.wsmull2_4s(t[1], xa, xb)
+            a.luzp2_8h(d, t[0], t[1])
+            self.lane_release(t)
+
 fn Gen.lane_inst(mut self, i mir.Inst)
     match i.op
         "lload" =>
@@ -76,5 +93,6 @@ fn Gen.lane_inst(mut self, i mir.Inst)
                         1 => a.lsqadd16b(d, xa, xb)
                         _ => a.lsqadd8h(d, xa, xb)
                 "ltbl" => a.ltbl(d, xa, xb, 1)
+                "lalu" => self.lane_alu2(i, d, xa, xb)
                 _ => unreachable("a64: the lane op {i.op}")
             self.put_vec(i.dst, d)

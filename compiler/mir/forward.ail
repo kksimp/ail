@@ -218,6 +218,10 @@ fn remember(f Func, defs List[Def], i Inst, o FwOpts, mut k Known, mut repl List
         return look(f, i, key_of(i.op, args, i), mut k.raw)
     if i.op == "bounds"
         return fw_check(o, i, "{args[0]}|{args[1]}", mut k.bounded, FW_DROP)
+    if i.op == "lstore"
+        # 32 bytes into a list's data (std.lane.14): any element or raw read may be of them.
+        clear(mut k, false)
+        return FW_NONE
     if i.op == "set" or i.op == "stx"
         fw_forget_elems(f, defs, o, mut k, args[0])
         k.raw = Map[str, int]()
@@ -342,7 +346,9 @@ fn fw_through(f Func, defs List[Def], o FwOpts, start Known, lp LoopInfo) Known
 
 ## What `i` makes `remember` forget, without what it records.
 fn fw_kill(f Func, defs List[Def], i Inst, o FwOpts, mut k Known)
-    if i.op == "set" or i.op == "stx"
+    if i.op == "lstore"
+        clear(mut k, false)
+    elif i.op == "set" or i.op == "stx"
         fw_forget_elems(f, defs, o, mut k, i.arg(0))
         k.raw = Map[str, int]()
     elif i.op == "store"

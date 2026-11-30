@@ -1780,7 +1780,18 @@ fn fs_read_range(path str, off int, len int, at str) str
 ## the 4096-byte Linux page). An empty file gives an ordinary `bytes` copy.
 ## Windows maps a view the same way (`fs_map_win`).
 fn fs_map(path str, at str) str
-    pol_fs(path, false, "fs.map")
+    fs_map_with(path, at, 0, 0)
+
+## `fs.map_shared(path, len)` (std.fs.56, ADR 1400): the first `len` bytes of the file as a view whose pages are
+## the file's own (`MAP_SHARED`, read-only), so what another process or `fs.write_at` writes shows through. The
+## file must hold at least `len` bytes (reading past the end of a mapped file would fault): shorter files fail
+## with kind `other`. `len` of 0 or less is the whole file. Windows maps a private view as `fs.map` does.
+fn fs_map_shared(path str, len int, at str) str
+    fs_map_with(path, at, 1, len)
+
+## `fs.map` and `fs.map_shared`: `shared` is 1 for `MAP_SHARED`, and `want` the number of bytes to map (0: the file).
+fn fs_map_with(path str, at str, shared int, want int) str
+    pol_fs(path, false, if shared != 0 then "fs.map_shared" else "fs.map")
     p := os_cstr(OS_PATH_A, path)
     if p == 0
         os_fail_kind(K_NOT_FOUND)
@@ -1800,12 +1811,19 @@ fn fs_map(path str, at str) str
         return ""
     moff := os_pick(24, 16, 8)
     mode := (load8(st + moff) + load8(st + moff + 1) * 256).bit_and(61440)
-    size := load64(st + os_pick(48, 48, 72))
+    mut size := load64(st + os_pick(48, 48, 72))
     if mode == 16384
         os_close(fd)
         os_fail_kind(K_IS_DIR)
         os_error(path, K_IS_DIR, at)
         return ""
+    if shared != 0 and want > 0
+        if want > size
+            os_close(fd)
+            os_fail_kind(K_OTHER)
+            os_error(path, K_OTHER, at)
+            return ""
+        size = want
     if size <= 0
         os_close(fd)
         return fs_read_bytes(path, at)
@@ -1834,8 +1852,8 @@ fn fs_map(path str, at str) str
         os_error(path, K_OTHER, at)
         return ""
     k := os_pick(9, 222, 197)
-    # PROT_READ, MAP_PRIVATE | MAP_FIXED over the anonymous block.
-    m := syscall(k, base + head, size, 1, 18, fd, 0)
+    # PROT_READ, MAP_PRIVATE (2) or MAP_SHARED (1), | MAP_FIXED (16), over the anonymous block.
+    m := syscall(k, base + head, size, 1, 16 + (if shared != 0 then 1 else 2), fd, 0)
     os_close(fd)
     if m < 0
         syscall(os_pick(11, 215, 73), raw, head + span + slack, 0, 0, 0, 0)
@@ -1897,6 +1915,18 @@ fn fs_will_need(b str, at int, n int)
     first := fs_page_span(b, at, n, 0)
     if first != 0
         syscall(os_pick(28, 233, 75), first, fs_page_span(b, at, n, 1), 3, 0, 0, 0)
+
+## `fs.will_need_ranges(b, ranges)` (std.fs.56, ADR 1400): `fs.will_need` for each pair `ranges[2 * i]`,
+## `ranges[2 * i + 1]` (an offset and a length), in the order of the list, so the system starts reading the
+## pages in the order the program will touch them. A last unpaired entry is ignored.
+fn fs_will_need_ranges(b str, ranges List[int])
+    q := list_addr(ranges)
+    n := load64(q) / 2
+    d := load64(q + 16)
+    mut i := 0
+    while i < n
+        fs_will_need(b, load64(d + 16 * i), load64(d + 16 * i + 8))
+        i += 1
 
 ## `fs.drop(b, at, n)` (std.fs.43, ADR 1331): lets the system take the pages of the range out of memory
 ## (`madvise` with `MADV_DONTNEED`, 4 on Linux and macOS). The mapping is private and read-only, so a page

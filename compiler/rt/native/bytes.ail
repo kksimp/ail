@@ -208,6 +208,12 @@ fn bytes_text(b str) str
     mut chars := 0
     mut i := 0
     while i < n
+        while i + 8 <= n and load64(p + 16 + i).bit_and(-9187201950435737472) == 0
+            i += 8
+            out += 8
+            chars += 8
+        if i >= n
+            break
         k := utf8_step(p, i, n)
         if k > 0
             out += k
@@ -220,6 +226,16 @@ fn bytes_text(b str) str
     mut o := s + 16
     i = 0
     while i < n
+        # An ASCII run is copied in one piece.
+        mut run := 0
+        while i + run + 8 <= n and load64(p + 16 + i + run).bit_and(-9187201950435737472) == 0
+            run += 8
+        if run > 0
+            copy_bytes(o, p + 16 + i, run)
+            o += run
+            i += run
+            if i >= n
+                break
         k := utf8_step(p, i, n)
         if k > 0
             copy_bytes(o, p + 16 + i, k)
