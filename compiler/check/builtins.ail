@@ -32,6 +32,7 @@ pub STR_METHODS := [
     "replace",
     "char_at",
     "starts_with",
+    "starts_with_at",
     "ends_with",
     "strip_prefix",
     "strip_suffix",
@@ -215,6 +216,10 @@ fn byte_push(n str) Builtin?
             _ => return none
     none
 
+## type.num.17: the bit counts of an integer, as an `int`, in the width of its type.
+fn is_bit_count(n str) bool
+    n == "leading_zeros" or n == "trailing_zeros" or n == "count_ones"
+
 pub CHAR_METHODS := [
     "is_digit",
     "is_alpha",
@@ -255,6 +260,9 @@ pub INT_METHODS := [
     "isqrt",
     "is_pow2",
     "log2",
+    "leading_zeros",
+    "trailing_zeros",
+    "count_ones",
     "to_float",
     "to_hex",
     "to_str",
@@ -309,6 +317,9 @@ pub SIZED_INT_METHODS := [
     "saturating_sub",
     "saturating_mul",
     "abs",
+    "leading_zeros",
+    "trailing_zeros",
+    "count_ones",
     "to_int",
     "to_float",
     "to_hex",
@@ -384,6 +395,7 @@ pub MAP_METHODS := [
     "get_or",
     "contains",
     "remove",
+    "clear",
     "keys",
     "values",
     "top",
@@ -402,6 +414,7 @@ pub SET_METHODS := [
     "is_empty",
     "add",
     "remove",
+    "clear",
     "contains",
     "sorted",
     "is_subset",
@@ -476,6 +489,9 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([Ty.Int], Ty.Opt(Ty.Char))
             if n == "starts_with" or n == "ends_with" or n == "contains"
                 return read([Ty.Str], Ty.Bool)
+            # type.str.22: `s.starts_with_at(i, p)`, compared in place.
+            if n == "starts_with_at"
+                return read([Ty.Int, Ty.Str], Ty.Bool)
             if n == "strip_prefix" or n == "strip_suffix"
                 return read([Ty.Str], Ty.Opt(Ty.Str))
             if n == "repeat"
@@ -571,6 +587,8 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([], Ty.Int)
             if n == "is_pow2"
                 return read([], Ty.Bool)
+            if is_bit_count(n)
+                return read([], Ty.Int)
             if [
                 "wrapping_add",
                 "wrapping_sub",
@@ -639,6 +657,8 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([t], Ty.Opt(t))
             if n == "checked_neg" and is_signed(k)
                 return read([], Ty.Opt(t))
+            if is_bit_count(n)
+                return read([], Ty.Int)
             if (n == "wrapping_neg" or n == "abs") and is_signed(k)
                 return read([], t)
             if [
@@ -863,6 +883,9 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([k], Ty.Bool)
             if n == "remove"
                 return make(true, [k], Ty.Opt(v), Need.NoNeed)
+            # type.map.13: `m.clear()` removes every entry.
+            if n == "clear"
+                return make(true, [], Ty.Unit, Need.NoNeed)
             if n == "keys"
                 return read([], Ty.ListOf(k))
             if n == "values"
@@ -899,6 +922,9 @@ fn read(params List[Ty], result Ty) Builtin?
                 return read([], Ty.Int)
             if n == "add" or n == "remove"
                 return make(true, [e], Ty.Bool, Need.NoNeed)
+            # type.coll.39: `s.clear()` removes every element.
+            if n == "clear"
+                return make(true, [], Ty.Unit, Need.NoNeed)
             if n == "contains"
                 return read([e], Ty.Bool)
             if n == "sorted"

@@ -1,0 +1,119 @@
+## std.encoding.1-12: the WHATWG legacy encodings. The byte strings of the `show` lines were made by
+## Python's codecs (cp932, euc_jp, gbk, big5, cp949, cp125x, koi8_r, iso8859_x); the invalid-input lines
+## match Python's `errors="replace"` where the Encoding Standard and Python agree, and the gb18030 and
+## BOM lines follow the Standard (https://encoding.spec.whatwg.org/).
+use std.encoding
+use std.encoding.tables
+
+fn show(label str, data bytes, text str)
+    d := encoding.decode(data, label) else "none"
+    e := encoding.encode(text, label) else b""
+    print("{label}: decode {d == text} encode {e == data}")
+
+fn code_points(s str) str
+    mut xs := List[str]()
+    for c in s.chars()
+        xs.push("{c.code()}")
+    xs.join(" ")
+
+fn size(b64 str) int
+    (bytes.from_base64(b64) else b"").len() / 3
+
+fn dec(data bytes, label str) str
+    code_points(encoding.decode(data, label) else "none")
+
+fn main()
+    show(
+        "shift_jis",
+        b"\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\x81\x41\x90\xa2\x8a\x45",
+        "こんにちは、世界",
+    )
+    show("euc-jp", b"\xc6\xfc\xcb\xdc\xb8\xec\xa4\xce\xa5\xc6\xa5\xad\xa5\xb9\xa5\xc8", "日本語のテキスト")
+    show("gbk", b"\xc4\xe3\xba\xc3\x2c\xca\xc0\xbd\xe7", "你好,世界")
+    show("big5", b"\xa7\x41\xa6\x6e\x2c\xa5\x40\xac\xc9", "你好,世界")
+    show("euc-kr", b"\xbe\xc8\xb3\xe7\xc7\xcf\xbc\xbc\xbf\xe4", "안녕하세요")
+    show("windows-1251", b"\xcf\xf0\xe8\xe2\xe5\xf2\x2c\x20\xec\xe8\xf0", "Привет, мир")
+    show("koi8-r", b"\xf0\xd2\xc9\xd7\xc5\xd4\x2c\x20\xcd\xc9\xd2", "Привет, мир")
+    show(
+        "iso-8859-2",
+        b"\x5a\x61\xbf\xf3\xb3\xe6\x20\x67\xea\xb6\x6c\xb1\x20\x6a\x61\xbc\xf1",
+        "Zażółć gęślą jaźń",
+    )
+    show("iso-8859-7", b"\xc3\xe5\xe9\xdc\x20\xf3\xef\xf5", "Γειά σου")
+    show("windows-1252", b"\x63\x61\x66\xe9\x20\x80\x35", "café €5")
+    show("iso-8859-15", b"\xa4\x75\x72\x6f\x20\xbd", "€uro œ")
+    show(
+        "windows-1250",
+        b"\x50\xf8\xed\x6c\x69\x9a\x20\x9e\x6c\x75\x9d\x6f\x75\xe8\x6b\xfd\x20\x6b\xf9\xf2",
+        "Příliš žluťoučký kůň",
+    )
+    show("windows-1255", b"\xf9\xec\xe5\xed", "שלום")
+    show("utf-8", b"\xe2\x82\xac \xf0\x9f\x98\x80", "€ 😀")
+
+    # Labels (std.encoding.1).
+    print(encoding.name("latin1") else "none")
+    print(encoding.name("  UTF8 ") else "none")
+    print(encoding.name("x-sjis") else "none")
+    print(encoding.name("ks_c_5601-1987") else "none")
+    print(encoding.name("klingon") else "none")
+
+    # Invalid input is U+FFFD; the byte that broke a sequence is read again.
+    print(dec(b"a\xe2\x82b", "utf-8"))
+    print(dec(b"\xf0\x9f\x98", "utf-8"))
+    print(dec(b"\xc0\x80", "utf-8"))
+    print(dec(b"\xed\xa0\x80", "utf-8"))
+    print(dec(b"\xe3\x81", "utf-8"))
+    print(dec(b"\x82\x41", "shift_jis"))
+    print(dec(b"\xa1", "euc-kr"))
+    print(dec(b"A\x00\x00\xd8B\x00", "utf-16le"))
+
+    # A byte order mark wins over the label and is dropped (std.encoding.2).
+    print(dec(b"\xef\xbb\xbfhi", "latin1"))
+    print(dec(b"\xff\xfeA\x00B\x00", "utf-8"))
+    print(dec(b"\xfe\xff\x00A\x00B", "latin1"))
+
+    # The Standard's own cases: 0x80 is the euro in gbk and gb18030; four-byte gb18030; x-user-defined;
+    # `replacement` is one character; ISO-2022-JP is not decoded yet.
+    print(dec(b"\x80", "gbk"))
+    print(dec(b"\x81\x30\x81\x30\x90\x30\x81\x30\xa8\xbf", "gb18030"))
+    print(dec(b"\x80\xff", "x-user-defined"))
+    print(dec(b"abc", "iso-2022-kr"))
+    print(dec(b"abc", "iso-2022-jp"))
+    print(dec(b"\x5c\x7e", "shift_jis"))
+
+    # encode: no byte is `&#N;`; the encodings the Standard does not encode are none (std.encoding.3).
+    print(encoding.encode("€é☃", "latin1") else b"none")
+    print(encoding.encode("a", "utf-16le") else b"none")
+    print(encoding.encode("a", "replacement") else b"none")
+    print(encoding.encode("a\u{f780}", "x-user-defined") else b"none")
+    print(encoding.encode("\u{10000}€", "gb18030") else b"none")
+    print(encoding.encode("€", "gbk") else b"none")
+    print(encoding.encode("ｱ", "euc-jp") else b"none")
+    print(encoding.encode("ｱ¥‾−", "shift_jis") else b"none")
+    print(encoding.encode("日本", "euc-kr") else b"none")
+    print(encoding.encode("x", "nope") else b"none")
+
+    # A streaming decoder holds a cut sequence for the next piece (std.encoding.4).
+    data := b"\x82\xb1\x82\xf1\x82\xc9\xe3"
+    mut d := encoding.decoder("shift_jis") else return
+    mut out := List[str]()
+    for i in 0..data.len()
+        out.push(d.push(data[i..i + 1]))
+    out.push(d.finish())
+    print(out.join("|"))
+    mut u := encoding.decoder("utf-8") else return
+    print("{u.push(b"\xef\xbb")}|{u.push(b"\xbf\xe2\x82")}|{u.push(b"\xac")}|{u.finish()}")
+    mut g := encoding.decoder("windows-1252") else return
+    print("{g.push(b"caf\xe9")}|{g.finish()}")
+    print(encoding.decoder("nope") == none)
+
+    # The tables are the sizes of the Standard's indexes (entries of three bytes each).
+    print(size(tables.big5()))
+    print(size(tables.euc_kr()))
+    print(size(tables.gb18030()))
+    print(size(tables.gb18030_ranges()))
+    print(size(tables.jis0208()))
+    print(size(tables.jis0212()))
+    print(size(tables.single("windows-1252")))
+    print(tables.single("nope") == "")
+    print(tables.canonical("latin1"))

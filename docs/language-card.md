@@ -257,7 +257,7 @@ print("{n:>6}|{r:.2}|{n:08}|{n:b}|{n:,}|{s:*^8}")   # width, decimals, zero pad,
 - `"a,b".split(",")` gives `["a", "b"]` (`n` separators give `n + 1` pieces, empty ones kept; an empty separator traps: use `chars()`; `split(sep, n)`: at most `n` pieces); `"12".to_int()` gives an `int?`: an optional `-` and digits only, so `" 7"` and `"+7"` are `none` (trim first; `"ff".to_int(16)` reads another base),
   `"2.5".to_float()` a `float?`.
 - `s.len()` counts characters, `s.byte_len()` bytes. `s.chars()` (a
-  `List[char]`; strings have no indexing or `for`), `s.lines()`, `s.trim()`, `s.contains(x)`, `s.starts_with(x)`,
+  `List[char]`; strings have no indexing or `for`), `s.lines()`, `s.trim()`, `s.contains(x)`, `s.starts_with(x)`, `s.starts_with_at(i, x)`,
   `s.ends_with(x)` (`x` a `str` or `char`), `s.strip_prefix(p)` (gives
   `str?`), `s.pad_left(width, ' ')`, `pad_right`, `center` (the fill `char` is required; a string already that wide is returned whole), `is_empty()` (also on collections), `words()` (pieces between runs of whitespace), `trim_start`, `trim_end` (`trim` removes any Unicode whitespace, `\r` and `\t` included), `count(sub)`, `rfind`, `s.slice(a, b)` (characters; `s.slice(a)` to the end), `s.char_at(i)` (`char?`), `s.find(x)` (`int?`; `s.find(x, from)` searches from character `from`), `s.replace(a, b)` (every occurrence), `s.to_lower()`, `s.to_upper()`, `s.strip_suffix(p)` (`str?`), `s.repeat(n)`.
 - `xs.join(", ")` joins any list (`cs.join("")` for chars).
@@ -496,7 +496,7 @@ same way, can call itself, `return`s from itself, and is a value (no `mut` param
 Less common numbers, text, types, patterns and collections, after the part every first program reads.
 
 - Float math: `x.sqrt()`, `abs()`, `floor()`, `ceil()`, `round()` (each a `float`; `x.to_int()` cuts toward zero and traps on `nan`; type.num.9), `x.sin()`, `cos`, `tan`, `atan`, `atan2(x)`, `exp`, `ln`, `log10`, `cbrt`, `hypot(y)`, `x.pow(y)` (type.num.16).
-- Int math: `a.gcd(b)`, `lcm(b)`, `n.isqrt()`, `is_pow2()`, `n.log2()` (floor; type.num.17). Float: `x.log2()`, `is_nan()`, `is_finite()`, `is_infinite()`, constants `float.PI`, `E`, `TAU`, `INF`, `NAN` (type.num.18).
+- Int math: `a.gcd(b)`, `lcm(b)`, `n.isqrt()`, `is_pow2()`, `n.log2()` (floor); `x.leading_zeros()`, `trailing_zeros()`, `count_ones()` on any integer type, in its width, 0 gives the width (type.num.17). Float: `x.log2()`, `is_nan()`, `is_finite()`, `is_infinite()`, constants `float.PI`, `E`, `TAU`, `INF`, `NAN` (type.num.18).
 - Sized numbers `i8`…`u64`, `f32`: typed by context, same-type operands only,
   overflow traps; `x.to_u8()` converts.
 - `int`: `min`, `max`, `abs`, `pow(e)` (an `int` power; traps on overflow), `to_hex`, `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`, `checked_neg` (`int?`, `none` on overflow or zero divide); `wrapping_add`, `wrapping_sub`, `wrapping_mul`, `wrapping_neg` (two's complement); `saturating_add`, `saturating_sub`, `saturating_mul` (clamp); `to_u8()`, `to_u16()`, `to_u32()`, `to_u64()`, `to_i8()`, `to_i16()`, `to_i32()`, `to_f32()` (sized, type.num.15); bits: `a & b`, `a | b`, `a ^ b`, `~a`, `a << k`, `a >> k` (count 0-63, else trap), the same as the methods `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl`, `shr`; `x &= e` (also `|= ^= <<= >>=`) on a name. A bit operator never mixes with another operator without parentheses: `(x & 1) == 0`, `(a + b) & m`, `a | (b & c)`.

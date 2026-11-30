@@ -1214,6 +1214,24 @@ fn main()
     print("été".find('é', 1))     # 2
 ```
 
+**type.str.22** — *(experimental)* `s.starts_with_at(i, p)` is whether the characters of `s` from character index `i`
+begin with the `str` `p`. It compares where the text lies and makes no string, so a lexer asks it at every position
+where `s.slice(i, i + p.len()) == p` would allocate one. An `i` outside `0..=s.len()` gives `false` and never traps; an empty
+`p` gives `true` inside that range. On a string of one byte per character the offset is a lookup; elsewhere the call
+walks `i` characters, as `slice` does. `for c in s.chars()` already walks the text in place, with no list (`expr.loop.3`).
+*(ADR 1374)*
+
+```ail rules=type.str.22
+fn main()
+    src := "let x = 1; let y"
+    print(src.starts_with_at(0, "let"))     # true
+    print(src.starts_with_at(4, "let"))     # false
+    print(src.starts_with_at(11, "let"))    # true
+    print(src.starts_with_at(14, "let"))    # false: the text ends
+    print(src.starts_with_at(99, ""))       # false
+    print("été".starts_with_at(1, "té"))    # true
+```
+
 **type.coll.20** — `xs.is_empty()` on a list, map or set is `xs.len() == 0`.
 *(ADR 0630)*
 
@@ -2182,6 +2200,26 @@ fn main()
     print(xs.sorted().reversed())           # [3, 2, 1]
 ```
 
+**type.map.13** — *(experimental)* `m.clear()` (`mut self`) removes every entry of a map and leaves a map that behaves as a
+new empty one: later inserts, lookups and iteration cost what a fresh map's do, whatever the map held before. A map
+emptied by `remove` is made the same way once its last key goes and it has grown past a small size. *(ADR 1374)*
+
+**type.coll.39** — *(experimental)* `s.clear()` (`mut self`) removes every element of a set, as `m.clear()` does a map
+(`type.map.13`). A `List` already has `clear`. *(ADR 1374)*
+
+```ail rules=type.map.13,type.coll.39
+fn main()
+    mut m := {"a": 1, "b": 2}
+    m.clear()
+    print(m.len())                          # 0
+    m["c"] = 3
+    print(m.keys())                         # ["c"]
+    mut s := Set[int]()
+    s.add(1)
+    s.clear()
+    print(s.len())                          # 0
+```
+
 **type.coll.28** — One vocabulary serves every collection: a method has the
 same name, argument order and meaning on a `List`, a `Set`, a `Map`, a `Deque`
 and a `Seq` wherever it has a meaning there (`type.coll.32`; `tools/collection-vocab-audit.py`
@@ -2667,7 +2705,12 @@ sign of the operands is ignored, `gcd(0, 0)` is 0 and `lcm` with a 0 is 0.
 2, 4, 8 and so on and false for 0 and negative values. These trap
 (`expr.arith.1`) when the result is not an `int` (`gcd` of the smallest `int`
 and 0, `lcm` that overflows), for `isqrt` of a negative value, and for `log2`
-of a value of 0 or less. *(ADR 1227)*
+of a value of 0 or less. `x.leading_zeros()`, `x.trailing_zeros()` and
+`x.count_ones()`, on `int` and on every sized integer, count the zero bits above
+the highest set bit, the zero bits below the lowest set bit, and the set bits,
+in the width of the type (64 for `int` and `u64`, 8 for `u8` and `i8`); a
+negative value counts its two's complement bits. All three return an `int`,
+never trap, and give the width for 0. *(ADR 1227, ADR 1380)*
 
 ```ail rules=type.num.17
 fn main()
@@ -2676,6 +2719,10 @@ fn main()
     print(99.isqrt())               # 9
     print(1024.log2())              # 10
     print(96.is_pow2())             # false
+    print(1.leading_zeros())        # 63
+    print(40.trailing_zeros())      # 3
+    print(255.to_u8().count_ones()) # 8
+    print(0.to_u16().trailing_zeros())  # 16: the width for 0
 ```
 
 **type.num.18** — `float` classification and constants. `x.is_nan()`,

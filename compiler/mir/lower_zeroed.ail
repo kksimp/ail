@@ -1,0 +1,78 @@
+## A list comprehension of zeros, `[0 for _ in 0..n]` (also `0.0`, `false` and
+## `0.to_u8()` and the other sized zeros; expr.comp.1, ADR 1383): one call to
+## `rt.list_zeroed`, which allocates the `n` elements already zeroed, in place
+## of the push loop. The result is the same list.
+use ast
+
+## The element type of `[elem for _ in 0..n]` when `elem` is a zero literal
+## the list can hold without any reference, else `none`.
+fn zeroed_elem(elem ast.Expr, want Ty?) Ty?
+    mut wanted := Ty.Unknown
+    if w := want
+        wanted = w.elem() else Ty.Unknown
+    match elem
+        Int(v, _) =>
+            if v != "0"
+                return none
+            # An int literal takes a sized or float element type it is wanted as (type.num.10, type.num.13).
+            match wanted
+                Sized(_) => return wanted
+                Float => return Ty.Float
+                F32 => return Ty.F32
+                _ => return Ty.Int
+        Float(v, _) =>
+            if v != 0.0 or 1.0 / v < 0.0
+                return none
+            if wanted == Ty.F32
+                return Ty.F32
+            return Ty.Float
+        Bool(v, _) =>
+            if v
+                return none
+            return Ty.Bool
+        Method(recv, name, _, args) =>
+            if args.len() > 0
+                return none
+            match recv
+                Int(v, _) =>
+                    if v != "0"
+                        return none
+                _ => return none
+            if name == "to_f32"
+                return Ty.F32
+            if name == "to_float"
+                return Ty.Float
+            if not name.starts_with("to_")
+                return none
+            k := name.slice(3, name.len())
+            if SIZED_KINDS.contains(k)
+                return Ty.Sized(k)
+            return none
+        _ => return none
+
+## `[zero for _ in 0..n]` as one zeroed allocation, if the comprehension is that.
+fn Lower.try_zeroed_comp(mut self, elem ast.Expr, clauses List[ast.CompFor], want Ty?) Val?
+    if self.is_rt or clauses.len() != 1
+        return none
+    c := clauses[0]
+    if c.is_par or c.cond != none or c.unpack.len() > 0
+        return none
+    et := zeroed_elem(elem, want) else return none
+    match c.iter
+        Range(lo, h, inclusive, _) =>
+            if inclusive
+                return none
+            l := lo else return none
+            match l
+                Int(v, _) =>
+                    if v != "0"
+                        return none
+                _ => return none
+            hi := h else return none
+            n := self.lower_value(hi, Ty.Int)?
+            if n.ty != Ty.Int
+                return none
+            t := Ty.List(et)
+            size := self.konst(et.elem_bytes(), Ty.Int)
+            return Val(id: self.call("rt.list_zeroed", [n.id, size], t), ty: t)
+        _ => return none
