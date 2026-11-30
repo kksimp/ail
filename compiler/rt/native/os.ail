@@ -753,6 +753,22 @@ fn time_user_mono_ns() int
 fn time_since_ms(start_ns int) int
     (time_user_mono_ns() - start_ns) / 1000000
 
+## `time.cpu_ms()` (std.time.5): the processor time the process has used, user
+## plus system, in whole milliseconds. `getrusage(RUSAGE_SELF)` on Linux and
+## (through libSystem) macOS, `GetProcessTimes` on Windows.
+fn time_cpu_ms() int
+    if target() == 3
+        return win_cpu_ms()
+    # Two timevals (user, system) then the counters; not the shared scratch area.
+    ru := alloc_raw(144, KIND_BYTES)
+    if target() == 2
+        import_call("_getrusage", 0, ru, 0, 0)
+    else
+        syscall(os_pick(98, 165, 0), 0, ru, 0, 0, 0, 0)
+    us := load64(ru) * 1000000 + load64(ru + 8).bit_and(4294967295)
+    sy := load64(ru + 16) * 1000000 + load64(ru + 24).bit_and(4294967295)
+    (us + sy) / 1000
+
 ## `time.sleep_ms(ms)` (std.time.2). A negative `ms` is reported without the
 ## source excerpt (the check's trap site comes with lane 120's next slice).
 fn time_sleep_ms(ms int)
