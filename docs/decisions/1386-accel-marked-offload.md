@@ -31,6 +31,13 @@ command line's, the choice of which comprehension is the program's. The build ca
 - **A source attribute:** new syntax.
 - **One generic `offload`:** std functions have no type parameters; two names, one per result type, keep each typed.
 
+## Warning on a declined mark
+
+A marked comprehension the compiler does not offload gives `warning[std.gpu.41]` with the reason (`Kernel.why` of the
+emitter, or the shape check that failed), once per place, from the lowering's notes; `ail run` prints these lines too.
+Unmarked comprehensions under `--accel` stay silent, as before. Without the warning an agent sees only that the mark did
+nothing.
+
 ## Consequences
 
 The mark is a promise of nothing: where the comprehension cannot be offloaded (no Metal, `n` under the minimum, a function
