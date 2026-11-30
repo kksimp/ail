@@ -252,7 +252,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - `bytes` (ADRs 0412–0415): an immutable sequence of `u8` with the literal `b"..."`, indexing, slices, `+`, iteration, strict and lossy text conversion, hex and base64, and `fs.read_bytes`/`write_bytes`/`append_bytes`, `io.read_bytes` and `io.write_bytes` (std.io.6); `net` bodies and raw TCP (`get_bytes`, `respond_bytes`, `Conn.read_bytes`) and `proc.run_bytes` (ADRs 0416–0417).
 - `is_empty` on strings and collections, `path.stem` (ADR 0630).
 - List `chunks`, `windows`, `counts` and string `center` (lane 192, ADR 0629).
-- Integer and float math helpers (std-gap lane 13, ADR 1227, `type.num.17-18` in [04-types](spec/04-types.md)): `int` `gcd`, `lcm`, `isqrt`, `is_pow2`, `log2`; `float` `log2`, `is_nan`, `is_finite`, `is_infinite`; `float.PI`, `E`, `TAU`, `INF`, `NAN`.
+- Integer and float math helpers (std-gap lane 13, ADR 1227, `type.num.17-18` in [04-types](spec/04-types.md)): `int` `gcd`, `lcm`, `isqrt`, `is_pow2`, `log2`; `leading_zeros`, `trailing_zeros`, `count_ones` on every integer type (ADR 1380, one `lzcnt`/`tzcnt`/`popcnt` or `clz`/`rbit`/`cnt`); `float` `log2`, `is_nan`, `is_finite`, `is_infinite`; `float.PI`, `E`, `TAU`, `INF`, `NAN`.
 - `std.log` fields (std-gap lane 19, ADR 1228, `std.log.3-8`): `key=value` fields, JSON lines and a file target.
 - `std.test` golden files and fixture directories (ADR 1229, `test.golden.*`, `test.temp.*` in [19-testing](spec/19-testing.md)).
 - `std.net.http` gzip responses (ADR 1230, `http.gzip.1-3`): `r.gzip()` and `http.accepts_gzip`.
