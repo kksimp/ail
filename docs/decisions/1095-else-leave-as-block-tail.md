@@ -5,6 +5,7 @@
 - **Decided by:** AI (delegated, ADR 0076), as review package S25 of the AI-first review that the designer approved for 0.1.0 on 2026-11-12
 - **Topic:** Errors ([08-errors.md](../spec/08-errors.md))
 - **Spec rules:** `err.else.7`; amends `err.else.6`
+- **Amended by:** [ADR 1368](1368-else-block-as-a-block-value.md) (the form with an indented block)
 
 ## Context
 
