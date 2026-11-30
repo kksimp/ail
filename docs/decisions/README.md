@@ -1147,3 +1147,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1368](1368-else-block-as-a-block-value.md) | `e else name` with an indented block, as the last statement of a block whose value is used, gives `e`'s success value (err.else.7); the err.else.4 `_ :=` fix no longer breaks a match arm *(delegated)* | Accepted | 2026-11-29 |
 | [1369](1369-gpu-f32-profile.md) | An f32 decode profile on the GPU, kept beside the exact binary64 one *(delegated)* | Accepted | 2026-11-30 |
 | [1371](1371-gpu-fused-fold-kernels.md) | Fused dot and fold kernels on Metal *(delegated)* | Accepted | 2026-11-30 |
+| [1390](1390-ref-read-as-value.md) | A `ref T` is accepted where a `T` is expected, as an implicit read of the cell with value semantics (own.ref.8) *(delegated)* | Accepted | 2026-11-30 |
+| [1391](1391-enum-objects-in-the-frame.md) | Enum values that are only matched or lent live in the frame, as structs do (native.stack.5) *(delegated)* | Accepted | 2026-11-30 |
+| [1392](1392-list-bounds-from-value-ranges.md) | The bounds check of a list access is dropped when its value range is below a length the branches before it gave a list whose length nothing in the function changes (native.range.4) *(delegated)* | Accepted | 2026-11-30 |
+| [1393](1393-spill-cost-short-temporaries.md) | Short temporaries outrank long idle values when the allocator spills *(delegated)* | Accepted | 2026-11-30 |

@@ -22,9 +22,10 @@ pub STACK_MAX_BYTES := 128
 ## The most frame words (header words included) a function gives to objects.
 pub STACK_MAX_WORDS := 24
 
+## A struct or an enum value: an object whose uses the pass follows (an enum is a header, its tag and its payload).
 pub fn st_is_struct(t Ty) bool
     match t
-        Struct(_) => true
+        Struct(_) | Enum(_) => true
         _ => false
 
 pub fn st_call_borrows(sum Map[str, List[bool]], name str, j int) bool
@@ -46,6 +47,11 @@ fn st_borrowed(f Func, p int, sum Map[str, List[bool]]) bool
         if blk.term.uses().contains(p)
             return false
     true
+
+## Whether an enum built with its payload may live in the frame too; `AIL_OPT_OFF=stackenum` keeps
+## it on the heap.
+fn stack_enums() bool
+    not opt_off("stackenum")
 
 pub fn borrow_summaries(m Module) Map[str, List[bool]]
     mut sum := Map[str, List[bool]]()
@@ -84,14 +90,16 @@ fn stack_objects(mut f Func, sum Map[str, List[bool]]) bool
             if i.op == "const" and i.dst >= 0
                 consts[i.dst] = i.imm
     mut size := [0 for _ in 0..n]
+    mut kind := [0 for _ in 0..n]
     mut found := false
     for blk in f.blocks
         for i in blk.insts
             if i.op == "call" and i.name == "rt.obj_new" and i.dst >= 0 and i.argc() == 2
                 bytes := consts.get(i.arg(0)) else continue
                 tag := consts.get(i.arg(1)) else continue
-                if tag == 4 and bytes > 0 and bytes % 8 == 0 and bytes <= STACK_MAX_BYTES
+                if (tag == 4 or tag == 5 and stack_enums()) and bytes > 0 and bytes % 8 == 0 and bytes <= STACK_MAX_BYTES
                     size[i.dst] = bytes
+                    kind[i.dst] = tag
                     found = true
     if not found
         return false
@@ -124,7 +132,7 @@ fn stack_objects(mut f Func, sum Map[str, List[bool]]) bool
                 f.vals.push(Ty.Int)
                 f.names.push("")
                 mut hdr := inst(h, "const", [])
-                hdr.imm = 4 + size[i.dst] * 65536
+                hdr.imm = kind[i.dst] + size[i.dst] * 65536
                 out.push(hdr)
                 mut sa := inst(i.dst, "salloc", [])
                 sa.imm = size[i.dst]

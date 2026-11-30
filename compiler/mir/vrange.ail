@@ -487,11 +487,20 @@ pub fn apply_ranges(mut g Func, dom Doms)
                     changed = true
     cmp := not opt_off("vrcmp")
     user := not g.name.starts_with("rt.")
+    stable := if opt_off("vrbounds") then Set[int]() else vr_stable_lists(g)
+    lens := vr_lens(g, stable)
     for b in order
         if not reached[b]
             continue
         for k in 0..g.blocks[b].insts.len()
             i := g.blocks[b].insts[k]
+            if i.site >= 0 and (i.op == "get" or i.op == "set") and stable.contains(i.arg(0))
+                # native.range.4: an index within the length the branches before it
+                # showed, of a list whose length nothing in this function changes.
+                idx := vr_at(s, i.arg(1), b)
+                if idx.lo >= 0 and idx.hi < vr_min_len(s, lens, i.arg(0), b)
+                    g.blocks[b].insts[k].site = -1
+                    continue
             if i.site >= 0
                 if vr_safe(s, i, b)
                     g.blocks[b].insts[k].site = -1
@@ -511,6 +520,59 @@ pub fn apply_ranges(mut g Func, dom Doms)
                         g.blocks[b].insts[k].name = "nn"
                     elif d >= 3 and vr_at(s, i.arg(0), b).lo >= 0
                         g.blocks[b].insts[k].name = "nnm"
+
+## The lists whose length nothing in `g` changes (native.range.4): a parameter of the function or the result of
+## a call, which only `len`, `get`, `set`, `cap` and `data` read, and which no call, store, jump or return takes.
+## What a call that is given another list changes is not this list's (the rule of bce.ail).
+fn vr_stable_lists(g Func) Set[int]
+    mut cands := Set[int]()
+    mut order := List[int]()
+    for p in g.blocks[0].params
+        if g.vals[p].elem() != none
+            cands.add(p)
+            order.push(p)
+    for blk in g.blocks
+        for i in blk.insts
+            if i.dst >= 0 and i.op == "call" and g.vals[i.dst].elem() != none
+                cands.add(i.dst)
+                order.push(i.dst)
+    mut bad := Set[int]()
+    for blk in g.blocks
+        for i in blk.insts
+            # `len`, `get`, `set`, `cap` and `data` read their list in operand 0 and change nothing about it.
+            reads := i.op == "len" or i.op == "get" or i.op == "set" or i.op == "cap" or i.op == "data"
+            for j in 0..i.argc()
+                if cands.contains(i.arg(j)) and not (reads and j == 0)
+                    bad.add(i.arg(j))
+        for v in blk.term.uses()
+            if cands.contains(v)
+                bad.add(v)
+    mut ok := Set[int]()
+    for v in order
+        if not bad.contains(v)
+            ok.add(v)
+    ok
+
+## The `len` values of each stable list, by list.
+fn vr_lens(g Func, stable Set[int]) Map[int, List[int]]
+    mut m := Map[int, List[int]]()
+    if stable.len() == 0
+        return m
+    for blk in g.blocks
+        for i in blk.insts
+            if i.op == "len" and i.dst >= 0 and stable.contains(i.arg(0))
+                if not m.contains(i.arg(0))
+                    m[i.arg(0)] = []
+                m[i.arg(0)].push(i.dst)
+    m
+
+## The least length list `xs` has in block `b`, from the branches that bound a `len` of it there.
+fn vr_min_len(s VrState, lens Map[int, List[int]], xs int, b int) int
+    mut least := 0
+    vs := lens.get(xs) else return least
+    for v in vs
+        least = least.max(vr_at(s, v, b).lo)
+    least
 
 fn vr_note(mut facts Map[int, List[VrFact]], f VrFact)
     if not facts.contains(f.v)

@@ -23,6 +23,10 @@ fn Checker.add_errors(mut self, want Errs, got List[Ty]) List[Ty]
 @allow("expr.match.3") fn Checker.accepts(mut self, want Ty, got Ty) bool
     if got == Ty.Never or got == Ty.Unknown or want == Ty.Unknown
         return true
+    # own.ref.8: a `ref T` where a `T` of a plain value type is expected reads the cell.
+    if g := ref_inner(got)
+        if reads_cell(want) and same(want, g)
+            return true
     match want
         Opt(w) =>
             match got
@@ -69,6 +73,19 @@ fn Checker.add_errors(mut self, want Errs, got List[Ty]) List[Ty]
                         _ => false
                 _ => same(want, got)
         _ => same(want, got)
+
+## The type a `ref` holds.
+@allow("expr.match.3") fn ref_inner(t Ty) Ty?
+    match t
+        RefOf(x) => x
+        _ => none
+
+## Whether a `ref` of this type may be read where the type itself is expected (own.ref.8): the types a
+## `ref` can hold in the native subset, that are not themselves a `ref`, optional or error type.
+@allow("expr.match.3") fn reads_cell(t Ty) bool
+    match t
+        Int | Num | Float | Str | Bytes | Char | Bool | Struct | ListOf | MapOf | SetOf => true
+        _ => false
 
 ## Report a value of type `got` where `want` was expected, under `rule`. An
 ## unhandled failure is reported as such (err.use.1).

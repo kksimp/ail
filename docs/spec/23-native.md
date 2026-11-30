@@ -796,6 +796,27 @@ fn main()
     print(split(1037))
 ```
 
+**native.range.4** — The bounds check of `xs[i]` or `xs[i] = v` may be omitted when the
+interval of `i` (native.range.1) lies within `0` and the length that the branches
+before it give `xs`, where nothing in the function changes `xs`'s length: `xs` is a
+parameter or the result of a call, and only `len`, `get`, `set`, `cap` and `data`
+read it (a call, a store, a jump or a return that takes it ends the rule for it).
+Every other access keeps its check and its trap. `AIL_OPT_OFF=vrbounds` turns it
+off. *(ADR 1392)*
+
+```ail rules=native.range.4
+fn sum(m List[int], c int) int
+    if m.len() < 300
+        return 0
+    mut s := 0
+    for i in 0..8
+        s += m[i * 20 + c.bit_and(15)]
+    s
+
+fn main()
+    print(sum([1 for _ in 0..400], 3))
+```
+
 **native.select.1** — A two-way branch whose arms are at most three
 integer instructions each (five in all) with no call, load, store or trap
 other than an overflow check, and that rejoin one block with `int`, `bool`
@@ -1506,6 +1527,32 @@ fn main()
         if i % 3 == 0
             best = c
         total += best else 1
+    print(total)
+```
+
+**native.stack.5** — An enum variant built with a payload that nothing but matches
+and calls sees may live in the function's frame, as a struct does under
+`native.stack.1`: every use is a read or write of its tag or a payload slot, or an
+argument for a parameter that the callee only reads. A variant that is returned,
+stored, compared by identity or given to the runtime keeps its heap object. The
+value, the traps and their order are those of the heap object.
+`AIL_OPT_OFF=stackenum` turns it off. *(ADR 1391)*
+
+```ail rules=native.stack.5
+enum V
+    Num(n float)
+    Nil
+
+fn weight(v V) float
+    match v
+        Num(n) => n
+        Nil => 0.0
+
+fn main()
+    mut total := 0.0
+    for i in 0..10
+        v := V.Num(i.to_float())
+        total += weight(v)
     print(total)
 ```
 
