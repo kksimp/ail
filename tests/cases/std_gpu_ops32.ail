@@ -90,6 +90,31 @@ fn main() ! gpu.GpuError
             qr[h * hd + i] = a * cs[i] - c * sn[i]
             qr[h * hd + i + half] = c * cs[i] + a * sn[i]
     assert(qb.read_f32(heads * hd) == fl(qr), "rope32 differs")
+    # rope + kv_append in one dispatch equals the two
+    kk := vals(nkv * hd, 2.0)
+    vv := vals(nkv * hd, 0.25)
+    kkb := dev.buffer(4 * nkv * hd)?
+    vvb := dev.buffer(4 * nkv * hd)?
+    kkb.write_f32(fl(kk))
+    vvb.write_f32(fl(vv))
+    kcf := dev.buffer(2 * nkv * hd)?
+    vcf := dev.buffer(2 * nkv * hd)?
+    dev.run_all([ops.rope_kv(kkb, vvb, csb, snb, kcf, vcf, nkv, hd, 0)])?
+    mut kh0 := List[u8]()
+    mut vh0 := List[u8]()
+    for h in 0..nkv
+        for i in 0..half
+            a := kk[h * hd + i]
+            c := kk[h * hd + i + half]
+            kh0.push_f16_le((a * cs[i] - c * sn[i]).to_float())
+        for i in 0..half
+            a := kk[h * hd + i]
+            c := kk[h * hd + i + half]
+            kh0.push_f16_le((c * cs[i] + a * sn[i]).to_float())
+        for i in 0..hd
+            vh0.push_f16_le(vv[h * hd + i].to_float())
+    assert(kcf.take(2 * nkv * hd) == bytes.from_list(kh0), "rope_kv keys differ")
+    assert(vcf.take(2 * nkv * hd) == bytes.from_list(vh0), "rope_kv values differ")
     # half caches, then attention over 21 positions
     wid := nkv * hd
     npos := 21

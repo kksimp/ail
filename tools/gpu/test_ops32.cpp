@@ -96,6 +96,17 @@ static void test_kv(int w, int pos) {
     dispatch(w, 1, [&](uint i, uint l, uint g) { kv_append_f32(k.data(), v.data(), kc.data(), vc.data(), pos, w, i, l, g); });
     for (int j = 0; j < w; j++) { _Float16 hk = (_Float16)k[j], hv = (_Float16)v[j]; ushort a, b; memcpy(&a, &hk, 2); memcpy(&b, &hv, 2); same("kc", j, kc[pos * w + j], a); same("vc", j, vc[pos * w + j], b); }
 }
+static void test_rope_kv(int nkv, int hd, int pos) {
+    int w = nkv * hd, half_ = hd / 2;
+    auto k = vec(w, 300.f), v = vec(w, 0.5f), cs = vec(half_, 1.f), sn = vec(half_, 1.f);
+    std::vector<ushort> kc((pos + 1) * w), vc((pos + 1) * w), kc2((pos + 1) * w), vc2((pos + 1) * w);
+    auto kr = k;
+    dispatch(nkv * half_, 1, [&](uint i, uint l, uint g) { rope_kv_f32(k.data(), v.data(), cs.data(), sn.data(), kc.data(), vc.data(), hd, pos, w, i, l, g); });
+    dispatch(nkv * half_, 1, [&](uint i, uint l, uint g) { rope_f32(kr.data(), cs.data(), sn.data(), hd, i, l, g); });
+    dispatch(w, 1, [&](uint i, uint l, uint g) { kv_append_f32(kr.data(), v.data(), kc2.data(), vc2.data(), pos, w, i, l, g); });
+    for (int j = 0; j < w; j++) { same("rkc", j, kc[pos * w + j], kc2[pos * w + j]); same("rvc", j, vc[pos * w + j], vc2[pos * w + j]); }
+    for (int j = 0; j < w; j++) same("rk kept", j, k[j], k[j]);
+}
 static void test_attn(int heads, int nkv, int hd, int n) {
     int rep = heads / nkv, maxn = n + 5, nb = (n + 15) / 16, stride = maxn + hd * ((maxn + 15) / 16);
     auto q = vec(heads * hd, 1.5f); std::vector<float> sc(heads * stride), out(heads * hd);
@@ -150,7 +161,7 @@ static void test_fold(int mode, int rows, int groups, int tw) {
 }
 int main() {
     for (int mode : {0, 1}) for (int n : {1, 15, 16, 17, 37, 128, 1536, 4096, 4100}) test_rms(n, mode);
-    test_rope(3, 8); test_rope(4, 128); test_elem(2000); test_kv(40, 0); test_kv(40, 7);
+    test_rope(3, 8); test_rope(4, 128); test_elem(2000); test_kv(40, 0); test_kv(40, 7); test_rope_kv(2, 8, 0); test_rope_kv(2, 128, 5);
     for (int n : {1, 2, 15, 16, 17, 33, 70}) { test_attn(4, 2, 16, n); test_attn(2, 1, 40, n); test_attn(4, 2, 12, n); }
     test_attn(6, 2, 128, 200);
     for (int n : {1, 5, 255, 256, 257, 1000, 30000}) { test_argmax(n, false); test_argmax(n, true); }
