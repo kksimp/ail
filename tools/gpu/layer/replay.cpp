@@ -78,6 +78,31 @@ static void u4i8(const uchar *w, const signed char *xt, int *out, int rb, int g,
     out[i] = acc;
 }
 
+// The fused product of tools/gpu/msl/fused32.h (std.gpu.37) for one lane, written out: its integer sums are exact in any
+// order, and the terms are `fold32_term`'s, added in group order.
+static void fold_u4i8_rows(std::vector<uchar *> &b, std::vector<int> &c, uint rows) {
+    int groups = c[0], lanes = c[1], mode = c[2], soff = c[3], srow = c[4], sgrp = c[5], boff = c[6], brow = c[7], bgrp = c[8];
+    int sfmt = c[9], r0 = c[10], rb = c[11], gb = c[12];
+    if (lanes != 1) { printf("fold_u4i8: the replay does one lane\n"); exit(1); }
+    const signed char *x[3] = {(signed char *)b[1], (signed char *)b[2], (signed char *)b[3]};
+    const ushort *sc = (ushort *)b[4], *bi = (ushort *)b[5];
+    const float *sx = (float *)b[6], *cx = (float *)b[7], *xs = (float *)b[8];
+    float *out = (float *)b[9];
+    for (uint row = 0; row < rows; row++) {
+        float acc = 0.0f;
+        for (int g = 0; g < groups; g++) {
+            const uchar *wp = b[0] + (size_t)(row + r0) * rb + (size_t)g * gb;
+            int a[3] = {0, 0, 0};
+            for (int pl = 0; pl < (mode == 0 ? 3 : 1); pl++)
+                for (int k = 0; k < gb; k++) a[pl] += (wp[k] & 15) * x[pl][g * 2 * gb + k] + (wp[k] >> 4) * x[pl][g * 2 * gb + gb + k];
+            float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);
+            float bb = e32_scale(bi[boff + row * brow + g * bgrp], sfmt);
+            acc = acc + fold32_term(mode, a[0], a[1], a[2], s, bb, sx[g], cx[g], xs[g]);
+        }
+        out[row] = acc;
+    }
+}
+
 static int replay(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { printf("%s: cannot open\n", path); return 1; }
@@ -143,11 +168,13 @@ static int replay(const char *path) {
         else if (k == "attn_sum_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_sum_tok_f32(F32(0), F32(1), c[0], c[1], c[2], c[3], i, l, g); });
         else if (k == "swiglu_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { swiglu_tok_f32(F32(0), F32(1), c[0], i, l, g); });
         else if (k == "argmax_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { argmax_f32(F32(0), (int *)b[1], c[0], i, l, g); });
-        else if (k == "rms_pack_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rms_pack_f32(F32(0), F32(1), b[2], F32(3), F32(4), c[0], c[1], c[2], c[3], c[4], i, l, g); });
-        else if (k == "swiglu_pack_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { swiglu_pack_f32(F32(0), b[1], F32(2), F32(3), c[0], c[1], c[2], c[3], i, l, g); });
-        else if (k == "attn_sum_pack_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_sum_pack_f32(F32(0), b[1], F32(2), F32(3), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
+        else if (k == "rms_pack_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rms_pack_f32(F32(0), F32(1), b[2], b[3], b[4], F32(5), F32(6), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
+        else if (k == "swiglu_pack_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { swiglu_pack_f32(F32(0), b[1], b[2], b[3], F32(4), F32(5), c[0], c[1], c[2], c[3], i, l, g); });
+        else if (k == "attn_sum_pack_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_sum_pack_f32(F32(0), b[1], b[2], b[3], F32(4), F32(5), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
+        else if (k == "fold_u4i8") fold_u4i8_rows(b, c, n / 32);
+        else if (k == "product_u4i8_f32") fold_u4i8_rows(b, c, c[16]);
         else if (k == "fold_rows_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_rows_f32((int *)b[0], U16(1), U16(2), F32(3), F32(4), F32(5), F32(6), F32(7), c[0], c[1], c[2], c[3], c[4], i, l, g); });
-        else if (k == "rope_qkv_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rope_qkv_f32(F32(0), F32(1), F32(2), U16(3), U16(4), c[0], c[1], c[2], c[3], i, l, g); });
+        else if (k == "rope_qkv_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rope_qkv_f32(F32(0), F32(1), F32(2), U16(3), U16(4), F32(5), c[0], c[1], c[2], c[3], c[4], i, l, g); });
         else if (k == "pack_planes_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { pack_planes_f64(U64(0), b[1], U64(2), U64(3), c[0], c[1], i, l, g); });
         else if (k == "fold_f64") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_f64((int *)b[0], U16(1), U16(2), U64(3), U64(4), U64(5), U64(6), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], i, l, g); });
         else { printf("%s: no kernel %s\n", path, k.c_str()); return 1; }
