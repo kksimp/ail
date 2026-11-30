@@ -236,7 +236,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - `std.regex`: linear-time Pike VM, RE2 syntax subset (classes, anchors, lazy and counted repetition, named groups, flags, a documented Unicode subset), `compile`/`is_match`/`find`/`find_all`/`group_all`/`captures`/`replace`/`split`/`escape`, 360+ vectors and property tests; no backreferences or lookaround; `re"..."` literal and method syntax measured and deferred (ADRs 0438–0441).
 - `std.template` (ADR 1243, [std-template.md](spec/std-template.md)): `{{name}}` templates over `Json` with `#each`, `#if`, `#unless`, paths, comments, HTML escaping on by default and a hard error for a missing name; written in AIL, never compiled yet (gate pending).
 - `std.jwt`: JSON Web Tokens, HMAC signing and claim checks (unaudited) (ADR 1255).
-- `std.unicode`: normalization, case folding, mark stripping, grapheme clusters (ADR 1256).
+- `std.unicode`: normalization, case folding, mark stripping, grapheme clusters (ADR 1256), the bidirectional algorithm (UAX #9, ADR 1379).
 - `toml.write` and `yaml.write`, and `inf`/`nan` in the TOML and YAML readers (ADR 1257).
 - std.regex scans for a literal prefix before the DFA and the Pike VM (ADR 1263).
 - `std.kv`: sorted scans and all-or-nothing batches (ADR 1265).

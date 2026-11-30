@@ -1,0 +1,126 @@
+## The whole of BidiTest.txt and BidiCharacterTest.txt through std.unicode.13-18:
+##
+##     ./ail run tools/native/unicode-text/bidi_conformance.ail DIR
+##
+## DIR holds the two files (the cache of run.sh). Prints the first five failures
+## of each file and a count. tests/cases/std_unicode_bidi.ail runs a sample.
+## One character of each bidirectional class, for the lines of BidiTest.txt.
+fn sample(name str) str
+    code := match name
+        "L" => 0x61
+        "R" => 0x5D0
+        "AL" => 0x627
+        "EN" => 0x30
+        "ES" => 0x2B
+        "ET" => 0x24
+        "AN" => 0x660
+        "CS" => 0x2C
+        "NSM" => 0x300
+        "BN" => 0xAD
+        "B" => 0x2029
+        "S" => 0x9
+        "WS" => 0x20
+        "ON" => 0x21
+        "LRE" => 0x202A
+        "LRO" => 0x202D
+        "RLE" => 0x202B
+        "RLO" => 0x202E
+        "PDF" => 0x202C
+        "LRI" => 0x2066
+        "RLI" => 0x2067
+        "FSI" => 0x2068
+        "PDI" => 0x2069
+        _ => 0x61
+    "{char.from_code(code) else ' '}"
+
+fn text(hex str) str
+    mut cs := List[char]()
+    for w in hex.words()
+        n := w.to_int(16) else 0
+        cs.push(char.from_code(n) else ' ')
+    cs.join("")
+
+fn ints(xs List[int]) str
+    [if x < 0 then "x" else "{x}" for x in xs].join(" ")
+
+## The first difference from the expected levels and order, or "".
+fn check(s str, dir unicode.BidiDir, want_levels str, want_order str) str
+    levels := unicode.bidi_levels(s, dir)
+    order := unicode.bidi_order(levels)
+    if ints(levels) != want_levels
+        return "levels {ints(levels)}, want {want_levels}"
+    if ints(order) != want_order
+        return "order {ints(order)}, want {want_order}"
+    ""
+
+## The direction a test file numbers 0 (left to right), 1 (right to left) or 2 (automatic).
+fn direction(n int) unicode.BidiDir
+    match n
+        0 => unicode.BidiDir.Ltr
+        1 => unicode.BidiDir.Rtl
+        _ => unicode.BidiDir.Auto
+
+fn paragraph_level(s str, dir unicode.BidiDir, given int) int
+    if dir != unicode.BidiDir.Auto
+        return given
+    if unicode.bidi_direction(s) == unicode.BidiDir.Rtl then 1 else 0
+
+fn class_file(path str) ! Fail | fs.IoError
+    text_ := fs.read_text(path)?
+    mut levels := ""
+    mut order := ""
+    mut cases := 0
+    mut bad := 0
+    for raw in text_.lines()
+        line := raw.trim()
+        if line == "" or line.starts_with("#")
+            continue
+        if line.starts_with("@Levels:")
+            levels = line.slice(8).trim()
+        elif line.starts_with("@Reorder:")
+            order = line.slice(9).trim()
+        elif not line.starts_with("@")
+            f := line.split(";")
+            s := [sample(c) for c in f[0].words()].join("")
+            bits := f[1].trim().to_int(16) else 0
+            for d in 0..3
+                if bits.shr(d).bit_and(1) == 0
+                    continue
+                dir := direction([2, 0, 1][d])
+                cases += 1
+                why := check(s, dir, levels, order)
+                if why != ""
+                    if bad < 5
+                        print("{f[0]} (direction {d}): {why}")
+                    bad += 1
+    print("BidiTest.txt: {cases} cases, {bad} failing")
+
+fn char_file(path str) ! Fail | fs.IoError
+    text_ := fs.read_text(path)?
+    mut cases := 0
+    mut bad := 0
+    for raw in text_.lines()
+        line := raw.trim()
+        if line == "" or line.starts_with("#")
+            continue
+        f := line.split(";")
+        s := text(f[0])
+        dir := direction(f[1].to_int() else 2)
+        want_para := f[2].to_int() else 0
+        para := paragraph_level(s, dir, want_para)
+        mut why := check(s, dir, f[3].trim(), f[4].trim())
+        if why == "" and para != want_para
+            why = "paragraph level {para}, want {want_para}"
+        cases += 1
+        if why != ""
+            if bad < 5
+                print("{f[0]}: {why}")
+            bad += 1
+    print("BidiCharacterTest.txt: {cases} cases, {bad} failing")
+
+fn main() ! Fail | fs.IoError
+    args := env.args()
+    if args.len() != 1
+        return Fail(msg: "usage: bidi_conformance DIR")
+    class_file("{args[0]}/BidiTest.txt")?
+    char_file("{args[0]}/BidiCharacterTest.txt")?
