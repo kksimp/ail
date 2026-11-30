@@ -156,6 +156,12 @@ SwiGLU 0.6, rotation 0.2. The down product does half the work of gate and up in 
 `k32.product` takes `rounds`, and the plan uses rounds of 32 for a row of more than 32 groups. `layer.ail stream` times a
 kernel that only reads a buffer, for the rate the memory gives a product. Neither is measured yet.
 
+**Fourteenth run: rounds and the memory's rate (2026-11-30, a patch on da6fd748).** Rounds of 32 for the down product:
+28.1 ms, no gain over one thread a group in the token (kept: it needs 32 terms of memory, not 256). A kernel that only
+reads a 256 MB buffer: 83.4 GB/s reading `uint4` (16 bytes a load), 36 GB/s reading `uint` at 16 words a thread or
+more. The products read their weights a `uint` at a time and move 35 GB/s. So `layer32_u4i8` and its three-plane form
+now read the weights and the activation bytes as `uint4`. Not measured yet.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

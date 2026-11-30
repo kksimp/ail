@@ -437,18 +437,23 @@ kernel void attn_blocks4_f32(
     s[maxn + (f + 3) * nbm + j] = r.w;
 }
 
-// The integer sum of words `wa` to `wz` of one group of packed 4-bit weights (`gw` words at `wp`) against its activation
-// bytes (the words at `xt`: the low nibbles' first, then the high nibbles'): a part of `block_u4i8`'s sum, exact in any order.
-static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uint gw, uint wa, uint wz) {
+// The integer sum of one group of packed 4-bit weights (`gw` words at `wp`, a multiple of 4) against its activation
+// bytes (the words at `xt`: the low nibbles' first, then the high nibbles'): `block_u4i8`'s sum, exact in any order.
+// Everything is read 16 bytes at a time: on the M2 a kernel that only reads gets 83 GB/s that way and 36 with 4-byte
+// reads (ADR 1369). The pointers are 16-byte aligned (`rb` and `gb` are multiples of 16).
+static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uint gw) {
+    device const uint4 *w4 = (device const uint4 *)wp;
+    device const uint4 *xl = (device const uint4 *)xt;
+    device const uint4 *xh = (device const uint4 *)(xt + gw);
     int total = 0;
-    for (uint k0 = wa; k0 < wz; k0 += 4u) {
+    for (uint q = 0; q < gw / 4u; q++) {
+        uint4 wv = w4[q];
+        uint4 lo = xl[q];
+        uint4 hi = xh[q];
         short4 s = short4(0);
-        uint k1 = k0 + 4u < wz ? k0 + 4u : wz;
-        for (uint k = k0; k < k1; k++) {
-            uint wv = wp[k];
-            s += short4(as_type<uchar4>(wv & 0x0F0F0F0Fu)) * short4(as_type<char4>(xt[k]))
-               + short4(as_type<uchar4>((wv >> 4) & 0x0F0F0F0Fu)) * short4(as_type<char4>(xt[gw + k]));
-        }
+        for (int c = 0; c < 4; c++)
+            s += short4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu)) * short4(as_type<char4>(lo[c]))
+               + short4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu)) * short4(as_type<char4>(hi[c]));
         total += int(s.x) + int(s.y) + int(s.z) + int(s.w);
     }
     return total;
@@ -456,19 +461,31 @@ static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uin
 
 // `layer32_u4i8` for the three digit planes at once: the weights are read once.
 static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, device const uint *xb, device const uint *xc, uint gw) {
+    device const uint4 *w4 = (device const uint4 *)wp;
+    device const uint4 *al = (device const uint4 *)xa;
+    device const uint4 *ah = (device const uint4 *)(xa + gw);
+    device const uint4 *bl = (device const uint4 *)xb;
+    device const uint4 *bh = (device const uint4 *)(xb + gw);
+    device const uint4 *cl = (device const uint4 *)xc;
+    device const uint4 *ch = (device const uint4 *)(xc + gw);
     int3 total = int3(0);
-    for (uint k0 = 0; k0 < gw; k0 += 4u) {
+    for (uint q = 0; q < gw / 4u; q++) {
+        uint4 wv = w4[q];
+        uint4 a0 = al[q];
+        uint4 a1 = ah[q];
+        uint4 b0 = bl[q];
+        uint4 b1 = bh[q];
+        uint4 c0 = cl[q];
+        uint4 c1 = ch[q];
         short4 sa = short4(0);
         short4 sb = short4(0);
         short4 sc = short4(0);
-        uint k1 = k0 + 4u < gw ? k0 + 4u : gw;
-        for (uint k = k0; k < k1; k++) {
-            uint wv = wp[k];
-            short4 lo = short4(as_type<uchar4>(wv & 0x0F0F0F0Fu));
-            short4 hi = short4(as_type<uchar4>((wv >> 4) & 0x0F0F0F0Fu));
-            sa += lo * short4(as_type<char4>(xa[k])) + hi * short4(as_type<char4>(xa[gw + k]));
-            sb += lo * short4(as_type<char4>(xb[k])) + hi * short4(as_type<char4>(xb[gw + k]));
-            sc += lo * short4(as_type<char4>(xc[k])) + hi * short4(as_type<char4>(xc[gw + k]));
+        for (int c = 0; c < 4; c++) {
+            short4 lo = short4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu));
+            short4 hi = short4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu));
+            sa += lo * short4(as_type<char4>(a0[c])) + hi * short4(as_type<char4>(a1[c]));
+            sb += lo * short4(as_type<char4>(b0[c])) + hi * short4(as_type<char4>(b1[c]));
+            sc += lo * short4(as_type<char4>(c0[c])) + hi * short4(as_type<char4>(c1[c]));
         }
         total += int3(int(sa.x) + int(sa.y) + int(sa.z) + int(sa.w), int(sb.x) + int(sb.y) + int(sb.z) + int(sb.w),
                       int(sc.x) + int(sc.y) + int(sc.z) + int(sc.w));
@@ -551,7 +568,7 @@ kernel void NAME(                                                               
                     a1 = a.y;                                                                                           \
                     a2 = a.z;                                                                                           \
                 } else {                                                                                                \
-                    a0 = layer32_u4i8(wp, x0 + c0, gw, 0u, gw);                                                         \
+                    a0 = layer32_u4i8(wp, x0 + c0, gw);                                                                 \
                 }                                                                                                       \
             }                                                                                                           \
             float s = e32_scale(sc[soff + row * srow + g * sgrp], sfmt);                                                \
