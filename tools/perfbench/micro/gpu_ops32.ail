@@ -1,0 +1,63 @@
+# The f32 decode ops (std.gpu.25, ADR 1369) at the shapes of gpu_ops.ail (1.5B: dim 1536, ffn 8960, 12 heads, 2 KV heads, head
+# size 128, vocabulary 151,936): the best of 5 `run_all` that waits, 28 copies of each op, microseconds an op. Prints nothing but
+# `no metal` where there is no Metal. `ail build tools/perfbench/micro/gpu_ops32.ail -o gpu_ops32 && ./gpu_ops32`.
+use std.gpu
+use std.gpu.decode
+use std.time
+
+fn best(dev gpu.Device, name str, jobs List[gpu.Job], per int) ! gpu.GpuError
+    mut b := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        b = b.min(time.mono_ns() - t0)
+    print("{name}: {b / 1000 / per} us an op ({jobs.len()} ops in one buffer)")
+
+fn rep(j gpu.Job, k int) List[gpu.Job]
+    [j for _i in 0..k]
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    ops := decode.open32(dev)?
+    dim := 1536
+    ffn := 8960
+    x := dev.buffer(4 * ffn)?
+    y := dev.buffer(4 * ffn)?
+    z := dev.buffer(4 * ffn)?
+    eps := 0.000001.to_f32()
+    best(dev, "rms32 mode 0, dim", rep(ops.rms(x, y, z, dim, eps, 0), 28), 28)?
+    best(dev, "rms32 mode 1, dim", rep(ops.rms(x, y, z, dim, eps, 1), 28), 28)?
+    best(dev, "swiglu32, ffn", rep(ops.swiglu(x, y, z, ffn), 28), 28)?
+    best(dev, "add32, dim", rep(ops.add(x, y, z, dim), 28), 28)?
+    heads := 12
+    nkv := 2
+    hd := 128
+    for n in [128, 512, 2048]
+        kc := dev.buffer(2 * n * nkv * hd)?
+        vc := dev.buffer(2 * n * nkv * hd)?
+        sc := dev.buffer(4 * heads * (n + hd * ((n + 15) / 16)))?
+        mut jobs := List[gpu.Job]()
+        for _l in 0..28
+            jobs.extend(ops.attn_fast(x, kc, vc, sc, z, n, heads, nkv, hd, n))
+        best(dev, "attention32, {n} positions", jobs, 28)?
+    out := dev.buffer(4)?
+    lg := dev.buffer(4 * 151936)?
+    best(dev, "argmax32, 151936", [ops.argmax(lg, out, 151936)], 1)?
+    groups := 48
+    for rows in [8960, 151936]
+        sums := dev.buffer(4 * 3 * rows * groups)?
+        sc := dev.buffer(2 * rows * groups)?
+        bi := dev.buffer(2 * rows * groups)?
+        sx := dev.buffer(4 * groups)?
+        cx := dev.buffer(4 * groups)?
+        xs := dev.buffer(4 * groups)?
+        fo := dev.buffer(4 * rows)?
+        s := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+        best(
+            dev,
+            "fold32 mode 0, {rows} rows x 48 groups",
+            [ops.fold(sums, sc, bi, sx, cx, xs, fo, rows, groups, 1, 1, 0, rows * groups, s, 0)],
+            1,
+        )?
