@@ -1,4 +1,4 @@
-## std.gpu.17 to std.gpu.20: the activation packing (binary64 and f32) and the attention on the GPU give the CPU's bits.
+## std.gpu.17 to std.gpu.21: the activation packing (binary64 and f32) and the attention on the GPU give the CPU's bits.
 ## Prints `gpu layer ok` on every host: where there is no Metal it stops there.
 use std.gpu
 use std.gpu.decode
@@ -184,6 +184,37 @@ fn main() ! gpu.GpuError
         assert(buf_bytes(xt, 4 * cols) == want_xt, "f32 pack digits differ, group {group}")
         assert(sx.read_f32(cols / group) == want_sx, "f32 pack scales differ, group {group}")
         assert(xs.read_f32(cols / group) == want_xs, "f32 pack sums differ, group {group}")
+    # std.gpu.21: the stacked forms give the numbers of `Ops32.kv_append` and `Ops32.swiglu`
+    o32 := decode.open32(dev)?
+    sw := 24
+    soff := 40
+    st := [v.to_f32().to_float() for v in vals(soff + 2 * sw, 2.5, 59)]
+    stb := dev.buffer(4 * (soff + 2 * sw))?
+    stb.write_f32(st)
+    kb32 := dev.buffer(4 * sw)?
+    vb32 := dev.buffer(4 * sw)?
+    kb32.write_f32(st[soff..soff + sw])
+    vb32.write_f32(st[soff + sw..soff + 2 * sw])
+    kc1 := dev.buffer(2 * 3 * sw)?
+    vc1 := dev.buffer(2 * 3 * sw)?
+    kc2 := dev.buffer(2 * 3 * sw)?
+    vc2 := dev.buffer(2 * 3 * sw)?
+    half_n := soff / 2 + sw
+    sw1 := dev.buffer(4 * half_n)?
+    sw2 := dev.buffer(4 * half_n)?
+    gb32 := dev.buffer(4 * half_n)?
+    ub32 := dev.buffer(4 * half_n)?
+    gb32.write_f32(st[..half_n])
+    ub32.write_f32(st[half_n..])
+    dev.run_all([
+        k32.kv_append_at(stb, kc1, vc1, 2, sw, soff),
+        o32.kv_append(kb32, vb32, kc2, vc2, 2, sw),
+        k32.swiglu_at(stb, sw1, half_n),
+        o32.swiglu(gb32, ub32, sw2, half_n),
+    ])?
+    assert(kc1.take(2 * 3 * sw) == kc2.take(2 * 3 * sw), "stacked kv_append keys differ")
+    assert(vc1.take(2 * 3 * sw) == vc2.take(2 * 3 * sw), "stacked kv_append values differ")
+    assert(sw1.read_f32(half_n) == sw2.read_f32(half_n), "stacked swiglu differs")
     heads := 4
     nkv := 2
     for hd in [16, 20]

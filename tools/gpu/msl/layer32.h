@@ -48,3 +48,32 @@ kernel void pack_planes_f32(
         xt[at + 12] = uchar(0);
     }
 }
+
+// ---- Stacked products (std.gpu.21): the q, k and v products of a layer share their input, so they run as one product
+// of `dim + 2 * w` rows whose output is q, then k, then v; gate and up likewise as `2 * n` rows. These two kernels read
+// such an output in place of two buffers.
+
+// `kv_append_f32` of ops32.h with the key at qkv[off ..] and the value at qkv[off + w ..].
+kernel void kv_append_at_f32(
+    device const float *qkv [[buffer(0)]],
+    device ushort *kc [[buffer(1)]],
+    device ushort *vc [[buffer(2)]],
+    constant int &pos [[buffer(3)]],
+    constant int &w [[buffer(4)]],
+    constant int &off [[buffer(5)]],
+    OPS_ARGS)
+{
+    kc[pos * w + int(i)] = as_type<ushort>(half(qkv[off + int(i)]));
+    vc[pos * w + int(i)] = as_type<ushort>(half(qkv[off + w + int(i)]));
+}
+
+// `swiglu_f32` of ops32.h with the gate at gu[0 ..] and the up product at gu[n ..].
+kernel void swiglu_at_f32(
+    device const float *gu [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    OPS_ARGS)
+{
+    float gi = gu[i];
+    out[i] = gi / (1.0f + e32_exp(-gi)) * gu[uint(n) + i];
+}

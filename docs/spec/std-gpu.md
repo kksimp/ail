@@ -297,7 +297,14 @@ from zero, and `xt` has the same digits layout. `sx` and `xs` are read by `Ops32
 With it a whole layer of the f32 profile stays on the device, and `tools/gpu/layer/layer.ail` compares every vector of that
 layer with the same expressions in AIL's `f32`, bit for bit. *(ADR 1369)*
 
-```ail rules=std.gpu.17,std.gpu.18,std.gpu.19,std.gpu.20 norun
+**std.gpu.21** — *(experimental)* Products that share an input may run as one product whose rows are theirs one after the
+other (a row's number does not depend on the other rows). Two kernels of `layer.open32` read such an output:
+`k32.kv_append_at(qkv, kc, vc, pos, w, off)` is `Ops32.kv_append` with the key at `qkv[off..off + w]` and the value in the
+`w` numbers after it, and `k32.swiglu_at(gu, out, n)` is `Ops32.swiglu` with the gate at `gu[..n]` and the up product at
+`gu[n..2 * n]`. `Ops32.rope` over `heads + nkv` heads rotates q and k of a stacked q, k, v output in one job, and
+`Ops32.attn_fast` reads q at its start. *(ADR 1369)*
+
+```ail rules=std.gpu.17,std.gpu.18,std.gpu.19,std.gpu.20,std.gpu.21 norun
 use std.gpu
 use std.gpu.layer
 
@@ -327,6 +334,13 @@ fn main() ! gpu.GpuError
     xs32 := dev.buffer(4)?
     dev.run_all([k32.pack(x32, xt, sx32, xs32, 16, 16)])?
     print(xs32.read_f32(1))              # [12.0]
+    gu := dev.buffer(4 * 4)?
+    gu.write_f32([0.0, 2.0, 3.0, 5.0])
+    act := dev.buffer(4 * 2)?
+    kc16 := dev.buffer(2 * 2)?
+    vc16 := dev.buffer(2 * 2)?
+    dev.run_all([k32.swiglu_at(gu, act, 2), k32.kv_append_at(gu, kc16, vc16, 0, 1, 2)])?
+    print(act.read_f32(1))               # [0.0]: 0.0 / (1.0 + exp32(0.0)) * 3.0
 ```
 
 **std.gpu.25** — `decode.open32(dev)` *(experimental)*: the ops of std.gpu.10-12 with single-precision numbers, which the GPU does

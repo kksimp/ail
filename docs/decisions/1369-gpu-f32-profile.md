@@ -36,6 +36,16 @@ the layer written in AIL's `f32` (`layer_cpu32` of `tools/gpu/layer/layer.ail`),
 `Ops32` and `Kernels32`, and the 15 vectors must be equal bit for bit. In the cloud the plan replays as C++ compiled with
 `-ffp-contract=off`: three small shapes and the model shape (1536 wide, 12 heads, position 80), no difference.
 
+**A whole token (2026-11-30, the layer lane).** Measured on an M2 at 5e737bdf, one f32 layer of the model shape with every
+vector equal to the CPU's: 7.0 ms at position 255 and 4.8 ms at position 1023, 33 dispatches in one command buffer; the integer
+product (`u4i8`, 7 dispatches) and its fold are most of it. To cut dispatches, the products that share an input are stacked
+(std.gpu.21): q, k and v are one product of `dim + 2 * w` rows and gate and up one of `2 * ffn`, read by `kv_append_at` and
+`swiglu_at`; a layer is then 24 dispatches. `tools/gpu/layer/layer.ail token [POS [LAYERS]]` builds a whole token as one plan
+(28 layers, the final RMSNorm, the output product over 151,936 rows, `argmax`), runs it in one command buffer, compares every
+layer's output, the logits and the token with the layer in AIL `f32`, and prints the milliseconds and tokens a second; only the
+4 bytes of the token come back. A token of 3 small layers replays as C++ in the cloud with no difference. The weights are made up
+(4-bit, one scale and bias a group of 64), so the time is that of the shape, not of a model file.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.
