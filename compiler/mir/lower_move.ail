@@ -106,6 +106,15 @@ fn Lower.note_let_rest(mut self, body List[ast.Stmt], at int)
                 return
             root := path_root(value) else return
             key := lookup(root) else return
+            if self.ref_path(value)
+                # A place behind a `ref`: any call or store through another name may change it
+                # (own.ref.1), so only a rest of the block with neither lets the binding read it in place.
+                for k in at + 1..body.len()
+                    if stmt_mutates(body[k], root) or stmt_mutates(body[k], "#call") or stmt_mutates(body[k], "#store")
+                        return
+                p := expr_pos(value)
+                facts.rest_ok = "{fname}|{p.line}:{p.col}"
+                return
             if not facts.locals.contains("{fname}|{key}") or self.path_ty(value) == none
                 return
             for k in at + 1..body.len()
@@ -161,6 +170,33 @@ fn Lower.path_ty(self, e ast.Expr) Ty?
             if shared_ty(t)
                 return none
             t
+        _ => none
+
+## Whether `e` is a field path (`r.a.b`) that starts at a local `ref` to a struct, with no other shared
+## object on the way, and ends in a list, map or struct that binding would copy.
+fn Lower.ref_path(self, e ast.Expr) bool
+    match e
+        Member(r, f, _) =>
+            t := self.ref_path_ty(r) else return false
+            ft := self.field_ty(t, f) else return false
+            not shared_ty(ft) and (ft.is_coll() or needs_copy(ft))
+        _ => false
+
+## The struct type that `e` holds: a `ref` local's struct, or a field path inside one.
+fn Lower.ref_path_ty(self, e ast.Expr) Ty?
+    match e
+        Name(n, _) =>
+            key := lookup(n) else return none
+            t := var_ty.get(key) else return none
+            match t
+                Ref(Struct(k)) => Ty.Struct(k)
+                _ => none
+        Member(r, f, _) =>
+            base := self.ref_path_ty(r) else return none
+            t := self.field_ty(base, f) else return none
+            match t
+                Struct(_) => t
+                _ => none
         _ => none
 
 ## The type of field `f` of a struct or tuple type `t`.

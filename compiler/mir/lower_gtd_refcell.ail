@@ -12,12 +12,14 @@ use ast
 fn Lower.deref_use(mut self, v Val, pos ast.Pos) Val
     match v.ty
         Ref(t) =>
-            busy := call("rt.refcell_busy", [v.id], Ty.Bool)
-            ok := check_branch(op("not", [busy], Ty.Bool))
-            trap_open("own.ref.7", pos)
-            say("this `ref` cell is used while a `mut` access to it is in progress (another copy of the reference is being changed)")
-            trap_close(pos)
-            cur = ok
+            if not self.ref_checked(v.id)
+                busy := call("rt.refcell_busy", [v.id], Ty.Bool)
+                ok := check_branch(op("not", [busy], Ty.Bool))
+                trap_open("own.ref.7", pos)
+                say("this `ref` cell is used while a `mut` access to it is in progress (another copy of the reference is being changed)")
+                trap_close(pos)
+                cur = ok
+                self.ref_note_checked(v.id)
             traits.ref_obj = v.id
             if ref_scalar(t)
                 return Val(id: load(v.id, 0, t), ty: t)
@@ -43,3 +45,25 @@ fn Lower.ref_leave(mut self, rcv Recv, old int)
 fn ref_of(obj int, recv Val?) int
     r := recv else return -1
     if r.id == obj then obj else -1
+
+## Whether cell `obj` was checked earlier in the current block with no call since: only a call can
+## mark a cell in use (`rt.refcell_enter` is the one writer of the mark), so the first check still holds.
+fn Lower.ref_checked(self, obj int) bool
+    if traits.ref_ok_fn != fname or traits.ref_ok_block != cur or not traits.ref_ok_objs.contains(obj)
+        return false
+    insts := blocks[cur].insts
+    mut k := traits.ref_ok_at
+    while k < insts.len()
+        if insts[k].op == "call" or insts[k].op == "icall"
+            return false
+        k += 1
+    true
+
+## Note that `obj` was just checked: the block is the one after the check, which has no call yet.
+fn Lower.ref_note_checked(mut self, obj int)
+    if traits.ref_ok_fn != fname or traits.ref_ok_block != cur
+        traits.ref_ok_fn = fname
+        traits.ref_ok_block = cur
+        traits.ref_ok_at = blocks[cur].insts.len()
+        traits.ref_ok_objs = []
+    traits.ref_ok_objs.push(obj)

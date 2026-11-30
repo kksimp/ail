@@ -750,7 +750,7 @@ fn is_const_expr(e ast.Expr) bool
 ## unwrapping it into a `mut` binding copies it (own.val.1).
 fn is_shared_opt(t Ty) bool
     inner := t.opt_inner() else return false
-    if needs_copy(inner)
+    if needs_copy(inner) or inner.is_ref()
         return true
     is_number(inner) or inner == Ty.Str or is_enum(inner) or is_shared_opt(inner)
 
@@ -1598,7 +1598,9 @@ fn stmt_mutates(s ast.Stmt, name str) bool
                 return true
             o := other else return false
             else_mutates(o, name)
-        Assign(target, _, value, _) => root_is(target, name) or expr_mutates(value, name)
+        Assign(target, _, value, _) => root_is(target, name)
+            or name == "#store" and stores_through(target)
+            or expr_mutates(value, name)
         While(cond, body, _) => expr_mutates(cond, name) or block_mutates(body, name)
         For(_, _, _, mutable, it, body, _) => for_mutates(mutable, it, body, name)
         Return(v, _) =>
@@ -1617,6 +1619,12 @@ fn stmt_mutates(s ast.Stmt, name str) bool
 ## A `for mut` changes its list through the variable.
 fn for_mutates(mutable bool, it ast.Expr, body List[ast.Stmt], name str) bool
     mutable and root_is(it, name) or expr_mutates(it, name) or block_mutates(body, name)
+
+## Whether assigning to `e` writes a field or element, not a variable: another name may reach it ("#store").
+fn stores_through(e ast.Expr) bool
+    match e
+        Name => false
+        _ => true
 
 fn root_is(e ast.Expr, name str) bool
     match e
