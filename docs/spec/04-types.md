@@ -2705,7 +2705,12 @@ sign of the operands is ignored, `gcd(0, 0)` is 0 and `lcm` with a 0 is 0.
 2, 4, 8 and so on and false for 0 and negative values. These trap
 (`expr.arith.1`) when the result is not an `int` (`gcd` of the smallest `int`
 and 0, `lcm` that overflows), for `isqrt` of a negative value, and for `log2`
-of a value of 0 or less. *(ADR 1227)*
+of a value of 0 or less. `x.leading_zeros()`, `x.trailing_zeros()` and
+`x.count_ones()`, on `int` and on every sized integer, count the zero bits above
+the highest set bit, the zero bits below the lowest set bit, and the set bits,
+in the width of the type (64 for `int` and `u64`, 8 for `u8` and `i8`); a
+negative value counts its two's complement bits. All three return an `int`,
+never trap, and give the width for 0. *(ADR 1227, ADR 1380)*
 
 ```ail rules=type.num.17
 fn main()
@@ -2714,6 +2719,10 @@ fn main()
     print(99.isqrt())               # 9
     print(1024.log2())              # 10
     print(96.is_pow2())             # false
+    print(1.leading_zeros())        # 63
+    print(40.trailing_zeros())      # 3
+    print(255.to_u8().count_ones()) # 8
+    print(0.to_u16().trailing_zeros())  # 16: the width for 0
 ```
 
 **type.num.18** — `float` classification and constants. `x.is_nan()`,
