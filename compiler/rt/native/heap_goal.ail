@@ -53,6 +53,9 @@ HG_BACK_MAX := 64
 HG_TRIAL_LIVE := 50331648
 
 HG_SLACK_MIN := 4
+## Under this many live bytes the slack stops at `HG_SLACK_SMALL` (1.5 times live).
+HG_SMALL_LIVE := 67108864
+HG_SLACK_SMALL := 6
 HG_SLACK_MAX := 12
 ## The widest slack of the toolchain's own compiler (`hg_wide`, ADR 1226).
 HG_SLACK_WIDE := 20
@@ -184,6 +187,10 @@ fn hg_goal(live int) int
         if gc * 4000 < whole * HG_LO
             floor = floor / 2
     widest := if hs(HG_WIDEST) > 0 then hs(HG_WIDEST) else HG_SLACK_MAX
+    # A small live set sits in cache, so each collection is cheap and a narrow
+    # goal costs no time: its goal stays at `HG_SLACK_SMALL`.
+    if hs(HG_WIDEST) == 0 and live < HG_SMALL_LIVE and widest > HG_SLACK_SMALL
+        widest = HG_SLACK_SMALL
     if slack > widest
         slack = widest
     if slack < HG_SLACK_MIN
