@@ -27,7 +27,18 @@ fn signed_right(r net.Request) bool
         pairs.push((k, r.query[k]))
     stamp := r.headers.get("x-amz-date") else ""
     payload := r.headers.get("x-amz-content-sha256") else ""
-    want := s3.sign_request("SECRET", "AKID", "us-east-1", "s3", stamp, r.method, r.path, pairs, h, payload)
+    want := s3.sign_request(
+        "SECRET",
+        "AKID",
+        "us-east-1",
+        "s3",
+        stamp,
+        r.method,
+        r.path,
+        pairs,
+        h,
+        payload,
+    )
     want.signature == tail[1]
 
 fn handler(r net.Request) net.Response
@@ -50,27 +61,46 @@ fn handler(r net.Request) net.Response
     if r.method == "GET" and r.path == "/bkt"
         return listing(r)
     if r.method == "POST" and r.path == "/bkt/big.bin" and r.query.contains("uploads")
-        return reply(200, "<InitiateMultipartUploadResult><Bucket>bkt</Bucket><Key>big.bin</Key><UploadId>U1</UploadId></InitiateMultipartUploadResult>")
+        return reply(
+            200,
+            "<InitiateMultipartUploadResult><Bucket>bkt</Bucket><Key>big.bin</Key><UploadId>U1</UploadId></InitiateMultipartUploadResult>",
+        )
     if r.method == "PUT" and r.path == "/bkt/big.bin"
         n := r.query["partNumber"]
         return net.Response(status: 200, headers: {"etag": "\"p{n}\""}, body: "")
     if r.method == "POST" and r.path == "/bkt/big.bin" and r.query.contains("uploadId")
-        both := r.body.contains("<PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag>") and r.body.contains("<PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag>")
+        both := r.body.contains("<PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag>")
+            and r.body.contains("<PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag>")
         if not both
             return problem(400, "MalformedXML", r.body)
         if r.query["uploadId"] == "U2"
-            return reply(200, "<Error><Code>InternalError</Code><Message>try again</Message></Error>")
-        return reply(200, "<CompleteMultipartUploadResult><Key>big.bin</Key><ETag>&quot;final-2&quot;</ETag></CompleteMultipartUploadResult>")
+            return reply(
+                200,
+                "<Error><Code>InternalError</Code><Message>try again</Message></Error>",
+            )
+        return reply(
+            200,
+            "<CompleteMultipartUploadResult><Key>big.bin</Key><ETag>&quot;final-2&quot;</ETag></CompleteMultipartUploadResult>",
+        )
     if r.method == "DELETE" and r.path == "/bkt/big.bin"
         return reply(204, "")
     problem(404, "NoSuchBucket", "{r.method} {r.path}")
 
 fn listing(r net.Request) net.Response
     if r.query.contains("delimiter")
-        return reply(200, "<ListBucketResult><Name>bkt</Name><Prefix>d/</Prefix><IsTruncated>false</IsTruncated><Contents><Key>d/x</Key><Size>7</Size></Contents><CommonPrefixes><Prefix>d/sub1/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>d/sub2/</Prefix></CommonPrefixes></ListBucketResult>")
+        return reply(
+            200,
+            "<ListBucketResult><Name>bkt</Name><Prefix>d/</Prefix><IsTruncated>false</IsTruncated><Contents><Key>d/x</Key><Size>7</Size></Contents><CommonPrefixes><Prefix>d/sub1/</Prefix></CommonPrefixes><CommonPrefixes><Prefix>d/sub2/</Prefix></CommonPrefixes></ListBucketResult>",
+        )
     if (r.query.get("continuation-token") else "") == "T1"
-        return reply(200, "<ListBucketResult><Name>bkt</Name><IsTruncated>false</IsTruncated><Contents><Key>c.txt</Key><Size>3</Size><ETag>&quot;e3&quot;</ETag></Contents></ListBucketResult>")
-    reply(200, "<ListBucketResult><Name>bkt</Name><IsTruncated>true</IsTruncated><NextContinuationToken>T1</NextContinuationToken><Contents><Key>a.txt</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;e1&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents><Contents><Key>b.txt</Key><Size>2</Size><ETag>&quot;e2&quot;</ETag></Contents></ListBucketResult>")
+        return reply(
+            200,
+            "<ListBucketResult><Name>bkt</Name><IsTruncated>false</IsTruncated><Contents><Key>c.txt</Key><Size>3</Size><ETag>&quot;e3&quot;</ETag></Contents></ListBucketResult>",
+        )
+    reply(
+        200,
+        "<ListBucketResult><Name>bkt</Name><IsTruncated>true</IsTruncated><NextContinuationToken>T1</NextContinuationToken><Contents><Key>a.txt</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;e1&quot;</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents><Contents><Key>b.txt</Key><Size>2</Size><ETag>&quot;e2&quot;</ETag></Contents></ListBucketResult>",
+    )
 
 fn main() !
     srv := net.serve("127.0.0.1:0")?

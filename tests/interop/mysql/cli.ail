@@ -82,11 +82,28 @@ fn types_bin(url str) ! mysql.MyError
 fn crud(url str) ! mysql.MyError
     mut c := mysql.connect(url)?
     c.batch("DROP TABLE IF EXISTS i_items; CREATE TABLE i_items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(100) NOT NULL UNIQUE, qty INT, price DOUBLE, ok BOOL, pic BLOB, note TEXT, tiny TINYINT) CHARACTER SET utf8mb4")?
-    n := c.exec("INSERT INTO i_items (name, qty, price, ok, pic, note) VALUES (?, ?, ?, ?, ?, ?)", [mysql.Value.Text("O'Brien; DROP TABLE i_items; --"), mysql.Value.Int(3), mysql.Value.Real(2.5), mysql.Value.Bool(true), mysql.Value.Blob(b"\x00\x01\xff"), mysql.Value.Null])?
+    n := c.exec("INSERT INTO i_items (name, qty, price, ok, pic, note) VALUES (?, ?, ?, ?, ?, ?)", [
+        mysql.Value.Text("O'Brien; DROP TABLE i_items; --"),
+        mysql.Value.Int(3),
+        mysql.Value.Real(2.5),
+        mysql.Value.Bool(true),
+        mysql.Value.Blob(b"\x00\x01\xff"),
+        mysql.Value.Null,
+    ])?
     print("insert {n} last_id {c.last_id}")
-    n2 := c.exec("INSERT INTO i_items (name, qty) VALUES (?, ?), (?, ?), (?, ?)", [mysql.Value.Text("b"), mysql.Value.Int(10), mysql.Value.Text("héllo €"), mysql.Value.Int(20), mysql.Value.Text("d"), mysql.Value.Int(30)])?
+    n2 := c.exec("INSERT INTO i_items (name, qty) VALUES (?, ?), (?, ?), (?, ?)", [
+        mysql.Value.Text("b"),
+        mysql.Value.Int(10),
+        mysql.Value.Text("héllo €"),
+        mysql.Value.Int(20),
+        mysql.Value.Text("d"),
+        mysql.Value.Int(30),
+    ])?
     print("insert_many {n2} last_id {c.last_id}")
-    rows := c.query("SELECT id, name, qty, price, ok, pic, note FROM i_items WHERE qty >= ? ORDER BY id", [mysql.Value.Int(3)])?
+    rows := c.query(
+        "SELECT id, name, qty, price, ok, pic, note FROM i_items WHERE qty >= ? ORDER BY id",
+        [mysql.Value.Int(3)],
+    )?
     print("rows {rows.len()}")
     r := rows[0]
     print("first {oi(r.int("id"))} {o(r.str("name"))} {oi(r.int("qty"))} {of(r.float("price"))} {ob(r.bool("ok"))} {hx(r.bytes("pic"))} null={r.is_null("note")}")
@@ -97,7 +114,12 @@ fn crud(url str) ! mysql.MyError
     fails(mut c, "dup", "INSERT INTO i_items (name) VALUES (?)", [mysql.Value.Text("b")])
     fails(mut c, "missing_table", "SELECT * FROM i_nosuchtable", [])
     fails(mut c, "syntax", "SELEC 1", [])
-    fails(mut c, "range", "INSERT INTO i_items (name, tiny) VALUES (?, ?)", [mysql.Value.Text("e"), mysql.Value.Int(1000)])
+    fails(
+        mut c,
+        "range",
+        "INSERT INTO i_items (name, tiny) VALUES (?, ?)",
+        [mysql.Value.Text("e"), mysql.Value.Int(1000)],
+    )
     print("still_usable {oi(c.query("SELECT 5 AS n", [])?[0].int("n"))}")
     big := "x".repeat(200000)
     echo := c.query("SELECT LENGTH(?) AS n", [mysql.Value.Text(big)])?
@@ -127,7 +149,10 @@ fn many(url str) ! mysql.MyError
     mut i := 0
     c.begin()?
     while i < 2000
-        _ := c.exec("INSERT INTO i_many VALUES (?, ?)", [mysql.Value.Int(i), mysql.Value.Text("y".repeat(50))])?
+        _ := c.exec("INSERT INTO i_many VALUES (?, ?)", [
+            mysql.Value.Int(i),
+            mysql.Value.Text("y".repeat(50)),
+        ])?
         i += 1
     c.commit()?
     gen := c.query("SELECT n, s FROM i_many ORDER BY n", [])?

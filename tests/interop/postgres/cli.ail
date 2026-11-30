@@ -50,7 +50,10 @@ fn auth(url str)
 
 fn types(url str) ! postgres.PgError
     mut c := postgres.connect(url)?
-    rows := c.query("SELECT 42::int4 AS a, 9000000000::int8 AS b, 2.5::float8 AS c, true AS d, 'héllo €'::text AS e, '\\xdeadbeef'::bytea AS f, NULL::text AS g, 1.25::numeric AS h, '2024-01-02 03:04:05'::timestamp AS i, '\{\"a\": 1}'::jsonb AS j, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid AS k, ARRAY[1,2,3] AS l, 7::int2 AS m, 1.5::float4 AS n, false AS o", [])?
+    rows := c.query(
+        "SELECT 42::int4 AS a, 9000000000::int8 AS b, 2.5::float8 AS c, true AS d, 'héllo €'::text AS e, '\\xdeadbeef'::bytea AS f, NULL::text AS g, 1.25::numeric AS h, '2024-01-02 03:04:05'::timestamp AS i, '\{\"a\": 1}'::jsonb AS j, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid AS k, ARRAY[1,2,3] AS l, 7::int2 AS m, 1.5::float4 AS n, false AS o",
+        [],
+    )?
     print("rows {rows.len()}")
     r := rows[0]
     print("int4 {oi(r.int("a"))}")
@@ -73,11 +76,31 @@ fn types(url str) ! postgres.PgError
 fn crud(url str) ! postgres.PgError
     mut c := postgres.connect(url)?
     c.batch("DROP TABLE IF EXISTS i_items; CREATE TABLE i_items (id serial PRIMARY KEY, name text NOT NULL UNIQUE, qty int, price float8, ok bool, pic bytea, note text)")?
-    n := c.exec("INSERT INTO i_items (name, qty, price, ok, pic, note) VALUES ($1, $2, $3, $4, $5, $6)", [postgres.Value.Text("O'Brien; DROP TABLE i_items; --"), postgres.Value.Int(3), postgres.Value.Real(2.5), postgres.Value.Bool(true), postgres.Value.Blob(b"\x00\x01\xff"), postgres.Value.Null])?
+    n := c.exec(
+        "INSERT INTO i_items (name, qty, price, ok, pic, note) VALUES ($1, $2, $3, $4, $5, $6)",
+        [
+            postgres.Value.Text("O'Brien; DROP TABLE i_items; --"),
+            postgres.Value.Int(3),
+            postgres.Value.Real(2.5),
+            postgres.Value.Bool(true),
+            postgres.Value.Blob(b"\x00\x01\xff"),
+            postgres.Value.Null,
+        ],
+    )?
     print("insert {n}")
-    n2 := c.exec("INSERT INTO i_items (name, qty) VALUES ($1, $2), ($3, $4), ($5, $6)", [postgres.Value.Text("b"), postgres.Value.Int(10), postgres.Value.Text("héllo €"), postgres.Value.Int(20), postgres.Value.Text("d"), postgres.Value.Int(30)])?
+    n2 := c.exec("INSERT INTO i_items (name, qty) VALUES ($1, $2), ($3, $4), ($5, $6)", [
+        postgres.Value.Text("b"),
+        postgres.Value.Int(10),
+        postgres.Value.Text("héllo €"),
+        postgres.Value.Int(20),
+        postgres.Value.Text("d"),
+        postgres.Value.Int(30),
+    ])?
     print("insert_many {n2}")
-    rows := c.query("SELECT id, name, qty, price, ok, pic, note FROM i_items WHERE qty >= $1 ORDER BY id", [postgres.Value.Int(3)])?
+    rows := c.query(
+        "SELECT id, name, qty, price, ok, pic, note FROM i_items WHERE qty >= $1 ORDER BY id",
+        [postgres.Value.Int(3)],
+    )?
     print("rows {rows.len()}")
     r := rows[0]
     print("first {oi(r.int("id"))} {o(r.str("name"))} {oi(r.int("qty"))} {of(r.float("price"))} {ob(r.bool("ok"))} {hx(r.bytes("pic"))} null={r.is_null("note")}")

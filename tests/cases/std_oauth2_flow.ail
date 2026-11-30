@@ -5,7 +5,11 @@ use std.url
 use std.oauth2
 
 fn reply(ex net.Exchange, status int, body str) !
-    ex.respond(net.Response(status: status, headers: {"content-type": "application/json"}, body: body))?
+    ex.respond(net.Response(
+        status: status,
+        headers: {"content-type": "application/json"},
+        body: body,
+    ))?
 
 fn oauth_error(ex net.Exchange, status int, code str, why str) !
     reply(ex, status, "\{\"error\":\"{code}\",\"error_description\":\"{why}\"}")?
@@ -32,13 +36,21 @@ fn answer(ex net.Exchange) !
         reply(ex, 500, "oops")?
         return
     if r.path == "/device"
-        reply(ex, 200, "\{\"device_code\":\"D-ok\",\"user_code\":\"WDJB-MJHT\",\"verification_uri\":\"http://x/verify\",\"expires_in\":600,\"interval\":0}")?
+        reply(
+            ex,
+            200,
+            "\{\"device_code\":\"D-ok\",\"user_code\":\"WDJB-MJHT\",\"verification_uri\":\"http://x/verify\",\"expires_in\":600,\"interval\":0}",
+        )?
         return
     if grant == "authorization_code"
         if (f.get("code") else "") != "abc" or (f.get("code_verifier") else "") != "ver"
             oauth_error(ex, 400, "invalid_grant", "bad code")?
             return
-        reply(ex, 200, "\{\"access_token\":\"AT1\",\"token_type\":\"bearer\",\"expires_in\":3600,\"refresh_token\":\"RT1\",\"scope\":\"read write\",\"id_token\":\"{who}\"}")?
+        reply(
+            ex,
+            200,
+            "\{\"access_token\":\"AT1\",\"token_type\":\"bearer\",\"expires_in\":3600,\"refresh_token\":\"RT1\",\"scope\":\"read write\",\"id_token\":\"{who}\"}",
+        )?
         return
     if grant == "refresh_token"
         if (f.get("refresh_token") else "") != "RT1"
@@ -51,7 +63,11 @@ fn answer(ex net.Exchange) !
             oauth_error(ex, 401, "invalid_client", "no credentials")?
             return
         scope := f.get("scope") else "none"
-        reply(ex, 200, "\{\"access_token\":\"CC\",\"token_type\":\"Bearer\",\"scope\":\"{scope}\",\"id_token\":\"{who}\"}")?
+        reply(
+            ex,
+            200,
+            "\{\"access_token\":\"CC\",\"token_type\":\"Bearer\",\"scope\":\"{scope}\",\"id_token\":\"{who}\"}",
+        )?
         return
     if grant == "urn:ietf:params:oauth:grant-type:device_code"
         if code == "D-pending"
@@ -138,7 +154,12 @@ fn main() !
     print("{r.access_token} {r.refresh_token} [{r.scope}] {r.expires_at_ms < t.expires_at_ms}")
     same := c.fresh(t)?
     print(same.access_token)
-    stale := oauth2.Token(access_token: "old", token_type: "Bearer", refresh_token: "RT1", expires_at_ms: 1)
+    stale := oauth2.Token(
+        access_token: "old",
+        token_type: "Bearer",
+        refresh_token: "RT1",
+        expires_at_ms: 1,
+    )
     renewed := c.fresh(stale)?
     print(renewed.access_token)
     try_refresh(c, oauth2.Token(access_token: "old", token_type: "Bearer", refresh_token: "nope"))
@@ -150,14 +171,24 @@ fn main() !
     try_client(oauth2.Client(client_id: "app", token_url: "{base}/token"))
     try_client(oauth2.Client(client_id: "app", client_secret: "s3", token_url: "{base}/text"))
     try_client(oauth2.Client(client_id: "app", client_secret: "s3", token_url: "{base}/junk"))
-    try_client(oauth2.Client(client_id: "app", client_secret: "s3", token_url: "http://127.0.0.1:1/t"))
+    try_client(oauth2.Client(
+        client_id: "app",
+        client_secret: "s3",
+        token_url: "http://127.0.0.1:1/t",
+    ))
 
     d := c.device_start()?
     print("{d.user_code} {d.verification_uri} {d.interval_s} {d.device_code}")
     for code in ["D-pending", "D-slow", "D-denied", "D-expired", "D-ok"]
         poll(c, d, code)
     try_wait(c, d)
-    late := oauth2.DeviceAuth(device_code: "D-ok", user_code: "U", verification_uri: "v", expires_at_ms: 0, interval_s: 0)
+    late := oauth2.DeviceAuth(
+        device_code: "D-ok",
+        user_code: "U",
+        verification_uri: "v",
+        expires_at_ms: 0,
+        interval_s: 0,
+    )
     try_wait(c, late)
 
     srv.close()

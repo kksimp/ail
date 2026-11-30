@@ -17,23 +17,23 @@ struct Shop
 ## Adds `qty` of `item` to the cart; gives the new total.
 @tool fn Shop.add(mut self, item str, qty int) int
     for k in 0..qty
-        items.push(item)
-    total += qty
-    total
+        self.items.push(item)
+    self.total += qty
+    self.total
 
 ## Empties the cart.
 @tool fn Shop.clear(mut self)
-    items = []
-    total = 0
+    self.items = []
+    self.total = 0
 
 ## Pays; fails on an empty cart.
 @tool fn Shop.pay(mut self, size Size, tip float, gift bool) str ! ShopError
-    if total == 0
+    if self.total == 0
         return ShopError(message: "the cart is empty")
     named := match size
         Small => "small"
         Large => "large"
-    "paid {total} {named} {tip} {gift}"
+    "paid {self.total} {named} {tip} {gift}"
 
 impl attach.Observe for Shop
 
@@ -59,11 +59,22 @@ fn main()
     assert(s.call("add", js("\{\"item\":\"jam\"}")).contains("needs `qty` as int"))
     assert(s.call("add", js("\{\"item\":\"jam\",\"qty\":1.5}")).contains("needs `qty`"))
     assert_eq(s.total, 3)
-    assert_eq(s.call("pay", js("\{\"size\":\"Large\",\"tip\":0.5,\"gift\":\"true\"}")), "\{\"v\":1,\"result\":\"paid 3 large 0.5 true\"}")
-    assert(s.call("pay", js("\{\"size\":\"Huge\",\"tip\":0,\"gift\":false}")).contains("needs `size` as Size"))
+    assert_eq(
+        s.call("pay", js("\{\"size\":\"Large\",\"tip\":0.5,\"gift\":\"true\"}")),
+        "\{\"v\":1,\"result\":\"paid 3 large 0.5 true\"}",
+    )
+    assert(
+        s
+            .call("pay", js("\{\"size\":\"Huge\",\"tip\":0,\"gift\":false}"))
+            .contains("needs `size` as Size"),
+    )
     assert_eq(s.call("clear", js("\{}")), "\{\"v\":1,\"result\":null}")
     assert_eq(s.total, 0)
-    assert(s.call("pay", js("\{\"size\":\"Small\",\"tip\":0,\"gift\":false}")).contains("the cart is empty"))
+    assert(
+        s
+            .call("pay", js("\{\"size\":\"Small\",\"tip\":0,\"gift\":false}"))
+            .contains("the cart is empty"),
+    )
     assert(s.call("refund", js("\{}")).contains("no tool `refund`"))
     assert_eq(s.observed().len(), 2)
     print("ok")
