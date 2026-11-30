@@ -1135,3 +1135,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1360](1360-slice-views.md) | A slice bound to a local is read in place when its only uses are `len` and kernel operands (`type.bytes.4`, `type.coll.4`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1361](1361-decode-step-kernels.md) | Decode-step kernels: `scores_f16`, `softmax_rows`, `mix_f16`, `rms_norm`, `rope`, `silu_mul` and a two-head half-precision dot kernel (`type.bytes.38`, `type.bytes.39`), experimental *(delegated)* | Accepted | 2026-11-29 |
 | [1380](1380-integer-bit-counts.md) | `leading_zeros`, `trailing_zeros` and `count_ones` on every integer type, one instruction each (`type.num.17`) *(delegated)* | Accepted | 2026-11-29 |
+| [1381](1381-list-u8-copy-forward.md) | `xs.copy_forward(from, to, n)` on a `List[u8]`: the LZ match copy, forward byte order, in words (`type.bytes.45`) *(delegated)* | Accepted | 2026-11-29 |
