@@ -643,8 +643,13 @@ fn net_dial_ms(host str, port int, url str, ms int, at str) int
 
 ## `net.connect(host, port)` (std.net.12): the `Conn`, or 0.
 fn net_connect(host str, port int, at str) int
+    net_connect_within(host, port, NET_DEFAULT_MS, at)
+
+## `net.connect_within(host, port, ms)` (std.net.77): `net.connect` that gives up on the connect
+## after `ms` milliseconds (kind `timed_out`).
+fn net_connect_within(host str, port int, ms int, at str) int
     pol_net(host, port, "net.connect")
-    h := net_dial(host, port, "{host}:{port}", at)
+    h := net_dial_ms(host, port, "{host}:{port}", ms, at)
     if h == 0
         return 0
     net_wrap(h)
@@ -652,12 +657,19 @@ fn net_connect(host str, port int, at str) int
 ## `net.connect_tls(host, port)` (std.net.12): the `Conn` of a TLS session
 ## (the client of `tls_client.ail`), or 0.
 fn net_connect_tls(host str, port int, at str) int
+    net_connect_tls_within(host, port, NET_DEFAULT_MS, at)
+
+## `net.connect_tls_within(host, port, ms)` (std.net.77): `net.connect_tls` whose connect and
+## handshake reads each give up after `ms` milliseconds; the connection then has the default timeout.
+fn net_connect_tls_within(host str, port int, ms int, at str) int
     pol_net(host, port, "net.connect_tls")
-    h := net_dial(host, port, "{host}:{port}", at)
+    h := net_dial_ms(host, port, "{host}:{port}", ms, at)
     if h == 0
         return 0
     o := net_obj(h)
+    store64(o + NET_TIMEOUT, ms)
     te := tc_connect(o, host)
+    store64(o + NET_TIMEOUT, NET_DEFAULT_MS)
     if te != 0
         if te <= -1000000
             msg := str_at(load64(load64(o + NET_TLS) + TS_MSG))
