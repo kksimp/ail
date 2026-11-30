@@ -1,4 +1,4 @@
-# 1375. Loops are stop points for the collector
+# 1384. Loops are stop points for the collector
 
 - **Status:** Accepted
 - **Date:** 2026-11-29
