@@ -1,0 +1,21 @@
+# mem.gc.10: two tasks, one reserving 256 MiB for its pushes and running into the memory limit, the other filling a
+# smaller list. Both hold their list header in a register for the whole loop, and a collection starts while they are
+# parked in it. A header the collector missed has its page freed and reused: the crash (exit 139) seen on macOS
+# ARM64 before kksimp/ail#1929; the run must end with the limit's trap and nothing else.
+fn grow() int
+    mut xs := [0]
+    for i in 0..100000000000
+        xs.push(i)
+    xs.len()
+
+fn unlimited() int
+    mut xs := [0]
+    for i in 0..3000000
+        xs.push(i)
+    xs.len()
+
+fn main()
+    a := spawn grow()
+    c := spawn unlimited()
+    print(a.wait() else -1)
+    print(c.wait() else -3)
