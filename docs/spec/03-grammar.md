@@ -32,9 +32,9 @@ applies. *(ADR 0108)*
 **gram.foreign.1** — A construct that other languages have and AIL doesn't
 (`//` comments, `def`, `class`, `import`, `try`, `switch`, `x++`, `a ? b : c`,
 `<>`, `Color::Red`, `Point{...}`, `new`, braces around blocks, `:` after a
-block header, a line-ending `\`, `f"..."`, `assert a == b` with no parentheses) is reported once, at its first token. The message says what AIL
+block header, a statement on a block header's line (`if c: return x`, `if c return x`), `a, b := x, y`, a line-ending `\`, `f"..."`, `assert a == b` with no parentheses) is reported once, at its first token. The message says what AIL
 has instead, and the diagnostic carries a fix when the AIL spelling can be
-written without knowing more than the source shows. *(ADR 0262, ADR 1092, ADR 1185)*
+written without knowing more than the source shows. *(ADR 0262, ADR 1092, ADR 1185, ADR 1356)*
 
 ```ail error=gram.foreign.1
 fn main()

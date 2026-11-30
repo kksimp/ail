@@ -1,0 +1,107 @@
+## http.file.1, http.serve.2 (ADR 1367): a path segment is percent-decoded before it names a file, and the
+## refusals are judged on the decoded name. `outside.txt` sits beside the root: no request may answer with it.
+## The second half asks over loopback, by a host name in capitals (std.net.2).
+use std.net
+use std.net.http
+use std.net.fileserve
+use std.fs
+
+fn ask(root str, rel str) str
+    a := fileserve.answer("GET", rel, root, Map[str, str](), fileserve.options())
+    body := a.data.text()
+    "{a.status} {if a.status == 200 then body else "-"}{if body.contains("OUTSIDE") then " LEAKED" else ""}"
+
+fn serve_dir_over(srv net.Server, root str) ! Trapped
+    http.run_dir(srv, root)?
+
+fn main() !
+    top := fs.make_temp_dir("ail-files-decoded")?
+    root := "{top}/root"
+    fs.make_dir("{root}/sub")?
+    fs.make_dir("{root}/é")?
+    fs.write_text("{top}/outside.txt", "OUTSIDE")?
+    fs.write_text("{root}/plain.txt", "plain")?
+    fs.write_text("{root}/sp ace.txt", "space")?
+    fs.write_text("{root}/é/ü.txt", "umlaut")?
+    fs.write_text("{root}/100%.txt", "percent")?
+    fs.write_text("{root}/a+b.txt", "plus")?
+    fs.write_text("{root}/sub/in.txt", "inside")?
+
+    # Names that need an escape are served.
+    for rel in [
+        "/plain.txt",
+        "/sp%20ace.txt",
+        "/%C3%A9/%C3%BC.txt",
+        "/%c3%a9/%c3%bc.txt",
+        "/100%25.txt",
+        "/a+b.txt",
+        "/a%2Bb.txt",
+        "/%70lain.txt",
+        "/sub/in.txt",
+        "/%2e/plain.txt",
+    ]
+        print("{rel}: {ask(root, rel)}")
+    # A `+` is not a space in a path, and a name is not decoded twice.
+    for rel in ["/sp+ace.txt", "/sp%2520ace.txt"]
+        print("{rel}: {ask(root, rel)}")
+    # Nothing leaves the root: each is 403 or 404, never the file beside it.
+    for rel in [
+        "/../outside.txt",
+        "/%2e%2e/outside.txt",
+        "/%2E%2E/outside.txt",
+        "/%2E%2E%2Foutside.txt",
+        "/..%2foutside.txt",
+        "/..%2Foutside.txt",
+        "/sub/%2e%2e/%2e%2e/outside.txt",
+        "/sub%2f..%2f..%2foutside.txt",
+        "/..%5coutside.txt",
+        "/%2e%2e%5coutside.txt",
+        "/sub%5c..%5c..%5coutside.txt",
+        "/C%3a/outside.txt",
+        "/%3a",
+        "/plain.txt%00",
+        "/%00/../outside.txt",
+        "/%252e%252e/outside.txt",
+        "/%252e%252e%252foutside.txt",
+        "/%25252e%25252e/outside.txt",
+        "/sub%2fin.txt",
+        "/sub%2Fin.txt",
+        "/.%2e/outside.txt",
+        "/%2e./outside.txt",
+        "/%c0%ae%c0%ae/outside.txt",
+        "/%zz",
+        "/%2",
+        "/%ff.txt",
+    ]
+        print("{rel.replace("\0", "NUL")}: {ask(root, rel)}")
+
+    # On the wire, with the host name in capitals.
+    srv := net.serve("127.0.0.1:0")?
+    t := spawn serve_dir_over(srv, root)
+    port := srv.addr().split(":")[1]
+    for rel in [
+        "/sp%20ace.txt",
+        "/%C3%A9/%C3%BC.txt",
+        "/%2e%2e/outside.txt",
+        "/..%2foutside.txt",
+        "/%252e%252e/outside.txt",
+    ]
+        w := net.get("http://LOCALHOST:{port}{rel}")?
+        print("wire {rel}: {w.status} {if w.status == 200 then w.body else "-"}{if w.body.contains("OUTSIDE") then " LEAKED" else ""}")
+    srv.shutdown()
+    t.wait() else e
+        print("server: {e}")
+    for f in [
+        "root/plain.txt",
+        "root/sp ace.txt",
+        "root/é/ü.txt",
+        "root/100%.txt",
+        "root/a+b.txt",
+        "root/sub/in.txt",
+        "root/sub",
+        "root/é",
+        "root",
+        "outside.txt",
+    ]
+        fs.remove("{top}/{f}")?
+    fs.remove(top)?

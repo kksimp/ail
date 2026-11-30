@@ -1,0 +1,39 @@
+## The stock itself: movements applied to a price list. `report.ail` is the other file of this module.
+use model
+
+pub error enum StockError
+    UnknownSku(sku str) "no price for `{sku}`"
+    Short(sku str, have int, want int) "can't take {want} of `{sku}`: only {have} on hand"
+
+pub struct Stock
+    items Map[str, model.Item] # private: other modules go through the functions below
+
+## An empty stock with one line per priced item.
+pub fn open(prices Map[str, int]) Stock
+    mut items := Map[str, model.Item]()
+    for sku, cents in prices
+        items[sku] = model.Item(sku: sku, qty: 0, cents: cents)
+    Stock(items: items)
+
+## Apply one movement; the stock is unchanged when it fails.
+pub fn Stock.apply(mut self, m model.Movement) ! StockError
+    if not self.items.contains(m.sku)
+        return UnknownSku(sku: m.sku)
+    have := self.items[m.sku].qty
+    match m.kind
+        In => self.items[m.sku].qty = have + m.qty
+        Count => self.items[m.sku].qty = m.qty
+        Out =>
+            if m.qty > have
+                return Short(sku: m.sku, have: have, want: m.qty)
+            self.items[m.sku].qty = have - m.qty
+
+## Every item, by SKU.
+pub fn Stock.items_sorted(self) List[model.Item]
+    self.items.values().sorted(by: |it| it.sku)
+
+@test fn out_needs_stock()
+    mut s := open({"bolt": 12})
+    s.apply(model.Movement(kind: model.Kind.In, sku: "bolt", qty: 2))?
+    assert_err(s.apply(model.Movement(kind: model.Kind.Out, sku: "bolt", qty: 3)), StockError.Short)
+    assert_eq(s.items_sorted()[0].qty, 2)
