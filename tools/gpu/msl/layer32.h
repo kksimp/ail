@@ -128,7 +128,8 @@ static inline void layer32_pack_group(
     }
 }
 
-// `rms_f32` (mode 0) and then the packing of its output, which is not stored. One threadgroup of 32.
+// `rms_f32` (mode 0, the factor by `rms32_k` of fold32.h) and then the packing of its output, which is not stored. One
+// threadgroup of 32; n <= 4096.
 kernel void rms_pack_f32(
     device const float *x [[buffer(0)]],
     device const float *w [[buffer(1)]],
@@ -142,15 +143,9 @@ kernel void rms_pack_f32(
     constant int &planes [[buffer(9)]],
     OPS_ARGS)
 {
-    threadgroup float kk[1];
-    if (lid == 0) {
-        float ss = 0.0f;
-        for (int j = 0; j < n; j++) ss = ss + x[j] * x[j];
-        float m = ss / float(n) + as_type<float>(eps_bits);
-        kk[0] = 1.0f / f32_sqrt(m);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float k = kk[0];
+    threadgroup float sq[4096];
+    threadgroup float part[17];
+    float k = rms32_k(x, n, as_type<float>(eps_bits), 0, lid, 32u, sq, part);
     for (int gi = int(lid); gi < n / group; gi += 32) {
         float v[LAYER32_GROUP_MAX];
         for (int j = 0; j < group; j++) v[j] = x[gi * group + j] * k * w[gi * group + j];
@@ -241,4 +236,39 @@ kernel void fold_rows_f32(
     if (has_bias != 0) acc = acc + bias[row];
     if (has_res != 0) acc = res[row] + acc;
     out[row] = acc;
+}
+
+// `rope_f32` over the q of a stacked q, k, v output (in place), and `rope_kv_f32` of ops32.h over its k and v: the
+// rotated key and the value go to position `pos` of the caches as halves; the k and v in `qkv` are left as they were.
+// Thread i is pair i % (hd / 2) of head i / (hd / 2); heads 0 .. nh are q's, the nkv after them the keys'.
+kernel void rope_qkv_f32(
+    device float *qkv [[buffer(0)]],
+    device const float *cs [[buffer(1)]],
+    device const float *sn [[buffer(2)]],
+    device ushort *kc [[buffer(3)]],
+    device ushort *vc [[buffer(4)]],
+    constant int &hd [[buffer(5)]],
+    constant int &pos [[buffer(6)]],
+    constant int &nh [[buffer(7)]],
+    constant int &w [[buffer(8)]],
+    OPS_ARGS)
+{
+    int half_ = hd / 2;
+    int h = int(i) / half_;
+    int j = int(i) % half_;
+    int b = h * hd;
+    float a = qkv[b + j];
+    float c = qkv[b + j + half_];
+    float r0 = a * cs[j] - c * sn[j];
+    float r1 = c * cs[j] + a * sn[j];
+    if (h < nh) {
+        qkv[b + j] = r0;
+        qkv[b + j + half_] = r1;
+    } else {
+        int kb = b - nh * hd;
+        kc[pos * w + kb + j] = as_type<ushort>(half(r0));
+        kc[pos * w + kb + j + half_] = as_type<ushort>(half(r1));
+        vc[pos * w + kb + j] = as_type<ushort>(half(qkv[b + w + j]));
+        vc[pos * w + kb + j + half_] = as_type<ushort>(half(qkv[b + w + j + half_]));
+    }
 }

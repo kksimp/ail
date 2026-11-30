@@ -320,6 +320,35 @@ fn main() ! gpu.GpuError
     fused[3] = k32.attn_sum_pack(ascr, d2.xt, d2.sx, d2.xs, apos, ah, ahd, apos, 32, 3)
     dev.run_all(fused)?
     d1.same(d2, ah * ahd, 2, "attn_sum_pack")
+    # rope_qkv: q rotated in place, the rotated key and the value appended as halves
+    rh := 3
+    rhd := 16
+    rw := rhd
+    rq := [v.to_f32().to_float() for v in vals(rh * rhd + 2 * rw, 1.5, 61)]
+    rcs := dev.buffer(4 * (rhd / 2))?
+    rsn := dev.buffer(4 * (rhd / 2))?
+    rcs.write_f32([v.to_f32().to_float() for v in vals(rhd / 2, 1.0, 13)])
+    rsn.write_f32([v.to_f32().to_float() for v in vals(rhd / 2, 0.9, 17)])
+    rq1 := dev.buffer(4 * rh * rhd)?
+    rk1 := dev.buffer(4 * rw)?
+    rv1 := dev.buffer(4 * rw)?
+    rq1.write_f32(rq[..rh * rhd])
+    rk1.write_f32(rq[rh * rhd..rh * rhd + rw])
+    rv1.write_f32(rq[rh * rhd + rw..])
+    rq2 := dev.buffer(4 * (rh * rhd + 2 * rw))?
+    rq2.write_f32(rq)
+    rkc1 := dev.buffer(2 * 2 * rw)?
+    rvc1 := dev.buffer(2 * 2 * rw)?
+    rkc2 := dev.buffer(2 * 2 * rw)?
+    rvc2 := dev.buffer(2 * 2 * rw)?
+    dev.run_all([
+        o32.rope(rq1, rcs, rsn, rh, rhd),
+        o32.rope_kv(rk1, rv1, rcs, rsn, rkc1, rvc1, 1, rhd, 1),
+        k32.rope_qkv(rq2, rcs, rsn, rkc2, rvc2, rh, 1, rhd, 1),
+    ])?
+    assert(rq2.read_f32(rh * rhd) == rq1.read_f32(rh * rhd), "rope_qkv: q differs")
+    assert(rkc2.take(2 * 2 * rw) == rkc1.take(2 * 2 * rw), "rope_qkv: keys differ")
+    assert(rvc2.take(2 * 2 * rw) == rvc1.take(2 * 2 * rw), "rope_qkv: values differ")
     heads := 4
     nkv := 2
     for hd in [16, 20]

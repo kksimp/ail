@@ -338,8 +338,9 @@ the separate jobs: `k32.rms_pack(x, w, xt, sx, xs, n, eps, group, planes)` is `O
 output, which is not stored; `k32.swiglu_pack(gu, xt, sx, xs, n, group, planes)` is `swiglu_at` then the packing;
 `k32.attn_sum_pack(scratch, xt, sx, xs, n, heads, hd, maxn, group, planes)` replaces the last job of `Ops32.attn_fast` and
 packs the attention's output; `k32.fold_rows(sums, sc, bi, sx, xs, bias, res, out, rows, groups, planes, has_bias, has_res)`
-is mode 0 of `Ops32.fold` with one thread a row, then `+ bias[row]` and `res[row] +` where asked. `group` is at most 64 in
-these. `planes` 3 is the packing of `std.gpu.20` (a product with `tw` 4). `planes` 1 packs one digit from -127 to 127 for
+is mode 0 of `Ops32.fold` with one thread a row, then `+ bias[row]` and `res[row] +` where asked. `k32.rope_qkv(qkv, cs, sn, kc, vc, heads, nkv, hd, pos)` is
+`Ops32.rope` over the q of a stacked output and `Ops32.rope_kv` over its k and v in one job. `group` is at most 64 and an
+RMSNorm's `n` at most 4096 in these. `planes` 3 is the packing of `std.gpu.20` (a product with `tw` 4). `planes` 1 packs one digit from -127 to 127 for
 a product with `tw` 1: `sx[g]` is the group's largest magnitude over 127 (1.0 when that is zero), `xt` holds one byte an
 input, and the product costs a third of the integer work at 8 bits an activation in place of 24. *(ADR 1369)*
 
@@ -388,8 +389,11 @@ natively, so a token costs a small part of the exact profile's. The profile is i
 CPU), `exp` is `exp32` (std.gpu.26), a dot is the 16-lane order of std.tensor.5 with each product and sum rounded to `f32`
 (`dot32`), the other sums are added in order. A buffer holds 4 bytes a number (`Buffer.write_f32`, `read_f32`). `Ops32` has
 `rms`, `rope`, `add`, `swiglu`, `kv_append`, `attn_fast`, `argmax` and `fold` with the meanings of their `Ops` namesakes,
-constants as `f32` (`decode.f32_bits(x)`). The exact profile stays: a program picks one by opening `Ops` or `Ops32`.
-*(ADR 1369)*
+constants as `f32` (`decode.f32_bits(x)`), and `rope_kv`, `rope` on the keys and `kv_append` in one dispatch. The exact profile stays: a
+program picks one by opening `Ops` or `Ops32`. A fused kernel of another module takes the profile's expressions from
+`tools/gpu/msl/fold32.h` (`OPS32_FOLD_MSL`): `fold32_term` is the term a group adds to its row, `rms32_k` the factor of an
+RMSNorm, `e32_scale` and `e32_halve16` the helpers, so a kernel that folds or normalises in registers gives the bits of the
+separate ops. *(ADR 1369)*
 
 **std.gpu.26** — `decode.exp32(x f32) f32` and `decode.dot32(xs, ys) f32` are the CPU definitions the f32 kernels equal bit for
 bit. `exp32` is 0 below -87, infinity from 88 on, NaN for NaN, otherwise Cephes' `expf` with explicit operations (within about 2

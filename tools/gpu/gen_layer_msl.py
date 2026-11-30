@@ -9,7 +9,24 @@ src = (root / "tools/gpu/msl/sf64.h").read_text() + "\n" + (root / "tools/gpu/ms
 # Keep only what Metal compiles: the C++ branch of each #ifdef is dropped by the Metal preprocessor itself.
 lit = src.replace("\\", "\\\\").replace('"', '\\"').replace("{", "\\{").replace("\n", "\\n")
 tail = MARK + 'LAYER_MSL := "' + lit + '"\n'
-src32 = (root / "tools/gpu/msl/ops32.h").read_text() + "\n" + (root / "tools/gpu/msl/layer32.h").read_text()
+
+
+def read(name, seen):
+    """The file with each `#include "x.h"` line replaced by that file (once), as tools/gpu/gen_msl.py does."""
+    seen.add(name)
+    out = []
+    for line in (root / "tools/gpu/msl" / name).read_text().split("\n"):
+        if line.startswith('#include "') and line.endswith('.h"'):
+            inc = line[10:-1]
+            if inc not in seen:
+                out.append(read(inc, seen).rstrip("\n"))
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+seen32 = set()
+src32 = read("ops32.h", seen32) + "\n" + read("layer32.h", seen32)
 lit32 = src32.replace("\\", "\\\\").replace('"', '\\"').replace("{", "\\{").replace("\n", "\\n")
 tail += 'LAYER32_MSL := "' + lit32 + '"\n'
 srcp = src32 + "\n" + (root / "tools/gpu/msl/prefill32.h").read_text()

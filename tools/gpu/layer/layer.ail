@@ -614,9 +614,7 @@ fn Plan.matvec(mut self, m DevMat, p DevPack, out int, group int)
         m.rows * groups * 4,
         0,
     )
-    mut fc := [groups, 4, 0, 1, 0, groups, 1, 0, groups, 1, 1, 0]
-    if self.single
-        fc.push(m.rows)
+    fc := [groups, 4, 0, 1, 0, groups, 1, 0, groups, 1, 1, 0]
     self.step(
         "fold",
         if self.single then "fold_f32" else "fold_f64",
@@ -1021,6 +1019,7 @@ fn pipeline(
         "swiglu_pack_f32" => k32.swiglu_pack_p
         "attn_sum_pack_f32" => k32.sum_pack_p
         "fold_rows_f32" => k32.fold_rows_p
+        "rope_qkv_f32" => k32.rope_qkv_p
         _ => unreachable("no kernel named {kernel}")
 
 ## Every compiled kernel a plan may name.
@@ -1196,7 +1195,7 @@ struct TokCfg
     c Cfg
     layers int
     vocab int
-    ## The fused jobs of std.gpu.21 (17 dispatches a layer and not 24).
+    ## The fused jobs of std.gpu.21 (16 dispatches a layer and not 24).
     fused bool
     ## Digits an activation is packed to: 3, or 1 (fused only).
     planes int
@@ -1405,8 +1404,14 @@ fn Plan.flayer(
         32,
     )
     self.product(mqkv, p1, qkv, c.group, pl, -1)
-    self.step("rope", "rope_f32", [qkv, csb, snb], [c.hd], (c.nh + c.nkv) * c.hd / 2, 0)
-    self.step("kv_append", "kv_append_at_f32", [qkv, kc, vc], [c.pos, w, c.dim], w, 0)
+    self.step(
+        "rope+kv",
+        "rope_qkv_f32",
+        [qkv, csb, snb, kc, vc],
+        [c.hd, c.pos, c.nh, w],
+        (c.nh + c.nkv) * c.hd / 2,
+        0,
+    )
     self.step(
         "attn",
         "attn_scores_f32",
@@ -1541,7 +1546,7 @@ fn make_token(tc TokCfg) Token
     p.expects.push(Expect(buf: tokb, want: bytes.from_list(tb)))
     Token(tc: tc, plan: p, cpu_ns: cpu_ns, tok: best)
 
-## The forms of a token: `plain` (stacked products, 24 dispatches a layer), `fused` (std.gpu.21's fused jobs, 17) and
+## The forms of a token: `plain` (stacked products, 24 dispatches a layer), `fused` (std.gpu.21's fused jobs, 16) and
 ## `fused1` (fused, with activations packed to one digit).
 struct Variant
     name str
@@ -1612,6 +1617,7 @@ fn token_bench(pos int, layers int, variant str) !
     mut labels := List[str]()
     mut cost := Map[str, int]()
     mut count := Map[str, int]()
+    mut slow := List[(int, int)]()
     for i in 0..ld.jobs.len()
         label := tk.plan.steps[i].label
         mut best := 1000000000000
@@ -1623,8 +1629,20 @@ fn token_bench(pos int, layers int, variant str) !
             labels.push(label)
         cost[label] += best
         count[label] += 1
+        slow.push((best, i))
+    # What an op costs inside the one command buffer: the token without that op's dispatches (the numbers go stale,
+    # the work stays the same).
     for label in labels
-        print("  {label:<11} {count[label]:>3} dispatches {ms(cost[label]):>10} ms (each waited for alone)")
+        rest := [ld.jobs[i] for i in 0..ld.jobs.len() if tk.plan.steps[i].label != label]
+        without := best_of(dev, rest)?
+        print("  {label:<11} {count[label]:>3} dispatches {ms(cost[label]):>10} ms each waited for alone; the token without them {ms(without)} ms")
+    slow.sort()
+    slow.reverse()
+    print("  the slowest dispatches alone:")
+    for k in 0..12.min(slow.len())
+        ns, i := slow[k]
+        st := tk.plan.steps[i]
+        print("    {ms(ns)} ms  {st.kernel} into {tk.plan.bufs[st.bufs[st.bufs.len() - 1]].name} ({st.n} threads)")
 
 fn ms(ns int) str
     "{ns.to_float() / 1000000.0:.3}"
