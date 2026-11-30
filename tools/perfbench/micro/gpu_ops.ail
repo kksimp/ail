@@ -54,6 +54,11 @@ fn main() ! gpu.GpuError
             rep(ops.attn(x, kc, vc, sc, z, n, heads, nkv, hd, n), 28),
             28,
         )?
+        sc4 := dev.buffer(8 * heads * (n + hd * ((n + 15) / 16)))?
+        mut jobs := List[gpu.Job]()
+        for _l in 0..28
+            jobs.extend(ops.attn_fast(x, kc, vc, sc4, z, n, heads, nkv, hd, n))
+        best(dev, "attention fast, {n} positions", jobs, 28)?
     out := dev.buffer(4)?
     lg := dev.buffer(8 * 151936)?
     best(dev, "argmax, 151936", [ops.argmax(lg, out, 151936)], 1)?
@@ -78,5 +83,18 @@ fn main() ! gpu.GpuError
         dev,
         "fold mode 1, 8960 rows x 48 groups",
         [ops.fold(sums, sc, bi, sx, cx, xs, fo, rows, groups, 1, 1, 1, rows * groups, s, 0)],
+        1,
+    )?
+    # the output head: 151,936 rows
+    hrows := 151936
+    hs := dev.buffer(4 * 3 * hrows * groups)?
+    hsc := dev.buffer(2 * hrows * groups)?
+    hbi := dev.buffer(2 * hrows * groups)?
+    hfo := dev.buffer(8 * hrows)?
+    hsc2 := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+    best(
+        dev,
+        "fold mode 0, head 151936 rows x 48 groups",
+        [ops.fold(hs, hsc, hbi, sx, cx, xs, hfo, hrows, groups, 1, 1, 0, hrows * groups, hsc2, 0)],
         1,
     )?
