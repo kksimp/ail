@@ -70,7 +70,13 @@ fn bytesint_want(name str, e Ty) Ty
 ## The address of the `w` bytes of `b` at `at`, after the test that they are
 ## all inside it (type.bytes.15): it traps as the slice `at..at + w` would.
 fn Lower.bytesint_addr(mut self, b int, at int, w int, pos ast.Pos) int
-    n := self.op("len", [b], Ty.Int)
+    self.bytesint_test(self.op("len", [b], Ty.Int), at, w, pos)
+    base := self.rawop("str_addr", [b], Ty.Int)
+    self.op("add", [base, self.op("add", [at, self.konst(16, Ty.Int)], Ty.Int)], Ty.Int)
+
+## The test that the `w` bytes at `at` are inside a length of `n`: it traps as the
+## slice `at..at + w` would (type.bytes.15).
+fn Lower.bytesint_test(mut self, n int, at int, w int, pos ast.Pos)
     fail := self.new_block()
     self.check(self.op("le", [self.konst(0, Ty.Int), at], Ty.Bool), fail)
     last := self.op("sub", [n, self.konst(w, Ty.Int)], Ty.Int)
@@ -87,8 +93,6 @@ fn Lower.bytesint_addr(mut self, b int, at int, w int, pos ast.Pos) int
     self.emit_void(t)
     self.finish(unreachable_term())
     self.cur = good
-    base := self.rawop("str_addr", [b], Ty.Int)
-    self.op("add", [base, self.op("add", [at, self.konst(16, Ty.Int)], Ty.Int)], Ty.Int)
 
 ## `b.u32_le(at)` and its kin (type.bytes.15), and `b.uvarint(at)` (type.bytes.16).
 fn Lower.bytesint_read(mut self, r Val, name str, vs List[Val], npos ast.Pos) Val?
@@ -98,8 +102,11 @@ fn Lower.bytesint_read(mut self, r Val, name str, vs List[Val], npos ast.Pos) Va
     if name == "uvarint"
         return self.bytesint_uvarint(r, at, npos)
     k := bytesint_kind(name) else return self.unsupported(npos, "`.{name}()` on `bytes`")
+    self.bytesint_load(name, k, self.bytesint_addr(r.id, at, bytesint_width(k), npos))
+
+## The number of kind `k` that the read `name` finds at the address `addr`.
+fn Lower.bytesint_load(mut self, name str, k str, addr int) Val
     w := bytesint_width(k)
-    addr := self.bytesint_addr(r.id, at, w, npos)
     big := name.ends_with("_be")
     if k == "f32" and not big
         return Val(id: self.rawop("loadf32", [addr], Ty.Float), ty: Ty.Float)

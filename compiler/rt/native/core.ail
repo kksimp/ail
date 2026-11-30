@@ -204,6 +204,29 @@ fn worker_index() int
         return (s - base) / STACK_SZ
     -1
 
+## `task.stack_left()` (conc.stack.1, ADR 1374): the bytes between this thread's
+## stack pointer and the end of its stack. The main thread's stack ends at its
+## The bytes a worker's stack check keeps free at the bottom of its slot (x64 and a64 `STACK_KEEP`).
+WORKER_STACK_KEEP := 1048576
+
+## size limit less the runtime's reserve (`stack_use`), a worker's at the bottom
+## of its slice of the stack region less the reserve its stack check keeps
+## (`WORKER_STACK_KEEP`, the code generators' `STACK_KEEP`, #1741), a Windows
+## thread's at its own limit.
+fn stack_left() int
+    here := sp()
+    if target() == 3
+        p := alloc(16, KIND_ATOMIC)
+        import_call("GetCurrentThreadStackLimits", p, p + 8, 0, 0)
+        return here - load64(p)
+    w := worker_index()
+    if w >= 0
+        return here - (load64(global(STACKS)) + w * STACK_SZ) - WORKER_STACK_KEEP
+    lim := load64(global(STACK_LIMIT))
+    if lim != 0
+        return here - lim
+    here - (load64(global(STACK_TOP)) - stack_use())
+
 ## This thread's slot: 0 for the main thread, `k + 1` for worker `k`.
 fn thread_slot() int
     worker_index() + 1

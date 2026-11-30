@@ -707,8 +707,11 @@ fn Lower.lower_par_for(
         key := lookup(plan.accs[a]) else continue
         at := op("add", [env, konst(8 * (ncaps + a), Ty.Int)], Ty.Int)
         self.prim_op("store64", [at, read_var(key, cur)], Ty.Unit)
-    # A floor of the work (a loop or a heavy call inside) spreads over the whole pool.
-    width := if plan.open then konst(65536, Ty.Int) else weight
+    # A floor of the work (a loop or a heavy call inside) spreads over the whole pool (conc.par.17).
+    # So does a written `par for` that calls what the count can't price (a method, or a function
+    # of another module): 4096 is a floor there, and as the width it gave n/16 workers.
+    unpriced := not auto and plan.calls and not plan.priced
+    width := if plan.open or unpriced then konst(65536, Ty.Int) else weight
     p0 := if learn then call("rt.par_p0", [konst(id, Ty.Int)], Ty.Int) else konst(0, Ty.Int)
     grp := call("rt.par_start", [konst(id, Ty.Int), env, lo, hi, width], Ty.Int)
     waited := call("rt.par_wait", [grp], Ty.Bool)
