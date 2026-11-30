@@ -1910,7 +1910,7 @@ fn Gen.list_get(mut self, i mir.Inst)
         w := t.elem_bytes()
         mem := self.list_index(i, w)
         d := self.out_gpr(i.dst, S1)
-        self.load_w(d, mem, w)
+        self.load_w(d, mem, w, t.is_i32())
         self.put_gpr(i.dst, d)
 
 fn Gen.list_set(mut self, i mir.Inst)
@@ -1938,7 +1938,7 @@ fn Gen.indexed_load(mut self, i mir.Inst)
         self.put_xmm(i.dst, d)
     else
         d := self.out_gpr(i.dst, S1)
-        self.load_w(d, mem, i.imm)
+        self.load_w(d, mem, i.imm, self.f.vals[i.dst].is_i32())
         self.put_gpr(i.dst, d)
 
 fn Gen.indexed_store(mut self, i mir.Inst)
@@ -1949,14 +1949,18 @@ fn Gen.indexed_store(mut self, i mir.Inst)
     else
         self.store_at(mem, v, i.imm)
 
-## An element of `w` bytes (1, 2, 4 or 8): a load zero-extends it.
-fn Gen.load_w(mut self, d int, mem Mem, w int)
+## An element of `w` bytes (1, 2, 4 or 8): a load zero-extends it, except an
+## `i32`'s (`signed`), which sign-extends.
+fn Gen.load_w(mut self, d int, mem Mem, w int, signed bool)
     if w == 1
         self.a.movzx8_rm(d, mem)
     elif w == 2
         self.a.movzx16_rm(d, mem)
     elif w == 4
-        self.a.mov32_rm(d, mem)
+        if signed
+            self.a.movsxd_rm(d, mem)
+        else
+            self.a.mov32_rm(d, mem)
     else
         self.a.mov_rm(d, mem)
 
