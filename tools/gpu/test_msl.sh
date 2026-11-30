@@ -6,7 +6,9 @@ cd "$(dirname "$0")/../.."
 out=$(mktemp -d)
 g++ -O1 -ffp-contract=off -std=c++17 -o "$out/sf64" tools/gpu/test_sf64.cpp
 g++ -O1 -ffp-contract=off -std=c++17 -pthread -o "$out/ops" tools/gpu/test_ops.cpp
+g++ -O1 -ffp-contract=off -std=c++17 -pthread -o "$out/ops32" tools/gpu/test_ops32.cpp
 "$out/sf64"
 "$out/ops"
+"$out/ops32"
 python3 tools/gpu/gen_msl.py --check
 rm -rf "$out"

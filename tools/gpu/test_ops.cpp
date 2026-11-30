@@ -161,7 +161,7 @@ static void test_fold(int mode, int rows, int groups, int tw) {
     std::vector<ushort> sc(rows * groups + 64), bi(rows * groups + 64);
     for (auto &x : sc) x = f16bits(rnd(0.1)); for (auto &x : bi) x = f16bits(rnd(0.5));
     auto sx = vec(tw * groups, 0.01), cx = vec(tw * groups, 3.0), xs = vec(tw * groups, 20.0); std::vector<sf_u64> out(rows * tw);
-    dispatch(rows * tw * 32, 32, [&](uint i, uint l, uint g) { fold_f64(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, i, l, g); });
+    dispatch(rows * tw, 1, [&](uint i, uint l, uint g) { fold_f64(sums.data(), sc.data(), bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, 3, groups, 1, 5, groups, 1, tw, 0, i, l, g); });
     for (int r = 0; r < rows; r++) for (int lane = 0; lane < tw; lane++) {
         double acc = 0.0;
         for (int g = 0; g < groups; g++) {
