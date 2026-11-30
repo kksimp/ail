@@ -1,0 +1,33 @@
+# The block product of 8-bit weights (`out.block_u8i8`, ADR 1394) in the cache and from memory, for 1, 4 and 16 tokens: 512 rows of
+# 768 bytes (384 KiB, resident) and 131,072 rows (96 MiB), groups of 64 bytes (MLX 8-bit). Prints ns a row and the billions of
+# multiply-adds a second. `ail build tools/perfbench/micro/block_u8_mem.ail -o block_u8_mem && ./block_u8_mem`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn pass(w bytes, rows int, rb int, t int, label str)
+    xt := fill(t * rb, 5 + t).block_i8(rb)
+    mut out := List[int]()
+    mut best := 1000000000000
+    for _r in 0..8
+        t0 := time.mono_ns()
+        out.block_u8i8(w[0..rows * rb], xt, rb, 64, 0, rows)
+        t1 := time.mono_ns()
+        if t1 - t0 < best
+            best = t1 - t0
+    gm := (rows * rb * t).to_float() / best.to_float()
+    print("{label}, {t} tokens: {best / rows} ns a row, {gm} GMAC/s ({out[3] % 7})")
+
+fn main()
+    rb := 768
+    big := 131072
+    w := fill(big * rb, 3)
+    for t in [1, 4, 16]
+        pass(w, 512, rb, t, "resident")
+        pass(w, big, rb, t, "memory")
