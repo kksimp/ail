@@ -36,3 +36,9 @@ x86-64 cloud Xeon, one thread, `tools/perfbench/micro/block_u4_mem.ail` (262,144
 ns a row from memory, two runs each: 123 and 166 without a prefetch (4.6 to 6.2 GB/s); with `PF_AHEAD` 2,048: 84 and 84; 4,096: 81 and
 73; 8,192: 72 and 81 (9 to 10.5 GB/s). The same rows resident: 44 to 45. The box is shared and noisy. ARM64 was checked for exactness
 under qemu (`bytes_block4`, `bytes_block_q`, `bytes_qdot`, `kernel_keeps_floats`); M2 timings are in the pull request.
+
+## Amendment 2026-11-30: no prefetch on ARM64
+
+M2 bench (`mac-prefetch-bench.sh`, GB/s resident / from memory): none 38.8 / 38.6 (best), 1 K 38.6 / 38.4, 2 K 37.3 / 36.9, 4 K 37.0 / 37.1,
+8 K 35.5 / 35.1, 16 K 37.3 / 28.2. The M2's hardware prefetcher already follows the linear read, so the ARM64 kernels do not prefetch
+(`PF_ON := false`, the encoder `Asm.lprfm` stays). x86-64 keeps 4,096. The distance is per target after all: one constant per target.

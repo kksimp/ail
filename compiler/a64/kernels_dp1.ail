@@ -10,6 +10,14 @@ use codegen
 ## memory costs 2.3 times a row in the cache without it. A prefetch past the end of the weights is harmless.
 PF_AHEAD := 4096
 
+## ARM64 does not prefetch: on the M2 every distance from 1 K to 16 K was equal or slower than none (38.8 GB/s without, 37.0 at 4 K,
+## 28.2 from memory at 16 K), as its hardware prefetcher already covers a linear read (ADR 1388). x86-64 keeps it.
+PF_ON := false
+
+fn pf_a64(mut a Asm, base int, off int)
+    if PF_ON
+        a.lprfm(base, off, 1)
+
 ## The kernels this file assembles.
 pub fn is_dp1_kernel(name str) bool
     name == "rt.vec_blk_u4i8_1_dp"
@@ -74,7 +82,7 @@ fn dp1_blk1(mut a Asm)
     a.alu_rr("add", 4, 4, 1)
     a.cbz(3, tail)
     a.bind(top)
-    a.lprfm(9, PF_AHEAD, 1)
+    pf_a64(mut a, 9, PF_AHEAD)
     dp1_step1(mut a, 0, 1)
     dp1_step1(mut a, 2, 3)
     a.alu_ri("sub", 3, 3, 1)
@@ -187,7 +195,7 @@ fn dp1_q0(mut a Asm, q4 bool)
     a.bind(top)
     a.cmp_ri(2, 4)
     a.b_cond(LO, tail)
-    a.lprfm(0, PF_AHEAD, 1)
+    pf_a64(mut a, 0, PF_AHEAD)
     for k in 0..4
         dp1_block(mut a, q4, stride * k, 32 * k, 8 + k, 16 + 4 * k)
     a.vaddp4s(8, 8, 9)
@@ -231,7 +239,7 @@ fn dp1_q4k(mut a Asm)
     a.mov_ri(12, 50529027)
     top := a.label()
     a.bind(top)
-    a.lprfm(0, PF_AHEAD, 1)
+    pf_a64(mut a, 0, PF_AHEAD)
     a.ldr_w_off(4, 0, 1)
     a.ldr_w_off(5, 0, 2)
     a.ldr_w_off(6, 0, 3)
@@ -277,7 +285,7 @@ fn dp1_q4k(mut a Asm)
 ## activations at `[x1 + 64 k]` (32 low columns, then 32 high ones). v4 = 0x0f bytes; v16 to v25 are scratch.
 fn dp1_g32(mut a Asm, k int, acc int, pf bool)
     if pf
-        a.lprfm(9, 32 * k + PF_AHEAD, 1)
+        pf_a64(mut a, 9, 32 * k + PF_AHEAD)
     a.ldr_q(16, 9, 32 * k)
     a.ldr_q(17, 9, 32 * k + 16)
     a.ldr_q(18, 1, 64 * k)
