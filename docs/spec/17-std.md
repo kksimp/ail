@@ -1949,7 +1949,8 @@ whatever the framing (length, chunks, or up to the end of the connection).
 `b.close()` ends it early and closes the connection; a body read to its end
 returns its connection to the pool (`std.net.19`). Reading after `close`
 fails with kind `closed`. `timeout_ms` bounds each wait for the next piece
-and `total_ms` the whole request including the reading. *(ADR 0716)*
+and `total_ms` the whole request including the reading. Over HTTP/2
+(`std.net.90`) the body is the stream's DATA frames. *(ADR 0716, ADR 1377)*
 
 **std.net.26** — Content encodings. `get`, `post` and `request` (and the
 `_bytes` forms) send `Accept-Encoding: gzip, deflate, br, zstd` unless the program sets
@@ -1996,7 +1997,7 @@ fn main()
     print(r.status)
 ```
 
-**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless the body streams, `net.open`, or `AIL_HTTP2=0` is set). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. Requests to one origin that overlap, from several tasks, are streams of one connection (up to the server's `MAX_CONCURRENT_STREAMS`, 100 until its SETTINGS arrive; tasks that start together at an origin with no connection wait for the first to dial); each response goes to its own request, and a request's timeout (`timeout_ms`, `total_ms`) cancels only its stream (`RST_STREAM`). A server's GOAWAY ends new streams on the connection; a request it did not process, or that was refused (`REFUSED_STREAM`), is sent again once on a new connection. The native client only. *(ADR 0913, ADR 1338)*
+**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless `AIL_HTTP2=0` is set; `net.open` too, `std.net.90`). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. Requests to one origin that overlap, from several tasks, are streams of one connection (up to the server's `MAX_CONCURRENT_STREAMS`, 100 until its SETTINGS arrive; tasks that start together at an origin with no connection wait for the first to dial); each response goes to its own request, and a request's timeout (`timeout_ms`, `total_ms`) cancels only its stream (`RST_STREAM`). A server's GOAWAY ends new streams on the connection; a request it did not process, or that was refused (`REFUSED_STREAM`), is sent again once on a new connection. The native client only. *(ADR 0913, ADR 1338, ADR 1377)*
 
 ```ail norun rules=std.net.31
 use std.net
@@ -2007,6 +2008,30 @@ fn main()
         print(err.kind)
         return
     print(r.status)
+```
+
+**std.net.90** — `net.open` over HTTP/2: on `https://` it offers ALPN `h2` as `net.request` does (`std.net.31`; `AIL_HTTP2=0` turns it off). When the server picks `h2` the request is one stream of the origin's HTTP/2 connection, the same one the other calls of the origin use (idle, pooled, or shared by tasks that overlap), and `open` returns when the response's HEADERS arrive. `b.read_bytes(max)` gives the next 1 to `max` bytes of the stream's DATA, in the order they arrived, and no bytes once the stream has ended; no read waits for more than the next frame. A server that picks `http/1.1` gets the HTTP/1.1 streamed body of `std.net.25`. Redirects of `GET` and `HEAD` are followed as in `std.net.25`: the redirecting stream is cancelled, not read out. The `Body` is the same type over both protocols. The native client only. *(ADR 1377)*
+
+**std.net.91** — Flow control of a streamed HTTP/2 body: the client grants the server its stream window of 6 MiB and credits it again as the program reads, so a body nobody reads stalls the server once the window is used and holds at most 6 MiB in memory. The connection window is credited when the frames arrive, so one unread body never holds up the other streams of the connection. `b.close()` before the end sends `RST_STREAM(CANCEL)` for that stream alone: the connection stays in the pool and serves the next request, and frames the server had already sent for the stream are dropped. A body read to its end leaves the connection as it was. A body that is neither read to its end nor closed keeps its stream, and so one of the connection's `MAX_CONCURRENT_STREAMS`, open. *(ADR 1377)*
+
+**std.net.92** — Failures of a streamed HTTP/2 body: `timeout_ms` bounds each wait for the next frame of the stream, `total_ms` the whole stream including the reading, and either one cancels that stream only (kind `timed_out`, `std.net.31`). A connection failure, a `GOAWAY` that leaves the stream unprocessed, `RST_STREAM` from the server, or a malformed frame fails the next `read_bytes` with the kind `std.net.31` names (`closed`, `tls` or `protocol`) after the bytes already received have been read; a body is never completed with missing bytes. A response over the window sizes of `std.net.91` fails the stream with kind `protocol`. *(ADR 1377)*
+
+```ail norun rules=std.net.90,std.net.91,std.net.92
+use std.net
+
+fn main() !
+    # One HTTP/2 stream: the first bytes arrive before the body ends.
+    b := net.open("GET", "https://example.test/video", net.options())?
+    mut total := 0
+    while true
+        part := b.read_bytes(65536)?
+        if part.len() == 0
+            break
+        total += part.len()
+        if total > 1000000
+            b.close()
+            break
+    print("{b.status} {total}")
 ```
 
 **std.net.32** — Readiness sets: the server waits for its listener and its parked keep-alive connections (`std.net.22`) in an `epoll` set on Linux, a `kqueue` set on macOS and a completion port on Windows, so the cost of a wait does not grow with the number of idle connections. Nothing a program can observe changes: the same requests get the same answers in any order, a quiet connection holds up no other, and the deadlines of `std.net.10` and `std.net.22` still apply. A wait on a single connection (a client call, `read`) stays `poll`. If the system gives no set, the server falls back to a `poll` loop over its connections. The native runtime only. *(ADR 1009)*
