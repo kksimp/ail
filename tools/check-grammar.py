@@ -25,7 +25,8 @@ GRAMMAR = os.path.join(ROOT, "docs", "spec", "grammar.ebnf")
 LEXER = os.path.join(ROOT, "compiler", "syntax", "lex.ail")
 DEFAULT_ROOTS = ["compiler", "std", "examples", "tests/cases", "tests/native", "tools", "corpus"]
 SKIP_DIRS = ["tests/mistakes", "tests/fix", "tests/fuzz", "tests/cases/packages/syntax",
-             "tests/cases/packages/task_fix", "tools/tokbench/corpus"]
+             "tests/cases/packages/task_fix", "tests/cases/packages/module_habits",
+             "tools/tokbench/corpus"]
 SKIP_NAMES = {".git", "node_modules", "target"}
 
 UNIT = 4

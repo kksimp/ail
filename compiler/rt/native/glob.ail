@@ -169,7 +169,8 @@ fn glob_in(prefix str, parts List[str], i int, out int)
         elif not (dotted and not glob_dotted(part)) and glob_wildcard(part, name)
             if last
                 glob_push(out, full)
-            elif os_is_real_dir(full)
+            elif glob_is_dir(full)
+                # A `*` component, like a literal one, goes through a link to a directory; only `**` doesn't.
                 glob_in(full, parts, i + 1, out)
     if wild_all and not last
         glob_in(prefix, parts, i + 1, out)
@@ -192,8 +193,11 @@ fn fs_glob(pattern str) List[int]
     q := list_addr(out)
     os_sort_names(load64(q + 16), load64(q))
     mut uniq := List[int]()
+    # A pattern that ends in a separator names directories only (links to one included).
+    dirs_only := n > 0 and load8(p + n - 1) == 47 and parts.len() > 0
     for i in 0..out.len()
         if i == 0 or os_str_cmp(out[i - 1], out[i]) != 0
-            uniq.push(out[i])
+            if not dirs_only or glob_is_dir(str_at(out[i]))
+                uniq.push(out[i])
     os_succeed()
     uniq
