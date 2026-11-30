@@ -49,6 +49,8 @@ STD_MODULES := [
     ("std.bigint", "bigint/bigint.ail"),
     ("std.bitset", "bitset/bitset.ail"),
     ("std.bloom", "bloom/bloom.ail"),
+    ("std.encoding", "encoding/encoding.ail"),
+    ("std.encoding.tables", "encoding/tables.ail"),
     ("std.attach", "attach/attach.ail"),
     ("std.attach.serve", "attach/serve.ail"),
     ("std.cbor", "cbor/cbor.ail"),
@@ -342,7 +344,17 @@ fn at_line(d syntax.Diag, base int) syntax.Diag
         fixed: d.fixed,
         help: d.help,
         fix: d.fix,
-        edits: d.edits,
+        # The fix's edits are at program positions too, so a fix names the file its error is in (#1786).
+        edits: [
+            fix.Edit(
+                pos: ast.Pos(line: e.pos.line + base, col: e.pos.col),
+                end: ast.Pos(line: e.end.line + base, col: e.end.col),
+                old: e.old,
+                anchor: e.anchor,
+                text: e.text,
+            )
+            for e in d.edits
+        ],
     )
 
 ## The tokens with every line moved down by `base`, in interpolations too.

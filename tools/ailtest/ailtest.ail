@@ -4185,7 +4185,7 @@ fn main() !
         oracle = false
     if not (fuzz.is_empty() and coverage.is_empty() and filters.is_empty() and (rec_mode.is_empty() or own_rec))
         oracle = false
-    checked := proc.run(ail_path(), ["check", "--no-tests", file])? "running ail check"
+    checked := proc.run(ail_path(), ["check", "--no-tests", files[0]])? "running ail check"
     if checked.status != 0 and not checked.err.contains("error[mod.main.1]")
         io.eprint(checked.err)
         io.exit(2)
@@ -4385,7 +4385,14 @@ fn main() !
     # overwrite each other's copy and executable.
     copy_name := ".ail-test-{stem}-{time.now_ms()}-{random.int(0, 999999999)}.ail"
     mut scratch := ""
-    if not mf.tests.is_empty()
+    # test.run.1: a directory operand is a whole package unit (mod.unit.1), so the file under test is
+    # built with its siblings, from a scratch copy of the directory where its copy takes the file's place (#1790).
+    mut unit := false
+    if files[0] != file
+        for n in fs.list_dir(files[0]) else []
+            if n.ends_with(".ail") and n != path.base(file) and not n.starts_with(".ail-test-")
+                unit = true
+    if unit or not mf.tests.is_empty()
         # The directory is copied so the modules' tests can be made `pub` without touching the tree.
         # Beside the directory, so its package's relative `dep ... path ../x` lines still find their modules.
         pkg_dir := if dir.is_empty() then "." else dir
@@ -4393,8 +4400,8 @@ fn main() !
         fs.make_dir(scratch)? "creating {scratch}"
         fs.copy(pkg_dir, scratch)? "copying {dir}"
     plain_copy := if dir.is_empty() then copy_name else "{dir}/{copy_name}"
-    copy := if scratch.is_empty() then plain_copy else "{scratch}/{copy_name}"
-    exe := "{copy}.bin"
+    copy := if scratch.is_empty() then plain_copy else if unit then "{scratch}/{path.base(file)}" else "{scratch}/{copy_name}"
+    exe := if unit then "{scratch}/.ail-test.bin" else "{copy}.bin"
     mut mdropped := mfilt
     mut with_main := not coverage.is_empty()
     mut dropped := Set[int]()
@@ -4438,7 +4445,7 @@ fn main() !
         cmd.extend(build_args(
             if modes.is_empty() then List[str]() else ["--no-cache"],
             timeout,
-            copy,
+            if unit then scratch else copy,
             exe,
         ))
         b := proc.run(prog, cmd)? "running ail build"

@@ -426,6 +426,11 @@ fn Run.stack(mut self, target str, runner str)
     for case in list_ext("tests/native/stack", ".ail")
         self.checks += 1
         stem := case.slice(0, case.len() - 4)
+        # qemu-user maps anonymous memory above the guest's main stack, so a worker's stack is above the main limit and
+        # has no check there (on a real host it lies below, #1741); only the host runs the worker case.
+        if not runner.is_empty() and case.contains("worker")
+            self.checks -= 1
+            continue
         exe := "{self.tmp}/stack-{stem_of(case)}"
         b := ail(
             "",
