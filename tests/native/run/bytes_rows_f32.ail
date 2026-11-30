@@ -1,0 +1,97 @@
+# type.bytes.50 (ADR 1417): `ys.rows_u4i8_f32(..)` and `rows_u4i8_f32_bf16` against the f32 profile written out: the block sums of
+# `block_u4i8`, the term of `fold32_term` (tools/gpu/msl/fold32.h) and the tree of std.gpu.42, every operation rounded to `f32`.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn halves(n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    mut out := List[u8]()
+    for i in 0..n
+        out.push_f16_le(pool[(i * 7 + seed) % pool.len()])
+    bytes.from_list(out)
+
+fn brains(n int, seed int) bytes
+    pool := [15744, 48896, 5, 0, 18280, 16320, 47744, 16042, 16616, 46164]
+    mut out := List[u8]()
+    for i in 0..n
+        h := pool[(i * 7 + seed) % pool.len()]
+        out.push_u8(h & 255)
+        out.push_u8(h >> 8)
+    bytes.from_list(out)
+
+fn fl(n int, seed int) List[f32]
+    [(((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2).to_f32() for i in 0..n]
+
+## The tree of `std.gpu.42`: padded with `+0.0` to a power of two, adjacent pairs added level by level.
+fn tree(t List[f32]) f32
+    mut p := 1
+    while p < t.len()
+        p *= 2
+    mut level := List[f32]()
+    for i in 0..p
+        level.push(if i < t.len() then t[i] else 0.0.to_f32())
+    while level.len() > 1
+        mut next := List[f32]()
+        for i in 0..level.len() / 2
+            next.push(level[2 * i] + level[2 * i + 1])
+        level = next
+    level[0]
+
+## `k` tokens of `planes` digit planes (1 or 3), `rows` rows of `rb` = 16 * `gpr` bytes in groups of 16; the scales half precision or
+## bfloat16 (`bf`). The number of rows and tokens that differ from the profile written out.
+fn case(k int, planes int, rows int, gpr int, bf bool) int
+    rb := gpr * 16
+    g := 16
+    w := noise(rows * rb, 7 + gpr)
+    sc := if bf then brains(rows * gpr, 1) else halves(rows * gpr, 1)
+    bi := if bf then brains(rows * gpr, 4) else halves(rows * gpr, 4)
+    mut acts := noise(0, 1)
+    for t in 0..k * planes
+        acts = acts.concat(noise(2 * rb, 100 + t))
+    xt := acts.block_i8(2 * rb)
+    sx := fl(gpr * k, 1)
+    xs := fl(gpr * k, 5)
+    cx := if planes == 1 then fl(gpr * k, 9) else []
+    mut sums := List[int]()
+    sums.block_u4i8(w, xt, rb, g, 0, rows)
+    tw := sums.len() / (rows * gpr)
+    mut ys := List[f32]()
+    if bf
+        ys.rows_u4i8_f32_bf16(w, sc, bi, xt, sx, cx, xs, rb, g, 0, rows)
+    else
+        ys.rows_u4i8_f32(w, sc, bi, xt, sx, cx, xs, rb, g, 0, rows)
+    if ys.len() != rows * k
+        return 1
+    mut bad := 0
+    for r in 0..rows
+        for j in 0..k
+            mut terms := List[f32]()
+            for h in 0..gpr
+                o := (r * gpr + h) * tw
+                s := if bf then sc.bf16_le(2 * (r * gpr + h)).to_f32() else sc.f16_le(2 * (r * gpr + h)).to_f32()
+                z := if bf then bi.bf16_le(2 * (r * gpr + h)).to_f32() else bi.f16_le(2 * (r * gpr + h)).to_f32()
+                i := h * k + j
+                if planes == 1
+                    fv := sums[o + j].to_f32()
+                    terms.push(s * (sx[i] * fv + cx[i]) + z * xs[i])
+                else
+                    v := sums[o + 3 * j] + sums[o + 3 * j + 1] * 256 + sums[o + 3 * j + 2] * 65536
+                    terms.push(s * sx[i] * v.to_f32() + z * xs[i])
+            if tree(terms) != ys[r * k + j]
+                bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    for gpr in [1, 2, 3, 5, 8, 12, 48]
+        for planes in [1, 3]
+            for k in [1, 2, 5]
+                for bf in [false, true]
+                    bad += case(k, planes, 5, gpr, bf)
+    print("bad {bad}")

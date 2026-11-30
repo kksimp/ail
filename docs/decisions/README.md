@@ -1185,3 +1185,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1409](1409-rows-u4i8-bf16.md) | `rows_u4i8_bf16`: the fold of `rows_u4i8` with bfloat16 scales and biases *(delegated)* | Accepted | 2026-11-30 |
 | [1410](1410-block-u4i8-three-planes.md) | `block_u4i8` with the three digit planes of one token: one pass over the weights *(delegated)* | Accepted | 2026-11-30 |
 | [1402](1402-std-pick.md) | `std.pick`: run the fastest of several equal forms, timed per site, as a library, with no new syntax *(delegated)* | Accepted | 2026-11-30 |
+| [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |

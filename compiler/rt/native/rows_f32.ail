@@ -1,0 +1,101 @@
+## `ys.rows_u4i8_f32(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` on a `List[f32]` (type.bytes.50, ADR 1417): `rows_u4i8` in the
+## f32 profile. The block sums are those of `block_u4i8` (`bblock_u4i8`); a group's term is `fold32_term` of
+## tools/gpu/msl/fold32.h (modes 0 and 1), every multiply and add one correctly rounded `f32` operation (a `float` operation
+## and `f32_round`, never fused), and a row's value is the tree of its group terms: padded with `+0.0` to a power of two,
+## then adjacent pairs added level by level (std.gpu.42). The checks and traps are those of `rows_u4i8`.
+
+## The tree sum of the `n` `f32` terms at `buf` (room for `p`, the smallest power of two that is at least `n`, doubles):
+## the terms from `n` to `p` become `+0.0`, then `level[i] = level[2i] + level[2i + 1]` until one is left. The buffer is
+## overwritten.
+fn f32_tree(buf int, n int, p int) float
+    for i in n..p
+        storef(buf + 8 * i, 0.0)
+    mut len := p
+    while len > 1
+        half := len / 2
+        for i in 0..half
+            storef(buf + 8 * i, f32_round(loadf(buf + 16 * i) + loadf(buf + 16 * i + 8)))
+        len = half
+    loadf(buf)
+
+fn rows_u4i8_f32(
+    ys List[float],
+    w str,
+    wo int,
+    sc str,
+    so int,
+    bi str,
+    bo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    xs List[float],
+    rbg int,
+    span int,
+)
+    bf := rbg.shr(60) == 1
+    rbm := rbg.bit_and(1152921504606846975)
+    rb := rbm.shr(17)
+    g := rbm.bit_and(131071)
+    r0 := span.shr(32)
+    r1 := span.bit_and(4294967295)
+    rows := r1 - r0
+    gpr := rb / g
+    tw := if load64(str_addr(xt)) == 6 * rb then 4 else load64(str_addr(xt)) / (2 * rb)
+    k := load64(list_addr(sx)) / gpr
+    one := load64(list_addr(cx)) != 0
+    rows_room(ys, rows * k)
+    if rows == 0
+        return
+    sxd := load64(list_addr(sx) + 16)
+    cxd := load64(list_addr(cx) + 16)
+    xsd := load64(list_addr(xs) + 16)
+    scp := str_addr(sc) + 16 + so
+    bip := str_addr(bi) + 16 + bo
+    step := (ROWS_CHUNK / (tw * gpr)).max(1)
+    out := list_news(1)
+    hf := list_news(2 * step.min(rows) * gpr)
+    mut p := 1
+    while p < gpr
+        p = p * 2
+    buf := alloc_raw(8 * p, KIND_ATOMIC)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        bblock_u4i8(out, w, wo, xt, rbm, a.shl(32).bit_or(b))
+        n := (b - a) * gpr
+        scf := load64(list_addr(hf) + 16)
+        zf := scf + 8 * n
+        rows_halves(scp + 2 * a * gpr, scf, n, bf)
+        rows_halves(bip + 2 * a * gpr, zf, n, bf)
+        yq := list_addr(ys)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        o := load64(list_addr(out) + 16)
+        for r in 0..(b - a)
+            for j in 0..k
+                for h in 0..gpr
+                    at := o + 8 * tw * (r * gpr + h)
+                    mut v := 0
+                    if one
+                        v = load64(at + 8 * j)
+                    else
+                        v = load64(at + 24 * j)
+                            .wrapping_add(load64(at + 24 * j + 8).shl(8))
+                            .wrapping_add(load64(at + 24 * j + 16).shl(16))
+                    fv := f32_round(v.to_float())
+                    s := loadf(scf + 8 * (r * gpr + h))
+                    z := loadf(zf + 8 * (r * gpr + h))
+                    sxv := loadf(sxd + 8 * (h * k + j))
+                    xsv := loadf(xsd + 8 * (h * k + j))
+                    mut t := 0.0
+                    if one
+                        m1 := f32_round(sxv * fv)
+                        m2 := f32_round(m1 + loadf(cxd + 8 * (h * k + j)))
+                        t = f32_round(f32_round(s * m2) + f32_round(z * xsv))
+                    else
+                        m1 := f32_round(s * sxv)
+                        t = f32_round(f32_round(m1 * fv) + f32_round(z * xsv))
+                    storef(buf + 8 * h, t)
+                storef(yo + 8 * (r * k + j), f32_tree(buf, gpr, p))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b
