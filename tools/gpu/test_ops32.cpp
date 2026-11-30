@@ -151,7 +151,7 @@ static void test_fold(int mode, int rows, int groups, int tw) {
     }
 }
 int main() {
-    for (int mode : {0, 1}) for (int n : {1, 15, 16, 17, 37, 128, 1536}) test_rms(n, mode);
+    for (int mode : {0, 1}) for (int n : {1, 15, 16, 17, 37, 128, 1536, 4096, 4100}) test_rms(n, mode);
     test_rope(3, 8); test_rope(4, 128); test_elem(2000); test_kv(40, 0); test_kv(40, 7);
     for (int n : {1, 2, 15, 16, 17, 33, 70}) { test_attn(4, 2, 16, n); test_attn(2, 1, 40, n); test_attn(4, 2, 12, n); }
     test_attn(6, 2, 128, 200);
