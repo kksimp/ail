@@ -186,7 +186,7 @@ fn check16(
         )
 
 ## `Kernels32.product` gives the numbers of `quant.fused_u4i8_job` with one lane, whatever the threads of a row.
-fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
+fn check_product(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.GpuError
     rows := 7
     gb := 16
     for groups in [1, 5, 40]
@@ -224,6 +224,9 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
         want := dev.buffer(4 * rows)?
         got := dev.buffer(4 * rows)?
         fp := quant.fused_u4i8_pipeline(dev)?
+        resb := dev.buffer(4 * rows)?
+        sumb := dev.buffer(4 * rows)?
+        resb.write_f32([v.to_f32().to_float() for v in vals(rows, 9.0, 5)])
         for mode in [0, 1]
             wbufs := [wb, planes[0], planes[1], planes[2], hb, hb, sxb, cxb, xsb, want]
             gbufs := [wb, planes[0], planes[1], planes[2], hb, hb, sxb, cxb, xsb, got]
@@ -241,16 +244,17 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
                 0,
             )])?
             for lay in [
-                (1, 0, 1),
-                (4, 0, 1),
-                (32, 0, 1),
-                (8, 0, 2),
-                (32, 0, 4),
-                (0, 1, 1),
-                (0, 2, 3),
-                (0, 4, 4),
+                (1, 1),
+                (4, 1),
+                (32, 1),
+                (8, 2),
+                (32, 4),
+                (groups, 1),
+                (groups, 3),
+                (groups, 12),
+                (1, 32),
             ]
-                tpr, split, rpt := lay
+                tpr, rpt := lay
                 dev.run_all([k32.product(
                     gbufs,
                     rows,
@@ -260,13 +264,62 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
                     gb,
                     fs,
                     tpr,
-                    split,
                     rpt,
+                    got,
+                    false,
+                    false,
                 )])?
                 assert(
                     got.read_f32(rows) == want.read_f32(rows),
-                    "product differs: {groups} groups, mode {mode}, layout {tpr} {split} {rpt}",
+                    "product differs: {groups} groups, mode {mode}, {tpr} threads a row, {rpt} rows a threadgroup",
                 )
+                # with a residual, in rounds: `Ops32.add` of it and the product
+                dev.run_all([
+                    k32.product(
+                        gbufs,
+                        rows,
+                        groups,
+                        mode,
+                        groups * gb,
+                        gb,
+                        fs,
+                        tpr,
+                        rpt,
+                        resb,
+                        true,
+                        true,
+                    ),
+                    o32.add(resb, want, sumb, rows),
+                ])?
+                assert(
+                    got.read_f32(rows) == sumb.read_f32(rows),
+                    "product with a residual differs: {groups} groups, mode {mode}, {tpr} threads a row",
+                )
+
+## `Kernels32.attn_softmax16`: the weights of each head, their sum `dot32` of the `exp32` values and ones.
+fn check_softmax16(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
+    heads := 2
+    hd := 16
+    for n in [5, 16, 37]
+        stride := n + hd * ((n + 15) / 16)
+        scores := [v.to_f32() for v in vals(heads * stride, 4.0, 31)]
+        sb := dev.buffer(4 * heads * stride)?
+        sb.write_f32([v.to_float() for v in scores])
+        dev.run_all([k32.attn_softmax16(sb, n, heads, hd, n)])?
+        got := sb.read_f32(heads * stride)
+        for h in 0..heads
+            sc := scores[h * stride..h * stride + n]
+            mut mx := (-1.0e30).to_f32()
+            for v in sc
+                if v > mx
+                    mx = v
+            e := [decode.exp32(v - mx) for v in sc]
+            sum := decode.dot32(e, [1.0.to_f32() for _t in 0..n])
+            want := [(v / sum).to_float() for v in e]
+            assert(
+                got[h * stride..h * stride + n] == want,
+                "softmax16 differs: {n} positions, head {h}",
+            )
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
@@ -426,6 +479,7 @@ fn main() ! gpu.GpuError
     plain.push(k32.pack(aout, d1.xt, d1.sx, d1.xs, ah * ahd, 32))
     dev.run_all(plain)?
     mut fused := o32.attn_fast(aq, akc, avc, ascr, aout, apos, ah, 1, ahd, apos)
+    fused[2] = k32.attn_blocks(avc, ascr, apos, ah, 1, ahd, apos)
     fused[3] = k32.attn_sum_pack(
         ascr,
         d2.x0,
@@ -537,5 +591,10 @@ fn main() ! gpu.GpuError
                     "attention differs, hd {hd}, {n} positions, {tg} threads",
                 )
             check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
-    check_product(dev, k32)?
+    check_softmax16(dev, k32)?
+    check_product(dev, k32, o32)?
+    assert(
+        layer.product_slot(24) == 0 and layer.product_slot(33) == 1 and layer.product_slot(512) == 4,
+        "product_slot",
+    )
     print("gpu layer ok")

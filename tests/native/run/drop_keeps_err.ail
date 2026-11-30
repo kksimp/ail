@@ -1,0 +1,29 @@
+# A `?` failure keeps its error while a fallible Drop runs (ADR 1387, err.prop.1).
+error struct DropKeepBoom "boom"
+error struct DropKeepOther "other"
+
+unique struct DropKeepHandle
+    fd int
+
+fn drop_keep_flush() ! DropKeepOther
+    return DropKeepOther()
+
+impl Drop for DropKeepHandle
+    fn drop(mut self)
+        drop_keep_flush() else err
+            print("drop {self.fd} saw {err}")
+
+fn drop_keep_fails() int ! DropKeepBoom
+    return DropKeepBoom()
+
+fn drop_keep_open(n int) DropKeepHandle ! DropKeepBoom
+    mut h := DropKeepHandle(fd: n)
+    m := drop_keep_fails()?
+    h.fd = m
+    h
+
+fn main()
+    h := drop_keep_open(3) else
+        print("caught")
+        return
+    print(h.fd)

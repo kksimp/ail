@@ -6,7 +6,8 @@
 ## what the Linux system calls give: a result of zero or more, or the negative Linux `errno`
 ## (`wnet_err`), so `net_errno_kind` and the loops above need no new cases. A socket is the SOCKET
 ## itself, always non-blocking; `net_sys_recv` and `net_sys_close` replace `os_read` and `os_close`
-## on it. `sockaddr_in` has the same layout as on Linux.
+## on it. `sockaddr_in` has the same layout as on Linux; `sockaddr_in6` (family 23, 28 bytes) has the Linux
+## layout too, with the family a 16-bit number at 0.
 ##
 ## No global slots: the Winsock start-up flag and its WSADATA sit in the scratch area of `os.ail`.
 
@@ -92,10 +93,11 @@ fn wnet_ret(r int) int
         return wnet_err()
     v
 
-## A new IPv4 socket of `kind` (1 stream, 2 datagram), non-blocking: the socket, or a negative `errno`.
-fn wnet_socket(kind int) int
+## A new socket of address family `af` (2 IPv4, 23 IPv6) and `kind` (1 stream, 2 datagram),
+## non-blocking: the socket, or a negative `errno`.
+fn wnet_socket(kind int, af int) int
     wnet_init()
-    s := import_call("socket", 2, kind, 0, 0)
+    s := import_call("socket", af, kind, 0, 0)
     if s == -1
         return wnet_err()
     wnet_nonblock(s)
@@ -108,14 +110,18 @@ fn wnet_nonblock(s int) int
     wnet_ret(import_call("ioctlsocket", s, 2147772030, one, 0))
 
 fn wnet_connect(s int, sa int) int
-    r := wnet_ret(import_call("connect", s, sa, 16, 0))
+    r := wnet_ret(import_call("connect", s, sa, net_sa_len(sa), 0))
     # A non-blocking connect that has begun is WSAEWOULDBLOCK here, EINPROGRESS (115) to the callers.
     if r == -11
         return -115
     r
 
 fn wnet_bind(s int, sa int) int
-    wnet_ret(import_call("bind", s, sa, 16, 0))
+    wnet_ret(import_call("bind", s, sa, net_sa_len(sa), 0))
+
+## `setsockopt` of the four-byte value at `p`.
+fn wnet_setopt(s int, level int, opt int, p int) int
+    wnet_ret(import_call("setsockopt", s, level, opt, p, 4, 0))
 
 fn wnet_listen(s int) int
     wnet_ret(import_call("listen", s, 128, 0, 0))

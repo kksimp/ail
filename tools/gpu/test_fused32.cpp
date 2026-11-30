@@ -56,6 +56,12 @@ static float4 fma(float4 a, float4 b, float4 c) { float4 r; r.x = a.x * b.x + c.
 #pragma GCC diagnostic ignored "-Wattributes"
 #include "msl/ops32.h"
 #define thread
+#ifndef FQ_R
+#define FQ_R 1
+#endif
+#ifndef FQ_NO
+#define FQ_NO 32
+#endif
 #include "msl/fused32.h"
 #include "msl/fused32k.h"
 #undef thread
@@ -158,7 +164,7 @@ static void run(int fmt, int mode, int rows, int groups, int lanes, int sfmt, in
         fold_f32(sums.data(), scp, bip, sx.data(), cx.data(), xs.data(), want.data(), groups, lanes, mode, pstride, soff, srow, sgrp, boff, brow, bgrp, lanes, sfmt, i, l, g);
     });
     const uint *xp0 = (const uint *)xt[0].data(), *xp1 = (const uint *)xt[1].data(), *xp2 = (const uint *)xt[2].data();
-    dispatch(rows * 32, 32, [&](uint i, uint l, uint g) {
+    dispatch(rows / FQ_R * 32, 32, [&](uint i, uint l, uint g) {
         const unsigned char *wb = w.data();
         if (fmt == U4I8) fold_u4i8(wb, xp0, xp1, xp2, scp, bip, sx.data(), cx.data(), xs.data(), got.data(), groups, lanes, mode, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, rbytes, gb, l, g);
         if (fmt == Q40) fold_q4_0(wb, xp0, xp1, xp2, scp, bip, sx.data(), cx.data(), xs.data(), got.data(), groups, lanes, mode, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, l, g);
@@ -265,12 +271,13 @@ static void runk(int fmt, int rows, int groups, int lanes, int sfmt, int r0) {
 }
 int main() {
     for (int sfmt = 0; sfmt < 2; sfmt++) for (int lanes : {1, 4, 8, 16}) for (int groups : {3, 33, 48}) {
-        int rows = lanes == 1 ? 5 : 3;
+        if (FQ_R * lanes > FQ_NO) continue;
+        int rows = lanes == 1 ? 8 : 4;
         for (int mode : {0, 1}) run(U4I8, mode, rows, groups, lanes, sfmt, 1);
         for (int mode : {2, 3}) { run(Q40, mode, rows, groups, lanes, sfmt, 2); run(Q80, mode, rows, groups, lanes, sfmt, 0); }
         run(Q4K, 4, rows, groups, lanes, sfmt, 1);
         for (int kf = K6; kf <= K2; kf++) runk(kf, rows, groups, lanes, sfmt, 1);
     }
-    printf("%ld outputs checked, %ld differ\n", checks, fails);
+    printf("FQ_R %d FQ_NO %d: %ld outputs checked, %ld differ\n", FQ_R, FQ_NO, checks, fails);
     return fails != 0;
 }

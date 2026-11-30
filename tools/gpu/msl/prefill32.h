@@ -144,7 +144,8 @@ kernel void fold_tok_f32(
         long v = long(sums[at]);
         if (planes == 3) v += 256 * long(sums[ntok + at]) + 65536 * long(sums[2 * ntok + at]);
         float fv = float(v);
-        float term = s * sxg * fv + b * xs[lane * groups + g];
+        // One digit is mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with the correction `cx` 0 (fold32.h).
+        float term = planes == 1 ? s * (sxg * fv + 0.0f) + b * xs[lane * groups + g] : s * sxg * fv + b * xs[lane * groups + g];
         acc = acc + term;
     }
     out[lane * rows + row] = hasb != 0 ? acc + bias[row] : acc;

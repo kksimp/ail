@@ -469,6 +469,15 @@ fn Run.misc_builds(mut self)
         or sh("grep -aq 'GetStdHandle' {mac2}").status == 0
         or sh("grep -aq 'ExitProcess' {mac2}").status == 0
         self.red("macOS imports", a.err)
+    # #1753: the globals' segment of a Linux executable is backed by bytes of the file, which valgrind needs to read the
+    # symbols (its p_filesz, at byte 152 of the file, is not zero).
+    for target in ["x86_64-linux", "aarch64-linux"]
+        self.checks += 1
+        elf := "{self.tmp}/elf-{target}"
+        e := ail("", "build tests/native/run/arith.ail --target {target} -o {elf}")
+        filesz := sh("od -An -t u8 -j 152 -N 8 {elf}").out.trim()
+        if e.status != 0 or filesz == "0" or filesz.is_empty()
+            self.red("{target} executable's globals segment is not file-backed", e.err)
     # The generated files are current.
     for g in [
         ["tools/native/gen_unicode.ail", "compiler/rt/native/unicode.ail"],

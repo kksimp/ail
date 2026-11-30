@@ -9,6 +9,10 @@
 ## results are those of the kernels they stand beside.
 use codegen
 
+## How far ahead of the weights being read the one-token kernels prefetch, in bytes (ADR 1388, kksimp/ail#1800); see
+## compiler/a64/kernels_dp1.ail.
+PF_AHEAD := 4096
+
 ## The kernels this file assembles.
 pub fn is_dp1_kernel(name str) bool
     name == "rt.vec_blk_u4i8_1_dp"
@@ -113,6 +117,7 @@ fn dp1_blk1(mut a Asm)
     a.alu_ri("cmp", RCX, 0)
     a.jcc(CC_E, tail)
     a.bind(top)
+    a.prefetch(at(RDI, PF_AHEAD), 1)
     a.vmovdqu_rm(1, 2, at(RDI, 0))
     a.vint_rr(1, 1, 219, 3, 2, 4)
     a.vpsrlw_ri(1, 2, 2, 4)
@@ -255,6 +260,8 @@ fn dp1_q80(mut a Asm)
     a.bind(top4)
     a.alu_ri("cmp", RDX, 4)
     a.jcc(CC_B, tail)
+    a.prefetch(at(RDI, PF_AHEAD), 1)
+    a.prefetch(at(RDI, PF_AHEAD + 64), 1)
     for k in 0..4
         dp1_q80_block(mut a, k)
     a.vphaddd_rrr(0, 0, 1)

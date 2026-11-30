@@ -1,0 +1,562 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## IPv6 for `std.net` (std.net.85-89, ADR 1376): address literals and their text, the
+## `sockaddr_in6` of each target, name lookup of both families, and the connection
+## race of RFC 8305 (Happy Eyeballs) that `net_dial_ms` runs.
+##
+## An address is three words in a `List[int]`, so the collector needs no pointer: the family
+## (4 or 6), then for IPv4 the address as `net_ipv4` has it and 0, for IPv6 the first eight and
+## the last eight bytes as two little-endian words. A list of addresses is these triples one
+## after another.
+
+NA_V4 := 4
+NA_V6 := 6
+
+# RFC 8305 section 5: the delay before the next connection attempt starts while one is open.
+NA_ATTEMPT_MS := 250
+
+## The value of hex digit `c`, or -1.
+fn na_hex(c int) int
+    if c >= 48 and c <= 57
+        return c - 48
+    if c >= 97 and c <= 102
+        return c - 87
+    if c >= 65 and c <= 70
+        return c - 55
+    -1
+
+## The triple of an IPv4 address.
+fn na_list4(ip int) List[int]
+    mut l := List[int]()
+    l.push(NA_V4)
+    l.push(ip)
+    l.push(0)
+    l
+
+## The triple of the 16 address bytes at `b`.
+fn na_list6(b int) List[int]
+    mut l := List[int]()
+    l.push(NA_V6)
+    l.push(load64(b))
+    l.push(load64(b + 8))
+    l
+
+## `a` then `b`.
+fn na_cat(a List[int], b List[int]) List[int]
+    mut out := List[int]()
+    for x in a
+        out.push(x)
+    for y in b
+        out.push(y)
+    out
+
+## Whether `l` holds the triple at `k` of `xs` already.
+fn na_has(l List[int], xs List[int], k int) bool
+    mut i := 0
+    while i < l.len()
+        if l[i] == xs[k] and l[i + 1] == xs[k + 1] and l[i + 2] == xs[k + 2]
+            return true
+        i += 3
+    false
+
+## `xs` without a repeated address.
+fn na_unique(xs List[int]) List[int]
+    mut out := List[int]()
+    mut k := 0
+    while k + 2 < xs.len()
+        if not na_has(out, xs, k)
+            out.push(xs[k])
+            out.push(xs[k + 1])
+            out.push(xs[k + 2])
+        k += 3
+    out
+
+## The addresses of `xs` of family `fam` only.
+fn na_only(xs List[int], fam int) List[int]
+    mut out := List[int]()
+    mut k := 0
+    while k + 2 < xs.len()
+        if xs[k] == fam
+            out.push(xs[k])
+            out.push(xs[k + 1])
+            out.push(xs[k + 2])
+        k += 3
+    out
+
+## `xs` with the IPv6 addresses first, each family in the resolver's order.
+fn na_v6_first(xs List[int]) List[int]
+    na_cat(na_only(xs, NA_V6), na_only(xs, NA_V4))
+
+# ---- text ----
+
+## `host` without the `[` and `]` of a URL's IPv6 literal.
+fn net_unbracket(host str) str
+    p := str_addr(host)
+    n := load64(p)
+    if n >= 2 and load8(p + 16) == 91 and load8(p + 15 + n) == 93
+        return str_sub(p, 1, n - 1)
+    host
+
+## An IPv6 literal (std.net.86): its 16 bytes go to `out`; false when `host` is not one.
+## `::` stands for one run of zero groups, the last 32 bits may be `a.b.c.d`, and there is no
+## zone (`%eth0`).
+fn net_ip6(host str, out int) bool
+    hs := str_addr(host)
+    n := load64(hs)
+    p := hs + 16
+    if n < 2 or n > 45
+        return false
+    head := alloc_raw(32, KIND_BYTES)
+    tail := alloc_raw(32, KIND_BYTES)
+    mut hc := 0
+    mut tc := 0
+    mut gap := false
+    mut i := 0
+    if load8(p) == 58
+        if load8(p + 1) != 58
+            return false
+        gap = true
+        i = 2
+    while i < n
+        s := i
+        mut v := 0
+        mut d := 0
+        mut dots := false
+        while i < n and load8(p + i) != 58
+            c := load8(p + i)
+            if c == 46
+                dots = true
+            else
+                h := na_hex(c)
+                if h < 0
+                    return false
+                v = v * 16 + h
+                d += 1
+            i += 1
+        if dots
+            # Only the last 32 bits may be dotted.
+            if i != n
+                return false
+            ip := net_ipv4(os_str_from(p + s, i - s))
+            if ip < 0
+                return false
+            for k in 0..4
+                b := ip.shr(8 * k).bit_and(255)
+                if gap
+                    store8(tail + 2 * tc + k, b)
+                else
+                    store8(head + 2 * hc + k, b)
+            if gap
+                tc += 2
+            else
+                hc += 2
+        else
+            if d < 1 or d > 4
+                return false
+            if gap
+                store8(tail + 2 * tc, v.shr(8))
+                store8(tail + 2 * tc + 1, v.bit_and(255))
+                tc += 1
+            else
+                store8(head + 2 * hc, v.shr(8))
+                store8(head + 2 * hc + 1, v.bit_and(255))
+                hc += 1
+        if hc + tc > 8
+            return false
+        if i >= n
+            break
+        # At a `:`.
+        if i + 1 < n and load8(p + i + 1) == 58
+            if gap
+                return false
+            gap = true
+            i += 2
+        else
+            i += 1
+            if i >= n
+                return false
+    if gap
+        if hc + tc > 7
+            return false
+    elif hc != 8
+        return false
+    store64(out, 0)
+    store64(out + 8, 0)
+    copy_bytes(out, head, 2 * hc)
+    copy_bytes(out + 16 - 2 * tc, tail, 2 * tc)
+    true
+
+## The text of the 16 address bytes at `b` (RFC 5952: lower case, no leading zeros, the longest
+## run of two or more zero groups, the first of equals, as `::`; `::ffff:a.b.c.d` for a mapped
+## IPv4 address).
+fn net_ip6_text(b int) str
+    mut best := -1
+    mut best_len := 1
+    mut run := -1
+    mut run_len := 0
+    for g in 0..8
+        if load8(b + 2 * g) == 0 and load8(b + 2 * g + 1) == 0
+            if run < 0
+                run = g
+                run_len = 0
+            run_len += 1
+            if run_len > best_len
+                best = run
+                best_len = run_len
+        else
+            run = -1
+    mapped := best == 0 and best_len == 5 and load8(b + 10) == 255 and load8(b + 11) == 255
+    sb_reset()
+    mut g := 0
+    while g < 8
+        if g == best
+            sb_text("::")
+            g += best_len
+            continue
+        if g > 0 and g != best + best_len
+            sb_byte(58)
+        if mapped and g == 6
+            put_int(load8(b + 12))
+            sb_byte(46)
+            put_int(load8(b + 13))
+            sb_byte(46)
+            put_int(load8(b + 14))
+            sb_byte(46)
+            put_int(load8(b + 15))
+            break
+        w := load8(b + 2 * g) * 256 + load8(b + 2 * g + 1)
+        mut started := false
+        for sh in 0..4
+            dg := w.shr(12 - 4 * sh).bit_and(15)
+            if dg != 0 or started or sh == 3
+                sb_byte(hex_digit(dg))
+                started = true
+        g += 1
+    sb_str()
+
+## The text of the address triple at `k` of `xs`.
+fn net_na_text(xs List[int], k int) str
+    if xs[k] == NA_V4
+        return net_ip_text(xs[k + 1])
+    b := alloc_raw(16, KIND_BYTES)
+    store64(b, xs[k + 1])
+    store64(b + 8, xs[k + 2])
+    net_ip6_text(b)
+
+# ---- sockaddr ----
+
+## The address family number of `fam` (4 or 6) on this target.
+fn net_af(fam int) int
+    if fam == NA_V4
+        return 2
+    if target() == 3
+        return 23
+    os_pick(10, 10, 30)
+
+## Whether the `sockaddr` at `sa` is an IPv6 one.
+fn net_sa_v6(sa int) bool
+    if target() == 2
+        return load8(sa + 1) == 30
+    if target() == 3
+        return load8(sa) == 23
+    load8(sa) == 10
+
+## The size of the `sockaddr` at `sa`.
+fn net_sa_len(sa int) int
+    if net_sa_v6(sa)
+        return 28
+    16
+
+## A `sockaddr_in` or `sockaddr_in6` (32 bytes) for the triple at `k` of `xs` and `port`.
+fn net_sockaddr_na(xs List[int], k int, port int) int
+    if xs[k] == NA_V4
+        return net_sockaddr(xs[k + 1], port)
+    sa := alloc_raw(32, KIND_BYTES)
+    for i in 0..4
+        store64(sa + 8 * i, 0)
+    if target() == 2
+        store8(sa, 28)
+        store8(sa + 1, 30)
+    elif target() == 3
+        store8(sa, 23)
+    else
+        store8(sa, 10)
+    store8(sa + 2, port.shr(8).bit_and(255))
+    store8(sa + 3, port.bit_and(255))
+    store64(sa + 8, xs[k + 1])
+    store64(sa + 16, xs[k + 2])
+    sa
+
+## `[v6]:port` or `a.b.c.d:port` for the `sockaddr` at `sa`.
+fn net_addr_text6(sa int) str
+    b := alloc_raw(16, KIND_BYTES)
+    copy_bytes(b, sa + 8, 16)
+    t := net_ip6_text(b)
+    sb_reset()
+    sb_byte(91)
+    sb_text(t)
+    sb_byte(93)
+    sb_byte(58)
+    put_int(load8(sa + 2) * 256 + load8(sa + 3))
+    sb_str()
+
+# ---- lookup ----
+
+## The addresses `/etc/hosts` (the system's hosts file) gives `host`, of the families `want`
+## (4, 6, or 0 for both).
+fn net_hosts_all(host str, want int) List[int]
+    mut out := List[int]()
+    # (The path was once built word by word and came out as `/etc/hososts`, so the file was never read.)
+    hosts := os_cstr(
+        OS_PATH_A,
+        if target() == 3 then "C:/Windows/System32/drivers/etc/hosts" else "/etc/hosts",
+    )
+    fd := os_open(hosts, 0, 0)
+    if fd < 0
+        return out
+    buf := alloc_raw(65536, KIND_BYTES)
+    mut n := 0
+    while n < 65536
+        r := os_read(fd, buf + n, 65536 - n)
+        if r <= 0
+            break
+        n += r
+    os_close(fd)
+    h := str_addr(host)
+    hn := load64(h)
+    b6 := alloc_raw(16, KIND_BYTES)
+    mut i := 0
+    while i < n
+        mut j := i
+        while j < n and load8(buf + j) != 10
+            j += 1
+        mut k := i
+        mut fam := 0
+        mut ip := -1
+        mut field := 0
+        while k < j
+            c := load8(buf + k)
+            if c == 35
+                break
+            if c == 32 or c == 9 or c == 13
+                k += 1
+                continue
+            mut e := k
+            while e < j
+                and load8(buf + e) != 32
+                and load8(buf + e) != 9
+                and load8(buf + e) != 13
+                and load8(buf + e) != 35
+                e += 1
+            if field == 0
+                word := os_str_from(buf + k, e - k)
+                ip = net_ipv4(word)
+                fam = NA_V4
+                if ip < 0
+                    if net_ip6(word, b6)
+                        fam = NA_V6
+                    else
+                        break
+            elif e - k == hn
+                mut same := true
+                for m in 0..hn
+                    if load8(buf + k + m) != load8(h + 16 + m)
+                        same = false
+                if same and fam == NA_V4 and want != 6
+                    out = na_cat(out, na_list4(ip))
+                if same and fam == NA_V6 and want != 4
+                    out = na_cat(out, na_list6(b6))
+            field += 1
+            k = e
+        i = j + 1
+    out
+
+## Every address of the families `want` that `getaddrinfo` gives `host` (macOS): IPv4 as
+## `ai_addr` has it at 4, IPv6 at 8; `ai_next` is at 40.
+fn net_getaddrinfo_na(host str, want int) List[int]
+    mut out := List[int]()
+    n := load64(str_addr(host))
+    name := alloc_raw(n + 8, KIND_BYTES)
+    copy_bytes(name, str_addr(host) + 16, n)
+    store8(name + n, 0)
+    hints := alloc_raw(48, KIND_BYTES)
+    for i in 0..6
+        store64(hints + 8 * i, 0)
+    # `ai_family` at 4 (AF_UNSPEC 0, AF_INET 2, AF_INET6 30), `ai_socktype` SOCK_STREAM at 8.
+    store64(hints + 4, if want == 4 then 2 elif want == 6 then 30 else 0)
+    store64(hints + 8, 1)
+    res := alloc_raw(8, KIND_BYTES)
+    store64(res, 0)
+    r := import_call("_getaddrinfo", name, 0, hints, res)
+    if r != 0 or load64(res) == 0
+        return out
+    first := load64(res)
+    mut ai := first
+    while ai != 0
+        sa := load64(ai + 32)
+        if sa != 0 and load8(sa + 1) == 2 and want != 6
+            out = na_cat(
+                out,
+                na_list4(load8(sa + 4).bit_or(load8(sa + 5).shl(8)).bit_or(load8(sa + 6).shl(16)).bit_or(load8(sa + 7).shl(24))),
+            )
+        if sa != 0 and load8(sa + 1) == 30 and want != 4
+            out = na_cat(out, na_list6(sa + 8))
+        ai = load64(ai + 40)
+    import_call("_freeaddrinfo", first, 0, 0, 0)
+    out
+
+## Every address of the families `want` that `host` has, as triples: a literal gives itself,
+## `localhost` the loopback addresses, a name in the hosts file those, and any other name the
+## system's resolver (std.net.85). IPv6 addresses come first, each family in the order the
+## resolver gave it, and none repeats; an empty list when there are none.
+fn net_resolve_na(name str, want int) List[int]
+    mut out := List[int]()
+    host := http_lower_str(net_unbracket(name))
+    if load64(str_addr(host)) == 0
+        return out
+    ip := net_ipv4(host)
+    if ip >= 0
+        if want != 6
+            out = na_list4(ip)
+        return out
+    b6 := alloc_raw(16, KIND_BYTES)
+    if net_ip6(host, b6)
+        if want != 4
+            out = na_list6(b6)
+        return out
+    # A colon is for IPv6 literals only: a name with one is not looked up.
+    if host.contains(":")
+        return out
+    if host == "localhost"
+        if want != 4
+            lo := alloc_raw(16, KIND_BYTES)
+            store64(lo, 0)
+            store64(lo + 8, 0)
+            store8(lo + 15, 1)
+            out = na_list6(lo)
+        if want != 6
+            out = na_cat(out, na_list4(16777343))
+        return out
+    found := net_hosts_all(host, want)
+    if found.len() > 0
+        return na_v6_first(na_unique(found))
+    if target() == 2
+        return na_v6_first(na_unique(net_getaddrinfo_na(host, want)))
+    na_v6_first(na_unique(net_dns_na(host, want)))
+
+# ---- the connection race (RFC 8305) ----
+
+## `xs` ordered for connection attempts: the family of the first address first, then the
+## other family, alternating (RFC 8305 section 4).
+fn na_interleave(xs List[int]) List[int]
+    mut out := List[int]()
+    if xs.len() == 0
+        return out
+    first := xs[0]
+    a := na_only(xs, first)
+    b := na_only(xs, if first == NA_V6 then NA_V4 else NA_V6)
+    mut i := 0
+    while i < a.len() or i < b.len()
+        if i < a.len()
+            out.push(a[i])
+            out.push(a[i + 1])
+            out.push(a[i + 2])
+        if i < b.len()
+            out.push(b[i])
+            out.push(b[i + 1])
+            out.push(b[i + 2])
+        i += 3
+    out
+
+## Wait up to `ms` milliseconds for the non-blocking connect on `fd` to finish: 1, 0 or a
+## negative `errno`.
+fn net_conn_wait(fd int, ms int) int
+    if target() == 3
+        return wnet_connect_wait(fd, ms)
+    net_wait(fd, 4, ms)
+
+## Connect to `port` on the addresses `xs` (triples, in order of preference) by racing
+## attempts (std.net.88): the first starts at once, the next `NA_ATTEMPT_MS` later or as soon
+## as one fails, and the first to connect wins, the others closed. The socket; -1 after a
+## failure, with the negative `errno` of the attempt that failed last at `err`; -2 when `ms`
+## passed first.
+fn net_race(xs List[int], port int, ms int, err int) int
+    order := na_interleave(xs)
+    total := order.len() / 3
+    deadline := time_mono_ms() + ms
+    # The open attempts: their sockets.
+    mut open := List[int]()
+    mut next := 0
+    mut next_at := 0
+    store64(err, -111)
+    while true
+        now := time_mono_ms()
+        # Start the next attempt when it is time, or when none is open.
+        if next < total and (open.len() == 0 or now >= next_at)
+            k := 3 * next
+            next += 1
+            fam := order[k]
+            fd := net_sys_socket(fam)
+            if fd < 0
+                store64(err, fd)
+                continue
+            r := net_sys_connect(fd, net_sockaddr_na(order, k, port))
+            if r == 0
+                for o in open
+                    net_sys_close(o)
+                return fd
+            if r != -115 and r != -36
+                net_sys_close(fd)
+                store64(err, r)
+                continue
+            open.push(fd)
+            next_at = time_mono_ms() + NA_ATTEMPT_MS
+            continue
+        if open.len() == 0
+            return -1
+        # Look at each open attempt without waiting.
+        mut done := -1
+        mut i := 0
+        while i < open.len()
+            w := net_conn_wait(open[i], 0)
+            if w != 0
+                se := if w < 0 then -w else net_sys_soerr(open[i])
+                if w > 0 and se == 0
+                    done = i
+                    break
+                net_sys_close(open[i])
+                store64(err, 0 - se)
+                mut rest := List[int]()
+                for j in 0..open.len()
+                    if j != i
+                        rest.push(open[j])
+                open = rest
+                # A failed attempt starts the next one at once.
+                next_at = 0
+                done = -2
+                break
+            i += 1
+        if done >= 0
+            fd := open[done]
+            for j in 0..open.len()
+                if j != done
+                    net_sys_close(open[j])
+            return fd
+        if done == -2
+            continue
+        left := deadline - time_mono_ms()
+        if left <= 0
+            for o in open
+                net_sys_close(o)
+            return -2
+        # Nothing finished: wait on the oldest attempt until the next one is due.
+        mut slice := left
+        if next < total
+            due := next_at - time_mono_ms()
+            if due < slice
+                slice = if due < 1 then 1 else due
+        if open.len() > 1 and slice > 5
+            slice = 5
+        net_conn_wait(open[0], slice)
+    -1

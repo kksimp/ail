@@ -4,7 +4,7 @@
 #
 #     tools/native/unicode-text/run.sh
 #
-# Downloads the thirteen UCD files once into a cache, checks each against the
+# Downloads the eighteen UCD files once into a cache, checks each against the
 # hash pinned below, and stops on a mismatch. Needs python3 and curl.
 set -eu
 cd "$(dirname "$0")/../../.."
@@ -43,6 +43,11 @@ e97e4259d0d20fab150b9c7b4b28abfae5cd78ca97e7f4ac6ed20d685d5f4a7c LineBreak.txt
 910759a611a479f37df4f535d2e64d7589be3c5ac5f7491cf1fb4fa4cdb211e9 auxiliary/LineBreakTest.txt
 476464e71a4b7b779b8ba7c5671f4338fea77da8e6b6b05fb82b3fdd14603779 auxiliary/WordBreakProperty.txt
 ad985d5721f3fa6b45495663dfe44180f2f68976100dee0ea7451ef1a8f838e8 auxiliary/WordBreakTest.txt
+71ed943a49c58568d8d92e80ecc2ba2f06e62aee9c8ebb0e6e8bd2c3ed8b180e extracted/DerivedBidiClass.txt
+b8f32554c6f658821fb0ee742d21c5b1f2086b9bf13071fed04894b022f93d67 BidiBrackets.txt
+d7afdadd1bbd66f5a663ac0e8f7958f18fd9491fc0bc59ec5877cb82db71db7d BidiMirroring.txt
+93e5eb9d88ca89dcf895f5576486a3363762ad2aa8f2db2fa56fe60cb82b9520 BidiTest.txt
+d04a51a90052dcd71c4e91ee5b3a9d973ee35c12406b5a99875ac8163c8f2804 BidiCharacterTest.txt
 PINS
 
 python3 tools/native/gen_unicode_text.py "$CACHE"

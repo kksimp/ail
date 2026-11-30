@@ -186,7 +186,9 @@ target, the `.ail` sources of the backend and of the program's directory tree
 (a tree over 4,000 files or 32 MB is not cached), and the build of `ail`
 itself. Building again with the same key writes the stored bytes to OUT and
 runs nothing else; the check of native.build.3 still runs first. A build
-with problems is never stored. `--no-cache` or `AIL_NO_CACHE` reads and
+with problems is never stored, and it leaves no earlier file at `-o OUT`: `ail`
+removes an existing regular file there before it checks, so a script that runs
+OUT after a failed build cannot run stale code. `--no-cache` or `AIL_NO_CACHE` reads and
 writes nothing. The cache is in `$AIL_CACHE_DIR`, else
 `$XDG_CACHE_HOME/ail/build`, else `%LOCALAPPDATA%\ail\build` or `~/.cache/ail/build`, and keeps the 64 most
 recently used entries. A cached and an uncached build are the same bytes.
@@ -792,6 +794,27 @@ fn split(n int) int
 
 fn main()
     print(split(1037))
+```
+
+**native.range.4** — The bounds check of `xs[i]` or `xs[i] = v` may be omitted when the
+interval of `i` (native.range.1) lies within `0` and the length that the branches
+before it give `xs`, where nothing in the function changes `xs`'s length: `xs` is a
+parameter or the result of a call, and only `len`, `get`, `set`, `cap` and `data`
+read it (a call, a store, a jump or a return that takes it ends the rule for it).
+Every other access keeps its check and its trap. `AIL_OPT_OFF=vrbounds` turns it
+off. *(ADR 1392)*
+
+```ail rules=native.range.4
+fn sum(m List[int], c int) int
+    if m.len() < 300
+        return 0
+    mut s := 0
+    for i in 0..8
+        s += m[i * 20 + c.bit_and(15)]
+    s
+
+fn main()
+    print(sum([1 for _ in 0..400], 3))
 ```
 
 **native.select.1** — A two-way branch whose arms are at most three
@@ -1504,6 +1527,32 @@ fn main()
         if i % 3 == 0
             best = c
         total += best else 1
+    print(total)
+```
+
+**native.stack.5** — An enum variant built with a payload that nothing but matches
+and calls sees may live in the function's frame, as a struct does under
+`native.stack.1`: every use is a read or write of its tag or a payload slot, or an
+argument for a parameter that the callee only reads. A variant that is returned,
+stored, compared by identity or given to the runtime keeps its heap object. The
+value, the traps and their order are those of the heap object.
+`AIL_OPT_OFF=stackenum` turns it off. *(ADR 1391)*
+
+```ail rules=native.stack.5
+enum V
+    Num(n float)
+    Nil
+
+fn weight(v V) float
+    match v
+        Num(n) => n
+        Nil => 0.0
+
+fn main()
+    mut total := 0.0
+    for i in 0..10
+        v := V.Num(i.to_float())
+        total += weight(v)
     print(total)
 ```
 

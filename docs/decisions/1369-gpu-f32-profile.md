@@ -92,11 +92,89 @@ output; gate and up; down; head).
 
 **Sixth run: threads a row (2026-11-30, 8c9c90fb).** One digit, position 255, bits equal in every setting: 1 thread a row
 378 ms, 2 213, 4 117, 8 73.3, 32 45.4 (22.0 tokens a second), `fold_u4i8` 47.2. A thread's own speed is the limit, not
-the barriers: the time falls with every thread added, and at 32 a row only 24 work (a row has 24 groups). So
-`k32.product` also takes `split` (1, 2 or 4 threads a group: the parts of a group's integer sum are exact, so the bits
-stay) and `rpt` (rows a threadgroup, which the fused kernels of ADR 1371 found worth 12 to 28% on the head), and the
-kernel has two timing probes with wrong numbers (the terms not added; the weights not read) to say what the ordered sum
-and the memory cost. Not measured yet.
+the barriers: the time falls with every thread added, and at 32 a row only 24 work (a row has 24 groups). 
+
+**Seventh run: layouts (2026-11-30, dea3c49f).** The kernel took threads a group and rows a threadgroup, and declared 16
+KB of threadgroup memory for them where it had declared 2. With the layout of the run before (32 threads a row) the token
+went from 45.4 to 133.0 ms, bits equal. One thread a group 128.0, two 120.8, four 119.3; four rows a threadgroup 64.2;
+with the weights not read 97.2, with the terms not added 92.2. So on the M2 a dispatch pays for the threadgroup memory
+its kernel declares, by threadgroup, more than for its arithmetic or its weights. `k32.product` is therefore compiled for
+32, 64, 128, 256 and 512 terms and a job takes the smallest that holds `rpt * groups`; the split of a group over threads
+is dropped (3 to 7%). Not measured yet. Rejected: one kernel with room for the largest product (what was measured).
+
+**Eighth run: no layout wins (2026-11-30, 56f4e546).** With the smallest memory: `fold_u4i8` 46.8 ms, 32 threads a row
+53.2, one thread a group 48.8, with 2, 4 and 8 rows a threadgroup 48.1, 46.7 and 47.3. The terms not added 47.7 (the
+ordered sum costs 1 ms); the weights not read 37.0. So the 16 KB was a cliff and not a slope, and 21 ms of product time
+is neither the weights nor the sums.
+
+**Ninth run: the dispatches themselves (2026-11-30, 2a4895e4 and 137f896d).** Every dispatch cut to one threadgroup: 25.9
+of the token's 47.2 ms. Two and four tokens in one command buffer: 95.1 and 192.4 ms, so a command buffer has no fixed
+cost. A cut dispatch costs 28 us with 3 buffers and no constant (`add`), 57 with 3 and 6, 107 to 133 with 10 and 13 (the
+products): about 5 us a binding. `Device.dispatch` sent one message a buffer and one `setBytes` a constant, each with
+its selector looked up from a string. `Device.run_all` now looks its three selectors up once, keeps one slot a distinct
+constant in a buffer made for the batch, and binds a job's buffers and constants with one
+`setBuffers:offsets:withRange:`: three messages a dispatch. Kernels and their arguments are unchanged. Its Mac time is
+not measured yet. Rejected: packing a kernel's constants in one struct argument (every kernel and its replay would
+change for the same effect).
+
+**Tenth run: after the dispatch fix (2026-11-30, d234f8cd).** All 11 std.gpu tests pass and the bits are equal. One
+digit, position 255: 30.7 ms (32.5 tokens a second, from 48.0); three digits 54.6. The cut dispatches take 9.7 ms (15 us
+with 3 bindings, 29 with 23). With the overhead gone the layouts differ: 4 rows a threadgroup 27.6 ms (36.2 tokens a
+second), 8 the same, 1 30.6; the down product is slower with 3 rows a threadgroup (512 terms of memory). With the
+weights not read 16.9 ms: the weights and the integer sums are 10.7 ms, 0.77 GB at 72 GB/s, which is the memory's rate.
+So the token plan now takes `k32.product` with 4 rows a threadgroup while that is 128 terms and 1 otherwise, and the
+product adds the residual itself (`has_res`): 12 dispatches a layer. Not measured yet.
+
+**Eleventh run (2026-11-30, 7d86a0c5 and ea8617fe).** One digit 27.0 ms at position 255 (37.1 tokens a second), 35.4 at
+1023, bits equal, 339 dispatches. Three digits were slower with `k32.product` (66.1 ms against 54.9 with `fold_u4i8`):
+it walked the weights once a plane. Reading each weight word once for the three planes: 49.5 ms. By attention kernel at
+position 1023: the 16-position dots of the weights and the values 7.1 ms of the token, the softmax 2.7, the scores 1.5,
+the sums 1.2. The dots run at about 6 GMAC/s, a tenth of a product's rate: a thread makes one output from 16 rows of the
+value cache, and its neighbours read other rows. `k32.attn_blocks` makes four outputs a thread and orders the threads
+so that neighbours read the same rows. Not measured yet.
+
+**Twelfth run (2026-11-30, 756fb5eb).** With `k32.attn_blocks`: position 1023 31.6 ms (from 36.8), 255 28.2, bits
+equal. The softmax is now the slowest attention kernel at 1023 (2.7 ms of the token; a cut dispatch costs 91 us where
+the others cost 25): one thread adds the 1,024 `exp32` values in order. `k32.attn_softmax16` takes that sum in the
+16-lane order (`dot32` of the values and ones), as mode 1 of the RMSNorm does: the fused forms of the token plan use it
+and their CPU reference does the same. It changes the numbers by the order of one sum, so it is a choice beside
+`Ops32.attn_fast`, not a replacement. Not measured yet.
+
+**Thirteenth run (2026-11-30, b084fdf5, then a patch on da6fd748).** With `attn_softmax16`: one digit 27.9 ms at
+position 255 (35.8 tokens a second) and 30.0 at 1023; three digits 49.6 and 51.1; bits equal. What is left is the weights
+(10.7 ms at the memory's rate) and the dispatches (about 8 ms for 339). A layer cannot be one or two dispatches: the
+threads of different threadgroups cannot wait for each other, a threadgroup has at most 1,024 threads, and a product
+needs hundreds of thousands, so each change of shape (a vector's sum, a product's rows, a head's positions) is a
+dispatch. Rejected by measurement: a head's scores, weights and value dots in one threadgroup of up to 1,024 threads
+(10 dispatches a layer in place of 12): 29.3 ms at position 255 and 36.3 at 1023 against 28.1 and 30.0, bits equal.
+Twelve threadgroups leave most of the GPU idle, and the saved dispatches are worth less than that.
+
+**By op at b084fdf5 (the token without the op, position 255, one digit, 27.9 ms).** Gate and up 9.1 ms, down 7.3, head
+2.5, q, k, v 1.5, output 1.5: the products are 21.8 ms, 1.54 GMAC at 71 GMAC/s. RMSNorm and packing 1.9, attention 2.1,
+SwiGLU 0.6, rotation 0.2. The down product does half the work of gate and up in four fifths of its time: its rows have
+140 groups, one thread a group, and `fold_u4i8` (rounds of 32 groups) was the faster kernel for it (5.8 ms). So
+`k32.product` takes `rounds`, and the plan uses rounds of 32 for a row of more than 32 groups. `layer.ail stream` times a
+kernel that only reads a buffer, for the rate the memory gives a product. Neither is measured yet.
+
+**Fourteenth run: rounds and the memory's rate (2026-11-30, a patch on da6fd748).** Rounds of 32 for the down product:
+28.1 ms, no gain over one thread a group in the token (kept: it needs 32 terms of memory, not 256). A kernel that only
+reads a 256 MB buffer: 83.4 GB/s reading `uint4` (16 bytes a load), 36 GB/s reading `uint` at 16 words a thread or
+more. The products read their weights a `uint` at a time and move 35 GB/s. So `layer32_u4i8` and its three-plane form
+now read the weights and the activation bytes as `uint4`. Not measured yet.
+
+**Fifteenth run: full threadgroups (2026-11-30, patches on da6fd748).** The 16-byte loads changed nothing in the token
+(a noisy run; kept, they cost nothing). Every earlier sweep of threads a row used threadgroups that were not multiples
+of 32 threads. In threadgroups of 32 or 64, one digit, position 255, bits equal: one thread a group (24 a row, 4 rows)
+30.2 ms; 8 threads a row 25.7 (39.0 tokens a second); 4 threads a row, 8 rows: 28.4 but the fastest gate and up and
+head (15.2 and 2.3 ms alone against 16.6 and 2.5); 16 threads a row, 2 rows: the fastest down (12.2 against 13.2). So a
+thread that does several groups is faster as long as its threadgroup fills the GPU's groups of 32, and the plan takes 4
+threads a row and 8 rows for a row of up to 32 groups and 16 threads and 2 rows for a longer one. With one thread a row
+`k32.product` now shares nothing and has no barrier, whatever `rpt` is.
+
+**Sixteenth run: the per-shape default (2026-11-30, the same patches).** One digit: 24.3 ms (41.1 tokens a second) at
+position 255 and 26.0 ms at 1023; three digits 43.9 and 46.0 ms; bits equal to the CPU reference in every one. Forced
+layouts, one digit, position 255: one thread a row and 32 rows 26.3 ms; 2 threads and 16 rows 35.7; 8 threads and 4
+rows 25.9. The per-shape default stays.
 
 ## Rejected alternatives
 
