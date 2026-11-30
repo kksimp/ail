@@ -1391,7 +1391,21 @@ fn Gen.call(mut self, i mir.Inst)
     if codegen.is_push(i)
         self.push(i)
         return
+    if codegen.is_poll(i)
+        self.poll(i)
+        return
     self.call_out(i)
+
+## A loop's stop point (mem.gc.2): the collector's request word is zero but
+## while a collection waits, which parks here on the cold path.
+fn Gen.poll(mut self, i mir.Inst)
+    slow := self.a.label()
+    done := self.a.label()
+    self.a.adr_sym(S1, "globals")
+    self.a.ldr(S1, S1, 8 * mir.GC_REQ_SLOT)
+    self.a.cbnz(S1, slow)
+    self.a.bind(done)
+    self.colds.push(ColdPush(slow: slow, done: done, name: i.name, l: -1, r: -1, float: false))
 
 ## `xs.push(v)` with room to spare is a store and a length update; only a
 ## full list calls the runtime, which grows it (native-abi.md §2).
@@ -1429,11 +1443,13 @@ fn Gen.gen_colds(mut self)
         self.a.bind(c.slow)
         # The runtime may use any caller-saved register: keep ours around it.
         # Spill slots are `sp`-relative, so the arguments go to scratch first.
-        self.a.mov_rr(S1, c.l)
-        if c.float
-            self.a.fop1("fmov", X1, c.r)
-        else
-            self.a.mov_rr(S0, c.r)
+        # A poll (`l` -1) passes none.
+        if c.l >= 0
+            self.a.mov_rr(S1, c.l)
+            if c.float
+                self.a.fop1("fmov", X1, c.r)
+            else
+                self.a.mov_rr(S0, c.r)
         n := self.caller_used.len()
         # A vector register keeps its 16 bytes (a `Vec2` lives in it), 16-aligned; the others 8.
         mut offs := List[int]()
@@ -1452,11 +1468,12 @@ fn Gen.gen_colds(mut self)
             self.adjust_sp("sub", size)
         for k in 0..n
             self.save_at(self.caller_used[k], offs[k], wide[k], true)
-        self.a.mov_rr(0, S1)
-        if c.float
-            self.a.fop1("fmov", 0, X1)
-        else
-            self.a.mov_rr(1, S0)
+        if c.l >= 0
+            self.a.mov_rr(0, S1)
+            if c.float
+                self.a.fop1("fmov", 0, X1)
+            else
+                self.a.mov_rr(1, S0)
         self.a.bl(c.name)
         for k in 0..n
             self.save_at(self.caller_used[k], offs[k], wide[k], false)

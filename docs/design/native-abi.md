@@ -303,7 +303,7 @@ memory traps `run.limit.2`.
 
 The collector (`compiler/rt/native/gc.ail`) is stop-the-world mark and sweep,
 run from `alloc` when the bytes allocated since the last collection exceed
-the heap goal (mem.gc.5, ADR 1187). Roots: the stack from the stack pointer to the
+the heap goal (mem.gc.5, ADR 1187). Other threads park at an allocation, a lock or task wait, or a loop turn: a loop's stop point is `cmp [globals + 8 * GC_REQ], 0` and a branch to a cold call of `rt.gc_poll` that saves the caller-saved registers (ADR 1375). Roots: the stack from the stack pointer to the
 `argv` address saved by `rt.init`, the callee-saved registers (primitive
 `gc_regs`), and the global slots, all read as possible pointers, interior
 pointers included. Objects are scanned by kind (list headers: the data
@@ -316,7 +316,7 @@ block and the stack top; the runtime's slots are 0-63 and the program's constant
 **Global slots.** The runtime's globals are 64 eight-byte slots (`global(k)`,
 `Image.globals`): 0-15 `core.ail`, 16-31 the heap and collector, 32-39
 `os.ail` (status, scratch area, output descriptor, input buffer, terminal
-flag), 40 `net.ail` (the table of sockets, ADR 0830), 41 `net_http.ail` (the pool of idle HTTP connections, std.net.19), 42 `tls_client.ail` (the cache of trusted roots, ADR 0852), 44 `memtab.ail` (the table of `std.mem` blocks, unsafe.ptr.5-6), 48 `unwind.ail` (cleanups on a trap, own.uniq.3), 45-47, 49-51 and 55 `limits.ail` (run limits, ADR 0726), 52-54 `fmt.ail` (the byte builder), 56 `instr.ail` (the hit table of an instrumented build, native.instr.2), 31 `err.ail` (the shared boxes of the `int` values -1 to 1023, which every present `int?`, `char?`, `bool?` and fieldless-enum optional of those values points to instead of a new box), the rest free (the concurrency slots of #194 take 16-24, channels 25-30). Each slot is a
+flag), 40 `net.ail` (the table of sockets, ADR 0830), 41 `net_http.ail` (the pool of idle HTTP connections, std.net.19), 42 `tls_client.ail` (the cache of trusted roots, ADR 0852), 44 `memtab.ail` (the table of `std.mem` blocks, unsafe.ptr.5-6), 48 `unwind.ail` (cleanups on a trap, own.uniq.3), 45-47, 49, 50 and 55 `limits.ail` (run limits, ADR 0726), 51 `policy.ail` (the `AIL_ALLOW` text, read once, eff.allow.1), 52-54 `fmt.ail` (the byte builder), 56 `instr.ail` (the hit table of an instrumented build, native.instr.2), 31 `err.ail` (the shared boxes of the `int` values -1 to 1023, which every present `int?`, `char?`, `bool?` and fieldless-enum optional of those values points to instead of a new box), the rest free (the concurrency slots of #194 take 16-24, channels 25-30). Each slot is a
 constant `NAME := N` read as `global(NAME)`; two names may share a slot only
 if the doc comment says it `shares` it (`TRAP_LEN` and `PARSE_OK`).
 `77592931:bootstrap/tests/native_globals.rs` fails on two names in one slot, a slot
