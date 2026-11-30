@@ -1,0 +1,128 @@
+## `rt.vec_mm32q(c, a, b, n, k)` (std.tensor.7, ADR 1415): four rows of an `f32` matrix product, `c` (4 x n) = `a` (4 x k)
+## times `b` (k x n), the NEON form of `rt.vec_mm32b` on x86-64 (compiler/x64/kernels.ail, ADR 1328). Element `(r, j)` is
+## the sum over `p < k`, in order from 0.0, of `a[r][p] * b[p * n + j]`, each product and sum rounded to `f32` (no fused
+## multiply-add), so the bits are those of `vec_mm32` row by row. Sixteen columns of the four rows stay in v0 to v15
+## across the whole `p` loop (accumulator of row `r`, quarter `q`: v(4 r + q)), which stores nothing; one pass loads the
+## four quarters of `b(p, j..j + 16)` once for the four rows (v16 to v19), broadcasts `a[r][p]` once per row (v20 to
+## v23) and multiplies into v24 to v27 before each add. Then four columns at a time (v0 to v3, one per row), then one.
+## x0 = c, x1 = a, x2 = b, x3 = n, x4 = k. It works in v8 to v15, so its entry keeps d8 to d15 (kernels_save.ail).
+use codegen
+
+pub fn kernel_mm32q(mut a Asm)
+    a.shift_ri("lsl", 12, 3, 2)
+    a.shift_ri("lsl", 13, 4, 2)
+    a.mov_rr(7, 0)
+    a.mov_rr(6, 3)
+    a.mov_rr(10, 2)
+    wide := a.label()
+    quads := a.label()
+    scalar := a.label()
+    done := a.label()
+    # The four rows' running addresses in `a`: x8, x14, x15, x16.
+    ptrs := [8, 14, 15, 16]
+    a.bind(wide)
+    a.cmp_ri(6, 16)
+    a.b_cond(LT, quads)
+    mm32q_start(mut a, ptrs)
+    for k in 0..16
+        a.vzero(k)
+    ploop := a.label()
+    pdone := a.label()
+    a.bind(ploop)
+    a.cbz(9, pdone)
+    for q in 0..4
+        a.ldr_q(16 + q, 11, 16 * q)
+    mm32q_bcast(mut a, ptrs)
+    for r in 0..4
+        for q in 0..4
+            a.vop4("fmul", 24 + q, 16 + q, 20 + r)
+        for q in 0..4
+            a.vop4("fadd", 4 * r + q, 4 * r + q, 24 + q)
+    a.alu_rr("add", 11, 11, 12)
+    a.alu_ri("sub", 9, 9, 1)
+    a.b(ploop)
+    a.bind(pdone)
+    a.mov_rr(17, 7)
+    for r in 0..4
+        for q in 0..4
+            a.str_q(4 * r + q, 17, 16 * q)
+        a.alu_rr("add", 17, 17, 12)
+    a.alu_ri("add", 7, 7, 64)
+    a.alu_ri("add", 10, 10, 64)
+    a.alu_ri("sub", 6, 6, 16)
+    a.b(wide)
+    a.bind(quads)
+    a.cmp_ri(6, 4)
+    a.b_cond(LT, scalar)
+    mm32q_start(mut a, ptrs)
+    for r in 0..4
+        a.vzero(r)
+    qloop := a.label()
+    qdone := a.label()
+    a.bind(qloop)
+    a.cbz(9, qdone)
+    a.ldr_q(16, 11, 0)
+    mm32q_bcast(mut a, ptrs)
+    for r in 0..4
+        a.vop4("fmul", 24 + r, 16, 20 + r)
+    for r in 0..4
+        a.vop4("fadd", r, r, 24 + r)
+    a.alu_rr("add", 11, 11, 12)
+    a.alu_ri("sub", 9, 9, 1)
+    a.b(qloop)
+    a.bind(qdone)
+    a.mov_rr(17, 7)
+    for r in 0..4
+        a.str_q(r, 17, 0)
+        a.alu_rr("add", 17, 17, 12)
+    a.alu_ri("add", 7, 7, 16)
+    a.alu_ri("add", 10, 10, 16)
+    a.alu_ri("sub", 6, 6, 4)
+    a.b(quads)
+    a.bind(scalar)
+    a.cbz(6, done)
+    mm32q_start(mut a, ptrs)
+    for r in 0..4
+        a.vzero(r)
+    sloop := a.label()
+    sdone := a.label()
+    a.bind(sloop)
+    a.cbz(9, sdone)
+    a.ldr_s(16, 11, 0)
+    for r in 0..4
+        a.ldr_s(20 + r, ptrs[r], 0)
+        a.alu_ri("add", ptrs[r], ptrs[r], 4)
+    for r in 0..4
+        a.fop_s("fmul", 24 + r, 16, 20 + r)
+    for r in 0..4
+        a.fop_s("fadd", r, r, 24 + r)
+    a.alu_rr("add", 11, 11, 12)
+    a.alu_ri("sub", 9, 9, 1)
+    a.b(sloop)
+    a.bind(sdone)
+    a.mov_rr(17, 7)
+    for r in 0..4
+        a.str_s(r, 17, 0)
+        a.alu_rr("add", 17, 17, 12)
+    a.alu_ri("add", 7, 7, 4)
+    a.alu_ri("add", 10, 10, 4)
+    a.alu_ri("sub", 6, 6, 1)
+    a.b(scalar)
+    a.bind(done)
+    a.ret()
+
+## The start of a column group: the four rows' addresses in `a` (x13 is the row length in bytes), `p` count in x9,
+## and the column's address in `b` in x11.
+fn mm32q_start(mut a Asm, ptrs List[int])
+    a.mov_rr(ptrs[0], 1)
+    for r in 1..4
+        a.alu_rr("add", ptrs[r], ptrs[r - 1], 13)
+    a.mov_rr(9, 4)
+    a.mov_rr(11, 10)
+
+## `a[r][p]` of the four rows broadcast to v20 to v23, and the addresses moved on to `p + 1`.
+fn mm32q_bcast(mut a Asm, ptrs List[int])
+    for r in 0..4
+        a.ldr_s(20 + r, ptrs[r], 0)
+        a.vdup4(20 + r, 20 + r)
+        a.alu_ri("add", ptrs[r], ptrs[r], 4)

@@ -1,0 +1,45 @@
+# mem.gc.4: large blocks take free page runs while a heap of holes and growing lists comes and goes; every
+# block keeps its own contents (a block handed out twice would break a checksum).
+fn fill(n int, tag int) List[int]
+    mut v := List[int]()
+    for i in 0..n
+        v.push(i * 31 + tag)
+    v
+
+fn check(v List[int], tag int) int
+    mut bad := 0
+    for i in 0..v.len()
+        if v[i] != i * 31 + tag
+            bad += 1
+    bad
+
+fn main()
+    mut seed := 4242
+    mut live := List[List[int]]()
+    mut tags := List[int]()
+    mut bad := 0
+    for round in 0..300
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        n := 3000 + seed % 40000
+        v := fill(n, round)
+        live.push(v)
+        tags.push(round)
+        # growing lists extend in place into free pages when they can
+        if round % 7 == 0
+            mut g := List[int]()
+            for i in 0..(2000 + round * 50)
+                g.push(i)
+            bad += g.len() - (2000 + round * 50)
+        if live.len() > 40
+            # drop a scattering of the older ones: holes of mixed lengths
+            mut keep := List[List[int]]()
+            mut keep_tags := List[int]()
+            for k in 0..live.len()
+                if k % 3 != 1
+                    keep.push(live[k])
+                    keep_tags.push(tags[k])
+            live = keep
+            tags = keep_tags
+    for k in 0..live.len()
+        bad += check(live[k], tags[k])
+    print("blocks {live.len()} bad {bad}")
