@@ -1,0 +1,40 @@
+## mod.use.4 for `use store.Item` (ADR 1356): the path names an item of a module, the habit of languages that
+## import single names. AIL imports the module and writes the item qualified (mod.use.2).
+use ast
+use fix
+use pkg
+use syntax
+
+## When a proper prefix of the import path `u` names a module directory, give `d` the help and the certain fix
+## that imports that module.
+fn item_import(mut d syntax.Diag, packages pkg.Packages, importer str, u ast.Use)
+    parts := [p.name for p in u.path]
+    if parts.len() < 2 or u.alias != none
+        return
+    k := parts.len() - 1
+    t := packages.target(importer, parts[..k])
+    if not module_dir(t.dir)
+        return
+    m := parts[..k].join(".")
+    item := parts[k]
+    last := u.path[k]
+    d.help = "`{item}` is an item of module `{m}`, and only a module is imported (mod.use.2): write `use {m}`, then `{parts[k - 1]}.{item}` where it is used"
+    d.fixed = true
+    d.fix = "write `use {m}`"
+    d.edits = [fix.span(
+        ast.Pos(line: u.path[k - 1].pos.line, col: u.path[k - 1].pos.col + parts[k - 1].len()),
+        ast.Pos(line: last.pos.line, col: last.pos.col + item.len()),
+        "",
+    )]
+
+## mod.use.6 for an import that repeats an earlier one of the same module under the same name: the line adds
+## nothing, so the certain fix removes it.
+fn repeated_use(mut d syntax.Diag, u ast.Use)
+    d.help = "this line repeats an import above it: remove it"
+    d.fixed = true
+    d.fix = fix.REPEATED_USE_FIX
+    d.edits = [fix.span(
+        ast.Pos(line: u.pos.line, col: 1),
+        ast.Pos(line: u.pos.line + 1, col: 1),
+        "",
+    )]

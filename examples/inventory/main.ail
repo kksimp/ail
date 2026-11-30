@@ -1,0 +1,51 @@
+## A stock report from a price list and a movement log, split into three modules:
+##   model/   the shared data types (imports nothing)
+##   parse/   text to `model` values, with its own error type
+##   stock/   the stock and its report, in two files
+## Run it with `ail run examples/inventory/main.ail`; `ail test examples/inventory/main.ail` runs every module's tests.
+use model
+use parse
+use stock
+
+PRICES := """
+    bolt 12
+    nut 7
+    washer 3
+    bracket 450
+    """
+
+LOG := """
+    in bolt 400
+    in nut 380
+    in bracket 6
+    out bolt 150
+    out bracket 2
+    # the shelf was recounted
+    count nut 365
+    out washer 10
+    out gasket 1
+    in washer 4
+    """
+
+fn run() ! parse.ParseError
+    mut s := stock.open(parse.prices(PRICES)?)
+    mut refused := 0
+    for m in parse.movements(LOG)?
+        s.apply(m) else err
+            # Which error: each variant of the other module's error type.
+            match err
+                stock.StockError.UnknownSku(sku) => print("skipped: {sku} has no price")
+                stock.StockError.Short => print("skipped: {err}")
+            refused += 1
+    print(s.report())
+    print("{refused} movements refused")
+
+fn main()
+    run() else err
+        io.eprint("inventory: {err}")
+        io.exit(1)
+    # A failure in another module arrives as that module's error value.
+    bad := parse.movements("in bolt many") else err
+        print("bad log: {err}")
+        return
+    print(bad.len())
