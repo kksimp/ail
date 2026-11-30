@@ -6,10 +6,13 @@
 ## callee-saved), v0..v7 are scratch. The AIL body in compiler/rt/native/nn.ail is the definition.
 ## x0 = p, x1 = q, x2 = r, x3 = n, x4 = out.
 pub fn is_nn_kernel(name str) bool
-    name == "rt.vec_dot16hx2"
+    name == "rt.vec_dot16hx2" or name == "rt.vec_dot16hxk"
 
 pub fn gen_nn_kernel(mut a Asm, name str)
-    kernel_dot16hx2(mut a)
+    if name == "rt.vec_dot16hxk"
+        kernel_dot16hxk(mut a)
+    else
+        kernel_dot16hx2(mut a)
 
 fn kernel_dot16hx2(mut a Asm)
     for k in 0..16
@@ -43,4 +46,61 @@ fn kernel_dot16hx2(mut a Asm)
         a.vop("fadd", b, b, b + 1)
         a.faddp_d(b, b)
         a.str_d(b, 4, 8 * r)
+    a.ret()
+
+## `rt.vec_dot16hxk(blk)` (ADR 1361): `rt.vec_dot16hx2` for `n` keys in one call. The words of `blk`: 0 `p`, 8 `r` (two
+## rows of doubles), 16 `q` (the first row of half-precision numbers), 24 the bytes from a row of `q` to the next, 32
+## `m` (a multiple of 16, not 0: the numbers in a row), 40 `n` (not 0), 48 `out`, 56 `8 * m` (x86-64 only). For each row `t` of `q` the sums of
+## `p` and of `r` with it, as `rt.vec_dot16hx2` makes them for `m` numbers, are stored at `out + 16 * t` and
+## `out + 16 * t + 8`. x0 = blk; x1 = p, x2 = r, x3 = the row of `q`, x4 = step, x5 = m, x6 = n, x7 = out; x8, x9, x10
+## and x11 the pointers and the count of one row. The accumulators are those of `rt.vec_dot16hx2` (v16..v31).
+fn kernel_dot16hxk(mut a Asm)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 8)
+    a.ldr(3, 0, 16)
+    a.ldr(4, 0, 24)
+    a.ldr(5, 0, 32)
+    a.ldr(6, 0, 40)
+    a.ldr(7, 0, 48)
+    key := a.label()
+    a.bind(key)
+    for k in 0..16
+        a.vzero(16 + k)
+    a.alu_rr("add", 8, 1, 31)
+    a.alu_rr("add", 9, 2, 31)
+    a.alu_rr("add", 10, 3, 31)
+    a.alu_rr("add", 11, 5, 31)
+    top := a.label()
+    a.bind(top)
+    a.ldr_q_post(0, 10)
+    a.ldr_q_post(1, 10)
+    for r in 0..2
+        a.vcvtl_h(2, r)
+        a.vcvtl2_h(3, r)
+        a.vcvtl(4, 2)
+        a.vcvtl2(5, 2)
+        a.vcvtl(6, 3)
+        a.vcvtl2(7, 3)
+        for j in 0..4
+            a.ldr_q_post(2, 8)
+            a.vop("fmul", 2, 2, 4 + j)
+            a.vop("fadd", 16 + 4 * r + j, 16 + 4 * r + j, 2)
+            a.ldr_q_post(3, 9)
+            a.vop("fmul", 3, 3, 4 + j)
+            a.vop("fadd", 24 + 4 * r + j, 24 + 4 * r + j, 3)
+    a.alu_ri("sub", 11, 11, 16)
+    a.cbnz(11, top)
+    for r in 0..2
+        b := 16 + 8 * r
+        for k in 0..4
+            a.vop("fadd", b + k, b + k, b + k + 4)
+        a.vop("fadd", b, b, b + 2)
+        a.vop("fadd", b + 1, b + 1, b + 3)
+        a.vop("fadd", b, b, b + 1)
+        a.faddp_d(b, b)
+        a.str_d(b, 7, 8 * r)
+    a.alu_ri("add", 7, 7, 16)
+    a.alu_rr("add", 3, 3, 4)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, key)
     a.ret()

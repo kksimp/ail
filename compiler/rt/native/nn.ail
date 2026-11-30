@@ -64,6 +64,51 @@ fn vec_dot16hx2(p int, q int, r int, n int, out int)
     storef(out, vec_dot16h(p, q, n))
     storef(out + 8, vec_dot16h(r, q, n))
 
+## `rt.vec_dot16hxk(blk)`: `vec_dot16hx2` of the doubles at `p` and `r` with `n` rows of `m` half-precision numbers
+## (a multiple of 16, not 0) from `q`, the rows `step` bytes apart; the sums of row `t` are stored at `out + 16 * t` and
+## `out + 16 * t + 8`. `blk` holds `p`, `r`, `q`, `step`, `m`, `n`, `out` and `8 * m` as words 0 to 7 (an assembled
+## kernel on x86-64 and ARM64; this body is its definition).
+fn vec_dot16hxk(blk int)
+    m := load64(blk + 32)
+    for t in 0..load64(blk + 40)
+        vec_dot16hx2(
+            load64(blk),
+            load64(blk + 16) + t * load64(blk + 24),
+            load64(blk + 8),
+            m,
+            load64(blk + 48) + 16 * t,
+        )
+
+## The sums of `p` and of `r` against `n` rows of `m` half-precision numbers at `q`, `step` bytes apart, as `nn_dot2`
+## gives them for each row, stored at `out + 16 * t` and `out + 16 * t + 8`.
+fn nn_dot2_rows(p int, r int, q int, step int, m int, n int, out int)
+    body := m / 16 * 16
+    if body > 0 and n > 0
+        blk := alloc(64, KIND_ATOMIC)
+        store64(blk, p)
+        store64(blk + 8, r)
+        store64(blk + 16, q)
+        store64(blk + 24, step)
+        store64(blk + 32, body)
+        store64(blk + 40, n)
+        store64(blk + 48, out)
+        store64(blk + 56, 8 * body)
+        vec_dot16hxk(blk)
+    for t in 0..n
+        mut a := 0.0
+        mut b := 0.0
+        if body > 0
+            a = loadf(out + 16 * t)
+            b = loadf(out + 16 * t + 8)
+        row := q + t * step
+        for i in body..m
+            h := load8(row + 2 * i) + load8(row + 2 * i + 1) * 256
+            x := bytes_conv_f16_bits(h)
+            a = a + loadf(p + 8 * i) * x
+            b = b + loadf(r + 8 * i) * x
+        storef(out + 16 * t, a)
+        storef(out + 16 * t + 8, b)
+
 ## `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)`: pushes `rep * n` numbers to `sc`, the `n` of query head
 ## `j` (`q[qb + j * hd..][..hd]`) before those of head `j + 1`; number `t` of head `j` is
 ## `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale`. Two heads at a time read each key once.
@@ -86,12 +131,13 @@ fn nn_scores_f16(
     qd := load64(list_addr(q) + 16) + 8 * qb
     kd := str_addr(kc) + 16 + kb
     both := alloc(16, KIND_ATOMIC)
+    tmp := alloc(16 * n + 16, KIND_ATOMIC)
     mut j := 0
     while j + 2 <= rep
+        nn_dot2_rows(qd + 8 * j * hd, qd + 8 * (j + 1) * hd, kd, step, hd, n, tmp)
         for t in 0..n
-            nn_dot2(qd + 8 * j * hd, qd + 8 * (j + 1) * hd, kd + t * step, hd, both)
-            storef(d + 8 * (len + j * n + t), loadf(both) * scale)
-            storef(d + 8 * (len + (j + 1) * n + t), loadf(both + 8) * scale)
+            storef(d + 8 * (len + j * n + t), loadf(tmp + 16 * t) * scale)
+            storef(d + 8 * (len + (j + 1) * n + t), loadf(tmp + 16 * t + 8) * scale)
         j += 2
     if j < rep
         for t in 0..n
@@ -162,11 +208,12 @@ fn nn_mix_f16(out List[int], wt List[int], t0 int, wstride int, rep int, vc str,
     vd := str_addr(vc) + 16 + vb
     both := alloc(16, KIND_ATOMIC)
     mut j := 0
+    tmp := alloc(16 * hd + 16, KIND_ATOMIC)
     while j + 2 <= rep
+        nn_dot2_rows(wd + 8 * j * wstride, wd + 8 * (j + 1) * wstride, vd, 2 * vrow, vrow, hd, tmp)
         for i in 0..hd
-            nn_dot2(wd + 8 * j * wstride, wd + 8 * (j + 1) * wstride, vd + 2 * i * vrow, vrow, both)
-            storef(d + 8 * (j * hd + i), loadf(d + 8 * (j * hd + i)) + loadf(both))
-            storef(d + 8 * ((j + 1) * hd + i), loadf(d + 8 * ((j + 1) * hd + i)) + loadf(both + 8))
+            storef(d + 8 * (j * hd + i), loadf(d + 8 * (j * hd + i)) + loadf(tmp + 16 * i))
+            storef(d + 8 * ((j + 1) * hd + i), loadf(d + 8 * ((j + 1) * hd + i)) + loadf(tmp + 16 * i + 8))
         j += 2
     if j < rep
         for i in 0..hd

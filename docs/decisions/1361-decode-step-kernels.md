@@ -72,3 +72,13 @@ ARM64 build reproduces under `qemu-aarch64`; three trap tests.
   elementwise steps and `exp`; `rope` showed no gain from them, so its cost is the call and the passes. A fused kernel is
   a follow-up.
 - **`f32` caches and `bf16`.** Not asked for; ADR 1331 chose half precision.
+
+## Amendment 2026-11-30: all keys of a head pair in one kernel call
+
+`rt.vec_dot16hxk(blk)` (the same files) is `rt.vec_dot16hx2` for `n` rows of half-precision numbers in one call: the
+sums of a row are stored at `out + 16 * t`, and the runtime adds each row's tail (under 16 numbers), scales and files them
+in order. `scores_f16` calls it once for a pair of heads over all positions and `mix_f16` once over all value rows, so the
+call, the argument setup and the per-row loop are no longer paid for each key. The sums are the same operations in the same
+order, so the golden is unchanged on x86-64 and on ARM64 under qemu. Measured on x86-64 (cloud, noisy): scores 61 to 57 us,
+mix 51 to 50 us: the cost there is the arithmetic, not the call. M2: see the pull request. A wider kernel (three heads)
+needs more than the ten float registers that AIL leaves free, so it would have to save xmm8 to xmm13 (`kernels_save`).

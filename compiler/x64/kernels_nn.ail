@@ -6,10 +6,13 @@
 ## a call, so they are left alone; no fused multiply-add).
 ## The AIL body in compiler/rt/native/nn.ail is the definition. rdi = p, rsi = q, rdx = r, rcx = n, r8 = out.
 pub fn is_nn_kernel(name str) bool
-    name == "rt.vec_dot16hx2"
+    name == "rt.vec_dot16hx2" or name == "rt.vec_dot16hxk"
 
 pub fn gen_nn_kernel(mut a Asm, name str)
-    kernel_dot16hx2(mut a)
+    if name == "rt.vec_dot16hxk"
+        kernel_dot16hxk(mut a)
+    else
+        kernel_dot16hx2(mut a)
 
 fn kernel_dot16hx2(mut a Asm)
     for k in 0..8
@@ -38,5 +41,55 @@ fn kernel_dot16hx2(mut a Asm)
         a.vunpckhpd(b + 1, b, b)
         a.vsd_rrr("fadd", b, b, b + 1)
         a.vmovsd_mr(at(R8, 8 * r), b)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_dot16hxk(blk)` (ADR 1361): `rt.vec_dot16hx2` for `n` keys in one call. The words of `blk`: 0 `p`, 8 `r` (two
+## rows of doubles), 16 `q` (the first row of half-precision numbers), 24 the bytes from a row of `q` to the next, 32
+## `m` (a multiple of 16, not 0: the numbers in a row), 40 `n` (not 0), 48 `out`, 56 `8 * m`. For each row `t` of `q` the sums of
+## `p` and of `r` with it, as `rt.vec_dot16hx2` makes them for `m` numbers, are stored at `out + 16 * t` and
+## `out + 16 * t + 8`. rdi = blk; rsi = the row of `q`, r8 = p, r9 = r, r10 = step, r11 = n, rdx = the bytes of `m`
+## doubles, rcx and rax the offsets in a row of doubles and of halves, ymm0..ymm7 the sums, ymm14 and ymm15 scratch.
+fn kernel_dot16hxk(mut a Asm)
+    a.mov_rm(R8, at(RDI, 0))
+    a.mov_rm(R9, at(RDI, 8))
+    a.mov_rm(RSI, at(RDI, 16))
+    a.mov_rm(R10, at(RDI, 24))
+    a.mov_rm(RDX, at(RDI, 56))
+    a.mov_rm(R11, at(RDI, 40))
+    a.mov_rm(RDI, at(RDI, 48))
+    key := a.label()
+    a.bind(key)
+    for k in 0..8
+        a.vpd_rrr(87, k, k, k)
+    a.alu_rr("xor", RCX, RCX)
+    a.alu_rr("xor", RAX, RAX)
+    top := a.label()
+    a.bind(top)
+    for k in 0..4
+        a.vcvtph2ps_rm(14, at_index(RSI, RAX, 1, 8 * k))
+        a.vcvtps2pd(14, 14)
+        a.vpd256_rrm("fmul", 15, 14, at_index(R8, RCX, 1, 32 * k))
+        a.vpd256_rrr("fadd", k, k, 15)
+        a.vpd256_rrm("fmul", 15, 14, at_index(R9, RCX, 1, 32 * k))
+        a.vpd256_rrr("fadd", 4 + k, 4 + k, 15)
+    a.alu_ri("add", RCX, 128)
+    a.alu_ri("add", RAX, 32)
+    a.alu_rr("cmp", RCX, RDX)
+    a.jcc(CC_NE, top)
+    for r in 0..2
+        b := 4 * r
+        a.vpd256_rrr("fadd", b, b, b + 2)
+        a.vpd256_rrr("fadd", b + 1, b + 1, b + 3)
+        a.vpd256_rrr("fadd", b, b, b + 1)
+        a.vextractf128_hi(b + 1, b)
+        a.vpd_op("fadd", b, b, b + 1)
+        a.vunpckhpd(b + 1, b, b)
+        a.vsd_rrr("fadd", b, b, b + 1)
+        a.vmovsd_mr(at(RDI, 8 * r), b)
+    a.alu_ri("add", RDI, 16)
+    a.alu_rr("add", RSI, R10)
+    a.alu_ri("sub", R11, 1)
+    a.jcc(CC_NE, key)
     a.vzeroupper()
     a.ret()
