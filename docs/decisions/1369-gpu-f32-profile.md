@@ -65,6 +65,14 @@ dispatches where 1.5 GMAC at the measured rate would be 12. `layer.ail token` th
 the one command buffer (the token without that op's dispatches) and the slowest single dispatches. `rope_qkv` joins the
 fused jobs (16 dispatches a layer), and `rms_pack` takes its factor from `rms32_k` of `fold32.h`.
 
+**Third token run (2026-11-30, 3addef40, load 4.5 to 5.1).** Fused 107.7 ms, one digit 90.5 ms at position 255, all bits
+equal. The token without its folds took 46 to 62 ms less, the largest single cost, and the slowest dispatches were the folds
+of the down product: 1,536 threads each walking 140 groups alone, about 2 ms. A GPU thread's serial walk is slow whatever the
+total work (the 151,936-row output fold of 24 groups took the same 2 ms). So the fused kernels were rewritten to give each
+term its own thread and leave one thread only the sums the order fixes: `fold_rows` is a threadgroup of 32 a row
+(`fold32_term`, as `fold_f32`), and the three packing kernels a threadgroup a group, each thread bringing its own number and
+writing its own digits. Rejected: one thread a row or a group (what was measured); adding terms in a tree (changes the bits).
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.

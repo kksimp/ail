@@ -78,8 +78,8 @@ kernel void swiglu_at_f32(
     out[i] = gi / (1.0f + e32_exp(-gi)) * gu[uint(n) + i];
 }
 
-// ---- Fused forms (std.gpu.21): the same expressions as the separate kernels, in fewer dispatches. A group has at most
-// LAYER32_GROUP_MAX inputs here.
+// ---- Fused forms (std.gpu.21): the same expressions as the separate kernels, in fewer dispatches. A group has from 16
+// to LAYER32_GROUP_MAX inputs here.
 #define LAYER32_GROUP_MAX 64
 
 // Packs the `group` numbers of `v` as group `gi` (see pack_planes_f32). `planes` 3: the three digits, 4 lanes (tw 4).
@@ -128,8 +128,61 @@ static inline void layer32_pack_group(
     }
 }
 
-// `rms_f32` (mode 0, the factor by `rms32_k` of fold32.h) and then the packing of its output, which is not stored. One
-// threadgroup of 32; n <= 4096.
+// The packing with a threadgroup a group (`group` threads, thread `lid` is input `lid` of group `gid`): every thread
+// brings its own number V, thread 0 adds the group's magnitudes and numbers in order and takes the scale, then every
+// thread writes its own digits. Measured on an M2, a GPU thread that walks a group alone costs more than the whole
+// group at once; only the sums the CPU's order fixes are left to one thread. Same numbers as layer32_pack_group.
+#define LAYER32_PACK_TG(V) \
+    threadgroup float tv[LAYER32_GROUP_MAX]; \
+    threadgroup float tinv[1]; \
+    int gi = int(gid); \
+    int j = int(lid); \
+    float mine = (V); \
+    tv[j] = mine; \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    if (j == 0) { \
+        float sa = 0.0f; \
+        float mx = 0.0f; \
+        float sum = 0.0f; \
+        for (int t = 0; t < group; t++) { \
+            float a = tv[t] < 0.0f ? -tv[t] : tv[t]; \
+            sa = sa + a; \
+            if (a > mx) mx = a; \
+            sum = sum + tv[t]; \
+        } \
+        float s; \
+        if (planes == 1) s = mx > 0.0f ? mx / 127.0f : 1.0f; \
+        else s = sa > 0.0f ? sa / float(lim) : 1.0f; \
+        sx[gi] = s; \
+        xs[gi] = sum; \
+        tinv[0] = 1.0f / s; \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    { \
+        float y = mine * tinv[0]; \
+        int xi = int(y); \
+        float d = y - float(xi); \
+        if (d >= 0.5f) xi = xi + 1; \
+        else if (d <= -0.5f) xi = xi - 1; \
+        int c = gi * group + (j % 2) * (group / 2) + j / 2; \
+        if (planes == 1) { \
+            xt[c] = uchar(xi & 255); \
+        } else { \
+            int d0 = ((xi + 128) & 255) - 128; \
+            int r1 = (xi - d0) >> 8; \
+            int d1 = ((r1 + 128) & 255) - 128; \
+            int d2 = (r1 - d1) >> 8; \
+            int at = (c / 4) * 16 + c % 4; \
+            xt[at] = uchar(d0 & 255); \
+            xt[at + 4] = uchar(d1 & 255); \
+            xt[at + 8] = uchar(d2 & 255); \
+            xt[at + 12] = uchar(0); \
+        } \
+    }
+
+// `rms_f32` (mode 0) and then the packing of its output, which is not stored. A threadgroup of `group` threads a group
+// (`group` >= 16); each takes the factor by `rms32_k` of fold32.h over the whole vector (n <= 4096) and packs its own
+// group.
 kernel void rms_pack_f32(
     device const float *x [[buffer(0)]],
     device const float *w [[buffer(1)]],
@@ -145,15 +198,11 @@ kernel void rms_pack_f32(
 {
     threadgroup float sq[4096];
     threadgroup float part[17];
-    float k = rms32_k(x, n, as_type<float>(eps_bits), 0, lid, 32u, sq, part);
-    for (int gi = int(lid); gi < n / group; gi += 32) {
-        float v[LAYER32_GROUP_MAX];
-        for (int j = 0; j < group; j++) v[j] = x[gi * group + j] * k * w[gi * group + j];
-        layer32_pack_group(v, gi, group, lim, planes, xt, sx, xs);
-    }
+    float k = rms32_k(x, n, as_type<float>(eps_bits), 0, lid, uint(group), sq, part);
+    LAYER32_PACK_TG(x[i] * k * w[i])
 }
 
-// `swiglu_at_f32` and then the packing of its output. One thread a group.
+// `swiglu_at_f32` and then the packing of its output. A threadgroup of `group` threads a group.
 kernel void swiglu_pack_f32(
     device const float *gu [[buffer(0)]],
     device uchar *xt [[buffer(1)]],
@@ -165,15 +214,23 @@ kernel void swiglu_pack_f32(
     constant int &planes [[buffer(7)]],
     OPS_ARGS)
 {
-    float v[LAYER32_GROUP_MAX];
-    for (int j = 0; j < group; j++) {
-        float gi = gu[int(i) * group + j];
-        v[j] = gi / (1.0f + e32_exp(-gi)) * gu[n + int(i) * group + j];
-    }
-    layer32_pack_group(v, int(i), group, lim, planes, xt, sx, xs);
+    float g0 = gu[i];
+    LAYER32_PACK_TG(g0 / (1.0f + e32_exp(-g0)) * gu[uint(n) + i])
 }
 
-// `attn_sum_f32` of ops32.h (the last pass of the attention) and then the packing of its output. One thread a group.
+// `attn_sum_f32` of ops32.h (the last pass of the attention) and then the packing of its output. A threadgroup of
+// `group` threads a group.
+static inline float layer32_attn_sum(device const float *sc, int a, int n, int hd, int maxn) {
+    int nb = (n + 15) / 16;
+    int nbm = (maxn + 15) / 16;
+    int f = a % hd;
+    int h = a / hd;
+    device const float *s = sc + h * (maxn + hd * nbm) + maxn + f * nbm;
+    float o = 0.0f;
+    for (int b = 0; b < nb; b++) o = o + s[b];
+    return o;
+}
+
 kernel void attn_sum_pack_f32(
     device const float *sc [[buffer(0)]],
     device uchar *xt [[buffer(1)]],
@@ -187,23 +244,12 @@ kernel void attn_sum_pack_f32(
     constant int &planes [[buffer(9)]],
     OPS_ARGS)
 {
-    float v[LAYER32_GROUP_MAX];
-    int nb = (n + 15) / 16;
-    int nbm = (maxn + 15) / 16;
-    for (int j = 0; j < group; j++) {
-        int a = int(i) * group + j;
-        int f = a % hd;
-        int h = a / hd;
-        device const float *s = sc + h * (maxn + hd * nbm) + maxn + f * nbm;
-        float o = 0.0f;
-        for (int b = 0; b < nb; b++) o = o + s[b];
-        v[j] = o;
-    }
-    layer32_pack_group(v, int(i), group, lim, planes, xt, sx, xs);
+    LAYER32_PACK_TG(layer32_attn_sum(sc, int(i), n, hd, maxn))
 }
 
-// The fold of a product's integer sums (mode 0 of fold_f32: a half-precision scale and bias a group of a row), one
-// thread a row, then the row's bias and a residual where asked:
+// The fold of a product's integer sums (mode 0 of fold_f32: a half-precision scale and bias a group of a row), then the
+// row's bias and a residual where asked. One threadgroup of 32 a row, as fold_f32: the 32 threads take 32 groups'
+// terms (`fold32_term`), thread 0 adds them in order.
 //   acc = 0 + (s * sx[g] * float(v) + b * xs[g]) for g in order; v the sum of the `planes` digits' sums
 //   if has_bias: acc = acc + bias[row];   if has_res: acc = res[row] + acc;   out[row] = acc
 kernel void fold_rows_f32(
@@ -222,20 +268,33 @@ kernel void fold_rows_f32(
     constant int &has_res [[buffer(12)]],
     OPS_ARGS)
 {
-    int row = int(i);
+    threadgroup float terms[32];
+    int row = int(gid);
     float acc = 0.0f;
-    for (int g = 0; g < groups; g++) {
-        int at = (row * groups + g) * tw;
-        long v = long(sums[at]);
-        if (planes == 3) v += 256 * long(sums[at + 1]) + 65536 * long(sums[at + 2]);
-        float s = e32_f16(sc[row * groups + g]);
-        float b = e32_f16(bi[row * groups + g]);
-        float term = s * sx[g] * float(v) + b * xs[g];
-        acc = acc + term;
+    for (int g0 = 0; g0 < groups; g0 += 32) {
+        int g = g0 + int(lid);
+        float term = 0.0f;
+        if (g < groups) {
+            int at = (row * groups + g) * tw;
+            int a1 = planes == 3 ? sums[at + 1] : 0;
+            int a2 = planes == 3 ? sums[at + 2] : 0;
+            float s = e32_scale(sc[row * groups + g], 0);
+            float b = e32_scale(bi[row * groups + g], 0);
+            term = fold32_term(0, sums[at], a1, a2, s, b, sx[g], 0.0f, xs[g]);
+        }
+        terms[lid] = term;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lid == 0) {
+            int cnt = groups - g0 < 32 ? groups - g0 : 32;
+            for (int k = 0; k < cnt; k++) acc = acc + terms[k];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (has_bias != 0) acc = acc + bias[row];
-    if (has_res != 0) acc = res[row] + acc;
-    out[row] = acc;
+    if (lid == 0) {
+        if (has_bias != 0) acc = acc + bias[row];
+        if (has_res != 0) acc = res[row] + acc;
+        out[row] = acc;
+    }
 }
 
 // `rope_f32` over the q of a stacked q, k, v output (in place), and `rope_kv_f32` of ops32.h over its k and v: the
