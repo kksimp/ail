@@ -1286,8 +1286,12 @@ fn yield_cpu()
 ## Publish this thread's stack pointer and callee-saved registers, so the
 ## collector may scan the thread while it sleeps. Gives the stack pointer.
 fn blocked_enter() int
-    p := load64(global(TASKS))
+    # No value may live across a call below `thread_slot`: the code generators keep such values in
+    # callee-saved registers, which would then hold this function's values, not the caller's, when
+    # `gc_regs` records them (the caller's are saved in this frame, which is gone once it returns, so
+    # the collector would not find a list header held only there).
     t := thread_slot()
+    p := load64(global(TASKS))
     s := gc_regs(p + P_REGS + 80 * t)
     atomic_store(p + P_PARK + 8 * t, s)
     s
