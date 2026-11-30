@@ -281,6 +281,12 @@ fn main()
     print(keep.len())                         # 1000
 ```
 
+**mem.gc.10** — [definitional] The registers a thread publishes when it parks are the
+callee-saved registers its caller had when it called the parking routine, whichever
+registers the routine's own code uses. A value held only in such a register of a thread
+parked at a loop's stop point, a lock wait or a task wait is therefore a root
+(`mem.gc.2`). *(ADR 1418, ADR 0599; kksimp/ail#1923)*
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT
