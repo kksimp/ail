@@ -18,7 +18,7 @@ The modules built into the compiler are `compress`, `crypto`, `env`, `fs`,
 `task`, `tensor`, `time`, `tz` and `ui`.
 The modules written in AIL are `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`,
 `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`,
-`std.csv`, `std.db`, `std.decimal`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`,
+`std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`,
 `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`,
 `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.net.http`, `std.oauth2`, `std.ordcoll`,
 `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`,
@@ -32,7 +32,7 @@ The full set of import paths, which the compiler's module list
 
 | Import path | Used as |
 |---|---|
-| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
+| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
 | `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.quant`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
@@ -49,7 +49,7 @@ its signatures.
 **Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
 and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
 `std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
-`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.feed`, `std.gpu`, `std.graphql`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
@@ -96,6 +96,7 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `stats` | mean, median, stdev, percentile, histogram | [std-stats.md](std-stats.md) |
 | `throttle` | token bucket, sliding-window limiter, paced channels | [std-throttle.md](std-throttle.md) |
 | `bitset`, `bloom` | dense bit sets, Bloom filters | [std-bitset.md](std-bitset.md), [std-bloom.md](std-bloom.md) |
+| `encoding` | WHATWG text encodings: decode and encode Shift_JIS, GBK, Big5, EUC-JP, EUC-KR, ISO-8859-x, windows-125x, UTF-16; streaming decoder | [std-encoding.md](std-encoding.md) |
 | `jobs` | background job queue: workers, priorities, delays, retries, recurring jobs | [std-jobs.md](std-jobs.md) |
 | `sqlite` | rows of SQLite 3 database files: tables, rowids, indexes (no SQL) | [std-sqlite.md](std-sqlite.md) |
 | `url` | URLs: parse, resolve, percent-encoding, queries | [std-url.md](std-url.md) |
@@ -294,7 +295,8 @@ above. A program that reads `other` gets the path and the kind, not the OS text.
 **std.fs.23** — `scan(root str, same_device bool) Scan ! IoError` walks the
 tree below `root` once and returns `struct Scan { entries List[Entry], skipped
 List[str] }`, with `struct Entry { path str, size int, alloc int, modified_ms
-int, inode int, device int, links int, is_dir bool, is_link bool }`. It lists
+int, inode int, device int, links int, is_dir bool, is_link bool, mode int }`
+(`mode`: std.fs.50). It lists
 every file, directory and link below `root` (not `root` itself) in pre-order,
 each directory's names sorted by bytes, each `path` being `root` joined with
 the path below it (`path.join`). Links are not followed: an entry that is a
@@ -451,6 +453,46 @@ fn main() !
     rd := fs.fd_open("out.bin", 0)?
     print(fs.fd_read(rd, "out.bin", 1, 8)?.len())      # 2
     fs.fd_close(rd)
+```
+
+**std.fs.50** — *(experimental)* `Entry` of `scan` (std.fs.23) has a last field `mode int`: the permission
+bits (0 to 4095) of the entry itself, read from the stat the scan already makes, so a program that stores modes does not
+call `fs.mode` (std.fs.28) per file. A link has its own bits, not its target's (`fs.mode` follows links). On Windows it is
+what `fs.mode` gives: 292 for a read-only entry, else 438. *(ADR 1373)*
+
+**std.fs.51** — *(experimental)* `sync_volume(path str) ! IoError` puts every change made so far on the file system that
+holds `path` on the disk, in one call, so a program that has written many files calls it once before its commit point
+instead of `sync` (std.fs.38) per file. `path` names a file or directory that exists. Linux: `syncfs`. macOS: `sync`, then
+`fcntl(F_FULLFSYNC)`. Windows cannot flush a volume without administrator rights: the call fails with kind `other`, and
+`sync` per file is the way there. It fails as `sync` does for a missing path (`not_found`) or one it may not open
+(`permission`). It needs `fs` or `fs.write`. *(ADR 1373)*
+
+**std.fs.52** — *(experimental)* `make_dir_one(path str) ! IoError` creates one directory and no parents: one system
+call. It fails with `not_found` when the parent is missing and with `exists` when the path is taken, by a directory too,
+where `make_dir` (std.fs.7) succeeds. An extractor that has made the parent uses it per entry. It needs `fs` or
+`fs.write`. *(ADR 1373)*
+
+```ail rules=std.fs.50,std.fs.51,std.fs.52
+use std.fs
+
+fn main() !
+    root := fs.make_temp_dir("fs-batch")?
+    fs.make_dir_one("{root}/a")?
+    fs.make_dir_one("{root}/a") else err
+        print(err.kind)                                     # exists
+    fs.make_dir_one("{root}/x/y") else err
+        print(err.kind)                                     # not_found
+    fs.write_text("{root}/a/f.txt", "hi")?
+    fs.set_mode("{root}/a/f.txt", 416)?
+    s := fs.scan(root, false)?
+    for e in s.entries
+        if not e.is_dir
+            print(e.mode)                                   # 416 (0o640)
+    fs.sync_volume(root) else err
+        print("sync_volume: {err.kind}")
+    fs.remove("{root}/a/f.txt")?
+    fs.remove("{root}/a")?
+    fs.remove(root)?
 ```
 
 **std.fs.35** — `temp_dir() str` returns the directory for temporary files: the
@@ -1949,12 +1991,13 @@ whatever the framing (length, chunks, or up to the end of the connection).
 `b.close()` ends it early and closes the connection; a body read to its end
 returns its connection to the pool (`std.net.19`). Reading after `close`
 fails with kind `closed`. `timeout_ms` bounds each wait for the next piece
-and `total_ms` the whole request including the reading. *(ADR 0716)*
+and `total_ms` the whole request including the reading. Over HTTP/2
+(`std.net.90`) the body is the stream's DATA frames. *(ADR 0716, ADR 1377)*
 
 **std.net.26** — Content encodings. `get`, `post` and `request` (and the
-`_bytes` forms) send `Accept-Encoding: gzip, deflate, br` unless the program sets
+`_bytes` forms) send `Accept-Encoding: gzip, deflate, br, zstd` unless the program sets
 an `Accept-Encoding` header, and undo a `Content-Encoding` of `gzip`,
-`x-gzip`, `deflate` (zlib or raw) or `br` (`std.compress.12`) on the final response, up to 256 MiB,
+`x-gzip`, `deflate` (zlib or raw), `br` (`std.compress.12`) or `zstd` (`std.compress.14`) on the final response, up to 256 MiB (ADR 1372),
 dropping `Content-Encoding` and `Content-Length` from its headers. A body
 that does not decode fails with kind `protocol`. A program that sets
 `Accept-Encoding` gets the body as sent, with its headers, and decodes it
@@ -1996,7 +2039,7 @@ fn main()
     print(r.status)
 ```
 
-**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless the body streams, `net.open`, or `AIL_HTTP2=0` is set). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. Requests to one origin that overlap, from several tasks, are streams of one connection (up to the server's `MAX_CONCURRENT_STREAMS`, 100 until its SETTINGS arrive; tasks that start together at an origin with no connection wait for the first to dial); each response goes to its own request, and a request's timeout (`timeout_ms`, `total_ms`) cancels only its stream (`RST_STREAM`). A server's GOAWAY ends new streams on the connection; a request it did not process, or that was refused (`REFUSED_STREAM`), is sent again once on a new connection. The native client only. *(ADR 0913, ADR 1338)*
+**std.net.31** — HTTP/2: on `https://` a new connection offers ALPN `h2` and `http/1.1` (unless `AIL_HTTP2=0` is set; `net.open` too, `std.net.90`). When the server picks `h2` the request is sent as HTTP/2 with HPACK, the pseudo-headers `:method`, `:authority`, `:scheme`, `:path` first and the other headers in a stable browser-like order, honouring flow control; the result is the same `Response` as over HTTP/1.1. A server that picks `http/1.1` or names no protocol gets HTTP/1.1. A protocol the client did not offer fails with kind `tls`; any other HTTP/2 failure (a malformed frame or header block, GOAWAY before the request is processed, RST_STREAM) fails with kind `protocol`. An idle HTTP/2 connection is kept for the next request to its origin as in std.net.19. Requests to one origin that overlap, from several tasks, are streams of one connection (up to the server's `MAX_CONCURRENT_STREAMS`, 100 until its SETTINGS arrive; tasks that start together at an origin with no connection wait for the first to dial); each response goes to its own request, and a request's timeout (`timeout_ms`, `total_ms`) cancels only its stream (`RST_STREAM`). A server's GOAWAY ends new streams on the connection; a request it did not process, or that was refused (`REFUSED_STREAM`), is sent again once on a new connection. The native client only. *(ADR 0913, ADR 1338, ADR 1377)*
 
 ```ail norun rules=std.net.31
 use std.net
@@ -2007,6 +2050,30 @@ fn main()
         print(err.kind)
         return
     print(r.status)
+```
+
+**std.net.90** — `net.open` over HTTP/2: on `https://` it offers ALPN `h2` as `net.request` does (`std.net.31`; `AIL_HTTP2=0` turns it off). When the server picks `h2` the request is one stream of the origin's HTTP/2 connection, the same one the other calls of the origin use (idle, pooled, or shared by tasks that overlap), and `open` returns when the response's HEADERS arrive. `b.read_bytes(max)` gives the next 1 to `max` bytes of the stream's DATA, in the order they arrived, and no bytes once the stream has ended; no read waits for more than the next frame. A server that picks `http/1.1` gets the HTTP/1.1 streamed body of `std.net.25`. Redirects of `GET` and `HEAD` are followed as in `std.net.25`: the redirecting stream is cancelled, not read out. The `Body` is the same type over both protocols. The native client only. *(ADR 1377)*
+
+**std.net.91** — Flow control of a streamed HTTP/2 body: the client grants the server its stream window of 6 MiB and credits it again as the program reads, so a body nobody reads stalls the server once the window is used and holds at most 6 MiB in memory. The connection window is credited when the frames arrive, so one unread body never holds up the other streams of the connection. `b.close()` before the end sends `RST_STREAM(CANCEL)` for that stream alone: the connection stays in the pool and serves the next request, and frames the server had already sent for the stream are dropped. A body read to its end leaves the connection as it was. A body that is neither read to its end nor closed keeps its stream, and so one of the connection's `MAX_CONCURRENT_STREAMS`, open. *(ADR 1377)*
+
+**std.net.92** — Failures of a streamed HTTP/2 body: `timeout_ms` bounds each wait for the next frame of the stream, `total_ms` the whole stream including the reading, and either one cancels that stream only (kind `timed_out`, `std.net.31`). A connection failure, a `GOAWAY` that leaves the stream unprocessed, `RST_STREAM` from the server, or a malformed frame fails the next `read_bytes` with the kind `std.net.31` names (`closed`, `tls` or `protocol`) after the bytes already received have been read; a body is never completed with missing bytes. A response over the window sizes of `std.net.91` fails the stream with kind `protocol`. *(ADR 1377)*
+
+```ail norun rules=std.net.90,std.net.91,std.net.92
+use std.net
+
+fn main() !
+    # One HTTP/2 stream: the first bytes arrive before the body ends.
+    b := net.open("GET", "https://example.test/video", net.options())?
+    mut total := 0
+    while true
+        part := b.read_bytes(65536)?
+        if part.len() == 0
+            break
+        total += part.len()
+        if total > 1000000
+            b.close()
+            break
+    print("{b.status} {total}")
 ```
 
 **std.net.32** — Readiness sets: the server waits for its listener and its parked keep-alive connections (`std.net.22`) in an `epoll` set on Linux, a `kqueue` set on macOS and a completion port on Windows, so the cost of a wait does not grow with the number of idle connections. Nothing a program can observe changes: the same requests get the same answers in any order, a quiet connection holds up no other, and the deadlines of `std.net.10` and `std.net.22` still apply. A wait on a single connection (a client call, `read`) stays `poll`. If the system gives no set, the server falls back to a `poll` loop over its connections. The native runtime only. *(ADR 1009)*
@@ -2297,6 +2364,43 @@ fn main() !
     print(net.lookup("localhost")?.join(","))  # 127.0.0.1
     a.close()
     b.close()
+```
+
+**std.net.77** — `connect_within(host str, port int, ms int) Conn ! NetError` and `connect_tls_within(host str, port int, ms int) Conn ! NetError` are `connect` and `connect_tls` (`std.net.12`) whose connect step gives up after `ms` milliseconds with kind `TimedOut`, as `connect_ms` does for the HTTP calls (`std.net.27`); `connect_tls_within` also gives each read of the TLS handshake `ms` milliseconds. The connection that results has the default timeout of 30000 ms (`c.set_timeout`). `websocket.connect_within(url str, ms int) WebSocket ! WsError` is `websocket.connect` (`std.net.33`) the same way, and fails with kind `TimedOut`. `ms` is not checked: 0 or less fails at once with `TimedOut` unless the connect completes immediately. *(ADR 1372)*
+
+```ail norun rules=std.net.77
+use std.net
+
+fn main() !
+    c := net.connect_within("example.com", 80, 3000) else err
+        print("gave up: {err.kind}")      # TimedOut when the host drops the packets
+        return
+    c.close()
+```
+
+**std.net.78** — `stats() Map[str, int]` gives the counters of the process's network use since it started, for tests and network panels: `connections_opened` (connections the process dialled, TCP only, any protocol), `connections_reused` (HTTP requests served by a connection from the pool, `std.net.19`), `tls_full_handshakes` and `tls_resumed_handshakes` (client handshakes, `std.tls.5`), `http1_requests` (HTTP/1.1 requests written, a request sent again counts again), `h2_streams` (HTTP/2 streams that ended with a response, `std.net.31`), and `bytes_in` and `bytes_out` (bytes the process's sockets received and sent, TLS records included). Every key is always present. The counters are shared by all tasks and only grow; the call has no effects (`std.net.1`) and is not recorded: under replay it reports the replaying process's own counters. *(ADR 1372)*
+
+```ail norun rules=std.net.78
+use std.net
+
+fn main() !
+    before := net.stats()
+    net.get("http://example.com/")?
+    after := net.stats()
+    print(after["bytes_in"] - before["bytes_in"] > 0)    # true
+    print(after["http1_requests"] - before["http1_requests"])  # 1
+```
+
+**std.net.79** — A signature that a certificate's issuer made is checked once per process: the TLS client keeps the pairs (certificate, issuer certificate) whose signature verified, as SHA-256 digests of their DER bytes, up to 256 pairs, oldest replaced first, behind a lock. The result depends on those two certificates alone, so a later handshake that sends the same chain skips the signature checks of the chain and still checks everything else (dates, names, usage, constraints, trust) and the server's own CertificateVerify signature. *(ADR 1372)*
+
+```ail norun rules=std.net.79
+use std.net
+
+fn main() !
+    net.get("https://example.com/")?
+    # A later handshake that gets the same chain skips the chain's signature checks.
+    net.get("https://example.com/")?
+    print("ok")
 ```
 
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
@@ -2990,6 +3094,28 @@ position into `buf`, replaces its contents with them, moves the position past th
 file ends, and 0 with an empty `buf` at the end. A loop that passes the same list reads with no new buffer each time. A
 read of 262144 bytes or more goes from the file into the list in one call (`std.fs.49`); a smaller one is served as `r.read(n)`
 is, so mixing `read` and `read_into` keeps one position. A negative `n` traps. *(ADR 1345)*
+
+**std.file.13** — *(experimental)* `r.read_at(off int, n int) bytes ! fs.IoError` returns up to `n` bytes at byte `off`,
+fewer only where the file ends and none past it. It moves nothing: the position and what the reader has buffered stay
+as they were, and it is one positioned read (`pread`) on the descriptor the reader holds, so a program that reads many
+ranges of one archive opens it once and does not pay `fs.read_range`'s open, size check and close per range. A negative `off` or `n`
+traps. *(ADR 1373)*
+
+```ail rules=std.file.13
+use std.file
+
+fn main() !
+    path := "{fs.temp_dir()}/read-at-example.bin"
+    fs.write_bytes(path, b"0123456789")?
+    mut r := file.open(path)?
+    print(r.read(2)?.len())              # 2
+    print(r.read_at(6, 3)?.len())        # 3
+    print(r.read_at(8, 9)?.len())        # 2
+    print(r.read_at(20, 4)?.len())       # 0
+    print(r.tell())                      # 2: unchanged
+    r.close()
+    fs.remove(path)?
+```
 
 ```ail rules=std.file.12
 use std.file

@@ -63,6 +63,7 @@ static float4 fma(float4 a, float4 b, float4 c) { float4 r; r.x = a.x * b.x + c.
 #define FQ_NO 32
 #endif
 #include "msl/fused32.h"
+#include "msl/fused32k.h"
 #undef thread
 typedef std::function<void(uint, uint, uint)> K;
 static void dispatch(uint total, uint tg, K k) {
@@ -176,6 +177,98 @@ static void run(int fmt, int mode, int rows, int groups, int lanes, int sfmt, in
         if (a != b && !(got[j] != got[j] && want[j] != want[j])) { if (fails++ < 20) printf("FAIL fmt %d mode %d rows %d groups %d lanes %d sfmt %d [%d]: got %.9g want %.9g\n", fmt, mode, rows, groups, lanes, sfmt, j, got[j], want[j]); }
     }
 }
+// The 256 weights of a K-format block as ggml's dequantize_row_* loops decode them, scales not applied (type.bytes.34 and .35).
+enum { K6 = 4, K5, K3, K2 };
+static void kweights(int fmt, const unsigned char *b, int *y) {
+    if (fmt == K6) for (int n = 0; n < 2; n++) { const unsigned char *ql = b + 64 * n, *qh = b + 128 + 32 * n;
+        for (int l = 0; l < 32; l++) {
+            y[128 * n + l] = ((ql[l] & 15) | (((qh[l] >> 0) & 3) << 4)) - 32;
+            y[128 * n + l + 32] = ((ql[l + 32] & 15) | (((qh[l] >> 2) & 3) << 4)) - 32;
+            y[128 * n + l + 64] = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+            y[128 * n + l + 96] = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32; } }
+    if (fmt == K5) { int u1 = 1, u2 = 2; for (int jj = 0; jj < 4; jj++) { const unsigned char *ql = b + 48 + 32 * jj;
+        for (int l = 0; l < 32; l++) { y[64 * jj + l] = (ql[l] & 15) + ((b[16 + l] & u1) ? 16 : 0); y[64 * jj + 32 + l] = (ql[l] >> 4) + ((b[16 + l] & u2) ? 16 : 0); }
+        u1 <<= 2; u2 <<= 2; } }
+    if (fmt == K3) { int m = 1, o = 0; for (int n = 0; n < 2; n++) { const unsigned char *q = b + 32 + 32 * n; int shift = 0;
+        for (int j = 0; j < 4; j++) { for (int half = 0; half < 2; half++) for (int l = 0; l < 16; l++)
+            y[o + 16 * half + l] = ((q[16 * half + l] >> shift) & 3) - ((b[16 * half + l] & m) ? 0 : 4);
+            o += 32; shift += 2; m <<= 1; } } }
+    if (fmt == K2) { int o = 0; for (int n = 0; n < 2; n++) { const unsigned char *q = b + 16 + 32 * n; int shift = 0;
+        for (int j = 0; j < 4; j++) { for (int half = 0; half < 2; half++) for (int l = 0; l < 16; l++) y[o + 16 * half + l] = (q[16 * half + l] >> shift) & 3;
+            o += 32; shift += 2; } } }
+}
+// ggml's unpacking of the 16 signed scales of a Q3_K block (the aux / kmask words of dequantize_row_q3_K).
+static void q3_scales(const unsigned char *b, int *out) {
+    unsigned int aux[4], tmp;
+    memcpy(aux, b + 96, 12); aux[3] = 0;
+    tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & 0x0f0f0f0fu) | (((tmp >> 4) & 0x03030303u) << 4);
+    aux[3] = ((aux[1] >> 4) & 0x0f0f0f0fu) | (((tmp >> 6) & 0x03030303u) << 4);
+    aux[0] = (aux[0] & 0x0f0f0f0fu) | (((tmp >> 0) & 0x03030303u) << 4);
+    aux[1] = (aux[1] & 0x0f0f0f0fu) | (((tmp >> 2) & 0x03030303u) << 4);
+    const signed char *s = (const signed char *)aux;
+    for (int g = 0; g < 16; g++) out[g] = s[g] - 32;
+}
+// The K formats: the sums are the scale-weighted `sumi` and `summs` of mode 4 (Q6_K and Q3_K: `sumi` only), folded by `fold_f32`.
+static void runk(int fmt, int rows, int groups, int lanes, int sfmt, int r0) {
+    int bsz = fmt == K6 ? 210 : fmt == K5 ? 176 : fmt == K3 ? 110 : 84, hp = bsz / 2, cols = groups * 256;
+    int doff = fmt == K6 ? 208 : fmt == K5 ? 0 : fmt == K3 ? 108 : 80;       // byte offset of `d`; Q5_K and Q2_K have `dmin` 2 bytes on
+    bool hasmin = fmt == K5 || fmt == K2;
+    std::vector<unsigned char> w((size_t)(rows + r0) * groups * bsz);
+    for (auto &v : w) v = rb8();
+    auto putscale = [&](float x) { return sfmt == 1 ? bf16_bits(x) : half_bits(x); };
+    for (int r = 0; r < rows + r0; r++) for (int g = 0; g < groups; g++) {
+        unsigned char *b = w.data() + ((size_t)r * groups + g) * bsz;
+        ushort d = putscale(rnd(0.5f)), dm = putscale(rnd(0.5f));
+        memcpy(b + doff, &d, 2); if (hasmin) memcpy(b + doff + 2, &dm, 2);
+    }
+    int soff = r0 * groups * hp + doff / 2, srow = groups * hp, sgrp = hp, boff = soff + (hasmin ? 1 : 0), brow = srow, bgrp = hp;
+    std::vector<unsigned char> acts(lanes * cols);
+    for (auto &v : acts) v = (lanes == 4) ? ((rb8() & 1) ? 0x80 : 0x7f) : rb8();
+    std::vector<unsigned char> xt = block_i8(acts, lanes, cols);
+    std::vector<float> sx(lanes * groups), cx(lanes * groups), xs(lanes * groups);
+    for (auto &v : sx) v = rnd(0.01f);
+    for (auto &v : cx) v = rnd(3.f);
+    for (auto &v : xs) v = rnd(40.f);
+    int pstride = rows * groups * lanes;
+    std::vector<int> sums(pstride * 3, 0);
+    for (int row = 0; row < rows; row++) for (int g = 0; g < groups; g++) for (int lane = 0; lane < lanes; lane++) {
+        const unsigned char *blk = w.data() + ((size_t)(row + r0) * groups + g) * bsz;
+        const unsigned char *x = acts.data() + (size_t)lane * cols + g * 256;
+        int y[256]; kweights(fmt, blk, y);
+        int q3s[16]; if (fmt == K3) q3_scales(blk, q3s);
+        long a0 = 0, a1 = 0;
+        int gl = fmt == K5 ? 32 : 16, ng = 256 / gl;
+        for (int j = 0; j < ng; j++) {
+            long dot = 0, xsum = 0;
+            for (int t = 0; t < gl; t++) { dot += (long)y[gl * j + t] * i8(x[gl * j + t]); xsum += i8(x[gl * j + t]); }
+            long sc = fmt == K6 ? (signed char)blk[192 + j] : fmt == K3 ? q3s[j] : fmt == K5 ? sc_of(blk, j, 0) : (blk[j] & 15);
+            a0 += sc * dot;
+            if (fmt == K5) a1 += (long)sc_of(blk, j, 1) * xsum;
+            if (fmt == K2) a1 += (long)(blk[j] >> 4) * xsum;
+        }
+        sums[(row * groups + g) * lanes + lane] = (int)a0;
+        sums[pstride + (row * groups + g) * lanes + lane] = (int)a1;
+    }
+    const ushort *wp16 = (const ushort *)w.data();
+    std::vector<float> want(rows * lanes, 0.f), got(rows * lanes, -1.f);
+    dispatch(rows * lanes * 32, 32, [&](uint i, uint l, uint g) {
+        fold_f32(sums.data(), wp16, wp16, sx.data(), cx.data(), xs.data(), want.data(), groups, lanes, 4, pstride, soff, srow, sgrp, boff, brow, bgrp, lanes, sfmt, i, l, g);
+    });
+    const uint *xp = (const uint *)xt.data();
+    dispatch(rows * 32, 32, [&](uint i, uint l, uint g) {
+        const unsigned char *wb = w.data();
+        if (fmt == K6) fold_q6_k(wb, xp, xp, xp, wp16, wp16, sx.data(), cx.data(), xs.data(), got.data(), groups, lanes, 4, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, l, g);
+        if (fmt == K5) fold_q5_k(wb, xp, xp, xp, wp16, wp16, sx.data(), cx.data(), xs.data(), got.data(), groups, lanes, 4, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, l, g);
+        if (fmt == K3) fold_q3_k(wb, xp, xp, xp, wp16, wp16, sx.data(), cx.data(), xs.data(), got.data(), groups, lanes, 4, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, l, g);
+        if (fmt == K2) fold_q2_k(wb, xp, xp, xp, wp16, wp16, sx.data(), cx.data(), xs.data(), got.data(), groups, lanes, 4, soff, srow, sgrp, boff, brow, bgrp, sfmt, r0, l, g);
+    });
+    for (int j = 0; j < rows * lanes; j++) {
+        checks++;
+        uint a, b; memcpy(&a, &got[j], 4); memcpy(&b, &want[j], 4);
+        if (a != b && !(got[j] != got[j] && want[j] != want[j])) { if (fails++ < 20) printf("FAIL K fmt %d rows %d groups %d lanes %d sfmt %d [%d]: got %.9g want %.9g\n", fmt, rows, groups, lanes, sfmt, j, got[j], want[j]); }
+    }
+}
 int main() {
     for (int sfmt = 0; sfmt < 2; sfmt++) for (int lanes : {1, 4, 8, 16}) for (int groups : {3, 33, 48}) {
         if (FQ_R * lanes > FQ_NO) continue;
@@ -183,6 +276,7 @@ int main() {
         for (int mode : {0, 1}) run(U4I8, mode, rows, groups, lanes, sfmt, 1);
         for (int mode : {2, 3}) { run(Q40, mode, rows, groups, lanes, sfmt, 2); run(Q80, mode, rows, groups, lanes, sfmt, 0); }
         run(Q4K, 4, rows, groups, lanes, sfmt, 1);
+        for (int kf = K6; kf <= K2; kf++) runk(kf, rows, groups, lanes, sfmt, 1);
     }
     printf("FQ_R %d FQ_NO %d: %ld outputs checked, %ld differ\n", FQ_R, FQ_NO, checks, fails);
     return fails != 0;

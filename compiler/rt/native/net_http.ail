@@ -9,7 +9,7 @@
 ## (301, 302, 303, 307, 308 with a `Location`) of a `GET` are followed, at most
 ## five. `net.request` takes the options of std.net.6 and std.net.19:
 ## `headers`, `query`, `body`, `timeout_ms`, `max_redirects` and `connect_ms`.
-## `Accept-Encoding: gzip, deflate, br` is sent, and the final response's body is
+## `Accept-Encoding: gzip, deflate, br, zstd` is sent, and the final response's body is
 ## undone (std.net.26, `http_decode`). Not built yet: `data` on the options, streaming bodies
 ## (see net_open.ail). `total_ms` spans one request (`NET_DEADLINE`), not its redirects.
 ##
@@ -876,13 +876,10 @@ fn http_exchange_on(
     # A request the server says it did not process (HTTP/2 GOAWAY, REFUSED_STREAM) is
     # sent again too, once, on a request that is not itself the second try.
     again := not fresh
-    # HTTP/2 is offered by ALPN (ADR 0913) unless the body streams
-    # (`net.open`) or `AIL_HTTP2=0`; a server that picks `http/1.1` gets the
+    # HTTP/2 is offered by ALPN (ADR 0913, ADR 1377) unless `AIL_HTTP2=0`; a server that picks `http/1.1` gets the
     # HTTP/1.1 request below on the same connection. An idle HTTP/2
     # connection waits in the pool under `key2`, with its state.
-    h2ok := scheme == "https"
-        and (spec == 0 or load64(spec + 32) == 0)
-        and os_env_get("AIL_HTTP2") != "0"
+    h2ok := scheme == "https" and os_env_get("AIL_HTTP2") != "0"
     key2 := "{key} h2"
     mut h := 0
     mut h2c := 0
@@ -904,6 +901,8 @@ fn http_exchange_on(
             if h2c != 0
                 h = load64(h2c + H2_H)
     reused := h != 0
+    if reused
+        net_count(NS_REUSED, 1)
     if h == 0 and px != 0
         h = net_dial_ms(
             str_at(load64(px)),
@@ -948,6 +947,7 @@ fn http_exchange_on(
     if h2c != 0
         return h2_request(h2c, method, url, body, ctype, spec, next, u, again, true, at)
     # The request.
+    net_count(NS_H1, 1)
     hdrs := if spec == 0 then 0 else load64(spec)
     strip := spec != 0 and load64(spec + 24) != 0
     closes := http_closes(hdrs)
@@ -981,7 +981,7 @@ fn http_exchange_on(
     if not http_given(hdrs, "accept")
         sb_text("Accept: */*\r\n")
     if not http_given(hdrs, "accept-encoding")
-        sb_text("Accept-Encoding: gzip, deflate, br\r\n")
+        sb_text("Accept-Encoding: gzip, deflate, br, zstd\r\n")
     if closes
         sb_text("Connection: close\r\n")
     http_head_lines(hdrs, strip)
@@ -1180,7 +1180,7 @@ fn http_exchange_on(
         store64(next, 0)
     resp
 
-## Undo a `Content-Encoding` of `gzip`, `x-gzip`, `deflate` or `br` on the final
+## Undo a `Content-Encoding` of `gzip`, `x-gzip`, `deflate`, `br` or `zstd` on the final
 ## response `r` (std.net.26), unless the program set `Accept-Encoding`; the
 ## header and `Content-Length` go, since they described the encoded bytes.
 fn http_decode(r int, url str, spec int, at str) int
@@ -1189,14 +1189,17 @@ fn http_decode(r int, url str, spec int, at str) int
         return r
     ce := http_get_header(load64(r + 8), "content-encoding")
     enc := str_trim(http_lower(str_addr(ce) + 16, load64(str_addr(ce))))
-    if enc != "gzip" and enc != "x-gzip" and enc != "deflate" and enc != "br"
+    if enc != "gzip" and enc != "x-gzip" and enc != "deflate" and enc != "br" and enc != "zstd"
         return r
     raw := str_at(load64(r + 32))
     if load64(str_addr(raw)) == 0
         return r
-    st := cz_words(8)
+    mut st := cz_words(8)
     mut out := ""
-    if enc == "br"
+    if enc == "zstd"
+        st = alloc(8 * 19, ZST_KIND_WORDS)
+        out = cz_unzstd(raw, st, "")
+    elif enc == "br"
         out = cz_unbrotli(raw, st, "")
     elif enc == "deflate"
         out = cz_unzlib(raw, st, "")
