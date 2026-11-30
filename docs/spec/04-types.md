@@ -1763,6 +1763,29 @@ fit (the cases of `type.bytes.24`, scales or biases short of `r1` rows, a `sx`, 
 tokens or more lanes than `xt` has, more than 2^27 results) traps. `ys.rows_u4i8_bf16(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` takes the same arguments and
 reads `sc` and `bi` as bfloat16 numbers (`b.bf16_le`) in place of half-precision ones; everything else, bit for bit, is as above. *(ADR 1346, ADR 1409)*
 
+**type.bytes.50** — *(experimental)* `ys.rows_u4i8_f32(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` and `ys.rows_u4i8_f32_bf16(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` on a
+`List[f32]` are `type.bytes.32` in the `f32` profile (`std.gpu.25`): the arguments, shapes, traps and lanes are those of
+`rows_u4i8` and `rows_u4i8_bf16`, with `sx`, `cx` and `xs` `List[f32]`s, and one finished `f32` is pushed for each row and token,
+the token the faster index. The integer sums are those of `type.bytes.24`; a group's term is `fold32_term` of `tools/gpu/msl/fold32.h`
+for modes 0 (`cx` empty: `s * sx * v + b * xs`, `v` the three digit planes of `type.bytes.29`) and 1 (`s * (sx * v + cx) + b * xs`), `v`
+rounded to `f32` and every multiplication and addition one correctly rounded `f32` operation, never fused; `s` and `b` are the
+group's scale and bias (half precision or bfloat16, both exactly `f32`). A row's value is not the terms added in order but their
+tree sum (`std.gpu.42`). The bits are the same on every target. *(ADR 1417)*
+
+```ail rules=type.bytes.50,std.gpu.42
+fn main()
+    w := b"\x21\x43\x21\x43\x21\x43\x21\x43"
+    sc := b"\x00\x3c\x00\x3c"                    # two scales of 1.0 (half precision)
+    bi := b"\x00\x00\x00\x00"
+    acts := b"\x01\x02\x03\x04\x01\x01\x01\x01\x01\x02\x03\x04\x01\x01\x01\x01"
+    sx := [0.5.to_f32(), 0.25.to_f32()]
+    cx := [0.0.to_f32(), 0.0.to_f32()]
+    xs := [0.0.to_f32(), 0.0.to_f32()]
+    mut ys := List[f32]()
+    ys.rows_u4i8_f32(w, sc, bi, acts.block_i8(16), sx, cx, xs, 8, 4, 0, 1)
+    print(ys[0])                                 # 25.5: the sums 34 and 34, the terms 17.0 and 8.5, added as a tree
+```
+
 **type.bytes.33** — *(experimental)* `ys.rows_q4_0(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q8_0(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q4_k(w, xt, sx, cx, nb, r0, r1)` on a
 `List[float]` are the same for the GGUF rows of `type.bytes.30`: `(r1 - r0) * k` floats pushed, `k = sx.len() / nb`, element
 `row * k + token`, `sx` and `cx` at `block * k + token`. The scale `d` is the half-precision number at the start of the block.
