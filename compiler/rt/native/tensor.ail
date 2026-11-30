@@ -346,8 +346,19 @@ fn vec_mm32(c int, a int, b int, n int, k int)
 ## `m` rows of an `f32` matrix product (`c` m x n = `a` m x k times `b` k x n), each row as `vec_mm32` makes it.
 ## x86-64 assembles it (`compiler/x64/kernels.ail`) with four rows by sixteen columns of `c` held in registers
 ## across the `p` loop (ADR 1328); the sums are the same, element by element.
+## ARM64 assembles `vec_mm32q` (`compiler/a64/kernels_mm32q.ail`, ADR 1415) for four rows at a time; its body here is the definition.
 fn vec_mm32b(c int, a int, b int, n int, k int, m int)
-    for i in 0..m
+    mut i := 0
+    while i + 4 <= m
+        vec_mm32q(c + 4 * i * n, a + 4 * i * k, b, n, k)
+        i += 4
+    while i < m
+        vec_mm32(c + 4 * i * n, a + 4 * i * k, b, n, k)
+        i += 1
+
+## Four rows of an `f32` matrix product, each as `vec_mm32` makes it.
+fn vec_mm32q(c int, a int, b int, n int, k int)
+    for i in 0..4
         vec_mm32(c + 4 * i * n, a + 4 * i * k, b, n, k)
 
 ## `out[i] = a[i] op s`, or `s op a[i]` when `left` is 1.
