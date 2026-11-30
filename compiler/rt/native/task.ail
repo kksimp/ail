@@ -712,8 +712,9 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
     if n < 2 or t < 2
         return false
     # conc.par.21: a loop the compiler chose, reached from a chunk of a region
-    # on the pool (a called function's loop), runs in order in that chunk.
-    if auto != 0 and in_chunk()
+    # that keeps every worker busy (a called function's loop), runs in order in
+    # that chunk.
+    if auto != 0 and in_busy_chunk()
         return false
     # conc.par.19: on Windows short regions cost more than they save, heavy
     # iterations or not (a loop of heavy iterations in short blocks, as collatz
@@ -740,15 +741,17 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
         return n >= (PAR_COUNTED + priced - 1) / priced
     n >= PAR_MIN_WORK / work
 
-## Whether this thread is running a chunk of a parallel region: a worker whose
-## current record belongs to a region's group, or the main thread running one.
-fn in_chunk() bool
+## Whether this thread is running a chunk of a parallel region that keeps every
+## worker busy: a region of at least as many chunks as the pool has threads. A
+## region of fewer chunks leaves workers idle for a loop inside it to use.
+fn in_busy_chunk() bool
     p := pool()
     k := worker_index()
-    if k < 0
-        return load64(p + P_MCHUNK) != 0
-    rec := load64(p + P_CUR + 8 * k)
-    rec != 0 and load64(rec + T_GRP) != 0
+    rec := if k < 0 then load64(p + P_MCHUNK) else load64(p + P_CUR + 8 * k)
+    if rec == 0
+        return false
+    grp := load64(rec + T_GRP)
+    grp != 0 and load64(grp) >= load64(p + P_TARGET)
 
 ## Whether `n` more calls of a fork-join run may start as tasks (conc.par.15):
 ## not in a deterministic run, and while fewer than twice as many tasks as
