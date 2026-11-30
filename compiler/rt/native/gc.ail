@@ -552,6 +552,20 @@ fn gc_census()
     out_str("\n")
     flush_to(2)
 
+## `gc.tune(goal_mb, growth)` and the settings `AIL_GC_GOAL_MB`, `AIL_GC_GROWTH`
+## (mem.gc.9): 0 leaves a setting automatic. The least bytes between
+## collections and the growth in percent of the live bytes take effect at the
+## next collection, and the least also now.
+fn gc_tune(goal_mb int, growth int)
+    if goal_mb < 0 or goal_mb > 1048576 or growth < 0 or growth > 100000
+        os_usage_trap("mem.gc.9", "gc.tune takes a goal of 0 to 1048576 megabytes and a growth of 0 to 100000 percent")
+    hset(HG_UFLOOR, goal_mb * 1048576)
+    hset(HG_UGROW, growth)
+    if goal_mb > 0
+        hset(H_THRESH, goal_mb * 1048576)
+        if load64(global(MULTI)) == 0 and hs(26) == 0
+            hset(H_FASTLIM, goal_mb * 1048576)
+
 ## `gc.hint()` (mem.gc.8): collect now when at least half the bytes the goal
 ## allows have been allocated since the last collection, else do nothing.
 ## True when it collected. With threads it takes the allocation lock as a
