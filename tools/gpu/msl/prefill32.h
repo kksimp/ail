@@ -4,8 +4,8 @@
 // bits the decode step gives that token at position `pos0 + t`, so a cache filled by a batch equals the cache filled by
 // decoding the same tokens one at a time. Vectors of a batch are token-major (`x[t * n + j]`).
 //
-// A product of `ntok` tokens runs the integer kernel `u4i8` (std.gpu.9) with `tw = 3 * ntok` lanes, plane-major: lane
-// `plane * ntok + t` holds digit plane `plane` (0 to 2) of token `t`. Its sums are `sums[(row * groups + g) * tw + lane]`.
+// A product of `ntok` tokens runs the integer kernel `u4i8` (std.gpu.9) with `tw = planes * ntok` lanes (`planes` 3, or 1 for
+// the 8-bit activations of `layer32_pack_group`), plane-major: lane `plane * ntok + t` holds digit plane `plane` of token `t`. Its sums are `sums[(row * groups + g) * tw + lane]`.
 
 // ---- std.gpu.27: RMSNorm of tokens `base ..` of `x` (one threadgroup of 64 each): `rms_f32` with the vector at
 // `(base + gid) * n`.
@@ -50,8 +50,8 @@ kernel void rms_tok_f32(
     for (int j = int(lid); j < n; j += 64) y[off + j] = x[off + j] * k * w[j];
 }
 
-// ---- std.gpu.28: the packing of `ntok` tokens (rows `tok0 ..` of `x`, `cols` numbers each) for a product of `tw = 3 * ntok`
-// lanes: `pack_planes_f32` for each (token, group), with the digits of token `t` written to lanes `p * ntok + t`, and
+// ---- std.gpu.28: the packing of `ntok` tokens (rows `tok0 ..` of `x`, `cols` numbers each) for a product of `tw = planes * ntok`
+// lanes: `pack_planes_f32` (or, with `planes` 1, `layer32_pack_group`'s one digit and its scale from the largest magnitude) for each (token, group), with the digits of token `t` written to lanes `p * ntok + t`, and
 // `sx` and `xs` token-major (`sx[t * groups + g]`). One thread a (token, group).
 kernel void pack_tok_f32(
     device const float *x [[buffer(0)]],
@@ -63,22 +63,28 @@ kernel void pack_tok_f32(
     constant int &cols [[buffer(6)]],
     constant int &ntok [[buffer(7)]],
     constant int &tok0 [[buffer(8)]],
+    constant int &planes [[buffer(9)]],
     OPS_ARGS)
 {
     int groups = cols / group;
     int t = int(i) / groups;
     int g = int(i) % groups;
-    int tw = 3 * ntok;
+    int tw = planes * ntok;
     device const float *xr = x + (tok0 + t) * cols;
     int g0 = g * group;
     float sa = 0.0f;
+    float mx = 0.0f;
     float sum = 0.0f;
     for (int j = g0; j < g0 + group; j++) {
         float v = xr[j];
-        sa = sa + (v < 0.0f ? -v : v);
+        float a = v < 0.0f ? -v : v;
+        sa = sa + a;
+        if (a > mx) mx = a;
         sum = sum + v;
     }
-    float s = sa > 0.0f ? sa / float(lim) : 1.0f;
+    float s;
+    if (planes == 1) s = mx > 0.0f ? mx / 127.0f : 1.0f;
+    else s = sa > 0.0f ? sa / float(lim) : 1.0f;
     float inv = 1.0f / s;
     sx[t * groups + g] = s;
     xs[t * groups + g] = sum;
@@ -89,20 +95,24 @@ kernel void pack_tok_f32(
         float d = v - float(xi);
         if (d >= 0.5f) xi = xi + 1;
         else if (d <= -0.5f) xi = xi - 1;
-        int d0 = ((xi + 128) & 255) - 128;
-        int r1 = (xi - d0) >> 8;
-        int d1 = ((r1 + 128) & 255) - 128;
-        int d2 = (r1 - d1) >> 8;
         int c = g0 + (j % 2) * half_ + j / 2;
         int at = ((c / 4) * tw + t) * 4 + c % 4;
-        xt[at] = uchar(d0 & 255);
-        xt[at + 4 * ntok] = uchar(d1 & 255);
-        xt[at + 8 * ntok] = uchar(d2 & 255);
+        if (planes == 1) {
+            xt[at] = uchar(xi & 255);
+        } else {
+            int d0 = ((xi + 128) & 255) - 128;
+            int r1 = (xi - d0) >> 8;
+            int d1 = ((r1 + 128) & 255) - 128;
+            int d2 = (r1 - d1) >> 8;
+            xt[at] = uchar(d0 & 255);
+            xt[at + 4 * ntok] = uchar(d1 & 255);
+            xt[at + 8 * ntok] = uchar(d2 & 255);
+        }
     }
 }
 
-// ---- std.gpu.29: the finished floats of a product of `ntok` tokens from the sums of `u4i8` with `3 * ntok` lanes: `fold_f32`
-// in mode 0 (three planes, `pstride` `ntok`), the bias (when `hasb`) added after the sum as `add_f32` adds it, and the
+// ---- std.gpu.29: the finished floats of a product of `ntok` tokens from the sums of `u4i8` with `planes * ntok` lanes: `fold_f32`
+// in mode 0 (`planes` 3 or 1, `pstride` `ntok`), the bias (when `hasb`) added after the sum as `add_f32` adds it, and the
 // output token-major (`out[t * rows + row]`). Threadgroups of 32, one per (row, token).
 kernel void fold_tok_f32(
     device const int *sums [[buffer(0)]],
@@ -117,13 +127,14 @@ kernel void fold_tok_f32(
     constant int &rows [[buffer(9)]],
     constant int &hasb [[buffer(10)]],
     constant int &sfmt [[buffer(11)]],
+    constant int &planes [[buffer(12)]],
     OPS_ARGS)
 {
     threadgroup float terms[32];
     int idx = int(gid);
     int lane = idx % ntok;
     int row = idx / ntok;
-    int tw = 3 * ntok;
+    int tw = planes * ntok;
     float acc = 0.0f;
     for (int g0 = 0; g0 < groups; g0 += 32) {
         int g = g0 + int(lid);
@@ -133,7 +144,8 @@ kernel void fold_tok_f32(
             float sxg = sx[lane * groups + g];
             float s = e32_scale(sc[row * groups + g], sfmt);
             float b = e32_scale(bi[row * groups + g], sfmt);
-            long v = long(sums[at]) + 256 * long(sums[ntok + at]) + 65536 * long(sums[2 * ntok + at]);
+            long v = long(sums[at]);
+            if (planes == 3) v += 256 * long(sums[ntok + at]) + 65536 * long(sums[2 * ntok + at]);
             float fv = float(v);
             term = s * sxg * fv + b * xs[lane * groups + g];
         }

@@ -46,6 +46,18 @@ layer's output, the logits and the token with the layer in AIL `f32`, and prints
 4 bytes of the token come back. A token of 3 small layers replays as C++ in the cloud with no difference. The weights are made up
 (4-bit, one scale and bias a group of 64), so the time is that of the shape, not of a model file.
 
+**The first whole-token run and what follows (2026-11-30).** M2, 80bc6695, 28 layers and the head, 677 dispatches in one
+command buffer, 30 vectors equal to the CPU's: 85.7 ms at position 255 (11.7 tokens a second), 95.0 ms at 1023. By op, each
+dispatch waited for alone (so with its own submission cost): the integer product 62.7 ms, fold 38.7, attention 25.3, packing
+25.2, RMSNorm 18.6, the adds 14.2. Two things follow. (1) Most small dispatches cost their submission, not their work, so
+neighbours are fused (std.gpu.21: `rms_pack`, `swiglu_pack`, `attn_sum_pack`, and `fold_rows`, one thread a row with the bias
+and the residual): 17 dispatches a layer, same bits. (2) The product is the floor. A token reads 0.77 GB of 4-bit weights, and
+with three digits an activation the kernel does 4 lanes of work for each (about 100 GMAC/s measured, 6.2 GMAC a token). With
+one digit (`planes` 1, 8 bits an activation, scaled by the group's largest magnitude) it does 1.5 GMAC, where the measured 131
+GMAC/s is close to what the memory can deliver. One digit changes the numbers of the profile (it is a coarser quantisation of
+every product's input), so it is offered and measured, not the default; its accuracy on a real model is not measured yet.
+`layer.ail token POS LAYERS plain|fused|fused1` times the three forms.
+
 ## Rejected alternatives
 
 - **Exact only:** the target speed is out of reach on this hardware.
