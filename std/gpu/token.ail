@@ -391,3 +391,219 @@ fn ms(ns int) str
 ## The logits of the last token (std.gpu.48): `vocab` numbers, read back only on request.
 pub fn Decoder.read_logits(self) List[float] ! gpu.GpuError
     self.logits.read_f32(self.cfg.vocab)
+
+## The batched prompt pass (std.gpu.51): `ntok` tokens at once through the same weights and caches as `Decoder.step`, the
+## weights read once for all of them. Its buffers are made for batches of up to `nmax` tokens.
+pub struct Prefiller
+    pub dec Decoder
+    pub nmax int
+    pf layer.Prefill32
+    pipes Map[str, gpu.Pipeline]
+    x gpu.Buffer
+    h gpu.Buffer
+    h2 gpu.Buffer
+    qkv gpu.Buffer
+    scratch gpu.Buffer
+    att gpu.Buffer
+    ov gpu.Buffer
+    x2 gpu.Buffer
+    gu gpu.Buffer
+    a gpu.Buffer
+    dn gpu.Buffer
+    cs gpu.Buffer
+    sn gpu.Buffer
+    xt gpu.Buffer
+    sx gpu.Buffer
+    xs gpu.Buffer
+    cx gpu.Buffer
+    sums gpu.Buffer
+    hs gpu.Buffer
+    ctoks List[gpu.Buffer]
+
+## Makes the buffers of a `Prefiller` for `d`, for batches of up to `nmax` tokens (at most 64).
+pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
+    c := d.cfg
+    dev := d.dev
+    assert(nmax >= 1 and nmax <= 64, "std.gpu.51: a batch of 1 to 64 tokens")
+    w := c.nkv * c.hd
+    stride := c.dim + 2 * w
+    nb := (c.maxn + 15) / 16
+    groups := c.dim / c.group
+    fgroups := c.ffn / c.group
+    big := c.ffn.max(c.dim)
+    # The integer sums of the biggest product of a batch: rows * groups * lanes, over the stacked gate and up, and the head
+    # (one token at a time, `planes` lanes).
+    gu_sums := 2 * c.ffn * groups * c.planes * nmax
+    head_sums := c.vocab * groups * c.planes
+    mut toks := List[gpu.Buffer]()
+    for _t in 0..nmax
+        toks.push(dev.buffer(8)?)
+    Prefiller(
+        dec: d,
+        nmax: nmax,
+        pf: layer.open_prefill(dev)?,
+        pipes: Map[str, gpu.Pipeline](),
+        x: dev.buffer(4 * nmax * c.dim)?,
+        h: dev.buffer(4 * nmax * c.dim)?,
+        h2: dev.buffer(4 * nmax * c.dim)?,
+        qkv: dev.buffer(4 * nmax * stride)?,
+        scratch: dev.buffer(4 * nmax * c.nh * (c.maxn + c.hd * nb))?,
+        att: dev.buffer(4 * nmax * c.dim)?,
+        ov: dev.buffer(4 * nmax * c.dim)?,
+        x2: dev.buffer(4 * nmax * c.dim)?,
+        gu: dev.buffer(8 * nmax * c.ffn)?,
+        a: dev.buffer(4 * nmax * c.ffn)?,
+        dn: dev.buffer(4 * nmax * c.dim)?,
+        cs: dev.buffer(2 * nmax * c.hd)?,
+        sn: dev.buffer(2 * nmax * c.hd)?,
+        xt: dev.buffer(big * c.planes * nmax)?,
+        sx: dev.buffer(4 * nmax * (big / c.group))?,
+        xs: dev.buffer(4 * nmax * (big / c.group))?,
+        cx: dev.buffer(4 * nmax * (big / c.group))?,
+        sums: dev.buffer(4 * gu_sums.max(head_sums))?,
+        hs: dev.buffer(4 * c.vocab)?,
+        ctoks: toks,
+    )
+
+## The product of `m` by `ntok` packed tokens: the integer sums with `planes * ntok` lanes, then their fold (bias added where
+## the matrix has one) into `out`, token-major.
+fn Prefiller.product(
+    mut self,
+    m QMat,
+    out gpu.Buffer,
+    ntok int,
+    tok0 int,
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    dev := self.dec.dev
+    groups := m.cols / c.group
+    tw := c.planes * ntok
+    key := "{tw} {m.rows}"
+    if not self.pipes.contains(key)
+        self.pipes[key] = dev.u4i8_pipeline_fast(tw, m.rows)?
+    mid := c.mid.to_f32()
+    [
+        gpu.u4i8_fast_job(
+            self.pipes[key],
+            m.w,
+            self.xt,
+            self.sums,
+            m.cols / 2,
+            c.group / 2,
+            0,
+            m.rows,
+            tw,
+        ),
+        self.pf.fold(
+            self.sums,
+            m.sc,
+            m.bi,
+            self.sx,
+            self.xs,
+            self.cx,
+            m.bias,
+            out,
+            groups,
+            ntok,
+            m.rows,
+            if m.has_bias then 1 else 0,
+            c.sfmt,
+            c.planes,
+            mid,
+        ),
+    ]
+
+## `ntok` tokens' inputs of `cols` numbers (in `x`, rows from `tok0`) packed for a product.
+fn Prefiller.pack(self, x gpu.Buffer, cols int, ntok int, tok0 int) gpu.Job
+    c := self.dec.cfg
+    self.pf.pack(
+        x,
+        self.xt,
+        self.sx,
+        self.xs,
+        self.cx,
+        cols,
+        c.group,
+        ntok,
+        tok0,
+        c.planes,
+        c.mid.to_f32(),
+    )
+
+## Runs the tokens `xs` (their embedded inputs, `dim` numbers each, at most `nmax`) at positions `pos0 ..` through every layer,
+## writing the caches as `Decoder.step` would (std.gpu.51). Returns the chosen token after the last one, or with `all` after
+## each of them (to check a draft); the numbers are those of `step` at every position (std.gpu.49), one token at a time.
+pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[int] ! gpu.GpuError
+    d := self.dec
+    c := d.cfg
+    ntok := xs.len()
+    assert(ntok >= 1 and ntok <= self.nmax, "std.gpu.51: a batch of 1 to nmax tokens")
+    assert(pos0 >= 0 and pos0 + ntok <= c.maxn, "std.gpu.51: the positions are inside the caches")
+    w := c.nkv * c.hd
+    stride := c.dim + 2 * w
+    half := c.hd / 2
+    eps_bits := decode.f32_bits(c.eps.to_f32())
+    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    mut flat := List[float]()
+    for x in xs
+        assert(x.len() == c.dim, "std.gpu.51: one input of dim numbers")
+        flat.extend(x)
+    self.x.write_f32(flat)
+    mut cs := List[float]()
+    mut sn := List[float]()
+    for t in 0..ntok
+        tb := rope_tables(c, pos0 + t)
+        cs.extend(tb.0)
+        sn.extend(tb.1)
+    self.cs.write_f32(cs)
+    self.sn.write_f32(sn)
+    mut chunks := List[List[gpu.Job]]()
+    mut jobs := List[gpu.Job]()
+    mut xb := self.x
+    for li in 0..c.layers
+        l := d.layers[li]
+        kc := d.kcs[li]
+        vc := d.vcs[li]
+        jobs.push(self.pf.rms(xb, l.ln1, self.h, c.dim, eps_bits, 1, 0, ntok))
+        jobs.push(self.pack(self.h, c.dim, ntok, 0))
+        jobs.extend(self.product(l.qkv, self.qkv, ntok, 0)?)
+        jobs.push(self.pf.rope(self.qkv, self.cs, self.sn, c.hd, stride, c.nh + c.nkv, ntok))
+        jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, c.dim, stride, ntok))
+        jobs.extend(self.pf.attn(
+            self.qkv,
+            kc,
+            vc,
+            self.scratch,
+            self.att,
+            pos0,
+            ntok,
+            c.nh,
+            c.nkv,
+            c.hd,
+            stride,
+            sb,
+        ))
+        jobs.push(self.pack(self.att, c.dim, ntok, 0))
+        jobs.extend(self.product(l.o, self.ov, ntok, 0)?)
+        jobs.push(d.o32.add(xb, self.ov, self.x2, ntok * c.dim))
+        jobs.push(self.pf.rms(self.x2, l.ln2, self.h2, c.dim, eps_bits, 1, 0, ntok))
+        jobs.push(self.pack(self.h2, c.dim, ntok, 0))
+        jobs.extend(self.product(l.gu, self.gu, ntok, 0)?)
+        jobs.push(self.pf.swiglu(self.gu, self.a, c.ffn, ntok))
+        jobs.push(self.pack(self.a, c.ffn, ntok, 0))
+        jobs.extend(self.product(l.down, self.dn, ntok, 0)?)
+        # The layer's output goes back to `x`, the next layer's input.
+        jobs.push(d.o32.add(self.x2, self.dn, self.x, ntok * c.dim))
+        xb = self.x
+        if li % CHUNK_LAYERS == CHUNK_LAYERS - 1
+            chunks.push(jobs)
+            jobs = List[gpu.Job]()
+    jobs.push(self.pf.rms(self.x, d.lnf, self.h, c.dim, eps_bits, 1, 0, ntok))
+    first := if all then 0 else ntok - 1
+    for t in first..ntok
+        jobs.push(self.pack(self.h, c.dim, 1, t))
+        jobs.extend(self.product(d.head, self.hs, 1, t)?)
+        jobs.push(d.o32.argmax(self.hs, self.ctoks[t], c.vocab))
+    chunks.push(jobs)
+    d.dev.run_chunks(chunks)?
+    [self.ctoks[t].read_i32(1)[0] for t in first..ntok]
