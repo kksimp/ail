@@ -677,3 +677,393 @@ pub fn Program.save(self, dir str) ! NeuralError
             return NeuralError(why: "std.neural.3: cannot write {dir}: {e}")
     w.close() else e
         return NeuralError(why: "std.neural.3: cannot write {dir}: {e}")
+
+## --- Running a model (macOS): Core ML through the Objective-C runtime -----------------------------------------------
+
+## One input or output of a loaded model: a buffer the model reads or writes in place (std.neural.11). `shape` and `dt`
+## are the model's; `write` and `read` convert from and to `float`.
+pub struct Feature
+    pub name str
+    pub shape List[int]
+    pub dt DType
+    base int
+    count int
+    arr int
+
+## A compiled model loaded for a set of compute units, with its input and output buffers (std.neural.10).
+pub struct Model
+    obj int
+    provider int
+    opts int
+    backed bool
+    units Units
+    pub inputs List[Feature]
+    pub outputs List[Feature]
+
+## The address of `p` as an integer.
+fn addr_of(p *u8) int
+    unsafe
+        cell := mem.alloc(1, mem.null())
+        cell.write(p)
+        a := mem.cast(cell, 0).read()
+        mem.free(cell)
+        a
+
+## The pointer at address `a`.
+fn ptr_at(a int) *u8
+    unsafe
+        cell := mem.alloc(1, 0)
+        cell.write(a)
+        p := mem.cast(cell, mem.null()).read()
+        mem.free(cell)
+        p
+
+fn sel(name str) int
+    unsafe
+        c := mem.cstr(name)
+        s := sel_registerName(c)
+        mem.free(c)
+        s
+
+fn class_of(name str) int
+    unsafe
+        c := mem.cstr(name)
+        k := objc_getClass(c)
+        mem.free(c)
+        k
+
+fn msg(o int, name str, a int, b int, c int, d int, e int, f int) int
+    s := sel(name)
+    unsafe
+        objc_msgSend(o, s, a, b, c, d, e, f)
+
+fn msg0(o int, name str) int
+    msg(o, name, 0, 0, 0, 0, 0, 0)
+
+fn msg1(o int, name str, a int) int
+    msg(o, name, a, 0, 0, 0, 0, 0)
+
+fn msg2(o int, name str, a int, b int) int
+    msg(o, name, a, b, 0, 0, 0, 0)
+
+fn msg3(o int, name str, a int, b int, c int) int
+    msg(o, name, a, b, c, 0, 0, 0)
+
+fn ns_string(text str) int
+    unsafe
+        c := mem.cstr(text)
+        s := msg1(class_of("NSString"), "stringWithUTF8String:", addr_of(c))
+        mem.free(c)
+        s
+
+fn text_of(ns int) str
+    if ns == 0
+        return ""
+    unsafe
+        mem.from_cstr(ptr_at(msg0(ns, "UTF8String")))
+
+fn file_url(path str) int
+    msg1(class_of("NSURL"), "fileURLWithPath:", ns_string(path))
+
+## An 8-byte cell for an `NSError **` out-parameter, zeroed; free it with `mem.free`.
+fn err_cell() *int
+    unsafe
+        mem.alloc(1, 0)
+
+fn err_text(cell *int) str
+    unsafe
+        e := cell.read()
+        if e == 0
+            return "unknown error"
+        text_of(msg0(e, "localizedDescription"))
+
+fn cell_addr(cell *int) int
+    unsafe
+        addr_of(mem.cast(cell, 0.to_u8()))
+
+## Loads CoreML.framework once; true on macOS when it is there. Every use of Core ML goes through here, which is what
+## gives `load` and `compile` the `accel` capability (std.neural.12).
+fn coreml() bool
+    if not fs.exists("/System/Library/CoreServices/SystemVersion.plist")
+        return false
+    unsafe
+        p := mem.cstr("/System/Library/Frameworks/CoreML.framework/CoreML")
+        h := dlopen(p, (1).to_i32())
+        mem.free(p)
+        h != 0 and class_of("MLModel") != 0
+
+## True when Core ML can run models here: macOS with CoreML.framework (std.neural.10). Whether a model's ops run on
+## the Neural Engine is Core ML's choice; `Units.NeuralEngine` allows only it and the CPU.
+pub fn available() bool
+    coreml()
+
+fn unavailable(rule str) NeuralError
+    NeuralError(why: "{rule}: Core ML is only available on macOS")
+
+## Compiles the `.mlpackage` at `package` into the compiled model directory `out` (`.mlmodelc`), replacing what is
+## there. Loading a compiled model is fast; compiling takes about a second per 100 MB of weights (std.neural.10).
+pub fn compile(package str, out str) ! NeuralError
+    if not coreml()
+        return unavailable("std.neural.10")
+    unsafe
+        pool := objc_autoreleasePoolPush()
+        cell := err_cell()
+        tmp := msg2(class_of("MLModel"), "compileModelAtURL:error:", file_url(package), cell_addr(cell))
+        if tmp == 0
+            why := err_text(cell)
+            mem.free(cell)
+            objc_autoreleasePoolPop(pool)
+            return NeuralError(why: "std.neural.10: cannot compile {package}: {why}")
+        fm := msg0(class_of("NSFileManager"), "defaultManager")
+        dst := file_url(out)
+        msg2(fm, "removeItemAtURL:error:", dst, 0)
+        ok := msg3(fm, "moveItemAtURL:toURL:error:", tmp, dst, cell_addr(cell)).bit_and(255) != 0
+        why := if ok then "" else err_text(cell)
+        mem.free(cell)
+        objc_autoreleasePoolPop(pool)
+        if not ok
+            return NeuralError(why: "std.neural.10: cannot write {out}: {why}")
+
+fn units_code(u Units) int
+    match u
+        Units.Cpu => 0
+        Units.Gpu => 1
+        Units.All => 2
+        Units.NeuralEngine => 3
+
+fn ns_ints(xs List[int]) int
+    arr := msg0(class_of("NSMutableArray"), "array")
+    for x in xs
+        msg1(arr, "addObject:", msg1(class_of("NSNumber"), "numberWithLongLong:", x))
+    arr
+
+fn ints_of(arr int) List[int]
+    n := msg0(arr, "count")
+    [msg0(msg1(arr, "objectAtIndex:", i), "longLongValue") for i in 0..n]
+
+## The feature descriptions of `dict` (an `NSDictionary` of name to `MLFeatureDescription`) as tensors with buffers,
+## in name order. Fails on a feature that is not a multi-array of `f16` or `f32`.
+fn tensors_of(dict int, what str) List[Feature] ! NeuralError
+    keys := msg0(dict, "allKeys")
+    mut names := [text_of(msg1(keys, "objectAtIndex:", i)) for i in 0..msg0(keys, "count")]
+    names.sort()
+    mut out := List[Feature]()
+    for name in names
+        fd := msg1(dict, "objectForKey:", ns_string(name))
+        c := msg0(fd, "multiArrayConstraint")
+        if c == 0
+            return NeuralError(why: "std.neural.11: {what} {name} is not a tensor")
+        shape := ints_of(msg0(c, "shape"))
+        code := msg0(c, "dataType").bit_and(4294967295)
+        if code != 65552 and code != 65568
+            return NeuralError(why: "std.neural.11: {what} {name} is neither f16 nor f32")
+        dt := if code == 65552 then DType.F16 else DType.F32
+        n := count_of(shape)
+        size := (n * dtype_size(dt) + 63) / 64 * 64
+        unsafe
+            cell := mem.alloc(1, 0)
+            r := posix_memalign(cell, 16384, size)
+            base := cell.read()
+            mem.free(cell)
+            if r.to_int() != 0 or base == 0
+                return NeuralError(why: "std.neural.11: cannot allocate {size} bytes for {name}")
+            mut strides := List[int]()
+            mut st := 1
+            for i in 0..shape.len()
+                strides.push(0)
+            mut i := shape.len() - 1
+            while i >= 0
+                strides[i] = st
+                st *= shape[i]
+                i -= 1
+            ec := err_cell()
+            arr := msg(
+                msg0(class_of("MLMultiArray"), "alloc"),
+                "initWithDataPointer:shape:dataType:strides:deallocator:error:",
+                base,
+                ns_ints(shape),
+                code,
+                ns_ints(strides),
+                0,
+                cell_addr(ec),
+            )
+            if arr == 0
+                why := err_text(ec)
+                mem.free(ec)
+                free(base)
+                return NeuralError(why: "std.neural.11: cannot wrap {name}: {why}")
+            mem.free(ec)
+            t := Feature(name: name, shape: shape, dt: dt, base: base, count: n, arr: arr)
+            t.write([0.0 for _ in 0..n])
+            out.push(t)
+    out
+
+## Loads the model at `path` for the compute units `units` (std.neural.10). `path` is a compiled model (`.mlmodelc`)
+## or a package (`.mlpackage`), which is compiled first into a temporary directory. The model's inputs and outputs
+## get buffers of their own, zeroed; the first runs on the Neural Engine also compile the model for it, so time
+## after one warm-up run.
+pub fn load(path str, units Units) Model ! NeuralError
+    if not coreml()
+        return unavailable("std.neural.10")
+    mut compiled := path
+    if path.ends_with(".mlpackage") or path.ends_with(".mlpackage/")
+        dir := fs.make_temp_dir("ail-neural-") else e
+            return NeuralError(why: "std.neural.10: no temporary directory: {e}")
+        compiled = "{dir}/model.mlmodelc"
+        compile(path, compiled)?
+    unsafe
+        pool := objc_autoreleasePoolPush()
+        cfg := msg0(class_of("MLModelConfiguration"), "new")
+        msg1(cfg, "setComputeUnits:", units_code(units))
+        cell := err_cell()
+        model := msg3(class_of("MLModel"), "modelWithContentsOfURL:configuration:error:", file_url(compiled), cfg, cell_addr(cell))
+        msg0(cfg, "release")
+        if model == 0
+            why := err_text(cell)
+            mem.free(cell)
+            objc_autoreleasePoolPop(pool)
+            return NeuralError(why: "std.neural.10: cannot load {path}: {why}")
+        msg0(model, "retain")
+        desc := msg0(model, "modelDescription")
+        ins := tensors_of(msg0(desc, "inputDescriptionsByName"), "input") else e
+            objc_autoreleasePoolPop(pool)
+            return e
+        outs := tensors_of(msg0(desc, "outputDescriptionsByName"), "output") else e
+            objc_autoreleasePoolPop(pool)
+            return e
+        feats := msg0(class_of("NSMutableDictionary"), "dictionary")
+        for t in ins
+            msg2(feats, "setObject:forKey:", msg1(class_of("MLFeatureValue"), "featureValueWithMultiArray:", t.arr), ns_string(t.name))
+        provider := msg2(msg0(class_of("MLDictionaryFeatureProvider"), "alloc"), "initWithDictionary:error:", feats, cell_addr(cell))
+        if provider == 0
+            why := err_text(cell)
+            mem.free(cell)
+            objc_autoreleasePoolPop(pool)
+            return NeuralError(why: "std.neural.10: cannot bind the inputs of {path}: {why}")
+        mem.free(cell)
+        opts := msg0(class_of("MLPredictionOptions"), "new")
+        backed := msg1(opts, "respondsToSelector:", sel("setOutputBackings:")).bit_and(255) != 0
+        if backed
+            backs := msg0(class_of("NSMutableDictionary"), "dictionary")
+            for t in outs
+                msg2(backs, "setObject:forKey:", t.arr, ns_string(t.name))
+            msg1(opts, "setOutputBackings:", backs)
+        objc_autoreleasePoolPop(pool)
+        Model(obj: model, provider: provider, opts: opts, backed: backed, units: units, inputs: ins, outputs: outs)
+
+## The input `name`; traps when the model has none of that name (std.neural.11).
+pub fn Model.input(self, name str) Feature
+    for t in self.inputs
+        if t.name == name
+            return t
+    unreachable("std.neural.11: the model has no input {name}; it has {[t.name for t in self.inputs]}")
+
+## The output `name`; traps when the model has none of that name (std.neural.11).
+pub fn Model.output(self, name str) Feature
+    for t in self.outputs
+        if t.name == name
+            return t
+    unreachable("std.neural.11: the model has no output {name}; it has {[t.name for t in self.outputs]}")
+
+## The compute units the model was loaded for (std.neural.10).
+pub fn Model.units(self) Units
+    self.units
+
+## Runs the model once on what its input buffers hold and leaves the results in its output buffers, waiting for it
+## (std.neural.10). Allocates nothing of its own on macOS 14 and later, where Core ML writes the outputs in place.
+pub fn Model.run(self) ! NeuralError
+    unsafe
+        pool := objc_autoreleasePoolPush()
+        cell := err_cell()
+        res := msg3(self.obj, "predictionFromFeatures:options:error:", self.provider, self.opts, cell_addr(cell))
+        if res == 0
+            why := err_text(cell)
+            mem.free(cell)
+            objc_autoreleasePoolPop(pool)
+            return NeuralError(why: "std.neural.10: the prediction failed: {why}")
+        mem.free(cell)
+        for t in self.outputs
+            arr := msg0(msg1(res, "featureValueForName:", ns_string(t.name)), "multiArrayValue")
+            if arr != t.arr
+                t.copy_from(arr)
+        objc_autoreleasePoolPop(pool)
+
+## Copies a result Core ML did not write in place: element by element through its strides.
+fn Feature.copy_from(self, arr int)
+    src := msg0(arr, "dataPointer")
+    strides := ints_of(msg0(arr, "strides"))
+    code := msg0(arr, "dataType").bit_and(4294967295)
+    sz := if code == 65552 then 2 else 4
+    if sz != dtype_size(self.dt)
+        unreachable("std.neural.11: output {self.name} came back as another element type")
+    rank := self.shape.len()
+    unsafe
+        dst := ptr_at(self.base)
+        from := ptr_at(src)
+        for e in 0..self.count
+            mut rest := e
+            mut off := 0
+            mut i := rank - 1
+            while i >= 0
+                off += rest % self.shape[i] * strides[i]
+                rest /= self.shape[i]
+                i -= 1
+            for k in 0..sz
+                dst.offset(e * sz + k).write(from.offset(off * sz + k).read())
+
+## The number of elements (std.neural.11).
+pub fn Feature.len(self) int
+    self.count
+
+## Stores `xs` into the buffer, rounded to its element type; traps unless `xs` has exactly `len()` elements
+## (std.neural.11).
+pub fn Feature.write(self, xs List[float])
+    if xs.len() != self.count
+        unreachable("std.neural.11: {self.name} takes {self.count} values, got {xs.len()}")
+    mut b := List[u8]()
+    match self.dt
+        DType.F16 =>
+            for x in xs
+                b.push_f16_le(x)
+        DType.F32 =>
+            for x in xs
+                b.push_f32_le(x)
+    self.write_bytes(bytes.from_list(b))
+
+## Stores raw little-endian elements (`len() * 2` bytes for `f16`, `* 4` for `f32`) into the buffer; traps on any
+## other length (std.neural.11).
+pub fn Feature.write_bytes(self, b bytes)
+    n := self.count * dtype_size(self.dt)
+    if b.len() != n
+        unreachable("std.neural.11: {self.name} takes {n} bytes, got {b.len()}")
+    unsafe
+        p := ptr_at(self.base)
+        for i in 0..n
+            p.offset(i).write(b[i])
+
+## The buffer's elements as raw little-endian bytes (std.neural.11).
+pub fn Feature.read_bytes(self) bytes
+    n := self.count * dtype_size(self.dt)
+    mut out := List[u8]()
+    unsafe
+        p := ptr_at(self.base)
+        for i in 0..n
+            out.push(p.offset(i).read())
+    bytes.from_list(out)
+
+## The buffer's elements as `float` (std.neural.11).
+pub fn Feature.read(self) List[float]
+    b := self.read_bytes()
+    match self.dt
+        DType.F16 => [b.f16_le(2 * i) for i in 0..self.count]
+        DType.F32 => [b.f32_le(4 * i) for i in 0..self.count]
+
+## Frees the model and its buffers; the model and its tensors must not be used after (std.neural.10).
+pub fn Model.release(self)
+    unsafe
+        msg0(self.provider, "release")
+        msg0(self.opts, "release")
+        msg0(self.obj, "release")
+        for t in self.inputs.concat(self.outputs)
+            msg0(t.arr, "release")
+            free(t.base)

@@ -1,0 +1,168 @@
+# The Neural Engine bench of std.neural (ADR 1451, kksimp/ail#1956): Core ML models written by AIL in Qwen2.5-1.5B
+# shapes (hidden 1536, intermediate 8960, vocabulary 151,936; random weights, speed only), compiled, loaded on the CPU
+# and on the Neural Engine, and timed. Each line: the median ms of `Model.run` over SECONDS, the best, and the largest
+# difference from the CPU's output. macOS only:
+#   ./ail run tools/neural/bench.ail DIR [SECONDS] [CASE,CASE...]
+# Packages stay in DIR, so tools/ne/research's MLComputePlan sweep can say where each op ran.
+use std.neural
+use std.env
+use std.time
+use std.fs
+
+H := 1536
+I := 8960
+V := 151936
+
+struct Rng
+    s int
+
+fn Rng.next(mut self) int
+    self.s = self.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    self.s.shr(33).bit_and(2147483647)
+
+## `n` random bytes.
+fn noise(mut r Rng, n int) bytes
+    mut b := List[u8]()
+    for _ in 0..n
+        b.push(r.next().bit_and(255).to_u8())
+    bytes.from_list(b)
+
+## `n` small half-precision values around zero.
+fn halves(mut r Rng, n int, scale float) bytes
+    mut b := List[u8]()
+    for _ in 0..n
+        b.push_f16_le((r.next() % 2001 - 1000).to_float() * scale / 1000.0)
+    bytes.from_list(b)
+
+## A weight `[n, k, 1, 1]` in the form `kind`: f16, pal4 (one table), pal4g16 (a table per 16 rows), pal4b32 (a table
+## per 32 weights of a row: a llama.cpp Q4 block), q8b32 and q4b32 (blockwise integers per 32), q4c (int4 per row).
+fn weight(mut p neural.Program, mut r Rng, kind str, n int, k int) neural.Val
+    shape := [n, k, 1, 1]
+    s := 1.0 / k.to_float().sqrt()
+    if kind == "f16"
+        return p.weight_f16(halves(mut r, n * k, s), shape)
+    if kind == "pal4"
+        return p.weight_palette(noise(mut r, n * k / 2), 4, halves(mut r, 16, s), shape, shape)
+    if kind == "pal4g16"
+        return p.weight_palette(noise(mut r, n * k / 2), 4, halves(mut r, 16 * n / 16, s), shape, [16, k, 1, 1])
+    if kind == "pal4b32"
+        return p.weight_palette(noise(mut r, n * k / 2), 4, halves(mut r, 16 * n * k / 32, s), shape, [1, 32, 1, 1])
+    if kind == "q8b32"
+        return p.weight_blockwise(noise(mut r, n * k), 8, true, halves(mut r, n * k / 32, s / 64.0), bytes.from_list([]), shape, [1, 32, 1, 1])
+    if kind == "q4b32"
+        return p.weight_blockwise(noise(mut r, n * k / 2), 4, false, halves(mut r, n * k / 32, s / 8.0), halves(mut r, n * k / 32, 8.0), shape, [1, 32, 1, 1])
+    if kind == "q4c"
+        return p.weight_blockwise(noise(mut r, n * k / 2), 4, true, halves(mut r, n, s / 8.0), bytes.from_list([]), shape, [1, k, 1, 1])
+    unreachable("unknown weight kind {kind}")
+
+## `layers` decoder layers without attention (RMSNorm, the seven products, SiLU, residuals) over `s` tokens.
+fn layers_program(kind str, layers int, s int) neural.Program
+    mut r := Rng(s: 7)
+    mut p := neural.program()
+    x := p.input("x", [1, H, 1, s])
+    mut h := x
+    for _ in 0..layers
+        g1 := p.weight_f16(halves(mut r, H, 1.0), [1, H, 1, 1])
+        n1 := p.rms_norm(h, g1, 1, 0.000001)
+        q := p.conv(n1, weight(mut p, mut r, kind, H, H))
+        kk := p.conv(n1, weight(mut p, mut r, kind, 256, H))
+        v := p.conv(n1, weight(mut p, mut r, kind, 256, H))
+        a := p.add(q, p.reduce_sum(p.add(kk, v), [1]))
+        h = p.add(h, p.conv(a, weight(mut p, mut r, kind, H, H)))
+        g2 := p.weight_f16(halves(mut r, H, 1.0), [1, H, 1, 1])
+        n2 := p.rms_norm(h, g2, 1, 0.000001)
+        gate := p.conv(n2, weight(mut p, mut r, kind, I, H))
+        up := p.conv(n2, weight(mut p, mut r, kind, I, H))
+        h = p.add(h, p.conv(p.mul(p.silu(gate), up), weight(mut p, mut r, kind, H, I)))
+    p.output("y", h)
+    p
+
+## One product `[n, H, 1, 1]` over `s` tokens, the output cut into `chunks` products (the Neural Engine takes at most
+## 16,384 output channels in one).
+fn product_program(kind str, n int, s int, chunks int) neural.Program
+    mut r := Rng(s: 3)
+    mut p := neural.program()
+    x := p.input("x", [1, H, 1, s])
+    if chunks == 1
+        p.output("y", p.conv(x, weight(mut p, mut r, kind, n, H)))
+        return p
+    mut parts := List[neural.Val]()
+    for _ in 0..chunks
+        parts.push(p.conv(x, weight(mut p, mut r, kind, n / chunks, H)))
+    p.output("y", p.concat(parts, 1))
+    p
+
+fn case_program(name str) neural.Program
+    # up_KIND, head_KIND, layerN_KIND_sS
+    parts := name.split("_")
+    if parts[0] == "up"
+        return product_program(parts[1], I, 1, 1)
+    if parts[0] == "head"
+        return product_program(parts[1], V - V % 16, 1, 16)
+    n := parts[0].slice(5).to_int() else 1
+    s := if parts.len() > 2 then (parts[2].slice(1).to_int() else 1) else 1
+    layers_program(parts[1], n, s)
+
+## The median and best ms of `run` over `secs` seconds, after three warm-up runs.
+fn time_runs(m neural.Model, secs float) (float, float, int) ! neural.NeuralError
+    for _ in 0..3
+        m.run()?
+    mut ts := List[int]()
+    t0 := time.mono_ns()
+    while (time.mono_ns() - t0).to_float() < secs * 1000000000.0 or ts.len() < 5
+        a := time.mono_ns()
+        m.run()?
+        ts.push(time.mono_ns() - a)
+    ts.sort()
+    (ts[ts.len() / 2].to_float() / 1000000.0, ts[0].to_float() / 1000000.0, ts.len())
+
+fn main() ! neural.NeuralError
+    args := env.args()
+    if args.len() < 1
+        print("usage: bench.ail DIR [SECONDS] [CASE,CASE...]")
+        return
+    dir := args[0]
+    secs := if args.len() > 1 then (args[1].to_float() else 2.0) else 2.0
+    all := "up_f16,up_pal4,up_pal4g16,up_pal4b32,up_q8b32,up_q4b32,up_q4c,head_pal4g16,layer4_f16,layer4_pal4g16,layer4_pal4b32,layer4_pal4g16_s64,layer4_pal4g16_s256,layer4_f16_s64"
+    cases := (if args.len() > 2 then args[2] else all).split(",")
+    here := neural.available()
+    if not here
+        print("no Core ML here: writing the packages only")
+    fs.make_dir(dir) else e
+        return neural.NeuralError(why: "cannot make {dir}: {e}")
+    for c in cases
+        t0 := time.mono_ns()
+        p := case_program(c)
+        pkg := "{dir}/{c}.mlpackage"
+        p.save(pkg)?
+        t1 := time.mono_ns()
+        if not here
+            print("== {c}: written in {(t1 - t0) / 1000000} ms")
+            continue
+        neural.compile(pkg, "{dir}/{c}.mlmodelc")?
+        t2 := time.mono_ns()
+        print("== {c}: written in {(t1 - t0) / 1000000} ms, compiled in {(t2 - t1) / 1000000} ms")
+        mut reference := List[float]()
+        for u in [neural.Units.Cpu, neural.Units.NeuralEngine, neural.Units.Gpu]
+            l0 := time.mono_ns()
+            m := neural.load("{dir}/{c}.mlmodelc", u) else e
+                print("  {u}: {e}")
+                continue
+            load_ms := (time.mono_ns() - l0) / 1000000
+            x := m.input("x")
+            mut r := Rng(s: 11)
+            x.write([(r.next() % 2001 - 1000).to_float() / 1000.0 for _ in 0..x.len()])
+            got := time_runs(m, secs) else e
+                print("  {u}: {e}")
+                m.release()
+                continue
+            med, best, n := got
+            y := m.output("y").read()
+            mut diff := 0.0
+            if reference.len() == 0
+                reference = y
+            else
+                for i in 0..y.len()
+                    diff = diff.max((y[i] - reference[i]).abs())
+            print("  {u}: load {load_ms} ms, median {med:.3} ms, best {best:.3} ms, n {n}, max diff vs CPU {diff:.4}")
+            m.release()
