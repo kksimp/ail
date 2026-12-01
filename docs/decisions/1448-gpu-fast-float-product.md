@@ -1,4 +1,4 @@
-# 1447. A fast float mode for the 4-bit GPU product (std.gpu.52)
+# 1448. A fast float mode for the 4-bit GPU product (std.gpu.52)
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-01
