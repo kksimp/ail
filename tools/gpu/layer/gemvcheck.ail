@@ -1,0 +1,112 @@
+## Checks `quant.gemv_u4f_job` (std.gpu.52) on Metal against a double-precision reference computed on the CPU from the layout of
+## type.bytes.24, for the matrix shapes of a 1.5B model, with and without a residual and with both scale formats. Prints the
+## largest error over the sampled rows relative to the largest magnitude of the row's terms, and exits 1 above 1e-5.
+## Run: `./ail run tools/gpu/layer/gemvcheck.ail` (Mac only).
+use std.gpu
+use std.gpu.decode
+use std.gpu.quant
+
+fn half_bits(f float) int
+    # the half-precision number nearest to `f` for the magnitudes used here (normal range, round to nearest even by truncation of the
+    # f32 pattern's low 13 bits after rounding)
+    if f == 0.0
+        return 0
+    b := decode.f32_bits(f.to_f32())
+    sign := (b >> 16) & 0x8000
+    e := ((b >> 23) & 0xFF) - 127 + 15
+    m := (b >> 13) & 0x3FF
+    sign | (e << 10) | m
+
+fn half_val(h int) float
+    s := if (h & 0x8000) != 0 then -1.0 else 1.0
+    e := (h >> 10) & 0x1F
+    m := (h & 0x3FF).to_float()
+    s * (1.0 + m / 1024.0) * 2.0.pow((e - 15).to_float())
+
+fn check(dev gpu.Device, rows int, cols int, group int, has_res bool) int ! gpu.GpuError
+    gb := group / 2
+    groups := cols / group
+    rb := cols / 2
+    mut wl := List[u8]()
+    mut s := 12345 + rows
+    for _i in 0..rows * rb
+        s = (s * 1103515245 + 12345) % 2147483648
+        wl.push((s / 65536 % 256).to_u8())
+    mut scl := List[u8]()
+    mut bil := List[u8]()
+    mut scv := List[float]()
+    mut biv := List[float]()
+    for i in 0..rows * groups
+        s = (s * 1103515245 + 12345) % 2147483648
+        sh := half_bits(0.005 + (s / 65536 % 100).to_float() / 4000.0)
+        s = (s * 1103515245 + 12345) % 2147483648
+        bh := half_bits((s / 65536 % 200).to_float() / 1000.0 - 0.1)
+        scl.push((sh & 255).to_u8())
+        scl.push((sh >> 8).to_u8())
+        bil.push((bh & 255).to_u8())
+        bil.push((bh >> 8).to_u8())
+        scv.push(half_val(sh))
+        biv.push(half_val(bh))
+    mut x := List[float]()
+    for k in 0..cols
+        x.push(((k * 7 + 3) % 23).to_float() / 11.0 - 1.0)
+    w := bytes.from_list(wl)
+    wb := dev.upload(w)?
+    scb := dev.upload(bytes.from_list(scl))?
+    bib := dev.upload(bytes.from_list(bil))?
+    xb := dev.buffer(4 * cols)?
+    xb.write_f32(x)
+    res := dev.buffer(4 * rows)?
+    rv := [((i % 13).to_float() - 6.0) / 3.0 for i in 0..rows]
+    res.write_f32(rv)
+    out := dev.buffer(4 * rows)?
+    p := quant.gemv_u4f_pipeline(dev)?
+    dev.run(
+        p,
+        [wb, xb, scb, bib, res, out],
+        [rows, groups, rb, gb, 0, if has_res then 1 else 0],
+        (rows + 7) / 8 * 64,
+    )?
+    got := out.read_f32(rows)
+    mut bad := 0
+    mut worst := 0.0
+    mut row := 0
+    while row < rows
+        mut reference := 0.0
+        mut mag := 0.0
+        for g in 0..groups
+            for k in 0..group
+                byte := w[row * rb + g * gb + k % gb].to_int()
+                q := if k < gb then byte & 15 else byte >> 4
+                t := (scv[row * groups + g] * q.to_float() + biv[row * groups + g])
+                    * x[g * group + k]
+                reference += t
+                mag += t.abs()
+        if has_res
+            reference += rv[row]
+        e := (reference - got[row]).abs() / mag.max(1.0)
+        if e > worst
+            worst = e
+        if e > 0.00001
+            if bad < 5
+                print("  row {row}: got {got[row]} want {reference}")
+            bad += 1
+        row += if row + 97 < rows or row == rows - 1 then 97 else rows - 1 - row
+    print("rows {rows} cols {cols} group {group} res {has_res}: worst {worst:.2e} {if bad > 0 then "FAIL" else "ok"}")
+    bad
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    mut bad := 0
+    bad += check(dev, 2048, 1536, 64, false)?
+    bad += check(dev, 1536, 1536, 64, true)?
+    bad += check(dev, 17920, 1536, 64, false)?
+    bad += check(dev, 1536, 8960, 64, true)?
+    bad += check(dev, 100, 256, 32, false)?
+    bad += check(dev, 7, 128, 32, true)?
+    if bad > 0
+        print("gemvcheck FAIL")
+        io.exit(1)
+    print("gemvcheck ok")
