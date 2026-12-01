@@ -1,0 +1,255 @@
+# type.bytes.33, type.bytes.54: one whole decode token of a Q4_K_M model with the shapes of the 1.5B coder (28 layers, 1536
+# features, 8960 hidden, 12 query heads and 2 key and value heads of 128, 151,936 tokens), built from the std primitives
+# only, to compare with llama.cpp's CPU decode on the same machine. The weights are synthetic but laid out and sized as the
+# GGUF file is: Q4_K for the query, key, output, gate and up tensors; `attn_v` and `ffn_down` Q6_K in the 14 layers
+# llama.cpp's Q4_K_M rule gives more bits (the first and last eighth and every third between), Q4_K in the others; the
+# output head Q6_K. About 1.0 GB is read a token, as llama.cpp does. Each product is cut into row ranges run as `par`
+# tasks (the query, key and value products in one batch, gate and up in another); between them `rms_norm`, `rope`,
+# attention over 209 cached positions (`scores_f16`, `softmax_rows`, `mix_f16`) and `silu_mul`, and each input quantized
+# to `i8` in AIL. Mode `act8` is one plane (ail-llm's `--act 8`), `exact` the three digit planes.
+#   ail build tools/perfbench/micro/decode_q4km.ail -o decode_q4km && ./decode_q4km [tokens] [rows a task]
+# It prints the median and best ms a token and tok/s for each mode, and the share of the output head.
+use std.env
+use std.time
+
+LAYERS := 28
+DIM := 1536
+FFN := 8960
+VOCAB := 151936
+CTX := 209
+
+struct Mat
+    w bytes
+    rows int
+    cols int
+    q6 bool
+
+struct Layer
+    q Mat
+    k Mat
+    v Mat
+    o Mat
+    gate Mat
+    up Mat
+    down Mat
+
+## One token's input to a product: the plane(s) and the scales for Q4_K (one a super-block) and Q6_K (one a group of 16).
+struct Act
+    xt bytes
+    sx4 List[float]
+    sx6 List[float]
+    cx6 List[float]
+
+struct Job
+    m int
+    r0 int
+    r1 int
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## 4096 blocks of each format with sane half-precision scales, copied round to make the tensors.
+fn pool(q6 bool) bytes
+    bs := if q6 then 210 else 144
+    raw := noise(4096 * bs, if q6 then 7 else 5)
+    mut out := List[u8]()
+    for b in 0..4096
+        if q6
+            out.push_bytes(raw[b * bs..b * bs + 208])
+            out.push_f16_le(0.0005 + (b % 5).to_float() * 0.0001)
+        else
+            out.push_f16_le(0.001 + (b % 7).to_float() * 0.0001)
+            out.push_f16_le(0.0002)
+            out.push_bytes(raw[b * bs + 4..b * bs + bs])
+    bytes.from_list(out)
+
+fn mat(p4 bytes, p6 bytes, rows int, cols int, q6 bool, seed int) Mat
+    p := if q6 then p6 else p4
+    n := rows * (cols / 256) * (if q6 then 210 else 144)
+    mut out := List[u8]()
+    mut at := (seed * 104729) % p.len()
+    while out.len() < n
+        take := (p.len() - at).min(n - out.len())
+        out.push_bytes(p[at..at + take])
+        at = 0
+    Mat(w: bytes.from_list(out), rows: rows, cols: cols, q6: q6)
+
+fn more_bits(i int) bool
+    i < LAYERS / 8 or i >= 7 * LAYERS / 8 or (i - LAYERS / 8) % 3 == 2
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn halves(n int, seed int) bytes
+    mut out := List[u8]()
+    for i in 0..n
+        out.push_f16_le(((i * 7 + seed) % 11).to_float() * 0.05 - 0.25)
+    bytes.from_list(out)
+
+## Synthetic weights make large sums: anything not finite or past 1e6 counts as 0.
+fn fin(v float) float
+    if v.abs() < 1000000.0 then v else 0.0
+
+## `x` as `i8` with one scale a block of 256 (one plane), or as three digit planes of a 24-bit fixed point (exact).
+fn quant(x List[float], planes int) Act
+    nb := x.len() / 256
+    mut sx4 := List[float]()
+    mut sx6 := List[float]()
+    mut cx6 := List[float]()
+    mut b0 := List[u8]()
+    mut b1 := List[u8]()
+    mut b2 := List[u8]()
+    for b in 0..nb
+        mut mx := 1.0e-30
+        for i in 0..256
+            mx = mx.max(fin(x[256 * b + i]).abs())
+        top := if planes == 1 then 127.0 else 8388607.0
+        k := top / mx
+        for i in 0..256
+            v := (fin(x[256 * b + i]) * k).round().to_int()
+            if planes == 1
+                b0.push_u8(v & 255)
+            else
+                b0.push_u8(v & 255)
+                b1.push_u8((v >> 8) & 255)
+                b2.push_u8((v >> 16) & 255)
+        sx4.push(mx / top)
+        for _g in 0..16
+            sx6.push(mx / top)
+            if planes == 1
+                cx6.push(0.0)
+    p0 := bytes.from_list(b0)
+    xt := if planes
+        == 1 then p0.block_i8(256 * nb) else p0.concat(bytes.from_list(b1)).concat(bytes.from_list(b2))
+    Act(xt: xt, sx4: sx4, sx6: sx6, cx6: cx6)
+
+fn run_job(ms List[Mat], a Act, j Job) List[float]
+    m := ms[j.m]
+    mut ys := List[float]()
+    nb := m.cols / 256
+    if m.q6
+        ys.rows_q6_k(m.w, a.xt, a.sx6, a.cx6, nb, j.r0, j.r1)
+    else
+        ys.rows_q4_k(m.w, a.xt, a.sx4, [], nb, j.r0, j.r1)
+    ys
+
+## The products of `ms` (all with the input `a`) as `par` tasks of about `step` rows; one list of floats a matrix.
+fn products(ms List[Mat], a Act, step int) List[List[float]]
+    mut jobs := List[Job]()
+    for i in 0..ms.len()
+        mut r := 0
+        while r < ms[i].rows
+            jobs.push(Job(m: i, r0: r, r1: (r + step).min(ms[i].rows)))
+            r += step
+    parts := [run_job(ms, a, j) par for j in jobs]
+    mut out := [List[float]() for _i in 0..ms.len()]
+    for i in 0..jobs.len()
+        out[jobs[i].m].extend(parts[i])
+    out
+
+fn attend(q List[float], kc bytes, vc bytes) List[float]
+    mut out := List[float]()
+    for h in 0..2
+        mut sc := List[float]()
+        sc.scores_f16(q, 6 * h * 128, 6, kc, 256 * h, 512, 128, CTX, 0.088)
+        sc.softmax_rows(CTX)
+        mut o := [0.0 for _i in 0..6 * 128]
+        o.mix_f16(sc, 0, CTX, 6, vc, 2 * 128 * CTX * h, CTX)
+        out.extend(o)
+    out
+
+fn add(mut x List[float], y List[float])
+    for i in 0..x.len()
+        x[i] = fin(x[i] + 0.001 * y[i])
+
+## One token: every layer, then the output head; returns the time of the head in ns too.
+fn token(
+    ls List[Layer],
+    head Mat,
+    mut x List[float],
+    nw List[float],
+    kc bytes,
+    vc bytes,
+    cs List[float],
+    sn List[float],
+    planes int,
+    step int,
+) int
+    for l in ls
+        h := x.rms_norm(nw, 0.000001)
+        a := quant(h, planes)
+        qkv := products([l.q, l.k, l.v], a, step)
+        mut q := qkv[0]
+        mut k := qkv[1]
+        q.rope(12, 128, cs, sn)
+        k.rope(2, 128, cs, sn)
+        att := attend(q, kc, vc)
+        o := products([l.o], quant(att, planes), step)
+        add(mut x, o[0])
+        h2 := x.rms_norm(nw, 0.000001)
+        gu := products([l.gate, l.up], quant(h2, planes), step)
+        act := gu[0].silu_mul(gu[1], 0, FFN)
+        d := products([l.down], quant(act, planes), step)
+        add(mut x, d[0])
+    t0 := time.mono_ns()
+    hf := x.rms_norm(nw, 0.000001)
+    lg := products([head], quant(hf, planes), 4 * step)
+    mut best := 0
+    for i in 0..lg[0].len()
+        if lg[0][i] > lg[0][best]
+            best = i
+    x[0] = x[0] + best.to_float() * 1.0e-9
+    time.mono_ns() - t0
+
+fn main()
+    tokens := (env.args().get(1) else "20").to_int() else 20
+    step := (env.args().get(2) else "128").to_int() else 128
+    t0 := time.mono_ns()
+    p4 := pool(false)
+    p6 := pool(true)
+    mut ls := List[Layer]()
+    mut bytes_read := 0
+    for i in 0..LAYERS
+        mb := more_bits(i)
+        s := 10 * i
+        l := Layer(
+            q: mat(p4, p6, DIM, DIM, false, s),
+            k: mat(p4, p6, 256, DIM, false, s + 1),
+            v: mat(p4, p6, 256, DIM, mb, s + 2),
+            o: mat(p4, p6, DIM, DIM, false, s + 3),
+            gate: mat(p4, p6, FFN, DIM, false, s + 4),
+            up: mat(p4, p6, FFN, DIM, false, s + 5),
+            down: mat(p4, p6, DIM, FFN, mb, s + 6),
+        )
+        for m in [l.q, l.k, l.v, l.o, l.gate, l.up, l.down]
+            bytes_read += m.w.len()
+        ls.push(l)
+    head := mat(p4, p6, VOCAB, DIM, true, 999)
+    bytes_read += head.w.len()
+    nw := [1.0 for _i in 0..DIM]
+    kc := halves(512 * 2 * 128, 1)
+    vc := halves(2 * 128 * CTX * 2, 2)
+    cs := fl(64, 2)
+    sn := fl(64, 9)
+    print("weights {bytes_read / 1048576} MiB read a token, built in {(time.mono_ns() - t0) / 1000000} ms; rows a task {step}; fused K-quant rows: {bytes.rows_fused()}")
+    for mode in [1, 3]
+        mut x := fl(DIM, 3)
+        for _w in 0..3
+            _ := token(ls, head, mut x, nw, kc, vc, cs, sn, mode, step)
+        mut ts := List[int]()
+        mut hs := List[int]()
+        for _t in 0..tokens
+            s := time.mono_ns()
+            hd := token(ls, head, mut x, nw, kc, vc, cs, sn, mode, step)
+            ts.push(time.mono_ns() - s)
+            hs.push(hd)
+        ts.sort()
+        hs.sort()
+        med := ts[ts.len() / 2]
+        name := if mode == 1 then "act8 " else "exact"
+        print("{name}: median {med / 1000} us a token = {(10000000000000 / med).to_float() / 10000.0} tok/s; best {ts[0] / 1000} us; head median {hs[hs.len() / 2] / 1000} us; {bytes_read * 1000 / med} MB/s")
