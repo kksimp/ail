@@ -104,6 +104,12 @@ STACKS_SLOT := 22
 STACK_WORKERS := 64
 STACK_SLOT_SZ := 8388608
 STACK_KEEP := 1048576
+## The runtime global holding the task pool (`rt.TASKS`) and the offset in the pool of the main stack's real
+## limit (`rt.P_MAINLIM`, 0 until the runtime sets it): when the runtime has put the worker stacks above the
+## main stack it raises `STACK_LIMIT` so that every thread's check reaches the slow path, and the main thread
+## then measures itself against this word (err.trap.1, #1741).
+TASKS_SLOT := 16
+P_MAINLIM := 768
 
 struct Gen
     a Asm
@@ -2038,11 +2044,23 @@ fn Gen.gen_stubs(mut self)
             self.a.alu_rr("sub", S0, S0, S1)
             self.a.mov_ri(S1, STACK_WORKERS * STACK_SLOT_SZ)
             self.a.cmp_rr(S0, S1)
-            self.a.b_cond(HS, trap)
+            outside := self.a.label()
+            self.a.b_cond(HS, outside)
             self.a.mov_ri(S1, STACK_SLOT_SZ - 1)
             self.a.alu_rr("and", S0, S0, S1)
             self.a.mov_ri(S1, STACK_KEEP)
             self.a.cmp_rr(S0, S1)
+            self.a.b_cond(HS, s.back)
+            self.a.b(trap)
+            # Not on a worker's stack: the main thread, past the limit the runtime gave the check, goes on
+            # while it is above its own real limit; no such limit set, or below it, traps.
+            self.a.bind(outside)
+            self.a.adr_sym(S1, "globals")
+            self.a.ldr(S1, S1, 8 * TASKS_SLOT)
+            self.a.cbz(S1, trap)
+            self.a.ldr(S1, S1, P_MAINLIM)
+            self.a.cbz(S1, trap)
+            self.a.cmp_sp(S1)
             self.a.b_cond(HS, s.back)
             self.a.bind(trap)
         mut moves := List[Move]()

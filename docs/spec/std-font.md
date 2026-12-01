@@ -127,6 +127,24 @@ fn main() ! font.FontError
     print(f.axis_label(f.axes[0]))   # Weight
 ```
 
+**std.font.11** — `font.measure_runs(names, files, runs) List[float]` is the widths of `std.app`
+`Measure` runs (`std.app.13`) in points without a host: run `i` is `measure(text, size)`
+(`std.font.8`) in the font file `files[k]` for the first `k` with `names[k] == runs[i].font`.
+`names` and `files` have the same length (else it traps, `contract.req.1`); a run whose font is not in
+`names`, or whose file does not parse, measures `-1.0`. `bold` and `italic` do not change a font:
+give the file of the face wanted. The result is what `App.measured` takes, so a test, a headless
+render or a PDF lays out on the font's own advances. A host shapes (ligatures, marks, fallback
+fonts), so its widths can differ. *(ADR 1434)*
+
+```ail norun rules=std.font.11
+use std.app
+
+fn main()
+    lora := fs.read_bytes("tests/fonts/lora-ascii.ttf") else b""
+    run := app.Measure(text: "AVA Test", font: "web:lora", size: 16.0, bold: false, italic: false)
+    print(font.measure_runs(["web:lora"], [lora], [run]))   # [65.088]
+```
+
 ## Not in this module
 
 Outlines and rasterizing (`std.ui` has a TrueType rasterizer), WOFF 2, `gvar` (a variable font

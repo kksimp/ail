@@ -1,0 +1,460 @@
+## `rt.vec_rows4_h1`, `_h3`, `_b1`, `_b3` and `rt.vec_rows4k_*` on ARM64 (type.bytes.32, kksimp/ail#1884, #1885, #1799): the
+## `sdot` forms of the x86-64 kernels of compiler/x64/kernels_rows4.ail, with the same words of `blk`, the same order of every
+## multiply and add, and the same results bit for bit. The AIL bodies `rows4_def` and `rows4k_def` in
+## compiler/rt/native/rows.ail are their definitions (the words of `blk` are described there). They are called where
+## `rows4_ok()` says so: the CPU has `sdot` (ARMv8.2-A dot product, `dp_ok`). Each multiply and add of the fold is one `fmul`
+## or `fadd` on `v.2d` (never fused), in the order of the definition, so each lane is the scalar chain.
+##
+## One token (`rows4_kernel`): per group of `g` bytes (a multiple of 32) and 32-byte step, the four rows' weights are loaded
+## (`ldp`) and split once (`and`, `ushr`, twice) and dotted (`sdot`) against the activations of each plane (four `q` a plane,
+## loaded once for the four rows), into one word accumulator a row and plane; `addp` three times makes a plane's four row sums
+## one register, lane `r` row `r`. Three planes are widened and joined as `s0 + (s1 << 8) + (s2 << 16)` (`sxtl`, `sshll #8`,
+## `sshll #16`, `add`) and the sums made doubles (`scvtf v.2d`), rows 0 and 1 in one register, rows 2 and 3 in another. The
+## scales and biases of four groups and four rows are read in place (half precision, `fcvtl`, or bfloat16, `shll #16`),
+## transposed (`trn1`, `trn2`, `zip1`, `zip2`), widened (`fcvtl`, `fcvtl2`) and kept on the stack. `sx`, `cx` and `xs` of a
+## group are loaded into both lanes (`ld1r`).
+## x0 = blk, x1 to x4 the weights of rows 0 to 3, x5 and x6 the low and high columns of plane 0 (x7, x8 plane 1, x9, x10
+## plane 2), x11 the steps left in a group (scratch outside), x12 the groups left in a batch, x13 the batches left, x14 the
+## batch's stack slot of the group, x15 `sx`, x16 `cx`, x17 `xs`. v0 to v11 the accumulators (plane `p`, row `r` in
+## v`4p + r`), v13 and v14 the floats of rows 0 and 1 and of rows 2 and 3, v15 the nibble mask, v16 to v19 a row's nibbles,
+## v20 to v31 the activations (plane `p` from v`20 + 4p`). Stack: 0 the scales (four groups of 32 bytes), 128 the biases,
+## 256 the scales of the next batch.
+use codegen
+
+pub fn is_rows4_kernel(name str) bool
+    name == "rt.vec_rows4_h1"
+        or name == "rt.vec_rows4_h3"
+        or name == "rt.vec_rows4_b1"
+        or name == "rt.vec_rows4_b3"
+        or name == "rt.vec_rows4_ok"
+        or rows4k_shape(name) >= 0
+
+## `100 * b + 10 * planes + y` for the lanes kernel `name` (`b` 1 for bfloat16 scales; `y` the 8-lane vectors of a step, as
+## the x86-64 names count them), or -1 for another name.
+fn rows4k_shape(name str) int
+    for b in 0..2
+        for py in [11, 12, 31, 32, 33]
+            if name == "rt.vec_rows4k_{if b == 1 then "b" else "h"}{py}"
+                return 100 * b + py
+    -1
+
+pub fn gen_rows4_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_rows4_h1" => rows4_kernel(mut a, false, 1)
+        "rt.vec_rows4_h3" => rows4_kernel(mut a, false, 3)
+        "rt.vec_rows4_b1" => rows4_kernel(mut a, true, 1)
+        "rt.vec_rows4_b3" => rows4_kernel(mut a, true, 3)
+        "rt.vec_rows4_ok" => rows4_yes(mut a)
+        _ => rows4k_kernel(
+            mut a,
+            rows4k_shape(name) >= 100,
+            rows4k_shape(name) / 10 % 10,
+            rows4k_shape(name) % 10,
+        )
+
+## `rt.vec_rows4_ok() int`: 1, the kernels above are assembled here.
+fn rows4_yes(mut a Asm)
+    a.mov_ri(0, 1)
+    a.ret()
+
+## The scales (or biases) of four groups of four rows, from x11 (row 0; row `r` at `x11 + r * x12`), widened to doubles on
+## the stack at `off`: group `h` of the batch at `off + 32 h`, rows 0 and 1 in the first `q`, rows 2 and 3 in the second.
+## x11 and v16 to v23 are scratch.
+fn r4_scales(mut a Asm, brain bool, off int)
+    a.ldr_d(16, 11, 0)
+    for r in 1..4
+        a.alu_rr("add", 11, 11, 12)
+        a.ldr_d(16 + r, 11, 0)
+    for r in 0..4
+        if brain
+            a.vshll16(16 + r, 16 + r)
+        else
+            a.vcvtl_h(16 + r, 16 + r)
+    a.vtrn1_4s(20, 16, 17)
+    a.vtrn2_4s(21, 16, 17)
+    a.vtrn1_4s(22, 18, 19)
+    a.vtrn2_4s(23, 18, 19)
+    a.vzip1_2d(16, 20, 22)
+    a.vzip1_2d(17, 21, 23)
+    a.vzip2_2d(18, 20, 22)
+    a.vzip2_2d(19, 21, 23)
+    for h in 0..4
+        a.vcvtl(20, 16 + h)
+        a.vcvtl2(21, 16 + h)
+        a.stp_q(20, 21, SP, off + 32 * h)
+
+## Four rows' scales and biases of a batch of four groups onto the stack (0 and 128), from the scales at `[sp + cur]`, which
+## moves on by 8 (four groups of 2 bytes). x11, x12 and x14 are scratch.
+fn r4_batch(mut a Asm, brain bool, cur int)
+    a.ldr(12, 0, 104)
+    a.ldr(11, SP, cur)
+    r4_scales(mut a, brain, 0)
+    a.ldr(11, SP, cur)
+    a.ldr(14, 0, 56)
+    a.alu_rr("add", 11, 11, 14)
+    r4_scales(mut a, brain, 128)
+    a.ldr(11, SP, cur)
+    a.alu_ri("add", 11, 11, 8)
+    a.str(11, SP, cur)
+
+## The end of a block of four rows: `blk[0]` (the weights) moves on by `4 * rb`, `blk[48]` (the scales) by `4 * blk[104]`,
+## and back to `top` while `blk[16]` (decremented) is not 0. x11 and x12 are scratch.
+fn r4_next_quad(mut a Asm, top int)
+    a.ldr(11, 0, 0)
+    a.ldr(12, 0, 40)
+    a.add_lsl(11, 11, 12, 2)
+    a.str(11, 0, 0)
+    a.ldr(11, 0, 48)
+    a.ldr(12, 0, 104)
+    a.add_lsl(11, 11, 12, 2)
+    a.str(11, 0, 48)
+    a.ldr(11, 0, 16)
+    a.alu_ri("subs", 11, 11, 1)
+    a.str(11, 0, 16)
+    a.b_cond(NE, top)
+
+## x1 to x4: the weights of the four rows from `blk[0]`, `rb` apart. x11 scratch.
+fn r4_rows(mut a Asm)
+    a.ldr(1, 0, 0)
+    a.ldr(11, 0, 40)
+    a.alu_rr("add", 2, 1, 11)
+    a.alu_rr("add", 3, 2, 11)
+    a.alu_rr("add", 4, 3, 11)
+
+fn rows4_kernel(mut a Asm, brain bool, planes int)
+    a.alu_ri("sub", SP, SP, 272)
+    a.vmovi_0f(15)
+    quad := a.label()
+    batch := a.label()
+    group := a.label()
+    step := a.label()
+    a.bind(quad)
+    r4_rows(mut a)
+    a.ldr(5, 0, 8)
+    a.ldr(12, 0, 32)
+    a.alu_rr("add", 6, 5, 12)
+    if planes == 3
+        a.ldr(11, 0, 96)
+        a.alu_rr("add", 7, 5, 11)
+        a.alu_rr("add", 8, 6, 11)
+        a.alu_rr("add", 9, 7, 11)
+        a.alu_rr("add", 10, 8, 11)
+    a.ldr(15, 0, 64)
+    if planes == 1
+        a.ldr(16, 0, 72)
+    a.ldr(17, 0, 80)
+    a.ldr(11, 0, 48)
+    a.str(11, SP, 256)
+    a.ldr(13, 0, 24)
+    a.shift_ri("lsr", 13, 13, 2)
+    a.vzero(13)
+    a.vzero(14)
+    a.bind(batch)
+    r4_batch(mut a, brain, 256)
+    a.alu_ri("add", 14, SP, 0)
+    a.mov_ri(12, 4)
+    a.bind(group)
+    for q in 0..4 * planes
+        a.vzero(q)
+    a.ldr(11, 0, 32)
+    a.shift_ri("lsr", 11, 11, 5)
+    a.bind(step)
+    for p in 0..planes
+        a.ldp_q_post(20 + 4 * p, 21 + 4 * p, 5 + 2 * p, 32)
+        a.ldp_q_post(22 + 4 * p, 23 + 4 * p, 6 + 2 * p, 32)
+    for r in 0..4
+        a.ldp_q_post(16, 17, 1 + r, 32)
+        a.vand(18, 16, 15)
+        a.vushr16b(16, 16, 4)
+        a.vand(19, 17, 15)
+        a.vushr16b(17, 17, 4)
+        for p in 0..planes
+            acc := 4 * p + r
+            a.lsdot(acc, 18, 20 + 4 * p)
+            a.lsdot(acc, 19, 21 + 4 * p)
+            a.lsdot(acc, 16, 22 + 4 * p)
+            a.lsdot(acc, 17, 23 + 4 * p)
+    a.alu_ri("subs", 11, 11, 1)
+    a.b_cond(NE, step)
+    # The high columns of the group are behind; the next group's low ones follow them.
+    a.ldr(11, 0, 32)
+    for p in 0..planes
+        a.alu_rr("add", 5 + 2 * p, 5 + 2 * p, 11)
+        a.alu_rr("add", 6 + 2 * p, 6 + 2 * p, 11)
+    for p in 0..planes
+        b := 4 * p
+        a.vaddp4s(b, b, b + 1)
+        a.vaddp4s(b + 2, b + 2, b + 3)
+        a.vaddp4s(b, b, b + 2)
+    # v1 = rows 0 and 1, v2 = rows 2 and 3, as doubles.
+    a.vsxtl2d(1, 0)
+    a.vsxtl2d_hi(2, 0)
+    if planes == 3
+        for p in 1..3
+            a.vsshll2d(3, 4 * p, 8 * p)
+            a.vsshll2d_hi(5, 4 * p, 8 * p)
+            a.vadd2d(1, 1, 3)
+            a.vadd2d(2, 2, 5)
+    a.vscvtf2d(1, 1)
+    a.vscvtf2d(2, 2)
+    a.ld1r2d_post(3, 15)
+    if planes == 1
+        a.ld1r2d_post(4, 16)
+    a.ld1r2d_post(5, 17)
+    a.ldp_q(6, 7, 14, 128)
+    a.ldp_q_post(16, 17, 14, 32)
+    if planes == 1
+        # s * (sx * v + cx)
+        a.vop("fmul", 1, 3, 1)
+        a.vop("fmul", 2, 3, 2)
+        a.vop("fadd", 1, 1, 4)
+        a.vop("fadd", 2, 2, 4)
+        a.vop("fmul", 1, 16, 1)
+        a.vop("fmul", 2, 17, 2)
+    else
+        # (s * sx) * v
+        a.vop("fmul", 16, 16, 3)
+        a.vop("fmul", 17, 17, 3)
+        a.vop("fmul", 1, 16, 1)
+        a.vop("fmul", 2, 17, 2)
+    # + z * xs, then acc = acc + term.
+    a.vop("fmul", 6, 6, 5)
+    a.vop("fmul", 7, 7, 5)
+    a.vop("fadd", 1, 1, 6)
+    a.vop("fadd", 2, 2, 7)
+    a.vop("fadd", 13, 13, 1)
+    a.vop("fadd", 14, 14, 2)
+    a.alu_ri("subs", 12, 12, 1)
+    a.b_cond(NE, group)
+    a.alu_ri("subs", 13, 13, 1)
+    a.b_cond(NE, batch)
+    a.ldr(11, 0, 88)
+    a.stp_q(13, 14, 11, 0)
+    a.alu_ri("add", 11, 11, 32)
+    a.str(11, 0, 88)
+    r4_next_quad(mut a, quad)
+    a.alu_ri("add", SP, SP, 272)
+    a.ret()
+
+## The stack of `rows4k_kernel`: the scales and biases of a batch (as `rows4_kernel`), the word sums of a group (128 bytes a
+## row: at most 24 lanes), the floats of the four rows' tokens (128 bytes a row: at most 16 tokens), and the counters.
+K_D := 256
+K_A := 768
+K_BATCHES := 1280
+K_SCUR := 1288
+K_FRAME := 1296
+
+## Two `q` from `[xn + off]`: `ldp` where the offset fits, else two `ldr`.
+fn r4_ldq2(mut a Asm, t int, n int, off int)
+    if off <= 1008
+        a.ldp_q(t, t + 1, n, off)
+    else
+        a.ldr_q(t, n, off)
+        a.ldr_q(t + 1, n, off + 16)
+
+## `rt.vec_rows4k_*(blk)` (kksimp/ail#1799; the definition is `rows4k_def` in compiler/rt/native/rows.ail, the x86-64 form in
+## compiler/x64/kernels_rows4.ail): `rows_u4i8` for the `t` tokens of `block_i8_lanes`, four rows at a time. A step of the
+## lanes is `8 * y` lanes of 4 bytes, `2 y` registers. Per 16 bytes of a row's weights the row is split once (`and`, `ushr`)
+## and each word of the low and the high nibbles (4 weights) is dotted against a step's lanes with `sdot` by element, so
+## each lane's word is the exact sum of its plane: no horizontal sums. With `y` up to 2 the four rows go together (the
+## accumulators of row `r` from v`2 y r`); with 3 two rows at a time, the lanes read twice. A group's sums are stored, and per
+## row and block of four tokens the fold runs on two `v.2d`: three planes widened and joined in integers (`sxtl`,
+## `sshll #8`, `sshll #16`, `add`), then `scvtf`; the term `(s * sx) * v + z * xs` (three planes) or `s * (sx * v + cx) + z *
+## xs`, each a separate `fmul` or `fadd` in that order, added to the token's float on the stack.
+## x0 = blk, x1 to x4 the weights of rows 0 to 3, x5 the lanes, x6 the lanes of the group, x7 the 32-byte chunks left in a
+## group, x8 the groups left in a batch, x9 the factors of the group, x10 the batch's stack slot of the group, x11 to x17
+## scratch (in the fold: x11 the sums of a block, x12 its floats, x13 its factors, x14 the blocks left, x15 and x16 the
+## sums of planes 1 and 2, x17 their distance). v31 the nibble mask; the lanes of a step in v16 to v21, a row's nibbles in
+## v`22 + 2 r` (low) and v`23 + 2 r` (high).
+fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
+    nq := 2 * y
+    a.alu_ri("sub", SP, SP, K_FRAME)
+    quad := a.label()
+    batch := a.label()
+    group := a.label()
+    a.bind(quad)
+    a.vzero(0)
+    a.alu_ri("add", 11, SP, K_A)
+    for i in 0..16
+        a.stp_q(0, 0, 11, 32 * i)
+    r4_rows(mut a)
+    a.ldr(5, 0, 8)
+    a.ldr(9, 0, 64)
+    a.ldr(11, 0, 48)
+    a.str(11, SP, K_SCUR)
+    a.ldr(11, 0, 24)
+    a.shift_ri("lsr", 11, 11, 2)
+    a.str(11, SP, K_BATCHES)
+    a.bind(batch)
+    r4_batch(mut a, brain, K_SCUR)
+    a.alu_ri("add", 10, SP, 0)
+    a.mov_ri(8, 4)
+    a.bind(group)
+    a.vmovi_0f(31)
+    a.alu_ri("add", 6, 5, 0)
+    # Lanes past the last token's are zeros: where the tokens' planes fill at most `nq - 1` registers of a step, the last
+    # one is not read (`t * planes` lanes, 4 a register).
+    fewer := a.label()
+    folded := a.label()
+    a.ldr(11, 0, 96)
+    if planes == 3
+        a.add_lsl(11, 11, 11, 1)
+    a.cmp_ri(11, 4 * (nq - 1))
+    a.b_cond(LS, fewer)
+    rows4k_passes(mut a, nq, nq)
+    a.b(folded)
+    a.bind(fewer)
+    rows4k_passes(mut a, nq - 1, nq)
+    a.bind(folded)
+    rows4k_fold(mut a, planes)
+    a.ldr(11, 0, 136)
+    a.alu_rr("add", 9, 9, 11)
+    a.alu_ri("subs", 8, 8, 1)
+    a.b_cond(NE, group)
+    a.ldr(11, SP, K_BATCHES)
+    a.alu_ri("subs", 11, 11, 1)
+    a.str(11, SP, K_BATCHES)
+    a.b_cond(NE, batch)
+    # The tokens of the four rows out, one row after the other.
+    a.ldr(12, 0, 88)
+    for r in 0..4
+        a.alu_ri("add", 11, SP, K_A + 128 * r)
+        a.ldr(14, 0, 96)
+        cp := a.label()
+        a.bind(cp)
+        a.ldr_d(0, 11, 0)
+        a.str_d(0, 12, 0)
+        a.alu_ri("add", 11, 11, 8)
+        a.alu_ri("add", 12, 12, 8)
+        a.alu_ri("subs", 14, 14, 1)
+        a.b_cond(NE, cp)
+    a.str(12, 0, 88)
+    r4_next_quad(mut a, quad)
+    a.alu_ri("add", SP, SP, K_FRAME)
+    a.ret()
+
+## The passes of a group reading `nq` of the `sq` registers of lanes of a step: the four rows together up to 4, else two at a
+## time.
+fn rows4k_passes(mut a Asm, nq int, sq int)
+    per := if nq <= 4 then 4 else 2
+    for pass in 0..4 / per
+        rows4k_pass(mut a, nq, sq, pass * per, per, pass > 0)
+
+## One pass of a group over the rows `r0` to `r0 + per - 1`: the accumulators zeroed, the chunks of the group, the sums stored
+## at `K_D + 128 r`. `again`: the lanes start over from the group's (x6).
+fn rows4k_pass(mut a Asm, nq int, sq int, r0 int, per int, again bool)
+    if again
+        a.alu_ri("add", 5, 6, 0)
+    for q in 0..per * nq
+        a.vzero(q)
+    a.ldr(7, 0, 32)
+    a.shift_ri("lsr", 7, 7, 5)
+    chunk := a.label()
+    a.bind(chunk)
+    for half in 0..2
+        for i in 0..per
+            lo := 22 + 2 * i
+            a.ldr_q_post(lo, 1 + r0 + i)
+            a.vushr16b(lo + 1, lo, 4)
+            a.vand(lo, lo, 31)
+        # Steps `4 half + e` (low nibbles, word `e` of this half) and `8 + 4 half + e` (high nibbles).
+        for hi in 0..2
+            for e in 0..4
+                st := 8 * hi + 4 * half + e
+                for k in 0..nq / 2
+                    r4_ldq2(mut a, 16 + 2 * k, 5, st * 16 * sq + 32 * k)
+                if nq % 2 == 1
+                    a.ldr_q(15 + nq, 5, st * 16 * sq + 16 * (nq - 1))
+                for i in 0..per
+                    for u in 0..nq
+                        a.vsdot_elem(i * nq + u, 16 + u, 22 + 2 * i + hi, e)
+    a.alu_ri("add", 5, 5, 256 * sq)
+    a.alu_ri("subs", 7, 7, 1)
+    a.b_cond(NE, chunk)
+    a.alu_ri("add", 11, SP, K_D)
+    for i in 0..per
+        for u in 0..nq
+            a.str_q(i * nq + u, 11, 128 * (r0 + i) + 16 * u)
+
+## The fold of a group (see `rows4k_kernel`): per block of four tokens its factors, then the four rows.
+fn rows4k_fold(mut a Asm, planes int)
+    # The group's scales (v24 to v27) and biases (v28 to v31) of the four rows, each in both lanes.
+    a.ldp_q(16, 17, 10, 0)
+    a.ldp_q(18, 19, 10, 128)
+    a.alu_ri("add", 10, 10, 32)
+    for k in 0..2
+        a.vdup(24 + 2 * k, 16 + k)
+        a.vdup_hi(25 + 2 * k, 16 + k)
+        a.vdup(28 + 2 * k, 18 + k)
+        a.vdup_hi(29 + 2 * k, 18 + k)
+    a.alu_ri("add", 11, SP, K_D)
+    a.alu_ri("add", 12, SP, K_A)
+    a.alu_ri("add", 13, 9, 0)
+    a.ldr(14, 0, 112)
+    a.mov_ri(17, 16)
+    top := a.label()
+    a.bind(top)
+    a.ldp_q(0, 1, 13, 0)
+    a.ldp_q(4, 5, 13, 64)
+    if planes == 3
+        # The last block has `blk[120] / 4` tokens: its planes are that many lanes apart.
+        skip := a.label()
+        a.cmp_ri(14, 1)
+        a.b_cond(NE, skip)
+        a.ldr(17, 0, 120)
+        a.bind(skip)
+        a.alu_rr("add", 15, 11, 17)
+        a.alu_rr("add", 16, 15, 17)
+        for r in 0..4
+            a.ldr_q(6, 11, 128 * r)
+            a.ldr_q(7, 15, 128 * r)
+            a.ldr_q(8, 16, 128 * r)
+            a.vsxtl2d(9, 6)
+            a.vsxtl2d_hi(10, 6)
+            a.vsshll2d(11, 7, 8)
+            a.vsshll2d_hi(12, 7, 8)
+            a.vadd2d(9, 9, 11)
+            a.vadd2d(10, 10, 12)
+            a.vsshll2d(11, 8, 16)
+            a.vsshll2d_hi(12, 8, 16)
+            a.vadd2d(9, 9, 11)
+            a.vadd2d(10, 10, 12)
+            a.vscvtf2d(9, 9)
+            a.vscvtf2d(10, 10)
+            a.vop("fmul", 11, 24 + r, 0)
+            a.vop("fmul", 12, 24 + r, 1)
+            a.vop("fmul", 9, 11, 9)
+            a.vop("fmul", 10, 12, 10)
+            r4k_add(mut a, r)
+        a.alu_ri("add", 11, 11, 48)
+    else
+        a.ldp_q(2, 3, 13, 32)
+        for r in 0..4
+            a.ldr_q(6, 11, 128 * r)
+            a.vsxtl2d(9, 6)
+            a.vsxtl2d_hi(10, 6)
+            a.vscvtf2d(9, 9)
+            a.vscvtf2d(10, 10)
+            a.vop("fmul", 9, 0, 9)
+            a.vop("fmul", 10, 1, 10)
+            a.vop("fadd", 9, 9, 2)
+            a.vop("fadd", 10, 10, 3)
+            a.vop("fmul", 9, 24 + r, 9)
+            a.vop("fmul", 10, 24 + r, 10)
+            r4k_add(mut a, r)
+        a.alu_ri("add", 11, 11, 16)
+    a.alu_ri("add", 12, 12, 32)
+    a.alu_ri("add", 13, 13, 96)
+    a.alu_ri("subs", 14, 14, 1)
+    a.b_cond(NE, top)
+
+## Row `r` of a block: `term = v9:v10 + z * xs`, then the four tokens' floats at `[x12 + 128 r]` gain it.
+fn r4k_add(mut a Asm, r int)
+    a.vop("fmul", 11, 28 + r, 4)
+    a.vop("fmul", 12, 28 + r, 5)
+    a.vop("fadd", 9, 9, 11)
+    a.vop("fadd", 10, 10, 12)
+    a.ldp_q(13, 14, 12, 128 * r)
+    a.vop("fadd", 13, 13, 9)
+    a.vop("fadd", 14, 14, 10)
+    a.stp_q(13, 14, 12, 128 * r)

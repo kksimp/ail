@@ -1199,6 +1199,8 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1436](1436-derive-generated-constants.md) | A derive generator may write a top-level constant (amends `ct.gen.1`) *(delegated)* | Accepted | 2026-12-01 |
 | [1420](1420-enum-variant-field-default.md) | A variant without fields is a struct field default (amends `type.struct.8`) *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
+| [1438](1438-std-gpu-token-decoder.md) | `std.gpu.token`: a decode token in one command buffer (std.gpu.45 to std.gpu.49) *(delegated)* | Accepted | 2026-12-01 |
+| [1427](1427-one-digit-pack-correction.md) | The one-digit activation pack carries a rounding correction (std.gpu.44) *(delegated)* | Accepted | 2026-12-01 |
 | [1424](1424-struct-fields-in-enum-objects.md) | Native enums: a variant field that is a struct of numbers and texts is stored in the enum object, not as a pointer to its own block *(delegated)* | Accepted | 2026-12-01 |
 | [1423](1423-empty-lists-share-an-element-block.md) | Native lists: an empty list shares an element block with no room instead of allocating one, so `[]` is one heap block *(delegated)* | Accepted | 2026-11-30 |
 | [1426](1426-byte-dot-loops.md) | Byte dot loops (`s += a.u8(i) * b.i8(i)`) run as one `rt.bytes_dot` call behind exact-trap guards (native.vec.9) *(delegated)* | Accepted | 2026-11-30 |
@@ -1207,8 +1209,8 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1422](1422-regex-line-terminator-flag.md) | `(?l)`: JavaScript line terminators in `std.regex` (`std.regex.30`) *(delegated)* | Accepted | 2026-11-30 |
 | [1431](1431-float-tanh-erf.md) | `x.tanh()` and `x.erf()` on `float`, fdlibm ports, experimental (type.num.21) *(delegated)* | Accepted | 2026-12-01 |
 | [1433](1433-avif-decoder-av1-intra.md) | An AV1 intra-frame decoder for `std.image.avif`; tables generated from the AV1 specification *(delegated)* | Accepted | 2026-12-01 |
-| [1427](1427-one-digit-pack-correction.md) | The one-digit activation pack carries a rounding correction (std.gpu.44) *(delegated)* | Accepted | 2026-12-01 |
 | [1425](1425-enum-variant-in-header.md) | Native enums: the variant index of an enum of up to 128 variants lives in the object's header word, so a one-field variant is 16 bytes, not 32 *(delegated)* | Accepted | 2026-12-01 |
 | [1430](1430-nibble-dot-loops.md) | Packed 4-bit dot loops run as one `dot_u4i8` kernel call (native.vec.10) *(delegated)* | Accepted | 2026-12-01 |
 | [1429](1429-time-context-switches.md) | `time.voluntary_switches` and `time.involuntary_switches` (`std.time.6`) *(delegated)* | Accepted | 2026-12-01 |
 | [1432](1432-vector-tanh-erf.md) | `tanh` and `erf` in vector lanes, bit-exact (native.vec.11) *(delegated)* | Accepted | 2026-12-01 |
+| [1437](1437-fused-rows-and-token-lanes.md) | Fused `rows_u4i8` kernels, the lanes of several tokens, assembled packing (type.bytes.51-52; amends 1389) *(delegated)* | Accepted | 2026-12-01 |

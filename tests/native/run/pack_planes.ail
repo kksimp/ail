@@ -1,0 +1,109 @@
+# kksimp/ail#1887, type.bytes.49: `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` give the bytes and numbers of the loops a
+# caller writes for the packing of std.gpu.17 and std.gpu.20 (three digit planes, or one byte a group), bit for bit: groups
+# of a multiple of 16 inputs through the assembled kernels where there are some (compiler/x64/kernels_pack.ail), the
+# others through the definition.
+
+fn floats(n int, seed int, mode int) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        u := ((x >> 33) & 1048575).to_float() / 1048576.0 - 0.5
+        if mode == 0
+            out.push(u * 3.7)
+        elif mode == 1
+            # Halves after scaling and whole groups of zeros.
+            out.push(if (i / 32) % 3 == 0 then 0.0 else ((x >> 40) & 15).to_float() * 0.5 - 4.0)
+        else
+            out.push(u * 1.0e6 * (if i % 5 == 0 then 1.0e-9 else 1.0))
+    out
+
+fn ref_planes(x List[float], group int, lim int, mut sx List[float]) bytes
+    mut a := List[u8]()
+    mut b := List[u8]()
+    mut c := List[u8]()
+    mut g := 0
+    while g < x.len()
+        mut sa := 0.0
+        for j in g..g + group
+            sa += x[j].abs()
+        s := if sa > 0.0 then sa / lim.to_float() else 1.0
+        inv := 1.0 / s
+        sx.push(s)
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                xi := (x[j] * inv).round().to_int()
+                d0 := ((xi + 128) & 255) - 128
+                r1 := (xi - d0) >> 8
+                d1 := ((r1 + 128) & 255) - 128
+                d2 := (r1 - d1) >> 8
+                a.push((d0 & 255).to_u8())
+                b.push((d1 & 255).to_u8())
+                c.push((d2 & 255).to_u8())
+                j += 2
+        g += group
+    a.extend(b)
+    a.extend(c)
+    bytes.from_list(a)
+
+fn ref_i8(x List[float], group int, mut sx List[float]) bytes
+    mut a := List[u8]()
+    mut cs := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut mx := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            mx = mx.max(x[j].abs())
+            sum += x[j]
+        s := if mx > 0.0 then mx / 127.0 else 1.0
+        inv := 1.0 / s
+        mut si := 0
+        for odd in 0..2
+            mut j := g + odd
+            while j < g + group
+                xi := (x[j] * inv).round().to_int()
+                si += xi
+                a.push((xi & 255).to_u8())
+                j += 2
+        sx.push(s)
+        cs.push(7.5 * (sum - s * si.to_float()))
+        g += group
+    sx.extend(cs)
+    bytes.from_list(a)
+
+fn main()
+    mut n := 0
+    mut bad := 0
+    for mode in [0, 1, 2]
+        for shape in [
+            [64, 64],
+            [1536, 64],
+            [8960, 64],
+            [96, 32],
+            [24, 8],
+            [2048, 128],
+            [48, 16],
+            [160, 32],
+            [30, 6],
+        ]
+            x := floats(shape[0], 3 + mode, mode)
+            group := shape[1]
+            lim := 33554431 / 15 - group / 2
+            mut s1 := [7.0]
+            mut s2 := List[float]()
+            p1 := s1.pack_planes(x, group)
+            p2 := ref_planes(x, group, lim, mut s2)
+            mut t1 := [7.0, 8.0]
+            mut t2 := List[float]()
+            q1 := t1.pack_i8(x, group)
+            q2 := ref_i8(x, group, mut t2)
+            n += 2
+            if p1 != p2 or s1 != s2
+                bad += 1
+                print("pack_planes differs: mode {mode} n {shape[0]} group {group}")
+            if q1 != q2 or t1 != t2
+                bad += 1
+                print("pack_i8 differs: mode {mode} n {shape[0]} group {group}")
+    print("{n} cases, {bad} differ")

@@ -1,0 +1,368 @@
+## std.gpu.token: a decode token of a 4-bit MLX transformer in one command buffer (ADR 1438, std.gpu.45 to std.gpu.49).
+##
+## The weights, the key and value caches and every scratch buffer stay on the device. A token is the embedded input
+## written to a buffer, one `Device.run_all` of the jobs of every layer, the head and the argmax, and a read of four
+## bytes: no round trip to the CPU between the layers. The jobs are those of the f32 profile (`std.gpu.layer`, fused
+## form, ADR 1369), so a token's numbers are those of the CPU reference in tools/gpu/layer/layer.ail.
+use std.gpu
+use std.gpu.decode
+use std.gpu.layer
+
+## The shape of the model and the choices of the profile. `planes` is 1 (activations packed to one digit, with the
+## rounding correction of std.gpu.44; opt-in) or 3 (exact). `sfmt` is 0 for half-precision scales and biases and 1 for
+## bfloat16, as MLX writes them. `mid` is the middle weight of the 4-bit codes (7.5 for MLX). `maxn` is the number of
+## positions the caches hold.
+pub struct TokenCfg
+    pub dim int
+    pub nh int
+    pub nkv int
+    pub hd int
+    pub ffn int
+    pub layers int
+    pub vocab int
+    pub group int
+    pub maxn int
+    pub planes int
+    pub sfmt int
+    pub eps float
+    pub theta float
+    pub mid float
+
+## Rows of a matrix as the model file holds them: `rows` rows of packed 4-bit weights (`cols / 2` bytes each) with the
+## scale and bias of each group (`rows * cols / group` two-byte numbers each), and the bias of the output (empty for none).
+pub struct QPart
+    pub rows int
+    pub w bytes
+    pub sc bytes
+    pub bi bytes
+    pub bias List[float]
+
+## A matrix on the device: the rows of the parts one after the other (std.gpu.45).
+pub struct QMat
+    pub rows int
+    pub cols int
+    pub w gpu.Buffer
+    pub sc gpu.Buffer
+    pub bi gpu.Buffer
+    pub bias gpu.Buffer
+    pub has_bias bool
+
+## A matrix of `cols` columns made of `parts` stacked (the q, k and v of a layer; its gate and up): the three byte
+## strings of the parts are joined and copied once. A part without a bias in a matrix that has one adds zero.
+pub fn upload_qmat(dev gpu.Device, cols int, parts List[QPart]) QMat ! gpu.GpuError
+    mut w := b""
+    mut sc := b""
+    mut bi := b""
+    mut bias := List[float]()
+    mut rows := 0
+    mut has_b := false
+    for p in parts
+        w = w.concat(p.w)
+        sc = sc.concat(p.sc)
+        bi = bi.concat(p.bi)
+        rows += p.rows
+        if p.bias.len() > 0
+            has_b = true
+    if has_b
+        for p in parts
+            if p.bias.len() > 0
+                bias.extend(p.bias)
+            else
+                bias.extend([0.0 for _r in 0..p.rows])
+    bb := dev.buffer(4 * (if has_b then rows else 2))?
+    if has_b
+        bb.write_f32(bias)
+    QMat(
+        rows: rows,
+        cols: cols,
+        w: dev.upload(w)?,
+        sc: dev.upload(sc)?,
+        bi: dev.upload(bi)?,
+        bias: bb,
+        has_bias: has_b,
+    )
+
+## The numbers as `f32` on the device (the norm weights).
+pub fn upload_f32(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * xs.len().max(2))?
+    b.write_f32(xs)
+    b
+
+## The weights of one layer: the stacked q, k, v and the gate and up matrices, and the two norms.
+pub struct TokenLayer
+    pub qkv QMat
+    pub o QMat
+    pub gu QMat
+    pub down QMat
+    pub ln1 gpu.Buffer
+    pub ln2 gpu.Buffer
+
+## The buffers a packing writes: the digit planes (one buffer for the three, or the first only), the scale of each group,
+## the sum of its inputs and the correction of one digit.
+struct Pack
+    x0 gpu.Buffer
+    x1 gpu.Buffer
+    x2 gpu.Buffer
+    sx gpu.Buffer
+    xs gpu.Buffer
+    cx gpu.Buffer
+
+fn make_pack(dev gpu.Device, cols int, group int, planes int) Pack ! gpu.GpuError
+    x0 := dev.buffer(cols)?
+    groups := (cols / group).max(2)
+    Pack(
+        x0: x0,
+        x1: if planes == 3 then dev.buffer(cols)? else x0,
+        x2: if planes == 3 then dev.buffer(cols)? else x0,
+        sx: dev.buffer(4 * groups)?,
+        xs: dev.buffer(4 * groups)?,
+        cx: dev.buffer(4 * groups)?,
+    )
+
+## The decoder: the weights, the caches and the scratch of the model on one device (std.gpu.46).
+pub struct Decoder
+    pub cfg TokenCfg
+    dev gpu.Device
+    o32 decode.Ops32
+    k32 layer.Kernels32
+    layers List[TokenLayer]
+    kcs List[gpu.Buffer]
+    vcs List[gpu.Buffer]
+    lnf gpu.Buffer
+    head QMat
+    x gpu.Buffer
+    x2 gpu.Buffer
+    qkv gpu.Buffer
+    scratch gpu.Buffer
+    gu gpu.Buffer
+    logits gpu.Buffer
+    tok gpu.Buffer
+    cs gpu.Buffer
+    sn gpu.Buffer
+    pa Pack
+    pb Pack
+
+## Compiles the kernels and makes the caches and scratch for `layers` (one `TokenLayer` for each layer of `cfg`), the final
+## norm `lnf` and the `head` matrix. `dim` and `ffn` are multiples of `group` (16 to 64), `hd` of 4.
+pub fn open_decoder(
+    dev gpu.Device,
+    cfg TokenCfg,
+    layers List[TokenLayer],
+    lnf gpu.Buffer,
+    head QMat,
+) Decoder ! gpu.GpuError
+    assert(layers.len() == cfg.layers, "std.gpu.46: one TokenLayer for each layer of the config")
+    assert(cfg.planes == 1 or cfg.planes == 3, "std.gpu.46: the digits of an activation are 1 or 3")
+    assert(
+        cfg.dim % cfg.group == 0 and cfg.ffn % cfg.group == 0 and cfg.hd % 4 == 0,
+        "std.gpu.46: dim and ffn are multiples of the group and hd of 4",
+    )
+    w := cfg.nkv * cfg.hd
+    mut kcs := List[gpu.Buffer]()
+    mut vcs := List[gpu.Buffer]()
+    for _l in 0..cfg.layers
+        kcs.push(dev.buffer(2 * cfg.maxn * w)?)
+        vcs.push(dev.buffer(2 * cfg.maxn * w)?)
+    nb := (cfg.maxn + 15) / 16
+    half := cfg.hd / 2
+    Decoder(
+        cfg: cfg,
+        dev: dev,
+        o32: decode.open32(dev)?,
+        k32: layer.open32(dev)?,
+        layers: layers,
+        kcs: kcs,
+        vcs: vcs,
+        lnf: lnf,
+        head: head,
+        x: dev.buffer(4 * cfg.dim)?,
+        x2: dev.buffer(4 * cfg.dim)?,
+        qkv: dev.buffer(4 * (cfg.dim + 2 * w))?,
+        scratch: dev.buffer(4 * cfg.nh * (cfg.maxn + cfg.hd * nb))?,
+        gu: dev.buffer(8 * cfg.ffn)?,
+        logits: dev.buffer(4 * cfg.vocab)?,
+        tok: dev.buffer(8)?,
+        cs: dev.buffer(4 * half)?,
+        sn: dev.buffer(4 * half)?,
+        pa: make_pack(dev, cfg.dim, cfg.group, cfg.planes)?,
+        pb: make_pack(dev, cfg.ffn, cfg.group, cfg.planes)?,
+    )
+
+## A product of `m` by the packed input `p` into `out`, plus `res` where `has_res` (std.gpu.47): the fused product of
+## `layer.Kernels32.product` in the layout measured best on the M2 (ADR 1369), its scales and biases of the model's format.
+fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res bool) gpu.Job
+    groups := m.cols / self.cfg.group
+    assert(groups <= 512, "std.gpu.47: a row of at most 512 groups")
+    tpr := if groups <= 32 then 4 else 16
+    rpt := (if groups <= 32 then 8 else 2).min(512 / groups).min(1024 / tpr).max(1)
+    s := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+    j := self.k32.product(
+        [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out],
+        m.rows,
+        groups,
+        if self.cfg.planes == 1 then 1 else 0,
+        m.cols / 2,
+        self.cfg.group / 2,
+        s,
+        tpr,
+        rpt,
+        res,
+        has_res,
+        false,
+    )
+    # The wrapper's constants are for half-precision scales; the format is the ninth.
+    mut cs := j.consts
+    cs[9] = self.cfg.sfmt
+    gpu.Job(p: j.p, bufs: j.bufs, consts: cs, n: j.n, tg: j.tg)
+
+## The jobs of one token at position `pos` (std.gpu.46): every layer, then the head and the argmax. The input is in `x`.
+fn Decoder.jobs(self, pos int) List[gpu.Job]
+    c := self.cfg
+    n := pos + 1
+    eps := c.eps.to_f32()
+    mid := c.mid.to_f32()
+    w := c.nkv * c.hd
+    mut jobs := List[gpu.Job]()
+    for li in 0..c.layers
+        l := self.layers[li]
+        kc := self.kcs[li]
+        vc := self.vcs[li]
+        pa := self.pa
+        pb := self.pb
+        jobs.push(self.k32.rms_pack(
+            self.x,
+            l.ln1,
+            pa.x0,
+            pa.x1,
+            pa.x2,
+            pa.sx,
+            pa.xs,
+            pa.cx,
+            c.dim,
+            eps,
+            1,
+            c.group,
+            c.planes,
+            mid,
+        ))
+        jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
+        jobs.push(self.k32.rope_qkv(
+            self.qkv,
+            self.cs,
+            self.sn,
+            kc,
+            vc,
+            l.qkv.bias,
+            c.nh,
+            c.nkv,
+            c.hd,
+            pos,
+            l.qkv.has_bias,
+        ))
+        jobs.push(
+            self.o32.attn_fast(
+                self.qkv,
+                kc,
+                vc,
+                self.scratch,
+                self.scratch,
+                n,
+                c.nh,
+                c.nkv,
+                c.hd,
+                c.maxn,
+            )[0],
+        )
+        jobs.push(self.k32.attn_softmax16(self.scratch, n, c.nh, c.hd, c.maxn))
+        jobs.push(self.k32.attn_blocks(vc, self.scratch, n, c.nh, c.nkv, c.hd, c.maxn))
+        jobs.push(self.k32.attn_sum_pack(
+            self.scratch,
+            pa.x0,
+            pa.x1,
+            pa.x2,
+            pa.sx,
+            pa.xs,
+            pa.cx,
+            n,
+            c.nh,
+            c.hd,
+            c.maxn,
+            c.group,
+            c.planes,
+            mid,
+        ))
+        jobs.push(self.product(l.o, pa, self.x2, self.x, true))
+        jobs.push(self.k32.rms_pack(
+            self.x2,
+            l.ln2,
+            pa.x0,
+            pa.x1,
+            pa.x2,
+            pa.sx,
+            pa.xs,
+            pa.cx,
+            c.dim,
+            eps,
+            1,
+            c.group,
+            c.planes,
+            mid,
+        ))
+        jobs.push(self.product(l.gu, pa, self.gu, self.gu, false))
+        jobs.push(self.k32.swiglu_pack(
+            self.gu,
+            pb.x0,
+            pb.x1,
+            pb.x2,
+            pb.sx,
+            pb.xs,
+            pb.cx,
+            c.ffn,
+            c.group,
+            c.planes,
+            mid,
+        ))
+        jobs.push(self.product(l.down, pb, self.x, self.x2, true))
+    pa := self.pa
+    jobs.push(self.k32.rms_pack(
+        self.x,
+        self.lnf,
+        pa.x0,
+        pa.x1,
+        pa.x2,
+        pa.sx,
+        pa.xs,
+        pa.cx,
+        c.dim,
+        eps,
+        1,
+        c.group,
+        c.planes,
+        mid,
+    ))
+    jobs.push(self.product(self.head, pa, self.logits, self.logits, false))
+    jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
+    jobs
+
+## The rotation tables of position `pos`: `cos` and `sin` of `pos / theta^(2 i / hd)`, as `f32` (the CPU reference's).
+fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
+    half := c.hd / 2
+    inv := [1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..half]
+    ([(pos.to_float() * f).cos().to_f32().to_float() for f in inv], [(pos.to_float() * f).sin().to_f32().to_float() for f in inv])
+
+## Runs one token: `x` (the `dim` numbers of the embedded input) at position `pos` through every layer, the head and the
+## argmax, in one command buffer, and returns the chosen token (std.gpu.46). The caches hold positions `0 .. pos - 1` from
+## the earlier calls; positions are fed in order, from 0.
+pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
+    assert(pos >= 0 and pos < self.cfg.maxn, "std.gpu.46: the position is inside the caches")
+    assert(x.len() == self.cfg.dim, "std.gpu.46: one input of dim numbers")
+    self.x.write_f32(x)
+    t := rope_tables(self.cfg, pos)
+    self.cs.write_f32(t.0)
+    self.sn.write_f32(t.1)
+    self.dev.run_all(self.jobs(pos))?
+    self.tok.read_i32(1)[0]
+
+## The logits of the last token (std.gpu.48): `vocab` numbers, read back only on request.
+pub fn Decoder.read_logits(self) List[float] ! gpu.GpuError
+    self.logits.read_f32(self.cfg.vocab)
