@@ -66,21 +66,26 @@ least two digits, and the mantissa has no `.0`. The special forms are `inf`,
 ```
 
 **type.num.8** — `s.to_float()` returns a `float?`. `s` MUST be an optional
-`-`, then digits, then an optional `.` and digits, then an optional exponent
-(`e` or `E`, an optional sign, digits); or exactly `inf`, `-inf` or `nan`, so
-every text form of `type.num.7` reads back. A `+`, a `_`, spaces, and a leading
-or trailing `.` make the result `none`. The result is correctly rounded
+`-` or `+`, then digits, then an optional `.` and digits, then an optional
+exponent (`e` or `E`, an optional sign, digits); or exactly `inf`, `-inf` or
+`nan`, so every text form of `type.num.7` reads back. The digits before the
+`.` or those after it may be missing, not both, so `.5`, `-.5`, `+1` and `1.`
+read as 0.5, -0.5, 1.0 and 1.0 (the forms of CSS, SVG and JSON-adjacent
+formats), while `.`, `+`, `-` and `.e1` make the result `none`. A `_`, spaces,
+a second sign and a `+` before `inf` or `nan` make the result `none`. The result is correctly rounded
 (nearest, ties to even). Overflow gives `inf` or `-inf` (as Python does), and
 underflow gives a subnormal or `±0.0`; `"-0"` gives `-0.0`. Float literals
 are correctly rounded too; a literal that overflows is a `lex.num.3` error.
-*(ADR 0130)*
+*(ADR 0130, 1443)*
 
 ```ail fragment
 print("2.5E-3".to_float())    # 0.0025
 print("1e999".to_float())     # inf
 print("-0".to_float())        # -0.0
-print("+1".to_float())        # none
-print(".5".to_float())        # none
+print("+1".to_float())        # 1.0
+print(".5".to_float())        # 0.5
+print("1.".to_float())        # 1.0
+print(".".to_float())         # none
 ```
 
 **type.num.9** — `x.abs()`, `x.floor()`, `x.ceil()`, `x.round()` and
@@ -2760,8 +2765,10 @@ fn main()
 fn main()
     print("2.5E-3".to_float())   # 0.0025
     print("1e999".to_float())    # inf
-    print("+1".to_float())       # none
-    print(".5".to_float())       # none
+    print("+1".to_float())       # 1.0
+    print(".5".to_float())       # 0.5
+    print("1.".to_float())       # 1.0
+    print(".".to_float())        # none
 ```
 
 ```ail rules=type.num.9
