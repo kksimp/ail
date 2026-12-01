@@ -20,7 +20,7 @@ pages instead of heap").
 - `fs.map_shared(path, len)`: `fs.map` with `MAP_SHARED`. The file must hold `len` bytes (kind `other` otherwise,
   because a view past the end faults). Writes go through the existing `fs.write_at`; the page cache is coherent on
   Linux and macOS, so a mapping sees them. Growing is: extend with `write_at`, map again, `unmap` the old view;
-  no copy. Native only, recorded like `fs.map` for replay (`rec_fs_map_shared`). Windows keeps a private view.
+  no copy. Native only, recorded like `fs.map` for replay (`rec_fs_map_shared`). Windows maps the file's own pages read-only, which already shows later writes (checked on ail-win, #1951).
 
 ## Rejected alternatives
 

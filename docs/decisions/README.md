@@ -1199,6 +1199,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1436](1436-derive-generated-constants.md) | A derive generator may write a top-level constant (amends `ct.gen.1`) *(delegated)* | Accepted | 2026-12-01 |
 | [1420](1420-enum-variant-field-default.md) | A variant without fields is a struct field default (amends `type.struct.8`) *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
+| [1441](1441-first-request-speed.md) | `TCP_NODELAY`, side-by-side HTTP/1.1 dials, `net.preconnect` (std.net.95), set-based `psl` *(delegated)* | Accepted | 2026-12-01 |
 | [1438](1438-std-gpu-token-decoder.md) | `std.gpu.token`: a decode token in one command buffer (std.gpu.45 to std.gpu.49) *(delegated)* | Accepted | 2026-12-01 |
 | [1427](1427-one-digit-pack-correction.md) | The one-digit activation pack carries a rounding correction (std.gpu.44) *(delegated)* | Accepted | 2026-12-01 |
 | [1424](1424-struct-fields-in-enum-objects.md) | Native enums: a variant field that is a struct of numbers and texts is stored in the enum object, not as a pointer to its own block *(delegated)* | Accepted | 2026-12-01 |
@@ -1215,4 +1216,9 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1432](1432-vector-tanh-erf.md) | `tanh` and `erf` in vector lanes, bit-exact (native.vec.11) *(delegated)* | Accepted | 2026-12-01 |
 | [1437](1437-fused-rows-and-token-lanes.md) | Fused `rows_u4i8` kernels, the lanes of several tokens, assembled packing (type.bytes.51-52; amends 1389) *(delegated)* | Accepted | 2026-12-01 |
 | [1439](1439-attention-kernels-and-fused-prefetch.md) | `mix_f16` and `scores_f16` kernels (`rt.vec_mix16h`, `rt.vec_dots16h`, same bits) and a 16 K prefetch in the fused rows kernels on x86-64 *(delegated)* | Accepted | 2026-12-01 |
+| [1442](1442-list-u8-in-place-stores.md) | In-place stores on a `List[u8]`: `xs.set_u16_le(at, v)` and its kin (type.bytes.53) *(delegated)* | Accepted | 2026-12-01 |
+| [1443](1443-to-float-sign-and-bare-point.md) | `to_float` reads a leading `+` and a bare point (amends `type.num.8`, ADR 0130) *(delegated)* | Accepted | 2026-12-01 |
+| [1444](1444-clock-and-sleep-cost.md) | `time.mono_ns` without an environment scan; `sleep_ms` lends its worker (#2000, #1996) *(delegated)* | Accepted | 2026-12-01 |
+| [1445](1445-char-offset-memo.md) | Slicing a large non-ASCII string continues from the last offset found (#1985) *(delegated)* | Accepted | 2026-12-01 |
+| [1446](1446-vdso-clock.md) | The Linux clocks call the vDSO through `ffi_ccall` (#2000; extends 1444) *(delegated)* | Accepted | 2026-12-01 |
 | [1448](1448-gpu-fast-float-product.md) | A fast float mode for the 4-bit GPU product (std.gpu.52) *(delegated)* | Accepted | 2026-12-01 |

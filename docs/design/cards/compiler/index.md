@@ -1,12 +1,12 @@
 # compiler
-(root)  83 items
+(root)  84 items
 a64  255 items
 api  346 items
 ast  200 items
 attachcli  25 items
 budget  28 items
 cheader  55 items
-check  682 items
+check  684 items
 checktests  30 items
 codegen  60 items
 derive  45 items
@@ -19,7 +19,7 @@ fixrun  18 items
 fmt  70 items
 help  14 items
 load  182 items
-mir  1341 items
+mir  1342 items
 msl  26 items
 obj  69 items
 pkg  58 items

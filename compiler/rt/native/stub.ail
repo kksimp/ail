@@ -21,21 +21,28 @@ fn stub_un(s str) str
 ## operating-system status, which tasks share: a status written back from here could undo the result
 ## another task is about to read.
 fn stub_path() str
+    # The environment never changes, so a scan that finds no table is remembered in this thread's
+    # scratch area and the clock (and every other stubbed call) pays for it once per thread.
+    flag := os_scratch(OS_NOSTUB)
+    if load64(flag) == 1
+        return ""
     key := "AIL_STUBS="
     q := str_addr(key) + 16
     n := 10
     mut e := os_envp()
     while load64(e) != 0
         c := load64(e)
-        mut same := true
-        mut i := 0
-        while same and i < n
-            if load8(c + i) != load8(q + i)
-                same = false
-            i += 1
-        if same
-            return os_str_from(c + n, os_c_len(c + n))
+        if load8(c) == 65
+            mut same := true
+            mut i := 1
+            while same and i < n
+                if load8(c + i) != load8(q + i)
+                    same = false
+                i += 1
+            if same
+                return os_str_from(c + n, os_c_len(c + n))
         e += 8
+    store64(flag, 1)
     ""
 
 ## The text of the table, "" when there is none. It is read only when the run has a table, and
