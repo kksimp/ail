@@ -418,6 +418,18 @@ fn ms(ns int) str
 pub fn Decoder.read_logits(self) List[float] ! gpu.GpuError
     self.logits.read_f32(self.cfg.vocab)
 
+## A scratch buffer of the last token as `f32`, for checks (experimental): `"qkv"` the stacked q, k, v of the last layer, `"x2"` the
+## hidden state after its attention, `"gu"` its stacked gate and up product, `"x"` the hidden state after the last layer.
+pub fn Decoder.read_debug(self, which str) List[float] ! gpu.GpuError
+    c := self.cfg
+    if which == "qkv"
+        return self.qkv.read_f32(c.dim + 2 * c.nkv * c.hd)
+    if which == "x2"
+        return self.x2.read_f32(c.dim)
+    if which == "gu"
+        return self.gu.read_f32(2 * c.ffn)
+    self.x.read_f32(c.dim)
+
 ## The batched prompt pass (std.gpu.51): `ntok` tokens at once through the same weights and caches as `Decoder.step`, the
 ## weights read once for all of them. Its buffers are made for batches of up to `nmax` tokens.
 ## The digits a prefill batch packs its activations to: those of the config, and one in the float mode (std.gpu.52; the
