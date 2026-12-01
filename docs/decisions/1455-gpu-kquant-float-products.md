@@ -23,9 +23,11 @@ activations, which are bound by the integer math (measured: 20 to 45 GB/s), and 
 - Q4_K: a lane takes 16 bytes of a 32-byte chunk (16 weights of two sub-blocks), the scales and mins by shifts of the header
   words, and the nibbles masked in place in 16-bit words against activations scaled by powers of two once for all the rows.
   Taking the scales from a byte array indexed by the chunk was 22 to 28 % slower on the M2 (head 2.34 against 1.69 ms).
-- Shapes measured on the M2 (tools/gpu/kbench): Q4_K 8 rows a SIMD group for rows up to 2048 columns, 4 above, with half
-  activations; 4 with `f32`. Q6_K 2 rows. Head 151936 x 1536: Q4_K 1.69 ms (78 GB/s), Q6_K 2.68 ms (72 GB/s), against a read
-  ceiling of about 83 GB/s.
+- Q6_K the same way: the 4-bit and 2-bit parts masked in place against scaled activations. Head 2.68 to 2.37 ms; for rows of
+  8960 columns (down) the shifting form stays (0.160 against 0.171 ms).
+- Shapes measured on the M2 (tools/gpu/kbench), with half activations: Q4_K 8 rows a SIMD group for rows up to 2048 columns,
+  4 above; Q6_K 4 rows (masked) up to 2048, 2 (shifting) above; with `f32` activations Q4_K 4 and Q6_K 2. Head 151936 x 1536:
+  Q4_K 1.69 ms (78 GB/s), Q6_K 2.37 ms (81 GB/s), against a read ceiling of about 83 GB/s.
 
 ## Rejected alternatives
 

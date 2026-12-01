@@ -654,7 +654,7 @@ sub-blocks' 6-bit scales and mins taken from the header words; Q6_K: four sub-bl
 multiply-adds; `simd_sum` makes the row. The sums are in the device's order, so there is no bit promise: a row agrees with the
 product of the format's dequantised weights to `f32` rounding (relative `1e-5` of the sum of magnitudes), which
 tests/cases/std_gpu_kquant.ail and `tools/gpu/test_msl.sh` check. On the M2, alone and with half activations, a 151936 x 1536
-Q4_K matrix takes 1.69 ms (78 GB/s) and in Q6_K 2.68 ms (72 GB/s). *(ADR 1455)*
+Q4_K matrix takes 1.69 ms (78 GB/s) and in Q6_K 2.37 ms (81 GB/s). *(ADR 1455)*
 
 ```ail rules=std.gpu.53 norun
 use std.gpu
