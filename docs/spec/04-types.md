@@ -2878,6 +2878,19 @@ fn main()
     print((1.0 / 0.0).erf())        # 1.0
 ```
 
+**type.num.22** — `a.mul_hi(b)` on `u64` values is the high 64 bits of the 128-bit product of `a` and `b`, read as unsigned
+numbers; the low 64 bits are `a.wrapping_mul(b)`. It never traps. It is one instruction on x86-64 (`mul`) and ARM64
+(`umulh`), so a multi-word product (64-bit limbs, Montgomery and Barrett reduction) needs no 32-bit splitting. It is
+defined on `u64` only: a signed high product would need its own name. *(ADR 1447)*
+
+```ail rules=type.num.22
+fn main()
+    big := 0.to_u64().wrapping_sub(1.to_u64())     # 2^64 - 1
+    print(big.mul_hi(big))                         # 18446744073709551614
+    print(big.wrapping_mul(big))                   # 1
+    print(4294967296.to_u64().mul_hi(4294967296.to_u64()))  # 1
+```
+
 **type.num.17** — `int` integer math. `a.gcd(b)` is the greatest common
 divisor and `a.lcm(b)` the least common multiple, both never negative; the
 sign of the operands is ignored, `gcd(0, 0)` is 0 and `lcm` with a 0 is 0.

@@ -1,0 +1,368 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## X25519 on ten limbs (#1972): see `x25519_fast`. The ladder of
+## `tls_x25519.ail` on elements of ten limbs of 26 and 25 bits.
+
+# ---- the fast ladder: ten limbs of 26 and 25 bits (#1972) ----
+#
+# The same Montgomery ladder as `x25519_raw` on elements of ten limbs (26 bits for even limbs, 25 for
+# odd: radix 2^25.5), so a product is 100 multiply-adds, not 256. Limbs are signed 64-bit words;
+# `x2_car` brings them back to a bit over their width, and the inputs of a product stay under 2^28,
+# so no sum of ten products reaches 2^63. Elements are 10 words (80 bytes).
+
+## `o` carried: each limb back to its width, the top carry folded in as 19.
+fn x2_car(o int)
+    v0 := tls_get(o, 0)
+    c0 := v0.shr(26)
+    v1 := tls_get(o, 1) + c0
+    c1 := v1.shr(25)
+    v2 := tls_get(o, 2) + c1
+    c2 := v2.shr(26)
+    tls_set(o, 2, v2 - c2.shl(26))
+    v3 := tls_get(o, 3) + c2
+    c3 := v3.shr(25)
+    tls_set(o, 3, v3 - c3.shl(25))
+    v4 := tls_get(o, 4) + c3
+    c4 := v4.shr(26)
+    tls_set(o, 4, v4 - c4.shl(26))
+    v5 := tls_get(o, 5) + c4
+    c5 := v5.shr(25)
+    tls_set(o, 5, v5 - c5.shl(25))
+    v6 := tls_get(o, 6) + c5
+    c6 := v6.shr(26)
+    tls_set(o, 6, v6 - c6.shl(26))
+    v7 := tls_get(o, 7) + c6
+    c7 := v7.shr(25)
+    tls_set(o, 7, v7 - c7.shl(25))
+    v8 := tls_get(o, 8) + c7
+    c8 := v8.shr(26)
+    tls_set(o, 8, v8 - c8.shl(26))
+    v9 := tls_get(o, 9) + c8
+    c9 := v9.shr(25)
+    tls_set(o, 9, v9 - c9.shl(25))
+    w0 := v0 - c0.shl(26) + 19 * c9
+    d0 := w0.shr(26)
+    tls_set(o, 0, w0 - d0.shl(26))
+    tls_set(o, 1, v1 - c1.shl(25) + d0)
+
+fn x2_copy(o int, a int)
+    for i in 0..10
+        tls_set(o, i, tls_get(a, i))
+
+fn x2_add(o int, a int, b int)
+    tls_set(o, 0, tls_get(a, 0) + tls_get(b, 0))
+    tls_set(o, 1, tls_get(a, 1) + tls_get(b, 1))
+    tls_set(o, 2, tls_get(a, 2) + tls_get(b, 2))
+    tls_set(o, 3, tls_get(a, 3) + tls_get(b, 3))
+    tls_set(o, 4, tls_get(a, 4) + tls_get(b, 4))
+    tls_set(o, 5, tls_get(a, 5) + tls_get(b, 5))
+    tls_set(o, 6, tls_get(a, 6) + tls_get(b, 6))
+    tls_set(o, 7, tls_get(a, 7) + tls_get(b, 7))
+    tls_set(o, 8, tls_get(a, 8) + tls_get(b, 8))
+    tls_set(o, 9, tls_get(a, 9) + tls_get(b, 9))
+
+fn x2_sub(o int, a int, b int)
+    tls_set(o, 0, tls_get(a, 0) - tls_get(b, 0))
+    tls_set(o, 1, tls_get(a, 1) - tls_get(b, 1))
+    tls_set(o, 2, tls_get(a, 2) - tls_get(b, 2))
+    tls_set(o, 3, tls_get(a, 3) - tls_get(b, 3))
+    tls_set(o, 4, tls_get(a, 4) - tls_get(b, 4))
+    tls_set(o, 5, tls_get(a, 5) - tls_get(b, 5))
+    tls_set(o, 6, tls_get(a, 6) - tls_get(b, 6))
+    tls_set(o, 7, tls_get(a, 7) - tls_get(b, 7))
+    tls_set(o, 8, tls_get(a, 8) - tls_get(b, 8))
+    tls_set(o, 9, tls_get(a, 9) - tls_get(b, 9))
+
+## Swap `p` and `q` when `b` is 1, by masks.
+fn x2_sel(p int, q int, b int)
+    c := 0 - b
+    for i in 0..10
+        t := c.bit_and(tls_get(p, i).bit_xor(tls_get(q, i)))
+        tls_set(p, i, tls_get(p, i).bit_xor(t))
+        tls_set(q, i, tls_get(q, i).bit_xor(t))
+
+## o = a * b: the 100 products of the ten limbs, summed per output limb with the wrap-around factor 19
+## and the factor 2 of two odd limbs folded into multiples of `b` (generated from that rule, then carried).
+fn x2_mul(o int, a int, b int)
+    a0 := tls_get(a, 0)
+    a1 := tls_get(a, 1)
+    a2 := tls_get(a, 2)
+    a3 := tls_get(a, 3)
+    a4 := tls_get(a, 4)
+    a5 := tls_get(a, 5)
+    a6 := tls_get(a, 6)
+    a7 := tls_get(a, 7)
+    a8 := tls_get(a, 8)
+    a9 := tls_get(a, 9)
+    b0 := tls_get(b, 0)
+    b1 := tls_get(b, 1)
+    b2 := tls_get(b, 2)
+    b3 := tls_get(b, 3)
+    b4 := tls_get(b, 4)
+    b5 := tls_get(b, 5)
+    b6 := tls_get(b, 6)
+    b7 := tls_get(b, 7)
+    b8 := tls_get(b, 8)
+    b9 := tls_get(b, 9)
+    b1x2 := b1 * 2
+    b1x38 := b1 * 38
+    b2x19 := b2 * 19
+    b3x2 := b3 * 2
+    b3x19 := b3 * 19
+    b3x38 := b3 * 38
+    b4x19 := b4 * 19
+    b5x2 := b5 * 2
+    b5x19 := b5 * 19
+    b5x38 := b5 * 38
+    b6x19 := b6 * 19
+    b7x2 := b7 * 2
+    b7x19 := b7 * 19
+    b7x38 := b7 * 38
+    b8x19 := b8 * 19
+    b9x19 := b9 * 19
+    b9x38 := b9 * 38
+    mut c0 := a0 * b0
+    c0 += a1 * b9x38
+    c0 += a2 * b8x19
+    c0 += a3 * b7x38
+    c0 += a4 * b6x19
+    c0 += a5 * b5x38
+    c0 += a6 * b4x19
+    c0 += a7 * b3x38
+    c0 += a8 * b2x19
+    c0 += a9 * b1x38
+    mut c1 := a0 * b1
+    c1 += a1 * b0
+    c1 += a2 * b9x19
+    c1 += a3 * b8x19
+    c1 += a4 * b7x19
+    c1 += a5 * b6x19
+    c1 += a6 * b5x19
+    c1 += a7 * b4x19
+    c1 += a8 * b3x19
+    c1 += a9 * b2x19
+    mut c2 := a0 * b2
+    c2 += a1 * b1x2
+    c2 += a2 * b0
+    c2 += a3 * b9x38
+    c2 += a4 * b8x19
+    c2 += a5 * b7x38
+    c2 += a6 * b6x19
+    c2 += a7 * b5x38
+    c2 += a8 * b4x19
+    c2 += a9 * b3x38
+    mut c3 := a0 * b3
+    c3 += a1 * b2
+    c3 += a2 * b1
+    c3 += a3 * b0
+    c3 += a4 * b9x19
+    c3 += a5 * b8x19
+    c3 += a6 * b7x19
+    c3 += a7 * b6x19
+    c3 += a8 * b5x19
+    c3 += a9 * b4x19
+    mut c4 := a0 * b4
+    c4 += a1 * b3x2
+    c4 += a2 * b2
+    c4 += a3 * b1x2
+    c4 += a4 * b0
+    c4 += a5 * b9x38
+    c4 += a6 * b8x19
+    c4 += a7 * b7x38
+    c4 += a8 * b6x19
+    c4 += a9 * b5x38
+    mut c5 := a0 * b5
+    c5 += a1 * b4
+    c5 += a2 * b3
+    c5 += a3 * b2
+    c5 += a4 * b1
+    c5 += a5 * b0
+    c5 += a6 * b9x19
+    c5 += a7 * b8x19
+    c5 += a8 * b7x19
+    c5 += a9 * b6x19
+    mut c6 := a0 * b6
+    c6 += a1 * b5x2
+    c6 += a2 * b4
+    c6 += a3 * b3x2
+    c6 += a4 * b2
+    c6 += a5 * b1x2
+    c6 += a6 * b0
+    c6 += a7 * b9x38
+    c6 += a8 * b8x19
+    c6 += a9 * b7x38
+    mut c7 := a0 * b7
+    c7 += a1 * b6
+    c7 += a2 * b5
+    c7 += a3 * b4
+    c7 += a4 * b3
+    c7 += a5 * b2
+    c7 += a6 * b1
+    c7 += a7 * b0
+    c7 += a8 * b9x19
+    c7 += a9 * b8x19
+    mut c8 := a0 * b8
+    c8 += a1 * b7x2
+    c8 += a2 * b6
+    c8 += a3 * b5x2
+    c8 += a4 * b4
+    c8 += a5 * b3x2
+    c8 += a6 * b2
+    c8 += a7 * b1x2
+    c8 += a8 * b0
+    c8 += a9 * b9x38
+    mut c9 := a0 * b9
+    c9 += a1 * b8
+    c9 += a2 * b7
+    c9 += a3 * b6
+    c9 += a4 * b5
+    c9 += a5 * b4
+    c9 += a6 * b3
+    c9 += a7 * b2
+    c9 += a8 * b1
+    c9 += a9 * b0
+    tls_set(o, 0, c0)
+    tls_set(o, 1, c1)
+    tls_set(o, 2, c2)
+    tls_set(o, 3, c3)
+    tls_set(o, 4, c4)
+    tls_set(o, 5, c5)
+    tls_set(o, 6, c6)
+    tls_set(o, 7, c7)
+    tls_set(o, 8, c8)
+    tls_set(o, 9, c9)
+    x2_car(o)
+
+## o = a squared `n` times.
+fn x2_sqn(o int, a int, n int)
+    x2_mul(o, a, a)
+    for _ in 1..n
+        x2_mul(o, o, o)
+
+## o = 1 / z: z^(2^255 - 21) by the usual chain of 254 squarings and 11 products.
+fn x2_inv(o int, z int)
+    z2 := alloc_raw(80, KIND_BYTES)
+    z9 := alloc_raw(80, KIND_BYTES)
+    z11 := alloc_raw(80, KIND_BYTES)
+    a := alloc_raw(80, KIND_BYTES)
+    b := alloc_raw(80, KIND_BYTES)
+    c := alloc_raw(80, KIND_BYTES)
+    x2_mul(z2, z, z)
+    x2_sqn(a, z2, 2)
+    x2_mul(z9, z, a)
+    x2_mul(z11, z2, z9)
+    x2_mul(a, z11, z11)
+    x2_mul(b, z9, a)
+    x2_sqn(a, b, 5)
+    x2_mul(c, a, b)
+    x2_sqn(a, c, 10)
+    x2_mul(b, a, c)
+    x2_sqn(a, b, 20)
+    x2_mul(a, a, b)
+    x2_sqn(a, a, 10)
+    x2_mul(c, a, c)
+    x2_sqn(a, c, 50)
+    x2_mul(b, a, c)
+    x2_sqn(a, b, 100)
+    x2_mul(a, a, b)
+    x2_sqn(a, a, 50)
+    x2_mul(a, a, c)
+    x2_sqn(a, a, 5)
+    x2_mul(o, a, z11)
+
+## The element of the 32 bytes at `n` (the top bit ignored) at `o`.
+fn x2_unpack(o int, n int)
+    buf := alloc_raw(48, KIND_BYTES)
+    for i in 0..48
+        store8(buf + i, if i < 32 then load8(n + i) else 0)
+    mut s := 0
+    for i in 0..10
+        w := 26 - i.bit_and(1)
+        v := load64(buf + s.shr(3)).shr(s.bit_and(7)).bit_and((1).shl(w) - 1)
+        tls_set(o, i, v)
+        s += w
+
+## The fully reduced 32 bytes of `a` at `out`.
+fn x2_pack(out int, a int, t int)
+    x2_copy(t, a)
+    x2_car(t)
+    x2_car(t)
+    # Is the value at least p = 2^255 - 19? Carry 19 through the limbs and see whether it reaches 2^255.
+    mut c := 19
+    for i in 0..10
+        w := 26 - i.bit_and(1)
+        c = (tls_get(t, i) + c).shr(w)
+    tls_set(t, 0, tls_get(t, 0) + 19 * c)
+    mut k := 0
+    for i in 0..10
+        w := 26 - i.bit_and(1)
+        v := tls_get(t, i) + k
+        k = v.shr(w)
+        tls_set(t, i, v - k.shl(w))
+    for i in 0..32
+        store8(out + i, 0)
+    mut s := 0
+    for i in 0..10
+        w := 26 - i.bit_and(1)
+        v := tls_get(t, i).shl(s.bit_and(7))
+        base := s.shr(3)
+        for j in 0..5
+            if base + j < 32
+                store8(out + base + j, load8(out + base + j).bit_or(v.shr(8 * j).bit_and(255)))
+        s += w
+
+## The 32-byte result of the scalar `n` times the point `p` at `q` (RFC 7748).
+fn x25519_fast(q int, n int, p int)
+    z := alloc_raw(32, KIND_BYTES)
+    for i in 0..32
+        store8(z + i, load8(n + i))
+    store8(z + 31, load8(z + 31).bit_and(127).bit_or(64))
+    store8(z, load8(z).bit_and(248))
+    ptm := alloc_raw(80, KIND_BYTES)
+    x := alloc_raw(80, KIND_BYTES)
+    a := alloc_raw(80, KIND_BYTES)
+    b := alloc_raw(80, KIND_BYTES)
+    c := alloc_raw(80, KIND_BYTES)
+    d := alloc_raw(80, KIND_BYTES)
+    e := alloc_raw(80, KIND_BYTES)
+    f := alloc_raw(80, KIND_BYTES)
+    k := alloc_raw(80, KIND_BYTES)
+    x2_unpack(x, p)
+    x2_copy(b, x)
+    for i in 0..10
+        tls_set(a, i, 0)
+        tls_set(c, i, 0)
+        tls_set(d, i, 0)
+        tls_set(k, i, 0)
+    tls_set(a, 0, 1)
+    tls_set(d, 0, 1)
+    tls_set(k, 0, 121665)
+    for step in 0..255
+        i := 254 - step
+        r := load8(z + i.shr(3)).shr(i.bit_and(7)).bit_and(1)
+        x2_sel(a, b, r)
+        x2_sel(c, d, r)
+        x2_add(e, a, c)
+        x2_sub(a, a, c)
+        x2_add(c, b, d)
+        x2_sub(b, b, d)
+        x2_mul(d, e, e)
+        x2_mul(f, a, a)
+        x2_mul(a, c, a)
+        x2_mul(c, b, e)
+        x2_add(e, a, c)
+        x2_sub(a, a, c)
+        x2_mul(b, a, a)
+        x2_sub(c, d, f)
+        x2_mul(a, c, k)
+        x2_add(a, a, d)
+        x2_mul(c, c, a)
+        x2_mul(a, d, f)
+        x2_mul(d, b, x)
+        x2_mul(b, e, e)
+        x2_sel(a, b, r)
+        x2_sel(c, d, r)
+    x2_inv(c, c)
+    x2_mul(a, a, c)
+    x2_pack(q, a, ptm)

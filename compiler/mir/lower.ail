@@ -219,6 +219,7 @@ PRIMS := {
     "list_at": "list",
     "str_at": "str",
     "float_bits": "int",
+    "mulhi_u64": "int",
     "bits_float": "float",
     "f32_round": "float",
     "target": "int",
@@ -1318,6 +1319,8 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
+    if self.stolen(e)
+        return v.id
     if is_branchy(e) and place_tail(e, true)
         if v.ty.is_coll()
             return copy_coll(v)
@@ -2127,6 +2130,9 @@ fn Lower.lower_prim(mut self, name str, args List[ast.Arg]) Val?
     # (native-abi.md §11); the code generator calls it through its GOT slot.
     if name == "import_call"
         return Val(id: self.call("libsys.{sym}", vs, Ty.Int), ty: Ty.Int)
+    # type.num.22 for the runtime, where numbers are plain words: the high half of the unsigned product.
+    if name == "mulhi_u64" and vs.len() == 2
+        return Val(id: self.op("umulh", vs, Ty.Int), ty: Ty.Int)
     t := match PRIMS[name]
         "int" => Ty.Int
         "float" => Ty.Float

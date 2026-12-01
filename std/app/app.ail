@@ -34,6 +34,22 @@ pub enum Op
         underline bool,
         spacing float,
     )
+    ## As `StrSpaced`, with a CSS numeric `weight` (1-1000) instead of `bold` and `variations`, CSS
+    ## `font-variation-settings` text (`"wdth" 25, "ROND" 0`, empty for none), so a variable font is drawn at
+    ## the instance a page asks for (std.app.39). `weight` 600 and over is bold on a host that has no weights.
+    StrStyled(
+        x float,
+        y float,
+        text str,
+        font str,
+        size float,
+        fg int,
+        italic bool,
+        underline bool,
+        spacing float,
+        weight int,
+        variations str,
+    )
     ## A filled rectangle.
     Fill(x float, y float, w float, h float, color int)
     ## A line of the given width.
@@ -134,6 +150,23 @@ impl ToJson for Op
                     member("italic", Json.Bool(italic)),
                     member("underline", Json.Bool(underline)),
                     member("spacing", num(spacing)),
+                ])
+            StrStyled(x, y, s, font, size, fg, italic, underline, spacing, weight, variations) =>
+                # The wire kind is `Str` plus `weight` and `variations`; `bold` stays set from the weight,
+                # so a host that does not know the members draws regular or bold (std.app.39).
+                tagged("Str", [
+                    member("x", num(x)),
+                    member("y", num(y)),
+                    member("text", txt(s)),
+                    member("font", txt(font)),
+                    member("size", num(size)),
+                    member("fg", Json.Num(fg.to_float())),
+                    member("bold", Json.Bool(weight >= 600)),
+                    member("italic", Json.Bool(italic)),
+                    member("underline", Json.Bool(underline)),
+                    member("spacing", num(spacing)),
+                    member("weight", Json.Num(weight.to_float())),
+                    member("variations", txt(variations)),
                 ])
             Fill(x, y, w, h, color) =>
                 tagged("Fill", [
@@ -296,6 +329,11 @@ pub struct Event
     pub inset_right float
     ## For `start` and `resize` (std.app.34): the natural line height of `sans` at 13 points, `0` when the host does not say.
     pub sans_line float
+    ## For `presented` (std.app.40): the number of the host's `view` line (the first is 1) whose frame has been
+    ## drawn; views that arrive before one frame is drawn share it, so it is the last of them.
+    pub frame int = 0
+    ## For `presented`: the host's monotonic clock in milliseconds when the frame was drawn.
+    pub at float = 0.0
 
 ## A run of text whose advance width the host measures (std.app.13); `font`
 ## is `mono`, `sans`, `serif`, `web:` and a `Font` id, or a CSS
@@ -307,6 +345,10 @@ pub struct Measure
     pub size float
     pub bold bool
     pub italic bool
+    ## CSS numeric weight 1-1000 (std.app.39); 0 takes `bold`.
+    pub weight int = 0
+    ## CSS `font-variation-settings` text; empty for none (std.app.39).
+    pub variations str = ""
 
 ## A native menu the app asks for at a point of a canvas (std.app.18).
 pub struct Popup
@@ -377,6 +419,7 @@ pub enum EventKind
     Pad
     Vsync
     Measured
+    Presented
     Exited
     Other
 
@@ -407,6 +450,7 @@ pub fn kind_of(name str) EventKind
         "pad" => EventKind.Pad
         "vsync" => EventKind.Vsync
         "measured" => EventKind.Measured
+        "presented" => EventKind.Presented
         "exited" => EventKind.Exited
         _ => EventKind.Other
 
@@ -437,6 +481,7 @@ pub fn kind_name(kind EventKind) str
         EventKind.Pad => "pad"
         EventKind.Vsync => "vsync"
         EventKind.Measured => "measured"
+        EventKind.Presented => "presented"
         EventKind.Exited => "exited"
         EventKind.Other => ""
 
@@ -705,6 +750,19 @@ fn op_text(op Op) str
             _,
             spacing,
         ) => "str {x},{y} \"{s}\" {font} {size} {fg.to_hex()} spacing {spacing}"
+        StrStyled(
+            x,
+            y,
+            s,
+            font,
+            size,
+            fg,
+            _,
+            _,
+            spacing,
+            weight,
+            variations,
+        ) => "str {x},{y} \"{s}\" {font} {size} {fg.to_hex()} spacing {spacing} weight {weight} variations \"{variations}\""
         Fill(x, y, w, h, color) => "fill {x},{y} {w}x{h} {color.to_hex()}"
         Stroke(x1, y1, x2, y2, color, width) => "stroke {x1},{y1} {x2},{y2} {width}"
         Pic(x, y, w, h, src) => "pic {x},{y} {w}x{h} {src}"
@@ -758,6 +816,8 @@ pub fn event_from_json(j Json) Event
         fonts: j.text("fonts", ""),
         inset_right: j.num("inset_right") else 0.0,
         sans_line: j.num("sans_line") else 0.0,
+        frame: (j.num("frame") else 0.0).to_int(),
+        at: j.num("at") else 0.0,
     )
 
 ## The message that shows `a` (std.app.7): its title, focus and view tree.
@@ -924,6 +984,8 @@ fn measure_line(runs List[Measure]) str
             member("size", num(r.size)),
             member("bold", Json.Bool(r.bold)),
             member("italic", Json.Bool(r.italic)),
+            member("weight", Json.Num(r.weight.to_float())),
+            member("variations", txt(r.variations)),
         ])
         for r in runs
     ]
