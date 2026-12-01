@@ -659,3 +659,31 @@ fn main() ! gpu.GpuError
     n := d.read_logits()?.len()
     print("{t} {n}")
 ```
+
+**std.gpu.53** — *(experimental)* `use std.gpu.kquant`: `kquant.open(dev)?` compiles float products of GGUF Q4_K and Q6_K matrices
+by one vector (Metal only). `kq.q4_k(w, x, half_x, res, has_res, out, rows, cols)` and `kq.q6_k(...)` return a `Job` that
+writes `out[r] = res[r] + sum_c W[r][c] * x[c]` (`res` only with `has_res`) for the `rows` rows of the matrix `w` as the file
+stores it (row after row of 144-byte Q4_K or 210-byte Q6_K blocks of 256 columns; `cols` a multiple of 256) and the `cols`
+activations in `x`, `f32`, or half precision with `half_x`. A lane dequantises its part of a block in registers (Q4_K: two
+sub-blocks' 6-bit scales and mins taken from the header words; Q6_K: four sub-blocks) and adds the products with fused
+multiply-adds; `simd_sum` makes the row. The sums are in the device's order, so there is no bit promise: a row agrees with the
+product of the format's dequantised weights to `f32` rounding (relative `1e-5` of the sum of magnitudes), which
+tests/cases/std_gpu_kquant.ail and `tools/gpu/test_msl.sh` check. On the M2, alone and with half activations, a 151936 x 1536
+Q4_K matrix takes 1.69 ms (78 GB/s) and in Q6_K 2.37 ms (81 GB/s). *(ADR 1455)*
+
+```ail rules=std.gpu.53 norun
+use std.gpu
+use std.gpu.kquant
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    kq := kquant.open(dev)?
+    w := dev.upload(bytes.from_list([0.to_u8() for _i in 0..4 * 144]))?
+    x := dev.buffer(4 * 256)?
+    x.write_f32([1.0 for _i in 0..256])
+    out := dev.buffer(4 * 4)?
+    dev.run_all([kq.q4_k(w, x, false, out, false, out, 4, 256)])?
+    print(out.read_f32(4))
+```
