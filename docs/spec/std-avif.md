@@ -53,3 +53,17 @@ fn main()
         print(err.kind)
         return
 ```
+
+**std.avif.7** — *(experimental, internal)* The symbol decoder of the AV1 specification (8.2): `av1.symbols(data, off, size, update) Symbols`
+starts it on the `size` bytes at byte `off` of `data` (`init_symbol`; `update` is `not disable_cdf_update`), `s.symbol(mut cdf, at, n)`
+reads one of `n` symbols with the distribution held in `cdf[at..=at + n]` (`n + 1` entries as the spec's default tables have them, the last
+counting the decodes) and adapts it unless `update` is false, `s.bool()` reads one bit at probability one half and `s.literal(n)` reads `n`
+bits, most significant first. Bits past the end of the data read as zero, as the specification says. The tests decode 3,000 symbols from
+four default distributions, in both modes, from streams written by an encoder derived from the specification's decoding process
+(`tools/avif/symbol_fixtures.py`). *(ADR 1433)*
+
+```ail tool=run,FILE expect=89 rules=std.avif.7
+fn main()
+    mut s := av1.symbols(b"\x5a\x1c\xcf", 0, 3, true)
+    print(s.literal(8))
+```
