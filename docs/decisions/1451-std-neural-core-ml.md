@@ -53,6 +53,10 @@ weights are expanded on the CPU.
 - Using Core ML is the `accel` capability (ADR 1322): the checker gives `std.neural`'s one entry to CoreML.framework the
   `accel` effect, so `--deny accel` refuses a program that loads a model. Writing a model needs nothing. An explicit
   call is the opt-in; there is no flag, as for `std.gpu`.
+- Half-precision buffers whose last dimension is a multiple of 32 are IOSurface-backed pixel buffers
+  (`initWithPixelBuffer:shape:`), which the Neural Engine maps without a copy; others are plain aligned memory.
+- `Feature.copy_from` and `Feature.copy_part` move elements between buffers with one memcpy, so a hidden state passes
+  from one model to the next, and a key/value cache can live in a model's inputs, without going through AIL lists.
 - Model state (macOS 15, std.neural.13): `state`, `read_state`, `write_state` and `slice_update` with integer inputs,
   so a key/value cache can live inside the model and a token's attention runs in the same prediction. Core ML writes
   `coreml_update_state` as `write_state` plus `read_state`; the module writes `write_state` directly.
@@ -69,8 +73,22 @@ weights are expanded on the CPU.
   Core ML calls on its own queue, and an AIL callback may run only on a thread AIL started (`ffi.cb.4`). The research
   tool reads it in Swift instead; ail-llm can tell the Neural Engine from the CPU by speed and by the bits.
 - **A `Tensor` type name.** Clashes with the built-in `tensor` module's type; `Feature` is Core ML's word.
-- **IOSurface-backed buffers.** Core ML copies plain buffers into the Neural Engine's layout; at decode sizes the copy
-  is a few kilobytes. Revisit if a measurement shows the copy.
+
+## Measurements: a whole decode (bench 6 to 8)
+
+A decode of Qwen2.5-1.5B shape (28 layers, 4-bit integer weights with a scale per row, random values; the argmax head)
+as chunk models on the Neural Engine, M2, context 1024:
+
+| attention and cache | ms a token |
+|---|---|
+| none (the layers and head only) | 14.4 |
+| cache in states, written with `slice_update` | 22.4 to 23.5 |
+| cache in inputs, the token's row blended in, filled by `copy_part` | 19.6 |
+
+`MLComputePlan` puts `slice_update` and `write_state` on the CPU, so each layer leaves the Neural Engine and comes back
+(about 0.3 ms a layer at context 1024, more at 4096). A one-hot blend into a state instead fails to load (Core ML error
+-14), as does one model of all 28 layers; 14 layers a model load. So the module keeps states (they work, and the GPU
+may use them), and ail-llm can keep a cache in input buffers instead.
 
 ## Consequences
 

@@ -163,7 +163,8 @@ fn rope(mut p neural.Program, x neural.Val, cos neural.Val, sin neural.Val) neur
 ## each part, by difference). `u` keeps the cache in states but writes the token's row by a one-hot blend
 ## (`cache * (1 - onehot) + row * onehot`, an input `onehot` `[1, 1, ctx]`) instead of `slice_update`, which Core ML runs
 ## on the CPU; `x` keeps no states: the caches are inputs `kL` and `vL`, blended the same way, that the caller fills
-## from the outputs `nkL` and `nvL` after each run (`Feature.copy_part`).
+## from the outputs `nkL` and `nvL` after each run (`Feature.copy_part`); `y` the same without the blend: the token's own
+## key and value are one more attention slot.
 fn decoder_program(kind str, layers int, ctx int, mode str) neural.Program
     mut r := Rng(s: 5)
     mut p := neural.program()
@@ -212,6 +213,20 @@ fn decoder_program(kind str, layers int, ctx int, mode str) neural.Program
             p.write_state(vc, vs)
             att := p.softmax(p.add(p.mul(p.matmul(qh, ks, false, false), scale), mask), -1)
             a = p.reshape(p.matmul(att, vs, false, false), [1, H, 1, 1])
+        elif mode == "y"
+            # the cache inputs hold the earlier tokens only (the mask ends before `pos`); the token's own key and
+            # value join as one more slot, so nothing touches the whole cache but the two products
+            kin := p.input("k{l}", [KVH, ctx, HD])
+            vin := p.input("v{l}", [KVH, ctx, HD])
+            p.output("nk{l}", kh)
+            p.output("nv{l}", vh)
+            sc := p.add(p.mul(p.matmul(qh, kin, false, true), scale), mask)
+            own := p.mul(p.reduce_sum(p.mul(qh, kh), [2]), scale)
+            att := p.softmax(p.concat([sc, own], 2), -1)
+            g := NH / KVH
+            past := p.matmul(p.slice(att, [0, 0, 0], [KVH, g, ctx]), vin, false, false)
+            mine := p.mul(p.slice(att, [0, 0, ctx], [KVH, g, ctx + 1]), vh)
+            a = p.reshape(p.add(past, mine), [1, H, 1, 1])
         elif mode == "x"
             # the caller copies this token's key and value into row `pos` of the inputs after the run
             kin := p.input("k{l}", [KVH, ctx, HD])
@@ -347,13 +362,15 @@ fn run_decode(dir str, c str, secs float) ! neural.NeuralError
             f := t.to_float() / 1000000.0.pow((2 * (i % (HD / 2))).to_float() / HD.to_float())
             cs.push(f.cos())
             sn.push(f.sin())
+        # mode y: the mask ends before t (the token's own slot is separate)
+        mby := half_bytes(mask)
         mask[t] = 0.0
         mut one := [0.0 for _ in 0..ctx]
         one[t] = 1.0
         ob := half_bytes(one)
         cb := half_bytes(cs)
         sb := half_bytes(sn)
-        mb := half_bytes(mask)
+        mb := if mode == "y" then mby else half_bytes(mask)
         mut run_ns := 0
         for i in 0..ms.len()
             m := ms[i]
@@ -370,7 +387,7 @@ fn run_decode(dir str, c str, secs float) ! neural.NeuralError
             r0 := time.mono_ns()
             m.run()?
             run_ns += time.mono_ns() - r0
-            if mode == "x"
+            if mode == "x" or mode == "y"
                 keep_rows(m, per, ctx, t)
         if t < 8 and cpus.len() > 0
             # the first chunk again on the CPU, as a check of the Neural Engine's attention and cache
@@ -383,7 +400,7 @@ fn run_decode(dir str, c str, secs float) ! neural.NeuralError
             if mode == "u" or mode == "x"
                 cpu.input("onehot").write_bytes(ob)
             cpu.run()?
-            if mode == "x"
+            if mode == "x" or mode == "y"
                 keep_rows(cpu, per, ctx, t)
             want := cpu.output("y").read()
             got := ms[0].output("y").read()
@@ -489,7 +506,7 @@ fn main() ! neural.NeuralError
         return
     dir := args[0]
     secs := if args.len() > 1 then (args[1].to_float() else 2.0) else 2.0
-    all := "headarg_q4c,decode_q4c_c7_a0,decode_q4c_c7_at,decode_q4c_c7_au,decode_q4c_c7_ax,decode_q4c_c14_au,decode_q4c_c4_au,decode_q4c_c7_x4096_au,decode_q4c_c7_x4096_ax,decode_pal4g_c7_au"
+    all := "headarg_q4c,decode_q4c_c7_a0,decode_q4c_c7_ax,decode_q4c_c7_ay,decode_q4c_c14_ay,decode_q4c_c4_ay,decode_q4c_c7_x4096_ax,decode_q4c_c7_x4096_ay,decode_pal4g_c7_ay"
     cases := (if args.len() > 2 then args[2] else all).split(",")
     here := neural.available()
     if not here

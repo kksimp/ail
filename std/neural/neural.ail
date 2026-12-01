@@ -46,6 +46,29 @@ extern c "/usr/lib/libSystem.B.dylib" fn posix_memalign(out *int, align int, siz
 extern c "/usr/lib/libSystem.B.dylib" fn free(p int)
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 
+extern c "/System/Library/Frameworks/CoreVideo.framework/CoreVideo" fn CVPixelBufferCreate(
+    alloc int,
+    w int,
+    h int,
+    format u32,
+    attrs int,
+    out *int,
+) i32
+
+extern c "/System/Library/Frameworks/CoreVideo.framework/CoreVideo" fn CVPixelBufferLockBaseAddress(
+    b int,
+    flags int,
+) i32
+
+extern c "/System/Library/Frameworks/CoreVideo.framework/CoreVideo" fn CVPixelBufferUnlockBaseAddress(
+    b int,
+    flags int,
+) i32
+
+extern c "/System/Library/Frameworks/CoreVideo.framework/CoreVideo" fn CVPixelBufferGetBaseAddress(b int) int
+extern c "/System/Library/Frameworks/CoreVideo.framework/CoreVideo" fn CVPixelBufferGetBytesPerRow(b int) int
+extern c "/System/Library/Frameworks/CoreVideo.framework/CoreVideo" fn CVPixelBufferRelease(b int)
+
 ## Why a model could not be written, compiled, loaded or run (std.neural.1).
 pub error struct NeuralError "{self.why}"
     pub why str
@@ -898,6 +921,8 @@ pub struct Feature
     base int
     count int
     arr int
+    # the IOSurface-backed pixel buffer holding the elements, or 0 for plain memory
+    pb int
 
 ## A compiled model loaded for a set of compute units, with its input and output buffers (std.neural.10).
 pub struct Model
@@ -1073,6 +1098,12 @@ fn tensors_of(dict int, what str) List[Feature] ! NeuralError
             return NeuralError(why: "std.neural.11: {what} {name} is not f16, f32 or i32")
         dt := if code == 65552 then DType.F16 elif code == 65568 then DType.F32 else DType.I32
         n := count_of(shape)
+        sb, sbase, sarr := surface(shape, dt, n)
+        if sarr != 0
+            t := Feature(name: name, shape: shape, dt: dt, base: sbase, count: n, arr: sarr, pb: sb)
+            t.write([0.0 for _ in 0..n])
+            out.push(t)
+            continue
         size := (n * dtype_size(dt) + 63) / 64 * 64
         unsafe
             cell := mem.alloc(1, 0)
@@ -1107,10 +1138,50 @@ fn tensors_of(dict int, what str) List[Feature] ! NeuralError
                 free(base)
                 return NeuralError(why: "std.neural.11: cannot wrap {name}: {why}")
             mem.free(ec)
-            t := Feature(name: name, shape: shape, dt: dt, base: base, count: n, arr: arr)
+            t := Feature(name: name, shape: shape, dt: dt, base: base, count: n, arr: arr, pb: 0)
             t.write([0.0 for _ in 0..n])
             out.push(t)
     out
+
+## A half-precision buffer in an IOSurface, which the Neural Engine reads and writes without a copy into its own memory:
+## a one-channel `f16` pixel buffer as wide as the last dimension, as `(pixel buffer, base, MLMultiArray)`. `(0, 0, 0)`
+## when the rows would be padded (a last dimension of less than 32, or not a multiple of 32) or Core ML refuses it.
+fn surface(shape List[int], dt DType, n int)(int, int, int)
+    w := shape[shape.len() - 1]
+    if dt != DType.F16 or w < 32 or w % 32 != 0
+        return (0, 0, 0)
+    unsafe
+        attrs := msg0(class_of("NSMutableDictionary"), "dictionary")
+        msg2(
+            attrs,
+            "setObject:forKey:",
+            msg0(class_of("NSDictionary"), "dictionary"),
+            ns_string("IOSurfaceProperties"),
+        )
+        cell := mem.alloc(1, 0)
+        # kCVPixelFormatType_OneComponent16Half, 'L00h'
+        r := CVPixelBufferCreate(0, w, n / w, (1278226536).to_u32(), attrs, cell)
+        pb := cell.read()
+        mem.free(cell)
+        if r.to_int() != 0 or pb == 0
+            return (0, 0, 0)
+        CVPixelBufferLockBaseAddress(pb, 0)
+        base := CVPixelBufferGetBaseAddress(pb)
+        if base == 0 or CVPixelBufferGetBytesPerRow(pb) != 2 * w
+            CVPixelBufferUnlockBaseAddress(pb, 0)
+            CVPixelBufferRelease(pb)
+            return (0, 0, 0)
+        arr := msg2(
+            msg0(class_of("MLMultiArray"), "alloc"),
+            "initWithPixelBuffer:shape:",
+            pb,
+            ns_ints(shape),
+        )
+        if arr == 0
+            CVPixelBufferUnlockBaseAddress(pb, 0)
+            CVPixelBufferRelease(pb)
+            return (0, 0, 0)
+        (pb, base, arr)
 
 ## Loads the model at `path` for the compute units `units` (std.neural.10). `path` is a compiled model (`.mlmodelc`)
 ## or a package (`.mlpackage`), which is compiled first into a temporary directory. The model's inputs and outputs
@@ -1409,4 +1480,8 @@ pub fn Model.release(self)
         msg0(self.obj, "release")
         for t in self.inputs.concat(self.outputs)
             msg0(t.arr, "release")
-            free(t.base)
+            if t.pb != 0
+                CVPixelBufferUnlockBaseAddress(t.pb, 0)
+                CVPixelBufferRelease(t.pb)
+            else
+                free(t.base)
