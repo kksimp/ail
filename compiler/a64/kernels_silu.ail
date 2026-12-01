@@ -1,0 +1,114 @@
+## `rt.vec_silu2(o, p, q, n) int` on ARM64 (type.bytes.39): `o[i] = p[i] / (1.0 + exp(0.0 - p[i])) * q[i]` two doubles a
+## step, `exp` as `float_exp` computes it (fdlibm, step for step, every multiply and add rounded on its own, never `fmla`),
+## while both arguments of a step have `|x| < 700`; how many it did comes back and the caller does the rest. A lane with
+## `|x| <= ln2/2` runs the general formula with `k = 0`, the same number as the short path; one with `|x| < 2^-28` gets
+## `1 + x`. The definition is `vec_silu2` in compiler/rt/native/silu.ail.
+## x0 = o, x1 = p, x2 = q, x3 = n, x4 the count done, x9 scratch. v0 to v7 the work; v16 to v31 the constants (v8 to v15,
+## callee-saved, are not touched).
+use codegen
+
+pub fn is_silu_kernel(name str) bool
+    name == "rt.vec_silu2"
+
+## The constants, by register from v16: 700, the sign bit, 2^-28, ln2/2, 1.5 ln2, 1/ln2, 0.5, ln2 high and low, the five
+## coefficients of the polynomial, 1.0, 2.0.
+SILU_CONSTS := [
+    4649368480934526976,
+    -9223372036854775808,
+    4481081629233643520,
+    4599914934686071279,
+    4607361305248770931,
+    4609176140021203710,
+    4602678819172646912,
+    4604418534311723008,
+    4461442080421002358,
+    4595172819793696062,
+    -4654820494858601069,
+    4544508515198557740,
+    -4702957295668925455,
+    4496342204012209360,
+    4607182418800017408,
+    4611686018427387904,
+]
+
+pub fn gen_silu_kernel(mut a Asm)
+    for i in 0..16
+        a.mov_ri(9, SILU_CONSTS[i])
+        a.vdup_x(16 + i, 9)
+    a.mov_ri(4, 0)
+    top := a.label()
+    done := a.label()
+    a.bind(top)
+    a.cmp_ri(3, 2)
+    a.b_cond(LT, done)
+    a.ldr_q(7, 1, 0)
+    a.vzero(6)
+    a.vop("fsub", 0, 6, 7)
+    # Both |z| < 700 (false for a NaN), else stop here.
+    a.vbic(7, 0, 17)
+    a.vfcmgt(6, 16, 7)
+    a.vaddp_d(6, 6)
+    a.fmov_xd(9, 6)
+    a.cmn_ri(9, 2)
+    a.b_cond(NE, done)
+    # kf: 0 for |z| <= ln2/2, the sign of z below 1.5 ln2, else floor(z/ln2 + 0.5) above 0 and ceil(z/ln2 - 0.5) below.
+    a.vfcmgt(1, 20, 7)
+    a.vfcmge(2, 19, 7)
+    a.vop("fmul", 3, 0, 21)
+    a.vop("fadd", 4, 3, 22)
+    a.vfrintm(4, 4)
+    a.vop("fsub", 3, 3, 22)
+    a.vfrintp(3, 3)
+    a.vzero(5)
+    a.vfcmgt(5, 0, 5)
+    a.vbsl(5, 4, 3)
+    a.vand(4, 0, 17)
+    a.vorr(4, 4, 30)
+    a.vbsl(1, 4, 5)
+    a.vbic(1, 1, 2)
+    # hi = z - kf ln2hi (v2), lo = kf ln2lo (v3), r = hi - lo (v4), t = r r (v5).
+    a.vop("fmul", 2, 1, 23)
+    a.vop("fsub", 2, 0, 2)
+    a.vop("fmul", 3, 1, 24)
+    a.vop("fsub", 4, 2, 3)
+    a.vop("fmul", 5, 4, 4)
+    # c = r - t (p1 + t (p2 + t (p3 + t (p4 + t p5)))) (v6).
+    a.vop("fmul", 6, 5, 29)
+    a.vop("fadd", 6, 6, 28)
+    for k in [27, 26, 25]
+        a.vop("fmul", 6, 5, 6)
+        a.vop("fadd", 6, 6, k)
+    a.vop("fmul", 6, 5, 6)
+    a.vop("fsub", 6, 4, 6)
+    # y = 1 - ((lo - r c / (2 - c)) - hi) (v7), times 2^k: the bits (k << 52) + those of 1.0.
+    a.vop("fmul", 7, 4, 6)
+    a.vop("fsub", 5, 31, 6)
+    a.vop("fdiv", 7, 7, 5)
+    a.vop("fsub", 7, 3, 7)
+    a.vop("fsub", 7, 7, 2)
+    a.vop("fsub", 7, 30, 7)
+    a.vfcvtzs2d(1, 1)
+    a.vshl2d(1, 1, 52)
+    a.vadd2d(1, 1, 30)
+    a.vop("fmul", 7, 7, 1)
+    # |z| < 2^-28: 1 + z.
+    a.vbic(2, 0, 17)
+    a.vfcmgt(2, 18, 2)
+    a.vop("fadd", 3, 30, 0)
+    a.vbsl(2, 3, 7)
+    # x / (1 + e) * u.
+    a.vop("fadd", 2, 30, 2)
+    a.ldr_q(3, 1, 0)
+    a.vop("fdiv", 3, 3, 2)
+    a.ldr_q(4, 2, 0)
+    a.vop("fmul", 3, 3, 4)
+    a.str_q(3, 0, 0)
+    a.alu_ri("add", 0, 0, 16)
+    a.alu_ri("add", 1, 1, 16)
+    a.alu_ri("add", 2, 2, 16)
+    a.alu_ri("add", 4, 4, 2)
+    a.alu_ri("sub", 3, 3, 2)
+    a.b(top)
+    a.bind(done)
+    a.mov_rr(0, 4)
+    a.ret()
