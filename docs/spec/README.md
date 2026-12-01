@@ -141,6 +141,7 @@ aren't run.
 | std | [Standard library: stats](std-stats.md) | `std` | Drafted |
 | std | [Standard library: throttle](std-throttle.md) | `std` | Drafted |
 | std | [Standard library: pick](std-pick.md) | `std` | Drafted |
+| std | [Standard library: font](std-font.md) | `std` | Drafted |
 | std | [Standard library: uuid](std-uuid.md) | `std` | Drafted |
 | std | [Standard library: base32](std-base32.md) | `std` | Drafted |
 | std | [Standard library: base58](std-base58.md) | `std` | Drafted |

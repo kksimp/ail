@@ -1,0 +1,47 @@
+# std.font.2-10: metrics, cmap, kerning, collections, WOFF, CFF and variable fonts read from
+# real files (tests/fonts, SIL OFL; the working directory is the repository root). The widths
+# are the ones HarfBuzz gives with only `kern` on (`tests/fonts/README.md` says how).
+use std.font
+
+TEXTS := ["AVA Test", "To", "Typography", "AWAY", "Hello, World!", "caf\u{e9} \u{2019}"]
+
+fn load(path str) bytes
+    fs.read_bytes("tests/fonts/{path}") else b""
+
+fn show(label str, f font.Font)
+    print("{label}: {f.family()} units={f.units} glyphs={f.glyphs} weight={f.weight} cff={f.cff} asc={f.ascent} desc={f.descent} gap={f.line_gap}")
+    print("  A={f.advance(f.glyph('A'))} space={f.advance(f.glyph(' '))} AV={f.kern(f.glyph('A'), f.glyph('V'))} missing={f.glyph('\u{4e2d}')}")
+    mut ws := List[int]()
+    for t in TEXTS
+        ws.push(f.width(t))
+    print("  {ws}")
+
+fn why(data bytes, index int) str
+    _ := font.parse_face(data, index) else err
+        return "{err.kind} {err.why}"
+    "parsed"
+
+fn main()
+    gpos := font.parse(load("lora-ascii.ttf")) else return
+    show("gpos", gpos)
+    old := font.parse(load("lora-kern0.ttf")) else return
+    show("kern0", old)
+    print("  astral={old.glyph(char.from_code(0x1F600) else 'x') == old.glyph('A')}")
+    woff := font.parse(load("lora-ascii.woff")) else return
+    show("woff", woff)
+    data := load("fonts.ttc")
+    print("faces={font.faces(data)} single={font.faces(load("lora-ascii.ttf"))}")
+    for i in 0..font.faces(data)
+        face := font.parse_face(data, i) else return
+        show("ttc{i}", face)
+    cff := font.parse(load("lora-cff.otf")) else return
+    show("cff", cff)
+    var := font.parse(load("lora-var.ttf")) else return
+    print("axes={var.axes.len()} {var.axes[0].tag} {var.axes[0].min} {var.axes[0].default} {var.axes[0].max} {var.axis_label(var.axes[0])}")
+    for w in [400.0, 650.0, 900.0, 100.0, 1200.0]
+        v := var.with_axes({"wght": w})
+        print("wght {w}: A={v.advance(v.glyph('A'))} text={v.width("AVA Test")} {v.measure("To", 16.0)}")
+    print("{gpos.measure("Typography", 16.0)} {gpos.line_height(16.0)}")
+    print(why(b"not a font at all", 0))
+    print(why(data, 5))
+    print(why(load("lora-ascii.ttf")[0..200], 0))

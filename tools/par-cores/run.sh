@@ -22,4 +22,11 @@ check tools/par-cores/intel ", fast cores 8"
 check tools/par-cores/arm ", fast cores 4"
 check tools/par-cores/flat "(conc.par.17)"
 check "$tmp/none" "(conc.par.17)"
+# Wide regions (conc.par.27): a 2 + 2 tree with AIL_PAR_WIDE=1 narrows the pool to 2 and a big region
+# goes wide (4 workers); the result is the one of one thread.
+./ail build tools/par-cores/probes/compute.ail -o "$tmp/compute"
+want=$(AIL_THREADS=1 "$tmp/compute")
+got=$(AIL_CPU_SYSFS=tools/par-cores/hybrid22 AIL_PAR_WIDE=1 AIL_PAR_LOG=1 "$tmp/compute" 2>"$tmp/wide.log")
+if [ "$got" != "$want" ]; then echo "par-cores: wide result '$got' wanted '$want'"; bad=1; fi
+if [ "$(nproc)" -ge 4 ] && ! grep -q "4 of 2 workers" "$tmp/wide.log"; then echo "par-cores: no wide region: $(head -2 "$tmp/wide.log")"; bad=1; fi
 if [ $bad = 0 ]; then echo "par-cores: GREEN"; else echo "par-cores: RED"; exit 1; fi
