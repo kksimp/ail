@@ -38,7 +38,7 @@ line under `(?m)`), `\A`, `\z`, `\b`, `\B`. Repetition: `* + ?` and
 `{n}`, `{n,}`, `{n,m}` with a count of at most 1000, each with a lazy form
 that ends in `?`. A `{` that does not start a valid count is a literal.
 Alternation `|`; groups `(...)`, `(?:...)`, `(?P<name>...)` and
-`(?<name>...)`; flags `(?i)`, `(?s)`, `(?m)` and their negations, alone
+`(?<name>...)`; flags `(?i)`, `(?s)`, `(?m)`, `(?l)` and their negations, alone
 (until the end of the group) or as `(?i:...)`. A pattern that compiles to
 more than 50 000 instructions, or nests groups more than 200 deep, is too
 large. *(ADR 0439)*
@@ -251,8 +251,8 @@ fn main()
         return
 ```
 
-**std.regex.20** — `kind` is `BadFlag` for a flag other than `i`, `s` and
-`m`. *(ADR 0439)*
+**std.regex.20** — `kind` is `BadFlag` for a flag other than `i`, `s`, `m` and
+`l`. *(ADR 0439)*
 
 ```ail rules=std.regex.20
 use std.regex
@@ -375,6 +375,22 @@ fn main() !
     print(re.find_at(text, 8))                  # none
     print(re.find_at(text, 99))                 # none
     print(regex.compile(r"^a")?.find_at(text, 1))  # none: `^` is the start of the text
+```
+
+**std.regex.30** — *(experimental)* The flag `l` (`(?l)`) widens the line terminators from `\n` to the set of
+JavaScript: `\n`, `\r`, U+2028 and U+2029. Under `(?ml)` `^` matches at the start of the text and after any of them, and
+`$` at the end of the text and before any of them; without `s`, `.` under `(?l)` takes none of them. `\r\n` counts as two
+terminators, as in JavaScript. Without `l` only `\n` ends a line, as std.regex.10 says. The flag is off by default, so no
+existing pattern changes. *(ADR 1422)*
+
+```ail rules=std.regex.30
+use std.regex
+
+fn main() !
+    text := "a\rb\nc"
+    print(regex.compile(r"(?m)^b")?.is_match(text))   # false: only \n ends a line
+    print(regex.compile(r"(?ml)^b")?.is_match(text))  # true
+    print(regex.compile(r"(?l)a.b")?.is_match(text))  # false: `.` stops at \r
 ```
 
 ```ail rules=std.regex.27

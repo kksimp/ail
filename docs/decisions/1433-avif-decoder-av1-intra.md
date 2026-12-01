@@ -1,0 +1,28 @@
+# 1433. An AV1 intra-frame decoder for `std.image.avif`, tables from the AV1 specification
+
+- **Status:** Accepted
+- **Date:** 2026-12-01
+- **Decided by:** AI (delegated, ADR 0076; the table licence under Kaleb's delegation to the coordinator)
+- **Topic:** Standard library, images
+- **Spec rules:** std.avif.6 to std.avif.12 (reserved; written with the decoder)
+- **Issues:** ail#1759; extends ADR 1408
+
+## Context
+
+ADR 1408 landed the AVIF container reader and kept the pixel decoder open. An AVIF image is one AV1 intra frame, so the decoder is an AV1 intra decoder: sequence and frame headers, the range decoder, the block syntax with about 100 adaptive distributions, all intra prediction modes (directional, smooth, Paeth, CfL, palette, filter intra), the inverse transforms from 4 to 64 points, dequantisation, the loop filter, CDEF and loop restoration, then the HEIF item graph (alpha, grids, rotation).
+
+The decoder needs about 134,000 numbers: the default probability tables, scan orders, filters and quantiser tables. They exist in one public place, the AV1 specification.
+
+## Decision
+
+- **Write the decoder in AIL from the specification's text,** in `std/image/av1.ail`, behind `avif.decode`. No libaom or dav1d code is read or copied.
+- **Take the tables from the specification by script.** `tools/avif/gen_tables.py` reads the published HTML and writes `std/image/av1tab.ail`, so the tables are reproducible and never edited by hand. It checks the shape of every table and that every default CDF is non-decreasing and ends `32768, 0`. 62 of the large tables were also compared byte for byte with the data inside libaom, dav1d, SVT-AV1 and rav1e (an extraction check; none of that is a source). Tables that name constants (`BLOCK_8X8`, `TX_16X16`, ...) are written by hand in the decoder.
+- **Licence.** The Alliance for Open Media publishes the AV1 specification royalty-free, with a patent licence for implementers and a BSD 2-Clause Clear licence on the specification and its code. The tables are data of the format; NOTICE records the source and terms. Decided by the coordinator under Kaleb's delegation, 2026-12-01.
+- **Order of work, each verified against libavif through Pillow and ffmpeg:** (1) tables and generator (this change); (2) OBU, sequence and frame headers; (3) range decoder and CDF adaptation; (4) partition and intra block syntax, coefficients; (5) intra prediction and inverse transforms: first image decoded at 8-bit 4:2:0, quantiser-only, filters off; (6) loop filter, CDEF, loop restoration; (7) 10-bit, 4:4:4, monochrome, alpha, grids; (8) film grain and superres if images need them.
+
+## Rejected alternatives
+
+- **Embedding libaom or dav1d:** against ADR 0009 and the no-external-code rule for the standard library.
+- **Typing the tables from memory:** about 134,000 values; one wrong digit decodes as noise.
+- **Skipping AV1 and decoding AVIF through a system library:** the standard library has no foreign dependencies (ADR 0010 spirit); browsers must work on a bare machine.
+- **JPEG XL first:** larger than AV1 intra and less served by CDNs.
