@@ -1716,9 +1716,19 @@ fn Gen.prim(mut self, i mir.Inst)
             self.a.alu_ri("add", d, d, 8 * self.nglobals)
             self.put_gpr(i.dst, d)
         "gc_regs" =>
+            # The caller's registers (mem.gc.10, ADR 1418): one this function saved holds this function's value
+            # now, and its caller's is in the save slot (the allocator does not shrink-wrap such a function).
             b := self.gpr(i.arg(0), S0)
             for k in 0..10
-                self.a.str(19 + k, b, 8 * k)
+                mut j := -1
+                for q in 0..self.saved.len()
+                    if self.saved[q] == 19 + k
+                        j = q
+                if j >= 0
+                    self.a.ldr(S2, SP, self.sp_shift + 8 * j)
+                    self.a.str(S2, b, 8 * k)
+                else
+                    self.a.str(19 + k, b, 8 * k)
             d := self.out_gpr(i.dst, S1)
             self.a.mov_rr(d, SP)
             self.put_gpr(i.dst, d)

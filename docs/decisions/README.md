@@ -1178,6 +1178,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1408](1408-std-image-avif-info.md) | `std.image.avif`: the AVIF container (size, depth, chroma, alpha) without a pixel decoder *(delegated)* | Accepted | 2026-11-30 |
 | [1397](1397-std-gc-hint-and-stats.md) | `std.gc`: `gc.hint()` collects when half the goal is allocated, `gc.stats()` counts collections and pauses *(delegated)* | Accepted | 2026-11-30 |
 | [1398](1398-std-once-constants.md) | `std.once`: process-wide `int` constants set once, `once.get` readable inside `par` *(delegated)* | Accepted | 2026-11-30 |
+| [1401](1401-task-allocation-budget.md) | `task.limit_alloc(bytes)`: a per-task allocation budget; a task over it traps (`run.limit.7`) and its waiter gets `Trapped` *(delegated)* | Accepted | 2026-11-30 |
 | [1403](1403-lane-mixer-vector-forms.md) | Vector forms of the mixer lane operations: `lalu`, and `List[u8]` loads and stores of an `I16x16` *(delegated)* | Accepted | 2026-11-30 |
 | [1404](1404-std-net-psl-tls-proxy-fixed-limb-ecdsa.md) | `std.net.psl` from the Public Suffix List (`std.net.94`); `connect_tls` follows `HTTPS_PROXY`; ECDSA verification on fixed-limb arithmetic *(delegated)* | Accepted | 2026-11-30 |
 | [1399](1399-tensor-f32-from-bytes.md) | `tensor.from_f32_le(b, shape)`: a `Tensor[f32]` from `bytes` in one copy (`std.tensor.26`), experimental *(delegated)* | Accepted | 2026-11-30 |
@@ -1190,6 +1191,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1416](1416-own-argument-bodies.md) | A last-use list argument is handed to a function that only copies it (MIR pass `ownarg`) *(delegated)* | Accepted | 2026-11-30 |
 | [1415](1415-a64-register-blocked-f32-matmul.md) | `Tensor[f32].matmul`: a register-blocked ARM64 kernel, same bits *(delegated)* | Accepted | 2026-11-30 |
 | [1411](1411-pack-planes-pack-i8.md) | `pack_planes` and `pack_i8`: activation packing for the block product on the CPU *(delegated)* | Accepted | 2026-11-30 |
+| [1418](1418-parked-registers-are-the-callers.md) | The registers a parking thread publishes are its caller's, whatever the routine's code uses (`gc_regs` reads the save slots); mem.gc.10 *(decided by AI)* |
 | [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
 | [1427](1427-one-digit-pack-correction.md) | The one-digit activation pack carries a rounding correction (std.gpu.44) *(delegated)* | Accepted | 2026-12-01 |
