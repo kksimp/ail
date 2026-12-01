@@ -2393,6 +2393,8 @@ fn decoder_check(planes int, ntok int) !
     half := c.hd / 2
     inv := [1.0 / 10000.0.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..half]
     mut bad := 0
+    mut inputs := List[List[float]]()
+    mut bests := List[int]()
     for pos in 0..ntok
         x0 := to32(r.floats(c.dim, 2.0))
         cs := to32([(pos.to_float() * f).cos() for f in inv])
@@ -2405,11 +2407,34 @@ fn decoder_check(planes int, ntok int) !
         for i in 1..vocab
             if lg[i] > lg[best]
                 best = i
+        inputs.push(to64(x0))
+        bests.push(best)
         got := dc.step(to64(x0), pos)?
         same := dc.read_logits()? == to64(lg)
         if got != best or not same
             bad += 1
             print("decoder planes {planes} position {pos}: token {got} want {best}, logits {if same then "equal" else "DIFFER"}")
+    # The batched pass (std.gpu.51) over the same inputs on a second decoder (same weights, its own caches): two batches,
+    # the tokens after every position equal the CPU's.
+    dc2 := token.open_decoder(
+        dev,
+        cfg,
+        tls,
+        token.upload_f32(dev, to64(lnf))?,
+        token.upload_qmat(dev, head.cols, [qpart(head)])?,
+    )?
+    mut pf := token.open_prefiller(dc2, 8)?
+    cut := ntok / 2
+    got1 := pf.run(inputs[0..cut], 0, true)?
+    got2 := pf.run(inputs[cut..ntok], cut, true)?
+    got12 := got1.concat(got2)
+    if got12 != bests
+        bad += 1
+        print("decoder planes {planes}: batched tokens {got12} want {bests}")
+    last := pf.run(inputs[cut..ntok], cut, false)?
+    if last != [bests[ntok - 1]]
+        bad += 1
+        print("decoder planes {planes}: batched last token {last} want {bests[ntok - 1]}")
     print("decoder planes {planes}: {ntok} positions, {bad} differ")
     if bad > 0
         io.exit(1)

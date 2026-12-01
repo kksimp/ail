@@ -34,6 +34,13 @@ constants), but a token in command buffers of 12 to 48 dispatches, each committe
 equal. `Decoder.step` runs a command buffer for every two layers. The dispatch floor itself is about 10 us a dispatch (3.4 ms
 of a token), and the weights are about 10.7 ms of it at the memory's rate, so the product kernel has little left to gain.
 
+## Amendment (2026-12-01): the batched pass (std.gpu.51)
+
+`Prefiller.run` runs up to 64 tokens through the layers with the batched kernels (`Prefill32`, ADR 1370), the weights read
+once for the batch, with RMSNorm in mode 1 so that the numbers equal `Decoder.step`'s (the earlier prefill plans used mode 0).
+It returns the token after the last position, or after each, which is what an exact draft check needs: a draft is accepted
+as far as the batch's tokens equal the draft. The head is one token at a time (its sums for a whole batch would be 0.4 GB).
+
 ## Rejected alternatives
 
 - **Teach the generic `--accel` path to batch:** it sees one `par` comprehension at a time and has no notion of the layers.
