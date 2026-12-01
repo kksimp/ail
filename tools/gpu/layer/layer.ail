@@ -1035,6 +1035,7 @@ fn pipeline(
         "attn_softmax_f32" => o32.softmax_p
         "attn_softmax16_f32" => k32.softmax16_p
         "attn_post_f32" => k32.post_p
+        "attn_all_f32" => k32.all_p
         "attn_blocks_f32" => o32.blocks_p
         "attn_blocks4_f32" => k32.blocks4_p
         "attn_sum_f32" => o32.asum_p
@@ -1520,34 +1521,34 @@ fn Plan.flayer(
         c.group,
     )
     self.fproduct("qkv", mqkv, p1, qkv, c.group, pl, tpr, -1)
-    self.step(
-        "rope+kv",
-        "rope_qkv_f32",
-        [qkv, csb, snb, kc, vc, mqkv.bias],
-        [c.hd, c.pos, c.nh, w, 1],
-        (c.nh + c.nkv) * c.hd / 2,
-        0,
-    )
-    self.step(
-        "attn scores",
-        "attn_scores_f32",
-        [qkv, kc, fast],
-        [maxn, c.nkv, rep, c.hd, maxn, sb],
-        c.nh * ((maxn + 3) / 4) * 64,
-        64,
-    )
     p2 := self.planes("{pre}p2", c.dim, c.group, pl)
     if layer.post_fits(c.hd, c.group)
-        # the three jobs after the scores in one (std.gpu.52)
+        # rope, scores, softmax, block sums and packing in one job (std.gpu.52)
         self.step(
-            "attn post",
-            "attn_post_f32",
-            [fast, vc, p2.x0, p2.x1, p2.x2, p2.sx, p2.xs, p2.cx],
-            [maxn, c.nkv, rep, c.hd, maxn, c.group, lim, pl, MID_BITS],
+            "attn all",
+            "attn_all_f32",
+            [qkv, csb, snb, kc, vc, mqkv.bias, fast, p2.x0, p2.x1, p2.x2, p2.sx, p2.xs, p2.cx],
+            [c.hd, c.pos, c.nh, c.nkv, maxn, c.group, lim, pl, MID_BITS, 1, sb],
             c.nh * layer.POST_THREADS,
             layer.POST_THREADS,
         )
     else
+        self.step(
+            "rope+kv",
+            "rope_qkv_f32",
+            [qkv, csb, snb, kc, vc, mqkv.bias],
+            [c.hd, c.pos, c.nh, w, 1],
+            (c.nh + c.nkv) * c.hd / 2,
+            0,
+        )
+        self.step(
+            "attn scores",
+            "attn_scores_f32",
+            [qkv, kc, fast],
+            [maxn, c.nkv, rep, c.hd, maxn, sb],
+            c.nh * ((maxn + 3) / 4) * 64,
+            64,
+        )
         self.step(
             "attn softmax",
             if rm == 1 then "attn_softmax16_f32" else "attn_softmax_f32",

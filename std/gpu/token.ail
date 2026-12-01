@@ -227,6 +227,7 @@ fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
     eps := c.eps.to_f32()
     mid := c.mid.to_f32()
     w := c.nkv * c.hd
+    scale := 1.0.to_f32() / c.hd.to_f32().sqrt()
     mut chunks := List[List[gpu.Job]]()
     mut jobs := List[gpu.Job]()
     for li in 0..c.layers
@@ -252,72 +253,100 @@ fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
             mid,
         ))
         jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
-        jobs.push(self.k32.rope_qkv(
-            self.qkv,
-            self.cs,
-            self.sn,
-            kc,
-            vc,
-            l.qkv.bias,
-            c.nh,
-            c.nkv,
-            c.hd,
-            pos,
-            l.qkv.has_bias,
-        ))
-        jobs.push(
-            self.o32.attn_fast(
+        if layer.post_fits(c.hd, c.group) and c.hd % 2 == 0
+            # rope, scores, softmax, block sums and packing in one job (std.gpu.52)
+            jobs.push(self.k32.attn_all(
                 self.qkv,
+                self.cs,
+                self.sn,
                 kc,
                 vc,
+                l.qkv.bias,
                 self.scratch,
-                self.scratch,
-                n,
-                c.nh,
-                c.nkv,
-                c.hd,
-                c.maxn,
-            )[0],
-        )
-        if layer.post_fits(c.hd, c.group)
-            # softmax, block sums and packing in one job (std.gpu.52)
-            jobs.push(self.k32.attn_post(
-                self.scratch,
-                vc,
                 pa.x0,
                 pa.x1,
                 pa.x2,
                 pa.sx,
                 pa.xs,
                 pa.cx,
-                n,
                 c.nh,
                 c.nkv,
                 c.hd,
+                pos,
                 c.maxn,
                 c.group,
                 c.planes,
                 mid,
+                l.qkv.has_bias,
+                scale,
             ))
         else
-            jobs.push(self.k32.attn_softmax16(self.scratch, n, c.nh, c.hd, c.maxn))
-            jobs.push(self.k32.attn_blocks(vc, self.scratch, n, c.nh, c.nkv, c.hd, c.maxn))
-            jobs.push(self.k32.attn_sum_pack(
-                self.scratch,
-                pa.x0,
-                pa.x1,
-                pa.x2,
-                pa.sx,
-                pa.xs,
-                pa.cx,
-                n,
+            jobs.push(self.k32.rope_qkv(
+                self.qkv,
+                self.cs,
+                self.sn,
+                kc,
+                vc,
+                l.qkv.bias,
                 c.nh,
+                c.nkv,
                 c.hd,
-                c.maxn,
-                c.group,
-                c.planes,
-                mid,
+                pos,
+                l.qkv.has_bias,
             ))
+            jobs.push(
+                self.o32.attn_fast(
+                    self.qkv,
+                    kc,
+                    vc,
+                    self.scratch,
+                    self.scratch,
+                    n,
+                    c.nh,
+                    c.nkv,
+                    c.hd,
+                    c.maxn,
+                )[0],
+            )
+            if layer.post_fits(c.hd, c.group)
+                # softmax, block sums and packing in one job (std.gpu.52)
+                jobs.push(self.k32.attn_post(
+                    self.scratch,
+                    vc,
+                    pa.x0,
+                    pa.x1,
+                    pa.x2,
+                    pa.sx,
+                    pa.xs,
+                    pa.cx,
+                    n,
+                    c.nh,
+                    c.nkv,
+                    c.hd,
+                    c.maxn,
+                    c.group,
+                    c.planes,
+                    mid,
+                ))
+            else
+                jobs.push(self.k32.attn_softmax16(self.scratch, n, c.nh, c.hd, c.maxn))
+                jobs.push(self.k32.attn_blocks(vc, self.scratch, n, c.nh, c.nkv, c.hd, c.maxn))
+                jobs.push(self.k32.attn_sum_pack(
+                    self.scratch,
+                    pa.x0,
+                    pa.x1,
+                    pa.x2,
+                    pa.sx,
+                    pa.xs,
+                    pa.cx,
+                    n,
+                    c.nh,
+                    c.hd,
+                    c.maxn,
+                    c.group,
+                    c.planes,
+                    mid,
+                ))
         jobs.push(self.product(l.o, pa, self.x2, self.x, true))
         jobs.push(self.k32.rms_pack(
             self.x2,

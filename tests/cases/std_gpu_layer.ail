@@ -417,6 +417,145 @@ fn check_attn_post(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.
                         "{what}: corrections differ",
                     )
 
+## `Kernels32.attn_all`: rope, scores, softmax, block sums and packing in one job equal the five jobs, caches included (std.gpu.52).
+fn check_attn_all(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.GpuError
+    heads := 4
+    nkv := 2
+    hd := 64
+    w := nkv * hd
+    rows := heads * hd + 2 * w
+    for pos in [0, 4, 36, 129]
+        n := pos + 1
+        nb := (n + 15) / 16
+        stride := n + hd * nb
+        mut kcs := List[gpu.Buffer]()
+        mut vcs := List[gpu.Buffer]()
+        for _r in 0..2
+            kc := dev.buffer(2 * n * w)?
+            vc := dev.buffer(2 * n * w)?
+            kb := dev.buffer(4 * w)?
+            vb := dev.buffer(4 * w)?
+            for p in 0..pos
+                kb.write_f32([v.to_f32().to_float() for v in vals(w, 1.0 + p.to_float() * 0.1, 29)])
+                vb.write_f32([
+                    v.to_f32().to_float()
+                    for v in vals(w, 0.5 + p.to_float() * 0.05, 43)
+                ])
+                dev.run_all([o32.kv_append(kb, vb, kc, vc, p, w)])?
+            kcs.push(kc)
+            vcs.push(vc)
+        qa := dev.buffer(4 * rows)?
+        qb := dev.buffer(4 * rows)?
+        raw := [v.to_f32().to_float() for v in vals(rows, 2.0, 61)]
+        qa.write_f32(raw)
+        qb.write_f32(raw)
+        half := hd / 2
+        csb := dev.buffer(4 * half)?
+        snb := dev.buffer(4 * half)?
+        csb.write_f32([v.to_f32().to_float() for v in vals(half, 0.9, 17)])
+        snb.write_f32([v.to_f32().to_float() for v in vals(half, 0.4, 19)])
+        biasb := dev.buffer(4 * rows)?
+        biasb.write_f32([v.to_f32().to_float() for v in vals(rows, 0.3, 23)])
+        scale := 1.0.to_f32() / hd.to_f32().sqrt()
+        for group in [32, 64]
+            for planes in [3, 1]
+                for has_bias in [true, false]
+                    cols := heads * hd
+                    groups := cols / group
+                    sa := dev.buffer(4 * heads * stride)?
+                    sb := dev.buffer(4 * heads * stride)?
+                    a := Planes32.make(dev, cols, groups)?
+                    b := Planes32.make(dev, cols, groups)?
+                    mid := 7.5.to_f32()
+                    qa.write_f32(raw)
+                    qb.write_f32(raw)
+                    mut steps := [k32.rope_qkv(
+                        qa,
+                        csb,
+                        snb,
+                        kcs[0],
+                        vcs[0],
+                        biasb,
+                        heads,
+                        nkv,
+                        hd,
+                        pos,
+                        has_bias,
+                    )]
+                    steps.push(o32.attn_fast(qa, kcs[0], vcs[0], sa, sa, n, heads, nkv, hd, n)[0])
+                    steps.push(k32.attn_softmax16(sa, n, heads, hd, n))
+                    steps.push(k32.attn_blocks(vcs[0], sa, n, heads, nkv, hd, n))
+                    steps.push(k32.attn_sum_pack(
+                        sa,
+                        a.x0,
+                        a.x1,
+                        a.x2,
+                        a.sx,
+                        a.xs,
+                        a.cx,
+                        n,
+                        heads,
+                        hd,
+                        n,
+                        group,
+                        planes,
+                        mid,
+                    ))
+                    dev.run_all(steps)?
+                    dev.run_all([k32.attn_all(
+                        qb,
+                        csb,
+                        snb,
+                        kcs[1],
+                        vcs[1],
+                        biasb,
+                        sb,
+                        b.x0,
+                        b.x1,
+                        b.x2,
+                        b.sx,
+                        b.xs,
+                        b.cx,
+                        heads,
+                        nkv,
+                        hd,
+                        pos,
+                        n,
+                        group,
+                        planes,
+                        mid,
+                        has_bias,
+                        scale,
+                    )])?
+                    what := "attn_all: pos {pos}, group {group}, {planes} planes, bias {has_bias}"
+                    assert(
+                        buf_bytes(kcs[0], 2 * n * w) == buf_bytes(kcs[1], 2 * n * w),
+                        "{what}: key cache differs",
+                    )
+                    assert(
+                        buf_bytes(vcs[0], 2 * n * w) == buf_bytes(vcs[1], 2 * n * w),
+                        "{what}: value cache differs",
+                    )
+                    assert(
+                        buf_bytes(a.x0, cols) == buf_bytes(b.x0, cols),
+                        "{what}: digits 0 differ",
+                    )
+                    if planes == 3
+                        assert(
+                            buf_bytes(a.x1, cols) == buf_bytes(b.x1, cols),
+                            "{what}: digits 1 differ",
+                        )
+                        assert(
+                            buf_bytes(a.x2, cols) == buf_bytes(b.x2, cols),
+                            "{what}: digits 2 differ",
+                        )
+                    assert(a.sx.read_f32(groups) == b.sx.read_f32(groups), "{what}: scales differ")
+                    assert(a.xs.read_f32(groups) == b.xs.read_f32(groups), "{what}: sums differ")
+                    assert(
+                        a.cx.read_f32(groups) == b.cx.read_f32(groups),
+                        "{what}: corrections differ",
+                    )
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu layer ok")
@@ -758,6 +897,7 @@ fn main() ! gpu.GpuError
             check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
     check_softmax16(dev, k32)?
     check_attn_post(dev, k32, o32)?
+    check_attn_all(dev, k32, o32)?
     check_product(dev, k32, o32)?
     assert(
         layer.product_slot(24) == 0 and layer.product_slot(33) == 1 and layer.product_slot(512) == 4,

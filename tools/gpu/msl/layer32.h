@@ -455,30 +455,12 @@ kernel void attn_blocks4_f32(
 // bits are those of the three jobs. `hd` is a multiple of 4 and of `group`, at most LAYER32_POST_T; `group` from 16 to
 // LAYER32_GROUP_MAX.
 #define LAYER32_POST_T 256
-kernel void attn_post_f32(
-    device float *sc [[buffer(0)]],
-    device const ushort *vc [[buffer(1)]],
-    device uchar *x0 [[buffer(2)]],
-    device uchar *x1 [[buffer(3)]],
-    device uchar *x2 [[buffer(4)]],
-    device float *sx [[buffer(5)]],
-    device float *xs [[buffer(6)]],
-    device float *cx [[buffer(7)]],
-    constant int &n [[buffer(8)]],
-    constant int &nkv [[buffer(9)]],
-    constant int &rep [[buffer(10)]],
-    constant int &hd [[buffer(11)]],
-    constant int &maxn [[buffer(12)]],
-    constant int &group [[buffer(13)]],
-    constant int &lim [[buffer(14)]],
-    constant int &planes [[buffer(15)]],
-    constant int &mid_bits [[buffer(16)]],
-    OPS_ARGS)
+static inline void layer32_post(
+    device float *sc, device const ushort *vc, device uchar *x0, device uchar *x1, device uchar *x2,
+    device float *sx, device float *xs, device float *cx,
+    int n, int nkv, int rep, int hd, int maxn, int group, int lim, int planes, int mid_bits,
+    uint lid, uint gid, TG float *red, TG float *tv, TG float *tinv, TG int *txi)
 {
-    threadgroup float red[LAYER32_POST_T];
-    threadgroup float tv[LAYER32_POST_T];
-    threadgroup float tinv[LAYER32_POST_T / 16];
-    threadgroup int txi[LAYER32_POST_T];
     int h = int(gid);
     int nbm = (maxn + 15) / 16;
     int nb = (n + 15) / 16;
@@ -556,6 +538,144 @@ kernel void attn_post_f32(
             cx[gi] = as_type<float>(mid_bits) * (xs[gi] - sx[gi] * float(si));
         }
     }
+}
+
+
+kernel void attn_post_f32(
+    device float *sc [[buffer(0)]],
+    device const ushort *vc [[buffer(1)]],
+    device uchar *x0 [[buffer(2)]],
+    device uchar *x1 [[buffer(3)]],
+    device uchar *x2 [[buffer(4)]],
+    device float *sx [[buffer(5)]],
+    device float *xs [[buffer(6)]],
+    device float *cx [[buffer(7)]],
+    constant int &n [[buffer(8)]],
+    constant int &nkv [[buffer(9)]],
+    constant int &rep [[buffer(10)]],
+    constant int &hd [[buffer(11)]],
+    constant int &maxn [[buffer(12)]],
+    constant int &group [[buffer(13)]],
+    constant int &lim [[buffer(14)]],
+    constant int &planes [[buffer(15)]],
+    constant int &mid_bits [[buffer(16)]],
+    OPS_ARGS)
+{
+    threadgroup float red[LAYER32_POST_T];
+    threadgroup float tv[LAYER32_POST_T];
+    threadgroup float tinv[LAYER32_POST_T / 16];
+    threadgroup int txi[LAYER32_POST_T];
+    layer32_post(sc, vc, x0, x1, x2, sx, xs, cx, n, nkv, rep, hd, maxn, group, lim, planes, mid_bits, lid, gid, red, tv, tinv, txi);
+}
+
+// `rope_qkv_f32`, `attn_scores_f32` and `attn_post_f32` in one job (std.gpu.52), a threadgroup of LAYER32_POST_T threads a head.
+// Every thread rotates the head's q into threadgroup memory and the new key into a half-rounded copy (the number the cache
+// holds), so the scores of position `pos` read it from there and no thread waits for another's cache write; the threadgroup of
+// the first query head of each key head writes the key and the value into the caches. The scores are those of
+// attn_scores_f32 (16 lanes a position, `e32_halve16`, the tail, the scale). `qkv` is left as the product wrote it.
+kernel void attn_all_f32(
+    device const float *qkv [[buffer(0)]],
+    device const float *cs [[buffer(1)]],
+    device const float *sn [[buffer(2)]],
+    device ushort *kc [[buffer(3)]],
+    device ushort *vc [[buffer(4)]],
+    device const float *bias [[buffer(5)]],
+    device float *sc [[buffer(6)]],
+    device uchar *x0 [[buffer(7)]],
+    device uchar *x1 [[buffer(8)]],
+    device uchar *x2 [[buffer(9)]],
+    device float *sx [[buffer(10)]],
+    device float *xs [[buffer(11)]],
+    device float *cx [[buffer(12)]],
+    constant int &hd [[buffer(13)]],
+    constant int &pos [[buffer(14)]],
+    constant int &nh [[buffer(15)]],
+    constant int &nkv [[buffer(16)]],
+    constant int &maxn [[buffer(17)]],
+    constant int &group [[buffer(18)]],
+    constant int &lim [[buffer(19)]],
+    constant int &planes [[buffer(20)]],
+    constant int &mid_bits [[buffer(21)]],
+    constant int &has_bias [[buffer(22)]],
+    constant int &scale_bits [[buffer(23)]],
+    OPS_ARGS)
+{
+    threadgroup float red[LAYER32_POST_T];
+    threadgroup float tv[LAYER32_POST_T];
+    threadgroup float tinv[LAYER32_POST_T / 16];
+    threadgroup int txi[LAYER32_POST_T];
+    threadgroup float tq[LAYER32_POST_T];
+    threadgroup float tk[LAYER32_POST_T];
+    int h = int(gid);
+    int rep = nh / nkv;
+    int kvh = h / rep;
+    int n = pos + 1;
+    int w = nkv * hd;
+    int half_ = hd / 2;
+    int nbm = (maxn + 15) / 16;
+    // q of head h, rotated (rope_qkv_f32), and the new key of its key head, rotated and rounded to a half
+    if (int(lid) < half_) {
+        int j = int(lid);
+        int b = h * hd;
+        float a = qkv[b + j];
+        float c = qkv[b + j + half_];
+        if (has_bias != 0) {
+            a = a + bias[b + j];
+            c = c + bias[b + j + half_];
+        }
+        tq[j] = a * cs[j] - c * sn[j];
+        tq[j + half_] = c * cs[j] + a * sn[j];
+        int kb = nh * hd + kvh * hd;
+        float ka = qkv[kb + j];
+        float kcc = qkv[kb + j + half_];
+        float v0 = qkv[kb + w + j];
+        float v1 = qkv[kb + w + j + half_];
+        if (has_bias != 0) {
+            ka = ka + bias[kb + j];
+            kcc = kcc + bias[kb + j + half_];
+            v0 = v0 + bias[kb + w + j];
+            v1 = v1 + bias[kb + w + j + half_];
+        }
+        float r0 = ka * cs[j] - kcc * sn[j];
+        float r1 = kcc * cs[j] + ka * sn[j];
+        ushort h0 = as_type<ushort>(half(r0));
+        ushort h1 = as_type<ushort>(half(r1));
+        tk[j] = e32_f16(h0);
+        tk[j + half_] = e32_f16(h1);
+        if (h % rep == 0) {
+            int cb = pos * w + kvh * hd;
+            kc[cb + j] = h0;
+            kc[cb + j + half_] = h1;
+            vc[cb + j] = as_type<ushort>(half(v0));
+            vc[cb + j + half_] = as_type<ushort>(half(v1));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // the scores, 16 positions a pass (attn_scores_f32)
+    device float *s = sc + h * (maxn + hd * nbm);
+    int body = (hd / 16) * 16;
+    int l = int(lid) % 16;
+    for (int t0 = 0; t0 < n; t0 += LAYER32_POST_T / 16) {
+        int t = t0 + int(lid) / 16;
+        float acc = 0.0f;
+        if (t < n) {
+            device const ushort *kp = kc + (t * nkv + kvh) * hd;
+            for (int j = l; j < body; j += 16) acc = acc + tq[j] * (t == pos ? tk[j] : e32_f16(kp[j]));
+        }
+        red[lid] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (l == 0 && t < n) {
+            float p[16];
+            for (int k = 0; k < 16; k++) p[k] = red[int(lid) + k];
+            float r = body > 0 ? e32_halve16(p) : 0.0f;
+            device const ushort *kp = kc + (t * nkv + kvh) * hd;
+            for (int j = body; j < hd; j++) r = r + tq[j] * (t == pos ? tk[j] : e32_f16(kp[j]));
+            s[t] = r * as_type<float>(scale_bits);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    layer32_post(sc, vc, x0, x1, x2, sx, xs, cx, n, nkv, rep, hd, maxn, group, lim, planes, mid_bits, lid, gid, red, tv, tinv, txi);
 }
 
 #ifdef __METAL_VERSION__
