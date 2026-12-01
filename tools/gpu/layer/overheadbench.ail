@@ -186,7 +186,7 @@ fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
     print("position {pos}, {reps} steps each, half activations; reference token {base_tok}, max |logit| {big:.3e}")
     spin := gpu.ENC_SPIN
     bigc := token.STEP_BIG_CHUNKS
-    for opts in [
+    all := [
         0,
         token.STEP_DEFAULT,
         split + spin,
@@ -196,28 +196,33 @@ fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
         token.STEP_ATTN2,
         con + gpu.ENC_NO_BARRIER,
     ]
-        d.step_with(x, pos, opts)?
-        mut runs := List[float]()
-        mut t := 0
-        for _r in 0..reps
-            t0 := time.mono_ns()
-            t = d.step_with(x, pos, opts)?
-            runs.push((time.mono_ns() - t0).to_float() / 1000000.0)
+    # Checks first, one step each; then the timing in rounds, every option once a round, so a change of load during the run
+    # falls on every option alike.
+    for opts in all
+        t := d.step_with(x, pos, opts)?
         lg := d.read_logits()?
         mut differ := 0
         mut nan := 0
+        mut worst := 0.0
         for i in 0..lg.len()
             if lg[i] != lg[i]
                 nan += 1
             if lg[i] != base[i] and not (lg[i] != lg[i] and base[i] != base[i])
                 differ += 1
-        mut worst := 0.0
-        for i in 0..lg.len()
             if (lg[i] - base[i]).abs() > worst
                 worst = (lg[i] - base[i]).abs()
         verdict := if differ == 0
             and t == base_tok then "same bits" else "DIFFERS ({differ} logits, max error / max |logit| {worst / big:.2e})"
-        print("opts {opts}: {median(runs):.2} ms (min {runs.sorted()[0]:.2})  token {t}  {verdict}, {nan} NaN logits")
+        print("check opts {opts}: token {t}  {verdict}, {nan} NaN logits")
+    mut runs := [List[float]() for _o in all]
+    for _r in 0..reps
+        for k in 0..all.len()
+            t0 := time.mono_ns()
+            d.step_with(x, pos, all[k])?
+            runs[k].push((time.mono_ns() - t0).to_float() / 1000000.0)
+    for k in 0..all.len()
+        rs := runs[k].sorted()
+        print("opts {all[k]}: median {median(rs):.2} ms, min {rs[0]:.2}, quarter {rs[rs.len() / 4]:.2}")
 
 fn main() ! gpu.GpuError
     args := env.args()
@@ -238,5 +243,5 @@ fn main() ! gpu.GpuError
         bench_gemv(dev, "down", 1536, 8960, 2, 4, 24, 1)?
         return
     pos := if args.len() > 1 then args[1].to_int() else 255 else 255
-    reps := if args.len() > 2 then args[2].to_int() else 9 else 9
+    reps := if args.len() > 2 then args[2].to_int() else 25 else 25
     bench_token(dev, pos, reps)?
