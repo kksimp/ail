@@ -259,14 +259,16 @@ Pos(r, c)              # error: row and col are both int
 `name Type = value`. A struct literal that leaves the field out gets that
 value; naming the field sets it as usual. The value MUST be a plain constant
 of the field's type: literals, `none`, `[]`, `{}`, `List[T]()`, `Map[K, V]()`,
-`Set[T]()`, and lists, sets, maps, tuples and a leading `-` of them. It names
-no constant, function or type, so it reads the same wherever the literal is
-written and has no effect; anything else is a compile-time error. Each
+`Set[T]()`, and lists, sets, maps, tuples and a leading `-` of them, or a
+variant without fields written `Enum.Variant` (`mode Mode = Mode.Fast`), named
+as it is in the struct's own module. It names no constant or function, so it
+reads the same wherever the literal is written and has no effect; anything
+else is a compile-time error. Each
 literal gets its own fresh value. A generic struct's default is typed with
 its type parameters, so `items List[T] = []` is fine and `x T = 0` is not. A
 variant's field has no default. A missing field's error says which fields
 may be left out. An empty `impl Default` (`trait.assoc.1`) keeps a field's declared
-default and uses the field type's default for the others. *(ADR 1076)*
+default and uses the field type's default for the others. *(ADR 1076, 1420)*
 
 ```ail skip=context
 struct Config
@@ -276,6 +278,18 @@ struct Config
 
 c := Config(name: "a")          # retries 3, no tags
 d := Config(name: "b", retries: 9)
+```
+
+```ail
+enum Mode
+    Fast
+    Slow
+
+struct Job
+    mode Mode = Mode.Fast
+
+fn main()
+    print(Job().mode == Mode.Fast)
 ```
 
 ```ail error=type.struct.8
