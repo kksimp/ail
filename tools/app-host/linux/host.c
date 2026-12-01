@@ -268,6 +268,8 @@ typedef struct {
     OpKind kind;
     double x, y, w, h, x2, y2, size, width, alpha;
     double r, stroke;        /* O_ROUND (std.app.32) */
+    double spacing;          /* O_STR: letter-spacing in points (std.app.36) */
+    double radii[4];         /* O_CLIP: corner radii tl, tr, br, bl (std.app.37); all 0 is a plain rectangle */
     double *pts; int npts;   /* O_POLY, O_LINE: x0, y0, x1, y1, ...; npts is the number of points */
     int color;
     char *text, *font;   /* O_STR: text, font; O_PIC: text is src; O_BITMAP: text is the id */
@@ -411,6 +413,7 @@ static Node *decode_node(const JVal *d) {
                     free(op.font); op.font = strdup(jstr(o, "font"));
                     op.size = jnum(o, "size"); op.color = (int)jnum(o, "fg");
                     op.bold = jflag(o, "bold"); op.italic = jflag(o, "italic"); op.underline = jflag(o, "underline");
+                    op.spacing = jnum(o, "spacing");
                 } else if (!strcmp(ok, "Fill")) {
                     op.kind = O_FILL; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h"); op.color = (int)jnum(o, "color");
                 } else if (!strcmp(ok, "Shade")) {
@@ -445,6 +448,9 @@ static Node *decode_node(const JVal *d) {
                     continue;
                 } else if (!strcmp(ok, "Clip")) {
                     op.kind = O_CLIP; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h");
+                    JVal *ra = jget(o, "radii");
+                    if (ra && ra->kind == J_ARR && ra->n >= 4)
+                        for (int k = 0; k < 4; k++) op.radii[k] = ra->vals[k]->kind == J_NUM && ra->vals[k]->num > 0 ? ra->vals[k]->num : 0;
                 } else if (!strcmp(ok, "Unclip")) {
                     op.kind = O_UNCLIP;
                 } else { free(op.text); free(op.font); continue; }
@@ -662,6 +668,31 @@ static void surface_draw(cairo_t *cr, GtkWidget *wd);
 
 static void shot_arm(void);
 
+/* std.app.37: the clip rectangle with a circular radius per corner (tl, tr, br, bl). Radii that would
+   overlap on a side are scaled down together, as CSS does. */
+static void clip_path(cairo_t *cr, const Op *op) {
+    double r[4] = { op->radii[0], op->radii[1], op->radii[2], op->radii[3] };
+    double w = op->w, h = op->h, f = 1;
+    if (r[0] + r[1] > w && r[0] + r[1] > 0) f = fmin(f, w / (r[0] + r[1]));
+    if (r[3] + r[2] > w && r[3] + r[2] > 0) f = fmin(f, w / (r[3] + r[2]));
+    if (r[0] + r[3] > h && r[0] + r[3] > 0) f = fmin(f, h / (r[0] + r[3]));
+    if (r[1] + r[2] > h && r[1] + r[2] > 0) f = fmin(f, h / (r[1] + r[2]));
+    for (int i = 0; i < 4; i++) r[i] *= f;
+    double x = op->x, y = op->y;
+    cairo_new_path(cr);
+    if (r[0] + r[1] + r[2] + r[3] <= 0) { cairo_rectangle(cr, x, y, w, h); return; }
+    cairo_move_to(cr, x + r[0], y);
+    cairo_line_to(cr, x + w - r[1], y);
+    if (r[1] > 0) cairo_arc(cr, x + w - r[1], y + r[1], r[1], -G_PI / 2, 0);
+    cairo_line_to(cr, x + w, y + h - r[2]);
+    if (r[2] > 0) cairo_arc(cr, x + w - r[2], y + h - r[2], r[2], 0, G_PI / 2);
+    cairo_line_to(cr, x + r[3], y + h);
+    if (r[3] > 0) cairo_arc(cr, x + r[3], y + h - r[3], r[3], G_PI / 2, G_PI);
+    cairo_line_to(cr, x, y + r[0]);
+    if (r[0] > 0) cairo_arc(cr, x + r[0], y + r[0], r[0], G_PI, 3 * G_PI / 2);
+    cairo_close_path(cr);
+}
+
 static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
     Node *n = data;
     shot_arm();
@@ -702,9 +733,11 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
             PangoLayout *l = pango_layout_new(pc);
             pango_layout_set_font_description(l, d);
             pango_layout_set_text(l, op->text, -1);
-            if (op->underline) {
+            if (op->underline || op->spacing != 0) {
                 PangoAttrList *al = pango_attr_list_new();
-                pango_attr_list_insert(al, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
+                if (op->underline) pango_attr_list_insert(al, pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
+                /* std.app.36: letter-spacing is added after each grapheme by Pango's layout, so shaping holds. */
+                if (op->spacing != 0) pango_attr_list_insert(al, pango_attr_letter_spacing_new((int)lround(op->spacing * PANGO_SCALE)));
                 pango_layout_set_attributes(l, al);
                 pango_attr_list_unref(al);
             }
@@ -811,7 +844,7 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
             if (debug) fprintf(dbg, "  op %d clip %.0f,%.0f %.0fx%.0f\n", i, op->x, op->y, op->w, op->h);
             cairo_save(cr);
             depth++;
-            cairo_rectangle(cr, op->x, op->y, op->w, op->h);
+            clip_path(cr, op);
             cairo_clip(cr);
             break;
         case O_UNCLIP:
