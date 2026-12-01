@@ -1,6 +1,6 @@
 # compiler
 (root)  83 items
-a64  222 items
+a64  247 items
 api  346 items
 ast  200 items
 attachcli  25 items
@@ -27,4 +27,4 @@ scaffold  9 items
 std.args  40 items
 syntax  156 items
 watch  5 items
-x64  280 items
+x64  306 items

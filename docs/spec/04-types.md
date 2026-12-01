@@ -1800,6 +1800,57 @@ fn main()
     print(ys[0])                                 # 25.5: the sums 34 and 34, the terms 17.0 and 8.5, added as a tree
 ```
 
+**type.bytes.51** — *(experimental)* `rows_u4i8` and `rows_u4i8_bf16` (`type.bytes.32`) also take two more forms of `xt`, and
+give for each row and token the same bits as the forms of `type.bytes.32` do. (1) The three digit planes of one token as they
+are, `pa ++ pb ++ pc` (`2 * rb` bytes each plane's worth of columns, `6 * rb` bytes in all: the bytes of `pack_planes`,
+`type.bytes.49`), with `cx` empty and one token; it is the same as `xt.block_i8(2 * rb)` of that. (2) `acts.block_i8_lanes(k, g, planes)`
+on `bytes`: `acts` is `t` tokens one after the other, each `planes` planes of `k` columns as they are (`planes` 1: 8-bit
+activations, with `cx` set; 3: the digit planes, `cx` empty); `k` is `2 * rb`, a multiple of `2 * g`, `g` a multiple of 32 up to
+65536 (the bytes of a group), `t` 1 to 16 (1 to 8 with three planes). The result is the lanes of the `t` tokens laid out for one
+pass over the weights: its first 32 bytes are four words (a mark, `t`, `planes`, `k * 2^17 + g`); after them, for each 32 bytes
+of a row's weights and each of the 16 steps over them (four weight bytes of the chunk, the low nibbles for the first eight
+steps, the high ones after), `8 * ceil(t * planes / 8)` lanes of four bytes, the lane `l` holding the four columns those weights
+multiply in one plane of one token, or zeros. With one plane, lane `l` is token `l`; with three, the tokens go in blocks of four,
+block `b` from lane `12 * b`, its plane `p` in the run from `12 * b + n * p` for the `n` tokens of the block (4, or those left),
+so that each plane of a block is a run of lanes. Such an `xt` goes to `rows_u4i8` with `sx`, `cx`, `xs` of `t * (rb / g)` numbers
+(`group * t + token`), and `cx` empty exactly when `planes` is 3; the weights are read once for all `t` tokens and a token's
+floats are the ones it gets alone (its groups added in order, every product and sum rounded on its own, never fused). A
+`block_i8_lanes` call whose `k`, `g` or `planes` do not fit, or whose `acts` does not hold the bytes of 1 to 16 tokens (1 to 8
+with three planes), traps; so does a `rows_u4i8` whose `xt` from `block_i8_lanes` does not match `rb` and `g`, or whose `cx`,
+`sx` or `xs` do not fit the token count (the shape traps of `type.bytes.32`). *(ADR 1437)*
+
+```ail rules=type.bytes.51
+fn main()
+    w := bytes.from_list([17.to_u8() for _ in 0..32])  # 64 weights, each 1
+    sc := b"\x00\x3c"                                    # one scale of 1.0 (half precision)
+    bi := b"\x00\x00"
+    acts := bytes.from_list([(if i < 64 then 1 else 2).to_u8() for i in 0..128])  # two tokens of 64 columns
+    xt := acts.block_i8_lanes(64, 32, 1)
+    mut ys := List[float]()
+    ys.rows_u4i8(w, sc, bi, xt, [1.0, 1.0], [0.0, 0.0], [0.0, 0.0], 32, 32, 0, 1)
+    print(ys)                                          # [64.0, 128.0]: token 0 sums to 64, token 1 to 128
+```
+
+**type.bytes.52** — *(experimental)* `bytes.rows_fused()` is `true` when, on this target and CPU, `rows_u4i8` and
+`rows_u4i8_bf16` run four rows at a time in one assembled kernel (the sums and the fold together, one token with `cx` set or with
+the raw three planes of `type.bytes.51`) and the lanes of `block_i8_lanes` run in assembled kernels (several tokens): x86-64 with
+AVX-VNNI, and ARM64 with the dot product instructions (`sdot`); it is `false` elsewhere, and where the environment variable
+`AIL_ROWS4` is `0` (for timing the two paths against each other). It says only which kernels run: every result of
+`type.bytes.32` and `type.bytes.51` has the same bits either way, and a program that ignores it gets the same floats. The packing
+of `type.bytes.49` is assembled on the same targets and has no switch. *(ADR 1437)*
+
+```ail rules=type.bytes.52
+fn main()
+    w := bytes.from_list([17.to_u8() for _ in 0..32])
+    sc := b"\x00\x3c"
+    bi := b"\x00\x00"
+    xt := bytes.from_list([1.to_u8() for _ in 0..64]).block_i8(64)
+    mut ys := List[float]()
+    ys.rows_u4i8(w, sc, bi, xt, [1.0], [0.0], [0.0], 32, 32, 0, 1)
+    print(ys)                                          # [64.0], whether or not bytes.rows_fused() is true
+    print(bytes.rows_fused() or not bytes.rows_fused())  # true: the answer only says which kernels ran
+```
+
 **type.bytes.33** — *(experimental)* `ys.rows_q4_0(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q8_0(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q4_k(w, xt, sx, cx, nb, r0, r1)` on a
 `List[float]` are the same for the GGUF rows of `type.bytes.30`: `(r1 - r0) * k` floats pushed, `k = sx.len() / nb`, element
 `row * k + token`, `sx` and `cx` at `block * k + token`. The scale `d` is the half-precision number at the start of the block.
