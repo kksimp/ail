@@ -126,3 +126,13 @@ place of widening each byte: 0.052 ns a multiply-add against 0.105 on the cloud 
 for the test. The bits are the same. VNNI and the ARM64 forms are unchanged. Rejected: a range fact for the signed
 operand (`x_lim`): the unsigned bound alone is enough and needs no fact about memory. Not done: ranges through block
 parameters (a loop-carried unsigned vector) and `lmaddubs` itself, which is saturating by definition.
+
+## Amendment 2026-11-30 (2): a run-time sign-bit check for the other `ldot4` sites
+
+Masks built from a list at run time (`from_list`, as the Q4_0 and MLX 4-bit kernels do) cannot be folded: there is no
+compile-time evaluator for a list, and adding one for this is not worth the code. Where `imm` is 0 the x86-64 form
+without VNNI now takes `vpmovmskb` of the unsigned operand; if no sign bit is set (no byte above 127) it runs the
+`vpmaddubsw` form, else the widening form. One compare and a predictable branch; the answer is the same either way.
+Cloud x86, VNNI forced off, `tests/lanes/bench.ail 1536 40`: `q40_rows8` 5.68 to 6.56 GMAC/s, `mlx_rows8` 17.06 to
+18.79, `mlx_rows` 11.46 to 12.43, `q4k_rows` 6.77 to 7.28; `vpmaddubsw` sites in the benchmark binary 126 to 180.
+Rejected: a compile-time list evaluator (cost above). VNNI and ARM64 are unchanged.

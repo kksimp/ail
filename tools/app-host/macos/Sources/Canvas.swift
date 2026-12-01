@@ -149,10 +149,12 @@ final class CanvasView: NSView {
             case let .fill(x, y, w, h, c):
                 color(c).setFill()
                 NSRect(x: x, y: y, width: w, height: h).fill()
-            case let .str(x, y, s, family, size, fg, bold, italic, underline):
+            case let .str(x, y, s, family, size, fg, bold, italic, underline, spacing):
                 var attrs: [NSAttributedString.Key: Any] = [.font: font(family, size, bold: bold, italic: italic),
                                                             .foregroundColor: color(fg)]
                 if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+                // std.app.36: letter-spacing is Core Text's kern, added after each character.
+                if spacing != 0 { attrs[.kern] = spacing }
                 (s as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
             case let .stroke(x1, y1, x2, y2, c, width):
                 let p = NSBezierPath()
@@ -215,9 +217,14 @@ final class CanvasView: NSView {
                     color(c).setStroke()
                     p.stroke()
                 }
-            case let .clip(x, y, w, h):
+            case let .clip(x, y, w, h, radii):
                 g.saveGState()
-                g.clip(to: CGRect(x: x, y: y, width: w, height: h))
+                if radii.count == 4, radii.reduce(0, +) > 0 {
+                    g.addPath(roundedClipPath(x, y, w, h, radii))
+                    g.clip()
+                } else {
+                    g.clip(to: CGRect(x: x, y: y, width: w, height: h))
+                }
             case .unclip:
                 g.restoreGState()
             case .font:
@@ -362,4 +369,25 @@ final class CanvasView: NSView {
         let chord = e.modifierFlags.contains(.control) || e.modifierFlags.contains(.command)
         return (chord ? e.charactersIgnoringModifiers : e.characters) ?? ""
     }
+}
+
+/// std.app.37: the rectangle with a circular radius per corner (tl, tr, br, bl); radii that overlap on a side
+/// are scaled down together, as CSS does. Built from tangent arcs, so it holds in a flipped context too.
+func roundedClipPath(_ x: Double, _ y: Double, _ w: Double, _ h: Double, _ r: [Double]) -> CGPath {
+    var f = 1.0
+    func fit(_ a: Double, _ b: Double, _ side: Double) { if a + b > side && a + b > 0 { f = min(f, side / (a + b)) } }
+    fit(r[0], r[1], w); fit(r[3], r[2], w); fit(r[0], r[3], h); fit(r[1], r[2], h)
+    let tl = r[0] * f, tr = r[1] * f, br = r[2] * f, bl = r[3] * f
+    let p = CGMutablePath()
+    p.move(to: CGPoint(x: x + tl, y: y))
+    p.addLine(to: CGPoint(x: x + w - tr, y: y))
+    p.addArc(tangent1End: CGPoint(x: x + w, y: y), tangent2End: CGPoint(x: x + w, y: y + tr), radius: tr)
+    p.addLine(to: CGPoint(x: x + w, y: y + h - br))
+    p.addArc(tangent1End: CGPoint(x: x + w, y: y + h), tangent2End: CGPoint(x: x + w - br, y: y + h), radius: br)
+    p.addLine(to: CGPoint(x: x + bl, y: y + h))
+    p.addArc(tangent1End: CGPoint(x: x, y: y + h), tangent2End: CGPoint(x: x, y: y + h - bl), radius: bl)
+    p.addLine(to: CGPoint(x: x, y: y + tl))
+    p.addArc(tangent1End: CGPoint(x: x, y: y), tangent2End: CGPoint(x: x + tl, y: y), radius: tl)
+    p.closeSubpath()
+    return p
 }
