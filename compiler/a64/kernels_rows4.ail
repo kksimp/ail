@@ -113,6 +113,16 @@ fn r4_next_quad(mut a Asm, top int)
     a.str(11, 0, 16)
     a.b_cond(NE, top)
 
+## How far ahead the fused and lanes kernels prefetch each of the four rows' weights, in bytes (`prfm pldl1strm`): none by
+## default, as for the one-token kernels (`PF_ON`, ADR 1388: the M2's hardware prefetcher covers a linear read); `AIL_R4_PF` in
+## the environment of the build sets a distance (a multiple of 8 up to 32760) for timing one on a machine.
+fn r4_pf() int
+    v := env.get("AIL_R4_PF") else ""
+    if v == ""
+        return 0
+    n := v.to_int() else 0
+    n.max(0).min(32760) / 8 * 8
+
 ## x1 to x4: the weights of the four rows from `blk[0]`, `rb` apart. x11 scratch.
 fn r4_rows(mut a Asm)
     a.ldr(1, 0, 0)
@@ -162,8 +172,11 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     for p in 0..planes
         a.ldp_q_post(20 + 4 * p, 21 + 4 * p, 5 + 2 * p, 32)
         a.ldp_q_post(22 + 4 * p, 23 + 4 * p, 6 + 2 * p, 32)
+    pf := r4_pf()
     for r in 0..4
         a.ldp_q_post(16, 17, 1 + r, 32)
+        if pf > 0
+            a.lprfm(1 + r, pf, 1)
         a.vand(18, 16, 15)
         a.vushr16b(16, 16, 4)
         a.vand(19, 17, 15)
@@ -355,6 +368,9 @@ fn rows4k_pass(mut a Asm, nq int, sq int, r0 int, per int, again bool)
         for i in 0..per
             lo := 22 + 2 * i
             a.ldr_q_post(lo, 1 + r0 + i)
+            pf := r4_pf()
+            if half == 0 and pf > 0
+                a.lprfm(1 + r0 + i, pf, 1)
             a.vushr16b(lo + 1, lo, 4)
             a.vand(lo, lo, 31)
         # Steps `4 half + e` (low nibbles, word `e` of this half) and `8 + 4 half + e` (high nibbles).

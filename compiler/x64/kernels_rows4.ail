@@ -19,6 +19,20 @@
 ## the scales of the next batch.
 use codegen
 
+## How far ahead the fused and lanes kernels prefetch each of the four rows' weights, in bytes. A decode step of a 1.5B
+## model (4-bit, weights from memory) on a 4-core x86-64 box: 16 K against `PF_AHEAD`'s 4 K is 10% faster at 1, 2 and 4
+## threads (8 K and 12 K between, 24 K to 64 K slower again, none 45% slower at 4 threads).
+R4_PF := 16384
+
+## `R4_PF`, or `AIL_R4_PF` in the environment of the build (a whole number; 0 for none), for timing a distance on a machine
+## without a new compiler.
+fn r4_pf() int
+    v := env.get("AIL_R4_PF") else ""
+    if v == ""
+        return R4_PF
+    n := v.to_int() else R4_PF
+    n.max(0)
+
 pub fn is_rows4_kernel(name str) bool
     name == "rt.vec_rows4_h1"
         or name == "rt.vec_rows4_h3"
@@ -131,8 +145,10 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     xps := [RCX, RBX, F15]
     for r in 0..4
         wm := if r == 0 then at(RSI, 0) else at_index(RSI, [R8, R9, R10][r - 1], 1, 0)
-        pm := if r == 0 then at(RSI, PF_AHEAD) else at_index(RSI, [R8, R9, R10][r - 1], 1, PF_AHEAD)
-        a.prefetch(pm, 1)
+        pf := r4_pf()
+        pm := if r == 0 then at(RSI, pf) else at_index(RSI, [R8, R9, R10][r - 1], 1, pf)
+        if pf > 0
+            a.prefetch(pm, 1)
         a.vmovdqu_rm(1, 12, wm)
         a.vpsrlw_ri(1, 13, 12, 4)
         a.vint_rr(1, 1, 219, 12, 12, 15)
@@ -332,8 +348,10 @@ fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
     bc := if inreg then nacc + y else nacc
     for r in 0..4
         wm := if r == 0 then at(RSI, 0) else at_index(RSI, [R8, R9, R10][r - 1], 1, 0)
-        pm := if r == 0 then at(RSI, PF_AHEAD) else at_index(RSI, [R8, R9, R10][r - 1], 1, PF_AHEAD)
-        a.prefetch(pm, 1)
+        pf := r4_pf()
+        pm := if r == 0 then at(RSI, pf) else at_index(RSI, [R8, R9, R10][r - 1], 1, pf)
+        if pf > 0
+            a.prefetch(pm, 1)
         a.vmovdqu_rm(1, bc, wm)
         a.vpsrlw_ri(1, bc + 1, bc, 4)
         a.vint_rm(1, 1, 219, bc, bc, at(RSP, R4K_MASK))
