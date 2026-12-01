@@ -163,11 +163,9 @@ fn main() ! gpu.GpuError
         for v in s
             if v > mx
                 mx = v
-        mut sum := 0.0.to_f32()
         for t in 0..npos
-            e := decode.exp32(s[t] - mx)
-            s[t] = e
-            sum = sum + e
+            s[t] = decode.exp32(s[t] - mx)
+        sum := decode.tree32(s)
         mut wt := [s[t] / sum for t in 0..npos]
         while wt.len() % 16 != 0
             wt.push(0.0.to_f32())
@@ -227,12 +225,12 @@ fn main() ! gpu.GpuError
     )])?
     mut fwant := List[f32]()
     for r in 0..rows
-        mut acc := 0.0.to_f32()
+        mut terms := List[f32]()
         for g in 0..groups
             sg := sc16.f16_le(2 * (r * groups + g)).to_f32()
             bg := bi16.f16_le(2 * (r * groups + g)).to_f32()
             fv := sv[r * groups + g].to_f32()
-            acc = acc + (sg * (sxv[g] * fv + cxv[g]) + bg * xsv[g])
-        fwant.push(acc)
+            terms.push(sg * (sxv[g] * fv + cxv[g]) + bg * xsv[g])
+        fwant.push(decode.tree32(terms))
     assert(fo.read_f32(rows) == fl(fwant), "fold32 differs")
     print("gpu ops32 ok")

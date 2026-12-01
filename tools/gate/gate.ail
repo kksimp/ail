@@ -5434,6 +5434,15 @@ fn Gate.ffi_abi(mut self)
     if r.status != 0 or not (r.out.contains("ffi-abi: GREEN") or r.out.contains("ffi-abi: SKIPPED"))
         self.red("ffi-abi", "exit {r.status}\n{r.out}")
 
+## The fast-core reading of the runtime (`conc.par.26`, ADR 1428) on made-up sysfs trees; Linux only.
+fn Gate.par_cores(mut self)
+    if (env.get("OS") else "") == "Windows_NT"
+        return
+    r := sh_run("bash tools/par-cores/run.sh 2>&1")
+    if r.status != 0
+        or not (r.out.contains("par-cores: GREEN") or r.out.contains("par-cores: SKIPPED"))
+        self.red("par-cores", "exit {r.status}\n{r.out}")
+
 fn main() !
     args := env.args()
     all := [
@@ -5466,6 +5475,7 @@ fn main() !
         "apicontract",
         "stress",
         "ffi_abi",
+        "par_cores",
     ]
     suites := if args.len() == 0 then all else args
     tmp := temp_dir()
@@ -5540,6 +5550,7 @@ fn main() !
             "apicontract" => g.apicontract(tmp)
             "stress" => g.stress(tmp)
             "ffi_abi" => g.ffi_abi()
+            "par_cores" => g.par_cores()
             _ =>
                 io.eprint("unknown suite {s}; suites: {all.join(" ")} selfhost")
                 io.exit(2)

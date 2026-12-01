@@ -971,6 +971,26 @@ fn main()
     print(r)                                  # [0, 3, 6, 9]
 ```
 
+**conc.par.26** — The runtime reads which cores are fast on a machine whose cores differ in speed,
+and `AIL_PAR_LOG` ends its region line with `, fast cores N` when it finds two or more of them.
+Linux with Intel performance and efficiency cores lists the CPUs of the first kind in
+`cpu_core/cpus` (and has `cpu_atom/cpus`); Linux on Arm gives each CPU a `cpu_capacity`, and the fast
+cores are those at half the highest capacity or more; Windows gives each CPU set an efficiency
+class, and the fast cores are those of the highest class. None is read when all cores are alike, when
+fewer than two are fast, or when the system gives no answer. The count feeds the worker counts
+`conc.par.23` tries. The default pool is unchanged on these systems (it is only the performance
+cores on Apple Silicon, `conc.par.24`). The environment variable `AIL_CPU_SYSFS` names another
+root for the Linux files (default `/sys/devices`); it exists for tests. Only the time of a region can
+change (`conc.par.1`). *(ADR 1428)*
+
+```ail rules=conc.par.26
+fn main()
+    mut out := [0, 0, 0, 0]
+    par for i in 0..4
+        out[i] = i * i
+    print(out)                                # [0, 1, 4, 9] on every machine
+```
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next

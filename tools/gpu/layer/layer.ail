@@ -1861,8 +1861,16 @@ fn bench(pos int) !
                 labels.push(label)
             cost[label] += best
             count[label] += 1
+        # What an op costs inside the one command buffer: the layer without that op's dispatches (numbers wrong, time only).
+        # A wait for one dispatch alone pays a command buffer each, so the sum of those is not the layer.
         for label in labels
-            print("  {label:<10} {count[label]:>2} dispatches {ms(cost[label]):>10} ms (each waited for alone)")
+            rest := [ld.jobs[i] for i in 0..ld.jobs.len() if cs.plan.steps[i].label != label]
+            mut without := 1000000000000
+            for _r in 0..5
+                t0 := time.mono_ns()
+                dev.run_all(rest)?
+                without = without.min(time.mono_ns() - t0)
+            print("  {label:<10} {count[label]:>2} dispatches {ms(cost[label]):>10} ms (each waited for alone); the layer without them {ms(without)} ms, so {ms(whole - without)} ms in the buffer")
 
         # The timing above ran in-place steps (rope, the bias add) again, so the attention's inputs are no longer the
         # layer's: the widths are checked on the buffers of a fresh run.
