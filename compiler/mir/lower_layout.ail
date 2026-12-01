@@ -1,0 +1,208 @@
+## Packing the `bool` fields of large structs (ADR pending, #1977 part 2).
+##
+## A struct object has one 8-byte slot per field (native-abi.md §2). A record
+## with many fields (a browser's page state, a parser's options) holds dozens
+## of `bool`s, each in a slot of its own. A struct with `PACK_MIN_FIELDS` or
+## more fields and two or more `bool` fields keeps its other fields in their
+## own slots, in order, and its `bool`s as bits of flag slots after them:
+## `PACK_BITS` to a slot, a bit holding 0 or 1. The slot list `structs[n]`
+## stays the logical view (names, types, order); `Layout` says where each
+## field lives.
+##
+## `Lower.load` and `Lower.store` take the field's index `k` and find the
+## struct from the object's type, so every read and write of a field is
+## already right: a `bool` read is the flag slot shifted and masked, a write
+## replaces its bit. What reads the slots as words does not go through them,
+## and this file gives it the physical view: `struct_words` (the object's
+## size), `Lower.init_struct` (a literal stores each flag slot once, so
+## native.sroa.1 still sees one store per slot), `Lower.copy_fields_into`
+## (a copy moves the flag slots whole), `phys_tys` (map-key shapes). What
+## keeps the logical layout: a struct under `PACK_MIN_FIELDS` fields (a list
+## may keep it in place, native.flat.1, or an enum may hold it, mem.layout.2:
+## both are at most 16 and 8 fields), a generic, unique or error struct, one
+## of the standard library, one with an `@observe` field or an
+## `impl Hash ... uses`, and any program run with `AIL_INSTRUMENT`.
+## `AIL_OPT_OFF=boolpack` turns packing off.
+##
+## The padding of a flag slot is zero (an object starts zeroed and a store
+## writes only its bit), so words that compare, hash or copy a struct by slot
+## stay right.
+use ast
+
+## The fewest fields of a packed struct: more than a list keeps in place
+## (`FLAT_MAX_FIELDS`), so no list or enum object holds one.
+PACK_MIN_FIELDS := 17
+
+## The fewest `bool` fields: two share a slot.
+PACK_MIN_BOOLS := 2
+
+## The `bool`s in one flag slot. Below 63 so a flag slot never has the sign bit.
+PACK_BITS := 32
+
+## Where the fields of one packed struct live.
+struct Layout
+    ## The slot of each field.
+    word List[int]
+    ## The bit of each field in its slot, -1 for a field that has the slot to itself.
+    bit List[int]
+    ## The type of each slot: its field's, `int` for a flag slot.
+    tys List[Ty]
+    ## The flag slots.
+    flags List[int]
+
+struct LayoutState
+    ## The packed structs by key; any other struct has one slot per field.
+    by Map[str, Layout]
+
+fn new_layouts() LayoutState
+    LayoutState(by: {})
+
+## The size of an object of struct `n`, in slots.
+fn Lower.struct_words(self, n str) int
+    if l := lay.by.get(n)
+        return l.tys.len()
+    structs[n].len()
+
+## The type of each slot of struct `n`, as map-key shapes see them.
+fn Lower.phys_tys(self, n str) List[Ty]
+    if l := lay.by.get(n)
+        return l.tys
+    [sl.ty for sl in structs[n]]
+
+## Whether struct `n` is packed.
+fn Lower.is_packed(self, n str) bool
+    lay.by.contains(n)
+
+## Decide whether struct `s` (key `key`, fields `slots`) is packed, and where
+## its fields go. `prog` holds the `impl Hash` blocks of its file.
+fn Lower.pack_struct(mut self, key str, s ast.StructDecl, slots List[Slot], prog ast.Program)
+    if slots.len() < PACK_MIN_FIELDS or not self.packable(key, s, prog)
+        return
+    mut bools := 0
+    for sl in slots
+        if sl.ty == Ty.Bool
+            bools += 1
+    if bools < PACK_MIN_BOOLS
+        return
+    mut word := List[int]()
+    mut bit := List[int]()
+    mut tys := List[Ty]()
+    for sl in slots
+        if sl.ty == Ty.Bool
+            word.push(-1)
+        else
+            word.push(tys.len())
+            tys.push(sl.ty)
+        bit.push(-1)
+    mut flags := List[int]()
+    mut used := PACK_BITS
+    for k in 0..slots.len()
+        if slots[k].ty != Ty.Bool
+            continue
+        if used == PACK_BITS
+            flags.push(tys.len())
+            tys.push(Ty.Int)
+            used = 0
+        word[k] = flags[flags.len() - 1]
+        bit[k] = used
+        used += 1
+    lay.by[key] = Layout(word: word, bit: bit, tys: tys, flags: flags)
+
+## Whether the struct may be packed at all.
+fn Lower.packable(self, key str, s ast.StructDecl, prog ast.Program) bool
+    if opt_off("boolpack") or s.generics.len() > 0 or s.is_unique or s.is_error or s.is_distinct
+        return false
+    if key.starts_with("std.") or key.starts_with("rt.")
+        return false
+    if (env.get("AIL_INSTRUMENT") else "") != ""
+        return false
+    for fd in s.fields
+        if fd.observe
+            return false
+    for im in prog.impls
+        if im.trait_name == "Hash" and im.uses.len() > 0 and im.target.name == s.name
+            return false
+    true
+
+## The type of object `obj`'s struct when its layout is packed.
+fn Lower.packed_of(self, obj int) Layout?
+    if lay.by.len() == 0 or obj < 0 or obj >= vals.len()
+        return none
+    match vals[obj]
+        Struct(n) => lay.by.get(n)
+        _ => none
+
+## Field `k` of object `obj` of type `t`: a whole slot, or a bit of one.
+fn Lower.load(mut self, obj int, k int, t Ty) int
+    if l := self.packed_of(obj)
+        if k >= 0 and k < l.word.len()
+            w := self.load_word(obj, l.word[k], if l.bit[k] < 0 then t else Ty.Int)
+            if l.bit[k] < 0
+                return w
+            moved := if l.bit[k] == 0 then w else op("shr", [w, konst(l.bit[k], Ty.Int)], Ty.Int)
+            return op("band", [moved, konst(1, Ty.Int)], t)
+    self.load_word(obj, k, t)
+
+## Set field `k` of object `obj` to `v`.
+fn Lower.store(mut self, obj int, k int, v int)
+    if l := self.packed_of(obj)
+        if k >= 0 and k < l.word.len()
+            if l.bit[k] < 0
+                self.store_word(obj, l.word[k], v)
+                return
+            old := self.load_word(obj, l.word[k], Ty.Int)
+            keep := op("band", [old, konst(-1 - bit_mask(l.bit[k]), Ty.Int)], Ty.Int)
+            iv := self.bool_int(v)
+            put := if l.bit[k] == 0 then iv else op("shl", [iv, konst(l.bit[k], Ty.Int)], Ty.Int)
+            self.store_word(obj, l.word[k], op("bor", [keep, put], Ty.Int))
+            return
+    self.store_word(obj, k, v)
+
+## A new object of struct `n` (type `t`) with field values `vs`: each flag
+## slot is built in registers and stored once.
+fn Lower.init_struct(mut self, n str, t Ty, vs List[int]) int
+    l := lay.by.get(n) else
+        obj := call("rt.obj_new", [konst(8 * vs.len(), Ty.Int), konst(OBJ_STRUCT, Ty.Int)], t)
+        for k in 0..vs.len()
+            self.store_word(obj, k, vs[k])
+        return obj
+    obj := call("rt.obj_new", [konst(8 * l.tys.len(), Ty.Int), konst(OBJ_STRUCT, Ty.Int)], t)
+    mut acc := [-1 for _ in l.tys]
+    for k in 0..vs.len()
+        if l.bit[k] < 0
+            self.store_word(obj, l.word[k], vs[k])
+            continue
+        w := l.word[k]
+        iv := self.bool_int(vs[k])
+        part := if l.bit[k] == 0 then iv else op("shl", [iv, konst(l.bit[k], Ty.Int)], Ty.Int)
+        acc[w] = if acc[w] < 0 then part else op("bor", [acc[w], part], Ty.Int)
+    for w in l.flags
+        self.store_word(obj, w, acc[w])
+    obj
+
+## A new object of struct `n` that is a copy of `x`: `copy_fields` of the
+## field values (`deep` copies those that need it) and the flag slots whole.
+fn Lower.copy_fields_into(mut self, n str, x int, obj int)
+    slots := structs[n]
+    l := lay.by.get(n) else return
+    for k in 0..slots.len()
+        if l.bit[k] >= 0
+            continue
+        st := slots[k].ty
+        mut v := self.load_word(x, l.word[k], st)
+        if needs_copy(st)
+            v = self.copy_value(Val(id: v, ty: st))
+        self.store_word(obj, l.word[k], v)
+    for w in l.flags
+        self.store_word(obj, w, self.load_word(x, w, Ty.Int))
+
+## `1 << b`.
+fn bit_mask(b int) int
+    mut m := 1
+    for _ in 0..b
+        m *= 2
+    m
+
+## A `bool` (0 or 1 in a register) as an `int`.
+fn Lower.bool_int(mut self, v int) int
+    emit(inst(-1, "copy", [v]), Ty.Int)

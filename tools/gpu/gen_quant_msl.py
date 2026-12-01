@@ -27,6 +27,8 @@ cur = path.read_text()
 new = cur.split(MARK)[0] + MARK + 'FUSED32_MSL := "' + lit(expanded()) + '"\n'
 # the K-format fused kernels (std.gpu.39): fused32k.h after the whole of the above, whose FQ_PARAMS and FQ_ARGS it uses
 new += 'FUSED32K_MSL := "' + lit(expanded() + "\n" + read("fused32k.h")) + '"\n'
+# the fast float product (std.gpu.52): gemv.h alone, it needs nothing of the f32 profile
+new += 'GEMV_MSL := "' + lit(read("gemv.h")) + '"\n'
 if "--check" in sys.argv:
     if new != cur:
         print("std/gpu/quant.ail is out of date: run tools/gpu/gen_quant_msl.py")
