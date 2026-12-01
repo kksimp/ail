@@ -351,7 +351,10 @@ fn main()
 
 A function's own `ensures result.all(|v| COND)` is proved at a return of a list literal, or
 of a list comprehension over one `for` (with an optional `if`), whose element is an `int`
-expression of the facts above; any other body leaves it checked at run time.
+expression of the facts above, or of a `mut` list local that `push` alone has built (it starts empty, `List[int]()`, or
+as a literal; the only uses of its name are `push`, `len`, `is_empty`, `contains`, `first`, `last`, `get`, an index read,
+a `for` over it and the `return`), each pushed element read at the facts where it is pushed. Any other body leaves it
+checked at run time.
 
 ```ail tool=prove,FILE expect=proved rules=contract.prove.2
 fn acts(n int) List[int]
@@ -368,6 +371,19 @@ fn first(n int) int
 
 fn main()
     print(first(3))
+```
+
+```ail tool=prove,FILE expect=proved rules=contract.prove.2
+fn squares_mod(n int) List[int]
+    requires n >= 0
+    ensures result.all(|v| v >= 0 and v < 100)
+    mut out := List[int]()
+    for i in 0..n
+        out.push(i % 100)
+    out
+
+fn main()
+    print(squares_mod(5).len())
 ```
 
 **contract.prove.3** — There is no solver: the result depends only on the
