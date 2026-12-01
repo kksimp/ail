@@ -4,6 +4,7 @@
 ## Run: `./ail run tools/gpu/layer/gemvcheck.ail` (Mac only).
 use std.gpu
 use std.gpu.decode
+use std.gpu.layer
 use std.gpu.quant
 
 fn half_bits(f float) int
@@ -61,12 +62,8 @@ fn check(dev gpu.Device, rows int, cols int, group int, has_res bool) int ! gpu.
     res.write_f32(rv)
     out := dev.buffer(4 * rows)?
     p := quant.gemv_u4f_pipeline(dev)?
-    dev.run(
-        p,
-        [wb, xb, scb, bib, res, out],
-        [rows, groups, rb, gb, 0, if has_res then 1 else 0],
-        (rows + 7) / 8 * 64,
-    )?
+    j := quant.gemv_u4f_job(p, wb, xb, scb, bib, res, out, rows, groups, rb, gb, 0, has_res)
+    dev.run_all([j])?
     got := out.read_f32(rows)
     mut bad := 0
     mut worst := 0.0
@@ -95,11 +92,50 @@ fn check(dev gpu.Device, rows int, cols int, group int, has_res bool) int ! gpu.
     print("rows {rows} cols {cols} group {group} res {has_res}: worst {worst:.2e} {if bad > 0 then "FAIL" else "ok"}")
     bad
 
+## `Ops32.rms` and `Kernels32.swiglu_at` (what the float mode uses in place of the packing kernels) against CPU f64 expressions.
+fn check_ops(dev gpu.Device) int ! gpu.GpuError
+    o := decode.open32(dev)?
+    k := layer.open32(dev)?
+    n := 1536
+    xv := [((i * 7 + 3) % 23).to_float() / 11.0 - 1.0 for i in 0..n]
+    wv := [1.0 + (i % 5).to_float() / 10.0 for i in 0..n]
+    xb := dev.buffer(4 * n)?
+    wb := dev.buffer(4 * n)?
+    yb := dev.buffer(4 * n)?
+    xb.write_f32(xv)
+    wb.write_f32(wv)
+    dev.run_all([o.rms(xb, wb, yb, n, 0.000001.to_f32(), 1)])?
+    y := yb.read_f32(n)
+    mut ss := 0.0
+    for v in xv
+        ss += v * v
+    kk := 1.0 / (ss / n.to_float() + 0.000001).sqrt()
+    mut bad := 0
+    for i in 0..n
+        if (y[i] - xv[i] * kk * wv[i]).abs() > 0.0001
+            bad += 1
+    print("rms mode 1: {bad} of {n} differ")
+    m := 8960
+    gu := [((i * 5 + 1) % 31).to_float() / 10.0 - 1.5 for i in 0..2 * m]
+    gb := dev.buffer(8 * m)?
+    ob := dev.buffer(4 * m)?
+    gb.write_f32(gu)
+    dev.run_all([k.swiglu_at(gb, ob, m)])?
+    out := ob.read_f32(m)
+    mut bad2 := 0
+    for i in 0..m
+        g := gu[i]
+        want := g / (1.0 + (-g).exp()) * gu[m + i]
+        if (out[i] - want).abs() > 0.0001
+            bad2 += 1
+    print("swiglu_at: {bad2} of {m} differ")
+    bad + bad2
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("no metal")
         return
-    mut bad := 0
+    mut bad := check_ops(dev)?
     bad += check(dev, 2048, 1536, 64, false)?
     bad += check(dev, 1536, 1536, 64, true)?
     bad += check(dev, 17920, 1536, 64, false)?
