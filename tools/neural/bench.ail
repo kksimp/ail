@@ -34,62 +34,68 @@ fn halves(mut r Rng, n int, scale float) bytes
         b.push_f16_le((r.next() % 2001 - 1000).to_float() * scale / 1000.0)
     bytes.from_list(b)
 
-## A weight `[n, k, 1, 1]` in the form `kind`: f16, pal4 (one table), pal4g16 (a table per 16 rows), pal4b32 (a table
-## per 32 weights of a row: a llama.cpp Q4 block), q8b32 and q4b32 (blockwise integers per 32), q4c (int4 per row).
+## The number after `prefix` in `kind` (`pal4b32` with `pal4b` is 32), or `none`.
+fn num_after(kind str, prefix str) int?
+    if not kind.starts_with(prefix)
+        return none
+    kind.slice(prefix.len()).to_int()
+
+## The largest of 16, 8, 4, 2 and 1 that divides `n`.
+fn rows_block(n int) int
+    for g in [16, 8, 4, 2]
+        if n % g == 0
+            return g
+    1
+
+## A weight `[n, k, 1, 1]` in the form `kind`: `f16`; `pal4` (one table), `pal4g` (a table per 16 rows, or the largest
+## of 8, 4, 2 that divides `n`), `pal4r` (a table per row), `pal4bN` (a table per N weights of a row: N = 32 is a
+## llama.cpp Q4 block); `q4c` (4-bit integers, a scale per row), `q4bN` and `q8bN` (a scale per N weights of a row).
 fn weight(mut p neural.Program, mut r Rng, kind str, n int, k int) neural.Val
     shape := [n, k, 1, 1]
     s := 1.0 / k.to_float().sqrt()
     if kind == "f16"
         return p.weight_f16(halves(mut r, n * k, s), shape)
-    if kind == "pal4"
-        return p.weight_palette(noise(mut r, n * k / 2), 4, halves(mut r, 16, s), shape, shape)
-    if kind == "pal4g16"
+    mut blocks := shape
+    if kind == "pal4g" or kind == "pal4g16"
+        blocks = [rows_block(n), k, 1, 1]
+    elif kind == "pal4r" or kind == "q4c"
+        blocks = [1, k, 1, 1]
+    elif b := num_after(kind, "pal4b")
+        blocks = [1, b, 1, 1]
+    elif b := num_after(kind, "q4b")
+        blocks = [1, b, 1, 1]
+    elif b := num_after(kind, "q8b")
+        blocks = [1, b, 1, 1]
+    elif kind != "pal4"
+        unreachable("unknown weight kind {kind}")
+    nb := n * k / (blocks[0] * blocks[1])
+    if kind.starts_with("pal4")
         return p.weight_palette(
             noise(mut r, n * k / 2),
             4,
-            halves(mut r, 16 * n / 16, s),
+            halves(mut r, 16 * nb, s),
             shape,
-            [16, k, 1, 1],
+            blocks,
         )
-    if kind == "pal4b32"
-        return p.weight_palette(
-            noise(mut r, n * k / 2),
-            4,
-            halves(mut r, 16 * n * k / 32, s),
-            shape,
-            [1, 32, 1, 1],
-        )
-    if kind == "q8b32"
+    if kind.starts_with("q8")
         return p.weight_blockwise(
             noise(mut r, n * k),
             8,
             true,
-            halves(mut r, n * k / 32, s / 64.0),
+            halves(mut r, nb, s / 64.0),
             bytes.from_list([]),
             shape,
-            [1, 32, 1, 1],
+            blocks,
         )
-    if kind == "q4b32"
-        return p.weight_blockwise(
-            noise(mut r, n * k / 2),
-            4,
-            false,
-            halves(mut r, n * k / 32, s / 8.0),
-            halves(mut r, n * k / 32, 8.0),
-            shape,
-            [1, 32, 1, 1],
-        )
-    if kind == "q4c"
-        return p.weight_blockwise(
-            noise(mut r, n * k / 2),
-            4,
-            true,
-            halves(mut r, n, s / 8.0),
-            bytes.from_list([]),
-            shape,
-            [1, k, 1, 1],
-        )
-    unreachable("unknown weight kind {kind}")
+    p.weight_blockwise(
+        noise(mut r, n * k / 2),
+        4,
+        true,
+        halves(mut r, nb, s / 8.0),
+        bytes.from_list([]),
+        shape,
+        blocks,
+    )
 
 ## `layers` decoder layers without attention (RMSNorm, the seven products, SiLU, residuals) over `s` tokens.
 fn layers_program(kind str, layers int, s int) neural.Program
@@ -159,7 +165,7 @@ fn main() ! neural.NeuralError
         return
     dir := args[0]
     secs := if args.len() > 1 then (args[1].to_float() else 2.0) else 2.0
-    all := "up_f16,up_pal4,up_pal4g16,up_pal4b32,up_q8b32,up_q4b32,up_q4c,head_pal4g16,layer4_f16,layer4_pal4g16,layer4_pal4b32,layer4_pal4g16_s64,layer4_pal4g16_s256,layer4_f16_s64"
+    all := "up_pal4r,up_pal4b64,up_pal4b128,up_pal4b256,up_pal4b512,up_q4b64,up_q4b128,up_q4b256,up_q4b512,up_q8b256,up_q4c,head_pal4g,head_q4c,layer4_pal4g,layer4_q4c,layer4_pal4r,layer4_pal4g_s16,layer4_pal4g_s64,layer4_pal4g_s128,layer4_pal4g_s256,layer4_q4c_s64,layer4_q4c_s256"
     cases := (if args.len() > 2 then args[2] else all).split(",")
     here := neural.available()
     if not here
@@ -193,6 +199,13 @@ fn main() ! neural.NeuralError
                 m.release()
                 continue
             med, best, n := got
+            xs := x.read()
+            w0 := time.mono_ns()
+            for _ in 0..20
+                x.write(xs)
+                m.run()?
+                m.output("y").read()
+            full := (time.mono_ns() - w0).to_float() / 20000000.0
             y := m.output("y").read()
             mut diff := 0.0
             if reference.len() == 0
@@ -200,5 +213,5 @@ fn main() ! neural.NeuralError
             else
                 for i in 0..y.len()
                     diff = diff.max((y[i] - reference[i]).abs())
-            print("  {u}: load {load_ms} ms, median {med:.3} ms, best {best:.3} ms, n {n}, max diff vs CPU {diff:.4}")
+            print("  {u}: load {load_ms} ms, median {med:.3} ms, best {best:.3} ms, n {n}, with write and read {full:.3} ms, max diff vs CPU {diff:.4}")
             m.release()
