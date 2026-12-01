@@ -484,6 +484,7 @@ static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, 
     }
     return total;
 }
+#endif  // __METAL_VERSION__ (the product macro below is plain code; tools/gpu/test_product32.cpp instantiates it)
 
 // A one-token product with its fold (std.gpu.21): `fold_u4i8` of fused32.h for one lane, with the layout of the threads
 // a choice of the caller. A threadgroup is `rpt` rows of `tpr` threads: thread `lid` is thread `lid % tpr` of row
@@ -610,7 +611,8 @@ kernel void NAME(                                                               
         float total = coop ? coop_total : e32_acc_done(acc);                                                            \
         out[row] = has_res != 0 ? res[row] + total : total;                                                             \
     }                                                                                                                   \
-}                                                                                                                       \
+}
+#ifdef __METAL_VERSION__
 LAYER32_PRODUCT(product_u4i8_f32_c32, 32)
 LAYER32_PRODUCT(product_u4i8_f32_c64, 64)
 LAYER32_PRODUCT(product_u4i8_f32_c128, 128)
