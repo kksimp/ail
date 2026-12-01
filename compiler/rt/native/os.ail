@@ -33,6 +33,9 @@ OS_AREA_SIZE := 65536
 # The status words of `os_ok` and `os_kind`, after win.ail's offsets.
 OS_ST_OK := 65024
 OS_ST_ERR := 65032
+# A timespec for the clocks (16 bytes) and the "no AIL_STUBS in the environment" flag (stub.ail), after the status words.
+OS_TS := 65040
+OS_NOSTUB := 65056
 OS_PATH_MAX := 4095
 OS_IN_SIZE := 65536
 
@@ -739,8 +742,8 @@ fn time_mono_ns() int
         return win_mono_ns()
     if target() == 2
         return import_call("_clock_gettime_nsec_np", 8, 0, 0, 0)
-    # Not the shared scratch area (see `time_now_ms`).
-    ts := alloc_raw(16, KIND_BYTES)
+    # This thread's scratch area: no allocation per call.
+    ts := os_scratch(OS_TS)
     syscall(os_pick(228, 113, 0), 1, ts, 0, 0, 0, 0)
     load64(ts) * 1000000000 + load64(ts + 8)
 
