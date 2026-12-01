@@ -940,3 +940,125 @@ pub fn parse(data bytes) Stream ! Av1Error
     if tile_len == 0
         return bad(Av1Kind.BadStream, "no tile data")
     Stream(seq: s, frame: f, tile_off: tile_off, tile_len: tile_len)
+
+# ---- the symbol decoder (8.2) ----
+
+EC_PROB_SHIFT := 6
+EC_MIN_PROB := 4
+
+## The arithmetic decoder of one tile (8.2): `init_symbol`, `read_symbol`, `read_bool` and
+## `read_literal`. The adaptive distributions live in one list the caller owns; a distribution of
+## `n` symbols is `n + 1` entries at an offset of that list (the last entry counts decodes).
+pub struct Symbols
+    data bytes
+    bitpos int
+    end_bit int
+    value int
+    range int
+    max_bits int
+    update bool
+
+fn Symbols.bits(mut self, n int) int
+    mut v := 0
+    mut i := 0
+    while i < n
+        byte := self.data[self.bitpos >> 3].to_int()
+        v = v * 2 + (byte >> (7 - self.bitpos.bit_and(7))).bit_and(1)
+        self.bitpos += 1
+        i += 1
+    v
+
+## init_symbol(sz) (8.2.2) for the `size` bytes at byte `off` of `data`. `update` is
+## `not disable_cdf_update`: whether `symbol` adapts the distributions it reads.
+pub fn symbols(data bytes, off int, size int, update bool) Symbols
+    mut s := Symbols(
+        data: data,
+        bitpos: off * 8,
+        end_bit: (off + size) * 8,
+        value: 0,
+        range: 32768,
+        max_bits: 8 * size - 15,
+        update: update,
+    )
+    num := if size * 8 < 15 then size * 8 else 15
+    buf := s.bits(num)
+    padded := buf << (15 - num)
+    s.value = 32767 ^ padded
+    s
+
+fn floor_log2(x int) int
+    mut n := 0
+    mut v := x
+    while v > 1
+        v = v >> 1
+        n += 1
+    n
+
+## read_symbol(cdf) (8.2.6): decodes one of `n` symbols with the distribution `cdf[at..=at + n]`
+## and adapts it (8.2.6, the update step) unless the frame turned adaptation off.
+pub fn Symbols.symbol(mut self, mut cdf List[int], at int, n int) int
+    mut cur := self.range
+    mut prev := cur
+    mut sym := -1
+    while true
+        sym += 1
+        prev = cur
+        f := 32768 - cdf[at + sym]
+        cur = (((self.range >> 8) * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+            + EC_MIN_PROB * (n - sym - 1)
+        if self.value >= cur
+            break
+    self.range = prev - cur
+    self.value = self.value - cur
+    self.renorm()
+    if self.update
+        cnt := cdf[at + n]
+        lg := floor_log2(n)
+        rate := 3
+            + (if cnt > 15 then 1 else 0)
+            + (if cnt > 31 then 1 else 0)
+            + (if lg < 2 then lg else 2)
+        mut tmp := 0
+        mut i := 0
+        while i < n - 1
+            if i == sym
+                tmp = 32768
+            c := cdf[at + i]
+            if tmp < c
+                cdf[at + i] = c - ((c - tmp) >> rate)
+            else
+                cdf[at + i] = c + ((tmp - c) >> rate)
+            i += 1
+        if cnt < 32
+            cdf[at + n] = cnt + 1
+    sym
+
+## The renormalisation of read_symbol: shift the range up to 16 bits and read the same number
+## of new bits (zeros past the end of the data).
+fn Symbols.renorm(mut self)
+    bits := 15 - floor_log2(self.range)
+    self.range = self.range << bits
+    avail := if self.max_bits > 0 then self.max_bits else 0
+    num := if bits < avail then bits else avail
+    new_data := self.bits(num)
+    padded := new_data << (bits - num)
+    self.value = padded ^ (((self.value + 1) << bits) - 1)
+    self.max_bits -= bits
+
+## read_bool() (8.2.3): one bit at probability one half. The throwaway distribution is not adapted.
+pub fn Symbols.bool(mut self) int
+    mut cdf := [16384, 32768, 0]
+    upd := self.update
+    self.update = false
+    v := self.symbol(mut cdf, 0, 2)
+    self.update = upd
+    v
+
+## read_literal(n) (8.2.5): n bits, most significant first.
+pub fn Symbols.literal(mut self, n int) int
+    mut x := 0
+    mut i := 0
+    while i < n
+        x = 2 * x + self.bool()
+        i += 1
+    x
