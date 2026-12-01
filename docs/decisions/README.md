@@ -1215,6 +1215,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1429](1429-time-context-switches.md) | `time.voluntary_switches` and `time.involuntary_switches` (`std.time.6`) *(delegated)* | Accepted | 2026-12-01 |
 | [1432](1432-vector-tanh-erf.md) | `tanh` and `erf` in vector lanes, bit-exact (native.vec.11) *(delegated)* | Accepted | 2026-12-01 |
 | [1437](1437-fused-rows-and-token-lanes.md) | Fused `rows_u4i8` kernels, the lanes of several tokens, assembled packing (type.bytes.51-52; amends 1389) *(delegated)* | Accepted | 2026-12-01 |
+| [1440](1440-std-app-font-weight-variations-presented.md) | `std.app`: numeric weight and `font-variation-settings` on text (`StrStyled`, `Measure`) and the `presented` event *(delegated)* | Accepted | 2026-12-01 |
 | [1439](1439-attention-kernels-and-fused-prefetch.md) | `mix_f16` and `scores_f16` kernels (`rt.vec_mix16h`, `rt.vec_dots16h`, same bits) and a 16 K prefetch in the fused rows kernels on x86-64 *(delegated)* | Accepted | 2026-12-01 |
 | [1442](1442-list-u8-in-place-stores.md) | In-place stores on a `List[u8]`: `xs.set_u16_le(at, v)` and its kin (type.bytes.53) *(delegated)* | Accepted | 2026-12-01 |
 | [1443](1443-to-float-sign-and-bare-point.md) | `to_float` reads a leading `+` and a bare point (amends `type.num.8`, ADR 0130) *(delegated)* | Accepted | 2026-12-01 |
