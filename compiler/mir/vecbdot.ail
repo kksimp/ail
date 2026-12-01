@@ -4,6 +4,7 @@
 ##     for i in 0..n
 ##         s += a.u8(i) * b.i8(i)
 ##
+## (or `u8` times `u8`, or a plain sum `s += a.u8(i)`: `rt.bytes_dot_u8u8`, `rt.bytes_sum_u8`)
 ## runs as one call to `rt.bytes_dot`, whose blocks of 32 are the vector kernel of `dot_u8i8` and `dot_i8`
 ## (type.bytes.19), when the loop's bounds checks are gone (native.bce.1) and the trip count is at least 32.
 ## An `int` sum is exact, so any order gives the scalar loop's value. What has to stay is the trap
@@ -11,6 +12,10 @@
 ## within 2^55 of the start value, and a start value within 2^62 of zero leaves every partial sum and the
 ## final sum in range. A loop for which the guard fails runs as written, as does every loop that does not
 ## have the shape. `AIL_OPT_OFF=vbdot` turns the pass off.
+
+## Whether a value of the body is a term of the sum: a product of two bytes, or a byte read as `u8`.
+fn bdot_term(y BSym) bool
+    y.kind == "prod" or (y.kind == "byte" and not y.sg)
 
 ## Fewest iterations that take the kernel.
 BDOT_MIN := 32
@@ -119,7 +124,7 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
                         sym[i.dst] = BSym(kind: "step", x: 0, y: 0, k: 1, sg: false, sy: false)
                     else
                         sym[i.dst] = BSym(kind: "idx", x: 0, y: 0, k: k, sg: false, sy: false)
-                elif a == s and sym.contains(bb) and sym[bb].kind == "prod" and i.dst == latch[j]
+                elif a == s and sym.contains(bb) and bdot_term(sym[bb]) and i.dst == latch[j]
                     prod = bb
                     sym[i.dst] = BSym(kind: "acc", x: 0, y: 0, k: 0, sg: false, sy: false)
                 else
@@ -141,10 +146,20 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
                         sy: false,
                     )
             elif i.op == "prim" and i.name == "load8"
-                p := i.arg(0)
-                if not sym.contains(p) or sym[p].kind != "ptr" or sym[p].k != 16
-                    return none
-                sym[i.dst] = BSym(kind: "byte", x: sym[p].x, y: 0, k: 0, sg: false, sy: false)
+                if i.n == 2
+                    # The folded form (fold.ail): the address of the bytes and the index, 16 past the counter.
+                    p := i.arg(0)
+                    ix := i.arg(1)
+                    if not sym.contains(p) or sym[p].kind != "base" or not sym.contains(ix)
+                        return none
+                    if sym[ix].kind != "idx" or sym[ix].k != 16
+                        return none
+                    sym[i.dst] = BSym(kind: "byte", x: sym[p].x, y: 0, k: 0, sg: false, sy: false)
+                else
+                    p := i.arg(0)
+                    if not sym.contains(p) or sym[p].kind != "ptr" or sym[p].k != 16
+                        return none
+                    sym[i.dst] = BSym(kind: "byte", x: sym[p].x, y: 0, k: 0, sg: false, sy: false)
             elif i.op == "shl" or i.op == "shr"
                 v := i.arg(0)
                 if const_of(f, defs, i.arg(1)) != 56 or not sym.contains(v)
@@ -183,7 +198,11 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
     mut xa := pr.x
     mut xb := pr.y
     mut unsigned := 1
-    if not pr.sg and pr.sy
+    # The callee: the dot of `u8` and `i8` (`unsigned` 1), of two `i8` (0), of two `u8`, or the sum of `u8`.
+    mut callee := "rt.bytes_dot"
+    if pr.kind == "byte"
+        callee = "rt.bytes_sum_u8"
+    elif not pr.sg and pr.sy
         unsigned = 1
     elif pr.sg and not pr.sy
         xa = pr.y
@@ -191,23 +210,7 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
     elif pr.sg and pr.sy
         unsigned = 0
     else
-        return none
-    # Nothing outside the loop reads what the loop defines, except through the header's exit edge.
-    for b in 0..f.blocks.len()
-        if lp.member[b]
-            continue
-        for i in f.blocks[b].insts
-            for a in i.operands()
-                if lp.member[defs[a].block] or a == c.p or a == s
-                    return none
-        for u in f.blocks[b].term.uses()
-            if lp.member[defs[u].block] or u == c.p or u == s
-                return none
-    ex := c.exit
-    exit_args := hb.term.args[1]
-    for a in exit_args
-        if a != s and a != c.p and lp.member[defs[a].block]
-            return none
+        callee = "rt.bytes_dot_u8u8"
     pre := lp.pre
     args0 := f.blocks[pre].term.args[0]
     s0 := args0[j]
@@ -245,22 +248,23 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
     g.blocks.push(Block(params: [], insts: b3, term: guard_term(t3, g4, h, fall)))
     g.blocks.push(Block(params: [], insts: b4, term: guard_term(t4, kern, h, fall)))
     mut kb := List[Inst]()
-    u := bconst(mut g, mut kb, unsigned)
     tot := bnew(mut g, Ty.Int)
-    mut call := inst(tot, "call", [xa, lo, xb, lo, n, u])
-    call.name = "rt.bytes_dot"
+    mut call := inst(tot, "call", [xa, lo, n])
+    if callee == "rt.bytes_dot"
+        u := bconst(mut g, mut kb, unsigned)
+        call = inst(tot, "call", [xa, lo, xb, lo, n, u])
+    elif callee == "rt.bytes_dot_u8u8"
+        call = inst(tot, "call", [xa, lo, xb, lo, n])
+    call.name = callee
     kb.push(call)
     send := bnew(mut g, Ty.Int)
     kb.push(inst(send, "add", [s0, tot]))
-    mut fin := List[int]()
-    for a in exit_args
-        if a == s
-            fin.push(send)
-        elif a == c.p
-            fin.push(n)
-        else
-            fin.push(a)
-    g.blocks.push(Block(params: [], insts: kb, term: jump_to(ex, fin)))
+    # Into the header with the counter at the bound: its test fails and the loop's own exit edge runs, so every
+    # use of the counter and the sum after the loop sees the final values.
+    mut fin := args0
+    fin[c.k] = n
+    fin[j] = send
+    g.blocks.push(Block(params: [], insts: kb, term: jump_to(h, fin)))
     for i in tst
         g.blocks[pre].insts.push(i)
     g.blocks[pre].term = guard_term(t1, g2, h, fall)

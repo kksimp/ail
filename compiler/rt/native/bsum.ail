@@ -1,0 +1,51 @@
+## Byte loops that the vector pass turns into calls (native.vec.9, ADR 1426): the sum of the products of two `u8` runs,
+## and the sum of one `u8` run. Both are exact `int` sums, so every path gives the scalar loop's value.
+
+## The sum of `a[ao + i] * b[bo + i]` for `i < n` (in range, checked by the caller), both read as `u8`. Whole blocks of 32
+## go to a vector kernel in runs of at most 2^18 bytes (so that its word lanes cannot overflow); the rest is added here.
+fn bytes_dot_u8u8(a str, ao int, b str, bo int, n int) int
+    p := str_addr(a) + 16 + ao
+    q := str_addr(b) + 16 + bo
+    mut acc := 0
+    mut i := 0
+    while n - i >= 32
+        mut c := n - i
+        if c > 262144
+            c = 262144
+        c = c / 32 * 32
+        acc = acc + vec_dot_u8u8(p + i, q + i, c)
+        i = i + c
+    for j in i..n
+        acc = acc + load8(p + j) * load8(q + j)
+    acc
+
+## The sum of `a[ao + i]` for `i < n` (in range, checked by the caller), read as `u8`.
+fn bytes_sum_u8(a str, ao int, n int) int
+    p := str_addr(a) + 16 + ao
+    mut acc := 0
+    mut i := 0
+    while n - i >= 32
+        mut c := n - i
+        if c > 262144
+            c = 262144
+        c = c / 32 * 32
+        acc = acc + vec_sum_u8(p + i, c)
+        i = i + c
+    for j in i..n
+        acc = acc + load8(p + j)
+    acc
+
+## The sum of the products of the `n` (a multiple of 32, not 0, at most 2^18) bytes at `p` and `q`, both as `u8` (an
+## assembled kernel on x86-64 and ARM64; this body is its definition).
+fn vec_dot_u8u8(p int, q int, n int) int
+    mut acc := 0
+    for i in 0..n
+        acc = acc + load8(p + i) * load8(q + i)
+    acc
+
+## The sum of the `n` (a multiple of 32, not 0, at most 2^18) bytes at `p` as `u8` (a kernel; this body is its definition).
+fn vec_sum_u8(p int, n int) int
+    mut acc := 0
+    for i in 0..n
+        acc = acc + load8(p + i)
+    acc

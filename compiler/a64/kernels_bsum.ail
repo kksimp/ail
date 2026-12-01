@@ -1,0 +1,74 @@
+## The byte kernels of the vector pass (native.vec.9, ADR 1426): `rt.vec_dot_u8u8(p, q, n)` and `rt.vec_sum_u8(p, n)` of
+## compiler/rt/native/bsum.ail, whose AIL bodies are their definitions. They use v0 to v3 and v16 to v23 only.
+use codegen
+
+pub fn is_bsum_kernel(name str) bool
+    name == "rt.vec_dot_u8u8" or name == "rt.vec_sum_u8"
+
+pub fn gen_bsum_kernel(mut a Asm, name str)
+    if name == "rt.vec_dot_u8u8"
+        bsum_dot(mut a)
+    else
+        bsum_sum(mut a)
+
+## `umlal vd.4s, vn.4h, vm.4h` and `umlal2` (the high four halfwords), `uaddlp vd.8h, vn.16b`, `uadalp vd.4s, vn.8h`,
+## `uaddlv dd, vn.4s`: the unsigned forms of the instructions beside them in asm.ail.
+pub fn Asm.vumlal(mut self, d int, n int, m int)
+    self.word(rrr(778076160, d, n, m))
+
+pub fn Asm.vumlal_hi(mut self, d int, n int, m int)
+    self.word(rrr(1851817984, d, n, m))
+
+pub fn Asm.vuaddlp16b(mut self, d int, n int)
+    self.word(1847601152 + n * 32 + d)
+
+pub fn Asm.vuadalp4s(mut self, d int, n int)
+    self.word(1851811840 + n * 32 + d)
+
+pub fn Asm.vuaddlv4s(mut self, d int, n int)
+    self.word(1857042432 + n * 32 + d)
+
+## `rt.vec_dot_u8u8`: sixteen bytes of each a step, widened to halfwords (`ushll`) and multiplied into word lanes
+## (`umlal`): exact, and 2^18 bytes keep each lane under 2^30. x0 = p, x1 = q, x2 = n; the sum returns in x0.
+fn bsum_dot(mut a Asm)
+    for k in 0..4
+        a.vzero(k)
+    top := a.label()
+    a.bind(top)
+    for b in 0..2
+        a.ldr_q_post(16, 0)
+        a.ldr_q_post(17, 1)
+        a.vushll(20, 16)
+        a.vushll_hi(21, 16)
+        a.vushll(22, 17)
+        a.vushll_hi(23, 17)
+        a.vumlal(2 * b, 20, 22)
+        a.vumlal_hi(2 * b + 1, 20, 22)
+        a.vumlal(2 * b, 21, 23)
+        a.vumlal_hi(2 * b + 1, 21, 23)
+    a.alu_ri("sub", 2, 2, 32)
+    a.cbnz(2, top)
+    a.vadd4s(0, 0, 1)
+    a.vadd4s(2, 2, 3)
+    a.vadd4s(0, 0, 2)
+    a.vuaddlv4s(0, 0)
+    a.fmov_xd(0, 0)
+    a.ret()
+
+## `rt.vec_sum_u8`: pairs of bytes added to halfwords (`uaddlp`), pairs of those added into word lanes (`uadalp`), 32
+## bytes a step. x0 = p, x1 = n; the sum returns in x0.
+fn bsum_sum(mut a Asm)
+    a.vzero(0)
+    top := a.label()
+    a.bind(top)
+    a.ldr_q_post(16, 0)
+    a.ldr_q_post(17, 0)
+    a.vuaddlp16b(18, 16)
+    a.vuadalp4s(0, 18)
+    a.vuaddlp16b(19, 17)
+    a.vuadalp4s(0, 19)
+    a.alu_ri("sub", 1, 1, 32)
+    a.cbnz(1, top)
+    a.vuaddlv4s(0, 0)
+    a.fmov_xd(0, 0)
+    a.ret()
