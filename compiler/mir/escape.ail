@@ -99,6 +99,89 @@ fn es_reason(f Func, v0 int, sum Map[str, List[bool]], nr Map[str, List[bool]]) 
             return "other: branch"
     "local only"
 
+## Whether the group is lent to at least one borrowing call and used no other way than slot loads and stores.
+fn es_lent(f Func, grp Set[int], sum Map[str, List[bool]]) bool
+    mut lent := false
+    for blk in f.blocks
+        for i in blk.insts
+            for j in 0..i.argc()
+                if not grp.contains(i.arg(j)) or i.op == "copy"
+                    continue
+                if (i.op == "load" or i.op == "store") and j == 0
+                    continue
+                if i.op == "call" and st_call_borrows(sum, i.name, j)
+                    lent = true
+                    continue
+                return false
+        for u in blk.term.uses()
+            if grp.contains(u)
+                return false
+    lent
+
+## The value `v0` and its `copy`s.
+fn es_group(f Func, v0 int) Set[int]
+    mut grp := Set[int]()
+    grp.add(v0)
+    mut grew := true
+    while grew
+        grew = false
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "copy"
+                    and i.dst >= 0
+                    and grp.contains(i.arg(0))
+                    and not grp.contains(i.dst)
+                    grp.add(i.dst)
+                    grew = true
+    grp
+
+## Why SROA keeps a local-only struct object of `slots` slots built in block `ab`: the first rule it breaks.
+fn es_struct_why(f Func, grp Set[int], ab int, slots int) str
+    mut stores := [0 for _ in 0..slots]
+    mut outside := false
+    mut odd := false
+    for b in 0..f.blocks.len()
+        for i in f.blocks[b].insts
+            if i.op == "store" and grp.contains(i.arg(0))
+                k := i.imm / 8
+                if i.imm % 8 != 0 or i.imm < 0 or k >= slots
+                    odd = true
+                    continue
+                stores[k] += 1
+                if b != ab
+                    outside = true
+    if odd
+        return "odd slot offset"
+    for k in 0..slots
+        if stores[k] > 1
+            return "a slot is stored more than once"
+    if outside
+        return "a slot is stored outside the allocating block"
+    for k in 0..slots
+        if stores[k] == 0
+            return "a slot is never stored"
+    # The stored value's type per slot, and where it is stored in the allocating block.
+    mut sty := Map[int, str]()
+    mut sat := Map[int, int]()
+    for at in 0..f.blocks[ab].insts.len()
+        i := f.blocks[ab].insts[at]
+        if i.op == "store" and grp.contains(i.arg(0))
+            sty[i.imm / 8] = f.vals[i.arg(1)].name()
+            sat[i.imm / 8] = at
+    for b in 0..f.blocks.len()
+        for at in 0..f.blocks[b].insts.len()
+            i := f.blocks[b].insts[at]
+            if i.op != "load" or not grp.contains(i.arg(0))
+                continue
+            k := i.imm / 8
+            if i.imm % 8 != 0 or i.imm < 0 or k >= slots
+                return "odd slot offset"
+            if f.vals[i.dst].name() != (sty.get(k) else "")
+                return "a load's type differs from the stored value's"
+            if b == ab and at < (sat.get(k) else 0)
+                return "a load before the store"
+    "the object joins a block parameter or another group"
+
 ## Why SROA left a local-only `rt.obj_new` of constant size `size` and kind `tag` (-1 when not constant).
 fn es_local_why(size int, tag int) str
     if size < 0 or tag < 0
@@ -107,7 +190,7 @@ fn es_local_why(size int, tag int) str
         return "kind {tag}"
     if size / 8 > 16
         return "over 16 slots"
-    "slot stores or loads not simple"
+    "small struct"
 
 ## The report notes for `m` (one line per allocation kind and reason, then the top functions).
 pub fn escape_report(m Module) List[str]
@@ -124,13 +207,22 @@ pub fn escape_report(m Module) List[str]
             for i in blk.insts
                 if i.op == "const" and i.dst >= 0
                     consts[i.dst] = i.imm
-        for blk in f.blocks
-            for i in blk.insts
+        for bi in 0..f.blocks.len()
+            for i in f.blocks[bi].insts
                 if i.op != "call" or i.dst < 0 or not es_is_alloc(i.name)
                     continue
                 mut r := es_reason(f, i.dst, sum, nr)
                 if r == "local only" and i.name == "rt.obj_new"
-                    r = "local only, {es_local_why(consts.get(i.arg(0)) else -1, consts.get(i.arg(1)) else -1)}"
+                    size := consts.get(i.arg(0)) else -1
+                    tag := consts.get(i.arg(1)) else -1
+                    r = "local only, {es_local_why(size, tag)}"
+                    if size >= 0
+                        and size <= STACK_MAX_BYTES
+                        and (tag == 4 or tag == 5 or tag % 256 == 5)
+                        if es_lent(f, es_group(f, i.dst), sum)
+                            r = "lent to calls only, not in the frame (over the {STACK_MAX_WORDS}-word budget of its function)"
+                    if r == "local only, small struct"
+                        r = "local only struct, {es_struct_why(f, es_group(f, i.dst), bi, size / 8)}"
                 key := "{i.name} / {r}"
                 counts[key] = (counts.get(key) else 0) + 1
                 per_fn[f.name] = (per_fn.get(f.name) else 0) + 1

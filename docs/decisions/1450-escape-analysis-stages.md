@@ -37,10 +37,28 @@ about 300 enum objects are used only locally and still not replaced** (slot stor
 accept, and enum kinds, which SROA skips). Lending an object to a call that only writes its slots would
 free 54 sites. Full table: `gc-scoping/escape-report-compiler-main.txt`.
 
+## Stage 2 measurement (2026-12-01): the static counts do not predict the gain
+
+The report was refined: of the 795 local-only structs and about 300 enums, **872 are lent to calls only
+and are not in the frame because their function hits the 24-word frame budget** (`STACK_MAX_WORDS`,
+`stack.ail`); 49 have a slot stored more than once; 2 join a block parameter; 2 are over 16 slots.
+So the lever was the frame budget, not SROA. Raising it to 64 words was tried: `ail check
+compiler/check/call.ail` (callgrind, deterministic) went from 1,345,923,010 to 1,555,441,139
+instructions (+15.6%), `alloc_raw` unchanged at 121.7 M (no allocation was removed), and `gc_find`,
+`gc_mark_in`, `gc_scan_in` and `gc_sweep` grew by 80, 46, 42 and 19 M: a bigger frame is more
+conservatively scanned stack, with stale words that keep dead objects alive. Reverted.
+
+The same profile shows why the target is small: `rt.obj_new` is 0.33% of instructions; the allocation
+cost is lists (`list_alloc`, `list_alloc_like`, `list_grow`) and strings. Garlic's profile in #1974
+agrees (`alloc_raw` 5.7%, `list_alloc` 1.7%, `alloc_str` 1.1%).
+
+**Decision:** do not widen SROA or the frame budget. The next stage targets small lists and strings:
+a list takes two heap blocks (header and data; `list_alloc` calls `alloc_raw` twice) and empty lists
+take one (#1907). That is a separate ADR, measured with the same callgrind comparison.
+
 ## Consequences
 
-The first stage-2 candidates are SROA for enum objects and for structs whose slots are stored more than
-once (about 1,100 static sites in the compiler). The large remaining mass is objects stored in
+The large remaining mass is objects stored in
 containers; a program with many of them (Garlic's DOM and layout records) needs a collector change or
 in-place lists of structs, which is a separate decision after stage 2 is measured on Garlic itself.
 
