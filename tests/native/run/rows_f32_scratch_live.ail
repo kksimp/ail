@@ -1,0 +1,44 @@
+# type.bytes.50, #1969: the fold scratch of `rows_u4i8_f32` must stay reachable for the whole call. A bare `alloc_raw` block that the loop never
+# named again was freed by a collection in `bblock_u4i8` and reused, and the ARM64 fold kernel wrote its singles into the new owner.
+# Mixed shapes with garbage between the calls; it crashed on ARM64 (5 of 12 runs under qemu) before the fix.
+fn run(rows int, gpr int, bf bool) f32
+    g := 32
+    rb := gpr * g
+    mut wl := List[u8]()
+    for i in 0..rows * rb
+        wl.push(((i * 37 + 11) % 256).to_u8())
+    mut sl := List[u8]()
+    for _i in 0..rows * gpr
+        sl.push(0.to_u8())
+        sl.push((if bf then 0x3f else 0x3c).to_u8())
+    mut al := List[u8]()
+    for i in 0..rb * 2
+        al.push(((i * 7 + 3) % 100).to_u8())
+    w := bytes.from_list(wl)
+    sc := bytes.from_list(sl)
+    acts := bytes.from_list(al)
+    sx := [0.5.to_f32() for _h in 0..gpr]
+    cx := [0.0.to_f32() for _h in 0..gpr]
+    xs := [0.25.to_f32() for _h in 0..gpr]
+    mut ys := List[f32]()
+    if bf
+        ys.rows_u4i8_f32_bf16(w, sc, sc, acts.block_i8(rb * 2), sx, cx, xs, rb, g, 0, rows)
+    else
+        ys.rows_u4i8_f32(w, sc, sc, acts.block_i8(rb * 2), sx, cx, xs, rb, g, 0, rows)
+    mut t := 0.0.to_f32()
+    for y in ys
+        t = t + y
+    t
+
+fn main()
+    for round in 0..12
+        for gpr in [1, 2, 3, 4, 5, 8, 16]
+            for rows in [1, 3, 64, 257]
+                a := run(rows, gpr, false)
+                b := run(rows, gpr, true)
+                mut junk := List[List[int]]()
+                for i in 0..200
+                    junk.push([i, round, gpr, rows])
+                if round == 0 and rows == 257
+                    print("{gpr} {a} {b} {junk.len()}")
+    print("done")
