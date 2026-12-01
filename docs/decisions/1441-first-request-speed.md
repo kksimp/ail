@@ -37,6 +37,10 @@ Issues #1971, #1973, #1991 and #1998, found by the Garlic browser against Chromi
    serves Ed25519. The Montgomery multiplication of ECDSA verification is unrolled for 10 limbs (P-256) and 14 limbs
    (P-384) with the running sum in locals (`tls_ecv_mul.ail`, written by `tools/native/gen_ecv_mul.py`): about 1,400
    instructions a call, from about 3,600. The answers are unchanged.
+   The P-256 multiply (and the order's) then packs its ten 28-bit limbs into four 64-bit words and multiplies with
+   `u64.mul_hi`, with R = 2^256 for those two contexts: about 970 instructions a call, so a handshake's ECDSA verification
+   costs about a quarter less again. Most of what remains is the carry handling of 64-bit words, which the runtime must
+   compute by comparison; a representation kept in 64-bit words through the point arithmetic would save the packing too.
 
 ## Rejected alternatives
 

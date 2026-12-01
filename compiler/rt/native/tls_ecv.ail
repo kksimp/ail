@@ -19,7 +19,7 @@ ECV_TEMPS := 12
 ## The context for the odd modulus `m` (limbs of tls_big.ail).
 fn ecv_ctx(m List[int]) int
     k := m.len()
-    words := 4 + 3 * k + (k + 2) + ECV_TEMPS * k
+    words := 4 + 3 * k + (k + 2) + ECV_TEMPS * k + 5
     c := alloc_raw(8 * words + 8, KIND_BYTES)
     for i in 0..words
         store64(c + 8 * i, 0)
@@ -32,10 +32,29 @@ fn ecv_ctx(m List[int]) int
     store64(c + 16, c + 32 + 8 * (3 * k + k + 2))
     for i in 0..k
         store64(c + 32 + 8 * i, m[i])
-    # R^2 mod m: 1 doubled 56k times.
+    # P-256 and its order multiply on four 64-bit words (tls_ecv_mul.ail), so R is 2^256 there.
+    mut rbits := BIG_BITS * k
+    if k == 10
+        rbits = 256
+        ex := c + 8 * (4 + 3 * k + (k + 2) + ECV_TEMPS * k)
+        for i in 0..4
+            store64(ex + 8 + 8 * i, 0)
+        for i in 0..k
+            pos := BIG_BITS * i
+            j := pos / 64
+            sh := pos % 64
+            store64(ex + 8 + 8 * j, load64(ex + 8 + 8 * j).bit_or(m[i].shl(sh)))
+            if sh + BIG_BITS > 64 and j < 3
+                store64(ex + 16 + 8 * j, load64(ex + 16 + 8 * j).bit_or(m[i].shr(64 - sh)))
+        m0w := load64(ex + 8)
+        mut inv64 := m0w
+        for i in 0..6
+            inv64 = inv64 * (2 - m0w * inv64)
+        store64(ex, 0 - inv64)
+    # R^2 mod m: 1 doubled 2 * rbits times.
     r2 := c + 32 + 8 * k
     store64(r2, 1)
-    for i in 0..2 * BIG_BITS * k
+    for i in 0..2 * rbits
         ecv_add(c, r2, r2, r2)
     # R mod m: R^2 / R.
     one := c + 32 + 16 * k
