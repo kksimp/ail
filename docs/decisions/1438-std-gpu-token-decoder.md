@@ -25,6 +25,15 @@ and a CPU reference, and cannot be called from a program.
 - The caller owns the model file and the embedding: ail-llm (a separate repository, updated by the designer) feeds `step`.
   Sampling beyond the argmax and the prefill pass follow.
 
+## Amendment (2026-12-01): command buffers committed as encoded (std.gpu.50)
+
+A token as one command buffer is committed only after all 339 dispatches are encoded, so the CPU's encoding is in front of
+the kernels. Measured on the M2: bindings cost only about 1.3 us a dispatch (9.5 us with 1 buffer, 10.8 with 11 buffers and 19
+constants), but a token in command buffers of 12 to 48 dispatches, each committed as soon as it is encoded
+(`Device.run_chunks`), took 33.0 ms against 38.5 ms in one buffer (one digit) and 52.1 against 56.9 ms (three digits), bits
+equal. `Decoder.step` runs a command buffer for every two layers. The dispatch floor itself is about 10 us a dispatch (3.4 ms
+of a token), and the weights are about 10.7 ms of it at the memory's rate, so the product kernel has little left to gain.
+
 ## Rejected alternatives
 
 - **Teach the generic `--accel` path to batch:** it sees one `par` comprehension at a time and has no notion of the layers.
