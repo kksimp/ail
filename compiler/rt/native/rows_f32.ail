@@ -112,7 +112,11 @@ fn rows_u4i8_f32(
     mut p := 4
     while p < gpr
         p = p * 2
-    buf := alloc_raw(8 * p, KIND_ATOMIC)
+    # The scratch of the fold kernel is a list, read again after the loop: only the stack and registers are roots (conservative,
+    # interior pointers count), and `blk` is pointer-free, so a bare `alloc_raw` block that the loop never names again was
+    # freed and reused by the next allocation of `bblock_u4i8`, and the kernel then wrote its singles into that object (#1969).
+    bufl := list_news(p)
+    buf := load64(list_addr(bufl) + 16)
     blk := alloc_raw(128, KIND_ATOMIC)
     store64(blk + 8, 8 * tw * gpr)
     store64(blk + 16, 8 * tw)
@@ -146,3 +150,5 @@ fn rows_u4i8_f32(
             vec_fold_f32(blk)
         store64(yq, load64(yq) + (b - a) * k)
         a = b
+    # `buf` is held to here.
+    store64(blk + 112, load64(list_addr(bufl) + 16))
