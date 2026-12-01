@@ -1203,6 +1203,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1423](1423-empty-lists-share-an-element-block.md) | Native lists: an empty list shares an element block with no room instead of allocating one, so `[]` is one heap block *(delegated)* | Accepted | 2026-11-30 |
 | [1426](1426-byte-dot-loops.md) | Byte dot loops (`s += a.u8(i) * b.i8(i)`) run as one `rt.bytes_dot` call behind exact-trap guards (native.vec.9) *(delegated)* | Accepted | 2026-11-30 |
 | [1428](1428-fast-cores-on-linux-and-windows.md) | The fast cores are read on Linux and Windows; the pool stays whole there until a hybrid machine has timed it (`conc.par.26`) *(delegated)* | Accepted | 2026-12-01 |
+| [1435](1435-wide-regions-use-efficiency-cores.md) | Long regions use the efficiency cores too, learned per site, fast cores as the baseline (`conc.par.27`) *(delegated)* | Accepted | 2026-12-01 |
 | [1422](1422-regex-line-terminator-flag.md) | `(?l)`: JavaScript line terminators in `std.regex` (`std.regex.30`) *(delegated)* | Accepted | 2026-11-30 |
 | [1431](1431-float-tanh-erf.md) | `x.tanh()` and `x.erf()` on `float`, fdlibm ports, experimental (type.num.21) *(delegated)* | Accepted | 2026-12-01 |
 | [1433](1433-avif-decoder-av1-intra.md) | An AV1 intra-frame decoder for `std.image.avif`; tables generated from the AV1 specification *(delegated)* | Accepted | 2026-12-01 |
