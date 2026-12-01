@@ -96,8 +96,8 @@ fn map_hash(kind int, k int) int
 # A key kind above 15 is a string object that says how a key is laid out:
 # `i` a word (int, char, bool), `f` a float, `s` a string, `L` and the shape
 # of its elements (a list; `b` elements are single bytes), `S` n `;` and n
-# shapes (a struct or tuple, one word per field), `E` n `;` and n variants
-# `V` m `;` and m shapes (an enum whose first word is the variant), `O` and
+# shapes (a struct or tuple, one word per field), `E` or `H` n `;` and n variants
+# `V` m `;` and m shapes (an enum whose first word is the variant, or, as `H`, whose header word holds it), `O` and
 # a shape (an optional: 0 is `none`, and a word, float or optional inside is
 # boxed), `I` and an `S` shape (a variant's struct kept in the object: its fields are consecutive words, mem.layout.2), `@` n `;` (the shape at offset n: a type that holds itself), `_` (a
 # struct field that `impl Hash ... uses` leaves out: neither hashed nor compared).
@@ -128,7 +128,7 @@ fn shape_end(sh int, p int) int
         return shape_end(sh, p + 1)
     if c == 64
         return shape_semi(sh, p + 1)
-    if c == 83 or c == 69 or c == 86
+    if c == 83 or c == 69 or c == 86 or c == 72
         n := shape_num(sh, p + 1)
         mut i := shape_semi(sh, p + 1)
         for _ in 0..n
@@ -159,6 +159,13 @@ fn shape_some(sh int, p int, v int) int
     if c == 105 or c == 98 or c == 102 or c == 79
         return load64(v)
     v
+
+## The variant of enum object `v` whose shape character is `c`: `E`, its first word; `H`, bits 9 to
+## 15 of its header word (mem.layout.3).
+fn shape_tag(c int, v int) int
+    if c == 72
+        return load64(v - 8).shr(9).bit_and(127)
+    load64(v)
 
 fn shape_hash(sh int, p int, v int, h int) int
     c := shape_at(sh, p)
@@ -193,12 +200,12 @@ fn shape_hash(sh int, p int, v int, h int) int
             r = shape_hash(sh, i, load64(v + 8 * k), r)
             i = shape_end(sh, i)
         return r
-    tag := load64(v)
+    tag := shape_tag(c, v)
     vp := shape_vpos(sh, p, tag)
     m := shape_num(sh, vp + 1)
     mut r := shape_mix(h, tag)
     mut i := shape_semi(sh, vp + 1)
-    mut w := 1
+    mut w := if c == 72 then 0 else 1
     for k in 0..m
         if shape_at(sh, i) == 73
             # `I` and an `S` shape: a struct kept in the object, its fields the next words (mem.layout.2).
@@ -251,13 +258,13 @@ fn shape_eq(sh int, p int, a int, b int) bool
                 return false
             i = shape_end(sh, i)
         return true
-    tag := load64(a)
-    if tag != load64(b)
+    tag := shape_tag(c, a)
+    if tag != shape_tag(c, b)
         return false
     vp := shape_vpos(sh, p, tag)
     m := shape_num(sh, vp + 1)
     mut i := shape_semi(sh, vp + 1)
-    mut w := 1
+    mut w := if c == 72 then 0 else 1
     for k in 0..m
         if shape_at(sh, i) == 73
             nf := shape_num(sh, i + 2)
