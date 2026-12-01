@@ -96,7 +96,7 @@ fn main()
 ## Any `std.app` program
 
 **std.screen.12** — `use std.screen.view` provides `of_ops(ops, ox, oy)`,
-which turns canvas ops into items moved by (`ox`, `oy`): `Fill`, `Shade`, `Round` and `Poly` are a `box`, `Str`
+which turns canvas ops into items moved by (`ox`, `oy`): `Fill`, `Shade`, `Round` and `Poly` are a `box`, `Str` and `StrSpaced`
 a `text`, `Pic` and `Bitmap` an `image`, `Stroke` and `Line` a `line`. These boxes are
 exact (`conf` 1.0), except that a string's width is estimated.
 

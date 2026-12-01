@@ -259,14 +259,16 @@ Pos(r, c)              # error: row and col are both int
 `name Type = value`. A struct literal that leaves the field out gets that
 value; naming the field sets it as usual. The value MUST be a plain constant
 of the field's type: literals, `none`, `[]`, `{}`, `List[T]()`, `Map[K, V]()`,
-`Set[T]()`, and lists, sets, maps, tuples and a leading `-` of them. It names
-no constant, function or type, so it reads the same wherever the literal is
-written and has no effect; anything else is a compile-time error. Each
+`Set[T]()`, and lists, sets, maps, tuples and a leading `-` of them, or a
+variant without fields written `Enum.Variant` (`mode Mode = Mode.Fast`), named
+as it is in the struct's own module. It names no constant or function, so it
+reads the same wherever the literal is written and has no effect; anything
+else is a compile-time error. Each
 literal gets its own fresh value. A generic struct's default is typed with
 its type parameters, so `items List[T] = []` is fine and `x T = 0` is not. A
 variant's field has no default. A missing field's error says which fields
 may be left out. An empty `impl Default` (`trait.assoc.1`) keeps a field's declared
-default and uses the field type's default for the others. *(ADR 1076)*
+default and uses the field type's default for the others. *(ADR 1076, 1420)*
 
 ```ail skip=context
 struct Config
@@ -276,6 +278,18 @@ struct Config
 
 c := Config(name: "a")          # retries 3, no tags
 d := Config(name: "b", retries: 9)
+```
+
+```ail
+enum Mode
+    Fast
+    Slow
+
+struct Job
+    mode Mode = Mode.Fast
+
+fn main()
+    print(Job().mode == Mode.Fast)
 ```
 
 ```ail error=type.struct.8
@@ -2770,6 +2784,20 @@ fn main()
     print(27.0.cbrt())              # 3.0
     print(1.0.atan2(1.0) * 4.0)     # 3.141592653589793
     print((0.0 / 0.0).pow(0.0))     # 1.0: pow(x, 0) is 1 even for nan
+```
+
+**type.num.21** — *(experimental)* `x.tanh()` and `x.erf()` return a `float`: the hyperbolic tangent and the error
+function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0 to `x`). A `nan` gives `nan`; `tanh` of
+an infinity is 1 or -1, `erf` of one is 1 or -1, and both keep the sign of a zero. The algorithms are fdlibm's
+(`s_tanh.c` over `expm1`, `s_erf.c` over `exp`), so a result is within about one unit in the last place of the exact
+value and is the same on every target. *(ADR 1431)*
+
+```ail rules=type.num.21
+fn main()
+    print(0.5.tanh())               # 0.46211715726000974
+    print(1.0.erf())                # 0.8427007929497149
+    print((-30.0).tanh())           # -1.0
+    print((1.0 / 0.0).erf())        # 1.0
 ```
 
 **type.num.17** — `int` integer math. `a.gcd(b)` is the greatest common
