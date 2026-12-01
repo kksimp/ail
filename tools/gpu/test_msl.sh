@@ -19,5 +19,5 @@ if grep -nE '^}\s+\\$' tools/gpu/msl/layer32.h tools/gpu/msl/gemvk.h; then exit 
 for cfg in "1 32" "2 32" "4 32" "1 1" "1 4" "2 8" "4 4"; do set -- $cfg; "$out/fused32_$1_$2"; done
 python3 tools/gpu/gen_msl.py --check
 python3 tools/gpu/gen_quant_msl.py --check
-python3 tools/gpu/kbench/gen.py --check
+python3 tools/gpu/gen_kquant_msl.py --check
 rm -rf "$out"

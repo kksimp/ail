@@ -1,0 +1,35 @@
+# 1455. `std.gpu.kquant`: float products of GGUF Q4_K and Q6_K matrices (std.gpu.53)
+
+- **Status:** Accepted (experimental in 0.3)
+- **Date:** 2026-12-01
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer set the goal (beat llama.cpp on Metal at the same quantisation, 2026-12-01)
+- **Topic:** 13 — GPU
+- **Spec rules:** [std.gpu.53](../spec/std-gpu.md)
+- **Relates to:** [ADR 1352](1352-gpu-quant-kernels.md), [ADR 1438](1438-std-gpu-token-decoder.md)
+
+## Context
+
+The comparison that counts is llama.cpp and mlx-lm on the same file: a Q4_K_M model is Q4_K matrices with some in Q6_K (about a
+quarter of the bytes, the head among them). `std.gpu.quant` has the K-quant blocks only as exact integer sums against `i8`
+activations, which are bound by the integer math (measured: 20 to 45 GB/s), and the fast float path of the decoder reads MLX's
+4-bit format only. ail-llm decides how a model runs; it needs the product as a building block.
+
+## Decision
+
+- A module `std.gpu.kquant` with two jobs, `q4_k` and `q6_k`, over the weights exactly as the file stores them (no repacking),
+  `f32` or half activations, an optional residual added in.
+- Float math: a lane dequantises its part of a block in registers and adds with FMA; `simd_sum` per row. No bit promise; the
+  check is against the format's dequantised weights to `f32` rounding.
+- Q4_K: a lane takes 16 bytes of a 32-byte chunk (16 weights of two sub-blocks), the scales and mins by shifts of the header
+  words, and the nibbles masked in place in 16-bit words against activations scaled by powers of two once for all the rows.
+  Taking the scales from a byte array indexed by the chunk was 22 to 28 % slower on the M2 (head 2.34 against 1.69 ms).
+- Shapes measured on the M2 (tools/gpu/kbench): Q4_K 8 rows a SIMD group for rows up to 2048 columns, 4 above, with half
+  activations; 4 with `f32`. Q6_K 2 rows. Head 151936 x 1536: Q4_K 1.69 ms (78 GB/s), Q6_K 2.68 ms (72 GB/s), against a read
+  ceiling of about 83 GB/s.
+
+## Rejected alternatives
+
+- **Repacking K-quants into MLX's format at load**: the scales and mins of Q4_K are 6-bit products with a block's `d` and
+  `dmin`; converting rounds them (no longer the file's numbers) and doubles the scale bytes.
+- **Integer sums with `i8` activations (the `std.gpu.quant` form)**: exact, but ALU-bound at half the read rate.
+- **More than 8 rows a SIMD group, or 8 for Q6_K**: slower (Q6_K at 8 rows: head 3.23 ms).
