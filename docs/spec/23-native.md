@@ -1150,6 +1150,22 @@ fn main()
     a := bytes.from_list([(i * 7 % 256).to_u8() for i in 0..40])
     b := bytes.from_list([(i * 13 % 256).to_u8() for i in 0..40])
     print(dot(a, b))
+**native.vec.11** — A loop of native.vec.7 may also call `tanh` and `erf` (type.num.21) on a `float` computed in
+the body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1`, and `float_erf`, the
+fdlibm functions of the runtime), in the same order and without fused multiply-add, every branch computed and
+picked by a mask, and the two `exp` of `erf` are the lanes of native.vec.7; so every lane has the bits of the
+scalar function. A pass in which a lane has a NaN writes nothing and leaves the vector loops, as for `exp`, and
+the remaining iterations run one at a time. A body with `tanh` or `erf` may not store before it.
+`AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64 it stays scalar always, where the lanes measured slower. *(ADR 1432)*
+
+```ail rules=native.vec.11
+fn gelu(g List[float]) List[float]
+    [0.5 * g[i] * (1.0 + (g[i] * 0.7071067811865476).erf()) for i in 0..g.len()]
+
+fn main()
+    g := [x.to_float() * 0.5 - 2.0 for x in 0..9]
+    print(gelu(g))
+    print([g[i].tanh() for i in 0..9])
 ```
 
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a

@@ -1,0 +1,308 @@
+## `tanh` and `erf` in vector lanes (native.vec.11, ADR 1432): the operations of `float_tanh` (fdlibm s_tanh.c over
+## s_expm1.c) and `float_erf` (s_erf.c) of rt/native/math.ail, one for one, on every lane of a `Vec2` or `Vec4`, so a lane
+## has the bits of the scalar function. Every branch of the scalar code is computed in every lane and picked by a mask
+## (a select is `b ^ ((a ^ b) & mask)`); a lane that does not take a branch may compute a NaN or an infinity there, which
+## no operation traps on and the select drops. A lane with a NaN argument is not computed here: its bit is set in the
+## `bad` mask, and the vector pass leaves the vector loops as it does for `exp` (vecexp.ail), so the scalar loop does
+## that iteration. The comparisons on the high word of `|x|` that fdlibm makes are comparisons of `|x|` with the double
+## whose high word is the constant and whose low word is 0.
+
+## A builder for the operations of one expansion.
+struct VL
+    g Func
+    vt Ty
+    pre List[Inst]
+    out List[Inst]
+    consts Map[int, int]
+
+## The constant with these 64 bits in every lane.
+fn VL.k(mut self, bits int) int
+    vexp_const(mut self.g, self.vt, bits, mut self.pre, mut self.consts)
+
+fn VL.o(mut self, op str, a int, b int) int
+    vexp_op(mut self.g, self.vt, op, [a, b], 0, mut self.out)
+
+## A one-operand operation (`vround`, `vshl`) with its `imm`.
+fn VL.o1(mut self, op str, a int, imm int) int
+    vexp_op(mut self.g, self.vt, op, [a], imm, mut self.out)
+
+## A comparison (`VE_LT`, `VE_LE`, `VE_GT`): all ones in the lanes where it holds.
+fn VL.cmp(mut self, a int, b int, imm int) int
+    vexp_op(mut self.g, self.vt, "vfcmp", [a, b], imm, mut self.out)
+
+fn VL.sel(mut self, mask int, a int, b int) int
+    vexp_select(mut self.g, self.vt, mask, a, b, mut self.out)
+
+fn VL.not(mut self, m int) int
+    self.o("vxor", m, self.k(-1))
+
+## `a + b` for the doubles, and the other three, in the written order.
+fn VL.add(mut self, a int, b int) int
+    self.o("vfadd", a, b)
+
+fn VL.sub(mut self, a int, b int) int
+    self.o("vfsub", a, b)
+
+fn VL.mul(mut self, a int, b int) int
+    self.o("vfmul", a, b)
+
+fn VL.div(mut self, a int, b int) int
+    self.o("vfdiv", a, b)
+
+## The bits of the doubles the expansions use.
+VM_ONE := 4607182418800017408
+VM_NONE := -4616189618054758400
+VM_HALF := 4602678819172646912
+VM_NHALF := -4620693217682128896
+VM_TWO := 4611686018427387904
+VM_THREE := 4613937818241073152
+VM_SIX := 4618441417868443648
+VM_ABS := 9223372036854775807
+VM_LN2HI := 4604418534311723008
+VM_LN2LO := 4461442080421002358
+VM_INVLN2 := 4609176140021203710
+VM_MAGIC := 4843621399236968448
+## expm1's polynomial: Q1 to Q5.
+VM_Q1 := -4638407376216452876
+VM_Q2 := 4564962959435912581
+VM_Q3 := -4677887503499600969
+VM_Q4 := 4526346094260933177
+VM_Q5 := -4716678695450197203
+## `|x|` above ln2 / 2 (high word 1071001155 and up), below 1.5 ln2 (high word under 1072734898), and tiny (high
+## word under 1016070144): the doubles with those high words and a low word of 0.
+VM_RED := 4599914934703226880
+VM_K1 := 4607361304187895808
+VM_TINY1 := 4363988038922010624
+## tanh: `|x|` under 2^-55 (high word under 1015021568); 19.5, past which the result is exactly 1.
+VM_TINYT := 4359484439294640128
+VM_T195 := 4626181979727986688
+
+## The lanes of `expm1(x)` (float_expm1) for the lanes whose `x` is in [-2, 39]: the others get a value that the
+## caller does not use. Every branch of the scalar function that those arguments reach is computed.
+fn vm_expm1(mut l VL, x int) int
+    zero := l.k(0)
+    one := l.k(VM_ONE)
+    half := l.k(VM_HALF)
+    ab := l.o("vand", x, l.k(VM_ABS))
+    neg := l.cmp(x, zero, VE_LT)
+    pos := l.cmp(x, zero, VE_GT)
+    # Reduction (|x| > ln2 / 2) and its short form (|x| < 1.5 ln2: k = 1 or -1).
+    below := l.cmp(ab, l.k(VM_RED), VE_LT)
+    red := l.not(below)
+    short := l.cmp(ab, l.k(VM_K1), VE_LT)
+    tiny := l.cmp(ab, l.k(VM_TINY1), VE_LT)
+    # k as a float: floor(x / ln2 + 0.5) above 0, ceil(x / ln2 - 0.5) below, then 1 or -1 in the short form, 0
+    # when no reduction.
+    t0 := l.mul(x, l.k(VM_INVLN2))
+    ka := l.o1("vround", l.add(t0, half), 0)
+    kb := l.o1("vround", l.sub(t0, half), 1)
+    kg := l.sel(pos, ka, kb)
+    ks1 := l.sel(pos, one, l.k(VM_NONE))
+    k1 := l.sel(short, ks1, kg)
+    kf := l.sel(red, k1, zero)
+    # hi = x - k ln2hi, lo = k ln2lo, y = hi - lo, c = (hi - y) - lo.
+    hi := l.sub(x, l.mul(kf, l.k(VM_LN2HI)))
+    lo := l.mul(kf, l.k(VM_LN2LO))
+    y := l.sub(hi, lo)
+    c := l.sub(l.sub(hi, y), lo)
+    hfx := l.mul(half, y)
+    hxs := l.mul(y, hfx)
+    # r1 = 1 + hxs (Q1 + hxs (Q2 + hxs (Q3 + hxs (Q4 + hxs Q5)))).
+    mut q := l.mul(hxs, l.k(VM_Q5))
+    for qk in [VM_Q4, VM_Q3, VM_Q2, VM_Q1]
+        q = l.mul(hxs, l.add(l.k(qk), q))
+    r1 := l.add(one, q)
+    t := l.sub(l.k(VM_THREE), l.mul(r1, hfx))
+    e0 := l.mul(hxs, l.div(l.sub(r1, t), l.sub(l.k(VM_SIX), l.mul(y, t))))
+    # k == 0: y - (y e - hxs).
+    r_k0 := l.sub(y, l.sub(l.mul(y, e0), hxs))
+    # e = y (e - c) - c, then e - hxs.
+    e1 := l.sub(l.mul(y, l.sub(e0, c)), c)
+    e2 := l.sub(e1, hxs)
+    # k == -1: 0.5 (y - e) - 0.5.
+    r_km1 := l.sub(l.mul(half, l.sub(y, e2)), half)
+    # k == 1: -2 (e - (y + 0.5)) below y = -0.25, else 1 + 2 (y - e).
+    r_k1a := l.mul(l.k(-4611686018427387904), l.sub(e2, l.add(y, half)))
+    r_k1b := l.add(one, l.mul(l.k(VM_TWO), l.sub(y, e2)))
+    r_k1 := l.sel(l.cmp(y, l.k(-4625196817309499392), VE_LT), r_k1a, r_k1b)
+    # 2^k from the exponent bits, k read off the sum with 1.5 * 2^52.
+    magic := l.k(VM_MAGIC)
+    ki := l.o("visub", l.add(kf, magic), magic)
+    twopk := l.o1("vshl", l.o("viadd", ki, l.k(1023)), 52)
+    # k <= -2: ((1 - (e - y)) 2^k) - 1.
+    r_a := l.sub(l.mul(l.sub(one, l.sub(e2, y)), twopk), one)
+    # 2 <= k < 20: (tt - (e - y)) 2^k with tt = 1 - 2^-k.
+    tt_b := l.sub(one, l.o1("vshl", l.o("visub", l.k(1023), ki), 52))
+    r_b := l.mul(l.sub(tt_b, l.sub(e2, y)), twopk)
+    # 20 <= k <= 56: ((y - (e + 2^-k)) + 1) 2^k.
+    tt_c := l.o1("vshl", l.o("visub", l.k(1023), ki), 52)
+    r_c := l.mul(l.add(l.sub(y, l.add(e2, tt_c)), one), twopk)
+    # Pick by the branch each lane takes.
+    big := l.not(l.cmp(kf, l.k(4626322717216342016), VE_LT))
+    gen := l.o("vand", red, l.not(short))
+    is_km1 := l.o("vand", l.o("vand", red, short), neg)
+    is_a := l.o("vand", gen, neg)
+    is_c := l.o("vand", l.o("vand", gen, l.not(neg)), big)
+    is_k1 := l.o("vand", l.o("vand", red, short), pos)
+    mut r := r_b
+    r = l.sel(is_c, r_c, r)
+    r = l.sel(is_a, r_a, r)
+    r = l.sel(is_km1, r_km1, r)
+    r = l.sel(is_k1, r_k1, r)
+    r = l.sel(below, r_k0, r)
+    l.sel(tiny, x, r)
+
+## The lanes of `tanh(x)` and the mask of the lanes it did not compute (a NaN).
+fn vm_tanh(mut l VL, x int) VExp
+    zero := l.k(0)
+    one := l.k(VM_ONE)
+    ab := l.o("vand", x, l.k(VM_ABS))
+    # No NaN: `|x| <= 19.5` or `|x| > 19.5` holds in every other lane.
+    le := l.cmp(ab, l.k(VM_T195), VE_LE)
+    gt := l.cmp(ab, l.k(VM_T195), VE_GT)
+    bad := l.not(l.o("vor", le, gt))
+    xneg := l.cmp(x, zero, VE_LT)
+    ge1 := l.not(l.cmp(ab, one, VE_LT))
+    two_ab := l.add(ab, ab)
+    # expm1(2 |x|) for |x| >= 1, expm1(-2 |x|) below.
+    arg := l.sel(ge1, two_ab, l.sub(zero, two_ab))
+    tt := vm_expm1(mut l, arg)
+    t2 := l.add(tt, l.k(VM_TWO))
+    zp := l.sub(one, l.div(l.k(VM_TWO), t2))
+    zn := l.sub(zero, l.div(tt, t2))
+    z0 := l.sel(ge1, zp, zn)
+    z1 := l.sel(gt, one, z0)
+    z2 := l.sel(xneg, l.sub(zero, z1), z1)
+    tiny := l.cmp(ab, l.k(VM_TINYT), VE_LT)
+    st := l.mul(x, l.add(one, x))
+    VExp(value: l.sel(tiny, st, z2), bad: bad)
+
+## The bits of the coefficients of `erf` (math.ail's ERF_*, fdlibm s_erf.c; see NOTICE).
+VX_ERX := 4605786869572042752
+VX_EFX := 4593793367243283305
+VX_EFX8 := 4607304166125394793
+VX_PP0 := 4593793367243283304
+VX_PP1 := -4623844978884560621
+VX_PP2 := -4639505510052718257
+VX_PP3 := -4650069345988876060
+VX_PP4 := -4685737207133104468
+VX_QQ1 := 4600839859364092937
+VX_QQ2 := 4589349767556288186
+VX_QQ3 := 4572508369437551375
+VX_QQ4 := 4549020217062988304
+VX_QQ5 := -4697082598652747488
+VX_PA0 := -4655778939758217928
+VX_PA1 := 4601145003363971917
+VX_PA2 := -4622995315929594895
+VX_PA3 := 4599406442792952036
+VX_PA4 := -4630716811330049812
+VX_PA5 := 4585273783536293355
+VX_PA6 := -4656230292307704001
+VX_QA1 := 4592332853260247843
+VX_QA2 := 4603042691266866995
+VX_QA3 := 4589840220683233703
+VX_QA4 := 4593713817558660383
+VX_QA5 := 4579014865432206620
+VX_QA6 := 4578062215578719517
+VX_RA0 := -4646531662013963211
+VX_RA1 := -4618947094890515616
+VX_RA2 := -4601238440658278618
+VX_RA3 := -4589396671920888947
+VX_RA4 := -4583454195446177178
+VX_RA5 := -4582672806012212302
+VX_RA6 := -4587951525163904270
+VX_RA7 := -4601657442552855972
+VX_SA1 := 4626224558917056135
+VX_SA2 := 4639047418206938913
+VX_SA3 := 4646352579956710001
+VX_SA4 := 4648888102296496232
+VX_SA5 := 4646254807205544724
+VX_SA6 := 4637344925850578476
+VX_SA7 := 4619083462031723155
+VX_SA8 := -4634503139855918494
+VX_RB0 := -4646531662653919414
+VX_RB1 := -4617997513926736418
+VX_RB2 := -4597680399225743014
+VX_RB3 := -4583516129954763368
+VX_RB4 := -4574552727292087768
+VX_RB5 := -4571148805341292142
+VX_RB6 := -4576158261088339905
+VX_SB1 := 4629232622623347088
+VX_SB2 := 4644439018692124426
+VX_SB3 := 4654473423640940824
+VX_SB4 := 4659254977712890986
+VX_SB5 := 4657832632290065382
+VX_SB6 := 4647055610571908963
+VX_SB7 := -4596362252605379230
+VM_E084 := 4605775043916464128
+VM_E125 := 4608308318706860032
+VM_E6 := 4618441417868443648
+VM_ETINY1 := 4481081629233643520
+VM_ETINY2 := 36028797018963968
+VM_E0625 := 4603241769126068224
+VM_EEIGHT := 4620693217682128896
+VM_E0125 := 4593671619917905920
+VM_ESPLIT := 4613303872478248960
+
+## `c0 + s (c1 + s (c2 + ... s cn))` with the coefficients' bits, the order of the scalar Horner form.
+fn VL.poly(mut self, s int, cs List[int]) int
+    mut acc := self.k(cs[cs.len() - 1])
+    mut j := cs.len() - 2
+    while j >= 0
+        acc = self.add(self.k(cs[j]), self.mul(s, acc))
+        j -= 1
+    acc
+
+## The lanes of `erf(x)` and the mask of the lanes it did not compute (a NaN; the lanes of 1.25 <= |x| < 6 whose
+## `exp` it could not do cannot occur: its arguments are in [-37, 0]).
+fn vm_erf(mut l VL, x0 int) VExp
+    zero := l.k(0)
+    one := l.k(VM_ONE)
+    signbit := l.k(-9223372036854775807 - 1)
+    x := l.o("vand", x0, l.k(VM_ABS))
+    bad := l.not(l.cmp(x0, x0, VE_LE))
+    neg := l.cmp(x0, zero, VE_LT)
+    # |x| < 0.84375: the rational form, and the two tiny forms.
+    z := l.mul(x, x)
+    pp := l.poly(z, [VX_PP0, VX_PP1, VX_PP2, VX_PP3, VX_PP4])
+    qq := l.poly(z, [bits_one(), VX_QQ1, VX_QQ2, VX_QQ3, VX_QQ4, VX_QQ5])
+    a_main := l.add(x, l.mul(x, l.div(pp, qq)))
+    a_t1 := l.add(x, l.mul(l.k(VX_EFX), x))
+    a_t2 := l.mul(l.k(VM_E0125), l.add(l.mul(l.k(VM_EEIGHT), x), l.mul(l.k(VX_EFX8), x)))
+    a1 := l.sel(l.cmp(x, l.k(VM_ETINY2), VE_LT), a_t2, a_t1)
+    a2 := l.sel(l.cmp(x, l.k(VM_ETINY1), VE_LT), a1, a_main)
+    a_val := l.o("vxor", a2, l.o("vand", x0, signbit))
+    # |x| < 1.25: erx + P(s) / Q(s) with s = |x| - 1.
+    s1 := l.sub(x, one)
+    p1 := l.poly(s1, [VX_PA0, VX_PA1, VX_PA2, VX_PA3, VX_PA4, VX_PA5, VX_PA6])
+    q1 := l.poly(s1, [bits_one(), VX_QA1, VX_QA2, VX_QA3, VX_QA4, VX_QA5, VX_QA6])
+    pq := l.div(p1, q1)
+    b_pos := l.add(l.k(VX_ERX), pq)
+    b_neg2 := l.sub(l.o("vxor", l.k(VX_ERX), signbit), pq)
+    b_val := l.sel(neg, b_neg2, b_pos)
+    # 1.25 <= |x| < 6: r = exp(-z z - 0.5625) exp((z - x)(z + x) + R / S), z = x with the low word cleared.
+    s2 := l.div(one, l.mul(x, x))
+    ra := l.poly(s2, [VX_RA0, VX_RA1, VX_RA2, VX_RA3, VX_RA4, VX_RA5, VX_RA6, VX_RA7])
+    sa := l.poly(s2, [bits_one(), VX_SA1, VX_SA2, VX_SA3, VX_SA4, VX_SA5, VX_SA6, VX_SA7, VX_SA8])
+    rb := l.poly(s2, [VX_RB0, VX_RB1, VX_RB2, VX_RB3, VX_RB4, VX_RB5, VX_RB6])
+    sb := l.poly(s2, [bits_one(), VX_SB1, VX_SB2, VX_SB3, VX_SB4, VX_SB5, VX_SB6, VX_SB7])
+    lowr := l.cmp(x, l.k(VM_ESPLIT), VE_LT)
+    rr := l.sel(lowr, ra, rb)
+    ss := l.sel(lowr, sa, sb)
+    zc := l.o("vand", x, l.k(-4294967296))
+    arg1 := l.sub(l.sub(zero, l.mul(zc, zc)), l.k(VM_E0625))
+    arg2 := l.add(l.mul(l.sub(zc, x), l.add(zc, x)), l.div(rr, ss))
+    e1 := vexp_lanes(mut l.g, l.vt, arg1, mut l.pre, mut l.out, mut l.consts)
+    e2 := vexp_lanes(mut l.g, l.vt, arg2, mut l.pre, mut l.out, mut l.consts)
+    r := l.mul(e1.value, e2.value)
+    rx := l.div(r, x)
+    c_val := l.sel(neg, l.sub(rx, one), l.sub(one, rx))
+    sat := l.sel(neg, l.k(VM_NONE), one)
+    big := l.not(l.cmp(x, l.k(VM_E6), VE_LT))
+    mut v := l.sel(big, sat, c_val)
+    v = l.sel(l.cmp(x, l.k(VM_E125), VE_LT), b_val, v)
+    v = l.sel(l.cmp(x, l.k(VM_E084), VE_LT), a_val, v)
+    VExp(value: v, bad: bad)
+
+fn bits_one() int
+    VM_ONE
