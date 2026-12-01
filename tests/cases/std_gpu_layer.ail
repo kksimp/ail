@@ -323,6 +323,100 @@ fn check_softmax16(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
                 "softmax16 differs: {n} positions, head {h}",
             )
 
+## `Kernels32.attn_post`: softmax, block sums and packing in one job equal the three jobs, in every plane and sum (std.gpu.52).
+fn check_attn_post(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.GpuError
+    heads := 4
+    nkv := 2
+    for hd in [64, 128]
+        w := nkv * hd
+        for n in [5, 16, 37, 130]
+            nb := (n + 15) / 16
+            stride := n + hd * nb
+            kc := dev.buffer(2 * n * w)?
+            vc := dev.buffer(2 * n * w)?
+            kb := dev.buffer(4 * w)?
+            vb := dev.buffer(4 * w)?
+            for pos in 0..n
+                kb.write_f32([
+                    v.to_f32().to_float()
+                    for v in vals(w, 1.0 + pos.to_float() * 0.1, 29)
+                ])
+                vb.write_f32([
+                    v.to_f32().to_float()
+                    for v in vals(w, 0.5 + pos.to_float() * 0.05, 43)
+                ])
+                dev.run_all([o32.kv_append(kb, vb, kc, vc, pos, w)])?
+            scores := [v.to_f32().to_float() for v in vals(heads * stride, 4.0, 31)]
+            for group in [32, 64]
+                for planes in [3, 1]
+                    sa := dev.buffer(4 * heads * stride)?
+                    sb := dev.buffer(4 * heads * stride)?
+                    sa.write_f32(scores)
+                    sb.write_f32(scores)
+                    cols := heads * hd
+                    groups := cols / group
+                    a := Planes32.make(dev, cols, groups)?
+                    b := Planes32.make(dev, cols, groups)?
+                    mid := 7.5.to_f32()
+                    dev.run_all([
+                        k32.attn_softmax16(sa, n, heads, hd, n),
+                        k32.attn_blocks(vc, sa, n, heads, nkv, hd, n),
+                        k32.attn_sum_pack(
+                            sa,
+                            a.x0,
+                            a.x1,
+                            a.x2,
+                            a.sx,
+                            a.xs,
+                            a.cx,
+                            n,
+                            heads,
+                            hd,
+                            n,
+                            group,
+                            planes,
+                            mid,
+                        ),
+                    ])?
+                    dev.run_all([k32.attn_post(
+                        sb,
+                        vc,
+                        b.x0,
+                        b.x1,
+                        b.x2,
+                        b.sx,
+                        b.xs,
+                        b.cx,
+                        n,
+                        heads,
+                        nkv,
+                        hd,
+                        n,
+                        group,
+                        planes,
+                        mid,
+                    )])?
+                    what := "attn_post: hd {hd}, {n} positions, group {group}, {planes} planes"
+                    assert(
+                        buf_bytes(a.x0, cols) == buf_bytes(b.x0, cols),
+                        "{what}: digits 0 differ",
+                    )
+                    if planes == 3
+                        assert(
+                            buf_bytes(a.x1, cols) == buf_bytes(b.x1, cols),
+                            "{what}: digits 1 differ",
+                        )
+                        assert(
+                            buf_bytes(a.x2, cols) == buf_bytes(b.x2, cols),
+                            "{what}: digits 2 differ",
+                        )
+                    assert(a.sx.read_f32(groups) == b.sx.read_f32(groups), "{what}: scales differ")
+                    assert(a.xs.read_f32(groups) == b.xs.read_f32(groups), "{what}: sums differ")
+                    assert(
+                        a.cx.read_f32(groups) == b.cx.read_f32(groups),
+                        "{what}: corrections differ",
+                    )
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu layer ok")
@@ -663,6 +757,7 @@ fn main() ! gpu.GpuError
                 )
             check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
     check_softmax16(dev, k32)?
+    check_attn_post(dev, k32, o32)?
     check_product(dev, k32, o32)?
     assert(
         layer.product_slot(24) == 0 and layer.product_slot(33) == 1 and layer.product_slot(512) == 4,

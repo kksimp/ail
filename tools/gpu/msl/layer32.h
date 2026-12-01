@@ -386,29 +386,15 @@ kernel void attn_softmax16_f32(
     for (int t = int(lid); t < n; t += 64) s[t] = s[t] / sum;
 }
 
-#ifdef __METAL_VERSION__
-// `attn_blocks_f32` of ops32.h with four outputs a thread (std.gpu.21): thread i is outputs f4 * 4 .. f4 * 4 + 3
-// (f4 = i % (hd / 4)) of block j = (i / (hd / 4)) % nb of head i / (hd / 4 * nb). The weights of the block are read
-// once for the four, and the threads next to each other read the same 16 rows of the value cache. Every lane of the
-// vectors is that kernel's expression, so the bits are its bits. `hd` is a multiple of 4.
-kernel void attn_blocks4_f32(
-    device const ushort *vc [[buffer(0)]],
-    device float *sc [[buffer(1)]],
-    constant int &n [[buffer(2)]],
-    constant int &nkv [[buffer(3)]],
-    constant int &rep [[buffer(4)]],
-    constant int &hd [[buffer(5)]],
-    constant int &maxn [[buffer(6)]],
-    uint i [[thread_position_in_grid]])
+// `attn_blocks_f32` of ops32.h for four outputs (std.gpu.21): outputs f .. f + 3 of block j of head h, written to the block
+// sums of `s` (the head's scratch). The weights of the block are read once for the four, and the threads next to each other
+// read the same 16 rows of the value cache. Every lane is that kernel's expression, so the bits are its bits (on Metal the
+// four lanes are one `float4`; the C++ replay does them one by one).
+static inline void layer32_blocks4(
+    device const ushort *vc, device float *s, int n, int nkv, int kvh, int hd, int maxn, int f, int j)
 {
-    int nb = (n + 15) / 16;
-    int q4 = hd / 4;
-    int f = (int(i) % q4) * 4;
-    int j = (int(i) / q4) % nb;
-    int h = int(i) / (q4 * nb);
-    int kvh = h / rep;
     int nbm = (maxn + 15) / 16;
-    device float *s = sc + h * (maxn + hd * nbm);
+#ifdef __METAL_VERSION__
     float4 part[16];
     for (int l = 0; l < 16; l++) {
         int t = j * 16 + l;
@@ -427,8 +413,152 @@ kernel void attn_blocks4_f32(
     s[maxn + (f + 1) * nbm + j] = r.y;
     s[maxn + (f + 2) * nbm + j] = r.z;
     s[maxn + (f + 3) * nbm + j] = r.w;
+#else
+    for (int c = 0; c < 4; c++) {
+        float part[16];
+        for (int l = 0; l < 16; l++) {
+            int t = j * 16 + l;
+            float wv = t < n ? s[t] : 0.0f;
+            part[l] = 0.0f + wv * (t < n ? e32_f16(vc[(t * nkv + kvh) * hd + f + c]) : 0.0f);
+        }
+        s[maxn + (f + c) * nbm + j] = e32_halve16(part);
+    }
+#endif
 }
 
+#ifdef __METAL_VERSION__
+// `attn_blocks_f32` of ops32.h with four outputs a thread (std.gpu.21): thread i is outputs f4 * 4 .. f4 * 4 + 3
+// (f4 = i % (hd / 4)) of block j = (i / (hd / 4)) % nb of head i / (hd / 4 * nb). `hd` is a multiple of 4.
+kernel void attn_blocks4_f32(
+    device const ushort *vc [[buffer(0)]],
+    device float *sc [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    constant int &nkv [[buffer(3)]],
+    constant int &rep [[buffer(4)]],
+    constant int &hd [[buffer(5)]],
+    constant int &maxn [[buffer(6)]],
+    uint i [[thread_position_in_grid]])
+{
+    int nb = (n + 15) / 16;
+    int q4 = hd / 4;
+    int f = (int(i) % q4) * 4;
+    int j = (int(i) / q4) % nb;
+    int h = int(i) / (q4 * nb);
+    int nbm = (maxn + 15) / 16;
+    layer32_blocks4(vc, sc + h * (maxn + hd * nbm), n, nkv, h / rep, hd, maxn, f, j);
+}
+#endif
+
+// The three jobs after the scores of the attention in one (std.gpu.21): `attn_softmax16_f32`, `attn_blocks4_f32` and
+// `attn_sum_pack_f32`, a threadgroup of LAYER32_POST_T threads a head. Every stage is the kernel it replaces, in the same
+// order of operations, with a device barrier between the stages (a head's scratch is read only by its own threadgroup), so the
+// bits are those of the three jobs. `hd` is a multiple of 4 and of `group`, at most LAYER32_POST_T; `group` from 16 to
+// LAYER32_GROUP_MAX.
+#define LAYER32_POST_T 256
+kernel void attn_post_f32(
+    device float *sc [[buffer(0)]],
+    device const ushort *vc [[buffer(1)]],
+    device uchar *x0 [[buffer(2)]],
+    device uchar *x1 [[buffer(3)]],
+    device uchar *x2 [[buffer(4)]],
+    device float *sx [[buffer(5)]],
+    device float *xs [[buffer(6)]],
+    device float *cx [[buffer(7)]],
+    constant int &n [[buffer(8)]],
+    constant int &nkv [[buffer(9)]],
+    constant int &rep [[buffer(10)]],
+    constant int &hd [[buffer(11)]],
+    constant int &maxn [[buffer(12)]],
+    constant int &group [[buffer(13)]],
+    constant int &lim [[buffer(14)]],
+    constant int &planes [[buffer(15)]],
+    constant int &mid_bits [[buffer(16)]],
+    OPS_ARGS)
+{
+    threadgroup float red[LAYER32_POST_T];
+    threadgroup float tv[LAYER32_POST_T];
+    threadgroup float tinv[LAYER32_POST_T / 16];
+    threadgroup int txi[LAYER32_POST_T];
+    int h = int(gid);
+    int nbm = (maxn + 15) / 16;
+    int nb = (n + 15) / 16;
+    device float *s = sc + h * (maxn + hd * nbm);
+    // the weights (attn_softmax16_f32)
+    float mx = -1.0e30f;
+    for (int t = int(lid); t < n; t += LAYER32_POST_T) if (s[t] > mx) mx = s[t];
+    red[lid] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        for (int l = 1; l < LAYER32_POST_T; l++) if (red[l] > mx) mx = red[l];
+        red[0] = mx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int t = int(lid); t < n; t += LAYER32_POST_T) s[t] = e32_exp(s[t] - mx);
+    threadgroup_barrier(mem_flags::mem_device);
+    float sum = e32_tree_dev(s, n, lid, LAYER32_POST_T, red);
+    for (int t = int(lid); t < n; t += LAYER32_POST_T) s[t] = s[t] / sum;
+    threadgroup_barrier(mem_flags::mem_device);
+    // the block sums (attn_blocks4_f32)
+    int q4 = hd / 4;
+    for (int ii = int(lid); ii < q4 * nb; ii += LAYER32_POST_T)
+        layer32_blocks4(vc, s, n, nkv, h / rep, hd, maxn, (ii % q4) * 4, ii / q4);
+    threadgroup_barrier(mem_flags::mem_device);
+    // the sum over the blocks and the packing (attn_sum_pack_f32): thread j of group gl of the head's groups
+    int j = int(lid) % group;
+    int gl = int(lid) / group;
+    int gi = h * (hd / group) + gl;
+    bool on = int(lid) < hd;
+    float mine = on ? layer32_attn_sum(sc, h * hd + int(lid), n, hd, maxn) : 0.0f;
+    tv[lid] = mine;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (on && j == 0) {
+        float sa = 0.0f;
+        float mxa = 0.0f;
+        float sm = 0.0f;
+        for (int t = 0; t < group; t++) {
+            float v = tv[gl * group + t];
+            float a = v < 0.0f ? -v : v;
+            sa = sa + a;
+            if (a > mxa) mxa = a;
+            sm = sm + v;
+        }
+        float sc_ = planes == 1 ? (mxa > 0.0f ? mxa / 127.0f : 1.0f) : (sa > 0.0f ? sa / float(lim) : 1.0f);
+        sx[gi] = sc_;
+        xs[gi] = sm;
+        tinv[gl] = 1.0f / sc_;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (on) {
+        float y = mine * tinv[gl];
+        int xi = int(y);
+        float d = y - float(xi);
+        if (d >= 0.5f) xi = xi + 1;
+        else if (d <= -0.5f) xi = xi - 1;
+        txi[lid] = xi;
+        int c = gi * group + (j % 2) * (group / 2) + j / 2;
+        int d0 = ((xi + 128) & 255) - 128;
+        x0[c] = uchar(d0 & 255);
+        if (planes == 3) {
+            int r1 = (xi - d0) >> 8;
+            int d1 = ((r1 + 128) & 255) - 128;
+            int d2 = (r1 - d1) >> 8;
+            x1[c] = uchar(d1 & 255);
+            x2[c] = uchar(d2 & 255);
+        }
+    }
+    if (planes == 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (on && j == 0) {
+            int si = 0;
+            for (int t = 0; t < group; t++) si += txi[gl * group + t];
+            cx[gi] = as_type<float>(mid_bits) * (xs[gi] - sx[gi] * float(si));
+        }
+    }
+}
+
+#ifdef __METAL_VERSION__
 // The integer sum of one group of packed 4-bit weights (`gw` words at `wp`, a multiple of 4) against its activation
 // bytes (the words at `xt`: the low nibbles' first, then the high nibbles'): `block_u4i8`'s sum, exact in any order.
 // Everything is read 16 bytes at a time: on the M2 a kernel that only reads gets 83 GB/s that way and 36 with 4-byte
