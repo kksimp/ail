@@ -88,4 +88,49 @@ fn main() ! gpu.GpuError
     assert(t0 >= 0 and t0 < 100, "the float mode returns a token of the vocabulary")
     mut pf0 := token.open_prefiller(d0, 4)?
     assert(pf0.run([[0.25 for _i in 0..64]], 1, true)?.len() == 1, "the float mode's prefill runs")
+    # std.gpu.52: the half-precision activations (`planes` -1, a group of 64)
+    cfgh := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 1,
+        vocab: 100,
+        group: 64,
+        maxn: 16,
+        planes: -1,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    parth := |rows int, cols int, bias bool| token.QPart(
+        rows: rows,
+        w: bytes.from_list([(i * 37 % 256).to_u8() for i in 0..rows * cols / 2]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x20.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bi: bytes.from_list([0.to_u8() for _i in 0..rows * cols / 64 * 2]),
+        bias: if bias then [0.0 for _r in 0..rows] else [],
+    )
+    qmh := |rows int, cols int, bias bool| token.upload_qmat(dev, cols, [parth(rows, cols, bias)])
+    layerh := token.TokenLayer(
+        qkv: qmh(128, 64, true)?,
+        o: qmh(64, 64, false)?,
+        gu: qmh(256, 64, false)?,
+        down: qmh(64, 128, false)?,
+        ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+    )
+    dh := token.open_decoder(
+        dev,
+        cfgh,
+        [layerh],
+        token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        qmh(100, 64, false)?,
+    )?
+    th := dh.step([0.5 for _i in 0..64], 0)?
+    assert(th >= 0 and th < 100, "the half-activation mode returns a token of the vocabulary")
     print("gpu token ok")

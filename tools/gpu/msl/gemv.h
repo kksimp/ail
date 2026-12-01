@@ -133,4 +133,130 @@ kernel void gemv_u4f(
     }
 }
 #endif
+
+// ---- Half-precision activations (std.gpu.52, `planes` -1): the same product with `x` as half-precision numbers, which halves the
+// activation reads, and a whole 64-column group (32 weight bytes of each row, two 128-bit loads, one scale and one bias load) a lane.
+// `gb` must be 32 (a group of 64). Buffers as `gemv_u4f`, 1 `x` (half, `groups * 64` numbers). A SIMD group makes `GEMVH_RPS` rows, a
+// threadgroup `GEMVH_NSG` SIMD groups.
+#ifndef GEMVH_RPS
+#define GEMVH_RPS 4
+#endif
+#ifndef GEMVH_NSG
+#define GEMVH_NSG 4
+#endif
+#ifdef __METAL_VERSION__
+kernel void gemv_u4h(
+    device const uchar *w [[buffer(0)]],
+    device const half4 *x4 [[buffer(1)]],
+    device const ushort *sc [[buffer(2)]],
+    device const ushort *bi [[buffer(3)]],
+    device const float *res [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    constant int &rows [[buffer(6)]],
+    constant int &groups [[buffer(7)]],
+    constant int &rb [[buffer(8)]],
+    constant int &gb [[buffer(9)]],
+    constant int &sfmt [[buffer(10)]],
+    constant int &has_res [[buffer(11)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    int row0 = (int(tg) * GEMVH_NSG + int(sg)) * GEMVH_RPS;
+    if (row0 >= rows) return;
+    float part[GEMVH_RPS];
+    for (int r = 0; r < GEMVH_RPS; r++) part[r] = 0.0f;
+    for (int g = int(lane); g < groups; g += 32) {
+        uint4 wv[GEMVH_RPS][2];
+        ushort sv[GEMVH_RPS], bv[GEMVH_RPS];
+        for (int r = 0; r < GEMVH_RPS; r++) {
+            int row = row0 + r < rows ? row0 + r : rows - 1;
+            device const uint4 *wp = (device const uint4 *)(w + ulong(row) * ulong(rb) + ulong(g) * 32ul);
+            wv[r][0] = wp[0];
+            wv[r][1] = wp[1];
+            sv[r] = sc[row * groups + g];
+            bv[r] = bi[row * groups + g];
+        }
+        float4 lo[8], hi[8];
+        for (int q = 0; q < 8; q++) {
+            float4 u0 = float4(x4[g * 16 + 2 * q]);
+            float4 u1 = float4(x4[g * 16 + 2 * q + 1]);
+            lo[q] = float4(u0.x, u0.z, u1.x, u1.z);
+            hi[q] = float4(u0.y, u0.w, u1.y, u1.w);
+        }
+        float4 sx4 = float4(0.0f);
+        for (int q = 0; q < 8; q++) sx4 += lo[q] + hi[q];
+        float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+        for (int r = 0; r < GEMVH_RPS; r++) {
+            float4 a = float4(0.0f);
+            for (int e = 0; e < 2; e++) {
+                uint4 v = wv[r][e];
+                a = fma(float4(as_type<uchar4>(v.x & 0x0F0F0F0Fu)), lo[4 * e], a);
+                a = fma(float4(as_type<uchar4>(v.y & 0x0F0F0F0Fu)), lo[4 * e + 1], a);
+                a = fma(float4(as_type<uchar4>(v.z & 0x0F0F0F0Fu)), lo[4 * e + 2], a);
+                a = fma(float4(as_type<uchar4>(v.w & 0x0F0F0F0Fu)), lo[4 * e + 3], a);
+                a = fma(float4(as_type<uchar4>((v.x >> 4) & 0x0F0F0F0Fu)), hi[4 * e], a);
+                a = fma(float4(as_type<uchar4>((v.y >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 1], a);
+                a = fma(float4(as_type<uchar4>((v.z >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 2], a);
+                a = fma(float4(as_type<uchar4>((v.w >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 3], a);
+            }
+            float d = (a.x + a.y) + (a.z + a.w);
+            part[r] = fma(gemv_scale(sv[r], sfmt), d, fma(gemv_scale(bv[r], sfmt), sumx, part[r]));
+        }
+    }
+    for (int r = 0; r < GEMVH_RPS; r++) {
+        float t = simd_sum(part[r]);
+        if (lane == 0 && row0 + r < rows) out[row0 + r] = has_res != 0 ? res[row0 + r] + t : t;
+    }
+}
+
+// The producers of the half-precision activations: RMSNorm of `n` numbers (one threadgroup of 256, `x[i] * k * w[i]`,
+// k = 1 / sqrt(mean square + eps)), SwiGLU of a stacked gate and up product, and the sum of an attention's blocks. They write halves;
+// the sums are in the GPU's order (this is the fast mode, not the f32 profile).
+kernel void rms_h(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device half *y [[buffer(2)]],
+    constant int &n [[buffer(3)]],
+    constant int &eps_bits [[buffer(4)]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[8];
+    float ss = 0.0f;
+    for (int j = int(lid); j < n; j += 256) ss = fma(x[j], x[j], ss);
+    ss = simd_sum(ss);
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; i++) tot += part[i];
+    float k = 1.0f / sqrt(tot / float(n) + as_type<float>(eps_bits));
+    for (int j = int(lid); j < n; j += 256) y[j] = half(x[j] * k * w[j]);
+}
+
+kernel void swiglu_h(
+    device const float *gu [[buffer(0)]],
+    device half *out [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    float g = gu[i];
+    out[i] = half(g / (1.0f + exp(-g)) * gu[uint(n) + i]);
+}
+
+kernel void attn_sum_h(
+    device const float *sc [[buffer(0)]],
+    device half *out [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    constant int &hd [[buffer(3)]],
+    constant int &maxn [[buffer(4)]],
+    uint i [[thread_position_in_grid]]) {
+    int nbm = (maxn + 15) / 16;
+    int f = int(i) % hd;
+    int h = int(i) / hd;
+    device const float *s = sc + h * (maxn + hd * nbm) + maxn + f * nbm;
+    float o = 0.0f;
+    int nb = (n + 15) / 16;
+    for (int j = 0; j < nb; j++) o = o + s[j];
+    out[i] = half(o);
+}
+#endif
 #endif

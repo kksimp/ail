@@ -10,7 +10,8 @@ use std.gpu.layer
 use std.gpu.quant
 use std.time
 
-## The shape of the model and the choices of the profile. `planes` is 0 (the fast float mode of std.gpu.52: the products
+## The shape of the model and the choices of the profile. `planes` is -1 (the fast float mode with half-precision activations, half
+## the activation reads: a group of 64 only; opt-in, std.gpu.52), 0 (the fast float mode of std.gpu.52: the products
 ## dequantise the weights in registers and multiply `f32` activations with fused multiply-adds, no packing; opt-in, not bit
 ## exact), 1 (activations packed to one digit, with the rounding correction of std.gpu.44; opt-in) or 3 (exact). `sfmt` is 0 for half-precision scales and biases and 1 for
 ## bfloat16, as MLX writes them. `mid` is the middle weight of the 4-bit codes (7.5 for MLX). `maxn` is the number of
@@ -115,7 +116,8 @@ fn make_pack(dev gpu.Device, cols int, group int, planes int) Pack ! gpu.GpuErro
     x0 := dev.buffer(cols)?
     groups := (cols / group).max(2)
     Pack(
-        xf: if planes == 0 then dev.buffer(4 * cols)? else x0,
+        xf: if planes
+            == 0 then dev.buffer(4 * cols)? else if planes < 0 then dev.buffer(2 * cols)? else x0,
         x0: x0,
         x1: if planes == 3 then dev.buffer(cols)? else x0,
         x2: if planes == 3 then dev.buffer(cols)? else x0,
@@ -159,7 +161,7 @@ pub fn open_decoder(
 ) Decoder ! gpu.GpuError
     assert(layers.len() == cfg.layers, "std.gpu.46: one TokenLayer for each layer of the config")
     assert(
-        cfg.planes == 0 or cfg.planes == 1 or cfg.planes == 3,
+        cfg.planes == -1 or cfg.planes == 0 or cfg.planes == 1 or cfg.planes == 3,
         "std.gpu.46: the digits of an activation are 0 (float), 1 or 3",
     )
     assert(
@@ -195,17 +197,54 @@ pub fn open_decoder(
         sn: dev.buffer(4 * half)?,
         pa: make_pack(dev, cfg.dim, cfg.group, cfg.planes)?,
         pb: make_pack(dev, cfg.ffn, cfg.group, cfg.planes)?,
-        gemv: if cfg.planes == 0 then [quant.gemv_u4f_pipeline(dev)?] else [],
+        gemv: gemv_pipelines(dev, cfg)?,
     )
+
+## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
+## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
+## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (3, 4, 5).
+fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
+    mut ps := List[gpu.Pipeline]()
+    if cfg.planes == 0
+        for k in 0..4
+            sh := gemv_shape(k, false)
+            ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4f", sh.0, sh.1, 1)?)
+    if cfg.planes < 0
+        assert(cfg.group == 64, "std.gpu.52: half-precision activations need a group of 64")
+        for k in 0..4
+            sh := gemv_shape(k, true)
+            ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h", sh.0, sh.1, 1)?)
+        for e in ["rms_h", "swiglu_h", "attn_sum_h"]
+            ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
+    ps
+
+## (rows a SIMD group, SIMD groups a threadgroup) of a product class: 0 the q, k, v and o products, 1 the stacked gate and up, 2 the
+## down product, 3 the head; the best of the sweeps of tools/gpu/layer/gemvbench.ail on the M2 (f32 activations) and of
+## tools/gpu/prod (half).
+fn gemv_shape(kind int, half bool)(int, int)
+    if half
+        return if kind == 2 then (2, 4) else (4, 4)
+    if kind == 0
+        return (1, 8)
+    if kind == 1
+        return (4, 1)
+    if kind == 2
+        return (2, 2)
+    (4, 4)
 
 ## A product of `m` by the packed input `p` into `out`, plus `res` where `has_res` (std.gpu.47): the fused product of
 ## `layer.Kernels32.product` in the layout measured best on the M2 (ADR 1369), its scales and biases of the model's format.
 fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res bool) gpu.Job
     groups := m.cols / self.cfg.group
-    if self.cfg.planes == 0
+    if self.cfg.planes <= 0
         # std.gpu.52: the fast float product, `p.xf` the activations
-        return quant.gemv_u4f_job(
-            self.gemv[0],
+        kind := if m.cols
+            == self.cfg.ffn then 2 else if m.rows
+            == 2 * self.cfg.ffn then 1 else if m.rows
+            == self.cfg.vocab then 3 else 0
+        sh := gemv_shape(kind, self.cfg.planes < 0)
+        return quant.gemv_u4f_job_sized(
+            self.gemv[kind],
             m.w,
             p.xf,
             m.sc,
@@ -218,6 +257,8 @@ fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res
             self.cfg.group / 2,
             self.cfg.sfmt,
             has_res,
+            sh.0 * sh.1,
+            32 * sh.1,
         )
     assert(groups <= 512, "std.gpu.47: a row of at most 512 groups")
     tpr := if groups <= 32 then 4 else 16
@@ -245,6 +286,14 @@ fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res
 ## The RMSNorm of `x` by `w` and the packing of its output into `p` (std.gpu.46); in the float mode only the norm, into `p.xf`.
 fn Decoder.norm(self, x gpu.Buffer, w gpu.Buffer, p Pack) gpu.Job
     c := self.cfg
+    if c.planes < 0
+        return gpu.Job(
+            p: self.gemv[4],
+            bufs: [x, w, p.xf],
+            consts: [c.dim, decode.f32_bits(c.eps.to_f32())],
+            n: 256,
+            tg: 256,
+        )
     if c.planes == 0
         return self.o32.rms(x, w, p.xf, c.dim, c.eps.to_f32(), 1)
     self.k32.rms_pack(
@@ -267,6 +316,13 @@ fn Decoder.norm(self, x gpu.Buffer, w gpu.Buffer, p Pack) gpu.Job
 ## The last pass of the attention over `n` positions and the packing of the heads' output into `p`; in the float mode only the sum, into `p.xf`.
 fn Decoder.attn_out(self, p Pack, n int) gpu.Job
     c := self.cfg
+    if c.planes < 0
+        return gpu.Job(
+            p: self.gemv[6],
+            bufs: [self.scratch, p.xf],
+            consts: [n, c.hd, c.maxn],
+            n: c.nh * c.hd,
+        )
     if c.planes == 0
         return self.o32.attn_fast(
             self.qkv,
@@ -300,6 +356,8 @@ fn Decoder.attn_out(self, p Pack, n int) gpu.Job
 ## SwiGLU of the stacked gate and up product and the packing of its output into `p`; in the float mode only the SwiGLU, into `p.xf`.
 fn Decoder.swiglu_out(self, p Pack) gpu.Job
     c := self.cfg
+    if c.planes < 0
+        return gpu.Job(p: self.gemv[5], bufs: [self.gu, p.xf], consts: [c.ffn], n: c.ffn)
     if c.planes == 0
         return self.k32.swiglu_at(self.gu, p.xf, c.ffn)
     self.k32.swiglu_pack(
@@ -435,7 +493,7 @@ pub fn Decoder.read_debug(self, which str) List[float] ! gpu.GpuError
 ## The digits a prefill batch packs its activations to: those of the config, and one in the float mode (std.gpu.52; the
 ## batched product is the integer one, compute-bound, and one digit is its fast form).
 fn prefill_planes(c TokenCfg) int
-    if c.planes == 0 then 1 else c.planes
+    if c.planes <= 0 then 1 else c.planes
 
 pub struct Prefiller
     pub dec Decoder

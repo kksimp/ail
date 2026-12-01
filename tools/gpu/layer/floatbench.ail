@@ -105,9 +105,9 @@ fn rel_err(a List[float], reference List[float]) float
 
 ## `floatbench.ail debug`: one layer at position 0 in the exact and the float form, and the error of each stage (the stacked q, k, v;
 ## the hidden state after the attention; the stacked gate and up; the hidden state after the layer; the logits).
-fn debug(dev gpu.Device) ! gpu.GpuError
+fn debug(dev gpu.Device, half bool) ! gpu.GpuError
     a := build(dev, cfg(1, 3))?
-    b := build(dev, cfg(1, 0))?
+    b := build(dev, cfg(1, if half then -1 else 0))?
     x := input(0, 1536)
     a.step(x, 0)?
     b.step(x, 0)?
@@ -121,7 +121,8 @@ fn main() ! gpu.GpuError
         d0 := gpu.open() else
             print("no metal")
             return
-        debug(d0)?
+        debug(d0, false)?
+        debug(d0, true)?
         return
     pos := if args.len() > 0 then args[0].to_int() else 255 else 255
     layers := if args.len() > 1 then args[1].to_int() else 28 else 28
@@ -133,9 +134,11 @@ fn main() ! gpu.GpuError
     exact := time_form(dev, layers, 3, pos, reps)?
     one := time_form(dev, layers, 1, pos, reps)?
     flt := time_form(dev, layers, 0, pos, reps)?
+    hlf := time_form(dev, layers, -1, pos, reps)?
     print("three digits (exact): {exact.0:.2} ms  token {exact.2}")
     print("one digit:            {one.0:.2} ms  token {one.2}  max logit error / max |logit| {rel_err(one.1, exact.1):.2e}")
     print("float:                {flt.0:.2} ms  token {flt.2}  max logit error / max |logit| {rel_err(flt.1, exact.1):.2e}")
+    print("float, half acts:     {hlf.0:.2} ms  token {hlf.2}  max logit error / max |logit| {rel_err(hlf.1, exact.1):.2e}")
     # the weights a token reads: 4 bits a weight and a 4-byte scale and bias a group, over every matrix and the head
     c := cfg(layers, 0)
     w := c.nkv * c.hd

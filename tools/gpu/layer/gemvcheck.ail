@@ -24,7 +24,7 @@ fn half_val(h int) float
     m := (h & 0x3FF).to_float()
     s * (1.0 + m / 1024.0) * 2.0.pow((e - 15).to_float())
 
-fn check(dev gpu.Device, rows int, cols int, group int, has_res bool) int ! gpu.GpuError
+fn check(dev gpu.Device, rows int, cols int, group int, has_res bool, half bool) int ! gpu.GpuError
     gb := group / 2
     groups := cols / group
     rb := cols / 2
@@ -55,14 +55,45 @@ fn check(dev gpu.Device, rows int, cols int, group int, has_res bool) int ! gpu.
     wb := dev.upload(w)?
     scb := dev.upload(bytes.from_list(scl))?
     bib := dev.upload(bytes.from_list(bil))?
-    xb := dev.buffer(4 * cols)?
-    xb.write_f32(x)
+    mut xr := x
+    mut hb := List[u8]()
+    if half
+        for k in 0..cols
+            hh := half_bits(x[k])
+            hb.push((hh & 255).to_u8())
+            hb.push((hh >> 8).to_u8())
+            xr[k] = half_val(hh)
+    xb := if half then dev.upload(bytes.from_list(hb))? else dev.buffer(4 * cols)?
+    if not half
+        xb.write_f32(x)
     res := dev.buffer(4 * rows)?
     rv := [((i % 13).to_float() - 6.0) / 3.0 for i in 0..rows]
     res.write_f32(rv)
     out := dev.buffer(4 * rows)?
-    p := quant.gemv_u4f_pipeline(dev)?
-    j := quant.gemv_u4f_job(p, wb, xb, scb, bib, res, out, rows, groups, rb, gb, 0, has_res)
+    p := if half then quant.gemv_entry_pipeline(
+        dev,
+        "gemv_u4h",
+        4,
+        4,
+        1,
+    )? else quant.gemv_u4f_pipeline(dev)?
+    j := if half then quant.gemv_u4f_job_sized(
+        p,
+        wb,
+        xb,
+        scb,
+        bib,
+        res,
+        out,
+        rows,
+        groups,
+        rb,
+        gb,
+        0,
+        has_res,
+        16,
+        128,
+    ) else quant.gemv_u4f_job(p, wb, xb, scb, bib, res, out, rows, groups, rb, gb, 0, has_res)
     dev.run_all([j])?
     got := out.read_f32(rows)
     mut bad := 0
@@ -76,7 +107,7 @@ fn check(dev gpu.Device, rows int, cols int, group int, has_res bool) int ! gpu.
                 byte := w[row * rb + g * gb + k / 2].to_int()
                 q := if k % 2 == 0 then byte & 15 else byte >> 4
                 t := (scv[row * groups + g] * q.to_float() + biv[row * groups + g])
-                    * x[g * group + k]
+                    * xr[g * group + k]
                 reference += t
                 mag += t.abs()
         if has_res
@@ -89,7 +120,7 @@ fn check(dev gpu.Device, rows int, cols int, group int, has_res bool) int ! gpu.
                 print("  row {row}: got {got[row]} want {reference}")
             bad += 1
         row += if row + 97 < rows or row == rows - 1 then 97 else rows - 1 - row
-    print("rows {rows} cols {cols} group {group} res {has_res}: worst {worst:.2e} {if bad > 0 then "FAIL" else "ok"}")
+    print("rows {rows} cols {cols} group {group} res {has_res} half {half}: worst {worst:.2e} {if bad > 0 then "FAIL" else "ok"}")
     bad
 
 ## `Ops32.rms` and `Kernels32.swiglu_at` (what the float mode uses in place of the packing kernels) against CPU f64 expressions.
@@ -136,12 +167,15 @@ fn main() ! gpu.GpuError
         print("no metal")
         return
     mut bad := check_ops(dev)?
-    bad += check(dev, 2048, 1536, 64, false)?
-    bad += check(dev, 1536, 1536, 64, true)?
-    bad += check(dev, 17920, 1536, 64, false)?
-    bad += check(dev, 1536, 8960, 64, true)?
-    bad += check(dev, 100, 256, 32, false)?
-    bad += check(dev, 7, 128, 32, true)?
+    bad += check(dev, 2048, 1536, 64, false, false)?
+    bad += check(dev, 1536, 1536, 64, true, false)?
+    bad += check(dev, 17920, 1536, 64, false, false)?
+    bad += check(dev, 1536, 8960, 64, true, false)?
+    bad += check(dev, 100, 256, 32, false, false)?
+    bad += check(dev, 7, 128, 32, true, false)?
+    bad += check(dev, 2048, 1536, 64, false, true)?
+    bad += check(dev, 1536, 8960, 64, true, true)?
+    bad += check(dev, 100, 256, 64, false, true)?
     if bad > 0
         print("gemvcheck FAIL")
         io.exit(1)
