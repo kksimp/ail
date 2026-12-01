@@ -476,8 +476,18 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         ctoks: toks,
     )
 
-## The integer sums of a batch of `tw` lanes on the matrix units (experimental, `AIL_GPU_MMA=N` with N simdgroups a
-## threadgroup): a simdgroup makes the sums of 8 rows and one group of 64 (`g` 32 bytes) for every 8 lanes with
+## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
+## measured it slower at 1 and 2, equal at 4, 1.5x at 16) over groups of 64, 4 simdgroups. `AIL_GPU_MMA=N` overrides: `0` never,
+## `N` always (N simdgroups) where the group is 64.
+fn mma_choice(ntok int, group int)(bool, int)
+    knob := env.get("AIL_GPU_MMA") else ""
+    if group != 64 or knob == "0"
+        return (false, 4)
+    if knob == ""
+        return (ntok >= 4, 4)
+    (true, knob.to_int() else 4)
+
+## The integer sums of a batch of `tw` lanes on the matrix units (experimental; chosen by `mma_choice`): a simdgroup makes the sums of 8 rows and one group of 64 (`g` 32 bytes) for every 8 lanes with
 ## `simdgroup_multiply_accumulate`, the weights' nibbles and the activations' bytes as exact half numbers (at most 15 and
 ## 127) and a float accumulator (a group's sum is at most 64 * 15 * 127, below 2^24), so the sums are the integers
 ## `u4i8_rowsw` makes. Same arguments, same output layout.
@@ -576,9 +586,9 @@ fn Prefiller.product(
     groups := m.cols / c.group
     tw := c.planes * ntok
     key := "{tw} {m.rows}"
-    knob := env.get("AIL_GPU_MMA") else ""
-    mma := knob != "" and c.group == 64
-    nsg := knob.to_int() else 2
+    ch := mma_choice(ntok, c.group)
+    mma := ch.0
+    nsg := ch.1
     if mma and not self.pipes.contains("mma")
         self.pipes["mma"] = dev.pipeline(mma_source(nsg), "u4i8_mma")?
     if not mma and not self.pipes.contains(key)
@@ -652,9 +662,9 @@ fn Prefiller.head_jobs(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
         "std.gpu.51: head slices start at multiples of 256 bytes of scales",
     )
     ns := (c.vocab + rs - 1) / rs
-    knob := env.get("AIL_GPU_MMA") else ""
-    mma := knob != "" and c.group == 64
-    nsg := knob.to_int() else 2
+    ch := mma_choice(ntok, c.group)
+    mma := ch.0
+    nsg := ch.1
     key := "head {tw} {mma}"
     if not self.pipes.contains(key)
         self.pipes[key] = if mma then dev.pipeline(
