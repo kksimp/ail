@@ -1853,6 +1853,24 @@ fn main()
     print(bytes.rows_fused() or not bytes.rows_fused())  # true: the answer only says which kernels ran
 ```
 
+**type.bytes.53** — *(experimental)* A `mut` `List[u8]` has an in-place store for each read of `type.bytes.15`:
+`xs.set_u16_le(at, v)` writes the 2 bytes of `v` at index `at`, least significant first, and so on for `set_u8`, `set_i8` and the
+`_le` and `_be` forms of `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f32`, `f64` and `f16`. `v` has the type of the matching push
+(`type.bytes.17`: a `u64` for `set_u64_le`, a `float` for the float kinds, rounded as the push rounds), and an `int` outside the
+range of its kind traps as `x.to_u16()` would (`type.num.15`). The store traps unless `0 <= at` and `at + w <= xs.len()` for its
+width `w`, as the read does: the list never grows, and a store past its end is a trap and not a push. It is one store
+instruction when the index is in range. There is no `set_bf16_le`, as there is no push. *(ADR 1439)*
+
+```ail rules=type.bytes.53
+fn main()
+    mut xs := [(0).to_u8() for _ in 0..8]
+    xs.set_u16_le(0, 0xBEEF)
+    xs.set_i16_be(2, -2)
+    xs.set_u32_le(4, 1)
+    print(bytes.from_list(xs).hex())                    # efbefffe01000000
+    print(xs.i16_be(2))                                 # -2
+```
+
 **type.bytes.33** — *(experimental)* `ys.rows_q4_0(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q8_0(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q4_k(w, xt, sx, cx, nb, r0, r1)` on a
 `List[float]` are the same for the GGUF rows of `type.bytes.30`: `(r1 - r0) * k` floats pushed, `k = sx.len() / nb`, element
 `row * k + token`, `sx` and `cx` at `block * k + token`. The scale `d` is the half-precision number at the start of the block.
