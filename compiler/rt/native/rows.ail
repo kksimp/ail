@@ -101,7 +101,11 @@ fn rows_q_check(
         return 2
     n := load64(str_addr(xt))
     xk := nb * bq_xstride(kind)
-    if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk
+    if kind == 3
+        return rows_q6k_check(n, xk, load64(list_addr(sx)), load64(list_addr(cx)), nb, r1 - r0)
+    # Q4_K also takes the three raw digit planes of one token (`3 * xk` bytes, rt/native/rows_q4k.ail).
+    raw3 := kind == 2 and n == 3 * xk and load64(list_addr(sx)) == nb
+    if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk and not raw3
         return 3
     cn := load64(list_addr(cx))
     if kind == 2 and cn != 0
@@ -609,6 +613,14 @@ fn rows_q(
     per := bq_per(kind)
     rows_room(ys, rows * k)
     if rows == 0
+        return
+    # Q6_K: one token (rt/native/rows_q6k.ail).
+    if kind == 3
+        rows_q6k_one(ys, w, wo, xt, sx, cx, nb, r0, r1)
+        return
+    # One Q4_K token, fused or as three raw planes (rt/native/rows_q4k.ail).
+    if kind == 2 and k == 1 and (rows_q4k_raw3(xt, nb) or rows4q_ok())
+        rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
         return
     sxd := load64(list_addr(sx) + 16)
     cxd := load64(list_addr(cx) + 16)
