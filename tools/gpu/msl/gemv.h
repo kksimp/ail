@@ -242,233 +242,81 @@ kernel void swiglu_h(
     out[i] = half(g / (1.0f + exp(-g)) * gu[uint(n) + i]);
 }
 
-// The `GEMVH_RPS` sums of the rows `rowof` of a half-activation product, each exactly as `gemv_u4h` makes it (the same loads, the
-// same order of multiply-adds and the same `simd_sum`), for the kernels below that fuse a product with the job after it (ADR 1454).
-static inline void gemvh_rows(
-    device const uchar *w,
-    device const half4 *x4,
-    device const ushort *sc,
-    device const ushort *bi,
-    int groups,
-    int rb,
-    int sfmt,
-    thread const int *rowof,
-    uint lane,
-    thread float *t) {
-    float part[GEMVH_RPS];
-    for (int r = 0; r < GEMVH_RPS; r++) part[r] = 0.0f;
-    for (int g = int(lane); g < groups; g += 32) {
-        uint4 wv[GEMVH_RPS][2];
-        ushort sv[GEMVH_RPS], bv[GEMVH_RPS];
-        for (int r = 0; r < GEMVH_RPS; r++) {
-            int row = rowof[r];
-            device const uint4 *wp = (device const uint4 *)(w + ulong(row) * ulong(rb) + ulong(g) * 32ul);
-            wv[r][0] = wp[0];
-            wv[r][1] = wp[1];
-            sv[r] = sc[row * groups + g];
-            bv[r] = bi[row * groups + g];
-        }
-        float4 lo[8], hi[8];
-        for (int q = 0; q < 8; q++) {
-            float4 u0 = float4(x4[g * 16 + 2 * q]);
-            float4 u1 = float4(x4[g * 16 + 2 * q + 1]);
-            lo[q] = float4(u0.x, u0.z, u1.x, u1.z);
-            hi[q] = float4(u0.y, u0.w, u1.y, u1.w);
-        }
-        float4 sx4 = float4(0.0f);
-        for (int q = 0; q < 8; q++) sx4 += lo[q] + hi[q];
-        float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
-        for (int r = 0; r < GEMVH_RPS; r++) {
-            float4 a = float4(0.0f);
-            for (int e = 0; e < 2; e++) {
-                uint4 v = wv[r][e];
-                a = fma(float4(as_type<uchar4>(v.x & 0x0F0F0F0Fu)), lo[4 * e], a);
-                a = fma(float4(as_type<uchar4>(v.y & 0x0F0F0F0Fu)), lo[4 * e + 1], a);
-                a = fma(float4(as_type<uchar4>(v.z & 0x0F0F0F0Fu)), lo[4 * e + 2], a);
-                a = fma(float4(as_type<uchar4>(v.w & 0x0F0F0F0Fu)), lo[4 * e + 3], a);
-                a = fma(float4(as_type<uchar4>((v.x >> 4) & 0x0F0F0F0Fu)), hi[4 * e], a);
-                a = fma(float4(as_type<uchar4>((v.y >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 1], a);
-                a = fma(float4(as_type<uchar4>((v.z >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 2], a);
-                a = fma(float4(as_type<uchar4>((v.w >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 3], a);
-            }
-            float d = (a.x + a.y) + (a.z + a.w);
-            part[r] = fma(gemv_scale(sv[r], sfmt), d, fma(gemv_scale(bv[r], sfmt), sumx, part[r]));
-        }
-    }
-    for (int r = 0; r < GEMVH_RPS; r++) t[r] = simd_sum(part[r]);
-}
-
-// The stacked gate and up product with SwiGLU on its output (ADR 1454): a SIMD group makes the `GEMVH_RPS / 2` gate rows from
-// `i0` and the up rows `n` further, and lane 0 writes the f32 sums to `gu` (as the product would) and `half(silu(g) * u)` to `out`
-// (as `swiglu_h` would), so the bits are those of the two dispatches it replaces.
-// Buffers: 0 weights (2n rows), 1 `x` (half), 2 `sc`, 3 `bi`, 4 `gu` (2n `f32`), 5 `out` (n halves). Constants: 6 n, 7 groups,
-// 8 rb, 9 sfmt. `n` is a multiple of `GEMVH_RPS / 2`.
-kernel void gemv_u4h_swiglu(
-    device const uchar *w [[buffer(0)]],
-    device const half4 *x4 [[buffer(1)]],
-    device const ushort *sc [[buffer(2)]],
-    device const ushort *bi [[buffer(3)]],
-    device float *gu [[buffer(4)]],
-    device half *out [[buffer(5)]],
-    constant int &n [[buffer(6)]],
-    constant int &groups [[buffer(7)]],
-    constant int &rb [[buffer(8)]],
-    constant int &sfmt [[buffer(9)]],
+// The attention of one decode token in two dispatches (float mode with half-precision activations, ADR 1454), in place of the
+// scores, softmax, blocks and sum jobs: `attn_part_h` takes a threadgroup of 128 threads for each (head, block of 32 positions):
+// the scores of its positions (a SIMD group a position at a time, lanes over the head), their largest `m`, `p = exp(s - m)`, their
+// sum `l` and the weighted sum of the values `o`, written to `part[(h * nblk + b) * (hd + 2) ..]` as m, l, o[hd]. `attn_comb_h`, a
+// thread for each (head, number), joins the blocks of its head (the softmax of the whole row) and writes the half output. Not the
+// bits of the four jobs: the sums are in another order. `hd` is a multiple of 32 and at most 256; `nblk` is (n + 31) / 32.
+kernel void attn_part_h(
+    device const float *qkv [[buffer(0)]],
+    device const half *kc [[buffer(1)]],
+    device const half *vc [[buffer(2)]],
+    device float *part [[buffer(3)]],
+    constant int &n [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
     uint tg [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
-    const int H = GEMVH_RPS / 2;
-    int i0 = (int(tg) * GEMVH_NSG + int(sg)) * H;
-    if (i0 >= n) return;
-    int rowof[GEMVH_RPS];
-    for (int r = 0; r < GEMVH_RPS; r++) rowof[r] = r < H ? i0 + r : n + i0 + (r - H);
-    float t[GEMVH_RPS];
-    gemvh_rows(w, x4, sc, bi, groups, rb, sfmt, rowof, lane, t);
-    if (lane == 0) {
-        for (int r = 0; r < GEMVH_RPS; r++) gu[rowof[r]] = t[r];
-        for (int r = 0; r < H; r++) {
-            float g = t[r];
-            out[i0 + r] = half(g / (1.0f + exp(-g)) * t[H + r]);
-        }
+    threadgroup float s[32];
+    int nblk = (n + 31) / 32;
+    int h = int(tg) / nblk;
+    int b = int(tg) % nblk;
+    int kvh = h / rep;
+    int w = nkv * hd;
+    int t0 = b * 32;
+    int cnt = min(32, n - t0);
+    device const float *qh = qkv + h * hd;
+    float scale = as_type<float>(scale_bits);
+    for (int i = int(sg); i < cnt; i += 4) {
+        device const half *kp = kc + (t0 + i) * w + kvh * hd;
+        float acc = 0.0f;
+        for (int j = int(lane); j < hd; j += 32) acc = fma(qh[j], float(kp[j]), acc);
+        acc = simd_sum(acc);
+        if (lane == 0) s[i] = acc * scale;
     }
-}
-
-// The stacked q, k, v product with the bias, RoPE and the cache write of `rope_qkv_f32` (layer32.h) on its output (ADR 1454): a
-// SIMD group makes the `GEMVH_RPS / 2` rotation pairs (rows j and j + hd / 2 of a head) from pair `u0`, and for a key head also
-// the value rows of the same places. Lane 0 writes what the product and `rope_qkv_f32` would leave: q rotated (with the bias) in
-// `qkv`, k and v as the product made them (no bias) in `qkv`, the rotated key and the value at `pos` of the caches as halves.
-// Buffers: 0 weights (nh * hd + 2 * kw rows), 1 `x` (half), 2 `sc`, 3 `bi`, 4 `qkv` (f32), 5 `cs`, 6 `sn`, 7 `kc`, 8 `vc`,
-// 9 `bias`. Constants: 10 hd, 11 pos, 12 nh, 13 kw (key heads * hd), 14 has_bias, 15 groups, 16 rb, 17 sfmt. hd / 2 is a
-// multiple of `GEMVH_RPS / 2`.
-kernel void gemv_u4h_rope(
-    device const uchar *w [[buffer(0)]],
-    device const half4 *x4 [[buffer(1)]],
-    device const ushort *sc [[buffer(2)]],
-    device const ushort *bi [[buffer(3)]],
-    device float *qkv [[buffer(4)]],
-    device const float *cs [[buffer(5)]],
-    device const float *sn [[buffer(6)]],
-    device ushort *kc [[buffer(7)]],
-    device ushort *vc [[buffer(8)]],
-    device const float *bias [[buffer(9)]],
-    constant int &hd [[buffer(10)]],
-    constant int &pos [[buffer(11)]],
-    constant int &nh [[buffer(12)]],
-    constant int &kw [[buffer(13)]],
-    constant int &has_bias [[buffer(14)]],
-    constant int &groups [[buffer(15)]],
-    constant int &rb [[buffer(16)]],
-    constant int &sfmt [[buffer(17)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    const int H = GEMVH_RPS / 2;
-    int half_ = hd / 2;
-    int u0 = (int(tg) * GEMVH_NSG + int(sg)) * H;
-    int nkv = kw / hd;
-    if (u0 >= (nh + nkv) * half_) return;
-    int h = u0 / half_;
-    int j0 = u0 % half_;
-    int b = h * hd;
-    int rowof[GEMVH_RPS];
-    for (int r = 0; r < GEMVH_RPS; r++) rowof[r] = r < H ? b + j0 + r : b + j0 + (r - H) + half_;
-    float t[GEMVH_RPS];
-    gemvh_rows(w, x4, sc, bi, groups, rb, sfmt, rowof, lane, t);
-    float tv[GEMVH_RPS];
-    if (h >= nh) {
-        int vrow[GEMVH_RPS];
-        for (int r = 0; r < GEMVH_RPS; r++) vrow[r] = rowof[r] + kw;
-        gemvh_rows(w, x4, sc, bi, groups, rb, sfmt, vrow, lane, tv);
-    }
-    if (lane == 0) {
-        for (int r = 0; r < H; r++) {
-            int j = j0 + r;
-            float a = t[r];
-            float c = t[H + r];
-            if (h >= nh) {
-                qkv[b + j] = a;
-                qkv[b + j + half_] = c;
-                qkv[b + kw + j] = tv[r];
-                qkv[b + kw + j + half_] = tv[H + r];
-            }
-            if (has_bias != 0) {
-                a = a + bias[b + j];
-                c = c + bias[b + j + half_];
-            }
-            float r0 = a * cs[j] - c * sn[j];
-            float r1 = c * cs[j] + a * sn[j];
-            if (h < nh) {
-                qkv[b + j] = r0;
-                qkv[b + j + half_] = r1;
-            } else {
-                int kb = b - nh * hd;
-                float v0 = tv[r];
-                float v1 = tv[H + r];
-                if (has_bias != 0) {
-                    v0 = v0 + bias[b + kw + j];
-                    v1 = v1 + bias[b + kw + j + half_];
-                }
-                kc[pos * kw + kb + j] = as_type<ushort>(half(r0));
-                kc[pos * kw + kb + j + half_] = as_type<ushort>(half(r1));
-                vc[pos * kw + kb + j] = as_type<ushort>(half(v0));
-                vc[pos * kw + kb + j + half_] = as_type<ushort>(half(v1));
-            }
-        }
-    }
-}
-
-// The argmax of `n` logits in two dispatches (ADR 1454) instead of one threadgroup over all of them: `argmax_part_h` with T
-// threadgroups of 256 writes each threadgroup's best value to `part[tg]` and its index to `part[256 + tg]` (as int bits);
-// `argmax_last_h`, one threadgroup of 256, reduces the T of them into `out[0]`. Ties go to the lower index, so for logits with
-// no NaN the token is that of `argmax_f32`. T is at most 256.
-static inline void argmax_take(thread float &v, thread int &i, float ov, int oi) {
-    if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
-}
-
-static inline void argmax_tg(thread float &v, thread int &i, uint lid, uint sg, uint lane, threadgroup float *tv, threadgroup int *ti) {
-    for (ushort o = 16; o > 0; o /= 2) argmax_take(v, i, simd_shuffle_down(v, o), simd_shuffle_down(i, o));
-    if (lane == 0) { tv[sg] = v; ti[sg] = i; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m = -INFINITY;
+    for (int i = 0; i < cnt; i++) m = max(m, s[i]);
+    float l = 0.0f;
+    for (int i = 0; i < cnt; i++) l += exp(s[i] - m);
+    device float *pp = part + (h * nblk + b) * (hd + 2);
+    for (int f = int(lid); f < hd; f += 128) {
+        float o = 0.0f;
+        device const half *vp = vc + t0 * w + kvh * hd + f;
+        for (int i = 0; i < cnt; i++) o = fma(exp(s[i] - m), float(vp[i * w]), o);
+        pp[2 + f] = o;
+    }
     if (lid == 0) {
-        for (int k = 1; k < 8; k++) argmax_take(v, i, tv[k], ti[k]);
+        pp[0] = m;
+        pp[1] = l;
     }
 }
 
-kernel void argmax_part_h(
-    device const float *x [[buffer(0)]],
-    device float *part [[buffer(1)]],
-    constant int &n [[buffer(2)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint ntg [[threadgroups_per_grid]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float tv[8];
-    threadgroup int ti[8];
-    float v = -INFINITY;
-    int i = n;
-    for (int j = int(tg) * 256 + int(lid); j < n; j += int(ntg) * 256) argmax_take(v, i, x[j], j);
-    argmax_tg(v, i, lid, sg, lane, tv, ti);
-    if (lid == 0) {
-        part[tg] = v;
-        part[256 + tg] = as_type<float>(i);
-    }
-}
-
-kernel void argmax_last_h(
+kernel void attn_comb_h(
     device const float *part [[buffer(0)]],
-    device int *out [[buffer(1)]],
-    constant int &t [[buffer(2)]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float tv[8];
-    threadgroup int ti[8];
-    float v = -INFINITY;
-    int i = 0x7fffffff;
-    if (int(lid) < t) { v = part[lid]; i = as_type<int>(part[256 + lid]); }
-    argmax_tg(v, i, lid, sg, lane, tv, ti);
-    if (lid == 0) out[0] = i;
+    device half *out [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    constant int &hd [[buffer(3)]],
+    uint i [[thread_position_in_grid]]) {
+    int nblk = (n + 31) / 32;
+    int h = int(i) / hd;
+    int f = int(i) % hd;
+    device const float *pp = part + h * nblk * (hd + 2);
+    float m = -INFINITY;
+    for (int b = 0; b < nblk; b++) m = max(m, pp[b * (hd + 2)]);
+    float l = 0.0f;
+    float o = 0.0f;
+    for (int b = 0; b < nblk; b++) {
+        float e = exp(pp[b * (hd + 2)] - m);
+        l = fma(pp[b * (hd + 2) + 1], e, l);
+        o = fma(pp[b * (hd + 2) + 2 + f], e, o);
+    }
+    out[i] = half(o / l);
 }
 
 kernel void attn_sum_h(

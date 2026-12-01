@@ -416,7 +416,7 @@ pub ENC_CONCURRENT := 1
 pub ENC_NO_BARRIER := 2
 pub ENC_UNRETAINED := 4
 ## Waits for the last command buffer by reading its status in a loop instead of `waitUntilCompleted`, which wakes the CPU about
-## 0.2 ms after the device is done (M2); it keeps a core busy while it waits.
+## 0.2 ms after the device is done (M2); it keeps a core busy while the last buffer runs.
 pub ENC_SPIN := 8
 
 ## `run_chunks` with the encoding `opts` (experimental, ADR 1454). Every chunk's constants are in one buffer made once for
@@ -441,14 +441,15 @@ pub fn Device.run_chunks_with(self, chunks List[List[Job]], opts int) ! GpuError
             if timing
                 commits.push(host_seconds())
     unsafe
-        if opts / ENC_SPIN % 2 == 1 and cmds.len() > 0
-            # MTLCommandBufferStatusCompleted is 4, Error 5.
-            s_status := sel("status")
-            last_cmd := cmds[cmds.len() - 1]
-            while objc_msgSend(last_cmd, s_status, 0, 0, 0, 0) < 4
-                continue
-        for cmd in cmds
-            msg0(cmd, "waitUntilCompleted")
+        spin := opts / ENC_SPIN % 2 == 1
+        s_status := sel("status")
+        for i in 0..cmds.len()
+            if spin and i == cmds.len() - 1
+                # Only the last buffer is spun on, so the core is busy for its run alone. MTLCommandBufferStatusCompleted is
+                # 4, Error 5.
+                while objc_msgSend(cmds[i], s_status, 0, 0, 0, 0) < 4
+                    continue
+            msg0(cmds[i], "waitUntilCompleted")
         t_end := if timing then host_seconds() else 0.0
         if timing
             mut busy := 0.0

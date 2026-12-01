@@ -5,8 +5,8 @@
 ## concurrent one with none (timing only); each on distinct copies of the weights and on one matrix again and again.
 ##
 ## `./ail run tools/gpu/layer/overheadbench.ail token [POS [REPS]]`: a whole token (28 layers, half activations) at `POS` in
-## each option of `Decoder.step_with`, its median time, and whether its token and logits are those of two dispatches for the
-## gate and up product and SwiGLU in the serial encoder (the plan before ADR 1454).
+## each option of `Decoder.step_with`, its median time, and whether its token and logits are those of options 0 (the plan before
+## ADR 1454).
 ## With `AIL_GPU_CHUNK_TIMING=1` every step prints when each command buffer was committed, started and ended.
 ## Shape: Qwen-style 1.5B (dim 1536, 12 heads, 2 KV heads, head 128, ffn 8960, vocab 151936, group 64); made-up weights.
 use std.gpu
@@ -175,7 +175,7 @@ fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
     for p in 0..pos
         d.step(input(p, c.dim), p)?
     x := input(pos, c.dim)
-    base_tok := d.step_with(x, pos, token.STEP_UNFUSED)?
+    base_tok := d.step_with(x, pos, 0)?
     base := d.read_logits()?
     split := token.STEP_SPLIT_FIRST
     con := gpu.ENC_CONCURRENT
@@ -184,19 +184,16 @@ fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
         if v.abs() > big
             big = v.abs()
     print("position {pos}, {reps} steps each, half activations; reference token {base_tok}, max |logit| {big:.3e}")
-    un := token.STEP_UNFUSED
     spin := gpu.ENC_SPIN
-    sp := split + spin
+    bigc := token.STEP_BIG_CHUNKS
     for opts in [
-        un,
         0,
-        un + sp,
-        sp,
-        sp + token.STEP_NO_FUSE_QKV,
-        sp + token.STEP_NO_FUSE_GU,
-        sp + token.STEP_ONE_ARGMAX,
-        un + sp + token.STEP_BIG_CHUNKS,
-        sp + token.STEP_BIG_CHUNKS,
+        token.STEP_DEFAULT,
+        split + spin,
+        bigc + spin,
+        bigc + split,
+        token.STEP_DEFAULT + token.STEP_ATTN2,
+        token.STEP_ATTN2,
         con + gpu.ENC_NO_BARRIER,
     ]
         d.step_with(x, pos, opts)?
@@ -214,8 +211,12 @@ fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
                 nan += 1
             if lg[i] != base[i] and not (lg[i] != lg[i] and base[i] != base[i])
                 differ += 1
+        mut worst := 0.0
+        for i in 0..lg.len()
+            if (lg[i] - base[i]).abs() > worst
+                worst = (lg[i] - base[i]).abs()
         verdict := if differ == 0
-            and t == base_tok then "same bits" else "DIFFERS ({differ} logits)"
+            and t == base_tok then "same bits" else "DIFFERS ({differ} logits, max error / max |logit| {worst / big:.2e})"
         print("opts {opts}: {median(runs):.2} ms (min {runs.sorted()[0]:.2})  token {t}  {verdict}, {nan} NaN logits")
 
 fn main() ! gpu.GpuError

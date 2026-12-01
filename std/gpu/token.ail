@@ -202,8 +202,8 @@ pub fn open_decoder(
 
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
-## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), the gate and up product with SwiGLU (7), the q, k, v product with RoPE (8) and the two passes of the argmax
-## (9, 10).
+## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6) and the two passes of
+## `Decoder.attn_two` (7, 8).
 fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
@@ -215,17 +215,7 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
         for k in 0..4
             sh := gemv_shape(k, true)
             ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h", sh.0, sh.1, 1)?)
-        for e in ["rms_h", "swiglu_h", "attn_sum_h"]
-            ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
-        gs := gemv_shape(1, true)
-        ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_swiglu", gs.0, gs.1, 1)?)
-        qs := gemv_shape(0, true)
-        assert(
-            cfg.hd / 2 % (qs.0 / 2) == 0,
-            "std.gpu.52: half a head is a whole number of rotation pairs a SIMD group",
-        )
-        ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_rope", qs.0, qs.1, 1)?)
-        for e in ["argmax_part_h", "argmax_last_h"]
+        for e in ["rms_h", "swiglu_h", "attn_sum_h", "attn_part_h", "attn_comb_h"]
             ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
     ps
 
@@ -393,64 +383,42 @@ CHUNK_LAYERS := 2
 fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
     self.jobs_with(pos, 0)
 
-## The gate and up product of `l` and the SwiGLU of its output into `pb` in one dispatch (half-precision activations, ADR 1454):
-## the bits of `product` then `swiglu_out`.
-fn Decoder.gate_up_swiglu(self, l TokenLayer) gpu.Job
+## The attention over `n` positions of the caches `kc`, `vc` into the half-precision activations `pa.xf`, in two dispatches (ADR
+## 1454): blocks of 32 positions a threadgroup in the attention scratch, then their join.
+fn Decoder.attn_two(self, kc gpu.Buffer, vc gpu.Buffer, n int) List[gpu.Job]
     c := self.cfg
-    sh := gemv_shape(1, true)
-    pairs := sh.0 / 2 * sh.1
-    gpu.Job(
-        p: self.gemv[7],
-        bufs: [l.gu.w, self.pa.xf, l.gu.sc, l.gu.bi, self.gu, self.pb.xf],
-        consts: [c.ffn, l.gu.cols / c.group, l.gu.cols / 2, c.sfmt],
-        n: (c.ffn + pairs - 1) / pairs * 32 * sh.1,
-        tg: 32 * sh.1,
+    assert(
+        c.hd % 32 == 0 and c.hd <= 256,
+        "std.gpu.52: the two-dispatch attention takes a head of a multiple of 32, at most 256",
     )
+    nblk := (n + 31) / 32
+    [
+        gpu.Job(
+            p: self.gemv[7],
+            bufs: [self.qkv, kc, vc, self.scratch],
+            consts: [
+                n,
+                c.nkv,
+                c.nh / c.nkv,
+                c.hd,
+                decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt()),
+            ],
+            n: c.nh * nblk * 128,
+            tg: 128,
+        ),
+        gpu.Job(
+            p: self.gemv[8],
+            bufs: [self.scratch, self.pa.xf],
+            consts: [n, c.hd],
+            n: c.nh * c.hd,
+        ),
+    ]
 
-## The q, k, v product of `l` with the bias, RoPE and the write of the key and value at `pos` of the caches `kc`, `vc` in one
-## dispatch (half-precision activations, ADR 1454): the bits of `product` then `rope_qkv`.
-fn Decoder.qkv_rope(self, l TokenLayer, kc gpu.Buffer, vc gpu.Buffer, pos int) gpu.Job
-    c := self.cfg
-    sh := gemv_shape(0, true)
-    pairs := sh.0 / 2 * sh.1
-    units := (c.nh + c.nkv) * (c.hd / 2)
-    gpu.Job(
-        p: self.gemv[8],
-        bufs: [
-            l.qkv.w,
-            self.pa.xf,
-            l.qkv.sc,
-            l.qkv.bi,
-            self.qkv,
-            self.cs,
-            self.sn,
-            kc,
-            vc,
-            l.qkv.bias,
-        ],
-        consts: [
-            c.hd,
-            pos,
-            c.nh,
-            c.nkv * c.hd,
-            if l.qkv.has_bias then 1 else 0,
-            l.qkv.cols / c.group,
-            l.qkv.cols / 2,
-            c.sfmt,
-        ],
-        n: (units + pairs - 1) / pairs * 32 * sh.1,
-        tg: 32 * sh.1,
-    )
-
-## `jobs`, with the q, k, v product and RoPE, and the gate and up product and SwiGLU, each in one dispatch where `fuse` and the
-## activations are half-precision.
+## `jobs` with the options `opts` of `Decoder.step_with` that change the plan: `STEP_BIG_CHUNKS` and `STEP_ATTN2`.
 fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     c := self.cfg
-    plain := c.planes >= 0 or opts / STEP_UNFUSED % 2 == 1
-    fuse_qkv := not plain and opts / STEP_NO_FUSE_QKV % 2 == 0
-    fuse_gu := not plain and opts / STEP_NO_FUSE_GU % 2 == 0
-    split_argmax := not plain and opts / STEP_ONE_ARGMAX % 2 == 0
     big := opts / STEP_BIG_CHUNKS % 2 == 1
+    attn2 := c.planes < 0 and opts / STEP_ATTN2 % 2 == 1
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -462,47 +430,44 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         pa := self.pa
         pb := self.pb
         jobs.push(self.norm(self.x, l.ln1, pa))
-        if fuse_qkv
-            jobs.push(self.qkv_rope(l, kc, vc, pos))
+        jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
+        jobs.push(self.k32.rope_qkv(
+            self.qkv,
+            self.cs,
+            self.sn,
+            kc,
+            vc,
+            l.qkv.bias,
+            c.nh,
+            c.nkv,
+            c.hd,
+            pos,
+            l.qkv.has_bias,
+        ))
+        if attn2
+            jobs.extend(self.attn_two(kc, vc, n))
         else
-            jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
-            jobs.push(self.k32.rope_qkv(
-                self.qkv,
-                self.cs,
-                self.sn,
-                kc,
-                vc,
-                l.qkv.bias,
-                c.nh,
-                c.nkv,
-                c.hd,
-                pos,
-                l.qkv.has_bias,
-            ))
-        jobs.push(
-            self.o32.attn_fast(
-                self.qkv,
-                kc,
-                vc,
-                self.scratch,
-                self.scratch,
-                n,
-                c.nh,
-                c.nkv,
-                c.hd,
-                c.maxn,
-            )[0],
-        )
-        jobs.push(self.k32.attn_softmax16(self.scratch, n, c.nh, c.hd, c.maxn))
-        jobs.push(self.k32.attn_blocks(vc, self.scratch, n, c.nh, c.nkv, c.hd, c.maxn))
-        jobs.push(self.attn_out(pa, n))
+            jobs.push(
+                self.o32.attn_fast(
+                    self.qkv,
+                    kc,
+                    vc,
+                    self.scratch,
+                    self.scratch,
+                    n,
+                    c.nh,
+                    c.nkv,
+                    c.hd,
+                    c.maxn,
+                )[0],
+            )
+            jobs.push(self.k32.attn_softmax16(self.scratch, n, c.nh, c.hd, c.maxn))
+            jobs.push(self.k32.attn_blocks(vc, self.scratch, n, c.nh, c.nkv, c.hd, c.maxn))
+            jobs.push(self.attn_out(pa, n))
         jobs.push(self.product(l.o, pa, self.x2, self.x, true))
         jobs.push(self.norm(self.x2, l.ln2, pa))
-        if fuse_gu
-            jobs.push(self.gate_up_swiglu(l))
-        else
-            jobs.push(self.product(l.gu, pa, self.gu, self.gu, false))
-            jobs.push(self.swiglu_out(pb))
+        jobs.push(self.product(l.gu, pa, self.gu, self.gu, false))
+        jobs.push(self.swiglu_out(pb))
         jobs.push(self.product(l.down, pb, self.x, self.x2, true))
         # A command buffer of two layers is committed as soon as it is encoded (std.gpu.50): the device runs it while the CPU
         # encodes the next. Measured on the M2: 33.0 ms against 38.5 for one buffer, one digit.
@@ -514,25 +479,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     pa := self.pa
     jobs.push(self.norm(self.x, self.lnf, pa))
     jobs.push(self.product(self.head, pa, self.logits, self.logits, false))
-    if split_argmax
-        # The argmax in 64 threadgroups and a last one over their bests (ADR 1454): 180 us in one threadgroup on the M2.
-        # Its partial results go in the attention scratch, free by then.
-        jobs.push(gpu.Job(
-            p: self.gemv[9],
-            bufs: [self.logits, self.scratch],
-            consts: [c.vocab],
-            n: 64 * 256,
-            tg: 256,
-        ))
-        jobs.push(gpu.Job(
-            p: self.gemv[10],
-            bufs: [self.scratch, self.tok],
-            consts: [64],
-            n: 256,
-            tg: 256,
-        ))
-    else
-        jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
+    jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
     chunks.push(jobs)
     chunks
 
@@ -546,29 +493,28 @@ fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
 ## argmax, in one command buffer, and returns the chosen token (std.gpu.46). The caches hold positions `0 .. pos - 1` from
 ## the earlier calls; positions are fed in order, from 0.
 pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
-    self.step_with(x, pos, 0)
+    self.step_with(x, pos, STEP_DEFAULT)
 
-## Splits the first job off the first command buffer of a token (an option of `Decoder.step_with`), so the device starts
-## while the CPU encodes the rest.
+## Splits the first job off the first command buffer of a token (an option of `Decoder.step_with`), so the device starts while
+## the CPU encodes the rest.
 pub STEP_SPLIT_FIRST := 16
 
-## The q, k, v product and RoPE, and the gate and up product and SwiGLU, as two dispatches each (an option of
-## `Decoder.step_with`; by default one each, ADR 1454).
-pub STEP_UNFUSED := 32
-
-## Single parts of `STEP_UNFUSED` (options of `Decoder.step_with`, ADR 1454): the q, k, v product and RoPE as two dispatches; the gate
-## and up product and SwiGLU as two; the argmax in one threadgroup.
-pub STEP_NO_FUSE_QKV := 64
-pub STEP_NO_FUSE_GU := 128
-pub STEP_ONE_ARGMAX := 256
-
-## Command buffers of the first layer, then of `BIG_CHUNK_LAYERS` layers (an option of `Decoder.step_with`, ADR 1454): fewer gaps
-## between buffers once encoding is fast, and the device still starts after one layer is encoded.
-pub STEP_BIG_CHUNKS := 512
+## Command buffers of the first layer, then of `BIG_CHUNK_LAYERS` layers (an option of `Decoder.step_with`), in place of two layers
+## a buffer: fewer gaps between buffers, now that encoding runs well ahead of the device.
+pub STEP_BIG_CHUNKS := 32
 BIG_CHUNK_LAYERS := 9
 
-## `step` with the encoding `opts` (experimental, for tuning, ADR 1454): the `gpu.ENC_*` flags of `Device.run_chunks_with`
-## and `STEP_SPLIT_FIRST`, `STEP_UNFUSED`. The numbers are those of `step` for every option but `gpu.ENC_NO_BARRIER`.
+## The attention of a token in two dispatches in place of four (an option of `Decoder.step_with`, half-precision activations only):
+## not the bits of the four.
+pub STEP_ATTN2 := 64
+
+## The options of `Decoder.step` (ADR 1454): the first job alone, big command buffers, and a spin on the last one. Each measured
+## faster on the M2 at position 255, half activations: 14.58 ms with none, 13.63 with the three.
+pub STEP_DEFAULT := STEP_SPLIT_FIRST + STEP_BIG_CHUNKS + gpu.ENC_SPIN
+
+## `step` with the options `opts` (experimental, for tuning, ADR 1454): the `gpu.ENC_*` encodings of `Device.run_chunks_with` and
+## the `STEP_*` options; 0 is the plan of two layers a buffer, encoded serially and waited. Every option but `gpu.ENC_NO_BARRIER`
+## and `STEP_ATTN2` gives the bits of every other.
 pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuError
     assert(pos >= 0 and pos < self.cfg.maxn, "std.gpu.46: the position is inside the caches")
     assert(x.len() == self.cfg.dim, "std.gpu.46: one input of dim numbers")
@@ -605,7 +551,7 @@ pub fn Decoder.read_logits(self) List[float] ! gpu.GpuError
 ## times back to back in one command buffer, as `(name, microseconds a run)`. Layer jobs are in plan order; multiply them by `layers`.
 ## The caches must hold `pos` positions (step to it first).
 pub fn Decoder.profile(self, pos int, reps int) List[(str, float)] ! gpu.GpuError
-    chunks := self.jobs_with(pos, STEP_UNFUSED)
+    chunks := self.jobs(pos)
     mut names := List[str]()
     mut all := List[gpu.Job]()
     for j in chunks[0]
