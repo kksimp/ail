@@ -105,4 +105,28 @@ fn main() ! neural.NeuralError
 capability (`eff.cap.2`): `--deny accel` refuses a program that calls them, at compile time.
 Writing a model does not. *(ADR 1451)*
 
-Rules std.neural.13 to std.neural.20 are reserved.
+**std.neural.13** — `p.state(name, shape)` declares a half-precision state of a macOS 15 program: a tensor the model
+keeps from one run to the next, such as a key/value cache. `p.read_state(s)` is its value and `p.write_state(s, v)`
+replaces it with `v` of the same shape. `DType.I32` is a 32-bit integer element type for inputs such as a position:
+`p.int_tensor(xs)` is a constant 1-D one, `f.write_ints(xs)` fills an input of it. `p.slice_update(x, update, begin,
+end)` is `x` with the part from `begin` to `end` (1-D `I32` tensors, one entry a dimension, which may come from inputs)
+replaced by `update`. A loaded model with states keeps them between runs, zeroed at load; `m.reset()` zeroes them
+again. A state in an older program, or a state from another program, traps. *(ADR 1451)*
+
+```ail rules=std.neural.13
+use std.neural
+
+fn main()
+    mut p := neural.program()
+    x := p.input("x", [1, 4])
+    pos := p.input_of("pos", [1], neural.DType.I32)
+    cache := p.state("cache", [8, 4])
+    b := p.concat([pos, p.int_tensor([0])], 0)
+    e := p.concat([p.add(pos, p.int_tensor([1])), p.int_tensor([4])], 0)
+    c := p.slice_update(p.read_state(cache), x, b, e)
+    p.write_state(cache, c)
+    p.output("y", p.reduce_sum(c, [0]))
+    print(c.shape)                         # [8, 4]
+```
+
+Rules std.neural.14 to std.neural.20 are reserved.

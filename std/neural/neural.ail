@@ -1,4 +1,4 @@
-## std.neural (spec std.neural.1-20, ADR 1451, experimental): the Apple Neural Engine through Core ML, written in AIL.
+## std.neural (spec std.neural.1-13, ADR 1451, experimental): the Apple Neural Engine through Core ML, written in AIL.
 ## Apple gives no public interface to the Neural Engine itself; the only way in is Core ML, which runs a compiled
 ## model on the compute units a program allows. This module has two halves:
 ##
@@ -55,6 +55,8 @@ pub enum DType
     F16
     ## IEEE single precision.
     F32
+    ## 32-bit integers, for positions and indices (`slice_update`'s bounds).
+    I32
 
 ## The compute units Core ML may use (std.neural.10).
 pub enum Units
@@ -78,6 +80,7 @@ pub struct Val
 pub struct Program
     target int
     inputs List[Val]
+    states List[Val]
     ops List[protobuf.Message]
     outputs List[Val]
     blobs List[bytes]
@@ -91,6 +94,7 @@ pub fn program() Program
     Program(
         target: 15,
         inputs: [],
+        states: [],
         ops: [],
         outputs: [],
         blobs: [],
@@ -112,11 +116,20 @@ fn dtype_code(dt DType) int
     match dt
         DType.F16 => 10
         DType.F32 => 11
+        DType.I32 => 23
+
+## The `MLMultiArrayDataType` (and `ArrayFeatureType`) code of `dt`.
+fn array_code(dt DType) int
+    match dt
+        DType.F16 => 65552
+        DType.F32 => 65568
+        DType.I32 => 131104
 
 fn dtype_size(dt DType) int
     match dt
         DType.F16 => 2
         DType.F32 => 4
+        DType.I32 => 4
 
 fn count_of(shape List[int]) int
     mut n := 1
@@ -404,6 +417,10 @@ pub fn Program.scalar(mut self, x float, dt DType) Val
             mut r := protobuf.new_message()
             r.add_packed_floats(1, [x])
             tv.add_message(1, r)
+        DType.I32 =>
+            mut r := protobuf.new_message()
+            r.add_packed_ints(1, [x.to_int()])
+            tv.add_message(2, r)
     name := self.konst("c", dtype_code(dt), [], immediate(dtype_code(dt), [], tv))
     Val(name: name, shape: [], dt: dt)
 
@@ -647,7 +664,11 @@ pub fn Program.slice(mut self, x Val, begin List[int], end List[int]) Val
 pub fn Program.cast(mut self, x Val, dt DType) Val
     if x.dt == dt
         return x
-    dn := self.text("dtype", if dt == DType.F16 then "fp16" else "fp32")
+    tn := match dt
+        DType.F16 => "fp16"
+        DType.F32 => "fp32"
+        DType.I32 => "int32"
+    dn := self.text("dtype", tn)
     out := Val(name: self.fresh("cast"), shape: x.shape, dt: dt)
     self.emit("cast", [("x", [x.name]), ("dtype", [dn])], out, [])
     out
@@ -662,13 +683,102 @@ fn feature(name str, dt DType, shape List[int]) protobuf.Message
     mut at := protobuf.new_message()
     for d in shape
         at.add_varint(1, d)
-    at.add_varint(2, if dt == DType.F16 then 65552 else 65568)
+    at.add_varint(2, array_code(dt))
     mut ft := protobuf.new_message()
     ft.add_message(5, at)
     mut fd := protobuf.new_message()
     fd.add_str(1, name)
     fd.add_message(3, ft)
     fd
+
+fn state_feature(v Val) protobuf.Message
+    mut at := protobuf.new_message()
+    for d in v.shape
+        at.add_varint(1, d)
+    at.add_varint(2, array_code(v.dt))
+    mut stt := protobuf.new_message()
+    stt.add_message(1, at)
+    mut ft := protobuf.new_message()
+    ft.add_message(8, stt)
+    mut fd := protobuf.new_message()
+    fd.add_str(1, v.name)
+    fd.add_message(3, ft)
+    fd
+
+## A state `name` of `shape` in half precision: a tensor the model keeps from one run to the next, such as a key/value
+## cache, zeroed at load and by `Model.reset` (std.neural.13). macOS 15 programs only. Read it with `read_state` and
+## replace it with `write_state`.
+pub fn Program.state(mut self, name str, shape List[int]) Val
+    self.check_shape("state {name}", shape)
+    if self.target < 15
+        unreachable("std.neural.13: states need a macOS 15 program")
+    v := Val(name: name, shape: shape, dt: DType.F16)
+    self.states.push(v)
+    v
+
+fn Program.check_state(self, s Val)
+    for v in self.states
+        if v.name == s.name
+            return
+    unreachable("std.neural.13: {s.name} is not a state of this program")
+
+## The current value of the state `s` (std.neural.13).
+pub fn Program.read_state(mut self, s Val) Val
+    self.check_state(s)
+    out := Val(name: self.fresh("state"), shape: s.shape, dt: s.dt)
+    self.emit("read_state", [("input", [s.name])], out, [])
+    out
+
+## Makes `v` the state `s`'s value for the rest of this run and the next runs; `v` has the state's shape (std.neural.13).
+pub fn Program.write_state(mut self, s Val, v Val)
+    self.check_state(s)
+    if v.shape != s.shape or v.dt != s.dt
+        unreachable("std.neural.13: write_state of {v.shape} into the state {s.name} of {s.shape}")
+    mut op := protobuf.new_message()
+    op.add_str(1, "write_state")
+    for kv in [("input", s.name), ("data", v.name)]
+        key, name := kv
+        mut b := protobuf.new_message()
+        b.add_str(1, name)
+        mut arg := protobuf.new_message()
+        arg.add_message(1, b)
+        mut e := protobuf.new_message()
+        e.add_str(1, key)
+        e.add_message(2, arg)
+        op.add_message(2, e)
+    mut ne := protobuf.new_message()
+    ne.add_str(1, "name")
+    ne.add_message(2, imm_str(self.fresh("write_state")))
+    op.add_message(5, ne)
+    self.ops.push(op)
+
+## A constant 1-D tensor of 32-bit integers (std.neural.13).
+pub fn Program.int_tensor(mut self, xs List[int]) Val
+    name := self.ints("i", xs)
+    Val(name: name, shape: [xs.len()], dt: DType.I32)
+
+## `x` with the part from `begin` up to `end` (exclusive) replaced by `update`. `begin` and `end` are 1-D `I32` tensors
+## of one entry a dimension and may be computed from inputs, such as the position of a token in a cache
+## (std.neural.13).
+pub fn Program.slice_update(mut self, x Val, update Val, begin Val, end Val) Val
+    r := x.shape.len()
+    if begin.dt != DType.I32
+        or end.dt != DType.I32
+        or begin.shape != [r]
+        or end.shape != [r]
+        or update.dt != x.dt
+        unreachable("std.neural.13: slice_update of {x.shape} needs I32 bounds of shape [{r}] and an update of its type")
+    if update.shape.len() != r
+        unreachable("std.neural.13: slice_update of {x.shape} by {update.shape}")
+    out := Val(name: self.fresh("slice_update"), shape: x.shape, dt: x.dt)
+    args := [
+        ("x", [x.name]),
+        ("update", [update.name]),
+        ("begin", [begin.name]),
+        ("end", [end.name]),
+    ]
+    self.emit("slice_update", args, out, [])
+    out
 
 ## The protobuf `Model` spec of the program (the `model.mlmodel` of its package) (std.neural.3).
 pub fn Program.spec(self) bytes
@@ -680,6 +790,8 @@ pub fn Program.spec(self) bytes
         desc.add_message(1, feature(v.name, v.dt, v.shape))
     for v in self.outputs
         desc.add_message(10, feature(v.name, v.dt, v.shape))
+    for v in self.states
+        desc.add_message(13, state_feature(v))
     mut block := protobuf.new_message()
     for v in self.outputs
         block.add_str(2, v.name)
@@ -691,6 +803,15 @@ pub fn Program.spec(self) bytes
     mut f := protobuf.new_message()
     for v in self.inputs
         f.add_message(1, named(v.name, dtype_code(v.dt), v.shape))
+    for v in self.states
+        mut st := protobuf.new_message()
+        st.add_message(1, tensor_type(dtype_code(v.dt), v.shape))
+        mut vt := protobuf.new_message()
+        vt.add_message(5, st)
+        mut nv := protobuf.new_message()
+        nv.add_str(1, v.name)
+        nv.add_message(2, vt)
+        f.add_message(1, nv)
     f.add_str(2, opset)
     f.add_message(3, spec_e)
     mut fe := protobuf.new_message()
@@ -752,6 +873,7 @@ pub struct Model
     opts int
     backed bool
     units Units
+    state int
     pub inputs List[Feature]
     pub outputs List[Feature]
 
@@ -915,9 +1037,9 @@ fn tensors_of(dict int, what str) List[Feature] ! NeuralError
             return NeuralError(why: "std.neural.11: {what} {name} is not a tensor")
         shape := ints_of(msg0(c, "shape"))
         code := msg0(c, "dataType").bit_and(4294967295)
-        if code != 65552 and code != 65568
-            return NeuralError(why: "std.neural.11: {what} {name} is neither f16 nor f32")
-        dt := if code == 65552 then DType.F16 else DType.F32
+        if code != 65552 and code != 65568 and code != 131104
+            return NeuralError(why: "std.neural.11: {what} {name} is not f16, f32 or i32")
+        dt := if code == 65552 then DType.F16 elif code == 65568 then DType.F32 else DType.I32
         n := count_of(shape)
         size := (n * dtype_size(dt) + 63) / 64 * 64
         unsafe
@@ -1024,8 +1146,13 @@ pub fn load(path str, units Units) Model ! NeuralError
             for t in outs
                 msg2(backs, "setObject:forKey:", t.arr, ns_string(t.name))
             msg1(opts, "setOutputBackings:", backs)
+        mut state := 0
+        sd := msg0(desc, "stateDescriptionsByName")
+        if sd != 0 and msg0(sd, "count") > 0
+            state = msg0(model, "newState")
         objc_autoreleasePoolPop(pool)
         Model(
+            state: state,
             obj: model,
             provider: provider,
             opts: opts,
@@ -1059,13 +1186,17 @@ pub fn Model.run(self) ! NeuralError
     unsafe
         pool := objc_autoreleasePoolPush()
         cell := err_cell()
-        res := msg3(
-            self.obj,
-            "predictionFromFeatures:options:error:",
-            self.provider,
-            self.opts,
-            cell_addr(cell),
-        )
+        res := if self.state
+            != 0 then msg(
+                self.obj,
+                "predictionFromFeatures:usingState:options:error:",
+                self.provider,
+                self.state,
+                self.opts,
+                cell_addr(cell),
+                0,
+                0,
+            ) else msg3(self.obj, "predictionFromFeatures:options:error:", self.provider, self.opts, cell_addr(cell))
         if res == 0
             why := err_text(cell)
             mem.free(cell)
@@ -1101,6 +1232,14 @@ fn Feature.copy_from(self, arr int)
             for k in 0..sz
                 dst.offset(e * sz + k).write(from.offset(off * sz + k).read())
 
+## Zeroes the model's states, as at load, by making new ones; a model without states is unchanged (std.neural.13).
+pub fn Model.reset(mut self)
+    if self.state == 0
+        return
+    unsafe
+        msg0(self.state, "release")
+        self.state = msg0(self.obj, "newState")
+
 ## The number of elements (std.neural.11).
 pub fn Feature.len(self) int
     self.count
@@ -1118,6 +1257,18 @@ pub fn Feature.write(self, xs List[float])
         DType.F32 =>
             for x in xs
                 b.push_f32_le(x)
+        DType.I32 =>
+            for x in xs
+                b.push_i32_le(x.to_int())
+    self.write_bytes(bytes.from_list(b))
+
+## Stores integers into an `I32` buffer, such as a position; traps on another element type or count (std.neural.13).
+pub fn Feature.write_ints(self, xs List[int])
+    if self.dt != DType.I32 or xs.len() != self.count
+        unreachable("std.neural.13: write_ints of {xs.len()} into {self.name} ({self.dt}, {self.count} elements)")
+    mut b := List[u8]()
+    for x in xs
+        b.push_i32_le(x)
     self.write_bytes(bytes.from_list(b))
 
 ## Stores raw little-endian elements (`len() * 2` bytes for `f16`, `* 4` for `f32`) into the buffer; traps on any
@@ -1147,10 +1298,13 @@ pub fn Feature.read(self) List[float]
     match self.dt
         DType.F16 => [b.f16_le(2 * i) for i in 0..self.count]
         DType.F32 => [b.f32_le(4 * i) for i in 0..self.count]
+        DType.I32 => [b.i32_le(4 * i).to_float() for i in 0..self.count]
 
 ## Frees the model and its buffers; the model and its tensors must not be used after (std.neural.10).
 pub fn Model.release(self)
     unsafe
+        if self.state != 0
+            msg0(self.state, "release")
         msg0(self.provider, "release")
         msg0(self.opts, "release")
         msg0(self.obj, "release")

@@ -32,6 +32,41 @@ fn other_ops() int
     p.output("h", h)
     p.spec().len()
 
+## std.neural.13: a state kept across runs; each run writes `x` into row `pos` of the cache and sums the rows.
+fn cache_program() neural.Program
+    mut p := neural.program()
+    x := p.input("x", [1, 4])
+    pos := p.input_of("pos", [1], neural.DType.I32)
+    cache := p.state("cache", [8, 4])
+    b := p.concat([pos, p.int_tensor([0])], 0)
+    e := p.concat([p.add(pos, p.int_tensor([1])), p.int_tensor([4])], 0)
+    c := p.slice_update(p.read_state(cache), x, b, e)
+    p.write_state(cache, c)
+    p.output("y", p.reduce_sum(c, [0]))
+    p
+
+fn check_cache(dir str) ! neural.NeuralError
+    p := cache_program()
+    p.save("{dir}/cache.mlpackage")?
+    if neural.available()
+        run_cache(dir)?
+
+fn run_cache(dir str) ! neural.NeuralError
+    mut m := neural.load("{dir}/cache.mlpackage", neural.Units.NeuralEngine)?
+    mut got := List[List[float]]()
+    for t in 0..3
+        m.input("x").write([1.0, 2.0, 3.0, (t + 1).to_float()])
+        m.input("pos").write_ints([t])
+        m.run()?
+        got.push(m.output("y").read())
+    m.reset()
+    m.run()?
+    got.push(m.output("y").read())
+    want := [[1.0, 2.0, 3.0, 1.0], [2.0, 4.0, 6.0, 3.0], [3.0, 6.0, 9.0, 6.0], [1.0, 2.0, 3.0, 3.0]]
+    if got != want
+        print("state: got {got}")
+    m.release()
+
 fn main() ! neural.NeuralError
     print("other ops spec bytes: {other_ops()}")
     k := 64
@@ -74,6 +109,7 @@ fn main() ! neural.NeuralError
         return neural.NeuralError(why: "{e}")
     pkg := "{dir}/t.mlpackage"
     p.save(pkg)?
+    check_cache(dir)?
     wb := fs.read_bytes("{pkg}/Data/com.apple.CoreML/weights/weight.bin") else bytes.from_list([])
     print("weights: {wb.len()} bytes")
     # the same arithmetic in float

@@ -1,11 +1,11 @@
-# 1451. `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.12)
+# 1451. `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13)
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-01
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer asked for Neural Engine support
   that ail-llm can use, as fast as possible and all through AIL, with the usage policy left to ail-llm (2026-12-01)
 - **Topic:** 13 — GPU and accelerators
-- **Spec rules:** [std.neural.1 to std.neural.12](../spec/std-neural.md) (13 to 20 reserved)
+- **Spec rules:** [std.neural.1 to std.neural.13](../spec/std-neural.md) (14 to 20 reserved)
 - **Relates to:** [ADR 1319](1319-gpu-metal-host.md), [ADR 1322](1322-accel-capability-offload.md), kksimp/ail#1956
 
 ## Context
@@ -46,6 +46,9 @@ weights are expanded on the CPU.
 - Using Core ML is the `accel` capability (ADR 1322): the checker gives `std.neural`'s one entry to CoreML.framework the
   `accel` effect, so `--deny accel` refuses a program that loads a model. Writing a model needs nothing. An explicit
   call is the opt-in; there is no flag, as for `std.gpu`.
+- Model state (macOS 15, std.neural.13): `state`, `read_state`, `write_state` and `slice_update` with integer inputs,
+  so a key/value cache can live inside the model and a token's attention runs in the same prediction. Core ML writes
+  `coreml_update_state` as `write_state` plus `read_state`; the module writes `write_state` directly.
 - The module provides the primitives only. Which layers run on the Neural Engine, how a model's weights are packed and
   how results are checked are ail-llm's decisions (the designer, 2026-12-01).
 
@@ -65,6 +68,6 @@ weights are expanded on the CPU.
 ## Consequences
 
 The Neural Engine is reachable from pure AIL. Results are half precision and never the CPU's bits, so the exact path
-cannot use it; ail-llm decides where its rounding is acceptable. Attention with a growing cache needs either fixed
-shapes or Core ML's state (`MLState`, macOS 15), not yet in the module. The writer is checked in the cloud against
+cannot use it; ail-llm decides where its rounding is acceptable. Attention with a growing cache uses a fixed-size state and a
+mask, since a model's shapes are fixed. The writer is checked in the cloud against
 `coremltools`' own MIL reader; running models is checked on the Mac (tests/cases/std_neural.ail, tools/neural/bench.ail).
