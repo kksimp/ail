@@ -398,6 +398,33 @@ CONST_SLOT := 256
 pub fn Device.run_all(self, jobs List[Job]) ! GpuError
     if self.vk != 0
         return self.vk_run(jobs)
+    cmd := self.encode_all(jobs)?
+    if cmd != 0
+        self.finish(cmd)?
+
+## `run_all` over `chunks` in order, each its own command buffer committed as soon as it is encoded, so the device runs
+## a chunk while the CPU encodes the next (std.gpu.50). A dispatch sees what the ones before it wrote, across chunks. Waits
+## for the last chunk and reports the first failure.
+pub fn Device.run_chunks(self, chunks List[List[Job]]) ! GpuError
+    if self.vk != 0
+        return self.vk_run(chunks.flatten())
+    mut cmds := List[int]()
+    for c in chunks
+        cmd := self.encode_all(c)?
+        if cmd != 0
+            unsafe
+                msg0(cmd, "commit")
+            cmds.push(cmd)
+    unsafe
+        for cmd in cmds
+            msg0(cmd, "waitUntilCompleted")
+        for cmd in cmds
+            status := msg0(cmd, "status")
+            if status != 4
+                return GpuError(why: "std.gpu.5: the kernel did not complete (status {status}): {error_text(msg0(cmd, "error"))}")
+
+## Encodes `jobs` into a new command buffer and returns it, not committed (0 when no job has a thread).
+fn Device.encode_all(self, jobs List[Job]) int ! GpuError
     mut some := false
     for j in jobs
         if j.n > 0
@@ -405,7 +432,7 @@ pub fn Device.run_all(self, jobs List[Job]) ! GpuError
                 return GpuError(why: "std.gpu.10: a threadgroup of {j.tg} threads, but the pipeline allows {j.p.width}")
             some = true
     if not some
-        return
+        return 0
     # A dispatch is three messages whatever it binds (ADR 1369): the selectors are looked up once, every distinct
     # constant has one slot in a buffer made for the batch, and the buffers and the constants of a job are bound by one
     # `setBuffers:offsets:withRange:`. Binding them one message each cost more than the kernels of a decode token.
@@ -462,7 +489,8 @@ pub fn Device.run_all(self, jobs List[Job]) ! GpuError
         mem.free(group)
         # The command buffer keeps the buffers it binds until it has run.
         msg0(cbuf, "release")
-        self.finish(cmd)?
+        return cmd
+    0
 
 ## A list of `float` that may stay on the GPU (std.gpu.8). `gpu.vec([f(..) par for i in 0..n])` offloaded under
 ## `--accel` is queued with the other dispatches of the pass and returns at once; the numbers are in `dev`'s buffer

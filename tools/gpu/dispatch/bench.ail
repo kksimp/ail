@@ -61,3 +61,15 @@ fn main() ! gpu.GpuError
     report(dev, "chain, 64 threadgroups of 64, one buffer pair", chain, [a, b], 4096, 64)?
     report(dev, "chain, 1024 threadgroups of 64, one buffer pair", chain, [a, b], 65536, 64)?
     report(dev, "work (64 fma a thread), 256 threadgroups of 64", work, [a, b], 16384, 64)?
+    # What a dispatch costs for the bindings it carries (the products bind 11 buffers and 19 constants): the kernel does
+    # nothing, so the rest is the encoding on the CPU and the argument set-up on the GPU.
+    many := [a, b, a, b, a, b, a, b, a, b, a]
+    for nb in [1, 3, 11]
+        for nc in [0, 6, 19]
+            consts := [k + 1 for k in 0..nc]
+            jobs := [
+                gpu.Job(p: nop, bufs: many[0..nb], consts: consts, n: 64, tg: 64)
+                for _k in 0..339
+            ]
+            us := time_run(dev, jobs)?
+            print("nop, {nb} buffers and {nc} constants: 339 dispatches {us} us, {us / 339.0} us a dispatch")
