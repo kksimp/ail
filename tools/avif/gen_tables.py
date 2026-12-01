@@ -74,7 +74,7 @@ def load_tables(path):
 def main():
     path = sys.argv[1]
     order, tables, symbolic = load_tables(path)
-    if "--ail" not in sys.argv:
+    if "--ail" not in sys.argv and "--test" not in sys.argv:
         total = 0
         for n in order:
             dims, vals = tables[n]
@@ -83,7 +83,38 @@ def main():
         print(len(order), "numeric tables,", total, "values")
         print("symbolic (written by hand):", " ".join(symbolic))
         return
+    if "--test" in sys.argv:
+        sys.stdout.write(emit_test(order, tables, "--out" in sys.argv))
+        return
     sys.stdout.write(emit(order, tables))
+
+
+def emit_test(order, tables, expected):
+    """tests/cases/avif_tables.ail (every table: length and sum) or, with --out, its expected output
+    computed here from the specification, not by the AIL code under test."""
+    out = []
+    for n in order:
+        vals = tables[n][1]
+        if expected:
+            out.append(f"{snake(n)} {len(vals)} {sum(vals)}")
+        else:
+            out.append(f'    show("{snake(n)}", av1tab.{snake(n)}())')
+    if expected:
+        return "\n".join(out) + "\n"
+    head = [
+        "# Every table of std.image.av1tab: its length and the sum of its values. The expected output is",
+        "# computed from the AV1 specification by tools/avif/gen_tables.py --test --out, not by this code.",
+        "use std.image.av1tab",
+        "",
+        "fn show(name str, t List[int])",
+        "    mut sum := 0",
+        "    for x in t",
+        "        sum += x",
+        '    print("{name} {t.len()} {sum}")',
+        "",
+        "fn main()",
+    ]
+    return "\n".join(head + out) + "\n"
 
 
 CHUNK = 4000  # hex characters per string literal, a multiple of 4
