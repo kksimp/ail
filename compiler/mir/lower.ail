@@ -201,6 +201,8 @@ struct Lower
     map_memo MapMemo
     ## Which structs lists keep in place (native.flat.1, lower_flat.ail).
     flat FlatState
+    ## The structs whose `bool` fields are packed (lower_layout.ail).
+    lay LayoutState
 
 ## The primitives of the runtime (native-abi.md §6), with their result types.
 PRIMS := {
@@ -372,6 +374,7 @@ fn lower_round(
         fl: new_fn_lit_state(),
         map_memo: no_map_memo(),
         flat: flat0,
+        lay: new_layouts(),
     )
     l.note_lazy_names(srcs)
     for src in srcs
@@ -1319,6 +1322,8 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
+    if self.stolen(e)
+        return v.id
     if is_branchy(e) and place_tail(e, true)
         if v.ty.is_coll()
             return copy_coll(v)

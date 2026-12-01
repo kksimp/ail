@@ -1062,7 +1062,10 @@ fn pipeline(
         "product_u4i8_f32_c128" => k32.product_ps[2]
         "product_u4i8_f32_c256" => k32.product_ps[3]
         "product_u4i8_f32_c512" => k32.product_ps[4]
-        _ => unreachable("no kernel named {kernel}")
+        _ => if kernel.starts_with("product32s_") then k32.simd_lib.pipeline(
+            dev,
+            kernel,
+        )? else unreachable("no kernel named {kernel}")
 
 ## Every compiled kernel a plan may name.
 struct Kit
@@ -1407,9 +1410,9 @@ fn Plan.fproduct(
 )
     groups := m.cols / group
     # -1: the layout measured best on the M2 (ADR 1369), in threadgroups of 32 threads: 4 threads a row and 8 rows for
-    # a row of up to 32 groups, 16 threads and 2 rows for a longer one. A layout with rounds applies to the rows of
+    # a row of up to 32 groups; a longer one is the SIMD-group product, 2 lanes a group (as `Decoder.product`). A layout with rounds applies to the rows of
     # more groups than a round only; the others keep that choice.
-    best := if groups <= 32 then layout(4, 8, 0, 0) else layout(16, 2, 0, 0)
+    best := if groups <= 32 then layout(4, 8, 0, 0) else layout(2, 1, 0, 2)
     mut lay := if lay0 >= 0 then lay0 else best
     if lay / 100000000 == 1 and groups <= lay % 1000
         lay = best
@@ -1439,6 +1442,47 @@ fn Plan.fproduct(
         )
         if res >= 0
             self.step("add", "add_f32", [res, out, out], [], m.rows, 0)
+        return
+    # Rounds digit 2: the SIMD-group product (tools/gpu/msl/prod32s.h), one row a SIMD group, `lay % 10` lanes a group,
+    # `lay / 10 % 10` its integer arithmetic (DOT) and the rows field SIMD groups a threadgroup.
+    if lay / 100000000 == 2
+        r := 1
+        sg := (lay / 100000 % 100).max(1)
+        self.step(
+            "product {what}",
+            "product32s_s{lay % 10}_d{lay / 10 % 10}_w{group / 8}",
+            [
+                m.w,
+                p.x0,
+                p.x1,
+                p.x2,
+                m.sc,
+                m.bi,
+                p.sx,
+                p.cx,
+                p.xs,
+                out,
+                if res >= 0 then res else out,
+            ],
+            [
+                groups,
+                if planes == 1 then 1 else 0,
+                0,
+                groups,
+                1,
+                0,
+                groups,
+                1,
+                0,
+                0,
+                m.cols / 2,
+                m.rows,
+                if res >= 0 then 1 else 0,
+                lay / 10000000 % 10,
+            ],
+            (m.rows + r * sg - 1) / (r * sg) * sg * 32,
+            sg * 32,
+        )
         return
     # The layout code of `layout`: threads a row (0: one a group), rows a threadgroup, the experiment, rounds.
     rounds := lay / 100000000 == 1
@@ -1691,6 +1735,9 @@ fn token_variants() List[Variant]
         Variant(name: "fused1-auto", fused: true, planes: 1, tpr: -1),
         Variant(name: "fused-rounds", fused: true, planes: 3, tpr: layout(4, 2, 0, 1)),
         Variant(name: "fused1-alone", fused: true, planes: 1, tpr: layout(1, 32, 0, 0)),
+        Variant(name: "fused-simd", fused: true, planes: 3, tpr: layout(4, 2, 0, 2)),
+        Variant(name: "fused1-simd", fused: true, planes: 1, tpr: layout(4, 1, 0, 2)),
+        Variant(name: "fused1-simd2", fused: true, planes: 1, tpr: layout(2, 4, 0, 2)),
     ]
 
 fn small_token(fused bool, planes int, tpr int) TokCfg
@@ -2431,6 +2478,20 @@ fn decoder_check(planes int, ntok int) !
     if got12 != bests
         bad += 1
         print("decoder planes {planes}: batched tokens {got12} want {bests}")
+    # The same batches with the head cut into slices of 96 rows (4 slices of the 300): the batched head's merge across slices.
+    dc3 := token.open_decoder(
+        dev,
+        cfg,
+        tls,
+        token.upload_f32(dev, to64(lnf))?,
+        token.upload_qmat(dev, head.cols, [qpart(head)])?,
+    )?
+    mut pf3 := token.open_prefiller(dc3, 8)?
+    pf3.head_rows = 96
+    got3 := pf3.run(inputs[0..cut], 0, true)?.concat(pf3.run(inputs[cut..ntok], cut, true)?)
+    if got3 != bests
+        bad += 1
+        print("decoder planes {planes}: sliced-head tokens {got3} want {bests}")
     last := pf.run(inputs[cut..ntok], cut, false)?
     if last != [bests[ntok - 1]]
         bad += 1
@@ -2438,6 +2499,109 @@ fn decoder_check(planes int, ntok int) !
     print("decoder planes {planes}: {ntok} positions, {bad} differ")
     if bad > 0
         io.exit(1)
+
+## `n` bytes of a repeating pattern of 64 KB of random ones (made fast; the numbers do not matter for timing).
+fn pattern_bytes(mut r Rng, n int) bytes
+    mut xs := List[u8]()
+    for _i in 0..65536
+        xs.push_u8(r.next() & 255)
+    mut b := bytes.from_list(xs)
+    while b.len() < n
+        b = b + b
+    b[0..n]
+
+## A model-sized matrix with random weights, scales and biases of the real range, made in a moment.
+fn big_mat(mut r Rng, rows int, cols int, group int, with_bias bool) Mat
+    ng := rows * cols / group
+    mut sc := List[u8]()
+    mut bi := List[u8]()
+    for _i in 0..4096
+        sc.push_f16_le(0.002 + 0.01 * r.unit().abs())
+        bi.push_f16_le(0.05 * r.unit())
+    mut scb := bytes.from_list(sc)
+    mut bib := bytes.from_list(bi)
+    while scb.len() < 2 * ng
+        scb = scb + scb
+        bib = bib + bib
+    Mat(
+        rows: rows,
+        cols: cols,
+        w: pattern_bytes(mut r, rows * cols / 2),
+        sc: scb[0..2 * ng],
+        bi: bib[0..2 * ng],
+        bias: if with_bias then r.floats(rows, 0.3) else [],
+    )
+
+fn ms_f(ns int) float
+    ns.to_float() / 1000000.0
+
+## The multi-token pass against the decode step on a model-sized `Decoder` (Qwen 1.5B shapes, random weights): the best of
+## three of `Decoder.step`, then of `Prefiller.run` for each batch size, at position `pos`. `planes` is 1 or 3 digits.
+fn decoder_bench(pos int, layers int, planes int) !
+    dev := gpu.open() else
+        print("decoder-bench: no Metal")
+        return
+    c := model_cfg(true, pos, 64, true)
+    w := c.nkv * c.hd
+    vocab := 151936
+    mut r := Rng(s: 20261201)
+    t0 := time.mono_ns()
+    qkv := big_mat(mut r, c.dim + 2 * w, c.dim, c.group, true)
+    o := big_mat(mut r, c.dim, c.dim, c.group, false)
+    gu := big_mat(mut r, 2 * c.ffn, c.dim, c.group, false)
+    down := big_mat(mut r, c.dim, c.ffn, c.group, false)
+    head := big_mat(mut r, vocab, c.dim, c.group, false)
+    mut tls := List[token.TokenLayer]()
+    for _li in 0..layers
+        tls.push(token.TokenLayer(
+            qkv: token.upload_qmat(dev, qkv.cols, [qpart(qkv)])?,
+            o: token.upload_qmat(dev, o.cols, [qpart(o)])?,
+            gu: token.upload_qmat(dev, gu.cols, [qpart(gu)])?,
+            down: token.upload_qmat(dev, down.cols, [qpart(down)])?,
+            ln1: token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?,
+            ln2: token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?,
+        ))
+    cfg := token.TokenCfg(
+        dim: c.dim,
+        nh: c.nh,
+        nkv: c.nkv,
+        hd: c.hd,
+        ffn: c.ffn,
+        layers: layers,
+        vocab: vocab,
+        group: c.group,
+        maxn: 512,
+        planes: planes,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    dc := token.open_decoder(
+        dev,
+        cfg,
+        tls,
+        token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?,
+        token.upload_qmat(dev, head.cols, [qpart(head)])?,
+    )?
+    print("decoder-bench: {layers} layers, {planes} digit(s), position {pos}; built in {ms_f(time.mono_ns() - t0):.0} ms")
+    x := r.floats(c.dim, 2.0)
+    mut best := 1000000000000
+    for _i in 0..4
+        t1 := time.mono_ns()
+        _ := dc.step(x, pos)?
+        best = best.min(time.mono_ns() - t1)
+    print("  step (1 token)        {ms_f(best):>8.2} ms   {1000.0 / ms_f(best):>6.1} tok/s")
+    base := best
+    mut pf := token.open_prefiller(dc, 16)?
+    for n in [1, 2, 4, 8, 12, 16]
+        xs := [r.floats(c.dim, 2.0) for _k in 0..n]
+        mut b := 1000000000000
+        for _i in 0..4
+            t1 := time.mono_ns()
+            _ := pf.run(xs, pos, true)?
+            b = b.min(time.mono_ns() - t1)
+        print("  batch {n:>2} (all heads)  {ms_f(b):>8.2} ms   {n.to_float() * 1000.0 / ms_f(b):>6.1} tok/s checked   {ms_f(b) / ms_f(base):.2}x a step")
 
 fn main() !
     args := env.args()
@@ -2471,8 +2635,14 @@ fn main() !
     elif mode == "decoder"
         decoder_check(3, 6)?
         decoder_check(1, 6)?
+    elif mode == "decoder-bench"
+        decoder_bench(
+            (args.get(1) else "255").to_int() else 255,
+            (args.get(2) else "28").to_int() else 28,
+            (args.get(3) else "1").to_int() else 1,
+        )?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else
-        io.eprint("usage: layer check | stream [MB] | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [ROWS_A_THREADGROUP [EXPERIMENT [ROUNDS]]]]]]] | prefill [POS [NTOK [LAYERS [PLANES [verify|nocheck]]]]]")
+        io.eprint("usage: layer check | stream [MB] | dump DIR [model] | bench [POS] | token [POS [LAYERS [plain|fused|fused1 [THREADS_A_ROW [ROWS_A_THREADGROUP [EXPERIMENT [ROUNDS]]]]]]] | decoder-bench [POS [LAYERS [PLANES]]] | prefill [POS [NTOK [LAYERS [PLANES [verify|nocheck]]]]]")
         io.exit(2)
