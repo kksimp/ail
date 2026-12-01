@@ -496,6 +496,8 @@ static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, 
 // With `rounds` a thread does one group of each round of `tpr` groups, and the row's first thread adds a round's terms
 // before the next (the layout of `fold_u4i8`, which is the faster one for a row of many groups); the memory is then
 // `rpt * tpr` terms.
+// Without rounds and with `tpr` a power of two from 4 up to `groups`, the threads of a row add the terms together: each sums an aligned
+// subtree of the padded tree (`e32_subtree_tg`), then the row's first thread adds the `tpr` partial sums: the same tree, the same bits.
 // With `tpr` 1 and no rounds a thread does its whole row and adds the terms as it makes them: nothing is shared and
 // there is no barrier, whatever `rpt` is (the threadgroup is then only a way to fill the GPU's groups of 32 threads).
 // Buffer 10 is `res`: with `has_res` the output is `res[row] + sum` (`add_f32` of the residual), else it is not read.
@@ -546,6 +548,11 @@ kernel void NAME(                                                               
     bool alone = tpr == 1 && rounds == 0;                                                                               \
     E32Acc acc;                                                                                                         \
     e32_acc_init(acc);                                                                                                  \
+    int cp = 4;                                                                                                         \
+    while (cp < groups) cp *= 2;                                                                                        \
+    bool coop = rounds == 0 && xp == 0 && tpr >= 4 && (tpr & (tpr - 1)) == 0 && groups >= tpr && cp >= tpr;            \
+    int csz = cp / tpr;                                                                                                 \
+    float coop_total = 0.0f;                                                                                            \
     for (int r = 0; r < nr; r++) {                                                                                      \
         int base = r * span;                                                                                            \
         int lim = base + span < groups ? base + span : groups;                                                          \
@@ -578,6 +585,19 @@ kernel void NAME(                                                               
         if (alone)                                                                                                      \
             break;                                                                                                      \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
+        if (coop) {                                                                                                     \
+            float part = live ? e32_subtree_tg(terms + rl * span, t * csz, csz, groups) : 0.0f;                         \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+            if (live) terms[rl * span + t] = part;                                                                      \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+            if (t == 0 && live) {                                                                                       \
+                E32Acc a2;                                                                                              \
+                e32_acc_init(a2);                                                                                       \
+                for (int k = 0; k < tpr; k++) e32_acc_push(a2, terms[rl * span + k]);                                   \
+                coop_total = e32_acc_top(a2);                                                                           \
+            }                                                                                                           \
+            break;                                                                                                      \
+        }                                                                                                               \
         if (t == 0 && live) {                                                                                           \
             int cnt = xp == 1 ? 1 : lim - base;                                                                         \
             for (int k = 0; k < cnt; k++)                                                                               \
@@ -587,10 +607,10 @@ kernel void NAME(                                                               
             threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
     }                                                                                                                   \
     if (t == 0 && live) {                                                                                               \
-        float total = e32_acc_done(acc);                                                                                \
+        float total = coop ? coop_total : e32_acc_done(acc);                                                            \
         out[row] = has_res != 0 ? res[row] + total : total;                                                             \
     }                                                                                                                   \
-}
+}                                                                                                                       \
 LAYER32_PRODUCT(product_u4i8_f32_c32, 32)
 LAYER32_PRODUCT(product_u4i8_f32_c64, 64)
 LAYER32_PRODUCT(product_u4i8_f32_c128, 128)
