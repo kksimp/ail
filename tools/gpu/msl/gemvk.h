@@ -300,63 +300,6 @@ static inline void gk6b_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, 
     }                                                                                                                   \
 }
 
-// The Q6_K lane of GK6B_LANE with L values of l a part (8 or 16).
-#define GK6Q_LANE(RPS, L)                                                                                               \
-static inline void gk6q##L##_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, int xh, int rows, int nb,          \
-                                   int row0, int lane, GK_THREAD float *part) {                                         \
-    for (int r = 0; r < RPS; r++) part[r] = 0.0f;                                                                       \
-    for (int u = lane; u < nb * (256 / (4 * L)); u += 32) {                                                             \
-        int blk = u / (256 / (4 * L)), p = u % (256 / (4 * L)), n = p / (32 / L), l0 = L * (p % (32 / L)), is = l0 / 16; \
-        float xn[4][L], xq[4][L], xsum[4];                                                                              \
-        for (int k = 0; k < 4; k++) {                                                                                   \
-            float xa[L];                                                                                                \
-            gk_acts(x, blk * 256 + 128 * n + l0 + 32 * k, L, xh, xa);                                                   \
-            float t = 0.0f;                                                                                             \
-            float nf = k < 2 ? 1.0f : 1.0f / 16.0f;                                                                     \
-            float qf = k == 0 ? 16.0f : k == 1 ? 4.0f : k == 2 ? 1.0f : 0.25f;                                          \
-            for (int i = 0; i < L; i++) {                                                                               \
-                t += xa[i];                                                                                             \
-                float o = i % 2 == 0 ? 1.0f : 1.0f / 256.0f;                                                            \
-                xn[k][i] = xa[i] * (nf * o);                                                                            \
-                xq[k][i] = xa[i] * (qf * o);                                                                            \
-            }                                                                                                           \
-            xsum[k] = t;                                                                                                \
-        }                                                                                                               \
-        for (int r = 0; r < RPS; r++) {                                                                                 \
-            int row = row0 + r < rows ? row0 + r : rows - 1;                                                            \
-            GK_DEV const uchar *bp = w + (ulong)row * (ulong)(nb * 210) + (ulong)blk * 210ul;                           \
-            GK_DEV const ushort *ql = (GK_DEV const ushort *)(bp + 64 * n + l0);                                        \
-            GK_DEV const ushort *qh = (GK_DEV const ushort *)(bp + 128 + 32 * n + l0);                                  \
-            float d = gk_half(((GK_DEV const ushort *)(bp + 208))[0]);                                                  \
-            GK_DEV const GK_I8 *sc = (GK_DEV const GK_I8 *)(bp + 192 + 8 * n + is);                                     \
-            float dk[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                                     \
-            for (int i2 = 0; i2 < L / 2; i2++) {                                                                        \
-                ushort a = ql[i2], b = ql[16 + i2], hb = qh[i2];                                                        \
-                int e = 2 * i2, o = 2 * i2 + 1;                                                                         \
-                dk[0] = fma(float(a & 0x000Fu), xn[0][e], dk[0]);                                                       \
-                dk[0] = fma(float(a & 0x0F00u), xn[0][o], dk[0]);                                                       \
-                dk[0] = fma(float(hb & 0x0003u), xq[0][e], dk[0]);                                                      \
-                dk[0] = fma(float(hb & 0x0300u), xq[0][o], dk[0]);                                                      \
-                dk[1] = fma(float(b & 0x000Fu), xn[1][e], dk[1]);                                                       \
-                dk[1] = fma(float(b & 0x0F00u), xn[1][o], dk[1]);                                                       \
-                dk[1] = fma(float(hb & 0x000Cu), xq[1][e], dk[1]);                                                      \
-                dk[1] = fma(float(hb & 0x0C00u), xq[1][o], dk[1]);                                                      \
-                dk[2] = fma(float(a & 0x00F0u), xn[2][e], dk[2]);                                                       \
-                dk[2] = fma(float(a & 0xF000u), xn[2][o], dk[2]);                                                       \
-                dk[2] = fma(float(hb & 0x0030u), xq[2][e], dk[2]);                                                      \
-                dk[2] = fma(float(hb & 0x3000u), xq[2][o], dk[2]);                                                      \
-                dk[3] = fma(float(b & 0x00F0u), xn[3][e], dk[3]);                                                       \
-                dk[3] = fma(float(b & 0xF000u), xn[3][o], dk[3]);                                                       \
-                dk[3] = fma(float(hb & 0x00C0u), xq[3][e], dk[3]);                                                      \
-                dk[3] = fma(float(hb & 0xC000u), xq[3][o], dk[3]);                                                      \
-            }                                                                                                           \
-            float t = part[r];                                                                                          \
-            for (int k = 0; k < 4; k++) t = fma(d * float(sc[2 * k]), fma(-32.0f, xsum[k], dk[k]), t);                  \
-            part[r] = t;                                                                                                \
-        }                                                                                                               \
-    }                                                                                                                   \
-}
-
 #ifdef __METAL_VERSION__
 // Buffers: 0 weights (rows of nb blocks), 1 x (f32, or half with XH), 2 res, 3 out. Constants: 4 rows, 5 nb, 6 has_res,
 // 7 obase (row r writes out[obase + r] and adds res[obase + r]: the parts of a stacked matrix in their own formats).
@@ -457,10 +400,6 @@ GEMVK(gemv_q4kq8_r8_x1, gk4q8_lane_8, 8, 1)
 GEMVK(gemv_q4kq32_r8_x1, gk4q32_lane_8, 8, 1)
 GEMVK(gemv_q4kq8_r4_x1, gk4q8_lane_4, 4, 1)
 GEMVK(gemv_q4kq32_r4_x1, gk4q32_lane_4, 4, 1)
-GK6Q_LANE(2, 16)
-GK6Q_LANE(4, 16)
-GEMVK(gemv_q6kq16_r2_x1, gk6q16_lane_2, 2, 1)
-GEMVK(gemv_q6kq16_r4_x1, gk6q16_lane_4, 4, 1)
 GEMVK(gemv_q4kq32_r4_x0, gk4q32_lane_4, 4, 0)
 GEMVK2(gemv_q4kq6kb_r4_x1, gk4q32_lane_4, gk6b_lane_4, 4, 1)
 GEMVK2(gemv_q4kq6kb_r4_x0, gk4q32_lane_4, gk6b_lane_4, 4, 0)

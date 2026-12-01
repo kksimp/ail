@@ -35,6 +35,8 @@ activations, which are bound by the integer math (measured: 20 to 45 GB/s), and 
   `dmin`; converting rounds them (no longer the file's numbers) and doubles the scale bytes.
 - **Integer sums with `i8` activations (the `std.gpu.quant` form)**: exact, but ALU-bound at half the read rate.
 - **More than 8 rows a SIMD group, or 8 for Q6_K**: slower (Q6_K at 8 rows: head 3.23 ms).
+- **A Q6_K lane of 16 values**: 10 to 13 times slower on the M2 (down 0.87 against 0.155 ms); the scaled activations no
+  longer fit in registers.
 
 ## Amendment (2026-12-01): K-quant matrices in `std.gpu.token`
 
