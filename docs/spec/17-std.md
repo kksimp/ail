@@ -2151,6 +2151,18 @@ fn main()
     print(psl.site_of("co.uk"))                    # co.uk
 ```
 
+**std.net.95** — `preconnect(url str, opts Options) ! NetError` opens a connection to the origin of `url` and leaves it idle in the pool (`std.net.19`, `std.net.31`) without sending a request: the name lookup, the TCP connect (through `HTTPS_PROXY` or `HTTP_PROXY` when one applies, `std.net.30`), and for `https` the TLS handshake with ALPN, so the next request to the origin finds a connection ready. `opts` supplies `timeout_ms` and `connect_ms` as for a request; its other fields are not used. It returns when the connection is in the pool, or fails with the kinds a request fails with before its first byte. It does nothing when the pool already holds an idle connection for the origin. An HTTP/2 origin gets one connection, which later requests share; an HTTP/1.1 origin gets one idle connection. An unused connection leaves the pool after the pool's idle time. Every TCP socket the library opens or accepts has `TCP_NODELAY` set, and the HTTP/2 preface and first SETTINGS go out in one TLS record, so small writes are not held back for a delayed ACK. Requests that overlap to an origin that answered ALPN with `http/1.1` dial their connections side by side; for an origin not yet known only the first dials and the others wait for its answer, so that an HTTP/2 origin gets one connection. *(ADR 1441)*
+
+```ail norun rules=std.net.95
+use std.net
+
+fn main() !
+    # Open the connection while the program does other work.
+    net.preconnect("https://example.test/", net.options())?
+    r := net.get("https://example.test/")?
+    print(r.status)
+```
+
 **std.net.32** — Readiness sets: the server waits for its listener and its parked keep-alive connections (`std.net.22`) in an `epoll` set on Linux, a `kqueue` set on macOS and a completion port on Windows, so the cost of a wait does not grow with the number of idle connections. Nothing a program can observe changes: the same requests get the same answers in any order, a quiet connection holds up no other, and the deadlines of `std.net.10` and `std.net.22` still apply. A wait on a single connection (a client call, `read`) stays `poll`. If the system gives no set, the server falls back to a `poll` loop over its connections. The native runtime only. *(ADR 1009)*
 
 ```ail norun rules=std.net.32

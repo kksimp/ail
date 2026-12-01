@@ -594,11 +594,16 @@ POOL_IDLE_MS := 30000
 ## (a hash of the origin's key, and when the gate lapses).
 DIAL_SLOTS := 16
 
+## After the gates: `H1_SLOTS` pairs of words (a hash of an origin's HTTP/2 key, and when the note
+## lapses) for the origins that answered ALPN with `http/1.1` (std.net.95, #1973).
+H1_SLOTS := 16
+H1_NOTE_MS := 600000
+
 ## The pool object. Made once: threads that race to make it keep the winner's.
 fn pool_get() int
     p := load64(global(NET_POOL))
     if p == 0
-        q := obj_new(16 + 32 * POOL_TOTAL + 16 * DIAL_SLOTS, 4)
+        q := obj_new(16 + 32 * POOL_TOTAL + 16 * DIAL_SLOTS + 16 * H1_SLOTS, 4)
         atomic_cas(global(NET_POOL), 0, q)
         p = load64(global(NET_POOL))
     p
@@ -831,6 +836,21 @@ fn dial_gate(key str) int
         return 0
     0
 
+## Whether `key2` (an origin's `... h2` key) is known to speak HTTP/1.1. Its connections cannot be
+## shared, so overlapping requests dial side by side and do not queue behind one dial.
+fn h1_known(key2 str) bool
+    p := pool_get()
+    hv := dial_hash(key2)
+    slot := p + 16 + 32 * POOL_TOTAL + 16 * DIAL_SLOTS + 16 * (hv % H1_SLOTS)
+    atomic_load(slot) == hv and time_mono_ms() < load64(slot + 8)
+
+fn h1_note(key2 str)
+    p := pool_get()
+    hv := dial_hash(key2)
+    slot := p + 16 + 32 * POOL_TOTAL + 16 * DIAL_SLOTS + 16 * (hv % H1_SLOTS)
+    store64(slot + 8, time_mono_ms() + H1_NOTE_MS)
+    atomic_store(slot, hv)
+
 fn dial_release(gate int)
     if gate != 0
         atomic_store(gate, 0)
@@ -894,12 +914,15 @@ fn http_exchange_on(
     # Tasks that start together at an origin with no connection yet wait for
     # the first to dial, then share its HTTP/2 connection.
     mut gate := 0
-    if h == 0 and h2ok and not fresh and not closes0
+    if h == 0 and h2ok and not fresh and not closes0 and not h1_known(key2)
         gate = dial_gate(key2)
         if gate == 0
             h2c = pool_borrow_h2(key2)
             if h2c != 0
                 h = load64(h2c + H2_H)
+            else
+                # The dial we waited for may have left an HTTP/1.1 connection idle.
+                h = pool_take(key)
     reused := h != 0
     if reused
         net_count(NS_REUSED, 1)
@@ -942,6 +965,8 @@ fn http_exchange_on(
         if h2 and load64(load64(o + NET_TLS) + TS_ALPN) == 2
             return h2_exchange(h, method, url, body, ctype, spec, next, u, key2, at, gate, again)
         dial_release(gate)
+        if h2
+            h1_note(key2)
         why := if h2 then "" else " (h2 not offered)"
         net_debug("net: http/1.1 {method} {url}{why}")
     if h2c != 0
