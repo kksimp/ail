@@ -98,26 +98,27 @@ fn sys_mmap_lazy(n int) int
     flags := if t == 2 then 4098 else 16418
     syscall(k, 0, n, 3, flags, -1, 0)
 
-## `sys_mmap_lazy` below the main stack's limit (macOS, where the system may place a large mapping
-## above the main stack): the stack check compares against one limit, so a worker's stack must lie
-## below it (err.trap.1, #1741). Gives the mapping the system chose when no hint works.
-fn sys_mmap_stacks(n int) int
-    lim := load64(global(STACK_LIMIT))
-    raw := sys_mmap_lazy(n)
-    if target() != 2 or lim == 0 or raw < 0 or raw + n <= lim
-        return raw
-    mut hint := (lim - n) / STACK_SZ * STACK_SZ
+## macOS: the worker stack region (`STACKS`), mapped before the heap exists, below the main stack. The
+## stack check compares the stack pointer with one limit, the main stack's, so a worker's call
+## reaches the check's slow path only when its stack lies below it (err.trap.1, #1741). The system
+## may place a large mapping above the main stack, and the heap's reservation takes the gap below
+## it, so the region is taken first, with hints that end at least 1 GiB (the most `stack_use`
+## counts) under `argv`. No hint that works leaves `STACKS` 0, and `task_init` maps it as before.
+fn stacks_reserve(argv int)
+    if target() != 2
+        return
+    n := (MAXW + 1) * STACK_SZ
+    mut hint := (argv - 1073741824 - n) / STACK_SZ * STACK_SZ
     mut tries := 0
-    while tries < 8 and hint > 4294967296
+    while tries < 6 and hint > 4294967296
         got := syscall(197, hint, n, 3, 4098, -1, 0)
-        if got >= 0 and got + n <= lim
-            syscall(73, raw, n, 0, 0, 0, 0)
-            return got
+        if got >= 0 and got + n <= argv - 1073741824
+            store64(global(STACKS), (got + STACK_SZ - 1) / STACK_SZ * STACK_SZ)
+            return
         if got >= 0
             syscall(73, got, n, 0, 0, 0, 0)
         hint -= n
         tries += 1
-    raw
 
 # ---- locks and threads (ADR 0599, 0600) ----
 
@@ -301,6 +302,7 @@ fn out_unlock()
 fn init(argc int, argv int)
     store64(global(ARGC), argc)
     store64(global(ARGV), argv)
+    stacks_reserve(argv)
     store64(global(OUT_BUF), sys_mmap(OUT_CAP))
     store64(global(OUT_LEN), 0)
     heap_init(argv)

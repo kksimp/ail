@@ -194,10 +194,13 @@ fn pool() int
     # Windows threads run on stacks the system makes (`start_thread`).
     # The region starts on a multiple of `STACK_SZ`, so the stack check can tell how far down a worker is from its
     # stack pointer alone (err.trap.1, `Gen.call_out`).
-    raw := if target() == 3 then 0 else sys_mmap_stacks((MAXW + 1) * STACK_SZ)
+    early := load64(global(STACKS))
+    raw := if target() == 3 or early != 0 then 0 else sys_mmap_lazy((MAXW + 1) * STACK_SZ)
     if raw < 0
         fail(1, 0, 0)
-    stacks := if raw == 0 then 0 else (raw + STACK_SZ - 1) / STACK_SZ * STACK_SZ
+    stacks := if early
+        != 0 then early else if raw
+        == 0 then 0 else (raw + STACK_SZ - 1) / STACK_SZ * STACK_SZ
     store64(global(STACKS), stacks)
     det_init(q)
     store64(global(TASKS), q)
