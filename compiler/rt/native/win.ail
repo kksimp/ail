@@ -879,6 +879,18 @@ fn win_exit_raw(h int) int
 fn win_kill(h int)
     import_call("TerminateProcess", h, 137, 0, 0)
 
+## Wait up to `ms` milliseconds for process `proc`, parked for the collector as `proc_run_core` is on the
+## other systems: the child may be waiting for a server task of this program (net_tls_serve), whose
+## allocation can start a collection that needs this thread parked (#1711).
+fn win_proc_wait(proc int, ms int)
+    multi := load64(global(MULTI)) != 0
+    mut parked := 0
+    if multi
+        parked = blocked_enter()
+    import_call("WaitForSingleObject", proc, ms, 0, 0)
+    if multi
+        blocked_leave(parked)
+
 ## `run(cmd, args, input, timeout_ms)` on Windows: the `Output` object, or 0
 ## with the error slot set (see `proc_run_with`).
 fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw bool, opts int) int
@@ -955,15 +967,15 @@ fn win_proc_run(cmd str, args List[int], input int, timeout int, at str, raw boo
                 en = n
                 moved = true
         if not moved
-            import_call("WaitForSingleObject", proc, 2, 0, 0)
+            win_proc_wait(proc, 2)
     win_close_h(ofd)
     win_close_h(efd)
     if timed_out
         win_kill(proc)
-        import_call("WaitForSingleObject", proc, 4294967295, 0, 0)
+        win_proc_wait(proc, 4294967295)
         win_close_h(proc)
         return proc_fail(cmd, "timed_out", at)
-    import_call("WaitForSingleObject", proc, 4294967295, 0, 0)
+    win_proc_wait(proc, 4294967295)
     code := win_exit_raw(proc) / 256
     win_close_h(proc)
     store64(ob, on)
