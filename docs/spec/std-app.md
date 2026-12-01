@@ -292,6 +292,24 @@ fits (as CSS does). `Unclip` ends it like any `Clip`. On the wire the op is
 `{"kind":"Clip", ..., "radii":[TL,TR,BR,BL]}`, so a host that does not know
 the member clips to the rectangle and the `Unclip` still balances. *(ADR 1421)*
 
+**std.app.38** — `app.measure_runs(fonts, runs) List[float]` is the widths of `Measure` runs
+(`std.app.13`) in points without a host: run `i` is `fonts[runs[i].font].measure(text, size)`
+(`std.font.8`), the advances and kerning of the font file the program holds, left to right. A run whose
+font is not in the map (`Map[str, font.Font]`, keyed by the run's `font` string) measures `-1.0`.
+`bold` and `italic` do not change a font: give the file of the face wanted. A host shapes
+(ligatures, marks, fallback fonts), so its widths can differ; this is the answer for a test, a
+headless render or a PDF, and what `measured` can be fed without a window. *(ADR 1434)*
+
+```ail norun rules=std.app.38
+use std.app
+use std.font
+
+fn main()
+    f := font.parse(fs.read_bytes("tests/fonts/lora-ascii.ttf") else b"") else return
+    run := app.Measure(text: "AVA Test", font: "web:lora", size: 16.0, bold: false, italic: false)
+    print(app.measure_runs({"web:lora": f}, [run]))   # [65.088]
+```
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11

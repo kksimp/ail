@@ -4,7 +4,7 @@
 - **Date:** 2026-12-01
 - **Decided by:** AI (delegated, ADR 0076), requested by the designer through the coordinator
 - **Topic:** 17 — Standard library
-- **Rules:** std.font.1 to std.font.10
+- **Rules:** std.font.1 to std.font.10, std.app.38
 - **Issue:** #1813 (std.font), the module under #1751 (headless text measuring)
 
 ## Context
@@ -26,6 +26,13 @@ A std module `std.font` (`std/font/font.ail`, experimental in 0.3) reads **metri
 Every read is bounds-safe (a damaged table reads as zeros), so the module cannot trap on font bytes; a 300-round
 random byte corruption of a variable font parses or is refused with no trap. Widths equal HarfBuzz's with only `kern`
 on, for the TrueType, legacy `kern`, TTC, CFF-metrics and variable (`set_variations`) fixtures in `tests/fonts`.
+
+## Amendment: headless measuring (#1751)
+
+`app.measure_runs(fonts, runs)` (std.app.38) gives the widths of `Measure` runs from `std.font` with no host:
+the same shape `App.measured` takes, so a test or a headless render lays out on the file's own advances.
+A host shapes, so its widths can differ; a font missing from the map measures -1.0 rather than a guess.
+A `app.register_font` that measures later is not added: `Op.Font` already takes the bytes (std.app.3).
 
 ## Rejected alternatives
 
