@@ -26,7 +26,17 @@ use std.fs
 use std.protobuf
 use std.file
 
-extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int, e int, f int) int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(
+    r int,
+    s int,
+    a int,
+    b int,
+    c int,
+    d int,
+    e int,
+    f int,
+) int
+
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPush() int
@@ -78,7 +88,16 @@ pub struct Program
 ## A new, empty program for macOS 15 and later (Core ML opset `CoreML8`), the first with blockwise quantized weights
 ## (std.neural.2).
 pub fn program() Program
-    Program(target: 15, inputs: [], ops: [], outputs: [], blobs: [], blob_end: 64, nblobs: 0, next: 0)
+    Program(
+        target: 15,
+        inputs: [],
+        ops: [],
+        outputs: [],
+        blobs: [],
+        blob_end: 64,
+        nblobs: 0,
+        next: 0,
+    )
 
 ## A new, empty program for an older macOS: 13 or 14 (opsets `CoreML6` and `CoreML7`), which take half-precision
 ## weights only. Any other `macos` traps (std.neural.2).
@@ -169,7 +188,13 @@ fn Program.fresh(mut self, stem str) str
     "{stem}_{self.next}"
 
 ## One op: `kind`, its inputs as (parameter, value names), its one output, and its attributes besides `name`.
-fn Program.emit(mut self, kind str, args List[(str, List[str])], out Val, attrs List[(str, protobuf.Message)])
+fn Program.emit(
+    mut self,
+    kind str,
+    args List[(str, List[str])],
+    out Val,
+    attrs List[(str, protobuf.Message)],
+)
     mut op := protobuf.new_message()
     op.add_str(1, kind)
     for kv in args
@@ -327,7 +352,14 @@ pub fn Program.weight_blockwise(
 ## per block, blocks in row-major order, each `2 ** bits` little-endian `f16`. A 4-bit weight with blocks
 ## `[1, 32, 1, 1]` holds a llama.cpp `Q4_0`, `Q4_1` or `Q4_K` block exactly, up to `f16` rounding of its values.
 ## macOS 15 programs only. The form the Neural Engine reads fastest (std.neural.6).
-pub fn Program.weight_palette(mut self, indices bytes, bits int, tables bytes, shape List[int], blocks List[int]) Val
+pub fn Program.weight_palette(
+    mut self,
+    indices bytes,
+    bits int,
+    tables bytes,
+    shape List[int],
+    blocks List[int],
+) Val
     self.check_shape("weight", shape)
     if self.target < 15
         unreachable("std.neural.6: palettized weights need a macOS 15 program")
@@ -488,14 +520,22 @@ pub fn Program.rms_norm(mut self, x Val, gamma Val, axis int, eps float) Val
 ## the dot product of its weight row with the input channels. The layout the Neural Engine prefers for products
 ## (std.neural.9).
 pub fn Program.conv(mut self, x Val, w Val) Val
-    if x.shape.len() != 4 or w.shape.len() != 4 or w.shape[1] != x.shape[1] or w.shape[2] != 1 or w.shape[3] != 1
+    if x.shape.len() != 4
+        or w.shape.len() != 4
+        or w.shape[1] != x.shape[1]
+        or w.shape[2] != 1
+        or w.shape[3] != 1
         unreachable("std.neural.9: conv takes [B, K, H, W] and [N, K, 1, 1], got {x.shape} and {w.shape}")
     st := self.ints("strides", [1, 1])
     pt := self.text("pad_type", "valid")
     pd := self.ints("pad", [0, 0, 0, 0])
     dl := self.ints("dilations", [1, 1])
     gr := self.int1("groups", 1)
-    out := Val(name: self.fresh("conv"), shape: [x.shape[0], w.shape[0], x.shape[2], x.shape[3]], dt: x.dt)
+    out := Val(
+        name: self.fresh("conv"),
+        shape: [x.shape[0], w.shape[0], x.shape[2], x.shape[3]],
+        dt: x.dt,
+    )
     args := [
         ("x", [x.name]),
         ("weight", [w.name]),
@@ -537,7 +577,12 @@ pub fn Program.matmul(mut self, x Val, y Val, tx bool, ty bool) Val
     txn := self.bool1("transpose_x", tx)
     tyn := self.bool1("transpose_y", ty)
     out := Val(name: self.fresh("matmul"), shape: shape, dt: x.dt)
-    self.emit("matmul", [("x", [x.name]), ("y", [y.name]), ("transpose_x", [txn]), ("transpose_y", [tyn])], out, [])
+    self.emit(
+        "matmul",
+        [("x", [x.name]), ("y", [y.name]), ("transpose_x", [txn]), ("transpose_y", [tyn])],
+        out,
+        [],
+    )
     out
 
 ## `xs` joined along `axis` (std.neural.9).
@@ -548,11 +593,21 @@ pub fn Program.concat(mut self, xs List[Val], axis int) Val
     mut shape := xs[0].shape.slice(0)
     shape[a] = 0
     for v in xs
+        if v.shape.len() != shape.len() or v.dt != xs[0].dt
+            unreachable("std.neural.9: concat of {xs[0].shape} and {v.shape}")
+        for i in 0..shape.len()
+            if i != a and v.shape[i] != shape[i]
+                unreachable("std.neural.9: concat of {xs[0].shape} and {v.shape} along {axis}")
         shape[a] += v.shape[a]
     an := self.int1("axis", axis)
     il := self.bool1("interleave", false)
     out := Val(name: self.fresh("concat"), shape: shape, dt: xs[0].dt)
-    self.emit("concat", [("values", [v.name for v in xs]), ("axis", [an]), ("interleave", [il])], out, [])
+    self.emit(
+        "concat",
+        [("values", [v.name for v in xs]), ("axis", [an]), ("interleave", [il])],
+        out,
+        [],
+    )
     out
 
 ## `x` with the same elements in `shape` (std.neural.9).
@@ -808,7 +863,12 @@ pub fn compile(package str, out str) ! NeuralError
     unsafe
         pool := objc_autoreleasePoolPush()
         cell := err_cell()
-        tmp := msg2(class_of("MLModel"), "compileModelAtURL:error:", file_url(package), cell_addr(cell))
+        tmp := msg2(
+            class_of("MLModel"),
+            "compileModelAtURL:error:",
+            file_url(package),
+            cell_addr(cell),
+        )
         if tmp == 0
             why := err_text(cell)
             mem.free(cell)
@@ -916,7 +976,13 @@ pub fn load(path str, units Units) Model ! NeuralError
         cfg := msg0(class_of("MLModelConfiguration"), "new")
         msg1(cfg, "setComputeUnits:", units_code(units))
         cell := err_cell()
-        model := msg3(class_of("MLModel"), "modelWithContentsOfURL:configuration:error:", file_url(compiled), cfg, cell_addr(cell))
+        model := msg3(
+            class_of("MLModel"),
+            "modelWithContentsOfURL:configuration:error:",
+            file_url(compiled),
+            cfg,
+            cell_addr(cell),
+        )
         msg0(cfg, "release")
         if model == 0
             why := err_text(cell)
@@ -933,8 +999,18 @@ pub fn load(path str, units Units) Model ! NeuralError
             return e
         feats := msg0(class_of("NSMutableDictionary"), "dictionary")
         for t in ins
-            msg2(feats, "setObject:forKey:", msg1(class_of("MLFeatureValue"), "featureValueWithMultiArray:", t.arr), ns_string(t.name))
-        provider := msg2(msg0(class_of("MLDictionaryFeatureProvider"), "alloc"), "initWithDictionary:error:", feats, cell_addr(cell))
+            msg2(
+                feats,
+                "setObject:forKey:",
+                msg1(class_of("MLFeatureValue"), "featureValueWithMultiArray:", t.arr),
+                ns_string(t.name),
+            )
+        provider := msg2(
+            msg0(class_of("MLDictionaryFeatureProvider"), "alloc"),
+            "initWithDictionary:error:",
+            feats,
+            cell_addr(cell),
+        )
         if provider == 0
             why := err_text(cell)
             mem.free(cell)
@@ -949,7 +1025,15 @@ pub fn load(path str, units Units) Model ! NeuralError
                 msg2(backs, "setObject:forKey:", t.arr, ns_string(t.name))
             msg1(opts, "setOutputBackings:", backs)
         objc_autoreleasePoolPop(pool)
-        Model(obj: model, provider: provider, opts: opts, backed: backed, units: units, inputs: ins, outputs: outs)
+        Model(
+            obj: model,
+            provider: provider,
+            opts: opts,
+            backed: backed,
+            units: units,
+            inputs: ins,
+            outputs: outs,
+        )
 
 ## The input `name`; traps when the model has none of that name (std.neural.11).
 pub fn Model.input(self, name str) Feature
@@ -975,7 +1059,13 @@ pub fn Model.run(self) ! NeuralError
     unsafe
         pool := objc_autoreleasePoolPush()
         cell := err_cell()
-        res := msg3(self.obj, "predictionFromFeatures:options:error:", self.provider, self.opts, cell_addr(cell))
+        res := msg3(
+            self.obj,
+            "predictionFromFeatures:options:error:",
+            self.provider,
+            self.opts,
+            cell_addr(cell),
+        )
         if res == 0
             why := err_text(cell)
             mem.free(cell)
