@@ -30,6 +30,9 @@ GK4Q_LANE(8, 32)
 GK4Q_LANE(4, 8)
 GK4Q_LANE(4, 32)
 GK4Q_LANE(2, 16)
+GK6Q_LANE(2, 16)
+GK6Q_LANE(4, 16)
+GK6Q_LANE(1, 8)
 GK6_LANE(1)
 GK6_LANE(2)
 GK6_LANE(4)
@@ -127,6 +130,9 @@ int main() {
             bad += run(4, gk4q8_lane_4, 4, 7, nb, xh);
             bad += run(4, gk4q32_lane_4, 4, 7, nb, xh);
             bad += run(4, gk4q16_lane_2, 2, 5, nb, xh);
+            bad += run(6, gk6q16_lane_2, 2, 5, nb, xh);
+            bad += run(6, gk6q16_lane_4, 4, 7, nb, xh);
+            bad += run(6, gk6q8_lane_1, 1, 3, nb, xh);
             bad += run(6, gk6b_lane_1, 1, 3, nb, xh);
             bad += run(6, gk6b_lane_2, 2, 5, nb, xh);
             bad += run(6, gk6b_lane_4, 4, 7, nb, xh);
