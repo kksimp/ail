@@ -626,10 +626,22 @@ fn str_chars(s str) List[int]
             store64(data + 8 * k, load8(p + 16 + k))
         store64(lp, n)
         return out
+    # Mixed text: the list has room for every character, so each is stored in place, ASCII
+    # bytes without a decode call.
+    lp := list_addr(out)
+    data := load64(lp + 16)
     mut i := 0
+    mut k := 0
     while i < n
-        list_push(out, u8_get(p + 16 + i))
-        i += u8_width(load8(p + 16 + i))
+        b := load8(p + 16 + i)
+        if b < 128
+            store64(data + 8 * k, b)
+            i += 1
+        else
+            store64(data + 8 * k, u8_get(p + 16 + i))
+            i += u8_width(b)
+        k += 1
+    store64(lp, k)
     out
 
 ## The character at byte offset `i` of `s` and the offset after it: the two
