@@ -202,7 +202,7 @@ pub fn open_decoder(
 
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
-## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6) and the gate and up product with SwiGLU (7).
+## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), the gate and up product with SwiGLU (7) and the q, k, v product with RoPE (8).
 fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
@@ -218,6 +218,12 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
             ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
         gs := gemv_shape(1, true)
         ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_swiglu", gs.0, gs.1, 1)?)
+        qs := gemv_shape(0, true)
+        assert(
+            cfg.hd / 2 % (qs.0 / 2) == 0,
+            "std.gpu.52: half a head is a whole number of rotation pairs a SIMD group",
+        )
+        ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_rope", qs.0, qs.1, 1)?)
     ps
 
 ## (rows a SIMD group, SIMD groups a threadgroup) of a product class: 0 the q, k, v and o products, 1 the stacked gate and up, 2 the
@@ -398,7 +404,43 @@ fn Decoder.gate_up_swiglu(self, l TokenLayer) gpu.Job
         tg: 32 * sh.1,
     )
 
-## `jobs`, with the gate and up product and SwiGLU in one dispatch where `fuse` and the activations are half-precision.
+## The q, k, v product of `l` with the bias, RoPE and the write of the key and value at `pos` of the caches `kc`, `vc` in one
+## dispatch (half-precision activations, ADR 1454): the bits of `product` then `rope_qkv`.
+fn Decoder.qkv_rope(self, l TokenLayer, kc gpu.Buffer, vc gpu.Buffer, pos int) gpu.Job
+    c := self.cfg
+    sh := gemv_shape(0, true)
+    pairs := sh.0 / 2 * sh.1
+    units := (c.nh + c.nkv) * (c.hd / 2)
+    gpu.Job(
+        p: self.gemv[8],
+        bufs: [
+            l.qkv.w,
+            self.pa.xf,
+            l.qkv.sc,
+            l.qkv.bi,
+            self.qkv,
+            self.cs,
+            self.sn,
+            kc,
+            vc,
+            l.qkv.bias,
+        ],
+        consts: [
+            c.hd,
+            pos,
+            c.nh,
+            c.nkv * c.hd,
+            if l.qkv.has_bias then 1 else 0,
+            l.qkv.cols / c.group,
+            l.qkv.cols / 2,
+            c.sfmt,
+        ],
+        n: (units + pairs - 1) / pairs * 32 * sh.1,
+        tg: 32 * sh.1,
+    )
+
+## `jobs`, with the q, k, v product and RoPE, and the gate and up product and SwiGLU, each in one dispatch where `fuse` and the
+## activations are half-precision.
 fn Decoder.jobs_with(self, pos int, fuse bool) List[List[gpu.Job]]
     c := self.cfg
     n := pos + 1
@@ -412,20 +454,23 @@ fn Decoder.jobs_with(self, pos int, fuse bool) List[List[gpu.Job]]
         pa := self.pa
         pb := self.pb
         jobs.push(self.norm(self.x, l.ln1, pa))
-        jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
-        jobs.push(self.k32.rope_qkv(
-            self.qkv,
-            self.cs,
-            self.sn,
-            kc,
-            vc,
-            l.qkv.bias,
-            c.nh,
-            c.nkv,
-            c.hd,
-            pos,
-            l.qkv.has_bias,
-        ))
+        if fuse and c.planes < 0
+            jobs.push(self.qkv_rope(l, kc, vc, pos))
+        else
+            jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
+            jobs.push(self.k32.rope_qkv(
+                self.qkv,
+                self.cs,
+                self.sn,
+                kc,
+                vc,
+                l.qkv.bias,
+                c.nh,
+                c.nkv,
+                c.hd,
+                pos,
+                l.qkv.has_bias,
+            ))
         jobs.push(
             self.o32.attn_fast(
                 self.qkv,
@@ -479,7 +524,8 @@ pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
 ## while the CPU encodes the rest.
 pub STEP_SPLIT_FIRST := 8
 
-## The gate and up product and SwiGLU as two dispatches (an option of `Decoder.step_with`; by default one, ADR 1454).
+## The q, k, v product and RoPE, and the gate and up product and SwiGLU, as two dispatches each (an option of
+## `Decoder.step_with`; by default one each, ADR 1454).
 pub STEP_UNFUSED := 16
 
 ## `step` with the encoding `opts` (experimental, for tuning, ADR 1454): the `gpu.ENC_*` flags of `Device.run_chunks_with`

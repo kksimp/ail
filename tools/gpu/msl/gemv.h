@@ -242,30 +242,19 @@ kernel void swiglu_h(
     out[i] = half(g / (1.0f + exp(-g)) * gu[uint(n) + i]);
 }
 
-// The stacked gate and up product with SwiGLU on its output (ADR 1454): a SIMD group makes the `GEMVH_RPS / 2` gate rows from
-// `row0` and the up rows `n` further, each sum exactly as `gemv_u4h` makes it, and lane 0 writes the f32 sums to `gu` (as the
-// product would) and `half(silu(g) * u)` to `out` (as `swiglu_h` would), so the bits are those of the two dispatches it replaces.
-// Buffers: 0 weights (2n rows), 1 `x` (half), 2 `sc`, 3 `bi`, 4 `gu` (2n `f32`), 5 `out` (n halves). Constants: 6 n, 7 groups,
-// 8 rb, 9 sfmt. `n` is a multiple of `GEMVH_RPS / 2`.
-kernel void gemv_u4h_swiglu(
-    device const uchar *w [[buffer(0)]],
-    device const half4 *x4 [[buffer(1)]],
-    device const ushort *sc [[buffer(2)]],
-    device const ushort *bi [[buffer(3)]],
-    device float *gu [[buffer(4)]],
-    device half *out [[buffer(5)]],
-    constant int &n [[buffer(6)]],
-    constant int &groups [[buffer(7)]],
-    constant int &rb [[buffer(8)]],
-    constant int &sfmt [[buffer(9)]],
-    uint tg [[threadgroup_position_in_grid]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    const int H = GEMVH_RPS / 2;
-    int i0 = (int(tg) * GEMVH_NSG + int(sg)) * H;
-    if (i0 >= n) return;
-    int rowof[GEMVH_RPS];
-    for (int r = 0; r < GEMVH_RPS; r++) rowof[r] = r < H ? i0 + r : n + i0 + (r - H);
+// The `GEMVH_RPS` sums of the rows `rowof` of a half-activation product, each exactly as `gemv_u4h` makes it (the same loads, the
+// same order of multiply-adds and the same `simd_sum`), for the kernels below that fuse a product with the job after it (ADR 1454).
+static inline void gemvh_rows(
+    device const uchar *w,
+    device const half4 *x4,
+    device const ushort *sc,
+    device const ushort *bi,
+    int groups,
+    int rb,
+    int sfmt,
+    thread const int *rowof,
+    uint lane,
+    thread float *t) {
     float part[GEMVH_RPS];
     for (int r = 0; r < GEMVH_RPS; r++) part[r] = 0.0f;
     for (int g = int(lane); g < groups; g += 32) {
@@ -306,13 +295,124 @@ kernel void gemv_u4h_swiglu(
             part[r] = fma(gemv_scale(sv[r], sfmt), d, fma(gemv_scale(bv[r], sfmt), sumx, part[r]));
         }
     }
-    float t[GEMVH_RPS];
     for (int r = 0; r < GEMVH_RPS; r++) t[r] = simd_sum(part[r]);
+}
+
+// The stacked gate and up product with SwiGLU on its output (ADR 1454): a SIMD group makes the `GEMVH_RPS / 2` gate rows from
+// `i0` and the up rows `n` further, and lane 0 writes the f32 sums to `gu` (as the product would) and `half(silu(g) * u)` to `out`
+// (as `swiglu_h` would), so the bits are those of the two dispatches it replaces.
+// Buffers: 0 weights (2n rows), 1 `x` (half), 2 `sc`, 3 `bi`, 4 `gu` (2n `f32`), 5 `out` (n halves). Constants: 6 n, 7 groups,
+// 8 rb, 9 sfmt. `n` is a multiple of `GEMVH_RPS / 2`.
+kernel void gemv_u4h_swiglu(
+    device const uchar *w [[buffer(0)]],
+    device const half4 *x4 [[buffer(1)]],
+    device const ushort *sc [[buffer(2)]],
+    device const ushort *bi [[buffer(3)]],
+    device float *gu [[buffer(4)]],
+    device half *out [[buffer(5)]],
+    constant int &n [[buffer(6)]],
+    constant int &groups [[buffer(7)]],
+    constant int &rb [[buffer(8)]],
+    constant int &sfmt [[buffer(9)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int H = GEMVH_RPS / 2;
+    int i0 = (int(tg) * GEMVH_NSG + int(sg)) * H;
+    if (i0 >= n) return;
+    int rowof[GEMVH_RPS];
+    for (int r = 0; r < GEMVH_RPS; r++) rowof[r] = r < H ? i0 + r : n + i0 + (r - H);
+    float t[GEMVH_RPS];
+    gemvh_rows(w, x4, sc, bi, groups, rb, sfmt, rowof, lane, t);
     if (lane == 0) {
         for (int r = 0; r < GEMVH_RPS; r++) gu[rowof[r]] = t[r];
         for (int r = 0; r < H; r++) {
             float g = t[r];
             out[i0 + r] = half(g / (1.0f + exp(-g)) * t[H + r]);
+        }
+    }
+}
+
+// The stacked q, k, v product with the bias, RoPE and the cache write of `rope_qkv_f32` (layer32.h) on its output (ADR 1454): a
+// SIMD group makes the `GEMVH_RPS / 2` rotation pairs (rows j and j + hd / 2 of a head) from pair `u0`, and for a key head also
+// the value rows of the same places. Lane 0 writes what the product and `rope_qkv_f32` would leave: q rotated (with the bias) in
+// `qkv`, k and v as the product made them (no bias) in `qkv`, the rotated key and the value at `pos` of the caches as halves.
+// Buffers: 0 weights (nh * hd + 2 * kw rows), 1 `x` (half), 2 `sc`, 3 `bi`, 4 `qkv` (f32), 5 `cs`, 6 `sn`, 7 `kc`, 8 `vc`,
+// 9 `bias`. Constants: 10 hd, 11 pos, 12 nh, 13 kw (key heads * hd), 14 has_bias, 15 groups, 16 rb, 17 sfmt. hd / 2 is a
+// multiple of `GEMVH_RPS / 2`.
+kernel void gemv_u4h_rope(
+    device const uchar *w [[buffer(0)]],
+    device const half4 *x4 [[buffer(1)]],
+    device const ushort *sc [[buffer(2)]],
+    device const ushort *bi [[buffer(3)]],
+    device float *qkv [[buffer(4)]],
+    device const float *cs [[buffer(5)]],
+    device const float *sn [[buffer(6)]],
+    device ushort *kc [[buffer(7)]],
+    device ushort *vc [[buffer(8)]],
+    device const float *bias [[buffer(9)]],
+    constant int &hd [[buffer(10)]],
+    constant int &pos [[buffer(11)]],
+    constant int &nh [[buffer(12)]],
+    constant int &kw [[buffer(13)]],
+    constant int &has_bias [[buffer(14)]],
+    constant int &groups [[buffer(15)]],
+    constant int &rb [[buffer(16)]],
+    constant int &sfmt [[buffer(17)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int H = GEMVH_RPS / 2;
+    int half_ = hd / 2;
+    int u0 = (int(tg) * GEMVH_NSG + int(sg)) * H;
+    int nkv = kw / hd;
+    if (u0 >= (nh + nkv) * half_) return;
+    int h = u0 / half_;
+    int j0 = u0 % half_;
+    int b = h * hd;
+    int rowof[GEMVH_RPS];
+    for (int r = 0; r < GEMVH_RPS; r++) rowof[r] = r < H ? b + j0 + r : b + j0 + (r - H) + half_;
+    float t[GEMVH_RPS];
+    gemvh_rows(w, x4, sc, bi, groups, rb, sfmt, rowof, lane, t);
+    float tv[GEMVH_RPS];
+    if (h >= nh) {
+        int vrow[GEMVH_RPS];
+        for (int r = 0; r < GEMVH_RPS; r++) vrow[r] = rowof[r] + kw;
+        gemvh_rows(w, x4, sc, bi, groups, rb, sfmt, vrow, lane, tv);
+    }
+    if (lane == 0) {
+        for (int r = 0; r < H; r++) {
+            int j = j0 + r;
+            float a = t[r];
+            float c = t[H + r];
+            if (h >= nh) {
+                qkv[b + j] = a;
+                qkv[b + j + half_] = c;
+                qkv[b + kw + j] = tv[r];
+                qkv[b + kw + j + half_] = tv[H + r];
+            }
+            if (has_bias != 0) {
+                a = a + bias[b + j];
+                c = c + bias[b + j + half_];
+            }
+            float r0 = a * cs[j] - c * sn[j];
+            float r1 = c * cs[j] + a * sn[j];
+            if (h < nh) {
+                qkv[b + j] = r0;
+                qkv[b + j + half_] = r1;
+            } else {
+                int kb = b - nh * hd;
+                float v0 = tv[r];
+                float v1 = tv[H + r];
+                if (has_bias != 0) {
+                    v0 = v0 + bias[b + kw + j];
+                    v1 = v1 + bias[b + kw + j + half_];
+                }
+                kc[pos * kw + kb + j] = as_type<ushort>(half(r0));
+                kc[pos * kw + kb + j + half_] = as_type<ushort>(half(r1));
+                vc[pos * kw + kb + j] = as_type<ushort>(half(v0));
+                vc[pos * kw + kb + j + half_] = as_type<ushort>(half(v1));
+            }
         }
     }
 }

@@ -26,8 +26,9 @@ fn noise(n int, seed int) bytes
         b = b.concat(b)
     b[0..n]
 
-fn halves(n int, hi int) bytes
-    bytes.from_list([if i % 2 == 1 then hi.to_u8() else 0.to_u8() for i in 0..n * 2])
+## `n` copies of the half-precision number with the bits `h`.
+fn halves(n int, h int) bytes
+    bytes.from_list([if i % 2 == 1 then (h / 256).to_u8() else (h % 256).to_u8() for i in 0..n * 2])
 
 struct Mat
     w gpu.Buffer
@@ -56,10 +57,10 @@ fn bench_gemv(
     for k in 0..copies
         ms.push(Mat(
             w: dev.upload(noise(rows * rb, k + 1))?,
-            sc: dev.upload(halves(rows * groups, 0x28))?,
-            bi: dev.upload(halves(rows * groups, 0x90))?,
+            sc: dev.upload(halves(rows * groups, 0x2800))?,
+            bi: dev.upload(halves(rows * groups, 0x9000))?,
         ))
-    xb := dev.upload(halves(cols, 0x3a))?
+    xb := dev.upload(halves(cols, 0x3a00))?
     res := dev.buffer(4 * rows)?
     out := dev.buffer(4 * rows)?
     p := quant.gemv_entry_pipeline(dev, "gemv_u4h", rps, nsg, 1)?
@@ -128,8 +129,9 @@ fn mat(dev gpu.Device, rows int, cols int, group int, seed int) token.QMat ! gpu
     p := token.QPart(
         rows: rows,
         w: noise(rows * cols / 2, seed),
-        sc: halves(rows * cols / group, 0x28),
-        bi: halves(rows * cols / group, 0x90),
+        # scale 2^-9 and bias -7.5 scale: weights centred on zero within +-0.015, so the activations stay finite in half precision
+        sc: halves(rows * cols / group, 0x1800),
+        bi: halves(rows * cols / group, 0xA380),
         bias: [],
     )
     token.upload_qmat(dev, cols, [p])?
@@ -178,7 +180,11 @@ fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
     split := token.STEP_SPLIT_FIRST
     con := gpu.ENC_CONCURRENT
     unret := gpu.ENC_UNRETAINED
-    print("position {pos}, {reps} steps each, half activations")
+    mut big := 0.0
+    for v in base
+        if v.abs() > big
+            big = v.abs()
+    print("position {pos}, {reps} steps each, half activations; reference token {base_tok}, max |logit| {big:.3e}")
     un := token.STEP_UNFUSED
     for opts in [
         un,
