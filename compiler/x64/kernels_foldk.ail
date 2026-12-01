@@ -1,0 +1,198 @@
+## `rt.vec_fold_q4kk(blk)` (type.bytes.33, ADR 1346): the fold of `rows_q4_k` for two or more tokens, four tokens (one ymm of
+## doubles) at a time, one row at a time: per super-block `acc = acc + sx * (d * sumi - dmin * summs)` in every lane. The sums
+## are the 64-bit integers of the token lanes of `block_q4_k`, read as doubles exactly (`vpaddq` of 1.5 * 2^52 as an integer,
+## `vsubpd` of it as a double: exact below 2^51, and a super-block's sums are below 2^26); `d` and `dmin` are the first two
+## half-precision numbers of the super-block (`vcvtph2ps`, `vcvtps2pd`: exact). Every multiply and add is one `vmulpd`,
+## `vsubpd` or `vaddpd` in the order of the AIL definition (`vec_fold_q4kk`, compiler/rt/native/rows_q4kk.ail, which also
+## lists the words of `blk`), so each lane has its bits.
+## rdi = blk, rsi = the sums of the super-block, r10 = the bytes from its `sumi` lanes to its `summs` lanes, r8 = its `sx`,
+## rcx = its weights, rdx = the super-blocks left, rax scratch; ymm0 to ymm3 the tokens' sums, ymm4 and ymm5 scratch, ymm6
+## and ymm7 `d` and `dmin` in every lane, ymm15 = 1.5 * 2^52 in every lane (ymm8 to ymm13 are callee-saved).
+use codegen
+
+pub fn is_foldk_kernel(name str) bool
+    name == "rt.vec_fold_q4kk" or name == "rt.vec_fold_q6kk"
+
+pub fn gen_foldk_kernel(mut a Asm, name str)
+    if name == "rt.vec_fold_q6kk"
+        fold_q6kk(mut a)
+    else
+        fold_q4kk(mut a)
+
+fn fold_q4kk(mut a Asm)
+    a.mov_ri(RAX, 4843621399236968448)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_rm(R10, at(RDI, 32))
+    row := a.label()
+    sb := a.label()
+    endsb := a.label()
+    a.bind(row)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rm(RDX, at(RDI, 8))
+    for q in 0..4
+        a.vpd_rrr(87, q, q, q)
+    a.bind(sb)
+    a.vcvtph2ps_rm(6, at(RCX, 0))
+    a.vcvtps2pd(6, 6)
+    a.vunpckhpd(7, 6, 6)
+    a.vbroadcastsd(7, 7)
+    a.vbroadcastsd(6, 6)
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, endsb)
+        a.vmovdqu_rm(1, 4, at(RSI, 32 * q))
+        a.vpaddq_rrr(4, 4, 15)
+        a.vpd256_rrr("fsub", 4, 4, 15)
+        a.vpd256_rrr("fmul", 4, 6, 4)
+        a.vmovdqu_rm(1, 5, at_index(RSI, R10, 1, 32 * q))
+        a.vpaddq_rrr(5, 5, 15)
+        a.vpd256_rrr("fsub", 5, 5, 15)
+        a.vpd256_rrr("fmul", 5, 7, 5)
+        a.vpd256_rrr("fsub", 4, 4, 5)
+        a.vpd256_rrm("fmul", 4, 4, at(R8, 32 * q))
+        a.vpd256_rrr("fadd", q, q, 4)
+    a.bind(endsb)
+    a.alu_rm("add", RSI, at(RDI, 24))
+    a.alu_rm("add", R8, at(RDI, 88))
+    a.alu_ri("add", RCX, 144)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, sb)
+    a.mov_rm(RAX, at(RDI, 80))
+    done := a.label()
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, done)
+        a.vmovupd_mr(at(RAX, 32 * q), q)
+    a.bind(done)
+    a.alu_rm("add", RAX, at(RDI, 88))
+    a.mov_mr(at(RDI, 80), RAX)
+    a.mov_rm(RAX, at(RDI, 0))
+    a.alu_rm("add", RAX, at(RDI, 64))
+    a.mov_mr(at(RDI, 0), RAX)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.alu_rm("add", RAX, at(RDI, 48))
+    a.mov_mr(at(RDI, 40), RAX)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_fold_q6kk(blk)` (type.bytes.54): the fold of `rows_q6_k` for tokens in lanes, four a ymm, one row at a time (the
+## words of `blk` and the definition are in compiler/rt/native/rows_q6kk.ail): per pair of groups `a`, `b` with `s = d *
+## scale`, one plane (`cx` set) `acc = acc + sa * (sx * va + cx)` then `acc = acc + sb * (sx * vb + cx)`, three planes (`cx`
+## 0, the planes joined) `acc = acc + (sa * sx * va + sb * sx * vb)`. `s` is made per pair from `d` (`vcvtph2ps`) and the
+## scale byte (sign-extended, `vcvtsi2sd`), one `vmulsd`; the sums are read as doubles exactly as in `fold_q4kk`; each
+## multiply and add is one `vmulpd` or `vaddpd` in the definition's order. rdi = blk, rsi = the pair's sums, r10 = `blk[24]`
+## (the bytes from a group's sums to the next), r8 = the pair's `sx`, r9 = its `cx`, rax = `blk[88]`, rcx = the super-block's
+## weights, rdx = the super-blocks left, r11 scratch; ymm0 to ymm3 the tokens' sums, ymm4, ymm5 and ymm14 scratch, ymm6 and
+## ymm7 `sa` and `sb` in every lane, ymm15 = 1.5 * 2^52.
+fn fold_q6kk(mut a Asm)
+    a.mov_ri(RAX, 4843621399236968448)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_rm(R10, at(RDI, 24))
+    a.mov_rm(RAX, at(RDI, 88))
+    row := a.label()
+    store := a.label()
+    a.bind(row)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rm(R9, at(RDI, 72))
+    a.mov_rm(RDX, at(RDI, 8))
+    for q in 0..4
+        a.vpd_rrr(87, q, q, q)
+    three := a.label()
+    a.alu_ri("cmp", R9, 0)
+    a.jcc(CC_E, three)
+    q6kk_blocks(mut a, false)
+    a.jmp(store)
+    a.bind(three)
+    q6kk_blocks(mut a, true)
+    a.bind(store)
+    a.mov_rm(R11, at(RDI, 80))
+    done := a.label()
+    for q in 0..4
+        if q > 0
+            a.alu_mi("cmp", at(RDI, 96), q)
+            a.jcc(CC_BE, done)
+        a.vmovupd_mr(at(R11, 32 * q), q)
+    a.bind(done)
+    a.alu_rm("add", R11, at(RDI, 88))
+    a.mov_mr(at(RDI, 80), R11)
+    a.mov_rm(R11, at(RDI, 0))
+    a.alu_rm("add", R11, at(RDI, 64))
+    a.mov_mr(at(RDI, 0), R11)
+    a.mov_rm(R11, at(RDI, 40))
+    a.alu_rm("add", R11, at(RDI, 48))
+    a.mov_mr(at(RDI, 40), R11)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, row)
+    a.vzeroupper()
+    a.ret()
+
+## `s = d * scale` of the group whose scale byte is at `rcx + off`, in every lane of ymm`dst` (xmm5 holds `d`).
+fn q6kk_scale(mut a Asm, off int, dst int)
+    a.movzx8_rm(R11, at(RCX, off))
+    a.shift_ri("shl", R11, 56)
+    a.shift_ri("sar", R11, 56)
+    a.vpd_rrr(87, dst, dst, dst)
+    a.vcvtsi2sd(dst, R11)
+    a.vsd_rrr("fmul", dst, 5, dst)
+    a.vbroadcastsd(dst, dst)
+
+## The 64-bit sums at `m` as doubles in ymm`dst`.
+fn q6kk_sums(mut a Asm, dst int, m Mem)
+    a.vmovdqu_rm(1, dst, m)
+    a.vpaddq_rrr(dst, dst, 15)
+    a.vpd256_rrr("fsub", dst, dst, 15)
+
+## The super-block loop of one row, for one plane (`three` false) or the joined three.
+fn q6kk_blocks(mut a Asm, three bool)
+    sb := a.label()
+    a.bind(sb)
+    for i in 0..8
+        skip := a.label()
+        a.movzx16_rm(R11, at(RCX, 208))
+        a.vmovd_xr(5, R11)
+        a.vcvtph2ps_y(5, 5)
+        a.vcvtps2pd(5, 5)
+        q6kk_scale(mut a, 192 + 2 * i, 6)
+        q6kk_scale(mut a, 193 + 2 * i, 7)
+        for q in 0..4
+            if q > 0
+                a.alu_mi("cmp", at(RDI, 96), q)
+                a.jcc(CC_BE, skip)
+            q6kk_sums(mut a, 4, at(RSI, 32 * q))
+            if three
+                a.vpd256_rrm("fmul", 5, 6, at(R8, 32 * q))
+                a.vpd256_rrr("fmul", 4, 5, 4)
+                q6kk_sums(mut a, 5, at_index(RSI, R10, 1, 32 * q))
+                a.vpd256_rrm("fmul", 14, 7, at_index(R8, RAX, 1, 32 * q))
+                a.vpd256_rrr("fmul", 5, 14, 5)
+                a.vpd256_rrr("fadd", 4, 4, 5)
+                a.vpd256_rrr("fadd", q, q, 4)
+            else
+                a.vpd256_rrm("fmul", 4, 4, at(R8, 32 * q))
+                a.vpd256_rrm("fadd", 4, 4, at(R9, 32 * q))
+                a.vpd256_rrr("fmul", 4, 6, 4)
+                a.vpd256_rrr("fadd", q, q, 4)
+                q6kk_sums(mut a, 14, at_index(RSI, R10, 1, 32 * q))
+                a.vpd256_rrm("fmul", 14, 14, at_index(R8, RAX, 1, 32 * q))
+                a.vpd256_rrm("fadd", 14, 14, at_index(R9, RAX, 1, 32 * q))
+                a.vpd256_rrr("fmul", 14, 7, 14)
+                a.vpd256_rrr("fadd", q, q, 14)
+        a.bind(skip)
+        for _t in 0..2
+            a.alu_rr("add", RSI, R10)
+            a.alu_rr("add", R8, RAX)
+            if not three
+                a.alu_rr("add", R9, RAX)
+    a.alu_ri("add", RCX, 210)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, sb)
