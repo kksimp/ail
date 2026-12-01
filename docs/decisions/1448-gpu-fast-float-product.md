@@ -26,6 +26,18 @@ the existing kernels. It is opt-in and not bit-exact (the sums are in the GPU's 
 `tools/gpu/test_gemv.cpp` runs the lane body as C++ for 32 lanes against a double-precision reference built from MLX's packing (byte j of a group holds columns 2j and 2j + 1; relative error under 1e-7 on seven shapes). `tests/cases/std_gpu_token.ail` runs a float decoder and prefill on
 Metal. `tools/gpu/layer/floatbench.ail` times the three forms and compares the logits (Mac).
 
+## Measured (M2, 1.5B shape, 28 layers, position 255, made-up weights, 62b3ec58)
+
+| form | ms a token | max logit error / max magnitude against three digits |
+|---|---|---|
+| three digits (exact) | 46.46 | 0 |
+| one digit (std.gpu.44) | 26.33 | 6.25e-5 |
+| float (`planes` 0) | 20.49 | 3.07e-6 |
+
+The float form is 22% faster than one digit with an error 20 times smaller, and every stage of a layer matches the exact path to about 1e-6.
+It reads the weights at about 42 GB/s overall, so the memory floor (7.7 ms at 100 GB/s) is not yet reached. Top-token agreement on real
+prompts is not measured here (the model path is ail-llm's).
+
 ## Rejected alternatives
 
 - A `half` accumulate: the sums of 1536 to 8960 products lose digits; `f16` stays an option for the activations later.
