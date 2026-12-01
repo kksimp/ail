@@ -599,7 +599,14 @@ after the last one, or with `all` after each (to check a draft). The numbers at 
 mode 1, the same trees and packing (std.gpu.49), so a batch and the same tokens one at a time agree bit for bit.
 *(ADR 1438)*
 
-```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51 norun
+**std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
+`quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
+bfloat16 scales as `sfmt`) and multiplies the `f32` activations with fused multiply-adds, a SIMD group of 32 threads making 4
+rows with 128-bit weight loads and `simd_sum`; the norm, SwiGLU and attention sum write plain `f32` vectors (no packing). The
+numbers are not those of the f32 profile or the CPU (the sums are in the GPU's order), the integer modes (`planes` 3 and 1)
+stay the exact options, and a `Prefiller` of a float decoder packs one digit. *(ADR 1447)*
+
+```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51,std.gpu.52 norun
 use std.gpu
 use std.gpu.token
 

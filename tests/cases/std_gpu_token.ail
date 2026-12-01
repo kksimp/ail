@@ -60,4 +60,32 @@ fn main() ! gpu.GpuError
         ts.len() == 2 and ts.all(|v| v >= 0 and v < 100),
         "prefill returns a token of the vocabulary per position",
     )
+    # std.gpu.52: the fast float mode (`planes` 0) on the same weights
+    cfg0 := token.TokenCfg(
+        dim: cfg.dim,
+        nh: cfg.nh,
+        nkv: cfg.nkv,
+        hd: cfg.hd,
+        ffn: cfg.ffn,
+        layers: cfg.layers,
+        vocab: cfg.vocab,
+        group: cfg.group,
+        maxn: cfg.maxn,
+        planes: 0,
+        sfmt: cfg.sfmt,
+        eps: cfg.eps,
+        theta: cfg.theta,
+        mid: cfg.mid,
+    )
+    d0 := token.open_decoder(
+        dev,
+        cfg0,
+        [layer],
+        token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        qm(100, 64, false)?,
+    )?
+    t0 := d0.step([0.5 for _i in 0..64], 0)?
+    assert(t0 >= 0 and t0 < 100, "the float mode returns a token of the vocabulary")
+    mut pf0 := token.open_prefiller(d0, 4)?
+    assert(pf0.run([[0.25 for _i in 0..64]], 1, true)?.len() == 1, "the float mode's prefill runs")
     print("gpu token ok")
