@@ -284,6 +284,7 @@ fn init(argc int, argv int)
     store64(global(OUT_LEN), 0)
     heap_init(argv)
     box_init()
+    empty_init()
     # Windows has no argument vector on entry: read the command line.
     if target() == 3
         win_args_init()
@@ -943,8 +944,30 @@ fn data_kind(size int) int
     else
         KIND_LDATA
 
+## The shared element blocks of lists with no room (mem.layout.1): an empty
+## list points its data word at one of these two instead of allocating a block
+## of its own, so `[]` is one heap block, not two. Each is a heap block with
+## no payload, kind `list data` or pointer-free words, so the collector, the
+## list kernels and the start-up image see an ordinary element block of room 0
+## (a list of in-place structs takes its room from the block, never from
+## `cap`, so a push replaces it). Nothing is ever stored in them: a list's
+## `cap` is 0 while it points at one, so every push takes the slow path,
+## `list_grow`, which allocates a block of its own. Their addresses are words
+## `HE_DATA` and `HE_ATOMIC` of the heap state block, and the collector marks
+## them at every collection (`gc_pin_empty`). Before `empty_init` has run (the
+## runtime's own start-up) the words are 0 and lists get a block as before.
+fn empty_init()
+    hset(HE_DATA, alloc(0, KIND_LDATA))
+    hset(HE_ATOMIC, alloc(0, KIND_ATOMIC))
+
+## The shared empty block for a list whose elements hold references (`atomic`
+## 0) or never do (1), or 0 before `empty_init`.
+fn empty_data(atomic int) int
+    hs(HE_DATA + atomic)
+
 ## A list object with room for `cap` elements: +0 len, +8 cap, +16 data.
-## Elements are 8 bytes, but a `List[bool]`'s are 1 (`size`).
+## Elements are 8 bytes, but a `List[bool]`'s are 1 (`size`). A list of no room
+## shares an empty block (`empty_data`).
 fn list_alloc(cap int, size int) List[int]
     # All three words are stored here, so the header needs no zeroing. The
     # data word is cleared before the element block is allocated: that
@@ -952,11 +975,17 @@ fn list_alloc(cap int, size int) List[int]
     # word points at without scanning it, so a stale pointer there to a live
     # object would lose that object's children.
     p := alloc_raw(24, KIND_LIST)
+    store64(p, 0)
+    store64(p + 16, 0)
+    if cap < 1
+        e := empty_data(if size < 8 then 1 else 0)
+        if e != 0
+            store64(p + 8, 0)
+            store64(p + 16, e)
+            return list_at(p)
     # Exactly `cap` (at least 1): a one-element list is a 16-byte block, not 48.
     c := if cap < 1 then 1 else cap
-    store64(p, 0)
     store64(p + 8, c)
-    store64(p + 16, 0)
     store64(p + 16, alloc_raw(size * c, data_kind(size)))
     list_at(p)
 
@@ -970,10 +999,16 @@ fn list_new(cap int) List[int]
 ## known (`mir/scalar_lists.ail`); growth keeps the kind (`list_grow`).
 fn list_news(cap int) List[int]
     p := alloc_raw(24, KIND_LIST)
-    c := if cap < 1 then 1 else cap
     store64(p, 0)
-    store64(p + 8, c)
     store64(p + 16, 0)
+    if cap < 1
+        e := empty_data(1)
+        if e != 0
+            store64(p + 8, 0)
+            store64(p + 16, e)
+            return list_at(p)
+    c := if cap < 1 then 1 else cap
+    store64(p + 8, c)
     store64(p + 16, alloc_raw(8 * c, KIND_ATOMIC))
     list_at(p)
 
@@ -1082,7 +1117,9 @@ fn copy_back(dst int, src int, n int)
 fn list_grow(p int, size int)
     old := load64(p + 8)
     mut cap := old * 2
-    if old < 4
+    if old < 1
+        cap = 1
+    elif old < 4
         cap = 4
     elif old < 8
         cap = 16

@@ -1,0 +1,47 @@
+## Byte dot loops run as one kernel call (native.vec.9); every result is the scalar loop's, and the trap stays.
+fn dot_u8i8(a bytes, b bytes, s0 int) int
+    mut s := s0
+    for i in 0..a.len()
+        s += a.u8(i) * b.i8(i)
+    s
+
+fn dot_i8(a bytes, b bytes, s0 int) int
+    mut s := s0
+    for i in 0..a.len()
+        s += a.i8(i) * b.i8(i)
+    s
+
+fn dot_i8u8(a bytes, b bytes) int
+    mut s := 0
+    for i in 0..a.len()
+        s += a.i8(i) * b.u8(i)
+    s
+
+## The reference: the same sums over lists, which no pass here takes.
+fn ref_dot(xs List[int], ys List[int], s0 int) int
+    mut s := s0
+    mut i := 0
+    while i < xs.len()
+        s += xs[i] * ys[i]
+        i += 1
+    s
+
+fn make(n int, m int, c int) bytes
+    bytes.from_list([((i * m + c) % 256).to_u8() for i in 0..n])
+
+fn signed(x int) int
+    if x > 127 then x - 256 else x
+
+fn main()
+    for n in [0, 1, 31, 32, 33, 64, 1000, 4099]
+        a := make(n, 7, 3)
+        b := make(n, 13, 5)
+        xs := [a.u8(i) for i in 0..n]
+        ys := [signed(b.u8(i)) for i in 0..n]
+        sa := [signed(a.u8(i)) for i in 0..n]
+        print("{n} {dot_u8i8(a, b, 0) == ref_dot(xs, ys, 0)} {dot_i8(a, b, -17) == ref_dot(sa, ys, -17)}")
+        print(dot_i8u8(a, b) == ref_dot(sa, [b.u8(i) for i in 0..n], 0))
+    big := make(200, 7, 3)
+    print(dot_u8i8(big, make(200, 13, 5), 4611686018427387904))
+    print(dot_u8i8(big[10..100], make(200, 13, 5)[20..110], 0))
+    print(dot_u8i8(big, make(200, 13, 5), 4611686018427387905))

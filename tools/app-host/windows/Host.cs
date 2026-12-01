@@ -178,7 +178,7 @@ static class Outbox
 // ---- View tree -----------------------------------------------------------
 
 abstract class Op { }
-class StrOp : Op { public double X, Y, Size; public string Text, Font; public int Fg; public bool Bold, Italic, Underline; }
+class StrOp : Op { public double X, Y, Size; public string Text, Font; public int Fg; public bool Bold, Italic, Underline; public double Spacing; }
 class FillOp : Op { public double X, Y, W, H; public int Color; }
 class ShadeOp : Op { public double X, Y, W, H, Alpha; public int Color; }
 class StrokeOp : Op { public double X1, Y1, X2, Y2, Width; public int Color; }
@@ -187,7 +187,7 @@ class PolyOp : Op { public float[] Points; public double Alpha; public int Color
 class LineOp : Op { public float[] Points; public double Width; public int Color; }
 class PicOp : Op { public double X, Y, W, H; public string Src; }
 class BitmapOp : Op { public double X, Y, W, H; public string Id; }
-class ClipOp : Op { public double X, Y, W, H; }
+class ClipOp : Op { public double X, Y, W, H; public double[] Radii; } // Radii: tl, tr, br, bl (std.app.37), or null
 class UnclipOp : Op { }
 
 class Node
@@ -260,7 +260,8 @@ class Node
             case "Str":
                 return new StrOp { X = X, Y = Y, Text = Json.Text(Json.Get(d, "text")), Font = Json.Text(Json.Get(d, "font")),
                     Size = Json.Num(Json.Get(d, "size")), Fg = (int)Json.Num(Json.Get(d, "fg")), Bold = Json.Flag(Json.Get(d, "bold")),
-                    Italic = Json.Flag(Json.Get(d, "italic")), Underline = Json.Flag(Json.Get(d, "underline")) };
+                    Italic = Json.Flag(Json.Get(d, "italic")), Underline = Json.Flag(Json.Get(d, "underline")),
+                    Spacing = Json.Num(Json.Get(d, "spacing")) };
             case "Fill": return new FillOp { X = X, Y = Y, W = W, H = H, Color = color };
             case "Shade": // std.app.19: opacity 0..1, clamped
                 return new ShadeOp { X = X, Y = Y, W = W, H = H, Color = color, Alpha = Math.Max(0, Math.Min(1, Json.Num(Json.Get(d, "alpha")))) };
@@ -280,7 +281,15 @@ class Node
             case "Font":
                 Fonts.Store(Json.Text(Json.Get(d, "id")), Json.Text(Json.Get(d, "data")));
                 return null;
-            case "Clip": return new ClipOp { X = X, Y = Y, W = W, H = H };
+            case "Clip":
+                var ra = Json.Get(d, "radii") as List<object>;
+                double[] radii = null;
+                if (ra != null && ra.Count == 4)
+                {
+                    radii = new double[4];
+                    for (int k = 0; k < 4; k++) radii[k] = Math.Max(0, Json.Num(ra[k]));
+                }
+                return new ClipOp { X = X, Y = Y, W = W, H = H, Radii = radii };
             case "Unclip": return new UnclipOp();
         }
         return null;
@@ -578,6 +587,22 @@ static class TextMode
         return Math.Max(0, (line - glyphs) / 2 * f.Size / em);
     }
 
+    /// std.app.36: `text` with `spacing` points added after each grapheme. Grapheme k sits at the unspaced
+    /// advance of the text before it plus k * spacing, so the kerning of the unspaced layout is kept.
+    public static void DrawSpaced(Graphics g, string text, Font f, Color c, float x, float y, double spacing)
+    {
+        if (spacing == 0 || text.Length < 2) { Draw(g, text, f, c, x, y); return; }
+        TextElementEnumerator en = StringInfo.GetTextElementEnumerator(text);
+        int k = 0;
+        while (en.MoveNext())
+        {
+            string el = (string)en.Current;
+            float before = en.ElementIndex == 0 ? 0 : Width(g, text.Substring(0, en.ElementIndex), f);
+            Draw(g, el, f, c, x + before + (float)(k * spacing), y);
+            k++;
+        }
+    }
+
     /// Draw `text` with its line box's top at (x, y) in the graphics' world space.
     public static void Draw(Graphics g, string text, Font f, Color c, float x, float y)
     {
@@ -837,6 +862,28 @@ class CanvasView : Control
 
     /// Fills the device-pixel rectangle a point rectangle covers: edges rounded, smoothing off, so
     /// neighbouring fills never leave a seam and never blur.
+    /// std.app.37: the clip rectangle with a circular radius per corner (tl, tr, br, bl); radii that overlap on a
+    /// side are scaled down together, as CSS does. GDI+ clips have hard (not anti-aliased) edges.
+    static GraphicsPath RoundedClip(ClipOp c)
+    {
+        double[] r = (double[])c.Radii.Clone();
+        double f = 1;
+        if (r[0] + r[1] > c.W && r[0] + r[1] > 0) f = Math.Min(f, c.W / (r[0] + r[1]));
+        if (r[3] + r[2] > c.W && r[3] + r[2] > 0) f = Math.Min(f, c.W / (r[3] + r[2]));
+        if (r[0] + r[3] > c.H && r[0] + r[3] > 0) f = Math.Min(f, c.H / (r[0] + r[3]));
+        if (r[1] + r[2] > c.H && r[1] + r[2] > 0) f = Math.Min(f, c.H / (r[1] + r[2]));
+        for (int i = 0; i < 4; i++) r[i] *= f;
+        float x = (float)c.X, y = (float)c.Y, w = (float)c.W, h = (float)c.H;
+        var p = new GraphicsPath();
+        // Each corner is an arc of its quarter circle, or a point when its radius is 0; GDI+ joins them with lines.
+        if (r[0] > 0) p.AddArc(x, y, (float)(2 * r[0]), (float)(2 * r[0]), 180, 90); else p.AddLine(x, y, x, y);
+        if (r[1] > 0) p.AddArc(x + w - (float)(2 * r[1]), y, (float)(2 * r[1]), (float)(2 * r[1]), 270, 90); else p.AddLine(x + w, y, x + w, y);
+        if (r[2] > 0) p.AddArc(x + w - (float)(2 * r[2]), y + h - (float)(2 * r[2]), (float)(2 * r[2]), (float)(2 * r[2]), 0, 90); else p.AddLine(x + w, y + h, x + w, y + h);
+        if (r[3] > 0) p.AddArc(x, y + h - (float)(2 * r[3]), (float)(2 * r[3]), (float)(2 * r[3]), 90, 90); else p.AddLine(x, y + h, x, y + h);
+        p.CloseFigure();
+        return p;
+    }
+
     static void FillSnapped(Graphics g, Brush b, double x, double y, double w, double h, double s)
     {
         int l = (int)Math.Round(x * s), t = (int)Math.Round(y * s);
@@ -885,8 +932,8 @@ class CanvasView : Control
             var str = op as StrOp;
             if (str != null)
             {
-                TextMode.Draw(g, str.Text, Fonts.Get(str.Font, str.Size, str.Bold, str.Italic, str.Underline), Rgb(str.Fg),
-                              (float)str.X, (float)str.Y);
+                TextMode.DrawSpaced(g, str.Text, Fonts.Get(str.Font, str.Size, str.Bold, str.Italic, str.Underline), Rgb(str.Fg),
+                                    (float)str.X, (float)str.Y, str.Spacing);
                 continue;
             }
             var stroke = op as StrokeOp;
@@ -958,7 +1005,12 @@ class CanvasView : Control
             if (clip != null)
             {
                 saved.Push(g.Save());
-                g.SetClip(new RectangleF((float)clip.X, (float)clip.Y, (float)clip.W, (float)clip.H), CombineMode.Intersect);
+                if (clip.Radii != null && clip.Radii[0] + clip.Radii[1] + clip.Radii[2] + clip.Radii[3] > 0)
+                {
+                    using (GraphicsPath cp = RoundedClip(clip))
+                        g.SetClip(cp, CombineMode.Intersect);
+                }
+                else g.SetClip(new RectangleF((float)clip.X, (float)clip.Y, (float)clip.W, (float)clip.H), CombineMode.Intersect);
                 continue;
             }
             if (op is UnclipOp && saved.Count > 0) g.Restore(saved.Pop());
@@ -1523,6 +1575,10 @@ class HostForm : Form
     readonly List<Control> leaves = new List<Control>();
     Look look = Look.From(new Node());
     CaptionButtons caption; // only in edge mode (std.app.25, std.app.33)
+    // The initial client size in points: 1000 by 720, the app's `size` (std.app.35) or AIL_APP_SIZE=WxH, which wins.
+    int startW = 1000, startH = 720;
+    bool sizeFromEnv, sizeSeen;
+    System.Windows.Forms.Timer shotTimer; // AIL_APP_SHOT=FILE.png: the window as a PNG once the app is idle (kksimp/ail#1752)
 
     const int WM_NCCALCSIZE = 0x0083, WM_NCHITTEST = 0x0084, WM_NCLBUTTONDOWN = 0x00A1;
     const int HTCLIENT = 1, HTCAPTION = 2, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14;
@@ -1541,7 +1597,11 @@ class HostForm : Form
     public HostForm()
     {
         Text = "AIL";
-        ClientSize = new Size(Dpi.Px(1000), Dpi.Px(720));
+        string envSize = Environment.GetEnvironmentVariable("AIL_APP_SIZE");
+        int ew, eh;
+        if (!string.IsNullOrEmpty(envSize) && ParseSize(envSize, out ew, out eh)) { startW = ew; startH = eh; sizeFromEnv = true; }
+        else if (!string.IsNullOrEmpty(envSize)) Console.Error.WriteLine("AIL App Host: AIL_APP_SIZE must be WIDTHxHEIGHT, at least 340x240; using 1000x720");
+        ClientSize = new Size(Dpi.Px(startW), Dpi.Px(startH));
         MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
         Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
         SetIcon();
@@ -1549,6 +1609,54 @@ class HostForm : Form
         Padding = new Padding(Dpi.Px(8));
         BackColor = look.Bg;
         ForeColor = look.Fg;
+    }
+
+    static bool ParseSize(string t, out int w, out int h)
+    {
+        w = 0; h = 0;
+        string[] p = t.Split('x');
+        return p.Length == 2 && int.TryParse(p[0], out w) && int.TryParse(p[1], out h) && w >= 340 && h >= 240 && w <= 16384 && h <= 16384;
+    }
+
+    /// std.app.35: the size the app asks for on its first `view` line, unless AIL_APP_SIZE was set.
+    public void ApplySize(int w, int h)
+    {
+        if (sizeSeen) return;
+        sizeSeen = true;
+        if (sizeFromEnv || w < 340 || h < 240 || w > 16384 || h > 16384) return;
+        startW = w; startH = h;
+        ClientSize = new Size(Dpi.Px(w), Dpi.Px(h));
+    }
+
+    /// Re-arms the idle timer; when it fires the window is written to AIL_APP_SHOT.
+    void ShotArm()
+    {
+        string path = Environment.GetEnvironmentVariable("AIL_APP_SHOT");
+        if (string.IsNullOrEmpty(path)) return;
+        if (shotTimer == null)
+        {
+            shotTimer = new System.Windows.Forms.Timer { Interval = 400 };
+            shotTimer.Tick += delegate { ShotNow(path); };
+        }
+        shotTimer.Stop();
+        shotTimer.Start();
+    }
+
+    void ShotNow(string path)
+    {
+        shotTimer.Stop();
+        bool ok = false;
+        try
+        {
+            using (var bmp = new Bitmap(Width, Height))
+            {
+                DrawToBitmap(bmp, new Rectangle(0, 0, Width, Height));
+                bmp.Save(path, ImageFormat.Png);
+                ok = true;
+            }
+        }
+        catch (Exception ex) { Console.Error.WriteLine("AIL App Host: cannot write " + path + ": " + ex.Message); }
+        if (!ok || Environment.GetEnvironmentVariable("AIL_APP_SHOT_EXIT") == "1") Application.Exit();
     }
 
     /// AIL_APP_ICON names a PNG for the window and the taskbar.
@@ -1568,7 +1676,7 @@ class HostForm : Form
         if (Math.Abs(Dpi.Scale - before) > 0.001)
         {
             // The window is on a monitor with another scale than the primary one.
-            ClientSize = new Size(Dpi.Px(1000), Dpi.Px(720));
+            ClientSize = new Size(Dpi.Px(startW), Dpi.Px(startH));
             MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
             Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
         }
@@ -1715,6 +1823,7 @@ class HostForm : Form
     {
         Dpi.Hover = hover;
         Text = title;
+        ShotArm();
         SetEdge(edge && Look.Edge(tree));
         Look next = Look.From(tree);
         string s = tree.Shape() + "|" + next.Key() + (EdgeMode.On ? "|edge" : "");
@@ -2124,8 +2233,10 @@ static class Program
                 string focus = Json.Text(Json.Get(obj, "focus"));
                 bool hover = Json.Flag(Json.Get(obj, "hover"));
                 bool edge = Json.Flag(Json.Get(obj, "edge"));
+                object zobj = Json.Get(obj, "size");
+                int zw = (int)Json.Num(Json.Get(zobj, "w")), zh = (int)Json.Num(Json.Get(zobj, "h"));
                 Node tree = Node.Decode(Json.Get(obj, "tree"));
-                form.BeginInvoke((Action)delegate { form.ShowView(title.Length > 0 ? title : "AIL", focus, tree, hover, edge); });
+                form.BeginInvoke((Action)delegate { form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : "AIL", focus, tree, hover, edge); });
             }
             form.BeginInvoke((Action)delegate { Application.Exit(); });
         });

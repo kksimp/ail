@@ -53,8 +53,8 @@ exact except that the sum `2^31` (from `-32768 * -32768` twice) wraps to `-2^31`
 `usdot`). The products never saturate. On x86-64 without AVX-VNNI, when the compiler can see that no byte of `a` is
 above 127 (`a` is a splat or pack of constants, a `bit_and` with such a value, an 8-bit `shr`, a `bit_or` or `bit_xor` of
 such values, or a `tbl` of such a table), the pair sums come from `vpmaddubsw` (a pair of products is at most 32512 in
-size) and `vpmaddwd`, 2.0 times faster than widening every byte; the result is the same bits. Any other `a` keeps the
-widening form. *(ADR 1332, #1639)*
+size) and `vpmaddwd`, 2.0 times faster than widening every byte; the result is the same bits. For any other `a` the same CPU checks the sign bits of `a` at run time and takes the
+`vpmaddubsw` form when none is set, else the widening form. *(ADR 1332, #1639)*
 
 **std.lane.11** — `I32x8.sum()` is the `int` sum of the eight lanes. `lane.hsum8(a, b, c, d, e, f, g, h)`, eight `I32x8`, is the `I32x8` whose lane `j` is the sum of the lanes of the `j`th argument,
 wrapped as an `i32` lane. *(ADR 1332)*
