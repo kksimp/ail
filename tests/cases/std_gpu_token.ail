@@ -159,7 +159,7 @@ fn main() ! gpu.GpuError
         layers: 1,
         vocab: 100,
         group: 64,
-        maxn: 16,
+        maxn: 64,
         planes: -1,
         sfmt: 0,
         eps: 0.000001,
@@ -194,4 +194,18 @@ fn main() ! gpu.GpuError
     )?
     th := dh.step([0.5 for _i in 0..64], 0)?
     assert(th >= 0 and th < 100, "the half-activation mode returns a token of the vocabulary")
+    # std.gpu.50: `step`'s attention sum with 128-bit loads gives the bits of the plain one, at every length of the cache
+    for p in 1..60
+        xp := [((p * 7 + k * 13) % 17).to_float() / 8.0 - 1.0 for k in 0..64]
+        ta := dh.step_with(xp, p, token.STEP_DEFAULT - token.STEP_ASUM4)?
+        la := dh.read_logits()?
+        tb := dh.step(xp, p)?
+        lb := dh.read_logits()?
+        assert(ta == tb and la.len() == lb.len(), "the 128-bit attention sum gives the same token")
+        for i in 0..la.len()
+            # NaN matches NaN: the bits are the same, the comparison is not
+            assert(
+                la[i] == lb[i] or (la[i] != la[i] and lb[i] != lb[i]),
+                "the 128-bit attention sum gives the same bits",
+            )
     print("gpu token ok")

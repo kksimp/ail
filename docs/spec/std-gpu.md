@@ -593,10 +593,11 @@ first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encodi
 `gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT`,
 `gpu.ENC_NO_BARRIER` and `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined).
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
-and the argmax), and spins on the last; `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
+128-bit loads in the same order; `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
-activations 14.40 ms in chunks of two layers and 13.85 ms with `step`'s default. *(ADR 1438, ADR 1456)*
+activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, and 13.52 ms with `step`'s default. *(ADR 1438, ADR 1456)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
 tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
