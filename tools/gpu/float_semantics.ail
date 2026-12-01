@@ -1,0 +1,44 @@
+## Float semantics of an offloaded kernel (std.gpu.6, kksimp/ail#1650 part 1). Run it on a Mac with `ail run --accel`
+## (the loops have 8192 elements, over the offload minimum). With defined float semantics the device prints
+##     nan flags: 1171.0                 a NaN stays a NaN (fast math may compile `x != x` to false)
+##     nan results of inf*0: 1809        `inf * 0` is NaN (fast math assumes no infinities)
+##     contract: 0.0 0.0                 `a * b + c` is two f32 roundings, not one fma
+## The CPU, with f64 floats, prints the same first two lines and `contract: 5.96...e-08`, the exact value; a device that
+## prints 0 NaN flags, or `5.96...e-08` for contract, is compiling with fast math or contraction on.
+
+fn is_nan(x List[float], i int) float
+    if x[i] != x[i] then 1.0 else 0.0
+
+fn inf_times_zero(x List[float], i int) float
+    x[i] * 0.0
+
+fn contract(a List[float], b List[float], c List[float], i int) float
+    a[i] * b[i] + c[i]
+
+fn count_nan(xs List[float]) int
+    mut n := 0
+    for x in xs
+        if x != x
+            n += 1
+    n
+
+fn main()
+    n := 8192
+    mut xs := List[float]()
+    for i in 0..n
+        # Every 7th is NaN, every 11th is +inf, the rest finite.
+        if i % 7 == 0
+            xs.push(float.NAN)
+        elif i % 11 == 0
+            xs.push(float.INF)
+        else
+            xs.push(i.to_float())
+    nan := [is_nan(xs, i) par for i in 0..n]
+    itz := [inf_times_zero(xs, i) par for i in 0..n]
+    # 1 + 2^-12 squared is 1 + 2^-11 + 2^-24: an f32 product rounds the last term away (ties to even), an fma keeps it.
+    a := [1.000244140625 for _ in 0..n]
+    c := [0.0 - 1.00048828125 for _ in 0..n]
+    ct := [contract(a, a, c, i) par for i in 0..n]
+    print("nan flags: {nan.sum()}")
+    print("nan results of inf*0: {count_nan(itz)}")
+    print("contract: {ct[0]} {ct[n - 1]}")
