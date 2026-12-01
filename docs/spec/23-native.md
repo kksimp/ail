@@ -1150,6 +1150,8 @@ fn main()
     a := bytes.from_list([(i * 7 % 256).to_u8() for i in 0..40])
     b := bytes.from_list([(i * 13 % 256).to_u8() for i in 0..40])
     print(dot(a, b))
+```
+
 **native.vec.11** — A loop of native.vec.7 may also call `tanh` and `erf` (type.num.21) on a `float` computed in
 the body. A lane runs the operations of the scalar function (`float_tanh` over `float_expm1`, and `float_erf`, the
 fdlibm functions of the runtime), in the same order and without fused multiply-add, every branch computed and
