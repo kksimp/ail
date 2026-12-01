@@ -202,7 +202,8 @@ pub fn open_decoder(
 
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
-## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6).
+## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6) the norm folded into a
+## product (7 to 9) and the attention's sum folded into the output projection (10).
 fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
@@ -216,6 +217,13 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
             ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h", sh.0, sh.1, 1)?)
         for e in ["rms_h", "swiglu_h", "attn_sum_h"]
             ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
+        # The norm folded into the product (`Decoder.norm_product`): the q, k, v shape, then the gate and up product with 8 and
+        # with 4 SIMD groups a threadgroup.
+        q := gemv_shape(0, true)
+        ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_rms", q.0, q.1, 1)?)
+        ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_rms", 4, 8, 1)?)
+        ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_rms", 4, 4, 1)?)
+        ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_asum", 4, 8, 1)?)
     ps
 
 ## (rows a SIMD group, SIMD groups a threadgroup) of a product class: 0 the q, k, v and o products, 1 the stacked gate and up, 2 the
@@ -382,10 +390,41 @@ CHUNK_LAYERS := 2
 fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
     self.jobs_with(pos, 0)
 
-## `jobs` with the option of `Decoder.step_with` that changes the plan, `STEP_BIG_CHUNKS`.
+## RMSNorm of `x` by `nw` and the product of `m` by it into `out`, in one dispatch (`gemv_u4h_rms`, half-precision activations):
+## the bits of `norm` then `product`. `pipe` is the pipeline (7 to 9 of `gemv`), `rps` and `nsg` its shape.
+fn Decoder.norm_product(
+    self,
+    x gpu.Buffer,
+    nw gpu.Buffer,
+    m QMat,
+    out gpu.Buffer,
+    pipe int,
+    rps int,
+    nsg int,
+) gpu.Job
+    c := self.cfg
+    assert(
+        m.cols <= 2048 and m.cols == c.dim,
+        "std.gpu.52: the folded norm takes rows of the model's width, at most 2048",
+    )
+    per := rps * nsg
+    gpu.Job(
+        p: self.gemv[pipe],
+        bufs: [m.w, x, m.sc, m.bi, out, out, nw],
+        consts: [m.rows, m.cols / c.group, m.cols / 2, c.sfmt, 0, decode.f32_bits(c.eps.to_f32())],
+        n: (m.rows + per - 1) / per * 32 * nsg,
+        tg: 32 * nsg,
+    )
+
+## `jobs` with the options of `Decoder.step_with` that change the plan: `STEP_BIG_CHUNKS`, `STEP_RMS_QKV`, `STEP_RMS_GU`,
+## `STEP_RMS_GU4`, `STEP_ASUM_O`.
 fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     c := self.cfg
     big := opts / STEP_BIG_CHUNKS % 2 == 1
+    rms_qkv := c.planes < 0 and opts / STEP_RMS_QKV % 2 == 1
+    rms_gu := c.planes < 0 and (opts / STEP_RMS_GU % 2 == 1 or opts / STEP_RMS_GU4 % 2 == 1)
+    gu_pipe := if opts / STEP_RMS_GU % 2 == 1 then 8 else 9
+    asum_o := c.planes < 0 and opts / STEP_ASUM_O % 2 == 1
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -396,8 +435,12 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         vc := self.vcs[li]
         pa := self.pa
         pb := self.pb
-        jobs.push(self.norm(self.x, l.ln1, pa))
-        jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
+        if rms_qkv
+            sh := gemv_shape(0, true)
+            jobs.push(self.norm_product(self.x, l.ln1, l.qkv, self.qkv, 7, sh.0, sh.1))
+        else
+            jobs.push(self.norm(self.x, l.ln1, pa))
+            jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
         jobs.push(self.k32.rope_qkv(
             self.qkv,
             self.cs,
@@ -427,10 +470,34 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         )
         jobs.push(self.k32.attn_softmax16(self.scratch, n, c.nh, c.hd, c.maxn))
         jobs.push(self.k32.attn_blocks(vc, self.scratch, n, c.nh, c.nkv, c.hd, c.maxn))
-        jobs.push(self.attn_out(pa, n))
-        jobs.push(self.product(l.o, pa, self.x2, self.x, true))
-        jobs.push(self.norm(self.x2, l.ln2, pa))
-        jobs.push(self.product(l.gu, pa, self.gu, self.gu, false))
+        if asum_o
+            assert(
+                c.nh * c.hd == c.dim and c.dim <= 2048,
+                "std.gpu.52: the folded sum takes heads * hd == dim, at most 2048",
+            )
+            jobs.push(gpu.Job(
+                p: self.gemv[10],
+                bufs: [l.o.w, self.scratch, l.o.sc, l.o.bi, self.x, self.x2],
+                consts: [l.o.rows, l.o.cols / c.group, l.o.cols / 2, c.sfmt, 1, n, c.hd, c.maxn],
+                n: (l.o.rows + 31) / 32 * 256,
+                tg: 256,
+            ))
+        else
+            jobs.push(self.attn_out(pa, n))
+            jobs.push(self.product(l.o, pa, self.x2, self.x, true))
+        if rms_gu
+            jobs.push(self.norm_product(
+                self.x2,
+                l.ln2,
+                l.gu,
+                self.gu,
+                gu_pipe,
+                4,
+                if gu_pipe == 8 then 8 else 4,
+            ))
+        else
+            jobs.push(self.norm(self.x2, l.ln2, pa))
+            jobs.push(self.product(l.gu, pa, self.gu, self.gu, false))
         jobs.push(self.swiglu_out(pb))
         jobs.push(self.product(l.down, pb, self.x, self.x2, true))
         # A command buffer of two layers is committed as soon as it is encoded (std.gpu.50): the device runs it while the CPU
@@ -467,6 +534,16 @@ pub STEP_SPLIT_FIRST := 16
 ## a buffer: fewer gaps between buffers, now that encoding runs well ahead of the device.
 pub STEP_BIG_CHUNKS := 32
 BIG_CHUNK_LAYERS := 9
+
+## RMSNorm folded into the product after it (options of `Decoder.step_with`, half-precision activations): before the q, k, v
+## product; before the gate and up product with 8 SIMD groups a threadgroup, or with 4. The bits are those without them.
+pub STEP_RMS_QKV := 64
+pub STEP_RMS_GU := 128
+pub STEP_RMS_GU4 := 256
+
+## The attention's sum folded into the output projection (an option of `Decoder.step_with`, half-precision activations): the
+## bits are those without it.
+pub STEP_ASUM_O := 512
 
 ## The options of `Decoder.step` (ADR 1454): big command buffers and a spin on the last one. M2, position 255, half activations,
 ## 25 interleaved steps: 14.40 ms median with none, 13.85 with the two (13.98 with `STEP_SPLIT_FIRST` too).
