@@ -2780,6 +2780,26 @@ fn main()
     print(time.since_ms(wall) >= 50)      # true
 ```
 
+**std.time.6** — *(experimental)* `voluntary_switches() int?` and `involuntary_switches() int?` are the number of
+times the process's threads gave up the processor by waiting (a sleep, a blocked read, a lock) and the number of times the
+system took it away (the time slice ran out, or a thread of higher priority woke). Both only grow. A program that sleeps
+or waits a lot shows many voluntary switches; one that competes for cores shows involuntary ones. They read
+`ru_nvcsw` and `ru_nivcsw` of `getrusage(RUSAGE_SELF)` on Linux and macOS and are `none` on Windows, which keeps no such count. They need the `clock`
+capability, are not stubbed by `test.clock`, and under record and replay are recorded values. *(ADR 1429)*
+
+```ail rules=std.time.6
+use std.time
+
+fn main()
+    before := time.voluntary_switches() else return
+    time.sleep_ms(10)
+    time.sleep_ms(10)
+    after := time.voluntary_switches() else return
+    print(after - before >= 2)            # true
+    involuntary := time.involuntary_switches() else 0
+    print(involuntary >= 0)               # true
+```
+
 ## Calendar: `std.time.date`
 
 A standard module written in AIL (`use std.time.date`, ADR 0447). A

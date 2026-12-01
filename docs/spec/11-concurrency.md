@@ -991,6 +991,32 @@ fn main()
     print(out)                                # [0, 1, 4, 9] on every machine
 ```
 
+**conc.par.27** — On a machine that reports fast and slow cores (`conc.par.26`; macOS with
+`AIL_PAR_WIDE` unset, or any system with `AIL_PAR_WIDE=1`), with `AIL_THREADS` unset and
+`task.set_threads` never called, the pool is the fast cores (`conc.par.24`) and a long region
+may also use the slow ones. A region whose estimated work is about a millisecond or more
+learns, for its site, whether that is faster: after a warm-up it is timed three times on the fast
+cores and three times on every core, runs on every core only when the best time is at least 10%
+under the fast cores' best, and is tried again every 512 runs. A region of about 30 ms or more
+goes onto every core on its first run. The slow cores' workers take work only while such a
+region runs, and on macOS ask for a lower quality-of-service class. `task.threads()` stays the
+fast-core count. `AIL_PAR_WIDE=0` keeps the fast cores alone. Only the time of a region can
+change (`conc.par.1`). *(ADR 1435)*
+
+```ail rules=conc.par.27
+fn main()
+    mut out := [0 for _ in 0..200000]
+    par for i in 0..200000
+        mut a := 0
+        for k in 0..50
+            a += (i + k) % 7
+        out[i] = a
+    mut total := 0
+    for v in out
+        total += v
+    print(total)
+```
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next
