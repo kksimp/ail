@@ -102,23 +102,27 @@ fn sys_mmap_lazy(n int) int
 ## stack check compares the stack pointer with one limit, the main stack's, so a worker's call
 ## reaches the check's slow path only when its stack lies below it (err.trap.1, #1741). The system
 ## may place a large mapping above the main stack, and the heap's reservation takes the gap below
-## it, so the region is taken first, with hints that end at least 1 GiB (the most `stack_use`
-## counts) under `argv`. No hint that works leaves `STACKS` 0, and `task_init` maps it as before.
-fn stacks_reserve(argv int)
+## it, so the region is taken first. Hints walk down from the main limit (`argv` less the stack
+## size `stack_use` counts, read with `buf`, 16 bytes) in 128 MiB steps to the 4 GiB the zero page
+## ends at. No hint that works leaves `STACKS` 0, and `pool` maps it as before.
+fn stacks_reserve(argv int, buf int)
     if target() != 2
         return
+    syscall(194, 3, buf, 0, 0, 0, 0)
+    mut size := load64(buf)
+    if size <= 0 or size > 1073741824
+        size = STACK_DEFAULT
+    lim := argv - (if size > 2 * STACK_RESERVE then size - STACK_RESERVE else size / 2)
     n := (MAXW + 1) * STACK_SZ
-    mut hint := (argv - 1073741824 - n) / STACK_SZ * STACK_SZ
-    mut tries := 0
-    while tries < 6 and hint > 4294967296
+    mut hint := (lim - n) / STACK_SZ * STACK_SZ
+    while hint > 4294967296
         got := syscall(197, hint, n, 3, 4098, -1, 0)
-        if got >= 0 and got + n <= argv - 1073741824
+        if got >= 0 and got + n <= lim
             store64(global(STACKS), (got + STACK_SZ - 1) / STACK_SZ * STACK_SZ)
             return
         if got >= 0
             syscall(73, got, n, 0, 0, 0, 0)
-        hint -= n
-        tries += 1
+        hint -= 134217728
 
 # ---- locks and threads (ADR 0599, 0600) ----
 
@@ -302,9 +306,9 @@ fn out_unlock()
 fn init(argc int, argv int)
     store64(global(ARGC), argc)
     store64(global(ARGV), argv)
-    stacks_reserve(argv)
     store64(global(OUT_BUF), sys_mmap(OUT_CAP))
     store64(global(OUT_LEN), 0)
+    stacks_reserve(argv, load64(global(OUT_BUF)))
     heap_init(argv)
     box_init()
     # Windows has no argument vector on entry: read the command line.
