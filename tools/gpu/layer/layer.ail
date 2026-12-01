@@ -1779,6 +1779,22 @@ fn token_bench(pos int, layers int, variant str, tpr int) !
     t2 := best_of(dev, twice)?
     t4 := best_of(dev, four)?
     print("  probe: two tokens in one command buffer {ms(t2)} ms, four {ms(t4)} ms ({ms((t4 - t2) / 2)} ms a token more)")
+    # (3) The token as several command buffers, each committed as soon as it is encoded (`Device.run_chunks`): the device
+    # runs one while the CPU encodes the next, so the encoding of all but the first hides behind the kernels.
+    for per in [12, 24, 48, 96, 339]
+        mut chunks := List[List[gpu.Job]]()
+        mut at := 0
+        while at < ld.jobs.len()
+            chunks.push([ld.jobs[k] for k in at..(at + per).min(ld.jobs.len())])
+            at += per
+        mut best := 1000000000000
+        for _r in 0..5
+            t3 := time.mono_ns()
+            dev.run_chunks(chunks)?
+            best = best.min(time.mono_ns() - t3)
+            if tokb.read_i32(1) != [tk.tok]
+                print("  chunked: token {tokb.read_i32(1)} and not {tk.tok}")
+        print("  probe: {chunks.len()} command buffers of {per} dispatches {ms(best)} ms ({(1000000000.0 / best.to_float()):.1} tokens a second)")
     dev.run_all(ld.jobs)?
     mut labels := List[str]()
     mut cost := Map[str, int]()

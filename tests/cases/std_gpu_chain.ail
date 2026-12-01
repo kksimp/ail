@@ -1,5 +1,6 @@
 ## std.gpu.7: jobs chained in one `run_all` (one command buffer, one encoder) each see what the ones before wrote: 40
-## increments of one buffer in one batch give 40. Prints `gpu chain ok` on every host: where there is no Metal it stops there.
+## increments of one buffer in one batch give 40. std.gpu.50: the same 40 split over `run_chunks` (a command buffer a chunk)
+## give 40 more. Prints `gpu chain ok` on every host: where there is no Metal it stops there.
 use std.gpu
 
 fn main() ! gpu.GpuError
@@ -17,4 +18,12 @@ fn main() ! gpu.GpuError
     for i in 0..4096
         assert(got[i] == 40, "a chained dispatch did not see the one before at {i}: {got[i]}")
     dev.run_all([])?
+    mut chunks := List[List[gpu.Job]]()
+    for c in 0..4
+        chunks.push(jobs[c * 10..c * 10 + 10])
+    dev.run_chunks(chunks)?
+    got2 := a.read_i32(4096)
+    for i in 0..4096
+        assert(got2[i] == 80, "a chunk did not see the chunk before at {i}: {got2[i]}")
+    dev.run_chunks([])?
     print("gpu chain ok")

@@ -1,0 +1,44 @@
+# The symbol decoder of std.image.av1 (8.2) on streams written by the encoder of
+# tools/avif/symbol_fixtures.py, which follows the specification's decoding process; the
+# expected output is the symbols the encoder was given. 3000 symbols from four default CDF
+# tables (so every adaptation path runs), booleans and 8-bit literals, adaptive and static.
+use std.image.av1
+use std.image.av1tab
+
+fn run(file str, update bool, ops List[str])
+    data := fs.read_bytes("tests/data/av1/{file}.bin") else b""
+    mut s := av1.symbols(data, 0, data.len(), update)
+    mut cdfs := [
+        av1tab.default_skip_cdf(),
+        av1tab.default_intra_frame_y_mode_cdf(),
+        av1tab.default_coeff_base_cdf(),
+        av1tab.default_eob_pt_16_cdf(),
+    ]
+    sizes := [2, 13, 4, 5]
+    mut res := List[int]()
+    for line in ops
+        parts := line.split(" ")
+        kind := parts[0].to_int() else 0
+        row := parts[1].to_int() else 0
+        if kind < 4
+            n := sizes[kind]
+            res.push(s.symbol(mut cdfs[kind], row * (n + 1), n))
+        elif kind == 4
+            res.push(s.bool())
+        else
+            res.push(s.literal(8))
+    mut sum := 0
+    for x in res
+        sum += x
+    print("{if update then "adaptive" else "static"} {res.len()} {sum}")
+    print(res.slice(0, 40).join(" "))
+    print(res.slice(res.len() - 40, res.len()).join(" "))
+
+fn main()
+    text := fs.read_text("tests/data/av1/symbols.ops") else ""
+    mut ops := List[str]()
+    for line in text.split("\n")
+        if line != ""
+            ops.push(line)
+    run("symbols", true, ops)
+    run("symbols_static", false, ops)
