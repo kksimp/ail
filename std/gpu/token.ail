@@ -678,12 +678,12 @@ pub STEP_ARGMAX := 128
 ## 2048, `hd` dividing 512): three dispatches fewer a layer, the sums in the GPU's own order (not the bits of the four jobs).
 pub STEP_ATTN1 := 256
 
-## The options of `Decoder.step` (ADR 1454): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
+## The options of `Decoder.step` (ADR 1456): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register and a head's attention in one job. M2, position 255, half activations, 25
 ## interleaved steps: 14.28 ms median with none, 13.80 with the first two, 13.22 with four, 12.98 with the five.
 pub STEP_DEFAULT := STEP_BIG_CHUNKS + gpu.ENC_SPIN + STEP_ASUM4 + STEP_ARGMAX + STEP_ATTN1
 
-## `step` with the options `opts` (experimental, for tuning, ADR 1454): the `gpu.ENC_*` encodings of `Device.run_chunks_with` and
+## `step` with the options `opts` (experimental, for tuning, ADR 1456): the `gpu.ENC_*` encodings of `Device.run_chunks_with` and
 ## the `STEP_*` options; 0 is the plan of two layers a buffer, encoded serially and waited. Every option but `gpu.ENC_NO_BARRIER`
 ## gives the bits of every other.
 pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuError
@@ -872,7 +872,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         cx: dev.buffer(4 * nmax * (big / c.group))?,
         sums: dev.buffer(4 * gu_sums.max(head_sums))?,
         hs: dev.buffer(4 * c.vocab)?,
-        hsb: dev.buffer(4 * (gu_sums.max(head_sums) / (groups * c.planes) + 256))?,
+        hsb: dev.buffer(4 * (gu_sums.max(head_sums) / (groups * prefill_planes(c)) + 256))?,
         cand: dev.buffer(8 * nmax * (c.vocab / 32 + 1))?,
         btoks: dev.buffer(4 * nmax)?,
         ctoks: toks,
