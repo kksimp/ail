@@ -1,0 +1,63 @@
+## What a dispatch costs on the device, apart from any work (tools/gpu/dispatch/run.sh). One command buffer and one wait per
+## run, as `Device.run_all` does for a decode token. Prints microseconds a dispatch for: kernels that do nothing, one
+## threadgroup or many; small chained kernels (each reads what the one before wrote); the same with a long run.
+use std.gpu
+use std.time
+
+fn source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void nop(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) \{}",
+        "kernel void chain(device const float *a [[buffer(0)]], device float *b [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    b[i] = a[i] + 1.0f;",
+        "}",
+        "kernel void work(device const float *a [[buffer(0)]], device float *b [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    float s = a[i];",
+        "    for (int k = 0; k < 64; k++) s = s * 0.999f + 0.001f;",
+        "    b[i] = s;",
+        "}",
+    ]
+    lines.join("\n")
+
+fn time_run(dev gpu.Device, jobs List[gpu.Job]) float ! gpu.GpuError
+    dev.run_all(jobs)?
+    mut best := 1.0e30
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        t := (time.mono_ns() - t0).to_float() / 1000.0
+        if t < best
+            best = t
+    best
+
+fn report(
+    dev gpu.Device,
+    label str,
+    p gpu.Pipeline,
+    bufs List[gpu.Buffer],
+    n int,
+    tg int,
+) ! gpu.GpuError
+    for count in [100, 339, 1000]
+        jobs := [gpu.Job(p: p, bufs: bufs, consts: [], n: n, tg: tg) for _k in 0..count]
+        us := time_run(dev, jobs)?
+        print("{label}: {count} dispatches {us} us, {us / count.to_float()} us a dispatch")
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no Metal here")
+        return
+    lib := dev.library(source())?
+    nop := lib.pipeline(dev, "nop")?
+    chain := lib.pipeline(dev, "chain")?
+    work := lib.pipeline(dev, "work")?
+    a := dev.buffer(4 * 65536)?
+    b := dev.buffer(4 * 65536)?
+    print("{dev.name()}")
+    report(dev, "nop, 1 threadgroup of 32", nop, [a], 32, 32)?
+    report(dev, "nop, 64 threadgroups of 64", nop, [a], 4096, 64)?
+    report(dev, "nop, 1024 threadgroups of 64", nop, [a], 65536, 64)?
+    report(dev, "chain, 64 threadgroups of 64, one buffer pair", chain, [a, b], 4096, 64)?
+    report(dev, "chain, 1024 threadgroups of 64, one buffer pair", chain, [a, b], 65536, 64)?
+    report(dev, "work (64 fma a thread), 256 threadgroups of 64", work, [a, b], 16384, 64)?
