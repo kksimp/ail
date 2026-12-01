@@ -35,7 +35,7 @@ The full set of import paths, which the compiler's module list
 | `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
-| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
 compile-time error that lists the modules. *(ADR 0157, ADR 1126)*
@@ -49,7 +49,7 @@ its signatures.
 **Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
 and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
 `std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
-`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.graphql`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
@@ -96,6 +96,7 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `stats` | mean, median, stdev, percentile, histogram | [std-stats.md](std-stats.md) |
 | `throttle` | token bucket, sliding-window limiter, paced channels | [std-throttle.md](std-throttle.md) |
 | `pick` | run the fastest of several equal forms, timed per site | [std-pick.md](std-pick.md) |
+| `font` | read fonts (TrueType, OpenType metrics, collections, WOFF 1): cmap, advances, kerning, names, variable axes | [std-font.md](std-font.md) |
 | `bitset`, `bloom` | dense bit sets, Bloom filters | [std-bitset.md](std-bitset.md), [std-bloom.md](std-bloom.md) |
 | `encoding` | WHATWG text encodings: decode and encode Shift_JIS, GBK, Big5, EUC-JP, EUC-KR, ISO-8859-x, windows-125x, UTF-16; streaming decoder | [std-encoding.md](std-encoding.md) |
 | `jobs` | background job queue: workers, priorities, delays, retries, recurring jobs | [std-jobs.md](std-jobs.md) |
@@ -145,7 +146,7 @@ imports something else under it. A local with the name hides the module to
 the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
 not in the index (`std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
-`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`,
+`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gpu.token`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
@@ -2777,6 +2778,26 @@ fn main()
     wall := time.mono_ns()
     time.sleep_ms(50)
     print(time.since_ms(wall) >= 50)      # true
+```
+
+**std.time.6** — *(experimental)* `voluntary_switches() int?` and `involuntary_switches() int?` are the number of
+times the process's threads gave up the processor by waiting (a sleep, a blocked read, a lock) and the number of times the
+system took it away (the time slice ran out, or a thread of higher priority woke). Both only grow. A program that sleeps
+or waits a lot shows many voluntary switches; one that competes for cores shows involuntary ones. They read
+`ru_nvcsw` and `ru_nivcsw` of `getrusage(RUSAGE_SELF)` on Linux and macOS and are `none` on Windows, which keeps no such count. They need the `clock`
+capability, are not stubbed by `test.clock`, and under record and replay are recorded values. *(ADR 1429)*
+
+```ail rules=std.time.6
+use std.time
+
+fn main()
+    before := time.voluntary_switches() else return
+    time.sleep_ms(10)
+    time.sleep_ms(10)
+    after := time.voluntary_switches() else return
+    print(after - before >= 2)            # true
+    involuntary := time.involuntary_switches() else 0
+    print(involuntary >= 0)               # true
 ```
 
 ## Calendar: `std.time.date`

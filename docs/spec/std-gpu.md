@@ -343,9 +343,9 @@ other (a row's number does not depend on the other rows). Two kernels of `layer.
 `Ops32.attn_fast` reads q at its start. Five more jobs fuse neighbours with the same expressions, so the bits are those of
 the separate jobs. The three that pack write a digit plane a buffer (`x0`, `x1`, `x2`: byte `c` of plane `p` is digit `p` of
 column `c` in the order of `std.gpu.20`), the form the fused product of `std.gpu.37` reads:
-`k32.rms_pack(x, w, x0, x1, x2, sx, xs, n, eps, mode, group, planes)` is `Ops32.rms` in `mode` then the packing of its
-output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, n, group, planes)` is `swiglu_at` then the packing;
-`k32.attn_sum_pack(scratch, x0, x1, x2, sx, xs, n, heads, hd, maxn, group, planes)` replaces the last job of
+`k32.rms_pack(x, w, x0, x1, x2, sx, xs, cx, n, eps, mode, group, planes, mid)` is `Ops32.rms` in `mode` then the packing of its
+output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, cx, n, group, planes, mid)` is `swiglu_at` then the packing;
+`k32.attn_sum_pack(scratch, x0, x1, x2, sx, xs, cx, n, heads, hd, maxn, group, planes, mid)` replaces the last job of
 `Ops32.attn_fast` and packs the attention's output.
 `k32.fold_rows(sums, sc, bi, sx, xs, bias, res, out, rows, groups, planes, has_bias, has_res)` is mode 0 of `Ops32.fold`,
 then `+ bias[row]` and `res[row] +` where asked.
@@ -447,13 +447,13 @@ kernels add a token to the grid and to the offsets and change no operation. A ca
 cache the decode step fills when it is run on the same tokens one at a time. `Prefill32.rms(x, w, y, n, eps_bits, mode, base,
 ntok)` is `Ops32.rms` of tokens `base .. base + ntok - 1`, in and out at the token's row. *(ADR 1370)*
 
-**std.gpu.28** — `Prefill32.pack(x, xt, sx, xs, cols, group, ntok, tok0, planes)` packs rows `tok0 ..` of `x` for one product of
+**std.gpu.28** — `Prefill32.pack(x, xt, sx, xs, cx, cols, group, ntok, tok0, planes, mid)` packs rows `tok0 ..` of `x` for one product of
 `planes * ntok` lanes of the integer kernel (`block_u4i8` on the device, `tw = planes * ntok`): the expressions of
 `Kernels32.pack` (`planes` 3) or of `planes` 1 of std.gpu.21 (one digit from -127 to 127, the scale the group's largest
 magnitude over 127). The digits of token `t`, plane `p`, are lane `p * ntok + t` (plane-major), 4 inputs a lane word as in
-the one-token layout; `sx` and `xs` hold `cols / group` numbers a token, token-major. *(ADR 1370)*
+the one-token layout; `sx` and `xs` hold `cols / group` numbers a token, token-major. With `planes` 1 it also writes `cx` (`cols / group` a token) as std.gpu.44 gives it; with 3, `cx` is not written. *(ADR 1370, ADR 1427)*
 
-**std.gpu.29** — `Prefill32.fold(sums, sc, bi, sx, xs, bias, out, groups, ntok, rows, hasb, sfmt, planes)` is `Ops32.fold` mode 0 for
+**std.gpu.29** — `Prefill32.fold(sums, sc, bi, sx, xs, cx, bias, out, groups, ntok, rows, hasb, sfmt, planes, mid)` is `Ops32.fold` mode 0 (with `planes` 1, mode 1 with `cx` of std.gpu.44) for
 the sums of such a product, the groups added in order from 0.0, then the bias (`hasb` 1) as `Ops32.add` adds it; `out[t * rows + row]`.
 The weights are read once for all `ntok` tokens, which is what prefill gains over decoding the tokens one at a time. *(ADR 1370)*
 
@@ -546,3 +546,86 @@ the in-order sum, and `dot32`, the attention's weighted sum and the packing's su
 (terms in device or threadgroup memory, any length), `E32Acc` (a thread adding terms as it makes them) and `rms32_k`, all one bit
 pattern; `decode.tree32(xs List[f32]) f32` is the CPU definition, the same padding and pairs, which a program and the cloud replay
 (`tools/gpu/layer/replay.cpp`) check the device kernels against. *(ADR 1419)*
+
+**std.gpu.44** — *(experimental)* The one-digit packing of the f32 profile has the rounding correction of 8-bit activations. With
+`planes` 1 the three packing jobs of `std.gpu.21` (`rms_pack`, `swiglu_pack`, `attn_sum_pack`) write, besides the digits, `sx[g]` (the
+group's largest magnitude over 127, or 1.0) and `xs[g]` (the inputs' sum in order), `cx[g] = mid * (xs[g] - sx[g] * float(d))` with `d`
+the integer sum of the group's digits and `mid` the middle weight (7.5 for 4-bit MLX; an `f32` argument), each operation one `f32`
+operation. What rounding took from the group is `sum(x) - sx * d`; the correction gives it back at the middle weight, so a
+product's term in mode 1 of `fold32_term`, `s * (sx * v + cx) + b * xs`, is the 4-bit product of the unrounded inputs but for
+each input's rounding error times its weight's distance from the middle. With `planes` 3 `cx` is not written and `mid` not read.
+The one-digit mode is opt-in; three digits stay the exact one. The batched prefill packing (`pack_tok`) writes it too and its fold uses it. *(ADR 1427)*
+
+## The on-device decoder (`std.gpu.token`)
+
+**std.gpu.45** — *(experimental)* `token.upload_qmat(dev, cols, parts)` makes a `QMat` of `cols` columns from `QPart`s stacked
+row after row (the q, k and v of a layer; the gate and up): the packed 4-bit weights (`cols / 2` bytes a row), the scales and
+the biases of the groups (`rows * cols / group` two-byte numbers each, half precision or bfloat16 as the model's `sfmt` says), and
+the bias of the output where any part has one (a part without one adds zero). `token.upload_f32(dev, xs)` is a buffer of `f32`
+numbers (the norm weights). The bytes are copied once, at upload. *(ADR 1438)*
+
+**std.gpu.46** — *(experimental)* `token.open_decoder(dev, cfg, layers, lnf, head)` compiles the kernels of the f32 profile and
+makes the key and value caches (`cfg.maxn` positions of half-precision numbers a layer) and the scratch of a model of
+`cfg.layers` layers; `cfg.dim` and `cfg.ffn` are multiples of `cfg.group`, `cfg.hd` of 4, `cfg.planes` is 1 or 3.
+`Decoder.step(x, pos)` writes the `dim` numbers `x` (the embedded input) and the rotation tables of `pos`, runs every layer, the
+final norm, the head and the argmax with one `Device.run_all` (one command buffer, one wait) and reads back four bytes: the
+chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. *(ADR 1438)*
+
+**std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
+in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups, 16
+threads and 2 rows for a longer one, reading the scales and biases in the model's format (`cfg.sfmt`). The output projection
+and the down projection add the residual in the same job. *(ADR 1438)*
+
+**std.gpu.48** — *(experimental)* `Decoder.read_logits()` reads the `vocab` logits of the last `step` as `f32` values; a program
+that only wants the token never reads them. *(ADR 1438)*
+
+**std.gpu.49** — *(experimental)* A token's numbers are those of the f32 profile in its fused form: RMSNorm in mode 1 (std.gpu.43),
+the weights of the attention by `attn_softmax16`, device trees for every row sum (std.gpu.43), and with `planes` 1 the one-digit
+packing with its correction (std.gpu.44). The CPU reference is `tlayer_cpu` of tools/gpu/layer/layer.ail, with which
+`tools/gpu/layer/run.sh decoder` compares the logits and token of every position of a small model, bit for bit, on Metal. *(ADR 1438)*
+
+```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49 norun
+use std.gpu
+use std.gpu.token
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    cfg := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 1,
+        vocab: 100,
+        group: 32,
+        maxn: 16,
+        planes: 3,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    part := |rows int, cols int, bias bool| token.QPart(
+        rows: rows,
+        w: bytes.from_list([(i * 37 % 256).to_u8() for i in 0..rows * cols / 2]),
+        sc: bytes.from_list([if i % 2 == 1 then 0x20.to_u8() else 0.to_u8() for i in 0..rows * cols / 32 * 2]),
+        bi: bytes.from_list([0.to_u8() for _i in 0..rows * cols / 32 * 2]),
+        bias: if bias then [0.0 for _r in 0..rows] else [],
+    )
+    qm := |rows int, cols int, bias bool| token.upload_qmat(dev, cols, [part(rows, cols, bias)])
+    layer := token.TokenLayer(
+        qkv: qm(128, 64, true)?,
+        o: qm(64, 64, false)?,
+        gu: qm(256, 64, false)?,
+        down: qm(64, 128, false)?,
+        ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+    )
+    d := token.open_decoder(dev, cfg, [layer], token.upload_f32(dev, [1.0 for _i in 0..64])?, qm(100, 64, false)?)?
+    t := d.step([0.5 for _i in 0..64], 0)?
+    n := d.read_logits()?.len()
+    print("{t} {n}")
+```

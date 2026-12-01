@@ -47,12 +47,14 @@ kernel void pack_tok_f32(
     device uchar *xt [[buffer(1)]],
     device float *sx [[buffer(2)]],
     device float *xs [[buffer(3)]],
-    constant int &group [[buffer(4)]],
-    constant int &lim [[buffer(5)]],
-    constant int &cols [[buffer(6)]],
-    constant int &ntok [[buffer(7)]],
-    constant int &tok0 [[buffer(8)]],
-    constant int &planes [[buffer(9)]],
+    device float *cx [[buffer(4)]],
+    constant int &group [[buffer(5)]],
+    constant int &lim [[buffer(6)]],
+    constant int &cols [[buffer(7)]],
+    constant int &ntok [[buffer(8)]],
+    constant int &tok0 [[buffer(9)]],
+    constant int &planes [[buffer(10)]],
+    constant int &mid_bits [[buffer(11)]],
     OPS_ARGS)
 {
     int groups = cols / group;
@@ -78,12 +80,14 @@ kernel void pack_tok_f32(
     sx[t * groups + g] = s;
     xs[t * groups + g] = sum;
     int half_ = group / 2;
+    int si = 0;
     for (int j = 0; j < group; j++) {
         float v = xr[g0 + j] * inv;
         int xi = int(v);
         float d = v - float(xi);
         if (d >= 0.5f) xi = xi + 1;
         else if (d <= -0.5f) xi = xi - 1;
+        si += xi;
         int c = g0 + (j % 2) * half_ + j / 2;
         int at = ((c / 4) * tw + t) * 4 + c % 4;
         if (planes == 1) {
@@ -98,6 +102,8 @@ kernel void pack_tok_f32(
             xt[at + 8 * ntok] = uchar(d2 & 255);
         }
     }
+    // The rounding correction of one digit (std.gpu.44): what the digits' rounding took, given back at the middle weight.
+    if (planes == 1) cx[t * groups + g] = as_type<float>(mid_bits) * (sum - s * float(si));
 }
 
 // ---- std.gpu.29: the finished floats of a product of `ntok` tokens from the sums of `u4i8` with `planes * ntok` lanes: `fold_f32`
@@ -110,14 +116,16 @@ kernel void fold_tok_f32(
     device const ushort *bi [[buffer(2)]],
     device const float *sx [[buffer(3)]],
     device const float *xs [[buffer(4)]],
-    device const float *bias [[buffer(5)]],
-    device float *out [[buffer(6)]],
-    constant int &groups [[buffer(7)]],
-    constant int &ntok [[buffer(8)]],
-    constant int &rows [[buffer(9)]],
-    constant int &hasb [[buffer(10)]],
-    constant int &sfmt [[buffer(11)]],
-    constant int &planes [[buffer(12)]],
+    device const float *cx [[buffer(5)]],
+    device const float *bias [[buffer(6)]],
+    device float *out [[buffer(7)]],
+    constant int &groups [[buffer(8)]],
+    constant int &ntok [[buffer(9)]],
+    constant int &rows [[buffer(10)]],
+    constant int &hasb [[buffer(11)]],
+    constant int &sfmt [[buffer(12)]],
+    constant int &planes [[buffer(13)]],
+    constant int &mid_bits [[buffer(14)]],
     OPS_ARGS)
 {
     int lane = int(i) % ntok;
@@ -134,8 +142,8 @@ kernel void fold_tok_f32(
         long v = long(sums[at]);
         if (planes == 3) v += 256 * long(sums[ntok + at]) + 65536 * long(sums[2 * ntok + at]);
         float fv = float(v);
-        // One digit is mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with the correction `cx` 0 (fold32.h).
-        float term = planes == 1 ? s * (sxg * fv + 0.0f) + b * xs[lane * groups + g] : s * sxg * fv + b * xs[lane * groups + g];
+        // One digit is mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with the packing's correction `cx` (std.gpu.44).
+        float term = planes == 1 ? s * (sxg * fv + cx[lane * groups + g]) + b * xs[lane * groups + g] : s * sxg * fv + b * xs[lane * groups + g];
         e32_acc_push(acc, term);
     }
     float total = e32_acc_done(acc);

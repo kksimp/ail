@@ -1,0 +1,61 @@
+## The byte kernels of the vector pass (native.vec.9, ADR 1426): `rt.vec_dot_u8u8(p, q, n)` and `rt.vec_sum_u8(p, n)` of
+## compiler/rt/native/bsum.ail, whose AIL bodies are their definitions. They use ymm0 to ymm3 only.
+use codegen
+
+pub fn is_bsum_kernel(name str) bool
+    name == "rt.vec_dot_u8u8" or name == "rt.vec_sum_u8"
+
+pub fn gen_bsum_kernel(mut a Asm, name str)
+    if name == "rt.vec_dot_u8u8"
+        bsum_dot(mut a)
+    else
+        bsum_sum(mut a)
+
+## `rt.vec_dot_u8u8`: as `kernel_dot_i8` with both operands zero-extended (`vpmovzxbw`); a pair of products is under 2^17, so
+## the doubleword lanes stay under 2^31 for 2^18 bytes. rdi = p, rsi = q, rdx = n; the sum returns in rax.
+fn bsum_dot(mut a Asm)
+    a.vpd_rrr(87, 0, 0, 0)
+    a.vpd_rrr(87, 1, 1, 1)
+    top := a.label()
+    a.bind(top)
+    for k in 0..2
+        a.vpmovzxbw_rm(2, at(RDI, 16 * k))
+        a.vpmovzxbw_rm(3, at(RSI, 16 * k))
+        a.vpmaddwd_rrr(2, 2, 3)
+        a.vpaddd_rrr(k, k, 2)
+    a.alu_ri("add", RDI, 32)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("sub", RDX, 32)
+    a.jcc(CC_NE, top)
+    a.vpaddd_rrr(0, 0, 1)
+    a.vextracti128_hi(3, 0)
+    a.vpmovsxdq(2, 0)
+    a.vpmovsxdq(3, 3)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vextracti128_hi(3, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vpunpckhqdq_rrr(3, 2, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vmovq_rx(RAX, 2)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_sum_u8`: `vpsadbw` against zero sums every eight bytes into a quadword lane of ymm0, 32 bytes a step. rdi = p,
+## rsi = n; the sum returns in rax.
+fn bsum_sum(mut a Asm)
+    a.vpd_rrr(87, 0, 0, 0)
+    a.vpd_rrr(87, 1, 1, 1)
+    top := a.label()
+    a.bind(top)
+    a.vpsadbw_m(1, 2, 1, at(RDI, 0))
+    a.vpaddq_rrr(0, 0, 2)
+    a.alu_ri("add", RDI, 32)
+    a.alu_ri("sub", RSI, 32)
+    a.jcc(CC_NE, top)
+    a.vextracti128_hi(3, 0)
+    a.vpaddq_rrr(2, 0, 3)
+    a.vpunpckhqdq_rrr(3, 2, 2)
+    a.vpaddq_rrr(2, 2, 3)
+    a.vmovq_rx(RAX, 2)
+    a.vzeroupper()
+    a.ret()

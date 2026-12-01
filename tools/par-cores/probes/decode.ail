@@ -1,0 +1,27 @@
+# The shape of a decoded token: 169 regions of 128 small tasks, each reading its own 8 KB of a
+# 64 MB table, 20 tokens in a row. A region is about 100 us at 4 threads. Prints a checksum, then
+# the milliseconds of the token loop on standard error (the table is built before the clock starts).
+use std.time
+
+fn row_sum(t List[float], r int) float
+    mut a := 0.0
+    base := r * 1024
+    for k in 0..1024
+        a += t[base + k]
+    a
+
+fn main()
+    rows := 128 * 64
+    mut t := [0.25 for _ in 0..rows * 1024]
+    mut out := [0.0 for _ in 0..128]
+    mut acc := 0.0
+    start := time.mono_ns()
+    for tok in 0..20
+        for layer in 0..169
+            off := ((tok * 7 + layer) % 64) * 128
+            par for i in 0..128
+                out[i] = row_sum(t, off + i)
+            acc += out[layer % 128]
+    ms := (time.mono_ns() - start) / 1000000
+    print("{acc}")
+    io.eprint("loop ms {ms}\n")
