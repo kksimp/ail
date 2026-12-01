@@ -463,7 +463,9 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     assert(x.len() == self.cfg.dim, "std.gpu.46: one input of dim numbers")
     t0 := time.mono_ns()
     self.x.write_f32(x)
+    ta := time.mono_ns()
     t := rope_tables(self.cfg, pos)
+    tb := time.mono_ns()
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
     t1 := time.mono_ns()
@@ -478,7 +480,7 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     # `AIL_GPU_TOKEN_TIMING=1` prints where a token's time goes: the inputs written, the jobs built, the run (encoding and
     # waiting), the token read.
     if (env.get("AIL_GPU_TOKEN_TIMING") else "") == "1"
-        io.eprint("gpu token {pos}: inputs {ms(t1 - t0)} ms, jobs {ms(t2 - t1)} ms, run {ms(t3 - t2)} ms, read {ms(time.mono_ns() - t3)} ms")
+        io.eprint("gpu token {pos}: inputs {ms(t1 - t0)} ms (x {ms(ta - t0)}, rope {ms(tb - ta)}, tables {ms(t1 - tb)}), jobs {ms(t2 - t1)} ms, run {ms(t3 - t2)} ms, read {ms(time.mono_ns() - t3)} ms")
     tok
 
 fn ms(ns int) str
