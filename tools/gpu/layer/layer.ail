@@ -318,10 +318,16 @@ fn to64(xs List[f32]) List[float]
     [x.to_float() for x in xs]
 
 ## `Packed` in the f32 profile.
+## The middle weight of a 4-bit MLX group, the point the one-digit packing's rounding correction is taken at (std.gpu.44), as the
+## bits of the `f32` a kernel reads.
+MID_BITS := 1089470464
+
 struct Packed32
     xt bytes
     sx List[f32]
     xs List[f32]
+    ## The rounding correction of the one-digit packing (std.gpu.44), zero for three digits.
+    cx List[f32]
 
 ## `pack` in the f32 profile (std.gpu.20): the same expressions, each operation one `f32` operation.
 fn pack32(x List[f32], group int) Packed32
@@ -338,6 +344,8 @@ fn pack32p(x List[f32], group int, planes int) Packed32
     mut d2s := List[u8]()
     mut sx := List[f32]()
     mut xs := List[f32]()
+    mut cx := List[f32]()
+    mid := 7.5.to_f32()
     mut g := 0
     while g < n
         mut sa := zero
@@ -356,10 +364,12 @@ fn pack32p(x List[f32], group int, planes int) Packed32
         inv := one / s
         sx.push(s)
         xs.push(sum)
+        mut si := 0
         for odd in 0..2
             mut j := g + odd
             while j < g + group
                 xi := (x[j] * inv).to_float().round().to_int()
+                si += xi
                 d0 := ((xi + 128) & 255) - 128
                 r1 := (xi - d0) >> 8
                 d1 := ((r1 + 128) & 255) - 128
@@ -368,11 +378,12 @@ fn pack32p(x List[f32], group int, planes int) Packed32
                 d1s.push_u8(d1 & 255)
                 d2s.push_u8(d2 & 255)
                 j += 2
+        cx.push(if planes == 1 then mid * (sum - s * si.to_f32()) else zero)
         g += group
     if planes == 3
         d0s.extend(d1s)
         d0s.extend(d2s)
-    Packed32(xt: bytes.from_list(d0s).block_i8(n), sx: sx, xs: xs)
+    Packed32(xt: bytes.from_list(d0s).block_i8(n), sx: sx, xs: xs, cx: cx)
 
 ## `matvec` in the f32 profile: the fold of `Ops32.fold` (std.gpu.25), mode 0.
 fn matvec32(m Mat, group int, p Packed32) List[f32]
@@ -385,7 +396,6 @@ fn matvec32m(m Mat, group int, p Packed32, fm int) List[f32]
     mut sums := List[int]()
     sums.block_u4i8(m.w, p.xt, m.cols / 2, group / 2, 0, m.rows)
     tw := sums.len() / (m.rows * gpr)
-    cx := [0.0.to_f32() for _i in 0..gpr]
     mut out := List[f32]()
     mut o := 0
     mut at := 0
@@ -394,8 +404,8 @@ fn matvec32m(m Mat, group int, p Packed32, fm int) List[f32]
         for g in 0..gpr
             s := if tw == 1 then sums[o] else sums[o] + sums[o + 1] * 256 + sums[o + 2] * 65536
             if tw == 1 and fm == 1
-                # One digit: mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with a correction `cx` of zero.
-                one := m.sc.f16_le(at).to_f32() * (p.sx[g] * s.to_f32() + cx[g])
+                # One digit: mode 1 of the fold, `s * (sx * v + cx) + b * xs`, with the packing's rounding correction `cx` (std.gpu.44).
+                one := m.sc.f16_le(at).to_f32() * (p.sx[g] * s.to_f32() + p.cx[g])
                     + m.bi.f16_le(at).to_f32() * p.xs[g]
                 terms.push(one)
                 at += 2
@@ -1499,8 +1509,8 @@ fn Plan.flayer(
     self.step(
         "rms+pack",
         "rms_pack_f32",
-        [xb, ln1, p1.x0, p1.x1, p1.x2, p1.sx, p1.xs],
-        [c.dim, eb, rm, c.group, lim, pl],
+        [xb, ln1, p1.x0, p1.x1, p1.x2, p1.sx, p1.xs, p1.cx],
+        [c.dim, eb, rm, c.group, lim, pl, MID_BITS],
         c.dim,
         c.group,
     )
@@ -1541,8 +1551,8 @@ fn Plan.flayer(
     self.step(
         "attn sum",
         "attn_sum_pack_f32",
-        [fast, p2.x0, p2.x1, p2.x2, p2.sx, p2.xs],
-        [maxn, c.hd, maxn, c.group, lim, pl],
+        [fast, p2.x0, p2.x1, p2.x2, p2.sx, p2.xs, p2.cx],
+        [maxn, c.hd, maxn, c.group, lim, pl, MID_BITS],
         c.dim,
         c.group,
     )
@@ -1551,8 +1561,8 @@ fn Plan.flayer(
     self.step(
         "rms+pack",
         "rms_pack_f32",
-        [x2, ln2, p3.x0, p3.x1, p3.x2, p3.sx, p3.xs],
-        [c.dim, eb, rm, c.group, lim, pl],
+        [x2, ln2, p3.x0, p3.x1, p3.x2, p3.sx, p3.xs, p3.cx],
+        [c.dim, eb, rm, c.group, lim, pl, MID_BITS],
         c.dim,
         c.group,
     )
@@ -1561,8 +1571,8 @@ fn Plan.flayer(
     self.step(
         "swiglu+pack",
         "swiglu_pack_f32",
-        [gu, p4.x0, p4.x1, p4.x2, p4.sx, p4.xs],
-        [c.ffn, c.group, lim, pl],
+        [gu, p4.x0, p4.x1, p4.x2, p4.sx, p4.xs, p4.cx],
+        [c.ffn, c.group, lim, pl, MID_BITS],
         c.ffn,
         c.group,
     )
@@ -1631,8 +1641,8 @@ fn make_token(tc TokCfg) Token
         p.step(
             "rms+pack",
             "rms_pack_f32",
-            [xb, lnb, ph.x0, ph.x1, ph.x2, ph.sx, ph.xs],
-            [c.dim, rc[1], rm, c.group, pack_lim(c.group), tc.planes],
+            [xb, lnb, ph.x0, ph.x1, ph.x2, ph.sx, ph.xs, ph.cx],
+            [c.dim, rc[1], rm, c.group, pack_lim(c.group), tc.planes, MID_BITS],
             c.dim,
             c.group,
         )

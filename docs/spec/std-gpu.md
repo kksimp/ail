@@ -343,9 +343,9 @@ other (a row's number does not depend on the other rows). Two kernels of `layer.
 `Ops32.attn_fast` reads q at its start. Five more jobs fuse neighbours with the same expressions, so the bits are those of
 the separate jobs. The three that pack write a digit plane a buffer (`x0`, `x1`, `x2`: byte `c` of plane `p` is digit `p` of
 column `c` in the order of `std.gpu.20`), the form the fused product of `std.gpu.37` reads:
-`k32.rms_pack(x, w, x0, x1, x2, sx, xs, n, eps, mode, group, planes)` is `Ops32.rms` in `mode` then the packing of its
-output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, n, group, planes)` is `swiglu_at` then the packing;
-`k32.attn_sum_pack(scratch, x0, x1, x2, sx, xs, n, heads, hd, maxn, group, planes)` replaces the last job of
+`k32.rms_pack(x, w, x0, x1, x2, sx, xs, cx, n, eps, mode, group, planes, mid)` is `Ops32.rms` in `mode` then the packing of its
+output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, cx, n, group, planes, mid)` is `swiglu_at` then the packing;
+`k32.attn_sum_pack(scratch, x0, x1, x2, sx, xs, cx, n, heads, hd, maxn, group, planes, mid)` replaces the last job of
 `Ops32.attn_fast` and packs the attention's output.
 `k32.fold_rows(sums, sc, bi, sx, xs, bias, res, out, rows, groups, planes, has_bias, has_res)` is mode 0 of `Ops32.fold`,
 then `+ bias[row]` and `res[row] +` where asked.
@@ -546,3 +546,13 @@ the in-order sum, and `dot32`, the attention's weighted sum and the packing's su
 (terms in device or threadgroup memory, any length), `E32Acc` (a thread adding terms as it makes them) and `rms32_k`, all one bit
 pattern; `decode.tree32(xs List[f32]) f32` is the CPU definition, the same padding and pairs, which a program and the cloud replay
 (`tools/gpu/layer/replay.cpp`) check the device kernels against. *(ADR 1419)*
+
+**std.gpu.44** — *(experimental)* The one-digit packing of the f32 profile has the rounding correction of 8-bit activations. With
+`planes` 1 the three packing jobs of `std.gpu.21` (`rms_pack`, `swiglu_pack`, `attn_sum_pack`) write, besides the digits, `sx[g]` (the
+group's largest magnitude over 127, or 1.0) and `xs[g]` (the inputs' sum in order), `cx[g] = mid * (xs[g] - sx[g] * float(d))` with `d`
+the integer sum of the group's digits and `mid` the middle weight (7.5 for 4-bit MLX; an `f32` argument), each operation one `f32`
+operation. What rounding took from the group is `sum(x) - sx * d`; the correction gives it back at the middle weight, so a
+product's term in mode 1 of `fold32_term`, `s * (sx * v + cx) + b * xs`, is the 4-bit product of the unrounded inputs but for
+each input's rounding error times its weight's distance from the middle. With `planes` 3 `cx` is not written and `mid` not read.
+The one-digit mode is opt-in; three digits stay the exact one. The batched prefill packing (`pack_tok`) and its fold do not yet
+carry the correction. *(ADR 1427)*
