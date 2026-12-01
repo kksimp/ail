@@ -1,4 +1,4 @@
-# 1439. In-place stores on a `List[u8]`: `xs.set_u16_le(at, v)` and its kin
+# 1442. In-place stores on a `List[u8]`: `xs.set_u16_le(at, v)` and its kin
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-01

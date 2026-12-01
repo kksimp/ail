@@ -1859,7 +1859,7 @@ fn main()
 (`type.bytes.17`: a `u64` for `set_u64_le`, a `float` for the float kinds, rounded as the push rounds), and an `int` outside the
 range of its kind traps as `x.to_u16()` would (`type.num.15`). The store traps unless `0 <= at` and `at + w <= xs.len()` for its
 width `w`, as the read does: the list never grows, and a store past its end is a trap and not a push. It is one store
-instruction when the index is in range. There is no `set_bf16_le`, as there is no push. *(ADR 1439)*
+instruction when the index is in range. There is no `set_bf16_le`, as there is no push. *(ADR 1442)*
 
 ```ail rules=type.bytes.53
 fn main()
