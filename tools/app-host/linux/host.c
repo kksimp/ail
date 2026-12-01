@@ -1095,7 +1095,7 @@ static GHashTable *reported; /* id -> double[2] */
    logical height is the line box a `Str` is placed in, so the glyph box is centred in it. */
 static double sans_line_height(PangoContext *pc) {
     ctx_setup(pc);
-    PangoFontDescription *d = font_desc("sans", 13, FALSE, FALSE);
+    PangoFontDescription *d = font_desc("sans", 13, FALSE, FALSE, 0, NULL);
     PangoLayout *l = pango_layout_new(pc);
     pango_layout_set_font_description(l, d);
     pango_layout_set_text(l, "Mg", -1);
@@ -1584,7 +1584,7 @@ static void surface_draw(cairo_t *cr, GtkWidget *wd) {
     for (int i = 0; items && items->kind == J_ARR && i < items->n; i++) {
         const JVal *t = items->vals[i];
         double size = jnum(t, "size") > 0 ? jnum(t, "size") : 12;
-        PangoFontDescription *d = font_desc("mono", size * sx, FALSE, FALSE);
+        PangoFontDescription *d = font_desc("mono", size * sx, FALSE, FALSE, 0, NULL);
         PangoLayout *l = pango_layout_new(pc);
         pango_layout_set_font_description(l, d);
         pango_layout_set_text(l, jstr(t, "s"), -1);
