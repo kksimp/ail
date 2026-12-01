@@ -409,67 +409,162 @@ pub fn Device.run_all(self, jobs List[Job]) ! GpuError
 ## a chunk while the CPU encodes the next (std.gpu.50). A dispatch sees what the ones before it wrote, across chunks. Waits
 ## for the last chunk and reports the first failure.
 pub fn Device.run_chunks(self, chunks List[List[Job]]) ! GpuError
+    self.run_chunks_with(chunks, 0)?
+
+## The encodings `run_chunks_with` takes (experimental, for tuning, ADR 1456): bit flags, 0 the serial encoder of
+## `run_chunks`. `ENC_CONCURRENT` makes each chunk's encoder a concurrent one with a buffer barrier before every job, so a
+## dispatch still sees what the ones before it wrote; with `ENC_NO_BARRIER` too there is no barrier (only for timing: the
+## numbers are undefined). `ENC_UNRETAINED` makes command buffers that do not retain the buffers they bind.
+pub ENC_CONCURRENT := 1
+pub ENC_NO_BARRIER := 2
+pub ENC_UNRETAINED := 4
+## Waits for the last command buffer by reading its status in a loop instead of `waitUntilCompleted`, which wakes the CPU about
+## 0.2 ms after the device is done (M2); it keeps a core busy while the last buffer runs.
+pub ENC_SPIN := 8
+
+## `run_chunks` with the encoding `opts` (experimental, ADR 1456). Every chunk's constants are in one buffer made once for
+## the call. `AIL_GPU_CHUNK_TIMING=1` prints, for each chunk, when the CPU committed it and when the device started and
+## ended it, in milliseconds from the call.
+pub fn Device.run_chunks_with(self, chunks List[List[Job]], opts int) ! GpuError
     if self.vk != 0
         return self.vk_run(chunks.flatten())
+    timing := (env.get("AIL_GPU_CHUNK_TIMING") else "") == "1"
+    t0 := if timing then host_seconds() else 0.0
+    mut commits := List[float]()
+    consts := self.const_slots(chunks)
+    if consts.0 == 0
+        return GpuError(why: "std.gpu.7: cannot make the buffer of the constants")
     mut cmds := List[int]()
     for c in chunks
-        cmd := self.encode_all(c)?
+        cmd := self.encode_with(c, consts.0, consts.1, opts)?
         if cmd != 0
             unsafe
                 msg0(cmd, "commit")
             cmds.push(cmd)
+            if timing
+                commits.push(host_seconds())
     unsafe
-        for cmd in cmds
-            msg0(cmd, "waitUntilCompleted")
+        spin := opts / ENC_SPIN % 2 == 1
+        s_status := sel("status")
+        for i in 0..cmds.len()
+            if spin and i == cmds.len() - 1
+                # Only the last buffer is spun on, so the core is busy for its run alone. MTLCommandBufferStatusCompleted is
+                # 4, Error 5.
+                while objc_msgSend(cmds[i], s_status, 0, 0, 0, 0) < 4
+                    continue
+            msg0(cmds[i], "waitUntilCompleted")
+        t_end := if timing then host_seconds() else 0.0
+        if timing
+            mut busy := 0.0
+            mut last := 0.0
+            for i in 0..cmds.len()
+                gs := kvc_seconds(cmds[i], "GPUStartTime")
+                ge := kvc_seconds(cmds[i], "GPUEndTime")
+                gap := if i == 0 then gs - t0 else gs - last
+                busy += ge - gs
+                last = ge
+                io.eprint("chunk {i}: committed {1000.0 * (commits[i] - t0):.3} start {1000.0 * (gs - t0):.3} end {1000.0 * (ge - t0):.3} gap {1000.0 * gap:.3} ms")
+            io.eprint("chunks: wall {1000.0 * (t_end - t0):.3} ms, device busy {1000.0 * busy:.3} ms, last end to wake {1000.0 * (t_end - last):.3} ms")
+        msg0(consts.0, "release")
         for cmd in cmds
             status := msg0(cmd, "status")
             if status != 4
                 return GpuError(why: "std.gpu.5: the kernel did not complete (status {status}): {error_text(msg0(cmd, "error"))}")
 
-## Encodes `jobs` into a new command buffer and returns it, not committed (0 when no job has a thread).
-fn Device.encode_all(self, jobs List[Job]) int ! GpuError
-    mut some := false
-    for j in jobs
-        if j.n > 0
-            if j.tg > j.p.width
-                return GpuError(why: "std.gpu.10: a threadgroup of {j.tg} threads, but the pipeline allows {j.p.width}")
-            some = true
-    if not some
-        return 0
-    # A dispatch is three messages whatever it binds (ADR 1369): the selectors are looked up once, every distinct
-    # constant has one slot in a buffer made for the batch, and the buffers and the constants of a job are bound by one
-    # `setBuffers:offsets:withRange:`. Binding them one message each cost more than the kernels of a decode token.
-    mut slot := Map[int, int]()
-    mut most := 0
-    for j in jobs
-        if j.n > 0
-            most = most.max(j.bufs.len() + j.consts.len())
-            for c in j.consts
-                if not slot.contains(c)
-                    slot[c] = slot.len()
+## A number property of an Objective-C object read through key-value coding as text, so no floating-point return is needed
+## from `objc_msgSend` (timing only).
+fn kvc_seconds(o int, key str) float
     unsafe
-        s_pso := sel("setComputePipelineState:")
-        s_bind := sel("setBuffers:offsets:withRange:")
-        s_run := sel("dispatchThreads:threadsPerThreadgroup:")
+        n := msg1(o, "valueForKey:", ns_string(key))
+        text_of(msg0(n, "stringValue")).to_float() else 0.0
+
+## The host's clock in seconds, in the base of a command buffer's `GPUStartTime` (timing only).
+fn host_seconds() float
+    kvc_seconds(msg0(class_of("NSProcessInfo"), "processInfo"), "systemUptime")
+
+## The constants of every job of `chunks` in one Metal buffer, a slot of `CONST_SLOT` bytes each, and the slot of each
+## constant; the buffer is 0 when it cannot be made. The caller releases it once the chunks have run.
+fn Device.const_slots(self, chunks List[List[Job]])(int, Map[int, int])
+    mut slot := Map[int, int]()
+    for js in chunks
+        for j in js
+            if j.n > 0
+                for c in j.consts
+                    if not slot.contains(c)
+                        slot[c] = slot.len()
+    unsafe
         cbuf := msg2(self.dev, "newBufferWithLength:options:", CONST_SLOT * slot.len().max(1), 0)
         if cbuf == 0
-            return GpuError(why: "std.gpu.7: cannot make the buffer of the constants")
+            return (0, slot)
         cbase := msg0(cbuf, "contents")
         cell := mem.alloc(1, 0.to_i32())
         for c, k in slot
             cell.write(c.to_i32())
             memcpy(cbase + CONST_SLOT * k, addr_i32(cell), 4)
         mem.free(cell)
+        (cbuf, slot)
+
+## Encodes `jobs` into a new command buffer and returns it, not committed (0 when no job has a thread).
+fn Device.encode_all(self, jobs List[Job]) int ! GpuError
+    consts := self.const_slots([jobs])
+    if consts.0 == 0
+        return GpuError(why: "std.gpu.7: cannot make the buffer of the constants")
+    cmd := self.encode_with(jobs, consts.0, consts.1, 0)?
+    # The command buffer keeps the buffers it binds until it has run.
+    unsafe
+        msg0(consts.0, "release")
+    cmd
+
+## Encodes `jobs` into a new command buffer with the encoding `opts` (`ENC_*`), their constants bound from `cbuf` at the
+## slots of `slot`, and returns it, not committed (0 when no job has a thread).
+fn Device.encode_with(self, jobs List[Job], cbuf int, slot Map[int, int], opts int) int ! GpuError
+    mut some := false
+    mut most := 0
+    for j in jobs
+        if j.n > 0
+            if j.tg > j.p.width
+                return GpuError(why: "std.gpu.10: a threadgroup of {j.tg} threads, but the pipeline allows {j.p.width}")
+            some = true
+            most = most.max(j.bufs.len() + j.consts.len())
+    if not some
+        return 0
+    # A dispatch is three messages whatever it binds (ADR 1369): the selectors are looked up once, every distinct
+    # constant has one slot in a buffer made for the batch, and the buffers and the constants of a job are bound by one
+    # `setBuffers:offsets:withRange:`. Binding them one message each cost more than the kernels of a decode token.
+    concurrent := opts % 2 == 1
+    barrier := concurrent and opts / 2 % 2 == 0
+    unsafe
+        s_pso := sel("setComputePipelineState:")
+        s_bind := sel("setBuffers:offsets:withRange:")
+        s_run := sel("dispatchThreads:threadsPerThreadgroup:")
+        s_bar := sel("memoryBarrierWithScope:")
         ids := mem.alloc(most.max(1), 0)
         offs := mem.alloc(most.max(1), 0)
         grid := mem.alloc(3, 1)
         group := mem.alloc(3, 1)
-        cmd := msg0(self.queue, "commandBuffer")
-        enc := msg0(cmd, "computeCommandEncoder")
+        # The addresses of the argument cells, taken once: `addr_int` makes and frees a cell of its own each call.
+        a_ids := addr_int(ids)
+        a_offs := addr_int(offs)
+        a_grid := addr_int(grid)
+        a_group := addr_int(group)
+        cmd := msg0(
+            self.queue,
+            if opts / 4 % 2 == 1 then "commandBufferWithUnretainedReferences" else "commandBuffer",
+        )
+        # MTLDispatchTypeConcurrent is 1; MTLBarrierScopeBuffers is 1.
+        enc := if concurrent then msg1(
+            cmd,
+            "computeCommandEncoderWithDispatchType:",
+            1,
+        ) else msg0(cmd, "computeCommandEncoder")
         mut pso := 0
+        mut first := true
         for j in jobs
             if j.n <= 0
                 continue
+            if barrier and not first
+                objc_msgSend(enc, s_bar, 1, 0, 0, 0)
+            first = false
             if j.p.pso != pso
                 pso = j.p.pso
                 objc_msgSend(enc, s_pso, pso, 0, 0, 0)
@@ -481,17 +576,15 @@ fn Device.encode_all(self, jobs List[Job]) int ! GpuError
                 ids.offset(nb + k).write(cbuf)
                 offs.offset(nb + k).write(CONST_SLOT * slot[j.consts[k]])
             if nb + j.consts.len() > 0
-                objc_msgSend(enc, s_bind, addr_int(ids), addr_int(offs), 0, nb + j.consts.len())
+                objc_msgSend(enc, s_bind, a_ids, a_offs, 0, nb + j.consts.len())
             grid.write(j.n)
             group.write(if j.tg > 0 then j.tg else j.p.width.min(j.n))
-            objc_msgSend(enc, s_run, addr_int(grid), addr_int(group), 0, 0)
+            objc_msgSend(enc, s_run, a_grid, a_group, 0, 0)
         msg0(enc, "endEncoding")
         mem.free(ids)
         mem.free(offs)
         mem.free(grid)
         mem.free(group)
-        # The command buffer keeps the buffers it binds until it has run.
-        msg0(cbuf, "release")
         return cmd
     0
 
