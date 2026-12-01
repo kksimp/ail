@@ -122,6 +122,28 @@ fn shape_fault_n(n int, shape List[int]) int
         return str_addr(sb_str())
     0
 
+## The message of `tensor.from_f32_le(b, shape)` failing (std.tensor.26), or 0: `b` must
+## hold four bytes for every element of `shape`.
+fn tensor_f32_le_fault(b str, shape List[int]) int
+    n := load64(str_addr(b))
+    if n % 4 != 0
+        sb_reset()
+        put_int(n)
+        sb_text(" bytes are not whole `f32` elements, which take 4 bytes each")
+        return str_addr(sb_str())
+    shape_fault_n(n / 4, shape)
+
+## `tensor.from_f32_le(b, shape)` once `tensor_f32_le_fault` found nothing wrong: the bytes are the
+## packed elements (little-endian on every target, ADR 0007), copied once.
+fn tensor_from_f32_le(b str, shape List[int]) int
+    sp := list_addr(shape)
+    rank := load64(sp)
+    n := load64(str_addr(b)) / 4
+    t := tensor_new(2, rank, n)
+    tensor_copy_words(t + 32, load64(sp + 16), rank)
+    copy_bytes(tensor_data(t), str_addr(b) + 16, 4 * n)
+    t
+
 ## The message of `tensor.zeros(shape)` failing (std.tensor.2), or 0.
 fn tensor_zeros_fault(shape List[int]) int
     sp := list_addr(shape)
@@ -324,8 +346,19 @@ fn vec_mm32(c int, a int, b int, n int, k int)
 ## `m` rows of an `f32` matrix product (`c` m x n = `a` m x k times `b` k x n), each row as `vec_mm32` makes it.
 ## x86-64 assembles it (`compiler/x64/kernels.ail`) with four rows by sixteen columns of `c` held in registers
 ## across the `p` loop (ADR 1328); the sums are the same, element by element.
+## ARM64 assembles `vec_mm32q` (`compiler/a64/kernels_mm32q.ail`, ADR 1415) for four rows at a time; its body here is the definition.
 fn vec_mm32b(c int, a int, b int, n int, k int, m int)
-    for i in 0..m
+    mut i := 0
+    while i + 4 <= m
+        vec_mm32q(c + 4 * i * n, a + 4 * i * k, b, n, k)
+        i += 4
+    while i < m
+        vec_mm32(c + 4 * i * n, a + 4 * i * k, b, n, k)
+        i += 1
+
+## Four rows of an `f32` matrix product, each as `vec_mm32` makes it.
+fn vec_mm32q(c int, a int, b int, n int, k int)
+    for i in 0..4
         vec_mm32(c + 4 * i * n, a + 4 * i * k, b, n, k)
 
 ## `out[i] = a[i] op s`, or `s op a[i]` when `left` is 1.

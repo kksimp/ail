@@ -116,3 +116,13 @@ aarch64 with `max` (usdot) and `neoverse-n1` (sdot). Not run: Mac, Windows, and 
 5. The inlining rule and `ail explain --lanes`.
 6. VNNI and `sdot`/`usdot` dispatch; hook for #1639.
 7. Proof kernels for Q4_0, MLX 4-bit, Q8_0, Q4_K and the benchmark table.
+
+## Amendment 2026-11-30: byte ranges choose `vpmaddubsw` (#1639)
+
+`compiler/mir/laneranges.ail` finds the largest byte the unsigned operand of an `ldot4` can hold, from how the vector
+was made (constants, `bit_and`, `bit_or`, `bit_xor`, an 8-bit `shr`, `tbl`); at 127 or less it sets the op's `imm` to 1.
+The x86-64 form without VNNI then runs `vpmaddubsw` and `vpmaddwd` (a pair of products is at most 2 * 127 * 128) in
+place of widening each byte: 0.052 ns a multiply-add against 0.105 on the cloud Xeon with the VNNI forms switched off
+for the test. The bits are the same. VNNI and the ARM64 forms are unchanged. Rejected: a range fact for the signed
+operand (`x_lim`): the unsigned bound alone is enough and needs no fact about memory. Not done: ranges through block
+parameters (a loop-carried unsigned vector) and `lmaddubs` itself, which is saturating by definition.

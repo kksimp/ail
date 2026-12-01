@@ -50,7 +50,11 @@ exact except that the sum `2^31` (from `-32768 * -32768` twice) wraps to `-2^31`
 
 **std.lane.10** — `a.dot4_u8i8(b, acc)` (`a` a `U8x32`, `b` an `I8x32`, `acc` an `I32x8`) is an `I32x8` whose lane
 `j` is `acc[j]` plus the exact sum of `a[4j+t] * b[4j+t]` for `t` 0 to 3, wrapped as an `i32` lane (`vpdpbusd`,
-`usdot`). The products never saturate. *(ADR 1332)*
+`usdot`). The products never saturate. On x86-64 without AVX-VNNI, when the compiler can see that no byte of `a` is
+above 127 (`a` is a splat or pack of constants, a `bit_and` with such a value, an 8-bit `shr`, a `bit_or` or `bit_xor` of
+such values, or a `tbl` of such a table), the pair sums come from `vpmaddubsw` (a pair of products is at most 32512 in
+size) and `vpmaddwd`, 2.0 times faster than widening every byte; the result is the same bits. Any other `a` keeps the
+widening form. *(ADR 1332, #1639)*
 
 **std.lane.11** — `I32x8.sum()` is the `int` sum of the eight lanes. `lane.hsum8(a, b, c, d, e, f, g, h)`, eight `I32x8`, is the `I32x8` whose lane `j` is the sum of the lanes of the `j`th argument,
 wrapped as an `i32` lane. *(ADR 1332)*
@@ -79,8 +83,12 @@ the 32-bit product (`vpmulhw`). `a.mulhrs(b)` is `(a * b + 16384) >> 15` (`vpmul
 
 **std.lane.16** — *(experimental)* `wrapping_mul` of two `I16x16` (`vpmullw`) or two `I32x8` (`vpmulld`) keeps the low
 bits of each lane's product. `I32x8.wrapping_sub` and `sat_sub` are as `std.lane.15`. No lane operation traps on
-overflow (`std.lane.6`). Like every body in `std.lane` these are definitions in AIL; the compiler may lower them to one
-instruction, and until it does they are slower (`std.lane.12`). *(ADR 1387)*
+overflow (`std.lane.6`). Like every body in `std.lane` these are definitions in AIL, and the native compiler lowers `mulhi`,
+`wrapping_sub`, `sat_sub` (`I16x16`) and `wrapping_mul` to one instruction (`vpmulhw`, `vpsubw`, `vpsubd`, `vpsubsw`, `vpmullw`,
+`vpmulld`; on ARM64 `sub`, `sqsub`, `mul` and `smull`/`smull2` with `uzp2`), and `I16x16.load_u8` and `store_u8` to one 32-byte
+load or store after a bounds test (a range not wholly inside the list traps, `std.lane.14`). The forms not listed (`mulhrs`,
+`load_ints`, `store_ints`, `I32x8.sat_sub`) stay calls of their AIL bodies and are slower (`std.lane.12`). Every result is the
+bits of the AIL body. *(ADR 1387, ADR 1403)*
 
 ```ail rules=std.lane.14,std.lane.15,std.lane.16
 fn main()

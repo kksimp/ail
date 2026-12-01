@@ -4,9 +4,10 @@
 ## a URL. `Jar.request` and `Jar.get` do both around `net.request`, following
 ## redirects themselves so that every hop's cookies are sent and kept.
 ##
-## Not here: a public suffix list (a response may set a cookie for `com`),
-## `SameSite` (a jar has no notion of a site), and a size limit per host.
+## Not here: cookie rejection for public suffixes (a response may set a cookie for `com`),
+## and a size limit per host. A site is `psl.site_of` (std.net.94) for `SameSite`.
 use std.net
+use std.net.psl
 use std.time
 
 ## One stored cookie.
@@ -252,16 +253,6 @@ pub fn Jar.drop_expired(mut self)
 pub fn Jar.matching(self, url str) List[Cookie]
     self.matching_from(url, url, true)
 
-## The site of a host: its last two labels (an IP address is its own site).
-## There is no public suffix list, so `a.co.uk` and `b.co.uk` count as one.
-fn site_of(host str) str
-    if is_ip(host)
-        return host
-    parts := host.split(".")
-    if parts.len() <= 2
-        return host
-    parts[parts.len() - 2..].join(".")
-
 ## The cookies a request to `url` carries when it is made from the page
 ## `from` (`""` for a request typed by the user), with `navigation` true for
 ## a top-level `GET` navigation (a link or form, not a subresource). Within
@@ -269,7 +260,7 @@ fn site_of(host str) str
 ## only on a navigation, and `strict` ones never (spec std.net.23).
 pub fn Jar.matching_from(self, url str, from str, navigation bool) List[Cookie]
     t := parse_target(url)
-    cross := from != "" and site_of(parse_target(from).host) != site_of(t.host)
+    cross := from != "" and psl.site_of(parse_target(from).host) != psl.site_of(t.host)
     now := time.now_ms()
     mut out := List[Cookie]()
     for c in self.items

@@ -1,0 +1,37 @@
+## std.compress.18: `inflate_lenient` and `unzlib_lenient` stop at the end of the DEFLATE stream and ignore
+## what follows (the zlib Adler-32 included). Streams are written by zlib; the expected bytes are its input.
+use std.compress
+
+RAW := "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627"
+DEFLATE := "6360646266616563e7e0e4e2e6e1e5e317101412161115139790949296919593575054525651555367a0b23a00"
+ZLIB := "789c6360646266616563e7e0e4e2e6e1e5e317101412161115139790949296919593575054525651555367a0b23a00eb130925"
+
+fn hex(h str) bytes
+    bytes.from_hex(h) else b""
+
+fn main() ! compress.CompressError
+    want := hex(RAW)
+    d := hex(DEFLATE)
+    z := hex(ZLIB)
+    print(compress.inflate_lenient(d)? == want)
+    print(compress.inflate_lenient(d + b"\x01\x02\x03")? == want)
+    _ := compress.inflate(d + b"\x01\x02\x03") else err
+        print("strict: {err.kind} {err.message}")
+        b""
+    print(compress.unzlib_lenient(z)? == want)
+    print(compress.unzlib_lenient(z + b"junk")? == want)
+    print(compress.unzlib_lenient(z[..z.len() - 4])? == want)
+    flipped := z[..z.len() - 1] + bytes.from_list([z[z.len() - 1] + 1])
+    print(compress.unzlib_lenient(flipped)? == want)
+    _ := compress.unzlib(flipped) else err
+        print("strict: {err.kind} {err.message}")
+        b""
+    _ := compress.inflate_lenient(b"\x07") else err
+        print("lenient: {err.kind} {err.message}")
+        b""
+    _ := compress.inflate_lenient(d[..d.len() - 3]) else err
+        print("lenient: {err.kind} {err.message}")
+        b""
+    _ := compress.unzlib_lenient(b"\x00\x00\x00") else err
+        print("lenient: {err.kind} {err.message}")
+        b""

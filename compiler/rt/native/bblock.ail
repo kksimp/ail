@@ -59,9 +59,9 @@ fn bblock_check(wn int, xt str, rb int, g int, r0 int, r1 int) int
     if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * rb > wn
         return 2
     n := load64(str_addr(xt))
-    if n != 2 * rb and n != 8 * rb and n != 16 * rb and n != 32 * rb
+    if n != 2 * rb and n != 6 * rb and n != 8 * rb and n != 16 * rb and n != 32 * rb
         return 3
-    if (r1 - r0) * (rb / g) * (n / (2 * rb)) > 134217728
+    if (r1 - r0) * (rb / g) * (if n == 6 * rb then 4 else n / (2 * rb)) > 134217728
         return 4
     0
 
@@ -120,7 +120,10 @@ fn bblock_u4i8(out List[int], w str, wo int, xt str, rbg int, span int)
     g := rbg.bit_and(131071)
     r0 := span.shr(32)
     r1 := span.bit_and(4294967295)
-    tw := load64(str_addr(xt)) / (2 * rb)
+    # `xt` of `6 * rb` bytes is the three digit planes of one token one after the other (ADR 1410, type.bytes.24): the sums are
+    # those of the four lane form (the three planes in lanes 0 to 2, lane 3 zero), from one pass over the weights.
+    planes3 := load64(str_addr(xt)) == 6 * rb
+    tw := if planes3 then 4 else load64(str_addr(xt)) / (2 * rb)
     groups := rb / g
     rows := r1 - r0
     total := rows * groups * tw
@@ -131,9 +134,14 @@ fn bblock_u4i8(out List[int], w str, wo int, xt str, rbg int, span int)
     store64(q, total)
     if rows == 0
         return
-    blk := alloc_raw(80, data_kind(8))
+    # The kernel for the planes reads groups of a multiple of 32 bytes, with `sdot` or VNNI; otherwise the planes become the lanes.
+    fast3 := planes3 and (g & 31) == 0 and dp_ok()
+    mut xx := xt
+    if planes3 and not fast3
+        xx = bblock_pack(xt, 2 * rb)
+    blk := alloc_raw(96, data_kind(8))
     store64(blk, str_addr(w) + 16 + wo + r0 * rb)
-    store64(blk + 8, str_addr(xt) + 16)
+    store64(blk + 8, str_addr(xx) + 16)
     store64(blk + 16, load64(q + 16))
     store64(blk + 24, if tw == 1 then g / 32 else g / 4)
     store64(blk + 32, g * tw)
@@ -144,6 +152,15 @@ fn bblock_u4i8(out List[int], w str, wo int, xt str, rbg int, span int)
     store64(blk + 72, tw)
     dp := (g & 15) == 0 and dp_ok()
     z := dp and dp_z()
+    if fast3
+        store64(blk + 24, g / 32)
+        store64(blk + 32, g)
+        store64(blk + 80, 2 * rb)
+        if z
+            vec_blk_u4i8_p3_dz(blk)
+        else
+            vec_blk_u4i8_p3_dp(blk)
+        return
     if tw == 4 and dp and mm_ok()
         vec_blk_u4i8_mm(blk)
     elif tw == 4
@@ -209,6 +226,27 @@ fn bblock_body(p int, x int, o int, g int, tw int)
             s += (b >> 4) * (if xh < 128 then xh else xh - 256)
         store64(o + 8 * t, s)
 
+## The planes form of `bblock_u4i8` one group at a time (`blk` words as the kernel's, plus 80 the bytes between one plane and the
+## next): the sums of the three planes as lanes 0 to 2 of 4 words a group, the fourth 0 (the definition the kernel is checked against).
+fn bblock_loops3(blk int)
+    mut wp := load64(blk)
+    xb := load64(blk + 8)
+    mut o := load64(blk + 16)
+    gtw := load64(blk + 32)
+    groups := load64(blk + 40)
+    rows := load64(blk + 48)
+    g := load64(blk + 64)
+    stride := load64(blk + 80)
+    for _row in 0..rows
+        mut x := xb
+        for _grp in 0..groups
+            for p in 0..3
+                bblock_body(wp, x + p * stride, o + 8 * p, g, 1)
+            store64(o + 24, 0)
+            wp += g
+            x += 2 * gtw
+            o += 32
+
 ## The kernels of the block product: the block of words of `bblock_u4i8` at `blk`, the sums of every group of every
 ## row as words at `out`, one token each (assembled on x86-64 and ARM64; these bodies are their definitions). The one
 ## token kernel takes groups of a multiple of 16 bytes.
@@ -249,12 +287,63 @@ fn bblock_u8i8(out List[int], w str, wo int, xt str, rbg int, span int)
     store64(blk, str_addr(w) + 16 + wo + r0 * rb)
     store64(blk + 8, str_addr(xt) + 16)
     store64(blk + 16, load64(q + 16))
+    t := target()
+    arm := t == 1 or t == 2
+    # x86-64: `vpdpbusd` steps of 32 bytes (one token) or 4 (tokens); ARM64: `usdot` passes of 64 bytes and steps of 16 (one
+    # token), the bytes of the group (tokens). Both need the group's bytes to be a multiple of the step.
+    store64(blk + 24, if arm then g / 64 elif tw == 1 then g / 32 else g / 4)
     store64(blk + 32, g * tw)
     store64(blk + 40, groups)
     store64(blk + 48, rows)
+    store64(blk + 56, (g & 63) / 16)
     store64(blk + 64, g)
     store64(blk + 72, tw)
-    bblock8_loops(blk, tw)
+    if arm
+        if (g & 15) == 0 and mm_ok()
+            if tw == 1
+                vec_blk_u8i8_1_mm(blk)
+            elif tw == 4
+                vec_blk_u8i8_4_mm(blk)
+            elif tw == 8
+                vec_blk_u8i8_8_mm(blk)
+            else
+                vec_blk_u8i8_16_mm(blk)
+        elif (g & 15) == 0 and dp_ok()
+            if tw == 1
+                vec_blk_u8i8_1_dp(blk)
+            elif tw == 4
+                vec_blk_u8i8_4_dp(blk)
+            elif tw == 8
+                vec_blk_u8i8_8_dp(blk)
+            else
+                vec_blk_u8i8_16_dp(blk)
+        else
+            bblock8_loops(blk, tw)
+        return
+    dp := (g & 31) == 0 and dp_ok()
+    z := dp and dp_z()
+    if tw == 4 and dp
+        if z
+            vec_blk_u8i8_4_dz(blk)
+        else
+            vec_blk_u8i8_4_dp(blk)
+    elif tw == 8 and dp
+        if z
+            vec_blk_u8i8_8_dz(blk)
+        else
+            vec_blk_u8i8_8_dp(blk)
+    elif tw == 16 and dp
+        if z
+            vec_blk_u8i8_16_dz(blk)
+        else
+            vec_blk_u8i8_16_dp(blk)
+    elif tw == 1 and dp
+        if z
+            vec_blk_u8i8_1_dz(blk)
+        else
+            vec_blk_u8i8_1_dp(blk)
+    else
+        bblock8_loops(blk, tw)
 
 ## The rows and groups of a `block_u8i8` block one group at a time (the definition the kernels are checked against).
 fn bblock8_loops(blk int, tw int)

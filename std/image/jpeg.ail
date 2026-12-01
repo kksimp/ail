@@ -65,6 +65,10 @@ struct Comp
     # samples after downsampling: ceil(width * hs / hmax) by ceil(height * vs / vmax)
     cw int
     ch int
+    # DCT size this component is decoded at (8, 4, 2 or 1) and its size in samples after that scaling
+    ss int
+    sw int
+    sh int
     pred int
     # offsets of this component in Dec.coef and Dec.plane
     coff int
@@ -92,10 +96,15 @@ struct Dec
     syms List[u8]
     hset List[bool]
     comps List[Comp]
+    # IDCT scaling: the DCT size of the smallest-sampled output, 8 (full size), 4, 2 or 1 (std.jpeg.7)
+    scale int = 8
     frame bool
     prog bool
     width int
     height int
+    # output size: width and height scaled by `scale` / 8, rounded up
+    ow int
+    oh int
     hmax int
     vmax int
     mcux int
@@ -108,7 +117,7 @@ struct Dec
     orientation int
     # progressive coefficients, biased by 32768
     coef List[u16]
-    # sample planes: (bw * 8) x (bh * 8) bytes per component
+    # sample planes: (bw * ss) x (bh * ss) bytes per component
     plane List[u8]
     blk List[int]
     wpos List[int]
@@ -136,6 +145,7 @@ fn new_dec(data bytes) Dec
     s.wpos = [0 for _ in 0..64]
     s.ws = [0 for _ in 0..64]
     s.adobe = -1
+    s.scale = 8
     s.orientation = 1
     s.known = [-1 for _ in 0..256]
     s
@@ -144,6 +154,17 @@ fn new_dec(data bytes) Dec
 ## the EXIF orientation (std.jpeg.3).
 pub fn decode(data bytes) image.Image ! JpegError
     mut s := new_dec(data)
+    s.read(false)?
+    s.pixels()
+
+## Decodes a JPEG file at 1/`denom` of its size, `denom` 1, 2, 4 or 8 (std.jpeg.7):
+## the IDCT itself is scaled, so a large picture decodes in a fraction of the time and memory. The
+## size is each side divided by `denom`, rounded up; the pixels are libjpeg-turbo's.
+pub fn decode_scaled(data bytes, denom int) image.Image ! JpegError
+    if denom != 1 and denom != 2 and denom != 4 and denom != 8
+        return bad(Unsupported, "scale 1/{denom} (only 1, 2, 4 or 8)")
+    mut s := new_dec(data)
+    s.scale = 8 / denom
     s.read(false)?
     s.pixels()
 
@@ -413,6 +434,8 @@ fn Dec.sof(mut self, seg int, end int, progressive bool) ! JpegError
         self.hmax = self.hmax.max(c.hs)
         self.vmax = self.vmax.max(c.vs)
         self.comps.push(c)
+    self.ow = (self.width * self.scale + 7) / 8
+    self.oh = (self.height * self.scale + 7) / 8
     self.mcux = (self.width + 8 * self.hmax - 1) / (8 * self.hmax)
     self.mcuy = (self.height + 8 * self.vmax - 1) / (8 * self.vmax)
     mut coff := 0
@@ -425,11 +448,21 @@ fn Dec.sof(mut self, seg int, end int, progressive bool) ! JpegError
         c.bh = self.mcuy * c.vs
         c.cw = (self.width * c.hs + self.hmax - 1) / self.hmax
         c.ch = (self.height * c.vs + self.vmax - 1) / self.vmax
+        # libjpeg-turbo scales the IDCT of a subsampled component up where the sampling allows, so
+        # the upsampler has less to do (jdmaster.c)
+        mut ss := self.scale
+        while ss < 8
+            and (self.hmax * self.scale) % (c.hs * ss * 2) == 0
+            and (self.vmax * self.scale) % (c.vs * ss * 2) == 0
+            ss *= 2
+        c.ss = ss
+        c.sw = (self.width * c.hs * ss + 8 * self.hmax - 1) / (8 * self.hmax)
+        c.sh = (self.height * c.vs * ss + 8 * self.vmax - 1) / (8 * self.vmax)
         c.coff = coff
         c.poff = poff
         if progressive
             coff += c.bw * c.bh * 64
-        poff += c.bw * c.bh * 64
+        poff += c.bw * c.bh * ss * ss
         self.comps[i] = c
     self.frame = true
     if progressive
@@ -647,12 +680,12 @@ fn Dec.unit(mut self, ci int, b int, bx int, by int, ss int, se int, ah int, al 
     if not self.prog
         c := self.comps[ci]
         self.baseline(ci, c.tq * 64)
-        stride := c.bw * 8
-        at := c.poff + by * 8 * stride + bx * 8
+        stride := c.bw * c.ss
+        at := c.poff + by * c.ss * stride + bx * c.ss
         if self.nac == 0
-            self.dc_block(at, stride)
+            self.dc_block(at, stride, c.ss)
         else
-            self.idct(at, stride)
+            self.idct_to(at, stride, c.ss)
             for i in 0..self.nac
                 self.blk[self.wpos[i]] = 0
         return
@@ -896,20 +929,127 @@ fn Dec.idct(mut self, at int, stride int)
         self.plane[dst + 3] = range8((a13 + t0 + 131072).shr(18) + 128).to_u8()
         self.plane[dst + 4] = range8((a13 - t0 + 131072).shr(18) + 128).to_u8()
 
+## The IDCT of `blk` to a `ss` x `ss` block of the plane at `at`: the full
+## transform for 8, libjpeg's reduced-size 4x4 and 2x2 transforms for 4 and 2
+## (jidctred.c, same fixed-point constants and rounding), the DC term for 1.
+fn Dec.idct_to(mut self, at int, stride int, ss int)
+    if ss == 8
+        self.idct(at, stride)
+    elif ss == 4
+        self.idct4(at, stride)
+    elif ss == 2
+        self.idct2(at, stride)
+    else
+        self.dc_block(at, stride, 1)
+
+fn Dec.idct4(mut self, at int, stride int)
+    for x in 0..8
+        if x == 4
+            continue
+        if self.blk[8 + x] == 0
+            and self.blk[16 + x] == 0
+            and self.blk[24 + x] == 0
+            and self.blk[40 + x] == 0
+            and self.blk[48 + x] == 0
+            and self.blk[56 + x] == 0
+            dc := self.blk[x] * 4
+            for i in 0..4
+                self.ws[8 * i + x] = dc
+            continue
+        t0 := self.blk[x] * 16384
+        t2 := self.blk[16 + x] * 15137 - self.blk[48 + x] * 6270
+        t10 := t0 + t2
+        t12 := t0 - t2
+        z1 := self.blk[56 + x]
+        z2 := self.blk[40 + x]
+        z3 := self.blk[24 + x]
+        z4 := self.blk[8 + x]
+        o0 := z1 * -1730 + z2 * 11893 - z3 * 17799 + z4 * 8697
+        o2 := z1 * -4176 + z2 * -4926 + z3 * 7373 + z4 * 20995
+        self.ws[x] = (t10 + o2 + 2048).shr(12)
+        self.ws[24 + x] = (t10 - o2 + 2048).shr(12)
+        self.ws[8 + x] = (t12 + o0 + 2048).shr(12)
+        self.ws[16 + x] = (t12 - o0 + 2048).shr(12)
+    for y in 0..4
+        w := 8 * y
+        dst := at + y * stride
+        if self.ws[w + 1] == 0
+            and self.ws[w + 2] == 0
+            and self.ws[w + 3] == 0
+            and self.ws[w + 5] == 0
+            and self.ws[w + 6] == 0
+            and self.ws[w + 7] == 0
+            v := range8((self.ws[w] + 16).shr(5) + 128).to_u8()
+            for i in 0..4
+                self.plane[dst + i] = v
+            continue
+        t0 := self.ws[w] * 16384
+        t2 := self.ws[w + 2] * 15137 - self.ws[w + 6] * 6270
+        t10 := t0 + t2
+        t12 := t0 - t2
+        z1 := self.ws[w + 7]
+        z2 := self.ws[w + 5]
+        z3 := self.ws[w + 3]
+        z4 := self.ws[w + 1]
+        o0 := z1 * -1730 + z2 * 11893 - z3 * 17799 + z4 * 8697
+        o2 := z1 * -4176 + z2 * -4926 + z3 * 7373 + z4 * 20995
+        self.plane[dst] = range8((t10 + o2 + 262144).shr(19) + 128).to_u8()
+        self.plane[dst + 3] = range8((t10 - o2 + 262144).shr(19) + 128).to_u8()
+        self.plane[dst + 1] = range8((t12 + o0 + 262144).shr(19) + 128).to_u8()
+        self.plane[dst + 2] = range8((t12 - o0 + 262144).shr(19) + 128).to_u8()
+
+fn Dec.idct2(mut self, at int, stride int)
+    for x in 0..8
+        if x == 2 or x == 4 or x == 6
+            continue
+        if self.blk[8 + x] == 0
+            and self.blk[24 + x] == 0
+            and self.blk[40 + x] == 0
+            and self.blk[56 + x] == 0
+            dc := self.blk[x] * 4
+            self.ws[x] = dc
+            self.ws[8 + x] = dc
+            continue
+        t10 := self.blk[x] * 32768
+        o := self.blk[56 + x] * -5906
+            + self.blk[40 + x] * 6967 -
+            self.blk[24 + x] * 10426
+            + self.blk[8 + x] * 29692
+        self.ws[x] = (t10 + o + 4096).shr(13)
+        self.ws[8 + x] = (t10 - o + 4096).shr(13)
+    for y in 0..2
+        w := 8 * y
+        dst := at + y * stride
+        if self.ws[w + 1] == 0
+            and self.ws[w + 3] == 0
+            and self.ws[w + 5] == 0
+            and self.ws[w + 7] == 0
+            v := range8((self.ws[w] + 16).shr(5) + 128).to_u8()
+            self.plane[dst] = v
+            self.plane[dst + 1] = v
+            continue
+        t10 := self.ws[w] * 32768
+        o := self.ws[w + 7] * -5906
+            + self.ws[w + 5] * 6967 -
+            self.ws[w + 3] * 10426
+            + self.ws[w + 1] * 29692
+        self.plane[dst] = range8((t10 + o + 524288).shr(20) + 128).to_u8()
+        self.plane[dst + 1] = range8((t10 - o + 524288).shr(20) + 128).to_u8()
+
 ## A block with only a DC term: the IDCT gives one value, the same one the
 ## full transform gives.
-fn Dec.dc_block(mut self, at int, stride int)
+fn Dec.dc_block(mut self, at int, stride int, ss int)
     v := range8((self.blk[0] + 4).shr(3) + 128).to_u8()
-    for y in 0..8
+    for y in 0..ss
         d := at + y * stride
-        for x in 0..8
+        for x in 0..ss
             self.plane[d + x] = v
 
 ## Runs the IDCT over every stored progressive block.
 fn Dec.finish_progressive(mut self)
     for ci in 0..self.comps.len()
         c := self.comps[ci]
-        stride := c.bw * 8
+        stride := c.bw * c.ss
         for by in 0..c.bh
             for bx in 0..c.bw
                 o := c.coff + (by * c.bw + bx) * 64
@@ -920,11 +1060,11 @@ fn Dec.finish_progressive(mut self)
                     self.blk[i] = v * self.qt[q + i]
                     if i > 0 and v != 0
                         ac = true
-                at := c.poff + by * 8 * stride + bx * 8
+                at := c.poff + by * c.ss * stride + bx * c.ss
                 if ac
-                    self.idct(at, stride)
+                    self.idct_to(at, stride, c.ss)
                 else
-                    self.dc_block(at, stride)
+                    self.dc_block(at, stride, c.ss)
 
 # ---------------------------------------------------------------- output
 
@@ -933,11 +1073,12 @@ fn Dec.finish_progressive(mut self)
 ## when the component is wider than 2 samples; repeated samples otherwise).
 fn Dec.row(self, ci int, y int, mut out List[int])
     c := self.comps[ci]
-    stride := c.bw * 8
-    fh := self.hmax / c.hs
-    fv := self.vmax / c.vs
-    cw := c.cw
-    w := self.width
+    stride := c.bw * c.ss
+    fh := self.hmax * self.scale / (c.hs * c.ss)
+    fv := self.vmax * self.scale / (c.vs * c.ss)
+    cw := c.sw
+    fancy := self.scale > 1
+    w := self.ow
     if fh == 1 and fv == 1
         base := c.poff + y * stride
         for x in 0..w
@@ -947,14 +1088,14 @@ fn Dec.row(self, ci int, y int, mut out List[int])
     base := c.poff + sy * stride
     if fv == 2
         # the nearer neighbouring row: above for even output rows, below for odd
-        ny := if y % 2 == 0 then (sy - 1).max(0) else (sy + 1).min(c.ch - 1)
+        ny := if y % 2 == 0 then (sy - 1).max(0) else (sy + 1).min(c.sh - 1)
         nbase := c.poff + ny * stride
-        if fh == 1
+        if fh == 1 and fancy
             bias := if y % 2 == 0 then 1 else 2
             for x in 0..w
                 out[x] = (self.plane[base + x].to_int() * 3 + self.plane[nbase + x].to_int() + bias).shr(2)
             return
-        if fh == 2 and cw > 2
+        if fh == 2 and cw > 2 and fancy
             # column sums of this row (x3) and the neighbour, then the same filter across
             mut this := self.plane[base].to_int() * 3 + self.plane[nbase].to_int()
             mut next := self.plane[base + 1].to_int() * 3 + self.plane[nbase + 1].to_int()
@@ -973,7 +1114,7 @@ fn Dec.row(self, ci int, y int, mut out List[int])
             if e + 1 < w
                 out[e + 1] = (this * 4 + 7).shr(4)
             return
-    elif fh == 2 and cw > 2
+    elif fh == 2 and cw > 2 and fancy
         first := self.plane[base].to_int()
         out[0] = first
         out[1] = (first * 3 + self.plane[base + 1].to_int() + 2).shr(2)
@@ -1001,8 +1142,8 @@ fn md255(a int, b int) int
 fn Dec.pixels(mut self) image.Image ! JpegError
     if self.prog
         self.finish_progressive()
-    w := self.width
-    h := self.height
+    w := self.ow
+    h := self.oh
     nc := self.comps.len()
     mut out := bytes.zeros(w * h * 4).to_list()
     mut r0 := [0 for _ in 0..(w + 1)]
@@ -1019,10 +1160,12 @@ fn Dec.pixels(mut self) image.Image ! JpegError
     a255 := (255).to_u8()
     # the first component at full size is read from its plane, not copied
     c0 := self.comps[0]
-    direct := c0.hs == self.hmax and c0.vs == self.vmax and mode <= 1
+    direct := self.hmax * self.scale == c0.hs * c0.ss
+        and self.vmax * self.scale == c0.vs * c0.ss
+        and mode <= 1
     mut o := 0
     for y in 0..h
-        yb := c0.poff + y * c0.bw * 8
+        yb := c0.poff + y * c0.bw * c0.ss
         if not direct
             self.row(0, y, mut r0)
         if nc >= 3

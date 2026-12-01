@@ -188,6 +188,9 @@ fn Gen.lane_dot4_wide(mut self, i mir.Inst)
     pb := self.vreg(i.arg(2), X1)
     d := self.out_xmm(i.dst, X0)
     ra := self.lane_reg(i.arg(0))
+    if i.imm == 1
+        self.lane_dot4_pairs(i, pa, pb, d, ra)
+        return
     t := self.lane_spares(3, [pa, pb, ra, d])
     self.a.vpsllw_i(1, t[0], pa, 8)
     self.a.vpsrlw_i(1, t[0], t[0], 8)
@@ -204,6 +207,33 @@ fn Gen.lane_dot4_wide(mut self, i mir.Inst)
         self.a.vpaddd_m(1, d, t[0], self.vslot4(self.loc[i.arg(0)]))
     self.put_vec(i.dst, d)
     self.lane_release(t)
+
+## `ldot4` whose unsigned operand has no byte above 127 (`imm` 1, `lane_ranges` in compiler/mir/laneranges.ail): the
+## sum of a pair of products is at most 2 * 127 * 128 in size, so `vpmaddubsw` does not saturate and gives the pair sums
+## in 16-bit lanes; `vpmaddwd` with a vector of ones adds the two pair sums of each 32-bit lane. The result is the
+## widening form's, bit for bit, in three instructions instead of eight.
+fn Gen.lane_dot4_pairs(mut self, i mir.Inst, pa int, pb int, d int, ra int)
+    # The scratch registers X0 and X1 serve as the two temporaries when no operand or result lives in them.
+    mut t := List[int]()
+    for c in [X0, X1]
+        if c != pa and c != pb and c != ra and c != d
+            t.push(c)
+    mut spared := List[int]()
+    if t.len() < 2
+        spared = self.lane_spares(2 - t.len(), [pa, pb, ra, d, X0, X1])
+        for r in spared
+            t.push(r)
+    self.a.vpmaddubsw(1, t[0], pa, pb)
+    self.a.vpcmpeqw(1, t[1], t[1], t[1])
+    self.a.vpsrlw_i(1, t[1], t[1], 15)
+    self.a.vpmaddwd(1, t[0], t[0], t[1])
+    if ra >= 0
+        self.a.vpaddd(1, d, t[0], ra)
+    else
+        self.a.vpaddd_m(1, d, t[0], self.vslot4(self.loc[i.arg(0)]))
+    self.put_vec(i.dst, d)
+    if spared.len() > 0
+        self.lane_release(spared)
 
 ## `lhsum` (std.lane.11): the `int` sum of the eight signed 32-bit lanes, widened to 64 bits first.
 fn Gen.lane_hsum(mut self, i mir.Inst)

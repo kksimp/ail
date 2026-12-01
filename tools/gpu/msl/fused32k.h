@@ -121,7 +121,8 @@ static inline int fk_dot(thread const int *wv, device const uint *xt, uint block
     threadgroup int pb[32 * 16];                                                                                        \
     threadgroup float terms[4 * 16];                                                                                    \
     int row = int(gid);                                                                                                 \
-    float acc = 0.0f;                                                                                                   \
+    E32Acc acc;                                                                                                         \
+    e32_acc_init(acc);                                                                                                  \
     for (int g0 = 0; g0 < groups; g0 += 4) {                                                                            \
         int gt = g0 + int(lid) / 8;                                                                                     \
         uint sub = uint(lid) & 7u;                                                                                      \
@@ -166,12 +167,12 @@ static inline int fk_dot(thread const int *wv, device const uint *xt, uint block
         if (int(lid) < lanes) {                                                                                         \
             int cnt = groups - g0 < 4 ? groups - g0 : 4;                                                                \
             for (int k = 0; k < cnt; k++)                                                                               \
-                acc = acc + terms[int(lid) * 4 + k];                                                                    \
+                e32_acc_push(acc, terms[int(lid) * 4 + k]);                                                             \
         }                                                                                                               \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
     }                                                                                                                   \
     if (int(lid) < lanes)                                                                                               \
-        out[row * lanes + int(lid)] = acc;
+        out[row * lanes + int(lid)] = e32_acc_done(acc);
 
 // Q6_K (210-byte blocks): thread `sub` does groups `2 * sub` and `2 * sub + 1` (weights in wv[0..32)); the scale of group g is the
 // signed byte at 192 + g.

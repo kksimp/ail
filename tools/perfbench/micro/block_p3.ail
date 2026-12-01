@@ -1,0 +1,46 @@
+# The block product of 4-bit weights for the three digit planes of one token (ADR 1410): the planes form (`xt` of `6 * rb` bytes,
+# one pass, `rt.vec_blk_u4i8_p3_dp`) against the four lane form of the same sums (`tw = 4`), in the cache (512 rows) and from memory
+# (131,072 rows of 768 bytes = 96 MiB), groups of 64 bytes. Prints ns a row and the billions of weight-byte x plane multiply-adds a
+# second (two per byte, three planes) of each form and the ratio. `ail build tools/perfbench/micro/block_p3.ail -o block_p3 && ./block_p3`.
+use std.time
+
+fn fill(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn planes(rb int) bytes
+    mut xs := List[u8]()
+    for p in 0..3
+        q := fill(2 * rb, 20 + p).block_i8(2 * rb)
+        for i in 0..q.len()
+            xs.push_u8(q.u8(i))
+    bytes.from_list(xs)
+
+fn pass(w bytes, rows int, rb int, label str)
+    x3 := planes(rb)
+    x4 := fill(3 * 2 * rb, 9).block_i8(2 * rb)
+    mut out := List[int]()
+    mut b3 := 1000000000000
+    mut b4 := 1000000000000
+    for _r in 0..8
+        t0 := time.mono_ns()
+        out.block_u4i8(w[0..rows * rb], x3, rb, 64, 0, rows)
+        t1 := time.mono_ns()
+        out.block_u4i8(w[0..rows * rb], x4, rb, 64, 0, rows)
+        t2 := time.mono_ns()
+        if t1 - t0 < b3
+            b3 = t1 - t0
+        if t2 - t1 < b4
+            b4 = t2 - t1
+    print("{label}: planes {b3 / rows} ns a row, four lanes {b4 / rows} ns a row, x{b4.to_float() / b3.to_float()} ({out[3] % 7})")
+
+fn main()
+    rb := 768
+    big := 131072
+    w := fill(big * rb, 3)
+    pass(w, 512, rb, "resident")
+    pass(w, big, rb, "memory")

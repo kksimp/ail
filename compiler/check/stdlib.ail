@@ -15,9 +15,11 @@ STD_FUNCTIONS := [
         "gzip",
         "gzip_file",
         "inflate",
+        "inflate_lenient",
         "unbrotli",
         "unzip",
         "unzlib",
+        "unzlib_lenient",
         "unzstd",
         "zip_dir",
         "zlib",
@@ -57,6 +59,8 @@ STD_FUNCTIONS := [
         "sync_volume",
         "make_dir_one",
         "will_need",
+        "will_need_ranges",
+        "map_shared",
         "drop",
         "unmap",
         "lock",
@@ -155,6 +159,7 @@ STD_FUNCTIONS := [
         "stats",
         "udp",
     ],
+    ["once", "get", "set"],
     ["os", "hostname", "signals"],
     [
         "path",
@@ -204,8 +209,9 @@ STD_FUNCTIONS := [
         "replace_first",
         "split",
     ],
-    ["tensor", "from", "from_fn", "zeros"],
-    ["task", "cancelled", "check", "select", "set_threads", "stack_left", "threads"],
+    ["tensor", "from", "from_f32_le", "from_fn", "zeros"],
+    ["gc", "hint", "stats", "tune"],
+    ["task", "cancelled", "check", "limit_alloc", "select", "set_threads", "stack_left", "threads"],
     ["time", "cpu_ms", "mono_ns", "now_ms", "since_ms", "sleep_ms"],
     ["tz", "offset", "system"],
     ["ui", "clipboard_get", "clipboard_set", "key_code", "open"],
@@ -338,6 +344,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [Ty.ListOf(Ty.Unknown), Ty.ListOf(Ty.Int)],
             ret: self.tensor_ty(Ty.Unknown),
         )
+    if key == "tensor.from_f32_le"
+        return StdSig(params: [Ty.Bytes, Ty.ListOf(Ty.Int)], ret: self.tensor_ty(Ty.Num("f32")))
     if key == "tensor.from_fn"
         return StdSig(params: [Ty.ListOf(Ty.Int), Ty.Unknown], ret: self.tensor_ty(Ty.Unknown))
     if key == "tensor.zeros"
@@ -372,6 +380,10 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [text, Ty.Int, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Bytes))
     if key == "fs.map"
         return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Bytes))
+    if key == "fs.map_shared"
+        return StdSig(params: [text, Ty.Int], ret: self.fails_with("fs.IoError", Ty.Bytes))
+    if key == "fs.will_need_ranges"
+        return StdSig(params: [Ty.Bytes, Ty.ListOf(Ty.Int)], ret: Ty.Unit)
     # std.fs.42 (ADR 1331): a paging hint on a view, no result.
     if key == "fs.will_need"
         return StdSig(params: [Ty.Bytes, Ty.Int, Ty.Int], ret: Ty.Unit)
@@ -475,6 +487,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: Ty.MapOf(key: text, value: text))
     if [
         "compress.inflate",
+        "compress.inflate_lenient",
+        "compress.unzlib_lenient",
         "compress.gunzip",
         "compress.unzlib",
         "compress.unbrotli",
@@ -603,7 +617,15 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: u8_ptr)
     if key == "net.options"
         return StdSig(params: [], ret: self.std_struct("net.Options"))
-    if key == "net.stats"
+    if key == "once.get"
+        return StdSig(params: [text], ret: Ty.Int)
+    if key == "once.set"
+        return StdSig(params: [text, Ty.Int], ret: Ty.Unit)
+    if key == "gc.tune"
+        return StdSig(params: [Ty.Int, Ty.Int], ret: Ty.Unit)
+    if key == "gc.hint"
+        return StdSig(params: [], ret: Ty.Bool)
+    if key == "gc.stats" or key == "net.stats"
         return StdSig(params: [], ret: Ty.MapOf(key: text, value: Ty.Int))
     # std.net.25: a response whose body is read in pieces.
     if key == "net.open"
@@ -694,6 +716,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # conc.par.18
     if key == "task.threads" or key == "task.stack_left"
         return StdSig(params: [], ret: Ty.Int)
+    if key == "task.limit_alloc"
+        return StdSig(params: [Ty.Int], ret: Ty.Unit)
     if key == "task.set_threads"
         return StdSig(params: [Ty.Int], ret: Ty.Unit)
     if key == "time.now_ms"

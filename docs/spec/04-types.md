@@ -1613,7 +1613,10 @@ bytes of packed weights, `rb` a multiple of `g`) and `xt` made by `block_i8(2 * 
 `w[a..a + g].dot_u4i8(x[c..c + 2 * g])` for that token's `x`, and 0 for a lane past the last token. `out` is
 cleared and filled, and keeps its room for the next call; it must be mutable. `w` written as a slice of a variable or
 of a field is read in place, as for `type.bytes.19`, with no copy. A `g`, a row range, an `xt` or an output
-(more than 2^27 sums) that does not fit traps. *(ADR 1333)*
+(more than 2^27 sums) that does not fit traps. *(ADR 1333)* An `xt` of `6 * rb` bytes is also taken (and by
+`type.bytes.32` with `cx` empty): the three digit planes of one token, each made by `block_i8(2 * rb)` of one token, one
+after the other. The sums are those of the four lane form, plane `p` in lane `p` and lane 3 0, so `out` is `(r1 - r0) *
+(rb / g) * 4` long; the planes are read in one pass over the weights. *(ADR 1410)*
 
 ```ail rules=type.bytes.24
 fn main()
@@ -1757,7 +1760,31 @@ planes of `type.bytes.29`), `v = s0 + 256 * s1 + 65536 * s2` read as `fold_plane
 with `cx` as long as `sx`, one lane a token holds `v` and `term = s * (sx * v + cx) + b * xs`. `s` and `b` are the group's
 scale and bias. `w`, `sc` and `bi` written as slices of a variable or of a field are read in place. A shape that does not
 fit (the cases of `type.bytes.24`, scales or biases short of `r1` rows, a `sx`, `cx` or `xs` of another length, more than 16
-tokens or more lanes than `xt` has, more than 2^27 results) traps. *(ADR 1346)*
+tokens or more lanes than `xt` has, more than 2^27 results) traps. `ys.rows_u4i8_bf16(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` takes the same arguments and
+reads `sc` and `bi` as bfloat16 numbers (`b.bf16_le`) in place of half-precision ones; everything else, bit for bit, is as above. *(ADR 1346, ADR 1409)*
+
+**type.bytes.50** — *(experimental)* `ys.rows_u4i8_f32(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` and `ys.rows_u4i8_f32_bf16(w, sc, bi, xt, sx, cx, xs, rb, g, r0, r1)` on a
+`List[f32]` are `type.bytes.32` in the `f32` profile (`std.gpu.25`): the arguments, shapes, traps and lanes are those of
+`rows_u4i8` and `rows_u4i8_bf16`, with `sx`, `cx` and `xs` `List[f32]`s, and one finished `f32` is pushed for each row and token,
+the token the faster index. The integer sums are those of `type.bytes.24`; a group's term is `fold32_term` of `tools/gpu/msl/fold32.h`
+for modes 0 (`cx` empty: `s * sx * v + b * xs`, `v` the three digit planes of `type.bytes.29`) and 1 (`s * (sx * v + cx) + b * xs`), `v`
+rounded to `f32` and every multiplication and addition one correctly rounded `f32` operation, never fused; `s` and `b` are the
+group's scale and bias (half precision or bfloat16, both exactly `f32`). A row's value is not the terms added in order but their
+tree sum (`std.gpu.42`). The bits are the same on every target. *(ADR 1417)*
+
+```ail rules=type.bytes.50,std.gpu.42
+fn main()
+    w := b"\x21\x43\x21\x43\x21\x43\x21\x43"
+    sc := b"\x00\x3c\x00\x3c"                    # two scales of 1.0 (half precision)
+    bi := b"\x00\x00\x00\x00"
+    acts := b"\x01\x02\x03\x04\x01\x01\x01\x01\x01\x02\x03\x04\x01\x01\x01\x01"
+    sx := [0.5.to_f32(), 0.25.to_f32()]
+    cx := [0.0.to_f32(), 0.0.to_f32()]
+    xs := [0.0.to_f32(), 0.0.to_f32()]
+    mut ys := List[f32]()
+    ys.rows_u4i8_f32(w, sc, bi, acts.block_i8(16), sx, cx, xs, 8, 4, 0, 1)
+    print(ys[0])                                 # 25.5: the sums 34 and 34, the terms 17.0 and 8.5, added as a tree
+```
 
 **type.bytes.33** — *(experimental)* `ys.rows_q4_0(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q8_0(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q4_k(w, xt, sx, cx, nb, r0, r1)` on a
 `List[float]` are the same for the GGUF rows of `type.bytes.30`: `(r1 - r0) * k` floats pushed, `k = sx.len() / nb`, element
@@ -1894,6 +1921,29 @@ fn main()
     print(xs.u32_le(0))                 # 151190017
 ```
 
+**type.bytes.49** — *(experimental)* `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` on a `List[float]` pack the activations
+`x` for the block product and return the digits as `bytes`; `group` is an even number from 2 to 65536 that divides `x.len()`
+(at most 2^27 numbers; otherwise it traps). `sx` is cleared and filled, and keeps its room. For each group, in order, the sum
+`sa` of the magnitudes (added in order) and the scale `s`. `pack_planes`: `s = sa / lim` with `lim = 33554431 / 15 - group / 2`
+(1.0 when `sa` is 0); `xi = (x * (1.0 / s)).round()` (`type.num.9`) is written as the digits `d0 + 256 * d1 + 65536 * d2`, each
+from -128 to 127, as in `std.gpu.17`; the result is the three planes of `d0`, `d1` and `d2` bytes, `x.len()` each, one after
+the other, a group's even inputs before its odd ones, so `result.block_i8(x.len())` is the `xt` of
+`type.bytes.24` for three tokens; `sx` holds the `x.len() / group` scales. `pack_i8`: `s` is the largest magnitude over 127.0
+(1.0 when it is 0), `xi` is as above (from -127 to 127), the result is the `xi` as `i8` bytes in the same order, and `sx` holds
+the scales followed by the `x.len() / group` corrections `7.5 * (sum - s * k)`, `sum` the group's inputs added in order and
+`k` the group's `xi` added. A NaN or an `xi` out of range traps as `to_int` does. The results are those of the loops the
+rule describes written out, on every target. *(ADR 1411)*
+
+```ail rules=type.bytes.49
+fn main()
+    mut sx := List[float]()
+    xs := [1.0, -2.0, 4.0, 0.0]
+    d := sx.pack_i8(xs, 4)
+    print(d.len())
+    print(sx.len())
+    print(d.i8(0))                      # 32: x[0] over the scale 4 / 127
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
@@ -2008,7 +2058,14 @@ print(xs.index_of("b")) # 1
 - `xs.extend(ys)` appends the elements of the `List[T]` `ys`. Receiver
   `mut self`.
 - `xs.clear()` removes every element and `xs.reverse()` reverses in place.
-  Receivers are `mut self`.
+  Receivers are `mut self`. `clear` keeps the list's storage, so a list
+  emptied and filled again does not allocate while it stays within its
+  capacity.
+- `xs.reserve(n)` makes room for `n` more elements, so the next `n` pushes do
+  not grow the list. It changes neither the elements nor the length; an `n`
+  of 0 or less does nothing, and the room made for one call is limited (an
+  implementation MAY make less than `n` for a very large `n`; a push still
+  grows the list). Receiver `mut self`.
 - `xs.first()` returns the first element as a `T?`, or `none` if empty.
 
 `insert` traps unless `0 <= i <= xs.len()` and `remove_at` traps unless

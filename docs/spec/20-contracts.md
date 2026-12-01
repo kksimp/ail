@@ -302,7 +302,7 @@ before it in later branches and `else`, and that negation after an `if` whose
 every branch leaves (`return`, `break`, `continue`); `for i in a..b` and
 `a..=b`, for an immutable `i`; `len()` of a parameter or binding that is a
 `List`, `Map`, `Set` or `str`, which is between 0 and 2^57; the `ensures` of a
-top-level function called in `x := f(args)`; and `+`, `-`, `*`, `/` and `%`
+top-level function called in `x := f(args)` or as the value a function returns; the value of such a call when the callee's body is immutable `int` lets and one final expression of literals, parameters and `+`, `-`, `*`, `/`, `%`, worked out at the arguments' bounds (a constant for constant arguments); the bounds of every element of a `List` that such a call returns, from its `ensures result.all(|v| COND)` (`COND` made of comparisons, `+`, `-`, `*`, `/`, `%` and `abs()` of `v`), which `xs[i]` and `for v in xs` then read; and `+`, `-`, `*`, `/` and `%`
 (the last two by a positive constant), unary `-`, `and`, `or` and `not`. A
 `mut` name, a field, an element, a method call other than `len()`, a call in a
 condition, a float and a sized number carry no facts. In a condition an
@@ -318,6 +318,72 @@ fn digit(n int) int
 
 fn main()
     print(digit(42))
+```
+
+```ail tool=prove,FILE expect=proved rules=contract.prove.2
+fn lane_bound(group int, qmax int, amax int) int
+    group * qmax * amax
+
+fn lanes() int
+    ensures result < 16777216
+    lane_bound(64, 15, 255)
+
+fn capped(group int) int
+    requires group >= 0
+    requires group <= 64
+    ensures result <= 121920
+    x := lane_bound(group, 15, 127)
+    x
+
+fn digit(n int) int
+    requires n >= 0
+    ensures result < 10
+    n % 10
+
+fn last_digit(n int) int
+    requires n >= 0
+    ensures result < 10
+    digit(n)
+
+fn main()
+    print(lanes() + capped(64) + last_digit(77))
+```
+
+A function's own `ensures result.all(|v| COND)` is proved at a return of a list literal, or
+of a list comprehension over one `for` (with an optional `if`), whose element is an `int`
+expression of the facts above, or of a `mut` list local that `push` alone has built (it starts empty, `List[int]()`, or
+as a literal; the only uses of its name are `push`, `len`, `is_empty`, `contains`, `first`, `last`, `get`, an index read,
+a `for` over it and the `return`), each pushed element read at the facts where it is pushed. Any other body leaves it
+checked at run time.
+
+```ail tool=prove,FILE expect=proved rules=contract.prove.2
+fn acts(n int) List[int]
+    requires n >= 0
+    ensures result.all(|v| v.abs() <= 10)
+    [i % 11 - 5 for i in 0..n]
+
+fn first(n int) int
+    requires n >= 1
+    ensures result >= -10
+    ensures result <= 10
+    xs := acts(n)
+    xs[0]
+
+fn main()
+    print(first(3))
+```
+
+```ail tool=prove,FILE expect=proved rules=contract.prove.2
+fn squares_mod(n int) List[int]
+    requires n >= 0
+    ensures result.all(|v| v >= 0 and v < 100)
+    mut out := List[int]()
+    for i in 0..n
+        out.push(i % 100)
+    out
+
+fn main()
+    print(squares_mod(5).len())
 ```
 
 **contract.prove.3** — There is no solver: the result depends only on the

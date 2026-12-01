@@ -34,7 +34,7 @@ The full set of import paths, which the compiler's module list
 |---|---|
 | `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
-| `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
+| `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
 | `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
@@ -95,6 +95,7 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `protobuf` | Protocol Buffers wire format, `.proto` schemas, typed messages as `Json` | [std-protobuf.md](std-protobuf.md) |
 | `stats` | mean, median, stdev, percentile, histogram | [std-stats.md](std-stats.md) |
 | `throttle` | token bucket, sliding-window limiter, paced channels | [std-throttle.md](std-throttle.md) |
+| `pick` | run the fastest of several equal forms, timed per site | [std-pick.md](std-pick.md) |
 | `bitset`, `bloom` | dense bit sets, Bloom filters | [std-bitset.md](std-bitset.md), [std-bloom.md](std-bloom.md) |
 | `encoding` | WHATWG text encodings: decode and encode Shift_JIS, GBK, Big5, EUC-JP, EUC-KR, ISO-8859-x, windows-125x, UTF-16; streaming decoder | [std-encoding.md](std-encoding.md) |
 | `jobs` | background job queue: workers, priorities, delays, retries, recurring jobs | [std-jobs.md](std-jobs.md) |
@@ -107,6 +108,8 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `unicode` | normalization (NFC, NFD), case folding, grapheme clusters, display width, line and word breaking | [std-unicode.md](std-unicode.md) |
 | `i18n` | message catalogs: `.po`, `.mo`, JSON, plural rules, fallback, `{name}` holes | [std-i18n.md](std-i18n.md) |
 | `cloud.s3` | S3-compatible object storage: SigV4, get/put/list, multipart, presigned URLs | [std-cloud-s3.md](std-cloud-s3.md) |
+| `once` | process-wide `int` constants set once and readable inside `par` | `once.set(name, v)`, `once.get(name)` ([11](11-concurrency.md), `conc.par.25`) |
+| `gc` | a collector hint and the collector's pause counts | `gc.hint()`, `gc.stats()`, `gc.tune(goal_mb, growth)` ([06](06-memory.md), `mem.gc.8`, `mem.gc.9`) |
 | `tensor`, `mem`, `hw` | arrays of numbers, memory for C, fences | `std.tensor`, `std.mem`, [13](13-unsafe.md), [14](14-ffi.md) |
 | `ui`, `app`, `gfx`, `screen`, `audio`, `attach` | windows, apps, graphics, sound, agent control | `std.ui`, [std-app.md](std-app.md), [std-gfx.md](std-gfx.md), [std-screen.md](std-screen.md), [std-audio.md](std-audio.md), [std-attach.md](std-attach.md) |
 | `webm`, `vp9`, `opus` | media formats | [std-webm.md](std-webm.md), [std-vp9.md](std-vp9.md), [std-opus.md](std-opus.md) |
@@ -408,6 +411,32 @@ fn main() !
     cache := fs.map("prefix.cache")?
     print(cache[0])
     fs.unmap(cache)                           # `cache` must not be read again
+```
+
+**std.fs.56** — *(experimental)* Two additions for mapped files (ADR 1400).
+`fs.will_need_ranges(view bytes, ranges List[int])` is `fs.will_need` (`std.fs.42`) for each pair
+`ranges[2 * i]` (an offset) and `ranges[2 * i + 1]` (a length), in the order of the list, so the system starts
+reading the pages in the order the program will touch them; an unpaired last entry is ignored, and it is a hint with
+no result and no effect on what the program prints. `fs.map_shared(path str, len int) bytes ! IoError` maps the first
+`len` bytes of the file (`len` of 0 or less: the whole file) as `fs.map` does (`std.fs.36`), but the pages are the
+file's own (`MAP_SHARED`, still read-only for the program's reads): bytes written to the file afterwards, by this
+process (`fs.write_at`, `std.fs.34`) or another, show through the view, and the pages live in the system's file
+cache, not in the program's heap, so the system can drop them under pressure. The file must already hold `len`
+bytes, or the call fails with kind `other`: a view past the end of its file would fault. To grow a cache, extend
+the file with `write_at`, map again with the larger `len` and `fs.unmap` (`std.fs.44`) the old view; no bytes are
+copied. A file made shorter while it is mapped faults when the missing part is read, as in any program that maps a
+file. On Windows `map_shared` maps a private view like `fs.map`. *(ADR 1400)*
+
+```ail norun rules=std.fs.56
+use std.fs
+
+fn main() !
+    v := fs.map_shared("prefix.cache", 4096)?
+    fs.will_need_ranges(v, [0, 1024, 3072, 1024])   # the first and last KiB first
+    fs.write_at("prefix.cache", 4096, b"next block")?
+    w := fs.map_shared("prefix.cache", 4106)?      # the same pages, plus the new block
+    fs.unmap(v)
+    print(w[4096])
 ```
 
 **std.fs.45** — `fd_open(path str, mode int) int ! IoError` opens `path` and returns a descriptor the program
@@ -1159,6 +1188,22 @@ fn main() !
     print(compress.inflate(first + second + b"\x03\x00")?.text())   # hello hello hello hello hello hello 
 ```
 
+**std.compress.18** — `inflate_lenient(data bytes) bytes ! compress.CompressError` and
+`unzlib_lenient(data bytes) bytes ! compress.CompressError` read the DEFLATE stream as `inflate` and `unzlib` do but stop
+after its final block and ignore every byte that follows. `unzlib_lenient` checks the two header bytes (as
+`std.compress.10`) and ignores the Adler-32, so a wrong, missing or truncated trailer and padding after it are not
+errors. A malformed or cut-off DEFLATE stream still fails with `std.compress.9`. They are for data from the web, which
+decoders such as browsers read this way. *(ADR 1406)*
+
+```ail rules=std.compress.18
+use std.compress
+
+fn main() !
+    z := compress.zlib("abc abc abc")
+    bad := z[..z.len() - 1] + b"\x00junk"
+    print(compress.unzlib_lenient(bad)?.text())   # abc abc abc
+```
+
 **std.compress.6** — Output is read by the system `gzip` and `unzip` and
 their output is read back; the project's tests check this when the tools
 exist and say so when they don't. *(ADR 0445)*
@@ -1874,8 +1919,8 @@ certificate rules, and returns a `Conn` that reads and writes the
 decrypted stream. Failures are kind `tls`, or the transport's kind during
 the handshake. Closing a TLS connection, on either side, first sends the
 `close_notify` alert (RFC 8446, 6.1), so the peer can tell the end of the
-stream from a cut connection. The server side is `serve_tls` and `listen_tls`
-(`std.net.46`). *(ADR 0421, ADR 0360, ADR 1237, ADR 1367)*
+stream from a cut connection. `connect_tls` follows `HTTPS_PROXY` and `NO_PROXY` as an `https://` request does (`std.net.30`): it dials the proxy, opens a `CONNECT` tunnel to `host:port`, and runs TLS inside it; `c.peer()` then names the proxy. The server side is `serve_tls` and `listen_tls`
+(`std.net.46`). *(ADR 0421, ADR 0360, ADR 1237, ADR 1367, ADR 1404)*
 
 **std.net.14** — Serving needs a capability of its own. `serve` and
 `listen` have the effects `net`, `net.serve` and `io`; every other `std.net`
@@ -1990,8 +2035,8 @@ line (`set_cookie` gives `false`). `j.header_from(url, from, navigation)` and
 page `from` (`""` for one the user typed) with `navigation` true for a
 top-level `GET`: within one site every cookie goes; across sites `none` ones
 go, `lax` ones only on a navigation, `strict` ones never. A site is a host's
-last two labels, since there is no public suffix list. `header` and
-`matching` are the same-site case. *(ADR 0640)*
+registrable domain by the Public Suffix List (`psl.site_of`, `std.net.94`). `header` and
+`matching` are the same-site case. *(ADR 0640, ADR 1404)*
 
 **std.net.24** — `srv.shutdown()` stops a `Server` listening and closes its
 idle connections. A request that has already started to arrive is still
@@ -2042,7 +2087,7 @@ fn main()
     print(a.status + b.status)
 ```
 
-**std.net.30** — Proxies: when `HTTP_PROXY` (for `http://`) or `HTTPS_PROXY` (for `https://`) is set (the lowercase name wins) and the host doesn't match `NO_PROXY` (comma-separated hosts and domain suffixes, an optional `:port`, `*` for all), the request goes through that `http://[user:pass@]host[:port]` proxy: `http` as an absolute-form request with a `Proxy-Authorization: Basic` header when the proxy URL has a user, `https` through a `CONNECT` tunnel with TLS to the origin. Loopback hosts never use a proxy. A proxy that can't be reached fails with the `std.net.27` kinds; one that answers `CONNECT` with anything but 2xx fails with kind `protocol`; a variable that isn't an `http://` proxy URL fails with kind `bad_url`. The native client only. *(ADR 0869)*
+**std.net.30** — Proxies: when `HTTP_PROXY` (for `http://`) or `HTTPS_PROXY` (for `https://`) is set (the lowercase name wins) and the host doesn't match `NO_PROXY` (comma-separated hosts and domain suffixes, an optional `:port`, `*` for all), the request goes through that `http://[user:pass@]host[:port]` proxy: `http` as an absolute-form request with a `Proxy-Authorization: Basic` header when the proxy URL has a user, `https` through a `CONNECT` tunnel with TLS to the origin. Loopback hosts never use a proxy. A proxy that can't be reached fails with the `std.net.27` kinds; one that answers `CONNECT` with anything but 2xx fails with kind `protocol`; a variable that isn't an `http://` proxy URL fails with kind `bad_url`. `net.connect_tls` and `net.connect_tls_within` use `HTTPS_PROXY` the same way (`std.net.13`). The native client only. *(ADR 0869, ADR 1404)*
 
 ```ail norun rules=std.net.30
 use std.net
@@ -2091,6 +2136,18 @@ fn main() !
             b.close()
             break
     print("{b.status} {total}")
+```
+
+**std.net.94** — `use std.net.psl` gives the Public Suffix List's view of a host name. `psl.public_suffix(host str) str` is the longest rule of the list that ends the name (`co.uk` for `www.example.co.uk`, `github.io` for `user.github.io`), with the list's wildcard (`*.x`) and exception (`!x`) rules; a name the list does not know has its last label as its suffix. `psl.site_of(host str) str` is the site (registrable domain): the suffix and one label more, or the name itself when it is a suffix, a single label or an IP address (an IPv6 literal, or four decimal parts, is its own site). The name is lowered, a trailing `.` dropped, and rules are matched in punycode, as a URL carries the host. Both are pure and have no effects. The list is embedded in `std/net/psl.ail`, generated by `tools/psl/gen_psl.py` from `publicsuffix.org` (Mozilla Public License 2.0, `NOTICE`), ICANN and private sections both; it is refreshed with the toolchain. The cookie jar's `SameSite` check (`std.net.23`) judges two hosts the same site by `psl.site_of`. *(ADR 1404)*
+
+```ail rules=std.net.94
+use std.net.psl
+
+fn main()
+    print(psl.site_of("www.example.co.uk"))        # example.co.uk
+    print(psl.public_suffix("user.github.io"))     # github.io
+    print(psl.site_of("user.github.io"))           # user.github.io
+    print(psl.site_of("co.uk"))                    # co.uk
 ```
 
 **std.net.32** — Readiness sets: the server waits for its listener and its parked keep-alive connections (`std.net.22`) in an `epoll` set on Linux, a `kqueue` set on macOS and a completion port on Windows, so the cost of a wait does not grow with the number of idle connections. Nothing a program can observe changes: the same requests get the same answers in any order, a quiet connection holds up no other, and the deadlines of `std.net.10` and `std.net.22` still apply. A wait on a single connection (a client call, `read`) stays `poll`. If the system gives no set, the server falls back to a `poll` loop over its connections. The native runtime only. *(ADR 1009)*
@@ -4818,7 +4875,8 @@ by a `k` by `n` one. Element `(i, j)` adds `a(i, p) * b(p, j)` for `p` from
 0 to `k - 1`, in that order, starting from zero: exactly the plain triple
 loop. Tensors that aren't both 2-D, or whose inner sizes differ, trap. When
 `m * k * n` is at least 64³ the rows are split across the thread pool
-(`conc.par.9`); the result doesn't change. *(ADR 0329)*
+(`conc.par.9`); the result doesn't change. With one column in `b` every element is one chain of adds, so the
+speed is the add latency: use `a.dot(v)` for a single vector (ADR 1399). *(ADR 0329)*
 
 **std.tensor.8** — `t.map(|x| e)` evaluates `e` once per element, in
 row-major order, with `x` bound to the element, and gives a tensor of the
@@ -4982,6 +5040,25 @@ fn main()
     print(a.to_list())             # [1.0, 2.0, 3.0, 4.0]
     print(a.to_float().sum())      # 10.0
     print(a.map(|x| x * x).sum())  # 30.0
+```
+
+**std.tensor.26** — `tensor.from_f32_le(b, shape)` is a `Tensor[f32]` of the given shape whose elements are the
+little-endian `f32` numbers of the `bytes` `b`, in row-major order: element `i` is `b.f32_le(4 * i)`. `b` must hold
+exactly four bytes for every element of `shape`, and `shape` follows std.tensor.2 (no negative size, no more than
+2^40 elements); otherwise the call traps, naming the length that was given. On native targets the data is copied
+once, with no `List[float]` in between, so a row block of weights stored as `f32` in a mapped file
+(`fs.map`) becomes a tensor without the 8-byte round trip of `tensor.from(b.f32s_le(0, n), shape).to_f32()`. The
+elements are the stored bit patterns, so a NaN keeps its payload. Experimental in 0.3
+([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1399)*
+
+```ail rules=std.tensor.26
+fn main()
+    mut raw := List[u8]()
+    for x in [1.5, -2.0, 0.25, 4.0]
+        raw.push_f32_le(x)
+    t := tensor.from_f32_le(bytes.from_list(raw), [2, 2])
+    print(t.sum())          # 3.75
+    print(t.matmul(t))      # tensor.from([1.75, -11.0, 1.375, 15.5], [2, 2]).to_f32()
 ```
 
 **std.tensor.23** — `t.top2(axis)` on a `float` or `f32` tensor gives three

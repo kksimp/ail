@@ -1,0 +1,73 @@
+# type.bytes.24 (ADR 1410): `out.block_u4i8(w, xt, rb, g, r0, r1)` with `xt` of `6 * rb` bytes, the three digit planes of one
+# token one after the other (each laid out as for one token), gives the sums of the four lane form: the planes in lanes 0 to 2,
+# lane 3 zero. On the targets whose kernel takes it (groups of a multiple of 32) and on those that don't.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## The planes of `xt`: each one's single token form, one after the other.
+fn planes(a0 bytes, a1 bytes, a2 bytes, k int) bytes
+    mut xs := List[u8]()
+    for a in [a0, a1, a2]
+        p := a.block_i8(k)
+        for i in 0..p.len()
+            xs.push_u8(p.u8(i))
+    bytes.from_list(xs)
+
+fn want(w bytes, acts bytes, rb int, g int, row int, grp int) int
+    mut s := 0
+    for j in 0..g
+        b := w.u8(row * rb + grp * g + j)
+        s += (b & 15) * acts.i8(grp * 2 * g + j)
+        s += (b >> 4) * acts.i8(grp * 2 * g + g + j)
+    s
+
+fn main()
+    mut bad := 0
+    for shape in [
+        [32, 32],
+        [64, 32],
+        [96, 32],
+        [128, 32],
+        [160, 32],
+        [512, 64],
+        [4096, 4096],
+        [16, 16],
+        [48, 16],
+        [100, 20],
+    ]
+        rb := shape[0]
+        g := shape[1]
+        k := 2 * rb
+        w := noise(6 * rb, 3 + rb)
+        a0 := noise(k, 11)
+        a1 := noise(k, 12)
+        a2 := noise(k, 13)
+        xt := planes(a0, a1, a2, k)
+        mut out := List[int]()
+        out.block_u4i8(w, xt, rb, g, 1, 5)
+        groups := rb / g
+        if out.len() != 4 * groups * 4
+            print("shape {rb}/{g}: {out.len()} sums")
+            bad += 1
+            continue
+        for row in 1..5
+            for grp in 0..groups
+                at := ((row - 1) * groups + grp) * 4
+                if out[at] != want(
+                    w,
+                    a0,
+                    rb,
+                    g,
+                    row,
+                    grp,
+                ) or out[at + 1] != want(w, a1, rb, g, row, grp)
+                    bad += 1
+                if out[at + 2] != want(w, a2, rb, g, row, grp) or out[at + 3] != 0
+                    bad += 1
+    print("bad {bad}")

@@ -55,7 +55,8 @@ fn rows_u4i8_check(
             return 3
     elif n != 2 * rb and n != 8 * rb and n != 16 * rb and n != 32 * rb
         return 3
-    tw := n / (2 * rb)
+    # `6 * rb` bytes: the three planes of one token one after the other (ADR 1410), the sums of four lanes.
+    tw := if n == 6 * rb then 4 else n / (2 * rb)
     rows_shape(
         tw,
         gpr,
@@ -216,14 +217,18 @@ fn rows_u4i8(
     xs List[float],
     rbg int,
     span int,
-    mode int,
 )
-    rb := rbg.shr(17)
-    g := rbg.bit_and(131071)
+    # Bit 60 of `rbg` says the scales and biases are bfloat16 (`rows_u4i8_bf16`), not half precision.
+    bf := rbg.shr(60) == 1
+    rbm := rbg.bit_and(1152921504606846975)
+    rb := rbm.shr(17)
+    g := rbm.bit_and(131071)
     r0 := span.shr(32)
     r1 := span.bit_and(4294967295)
     rows := r1 - r0
     gpr := rb / g
+    # The scales' format for the fused kernels: 1 bfloat16, 0 half precision.
+    mode := if bf then 1 else 0
     k := load64(list_addr(sx)) / gpr
     one := load64(list_addr(cx)) != 0
     rows_room(ys, rows * k)
@@ -259,11 +264,10 @@ fn rows_u4i8(
             xs,
             rbg,
             (r0 + 4 * quads).shl(32).bit_or(r1),
-            mode,
         )
         return
     if raw3
-        rows_u4i8(ys, w, wo, sc, so, bi, bo, bblock_pack(xt, 2 * rb), sx, cx, xs, rbg, span, mode)
+        rows_u4i8(ys, w, wo, sc, so, bi, bo, bblock_pack(xt, 2 * rb), sx, cx, xs, rbg, span)
         return
     tw := load64(str_addr(xt)) / (2 * rb)
     sxd := load64(list_addr(sx) + 16)
@@ -314,12 +318,12 @@ fn rows_u4i8(
     mut a := r0
     while a < r1
         b := r1.min(a + step)
-        bblock_u4i8(out, w, wo, xt, rbg, a.shl(32).bit_or(b))
+        bblock_u4i8(out, w, wo, xt, rbm, a.shl(32).bit_or(b))
         n := (b - a) * gpr
         scf := load64(list_addr(hf) + 16)
         zf := scf + 8 * n
-        rows_widen(scp + 2 * a * gpr, scf, n, mode)
-        rows_widen(bip + 2 * a * gpr, zf, n, mode)
+        rows_halves(scp + 2 * a * gpr, scf, n, bf)
+        rows_halves(bip + 2 * a * gpr, zf, n, bf)
         yq := list_addr(ys)
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)
@@ -562,24 +566,22 @@ fn vec_fold_mlxk(blk int)
         sc += load64(blk + 104)
         out += kb
 
-## `rows_halves`, or with `mode` 1 the same for bfloat16 numbers (`rows_u4i8_bf16`).
-fn rows_widen(src int, dst int, n int, mode int)
-    if mode == 0
-        rows_halves(src, dst, n)
-        return
+## The `n` half-precision numbers (bfloat16 when `bf`) at `src` widened to doubles at `dst` (`vec_f16w` or `vec_bf16w` for the runs of 8, the rest one at a time).
+fn rows_halves(src int, dst int, n int, bf bool)
     body := n / 8 * 8
     if body > 0
-        vec_bf16w(src, dst, body)
+        if bf
+            vec_bf16w(src, dst, body)
+        else
+            vec_f16w(src, dst, body)
     for i in body..n
-        storef(dst + 8 * i, bytes_conv_bf16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256))
-
-## The `n` half-precision numbers at `src` widened to doubles at `dst` (`vec_f16w` for the runs of 8, the rest one at a time).
-fn rows_halves(src int, dst int, n int)
-    body := n / 8 * 8
-    if body > 0
-        vec_f16w(src, dst, body)
-    for i in body..n
-        storef(dst + 8 * i, rows_f16(src + 2 * i))
+        if bf
+            storef(
+                dst + 8 * i,
+                bytes_conv_bf16_bits(load8(src + 2 * i) + load8(src + 2 * i + 1) * 256),
+            )
+        else
+            storef(dst + 8 * i, rows_f16(src + 2 * i))
 
 ## Rows `r0..r1` of `nb` blocks of `kind` (0 Q4_0, 1 Q8_0, 2 Q4_K) from byte `wo` of `w`, against `xt`; `sx`, `cx` hold
 ## `k = sx.len() / nb` numbers a block. Q4_0 and Q8_0 with an empty `cx` (three lanes a token):
@@ -739,35 +741,6 @@ fn vec_fold_q(blk int)
         sums += 2 * rb
         wp += 2 * rw
     store64(blk + 80, out)
-
-## `sx.pack_planes(x, group, lim)` and `sx.pack_i8(x, group)` on a `List[float]` (kksimp/ail#1887; the packing of std.gpu.17
-## and std.gpu.20 on the CPU, as type.bytes.32 reads it): why a call does not run, 0 for none.
-fn pack_check(x List[float], group int, lim int) int
-    n := load64(list_addr(x))
-    if group < 2 or (group & 1) != 0 or n % group != 0 or lim < 1
-        return 8
-    0
-
-## The three digit planes of `x` in groups of `group`: per group `s = sum(|x|) / lim` (1.0 for a zero group) pushed to `ys`,
-## each input `xi = round(x * (1 / s))` split into signed bytes `d0 + 256 d1 + 65536 d2` (each from -128 to 127), the inputs
-## of a group in the order of `block_i8` (the even ones, then the odd ones). Returns the planes one after the other, `n` bytes
-## each: the `xt` of `rows_u4i8` for three planes. Where `pack_fast` the groups go through the assembled kernel
-## (`vec_pack_planes`) until one whose `sum(|x|)` is not finite; `pack_def` (the definition) takes the rest.
-fn pack_planes(ys List[float], x List[float], group int, lim int) str
-    ng := load64(list_addr(x)) / group
-    r := pack_run(ys, x, group, lim.to_float(), 3, ng)
-    store64(list_addr(ys), load64(list_addr(ys)) + ng)
-    str_at(r)
-
-## One digit a group (the 8-bit activations): `s = max(|x|) / 127` (1.0 for a zero group), `xi = round(x * (1 / s))` as one
-## byte in the order of `block_i8`; pushes `s` and `sum(x) - s * sum(xi)` (the sums in input order) for each group, two numbers
-## a group. Returns the `n` bytes. The kernel (`vec_pack_i8`) as for `pack_planes`, until a group whose `sum(x)` is not
-## finite.
-fn pack_i8(ys List[float], x List[float], group int) str
-    ng := load64(list_addr(x)) / group
-    r := pack_run(ys, x, group, 127.0, 1, ng)
-    store64(list_addr(ys), load64(list_addr(ys)) + 2 * ng)
-    str_at(r)
 
 ## The bytes of `pack_planes` (`planes` 3) or `pack_i8` (1), the scales written past the end of `ys` (room made, its length
 ## not changed). The block of the kernel and of `pack_def`: 0 the inputs of the first group, 8 the plane 0 bytes of the

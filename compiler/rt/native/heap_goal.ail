@@ -43,6 +43,16 @@ HG_WN := 479
 ## A window has to span this many nanoseconds and collections to count.
 HG_WNS := 10000000
 HG_WCOLL := 3
+## The program's own settings (mem.gc.9), 0 when automatic: the least bytes
+## between collections, and the growth in percent of the live bytes.
+HG_UFLOOR := 485
+HG_UGROW := 486
+## The counters of `gc.stats()` (mem.gc.8): collections, nanoseconds paused in
+## all and in the longest one, and the hints that started a collection.
+HG_NCOLL := 480
+HG_PAUSE := 481
+HG_PMAX := 482
+HG_HINTS := 483
 ## A trial is kept when the run time per allocated byte did not rise by more
 ## than this many per 1000.
 HG_TOL := 10
@@ -128,6 +138,10 @@ fn hg_goal(live int) int
         took = 0
     if span < took
         span = took
+    hset(HG_NCOLL, hs(HG_NCOLL) + 1)
+    hset(HG_PAUSE, hs(HG_PAUSE) + took)
+    if took > hs(HG_PMAX)
+        hset(HG_PMAX, took)
     gc := hs(HG_GC) / 2 + took
     whole := hs(HG_ALL) / 2 + span
     hset(HG_GC, gc)
@@ -195,6 +209,10 @@ fn hg_goal(live int) int
     hset(HG_SLACK, slack)
     hset(HG_FLOOR, floor)
     mut goal := live / 4 * slack
+    if hs(HG_UGROW) > 0
+        goal = live / 100 * hs(HG_UGROW)
+    if hs(HG_UFLOOR) > 0
+        floor = hs(HG_UFLOOR)
     if goal < floor
         goal = floor
     hg_release(goal)

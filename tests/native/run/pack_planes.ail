@@ -1,4 +1,4 @@
-# kksimp/ail#1887: `sx.pack_planes(x, group, lim)` and `sx.pack_i8(x, group)` give the bytes and numbers of the loops a
+# kksimp/ail#1887, type.bytes.49: `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` give the bytes and numbers of the loops a
 # caller writes for the packing of std.gpu.17 and std.gpu.20 (three digit planes, or one byte a group), bit for bit: groups
 # of a multiple of 16 inputs through the assembled kernels where there are some (compiler/x64/kernels_pack.ail), the
 # others through the definition.
@@ -49,6 +49,7 @@ fn ref_planes(x List[float], group int, lim int, mut sx List[float]) bytes
 
 fn ref_i8(x List[float], group int, mut sx List[float]) bytes
     mut a := List[u8]()
+    mut cs := List[float]()
     mut g := 0
     while g < x.len()
         mut mx := 0.0
@@ -67,8 +68,9 @@ fn ref_i8(x List[float], group int, mut sx List[float]) bytes
                 a.push((xi & 255).to_u8())
                 j += 2
         sx.push(s)
-        sx.push(sum - s * si.to_float())
+        cs.push(7.5 * (sum - s * si.to_float()))
         g += group
+    sx.extend(cs)
     bytes.from_list(a)
 
 fn main()
@@ -90,10 +92,10 @@ fn main()
             group := shape[1]
             lim := 33554431 / 15 - group / 2
             mut s1 := [7.0]
-            mut s2 := [7.0]
-            p1 := s1.pack_planes(x, group, lim)
+            mut s2 := List[float]()
+            p1 := s1.pack_planes(x, group)
             p2 := ref_planes(x, group, lim, mut s2)
-            mut t1 := List[float]()
+            mut t1 := [7.0, 8.0]
             mut t2 := List[float]()
             q1 := t1.pack_i8(x, group)
             q2 := ref_i8(x, group, mut t2)

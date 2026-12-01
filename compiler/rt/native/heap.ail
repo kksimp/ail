@@ -170,6 +170,7 @@ fn heap_init(top int)
     if pages < 0
         fail(1, 0, 0)
     hset(H_PAGES, pages)
+    hr_init()
     hset(H_PMARK, pages + (size / PAGE + 1) * 8)
     # Windows commits what it reserves: no leaf pages there (`alloc_str`).
     if target() != 3
@@ -256,7 +257,16 @@ fn heap_pages_try(np int, tried int, zero int) int
     mut i := hint
     mut run := 0
     mut start := 0
-    if nofit == 0 or np < nofit
+    if hr_ready()
+        # The free-run index (heap_runs.ail): the lowest run that fits, else
+        # the run at the top, which new pages continue.
+        s := hr_take(np)
+        if s >= 0
+            start = s
+            run = np
+        else
+            run = hr_take_tail(top_i)
+    elif nofit == 0 or np < nofit
         # Whole spans are stepped over by their first page's count.
         mut lowest := -1
         while i < top_i and run < np
@@ -312,6 +322,7 @@ fn heap_pages_try(np int, tried int, zero int) int
 
 ## Count `bytes` against the collection trigger and collect when due.
 fn heap_account(bytes int)
+    budget_charge(bytes)
     mut a := hs(H_ALLOCD) + bytes
     if a > hs(H_THRESH)
         gc_collect()
@@ -444,6 +455,7 @@ fn alloc_z(n int, kind int, zero int) int
 ## `alloc_z` for everything the fast path does not take: large objects, a
 ## class with no block ready, a collection or time check due.
 fn alloc_slow(n int, kind int, zero int) int
+    budget_check()
     # With threads, the shared heap state is guarded by one lock; each thread
     # refills its own cache under it (ADR 0599, ADR 0943).
     if load64(global(MULTI)) == 0
@@ -469,6 +481,7 @@ fn alloc_slow(n int, kind int, zero int) int
 ## classes, except under the leak report and the heap checks, which read a mark in
 ## every header: there the leaf tables stay empty and every string lands here.
 fn alloc_slow_leaf(n int) int
+    budget_check()
     if hs(26) != 0 or hs(LK_STATE) != 0
         return alloc_slow(n, KIND_STR, 0)
     if load64(global(MULTI)) == 0

@@ -1,0 +1,35 @@
+# mem.gc.9: `gc.tune` raises the least bytes between collections and sets the growth, so a program trades memory for fewer collections.
+use std.gc
+
+fn stat(m Map[str, int], key str) int
+    m.get(key) else -1
+
+fn churn(rounds int) int
+    mut total := 0
+    for r in 0..rounds
+        row := [r, r + 1, r + 2, r + 3, r + 4, r + 5, r + 6, r + 7]
+        total += row.len()
+    total
+
+fn collections_during(rounds int) int
+    before := stat(gc.stats(), "collections")
+    _ := churn(rounds)
+    stat(gc.stats(), "collections") - before
+
+fn main()
+    # Automatic: a few MiB between collections.
+    auto := collections_during(4_000_000)
+    # A least of 512 MiB: far fewer.
+    gc.tune(512, 0)
+    wide := collections_during(4_000_000)
+    print(auto > wide)
+    print(wide <= 1)
+    # Back to automatic.
+    gc.tune(0, 0)
+    again := collections_during(4_000_000)
+    print(again >= 1)
+    # A growth of 50 percent keeps working.
+    gc.tune(0, 50)
+    _ := collections_during(1_000_000)
+    print(stat(gc.stats(), "live_bytes") >= 0)
+    gc.tune(0, 0)

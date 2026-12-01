@@ -32,6 +32,15 @@ fn main() ! gpu.GpuError
         "dot32",
     )
     assert(decode.f32_bits(1.0.to_f32()) == 1065353216, "f32_bits of 1.0")
+    # std.gpu.43: tree32 pads to a power of two (at least 4) and adds adjacent pairs level by level
+    t1 := 1.0.to_f32()
+    t0 := 0.0.to_f32()
+    assert(decode.tree32([t1]) == t1, "tree32 of one value")
+    assert(decode.tree32([t1, t1, t1, t1, t1]).to_float() == 5.0, "tree32 pads five to eight")
+    # 2^24 + 1 is not an f32: a left fold of [2^24, 0, 1, 1] stays 2^24, the tree adds 1 + 1 first and gives 2^24 + 2
+    big := 16777216.0.to_f32()
+    assert(decode.tree32([big, t0, t1, t1]).to_float() == 16777218.0, "tree32 adds pairs first")
+    assert(decode.tree32(List[f32]()) == t0, "tree32 of no values")
     dev := gpu.open() else
         print("gpu ops32 ok")
         return

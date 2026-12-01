@@ -24,3 +24,7 @@
 - **Binary limbs for `BigInt`:** faster bit operations, but every operation and the text conversion change; the issue's cost came from emulating with division, which this removes.
 - **Making the web tailoring the default of `line_segments`:** it would break the UAX #14 conformance of an experimental function other code may rely on.
 - **`List[i16]` loads for lanes:** a list of that element type is not a native list kind; `List[int]` and `List[u8]` are.
+
+## Amendment 2026-11-30: the vector forms ([ADR 1403](1403-lane-mixer-vector-forms.md))
+
+The code generator follow-up above is done for `mulhi`, `wrapping_sub`, `sat_sub` (`I16x16`), `wrapping_mul` and the `List[u8]` loads and stores.

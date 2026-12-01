@@ -947,6 +947,30 @@ fn main()
     print(out)
 ```
 
+**conc.par.25** — `std.once` holds process-wide `int` constants, set once at the start and
+read from anywhere, a `par` body included. `once.set(name str, v int)` publishes `v` under
+`name` (1 to 40 bytes, at most 64 names); setting the same name again to the same value does
+nothing, and to another value traps. `once.get(name str) int` returns the value and traps when
+the name was never set. `set` has the `io` effect, so a `par` body cannot call it
+(`conc.par.2`); `get` has no effect, so a `par` body may read a constant without it being
+passed through every call, and the loop stays deterministic (`conc.par.1`) as long as the
+constants are set before it starts. A constant set while a region is already running is
+not visible to that region. *(ADR 1398)*
+
+```ail rules=conc.par.25,conc.par.3
+use std.once
+
+fn scale(i int) int
+    i * once.get("scale")
+
+fn main()
+    once.set("scale", 3)                      # chosen once, here: it could be timed at start
+    mut r := [0, 0, 0, 0]
+    par for i in 0..4
+        r[i] = scale(i)
+    print(r)                                  # [0, 3, 6, 9]
+```
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next
@@ -961,6 +985,9 @@ fn main()
     task.set_threads(2)
     print(task.threads())
 ```
+
+A cap for one scope: read the cap, set the smaller one, run, and set the old one back
+(`old := task.threads()`, `task.set_threads(2)`, the work, `task.set_threads(old)`).
 
 **conc.par.19** — On Windows a waiting thread polls, so waking the workers and
 seeing them finish costs a parallel region about two timer ticks (31 ms). After

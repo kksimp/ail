@@ -1065,7 +1065,7 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "vfma" => vec_inst(i)
         "vfcmp" | "vround" | "vshl" => vec_inst(i)
         "lpack" | "lext" | "lwiden" | "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum8" => self.lane_wide_inst(i)
-        "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "ltbl" | "lload" | "lbcast16" => self.lane_alu_inst(i)
+        "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "lalu" | "ltbl" | "lload" | "lstore" | "lbcast16" => self.lane_alu_inst(i)
         "sqrt" | "floor" | "ceil" =>
             xa := self.xmm(i.arg(0), X0)
             d := self.out_xmm(i.dst, X0)
@@ -1849,9 +1849,20 @@ fn Gen.prim(mut self, i mir.Inst)
             self.a.lea(d, at_sym("globals", 8 * self.nglobals))
             self.put_gpr(i.dst, d)
         "gc_regs" =>
+            # The caller's registers (mem.gc.10, ADR 1418): one this function saved holds this function's value
+            # now, and its caller's is in the save slot at `rbp - 8 * (j + 1)`.
             b := self.gpr(i.arg(0), S0)
             for k in 0..5
-                self.a.mov_mr(at(b, 8 * k), [RBX, 12, 13, 14, 15][k])
+                r := [RBX, 12, 13, 14, 15][k]
+                mut j := -1
+                for q in 0..self.saved_ints.len()
+                    if self.saved_ints[q] == r
+                        j = q
+                if j >= 0
+                    self.a.mov_rm(S1, at(RBP, 0 - 8 * (j + 1)))
+                    self.a.mov_mr(at(b, 8 * k), S1)
+                else
+                    self.a.mov_mr(at(b, 8 * k), r)
             d := self.out_gpr(i.dst, S1)
             self.a.mov_rr(d, RSP)
             self.put_gpr(i.dst, d)
