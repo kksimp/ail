@@ -13,8 +13,11 @@ for cfg in "1 32" "2 32" "4 32" "1 1" "1 4" "2 8" "4 4"; do set -- $cfg; g++ -O1
 "$out/ops"
 "$out/ops32"
 "$out/product32" | tail -1
-if grep -nE '^}\s+\\$' tools/gpu/msl/layer32.h; then exit 1; fi  # a macro's last line must not continue (it would swallow the next line in Metal only)
+g++ -O1 -ffp-contract=off -std=c++17 -o "$out/gemvk" tools/gpu/test_gemvk.cpp
+"$out/gemvk" | tail -1
+if grep -nE '^}\s+\\$' tools/gpu/msl/layer32.h tools/gpu/msl/gemvk.h; then exit 1; fi  # a macro's last line must not continue (it would swallow the next line in Metal only)
 for cfg in "1 32" "2 32" "4 32" "1 1" "1 4" "2 8" "4 4"; do set -- $cfg; "$out/fused32_$1_$2"; done
 python3 tools/gpu/gen_msl.py --check
 python3 tools/gpu/gen_quant_msl.py --check
+python3 tools/gpu/kbench/gen.py --check
 rm -rf "$out"
