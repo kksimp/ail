@@ -813,12 +813,19 @@ fn time_sleep_ms(ms int)
     multi := load64(global(MULTI)) != 0
     # The thread's own timespec, allocated before parking.
     ts := if target() == 3 then 0 else alloc_raw(16, KIND_BYTES)
+    # A pool worker asleep here stops counting as running, as in a network wait (native.task.2,
+    # conc.task.2): a task queued meanwhile gets a thread instead of waiting for the sleep to end.
+    lend := multi and worker_index() >= 0
+    if lend
+        wait_enter()
     mut parked := 0
     if multi
         parked = blocked_enter()
     time_sleep_raw(ms, ts)
     if multi
         blocked_leave(parked)
+    if lend
+        wait_leave()
 
 ## Sleep `ms` milliseconds (positive) with the two words at `ts` as the
 ## timeout's room. Nothing here allocates: the caller may be parked.
