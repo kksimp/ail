@@ -269,6 +269,29 @@ height `h` at `y + (h - sans_line * size / 13) / 2` with no per-platform
 constant; `0` when the host does not say, and an app then uses its own
 constant. `event(kind)` makes it `0`. *(ADR 1034)*
 
+**std.app.35** — `trait App` has `size(self) WindowSize?` (default `none`);
+`struct WindowSize` is `w` and `h` (ints, points). When it is `some`, the
+`view` line carries `"size":{"w":W,"h":H}`. A host reads it from the first
+`view` line only and opens its window at that size (clamped to its minimum
+and to the screen); later lines never resize the window. The environment
+variable `AIL_APP_SIZE=WxH` overrides it. A host that cannot size its window
+ignores the field. *(ADR 1405)*
+
+**std.app.36** — `Op.StrSpaced(x, y, text, font, size, fg, bold, italic,
+underline, spacing)` is `Str` with `spacing` (float, points, may be negative)
+added after each grapheme (CSS `letter-spacing`). The host lays the run out as
+one, so shaping and kerning inside the run hold; `spacing` 0 is `Str`. On the
+wire the op is `{"kind":"Str", ..., "spacing":S}`, so a host that does not
+know the member draws the text unspaced. *(ADR 1421)*
+
+**std.app.37** — `Op.ClipRound(x, y, w, h, tl, tr, br, bl)` is `Clip` with a
+circular radius at each corner, clockwise from the top left (points, at least
+0; a negative one counts as 0). When two radii on one side sum to more than
+that side, all four are scaled down together by the smallest factor that
+fits (as CSS does). `Unclip` ends it like any `Clip`. On the wire the op is
+`{"kind":"Clip", ..., "radii":[TL,TR,BR,BL]}`, so a host that does not know
+the member clips to the rectangle and the `Unclip` still balances. *(ADR 1421)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11
@@ -535,6 +558,41 @@ fn main()
     j := parse_json("\{\"kind\":\"resize\",\"sans_line\":18}") else Json.Null
     r.update(app.event_from_json(j))
     print(r.top)
+```
+
+```ail rules=std.app.36,std.app.37
+use std.app
+
+fn main()
+    spaced := app.Op.StrSpaced(x: 4.0, y: 4.0, text: "ail", font: "sans", size: 13.0, fg: 0, bold: false, italic: false, underline: false, spacing: 1.5)
+    clip := app.Op.ClipRound(x: 0.0, y: 0.0, w: 100.0, h: 40.0, tl: 8.0, tr: 8.0, br: 0.0, bl: 0.0)
+    print(spaced.to_json().to_text().contains("\"kind\":\"Str\""))
+    print(spaced.to_json().to_text().contains("\"spacing\":1.5"))
+    print(clip.to_json().to_text().contains("\"radii\":[8,8,0,0]"))
+    print(app.outline(app.canvas("c", 0.0, 0.0, [clip, spaced, app.Op.Unclip])))
+```
+
+```ail rules=std.app.35
+use std.app
+
+## An app that asks for a 640 by 400 window.
+struct Sized
+    n int
+
+impl app.App for Sized
+    fn update(mut self, ev app.Event)
+        n += 1
+
+    fn view(self) app.Node
+        app.label("hi")
+
+    fn size(self) app.WindowSize?
+        app.WindowSize(w: 640, h: 400)
+
+fn main()
+    s := Sized(n: 0)
+    line := app.frame(s)
+    print(line.contains("\"size\":\{\"w\":640,\"h\":400}"))
 ```
 
 ```ail rules=std.app.26

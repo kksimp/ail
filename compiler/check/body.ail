@@ -2026,12 +2026,12 @@ fn Checker.check_field_defaults(mut self, struct_index int)
     scope = scope_of(declared)
     for k in 0..st.fields.len()
         d := st.fields[k].default else continue
-        if bad := plain_default(d)
+        if bad := self.field_default_bad(d, field_types[struct_index][k])
             err_help(
                 "type.struct.8",
                 expr_pos(bad),
                 "`{st.fields[k].name}`'s default isn't a plain constant",
-                "write literals, `none`, `[]`, `\{}`, or lists, sets, maps and tuples of them; a default has no names or calls, so build anything else where you write the literal",
+                "write literals, `none`, `[]`, `\{}`, lists, sets, maps and tuples of them, or a variant without fields such as `Mode.Fast`; a default has no other names or calls, so build anything else where you write the literal",
             )
             continue
         want := field_types[struct_index][k]
@@ -2039,6 +2039,22 @@ fn Checker.check_field_defaults(mut self, struct_index int)
         if not accepts(want, got)
             mismatch_value("type.struct.5", d, want, got)
     locals = []
+
+## The first part of a field default that isn't a plain constant or a payload-free
+## enum variant written `Enum.Variant` (type.struct.8). A variant is typed
+## first, so the module's own names resolve; only a variant of an enum passes.
+fn Checker.field_default_bad(mut self, d ast.Expr, want Ty) ast.Expr?
+    match d
+        Member(Name(_, _), _, at) =>
+            # Typed silently: the field's own check below reports any mistake once.
+            saved := diags.len()
+            self.expr(d, want, true)
+            diags = diags[..saved]
+            sym := symbols.get(pos_key(at)) else return plain_default(d)
+            if sym.starts_with("variant:")
+                return none
+        _ => d
+    plain_default(d)
 
 ## expr.call.4: a parameter's default is a plain constant of the parameter's
 ## type, under the same rule as a struct field's (type.struct.8).

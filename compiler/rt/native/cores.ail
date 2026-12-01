@@ -1,0 +1,179 @@
+# Which cores are the fast ones, on a machine whose cores differ (conc.par.26, ADR 1348 amended).
+# `cores_fast` is the count of the fast cores when the system reports two or more speeds and 0
+# otherwise. macOS keeps its own reading in task.ail (`perf_cores`). Names here start with `cores_`.
+
+## Linux reads the sysfs tree under `AIL_CPU_SYSFS` (default `/sys/devices`; a test points it at
+## a made-up tree). Windows reads `EfficiencyClass` of each CPU set.
+fn cores_fast() int
+    if target() == 3
+        return cores_win()
+    if target() == 2
+        return 0
+    n := cores_intel()
+    if n > 0
+        return n
+    cores_capacity()
+
+## The text `s` at `off` of the buffer `b`; the new offset.
+fn cores_put(b int, off int, s str) int
+    p := str_addr(s)
+    n := load64(p)
+    copy_bytes(b + off, p + 16, n)
+    off + n
+
+## The whole number `v` in digits at `off`; the new offset.
+fn cores_put_int(b int, off int, v int) int
+    mut digits := 1
+    mut t := v
+    while t >= 10
+        t = t / 10
+        digits += 1
+    mut k := digits
+    t = v
+    while k > 0
+        store8(b + off + k - 1, 48 + t % 10)
+        t = t / 10
+        k -= 1
+    off + digits
+
+## The sysfs root: `AIL_CPU_SYSFS`, else `/sys/devices`. Written at `b`; the new offset.
+fn cores_root(b int) int
+    s := os_env_get("AIL_CPU_SYSFS")
+    if os_ok() and str_addr(s) != 0 and load64(str_addr(s)) > 0
+        return cores_put(b, 0, s)
+    cores_put(b, 0, "/sys/devices")
+
+## The file at the NUL-terminated `path` read into `buf` (up to `cap` bytes); the count, or -1.
+fn cores_read(path int, buf int, cap int) int
+    fd := os_open(path, 0, 0)
+    if fd < 0
+        return -1
+    n := os_read(fd, buf, cap)
+    os_close(fd)
+    n
+
+## The CPUs in a list such as `0-7,16-19` (the form of `cpu_core/cpus`).
+fn cores_list_count(p int, n int) int
+    mut total := 0
+    mut cur := 0
+    mut lo := -1
+    mut have := false
+    mut i := 0
+    while i <= n
+        c := if i < n then load8(p + i) else 10
+        if c >= 48 and c <= 57
+            cur = cur * 10 + c - 48
+            have = true
+        elif c == 45
+            lo = cur
+            cur = 0
+        else
+            if have
+                total += if lo >= 0 then cur - lo + 1 else 1
+            cur = 0
+            lo = -1
+            have = false
+        i += 1
+    total
+
+## Intel with performance and efficiency cores: `cpu_core/cpus` and `cpu_atom/cpus` both exist
+## and the first holds the logical CPUs of the performance cores.
+fn cores_intel() int
+    b := alloc_raw(512, KIND_BYTES)
+    r := cores_root(b)
+    r2 := cores_put(b, r, "/cpu_atom/cpus")
+    store8(b + r2, 0)
+    atom := cores_list_count_of(b, b + 256)
+    if atom < 1
+        return 0
+    r3 := cores_put(b, r, "/cpu_core/cpus")
+    store8(b + r3, 0)
+    pc := cores_list_count_of(b, b + 256)
+    if pc < 2
+        return 0
+    pc
+
+## The count of the list in the file at `path` (0 when it is missing); `scratch` has 256 bytes.
+fn cores_list_count_of(path int, scratch int) int
+    n := cores_read(path, scratch, 250)
+    if n < 1
+        return 0
+    cores_list_count(scratch, n)
+
+## Arm Linux: each `system/cpu/cpuN/cpu_capacity` (1024 for the fastest). The fast cores are those
+## at half the highest capacity or more; 0 when all are.
+fn cores_capacity() int
+    b := alloc_raw(512, KIND_BYTES)
+    r := cores_root(b)
+    r1 := cores_put(b, r, "/system/cpu/cpu")
+    caps := alloc_raw(8 * 64, KIND_BYTES)
+    mut seen := 0
+    mut top := 0
+    for i in 0..64
+        o := cores_put_int(b, r1, i)
+        o2 := cores_put(b, o, "/cpu_capacity")
+        store8(b + o2, 0)
+        n := cores_read(b, b + 256, 20)
+        # An x86 machine has no such file: one failed open and done.
+        if n <= 0
+            break
+        if n > 0
+            mut v := 0
+            mut k := 0
+            while k < n
+                c := load8(b + 256 + k)
+                if c < 48 or c > 57
+                    break
+                v = v * 10 + c - 48
+                k += 1
+            if k > 0
+                store64(caps + 8 * seen, v)
+                seen += 1
+                if v > top
+                    top = v
+    if seen < 2
+        return 0
+    mut fast := 0
+    for j in 0..seen
+        if load64(caps + 8 * j) * 2 >= top
+            fast += 1
+    if fast < 2 or fast >= seen
+        return 0
+    fast
+
+## Windows: `GetSystemCpuSetInformation` fills a record for each CPU set; byte 18 of a record
+## is its efficiency class (higher is faster). The fast cores are those of the highest class.
+fn cores_win() int
+    cap := 8192
+    buf := alloc_raw(cap + 8, KIND_BYTES)
+    store64(buf + cap, 0)
+    if import_call("GetSystemCpuSetInformation", buf, cap, buf + cap, 0, 0) == 0
+        return 0
+    len := load64(buf + cap).bit_and(4294967295)
+    mut top := 0
+    mut all := 0
+    mut off := 0
+    while off + 20 <= len
+        size := load8(buf + off) + 256 * load8(buf + off + 1)
+        if size < 20
+            break
+        if load8(buf + off + 4) == 0
+            e := load8(buf + off + 18)
+            if e > top
+                top = e
+            all += 1
+        off += size
+    if top == 0
+        return 0
+    mut fast := 0
+    off = 0
+    while off + 20 <= len
+        size := load8(buf + off) + 256 * load8(buf + off + 1)
+        if size < 20
+            break
+        if load8(buf + off + 4) == 0 and load8(buf + off + 18) == top
+            fast += 1
+        off += size
+    if fast < 2 or fast >= all
+        return 0
+    fast
