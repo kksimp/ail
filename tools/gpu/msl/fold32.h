@@ -41,23 +41,58 @@ static inline float e32_tree(TG float *t, int n, uint lid, uint nt) {
     return e32_levels(t, p, lid, nt);
 }
 
-// The sum of the subtree over x[lo .. lo + cnt) (cnt a power of two; the terms at n and after are 0.0f): a binary counter, so no
-// scratch memory is needed however long the row.
+// A tree sum built as the terms come, for a thread that adds one row's terms in group order (std.gpu.42): a binary counter holds the
+// partial sums of the full subtrees so far; `e32_acc_done` pads with 0.0f to the power of two (at least 4) and returns the sum. The
+// same bits as `e32_tree` of the same terms; up to 2^12 terms.
+struct E32Acc {
+    float s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;  // named, not an array: a dynamic index would live in slow stack memory
+    int cnt;  // the set bits of cnt are the full subtrees held
+};
+static inline void e32_acc_init(SF_THREAD E32Acc &a) {
+    a.cnt = 0;
+}
+#define E32_ACC_STEP(K)                                                                                                  \
+    if (go) {                                                                                                           \
+        if ((h & (1u << K)) != 0u) v = a.s##K + v;                                                                      \
+        else { a.s##K = v; go = false; }                                                                                \
+    }
+static inline void e32_acc_push(SF_THREAD E32Acc &a, float v) {
+    uint h = uint(a.cnt);
+    bool go = true;
+    E32_ACC_STEP(0) E32_ACC_STEP(1) E32_ACC_STEP(2) E32_ACC_STEP(3) E32_ACC_STEP(4) E32_ACC_STEP(5)
+    E32_ACC_STEP(6) E32_ACC_STEP(7) E32_ACC_STEP(8) E32_ACC_STEP(9) E32_ACC_STEP(10) E32_ACC_STEP(11)
+    a.cnt++;
+}
+// The sum held once cnt (a power of two) terms are in.
+static inline float e32_acc_top(SF_THREAD E32Acc &a) {
+    int c = a.cnt;
+    if (c == 1) return a.s0;
+    if (c == 2) return a.s1;
+    if (c == 4) return a.s2;
+    if (c == 8) return a.s3;
+    if (c == 16) return a.s4;
+    if (c == 32) return a.s5;
+    if (c == 64) return a.s6;
+    if (c == 128) return a.s7;
+    if (c == 256) return a.s8;
+    if (c == 512) return a.s9;
+    if (c == 1024) return a.s10;
+    return a.s11;
+}
+static inline float e32_acc_done(SF_THREAD E32Acc &a) {
+    while (a.cnt < 4 || (a.cnt & (a.cnt - 1)) != 0) e32_acc_push(a, 0.0f);
+    return e32_acc_top(a);
+}
+
+// The sum of the subtree over x[lo .. lo + cnt) (cnt a power of two; the terms at n and after are 0.0f): a binary counter in registers (E32Acc),
+// so no scratch memory is needed however long the row (cnt up to 2^11).
 #define E32_SUBTREE(NAME, SPACE)                                                                                         \
 static inline float NAME(SPACE const float *x, int lo, int cnt, int n) {                                                \
     if (lo >= n) return 0.0f;                                                                                           \
-    float stk[24];                                                                                                      \
-    uint have = 0u;                                                                                                     \
-    int top = 0;                                                                                                        \
-    for (int c = cnt; c > 1; c /= 2) top++;                                                                             \
-    for (int i = 0; i < cnt; i++) {                                                                                     \
-        float v = lo + i < n ? x[lo + i] : 0.0f;                                                                        \
-        int k = 0;                                                                                                      \
-        while ((have & (1u << k)) != 0u) { v = stk[k] + v; have &= ~(1u << k); k++; }                                   \
-        stk[k] = v;                                                                                                     \
-        have |= 1u << k;                                                                                                \
-    }                                                                                                                   \
-    return stk[top];                                                                                                    \
+    E32Acc a;                                                                                                           \
+    e32_acc_init(a);                                                                                                    \
+    for (int i = 0; i < cnt; i++) e32_acc_push(a, lo + i < n ? x[lo + i] : 0.0f);                                       \
+    return e32_acc_top(a);                                                                                              \
 }
 E32_SUBTREE(e32_subtree_dev, device)
 E32_SUBTREE(e32_subtree_tg, TG)
@@ -76,36 +111,6 @@ static inline float NAME(SPACE const float *x, int n, uint lid, uint nt, TG floa
 }
 E32_TREE_OF(e32_tree_dev, e32_subtree_dev, device)
 E32_TREE_OF(e32_tree_tg, e32_subtree_tg, TG)
-
-// A tree sum built as the terms come, for a thread that adds one row's terms in group order (std.gpu.42): a binary counter holds the
-// partial sums of the full subtrees so far; `e32_acc_done` pads with 0.0f to the power of two (at least 4) and returns the sum. The
-// same bits as `e32_tree` of the same terms; up to 2^12 terms.
-struct E32Acc {
-    float st[12];
-    uint have;
-    int cnt;
-};
-static inline void e32_acc_init(SF_THREAD E32Acc &a) {
-    a.have = 0u;
-    a.cnt = 0;
-}
-static inline void e32_acc_push(SF_THREAD E32Acc &a, float v) {
-    int k = 0;
-    while ((a.have & (1u << k)) != 0u) {
-        v = a.st[k] + v;
-        a.have &= ~(1u << k);
-        k++;
-    }
-    a.st[k] = v;
-    a.have |= 1u << k;
-    a.cnt++;
-}
-static inline float e32_acc_done(SF_THREAD E32Acc &a) {
-    while (a.cnt < 4 || (a.have & (a.have - 1u)) != 0u) e32_acc_push(a, 0.0f);
-    int k = 0;
-    while ((a.have & (1u << k)) == 0u) k++;
-    return a.st[k];
-}
 
 // A scale or bias held as 16 bits: `sfmt` 0 is an f16, 1 a bf16.
 static inline float e32_scale(ushort h, int sfmt) {
