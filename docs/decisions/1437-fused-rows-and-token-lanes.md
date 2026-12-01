@@ -53,5 +53,11 @@ same floats, slower. There is no precision choice: the fused kernels are not all
 
 ## Consequences
 
+Measured on x86-64 (cloud Xeon, AVX-VNNI, one thread, 1,536 rows of 1,536 columns, `tools/perfbench/micro/rows4.ail`): one token
+65 us (one plane) and 122 us (three planes) fused, against 145 and 303 us with `AIL_ROWS4=0`. Several tokens in lanes against that many
+one-token calls: slower at 2 and 3 tokens (136% and 115% with three planes), faster from 4 (80%, then 73% at 5, 64% at 8). Without
+the assembled kernels the lanes run the AIL definition, about 100 times slower than one-token calls, so `rows_fused()` is how a
+program chooses; it is false on CPUs with neither AVX-VNNI nor `sdot`.
+
 The prototype is the work of the ail-llm side (kksimp/ail#1955, branch kept). Mac gate, selftest and a decode A/B against
 `AIL_ROWS4=0` run before the PR merges. `rows_u4i8_f32` (ADR 1417) is unchanged.
