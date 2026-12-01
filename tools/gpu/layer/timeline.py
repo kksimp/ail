@@ -119,7 +119,7 @@ def build(run):
         prev_commit = commit
     last_end = tok["chunks"][-1][2]
     rows.append((run0 + prev_commit, run0 + last_end + tok.get("wake", 0.0), "cpu", "wait for the device", -1, 0, 0.0, ""))
-    rows.append((run0 + t["run"], run0 + t["run"] + t["read"], "cpu", "read token", -1, 0, 0.0, ""))
+    rows.append((run0 + last_end + tok.get("wake", 0.0), run0 + last_end + tok.get("wake", 0.0) + t["read"], "cpu", "read token", -1, 0, 0.0, ""))
     # device track
     k = 0
     factors = []
@@ -146,7 +146,9 @@ def build(run):
             cur += d
         k += n
         prev_end = end
-    wall = tok["wall"]
+    # The wall time the tool measured includes printing the timing lines; the token ends when the wait returns and the
+    # token is read.
+    wall = run0 + prev_end + tok.get("wake", 0.0) + t["read"]
     rows.append((run0 + prev_end, wall, "idle", "device done, CPU waking and reading", -1, 0, 0.0, "wake latency"))
     return {"rows": rows, "wall": wall, "tok": tok, "factors": factors, "per": per, "names": nm}
 
@@ -161,7 +163,7 @@ def summarize(run, tl, out):
     fast = [r for r in prod if r[6] >= 70.0]
     total_bytes = sum(r[5] for r in prod)
     p = lambda v: "%5.2f ms %5.1f%%" % (v, 100.0 * v / wall)
-    out.append("== opts %d, position %d, %s: median token wall %.2f ms" % (run["opts"], run["pos"], run["device"], wall))
+    out.append("== opts %d, position %d, %s: token %.2f ms (without the printing of the probe)" % (run["opts"], run["pos"], run["device"], wall))
     out.append("  weight bytes read %.3f GB; at %.1f GB/s that is %.2f ms; whole-token average %.1f GB/s" % (
         total_bytes / 1e9, CEIL, total_bytes / 1e9 / CEIL * 1e3, total_bytes / 1e9 / (wall / 1e3)))
     out.append("  device in a product at >= 70 GB/s      " + p(dur(fast)))
@@ -222,17 +224,17 @@ def main():
     raw, prefix = sys.argv[1], sys.argv[2]
     runs = parse(open(raw, errors="replace").read().splitlines())
     out = []
-    for run in runs:
+    for idx, run in enumerate(runs):
         tl = build(run)
         if tl is None:
             out.append("== opts %d: no complete token in the raw lines" % run["opts"])
             continue
         summarize(run, tl, out)
-        with open("%s-opts%d.csv" % (prefix, run["opts"]), "w") as f:
+        with open("%s-run%d-opts%d.csv" % (prefix, idx, run["opts"]), "w") as f:
             f.write("t_start_ms,t_end_ms,track,name,layer,weight_bytes,gb_per_s,note\n")
             for r in sorted(tl["rows"], key=lambda r: (r[0], r[2])):
                 f.write("%.4f,%.4f,%s,%s,%d,%d,%.1f,%s\n" % r)
-        with open("%s-opts%d-bw.csv" % (prefix, run["opts"]), "w") as f:
+        with open("%s-run%d-opts%d-bw.csv" % (prefix, idx, run["opts"]), "w") as f:
             f.write("t_ms,gb_per_s\n")
             for t, g in bandwidth(tl):
                 f.write("%.2f,%.1f\n" % (t, g))
