@@ -991,6 +991,7 @@ fn Gen.gen_inst(mut self, i mir.Inst)
     match i.op
         "add" | "sub" | "mul" => self.arith(i)
         "div" | "rem" => self.divide(i)
+        "umulh" => self.umulh_inst(i)
         "band" | "bor" | "bxor" =>
             alu := match i.op
                 "band" => "and"
@@ -1344,6 +1345,15 @@ fn Gen.divide(mut self, i mir.Inst)
     self.a.idiv(S0)
     self.a.bind(done)
     self.put_gpr(i.dst, if i.op == "div" then RAX else RDX)
+
+## `a.mul_hi(b)` (type.num.22): the high 64 bits of the unsigned 128-bit product, in rdx. The second
+## operand is copied to r10 first: either may be in rax or rdx, the instruction's own registers.
+fn Gen.umulh_inst(mut self, i mir.Inst)
+    rb := self.gpr(i.arg(1), S0)
+    self.a.mov_rr(S0, rb)
+    self.a.mov_rr(RAX, self.gpr(i.arg(0), RAX))
+    self.a.mul1(S0)
+    self.put_gpr(i.dst, RDX)
 
 ## The `k` with `n == 2^k`, or -1.
 fn power_of_two(n int) int
