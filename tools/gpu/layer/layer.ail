@@ -1062,7 +1062,10 @@ fn pipeline(
         "product_u4i8_f32_c128" => k32.product_ps[2]
         "product_u4i8_f32_c256" => k32.product_ps[3]
         "product_u4i8_f32_c512" => k32.product_ps[4]
-        _ => unreachable("no kernel named {kernel}")
+        _ => if kernel.starts_with("product32s_") then k32.simd_lib.pipeline(
+            dev,
+            kernel,
+        )? else unreachable("no kernel named {kernel}")
 
 ## Every compiled kernel a plan may name.
 struct Kit
@@ -1407,9 +1410,9 @@ fn Plan.fproduct(
 )
     groups := m.cols / group
     # -1: the layout measured best on the M2 (ADR 1369), in threadgroups of 32 threads: 4 threads a row and 8 rows for
-    # a row of up to 32 groups, 16 threads and 2 rows for a longer one. A layout with rounds applies to the rows of
+    # a row of up to 32 groups; a longer one is the SIMD-group product, 2 lanes a group (as `Decoder.product`). A layout with rounds applies to the rows of
     # more groups than a round only; the others keep that choice.
-    best := if groups <= 32 then layout(4, 8, 0, 0) else layout(16, 2, 0, 0)
+    best := if groups <= 32 then layout(4, 8, 0, 0) else layout(2, 1, 0, 2)
     mut lay := if lay0 >= 0 then lay0 else best
     if lay / 100000000 == 1 and groups <= lay % 1000
         lay = best
@@ -1439,6 +1442,47 @@ fn Plan.fproduct(
         )
         if res >= 0
             self.step("add", "add_f32", [res, out, out], [], m.rows, 0)
+        return
+    # Rounds digit 2: the SIMD-group product (tools/gpu/msl/prod32s.h), one row a SIMD group, `lay % 10` lanes a group,
+    # `lay / 10 % 10` its integer arithmetic (DOT) and the rows field SIMD groups a threadgroup.
+    if lay / 100000000 == 2
+        r := 1
+        sg := (lay / 100000 % 100).max(1)
+        self.step(
+            "product {what}",
+            "product32s_s{lay % 10}_d{lay / 10 % 10}_w{group / 8}",
+            [
+                m.w,
+                p.x0,
+                p.x1,
+                p.x2,
+                m.sc,
+                m.bi,
+                p.sx,
+                p.cx,
+                p.xs,
+                out,
+                if res >= 0 then res else out,
+            ],
+            [
+                groups,
+                if planes == 1 then 1 else 0,
+                0,
+                groups,
+                1,
+                0,
+                groups,
+                1,
+                0,
+                0,
+                m.cols / 2,
+                m.rows,
+                if res >= 0 then 1 else 0,
+                lay / 10000000 % 10,
+            ],
+            (m.rows + r * sg - 1) / (r * sg) * sg * 32,
+            sg * 32,
+        )
         return
     # The layout code of `layout`: threads a row (0: one a group), rows a threadgroup, the experiment, rounds.
     rounds := lay / 100000000 == 1
@@ -1691,6 +1735,9 @@ fn token_variants() List[Variant]
         Variant(name: "fused1-auto", fused: true, planes: 1, tpr: -1),
         Variant(name: "fused-rounds", fused: true, planes: 3, tpr: layout(4, 2, 0, 1)),
         Variant(name: "fused1-alone", fused: true, planes: 1, tpr: layout(1, 32, 0, 0)),
+        Variant(name: "fused-simd", fused: true, planes: 3, tpr: layout(4, 2, 0, 2)),
+        Variant(name: "fused1-simd", fused: true, planes: 1, tpr: layout(4, 1, 0, 2)),
+        Variant(name: "fused1-simd2", fused: true, planes: 1, tpr: layout(2, 4, 0, 2)),
     ]
 
 fn small_token(fused bool, planes int, tpr int) TokCfg

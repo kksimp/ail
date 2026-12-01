@@ -572,8 +572,10 @@ final norm, the head and the argmax with one `Device.run_all` (one command buffe
 chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. *(ADR 1438)*
 
 **std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
-in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups, 16
-threads and 2 rows for a longer one, reading the scales and biases in the model's format (`cfg.sfmt`). The output projection
+in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups; a longer
+row (groups of 32 or 64 columns) runs as `k32.product_simd(bufs, rows, groups, mode, rb, gb, s, sg, res, has_res)`, the same
+product with one SIMD group a row, 2 lanes a group and the tree of std.gpu.42 by SIMD shuffles (no threadgroup memory, the same
+bits). Either reads the scales and biases in the model's format (`cfg.sfmt`). The output projection
 and the down projection add the residual in the same job. *(ADR 1438)*
 
 **std.gpu.48** — *(experimental)* `Decoder.read_logits()` reads the `vocab` logits of the last `step` as `f32` values; a program
