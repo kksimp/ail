@@ -27,6 +27,10 @@ fn makes_list(name str) bool
         or name == "rt.list_new_for"
         or name == "rt.list_new_fors"
 
+## A read of a list that keeps nothing of it: its length (`xs.len()`).
+fn len_read(i Inst, k int) bool
+    k == 0 and (i.op == "len" or i.op == "load" and i.imm == 0)
+
 ## How many times each value of `f` is read, over instructions and terminators.
 fn use_counts(f Func) List[int]
     mut n := [0 for _ in f.vals]
@@ -46,18 +50,23 @@ fn copied_params(f Func) List[int]
     n := use_counts(f)
     for k in 0..f.params.len()
         p := f.params[k]
-        if not is_list_ty(f.vals[p]) or n[p] != 1
+        if not is_list_ty(f.vals[p])
             continue
         for b in f.blocks
+            # Length reads before the copy, in its block, are the only other uses allowed (#2011).
+            mut lens := 0
             for i in b.insts
-                if i.op == "call"
+                if len_read(i, 0) and i.arg(0) == p
+                    lens += 1
+                elif i.op == "call"
                     and (i.name == "rt.list_copy" or i.name == "rt.list_copy_deep")
                     and i.arg(0) == p
+                    and n[p] == 1 + lens
                     out.push(k)
     out
 
 ## `f` with the copy of its parameter `k` replaced by the value itself.
-fn owning_body(f Func, k int) Func
+fn owning_body(f Func, k int, owned Map[str, List[int]]) Func
     mut g := f
     p := f.params[k]
     g.name = "{f.name}$own{k}"
@@ -68,7 +77,19 @@ fn owning_body(f Func, k int) Func
                 and (i.name == "rt.list_copy" or i.name == "rt.list_copy_deep")
                 and i.arg(0) == p
                 g.blocks[b].insts[j] = inst(i.dst, "copy", [p])
+            elif forwards(i, p, owned) >= 0
+                g.blocks[b].insts[j].name = "{i.name}$own{forwards(i, p, owned)}"
     g
+
+## The index of the parameter of the callee of call `i` that receives `p` when that parameter is
+## one the callee only copies (`owned`), else -1: a list handed on to such a function is handed on as owned.
+fn forwards(i Inst, p int, owned Map[str, List[int]]) int
+    if i.op != "call" or not owned.contains(i.name)
+        return -1
+    for k in owned[i.name]
+        if k < i.argc() and i.arg(k) == p
+            return k
+    -1
 
 ## Whether the argument `v` of the call at `at` in block `b` of `f` is a list nobody reads again.
 fn last_use_arg(f Func, n List[int], b int, at int, v int, returns_list Set[str]) bool
@@ -88,7 +109,8 @@ fn last_use_arg(f Func, n List[int], b int, at int, v int, returns_list Set[str]
         i := f.blocks[b].insts[j]
         for k in 0..i.argc()
             if i.arg(k) == v
-                if not (k == 0 and i.op == "call" and fills_list(i.name))
+                # A length read before the call keeps nothing of the list (#2011).
+                if not len_read(i, k) and not (k == 0 and i.op == "call" and fills_list(i.name))
                     return false
                 reads += 1
     # The call itself reads it once; nothing else may.
@@ -111,6 +133,30 @@ pub fn own_args(mut m Module)
             owned[f.name] = ks
     if owned.len() == 0
         return
+    # A parameter only handed on to a parameter that is only copied is itself only copied (#2011).
+    mut grew := true
+    while grew
+        grew = false
+        for f in m.funcs
+            if f.name.starts_with("rt.") or f.name.starts_with("copy.") or f.name.contains("$")
+                continue
+            n := use_counts(f)
+            for k in 0..f.params.len()
+                p := f.params[k]
+                if not is_list_ty(f.vals[p]) or n[p] != 1
+                    continue
+                if owned.contains(f.name) and owned[f.name].contains(k)
+                    continue
+                mut found := false
+                for b in f.blocks
+                    for i in b.insts
+                        if not found and forwards(i, p, owned) >= 0 and i.name != f.name
+                            found = true
+                if found
+                    if not owned.contains(f.name)
+                        owned[f.name] = List[int]()
+                    owned[f.name].push(k)
+                    grew = true
     mut used := Set[str]()
     for q in 0..m.funcs.len()
         if m.funcs[q].name.contains("$")
@@ -126,8 +172,24 @@ pub fn own_args(mut m Module)
                         m.funcs[q].blocks[b].insts[j].name = "{i.name}$own{k}"
                         used.add("{i.name}$own{k}")
                         break
+    # A body that is used calls bodies of its own: those are used too.
+    mut more := true
+    while more
+        more = false
+        for f in m.funcs
+            if not owned.contains(f.name)
+                continue
+            for k in owned[f.name]
+                if not used.contains("{f.name}$own{k}")
+                    continue
+                for b in f.blocks
+                    for i in b.insts
+                        t := forwards(i, f.params[k], owned)
+                        if t >= 0 and not used.contains("{i.name}$own{t}")
+                            used.add("{i.name}$own{t}")
+                            more = true
     for f in m.funcs
         if owned.contains(f.name)
             for k in owned[f.name]
                 if used.contains("{f.name}$own{k}")
-                    m.funcs.push(owning_body(f, k))
+                    m.funcs.push(owning_body(f, k, owned))
