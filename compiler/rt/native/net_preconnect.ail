@@ -1,0 +1,99 @@
+## `net.preconnect(url, opts)` (std.net.95, #1998): open a pooled connection to the origin of `url`
+## (name lookup, TCP, the TLS handshake and ALPN, through the proxy when one applies) and leave it
+## idle in the pool, so the first request to the origin finds it ready. No request is sent.
+
+fn net_preconnect(url str, o int, head6 str, head19 str, tail str, at str) int
+    timeout := load64(o + 24)
+    if timeout <= 0
+        trap(15, str_addr("`timeout_ms` is at least 1, not {timeout}"), 0, head6, "", tail)
+    cms := load64(o + 48)
+    if cms < 0
+        trap(
+            15,
+            str_addr("`connect_ms` is at least 0 (0 means no separate limit), not {cms}"),
+            0,
+            head19,
+            "",
+            tail,
+        )
+    u := http_parse(url, at)
+    if u == 0
+        return 0
+    scheme := str_at(load64(u))
+    host := str_at(load64(u + 8))
+    port := load64(u + 16)
+    pol_net(host, port, "net.preconnect")
+    px := proxy_find(scheme, host, port, url, at)
+    if failed()
+        return 0
+    mut key := "{scheme}://{host}:{port}"
+    if px != 0
+        key = "{key} via {str_at(load64(px))}:{load64(px + 8)}"
+    h2ok := scheme == "https" and os_env_get("AIL_HTTP2") != "0"
+    key2 := "{key} h2"
+    # A connection already waiting is enough.
+    if h2ok
+        c0 := pool_borrow_h2(key2)
+        if c0 != 0
+            h2_unuse(c0)
+            return 1
+    h0 := pool_take(key)
+    if h0 != 0
+        pool_put(key, h0, POOL_IDLE_MS)
+        return 1
+    mut gate := 0
+    if h2ok and not h1_known(key2)
+        gate = dial_gate(key2)
+        if gate == 0
+            # Another task was dialling this origin: use what it made, if it is HTTP/2.
+            c1 := pool_borrow_h2(key2)
+            if c1 != 0
+                h2_unuse(c1)
+                return 1
+    mut h := 0
+    if px != 0
+        h = net_dial_ms(
+            str_at(load64(px)),
+            load64(px + 8),
+            url,
+            if cms > 0 then cms else timeout,
+            at,
+        )
+    else
+        h = net_dial_ms(host, port, url, if cms > 0 then cms else timeout, at)
+    if h == 0
+        dial_release(gate)
+        return 0
+    conn := net_obj(h)
+    store64(conn + NET_TIMEOUT, timeout)
+    if scheme == "https" and px != 0
+        if not proxy_tunnel(h, host, port, px, url, at)
+            dial_release(gate)
+            return 0
+    if scheme == "https"
+        te := tc_connect_alpn(conn, host, if h2ok then 1 else 0)
+        if te != 0
+            dial_release(gate)
+            if te <= -1000000
+                msg := str_at(load64(load64(conn + NET_TLS) + TS_MSG))
+                net_close(h)
+                return net_fail(url, "tls", msg, at)
+            net_io_fail(conn, te, at)
+            net_close(h)
+            return 0
+        if h2ok and load64(load64(conn + NET_TLS) + TS_ALPN) == 2
+            c := h2_open(h, at)
+            if c == 0
+                dial_release(gate)
+                return 0
+            h2_publish(key2, h, c)
+            dial_release(gate)
+            # The connection is idle from now: `h2_unuse` counts down the use `h2_publish` took.
+            h2_unuse(c)
+            return 1
+        dial_release(gate)
+        if h2ok
+            h1_note(key2)
+    store64(conn + NET_DEADLINE, 0)
+    pool_put(key, h, POOL_IDLE_MS)
+    1

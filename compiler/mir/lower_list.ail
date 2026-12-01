@@ -93,6 +93,12 @@ fn eq_kind(e Ty) int
         List(_) => ord_kind(e)
         _ => -1
 
+## Whether a copy of list type `t` would be one flat block copy of its elements.
+fn Lower.read_in_place(self, t Ty) bool
+    match t
+        List(e) => not self.is_uniq(t) and not e.is_coll() and not holds_struct(e)
+        _ => false
+
 ## `xs.NAME(args)` for the methods above. `vs` are the lowered arguments.
 fn Lower.lower_list_edit(
     mut self,
@@ -112,7 +118,9 @@ fn Lower.lower_list_edit(
     if name == "extend" and vs.len() == 1
         if not same_ty(vs[0].ty, r.ty)
             return unsupported(npos, "`.extend()` of a `{vs[0].ty.name()}` onto a `{r.ty.name()}`")
-        ys := copy_if_place(args[0].value, vs[0])
+        # A list of numbers, texts or enums is read in place: its elements are copied by value
+        # onto `r` and nothing else of it is kept (own.val.1). `xs.extend(xs)` is safe (list_extend).
+        ys := if self.read_in_place(vs[0].ty) then vs[0].id else copy_if_place(args[0].value, vs[0])
         call("rt.list_extend", [r.id, ys, size], Ty.Unit)
         watch_plain(npos, r, "extend")
         return unit
@@ -499,6 +507,9 @@ fn Lower.list_method(
     # type.bytes.17-18 (lower_bytesint.ail).
     if e == Ty.Sized("u8") and name.starts_with("push_")
         return self.bytesint_push(r, name, vs, npos)
+    # type.bytes.53 (lower_bytesint.ail).
+    if e == Ty.Sized("u8") and is_byteset_name(name)
+        return self.bytesint_set(r, name, vs, npos)
     # type.bytes.15, type.bytes.45-46 (lower_bytelist.ail).
     if e == Ty.Sized("u8") and is_bytelist_name(name)
         return self.bytelist_method(r, name, vs, npos)

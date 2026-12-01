@@ -1,6 +1,6 @@
 # 0130. `float` is IEEE 754 binary64, with a Python-style text form and a total `cmp`
 
-- **Status:** Accepted
+- **Status:** Accepted; the `to_float` rules amended by [1443](1443-to-float-sign-and-bare-point.md)
 - **Date:** 2026-10-05
 - **Decided by:** Designer (the core choice: IEEE 754 binary64, like Python and Go)
 - **Details decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)): the text form, the `cmp` order, the `to_float` rules, integer literals as floats, and the method names

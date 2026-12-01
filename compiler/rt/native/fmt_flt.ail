@@ -446,7 +446,7 @@ fn flt_scan(s str, note bool) float
     n := load64(p)
     d := p + 16
     neg := n > 0 and load8(d) == 45
-    mut i := if neg then 1 else 0
+    mut i := if n > 0 and (neg or load8(d) == 43) then 1 else 0
     mut m := 0
     mut nd := 0
     mut e10 := 0
@@ -459,7 +459,9 @@ fn flt_scan(s str, note bool) float
             m = m * 10 + dg
             nd += 1
         i += 1
-    if i == start
+    # type.num.8: a `.` may have no digit before it or none after it, not both.
+    whole := i - start
+    if whole == 0 and not (i < n and load8(d + i) == 46)
         return 0.0 / 0.0
     if i < n and load8(d + i) == 46
         i += 1
@@ -472,7 +474,7 @@ fn flt_scan(s str, note bool) float
                 m = m * 10 + dg
                 nd += 1
             i += 1
-        if i == point
+        if i == point and whole == 0
             return 0.0 / 0.0
         e10 = point - i
     if i < n and (load8(d + i) == 101 or load8(d + i) == 69)
