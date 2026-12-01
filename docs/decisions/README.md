@@ -1225,3 +1225,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1446](1446-vdso-clock.md) | The Linux clocks call the vDSO through `ffi_ccall` (#2000; extends 1444) *(delegated)* | Accepted | 2026-12-01 |
 | [1449](1449-take-over-an-overwritten-field.md) | A binding takes a field's object when the next statement overwrites the field (#1987) *(delegated)* | Accepted | 2026-12-01 |
 | [1448](1448-gpu-fast-float-product.md) | A fast float mode for the 4-bit GPU product (std.gpu.52) *(delegated)* | Accepted | 2026-12-01 |
+| [1454](1454-pack-bool-fields.md) | Pack the `bool` fields of structs with 17 or more fields into flag slots (#1977 part 2, #2057) *(delegated)* | Accepted | 2026-12-01 |
