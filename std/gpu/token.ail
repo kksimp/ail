@@ -202,7 +202,7 @@ pub fn open_decoder(
 
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
-## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8) and `attn_one_h` (9).
+## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8), `attn_one_h` (9) and `attn_one_rope_h` (10).
 fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
@@ -214,7 +214,15 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
         for k in 0..4
             sh := gemv_shape(k, true)
             ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h", sh.0, sh.1, 1)?)
-        for e in ["rms_h", "swiglu_h", "attn_sum_h", "attn_sum_h4", "argmax_h", "attn_one_h"]
+        for e in [
+            "rms_h",
+            "swiglu_h",
+            "attn_sum_h",
+            "attn_sum_h4",
+            "argmax_h",
+            "attn_one_h",
+            "attn_one_rope_h",
+        ]
             ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
     ps
 
@@ -382,7 +390,7 @@ CHUNK_LAYERS := 2
 fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
     self.jobs_with(pos, 0)
 
-## `jobs` with the options of `Decoder.step_with` that change the plan, `STEP_BIG_CHUNKS`, `STEP_ASUM4`, `STEP_ARGMAX` and `STEP_ATTN1`.
+## `jobs` with the options of `Decoder.step_with` that change the plan, `STEP_BIG_CHUNKS`, `STEP_ASUM4`, `STEP_ARGMAX`, `STEP_ATTN1` and `STEP_ROPE1`.
 fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     c := self.cfg
     big := opts / STEP_BIG_CHUNKS % 2 == 1
@@ -392,6 +400,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         and pos < 2048
         and 512 % c.hd == 0
         and c.hd % 4 == 0
+    r1 := a1 and opts / STEP_ROPE1 % 2 == 1
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -404,20 +413,37 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         pb := self.pb
         jobs.push(self.norm(self.x, l.ln1, pa))
         jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
-        jobs.push(self.k32.rope_qkv(
-            self.qkv,
-            self.cs,
-            self.sn,
-            kc,
-            vc,
-            l.qkv.bias,
-            c.nh,
-            c.nkv,
-            c.hd,
-            pos,
-            l.qkv.has_bias,
-        ))
-        if a1
+        if not r1
+            jobs.push(self.k32.rope_qkv(
+                self.qkv,
+                self.cs,
+                self.sn,
+                kc,
+                vc,
+                l.qkv.bias,
+                c.nh,
+                c.nkv,
+                c.hd,
+                pos,
+                l.qkv.has_bias,
+            ))
+        if r1
+            jobs.push(gpu.Job(
+                p: self.gemv[10],
+                bufs: [self.qkv, kc, vc, pa.xf, self.cs, self.sn, l.qkv.bias],
+                consts: [
+                    n,
+                    c.nkv,
+                    c.nh / c.nkv,
+                    c.hd,
+                    decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt()),
+                    c.nh,
+                    if l.qkv.has_bias then 1 else 0,
+                ],
+                n: c.nh * 512,
+                tg: 512,
+            ))
+        elif a1
             jobs.push(gpu.Job(
                 p: self.gemv[9],
                 bufs: [self.qkv, kc, vc, pa.xf],
@@ -517,6 +543,10 @@ pub STEP_ARGMAX := 128
 ## A head's whole attention in one job (`attn_one_h`; an option of `Decoder.step_with`, half-precision activations, positions below
 ## 2048, `hd` dividing 512): three dispatches fewer a layer, the sums in the GPU's own order (not the bits of the four jobs).
 pub STEP_ATTN1 := 256
+
+## RoPE in the one-job attention (`attn_one_rope_h`; an option of `Decoder.step_with` with `STEP_ATTN1`): one dispatch fewer a
+## layer, the same numbers as `STEP_ATTN1` alone.
+pub STEP_ROPE1 := 512
 
 ## The options of `Decoder.step` (ADR 1454): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register and a head's attention in one job. M2, position 255, half activations, 25
