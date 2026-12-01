@@ -71,6 +71,13 @@ fn vec_mix16h(p int, q int, rows int, out int)
     for i in 0..rows
         storef(out + 8 * i, loadf(out + 8 * i) + vec_dot16h(p, q + 32 * i, 16))
 
+## `rt.vec_dot16h` of the `n` (a multiple of 16, not 0) doubles at `p` with each of `rows` (a multiple of 2, not 0) rows
+## of `n` half-precision numbers from `q`, `step` bytes apart, stored at `out` (an assembled kernel on x86-64 and ARM64,
+## which sums two rows at a time; this body is its definition).
+fn vec_dots16h(p int, q int, step int, n int, rows int, out int)
+    for r in 0..rows
+        storef(out + 8 * r, vec_dot16h(p, q + r * step, n))
+
 ## `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)`: pushes `rep * n` numbers to `sc`, the `n` of query head
 ## `j` (`q[qb + j * hd..][..hd]`) before those of head `j + 1`; number `t` of head `j` is
 ## `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale`. Two heads at a time read each key once.
@@ -101,7 +108,15 @@ fn nn_scores_f16(
             storef(d + 8 * (len + (j + 1) * n + t), loadf(both + 8) * scale)
         j += 2
     if j < rep
-        for t in 0..n
+        # One head: the keys two at a time by `vec_dots16h` when `hd` is a whole number of 16s, each dot then scaled.
+        mut t0 := 0
+        if hd % 16 == 0 and n >= 2
+            t0 = n / 2 * 2
+            o := d + 8 * (len + j * n)
+            vec_dots16h(qd + 8 * j * hd, kd, step, hd, t0, o)
+            for t in 0..t0
+                storef(o + 8 * t, loadf(o + 8 * t) * scale)
+        for t in t0..n
             storef(d + 8 * (len + j * n + t), nn_dot1(qd + 8 * j * hd, kd + t * step, hd) * scale)
     store64(p, len + rep * n)
 
