@@ -48,7 +48,11 @@ acquire-release and relaxed orderings. *(ADR 0025)*
 holding `v`. `T` MUST be `int` or `bool`. An atomic is a handle: copies of
 it, copies passed to tasks, and the copies a parallel loop's iterations see
 are the same cell, so tasks and `par for` share it without a `ref` or a
-`Mutex`. *(ADR 0320)*
+`Mutex`. An atomic may be optional (`Atomic[int]?`) as a field, a parameter or
+a local; `none` is no cell, and `x else ...` or `if c := x` gives the shared
+cell. A struct field of atomic type has no default (`type.struct.8`: a default
+is a plain constant, and `Atomic(v)` makes a new cell): write the field as
+`Atomic[int]? = none` and pass the cell in the literal. *(ADR 0320)*
 
 **conc.atomic.4** — `a.load()` returns the value, `a.store(v)` replaces it,
 and `a.cas(old, new)` replaces it with `new` only if it equals `old`,
