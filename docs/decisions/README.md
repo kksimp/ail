@@ -1192,3 +1192,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1411](1411-pack-planes-pack-i8.md) | `pack_planes` and `pack_i8`: activation packing for the block product on the CPU *(delegated)* | Accepted | 2026-11-30 |
 | [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
+| [1427](1427-one-digit-pack-correction.md) | The one-digit activation pack carries a rounding correction (std.gpu.44) *(delegated)* | Accepted | 2026-12-01 |
