@@ -1229,3 +1229,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1452](1452-rows-q4k-fused.md) | One-token `rows_q4_k`: sums and fold in one kernel, three raw digit planes accepted (amends 1346, type.bytes.33) *(delegated)* | Accepted | 2026-12-01 |
 | [1453](1453-rows-q6k.md) | `ys.rows_q6_k`: one token of Q6_K rows, sums and fold in one call (type.bytes.54) *(delegated)* | Accepted | 2026-12-01 |
 | [1455](1455-gpu-kquant-float-products.md) | `std.gpu.kquant`: float products of GGUF Q4_K and Q6_K matrices (std.gpu.53) *(delegated)* | Accepted | 2026-12-01 |
+| [1456](1456-gpu-token-overhead.md) | Single-token GPU overhead: encoder, command buffers, the std.mem table (std.gpu.50) *(delegated)* | Accepted | 2026-12-01 |
