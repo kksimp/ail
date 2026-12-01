@@ -48,6 +48,8 @@ pub fn is_kernel(name str) bool
         or is_q6k_kernel(name)
         or is_dp1_kernel(name)
         or is_fold_kernel(name)
+        or is_rows4_kernel(name)
+        or is_pack_kernel(name)
         or is_fold32_kernel(name)
         or is_mq6k_kernel(name)
         or is_kq_kernel(name)
@@ -139,6 +141,11 @@ pub fn gen_kernel(mut img codegen.Image, name str)
             mut a,
             kn,
         )
+        "rt.vec_pack_planes" | "rt.vec_pack_i8" | "rt.vec_pack_ok" => gen_pack_kernel(mut a, kn)
+        "rt.vec_rows4_h1" | "rt.vec_rows4_h3" | "rt.vec_rows4_b1" | "rt.vec_rows4_b3" | "rt.vec_rows4_ok" => gen_rows4_kernel(
+            mut a,
+            kn,
+        )
         "rt.vec_fold_f32" => gen_fold32_kernel(mut a)
         "rt.vec_mq6k" | "rt.vec_mq6k_dp" => gen_mq6k_kernel(mut a, kn)
         "rt.vec_q3k" | "rt.vec_mq3k" | "rt.vec_q5k" | "rt.vec_mq5k" | "rt.vec_q2k" | "rt.vec_mq2k" | "rt.vec_mq3k_dp" | "rt.vec_mq5k_dp" | "rt.vec_mq2k_dp" => gen_kq_kernel(
@@ -157,7 +164,11 @@ pub fn gen_kernel(mut img codegen.Image, name str)
         "rt.vec_mq80" | "rt.vec_mq80_dp" => gen_mq80_kernel(mut a, kn)
         "rt.vec_mq4k" | "rt.vec_mq4k_dp" => gen_mq4k_kernel(mut a, kn)
         "rt.ffi_ccall" | "rt.ffi_ccall_win" => kernel_ffi_ccall(mut a, name == "rt.ffi_ccall_win")
-        _ => kernel_scal(mut a)
+        _ =>
+            if is_rows4_kernel(kn)
+                gen_rows4_kernel(mut a, kn)
+            else
+                kernel_scal(mut a)
     a.resolve_labels()
     int3 := 204
     while lined and img.code.len() % JUMP_LINE != 0

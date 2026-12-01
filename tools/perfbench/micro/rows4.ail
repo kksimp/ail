@@ -1,0 +1,129 @@
+# type.bytes.32 (kksimp/ail#1884, #1885, #1799): the fused `rows_u4i8` kernels against the two-step path and `block_u4i8`
+# alone, one thread, 4-bit rows of 1536 columns in groups of 64 (32 bytes), half-precision and bfloat16 scales read in place.
+# One token: one plane (the 8-bit mode), three planes as they are (exact), each with half and bf16 scales; then several
+# tokens through `block_i8_lanes` against that many one-token calls (each token's floats checked bit for bit against its
+# one-token call). Best of `reps` runs, in us. `AIL_ROWS4=0` in the environment turns the fused kernels off (the two-step
+# path), so the same binary times both:
+#   ail build tools/perfbench/micro/rows4.ail -o rows4 && ./rows4 && AIL_ROWS4=0 ./rows4
+# An argument sets the rows (default 1536: about 1.2 MB of weights, in cache; 8960 reads 6.9 MB a pass).
+use std.env
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## `n` scales of 2 bytes: half precision, or bfloat16 (`brain`).
+fn scales(n int, brain bool) bytes
+    mut out := List[u8]()
+    for i in 0..n
+        x := 0.01 + (i % 7).to_float() * 0.003
+        if brain
+            mut one := List[u8]()
+            one.push_f32_le(x)
+            f := bytes.from_list(one)
+            out.push_u8(f.u8(2))
+            out.push_u8(f.u8(3))
+        else
+            out.push_f16_le(x)
+    bytes.from_list(out)
+
+fn run(
+    mut ys List[float],
+    brain bool,
+    w bytes,
+    sc bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    xs List[float],
+    rb int,
+    g int,
+    rows int,
+)
+    ys.clear()
+    if brain
+        ys.rows_u4i8_bf16(w, sc, sc, xt, sx, cx, xs, rb, g, 0, rows)
+    else
+        ys.rows_u4i8(w, sc, sc, xt, sx, cx, xs, rb, g, 0, rows)
+
+fn main()
+    rows := (env.args().get(1) else "1536").to_int() else 1536
+    reps := 30
+    rb := 768
+    g := 32
+    gpr := rb / g
+    w := noise(rows * rb, 7)
+    sch := scales(rows * gpr, false)
+    scb := scales(rows * gpr, true)
+    print("rows {rows}, {2 * rb} columns, groups of {2 * g}; fused kernels: {bytes.rows_fused()}")
+    mut ys := List[float]()
+    # One token: `block_u4i8` alone, then `rows_u4i8` for one plane and three, half and bf16 scales.
+    x1 := noise(2 * rb, 100).block_i8(2 * rb)
+    mut out := List[int]()
+    mut best := 1000000000000
+    for _r in 0..reps
+        t0 := time.mono_ns()
+        out.block_u4i8(w, x1, rb, g, 0, rows)
+        best = best.min(time.mono_ns() - t0)
+    print("one token, block_u4i8 alone (one plane, sums only): {best / 1000} us")
+    sx := [0.01 * (h % 5 + 1).to_float() for h in 0..gpr]
+    xs := [0.1 * (h % 3).to_float() for h in 0..gpr]
+    cx := [0.5 for _h in 0..gpr]
+    x3 := noise(6 * rb, 200)
+    for planes in [1, 3]
+        for brain in [false, true]
+            xt := if planes == 1 then x1 else x3
+            c := if planes == 1 then cx else []
+            sc := if brain then scb else sch
+            best = 1000000000000
+            for _r in 0..reps
+                t0 := time.mono_ns()
+                run(mut ys, brain, w, sc, xt, sx, c, xs, rb, g, rows)
+                best = best.min(time.mono_ns() - t0)
+            print("one token, rows_u4i8 {planes} plane{if planes == 1 then "" else "s"}, {if brain then "bf16" else "half"} scales: {best / 1000} us")
+    # Several tokens: the lanes of `block_i8_lanes` against one call a token.
+    for planes in [3, 1]
+        for t in [2, 3, 4, 5, 8, 16]
+            if planes == 3 and t > 8
+                continue
+            acts := noise(t * planes * 2 * rb, 300 + t)
+            xl := acts.block_i8_lanes(2 * rb, g, planes)
+            sxk := [0.01 * ((i * 7) % 5 + 1).to_float() for i in 0..t * gpr]
+            xsk := [0.1 * (i % 3).to_float() for i in 0..t * gpr]
+            cxk := if planes == 1 then [0.5 for _i in 0..t * gpr] else []
+            # The one-token forms of the same tokens: per group the token's factors.
+            mut ones := List[bytes]()
+            mut s1 := List[List[float]]()
+            mut x1s := List[List[float]]()
+            mut c1 := List[List[float]]()
+            for j in 0..t
+                a := acts[j * planes * 2 * rb..(j + 1) * planes * 2 * rb]
+                ones.push(if planes == 1 then a.block_i8(2 * rb) else a)
+                s1.push([sxk[h * t + j] for h in 0..gpr])
+                x1s.push([xsk[h * t + j] for h in 0..gpr])
+                c1.push(if planes == 1 then [cxk[h * t + j] for h in 0..gpr] else [])
+            mut best_k := 1000000000000
+            mut best_1 := 1000000000000
+            mut same := true
+            for _r in 0..reps / 2
+                t0 := time.mono_ns()
+                run(mut ys, false, w, sch, xl, sxk, cxk, xsk, rb, g, rows)
+                t1 := time.mono_ns()
+                mut alone := List[List[float]]()
+                for j in 0..t
+                    mut y1 := List[float]()
+                    run(mut y1, false, w, sch, ones[j], s1[j], c1[j], x1s[j], rb, g, rows)
+                    alone.push(y1)
+                t2 := time.mono_ns()
+                best_k = best_k.min(t1 - t0)
+                best_1 = best_1.min(t2 - t1)
+                for j in 0..t
+                    for r in 0..rows
+                        if ys[r * t + j] != alone[j][r]
+                            same = false
+            print("{t} tokens of {planes} plane{if planes == 1 then "" else "s"}: lanes {best_k / 1000} us, {t} one-token calls {best_1 / 1000} us, {best_k * 100 / best_1}%{if same then "" else ", FLOATS DIFFER"}")

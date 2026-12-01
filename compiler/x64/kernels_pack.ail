@@ -1,0 +1,206 @@
+## `rt.vec_pack_planes(blk) int` and `rt.vec_pack_i8(blk) int` (kksimp/ail#1887): the packing of `pack_planes` and
+## `pack_i8` (std.gpu.17 and std.gpu.20; the definition is `pack_def` in compiler/rt/native/rows.ail, the words of the block
+## at `pack_run` there), groups of a multiple of 16 inputs. Per group a scalar pass in input order: `sum(|x|)` (`vaddsd`, the
+## AIL order), or `sum(x)` and `max(|x|)` for one plane; a group whose sum is not finite stops the kernel, which returns the
+## groups done, and the definition takes the rest (it traps where AIL traps). Then the scale `s` and `inv = 1 / s` as in AIL,
+## and per 16 inputs: `x * inv` (`vmulpd`), AIL's `round` (rt.float_round: `t` the truncation, `d = y - t`, `t + 1` where
+## `d >= 0.5`, `t - 1` where `d <= -0.5`; each exact), `vcvtpd2dq` (exact: an integer of at most 2^22), the digits by dword
+## shifts (`d0 = (xi << 24) >> 24`, `r1 = (xi - d0) >> 8`, ...), packed to bytes (`vpackssdw`, `vpacksswb`: no digit
+## saturates) and split into the even and odd inputs (`vpshufb`), eight bytes to each half of the group's plane. One plane
+## sums its `xi` as doublewords and stores `sum - s * si` (`vcvtsi2sd`, `vmulsd`, `vsubsd`).
+## rdi = blk, rsi the group's inputs, rdx its plane 0 bytes, r8 = n, r9 = group, r10 groups left, r11 the scales out, r12 =
+## group / 2, r13 the even bytes of the 16 inputs, r14 = n + group / 2, r15 = 2 n + group / 2, rcx the input, rax scratch.
+## ymm15 `inv`, ymm14 0.5, ymm13 -0.5, ymm12 1.0, xmm11 the even and odd shuffle, ymm10 the sign mask off, ymm9 the `xi`
+## sums (one plane), xmm8 `sum(x)` (one plane).
+use codegen
+
+pub fn is_pack_kernel(name str) bool
+    name == "rt.vec_pack_planes" or name == "rt.vec_pack_i8" or name == "rt.vec_pack_ok"
+
+pub fn gen_pack_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_pack_planes" => pack_kernel(mut a, true)
+        "rt.vec_pack_i8" => pack_kernel(mut a, false)
+        _ => pack_yes(mut a)
+
+## `rt.vec_pack_ok() int`: 1, the kernels above are assembled here.
+fn pack_yes(mut a Asm)
+    a.mov_ri(RAX, 1)
+    a.ret()
+
+## `vmaxsd`, `vandpd` on xmm registers and `vmaxpd` on ymm ones: `dst = a op b`.
+fn Asm.vmaxsd_x(mut self, dst int, a int, b int)
+    self.vex_rr(3, 1, 0, 95, dst, a, b)
+
+fn Asm.vandpd_x(mut self, dst int, a int, b int)
+    self.vex_rr(1, 1, 0, 84, dst, a, b)
+
+## A double constant (its bits) in every lane of ymm`r`, through rax.
+fn pack_const(mut a Asm, r int, bits int)
+    a.mov_ri(RAX, bits)
+    a.vmovq_xr(r, RAX)
+    a.vbroadcastsd(r, r)
+
+## The bytes of the doublewords of ymm`lo` (inputs 0 to 7) and ymm`hi` (8 to 15), the even inputs' 8 bytes to `[r13 + e]`
+## and the odd ones' to `[r13 + o]` (index registers).
+fn pack_store(mut a Asm, lo int, hi int, e int, es int, o int)
+    a.vpackssdw(1, 5, lo, hi)
+    a.vpermq(5, 5, 0xd8)
+    a.vpacksswb(1, 5, 5, 5)
+    a.vpermq(5, 5, 0x08)
+    a.vpshufb(0, 5, 5, 11)
+    a.vmovq_rx(RAX, 5)
+    if e < 0
+        a.mov_mr(at(F13, 0), RAX)
+    else
+        a.mov_mr(at_index(F13, e, es, 0), RAX)
+    a.vpextrq(RAX, 5, 1)
+    a.mov_mr(at_index(F13, o, 1, 0), RAX)
+
+## AIL's `round` of the four doubles of ymm`k` times `inv`, to four doublewords in xmm`k` (ymm4 to ymm6 scratch).
+fn pack_round(mut a Asm, k int)
+    a.vpd256_rrr("fmul", k, k, 15)
+    a.vroundpd(4, k, 11)
+    a.vpd256_rrr("fsub", 5, k, 4)
+    a.vcmppd_rrr(6, 5, 14, 29)
+    a.vlogic256_rrr(84, 6, 6, 12)
+    a.vpd256_rrr("fadd", 4, 4, 6)
+    a.vcmppd_rrr(6, 5, 13, 18)
+    a.vlogic256_rrr(84, 6, 6, 12)
+    a.vpd256_rrr("fsub", 4, 4, 6)
+    a.vcvtpd2dq(k, 4)
+
+fn pack_kernel(mut a Asm, three bool)
+    for r in [F12, F13, F14, F15]
+        a.push(r)
+    a.mov_rm(RSI, at(RDI, 0))
+    a.mov_rm(RDX, at(RDI, 8))
+    a.mov_rm(R8, at(RDI, 16))
+    a.mov_rm(R9, at(RDI, 24))
+    a.mov_rm(R10, at(RDI, 32))
+    a.mov_rm(R11, at(RDI, 40))
+    a.mov_rr(F12, R9)
+    a.shift_ri("shr", F12, 1)
+    a.lea(F14, at_index(F12, R8, 1, 0))
+    a.lea(F15, at_index(F14, R8, 1, 0))
+    pack_const(mut a, 14, 0x3fe0000000000000)
+    pack_const(mut a, 12, 0x3ff0000000000000)
+    pack_const(mut a, 10, 0x7fffffffffffffff)
+    a.vpxor(1, 13, 13, 13)
+    a.vpd256_rrr("fsub", 13, 13, 14)
+    a.mov_ri(RAX, 0x0e0c0a0806040200)
+    a.vmovq_xr(11, RAX)
+    a.mov_ri(RAX, 0x0f0d0b0907050301)
+    a.vmovq_xr(4, RAX)
+    a.vpunpcklqdq(0, 11, 11, 4)
+    done := a.label()
+    group := a.label()
+    a.alu_ri("cmp", R10, 0)
+    a.jcc(CC_E, done)
+    a.bind(group)
+    # The scalar pass: xmm0 the sum (of |x|, or of x), xmm3 max(|x|).
+    a.vpxor(0, 0, 0, 0)
+    a.vpxor(0, 3, 3, 3)
+    a.alu_rr("xor", RCX, RCX)
+    scan := a.label()
+    a.bind(scan)
+    a.vmovsd_rm(1, at_index(RSI, RCX, 8, 0))
+    if three
+        a.vandpd_x(1, 1, 10)
+    else
+        a.vandpd_x(2, 1, 10)
+        a.vmaxsd_x(3, 3, 2)
+    a.vsd_rrr("fadd", 0, 0, 1)
+    a.alu_ri("add", RCX, 1)
+    a.alu_rr("cmp", RCX, R9)
+    a.jcc(CC_B, scan)
+    # Not finite: the definition takes this group on.
+    a.mov_ri(RAX, 0x7ff0000000000000)
+    a.vmovq_xr(4, RAX)
+    a.vucomisd(4, 0)
+    a.jcc(CC_BE, done)
+    # s (xmm7) and inv (ymm15).
+    m := if three then 0 else 3
+    one := a.label()
+    have := a.label()
+    a.vpxor(0, 5, 5, 5)
+    a.vucomisd(m, 5)
+    a.jcc(CC_BE, one)
+    a.vmovsd_rm(6, at(RDI, 48))
+    a.vsd_rrr("fdiv", 7, m, 6)
+    a.jmp(have)
+    a.bind(one)
+    a.vmov_rr(7, 12)
+    a.bind(have)
+    a.vsd_rrr("fdiv", 6, 12, 7)
+    a.vbroadcastsd(15, 6)
+    a.vmovsd_mr(at(R11, 0), 7)
+    if not three
+        a.vpxor(1, 9, 9, 9)
+        a.vmov_rr(8, 0)
+    # 16 inputs a step.
+    a.alu_rr("xor", RCX, RCX)
+    a.mov_rr(F13, RDX)
+    step := a.label()
+    a.bind(step)
+    for k in 0..4
+        a.vmovupd_rm(k, at_index(RSI, RCX, 8, 32 * k))
+        pack_round(mut a, k)
+    a.vinserti128(0, 0, 1, 1)
+    a.vinserti128(2, 2, 3, 1)
+    if three
+        # Inputs 0 to 7: d0 ymm4, d1 ymm6, d2 ymm7; 8 to 15: ymm1, ymm3, ymm8 (ymm5 scratch).
+        a.vpslld_i(1, 4, 0, 24)
+        a.vpsrad_i(1, 4, 4, 24)
+        a.vpsubd(1, 5, 0, 4)
+        a.vpsrad_i(1, 5, 5, 8)
+        a.vpslld_i(1, 6, 5, 24)
+        a.vpsrad_i(1, 6, 6, 24)
+        a.vpsubd(1, 7, 5, 6)
+        a.vpsrad_i(1, 7, 7, 8)
+        a.vpslld_i(1, 1, 2, 24)
+        a.vpsrad_i(1, 1, 1, 24)
+        a.vpsubd(1, 5, 2, 1)
+        a.vpsrad_i(1, 5, 5, 8)
+        a.vpslld_i(1, 3, 5, 24)
+        a.vpsrad_i(1, 3, 3, 24)
+        a.vpsubd(1, 8, 5, 3)
+        a.vpsrad_i(1, 8, 8, 8)
+        pack_store(mut a, 4, 1, -1, 1, F12)
+        pack_store(mut a, 6, 3, R8, 1, F14)
+        pack_store(mut a, 7, 8, R8, 2, F15)
+    else
+        a.vpaddd(1, 9, 9, 0)
+        a.vpaddd(1, 9, 9, 2)
+        pack_store(mut a, 0, 2, -1, 1, F12)
+    a.alu_ri("add", F13, 8)
+    a.alu_ri("add", RCX, 16)
+    a.alu_rr("cmp", RCX, R9)
+    a.jcc(CC_B, step)
+    if three
+        a.alu_ri("add", R11, 8)
+    else
+        # sum - s * si, si the doublewords of ymm9 added.
+        a.vextracti128_hi(4, 9)
+        a.vpaddd(0, 4, 4, 9)
+        a.vphaddd(0, 4, 4, 4)
+        a.vphaddd(0, 4, 4, 4)
+        a.vmovd_rx(RAX, 4)
+        a.shift_ri("shl", RAX, 32)
+        a.shift_ri("sar", RAX, 32)
+        a.vcvtsi2sd(5, RAX)
+        a.vsd_rrr("fmul", 5, 7, 5)
+        a.vsd_rrr("fsub", 5, 8, 5)
+        a.vmovsd_mr(at(R11, 8), 5)
+        a.alu_ri("add", R11, 16)
+    a.lea(RSI, at_index(RSI, R9, 8, 0))
+    a.alu_rr("add", RDX, R9)
+    a.alu_ri("sub", R10, 1)
+    a.jcc(CC_NE, group)
+    a.bind(done)
+    a.mov_rm(RAX, at(RDI, 32))
+    a.alu_rr("sub", RAX, R10)
+    a.vzeroupper()
+    for r in [F15, F14, F13, F12]
+        a.pop(r)
+    a.ret()
