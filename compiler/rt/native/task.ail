@@ -55,6 +55,8 @@ P_LASTREG := 104
 P_CLASSES := 112
 P_PCORES := 120
 P_CUR := 128
+# The main stack's real limit when `STACK_LIMIT` was raised past the worker stacks, else 0 (macOS; a64 `P_MAINLIM`).
+P_MAINLIM := 768
 # Wide regions (conc.par.27): the table of what each site learned about running on the efficiency
 # cores too (32 bytes a site), else 0; the cores in all; the wide regions running now; the word the
 # efficiency workers sleep on and how many of them sleep; which workers are efficiency workers
@@ -253,7 +255,21 @@ fn pool() int
     # deep recursion meets the guard page instead.
     if target() == 3
         store64(global(STACK_LIMIT), 0)
+    # macOS may place the region above the main stack, where no worker's stack pointer is below the
+    # limit: raise it so every thread's check reaches the slow path, which measures the main thread
+    # against its real limit, kept here (`main_limit`, `Gen.gen_stubs`; err.trap.1, #1741).
+    lim := load64(global(STACK_LIMIT))
+    if target() == 2 and stacks != 0 and lim != 0 and stacks + MAXW * STACK_SZ > lim
+        store64(q + P_MAINLIM, lim)
+        store64(global(STACK_LIMIT), -1)
     q
+
+## The main stack's limit: `STACK_LIMIT`, or the real one when the runtime has raised that (`pool`).
+fn main_limit() int
+    p := load64(global(TASKS))
+    if p != 0 and load64(p + P_MAINLIM) != 0
+        return load64(p + P_MAINLIM)
+    load64(global(STACK_LIMIT))
 
 ## The performance cores of a machine with two kinds of core, else 0 (conc.par.23, conc.par.26). macOS
 ## reads `hw.perflevel0.logicalcpu` here, the count of the fastest level; the others use `cores_fast`.
