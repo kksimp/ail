@@ -121,7 +121,7 @@ fn layers_program(kind str, layers int, s int) neural.Program
 
 ## One product `[n, H, 1, 1]` over `s` tokens, the output cut into `chunks` products (the Neural Engine takes at most
 ## 16,384 output channels in one).
-fn product_program(kind str, n int, s int, chunks int) neural.Program
+fn product_program(kind str, n int, s int, chunks int, arg bool) neural.Program
     mut r := Rng(s: 3)
     mut p := neural.program()
     x := p.input("x", [1, H, 1, s])
@@ -131,16 +131,17 @@ fn product_program(kind str, n int, s int, chunks int) neural.Program
     mut parts := List[neural.Val]()
     for _ in 0..chunks
         parts.push(p.conv(x, weight(mut p, mut r, kind, n / chunks, H)))
-    p.output("y", p.concat(parts, 1))
+    y := p.concat(parts, 1)
+    p.output("y", if arg then p.argmax(y, 1) else y)
     p
 
 fn case_program(name str) neural.Program
-    # up_KIND, head_KIND, layerN_KIND_sS
+    # up_KIND, head_KIND (logits), headarg_KIND (the argmax), layerN_KIND_sS
     parts := name.split("_")
     if parts[0] == "up"
-        return product_program(parts[1], I, 1, 1)
-    if parts[0] == "head"
-        return product_program(parts[1], V - V % 16, 1, 16)
+        return product_program(parts[1], I, 1, 1, false)
+    if parts[0] == "head" or parts[0] == "headarg"
+        return product_program(parts[1], V - V % 16, 1, 16, parts[0] == "headarg")
     n := parts[0].slice(5).to_int() else 1
     s := if parts.len() > 2 then (parts[2].slice(1).to_int() else 1) else 1
     layers_program(parts[1], n, s)
@@ -158,6 +159,51 @@ fn time_runs(m neural.Model, secs float)(float, float, int) ! neural.NeuralError
     ts.sort()
     (ts[ts.len() / 2].to_float() / 1000000.0, ts[0].to_float() / 1000000.0, ts.len())
 
+## Writes, compiles and times one case on the CPU and the Neural Engine.
+fn run_case(dir str, c str, secs float, here bool) ! neural.NeuralError
+    t0 := time.mono_ns()
+    p := case_program(c)
+    pkg := "{dir}/{c}.mlpackage"
+    p.save(pkg)?
+    t1 := time.mono_ns()
+    if not here
+        print("== {c}: written in {(t1 - t0) / 1000000} ms")
+        return
+    neural.compile(pkg, "{dir}/{c}.mlmodelc")?
+    t2 := time.mono_ns()
+    print("== {c}: written in {(t1 - t0) / 1000000} ms, compiled in {(t2 - t1) / 1000000} ms")
+    mut reference := List[float]()
+    for u in [neural.Units.Cpu, neural.Units.NeuralEngine]
+        l0 := time.mono_ns()
+        m := neural.load("{dir}/{c}.mlmodelc", u) else e
+            print("  {u}: {e}")
+            continue
+        load_ms := (time.mono_ns() - l0) / 1000000
+        x := m.input("x")
+        mut r := Rng(s: 11)
+        x.write([(r.next() % 2001 - 1000).to_float() / 1000.0 for _ in 0..x.len()])
+        got := time_runs(m, secs) else e
+            print("  {u}: {e}")
+            m.release()
+            continue
+        med, best, n := got
+        xs := x.read()
+        w0 := time.mono_ns()
+        for _ in 0..20
+            x.write(xs)
+            m.run()?
+            m.output("y").read()
+        full := (time.mono_ns() - w0).to_float() / 20000000.0
+        y := m.output("y").read()
+        mut diff := 0.0
+        if reference.len() == 0
+            reference = y
+        else
+            for i in 0..y.len()
+                diff = diff.max((y[i] - reference[i]).abs())
+        print("  {u}: load {load_ms} ms, median {med:.3} ms, best {best:.3} ms, n {n}, with write and read {full:.3} ms, max diff vs CPU {diff:.4}")
+        m.release()
+
 fn main() ! neural.NeuralError
     args := env.args()
     if args.len() < 1
@@ -165,7 +211,7 @@ fn main() ! neural.NeuralError
         return
     dir := args[0]
     secs := if args.len() > 1 then (args[1].to_float() else 2.0) else 2.0
-    all := "up_pal4r,up_pal4b64,up_pal4b128,up_pal4b256,up_pal4b512,up_q4b64,up_q4b128,up_q4b256,up_q4b512,up_q8b256,up_q4c,head_pal4g,head_q4c,layer4_pal4g,layer4_q4c,layer4_pal4r,layer4_pal4g_s16,layer4_pal4g_s64,layer4_pal4g_s128,layer4_pal4g_s256,layer4_q4c_s64,layer4_q4c_s256"
+    all := "up_q4c,up_pal4g,head_q4c,headarg_q4c,headarg_pal4g,layer4_pal4g,layer4_q4c,layer4_pal4r,layer4_pal4g_s16,layer4_pal4g_s64,layer4_pal4g_s128,layer4_pal4g_s256,layer4_q4c_s64,layer4_q4c_s256"
     cases := (if args.len() > 2 then args[2] else all).split(",")
     here := neural.available()
     if not here
@@ -173,45 +219,5 @@ fn main() ! neural.NeuralError
     fs.make_dir(dir) else e
         return neural.NeuralError(why: "cannot make {dir}: {e}")
     for c in cases
-        t0 := time.mono_ns()
-        p := case_program(c)
-        pkg := "{dir}/{c}.mlpackage"
-        p.save(pkg)?
-        t1 := time.mono_ns()
-        if not here
-            print("== {c}: written in {(t1 - t0) / 1000000} ms")
-            continue
-        neural.compile(pkg, "{dir}/{c}.mlmodelc")?
-        t2 := time.mono_ns()
-        print("== {c}: written in {(t1 - t0) / 1000000} ms, compiled in {(t2 - t1) / 1000000} ms")
-        mut reference := List[float]()
-        for u in [neural.Units.Cpu, neural.Units.NeuralEngine, neural.Units.Gpu]
-            l0 := time.mono_ns()
-            m := neural.load("{dir}/{c}.mlmodelc", u) else e
-                print("  {u}: {e}")
-                continue
-            load_ms := (time.mono_ns() - l0) / 1000000
-            x := m.input("x")
-            mut r := Rng(s: 11)
-            x.write([(r.next() % 2001 - 1000).to_float() / 1000.0 for _ in 0..x.len()])
-            got := time_runs(m, secs) else e
-                print("  {u}: {e}")
-                m.release()
-                continue
-            med, best, n := got
-            xs := x.read()
-            w0 := time.mono_ns()
-            for _ in 0..20
-                x.write(xs)
-                m.run()?
-                m.output("y").read()
-            full := (time.mono_ns() - w0).to_float() / 20000000.0
-            y := m.output("y").read()
-            mut diff := 0.0
-            if reference.len() == 0
-                reference = y
-            else
-                for i in 0..y.len()
-                    diff = diff.max((y[i] - reference[i]).abs())
-            print("  {u}: load {load_ms} ms, median {med:.3} ms, best {best:.3} ms, n {n}, with write and read {full:.3} ms, max diff vs CPU {diff:.4}")
-            m.release()
+        run_case(dir, c, secs, here) else e
+            print("== {c}: {e}")

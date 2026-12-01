@@ -104,6 +104,7 @@ fn main() ! neural.NeuralError
     ))
     y := p.add(p.mul(p.silu(y1), y2), y3)
     p.output("y", p.rms_norm(y, p.scalar(1.0, neural.DType.F16), 1, 0.00001))
+    p.output("top", p.argmax(y, 1))
     print("spec bytes: {p.spec().len()}")
     dir := fs.make_temp_dir("std-neural-") else e
         return neural.NeuralError(why: "{e}")
@@ -144,6 +145,9 @@ fn main() ! neural.NeuralError
         m.input("x").write(xs)
         m.run()?
         got := m.output("y").read()
+        top := m.output("top").read_ints()
+        if top.len() != s or top[0] < 0 or top[0] >= n
+            print("{u}: argmax {top}")
         if m.output("y").read_bytes().len() != 2 * n * s
             print("{u}: wrong output size")
         m.input("x").write_bytes(m.input("x").read_bytes())

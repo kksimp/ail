@@ -40,9 +40,10 @@ weights are expanded on the CPU.
   transformer layer needs and three weight forms: half precision, blockwise integers and palettized tables, the last
   two with block sizes per axis so a llama.cpp 4-bit block maps onto one table exactly. `compile`, `load` and
   `Model.run` reach Core ML through `objc_msgSend`, as `std.gpu` reaches Metal.
-- A loaded model's inputs and outputs are buffers it owns (`Feature`): `MLMultiArray`s over AIL-allocated memory, bound
-  once to a feature provider and, on macOS 14 and later, to `outputBackings`, so `run` sends one message and Core ML
-  writes the outputs in place.
+- A loaded model's inputs and outputs are buffers it owns (`Feature`): inputs are `MLMultiArray`s over AIL-allocated
+  memory, bound once to a feature provider, so `run` sends one message; each output is one memcpy from Core ML's
+  result. `outputBackings` was tried first and was slower (the head: 3.3 ms against 2.0 ms without, bench 2).
+- `argmax` ends a model in the next token, so a decode reads four bytes instead of 151,936 half-precision logits.
 - Using Core ML is the `accel` capability (ADR 1322): the checker gives `std.neural`'s one entry to CoreML.framework the
   `accel` effect, so `--deny accel` refuses a program that loads a model. Writing a model needs nothing. An explicit
   call is the opt-in; there is no flag, as for `std.gpu`.

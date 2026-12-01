@@ -44,6 +44,7 @@ extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPop(pool int)
 extern c "/usr/lib/libSystem.B.dylib" fn dlopen(path *u8, mode i32) int
 extern c "/usr/lib/libSystem.B.dylib" fn posix_memalign(out *int, align int, size int) i32
 extern c "/usr/lib/libSystem.B.dylib" fn free(p int)
+extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 
 ## Why a model could not be written, compiled, loaded or run (std.neural.1).
 pub error struct NeuralError "{self.why}"
@@ -515,6 +516,17 @@ fn Program.reduce(mut self, kind str, x Val, axes List[int]) Val
     self.emit(kind, [("x", [x.name]), ("axes", [an]), ("keep_dims", [kn])], out, [])
     out
 
+## The index of the largest element of `x` along `axis`, kept with size 1, as `I32`: a model can end in the next token
+## instead of a whole row of logits (std.neural.8).
+pub fn Program.argmax(mut self, x Val, axis int) Val
+    mut shape := x.shape.slice(0)
+    shape[norm_axis(axis, x.shape.len())] = 1
+    an := self.int1("axis", axis)
+    kn := self.bool1("keep_dims", true)
+    out := Val(name: self.fresh("argmax"), shape: shape, dt: DType.I32)
+    self.emit("reduce_argmax", [("x", [x.name]), ("axis", [an]), ("keep_dims", [kn])], out, [])
+    out
+
 ## The sum of `x` over `axes`, which are kept with size 1 (std.neural.8).
 pub fn Program.reduce_sum(mut self, x Val, axes List[int]) Val
     self.reduce("reduce_sum", x, axes)
@@ -871,7 +883,6 @@ pub struct Model
     obj int
     provider int
     opts int
-    backed bool
     units Units
     state int
     pub inputs List[Feature]
@@ -1139,13 +1150,9 @@ pub fn load(path str, units Units) Model ! NeuralError
             objc_autoreleasePoolPop(pool)
             return NeuralError(why: "std.neural.10: cannot bind the inputs of {path}: {why}")
         mem.free(cell)
+        # No `outputBackings`: with them the M2 ran the 151,936-row head in 3.3 ms, the Swift timer without them in
+        # 2.0 ms (ADR 1451). Core ML's own result is copied out with one memcpy instead.
         opts := msg0(class_of("MLPredictionOptions"), "new")
-        backed := msg1(opts, "respondsToSelector:", sel("setOutputBackings:")).bit_and(255) != 0
-        if backed
-            backs := msg0(class_of("NSMutableDictionary"), "dictionary")
-            for t in outs
-                msg2(backs, "setObject:forKey:", t.arr, ns_string(t.name))
-            msg1(opts, "setOutputBackings:", backs)
         mut state := 0
         sd := msg0(desc, "stateDescriptionsByName")
         if sd != 0 and msg0(sd, "count") > 0
@@ -1156,7 +1163,6 @@ pub fn load(path str, units Units) Model ! NeuralError
             obj: model,
             provider: provider,
             opts: opts,
-            backed: backed,
             units: units,
             inputs: ins,
             outputs: outs,
@@ -1181,7 +1187,7 @@ pub fn Model.units(self) Units
     self.units
 
 ## Runs the model once on what its input buffers hold and leaves the results in its output buffers, waiting for it
-## (std.neural.10). Allocates nothing of its own on macOS 14 and later, where Core ML writes the outputs in place.
+## (std.neural.10). Each output is one memcpy from Core ML's result into the model's buffer.
 pub fn Model.run(self) ! NeuralError
     unsafe
         pool := objc_autoreleasePoolPush()
@@ -1206,13 +1212,25 @@ pub fn Model.run(self) ! NeuralError
         for t in self.outputs
             arr := msg0(msg1(res, "featureValueForName:", ns_string(t.name)), "multiArrayValue")
             if arr != t.arr
-                t.copy_from(arr)
+                t.take(arr)
         objc_autoreleasePoolPop(pool)
 
-## Copies a result Core ML did not write in place: element by element through its strides.
-fn Feature.copy_from(self, arr int)
+## Copies Core ML's result `arr` into the buffer: one memcpy when it is dense, else element by element.
+fn Feature.take(self, arr int)
     src := msg0(arr, "dataPointer")
     strides := ints_of(msg0(arr, "strides"))
+    mut dense := true
+    mut st := 1
+    mut d := self.shape.len() - 1
+    while d >= 0
+        if self.shape[d] > 1 and strides[d] != st
+            dense = false
+        st *= self.shape[d]
+        d -= 1
+    if dense
+        unsafe
+            memcpy(self.base, src, self.count * dtype_size(self.dt))
+        return
     code := msg0(arr, "dataType").bit_and(4294967295)
     sz := if code == 65552 then 2 else 4
     if sz != dtype_size(self.dt)
@@ -1278,8 +1296,12 @@ pub fn Feature.write_bytes(self, b bytes)
     if b.len() != n
         unreachable("std.neural.11: {self.name} takes {n} bytes, got {b.len()}")
     unsafe
+        words := mem.cast(ptr_at(self.base), 0)
+        w := n / 8
+        for i in 0..w
+            words.offset(i).write(b.i64_le(8 * i))
         p := ptr_at(self.base)
-        for i in 0..n
+        for i in 8 * w..n
             p.offset(i).write(b[i])
 
 ## The buffer's elements as raw little-endian bytes (std.neural.11).
@@ -1287,10 +1309,21 @@ pub fn Feature.read_bytes(self) bytes
     n := self.count * dtype_size(self.dt)
     mut out := List[u8]()
     unsafe
+        words := mem.cast(ptr_at(self.base), 0)
+        w := n / 8
+        for i in 0..w
+            out.push_i64_le(words.offset(i).read())
         p := ptr_at(self.base)
-        for i in 0..n
+        for i in 8 * w..n
             out.push(p.offset(i).read())
     bytes.from_list(out)
+
+## The elements of an `I32` buffer, such as an `argmax` output; traps on another element type (std.neural.13).
+pub fn Feature.read_ints(self) List[int]
+    if self.dt != DType.I32
+        unreachable("std.neural.13: read_ints of {self.name}, which is {self.dt}")
+    b := self.read_bytes()
+    [b.i32_le(4 * i) for i in 0..self.count]
 
 ## The buffer's elements as `float` (std.neural.11).
 pub fn Feature.read(self) List[float]

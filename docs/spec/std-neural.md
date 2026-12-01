@@ -65,7 +65,7 @@ element types, or shapes that do not broadcast, trap. *(ADR 1451)*
 
 **std.neural.8** — `silu`, `sigmoid`, `exp`, `sqrt`, `rsqrt` and `tanh` are elementwise; `softmax(x, axis)` normalizes
 along `axis` (negative counts from the end); `reduce_sum`, `reduce_mean` and `reduce_max` reduce over `axes`, which are
-kept with size 1; `rms_norm(x, gamma, axis, eps)` is `x / sqrt(mean(x * x) + eps) * gamma` along `axis`, written with
+kept with size 1; `argmax(x, axis)` is the index of the largest element along `axis`, kept with size 1, as `I32`; `rms_norm(x, gamma, axis, eps)` is `x / sqrt(mean(x * x) + eps) * gamma` along `axis`, written with
 those ops. *(ADR 1451)*
 
 **std.neural.9** — `conv(x, w)` is a 1x1 convolution of `x` `[B, K, H, W]` with `w` `[N, K, 1, 1]`, giving
@@ -79,7 +79,7 @@ compiles a package into the compiled model directory `out` (`.mlmodelc`), replac
 NeuralError` loads a compiled model, or compiles a package into a temporary directory first, for `units`:
 `Units.Cpu`, `Units.Gpu` (CPU and GPU), `Units.NeuralEngine` (CPU and Neural Engine) or `Units.All`. `m.run() !
 NeuralError` runs the model on what its input buffers hold and leaves the results in its output buffers, waiting for
-it; on macOS 14 and later Core ML writes the outputs in place and a run allocates nothing of AIL's. `m.units()` is the
+it; each output is copied from Core ML's result into the model's buffer. `m.units()` is the
 setting it was loaded for; `m.release()` frees the model and its buffers. Elsewhere than macOS each fails with a
 `NeuralError` that starts `std.neural.10`. *(ADR 1451)*
 
@@ -108,7 +108,7 @@ Writing a model does not. *(ADR 1451)*
 **std.neural.13** — `p.state(name, shape)` declares a half-precision state of a macOS 15 program: a tensor the model
 keeps from one run to the next, such as a key/value cache. `p.read_state(s)` is its value and `p.write_state(s, v)`
 replaces it with `v` of the same shape. `DType.I32` is a 32-bit integer element type for inputs such as a position:
-`p.int_tensor(xs)` is a constant 1-D one, `f.write_ints(xs)` fills an input of it. `p.slice_update(x, update, begin,
+`p.int_tensor(xs)` is a constant 1-D one, `f.write_ints(xs)` fills an input of it and `f.read_ints()` reads an output. `p.slice_update(x, update, begin,
 end)` is `x` with the part from `begin` to `end` (1-D `I32` tensors, one entry a dimension, which may come from inputs)
 replaced by `update`. A loaded model with states keeps them between runs, zeroed at load; `m.reset()` zeroes them
 again. A state in an older program, or a state from another program, traps. *(ADR 1451)*
