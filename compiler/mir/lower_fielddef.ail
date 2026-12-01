@@ -9,6 +9,7 @@ fn Lower.note_field_defaults(mut self, s ast.StructDecl)
     ds := [f.default for f in s.fields]
     if ds.len() > 0 and [d for d in ds if d != none].len() > 0
         field_defaults["{prefix}{s.name}"] = ds
+        field_default_home["{prefix}{s.name}"] = file
 
 ## The default of field `k` of struct `n` (an instance of a generic struct
 ## has its generic's), if it has one.
@@ -31,6 +32,25 @@ fn Lower.fill_defaults(mut self, n str, slots List[Slot], mut vs List[int]) bool
         if vs[k] >= 0
             continue
         d := self.default_of(n, k) else continue
-        v := lower_value(d, slots[k].ty) else return false
+        v := self.lower_default(n, d, slots[k].ty) else return false
         vs[k] = convert(v, slots[k].ty, expr_pos(d))
     true
+
+## A default's value, lowered in the module that declares the struct so an enum
+## variant default such as `Value.Undef` names that module's enum (type.struct.8).
+fn Lower.lower_default(mut self, n str, d ast.Expr, want Ty) Val?
+    key := gen.bases.get(n) else n
+    home := field_default_home.get(key) else file
+    if home == file or is_rt
+        return lower_value(d, want)
+    saved_file := file
+    saved_prefix := prefix
+    saved_aliases := aliases
+    file = home
+    prefix = file_prefix[home]
+    aliases = file_aliases[home]
+    v := lower_value(d, want)
+    file = saved_file
+    prefix = saved_prefix
+    aliases = saved_aliases
+    v
