@@ -626,5 +626,6 @@ fn main() ! gpu.GpuError
     )
     d := token.open_decoder(dev, cfg, [layer], token.upload_f32(dev, [1.0 for _i in 0..64])?, qm(100, 64, false)?)?
     t := d.step([0.5 for _i in 0..64], 0)?
-    print(t, d.read_logits()?.len())
+    n := d.read_logits()?.len()
+    print("{t} {n}")
 ```
