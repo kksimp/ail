@@ -4,6 +4,7 @@
 ## half precision with `half_x` (the caller writes them; halves read half the bytes). The sums are in the GPU's order: no bit
 ## promise against the CPU, which agrees to `f32` rounding. Using these is the program's own choice; `--accel` is not involved.
 
+use std.env
 use std.gpu
 
 ## The compiled kernels of a device.
@@ -17,6 +18,10 @@ pub struct KQuant
     pub q6k_h4 gpu.Pipeline
     pub mix gpu.Pipeline
     pub mix_h gpu.Pipeline
+    ## Tuning only (experimental): `AIL_KQ_NSG=N` sets the SIMD groups a threadgroup of every job, `AIL_KQ_R8=1` puts 8 rows a
+    ## SIMD group on every Q4_K job with half activations.
+    pub nsg_over int = 0
+    pub r8_all bool = false
 
 ## Compiles the kernels (Metal only; elsewhere the library fails).
 pub fn open(dev gpu.Device) KQuant ! gpu.GpuError
@@ -31,7 +36,13 @@ pub fn open(dev gpu.Device) KQuant ! gpu.GpuError
         q6k_h4: lib.pipeline(dev, "gemv_q6kb_r4_x1")?,
         mix: lib.pipeline(dev, "gemv_q4kq6kb_r4_x0")?,
         mix_h: lib.pipeline(dev, "gemv_q4kq6kb_r4_x1")?,
+        nsg_over: (env.get("AIL_KQ_NSG") else "0").to_int() else 0,
+        r8_all: (env.get("AIL_KQ_R8") else "") == "1",
     )
+
+## The SIMD groups a threadgroup: `n`, or the tuning override.
+fn KQuant.nsg(self, n int) int
+    if self.nsg_over > 0 then self.nsg_over else n
 
 ## `rps` rows a SIMD group and `nsg` SIMD groups a threadgroup (the M2's best of tools/gpu/kbench).
 fn kjob(
@@ -101,11 +112,11 @@ pub fn KQuant.q4_k_at(
     obase int,
 ) gpu.Job
     if not half_x
-        kjob(self.q4k, 4, 2, w, x, res, has_res, out, rows, cols, obase)
-    elif rows > 65536
-        kjob(self.q4k_h8, 8, 4, w, x, res, has_res, out, rows, cols, obase)
+        kjob(self.q4k, 4, self.nsg(2), w, x, res, has_res, out, rows, cols, obase)
+    elif rows > 65536 or self.r8_all
+        kjob(self.q4k_h8, 8, self.nsg(4), w, x, res, has_res, out, rows, cols, obase)
     else
-        kjob(self.q4k_h, 4, 2, w, x, res, has_res, out, rows, cols, obase)
+        kjob(self.q4k_h, 4, self.nsg(2), w, x, res, has_res, out, rows, cols, obase)
 
 ## `q6_k` at row `obase` of `out` and `res`.
 pub fn KQuant.q6_k_at(
@@ -121,11 +132,11 @@ pub fn KQuant.q6_k_at(
     obase int,
 ) gpu.Job
     if not half_x
-        kjob(self.q6k, 2, 1, w, x, res, has_res, out, rows, cols, obase)
+        kjob(self.q6k, 2, self.nsg(1), w, x, res, has_res, out, rows, cols, obase)
     elif cols <= 2048
-        kjob(self.q6k_h4, 4, 2, w, x, res, has_res, out, rows, cols, obase)
+        kjob(self.q6k_h4, 4, self.nsg(2), w, x, res, has_res, out, rows, cols, obase)
     else
-        kjob(self.q6k_h, 2, 2, w, x, res, has_res, out, rows, cols, obase)
+        kjob(self.q6k_h, 2, self.nsg(2), w, x, res, has_res, out, rows, cols, obase)
 
 ## A stacked matrix of a Q4_K part `wa` of `rows_a` rows (a multiple of 4) over a Q6_K part `wb` of `rows - rows_a`, in one
 ## job: rows below `rows_a` as `q4_k_at`, the rest as `q6_k_at`, row `r` of either at `out[obase + r]` (the q, k and v of a

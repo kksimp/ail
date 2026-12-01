@@ -36,8 +36,19 @@ fn blocks(rows int, nb int, bs int, q4 bool) bytes
     out.push_bytes(chunk[0..total - out.len()])
     bytes.from_list(out)
 
-fn best_of(dev gpu.Device, job gpu.Job) int ! gpu.GpuError
-    ten := [job for _k in 0..10]
+## The best time of ten jobs in one buffer, each job a copy of `job` on the next of `ws` (distinct copies of the weights, so a
+## product reads cold from memory as in a token, not from the system cache).
+fn best_of(dev gpu.Device, job gpu.Job, ws List[gpu.Buffer]) int ! gpu.GpuError
+    ten := [
+        gpu.Job(
+            p: job.p,
+            bufs: [ws[k % ws.len()]].concat(job.bufs[1..job.bufs.len()]),
+            consts: job.consts,
+            n: job.n,
+            tg: job.tg,
+        )
+        for k in 0..10
+    ]
     mut best := 1000000000000
     for _r in 0..5
         t0 := time.mono_ns()
@@ -83,28 +94,24 @@ fn main() !
         out := dev.buffer(4 * s.rows)?
         for fmt in ["q4k", "q6k"]
             bs := if fmt == "q4k" then 144 else 210
-            w := dev.upload(blocks(s.rows, nb, bs, fmt == "q4k"))?
             wbytes := s.rows * nb * bs
-            print("{s.name} {fmt}: {s.rows} rows x {s.cols} columns, {wbytes / 1000000} MB")
+            # copies to rotate through: at least 64 MB in all, so none stays in the 8 MB system cache between its runs
+            ncopy := (64000000 / wbytes + 1).min(10)
+            ws := [dev.upload(blocks(s.rows, nb, bs, fmt == "q4k"))? for _c in 0..ncopy]
+            w := ws[0]
+            print("{s.name} {fmt}: {s.rows} rows x {s.cols} columns, {wbytes / 1000000} MB, {ncopy} copies")
             mut want := List[float]()
-            q4 := [
-                "q4kb_r4_x1",
-                "q4kb_r8_x1",
-                "q4kq8_r4_x1",
-                "q4kq8_r8_x1",
-                "q4kq32_r4_x1",
-                "q4kq32_r8_x1",
-            ]
+            q4 := ["q4kq32_r4_x1", "q4kq32_r8_x1"]
             q6 := ["q6k_r2_x1", "q6kb_r4_x1"]
             names := if fmt == "q4k" then q4 else q6
             for name in names
                 r := if name.contains("_r1_") then 1 else if name.contains("_r2_") then 2 else if name.contains("_r4_") then 4 else 8
                 p := lib.pipeline(dev, "gemv_{name}")?
-                for nsg in [1, 2, 4]
+                for nsg in [1, 2, 4, 8]
                     j := gpu.Job(
                         p: p,
                         bufs: [w, if name.ends_with("x1") then xhb else xf, res, out],
-                        consts: [s.rows, nb, 0],
+                        consts: [s.rows, nb, 0, 0],
                         n: (s.rows + r * nsg - 1) / (r * nsg) * nsg * 32,
                         tg: nsg * 32,
                     )
@@ -117,5 +124,5 @@ fn main() !
                     for i in 0..s.rows
                         big = big.max(want[i].abs())
                         diff = diff.max((got[i] - want[i]).abs())
-                    ns := best_of(dev, j)?
+                    ns := best_of(dev, j, ws)?
                     print("    {name} {nsg} SIMD groups  {ns.to_float() / 1000000.0:.3} ms  {wbytes.to_float() / ns.to_float():.1} GB/s  diff {diff / big.max(1.0e-30):.2e}")
