@@ -76,6 +76,8 @@ fn main() ! gpu.GpuError
     res2.write_f32([(r - 5).to_float() for r in 0..rows + 5])
     out2 := dev.buffer(4 * (rows + 5))?
     mut bad := 0
+    mut wbufs := List[gpu.Buffer]()
+    mut wbytes := List[bytes]()
     for q4 in [true, false]
         bs := if q4 then 144 else 210
         mut seed := 12345
@@ -91,6 +93,8 @@ fn main() ! gpu.GpuError
             wl.push_u8(v & 255)
         wb := bytes.from_list(wl)
         w := dev.upload(wb)?
+        wbufs.push(w)
+        wbytes.push(wb)
         for half_x in [false, true]
             for has_res in [false, true]
                 j := if q4 then kq.q4_k(
@@ -132,4 +136,29 @@ fn main() ! gpu.GpuError
                         mag += (y[c] * xs[c]).abs()
                     if (got[r] - want).abs() > 0.00001 * (mag + 1.0)
                         bad += 1
+    # a Q4_K part of 36 rows over a Q6_K part in one job: the Q4_K rows match the CPU's sums
+    rows_a := 36
+    dev.run_all([kq.q4_k_q6_k_at(
+        wbufs[0],
+        wbufs[1],
+        rows_a,
+        xf,
+        false,
+        res,
+        false,
+        out,
+        rows,
+        cols,
+        0,
+    )])?
+    mixed := out.read_f32(rows)
+    for r in 0..rows_a
+        y := deq(wbytes[0], true, nb, r)
+        mut want := 0.0
+        mut mag := 0.0
+        for c in 0..cols
+            want += y[c] * xs[c]
+            mag += (y[c] * xs[c]).abs()
+        if (mixed[r] - want).abs() > 0.00001 * (mag + 1.0)
+            bad += 1
     print(if bad == 0 then "gpu kquant ok" else "gpu kquant: {bad} rows off")
