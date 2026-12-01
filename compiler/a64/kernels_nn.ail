@@ -6,10 +6,15 @@
 ## callee-saved), v0..v7 are scratch. The AIL body in compiler/rt/native/nn.ail is the definition.
 ## x0 = p, x1 = q, x2 = r, x3 = n, x4 = out.
 pub fn is_nn_kernel(name str) bool
-    name == "rt.vec_dot16hx2"
+    name == "rt.vec_dot16hx2" or name == "rt.vec_mix16h" or name == "rt.vec_dots16h"
 
 pub fn gen_nn_kernel(mut a Asm, name str)
-    kernel_dot16hx2(mut a)
+    if name == "rt.vec_mix16h"
+        kernel_mix16h(mut a)
+    elif name == "rt.vec_dots16h"
+        kernel_dots16h(mut a)
+    else
+        kernel_dot16hx2(mut a)
 
 fn kernel_dot16hx2(mut a Asm)
     for k in 0..16
@@ -43,4 +48,97 @@ fn kernel_dot16hx2(mut a Asm)
         a.vop("fadd", b, b, b + 1)
         a.faddp_d(b, b)
         a.str_d(b, 4, 8 * r)
+    a.ret()
+
+## `rt.vec_mix16h(p, q, rows, out)` (type.bytes.38, kksimp/ail#1964): `rt.vec_dot16h` of the 16 doubles at `p` with each
+## row of 16 halves from `q`, added to `out`, two rows a step. The weights stay in v16..v23. A row's 16 halves are
+## widened (`fcvtl`, `fcvtl2`, then to doubles, two at a time in v4 and v5) and multiplied by the weights (`fmul`, the
+## weight first as in `rt.vec_dot16h`) into v24..v31, lanes `2j` and `2j + 1` in v(24 + j); then halved as
+## `rt.vec_dot16h` halves its partial sums (lanes `l` and `l + 8`, then `l + 4`, then the pairs) into v6 (row 0) and v7
+## (row 1), and one `faddp v.2d` makes both rows' sums. Every addition has `rt.vec_dot16h`'s operands in its order. Its
+## partial sums start at `0.0 + product`, which only turns a product of -0.0 into +0.0; a sum of such terms is the sum
+## of the raw ones with -0.0 turned into +0.0, so one `0.0 + sum` a row gives the same bits. Then `out + sum`.
+## v0..v7 and v16..v31 are used (v8..v15 are callee-saved). The AIL body in compiler/rt/native/nn.ail is the
+## definition. x0 = p, x1 = q, x2 = rows (a multiple of 4, not 0), x3 = out.
+fn kernel_mix16h(mut a Asm)
+    for k in 0..4
+        a.ldp_q(16 + 2 * k, 17 + 2 * k, 0, 32 * k)
+    top := a.label()
+    a.bind(top)
+    for row in 0..2
+        a.ldr_q_post(0, 1)
+        a.ldr_q_post(1, 1)
+        for r in 0..2
+            a.vcvtl_h(2, r)
+            a.vcvtl2_h(3, r)
+            for h in 0..2
+                a.vcvtl(4, 2 + h)
+                a.vcvtl2(5, 2 + h)
+                for e in 0..2
+                    j := 4 * r + 2 * h + e
+                    a.vop("fmul", 24 + j, 16 + j, 4 + e)
+        for k in 0..4
+            a.vop("fadd", 24 + k, 24 + k, 28 + k)
+        a.vop("fadd", 24, 24, 26)
+        a.vop("fadd", 25, 25, 27)
+        a.vop("fadd", 6 + row, 24, 25)
+    a.vfaddp_2d(0, 6, 7)
+    a.vzero(2)
+    a.vop("fadd", 0, 2, 0)
+    a.ldr_q(1, 3, 0)
+    a.vop("fadd", 1, 1, 0)
+    a.str_q_post(1, 3)
+    a.alu_ri("sub", 2, 2, 2)
+    a.cbnz(2, top)
+    a.ret()
+
+## `rt.vec_dots16h(p, q, step, n, rows, out)` (type.bytes.38, kksimp/ail#1964): `rt.vec_dot16h` of the `n` doubles at
+## `p` with each of `rows` rows of `n` halves from `q`, `step` bytes apart, stored at `out`; two rows a step, their 16
+## partial sums in v16..v23 (row 0) and v24..v31 (row 1), sixteen independent chains. Eight halves of each row at a
+## time are widened (`fcvtl`, `fcvtl2`, then to doubles in v4..v7) and multiplied by the doubles of `p` (`fmul`, `p`
+## first as in `rt.vec_dot16h`, read again for the second row). Each row's products and additions are those of
+## `rt.vec_dot16h`, bit for bit. The AIL body in compiler/rt/native/nn.ail is the definition. x0 = p, x1 = q, x2 = step,
+## x3 = n (a multiple of 16, not 0), x4 = rows (a multiple of 2, not 0), x5 = out; x6, x7 and x8 walk `p`, the rows and
+## `n`.
+fn kernel_dots16h(mut a Asm)
+    outer := a.label()
+    a.bind(outer)
+    for k in 0..16
+        a.vzero(16 + k)
+    a.mov_rr(6, 0)
+    a.mov_rr(7, 1)
+    a.mov_rr(8, 3)
+    top := a.label()
+    a.bind(top)
+    for r in 0..2
+        a.ldr_q_reg(1, 7, 2)
+        a.ldr_q_post(0, 7)
+        for row in 0..2
+            a.vcvtl_h(2, row)
+            a.vcvtl2_h(3, row)
+            a.vcvtl(4, 2)
+            a.vcvtl2(5, 2)
+            a.vcvtl(6, 3)
+            a.vcvtl2(7, 3)
+            for j in 0..4
+                a.ldr_q(2, 6, 64 * r + 16 * j)
+                a.vop("fmul", 3, 2, 4 + j)
+                a.vop("fadd", 16 + 8 * row + 4 * r + j, 16 + 8 * row + 4 * r + j, 3)
+    a.alu_ri("add", 6, 6, 128)
+    a.alu_ri("sub", 8, 8, 16)
+    a.cbnz(8, top)
+    for row in 0..2
+        b := 16 + 8 * row
+        for k in 0..4
+            a.vop("fadd", b + k, b + k, b + k + 4)
+        a.vop("fadd", b, b, b + 2)
+        a.vop("fadd", b + 1, b + 1, b + 3)
+        a.vop("fadd", b, b, b + 1)
+        a.faddp_d(b, b)
+        a.str_d(b, 5, 8 * row)
+    a.alu_rr("add", 1, 1, 2)
+    a.alu_rr("add", 1, 1, 2)
+    a.alu_ri("add", 5, 5, 16)
+    a.alu_ri("sub", 4, 4, 2)
+    a.cbnz(4, outer)
     a.ret()
