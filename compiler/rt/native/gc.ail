@@ -126,6 +126,13 @@ fn gc_mark_in(c int, w int)
                 store64(load64(c) + 8 * top, bs)
                 store64(c + 16, top + 1)
 
+## Scan the first `len` elements at `w` of an element block of kind `dk` (the header word of an inline block).
+fn gc_scan_inline(c int, w int, dk int, len int)
+    if dk == KIND_LDATA
+        gc_scan_in(c, w, w + 8 * len)
+    elif dk > KIND_FDATA and dk < 64
+        gc_scan_in(c, w, w + 8 * len * (dk - KIND_FDATA))
+
 ## Mark a list's element block and scan its first `len` elements; the rest is
 ## unused. A block already marked (another pointer reached it) was queued
 ## whole, so there is nothing to do.
@@ -134,6 +141,13 @@ fn gc_mark_list_data(c int, w int, len int)
     if bs != 0
         h := load64(bs)
         kind := h.bit_and(255)
+        if kind == KIND_LIST
+            # The elements lie inside another list's block (`list_inline`, ADR 1457): that block
+            # stays alive and is scanned by its own list; these `len` elements are scanned here.
+            if h.bit_and(256) == 0
+                gc_mark_in(c, w)
+            gc_scan_inline(c, w, load64(w - 8).bit_and(255), len)
+            return
         if kind != 0 and h.bit_and(256) == 0
             store64(bs, h.bit_or(256))
             if kind == KIND_LDATA
@@ -173,7 +187,11 @@ fn gc_drain()
         h := load64(bs)
         if h.bit_and(255) == KIND_LIST
             # +0 len, +8 cap, +16 data: only the first `len` elements are live
-            gc_mark_list_data(c, load64(bs + 24), load64(bs + 8))
+            w := load64(bs + 24)
+            if w == bs + 40 and h.shr(16) > 24
+                gc_scan_inline(c, w, load64(bs + 32).bit_and(255), load64(bs + 8))
+            else
+                gc_mark_list_data(c, w, load64(bs + 8))
         else
             gc_scan_in(c, bs + 8, bs + 8 + h.shr(16) / 8 * 8)
         top = load64(c + 16)
@@ -191,7 +209,11 @@ fn gc_drain_in(c int)
         n := h.shr(16)
         if h.bit_and(255) == KIND_LIST
             # +0 len, +8 cap, +16 data: only the first `len` elements are live
-            gc_mark_list_data(c, load64(bs + 24), load64(bs + 8))
+            w := load64(bs + 24)
+            if w == bs + 40 and h.shr(16) > 24
+                gc_scan_inline(c, w, load64(bs + 32).bit_and(255), load64(bs + 8))
+            else
+                gc_mark_list_data(c, w, load64(bs + 8))
         else
             gc_scan_in(c, bs + 8, bs + 8 + n / 8 * 8)
         top = load64(c + 16)

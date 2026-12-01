@@ -185,6 +185,14 @@ fn image_walk(seen int, objs List[int], locs List[int], sh int, sp int, loc int)
 ## with the shape, or there is no image. The room past the length is
 ## cleared, so the image doesn't carry what was there.
 fn image_walk_list(seen int, objs List[int], locs List[int], sh int, sp0 int, v int)
+    if load64(v + 16) == v + 32
+        # A list made in one block (`list_inline`, ADR 1457): the image keeps the layout of two. The
+        # elements move to a block of their own and the list shrinks to its three words.
+        room := load64(v + 24).shr(16)
+        nb := alloc_raw(room, load64(v + 24).bit_and(255))
+        copy_bytes(nb, v + 32, room)
+        store64(v + 16, nb)
+        store64(v - 8, KIND_LIST + 24 * 65536)
     d := load64(v + 16)
     if image_obj(d) != d
         image_stop("a list whose elements are not a block of their own")

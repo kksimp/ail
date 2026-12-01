@@ -1013,6 +1013,8 @@ fn empty_data(atomic int) int
 ## Elements are 8 bytes, but a `List[bool]`'s are 1 (`size`). A list of no room
 ## shares an empty block (`empty_data`).
 fn list_alloc(cap int, size int) List[int]
+    if cap >= 1 and cap <= LIST_INLINE_MAX and list_inline_ok()
+        return list_inline(cap, size, data_kind(size))
     # All three words are stored here, so the header needs no zeroing. The
     # data word is cleared before the element block is allocated: that
     # allocation can collect, and the collector marks whatever a list's data
@@ -1033,6 +1035,28 @@ fn list_alloc(cap int, size int) List[int]
     store64(p + 16, alloc_raw(size * c, data_kind(size)))
     list_at(p)
 
+## The most elements of a list made in one block (ADR 1457, mem.layout.5).
+LIST_INLINE_MAX := 16
+
+## Whether a small list may keep its elements inside its own block: not while the heap counts
+## every block (`AIL_GC_VERIFY`, the leak report), which read element blocks as blocks of their own.
+## A build's constant image gives such a list a block of its own first (`image_walk_list`).
+fn list_inline_ok() bool
+    hs(26) == 0
+
+## A list of room for `cap` elements of `size` bytes whose element block lies inside the list's block
+## (ADR 1457): +0 len, +8 cap, +16 data (pointing at +32), +24 the element block's header word as a
+## separate block would have it (`dk` and the room in bytes), +32 the elements. One allocation, not two.
+## The collector scans such a list's elements as part of the list (`gc_drain`).
+fn list_inline(cap int, size int, dk int) List[int]
+    n := size * cap
+    p := alloc_raw(32 + n, KIND_LIST)
+    store64(p, 0)
+    store64(p + 8, cap)
+    store64(p + 16, p + 32)
+    store64(p + 24, dk + n * 65536)
+    list_at(p)
+
 fn list_new(cap int) List[int]
     list_alloc(cap, 8)
 
@@ -1042,6 +1066,8 @@ fn list_new(cap int) List[int]
 ## code generator calls this in place of `list_new` where the element type is
 ## known (`mir/scalar_lists.ail`); growth keeps the kind (`list_grow`).
 fn list_news(cap int) List[int]
+    if cap >= 1 and cap <= LIST_INLINE_MAX and list_inline_ok()
+        return list_inline(cap, 8, KIND_ATOMIC)
     p := alloc_raw(24, KIND_LIST)
     store64(p, 0)
     store64(p + 16, 0)
