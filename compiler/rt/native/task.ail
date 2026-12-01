@@ -55,6 +55,17 @@ P_LASTREG := 104
 P_CLASSES := 112
 P_PCORES := 120
 P_CUR := 128
+# Wide regions (conc.par.27): the table of what each site learned about running on the efficiency
+# cores too (32 bytes a site), else 0; the cores in all; the wide regions running now; the word the
+# efficiency workers sleep on and how many of them sleep; which workers are efficiency workers
+# (a bit each); how many there are.
+P_WIDE := 664
+P_HW := 672
+P_WACT := 680
+P_ESEQ := 688
+P_EIDLE := 696
+P_EMASK := 704
+P_ECNT := 712
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
 # A thread parked for the collector publishes its stack pointer here, with
@@ -118,9 +129,24 @@ fn cores() int
     # Linux and Windows read the fast cores too (conc.par.26), but the pool stays whole there until a
     # machine with two kinds of core has timed it.
     pc := perf_cores()
-    if target() == 2 and pc >= 2 and pc < hw_cores()
+    if (target() == 2 or wide_env() == 1) and pc >= 2 and pc < hw_cores()
         return pc
     hw_cores()
+
+## `AIL_PAR_WIDE` (conc.par.27): 0 when unset, 1 for "1" (on, also off macOS), 2 for "0" (off).
+fn wide_env() int
+    s := os_env_get("AIL_PAR_WIDE")
+    if not os_ok()
+        return 0
+    p := str_addr(s)
+    if load64(p) != 1
+        return 0
+    c := load8(p + 16)
+    if c == 49
+        return 1
+    if c == 48
+        return 2
+    0
 
 ## `AIL_THREADS` as a whole number of 1 to `MAXW` (conc.par.9, ADR 0272); 0 when it is
 ## unset or not a number, as in the interpreter, which then uses the hardware.
@@ -189,6 +215,17 @@ fn pool() int
         if wt < 0
             fail(1, 0, 0)
         store64(q + P_CLASSES, wt)
+    # conc.par.27: with the pool narrowed to the fast cores, long regions may also use the others.
+    wm := wide_env()
+    hwn := hw_cores()
+    pcn := load64(q + P_PCORES)
+    if (wm == 1 or (wm == 0 and target() == 2)) and pcn >= 2 and pcn < hwn and env_threads() == 0
+        if load64(q + P_CLASSES) == 0
+            wt2 := sys_mmap(32 * SITE_TBL)
+            if wt2 < 0
+                fail(1, 0, 0)
+            store64(q + P_WIDE, wt2)
+            store64(q + P_HW, hwn)
     sites := sys_mmap(16 * SITE_TBL)
     if sites < 0
         fail(1, 0, 0)
@@ -276,7 +313,9 @@ fn task_start(rec int)
     idle := load64(p + P_IDLE)
     live := load64(p + P_LIVE)
     mut fresh := -1
-    if idle == 0 and live - load64(p + P_BLOCKED) < load64(p + P_TARGET) and live < MAXW
+    if idle == 0
+        and live - load64(p + P_ECNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
+        and live < MAXW
         store64(p + P_LIVE, live + 1)
         fresh = live
     unlock(p + P_LOCK)
@@ -331,8 +370,15 @@ fn thread_entry(idx int) int
     if load64(p + P_CLASSES) != 0 and pc > 0
         import_call("_pthread_set_qos_class_self_np", if idx < pc - 1 then 33 else 17, 0, 0, 0)
     elif pc > 0
-        # The default pool fits the performance cores: ask for them (conc.par.24).
-        import_call("_pthread_set_qos_class_self_np", 33, 0, 0, 0)
+        # The default pool fits the performance cores: ask for them (conc.par.24). A worker past
+        # them is an efficiency worker of a wide region (conc.par.27): a lower class.
+        import_call(
+            "_pthread_set_qos_class_self_np",
+            if load64(p + P_EMASK).shr(idx).bit_and(1) != 0 then 17 else 33,
+            0,
+            0,
+            0,
+        )
     worker_main(idx)
     0
 
@@ -357,8 +403,16 @@ fn worker_main(idx int)
         lock(p + P_LOCK)
         rec := load64(p + P_HEAD)
         # Past the cap `set_threads` lowered: take nothing, sleep (conc.par.18).
-        running := load64(p + P_LIVE) - load64(p + P_IDLE) - load64(p + P_BLOCKED)
-        if rec != 0 and running <= load64(p + P_TARGET)
+        # An efficiency worker (conc.par.27) takes work only while a wide region runs, and then the
+        # cap counts it.
+        wact := atomic_load(p + P_WACT)
+        is_e := load64(p + P_EMASK).shr(idx).bit_and(1) != 0
+        running := load64(p + P_LIVE) -
+            load64(p + P_IDLE) -
+            load64(p + P_EIDLE) -
+            load64(p + P_BLOCKED)
+        limit := load64(p + P_TARGET) + (if wact > 0 then load64(p + P_ECNT) else 0)
+        if rec != 0 and running <= limit and (wact > 0 or not is_e)
             next := load64(rec + T_NEXT)
             store64(p + P_HEAD, next)
             if next == 0
@@ -386,6 +440,15 @@ fn worker_main(idx int)
                 unlock(p + P_LOCK)
                 spun = true
                 spin_for_work(p, idx)
+                continue
+            if is_e
+                es := load64(p + P_ESEQ)
+                store64(p + P_EIDLE, load64(p + P_EIDLE) + 1)
+                unlock(p + P_LOCK)
+                futex_wait(p + P_ESEQ, es.bit_and(4294967295))
+                lock(p + P_LOCK)
+                store64(p + P_EIDLE, load64(p + P_EIDLE) - 1)
+                unlock(p + P_LOCK)
                 continue
             s := load64(p + P_SEQ)
             store64(p + P_IDLE, load64(p + P_IDLE) + 1)
@@ -554,7 +617,8 @@ fn wait_enter()
         if load64(p + P_IDLE) > 0
             store64(p + P_SEQ, load64(p + P_SEQ) + 1)
             wake = true
-        elif live - load64(p + P_BLOCKED) < load64(p + P_TARGET) and live < MAXW
+        elif live - load64(p + P_ECNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
+            and live < MAXW
             store64(p + P_LIVE, live + 1)
             fresh = live
     unlock(p + P_LOCK)
@@ -919,9 +983,10 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     atomic_add(p + P_REGION, 1)
     # No clock read on the way in: the start time is only for the learned worker counts
     # (conc.par.23), and workers look at the end of the last region (`par_wait`).
-    t0 := if load64(p + P_CLASSES) != 0 then time_mono_ns() else 0
+    mut t0 := if load64(p + P_CLASSES) != 0 then time_mono_ns() else 0
     n := hi - lo
     mut w := par_width(n, work)
+    mut wide := false
     # conc.par.23: with `AIL_PAR_CLASSES=1` the region tries a few worker counts and keeps the fastest.
     mut ent := 0
     mut kc := 0
@@ -929,14 +994,31 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
         ent = load64(p + P_CLASSES) + 64 * (id % SITE_TBL)
         kc = par_wpick(p, ent, w)
         w = par_wwidth(p, kc % 8, w)
+    elif load64(p + P_WIDE) != 0 and n >= WIDE_OPS / (if work < 1 then 1 else work)
+        # conc.par.27: a long region may use the efficiency cores too; the site learns whether it should.
+        ww := wide_width(p, n, work)
+        if ww > w
+            site := load64(p + P_WIDE) + 32 * (id % SITE_TBL)
+            code := wide_pick(site, n, work)
+            if code >= 2
+                w = ww
+                wide = true
+            if code == 1 or code == 2
+                ent = site
+                kc = 16 + code
+                t0 = time_mono_ns()
     mut chunks := 4 * w
     if chunks > n
         chunks = n
     size := (n + chunks - 1) / chunks
     chunks = (n + size - 1) / size
     par_log(n, work, w, chunks)
-    grp := alloc(8 * chunks + 88, KIND_ENV)
+    grp := alloc(8 * chunks + 96, KIND_ENV)
     store64(grp, chunks)
+    if wide
+        store64(g_wide(grp), 1)
+        atomic_add(p + P_WACT, 1)
+        wide_workers(p)
     store64(g_ent(grp), ent)
     store64(g_ent(grp) + 8, kc)
     store64(g_ent(grp) + 16, n)
@@ -963,6 +1045,10 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
         r := task_new(PAR_RUNNER)
         store64(r + T_ARGS, grp)
         task_start(r)
+    if wide
+        # The runners are queued: wake the efficiency workers (`P_ESEQ` changes after the queue).
+        store64(p + P_ESEQ, load64(p + P_ESEQ) + 1)
+        futex_wake(p + P_ESEQ, 2147483647)
     grp
 
 ## The words of a group after its records (`chunks` of them, and `win_tick`'s):
@@ -1023,6 +1109,77 @@ fn par_wpick(p int, ent int, w int) int
             best = c
             bt = t
     best
+
+## 1 when the region of the group is wide (conc.par.27).
+fn g_wide(grp int) int
+    grp + 88 + 8 * load64(grp)
+
+## A region of at least this many estimated operations (about a millisecond) may go wide, and one
+## of `WIDE_BIG` goes wide the first time it runs.
+WIDE_OPS := 2097152
+WIDE_BIG := 67108864
+
+## The workers of a region that uses every core.
+fn wide_width(p int, n int, work int) int
+    per := if work < 1 then 1 else work
+    each := (PAR_GRAIN + per - 1) / per
+    mut w := n / each
+    hw := load64(p + P_HW)
+    if w > hw
+        w = hw
+    if w < 2
+        w = 2
+    w
+
+## What the region `site` does now (conc.par.27): 0 in order of the fast cores, untimed; 1 on
+## them, timed; 2 on every core, timed; 3 on every core, untimed. The run after the warm-up
+## is timed on the fast cores three times, then on every core three times; wide is kept only
+## when the best time is at least 10% under the fast cores' best, and all is tried again every
+## 512 runs. A region of `WIDE_BIG` operations or more goes wide on its first run.
+fn wide_pick(site int, n int, work int) int
+    mut runs := load64(site)
+    if runs >= 512
+        runs = 1
+        store64(site + 8, 0)
+        store64(site + 16, 0)
+    store64(site, runs + 1)
+    if runs == 0
+        return if n >= WIDE_BIG / (if work < 1 then 1 else work) then 2 else 0
+    if runs <= 3
+        return 1
+    if runs <= 6
+        return 2
+    bp := load64(site + 8)
+    bw := load64(site + 16)
+    if bp != 0 and bw != 0 and bw * 10 < bp * 9
+        return 3
+    0
+
+## Efficiency workers for the wide regions to come: first the fast cores' workers, so they hold
+## the low indexes, then one for each remaining core, marked in `P_EMASK`.
+fn wide_workers(p int)
+    want := load64(p + P_HW) - load64(p + P_PCORES)
+    if load64(p + P_ECNT) >= want
+        return
+    mut idxs := alloc_raw(8 * 64, KIND_BYTES)
+    mut k := 0
+    lock(p + P_LOCK)
+    while load64(p + P_LIVE) - load64(p + P_ECNT) < load64(p + P_TARGET)
+        and load64(p + P_LIVE) < MAXW - 1
+        live := load64(p + P_LIVE)
+        store64(p + P_LIVE, live + 1)
+        store64(idxs + 8 * k, live)
+        k += 1
+    while load64(p + P_ECNT) < want and load64(p + P_LIVE) < MAXW - 1
+        live := load64(p + P_LIVE)
+        store64(p + P_LIVE, live + 1)
+        store64(p + P_ECNT, load64(p + P_ECNT) + 1)
+        store64(p + P_EMASK, load64(p + P_EMASK).bit_or(1.shl(live)))
+        store64(idxs + 8 * k, live)
+        k += 1
+    unlock(p + P_LOCK)
+    for i in 0..k
+        start_thread(p, load64(idxs + 8 * i))
 
 ## 1 when the main thread runs no chunk of the group (`par_start_held`).
 fn g_held(grp int) int
@@ -1134,7 +1291,17 @@ fn par_wait(grp int) bool
     now := time_mono_ns()
     store64(p + P_LASTREG, now)
     ent := load64(g_ent(grp))
-    if ent != 0 and load64(g_ent(grp) + 8) < 8
+    if load64(g_wide(grp)) != 0
+        atomic_add(p + P_WACT, -1)
+    if ent != 0 and load64(g_ent(grp) + 8) >= 16
+        # conc.par.27: the fastest time per 1024 iterations of the fast cores (word 1) or all (word 2).
+        iters := load64(g_ent(grp) + 16)
+        dt := now - load64(g_ent(grp) + 24)
+        per := (if dt < 1 then 1 else dt) * 1024 / (if iters < 1 then 1 else iters)
+        slot := ent + 8 * (load64(g_ent(grp) + 8) - 16)
+        old := load64(slot)
+        store64(slot, if old == 0 or per < old then per else old)
+    elif ent != 0 and load64(g_ent(grp) + 8) < 8
         iters := load64(g_ent(grp) + 16)
         dt := now - load64(g_ent(grp) + 24)
         per := (if dt < 1 then 1 else dt) * 1024 / (if iters < 1 then 1 else iters)
@@ -1209,6 +1376,8 @@ fn task_set_threads(n int)
         os_usage_trap("conc.par.18", "`task.set_threads` while a parallel loop runs")
     lock(p + P_LOCK)
     store64(p + P_TARGET, if n < 1 then 1 else if n > MAXW then MAXW else n)
+    # An explicit count is the program's own choice: no region goes past it (conc.par.27).
+    store64(p + P_WIDE, 0)
     # A worker about to sleep sees the change; Windows waiters poll the word.
     store64(p + P_SEQ, load64(p + P_SEQ) + 1)
     unlock(p + P_LOCK)

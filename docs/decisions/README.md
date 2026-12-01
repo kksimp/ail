@@ -1198,3 +1198,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1420](1420-enum-variant-field-default.md) | A variant without fields is a struct field default (amends `type.struct.8`) *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
 | [1428](1428-fast-cores-on-linux-and-windows.md) | The fast cores are read on Linux and Windows; the pool stays whole there until a hybrid machine has timed it (`conc.par.26`) *(delegated)* | Accepted | 2026-12-01 |
+| [1435](1435-wide-regions-use-efficiency-cores.md) | Long regions use the efficiency cores too, learned per site, fast cores as the baseline (`conc.par.27`) *(delegated)* | Accepted | 2026-12-01 |
