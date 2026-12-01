@@ -1198,3 +1198,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1420](1420-enum-variant-field-default.md) | A variant without fields is a struct field default (amends `type.struct.8`) *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
 | [1423](1423-empty-lists-share-an-element-block.md) | Native lists: an empty list shares an element block with no room instead of allocating one, so `[]` is one heap block *(delegated)* | Accepted | 2026-11-30 |
+| [1426](1426-byte-dot-loops.md) | Byte dot loops (`s += a.u8(i) * b.i8(i)`) run as one `rt.bytes_dot` call behind exact-trap guards (native.vec.9) *(delegated)* | Accepted | 2026-11-30 |
