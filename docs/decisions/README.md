@@ -1195,3 +1195,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
 | [1424](1424-struct-fields-in-enum-objects.md) | Native enums: a variant field that is a struct of numbers and texts is stored in the enum object, not as a pointer to its own block *(delegated)* | Accepted | 2026-12-01 |
+| [1425](1425-enum-variant-in-header.md) | Native enums: the variant index of an enum of up to 128 variants lives in the object's header word, so a one-field variant is 16 bytes, not 32 *(delegated)* | Accepted | 2026-12-01 |
