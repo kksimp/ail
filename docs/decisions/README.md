@@ -1216,3 +1216,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1437](1437-fused-rows-and-token-lanes.md) | Fused `rows_u4i8` kernels, the lanes of several tokens, assembled packing (type.bytes.51-52; amends 1389) *(delegated)* | Accepted | 2026-12-01 |
 | [1444](1444-clock-and-sleep-cost.md) | `time.mono_ns` without an environment scan; `sleep_ms` lends its worker (#2000, #1996) *(delegated)* | Accepted | 2026-12-01 |
 | [1446](1446-vdso-clock.md) | The Linux clocks call the vDSO through `ffi_ccall` (#2000; extends 1444) *(delegated)* | Accepted | 2026-12-01 |
+| [1439](1439-attention-kernels-and-fused-prefetch.md) | `mix_f16` and `scores_f16` kernels (`rt.vec_mix16h`, `rt.vec_dots16h`, same bits) and a 16 K prefetch in the fused rows kernels on x86-64 *(delegated)* | Accepted | 2026-12-01 |
