@@ -400,7 +400,8 @@ GEMVK(gemv_q4kq8_r8_x1, gk4q8_lane_8, 8, 1)
 GEMVK(gemv_q4kq32_r8_x1, gk4q32_lane_8, 8, 1)
 GEMVK(gemv_q4kq8_r4_x1, gk4q8_lane_4, 4, 1)
 GEMVK(gemv_q4kq32_r4_x1, gk4q32_lane_4, 4, 1)
-GEMVK2(gemv_q4kb6kb_r4_x1, gk4b_lane_4, gk6b_lane_4, 4, 1)
-GEMVK2(gemv_q4kb6kb_r4_x0, gk4b_lane_4, gk6b_lane_4, 4, 0)
+GEMVK(gemv_q4kq32_r4_x0, gk4q32_lane_4, 4, 0)
+GEMVK2(gemv_q4kq6kb_r4_x1, gk4q32_lane_4, gk6b_lane_4, 4, 1)
+GEMVK2(gemv_q4kq6kb_r4_x0, gk4q32_lane_4, gk6b_lane_4, 4, 0)
 #endif
 #endif

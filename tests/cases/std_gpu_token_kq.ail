@@ -134,7 +134,41 @@ fn main() ! gpu.GpuError
             bad += 1
     prof := dk.profile(2, 1)?
     assert(
-        prof[2].0 == "qkv.1" and prof[prof.len() - 1].0 == "argmax",
-        "profile names the parts of a K-quant matrix",
+        prof.len() == 15 and prof[prof.len() - 1].0 == "argmax",
+        "profile times one job for the mixed q, k, v",
     )
+    # o as a Q4_K part over a Q6_K part of 2 rows (not a multiple of 4): one job a part, the parts named `o`, `o.1`
+    lk2 := [
+        token.TokenLayer(
+            qkv: lk[0].qkv,
+            o: token.upload_kmat(dev, 256, [k_part(4, 0, 254, 256), k_part(6, 254, 2, 256)])?,
+            gu: lk[0].gu,
+            down: lk[0].down,
+            ln1: lk[0].ln1,
+            ln2: lk[0].ln2,
+        ),
+        lk[1],
+    ]
+    dk2 := token.open_decoder(
+        dev,
+        cfg,
+        lk2,
+        ones(256)?,
+        token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256)])?,
+    )?
+    x0 := [((i * 3) % 11).to_float() / 8.0 - 0.6 for i in 0..256]
+    dk2.step(x0, 0)?
+    dk.step(x0, 0)?
+    a2 := dk.read_logits()?
+    b2 := dk2.read_logits()?
+    mut big2 := 0.0
+    mut diff2 := 0.0
+    for i in 0..100
+        big2 = big2.max(a2[i].abs())
+        diff2 = diff2.max((a2[i] - b2[i]).abs())
+    if not (diff2 <= 0.001 * big2)
+        bad += 1
+        print("split o: max |logit| {big2}, max difference {diff2}")
+    p2 := dk2.profile(0, 1)?
+    assert(p2[8].0 == "o.1", "profile names the second part of o")
     print(if bad == 0 then "gpu token kq ok" else "gpu token kq: {bad} positions differ")

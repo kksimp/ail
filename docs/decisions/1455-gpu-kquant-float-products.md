@@ -43,3 +43,11 @@ v that is Q6_K in some layers. Each part is its own job, writing its rows at an 
 kernel that switches format inside a dispatch: the parts' best shapes differ, and the extra dispatch is a v of 256 rows in the
 layers that have one. The float modes only: the integer profile's packing has no K-quant kernel.
 
+## Amendment (2026-12-01): a whole Q4_K chunk a lane; one dispatch for q, k and v
+
+- A Q4_K lane now takes a whole 32-byte chunk (64 weights of two sub-blocks, one header read for both) instead of 16 bytes:
+  on the M2, alone, head 1.73 to 1.51 ms (87 GB/s), gate+up 0.241 to 0.209 ms, down 0.113 to 0.107. 8-byte parts were
+  between the two. Shapes: 4 rows a SIMD group, 8 for rows of more than 65536 (the head).
+- `q4_k_q6_k_at` runs a Q4_K part over a Q6_K part in one dispatch (each SIMD group's rows in one part), so a Q4_K_M layer's
+  q, k and v are one job whatever v's format; `upload_kmat` joins adjacent parts of one format.
+
