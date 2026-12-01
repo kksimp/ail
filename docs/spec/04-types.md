@@ -1913,8 +1913,12 @@ group of 16 inputs (`16 * nb`). `v` is the group's sum of `type.bytes.34` (three
 `s = d * scale`, `d` the half-precision number at the end of the super-block and `scale` the group's `i8`. One plane adds the
 groups in order as `acc = acc + s * (sx * v + cx)`; three planes add them in pairs as
 `acc = acc + (sa * sx_a * va + sb * sx_b * vb)`; every multiply and add is rounded on its own, so the bits are the same on
-every target. A trap unless `xt` is one or three planes, `sx` is `16 * nb` long and `cx` is `16 * nb` long (one plane) or
-empty (three). *(ADR 1453)*
+every target. Several tokens (prefill) come in the lanes of `block_i8` (`type.bytes.24`) as for `type.bytes.33`: `k =
+sx.len() / (16 * nb)` tokens (at most 16), one lane a token with `cx` as long as `sx`, or three lanes a token (`3j..3j + 2`
+the digit planes of token `j`) with `cx` empty; `sx` and `cx` at `group * k + token`, `(r1 - r0) * k` floats pushed, element
+`row * k + token`, each the float that token alone gives. A trap unless `xt` is one token's one or three planes or the
+lanes of `k` tokens (`planes * k` lanes at most), `sx` is `16 * nb * k` long and `cx` as long as `sx` (one plane) or empty
+(three). *(ADR 1453)*
 
 ```ail rules=type.bytes.54
 fn main()
