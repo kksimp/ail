@@ -37,7 +37,7 @@ including in generic code through an `Eq` or `Ord` bound (an amendment of
 `trait.std.1–2` for `float` only). There is no implicit conversion between
 `int` and `float` (`trait.op.3`): write `n.to_float()` or `x.to_int()`
 (`type.num.9`). `float` implements `Eq`, `Ord` and `ToStr`. It isn't `Hash`
-(`trait.auto.5`). *(ADR 0130)*
+(`trait.auto.5`). *(ADR 0130, 1443)*
 
 ```ail fragment
 a := 0.1 + 0.2          # 0.30000000000000004
@@ -52,7 +52,7 @@ closest to the exact value. Write the value as d.ddd × 10^e. If
 `-4 <= e < 16`, use fixed notation with at least one digit after the `.`.
 Otherwise use `d[.ddd]e±XX`: the sign is always written, the exponent has at
 least two digits, and the mantissa has no `.0`. The special forms are `inf`,
-`-inf`, `nan` (never `-nan`) and `-0.0`. *(ADR 0130)*
+`-inf`, `nan` (never `-nan`) and `-0.0`. *(ADR 0130, 1443)*
 
 ```ail fragment
 "{1000.0}"              # 1000.0
@@ -76,7 +76,7 @@ a second sign and a `+` before `inf` or `nan` make the result `none`. The result
 (nearest, ties to even). Overflow gives `inf` or `-inf` (as Python does), and
 underflow gives a subnormal or `±0.0`; `"-0"` gives `-0.0`. Float literals
 are correctly rounded too; a literal that overflows is a `lex.num.3` error.
-*(ADR 0130)*
+*(ADR 0130, 1443)*
 
 ```ail fragment
 print("2.5E-3".to_float())    # 0.0025
@@ -94,7 +94,7 @@ and Swift; Python's `round(2.5)` is 2). `floor`, `ceil`, `round` and `sqrt`
 keep the sign of zero, so `(-0.4).round()` is `-0.0`. `sqrt` of a negative
 number is `nan`. `x.to_int()` returns an `int`: it truncates toward zero, and
 traps on `nan` or when the truncated value is outside `int`. `n.to_float()`
-rounds to nearest, ties to even, and never traps. *(ADR 0130)*
+rounds to nearest, ties to even, and never traps. *(ADR 0130, 1443)*
 
 **type.num.16** — `x.sin()`, `x.cos()`, `x.tan()`, `x.atan()`, `x.exp()`,
 `x.ln()` (the natural logarithm), `x.log10()` and `x.cbrt()` return a
@@ -112,7 +112,7 @@ std.tensor.13). The native backend meets the same bound. *(ADR 0592)*
 
 **type.num.10** — An integer literal whose expected type is `float` is a
 float literal. Only literals (and `-` applied to a literal) convert: an
-expression of type `int` never does. *(ADR 0130)*
+expression of type `int` never does. *(ADR 0130, 1443)*
 
 ```ail skip=context
 struct Stats
@@ -131,7 +131,7 @@ numeric order, `-0.0` is `Equal` to `0.0`, and `nan` is `Equal` to `nan` and
 (`type.coll.11`), and the ordering of composite types (`List[float]`, and
 derived `Ord` on a struct with a `float` field) use this `cmp`, so their
 results are deterministic. For `float` alone, `a.cmp(b) == Equal` doesn't
-imply `a == b`. *(ADR 0130)*
+imply `a == b`. *(ADR 0130, 1443)*
 
 ```ail fragment
 n := 0.0 / 0.0
