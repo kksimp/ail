@@ -9,6 +9,8 @@
 ##     print(f.advance(f.glyph('A')))
 ##     print(f.measure("AV kerning", 16.0))
 
+use std.app
+
 ## Why a font could not be read (std.font.1).
 pub error struct FontError "font: {self.why}"
     pub kind FontKind
@@ -726,3 +728,22 @@ pub fn Font.family(self) str
 ## The label of axis `a`, from its `name` record (std.font.10).
 pub fn Font.axis_label(self, a Axis) str
     self.name(a.name_id)
+
+## The widths of `runs` (`std.app` `Measure`s) in points without a host (std.font.11): run `i` is
+## measured in the font file `files[k]` for the first `k` with `names[k] == runs[i].font`, as
+## `measure(text, size)` does. A run whose font is not in `names`, or whose file is not a font,
+## measures -1.0. The result has the shape `App.measured` takes, so a test or a headless render can
+## lay out on the file's advances. A host shapes (ligatures, marks, fallback fonts), so its widths
+## can differ; bold and italic do not change a font that was given.
+pub fn measure_runs(names List[str], files List[bytes], runs List[app.Measure]) List[float]
+    requires names.len() == files.len()
+    mut out := List[float]()
+    for r in runs
+        mut width := -1.0
+        for k in 0..names.len()
+            if names[k] == r.font
+                f := parse(files[k]) else break
+                width = f.measure(r.text, r.size)
+                break
+        out.push(width)
+    out
