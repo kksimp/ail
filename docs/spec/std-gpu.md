@@ -591,7 +591,15 @@ first failure. `Decoder.step` (std.gpu.46) runs a token as one chunk for every t
 argmax). On the M2 a token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the
 same bits. *(ADR 1438)*
 
-```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50 norun
+**std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
+tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
+positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 to std.gpu.36 (the weights read once for all of
+them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
+after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
+mode 1, the same trees and packing (std.gpu.49), so a batch and the same tokens one at a time agree bit for bit.
+*(ADR 1438)*
+
+```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51 norun
 use std.gpu
 use std.gpu.token
 
