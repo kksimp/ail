@@ -81,30 +81,37 @@ E32_TREE_OF(e32_tree_tg, e32_subtree_tg, TG)
 // partial sums of the full subtrees so far; `e32_acc_done` pads with 0.0f to the power of two (at least 4) and returns the sum. The
 // same bits as `e32_tree` of the same terms; up to 2^12 terms.
 struct E32Acc {
-    float st[12];
-    uint have;
-    int cnt;
+    float s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;  // named, not an array: a dynamic index would live in slow stack memory
+    int cnt;  // the set bits of cnt are the full subtrees held
 };
 static inline void e32_acc_init(SF_THREAD E32Acc &a) {
-    a.have = 0u;
     a.cnt = 0;
 }
-static inline void e32_acc_push(SF_THREAD E32Acc &a, float v) {
-    int k = 0;
-    while ((a.have & (1u << k)) != 0u) {
-        v = a.st[k] + v;
-        a.have &= ~(1u << k);
-        k++;
+#define E32_ACC_STEP(K)                                                                                                  \
+    if (go) {                                                                                                           \
+        if ((h & (1u << K)) != 0u) v = a.s##K + v;                                                                      \
+        else { a.s##K = v; go = false; }                                                                                \
     }
-    a.st[k] = v;
-    a.have |= 1u << k;
+static inline void e32_acc_push(SF_THREAD E32Acc &a, float v) {
+    uint h = uint(a.cnt);
+    bool go = true;
+    E32_ACC_STEP(0) E32_ACC_STEP(1) E32_ACC_STEP(2) E32_ACC_STEP(3) E32_ACC_STEP(4) E32_ACC_STEP(5)
+    E32_ACC_STEP(6) E32_ACC_STEP(7) E32_ACC_STEP(8) E32_ACC_STEP(9) E32_ACC_STEP(10) E32_ACC_STEP(11)
     a.cnt++;
 }
 static inline float e32_acc_done(SF_THREAD E32Acc &a) {
-    while (a.cnt < 4 || (a.have & (a.have - 1u)) != 0u) e32_acc_push(a, 0.0f);
-    int k = 0;
-    while ((a.have & (1u << k)) == 0u) k++;
-    return a.st[k];
+    while (a.cnt < 4 || (a.cnt & (a.cnt - 1)) != 0) e32_acc_push(a, 0.0f);
+    int c = a.cnt;
+    if (c == 4) return a.s2;
+    if (c == 8) return a.s3;
+    if (c == 16) return a.s4;
+    if (c == 32) return a.s5;
+    if (c == 64) return a.s6;
+    if (c == 128) return a.s7;
+    if (c == 256) return a.s8;
+    if (c == 512) return a.s9;
+    if (c == 1024) return a.s10;
+    return a.s11;
 }
 
 // A scale or bias held as 16 bits: `sfmt` 0 is an f16, 1 a bf16.
