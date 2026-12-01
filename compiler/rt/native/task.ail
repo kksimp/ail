@@ -115,8 +115,10 @@ fn cores() int
         return n
     # Apple Silicon with performance and efficiency cores: the efficiency cores only slow a
     # region down (a chunk on one finishes last), so the pool is the performance cores (conc.par.24).
+    # Linux and Windows read the fast cores too (conc.par.26), but the pool stays whole there until a
+    # machine with two kinds of core has timed it.
     pc := perf_cores()
-    if pc >= 2 and pc < hw_cores()
+    if target() == 2 and pc >= 2 and pc < hw_cores()
         return pc
     hw_cores()
 
@@ -213,11 +215,11 @@ fn pool() int
         store64(global(STACK_LIMIT), 0)
     q
 
-## The performance cores of a machine with two kinds of core, else 0 (conc.par.23). Only
-## macOS reports them here: `hw.perflevel0.logicalcpu` is the count of the fastest level.
+## The performance cores of a machine with two kinds of core, else 0 (conc.par.23, conc.par.26). macOS
+## reads `hw.perflevel0.logicalcpu` here, the count of the fastest level; the others use `cores_fast`.
 fn perf_cores() int
     if target() != 2
-        return 0
+        return cores_fast()
     buf := alloc_raw(16, KIND_BYTES)
     store64(buf, 0)
     store64(buf + 8, 8)
@@ -889,7 +891,11 @@ fn par_log(n int, work int, w int, chunks int)
     out_int(load64(p + P_TARGET))
     out_str(" workers, ")
     out_int(chunks)
-    out_str(" chunks (conc.par.17)\n")
+    out_str(" chunks (conc.par.17)")
+    if load64(p + P_PCORES) > 0
+        out_str(", fast cores ")
+        out_int(load64(p + P_PCORES))
+    out_str("\n")
     flush_to(2)
     out_unlock()
 
