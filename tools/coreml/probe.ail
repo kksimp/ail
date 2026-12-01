@@ -1,0 +1,71 @@
+# Core ML reachability probe for #1956: can an AIL program, with no C and no runtime change, load CoreML.framework, load a
+# compiled model with computeUnits = cpuAndNeuralEngine, and see the model's description? Run on macOS only:
+#   ail run tools/coreml/probe.ail -- MODEL.mlmodelc
+# Every Objective-C call goes through one declaration of `objc_msgSend` with six pointer-sized integer arguments, which is
+# the ARM64 calling convention for any message whose arguments are all pointers or integers (extra arguments are ignored).
+use std.mem
+use std.env
+
+extern c fn dlopen(path *u8, mode i32) *u8
+extern c "libobjc.dylib" fn objc_getClass(name *u8) *u8
+extern c "libobjc.dylib" fn sel_registerName(name *u8) *u8
+extern c "libobjc.dylib" fn objc_msgSend(r *u8, s *u8, a *u8, b *u8, c *u8, d *u8) *u8
+
+fn num(n int) *u8
+    unsafe
+        mem.null().offset(n)
+
+fn cls(name str) *u8
+    unsafe
+        p := mem.cstr(name)
+        c := objc_getClass(p)
+        mem.free(p)
+        c
+
+fn send(r *u8, sel str, a *u8, b *u8, c *u8) *u8
+    unsafe
+        p := mem.cstr(sel)
+        s := sel_registerName(p)
+        mem.free(p)
+        objc_msgSend(r, s, a, b, c, mem.null())
+
+fn nsstring(text str) *u8
+    unsafe
+        p := mem.cstr(text)
+        s := send(cls("NSString"), "stringWithUTF8String:", p, mem.null(), mem.null())
+        s
+
+fn utf8(s *u8) str
+    unsafe
+        p := send(s, "UTF8String", mem.null(), mem.null(), mem.null())
+        mem.from_cstr(p)
+
+fn main()
+    args := env.args()
+    if args.len() < 1
+        print("usage: probe MODEL.mlmodelc")
+        return
+    unsafe
+        fw := mem.cstr("/System/Library/Frameworks/CoreML.framework/CoreML")
+        h := dlopen(fw, 2)
+        print("CoreML.framework: {if h.is_null() then "not found" else "loaded"}")
+        mlmodel := cls("MLModel")
+        print("MLModel class: {if mlmodel.is_null() then "missing" else "found"}")
+        cfg := send(
+            send(cls("MLModelConfiguration"), "alloc", mem.null(), mem.null(), mem.null()),
+            "init",
+            mem.null(),
+            mem.null(),
+            mem.null(),
+        )
+        # MLComputeUnitsCPUAndNeuralEngine = 3 (macOS 13+); 0 cpuOnly, 1 cpuAndGPU, 2 all
+        send(cfg, "setComputeUnits:", num(3), mem.null(), mem.null())
+        url := send(cls("NSURL"), "fileURLWithPath:", nsstring(args[0]), mem.null(), mem.null())
+        err := mem.alloc(8, (0).to_u8())
+        model := send(mlmodel, "modelWithContentsOfURL:configuration:error:", url, cfg, err)
+        if model.is_null()
+            print("load failed")
+            return
+        print("model loaded")
+        desc := send(model, "modelDescription", mem.null(), mem.null(), mem.null())
+        print(utf8(send(desc, "description", mem.null(), mem.null(), mem.null())))
