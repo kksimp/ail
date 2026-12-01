@@ -2786,6 +2786,20 @@ fn main()
     print((0.0 / 0.0).pow(0.0))     # 1.0: pow(x, 0) is 1 even for nan
 ```
 
+**type.num.21** — *(experimental)* `x.tanh()` and `x.erf()` return a `float`: the hyperbolic tangent and the error
+function (`erf(x)` is 2 / sqrt(pi) times the integral of `exp(-t * t)` from 0 to `x`). A `nan` gives `nan`; `tanh` of
+an infinity is 1 or -1, `erf` of one is 1 or -1, and both keep the sign of a zero. The algorithms are fdlibm's
+(`s_tanh.c` over `expm1`, `s_erf.c` over `exp`), so a result is within about one unit in the last place of the exact
+value and is the same on every target. *(ADR 1431)*
+
+```ail rules=type.num.21
+fn main()
+    print(0.5.tanh())               # 0.46211715726000974
+    print(1.0.erf())                # 0.8427007929497149
+    print((-30.0).tanh())           # -1.0
+    print((1.0 / 0.0).erf())        # 1.0
+```
+
 **type.num.17** — `int` integer math. `a.gcd(b)` is the greatest common
 divisor and `a.lcm(b)` the least common multiple, both never negative; the
 sign of the operands is ignored, `gcd(0, 0)` is 0 and `lcm` with a 0 is 0.
