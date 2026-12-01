@@ -7,6 +7,7 @@
 use std.gpu
 use std.gpu.decode
 use std.gpu.layer
+use std.time
 
 ## The shape of the model and the choices of the profile. `planes` is 1 (activations packed to one digit, with the
 ## rounding correction of std.gpu.44; opt-in) or 3 (exact). `sfmt` is 0 for half-precision scales and biases and 1 for
@@ -367,12 +368,25 @@ fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
 pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
     assert(pos >= 0 and pos < self.cfg.maxn, "std.gpu.46: the position is inside the caches")
     assert(x.len() == self.cfg.dim, "std.gpu.46: one input of dim numbers")
+    t0 := time.mono_ns()
     self.x.write_f32(x)
     t := rope_tables(self.cfg, pos)
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
-    self.dev.run_chunks(self.jobs(pos))?
-    self.tok.read_i32(1)[0]
+    t1 := time.mono_ns()
+    chunks := self.jobs(pos)
+    t2 := time.mono_ns()
+    self.dev.run_chunks(chunks)?
+    t3 := time.mono_ns()
+    tok := self.tok.read_i32(1)[0]
+    # `AIL_GPU_TOKEN_TIMING=1` prints where a token's time goes: the inputs written, the jobs built, the run (encoding and
+    # waiting), the token read.
+    if (env.get("AIL_GPU_TOKEN_TIMING") else "") == "1"
+        io.eprint("gpu token {pos}: inputs {ms(t1 - t0)} ms, jobs {ms(t2 - t1)} ms, run {ms(t3 - t2)} ms, read {ms(time.mono_ns() - t3)} ms")
+    tok
+
+fn ms(ns int) str
+    "{ns.to_float() / 1000000.0:.2}"
 
 ## The logits of the last token (std.gpu.48): `vocab` numbers, read back only on request.
 pub fn Decoder.read_logits(self) List[float] ! gpu.GpuError
