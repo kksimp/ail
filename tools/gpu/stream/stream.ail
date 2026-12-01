@@ -1,0 +1,52 @@
+## What read pattern gets the most bytes a second out of the GPU's memory: a buffer of uint4 read once by `n` threads, each
+## taking `share` of them, `k` loads issued before any is used, `coalesced` (thread i takes elements i, i+n, ...: a SIMD group
+## reads one contiguous run) or contiguous (thread i takes the `share` elements from i * share). Each variant prints GB/s of
+## four passes in one command buffer and whether the sum of every word equals the reference. Mac: tools/gpu/stream/run.sh [MB].
+use std.env
+use std.gpu
+use std.time
+
+STREAM_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void fill(device uint *w [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ w[i] = i * 2654435761u; }\nkernel void rd(device const uint4* w [[buffer(0)]], device uint* out [[buffer(1)]], constant int& share [[buffer(2)]], constant int& n [[buffer(3)]], uint i [[thread_position_in_grid]]) \{\n    uint4 a[K];\n    for (int k = 0; k < K; k++) a[k] = uint4(0u);\n    for (int it = 0; it < share / K; it++) \{\n        for (int k = 0; k < K; k++) \{\n#if COAL\n            a[k] += w[uint(it * K + k) * uint(n) + i];\n#else\n            a[k] += w[i * uint(share) + uint(it * K + k)];\n#endif\n        }\n    }\n    uint4 s = uint4(0u);\n    for (int k = 0; k < K; k++) s += a[k];\n    out[i] = s.x + s.y + s.z + s.w;\n}\n"
+
+fn best_of(dev gpu.Device, jobs List[gpu.Job]) int ! gpu.GpuError
+    mut best := 1000000000000
+    for _r in 0..4
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        best = best.min(time.mono_ns() - t0)
+    best
+
+fn main() !
+    dev := gpu.open() else
+        print("stream: no metal")
+        return
+    args := env.args()
+    mb := (args.get(0) else "256").to_int() else 256
+    total4 := mb * 1048576 / 16
+    w := dev.buffer(16 * total4)?
+    out := dev.buffer(4 * total4)?
+    fillp := dev.pipeline(STREAM_MSL, "fill")?
+    dev.run_all([gpu.Job(p: fillp, bufs: [w], consts: [], n: total4 * 4)])?
+    mut want := -1
+    print("raw read rate, {mb} MB of uint4, best of 4 runs of 4 passes in one command buffer")
+    for coal in [1, 0]
+        for k in [1, 2, 4, 8]
+            p := dev.pipeline("#define K {k}\n#define COAL {coal}\n{STREAM_MSL}", "rd") else err
+                print("k {k} coalesced {coal}: not run ({err})")
+                continue
+            for share in [8, 16, 32, 64, 128]
+                if share % k != 0 or total4 % share != 0
+                    continue
+                n := total4 / share
+                for tg in [32, 64, 128, 256, 512, 1024]
+                    job := gpu.Job(p: p, bufs: [w, out], consts: [share, n], n: n, tg: tg)
+                    dev.run_all([job])?
+                    got := out.read_i32(n)
+                    mut sum := 0
+                    for v in got
+                        sum = (sum + v) % 4294967296
+                    if want < 0
+                        want = sum
+                    ns := best_of(dev, [job, job, job, job])?
+                    gbs := 4.0 * mb.to_float() / 1024.0 / (ns.to_float() / 1000000000.0)
+                    print("  {if coal == 1 then "coalesced " else "contiguous"} k {k} share {share:>3} uint4 ({16 * share:>4} B) tg {tg:>4}: {gbs:.1} GB/s  {if sum == want then "sum ok" else "SUM DIFFERS"}")
