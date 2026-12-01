@@ -1200,3 +1200,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1423](1423-empty-lists-share-an-element-block.md) | Native lists: an empty list shares an element block with no room instead of allocating one, so `[]` is one heap block *(delegated)* | Accepted | 2026-11-30 |
 | [1426](1426-byte-dot-loops.md) | Byte dot loops (`s += a.u8(i) * b.i8(i)`) run as one `rt.bytes_dot` call behind exact-trap guards (native.vec.9) *(delegated)* | Accepted | 2026-11-30 |
 | [1428](1428-fast-cores-on-linux-and-windows.md) | The fast cores are read on Linux and Windows; the pool stays whole there until a hybrid machine has timed it (`conc.par.26`) *(delegated)* | Accepted | 2026-12-01 |
+| [1422](1422-regex-line-terminator-flag.md) | `(?l)`: JavaScript line terminators in `std.regex` (`std.regex.30`) *(delegated)* | Accepted | 2026-11-30 |
