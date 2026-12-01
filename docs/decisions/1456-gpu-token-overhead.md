@@ -33,6 +33,8 @@ device finishing to the CPU waking, 0.03 ms between command buffers, and the wai
 | std.mem table searched | 14.64 |
 | Encoder cells once a buffer, two-layer buffers, waited (`step_with` 0) | 14.40 median of 25 |
 | Default: nine-layer buffers + spin on the last | 13.85 median, 13.71 min |
+| + attention sum with 128-bit loads (`STEP_ASUM4`, same bits) | 13.52 median, 13.31 min |
+| + argmax with the best value in a register, 1024 threads (`STEP_ARGMAX`, same token for finite logits) | 13.30 median, 13.17 min |
 | Concurrent encoder, no barriers (invalid numbers; the bound of removing every wait) | 12.5 |
 
 Every valid option gives the reference token and logits bit for bit (`overheadbench token`, NaN counted as a difference).
@@ -52,3 +54,5 @@ Every valid option gives the reference token and logits bit for bit (`overheadbe
 - **Folding the RMSNorm or the attention sum into the next product** (the same bits, against the default's 13.77 ms median at
   position 255): RMSNorm into the q, k, v product 14.36 ms; into the gate and up product 17.22 to 17.80 ms; the attention sum into
   the o product 16.37 ms; combinations of these slower still.
+- **Fusing the value blocks with the attention sum**: 14.64 ms against 13.45. **Fusing RoPE with the scores**: 13.67 against 13.56
+  (both the same bits).
