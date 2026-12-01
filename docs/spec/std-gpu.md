@@ -584,7 +584,22 @@ the weights of the attention by `attn_softmax16`, device trees for every row sum
 packing with its correction (std.gpu.44). The CPU reference is `tlayer_cpu` of tools/gpu/layer/layer.ail, with which
 `tools/gpu/layer/run.sh decoder` compares the logits and token of every position of a small model, bit for bit, on Metal. *(ADR 1438)*
 
-```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49 norun
+**std.gpu.50** — *(experimental)* `Device.run_chunks(chunks)` is `Device.run_all` over `chunks` (a list of job lists) in order, each
+chunk its own command buffer committed as soon as it is encoded, so the device runs a chunk while the CPU encodes the next. A
+dispatch sees what every earlier one wrote, across chunks, as in one buffer; the call waits for the last chunk and reports the
+first failure. `Decoder.step` (std.gpu.46) runs a token as one chunk for every two layers (the last also has the head and the
+argmax). On the M2 a token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the
+same bits. *(ADR 1438)*
+
+**std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
+tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
+positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 to std.gpu.36 (the weights read once for all of
+them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
+after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
+mode 1, the same trees and packing (std.gpu.49), so a batch and the same tokens one at a time agree bit for bit.
+*(ADR 1438)*
+
+```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51 norun
 use std.gpu
 use std.gpu.token
 

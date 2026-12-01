@@ -1,0 +1,28 @@
+# std.lane.17: `from_words` gives the bits `from_list` gives, for every type, including negative words and the
+# extreme lanes; and a constant built with it in a loop is the same value as one built from a list.
+fn same_u8(a lane.U8x32, b lane.U8x32) bool
+    a.to_list() == b.to_list()
+
+fn main()
+    lo := lane.U8x32.from_words(0x0f0f0f0f0f0f0f0f, 0x0f0f0f0f0f0f0f0f, 0, 0)
+    print(same_u8(lo, lane.U8x32.from_list([if i < 16 then 15 else 0 for i in 0..32])))
+    ramp := lane.U8x32.from_words(
+        0x0706050403020100,
+        0x0f0e0d0c0b0a0908,
+        0x1716151413121110,
+        0x1f1e1d1c1b1a1918,
+    )
+    print(same_u8(ramp, lane.U8x32.from_list([i for i in 0..32])))
+    top := lane.U8x32.from_words(-1, 0, -9223372036854775807 - 1, 1)
+    print("{top.get(0)} {top.get(8)} {top.get(31 - 8)} {top.get(24)}")
+    s8 := lane.I8x32.from_words(-1, 0x80, 0x7f, 0)
+    print("{s8.get(0)} {s8.get(8)} {s8.get(16)} {s8.get(17)}")
+    s16 := lane.I16x16.from_words(-1, 0x8000, 0x7fff0001, 0)
+    print("{s16.to_list() == lane.I16x16.from_list(s16.to_list()).to_list()} {s16.get(0)} {s16.get(4)} {s16.get(8)} {s16.get(9)}")
+    s32 := lane.I32x8.from_words(-1, 0x80000000, 0x7fffffff, 5)
+    print("{s32.to_list() == lane.I32x8.from_list(s32.to_list()).to_list()} {s32.get(0)} {s32.get(1)} {s32.get(5)} {s32.get(6)}")
+    mut acc := 0
+    for r in 0..100
+        v := lo.bit_and(lane.U8x32.splat(r % 16))
+        acc += v.get(r % 32)
+    print(acc)

@@ -1,4 +1,4 @@
-## std.gpu.45-48: a decode token on the device (`upload_qmat`, `upload_f32`, `open_decoder`, `step`, `read_logits`) on a
+## std.gpu.45-48, 51: a decode token and a prefill batch on the device (`upload_qmat`, `upload_f32`, `open_decoder`, `step`, `read_logits`) on a
 ## one-layer model. Prints `gpu token ok` on every host: where there is no Metal it stops there. The bits against the CPU
 ## are checked by `tools/gpu/layer/run.sh decoder` (std.gpu.49).
 use std.gpu
@@ -53,4 +53,11 @@ fn main() ! gpu.GpuError
     t := d.step([0.5 for _i in 0..64], 0)?
     assert(t >= 0 and t < 100, "step returns a token of the vocabulary")
     assert(d.read_logits()?.len() == 100, "read_logits gives vocab logits")
+    # std.gpu.51: two more tokens in one prefill batch, a chosen token after each
+    mut pf := token.open_prefiller(d, 4)?
+    ts := pf.run([[0.25 for _i in 0..64], [0.75 for _i in 0..64]], 1, true)?
+    assert(
+        ts.len() == 2 and ts.all(|v| v >= 0 and v < 100),
+        "prefill returns a token of the vocabulary per position",
+    )
     print("gpu token ok")
