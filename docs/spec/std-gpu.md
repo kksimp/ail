@@ -604,7 +604,7 @@ mode 1, the same trees and packing (std.gpu.49), so a batch and the same tokens 
 bfloat16 scales as `sfmt`) and multiplies the `f32` activations with fused multiply-adds, a SIMD group of 32 threads making 4
 rows with 128-bit weight loads and `simd_sum`; the norm, SwiGLU and attention sum write plain `f32` vectors (no packing). The
 numbers are not those of the f32 profile or the CPU (the sums are in the GPU's order), the integer modes (`planes` 3 and 1)
-stay the exact options, and a `Prefiller` of a float decoder packs one digit. *(ADR 1448)*
+stay the exact options, and a `Prefiller` of a float decoder packs one digit. `planes` -1 is the same mode with half-precision activations (a group of 64 only): `quant.gemv_u4h` with the producers `rms_h`, `swiglu_h` and `attn_sum_h`, half the activation reads; the products use the shape of each class that measured best. *(ADR 1448)*
 
 ```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51,std.gpu.52 norun
 use std.gpu
