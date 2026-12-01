@@ -41,8 +41,11 @@ weights are expanded on the CPU.
   two with block sizes per axis so a llama.cpp 4-bit block maps onto one table exactly. `compile`, `load` and
   `Model.run` reach Core ML through `objc_msgSend`, as `std.gpu` reaches Metal.
 - A loaded model's inputs and outputs are buffers it owns (`Feature`): inputs are `MLMultiArray`s over AIL-allocated
-  memory, bound once to a feature provider, so `run` sends one message; each output is one memcpy from Core ML's
-  result. `outputBackings` was tried first and was slower (the head: 3.3 ms against 2.0 ms without, bench 2).
+  memory, bound once to a feature provider, so `run` sends one message; each output is copied from Core ML's result,
+  one memcpy when it is dense and row by row when the Neural Engine pads it.
+- `rms_norm` divides `x` by `max(1, max |x|)` before squaring: the Neural Engine computes in half precision, and the
+  squares of a residual stream above 256 overflow it (the bench's four-layer models differed from the CPU by up to
+  185 before this).
 - `argmax` ends a model in the next token, so a decode reads four bytes instead of 151,936 half-precision logits.
 - Using Core ML is the `accel` capability (ADR 1322): the checker gives `std.neural`'s one entry to CoreML.framework the
   `accel` effect, so `--deny accel` refuses a program that loads a model. Writing a model needs nothing. An explicit

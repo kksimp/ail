@@ -496,6 +496,10 @@ pub fn Program.rsqrt(mut self, x Val) Val
 pub fn Program.tanh(mut self, x Val) Val
     self.op1("tanh", x)
 
+## `|x|`, elementwise (std.neural.8).
+pub fn Program.abs(mut self, x Val) Val
+    self.op1("abs", x)
+
 ## The softmax of `x` along `axis` (negative counts from the end) (std.neural.8).
 pub fn Program.softmax(mut self, x Val, axis int) Val
     a := self.int1("axis", axis)
@@ -550,9 +554,14 @@ pub fn Program.reduce_max(mut self, x Val, axes List[int]) Val
 
 ## RMS normalization of `x` along `axis`: `x / sqrt(mean(x * x) + eps) * gamma`, with `gamma` broadcast (std.neural.8).
 pub fn Program.rms_norm(mut self, x Val, gamma Val, axis int, eps float) Val
-    ms := self.reduce_mean(self.mul(x, x), [axis])
-    r := self.rsqrt(self.add(ms, self.scalar(eps, x.dt)))
-    self.mul(self.mul(x, r), gamma)
+    # x is first divided by max(1, max |x|) along `axis`, so x * x stays within half precision (65,504) where the
+    # Neural Engine computes in it; eps is scaled with it, so the result is the same.
+    one := self.scalar(1.0, x.dt)
+    s := self.div(one, self.maximum(self.reduce_max(self.abs(x), [axis]), one))
+    y := self.mul(x, s)
+    ms := self.reduce_mean(self.mul(y, y), [axis])
+    r := self.rsqrt(self.add(ms, self.mul(self.scalar(eps, x.dt), self.mul(s, s))))
+    self.mul(self.mul(y, r), gamma)
 
 ## A 1x1 convolution: `x` of shape `[B, K, H, W]` and a weight `[N, K, 1, 1]` give `[B, N, H, W]`, each output channel
 ## the dot product of its weight row with the input channels. The layout the Neural Engine prefers for products
@@ -1227,40 +1236,56 @@ pub fn Model.run(self) ! NeuralError
                 t.take(arr)
         objc_autoreleasePoolPop(pool)
 
-## Copies Core ML's result `arr` into the buffer: one memcpy when it is dense, else element by element.
+## Copies Core ML's result `arr` into the buffer: one memcpy when it is dense; else row by row along the innermost
+## dimension longer than 1, since the Neural Engine pads rows (a `[1, N, 1, 1]` result can come back with a stride
+## per channel).
 fn Feature.take(self, arr int)
     src := msg0(arr, "dataPointer")
     strides := ints_of(msg0(arr, "strides"))
     mut dense := true
     mut st := 1
     mut d := self.shape.len() - 1
+    mut last := -1
     while d >= 0
-        if self.shape[d] > 1 and strides[d] != st
-            dense = false
+        if self.shape[d] > 1
+            if strides[d] != st
+                dense = false
+            if last < 0
+                last = d
         st *= self.shape[d]
         d -= 1
-    if dense
+    sz := dtype_size(self.dt)
+    if dense or last < 0
         unsafe
-            memcpy(self.base, src, self.count * dtype_size(self.dt))
+            memcpy(self.base, src, self.count * sz)
         return
     code := msg0(arr, "dataType").bit_and(4294967295)
-    sz := if code == 65552 then 2 else 4
-    if sz != dtype_size(self.dt)
+    if (if code == 65552 then 2 else 4) != sz
         unreachable("std.neural.11: output {self.name} came back as another element type")
-    rank := self.shape.len()
-    unsafe
-        dst := ptr_at(self.base)
-        from := ptr_at(src)
-        for e in 0..self.count
-            mut rest := e
-            mut off := 0
-            mut i := rank - 1
-            while i >= 0
-                off += rest % self.shape[i] * strides[i]
-                rest /= self.shape[i]
-                i -= 1
-            for k in 0..sz
-                dst.offset(e * sz + k).write(from.offset(off * sz + k).read())
+    inner := self.shape[last]
+    step := strides[last]
+    for o in 0..self.count / inner
+        # the source offset of row o: its index over the dimensions before `last`
+        mut rest := o
+        mut off := 0
+        mut i := last - 1
+        while i >= 0
+            off += rest % self.shape[i] * strides[i]
+            rest /= self.shape[i]
+            i -= 1
+        unsafe
+            if step == 1
+                memcpy(self.base + o * inner * sz, src + off * sz, inner * sz)
+            elif sz == 2
+                to := mem.cast(ptr_at(self.base + o * inner * 2), (0).to_u16())
+                from := mem.cast(ptr_at(src + off * 2), (0).to_u16())
+                for e in 0..inner
+                    to.offset(e).write(from.offset(e * step).read())
+            else
+                to := mem.cast(ptr_at(self.base + o * inner * 4), (0).to_u32())
+                from := mem.cast(ptr_at(src + off * 4), (0).to_u32())
+                for e in 0..inner
+                    to.offset(e).write(from.offset(e * step).read())
 
 ## Zeroes the model's states, as at load, by making new ones; a model without states is unchanged (std.neural.13).
 pub fn Model.reset(mut self)

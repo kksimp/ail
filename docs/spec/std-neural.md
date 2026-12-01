@@ -63,10 +63,10 @@ values of one llama.cpp `Q4_0`, `Q4_1` or `Q4_K` block. The checks are those of 
 **std.neural.7** — `add`, `sub`, `mul`, `div` and `maximum` are elementwise with numpy broadcasting; operands of two
 element types, or shapes that do not broadcast, trap. *(ADR 1451)*
 
-**std.neural.8** — `silu`, `sigmoid`, `exp`, `sqrt`, `rsqrt` and `tanh` are elementwise; `softmax(x, axis)` normalizes
+**std.neural.8** — `silu`, `sigmoid`, `exp`, `sqrt`, `rsqrt`, `tanh` and `abs` are elementwise; `softmax(x, axis)` normalizes
 along `axis` (negative counts from the end); `reduce_sum`, `reduce_mean` and `reduce_max` reduce over `axes`, which are
 kept with size 1; `argmax(x, axis)` is the index of the largest element along `axis`, kept with size 1, as `I32`; `rms_norm(x, gamma, axis, eps)` is `x / sqrt(mean(x * x) + eps) * gamma` along `axis`, written with
-those ops. *(ADR 1451)*
+those ops after dividing `x` (and `eps` with it) by `max(1, max |x|)`, so the squares stay within half precision. *(ADR 1451)*
 
 **std.neural.9** — `conv(x, w)` is a 1x1 convolution of `x` `[B, K, H, W]` with `w` `[N, K, 1, 1]`, giving
 `[B, N, H, W]`: the form of a product the Neural Engine runs. `linear(x, w)` multiplies `[..., K]` by `w` `[N, K]`;

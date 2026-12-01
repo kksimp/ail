@@ -1,7 +1,7 @@
 # The Neural Engine bench of std.neural (ADR 1451, kksimp/ail#1956): Core ML models written by AIL in Qwen2.5-1.5B
 # shapes (hidden 1536, intermediate 8960, vocabulary 151,936; random weights, speed only), compiled, loaded on the CPU
 # and on the Neural Engine, and timed. Each line: the median ms of `Model.run` over SECONDS, the best, and the largest
-# difference from the CPU's output. macOS only:
+# difference from the CPU's output, also relative to the largest output. macOS only:
 #   ./ail run tools/neural/bench.ail DIR [SECONDS] [CASE,CASE...]
 # Packages stay in DIR, so tools/ne/research's MLComputePlan sweep can say where each op ran.
 use std.neural
@@ -109,7 +109,8 @@ fn layers_program(kind str, layers int, s int) neural.Program
         q := p.conv(n1, weight(mut p, mut r, kind, H, H))
         kk := p.conv(n1, weight(mut p, mut r, kind, 256, H))
         v := p.conv(n1, weight(mut p, mut r, kind, 256, H))
-        a := p.add(q, p.reduce_sum(p.add(kk, v), [1]))
+        # stands in for attention: a mean over the 256 key and value channels, added to every query channel
+        a := p.add(q, p.reduce_mean(p.add(kk, v), [1]))
         h = p.add(h, p.conv(a, weight(mut p, mut r, kind, H, H)))
         g2 := p.weight_f16(halves(mut r, H, 1.0), [1, H, 1, 1])
         n2 := p.rms_norm(h, g2, 1, 0.000001)
@@ -201,7 +202,9 @@ fn run_case(dir str, c str, secs float, here bool) ! neural.NeuralError
         else
             for i in 0..y.len()
                 diff = diff.max((y[i] - reference[i]).abs())
-        print("  {u}: load {load_ms} ms, median {med:.3} ms, best {best:.3} ms, n {n}, with write and read {full:.3} ms, max diff vs CPU {diff:.4}")
+        big := reference.fold(0.0, |acc, v| acc.max(v.abs()))
+        rel := if big > 0.0 then diff / big else diff
+        print("  {u}: load {load_ms} ms, median {med:.3} ms, best {best:.3} ms, n {n}, with write and read {full:.3} ms, max diff vs CPU {diff:.4} (max |y| {big:.2}, relative {rel:.5})")
         m.release()
 
 fn main() ! neural.NeuralError

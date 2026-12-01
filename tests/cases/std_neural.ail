@@ -19,7 +19,7 @@ fn other_ops() int
     mut p := neural.program_for(14)
     a := p.input_of("a", [2, 3, 4], neural.DType.F32)
     b := p.cast(a, neural.DType.F16)
-    c := p.sub(p.div(p.maximum(b, p.sigmoid(b)), p.sqrt(p.exp(b))), p.tanh(p.rsqrt(b)))
+    c := p.sub(p.div(p.maximum(b, p.sigmoid(b)), p.sqrt(p.exp(b))), p.tanh(p.rsqrt(p.abs(b))))
     d := p.softmax(p.reduce_sum(c, [2]), -1)
     e := p.add(p.reduce_mean(c, [0]), p.reduce_max(c, [0]))
     w := p.weight_f16(halves(vals(5 * 4, 1)), [5, 4])
@@ -67,6 +67,28 @@ fn run_cache(dir str) ! neural.NeuralError
         print("state: got {got}")
     m.release()
 
+## std.neural.8: rms_norm of values whose squares overflow half precision (above 65,504) still normalizes.
+fn check_norm(dir str) ! neural.NeuralError
+    mut p := neural.program()
+    x := p.input("x", [1, 64, 1, 1])
+    p.output("y", p.rms_norm(x, p.scalar(1.0, neural.DType.F16), 1, 0.000001))
+    p.save("{dir}/norm.mlpackage")?
+    if not neural.available()
+        return
+    xs := [((i * 29) % 64 - 32).to_float() * 16.0 for i in 0..64]
+    ms := xs.fold(0.0, |acc, v| acc + v * v) / 64.0
+    for u in [neural.Units.Cpu, neural.Units.NeuralEngine]
+        mut m := neural.load("{dir}/norm.mlpackage", u)?
+        m.input("x").write(xs)
+        m.run()?
+        got := m.output("y").read()
+        mut worst := 0.0
+        for i in 0..64
+            worst = worst.max((got[i] - xs[i] / ms.sqrt()).abs())
+        if worst > 0.01
+            print("norm {u}: off by {worst}")
+        m.release()
+
 fn main() ! neural.NeuralError
     print("other ops spec bytes: {other_ops()}")
     k := 64
@@ -111,6 +133,7 @@ fn main() ! neural.NeuralError
     pkg := "{dir}/t.mlpackage"
     p.save(pkg)?
     check_cache(dir)?
+    check_norm(dir)?
     wb := fs.read_bytes("{pkg}/Data/com.apple.CoreML/weights/weight.bin") else bytes.from_list([])
     print("weights: {wb.len()} bytes")
     # the same arithmetic in float
