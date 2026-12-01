@@ -276,6 +276,28 @@ fn main()
     print(n == Node.Num(Pos(line: 3, col: 4), 7))          # true
 ```
 
+**mem.layout.3** — [definitional] The variant of an enum value takes no word of the value's own: the
+runtime keeps it with the value's bookkeeping, so a variant with one field is no larger than the field and
+a variant without fields takes none. Nothing a program observes changes except its memory use and run time.
+*(ADR 1425)*
+
+```ail rules=mem.layout.3
+enum Value
+    Num(n float)
+    Flag(b bool)
+    Nothing
+
+fn show(v Value) str
+    match v
+        Num(n) => "num {n}"
+        Flag(b) => "flag {b}"
+        Nothing => "nothing"
+
+fn main()
+    for v in [Value.Num(1.5), Value.Flag(true), Value.Nothing]
+        print(show(v))   # num 1.5, flag true, nothing
+```
+
 **mem.gc.8** — `std.gc` gives a program a say in when the collector runs and a view of
 what it cost. `gc.hint() bool` is "now is a cheap moment": when at least half of the
 bytes the heap goal allows have been allocated since the last collection it collects now
