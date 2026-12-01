@@ -267,10 +267,18 @@ fn prog_wait(a int, v int, what str, report bool) bool
         futex_wait(a, v)
     else
         mut idle := 0
+        # A deadlock needs every task blocked; while one still runs (or reads a
+        # child's output) the slice is long, so an idle app wakes this thread
+        # ten times a second, not forty (kksimp/ail#1844).
+        mut slice := 25
         while atomic_load(a).bit_and(4294967295) == v and not dead
             e := atomic_load(global(CHAN_EPOCH))
-            futex_wait_timed(a, v, 25)
+            futex_wait_timed(a, v, slice)
             blocked := atomic_load(global(BLOCKED_N))
+            if blocked == atomic_load(global(TASKS_LIVE)) + 1
+                slice = 25
+            else
+                slice = 100
             if atomic_load(global(CHAN_EPOCH)) == e
                 and blocked == atomic_load(global(TASKS_LIVE)) + 1
                 and not woken_waiters()
