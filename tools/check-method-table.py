@@ -86,7 +86,7 @@ arity = set()
 for line in open("docs/design/builtin-methods.txt", encoding="utf-8"):
     if line.startswith("#") or not line.strip():
         continue
-    m = re.match(r"[A-Za-z]*\.?([a-z_0-9]+)\((.*?)\)( |$)", line.split(" ; ")[0])
+    m = re.match(r"[A-Za-z0-9]*\.?([a-z_0-9]+)\((.*?)\)( |$)", line.split(" ; ")[0])
     if m:
         a = m.group(2).strip()
         arity.add((m.group(1), -1 if "by:" in a else (0 if not a else a.count(",") + 1)))

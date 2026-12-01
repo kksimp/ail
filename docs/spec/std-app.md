@@ -292,6 +292,32 @@ fits (as CSS does). `Unclip` ends it like any `Clip`. On the wire the op is
 `{"kind":"Clip", ..., "radii":[TL,TR,BR,BL]}`, so a host that does not know
 the member clips to the rectangle and the `Unclip` still balances. *(ADR 1421)*
 
+**std.app.39** — `Op.StrStyled(x, y, text, font, size, fg, italic, underline,
+spacing, weight, variations)` is `StrSpaced` with a CSS numeric `weight`
+(int, 1 to 1000; the host clamps it) in place of `bold`, and `variations`, CSS
+`font-variation-settings` text (`"wdth" 25, "ROND" 0`; empty for none). A
+variable font (`web:ID`) is drawn at that instance: each axis the text names is
+set, every other axis keeps the face's default, and `wght` follows `weight`
+unless the text sets it. `struct Measure` has the same two fields, `weight`
+(default 0: `bold` decides, 700 or 400) and `variations` (default empty), and
+the host measures in the instance the same `StrStyled` is drawn in, so the
+measured and the drawn width agree. On the wire the op is `{"kind":"Str", ...,
+"bold":WEIGHT>=600, "weight":W, "variations":"..."}`, so a host that does not
+know the members draws regular or bold. The Linux host uses Pango's weight and
+variations; the macOS host the font descriptor's weight and variation
+attributes; the Windows host (GDI+) has neither, so it draws and measures
+regular or bold and ignores `variations`. *(ADR 1440, kksimp/ail#1984)*
+
+**std.app.40** — `EventKind.Presented` (`presented` on the wire) tells the app
+that the host has drawn the frame of a `view` line. `Event.frame` is the
+number of that line (the first the host receives is 1); `view` lines that
+arrive before one frame is drawn share one event, which carries the last
+number. `Event.at` is the host's monotonic clock in milliseconds when the frame
+was drawn, so the difference of two is a duration on that host. It is not an
+answer to anything: the host sends it after each `view` line, and `update`
+that changes nothing sends no new line and so gets no event. The headless
+`script` never sends it. *(ADR 1440, kksimp/ail#1976)*
+
 ## Examples
 
 ```ail rules=std.app.1,std.app.2,std.app.4,std.app.5,std.app.6,std.app.11
@@ -570,6 +596,27 @@ fn main()
     print(spaced.to_json().to_text().contains("\"spacing\":1.5"))
     print(clip.to_json().to_text().contains("\"radii\":[8,8,0,0]"))
     print(app.outline(app.canvas("c", 0.0, 0.0, [clip, spaced, app.Op.Unclip])))
+```
+
+```ail rules=std.app.39,std.app.40
+use std.app
+
+fn main()
+    styled := app.Op.StrStyled(x: 4.0, y: 4.0, text: "Try", font: "web:marquee", size: 24.0, fg: 0, italic: false, underline: false, spacing: 0.0, weight: 600, variations: "\"wdth\" 25, \"ROND\" 0")
+    text := styled.to_json().to_text()
+    print(text.contains("\"kind\":\"Str\""))
+    print(text.contains("\"bold\":true"))
+    print(text.contains("\"weight\":600"))
+    print(text.contains("\"variations\":\"\\\"wdth\\\" 25, \\\"ROND\\\" 0\""))
+    m := app.Measure(text: "Try", font: "web:marquee", size: 24.0, bold: false, italic: false, weight: 600, variations: "\"wdth\" 25")
+    print(m.weight)
+    print(m.variations)
+    plain := app.Measure(text: "Try", font: "sans", size: 12.0, bold: true, italic: false)
+    print(plain.weight)
+    print(app.kind_name(app.kind_of("presented")))
+    ev := app.event_from_json(parse_json("\{\"kind\":\"presented\",\"frame\":3,\"at\":1234.5}") else Json.Null)
+    print(ev.frame)
+    print(ev.at)
 ```
 
 ```ail rules=std.app.35
