@@ -104,12 +104,30 @@ fn sys_mmap_lazy(n int) int
 fn sys_mmap_stacks(n int) int
     lim := load64(global(STACK_LIMIT))
     raw := sys_mmap_lazy(n)
+    if os_env_get("AIL_STACKS_DEBUG") != ""
+        out_str("stacks: lim ")
+        out_int(lim)
+        out_str(" raw ")
+        out_int(raw)
+        out_str(" n ")
+        out_int(n)
+        out_str(" sp ")
+        out_int(sp())
+        out_byte(10)
+        flush_to(2)
     if target() != 2 or lim == 0 or raw < 0 or raw + n <= lim
         return raw
     mut hint := (lim - n) / STACK_SZ * STACK_SZ
     mut tries := 0
     while tries < 8 and hint > 4294967296
         got := syscall(197, hint, n, 3, 4098, -1, 0)
+        if os_env_get("AIL_STACKS_DEBUG") != ""
+            out_str("stacks: hint ")
+            out_int(hint)
+            out_str(" got ")
+            out_int(got)
+            out_byte(10)
+            flush_to(2)
         if got >= 0 and got + n <= lim
             syscall(73, raw, n, 0, 0, 0, 0)
             return got
