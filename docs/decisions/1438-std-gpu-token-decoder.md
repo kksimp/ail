@@ -41,6 +41,18 @@ once for the batch, with RMSNorm in mode 1 so that the numbers equal `Decoder.st
 It returns the token after the last position, or after each, which is what an exact draft check needs: a draft is accepted
 as far as the batch's tokens equal the draft. The head is one token at a time (its sums for a whole batch would be 0.4 GB).
 
+## Amendment (2026-12-01): the batched head and the matrix-unit product (std.gpu.51)
+
+Measured on the M2 (28 layers, position 255, one digit, bits equal), a batch of 16 took 235 ms against 25.5 ms for a step: the
+head ran one token at a time (3.7 ms a token, its 117 MB of weights read for every position) and the products stopped scaling
+above 8 tokens. With `all` the head is now batched: the vocabulary is cut into slices of rows, each slice read once for all the
+tokens, folded and reduced to a candidate (`argmax_part_f32`), and `argmax_merge_f32` takes the first largest over the slices;
+no logits of the whole vocabulary and no sums for more than a slice are held. `Job.offs` binds buffers at byte offsets for the
+slices' scales. `AIL_GPU_MMA=N` (experimental, off by default) runs the batched products on `simdgroup_matrix` with exact half
+inputs and a float accumulator (every group sum is below 2^24, so the integers are the same): 1.44x at a batch of 16 and three
+digits, nothing at one digit, slower at one or two tokens. `AIL_GPU_PREFILL_TIMING=1` prints the batched pass's time by kind of
+dispatch.
+
 ## Rejected alternatives
 
 - **Teach the generic `--accel` path to batch:** it sees one `par` comprehension at a time and has no notion of the layers.
