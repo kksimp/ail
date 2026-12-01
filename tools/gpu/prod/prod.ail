@@ -1,0 +1,217 @@
+## The one-token products of the f32 profile (std.gpu.21) alone, at the sizes of the 1.5B model (qkv, o, gate+up, down
+## and the head; groups of 64 columns), in the exact mode (three digits) and the one-digit mode: the token's kernel
+## (`Kernels32.product` in the layout of `Decoder.product`) and the SIMD-group product of tools/gpu/msl/prod32s.h, each
+## with its timing probes (no sums; weights read but no sums and no fold). Every exact variant is checked bit for bit
+## against the token's kernel. Run with `tools/gpu/prod/run.sh [SHAPE...]` on a Mac (shapes: qkv o gu down head).
+use std.env
+use std.gpu
+use std.gpu.decode
+use std.gpu.layer
+use std.time
+
+struct Shape
+    name str
+    rows int
+    cols int
+
+struct Data
+    w gpu.Buffer
+    x0 gpu.Buffer
+    x1 gpu.Buffer
+    x2 gpu.Buffer
+    sc gpu.Buffer
+    bi gpu.Buffer
+    sx gpu.Buffer
+    cx gpu.Buffer
+    xs gpu.Buffer
+    out gpu.Buffer
+    res gpu.Buffer
+
+## `n` bytes of noise: a run of up to 1 MiB, repeated (the head's weights are 117 MB).
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut run := List[u8]()
+    for _i in 0..n.min(1048573)
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        run.push_u8((x >> 33) & 255)
+    chunk := bytes.from_list(run)
+    mut out := List[u8]()
+    while out.len() + chunk.len() <= n
+        out.push_bytes(chunk)
+    out.push_bytes(chunk[0..n - out.len()])
+    bytes.from_list(out)
+
+## `n` half-precision numbers of either sign, about 2^-7 to 2^-5.
+fn halves(n int, seed int) bytes
+    mut x := seed
+    mut out := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        h := 0x2000 + ((x >> 33) & 0xFFF) + (if ((x >> 50) & 1) == 1 then 0x8000 else 0)
+        out.push_u8(h & 255)
+        out.push_u8(h >> 8)
+    bytes.from_list(out)
+
+fn floats(n int, seed int, scale float) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(((x >> 33) & 0xFFFF).to_float() / 65536.0 * scale - scale / 2.0)
+    out
+
+fn make_data(dev gpu.Device, s Shape) Data ! gpu.GpuError
+    groups := s.cols / 64
+    sx := dev.buffer(4 * groups)?
+    sx.write_f32(floats(groups, 5, 0.01))
+    cx := dev.buffer(4 * groups)?
+    cx.write_f32(floats(groups, 6, 2.0))
+    xs := dev.buffer(4 * groups)?
+    xs.write_f32(floats(groups, 7, 50.0))
+    res := dev.buffer(4 * s.rows)?
+    res.write_f32(floats(s.rows, 8, 4.0))
+    Data(
+        w: dev.upload(noise(s.rows * s.cols / 2, 1))?,
+        x0: dev.upload(noise(s.cols, 2))?,
+        x1: dev.upload(noise(s.cols, 3))?,
+        x2: dev.upload(noise(s.cols, 4))?,
+        sc: dev.upload(halves(s.rows * groups, 9))?,
+        bi: dev.upload(halves(s.rows * groups, 10))?,
+        sx: sx,
+        cx: cx,
+        xs: xs,
+        out: dev.buffer(4 * s.rows)?,
+        res: res,
+    )
+
+fn best_of(dev gpu.Device, job gpu.Job) int ! gpu.GpuError
+    ten := [job for _k in 0..10]
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(ten)?
+        best = best.min(time.mono_ns() - t0)
+    best / 10
+
+## Runs `job` once and compares the output with `want` (empty: no check), then prints its time.
+fn timed(
+    dev gpu.Device,
+    label str,
+    job gpu.Job,
+    d Data,
+    rows int,
+    bytes_read int,
+    want List[int],
+) ! gpu.GpuError
+    dev.run_all([job])?
+    got := d.out.read_i32(rows)
+    mut bad := 0
+    for i in 0..want.len()
+        if got[i] != want[i]
+            bad += 1
+    ns := best_of(dev, job)?
+    gbs := bytes_read.to_float() / ns.to_float()
+    check := if want.len()
+        == 0 then "" else if bad
+        == 0 then "  bits equal" else "  bits DIFFER in {bad} rows"
+    print("    {label:<36} {ns.to_float() / 1000000.0:.3} ms  {gbs:.1} GB/s{check}")
+
+fn main() !
+    dev := gpu.open() else
+        print("prod: no metal")
+        return
+    k32 := layer.open32(dev)?
+    lib := dev.library(PROD32S_MSL)?
+    all := [
+        Shape(name: "qkv", rows: 2048, cols: 1536),
+        Shape(name: "o", rows: 1536, cols: 1536),
+        Shape(name: "gu", rows: 17920, cols: 1536),
+        Shape(name: "down", rows: 1536, cols: 8960),
+        Shape(name: "head", rows: 151936, cols: 1536),
+    ]
+    args := env.args()
+    for s in all
+        if args.len() > 0 and not args.contains(s.name)
+            continue
+        d := make_data(dev, s)?
+        groups := s.cols / 64
+        rb := s.cols / 2
+        bytes_read := s.rows * rb + 4 * s.rows * groups
+        print("{s.name}: {s.rows} rows x {s.cols} columns, {groups} groups of 64; {bytes_read / 1000000} MB of weights, scales and biases")
+        fs := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+        bufs := [d.w, d.x0, d.x1, d.x2, d.sc, d.bi, d.sx, d.cx, d.xs, d.out]
+        tpr := if groups <= 32 then 4 else 16
+        rpt := (if groups <= 32 then 8 else 2).min(512 / groups).min(1024 / tpr).max(1)
+        for mode in [1, 0]
+            print("  mode {mode} ({if mode == 1 then "one digit" else "three digits, exact"})")
+            base := k32.product(
+                bufs,
+                s.rows,
+                groups,
+                mode,
+                rb,
+                32,
+                fs,
+                tpr,
+                rpt,
+                d.res,
+                false,
+                false,
+            )
+            dev.run_all([base])?
+            want := d.out.read_i32(s.rows)
+            timed(dev, "token kernel, tpr {tpr} rpt {rpt}", base, d, s.rows, bytes_read, [])?
+            for xp in [2, 1]
+                mut cs := base.consts
+                cs[16] = xp
+                pj := gpu.Job(p: base.p, bufs: base.bufs, consts: cs, n: base.n, tg: base.tg)
+                timed(
+                    dev,
+                    "  probe xp {xp} ({if xp == 2 then "no sums" else "terms not added"})",
+                    pj,
+                    d,
+                    s.rows,
+                    bytes_read,
+                    [],
+                )?
+            for r in [1, 2, 4]
+                p := lib.pipeline(dev, "product32s_r{r}_w8")?
+                for sg in [1, 2, 4, 8]
+                    for xp in (if sg == 2 then [0, 2, 3] else [0])
+                        j := gpu.Job(
+                            p: p,
+                            bufs: bufs.concat([d.res]),
+                            consts: [
+                                groups,
+                                mode,
+                                0,
+                                groups,
+                                1,
+                                0,
+                                groups,
+                                1,
+                                0,
+                                0,
+                                rb,
+                                s.rows,
+                                0,
+                                xp,
+                            ],
+                            n: (s.rows + r * sg - 1) / (r * sg) * sg * 32,
+                            tg: sg * 32,
+                        )
+                        what := if xp
+                            == 0 then "" else if xp
+                            == 2 then "  probe: no sums" else "  probe: read, no fold"
+                        timed(
+                            dev,
+                            "simd rows {r} x {sg} groups{what}",
+                            j,
+                            d,
+                            s.rows,
+                            bytes_read,
+                            if xp == 0 then want else [],
+                        )?
+
+# --- generated by tools/gpu/prod/gen.py from tools/gpu/msl/prod32s.h; do not edit below this line ---
+PROD32S_MSL := "// The one-token product of the f32 profile with one SIMD group of 32 threads for R rows (std.gpu.21): the bits of\n// LAYER32_PRODUCT (the tree sum of std.gpu.42 over the row's `fold32_term`s), with no threadgroup memory and no barrier.\n// Lane l forms the term of group 32 * k + l in round k (0.0f past the row's end), for R rows at once: the activation of\n// the group is read once for the R rows, and the R rows' weights are all loaded before any is multiplied. The levels of\n// the tree inside a round are SIMD shuffles (lane i adds lane i + h for h = 1, 2, .. 16: the pairs of the padded tree);\n// lane k keeps round k's sum, and the levels above the rounds are shuffles too. Neighbouring lanes read neighbouring\n// groups, so a round of a row is one contiguous run of 32 * gb bytes.\n//   buffers   0 w, 1-3 x0 x1 x2 (digit planes), 4 sc, 5 bi, 6 sx, 7 cx, 8 xs, 9 out, 10 res (as LAYER32_PRODUCT)\n//   constants 11 groups, 12 mode (0 three digits, 1 one), 13-18 soff srow sgrp boff brow bgrp, 19 sfmt, 20 r0, 21 rb,\n//             22 rows, 23 has_res, 24 xp (0; timing probes with wrong numbers: 2 no weights read and no sums, 3 the\n//             weights read and no sums or fold)\n// GW is the words of a group's weights (gb / 4, a multiple of 4); groups is at most 512.\n#ifndef PROD32S_H\n#define PROD32S_H\n// Shared pieces of the f32 decode profile (std.gpu.25, ADR 1369): everything a kernel needs to finish a row from integer sums\n// or to normalise with the profile's bits. `ops32.h` (the separate ops) and any fused kernel (an integer dot that folds in\n// registers, an RMSNorm that packs) include this one file, so the expressions exist once. `OPS32_FOLD_MSL` in\n// std/gpu/decode.ail is this file with `pre32.h` in front: prepend it to a kernel string of your own.\n#ifndef FOLD32_H\n#define FOLD32_H\n// The preamble of the f32 decode profile's MSL (std.gpu.25): the Metal headers, no fused multiply-add, the names the C++ shim\n// of tools/gpu/test_ops32.cpp also defines. Included once (guarded) by fold32.h and ops32.h.\n#ifndef PRE32_H\n#define PRE32_H\n#ifdef __METAL_VERSION__\n#include <metal_stdlib>\nusing namespace metal;\n#pragma METAL fp contract(off)\n#define OPS_ARGS uint i [[thread_position_in_grid]], uint lid [[thread_position_in_threadgroup]], uint gid [[threadgroup_position_in_grid]]\n#define SF_THREAD thread\nstatic inline float f32_sqrt(float x) \{ return precise::sqrt(x); }\n#else\n#ifndef OPS_ARGS\n#define OPS_ARGS uint i, uint lid, uint gid\n#endif\n#define SF_THREAD\nstatic inline float f32_sqrt(float x) \{ return precise::sqrt(x); }\n#endif\n#ifdef __METAL_VERSION__\n#define TG threadgroup\n#else\n#define TG\n#endif\n#endif\n\n// Halves 16 partial sums, then the std.tensor.5 final two steps: ((s0 + s2) + (s1 + s3)).\nstatic inline float e32_halve16(SF_THREAD float *s) \{\n    for (int l = 0; l < 8; l++) s[l] = s[l] + s[l + 8];\n    for (int l = 0; l < 4; l++) s[l] = s[l] + s[l + 4];\n    return (s[0] + s[2]) + (s[1] + s[3]);\n}\n\n// The tree sum of std.gpu.42 over t[0 .. n): the terms padded with 0.0f to P, the least power of two >= max(n, 4), then adjacent pairs\n// added level by level, each add one rounded f32 operation (the bits of `rows_u4i8_f32`; any order of the same pairs gives them).\n// Every thread of the threadgroup (`nt` threads, `lid` < nt, `nt` a power of two) calls these with the same arguments, after the\n// barrier that follows the writes of their input, and all get the sum back; each returns with a barrier passed, so the scratch is free.\n#ifndef E32_TREE_CAP\n#define E32_TREE_CAP 512\n#endif\n\n// The levels of the tree over t[0 .. q), q a power of two, in threadgroup memory.\nstatic inline float e32_levels(TG float *t, int q, uint lid, uint nt) \{\n    for (int h = 1; h < q; h *= 2) \{\n        for (int i = int(lid) * 2 * h; i < q; i += int(nt) * 2 * h) t[i] = t[i] + t[i + h];\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n    }\n    float r = t[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return r;\n}\n\n// Terms in threadgroup memory `t`, with room for P floats (n <= E32_TREE_CAP unless the caller sized `t` for more).\nstatic inline float e32_tree(TG float *t, int n, uint lid, uint nt) \{\n    int p = 4;\n    while (p < n) p *= 2;\n    for (int i = n + int(lid); i < p; i += int(nt)) t[i] = 0.0f;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return e32_levels(t, p, lid, nt);\n}\n\n// A tree sum built as the terms come, for a thread that adds one row's terms in group order (std.gpu.42): a binary counter holds the\n// partial sums of the full subtrees so far; `e32_acc_done` pads with 0.0f to the power of two (at least 4) and returns the sum. The\n// same bits as `e32_tree` of the same terms; up to 2^12 terms.\nstruct E32Acc \{\n    float s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11;  // named, not an array: a dynamic index would live in slow stack memory\n    int cnt;  // the set bits of cnt are the full subtrees held\n};\nstatic inline void e32_acc_init(SF_THREAD E32Acc &a) \{\n    a.cnt = 0;\n}\n#define E32_ACC_STEP(K)                                                                                                  \\\n    if (go) \{                                                                                                           \\\n        if ((h & (1u << K)) != 0u) v = a.s##K + v;                                                                      \\\n        else \{ a.s##K = v; go = false; }                                                                                \\\n    }\nstatic inline void e32_acc_push(SF_THREAD E32Acc &a, float v) \{\n    uint h = uint(a.cnt);\n    bool go = true;\n    E32_ACC_STEP(0) E32_ACC_STEP(1) E32_ACC_STEP(2) E32_ACC_STEP(3) E32_ACC_STEP(4) E32_ACC_STEP(5)\n    E32_ACC_STEP(6) E32_ACC_STEP(7) E32_ACC_STEP(8) E32_ACC_STEP(9) E32_ACC_STEP(10) E32_ACC_STEP(11)\n    a.cnt++;\n}\n// The sum held once cnt (a power of two) terms are in.\nstatic inline float e32_acc_top(SF_THREAD E32Acc &a) \{\n    int c = a.cnt;\n    if (c == 1) return a.s0;\n    if (c == 2) return a.s1;\n    if (c == 4) return a.s2;\n    if (c == 8) return a.s3;\n    if (c == 16) return a.s4;\n    if (c == 32) return a.s5;\n    if (c == 64) return a.s6;\n    if (c == 128) return a.s7;\n    if (c == 256) return a.s8;\n    if (c == 512) return a.s9;\n    if (c == 1024) return a.s10;\n    return a.s11;\n}\nstatic inline float e32_acc_done(SF_THREAD E32Acc &a) \{\n    while (a.cnt < 4 || (a.cnt & (a.cnt - 1)) != 0) e32_acc_push(a, 0.0f);\n    return e32_acc_top(a);\n}\n\n// The sum of the subtree over x[lo .. lo + cnt) (cnt a power of two; the terms at n and after are 0.0f): a binary counter in registers (E32Acc),\n// so no scratch memory is needed however long the row (cnt up to 2^11).\n#define E32_SUBTREE(NAME, SPACE)                                                                                         \\\nstatic inline float NAME(SPACE const float *x, int lo, int cnt, int n) \{                                                \\\n    if (lo >= n) return 0.0f;                                                                                           \\\n    E32Acc a;                                                                                                           \\\n    e32_acc_init(a);                                                                                                    \\\n    for (int i = 0; i < cnt; i++) e32_acc_push(a, lo + i < n ? x[lo + i] : 0.0f);                                       \\\n    return e32_acc_top(a);                                                                                              \\\n}\nE32_SUBTREE(e32_subtree_dev, device)\nE32_SUBTREE(e32_subtree_tg, TG)\n\n// The tree over terms that stay where they are (device or threadgroup memory `x`, n terms of any length): each thread sums a\n// subtree of P / nt terms into `part` (nt floats), then `part` goes up the levels. Where P <= nt a thread holds one term.\n#define E32_TREE_OF(NAME, SUB, SPACE)                                                                                    \\\nstatic inline float NAME(SPACE const float *x, int n, uint lid, uint nt, TG float *part) \{                              \\\n    int p = 4;                                                                                                          \\\n    while (p < n) p *= 2;                                                                                               \\\n    int q = p < int(nt) ? p : int(nt);                                                                                  \\\n    int sz = p / q;                                                                                                     \\\n    if (int(lid) < q) part[lid] = SUB(x, int(lid) * sz, sz, n);                                                         \\\n    threadgroup_barrier(mem_flags::mem_threadgroup);                                                                    \\\n    return e32_levels(part, q, lid, nt);                                                                                \\\n}\nE32_TREE_OF(e32_tree_dev, e32_subtree_dev, device)\nE32_TREE_OF(e32_tree_tg, e32_subtree_tg, TG)\n\n// A scale or bias held as 16 bits: `sfmt` 0 is an f16, 1 a bf16.\nstatic inline float e32_scale(ushort h, int sfmt) \{\n    return sfmt == 1 ? as_type<float>(uint(h) << 16) : float(as_type<half>(h));\n}\n\n// The term one group adds to its row's sum (std.gpu.25; `fold_f32` adds the terms of g = 0, 1, ... in order from 0.0f).\n//   a0, a1, a2  the integer sums of the group: planes 0, 1, 2 (modes 0 and 2 read three, mode 4 two, modes 1 and 3 one)\n//   s           the scale of (row, group), already `e32_scale`d; b the bias (modes 0, 1) or dmin (mode 4)\n//   sx          the activation scale of (lane, group); cx the correction (modes 1, 3); xs the activation sum (modes 0, 1)\n// mode 0: s * sx * v + b * xs, v = a0 + 256 * a1 + 65536 * a2      mode 1: s * (sx * v + cx) + b * xs, v = a0\n// mode 2: s * sx * v, v as mode 0                                    mode 3: s * (sx * v + cx), v = a0\n// mode 4: sx * (s * float(a0) - b * float(a1))\n// `float(v)` rounds the integer to nearest even; every operation is one correctly rounded f32 operation, no fusing.\nstatic inline float fold32_term(int mode, int a0, int a1, int a2, float s, float b, float sx, float cx, float xs) \{\n    if (mode == 4) return sx * (s * float(a0) - b * float(a1));\n    long v = long(a0);\n    if (mode == 0 || mode == 2) v += 256 * long(a1) + 65536 * long(a2);\n    float fv = float(v);\n    if (mode == 0) return s * sx * fv + b * xs;\n    if (mode == 1) return s * (sx * fv + cx) + b * xs;\n    if (mode == 2) return s * sx * fv;\n    return s * (sx * fv + cx);\n}\n\n// The factor k = 1 / sqrt(ss / n + eps) of an RMSNorm over x[0..n) (std.gpu.25; `rms_f32` is y[j] = x[j] * k * w[j]); `ss` is\n// the sum of squares in order (mode 0) or their tree sum (mode 1, std.gpu.42). Every thread of the threadgroup calls it\n// with the same arguments and gets the same k; `nt` >= 16 is the threadgroup's size (a power of two), `sq` has room for n <= 4096\n// floats (the tree pads inside it to the next power of two, so 4096 in all) and `part` for 17. A fused kernel calls it, then\n// normalises its own elements: no separate dispatch, the same bits.\nstatic inline float rms32_k(device const float *x, int n, float eps, int mode, uint lid, uint nt, TG float *sq, TG float *part) \{\n    for (int j = int(lid); j < n; j += int(nt)) sq[j] = x[j] * x[j];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (mode == 1) return 1.0f / f32_sqrt(e32_tree(sq, n, lid, nt) / float(n) + eps);\n    if (lid == 0) \{\n        float ss = 0.0f;\n        for (int j = 0; j < n; j++) ss = ss + sq[j];\n        part[16] = 1.0f / f32_sqrt(ss / float(n) + eps);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    return part[16];\n}\n#endif\n\n// `fold32_term` for modes 0 and 1, with mode 1's integer converted from 32 bits: float(long(a0)) and float(a0) are the\n// same rounding of the same integer, and the 64-bit conversion is not free on the GPU.\nstatic inline float p32s_term(int mode, int a0, int a1, int a2, float s, float b, float sx, float cx, float xs) \{\n    if (mode == 1) return s * (sx * float(a0) + cx) + b * xs;\n    return fold32_term(mode, a0, a1, a2, s, b, sx, cx, xs);\n}\n\n#ifdef __METAL_VERSION__\n#define P32S_DOWN(v, h) simd_shuffle_down(v, ushort(h))\n#define P32S_LANE(v, k) simd_shuffle(v, ushort(k))\n#define P32S_SG_ARGS                                                                                                    \\\n    uint lane [[thread_index_in_simdgroup]], uint sgi [[simdgroup_index_in_threadgroup]],                             \\\n    uint nsg [[simdgroups_per_threadgroup]], uint gid [[threadgroup_position_in_grid]]\n// The integer sum of one plane: 16 bytes of weights (32 nibbles) against the low and the high activation bytes.\nstatic inline int p32s_dot4(uint4 wv, uint4 lo, uint4 hi) \{\n    short4 s = short4(0);\n    for (int c = 0; c < 4; c++)\n        s += short4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu)) * short4(as_type<char4>(lo[c]))\n           + short4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu)) * short4(as_type<char4>(hi[c]));\n    return int(s.x) + int(s.y) + int(s.z) + int(s.w);\n}\n#endif\n\n#define PROD32S(NAME, R, GW)                                                                                            \\\nkernel void NAME(                                                                                                       \\\n    device const uchar *w [[buffer(0)]],                                                                                \\\n    device const uint *x0 [[buffer(1)]],                                                                                \\\n    device const uint *x1 [[buffer(2)]],                                                                                \\\n    device const uint *x2 [[buffer(3)]],                                                                                \\\n    device const ushort *sc [[buffer(4)]],                                                                              \\\n    device const ushort *bi [[buffer(5)]],                                                                              \\\n    device const float *sx [[buffer(6)]],                                                                               \\\n    device const float *cx [[buffer(7)]],                                                                               \\\n    device const float *xs [[buffer(8)]],                                                                               \\\n    device float *out [[buffer(9)]],                                                                                    \\\n    device const float *res [[buffer(10)]],                                                                             \\\n    constant int &groups [[buffer(11)]],                                                                                \\\n    constant int &mode [[buffer(12)]],                                                                                  \\\n    constant int &soff [[buffer(13)]],                                                                                  \\\n    constant int &srow [[buffer(14)]],                                                                                  \\\n    constant int &sgrp [[buffer(15)]],                                                                                  \\\n    constant int &boff [[buffer(16)]],                                                                                  \\\n    constant int &brow [[buffer(17)]],                                                                                  \\\n    constant int &bgrp [[buffer(18)]],                                                                                  \\\n    constant int &sfmt [[buffer(19)]],                                                                                  \\\n    constant int &r0 [[buffer(20)]],                                                                                    \\\n    constant int &rb [[buffer(21)]],                                                                                    \\\n    constant int &rows [[buffer(22)]],                                                                                  \\\n    constant int &has_res [[buffer(23)]],                                                                               \\\n    constant int &xp [[buffer(24)]],                                                                                    \\\n    P32S_SG_ARGS)                                                                                                       \\\n\{                                                                                                                       \\\n    int row0 = (int(gid) * int(nsg) + int(sgi)) * R;                                                                    \\\n    if (row0 >= rows) return; /* the whole SIMD group leaves together */                                                \\\n    int p = 4;                                                                                                          \\\n    while (p < groups) p *= 2;                                                                                          \\\n    int lv = p < 32 ? p : 32;   /* the levels inside a round: h < lv */                                                 \\\n    int top = p / lv;           /* rounds of the padded tree, a power of two */                                         \\\n    int nr = (groups + 31) / 32;                                                                                        \\\n    float mine[R];                                                                                                      \\\n    for (int j = 0; j < R; j++) mine[j] = 0.0f;                                                                         \\\n    for (int k = 0; k < nr; k++) \{                                                                                      \\\n        int g = k * 32 + int(lane);                                                                                     \\\n        bool live = g < groups;                                                                                         \\\n        int gc = live ? g : 0;                                                                                          \\\n        uint4 wv[R][GW / 4];                                                                                            \\\n        for (int j = 0; j < R; j++) \{                                                                                   \\\n            int row = row0 + j < rows ? row0 + j : row0;                                                                \\\n            device const uint4 *wp = (device const uint4 *)(w + ulong(row + r0) * ulong(rb) + ulong(gc) * ulong(GW * 4)); \\\n            for (int q = 0; q < GW / 4; q++) wv[j][q] = (live && xp != 2) ? wp[q] : uint4(0u);                         \\\n        }                                                                                                               \\\n        uint c0 = uint(gc) * 2u * uint(GW);                                                                             \\\n        device const uint4 *al = (device const uint4 *)(x0 + c0);                                                       \\\n        device const uint4 *bl = (device const uint4 *)(x1 + c0);                                                       \\\n        device const uint4 *cl = (device const uint4 *)(x2 + c0);                                                       \\\n        float sxg = sx[gc];                                                                                             \\\n        float cxg = cx[gc];                                                                                             \\\n        float xsg = xs[gc];                                                                                             \\\n        for (int j = 0; j < R; j++) \{                                                                                   \\\n            int row = row0 + j < rows ? row0 + j : row0;                                                                \\\n            int a0 = 0, a1 = 0, a2 = 0;                                                                                 \\\n            if (xp == 0) \{                                                                                              \\\n                for (int q = 0; q < GW / 4; q++) \{                                                                      \\\n                    a0 += p32s_dot4(wv[j][q], al[q], al[GW / 4 + q]);                                                   \\\n                    if (mode == 0) \{                                                                                    \\\n                        a1 += p32s_dot4(wv[j][q], bl[q], bl[GW / 4 + q]);                                               \\\n                        a2 += p32s_dot4(wv[j][q], cl[q], cl[GW / 4 + q]);                                               \\\n                    }                                                                                                   \\\n                }                                                                                                       \\\n            }                                                                                                           \\\n            float term;                                                                                                 \\\n            if (xp == 3) \{                                                                                              \\\n                uint4 f = wv[j][0];                                                                                     \\\n                for (int q = 1; q < GW / 4; q++) f ^= wv[j][q];                                                         \\\n                term = float(f[0] ^ f[1] ^ f[2] ^ f[3]);                                                                \\\n            } else \{                                                                                                    \\\n                float s = e32_scale(sc[soff + row * srow + gc * sgrp], sfmt);                                           \\\n                float b = e32_scale(bi[boff + row * brow + gc * bgrp], sfmt);                                           \\\n                term = live ? p32s_term(mode, a0, a1, a2, s, b, sxg, cxg, xsg) : 0.0f;                                  \\\n            }                                                                                                           \\\n            for (int h = 1; h < lv; h *= 2) term = term + P32S_DOWN(term, h);                                           \\\n            float rs = P32S_LANE(term, 0);                                                                              \\\n            if (int(lane) == k) mine[j] = rs;                                                                           \\\n        }                                                                                                               \\\n    }                                                                                                                   \\\n    for (int j = 0; j < R; j++) \{                                                                                       \\\n        float v = mine[j];                                                                                              \\\n        for (int h = 1; h < top; h *= 2) v = v + P32S_DOWN(v, h);                                                       \\\n        int row = row0 + j;                                                                                             \\\n        if (lane == 0u && row < rows) out[row] = has_res != 0 ? res[row] + v : v;                                       \\\n    }                                                                                                                   \\\n}\n\n#ifdef __METAL_VERSION__\nPROD32S(product32s_r1_w8, 1, 8)\nPROD32S(product32s_r2_w8, 2, 8)\nPROD32S(product32s_r4_w8, 4, 8)\nPROD32S(product32s_r1_w4, 1, 4)\nPROD32S(product32s_r2_w4, 2, 4)\nPROD32S(product32s_r4_w4, 4, 4)\n#endif\n#endif\n"

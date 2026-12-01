@@ -1440,6 +1440,47 @@ fn Plan.fproduct(
         if res >= 0
             self.step("add", "add_f32", [res, out, out], [], m.rows, 0)
         return
+    # Rounds digit 2: the SIMD-group product (tools/gpu/msl/prod32s.h), `lay % 1000` rows a SIMD group and the rows
+    # field SIMD groups a threadgroup.
+    if lay / 100000000 == 2
+        r := lay % 1000
+        sg := (lay / 100000 % 100).max(1)
+        self.step(
+            "product {what}",
+            "product32s_r{r}_w{group / 8}",
+            [
+                m.w,
+                p.x0,
+                p.x1,
+                p.x2,
+                m.sc,
+                m.bi,
+                p.sx,
+                p.cx,
+                p.xs,
+                out,
+                if res >= 0 then res else out,
+            ],
+            [
+                groups,
+                if planes == 1 then 1 else 0,
+                0,
+                groups,
+                1,
+                0,
+                groups,
+                1,
+                0,
+                0,
+                m.cols / 2,
+                m.rows,
+                if res >= 0 then 1 else 0,
+                lay / 10000000 % 10,
+            ],
+            (m.rows + r * sg - 1) / (r * sg) * sg * 32,
+            sg * 32,
+        )
+        return
     # The layout code of `layout`: threads a row (0: one a group), rows a threadgroup, the experiment, rounds.
     rounds := lay / 100000000 == 1
     threads := if lay % 1000 == 0 then groups else lay % 1000
@@ -1691,6 +1732,8 @@ fn token_variants() List[Variant]
         Variant(name: "fused1-auto", fused: true, planes: 1, tpr: -1),
         Variant(name: "fused-rounds", fused: true, planes: 3, tpr: layout(4, 2, 0, 1)),
         Variant(name: "fused1-alone", fused: true, planes: 1, tpr: layout(1, 32, 0, 0)),
+        Variant(name: "fused-simd", fused: true, planes: 3, tpr: layout(2, 2, 0, 2)),
+        Variant(name: "fused1-simd", fused: true, planes: 1, tpr: layout(4, 1, 0, 2)),
     ]
 
 fn small_token(fused bool, planes int, tpr int) TokCfg
