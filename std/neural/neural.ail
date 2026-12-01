@@ -1171,9 +1171,15 @@ pub fn load(path str, units Units) Model ! NeuralError
             objc_autoreleasePoolPop(pool)
             return NeuralError(why: "std.neural.10: cannot bind the inputs of {path}: {why}")
         mem.free(cell)
-        # No `outputBackings`: with them the M2 ran the 151,936-row head in 3.3 ms, the Swift timer without them in
-        # 2.0 ms (ADR 1451). Core ML's own result is copied out with one memcpy instead.
+        # Core ML writes each output into the model's own buffer (`outputBackings`, macOS 12 and later): reading a
+        # Neural Engine result through `dataPointer` instead converts it from the engine's layout first (the
+        # 151,936-row head: 3.2 ms against 7.5 ms, ADR 1451). `run` copies any result Core ML did not write in place.
         opts := msg0(class_of("MLPredictionOptions"), "new")
+        if msg1(opts, "respondsToSelector:", sel("setOutputBackings:")).bit_and(255) != 0
+            backs := msg0(class_of("NSMutableDictionary"), "dictionary")
+            for t in outs
+                msg2(backs, "setObject:forKey:", t.arr, ns_string(t.name))
+            msg1(opts, "setOutputBackings:", backs)
         mut state := 0
         sd := msg0(desc, "stateDescriptionsByName")
         if sd != 0 and msg0(sd, "count") > 0
@@ -1208,7 +1214,7 @@ pub fn Model.units(self) Units
     self.units
 
 ## Runs the model once on what its input buffers hold and leaves the results in its output buffers, waiting for it
-## (std.neural.10). Each output is one memcpy from Core ML's result into the model's buffer.
+## (std.neural.10). Core ML writes each output into the model's buffer.
 pub fn Model.run(self) ! NeuralError
     unsafe
         pool := objc_autoreleasePoolPush()
@@ -1340,6 +1346,14 @@ pub fn Feature.write_bytes(self, b bytes)
         p := ptr_at(self.base)
         for i in 8 * w..n
             p.offset(i).write(b[i])
+
+## Copies the elements of `src`, such as one model's output into the next model's input, with one memcpy; traps unless
+## both have the same element count and type (std.neural.11).
+pub fn Feature.copy_from(self, src Feature)
+    if src.count != self.count or src.dt != self.dt
+        unreachable("std.neural.11: copy of {src.name} ({src.count} {src.dt}) into {self.name} ({self.count} {self.dt})")
+    unsafe
+        memcpy(self.base, src.base, self.count * dtype_size(self.dt))
 
 ## The buffer's elements as raw little-endian bytes (std.neural.11).
 pub fn Feature.read_bytes(self) bytes

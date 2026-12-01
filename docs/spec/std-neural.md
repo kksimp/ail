@@ -79,14 +79,15 @@ compiles a package into the compiled model directory `out` (`.mlmodelc`), replac
 NeuralError` loads a compiled model, or compiles a package into a temporary directory first, for `units`:
 `Units.Cpu`, `Units.Gpu` (CPU and GPU), `Units.NeuralEngine` (CPU and Neural Engine) or `Units.All`. `m.run() !
 NeuralError` runs the model on what its input buffers hold and leaves the results in its output buffers, waiting for
-it; each output is copied from Core ML's result into the model's buffer. `m.units()` is the
+it; Core ML writes each output into the model's buffer. `m.units()` is the
 setting it was loaded for; `m.release()` frees the model and its buffers. Elsewhere than macOS each fails with a
 `NeuralError` that starts `std.neural.10`. *(ADR 1451)*
 
 **std.neural.11** — A loaded model's `inputs` and `outputs` are `Feature` buffers in name order, each with the model's
 `name`, `shape` and `dt`, zeroed at load; `m.input(name)` and `m.output(name)` find one and trap on a missing name.
 `f.len()` is the element count; `f.write(xs)` stores `float`s rounded to the element type and `f.read()` returns them;
-`f.write_bytes(b)` and `f.read_bytes()` move the raw little-endian elements. A count that does not match traps.
+`f.write_bytes(b)` and `f.read_bytes()` move the raw little-endian elements; `f.copy_from(g)` copies another
+buffer's elements, such as one model's output into the next model's input. A count or type that does not match traps.
 *(ADR 1451)*
 
 ```ail rules=std.neural.10,std.neural.11 norun

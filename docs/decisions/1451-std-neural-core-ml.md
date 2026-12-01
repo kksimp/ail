@@ -41,8 +41,11 @@ weights are expanded on the CPU.
   two with block sizes per axis so a llama.cpp 4-bit block maps onto one table exactly. `compile`, `load` and
   `Model.run` reach Core ML through `objc_msgSend`, as `std.gpu` reaches Metal.
 - A loaded model's inputs and outputs are buffers it owns (`Feature`): inputs are `MLMultiArray`s over AIL-allocated
-  memory, bound once to a feature provider, so `run` sends one message; each output is copied from Core ML's result,
-  one memcpy when it is dense and row by row when the Neural Engine pads it.
+  memory, bound once to a feature provider, so `run` sends one message. Outputs are `outputBackings`: Core ML writes
+  each result into the model's buffer. Reading Core ML's own result through `dataPointer` instead converts it from the
+  Neural Engine's layout on the reading thread: the 151,936-row head took 7.5 ms that way against 3.2 ms with backings
+  (bench 5 and bench 2; the Swift timer, which never reads the result, 2.0 ms). A result not written in place is
+  copied, one memcpy when dense and row by row when padded.
 - `rms_norm` divides `x` by `max(1, max |x|)` before squaring: the Neural Engine computes in half precision, and the
   squares of a residual stream above 256 overflow it (the bench's four-layer models differed from the CPU by up to
   185 before this).
