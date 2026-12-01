@@ -1,0 +1,50 @@
+# own.val.1: `mut xs := s.xs else []` followed at once by `s.xs = none` takes the list over without a copy (#1987).
+# Any other next statement keeps the copy, so the field and the binding stay independent.
+struct S
+    a str
+    xs List[int]?
+    ys List[int]?
+
+fn put(s ref S, v int)
+    mut xs := s.xs else []
+    s.xs = none
+    xs.push(v)
+    s.xs = xs
+
+fn other_field(s ref S) int
+    mut xs := s.xs else []
+    s.ys = none
+    xs.push(99)
+    (s.xs else []).len() * 1000 + xs.len()
+
+fn not_inert(s ref S) int
+    mut xs := s.xs else []
+    s.xs = [7]
+    xs.push(98)
+    (s.xs else []).len() * 1000 + xs.len()
+
+fn reads_between(s ref S) int
+    mut xs := s.xs else []
+    n := (s.xs else []).len()
+    s.xs = none
+    xs.push(97)
+    n * 1000 + xs.len()
+
+fn local_field() int
+    mut s := S(a: "x", xs: [1, 2], ys: none)
+    mut xs := s.xs else []
+    s.xs = none
+    xs.push(3)
+    (s.xs else []).len() * 100 + xs.len()
+
+fn main()
+    s := ref S(a: "x", xs: none, ys: none)
+    for i in 0..30000
+        put(s, i)
+    print("{(s.xs else []).len()}")
+    print("{other_field(s)}")
+    print("{not_inert(s)}")
+    s.xs = [1, 2, 3]
+    print("{reads_between(s)}")
+    print("{(s.xs else []).len()}")
+    print("{local_field()}")
