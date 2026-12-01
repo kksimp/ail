@@ -161,6 +161,79 @@ fn Lower.variant_member(mut self, en str, name str, pos ast.Pos) Val?
         return unsupported(pos, "`{en}` has no variant `{name}`")
     self.new_variant(VariantRef(en: en, k: k), none, pos)
 
+## A struct field of a variant is stored in the enum object itself, its
+## slots one after another, when the struct has 1 to 8 slots, all numbers or
+## texts (mem.layout.2): the
+## object is one block, not one plus a block for the struct. A bound or
+## matched field is then the address inside the object, which a struct value
+## may be (flat lists hand out such addresses too). The number of slots, or 0
+## for a field kept as a pointer: a unique type, an empty or large struct,
+## anything that is not a struct.
+fn Lower.inline_width(self, t Ty) int
+    match t
+        Struct(n) =>
+            if uniq.types.contains(n)
+                return 0
+            slots := structs.get(n) else return 0
+            if slots.len() < 1 or slots.len() > 8
+                return 0
+            # Only a struct of numbers and texts: nothing in it is copied
+            # deeply, and its map-key shape (`I`) is a run of one-word shapes.
+            for s in slots
+                if not leaf_ty(s.ty)
+                    return 0
+            slots.len()
+        _ => 0
+
+## A number or a text.
+fn leaf_ty(t Ty) bool
+    match t
+        Int | Float | F32 | Bool | Char | Sized(_) | Str | Bytes => true
+        _ => false
+
+## The slots a field of type `t` takes in an enum object.
+fn Lower.field_words(self, t Ty) int
+    w := self.inline_width(t)
+    if w > 0
+        return w
+    1
+
+## Whether the variant index of enum `n` is kept in the object's header word
+## (bits 9 to 15, mem.layout.3) and not in a word of its own: an enum of up to
+## 128 variants. Then the fields start at word 0 and a variant without fields
+## has no payload at all.
+fn Lower.hdr_tag(self, n str) bool
+    cases := enums.get(n) else return false
+    cases.len() <= 128
+
+## The kind word `rt.obj_new` is given for variant `k` of enum `n`.
+fn Lower.enum_kind(self, n str, k int) int
+    if self.hdr_tag(n)
+        return OBJ_ENUM + k * 512
+    OBJ_ENUM
+
+## The word of an enum object where field `j` of a variant with `fields` starts
+## (word 0 is the variant index, unless it is in the header).
+fn Lower.field_word(self, n str, fields List[Slot], j int) int
+    mut w := if self.hdr_tag(n) then 0 else 1
+    for k in 0..j
+        w += self.field_words(fields[k].ty)
+    w
+
+## Field `j` of the variant with `fields` in enum object `obj`: the word, or
+## the address of the in-place struct.
+fn Lower.enum_field(mut self, obj int, n str, fields List[Slot], j int) int
+    ft := fields[j].ty
+    w := self.field_word(n, fields, j)
+    if self.inline_width(ft) > 0
+        return self.at_word(obj, w, ft)
+    load(obj, w, ft)
+
+## The address of word `w` of `obj`, as a value of type `t`.
+fn Lower.at_word(mut self, obj int, w int, t Ty) int
+    raw := op("copy", [obj], Ty.Int)
+    op("copy", [op("add", [raw, konst(8 * w, Ty.Int)], Ty.Int)], t)
+
 ## Build variant `v`; `args` is `none` for a bare `V` or `E.V`.
 fn Lower.new_variant(mut self, v VariantRef, args List[ast.Arg]?, pos ast.Pos) Val?
     t := Ty.Enum(v.en)
@@ -188,16 +261,46 @@ fn Lower.new_variant(mut self, v VariantRef, args List[ast.Arg]?, pos ast.Pos) V
             return unsupported(expr_pos(a[k].value), "too many arguments for `{c.name}(...)`")
         ft := c.fields[at].ty
         x := lower_value(a[k].value, ft)?
-        vs[at] = copy_if_place(a[k].value, Val(id: convert(x, ft, expr_pos(a[k].value)), ty: ft))
+        id := convert(x, ft, expr_pos(a[k].value))
+        # An in-place struct's slots are copied into the object, so a struct
+        # with nothing to copy deeply needs no copy of its own first.
+        if self.inline_width(ft) > 0 and self.slots_plain(ft)
+            vs[at] = id
+        else
+            vs[at] = copy_if_place(a[k].value, Val(id: id, ty: ft))
     self.build_variant(v, vs)
+
+## Whether no field of struct type `t` needs a deep copy (a number, text, enum).
+fn Lower.slots_plain(self, t Ty) bool
+    sn := struct_name(t) else return false
+    for s in structs[sn]
+        if needs_copy(s.ty)
+            return false
+    true
 
 ## A new object of variant `v` with field values `vs`.
 fn Lower.build_variant(mut self, v VariantRef, vs List[int]) Val
     t := Ty.Enum(v.en)
-    obj := call("rt.obj_new", [konst(8 * (vs.len() + 1), Ty.Int), konst(OBJ_ENUM, Ty.Int)], t)
-    store(obj, 0, konst(v.k, Ty.Int))
+    fields := enums[v.en][v.k].fields
+    obj := call(
+        "rt.obj_new",
+        [
+            konst(8 * self.field_word(v.en, fields, fields.len()), Ty.Int),
+            konst(self.enum_kind(v.en, v.k), Ty.Int),
+        ],
+        t,
+    )
+    if not self.hdr_tag(v.en)
+        store(obj, 0, konst(v.k, Ty.Int))
     for k in 0..vs.len()
-        store(obj, k + 1, vs[k])
+        w := self.field_word(v.en, fields, k)
+        if self.inline_width(fields[k].ty) > 0
+            sn := struct_name(fields[k].ty) else ""
+            sl := structs[sn]
+            for s in 0..sl.len()
+                store(obj, w + s, load(vs[k], s, sl[s].ty))
+        else
+            store(obj, w, vs[k])
     Val(id: obj, ty: t)
 
 ## The global slot of the shared object of a variant without fields.
@@ -213,6 +316,9 @@ fn Lower.singleton(mut self, v VariantRef) int
 fn Lower.tag_of(mut self, n str, x int) int
     if self.is_flat(n)
         return x
+    if self.hdr_tag(n)
+        h := load(x, -1, Ty.Int)
+        return op("band", [op("shr", [h, konst(9, Ty.Int)], Ty.Int), konst(127, Ty.Int)], Ty.Int)
     load(x, 0, Ty.Int)
 
 ## `a == b` or `a != b` on enums: the indexes for an enum without fields
@@ -244,9 +350,9 @@ fn Lower.enum_compare(mut self, o ast.BinOp, a Val, b Val, pos ast.Pos) Val
         return Val(id: op(name, [self.tag_of(n, a.id), konst(k, Ty.Int)], Ty.Bool), ty: Ty.Bool)
     if k := self.singleton_tag(a.id)
         return Val(id: op(name, [self.tag_of(n, b.id), konst(k, Ty.Int)], Ty.Bool), ty: Ty.Bool)
-    if k := self.built_tag(b.id)
+    if k := self.built_tag(n, b.id)
         return self.variant_eq(name, a.id, b.id, VariantRef(en: n, k: k), pos)
-    if k := self.built_tag(a.id)
+    if k := self.built_tag(n, a.id)
         return self.variant_eq(name, b.id, a.id, VariantRef(en: n, k: k), pos)
     mut seen := Set[str]()
     if not self.comparable(a.ty, pos, n, mut seen)
@@ -320,24 +426,28 @@ fn Lower.singleton_tag(self, v int) int?
 
 ## The variant index of value `v` of the current function when it is a
 ## variant object built in it (`rt.obj_new` of kind 5, then its index).
-fn Lower.built_tag(self, v int) int?
+fn Lower.built_tag(self, n str, v int) int?
     mut def := Map[int, Inst]()
     mut tag := -1
     for blk in blocks
         for i in blk.insts
             if i.dst >= 0
                 def[i.dst] = i
+    nw := def.get(v)?
+    if nw.op != "call" or nw.name != "rt.obj_new"
+        return none
+    kind := def.get(nw.arg(1))?
+    if kind.op != "const" or kind.imm.bit_and(255) != OBJ_ENUM
+        return none
+    if self.hdr_tag(n)
+        return kind.imm / 512
     for blk in blocks
         for i in blk.insts
             if i.op == "store" and i.imm == 0 and i.arg(0) == v
                 if c := def.get(i.arg(1))
                     if c.op == "const"
                         tag = c.imm
-    nw := def.get(v)?
-    if nw.op != "call" or nw.name != "rt.obj_new" or tag < 0
-        return none
-    kind := def.get(nw.arg(1))?
-    if kind.op != "const" or kind.imm != OBJ_ENUM
+    if tag < 0
         return none
     tag
 
@@ -366,7 +476,7 @@ fn Lower.variant_eq(mut self, name str, a int, b int, v VariantRef, pos ast.Pos)
     cur = body
     for j in 0..fields.len()
         ft := fields[j].ty
-        e := self.field_eq(ft, load(a, j + 1, ft), load(b, j + 1, ft))
+        e := self.field_eq(ft, self.enum_field(a, n, fields, j), self.enum_field(b, n, fields, j))
         next := new_block()
         branch(e, next, [], join, [konst(0, Ty.Bool)])
         seal(next)
@@ -503,8 +613,8 @@ fn Lower.gen_eq(mut self, fkey str, n str)
     else
         branch(op("eq", [a, b], Ty.Bool), yes, [], diff, [])
     cur = diff
-    ta := load(a, 0, Ty.Int)
-    tb := load(b, 0, Ty.Int)
+    ta := self.tag_of(n, a)
+    tb := self.tag_of(n, b)
     same := new_block()
     branch(op("eq", [ta, tb], Ty.Bool), same, [], no, [])
     cur = same
@@ -519,8 +629,8 @@ fn Lower.gen_eq(mut self, fkey str, n str)
         cur = this
         for j in 0..c.fields.len()
             ft := c.fields[j].ty
-            x := load(a, j + 1, ft)
-            y := load(b, j + 1, ft)
+            x := self.enum_field(a, n, c.fields, j)
+            y := self.enum_field(b, n, c.fields, j)
             e := self.field_eq(ft, x, y)
             next := new_block()
             branch(e, next, [], no, [])
@@ -680,8 +790,16 @@ fn Lower.gen_init_enums(mut self)
     begin_fn("init.enums", Ty.Unit, [])
     for v in singletons
         t := Ty.Enum(v.en)
-        obj := call("rt.obj_new", [konst(8, Ty.Int), konst(OBJ_ENUM, Ty.Int)], t)
-        store(obj, 0, konst(v.k, Ty.Int))
+        obj := call(
+            "rt.obj_new",
+            [
+                konst(if self.hdr_tag(v.en) then 0 else 8, Ty.Int),
+                konst(self.enum_kind(v.en, v.k), Ty.Int),
+            ],
+            t,
+        )
+        if not self.hdr_tag(v.en)
+            store(obj, 0, konst(v.k, Ty.Int))
         slot := globals["enum:{v.en}.{enums[v.en][v.k].name}"].slot
         store(global_addr(slot), 0, obj)
     finish(return_of(-1))

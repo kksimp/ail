@@ -1050,6 +1050,7 @@ SHOWN_STD_AIL := [
     "std.stats.",
     "std.throttle.",
     "std.pick.",
+    "std.font.",
     "std.tar.",
     "std.term.",
     "std.net.imap.",
@@ -1090,16 +1091,16 @@ fn Lower.default_error_text(mut self, key str, v Val) int?
     if cases := enums.get(key)
         return self.default_enum_text(key, cases, v)
     slots := structs.get(key) else return none
-    self.fields_text("{shown_type(shown_key(key))}(", slots, v.id, 0)
+    self.fields_text("{shown_type(shown_key(key))}(", slots, v.id, "")
 
-## `head` then each of `slots` read from `obj` (the first at slot `skip`),
+## `head` then each of `slots` read from `obj` (a variant of enum `en`, or a struct when `en` is ""),
 ## as `name: value` pairs, then `)`.
-fn Lower.fields_text(mut self, head str, slots List[Slot], obj int, skip int) int?
+fn Lower.fields_text(mut self, head str, slots List[Slot], obj int, en str) int?
     mut acc := str_value(head)
     for k in 0..slots.len()
         piece := str_value("{if k > 0 then ", " else ""}{slots[k].name}: ")
         acc = call("rt.str_cat", [acc, piece], Ty.Str)
-        f := load(obj, k + skip, slots[k].ty)
+        f := if en != "" then self.enum_field(obj, en, slots, k) else load(obj, k, slots[k].ty)
         text := match slots[k].ty
             Sized(kk) => call(if kk == "u64" then "rt.fmt_u64" else "rt.fmt_int", [f], Ty.Str)
             Int => call("rt.fmt_int", [f], Ty.Str)
@@ -1128,7 +1129,7 @@ fn Lower.nested_text(mut self, key str, obj int) int
     slots := structs.get(key) else return -1
     if err_msgs.contains(key) or sigs.contains("{key}.to_str")
         return -1
-    self.fields_text("{shown_type(shown_key(key))}(", slots, obj, 0) else -1
+    self.fields_text("{shown_type(shown_key(key))}(", slots, obj, "") else -1
 
 ## The default text of an enum value: a chain of tests on the variant index.
 fn Lower.default_enum_text(mut self, key str, cases List[Case], v Val) int?
@@ -1146,7 +1147,7 @@ fn Lower.default_enum_text(mut self, key str, cases List[Case], v Val) int?
             seal(no)
             cur = yes
         text := if cases[k].fields.len()
-            == 0 then str_value("{shown_type(shown_key(key))}.{cases[k].name}") else (self.fields_text("{shown_type(shown_key(key))}.{cases[k].name}(", cases[k].fields, v.id, 1) else return none)
+            == 0 then str_value("{shown_type(shown_key(key))}.{cases[k].name}") else (self.fields_text("{shown_type(shown_key(key))}.{cases[k].name}(", cases[k].fields, v.id, key) else return none)
         jump(join, [text])
         if no >= 0
             cur = no

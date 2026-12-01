@@ -23,8 +23,13 @@ calls it by name.
    within 2^15, so with 32 <= n <= 2^40 every partial sum stays within 2^55 of the start value, and a start
    value within +-2^62 can neither overflow on the way nor at the end. When a guard fails the original loop runs
    and traps where it always did.
-3. The pass is `compiler/mir/vecbdot.ail`, one call in `inline.ail`; `rt.bytes_dot` is now a runtime root.
-   `AIL_OPT_OFF=vbdot` keeps the loop.
+3. Two more forms take the same guards: `u8` times `u8` and a plain sum of `u8` reads. They call `rt.bytes_dot_u8u8`
+   and `rt.bytes_sum_u8` (compiler/rt/native/bsum.ail), whose blocks of 32 are two small kernels, `rt.vec_dot_u8u8`
+   (zero-extend, `vpmaddwd`; `ushll` and `umlal` on ARM64) and `rt.vec_sum_u8` (`vpsadbw`; `uaddlp` and `uadalp`),
+   in compiler/x64/kernels_bsum.ail and compiler/a64/kernels_bsum.ail. A `u8` sum has no bound problem at all.
+4. The pass is `compiler/mir/vecbdot.ail`, one call in `inline.ail`; `rt.bytes_dot` is now a runtime root.
+   `AIL_OPT_OFF=vbdot` keeps the loop. A taken loop jumps into its own header with the counter at the bound, so the
+   loop's exit edge gives every use after it the final values.
 
 ## Rejected alternatives
 

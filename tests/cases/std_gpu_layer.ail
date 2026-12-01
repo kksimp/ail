@@ -89,6 +89,7 @@ struct Planes32
     x2 gpu.Buffer
     sx gpu.Buffer
     xs gpu.Buffer
+    cx gpu.Buffer
 
 fn Planes32.make(dev gpu.Device, cols int, groups int) Planes32 ! gpu.GpuError
     Planes32(
@@ -97,6 +98,7 @@ fn Planes32.make(dev gpu.Device, cols int, groups int) Planes32 ! gpu.GpuError
         x2: dev.buffer(cols)?,
         sx: dev.buffer(4 * groups)?,
         xs: dev.buffer(4 * groups)?,
+        cx: dev.buffer(4 * groups)?,
     )
 
 ## The planes of `o` hold the digits of `self.xt` (4 lanes: plane p of column c is byte (c / 4) * 16 + c % 4 + 4 * p).
@@ -406,7 +408,22 @@ fn main() ! gpu.GpuError
     dev.run_all([
         o32.rms(xr, wr, yr, fcols, eps, 0),
         k32.pack(yr, a1.xt, a1.sx, a1.xs, fcols, fgroup),
-        k32.rms_pack(xr, wr, a2.x0, a2.x1, a2.x2, a2.sx, a2.xs, fcols, eps, 0, fgroup, 3),
+        k32.rms_pack(
+            xr,
+            wr,
+            a2.x0,
+            a2.x1,
+            a2.x2,
+            a2.sx,
+            a2.xs,
+            a2.cx,
+            fcols,
+            eps,
+            0,
+            fgroup,
+            3,
+            7.5.to_f32(),
+        ),
     ])?
     a1.same(a2, fcols, fgroups, "rms_pack")
     gub := dev.buffer(4 * 2 * fcols)?
@@ -416,18 +433,55 @@ fn main() ! gpu.GpuError
     dev.run_all([
         k32.swiglu_at(gub, yr, fcols),
         k32.pack(yr, b1.xt, b1.sx, b1.xs, fcols, fgroup),
-        k32.swiglu_pack(gub, b2.x0, b2.x1, b2.x2, b2.sx, b2.xs, fcols, fgroup, 3),
+        k32.swiglu_pack(
+            gub,
+            b2.x0,
+            b2.x1,
+            b2.x2,
+            b2.sx,
+            b2.xs,
+            b2.cx,
+            fcols,
+            fgroup,
+            3,
+            7.5.to_f32(),
+        ),
     ])?
     b1.same(b2, fcols, fgroups, "swiglu_pack")
     # one digit: every byte of a group is a digit from -127 to 127, and the largest magnitude is 127
     c1 := Planes32.make(dev, fcols, fgroups)?
-    dev.run_all([k32.swiglu_pack(gub, c1.x0, c1.x0, c1.x0, c1.sx, c1.xs, fcols, fgroup, 1)])?
+    dev.run_all([k32.swiglu_pack(
+        gub,
+        c1.x0,
+        c1.x0,
+        c1.x0,
+        c1.sx,
+        c1.xs,
+        c1.cx,
+        fcols,
+        fgroup,
+        1,
+        7.5.to_f32(),
+    )])?
     one_digit := buf_bytes(c1.x0, fcols)
     mut top := 0
     for i in 0..fgroup
         d := one_digit.i8(i).abs()
         top = top.max(d)
     assert(top == 127, "one-digit packing: the largest digit is {top}")
+    # the rounding correction (std.gpu.44): cx[g] = mid * (xs[g] - sx[g] * the group's digit sum), in f32
+    c_sx := c1.sx.read_f32(fgroups)
+    c_xs := c1.xs.read_f32(fgroups)
+    c_cx := c1.cx.read_f32(fgroups)
+    for g in 0..fgroups
+        mut si := 0
+        for j in 0..fgroup
+            si += one_digit.i8(g * fgroup + j)
+        want := 7.5.to_f32() * (c_xs[g].to_f32() - c_sx[g].to_f32() * si.to_f32())
+        assert(
+            c_cx[g].to_f32() == want,
+            "one-digit packing: the correction of group {g} is {c_cx[g]}, not {want}",
+        )
     frows := 3
     sums := dev.buffer(4 * frows * fgroups * 4)?
     sums.write_i32([
@@ -487,12 +541,14 @@ fn main() ! gpu.GpuError
         d2.x2,
         d2.sx,
         d2.xs,
+        d2.cx,
         apos,
         ah,
         ahd,
         apos,
         32,
         3,
+        7.5.to_f32(),
     )
     dev.run_all(fused)?
     d1.same(d2, ah * ahd, 2, "attn_sum_pack")
@@ -502,7 +558,22 @@ fn main() ! gpu.GpuError
     dev.run_all([
         o32.rms(xr, wr, yr, fcols, eps, 1),
         k32.pack(yr, a3.xt, a3.sx, a3.xs, fcols, fgroup),
-        k32.rms_pack(xr, wr, a4.x0, a4.x1, a4.x2, a4.sx, a4.xs, fcols, eps, 1, fgroup, 3),
+        k32.rms_pack(
+            xr,
+            wr,
+            a4.x0,
+            a4.x1,
+            a4.x2,
+            a4.sx,
+            a4.xs,
+            a4.cx,
+            fcols,
+            eps,
+            1,
+            fgroup,
+            3,
+            7.5.to_f32(),
+        ),
     ])?
     a3.same(a4, fcols, fgroups, "rms_pack mode 1")
     # rope_qkv: q rotated in place, the rotated key and the value appended as halves

@@ -28,7 +28,7 @@ fn Lower.nested_test(mut self, p ast.Pattern, s Val, tag int, yes int, no int) b
             cur = mid
             for j in 0..subs.len()
                 ft := fields[j].ty
-                f := Val(id: load(s.id, j + 1, ft), ty: ft)
+                f := Val(id: self.enum_field(s.id, n, fields, j), ty: ft)
                 last := j == subs.len() - 1
                 next := if last then yes else new_block()
                 if not elem_test(subs[j], f, next, no)
@@ -52,7 +52,7 @@ fn Lower.nested_bind(mut self, p ast.Pattern, s Val)
             for j in 0..subs.len()
                 if j < fields.len()
                     ft := fields[j].ty
-                    bind_elem(subs[j], Val(id: load(s.id, j + 1, ft), ty: ft))
+                    bind_elem(subs[j], Val(id: self.enum_field(s.id, n, fields, j), ty: ft))
         _ => return
 
 ## The fields a pattern with field names (expr.match.14) reads from `s`:
@@ -60,13 +60,21 @@ fn Lower.nested_bind(mut self, p ast.Pattern, s Val)
 struct FieldRead
     slots List[int]
     tys List[Ty]
+    inl List[bool]
+
+## Read `j` of `reads` from `obj`: the word, or the address of an in-place struct.
+fn Lower.read_slot(mut self, obj int, reads FieldRead, j int) int
+    if reads.inl[j]
+        return self.at_word(obj, reads.slots[j], reads.tys[j])
+    load(obj, reads.slots[j], reads.tys[j])
 
 ## The slots of `labels` in struct `s`, or in its variant `name` (after the
 ## variant index, so one more); none after a problem.
 fn Lower.label_reads(mut self, s Val, name str, labels List[str], pos ast.Pos) FieldRead?
-    mut out := FieldRead(slots: [], tys: [])
+    mut out := FieldRead(slots: [], tys: [], inl: [])
     mut fields := List[Slot]()
     mut base := 0
+    mut en_name := ""
     if sn := struct_name(s.ty)
         fields = structs.get(sn) else []
     else
@@ -79,6 +87,7 @@ fn Lower.label_reads(mut self, s Val, name str, labels List[str], pos ast.Pos) F
             return none
         fields = enums[n][k].fields
         base = 1
+        en_name = n
     for lab in labels
         mut slot := -1
         for j in 0..fields.len()
@@ -87,7 +96,12 @@ fn Lower.label_reads(mut self, s Val, name str, labels List[str], pos ast.Pos) F
         if slot < 0
             problem(pos, "`{name}` has no field `{lab}`")
             return none
-        out.slots.push(slot + base)
+        if base == 1
+            out.slots.push(self.field_word(en_name, fields, slot))
+            out.inl.push(self.inline_width(fields[slot].ty) > 0)
+        else
+            out.slots.push(slot)
+            out.inl.push(false)
         out.tys.push(fields[slot].ty)
     out
 
@@ -115,7 +129,7 @@ fn Lower.labeled_test(mut self, p ast.Pattern, s Val, tag int, yes int, no int) 
                 return true
             for j in 0..subs.len()
                 ft := reads.tys[j]
-                f := Val(id: load(s.id, reads.slots[j], ft), ty: ft)
+                f := Val(id: self.read_slot(s.id, reads, j), ty: ft)
                 last := j == subs.len() - 1
                 next := if last then yes else new_block()
                 if not elem_test(subs[j], f, next, no)
@@ -133,7 +147,7 @@ fn Lower.labeled_bind(mut self, p ast.Pattern, s Val)
             reads := self.label_reads(s, name, labels, ppos) else return
             for j in 0..subs.len()
                 ft := reads.tys[j]
-                bind_elem(subs[j], Val(id: load(s.id, reads.slots[j], ft), ty: ft))
+                bind_elem(subs[j], Val(id: self.read_slot(s.id, reads, j), ty: ft))
         _ => return
 
 ## `Point(x, y)` on a struct (expr.match.14): each name binds the field of
