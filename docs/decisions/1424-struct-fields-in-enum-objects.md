@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer's standing goal of memory closer to C with no speed loss. No syntax and no new setting
 - **Topic:** Native enum layout
 - **Spec rules:** [mem.layout.2](../spec/06-memory.md)
-- **Amends:** [ADR 0602](0602-enums-in-the-native-subset.md) (enum objects)
+- **Amends:** [ADR 0602](0602-native-enum-layout.md) (enum objects)
 - **Issue:** #1907 item 2
 
 ## Context
