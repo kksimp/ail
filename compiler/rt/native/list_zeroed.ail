@@ -8,6 +8,19 @@ fn list_zeroed(n int, size int) List[int]
     store64(p, 0)
     store64(p + 8, c)
     store64(p + 16, 0)
-    store64(p + 16, alloc_z(size * c, KIND_ATOMIC, 1))
+    d := alloc_z(size * c, KIND_ATOMIC, 1)
+    touch_pages(d, size * c)
+    store64(p + 16, d)
     store64(p, if n < 1 then 0 else n)
     list_at(p)
+
+## A large block's fresh pages are zero from the kernel and fault in on first
+## touch. Left to the workers that first use them, those faults contend on the
+## address space lock (sys time up 4x at 3-4 threads, #1818), so the allocating
+## task takes them here, in order, as the push loop this replaces did.
+fn touch_pages(d int, n int)
+    if n >= 262144
+        mut i := 0
+        while i < n
+            store64(d + i, 0)
+            i += 4096
