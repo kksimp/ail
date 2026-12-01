@@ -42,3 +42,5 @@ under qemu (`bytes_block4`, `bytes_block_q`, `bytes_qdot`, `kernel_keeps_floats`
 M2 bench (`mac-prefetch-bench.sh`, GB/s resident / from memory): none 38.8 / 38.6 (best), 1 K 38.6 / 38.4, 2 K 37.3 / 36.9, 4 K 37.0 / 37.1,
 8 K 35.5 / 35.1, 16 K 37.3 / 28.2. The M2's hardware prefetcher already follows the linear read, so the ARM64 kernels do not prefetch
 (`PF_ON := false`, the encoder `Asm.lprfm` stays). x86-64 keeps 4,096. The distance is per target after all: one constant per target.
+
+The fused and lanes kernels of ADR 1437 prefetch 16 K ahead on x86-64 ([ADR 1439](1439-attention-kernels-and-fused-prefetch.md)); the one-token kernels keep 4,096.
