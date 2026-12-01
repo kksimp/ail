@@ -158,7 +158,10 @@ fn rope(mut p neural.Program, x neural.Val, cos neural.Val, sin neural.Val) neur
 ## grouped-query attention (12 query heads over 2 key/value heads of 128) against a key/value cache of `ctx` positions
 ## kept in the model's states, the output product, and the SiLU MLP. Inputs: `x` (the hidden state), `pos` (the
 ## token's position, where its key and value are written), `cos` and `sin`, and `mask` (0 up to `pos`, -30,000 after).
-fn decoder_program(kind str, layers int, ctx int) neural.Program
+## `mode` is how attention is written: `m` with `matmul`, `t` the same with the keys kept transposed, `e` with broadcast
+## multiplies and sums; `s` writes the cache and does not read it, `0` has no cache and no attention (the cost of
+## each part, by difference).
+fn decoder_program(kind str, layers int, ctx int, mode str) neural.Program
     mut r := Rng(s: 5)
     mut p := neural.program()
     x := p.input("x", [1, H, 1, 1])
@@ -169,6 +172,8 @@ fn decoder_program(kind str, layers int, ctx int) neural.Program
     zero := p.int_tensor([0])
     b := p.concat([zero, pos, zero], 0)
     e := p.concat([p.int_tensor([KVH]), p.add(pos, p.int_tensor([1])), p.int_tensor([HD])], 0)
+    bt := p.concat([zero, zero, pos], 0)
+    et := p.concat([p.int_tensor([KVH, HD]), p.add(pos, p.int_tensor([1]))], 0)
     scale := p.scalar(1.0 / HD.to_float().sqrt(), neural.DType.F16)
     mut h := x
     for l in 0..layers
@@ -184,14 +189,44 @@ fn decoder_program(kind str, layers int, ctx int) neural.Program
         )
         qh := rope(mut p, p.reshape(q, [KVH, NH / KVH, HD]), cos, sin)
         kh := rope(mut p, p.reshape(k, [KVH, 1, HD]), cos, sin)
-        kc := p.state("k{l}", [KVH, ctx, HD])
-        vc := p.state("v{l}", [KVH, ctx, HD])
-        ks := p.slice_update(p.read_state(kc), kh, b, e)
-        vs := p.slice_update(p.read_state(vc), p.reshape(v, [KVH, 1, HD]), b, e)
-        p.write_state(kc, ks)
-        p.write_state(vc, vs)
-        att := p.softmax(p.add(p.mul(p.matmul(qh, ks, false, true), scale), mask), -1)
-        a := p.reshape(p.matmul(att, vs, false, false), [1, H, 1, 1])
+        vh := p.reshape(v, [KVH, 1, HD])
+        mut a := q
+        if mode != "0"
+            vc := p.state("v{l}", [KVH, ctx, HD])
+            vs := p.slice_update(p.read_state(vc), vh, b, e)
+            p.write_state(vc, vs)
+            mut scores := qh
+            if mode == "t"
+                # keys kept transposed, [KVH, HD, ctx]: the scores are a plain product
+                kc := p.state("k{l}", [KVH, HD, ctx])
+                ks := p.slice_update(p.read_state(kc), p.transpose(kh, [0, 2, 1]), bt, et)
+                p.write_state(kc, ks)
+                scores = p.matmul(qh, ks, false, false)
+            else
+                kc := p.state("k{l}", [KVH, ctx, HD])
+                ks := p.slice_update(p.read_state(kc), kh, b, e)
+                p.write_state(kc, ks)
+                if mode == "e"
+                    # products as broadcast multiplies and sums: [KVH, 6, 1, HD] * [KVH, 1, ctx, HD]
+                    qq := p.reshape(qh, [KVH, NH / KVH, 1, HD])
+                    sc := p.reduce_sum(p.mul(qq, p.reshape(ks, [KVH, 1, ctx, HD])), [3])
+                    scores = p.reshape(sc, [KVH, NH / KVH, ctx])
+                elif mode != "s"
+                    scores = p.matmul(qh, ks, false, true)
+            if mode == "s"
+                # the cache is written but not read: what the state costs alone
+                a = p.add(q, p.reduce_mean(
+                    p.reshape(p.reduce_mean(vs, [1]), [1, KVH * HD, 1, 1]),
+                    [1],
+                ))
+            else
+                att := p.softmax(p.add(p.mul(scores, scale), mask), -1)
+                if mode == "e"
+                    w := p.reshape(att, [KVH, NH / KVH, ctx, 1])
+                    o := p.reduce_sum(p.mul(w, p.reshape(vs, [KVH, 1, ctx, HD])), [2])
+                    a = p.reshape(o, [1, H, 1, 1])
+                else
+                    a = p.reshape(p.matmul(att, vs, false, false), [1, H, 1, 1])
         h = p.add(h, p.conv(a, weight(mut p, mut r, kind, H, H)))
         n2 := p.rms_norm(h, vec(mut p, mut r, H, 1.0), 1, 0.000001)
         gate := p.conv(n2, weight(mut p, mut r, kind, I, H))
@@ -207,20 +242,32 @@ fn half_bytes(xs List[float]) bytes
         b.push_f16_le(x)
     bytes.from_list(b)
 
-## A whole decode, decode_KIND_cL[_xCTX]: 28 layers as 28 / L chunk models of L layers (each loaded from the same
-## package, so they share weight files but not states) and the argmax head, token after token, the hidden state handed
-## from model to model with `copy_from`. Prints the median ms a token and the share of it spent in `run`.
-fn run_decode(dir str, c str, secs float) ! neural.NeuralError
+## The kind, layers a chunk, context and attention mode of a decode case.
+fn decode_spec(c str)(str, int, int, str)
     parts := c.split("_")
     kind := parts[1]
     per := parts[2].slice(1).to_int() else 4
-    ctx := if parts.len() > 3 then (parts[3].slice(1).to_int() else 1024) else 1024
+    mut ctx := 1024
+    mut mode := "m"
+    for o in parts.slice(3)
+        if o.starts_with("x")
+            ctx = o.slice(1).to_int() else 1024
+        elif o.starts_with("a")
+            mode = o.slice(1)
+    (kind, per, ctx, mode)
+
+## A whole decode, decode_KIND_cL[_xCTX][_aMODE] (MODE as for `decoder_program`, default `m`): 28 layers as 28 / L
+## chunk models of L layers (each loaded from the same package, so they share weight files but not states) and the
+## argmax head, token after token, the hidden state handed
+## from model to model with `copy_from`. Prints the median ms a token and the share of it spent in `run`.
+fn run_decode(dir str, c str, secs float) ! neural.NeuralError
+    kind, per, ctx, mode := decode_spec(c)
     if LAYERS % per != 0
         print("== {c}: {per} does not divide {LAYERS}")
         return
     t0 := time.mono_ns()
     pkg := "{dir}/{c}.mlpackage"
-    dp := decoder_program(kind, per, ctx)
+    dp := decoder_program(kind, per, ctx, mode)
     dp.save(pkg)?
     t1 := time.mono_ns()
     neural.compile(pkg, "{dir}/{c}.mlmodelc")?
@@ -307,7 +354,8 @@ fn run_decode(dir str, c str, secs float) ! neural.NeuralError
     med := ts[ts.len() / 2].to_float() / 1000000.0
     share := if total > 0 then 100 * in_run / total else 0
     print("  {ts.len() + 3} tokens: median {med:.3} ms a token ({(1000.0 / med):.1} tokens/s), best {ts[0].to_float() / 1000000.0:.3} ms, {share}% in run; last tokens {toks.slice(toks.len() - 4)}")
-    print("  first chunk against the CPU over 8 tokens: max diff {worst:.4}, max |y| {big:.2}")
+    if cpus.len() > 0
+        print("  first chunk against the CPU over 8 tokens: max diff {worst:.4}, max |y| {big:.2}")
     for m in cpus
         m.release()
     for m in ms
@@ -392,7 +440,7 @@ fn main() ! neural.NeuralError
         return
     dir := args[0]
     secs := if args.len() > 1 then (args[1].to_float() else 2.0) else 2.0
-    all := "up_q4c,head_q4c,headarg_q4c,layer4_q4c,layer4_pal4g,decode_q4c_c4,decode_q4c_c7,decode_q4c_c14,decode_q4c_c28,decode_pal4g_c7,decode_q4c_c7_x4096"
+    all := "headarg_q4c,decode_q4c_c7_a0,decode_q4c_c7_as,decode_q4c_c7_am,decode_q4c_c7_at,decode_q4c_c7_ae,decode_q4c_c14_at,decode_q4c_c7_x4096_am,decode_q4c_c7_x4096_at,decode_q4c_c7_x4096_ae"
     cases := (if args.len() > 2 then args[2] else all).split(",")
     here := neural.available()
     if not here
@@ -405,7 +453,8 @@ fn main() ! neural.NeuralError
                 run_decode(dir, c, secs) else e
                     print("== {c}: {e}")
             else
-                dp := decoder_program(c.split("_")[1], 4, 1024)
+                kind, per, ctx, mode := decode_spec(c)
+                dp := decoder_program(kind, per, ctx, mode)
                 dp.save("{dir}/{c}.mlpackage") else e
                     print("== {c}: {e}")
                 print("== {c}: written")

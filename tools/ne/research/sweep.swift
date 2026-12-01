@@ -1,6 +1,7 @@
 // Neural Engine research for kksimp/ail#1956 (measurement only, not part of the toolchain): for one compiled Core ML
 // model and one compute-unit setting, where MLComputePlan says each op runs, the load time, the time of a prediction,
 // and how far the output is from the CPU-only output. usage: sweep MODEL.mlmodelc UNITS(cpu|gpu|ne|all) SECONDS [REF.bin]
+// With `plan` for SECONDS: only the plan, one line per operator kind and unit (for models with other inputs or states).
 // Writes the output as raw fp16 to MODEL.UNITS.bin so a later run can compare against the CPU's.
 import CoreML
 import Foundation
@@ -23,6 +24,8 @@ func planLine() async -> String {
             let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)
             guard case let .program(program) = plan.modelStructure, let main = program.functions["main"] else { return "plan: not a program" }
             var count: [String: Int] = [:]
+            var kinds: [String: Int] = [:]
+            var kcost: [String: Double] = [:]
             var cost: [String: Double] = [:]
             func walk(_ ops: [MLModelStructure.Program.Operation]) {
                 for op in ops {
@@ -37,11 +40,18 @@ func planLine() async -> String {
                     }
                     if op.operatorName.hasPrefix("const") { dev = "const" }
                     count[dev, default: 0] += 1
+                    if dev != "const" {
+                        kinds["\(op.operatorName)@\(dev)", default: 0] += 1
+                        kcost["\(op.operatorName)@\(dev)", default: 0] += plan.estimatedCost(of: op)?.weight ?? 0
+                    }
                     cost[dev, default: 0] += plan.estimatedCost(of: op)?.weight ?? 0
                     for b in op.blocks { walk(b.operations) }
                 }
             }
             walk(main.block.operations)
+            if args[3] == "plan" {
+                return "plan by op: " + kinds.keys.sorted().map { "\($0)=\(kinds[$0]!)/\(String(format: "%.1f", 100 * kcost[$0]!))%" }.joined(separator: " ")
+            }
             return "plan: " + count.keys.sorted().map { "\($0)=\(count[$0]!) ops/\(String(format: "%.0f", 100 * cost[$0]!))%" }.joined(separator: " ")
         } catch { return "plan: failed \(error)" }
     }
@@ -52,6 +62,10 @@ let sem = DispatchSemaphore(value: 0)
 var planText = ""
 Task { planText = await planLine(); sem.signal() }
 sem.wait()
+if args[3] == "plan" {
+    print("\(name) units=\(units) \(planText)")
+    exit(0)
+}
 
 let t0 = Date()
 let model = try MLModel(contentsOf: url, configuration: cfg)
