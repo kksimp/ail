@@ -38,6 +38,10 @@ The float form is 22% faster than one digit with an error 20 times smaller, and 
 It reads the weights at about 42 GB/s overall, so the memory floor (7.7 ms at 100 GB/s) is not yet reached. Top-token agreement on real
 prompts is not measured here (the model path is ail-llm's).
 
+## Shapes and half-precision activations (2026-12-01)
+
+The sweep of `tools/gpu/layer/gemvbench.ail` (rows a SIMD group, SIMD groups, loads in flight) gave, in GB/s: head 69 (4 rows, 4 groups), gate+up 58 (4, 1), down 62 (2, 2), qkv 37 (1, 8); two chunks of loads in flight were 20 to 30% slower and 8 rows the slowest. `planes` -1 reads the activations as halves, a whole 64-column group a lane (the product lane's kernel, which reached 81 GB/s on the head): 19.14 ms a token against 20.22 with f32 activations, the same token, and stage errors up to 5.6e-4, larger than the f32 mode's and than the one-digit mode's 6e-5 final error was, so it stays opt-in until a real model's top-token agreement is measured.
+
 ## Rejected alternatives
 
 - A `half` accumulate: the sums of 1536 to 8960 products lose digits; `f16` stays an option for the activations later.
