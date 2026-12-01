@@ -7,12 +7,12 @@
 // `simd_sum` adds the lanes), so its bits are not the CPU reference's and may differ between GPU families. The exact integer modes
 // stay as the options that give those bits.
 //
-// Layout (type.bytes.24): a row has `rb` bytes; the group `g` of `gb` bytes at `g * gb` holds `2 * gb` columns, the low nibbles
-// of its bytes the first `gb` columns of the group and the high nibbles the next `gb`. Weight = scale * nibble + bias, with the
+// Layout (MLX): a row has `rb` bytes; the group `g` of `gb` bytes at `g * gb` holds `2 * gb` consecutive columns, byte `j` of the
+// group the column `2 * j` in its low nibble and `2 * j + 1` in its high one. (The integer kernels read the same bytes against
+// activations the packing has put even columns first; here the activations stay in column order.) Weight = scale * nibble + bias, with the
 // half-precision (`sfmt` 0) or bfloat16 (`sfmt` 1) scale and bias of (row, group) at `row * groups + g`.
 //
-// Work: a SIMD group of 32 threads makes `GEMV_RPS` rows; a thread takes 16-byte chunks of a row (32 weights: 16 low-nibble
-// columns and the 16 columns `gb` further on), `c = lane, lane + 32, ...`, reads the 32 activations once and uses them for every row,
+// Work: a SIMD group of 32 threads makes `GEMV_RPS` rows; a thread takes 16-byte chunks of a row (32 weights, 32 consecutive columns), `c = lane, lane + 32, ...`, reads the 32 consecutive activations once and uses them for every row,
 // and reads the 16 weight bytes of each row as one 128-bit load, so the 32 lanes read 512 contiguous bytes of a row at a time. A
 // threadgroup has `GEMV_NSG` SIMD groups. `gb` is a multiple of 16.
 #ifndef GEMV_H
@@ -53,11 +53,14 @@ static inline void gemv_lane(
     for (int c = lane; c < nchunk; c += 32) {
         int g = c / cpg;
         int h = c - g * cpg;
-        int col = g * 2 * gb + 16 * h;
-        device const float4 *xl = x4 + col / 4;
-        device const float4 *xh = xl + gb / 4;
-        float4 l0 = xl[0], l1 = xl[1], l2 = xl[2], l3 = xl[3];
-        float4 h0 = xh[0], h1 = xh[1], h2 = xh[2], h3 = xh[3];
+        int col = g * 2 * gb + 32 * h;
+        device const float4 *xp = x4 + col / 4;
+        float4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3], u4 = xp[4], u5 = xp[5], u6 = xp[6], u7 = xp[7];
+        // byte j of the chunk holds columns 2j (low nibble) and 2j + 1 (high): the even columns of each four bytes and the odd ones
+        float4 l0 = float4(u0.x, u0.z, u1.x, u1.z), h0 = float4(u0.y, u0.w, u1.y, u1.w);
+        float4 l1 = float4(u2.x, u2.z, u3.x, u3.z), h1 = float4(u2.y, u2.w, u3.y, u3.w);
+        float4 l2 = float4(u4.x, u4.z, u5.x, u5.z), h2 = float4(u4.y, u4.w, u5.y, u5.w);
+        float4 l3 = float4(u6.x, u6.z, u7.x, u7.z), h3 = float4(u6.y, u6.w, u7.y, u7.w);
         float4 sx4 = (l0 + l1) + (l2 + l3) + ((h0 + h1) + (h2 + h3));
         float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
         for (int r = 0; r < GEMV_RPS; r++) {

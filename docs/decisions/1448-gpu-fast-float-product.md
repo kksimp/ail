@@ -23,8 +23,7 @@ the existing kernels. It is opt-in and not bit-exact (the sums are in the GPU's 
 
 ## Verification
 
-`tools/gpu/test_gemv.cpp` runs the lane body as C++ for 32 lanes against a double-precision reference built from the layout of
-type.bytes.24 (relative error under 1e-7 on seven shapes). `tests/cases/std_gpu_token.ail` runs a float decoder and prefill on
+`tools/gpu/test_gemv.cpp` runs the lane body as C++ for 32 lanes against a double-precision reference built from MLX's packing (byte j of a group holds columns 2j and 2j + 1; relative error under 1e-7 on seven shapes). `tests/cases/std_gpu_token.ail` runs a float decoder and prefill on
 Metal. `tools/gpu/layer/floatbench.ail` times the three forms and compares the logits (Mac).
 
 ## Rejected alternatives
@@ -32,3 +31,9 @@ Metal. `tools/gpu/layer/floatbench.ail` times the three forms and compares the l
 - A `half` accumulate: the sums of 1536 to 8960 products lose digits; `f16` stays an option for the activations later.
 - Reading the weights as `uchar` loads: eight times the load instructions for the same bytes.
 - Making it the default: its bits differ from the CPU's.
+
+## Correction (2026-12-01)
+
+The first version assumed the integer kernels' layout (low nibbles the first half of a group's columns). That layout belongs to the packed
+activations, which the packing writes even columns first; the weight bytes are MLX's own (low nibble the even column). A Metal run showed
+the error at the first product. The kernel now reads 32 consecutive activations and pairs the even ones with the low nibbles.

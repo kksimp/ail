@@ -1,6 +1,6 @@
 // Runs the lane body of msl/gemv.h (std.gpu.52) as C++ for every lane of a SIMD group and compares the rows' dot products with a
-// double-precision reference computed from the layout of type.bytes.24 (not from the kernel): weight = scale * nibble + bias,
-// the low nibbles of a group's bytes the first `gb` columns and the high nibbles the next `gb`. The lanes' partial sums are added
+// double-precision reference computed from the layout of MLX's packing (not from the kernel): weight = scale * nibble + bias,
+// byte j of a group the columns 2j (low nibble) and 2j + 1 (high). The lanes' partial sums are added
 // as `simd_sum` would (any order: the mode is not bit-exact), so the check is a relative error against the largest magnitude of
 // the row's terms. Exit status 1 on a layout error or an error above 1e-5.
 #include <cmath>
@@ -22,6 +22,7 @@ struct uint4 { uint x, y, z, w; };
 struct float4 {
     float x, y, z, w;
     float4() : x(0), y(0), z(0), w(0) {}
+    float4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {}
     explicit float4(uchar4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}
 };
 static float4 f4(float x, float y, float z, float w) { float4 r; r.x = x; r.y = y; r.z = z; r.w = w; return r; }
@@ -70,8 +71,8 @@ static int run(int rows, int groups, int gb, int sfmt, unsigned seed) {
             double ref = 0, mag = 0;
             for (int g = 0; g < groups; g++)
                 for (int k = 0; k < 2 * gb; k++) {
-                    uchar byte = w[(size_t)row * rb + (size_t)g * gb + (k % gb)];
-                    int q = k < gb ? (byte & 15) : (byte >> 4);
+                    uchar byte = w[(size_t)row * rb + (size_t)g * gb + k / 2];
+                    int q = k % 2 == 0 ? (byte & 15) : (byte >> 4);
                     double t = (scd[(size_t)row * groups + g] * q + bid[(size_t)row * groups + g]) * (double)x[(size_t)g * 2 * gb + k];
                     ref += t;
                     mag += fabs(t);
