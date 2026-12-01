@@ -354,8 +354,8 @@ fn field_infos(prog ast.Program, fields List[ast.Field]) List[derive.FieldInfo]
     ]
 
 ## Split generated tokens into the methods of the `impl` and the associated
-## functions `fn T.name` of its type (ct.gen.1). `none`, with an error, for
-## anything else at the top level.
+## functions `fn T.name` of its type and constants `NAME := value` (ct.gen.1, ADR 1436).
+## `none`, with an error, for anything else at the top level.
 @allow("expr.match.3")
 fn split(
     toks List[syntax.Token],
@@ -376,11 +376,21 @@ fn split(
             Kw(w) =>
                 if w == "fn"
                     is_fn = true
+            Ident(_) =>
+                # A top-level constant `NAME := value` (ct.gen.1): a start like an associated function.
+                if depth == 0 and (i == 0 or line_start(toks[i - 1])) and i + 1 < toks.len()
+                    if toks[i + 1].tok == syntax.Tok.Sym(":=")
+                        is_fn = true
             _ => 0
         if is_fn and depth == 0
             starts.push(i)
         elif depth == 0 and starts.len() == 0 and not skip and not is_indent(t) and not is_dedent(t)
-            errors.push(at_impl(at, job, t.pos, "generated text must hold only method definitions"))
+            errors.push(at_impl(
+                at,
+                job,
+                t.pos,
+                "generated text must hold only method definitions and constants",
+            ))
             return none
         # A top-level line that doesn't start with `fn`.
         if depth == 0 and i > 0 and not is_fn and not skip and not is_indent(t) and not is_dedent(t)
@@ -389,7 +399,7 @@ fn split(
                     at,
                     job,
                     t.pos,
-                    "generated text must hold only method definitions",
+                    "generated text must hold only method definitions and constants",
                 ))
                 return none
     mut methods := List[syntax.Token]()
@@ -398,6 +408,10 @@ fn split(
         s := starts[n]
         end := if n + 1 < starts.len() then starts[n + 1] else toks.len()
         chunk := toks[s..end]
+        # A constant goes beside the associated functions, outside the `impl`.
+        if chunk[0].tok != syntax.Tok.Kw("fn")
+            assoc.extend(chunk)
+            continue
         mut owned := false
         if chunk.len() > 2
             match chunk[2].tok
@@ -442,7 +456,7 @@ fn at_impl(at ast.Pos, job Job, gen_pos ast.Pos, message str) syntax.Diag
         "ct.gen.1",
         at,
         "the code `{job.generator}` generated for this `impl` is invalid at gen:impl:{job.label}:{gen_pos.line % FILE_LINES}:{gen_pos.col}: {message}",
-        "make `{job.generator}` return only `fn` definitions for the `impl` and its type",
+        "make `{job.generator}` return only `fn` definitions for the `impl` and its type, and constants `NAME := value`",
     )
 
 ## ct.gen.3: a diagnostic inside generated code is reported at the deriving

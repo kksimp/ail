@@ -778,6 +778,25 @@ fn time_cpu_ms() int
     sy := load64(ru + 16) * 1000000 + load64(ru + 24).bit_and(4294967295)
     (us + sy) / 1000
 
+## `time.voluntary_switches()` and `time.involuntary_switches()` (std.time.6): the process's context-switch counts
+## from `getrusage(RUSAGE_SELF)` (`ru_nvcsw` at byte 128, `ru_nivcsw` at 136, on Linux and macOS alike), boxed, or
+## 0 (none) on Windows, which has no such count. `which` is 0 for voluntary, 1 for involuntary.
+fn time_voluntary_switches() int
+    time_switches(0)
+
+fn time_involuntary_switches() int
+    time_switches(1)
+
+fn time_switches(which int) int
+    if target() == 3
+        return 0
+    ru := alloc_raw(144, KIND_BYTES)
+    if target() == 2
+        import_call("_getrusage", 0, ru, 0, 0)
+    else
+        syscall(os_pick(98, 165, 0), 0, ru, 0, 0, 0, 0)
+    box(load64(ru + 128 + 8 * which))
+
 ## `time.sleep_ms(ms)` (std.time.2). A negative `ms` is reported without the
 ## source excerpt (the check's trap site comes with lane 120's next slice).
 fn time_sleep_ms(ms int)

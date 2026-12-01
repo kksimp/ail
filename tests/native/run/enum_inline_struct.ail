@@ -1,0 +1,88 @@
+# mem.layout.2: a struct of numbers and texts in an enum payload is stored in the enum object.
+struct Pos
+    line int
+    col int
+    name str
+
+struct Big
+    a int
+    b int
+    c bool
+    d str
+
+enum Node
+    Num(pos Pos, v int)
+    Name(pos Pos, who str, id int)
+    Pair(l Pos, r Pos)
+    Two(pos Pos, big Big, tail int)
+    Skip
+
+
+fn describe(n Node) str
+    match n
+        Num(pos, v) => "num {pos.line}:{pos.col} {pos.name} {v}"
+        Name(pos, who, id) => "name {pos.line} {who} {id}"
+        Pair(l, r) => "pair {l.col} {r.col} {r.name}"
+        Two(pos, big, tail) => "two {pos.col} {big.a} {big.b} {big.c} {big.d} {tail}"
+        Skip => "skip"
+
+fn labeled(n Node) int
+    match n
+        Pair(r: Pos(line)) => line
+        Name(id, pos: Pos(col)) => id + col
+        _ => -1
+
+fn nested(n Node) int
+    match n
+        Num(Pos(line, col), _) => line * 100 + col
+        _ => 0
+
+fn keep(p Pos) Pos
+    p
+
+fn main()
+    p := Pos(line: 3, col: 4, name: "x")
+    mut q := Pos(line: 5, col: 6, name: "y")
+    a := Node.Num(p, 15)
+    b := Node.Name(q, "w", 7)
+    q.col = 99
+    c := Node.Pair(l: p, r: q)
+    d := Node.Two(p, Big(a: 1, b: 25, c: true, d: "z"), 8)
+    for n in [a, b, c, d, Node.Skip]
+        print(describe(n))
+        print(labeled(n))
+        print(nested(n))
+    print(a == Node.Num(Pos(line: 3, col: 4, name: "x"), 15))
+    print(a == Node.Num(Pos(line: 3, col: 5, name: "x"), 15))
+    print(c == c)
+    print(c != b)
+    print("{a}")
+    print("{c}")
+    mut seen := Map[Node, int]()
+    for n in [a, b, c, d, a, c]
+        seen[n] = (seen.get(n) else 0) + 1
+    print(seen.len())
+    print(seen[a])
+    print(seen[c])
+    print(seen[Node.Num(Pos(line: 3, col: 4, name: "x"), 15)])
+    mut set := Set[Node]()
+    set.add(c)
+    set.add(Node.Pair(l: Pos(line: 3, col: 4, name: "x"), r: Pos(line: 5, col: 99, name: "y")))
+    print(set.len())
+    # a binding is a value: changing a copy leaves the node alone
+    match b
+        Name(pos, _, _) =>
+            mut m := keep(pos)
+            m.line = 1000
+            print(m.line)
+            print(pos.line)
+        _ => print("no")
+    mut ns := List[Node]()
+    for i in 0..300
+        ns.push(Node.Num(Pos(line: i, col: i * 2, name: "n{i}"), 5))
+    mut t := 0
+    for n in ns
+        match n
+            Num(pos, _) => t += pos.col + pos.name.len()
+            _ => t += 0
+    print(t)

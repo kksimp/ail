@@ -614,6 +614,30 @@ fn rec_time_cpu_ms() int
     rec_w_int("time.cpu_ms", r)
     r
 
+## The optional `int` of the context-switch counts: boxed, 0 for `none` (std.time.6).
+fn rec_time_switches(name str, which int) int
+    if rec_mode() == 2
+        p := rec_next(name)
+        if load8(p) == 123
+            return 0
+        rec_cur_to(p)
+        return box(rec_c_int())
+    r := time_switches(which)
+    s := rec_begin(name, 1)
+    if s != 0
+        if r == 0
+            rec_text(s, "\{\"none\":true}")
+        else
+            rec_int(s, unbox(r))
+        rec_end(s)
+    r
+
+fn rec_time_voluntary_switches() int
+    rec_time_switches("time.voluntary_switches", 0)
+
+fn rec_time_involuntary_switches() int
+    rec_time_switches("time.involuntary_switches", 1)
+
 fn rec_time_sleep_ms(ms int)
     if rec_mode() == 2
         rec_r_unit("time.sleep_ms", "")

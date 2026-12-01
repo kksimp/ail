@@ -70,6 +70,13 @@ fn image_kind(p int) int
         return KIND_ATOMIC
     KIND_STR
 
+## The low 16 bits of the header word of object `p` without the mark: its kind, and an enum
+## object's variant (mem.layout.3).
+fn image_head(p int) int
+    if image_in_heap(p)
+        return load64(p - 8).bit_and(65279)
+    image_kind(p)
+
 ## The payload bytes of object `p`.
 fn image_size(p int) int
     if image_in_heap(p)
@@ -156,14 +163,16 @@ fn image_walk(seen int, objs List[int], locs List[int], sh int, sp int, loc int)
             image_walk(seen, objs, locs, sh, fp, v + 8 * k)
             fp = shape_end(sh, fp)
         return
-    if c == 69
+    if c == 69 or c == 72
         if not image_ref(seen, objs, locs, loc)
             return
-        vp := shape_vpos(sh, sp, load64(v))
+        # `H`: the variant is in the header word and the fields start at word 0 (mem.layout.3).
+        vp := shape_vpos(sh, sp, shape_tag(c, v))
         m := shape_num(sh, vp + 1)
         mut fp := shape_semi(sh, vp + 1)
+        w0 := if c == 72 then 0 else 1
         for k in 0..m
-            image_walk(seen, objs, locs, sh, fp, v + 8 * (k + 1))
+            image_walk(seen, objs, locs, sh, fp, v + 8 * (k + w0))
             fp = shape_end(sh, fp)
         return
     image_stop("a type the image does not hold")
@@ -252,7 +261,7 @@ fn image_dump(roots List[int], shapes List[int])
         p := image_at(objs, i)
         at := image_at(offs, i)
         bytes := image_size(p)
-        store64(b + at - 8, image_kind(p) + bytes * 65536)
+        store64(b + at - 8, image_head(p) + bytes * 65536)
         copy_bytes(b + at, p, bytes)
     for i in 0..nroots
         store64(b + root_at + 8 * i, load64(ritems + 8 * i))
