@@ -192,18 +192,38 @@ fn main() ! gpu.GpuError
     )?
     th := dh.step([0.5 for _i in 0..64], 0)?
     assert(th >= 0 and th < 100, "the half-activation mode returns a token of the vocabulary")
-    # std.gpu.50: `step`'s attention sum with 128-bit loads and its argmax give the bits and token of the plain ones, at every length of the cache
+    # std.gpu.50: the attention sum with 128-bit loads and the register argmax give the bits and token of the plain ones, and
+    # `step`'s one-job attention numbers within the float mode's error, at every length of the cache
+    plain := token.STEP_DEFAULT - token.STEP_ATTN1 - token.STEP_ASUM4 - token.STEP_ARGMAX
     for p in 1..60
         xp := [((p * 7 + k * 13) % 17).to_float() / 8.0 - 1.0 for k in 0..64]
-        ta := dh.step_with(xp, p, token.STEP_DEFAULT - token.STEP_ASUM4 - token.STEP_ARGMAX)?
+        ta := dh.step_with(xp, p, plain)?
         la := dh.read_logits()?
-        tb := dh.step(xp, p)?
+        tb := dh.step_with(xp, p, token.STEP_DEFAULT - token.STEP_ATTN1)?
         lb := dh.read_logits()?
-        assert(ta == tb and la.len() == lb.len(), "the 128-bit attention sum gives the same token")
+        assert(
+            ta == tb and la.len() == lb.len(),
+            "the 128-bit attention sum and the argmax give the same token",
+        )
         for i in 0..la.len()
             # NaN matches NaN: the bits are the same, the comparison is not
             assert(
                 la[i] == lb[i] or (la[i] != la[i] and lb[i] != lb[i]),
                 "the 128-bit attention sum gives the same bits",
             )
+        tc := dh.step(xp, p)?
+        lc := dh.read_logits()?
+        mut big := 0.0
+        mut worst := 0.0
+        mut best := 0
+        for i in 0..la.len()
+            big = big.max(la[i].abs())
+            worst = worst.max((lc[i] - la[i]).abs())
+            if lc[i] > lc[best]
+                best = i
+        assert(tc == best, "the register argmax picks the first largest logit")
+        assert(
+            worst <= 0.01 * big + 0.000001,
+            "the one-job attention is within the float mode's error",
+        )
     print("gpu token ok")
