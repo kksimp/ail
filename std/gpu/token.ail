@@ -202,7 +202,7 @@ pub fn open_decoder(
 
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
-## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6).
+## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6) and `attn_sum_h4` (7).
 fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
@@ -214,7 +214,7 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
         for k in 0..4
             sh := gemv_shape(k, true)
             ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h", sh.0, sh.1, 1)?)
-        for e in ["rms_h", "swiglu_h", "attn_sum_h"]
+        for e in ["rms_h", "swiglu_h", "attn_sum_h", "attn_sum_h4"]
             ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
     ps
 
@@ -382,10 +382,11 @@ CHUNK_LAYERS := 2
 fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
     self.jobs_with(pos, 0)
 
-## `jobs` with the option of `Decoder.step_with` that changes the plan, `STEP_BIG_CHUNKS`.
+## `jobs` with the options of `Decoder.step_with` that change the plan, `STEP_BIG_CHUNKS` and `STEP_ASUM4`.
 fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     c := self.cfg
     big := opts / STEP_BIG_CHUNKS % 2 == 1
+    asum4 := c.planes < 0 and opts / STEP_ASUM4 % 2 == 1 and c.maxn % 64 == 0
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -427,7 +428,15 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         )
         jobs.push(self.k32.attn_softmax16(self.scratch, n, c.nh, c.hd, c.maxn))
         jobs.push(self.k32.attn_blocks(vc, self.scratch, n, c.nh, c.nkv, c.hd, c.maxn))
-        jobs.push(self.attn_out(pa, n))
+        if asum4
+            jobs.push(gpu.Job(
+                p: self.gemv[7],
+                bufs: [self.scratch, pa.xf],
+                consts: [n, c.hd, c.maxn],
+                n: c.nh * c.hd,
+            ))
+        else
+            jobs.push(self.attn_out(pa, n))
         jobs.push(self.product(l.o, pa, self.x2, self.x, true))
         jobs.push(self.norm(self.x2, l.ln2, pa))
         jobs.push(self.product(l.gu, pa, self.gu, self.gu, false))
@@ -467,6 +476,10 @@ pub STEP_SPLIT_FIRST := 16
 ## a buffer: fewer gaps between buffers, now that encoding runs well ahead of the device.
 pub STEP_BIG_CHUNKS := 32
 BIG_CHUNK_LAYERS := 9
+
+## The attention's sum with 128-bit loads (`attn_sum_h4`; an option of `Decoder.step_with`, half-precision activations, `maxn` a
+## multiple of 64): the bits of `attn_sum_h`.
+pub STEP_ASUM4 := 64
 
 ## The options of `Decoder.step` (ADR 1454): big command buffers and a spin on the last one. M2, position 255, half activations,
 ## 25 interleaved steps: 14.40 ms median with none, 13.85 with the two (13.98 with `STEP_SPLIT_FIRST` too).
