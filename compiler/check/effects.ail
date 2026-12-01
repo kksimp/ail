@@ -177,6 +177,7 @@ STD_EFFECTS := [
             "get_bytes",
             "post_bytes",
             "request_bytes",
+            "preconnect",
             "options",
             "connect",
             "connect_tls",
@@ -228,6 +229,8 @@ STD_EFFECTS := [
 struct Walked
     direct Map[str, str]
     calls List[int]
+    ## The walk wrote through a `ref` (own.ref.4); `direct` keeps only the first source of `mutates`.
+    via_ref bool
 
 ## The facts about calls that typing recorded.
 struct Facts
@@ -331,7 +334,7 @@ fn infer_effects(prog ast.Program, fx Facts) Effects
     mut direct := List[Map[str, str]]()
     mut calls := List[List[int]]()
     for f in prog.fns
-        mut w := Walked(direct: signature_effects(f), calls: [])
+        mut w := Walked(direct: signature_effects(f), calls: [], via_ref: false)
         if starts_host(f)
             w.direct["app"] = "app.run_host"
         if body := f.body
@@ -649,7 +652,7 @@ fn Checker.check_contract_effects(self) List[Diag]
     fx := infer_effects(prog, facts_now)
     mut out := List[Diag]()
     for nc in named
-        mut w := Walked(direct: Map[str, str](), calls: [])
+        mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
         w.expr(prog, facts_now, nc.c.cond)
         for o in nc.c.olds
             w.expr(prog, facts_now, o.value)
@@ -687,7 +690,7 @@ fn Checker.check_constants(self) List[Diag]
     mut walked := List[Walked]()
     mut any_call := false
     for c in prog.consts
-        mut w := Walked(direct: Map[str, str](), calls: [])
+        mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
         w.expr(prog, facts_now, c.value)
         if w.calls.len() > 0 or [e for e in w.direct.keys() if impure(e)].len() > 0
             any_call = true
@@ -789,6 +792,7 @@ fn Walked.stmt(mut self, prog ast.Program, fx Facts, s ast.Stmt)
 ## eff.infer.2: a write through a `ref` (own.ref.4) gives `mutates`.
 fn Walked.ref_write(mut self, fx Facts, place ast.Expr)
     if fx.ref_writes.contains(pos_key(expr_pos(place)))
+        self.via_ref = true
         self.add("mutates", "a write through a `ref`")
 
 fn Walked.otherwise(mut self, prog ast.Program, fx Facts, o ast.Else)

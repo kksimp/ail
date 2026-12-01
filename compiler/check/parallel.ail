@@ -27,6 +27,8 @@ MUTATING := ["push", "pop", "swap", "sort", "remove", "add"]
 ## `sync` flags: calls a handle's method, or an atomic's.
 SYNC := 1
 ATOMIC := 2
+## Writes through a `ref` (own.ref.4), which a call does not mark: the caller cannot see it.
+REFW := 4
 
 ## Why a loop isn't proven independent. `provable` problems make
 ## iterations interfere for certain; the others are what `par for` asserts
@@ -380,6 +382,14 @@ fn Scan.calls_sync(mut self, i int, n str, at ast.Pos)
             true,
             "calls `{n}`, which uses a task, channel or mutex handle",
             "synchronisation orders the iterations; keep the loop sequential (drop `par`)",
+        )
+    if flags / 4 % 2 == 1
+        self.problem(
+            "conc.par.2",
+            at,
+            false,
+            "calls `{n}`, which writes through a `ref`",
+            "iterations may write through the same cell in any order; keep the loop sequential (drop `par`)",
         )
 
 ## conc.atomic.6: an atomic's operations may observe the order of the
@@ -805,7 +815,7 @@ fn judge_for(
     scan.block(body)
     if not mutable
         scan.channel_loop(iter)
-    mut w := Walked(direct: Map[str, str](), calls: [])
+    mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
     w.block(cx.prog, cx.fx, body)
     found := cx.effects.of_walk(cx.prog, w)
     for e in found.keys().sorted()
@@ -1020,6 +1030,10 @@ fn Checker.par_context(self) ParContext
                     flags += SYNC
                 if p.atomic and flags / 2 % 2 == 0
                     flags += ATOMIC
+            mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
+            w.block(prog, fx, body)
+            if w.via_ref
+                flags += REFW
         direct.push(flags)
     mut sync := direct
     mut changed := true
@@ -1033,6 +1047,8 @@ fn Checker.par_context(self) ParContext
                     flags += SYNC
                 if sync[j] / 2 % 2 == 1 and flags / 2 % 2 == 0
                     flags += ATOMIC
+                if sync[j] / 4 % 2 == 1 and flags / 4 % 2 == 0
+                    flags += REFW
             if flags != sync[i]
                 next[i] = flags
                 changed = true
@@ -1315,11 +1331,11 @@ fn judge_comp(cx ParContext, elem ast.Expr, c ast.CompFor) Verdict
     if x := c.cond
         scan.expr(x)
     scan.expr(elem)
-    mut w := Walked(direct: Map[str, str](), calls: [])
+    mut w := Walked(direct: Map[str, str](), calls: [], via_ref: false)
     w.expr(cx.prog, cx.fx, elem)
     mut found := cx.effects.of_walk(cx.prog, w)
     if x := c.cond
-        mut wc := Walked(direct: Map[str, str](), calls: [])
+        mut wc := Walked(direct: Map[str, str](), calls: [], via_ref: false)
         wc.expr(cx.prog, cx.fx, x)
         more := cx.effects.of_walk(cx.prog, wc)
         for e in more.keys()
@@ -1489,6 +1505,8 @@ fn heavy_fn(cx ParContext, i int) bool
                     for e in cx.effects.sets[i]
                         if impure(e)
                             return none
+                    if cx.sync[i] / 4 % 2 == 1
+                        return none
                     if not heavy_fn(cx, i)
                         return none
                     mut sc := ast.new_scan()

@@ -1520,11 +1520,17 @@ fn gc_stop_world()
     p := load64(global(TASKS))
     me := thread_slot()
     atomic_store(global(GC_REQ), 1)
-    n := 1 + load64(p + P_LIVE)
-    for t in 0..n
-        if t != me
-            while atomic_load(p + P_PARK + 8 * t) == 0
-                yield_cpu()
+    # A thread still running can add a slot (`task_spawn`, `wait_enter`): wait
+    # until the live count stops growing, so no counted slot is scanned unparked.
+    mut from := 0
+    mut upto := 1 + load64(p + P_LIVE)
+    while from < upto
+        for t in from..upto
+            if t != me
+                while atomic_load(p + P_PARK + 8 * t) == 0
+                    yield_cpu()
+        from = upto
+        upto = 1 + atomic_load(p + P_LIVE)
 
 ## Mark from the queued roots with the parked threads' help (ADR 0944),
 ## when the heap is large and other threads exist; false leaves the marking

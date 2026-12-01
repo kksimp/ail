@@ -1,6 +1,6 @@
 # native-abi.md §1 (ADR 0385): a call keeps the callee-saved float registers (xmm8 to xmm13 on x86-64, d8 to d15 on
 # ARM64). The assembled kernels behind `sums_q*`, `block_q*`, `block_u4i8`, `dot_u4i8` and `rows_*` (type.bytes.23 to
-# type.bytes.35) and `scores_f16` and `mix_f16` (type.bytes.38) work in those registers, so each call here sits between eight live floats of the caller, and the
+# type.bytes.35) and `scores_f16` and `mix_f16` (type.bytes.38; `rt.vec_mix16h`, kksimp/ail#1964) work in those registers, so each call here sits between eight live floats of the caller, and the
 # floats must come back as a run with no call gives them. Prints the calls that changed a float, then `ok`.
 fn noise(n int, seed int) bytes
     mut x := seed
@@ -100,6 +100,16 @@ fn call(
         ys.push(0.0)
         ys.push(0.0)
         ys.mix_f16(sx, 0, g, 2, w, 0, g)
+    elif op == 43
+        # One query head against `g` keys of 16 by `rt.vec_dots16h` (kksimp/ail#1964), two at a time and a tail.
+        ys.clear()
+        ys.scores_f16(sx, 0, 1, w, 0, 32, 16, g, 0.5)
+    elif op == 42
+        # Rows of 16 through `rt.vec_mix16h` (kksimp/ail#1964): one head of `g` rows, four at a time and a tail.
+        ys.clear()
+        for _i in 0..g
+            ys.push(0.0)
+        ys.mix_f16(sx, 0, 16, 1, w, 0, 16)
     0
 
 fn run(
@@ -222,4 +232,12 @@ fn main()
             r := run(op, halves(6 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
             if r != want()
                 print("changed: nn_dot2 op {op} g {g}: {r}")
+    for g in [4, 7, 8, 13]
+        sx := [0.25 * i.to_float() for i in 0..16]
+        r := run(42, halves(32 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
+        if r != want()
+            print("changed: mix16h rows {g}: {r}")
+        r2 := run(43, halves(32 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
+        if r2 != want()
+            print("changed: dots16h keys {g}: {r2}")
     print("ok")

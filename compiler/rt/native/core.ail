@@ -713,6 +713,23 @@ fn list_join_chars(xs List[int], sep str) str
             store8(t + 16 + i, c)
         if seen < 128
             return str_at(t)
+        # Some character is not ASCII: size the result by the wide ones only, then write
+        # ASCII bytes in place and send only the wide characters through `u8_put`.
+        mut wide := k
+        for i in 0..k
+            c := load64(items + 8 * i)
+            if c >= 128
+                wide += char_width(c) - 1
+        w := str_new(wide, k)
+        mut wat := w + 16
+        for i in 0..k
+            c := load64(items + 8 * i)
+            if c < 128
+                store8(wat, c)
+                wat += 1
+            else
+                wat = char_put(wat, c)
+        return str_at(w)
     # One pass for the bits of every character: below 128 means all ASCII,
     # one byte each, so the width pass and `char_put` are skipped.
     mut bits := 0

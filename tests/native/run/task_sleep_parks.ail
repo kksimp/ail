@@ -1,0 +1,18 @@
+# conc.task.2: a task in `time.sleep_ms` does not hold a worker thread, so many
+# sleeping tasks overlap even on few cores.
+fn nap(i int) int
+    time.sleep_ms(80)
+    i
+
+fn main() !
+    t0 := time.mono_ns()
+    mut g := TaskGroup[int]()
+    for i in 0..16
+        g.add(spawn nap(i))
+    rs := g.wait_all()?
+    mut sum := 0
+    for r in rs
+        sum += r
+    print(sum)
+    ms := (time.mono_ns() - t0) / 1000000
+    print(ms < 400)
