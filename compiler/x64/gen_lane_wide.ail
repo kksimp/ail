@@ -191,6 +191,16 @@ fn Gen.lane_dot4_wide(mut self, i mir.Inst)
     if i.imm == 1
         self.lane_dot4_pairs(i, pa, pb, d, ra)
         return
+    # Nothing proved about the bytes of `a`: look at their sign bits. With none set (no byte above 127, as the
+    # nibbles of a 4-bit format never are) the pair form is exact too; else the widening form runs.
+    wide := self.a.label()
+    done := self.a.label()
+    self.a.vpmovmskb(1, S0, pa)
+    self.a.test_rr(S0, S0)
+    self.a.jcc(CC_NE, wide)
+    self.lane_dot4_pairs(i, pa, pb, d, ra)
+    self.a.jmp(done)
+    self.a.bind(wide)
     t := self.lane_spares(3, [pa, pb, ra, d])
     self.a.vpsllw_i(1, t[0], pa, 8)
     self.a.vpsrlw_i(1, t[0], t[0], 8)
@@ -207,6 +217,7 @@ fn Gen.lane_dot4_wide(mut self, i mir.Inst)
         self.a.vpaddd_m(1, d, t[0], self.vslot4(self.loc[i.arg(0)]))
     self.put_vec(i.dst, d)
     self.lane_release(t)
+    self.a.bind(done)
 
 ## `ldot4` whose unsigned operand has no byte above 127 (`imm` 1, `lane_ranges` in compiler/mir/laneranges.ail): the
 ## sum of a pair of products is at most 2 * 127 * 128 in size, so `vpmaddubsw` does not saturate and gives the pair sums

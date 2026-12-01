@@ -606,6 +606,18 @@ fn gc_stats() int
     map_set(m, str_addr("live_bytes"), hs(H_LIVE))
     m
 
+## Keep the two shared empty element blocks (`empty_init`) alive: nothing
+## points at them from a root, and a list that shares one is not always live.
+## Marking one sets its page's byte and its header's mark bit, as a reached
+## block's; neither holds a pointer, so nothing is scanned.
+fn gc_pin_empty()
+    for k in 0..2
+        e := hs(HE_DATA + k)
+        if e != 0
+            bs := gc_find(e)
+            if bs != 0
+                store64(bs, load64(bs).bit_or(256))
+
 ## Collect garbage. Called by `alloc` when enough has been allocated.
 fn gc_collect()
     # With threads, every other one parks first (native-abi.md §10); the
@@ -630,6 +642,7 @@ fn gc_collect()
         # With threads and a large heap the parked threads help (ADR 0944).
         if not gc_par_mark()
             gc_drain()
+    gc_pin_empty()
     if hs(25) != 0
         gc_census()
     gc_sweep()

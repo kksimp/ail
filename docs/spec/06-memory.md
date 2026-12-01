@@ -233,6 +233,22 @@ fn main()
     print("{names.len()} {names[1999]}")   # 2000 name 1999
 ```
 
+**mem.layout.1** — [definitional] An empty list that has been given no room (`[]`, `List[T]()`, a
+comprehension over an empty range) takes no element block of its own: its element block is one shared
+block that is never written, and its first push gives it a block. Nothing a program observes changes
+except its memory use and run time. *(ADR 1423)*
+
+```ail rules=mem.layout.1
+fn main()
+    mut xs := List[int]()
+    mut names := List[str]()
+    print("{xs.len()} {names.len()}")   # 0 0
+    xs.push(7)
+    names.push("a")
+    names.push("b")
+    print("{xs} {names}")               # [7] ["a", "b"]
+```
+
 **mem.layout.2** — [definitional] A variant field whose type is a struct of one to eight fields, each a number or
 a text, is kept in the enum value itself, not as a separate value. Nothing a program observes changes: a field read
 from a variant is a value that is copied when stored, as before, and `==`, ordering, text, map keys and patterns see the
