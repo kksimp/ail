@@ -7,9 +7,26 @@
 ## that didn't come from `std.mem` isn't in the table and isn't checked.
 ## The table is its own mapping (global slot `MEM_TAB`): a count, a capacity,
 ## then three words per block, its start, its end and 1 while it is live.
+## The entries are sorted by start, and no two overlap with their 16-byte
+## headers (`memtab_add` drops what a new block overlaps), so an address is at
+## most one entry's `[start, end]`, found by binary search: a check costs
+## O(log n) in the blocks the program ever had, not O(n) (a std.gpu decode
+## token's 6,144 byte writes took 3.9 ms on a table of a few hundred blocks).
 
 # Global slot 44 (integrator item 261).
 MEM_TAB := 44
+
+## The index of the last entry of `t` (`n` entries) whose start is at most `a`, or -1.
+fn memtab_find(t int, n int, a int) int
+    mut lo := 0
+    mut hi := n
+    while lo < hi
+        mid := (lo + hi) / 2
+        if load64(t + 16 + 24 * mid) <= a
+            lo = mid + 1
+        else
+            hi = mid
+    lo - 1
 
 ## Record a new block `[p, p + bytes)`. An entry its mapping overlaps is dropped, freed or not: the system gave these
 ## addresses out again, so that block is gone, whether or not its owner marked it freed (a block the runtime released
@@ -19,24 +36,34 @@ fn memtab_add(p int, bytes int)
     if t == 0
         t = memtab_grow(0, 64)
     mut n := load64(t)
-    mut k := 0
-    while k < n
-        e := t + 16 + 24 * k
-        if load64(e) - 16 < p + bytes and p - 16 < load64(e + 8)
-            n -= 1
-            last := t + 16 + 24 * n
-            store64(e, load64(last))
-            store64(e + 8, load64(last + 8))
-            store64(e + 16, load64(last + 16))
-        else
-            k += 1
-    if n == load64(t + 8)
-        t = memtab_grow(t, 2 * n)
-    e := t + 16 + 24 * n
+    # The entries that overlap `[p - 16, p + bytes)` with their headers are a run around the place of `p`: from the
+    # last one starting at or below `p` (or the first after it), while they start before `p + bytes + 16`.
+    mut i := memtab_find(t, n, p)
+    if i < 0 or load64(t + 16 + 24 * i + 8) <= p - 16
+        i += 1
+    mut j := i
+    while j < n and load64(t + 16 + 24 * j) - 16 < p + bytes
+        j += 1
+    # Entries `i .. j` go; the new one takes their place.
+    if j > i
+        copy_bytes(t + 16 + 24 * (i + 1), t + 16 + 24 * j, 24 * (n - j))
+        n = n - (j - i) + 1
+    else
+        if n == load64(t + 8)
+            t = memtab_grow(t, 2 * n)
+        mut k := n
+        while k > i
+            e := t + 16 + 24 * k
+            store64(e, load64(e - 24))
+            store64(e + 8, load64(e - 16))
+            store64(e + 16, load64(e - 8))
+            k -= 1
+        n += 1
+    e := t + 16 + 24 * i
     store64(e, p)
     store64(e + 8, p + bytes)
     store64(e + 16, 1)
-    store64(t, n + 1)
+    store64(t, n)
 
 ## A table with room for `cap` blocks holding the entries of `old` (0 for none).
 fn memtab_grow(old int, cap int) int
@@ -52,28 +79,21 @@ fn memtab_grow(old int, cap int) int
 
 ## 0 when an access of `w` bytes at `a` is allowed, 1 when it runs past the
 ## end of a live block (unsafe.ptr.5), 2 when the block was freed (unsafe.ptr.6).
+## An access exactly at a live block's end is past it (no other block starts there).
 fn memtab_check(a int, w int) int
     t := load64(global(MEM_TAB))
     if t == 0
         return 0
-    n := load64(t)
-    mut freed := false
-    mut edge := false
-    for k in 0..n
-        e := t + 16 + 24 * k
-        lo := load64(e)
-        hi := load64(e + 8)
-        if load64(e + 16) != 0
-            if lo <= a and a < hi
-                return if a + w <= hi then 0 else 1
-            # Exactly at a block's end: past it, unless another live block starts here.
-            if a == hi and lo <= a
-                edge = true
-        elif lo <= a and a < hi
-            freed = true
-    if edge
-        return 1
-    if freed then 2 else 0
+    i := memtab_find(t, load64(t), a)
+    if i < 0
+        return 0
+    e := t + 16 + 24 * i
+    hi := load64(e + 8)
+    if load64(e + 16) != 0
+        if a < hi
+            return if a + w <= hi then 0 else 1
+        return if a == hi then 1 else 0
+    if a < hi then 2 else 0
 
 ## Before `mem.free(p)`: 0 for a live block, which is now marked freed; 2 for
 ## one already freed (unsafe.mem.2); 1 for a block that isn't the program's.
@@ -81,16 +101,16 @@ fn memtab_free(p int) int
     t := load64(global(MEM_TAB))
     if t == 0
         return 1
-    n := load64(t)
-    mut freed := false
-    for k in 0..n
-        e := t + 16 + 24 * k
-        if load64(e) == p
-            if load64(e + 16) != 0
-                store64(e + 16, 0)
-                return 0
-            freed = true
-    if freed then 2 else 1
+    i := memtab_find(t, load64(t), p)
+    if i < 0
+        return 1
+    e := t + 16 + 24 * i
+    if load64(e) != p
+        return 1
+    if load64(e + 16) != 0
+        store64(e + 16, 0)
+        return 0
+    2
 
 fn memtab_oob_msg(a int, w int) int
     sb_reset()
