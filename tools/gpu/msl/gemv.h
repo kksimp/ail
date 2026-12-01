@@ -24,6 +24,9 @@ using namespace metal;
 #ifndef GEMV_RPS
 #define GEMV_RPS 4
 #endif
+#ifndef GEMV_UNROLL
+#define GEMV_UNROLL 1
+#endif
 #ifndef GEMV_NSG
 #define GEMV_NSG 2
 #endif
@@ -50,35 +53,52 @@ static inline void gemv_lane(
     int cpg = gb / 16;
     int nchunk = groups * cpg;
     for (int r = 0; r < GEMV_RPS; r++) part[r] = 0.0f;
-    for (int c = lane; c < nchunk; c += 32) {
-        int g = c / cpg;
-        int h = c - g * cpg;
-        int col = g * 2 * gb + 32 * h;
-        device const float4 *xp = x4 + col / 4;
-        float4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3], u4 = xp[4], u5 = xp[5], u6 = xp[6], u7 = xp[7];
-        // byte j of the chunk holds columns 2j (low nibble) and 2j + 1 (high): the even columns of each four bytes and the odd ones
-        float4 l0 = float4(u0.x, u0.z, u1.x, u1.z), h0 = float4(u0.y, u0.w, u1.y, u1.w);
-        float4 l1 = float4(u2.x, u2.z, u3.x, u3.z), h1 = float4(u2.y, u2.w, u3.y, u3.w);
-        float4 l2 = float4(u4.x, u4.z, u5.x, u5.z), h2 = float4(u4.y, u4.w, u5.y, u5.w);
-        float4 l3 = float4(u6.x, u6.z, u7.x, u7.z), h3 = float4(u6.y, u6.w, u7.y, u7.w);
-        float4 sx4 = (l0 + l1) + (l2 + l3) + ((h0 + h1) + (h2 + h3));
-        float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
-        for (int r = 0; r < GEMV_RPS; r++) {
-            int row = row0 + r < rows ? row0 + r : rows - 1;
-            device const uint4 *wp = (device const uint4 *)(w + ulong(row) * ulong(rb) + ulong(g) * ulong(gb) + ulong(16 * h));
-            uint4 v = wp[0];
-            float4 a = float4(as_type<uchar4>(v.x & 0x0F0F0F0Fu)) * l0;
-            a = fma(float4(as_type<uchar4>(v.y & 0x0F0F0F0Fu)), l1, a);
-            a = fma(float4(as_type<uchar4>(v.z & 0x0F0F0F0Fu)), l2, a);
-            a = fma(float4(as_type<uchar4>(v.w & 0x0F0F0F0Fu)), l3, a);
-            a = fma(float4(as_type<uchar4>((v.x >> 4) & 0x0F0F0F0Fu)), h0, a);
-            a = fma(float4(as_type<uchar4>((v.y >> 4) & 0x0F0F0F0Fu)), h1, a);
-            a = fma(float4(as_type<uchar4>((v.z >> 4) & 0x0F0F0F0Fu)), h2, a);
-            a = fma(float4(as_type<uchar4>((v.w >> 4) & 0x0F0F0F0Fu)), h3, a);
-            float d = (a.x + a.y) + (a.z + a.w);
-            float s = gemv_scale(sc[row * groups + g], sfmt);
-            float b = gemv_scale(bi[row * groups + g], sfmt);
-            part[r] = fma(s, d, fma(b, sumx, part[r]));
+    for (int cb = lane; cb < nchunk; cb += 32 * GEMV_UNROLL) {
+        // every weight load of the iteration is issued before the first multiply: `GEMV_UNROLL` chunks and `GEMV_RPS` rows of loads in flight
+        uint4 v[GEMV_UNROLL][GEMV_RPS];
+        for (int u = 0; u < GEMV_UNROLL; u++) {
+            int c = cb + 32 * u;
+            if (c < nchunk) {
+                int g = c / cpg;
+                int h = c - g * cpg;
+                for (int r = 0; r < GEMV_RPS; r++) {
+                    int row = row0 + r < rows ? row0 + r : rows - 1;
+                    v[u][r] = *(device const uint4 *)(w + ulong(row) * ulong(rb) + ulong(g) * ulong(gb) + ulong(16 * h));
+                }
+            }
+        }
+        for (int u = 0; u < GEMV_UNROLL; u++) {
+            int c = cb + 32 * u;
+            if (c < nchunk) {
+                int g = c / cpg;
+                int h = c - g * cpg;
+                int col = g * 2 * gb + 32 * h;
+                device const float4 *xp = x4 + col / 4;
+                float4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3], u4 = xp[4], u5 = xp[5], u6 = xp[6], u7 = xp[7];
+                // byte j of the chunk holds columns 2j (low nibble) and 2j + 1 (high): the even columns of each four bytes and the odd ones
+                float4 l0 = float4(u0.x, u0.z, u1.x, u1.z), h0 = float4(u0.y, u0.w, u1.y, u1.w);
+                float4 l1 = float4(u2.x, u2.z, u3.x, u3.z), h1 = float4(u2.y, u2.w, u3.y, u3.w);
+                float4 l2 = float4(u4.x, u4.z, u5.x, u5.z), h2 = float4(u4.y, u4.w, u5.y, u5.w);
+                float4 l3 = float4(u6.x, u6.z, u7.x, u7.z), h3 = float4(u6.y, u6.w, u7.y, u7.w);
+                float4 sx4 = (l0 + l1) + (l2 + l3) + ((h0 + h1) + (h2 + h3));
+                float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+                for (int r = 0; r < GEMV_RPS; r++) {
+                    int row = row0 + r < rows ? row0 + r : rows - 1;
+                    uint4 wv = v[u][r];
+                    float4 a = float4(as_type<uchar4>(wv.x & 0x0F0F0F0Fu)) * l0;
+                    a = fma(float4(as_type<uchar4>(wv.y & 0x0F0F0F0Fu)), l1, a);
+                    a = fma(float4(as_type<uchar4>(wv.z & 0x0F0F0F0Fu)), l2, a);
+                    a = fma(float4(as_type<uchar4>(wv.w & 0x0F0F0F0Fu)), l3, a);
+                    a = fma(float4(as_type<uchar4>((wv.x >> 4) & 0x0F0F0F0Fu)), h0, a);
+                    a = fma(float4(as_type<uchar4>((wv.y >> 4) & 0x0F0F0F0Fu)), h1, a);
+                    a = fma(float4(as_type<uchar4>((wv.z >> 4) & 0x0F0F0F0Fu)), h2, a);
+                    a = fma(float4(as_type<uchar4>((wv.w >> 4) & 0x0F0F0F0Fu)), h3, a);
+                    float d = (a.x + a.y) + (a.z + a.w);
+                    float s = gemv_scale(sc[row * groups + g], sfmt);
+                    float b = gemv_scale(bi[row * groups + g], sfmt);
+                    part[r] = fma(s, d, fma(b, sumx, part[r]));
+                }
+            }
         }
     }
 }
