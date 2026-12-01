@@ -1197,6 +1197,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
 | [1420](1420-enum-variant-field-default.md) | A variant without fields is a struct field default (amends `type.struct.8`) *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
+| [1438](1438-std-gpu-token-decoder.md) | `std.gpu.token`: a decode token in one command buffer (std.gpu.45 to std.gpu.49) *(delegated)* | Accepted | 2026-12-01 |
 | [1427](1427-one-digit-pack-correction.md) | The one-digit activation pack carries a rounding correction (std.gpu.44) *(delegated)* | Accepted | 2026-12-01 |
 | [1423](1423-empty-lists-share-an-element-block.md) | Native lists: an empty list shares an element block with no room instead of allocating one, so `[]` is one heap block *(delegated)* | Accepted | 2026-11-30 |
 | [1426](1426-byte-dot-loops.md) | Byte dot loops (`s += a.u8(i) * b.i8(i)`) run as one `rt.bytes_dot` call behind exact-trap guards (native.vec.9) *(delegated)* | Accepted | 2026-11-30 |

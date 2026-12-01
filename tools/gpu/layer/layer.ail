@@ -16,6 +16,7 @@
 use std.gpu
 use std.gpu.decode
 use std.gpu.layer
+use std.gpu.token
 use std.gpu.quant
 
 ## The shape of a layer and of the step: `pos` positions are in the cache already.
@@ -2298,6 +2299,105 @@ fn prefill_bench(pos int, ntok int, layers int, planes int, verify bool) !
     if bad.len() > 0
         io.exit(1)
 
+fn qpart(m Mat) token.QPart
+    token.QPart(rows: m.rows, w: m.w, sc: m.sc, bi: m.bi, bias: m.bias)
+
+## `std.gpu.token`'s decoder against the CPU reference (std.gpu.46): a small model of two layers fed `ntok` positions in
+## order, the logits and the chosen token of every position equal to the CPU's, for `planes` digits.
+fn decoder_check(planes int, ntok int) !
+    dev := gpu.open() else
+        print("decoder: no Metal")
+        return
+    c := Cfg(
+        name: "decoder",
+        dim: 128,
+        nh: 4,
+        nkv: 2,
+        hd: 32,
+        ffn: 256,
+        group: 32,
+        pos: 0,
+        f16: true,
+        atg: 64,
+        single: true,
+    )
+    nl := 2
+    vocab := 300
+    w := c.nkv * c.hd
+    mut r := Rng(s: 20261201 + planes)
+    eps := 0.000001.to_f32()
+    mut ls := List[TLayer]()
+    for _li in 0..nl
+        ls.push(TLayer(
+            qkv: rounded_bias(make_mat(mut r, c.dim + 2 * w, c.dim, c.group, true)),
+            o: make_mat(mut r, c.dim, c.dim, c.group, false),
+            gu: make_mat(mut r, 2 * c.ffn, c.dim, c.group, false),
+            down: make_mat(mut r, c.dim, c.ffn, c.group, false),
+            ln1: to32([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)]),
+            ln2: to32([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)]),
+        ))
+    lnf := to32([1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])
+    head := make_mat(mut r, vocab, c.dim, c.group, false)
+    mut tls := List[token.TokenLayer]()
+    for l in ls
+        tls.push(token.TokenLayer(
+            qkv: token.upload_qmat(dev, l.qkv.cols, [qpart(l.qkv)])?,
+            o: token.upload_qmat(dev, l.o.cols, [qpart(l.o)])?,
+            gu: token.upload_qmat(dev, l.gu.cols, [qpart(l.gu)])?,
+            down: token.upload_qmat(dev, l.down.cols, [qpart(l.down)])?,
+            ln1: token.upload_f32(dev, to64(l.ln1))?,
+            ln2: token.upload_f32(dev, to64(l.ln2))?,
+        ))
+    cfg := token.TokenCfg(
+        dim: c.dim,
+        nh: c.nh,
+        nkv: c.nkv,
+        hd: c.hd,
+        ffn: c.ffn,
+        layers: nl,
+        vocab: vocab,
+        group: c.group,
+        maxn: 64,
+        planes: planes,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    dc := token.open_decoder(
+        dev,
+        cfg,
+        tls,
+        token.upload_f32(dev, to64(lnf))?,
+        token.upload_qmat(dev, head.cols, [qpart(head)])?,
+    )?
+    mut kvs := List[Kv]()
+    for _li in 0..nl
+        kvs.push(Kv(f16: true, w: w, n: 0, kh: [], vp: [], vt: [], kf: [], vf: []))
+    half := c.hd / 2
+    inv := [1.0 / 10000.0.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..half]
+    mut bad := 0
+    for pos in 0..ntok
+        x0 := to32(r.floats(c.dim, 2.0))
+        cs := to32([(pos.to_float() * f).cos() for f in inv])
+        sn := to32([(pos.to_float() * f).sin() for f in inv])
+        mut x := x0
+        for li in 0..nl
+            x = tlayer_cpu(ls[li], c, x, mut kvs[li], cs, sn, eps, planes, 1, 1)
+        lg := matvec32m(head, c.group, pack32p(rms32m(x, lnf, eps, 1), c.group, planes), 1)
+        mut best := 0
+        for i in 1..vocab
+            if lg[i] > lg[best]
+                best = i
+        got := dc.step(to64(x0), pos)?
+        same := dc.read_logits()? == to64(lg)
+        if got != best or not same
+            bad += 1
+            print("decoder planes {planes} position {pos}: token {got} want {best}, logits {if same then "equal" else "DIFFER"}")
+    print("decoder planes {planes}: {ntok} positions, {bad} differ")
+    if bad > 0
+        io.exit(1)
+
 fn main() !
     args := env.args()
     mode := args.first() else "check"
@@ -2327,6 +2427,9 @@ fn main() !
             (args.get(4) else "3").to_int() else 3,
             (args.get(5) else "verify") == "verify",
         )?
+    elif mode == "decoder"
+        decoder_check(3, 6)?
+        decoder_check(1, 6)?
     elif mode == "bench"
         bench((args.get(1) else "255").to_int() else 255)?
     else

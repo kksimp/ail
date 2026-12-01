@@ -15,6 +15,11 @@ if [ "${1:-}" = token ]; then
     ./ail run tools/gpu/layer/layer.ail token "$@"
     exit
 fi
+if [ "${1:-}" = decoder ]; then
+    # tools/gpu/layer/run.sh decoder: `std.gpu.token`'s decoder against the CPU reference, bit for bit, on Metal (ADR 1438).
+    ./ail run tools/gpu/layer/layer.ail decoder
+    exit
+fi
 if [ "${1:-}" = prefill ]; then
     # tools/gpu/layer/run.sh prefill [POS [NTOK [LAYERS [PLANES [verify|nocheck]]]]]: a model-sized prefill on Metal (ADR 1370).
     # The CPU reference of a model-sized batch is slow (every token one core); use `nocheck` to only time it.
