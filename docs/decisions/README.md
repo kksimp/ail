@@ -1195,5 +1195,6 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1411](1411-pack-planes-pack-i8.md) | `pack_planes` and `pack_i8`: activation packing for the block product on the CPU *(delegated)* | Accepted | 2026-11-30 |
 | [1418](1418-parked-registers-are-the-callers.md) | The registers a parking thread publishes are its caller's, whatever the routine's code uses (`gc_regs` reads the save slots); mem.gc.10 *(decided by AI)* |
 | [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
+| [1434](1434-std-font.md) | `std.font`: font metrics, cmap, kerning and variable advances in std *(delegated)* | Accepted | 2026-12-01 |
 | [1420](1420-enum-variant-field-default.md) | A variant without fields is a struct field default (amends `type.struct.8`) *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
