@@ -1,0 +1,141 @@
+## What stays on the heap after SROA and stack allocation, and why (#1974, ADR 1450). Analysis only:
+## `AIL_ESCAPE_REPORT=1 ail build FILE` adds notes that count, per allocation kind, the first use of
+## each remaining allocation that keeps it from being replaced or kept in the frame. It changes no code.
+##
+## The allocations are the calls of `rt.obj_new` (struct and enum objects), `rt.list_new*` and
+## `rt.str*`/`rt.alloc*` results. A value and its `copy`s are one group; a group's reason is the first
+## use found in block order:
+##   returned, jump argument, stored into an object, copied out as a call argument to a user function
+##   that does not only read it, call argument of a runtime function, or other.
+## A group with no disqualifying use ("local only") is one the passes could have taken but did not
+## (too large, stored twice, kind not covered).
+
+fn es_is_alloc(name str) bool
+    name == "rt.obj_new"
+        or name.starts_with("rt.list_new")
+        or name.starts_with("rt.str_new")
+        or name.starts_with("rt.alloc")
+        or name.starts_with("rt.tuple")
+
+## Whether every use of parameter `p` of `f` only reads or writes its slots, or lends it to a parameter that
+## does the same (`sum`): the callee never keeps the object.
+fn es_nonretained(f Func, p int, sum Map[str, List[bool]]) bool
+    for blk in f.blocks
+        for i in blk.insts
+            for j in 0..i.argc()
+                if i.arg(j) != p
+                    continue
+                if (i.op == "load" or i.op == "store") and j == 0
+                    continue
+                if i.op == "call" and st_call_borrows(sum, i.name, j)
+                    continue
+                return false
+        if blk.term.uses().contains(p)
+            return false
+    true
+
+## `borrow_summaries` where writing the object's slots is allowed too.
+fn es_summaries(m Module) Map[str, List[bool]]
+    mut sum := Map[str, List[bool]]()
+    for f in m.funcs
+        if not f.name.starts_with("rt.")
+            sum[f.name] = [st_is_struct(f.vals[p]) for p in f.blocks[0].params]
+    mut changed := true
+    while changed
+        changed = false
+        for f in m.funcs
+            ok0 := sum.get(f.name) else continue
+            mut ok := ok0
+            ps := f.blocks[0].params
+            for j in 0..ps.len()
+                if ok[j] and not es_nonretained(f, ps[j], sum)
+                    ok[j] = false
+                    sum[f.name] = ok
+                    changed = true
+    sum
+
+fn es_reason(f Func, v0 int, sum Map[str, List[bool]], nr Map[str, List[bool]]) str
+    mut grp := Set[int]()
+    grp.add(v0)
+    mut grew := true
+    while grew
+        grew = false
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "copy"
+                    and i.dst >= 0
+                    and grp.contains(i.arg(0))
+                    and not grp.contains(i.dst)
+                    grp.add(i.dst)
+                    grew = true
+    for blk in f.blocks
+        for i in blk.insts
+            for j in 0..i.argc()
+                if not grp.contains(i.arg(j)) or i.op == "copy"
+                    continue
+                if i.op == "load" and j == 0
+                    continue
+                if i.op == "store"
+                    if j == 0
+                        continue
+                    return "stored into an object"
+                if i.op == "call"
+                    if st_call_borrows(sum, i.name, j)
+                        continue
+                    if i.name.starts_with("rt.")
+                        return "runtime call {i.name}"
+                    if st_call_borrows(nr, i.name, j)
+                        return "user call that only writes its slots"
+                    return "user call that keeps it"
+                return "other: {i.op}"
+        t := blk.term
+        if t.value >= 0 and grp.contains(t.value)
+            return "returned"
+        for a in t.args
+            for x in a
+                if grp.contains(x)
+                    return "jump argument"
+        if t.cond >= 0 and grp.contains(t.cond)
+            return "other: branch"
+    "local only"
+
+## Why SROA left a local-only `rt.obj_new` of constant size `size` and kind `tag` (-1 when not constant).
+fn es_local_why(size int, tag int) str
+    if size < 0 or tag < 0
+        return "size or kind not constant"
+    if tag != 4
+        return "kind {tag}"
+    if size / 8 > 16
+        return "over 16 slots"
+    "slot stores or loads not simple"
+
+## The report notes for `m` (one line per allocation kind and reason, then the top functions).
+pub fn escape_report(m Module) List[str]
+    sum := borrow_summaries(m)
+    nr := es_summaries(m)
+    mut counts := Map[str, int]()
+    mut per_fn := Map[str, int]()
+    mut total := 0
+    for f in m.funcs
+        if f.name.starts_with("rt.")
+            continue
+        mut consts := Map[int, int]()
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op == "const" and i.dst >= 0
+                    consts[i.dst] = i.imm
+        for blk in f.blocks
+            for i in blk.insts
+                if i.op != "call" or i.dst < 0 or not es_is_alloc(i.name)
+                    continue
+                mut r := es_reason(f, i.dst, sum, nr)
+                if r == "local only" and i.name == "rt.obj_new"
+                    r = "local only, {es_local_why(consts.get(i.arg(0)) else -1, consts.get(i.arg(1)) else -1)}"
+                key := "{i.name} / {r}"
+                counts[key] = (counts.get(key) else 0) + 1
+                per_fn[f.name] = (per_fn.get(f.name) else 0) + 1
+                total += 1
+    mut out := ["escape report: {total} heap allocation sites remain (static count)"]
+    for k in counts.keys().sorted()
+        out.push("escape report: {counts[k]:>6}  {k}")
+    out
