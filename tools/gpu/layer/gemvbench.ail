@@ -1,0 +1,117 @@
+## Times the float product `quant.gemv_u4f_job_sized` (std.gpu.52) in several shapes (rows a SIMD group, SIMD groups a threadgroup,
+## chunks of loads in flight) on the matrices of a 1.5B model, and prints the read rate in GB/s (weights, scales and biases a product reads).
+## Each shape of matrix is made in enough distinct copies that a run reads from memory, not the cache. Every variant's output is
+## compared with the first one's. Run: `./ail run tools/gpu/layer/gemvbench.ail` (Mac only).
+use std.gpu
+use std.gpu.quant
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed * 2654435761 % 4294967296
+    for _i in 0..4096
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push((s / 65536 % 256).to_u8())
+    mut b := bytes.from_list(xs)
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+fn halves(n int, hi int) bytes
+    bytes.from_list([if i % 2 == 1 then hi.to_u8() else 0.to_u8() for i in 0..n * 2])
+
+struct Mat
+    w gpu.Buffer
+    sc gpu.Buffer
+    bi gpu.Buffer
+
+fn bench_shape(dev gpu.Device, name str, rows int, cols int, copies int, reps int) ! gpu.GpuError
+    group := 64
+    gb := group / 2
+    groups := cols / group
+    rb := cols / 2
+    mut ms := List[Mat]()
+    for k in 0..copies
+        ms.push(Mat(
+            w: dev.upload(noise(rows * rb, k + 1))?,
+            sc: dev.upload(halves(rows * groups, 0x28))?,
+            bi: dev.upload(halves(rows * groups, 0x90))?,
+        ))
+    xb := dev.buffer(4 * cols)?
+    xb.write_f32([((k * 7 + 3) % 23).to_float() / 11.0 - 1.0 for k in 0..cols])
+    res := dev.buffer(4 * rows)?
+    out := dev.buffer(4 * rows)?
+    bytes_a_product := rows * rb + 4 * rows * groups
+    variants := [
+        [4, 2, 1],
+        [4, 2, 2],
+        [8, 2, 1],
+        [8, 2, 2],
+        [2, 2, 1],
+        [2, 2, 2],
+        [4, 4, 1],
+        [4, 4, 2],
+        [8, 4, 1],
+        [8, 4, 2],
+        [4, 1, 1],
+        [4, 1, 2],
+        [8, 1, 1],
+        [8, 1, 2],
+        [1, 8, 1],
+        [2, 8, 2],
+    ]
+    mut base := List[float]()
+    print("== {name}: {rows} x {cols}, {copies} copies, {bytes_a_product.to_float() / 1000000.0:.1} MB a product")
+    for v in variants
+        p := quant.gemv_u4f_pipeline_with(dev, v[0], v[1], v[2])?
+        mut jobs := List[gpu.Job]()
+        for r in 0..reps
+            m := ms[r % copies]
+            jobs.push(quant.gemv_u4f_job_sized(
+                p,
+                m.w,
+                xb,
+                m.sc,
+                m.bi,
+                res,
+                out,
+                rows,
+                groups,
+                rb,
+                gb,
+                0,
+                false,
+                v[0] * v[1],
+                32 * v[1],
+            ))
+        dev.run_all(jobs)?
+        mut best := 1000000.0
+        for _t in 0..3
+            t0 := time.mono_ns()
+            dev.run_all(jobs)?
+            ms_run := (time.mono_ns() - t0).to_float() / 1000000.0
+            if ms_run < best
+                best = ms_run
+        got := out.read_f32(rows)
+        mut note := ""
+        if base.len() == 0
+            base = got
+        else
+            mut worst := 0.0
+            for i in 0..rows
+                e := (got[i] - base[i]).abs()
+                if e > worst
+                    worst = e
+            note = if worst > 0.001 then " DIFFERS {worst}" else ""
+        gbs := (reps * bytes_a_product).to_float() / (best / 1000.0) / 1000000000.0
+        print("  rps {v[0]} nsg {v[1]} unroll {v[2]}: {best / reps.to_float() * 1000.0:.0} us a product, {gbs:.1} GB/s{note}")
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    print("device {dev.name()}")
+    bench_shape(dev, "head", 151936, 1536, 2, 6)?
+    bench_shape(dev, "gate+up", 17920, 1536, 6, 12)?
+    bench_shape(dev, "down", 1536, 8960, 12, 24)?
+    bench_shape(dev, "qkv", 2048, 1536, 24, 48)?

@@ -1,0 +1,179 @@
+## Times a whole decode token of a model-sized 4-bit decoder on Metal in the three activation forms of std.gpu.token (std.gpu.52):
+## float (`planes` 0), one digit (1) and three digits (3), and compares the float and one-digit logits with the three-digit
+## (exact integer) ones. The weights are made up (pseudo-random bytes, distinct buffers a layer so the reads come from memory),
+## so the time is that of the shape and the agreement is of numbers, not of a model's text; the model's top-token agreement
+## is measured through ail-llm. Run: `./ail run tools/gpu/layer/floatbench.ail [POS [LAYERS [REPS]]]` (Mac only).
+## Shape: Qwen-style 1.5B (dim 1536, 12 heads, 2 KV heads, head 128, ffn 8960, 28 layers, vocab 151936, group 64).
+use std.gpu
+use std.gpu.token
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed * 2654435761 % 4294967296
+    for _i in 0..4096
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push((s / 65536 % 256).to_u8())
+    mut b := bytes.from_list(xs)
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+fn scales(n int, v int) bytes
+    # half-precision numbers: 0x2800 is 0.03125; the bias is small
+    bytes.from_list([if i % 2 == 1 then v.to_u8() else 0.to_u8() for i in 0..n * 2])
+
+fn mat(dev gpu.Device, rows int, cols int, group int, seed int) token.QMat ! gpu.GpuError
+    p := token.QPart(
+        rows: rows,
+        w: noise(rows * cols / 2, seed),
+        sc: scales(rows * cols / group, 0x28),
+        bi: scales(rows * cols / group, 0x90),
+        bias: [],
+    )
+    token.upload_qmat(dev, cols, [p])?
+
+fn build(dev gpu.Device, c token.TokenCfg) token.Decoder ! gpu.GpuError
+    mut ls := List[token.TokenLayer]()
+    w := c.nkv * c.hd
+    ones := |n int| token.upload_f32(dev, [1.0 for _i in 0..n])
+    for l in 0..c.layers
+        ls.push(token.TokenLayer(
+            qkv: mat(dev, c.dim + 2 * w, c.dim, c.group, 10 * l + 1)?,
+            o: mat(dev, c.dim, c.dim, c.group, 10 * l + 2)?,
+            gu: mat(dev, 2 * c.ffn, c.dim, c.group, 10 * l + 3)?,
+            down: mat(dev, c.dim, c.ffn, c.group, 10 * l + 4)?,
+            ln1: ones(c.dim)?,
+            ln2: ones(c.dim)?,
+        ))
+    token.open_decoder(dev, c, ls, ones(c.dim)?, mat(dev, c.vocab, c.dim, c.group, 99)?)?
+
+fn cfg(layers int, planes int) token.TokenCfg
+    token.TokenCfg(
+        dim: 1536,
+        nh: 12,
+        nkv: 2,
+        hd: 128,
+        ffn: 8960,
+        layers: layers,
+        vocab: 151936,
+        group: 64,
+        maxn: 1024,
+        planes: planes,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 1000000.0,
+        mid: 7.5,
+    )
+
+fn input(i int, dim int) List[float]
+    [((i * 7 + k * 13) % 17).to_float() / 8.0 - 1.0 for k in 0..dim]
+
+## Median milliseconds of `reps` steps at `pos` (after the caches are filled to it), and the logits and token of the last.
+fn time_form(
+    dev gpu.Device,
+    layers int,
+    planes int,
+    pos int,
+    reps int,
+)(float, List[float], int) ! gpu.GpuError
+    d := build(dev, cfg(layers, planes))?
+    mut ms := List[float]()
+    mut t := 0
+    mut logits := List[float]()
+    for p in 0..pos
+        d.step(input(p, 1536), p)?
+    for r in 0..reps
+        t0 := time.mono_ns()
+        t = d.step(input(pos, 1536), pos)?
+        ms.push((time.mono_ns() - t0).to_float() / 1000000.0)
+        if r == reps - 1
+            logits = d.read_logits()?
+    (ms.sorted()[ms.len() / 2], logits, t)
+
+fn rel_err(a List[float], reference List[float]) float
+    mut worst := 0.0
+    mut big := 0.0
+    for v in reference
+        if v.abs() > big
+            big = v.abs()
+    for i in 0..a.len()
+        e := (a[i] - reference[i]).abs()
+        if e > worst
+            worst = e
+    worst / big
+
+## `floatbench.ail debug`: one layer at position 0 in the exact and the float form, and the error of each stage (the stacked q, k, v;
+## the hidden state after the attention; the stacked gate and up; the hidden state after the layer; the logits).
+fn debug(dev gpu.Device, half bool) ! gpu.GpuError
+    a := build(dev, cfg(1, 3))?
+    b := build(dev, cfg(1, if half then -1 else 0))?
+    x := input(0, 1536)
+    a.step(x, 0)?
+    b.step(x, 0)?
+    for name in ["qkv", "x2", "gu", "x"]
+        print("{name}: max error / max magnitude {rel_err(b.read_debug(name)?, a.read_debug(name)?):.2e}")
+    print("logits: {rel_err(b.read_logits()?, a.read_logits()?):.2e}")
+
+## `floatbench.ail profile [half]`: where a float token's time goes: each job alone, repeated in one command buffer (microseconds a
+## run), a layer's jobs times 28, then the head. The sum is compared with the whole token.
+fn profile(dev gpu.Device, half bool) ! gpu.GpuError
+    d := build(dev, cfg(28, if half then -1 else 0))?
+    for p in 0..255
+        d.step(input(p, 1536), p)?
+    rows := d.profile(255, 20)?
+    mut layer_us := 0.0
+    mut total_us := 0.0
+    for r in rows
+        mult := if r.0 == "final_norm" or r.0 == "head" or r.0 == "argmax" then 1.0 else 28.0
+        total_us += r.1 * mult
+        if mult > 1.0
+            layer_us += r.1
+        print("  {r.0}: {r.1:.1} us{if mult > 1.0 then " x 28 = {r.1 * 28.0 / 1000.0:.2} ms" else ""}")
+    print("sum of the jobs {total_us / 1000.0:.2} ms (a layer {layer_us:.0} us)")
+    mut ms := List[float]()
+    for _i in 0..7
+        t0 := time.mono_ns()
+        d.step(input(255, 1536), 255)?
+        ms.push((time.mono_ns() - t0).to_float() / 1000000.0)
+    print("whole token {ms.sorted()[3]:.2} ms")
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    if args.len() > 0 and args[0] == "profile"
+        d1 := gpu.open() else
+            print("no metal")
+            return
+        profile(d1, false)?
+        profile(d1, true)?
+        return
+    if args.len() > 0 and args[0] == "debug"
+        d0 := gpu.open() else
+            print("no metal")
+            return
+        debug(d0, false)?
+        debug(d0, true)?
+        return
+    pos := if args.len() > 0 then args[0].to_int() else 255 else 255
+    layers := if args.len() > 1 then args[1].to_int() else 28 else 28
+    reps := if args.len() > 2 then args[2].to_int() else 7 else 7
+    dev := gpu.open() else
+        print("no metal")
+        return
+    print("device {dev.name()}, {layers} layers, position {pos}")
+    exact := time_form(dev, layers, 3, pos, reps)?
+    one := time_form(dev, layers, 1, pos, reps)?
+    flt := time_form(dev, layers, 0, pos, reps)?
+    hlf := time_form(dev, layers, -1, pos, reps)?
+    print("three digits (exact): {exact.0:.2} ms  token {exact.2}")
+    print("one digit:            {one.0:.2} ms  token {one.2}  max logit error / max |logit| {rel_err(one.1, exact.1):.2e}")
+    print("float:                {flt.0:.2} ms  token {flt.2}  max logit error / max |logit| {rel_err(flt.1, exact.1):.2e}")
+    print("float, half acts:     {hlf.0:.2} ms  token {hlf.2}  max logit error / max |logit| {rel_err(hlf.1, exact.1):.2e}")
+    # the weights a token reads: 4 bits a weight and a 4-byte scale and bias a group, over every matrix and the head
+    c := cfg(layers, 0)
+    w := c.nkv * c.hd
+    weights := layers
+        * ((c.dim + 2 * w) * c.dim + c.dim * c.dim + 2 * c.ffn * c.dim + c.dim * c.ffn)
+        + c.vocab * c.dim
+    gb := weights.to_float() / 2.0 * (1.0 + 4.0 / (c.group.to_float() / 2.0)) / 1000000000.0
+    print("weights read a token: {gb:.3} GB; float form {gb / (flt.0 / 1000.0):.1} GB/s overall")
