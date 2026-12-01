@@ -215,13 +215,18 @@ fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res
     cs[9] = self.cfg.sfmt
     gpu.Job(p: j.p, bufs: j.bufs, consts: cs, n: j.n, tg: j.tg)
 
-## The jobs of one token at position `pos` (std.gpu.46): every layer, then the head and the argmax. The input is in `x`.
-fn Decoder.jobs(self, pos int) List[gpu.Job]
+## Layers in a command buffer of a token: 24 dispatches, in the 12 to 48 that measured best (std.gpu.50).
+CHUNK_LAYERS := 2
+
+## The jobs of one token at position `pos` (std.gpu.46), in the command buffers of `CHUNK_LAYERS` layers; the last also has the
+## head and the argmax. The input is in `x`.
+fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
     c := self.cfg
     n := pos + 1
     eps := c.eps.to_f32()
     mid := c.mid.to_f32()
     w := c.nkv * c.hd
+    mut chunks := List[List[gpu.Job]]()
     mut jobs := List[gpu.Job]()
     for li in 0..c.layers
         l := self.layers[li]
@@ -323,6 +328,11 @@ fn Decoder.jobs(self, pos int) List[gpu.Job]
             mid,
         ))
         jobs.push(self.product(l.down, pb, self.x, self.x2, true))
+        # A command buffer of two layers is committed as soon as it is encoded (std.gpu.50): the device runs it while the CPU
+        # encodes the next. Measured on the M2: 33.0 ms against 38.5 for one buffer, one digit.
+        if li % CHUNK_LAYERS == CHUNK_LAYERS - 1
+            chunks.push(jobs)
+            jobs = List[gpu.Job]()
     pa := self.pa
     jobs.push(self.k32.rms_pack(
         self.x,
@@ -342,7 +352,8 @@ fn Decoder.jobs(self, pos int) List[gpu.Job]
     ))
     jobs.push(self.product(self.head, pa, self.logits, self.logits, false))
     jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
-    jobs
+    chunks.push(jobs)
+    chunks
 
 ## The rotation tables of position `pos`: `cos` and `sin` of `pos / theta^(2 i / hd)`, as `f32` (the CPU reference's).
 fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
@@ -360,7 +371,7 @@ pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
     t := rope_tables(self.cfg, pos)
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
-    self.dev.run_all(self.jobs(pos))?
+    self.dev.run_chunks(self.jobs(pos))?
     self.tok.read_i32(1)[0]
 
 ## The logits of the last token (std.gpu.48): `vocab` numbers, read back only on request.
