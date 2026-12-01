@@ -1523,6 +1523,10 @@ class HostForm : Form
     readonly List<Control> leaves = new List<Control>();
     Look look = Look.From(new Node());
     CaptionButtons caption; // only in edge mode (std.app.25, std.app.33)
+    // The initial client size in points: 1000 by 720, the app's `size` (std.app.35) or AIL_APP_SIZE=WxH, which wins.
+    int startW = 1000, startH = 720;
+    bool sizeFromEnv, sizeSeen;
+    System.Windows.Forms.Timer shotTimer; // AIL_APP_SHOT=FILE.png: the window as a PNG once the app is idle (kksimp/ail#1752)
 
     const int WM_NCCALCSIZE = 0x0083, WM_NCHITTEST = 0x0084, WM_NCLBUTTONDOWN = 0x00A1;
     const int HTCLIENT = 1, HTCAPTION = 2, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14;
@@ -1541,7 +1545,11 @@ class HostForm : Form
     public HostForm()
     {
         Text = "AIL";
-        ClientSize = new Size(Dpi.Px(1000), Dpi.Px(720));
+        string envSize = Environment.GetEnvironmentVariable("AIL_APP_SIZE");
+        int ew, eh;
+        if (!string.IsNullOrEmpty(envSize) && ParseSize(envSize, out ew, out eh)) { startW = ew; startH = eh; sizeFromEnv = true; }
+        else if (!string.IsNullOrEmpty(envSize)) Console.Error.WriteLine("AIL App Host: AIL_APP_SIZE must be WIDTHxHEIGHT, at least 340x240; using 1000x720");
+        ClientSize = new Size(Dpi.Px(startW), Dpi.Px(startH));
         MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
         Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
         SetIcon();
@@ -1549,6 +1557,54 @@ class HostForm : Form
         Padding = new Padding(Dpi.Px(8));
         BackColor = look.Bg;
         ForeColor = look.Fg;
+    }
+
+    static bool ParseSize(string t, out int w, out int h)
+    {
+        w = 0; h = 0;
+        string[] p = t.Split('x');
+        return p.Length == 2 && int.TryParse(p[0], out w) && int.TryParse(p[1], out h) && w >= 340 && h >= 240 && w <= 16384 && h <= 16384;
+    }
+
+    /// std.app.35: the size the app asks for on its first `view` line, unless AIL_APP_SIZE was set.
+    public void ApplySize(int w, int h)
+    {
+        if (sizeSeen) return;
+        sizeSeen = true;
+        if (sizeFromEnv || w < 340 || h < 240 || w > 16384 || h > 16384) return;
+        startW = w; startH = h;
+        ClientSize = new Size(Dpi.Px(w), Dpi.Px(h));
+    }
+
+    /// Re-arms the idle timer; when it fires the window is written to AIL_APP_SHOT.
+    void ShotArm()
+    {
+        string path = Environment.GetEnvironmentVariable("AIL_APP_SHOT");
+        if (string.IsNullOrEmpty(path)) return;
+        if (shotTimer == null)
+        {
+            shotTimer = new System.Windows.Forms.Timer { Interval = 400 };
+            shotTimer.Tick += delegate { ShotNow(path); };
+        }
+        shotTimer.Stop();
+        shotTimer.Start();
+    }
+
+    void ShotNow(string path)
+    {
+        shotTimer.Stop();
+        bool ok = false;
+        try
+        {
+            using (var bmp = new Bitmap(Width, Height))
+            {
+                DrawToBitmap(bmp, new Rectangle(0, 0, Width, Height));
+                bmp.Save(path, ImageFormat.Png);
+                ok = true;
+            }
+        }
+        catch (Exception ex) { Console.Error.WriteLine("AIL App Host: cannot write " + path + ": " + ex.Message); }
+        if (!ok || Environment.GetEnvironmentVariable("AIL_APP_SHOT_EXIT") == "1") Application.Exit();
     }
 
     /// AIL_APP_ICON names a PNG for the window and the taskbar.
@@ -1568,7 +1624,7 @@ class HostForm : Form
         if (Math.Abs(Dpi.Scale - before) > 0.001)
         {
             // The window is on a monitor with another scale than the primary one.
-            ClientSize = new Size(Dpi.Px(1000), Dpi.Px(720));
+            ClientSize = new Size(Dpi.Px(startW), Dpi.Px(startH));
             MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
             Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
         }
@@ -1715,6 +1771,7 @@ class HostForm : Form
     {
         Dpi.Hover = hover;
         Text = title;
+        ShotArm();
         SetEdge(edge && Look.Edge(tree));
         Look next = Look.From(tree);
         string s = tree.Shape() + "|" + next.Key() + (EdgeMode.On ? "|edge" : "");
@@ -2124,8 +2181,10 @@ static class Program
                 string focus = Json.Text(Json.Get(obj, "focus"));
                 bool hover = Json.Flag(Json.Get(obj, "hover"));
                 bool edge = Json.Flag(Json.Get(obj, "edge"));
+                object zobj = Json.Get(obj, "size");
+                int zw = (int)Json.Num(Json.Get(zobj, "w")), zh = (int)Json.Num(Json.Get(zobj, "h"));
                 Node tree = Node.Decode(Json.Get(obj, "tree"));
-                form.BeginInvoke((Action)delegate { form.ShowView(title.Length > 0 ? title : "AIL", focus, tree, hover, edge); });
+                form.BeginInvoke((Action)delegate { form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : "AIL", focus, tree, hover, edge); });
             }
             form.BeginInvoke((Action)delegate { Application.Exit(); });
         });

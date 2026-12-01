@@ -25,8 +25,10 @@ final class Model: ObservableObject {
         self.tree = tree
         Edge.apply(self)
         Edge.own?.title = title
+        Shot.arm()
         if !started {
             started = true
+            WindowSize.applyRequest()
             var f = Edge.insets(Edge.window(nil))
             f["sans_line"] = sansLine()
             Outbox.shared.send("start", f)
@@ -99,7 +101,7 @@ func startReader() {
 
 /// A plain window holding the same root, for when the SwiftUI scene opens none.
 func openFallbackWindow() {
-    let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720),
+    let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: WindowSize.initial.0, height: WindowSize.initial.1),
                        styleMask: [.titled, .closable, .miniaturizable, .resizable],
                        backing: .buffered, defer: false)
     win.title = Model.shared.title
@@ -127,7 +129,7 @@ struct HostApp: App {
                 .navigationTitle(model.title)
                 .onAppear { startReader() }
         }
-        .defaultSize(width: 1000, height: 720)
+        .defaultSize(width: CGFloat(WindowSize.initial.0), height: CGFloat(WindowSize.initial.1))
     }
 }
 
