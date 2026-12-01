@@ -451,6 +451,38 @@ static inline int layer32_u4i8(device const uint *wp, device const uint *xt, uin
     return total;
 }
 
+// Two groups of 32 bytes (`gw` 8) at once for one lane: every 16-byte load of both is issued before the first multiply, so a thread
+// of a row of many groups keeps 12 loads in flight instead of 3 (the same exact integer sums as two `layer32_u4i8`).
+static inline int2 layer32_u4i8_pair(device const uint *wa, device const uint *xa, device const uint *wb, device const uint *xb) {
+    device const uint4 *wa4 = (device const uint4 *)wa;
+    device const uint4 *wb4 = (device const uint4 *)wb;
+    device const uint4 *xa4 = (device const uint4 *)xa;
+    device const uint4 *xb4 = (device const uint4 *)xb;
+    uint4 wa0 = wa4[0], wa1 = wa4[1], wb0 = wb4[0], wb1 = wb4[1];
+    uint4 la0 = xa4[0], la1 = xa4[1], ha0 = xa4[2], ha1 = xa4[3];
+    uint4 lb0 = xb4[0], lb1 = xb4[1], hb0 = xb4[2], hb1 = xb4[3];
+    int2 total = int2(0);
+    for (int h = 0; h < 2; h++) {
+        uint4 wv = h == 0 ? wa0 : wa1;
+        uint4 lo = h == 0 ? la0 : la1;
+        uint4 hi = h == 0 ? ha0 : ha1;
+        short4 s = short4(0);
+        for (int c = 0; c < 4; c++)
+            s += short4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu)) * short4(as_type<char4>(lo[c]))
+               + short4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu)) * short4(as_type<char4>(hi[c]));
+        total.x += int(s.x) + int(s.y) + int(s.z) + int(s.w);
+        wv = h == 0 ? wb0 : wb1;
+        lo = h == 0 ? lb0 : lb1;
+        hi = h == 0 ? hb0 : hb1;
+        s = short4(0);
+        for (int c = 0; c < 4; c++)
+            s += short4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu)) * short4(as_type<char4>(lo[c]))
+               + short4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu)) * short4(as_type<char4>(hi[c]));
+        total.y += int(s.x) + int(s.y) + int(s.z) + int(s.w);
+    }
+    return total;
+}
+
 // `layer32_u4i8` for the three digit planes at once: the weights are read once.
 static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, device const uint *xb, device const uint *xc, uint gw) {
     device const uint4 *w4 = (device const uint4 *)wp;
@@ -551,7 +583,7 @@ kernel void NAME(                                                               
     e32_acc_init(acc);                                                                                                  \
     int cp = 4;                                                                                                         \
     while (cp < groups) cp *= 2;                                                                                        \
-    bool coop = rounds == 0 && xp == 0 && tpr >= 4 && (tpr & (tpr - 1)) == 0 && groups >= tpr && cp >= tpr;            \
+    bool coop = rounds == 0 && xp == 0 && tpr >= 4 && (tpr & (tpr - 1)) == 0 && groups >= tpr && cp >= tpr;             \
     int csz = cp / tpr;                                                                                                 \
     float coop_total = 0.0f;                                                                                            \
     for (int r = 0; r < nr; r++) {                                                                                      \
@@ -559,14 +591,30 @@ kernel void NAME(                                                               
         int lim = base + span < groups ? base + span : groups;                                                          \
         int ga = base + t * run;                                                                                        \
         int gz = ga + run < lim ? ga + run : lim;                                                                       \
-        for (int g = ga; g < gz && live; g++) {                                                                         \
+        int step = 1;                                                                                                   \
+        for (int gs = ga; gs < gz && live; gs += step) {                                                                \
+            bool two = rounds == 0 && mode != 0 && xp != 2 && gw == 8u && gs + 1 < gz;                                  \
+            step = two ? 2 : 1;                                                                                         \
+            int pa0 = 0;                                                                                                \
+            int pa1 = 0;                                                                                                \
+            if (two) {                                                                                                  \
+                device const uint *wpa = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(gs) * ulong(gb));\
+                device const uint *wpb = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(gs + 1) * ulong(gb));\
+                int2 pp = layer32_u4i8_pair(wpa, x0 + uint(gs) * 2u * gw, wpb, x0 + uint(gs + 1) * 2u * gw);            \
+                pa0 = pp.x;                                                                                             \
+                pa1 = pp.y;                                                                                             \
+            }                                                                                                           \
+            for (int u = 0; u < (two ? 2 : 1); u++) {                                                                   \
+            int g = gs + u;                                                                                             \
             device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(g) * ulong(gb));      \
             uint c0 = uint(g) * 2u * gw;                                                                                \
             int a0 = 0;                                                                                                 \
             int a1 = 0;                                                                                                 \
             int a2 = 0;                                                                                                 \
             if (xp != 2) {                                                                                              \
-                if (mode == 0) {                                                                                        \
+                if (two) {                                                                                              \
+                    a0 = u == 0 ? pa0 : pa1;                                                                            \
+                } else if (mode == 0) {                                                                                 \
                     int3 a = layer32_u4i8x3(wp, x0 + c0, x1 + c0, x2 + c0, gw);                                         \
                     a0 = a.x;                                                                                           \
                     a1 = a.y;                                                                                           \
@@ -582,6 +630,7 @@ kernel void NAME(                                                               
                 e32_acc_push(acc, term);                                                                                \
             else                                                                                                        \
                 terms[rl * span + g - base] = term;                                                                     \
+            }                                                                                                           \
         }                                                                                                               \
         if (alone)                                                                                                      \
             break;                                                                                                      \

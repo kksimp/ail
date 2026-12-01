@@ -8,11 +8,13 @@ g++ -O1 -ffp-contract=off -std=c++17 -o "$out/sf64" tools/gpu/test_sf64.cpp
 g++ -O1 -ffp-contract=off -std=c++17 -pthread -o "$out/ops" tools/gpu/test_ops.cpp
 g++ -O1 -ffp-contract=off -std=c++17 -pthread -o "$out/ops32" tools/gpu/test_ops32.cpp
 g++ -O1 -ffp-contract=off -std=c++17 -pthread -o "$out/product32" tools/gpu/test_product32.cpp
+g++ -O1 -ffp-contract=off -std=c++17 -pthread -DGW=8 -o "$out/product32w8" tools/gpu/test_product32.cpp
 for cfg in "1 32" "2 32" "4 32" "1 1" "1 4" "2 8" "4 4"; do set -- $cfg; g++ -O1 -ffp-contract=off -std=c++17 -pthread -DFQ_R=$1 -DFQ_NO=$2 -o "$out/fused32_$1_$2" tools/gpu/test_fused32.cpp; done
 "$out/sf64"
 "$out/ops"
 "$out/ops32"
 "$out/product32" | tail -1
+"$out/product32w8" | tail -1
 if grep -nE '^}\s+\\$' tools/gpu/msl/layer32.h; then exit 1; fi  # a macro's last line must not continue (it would swallow the next line in Metal only)
 for cfg in "1 32" "2 32" "4 32" "1 1" "1 4" "2 8" "4 4"; do set -- $cfg; "$out/fused32_$1_$2"; done
 python3 tools/gpu/gen_msl.py --check

@@ -37,6 +37,7 @@ static void shim_barrier() {
 #undef SF_THREAD
 #include "msl/ops32.h"
 struct int3 { int x, y, z; };
+struct int2 { int x, y; };
 static int dot1(const uint *wp, const uint *xt, uint gw) {
     int t = 0;
     for (uint i = 0; i < gw; i++)
@@ -49,6 +50,9 @@ static int dot1(const uint *wp, const uint *xt, uint gw) {
 static int layer32_u4i8(const uint *wp, const uint *xt, uint gw) { return dot1(wp, xt, gw); }
 static int3 layer32_u4i8x3(const uint *wp, const uint *xa, const uint *xb, const uint *xc, uint gw) {
     return int3{dot1(wp, xa, gw), dot1(wp, xb, gw), dot1(wp, xc, gw)};
+}
+static int2 layer32_u4i8_pair(const uint *wa, const uint *xa, const uint *wb, const uint *xb) {
+    return int2{dot1(wa, xa, 8), dot1(wb, xb, 8)};
 }
 #include "msl/layer32.h"
 LAYER32_PRODUCT(product_c512, 512)
@@ -68,8 +72,11 @@ static std::mt19937 rng(7);
 static uint rnd() { return rng(); }
 static ushort f16bits(float f) { _Float16 h = (_Float16)f; ushort u; memcpy(&u, &h, 2); return u; }
 
+#ifndef GW
+#define GW 4  // words of weights a group (the model's 64-column group is 8: the paired loads of layer32_u4i8_pair)
+#endif
 static int run(int groups, int tpr, int rpt, int rounds, int mode, int rows, int has_res) {
-    const int gb = 16, gw = 4;  // 32 weights a group
+    const int gw = GW, gb = 4 * GW;
     int rb = groups * gb;
     std::vector<uchar> w(size_t(rows) * rb);
     for (auto &b : w) b = uchar(rnd());
