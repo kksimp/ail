@@ -521,6 +521,7 @@ fn prop_test(id int, n int) bool
 F_I := 1
 F_S := 2
 F_M := 4
+F_L := 8
 
 # Node kinds: 0 empty, 1 char (a, fold b), 2 any (a = dotall), 3 class (a, fold b),
 # 4 assert (a), 5 cat (first child a), 6 alt (first child a), 7 group (index a
@@ -747,16 +748,31 @@ fn P.atom(mut self) int
     if c == '['
         return self.class_node(at, f)
     if c == '.'
+        if f.bit_and(F_L) != 0 and f.bit_and(F_S) == 0
+            return self.line_dot()
         return self.mk(2, if f.bit_and(F_S) != 0 then 1 else 0, 0, 0, 0)
     if c == '^'
+        if f.bit_and(F_M) != 0 and f.bit_and(F_L) != 0
+            return self.mk(4, 6, 0, 0, 0)
         return self.mk(4, if f.bit_and(F_M) != 0 then 2 else 0, 0, 0, 0)
     if c == '$'
+        if f.bit_and(F_M) != 0 and f.bit_and(F_L) != 0
+            return self.mk(4, 7, 0, 0, 0)
         return self.mk(4, if f.bit_and(F_M) != 0 then 3 else 1, 0, 0, 0)
     if c == '*' or c == '+' or c == '?'
         return self.fail(at, "nothing_to_repeat", "`{c}` has nothing before it to repeat")
     if c == '\\'
         return self.escape(f, at)
     self.mk(1, c.code(), if f.bit_and(F_I) != 0 then 1 else 0, 0, 0)
+
+## `.` under `(?l)` without `s`: any character but `\n`, `\r`, U+2028 and U+2029 (std.regex.30).
+fn P.line_dot(mut self) int
+    self.cls_at.push(self.cls_items.len())
+    self.cls_neg.push(1)
+    self.range_item(10, 10)
+    self.range_item(13, 13)
+    self.range_item(8232, 8233)
+    self.mk(3, self.cls_at.len() - 1, 0, 0, 0)
 
 fn P.group(mut self, at int) int
     f := self.fl
@@ -831,8 +847,10 @@ fn P.group(mut self, at int) int
                     bit = F_S
                 elif d == 'm'
                     bit = F_M
+                elif d == 'l'
+                    bit = F_L
                 if bit != 0
-                    inner = if on then inner.bit_or(bit) else inner.bit_and(7 - bit)
+                    inner = if on then inner.bit_or(bit) else inner.bit_and(15 - bit)
                 elif d == '-' and on
                     on = false
                 elif d == ')'
@@ -846,7 +864,7 @@ fn P.group(mut self, at int) int
                     return self.fail(
                         self.pos - 1,
                         "bad_flag",
-                        "`{d}` isn't a flag; the flags are i, s and m",
+                        "`{d}` isn't a flag; the flags are i, s, m and l",
                     )
     else
         index = self.groups
@@ -1825,6 +1843,10 @@ fn class_matches(re Regex, k int, n int, fold bool) bool
         hit = class_has(re, k, lower_of(n)) or class_has(re, k, upper_of(n))
     hit != (re.cls_neg[k] == 1)
 
+## The line terminators of `(?l)` (std.regex.30): `\n`, `\r`, U+2028, U+2029.
+fn is_line_end(c int) bool
+    c == 10 or c == 13 or c == 8232 or c == 8233
+
 fn holds(a int, text List[char], pos int) bool
     before := pos > 0 and is_word(text[pos - 1].code())
     after := pos < text.len() and is_word(text[pos].code())
@@ -1836,6 +1858,10 @@ fn holds(a int, text List[char], pos int) bool
         return pos == 0 or text[pos - 1].code() == 10
     if a == 3
         return pos == text.len() or text[pos].code() == 10
+    if a == 6
+        return pos == 0 or is_line_end(text[pos - 1].code())
+    if a == 7
+        return pos == text.len() or is_line_end(text[pos].code())
     if a == 4
         return before != after
     before == after
