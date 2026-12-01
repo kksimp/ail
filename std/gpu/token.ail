@@ -450,6 +450,15 @@ fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
 ## argmax, in one command buffer, and returns the chosen token (std.gpu.46). The caches hold positions `0 .. pos - 1` from
 ## the earlier calls; positions are fed in order, from 0.
 pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
+    self.step_with(x, pos, 0)
+
+## Splits the first job off the first command buffer of a token (an option of `Decoder.step_with`), so the device starts
+## while the CPU encodes the rest.
+pub STEP_SPLIT_FIRST := 8
+
+## `step` with the encoding `opts` (experimental, for tuning, ADR 1454): the `gpu.ENC_*` flags of `Device.run_chunks_with`
+## and `STEP_SPLIT_FIRST`. The numbers are those of `step` for every option but `gpu.ENC_NO_BARRIER`.
+pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuError
     assert(pos >= 0 and pos < self.cfg.maxn, "std.gpu.46: the position is inside the caches")
     assert(x.len() == self.cfg.dim, "std.gpu.46: one input of dim numbers")
     t0 := time.mono_ns()
@@ -458,9 +467,12 @@ pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
     t1 := time.mono_ns()
-    chunks := self.jobs(pos)
+    mut chunks := self.jobs(pos)
+    if opts / STEP_SPLIT_FIRST % 2 == 1
+        c0 := chunks[0]
+        chunks = [[c0[0]], c0[1..c0.len()]].concat(chunks[1..chunks.len()])
     t2 := time.mono_ns()
-    self.dev.run_chunks(chunks)?
+    self.dev.run_chunks_with(chunks, opts % STEP_SPLIT_FIRST)?
     t3 := time.mono_ns()
     tok := self.tok.read_i32(1)[0]
     # `AIL_GPU_TOKEN_TIMING=1` prints where a token's time goes: the inputs written, the jobs built, the run (encoding and
