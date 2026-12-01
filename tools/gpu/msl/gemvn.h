@@ -84,3 +84,75 @@ kernel void argmax_h(
     }
 }
 #endif
+
+// The whole attention of one head in one threadgroup of 512 (float mode, half-precision activations; the GPU's own order of the
+// sums, not the bits of the four-job plan): the scores of the `n` positions (each thread a whole dot product, the query in
+// threadgroup memory), their maximum, the exponentials and their sum, then the values weighted by them, `512 / hd` partitions of
+// the positions a dimension, added and divided by the sum. Replaces the scores, softmax, blocks and sum jobs: three dispatches
+// fewer a layer. `n` at most 2048, `hd` divides 512 and is a multiple of 4.
+#ifdef __METAL_VERSION__
+kernel void attn_one_h(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    constant int &n [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 qs[128];
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float acc[512];
+    int kvh = int(h) / rep;
+    int hd4 = hd / 4;
+    device const float4 *q4 = (device const float4 *)(qkv + int(h) * hd);
+    if (int(lid) < hd4) qs[lid] = q4[lid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale = as_type<float>(scale_bits);
+    float mx = -INFINITY;
+    for (int t = int(lid); t < n; t += 512) {
+        device const half4 *kp = (device const half4 *)(kc + (t * nkv + kvh) * hd);
+        float4 d4 = float4(0.0f);
+        for (int j = 0; j < hd4; j++) d4 = fma(float4(kp[j]), qs[j], d4);
+        float d = ((d4.x + d4.y) + (d4.z + d4.w)) * scale;
+        sc[t] = d;
+        mx = max(mx, d);
+    }
+    mx = simd_max(mx);
+    if (lane == 0) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (int i = 1; i < 16; i++) mx = max(mx, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    for (int t = int(lid); t < n; t += 512) {
+        float e = exp(sc[t] - mx);
+        sc[t] = e;
+        s += e;
+    }
+    s = simd_sum(s);
+    if (lane == 0) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 16; i++) tot += red[i];
+    int parts = 512 / hd;
+    int d = int(lid) % hd;
+    int p = int(lid) / hd;
+    float o = 0.0f;
+    device const ushort *vp = vc + kvh * hd + d;
+    for (int t = p; t < n; t += parts) o = fma(sc[t], float(as_type<half>(vp[t * nkv * hd])), o);
+    acc[lid] = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(lid) < hd) {
+        float r = 0.0f;
+        for (int k = 0; k < parts; k++) r += acc[k * hd + int(lid)];
+        out[int(h) * hd + int(lid)] = half(r / tot);
+    }
+}
+#endif
