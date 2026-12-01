@@ -1,0 +1,942 @@
+## std.image.av1 (ADR 1433): the AV1 bitstream of one still picture, written in AIL
+## from the AV1 specification (Alliance for Open Media). This part reads the OBU
+## layer, the sequence header and the frame header of an intra frame, and finds the
+## bytes of the tile data; the pixel decoder follows in later parts. Section numbers
+## are the specification's (5.3 OBU, 5.5 sequence header, 5.9 frame header).
+##
+##     s := av1.parse(payload)?
+##     print("{s.frame.width}x{s.frame.height} q {s.frame.base_q_idx}")
+
+## Why an AV1 stream could not be read (std.avif.6).
+pub error struct Av1Error "av1: {self.why}"
+    pub kind Av1Kind
+    pub why str
+
+## The class of a failure (std.avif.6).
+pub enum Av1Kind
+    Truncated
+    BadStream
+    Unsupported
+
+## The sequence header (5.5): what holds for every frame of the stream.
+pub struct Seq
+    pub profile int
+    pub still_picture bool
+    pub reduced_still bool
+    pub max_width int
+    pub max_height int
+    pub frame_width_bits int
+    pub frame_height_bits int
+    pub frame_id_numbers bool
+    pub delta_frame_id_len int
+    pub additional_frame_id_len int
+    pub sb128 bool
+    pub filter_intra bool
+    pub intra_edge bool
+    pub enable_order_hint bool
+    pub order_hint_bits int
+    pub force_screen_content_tools int
+    pub force_integer_mv int
+    pub superres bool
+    pub cdef bool
+    pub restoration bool
+    pub bit_depth int
+    pub mono bool
+    pub subsampling_x int
+    pub subsampling_y int
+    pub color_primaries int
+    pub transfer int
+    pub matrix int
+    pub color_range int
+    pub separate_uv_delta_q bool
+    pub film_grain_present bool
+    pub decoder_model_info bool
+    pub equal_picture_interval bool
+    pub frame_presentation_time_len int
+    pub buffer_removal_time_len int
+    pub op_idc int
+
+## The header of an intra frame (5.9), with the values it implies (sizes in tiles,
+## lossless flags, the quantiser, loop filter, CDEF and restoration parameters).
+pub struct Frame
+    pub frame_type int
+    pub show_frame bool
+    pub error_resilient bool
+    pub disable_cdf_update bool
+    pub allow_screen_content_tools bool
+    pub force_integer_mv bool
+    pub order_hint int
+    pub primary_ref_frame int
+    pub refresh_flags int
+    pub width int
+    pub height int
+    pub upscaled_width int
+    pub render_width int
+    pub render_height int
+    pub superres_denom int
+    pub allow_intrabc bool
+    pub disable_frame_end_update_cdf bool
+    pub mi_cols int
+    pub mi_rows int
+    pub tile_cols int
+    pub tile_rows int
+    pub tile_cols_log2 int
+    pub tile_rows_log2 int
+    pub mi_col_starts List[int]
+    pub mi_row_starts List[int]
+    pub context_update_tile_id int
+    pub tile_size_bytes int
+    pub base_q_idx int
+    pub delta_q_y_dc int
+    pub delta_q_u_dc int
+    pub delta_q_u_ac int
+    pub delta_q_v_dc int
+    pub delta_q_v_ac int
+    pub using_qmatrix bool
+    pub qm_y int
+    pub qm_u int
+    pub qm_v int
+    pub seg_enabled bool
+    pub seg_update_map bool
+    pub seg_temporal_update bool
+    pub seg_update_data bool
+    pub seg_feature_enabled List[int]
+    pub seg_feature_data List[int]
+    pub seg_id_pre_skip bool
+    pub last_active_seg_id int
+    pub delta_q_present bool
+    pub delta_q_res int
+    pub delta_lf_present bool
+    pub delta_lf_res int
+    pub delta_lf_multi bool
+    pub coded_lossless bool
+    pub all_lossless bool
+    pub lossless List[bool]
+    pub lf_level List[int]
+    pub lf_sharpness int
+    pub lf_delta_enabled bool
+    pub lf_ref_deltas List[int]
+    pub lf_mode_deltas List[int]
+    pub cdef_damping int
+    pub cdef_bits int
+    pub cdef_y_pri List[int]
+    pub cdef_y_sec List[int]
+    pub cdef_uv_pri List[int]
+    pub cdef_uv_sec List[int]
+    pub lr_type List[int]
+    pub uses_lr bool
+    pub lr_size List[int]
+    pub tx_mode int
+    pub reduced_tx_set bool
+    pub apply_grain bool
+    pub header_bytes int
+
+## A parsed stream: the sequence header, the header of the picture and where its
+## tile data is (`tile_off`, `tile_len`: the tile group OBU's payload in `data`).
+pub struct Stream
+    pub seq Seq
+    pub frame Frame
+    pub tile_off int
+    pub tile_len int
+
+# The bit reader of 4.10: `f(n)` reads n bits, most significant first. A read past
+# the end sets `over` and returns 0, and the caller checks `over` once.
+struct Bits
+    data bytes
+    pos int
+    end int
+    over bool
+
+fn Bits.f(mut self, n int) int
+    mut v := 0
+    mut i := 0
+    while i < n
+        if self.pos >= self.end * 8
+            self.over = true
+            return 0
+        byte := self.data[self.pos / 8].to_int()
+        v = v * 2 + (byte >> (7 - self.pos % 8)).bit_and(1)
+        self.pos += 1
+        i += 1
+    v
+
+fn Bits.flag(mut self) bool
+    self.f(1) == 1
+
+## su(n), 4.10.6: n bits as a two's complement number.
+fn Bits.su(mut self, n int) int
+    v := self.f(n)
+    sign := 1 << (n - 1)
+    if v.bit_and(sign) != 0
+        return v - 2 * sign
+    v
+
+## ns(n), 4.10.7: a value below n in the fewest bits.
+fn Bits.ns(mut self, n int) int
+    mut w := 0
+    mut x := n
+    while x != 0
+        x = x >> 1
+        w += 1
+    m := (1 << w) - n
+    v := self.f(w - 1)
+    if v < m
+        return v
+    extra := self.f(1)
+    (v << 1) - m + extra
+
+## uvlc(), 4.10.3.
+fn Bits.uvlc(mut self) int
+    mut zeros := 0
+    while zeros < 32
+        if self.f(1) == 1
+            break
+        zeros += 1
+        if self.over
+            return 0
+    if zeros >= 32
+        return 4294967295
+    self.f(zeros) + (1 << zeros) - 1
+
+## leb128(), 4.10.5: the size of an OBU, 7 bits a byte.
+fn Bits.leb128(mut self) int
+    mut v := 0
+    mut i := 0
+    while i < 8
+        b := self.f(8)
+        v += b.bit_and(127) << (i * 7)
+        if b.bit_and(128) == 0
+            break
+        i += 1
+    v
+
+fn bad(k Av1Kind, why str) Av1Error
+    Av1Error(kind: k, why: why)
+
+fn tile_log2(blk int, target int) int
+    mut k := 0
+    while (blk << k) < target
+        k += 1
+    k
+
+fn clip3(lo int, hi int, x int) int
+    if x < lo
+        return lo
+    if x > hi
+        return hi
+    x
+
+# OBU types, 6.2.2.
+OBU_SEQUENCE_HEADER := 1
+OBU_TEMPORAL_DELIMITER := 2
+OBU_FRAME_HEADER := 3
+OBU_TILE_GROUP := 4
+OBU_FRAME := 6
+
+# Frame types, 6.8.2.
+KEY_FRAME := 0
+INTER_FRAME := 1
+INTRA_ONLY_FRAME := 2
+SWITCH_FRAME := 3
+
+SELECT_SCREEN_CONTENT_TOOLS := 2
+SELECT_INTEGER_MV := 2
+PRIMARY_REF_NONE := 7
+SUPERRES_NUM := 8
+SUPERRES_DENOM_MIN := 9
+SUPERRES_DENOM_BITS := 3
+MAX_SEGMENTS := 8
+SEG_LVL_MAX := 8
+SEG_LVL_ALT_Q := 0
+SEG_LVL_REF_FRAME := 5
+MAX_LOOP_FILTER := 63
+TOTAL_REFS_PER_FRAME := 8
+
+## 5.5.1, with 5.5.2 (color config), 5.5.3 (timing info) and 5.5.4 (decoder model).
+fn read_seq(mut b Bits) Seq ! Av1Error
+    mut s := Seq(
+        profile: b.f(3),
+        still_picture: false,
+        reduced_still: false,
+        max_width: 0,
+        max_height: 0,
+        frame_width_bits: 0,
+        frame_height_bits: 0,
+        frame_id_numbers: false,
+        delta_frame_id_len: 0,
+        additional_frame_id_len: 0,
+        sb128: false,
+        filter_intra: false,
+        intra_edge: false,
+        enable_order_hint: false,
+        order_hint_bits: 0,
+        force_screen_content_tools: SELECT_SCREEN_CONTENT_TOOLS,
+        force_integer_mv: SELECT_INTEGER_MV,
+        superres: false,
+        cdef: false,
+        restoration: false,
+        bit_depth: 8,
+        mono: false,
+        subsampling_x: 1,
+        subsampling_y: 1,
+        color_primaries: 2,
+        transfer: 2,
+        matrix: 2,
+        color_range: 0,
+        separate_uv_delta_q: false,
+        film_grain_present: false,
+        decoder_model_info: false,
+        equal_picture_interval: false,
+        frame_presentation_time_len: 0,
+        buffer_removal_time_len: 0,
+        op_idc: 0,
+    )
+    s.still_picture = b.flag()
+    s.reduced_still = b.flag()
+    if s.profile > 2
+        return bad(Av1Kind.Unsupported, "seq_profile {s.profile} is reserved")
+    if s.reduced_still
+        b.f(5)
+    else
+        timing := b.flag()
+        mut buffer_delay_len := 0
+        if timing
+            b.f(32)
+            b.f(32)
+            s.equal_picture_interval = b.flag()
+            if s.equal_picture_interval
+                b.uvlc()
+            s.decoder_model_info = b.flag()
+            if s.decoder_model_info
+                buffer_delay_len = b.f(5) + 1
+                b.f(32)
+                s.buffer_removal_time_len = b.f(5) + 1
+                s.frame_presentation_time_len = b.f(5) + 1
+        display_delay := b.flag()
+        ops := b.f(5) + 1
+        mut i := 0
+        while i < ops
+            idc := b.f(12)
+            if i == 0
+                s.op_idc = idc
+            level := b.f(5)
+            if level > 7
+                b.f(1)
+            if s.decoder_model_info
+                if b.flag()
+                    b.f(buffer_delay_len)
+                    b.f(buffer_delay_len)
+                    b.f(1)
+            if display_delay
+                if b.flag()
+                    b.f(4)
+            i += 1
+    s.frame_width_bits = b.f(4) + 1
+    s.frame_height_bits = b.f(4) + 1
+    s.max_width = b.f(s.frame_width_bits) + 1
+    s.max_height = b.f(s.frame_height_bits) + 1
+    if not s.reduced_still
+        s.frame_id_numbers = b.flag()
+    if s.frame_id_numbers
+        s.delta_frame_id_len = b.f(4) + 2
+        s.additional_frame_id_len = b.f(3) + 1
+    s.sb128 = b.flag()
+    s.filter_intra = b.flag()
+    s.intra_edge = b.flag()
+    if not s.reduced_still
+        b.f(4)
+        s.enable_order_hint = b.flag()
+        if s.enable_order_hint
+            b.f(2)
+        choose_sct := b.flag()
+        if not choose_sct
+            s.force_screen_content_tools = b.f(1)
+        if s.force_screen_content_tools > 0
+            if not b.flag()
+                s.force_integer_mv = b.f(1)
+        if s.enable_order_hint
+            s.order_hint_bits = b.f(3) + 1
+    s.superres = b.flag()
+    s.cdef = b.flag()
+    s.restoration = b.flag()
+    read_color(mut b, mut s)
+    s.film_grain_present = b.flag()
+    if b.over
+        return bad(Av1Kind.Truncated, "the sequence header ends early")
+    s
+
+## 5.5.2.
+fn read_color(mut b Bits, mut s Seq)
+    high := b.flag()
+    if s.profile == 2 and high
+        s.bit_depth = if b.flag() then 12 else 10
+    else
+        s.bit_depth = if high then 10 else 8
+    s.mono = if s.profile == 1 then false else b.flag()
+    if b.flag()
+        s.color_primaries = b.f(8)
+        s.transfer = b.f(8)
+        s.matrix = b.f(8)
+    if s.mono
+        s.color_range = b.f(1)
+        s.subsampling_x = 1
+        s.subsampling_y = 1
+        s.separate_uv_delta_q = false
+        return
+    if s.color_primaries == 1 and s.transfer == 13 and s.matrix == 0
+        s.color_range = 1
+        s.subsampling_x = 0
+        s.subsampling_y = 0
+    else
+        s.color_range = b.f(1)
+        if s.profile == 0
+            s.subsampling_x = 1
+            s.subsampling_y = 1
+        elif s.profile == 1
+            s.subsampling_x = 0
+            s.subsampling_y = 0
+        elif s.bit_depth == 12
+            s.subsampling_x = b.f(1)
+            s.subsampling_y = if s.subsampling_x == 1 then b.f(1) else 0
+        else
+            s.subsampling_x = 1
+            s.subsampling_y = 0
+        if s.subsampling_x == 1 and s.subsampling_y == 1
+            b.f(2)
+    s.separate_uv_delta_q = b.flag()
+
+fn read_delta_q(mut b Bits) int
+    if b.flag()
+        return b.su(7)
+    0
+
+## 5.9.2 for a key frame or an intra-only frame. Inter frames are not decoded.
+fn read_frame(mut b Bits, s Seq) Frame ! Av1Error
+    mut f := Frame(
+        frame_type: KEY_FRAME,
+        show_frame: true,
+        error_resilient: true,
+        disable_cdf_update: false,
+        allow_screen_content_tools: false,
+        force_integer_mv: true,
+        order_hint: 0,
+        primary_ref_frame: PRIMARY_REF_NONE,
+        refresh_flags: 255,
+        width: 0,
+        height: 0,
+        upscaled_width: 0,
+        render_width: 0,
+        render_height: 0,
+        superres_denom: SUPERRES_NUM,
+        allow_intrabc: false,
+        disable_frame_end_update_cdf: true,
+        mi_cols: 0,
+        mi_rows: 0,
+        tile_cols: 1,
+        tile_rows: 1,
+        tile_cols_log2: 0,
+        tile_rows_log2: 0,
+        mi_col_starts: [],
+        mi_row_starts: [],
+        context_update_tile_id: 0,
+        tile_size_bytes: 4,
+        base_q_idx: 0,
+        delta_q_y_dc: 0,
+        delta_q_u_dc: 0,
+        delta_q_u_ac: 0,
+        delta_q_v_dc: 0,
+        delta_q_v_ac: 0,
+        using_qmatrix: false,
+        qm_y: 15,
+        qm_u: 15,
+        qm_v: 15,
+        seg_enabled: false,
+        seg_update_map: false,
+        seg_temporal_update: false,
+        seg_update_data: false,
+        seg_feature_enabled: [0 for k0 in 0..64],
+        seg_feature_data: [0 for k1 in 0..64],
+        seg_id_pre_skip: false,
+        last_active_seg_id: 0,
+        delta_q_present: false,
+        delta_q_res: 0,
+        delta_lf_present: false,
+        delta_lf_res: 0,
+        delta_lf_multi: false,
+        coded_lossless: true,
+        all_lossless: false,
+        lossless: [false for k2 in 0..8],
+        lf_level: [0, 0, 0, 0],
+        lf_sharpness: 0,
+        lf_delta_enabled: false,
+        lf_ref_deltas: [1, 0, 0, 0, -1, 0, -1, -1],
+        lf_mode_deltas: [0, 0],
+        cdef_damping: 3,
+        cdef_bits: 0,
+        cdef_y_pri: [0],
+        cdef_y_sec: [0],
+        cdef_uv_pri: [0],
+        cdef_uv_sec: [0],
+        lr_type: [0, 0, 0],
+        uses_lr: false,
+        lr_size: [0, 0, 0],
+        tx_mode: 0,
+        reduced_tx_set: false,
+        apply_grain: false,
+        header_bytes: 0,
+    )
+    id_len := s.additional_frame_id_len + s.delta_frame_id_len + 1
+    show_frame := true
+    mut show_existing := false
+    mut intra := true
+    if not s.reduced_still
+        show_existing = b.flag()
+        if show_existing
+            return bad(
+                Av1Kind.Unsupported,
+                "show_existing_frame: a picture shown from the reference store",
+            )
+        f.frame_type = b.f(2)
+        intra = f.frame_type == KEY_FRAME or f.frame_type == INTRA_ONLY_FRAME
+        f.show_frame = b.flag()
+        if f.show_frame and s.decoder_model_info and not s.equal_picture_interval
+            b.f(s.frame_presentation_time_len)
+        if not f.show_frame
+            b.flag()
+        if f.frame_type == SWITCH_FRAME or (f.frame_type == KEY_FRAME and f.show_frame)
+            f.error_resilient = true
+        else
+            f.error_resilient = b.flag()
+    if not intra
+        return bad(Av1Kind.Unsupported, "an inter frame: only intra pictures are decoded")
+    f.disable_cdf_update = b.flag()
+    if s.force_screen_content_tools == SELECT_SCREEN_CONTENT_TOOLS
+        f.allow_screen_content_tools = b.flag()
+    else
+        f.allow_screen_content_tools = s.force_screen_content_tools == 1
+    if f.allow_screen_content_tools
+        if s.force_integer_mv == SELECT_INTEGER_MV
+            b.f(1)
+    if s.frame_id_numbers
+        b.f(id_len)
+    mut size_override := false
+    if f.frame_type == SWITCH_FRAME
+        size_override = true
+    elif not s.reduced_still
+        size_override = b.flag()
+    f.order_hint = b.f(s.order_hint_bits)
+    if not intra and not f.error_resilient
+        f.primary_ref_frame = b.f(3)
+    if s.decoder_model_info
+        if b.flag()
+            return bad(Av1Kind.Unsupported, "buffer_removal_time in a frame header")
+    if f.frame_type == SWITCH_FRAME or (f.frame_type == KEY_FRAME and f.show_frame)
+        f.refresh_flags = 255
+    else
+        f.refresh_flags = b.f(8)
+    if f.refresh_flags != 255 and f.error_resilient and s.enable_order_hint
+        mut i := 0
+        while i < 8
+            b.f(s.order_hint_bits)
+            i += 1
+    # frame_size, superres_params, compute_image_size, render_size (5.9.5 to 5.9.8).
+    mut fw := s.max_width
+    mut fh := s.max_height
+    if size_override
+        fw = b.f(s.frame_width_bits) + 1
+        fh = b.f(s.frame_height_bits) + 1
+    f.upscaled_width = fw
+    if s.superres and b.flag()
+        f.superres_denom = b.f(SUPERRES_DENOM_BITS) + SUPERRES_DENOM_MIN
+    f.width = (fw * SUPERRES_NUM + f.superres_denom / 2) / f.superres_denom
+    f.height = fh
+    f.mi_cols = 2 * ((f.width + 7) >> 3)
+    f.mi_rows = 2 * ((f.height + 7) >> 3)
+    if b.flag()
+        f.render_width = b.f(16) + 1
+        f.render_height = b.f(16) + 1
+    else
+        f.render_width = f.upscaled_width
+        f.render_height = f.height
+    if f.allow_screen_content_tools and f.upscaled_width == f.width
+        f.allow_intrabc = b.flag()
+    if s.reduced_still or f.disable_cdf_update
+        f.disable_frame_end_update_cdf = true
+    else
+        f.disable_frame_end_update_cdf = b.flag()
+    read_tile_info(mut b, s, mut f)
+    read_quant(mut b, s, mut f)
+    read_segmentation(mut b, mut f)
+    # delta_q_params and delta_lf_params (5.9.17, 5.9.18).
+    if f.base_q_idx > 0
+        f.delta_q_present = b.flag()
+    if f.delta_q_present
+        f.delta_q_res = b.f(2)
+        if not f.allow_intrabc
+            f.delta_lf_present = b.flag()
+        if f.delta_lf_present
+            f.delta_lf_res = b.f(2)
+            f.delta_lf_multi = b.flag()
+    # Lossless, 5.9.2.
+    f.coded_lossless = true
+    mut seg := 0
+    while seg < MAX_SEGMENTS
+        mut q := f.base_q_idx
+        if f.seg_feature_enabled[seg * SEG_LVL_MAX + SEG_LVL_ALT_Q] == 1
+            q = clip3(0, 255, q + f.seg_feature_data[seg * SEG_LVL_MAX + SEG_LVL_ALT_Q])
+        ll := q == 0
+            and f.delta_q_y_dc == 0
+            and f.delta_q_u_ac == 0
+            and f.delta_q_u_dc == 0
+            and f.delta_q_v_ac == 0
+            and f.delta_q_v_dc == 0
+        f.lossless[seg] = ll
+        if not ll
+            f.coded_lossless = false
+        seg += 1
+    f.all_lossless = f.coded_lossless and f.width == f.upscaled_width
+    read_loop_filter(mut b, s, mut f)
+    read_cdef(mut b, s, mut f)
+    read_lr(mut b, s, mut f)
+    # read_tx_mode, 5.9.21: ONLY_4X4 0, TX_MODE_LARGEST 1, TX_MODE_SELECT 2.
+    if f.coded_lossless
+        f.tx_mode = 0
+    elif b.flag()
+        f.tx_mode = 2
+    else
+        f.tx_mode = 1
+    # frame_reference_mode and skip_mode_params read nothing in an intra frame.
+    f.reduced_tx_set = b.flag()
+    # global_motion_params read nothing in an intra frame.
+    read_film_grain(mut b, s, mut f)
+    if b.over
+        return bad(Av1Kind.Truncated, "the frame header ends early")
+    f
+
+## 5.9.15 tile_info.
+fn read_tile_info(mut b Bits, s Seq, mut f Frame)
+    sb_cols := if s.sb128 then (f.mi_cols + 31) >> 5 else (f.mi_cols + 15) >> 4
+    sb_rows := if s.sb128 then (f.mi_rows + 31) >> 5 else (f.mi_rows + 15) >> 4
+    sb_shift := if s.sb128 then 5 else 4
+    sb_size := sb_shift + 2
+    max_tile_width_sb := 4096 >> sb_size
+    mut max_tile_area_sb := (4096 * 2304) >> (2 * sb_size)
+    min_log2_cols := tile_log2(max_tile_width_sb, sb_cols)
+    max_log2_cols := tile_log2(1, if sb_cols < 64 then sb_cols else 64)
+    max_log2_rows := tile_log2(1, if sb_rows < 64 then sb_rows else 64)
+    area_log2 := tile_log2(max_tile_area_sb, sb_rows * sb_cols)
+    min_log2_tiles := if min_log2_cols > area_log2 then min_log2_cols else area_log2
+    mut col_starts := List[int]()
+    mut row_starts := List[int]()
+    if b.flag()
+        mut cl := min_log2_cols
+        while cl < max_log2_cols
+            if b.flag()
+                cl += 1
+            else
+                break
+        f.tile_cols_log2 = cl
+        tile_w := (sb_cols + (1 << cl) - 1) >> cl
+        mut start := 0
+        while start < sb_cols
+            col_starts.push(start << sb_shift)
+            start += tile_w
+        col_starts.push(f.mi_cols)
+        f.tile_cols = col_starts.len() - 1
+        min_log2_rows := if min_log2_tiles - cl > 0 then min_log2_tiles - cl else 0
+        mut rl := min_log2_rows
+        while rl < max_log2_rows
+            if b.flag()
+                rl += 1
+            else
+                break
+        f.tile_rows_log2 = rl
+        tile_h := (sb_rows + (1 << rl) - 1) >> rl
+        start = 0
+        while start < sb_rows
+            row_starts.push(start << sb_shift)
+            start += tile_h
+        row_starts.push(f.mi_rows)
+        f.tile_rows = row_starts.len() - 1
+    else
+        mut widest := 0
+        mut start := 0
+        while start < sb_cols
+            col_starts.push(start << sb_shift)
+            max_w := if sb_cols -
+                start < max_tile_width_sb then sb_cols -
+                start else max_tile_width_sb
+            size := b.ns(max_w) + 1
+            if size > widest
+                widest = size
+            start += size
+            if b.over
+                return
+        col_starts.push(f.mi_cols)
+        f.tile_cols = col_starts.len() - 1
+        f.tile_cols_log2 = tile_log2(1, f.tile_cols)
+        if min_log2_tiles > 0
+            max_tile_area_sb = (sb_rows * sb_cols) >> (min_log2_tiles + 1)
+        else
+            max_tile_area_sb = sb_rows * sb_cols
+        mut max_tile_h := max_tile_area_sb / widest
+        if max_tile_h < 1
+            max_tile_h = 1
+        start = 0
+        while start < sb_rows
+            row_starts.push(start << sb_shift)
+            max_h := if sb_rows - start < max_tile_h then sb_rows - start else max_tile_h
+            size := b.ns(max_h) + 1
+            start += size
+            if b.over
+                return
+        row_starts.push(f.mi_rows)
+        f.tile_rows = row_starts.len() - 1
+        f.tile_rows_log2 = tile_log2(1, f.tile_rows)
+    f.mi_col_starts = col_starts
+    f.mi_row_starts = row_starts
+    if f.tile_cols_log2 > 0 or f.tile_rows_log2 > 0
+        f.context_update_tile_id = b.f(f.tile_rows_log2 + f.tile_cols_log2)
+        f.tile_size_bytes = b.f(2) + 1
+
+## 5.9.12 quantization_params.
+fn read_quant(mut b Bits, s Seq, mut f Frame)
+    f.base_q_idx = b.f(8)
+    f.delta_q_y_dc = read_delta_q(mut b)
+    if not s.mono
+        diff_uv := if s.separate_uv_delta_q then b.flag() else false
+        f.delta_q_u_dc = read_delta_q(mut b)
+        f.delta_q_u_ac = read_delta_q(mut b)
+        if diff_uv
+            f.delta_q_v_dc = read_delta_q(mut b)
+            f.delta_q_v_ac = read_delta_q(mut b)
+        else
+            f.delta_q_v_dc = f.delta_q_u_dc
+            f.delta_q_v_ac = f.delta_q_u_ac
+    f.using_qmatrix = b.flag()
+    if f.using_qmatrix
+        f.qm_y = b.f(4)
+        f.qm_u = b.f(4)
+        f.qm_v = if s.separate_uv_delta_q then b.f(4) else f.qm_u
+
+## 5.9.14 segmentation_params. With no primary reference frame every flag is set.
+fn read_segmentation(mut b Bits, mut f Frame)
+    f.seg_enabled = b.flag()
+    if f.seg_enabled
+        f.seg_update_map = true
+        f.seg_update_data = true
+        if f.primary_ref_frame != PRIMARY_REF_NONE
+            f.seg_update_map = b.flag()
+            if f.seg_update_map
+                f.seg_temporal_update = b.flag()
+            f.seg_update_data = b.flag()
+        if f.seg_update_data
+            bits := [8, 6, 6, 6, 6, 3, 0, 0]
+            signed := [1, 1, 1, 1, 1, 0, 0, 0]
+            limit := [
+                255,
+                MAX_LOOP_FILTER,
+                MAX_LOOP_FILTER,
+                MAX_LOOP_FILTER,
+                MAX_LOOP_FILTER,
+                7,
+                0,
+                0,
+            ]
+            mut i := 0
+            while i < MAX_SEGMENTS
+                mut j := 0
+                while j < SEG_LVL_MAX
+                    on := b.f(1)
+                    f.seg_feature_enabled[i * SEG_LVL_MAX + j] = on
+                    mut v := 0
+                    if on == 1
+                        if signed[j] == 1
+                            v = clip3(0 - limit[j], limit[j], b.su(1 + bits[j]))
+                        else
+                            v = clip3(0, limit[j], b.f(bits[j]))
+                    f.seg_feature_data[i * SEG_LVL_MAX + j] = v
+                    j += 1
+                i += 1
+    mut i := 0
+    while i < MAX_SEGMENTS
+        mut j := 0
+        while j < SEG_LVL_MAX
+            if f.seg_feature_enabled[i * SEG_LVL_MAX + j] == 1
+                f.last_active_seg_id = i
+                if j >= SEG_LVL_REF_FRAME
+                    f.seg_id_pre_skip = true
+            j += 1
+        i += 1
+
+## 5.9.11 loop_filter_params.
+fn read_loop_filter(mut b Bits, s Seq, mut f Frame)
+    if f.coded_lossless or f.allow_intrabc
+        return
+    f.lf_level[0] = b.f(6)
+    f.lf_level[1] = b.f(6)
+    if not s.mono
+        if f.lf_level[0] != 0 or f.lf_level[1] != 0
+            f.lf_level[2] = b.f(6)
+            f.lf_level[3] = b.f(6)
+    f.lf_sharpness = b.f(3)
+    f.lf_delta_enabled = b.flag()
+    if f.lf_delta_enabled
+        if b.flag()
+            mut i := 0
+            while i < TOTAL_REFS_PER_FRAME
+                if b.flag()
+                    f.lf_ref_deltas[i] = b.su(7)
+                i += 1
+            i = 0
+            while i < 2
+                if b.flag()
+                    f.lf_mode_deltas[i] = b.su(7)
+                i += 1
+
+## 5.9.19 cdef_params.
+fn read_cdef(mut b Bits, s Seq, mut f Frame)
+    if f.coded_lossless or f.allow_intrabc or not s.cdef
+        return
+    f.cdef_damping = b.f(2) + 3
+    f.cdef_bits = b.f(2)
+    mut ypri := List[int]()
+    mut ysec := List[int]()
+    mut upri := List[int]()
+    mut usec := List[int]()
+    mut i := 0
+    while i < (1 << f.cdef_bits)
+        ypri.push(b.f(4))
+        mut ys := b.f(2)
+        if ys == 3
+            ys += 1
+        ysec.push(ys)
+        if not s.mono
+            upri.push(b.f(4))
+            mut us := b.f(2)
+            if us == 3
+                us += 1
+            usec.push(us)
+        else
+            upri.push(0)
+            usec.push(0)
+        i += 1
+    f.cdef_y_pri = ypri
+    f.cdef_y_sec = ysec
+    f.cdef_uv_pri = upri
+    f.cdef_uv_sec = usec
+
+## 5.9.20 lr_params. FrameRestorationType: RESTORE_NONE 0, WIENER 1, SGRPROJ 2, SWITCHABLE 3
+## (the spec's constants); the coded lr_type maps through Remap_Lr_Type = {NONE, SWITCHABLE, WIENER, SGRPROJ}.
+fn read_lr(mut b Bits, s Seq, mut f Frame)
+    if f.all_lossless or f.allow_intrabc or not s.restoration
+        return
+    remap := [0, 3, 1, 2]
+    mut chroma := false
+    mut i := 0
+    planes := if s.mono then 1 else 3
+    while i < planes
+        t := remap[b.f(2)]
+        f.lr_type[i] = t
+        if t != 0
+            f.uses_lr = true
+            if i > 0
+                chroma = true
+        i += 1
+    if f.uses_lr
+        mut shift := 0
+        if s.sb128
+            shift = b.f(1) + 1
+        else
+            shift = b.f(1)
+            if shift == 1
+                shift += b.f(1)
+        f.lr_size[0] = 256 >> (2 - shift)
+        uv := if s.subsampling_x == 1 and s.subsampling_y == 1 and chroma then b.f(1) else 0
+        f.lr_size[1] = f.lr_size[0] >> uv
+        f.lr_size[2] = f.lr_size[0] >> uv
+
+## 5.9.30 film_grain_params: read to reach the end of the header; only `apply_grain` is kept.
+fn read_film_grain(mut b Bits, s Seq, mut f Frame)
+    if not s.film_grain_present or not f.show_frame
+        return
+    f.apply_grain = b.flag()
+    if not f.apply_grain
+        return
+    b.f(16)
+    ny := b.f(4)
+    b.f(16 * ny)
+    csl := if s.mono then false else b.flag()
+    mut ncb := 0
+    mut ncr := 0
+    if not (s.mono or csl or (s.subsampling_x == 1 and s.subsampling_y == 1 and ny == 0))
+        ncb = b.f(4)
+        b.f(16 * ncb)
+        ncr = b.f(4)
+        b.f(16 * ncr)
+    b.f(2)
+    lag := b.f(2)
+    npl := 2 * lag * (lag + 1)
+    npc := if ny > 0 then npl + 1 else npl
+    if ny > 0
+        b.f(8 * npl)
+    if csl or ncb > 0
+        b.f(8 * npc)
+    if csl or ncr > 0
+        b.f(8 * npc)
+    b.f(4)
+    if ncb > 0
+        b.f(25)
+    if ncr > 0
+        b.f(25)
+    b.f(2)
+
+## Reads the OBUs of `data` (5.3, a low-overhead stream: every OBU has a size field, or the
+## last one runs to the end) up to the first picture: the sequence header, then the frame
+## header and the tile data of a `frame` OBU, or a `frame header` OBU followed by a tile group.
+pub fn parse(data bytes) Stream ! Av1Error
+    mut b := Bits(data: data, pos: 0, end: data.len(), over: false)
+    mut seq := none
+    mut frame := none
+    mut tile_off := 0
+    mut tile_len := 0
+    while b.pos / 8 < data.len() and tile_len == 0
+        start := b.pos / 8
+        if b.f(1) != 0
+            return bad(Av1Kind.BadStream, "obu_forbidden_bit is set at byte {start}")
+        kind := b.f(4)
+        ext := b.f(1)
+        has_size := b.f(1)
+        b.f(1)
+        if ext == 1
+            b.f(8)
+        mut size := data.len() - b.pos / 8
+        if has_size == 1
+            size = b.leb128()
+        body := b.pos / 8
+        if b.over or body + size > data.len()
+            return bad(Av1Kind.Truncated, "an OBU at byte {start} runs past the end")
+        if kind == OBU_SEQUENCE_HEADER
+            mut sb := Bits(data: data, pos: body * 8, end: body + size, over: false)
+            seq = read_seq(mut sb)?
+        elif kind == OBU_FRAME or kind == OBU_FRAME_HEADER
+            s := seq else return bad(Av1Kind.BadStream, "a frame before the sequence header")
+            mut fb := Bits(data: data, pos: body * 8, end: body + size, over: false)
+            mut fr := read_frame(mut fb, s)?
+            # byte_alignment() ends the header.
+            hdr_end := (fb.pos + 7) / 8
+            fr.header_bytes = hdr_end - body
+            frame = fr
+            if kind == OBU_FRAME
+                tile_off = hdr_end
+                tile_len = body + size - hdr_end
+            # A separate frame header OBU is followed by tile group OBUs: the loop goes on.
+        elif kind == OBU_TILE_GROUP
+            tile_off = body
+            tile_len = size
+        b.pos = (body + size) * 8
+    s := seq else return bad(Av1Kind.BadStream, "no sequence header")
+    f := frame else return bad(Av1Kind.BadStream, "no frame header")
+    if tile_len == 0
+        return bad(Av1Kind.BadStream, "no tile data")
+    Stream(seq: s, frame: f, tile_off: tile_off, tile_len: tile_len)

@@ -136,3 +136,13 @@ without VNNI now takes `vpmovmskb` of the unsigned operand; if no sign bit is se
 Cloud x86, VNNI forced off, `tests/lanes/bench.ail 1536 40`: `q40_rows8` 5.68 to 6.56 GMAC/s, `mlx_rows8` 17.06 to
 18.79, `mlx_rows` 11.46 to 12.43, `q4k_rows` 6.77 to 7.28; `vpmaddubsw` sites in the benchmark binary 126 to 180.
 Rejected: a compile-time list evaluator (cost above). VNNI and ARM64 are unchanged.
+
+## Amendment 2026-12-01: `from_words`, constants the compiler can hoist
+
+A mask built with `from_list` from a run-time list (`nib_mask` of the Q4_0 and Q4_K kernels) is rebuilt on every use: four
+loads and the inserts to a vector, inside the loop, because the list's words are memory the optimiser cannot prove unchanged
+across the loop's calls. Replacing it by a value with literal words took `q40_rows8` from 5.6 to 8.2 GMAC/s a core on the cloud
+Xeon (1,536 rows of 1,536 columns, exact results kept). `T.from_words(w0, w1, w2, w3)` (std.lane.17) gives a program that
+value without a list; the kernels of `tests/lanes` use it for the nibble masks. Rejected: folding `from_list` of a comprehension
+(a compile-time evaluator for lists was rejected above, and the literal words are as short to write); a new MIR operation for
+lane constants (`lpack` of constants is hoisted like any constant).
