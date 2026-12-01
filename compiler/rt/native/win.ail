@@ -859,7 +859,28 @@ fn win_env_block(envp int) int
 
 ## Whether standard input is signalled within `ms` milliseconds (std.io.8).
 fn win_stdin_ready(ms int) bool
-    import_call("WaitForSingleObject", win_h(0), ms, 0, 0) == 0
+    h := win_h(0)
+    kind := import_call("GetFileType", h, 0, 0, 0)
+    # A file is always ready. A pipe is not a waitable handle: look for data or for its end (a broken
+    # pipe is the end, which counts as ready as on the other systems), until `ms` has passed.
+    if kind == 1
+        return true
+    if kind == 3
+        start := win_tick()
+        multi := load64(global(MULTI)) != 0
+        mut parked := 0
+        if multi
+            parked = blocked_enter()
+        mut ready := true
+        while not win_pipe_ready(h)
+            if ms >= 0 and win_tick() - start >= ms
+                ready = false
+                break
+            import_call("Sleep", 1, 0, 0, 0)
+        if multi
+            blocked_leave(parked)
+        return ready
+    import_call("WaitForSingleObject", h, ms, 0, 0) == 0
 
 ## The exit status of process `h` once it has ended, as `ps_code` reads it;
 ## -1 while it runs.
