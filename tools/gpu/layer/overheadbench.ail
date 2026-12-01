@@ -179,7 +179,6 @@ fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
     base := d.read_logits()?
     split := token.STEP_SPLIT_FIRST
     con := gpu.ENC_CONCURRENT
-    unret := gpu.ENC_UNRETAINED
     mut big := 0.0
     for v in base
         if v.abs() > big
@@ -187,14 +186,17 @@ fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
     print("position {pos}, {reps} steps each, half activations; reference token {base_tok}, max |logit| {big:.3e}")
     un := token.STEP_UNFUSED
     spin := gpu.ENC_SPIN
+    sp := split + spin
     for opts in [
         un,
         0,
-        split,
-        spin,
-        split + spin,
-        unret + split + spin,
-        con + split + spin,
+        un + sp,
+        sp,
+        sp + token.STEP_NO_FUSE_QKV,
+        sp + token.STEP_NO_FUSE_GU,
+        sp + token.STEP_ONE_ARGMAX,
+        un + sp + token.STEP_BIG_CHUNKS,
+        sp + token.STEP_BIG_CHUNKS,
         con + gpu.ENC_NO_BARRIER,
     ]
         d.step_with(x, pos, opts)?

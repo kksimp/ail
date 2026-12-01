@@ -391,7 +391,7 @@ CHUNK_LAYERS := 2
 ## The jobs of one token at position `pos` (std.gpu.46), in the command buffers of `CHUNK_LAYERS` layers; the last also has the
 ## head and the argmax. The input is in `x`.
 fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
-    self.jobs_with(pos, true)
+    self.jobs_with(pos, 0)
 
 ## The gate and up product of `l` and the SwiGLU of its output into `pb` in one dispatch (half-precision activations, ADR 1454):
 ## the bits of `product` then `swiglu_out`.
@@ -444,8 +444,13 @@ fn Decoder.qkv_rope(self, l TokenLayer, kc gpu.Buffer, vc gpu.Buffer, pos int) g
 
 ## `jobs`, with the q, k, v product and RoPE, and the gate and up product and SwiGLU, each in one dispatch where `fuse` and the
 ## activations are half-precision.
-fn Decoder.jobs_with(self, pos int, fuse bool) List[List[gpu.Job]]
+fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     c := self.cfg
+    plain := c.planes >= 0 or opts / STEP_UNFUSED % 2 == 1
+    fuse_qkv := not plain and opts / STEP_NO_FUSE_QKV % 2 == 0
+    fuse_gu := not plain and opts / STEP_NO_FUSE_GU % 2 == 0
+    split_argmax := not plain and opts / STEP_ONE_ARGMAX % 2 == 0
+    big := opts / STEP_BIG_CHUNKS % 2 == 1
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -457,7 +462,7 @@ fn Decoder.jobs_with(self, pos int, fuse bool) List[List[gpu.Job]]
         pa := self.pa
         pb := self.pb
         jobs.push(self.norm(self.x, l.ln1, pa))
-        if fuse and c.planes < 0
+        if fuse_qkv
             jobs.push(self.qkv_rope(l, kc, vc, pos))
         else
             jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
@@ -493,7 +498,7 @@ fn Decoder.jobs_with(self, pos int, fuse bool) List[List[gpu.Job]]
         jobs.push(self.attn_out(pa, n))
         jobs.push(self.product(l.o, pa, self.x2, self.x, true))
         jobs.push(self.norm(self.x2, l.ln2, pa))
-        if fuse and c.planes < 0
+        if fuse_gu
             jobs.push(self.gate_up_swiglu(l))
         else
             jobs.push(self.product(l.gu, pa, self.gu, self.gu, false))
@@ -501,13 +506,15 @@ fn Decoder.jobs_with(self, pos int, fuse bool) List[List[gpu.Job]]
         jobs.push(self.product(l.down, pb, self.x, self.x2, true))
         # A command buffer of two layers is committed as soon as it is encoded (std.gpu.50): the device runs it while the CPU
         # encodes the next. Measured on the M2: 33.0 ms against 38.5 for one buffer, one digit.
-        if li % CHUNK_LAYERS == CHUNK_LAYERS - 1
+        big_cut := (li == 0 or li % BIG_CHUNK_LAYERS == 0) and li < c.layers - 1
+        cut := if big then big_cut else li % CHUNK_LAYERS == CHUNK_LAYERS - 1
+        if cut
             chunks.push(jobs)
             jobs = List[gpu.Job]()
     pa := self.pa
     jobs.push(self.norm(self.x, self.lnf, pa))
     jobs.push(self.product(self.head, pa, self.logits, self.logits, false))
-    if fuse and c.planes < 0
+    if split_argmax
         # The argmax in 64 threadgroups and a last one over their bests (ADR 1454): 180 us in one threadgroup on the M2.
         # Its partial results go in the attention scratch, free by then.
         jobs.push(gpu.Job(
@@ -549,6 +556,17 @@ pub STEP_SPLIT_FIRST := 16
 ## `Decoder.step_with`; by default one each, ADR 1454).
 pub STEP_UNFUSED := 32
 
+## Single parts of `STEP_UNFUSED` (options of `Decoder.step_with`, ADR 1454): the q, k, v product and RoPE as two dispatches; the gate
+## and up product and SwiGLU as two; the argmax in one threadgroup.
+pub STEP_NO_FUSE_QKV := 64
+pub STEP_NO_FUSE_GU := 128
+pub STEP_ONE_ARGMAX := 256
+
+## Command buffers of the first layer, then of `BIG_CHUNK_LAYERS` layers (an option of `Decoder.step_with`, ADR 1454): fewer gaps
+## between buffers once encoding is fast, and the device still starts after one layer is encoded.
+pub STEP_BIG_CHUNKS := 512
+BIG_CHUNK_LAYERS := 9
+
 ## `step` with the encoding `opts` (experimental, for tuning, ADR 1454): the `gpu.ENC_*` flags of `Device.run_chunks_with`
 ## and `STEP_SPLIT_FIRST`, `STEP_UNFUSED`. The numbers are those of `step` for every option but `gpu.ENC_NO_BARRIER`.
 pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuError
@@ -562,7 +580,7 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
     t1 := time.mono_ns()
-    mut chunks := self.jobs_with(pos, opts / STEP_UNFUSED % 2 == 0)
+    mut chunks := self.jobs_with(pos, opts)
     if opts / STEP_SPLIT_FIRST % 2 == 1
         c0 := chunks[0]
         chunks = [[c0[0]], c0[1..c0.len()]].concat(chunks[1..chunks.len()])
@@ -587,7 +605,7 @@ pub fn Decoder.read_logits(self) List[float] ! gpu.GpuError
 ## times back to back in one command buffer, as `(name, microseconds a run)`. Layer jobs are in plan order; multiply them by `layers`.
 ## The caches must hold `pos` positions (step to it first).
 pub fn Decoder.profile(self, pos int, reps int) List[(str, float)] ! gpu.GpuError
-    chunks := self.jobs_with(pos, false)
+    chunks := self.jobs_with(pos, STEP_UNFUSED)
     mut names := List[str]()
     mut all := List[gpu.Job]()
     for j in chunks[0]
