@@ -1,4 +1,5 @@
-# type.bytes.38 (kksimp/ail#1964): `mix_f16` on rows of 16 half-precision numbers (`rt.vec_mix16h` where it is
+# type.bytes.38 (kksimp/ail#1964): `scores_f16` of one head (`rt.vec_dots16h` where it is assembled, two keys a step)
+# and `mix_f16` on rows of 16 half-precision numbers (`rt.vec_mix16h` where it is
 # assembled, four rows a step) is bit for bit the loop a caller writes with `dot_f16_le`: random halves over every bit
 # pattern (subnormals, zeros of both signs, infinities, NaNs) and over a normal range, weights and starting sums with
 # both zeros, positions past the last one weighted 0.0 (a block not yet full), row counts that leave 0 to 3 rows past
@@ -85,6 +86,19 @@ fn zeros_case(m int, seed int) bool
         want[i] += wt.dot_f16_le(vc[32 * i..32 * i + 32])
     same(got, want)
 
+## One head's scores against the loop: `n` keys of `hd` halves `step` bytes apart from byte `kb`.
+fn scores_case(hd int, n int, step int, kb int, seed int, harsh bool, pooled bool) bool
+    q := nums(hd + 3, seed, pooled)
+    kc := halves(kb / 2 + step / 2 * n + hd + 1, seed + 1, harsh)
+    start := nums(3, seed + 2, true)
+    mut got := start.slice(0)
+    got.scores_f16(q, 3, 1, kc, kb, step, hd, n, 0.0883883476483184)
+    mut want := start.slice(0)
+    for t in 0..n
+        b := kb + t * step
+        want.push(q[3..3 + hd].dot_f16_le(kc[b..b + 2 * hd]) * 0.0883883476483184)
+    same(got, want)
+
 fn main()
     mut cases := 0
     mut bad := 0
@@ -107,6 +121,16 @@ fn main()
                 bad += 1
                 print("differs: zeros m {m} seed {50 + k}")
             cases += 1
+    for hd in [16, 32, 48, 128, 17]
+        for n in [0, 1, 2, 3, 15, 16, 33]
+            for mode in 0..4
+                step := 2 * hd * (1 + seed % 3) + 2 * (seed % 2)
+                kb := 2 * (seed % 5)
+                if not scores_case(hd, n, step, kb, seed, mode % 2 == 1, mode >= 2)
+                    bad += 1
+                    print("differs: scores hd {hd} n {n} mode {mode} seed {seed}")
+                cases += 1
+                seed += 1
     # The blocks of a cache one after the other into one sum, as decode attention adds them.
     mut got := nums(128, 9, true)
     mut want := got.slice(0)
