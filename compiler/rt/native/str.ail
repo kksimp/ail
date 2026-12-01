@@ -94,6 +94,37 @@ fn u8_skip(p int, at int, k int) int
         left -= 1
     i
 
+## The byte offset of character `i` of the string at `p` (`0 <= i <= chars`). Counting from the start is
+## O(i), so a loop that slices or indexes a large non-ASCII string at rising offsets paid O(n^2). This
+## thread remembers the last offset it found (string, its two lengths, character index, byte offset) in
+## its scratch area and counts on from there when `i` is not behind it. The memo is tagged with the
+## collection count: nothing is freed and no address reused between collections, so a hit is the same
+## string. Below 256 characters the plain count is as cheap as the lookup.
+fn str_char_off(p int, i int) int
+    if i < 256
+        return u8_skip(p, 0, i)
+    m := os_scratch(OS_STRMEMO)
+    n := load64(p)
+    c := load64(p + 8)
+    ep := hs(HG_NCOLL)
+    mut from_i := 0
+    mut from_off := 0
+    if load64(m) == p
+        and load64(m + 8) == n
+        and load64(m + 16) == c
+        and load64(m + 40) == ep
+        and load64(m + 24) <= i
+        from_i = load64(m + 24)
+        from_off = load64(m + 32)
+    off := u8_skip(p, from_off, i - from_i)
+    store64(m, p)
+    store64(m + 8, n)
+    store64(m + 16, c)
+    store64(m + 24, i)
+    store64(m + 32, off)
+    store64(m + 40, ep)
+    off
+
 ## The continuation bytes (`10xxxxxx`) in the eight bytes of `w`: bit 7 set
 ## and bit 6 clear, one bit per byte, added up by a multiply.
 fn u8_cont8(w int) int
@@ -350,7 +381,7 @@ fn str_slice(s str, a int, b int, head str, tail str) str
         str_trap(0, a, b, n, head, tail)
     if load64(p) == n
         return str_sub(p, a, b)
-    from := u8_skip(p, 0, a)
+    from := str_char_off(p, a)
     str_sub(p, from, u8_skip(p, from, b - a))
 
 ## Whether the bytes of `q` after its first match those of `p` at `i`.
@@ -414,7 +445,7 @@ fn str_starts_with_at(s str, i int, pre str) bool
     n := load64(p + 8)
     if i < 0 or i > n
         return false
-    at := if load64(p) == n then i else u8_skip(p, 0, i)
+    at := if load64(p) == n then i else str_char_off(p, i)
     q := str_addr(pre)
     m := load64(q)
     if at + m > load64(p)
@@ -1065,7 +1096,7 @@ fn str_find_from_opt(s str, sub str, from int) int
     n := load64(p + 8)
     if from < 0 or from > n
         return 0
-    start := if load64(p) == n then from else u8_skip(p, 0, from)
+    start := if load64(p) == n then from else str_char_off(p, from)
     at := bytes_find(p, str_addr(sub), start)
     if at < 0
         return 0
@@ -1080,7 +1111,7 @@ fn str_char_at(s str, i int) int
     # Bytes equal characters (ASCII): read byte `i`, no walk from the start.
     if load64(p) == n
         return box(load8(p + 16 + i))
-    box(u8_get(p + 16 + u8_skip(p, 0, i)))
+    box(u8_get(p + 16 + str_char_off(p, i)))
 
 ## `s.strip_prefix(pre)`: the rest of `s`, or 0.
 fn str_strip_prefix(s str, pre str) int
