@@ -35,6 +35,7 @@ for p in compute regions; do
   AIL_PAR_LOG=1 "$W/$p" 2>&1 >/dev/null | head -1
   printf "%-22s" "default"; ms "$W/$p" "$RUNS"
   printf "%-22s" "classes=1"; ms "$W/$p" "$RUNS" AIL_PAR_CLASSES=1
+  printf "%-22s" "8 + classes=1"; ms "$W/$p" "$RUNS" AIL_THREADS=8 AIL_PAR_CLASSES=1
   for t in 1 2 4 6 8; do printf "%-22s" "AIL_THREADS=$t"; ms "$W/$p" "$RUNS" AIL_THREADS=$t; done
 done
 echo DONE
