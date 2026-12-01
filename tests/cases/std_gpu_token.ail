@@ -2,6 +2,7 @@
 ## one-layer model. Prints `gpu token ok` on every host: where there is no Metal it stops there. The bits against the CPU
 ## are checked by `tools/gpu/layer/run.sh decoder` (std.gpu.49).
 use std.gpu
+use std.gpu.quant
 use std.gpu.token
 
 fn main() ! gpu.GpuError
@@ -60,6 +61,64 @@ fn main() ! gpu.GpuError
         ts.len() == 2 and ts.all(|v| v >= 0 and v < 100),
         "prefill returns a token of the vocabulary per position",
     )
+    # std.gpu.52: the float product alone (`gemv_u4f_*`): 8 rows of one group of 64, every weight 1, scale 1.0, bias 0, x all 1,
+    # so every output is 64, and 65 with a residual of 1
+    pw := dev.upload(bytes.from_list([0x11.to_u8() for _i in 0..8 * 32]))?
+    psc := dev.upload(bytes.from_list([
+        if i % 2 == 1 then 0x3C.to_u8() else 0.to_u8()
+        for i in 0..16
+    ]))?
+    pbi := dev.upload(bytes.from_list([0.to_u8() for _i in 0..16]))?
+    px := dev.buffer(4 * 64)?
+    px.write_f32([1.0 for _i in 0..64])
+    pres := dev.buffer(4 * 8)?
+    pres.write_f32([1.0 for _i in 0..8])
+    pout := dev.buffer(4 * 8)?
+    pgv := quant.gemv_u4f_pipeline(dev)?
+    dev.run_all([quant.gemv_u4f_job(pgv, pw, px, psc, pbi, pres, pout, 8, 1, 32, 32, 0, false)])?
+    assert(pout.read_f32(8) == [64.0 for _i in 0..8], "gemv_u4f: every row is 64")
+    pf2 := quant.gemv_u4f_pipeline_with(dev, 2, 4, 1)?
+    dev.run_all([quant.gemv_u4f_job_sized(
+        pf2,
+        pw,
+        px,
+        psc,
+        pbi,
+        pres,
+        pout,
+        8,
+        1,
+        32,
+        32,
+        0,
+        true,
+        8,
+        128,
+    )])?
+    assert(
+        pout.read_f32(8) == [65.0 for _i in 0..8],
+        "gemv_u4f with a residual and another shape: 65",
+    )
+    pf3 := quant.gemv_entry_pipeline(dev, "gemv_u4f", 4, 2, 1)?
+    dev.run_all([quant.gemv_u4f_job_sized(
+        pf3,
+        pw,
+        px,
+        psc,
+        pbi,
+        pres,
+        pout,
+        8,
+        1,
+        32,
+        32,
+        0,
+        false,
+        8,
+        64,
+    )])?
+    assert(pout.read_f32(8) == [64.0 for _i in 0..8], "gemv_entry_pipeline names the kernel")
+    assert(d.read_debug("x")?.len() == 64, "read_debug reads the hidden state")
     # std.gpu.52: the fast float mode (`planes` 0) on the same weights
     cfg0 := token.TokenCfg(
         dim: cfg.dim,

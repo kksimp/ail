@@ -19,16 +19,17 @@ fn noise(n int, seed int) bytes
         b = b.concat(b)
     b[0..n]
 
-fn scales(n int, v int) bytes
-    # half-precision numbers: 0x2800 is 0.03125; the bias is small
-    bytes.from_list([if i % 2 == 1 then v.to_u8() else 0.to_u8() for i in 0..n * 2])
+fn scales(n int, lo int, hi int) bytes
+    # half-precision numbers, `lo` and `hi` the low and high bytes. The scale 0x1800 is 2^-9 and the bias 0xA380 is -7.5 of them, so
+    # the weights are centred on zero and the activations stay finite in half precision through 28 layers.
+    bytes.from_list([if i % 2 == 1 then hi.to_u8() else lo.to_u8() for i in 0..n * 2])
 
 fn mat(dev gpu.Device, rows int, cols int, group int, seed int) token.QMat ! gpu.GpuError
     p := token.QPart(
         rows: rows,
         w: noise(rows * cols / 2, seed),
-        sc: scales(rows * cols / group, 0x28),
-        bi: scales(rows * cols / group, 0x90),
+        sc: scales(rows * cols / group, 0x00, 0x18),
+        bi: scales(rows * cols / group, 0x80, 0xA3),
         bias: [],
     )
     token.upload_qmat(dev, cols, [p])?
@@ -98,6 +99,9 @@ fn rel_err(a List[float], reference List[float]) float
         if v.abs() > big
             big = v.abs()
     for i in 0..a.len()
+        # a comparison with a NaN is false: count a NaN or an infinity as an error of 1e30 (it was a "0" before)
+        if a[i] != a[i] or (a[i] - a[i]) != 0.0
+            return 1.0e30
         e := (a[i] - reference[i]).abs()
         if e > worst
             worst = e
