@@ -1,0 +1,140 @@
+## std.gpu.53: a decode token with GGUF K-quant matrices (`upload_kmat`; Q4_K and Q6_K parts stacked in one matrix) against
+## the same weights in MLX's 4-bit format. Every weight is `s * q - 8 s` with `s = 1/64` and `q` a 4-bit code, which both
+## formats hold exactly (Q4_K: d 1/512, scale 8, dmin 1/256, min 32; Q6_K: d 1/512, scale 8, code q + 24), so the two models'
+## logits differ only by the order of the sums. Prints `gpu token kq ok` on every host: where there is no Metal it stops there.
+use std.gpu
+use std.gpu.token
+
+fn code(r int, c int) int
+    (r * 7 + c * 3 + r * c) % 16
+
+## The rows `r0 ..` of a matrix in MLX's format: two codes a byte, low nibble first; scales and biases a group of 64.
+fn mlx_part(r0 int, rows int, cols int) token.QPart
+    token.QPart(
+        rows: rows,
+        w: bytes.from_list([
+            (code(r0 + i / (cols / 2), 2 * (i % (cols / 2))) + 16 * code(r0 + i / (cols / 2), 2 * (i % (cols / 2)) + 1)).to_u8()
+            for i in 0..rows * cols / 2
+        ]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x24.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bi: bytes.from_list([
+            if i % 2 == 1 then 0xB0.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bias: [],
+    )
+
+## The same rows as Q4_K (fmt 4) or Q6_K (fmt 6) blocks.
+fn k_part(fmt int, r0 int, rows int, cols int) token.KPart
+    mut b := List[u8]()
+    for r in r0..r0 + rows
+        for k in 0..cols / 256
+            q := |l int| code(r, 256 * k + l)
+            if fmt == 4
+                b.extend([0x00.to_u8(), 0x18.to_u8(), 0x00.to_u8(), 0x1C.to_u8()])
+                b.extend([8, 8, 8, 8, 160, 160, 160, 160, 8, 8, 8, 8].map(|v| v.to_u8()))
+                for c in 0..4
+                    for l in 0..32
+                        b.push((q(64 * c + l) + 16 * q(64 * c + 32 + l)).to_u8())
+            else
+                v := |l int| q(l) + 24
+                for n in 0..2
+                    for l in 0..32
+                        b.push(((v(128 * n + l) & 15) + 16 * (v(128 * n + l + 64) & 15)).to_u8())
+                    for l in 0..32
+                        b.push(((v(128 * n + l + 32) & 15) + 16 * (v(128 * n + l + 96) & 15)).to_u8())
+                for n in 0..2
+                    for l in 0..32
+                        h := (v(128 * n + l) >> 4)
+                            + 4 * (v(128 * n + l + 32) >> 4)
+                            + 16 * (v(128 * n + l + 64) >> 4)
+                            + 64 * (v(128 * n + l + 96) >> 4)
+                        b.push(h.to_u8())
+                for _i in 0..16
+                    b.push(8.to_u8())
+                b.extend([0x00.to_u8(), 0x18.to_u8()])
+    token.KPart(fmt: fmt, rows: rows, w: bytes.from_list(b), bias: [])
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu token kq ok")
+        return
+    if dev.vulkan()
+        print("gpu token kq ok")
+        return
+    cfg := token.TokenCfg(
+        dim: 256,
+        nh: 2,
+        nkv: 1,
+        hd: 128,
+        ffn: 512,
+        layers: 2,
+        vocab: 100,
+        group: 64,
+        maxn: 8,
+        planes: -1,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    ones := |n int| token.upload_f32(dev, [1.0 for _i in 0..n])
+    qkv_rows := 256 + 2 * 128
+    mut lm := List[token.TokenLayer]()
+    mut lk := List[token.TokenLayer]()
+    for _l in 0..cfg.layers
+        lm.push(token.TokenLayer(
+            qkv: token.upload_qmat(dev, 256, [mlx_part(0, qkv_rows, 256)])?,
+            o: token.upload_qmat(dev, 256, [mlx_part(0, 256, 256)])?,
+            gu: token.upload_qmat(dev, 256, [mlx_part(0, 1024, 256)])?,
+            down: token.upload_qmat(dev, 512, [mlx_part(0, 256, 512)])?,
+            ln1: ones(256)?,
+            ln2: ones(256)?,
+        ))
+        lk.push(token.TokenLayer(
+                # q and k in Q4_K, v in Q6_K: the parts write their rows of one output
+                qkv: token.upload_kmat(dev, 256, [k_part(4, 0, 384, 256), k_part(6, 384, 128, 256)])?,
+                o: token.upload_kmat(dev, 256, [k_part(4, 0, 256, 256)])?,
+                gu: token.upload_kmat(dev, 256, [k_part(4, 0, 1024, 256)])?,
+                down: token.upload_kmat(dev, 512, [k_part(6, 0, 256, 512)])?,
+                ln1: ones(256)?,
+                ln2: ones(256)?,
+            ))
+    dm := token.open_decoder(
+        dev,
+        cfg,
+        lm,
+        ones(256)?,
+        token.upload_qmat(dev, 256, [mlx_part(0, 100, 256)])?,
+    )?
+    dk := token.open_decoder(
+        dev,
+        cfg,
+        lk,
+        ones(256)?,
+        token.upload_kmat(dev, 256, [k_part(6, 0, 100, 256)])?,
+    )?
+    mut bad := 0
+    for pos in 0..3
+        x := [((pos * 5 + i * 3) % 11).to_float() / 8.0 - 0.6 for i in 0..256]
+        dm.step(x, pos)?
+        dk.step(x, pos)?
+        a := dm.read_logits()?
+        b := dk.read_logits()?
+        mut big := 0.0
+        mut diff := 0.0
+        for i in 0..100
+            big = big.max(a[i].abs())
+            diff = diff.max((a[i] - b[i]).abs())
+        if not (diff <= 0.001 * big) or big == 0.0
+            print("position {pos}: max |logit| {big}, max difference {diff}")
+            bad += 1
+    prof := dk.profile(2, 1)?
+    assert(
+        prof[2].0 == "qkv.1" and prof[prof.len() - 1].0 == "argmax",
+        "profile names the parts of a K-quant matrix",
+    )
+    print(if bad == 0 then "gpu token kq ok" else "gpu token kq: {bad} positions differ")

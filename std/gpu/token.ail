@@ -6,6 +6,7 @@
 ## form, ADR 1369), so a token's numbers are those of the CPU reference in tools/gpu/layer/layer.ail.
 use std.gpu
 use std.gpu.decode
+use std.gpu.kquant
 use std.gpu.layer
 use std.gpu.quant
 use std.time
@@ -50,6 +51,22 @@ pub struct QMat
     pub bi gpu.Buffer
     pub bias gpu.Buffer
     pub has_bias bool
+    ## The parts of a matrix in GGUF K-quant formats (`upload_kmat`); empty for MLX's 4-bit format (`w`, `sc`, `bi`).
+    pub kparts List[KBuf] = []
+
+## A part of a matrix in a GGUF K-quant format (std.gpu.53): `fmt` 4 (Q4_K) or 6 (Q6_K), `rows` rows of `cols / 256`
+## blocks as the file stores them, and the bias of its outputs (empty for none).
+pub struct KPart
+    pub fmt int
+    pub rows int
+    pub w bytes
+    pub bias List[float]
+
+## A K-quant part on the device: its format, rows and blocks.
+pub struct KBuf
+    pub fmt int
+    pub rows int
+    pub w gpu.Buffer
 
 ## A matrix of `cols` columns made of `parts` stacked (the q, k and v of a layer; its gate and up): the three byte
 ## strings of the parts are joined and copied once. A part without a bias in a matrix that has one adds zero.
@@ -84,6 +101,48 @@ pub fn upload_qmat(dev gpu.Device, cols int, parts List[QPart]) QMat ! gpu.GpuEr
         bi: dev.upload(bi)?,
         bias: bb,
         has_bias: has_b,
+    )
+
+## A matrix of `cols` columns made of K-quant `parts` stacked, each in its own format (the q, k and v of a layer of a Q4_K_M
+## file, whose v may be Q6_K): the float modes only (`planes` 0 or -1), one product job a part (std.gpu.53).
+pub fn upload_kmat(dev gpu.Device, cols int, parts List[KPart]) QMat ! gpu.GpuError
+    assert(cols % 256 == 0, "std.gpu.53: a K-quant row is whole blocks of 256 columns")
+    mut bias := List[float]()
+    mut rows := 0
+    mut has_b := false
+    mut ks := List[KBuf]()
+    for p in parts
+        assert(
+            p.fmt == 4 or p.fmt == 6,
+            "std.gpu.53: the K-quant formats are 4 (Q4_K) and 6 (Q6_K)",
+        )
+        assert(
+            p.w.len() == p.rows * cols / 256 * (if p.fmt == 4 then 144 else 210),
+            "std.gpu.53: whole blocks for every row",
+        )
+        ks.push(KBuf(fmt: p.fmt, rows: p.rows, w: dev.upload(p.w)?))
+        rows += p.rows
+        if p.bias.len() > 0
+            has_b = true
+    if has_b
+        for p in parts
+            if p.bias.len() > 0
+                bias.extend(p.bias)
+            else
+                bias.extend([0.0 for _r in 0..p.rows])
+    bb := dev.buffer(4 * (if has_b then rows else 2))?
+    if has_b
+        bb.write_f32(bias)
+    unused := dev.buffer(8)?
+    QMat(
+        rows: rows,
+        cols: cols,
+        w: unused,
+        sc: unused,
+        bi: unused,
+        bias: bb,
+        has_bias: has_b,
+        kparts: ks,
     )
 
 ## The numbers as `f32` on the device (the norm weights).
@@ -149,6 +208,7 @@ pub struct Decoder
     pa Pack
     pb Pack
     gemv List[gpu.Pipeline]
+    kqs List[kquant.KQuant]
 
 ## Compiles the kernels and makes the caches and scratch for `layers` (one `TokenLayer` for each layer of `cfg`), the final
 ## norm `lnf` and the `head` matrix. `dim` and `ffn` are multiples of `group` (16 to 64), `hd` of 4.
@@ -167,6 +227,10 @@ pub fn open_decoder(
     assert(
         cfg.dim % cfg.group == 0 and cfg.ffn % cfg.group == 0 and cfg.hd % 4 == 0,
         "std.gpu.46: dim and ffn are multiples of the group and hd of 4",
+    )
+    assert(
+        cfg.planes <= 0 or not uses_kquant(layers, head),
+        "std.gpu.53: K-quant matrices run in the float modes (planes 0 or -1)",
     )
     w := cfg.nkv * cfg.hd
     mut kcs := List[gpu.Buffer]()
@@ -198,7 +262,17 @@ pub fn open_decoder(
         pa: make_pack(dev, cfg.dim, cfg.group, cfg.planes)?,
         pb: make_pack(dev, cfg.ffn, cfg.group, cfg.planes)?,
         gemv: gemv_pipelines(dev, cfg)?,
+        kqs: if uses_kquant(layers, head) then [kquant.open(dev)?] else [],
     )
+
+## Whether any matrix of the model is in a K-quant format (std.gpu.53).
+fn uses_kquant(layers List[TokenLayer], head QMat) bool
+    if head.kparts.len() > 0
+        return true
+    for l in layers
+        if l.qkv.kparts.len() + l.o.kparts.len() + l.gu.kparts.len() + l.down.kparts.len() > 0
+            return true
+    false
 
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
@@ -231,6 +305,37 @@ fn gemv_shape(kind int, half bool)(int, int)
     if kind == 2
         return (2, 2)
     (4, 4)
+
+## The jobs of a product of `m` (`product`): one, or for a K-quant matrix one a part, each writing its rows of `out` (std.gpu.53).
+fn Decoder.products(
+    self,
+    m QMat,
+    p Pack,
+    out gpu.Buffer,
+    res gpu.Buffer,
+    has_res bool,
+) List[gpu.Job]
+    if m.kparts.len() == 0
+        return [self.product(m, p, out, res, has_res)]
+    half := self.cfg.planes < 0
+    mut jobs := List[gpu.Job]()
+    mut at := 0
+    for k in m.kparts
+        jobs.push(
+            if k.fmt == 4 then self.kqs[0].q4_k_at(
+                k.w,
+                p.xf,
+                half,
+                res,
+                has_res,
+                out,
+                k.rows,
+                m.cols,
+                at,
+            ) else self.kqs[0].q6_k_at(k.w, p.xf, half, res, has_res, out, k.rows, m.cols, at),
+        )
+        at += k.rows
+    jobs
 
 ## A product of `m` by the packed input `p` into `out`, plus `res` where `has_res` (std.gpu.47): the fused product of
 ## `layer.Kernels32.product` in the layout measured best on the M2 (ADR 1369), its scales and biases of the model's format.
@@ -415,7 +520,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         pa := self.pa
         pb := self.pb
         jobs.push(self.norm(self.x, l.ln1, pa))
-        jobs.push(self.product(l.qkv, pa, self.qkv, self.qkv, false))
+        jobs.extend(self.products(l.qkv, pa, self.qkv, self.qkv, false))
         jobs.push(self.k32.rope_qkv(
             self.qkv,
             self.cs,
@@ -446,11 +551,11 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         jobs.push(self.k32.attn_softmax16(self.scratch, n, c.nh, c.hd, c.maxn))
         jobs.push(self.k32.attn_blocks(vc, self.scratch, n, c.nh, c.nkv, c.hd, c.maxn))
         jobs.push(self.attn_out(pa, n))
-        jobs.push(self.product(l.o, pa, self.x2, self.x, true))
+        jobs.extend(self.products(l.o, pa, self.x2, self.x, true))
         jobs.push(self.norm(self.x2, l.ln2, pa))
-        jobs.push(self.product(l.gu, pa, self.gu, self.gu, false))
+        jobs.extend(self.products(l.gu, pa, self.gu, self.gu, false))
         jobs.push(self.swiglu_out(pb))
-        jobs.push(self.product(l.down, pb, self.x, self.x2, true))
+        jobs.extend(self.products(l.down, pb, self.x, self.x2, true))
         # A command buffer of two layers is committed as soon as it is encoded (std.gpu.50): the device runs it while the CPU
         # encodes the next. Measured on the M2: 33.0 ms against 38.5 for one buffer, one digit.
         big_cut := (li == 0 or li % BIG_CHUNK_LAYERS == 0) and li < c.layers - 1
@@ -460,7 +565,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
             jobs = List[gpu.Job]()
     pa := self.pa
     jobs.push(self.norm(self.x, self.lnf, pa))
-    jobs.push(self.product(self.head, pa, self.logits, self.logits, false))
+    jobs.extend(self.products(self.head, pa, self.logits, self.logits, false))
     jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
     chunks.push(jobs)
     chunks
@@ -548,14 +653,24 @@ pub fn Decoder.profile(self, pos int, reps int) List[(str, float)] ! gpu.GpuErro
         "swiglu",
         "down",
     ]
+    # A K-quant matrix is one job a part (std.gpu.53): its parts are named `qkv.1`, `qkv.2`, ...
+    l0 := self.layers[0]
+    parts := |m QMat| m.kparts.len().max(1)
+    counts := [1, parts(l0.qkv), 1, 1, 1, 1, 1, parts(l0.o), 1, parts(l0.gu), 1, parts(l0.down)]
     mut out := List[(str, float)]()
+    mut at := 0
     for i in 0..12
-        out.push((layer_names[i], self.time_job(all[i], reps)?))
+        for k in 0..counts[i]
+            name := if k == 0 then layer_names[i] else "{layer_names[i]}.{k}"
+            out.push((name, self.time_job(all[at], reps)?))
+            at += 1
     last := chunks[chunks.len() - 1]
-    tail := last.len() - 3
+    hp := parts(self.head)
+    tail := last.len() - 2 - hp
     out.push(("final_norm", self.time_job(last[tail], reps)?))
-    out.push(("head", self.time_job(last[tail + 1], reps)?))
-    out.push(("argmax", self.time_job(last[tail + 2], reps)?))
+    for k in 0..hp
+        out.push((if k == 0 then "head" else "head.{k}", self.time_job(last[tail + 1 + k], reps)?))
+    out.push(("argmax", self.time_job(last[tail + 1 + hp], reps)?))
     out
 
 fn Decoder.time_job(self, j gpu.Job, reps int) float ! gpu.GpuError
@@ -626,6 +741,10 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     c := d.cfg
     dev := d.dev
     assert(nmax >= 1 and nmax <= 64, "std.gpu.51: a batch of 1 to 64 tokens")
+    assert(
+        d.kqs.len() == 0,
+        "std.gpu.53: K-quant matrices have no batched pass yet; step them one token at a time",
+    )
     w := c.nkv * c.hd
     stride := c.dim + 2 * w
     nb := (c.maxn + 15) / 16

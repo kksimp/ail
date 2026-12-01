@@ -250,7 +250,8 @@ static inline void gk6b_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, 
 }
 
 #ifdef __METAL_VERSION__
-// Buffers: 0 weights (rows of nb blocks), 1 x (f32, or half with XH), 2 res, 3 out. Constants: 4 rows, 5 nb, 6 has_res.
+// Buffers: 0 weights (rows of nb blocks), 1 x (f32, or half with XH), 2 res, 3 out. Constants: 4 rows, 5 nb, 6 has_res,
+// 7 obase (row r writes out[obase + r] and adds res[obase + r]: the parts of a stacked matrix in their own formats).
 #define GEMVK(NAME, LANEFN, RPS, XH)                                                                                    \
 kernel void NAME(                                                                                                       \
     device const uchar *w [[buffer(0)]],                                                                                \
@@ -260,6 +261,7 @@ kernel void NAME(                                                               
     constant int &rows [[buffer(4)]],                                                                                   \
     constant int &nb [[buffer(5)]],                                                                                     \
     constant int &has_res [[buffer(6)]],                                                                                \
+    constant int &obase [[buffer(7)]],                                                                                  \
     uint tg [[threadgroup_position_in_grid]],                                                                           \
     uint sg [[simdgroup_index_in_threadgroup]],                                                                         \
     uint nsg [[simdgroups_per_threadgroup]],                                                                            \
@@ -271,7 +273,8 @@ kernel void NAME(                                                               
     LANEFN(w, x, XH, rows, nb, row0, int(lane), part);                                                                  \
     for (int r = 0; r < RPS; r++) {                                                                                     \
         float t = simd_sum(part[r]);                                                                                    \
-        if (lane == 0u && row0 + r < rows) out[row0 + r] = has_res != 0 ? res[row0 + r] + t : t;                       \
+        int o = obase + row0 + r;                                                                                       \
+        if (lane == 0u && row0 + r < rows) out[o] = has_res != 0 ? res[o] + t : t;                                      \
     }                                                                                                                   \
 }
 GK4_LANE(1)

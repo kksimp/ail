@@ -1,5 +1,5 @@
-## std.gpu.53: the Q4_K and Q6_K float products (`kquant.open`, `KQuant.q4_k`, `KQuant.q6_k`), f32 and half activations,
-## with and without `res`, against weights dequantised here as the GGUF format defines them. Prints `gpu kquant ok` on every
+## std.gpu.53: the Q4_K and Q6_K float products (`kquant.open`, `KQuant.q4_k`, `KQuant.q6_k` and their `_at` forms), f32 and
+## half activations, with and without `res`, against weights dequantised here as the GGUF format defines them. Prints `gpu kquant ok` on every
 ## host: where there is no Metal it stops there. The lanes' math is also checked as C++ by `tools/gpu/test_msl.sh`.
 use std.gpu
 use std.gpu.kquant
@@ -72,6 +72,9 @@ fn main() ! gpu.GpuError
     res := dev.buffer(4 * rows)?
     res.write_f32([r.to_float() for r in 0..rows])
     out := dev.buffer(4 * rows)?
+    res2 := dev.buffer(4 * (rows + 5))?
+    res2.write_f32([(r - 5).to_float() for r in 0..rows + 5])
+    out2 := dev.buffer(4 * (rows + 5))?
     mut bad := 0
     for q4 in [true, false]
         bs := if q4 then 144 else 210
@@ -102,6 +105,24 @@ fn main() ! gpu.GpuError
                 ) else kq.q6_k(w, if half_x then xh else xf, half_x, res, has_res, out, rows, cols)
                 dev.run_all([j])?
                 got := out.read_f32(rows)
+                # the same rows written at `obase` 5 of a longer buffer, adding `res2[5 + r]` (= `res[r]`): the same numbers
+                xv := if half_x then xh else xf
+                ja := if q4 then kq.q4_k_at(
+                    w,
+                    xv,
+                    half_x,
+                    res2,
+                    has_res,
+                    out2,
+                    rows,
+                    cols,
+                    5,
+                ) else kq.q6_k_at(w, xv, half_x, res2, has_res, out2, rows, cols, 5)
+                dev.run_all([ja])?
+                got2 := out2.read_f32(rows + 5)
+                for r in 0..rows
+                    if got2[5 + r] != got[r]
+                        bad += 1
                 for r in 0..rows
                     y := deq(wb, q4, nb, r)
                     mut want := if has_res then r.to_float() else 0.0

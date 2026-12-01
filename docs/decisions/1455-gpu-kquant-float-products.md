@@ -35,3 +35,11 @@ activations, which are bound by the integer math (measured: 20 to 45 GB/s), and 
   `dmin`; converting rounds them (no longer the file's numbers) and doubles the scale bytes.
 - **Integer sums with `i8` activations (the `std.gpu.quant` form)**: exact, but ALU-bound at half the read rate.
 - **More than 8 rows a SIMD group, or 8 for Q6_K**: slower (Q6_K at 8 rows: head 3.23 ms).
+
+## Amendment (2026-12-01): K-quant matrices in `std.gpu.token`
+
+`token.upload_kmat` holds a matrix as K-quant parts, each in its own format, because a Q4_K_M file stacks a Q4_K q and k with a
+v that is Q6_K in some layers. Each part is its own job, writing its rows at an offset (`q4_k_at`, `q6_k_at`), rather than one
+kernel that switches format inside a dispatch: the parts' best shapes differ, and the extra dispatch is a v of 256 rows in the
+layers that have one. The float modes only: the integer profile's packing has no K-quant kernel.
+
