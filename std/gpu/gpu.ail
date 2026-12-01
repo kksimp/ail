@@ -415,6 +415,9 @@ pub fn Device.run_chunks(self, chunks List[List[Job]]) ! GpuError
 pub ENC_CONCURRENT := 1
 pub ENC_NO_BARRIER := 2
 pub ENC_UNRETAINED := 4
+## Waits for the last command buffer by reading its status in a loop instead of `waitUntilCompleted`, which wakes the CPU about
+## 0.2 ms after the device is done (M2); it keeps a core busy while it waits.
+pub ENC_SPIN := 8
 
 ## `run_chunks` with the encoding `opts` (experimental, ADR 1454). Every chunk's constants are in one buffer made once for
 ## the call. `AIL_GPU_CHUNK_TIMING=1` prints, for each chunk, when the CPU committed it and when the device started and
@@ -438,6 +441,12 @@ pub fn Device.run_chunks_with(self, chunks List[List[Job]], opts int) ! GpuError
             if timing
                 commits.push(host_seconds())
     unsafe
+        if opts / ENC_SPIN % 2 == 1 and cmds.len() > 0
+            # MTLCommandBufferStatusCompleted is 4, Error 5.
+            s_status := sel("status")
+            last_cmd := cmds[cmds.len() - 1]
+            while objc_msgSend(last_cmd, s_status, 0, 0, 0, 0) < 4
+                continue
         for cmd in cmds
             msg0(cmd, "waitUntilCompleted")
         t_end := if timing then host_seconds() else 0.0
@@ -529,6 +538,11 @@ fn Device.encode_with(self, jobs List[Job], cbuf int, slot Map[int, int], opts i
         offs := mem.alloc(most.max(1), 0)
         grid := mem.alloc(3, 1)
         group := mem.alloc(3, 1)
+        # The addresses of the argument cells, taken once: `addr_int` makes and frees a cell of its own each call.
+        a_ids := addr_int(ids)
+        a_offs := addr_int(offs)
+        a_grid := addr_int(grid)
+        a_group := addr_int(group)
         cmd := msg0(
             self.queue,
             if opts / 4 % 2 == 1 then "commandBufferWithUnretainedReferences" else "commandBuffer",
@@ -558,10 +572,10 @@ fn Device.encode_with(self, jobs List[Job], cbuf int, slot Map[int, int], opts i
                 ids.offset(nb + k).write(cbuf)
                 offs.offset(nb + k).write(CONST_SLOT * slot[j.consts[k]])
             if nb + j.consts.len() > 0
-                objc_msgSend(enc, s_bind, addr_int(ids), addr_int(offs), 0, nb + j.consts.len())
+                objc_msgSend(enc, s_bind, a_ids, a_offs, 0, nb + j.consts.len())
             grid.write(j.n)
             group.write(if j.tg > 0 then j.tg else j.p.width.min(j.n))
-            objc_msgSend(enc, s_run, addr_int(grid), addr_int(group), 0, 0)
+            objc_msgSend(enc, s_run, a_grid, a_group, 0, 0)
         msg0(enc, "endEncoding")
         mem.free(ids)
         mem.free(offs)

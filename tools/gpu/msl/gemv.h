@@ -417,6 +417,60 @@ kernel void gemv_u4h_rope(
     }
 }
 
+// The argmax of `n` logits in two dispatches (ADR 1454) instead of one threadgroup over all of them: `argmax_part_h` with T
+// threadgroups of 256 writes each threadgroup's best value to `part[tg]` and its index to `part[256 + tg]` (as int bits);
+// `argmax_last_h`, one threadgroup of 256, reduces the T of them into `out[0]`. Ties go to the lower index, so for logits with
+// no NaN the token is that of `argmax_f32`. T is at most 256.
+static inline void argmax_take(thread float &v, thread int &i, float ov, int oi) {
+    if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
+}
+
+static inline void argmax_tg(thread float &v, thread int &i, uint lid, uint sg, uint lane, threadgroup float *tv, threadgroup int *ti) {
+    for (ushort o = 16; o > 0; o /= 2) argmax_take(v, i, simd_shuffle_down(v, o), simd_shuffle_down(i, o));
+    if (lane == 0) { tv[sg] = v; ti[sg] = i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        for (int k = 1; k < 8; k++) argmax_take(v, i, tv[k], ti[k]);
+    }
+}
+
+kernel void argmax_part_h(
+    device const float *x [[buffer(0)]],
+    device float *part [[buffer(1)]],
+    constant int &n [[buffer(2)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint ntg [[threadgroups_per_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tv[8];
+    threadgroup int ti[8];
+    float v = -INFINITY;
+    int i = n;
+    for (int j = int(tg) * 256 + int(lid); j < n; j += int(ntg) * 256) argmax_take(v, i, x[j], j);
+    argmax_tg(v, i, lid, sg, lane, tv, ti);
+    if (lid == 0) {
+        part[tg] = v;
+        part[256 + tg] = as_type<float>(i);
+    }
+}
+
+kernel void argmax_last_h(
+    device const float *part [[buffer(0)]],
+    device int *out [[buffer(1)]],
+    constant int &t [[buffer(2)]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tv[8];
+    threadgroup int ti[8];
+    float v = -INFINITY;
+    int i = 0x7fffffff;
+    if (int(lid) < t) { v = part[lid]; i = as_type<int>(part[256 + lid]); }
+    argmax_tg(v, i, lid, sg, lane, tv, ti);
+    if (lid == 0) out[0] = i;
+}
+
 kernel void attn_sum_h(
     device const float *sc [[buffer(0)]],
     device half *out [[buffer(1)]],

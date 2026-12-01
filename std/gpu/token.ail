@@ -202,7 +202,8 @@ pub fn open_decoder(
 
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
-## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), the gate and up product with SwiGLU (7) and the q, k, v product with RoPE (8).
+## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), the gate and up product with SwiGLU (7), the q, k, v product with RoPE (8) and the two passes of the argmax
+## (9, 10).
 fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
@@ -224,6 +225,8 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
             "std.gpu.52: half a head is a whole number of rotation pairs a SIMD group",
         )
         ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h_rope", qs.0, qs.1, 1)?)
+        for e in ["argmax_part_h", "argmax_last_h"]
+            ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
     ps
 
 ## (rows a SIMD group, SIMD groups a threadgroup) of a product class: 0 the q, k, v and o products, 1 the stacked gate and up, 2 the
@@ -504,7 +507,25 @@ fn Decoder.jobs_with(self, pos int, fuse bool) List[List[gpu.Job]]
     pa := self.pa
     jobs.push(self.norm(self.x, self.lnf, pa))
     jobs.push(self.product(self.head, pa, self.logits, self.logits, false))
-    jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
+    if fuse and c.planes < 0
+        # The argmax in 64 threadgroups and a last one over their bests (ADR 1454): 180 us in one threadgroup on the M2.
+        # Its partial results go in the attention scratch, free by then.
+        jobs.push(gpu.Job(
+            p: self.gemv[9],
+            bufs: [self.logits, self.scratch],
+            consts: [c.vocab],
+            n: 64 * 256,
+            tg: 256,
+        ))
+        jobs.push(gpu.Job(
+            p: self.gemv[10],
+            bufs: [self.scratch, self.tok],
+            consts: [64],
+            n: 256,
+            tg: 256,
+        ))
+    else
+        jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
     chunks.push(jobs)
     chunks
 
@@ -522,11 +543,11 @@ pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
 
 ## Splits the first job off the first command buffer of a token (an option of `Decoder.step_with`), so the device starts
 ## while the CPU encodes the rest.
-pub STEP_SPLIT_FIRST := 8
+pub STEP_SPLIT_FIRST := 16
 
 ## The q, k, v product and RoPE, and the gate and up product and SwiGLU, as two dispatches each (an option of
 ## `Decoder.step_with`; by default one each, ADR 1454).
-pub STEP_UNFUSED := 16
+pub STEP_UNFUSED := 32
 
 ## `step` with the encoding `opts` (experimental, for tuning, ADR 1454): the `gpu.ENC_*` flags of `Device.run_chunks_with`
 ## and `STEP_SPLIT_FIRST`, `STEP_UNFUSED`. The numbers are those of `step` for every option but `gpu.ENC_NO_BARRIER`.
