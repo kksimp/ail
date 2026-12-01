@@ -2431,6 +2431,20 @@ fn decoder_check(planes int, ntok int) !
     if got12 != bests
         bad += 1
         print("decoder planes {planes}: batched tokens {got12} want {bests}")
+    # The same batches with the head cut into slices of 96 rows (4 slices of the 300): the batched head's merge across slices.
+    dc3 := token.open_decoder(
+        dev,
+        cfg,
+        tls,
+        token.upload_f32(dev, to64(lnf))?,
+        token.upload_qmat(dev, head.cols, [qpart(head)])?,
+    )?
+    mut pf3 := token.open_prefiller(dc3, 8)?
+    pf3.head_rows = 96
+    got3 := pf3.run(inputs[0..cut], 0, true)?.concat(pf3.run(inputs[cut..ntok], cut, true)?)
+    if got3 != bests
+        bad += 1
+        print("decoder planes {planes}: sliced-head tokens {got3} want {bests}")
     last := pf.run(inputs[cut..ntok], cut, false)?
     if last != [bests[ntok - 1]]
         bad += 1

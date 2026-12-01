@@ -397,6 +397,9 @@ pub fn Decoder.read_logits(self) List[float] ! gpu.GpuError
 pub struct Prefiller
     pub dec Decoder
     pub nmax int
+    ## Rows of the head a slice of the batched head holds; 0 is as many as the sums' buffer allows (a multiple of 256).
+    pub head_rows int
+    sums_len int
     pf layer.Prefill32
     pipes Map[str, gpu.Pipeline]
     x gpu.Buffer
@@ -418,6 +421,9 @@ pub struct Prefiller
     cx gpu.Buffer
     sums gpu.Buffer
     hs gpu.Buffer
+    hsb gpu.Buffer
+    cand gpu.Buffer
+    btoks gpu.Buffer
     ctoks List[gpu.Buffer]
 
 ## Makes the buffers of a `Prefiller` for `d`, for batches of up to `nmax` tokens (at most 64).
@@ -441,6 +447,8 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     Prefiller(
         dec: d,
         nmax: nmax,
+        head_rows: 0,
+        sums_len: gu_sums.max(head_sums),
         pf: layer.open_prefill(dev)?,
         pipes: Map[str, gpu.Pipeline](),
         x: dev.buffer(4 * nmax * c.dim)?,
@@ -462,6 +470,9 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         cx: dev.buffer(4 * nmax * (big / c.group))?,
         sums: dev.buffer(4 * gu_sums.max(head_sums))?,
         hs: dev.buffer(4 * c.vocab)?,
+        hsb: dev.buffer(4 * (gu_sums.max(head_sums) / (groups * c.planes) + 256))?,
+        cand: dev.buffer(8 * nmax * (c.vocab / 32 + 1))?,
+        btoks: dev.buffer(4 * nmax)?,
         ctoks: toks,
     )
 
@@ -538,6 +549,7 @@ fn mma_job(
     xt gpu.Buffer,
     out gpu.Buffer,
     cols int,
+    r0 int,
     rows int,
     tw int,
 ) gpu.Job
@@ -545,7 +557,7 @@ fn mma_job(
     gpu.Job(
         p: p,
         bufs: [w, xt, out],
-        consts: [cols / 2, 32, 0, groups, rows, tw],
+        consts: [cols / 2, 32, r0, groups, rows, tw],
         n: (rows + 7) / 8 * groups * 32,
         tg: 32 * nsg,
     )
@@ -573,7 +585,7 @@ fn Prefiller.product(
         self.pipes[key] = dev.u4i8_pipeline_fast(tw, m.rows)?
     mid := c.mid.to_f32()
     [
-        if mma then mma_job(self.pipes["mma"], nsg, m.w, self.xt, self.sums, m.cols, m.rows, tw) else gpu.u4i8_fast_job(
+        if mma then mma_job(self.pipes["mma"], nsg, m.w, self.xt, self.sums, m.cols, 0, m.rows, tw) else gpu.u4i8_fast_job(
             self.pipes[key],
             m.w,
             self.xt,
@@ -619,6 +631,84 @@ fn Prefiller.pack(self, x gpu.Buffer, cols int, ntok int, tok0 int) gpu.Job
         c.planes,
         c.mid.to_f32(),
     )
+
+## The head of `ntok` packed tokens (in `xt` and its scales) with the argmax fused (std.gpu.51): the vocabulary in slices of
+## rows, each slice's product read from the weights once for all `ntok` tokens, folded into logits of the slice (token-major),
+## and reduced to its first largest; the last job picks each token's first largest over the slices, into `btoks`. The logits of
+## the whole vocabulary are never held, and the sums only for a slice. The tokens are those of `ntok` one-token heads.
+fn Prefiller.head_jobs(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
+    d := self.dec
+    c := d.cfg
+    dev := d.dev
+    m := d.head
+    groups := m.cols / c.group
+    tw := c.planes * ntok
+    raw := self.sums_len / (groups * c.planes * ntok)
+    cap := if raw >= 256 then raw / 256 * 256 else raw
+    rs := (if self.head_rows > 0 then self.head_rows else cap).min(c.vocab)
+    assert(rs >= 1 and rs <= raw, "std.gpu.51: a head slice fits the sums' buffer")
+    assert(
+        rs == c.vocab or rs * groups * 2 % 256 == 0,
+        "std.gpu.51: head slices start at multiples of 256 bytes of scales",
+    )
+    ns := (c.vocab + rs - 1) / rs
+    knob := env.get("AIL_GPU_MMA") else ""
+    mma := knob != "" and c.group == 64
+    nsg := knob.to_int() else 2
+    key := "head {tw} {mma}"
+    if not self.pipes.contains(key)
+        self.pipes[key] = if mma then dev.pipeline(
+            mma_source(nsg),
+            "u4i8_mma",
+        )? else dev.u4i8_pipeline_rowsw(4, true)?
+    mid := c.mid.to_f32()
+    mut jobs := List[gpu.Job]()
+    for sl in 0..ns
+        r0 := sl * rs
+        rn := (c.vocab - r0).min(rs)
+        jobs.push(
+            if mma then mma_job(self.pipes[key], nsg, m.w, self.xt, self.sums, m.cols, r0, rn, tw) else gpu.u4i8_rowsw_job(
+                self.pipes[key],
+                m.w,
+                self.xt,
+                self.sums,
+                m.cols / 2,
+                c.group / 2,
+                r0,
+                r0 + rn,
+                4,
+                tw,
+            ),
+        )
+        f := self.pf.fold(
+            self.sums,
+            m.sc,
+            m.bi,
+            self.sx,
+            self.xs,
+            self.cx,
+            m.bias,
+            self.hsb,
+            groups,
+            ntok,
+            rn,
+            0,
+            c.sfmt,
+            c.planes,
+            mid,
+        )
+        off := r0 * groups * 2
+        jobs.push(gpu.Job(
+            p: f.p,
+            bufs: f.bufs,
+            consts: f.consts,
+            n: f.n,
+            tg: f.tg,
+            offs: [0, off, off],
+        ))
+        jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
+    jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
+    jobs
 
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
@@ -711,12 +801,18 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
             names = List[str]()
     jobs.push(self.pf.rms(self.x, d.lnf, self.h, c.dim, eps_bits, 1, 0, ntok))
     names = tagged(names, jobs.len(), "rms final")
+    batched := all and ntok > 1
     first := if all then 0 else ntok - 1
-    for t in first..ntok
-        jobs.push(self.pack(self.h, c.dim, 1, t))
-        jobs.extend(self.product(d.head, self.hs, 1, t)?)
-        jobs.push(d.o32.argmax(self.hs, self.ctoks[t], c.vocab))
+    if batched
+        jobs.push(self.pack(self.h, c.dim, ntok, 0))
+        jobs.extend(self.head_jobs(ntok)?)
         names = tagged(names, jobs.len(), "head")
+    else
+        for t in first..ntok
+            jobs.push(self.pack(self.h, c.dim, 1, t))
+            jobs.extend(self.product(d.head, self.hs, 1, t)?)
+            jobs.push(d.o32.argmax(self.hs, self.ctoks[t], c.vocab))
+            names = tagged(names, jobs.len(), "head")
     chunks.push(jobs)
     chunk_names.push(names)
     d.dev.run_chunks(chunks)?
@@ -740,4 +836,6 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
                 count[label] += 1
         for label in labels
             io.eprint("  prefill {ntok}: {label:<14} {count[label]:>3} dispatches {cost[label].to_float() / 1000000.0:>8.2} ms alone")
+    if batched
+        return self.btoks.read_i32(ntok)
     [self.ctoks[t].read_i32(1)[0] for t in first..ntok]

@@ -597,6 +597,12 @@ positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 t
 them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
 after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
 mode 1, the same trees and packing (std.gpu.49), so a batch and the same tokens one at a time agree bit for bit.
+With `all` and more than one token the head is batched too: the vocabulary is cut into slices of rows (`Prefiller.head_rows`, by
+default as many as the sums' buffer holds, a multiple of 256), each slice's product reads its weights once for every token,
+its logits are reduced to each token's first largest (`argmax_part_f32`), and `argmax_merge_f32` takes the first largest over
+the slices, so no logits of the whole vocabulary are held and the head weights are read once a batch, not once a token. The
+tokens are those of one-token heads (the first largest of the same logits). `Job.offs` binds a job's buffers at byte offsets
+(multiples of 256), which the slices use for their scales.
 *(ADR 1438)*
 
 ```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51 norun
