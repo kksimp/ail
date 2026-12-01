@@ -1062,7 +1062,10 @@ fn pipeline(
         "product_u4i8_f32_c128" => k32.product_ps[2]
         "product_u4i8_f32_c256" => k32.product_ps[3]
         "product_u4i8_f32_c512" => k32.product_ps[4]
-        _ => unreachable("no kernel named {kernel}")
+        _ => if kernel.starts_with("product32s_") then k32.simd_lib.pipeline(
+            dev,
+            kernel,
+        )? else unreachable("no kernel named {kernel}")
 
 ## Every compiled kernel a plan may name.
 struct Kit
@@ -1440,14 +1443,14 @@ fn Plan.fproduct(
         if res >= 0
             self.step("add", "add_f32", [res, out, out], [], m.rows, 0)
         return
-    # Rounds digit 2: the SIMD-group product (tools/gpu/msl/prod32s.h), `lay % 1000` rows a SIMD group and the rows
-    # field SIMD groups a threadgroup.
+    # Rounds digit 2: the SIMD-group product (tools/gpu/msl/prod32s.h), one row a SIMD group, `lay % 10` lanes a group,
+    # `lay / 10 % 10` its integer arithmetic (DOT) and the rows field SIMD groups a threadgroup.
     if lay / 100000000 == 2
-        r := lay % 1000
+        r := 1
         sg := (lay / 100000 % 100).max(1)
         self.step(
             "product {what}",
-            "product32s_r{r}_w{group / 8}",
+            "product32s_s{lay % 10}_d{lay / 10 % 10}_w{group / 8}",
             [
                 m.w,
                 p.x0,
@@ -1732,8 +1735,9 @@ fn token_variants() List[Variant]
         Variant(name: "fused1-auto", fused: true, planes: 1, tpr: -1),
         Variant(name: "fused-rounds", fused: true, planes: 3, tpr: layout(4, 2, 0, 1)),
         Variant(name: "fused1-alone", fused: true, planes: 1, tpr: layout(1, 32, 0, 0)),
-        Variant(name: "fused-simd", fused: true, planes: 3, tpr: layout(2, 2, 0, 2)),
-        Variant(name: "fused1-simd", fused: true, planes: 1, tpr: layout(4, 1, 0, 2)),
+        Variant(name: "fused-simd", fused: true, planes: 3, tpr: layout(4, 2, 0, 2)),
+        Variant(name: "fused1-simd", fused: true, planes: 1, tpr: layout(14, 1, 0, 2)),
+        Variant(name: "fused1-simd2", fused: true, planes: 1, tpr: layout(22, 4, 0, 2)),
     ]
 
 fn small_token(fused bool, planes int, tpr int) TokCfg

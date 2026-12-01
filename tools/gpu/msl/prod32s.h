@@ -27,17 +27,54 @@ static inline float p32s_term(int mode, int a0, int a1, int a2, float s, float b
 #define P32S_SG_ARGS                                                                                                    \
     uint lane [[thread_index_in_simdgroup]], uint sgi [[simdgroup_index_in_threadgroup]],                             \
     uint nsg [[simdgroups_per_threadgroup]], uint gid [[threadgroup_position_in_grid]]
-// The integer sum of one plane: 16 bytes of weights (32 nibbles) against the low and the high activation bytes.
-static inline int p32s_dot4(uint4 wv, uint4 lo, uint4 hi) {
-    short4 s = short4(0);
-    for (int c = 0; c < 4; c++)
-        s += short4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu)) * short4(as_type<char4>(lo[c]))
-           + short4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu)) * short4(as_type<char4>(hi[c]));
+// `n` words from `p` into `d`, 16 or 8 bytes a load where `n` allows (a read of 16 bytes is the fast one on the M2).
+static inline void p32s_load(thread uint *d, device const uint *p, int n) {
+    if (n % 4 == 0) {
+        for (int q = 0; q < n / 4; q++) {
+            uint4 v = ((device const uint4 *)p)[q];
+            d[4 * q] = v.x; d[4 * q + 1] = v.y; d[4 * q + 2] = v.z; d[4 * q + 3] = v.w;
+        }
+    } else if (n % 2 == 0) {
+        for (int q = 0; q < n / 2; q++) {
+            uint2 v = ((device const uint2 *)p)[q];
+            d[2 * q] = v.x; d[2 * q + 1] = v.y;
+        }
+    } else {
+        for (int q = 0; q < n; q++) d[q] = p[q];
+    }
+}
+// The integer sum of `n` words of weights (8 nibbles each) against the low and the high activation bytes, computed as
+// DOT 0 (16-bit lanes), 1 (32-bit lanes) or 2 (f32 lanes: every product and partial sum is an integer below 2^24, so
+// exact). The same integer whichever.
+static inline int p32s_dot(thread const uint *wv, thread const uint *lo, thread const uint *hi, int n, int dot) {
+    if (dot == 0) {
+        short4 s = short4(0);  // at most 8 words: 16 products of at most 1920 a lane
+        for (int c = 0; c < n; c++)
+            s += short4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu)) * short4(as_type<char4>(lo[c]))
+               + short4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu)) * short4(as_type<char4>(hi[c]));
+        return int(s.x) + int(s.y) + int(s.z) + int(s.w);
+    }
+    if (dot == 1) {
+        int4 s = int4(0);
+        for (int c = 0; c < n; c++)
+            s += int4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu)) * int4(as_type<char4>(lo[c]))
+               + int4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu)) * int4(as_type<char4>(hi[c]));
+        return s.x + s.y + s.z + s.w;
+    }
+    float4 s = float4(0.0f);
+    for (int c = 0; c < n; c++) {
+        s = fma(float4(as_type<uchar4>(wv[c] & 0x0F0F0F0Fu)), float4(as_type<char4>(lo[c])), s);
+        s = fma(float4(as_type<uchar4>((wv[c] >> 4) & 0x0F0F0F0Fu)), float4(as_type<char4>(hi[c])), s);
+    }
     return int(s.x) + int(s.y) + int(s.z) + int(s.w);
 }
 #endif
 
-#define PROD32S(NAME, R, GW)                                                                                            \
+// R rows a SIMD group, GW words a group (gb / 4), S lanes a group (1, 2 or 4: lane l of round k holds part (32k + l) % S
+// of group (32k + l) / S, GW / S words), DOT the integer arithmetic of `p32s_dot`. With S lanes a group the parts' integer
+// sums are added first (exact in any order), and the tree's levels inside a round go S lanes apart. The rounds' sums sit in
+// one lane each, so the padded tree has at most 1024 / S groups: groups <= 512 with S 1 or 2, <= 256 with S 4.
+#define PROD32S(NAME, R, GW, S, DOT)                                                                                    \
 kernel void NAME(                                                                                                       \
     device const uchar *w [[buffer(0)]],                                                                                \
     device const uint *x0 [[buffer(1)]],                                                                                \
@@ -66,29 +103,38 @@ kernel void NAME(                                                               
     constant int &xp [[buffer(24)]],                                                                                    \
     P32S_SG_ARGS)                                                                                                       \
 {                                                                                                                       \
+    const int NW = GW / S;                                                                                              \
     int row0 = (int(gid) * int(nsg) + int(sgi)) * R;                                                                    \
     if (row0 >= rows) return; /* the whole SIMD group leaves together */                                                \
     int p = 4;                                                                                                          \
     while (p < groups) p *= 2;                                                                                          \
-    int lv = p < 32 ? p : 32;   /* the levels inside a round: h < lv */                                                 \
-    int top = p / lv;           /* rounds of the padded tree, a power of two */                                         \
-    int nr = (groups + 31) / 32;                                                                                        \
+    int lv = p < 32 / S ? p : 32 / S;   /* the levels inside a round: h < lv */                                        \
+    int top = p / lv;                    /* rounds of the padded tree, a power of two */                                \
+    int nr = (groups * S + 31) / 32;                                                                                    \
+    int part = int(lane) % S;                                                                                           \
     float mine[R];                                                                                                      \
     for (int j = 0; j < R; j++) mine[j] = 0.0f;                                                                         \
     for (int k = 0; k < nr; k++) {                                                                                      \
-        int g = k * 32 + int(lane);                                                                                     \
+        int g = (k * 32 + int(lane)) / S;                                                                               \
         bool live = g < groups;                                                                                         \
         int gc = live ? g : 0;                                                                                          \
-        uint4 wv[R][GW / 4];                                                                                            \
+        uint wv[R][NW];                                                                                                 \
         for (int j = 0; j < R; j++) {                                                                                   \
             int row = row0 + j < rows ? row0 + j : row0;                                                                \
-            device const uint4 *wp = (device const uint4 *)(w + ulong(row + r0) * ulong(rb) + ulong(gc) * ulong(GW * 4)); \
-            for (int q = 0; q < GW / 4; q++) wv[j][q] = (live && xp != 2) ? wp[q] : uint4(0u);                         \
+            device const uint *wp = (device const uint *)(w + ulong(row + r0) * ulong(rb) + ulong(gc) * ulong(GW * 4)) + part * NW; \
+            if (live && xp != 2) p32s_load(wv[j], wp, NW);                                                            \
+            else for (int q = 0; q < NW; q++) wv[j][q] = 0u;                                                            \
         }                                                                                                               \
-        uint c0 = uint(gc) * 2u * uint(GW);                                                                             \
-        device const uint4 *al = (device const uint4 *)(x0 + c0);                                                       \
-        device const uint4 *bl = (device const uint4 *)(x1 + c0);                                                       \
-        device const uint4 *cl = (device const uint4 *)(x2 + c0);                                                       \
+        uint c0 = uint(gc) * 2u * uint(GW) + uint(part * NW);                                                           \
+        uint al[NW], ah[NW], bl[NW], bh[NW], cl[NW], ch[NW];                                                            \
+        p32s_load(al, x0 + c0, NW);                                                                                     \
+        p32s_load(ah, x0 + c0 + GW, NW);                                                                                \
+        if (mode == 0) {                                                                                                \
+            p32s_load(bl, x1 + c0, NW);                                                                                 \
+            p32s_load(bh, x1 + c0 + GW, NW);                                                                            \
+            p32s_load(cl, x2 + c0, NW);                                                                                 \
+            p32s_load(ch, x2 + c0 + GW, NW);                                                                            \
+        }                                                                                                               \
         float sxg = sx[gc];                                                                                             \
         float cxg = cx[gc];                                                                                             \
         float xsg = xs[gc];                                                                                             \
@@ -96,25 +142,28 @@ kernel void NAME(                                                               
             int row = row0 + j < rows ? row0 + j : row0;                                                                \
             int a0 = 0, a1 = 0, a2 = 0;                                                                                 \
             if (xp == 0) {                                                                                              \
-                for (int q = 0; q < GW / 4; q++) {                                                                      \
-                    a0 += p32s_dot4(wv[j][q], al[q], al[GW / 4 + q]);                                                   \
-                    if (mode == 0) {                                                                                    \
-                        a1 += p32s_dot4(wv[j][q], bl[q], bl[GW / 4 + q]);                                               \
-                        a2 += p32s_dot4(wv[j][q], cl[q], cl[GW / 4 + q]);                                               \
-                    }                                                                                                   \
+                a0 = p32s_dot(wv[j], al, ah, NW, DOT);                                                                  \
+                if (mode == 0) {                                                                                        \
+                    a1 = p32s_dot(wv[j], bl, bh, NW, DOT);                                                              \
+                    a2 = p32s_dot(wv[j], cl, ch, NW, DOT);                                                              \
                 }                                                                                                       \
+            }                                                                                                           \
+            for (int h = 1; h < S; h *= 2) {                                                                            \
+                a0 = a0 + P32S_DOWN(a0, h);                                                                             \
+                a1 = a1 + P32S_DOWN(a1, h);                                                                             \
+                a2 = a2 + P32S_DOWN(a2, h);                                                                             \
             }                                                                                                           \
             float term;                                                                                                 \
             if (xp == 3) {                                                                                              \
-                uint4 f = wv[j][0];                                                                                     \
-                for (int q = 1; q < GW / 4; q++) f ^= wv[j][q];                                                         \
-                term = float(f[0] ^ f[1] ^ f[2] ^ f[3]);                                                                \
+                uint f = 0u;                                                                                            \
+                for (int q = 0; q < NW; q++) f ^= wv[j][q];                                                             \
+                term = float(f);                                                                                        \
             } else {                                                                                                    \
                 float s = e32_scale(sc[soff + row * srow + gc * sgrp], sfmt);                                           \
                 float b = e32_scale(bi[boff + row * brow + gc * bgrp], sfmt);                                           \
                 term = live ? p32s_term(mode, a0, a1, a2, s, b, sxg, cxg, xsg) : 0.0f;                                  \
             }                                                                                                           \
-            for (int h = 1; h < lv; h *= 2) term = term + P32S_DOWN(term, h);                                           \
+            for (int h = 1; h < lv; h *= 2) term = term + P32S_DOWN(term, h * S);                                       \
             float rs = P32S_LANE(term, 0);                                                                              \
             if (int(lane) == k) mine[j] = rs;                                                                           \
         }                                                                                                               \
@@ -128,11 +177,18 @@ kernel void NAME(                                                               
 }
 
 #ifdef __METAL_VERSION__
-PROD32S(product32s_r1_w8, 1, 8)
-PROD32S(product32s_r2_w8, 2, 8)
-PROD32S(product32s_r4_w8, 4, 8)
-PROD32S(product32s_r1_w4, 1, 4)
-PROD32S(product32s_r2_w4, 2, 4)
-PROD32S(product32s_r4_w4, 4, 4)
+// The token's choices (std.gpu.21) and the variants tools/gpu/prod times: product32s_s{S}_d{DOT}_w{GW}, one row a group.
+PROD32S(product32s_s1_d0_w8, 1, 8, 1, 0)
+PROD32S(product32s_s2_d0_w8, 1, 8, 2, 0)
+PROD32S(product32s_s4_d0_w8, 1, 8, 4, 0)
+PROD32S(product32s_s1_d1_w8, 1, 8, 1, 1)
+PROD32S(product32s_s2_d1_w8, 1, 8, 2, 1)
+PROD32S(product32s_s4_d1_w8, 1, 8, 4, 1)
+PROD32S(product32s_s1_d2_w8, 1, 8, 1, 2)
+PROD32S(product32s_s2_d2_w8, 1, 8, 2, 2)
+PROD32S(product32s_s4_d2_w8, 1, 8, 4, 2)
+PROD32S(product32s_s1_d0_w4, 1, 4, 1, 0)
+PROD32S(product32s_s2_d0_w4, 1, 4, 2, 0)
+PROD32S(product32s_s4_d0_w4, 1, 4, 4, 0)
 #endif
 #endif

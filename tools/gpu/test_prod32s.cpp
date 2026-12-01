@@ -40,6 +40,14 @@ struct uint4 {
     uint4 &operator^=(const uint4 &o) { for (int i = 0; i < 4; i++) v[i] ^= o.v[i]; return *this; }
 };
 static float shim_sh[32];
+static int shim_ish[32];
+static int shim_down(int v, int h, uint lane) {
+    shim_ish[lane] = v;
+    shim_barrier();
+    int r = int(lane) + h < 32 ? shim_ish[lane + h] : v;
+    shim_barrier();
+    return r;
+}
 static float shim_down(float v, int h, uint lane) {
     shim_sh[lane] = v;
     shim_barrier();
@@ -57,20 +65,25 @@ static float shim_lane(float v, int k, uint lane) {
 #define P32S_DOWN(v, h) shim_down(v, h, lane)
 #define P32S_LANE(v, k) shim_lane(v, k, lane)
 #define P32S_SG_ARGS uint lane, uint sgi, uint nsg, uint gid
-static int p32s_dot4(uint4 wv, uint4 lo, uint4 hi) {
+static void p32s_load(uint *d, const uint *p, int n) { for (int q = 0; q < n; q++) d[q] = p[q]; }
+static int p32s_dot(const uint *wv, const uint *lo, const uint *hi, int n, int) {
     int t = 0;
-    for (int c = 0; c < 4; c++)
+    for (int c = 0; c < n; c++)
         for (int b = 0; b < 4; b++) {
             uint w = wv[c] >> (8 * b);
             t += int(w & 15u) * int((signed char)(lo[c] >> (8 * b))) + int((w >> 4) & 15u) * int((signed char)(hi[c] >> (8 * b)));
         }
     return t;
 }
+#define thread
 #include "msl/prod32s.h"
-PROD32S(prod_r1_w4, 1, 4)
-PROD32S(prod_r2_w4, 2, 4)
-PROD32S(prod_r4_w8, 4, 8)
-PROD32S(prod_r2_w8, 2, 8)
+#undef thread
+PROD32S(prod_r1_w4_s1, 1, 4, 1, 0)
+PROD32S(prod_r2_w4_s2, 2, 4, 2, 0)
+PROD32S(prod_r1_w8_s4, 1, 8, 4, 0)
+PROD32S(prod_r2_w8_s1, 2, 8, 1, 0)
+PROD32S(prod_r1_w8_s2, 1, 8, 2, 0)
+PROD32S(prod_r1_w4_s4, 1, 4, 4, 0)
 
 static float tree(std::vector<float> t) {
     size_t p = 4;
@@ -152,10 +165,14 @@ int main() {
     for (int groups : gs)
         for (int mode : {0, 1}) {
             int hr = groups % 2, sf = (groups / 3) % 2;
-            bad += run(prod_r1_w4, 1, 4, groups, mode, 5, hr, sf);
-            bad += run(prod_r2_w4, 2, 4, groups, mode, 7, 1 - hr, sf);
-            bad += run(prod_r4_w8, 4, 8, groups, mode, 9, hr, 1 - sf);
-            bad += run(prod_r2_w8, 2, 8, groups, mode, 3, 1 - hr, 1 - sf);
+            bad += run(prod_r1_w4_s1, 1, 4, groups, mode, 5, hr, sf);
+            bad += run(prod_r2_w4_s2, 2, 4, groups, mode, 7, 1 - hr, sf);
+            bad += run(prod_r2_w8_s1, 2, 8, groups, mode, 3, 1 - hr, 1 - sf);
+            bad += run(prod_r1_w8_s2, 1, 8, groups, mode, 4, hr, 1 - sf);
+            if (groups <= 256) {  // the limit of 4 lanes a group
+                bad += run(prod_r1_w8_s4, 1, 8, groups, mode, 9, hr, 1 - sf);
+                bad += run(prod_r1_w4_s4, 1, 4, groups, mode, 6, 1 - hr, sf);
+            }
         }
     printf("%s\n", bad ? "FAIL" : "all match");
     return bad != 0;
