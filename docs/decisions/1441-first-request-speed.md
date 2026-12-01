@@ -31,6 +31,12 @@ Issues #1971, #1973, #1991 and #1998, found by the Garlic browser against Chromi
    connection. It is a no-op when the origin already has an idle connection. It sends nothing.
 4. **`psl` looks labels up in three `Set[str]` built once per process** from the same embedded blobs. The generator
    emits the sets too.
+5. **#1972: the handshake's arithmetic.** X25519 runs on ten limbs of 26 and 25 bits (`tls_x25519_fast.ail`, products
+   and carries written out, the standard inversion chain): about 1.8 M instructions a scalar multiplication, from 14.4 M.
+   The 16-limb ladder stays as `x25519_ref`, the reference for the vectors in `std_crypto_x25519_vectors`, and still
+   serves Ed25519. The Montgomery multiplication of ECDSA verification is unrolled for 10 limbs (P-256) and 14 limbs
+   (P-384) with the running sum in locals (`tls_ecv_mul.ail`, written by `tools/native/gen_ecv_mul.py`): about 1,400
+   instructions a call, from about 3,600. The answers are unchanged.
 
 ## Rejected alternatives
 
@@ -39,6 +45,8 @@ Issues #1971, #1973, #1991 and #1998, found by the Garlic browser against Chromi
 - **A per-origin connection limit (browsers use six).** A larger change in the pool with its own policy questions;
   not needed to remove the serial dials.
 - **Dropping the gate altogether.** Four tasks starting together at an HTTP/2 origin would open four connections.
+- **Constant-time ECDSA arithmetic for verification.** Only public values go through `ecv_*`; the signing side is a
+  separate file.
 - **A sorted array and binary search for the suffix list.** A set is simpler and as fast here.
 - **`preconnect` returning the `Conn`.** The pool's connections are the HTTP client's; a `Conn` would be a second owner.
 
@@ -46,4 +54,5 @@ Issues #1971, #1973, #1991 and #1998, found by the Garlic browser against Chromi
 
 - Servers see small segments from the library sooner and more of them; the first byte of a response comes about one
   round trip after the request.
-- #1972 (cost of X25519 and ECDSA) is separate.
+- A handshake to a P-256 chain costs about a third of the instructions it did. Further gains need a faster field
+  multiplication again (the runtime has no high-half multiply, so 64-bit limbs are out) or fewer point operations.
