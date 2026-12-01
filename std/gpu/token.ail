@@ -476,6 +476,51 @@ fn ms(ns int) str
 pub fn Decoder.read_logits(self) List[float] ! gpu.GpuError
     self.logits.read_f32(self.cfg.vocab)
 
+## Where a token's time goes (experimental, for tuning): the jobs of one layer at position `pos` and of the head, each run `reps`
+## times back to back in one command buffer, as `(name, microseconds a run)`. Layer jobs are in plan order; multiply them by `layers`.
+## The caches must hold `pos` positions (step to it first).
+pub fn Decoder.profile(self, pos int, reps int) List[(str, float)] ! gpu.GpuError
+    chunks := self.jobs(pos)
+    mut names := List[str]()
+    mut all := List[gpu.Job]()
+    for j in chunks[0]
+        all.push(j)
+    layer_names := [
+        "norm1",
+        "qkv",
+        "rope",
+        "scores",
+        "softmax",
+        "blocks",
+        "attn_sum",
+        "o",
+        "norm2",
+        "gate_up",
+        "swiglu",
+        "down",
+    ]
+    mut out := List[(str, float)]()
+    for i in 0..12
+        out.push((layer_names[i], self.time_job(all[i], reps)?))
+    last := chunks[chunks.len() - 1]
+    tail := last.len() - 3
+    out.push(("final_norm", self.time_job(last[tail], reps)?))
+    out.push(("head", self.time_job(last[tail + 1], reps)?))
+    out.push(("argmax", self.time_job(last[tail + 2], reps)?))
+    out
+
+fn Decoder.time_job(self, j gpu.Job, reps int) float ! gpu.GpuError
+    jobs := [j for _r in 0..reps]
+    self.dev.run_all(jobs)?
+    mut best := 1000000000.0
+    for _t in 0..3
+        t0 := time.mono_ns()
+        self.dev.run_all(jobs)?
+        e := (time.mono_ns() - t0).to_float() / 1000.0 / reps.to_float()
+        if e < best
+            best = e
+    best
+
 ## A scratch buffer of the last token as `f32`, for checks (experimental): `"qkv"` the stacked q, k, v of the last layer, `"x2"` the
 ## hidden state after its attention, `"gu"` its stacked gate and up product, `"x"` the hidden state after the last layer.
 pub fn Decoder.read_debug(self, which str) List[float] ! gpu.GpuError

@@ -115,8 +115,38 @@ fn debug(dev gpu.Device, half bool) ! gpu.GpuError
         print("{name}: max error / max magnitude {rel_err(b.read_debug(name)?, a.read_debug(name)?):.2e}")
     print("logits: {rel_err(b.read_logits()?, a.read_logits()?):.2e}")
 
+## `floatbench.ail profile [half]`: where a float token's time goes: each job alone, repeated in one command buffer (microseconds a
+## run), a layer's jobs times 28, then the head. The sum is compared with the whole token.
+fn profile(dev gpu.Device, half bool) ! gpu.GpuError
+    d := build(dev, cfg(28, if half then -1 else 0))?
+    for p in 0..255
+        d.step(input(p, 1536), p)?
+    rows := d.profile(255, 20)?
+    mut layer_us := 0.0
+    mut total_us := 0.0
+    for r in rows
+        mult := if r.0 == "final_norm" or r.0 == "head" or r.0 == "argmax" then 1.0 else 28.0
+        total_us += r.1 * mult
+        if mult > 1.0
+            layer_us += r.1
+        print("  {r.0}: {r.1:.1} us{if mult > 1.0 then " x 28 = {r.1 * 28.0 / 1000.0:.2} ms" else ""}")
+    print("sum of the jobs {total_us / 1000.0:.2} ms (a layer {layer_us:.0} us)")
+    mut ms := List[float]()
+    for _i in 0..7
+        t0 := time.mono_ns()
+        d.step(input(255, 1536), 255)?
+        ms.push((time.mono_ns() - t0).to_float() / 1000000.0)
+    print("whole token {ms.sorted()[3]:.2} ms")
+
 fn main() ! gpu.GpuError
     args := env.args()
+    if args.len() > 0 and args[0] == "profile"
+        d1 := gpu.open() else
+            print("no metal")
+            return
+        profile(d1, false)?
+        profile(d1, true)?
+        return
     if args.len() > 0 and args[0] == "debug"
         d0 := gpu.open() else
             print("no metal")
