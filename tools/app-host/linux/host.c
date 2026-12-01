@@ -274,6 +274,8 @@ typedef struct {
     int color;
     char *text, *font;   /* O_STR: text, font; O_PIC: text is src; O_BITMAP: text is the id */
     gboolean bold, italic, underline;
+    int weight;              /* O_STR: CSS weight 1-1000, 0 when only `bold` is given (std.app.39) */
+    char *vars;              /* O_STR: font-variation-settings, "" for none (std.app.39) */
 } Op;
 
 typedef enum { N_LABEL, N_BUTTON, N_FIELD, N_TOGGLE, N_COLUMN, N_ROW, N_SPACER, N_CANVAS } NodeKind;
@@ -293,7 +295,7 @@ struct Node {
 static void node_free(Node *n) {
     if (!n) return;
     free(n->id); free(n->text); free(n->hint);
-    for (int i = 0; i < n->nops; i++) { free(n->ops[i].text); free(n->ops[i].font); free(n->ops[i].pts); }
+    for (int i = 0; i < n->nops; i++) { free(n->ops[i].text); free(n->ops[i].font); free(n->ops[i].vars); free(n->ops[i].pts); }
     free(n->ops);
     for (int i = 0; i < n->nkids; i++) node_free(n->kids[i]);
     free(n->kids);
@@ -406,7 +408,7 @@ static Node *decode_node(const JVal *d) {
                 const JVal *o = ops->vals[i];
                 const char *ok = jstr(o, "kind");
                 Op op = { 0 };
-                op.text = strdup(""); op.font = strdup("");
+                op.text = strdup(""); op.font = strdup(""); op.vars = strdup("");
                 if (!strcmp(ok, "Str")) {
                     op.kind = O_STR; op.x = jnum(o, "x"); op.y = jnum(o, "y");
                     free(op.text); op.text = strdup(jstr(o, "text"));
@@ -414,6 +416,8 @@ static Node *decode_node(const JVal *d) {
                     op.size = jnum(o, "size"); op.color = (int)jnum(o, "fg");
                     op.bold = jflag(o, "bold"); op.italic = jflag(o, "italic"); op.underline = jflag(o, "underline");
                     op.spacing = jnum(o, "spacing");
+                    op.weight = (int)jnum(o, "weight");
+                    free(op.vars); op.vars = strdup(jstr(o, "variations"));
                 } else if (!strcmp(ok, "Fill")) {
                     op.kind = O_FILL; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h"); op.color = (int)jnum(o, "color");
                 } else if (!strcmp(ok, "Shade")) {
@@ -444,7 +448,7 @@ static Node *decode_node(const JVal *d) {
                     }
                 } else if (!strcmp(ok, "Font")) {
                     webfont_store(jstr(o, "id"), jstr(o, "data"));
-                    free(op.text); free(op.font);
+                    free(op.text); free(op.font); free(op.vars);
                     continue;
                 } else if (!strcmp(ok, "Clip")) {
                     op.kind = O_CLIP; op.x = jnum(o, "x"); op.y = jnum(o, "y"); op.w = jnum(o, "w"); op.h = jnum(o, "h");
@@ -453,7 +457,7 @@ static Node *decode_node(const JVal *d) {
                         for (int k = 0; k < 4; k++) op.radii[k] = ra->vals[k]->kind == J_NUM && ra->vals[k]->num > 0 ? ra->vals[k]->num : 0;
                 } else if (!strcmp(ok, "Unclip")) {
                     op.kind = O_UNCLIP;
-                } else { free(op.text); free(op.font); continue; }
+                } else { free(op.text); free(op.font); free(op.vars); continue; }
                 n->ops[n->nops++] = op;
             }
         }
@@ -541,7 +545,33 @@ static char *resolve_family(const char *list) {
 
 /* The font description of `family` (std.app.3, std.app.28); `used`, when given, gets the host face
    or installed family chosen, owned by the caller. */
-static PangoFontDescription *font_desc_used(const char *family, double size, gboolean bold, gboolean italic, char **used) {
+/* std.app.39: `variations` is CSS `font-variation-settings` (`"wdth" 25, "ROND" 0`); Pango wants `wdth=25,ROND=0`. */
+static char *pango_variations(const char *css) {
+    GString *o = g_string_new("");
+    const char *p = css;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t') p++;
+        char q = *p;
+        if (q != '"' && q != '\'') { while (*p && *p != ',') p++; continue; }
+        const char *tag = ++p;
+        while (*p && *p != q) p++;
+        if (p - tag != 4) { while (*p && *p != ',') p++; continue; }
+        char *t = g_strndup(tag, 4);
+        if (*p) p++;
+        while (*p == ' ') p++;
+        char *end = NULL;
+        double v = g_ascii_strtod(p, &end);
+        if (end == p) { g_free(t); while (*p && *p != ',') p++; continue; }
+        p = end;
+        char b[G_ASCII_DTOSTR_BUF_SIZE];
+        if (o->len) g_string_append_c(o, ',');
+        g_string_append_printf(o, "%s=%s", t, g_ascii_formatd(b, sizeof b, "%g", v));
+        g_free(t);
+    }
+    return g_string_free(o, FALSE);
+}
+
+static PangoFontDescription *font_desc_used(const char *family, double size, gboolean bold, gboolean italic, int weight, const char *variations, char **used) {
     PangoFontDescription *d = pango_font_description_new();
     const char *web = !strncmp(family, "web:", 4) ? (const char *)g_hash_table_lookup(webfonts, family + 4) : NULL;
     char *chosen = NULL;
@@ -553,19 +583,25 @@ static PangoFontDescription *font_desc_used(const char *family, double size, gbo
     pango_font_description_set_family(d, pango);
     if (used) *used = chosen; else g_free(chosen);
     pango_font_description_set_absolute_size(d, (size > 0 ? size : 13) * PANGO_SCALE);
-    pango_font_description_set_weight(d, bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+    /* std.app.39: a numeric weight wins over `bold`; Pango takes 100-1000. */
+    pango_font_description_set_weight(d, weight > 0 ? (PangoWeight)(weight > 1000 ? 1000 : weight) : bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+    if (variations && *variations) {
+        char *v = pango_variations(variations);
+        if (*v) pango_font_description_set_variations(d, v);
+        g_free(v);
+    }
     pango_font_description_set_style(d, italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
     return d;
 }
 
-static PangoFontDescription *font_desc(const char *family, double size, gboolean bold, gboolean italic) {
-    return font_desc_used(family, size, bold, italic, NULL);
+static PangoFontDescription *font_desc(const char *family, double size, gboolean bold, gboolean italic, int weight, const char *variations) {
+    return font_desc_used(family, size, bold, italic, weight, variations, NULL);
 }
 
 /* The size of one character of `mono` at 13 points (std.app.5). */
 static void cell_size(PangoContext *pc, double *w, double *h) {
     ctx_setup(pc);
-    PangoFontDescription *d = font_desc("mono", 13, FALSE, FALSE);
+    PangoFontDescription *d = font_desc("mono", 13, FALSE, FALSE, 0, NULL);
     PangoFontMetrics *m = pango_context_get_metrics(pc, d, NULL);
     *w = pango_font_metrics_get_approximate_char_width(m) / (double)PANGO_SCALE;
     *h = ceil((pango_font_metrics_get_ascent(m) + pango_font_metrics_get_descent(m)) / (double)PANGO_SCALE);
@@ -583,7 +619,7 @@ static void answer_measure(const JVal *runs) {
     for (int i = 0; runs && runs->kind == J_ARR && i < runs->n; i++) {
         const JVal *r = runs->vals[i];
         char *used = NULL;
-        PangoFontDescription *d = font_desc_used(jstr(r, "font"), jnum(r, "size"), jflag(r, "bold"), jflag(r, "italic"), &used);
+        PangoFontDescription *d = font_desc_used(jstr(r, "font"), jnum(r, "size"), jflag(r, "bold"), jflag(r, "italic"), (int)jnum(r, "weight"), jstr(r, "variations"), &used);
         if (i) g_string_append_c(fonts, ',');
         for (char *p = used; *p; p++) if (*p == ',') *p = ' ';
         g_string_append(fonts, used);
@@ -729,7 +765,7 @@ static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
             cairo_fill(cr);
             break;
         case O_STR: {
-            PangoFontDescription *d = font_desc(op->font, op->size, op->bold, op->italic);
+            PangoFontDescription *d = font_desc(op->font, op->size, op->bold, op->italic, op->weight, op->vars);
             PangoLayout *l = pango_layout_new(pc);
             pango_layout_set_font_description(l, d);
             pango_layout_set_text(l, op->text, -1);
@@ -1925,6 +1961,31 @@ static void shot_arm(void) {
 
 static gboolean first_view = TRUE, started = FALSE, size_seen = FALSE, size_from_env = FALSE;
 
+/* std.app.40: a `presented` event once the window has painted a frame that holds a `view` line. `view_seq`
+   counts the view lines; views that arrive before one paint share its event, which carries the last. */
+static long view_seq = 0, paint_seq = 0;
+static gulong paint_hook = 0;
+static void send_presented(long frame) {
+    Ev e = ev_new("presented");
+    ev_int(&e, "frame", frame);
+    ev_float(&e, "at", g_get_monotonic_time() / 1000.0); /* milliseconds on the host's monotonic clock */
+    ev_send(&e);
+}
+static void on_after_paint(GdkFrameClock *fc, gpointer d) {
+    (void)d;
+    g_signal_handler_disconnect(fc, paint_hook);
+    paint_hook = 0;
+    send_presented(paint_seq);
+}
+static gboolean presented_idle(gpointer d) { send_presented((long)GPOINTER_TO_SIZE(d)); return G_SOURCE_REMOVE; }
+static void arm_presented(void) {
+    paint_seq = ++view_seq;
+    GdkFrameClock *fc = gtk_widget_get_realized(window) ? gtk_widget_get_frame_clock(window) : NULL;
+    if (!fc) { g_idle_add(presented_idle, GSIZE_TO_POINTER((gsize)paint_seq)); return; }
+    if (!paint_hook) paint_hook = g_signal_connect(fc, "after-paint", G_CALLBACK(on_after_paint), NULL);
+    gtk_widget_queue_draw(window);
+}
+
 static void handle_line(const char *line) {
     const char *p = line;
     JVal *obj = jparse(&p);
@@ -1972,6 +2033,7 @@ static void handle_line(const char *line) {
         }
         Node *tree = decode_node(jget(obj, "tree"));
         show_view(title && title->kind == J_STR ? title->str : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
+        arm_presented();
         if (!started) {
             started = TRUE;
             { Ev se = ev_new("start"); ev_screen(&se); ev_insets(&se); ev_num(&se, "sans_line", sans_line_height(gtk_widget_get_pango_context(window))); ev_send(&se); }

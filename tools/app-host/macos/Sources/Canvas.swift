@@ -18,8 +18,47 @@ func color(_ c: Int) -> NSColor {
             blue: CGFloat(c & 0xff) / 255, alpha: 1)
 }
 
-func font(_ family0: String, _ size: Double, bold: Bool, italic: Bool) -> NSFont {
-    return fontUsed(family0, size, bold: bold, italic: italic).0
+func font(_ family0: String, _ size: Double, bold: Bool, italic: Bool, weight: Int = 0, variations: String = "") -> NSFont {
+    return fontUsed(family0, size, bold: bold, italic: italic, weight: weight, variations: variations).0
+}
+
+/// std.app.39: the AppKit weight of a CSS weight 1-1000, through the system's named weights.
+func appKitWeight(_ css: Int) -> NSFont.Weight {
+    let pts: [(Double, Double)] = [(100, -0.8), (200, -0.6), (300, -0.4), (400, 0), (500, 0.23), (600, 0.3), (700, 0.4), (800, 0.56), (900, 0.62)]
+    let w = Double(min(max(css, 1), 1000))
+    if w <= pts[0].0 { return NSFont.Weight(rawValue: CGFloat(pts[0].1)) }
+    for i in 1..<pts.count where w <= pts[i].0 {
+        let (x0, y0) = pts[i - 1], (x1, y1) = pts[i]
+        return NSFont.Weight(rawValue: CGFloat(y0 + (y1 - y0) * (w - x0) / (x1 - x0)))
+    }
+    return NSFont.Weight(rawValue: 0.62)
+}
+
+/// std.app.39: the axis values of CSS `font-variation-settings` (`"wdth" 25, "ROND" 0`), keyed by the axis tag as a number.
+func variationAxes(_ css: String) -> [NSNumber: NSNumber] {
+    var out: [NSNumber: NSNumber] = [:]
+    for part in css.split(separator: ",") {
+        let bits = part.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard bits.count == 2, let v = Double(bits[1]) else { continue }
+        var tag = String(bits[0])
+        guard let q = tag.first, q == "\"" || q == "'", tag.last == q else { continue }
+        tag = String(tag.dropFirst().dropLast())
+        let u = Array(tag.utf8)
+        guard u.count == 4 else { continue }
+        let id = (UInt32(u[0]) << 24) | (UInt32(u[1]) << 16) | (UInt32(u[2]) << 8) | UInt32(u[3])
+        out[NSNumber(value: id)] = NSNumber(value: v)
+    }
+    return out
+}
+
+/// std.app.39: `f` with the axis values set, the face's own default for every axis left out.
+func applyVariations(_ f: NSFont, weight: Int, variations: String) -> NSFont {
+    var axes = variationAxes(variations)
+    if weight > 0 && axes[NSNumber(value: 0x7767_6874 as UInt32)] == nil { axes[NSNumber(value: 0x7767_6874 as UInt32)] = NSNumber(value: weight) }
+    if axes.isEmpty { return f }
+    let key = NSFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String)
+    let d = f.fontDescriptor.addingAttributes([key: axes])
+    return NSFont(descriptor: d, size: f.pointSize) ?? f
 }
 
 /// The installed font families, lower-cased, for std.app.28.
@@ -52,12 +91,14 @@ func resolveFamily(_ list: String) -> String {
 }
 
 /// The font a `Str` of this family is drawn in and the family the host chose (std.app.28).
-func fontUsed(_ family0: String, _ size: Double, bold: Bool, italic: Bool) -> (NSFont, String) {
+func fontUsed(_ family0: String, _ size: Double, bold: Bool, italic: Bool, weight: Int = 0, variations: String = "") -> (NSFont, String) {
     let s = CGFloat(size > 0 ? size : 13)
-    let w: NSFont.Weight = bold ? .bold : .regular
+    let w: NSFont.Weight = weight > 0 ? appKitWeight(weight) : bold ? .bold : .regular
     var f: NSFont
     if family0.hasPrefix("web:") {
-        if let wf = WebFonts.font(String(family0.dropFirst(4)), s) { return (wf, family0) }
+        if let wf = WebFonts.font(String(family0.dropFirst(4)), s) {
+            return (applyVariations(wf, weight: weight, variations: variations), family0)
+        }
         return (NSFont.systemFont(ofSize: s, weight: w), "sans")
     }
     let family = (family0 == "mono" || family0 == "sans" || family0 == "serif") ? family0 : resolveFamily(family0)
@@ -69,7 +110,7 @@ func fontUsed(_ family0: String, _ size: Double, bold: Bool, italic: Bool) -> (N
     case "mono": f = NSFont.monospacedSystemFont(ofSize: s, weight: w)
     default:
         var traits: NSFontDescriptor.SymbolicTraits = []
-        if bold { traits.insert(.bold) }
+        if weight > 0 ? weight >= 600 : bold { traits.insert(.bold) }
         if italic { traits.insert(.italic) }
         let d = NSFontDescriptor(fontAttributes: [.family: family]).withSymbolicTraits(traits)
         f = NSFont(descriptor: d, size: s) ?? NSFont(descriptor: NSFontDescriptor(fontAttributes: [.family: family]), size: s)
@@ -149,8 +190,8 @@ final class CanvasView: NSView {
             case let .fill(x, y, w, h, c):
                 color(c).setFill()
                 NSRect(x: x, y: y, width: w, height: h).fill()
-            case let .str(x, y, s, family, size, fg, bold, italic, underline, spacing):
-                var attrs: [NSAttributedString.Key: Any] = [.font: font(family, size, bold: bold, italic: italic),
+            case let .str(x, y, s, family, size, fg, bold, italic, underline, spacing, weight, variations):
+                var attrs: [NSAttributedString.Key: Any] = [.font: font(family, size, bold: bold, italic: italic, weight: weight, variations: variations),
                                                             .foregroundColor: color(fg)]
                 if underline { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
                 // std.app.36: letter-spacing is Core Text's kern, added after each character.
