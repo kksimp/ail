@@ -111,6 +111,10 @@ pub fn upload_kmat(dev gpu.Device, cols int, parts List[KPart]) QMat ! gpu.GpuEr
     mut rows := 0
     mut has_b := false
     mut ks := List[KBuf]()
+    # adjacent parts of one format are joined, so they make one job
+    mut fmts := List[int]()
+    mut ws := List[bytes]()
+    mut rs := List[int]()
     for p in parts
         assert(
             p.fmt == 4 or p.fmt == 6,
@@ -120,10 +124,19 @@ pub fn upload_kmat(dev gpu.Device, cols int, parts List[KPart]) QMat ! gpu.GpuEr
             p.w.len() == p.rows * cols / 256 * (if p.fmt == 4 then 144 else 210),
             "std.gpu.53: whole blocks for every row",
         )
-        ks.push(KBuf(fmt: p.fmt, rows: p.rows, w: dev.upload(p.w)?))
+        n := fmts.len()
+        if n > 0 and fmts[n - 1] == p.fmt
+            ws[n - 1] = ws[n - 1].concat(p.w)
+            rs[n - 1] += p.rows
+        else
+            fmts.push(p.fmt)
+            ws.push(p.w)
+            rs.push(p.rows)
         rows += p.rows
         if p.bias.len() > 0
             has_b = true
+    for i in 0..fmts.len()
+        ks.push(KBuf(fmt: fmts[i], rows: rs[i], w: dev.upload(ws[i])?))
     if has_b
         for p in parts
             if p.bias.len() > 0
@@ -306,7 +319,15 @@ fn gemv_shape(kind int, half bool)(int, int)
         return (2, 2)
     (4, 4)
 
-## The jobs of a product of `m` (`product`): one, or for a K-quant matrix one a part, each writing its rows of `out` (std.gpu.53).
+## The number of jobs `products` makes for `m`.
+fn product_jobs(m QMat) int
+    ks := m.kparts
+    if ks.len() == 2 and ks[0].fmt == 4 and ks[1].fmt == 6 and ks[0].rows % 4 == 0
+        return 1
+    ks.len().max(1)
+
+## The jobs of a product of `m` (`product`): one, or for a K-quant matrix one a part, each writing its rows of `out`; a Q4_K
+## part over a Q6_K part is one job (std.gpu.53).
 fn Decoder.products(
     self,
     m QMat,
@@ -318,6 +339,22 @@ fn Decoder.products(
     if m.kparts.len() == 0
         return [self.product(m, p, out, res, has_res)]
     half := self.cfg.planes < 0
+    ks := m.kparts
+    if ks.len() == 2 and ks[0].fmt == 4 and ks[1].fmt == 6 and ks[0].rows % 4 == 0
+        # a Q4_K_M q, k and v with v in Q6_K: one dispatch for both formats
+        return [self.kqs[0].q4_k_q6_k_at(
+            ks[0].w,
+            ks[1].w,
+            ks[0].rows,
+            p.xf,
+            half,
+            res,
+            has_res,
+            out,
+            m.rows,
+            m.cols,
+            0,
+        )]
     mut jobs := List[gpu.Job]()
     mut at := 0
     for k in m.kparts
@@ -655,7 +692,7 @@ pub fn Decoder.profile(self, pos int, reps int) List[(str, float)] ! gpu.GpuErro
     ]
     # A K-quant matrix is one job a part (std.gpu.53): its parts are named `qkv.1`, `qkv.2`, ...
     l0 := self.layers[0]
-    parts := |m QMat| m.kparts.len().max(1)
+    parts := |m QMat| product_jobs(m)
     counts := [1, parts(l0.qkv), 1, 1, 1, 1, 1, parts(l0.o), 1, parts(l0.gu), 1, parts(l0.down)]
     mut out := List[(str, float)]()
     mut at := 0
