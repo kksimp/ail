@@ -193,6 +193,7 @@ diagnostics, and AI interfaces. Entries are alphabetical.
 | **Native subset** | The constructs the native backend compiles (native.subset.1): the whole language checked by `ail check`, with rare corner cases the lowering reports as native.subset.1 before any code is made (ADR 0384, ADR 0904). |
 | **Native test runner** | `ail test`: builds each `@test` function natively and runs it; the comparison with the interpreter was retired ([ADR 0679](decisions/0679-native-test-runner.md), [ADR 0900](decisions/0900-refuse-rust-only-routes.md)). |
 | **`never`** | The result type of a function that never returns: each call ends the program or traps, so it fits where any value is expected (`n := s.to_int() else usage()`). Written only after a declared function's parameters (`type.never.1–3`, ADR 1119). |
+| **Neural Engine** | Apple's on-chip accelerator for neural networks, reached only through Core ML; `std.neural` writes and runs Core ML models from AIL, and Core ML decides which ops run on it (std.neural.10, ADR 1451). |
 | **Nested optional** | `T??`: an optional whose content is an optional. `none` is the outermost level; `else`, `?` and `if v := e` peel one level (`type.opt.6–8`, ADR 0209). |
 | **net.serve** | The capability to listen for connections, held in addition to `net` (`std.net.14`, ADR 0422). |
 | **Normative** | Part of the binding specification. Contrast with non-normative notes and rationale. |

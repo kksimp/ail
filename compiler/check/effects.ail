@@ -330,6 +330,11 @@ fn starts_host(f ast.FnDecl) bool
     # Module items carry their qualified names.
     f.name == "std.app.run_host" and f.owner == none
 
+## `std.neural` reaches Core ML only through `coreml`, so every use of the Neural Engine has the `accel` capability
+## (std.neural.12, ADR 1451).
+fn reaches_coreml(f ast.FnDecl) bool
+    f.name == "std.neural.coreml" and f.owner == none
+
 fn infer_effects(prog ast.Program, fx Facts) Effects
     mut direct := List[Map[str, str]]()
     mut calls := List[List[int]]()
@@ -337,6 +342,8 @@ fn infer_effects(prog ast.Program, fx Facts) Effects
         mut w := Walked(direct: signature_effects(f), calls: [], via_ref: false)
         if starts_host(f)
             w.direct["app"] = "app.run_host"
+        if reaches_coreml(f)
+            w.direct["accel"] = "CoreML.framework"
         if body := f.body
             w.block(prog, fx, body)
         direct.push(w.direct)
