@@ -13,8 +13,14 @@ fn Lower.deref_use(mut self, v Val, pos ast.Pos) Val
     match v.ty
         Ref(t) =>
             if not self.ref_checked(v.id)
-                busy := call("rt.refcell_busy", [v.id], Ty.Bool)
-                ok := check_branch(op("not", [busy], Ty.Bool))
+                # The mark is bit 9 of the header word (`rt.refcell_busy`), tested inline.
+                hdr := load(v.id, -1, Ty.Int)
+                idle := op(
+                    "eq",
+                    [op("band", [hdr, konst(512, Ty.Int)], Ty.Int), konst(0, Ty.Int)],
+                    Ty.Bool,
+                )
+                ok := check_branch(idle)
                 trap_open("own.ref.7", pos)
                 say("this `ref` cell is used while a `mut` access to it is in progress (another copy of the reference is being changed)")
                 trap_close(pos)

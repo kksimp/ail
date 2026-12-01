@@ -1,0 +1,31 @@
+# conc.par.2: a call that writes through a `ref` orders the loop's iterations, so the
+# loop is not run on the pool by itself (#1987). Without the rule this lost items.
+struct S
+    xs List[int]
+
+fn put(s ref S, v int)
+    s.xs.push(v)
+
+fn put_all(s ref S, v int)
+    put(s, v)
+
+struct Cell
+    n int
+
+fn bump(c ref Cell)
+    c.n += 1
+
+fn main()
+    s := ref S(xs: [])
+    for i in 0..20000
+        put_all(s, i)
+    print("{s.xs.len()}")
+    mut ok := true
+    for i in 0..20000
+        if s.xs[i] != i
+            ok = false
+    print("{ok}")
+    c := ref Cell(n: 0)
+    for _ in 0..30000
+        bump(c)
+    print("{c.n}")

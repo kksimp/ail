@@ -397,7 +397,7 @@ fn alloc_raw(n int, kind int) int
                 store64(t + 8 * H_BUMP, c + csz)
                 store64(c, kind + n.shl(16))
                 return c + 8
-    alloc_slow(n, kind, 0)
+    alloc_mid(n, kind, 0)
 
 ## The common case, a small object served from a free list or the page being
 ## filled while no collection or time check is due, is straight-line code
@@ -454,6 +454,43 @@ fn alloc_z(n int, kind int, zero int) int
                     zero_words(c + 8, csz - 8)
                 store64(c, kind + n.shl(16))
                 return c + 8
+    alloc_mid(n, kind, zero)
+
+## A block of more than 232 bytes and at most `MAX_SMALL`, taken the way the small fast
+## path takes one when no collection or limit check is due (#1977): a single thread
+## uses the shared class tables with the same `H_FASTLIM` test, threads use the
+## running thread's cache (`tb_mid`). Everything else, and any other size, is `alloc_slow`.
+fn alloc_mid(n int, kind int, zero int) int
+    if n > 232 and load64(global(LIM_TICK)) == 0
+        if load64(global(MULTI)) != 0
+            b := tb_mid(n, kind, zero)
+            if b != 0
+                return b
+        else
+            need := (n + 23) / 16 * 16
+            if need <= MAX_SMALL
+                idx := class_of(need)
+                csz := class_size(idx)
+                m := load64(global(HEAP))
+                a := load64(m + 8 * H_ALLOCD) + csz
+                if a <= load64(m + 8 * H_FASTLIM)
+                    s := m + idx.shl(3)
+                    b := load64(s + 8 * H_HEADS)
+                    if b != 0
+                        store64(s + 8 * H_HEADS, load64(b + 8))
+                        store64(m + 8 * H_ALLOCD, a)
+                        if zero != 0
+                            zero_words(b + 8, csz - 8)
+                        store64(b, kind + n.shl(16))
+                        return b + 8
+                    c := load64(s + 8 * H_BUMP)
+                    if c != 0 and c + csz <= load64(s + 8 * H_BEND)
+                        store64(s + 8 * H_BUMP, c + csz)
+                        store64(m + 8 * H_ALLOCD, a)
+                        if zero != 0 and load64(s + 8 * H_DIRTY) != 0
+                            zero_words(c + 8, csz - 8)
+                        store64(c, kind + n.shl(16))
+                        return c + 8
     alloc_slow(n, kind, zero)
 
 ## `alloc_z` for everything the fast path does not take: large objects, a
