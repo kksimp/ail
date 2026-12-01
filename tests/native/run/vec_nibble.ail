@@ -1,0 +1,29 @@
+## Packed 4-bit dot loops run as one kernel call (native.vec.10); every result is the scalar loop's.
+fn dot4(w bytes, x bytes, h int) int
+    mut s := 0
+    for k in 0..w.len()
+        b := w.u8(k)
+        s += (b & 15) * x.i8(k) + (b >> 4) * x.i8(h + k)
+    s
+
+fn ref4(w List[int], x List[int], h int) int
+    mut s := 0
+    mut k := 0
+    while k < w.len()
+        lo := x[k]
+        hi := x[h + k]
+        s += (w[k] % 16) * (if lo > 127 then lo - 256 else lo)
+            + (w[k] / 16) * (if hi > 127 then hi - 256 else hi)
+        k += 1
+    s
+
+fn make(n int, m int, c int) bytes
+    bytes.from_list([((i * m + c) % 256).to_u8() for i in 0..n])
+
+fn main()
+    for n in [0, 1, 15, 16, 17, 32, 100, 4099]
+        w := make(n, 7, 3)
+        x := make(2 * n + 40, 11, 5)
+        for h in [n, 0, 7, n + 40]
+            ok := dot4(w, x, h) == ref4([w.u8(i) for i in 0..n], [x.u8(i) for i in 0..x.len()], h)
+            print("{n} {h} {ok}")

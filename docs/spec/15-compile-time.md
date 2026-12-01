@@ -6,7 +6,7 @@ Chapter key: `ct`
 > functions, the rules of compile-time evaluation, derive generators and
 > generated code. The compiler implements `ct.const.1–3` (with `if`,
 > `match` and `?` in a constant left to a function, `bootstrap.unsupported`),
-> `ct.derive.1–4` and `ct.gen.1–4` (ADRs 0306–0309). `ct.eval.3`'s step limit is counted for
+> `ct.derive.1–4` and `ct.gen.1–4` (ADRs 0306–0309; ADR 1436 adds constants to ct.gen.1). `ct.eval.3`'s step limit is counted for
 > constants, in statements run (ADR 0742; natively through `.ct` copies of the
 > functions a constant calls, so run-time code is unchanged); its memory limit and a derive's
 > limits aren't counted yet. `ct.eval.4` is not implemented yet. Design
@@ -279,11 +279,37 @@ fn main()
 ## Generated code
 
 **ct.gen.1** — Generated text MUST consist only of method definitions for the
-deriving `impl` and associated functions `fn T.name(...)` of its type `T`,
-which are declared at the top level of the `impl`'s module. It is parsed,
+deriving `impl`, associated functions `fn T.name(...)` of its type `T`, and
+module constants `NAME := value` (`mod.const.1`, `ct.const.1`), which are
+declared at the top level of the `impl`'s module. A constant is computed at
+compile time once, like a hand-written one, and the generator picks a name
+that cannot clash (`TYPE_TABLE`): a name already declared is the usual
+duplicate-declaration error, reported at the `impl` (`ct.gen.3`). It is parsed,
 laid out canonically, and checked by every rule that applies to a
-hand-written `impl` of the trait and to a hand-written associated function.
-*(ADR 0228, ADR 0307)*
+hand-written `impl` of the trait, to a hand-written associated function and to
+a hand-written constant. *(ADR 0228, ADR 0307, ADR 1436)*
+
+A generator runs once for each deriving `impl`; `ct.eval.3`'s step limit counts each generated
+constant separately, as it counts a hand-written one, and is not yet counted for
+the generator's own run. *(ADR 1436)*
+
+```ail rules=ct.gen.1
+@derive(derive_table) trait Table
+    fn table_sum(self) int
+
+fn derive_table(t TypeInfo) str ! DeriveError
+    n := t.fields.len()
+    "{t.name.to_upper()}_WEIGHTS := [i * {n} for i in 0..4]\n\nfn table_sum(self) int\n    {t.name.to_upper()}_WEIGHTS.sum()\n"
+
+struct Pair
+    a int
+    b int
+
+impl Table for Pair
+
+fn main()
+    print(Pair(a: 1, b: 2).table_sum())   # 12
+```
 
 ```ail error=ct.gen.1
 @derive(derive_bad) trait Bad

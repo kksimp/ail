@@ -249,6 +249,55 @@ fn main()
     print("{xs} {names}")               # [7] ["a", "b"]
 ```
 
+**mem.layout.2** — [definitional] A variant field whose type is a struct of one to eight fields, each a number or
+a text, is kept in the enum value itself, not as a separate value. Nothing a program observes changes: a field read
+from a variant is a value that is copied when stored, as before, and `==`, ordering, text, map keys and patterns see the
+same fields. *(ADR 1424)*
+
+```ail rules=mem.layout.2
+struct Pos
+    line int
+    col int
+
+enum Node
+    Num(pos Pos, v int)
+    Pair(l Pos, r Pos)
+
+fn main()
+    p := Pos(line: 3, col: 4)
+    n := Node.Num(p, 7)
+    q := Node.Pair(l: p, r: Pos(line: 5, col: 6))
+    match n
+        Num(pos, v) => print("{pos.line} {pos.col} {v}")   # 3 4 7
+        _ => print("no")
+    match q
+        Pair(l, r) => print("{l.col} {r.line}")           # 4 5
+        _ => print("no")
+    print(n == Node.Num(Pos(line: 3, col: 4), 7))          # true
+```
+
+**mem.layout.3** — [definitional] The variant of an enum value takes no word of the value's own: the
+runtime keeps it with the value's bookkeeping, so a variant with one field is no larger than the field and
+a variant without fields takes none. Nothing a program observes changes except its memory use and run time.
+*(ADR 1425)*
+
+```ail rules=mem.layout.3
+enum Value
+    Num(n float)
+    Flag(b bool)
+    Nothing
+
+fn show(v Value) str
+    match v
+        Num(n) => "num {n}"
+        Flag(b) => "flag {b}"
+        Nothing => "nothing"
+
+fn main()
+    for v in [Value.Num(1.5), Value.Flag(true), Value.Nothing]
+        print(show(v))   # num 1.5, flag true, nothing
+```
+
 **mem.gc.8** — `std.gc` gives a program a say in when the collector runs and a view of
 what it cost. `gc.hint() bool` is "now is a cheap moment": when at least half of the
 bytes the heap goal allows have been allocated since the last collection it collects now

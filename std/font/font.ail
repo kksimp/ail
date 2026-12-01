@@ -1,0 +1,728 @@
+## std.font (spec std.font.1-20, ADR 1434): font files read in AIL from the OpenType
+## specification: TrueType and OpenType (`OTTO`, metrics only), collections (`ttcf`) and
+## WOFF 1. The module reads metrics, not outlines: the glyph of a character, its advance,
+## the line metrics, the names, pair kerning (`kern` and GPOS `kern`) and the advances of a
+## variable font (`fvar`, `avar`, `HVAR`). `measure` adds up advances and kerning, left to
+## right, and is not a shaper.
+##
+##     f := font.parse(fs.read_bytes("Inter.ttf")?)?
+##     print(f.advance(f.glyph('A')))
+##     print(f.measure("AV kerning", 16.0))
+
+## Why a font could not be read (std.font.1).
+pub error struct FontError "font: {self.why}"
+    pub kind FontKind
+    pub why str
+
+## The class of a failure (std.font.1).
+pub enum FontKind
+    NotFont
+    Truncated
+    Corrupt
+    Unsupported
+
+## One variation axis of a variable font (std.font.9).
+pub struct Axis
+    ## The four-letter tag, `wght` for weight.
+    pub tag str
+    pub min float
+    pub default float
+    pub max float
+    ## The `name` table id of the axis' label.
+    pub name_id int
+
+## A parsed font: the file and the offsets of what every lookup needs (std.font.2).
+pub struct Font
+    data bytes
+    tables Map[str, int]
+    sizes Map[str, int]
+    ## Font units to the em: an advance of `units` is one em.
+    pub units int
+    pub glyphs int
+    ## `hhea` line metrics in font units: `descent` is negative.
+    pub ascent int
+    pub descent int
+    pub line_gap int
+    ## `OS/2` weight class (400 regular, 700 bold), and the heights of `x` and capitals
+    ## when the table is version 2 or later, else 0.
+    pub weight int
+    pub x_height int
+    pub cap_height int
+    ## True for an OpenType font with CFF outlines (no glyph outlines are read).
+    pub cff bool
+    metrics int
+    cmap_at int
+    cmap_fmt int
+    kern_lookups List[int]
+    kern_table int
+    pub axes List[Axis]
+    coords List[float]
+
+fn bad(k FontKind, why str) FontError
+    FontError(kind: k, why: why)
+
+# Reads that give 0 past the end, so a damaged table reads as zeros and cannot trap.
+fn u8_at(d bytes, at int) int
+    if at < 0 or at >= d.len()
+        return 0
+    d[at].to_int()
+
+fn u16_at(d bytes, at int) int
+    if at < 0 or at + 2 > d.len()
+        return 0
+    d.u16_be(at)
+
+fn i16_at(d bytes, at int) int
+    v := u16_at(d, at)
+    if v >= 32768 then v - 65536 else v
+
+fn u32_at(d bytes, at int) int
+    if at < 0 or at + 4 > d.len()
+        return 0
+    d.u32_be(at)
+
+fn i32_at(d bytes, at int) int
+    v := u32_at(d, at)
+    if v >= 2147483648 then v - 4294967296 else v
+
+fn tag_at(d bytes, at int) str
+    if at < 0 or at + 4 > d.len()
+        return ""
+    d[at..at + 4].text()
+
+## The number of faces in `data`: the fonts of a collection, else 1 (std.font.3).
+pub fn faces(data bytes) int
+    if tag_at(data, 0) == "ttcf"
+        return u32_at(data, 8)
+    1
+
+## The first face of `data` (std.font.2).
+pub fn parse(data bytes) Font ! FontError
+    parse_face(data, 0)?
+
+## Face `index` of a font file or collection (std.font.3). WOFF 1 is unpacked first (std.font.4);
+## WOFF 2 is `Unsupported`.
+pub fn parse_face(data bytes, index int) Font ! FontError
+    if data.len() < 12
+        return bad(FontKind.NotFont, "too short for a font")
+    tag := tag_at(data, 0)
+    if tag == "wOFF"
+        return parse_sfnt(unwoff(data)?, 0)?
+    if tag == "wOF2"
+        return bad(FontKind.Unsupported, "WOFF 2 (its glyph and metrics tables are transformed)")
+    mut base := 0
+    if tag == "ttcf"
+        count := u32_at(data, 8)
+        if index < 0 or index >= count
+            return bad(FontKind.NotFont, "face {index} of a collection of {count}")
+        base = u32_at(data, 12 + index * 4)
+    elif index != 0
+        return bad(FontKind.NotFont, "a single font has face 0 only")
+    parse_sfnt(data, base)?
+
+## The sfnt of a WOFF 1 file: each table inflated, laid out in a new directory.
+fn unwoff(data bytes) bytes ! FontError
+    n := u16_at(data, 12)
+    if data.len() < 44 + n * 20
+        return bad(FontKind.Truncated, "the WOFF table directory is cut off")
+    mut out := List[u8]()
+    out.push_u32_be(u32_at(data, 4))
+    out.push_u16_be(n)
+    mut sr := 1
+    mut es := 0
+    while sr * 2 <= n
+        sr *= 2
+        es += 1
+    out.push_u16_be(sr * 16)
+    out.push_u16_be(es)
+    out.push_u16_be(n * 16 - sr * 16)
+    mut at := 12 + n * 16
+    mut bodies := List[bytes]()
+    for i in 0..n
+        r := 44 + i * 20
+        off := u32_at(data, r + 4)
+        comp := u32_at(data, r + 8)
+        orig := u32_at(data, r + 12)
+        if off + comp > data.len()
+            return bad(FontKind.Truncated, "a WOFF table runs past the end of the file")
+        raw := data[off..off + comp]
+        mut body := raw
+        if comp < orig
+            body = compress.unzlib(raw) else err
+                return bad(FontKind.Corrupt, "a WOFF table is not valid zlib: {err.message}")
+        out.push_bytes(data[r..r + 4])
+        out.push_u32_be(u32_at(data, r + 16))
+        out.push_u32_be(at)
+        out.push_u32_be(body.len())
+        bodies.push(body)
+        at += (body.len() + 3) / 4 * 4
+    for b in bodies
+        out.push_bytes(b)
+        mut pad := (4 - b.len() % 4) % 4
+        while pad > 0
+            out.push(0)
+            pad -= 1
+    bytes.from_list(out)
+
+fn parse_sfnt(d bytes, base int) Font ! FontError
+    version := u32_at(d, base)
+    cff := version == 0x4f54544f
+    if version != 0x00010000 and version != 0x74727565 and not cff
+        return bad(FontKind.NotFont, "not a TrueType or OpenType file")
+    n := u16_at(d, base + 4)
+    if d.len() < base + 12 + n * 16
+        return bad(FontKind.Truncated, "the table directory is cut off")
+    mut tables := Map[str, int]()
+    mut sizes := Map[str, int]()
+    for i in 0..n
+        r := base + 12 + i * 16
+        off := u32_at(d, r + 8)
+        len := u32_at(d, r + 12)
+        if off > d.len() or off + len > d.len()
+            return bad(FontKind.Truncated, "table {tag_at(d, r)} runs past the end of the file")
+        tables[tag_at(d, r)] = off
+        sizes[tag_at(d, r)] = len
+    for t in ["head", "maxp", "cmap", "hhea", "hmtx"]
+        if not tables.contains(t)
+            return bad(FontKind.Corrupt, "no {t} table")
+    head := tables["head"]
+    hhea := tables["hhea"]
+    mut f := Font(
+        data: d,
+        tables: tables,
+        sizes: sizes,
+        units: u16_at(d, head + 18),
+        glyphs: u16_at(d, tables["maxp"] + 4),
+        ascent: i16_at(d, hhea + 4),
+        descent: i16_at(d, hhea + 6),
+        line_gap: i16_at(d, hhea + 8),
+        weight: 400,
+        x_height: 0,
+        cap_height: 0,
+        cff: cff,
+        metrics: u16_at(d, hhea + 34),
+        cmap_at: 0,
+        cmap_fmt: 0,
+        kern_lookups: [],
+        kern_table: 0,
+        axes: [],
+        coords: [],
+    )
+    if f.units < 16 or f.units > 16384
+        return bad(FontKind.Corrupt, "unitsPerEm {f.units} is outside 16 to 16384")
+    if f.metrics < 1 or f.metrics > f.glyphs
+        return bad(FontKind.Corrupt, "numberOfHMetrics {f.metrics} for {f.glyphs} glyphs")
+    if tables.contains("OS/2")
+        o := tables["OS/2"]
+        f.weight = u16_at(d, o + 4)
+        if u16_at(d, o) >= 2
+            f.x_height = i16_at(d, o + 86)
+            f.cap_height = i16_at(d, o + 88)
+    f.pick_cmap()
+    if f.cmap_fmt == 0
+        return bad(FontKind.Unsupported, "no cmap subtable of format 0, 4, 6 or 12")
+    f.find_kern()
+    f.read_axes()
+    f
+
+# ---- cmap (std.font.5) ----
+
+## The subtable to read: format 12 over 4 over 6 over the Mac format 0, Unicode ones first.
+fn Font.pick_cmap(mut self)
+    d := self.data
+    c := self.tables["cmap"]
+    mut best := -1
+    for i in 0..u16_at(d, c + 2)
+        r := c + 4 + i * 8
+        pid := u16_at(d, r)
+        eid := u16_at(d, r + 2)
+        sub := c + u32_at(d, r + 4)
+        fmt := u16_at(d, sub)
+        unicode := pid == 0 or (pid == 3 and (eid == 1 or eid == 10))
+        mut score := -1
+        if unicode and fmt == 12
+            score = 40
+        elif unicode and fmt == 4
+            score = 30
+        elif unicode and fmt == 6
+            score = 20
+        elif pid == 1 and fmt == 0
+            score = 10
+        if score > best
+            best = score
+            self.cmap_at = sub
+            self.cmap_fmt = fmt
+    if best < 0
+        self.cmap_fmt = 0
+
+## The glyph index of a character, 0 (the missing glyph) when the font has none (std.font.5).
+pub fn Font.glyph(self, ch char) int
+    code := ch.code()
+    d := self.data
+    s := self.cmap_at
+    if self.cmap_fmt == 12
+        mut lo := 0
+        mut hi := u32_at(d, s + 12) - 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            g := s + 16 + mid * 12
+            if code < u32_at(d, g)
+                hi = mid - 1
+            elif code > u32_at(d, g + 4)
+                lo = mid + 1
+            else
+                return u32_at(d, g + 8) + code - u32_at(d, g)
+        return 0
+    if self.cmap_fmt == 0
+        if code > 255
+            return 0
+        return u8_at(d, s + 6 + code)
+    if self.cmap_fmt == 6
+        first := u16_at(d, s + 6)
+        count := u16_at(d, s + 8)
+        if code < first or code >= first + count
+            return 0
+        return u16_at(d, s + 10 + (code - first) * 2)
+    if code > 0xffff
+        return 0
+    segs := u16_at(d, s + 6) / 2
+    ends := s + 14
+    starts := ends + segs * 2 + 2
+    deltas := starts + segs * 2
+    ranges := deltas + segs * 2
+    mut lo := 0
+    mut hi := segs - 1
+    while lo < hi
+        mid := (lo + hi) / 2
+        if code <= u16_at(d, ends + mid * 2)
+            hi = mid
+        else
+            lo = mid + 1
+    if lo >= segs or code > u16_at(d, ends + lo * 2)
+        return 0
+    start := u16_at(d, starts + lo * 2)
+    if code < start
+        return 0
+    delta := u16_at(d, deltas + lo * 2)
+    ro := u16_at(d, ranges + lo * 2)
+    if ro == 0
+        return (code + delta) % 65536
+    g := u16_at(d, ranges + lo * 2 + ro + (code - start) * 2)
+    if g == 0
+        return 0
+    (g + delta) % 65536
+
+# ---- advances (std.font.6) ----
+
+## The advance of glyph `gid` in font units, along the font's variation settings (std.font.6).
+pub fn Font.advance(self, gid int) int
+    i := if gid < self.metrics then gid else self.metrics - 1
+    mut adv := u16_at(self.data, self.tables["hmtx"] + i * 4)
+    if self.coords.len() > 0 and self.tables.contains("HVAR")
+        adv += self.hvar_delta(gid)
+    if adv < 0 then 0 else adv
+
+## The sum of the advances and kerning of `text` in font units (std.font.8).
+pub fn Font.width(self, text str) int
+    mut total := 0
+    mut prev := -1
+    for ch in text.chars()
+        g := self.glyph(ch)
+        total += self.advance(g)
+        if prev >= 0
+            total += self.kern(prev, g)
+        prev = g
+    total
+
+## The width of `text` at `size` (the em in the same unit as the result), left to right,
+## kerning included and nothing else: no ligatures, marks, contextual forms or bidi
+## (std.font.8).
+pub fn Font.measure(self, text str, size float) float
+    (self.width(text)).to_float() * size / (self.units).to_float()
+
+## The distance between two lines of text at `size`: ascent, descent and line gap (std.font.8).
+pub fn Font.line_height(self, size float) float
+    (self.ascent - self.descent + self.line_gap).to_float() * size / (self.units).to_float()
+
+# ---- kerning (std.font.7) ----
+
+fn Font.find_kern(mut self)
+    d := self.data
+    if self.tables.contains("kern")
+        k := self.tables["kern"]
+        # Version 0: the first subtable in format 0 with horizontal pairs.
+        if u16_at(d, k) == 0 and u16_at(d, k + 2) > 0
+            s := k + 4
+            if u16_at(d, s + 4) / 256 == 0 and u16_at(d, s + 4) % 2 == 1
+                self.kern_table = s
+    if not self.tables.contains("GPOS")
+        return
+    g := self.tables["GPOS"]
+    feats := g + u16_at(d, g + 6)
+    lookups := g + u16_at(d, g + 8)
+    mut seen := Set[int]()
+    mut found := List[int]()
+    for i in 0..u16_at(d, feats)
+        r := feats + 2 + i * 6
+        if tag_at(d, r) != "kern"
+            continue
+        ft := feats + u16_at(d, r + 4)
+        for j in 0..u16_at(d, ft + 2)
+            li := u16_at(d, ft + 4 + j * 2)
+            if not seen.contains(li)
+                seen.add(li)
+                found.push(li)
+    found = found.sorted()
+    for li in found
+        self.kern_lookups.push(lookups + u16_at(d, lookups + 2 + li * 2))
+
+## The pair adjustment between glyphs `left` and `right` in font units, negative to bring
+## them closer (std.font.7). GPOS `kern` pair lookups first, else the legacy `kern` table;
+## contextual kerning and variation deltas of a GPOS value are not read.
+pub fn Font.kern(self, left int, right int) int
+    d := self.data
+    if self.kern_lookups.len() > 0
+        mut total := 0
+        for lk in self.kern_lookups
+            total += self.pair_lookup(lk, left, right)
+        return total
+    if self.kern_table > 0
+        s := self.kern_table
+        n := u16_at(d, s + 6)
+        want := left * 65536 + right
+        mut lo := 0
+        mut hi := n - 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            p := s + 14 + mid * 6
+            key := u32_at(d, p)
+            if want < key
+                hi = mid - 1
+            elif want > key
+                lo = mid + 1
+            else
+                return i16_at(d, p + 4)
+    0
+
+## The x advance adjustment of the first matching subtable of one lookup (OpenType GPOS 2).
+fn Font.pair_lookup(self, lk int, left int, right int) int
+    d := self.data
+    ltype := u16_at(d, lk)
+    for i in 0..u16_at(d, lk + 4)
+        mut sub := lk + u16_at(d, lk + 6 + i * 2)
+        mut st := ltype
+        if ltype == 9
+            st = u16_at(d, sub + 2)
+            sub += u32_at(d, sub + 4)
+        if st != 2
+            continue
+        cov := coverage_index(d, sub + u16_at(d, sub + 2), left)
+        if cov < 0
+            continue
+        fmt := u16_at(d, sub)
+        f1 := u16_at(d, sub + 4)
+        f2 := u16_at(d, sub + 6)
+        size1 := value_size(f1)
+        size2 := value_size(f2)
+        if fmt == 1
+            set := sub + u16_at(d, sub + 10 + cov * 2)
+            mut lo := 0
+            mut hi := u16_at(d, set) - 1
+            wide := 2 + size1 + size2
+            while lo <= hi
+                mid := (lo + hi) / 2
+                p := set + 2 + mid * wide
+                second := u16_at(d, p)
+                if right < second
+                    hi = mid - 1
+                elif right > second
+                    lo = mid + 1
+                else
+                    return x_advance(d, p + 2, f1) + x_advance(d, p + 2 + size1, f2)
+            continue
+        if fmt == 2
+            c1 := class_of(d, sub + u16_at(d, sub + 8), left)
+            c2 := class_of(d, sub + u16_at(d, sub + 10), right)
+            n2 := u16_at(d, sub + 14)
+            p := sub + 16 + (c1 * n2 + c2) * (size1 + size2)
+            return x_advance(d, p, f1) + x_advance(d, p + size1, f2)
+    0
+
+## The bytes of a GPOS value record with the formats `f` (two bytes a set bit).
+fn value_size(f int) int
+    mut n := 0
+    mut b := f
+    while b > 0
+        n += b % 2
+        b /= 2
+    n * 2
+
+## The XAdvance of the value record at `p` of format `f`, 0 when the format has none.
+fn x_advance(d bytes, p int, f int) int
+    if f / 4 % 2 == 0
+        return 0
+    mut before := 0
+    for bit in [1, 2]
+        if f / bit % 2 == 1
+            before += 1
+    i16_at(d, p + before * 2)
+
+## The position of glyph `g` in the coverage table at `cov`, or -1.
+fn coverage_index(d bytes, cov int, g int) int
+    fmt := u16_at(d, cov)
+    n := u16_at(d, cov + 2)
+    if fmt == 1
+        mut lo := 0
+        mut hi := n - 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            v := u16_at(d, cov + 4 + mid * 2)
+            if g < v
+                hi = mid - 1
+            elif g > v
+                lo = mid + 1
+            else
+                return mid
+        return -1
+    if fmt == 2
+        mut lo := 0
+        mut hi := n - 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            r := cov + 4 + mid * 6
+            if g < u16_at(d, r)
+                hi = mid - 1
+            elif g > u16_at(d, r + 2)
+                lo = mid + 1
+            else
+                return u16_at(d, r + 4) + g - u16_at(d, r)
+        return -1
+    -1
+
+## The class of glyph `g` in the class definition at `cd` (0 when unlisted).
+fn class_of(d bytes, cd int, g int) int
+    fmt := u16_at(d, cd)
+    if fmt == 1
+        first := u16_at(d, cd + 2)
+        n := u16_at(d, cd + 4)
+        if g >= first and g < first + n
+            return u16_at(d, cd + 6 + (g - first) * 2)
+        return 0
+    if fmt == 2
+        mut lo := 0
+        mut hi := u16_at(d, cd + 2) - 1
+        while lo <= hi
+            mid := (lo + hi) / 2
+            r := cd + 4 + mid * 6
+            if g < u16_at(d, r)
+                hi = mid - 1
+            elif g > u16_at(d, r + 2)
+                lo = mid + 1
+            else
+                return u16_at(d, r + 4)
+    0
+
+# ---- variable fonts (std.font.9) ----
+
+fn Font.read_axes(mut self)
+    if not self.tables.contains("fvar")
+        return
+    d := self.data
+    fv := self.tables["fvar"]
+    start := fv + u16_at(d, fv + 4)
+    size := u16_at(d, fv + 10)
+    mut out := List[Axis]()
+    for i in 0..u16_at(d, fv + 8)
+        r := start + i * size
+        out.push(Axis(
+            tag: tag_at(d, r),
+            min: (i32_at(d, r + 4)).to_float() / 65536.0,
+            default: (i32_at(d, r + 8)).to_float() / 65536.0,
+            max: (i32_at(d, r + 12)).to_float() / 65536.0,
+            name_id: u16_at(d, r + 18),
+        ))
+    self.axes = out
+
+## The same font set to axis values by tag, `{"wght": 700.0}` (std.font.9). A value is
+## clamped to the axis' range; an axis not named stays at its default; a tag the font has no
+## axis for is ignored. Advances follow `HVAR`; kerning and line metrics do not vary.
+pub fn Font.with_axes(self, values Map[str, float]) Font
+    mut f := self
+    mut cs := List[float]()
+    for a in self.axes
+        mut v := values.get(a.tag) else a.default
+        if v < a.min
+            v = a.min
+        if v > a.max
+            v = a.max
+        mut n := 0.0
+        if v < a.default
+            n = (v - a.default) / (a.default - a.min)
+        elif v > a.default
+            n = (v - a.default) / (a.max - a.default)
+        cs.push(self.avar_map(cs.len(), n))
+    f.coords = cs
+    f
+
+## Axis `axis`' normalized value `n` through `avar`'s piecewise map, when the font has one.
+fn Font.avar_map(self, axis int, n float) float
+    if not self.tables.contains("avar")
+        return n
+    d := self.data
+    mut p := self.tables["avar"] + 8
+    for _ in 0..axis
+        p += 2 + u16_at(d, p) * 4
+    count := u16_at(d, p)
+    mut prev_from := -1.0
+    mut prev_to := -1.0
+    for i in 0..count
+        x0 := (i16_at(d, p + 2 + i * 4)).to_float() / 16384.0
+        y0 := (i16_at(d, p + 4 + i * 4)).to_float() / 16384.0
+        if n <= x0
+            if x0 == prev_from or i == 0
+                return y0
+            return prev_to + (y0 - prev_to) * (n - prev_from) / (x0 - prev_from)
+        prev_from = x0
+        prev_to = y0
+    n
+
+## The advance change of glyph `gid` at the font's coordinates, from `HVAR`.
+fn Font.hvar_delta(self, gid int) int
+    d := self.data
+    h := self.tables["HVAR"]
+    store := h + u32_at(d, h + 4)
+    map_at := u32_at(d, h + 8)
+    mut outer := 0
+    mut inner := gid
+    if map_at > 0
+        m := h + map_at
+        ef := u8_at(d, m + 1)
+        mut count := u16_at(d, m + 2)
+        mut ents := m + 4
+        if u8_at(d, m) == 1
+            count = u32_at(d, m + 2)
+            ents = m + 6
+        if count == 0
+            return 0
+        i := if gid < count then gid else count - 1
+        width := ef / 16 % 4 + 1
+        bits := ef % 16 + 1
+        mut v := 0
+        for k in 0..width
+            v = v * 256 + u8_at(d, ents + i * width + k)
+        mut shift := 1
+        for _ in 0..bits
+            shift *= 2
+        outer = v / shift
+        inner = v % shift
+    self.store_delta(store, outer, inner)
+
+## The delta of item `inner` of data set `outer` of the item variation store at `store`.
+fn Font.store_delta(self, store int, outer int, inner int) int
+    d := self.data
+    if outer >= u16_at(d, store + 6)
+        return 0
+    regions := store + u32_at(d, store + 2)
+    axis_count := u16_at(d, regions)
+    data := store + u32_at(d, store + 8 + outer * 4)
+    items := u16_at(d, data)
+    wc := u16_at(d, data + 2)
+    long := wc >= 32768
+    words := wc % 32768
+    nreg := u16_at(d, data + 4)
+    if inner >= items
+        return 0
+    unit := if long then 4 else 2
+    rest := if long then 2 else 1
+    row := words * unit + (nreg - words) * rest
+    mut p := data + 6 + nreg * 2 + inner * row
+    mut total := 0.0
+    for r in 0..nreg
+        mut delta := 0
+        if r < words
+            delta = if long then i32_at(d, p) else i16_at(d, p)
+            p += unit
+        else
+            delta = if long then i16_at(d, p) else int8_at(d, p)
+            p += rest
+        if delta == 0
+            continue
+        ri := u16_at(d, data + 6 + r * 2)
+        total += (delta).to_float() * self.region_scalar(
+            regions + 4 + ri * axis_count * 6,
+            axis_count,
+        )
+    total.round().to_int()
+
+fn int8_at(d bytes, at int) int
+    v := u8_at(d, at)
+    if v >= 128 then v - 256 else v
+
+## The factor of one variation region at the font's coordinates.
+fn Font.region_scalar(self, at int, axes int) float
+    d := self.data
+    mut s := 1.0
+    for a in 0..axes
+        start := (i16_at(d, at + a * 6)).to_float() / 16384.0
+        peak := (i16_at(d, at + a * 6 + 2)).to_float() / 16384.0
+        last := (i16_at(d, at + a * 6 + 4)).to_float() / 16384.0
+        c := if a < self.coords.len() then self.coords[a] else 0.0
+        if peak == 0.0 or start > peak or peak > last
+            continue
+        if c == peak
+            continue
+        if c <= start or c >= last
+            return 0.0
+        if c < peak
+            s *= (c - start) / (peak - start)
+        else
+            s *= (last - c) / (last - peak)
+    s
+
+# ---- names (std.font.10) ----
+
+## The text of `name` record `id` (1 family, 2 style, 4 full name, 6 PostScript name), or "".
+## A Windows record in UTF-16 is preferred, then a Mac one read as Latin-1 (std.font.10).
+pub fn Font.name(self, id int) str
+    if not self.tables.contains("name")
+        return ""
+    d := self.data
+    t := self.tables["name"]
+    strs := t + u16_at(d, t + 4)
+    mut best := ""
+    mut rank := 0
+    for i in 0..u16_at(d, t + 2)
+        r := t + 6 + i * 12
+        if u16_at(d, r + 6) != id
+            continue
+        pid := u16_at(d, r)
+        len := u16_at(d, r + 8)
+        at := strs + u16_at(d, r + 10)
+        if pid == 3 and rank < 2
+            mut chars := List[char]()
+            mut k := 0
+            while k + 2 <= len
+                mut u := u16_at(d, at + k)
+                k += 2
+                if u >= 55296 and u < 56320 and k + 2 <= len
+                    lo := u16_at(d, at + k)
+                    k += 2
+                    u = 65536 + (u - 55296) * 1024 + (lo - 56320)
+                chars.push(char.from_code(u) else '?')
+            best = chars.join("")
+            rank = 2
+        elif pid == 1 and rank < 1
+            mut chars := List[char]()
+            for k in 0..len
+                chars.push(char.from_code(u8_at(d, at + k)) else '?')
+            best = chars.join("")
+            rank = 1
+    best
+
+## The family name, `name` id 1 (std.font.10).
+pub fn Font.family(self) str
+    self.name(1)
+
+## The label of axis `a`, from its `name` record (std.font.10).
+pub fn Font.axis_label(self, a Axis) str
+    self.name(a.name_id)

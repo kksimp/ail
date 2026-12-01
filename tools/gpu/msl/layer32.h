@@ -133,10 +133,12 @@ static inline void layer32_pack_group(
 // thread writes its own digits. Measured on an M2, a GPU thread that walks a group alone costs more than the whole
 // group at once; only the sums the CPU's order fixes are left to one thread. The numbers are those of
 // layer32_pack_group; the digits go to a buffer a plane (`x0`, `x1`, `x2`: `block_i8` of one lane, the layout the fused
-// products of fused32.h read), one byte an input, a group's even inputs before its odd ones. `planes` 1 writes `x0` only.
+// products of fused32.h read), one byte an input, a group's even inputs before its odd ones. `planes` 1 writes `x0` only and also `cx[g] = mid * (xs[g] - sx[g] * float(sum of the group's digits))` (std.gpu.44): what the digits' rounding took
+// from the group, given back at the middle weight `mid` (7.5 for 4-bit MLX), the correction of mode 1 of `fold32_term`.
 #define LAYER32_PACK_TG(V) \
     threadgroup float tv[LAYER32_GROUP_MAX]; \
     threadgroup float tinv[1]; \
+    threadgroup int txi[LAYER32_GROUP_MAX]; \
     int gi = int(gid); \
     int j = int(lid); \
     float mine = (V); \
@@ -166,6 +168,7 @@ static inline void layer32_pack_group(
         float d = y - float(xi); \
         if (d >= 0.5f) xi = xi + 1; \
         else if (d <= -0.5f) xi = xi - 1; \
+        txi[j] = xi; \
         int c = gi * group + (j % 2) * (group / 2) + j / 2; \
         int d0 = ((xi + 128) & 255) - 128; \
         x0[c] = uchar(d0 & 255); \
@@ -175,6 +178,14 @@ static inline void layer32_pack_group(
             int d2 = (r1 - d1) >> 8; \
             x1[c] = uchar(d1 & 255); \
             x2[c] = uchar(d2 & 255); \
+        } \
+    } \
+    if (planes == 1) { \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (j == 0) { \
+            int si = 0; \
+            for (int t = 0; t < group; t++) si += txi[t]; \
+            cx[gi] = as_type<float>(mid_bits) * (xs[gi] - sx[gi] * float(si)); \
         } \
     }
 
@@ -189,12 +200,14 @@ kernel void rms_pack_f32(
     device uchar *x2 [[buffer(4)]],
     device float *sx [[buffer(5)]],
     device float *xs [[buffer(6)]],
-    constant int &n [[buffer(7)]],
-    constant int &eps_bits [[buffer(8)]],
-    constant int &mode [[buffer(9)]],
-    constant int &group [[buffer(10)]],
-    constant int &lim [[buffer(11)]],
-    constant int &planes [[buffer(12)]],
+    device float *cx [[buffer(7)]],
+    constant int &n [[buffer(8)]],
+    constant int &eps_bits [[buffer(9)]],
+    constant int &mode [[buffer(10)]],
+    constant int &group [[buffer(11)]],
+    constant int &lim [[buffer(12)]],
+    constant int &planes [[buffer(13)]],
+    constant int &mid_bits [[buffer(14)]],
     OPS_ARGS)
 {
     threadgroup float sq[4096];
@@ -211,10 +224,12 @@ kernel void swiglu_pack_f32(
     device uchar *x2 [[buffer(3)]],
     device float *sx [[buffer(4)]],
     device float *xs [[buffer(5)]],
-    constant int &n [[buffer(6)]],
-    constant int &group [[buffer(7)]],
-    constant int &lim [[buffer(8)]],
-    constant int &planes [[buffer(9)]],
+    device float *cx [[buffer(6)]],
+    constant int &n [[buffer(7)]],
+    constant int &group [[buffer(8)]],
+    constant int &lim [[buffer(9)]],
+    constant int &planes [[buffer(10)]],
+    constant int &mid_bits [[buffer(11)]],
     OPS_ARGS)
 {
     float g0 = gu[i];
@@ -241,12 +256,14 @@ kernel void attn_sum_pack_f32(
     device uchar *x2 [[buffer(3)]],
     device float *sx [[buffer(4)]],
     device float *xs [[buffer(5)]],
-    constant int &n [[buffer(6)]],
-    constant int &hd [[buffer(7)]],
-    constant int &maxn [[buffer(8)]],
-    constant int &group [[buffer(9)]],
-    constant int &lim [[buffer(10)]],
-    constant int &planes [[buffer(11)]],
+    device float *cx [[buffer(6)]],
+    constant int &n [[buffer(7)]],
+    constant int &hd [[buffer(8)]],
+    constant int &maxn [[buffer(9)]],
+    constant int &group [[buffer(10)]],
+    constant int &lim [[buffer(11)]],
+    constant int &planes [[buffer(12)]],
+    constant int &mid_bits [[buffer(13)]],
     OPS_ARGS)
 {
     LAYER32_PACK_TG(layer32_attn_sum(sc, int(i), n, hd, maxn))
