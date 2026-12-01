@@ -1224,6 +1224,12 @@ fn dump(dir str, model bool) !
                 make_token(small_token(v.fused, v.planes, v.tpr)).plan,
             ))?
             i += 1
+        for planes in [3, 1]
+            fs.write_bytes(
+                "{dir}/token-post{planes}.plan",
+                plan_file(make_token(post_token(planes)).plan),
+            )?
+            i += 1
         mut pi := 0
         for sp in small_prefills()
             fs.write_bytes("{dir}/prefill{pi}.plan", plan_file(
@@ -1705,6 +1711,29 @@ fn token_variants() List[Variant]
         Variant(name: "fused-rounds", fused: true, planes: 3, tpr: layout(4, 2, 0, 1)),
         Variant(name: "fused1-alone", fused: true, planes: 1, tpr: layout(1, 32, 0, 0)),
     ]
+
+## A token whose head of 64 numbers and group of 32 take the fused attention job (`Kernels32.attn_all`, std.gpu.52).
+fn post_token(planes int) TokCfg
+    TokCfg(
+        fused: true,
+        planes: planes,
+        tpr: -1,
+        c: Cfg(
+            name: "f32 token, fused attention",
+            dim: 256,
+            nh: 4,
+            nkv: 2,
+            hd: 64,
+            ffn: 192,
+            group: 32,
+            pos: 40,
+            f16: true,
+            atg: 64,
+            single: true,
+        ),
+        layers: 2,
+        vocab: 300,
+    )
 
 fn small_token(fused bool, planes int, tpr int) TokCfg
     TokCfg(
