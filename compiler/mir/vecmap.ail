@@ -165,9 +165,9 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
             if kind != Ty.Float or not lane.contains(i.arg(0))
                 return false
             lane.add(i.dst)
-        elif i.op == "call" and i.name == "rt.float_exp" and not opt_off("vexp")
-            # `exp` in lanes (native.vec.7): the lanes it can't do leave the pass like an overflow does, so it
-            # comes before the first store.
+        elif i.op == "call" and vmap_math(i.name) and not opt_off("vexp")
+            # `exp` in lanes (native.vec.7), `tanh` and `erf` (native.vec.11): the lanes they can't do leave the
+            # pass like an overflow does, so they come before the first store.
             if kind != Ty.Float or i.argc() != 1 or not lane.contains(i.arg(0)) or stores > 0
                 return false
             lane.add(i.dst)
@@ -599,9 +599,10 @@ fn vmap_body(
                 continue
             if lanes2 and i.op == "call"
                 # `rt.float_exp` (native.vec.7): its lanes, and the lanes it did not compute join the mask.
-                e := vexp_lanes(
+                e := vmap_math_lanes(
                     mut g,
                     vt,
+                    i.name,
                     lanes.get(i.arg(0)) else -1,
                     mut pre,
                     mut out,
@@ -709,3 +710,27 @@ fn vmap_fixed(mut g Func, bb Block, v int, mut out List[Inst]) int
             out.push(k)
             return d
     v
+
+## The calls whose lanes the pass builds: `exp` (vecexp.ail), `tanh` and `erf` (vecmath.ail).
+fn vmap_math(name str) bool
+    name == "rt.float_exp" or name == "rt.float_tanh" or name == "rt.float_erf"
+
+## The lanes of that call of `x` and the mask of the lanes not computed.
+fn vmap_math_lanes(
+    mut g Func,
+    vt Ty,
+    name str,
+    x int,
+    mut pre List[Inst],
+    mut out List[Inst],
+    mut consts Map[int, int],
+) VExp
+    if name == "rt.float_exp"
+        return vexp_lanes(mut g, vt, x, mut pre, mut out, mut consts)
+    mut l := VL(g: g, vt: vt, pre: pre, out: out, consts: consts)
+    r := if name == "rt.float_tanh" then vm_tanh(mut l, x) else vm_erf(mut l, x)
+    g = l.g
+    pre = l.pre
+    out = l.out
+    consts = l.consts
+    r

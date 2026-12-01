@@ -1198,3 +1198,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1420](1420-enum-variant-field-default.md) | A variant without fields is a struct field default (amends `type.struct.8`) *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
 | [1431](1431-float-tanh-erf.md) | `x.tanh()` and `x.erf()` on `float`, fdlibm ports, experimental (type.num.21) *(delegated)* | Accepted | 2026-12-01 |
+| [1432](1432-vector-tanh-erf.md) | `tanh` and `erf` in vector lanes, bit-exact (native.vec.11) *(delegated)* | Accepted | 2026-12-01 |
