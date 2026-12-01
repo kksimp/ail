@@ -1882,7 +1882,9 @@ fn main()
 Q4_0 and Q8_0 with `cx` empty (three lanes a token): `term = d * sx * v`; with `cx` as long as `sx` (one lane a token):
 `term = d * (sx * v + cx)`. Q4_K, one lane a token and `cx` empty (else a trap): `term = sx * (d * sumi - dmin * summs)`, `d`
 and `dmin` the first two half-precision numbers of the super-block and `sumi`, `summs` the two sums of `type.bytes.30`.
-Every row and token adds its blocks in order as `acc = acc + term`, unfused. Traps as for `type.bytes.32`. *(ADR 1346)*
+Every row and token adds its blocks in order as `acc = acc + term`, unfused. For one token `rows_q4_k` also takes the three
+digit planes as they are (`xt` of `3 * 256 * nb` bytes, `sx` one number a super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`.
+Traps as for `type.bytes.32`. *(ADR 1346, ADR 1452)*
 
 ```ail rules=type.bytes.32,type.bytes.33
 fn main()
@@ -1902,6 +1904,37 @@ fn main()
     xt := bytes.from_list([(3).to_u8() for _k in 0..32]).concat(bytes.from_list([(2).to_u8() for _k in 0..32])).block_i8(32)
     ys.rows_q4_0(q, xt, [1.0, 0.5], [0.0, 0.0], 1, 0, 2)
     print(ys[2..])                       # sums 96 and 64: [96.0, 32.0, 96.0, 32.0]
+```
+
+**type.bytes.54** — *(experimental)* `ys.rows_q6_k(w, xt, sx, cx, nb, r0, r1)` on a `List[float]` pushes one float for each
+GGUF Q6_K row `r0..r1` of `w` (`nb` super-blocks of 210 bytes a row) against one token: `xt` one plane (`block_i8(256 * nb)`)
+with `cx` set, or the three digit planes as they are (`3 * 256 * nb` bytes) with `cx` empty. `sx` and `cx` hold one number a
+group of 16 inputs (`16 * nb`). `v` is the group's sum of `type.bytes.34` (three planes: `s0 + 256 * s1 + 65536 * s2`) and
+`s = d * scale`, `d` the half-precision number at the end of the super-block and `scale` the group's `i8`. One plane adds the
+groups in order as `acc = acc + s * (sx * v + cx)`; three planes add them in pairs as
+`acc = acc + (sa * sx_a * va + sb * sx_b * vb)`; every multiply and add is rounded on its own, so the bits are the same on
+every target. A trap unless `xt` is one or three planes, `sx` is `16 * nb` long and `cx` is `16 * nb` long (one plane) or
+empty (three). *(ADR 1453)*
+
+```ail rules=type.bytes.54
+fn main()
+    # One Q6_K super-block: every 6-bit weight 33 (`q - 32` = 1), the sixteen scales 1, 2, ..., 16, `d` = 0.5.
+    mut blk := List[u8]()
+    for _i in 0..128
+        blk.push_u8(0x11)
+    for _i in 0..64
+        blk.push_u8(0xaa)
+    for g in 0..16
+        blk.push_u8(g + 1)
+    blk.push_f16_le(0.5)
+    w := bytes.from_list(blk)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    sx := [1.0 for _g in 0..16]
+    cx := [0.0 for _g in 0..16]
+    mut ys := List[float]()
+    # Each group's sum is 16 * 1 * 2 = 32; the terms are 0.5 * g * 32 for g = 1..16.
+    ys.rows_q6_k(w, xt, sx, cx, 1, 0, 1)
+    print(ys)                            # [2176.0]
 ```
 
 **type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
@@ -2876,6 +2909,19 @@ fn main()
     print(1.0.erf())                # 0.8427007929497149
     print((-30.0).tanh())           # -1.0
     print((1.0 / 0.0).erf())        # 1.0
+```
+
+**type.num.22** — `a.mul_hi(b)` on `u64` values is the high 64 bits of the 128-bit product of `a` and `b`, read as unsigned
+numbers; the low 64 bits are `a.wrapping_mul(b)`. It never traps. It is one instruction on x86-64 (`mul`) and ARM64
+(`umulh`), so a multi-word product (64-bit limbs, Montgomery and Barrett reduction) needs no 32-bit splitting. It is
+defined on `u64` only: a signed high product would need its own name. *(ADR 1447)*
+
+```ail rules=type.num.22
+fn main()
+    big := 0.to_u64().wrapping_sub(1.to_u64())     # 2^64 - 1
+    print(big.mul_hi(big))                         # 18446744073709551614
+    print(big.wrapping_mul(big))                   # 1
+    print(4294967296.to_u64().mul_hi(4294967296.to_u64()))  # 1
 ```
 
 **type.num.17** — `int` integer math. `a.gcd(b)` is the greatest common

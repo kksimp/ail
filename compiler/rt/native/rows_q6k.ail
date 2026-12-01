@@ -1,0 +1,121 @@
+## `ys.rows_q6_k(w, xt, sx, cx, nb, r0, r1)` on a `List[float]` (type.bytes.54, ADR 1453): one token of GGUF Q6_K rows, the
+## block sums (`sums_q6_k`, sixteen a super-block, one a group of 16 weights) and their fold in one call, four rows at a time
+## in one kernel where it is assembled (`rt.vec_rows4q6_1`, `rt.vec_rows4q6_3`). `xt` is one plane (`block_i8(256 * nb)`) with
+## `cx` set, or the three digit planes as they are (`3 * 256 * nb` bytes) with `cx` empty, whose sums are joined as
+## `s0 + 256 * s1 + 65536 * s2`. `sx` and `cx` hold one number a group of 16 inputs. With `s = d * scale` (`d` the
+## half-precision number at the end of the super-block, `scale` the group's `i8`), one plane adds each group in order as
+## `acc = acc + s * (sx * v + cx)`; three planes add the groups in pairs as `acc = acc + (sa * sx_a * va + sb * sx_b * vb)`.
+## Every multiply and add is one rounded operation, so the bits are the same on every target.
+
+## Why `rows_q6_k` does not run (the codes of `rows_trap`): `n` the bytes of `xt`, `xk` those of one plane, `sn` and `cn`
+## the lengths of `sx` and `cx`, `rows` the rows.
+fn rows_q6k_check(n int, xk int, sn int, cn int, nb int, rows int) int
+    if n != xk and n != 3 * xk
+        return 3
+    if sn != 16 * nb
+        return 4
+    if n == xk and cn != 16 * nb
+        return 5
+    if n == 3 * xk and cn != 0
+        return 5
+    if rows > 134217728
+        return 6
+    0
+
+## Rows `r0..r1` of the Q6_K matrix `w` (from byte `wo`, `nb` super-blocks a row) against one token `xt`; `ys` has room for
+## `r1 - r0` more. Four rows at a time in the fused kernel where it is assembled, the rest by `rows4q6_def`.
+fn rows_q6k_one(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    planes := if load64(str_addr(xt)) == 768 * nb then 3 else 1
+    rows := r1 - r0
+    rb := 210 * nb
+    blk := alloc_raw(80, KIND_ATOMIC)
+    yq := list_addr(ys)
+    store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+    store64(blk + 8, str_addr(xt) + 16)
+    store64(blk + 24, nb)
+    store64(blk + 32, load64(list_addr(sx) + 16))
+    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    store64(blk + 48, 256 * nb)
+    store64(blk + 56, rb)
+    store64(blk + 72, if planes == 1 then load64(list_addr(cx) + 16) else 0)
+    mut done := 0
+    if rows >= 4 and rows4q_ok()
+        quads := rows / 4
+        # The kernel's scratch: per plane and group of 16 activations, 32 times their sum in four words (16 bytes).
+        store64(blk + 64, alloc_raw(256 * nb * planes + 64, KIND_ATOMIC))
+        store64(blk + 16, quads)
+        if planes == 3
+            vec_rows4q6_3(blk)
+        else
+            vec_rows4q6_1(blk)
+        done = 4 * quads
+    if done < rows
+        store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
+        store64(blk + 40, load64(yq + 16) + 8 * (load64(yq) + done))
+        store64(blk + 16, rows - done)
+        rows4q6_def(blk, planes)
+    store64(yq, load64(yq) + rows)
+
+## The fused kernels (assembled on x86-64 and ARM64, compiler/x64/kernels_rows4q6.ail and compiler/a64/kernels_rows4q6.ail;
+## these bodies are their definitions). The words of `blk`: 0 the weights of the first row, 8 the activations (plane `p` at
+## `+ p * blk[48]`), 16 the groups of four rows (for `rows4q6_def`, the rows), 24 `nb`, 32 `sx`, 40 the doubles out, 48 the
+## columns (`256 * nb`), 56 the bytes of a row (`210 * nb`), 64 the kernel's scratch, 72 `cx` (0: three planes). Rows are
+## stored in order, one double each.
+fn vec_rows4q6_1(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q6_def(blk, 1)
+
+fn vec_rows4q6_3(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q6_def(blk, 3)
+
+## `blk[16]` rows from `blk[0]`, each by `bq_run_at` a plane (the sums of `sums_q6_k`, type.bytes.25) and the fold.
+fn rows4q6_def(blk int, planes int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    cols := load64(blk + 48)
+    rb := load64(blk + 56)
+    cxd := load64(blk + 72)
+    sums := alloc_raw(384 * nb, KIND_ATOMIC)
+    for _r in 0..load64(blk + 16)
+        for p in 0..planes
+            bq_run_at(3, w, x + p * cols, nb, sums + 128 * nb * p)
+        mut acc := 0.0
+        for b in 0..nb
+            bp := w + 210 * b
+            d := rows_f16(bp + 208)
+            for i in 0..8
+                ga := 16 * b + 2 * i
+                sa := d * bq_i8(bp + 192 + 2 * i).to_float()
+                sb := d * bq_i8(bp + 193 + 2 * i).to_float()
+                if planes == 1
+                    va := load64(sums + 8 * ga).to_float()
+                    vb := load64(sums + 8 * ga + 8).to_float()
+                    acc = acc + sa * (loadf(sxd + 8 * ga) * va + loadf(cxd + 8 * ga))
+                    acc = acc + sb * (loadf(sxd + 8 * ga + 8) * vb + loadf(cxd + 8 * ga + 8))
+                else
+                    mut ia := 0
+                    mut ib := 0
+                    mut m := 1
+                    for p in 0..3
+                        ia += m * load64(sums + 128 * nb * p + 8 * ga)
+                        ib += m * load64(sums + 128 * nb * p + 8 * ga + 8)
+                        m *= 256
+                    acc = acc
+                        + (sa * loadf(sxd + 8 * ga) * ia.to_float() + sb * loadf(sxd + 8 * ga + 8) * ib.to_float())
+        storef(out, acc)
+        out += 8
+        w += rb

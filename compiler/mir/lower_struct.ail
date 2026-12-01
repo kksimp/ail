@@ -213,6 +213,7 @@ fn Lower.declare_struct_fields(mut self, prog ast.Program)
                 Ty.Unknown
             slots.push(Slot(name: fd.name, ty: t))
         structs[key] = slots
+        self.pack_struct(key, s, slots, prog)
 
 ## The slot of field `name` in struct `n`, or -1.
 fn Lower.slot_of(self, n str, name str) int
@@ -295,21 +296,20 @@ fn Lower.new_struct(mut self, n str, args List[ast.Arg], pos ast.Pos) Val?
                 vs[k] = new_table(slots[k].ty)
     own_groups(slots, vs)
     t := Ty.Struct(n)
-    obj := call("rt.obj_new", [konst(8 * slots.len(), Ty.Int), konst(OBJ_STRUCT, Ty.Int)], t)
-    for k in 0..vs.len()
-        self.store(obj, k, vs[k])
+    obj := self.init_struct(n, t, vs)
     check_invariants(n, obj, pos, "", pos)
     Val(id: obj, ty: t)
 
 ## The heap object kinds (native-abi.md §2).
 OBJ_STRUCT := 4
 
-fn Lower.load(mut self, obj int, k int, t Ty) int
+## Word `k` of object `obj`; `Lower.load` (lower_layout.ail) finds a field's.
+fn Lower.load_word(mut self, obj int, k int, t Ty) int
     mut i := inst(-1, "load", [obj])
     i.imm = 8 * k
     emit(i, t)
 
-fn Lower.store(mut self, obj int, k int, v int)
+fn Lower.store_word(mut self, obj int, k int, v int)
     mut i := inst(-1, "store", [obj, v])
     i.imm = 8 * k
     emit_void(i)
@@ -519,15 +519,18 @@ fn Lower.gen_copy(mut self, name str, t Ty)
             slots := structs[n]
             obj := call(
                 "rt.obj_new",
-                [konst(8 * slots.len(), Ty.Int), konst(OBJ_STRUCT, Ty.Int)],
+                [konst(8 * self.struct_words(n), Ty.Int), konst(OBJ_STRUCT, Ty.Int)],
                 t,
             )
-            for k in 0..slots.len()
-                st := slots[k].ty
-                mut v := self.load(x, k, st)
-                if needs_copy(st)
-                    v = self.copy_value(Val(id: v, ty: st))
-                self.store(obj, k, v)
+            if self.is_packed(n)
+                self.copy_fields_into(n, x, obj)
+            else
+                for k in 0..slots.len()
+                    st := slots[k].ty
+                    mut v := self.load(x, k, st)
+                    if needs_copy(st)
+                        v = self.copy_value(Val(id: v, ty: st))
+                    self.store(obj, k, v)
             finish(return_of(obj))
         Tuple(xs) =>
             obj := call("rt.obj_new", [konst(8 * xs.len(), Ty.Int), konst(OBJ_STRUCT, Ty.Int)], t)

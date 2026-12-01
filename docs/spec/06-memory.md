@@ -323,6 +323,58 @@ fn main()
     print(ran)                                # false
 ```
 
+**mem.layout.4** — [definitional] A struct of 17 or more fields with two or more `bool` fields keeps its `bool`s as
+bits of shared words, not a word each. Nothing a program observes changes: reads, writes, `mut` places, copies, `==`,
+text and map keys see the same fields. *(ADR 1454)*
+
+```ail rules=mem.layout.4
+struct Page
+    id int
+    a int
+    b int
+    c int
+    d int
+    e int
+    f int
+    g int
+    h int
+    i int
+    j int
+    k int
+    title str
+    dark bool
+    wide bool
+    loaded bool
+    cached bool
+
+fn main()
+    mut p := Page(
+        id: 1,
+        a: 2,
+        b: 3,
+        c: 4,
+        d: 5,
+        e: 6,
+        f: 7,
+        g: 8,
+        h: 9,
+        i: 10,
+        j: 11,
+        k: 12,
+        title: "t",
+        dark: true,
+        wide: false,
+        loaded: false,
+        cached: true,
+    )
+    q := p
+    p.wide = true
+    p.dark = false
+    print("{p.dark} {p.wide} {p.loaded} {p.cached}") # false true false true
+    print("{q.dark} {q.wide} {q.loaded} {q.cached}") # true false false true
+    print("{p == q} {p.title} {p.k}") # false t 12
+```
+
 **mem.gc.9** — A program can trade memory for collections. `AIL_GC_GOAL_MB` is the least
 number of megabytes allocated between two collections, and `AIL_GC_GROWTH` is the growth
 in percent of the live bytes (the bytes allowed between collections are the live bytes
