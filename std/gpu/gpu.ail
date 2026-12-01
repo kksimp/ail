@@ -331,6 +331,9 @@ pub struct Job
     pub n int
     ## Threads in a threadgroup; 0 is the widest the pipeline allows up to `n` (std.gpu.10).
     pub tg int = 0
+    ## The byte offset each buffer of `bufs` is bound at, in order (a list shorter than `bufs` binds the rest at 0): a job over
+    ## a slice of a big buffer. Offsets must be multiples of 256.
+    pub offs List[int] = []
 
 ## Encodes one dispatch of `p` into the compute encoder `enc`, after the dispatches already there (a serial encoder: a
 ## dispatch sees what the ones before it wrote, for the buffers `Device.buffer` makes, which Metal tracks).
@@ -568,7 +571,7 @@ fn Device.encode_with(self, jobs List[Job], cbuf int, slot Map[int, int], opts i
             nb := j.bufs.len()
             for i in 0..nb
                 ids.offset(i).write(j.bufs[i].obj)
-                offs.offset(i).write(0)
+                offs.offset(i).write(if i < j.offs.len() then j.offs[i] else 0)
             for k in 0..j.consts.len()
                 ids.offset(nb + k).write(cbuf)
                 offs.offset(nb + k).write(CONST_SLOT * slot[j.consts[k]])
