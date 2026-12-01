@@ -1,0 +1,106 @@
+## The timeline of one float-mode decode token on the device (half activations, 28 layers of a 1.5B shape). Mac only.
+##
+## `AIL_GPU_CHUNK_TIMING=1 AIL_GPU_TOKEN_TIMING=1 ./ail run tools/gpu/layer/timeline.ail [POS [REPS [OPTS]]]` prints raw lines
+## on standard error; `tools/gpu/layer/timeline.py` turns them into a CSV and a summary. Two phases for the encoding `OPTS`
+## (`Decoder.step_with`):
+##   A: `REPS` whole tokens as `step` runs them: the CPU intervals and, for each command buffer, when it was committed and when
+##      the device started and ended it. This gives the true idle gaps.
+##   B: `REPS` passes of the same jobs with one dispatch a command buffer, nothing waited for until the end: the device start
+##      and end of every dispatch. The gaps between command buffers are not the token's; the busy time of each dispatch is.
+## Made-up weights; the numbers of a pass in phase B are not a token's (the caches and the hidden state are reused).
+use std.gpu
+use std.gpu.token
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed * 2654435761 % 4294967296
+    for _i in 0..4096
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push((s / 65536 % 256).to_u8())
+    mut b := bytes.from_list(xs)
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+fn halves(n int, hi int) bytes
+    bytes.from_list([if i % 2 == 1 then hi.to_u8() else 0.to_u8() for i in 0..n * 2])
+
+fn mat(dev gpu.Device, rows int, cols int, group int, seed int) token.QMat ! gpu.GpuError
+    p := token.QPart(
+        rows: rows,
+        w: noise(rows * cols / 2, seed),
+        sc: halves(rows * cols / group, 0x28),
+        bi: halves(rows * cols / group, 0x90),
+        bias: [],
+    )
+    token.upload_qmat(dev, cols, [p])?
+
+fn cfg() token.TokenCfg
+    token.TokenCfg(
+        dim: 1536,
+        nh: 12,
+        nkv: 2,
+        hd: 128,
+        ffn: 8960,
+        layers: 28,
+        vocab: 151936,
+        group: 64,
+        maxn: 1024,
+        planes: -1,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 1000000.0,
+        mid: 7.5,
+    )
+
+fn input(i int, dim int) List[float]
+    [((i * 7 + k * 13) % 17).to_float() / 8.0 - 1.0 for k in 0..dim]
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    dev := gpu.open() else
+        print("no metal")
+        return
+    pos := if args.len() > 0 then args[0].to_int() else 255 else 255
+    reps := if args.len() > 1 then args[1].to_int() else 5 else 5
+    opts := if args.len() > 2 then args[2].to_int() else 0 else 0
+    c := cfg()
+    mut ls := List[token.TokenLayer]()
+    w := c.nkv * c.hd
+    ones := |n int| token.upload_f32(dev, [1.0 for _i in 0..n])
+    for l in 0..c.layers
+        ls.push(token.TokenLayer(
+            qkv: mat(dev, c.dim + 2 * w, c.dim, c.group, 10 * l + 1)?,
+            o: mat(dev, c.dim, c.dim, c.group, 10 * l + 2)?,
+            gu: mat(dev, 2 * c.ffn, c.dim, c.group, 10 * l + 3)?,
+            down: mat(dev, c.dim, c.ffn, c.group, 10 * l + 4)?,
+            ln1: ones(c.dim)?,
+            ln2: ones(c.dim)?,
+        ))
+    d := token.open_decoder(dev, c, ls, ones(c.dim)?, mat(dev, c.vocab, c.dim, c.group, 99)?)?
+    for p in 0..pos
+        d.step(input(p, c.dim), p)?
+    x := input(pos, c.dim)
+    d.step_with(x, pos, opts)?
+    io.eprint("TIMELINE device {dev.name()} pos {pos} opts {opts} reps {reps}")
+    for r in 0..reps
+        io.eprint("TIMELINE A {r} begin")
+        t0 := time.mono_ns()
+        d.step_with(x, pos, opts)?
+        io.eprint("TIMELINE A {r} end wall {(time.mono_ns() - t0).to_float() / 1000000.0:.3} ms")
+    plan := d.plan(pos)
+    mut singles := List[List[gpu.Job]]()
+    mut sizes := List[int]()
+    for ch in plan
+        sizes.push(ch.len())
+        for j in ch
+            singles.push([j])
+    io.eprint("TIMELINE plan chunks {sizes}")
+    dev.run_chunks_with(singles, opts)?
+    for r in 0..reps
+        io.eprint("TIMELINE B {r} begin")
+        t0 := time.mono_ns()
+        dev.run_chunks_with(singles, opts)?
+        io.eprint("TIMELINE B {r} end wall {(time.mono_ns() - t0).to_float() / 1000000.0:.3} ms")
+    io.eprint("TIMELINE done")
