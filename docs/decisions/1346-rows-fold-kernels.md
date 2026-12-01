@@ -1,6 +1,6 @@
 # 1346. `ys.rows_u4i8`, `rows_q4_0`, `rows_q8_0` and `rows_q4_k`: the finished float of a row from the block kernels
 
-- **Status:** Accepted (experimental in 0.3)
+- **Status:** Accepted (experimental in 0.3); amended by [ADR 1452](1452-rows-q4k-fused.md)
 - **Date:** 2026-11-29
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority (kksimp/ail#1698 item 1, #1687; ail-llm's ranked list, item 2)
 - **Topic:** 04 — Types

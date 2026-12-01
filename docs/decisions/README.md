@@ -1221,3 +1221,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1444](1444-clock-and-sleep-cost.md) | `time.mono_ns` without an environment scan; `sleep_ms` lends its worker (#2000, #1996) *(delegated)* | Accepted | 2026-12-01 |
 | [1445](1445-char-offset-memo.md) | Slicing a large non-ASCII string continues from the last offset found (#1985) *(delegated)* | Accepted | 2026-12-01 |
 | [1446](1446-vdso-clock.md) | The Linux clocks call the vDSO through `ffi_ccall` (#2000; extends 1444) *(delegated)* | Accepted | 2026-12-01 |
+| [1452](1452-rows-q4k-fused.md) | One-token `rows_q4_k`: sums and fold in one kernel, three raw digit planes accepted (amends 1346, type.bytes.33) *(delegated)* | Accepted | 2026-12-01 |
+| [1453](1453-rows-q6k.md) | `ys.rows_q6_k`: one token of Q6_K rows, sums and fold in one call (type.bytes.54) *(delegated)* | Accepted | 2026-12-01 |
