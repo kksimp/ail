@@ -194,14 +194,32 @@ pub fn open_decoder(
 fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res bool) gpu.Job
     groups := m.cols / self.cfg.group
     assert(groups <= 512, "std.gpu.47: a row of at most 512 groups")
+    s := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
+    mode := if self.cfg.planes == 1 then 1 else 0
+    if groups > 32 and (self.cfg.group == 64 or self.cfg.group == 32)
+        # Long rows: the SIMD-group product, the same bits (std.gpu.21; faster on the M2 for the down product).
+        js := self.k32.product_simd(
+            [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out],
+            m.rows,
+            groups,
+            mode,
+            m.cols / 2,
+            self.cfg.group / 2,
+            s,
+            1,
+            res,
+            has_res,
+        )
+        mut c2 := js.consts
+        c2[8] = self.cfg.sfmt
+        return gpu.Job(p: js.p, bufs: js.bufs, consts: c2, n: js.n, tg: js.tg)
     tpr := if groups <= 32 then 4 else 16
     rpt := (if groups <= 32 then 8 else 2).min(512 / groups).min(1024 / tpr).max(1)
-    s := decode.FoldScales(soff: 0, srow: groups, sgrp: 1, boff: 0, brow: groups, bgrp: 1)
     j := self.k32.product(
         [m.w, p.x0, p.x1, p.x2, m.sc, m.bi, p.sx, p.cx, p.xs, out],
         m.rows,
         groups,
-        if self.cfg.planes == 1 then 1 else 0,
+        mode,
         m.cols / 2,
         self.cfg.group / 2,
         s,

@@ -140,7 +140,7 @@ pub struct Kernels32
     ## `product` compiled for 32, 64, 128, 256 and 512 terms of threadgroup memory.
     pub product_ps List[gpu.Pipeline]
     ## The library of the SIMD-group products (`product32s_s{S}_d{DOT}_w{GW}`, tools/gpu/msl/prod32s.h), and the
-    ## token's choice compiled: 4 lanes a group, for groups of 64 columns then of 32 (`product_simd`).
+    ## token's choice compiled: 2 lanes a group, for groups of 64 columns then of 32 (`product_simd`).
     pub simd_lib gpu.Library
     pub simd_ps List[gpu.Pipeline]
 
@@ -167,8 +167,8 @@ pub fn open32(dev gpu.Device) Kernels32 ! gpu.GpuError
         ],
         simd_lib: lib,
         simd_ps: [
-            lib.pipeline(dev, "product32s_s4_d0_w8")?,
-            lib.pipeline(dev, "product32s_s4_d0_w4")?,
+            lib.pipeline(dev, "product32s_s2_d0_w8")?,
+            lib.pipeline(dev, "product32s_s2_d0_w4")?,
         ],
     )
 
@@ -644,9 +644,10 @@ pub fn Kernels32.product(
         tg: rpt * tpr,
     )
 
-## `Kernels32.product` with one SIMD group of 32 threads a row, 4 lanes a group, `sg` SIMD groups a threadgroup (std.gpu.21,
+## `Kernels32.product` with one SIMD group of 32 threads a row, 2 lanes a group, `sg` SIMD groups a threadgroup (std.gpu.21,
 ## tools/gpu/msl/prod32s.h): the same buffers and the same bits, with no threadgroup memory and no barrier. A group is
-## 32 or 16 bytes (`gb`) and a row at most 256 groups.
+## 32 or 16 bytes (`gb`) and a row at most 512 groups. On the M2 it is the faster product for rows of more than 32 groups
+## (the 140 of the 1.5B model's down product: 0.172 against 0.216 ms in one digit, 0.356 against 0.406 in three).
 pub fn Kernels32.product_simd(
     self,
     bufs List[gpu.Buffer],
@@ -666,8 +667,8 @@ pub fn Kernels32.product_simd(
         "std.gpu.21: the SIMD-group product takes groups of 64 or 32 columns",
     )
     assert(
-        rb % 16 == 0 and groups > 0 and groups <= 256,
-        "std.gpu.21: rb is a multiple of 16 and a row has 1 to 256 groups",
+        rb % 16 == 0 and groups > 0 and groups <= 512,
+        "std.gpu.21: rb is a multiple of 16 and a row has 1 to 512 groups",
     )
     assert(sg > 0 and sg <= 32, "std.gpu.21: 1 to 32 SIMD groups a threadgroup")
     gpu.Job(
