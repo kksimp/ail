@@ -49,3 +49,27 @@ fn vec_sum_u8(p int, n int) int
     for i in 0..n
         acc = acc + load8(p + i)
     acc
+
+## The sum of `lo(w[wo + k]) * i8(x[xo + k]) + hi(w[wo + k]) * i8(x[xo + h + k])` for `k < n` (in range, checked by the
+## caller): `bytes_dot4` with the second half `h` bytes on, any `h` that keeps the reads in range. Whole sixteens go to the
+## kernel of `dot_u4i8` in runs of at most 2^20 bytes; the rest is added here.
+fn bytes_dot4h(w str, wo int, x str, xo int, n int, h int) int
+    p := str_addr(w) + 16 + wo
+    q := str_addr(x) + 16 + xo
+    mut acc := 0
+    mut i := 0
+    while n - i >= 16
+        mut c := n - i
+        if c > 1048576
+            c = 1048576
+        c = c / 16 * 16
+        acc = acc + dot_u4i8_k(p + i, q + i, c, h)
+        i = i + c
+    for k in i..n
+        b := load8(p + k)
+        lo := load8(q + k)
+        hi := load8(q + h + k)
+        acc = acc
+            + (b & 15) * (if lo < 128 then lo else lo - 256)
+            + (b >> 4) * (if hi < 128 then hi else hi - 256)
+    acc
