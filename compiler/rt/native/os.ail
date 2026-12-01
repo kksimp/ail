@@ -38,6 +38,9 @@ OS_TS := 65040
 OS_NOSTUB := 65056
 # The last character offset `str_char_off` found (six words), after the status words.
 OS_STRMEMO := 65072
+# The vDSO `clock_gettime` of this thread (0 not looked up, 1 none) and the frame for calling it (27 words, ffi_struct.ail).
+OS_VDSO := 65120
+OS_VFRAME := 65136
 OS_PATH_MAX := 4095
 OS_IN_SIZE := 65536
 
@@ -732,8 +735,124 @@ fn time_now_ms() int
         # `gettimeofday`: seconds, then microseconds in 32 bits.
         syscall(116, ts, 0, 0, 0, 0, 0)
         return load64(ts) * 1000 + load64(ts + 8).bit_and(4294967295) / 1000
-    syscall(os_pick(228, 113, 0), 0, ts, 0, 0, 0, 0)
+    clock_get(0, ts)
     load64(ts) * 1000 + load64(ts + 8) / 1000000
+
+# ---- the Linux vDSO clock (ADR 1446) ----
+
+## The address of the vDSO image the kernel mapped (`AT_SYSINFO_EHDR` of the auxiliary vector, which follows
+## the environment's end), 0 when there is none.
+fn vdso_base() int
+    mut e := os_envp()
+    while load64(e) != 0
+        e += 8
+    e += 8
+    while load64(e) != 0
+        if load64(e) == 33
+            return load64(e + 8)
+        e += 16
+    0
+
+## Whether the C string at `a` is the name `want` (a string) and ends there.
+fn vdso_name_is(a int, want str) bool
+    q := str_addr(want)
+    n := load64(q)
+    mut i := 0
+    while i < n
+        if load8(a + i) != load8(q + 16 + i)
+            return false
+        i += 1
+    load8(a + n) == 0
+
+## The address of `clock_gettime` in the vDSO image at `base`, or 0: reads the program headers for the load
+## bias and the dynamic section, takes the symbol table as ending where the string table begins, and looks
+## for the kernel's name for it (`__vdso_clock_gettime` on x86-64, `__kernel_clock_gettime` on ARM64).
+## Every read is inside the image the kernel mapped; anything unexpected gives 0 and the system call is used.
+fn vdso_find(base int) int
+    if base == 0 or load64(base).bit_and(4294967295) != 1179403647
+        return 0
+    phoff := load64(base + 32)
+    phsz := load8(base + 54) + load8(base + 55) * 256
+    phn := load8(base + 56) + load8(base + 57) * 256
+    if phn > 16 or phsz != 56
+        return 0
+    mut bias := 0
+    mut dyn := 0
+    mut have_load := false
+    for k in 0..phn
+        ph := base + phoff + k * 56
+        t := load64(ph).bit_and(4294967295)
+        if t == 1 and not have_load
+            have_load = true
+            bias = base + load64(ph + 8) - load64(ph + 16)
+        elif t == 2
+            dyn = load64(ph + 16)
+    if not have_load or dyn == 0
+        return 0
+    mut strtab := 0
+    mut symtab := 0
+    mut d := dyn + bias
+    mut guard := 0
+    while load64(d) != 0 and guard < 64
+        tag := load64(d)
+        if tag == 5
+            strtab = load64(d + 8)
+        elif tag == 6
+            symtab = load64(d + 8)
+        d += 16
+        guard += 1
+    # A vDSO may list these as offsets or as addresses already relocated; both lie in the image.
+    if strtab < base + 1
+        strtab += bias
+    if symtab < base + 1
+        symtab += bias
+    if symtab == 0 or strtab <= symtab or strtab - symtab > 24 * 512
+        return 0
+    want := if target() == 0 then "__vdso_clock_gettime" else "__kernel_clock_gettime"
+    n := (strtab - symtab) / 24
+    for i in 0..n
+        sym := symtab + 24 * i
+        if load8(sym + 6) + load8(sym + 7) != 0 and load64(sym + 8) != 0
+            if vdso_name_is(strtab + load64(sym).bit_and(4294967295), want)
+                return load64(sym + 8) + bias
+    0
+
+## `clock_gettime(id, ts)` on Linux: through the vDSO when this thread has found it (no system call, ~25 ns),
+## else the system call. The first use per thread looks the symbol up and checks one vDSO answer against the
+## system call's; a difference of more than a second, or a failure, keeps the system call from then on.
+fn clock_get(id int, ts int)
+    cell := os_scratch(OS_VDSO)
+    mut f := load64(cell)
+    if f == 0
+        f = vdso_find(vdso_base())
+        if f == 0
+            f = 1
+        store64(cell, f)
+        if f > 1
+            fr := os_scratch(OS_VFRAME)
+            store64(fr, f)
+            store64(fr + 8 * FW_INT, id)
+            store64(fr + 8 * FW_INT + 8, ts)
+            store64(fr + 8 * FW_AL, 0)
+            store64(fr + 8 * FW_NST, 0)
+            ffi_ccall(fr)
+            got := load64(ts)
+            syscall(os_pick(228, 113, 0), id, ts, 0, 0, 0, 0)
+            diff := got - load64(ts)
+            if load64(fr + 8 * FW_RI).bit_and(4294967295) != 0 or diff > 1 or diff < -1
+                store64(cell, 1)
+            return
+    if f > 1
+        fr := os_scratch(OS_VFRAME)
+        store64(fr, f)
+        store64(fr + 8 * FW_INT, id)
+        store64(fr + 8 * FW_INT + 8, ts)
+        store64(fr + 8 * FW_AL, 0)
+        store64(fr + 8 * FW_NST, 0)
+        ffi_ccall(fr)
+        if load64(fr + 8 * FW_RI).bit_and(4294967295) == 0
+            return
+    syscall(os_pick(228, 113, 0), id, ts, 0, 0, 0, 0)
 
 ## The monotonic clock (std.time.3), and the one deadlines use: nanoseconds
 ## from `CLOCK_MONOTONIC` on Linux, `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` of
@@ -746,7 +865,7 @@ fn time_mono_ns() int
         return import_call("_clock_gettime_nsec_np", 8, 0, 0, 0)
     # This thread's scratch area: no allocation per call.
     ts := os_scratch(OS_TS)
-    syscall(os_pick(228, 113, 0), 1, ts, 0, 0, 0, 0)
+    clock_get(1, ts)
     load64(ts) * 1000000000 + load64(ts + 8)
 
 ## The same clock in milliseconds.
