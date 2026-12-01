@@ -208,7 +208,10 @@ copied):
 +8   ...  fields  one 8-byte slot per field of the variant, in order
 ```
 
-A variant without fields of such an enum is one shared object per program,
+A variant field that is a struct of 1 to 8 slots, all numbers or texts, is stored in
+the object in place of the pointer: its slots follow one after another, and a later field's
+word moves up (mem.layout.2, ADR 1424). A pattern binding of such a field is the address
+inside the object. A variant without fields of such an enum is one shared object per program,
 built by the generated `init.enums` into a program global before `main`
 runs; program globals (computed constants, ADR 0604) follow the runtime's
 first `RT_GLOBALS` (16) slots, and the image's global area is sized from the

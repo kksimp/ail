@@ -233,6 +233,33 @@ fn main()
     print("{names.len()} {names[1999]}")   # 2000 name 1999
 ```
 
+**mem.layout.2** — [definitional] A variant field whose type is a struct of one to eight fields, each a number or
+a text, is kept in the enum value itself, not as a separate value. Nothing a program observes changes: a field read
+from a variant is a value that is copied when stored, as before, and `==`, ordering, text, map keys and patterns see the
+same fields. *(ADR 1424)*
+
+```ail rules=mem.layout.2
+struct Pos
+    line int
+    col int
+
+enum Node
+    Num(pos Pos, v int)
+    Pair(l Pos, r Pos)
+
+fn main()
+    p := Pos(line: 3, col: 4)
+    n := Node.Num(p, 7)
+    q := Node.Pair(l: p, r: Pos(line: 5, col: 6))
+    match n
+        Num(pos, v) => print("{pos.line} {pos.col} {v}")   # 3 4 7
+        _ => print("no")
+    match q
+        Pair(l, r) => print("{l.col} {r.line}")           # 4 5
+        _ => print("no")
+    print(n == Node.Num(Pos(line: 3, col: 4), 7))          # true
+```
+
 **mem.gc.8** — `std.gc` gives a program a say in when the collector runs and a view of
 what it cost. `gc.hint() bool` is "now is a cheap moment": when at least half of the
 bytes the heap goal allows have been allocated since the last collection it collects now
