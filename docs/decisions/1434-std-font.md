@@ -4,7 +4,7 @@
 - **Date:** 2026-12-01
 - **Decided by:** AI (delegated, ADR 0076), requested by the designer through the coordinator
 - **Topic:** 17 — Standard library
-- **Rules:** std.font.1 to std.font.10, std.app.38
+- **Rules:** std.font.1 to std.font.11
 - **Issue:** #1813 (std.font), the module under #1751 (headless text measuring)
 
 ## Context
@@ -29,10 +29,13 @@ on, for the TrueType, legacy `kern`, TTC, CFF-metrics and variable (`set_variati
 
 ## Amendment: headless measuring (#1751)
 
-`app.measure_runs(fonts, runs)` (std.app.38) gives the widths of `Measure` runs from `std.font` with no host:
-the same shape `App.measured` takes, so a test or a headless render lays out on the file's own advances.
-A host shapes, so its widths can differ; a font missing from the map measures -1.0 rather than a guess.
-A `app.register_font` that measures later is not added: `Op.Font` already takes the bytes (std.app.3).
+`font.measure_runs(names, files, runs)` (std.font.11) gives the widths of `std.app` `Measure` runs from font files with
+no host: the same shape `App.measured` takes, so a test or a headless render lays out on the file's own advances. A host
+shapes, so its widths can differ; a font missing from `names`, or not a font, measures -1.0 rather than a guess. It
+lives in `std.font`, not `std.app`: the compiler is built by the published seed, which does not know `std.font`, so
+`std.app` (which the compiler uses) cannot import it until a seed has it; the lists are parallel `List[str]` and
+`List[bytes]` because a `Map` or `List` of `Font` structs as a parameter is outside the seed's native subset. A
+`register_font` is not added: `Op.Font` already takes the bytes (std.app.3). Rule std.app.38, reserved for this, is unused.
 
 ## Rejected alternatives
 
