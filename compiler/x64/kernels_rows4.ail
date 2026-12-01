@@ -19,6 +19,12 @@
 ## the scales of the next batch.
 use codegen
 
+## How far ahead the fused and lanes kernels prefetch each of the four rows' weights, in bytes (`PF_AHEAD` is 4 K). A 1.5B
+## 4-bit model on a 4-core x86-64 box, 16 K against 4 K: one-token decode about 12% faster at one thread and up to 10% at
+## four; a 46-token prompt (lanes) at one thread 4 to 12% slower, an 805-token one at four level (ADR 1439). ARM64 keeps
+## none here (ADR 1388): on an M2 it sped decode 2 to 5% and slowed prompts 17 to 20%.
+R4_PF := 16384
+
 pub fn is_rows4_kernel(name str) bool
     name == "rt.vec_rows4_h1"
         or name == "rt.vec_rows4_h3"
@@ -131,7 +137,7 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     xps := [RCX, RBX, F15]
     for r in 0..4
         wm := if r == 0 then at(RSI, 0) else at_index(RSI, [R8, R9, R10][r - 1], 1, 0)
-        pm := if r == 0 then at(RSI, PF_AHEAD) else at_index(RSI, [R8, R9, R10][r - 1], 1, PF_AHEAD)
+        pm := if r == 0 then at(RSI, R4_PF) else at_index(RSI, [R8, R9, R10][r - 1], 1, R4_PF)
         a.prefetch(pm, 1)
         a.vmovdqu_rm(1, 12, wm)
         a.vpsrlw_ri(1, 13, 12, 4)
@@ -332,7 +338,7 @@ fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
     bc := if inreg then nacc + y else nacc
     for r in 0..4
         wm := if r == 0 then at(RSI, 0) else at_index(RSI, [R8, R9, R10][r - 1], 1, 0)
-        pm := if r == 0 then at(RSI, PF_AHEAD) else at_index(RSI, [R8, R9, R10][r - 1], 1, PF_AHEAD)
+        pm := if r == 0 then at(RSI, R4_PF) else at_index(RSI, [R8, R9, R10][r - 1], 1, R4_PF)
         a.prefetch(pm, 1)
         a.vmovdqu_rm(1, bc, wm)
         a.vpsrlw_ri(1, bc + 1, bc, 4)
