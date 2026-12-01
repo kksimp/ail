@@ -426,7 +426,7 @@ cache, not in the program's heap, so the system can drop them under pressure. Th
 bytes, or the call fails with kind `other`: a view past the end of its file would fault. To grow a cache, extend
 the file with `write_at`, map again with the larger `len` and `fs.unmap` (`std.fs.44`) the old view; no bytes are
 copied. A file made shorter while it is mapped faults when the missing part is read, as in any program that maps a
-file. On Windows `map_shared` maps a private view like `fs.map`. *(ADR 1400)*
+file. On Windows the view is a read-only view of the file's own mapping (`FILE_MAP_READ` over `PAGE_READONLY`), which the system keeps coherent with `WriteFile`, so writes show through as on the other systems (checked on ail-win, kksimp/ail#1951). *(ADR 1400)*
 
 ```ail norun rules=std.fs.56
 use std.fs

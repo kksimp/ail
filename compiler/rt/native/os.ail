@@ -1326,6 +1326,13 @@ fn os_is_real_dir(path str) bool
     p := os_cstr(OS_PATH_B, path)
     if p == 0
         return false
+    if target() == 3
+        # Windows has no O_NOFOLLOW: a directory that is not a reparse point (link or junction).
+        w := os_scratch(OS_WIN_A)
+        if not win_wide(w, WIN_PATH_UNITS, p)
+            return false
+        a := win_attrs(w)
+        return a >= 0 and a.bit_and(16) != 0 and a.bit_and(1024) == 0
     flags := os_pick(196608, 49152, 1048832)
     fd := os_open(p, flags, 0)
     if fd < 0
@@ -1804,7 +1811,7 @@ fn fs_map(path str, at str) str
 ## `fs.map_shared(path, len)` (std.fs.56, ADR 1400): the first `len` bytes of the file as a view whose pages are
 ## the file's own (`MAP_SHARED`, read-only), so what another process or `fs.write_at` writes shows through. The
 ## file must hold at least `len` bytes (reading past the end of a mapped file would fault): shorter files fail
-## with kind `other`. `len` of 0 or less is the whole file. Windows maps a private view as `fs.map` does.
+## with kind `other`. `len` of 0 or less is the whole file. On Windows the read-only view of the file mapping is coherent with writes, so it shows them too (#1951).
 fn fs_map_shared(path str, len int, at str) str
     fs_map_with(path, at, 1, len)
 
