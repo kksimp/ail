@@ -98,6 +98,27 @@ fn sys_mmap_lazy(n int) int
     flags := if t == 2 then 4098 else 16418
     syscall(k, 0, n, 3, flags, -1, 0)
 
+## `sys_mmap_lazy` below the main stack's limit (macOS, where the system may place a large mapping
+## above the main stack): the stack check compares against one limit, so a worker's stack must lie
+## below it (err.trap.1, #1741). Gives the mapping the system chose when no hint works.
+fn sys_mmap_stacks(n int) int
+    lim := load64(global(STACK_LIMIT))
+    raw := sys_mmap_lazy(n)
+    if target() != 2 or lim == 0 or raw < 0 or raw + n <= lim
+        return raw
+    mut hint := (lim - n) / STACK_SZ * STACK_SZ
+    mut tries := 0
+    while tries < 8 and hint > 4294967296
+        got := syscall(197, hint, n, 3, 4098, -1, 0)
+        if got >= 0 and got + n <= lim
+            syscall(73, raw, n, 0, 0, 0, 0)
+            return got
+        if got >= 0
+            syscall(73, got, n, 0, 0, 0, 0)
+        hint -= n
+        tries += 1
+    raw
+
 # ---- locks and threads (ADR 0599, 0600) ----
 
 ## macOS has no futex: `__ulock_wait` and `__ulock_wake` of libSystem do the
