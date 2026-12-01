@@ -1,0 +1,679 @@
+## std.neural (spec std.neural.1-20, ADR 1451, experimental): the Apple Neural Engine through Core ML, written in AIL.
+## Apple gives no public interface to the Neural Engine itself; the only way in is Core ML, which runs a compiled
+## model on the compute units a program allows. This module has two halves:
+##
+## - `Program` writes a Core ML model (an ML program: a MIL program in protobuf, with its weights in one blob file) as
+##   an `.mlpackage` directory, from AIL, on any host. Weights are half precision or 4- and 8-bit blockwise quantized
+##   (macOS 15), or 4-bit palettized.
+## - `compile`, `load` and `Model.run` compile the package, load it for a set of compute units and run it, on macOS,
+##   through the Objective-C runtime as `std.gpu` does. A model's inputs and outputs are buffers it keeps: `run`
+##   reads and writes them in place, so a call allocates nothing.
+##
+## Core ML decides which unit runs each op; `Units.NeuralEngine` only allows the CPU and the Neural Engine. Results are
+## half precision and are not the CPU's bits. Elsewhere than macOS, `load` and `compile` fail with `NeuralError`.
+##
+##     mut p := neural.program()
+##     x := p.input("x", [1, 1536, 1, 1])
+##     w := p.weight_f16(fp16_bytes, [8960, 1536, 1, 1])
+##     p.output("y", p.conv(x, w))
+##     p.save("up.mlpackage")?
+##     m := neural.load("up.mlpackage", neural.Units.NeuralEngine)?
+##     m.input(0).write(xs)
+##     m.run()?
+##     ys := m.output(0).read()
+use std.mem
+use std.fs
+use std.protobuf
+use std.file
+
+extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int, e int, f int) int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
+extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPush() int
+extern c "/usr/lib/libobjc.A.dylib" fn objc_autoreleasePoolPop(pool int)
+extern c "/usr/lib/libSystem.B.dylib" fn dlopen(path *u8, mode i32) int
+extern c "/usr/lib/libSystem.B.dylib" fn posix_memalign(out *int, align int, size int) i32
+extern c "/usr/lib/libSystem.B.dylib" fn free(p int)
+
+## Why a model could not be written, compiled, loaded or run (std.neural.1).
+pub error struct NeuralError "{self.why}"
+    pub why str
+
+## The element type of a tensor (std.neural.2).
+pub enum DType
+    ## IEEE half precision, the Neural Engine's own type.
+    F16
+    ## IEEE single precision.
+    F32
+
+## The compute units Core ML may use (std.neural.10).
+pub enum Units
+    ## The CPU only.
+    Cpu
+    ## The CPU and the GPU.
+    Gpu
+    ## The CPU and the Neural Engine (`MLComputeUnitsCPUAndNeuralEngine`).
+    NeuralEngine
+    ## Every unit; Core ML picks.
+    All
+
+## A value of a program under construction: its name, shape and element type (std.neural.2).
+pub struct Val
+    pub name str
+    pub shape List[int]
+    pub dt DType
+
+## A Core ML ML program under construction (std.neural.2). Every method that adds an op returns the op's result;
+## the program is written out by `save`.
+pub struct Program
+    target int
+    inputs List[Val]
+    ops List[protobuf.Message]
+    outputs List[Val]
+    blobs List[bytes]
+    blob_end int
+    nblobs int
+    next int
+
+## A new, empty program for macOS 15 and later (Core ML opset `CoreML8`), the first with blockwise quantized weights
+## (std.neural.2).
+pub fn program() Program
+    Program(target: 15, inputs: [], ops: [], outputs: [], blobs: [], blob_end: 64, nblobs: 0, next: 0)
+
+## A new, empty program for an older macOS: 13 or 14 (opsets `CoreML6` and `CoreML7`), which take half-precision
+## weights only. Any other `macos` traps (std.neural.2).
+pub fn program_for(macos int) Program
+    if macos < 13 or macos > 15
+        unreachable("std.neural.2: program_for takes macOS 13, 14 or 15")
+    mut p := program()
+    p.target = macos
+    p
+
+fn dtype_code(dt DType) int
+    match dt
+        DType.F16 => 10
+        DType.F32 => 11
+
+fn dtype_size(dt DType) int
+    match dt
+        DType.F16 => 2
+        DType.F32 => 4
+
+fn count_of(shape List[int]) int
+    mut n := 1
+    for d in shape
+        n *= d
+    n
+
+fn tensor_type(code int, shape List[int]) protobuf.Message
+    mut t := protobuf.new_message()
+    t.add_varint(1, code)
+    t.add_varint(2, shape.len())
+    for d in shape
+        mut c := protobuf.new_message()
+        c.add_varint(1, d)
+        mut dim := protobuf.new_message()
+        dim.add_message(1, c)
+        t.add_message(3, dim)
+    mut vt := protobuf.new_message()
+    vt.add_message(1, t)
+    vt
+
+fn named(name str, code int, shape List[int]) protobuf.Message
+    mut nv := protobuf.new_message()
+    nv.add_str(1, name)
+    nv.add_message(2, tensor_type(code, shape))
+    nv
+
+## An immediate value: `tv` is a TensorValue whose one field is already set.
+fn immediate(code int, shape List[int], tv protobuf.Message) protobuf.Message
+    mut iv := protobuf.new_message()
+    iv.add_message(1, tv)
+    mut v := protobuf.new_message()
+    v.add_message(2, tensor_type(code, shape))
+    v.add_message(3, iv)
+    v
+
+fn imm_str(s str) protobuf.Message
+    mut r := protobuf.new_message()
+    r.add_str(1, s)
+    mut tv := protobuf.new_message()
+    tv.add_message(4, r)
+    immediate(2, [], tv)
+
+fn imm_ints(xs List[int], scalar bool) protobuf.Message
+    mut r := protobuf.new_message()
+    r.add_packed_ints(1, xs)
+    mut tv := protobuf.new_message()
+    tv.add_message(2, r)
+    immediate(23, if scalar then [] else [xs.len()], tv)
+
+fn imm_bools(xs List[bool], scalar bool) protobuf.Message
+    mut r := protobuf.new_message()
+    r.add_packed_ints(1, [if b then 1 else 0 for b in xs])
+    mut tv := protobuf.new_message()
+    tv.add_message(3, r)
+    immediate(1, if scalar then [] else [xs.len()], tv)
+
+fn blob_value(code int, shape List[int], offset int) protobuf.Message
+    mut bf := protobuf.new_message()
+    bf.add_str(1, "@model_path/weights/weight.bin")
+    bf.add_varint(2, offset)
+    mut v := protobuf.new_message()
+    v.add_message(2, tensor_type(code, shape))
+    v.add_message(5, bf)
+    v
+
+fn Program.fresh(mut self, stem str) str
+    self.next += 1
+    "{stem}_{self.next}"
+
+## One op: `kind`, its inputs as (parameter, value names), its one output, and its attributes besides `name`.
+fn Program.emit(mut self, kind str, args List[(str, List[str])], out Val, attrs List[(str, protobuf.Message)])
+    mut op := protobuf.new_message()
+    op.add_str(1, kind)
+    for kv in args
+        key, names := kv
+        mut arg := protobuf.new_message()
+        for n in names
+            mut b := protobuf.new_message()
+            b.add_str(1, n)
+            arg.add_message(1, b)
+        mut e := protobuf.new_message()
+        e.add_str(1, key)
+        e.add_message(2, arg)
+        op.add_message(2, e)
+    op.add_message(3, named(out.name, dtype_code(out.dt), out.shape))
+    mut ne := protobuf.new_message()
+    ne.add_str(1, "name")
+    ne.add_message(2, imm_str(out.name))
+    op.add_message(5, ne)
+    for kv in attrs
+        key, v := kv
+        mut e := protobuf.new_message()
+        e.add_str(1, key)
+        e.add_message(2, v)
+        op.add_message(5, e)
+    self.ops.push(op)
+
+## A `const` op holding `v`; its name.
+fn Program.konst(mut self, stem str, code int, shape List[int], v protobuf.Message) str
+    name := self.fresh(stem)
+    mut op := protobuf.new_message()
+    op.add_str(1, "const")
+    op.add_message(3, named(name, code, shape))
+    mut ne := protobuf.new_message()
+    ne.add_str(1, "name")
+    ne.add_message(2, imm_str(name))
+    op.add_message(5, ne)
+    mut ve := protobuf.new_message()
+    ve.add_str(1, "val")
+    ve.add_message(2, v)
+    op.add_message(5, ve)
+    self.ops.push(op)
+    name
+
+fn Program.ints(mut self, stem str, xs List[int]) str
+    self.konst(stem, 23, [xs.len()], imm_ints(xs, false))
+
+fn Program.int1(mut self, stem str, x int) str
+    self.konst(stem, 23, [], imm_ints([x], true))
+
+fn Program.bool1(mut self, stem str, b bool) str
+    self.konst(stem, 1, [], imm_bools([b], true))
+
+fn Program.text(mut self, stem str, s str) str
+    self.konst(stem, 2, [], imm_str(s))
+
+## Appends `data` to the weight file as one blob of the blob format's type `blob_type`; the offset of its header.
+fn Program.blob(mut self, blob_type int, data bytes) int
+    at := self.blob_end
+    mut h := List[u8]()
+    h.push_u32_le(3735928559)
+    h.push_u32_le(blob_type)
+    h.push_u64_le(data.len().to_u64())
+    h.push_u64_le((at + 64).to_u64())
+    while h.len() < 64
+        h.push(0.to_u8())
+    self.blobs.push(bytes.from_list(h))
+    self.blobs.push(data)
+    pad := (64 - data.len() % 64) % 64
+    if pad > 0
+        self.blobs.push(bytes.from_list([0.to_u8() for _ in 0..pad]))
+    self.blob_end = at + 64 + data.len() + pad
+    self.nblobs += 1
+    at
+
+fn Program.check_shape(self, what str, shape List[int])
+    for d in shape
+        if d <= 0
+            unreachable("std.neural.3: {what}: every dimension must be positive, got {shape}")
+
+## The program's input `name`: a tensor of `shape` in half precision (std.neural.3).
+pub fn Program.input(mut self, name str, shape List[int]) Val
+    self.input_of(name, shape, DType.F16)
+
+## The program's input `name`: a tensor of `shape` and element type `dt` (std.neural.3).
+pub fn Program.input_of(mut self, name str, shape List[int], dt DType) Val
+    self.check_shape("input {name}", shape)
+    v := Val(name: name, shape: shape, dt: dt)
+    self.inputs.push(v)
+    v
+
+## A half-precision weight of `shape` from `data`, its elements as little-endian `f16` in row-major order
+## (`List[u8].push_f16_le`). Traps unless `data` holds exactly the shape's elements (std.neural.4).
+pub fn Program.weight_f16(mut self, data bytes, shape List[int]) Val
+    self.check_shape("weight", shape)
+    if data.len() != 2 * count_of(shape)
+        unreachable("std.neural.4: weight_f16 of {shape} needs {2 * count_of(shape)} bytes, got {data.len()}")
+    at := self.blob(1, data)
+    name := self.konst("w", 10, shape, blob_value(10, shape, at))
+    Val(name: name, shape: shape, dt: DType.F16)
+
+## The shape of the per-block tables of a weight of `shape` cut in `blocks` (elements a block along each axis).
+fn block_shape(rule str, shape List[int], blocks List[int]) List[int]
+    if blocks.len() != shape.len()
+        unreachable("{rule}: blocks {blocks} need one size per dimension of {shape}")
+    mut out := List[int]()
+    for i in 0..shape.len()
+        if blocks[i] <= 0 or shape[i] % blocks[i] != 0
+            unreachable("{rule}: block {blocks[i]} does not divide dimension {i} of {shape}")
+        out.push(shape[i] / blocks[i])
+    out
+
+## A weight of `shape` stored as `bits`-bit integers (4 or 8, `signed` or not), cut in blocks of `blocks[i]` elements
+## along axis `i`; an element of block `b` is `scale[b] * (q - offset[b])`, in half precision. `data` holds the
+## integers in row-major order, two 4-bit ones a byte with the first in the low nibble; `scales` and `offsets` hold one
+## little-endian `f16` per block, blocks in row-major order (`offsets` may be empty: no offset). macOS 15 programs
+## only. Core ML runs products of these weights on the CPU, not the Neural Engine; `weight_palette` is the Neural
+## Engine's form (std.neural.5).
+pub fn Program.weight_blockwise(
+    mut self,
+    data bytes,
+    bits int,
+    signed bool,
+    scales bytes,
+    offsets bytes,
+    shape List[int],
+    blocks List[int],
+) Val
+    self.check_shape("weight", shape)
+    if self.target < 15
+        unreachable("std.neural.5: blockwise weights need a macOS 15 program")
+    if bits != 4 and bits != 8
+        unreachable("std.neural.5: blockwise weights are 4 or 8 bits, got {bits}")
+    n := count_of(shape)
+    if data.len() * 8 != n * bits
+        unreachable("std.neural.5: {n} {bits}-bit values need {n * bits / 8} bytes, got {data.len()}")
+    sshape := block_shape("std.neural.5", shape, blocks)
+    nb := count_of(sshape)
+    if scales.len() != 2 * nb or (offsets.len() != 0 and offsets.len() != 2 * nb)
+        unreachable("std.neural.5: {nb} blocks need {2 * nb} bytes of scales and of offsets")
+    code := if bits == 4 then (if signed then 25 else 35) else (if signed then 21 else 31)
+    btype := if bits == 4 then (if signed then 8 else 11) else (if signed then 4 else 3)
+    dn := self.konst("q", code, shape, blob_value(code, shape, self.blob(btype, data)))
+    sn := self.konst("scale", 10, sshape, blob_value(10, sshape, self.blob(1, scales)))
+    mut args := [("data", [dn]), ("scale", [sn])]
+    if offsets.len() != 0
+        on := self.konst("offset", 10, sshape, blob_value(10, sshape, self.blob(1, offsets)))
+        args.push(("offset", [on]))
+    out := Val(name: self.fresh("wq"), shape: shape, dt: DType.F16)
+    self.emit("constexpr_blockwise_shift_scale", args, out, [])
+    out
+
+## A palettized weight of `shape`: each element is a `bits`-bit index (1, 2, 4 or 8) into a table of `2 ** bits`
+## half-precision values, and the elements of one block (`blocks[i]` elements along axis `i`) share one table.
+## `indices` packs the indices in row-major order, the first in the lowest bits of a byte; `tables` holds one table
+## per block, blocks in row-major order, each `2 ** bits` little-endian `f16`. A 4-bit weight with blocks
+## `[1, 32, 1, 1]` holds a llama.cpp `Q4_0`, `Q4_1` or `Q4_K` block exactly, up to `f16` rounding of its values.
+## macOS 15 programs only. The form the Neural Engine reads fastest (std.neural.6).
+pub fn Program.weight_palette(mut self, indices bytes, bits int, tables bytes, shape List[int], blocks List[int]) Val
+    self.check_shape("weight", shape)
+    if self.target < 15
+        unreachable("std.neural.6: palettized weights need a macOS 15 program")
+    if bits != 1 and bits != 2 and bits != 4 and bits != 8
+        unreachable("std.neural.6: palettized weights are 1, 2, 4 or 8 bits, got {bits}")
+    n := count_of(shape)
+    if indices.len() * 8 != n * bits
+        unreachable("std.neural.6: {n} {bits}-bit indices need {n * bits / 8} bytes, got {indices.len()}")
+    mut lshape := block_shape("std.neural.6", shape, blocks)
+    k := 1.shl(bits)
+    if tables.len() != 2 * k * count_of(lshape)
+        unreachable("std.neural.6: {count_of(lshape)} tables of {k} need {2 * k * count_of(lshape)} bytes, got {tables.len()}")
+    code := match bits
+        1 => 37
+        2 => 36
+        4 => 35
+        _ => 31
+    btype := match bits
+        1 => 9
+        2 => 10
+        4 => 11
+        _ => 3
+    in_ := self.konst("idx", code, shape, blob_value(code, shape, self.blob(btype, indices)))
+    lshape.push(k)
+    lshape.push(1)
+    ln := self.konst("lut", 10, lshape, blob_value(10, lshape, self.blob(1, tables)))
+    out := Val(name: self.fresh("wp"), shape: shape, dt: DType.F16)
+    self.emit("constexpr_lut_to_dense", [("indices", [in_]), ("lut", [ln])], out, [])
+    out
+
+## A scalar constant `x` of the element type `dt`, for arithmetic with tensors of that type (std.neural.4).
+pub fn Program.scalar(mut self, x float, dt DType) Val
+    mut b := List[u8]()
+    mut tv := protobuf.new_message()
+    match dt
+        DType.F16 =>
+            b.push_f16_le(x)
+            mut r := protobuf.new_message()
+            r.add_bytes(1, bytes.from_list(b))
+            tv.add_message(7, r)
+        DType.F32 =>
+            mut r := protobuf.new_message()
+            r.add_packed_floats(1, [x])
+            tv.add_message(1, r)
+    name := self.konst("c", dtype_code(dt), [], immediate(dtype_code(dt), [], tv))
+    Val(name: name, shape: [], dt: dt)
+
+fn Program.op1(mut self, kind str, x Val) Val
+    out := Val(name: self.fresh(kind), shape: x.shape, dt: x.dt)
+    self.emit(kind, [("x", [x.name])], out, [])
+    out
+
+## The shape two operands broadcast to, numpy style; traps when they do not.
+fn broadcast(a List[int], b List[int]) List[int]
+    n := a.len().max(b.len())
+    mut out := List[int]()
+    for i in 0..n
+        da := if i < n - a.len() then 1 else a[i - (n - a.len())]
+        db := if i < n - b.len() then 1 else b[i - (n - b.len())]
+        if da != db and da != 1 and db != 1
+            unreachable("std.neural.7: shapes {a} and {b} do not broadcast")
+        out.push(da.max(db))
+    out
+
+fn Program.op2(mut self, kind str, x Val, y Val) Val
+    if x.dt != y.dt
+        unreachable("std.neural.7: {kind} of {x.dt} and {y.dt}")
+    out := Val(name: self.fresh(kind), shape: broadcast(x.shape, y.shape), dt: x.dt)
+    self.emit(kind, [("x", [x.name]), ("y", [y.name])], out, [])
+    out
+
+## `x + y`, elementwise, with numpy broadcasting; both of one element type (std.neural.7).
+pub fn Program.add(mut self, x Val, y Val) Val
+    self.op2("add", x, y)
+
+## `x - y`, elementwise (std.neural.7).
+pub fn Program.sub(mut self, x Val, y Val) Val
+    self.op2("sub", x, y)
+
+## `x * y`, elementwise (std.neural.7).
+pub fn Program.mul(mut self, x Val, y Val) Val
+    self.op2("mul", x, y)
+
+## `x / y`, elementwise (std.neural.7).
+pub fn Program.div(mut self, x Val, y Val) Val
+    self.op2("real_div", x, y)
+
+## `max(x, y)`, elementwise (std.neural.7).
+pub fn Program.maximum(mut self, x Val, y Val) Val
+    self.op2("maximum", x, y)
+
+## `x * sigmoid(x)`, elementwise (std.neural.8).
+pub fn Program.silu(mut self, x Val) Val
+    self.op1("silu", x)
+
+## `1 / (1 + exp(-x))`, elementwise (std.neural.8).
+pub fn Program.sigmoid(mut self, x Val) Val
+    self.op1("sigmoid", x)
+
+## `exp(x)`, elementwise (std.neural.8).
+pub fn Program.exp(mut self, x Val) Val
+    self.op1("exp", x)
+
+## `sqrt(x)`, elementwise (std.neural.8).
+pub fn Program.sqrt(mut self, x Val) Val
+    self.op1("sqrt", x)
+
+## `1 / sqrt(x)`, elementwise (std.neural.8).
+pub fn Program.rsqrt(mut self, x Val) Val
+    self.op1("rsqrt", x)
+
+## `tanh(x)`, elementwise (std.neural.8).
+pub fn Program.tanh(mut self, x Val) Val
+    self.op1("tanh", x)
+
+## The softmax of `x` along `axis` (negative counts from the end) (std.neural.8).
+pub fn Program.softmax(mut self, x Val, axis int) Val
+    a := self.int1("axis", axis)
+    out := Val(name: self.fresh("softmax"), shape: x.shape, dt: x.dt)
+    self.emit("softmax", [("x", [x.name]), ("axis", [a])], out, [])
+    out
+
+fn norm_axis(axis int, rank int) int
+    a := if axis < 0 then axis + rank else axis
+    if a < 0 or a >= rank
+        unreachable("std.neural.8: axis {axis} of a rank-{rank} tensor")
+    a
+
+fn Program.reduce(mut self, kind str, x Val, axes List[int]) Val
+    mut shape := x.shape.slice(0)
+    for a in axes
+        shape[norm_axis(a, x.shape.len())] = 1
+    an := self.ints("axes", axes)
+    kn := self.bool1("keep_dims", true)
+    out := Val(name: self.fresh(kind), shape: shape, dt: x.dt)
+    self.emit(kind, [("x", [x.name]), ("axes", [an]), ("keep_dims", [kn])], out, [])
+    out
+
+## The sum of `x` over `axes`, which are kept with size 1 (std.neural.8).
+pub fn Program.reduce_sum(mut self, x Val, axes List[int]) Val
+    self.reduce("reduce_sum", x, axes)
+
+## The mean of `x` over `axes`, kept with size 1 (std.neural.8).
+pub fn Program.reduce_mean(mut self, x Val, axes List[int]) Val
+    self.reduce("reduce_mean", x, axes)
+
+## The largest element of `x` over `axes`, kept with size 1 (std.neural.8).
+pub fn Program.reduce_max(mut self, x Val, axes List[int]) Val
+    self.reduce("reduce_max", x, axes)
+
+## RMS normalization of `x` along `axis`: `x / sqrt(mean(x * x) + eps) * gamma`, with `gamma` broadcast (std.neural.8).
+pub fn Program.rms_norm(mut self, x Val, gamma Val, axis int, eps float) Val
+    ms := self.reduce_mean(self.mul(x, x), [axis])
+    r := self.rsqrt(self.add(ms, self.scalar(eps, x.dt)))
+    self.mul(self.mul(x, r), gamma)
+
+## A 1x1 convolution: `x` of shape `[B, K, H, W]` and a weight `[N, K, 1, 1]` give `[B, N, H, W]`, each output channel
+## the dot product of its weight row with the input channels. The layout the Neural Engine prefers for products
+## (std.neural.9).
+pub fn Program.conv(mut self, x Val, w Val) Val
+    if x.shape.len() != 4 or w.shape.len() != 4 or w.shape[1] != x.shape[1] or w.shape[2] != 1 or w.shape[3] != 1
+        unreachable("std.neural.9: conv takes [B, K, H, W] and [N, K, 1, 1], got {x.shape} and {w.shape}")
+    st := self.ints("strides", [1, 1])
+    pt := self.text("pad_type", "valid")
+    pd := self.ints("pad", [0, 0, 0, 0])
+    dl := self.ints("dilations", [1, 1])
+    gr := self.int1("groups", 1)
+    out := Val(name: self.fresh("conv"), shape: [x.shape[0], w.shape[0], x.shape[2], x.shape[3]], dt: x.dt)
+    args := [
+        ("x", [x.name]),
+        ("weight", [w.name]),
+        ("strides", [st]),
+        ("pad_type", [pt]),
+        ("pad", [pd]),
+        ("dilations", [dl]),
+        ("groups", [gr]),
+    ]
+    self.emit("conv", args, out, [])
+    out
+
+## A product with a weight: `x` of shape `[..., K]` and `w` of `[N, K]` give `[..., N]` (std.neural.9).
+pub fn Program.linear(mut self, x Val, w Val) Val
+    k := x.shape[x.shape.len() - 1]
+    if w.shape.len() != 2 or w.shape[1] != k
+        unreachable("std.neural.9: linear takes [..., K] and [N, K], got {x.shape} and {w.shape}")
+    mut shape := x.shape.slice(0)
+    shape[shape.len() - 1] = w.shape[0]
+    out := Val(name: self.fresh("linear"), shape: shape, dt: x.dt)
+    self.emit("linear", [("x", [x.name]), ("weight", [w.name])], out, [])
+    out
+
+## A batched matrix product of the last two dimensions, `x` or `y` transposed first when `tx` or `ty` (std.neural.9).
+pub fn Program.matmul(mut self, x Val, y Val, tx bool, ty bool) Val
+    if x.shape.len() < 2 or y.shape.len() < 2
+        unreachable("std.neural.9: matmul takes tensors of rank 2 or more")
+    xr := x.shape.len()
+    yr := y.shape.len()
+    m := if tx then x.shape[xr - 1] else x.shape[xr - 2]
+    kx := if tx then x.shape[xr - 2] else x.shape[xr - 1]
+    ky := if ty then y.shape[yr - 1] else y.shape[yr - 2]
+    n := if ty then y.shape[yr - 2] else y.shape[yr - 1]
+    if kx != ky
+        unreachable("std.neural.9: matmul inner dimensions {kx} and {ky} differ")
+    mut shape := broadcast(x.shape[0..xr - 2], y.shape[0..yr - 2])
+    shape.push(m)
+    shape.push(n)
+    txn := self.bool1("transpose_x", tx)
+    tyn := self.bool1("transpose_y", ty)
+    out := Val(name: self.fresh("matmul"), shape: shape, dt: x.dt)
+    self.emit("matmul", [("x", [x.name]), ("y", [y.name]), ("transpose_x", [txn]), ("transpose_y", [tyn])], out, [])
+    out
+
+## `xs` joined along `axis` (std.neural.9).
+pub fn Program.concat(mut self, xs List[Val], axis int) Val
+    if xs.len() == 0
+        unreachable("std.neural.9: concat of nothing")
+    a := norm_axis(axis, xs[0].shape.len())
+    mut shape := xs[0].shape.slice(0)
+    shape[a] = 0
+    for v in xs
+        shape[a] += v.shape[a]
+    an := self.int1("axis", axis)
+    il := self.bool1("interleave", false)
+    out := Val(name: self.fresh("concat"), shape: shape, dt: xs[0].dt)
+    self.emit("concat", [("values", [v.name for v in xs]), ("axis", [an]), ("interleave", [il])], out, [])
+    out
+
+## `x` with the same elements in `shape` (std.neural.9).
+pub fn Program.reshape(mut self, x Val, shape List[int]) Val
+    if count_of(shape) != count_of(x.shape)
+        unreachable("std.neural.9: reshape of {x.shape} to {shape}")
+    sn := self.ints("shape", shape)
+    out := Val(name: self.fresh("reshape"), shape: shape, dt: x.dt)
+    self.emit("reshape", [("x", [x.name]), ("shape", [sn])], out, [])
+    out
+
+## `x` with its dimensions in the order `perm` (std.neural.9).
+pub fn Program.transpose(mut self, x Val, perm List[int]) Val
+    if perm.len() != x.shape.len()
+        unreachable("std.neural.9: transpose of rank {x.shape.len()} by {perm}")
+    pn := self.ints("perm", perm)
+    out := Val(name: self.fresh("transpose"), shape: [x.shape[p] for p in perm], dt: x.dt)
+    self.emit("transpose", [("x", [x.name]), ("perm", [pn])], out, [])
+    out
+
+## The part of `x` from `begin` up to `end` (exclusive) in each dimension (std.neural.9).
+pub fn Program.slice(mut self, x Val, begin List[int], end List[int]) Val
+    if begin.len() != x.shape.len() or end.len() != x.shape.len()
+        unreachable("std.neural.9: slice of rank {x.shape.len()} by {begin} and {end}")
+    mut shape := List[int]()
+    for i in 0..begin.len()
+        if begin[i] < 0 or end[i] > x.shape[i] or begin[i] >= end[i]
+            unreachable("std.neural.9: slice {begin} to {end} of {x.shape}")
+        shape.push(end[i] - begin[i])
+    bn := self.ints("begin", begin)
+    en := self.ints("end", end)
+    out := Val(name: self.fresh("slice"), shape: shape, dt: x.dt)
+    self.emit("slice_by_index", [("x", [x.name]), ("begin", [bn]), ("end", [en])], out, [])
+    out
+
+## `x` converted to the element type `dt` (std.neural.9).
+pub fn Program.cast(mut self, x Val, dt DType) Val
+    if x.dt == dt
+        return x
+    dn := self.text("dtype", if dt == DType.F16 then "fp16" else "fp32")
+    out := Val(name: self.fresh("cast"), shape: x.shape, dt: dt)
+    self.emit("cast", [("x", [x.name]), ("dtype", [dn])], out, [])
+    out
+
+## Makes `v` the program's output `name` (std.neural.3).
+pub fn Program.output(mut self, name str, v Val)
+    out := Val(name: name, shape: v.shape, dt: v.dt)
+    self.emit("identity", [("x", [v.name])], out, [])
+    self.outputs.push(out)
+
+fn feature(name str, dt DType, shape List[int]) protobuf.Message
+    mut at := protobuf.new_message()
+    for d in shape
+        at.add_varint(1, d)
+    at.add_varint(2, if dt == DType.F16 then 65552 else 65568)
+    mut ft := protobuf.new_message()
+    ft.add_message(5, at)
+    mut fd := protobuf.new_message()
+    fd.add_str(1, name)
+    fd.add_message(3, ft)
+    fd
+
+## The protobuf `Model` spec of the program (the `model.mlmodel` of its package) (std.neural.3).
+pub fn Program.spec(self) bytes
+    if self.inputs.len() == 0 or self.outputs.len() == 0
+        unreachable("std.neural.3: a program needs an input and an output")
+    opset := "CoreML{self.target - 7}"
+    mut desc := protobuf.new_message()
+    for v in self.inputs
+        desc.add_message(1, feature(v.name, v.dt, v.shape))
+    for v in self.outputs
+        desc.add_message(10, feature(v.name, v.dt, v.shape))
+    mut block := protobuf.new_message()
+    for v in self.outputs
+        block.add_str(2, v.name)
+    for op in self.ops
+        block.add_message(3, op)
+    mut spec_e := protobuf.new_message()
+    spec_e.add_str(1, opset)
+    spec_e.add_message(2, block)
+    mut f := protobuf.new_message()
+    for v in self.inputs
+        f.add_message(1, named(v.name, dtype_code(v.dt), v.shape))
+    f.add_str(2, opset)
+    f.add_message(3, spec_e)
+    mut fe := protobuf.new_message()
+    fe.add_str(1, "main")
+    fe.add_message(2, f)
+    mut prog := protobuf.new_message()
+    prog.add_varint(1, 1)
+    prog.add_message(2, fe)
+    mut model := protobuf.new_message()
+    model.add_varint(1, self.target - 6)
+    model.add_message(2, desc)
+    model.add_message(502, prog)
+    protobuf.encode(model)
+
+MANIFEST := "\{\n    \"fileFormatVersion\": \"1.0.0\",\n    \"itemInfoEntries\": \{\n        \"8c6f6e8a-6a1d-4c45-9f2e-0a1c2b3d4e5f\": \{\n            \"author\": \"com.apple.CoreML\",\n            \"description\": \"CoreML Model Specification\",\n            \"name\": \"model.mlmodel\",\n            \"path\": \"com.apple.CoreML/model.mlmodel\"\n        },\n        \"9d7a7f9b-7b2e-4d56-a03f-1b2c3d4e5f60\": \{\n            \"author\": \"com.apple.CoreML\",\n            \"description\": \"CoreML Model Weights\",\n            \"name\": \"weights\",\n            \"path\": \"com.apple.CoreML/weights\"\n        }\n    },\n    \"rootModelIdentifier\": \"8c6f6e8a-6a1d-4c45-9f2e-0a1c2b3d4e5f\"\n}\n"
+
+## Writes the program as the `.mlpackage` directory `dir`: `Manifest.json`, the spec and the weight file. An existing
+## package there is replaced (std.neural.3).
+pub fn Program.save(self, dir str) ! NeuralError
+    spec := self.spec()
+    data := "{dir}/Data/com.apple.CoreML"
+    fs.make_dir("{data}/weights") else e
+        return NeuralError(why: "std.neural.3: cannot make {dir}: {e}")
+    fs.write_text("{dir}/Manifest.json", MANIFEST) else e
+        return NeuralError(why: "std.neural.3: cannot write {dir}: {e}")
+    fs.write_bytes("{data}/model.mlmodel", spec) else e
+        return NeuralError(why: "std.neural.3: cannot write {dir}: {e}")
+    mut head := List[u8]()
+    head.push_u32_le(self.nblobs)
+    head.push_u32_le(2)
+    while head.len() < 64
+        head.push(0.to_u8())
+    mut w := file.create("{data}/weights/weight.bin") else e
+        return NeuralError(why: "std.neural.3: cannot write {dir}: {e}")
+    w.write_bytes(bytes.from_list(head)) else e
+        return NeuralError(why: "std.neural.3: cannot write {dir}: {e}")
+    for b in self.blobs
+        w.write_bytes(b) else e
+            return NeuralError(why: "std.neural.3: cannot write {dir}: {e}")
+    w.close() else e
+        return NeuralError(why: "std.neural.3: cannot write {dir}: {e}")
