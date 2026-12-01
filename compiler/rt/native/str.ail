@@ -848,25 +848,51 @@ fn case_many(r int, at int) int
         k += 1
     n * 16 + bytes
 
-## `s.to_upper()` and `s.to_lower()` (type.str.14), character by character.
+## `s.to_upper()` and `s.to_lower()` (type.str.14). ASCII is mapped by byte (no tables, no
+## measuring pass: an ASCII letter maps to one byte), and a string with nothing to change is
+## returned as it is. Only the bytes from the first non-ASCII character on go through the tables.
 fn str_map_case(s str, upper bool) str
     p := str_addr(s)
     n := load64(p)
+    lo := if upper then 97 else 65
     mut i := 0
-    # A mapping can change the length (`"ß"` is `"SS"`), so measure first.
-    mut size := 0
-    mut chars := 0
+    # The ASCII prefix: the first byte that is a letter to change, or a non-ASCII byte.
     while i < n
-        v := case_put(p, i, upper, 0)
-        size += v % 16
-        chars += v / 16
-        i += u8_width(load8(p + 16 + i))
+        b := load8(p + 16 + i)
+        if b >= 128 or b >= lo and b <= lo + 25
+            break
+        i += 1
+    if i == n
+        return s
+    mut size := i
+    mut chars := i
+    mut j := i
+    # A mapping can change the length (`"ß"` is `"SS"`), so measure first.
+    while j < n
+        b := load8(p + 16 + j)
+        if b < 128
+            size += 1
+            chars += 1
+            j += 1
+        else
+            v := case_put(p, j, upper, 0)
+            size += v % 16
+            chars += v / 16
+            j += u8_width(b)
     r := str_new(size, chars)
     mut at := r + 16
-    i = 0
-    while i < n
-        at += case_put(p, i, upper, at) % 16
-        i += u8_width(load8(p + 16 + i))
+    copy_bytes(at, p + 16, i)
+    at += i
+    j = i
+    while j < n
+        b := load8(p + 16 + j)
+        if b < 128
+            store8(at, if b >= lo and b <= lo + 25 then b + (if upper then -32 else 32) else b)
+            at += 1
+            j += 1
+        else
+            at += case_put(p, j, upper, at) % 16
+            j += u8_width(b)
     str_at(r)
 
 fn str_to_upper(s str) str
