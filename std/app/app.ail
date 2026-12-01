@@ -19,6 +19,21 @@ pub enum Op
         italic bool,
         underline bool,
     )
+    ## As `Str`, with `spacing` points added after each grapheme (letter-spacing,
+    ## std.app.36; may be negative). The host lays the run out as one, so
+    ## shaping and kerning hold; a host without it draws plain `Str`.
+    StrSpaced(
+        x float,
+        y float,
+        text str,
+        font str,
+        size float,
+        fg int,
+        bold bool,
+        italic bool,
+        underline bool,
+        spacing float,
+    )
     ## A filled rectangle.
     Fill(x float, y float, w float, h float, color int)
     ## A line of the given width.
@@ -49,6 +64,10 @@ pub enum Op
     ## Limits later steps to a rectangle, until the matching `Unclip`.
     Clip(x float, y float, w float, h float)
     Unclip
+    ## As `Clip`, with a circular radius for each corner, clockwise from the
+    ## top left (std.app.37); a radius is at least 0 and the four are scaled
+    ## down together when two on one side would overlap. Ended by `Unclip`.
+    ClipRound(x float, y float, w float, h float, tl float, tr float, br float, bl float)
 
 ## A piece of the screen.
 pub enum Node
@@ -100,6 +119,21 @@ impl ToJson for Op
                     member("bold", Json.Bool(bold)),
                     member("italic", Json.Bool(italic)),
                     member("underline", Json.Bool(underline)),
+                ])
+            StrSpaced(x, y, s, font, size, fg, bold, italic, underline, spacing) =>
+                # The wire kind is `Str` plus `spacing`, so a host that does not know
+                # the member draws the text unspaced.
+                tagged("Str", [
+                    member("x", num(x)),
+                    member("y", num(y)),
+                    member("text", txt(s)),
+                    member("font", txt(font)),
+                    member("size", num(size)),
+                    member("fg", Json.Num(fg.to_float())),
+                    member("bold", Json.Bool(bold)),
+                    member("italic", Json.Bool(italic)),
+                    member("underline", Json.Bool(underline)),
+                    member("spacing", num(spacing)),
                 ])
             Fill(x, y, w, h, color) =>
                 tagged("Fill", [
@@ -178,6 +212,16 @@ impl ToJson for Op
                     member("h", num(h)),
                 ])
             Unclip => tagged("Unclip", [])
+            ClipRound(x, y, w, h, tl, tr, br, bl) =>
+                # The wire kind is `Clip` plus `radii`, so a host that does not know the
+                # member clips to the rectangle and the `Unclip` still balances.
+                tagged("Clip", [
+                    member("x", num(x)),
+                    member("y", num(y)),
+                    member("w", num(w)),
+                    member("h", num(h)),
+                    member("radii", Json.Arr([num(tl), num(tr), num(br), num(bl)])),
+                ])
 
 impl ToJson for Node
     fn to_json(self) Json
@@ -278,6 +322,11 @@ pub struct Picker
     pub prompt str
     pub folders bool
     pub start str
+
+## The window size an app asks for at start, in points (std.app.35, kksimp/ail#1752).
+pub struct WindowSize
+    pub w int
+    pub h int
 
 ## Progress of a long job (std.app.15): `total` is 0 when unknown.
 pub struct Progress
@@ -590,6 +639,10 @@ pub trait App
     ## (std.app.25); the host then reports its window controls' insets.
     fn edge(self) bool
         false
+    ## The window size to open at, in points; read from the first `view` line
+    ## only, and `AIL_APP_SIZE` overrides it (std.app.35).
+    fn size(self) WindowSize?
+        none
     ## A native menu to show; the host answers with a `popup` event (std.app.18).
     fn popup(self) Popup?
         none
@@ -640,6 +693,18 @@ fn op_text(op Op) str
             italic,
             underline,
         ) => "str {x},{y} \"{s}\" {font} {size} {fg.to_hex()}"
+        StrSpaced(
+            x,
+            y,
+            s,
+            font,
+            size,
+            fg,
+            _,
+            _,
+            _,
+            spacing,
+        ) => "str {x},{y} \"{s}\" {font} {size} {fg.to_hex()} spacing {spacing}"
         Fill(x, y, w, h, color) => "fill {x},{y} {w}x{h} {color.to_hex()}"
         Stroke(x1, y1, x2, y2, color, width) => "stroke {x1},{y1} {x2},{y2} {width}"
         Pic(x, y, w, h, src) => "pic {x},{y} {w}x{h} {src}"
@@ -660,6 +725,7 @@ fn op_text(op Op) str
         Font(id, data) => "font {id} {data.len()}"
         Clip(x, y, w, h) => "clip {x},{y} {w}x{h}"
         Unclip => "unclip"
+        ClipRound(x, y, w, h, tl, tr, br, bl) => "clip {x},{y} {w}x{h} round {tl},{tr},{br},{bl}"
 
 ## Feeds `ev` to `app` and returns the new outline: one step of a test.
 pub fn step[T App](mut a T, ev Event) str
@@ -700,7 +766,10 @@ pub fn frame[T App](a T) str
     focus := a.focus().to_json().to_text()
     hov := if a.hover() then ",\"hover\":true" else ""
     edge := if a.edge() then ",\"edge\":true" else ""
-    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge},\"tree\":{a.view().to_json().to_text()}}"
+    mut size := ""
+    if z := a.size()
+        size = ",\"size\":\{\"w\":{z.w},\"h\":{z.h}}"
+    "\{\"v\":1,\"t\":\"view\",\"title\":{title},\"focus\":{focus}{hov}{edge}{size},\"tree\":{a.view().to_json().to_text()}}"
 
 ## The line that puts `text` on the system clipboard (std.app.26), for
 ## `lines()`: a host that cannot write the clipboard ignores it.

@@ -233,6 +233,22 @@ fn main()
     print("{names.len()} {names[1999]}")   # 2000 name 1999
 ```
 
+**mem.layout.1** — [definitional] An empty list that has been given no room (`[]`, `List[T]()`, a
+comprehension over an empty range) takes no element block of its own: its element block is one shared
+block that is never written, and its first push gives it a block. Nothing a program observes changes
+except its memory use and run time. *(ADR 1423)*
+
+```ail rules=mem.layout.1
+fn main()
+    mut xs := List[int]()
+    mut names := List[str]()
+    print("{xs.len()} {names.len()}")   # 0 0
+    xs.push(7)
+    names.push("a")
+    names.push("b")
+    print("{xs} {names}")               # [7] ["a", "b"]
+```
+
 **mem.gc.8** — `std.gc` gives a program a say in when the collector runs and a view of
 what it cost. `gc.hint() bool` is "now is a cheap moment": when at least half of the
 bytes the heap goal allows have been allocated since the last collection it collects now
