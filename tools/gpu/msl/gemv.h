@@ -242,6 +242,81 @@ kernel void swiglu_h(
     out[i] = half(g / (1.0f + exp(-g)) * gu[uint(n) + i]);
 }
 
+// The stacked gate and up product with SwiGLU on its output (ADR 1454): a SIMD group makes the `GEMVH_RPS / 2` gate rows from
+// `row0` and the up rows `n` further, each sum exactly as `gemv_u4h` makes it, and lane 0 writes the f32 sums to `gu` (as the
+// product would) and `half(silu(g) * u)` to `out` (as `swiglu_h` would), so the bits are those of the two dispatches it replaces.
+// Buffers: 0 weights (2n rows), 1 `x` (half), 2 `sc`, 3 `bi`, 4 `gu` (2n `f32`), 5 `out` (n halves). Constants: 6 n, 7 groups,
+// 8 rb, 9 sfmt. `n` is a multiple of `GEMVH_RPS / 2`.
+kernel void gemv_u4h_swiglu(
+    device const uchar *w [[buffer(0)]],
+    device const half4 *x4 [[buffer(1)]],
+    device const ushort *sc [[buffer(2)]],
+    device const ushort *bi [[buffer(3)]],
+    device float *gu [[buffer(4)]],
+    device half *out [[buffer(5)]],
+    constant int &n [[buffer(6)]],
+    constant int &groups [[buffer(7)]],
+    constant int &rb [[buffer(8)]],
+    constant int &sfmt [[buffer(9)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const int H = GEMVH_RPS / 2;
+    int i0 = (int(tg) * GEMVH_NSG + int(sg)) * H;
+    if (i0 >= n) return;
+    int rowof[GEMVH_RPS];
+    for (int r = 0; r < GEMVH_RPS; r++) rowof[r] = r < H ? i0 + r : n + i0 + (r - H);
+    float part[GEMVH_RPS];
+    for (int r = 0; r < GEMVH_RPS; r++) part[r] = 0.0f;
+    for (int g = int(lane); g < groups; g += 32) {
+        uint4 wv[GEMVH_RPS][2];
+        ushort sv[GEMVH_RPS], bv[GEMVH_RPS];
+        for (int r = 0; r < GEMVH_RPS; r++) {
+            int row = rowof[r];
+            device const uint4 *wp = (device const uint4 *)(w + ulong(row) * ulong(rb) + ulong(g) * 32ul);
+            wv[r][0] = wp[0];
+            wv[r][1] = wp[1];
+            sv[r] = sc[row * groups + g];
+            bv[r] = bi[row * groups + g];
+        }
+        float4 lo[8], hi[8];
+        for (int q = 0; q < 8; q++) {
+            float4 u0 = float4(x4[g * 16 + 2 * q]);
+            float4 u1 = float4(x4[g * 16 + 2 * q + 1]);
+            lo[q] = float4(u0.x, u0.z, u1.x, u1.z);
+            hi[q] = float4(u0.y, u0.w, u1.y, u1.w);
+        }
+        float4 sx4 = float4(0.0f);
+        for (int q = 0; q < 8; q++) sx4 += lo[q] + hi[q];
+        float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
+        for (int r = 0; r < GEMVH_RPS; r++) {
+            float4 a = float4(0.0f);
+            for (int e = 0; e < 2; e++) {
+                uint4 v = wv[r][e];
+                a = fma(float4(as_type<uchar4>(v.x & 0x0F0F0F0Fu)), lo[4 * e], a);
+                a = fma(float4(as_type<uchar4>(v.y & 0x0F0F0F0Fu)), lo[4 * e + 1], a);
+                a = fma(float4(as_type<uchar4>(v.z & 0x0F0F0F0Fu)), lo[4 * e + 2], a);
+                a = fma(float4(as_type<uchar4>(v.w & 0x0F0F0F0Fu)), lo[4 * e + 3], a);
+                a = fma(float4(as_type<uchar4>((v.x >> 4) & 0x0F0F0F0Fu)), hi[4 * e], a);
+                a = fma(float4(as_type<uchar4>((v.y >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 1], a);
+                a = fma(float4(as_type<uchar4>((v.z >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 2], a);
+                a = fma(float4(as_type<uchar4>((v.w >> 4) & 0x0F0F0F0Fu)), hi[4 * e + 3], a);
+            }
+            float d = (a.x + a.y) + (a.z + a.w);
+            part[r] = fma(gemv_scale(sv[r], sfmt), d, fma(gemv_scale(bv[r], sfmt), sumx, part[r]));
+        }
+    }
+    float t[GEMVH_RPS];
+    for (int r = 0; r < GEMVH_RPS; r++) t[r] = simd_sum(part[r]);
+    if (lane == 0) {
+        for (int r = 0; r < GEMVH_RPS; r++) gu[rowof[r]] = t[r];
+        for (int r = 0; r < H; r++) {
+            float g = t[r];
+            out[i0 + r] = half(g / (1.0f + exp(-g)) * t[H + r]);
+        }
+    }
+}
+
 kernel void attn_sum_h(
     device const float *sc [[buffer(0)]],
     device half *out [[buffer(1)]],
