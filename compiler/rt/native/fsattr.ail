@@ -213,9 +213,43 @@ fn fs_read_link(path str, at str) str
     os_succeed()
     str_at(s)
 
+## `to` as the system resolves a link holding it at `path` (a relative target is looked up beside the link):
+## `to` itself when it is absolute, else the directory of `path` and `to`. Windows needs it to tell a
+## directory link from a file link (`CreateSymbolicLinkW`), which the working directory must not decide.
+fn fsattr_link_base(to str, path str) str
+    tp := str_addr(to)
+    tn := load64(tp)
+    if tn == 0
+        return to
+    c0 := load8(tp + 16)
+    if c0 == 47 or c0 == 92 or (tn >= 2 and load8(tp + 17) == 58)
+        return to
+    pp := str_addr(path)
+    mut cut := 0
+    for i in 0..load64(pp)
+        c := load8(pp + 16 + i)
+        if c == 47 or c == 92
+            cut = i + 1
+    if cut == 0
+        return to
+    str_cat(str_sub(pp, 0, cut), to)
+
 ## `fs.symlink(target, path)` (std.fs.32): a symbolic link at `path` holding
 ## `target` as written (not resolved). On Windows `CreateSymbolicLinkW` with
 ## the unprivileged flag; without developer mode it fails with `permission`.
+## The attributes of the link target `to` for a link at `path`: -1 when it does not exist. `v` is its wide form.
+fn fsattr_win_target_attrs(to str, path str, v int) int
+    base := fsattr_link_base(to, path)
+    q := os_cstr(OS_TMP, base)
+    if q == 0
+        return win_attrs(v)
+    mut a := -1
+    # OS_WIN_NAME holds 896 UTF-16 units
+    w := os_scratch(OS_WIN_NAME)
+    if win_wide(w, 800, q)
+        a = win_attrs(w)
+    a
+
 fn fs_symlink(to str, path str, at str)
     pol_fs(path, true, "fs.symlink")
     t := os_cstr(OS_PATH_B, to)
@@ -231,7 +265,7 @@ fn fs_symlink(to str, path str, at str)
             fsattr_fail(path, -36, at)
             return
         # 2: SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE; 1 added when the target is a directory.
-        ta := win_attrs(v)
+        ta := fsattr_win_target_attrs(to, path, v)
         flags := if ta >= 0 and ta.bit_and(16) != 0 then 3 else 2
         if import_call("CreateSymbolicLinkW", w, v, flags, 0) == 0
             fsattr_fail(path, win_err(), at)

@@ -16,6 +16,20 @@ PSL_WILD := "|001.test.code-builder-stg.platform.salesforce.com|0e.vc|0emm.com|2
 
 PSL_EXC := "|city.kawasaki.jp|city.kitakyushu.jp|city.kobe.jp|city.nagoya.jp|city.sapporo.jp|city.sendai.jp|city.yokohama.jp|www.ck|"
 
+## The `|`-separated names of a blob as a set, built once per process (#1991).
+fn blob_set(src str) Set[str]
+    mut out := Set[str]()
+    for w in src.split("|")
+        if w != ""
+            out.add(w)
+    out
+
+PSL_PLAIN_SET := blob_set(PSL_PLAIN)
+
+PSL_WILD_SET := blob_set(PSL_WILD)
+
+PSL_EXC_SET := blob_set(PSL_EXC)
+
 ## The labels of `host` from `i` on, as text.
 fn tail_from(labels List[str], i int) str
     labels[i..].join(".")
@@ -47,13 +61,13 @@ pub fn public_suffix(host str) str
     n := labels.len()
     for i in 0..n
         rest := tail_from(labels, i)
-        if PSL_EXC.contains("|{rest}|")
+        if PSL_EXC_SET.contains(rest)
             return tail_from(labels, i + 1)
     for i in 0..n
         rest := tail_from(labels, i)
-        if PSL_PLAIN.contains("|{rest}|")
+        if PSL_PLAIN_SET.contains(rest)
             return rest
-        if i + 1 < n and PSL_WILD.contains("|{tail_from(labels, i + 1)}|")
+        if i + 1 < n and PSL_WILD_SET.contains(tail_from(labels, i + 1))
             return rest
     labels[n - 1]
 

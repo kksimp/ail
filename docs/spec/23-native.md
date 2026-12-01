@@ -183,8 +183,9 @@ fn main()
 **native.build.5** — `ail build` keeps the executables it makes, under a
 SHA-256 key of everything that decides their bytes: the path as given, the
 target, the `.ail` sources of the backend and of the program's directory tree
-(a tree over 4,000 files or 32 MB is not cached), and the build of `ail`
-itself. Building again with the same key writes the stored bytes to OUT and
+(a tree over 4,000 files or 32 MB is not cached), the `AIL_*` environment
+variables the compiler reads while it builds (`AIL_OPT_OFF`, `AIL_ACCEL`,
+`AIL_VEC4_PROBE` and the like), and the build of `ail` itself. Building again with the same key writes the stored bytes to OUT and
 runs nothing else; the check of native.build.3 still runs first. A build
 with problems is never stored, and it leaves no earlier file at `-o OUT`: `ail`
 removes an existing regular file there before it checks, so a script that runs
