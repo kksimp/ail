@@ -291,8 +291,32 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
     # `p < bound`, then bits 3 and 4 of the first store's address.
     tp := tparams[c.k]
     c0 := new_val(mut g, Ty.Bool)
-    pt_insts := [inst(c0, "lt", [tp, c.bound])]
-    pt_term := Term(kind: "branch", cond: c0, targets: [pa, vj], args: [[], tparams], value: -1)
+    mut pt_insts := List[Inst]()
+    mut blim := c.bound
+    if vmap_has_hard_math(bb)
+        # `tanh` and `erf` in lanes are slower than the scalar calls on ARM64 (measured, ADR 1432): only the
+        # x86-64 targets (0 and 3, so `target % 3 == 0`) enter the vector loops, the others find `tp < tp` false.
+        # The target is a constant of the backend.
+        tg := new_val(mut g, Ty.Int)
+        mut tgi := inst(tg, "prim", [])
+        tgi.name = "target"
+        z0 := new_val(mut g, Ty.Int)
+        z3 := new_val(mut g, Ty.Int)
+        rm := new_val(mut g, Ty.Int)
+        e0 := new_val(mut g, Ty.Bool)
+        sl := new_val(mut g, Ty.Int)
+        pt_insts.extend([
+            tgi,
+            vmap_const(z0, 0),
+            vmap_const(z3, 3),
+            inst(rm, "rem", [tg, z3]),
+            inst(e0, "eq", [rm, z0]),
+            inst(sl, "select", [e0, c.bound, tp]),
+        ])
+        blim = sl
+    pt_insts.push(inst(c0, "lt", [tp, blim]))
+    pt_cond := c0
+    pt_term := Term(kind: "branch", cond: pt_cond, targets: [pa, vj], args: [[], tparams], value: -1)
     mut store := bb.insts[0]
     for i in bb.insts
         if i.op == "stx"
@@ -734,3 +758,10 @@ fn vmap_math_lanes(
     out = l.out
     consts = l.consts
     r
+
+## Whether the loop body calls `tanh` or `erf`, whose lanes only pay on x86-64 (ADR 1432).
+fn vmap_has_hard_math(bb Block) bool
+    for i in bb.insts
+        if i.op == "call" and (i.name == "rt.float_tanh" or i.name == "rt.float_erf")
+            return true
+    false

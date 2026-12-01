@@ -1137,7 +1137,7 @@ fdlibm functions of the runtime), in the same order and without fused multiply-a
 picked by a mask, and the two `exp` of `erf` are the lanes of native.vec.7; so every lane has the bits of the
 scalar function. A pass in which a lane has a NaN writes nothing and leaves the vector loops, as for `exp`, and
 the remaining iterations run one at a time. A body with `tanh` or `erf` may not store before it.
-`AIL_OPT_OFF=vexp` keeps such a loop scalar. *(ADR 1432)*
+`AIL_OPT_OFF=vexp` keeps such a loop scalar, and on ARM64 it stays scalar always, where the lanes measured slower. *(ADR 1432)*
 
 ```ail rules=native.vec.11
 fn gelu(g List[float]) List[float]

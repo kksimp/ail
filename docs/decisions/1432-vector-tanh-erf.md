@@ -28,6 +28,11 @@ loop stayed scalar. `exp` already runs in lanes with the scalar function's bits 
    the sign of zero) over random arguments in every branch, the branch boundaries, infinities and NaN, at lengths
    from 1 to 4003; run on x86-64 and on ARM64 (qemu).
 
+5. **ARM64 stays scalar for these two** (measured on the Mac, 4096 elements x 3000 passes: `tanh` 145 ms in lanes
+   against 137 scalar, `erf` 242 against 149). A loop whose body calls `tanh` or `erf` enters its vector loops only
+   when `target() % 3 == 0` (the two x86-64 targets); the entry test is a constant of the backend. `exp` is not
+   affected.
+
 ## Rejected alternatives
 
 - **A new kernel per function.** The lane expansion composes with other lane operations in the same loop (GELU is
