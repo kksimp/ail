@@ -1,0 +1,99 @@
+# type.bytes.33: one token of `rows_q4_k` on four rows at a time (the fused kernel where it is assembled), one plane and the
+# three digit planes given as they are (`a ++ b ++ c`), each bit for bit what a loop over `sums_q4_k` with the fold written
+# out gives (`sx * (d * sumi - dmin * summs)` added in order), over row counts that leave 0 to 3 rows past the last four,
+# one to five super-blocks a row, extreme bytes, half-precision `d` and `dmin` with subnormals, zeros, negatives and large
+# numbers, and slices read in place.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `rows` rows of `nb` Q4_K super-blocks: `d` and `dmin` from a pool of half-precision numbers, the rest from `gen`.
+fn q4k(mode int, rows int, nb int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    raw := gen(mode, rows * nb * 144, seed)
+    mut out := List[u8]()
+    for b in 0..rows * nb
+        out.push_f16_le(pool[(b * 7 + seed) % 10])
+        out.push_f16_le(pool[(b * 3 + seed + 4) % 10])
+        for j in 4..144
+            out.push_u8(raw.u8(144 * b + j))
+    bytes.from_list(out)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i].is_nan() and b[i].is_nan())
+            return false
+    true
+
+## The loop a caller writes without `rows_q4_k`: a plane's sums by `sums_q4_k`, joined as `s0 + 256 s1 + 65536 s2`.
+fn reference(w bytes, planes List[bytes], sx List[float], nb int, r0 int, r1 int) List[float]
+    rb := 144 * nb
+    mut ys := List[float]()
+    mut s := List[int]()
+    for r in r0..r1
+        mut sumi := [0 for _ in 0..nb]
+        mut summs := [0 for _ in 0..nb]
+        mut m := 1
+        for x in planes
+            s.sums_q4_k(w[r * rb..(r + 1) * rb], x)
+            for b in 0..nb
+                sumi[b] += m * s[2 * b]
+                summs[b] += m * s[2 * b + 1]
+            m *= 256
+        mut acc := 0.0
+        for b in 0..nb
+            at := r * rb + 144 * b
+            acc += sx[b]
+                * (w.f16_le(at) * sumi[b].to_float() - w.f16_le(at + 2) * summs[b].to_float())
+        ys.push(acc)
+    ys
+
+fn case(planes int, mode int, rows int, nb int) bool
+    w := q4k(mode, rows, nb, 7 + rows + nb)
+    mut ps := List[bytes]()
+    mut raw := gen(mode, 0, 1)
+    for t in 0..planes
+        p := gen(mode, 256 * nb, 100 + t + nb)
+        ps.push(p)
+        raw = raw.concat(p)
+    sx := [((i * 13 + nb) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb]
+    want := reference(w, ps, sx, nb, 1, rows)
+    mut got := [9.5]
+    # A slice from an odd byte, so the rows are read in place at an offset.
+    ww := noise(3, 0).concat(w)
+    given := if planes == 3 then raw else raw.block_i8(256 * nb)
+    got.rows_q4_k(ww[3..ww.len()], given, sx, [], nb, 1, rows)
+    got[0] == 9.5 and same(got[1..got.len()], want)
+
+fn main()
+    mut n := 0
+    mut bad := 0
+    for planes in [1, 3]
+        for mode in [0, 1]
+            for nb in [1, 2, 3, 5]
+                for rows in [1, 2, 4, 5, 6, 7, 8, 9, 14, 33]
+                    n += 1
+                    if not case(planes, mode, rows, nb)
+                        bad += 1
+                        print("differs: planes {planes} mode {mode} nb {nb} rows {rows}")
+    print("{n} cases, {bad} differ")

@@ -1,0 +1,151 @@
+# type.bytes.33: one token of Q4_K rows (a 1.5B model's 8960 x 1536 product, one thread) three ways: the loop ail-llm
+# writes today (`sums_q4_k` a row and plane, the fold in AIL), `rows_q4_k` (the fused kernel where `bytes.rows_fused()`),
+# and `block_q4_k` alone; then the fused MLX 4-bit `rows_u4i8` of the same size for comparison. One plane is the 8-bit
+# mode, three the exact one. Best of 20, in us; `same bits` checks `rows_q4_k` against the loop.
+#   ail build tools/perfbench/micro/rows_q4k.ail -o rows_q4k && ./rows_q4k && AIL_ROWS4=0 ./rows_q4k
+# An argument sets the rows (default 8960: 7.7 MB of weights).
+use std.env
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Q4_K rows: d, dmin small halves, random scales and nibbles.
+fn q4k(rows int, nsb int) bytes
+    raw := noise(rows * nsb * 144, 11)
+    mut out := List[u8]()
+    for b in 0..rows * nsb
+        out.push_f16_le(0.001 + (b % 5).to_float() * 0.0001)
+        out.push_f16_le(0.002)
+        for j in 4..144
+            out.push_u8(raw.u8(b * 144 + j))
+    bytes.from_list(out)
+
+fn halves(n int) List[float]
+    mut bf := List[float]()
+    for i in 0..65536
+        mut one := List[u8]()
+        one.push_u16_le(i)
+        bf.push(bytes.from_list(one).f16_le(0))
+    bf
+
+fn rows4k(
+    mut ys List[float],
+    d bytes,
+    bf List[float],
+    rows int,
+    nsb int,
+    x0 bytes,
+    x1 bytes,
+    x2 bytes,
+    sx List[float],
+    planes int,
+)
+    rb := nsb * 144
+    mut s0 := List[int]()
+    mut s1 := List[int]()
+    mut s2 := List[int]()
+    for r in 0..rows
+        off := r * rb
+        s0.sums_q4_k(d[off..off + rb], x0)
+        if planes == 3
+            s1.sums_q4_k(d[off..off + rb], x1)
+            s2.sums_q4_k(d[off..off + rb], x2)
+        mut acc := 0.0
+        mut at := off
+        for sb in 0..nsb
+            mut dot := s0[2 * sb]
+            mut mins := s0[2 * sb + 1]
+            if planes == 3
+                dot += 256 * s1[2 * sb] + 65536 * s2[2 * sb]
+                mins += 256 * s1[2 * sb + 1] + 65536 * s2[2 * sb + 1]
+            acc += sx[sb]
+                * (bf[d.u16_le(at)] * dot.to_float() - bf[d.u16_le(at + 2)] * mins.to_float())
+            at += 144
+        ys.push(acc)
+
+fn main()
+    rows := (env.args().get(1) else "8960").to_int() else 8960
+    cols := 1536
+    nsb := cols / 256
+    reps := 20
+    w := q4k(rows, nsb)
+    bf := halves(0)
+    x0 := noise(cols, 1)
+    x1 := noise(cols, 2)
+    x2 := noise(cols, 3)
+    sx := [0.001 * (i + 1).to_float() for i in 0..nsb]
+    mut ys := List[float]()
+    print("rows {rows} x {cols}; fused: {bytes.rows_fused()}")
+    for planes in [1, 3]
+        mut best := 1000000000000
+        for _r in 0..reps
+            ys.clear()
+            t0 := time.mono_ns()
+            rows4k(mut ys, w, bf, rows, nsb, x0, x1, x2, sx, planes)
+            best = best.min(time.mono_ns() - t0)
+        print("q4_k ail-llm rows4k {planes} plane(s): {best / 1000} us")
+    xt := x0.block_i8(cols)
+    x3r := x0.concat(x1).concat(x2)
+    for planes in [1, 3]
+        mut want := List[float]()
+        rows4k(mut want, w, bf, rows, nsb, x0, x1, x2, sx, planes)
+        mut best := 1000000000000
+        for _r in 0..reps
+            ys.clear()
+            t0 := time.mono_ns()
+            ys.rows_q4_k(w, if planes == 1 then xt else x3r, sx, [], nsb, 0, rows)
+            best = best.min(time.mono_ns() - t0)
+        mut same := ys.len() == want.len()
+        mut bad := 0
+        for i in 0..ys.len().min(want.len())
+            if ys[i] != want[i]
+                if bad < 3
+                    print("  row {i}: {ys[i]} want {want[i]}")
+                bad += 1
+                same = false
+        print("q4_k rows_q4_k {planes} plane(s): {best / 1000} us, same bits: {same} ({bad} differ)")
+        # Odd row ranges: leftovers and offsets.
+        ys.clear()
+        ys.rows_q4_k(w, if planes == 1 then xt else x3r, sx, [], nsb, 3, 14)
+        mut ok2 := true
+        for i in 0..11
+            if ys[i] != want[3 + i]
+                ok2 = false
+        print("  rows 3..14 same: {ok2}")
+    mut out := List[int]()
+    mut best := 1000000000000
+    for _r in 0..reps
+        t0 := time.mono_ns()
+        out.block_q4_k(w, xt, nsb, 0, rows)
+        best = best.min(time.mono_ns() - t0)
+    print("q4_k block_q4_k sums only: {best / 1000} us")
+    # MLX 4-bit, groups of 64, same rows: fused rows_u4i8.
+    rb := cols / 2
+    g := 32
+    gpr := rb / g
+    wm := noise(rows * rb, 7)
+    mut scl := List[u8]()
+    for i in 0..rows * gpr
+        scl.push_f16_le(0.01 + (i % 7).to_float() * 0.003)
+    sc := bytes.from_list(scl)
+    msx := [0.01 * (h % 5 + 1).to_float() for h in 0..gpr]
+    mxs := [0.1 * (h % 3).to_float() for h in 0..gpr]
+    mcx := [0.5 for _h in 0..gpr]
+    x3 := x0.concat(x1).concat(x2)
+    for planes in [1, 3]
+        best = 1000000000000
+        for _r in 0..reps
+            ys.clear()
+            t0 := time.mono_ns()
+            if planes == 1
+                ys.rows_u4i8(wm, sc, sc, xt, msx, mcx, mxs, rb, g, 0, rows)
+            else
+                ys.rows_u4i8(wm, sc, sc, x3, msx, [], mxs, rb, g, 0, rows)
+            best = best.min(time.mono_ns() - t0)
+        print("mlx rows_u4i8 fused {planes} plane(s): {best / 1000} us")
