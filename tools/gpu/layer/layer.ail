@@ -385,9 +385,9 @@ fn pack32p(x List[f32], group int, planes int) Packed32
         d0s.extend(d2s)
     Packed32(xt: bytes.from_list(d0s).block_i8(n), sx: sx, xs: xs, cx: cx)
 
-## `matvec` in the f32 profile: the fold of `Ops32.fold` (std.gpu.25), mode 0.
+## `matvec` in the f32 profile: the fold of `Ops32.fold` (std.gpu.25), mode 0; one digit (the batched prefill) is mode 1 with the correction.
 fn matvec32(m Mat, group int, p Packed32) List[f32]
-    matvec32m(m, group, p, 0)
+    matvec32m(m, group, p, 1)
 
 ## `matvec32` with the fold's mode for one digit: 1 is the fused product's `s * (sx * v + cx) + b * xs` (std.gpu.37), 0
 ## the `s * sx * v + b * xs` of `fold_f32`, which prefill's one digit uses (std.gpu.29).
@@ -616,6 +616,7 @@ struct DevPack
     xt int
     sx int
     xs int
+    cx int
 
 fn Plan.pack(mut self, name str, x int, cols int, group int) DevPack
     groups := cols / group
@@ -623,6 +624,7 @@ fn Plan.pack(mut self, name str, x int, cols int, group int) DevPack
         xt: self.zero("{name}.xt", cols * 4),
         sx: self.zero("{name}.sx", groups * 8),
         xs: self.zero("{name}.xs", groups * 8),
+        cx: self.zero("{name}.cx", 4),
     )
     self.step(
         "pack",
@@ -1262,22 +1264,23 @@ fn tlayer_cpu(
     eps f32,
     pl int,
     rm int,
+    fm int,
 ) List[f32]
     w := c.nkv * c.hd
     one := 1.0.to_f32()
     h := rms32m(x, l.ln1, eps, rm)
-    mut qkv := matvec32m(l.qkv, c.group, pack32p(h, c.group, pl), rm)
+    mut qkv := matvec32m(l.qkv, c.group, pack32p(h, c.group, pl), fm)
     rope32(mut qkv, c.nh + c.nkv, c.hd, cs, sn)
     kv.push(to64(qkv[c.dim..c.dim + w]), to64(qkv[c.dim + w..c.dim + 2 * w]))
     kh := bytes.from_list(kv.kh)
     vp := bytes.from_list(kv.vp)
     att := [head_out32(qkv, kv.n, kh, vp, hh, c, rm) for hh in 0..c.nh].flatten()
-    o := matvec32m(l.o, c.group, pack32p(att, c.group, pl), rm)
+    o := matvec32m(l.o, c.group, pack32p(att, c.group, pl), fm)
     x2 := [x[i] + o[i] for i in 0..c.dim]
     h2 := rms32m(x2, l.ln2, eps, rm)
-    gu := matvec32m(l.gu, c.group, pack32p(h2, c.group, pl), rm)
+    gu := matvec32m(l.gu, c.group, pack32p(h2, c.group, pl), fm)
     a := [gu[i] / (one + decode.exp32(-gu[i])) * gu[c.ffn + i] for i in 0..c.ffn]
-    dn := matvec32m(l.down, c.group, pack32p(a, c.group, pl), rm)
+    dn := matvec32m(l.down, c.group, pack32p(a, c.group, pl), fm)
     [x2[i] + dn[i] for i in 0..c.dim]
 
 ## Appends a stacked layer to the plan: reads buffer `xb`, returns the buffer of its output.
@@ -1626,7 +1629,7 @@ fn make_token(tc TokCfg) Token
         else
             p.tlayer("L{li} ", l, c, xb, kv, csb, snb, rc)
         t0 := time.mono_ns()
-        x = tlayer_cpu(l, c, x, mut kv, cs, sn, eps, tc.planes, rm)
+        x = tlayer_cpu(l, c, x, mut kv, cs, sn, eps, tc.planes, rm, rm)
         cpu_ns += time.mono_ns() - t0
         p.expect(ob, to64(x))
         xb = ob
@@ -1979,6 +1982,7 @@ fn Plan.pmatvec(
     xt int,
     sx int,
     xs int,
+    cx int,
     out int,
     group int,
     ntok int,
@@ -1998,8 +2002,8 @@ fn Plan.pmatvec(
     self.step(
         "fold",
         "fold_tok_f32",
-        [sums, m.sc, m.bi, sx, xs, if bias >= 0 then bias else sx, out],
-        [groups, ntok, m.rows, if bias >= 0 then 1 else 0, 0, planes],
+        [sums, m.sc, m.bi, sx, xs, cx, if bias >= 0 then bias else sx, out],
+        [groups, ntok, m.rows, if bias >= 0 then 1 else 0, 0, planes, MID_BITS],
         m.rows * ntok,
         0,
     )
@@ -2011,12 +2015,13 @@ fn Plan.ppack(mut self, pre str, x int, cols int, group int, ntok int, tok0 int,
         xt: self.zero("{pre}.pxt", cols * planes * ntok),
         sx: self.zero("{pre}.psx", ntok * groups * 4),
         xs: self.zero("{pre}.pxs", ntok * groups * 4),
+        cx: self.zero("{pre}.pcx", ntok * groups * 4),
     )
     self.step(
         "pack",
         "pack_tok_f32",
-        [x, p.xt, p.sx, p.xs],
-        [group, pack_lim(group), cols, ntok, tok0, planes],
+        [x, p.xt, p.sx, p.xs, p.cx],
+        [group, pack_lim(group), cols, ntok, tok0, planes, MID_BITS],
         ntok * groups,
         0,
     )
@@ -2071,7 +2076,7 @@ fn Plan.playerp(
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     self.step("rms", "rms_tok_f32", [xb, ln1, h], [c.dim, eps_bits, 0, 0], ntok * 64, 64)
     p1 := self.ppack("{pre}p1", h, c.dim, c.group, ntok, 0, planes)
-    self.pmatvec(sums, mqkv, p1.xt, p1.sx, p1.xs, qkv, c.group, ntok, mqkv.bias, planes)
+    self.pmatvec(sums, mqkv, p1.xt, p1.sx, p1.xs, p1.cx, qkv, c.group, ntok, mqkv.bias, planes)
     self.step(
         "rope",
         "rope_tok_f32",
@@ -2121,14 +2126,14 @@ fn Plan.playerp(
         0,
     )
     p2 := self.ppack("{pre}p2", att, c.dim, c.group, ntok, 0, planes)
-    self.pmatvec(sums, mo, p2.xt, p2.sx, p2.xs, ob, c.group, ntok, -1, planes)
+    self.pmatvec(sums, mo, p2.xt, p2.sx, p2.xs, p2.cx, ob, c.group, ntok, -1, planes)
     self.step("add", "add_f32", [xb, ob, x2], [], ntok * c.dim, 0)
     self.step("rms", "rms_tok_f32", [x2, ln2, h2], [c.dim, eps_bits, 0, 0], ntok * 64, 64)
     p3 := self.ppack("{pre}p3", h2, c.dim, c.group, ntok, 0, planes)
-    self.pmatvec(sums, mgu, p3.xt, p3.sx, p3.xs, gu, c.group, ntok, -1, planes)
+    self.pmatvec(sums, mgu, p3.xt, p3.sx, p3.xs, p3.cx, gu, c.group, ntok, -1, planes)
     self.step("swiglu", "swiglu_tok_f32", [gu, ab], [c.ffn], ntok * c.ffn, 0)
     p4 := self.ppack("{pre}p4", ab, c.ffn, c.group, ntok, 0, planes)
-    self.pmatvec(sums, md, p4.xt, p4.sx, p4.xs, dn, c.group, ntok, -1, planes)
+    self.pmatvec(sums, md, p4.xt, p4.sx, p4.xs, p4.cx, dn, c.group, ntok, -1, planes)
     self.step("add", "add_f32", [x2, dn, out], [], ntok * c.dim, 0)
     out
 
@@ -2180,7 +2185,7 @@ fn make_prefill(tc TokCfg, ntok int, cpu bool) Token
         if cpu
             t0 := time.mono_ns()
             for t in 0..ntok
-                xs[t] = tlayer_cpu(l, c, xs[t], mut kv, cs[t], sn[t], eps, tc.planes, 0)
+                xs[t] = tlayer_cpu(l, c, xs[t], mut kv, cs[t], sn[t], eps, tc.planes, 0, 1)
             cpu_ns += time.mono_ns() - t0
             p.expect(ob, to64(xs.flatten()))
         xb = ob
@@ -2193,7 +2198,7 @@ fn make_prefill(tc TokCfg, ntok int, cpu bool) Token
     tokb := p.zero("token", 8)
     p.step("rms", "rms_tok_f32", [xb, lnb, hf], [c.dim, eps_bits, 0, ntok - 1], 64, 64)
     ph := p.ppack("head", hf, c.dim, c.group, 1, ntok - 1, tc.planes)
-    p.pmatvec(psums, mh, ph.xt, ph.sx, ph.xs, logits, c.group, 1, -1, tc.planes)
+    p.pmatvec(psums, mh, ph.xt, ph.sx, ph.xs, ph.cx, logits, c.group, 1, -1, tc.planes)
     p.step("argmax", "argmax_f32", [logits, tokb], [tc.vocab], 256, 256)
     if not cpu
         return Token(tc: tc, plan: p, cpu_ns: 0, tok: -1)

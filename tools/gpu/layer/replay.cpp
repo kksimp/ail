@@ -161,8 +161,8 @@ static int replay(const char *path) {
         else if (k == "kv_append_at_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { kv_append_at_f32(F32(0), U16(1), U16(2), c[0], c[1], c[2], i, l, g); });
         else if (k == "swiglu_at_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { swiglu_at_f32(F32(0), F32(1), c[0], i, l, g); });
         else if (k == "rms_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rms_tok_f32(F32(0), F32(1), F32(2), c[0], c[1], c[2], c[3], i, l, g); });
-        else if (k == "pack_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { pack_tok_f32(F32(0), b[1], F32(2), F32(3), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
-        else if (k == "fold_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_tok_f32((int *)b[0], U16(1), U16(2), F32(3), F32(4), F32(5), F32(6), c[0], c[1], c[2], c[3], c[4], c[5], i, l, g); });
+        else if (k == "pack_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { pack_tok_f32(F32(0), b[1], F32(2), F32(3), F32(4), c[0], c[1], c[2], c[3], c[4], c[5], c[6], i, l, g); });
+        else if (k == "fold_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { fold_tok_f32((int *)b[0], U16(1), U16(2), F32(3), F32(4), F32(5), F32(6), F32(7), c[0], c[1], c[2], c[3], c[4], c[5], c[6], i, l, g); });
         else if (k == "rope_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { rope_tok_f32(F32(0), F32(1), F32(2), c[0], c[1], c[2], i, l, g); });
         else if (k == "kv_append_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { kv_append_tok_f32(F32(0), U16(1), U16(2), c[0], c[1], c[2], c[3], i, l, g); });
         else if (k == "attn_scores_tok_f32") dispatch(n, tg, [&](uint i, uint l, uint g) { attn_scores_tok_f32(F32(0), U16(1), F32(2), c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], i, l, g); });
