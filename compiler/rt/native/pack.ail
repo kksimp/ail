@@ -27,89 +27,33 @@ fn pack_trap(code int, head str, tail str)
     flush_to(2)
     sys_exit(1)
 
-## `v.round().to_int()` (type.num.9): the truncation and the remainder are exact, so a remainder of a half or more away from
-## zero adds one; a number past the `int` range or NaN traps as `to_int` does.
-fn pack_round(v float) int
-    t := v.to_int()
-    d := v - t.to_float()
-    if d >= 0.5
-        return t + 1
-    if d <= -0.5
-        return t - 1
-    t
-
-## `sx` made `total` long (it keeps its room); its data address.
-fn pack_room(sx List[float], total int) int
-    q := list_addr(sx)
-    if total > load64(q + 8)
-        store64(q + 16, alloc_raw(8 * total, data_kind(8)))
-        store64(q + 8, total)
-    store64(q, total)
-    load64(q + 16)
-
 ## The three planes (`n` bytes each, one after the other) of `x`: per group the scale `sa / lim` (`sa` the magnitudes added
 ## in order, 1.0 when 0), `xi = (x * (1.0 / scale)).round()` as digits `d0 + 256 * d1 + 65536 * d2`, each from -128 to 127,
-## the group's even inputs before its odd ones. `sx` is made `n / group` long.
+## the group's even inputs before its odd ones. `sx` is made `n / group` long. By `pack_run` (rt/native/rows.ail): the
+## assembled kernel where there is one (kksimp/ail#1887), else `pack_def`, the same numbers.
 fn pack_planes(sx List[float], x List[float], group int) str
     n := load64(list_addr(x))
     gs := n / group
-    sd := pack_room(sx, gs)
-    xd := load64(list_addr(x) + 16)
-    r := str_new(3 * n, 3 * n)
-    p0 := r + 16
-    p1 := p0 + n
-    p2 := p1 + n
-    lim := (33554431 / 15 - group / 2).to_float()
-    half := group / 2
-    for gi in 0..gs
-        g := gi * group
-        mut sa := 0.0
-        for j in g..g + group
-            sa += loadf(xd + 8 * j).abs()
-        s := if sa > 0.0 then sa / lim else 1.0
-        inv := 1.0 / s
-        storef(sd + 8 * gi, s)
-        for odd in 0..2
-            o := g + odd * half
-            for k in 0..half
-                xi := pack_round(loadf(xd + 8 * (g + 2 * k + odd)) * inv)
-                d0 := ((xi + 128) & 255) - 128
-                r1 := (xi - d0) >> 8
-                d1 := ((r1 + 128) & 255) - 128
-                d2 := (r1 - d1) >> 8
-                store8(p0 + o + k, d0 & 255)
-                store8(p1 + o + k, d1 & 255)
-                store8(p2 + o + k, d2 & 255)
+    store64(list_addr(sx), 0)
+    r := pack_run(sx, x, group, (33554431 / 15 - group / 2).to_float(), 3, gs)
+    store64(list_addr(sx), gs)
     str_at(r)
 
 ## One plane of `i8` (`n` bytes): per group the scale `max / 127.0` (1.0 when 0), the digit `(x * (1.0 / scale)).round()`, even
 ## inputs before odd. `sx` is made `2 * n / group` long: the scales, then the corrections `7.5 * (sum - scale * sum of the
-## digits)` (the sum of the inputs added in order, the digits as a number).
+## digits)` (the sum of the inputs added in order, the digits as a number). `pack_run` gives each group's scale and
+## `sum - scale * sum of the digits` side by side; they are put in this order here.
 fn pack_i8(sx List[float], x List[float], group int) str
     n := load64(list_addr(x))
     gs := n / group
-    sd := pack_room(sx, 2 * gs)
-    xd := load64(list_addr(x) + 16)
-    r := str_new(n, n)
-    p0 := r + 16
-    half := group / 2
+    store64(list_addr(sx), 0)
+    r := pack_run(sx, x, group, 127.0, 1, gs)
+    sd := load64(list_addr(sx) + 16)
+    tmp := alloc_raw(16 * gs + 8, KIND_ATOMIC)
+    for i in 0..2 * gs
+        store64(tmp + 8 * i, load64(sd + 8 * i))
     for gi in 0..gs
-        g := gi * group
-        mut mx := 0.0
-        mut sum := 0.0
-        for j in g..g + group
-            v := loadf(xd + 8 * j)
-            mx = mx.max(v.abs())
-            sum += v
-        s := if mx > 0.0 then mx / 127.0 else 1.0
-        inv := 1.0 / s
-        storef(sd + 8 * gi, s)
-        mut si := 0
-        for odd in 0..2
-            o := g + odd * half
-            for k in 0..half
-                xi := pack_round(loadf(xd + 8 * (g + 2 * k + odd)) * inv)
-                si += xi
-                store8(p0 + o + k, xi & 255)
-        storef(sd + 8 * (gs + gi), 7.5 * (sum - s * si.to_float()))
+        storef(sd + 8 * gi, loadf(tmp + 16 * gi))
+        storef(sd + 8 * (gs + gi), 7.5 * loadf(tmp + 16 * gi + 8))
+    store64(list_addr(sx), 2 * gs)
     str_at(r)

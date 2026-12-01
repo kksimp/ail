@@ -10,6 +10,8 @@
 
 ## The runtime global caching `dotprod_ok` (ADR 1347): 0 not asked yet, 1 the CPU has the dot product instructions, 2 it
 ## has not, 3 x86-64 with AVX512-VNNI only, 4 ARM64 with the dot product and `smmla` too (ADR 1365). Threads that ask at the same time store the same value.
+## 8 is added where the environment has `AIL_ROWS4=0` (`rows4_ok` is then false: a switch for timing the fused `rows_u4i8`
+## kernels against the two-step path, rt/native/rows.ail); `dp_level` is the value without it.
 DOTPROD_OK := 72
 
 ## True when the dot product kernels may run. `dotprod_ok` (bmq.ail) walks the process's auxiliary vector on Linux, so
@@ -26,13 +28,26 @@ fn dp_ok() bool
         v = if ok == 1 then 1 elif ok == 3 then 3 else 2
         if v == 1 and target() != 0 and i8mm_ok() == 1
             v = 4
+        r := env_raw("AIL_ROWS4")
+        if str_addr(r) != 0 and load64(str_addr(r)) == 1 and load8(str_addr(r) + 16) == 48
+            v += 8
         store64(p, v)
+    v = v & 7
     v == 1 or v == 3 or v == 4
+
+## The value of `DOTPROD_OK` without the `AIL_ROWS4=0` mark (after `dp_ok` has filled it).
+fn dp_level() int
+    load64(global(DOTPROD_OK)) & 7
+
+## False where the environment has `AIL_ROWS4=0` (asks `dp_ok` first so that the slot is filled).
+fn rows4_on() bool
+    dp_ok()
+    load64(global(DOTPROD_OK)) < 8
 
 ## True on ARM64 when the CPU also has the 8-bit integer matrix multiply (`smmla`, FEAT_I8MM): `DOTPROD_OK` is 4 (ADR 1365).
 fn mm_ok() bool
     t := target()
-    (t == 1 or t == 2) and (dp_ok() and load64(global(DOTPROD_OK)) == 4)
+    (t == 1 or t == 2) and (dp_ok() and dp_level() == 4)
 
 ## 1 when the CPU has FEAT_I8MM, as the kernels of kernels_mm.ail need: macOS asks `sysctlbyname` for
 ## `hw.optional.arm.FEAT_I8MM` (the M1 has none, the M2 and later do), Linux reads AT_HWCAP2 (26) of the auxiliary vector
@@ -72,7 +87,7 @@ fn i8mm_ok() int
 ## the `_dp` ones assembled with the EVEX form of `vpdpbusd` (x86-64 only; the AIL bodies below are what any other target runs,
 ## and never does). Asks `dp_ok` first so that the slot is filled.
 fn dp_z() bool
-    dp_ok() and load64(global(DOTPROD_OK)) == 3
+    dp_ok() and dp_level() == 3
 
 ## True on ARM64 when the CPU has the dot product instructions: `dotprod_ok() == 1`, with the answer kept in `DOTPROD_OK`
 ## by `dp_ok`, so a row kernel can ask it on every row.
@@ -196,25 +211,38 @@ fn x86_dp() bool
     t := target()
     (t == 0 or t == 3) and dp_ok()
 
+## The kernel slot's value with `dp_ok`'s answer in it (a load once the slot is filled, so a short dot does not pay four
+## calls to ask what the CPU is): 1 AVX-VNNI or `sdot`, 3 AVX512-VNNI only, 4 `sdot` and `i8mm`, 2 none (the low three bits: a later mark above them is not part of the level).
+fn dp_slot() int
+    p := global(DOTPROD_OK)
+    v := load64(p)
+    if v == 0
+        dp_ok()
+        return load64(p) & 7
+    v & 7
+
 ## The general dot kernels by the CPU: the `_dz` form with AVX512-VNNI only, the `_dp` form with AVX-VNNI, else the AVX2 or `sdot`-free kernel.
 fn dot_i8_k(p int, q int, n int) int
-    if dp_z()
+    v := dp_slot()
+    if v == 3
         return vec_dot_i8_dz(p, q, n)
-    if x86_dp()
+    if (v == 1 or v == 3 or v == 4) and (target() == 0 or target() == 3)
         return vec_dot_i8_dp(p, q, n)
     vec_dot_i8(p, q, n)
 
 fn dot_u8i8_k(p int, q int, n int) int
-    if dp_z()
+    v := dp_slot()
+    if v == 3
         return vec_dot_u8i8_dz(p, q, n)
-    if x86_dp()
+    if (v == 1 or v == 3 or v == 4) and (target() == 0 or target() == 3)
         return vec_dot_u8i8_dp(p, q, n)
     vec_dot_u8i8(p, q, n)
 
 fn dot_u4i8_k(p int, q int, n int, h int) int
-    if dp_z()
+    v := dp_slot()
+    if v == 3
         return vec_dot_u4i8_dz(p, q, n, h)
-    if x86_dp()
+    if (v == 1 or v == 3 or v == 4) and (target() == 0 or target() == 3)
         return vec_dot_u4i8_dp(p, q, n, h)
     vec_dot_u4i8(p, q, n, h)
 

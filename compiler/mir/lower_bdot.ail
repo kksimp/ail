@@ -181,7 +181,16 @@ fn Lower.bdot_sum(mut self, a DotSide, b DotSide, name str, npos ast.Pos) Val?
         return Val(id: sq, ty: t)
     unsigned := name == "dot_u8i8"
     texts := trap_texts("type.bytes.19", npos)
-    n := call("rt.bytes_dot_len", [na, nb, texts[0], texts[1]], Ty.Int)
+    # The length check is a compare here and a cold trap block, so the hot path is one call (as for `dot_u4i8`).
+    fail := new_block()
+    self.check(op("eq", [na, nb], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    call("rt.bytes_dot_len", [na, nb, texts[0], texts[1]], Ty.Int)
+    finish(unreachable_term())
+    cur = good
+    n := na
     u := konst(if unsigned then 1 else 0, Ty.Int)
     s := call("rt.bytes_dot", [a.list, a.from, b.list, b.from, n, u], Ty.Int)
     Val(id: s, ty: Ty.Int)

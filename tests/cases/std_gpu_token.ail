@@ -1,0 +1,56 @@
+## std.gpu.45-48: a decode token on the device (`upload_qmat`, `upload_f32`, `open_decoder`, `step`, `read_logits`) on a
+## one-layer model. Prints `gpu token ok` on every host: where there is no Metal it stops there. The bits against the CPU
+## are checked by `tools/gpu/layer/run.sh decoder` (std.gpu.49).
+use std.gpu
+use std.gpu.token
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu token ok")
+        return
+    cfg := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 1,
+        vocab: 100,
+        group: 32,
+        maxn: 16,
+        planes: 3,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    part := |rows int, cols int, bias bool| token.QPart(
+        rows: rows,
+        w: bytes.from_list([(i * 37 % 256).to_u8() for i in 0..rows * cols / 2]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x20.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 32 * 2
+        ]),
+        bi: bytes.from_list([0.to_u8() for _i in 0..rows * cols / 32 * 2]),
+        bias: if bias then [0.0 for _r in 0..rows] else [],
+    )
+    qm := |rows int, cols int, bias bool| token.upload_qmat(dev, cols, [part(rows, cols, bias)])
+    layer := token.TokenLayer(
+        qkv: qm(128, 64, true)?,
+        o: qm(64, 64, false)?,
+        gu: qm(256, 64, false)?,
+        down: qm(64, 128, false)?,
+        ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+    )
+    d := token.open_decoder(
+        dev,
+        cfg,
+        [layer],
+        token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        qm(100, 64, false)?,
+    )?
+    t := d.step([0.5 for _i in 0..64], 0)?
+    assert(t >= 0 and t < 100, "step returns a token of the vocabulary")
+    assert(d.read_logits()?.len() == 100, "read_logits gives vocab logits")
+    print("gpu token ok")

@@ -98,6 +98,32 @@ fn sys_mmap_lazy(n int) int
     flags := if t == 2 then 4098 else 16418
     syscall(k, 0, n, 3, flags, -1, 0)
 
+## macOS: the worker stack region (`STACKS`), mapped before the heap exists, below the main stack. The
+## stack check compares the stack pointer with one limit, the main stack's, so a worker's call
+## reaches the check's slow path only when its stack lies below it (err.trap.1, #1741). The system
+## may place a large mapping above the main stack, and the heap's reservation takes the gap below
+## it, so the region is taken first. Hints walk down from the main limit (`argv` less the stack
+## size `stack_use` counts, read with `buf`, 16 bytes) in 128 MiB steps to the 4 GiB the zero page
+## ends at. No hint that works leaves `STACKS` 0, and `pool` maps it as before.
+fn stacks_reserve(argv int, buf int)
+    if target() != 2
+        return
+    syscall(194, 3, buf, 0, 0, 0, 0)
+    mut size := load64(buf)
+    if size <= 0 or size > 1073741824
+        size = STACK_DEFAULT
+    lim := argv - (if size > 2 * STACK_RESERVE then size - STACK_RESERVE else size / 2)
+    n := (MAXW + 1) * STACK_SZ
+    mut hint := (lim - n) / STACK_SZ * STACK_SZ
+    while hint > 4294967296
+        got := syscall(197, hint, n, 3, 4098, -1, 0)
+        if got >= 0 and got + n <= lim
+            store64(global(STACKS), (got + STACK_SZ - 1) / STACK_SZ * STACK_SZ)
+            return
+        if got >= 0
+            syscall(73, got, n, 0, 0, 0, 0)
+        hint -= 134217728
+
 # ---- locks and threads (ADR 0599, 0600) ----
 
 ## macOS has no futex: `__ulock_wait` and `__ulock_wake` of libSystem do the
@@ -282,6 +308,7 @@ fn init(argc int, argv int)
     store64(global(ARGV), argv)
     store64(global(OUT_BUF), sys_mmap(OUT_CAP))
     store64(global(OUT_LEN), 0)
+    stacks_reserve(argv, load64(global(OUT_BUF)))
     heap_init(argv)
     box_init()
     empty_init()
