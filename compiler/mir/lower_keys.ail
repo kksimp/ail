@@ -60,7 +60,7 @@ fn Lower.shape_from(self, t Ty, outer List[str], offs List[int], base int) str
                 for f in c.fields
                     ts.push(f.ty)
                 head := "V{ts.len()};"
-                inner := self.field_shapes(ts, ns, os, base + out.len() + head.len())
+                inner := self.variant_shapes(ts, ns, os, base + out.len() + head.len())
                 if inner == "!"
                     return ""
                 out = "{out}{head}{inner}"
@@ -112,6 +112,23 @@ fn Lower.field_shapes(self, ts List[Ty], outer List[str], offs List[int], base i
         if s == ""
             return "!"
         out = "{out}{s}"
+    out
+
+## `field_shapes` for the fields of an enum variant: a struct kept in the
+## object (`inline_width`, mem.layout.2) is `I` and its `S n ; shapes`, its
+## fields being consecutive words of the object.
+fn Lower.variant_shapes(self, ts List[Ty], outer List[str], offs List[int], base int) str
+    mut out := ""
+    for t in ts
+        mut at := base + out.len()
+        mut mark := ""
+        if self.inline_width(t) > 0
+            mark = "I"
+            at += 1
+        s := self.shape_from(t, outer, offs, at)
+        if s == ""
+            return "!"
+        out = "{out}{mark}{s}"
     out
 
 ## `S n ; shapes` for the field types `ts`, or "" when one can't be a key.
