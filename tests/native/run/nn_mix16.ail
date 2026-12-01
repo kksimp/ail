@@ -1,0 +1,123 @@
+# type.bytes.38 (kksimp/ail#1964): `mix_f16` on rows of 16 half-precision numbers (`rt.vec_mix16h` where it is
+# assembled, four rows a step) is bit for bit the loop a caller writes with `dot_f16_le`: random halves over every bit
+# pattern (subnormals, zeros of both signs, infinities, NaNs) and over a normal range, weights and starting sums with
+# both zeros, positions past the last one weighted 0.0 (a block not yet full), row counts that leave 0 to 3 rows past
+# the last four, several heads, weight offsets and strides, and value offsets. Compared by the bytes of each double.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+## `n` half-precision numbers: any 16 bits (`harsh`), or a sign, an exponent from 2^-9 to 2^5 and a random fraction.
+fn halves(n int, seed int, harsh bool) bytes
+    mut x := seed
+    mut out := List[u8]()
+    for _i in 0..n
+        x = step(x)
+        mut h := (x >> 30) & 65535
+        if not harsh
+            h = (h & 33791) | (((((x >> 50) & 255) % 15) + 6) << 10)
+        out.push_u16_le(h)
+    bytes.from_list(out)
+
+POOL := [0.0, -0.0, 1.0, -0.5, 0.0625, 1.0e-300, -3.0e300, 0.3333, 7.25, -2.0e-7, 1.0e-30, 0.999]
+
+## `n` doubles: from POOL, or random ones in -1..1 (softmax weights are in 0..1).
+fn nums(n int, seed int, pooled bool) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = step(x)
+        if pooled
+            out.push(POOL[((x >> 40) & 255) % POOL.len()])
+        else
+            out.push(((x >> 11) % 2000001 - 1000000).to_float() * 0.000001)
+    out
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    mut x := List[u8]()
+    mut y := List[u8]()
+    for i in 0..a.len()
+        x.push_f64_le(a[i])
+        y.push_f64_le(b[i])
+    x == y
+
+## One call against the loop: `rep` heads of `m` rows, the weights of head `j` from `t0 + j * ws`, of which those past
+## position `n` (0 to 16) are 0.0, the values from byte `vb`.
+fn case(m int, rep int, n int, t0 int, ws int, vb int, seed int, harsh bool, pooled bool) bool
+    mut wt := nums(t0 + (rep - 1) * ws + 16 + 5, seed, pooled)
+    for j in 0..rep
+        for t in n..16
+            wt[t0 + j * ws + t] = 0.0
+    vc := halves(vb / 2 + 16 * m + 3, seed + 1, harsh)
+    start := nums(rep * m, seed + 2, true)
+    mut got := start.slice(0)
+    got.mix_f16(wt, t0, ws, rep, vc, vb, 16)
+    mut want := start.slice(0)
+    for j in 0..rep
+        for i in 0..m
+            b := vb + 32 * i
+            w0 := t0 + j * ws
+            want[j * m + i] += wt[w0..w0 + 16].dot_f16_le(vc[b..b + 32])
+    same(got, want)
+
+## Sums of zeros: weights of +0.0 and -0.0, values of +1 and -1 with the signs that make every product of an even row
+## -0.0 (a sum `rt.vec_dot16h` makes +0.0), starting sums of both zeros, so a kernel that adds the raw products differs.
+fn zeros_case(m int, seed int) bool
+    mut x := seed
+    mut wt := List[float]()
+    for _t in 0..16
+        x = step(x)
+        wt.push(if ((x >> 40) & 1) == 0 then 0.0 else -0.0)
+    mut vs := List[u8]()
+    for i in 0..m
+        for t in 0..16
+            x = step(x)
+            neg := if i % 2 == 0 then wt[t] == 0.0 and 1.0 / wt[t] > 0.0 else ((x >> 40) & 1) == 1
+            vs.push_f16_le(if neg then -1.0 else 1.0)
+    vc := bytes.from_list(vs)
+    start := [if i % 3 == 0 then 0.0 else -0.0 for i in 0..m]
+    mut got := start.slice(0)
+    got.mix_f16(wt, 0, 16, 1, vc, 0, 16)
+    mut want := start.slice(0)
+    for i in 0..m
+        want[i] += wt.dot_f16_le(vc[32 * i..32 * i + 32])
+    same(got, want)
+
+fn main()
+    mut cases := 0
+    mut bad := 0
+    mut seed := 1
+    for m in [1, 3, 4, 5, 7, 8, 13, 16, 64, 128, 130]
+        for rep in [1, 2, 3]
+            for n in [16, 1, 5, 15]
+                for mode in 0..4
+                    t0 := seed % 7
+                    ws := 16 + seed % 3 * 5
+                    vb := 2 * (seed % 4)
+                    if not case(m, rep, n, t0, ws, vb, seed, mode % 2 == 1, mode >= 2)
+                        bad += 1
+                        print("differs: m {m} rep {rep} n {n} mode {mode} seed {seed}")
+                    cases += 1
+                    seed += 1
+    for m in [4, 7, 8, 64]
+        for k in 0..4
+            if not zeros_case(m, 50 + k)
+                bad += 1
+                print("differs: zeros m {m} seed {50 + k}")
+            cases += 1
+    # The blocks of a cache one after the other into one sum, as decode attention adds them.
+    mut got := nums(128, 9, true)
+    mut want := got.slice(0)
+    for blk in 0..50
+        wt := nums(16 * 50, 77, false)
+        vc := halves(16 * 128, blk + 100, blk % 2 == 0)
+        got.mix_f16(wt, 16 * blk, 0, 1, vc, 0, 16)
+        for i in 0..128
+            want[i] += wt[16 * blk..16 * blk + 16].dot_f16_le(vc[32 * i..32 * i + 32])
+    if not same(got, want)
+        bad += 1
+        print("differs: 50 blocks")
+    cases += 1
+    print("{cases} cases, {bad} differ")

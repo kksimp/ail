@@ -6,10 +6,13 @@
 ## a call, so they are left alone; no fused multiply-add).
 ## The AIL body in compiler/rt/native/nn.ail is the definition. rdi = p, rsi = q, rdx = r, rcx = n, r8 = out.
 pub fn is_nn_kernel(name str) bool
-    name == "rt.vec_dot16hx2"
+    name == "rt.vec_dot16hx2" or name == "rt.vec_mix16h"
 
 pub fn gen_nn_kernel(mut a Asm, name str)
-    kernel_dot16hx2(mut a)
+    if name == "rt.vec_mix16h"
+        kernel_mix16h(mut a)
+    else
+        kernel_dot16hx2(mut a)
 
 fn kernel_dot16hx2(mut a Asm)
     for k in 0..8
@@ -38,5 +41,43 @@ fn kernel_dot16hx2(mut a Asm)
         a.vunpckhpd(b + 1, b, b)
         a.vsd_rrr("fadd", b, b, b + 1)
         a.vmovsd_mr(at(R8, 8 * r), b)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_mix16h(p, q, rows, out)` (type.bytes.38, kksimp/ail#1964): `rt.vec_dot16h` of the 16 doubles at `p` with each
+## row of 16 halves from `q`, added to `out`, four rows a step. Row `d`'s four products of four (ymm4..ymm7, the halves
+## widened by `vcvtph2ps` and `vcvtps2pd`, times the weights read in place) are halved as `rt.vec_dot16h` halves its
+## partial sums: lanes `l` and `l + 8`, then `l + 4`, into ymm`d`. The last two levels for four rows at once: `vperm2f128`
+## pairs the low and the high halves of rows 0 and 2 (1 and 3), one `vaddpd` adds them, and `vhaddpd` adds each pair,
+## the sums of rows 0 to 3 in order. Every addition has `rt.vec_dot16h`'s operands in its order. Its partial sums start
+## at `0.0 + product`, which only turns a product of -0.0 into +0.0; a sum of such terms is the sum of the raw ones with
+## -0.0 turned into +0.0, so one `0.0 + sum` a row gives the same bits. Then `out + sum`. Only ymm0..ymm7 are used.
+## The AIL body in compiler/rt/native/nn.ail is the definition. rdi = p, rsi = q, rdx = rows (a multiple of 4, not 0),
+## rcx = out.
+fn kernel_mix16h(mut a Asm)
+    top := a.label()
+    a.bind(top)
+    for d in 0..4
+        for k in 0..4
+            a.vcvtph2ps_rm(4 + k, at(RSI, 32 * d + 8 * k))
+            a.vcvtps2pd(4 + k, 4 + k)
+            a.vpd256_rrm("fmul", 4 + k, 4 + k, at(RDI, 32 * k))
+        a.vpd256_rrr("fadd", 4, 4, 6)
+        a.vpd256_rrr("fadd", 5, 5, 7)
+        a.vpd256_rrr("fadd", d, 4, 5)
+    for r in 0..2
+        a.vperm2f128(6, r, r + 2, 32)
+        a.vperm2f128(7, r, r + 2, 49)
+        a.vpd256_rrr("fadd", 4 + r, 6, 7)
+    a.vhaddpd256(6, 4, 5)
+    a.vpd_rrr(87, 7, 7, 7)
+    a.vpd256_rrr("fadd", 6, 7, 6)
+    a.vmovupd_rm(7, at(RCX, 0))
+    a.vpd256_rrr("fadd", 7, 7, 6)
+    a.vmovupd_mr(at(RCX, 0), 7)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("sub", RDX, 4)
+    a.jcc(CC_NE, top)
     a.vzeroupper()
     a.ret()
