@@ -21,8 +21,9 @@ given back at the middle weight) the top token agreed on 12 of 12 prompts and th
 - With `planes` 1 the packing kernels also write `cx[g] = mid * (xs[g] - sx[g] * float(digit sum))`, the buffer the fused
   product already reads as `cx` in mode 1 of the fold. `mid` is a kernel argument (7.5 for MLX 4-bit).
 - The mode is opt-in, as in ail-llm; three digits remain the default and the exact profile.
-- Decode first: `rms_pack_f32`, `swiglu_pack_f32`, `attn_sum_pack_f32`. The batched prefill (`pack_tok_f32`, `fold_tok_f32`) is a
-  follow-up; its one-digit plans already differed from their CPU reference before this change.
+- Decode: `rms_pack_f32`, `swiglu_pack_f32`, `attn_sum_pack_f32`. The batched prefill (`pack_tok_f32`, `fold_tok_f32`) has it
+  too: `pack_tok_f32` writes `cx` and `fold_tok_f32` folds one digit in mode 1 with it. Their one-digit plans used to differ
+  from the CPU reference (mode 1 on the device, mode 0 in the reference); the reference now uses mode 1, and all plans match.
 
 ## Verification
 

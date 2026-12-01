@@ -447,13 +447,13 @@ kernels add a token to the grid and to the offsets and change no operation. A ca
 cache the decode step fills when it is run on the same tokens one at a time. `Prefill32.rms(x, w, y, n, eps_bits, mode, base,
 ntok)` is `Ops32.rms` of tokens `base .. base + ntok - 1`, in and out at the token's row. *(ADR 1370)*
 
-**std.gpu.28** — `Prefill32.pack(x, xt, sx, xs, cols, group, ntok, tok0, planes)` packs rows `tok0 ..` of `x` for one product of
+**std.gpu.28** — `Prefill32.pack(x, xt, sx, xs, cx, cols, group, ntok, tok0, planes, mid)` packs rows `tok0 ..` of `x` for one product of
 `planes * ntok` lanes of the integer kernel (`block_u4i8` on the device, `tw = planes * ntok`): the expressions of
 `Kernels32.pack` (`planes` 3) or of `planes` 1 of std.gpu.21 (one digit from -127 to 127, the scale the group's largest
 magnitude over 127). The digits of token `t`, plane `p`, are lane `p * ntok + t` (plane-major), 4 inputs a lane word as in
-the one-token layout; `sx` and `xs` hold `cols / group` numbers a token, token-major. *(ADR 1370)*
+the one-token layout; `sx` and `xs` hold `cols / group` numbers a token, token-major. With `planes` 1 it also writes `cx` (`cols / group` a token) as std.gpu.44 gives it; with 3, `cx` is not written. *(ADR 1370, ADR 1427)*
 
-**std.gpu.29** — `Prefill32.fold(sums, sc, bi, sx, xs, bias, out, groups, ntok, rows, hasb, sfmt, planes)` is `Ops32.fold` mode 0 for
+**std.gpu.29** — `Prefill32.fold(sums, sc, bi, sx, xs, cx, bias, out, groups, ntok, rows, hasb, sfmt, planes, mid)` is `Ops32.fold` mode 0 (with `planes` 1, mode 1 with `cx` of std.gpu.44) for
 the sums of such a product, the groups added in order from 0.0, then the bias (`hasb` 1) as `Ops32.add` adds it; `out[t * rows + row]`.
 The weights are read once for all `ntok` tokens, which is what prefill gains over decoding the tokens one at a time. *(ADR 1370)*
 
@@ -554,5 +554,4 @@ the integer sum of the group's digits and `mid` the middle weight (7.5 for 4-bit
 operation. What rounding took from the group is `sum(x) - sx * d`; the correction gives it back at the middle weight, so a
 product's term in mode 1 of `fold32_term`, `s * (sx * v + cx) + b * xs`, is the 4-bit product of the unrounded inputs but for
 each input's rounding error times its weight's distance from the middle. With `planes` 3 `cx` is not written and `mid` not read.
-The one-digit mode is opt-in; three digits stay the exact one. The batched prefill packing (`pack_tok`) and its fold do not yet
-carry the correction. *(ADR 1427)*
+The one-digit mode is opt-in; three digits stay the exact one. The batched prefill packing (`pack_tok`) writes it too and its fold uses it. *(ADR 1427)*
