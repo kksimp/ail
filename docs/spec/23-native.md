@@ -1132,9 +1132,10 @@ fn main()
 ```
 
 **native.vec.9** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `i` of two
-`bytes` as `u8` or `i8` (`u8` times `i8`, or `i8` times `i8`), multiplies the two and adds the product to a carried
-`int` sum may be replaced by one call of the kernel behind `a.dot_u8i8(b)` and `a.dot_i8(b)` (type.bytes.19) when
-the count is from 32 to 2^40 and the sum's start is within 2^62 of 0. The sum is exact, so the value is the scalar
+`bytes` as `u8` or `i8` (`u8` times `i8`, `i8` times `i8`, or `u8` times `u8`), multiplies the two and adds the product
+to a carried `int` sum, or that adds one `u8` read to the sum, may be replaced by one call of a kernel (the one behind
+`a.dot_u8i8(b)` and `a.dot_i8(b)`, type.bytes.19, or one for the `u8` product and for the `u8` sum) when the count is
+from 32 to 2^40 and the sum's start is within 2^62 of 0. The sum is exact, so the value is the scalar
 loop's, and no partial sum can overflow, so no trap moves; when a test fails the loop runs as written.
 `AIL_OPT_OFF=vbdot` keeps the loop. *(ADR 1426)*
 
