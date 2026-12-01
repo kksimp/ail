@@ -15,7 +15,15 @@
 
 ## Whether a value of the body is a term of the sum: a product of two bytes, or a byte read as `u8`.
 fn bdot_term(y BSym) bool
-    y.kind == "prod" or (y.kind == "byte" and not y.sg)
+    y.kind == "nsum" or y.kind == "prod" or (y.kind == "byte" and not y.sg and y.h < 0)
+
+## The loop-invariant value `h` when `a + b` is the counter `p` plus a value defined outside the loop, else -1.
+fn bdot_offset(lp LoopInfo, defs List[Def], p int, a int, b int) int
+    if a == p and not lp.member[defs[b].block]
+        return b
+    if b == p and not lp.member[defs[a].block]
+        return a
+    -1
 
 ## Fewest iterations that take the kernel.
 BDOT_MIN := 32
@@ -37,6 +45,8 @@ struct BSym
     k int
     sg bool
     sy bool
+    ## The loop-invariant value added to the counter in an index (`idx`, `ptr`, `byte`, `nsum`), or -1.
+    h int
 
 pub fn vec_bdots(f Func, on bool) Func
     if not on or opt_off("vbdot") or opt_off("vec") or f.name.starts_with("rt.")
@@ -114,19 +124,80 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
                 x := i.arg(0)
                 if lp.member[defs[x].block]
                     return none
-                sym[i.dst] = BSym(kind: "base", x: x, y: 0, k: 0, sg: false, sy: false)
+                sym[i.dst] = BSym(kind: "base", x: x, y: 0, k: 0, sg: false, sy: false, h: -1)
             elif i.op == "add"
                 a := i.arg(0)
                 bb := i.arg(1)
                 if a == c.p and const_of(f, defs, bb) != none
                     k := const_of(f, defs, bb) else return none
                     if k == 1 and i.dst == latch[c.k] and i.site < 0
-                        sym[i.dst] = BSym(kind: "step", x: 0, y: 0, k: 1, sg: false, sy: false)
+                        sym[i.dst] = BSym(
+                            kind: "step",
+                            x: 0,
+                            y: 0,
+                            k: 1,
+                            sg: false,
+                            sy: false,
+                            h: -1,
+                        )
                     else
-                        sym[i.dst] = BSym(kind: "idx", x: 0, y: 0, k: k, sg: false, sy: false)
+                        sym[i.dst] = BSym(
+                            kind: "idx",
+                            x: 0,
+                            y: 0,
+                            k: k,
+                            sg: false,
+                            sy: false,
+                            h: -1,
+                        )
+                elif sym.contains(a) and sym[a].kind == "idx" and const_of(f, defs, bb) != none
+                    k := const_of(f, defs, bb) else return none
+                    sym[i.dst] = BSym(
+                        kind: "idx",
+                        x: 0,
+                        y: 0,
+                        k: sym[a].k + k,
+                        sg: false,
+                        sy: false,
+                        h: sym[a].h,
+                    )
+                elif i.site < 0 and bdot_offset(lp, defs, c.p, a, bb) >= 0
+                    sym[i.dst] = BSym(
+                        kind: "idx",
+                        x: 0,
+                        y: 0,
+                        k: 0,
+                        sg: false,
+                        sy: false,
+                        h: bdot_offset(lp, defs, c.p, a, bb),
+                    )
                 elif a == s and sym.contains(bb) and bdot_term(sym[bb]) and i.dst == latch[j]
                     prod = bb
-                    sym[i.dst] = BSym(kind: "acc", x: 0, y: 0, k: 0, sg: false, sy: false)
+                    sym[i.dst] = BSym(kind: "acc", x: 0, y: 0, k: 0, sg: false, sy: false, h: -1)
+                elif sym.contains(a)
+                    and sym.contains(bb)
+                    and sym[a].kind == "nprod"
+                    and sym[bb].kind == "nprod"
+                    # The two nibble products of one packed byte: the low one against the bytes at the
+                    # counter, the high one against the bytes `h` on.
+                    nl := if sym[a].k == 0 then a else bb
+                    nh := if sym[a].k == 0 then bb else a
+                    if sym[nl].k != 0
+                        or sym[nh].k != 1
+                        or sym[nl].x != sym[nh].x
+                        or sym[nl].y != sym[nh].y
+                        return none
+                    if sym[nl].h >= 0 or sym[nh].h < 0
+                        return none
+                    sym[i.dst] = BSym(
+                        kind: "nsum",
+                        x: sym[nl].x,
+                        y: sym[nl].y,
+                        k: 0,
+                        sg: false,
+                        sy: false,
+                        h: sym[nh].h,
+                    )
                 else
                     mut base := a
                     mut ix := bb
@@ -144,30 +215,81 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
                         k: sym[ix].k,
                         sg: false,
                         sy: false,
+                        h: sym[ix].h,
                     )
             elif i.op == "prim" and i.name == "load8"
+                mut at := -1
+                mut hv := -1
+                mut xv := -1
                 if i.n == 2
                     # The folded form (fold.ail): the address of the bytes and the index, 16 past the counter.
                     p := i.arg(0)
                     ix := i.arg(1)
                     if not sym.contains(p) or sym[p].kind != "base" or not sym.contains(ix)
                         return none
-                    if sym[ix].kind != "idx" or sym[ix].k != 16
+                    if sym[ix].kind != "idx"
                         return none
-                    sym[i.dst] = BSym(kind: "byte", x: sym[p].x, y: 0, k: 0, sg: false, sy: false)
+                    at = sym[ix].k
+                    hv = sym[ix].h
+                    xv = sym[p].x
                 else
                     p := i.arg(0)
-                    if not sym.contains(p) or sym[p].kind != "ptr" or sym[p].k != 16
+                    if not sym.contains(p) or sym[p].kind != "ptr"
                         return none
-                    sym[i.dst] = BSym(kind: "byte", x: sym[p].x, y: 0, k: 0, sg: false, sy: false)
+                    at = sym[p].k
+                    hv = sym[p].h
+                    xv = sym[p].x
+                if at != 16
+                    return none
+                sym[i.dst] = BSym(kind: "byte", x: xv, y: 0, k: 0, sg: false, sy: false, h: hv)
+            elif i.op == "band"
+                v := i.arg(0)
+                if const_of(f, defs, i.arg(1)) != 15 or not sym.contains(v)
+                    return none
+                if sym[v].kind != "byte" or sym[v].sg or sym[v].h >= 0
+                    return none
+                sym[i.dst] = BSym(kind: "nib", x: sym[v].x, y: 0, k: 0, sg: false, sy: false, h: -1)
             elif i.op == "shl" or i.op == "shr"
                 v := i.arg(0)
-                if const_of(f, defs, i.arg(1)) != 56 or not sym.contains(v)
+                if not sym.contains(v)
                     return none
-                if i.op == "shl" and sym[v].kind == "byte" and not sym[v].sg
-                    sym[i.dst] = BSym(kind: "shl", x: sym[v].x, y: 0, k: 0, sg: false, sy: false)
+                sh := const_of(f, defs, i.arg(1))
+                if i.op == "shr"
+                    and sh == 4
+                    and sym[v].kind == "byte"
+                    and not sym[v].sg
+                    and sym[v].h < 0
+                    sym[i.dst] = BSym(
+                        kind: "nib",
+                        x: sym[v].x,
+                        y: 0,
+                        k: 1,
+                        sg: false,
+                        sy: false,
+                        h: -1,
+                    )
+                elif sh != 56
+                    return none
+                elif i.op == "shl" and sym[v].kind == "byte" and not sym[v].sg
+                    sym[i.dst] = BSym(
+                        kind: "shl",
+                        x: sym[v].x,
+                        y: 0,
+                        k: 0,
+                        sg: false,
+                        sy: false,
+                        h: sym[v].h,
+                    )
                 elif i.op == "shr" and sym[v].kind == "shl"
-                    sym[i.dst] = BSym(kind: "byte", x: sym[v].x, y: 0, k: 0, sg: true, sy: false)
+                    sym[i.dst] = BSym(
+                        kind: "byte",
+                        x: sym[v].x,
+                        y: 0,
+                        k: 0,
+                        sg: true,
+                        sy: false,
+                        h: sym[v].h,
+                    )
                 else
                     return none
             elif i.op == "mul"
@@ -175,7 +297,26 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
                 bb := i.arg(1)
                 if not sym.contains(a) or not sym.contains(bb)
                     return none
-                if sym[a].kind != "byte" or sym[bb].kind != "byte"
+                if sym[a].kind == "nib" or sym[bb].kind == "nib"
+                    # A nibble times a byte read as `i8`.
+                    nb := if sym[a].kind == "nib" then a else bb
+                    yb := if sym[a].kind == "nib" then bb else a
+                    if sym[yb].kind != "byte" or not sym[yb].sg
+                        return none
+                    sym[i.dst] = BSym(
+                        kind: "nprod",
+                        x: sym[nb].x,
+                        y: sym[yb].x,
+                        k: sym[nb].k,
+                        sg: false,
+                        sy: false,
+                        h: sym[yb].h,
+                    )
+                    continue
+                if sym[a].kind != "byte"
+                    or sym[bb].kind != "byte"
+                    or sym[a].h >= 0
+                    or sym[bb].h >= 0
                     return none
                 sym[i.dst] = BSym(
                     kind: "prod",
@@ -184,6 +325,7 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
                     k: 0,
                     sg: sym[a].sg,
                     sy: sym[bb].sg,
+                    h: -1,
                 )
             else
                 return none
@@ -200,7 +342,9 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
     mut unsigned := 1
     # The callee: the dot of `u8` and `i8` (`unsigned` 1), of two `i8` (0), of two `u8`, or the sum of `u8`.
     mut callee := "rt.bytes_dot"
-    if pr.kind == "byte"
+    if pr.kind == "nsum"
+        callee = "rt.bytes_dot4h"
+    elif pr.kind == "byte"
         callee = "rt.bytes_sum_u8"
     elif not pr.sg and pr.sy
         unsigned = 1
@@ -255,6 +399,8 @@ fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
         call = inst(tot, "call", [xa, lo, xb, lo, n, u])
     elif callee == "rt.bytes_dot_u8u8"
         call = inst(tot, "call", [xa, lo, xb, lo, n])
+    elif callee == "rt.bytes_dot4h"
+        call = inst(tot, "call", [pr.x, lo, pr.y, lo, n, pr.h])
     call.name = callee
     kb.push(call)
     send := bnew(mut g, Ty.Int)

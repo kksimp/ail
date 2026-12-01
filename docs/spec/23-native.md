@@ -1152,6 +1152,26 @@ fn main()
     print(dot(a, b))
 ```
 
+**native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
+`bytes` `w` as `u8`, and adds to a carried `int` sum the product of its low nibble (`& 15`) and byte `k` of a `bytes` `x`
+read as `i8`, plus the product of its high nibble (`>> 4`) and byte `h + k` of `x` read as `i8`, with `h` fixed in the
+loop, may be replaced by one call of the kernel behind `w.dot_u4i8(x)` (type.bytes.23) under the guards of native.vec.9.
+The sum is exact, so the value and the trap are the scalar loop's. `AIL_OPT_OFF=vbdot` keeps the loop. *(ADR 1430)*
+
+```ail rules=native.vec.10
+fn dot4(w bytes, x bytes, h int) int
+    mut s := 0
+    for k in 0..w.len()
+        b := w.u8(k)
+        s += (b & 15) * x.i8(k) + (b >> 4) * x.i8(h + k)
+    s
+
+fn main()
+    w := bytes.from_list([(i * 7 % 256).to_u8() for i in 0..40])
+    x := bytes.from_list([(i * 13 % 256).to_u8() for i in 0..80])
+    print(dot4(w, x, 40))
+```
+
 **native.match.1** — A `match` over an `int` or an enum whose arms each test
 int literals (alone or with `|`) or variants, with no guard and no range, and
 at least five distinct values, may pick its arm by comparing against the

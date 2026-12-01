@@ -1195,3 +1195,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
 | [1426](1426-byte-dot-loops.md) | Byte dot loops (`s += a.u8(i) * b.i8(i)`) run as one `rt.bytes_dot` call behind exact-trap guards (native.vec.9) *(delegated)* | Accepted | 2026-11-30 |
+| [1430](1430-nibble-dot-loops.md) | Packed 4-bit dot loops run as one `dot_u4i8` kernel call (native.vec.10) *(delegated)* | Accepted | 2026-12-01 |
