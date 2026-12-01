@@ -160,7 +160,10 @@ fn rope(mut p neural.Program, x neural.Val, cos neural.Val, sin neural.Val) neur
 ## token's position, where its key and value are written), `cos` and `sin`, and `mask` (0 up to `pos`, -30,000 after).
 ## `mode` is how attention is written: `m` with `matmul`, `t` the same with the keys kept transposed, `e` with broadcast
 ## multiplies and sums; `s` writes the cache and does not read it, `0` has no cache and no attention (the cost of
-## each part, by difference).
+## each part, by difference). `u` keeps the cache in states but writes the token's row by a one-hot blend
+## (`cache * (1 - onehot) + row * onehot`, an input `onehot` `[1, 1, ctx]`) instead of `slice_update`, which Core ML runs
+## on the CPU; `x` keeps no states: the caches are inputs `kL` and `vL`, blended the same way, that the caller fills
+## from the outputs `nkL` and `nvL` after each run (`Feature.copy_part`).
 fn decoder_program(kind str, layers int, ctx int, mode str) neural.Program
     mut r := Rng(s: 5)
     mut p := neural.program()
@@ -175,6 +178,15 @@ fn decoder_program(kind str, layers int, ctx int, mode str) neural.Program
     bt := p.concat([zero, zero, pos], 0)
     et := p.concat([p.int_tensor([KVH, HD]), p.add(pos, p.int_tensor([1]))], 0)
     scale := p.scalar(1.0 / HD.to_float().sqrt(), neural.DType.F16)
+    mut oh := mask
+    mut keep := mask
+    mut oh_v := mask
+    mut keep_v := mask
+    if mode == "u" or mode == "x"
+        oh = p.input("onehot", [1, 1, ctx])
+        keep = p.sub(p.scalar(1.0, neural.DType.F16), oh)
+        oh_v = p.reshape(oh, [1, ctx, 1])
+        keep_v = p.reshape(keep, [1, ctx, 1])
     mut h := x
     for l in 0..layers
         n1 := p.rms_norm(h, vec(mut p, mut r, H, 1.0), 1, 0.000001)
@@ -191,7 +203,26 @@ fn decoder_program(kind str, layers int, ctx int, mode str) neural.Program
         kh := rope(mut p, p.reshape(k, [KVH, 1, HD]), cos, sin)
         vh := p.reshape(v, [KVH, 1, HD])
         mut a := q
-        if mode != "0"
+        if mode == "u"
+            kc := p.state("k{l}", [KVH, HD, ctx])
+            vc := p.state("v{l}", [KVH, ctx, HD])
+            ks := p.add(p.mul(p.read_state(kc), keep), p.mul(p.reshape(kh, [KVH, HD, 1]), oh))
+            vs := p.add(p.mul(p.read_state(vc), keep_v), p.mul(vh, oh_v))
+            p.write_state(kc, ks)
+            p.write_state(vc, vs)
+            att := p.softmax(p.add(p.mul(p.matmul(qh, ks, false, false), scale), mask), -1)
+            a = p.reshape(p.matmul(att, vs, false, false), [1, H, 1, 1])
+        elif mode == "x"
+            # the caller copies this token's key and value into row `pos` of the inputs after the run
+            kin := p.input("k{l}", [KVH, ctx, HD])
+            vin := p.input("v{l}", [KVH, ctx, HD])
+            p.output("nk{l}", kh)
+            p.output("nv{l}", vh)
+            ks := p.add(p.mul(kin, keep_v), p.mul(kh, oh_v))
+            vs := p.add(p.mul(vin, keep_v), p.mul(vh, oh_v))
+            att := p.softmax(p.add(p.mul(p.matmul(qh, ks, false, true), scale), mask), -1)
+            a = p.reshape(p.matmul(att, vs, false, false), [1, H, 1, 1])
+        elif mode != "0"
             vc := p.state("v{l}", [KVH, ctx, HD])
             vs := p.slice_update(p.read_state(vc), vh, b, e)
             p.write_state(vc, vs)
@@ -241,6 +272,13 @@ fn half_bytes(xs List[float]) bytes
     for x in xs
         b.push_f16_le(x)
     bytes.from_list(b)
+
+## Copies each layer's new key and value (outputs `nkL`, `nvL`, `[KVH, 1, HD]`) into row `t` of its cache inputs.
+fn keep_rows(m neural.Model, layers int, ctx int, t int)
+    for l in 0..layers
+        for kv in ["k", "v"]
+            for g in 0..KVH
+                m.input("{kv}{l}").copy_part((g * ctx + t) * HD, m.output("n{kv}{l}"), g * HD, HD)
 
 ## The kind, layers a chunk, context and attention mode of a decode case.
 fn decode_spec(c str)(str, int, int, str)
@@ -310,6 +348,9 @@ fn run_decode(dir str, c str, secs float) ! neural.NeuralError
             cs.push(f.cos())
             sn.push(f.sin())
         mask[t] = 0.0
+        mut one := [0.0 for _ in 0..ctx]
+        one[t] = 1.0
+        ob := half_bytes(one)
         cb := half_bytes(cs)
         sb := half_bytes(sn)
         mb := half_bytes(mask)
@@ -324,9 +365,13 @@ fn run_decode(dir str, c str, secs float) ! neural.NeuralError
             m.input("cos").write_bytes(cb)
             m.input("sin").write_bytes(sb)
             m.input("mask").write_bytes(mb)
+            if mode == "u" or mode == "x"
+                m.input("onehot").write_bytes(ob)
             r0 := time.mono_ns()
             m.run()?
             run_ns += time.mono_ns() - r0
+            if mode == "x"
+                keep_rows(m, per, ctx, t)
         if t < 8 and cpus.len() > 0
             # the first chunk again on the CPU, as a check of the Neural Engine's attention and cache
             cpu := cpus[0]
@@ -335,7 +380,11 @@ fn run_decode(dir str, c str, secs float) ! neural.NeuralError
             cpu.input("cos").write_bytes(cb)
             cpu.input("sin").write_bytes(sb)
             cpu.input("mask").write_bytes(mb)
+            if mode == "u" or mode == "x"
+                cpu.input("onehot").write_bytes(ob)
             cpu.run()?
+            if mode == "x"
+                keep_rows(cpu, per, ctx, t)
             want := cpu.output("y").read()
             got := ms[0].output("y").read()
             for j in 0..want.len()
@@ -440,7 +489,7 @@ fn main() ! neural.NeuralError
         return
     dir := args[0]
     secs := if args.len() > 1 then (args[1].to_float() else 2.0) else 2.0
-    all := "headarg_q4c,decode_q4c_c7_a0,decode_q4c_c7_as,decode_q4c_c7_am,decode_q4c_c7_at,decode_q4c_c7_ae,decode_q4c_c14_at,decode_q4c_c7_x4096_am,decode_q4c_c7_x4096_at,decode_q4c_c7_x4096_ae"
+    all := "headarg_q4c,decode_q4c_c7_a0,decode_q4c_c7_at,decode_q4c_c7_au,decode_q4c_c7_ax,decode_q4c_c14_au,decode_q4c_c4_au,decode_q4c_c7_x4096_au,decode_q4c_c7_x4096_ax,decode_pal4g_c7_au"
     cases := (if args.len() > 2 then args[2] else all).split(",")
     here := neural.available()
     if not here

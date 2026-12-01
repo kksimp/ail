@@ -87,7 +87,8 @@ setting it was loaded for; `m.release()` frees the model and its buffers. Elsewh
 `name`, `shape` and `dt`, zeroed at load; `m.input(name)` and `m.output(name)` find one and trap on a missing name.
 `f.len()` is the element count; `f.write(xs)` stores `float`s rounded to the element type and `f.read()` returns them;
 `f.write_bytes(b)` and `f.read_bytes()` move the raw little-endian elements; `f.copy_from(g)` copies another
-buffer's elements, such as one model's output into the next model's input. A count or type that does not match traps.
+buffer's elements, such as one model's output into the next model's input, and `f.copy_part(at, g, from, n)`
+`n` of them from element `from` to element `at`. A count, range or type that does not match traps.
 *(ADR 1451)*
 
 ```ail rules=std.neural.10,std.neural.11 norun
