@@ -1,0 +1,271 @@
+## Byte dot loops (native.vec.9, ADR 1426; an idiom of ADR 0845): a counted loop that sums the products of
+## two `bytes` read at the loop's counter, as `u8` or `i8`,
+##
+##     for i in 0..n
+##         s += a.u8(i) * b.i8(i)
+##
+## runs as one call to `rt.bytes_dot`, whose blocks of 32 are the vector kernel of `dot_u8i8` and `dot_i8`
+## (type.bytes.19), when the loop's bounds checks are gone (native.bce.1) and the trip count is at least 32.
+## An `int` sum is exact, so any order gives the scalar loop's value. What has to stay is the trap
+## (expr.arith.1): each product is within 2^15 in magnitude, so with `n` at most 2^40 every partial sum is
+## within 2^55 of the start value, and a start value within 2^62 of zero leaves every partial sum and the
+## final sum in range. A loop for which the guard fails runs as written, as does every loop that does not
+## have the shape. `AIL_OPT_OFF=vbdot` turns the pass off.
+
+## Fewest iterations that take the kernel.
+BDOT_MIN := 32
+
+## Most iterations that take the kernel (2^40).
+BDOT_MAX := 1099511627776
+
+## The largest magnitude of a start value (2^62).
+BDOT_START := 4611686018427387904
+
+## What the walk knows about a value of the body.
+struct BSym
+    ## `idx` (the counter plus `k`), `base` (the address of `x`'s bytes), `ptr` (`x`'s address plus `k`),
+    ## `byte` (`x`'s byte at the counter, `sg` when read as `i8`), `shl` (a byte shifted for a sign
+    ## extension), `prod` (the product of byte `x` and byte `y`), `step`, `acc`.
+    kind str
+    x int
+    y int
+    k int
+    sg bool
+    sy bool
+
+pub fn vec_bdots(f Func, on bool) Func
+    if not on or opt_off("vbdot") or opt_off("vec") or f.name.starts_with("rt.")
+        return f
+    mut g := f
+    mut tries := 0
+    while tries < 8
+        tries += 1
+        next := bdot_next(g) else break
+        g = next
+    g
+
+fn bdot_next(f Func) Func?
+    loops := find_loops(f)
+    defs := defs_of(f)
+    for lp in loops
+        if lp.blocks.len() < 2 or not is_innermost(loops, lp)
+            continue
+        c := counted(f, defs, lp) else continue
+        if out := bdot_one(f, defs, lp, c)
+            return out
+    none
+
+fn bnew(mut g Func, t Ty) int
+    g.vals.push(t)
+    g.names.push("")
+    g.vals.len() - 1
+
+fn bconst(mut g Func, mut insts List[Inst], x int) int
+    d := bnew(mut g, Ty.Int)
+    mut k := inst(d, "const", [])
+    k.imm = x
+    insts.push(k)
+    d
+
+fn bdot_one(f Func, defs List[Def], lp LoopInfo, c Counted) Func?
+    if c.step >= 0 or c.q >= 0 or lp.pre < 0 or f.blocks[lp.pre].term.kind != "jump"
+        return none
+    h := lp.header
+    hb := f.blocks[h]
+    if hb.params.len() != 2 or hb.insts.len() != 1 or hb.term.kind != "branch"
+        return none
+    j := 1 - c.k
+    s := hb.params[j]
+    if f.vals[s] != Ty.Int or f.vals[c.p] != Ty.Int
+        return none
+    # The body: a chain of blocks that only jump, the last back to the header.
+    mut chain := [c.body]
+    mut cur := c.body
+    while true
+        cb := f.blocks[cur]
+        if cb.params.len() > 0 or cb.term.kind != "jump"
+            return none
+        nx := cb.term.targets[0]
+        if nx == h
+            break
+        if not lp.member[nx] or chain.len() > lp.blocks.len()
+            return none
+        chain.push(nx)
+        cur = nx
+    if chain.len() + 1 != lp.blocks.len()
+        return none
+    latch := f.blocks[cur].term.args[0]
+    if latch.len() != 2
+        return none
+    mut sym := Map[int, BSym]()
+    mut prod := -1
+    for b in chain
+        for i in f.blocks[b].insts
+            if i.op == "const"
+                continue
+            if i.dst < 0
+                return none
+            if i.op == "prim" and i.name == "str_addr"
+                x := i.arg(0)
+                if lp.member[defs[x].block]
+                    return none
+                sym[i.dst] = BSym(kind: "base", x: x, y: 0, k: 0, sg: false, sy: false)
+            elif i.op == "add"
+                a := i.arg(0)
+                bb := i.arg(1)
+                if a == c.p and const_of(f, defs, bb) != none
+                    k := const_of(f, defs, bb) else return none
+                    if k == 1 and i.dst == latch[c.k] and i.site < 0
+                        sym[i.dst] = BSym(kind: "step", x: 0, y: 0, k: 1, sg: false, sy: false)
+                    else
+                        sym[i.dst] = BSym(kind: "idx", x: 0, y: 0, k: k, sg: false, sy: false)
+                elif a == s and sym.contains(bb) and sym[bb].kind == "prod" and i.dst == latch[j]
+                    prod = bb
+                    sym[i.dst] = BSym(kind: "acc", x: 0, y: 0, k: 0, sg: false, sy: false)
+                else
+                    mut base := a
+                    mut ix := bb
+                    if not sym.contains(base) or sym[base].kind != "base"
+                        base = bb
+                        ix = a
+                    if not sym.contains(base) or sym[base].kind != "base"
+                        return none
+                    if not sym.contains(ix) or sym[ix].kind != "idx"
+                        return none
+                    sym[i.dst] = BSym(
+                        kind: "ptr",
+                        x: sym[base].x,
+                        y: 0,
+                        k: sym[ix].k,
+                        sg: false,
+                        sy: false,
+                    )
+            elif i.op == "prim" and i.name == "load8"
+                p := i.arg(0)
+                if not sym.contains(p) or sym[p].kind != "ptr" or sym[p].k != 16
+                    return none
+                sym[i.dst] = BSym(kind: "byte", x: sym[p].x, y: 0, k: 0, sg: false, sy: false)
+            elif i.op == "shl" or i.op == "shr"
+                v := i.arg(0)
+                if const_of(f, defs, i.arg(1)) != 56 or not sym.contains(v)
+                    return none
+                if i.op == "shl" and sym[v].kind == "byte" and not sym[v].sg
+                    sym[i.dst] = BSym(kind: "shl", x: sym[v].x, y: 0, k: 0, sg: false, sy: false)
+                elif i.op == "shr" and sym[v].kind == "shl"
+                    sym[i.dst] = BSym(kind: "byte", x: sym[v].x, y: 0, k: 0, sg: true, sy: false)
+                else
+                    return none
+            elif i.op == "mul"
+                a := i.arg(0)
+                bb := i.arg(1)
+                if not sym.contains(a) or not sym.contains(bb)
+                    return none
+                if sym[a].kind != "byte" or sym[bb].kind != "byte"
+                    return none
+                sym[i.dst] = BSym(
+                    kind: "prod",
+                    x: sym[a].x,
+                    y: sym[bb].x,
+                    k: 0,
+                    sg: sym[a].sg,
+                    sy: sym[bb].sg,
+                )
+            else
+                return none
+    if prod < 0
+        return none
+    # The two latch arguments: the step, and the sum.
+    if not sym.contains(latch[c.k]) or sym[latch[c.k]].kind != "step"
+        return none
+    if not sym.contains(latch[j]) or sym[latch[j]].kind != "acc"
+        return none
+    pr := sym[prod]
+    mut xa := pr.x
+    mut xb := pr.y
+    mut unsigned := 1
+    if not pr.sg and pr.sy
+        unsigned = 1
+    elif pr.sg and not pr.sy
+        xa = pr.y
+        xb = pr.x
+    elif pr.sg and pr.sy
+        unsigned = 0
+    else
+        return none
+    # Nothing outside the loop reads what the loop defines, except through the header's exit edge.
+    for b in 0..f.blocks.len()
+        if lp.member[b]
+            continue
+        for i in f.blocks[b].insts
+            for a in i.operands()
+                if lp.member[defs[a].block] or a == c.p or a == s
+                    return none
+        for u in f.blocks[b].term.uses()
+            if lp.member[defs[u].block] or u == c.p or u == s
+                return none
+    ex := c.exit
+    exit_args := hb.term.args[1]
+    for a in exit_args
+        if a != s and a != c.p and lp.member[defs[a].block]
+            return none
+    pre := lp.pre
+    args0 := f.blocks[pre].term.args[0]
+    s0 := args0[j]
+    lo := c.lo
+    hi := c.hi
+    if lp.member[defs[hi].block] or lp.member[defs[lo].block] or const_of(f, defs, lo) != 0
+        return none
+    # The rewrite: guards in the preheader, then the call, in front of the loop.
+    mut g := f
+    mut tst := List[Inst]()
+    n := hi
+    c31 := bconst(mut g, mut tst, BDOT_MIN - 1)
+    cmax := bconst(mut g, mut tst, BDOT_MAX)
+    cpos := bconst(mut g, mut tst, BDOT_START)
+    cneg := bconst(mut g, mut tst, 0 - BDOT_START)
+    t1 := bnew(mut g, Ty.Bool)
+    tst.push(inst(t1, "lt", [c31, n]))
+    # The blocks: guard 2 (count), guard 3 (start below), guard 4 (start above), the kernel.
+    base := g.blocks.len()
+    g2 := base
+    g3 := base + 1
+    g4 := base + 2
+    kern := base + 3
+    fall := args0
+    t2 := bnew(mut g, Ty.Bool)
+    mut b2 := List[Inst]()
+    b2.push(inst(t2, "lt", [n, cmax]))
+    t3 := bnew(mut g, Ty.Bool)
+    mut b3 := List[Inst]()
+    b3.push(inst(t3, "le", [s0, cpos]))
+    t4 := bnew(mut g, Ty.Bool)
+    mut b4 := List[Inst]()
+    b4.push(inst(t4, "le", [cneg, s0]))
+    g.blocks.push(Block(params: [], insts: b2, term: guard_term(t2, g3, h, fall)))
+    g.blocks.push(Block(params: [], insts: b3, term: guard_term(t3, g4, h, fall)))
+    g.blocks.push(Block(params: [], insts: b4, term: guard_term(t4, kern, h, fall)))
+    mut kb := List[Inst]()
+    u := bconst(mut g, mut kb, unsigned)
+    tot := bnew(mut g, Ty.Int)
+    mut call := inst(tot, "call", [xa, lo, xb, lo, n, u])
+    call.name = "rt.bytes_dot"
+    kb.push(call)
+    send := bnew(mut g, Ty.Int)
+    kb.push(inst(send, "add", [s0, tot]))
+    mut fin := List[int]()
+    for a in exit_args
+        if a == s
+            fin.push(send)
+        elif a == c.p
+            fin.push(n)
+        else
+            fin.push(a)
+    g.blocks.push(Block(params: [], insts: kb, term: jump_to(ex, fin)))
+    for i in tst
+        g.blocks[pre].insts.push(i)
+    g.blocks[pre].term = guard_term(t1, g2, h, fall)
+    g
+
+## `branch cond` to `yes` with no arguments, else to the loop header `h` with `args`.
+fn guard_term(cond int, yes int, h int, args List[int]) Term
+    Term(kind: "branch", cond: cond, targets: [yes, h], args: [[], args], value: -1)
