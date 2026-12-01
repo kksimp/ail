@@ -1207,3 +1207,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1427](1427-one-digit-pack-correction.md) | The one-digit activation pack carries a rounding correction (std.gpu.44) *(delegated)* | Accepted | 2026-12-01 |
 | [1425](1425-enum-variant-in-header.md) | Native enums: the variant index of an enum of up to 128 variants lives in the object's header word, so a one-field variant is 16 bytes, not 32 *(delegated)* | Accepted | 2026-12-01 |
 | [1430](1430-nibble-dot-loops.md) | Packed 4-bit dot loops run as one `dot_u4i8` kernel call (native.vec.10) *(delegated)* | Accepted | 2026-12-01 |
+| [1429](1429-time-context-switches.md) | `time.voluntary_switches` and `time.involuntary_switches` (`std.time.6`) *(delegated)* | Accepted | 2026-12-01 |
