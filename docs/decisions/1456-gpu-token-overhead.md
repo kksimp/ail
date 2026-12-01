@@ -49,3 +49,6 @@ Every valid option gives the reference token and logits bit for bit (`overheadbe
 - **The first job alone in its own command buffer** (the device starts 0.1 ms sooner): 13.98 against 13.85 without it; kept as an
   option, not the default.
 - **Unretained command buffers**: no measurable change.
+- **Folding the RMSNorm or the attention sum into the next product** (the same bits, against the default's 13.77 ms median at
+  position 255): RMSNorm into the q, k, v product 14.36 ms; into the gate and up product 17.22 to 17.80 ms; the attention sum into
+  the o product 16.37 ms; combinations of these slower still.
