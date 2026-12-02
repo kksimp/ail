@@ -145,6 +145,57 @@ static inline void gk4b_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, 
     }                                                                                                                   \
 }
 
+// The Q4_K lane with Q bytes of qs a part (8, 16 or 32: 128 / Q parts a block), the rest as in GK4B_LANE (Q 16).
+#define GK4Q_LANE(RPS, Q)                                                                                               \
+static inline void gk4q##Q##_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, int xh, int rows, int nb,          \
+                                         int row0, int lane, GK_THREAD float *part) {                                   \
+    for (int r = 0; r < RPS; r++) part[r] = 0.0f;                                                                       \
+    for (int u = lane; u < nb * (128 / Q); u += 32) {                                                                   \
+        int blk = u / (128 / Q), q0 = (u % (128 / Q)) * Q, c = q0 / 32, o = q0 % 32;                                    \
+        float xl[Q], xhh[Q];                                                                                            \
+        gk_acts(x, blk * 256 + 64 * c + o, Q, xh, xl);                                                                  \
+        gk_acts(x, blk * 256 + 64 * c + 32 + o, Q, xh, xhh);                                                            \
+        float sl = 0.0f, sh = 0.0f;                                                                                     \
+        float ya[Q / 2], yb[Q / 2], yc[Q / 2], yd[Q / 2];                                                               \
+        for (int i = 0; i < Q / 2; i++) {                                                                               \
+            sl += xl[2 * i] + xl[2 * i + 1];                                                                            \
+            sh += xhh[2 * i] + xhh[2 * i + 1];                                                                          \
+            ya[i] = xl[2 * i];                                                                                          \
+            yb[i] = xl[2 * i + 1] * (1.0f / 256.0f);                                                                    \
+            yc[i] = xhh[2 * i] * (1.0f / 16.0f);                                                                        \
+            yd[i] = xhh[2 * i + 1] * (1.0f / 4096.0f);                                                                  \
+        }                                                                                                               \
+        int j0 = 2 * c, k0 = (j0 & 3) * 8, k1 = k0 + 8;                                                                 \
+        for (int r = 0; r < RPS; r++) {                                                                                 \
+            int row = row0 + r < rows ? row0 + r : rows - 1;                                                            \
+            GK_DEV const uint *bp = (GK_DEV const uint *)(w + (ulong)row * (ulong)(nb * 144) + (ulong)blk * 144ul);     \
+            uint h0 = bp[0], h1 = bp[1], h2 = bp[2], h3 = bp[3];                                                        \
+            GK_DEV const ushort *qs = (GK_DEV const ushort *)((GK_DEV const uchar *)bp + 16 + q0);                      \
+            float dl = 0.0f, dh = 0.0f;                                                                                 \
+            for (int i = 0; i < Q / 2; i++) {                                                                           \
+                ushort v = qs[i];                                                                                       \
+                dl = fma(float(v & 0x000Fu), ya[i], dl);                                                                \
+                dh = fma(float(v & 0x00F0u), yc[i], dh);                                                                \
+                dl = fma(float(v & 0x0F00u), yb[i], dl);                                                                \
+                dh = fma(float(v & 0xF000u), yd[i], dh);                                                                \
+            }                                                                                                           \
+            uint s0, m0, s1, m1;                                                                                        \
+            if (c < 2) {                                                                                                \
+                s0 = (h1 >> k0) & 63u; m0 = (h2 >> k0) & 63u;                                                           \
+                s1 = (h1 >> k1) & 63u; m1 = (h2 >> k1) & 63u;                                                           \
+            } else {                                                                                                    \
+                s0 = ((h3 >> k0) & 15u) | (((h1 >> (k0 + 6)) & 3u) << 4);                                               \
+                m0 = ((h3 >> (k0 + 4)) & 15u) | (((h2 >> (k0 + 6)) & 3u) << 4);                                         \
+                s1 = ((h3 >> k1) & 15u) | (((h1 >> (k1 + 6)) & 3u) << 4);                                               \
+                m1 = ((h3 >> (k1 + 4)) & 15u) | (((h2 >> (k1 + 6)) & 3u) << 4);                                         \
+            }                                                                                                           \
+            float d = gk_half(ushort(h0 & 0xFFFFu)), dm = gk_half(ushort(h0 >> 16));                                    \
+            part[r] = fma(d, fma(float(s0), dl, float(s1) * dh),                                                        \
+                          fma(-dm, fma(float(m0), sl, float(m1) * sh), part[r]));                                       \
+        }                                                                                                               \
+    }                                                                                                                   \
+}
+
 // One lane's partial sums of a Q6_K product.
 #define GK6_LANE(RPS)                                                                                                   \
 static inline void gk6_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, int xh, int rows, int nb, int row0,     \
@@ -250,7 +301,8 @@ static inline void gk6b_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, 
 }
 
 #ifdef __METAL_VERSION__
-// Buffers: 0 weights (rows of nb blocks), 1 x (f32, or half with XH), 2 res, 3 out. Constants: 4 rows, 5 nb, 6 has_res.
+// Buffers: 0 weights (rows of nb blocks), 1 x (f32, or half with XH), 2 res, 3 out. Constants: 4 rows, 5 nb, 6 has_res,
+// 7 obase (row r writes out[obase + r] and adds res[obase + r]: the parts of a stacked matrix in their own formats).
 #define GEMVK(NAME, LANEFN, RPS, XH)                                                                                    \
 kernel void NAME(                                                                                                       \
     device const uchar *w [[buffer(0)]],                                                                                \
@@ -260,6 +312,7 @@ kernel void NAME(                                                               
     constant int &rows [[buffer(4)]],                                                                                   \
     constant int &nb [[buffer(5)]],                                                                                     \
     constant int &has_res [[buffer(6)]],                                                                                \
+    constant int &obase [[buffer(7)]],                                                                                  \
     uint tg [[threadgroup_position_in_grid]],                                                                           \
     uint sg [[simdgroup_index_in_threadgroup]],                                                                         \
     uint nsg [[simdgroups_per_threadgroup]],                                                                            \
@@ -271,7 +324,8 @@ kernel void NAME(                                                               
     LANEFN(w, x, XH, rows, nb, row0, int(lane), part);                                                                  \
     for (int r = 0; r < RPS; r++) {                                                                                     \
         float t = simd_sum(part[r]);                                                                                    \
-        if (lane == 0u && row0 + r < rows) out[row0 + r] = has_res != 0 ? res[row0 + r] + t : t;                       \
+        int o = obase + row0 + r;                                                                                       \
+        if (lane == 0u && row0 + r < rows) out[o] = has_res != 0 ? res[o] + t : t;                                      \
     }                                                                                                                   \
 }
 GK4_LANE(1)
@@ -307,5 +361,47 @@ GEMVK(gemv_q6k_r2_x0, gk6_lane_2, 2, 0)
 GEMVK(gemv_q6k_r4_x0, gk6_lane_4, 4, 0)
 GEMVK(gemv_q6k_r2_x1, gk6_lane_2, 2, 1)
 GEMVK(gemv_q6k_r4_x1, gk6_lane_4, 4, 1)
+// Two formats in one dispatch: rows below `rows_a` from buffer 0 by LANEA, the rest from buffer 4 by LANEB (a stacked matrix
+// whose last part is in another format, as a Q4_K_M q, k and v). Buffers 0-4, then constants 5 rows, 6 nb, 7 has_res, 8 obase,
+// 9 rows_a (a multiple of RPS, so a SIMD group's rows are all of one part).
+#define GEMVK2(NAME, LANEA, LANEB, RPS, XH)                                                                             \
+kernel void NAME(                                                                                                       \
+    device const uchar *w [[buffer(0)]],                                                                                \
+    device const void *x [[buffer(1)]],                                                                                 \
+    device const float *res [[buffer(2)]],                                                                              \
+    device float *out [[buffer(3)]],                                                                                    \
+    device const uchar *wb [[buffer(4)]],                                                                               \
+    constant int &rows [[buffer(5)]],                                                                                   \
+    constant int &nb [[buffer(6)]],                                                                                     \
+    constant int &has_res [[buffer(7)]],                                                                                \
+    constant int &obase [[buffer(8)]],                                                                                  \
+    constant int &rows_a [[buffer(9)]],                                                                                 \
+    uint tg [[threadgroup_position_in_grid]],                                                                           \
+    uint sg [[simdgroup_index_in_threadgroup]],                                                                         \
+    uint nsg [[simdgroups_per_threadgroup]],                                                                            \
+    uint lane [[thread_index_in_simdgroup]])                                                                            \
+{                                                                                                                       \
+    int row0 = (int(tg) * int(nsg) + int(sg)) * RPS;                                                                    \
+    if (row0 >= rows) return;                                                                                           \
+    float part[RPS];                                                                                                    \
+    if (row0 < rows_a) LANEA(w, x, XH, rows_a, nb, row0, int(lane), part);                                              \
+    else LANEB(wb, x, XH, rows - rows_a, nb, row0 - rows_a, int(lane), part);                                           \
+    for (int r = 0; r < RPS; r++) {                                                                                     \
+        float t = simd_sum(part[r]);                                                                                    \
+        int o = obase + row0 + r;                                                                                       \
+        if (lane == 0u && row0 + r < rows) out[o] = has_res != 0 ? res[o] + t : t;                                      \
+    }                                                                                                                   \
+}
+GK4Q_LANE(8, 8)
+GK4Q_LANE(8, 32)
+GK4Q_LANE(4, 8)
+GK4Q_LANE(4, 32)
+GEMVK(gemv_q4kq8_r8_x1, gk4q8_lane_8, 8, 1)
+GEMVK(gemv_q4kq32_r8_x1, gk4q32_lane_8, 8, 1)
+GEMVK(gemv_q4kq8_r4_x1, gk4q8_lane_4, 4, 1)
+GEMVK(gemv_q4kq32_r4_x1, gk4q32_lane_4, 4, 1)
+GEMVK(gemv_q4kq32_r4_x0, gk4q32_lane_4, 4, 0)
+GEMVK2(gemv_q4kq6kb_r4_x1, gk4q32_lane_4, gk6b_lane_4, 4, 1)
+GEMVK2(gemv_q4kq6kb_r4_x0, gk4q32_lane_4, gk6b_lane_4, 4, 0)
 #endif
 #endif

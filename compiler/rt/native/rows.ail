@@ -617,7 +617,10 @@ fn rows_q(
         return
     # Q6_K: one token (rt/native/rows_q6k.ail).
     if kind == 3
-        rows_q6k_one(ys, w, wo, xt, sx, cx, nb, r0, r1)
+        if k == 1 and (tw == 1 or rows_q4k_raw3(xt, nb))
+            rows_q6k_one(ys, w, wo, xt, sx, cx, nb, r0, r1)
+        else
+            rows_q6kk(ys, w, wo, xt, sx, cx, nb, r0, r1)
         return
     # One Q4_K token, fused or as three raw planes (rt/native/rows_q4k.ail).
     if kind == 2 and k == 1 and (rows_q4k_raw3(xt, nb) or rows4q_ok())
@@ -642,10 +645,24 @@ fn rows_q(
     store64(blk + 88, 8 * nb)
     store64(blk + 96, nb * stride)
     store64(blk + 104, 8 * tw)
+    # Q4_K, two or more tokens: the fold of a chunk's rows in lanes (`vec_fold_q4kk`, rt/native/rows_q4kk.ail), `sx` padded
+    # with zeros to `kp` tokens and the pad lanes dropped.
+    kpad := list_news(if kind == 2 and k >= 2 and k % 4 != 0 then (k + 3) / 4 * 4 * (nb + 1) else 1)
+    kk := if kind == 2 and k >= 2 then rows_q4kk_blk(
+        sxd,
+        nb,
+        k,
+        tw,
+        load64(list_addr(kpad) + 16),
+    ) else 0
     mut a := r0
     while a < r1
         b := r1.min(a + step)
         bmq_run(kind, out, w, wo, xt, nb, a.shl(32).bit_or(b))
+        if kk != 0
+            rows_q4kk_run(kk, ys, load64(list_addr(out) + 16), wp + a * nb * stride, k, b - a)
+            a = b
+            continue
         yq := list_addr(ys)
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)

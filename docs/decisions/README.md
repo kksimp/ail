@@ -1223,6 +1223,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1444](1444-clock-and-sleep-cost.md) | `time.mono_ns` without an environment scan; `sleep_ms` lends its worker (#2000, #1996) *(delegated)* | Accepted | 2026-12-01 |
 | [1445](1445-char-offset-memo.md) | Slicing a large non-ASCII string continues from the last offset found (#1985) *(delegated)* | Accepted | 2026-12-01 |
 | [1446](1446-vdso-clock.md) | The Linux clocks call the vDSO through `ffi_ccall` (#2000; extends 1444) *(delegated)* | Accepted | 2026-12-01 |
+| [1450](1450-escape-analysis-stages.md) | Escape analysis for #1974: report what stays on the heap, then widen SROA and stack allocation *(delegated)* | Accepted | 2026-12-01 |
 | [1449](1449-take-over-an-overwritten-field.md) | A binding takes a field's object when the next statement overwrites the field (#1987) *(delegated)* | Accepted | 2026-12-01 |
 | [1448](1448-gpu-fast-float-product.md) | A fast float mode for the 4-bit GPU product (std.gpu.52) *(delegated)* | Accepted | 2026-12-01 |
 | [1454](1454-pack-bool-fields.md) | Pack the `bool` fields of structs with 17 or more fields into flag slots (#1977 part 2, #2057) *(delegated)* | Accepted | 2026-12-01 |
@@ -1230,4 +1231,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1453](1453-rows-q6k.md) | `ys.rows_q6_k`: one token of Q6_K rows, sums and fold in one call (type.bytes.54) *(delegated)* | Accepted | 2026-12-01 |
 | [1455](1455-gpu-kquant-float-products.md) | `std.gpu.kquant`: float products of GGUF Q4_K and Q6_K matrices (std.gpu.53) *(delegated)* | Accepted | 2026-12-01 |
 | [1456](1456-gpu-token-overhead.md) | Single-token GPU overhead: encoder, command buffers, the std.mem table (std.gpu.50) *(delegated)* | Accepted | 2026-12-01 |
+| [1458](1458-par-learn-line-25us.md) | A region learned too small for the pool is one under 25 us in order, not 80 us (amends 1317, conc.par.21) *(delegated)* | Accepted | 2026-12-01 |
 | [1451](1451-std-neural-core-ml.md) | `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13) *(delegated)* | Accepted | 2026-12-01 |

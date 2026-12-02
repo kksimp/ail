@@ -977,7 +977,64 @@ fn list_slice(xs List[int], lo int, hi int, size int) List[int]
 ## A heap object of `size` bytes with its header word (native-abi.md §2);
 ## the pointer is to the first byte after the header.
 fn obj_new(size int, kind int) int
-    alloc(size, kind)
+    # `alloc_z(size, kind, 1)` with the zeroing flag folded in and no call to `alloc`: every object the
+    # generated code builds comes through here, so the common case is one call (#1999). The first
+    # three words are cleared in line (an object of one to three words is most of them).
+    if size <= 232 and load64(global(LIM_TICK)) == 0
+        idx := (size + 23).shr(4)
+        csz := idx.shl(4)
+        m := load64(global(HEAP))
+        a := load64(m + 8 * H_ALLOCD) + csz
+        if a <= load64(m + 8 * H_FASTLIM)
+            s := m + idx.shl(3)
+            b := load64(s + 8 * H_HEADS)
+            if b != 0
+                store64(s + 8 * H_HEADS, load64(b + 8))
+                store64(m + 8 * H_ALLOCD, a)
+                store64(b + 8, 0)
+                if csz > 16
+                    store64(b + 16, 0)
+                    store64(b + 24, 0)
+                    if csz > 32
+                        zero_words(b + 32, csz - 32)
+                store64(b, kind + size.shl(16))
+                return b + 8
+            c := load64(s + 8 * H_BUMP)
+            if c != 0 and c + csz <= load64(s + 8 * H_BEND)
+                store64(s + 8 * H_BUMP, c + csz)
+                store64(m + 8 * H_ALLOCD, a)
+                if load64(s + 8 * H_DIRTY) != 0
+                    zero_words(c + 8, csz - 8)
+                store64(c, kind + size.shl(16))
+                return c + 8
+        elif load64(global(MULTI)) != 0
+            # With threads the running thread's own cache serves (see `alloc_z`).
+            if target() == 3
+                return tb_fast(size, kind, 1)
+            d := sp() - load64(global(STACKS))
+            mut k := 0
+            if d >= 0 and d < MAXW * STACK_SZ
+                k = d.shr(23) + 1
+            t := load64(m + 8 * H_TBLK) + k * TB_SIZE + idx.shl(3)
+            b := load64(t + 8 * H_HEADS)
+            if b != 0
+                store64(t + 8 * H_HEADS, load64(b + 8))
+                store64(b + 8, 0)
+                if csz > 16
+                    store64(b + 16, 0)
+                    store64(b + 24, 0)
+                    if csz > 32
+                        zero_words(b + 32, csz - 32)
+                store64(b, kind + size.shl(16))
+                return b + 8
+            c := load64(t + 8 * H_BUMP)
+            if c != 0 and c + csz <= load64(t + 8 * H_BEND)
+                store64(t + 8 * H_BUMP, c + csz)
+                if load64(t + 8 * H_DIRTY) != 0
+                    zero_words(c + 8, csz - 8)
+                store64(c, kind + size.shl(16))
+                return c + 8
+    alloc_mid(size, kind, 1)
 
 # ---- lists (native-abi.md §2) ----
 

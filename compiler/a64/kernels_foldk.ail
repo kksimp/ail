@@ -1,0 +1,216 @@
+## `rt.vec_fold_q4kk(blk)` (type.bytes.33, ADR 1346) on ARM64: the fold of `rows_q4_k` for two or more tokens, two tokens (one
+## `v.2d`) at a time, one row at a time, `4 * blk[96]` tokens in all (v0 to v7 the sums of a row). The words of `blk` and
+## the arithmetic are those of the x86-64 kernel (compiler/x64/kernels_foldk.ail; definition `vec_fold_q4kk` in
+## compiler/rt/native/rows_q4kk.ail): per super-block `acc = acc + sx * (d * sumi - dmin * summs)` in every lane, the sums
+## made doubles by `scvtf v.2d` (exact), `d` and `dmin` by `ldr h` and `fcvt d, h`, each multiply and add one `fmul`, `fsub`
+## or `fadd` (never fused), so each lane has the bits of the definition. x0 = blk, x1 = the super-block's sums, x2 = its
+## `sx`, x5 = its weights, x7 = the super-blocks left, x8 = out, x9 = `blk[24]`, x10 = `blk[32]`, x11 = `blk[88]`, x12
+## scratch; v16 to v18 scratch, v30 and v31 `d` and `dmin` in both lanes. Only v0 to v7 and v16 to v31 are used.
+use codegen
+
+pub fn is_foldk_kernel(name str) bool
+    name == "rt.vec_fold_q4kk" or name == "rt.vec_fold_q6kk"
+
+## `scvtf vd.2d, vn.2d`, `ldr h<t>, [x<n>, #off]` and `fcvt d<d>, h<n>`.
+fn fk_scvtf(mut a Asm, d int, n int)
+    a.word(1315035136 + n * 32 + d)
+
+fn fk_ldr_h(mut a Asm, t int, n int, off int)
+    a.word(2101346304 + off / 2 * 1024 + n * 32 + t)
+
+fn fk_fcvt_dh(mut a Asm, d int, n int)
+    a.word(518176768 + n * 32 + d)
+
+pub fn gen_foldk_kernel(mut a Asm, name str)
+    if name == "rt.vec_fold_q6kk"
+        fold_q6kk(mut a)
+    else
+        fold_q4kk(mut a)
+
+fn fold_q4kk(mut a Asm)
+    row := a.label()
+    sb := a.label()
+    endsb := a.label()
+    done := a.label()
+    a.ldr(9, 0, 24)
+    a.ldr(10, 0, 32)
+    a.ldr(11, 0, 88)
+    a.bind(row)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 56)
+    a.ldr(5, 0, 40)
+    a.ldr(7, 0, 8)
+    for u in 0..8
+        a.scvtf(u, 31)
+    a.bind(sb)
+    fk_ldr_h(mut a, 30, 5, 0)
+    fk_fcvt_dh(mut a, 30, 30)
+    a.vdup(30, 30)
+    fk_ldr_h(mut a, 31, 5, 2)
+    fk_fcvt_dh(mut a, 31, 31)
+    a.vdup(31, 31)
+    a.alu_rr("add", 12, 1, 10)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, endsb)
+        a.ldr_q(16, 1, 16 * u)
+        fk_scvtf(mut a, 16, 16)
+        a.vop("fmul", 16, 30, 16)
+        a.ldr_q(17, 12, 16 * u)
+        fk_scvtf(mut a, 17, 17)
+        a.vop("fmul", 17, 31, 17)
+        a.vop("fsub", 16, 16, 17)
+        a.ldr_q(18, 2, 16 * u)
+        a.vop("fmul", 16, 18, 16)
+        a.vop("fadd", u, u, 16)
+    a.bind(endsb)
+    a.alu_rr("add", 1, 1, 9)
+    a.alu_rr("add", 2, 2, 11)
+    a.alu_ri("add", 5, 5, 144)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, sb)
+    a.ldr(8, 0, 80)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, done)
+        a.str_q(u, 8, 16 * u)
+    a.bind(done)
+    a.alu_rr("add", 8, 8, 11)
+    a.str(8, 0, 80)
+    a.ldr(12, 0, 0)
+    a.ldr(13, 0, 64)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 0)
+    a.ldr(12, 0, 40)
+    a.ldr(13, 0, 48)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 40)
+    a.ldr(12, 0, 16)
+    a.alu_ri("sub", 12, 12, 1)
+    a.str(12, 0, 16)
+    a.cbnz(12, row)
+    a.ret()
+
+## `ldrsb x<t>, [x<n>, #off]`: a signed byte.
+fn fk_ldrsb(mut a Asm, t int, n int, off int)
+    a.word(964689920 + off * 1024 + n * 32 + t)
+
+## `rt.vec_fold_q6kk(blk)` (type.bytes.54) on ARM64: the x86-64 kernel's fold (compiler/x64/kernels_foldk.ail; definition
+## `vec_fold_q6kk` in compiler/rt/native/rows_q6kk.ail) two tokens a `v.2d`: per pair of groups, `s = d * scale` (`ldr h`,
+## `fcvt`, `ldrsb`, `scvtf`, `fmul`) in both lanes of v30 and v31, then one plane `acc = acc + sa * (sx * va + cx)` and
+## `acc = acc + sb * (sx * vb + cx)`, three planes `acc = acc + (sa * sx * va + sb * sx * vb)`, one `fmul` or `fadd` at a
+## time. x0 = blk, x1 = the pair's sums, x2 its `sx`, x3 its `cx`, x5 the super-block's weights, x7 the super-blocks left,
+## x8 out, x9 = `blk[24]`, x11 = `blk[88]`, x12, x14, x15 the second group's sums, `sx` and `cx`, x13 scratch; v0 to v7 the
+## sums, v16 to v19 scratch, v29 `d`.
+fn fold_q6kk(mut a Asm)
+    row := a.label()
+    store := a.label()
+    three := a.label()
+    done := a.label()
+    a.ldr(9, 0, 24)
+    a.ldr(11, 0, 88)
+    a.bind(row)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 56)
+    a.ldr(3, 0, 72)
+    a.ldr(5, 0, 40)
+    a.ldr(7, 0, 8)
+    for u in 0..8
+        a.scvtf(u, 31)
+    a.cbz(3, three)
+    q6kk_blocks(mut a, false)
+    a.b(store)
+    a.bind(three)
+    q6kk_blocks(mut a, true)
+    a.bind(store)
+    a.ldr(8, 0, 80)
+    for u in 0..8
+        if u > 0 and u % 2 == 0
+            a.ldr(13, 0, 96)
+            a.cmp_ri(13, u / 2)
+            a.b_cond(LS, done)
+        a.str_q(u, 8, 16 * u)
+    a.bind(done)
+    a.alu_rr("add", 8, 8, 11)
+    a.str(8, 0, 80)
+    a.ldr(12, 0, 0)
+    a.ldr(13, 0, 64)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 0)
+    a.ldr(12, 0, 40)
+    a.ldr(13, 0, 48)
+    a.alu_rr("add", 12, 12, 13)
+    a.str(12, 0, 40)
+    a.ldr(12, 0, 16)
+    a.alu_ri("sub", 12, 12, 1)
+    a.str(12, 0, 16)
+    a.cbnz(12, row)
+    a.ret()
+
+## `s = d * scale` of the group whose scale byte is at `x5 + off`, in both lanes of v`dst` (d29 holds `d`).
+fn q6kk_scale(mut a Asm, off int, dst int)
+    fk_ldrsb(mut a, 13, 5, off)
+    a.scvtf(dst, 13)
+    a.fop("fmul", dst, 29, dst)
+    a.vdup(dst, dst)
+
+## The super-block loop of one row, for one plane (`three` false) or the joined three.
+fn q6kk_blocks(mut a Asm, three bool)
+    sb := a.label()
+    a.bind(sb)
+    for i in 0..8
+        skip := a.label()
+        fk_ldr_h(mut a, 29, 5, 208)
+        fk_fcvt_dh(mut a, 29, 29)
+        q6kk_scale(mut a, 192 + 2 * i, 30)
+        q6kk_scale(mut a, 193 + 2 * i, 31)
+        a.alu_rr("add", 12, 1, 9)
+        a.alu_rr("add", 14, 2, 11)
+        if not three
+            a.alu_rr("add", 15, 3, 11)
+        for u in 0..8
+            if u > 0 and u % 2 == 0
+                a.ldr(13, 0, 96)
+                a.cmp_ri(13, u / 2)
+                a.b_cond(LS, skip)
+            a.ldr_q(16, 1, 16 * u)
+            fk_scvtf(mut a, 16, 16)
+            if three
+                a.ldr_q(17, 2, 16 * u)
+                a.vop("fmul", 17, 30, 17)
+                a.vop("fmul", 16, 17, 16)
+                a.ldr_q(18, 12, 16 * u)
+                fk_scvtf(mut a, 18, 18)
+                a.ldr_q(19, 14, 16 * u)
+                a.vop("fmul", 19, 31, 19)
+                a.vop("fmul", 18, 19, 18)
+                a.vop("fadd", 16, 16, 18)
+                a.vop("fadd", u, u, 16)
+            else
+                a.ldr_q(17, 2, 16 * u)
+                a.vop("fmul", 16, 16, 17)
+                a.ldr_q(17, 3, 16 * u)
+                a.vop("fadd", 16, 16, 17)
+                a.vop("fmul", 16, 30, 16)
+                a.vop("fadd", u, u, 16)
+                a.ldr_q(16, 12, 16 * u)
+                fk_scvtf(mut a, 16, 16)
+                a.ldr_q(17, 14, 16 * u)
+                a.vop("fmul", 16, 16, 17)
+                a.ldr_q(17, 15, 16 * u)
+                a.vop("fadd", 16, 16, 17)
+                a.vop("fmul", 16, 31, 16)
+                a.vop("fadd", u, u, 16)
+        a.bind(skip)
+        for _t in 0..2
+            a.alu_rr("add", 1, 1, 9)
+            a.alu_rr("add", 2, 2, 11)
+            if not three
+                a.alu_rr("add", 3, 3, 11)
+    a.alu_ri("add", 5, 5, 210)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, sb)
