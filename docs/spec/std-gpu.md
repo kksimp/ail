@@ -596,11 +596,15 @@ first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encodi
 and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
 128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits), and below
 position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode) and the
-products in the stream form (std.gpu.52); `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+products in the stream form (std.gpu.52); there, with Metal, a token is one command buffer whose jobs read the position from a
+buffer, and after committing it `step` encodes the next token's buffer while the device runs (`token.STEP_AHEAD`, the same bits;
+the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
+chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
+as `run_chunks_with` does. `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
 activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
-11.64 ms with `step`'s default. *(ADR 1438, ADR 1456, ADR 1459)*
+11.64 ms with the stream products, and 11.23 ms with `step`'s default. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
 tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at

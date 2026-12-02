@@ -314,19 +314,19 @@ kernel void fold_rows_f32(
 // rotated key and the value go to position `pos` of the caches as halves; the k and v in `qkv` are left as they were.
 // Thread i is pair i % (hd / 2) of head i / (hd / 2); heads 0 .. nh are q's, the nkv after them the keys'. With
 // `has_bias`, `bias[r]` is first added to every number read (`add_f32` of the product's bias), and q is stored with it.
-kernel void rope_qkv_f32(
-    device float *qkv [[buffer(0)]],
-    device const float *cs [[buffer(1)]],
-    device const float *sn [[buffer(2)]],
-    device ushort *kc [[buffer(3)]],
-    device ushort *vc [[buffer(4)]],
-    device const float *bias [[buffer(5)]],
-    constant int &hd [[buffer(6)]],
-    constant int &pos [[buffer(7)]],
-    constant int &nh [[buffer(8)]],
-    constant int &w [[buffer(9)]],
-    constant int &has_bias [[buffer(10)]],
-    OPS_ARGS)
+static inline void rope_qkv_body(
+    device float *qkv,
+    device const float *cs,
+    device const float *sn,
+    device ushort *kc,
+    device ushort *vc,
+    device const float *bias,
+    int hd,
+    int pos,
+    int nh,
+    int w,
+    int has_bias,
+    uint i)
 {
     int half_ = hd / 2;
     int h = int(i) / half_;
@@ -356,6 +356,42 @@ kernel void rope_qkv_f32(
         vc[pos * w + kb + j] = as_type<ushort>(half(v0));
         vc[pos * w + kb + j + half_] = as_type<ushort>(half(v1));
     }
+}
+
+kernel void rope_qkv_f32(
+    device float *qkv [[buffer(0)]],
+    device const float *cs [[buffer(1)]],
+    device const float *sn [[buffer(2)]],
+    device ushort *kc [[buffer(3)]],
+    device ushort *vc [[buffer(4)]],
+    device const float *bias [[buffer(5)]],
+    constant int &hd [[buffer(6)]],
+    constant int &pos [[buffer(7)]],
+    constant int &nh [[buffer(8)]],
+    constant int &w [[buffer(9)]],
+    constant int &has_bias [[buffer(10)]],
+    OPS_ARGS)
+{
+    rope_qkv_body(qkv, cs, sn, kc, vc, bias, hd, pos, nh, w, has_bias, i);
+}
+
+// `rope_qkv_f32` with the position read from `posb[0]` (std.gpu.50, ADR 1460): a token's command buffer that does not depend
+// on its position, so the next one can be encoded while this one runs.
+kernel void rope_qkv_pf32(
+    device float *qkv [[buffer(0)]],
+    device const float *cs [[buffer(1)]],
+    device const float *sn [[buffer(2)]],
+    device ushort *kc [[buffer(3)]],
+    device ushort *vc [[buffer(4)]],
+    device const float *bias [[buffer(5)]],
+    device const int *posb [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &nh [[buffer(8)]],
+    constant int &w [[buffer(9)]],
+    constant int &has_bias [[buffer(10)]],
+    OPS_ARGS)
+{
+    rope_qkv_body(qkv, cs, sn, kc, vc, bias, hd, posb[0], nh, w, has_bias, i);
 }
 
 // `attn_softmax_f32` of ops32.h with the sum of the weights in the 16-lane order of `dot32` (std.gpu.21): the sum is
