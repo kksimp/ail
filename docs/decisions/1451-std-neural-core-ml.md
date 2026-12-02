@@ -74,21 +74,24 @@ weights are expanded on the CPU.
   tool reads it in Swift instead; ail-llm can tell the Neural Engine from the CPU by speed and by the bits.
 - **A `Tensor` type name.** Clashes with the built-in `tensor` module's type; `Feature` is Core ML's word.
 
-## Measurements: a whole decode (bench 6 to 8)
+## Measurements: a whole decode (bench 6 to 10)
 
 A decode of Qwen2.5-1.5B shape (28 layers, 4-bit integer weights with a scale per row, random values; the argmax head)
-as chunk models on the Neural Engine, M2, context 1024:
+as chunk models of 7 layers on the Neural Engine, M2 (tools/neural/bench.ail, `decode_*` cases):
 
-| attention and cache | ms a token |
-|---|---|
-| none (the layers and head only) | 14.4 |
-| cache in states, written with `slice_update` | 22.4 to 23.5 |
-| cache in inputs, the token's row blended in, filled by `copy_part` | 19.6 |
+| attention and cache | context 1024 | context 4096 |
+|---|---|---|
+| none (the layers and head only) | 14.4 ms a token | |
+| cache in states, written with `slice_update` | 22.4 to 23.5 | 32.8 to 33.7 |
+| cache in input buffers, the token's row blended in | 18.7 | 27.8 |
+| cache in input buffers, the token's own key and value as one more slot | **18.3 (55 tokens/s)** | **20.5** |
 
 `MLComputePlan` puts `slice_update` and `write_state` on the CPU, so each layer leaves the Neural Engine and comes back
 (about 0.3 ms a layer at context 1024, more at 4096). A one-hot blend into a state instead fails to load (Core ML error
--14), as does one model of all 28 layers; 14 layers a model load. So the module keeps states (they work, and the GPU
-may use them), and ail-llm can keep a cache in input buffers instead.
+-14), as does one model of all 28 layers; 14 layers a model load, and 4, 7 and 14 layers a model cost within 1 ms of
+each other. With the cache in IOSurface-backed inputs that the host fills with `copy_part` after each run, every op runs
+on the Neural Engine. The module keeps states (they work, and the GPU may use them); which form a decode uses is
+ail-llm's choice.
 
 ## Consequences
 
