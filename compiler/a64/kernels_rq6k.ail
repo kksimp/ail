@@ -1,0 +1,130 @@
+## `rt.vec_rq6k(blk)` on ARM64 (type.bytes.54): `rows_q6_k` for 4, 8 or 16 tokens in lanes with one plane, the block sums
+## and the fold in one pass (definition `vec_rq6k` in compiler/rt/native/rows_q6kf.ail, words of `blk` there). Super-block
+## by super-block, row by row: the row's `tw` sums are loaded from `out` (two tokens a `v.2d`), and for each half of the
+## super-block its eight groups' weights `q - 32` are made as `vec_mq6k_dp` makes them; per group, `sdot` by element gives
+## four tokens' sums a register, exact in `f32` (at most 16 * 32 * 128) so `scvtf .4s` then `fcvtl`, `fcvtl2` make them
+## doubles; `s = d * scale` in double, then per two tokens `acc = acc + s * (sx * v + cx)`, one `fmul` or `fadd` at a
+## time, in group order. So each lane has the bits of the definition.
+## x0 = blk, x1 the super-block's activations, x2 its `sx`, x3 its `cx`, x4 its weights in the first row, x5 the
+## super-blocks left, x6 the row's super-block, x7 the rows left, x8 the row's sums, x9 the bytes of a row (`210 nb`), x12
+## and x13 scratch, x14 and x15 the activation and `sx` bytes of a super-block. v0 to v7 the weights of a half, v8 to v15
+## the sums of the row (callee-saved: `kernel_keeps_d`), v16 to v19 a group's integer sums, v20 activations, v21 and v22
+## their doubles, v24 `s`, v25 `d`, v26 and v27 scratch, v28 to v30 the masks of `mq6k_dp_row`.
+use codegen
+
+pub fn is_rq6k_kernel(name str) bool
+    name == "rt.vec_rq6k"
+
+pub fn gen_rq6k_kernel(mut a Asm)
+    l8 := a.label()
+    l16 := a.label()
+    a.vmovi_0f(28)
+    a.lmovi16b(29, 48)
+    a.lmovi16b(30, 32)
+    a.ldr(5, 0, 8)
+    a.mov_ri(12, 210)
+    a.mul(9, 5, 12)
+    a.ldr(13, 0, 56)
+    a.cmp_ri(13, 16)
+    a.b_cond(EQ, l16)
+    a.cmp_ri(13, 8)
+    a.b_cond(EQ, l8)
+    rq6k_body(mut a, 4)
+    a.bind(l8)
+    rq6k_body(mut a, 8)
+    a.bind(l16)
+    rq6k_body(mut a, 16)
+
+## The signed weights of the eight groups of half `h` of the super-block at x6 as bytes in v0 to v7 (group `8h + i` in v`i`),
+## as `mq6k_dp_row` (compiler/a64/kernels_q6k.ail) makes them; uses v16 to v23.
+fn rq6k_half(mut a Asm, h int)
+    a.ldr_q(16, 6, 64 * h)
+    a.ldr_q(17, 6, 64 * h + 16)
+    a.ldr_q(18, 6, 64 * h + 32)
+    a.ldr_q(19, 6, 64 * h + 48)
+    a.ldr_q(20, 6, 128 + 32 * h)
+    a.ldr_q(21, 6, 128 + 32 * h + 16)
+    for qt in 0..4
+        for half in 0..2
+            src := (if qt % 2 == 0 then 16 else 18) + half
+            hq := 20 + half
+            if qt < 2
+                a.vand(22, src, 28)
+            else
+                a.lushr16b(22, src, 4)
+            if qt == 0
+                a.lshl16b(23, hq, 4)
+                a.vand(23, 23, 29)
+            elif qt == 1
+                a.lshl16b(23, hq, 2)
+                a.vand(23, 23, 29)
+            elif qt == 2
+                a.vand(23, hq, 29)
+            else
+                a.lushr16b(23, hq, 2)
+                a.vand(23, 23, 29)
+            a.vorr(22, 22, 23)
+            a.vsub16b(2 * qt + half, 22, 30)
+
+## Group `g` (weights in v`g % 8`) of the row: its sums for every lane, then the fold into v8 up.
+fn rq6k_group(mut a Asm, tw int, g int)
+    nq := tw / 4
+    for t in 0..nq
+        a.vzero(16 + t)
+        for k in 0..4
+            a.ldr_q(20, 1, (4 * g + k) * 4 * tw + 16 * t)
+            a.vsdot_elem(16 + t, 20, g % 8, k)
+    fk_ldrsb(mut a, 13, 6, 192 + g)
+    a.scvtf(24, 13)
+    a.fop("fmul", 24, 25, 24)
+    a.vdup(24, 24)
+    for t in 0..nq
+        a.vscvtf4s(16 + t, 16 + t)
+        a.vcvtl(21, 16 + t)
+        a.vcvtl2(22, 16 + t)
+        for e in 0..2
+            u := 2 * t + e
+            a.ldr_q(26, 2, 8 * tw * g + 16 * u)
+            a.vop("fmul", 26, 26, 21 + e)
+            a.ldr_q(27, 3, 8 * tw * g + 16 * u)
+            a.vop("fadd", 26, 26, 27)
+            a.vop("fmul", 26, 24, 26)
+            a.vop("fadd", 8 + u, 8 + u, 26)
+
+## The kernel for `tw` lanes; ends in `ret`.
+fn rq6k_body(mut a Asm, tw int)
+    nacc := tw / 2
+    sb := a.label()
+    row := a.label()
+    a.ldr(1, 0, 24)
+    a.ldr(2, 0, 32)
+    a.ldr(3, 0, 40)
+    a.ldr(4, 0, 0)
+    a.mov_ri(14, 256 * tw)
+    a.mov_ri(15, 128 * tw)
+    a.bind(sb)
+    a.mov_rr(6, 4)
+    a.ldr(7, 0, 16)
+    a.ldr(8, 0, 48)
+    a.bind(row)
+    for u in 0..nacc
+        a.ldr_q(8 + u, 8, 16 * u)
+    fk_ldr_h(mut a, 25, 6, 208)
+    fk_fcvt_dh(mut a, 25, 25)
+    for h in 0..2
+        rq6k_half(mut a, h)
+        for i in 0..8
+            rq6k_group(mut a, tw, 8 * h + i)
+    for u in 0..nacc
+        a.str_q(8 + u, 8, 16 * u)
+    a.alu_rr("add", 6, 6, 9)
+    a.alu_ri("add", 8, 8, 8 * tw)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, row)
+    a.alu_rr("add", 1, 1, 14)
+    a.alu_rr("add", 2, 2, 15)
+    a.alu_rr("add", 3, 3, 15)
+    a.alu_ri("add", 4, 4, 210)
+    a.alu_ri("sub", 5, 5, 1)
+    a.cbnz(5, sb)
+    a.ret()
