@@ -101,6 +101,20 @@ fn nn_scores_f16(
     kd := str_addr(kc) + 16 + kb
     both := alloc(16, KIND_ATOMIC)
     mut j := 0
+    if hd % 16 == 0 and n > 0 and rep >= 2
+        blk := alloc(72, KIND_ATOMIC)
+        store64(blk + 16, kd)
+        store64(blk + 24, step)
+        store64(blk + 32, hd)
+        store64(blk + 40, n)
+        storef(blk + 64, scale)
+        while j + 2 <= rep
+            store64(blk, qd + 8 * j * hd)
+            store64(blk + 8, qd + 8 * (j + 1) * hd)
+            store64(blk + 48, d + 8 * (len + j * n))
+            store64(blk + 56, d + 8 * (len + (j + 1) * n))
+            vec_scores2h(blk)
+            j += 2
     while j + 2 <= rep
         for t in 0..n
             nn_dot2(qd + 8 * j * hd, qd + 8 * (j + 1) * hd, kd + t * step, hd, both)

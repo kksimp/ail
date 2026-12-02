@@ -1,0 +1,21 @@
+## `rt.vec_scores2h(blk)` (type.bytes.38): `scores_f16`'s two heads at a time over all `n` keys in one call, each score
+## `vec_dot16h(head, key, hd) * scale`, the multiply rounded after the sum, the same bits as `nn_dot2` per key then the
+## scale. Assembled on ARM64 (compiler/a64/kernels_scores.ail), which keeps the key loop in the kernel; this body is its
+## definition (and the x86-64 path, `vec_dot16hx2` per key).
+## The words of `blk`: 0 head `a` (`hd` doubles), 8 head `b`, 16 the first key (`hd` halves), 24 the bytes from a key to the
+## next, 32 `hd` (a multiple of 16, not 0), 40 the keys (from 1), 48 and 56 where the scores of `a` and `b` go (a double a
+## key), 64 `scale` (a double).
+fn vec_scores2h(blk int)
+    p := load64(blk)
+    r := load64(blk + 8)
+    q := load64(blk + 16)
+    step := load64(blk + 24)
+    hd := load64(blk + 32)
+    oa := load64(blk + 48)
+    ob := load64(blk + 56)
+    scale := loadf(blk + 64)
+    both := alloc(16, KIND_ATOMIC)
+    for t in 0..load64(blk + 40)
+        vec_dot16hx2(p, q + t * step, r, hd, both)
+        storef(oa + 8 * t, loadf(both) * scale)
+        storef(ob + 8 * t, loadf(both + 8) * scale)
