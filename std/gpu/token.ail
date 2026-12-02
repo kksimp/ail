@@ -302,7 +302,8 @@ fn uses_kquant(layers List[TokenLayer], head QMat) bool
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
 ## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8), `attn_one_h` (9)
-## and the stream form of each product class (10 to 13, `stream_shape`), and `rope_qkv_pf32` and `attn_one_hp` (14, 15).
+## and the stream form of each product class (10 to 13, `stream_shape`), `rope_qkv_pf32` and `attn_one_hp` (14, 15), and
+## `attn_two_h` and `attn_two_hp` (16, 17).
 fn gemv_pipelines(dev gpu.Device, cfg TokenCfg, k32 layer.Kernels32) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
@@ -322,6 +323,9 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg, k32 layer.Kernels32) List[gpu.Pi
         # the position read from `posb` (`STEP_AHEAD`): RoPE and the cache write, and the one-job attention (14, 15)
         ps.push(k32.simd_lib.pipeline(dev, "rope_qkv_pf32")?)
         ps.push(quant.gemv_entry_pipeline(dev, "attn_one_hp", 1, 1, 1)?)
+        # the attention in the short-run shape (`STEP_ATTN2`), its constant and `posb` forms (16, 17)
+        ps.push(quant.gemv_entry_pipeline(dev, "attn_two_h", 1, 1, 1)?)
+        ps.push(quant.gemv_entry_pipeline(dev, "attn_two_hp", 1, 1, 1)?)
     ps
 
 ## The shape of the stream form (`quant.gemv_s_pipeline`: bytes a load, rows a SIMD group, SIMD groups a threadgroup, SIMD
@@ -615,6 +619,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         and c.hd % 4 == 0
     st := c.planes < 0 and opts / STEP_STREAM % 2 == 1
     ap := a1 and opts / STEP_AHEAD % 2 == 1
+    at2 := a1 and opts / STEP_ATTN2 % 2 == 1 and c.hd / 4 <= 32 and 512 % (c.hd / 4) == 0
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -636,7 +641,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 n: (c.nh + c.nkv) * (c.hd / 2),
             ))
             jobs.push(gpu.Job(
-                p: self.gemv[15],
+                p: self.gemv[if at2 then 17 else 15],
                 bufs: [self.qkv, kc, vc, pa.xf, self.posb],
                 consts: [
                     c.nkv,
@@ -663,7 +668,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
             ))
         if a1 and not ap
             jobs.push(gpu.Job(
-                p: self.gemv[9],
+                p: self.gemv[if at2 then 16 else 9],
                 bufs: [self.qkv, kc, vc, pa.xf],
                 consts: [
                     n,
@@ -772,6 +777,11 @@ pub STEP_STREAM := 512
 ## depend on its position; after committing a token `step_with` encodes the next one's buffer and keeps it for the next call with
 ## the same options, which then writes its inputs and commits at once. One buffer a token. The same bits as without it (ADR 1460).
 pub STEP_AHEAD := 1024
+
+## A head's attention in the short-run shape (`attn_two_h`; an option of `Decoder.step_with` with `STEP_ATTN1`, `hd / 4` at most
+## 32 and dividing 512): a SIMD group a position for the scores, `half4` loads for the values; the sums in another order than
+## `attn_one_h`'s (ADR 1462).
+pub STEP_ATTN2 := 2048
 
 ## The options of `Decoder.step` (ADR 1456): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register, a head's attention in one job and the stream products (ADR 1459). M2, position
