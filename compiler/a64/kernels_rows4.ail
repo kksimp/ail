@@ -14,11 +14,11 @@
 ## transposed (`trn1`, `trn2`, `zip1`, `zip2`), widened (`fcvtl`, `fcvtl2`) and kept on the stack. `sx`, `cx` and `xs` of a
 ## group are loaded into both lanes (`ld1r`).
 ## x0 = blk, x1 to x4 the weights of rows 0 to 3, x5 and x6 the low and high columns of plane 0 (x7, x8 plane 1, x9, x10
-## plane 2), x11 the steps left in a group (scratch outside), x12 the groups left in a batch, x13 the batches left, x14 the
+## plane 2), x11 the steps left in a group (scratch outside), x12 the groups left in a batch, x13 scratch, x14 the
 ## batch's stack slot of the group, x15 `sx`, x16 `cx`, x17 `xs`. v0 to v11 the accumulators (plane `p`, row `r` in
 ## v`4p + r`), v13 and v14 the floats of rows 0 and 1 and of rows 2 and 3, v15 the nibble mask, v16 to v19 a row's nibbles,
 ## v20 to v31 the activations (plane `p` from v`20 + 4p`). Stack: 0 the scales (four groups of 32 bytes), 128 the biases,
-## 256 the scales of the next batch.
+## 256 the scales of the next batch, 264 the full batches left, 272 the groups of the last part batch, 288 its scales.
 use codegen
 
 pub fn is_rows4_kernel(name str) bool
@@ -97,6 +97,62 @@ fn r4_batch(mut a Asm, brain bool, cur int)
     a.alu_ri("add", 11, 11, 8)
     a.str(11, SP, cur)
 
+## A quad's batches: `gpr / 4` full ones at `[sp + bat]`, and the groups of the last part one (`gpr % 4`, 0 for none) at
+## `[sp + last]`. x11 and x12 are scratch.
+fn r4_batches(mut a Asm, bat int, last int)
+    a.ldr(11, 0, 24)
+    a.shift_ri("lsr", 12, 11, 2)
+    a.str(12, SP, bat)
+    a.logic_ri("and", 11, 11, 3)
+    a.str(11, SP, last)
+
+## The head of a batch (kksimp/ail#2074): `r4_batch` for the next four groups and x`gr` = 4; or, once the full batches are
+## done, the scales and biases of the last `gpr % 4` groups, copied first (`ldrh`, whose offset counts halfwords, joined in x13) to 8 bytes a row at
+## `[sp + part]` with zeros after them, so that nothing past the row's scales is read, x`gr` = `gpr % 4` and `[sp + last]`
+## = 0; or, with none left, a branch to `qend`. x11 to x14 are scratch.
+fn r4_head(mut a Asm, brain bool, bat int, cur int, part int, last int, gr int, qend int)
+    tail := a.label()
+    done := a.label()
+    a.ldr(11, SP, bat)
+    a.cmp_ri(11, 0)
+    a.b_cond(EQ, tail)
+    a.alu_ri("sub", 11, 11, 1)
+    a.str(11, SP, bat)
+    r4_batch(mut a, brain, cur)
+    a.mov_ri(gr, 4)
+    a.b(done)
+    a.bind(tail)
+    ls := [a.label(), a.label(), a.label()]
+    a.ldr(11, SP, last)
+    for n in 1..4
+        a.cmp_ri(11, n)
+        a.b_cond(EQ, ls[n - 1])
+    a.b(qend)
+    for n in 1..4
+        a.bind(ls[n - 1])
+        for pass in 0..2
+            a.ldr(11, SP, cur)
+            if pass == 1
+                a.ldr(14, 0, 56)
+                a.alu_rr("add", 11, 11, 14)
+            a.ldr(12, 0, 104)
+            for r in 0..4
+                a.ldrh_off(13, 11, n - 1)
+                for i in 1..n
+                    a.ldrh_off(14, 11, n - 1 - i)
+                    a.add_lsl(13, 14, 13, 16)
+                a.str(13, SP, part + 8 * r)
+                if r < 3
+                    a.alu_rr("add", 11, 11, 12)
+            a.alu_ri("add", 11, SP, part)
+            a.mov_ri(12, 8)
+            r4_scales(mut a, brain, 128 * pass)
+        a.mov_ri(gr, n)
+        a.mov_ri(11, 0)
+        a.str(11, SP, last)
+        a.b(done)
+    a.bind(done)
+
 ## The end of a block of four rows: `blk[0]` (the weights) moves on by `4 * rb`, `blk[48]` (the scales) by `4 * blk[104]`,
 ## and back to `top` while `blk[16]` (decremented) is not 0. x11 and x12 are scratch.
 fn r4_next_quad(mut a Asm, top int)
@@ -122,7 +178,7 @@ fn r4_rows(mut a Asm)
     a.alu_rr("add", 4, 3, 11)
 
 fn rows4_kernel(mut a Asm, brain bool, planes int)
-    a.alu_ri("sub", SP, SP, 272)
+    a.alu_ri("sub", SP, SP, 320)
     a.vmovi_0f(15)
     quad := a.label()
     batch := a.label()
@@ -145,14 +201,13 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     a.ldr(17, 0, 80)
     a.ldr(11, 0, 48)
     a.str(11, SP, 256)
-    a.ldr(13, 0, 24)
-    a.shift_ri("lsr", 13, 13, 2)
+    r4_batches(mut a, 264, 272)
     a.vzero(13)
     a.vzero(14)
+    qend := a.label()
     a.bind(batch)
-    r4_batch(mut a, brain, 256)
+    r4_head(mut a, brain, 264, 256, 288, 272, 12, qend)
     a.alu_ri("add", 14, SP, 0)
-    a.mov_ri(12, 4)
     a.bind(group)
     for q in 0..4 * planes
         a.vzero(q)
@@ -226,14 +281,14 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     a.vop("fadd", 14, 14, 2)
     a.alu_ri("subs", 12, 12, 1)
     a.b_cond(NE, group)
-    a.alu_ri("subs", 13, 13, 1)
-    a.b_cond(NE, batch)
+    a.b(batch)
+    a.bind(qend)
     a.ldr(11, 0, 88)
     a.stp_q(13, 14, 11, 0)
     a.alu_ri("add", 11, 11, 32)
     a.str(11, 0, 88)
     r4_next_quad(mut a, quad)
-    a.alu_ri("add", SP, SP, 272)
+    a.alu_ri("add", SP, SP, 320)
     a.ret()
 
 ## The stack of `rows4k_kernel`: the scales and biases of a batch (as `rows4_kernel`), the word sums of a group (128 bytes a
@@ -242,7 +297,9 @@ K_D := 256
 K_A := 768
 K_BATCHES := 1280
 K_SCUR := 1288
-K_FRAME := 1296
+K_LAST := 1296
+K_PART := 1312
+K_FRAME := 1344
 
 ## Two `q` from `[xn + off]`: `ldp` where the offset fits, else two `ldr`.
 fn r4_ldq2(mut a Asm, t int, n int, off int)
@@ -282,13 +339,11 @@ fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
     a.ldr(9, 0, 64)
     a.ldr(11, 0, 48)
     a.str(11, SP, K_SCUR)
-    a.ldr(11, 0, 24)
-    a.shift_ri("lsr", 11, 11, 2)
-    a.str(11, SP, K_BATCHES)
+    r4_batches(mut a, K_BATCHES, K_LAST)
+    qend := a.label()
     a.bind(batch)
-    r4_batch(mut a, brain, K_SCUR)
+    r4_head(mut a, brain, K_BATCHES, K_SCUR, K_PART, K_LAST, 8, qend)
     a.alu_ri("add", 10, SP, 0)
-    a.mov_ri(8, 4)
     a.bind(group)
     a.vmovi_0f(31)
     a.alu_ri("add", 6, 5, 0)
@@ -311,10 +366,8 @@ fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
     a.alu_rr("add", 9, 9, 11)
     a.alu_ri("subs", 8, 8, 1)
     a.b_cond(NE, group)
-    a.ldr(11, SP, K_BATCHES)
-    a.alu_ri("subs", 11, 11, 1)
-    a.str(11, SP, K_BATCHES)
-    a.b_cond(NE, batch)
+    a.b(batch)
+    a.bind(qend)
     # The tokens of the four rows out, one row after the other.
     a.ldr(12, 0, 88)
     for r in 0..4
