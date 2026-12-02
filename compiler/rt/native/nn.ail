@@ -101,6 +101,20 @@ fn nn_scores_f16(
     kd := str_addr(kc) + 16 + kb
     both := alloc(16, KIND_ATOMIC)
     mut j := 0
+    if hd % 16 == 0 and n > 0 and rep >= 2
+        blk := alloc(72, KIND_ATOMIC)
+        store64(blk + 16, kd)
+        store64(blk + 24, step)
+        store64(blk + 32, hd)
+        store64(blk + 40, n)
+        storef(blk + 64, scale)
+        while j + 2 <= rep
+            store64(blk, qd + 8 * j * hd)
+            store64(blk + 8, qd + 8 * (j + 1) * hd)
+            store64(blk + 48, d + 8 * (len + j * n))
+            store64(blk + 56, d + 8 * (len + (j + 1) * n))
+            vec_scores2h(blk)
+            j += 2
     while j + 2 <= rep
         for t in 0..n
             nn_dot2(qd + 8 * j * hd, qd + 8 * (j + 1) * hd, kd + t * step, hd, both)
@@ -185,8 +199,20 @@ fn nn_mix_f16(out List[int], wt List[int], t0 int, wstride int, rep int, vc str,
     vd := str_addr(vc) + 16 + vb
     if vrow == 16 and hd >= 4
         body := hd / 4 * 4
+        # Two heads a call share the widening of each row; one head keeps `vec_mix16h` and no block of words.
+        blk := if rep >= 2 then alloc(48, KIND_ATOMIC) else 0
+        if rep >= 2
+            store64(blk + 16, vd)
+            store64(blk + 24, body)
         for j in 0..rep
-            vec_mix16h(wd + 8 * j * wstride, vd, body, d + 8 * j * hd)
+            if j % 2 == 0 and j + 1 < rep
+                store64(blk, wd + 8 * j * wstride)
+                store64(blk + 8, wd + 8 * (j + 1) * wstride)
+                store64(blk + 32, d + 8 * j * hd)
+                store64(blk + 40, d + 8 * (j + 1) * hd)
+                vec_mix16h2(blk)
+            elif j % 2 == 0
+                vec_mix16h(wd + 8 * j * wstride, vd, body, d + 8 * j * hd)
             for i in body..hd
                 storef(
                     d + 8 * (j * hd + i),

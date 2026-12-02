@@ -1,0 +1,145 @@
+## `rt.vec_rows4q6f(blk)` on ARM64 (type.bytes.55, ADR 1463): `rows_q6_k_fast` for groups of four rows of one token, in
+## single precision (definition `vec_rows4q6f` in compiler/rt/native/rows_q6kfast.ail, words of `blk` there).
+##
+## First, for each group of 16 activations, -32 times the sums of its four quads (`sdot` against ones, `shl`, negated) go to the
+## scratch, so that an `sdot` of the unsigned 6-bit weights `q` (0 to 63) starting from them gives `sum((q - 32) * x)`
+## exactly. Per super-block: the four rows' sixteen `i8` scales are gathered a group's four rows together (`tbl` with the
+## indices of `q6a_tidx`, widened to words) onto the stack, and `d * sx` made in single precision (`fcvtl` of the four rows'
+## `d`, `fcvt` of `sx`, `fmul`). Per pair of groups each row's weights are put together as `rows4q6`'s are (`q6a_weights`),
+## dotted with the activations from the scratch's start, and `addp`, `addp`, `uzp1`, `uzp2` give each group its four rows
+## (lane `r` row `r`); `mla` adds `scale * v` into the integer sums of the super-block (below 2^28 in magnitude, exact).
+## Then `scvtf`, `fmul` by `d * sx` and `fadd` into the rows' sums (single), widened to doubles (`fcvtl`, `fcvtl2`) at the
+## end.
+## x0 = blk, x1 to x4 the super-blocks of rows 0 to 3, x5 the super-block's activations, x6 its scratch, x8 its `sx`, x12 the
+## super-blocks left, x15 and x16 scratch. v0 to v3 the rows' pair sums, v12 and v13 the dot products, v14 to v17 a row's
+## weights and high bits, v18 and v19 the pair's scales, v20 and v21 the pair's activations (v20 to v23 the scale bytes
+## while they are gathered), v24 `d * sx`, v25 `sx`, v26 the 0x0f mask, v27 the 0x30 mask, v28 the super-block's integer sums,
+## v29 the rows' sums (callee-saved v8 to v15 are used: `kernel_keeps_d`). Stack: the scales (16 bytes a group) from 0, the
+## `tbl` indices at `Q6A_TIDX`.
+use codegen
+
+fn is_rows4q6f_kernel(name str) bool
+    name == "rt.vec_rows4q6f"
+
+## `mla vd.4s, vn.4s, vm.4s` and `fcvt sd, dn`.
+fn Asm.q6f_mla4s(mut self, d int, n int, m int)
+    self.word(1319146496 + m * 65536 + n * 32 + d)
+
+fn Asm.q6f_fcvt_sd(mut self, d int, n int)
+    self.word(509755392 + n * 32 + d)
+
+## `dup vd.4s, vn.s[0]`.
+fn Asm.q6f_dup_s(mut self, d int, n int)
+    self.word(1308886016 + n * 32 + d)
+
+## The scratch: for each group of 16 activations, -32 times the sum of each of its four quads, in four words.
+fn q6f_xinit(mut a Asm)
+    lp := a.label()
+    a.ldr(10, 0, 8)
+    a.ldr(11, 0, 56)
+    a.ldr(12, 0, 24)
+    a.shift_ri("lsl", 12, 12, 4)
+    a.lmovi16b(17, 1)
+    a.vzero(19)
+    a.bind(lp)
+    a.ldr_q(16, 10, 0)
+    a.vzero(18)
+    a.lsdot(18, 16, 17)
+    a.vshl4(18, 18, 5)
+    a.lsub4s(18, 19, 18)
+    a.str_q(18, 11, 0)
+    a.alu_ri("add", 10, 10, 16)
+    a.alu_ri("add", 11, 11, 16)
+    a.alu_ri("subs", 12, 12, 1)
+    a.b_cond(NE, lp)
+
+## The sixteen groups' scales of the four rows as words onto the stack (a group's four rows in 16 bytes), and `d * sx` in v24.
+fn q6f_scales(mut a Asm)
+    for r in 0..4
+        a.ldr_q(20 + r, 1 + r, 192)
+    for i in 0..4
+        a.ldr_q(16, SP, Q6A_TIDX + 16 * i)
+        a.ltbl(16, 20, 16, 4)
+        a.vsshll(17, 16)
+        a.vsshll_hi(18, 16)
+        for k in 0..4
+            src := if k < 2 then 17 else 18
+            if k % 2 == 0
+                a.q6a_sxtl4s(19, src)
+            else
+                a.q6a_sxtl4s_hi(19, src)
+            a.str_q(19, SP, 16 * (4 * i + k))
+    a.ldrh_off(15, 4, 104)
+    for i in 1..4
+        a.ldrh_off(16, 4 - i, 104)
+        a.add_lsl(15, 16, 15, 16)
+    a.fmov_dx(24, 15)
+    a.vcvtl_h(24, 24)
+    a.ldr_d(25, 8, 0)
+    a.q6f_fcvt_sd(25, 25)
+    a.q6f_dup_s(25, 25)
+    a.q6a_fmul4s(24, 24, 25)
+
+fn gen_rows4q6f_kernel(mut a Asm)
+    a.alu_ri("sub", SP, SP, Q6A_FRAME)
+    q6a_tidx(mut a)
+    q6f_xinit(mut a)
+    quad := a.label()
+    sb := a.label()
+    a.bind(quad)
+    a.ldr(1, 0, 0)
+    a.ldr(15, 0, 48)
+    a.alu_rr("add", 2, 1, 15)
+    a.alu_rr("add", 3, 2, 15)
+    a.alu_rr("add", 4, 3, 15)
+    a.ldr(5, 0, 8)
+    a.ldr(6, 0, 56)
+    a.ldr(8, 0, 32)
+    a.ldr(12, 0, 24)
+    a.vzero(29)
+    a.bind(sb)
+    q6f_scales(mut a)
+    a.vmovi_0f(26)
+    a.lmovi16b(27, 48)
+    a.vzero(28)
+    for t in 0..8
+        a.ldp_q(20, 21, 5, 32 * t)
+        for r in 0..4
+            q6a_weights(mut a, r, t)
+            a.ldp_q(12, 13, 6, 32 * t)
+            a.lsdot(12, 14, 20)
+            a.lsdot(13, 15, 21)
+            a.vaddp4s(r, 12, 13)
+        a.vaddp4s(0, 0, 1)
+        a.vaddp4s(2, 2, 3)
+        a.q6a_uzp1(1, 0, 2)
+        a.q6a_uzp2(3, 0, 2)
+        a.ldp_q(18, 19, SP, 32 * t)
+        a.q6f_mla4s(28, 1, 18)
+        a.q6f_mla4s(28, 3, 19)
+    a.vscvtf4s(28, 28)
+    a.q6a_fmul4s(28, 28, 24)
+    a.vop4("fadd", 29, 29, 28)
+    for r in 0..4
+        a.alu_ri("add", 1 + r, 1 + r, 210)
+    a.alu_ri("add", 5, 5, 256)
+    a.alu_ri("add", 6, 6, 256)
+    a.alu_ri("add", 8, 8, 8)
+    a.alu_ri("subs", 12, 12, 1)
+    a.b_cond(NE, sb)
+    a.vcvtl(0, 29)
+    a.vcvtl2(1, 29)
+    a.ldr(11, 0, 40)
+    a.stp_q(0, 1, 11, 0)
+    a.alu_ri("add", 11, 11, 32)
+    a.str(11, 0, 40)
+    a.ldr(11, 0, 0)
+    a.ldr(15, 0, 48)
+    a.add_lsl(11, 11, 15, 2)
+    a.str(11, 0, 0)
+    a.ldr(11, 0, 16)
+    a.alu_ri("subs", 11, 11, 1)
+    a.str(11, 0, 16)
+    a.b_cond(NE, quad)
+    a.alu_ri("add", SP, SP, Q6A_FRAME)
+    a.ret()
