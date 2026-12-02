@@ -300,6 +300,114 @@ static inline void gk6b_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, 
     }                                                                                                                   \
 }
 
+// GK4Q_LANE and GK6B_LANE with the parts a lane takes every `stride`-th (the stream form, GEMVKS).
+#define GK4QS_LANE(RPS, Q)                                                                                               \
+static inline void gk4qs##Q##_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, int xh, int rows, int nb,          \
+                                         int row0, int lane, int stride, GK_THREAD float *part) {                                   \
+    for (int r = 0; r < RPS; r++) part[r] = 0.0f;                                                                       \
+    for (int u = lane; u < nb * (128 / Q); u += stride) {                                                                   \
+        int blk = u / (128 / Q), q0 = (u % (128 / Q)) * Q, c = q0 / 32, o = q0 % 32;                                    \
+        float xl[Q], xhh[Q];                                                                                            \
+        gk_acts(x, blk * 256 + 64 * c + o, Q, xh, xl);                                                                  \
+        gk_acts(x, blk * 256 + 64 * c + 32 + o, Q, xh, xhh);                                                            \
+        float sl = 0.0f, sh = 0.0f;                                                                                     \
+        float ya[Q / 2], yb[Q / 2], yc[Q / 2], yd[Q / 2];                                                               \
+        for (int i = 0; i < Q / 2; i++) {                                                                               \
+            sl += xl[2 * i] + xl[2 * i + 1];                                                                            \
+            sh += xhh[2 * i] + xhh[2 * i + 1];                                                                          \
+            ya[i] = xl[2 * i];                                                                                          \
+            yb[i] = xl[2 * i + 1] * (1.0f / 256.0f);                                                                    \
+            yc[i] = xhh[2 * i] * (1.0f / 16.0f);                                                                        \
+            yd[i] = xhh[2 * i + 1] * (1.0f / 4096.0f);                                                                  \
+        }                                                                                                               \
+        int j0 = 2 * c, k0 = (j0 & 3) * 8, k1 = k0 + 8;                                                                 \
+        for (int r = 0; r < RPS; r++) {                                                                                 \
+            int row = row0 + r < rows ? row0 + r : rows - 1;                                                            \
+            GK_DEV const uint *bp = (GK_DEV const uint *)(w + (ulong)row * (ulong)(nb * 144) + (ulong)blk * 144ul);     \
+            uint h0 = bp[0], h1 = bp[1], h2 = bp[2], h3 = bp[3];                                                        \
+            GK_DEV const ushort *qs = (GK_DEV const ushort *)((GK_DEV const uchar *)bp + 16 + q0);                      \
+            float dl = 0.0f, dh = 0.0f;                                                                                 \
+            for (int i = 0; i < Q / 2; i++) {                                                                           \
+                ushort v = qs[i];                                                                                       \
+                dl = fma(float(v & 0x000Fu), ya[i], dl);                                                                \
+                dh = fma(float(v & 0x00F0u), yc[i], dh);                                                                \
+                dl = fma(float(v & 0x0F00u), yb[i], dl);                                                                \
+                dh = fma(float(v & 0xF000u), yd[i], dh);                                                                \
+            }                                                                                                           \
+            uint s0, m0, s1, m1;                                                                                        \
+            if (c < 2) {                                                                                                \
+                s0 = (h1 >> k0) & 63u; m0 = (h2 >> k0) & 63u;                                                           \
+                s1 = (h1 >> k1) & 63u; m1 = (h2 >> k1) & 63u;                                                           \
+            } else {                                                                                                    \
+                s0 = ((h3 >> k0) & 15u) | (((h1 >> (k0 + 6)) & 3u) << 4);                                               \
+                m0 = ((h3 >> (k0 + 4)) & 15u) | (((h2 >> (k0 + 6)) & 3u) << 4);                                         \
+                s1 = ((h3 >> k1) & 15u) | (((h1 >> (k1 + 6)) & 3u) << 4);                                               \
+                m1 = ((h3 >> (k1 + 4)) & 15u) | (((h2 >> (k1 + 6)) & 3u) << 4);                                         \
+            }                                                                                                           \
+            float d = gk_half(ushort(h0 & 0xFFFFu)), dm = gk_half(ushort(h0 >> 16));                                    \
+            part[r] = fma(d, fma(float(s0), dl, float(s1) * dh),                                                        \
+                          fma(-dm, fma(float(m0), sl, float(m1) * sh), part[r]));                                       \
+        }                                                                                                               \
+    }                                                                                                                   \
+}
+
+#define GK6BS_LANE(RPS)                                                                                                  \
+static inline void gk6bs_lane_##RPS(GK_DEV const uchar *w, GK_DEV const void *x, int xh, int rows, int nb, int row0,    \
+                                   int lane, int stride, GK_THREAD float *part) {                                                   \
+    for (int r = 0; r < RPS; r++) part[r] = 0.0f;                                                                       \
+    for (int u = lane; u < nb * 8; u += stride) {                                                                           \
+        int blk = u / 8, p = u % 8, n = p / 4, l0 = 8 * (p % 4), is = l0 / 16;                                          \
+        float xn[4][8], xq[4][8], xsum[4];                                                                              \
+        for (int k = 0; k < 4; k++) {                                                                                   \
+            float xa[8];                                                                                                \
+            gk_acts(x, blk * 256 + 128 * n + l0 + 32 * k, 8, xh, xa);                                                  \
+            float t = 0.0f;                                                                                             \
+            float nf = k < 2 ? 1.0f : 1.0f / 16.0f;                                                                     \
+            float qf = k == 0 ? 16.0f : k == 1 ? 4.0f : k == 2 ? 1.0f : 0.25f;                                          \
+            for (int i = 0; i < 8; i++) {                                                                               \
+                t += xa[i];                                                                                             \
+                float o = i % 2 == 0 ? 1.0f : 1.0f / 256.0f;                                                            \
+                xn[k][i] = xa[i] * (nf * o);                                                                            \
+                xq[k][i] = xa[i] * (qf * o);                                                                            \
+            }                                                                                                           \
+            xsum[k] = t;                                                                                                \
+        }                                                                                                               \
+        for (int r = 0; r < RPS; r++) {                                                                                 \
+            int row = row0 + r < rows ? row0 + r : rows - 1;                                                            \
+            GK_DEV const uchar *bp = w + (ulong)row * (ulong)(nb * 210) + (ulong)blk * 210ul;                          \
+            GK_DEV const ushort *ql = (GK_DEV const ushort *)(bp + 64 * n + l0);                                        \
+            GK_DEV const ushort *qh = (GK_DEV const ushort *)(bp + 128 + 32 * n + l0);                                  \
+            float d = gk_half(((GK_DEV const ushort *)(bp + 208))[0]);                                                  \
+            GK_DEV const GK_I8 *sc = (GK_DEV const GK_I8 *)(bp + 192 + 8 * n + is);                                       \
+            float dk[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                                     \
+            for (int i2 = 0; i2 < 4; i2++) {                                                                            \
+                ushort a = ql[i2], b = ql[16 + i2], hb = qh[i2];                                                        \
+                int e = 2 * i2, o = 2 * i2 + 1;                                                                         \
+                dk[0] = fma(float(a & 0x000Fu), xn[0][e], dk[0]);                                                       \
+                dk[0] = fma(float(a & 0x0F00u), xn[0][o], dk[0]);                                                       \
+                dk[0] = fma(float(hb & 0x0003u), xq[0][e], dk[0]);                                                      \
+                dk[0] = fma(float(hb & 0x0300u), xq[0][o], dk[0]);                                                      \
+                dk[1] = fma(float(b & 0x000Fu), xn[1][e], dk[1]);                                                       \
+                dk[1] = fma(float(b & 0x0F00u), xn[1][o], dk[1]);                                                       \
+                dk[1] = fma(float(hb & 0x000Cu), xq[1][e], dk[1]);                                                      \
+                dk[1] = fma(float(hb & 0x0C00u), xq[1][o], dk[1]);                                                      \
+                dk[2] = fma(float(a & 0x00F0u), xn[2][e], dk[2]);                                                       \
+                dk[2] = fma(float(a & 0xF000u), xn[2][o], dk[2]);                                                       \
+                dk[2] = fma(float(hb & 0x0030u), xq[2][e], dk[2]);                                                      \
+                dk[2] = fma(float(hb & 0x3000u), xq[2][o], dk[2]);                                                      \
+                dk[3] = fma(float(b & 0x00F0u), xn[3][e], dk[3]);                                                       \
+                dk[3] = fma(float(b & 0xF000u), xn[3][o], dk[3]);                                                       \
+                dk[3] = fma(float(hb & 0x00C0u), xq[3][e], dk[3]);                                                      \
+                dk[3] = fma(float(hb & 0xC000u), xq[3][o], dk[3]);                                                      \
+            }                                                                                                           \
+            float t = part[r];                                                                                          \
+            for (int k = 0; k < 4; k++) t = fma(d * float(sc[2 * k]), fma(-32.0f, xsum[k], dk[k]), t);                 \
+            part[r] = t;                                                                                                \
+        }                                                                                                               \
+    }                                                                                                                   \
+}
+
+
 #ifdef __METAL_VERSION__
 // Buffers: 0 weights (rows of nb blocks), 1 x (f32, or half with XH), 2 res, 3 out. Constants: 4 rows, 5 nb, 6 has_res,
 // 7 obase (row r writes out[obase + r] and adds res[obase + r]: the parts of a stacked matrix in their own formats).
@@ -390,6 +498,45 @@ kernel void NAME(                                                               
         float t = simd_sum(part[r]);                                                                                    \
         int o = obase + row0 + r;                                                                                       \
         if (lane == 0u && row0 + r < rows) out[o] = has_res != 0 ? res[o] + t : t;                                      \
+    }                                                                                                                   \
+}
+// The stream form of the K-quant products (std.gpu.53, ADR 1461): the lanes above with a stride, so `KS` SIMD groups of a
+// threadgroup split the same `RPS` rows (SIMD group k of a set takes parts k * 32 + lane, then every `32 * KS`-th) and add their
+// sums in threadgroup memory: shorter runs a thread on long rows. Buffers and constants as GEMVK.
+#define GEMVKS(NAME, LANEFN, RPS, XH, KS)                                                                               \
+kernel void NAME(                                                                                                       \
+    device const uchar *w [[buffer(0)]],                                                                                \
+    device const void *x [[buffer(1)]],                                                                                 \
+    device const float *res [[buffer(2)]],                                                                              \
+    device float *out [[buffer(3)]],                                                                                    \
+    constant int &rows [[buffer(4)]],                                                                                   \
+    constant int &nb [[buffer(5)]],                                                                                     \
+    constant int &has_res [[buffer(6)]],                                                                                \
+    constant int &obase [[buffer(7)]],                                                                                  \
+    uint tg [[threadgroup_position_in_grid]],                                                                           \
+    uint sg [[simdgroup_index_in_threadgroup]],                                                                         \
+    uint nsg [[simdgroups_per_threadgroup]],                                                                            \
+    uint lane [[thread_index_in_simdgroup]])                                                                            \
+{                                                                                                                       \
+    threadgroup float red[32][RPS];                                                                                     \
+    int set = int(sg) / KS, ks = int(sg) % KS;                                                                          \
+    int row0 = (int(tg) * (int(nsg) / KS) + set) * RPS;                                                                 \
+    float part[RPS];                                                                                                    \
+    for (int r = 0; r < RPS; r++) part[r] = 0.0f;                                                                       \
+    if (row0 < rows) LANEFN(w, x, XH, rows, nb, row0, ks * 32 + int(lane), 32 * KS, part);                              \
+    for (int r = 0; r < RPS; r++) part[r] = simd_sum(part[r]);                                                          \
+    if (KS > 1) {                                                                                                       \
+        if (lane == 0u) for (int r = 0; r < RPS; r++) red[sg][r] = part[r];                                             \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
+        if (ks == 0 && lane == 0u) for (int r = 0; r < RPS; r++) {                                                      \
+            float t = 0.0f;                                                                                             \
+            for (int k = 0; k < KS; k++) t += red[set * KS + k][r];                                                     \
+            part[r] = t;                                                                                                \
+        }                                                                                                               \
+    }                                                                                                                   \
+    if (ks == 0 && lane == 0u && row0 < rows) for (int r = 0; r < RPS; r++) {                                           \
+        int o = obase + row0 + r;                                                                                       \
+        if (row0 + r < rows) out[o] = has_res != 0 ? res[o] + part[r] : part[r];                                        \
     }                                                                                                                   \
 }
 GK4Q_LANE(8, 8)
