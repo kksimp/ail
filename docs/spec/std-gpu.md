@@ -596,11 +596,17 @@ first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encodi
 and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
 128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits), and below
 position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode) and the
-products in the stream form (std.gpu.52); `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+products in the stream form (std.gpu.52); there, with Metal, a token is one command buffer whose jobs read the position from a
+buffer, and after committing it `step` encodes the next token's buffer while the device runs (`token.STEP_AHEAD`, the same bits;
+the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
+chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
+as `run_chunks_with` does. `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
 activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
-11.64 ms with `step`'s default. *(ADR 1438, ADR 1456, ADR 1459)*
+11.64 ms with the stream products, 11.23 ms encoding ahead, and 10.90 ms with `step`'s default, whose attention also takes
+the short-run shape (`token.STEP_ATTN2`: the scores a SIMD group a position, the values in `half4` loads; at position 1023
+11.92 ms against 13.58). *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
 tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
@@ -688,7 +694,11 @@ Q4_K matrix takes 1.51 ms (87 GB/s) and in Q6_K 2.37 ms (81 GB/s). `kq.q4_k_at(.
 `token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4 or 6, `rows`, the blocks, a bias) that `Decoder.step`
 multiplies with these products, one job a part, in the float modes only (`planes` 0 or -1; `open_decoder` fails otherwise);
 `Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
-tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. *(ADR 1455)*
+tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
+the stream form (`tools/gpu/msl/gemvk.h`, GEMVKS): a long row is split over two SIMD groups that add their sums in threadgroup
+memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. Cold on the M2:
+the Q6_K head 77.2 to 83.0 GB/s, gate and up 68.4 to 74.6, the Q4_K down product 67.9 to 75.9, the Q6_K one 75.4 to 79.8, q, k and
+v 44.4 to 54.3. *(ADR 1455, ADR 1461)*
 
 ```ail rules=std.gpu.53 norun
 use std.gpu

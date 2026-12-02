@@ -222,6 +222,15 @@ pub struct Decoder
     pb Pack
     gemv List[gpu.Pipeline]
     kqs List[kquant.KQuant]
+    ## The position and the number of positions of the token being run, for the plan of `STEP_AHEAD` (ADR 1460).
+    posb gpu.Buffer
+    ## The command buffers of the next token, encoded while this one ran (`STEP_AHEAD`).
+    ahead ref Ahead
+
+## The command buffers `STEP_AHEAD` encoded for the next token, one set for each value of the options it was asked with.
+struct Ahead
+    opts List[int]
+    preps List[gpu.Prepared]
 
 ## Compiles the kernels and makes the caches and scratch for `layers` (one `TokenLayer` for each layer of `cfg`), the final
 ## norm `lnf` and the `head` matrix. `dim` and `ffn` are multiples of `group` (16 to 64), `hd` of 4.
@@ -253,11 +262,12 @@ pub fn open_decoder(
         vcs.push(dev.buffer(2 * cfg.maxn * w)?)
     nb := (cfg.maxn + 15) / 16
     half := cfg.hd / 2
+    k32 := layer.open32(dev)?
     Decoder(
         cfg: cfg,
         dev: dev,
         o32: decode.open32(dev)?,
-        k32: layer.open32(dev)?,
+        k32: k32,
         layers: layers,
         kcs: kcs,
         vcs: vcs,
@@ -274,8 +284,10 @@ pub fn open_decoder(
         sn: dev.buffer(4 * half)?,
         pa: make_pack(dev, cfg.dim, cfg.group, cfg.planes)?,
         pb: make_pack(dev, cfg.ffn, cfg.group, cfg.planes)?,
-        gemv: gemv_pipelines(dev, cfg)?,
+        gemv: gemv_pipelines(dev, cfg, k32)?,
         kqs: if uses_kquant(layers, head) then [kquant.open(dev)?] else [],
+        posb: dev.buffer(8)?,
+        ahead: ref Ahead(opts: [], preps: []),
     )
 
 ## Whether any matrix of the model is in a K-quant format (std.gpu.53).
@@ -290,8 +302,13 @@ fn uses_kquant(layers List[TokenLayer], head QMat) bool
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
 ## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8), `attn_one_h` (9)
-## and the stream form of each product class (10 to 13, `stream_shape`).
-fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
+## and the stream form of each product class (10 to 13, `stream_shape`), `rope_qkv_pf32` and `attn_one_hp` (14, 15), and
+## `attn_two_h` and `attn_two_hp` (16, 17).
+fn gemv_pipelines(
+    dev gpu.Device,
+    cfg TokenCfg,
+    k32 layer.Kernels32,
+) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
         for k in 0..4
@@ -307,6 +324,12 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
         for k in 0..4
             s := stream_shape(k)
             ps.push(quant.gemv_s_pipeline(dev, s[0], s[1], s[2], s[3])?)
+        # the position read from `posb` (`STEP_AHEAD`): RoPE and the cache write, and the one-job attention (14, 15)
+        ps.push(k32.simd_lib.pipeline(dev, "rope_qkv_pf32")?)
+        ps.push(quant.gemv_entry_pipeline(dev, "attn_one_hp", 1, 1, 1)?)
+        # the attention in the short-run shape (`STEP_ATTN2`), its constant and `posb` forms (16, 17)
+        ps.push(quant.gemv_entry_pipeline(dev, "attn_two_h", 1, 1, 1)?)
+        ps.push(quant.gemv_entry_pipeline(dev, "attn_two_hp", 1, 1, 1)?)
     ps
 
 ## The shape of the stream form (`quant.gemv_s_pipeline`: bytes a load, rows a SIMD group, SIMD groups a threadgroup, SIMD
@@ -599,6 +622,8 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         and 512 % c.hd == 0
         and c.hd % 4 == 0
     st := c.planes < 0 and opts / STEP_STREAM % 2 == 1
+    ap := a1 and opts / STEP_AHEAD % 2 == 1
+    at2 := a1 and opts / STEP_ATTN2 % 2 == 1 and c.hd / 4 <= 32 and 512 % (c.hd / 4) == 0
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -611,22 +636,43 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         pb := self.pb
         jobs.push(self.norm(self.x, l.ln1, pa))
         jobs.extend(self.products(l.qkv, pa, self.qkv, self.qkv, false, st))
-        jobs.push(self.k32.rope_qkv(
-            self.qkv,
-            self.cs,
-            self.sn,
-            kc,
-            vc,
-            l.qkv.bias,
-            c.nh,
-            c.nkv,
-            c.hd,
-            pos,
-            l.qkv.has_bias,
-        ))
-        if a1
+        if ap
+            # ADR 1460: the position from `posb`, so the jobs are those of every position
             jobs.push(gpu.Job(
-                p: self.gemv[9],
+                p: self.gemv[14],
+                bufs: [self.qkv, self.cs, self.sn, kc, vc, l.qkv.bias, self.posb],
+                consts: [c.hd, c.nh, c.nkv * c.hd, if l.qkv.has_bias then 1 else 0],
+                n: (c.nh + c.nkv) * (c.hd / 2),
+            ))
+            jobs.push(gpu.Job(
+                p: self.gemv[(if at2 then 17 else 15)],
+                bufs: [self.qkv, kc, vc, pa.xf, self.posb],
+                consts: [
+                    c.nkv,
+                    c.nh / c.nkv,
+                    c.hd,
+                    decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt()),
+                ],
+                n: c.nh * 512,
+                tg: 512,
+            ))
+        else
+            jobs.push(self.k32.rope_qkv(
+                self.qkv,
+                self.cs,
+                self.sn,
+                kc,
+                vc,
+                l.qkv.bias,
+                c.nh,
+                c.nkv,
+                c.hd,
+                pos,
+                l.qkv.has_bias,
+            ))
+        if a1 and not ap
+            jobs.push(gpu.Job(
+                p: self.gemv[(if at2 then 16 else 9)],
                 bufs: [self.qkv, kc, vc, pa.xf],
                 consts: [
                     n,
@@ -638,7 +684,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 n: c.nh * 512,
                 tg: 512,
             ))
-        else
+        elif not a1
             jobs.push(
                 self.o32.attn_fast(
                     self.qkv,
@@ -673,7 +719,8 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         # encodes the next. Measured on the M2: 33.0 ms against 38.5 for one buffer, one digit.
         big_cut := (li == 0 or li % BIG_CHUNK_LAYERS == 0) and li < c.layers - 1
         cut := if big then big_cut else li % CHUNK_LAYERS == CHUNK_LAYERS - 1
-        if cut
+        if cut and not ap
+            # (with `STEP_AHEAD` a token is one buffer: it is encoded before it is run, so nothing is gained by cutting it)
             chunks.push(jobs)
             jobs = List[gpu.Job]()
     pa := self.pa
@@ -729,16 +776,30 @@ pub STEP_ATTN1 := 256
 ## half-precision activations, ADR 1459): the sums in another order than `gemv_u4h`'s.
 pub STEP_STREAM := 512
 
+## The next token's command buffer encoded while this one runs (an option of `Decoder.step_with`, with `STEP_ATTN1`, half-precision
+## activations, positions below 2048, Metal): RoPE and the attention read the position from a buffer, so a token's jobs do not
+## depend on its position; after committing a token `step_with` encodes the next one's buffer and keeps it for the next call with
+## the same options, which then writes its inputs and commits at once. One buffer a token. The same bits as without it (ADR 1460).
+## A caller that changes the options keeps one encoded buffer for each value it used, until its next token with that value.
+pub STEP_AHEAD := 1024
+
+## A head's attention in the short-run shape (`attn_two_h`; an option of `Decoder.step_with` with `STEP_ATTN1`, `hd / 4` at most
+## 32 and dividing 512): a SIMD group a position for the scores, `half4` loads for the values; the sums in another order than
+## `attn_one_h`'s (ADR 1462). 0.33 ms less a token at position 255 and 1.45 ms less at 1023 on the M2.
+pub STEP_ATTN2 := 2048
+
 ## The options of `Decoder.step` (ADR 1456): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register, a head's attention in one job and the stream products (ADR 1459). M2, position
 ## 255, half activations, 25 interleaved steps: 14.28 ms median with none, 13.80 with the first two, 13.22 with four, 12.98 with
-## five, 11.64 with the six.
+## five, 11.64 with six, 11.23 with seven, 10.90 with the eight (11.92 at position 1023, against 13.58 with six).
 pub STEP_DEFAULT := STEP_BIG_CHUNKS
     + gpu.ENC_SPIN
     + STEP_ASUM4
     + STEP_ARGMAX
     + STEP_ATTN1
     + STEP_STREAM
+    + STEP_AHEAD
+    + STEP_ATTN2
 
 ## `step` with the options `opts` (experimental, for tuning, ADR 1456): the `gpu.ENC_*` encodings of `Device.run_chunks_with` and
 ## the `STEP_*` options; 0 is the plan of two layers a buffer, encoded serially and waited. Every option but `gpu.ENC_NO_BARRIER`
@@ -754,12 +815,37 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
     t1 := time.mono_ns()
-    mut chunks := self.jobs_with(pos, opts)
-    if opts / STEP_SPLIT_FIRST % 2 == 1
-        c0 := chunks[0]
-        chunks = [[c0[0]], c0[1..c0.len()]].concat(chunks[1..chunks.len()])
-    t2 := time.mono_ns()
-    self.dev.run_chunks_with(chunks, opts % STEP_SPLIT_FIRST)?
+    mut t2 := t1
+    if self.ahead_ok(pos, opts)
+        # ADR 1460: this token's buffer was encoded during the last call with these options, or is encoded now
+        self.posb.write_i32([pos, pos + 1])
+        mut k := 0
+        while k < self.ahead.opts.len() and self.ahead.opts[k] != opts
+            k += 1
+        p := if k < self.ahead.opts.len() then self.ahead.preps[k] else self.dev.prepare(
+            self.jobs_with(pos, opts),
+            opts % STEP_SPLIT_FIRST,
+        )?
+        t2 = time.mono_ns()
+        self.dev.commit_prepared(p)
+        if self.ahead_ok(pos + 1, opts)
+            np := self.dev.prepare(self.jobs_with(pos + 1, opts), opts % STEP_SPLIT_FIRST)?
+            if k < self.ahead.opts.len()
+                self.ahead.preps[k] = np
+            else
+                self.ahead.opts.push(opts)
+                self.ahead.preps.push(np)
+        elif k < self.ahead.opts.len()
+            self.ahead.opts.remove_at(k)
+            self.ahead.preps.remove_at(k)
+        self.dev.wait_prepared(p, opts % STEP_SPLIT_FIRST)?
+    else
+        mut chunks := self.jobs_with(pos, opts)
+        if opts / STEP_SPLIT_FIRST % 2 == 1
+            c0 := chunks[0]
+            chunks = [[c0[0]], c0[1..c0.len()]].concat(chunks[1..chunks.len()])
+        t2 = time.mono_ns()
+        self.dev.run_chunks_with(chunks, opts % STEP_SPLIT_FIRST)?
     t3 := time.mono_ns()
     tok := self.tok.read_i32(1)[0]
     # `AIL_GPU_TOKEN_TIMING=1` prints where a token's time goes: the inputs written, the jobs built, the run (encoding and
@@ -767,6 +853,18 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     if (env.get("AIL_GPU_TOKEN_TIMING") else "") == "1"
         io.eprint("gpu token {pos}: inputs {ms(t1 - t0)} ms (x {ms(ta - t0)}, rope {ms(tb - ta)}, tables {ms(t1 - tb)}), jobs {ms(t2 - t1)} ms, run {ms(t3 - t2)} ms, read {ms(time.mono_ns() - t3)} ms")
     tok
+
+## Whether a token at `pos` with the options `opts` runs the plan of `STEP_AHEAD`.
+fn Decoder.ahead_ok(self, pos int, opts int) bool
+    c := self.cfg
+    opts / STEP_AHEAD % 2 == 1
+        and opts / STEP_ATTN1 % 2 == 1
+        and c.planes < 0
+        and pos < 2048
+        and pos < c.maxn
+        and 512 % c.hd == 0
+        and c.hd % 4 == 0
+        and not self.dev.vulkan()
 
 fn ms(ns int) str
     "{ns.to_float() / 1000000.0:.2}"
