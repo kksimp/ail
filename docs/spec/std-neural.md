@@ -130,5 +130,3 @@ fn main()
     p.output("y", p.reduce_sum(c, [0]))
     print(c.shape)                         # [8, 4]
 ```
-
-Rules std.neural.14 to std.neural.20 are reserved.
