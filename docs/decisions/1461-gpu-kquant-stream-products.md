@@ -33,6 +33,6 @@ the largest output; `tests/cases/std_gpu_kquant.ail` checks each new case agains
 
 ## Rejected alternatives
 
-- **A large split of the head's rows** (8 SIMD groups a row): slower than one SIMD group of 8 rows; the head has rows enough.
-- **8-byte Q4_K parts everywhere** (every lane busy on 1,536 columns): within 1 GB/s of the best on q, k, v and slower on the
-  others; each part re-reads its block's 16-byte header.
+- **Splitting the head's rows over SIMD groups** (4 a row): 58.6 GB/s against 83.0; the head has rows enough to fill the GPU.
+- **8-byte Q4_K parts everywhere** (every lane busy on 1,536 columns): 53.9 GB/s on q, k, v (best 54.3), 70.6 on gate and up
+  (74.6), 66.9 on down (75.9); each part re-reads its block's 16-byte header.
