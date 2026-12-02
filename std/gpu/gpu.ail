@@ -471,6 +471,48 @@ pub fn Device.run_chunks_with(self, chunks List[List[Job]], opts int) ! GpuError
             if status != 4
                 return GpuError(why: "std.gpu.5: the kernel did not complete (status {status}): {error_text(msg0(cmd, "error"))}")
 
+## Command buffers encoded and not yet committed (std.gpu.50, ADR 1460): `Device.prepare` makes them, `Device.commit_prepared`
+## commits them and `Device.wait_prepared` waits for them, so the CPU can encode work while the device runs earlier work. The
+## jobs' buffers are read when the device runs them, not when they are encoded.
+pub struct Prepared
+    cmds List[int]
+    cbuf int
+
+## Encodes `chunks` (as `run_chunks_with`, one command buffer a chunk, the encoding `opts`) and returns them not committed.
+pub fn Device.prepare(self, chunks List[List[Job]], opts int) Prepared ! GpuError
+    assert(self.vk == 0, "std.gpu.50: prepared command buffers are Metal only")
+    consts := self.const_slots(chunks)
+    if consts.0 == 0
+        return GpuError(why: "std.gpu.7: cannot make the buffer of the constants")
+    mut cmds := List[int]()
+    for c in chunks
+        cmd := self.encode_with(c, consts.0, consts.1, opts)?
+        if cmd != 0
+            cmds.push(cmd)
+    Prepared(cmds: cmds, cbuf: consts.0)
+
+## Commits the command buffers of `p` in order; each is committed once.
+pub fn Device.commit_prepared(self, p Prepared)
+    unsafe
+        for cmd in p.cmds
+            msg0(cmd, "commit")
+
+## Waits for the command buffers of `p` (with `ENC_SPIN` in `opts`, the last by reading its status), releases its constants
+## and reports the first failure.
+pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
+    unsafe
+        s_status := sel("status")
+        for i in 0..p.cmds.len()
+            if opts / ENC_SPIN % 2 == 1 and i == p.cmds.len() - 1
+                while objc_msgSend(p.cmds[i], s_status, 0, 0, 0, 0) < 4
+                    continue
+            msg0(p.cmds[i], "waitUntilCompleted")
+        msg0(p.cbuf, "release")
+        for cmd in p.cmds
+            status := msg0(cmd, "status")
+            if status != 4
+                return GpuError(why: "std.gpu.5: the kernel did not complete (status {status}): {error_text(msg0(cmd, "error"))}")
+
 ## A number property of an Objective-C object read through key-value coding as text, so no floating-point return is needed
 ## from `objc_msgSend` (timing only).
 fn kvc_seconds(o int, key str) float

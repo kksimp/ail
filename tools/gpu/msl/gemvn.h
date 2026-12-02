@@ -91,24 +91,24 @@ kernel void argmax_h(
 // the positions a dimension, added and divided by the sum. Replaces the scores, softmax, blocks and sum jobs: three dispatches
 // fewer a layer. `n` at most 2048, `hd` divides 512 and is a multiple of 4.
 #ifdef __METAL_VERSION__
-kernel void attn_one_h(
-    device const float *qkv [[buffer(0)]],
-    device const ushort *kc [[buffer(1)]],
-    device const ushort *vc [[buffer(2)]],
-    device half *out [[buffer(3)]],
-    constant int &n [[buffer(4)]],
-    constant int &nkv [[buffer(5)]],
-    constant int &rep [[buffer(6)]],
-    constant int &hd [[buffer(7)]],
-    constant int &scale_bits [[buffer(8)]],
-    uint h [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float4 qs[128];
-    threadgroup float sc[2048];
-    threadgroup float red[16];
-    threadgroup float acc[512];
+static inline void attn_one_body(
+    device const float *qkv,
+    device const ushort *kc,
+    device const ushort *vc,
+    device half *out,
+    int n,
+    int nkv,
+    int rep,
+    int hd,
+    int scale_bits,
+    uint h,
+    uint lid,
+    uint sg,
+    uint lane,
+    threadgroup float4 *qs,
+    threadgroup float *sc,
+    threadgroup float *red,
+    threadgroup float *acc) {
     int kvh = int(h) / rep;
     int hd4 = hd / 4;
     device const float4 *q4 = (device const float4 *)(qkv + int(h) * hd);
@@ -154,5 +154,157 @@ kernel void attn_one_h(
         for (int k = 0; k < parts; k++) r += acc[k * hd + int(lid)];
         out[int(h) * hd + int(lid)] = half(r / tot);
     }
+}
+
+kernel void attn_one_h(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    constant int &n [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 qs[128];
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float acc[512];
+    attn_one_body(qkv, kc, vc, out, n, nkv, rep, hd, scale_bits, h, lid, sg, lane, qs, sc, red, acc);
+}
+
+// `attn_one_h` with the number of positions read from `posb[1]` (std.gpu.50, ADR 1460), for a command buffer that does not
+// depend on the position. Buffers 0 to 3 as `attn_one_h`, 4 `posb`; constants 5 nkv, 6 rep, 7 hd, 8 the scale's bits.
+kernel void attn_one_hp(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    device const int *posb [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 qs[128];
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float acc[512];
+    attn_one_body(qkv, kc, vc, out, posb[1], nkv, rep, hd, scale_bits, h, lid, sg, lane, qs, sc, red, acc);
+}
+
+// A head's attention in the short-run shape (float mode, half-precision activations; ADR 1462): the scores a SIMD group a
+// position, a lane one `half4` of the key against its `float4` of the query in a register and `simd_sum`; the values a thread
+// four dimensions (`half4` loads, consecutive threads consecutive dimensions) over `512 / (hd / 4)` partitions of the positions.
+// One threadgroup of 512 a head, as `attn_one_h`; `hd / 4` at most 32 and dividing 512; `n` at most 2048. The sums are in another
+// order than `attn_one_h`'s.
+static inline void attn_two_body(
+    device const float *qkv,
+    device const ushort *kc,
+    device const ushort *vc,
+    device half *out,
+    int n,
+    int nkv,
+    int rep,
+    int hd,
+    int scale_bits,
+    uint h,
+    uint lid,
+    uint sg,
+    uint lane,
+    threadgroup float *sc,
+    threadgroup float *red,
+    threadgroup float4 *acc) {
+    int kvh = int(h) / rep;
+    int hd4 = hd / 4;
+    device const float4 *q4 = (device const float4 *)(qkv + int(h) * hd);
+    float4 qr = int(lane) < hd4 ? q4[lane] : float4(0.0f);
+    float scale = as_type<float>(scale_bits);
+    device const half4 *k4 = (device const half4 *)kc;
+    float mx = -INFINITY;
+    for (int t = int(sg); t < n; t += 16) {
+        float4 kv = int(lane) < hd4 ? float4(k4[(t * nkv + kvh) * hd4 + int(lane)]) : float4(0.0f);
+        float d = simd_sum(dot(kv, qr)) * scale;
+        if (lane == 0u) sc[t] = d;
+        mx = max(mx, d);
+    }
+    if (lane == 0u) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (int i = 1; i < 16; i++) mx = max(mx, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    for (int t = int(lid); t < n; t += 512) {
+        float e = exp(sc[t] - mx);
+        sc[t] = e;
+        s += e;
+    }
+    s = simd_sum(s);
+    if (lane == 0u) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 16; i++) tot += red[i];
+    int parts = 512 / hd4;
+    int d4 = int(lid) % hd4;
+    int p = int(lid) / hd4;
+    device const half4 *v4 = (device const half4 *)vc + kvh * hd4 + d4;
+    float4 o = float4(0.0f);
+    for (int t = p; t < n; t += parts) o = fma(sc[t], float4(v4[t * nkv * hd4]), o);
+    acc[lid] = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(lid) < hd4) {
+        float4 r = float4(0.0f);
+        for (int k = 0; k < parts; k++) r += acc[k * hd4 + int(lid)];
+        ((device half4 *)out)[int(h) * hd4 + int(lid)] = half4(r / tot);
+    }
+}
+
+// Buffers and constants as `attn_one_h`.
+kernel void attn_two_h(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    constant int &n [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float4 acc[512];
+    attn_two_body(qkv, kc, vc, out, n, nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
+}
+
+// Buffers and constants as `attn_one_hp` (`n` from `posb[1]`).
+kernel void attn_two_hp(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    device const int *posb [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float4 acc[512];
+    attn_two_body(qkv, kc, vc, out, posb[1], nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
 }
 #endif

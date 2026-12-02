@@ -29,6 +29,8 @@ new = cur.split(MARK)[0] + MARK + 'FUSED32_MSL := "' + lit(expanded()) + '"\n'
 new += 'FUSED32K_MSL := "' + lit(expanded() + "\n" + read("fused32k.h")) + '"\n'
 # the fast float product (std.gpu.52): gemv.h, then gemvn.h (the norm folded into it), which needs nothing of the f32 profile
 new += 'GEMV_MSL := "' + lit(read("gemv.h") + "\n" + read("gemvn.h")) + '"\n'
+# the stream form of the half-activation product (issue 2099): gemvs.h alone, its shape set by the defines in front
+new += 'GEMVS_MSL := "' + lit(read("gemvs.h")) + '"\n'
 if "--check" in sys.argv:
     if new != cur:
         print("std/gpu/quant.ail is out of date: run tools/gpu/gen_quant_msl.py")
