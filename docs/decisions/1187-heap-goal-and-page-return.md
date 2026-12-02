@@ -6,6 +6,7 @@
 - **Topic:** Native heap and collector
 - **Spec rules:** [mem.gc.5](../spec/06-memory.md)
 - **Amends:** [ADR 0564](0564-collection-trigger-and-sweep.md) (the collection trigger)
+- **Amended by:** [ADR 1464](1464-heap-goal-held-to-free-memory.md) (on Linux the goal is held to the memory the system has free)
 
 ## Context
 
