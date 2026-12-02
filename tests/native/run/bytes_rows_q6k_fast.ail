@@ -1,0 +1,80 @@
+# type.bytes.55: `rows_q6_k_fast` for one token, one activation scale a super-block, against the exact sum written out
+# with `sums_q6_k` (`sum_b d * sx_b * sum_g scale_g * v_g` in double): within 1e-5 of the sum of the terms' magnitudes, for
+# row counts on and off a multiple of four, one to seven super-blocks a row, extreme bytes, half-precision `d` with
+# subnormals, zeros, negatives and large numbers, and a slice read in place.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `rows` rows of `nb` Q6_K super-blocks: `d` from a pool of half-precision numbers, the rest from `gen`.
+fn q6k(mode int, rows int, nb int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    raw := gen(mode, rows * nb * 210, seed)
+    mut out := List[u8]()
+    for b in 0..rows * nb
+        for j in 0..208
+            out.push_u8(raw.u8(210 * b + j))
+        out.push_f16_le(pool[(b * 7 + seed) % 10])
+    bytes.from_list(out)
+
+## The exact sum of row `r` and the sum of its terms' magnitudes.
+fn reference(w bytes, x bytes, sx List[float], nb int, r int) List[float]
+    rb := 210 * nb
+    mut s := List[int]()
+    s.sums_q6_k(w[r * rb..(r + 1) * rb], x)
+    mut acc := 0.0
+    mut mag := 0.0
+    for b in 0..nb
+        at := r * rb + 210 * b
+        mut isum := 0
+        for g in 0..16
+            isum += w.i8(at + 192 + g) * s[16 * b + g]
+        t := w.f16_le(at + 208) * sx[b] * isum.to_float()
+        acc += t
+        mag += t.abs()
+    [acc, mag]
+
+fn case(mode int, rows int, nb int) bool
+    w := q6k(mode, rows, nb, 7 + rows + nb)
+    x := gen(mode, 256 * nb, 100 + nb)
+    sx := [((i * 13 + nb) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb]
+    mut got := [9.5]
+    ww := noise(3, 0).concat(w)
+    got.rows_q6_k_fast(ww[3..ww.len()], x.block_i8(256 * nb), sx, nb, 1, rows)
+    if got.len() != rows or got[0] != 9.5
+        return false
+    for r in 1..rows
+        e := reference(w, x, sx, nb, r)
+        if not ((got[r] - e[0]).abs() <= 0.00001 * e[1] + 1.0e-300)
+            return false
+    true
+
+fn main()
+    mut n := 0
+    mut bad := 0
+    for mode in [0, 1]
+        for nb in [1, 2, 7]
+            for rows in [1, 2, 4, 5, 8, 9, 13, 41]
+                n += 1
+                if not case(mode, rows, nb)
+                    bad += 1
+                    print("outside: mode {mode} nb {nb} rows {rows}")
+    print("{n} cases, {bad} outside the bound")
