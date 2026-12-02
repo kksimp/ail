@@ -1,0 +1,119 @@
+## `rt.vec_rq6k(blk)` on x86-64 with AVX-VNNI (`rt.vec_rq6k_dz` the same with EVEX encodings, AVX512-VNNI) (type.bytes.54):
+## `rows_q6_k` for 4, 8 or 16 tokens in lanes with one plane, the block sums and the fold in one pass (definition
+## `vec_rq6k` in compiler/rt/native/rows_q6kf.ail, words of `blk` there; the ARM64 form is compiler/a64/kernels_rq6k.ail).
+## Super-block by super-block: the negated `32 * sum(x)` of each group and token is made once (as `mq6k_dp_body`), then row by
+## row the weights are unpacked to the frame (`mq6k_row`), the row's `tw` sums are loaded from `out` (four tokens a ymm), and
+## per group `vpdpbusd` gives eight (four) tokens' sums `sum((q - 32) * x)` exactly; `vcvtdq2pd` makes them doubles (exact),
+## `s = d * scale` in double (`vcvtsi2sd`, `vmulsd`), then per four tokens `acc = acc + s * (sx * v + cx)`, one `vmulpd` or
+## `vaddpd` at a time, in group order. So each lane has the bits of the definition.
+## rdi = blk, rsi the super-block's activations, rdx its `sx`, rcx its `cx`, r9 its weights in the first row, r10 the row's
+## super-block, r11 the row's sums, r8 the rows left, rax scratch. Frame: the row's weights (256 bytes), the negated sums (64
+## bytes a group), then the bytes of a row of weights (1280) and the super-blocks left (1288). ymm0 and ymm1 scratch, ymm2
+## and ymm3 a group's sums, ymm4 a broadcast quad, ymm6 `s`, ymm7 `d`, ymm8 to ymm11 the row's sums (callee-saved:
+## `kernel_keeps_xmm`), ymm13 = 32 bytes, ymm14 = 48 bytes, ymm15 = 15 bytes.
+use codegen
+
+pub fn is_rq6k_kernel(name str) bool
+    name == "rt.vec_rq6k"
+
+pub fn gen_rq6k_kernel(mut a Asm)
+    a.alu_ri("sub", RSP, 1344)
+    a.mov_rm(RAX, at(RDI, 8))
+    a.mov_mr(at(RSP, 1288), RAX)
+    a.imul_rri(RAX, RAX, 210)
+    a.mov_mr(at(RSP, 1280), RAX)
+    a.mov_ri(RAX, 1085102592571150095)
+    a.vmovq_xr(15, RAX)
+    a.vpbroadcastq(15, 15)
+    a.mov_ri(RAX, 3472328296227680304)
+    a.vmovq_xr(14, RAX)
+    a.vpbroadcastq(14, 14)
+    a.mov_ri(RAX, 2314885530818453536)
+    a.vmovq_xr(13, RAX)
+    a.vpbroadcastq(13, 13)
+    a.mov_rm(RSI, at(RDI, 24))
+    a.mov_rm(RDX, at(RDI, 32))
+    a.mov_rm(RCX, at(RDI, 40))
+    a.mov_rm(R9, at(RDI, 0))
+    l16 := a.label()
+    l8 := a.label()
+    a.alu_mi("cmp", at(RDI, 56), 16)
+    a.jcc(CC_E, l16)
+    a.alu_mi("cmp", at(RDI, 56), 8)
+    a.jcc(CC_E, l8)
+    rq6k_body(mut a, 0, 1, 4)
+    a.bind(l8)
+    rq6k_body(mut a, 1, 1, 8)
+    a.bind(l16)
+    rq6k_body(mut a, 1, 2, 16)
+
+## Group `g` of the row: its sums for every token (`l`, `nch` as `mq6k_dp_body`), then the fold into ymm8 up.
+fn rq6k_group(mut a Asm, l int, nch int, tw int, g int)
+    for tc in 0..nch
+        a.vmovdqu_rm(l, 2 + tc, at(RSP, 256 + 64 * g + 32 * tc))
+    for k in 0..4
+        a.vpbroadcastd_m(l, 4, at(RSP, 4 * (4 * g + k)))
+        for tc in 0..nch
+            a.vpdpbusd_m(l, 2 + tc, 4, at(RSI, (4 * g + k) * tw * 4 + 32 * tc))
+    a.movzx8_rm(RAX, at(R10, 192 + g))
+    a.shift_ri("shl", RAX, 56)
+    a.shift_ri("sar", RAX, 56)
+    a.vpd_rrr(87, 6, 6, 6)
+    a.vcvtsi2sd(6, RAX)
+    a.vsd_rrr("fmul", 6, 7, 6)
+    a.vbroadcastsd(6, 6)
+    for tc in 0..nch
+        for half in 0..(if l == 1 then 2 else 1)
+            q := 2 * tc + half
+            if half == 0
+                a.vcvtdq2pd_y(0, 2 + tc)
+            else
+                a.vextracti128_i(1, 2 + tc, 1)
+                a.vcvtdq2pd_y(0, 1)
+            a.vpd256_rrm("fmul", 0, 0, at(RDX, 8 * tw * g + 32 * q))
+            a.vpd256_rrm("fadd", 0, 0, at(RCX, 8 * tw * g + 32 * q))
+            a.vpd256_rrr("fmul", 0, 6, 0)
+            a.vpd256_rrr("fadd", 8 + q, 8 + q, 0)
+
+## The kernel for `tw` lanes; ends in `ret`.
+fn rq6k_body(mut a Asm, l int, nch int, tw int)
+    nacc := tw / 4
+    sb := a.label()
+    row := a.label()
+    a.bind(sb)
+    for g in 0..16
+        for tc in 0..nch
+            a.vpxor(l, 0, 0, 0)
+            for k in 0..4
+                a.vpdpbusd_m(l, 0, 13, at(RSI, ((4 * g + k) * tw) * 4 + 32 * tc))
+            a.vpxor(l, 1, 1, 1)
+            a.vpsubd(l, 0, 1, 0)
+            a.vmovdqu_mr(l, at(RSP, 256 + 64 * g + 32 * tc), 0)
+    a.mov_rr(R10, R9)
+    a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(R8, at(RDI, 16))
+    a.bind(row)
+    mq6k_row(mut a)
+    for q in 0..nacc
+        a.vmovupd_rm(8 + q, at(R11, 32 * q))
+    a.movzx16_rm(RAX, at(R10, 208))
+    a.vmovd_xr(7, RAX)
+    a.vcvtph2ps_y(7, 7)
+    a.vcvtps2pd(7, 7)
+    for g in 0..16
+        rq6k_group(mut a, l, nch, tw, g)
+    for q in 0..nacc
+        a.vmovupd_mr(at(R11, 32 * q), 8 + q)
+    a.alu_rm("add", R10, at(RSP, 1280))
+    a.alu_ri("add", R11, 8 * tw)
+    a.alu_ri("sub", R8, 1)
+    a.jcc(CC_NE, row)
+    a.alu_ri("add", R9, 210)
+    a.alu_ri("add", RSI, 256 * tw)
+    a.alu_ri("add", RDX, 128 * tw)
+    a.alu_ri("add", RCX, 128 * tw)
+    a.alu_mi("sub", at(RSP, 1288), 1)
+    a.jcc(CC_NE, sb)
+    a.alu_ri("add", RSP, 1344)
+    a.vzeroupper()
+    a.ret()
