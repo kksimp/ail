@@ -38,7 +38,7 @@ The head in `par` reads 191 MB at about 65 GB/s, so it is bound by memory bandwi
 
 - Results may differ between targets and from `rows_q6_k`. `tests/native/run/bytes_rows_q6k_fast.ail` holds every row within 1e-5 of the sum of the magnitudes of its exact terms: 48 cases, extreme bytes, subnormal and large `d`, row counts on and off a multiple of four.
 - ail-llm packs activations with one scale per 256 for this mode and checks that the greedy token matches the exact mode, as the GPU float mode does ([ADR 1459](1459-gpu-stream-products.md)).
-- x86-64 runs the AIL definition until an AVX-VNNI kernel follows, timed on ail-linux.
+- On x86-64 with AVX-VNNI or AVX512-VNNI the same call runs `rt.vec_rows4q6f` in double: `vpdpbusd` from the same scratch, `vphaddd` to the group sums, `vpmulld` by the scales, and one `vmulpd` and `vaddpd` a super-block for four rows, in the definition's order, so its rows have the definition's bits. Without VNNI the AIL definition runs.
 
 ## Rejected alternatives
 

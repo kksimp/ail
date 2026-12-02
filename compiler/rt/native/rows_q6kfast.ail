@@ -2,7 +2,8 @@
 ## one activation scale a super-block. Per super-block the group sums `v` (exact, type.bytes.34) are joined with the
 ## group scales in integers, `isum = sum(scale * v)` (exact), and the row's sum gains `(d * sx) * isum`; the order and the
 ## precision (single at least) are the implementation's. Rows in fours go through `rt.vec_rows4q6f` where it is assembled
-## (ARM64 with `sdot`: single precision), the rest through `rows_q6f_def` (double).
+## (ARM64 with `sdot`: single precision; x86-64 with AVX-VNNI or AVX512-VNNI: double, the bits of `rows_q6f_def`), the
+## rest through `rows_q6f_def` (double).
 
 ## Why `rows_q6_k_fast` cannot run (`wn` the bytes of `w`): 0 for no reason, else the code of `rows_trap`.
 fn rows_q6f_check(wn int, xt str, sx List[float], nb int, r0 int, r1 int) int
@@ -36,12 +37,15 @@ fn rows_q6f(ys List[float], w str, wo int, xt str, sx List[float], nb int, span 
     store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
     store64(blk + 48, rb)
     mut done := 0
-    if rows >= 4 and arm_dp()
+    if rows >= 4 and dp_ok()
         quads := rows / 4
         # The kernel's scratch: for each group of 16 activations, -32 times the sums of its four quads, four words.
         store64(blk + 56, alloc_raw(256 * nb + 64, KIND_ATOMIC))
         store64(blk + 16, quads)
-        vec_rows4q6f(blk)
+        if dp_z()
+            vec_rows4q6f_dz(blk)
+        else
+            vec_rows4q6f(blk)
         done = 4 * quads
     if done < rows
         store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
@@ -49,6 +53,10 @@ fn rows_q6f(ys List[float], w str, wo int, xt str, sx List[float], nb int, span 
         store64(blk + 16, rows - done)
         rows_q6f_def(blk)
     store64(yq, load64(yq) + rows)
+
+## `vec_rows4q6f` with the EVEX form of `vpdpbusd` on x86-64 CPUs with AVX512-VNNI only.
+fn vec_rows4q6f_dz(blk int)
+    vec_rows4q6f(blk)
 
 ## The words of `blk`: 0 the weights of the first row, 8 the activations (`256 * nb` bytes), 16 the groups of four rows (for
 ## `rows_q6f_def`, the rows), 24 `nb`, 32 `sx` (a double a super-block), 40 the doubles out, 48 the bytes of a row (`210 *
