@@ -539,6 +539,17 @@ kernel void NAME(                                                               
         if (row0 + r < rows) out[o] = has_res != 0 ? res[o] + part[r] : part[r];                                        \
     }                                                                                                                   \
 }
+// The stream shapes of std.gpu.kquant (ADR 1461, the best of tools/gpu/kbench/kstream.ail on the M2, half activations).
+GK4QS_LANE(8, 32)
+GK4QS_LANE(1, 32)
+GK4QS_LANE(1, 16)
+GK6BS_LANE(8)
+GK6BS_LANE(1)
+GEMVKS(gemv_q4ks32_r8_x1, gk4qs32_lane_8, 8, 1, 1)
+GEMVKS(gemv_q4ks32_r1_x1, gk4qs32_lane_1, 1, 1, 1)
+GEMVKS(gemv_q4ks16_r1_k2_x1, gk4qs16_lane_1, 1, 1, 2)
+GEMVKS(gemv_q6kbs_r8_x1, gk6bs_lane_8, 8, 1, 1)
+GEMVKS(gemv_q6kbs_r1_x1, gk6bs_lane_1, 1, 1, 1)
 GK4Q_LANE(8, 8)
 GK4Q_LANE(8, 32)
 GK4Q_LANE(4, 8)

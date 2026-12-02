@@ -1,0 +1,38 @@
+# 1461. The Q4_K and Q6_K GPU products in the stream form (std.gpu.53)
+
+- **Status:** Accepted (experimental in 0.3)
+- **Date:** 2026-12-02
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer set the target of beating llama.cpp's GPU decode at the same quant (13.4 ms a token, Q4_K_M, M2)
+- **Topic:** 13 — GPU
+- **Spec rules:** [std.gpu.53](../spec/std-gpu.md)
+- **Relates to:** [ADR 1455](1455-gpu-kquant-float-products.md), [ADR 1459](1459-gpu-stream-products.md)
+
+## Context
+
+ADR 1459 gave the MLX 4-bit products short runs of loads a thread and 11 to 55% more read speed. The K-quant products of
+std.gpu.53 kept their shapes: on a row of 1,536 columns the Q4_K lane (a 32-byte chunk) leaves 8 of 32 lanes idle, and on the
+down product (8,960 columns, 35 blocks) a lane runs 5 iterations.
+
+## Decision
+
+With half activations `KQuant.q4_k` and `q6_k` use the stream form (`GEMVKS` in `tools/gpu/msl/gemvk.h`: the lanes take every
+`32 * KS`-th part, `KS` SIMD groups of a threadgroup split the same rows and add their sums in threadgroup memory). The shape of
+each case is the best of `tools/gpu/kbench/kstream.ail` on the M2, cold, as a chain of dependent dispatches:
+
+| product | shape | before | stream form |
+|---|---|---|---|
+| Q6_K head, 151,936 x 1,536 | 8 rows a SIMD group, 4 SIMD groups | 77.2 GB/s | 83.0 GB/s |
+| Q4_K gate and up, 17,920 x 1,536 | 32-byte parts, 8 rows, 2 SIMD groups | 68.4 | 74.6 |
+| Q4_K down, 1,536 x 8,960 | 16-byte parts, 1 row over 2 of 4 SIMD groups | 67.9 | 75.9 |
+| Q6_K down | 1 row, 2 SIMD groups | 75.4 | 79.8 |
+| Q4_K q, k, v, 2,048 x 1,536 | 32-byte parts, 1 row, 4 SIMD groups | 44.4 | 54.3 |
+
+Matrices of over 65,536 Q4_K rows keep the 8-row kernel, Q6_K matrices of up to 2,048 columns and fewer rows the 4-row one, and
+the one-job Q4_K over Q6_K q, k, v (std.gpu.53) is unchanged. Every shape of the sweep agreed with the old kernels within 1e-3 of
+the largest output; `tests/cases/std_gpu_kquant.ail` checks each new case against the CPU's dequantised sums (relative 1e-5).
+
+## Rejected alternatives
+
+- **A large split of the head's rows** (8 SIMD groups a row): slower than one SIMD group of 8 rows; the head has rows enough.
+- **8-byte Q4_K parts everywhere** (every lane busy on 1,536 columns): within 1 GB/s of the best on q, k, v and slower on the
+  others; each part re-reads its block's 16-byte header.
