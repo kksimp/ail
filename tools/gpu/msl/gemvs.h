@@ -1,7 +1,6 @@
-// A sweep form of the fast float product with half-precision activations (std.gpu.52, issue 2099): an MLX 4-bit matrix
+// The stream form of the fast float product with half-precision activations (std.gpu.52, ADR 1459): an MLX 4-bit matrix
 // (group 64, `rb` bytes a row, 16-bit scales and biases at `row * groups + g`) by `x` (half, `2 * rb` numbers), `out[row]` the dot
-// product plus `res[row]` where `has_res`. Bench only (tools/gpu/layer/streambench.ail): the shape that reads fastest goes into
-// gemv.h.
+// product plus `res[row]` where `has_res`. `Decoder.step`'s products; tools/gpu/layer/streambench.ail sweeps its shapes.
 //
 // Shape: a SIMD group makes `S_RPS` rows. A lane reads `S_LB` bytes (4, 8 or 16; one load) of each of its rows an iteration, the
 // 32 lanes a contiguous `32 * S_LB` bytes of each row, so a thread makes a short run of loads. `S_KS` SIMD groups of a threadgroup
