@@ -251,7 +251,10 @@ fn main() ! gpu.GpuError
         lb := dh.read_logits()?
         assert(ta == tb, "STEP_AHEAD gives step's token")
         for i in 0..la.len()
-            assert(la[i] == lb[i] or (la[i] != la[i] and lb[i] != lb[i]), "STEP_AHEAD gives step's bits")
+            assert(
+                la[i] == lb[i] or (la[i] != la[i] and lb[i] != lb[i]),
+                "STEP_AHEAD gives step's bits",
+            )
         tc := dh.step_with(xp, p, token.STEP_DEFAULT + token.STEP_ATTN2)?
         lc := dh.read_logits()?
         mut big := 0.0
@@ -264,7 +267,7 @@ fn main() ! gpu.GpuError
             "the short-run attention is within the float mode's error",
         )
     # std.gpu.50: a prepared buffer runs when committed
-    pp := dev.prepare([[quant.gemv_u4f_job_sized(
+    pj := quant.gemv_u4f_job_sized(
         pf3,
         pw,
         px,
@@ -280,7 +283,8 @@ fn main() ! gpu.GpuError
         true,
         8,
         64,
-    )]], 0)?
+    )
+    pp := dev.prepare([[pj]], 0)?
     dev.commit_prepared(pp)
     dev.wait_prepared(pp, gpu.ENC_SPIN)?
     assert(pout.read_f32(8) == [65.0 for _i in 0..8], "a prepared buffer runs its jobs")
