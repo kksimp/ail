@@ -91,24 +91,24 @@ kernel void argmax_h(
 // the positions a dimension, added and divided by the sum. Replaces the scores, softmax, blocks and sum jobs: three dispatches
 // fewer a layer. `n` at most 2048, `hd` divides 512 and is a multiple of 4.
 #ifdef __METAL_VERSION__
-kernel void attn_one_h(
-    device const float *qkv [[buffer(0)]],
-    device const ushort *kc [[buffer(1)]],
-    device const ushort *vc [[buffer(2)]],
-    device half *out [[buffer(3)]],
-    constant int &n [[buffer(4)]],
-    constant int &nkv [[buffer(5)]],
-    constant int &rep [[buffer(6)]],
-    constant int &hd [[buffer(7)]],
-    constant int &scale_bits [[buffer(8)]],
-    uint h [[threadgroup_position_in_grid]],
-    uint lid [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float4 qs[128];
-    threadgroup float sc[2048];
-    threadgroup float red[16];
-    threadgroup float acc[512];
+static inline void attn_one_body(
+    device const float *qkv,
+    device const ushort *kc,
+    device const ushort *vc,
+    device half *out,
+    int n,
+    int nkv,
+    int rep,
+    int hd,
+    int scale_bits,
+    uint h,
+    uint lid,
+    uint sg,
+    uint lane,
+    threadgroup float4 *qs,
+    threadgroup float *sc,
+    threadgroup float *red,
+    threadgroup float *acc) {
     int kvh = int(h) / rep;
     int hd4 = hd / 4;
     device const float4 *q4 = (device const float4 *)(qkv + int(h) * hd);
@@ -154,5 +154,49 @@ kernel void attn_one_h(
         for (int k = 0; k < parts; k++) r += acc[k * hd + int(lid)];
         out[int(h) * hd + int(lid)] = half(r / tot);
     }
+}
+
+kernel void attn_one_h(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    constant int &n [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 qs[128];
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float acc[512];
+    attn_one_body(qkv, kc, vc, out, n, nkv, rep, hd, scale_bits, h, lid, sg, lane, qs, sc, red, acc);
+}
+
+// `attn_one_h` with the number of positions read from `posb[1]` (std.gpu.50, ADR 1460), for a command buffer that does not
+// depend on the position. Buffers 0 to 3 as `attn_one_h`, 4 `posb`; constants 5 nkv, 6 rep, 7 hd, 8 the scale's bits.
+kernel void attn_one_hp(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device half *out [[buffer(3)]],
+    device const int *posb [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 qs[128];
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float acc[512];
+    attn_one_body(qkv, kc, vc, out, posb[1], nkv, rep, hd, scale_bits, h, lid, sg, lane, qs, sc, red, acc);
 }
 #endif
