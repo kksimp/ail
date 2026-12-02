@@ -41,8 +41,9 @@ Every shape of the sweep gave `gemv_u4h`'s outputs within 1e-3 of the largest.
 | `step_with` 0 | 14.38 |
 | Default before (big chunks, spin, 128-bit attention sum, register argmax, one-job attention) | 13.05 |
 | + the stream products (first shapes: 8, 4, 4, 1 and down 16, 2, 8, 4) | 11.96 |
+| + the stream products in the shapes of the table above (`step`'s default) | 11.64 (min 11.49) |
 
-The stream products give the same token; the logits differ from the other products' by at most 3.05e-4 of the largest, no NaN.
+The stream products give the same token; the logits differ from the other products' by at most 3.05e-4 of the largest (2.56e-4 in the final shapes), no NaN.
 
 ## Consequences
 

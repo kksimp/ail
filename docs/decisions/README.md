@@ -1232,5 +1232,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1455](1455-gpu-kquant-float-products.md) | `std.gpu.kquant`: float products of GGUF Q4_K and Q6_K matrices (std.gpu.53) *(delegated)* | Accepted | 2026-12-01 |
 | [1456](1456-gpu-token-overhead.md) | Single-token GPU overhead: encoder, command buffers, the std.mem table (std.gpu.50) *(delegated)* | Accepted | 2026-12-01 |
 | [1458](1458-par-learn-line-25us.md) | A region learned too small for the pool is one under 25 us in order, not 80 us (amends 1317, conc.par.21) *(delegated)* | Accepted | 2026-12-01 |
-| [1459](1459-gpu-stream-products.md) | The float products in short runs of loads a thread: 13.05 to 11.96 ms a token on the M2 (std.gpu.52) *(delegated)* | Accepted | 2026-12-02 |
+| [1459](1459-gpu-stream-products.md) | The float products in short runs of loads a thread: 13.05 to 11.64 ms a token on the M2 (std.gpu.52) *(delegated)* | Accepted | 2026-12-02 |
 | [1451](1451-std-neural-core-ml.md) | `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13) *(delegated)* | Accepted | 2026-12-01 |
