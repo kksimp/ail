@@ -247,7 +247,6 @@ fn rows_u4i8(
     if k == 1
         and rows >= 4
         and (g & 31) == 0
-        and (gpr & 3) == 0
         and rows4_ok()
         and (raw3 or (one and load64(str_addr(xt)) == 2 * rb))
         quads := rows / 4
@@ -960,7 +959,7 @@ fn lanes_ok(xt str, rb int, g int) bool
     n == 32 + 16 * rb * ((t * planes + 7) / 8)
 
 ## `rows_u4i8` for the `t` tokens of `xt` from `block_i8_lanes` (kksimp/ail#1799): four rows at a time in one kernel where it is
-## assembled (`rows4_ok`: x86-64 with AVX-VNNI, ARM64 with `sdot`; groups a row a multiple of 4), the rest in `rows4k_def`. The weights of four rows are read and
+## assembled (`rows4_ok`: x86-64 with AVX-VNNI, ARM64 with `sdot`; any number of groups a row, kksimp/ail#2074), the rest in `rows4k_def`. The weights of four rows are read and
 ## split once a pass and every token's lanes are dotted against them; per group and row, each token's term is the one of
 ## `rows_u4i8` alone, added in group order, every multiply and add on its own: a token gets the bits it gets alone.
 fn rows4k_run(
@@ -1003,7 +1002,7 @@ fn rows4k_run(
             storef(o + 64, if real then loadf(xsd + i) else 0.0)
     blk := alloc_raw(144, KIND_ATOMIC)
     scp := str_addr(sc) + 16 + so + 2 * r0 * gpr
-    quads := if (gpr & 3) == 0 and rows4_ok() then rows / 4 else 0
+    quads := if rows4_ok() then rows / 4 else 0
     yq := list_addr(ys)
     yo := load64(yq + 16) + 8 * load64(yq)
     store64(blk, str_addr(w) + 16 + wo + r0 * rb)
