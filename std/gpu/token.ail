@@ -289,7 +289,8 @@ fn uses_kquant(layers List[TokenLayer], head QMat) bool
 
 ## The pipelines of the float modes (std.gpu.52): for each product class (index 0 the others, 1 the stacked gate and up, 2 the down
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
-## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8) and `attn_one_h` (9).
+## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8), `attn_one_h` (9)
+## and the stream form of each product class (10 to 13, `stream_shape`).
 fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuError
     mut ps := List[gpu.Pipeline]()
     if cfg.planes == 0
@@ -303,7 +304,17 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
             ps.push(quant.gemv_entry_pipeline(dev, "gemv_u4h", sh.0, sh.1, 1)?)
         for e in ["rms_h", "swiglu_h", "attn_sum_h", "attn_sum_h4", "argmax_h", "attn_one_h"]
             ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
+        for k in 0..4
+            s := stream_shape(k)
+            ps.push(quant.gemv_s_pipeline(dev, s[0], s[1], s[2], s[3])?)
     ps
+
+## The shape of the stream form (`quant.gemv_s_pipeline`: bytes a load, rows a SIMD group, SIMD groups a threadgroup, SIMD
+## groups splitting a row) of a product class (as `gemv_shape`), from tools/gpu/layer/streambench.ail on the M2 (issue 2099).
+fn stream_shape(kind int) List[int]
+    if kind == 2
+        return [16, 2, 8, 4]
+    [8, 4, 4, 1]
 
 ## (rows a SIMD group, SIMD groups a threadgroup) of a product class: 0 the q, k, v and o products, 1 the stacked gate and up, 2 the
 ## down product, 3 the head; the best of the sweeps of tools/gpu/layer/gemvbench.ail on the M2 (f32 activations) and of
@@ -335,9 +346,10 @@ fn Decoder.products(
     out gpu.Buffer,
     res gpu.Buffer,
     has_res bool,
+    st bool,
 ) List[gpu.Job]
     if m.kparts.len() == 0
-        return [self.product(m, p, out, res, has_res)]
+        return [self.product(m, p, out, res, has_res, st)]
     half := self.cfg.planes < 0
     ks := m.kparts
     if ks.len() == 2 and ks[0].fmt == 4 and ks[1].fmt == 6 and ks[0].rows % 4 == 0
@@ -376,7 +388,7 @@ fn Decoder.products(
 
 ## A product of `m` by the packed input `p` into `out`, plus `res` where `has_res` (std.gpu.47): the fused product of
 ## `layer.Kernels32.product` in the layout measured best on the M2 (ADR 1369), its scales and biases of the model's format.
-fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res bool) gpu.Job
+fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res bool, st bool) gpu.Job
     groups := m.cols / self.cfg.group
     if self.cfg.planes <= 0
         # std.gpu.52: the fast float product, `p.xf` the activations
@@ -384,6 +396,26 @@ fn Decoder.product(self, m QMat, p Pack, out gpu.Buffer, res gpu.Buffer, has_res
             == self.cfg.ffn then 2 else if m.rows
             == 2 * self.cfg.ffn then 1 else if m.rows
             == self.cfg.vocab then 3 else 0
+        if st and self.cfg.planes < 0
+            # issue 2099: the stream form, short runs of loads a thread
+            s := stream_shape(kind)
+            return quant.gemv_s_job(
+                self.gemv[10 + kind],
+                m.w,
+                p.xf,
+                m.sc,
+                m.bi,
+                res,
+                out,
+                m.rows,
+                groups,
+                m.cols / 2,
+                self.cfg.sfmt,
+                has_res,
+                s[1],
+                s[2],
+                s[3],
+            )
         sh := gemv_shape(kind, self.cfg.planes < 0)
         return quant.gemv_u4f_job_sized(
             self.gemv[kind],
@@ -542,7 +574,7 @@ CHUNK_LAYERS := 2
 fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
     self.jobs_with(pos, 0)
 
-## `jobs` with the options of `Decoder.step_with` that change the plan, `STEP_BIG_CHUNKS`, `STEP_ASUM4`, `STEP_ARGMAX` and `STEP_ATTN1`.
+## `jobs` with the options of `Decoder.step_with` that change the plan, `STEP_BIG_CHUNKS`, `STEP_ASUM4`, `STEP_ARGMAX`, `STEP_ATTN1` and `STEP_STREAM`.
 fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     c := self.cfg
     big := opts / STEP_BIG_CHUNKS % 2 == 1
@@ -552,6 +584,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         and pos < 2048
         and 512 % c.hd == 0
         and c.hd % 4 == 0
+    st := c.planes < 0 and opts / STEP_STREAM % 2 == 1
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -563,7 +596,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         pa := self.pa
         pb := self.pb
         jobs.push(self.norm(self.x, l.ln1, pa))
-        jobs.extend(self.products(l.qkv, pa, self.qkv, self.qkv, false))
+        jobs.extend(self.products(l.qkv, pa, self.qkv, self.qkv, false, st))
         jobs.push(self.k32.rope_qkv(
             self.qkv,
             self.cs,
@@ -617,11 +650,11 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 ))
             else
                 jobs.push(self.attn_out(pa, n))
-        jobs.extend(self.products(l.o, pa, self.x2, self.x, true))
+        jobs.extend(self.products(l.o, pa, self.x2, self.x, true, st))
         jobs.push(self.norm(self.x2, l.ln2, pa))
-        jobs.extend(self.products(l.gu, pa, self.gu, self.gu, false))
+        jobs.extend(self.products(l.gu, pa, self.gu, self.gu, false, st))
         jobs.push(self.swiglu_out(pb))
-        jobs.extend(self.products(l.down, pb, self.x, self.x2, true))
+        jobs.extend(self.products(l.down, pb, self.x, self.x2, true, st))
         # A command buffer of two layers is committed as soon as it is encoded (std.gpu.50): the device runs it while the CPU
         # encodes the next. Measured on the M2: 33.0 ms against 38.5 for one buffer, one digit.
         big_cut := (li == 0 or li % BIG_CHUNK_LAYERS == 0) and li < c.layers - 1
@@ -631,7 +664,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
             jobs = List[gpu.Job]()
     pa := self.pa
     jobs.push(self.norm(self.x, self.lnf, pa))
-    jobs.extend(self.products(self.head, pa, self.logits, self.logits, false))
+    jobs.extend(self.products(self.head, pa, self.logits, self.logits, false, st))
     if c.planes < 0 and opts / STEP_ARGMAX % 2 == 1
         jobs.push(gpu.Job(
             p: self.gemv[8],
@@ -677,6 +710,10 @@ pub STEP_ARGMAX := 128
 ## A head's whole attention in one job (`attn_one_h`; an option of `Decoder.step_with`, half-precision activations, positions below
 ## 2048, `hd` dividing 512): three dispatches fewer a layer, the sums in the GPU's own order (not the bits of the four jobs).
 pub STEP_ATTN1 := 256
+
+## The products in the stream form (`quant.gemv_s_job`, short runs of loads a thread; an option of `Decoder.step_with`,
+## half-precision activations, issue 2099): the sums in another order than `gemv_u4h`'s.
+pub STEP_STREAM := 512
 
 ## The options of `Decoder.step` (ADR 1456): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register and a head's attention in one job. M2, position 255, half activations, 25
