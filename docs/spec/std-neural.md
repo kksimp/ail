@@ -130,3 +130,117 @@ fn main()
     p.output("y", p.reduce_sum(c, [0]))
     print(c.shape)                         # [8, 4]
 ```
+
+**std.neural.21** — `p.log(x)` is `ln(x)` elementwise. `p.pick_head(logits, axis, second)` ends a model in the choice a
+greedy decode needs, computed on the device so the logits are never read back: along `axis` it writes the outputs `top`
+(the index of the largest logit, `I32`) and `logprob` (its log-probability, `ln(exp(max) / sum(exp(x)))`, in the
+logits' type); with `second` also `second` (the index of the largest of the others) and `margin` (the largest minus
+that one). The sum of `exp(x - max)` is scaled by 1/1024, so 151,936 terms stay below half precision's 65,504, and
+every element tied for the largest is left out of the search for `second`. *(ADR 1467)*
+
+```ail rules=std.neural.21
+use std.neural
+
+fn main()
+    mut p := neural.program()
+    x := p.input("x", [1, 8, 1, 1])
+    p.pick_head(x, 1, true)
+    p.output("both", p.add(p.log(p.reduce_sum(p.exp(x), [1])), x))   # `log` is an op like any other
+    print(p.spec().len() > 0)               # true
+```
+
+**std.neural.22** — `m.session(max_positions) Session` makes a decode session over a loaded model, which it takes over
+(`s.release()` frees it). The model follows one convention: inputs `ids` (`I32`, `width` elements, at least one) and
+`pos` (`I32`, one element: the position of the first of `ids`), outputs `top` (`I32`) and `logprob` with one element for
+each of `ids` (as `pick_head` writes them), and optionally `second` and `margin`; attention for the token at position
+`q` reads cache positions up to `q` only. The key/value cache lives inside the model as its states (`std.neural.13`),
+so a token ships nothing but the ids and the position. A model that does not follow the convention fails with a
+`NeuralError` naming what is missing. `Pick` is `id`, `logprob`, `second` and `margin` (-1 and 0.0 without a `second`
+output). *(ADR 1467)*
+
+```ail rules=std.neural.22
+use std.neural
+
+fn open_session(path str) ! neural.NeuralError
+    m := neural.load(path, neural.Units.NeuralEngine)?
+    mut s := m.session(1024)?        # fails when `ids`, `pos`, `top` or `logprob` is missing or mistyped
+    first := s.feed([9707])?
+    print("{first.id} {first.logprob} {first.second} {first.margin}")
+    s.release()?
+
+fn main()
+    print(neural.available())
+```
+
+**std.neural.23** — `s.feed(ids) Pick` feeds the tokens at the session's next positions and returns the pick after
+the last of them. More tokens than the model's `ids` input holds run as several predictions, the last padded with
+zeros past the new position. `s.position()` is the number of positions held. Feeding no tokens, past `max_positions`
+or while a job runs is a `NeuralError`. *(ADR 1467)*
+
+```ail rules=std.neural.23
+use std.neural
+
+fn prefill(mut s neural.Session, prompt List[int]) int ! neural.NeuralError
+    # one call for the whole prompt: runs of `width` tokens, the pick after the last
+    got := s.feed(prompt)?
+    print(s.position() == prompt.len())    # true
+    got.id
+
+fn main()
+    print(neural.available())
+```
+
+**std.neural.24** — `s.truncate(n)` rolls the session back to `n` positions, such as after a refused draft, without
+copying: the model never reads past the position, and the next token overwrites the entry there. It traps when `n` is
+negative or past `s.position()`. `s.reset()` makes the position 0 and zeroes the model's states. Both trap while a job
+runs. *(ADR 1467)*
+
+```ail rules=std.neural.24
+use std.neural
+
+fn refuse(mut s neural.Session, kept int)
+    # the drafted tokens past `kept` were refused: no copy, the next feed overwrites them
+    s.truncate(kept)
+    print(s.position() == kept)            # true
+
+fn main()
+    print(neural.available())
+```
+
+**std.neural.25** — `s.submit(ids) Job` is `feed` on a task of its own: it returns at once while the prediction runs,
+so the caller can do other work such as the main model's pass, and `j.result() Pick` waits for it, parking only the
+calling task. The session's position has moved on by the tokens submitted; it takes no other call until the job has
+ended, and after a failed job the caller truncates. `s.release()` waits for any job still running. The method is
+`result` and not `wait`, because the compiler reads any `.wait()?` as a task's wait. *(ADR 1467)*
+
+```ail rules=std.neural.25
+use std.neural
+
+fn draft_ahead(mut s neural.Session, last int) List[int] ! neural.NeuralError
+    # the helper runs ahead on the Neural Engine while this task does other work
+    mut out := List[int]()
+    mut next := last
+    for _ in 0..4
+        job := s.submit([next])?
+        next = job.result()?.id            # parks this task only
+        out.push(next)
+    out
+
+fn main()
+    print(neural.available())
+```
+
+**std.neural.26** — `neural.engine()` is true when the host has a Neural Engine Core ML can use (macOS on Apple silicon).
+`m.engine_gain(runs)` times the model on the units it was loaded for against the CPU alone and returns how many times
+faster it is: about 1.3 or more says the ops reached the Neural Engine or the GPU, about 1 says they did not (Core
+ML's own per-op report is asynchronous and cannot be read from AIL, ADR 1451). `neural.compile_cached(package, cache)`
+returns the path of the compiled model kept in the directory `cache`, compiling the package only when it is not
+there; the name is a hash of the package's model file and its weight file's size and date. `neural.load_cached(package,
+cache, units)` loads through it. All but `engine()` fail with a `NeuralError` where there is no Core ML. *(ADR 1467)*
+
+```ail rules=std.neural.26
+use std.neural
+
+fn main()
+    print(neural.engine() == neural.available())   # true on every host
+```
