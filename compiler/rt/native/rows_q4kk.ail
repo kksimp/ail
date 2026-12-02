@@ -56,12 +56,18 @@ fn rows_q4kk_blk(sxd int, nb int, k int, tw int, pad int) int
         store64(blk + 112, pad + 8 * kp * nb)
     blk
 
-## `rows` rows of a chunk (sums at `sums`, weights at `w`) folded and pushed onto `ys` (room made), `k` floats a row.
-fn rows_q4kk_run(blk int, ys List[float], sums int, w int, k int, rows int)
+## `rows` rows of a chunk (sums at `sums`, weights at `w`) folded and pushed onto `ys` (room made), `k` floats a row. `pad`
+## is the data of the caller's padding list, read again by the caller after each allocation of the loop: `blk` is
+## pointer-free and the collector's roots are only the stack and registers, so the list would otherwise be freed and its
+## memory given to another task's allocation while the scales and scratch row are still read here (kksimp/ail#2116).
+fn rows_q4kk_run(blk int, ys List[float], sums int, w int, k int, rows int, pad int)
     yq := list_addr(ys)
     mut yo := load64(yq + 16) + 8 * load64(yq)
     store64(blk, sums)
     store64(blk + 40, w)
+    if load64(blk + 112) != 0
+        store64(blk + 56, pad)
+        store64(blk + 112, pad + load64(blk + 88) * load64(blk + 8))
     if load64(blk + 112) == 0
         store64(blk + 80, yo)
         store64(blk + 16, rows)
