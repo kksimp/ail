@@ -595,10 +595,12 @@ first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encodi
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
 and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
 128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits), and below
-position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode); `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode) and the
+products in the stream form (std.gpu.52); `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
-activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, and 12.98 ms with `step`'s default. *(ADR 1438, ADR 1456)*
+activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
+11.64 ms with `step`'s default. *(ADR 1438, ADR 1456, ADR 1459)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
 tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
@@ -619,7 +621,12 @@ tokens are those of one-token heads (the first largest of the same logits). `Job
 bfloat16 scales as `sfmt`) and multiplies the `f32` activations with fused multiply-adds, a SIMD group of 32 threads making 4
 rows with 128-bit weight loads and `simd_sum`; the norm, SwiGLU and attention sum write plain `f32` vectors (no packing). The
 numbers are not those of the f32 profile or the CPU (the sums are in the GPU's order), the integer modes (`planes` 3 and 1)
-stay the exact options, and a `Prefiller` of a float decoder packs one digit. `planes` -1 is the same mode with half-precision activations (a group of 64 only): `quant.gemv_u4h` with the producers `rms_h`, `swiglu_h` and `attn_sum_h`, half the activation reads; the products use the shape of each class that measured best. *(ADR 1448)*
+stay the exact options, and a `Prefiller` of a float decoder packs one digit. `planes` -1 is the same mode with half-precision activations (a group of 64 only): `quant.gemv_u4h` with the producers `rms_h`, `swiglu_h` and `attn_sum_h`, half the activation reads; the products use the shape of each class that measured best. With half-precision activations
+`Decoder.step` runs the products in the stream form (`token.STEP_STREAM`; `quant.gemv_s_pipeline(dev, lb, rps, nsg, ks)` and
+`quant.gemv_s_job`, `tools/gpu/msl/gemvs.h`): a lane reads `lb` bytes (4, 8 or 16) of each of its `rps` rows at a time, the 32 lanes
+a contiguous stretch of each row, and `ks` SIMD groups of a threadgroup of `nsg` split the same rows and add their sums in
+threadgroup memory, so each thread makes a short run of loads. Its sums are in another order than `gemv_u4h`'s: on the 1.5B
+shape the logits differ by at most 3.1e-4 of the largest, with the same token. *(ADR 1448, ADR 1459)*
 
 ```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51,std.gpu.52 norun
 use std.gpu
