@@ -1236,4 +1236,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1460](1460-gpu-token-ahead.md) | The next GPU token encoded while this one runs, one command buffer a token (std.gpu.50) *(delegated)* | Accepted | 2026-12-02 |
 | [1461](1461-gpu-kquant-stream-products.md) | The Q4_K and Q6_K GPU products in the stream form (std.gpu.53) *(delegated)* | Accepted | 2026-12-02 |
 | [1462](1462-gpu-attention-short-runs.md) | A head's GPU attention in short runs of loads: 10.90 ms a token on the M2 (std.gpu.50) *(delegated)* | Accepted | 2026-12-02 |
+| [1463](1463-rows-q6k-fast.md) | `ys.rows_q6_k_fast`: opt-in fast Q6_K rows, one activation scale a super-block, single precision (type.bytes.55) *(delegated)* | Accepted | 2026-12-02 |
 | [1451](1451-std-neural-core-ml.md) | `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13) *(delegated)* | Accepted | 2026-12-01 |
