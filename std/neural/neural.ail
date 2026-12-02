@@ -1353,16 +1353,9 @@ fn Feature.take(self, arr int)
         unsafe
             if step == 1
                 memcpy(self.base + o * inner * sz, src + off * sz, inner * sz)
-            elif sz == 2
-                to := mem.cast(ptr_at(self.base + o * inner * 2), (0).to_u16())
-                from := mem.cast(ptr_at(src + off * 2), (0).to_u16())
-                for e in 0..inner
-                    to.offset(e).write(from.offset(e * step).read())
             else
-                to := mem.cast(ptr_at(self.base + o * inner * 4), (0).to_u32())
-                from := mem.cast(ptr_at(src + off * 4), (0).to_u32())
                 for e in 0..inner
-                    to.offset(e).write(from.offset(e * step).read())
+                    memcpy(self.base + (o * inner + e) * sz, src + (off + e * step) * sz, sz)
 
 ## Zeroes the model's states, as at load, by making new ones; a model without states is unchanged (std.neural.13).
 pub fn Model.reset(mut self)
@@ -1409,14 +1402,18 @@ pub fn Feature.write_bytes(self, b bytes)
     n := self.count * dtype_size(self.dt)
     if b.len() != n
         unreachable("std.neural.11: {self.name} takes {n} bytes, got {b.len()}")
+    # Staged in a block of the program's own and copied by C: the buffer is Core ML's or an IOSurface, memory the
+    # pointer checks do not know (an address a freed block once had would trap, unsafe.ptr.6).
     unsafe
-        words := mem.cast(ptr_at(self.base), 0)
-        w := n / 8
-        for i in 0..w
+        w := (n + 7) / 8
+        words := mem.alloc(w, 0)
+        for i in 0..n / 8
             words.offset(i).write(b.i64_le(8 * i))
-        p := ptr_at(self.base)
-        for i in 8 * w..n
+        p := mem.cast(words, (0).to_u8())
+        for i in 8 * (n / 8)..n
             p.offset(i).write(b[i])
+        memcpy(self.base, addr_of(p), n)
+        mem.free(words)
 
 ## Copies the elements of `src`, such as one model's output into the next model's input, with one memcpy; traps unless
 ## both have the same element count and type (std.neural.11).
@@ -1446,13 +1443,14 @@ pub fn Feature.read_bytes(self) bytes
     n := self.count * dtype_size(self.dt)
     mut out := List[u8]()
     unsafe
-        words := mem.cast(ptr_at(self.base), 0)
-        w := n / 8
-        for i in 0..w
+        words := mem.alloc((n + 7) / 8, 0)
+        p := mem.cast(words, (0).to_u8())
+        memcpy(addr_of(p), self.base, n)
+        for i in 0..n / 8
             out.push_i64_le(words.offset(i).read())
-        p := ptr_at(self.base)
-        for i in 8 * w..n
+        for i in 8 * (n / 8)..n
             out.push(p.offset(i).read())
+        mem.free(words)
     bytes.from_list(out)
 
 ## The elements of an `I32` buffer, such as an `argmax` output; traps on another element type (std.neural.13).
