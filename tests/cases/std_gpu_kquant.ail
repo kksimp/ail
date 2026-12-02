@@ -161,4 +161,55 @@ fn main() ! gpu.GpuError
             mag += (y[c] * xs[c]).abs()
         if (mixed[r] - want).abs() > 0.00001 * (mag + 1.0)
             bad += 1
+    # ADR 1461: the stream shapes of half activations (long rows split over two SIMD groups, 8 rows a SIMD group, the head's
+    # Q6_K form), every `step`-th row against the CPU
+    for shp in [[9, 2304, 1], [4100, 256, 41], [65540, 256, 1311]]
+        srows := shp[0]
+        scols := shp[1]
+        snb := scols / 256
+        sxs := [((i * 29 + 7) % 256).to_float() / 64.0 - 2.0 for i in 0..scols]
+        mut sxl := List[u8]()
+        for v in sxs
+            mut t := List[u8]()
+            t.push_f32_le(v)
+            b := t.u32_le(0)
+            e := (b >> 23) & 255
+            hb := ((b >> 31) << 15) + ((e - 112) << 10) + ((b & 0x7FFFFF) >> 13)
+            h := if e == 0 then 0 else hb
+            sxl.push_u8(h & 255)
+            sxl.push_u8(h >> 8)
+        sxh := dev.upload(bytes.from_list(sxl))?
+        sres := dev.buffer(4 * srows)?
+        sres.write_f32([(r % 7).to_float() for r in 0..srows])
+        sout := dev.buffer(4 * srows)?
+        for q4 in [true, false]
+            bs := if q4 then 144 else 210
+            mut seed := 777
+            mut wl := List[u8]()
+            for i in 0..srows * snb * bs
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                off := i % bs
+                v := if q4
+                    and off == 1 then 0x1C + seed % 3 else if q4
+                    and off == 3 then 0x18 + seed % 2 else if not q4
+                    and off == 209 then 0x1C + seed % 3 else seed >> 16
+                wl.push_u8(v & 255)
+            wb := bytes.from_list(wl)
+            w := dev.upload(wb)?
+            mut j := kq.q6_k(w, sxh, true, sres, true, sout, srows, scols)
+            if q4
+                j = kq.q4_k(w, sxh, true, sres, true, sout, srows, scols)
+            dev.run_all([j])?
+            got := sout.read_f32(srows)
+            mut r := 0
+            while r < srows
+                y := deq(wb, q4, snb, r)
+                mut want := (r % 7).to_float()
+                mut mag := 0.0
+                for c in 0..scols
+                    want += y[c] * sxs[c]
+                    mag += (y[c] * sxs[c]).abs()
+                if (got[r] - want).abs() > 0.00001 * (mag + 1.0)
+                    bad += 1
+                r += shp[2]
     print(if bad == 0 then "gpu kquant ok" else "gpu kquant: {bad} rows off")
