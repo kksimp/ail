@@ -594,10 +594,11 @@ first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encodi
 `gpu.ENC_NO_BARRIER` and `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined).
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
 and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
-128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits); `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits), and below
+position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode); `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
-activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, and 13.30 ms with `step`'s default. *(ADR 1438, ADR 1456)*
+activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, and 12.98 ms with `step`'s default. *(ADR 1438, ADR 1456)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
 tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
@@ -670,12 +671,17 @@ fn main() ! gpu.GpuError
 by one vector (Metal only). `kq.q4_k(w, x, half_x, res, has_res, out, rows, cols)` and `kq.q6_k(...)` return a `Job` that
 writes `out[r] = res[r] + sum_c W[r][c] * x[c]` (`res` only with `has_res`) for the `rows` rows of the matrix `w` as the file
 stores it (row after row of 144-byte Q4_K or 210-byte Q6_K blocks of 256 columns; `cols` a multiple of 256) and the `cols`
-activations in `x`, `f32`, or half precision with `half_x`. A lane dequantises its part of a block in registers (Q4_K: two
+activations in `x`, `f32`, or half precision with `half_x`. A lane dequantises its part of a block in registers (Q4_K: a 32-byte chunk, two
 sub-blocks' 6-bit scales and mins taken from the header words; Q6_K: four sub-blocks) and adds the products with fused
 multiply-adds; `simd_sum` makes the row. The sums are in the device's order, so there is no bit promise: a row agrees with the
 product of the format's dequantised weights to `f32` rounding (relative `1e-5` of the sum of magnitudes), which
 tests/cases/std_gpu_kquant.ail and `tools/gpu/test_msl.sh` check. On the M2, alone and with half activations, a 151936 x 1536
-Q4_K matrix takes 1.69 ms (78 GB/s) and in Q6_K 2.37 ms (81 GB/s). *(ADR 1455)*
+Q4_K matrix takes 1.51 ms (87 GB/s) and in Q6_K 2.37 ms (81 GB/s). `kq.q4_k_at(..., obase)` and `kq.q6_k_at` write row `r` to
+`out[obase + r]` and add `res[obase + r]`, so the parts of a stacked matrix can each be in its own format. In `std.gpu.token`,
+`token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4 or 6, `rows`, the blocks, a bias) that `Decoder.step`
+multiplies with these products, one job a part, in the float modes only (`planes` 0 or -1; `open_decoder` fails otherwise);
+`Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
+tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. *(ADR 1455)*
 
 ```ail rules=std.gpu.53 norun
 use std.gpu

@@ -271,10 +271,16 @@ fn nn_silu_mul(g List[int], u List[int], a int, b int) List[int]
     p := load64(list_addr(g) + 16) + 8 * a
     q := load64(list_addr(u) + 16) + 8 * a
     if os_pick(1, 0, 0) != 1
-        # ARM64 has no vector `exp`: one fused pass, the same operations per element as the passes below.
-        for i in 0..n
-            x := loadf(p + 8 * i)
-            storef(o + 8 * i, x / (1.0 + float_exp(0.0 - x)) * loadf(q + 8 * i))
+        # ARM64 has no vector `exp`: one fused pass, pairs in `vec_silu2` while it can, the same operations per element
+        # as the passes below.
+        mut i := 0
+        while i < n
+            i += vec_silu2(o + 8 * i, p + 8 * i, q + 8 * i, n - i)
+            m := if n - i < 2 then n - i else 2
+            for k in i..i + m
+                x := loadf(p + 8 * k)
+                storef(o + 8 * k, x / (1.0 + float_exp(0.0 - x)) * loadf(q + 8 * k))
+            i += m
         return out
     t := alloc(8 * n, KIND_ATOMIC)
     vec_scal(2, t, p, n, 0, 0, -1.0)

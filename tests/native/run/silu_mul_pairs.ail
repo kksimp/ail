@@ -1,0 +1,78 @@
+# type.bytes.39: `silu_mul` is `g[i] / (1.0 + (-g[i]).exp()) * u[i]` bit for bit, two at a time on ARM64 (`rt.vec_silu2`):
+# around every branch of `exp` (2^-28, ln2/2, 1.5 ln2, 700, overflow and underflow), zeros of both signs, NaN and
+# infinities, a pair split by a huge number, odd lengths and a range that starts inside the lists.
+
+fn want(g List[float], u List[float], a int, b int) List[float]
+    [g[i] / (1.0 + (0.0 - g[i]).exp()) * u[i] for i in a..b]
+
+fn same(x List[float], y List[float]) bool
+    if x.len() != y.len()
+        return false
+    for i in 0..x.len()
+        if x[i].is_nan() and y[i].is_nan()
+            continue
+        # A zero's sign shows in `1.0 / zero`.
+        if x[i] != y[i] or (x[i] == 0.0 and 1.0 / x[i] != 1.0 / y[i])
+            return false
+    true
+
+fn main()
+    edges := [
+        0.0,
+        -0.0,
+        1.0e-300,
+        -3.0e-9,
+        3.725290298461914e-09,
+        3.7252902984619136e-09,
+        0.34657359027997264,
+        0.3465735902799727,
+        -0.34657359027997264,
+        1.0397207708399179,
+        1.039720770839918,
+        -1.0397207708399179,
+        0.5,
+        -0.5,
+        2.0,
+        -2.0,
+        10.0,
+        -10.0,
+        699.9999999999999,
+        -699.9999999999999,
+        700.0,
+        -700.0,
+        709.0,
+        -709.0,
+        745.0,
+        -745.5,
+        1.0e10,
+        float.INF,
+        -float.INF,
+        float.NAN,
+        37.5,
+        -37.5,
+        88.7,
+        -88.7,
+        1.0e-5,
+        -1.0e-5,
+    ]
+    mut n := 0
+    mut bad := 0
+    for shift in 0..3
+        mut g := List[float]()
+        mut u := List[float]()
+        for i in 0..edges.len()
+            g.push(edges[(i + shift) % edges.len()])
+            u.push(1.0 + i.to_float() * 0.25)
+        for i in 0..4000
+            g.push(((i * 7919 + shift) % 20001).to_float() / 1000.0 - 10.0)
+            u.push(((i * 104729) % 1999).to_float() / 500.0 - 2.0)
+        for i in 0..4000
+            g.push(((i * 6007 + shift) % 14401).to_float() / 10.0 - 720.0)
+            u.push(0.5 + (i % 7).to_float())
+        for a in [0, 1, 3]
+            for b in [g.len(), g.len() - 1, a + 1, a + 2, a + 5]
+                n += 1
+                if not same(g.silu_mul(u, a, b), want(g, u, a, b))
+                    bad += 1
+                    print("differs: shift {shift} a {a} b {b}")
+    print("{n} cases, {bad} differ")

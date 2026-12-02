@@ -36,4 +36,16 @@ plane and 4850 us with three; `rows_q6_k` 930 to 1150 us and about 1540 us. Same
   another granularity would change its results.
 - **Subtracting 32 from each weight before the dot product.** The weights would be signed, and `vpdpbusd` needs one
   unsigned operand; subtracting 32 times the activation sum once per group is exact and cheaper.
-- **Several tokens now.** Decode is one token; prefill follows in its own change.
+- **Several tokens in the first change.** Decode is one token; prefill came in a second change the same day (below).
+
+## Amendment (2026-12-01): several tokens, and the multi-token Q4_K fold
+
+- `rows_q6_k` takes `k` tokens (up to 16) in the lanes of `block_i8`, as `rows_q4_k` does (one lane a token with `cx`, three
+  without): `block_q6_k`'s sums of a chunk of rows, the planes joined (`vec_join3`), then the fold in token lanes,
+  `rt.vec_fold_q6kk` (x86-64 four tokens a `ymm`, ARM64 two a `v.2d`; definition in compiler/rt/native/rows_q6kk.ail), each
+  lane the bits of the one-token expressions.
+- `rows_q4_k` for two or more tokens folds in token lanes too, `rt.vec_fold_q4kk` (compiler/rt/native/rows_q4kk.ail), in
+  place of the scalar AIL fold of ADR 1346; same bits.
+- Measured (`tools/perfbench/micro/rows_kq_prefill.ail`, x86-64, one thread, 16 tokens): Q4_K 8960 x 1536 from 6771 us to
+  about 2620 us (163 us a token, the block sums alone 171 us); Q6_K 1536 x 8960 9920 us (620 us a token), bound by the
+  multi-token Q6_K block sums (about 740 us a token), the next target.

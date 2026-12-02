@@ -242,6 +242,8 @@ fn pool() int
         == 0 then 0 else (raw + STACK_SZ - 1) / STACK_SZ * STACK_SZ
     store64(global(STACKS), stacks)
     det_init(q)
+    # The main thread's slot may already hold a failure: it counts from here (`P_ERRN`, err.ail).
+    store64(q + P_ERRN, if load64(global(ERR)) != 0 then 1 else 0)
     store64(global(TASKS), q)
     # Each thread allocates from its own cache from now on (ADR 0943).
     tb_init()
@@ -878,9 +880,10 @@ SITE_TBL := 1024
 ## few milliseconds.
 PAR_PROBE_NS := 400000
 
-## A region whose run in order would take at least this many nanoseconds (the
-## cost of starting a region is 25 to 60 microseconds) goes to the pool.
-PAR_LEARN_NS := 80000
+## A region whose run in order would take at least this many nanoseconds goes to the
+## pool. At 80 the o and qkv products of a decode step (about 58 and 79 in order) sat on
+## the line and flipped from run to run; at 25 they stay pooled (ADR 1458).
+PAR_LEARN_NS := 25000
 
 ## The entry of region `id`: word 0 is its state (0 not timed yet, 1 to be timed in
 ## order on its next run, 2 timed), word 8 the nanoseconds per 1024 iterations of its last runs in order.

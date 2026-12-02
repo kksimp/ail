@@ -515,7 +515,16 @@ fn Lower.failure_flag(mut self) int
     seal(threaded)
     seal(single)
     cur = threaded
+    # No thread slot holds a failure (a counter, `rt.failed_any`): not failed, with no stack-range lookup (#1975).
+    some := new_block()
+    none_ := new_block()
+    branch(call("rt.failed_any", [], Ty.Bool), some, [], none_, [])
+    seal(some)
+    seal(none_)
+    cur = some
     jump(join, [call("rt.failed", [], Ty.Bool)])
+    cur = none_
+    jump(join, [konst(0, Ty.Bool)])
     cur = single
     jump(join, [call("rt.failed_st", [], Ty.Bool)])
     seal(join)
@@ -1062,6 +1071,7 @@ SHOWN_STD_AIL := [
     "std.net.websocket.",
     "std.net.sse.",
     "std.oauth2.",
+    "std.neural.",
     "std.protobuf.",
     "std.time.date.",
     "std.test.",

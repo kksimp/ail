@@ -869,12 +869,12 @@ loop encloses (in its function, or in a chunk, reached by a call, of a region wi
 threads: such a loop runs in order there), learns what it costs. The first runs go to the pool (`conc.par.14`). One that
 finished within 400 microseconds is timed once in order on its next run; from then on the
 region takes the pool only when its iterations, at the nanoseconds each took in order (the
-mean of its last two runs in order), would take at least 80 microseconds, and else runs in
+mean of its last two runs in order), would take at least 25 microseconds, and else runs in
 order and is timed again. Sizes change from run to run, so the estimate is per iteration.
 This only chooses between the pool and the order of `conc.par.5`: results, traps and the
 effects seen never depend on it (`conc.par.1`). With `AIL_PAR_LOG` set, a region run in
 order says `par: N iterations in order, about T ns learned (conc.par.21)` on standard error.
-*(ADR 1317)*
+*(ADR 1317, ADR 1458)*
 
 ```ail rules=conc.par.21
 fn main()

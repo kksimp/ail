@@ -10,16 +10,23 @@
 ## Why `rows_q6_k` does not run (the codes of `rows_trap`): `n` the bytes of `xt`, `xk` those of one plane, `sn` and `cn`
 ## the lengths of `sx` and `cx`, `rows` the rows.
 fn rows_q6k_check(n int, xk int, sn int, cn int, nb int, rows int) int
-    if n != xk and n != 3 * xk
-        return 3
-    if sn != 16 * nb
+    if sn == 0 or sn % (16 * nb) != 0
         return 4
-    if n == xk and cn != 16 * nb
-        return 5
-    if n == 3 * xk and cn != 0
-        return 5
-    if rows > 134217728
+    k := sn / (16 * nb)
+    if rows * k > 134217728
         return 6
+    # One token: one plane with `cx`, or the three raw planes without.
+    if k == 1 and n == xk
+        return if cn == sn then 0 else 5
+    if k == 1 and n == 3 * xk
+        return if cn == 0 then 0 else 5
+    # Tokens in the lanes of `block_i8`: one a token with `cx`, three without.
+    if n != 4 * xk and n != 8 * xk and n != 16 * xk
+        return 3
+    if cn != 0 and cn != sn
+        return 5
+    if k > 16 or (if cn == 0 then 3 else 1) * k > n / xk
+        return 5
     0
 
 ## Rows `r0..r1` of the Q6_K matrix `w` (from byte `wo`, `nb` super-blocks a row) against one token `xt`; `ys` has room for

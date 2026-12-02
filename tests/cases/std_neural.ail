@@ -1,0 +1,185 @@
+## std.neural.1-12: a Core ML program written in AIL (every weight form), saved as a package; on macOS it is loaded on
+## the CPU and on the Neural Engine and run, and each output is checked against the same arithmetic done here in
+## `float` (half-precision rounding allowed). Prints the same lines on every host: where there is no Core ML the run
+## stops after the package is written.
+use std.neural
+use std.fs
+
+fn halves(xs List[float]) bytes
+    mut b := List[u8]()
+    for x in xs
+        b.push_f16_le(x)
+    bytes.from_list(b)
+
+fn vals(n int, seed int) List[float]
+    [((i * 37 + seed) % 17 - 8).to_float() / 64.0 for i in 0..n]
+
+## Every other op, on a macOS 14 program: only the spec is written.
+fn other_ops() int
+    mut p := neural.program_for(14)
+    a := p.input_of("a", [2, 3, 4], neural.DType.F32)
+    b := p.cast(a, neural.DType.F16)
+    c := p.sub(p.div(p.maximum(b, p.sigmoid(b)), p.sqrt(p.exp(b))), p.tanh(p.rsqrt(p.abs(b))))
+    d := p.softmax(p.reduce_sum(c, [2]), -1)
+    e := p.add(p.reduce_mean(c, [0]), p.reduce_max(c, [0]))
+    w := p.weight_f16(halves(vals(5 * 4, 1)), [5, 4])
+    f := p.linear(c, w)
+    g := p.matmul(c, p.transpose(c, [0, 2, 1]), false, false)
+    h := p.concat([p.slice(c, [1, 0, 0], [2, 3, 4]), p.reshape(e, [1, 3, 4])], 0)
+    p.output("d", d)
+    p.output("f", f)
+    p.output("g", g)
+    p.output("h", h)
+    p.spec().len()
+
+## std.neural.13: a state kept across runs; each run writes `x` into row `pos` of the cache and sums the rows.
+fn cache_program() neural.Program
+    mut p := neural.program()
+    x := p.input("x", [1, 4])
+    pos := p.input_of("pos", [1], neural.DType.I32)
+    cache := p.state("cache", [8, 4])
+    b := p.concat([pos, p.int_tensor([0])], 0)
+    e := p.concat([p.add(pos, p.int_tensor([1])), p.int_tensor([4])], 0)
+    c := p.slice_update(p.read_state(cache), x, b, e)
+    p.write_state(cache, c)
+    p.output("y", p.reduce_sum(c, [0]))
+    p
+
+fn check_cache(dir str) ! neural.NeuralError
+    p := cache_program()
+    p.save("{dir}/cache.mlpackage")?
+    if neural.available()
+        run_cache(dir)?
+
+fn run_cache(dir str) ! neural.NeuralError
+    mut m := neural.load("{dir}/cache.mlpackage", neural.Units.NeuralEngine)?
+    mut got := List[List[float]]()
+    for t in 0..3
+        m.input("x").write([1.0, 2.0, 3.0, (t + 1).to_float()])
+        m.input("pos").write_ints([t])
+        m.run()?
+        got.push(m.output("y").read())
+    m.reset()
+    m.run()?
+    got.push(m.output("y").read())
+    want := [[1.0, 2.0, 3.0, 1.0], [2.0, 4.0, 6.0, 3.0], [3.0, 6.0, 9.0, 6.0], [1.0, 2.0, 3.0, 3.0]]
+    if got != want
+        print("state: got {got}")
+    m.release()
+
+## std.neural.8: rms_norm of values whose squares overflow half precision (above 65,504) still normalizes.
+fn check_norm(dir str) ! neural.NeuralError
+    mut p := neural.program()
+    x := p.input("x", [1, 64, 1, 1])
+    p.output("y", p.rms_norm(x, p.scalar(1.0, neural.DType.F16), 1, 0.000001))
+    p.save("{dir}/norm.mlpackage")?
+    if not neural.available()
+        return
+    xs := [((i * 29) % 64 - 32).to_float() * 16.0 for i in 0..64]
+    ms := xs.fold(0.0, |acc, v| acc + v * v) / 64.0
+    for u in [neural.Units.Cpu, neural.Units.NeuralEngine]
+        mut m := neural.load("{dir}/norm.mlpackage", u)?
+        m.input("x").write(xs)
+        m.run()?
+        got := m.output("y").read()
+        mut worst := 0.0
+        for i in 0..64
+            worst = worst.max((got[i] - xs[i] / ms.sqrt()).abs())
+        if worst > 0.01
+            print("norm {u}: off by {worst}")
+        m.release()
+
+fn main() ! neural.NeuralError
+    print("other ops spec bytes: {other_ops()}")
+    k := 64
+    n := 32
+    s := 2
+    wf := vals(n * k, 3)
+    # 4-bit palettized: one table per 16 rows; index i % 16
+    tables := vals(2 * 16, 5)
+    mut idx := List[u8]()
+    for i in 0..n * k / 2
+        idx.push(((2 * i) % 16 + ((2 * i + 1) % 16) * 16).to_u8())
+    # 8-bit blockwise: q = i % 7 - 3, one scale per 32 weights
+    scales := vals(n * k / 32, 7)
+    mut q8 := List[u8]()
+    for i in 0..n * k
+        q8.push(((i % 7 - 3 + 256) % 256).to_u8())
+    mut p := neural.program()
+    x := p.input("x", [1, k, 1, s])
+    y1 := p.conv(x, p.weight_f16(halves(wf), [n, k, 1, 1]))
+    y2 := p.conv(x, p.weight_palette(
+        bytes.from_list(idx),
+        4,
+        halves(tables),
+        [n, k, 1, 1],
+        [16, k, 1, 1],
+    ))
+    y3 := p.conv(x, p.weight_blockwise(
+        bytes.from_list(q8),
+        8,
+        true,
+        halves(scales),
+        bytes.from_list([]),
+        [n, k, 1, 1],
+        [1, 32, 1, 1],
+    ))
+    y := p.add(p.mul(p.silu(y1), y2), y3)
+    p.output("y", p.rms_norm(y, p.scalar(1.0, neural.DType.F16), 1, 0.00001))
+    p.output("top", p.argmax(y, 1))
+    print("spec bytes: {p.spec().len()}")
+    dir := fs.make_temp_dir("std-neural-") else e
+        return neural.NeuralError(why: "{e}")
+    pkg := "{dir}/t.mlpackage"
+    p.save(pkg)?
+    check_cache(dir)?
+    check_norm(dir)?
+    wb := fs.read_bytes("{pkg}/Data/com.apple.CoreML/weights/weight.bin") else bytes.from_list([])
+    print("weights: {wb.len()} bytes")
+    # the same arithmetic in float
+    xs := vals(k * s, 11)
+    mut want := List[float]()
+    mut out := List[List[float]]()
+    for t in 0..s
+        mut col := List[float]()
+        for r in 0..n
+            mut a := 0.0
+            mut b := 0.0
+            mut c := 0.0
+            for j in 0..k
+                xv := xs[j * s + t]
+                a += wf[r * k + j] * xv
+                b += tables[(r / 16) * 16 + (r * k + j) % 16] * xv
+                c += scales[(r * k + j) / 32] * ((r * k + j) % 7 - 3).to_float() * xv
+            col.push(a / (1.0 + (-a).exp()) * b + c)
+        ms := col.fold(0.0, |acc, v| acc + v * v) / n.to_float()
+        out.push([v / (ms + 0.00001).sqrt() for v in col])
+    for r in 0..n
+        for t in 0..s
+            want.push(out[t][r])
+    if not neural.available()
+        print("neural ok")
+        return
+    neural.compile(pkg, "{dir}/t.mlmodelc")?
+    for u in [neural.Units.Cpu, neural.Units.NeuralEngine]
+        m := neural.load(if u == neural.Units.Cpu then pkg else "{dir}/t.mlmodelc", u)?
+        if m.units() != u or m.input("x").len() != k * s
+            print("{u}: wrong model")
+        m.input("x").write(xs)
+        m.run()?
+        got := m.output("y").read()
+        top := m.output("top").read_ints()
+        if top.len() != s or top[0] < 0 or top[0] >= n
+            print("{u}: argmax {top}")
+        if m.output("y").read_bytes().len() != 2 * n * s
+            print("{u}: wrong output size")
+        m.input("x").write_bytes(m.input("x").read_bytes())
+        m.input("x").copy_from(m.input("x"))
+        m.input("x").copy_part(0, m.input("x"), 1, 1)
+        mut worst := 0.0
+        for i in 0..want.len()
+            worst = worst.max((got[i] - want[i]).abs())
+        if worst > 0.05
+            print("{u}: off by {worst}")
+        m.release()
+    print("neural ok")
