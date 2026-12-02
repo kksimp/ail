@@ -822,9 +822,12 @@ fn dial_gate(key str) int
     hv := dial_hash(key)
     slot := p + 16 + 32 * POOL_TOTAL + 16 * (hv % DIAL_SLOTS)
     while true
-        if atomic_cas(slot, 0, hv) == 0
+        # The lapse time goes in before the gate is taken: a task that saw the gate taken and read the time
+        # of the gate's last use (or 0) would count it lapsed, free it, and take it too (#2112).
+        if atomic_load(slot) == 0
             store64(slot + 8, time_mono_ms() + 30000)
-            return slot
+            if atomic_cas(slot, 0, hv) == 0
+                return slot
         cur := atomic_load(slot)
         if cur == 0
             continue
@@ -923,6 +926,17 @@ fn http_exchange_on(
             else
                 # The dial we waited for may have left an HTTP/1.1 connection idle.
                 h = pool_take(key)
+        else
+            # The gate was free: the dial that held it may have ended after the look at the pool above and
+            # before this task took the gate, so look again before dialling a second connection (#2111).
+            h2c = pool_borrow_h2(key2)
+            if h2c != 0
+                h = load64(h2c + H2_H)
+            else
+                h = pool_take(key)
+            if h != 0
+                dial_release(gate)
+                gate = 0
     reused := h != 0
     if reused
         net_count(NS_REUSED, 1)
