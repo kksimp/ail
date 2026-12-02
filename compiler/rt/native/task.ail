@@ -68,6 +68,22 @@ P_ESEQ := 688
 P_EIDLE := 696
 P_EMASK := 704
 P_ECNT := 712
+# The spare pool (conc.par.28): its own queue (head, tail) and the word its idle workers sleep on, how many sleep,
+# how many spare workers there are, which workers they are (a bit each), how many the pool may have (0: none, tasks
+# stay in the default pool), how many of them wait in `wait`, and the threads that have `task.spare(true)` set (a
+# bit each, by slot).
+P_SHEAD := 720
+P_STAIL := 728
+P_SSEQ := 736
+P_SIDLE := 744
+P_SCNT := 752
+P_SMASK := 760
+P_SWANT := 776
+P_SBLK := 784
+P_SON := 792
+# The logical CPUs of the slow cores as a bit mask (Linux), the QoS class of spare workers (macOS).
+P_SSET := 800
+P_SQOS := 808
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
 # A thread parked for the collector publishes its stack pointer here, with
@@ -228,6 +244,12 @@ fn pool() int
                 fail(1, 0, 0)
             store64(q + P_WIDE, wt2)
             store64(q + P_HW, hwn)
+    sw := spare_want(hwn, pcn)
+    store64(q + P_SWANT, sw)
+    if sw > 0
+        store64(q + P_SSET, if target() == 0 or target() == 1 then cores_slow_mask() else 0)
+        qos := env_count("AIL_SPARE_QOS")
+        store64(q + P_SQOS, if qos > 0 then qos else 17)
     sites := sys_mmap(16 * SITE_TBL)
     if sites < 0
         fail(1, 0, 0)
@@ -322,6 +344,9 @@ fn task_start(rec int)
     if load64(p + P_DET + D_MODE) != 0
         det_spawn(p, rec)
         return
+    if spare_route(p, rec)
+        spare_start(p, rec)
+        return
     lock(p + P_LOCK)
     tail := load64(p + P_TAIL)
     if tail == 0
@@ -335,7 +360,7 @@ fn task_start(rec int)
     live := load64(p + P_LIVE)
     mut fresh := -1
     if idle == 0
-        and live - load64(p + P_ECNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
+        and live - load64(p + P_ECNT) - load64(p + P_SCNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
         and live < MAXW
         store64(p + P_LIVE, live + 1)
         fresh = live
@@ -416,6 +441,9 @@ fn worker_main(idx int)
     if load64(p + P_DET + D_MODE) != 0
         det_worker(idx)
         return
+    if load64(p + P_SMASK).shr(idx).bit_and(1) != 0
+        spare_main(idx)
+        return
     mut spun := false
     while true
         # Between tasks is a safe point: park if a collection wants the world.
@@ -429,6 +457,7 @@ fn worker_main(idx int)
         wact := atomic_load(p + P_WACT)
         is_e := load64(p + P_EMASK).shr(idx).bit_and(1) != 0
         running := load64(p + P_LIVE) -
+            load64(p + P_SCNT) -
             load64(p + P_IDLE) -
             load64(p + P_EIDLE) -
             load64(p + P_BLOCKED)
@@ -441,6 +470,9 @@ fn worker_main(idx int)
             unlock(p + P_LOCK)
             spun = false
             store64(p + P_CUR + 8 * idx, rec)
+            # `task.spare(true)` belongs to the task that set it (conc.par.28).
+            if atomic_load(p + P_SON) != 0
+                spare_clear(p, idx + 1)
             if load64(rec + T_ID) == PAR_RUNNER
                 par_run(rec, idx)
             else
@@ -629,6 +661,9 @@ fn wait_done_dl(rec int, report bool) bool
 ## the lock, so a worker about to sleep on it sees the change.
 fn wait_enter()
     p := load64(global(TASKS))
+    if on_spare(p)
+        spare_wait_enter(p)
+        return
     lock(p + P_LOCK)
     store64(p + P_BLOCKED, load64(p + P_BLOCKED) + 1)
     live := load64(p + P_LIVE)
@@ -638,7 +673,10 @@ fn wait_enter()
         if load64(p + P_IDLE) > 0
             store64(p + P_SEQ, load64(p + P_SEQ) + 1)
             wake = true
-        elif live - load64(p + P_ECNT) - load64(p + P_BLOCKED) < load64(p + P_TARGET)
+        elif live -
+            load64(p + P_ECNT) -
+            load64(p + P_SCNT) -
+            load64(p + P_BLOCKED) < load64(p + P_TARGET)
             and live < MAXW
             store64(p + P_LIVE, live + 1)
             fresh = live
@@ -651,7 +689,10 @@ fn wait_enter()
 fn wait_leave()
     p := load64(global(TASKS))
     lock(p + P_LOCK)
-    store64(p + P_BLOCKED, load64(p + P_BLOCKED) - 1)
+    if on_spare(p)
+        store64(p + P_SBLK, load64(p + P_SBLK) - 1)
+    else
+        store64(p + P_BLOCKED, load64(p + P_BLOCKED) - 1)
     unlock(p + P_LOCK)
 
 ## `error: Trapped(rule: "RULE", message: "LINE:COL: MESSAGE")` on standard
@@ -807,7 +848,7 @@ fn par_worth(lo int, hi int, work int, auto int, slow int) bool
     # conc.par.9: a deterministic run keeps every loop on one thread.
     if det_on()
         return false
-    t := load64(pool() + P_TARGET)
+    t := cap_here(pool())
     n := hi - lo
     # conc.par.9: with one thread the loop runs as if there were no pool.
     if n < 2 or t < 2
@@ -852,7 +893,7 @@ fn in_busy_chunk() bool
     if rec == 0
         return false
     grp := load64(rec + T_GRP)
-    grp != 0 and load64(grp) >= load64(p + P_TARGET)
+    grp != 0 and load64(grp) >= cap_here(p)
 
 ## Whether `n` more calls of a fork-join run may start as tasks (conc.par.15):
 ## not in a deterministic run, and while fewer than twice as many tasks as
@@ -860,7 +901,7 @@ fn in_busy_chunk() bool
 fn fork_ok(n int) bool
     if det_on()
         return false
-    t := load64(pool() + P_TARGET)
+    t := cap_here(pool())
     t >= 2 and atomic_load(global(TASKS_LIVE)) + n <= 2 * t
 
 ## `n` zeroed words: the values a loop body reads and the accumulators.
@@ -876,7 +917,7 @@ PAR_GRAIN := 65536
 ## pool's target, so a region that scales to 16 cores gets 16 and a small one
 ## stays on few. The work comes from the compiler's cost model (conc.par.14).
 fn par_width(n int, work int) int
-    t := load64(pool() + P_TARGET)
+    t := cap_here(pool())
     per := if work < 1 then 1 else work
     each := (PAR_GRAIN + per - 1) / per
     mut w := n / each
@@ -1016,7 +1057,9 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
         ent = load64(p + P_CLASSES) + 64 * (id % SITE_TBL)
         kc = par_wpick(p, ent, w)
         w = par_wwidth(p, kc % 8, w)
-    elif load64(p + P_WIDE) != 0 and n >= WIDE_OPS / (if work < 1 then 1 else work)
+    elif load64(p + P_WIDE) != 0
+        and n >= WIDE_OPS / (if work < 1 then 1 else work)
+        and not on_spare(p)
         # conc.par.27: a long region may use the efficiency cores too; the site learns whether it should.
         ww := wide_width(p, n, work)
         if ww > w
@@ -1186,7 +1229,7 @@ fn wide_workers(p int)
     mut idxs := alloc_raw(8 * 64, KIND_BYTES)
     mut k := 0
     lock(p + P_LOCK)
-    while load64(p + P_LIVE) - load64(p + P_ECNT) < load64(p + P_TARGET)
+    while load64(p + P_LIVE) - load64(p + P_ECNT) - load64(p + P_SCNT) < load64(p + P_TARGET)
         and load64(p + P_LIVE) < MAXW - 1
         live := load64(p + P_LIVE)
         store64(p + P_LIVE, live + 1)
@@ -1404,6 +1447,207 @@ fn task_set_threads(n int)
     store64(p + P_SEQ, load64(p + P_SEQ) + 1)
     unlock(p + P_LOCK)
     futex_wake(p + P_SEQ, MAXW)
+
+## `task.cores_logical()` (conc.par.28): the logical cores this process may run on.
+fn task_cores_logical() int
+    hw_cores()
+
+## The fast cores the system reports, else 0 (the pool's own answer once there is a pool).
+fn cores_reported() int
+    p := load64(global(TASKS))
+    if p != 0
+        return load64(p + P_PCORES)
+    perf_cores()
+
+## `task.cores_fast()` (conc.par.28): the performance cores; every core when all are alike.
+fn task_cores_fast() int
+    pc := cores_reported()
+    if pc > 0 then pc else hw_cores()
+
+## `task.cores_slow()` (conc.par.28): the efficiency cores; 0 when all cores are alike.
+fn task_cores_slow() int
+    pc := cores_reported()
+    if pc > 0 then hw_cores() - pc else 0
+
+## `task.spare_threads()` (conc.par.28): the workers of the spare pool, 0 when there is none.
+fn task_spare_threads() int
+    load64(pool() + P_SWANT)
+
+## The number in the environment variable `name`, 0 to 9999, else -1.
+fn env_count(name str) int
+    s := os_env_get(name)
+    if not os_ok()
+        return -1
+    p := str_addr(s)
+    n := load64(p)
+    if n < 1 or n > 4
+        return -1
+    mut v := 0
+    mut i := 0
+    while i < n
+        c := load8(p + 16 + i)
+        if c < 48 or c > 57
+            return -1
+        v = v * 10 + c - 48
+        i += 1
+    v
+
+## The workers of the spare pool (conc.par.28): the efficiency cores of a machine that reports two kinds of
+## core (not on Windows, where a thread cannot be kept on them); `AIL_SPARE_THREADS=n` sets the count on any
+## machine, 0 for none.
+fn spare_want(hw int, pc int) int
+    e := env_count("AIL_SPARE_THREADS")
+    if e >= 0
+        return if e > 32 then 32 else e
+    if target() == 3 or pc < 1 or pc >= hw
+        return 0
+    hw - pc
+
+## Whether the calling thread is a worker of the spare pool.
+fn on_spare(p int) bool
+    if load64(p + P_SCNT) == 0
+        return false
+    k := worker_index()
+    k >= 0 and load64(p + P_SMASK).shr(k).bit_and(1) != 0
+
+## The workers a region started on this thread may use: the spare pool's on one of its workers.
+fn cap_here(p int) int
+    if on_spare(p)
+        return load64(p + P_SWANT)
+    load64(p + P_TARGET)
+
+## Whether the task `rec` that this thread starts goes to the spare pool: a spare worker's tasks and
+## regions do; others' only when it set `task.spare(true)` (a region's runners stay in the pool of the region's
+## caller). Never when the pool has no spare workers (conc.par.28).
+fn spare_route(p int, rec int) bool
+    if load64(p + P_SWANT) == 0
+        return false
+    if on_spare(p)
+        return true
+    slot := worker_index() + 1
+    slot < 64 and load64(rec + T_ID) != PAR_RUNNER and load64(p + P_SON).shr(slot).bit_and(1) != 0
+
+## `task.spare(on)` (conc.par.28): tasks this thread starts from now on run in the spare pool while `on`;
+## without a spare pool it does nothing.
+fn task_spare(on bool)
+    p := pool()
+    slot := worker_index() + 1
+    if slot >= 64 or load64(p + P_SWANT) == 0
+        return
+    lock(p + P_LOCK)
+    m := load64(p + P_SON)
+    has := m.shr(slot).bit_and(1) != 0
+    if on and not has
+        store64(p + P_SON, m + 1.shl(slot))
+    elif has and not on
+        store64(p + P_SON, m - 1.shl(slot))
+    unlock(p + P_LOCK)
+
+## A task starts on slot `slot`: what it set with `task.spare` is over.
+fn spare_clear(p int, slot int)
+    lock(p + P_LOCK)
+    m := load64(p + P_SON)
+    if m.shr(slot).bit_and(1) != 0
+        store64(p + P_SON, m - 1.shl(slot))
+    unlock(p + P_LOCK)
+
+## Queue `rec` for the spare pool, and make sure a spare worker will take it.
+fn spare_start(p int, rec int)
+    lock(p + P_LOCK)
+    tail := load64(p + P_STAIL)
+    if tail == 0
+        store64(p + P_SHEAD, rec)
+    else
+        store64(tail + T_NEXT, rec)
+    store64(p + P_STAIL, rec)
+    store64(p + P_SSEQ, load64(p + P_SSEQ) + 1)
+    atomic_add(global(TASKS_LIVE), 1)
+    idle := load64(p + P_SIDLE)
+    live := load64(p + P_LIVE)
+    mut fresh := -1
+    if idle == 0
+        and load64(p + P_SCNT) - load64(p + P_SBLK) < load64(p + P_SWANT)
+        and live < MAXW - 1
+        store64(p + P_LIVE, live + 1)
+        store64(p + P_SCNT, load64(p + P_SCNT) + 1)
+        store64(p + P_SMASK, load64(p + P_SMASK).bit_or(1.shl(live)))
+        fresh = live
+    unlock(p + P_LOCK)
+    if idle > 0
+        futex_wake(p + P_SSEQ, 1)
+    if fresh >= 0
+        start_thread(p, fresh)
+
+## A spare worker is about to sleep in `wait`: it stops counting, so a queued spare task may run
+## (as `wait_enter` does for the pool).
+fn spare_wait_enter(p int)
+    lock(p + P_LOCK)
+    store64(p + P_SBLK, load64(p + P_SBLK) + 1)
+    live := load64(p + P_LIVE)
+    mut fresh := -1
+    mut wake := false
+    if load64(p + P_SHEAD) != 0
+        if load64(p + P_SIDLE) > 0
+            store64(p + P_SSEQ, load64(p + P_SSEQ) + 1)
+            wake = true
+        elif load64(p + P_SCNT) - load64(p + P_SBLK) < load64(p + P_SWANT) and live < MAXW - 1
+            store64(p + P_LIVE, live + 1)
+            store64(p + P_SCNT, load64(p + P_SCNT) + 1)
+            store64(p + P_SMASK, load64(p + P_SMASK).bit_or(1.shl(live)))
+            fresh = live
+    unlock(p + P_LOCK)
+    if wake
+        futex_wake(p + P_SSEQ, 1)
+    if fresh >= 0
+        start_thread(p, fresh)
+
+## Keep this thread off the fast cores: the slow ones on Linux, a lower QoS class on macOS (no affinity there).
+fn spare_bind(p int)
+    if target() == 2
+        import_call("_pthread_set_qos_class_self_np", load64(p + P_SQOS), 0, 0, 0)
+        return
+    m := load64(p + P_SSET)
+    if (target() == 0 or target() == 1) and m != 0
+        buf := alloc_raw(8, KIND_BYTES)
+        store64(buf, m)
+        syscall(if target() == 0 then 203 else 122, 0, 8, buf, 0, 0, 0)
+
+## The loop of a spare worker: tasks from the spare queue, one at a time, and sleep when there are none.
+## No spinning: a spare core is for work that can wait a few microseconds.
+fn spare_main(idx int)
+    p := load64(global(TASKS))
+    spare_bind(p)
+    while true
+        if atomic_load(global(GC_REQ)) != 0
+            gc_park()
+        lock(p + P_LOCK)
+        rec := load64(p + P_SHEAD)
+        if rec != 0
+            next := load64(rec + T_NEXT)
+            store64(p + P_SHEAD, next)
+            if next == 0
+                store64(p + P_STAIL, 0)
+            unlock(p + P_LOCK)
+            store64(p + P_CUR + 8 * idx, rec)
+            if load64(rec + T_ID) == PAR_RUNNER
+                par_run(rec, idx)
+            else
+                dispatch(load64(rec + T_ID), rec)
+            store64(p + P_CUR + 8 * idx, 0)
+            held_release(idx + 1)
+            if failed()
+                store64(rec + T_RESULT, err_box())
+                finish_task(rec, 4)
+            else
+                finish_task(rec, 2)
+        else
+            s := load64(p + P_SSEQ)
+            store64(p + P_SIDLE, load64(p + P_SIDLE) + 1)
+            unlock(p + P_LOCK)
+            futex_wait(p + P_SSEQ, s.bit_and(4294967295))
+            lock(p + P_LOCK)
+            store64(p + P_SIDLE, load64(p + P_SIDLE) - 1)
+            unlock(p + P_LOCK)
 
 ## A chunk of a loop that can't be run again trapped: report the first
 ## such trap as `trap` does, and end the process (conc.atomic.6).
