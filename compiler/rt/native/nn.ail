@@ -64,6 +64,20 @@ fn vec_dot16hx2(p int, q int, r int, n int, out int)
     storef(out, vec_dot16h(p, q, n))
     storef(out + 8, vec_dot16h(r, q, n))
 
+## `rt.vec_dot16h` of the 16 doubles at `p` with each of `rows` (a multiple of 4, not 0) rows of 16 half-precision
+## numbers from `q` (32 bytes apart), added to the doubles at `out`: `out[i] = out[i] + dot` (an assembled kernel on
+## x86-64 and ARM64, which widens and sums four rows (two on ARM64) a step; this body is its definition).
+fn vec_mix16h(p int, q int, rows int, out int)
+    for i in 0..rows
+        storef(out + 8 * i, loadf(out + 8 * i) + vec_dot16h(p, q + 32 * i, 16))
+
+## `rt.vec_dot16h` of the `n` (a multiple of 16, not 0) doubles at `p` with each of `rows` (a multiple of 2, not 0) rows
+## of `n` half-precision numbers from `q`, `step` bytes apart, stored at `out` (an assembled kernel on x86-64 and ARM64,
+## which sums two rows at a time; this body is its definition).
+fn vec_dots16h(p int, q int, step int, n int, rows int, out int)
+    for r in 0..rows
+        storef(out + 8 * r, vec_dot16h(p, q + r * step, n))
+
 ## `sc.scores_f16(q, qb, rep, kc, kb, step, hd, n, scale)`: pushes `rep * n` numbers to `sc`, the `n` of query head
 ## `j` (`q[qb + j * hd..][..hd]`) before those of head `j + 1`; number `t` of head `j` is
 ## `q[qb + j * hd..][..hd].dot_f16_le(kc[kb + t * step..][..2 * hd]) * scale`. Two heads at a time read each key once.
@@ -94,7 +108,15 @@ fn nn_scores_f16(
             storef(d + 8 * (len + (j + 1) * n + t), loadf(both + 8) * scale)
         j += 2
     if j < rep
-        for t in 0..n
+        # One head: the keys two at a time by `vec_dots16h` when `hd` is a whole number of 16s, each dot then scaled.
+        mut t0 := 0
+        if hd % 16 == 0 and n >= 2
+            t0 = n / 2 * 2
+            o := d + 8 * (len + j * n)
+            vec_dots16h(qd + 8 * j * hd, kd, step, hd, t0, o)
+            for t in 0..t0
+                storef(o + 8 * t, loadf(o + 8 * t) * scale)
+        for t in t0..n
             storef(d + 8 * (len + j * n + t), nn_dot1(qd + 8 * j * hd, kd + t * step, hd) * scale)
     store64(p, len + rep * n)
 
@@ -153,13 +175,24 @@ fn nn_mix_check(m int, wn int, t0 int, wstride int, rep int, vn int, vb int, vro
 
 ## `out.mix_f16(wt, t0, wstride, rep, vc, vb, vrow)`: for head `j` of `rep`, `i` below `m / rep`:
 ## `out[j * (m / rep) + i] += wt[t0 + j * wstride..][..vrow].dot_f16_le(vc[vb + 2 * i * vrow..][..2 * vrow])`.
-## Two heads at a time read each row of values once.
+## Rows of 16 (a block of 16 positions a row, the layout of a cache by feature) go through `vec_mix16h`, one call a
+## head for the rows in fours, the last 0 to 3 rows as before; else two heads at a time read each row of values once.
 fn nn_mix_f16(out List[int], wt List[int], t0 int, wstride int, rep int, vc str, vb int, vrow int)
     m := load64(list_addr(out))
     hd := m / rep
     d := load64(list_addr(out) + 16)
     wd := load64(list_addr(wt) + 16) + 8 * t0
     vd := str_addr(vc) + 16 + vb
+    if vrow == 16 and hd >= 4
+        body := hd / 4 * 4
+        for j in 0..rep
+            vec_mix16h(wd + 8 * j * wstride, vd, body, d + 8 * j * hd)
+            for i in body..hd
+                storef(
+                    d + 8 * (j * hd + i),
+                    loadf(d + 8 * (j * hd + i)) + nn_dot1(wd + 8 * j * wstride, vd + 32 * i, 16),
+                )
+        return
     both := alloc(16, KIND_ATOMIC)
     mut j := 0
     while j + 2 <= rep
@@ -238,10 +271,16 @@ fn nn_silu_mul(g List[int], u List[int], a int, b int) List[int]
     p := load64(list_addr(g) + 16) + 8 * a
     q := load64(list_addr(u) + 16) + 8 * a
     if os_pick(1, 0, 0) != 1
-        # ARM64 has no vector `exp`: one fused pass, the same operations per element as the passes below.
-        for i in 0..n
-            x := loadf(p + 8 * i)
-            storef(o + 8 * i, x / (1.0 + float_exp(0.0 - x)) * loadf(q + 8 * i))
+        # ARM64 has no vector `exp`: one fused pass, pairs in `vec_silu2` while it can, the same operations per element
+        # as the passes below.
+        mut i := 0
+        while i < n
+            i += vec_silu2(o + 8 * i, p + 8 * i, q + 8 * i, n - i)
+            m := if n - i < 2 then n - i else 2
+            for k in i..i + m
+                x := loadf(p + 8 * k)
+                storef(o + 8 * k, x / (1.0 + float_exp(0.0 - x)) * loadf(q + 8 * k))
+            i += m
         return out
     t := alloc(8 * n, KIND_ATOMIC)
     vec_scal(2, t, p, n, 0, 0, -1.0)

@@ -20,7 +20,7 @@ The modules written in AIL are `std.app`, `std.args`, `std.attach`, `std.audio`,
 `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`,
 `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`,
 `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`,
-`std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.net.http`, `std.oauth2`, `std.ordcoll`,
+`std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.net.http`, `std.neural`, `std.oauth2`, `std.ordcoll`,
 `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`,
 `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`,
 `std.time.date`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`,
@@ -32,10 +32,10 @@ The full set of import paths, which the compiler's module list
 
 | Import path | Used as |
 |---|---|
-| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
+| `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
-| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
 compile-time error that lists the modules. *(ADR 0157, ADR 1126)*
@@ -49,11 +49,11 @@ its signatures.
 **Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
 and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
 `std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
-`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
-`std.net.web`, `std.net.websocket`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
+`std.net.web`, `std.net.websocket`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
 `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
 `std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm` and `std.xml`. The signing,
 key exchange and authenticated encryption of `std.crypto` (`std.crypto.5` to `std.crypto.11`) and the TLS
@@ -92,6 +92,7 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `resilience` | retry with backoff, circuit breaker, deadlines | [std-resilience.md](std-resilience.md) |
 | `barcode` | 1D barcodes: Code 128, Code 39, EAN-13, UPC-A, 2 of 5; widths, decode, text art, SVG | [std-barcode.md](std-barcode.md) |
 | `wasm` | WebAssembly binary modules: read, check, write | [std-wasm.md](std-wasm.md) |
+| `neural` | the Apple Neural Engine through Core ML: write a model, compile, load and run it (experimental) | [std-neural.md](std-neural.md) |
 | `protobuf` | Protocol Buffers wire format, `.proto` schemas, typed messages as `Json` | [std-protobuf.md](std-protobuf.md) |
 | `stats` | mean, median, stdev, percentile, histogram | [std-stats.md](std-stats.md) |
 | `throttle` | token bucket, sliding-window limiter, paced channels | [std-throttle.md](std-throttle.md) |
@@ -146,7 +147,7 @@ imports something else under it. A local with the name hides the module to
 the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
 not in the index (`std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
-`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.quant`, `std.gpu.token`,
+`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
@@ -426,7 +427,7 @@ cache, not in the program's heap, so the system can drop them under pressure. Th
 bytes, or the call fails with kind `other`: a view past the end of its file would fault. To grow a cache, extend
 the file with `write_at`, map again with the larger `len` and `fs.unmap` (`std.fs.44`) the old view; no bytes are
 copied. A file made shorter while it is mapped faults when the missing part is read, as in any program that maps a
-file. On Windows `map_shared` maps a private view like `fs.map`. *(ADR 1400)*
+file. On Windows the view is a read-only view of the file's own mapping (`FILE_MAP_READ` over `PAGE_READONLY`), which the system keeps coherent with `WriteFile`, so writes show through as on the other systems (checked on ail-win, kksimp/ail#1951). *(ADR 1400)*
 
 ```ail norun rules=std.fs.56
 use std.fs
@@ -2149,6 +2150,18 @@ fn main()
     print(psl.public_suffix("user.github.io"))     # github.io
     print(psl.site_of("user.github.io"))           # user.github.io
     print(psl.site_of("co.uk"))                    # co.uk
+```
+
+**std.net.95** — `preconnect(url str, opts Options) ! NetError` opens a connection to the origin of `url` and leaves it idle in the pool (`std.net.19`, `std.net.31`) without sending a request: the name lookup, the TCP connect (through `HTTPS_PROXY` or `HTTP_PROXY` when one applies, `std.net.30`), and for `https` the TLS handshake with ALPN, so the next request to the origin finds a connection ready. `opts` supplies `timeout_ms` and `connect_ms` as for a request; its other fields are not used. It returns when the connection is in the pool, or fails with the kinds a request fails with before its first byte. It does nothing when the pool already holds an idle connection for the origin. An HTTP/2 origin gets one connection, which later requests share; an HTTP/1.1 origin gets one idle connection. An unused connection leaves the pool after the pool's idle time. Every TCP socket the library opens or accepts has `TCP_NODELAY` set, and the HTTP/2 preface and first SETTINGS go out in one TLS record, so small writes are not held back for a delayed ACK. Requests that overlap to an origin that answered ALPN with `http/1.1` dial their connections side by side; for an origin not yet known only the first dials and the others wait for its answer, so that an HTTP/2 origin gets one connection. *(ADR 1441)*
+
+```ail norun rules=std.net.95
+use std.net
+
+fn main() !
+    # Open the connection while the program does other work.
+    net.preconnect("https://example.test/", net.options())?
+    r := net.get("https://example.test/")?
+    print(r.status)
 ```
 
 **std.net.32** — Readiness sets: the server waits for its listener and its parked keep-alive connections (`std.net.22`) in an `epoll` set on Linux, a `kqueue` set on macOS and a completion port on Windows, so the cost of a wait does not grow with the number of idle connections. Nothing a program can observe changes: the same requests get the same answers in any order, a quiet connection holds up no other, and the deadlines of `std.net.10` and `std.net.22` still apply. A wait on a single connection (a client call, `read`) stays `poll`. If the system gives no set, the server falls back to a `poll` loop over its connections. The native runtime only. *(ADR 1009)*

@@ -1,0 +1,121 @@
+## The float products of GGUF Q4_K and Q6_K matrices (tools/gpu/msl/gemvk.h) alone at the sizes of the 1.5B model (qkv, o,
+## gate+up, down, head), each format in every shape: rows a SIMD group 1, 2 or 4, f32 or half activations, 1, 2 or 4 SIMD groups
+## a threadgroup, with the difference from the one-row f32 form (the C++ test checks the math against ggml's dequantisation).
+## Run with `tools/gpu/kbench/run.sh [SHAPE...]` on a Mac.
+use std.env
+use std.gpu
+use std.gpu.kquant
+use std.time
+
+struct Shape
+    name str
+    rows int
+    cols int
+
+## The rows of `rows` blocks of `bs` bytes (`dat` the offset of the half `d`, and of `dmin` 2 bytes on for Q4_K): noise with
+## the scales set to small halves, a run of noise repeated.
+fn blocks(rows int, nb int, bs int, q4 bool) bytes
+    mut x := 88172645463325252
+    mut run := List[u8]()
+    n := (1048576 / bs * bs).min(rows * nb * bs)
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        run.push_u8((x >> 33) & 255)
+    for b in 0..n / bs
+        at := b * bs + (if q4 then 0 else 208)
+        run[at] = 0
+        run[at + 1] = (0x1C + b % 3).to_u8()
+        if q4
+            run[at + 2] = 0
+            run[at + 3] = (0x18 + b % 2).to_u8()
+    chunk := bytes.from_list(run)
+    mut out := List[u8]()
+    total := rows * nb * bs
+    while out.len() + chunk.len() <= total
+        out.push_bytes(chunk)
+    out.push_bytes(chunk[0..total - out.len()])
+    bytes.from_list(out)
+
+fn best_of(dev gpu.Device, job gpu.Job) int ! gpu.GpuError
+    ten := [job for _k in 0..10]
+    mut best := 1000000000000
+    for _r in 0..5
+        t0 := time.mono_ns()
+        dev.run_all(ten)?
+        best = best.min(time.mono_ns() - t0)
+    best / 10
+
+fn main() !
+    dev := gpu.open() else
+        print("kbench: no metal")
+        return
+    lib := kquant.open(dev)?.lib
+    all := [
+        Shape(name: "qkv", rows: 2048, cols: 1536),
+        Shape(name: "o", rows: 1536, cols: 1536),
+        Shape(name: "gu", rows: 17920, cols: 1536),
+        Shape(name: "down", rows: 1536, cols: 8960),
+        Shape(name: "head", rows: 151936, cols: 1536),
+    ]
+    args := env.args()
+    for s in all
+        if args.len() > 0 and not args.contains(s.name)
+            continue
+        nb := s.cols / 256
+        mut xs := List[float]()
+        mut xh := List[u8]()
+        for i in 0..s.cols
+            # multiples of 1/64 in [-2, 2): exact in half
+            v := ((i * 37 + 11) % 256).to_float() / 64.0 - 2.0
+            xs.push(v)
+            mut t := List[u8]()
+            t.push_f32_le(v)
+            b := t.u32_le(0)
+            e := (b >> 23) & 255
+            h := if e
+                == 0 then 0 else ((b >> 31) << 15) + ((e - 112) << 10) + ((b & 0x7FFFFF) >> 13)
+            xh.push_u8(h & 255)
+            xh.push_u8(h >> 8)
+        xf := dev.buffer(4 * s.cols)?
+        xf.write_f32(xs)
+        xhb := dev.upload(bytes.from_list(xh))?
+        res := dev.buffer(4 * s.rows)?
+        out := dev.buffer(4 * s.rows)?
+        for fmt in ["q4k", "q6k"]
+            bs := if fmt == "q4k" then 144 else 210
+            w := dev.upload(blocks(s.rows, nb, bs, fmt == "q4k"))?
+            wbytes := s.rows * nb * bs
+            print("{s.name} {fmt}: {s.rows} rows x {s.cols} columns, {wbytes / 1000000} MB")
+            mut want := List[float]()
+            q4 := [
+                "q4kb_r4_x1",
+                "q4kb_r8_x1",
+                "q4kq8_r4_x1",
+                "q4kq8_r8_x1",
+                "q4kq32_r4_x1",
+                "q4kq32_r8_x1",
+            ]
+            q6 := ["q6k_r2_x1", "q6kb_r4_x1"]
+            names := if fmt == "q4k" then q4 else q6
+            for name in names
+                r := if name.contains("_r1_") then 1 else if name.contains("_r2_") then 2 else if name.contains("_r4_") then 4 else 8
+                p := lib.pipeline(dev, "gemv_{name}")?
+                for nsg in [1, 2, 4]
+                    j := gpu.Job(
+                        p: p,
+                        bufs: [w, if name.ends_with("x1") then xhb else xf, res, out],
+                        consts: [s.rows, nb, 0, 0],
+                        n: (s.rows + r * nsg - 1) / (r * nsg) * nsg * 32,
+                        tg: nsg * 32,
+                    )
+                    dev.run_all([j])?
+                    got := out.read_f32(s.rows)
+                    if want.len() == 0
+                        want = got
+                    mut big := 0.0
+                    mut diff := 0.0
+                    for i in 0..s.rows
+                        big = big.max(want[i].abs())
+                        diff = diff.max((got[i] - want[i]).abs())
+                    ns := best_of(dev, j)?
+                    print("    {name} {nsg} SIMD groups  {ns.to_float() / 1000000.0:.3} ms  {wbytes.to_float() / ns.to_float():.1} GB/s  diff {diff / big.max(1.0e-30):.2e}")

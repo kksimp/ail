@@ -253,7 +253,7 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.Gp
                 (32, 4),
                 (groups, 1),
                 (groups, 3),
-                (groups, 12),
+                (groups, 9),
                 (1, 32),
             ]
                 tpr, rpt := lay
@@ -297,6 +297,57 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.Gp
                     got.read_f32(rows) == sumb.read_f32(rows),
                     "product with a residual differs: {groups} groups, mode {mode}, {tpr} threads a row",
                 )
+            # std.gpu.21: the SIMD-group product gives the same bits
+            for sg in [1, 2, 4]
+                dev.run_all([k32.product_simd(
+                    gbufs,
+                    rows,
+                    groups,
+                    mode,
+                    groups * gb,
+                    gb,
+                    fs,
+                    sg,
+                    got,
+                    false,
+                )])?
+                assert(
+                    got.read_f32(rows) == want.read_f32(rows),
+                    "product_simd differs: {groups} groups, mode {mode}, {sg} SIMD groups",
+                )
+
+## `Prefill32.argmax_part` over slices of the vocabulary and `argmax_merge`: the first largest of every token's whole row
+## (std.gpu.51).
+fn check_argmax_slices(dev gpu.Device) ! gpu.GpuError
+    pf := layer.open_prefill(dev)?
+    ntok := 3
+    rn := 300
+    for ns in [1, 2, 3]
+        xs := vals(ntok * rn * ns, 5.0, 13)
+        cand := dev.buffer(8 * ntok * ns)?
+        out := dev.buffer(4 * ntok)?
+        mut jobs := List[gpu.Job]()
+        mut parts := List[gpu.Buffer]()
+        for sl in 0..ns
+            pb := dev.buffer(4 * ntok * rn)?
+            pb.write_f32([
+                xs[(t * ns + sl) * rn + j].to_f32().to_float()
+                for t in 0..ntok
+                for j in 0..rn
+            ])
+            parts.push(pb)
+        for sl in 0..ns
+            jobs.push(pf.argmax_part(parts[sl], cand, rn, sl * rn, sl, ns, ntok))
+        jobs.push(pf.argmax_merge(cand, out, ns, ntok))
+        dev.run_all(jobs)?
+        mut want := List[int]()
+        for t in 0..ntok
+            mut best := 0
+            for k in 1..ns * rn
+                if xs[(t * ns + k / rn) * rn + k % rn].to_f32() > xs[(t * ns + best / rn) * rn + best % rn].to_f32()
+                    best = k
+            want.push(best)
+        assert(out.read_i32(ntok) == want, "argmax over {ns} slices differs")
 
 ## `Kernels32.attn_softmax16`: the weights of each head, their sum the tree of the `exp32` values (std.gpu.43).
 fn check_softmax16(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
@@ -325,6 +376,10 @@ fn check_softmax16(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
+        print("gpu layer ok")
+        return
+    # Metal only: a Vulkan device (Linux, Windows) stops here too
+    if dev.vulkan()
         print("gpu layer ok")
         return
     lk := layer.open(dev)?
@@ -664,6 +719,7 @@ fn main() ! gpu.GpuError
             check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
     check_softmax16(dev, k32)?
     check_product(dev, k32, o32)?
+    check_argmax_slices(dev)?
     assert(
         layer.product_slot(24) == 0 and layer.product_slot(33) == 1 and layer.product_slot(512) == 4,
         "product_slot",

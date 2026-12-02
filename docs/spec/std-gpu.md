@@ -572,8 +572,10 @@ final norm, the head and the argmax with one `Device.run_all` (one command buffe
 chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. *(ADR 1438)*
 
 **std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
-in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups, 16
-threads and 2 rows for a longer one, reading the scales and biases in the model's format (`cfg.sfmt`). The output projection
+in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups; a longer
+row (groups of 32 or 64 columns) runs as `k32.product_simd(bufs, rows, groups, mode, rb, gb, s, sg, res, has_res)`, the same
+product with one SIMD group a row, 2 lanes a group and the tree of std.gpu.42 by SIMD shuffles (no threadgroup memory, the same
+bits). Either reads the scales and biases in the model's format (`cfg.sfmt`). The output projection
 and the down projection add the residual in the same job. *(ADR 1438)*
 
 **std.gpu.48** — *(experimental)* `Decoder.read_logits()` reads the `vocab` logits of the last `step` as `f32` values; a program
@@ -584,7 +586,42 @@ the weights of the attention by `attn_softmax16`, device trees for every row sum
 packing with its correction (std.gpu.44). The CPU reference is `tlayer_cpu` of tools/gpu/layer/layer.ail, with which
 `tools/gpu/layer/run.sh decoder` compares the logits and token of every position of a small model, bit for bit, on Metal. *(ADR 1438)*
 
-```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49 norun
+**std.gpu.50** — *(experimental)* `Device.run_chunks(chunks)` is `Device.run_all` over `chunks` (a list of job lists) in order, each
+chunk its own command buffer committed as soon as it is encoded, so the device runs a chunk while the CPU encodes the next. A
+dispatch sees what every earlier one wrote, across chunks, as in one buffer; the call waits for the last chunk and reports the
+first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
+`gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT`,
+`gpu.ENC_NO_BARRIER` and `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined).
+`Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
+and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
+128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits), and below
+position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode); `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
+token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
+activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, and 12.98 ms with `step`'s default. *(ADR 1438, ADR 1456)*
+
+**std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
+tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
+positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 to std.gpu.36 (the weights read once for all of
+them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
+after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
+mode 1, the same trees and packing (std.gpu.49), so a batch and the same tokens one at a time agree bit for bit.
+With `all` and more than one token the head is batched too: the vocabulary is cut into slices of rows (`Prefiller.head_rows`, by
+default as many as the sums' buffer holds, a multiple of 256), each slice's product reads its weights once for every token,
+its logits are reduced to each token's first largest (`argmax_part_f32`), and `argmax_merge_f32` takes the first largest over
+the slices, so no logits of the whole vocabulary are held and the head weights are read once a batch, not once a token. The
+tokens are those of one-token heads (the first largest of the same logits). `Job.offs` binds a job's buffers at byte offsets
+(multiples of 256), which the slices use for their scales.
+*(ADR 1438)*
+
+**std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
+`quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
+bfloat16 scales as `sfmt`) and multiplies the `f32` activations with fused multiply-adds, a SIMD group of 32 threads making 4
+rows with 128-bit weight loads and `simd_sum`; the norm, SwiGLU and attention sum write plain `f32` vectors (no packing). The
+numbers are not those of the f32 profile or the CPU (the sums are in the GPU's order), the integer modes (`planes` 3 and 1)
+stay the exact options, and a `Prefiller` of a float decoder packs one digit. `planes` -1 is the same mode with half-precision activations (a group of 64 only): `quant.gemv_u4h` with the producers `rms_h`, `swiglu_h` and `attn_sum_h`, half the activation reads; the products use the shape of each class that measured best. *(ADR 1448)*
+
+```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51,std.gpu.52 norun
 use std.gpu
 use std.gpu.token
 
@@ -628,4 +665,37 @@ fn main() ! gpu.GpuError
     t := d.step([0.5 for _i in 0..64], 0)?
     n := d.read_logits()?.len()
     print("{t} {n}")
+```
+
+**std.gpu.53** — *(experimental)* `use std.gpu.kquant`: `kquant.open(dev)?` compiles float products of GGUF Q4_K and Q6_K matrices
+by one vector (Metal only). `kq.q4_k(w, x, half_x, res, has_res, out, rows, cols)` and `kq.q6_k(...)` return a `Job` that
+writes `out[r] = res[r] + sum_c W[r][c] * x[c]` (`res` only with `has_res`) for the `rows` rows of the matrix `w` as the file
+stores it (row after row of 144-byte Q4_K or 210-byte Q6_K blocks of 256 columns; `cols` a multiple of 256) and the `cols`
+activations in `x`, `f32`, or half precision with `half_x`. A lane dequantises its part of a block in registers (Q4_K: a 32-byte chunk, two
+sub-blocks' 6-bit scales and mins taken from the header words; Q6_K: four sub-blocks) and adds the products with fused
+multiply-adds; `simd_sum` makes the row. The sums are in the device's order, so there is no bit promise: a row agrees with the
+product of the format's dequantised weights to `f32` rounding (relative `1e-5` of the sum of magnitudes), which
+tests/cases/std_gpu_kquant.ail and `tools/gpu/test_msl.sh` check. On the M2, alone and with half activations, a 151936 x 1536
+Q4_K matrix takes 1.51 ms (87 GB/s) and in Q6_K 2.37 ms (81 GB/s). `kq.q4_k_at(..., obase)` and `kq.q6_k_at` write row `r` to
+`out[obase + r]` and add `res[obase + r]`, so the parts of a stacked matrix can each be in its own format. In `std.gpu.token`,
+`token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4 or 6, `rows`, the blocks, a bias) that `Decoder.step`
+multiplies with these products, one job a part, in the float modes only (`planes` 0 or -1; `open_decoder` fails otherwise);
+`Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
+tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. *(ADR 1455)*
+
+```ail rules=std.gpu.53 norun
+use std.gpu
+use std.gpu.kquant
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    kq := kquant.open(dev)?
+    w := dev.upload(bytes.from_list([0.to_u8() for _i in 0..4 * 144]))?
+    x := dev.buffer(4 * 256)?
+    x.write_f32([1.0 for _i in 0..256])
+    out := dev.buffer(4 * 4)?
+    dev.run_all([kq.q4_k(w, x, false, out, false, out, 4, 256)])?
+    print(out.read_f32(4))
 ```

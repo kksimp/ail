@@ -66,21 +66,26 @@ least two digits, and the mantissa has no `.0`. The special forms are `inf`,
 ```
 
 **type.num.8** — `s.to_float()` returns a `float?`. `s` MUST be an optional
-`-`, then digits, then an optional `.` and digits, then an optional exponent
-(`e` or `E`, an optional sign, digits); or exactly `inf`, `-inf` or `nan`, so
-every text form of `type.num.7` reads back. A `+`, a `_`, spaces, and a leading
-or trailing `.` make the result `none`. The result is correctly rounded
+`-` or `+`, then digits, then an optional `.` and digits, then an optional
+exponent (`e` or `E`, an optional sign, digits); or exactly `inf`, `-inf` or
+`nan`, so every text form of `type.num.7` reads back. The digits before the
+`.` or those after it may be missing, not both, so `.5`, `-.5`, `+1` and `1.`
+read as 0.5, -0.5, 1.0 and 1.0 (the forms of CSS, SVG and JSON-adjacent
+formats), while `.`, `+`, `-` and `.e1` make the result `none`. A `_`, spaces,
+a second sign and a `+` before `inf` or `nan` make the result `none`. The result is correctly rounded
 (nearest, ties to even). Overflow gives `inf` or `-inf` (as Python does), and
 underflow gives a subnormal or `±0.0`; `"-0"` gives `-0.0`. Float literals
 are correctly rounded too; a literal that overflows is a `lex.num.3` error.
-*(ADR 0130)*
+*(ADR 0130, 1443)*
 
 ```ail fragment
 print("2.5E-3".to_float())    # 0.0025
 print("1e999".to_float())     # inf
 print("-0".to_float())        # -0.0
-print("+1".to_float())        # none
-print(".5".to_float())        # none
+print("+1".to_float())        # 1.0
+print(".5".to_float())        # 0.5
+print("1.".to_float())        # 1.0
+print(".".to_float())         # none
 ```
 
 **type.num.9** — `x.abs()`, `x.floor()`, `x.ceil()`, `x.round()` and
@@ -1853,13 +1858,33 @@ fn main()
     print(bytes.rows_fused() or not bytes.rows_fused())  # true: the answer only says which kernels ran
 ```
 
+**type.bytes.53** — *(experimental)* A `mut` `List[u8]` has an in-place store for each read of `type.bytes.15`:
+`xs.set_u16_le(at, v)` writes the 2 bytes of `v` at index `at`, least significant first, and so on for `set_u8`, `set_i8` and the
+`_le` and `_be` forms of `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f32`, `f64` and `f16`. `v` has the type of the matching push
+(`type.bytes.17`: a `u64` for `set_u64_le`, a `float` for the float kinds, rounded as the push rounds), and an `int` outside the
+range of its kind traps as `x.to_u16()` would (`type.num.15`). The store traps unless `0 <= at` and `at + w <= xs.len()` for its
+width `w`, as the read does: the list never grows, and a store past its end is a trap and not a push. It is one store
+instruction when the index is in range. There is no `set_bf16_le`, as there is no push. *(ADR 1442)*
+
+```ail rules=type.bytes.53
+fn main()
+    mut xs := [(0).to_u8() for _ in 0..8]
+    xs.set_u16_le(0, 0xBEEF)
+    xs.set_i16_be(2, -2)
+    xs.set_u32_le(4, 1)
+    print(bytes.from_list(xs).hex())                    # efbefffe01000000
+    print(xs.i16_be(2))                                 # -2
+```
+
 **type.bytes.33** — *(experimental)* `ys.rows_q4_0(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_q8_0(w, xt, sx, cx, nb, r0, r1)` and `ys.rows_q4_k(w, xt, sx, cx, nb, r0, r1)` on a
 `List[float]` are the same for the GGUF rows of `type.bytes.30`: `(r1 - r0) * k` floats pushed, `k = sx.len() / nb`, element
 `row * k + token`, `sx` and `cx` at `block * k + token`. The scale `d` is the half-precision number at the start of the block.
 Q4_0 and Q8_0 with `cx` empty (three lanes a token): `term = d * sx * v`; with `cx` as long as `sx` (one lane a token):
 `term = d * (sx * v + cx)`. Q4_K, one lane a token and `cx` empty (else a trap): `term = sx * (d * sumi - dmin * summs)`, `d`
 and `dmin` the first two half-precision numbers of the super-block and `sumi`, `summs` the two sums of `type.bytes.30`.
-Every row and token adds its blocks in order as `acc = acc + term`, unfused. Traps as for `type.bytes.32`. *(ADR 1346)*
+Every row and token adds its blocks in order as `acc = acc + term`, unfused. For one token `rows_q4_k` also takes the three
+digit planes as they are (`xt` of `3 * 256 * nb` bytes, `sx` one number a super-block, `cx` empty), `v = s0 + 256 * s1 + 65536 * s2`.
+Traps as for `type.bytes.32`. *(ADR 1346, ADR 1452)*
 
 ```ail rules=type.bytes.32,type.bytes.33
 fn main()
@@ -1879,6 +1904,41 @@ fn main()
     xt := bytes.from_list([(3).to_u8() for _k in 0..32]).concat(bytes.from_list([(2).to_u8() for _k in 0..32])).block_i8(32)
     ys.rows_q4_0(q, xt, [1.0, 0.5], [0.0, 0.0], 1, 0, 2)
     print(ys[2..])                       # sums 96 and 64: [96.0, 32.0, 96.0, 32.0]
+```
+
+**type.bytes.54** — *(experimental)* `ys.rows_q6_k(w, xt, sx, cx, nb, r0, r1)` on a `List[float]` pushes one float for each
+GGUF Q6_K row `r0..r1` of `w` (`nb` super-blocks of 210 bytes a row) against one token: `xt` one plane (`block_i8(256 * nb)`)
+with `cx` set, or the three digit planes as they are (`3 * 256 * nb` bytes) with `cx` empty. `sx` and `cx` hold one number a
+group of 16 inputs (`16 * nb`). `v` is the group's sum of `type.bytes.34` (three planes: `s0 + 256 * s1 + 65536 * s2`) and
+`s = d * scale`, `d` the half-precision number at the end of the super-block and `scale` the group's `i8`. One plane adds the
+groups in order as `acc = acc + s * (sx * v + cx)`; three planes add them in pairs as
+`acc = acc + (sa * sx_a * va + sb * sx_b * vb)`; every multiply and add is rounded on its own, so the bits are the same on
+every target. Several tokens (prefill) come in the lanes of `block_i8` (`type.bytes.24`) as for `type.bytes.33`: `k =
+sx.len() / (16 * nb)` tokens (at most 16), one lane a token with `cx` as long as `sx`, or three lanes a token (`3j..3j + 2`
+the digit planes of token `j`) with `cx` empty; `sx` and `cx` at `group * k + token`, `(r1 - r0) * k` floats pushed, element
+`row * k + token`, each the float that token alone gives. A trap unless `xt` is one token's one or three planes or the
+lanes of `k` tokens (`planes * k` lanes at most), `sx` is `16 * nb * k` long and `cx` as long as `sx` (one plane) or empty
+(three). *(ADR 1453)*
+
+```ail rules=type.bytes.54
+fn main()
+    # One Q6_K super-block: every 6-bit weight 33 (`q - 32` = 1), the sixteen scales 1, 2, ..., 16, `d` = 0.5.
+    mut blk := List[u8]()
+    for _i in 0..128
+        blk.push_u8(0x11)
+    for _i in 0..64
+        blk.push_u8(0xaa)
+    for g in 0..16
+        blk.push_u8(g + 1)
+    blk.push_f16_le(0.5)
+    w := bytes.from_list(blk)
+    xt := bytes.from_list([(2).to_u8() for _k in 0..256]).block_i8(256)
+    sx := [1.0 for _g in 0..16]
+    cx := [0.0 for _g in 0..16]
+    mut ys := List[float]()
+    # Each group's sum is 16 * 1 * 2 = 32; the terms are 0.5 * g * 32 for g = 1..16.
+    ys.rows_q6_k(w, xt, sx, cx, 1, 0, 1)
+    print(ys)                            # [2176.0]
 ```
 
 **type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
@@ -2742,8 +2802,10 @@ fn main()
 fn main()
     print("2.5E-3".to_float())   # 0.0025
     print("1e999".to_float())    # inf
-    print("+1".to_float())       # none
-    print(".5".to_float())       # none
+    print("+1".to_float())       # 1.0
+    print(".5".to_float())       # 0.5
+    print("1.".to_float())       # 1.0
+    print(".".to_float())        # none
 ```
 
 ```ail rules=type.num.9
@@ -2851,6 +2913,19 @@ fn main()
     print(1.0.erf())                # 0.8427007929497149
     print((-30.0).tanh())           # -1.0
     print((1.0 / 0.0).erf())        # 1.0
+```
+
+**type.num.22** — `a.mul_hi(b)` on `u64` values is the high 64 bits of the 128-bit product of `a` and `b`, read as unsigned
+numbers; the low 64 bits are `a.wrapping_mul(b)`. It never traps. It is one instruction on x86-64 (`mul`) and ARM64
+(`umulh`), so a multi-word product (64-bit limbs, Montgomery and Barrett reduction) needs no 32-bit splitting. It is
+defined on `u64` only: a signed high product would need its own name. *(ADR 1447)*
+
+```ail rules=type.num.22
+fn main()
+    big := 0.to_u64().wrapping_sub(1.to_u64())     # 2^64 - 1
+    print(big.mul_hi(big))                         # 18446744073709551614
+    print(big.wrapping_mul(big))                   # 1
+    print(4294967296.to_u64().mul_hi(4294967296.to_u64()))  # 1
 ```
 
 **type.num.17** — `int` integer math. `a.gcd(b)` is the greatest common

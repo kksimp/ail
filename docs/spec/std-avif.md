@@ -34,3 +34,36 @@ A derived image (a grid) has no `av1C` of its own; it takes the one of its first
 **std.avif.5** — `AvifError` has `kind` (`NotAvif`: no `ftyp` box naming `avif` or `avis`; `Truncated`: the data ends inside
 a box; `BadBox`: a box shorter than its header; `Unsupported`: a box of 4 GiB or more; `BadImage`: a required box or
 property is missing, or the size is not positive) and `why`. Nothing traps. *(ADR 1408)*
+
+## The AV1 bitstream: `std.image.av1`
+
+**std.avif.6** — *(experimental, internal)* `av1.parse(data bytes) Stream ! Av1Error` reads a low-overhead AV1 stream (OBUs with
+size fields, as an AVIF item holds them) up to the first picture: the sequence header (`Seq`), the header of the first intra frame
+(`Frame`: a key frame or an intra-only frame, from a `frame` OBU or a frame header OBU) and where its tile group lies in `data`
+(`tile_off`, `tile_len`). Written from the AV1 specification (5.3 OBUs, 5.5 sequence header, 5.9 frame header). `Av1Error` has `kind`
+(`Truncated`: the data ends inside an OBU or a header; `BadStream`: the forbidden bit is set, a frame comes before the sequence header,
+or there is no frame or tile data; `Unsupported`: an inter frame, `show_existing_frame`, a reserved profile) and `why`. It does not
+trap. It is the first part of the decoder of ADR 1433 and gives no pixels yet. The tests compare every header field with FFmpeg's
+`trace_headers` on nine streams written by libaom (4:2:0, 4:4:4, monochrome, 10-bit, tiles, lossless, quantiser matrices, a full
+sequence header). *(ADR 1433)*
+
+```ail rules=std.avif.6
+fn main()
+    _ := av1.parse(b"") else err
+        print(err.kind)
+        return
+```
+
+**std.avif.7** — *(experimental, internal)* The symbol decoder of the AV1 specification (8.2): `av1.symbols(data, off, size, update) Symbols`
+starts it on the `size` bytes at byte `off` of `data` (`init_symbol`; `update` is `not disable_cdf_update`), `s.symbol(mut cdf, at, n)`
+reads one of `n` symbols with the distribution held in `cdf[at..=at + n]` (`n + 1` entries as the spec's default tables have them, the last
+counting the decodes) and adapts it unless `update` is false, `s.bool()` reads one bit at probability one half and `s.literal(n)` reads `n`
+bits, most significant first. Bits past the end of the data read as zero, as the specification says. The tests decode 3,000 symbols from
+four default distributions, in both modes, from streams written by an encoder derived from the specification's decoding process
+(`tools/avif/symbol_fixtures.py`). *(ADR 1433)*
+
+```ail tool=run,FILE expect=89 rules=std.avif.7
+fn main()
+    mut s := av1.symbols(b"\x5a\x1c\xcf", 0, 3, true)
+    print(s.literal(8))
+```

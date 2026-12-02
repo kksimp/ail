@@ -37,6 +37,10 @@ fn bytesint_kind(name str) str?
 fn bytesint_read_name(name str) bool
     name == "uvarint" or bytesint_kind(name) != none
 
+## Whether `name` is an in-place store on a `List[u8]` (`set_u32_le`, type.bytes.53).
+fn is_byteset_name(name str) bool
+    name.starts_with("set_") and bytesint_kind(name.slice(4, name.len())) != none
+
 ## The width in bytes of kind `k`.
 fn bytesint_width(k str) int
     match k
@@ -54,8 +58,12 @@ fn bytesint_ty(k str) Ty
     Ty.Int
 
 ## The argument type the list method `name` takes when its elements are `e`:
-## a binary push's (type.bytes.17-18) on a `List[u8]`, else `int`.
-fn bytesint_want(name str, e Ty) Ty
+## a binary push's (type.bytes.17-18) on a `List[u8]`, the value (argument `argi` 1) of a `set_` (type.bytes.53), else `int`.
+fn bytesint_want(name str, e Ty, argi int) Ty
+    if e == Ty.Sized("u8") and name.starts_with("set_") and argi == 1
+        if k := bytesint_kind(name.slice(4, name.len()))
+            return bytesint_ty(k)
+        return Ty.Int
     if e != Ty.Sized("u8") or not name.starts_with("push_")
         return Ty.Int
     rest := name.slice(5, name.len())
@@ -196,25 +204,34 @@ fn Lower.bytesint_push(mut self, r Val, name str, vs List[Val], npos ast.Pos) Va
     k := bytesint_kind(rest) else return self.unsupported(npos, "`.{name}()` on `List[u8]`")
     if v.ty != bytesint_ty(k)
         return self.unsupported(npos, "`.{name}()` of a `{v.ty.name()}`")
+    self.bytesint_range(k, v, "type.bytes.17", npos)
+    addr := self.bytesint_room(r.id, bytesint_width(k))
+    self.bytesint_store(rest, k, addr, v)
+    unit
+
+## The test that the `int` `v` fits kind `k`, as `x.to_u16()` would (type.num.15); a wider kind has none.
+fn Lower.bytesint_range(mut self, k str, v Val, rule str, npos ast.Pos)
+    if v.ty != Ty.Int or bytesint_width(k) >= 8
+        return
+    code := self.konst(sized_code(k), Ty.Int)
+    self.sized_trap_unless(
+        self.op("ge", [v.id, self.konst(sized_lo(k), Ty.Int)], Ty.Bool),
+        rule,
+        "rt.sized_msg",
+        [v.id, code],
+        npos,
+    )
+    self.sized_trap_unless(
+        self.op("le", [v.id, self.konst(sized_hi(k), Ty.Int)], Ty.Bool),
+        rule,
+        "rt.sized_msg",
+        [v.id, code],
+        npos,
+    )
+
+## The store of `v` as the kind `k` of the method `rest` (`u32_le`) at `addr`: one store, a turn-around for `_be`.
+fn Lower.bytesint_store(mut self, rest str, k str, addr int, v Val)
     w := bytesint_width(k)
-    if v.ty == Ty.Int and w < 8
-        # The value must fit the width, as `x.to_u16()` would (type.num.15).
-        code := self.konst(sized_code(k), Ty.Int)
-        self.sized_trap_unless(
-            self.op("ge", [v.id, self.konst(sized_lo(k), Ty.Int)], Ty.Bool),
-            "type.bytes.17",
-            "rt.sized_msg",
-            [v.id, code],
-            npos,
-        )
-        self.sized_trap_unless(
-            self.op("le", [v.id, self.konst(sized_hi(k), Ty.Int)], Ty.Bool),
-            "type.bytes.17",
-            "rt.sized_msg",
-            [v.id, code],
-            npos,
-        )
-    addr := self.bytesint_room(r.id, w)
     big := rest.ends_with("_be")
     if k == "f32"
         # The `float` rounded to a single where it goes, then turned around in place.
@@ -222,7 +239,7 @@ fn Lower.bytesint_push(mut self, r Val, name str, vs List[Val], npos ast.Pos) Va
         if big
             bits := self.rawop("pload32", [addr], Ty.Int)
             self.rawop("pstore32", [addr, self.rawop("bswap32", [bits], Ty.Int)], Ty.Unit)
-        return unit
+        return
     mut x := if k == "f64" or k == "f16" then self.rawop("float_bits", [v.id], Ty.Int) else v.id
     if k == "f16"
         # Rounded once from the double, ties to even (type.bytes.21).
@@ -231,4 +248,18 @@ fn Lower.bytesint_push(mut self, r Val, name str, vs List[Val], npos ast.Pos) Va
         x = self.rawop("bswap{w * 8}", [x], Ty.Int)
     put := if w == 1 then "store8" else if w == 8 then "store64" else "pstore{w * 8}"
     self.rawop(put, [addr, x], Ty.Unit)
-    unit
+
+## `xs.set_u32_le(at, v)` and its kin (type.bytes.53): the store of `push_u32_le(v)` into the bytes of the list at `at`,
+## after the bounds test of a read (type.bytes.15); the list never grows.
+fn Lower.bytesint_set(mut self, r Val, name str, vs List[Val], npos ast.Pos) Val?
+    rest := name.slice(4, name.len())
+    k := bytesint_kind(rest) else return self.unsupported(npos, "`.{name}()` on `List[u8]`")
+    if vs.len() != 2 or vs[0].ty != Ty.Int or vs[1].ty != bytesint_ty(k)
+        return self.unsupported(npos, "`.{name}()` with these arguments")
+    self.bytesint_range(k, vs[1], "type.bytes.53", npos)
+    at := vs[0].id
+    self.bytesint_test(self.op("len", [r.id], Ty.Int), at, bytesint_width(k), npos)
+    p := self.rawop("list_addr", [r.id], Ty.Int)
+    data := self.rawop("load64", [self.op("add", [p, self.konst(16, Ty.Int)], Ty.Int)], Ty.Int)
+    self.bytesint_store(rest, k, self.op("add", [data, at], Ty.Int), vs[1])
+    Val(id: -1, ty: Ty.Unit)

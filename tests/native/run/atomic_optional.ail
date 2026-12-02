@@ -1,0 +1,51 @@
+# native.subset.1, conc.atomic.3: `Atomic[int]?` and `Atomic[bool]?` as fields, parameters and locals.
+struct Gate
+    count Atomic[int]?
+    open Atomic[bool]? = none
+    name str
+
+fn bump(a Atomic[int]?) int
+    c := a else return -1
+    c.add(1)
+
+fn hit(g Gate, n int)
+    for _ in 0..n
+        if c := g.count
+            c.add(1)
+
+fn has_flag(g Gate) bool
+    _ := g.open else return false
+    true
+
+fn main() !
+    shared := Atomic(0)
+    g := Gate(count: shared, name: "g")
+    off := Gate(count: none, name: "off")
+    print(bump(g.count))
+    print(bump(off.count))
+    print(bump(none))
+    print(has_flag(g))
+    flag := Atomic[bool](false)
+    h := Gate(count: none, open: flag, name: "h")
+    if f := h.open
+        f.store(true)
+    print(flag.load())
+    print(has_flag(h))
+    t1 := spawn hit(g, 10000)
+    t2 := spawn hit(g, 10000)
+    t1.wait()?
+    t2.wait()?
+    print(shared.load())
+    # The optional keeps its atomic alive through collections.
+    mut keep := List[Gate]()
+    for i in 0..200
+        keep.push(Gate(count: Atomic(i), name: "n{i}"))
+    mut junk := 0
+    for i in 0..20000
+        junk += "x{i}".len()
+    mut sum := 0
+    for k in keep
+        if c := k.count
+            sum += c.load()
+    print(sum)
+    print(junk > 0)

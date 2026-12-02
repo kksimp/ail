@@ -16,6 +16,9 @@ ERRV := 12
 ## word per thread slot.
 ERR_TAG := 67
 P_ERRT := 13312
+## The number of thread slots whose pending failure is not 0, kept once threads run (one word of the
+## pool block, after `P_ERRT`'s): 0 lets a call site skip `failed`'s stack-range lookup (#1975).
+P_ERRN := 13832
 
 ## Where the pending failure's words are: 0 the display text, 1 the error
 ## value, 2 the trace. The main thread keeps them in the global slots; a
@@ -31,6 +34,16 @@ fn err_addr(k int) int
     if k == 1
         return global(ERRV)
     global(TRACE)
+
+## Store `v` in the failure text slot at `a`, keeping `P_ERRN` right: the one writer of that slot.
+fn err_put(a int, v int)
+    if load64(global(MULTI)) != 0
+        old := load64(a)
+        if old == 0 and v != 0
+            atomic_add(load64(global(TASKS)) + P_ERRN, 1)
+        elif old != 0 and v == 0
+            atomic_add(load64(global(TASKS)) + P_ERRN, -1)
+    store64(a, v)
 
 ## The address of this thread's pending error tag.
 fn err_tag_addr() int
@@ -122,7 +135,7 @@ fn unboxf(p int) float
 
 ## Fail with `msg` (the error's display text); `at` is the first trace line.
 fn err_set(msg str, at str)
-    store64(err_addr(0), str_addr(msg))
+    err_put(err_addr(0), str_addr(msg))
     store64(err_tag_addr(), 0)
     xs := list_new(8)
     list_push(xs, list_addr(list_new(8)))
@@ -154,7 +167,7 @@ fn err_value(v int)
 ## Handle the failure: the error value, and the slot is clear.
 fn err_take_value() int
     v := load64(err_addr(1))
-    store64(err_addr(0), 0)
+    err_put(err_addr(0), 0)
     store64(err_addr(1), 0)
     v
 
@@ -175,13 +188,17 @@ fn failed() bool
 fn failed_st() bool
     load64(global(ERR)) != 0
 
+## Whether any thread slot holds a failure, once threads run: false lets the call site skip `failed`.
+fn failed_any() bool
+    load64(load64(global(TASKS)) + P_ERRN) != 0
+
 fn multi_on() int
     load64(global(MULTI))
 
 ## Handle the failure: the error's display text, and the slot is clear.
 fn err_take() str
     p := load64(err_addr(0))
-    store64(err_addr(0), 0)
+    err_put(err_addr(0), 0)
     store64(err_addr(1), 0)
     str_at(p)
 
@@ -192,18 +209,18 @@ fn err_box() int
     store64(b + 8, load64(err_addr(1)))
     store64(b + 16, load64(err_addr(2)))
     store64(b + 24, load64(err_tag_addr()))
-    store64(err_addr(0), 0)
+    err_put(err_addr(0), 0)
     store64(err_addr(1), 0)
     b
 
 fn err_restore(b int)
-    store64(err_addr(0), load64(b))
+    err_put(err_addr(0), load64(b))
     store64(err_addr(1), load64(b + 8))
     store64(err_addr(2), load64(b + 16))
     store64(err_tag_addr(), load64(b + 24))
 
 fn err_clear()
-    store64(err_addr(0), 0)
+    err_put(err_addr(0), 0)
     store64(err_addr(1), 0)
 
 ## The entry's last step: a failure that reached `main` is reported

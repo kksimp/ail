@@ -1,11 +1,16 @@
-## std.gpu.45-48: a decode token on the device (`upload_qmat`, `upload_f32`, `open_decoder`, `step`, `read_logits`) on a
+## std.gpu.45-48, 51: a decode token and a prefill batch on the device (`upload_qmat`, `upload_f32`, `open_decoder`, `step`, `read_logits`) on a
 ## one-layer model. Prints `gpu token ok` on every host: where there is no Metal it stops there. The bits against the CPU
 ## are checked by `tools/gpu/layer/run.sh decoder` (std.gpu.49).
 use std.gpu
+use std.gpu.quant
 use std.gpu.token
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
+        print("gpu token ok")
+        return
+    # Metal only: a Vulkan device (Linux, Windows) stops here too
+    if dev.vulkan()
         print("gpu token ok")
         return
     cfg := token.TokenCfg(
@@ -53,4 +58,178 @@ fn main() ! gpu.GpuError
     t := d.step([0.5 for _i in 0..64], 0)?
     assert(t >= 0 and t < 100, "step returns a token of the vocabulary")
     assert(d.read_logits()?.len() == 100, "read_logits gives vocab logits")
+    # std.gpu.51: two more tokens in one prefill batch, a chosen token after each
+    mut pf := token.open_prefiller(d, 4)?
+    ts := pf.run([[0.25 for _i in 0..64], [0.75 for _i in 0..64]], 1, true)?
+    assert(
+        ts.len() == 2 and ts.all(|v| v >= 0 and v < 100),
+        "prefill returns a token of the vocabulary per position",
+    )
+    # std.gpu.52: the float product alone (`gemv_u4f_*`): 8 rows of one group of 64, every weight 1, scale 1.0, bias 0, x all 1,
+    # so every output is 64, and 65 with a residual of 1
+    pw := dev.upload(bytes.from_list([0x11.to_u8() for _i in 0..8 * 32]))?
+    psc := dev.upload(bytes.from_list([
+        if i % 2 == 1 then 0x3C.to_u8() else 0.to_u8()
+        for i in 0..16
+    ]))?
+    pbi := dev.upload(bytes.from_list([0.to_u8() for _i in 0..16]))?
+    px := dev.buffer(4 * 64)?
+    px.write_f32([1.0 for _i in 0..64])
+    pres := dev.buffer(4 * 8)?
+    pres.write_f32([1.0 for _i in 0..8])
+    pout := dev.buffer(4 * 8)?
+    pgv := quant.gemv_u4f_pipeline(dev)?
+    dev.run_all([quant.gemv_u4f_job(pgv, pw, px, psc, pbi, pres, pout, 8, 1, 32, 32, 0, false)])?
+    assert(pout.read_f32(8) == [64.0 for _i in 0..8], "gemv_u4f: every row is 64")
+    pf2 := quant.gemv_u4f_pipeline_with(dev, 2, 4, 1)?
+    dev.run_all([quant.gemv_u4f_job_sized(
+        pf2,
+        pw,
+        px,
+        psc,
+        pbi,
+        pres,
+        pout,
+        8,
+        1,
+        32,
+        32,
+        0,
+        true,
+        8,
+        128,
+    )])?
+    assert(
+        pout.read_f32(8) == [65.0 for _i in 0..8],
+        "gemv_u4f with a residual and another shape: 65",
+    )
+    pf3 := quant.gemv_entry_pipeline(dev, "gemv_u4f", 4, 2, 1)?
+    dev.run_all([quant.gemv_u4f_job_sized(
+        pf3,
+        pw,
+        px,
+        psc,
+        pbi,
+        pres,
+        pout,
+        8,
+        1,
+        32,
+        32,
+        0,
+        false,
+        8,
+        64,
+    )])?
+    assert(pout.read_f32(8) == [64.0 for _i in 0..8], "gemv_entry_pipeline names the kernel")
+    assert(d.read_debug("x")?.len() == 64, "read_debug reads the hidden state")
+    prof := d.profile(1, 1)?
+    assert(prof.len() == 15 and prof[14].0 == "argmax", "profile times the layer and head jobs")
+    # std.gpu.52: the fast float mode (`planes` 0) on the same weights
+    cfg0 := token.TokenCfg(
+        dim: cfg.dim,
+        nh: cfg.nh,
+        nkv: cfg.nkv,
+        hd: cfg.hd,
+        ffn: cfg.ffn,
+        layers: cfg.layers,
+        vocab: cfg.vocab,
+        group: cfg.group,
+        maxn: cfg.maxn,
+        planes: 0,
+        sfmt: cfg.sfmt,
+        eps: cfg.eps,
+        theta: cfg.theta,
+        mid: cfg.mid,
+    )
+    d0 := token.open_decoder(
+        dev,
+        cfg0,
+        [layer],
+        token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        qm(100, 64, false)?,
+    )?
+    t0 := d0.step([0.5 for _i in 0..64], 0)?
+    assert(t0 >= 0 and t0 < 100, "the float mode returns a token of the vocabulary")
+    mut pf0 := token.open_prefiller(d0, 4)?
+    assert(pf0.run([[0.25 for _i in 0..64]], 1, true)?.len() == 1, "the float mode's prefill runs")
+    # std.gpu.52: the half-precision activations (`planes` -1, a group of 64)
+    cfgh := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 1,
+        vocab: 100,
+        group: 64,
+        maxn: 64,
+        planes: -1,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    parth := |rows int, cols int, bias bool| token.QPart(
+        rows: rows,
+        w: bytes.from_list([(i * 37 % 256).to_u8() for i in 0..rows * cols / 2]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x20.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bi: bytes.from_list([0.to_u8() for _i in 0..rows * cols / 64 * 2]),
+        bias: if bias then [0.0 for _r in 0..rows] else [],
+    )
+    qmh := |rows int, cols int, bias bool| token.upload_qmat(dev, cols, [parth(rows, cols, bias)])
+    layerh := token.TokenLayer(
+        qkv: qmh(128, 64, true)?,
+        o: qmh(64, 64, false)?,
+        gu: qmh(256, 64, false)?,
+        down: qmh(64, 128, false)?,
+        ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+    )
+    dh := token.open_decoder(
+        dev,
+        cfgh,
+        [layerh],
+        token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        qmh(100, 64, false)?,
+    )?
+    th := dh.step([0.5 for _i in 0..64], 0)?
+    assert(th >= 0 and th < 100, "the half-activation mode returns a token of the vocabulary")
+    # std.gpu.50: the attention sum with 128-bit loads and the register argmax give the bits and token of the plain ones, and
+    # `step`'s one-job attention numbers within the float mode's error, at every length of the cache
+    plain := token.STEP_DEFAULT - token.STEP_ATTN1 - token.STEP_ASUM4 - token.STEP_ARGMAX
+    for p in 1..60
+        xp := [((p * 7 + k * 13) % 17).to_float() / 8.0 - 1.0 for k in 0..64]
+        ta := dh.step_with(xp, p, plain)?
+        la := dh.read_logits()?
+        tb := dh.step_with(xp, p, token.STEP_DEFAULT - token.STEP_ATTN1)?
+        lb := dh.read_logits()?
+        assert(
+            ta == tb and la.len() == lb.len(),
+            "the 128-bit attention sum and the argmax give the same token",
+        )
+        for i in 0..la.len()
+            # NaN matches NaN: the bits are the same, the comparison is not
+            assert(
+                la[i] == lb[i] or (la[i] != la[i] and lb[i] != lb[i]),
+                "the 128-bit attention sum gives the same bits",
+            )
+        tc := dh.step(xp, p)?
+        lc := dh.read_logits()?
+        mut big := 0.0
+        mut worst := 0.0
+        mut best := 0
+        for i in 0..la.len()
+            big = big.max(la[i].abs())
+            worst = worst.max((lc[i] - la[i]).abs())
+            if lc[i] > lc[best]
+                best = i
+        assert(tc == best, "the register argmax picks the first largest logit")
+        assert(
+            worst <= 0.01 * big + 0.000001,
+            "the one-job attention is within the float mode's error",
+        )
     print("gpu token ok")

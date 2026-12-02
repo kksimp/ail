@@ -1,0 +1,96 @@
+## The one-token form of `ys.rows_q4_k(w, xt, sx, cx, nb, r0, r1)` (type.bytes.33): the block sums and the fold of four rows
+## in one kernel (`rt.vec_rows4q_1`, `rt.vec_rows4q_3`), so no sums are stored between them, as `rows_u4i8` does for the
+## 4-bit rows (type.bytes.52). `xt` is one token: one plane (`block_i8(256 * nb)`, the activations themselves) or the
+## three digit planes as they are (`pa ++ pb ++ pc`, `3 * 256 * nb` bytes), whose sums are joined as `s0 + 256 * s1 +
+## 65536 * s2`. Each row adds its super-blocks in order as `acc = acc + sx * (d * sumi - dmin * summs)`, every multiply and
+## add on its own, so the bits are those of the two step path on every target.
+
+## Whether the fused Q4_K kernels are assembled on this target and CPU: where the fused `rows_u4i8` kernels are
+## (`rows4_ok`: x86-64 with AVX-VNNI, ARM64 with `sdot`; `AIL_ROWS4=0` turns both off) and `vec_rows4q_ok` says so.
+fn rows4q_ok() bool
+    rows4_ok() and vec_rows4q_ok() == 1
+
+## 1 where `rt.vec_rows4q_1` and `rt.vec_rows4q_3` are assembled; this body (0) is what other targets run.
+fn vec_rows4q_ok() int
+    0
+
+## Whether `xt` is the three raw digit planes of one token for rows of `nb` Q4_K super-blocks.
+fn rows_q4k_raw3(xt str, nb int) bool
+    load64(str_addr(xt)) == 768 * nb
+
+## Rows `r0..r1` of the Q4_K matrix `w` (from byte `wo`, `nb` super-blocks a row) against one token `xt` (one plane, or the
+## three raw planes), `sx` one number a super-block; `ys` has room for `r1 - r0` more. Four rows at a time in the fused
+## kernel where it is assembled, the rest by `rows4q_def`.
+fn rows_q4k_one(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 int, r1 int)
+    planes := if rows_q4k_raw3(xt, nb) then 3 else 1
+    rows := r1 - r0
+    rb := 144 * nb
+    blk := alloc_raw(80, KIND_ATOMIC)
+    yq := list_addr(ys)
+    store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+    store64(blk + 8, str_addr(xt) + 16)
+    store64(blk + 24, nb)
+    store64(blk + 32, load64(list_addr(sx) + 16))
+    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    store64(blk + 48, 256 * nb)
+    store64(blk + 56, rb)
+    mut done := 0
+    if rows >= 4 and rows4q_ok()
+        quads := rows / 4
+        # The kernel's scratch: the activation sums of each plane's sub-blocks (one word each), written by the kernel.
+        store64(blk + 64, alloc_raw(16 * nb * planes + 64, KIND_ATOMIC))
+        store64(blk + 16, quads)
+        if planes == 3
+            vec_rows4q_3(blk)
+        else
+            vec_rows4q_1(blk)
+        done = 4 * quads
+    if done < rows
+        store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
+        store64(blk + 40, load64(yq + 16) + 8 * (load64(yq) + done))
+        store64(blk + 16, rows - done)
+        rows4q_def(blk, planes)
+    store64(yq, load64(yq) + rows)
+
+## The fused kernels (assembled on x86-64 and ARM64, compiler/x64/kernels_rows4q.ail and compiler/a64/kernels_rows4q.ail;
+## these bodies are their definitions). The words of `blk`: 0 the weights of the first row, 8 the activations (plane `p`
+## at `+ p * blk[48]`), 16 the groups of four rows (for `rows4q_def`, the rows), 24 `nb`, 32 `sx`, 40 the doubles out,
+## 48 the columns (`256 * nb`), 56 the bytes of a row (`144 * nb`), 64 the kernel's scratch. Rows are stored in order, one
+## double each.
+fn vec_rows4q_1(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q_def(blk, 1)
+
+fn vec_rows4q_3(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q_def(blk, 3)
+
+## `blk[16]` rows from `blk[0]`, each by `bq_run_at` a plane (the sums of `sums_q4_k`, type.bytes.25) and the fold.
+fn rows4q_def(blk int, planes int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    cols := load64(blk + 48)
+    rb := load64(blk + 56)
+    sums := alloc_raw(48 * nb, KIND_ATOMIC)
+    for _r in 0..load64(blk + 16)
+        for p in 0..planes
+            bq_run_at(2, w, x + p * cols, nb, sums + 16 * nb * p)
+        mut acc := 0.0
+        for sb in 0..nb
+            mut si := 0
+            mut sm := 0
+            mut m := 1
+            for p in 0..planes
+                si += m * load64(sums + 16 * (nb * p + sb))
+                sm += m * load64(sums + 16 * (nb * p + sb) + 8)
+                m *= 256
+            bp := w + 144 * sb
+            acc = acc
+                + loadf(sxd + 8 * sb)
+                    * (rows_f16(bp) * si.to_float() - rows_f16(bp + 2) * sm.to_float())
+        storef(out, acc)
+        out += 8
+        w += rb

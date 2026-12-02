@@ -2,7 +2,7 @@
 # The Mac gate in one command, printing only what failed (ADR 0842).
 #   tools/gate/mac-gate.sh [SUITE...]    from the repository root, on the branch under test
 #   tools/gate/mac-gate.sh --changed [BASE]  partial gate: only the suites tools/gate/changed-suites.sh names for the diff against
-#                                        BASE (default origin/main); FULL (any compiler, runtime, tools or unknown path) runs everything.
+#                                        BASE (default origin/main); FULL (the gate, seed or entry points, or an unlisted path) runs everything.
 #                                        The verdict says PARTIAL. Not for a seed, a tag or the release gate (ADR 0925).
 #   tools/gate/mac-gate.sh --failed      only the suites that were red in the last run (their gate_*.rc files); for a
 #                                        fix that touches nothing but what those suites read. The release gate is a full run.

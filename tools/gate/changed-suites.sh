@@ -1,33 +1,47 @@
 #!/usr/bin/env bash
-# The suites the Mac gate must run for a diff (partial gate). Conservative: anything not listed here is a FULL gate.
-#   tools/gate/changed-suites.sh [BASE]   prints `FULL` or the suite names (shards as in suites.txt), one line
-# The cloud Linux gate runs everything on every chain; the Mac only has to add what is Mac-specific or reads the changed paths.
-# Classes, from the changed paths (git diff BASE...HEAD, default origin/main):
-#   docs     docs/**, *.md, llms*.txt, CHANGELOG                  -> docs api_card spec
-#   data     corpus/**, examples/**, tests/cases/**, tests/corpus  -> examples corpus corpus_sets cases mistakes
-#   std      std/** (plus docs/data)                               -> the above plus std native_matrix native_misc nativex agent_tools apicontract
-#   anything else (compiler/, rt, a64, tools/, ail, SEED_TAG, tests/native, unknown) -> FULL
-# The full gate stays the release rule (ADR 0925) and the Mac gate before every seed and the 0.3 tag; run it nightly otherwise.
+# The suites a partial (lazy) gate must run for a diff: daytime chain gates run only these, the full gate runs nightly and
+# before every seed and tag (ADR 0925).
+#   tools/gate/changed-suites.sh [BASE]   prints `FULL` or the suite names (shards as in suites.txt, plus selfhost1), one line
+# Every changed path adds the suites that read it (git diff BASE...HEAD, default origin/main); docs and fmt always run.
+# FULL only for what every suite depends on: the gate itself, the seed and entry points, and paths not listed below.
 base=${1:-origin/main}
 files=$(git diff --name-only "$base"...HEAD 2>/dev/null) || { echo FULL; exit 0; }
-[ -n "$files" ] || { echo "docs"; exit 0; }
-cls=0 # 1 docs, 2 data, 3 std
+want="docs|api_card|fmt"
+extra=""
+add() { want="$want|$1"; }
 while IFS= read -r f; do
   case "$f" in
-    docs/* | *.md | llms*.txt) c=1 ;;
-    corpus/* | examples/* | tests/cases/* | tests/corpus/*) c=2 ;;
-    std/*) c=3 ;;
+    "") ;;
+    tools/gate/* | SEED_TAG | ail | ail.ps1 | tools/release/* | tools/self-host/* | compiler/main.ail) echo FULL; exit 0 ;;
+    docs/spec/*) add 'spec' ;;
+    docs/* | *.md | llms*.txt | LICENSE | NOTICE) ;;
+    corpus/* | tests/corpus/*) add 'corpus|corpus_sets' ;;
+    examples/*) add 'examples' ;;
+    tests/cases/*) add 'cases' ;;
+    tests/native/*) add 'nativex|native_misc'; extra=selfhost1 ;;
+    tests/golden/*) add 'golden' ;;
+    tests/*) add 'cases|misc' ;;
+    std/gpu/*) add 'std|cases|spec' ;;
+    std/net/* | std/tls/* | std/crypto/*) add 'std|cases|spec|net|crypto|cert' ;;
+    std/*) add 'std|cases|spec|native_matrix|agent_tools|apicontract' ;;
+    compiler/rt/* | compiler/mir/* | compiler/x64/* | compiler/a64/* | compiler/codegen/*)
+      add 'nativex|native_misc|native_matrix|cases|spec|std|examples|golden|stress|asm|limits|globals|ffi_abi|pe|sched|net|crypto'
+      extra=selfhost1 ;;
+    compiler/check/* | compiler/parse/* | compiler/load/* | compiler/syntax/*)
+      add 'cases|spec|checkbench|check_tests|mistakes|golden|examples|explain|fix|checkfuzz|contracts'; extra=selfhost1 ;;
+    compiler/fmt/*) add 'golden|cases'; extra=selfhost1 ;;
+    compiler/explain/*) add 'explain|golden'; extra=selfhost1 ;;
+    compiler/*) add 'cases|spec|golden|examples|cli|misc|agent_tools|api_queries|edit|diff|try'; extra=selfhost1 ;;
+    tools/gpu/* | tools/perfbench/* | tools/bench/* | tools/tokbench/* | tools/native/*) add 'misc' ;;
+    tools/native-tls/*) add 'crypto|net|cert' ;;
+    tools/corpus/*) add 'corpus|corpus_sets' ;;
+    tools/fuzz/*) add 'toolfuzz|checkfuzz' ;;
+    tools/*) add 'misc|docs' ;;
     *) echo FULL; exit 0 ;;
   esac
-  [ "$c" -gt "$cls" ] && cls=$c
 done <<EOF2
 $files
 EOF2
 # Suite names are the exact lines of suites.txt, so shards (cases@0/4) are kept whole.
-pick() { grep -v '^#' tools/gate/suites.txt | grep -E "^($1)(@|$)" | tr '\n' ' '; }
-case $cls in
-  1) pick 'docs|api_card|spec' ;;
-  2) pick 'docs|api_card|spec|examples|corpus|corpus_sets|cases|mistakes' ;;
-  3) pick 'docs|api_card|spec|examples|corpus|corpus_sets|cases|mistakes|std|native_matrix|native_misc|nativex|agent_tools|apicontract' ;;
-esac
-echo
+sel=$(grep -v '^#' tools/gate/suites.txt | grep -E "^($want)(@|$)" | tr '\n' ' ')
+echo "$sel$extra"
