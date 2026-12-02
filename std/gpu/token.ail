@@ -311,10 +311,15 @@ fn gemv_pipelines(dev gpu.Device, cfg TokenCfg) List[gpu.Pipeline] ! gpu.GpuErro
 
 ## The shape of the stream form (`quant.gemv_s_pipeline`: bytes a load, rows a SIMD group, SIMD groups a threadgroup, SIMD
 ## groups splitting a row) of a product class (as `gemv_shape`), from tools/gpu/layer/streambench.ail on the M2 (issue 2099).
+## Cold, against `gemv_u4h` in its shapes: head 93.0 GB/s (77.9), gate and up 79.3 (67.7), down 78.1 (63.2), q, k and v 61.0 (39.4).
 fn stream_shape(kind int) List[int]
+    if kind == 0
+        return [8, 1, 8, 1]
+    if kind == 1
+        return [4, 4, 8, 1]
     if kind == 2
-        return [16, 2, 8, 4]
-    [8, 4, 4, 1]
+        return [16, 2, 8, 8]
+    [8, 4, 4, 4]
 
 ## (rows a SIMD group, SIMD groups a threadgroup) of a product class: 0 the q, k, v and o products, 1 the stacked gate and up, 2 the
 ## down product, 3 the head; the best of the sweeps of tools/gpu/layer/gemvbench.ail on the M2 (f32 activations) and of
