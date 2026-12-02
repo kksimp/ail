@@ -1,5 +1,6 @@
 // Runs every kernel of msl/ops32.h as C++ and compares it with the f32 profile's CPU expressions (std.gpu.25), and checks
 // exp32's accuracy against libm. Exit status 1 on any difference.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -156,6 +157,25 @@ static void test_argmax(int n, bool ties) {
     int best = 0; for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
     same("argmax", 0, (float)o, (float)best);
 }
+// A batched head: `ntok` tokens' rows cut into slices, each slice's candidate merged, equal to the first largest of the whole row.
+static void test_argmax_slices(int ntok, int vocab, int slice_rows, bool ties) {
+    auto x = vec(ntok * vocab, 10.f);
+    if (ties) for (int t = 0; t < ntok; t++) { x[t * vocab + vocab / 3] = 50.f; x[t * vocab + vocab - 1] = 50.f; x[t * vocab + slice_rows] = 50.f; }
+    int ns = (vocab + slice_rows - 1) / slice_rows;
+    std::vector<float> cand(2 * ntok * ns); std::vector<float> sl;
+    for (int s = 0; s < ns; s++) {
+        int r0 = s * slice_rows, rn = std::min(slice_rows, vocab - r0);
+        sl.assign(ntok * rn, 0.f);
+        for (int t = 0; t < ntok; t++) for (int j = 0; j < rn; j++) sl[t * rn + j] = x[t * vocab + r0 + j];
+        dispatch(256 * ntok, 256, [&](uint i, uint l, uint g) { argmax_part_f32(sl.data(), cand.data(), rn, r0, s, ns, i, l, g); });
+    }
+    std::vector<int> out(ntok, -1);
+    dispatch(ntok, 1, [&](uint i, uint l, uint g) { argmax_merge_f32(cand.data(), out.data(), ns, ntok, i, l, g); });
+    for (int t = 0; t < ntok; t++) {
+        int best = 0; for (int j = 1; j < vocab; j++) if (x[t * vocab + j] > x[t * vocab + best]) best = j;
+        same("argmax_slices", t, (float)out[t], (float)best);
+    }
+}
 static void test_fold(int mode, int rows, int groups, int tw) {
     int planes = (mode == 0 || mode == 2) ? 3 : (mode == 4 ? 2 : 1), pstride = rows * groups * tw;
     std::vector<int> sums(planes * pstride); for (int i = 0; i < planes * pstride; i++) sums[i] = (int)(rng() % 400001) - 200000 + (i < pstride ? (int)(rng() % 3000000) : 0);
@@ -183,6 +203,7 @@ int main() {
     for (int n : {1, 2, 15, 16, 17, 33, 70}) { test_attn(4, 2, 16, n); test_attn(2, 1, 40, n); test_attn(4, 2, 12, n); }
     test_attn(6, 2, 128, 200); test_attn(2, 1, 16, 1000); test_attn(2, 1, 16, 4100); test_attn(1, 1, 16, 64); test_attn(1, 1, 16, 65);
     for (int n : {1, 5, 255, 256, 257, 1000, 30000}) { test_argmax(n, false); test_argmax(n, true); }
+    for (int ties = 0; ties < 2; ties++) { test_argmax_slices(1, 300, 300, ties); test_argmax_slices(3, 300, 64, ties); test_argmax_slices(5, 1000, 256, ties); test_argmax_slices(16, 5000, 512, ties); test_argmax_slices(2, 70000, 17920, ties); }
     for (int mode = 0; mode < 5; mode++) { test_fold(mode, 9, 12, 1); test_fold(mode, 5, 48, 4); test_fold(mode, 3, 7, 8); test_fold(mode, 2, 1, 1); test_fold(mode, 2, 33, 2); test_fold(mode, 2, 130, 1); test_fold(mode, 1, 300, 1); }
     printf("%ld checks, %ld failures\n", checks, fails);
     return fails != 0;

@@ -2168,6 +2168,7 @@ static class Program
         {
             var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
             bool first = true;
+            long viewSeq = 0;
             string line;
             while ((line = input.ReadLine()) != null)
             {
@@ -2236,7 +2237,15 @@ static class Program
                 object zobj = Json.Get(obj, "size");
                 int zw = (int)Json.Num(Json.Get(zobj, "w")), zh = (int)Json.Num(Json.Get(zobj, "h"));
                 Node tree = Node.Decode(Json.Get(obj, "tree"));
-                form.BeginInvoke((Action)delegate { form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : "AIL", focus, tree, hover, edge); });
+                viewSeq++;
+                long seq = viewSeq;
+                form.BeginInvoke((Action)delegate
+                {
+                    form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : "AIL", focus, tree, hover, edge);
+                    // std.app.40: paint what changed now, then tell the app which view line is on screen.
+                    form.Update();
+                    Outbox.Send("presented", "frame", seq, "at", System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                });
             }
             form.BeginInvoke((Action)delegate { Application.Exit(); });
         });

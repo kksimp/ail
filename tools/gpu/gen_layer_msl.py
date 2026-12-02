@@ -27,7 +27,9 @@ def read(name, seen):
 
 seen32 = set()
 src32 = read("ops32.h", seen32) + "\n" + read("layer32.h", seen32)
-lit32 = src32.replace("\\", "\\\\").replace('"', '\\"').replace("{", "\\{").replace("\n", "\\n")
+# The SIMD-group product (std.gpu.21) is in the token's library only.
+src32s = src32 + "\n" + read("prod32s.h", set(seen32))
+lit32 = src32s.replace("\\", "\\\\").replace('"', '\\"').replace("{", "\\{").replace("\n", "\\n")
 tail += 'LAYER32_MSL := "' + lit32 + '"\n'
 srcp = src32 + "\n" + (root / "tools/gpu/msl/prefill32.h").read_text()
 litp = srcp.replace("\\", "\\\\").replace('"', '\\"').replace("{", "\\{").replace("\n", "\\n")

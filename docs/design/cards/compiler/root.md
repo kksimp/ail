@@ -88,6 +88,7 @@ fn tree_stamp(tag str, root str) str [fs io]
 fn stamp_tree(mut lines List[str], tag str, root str, depth int) [fs io mutates]
 fn sched_points() bool [env]
 fn exe_ext(target str) str
+fn build_knobs() str [env]
 fn cache_key(file str, target str, ms str, mb str, attach bool) str [env fs io]
 fn own_build() str [env fs io]
 fn cache_touch(exe str) bool [clock fs io]
@@ -103,4 +104,4 @@ fn api_syntax(rest List[str]) [clock env fs io proc]
 fn api_cmd(rest List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1775); dropped: private items, doc comments
+trimmed to fit 2000 tokens (~1786); dropped: private items, doc comments

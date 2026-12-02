@@ -1,5 +1,7 @@
 ## std.net.77 (#1747): connect_within, connect_tls_within and websocket.connect_within take a connect
 ## timeout in milliseconds.
+## A refused connect is reported at once on Linux and macOS; Windows sends the SYN again after the
+## reset and reports the refusal after about 2 seconds, so the closed-port cases allow 5 seconds.
 use std.net
 use std.net.websocket
 
@@ -9,19 +11,19 @@ fn serve(l net.Listener) !
     c.close()
 
 fn plain(port int) str
-    c := net.connect_within("127.0.0.1", port, 500) else err
+    c := net.connect_within("127.0.0.1", port, 5000) else err
         return "refused: {err.kind}"
     c.close()
     "connected"
 
 fn tls(port int) str
-    c := net.connect_tls_within("127.0.0.1", port, 500) else err
+    c := net.connect_tls_within("127.0.0.1", port, 5000) else err
         return "tls refused: {err.kind}"
     c.close()
     "connected"
 
 fn ws(port int) str
-    mut w := websocket.connect_within("ws://127.0.0.1:{port}/", 500) else err
+    mut w := websocket.connect_within("ws://127.0.0.1:{port}/", 5000) else err
         return "ws refused: {err.kind}"
     w.close(1000, "")
     "connected"
