@@ -771,18 +771,20 @@ pub STEP_STREAM := 512
 ## activations, positions below 2048, Metal): RoPE and the attention read the position from a buffer, so a token's jobs do not
 ## depend on its position; after committing a token `step_with` encodes the next one's buffer and keeps it for the next call with
 ## the same options, which then writes its inputs and commits at once. One buffer a token. The same bits as without it (ADR 1460).
+## A caller that changes the options keeps one encoded buffer for each value it used, until its next token with that value.
 pub STEP_AHEAD := 1024
 
 ## The options of `Decoder.step` (ADR 1456): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register, a head's attention in one job and the stream products (ADR 1459). M2, position
 ## 255, half activations, 25 interleaved steps: 14.28 ms median with none, 13.80 with the first two, 13.22 with four, 12.98 with
-## five, 11.64 with the six.
+## five, 11.64 with six, 11.23 with the seven.
 pub STEP_DEFAULT := STEP_BIG_CHUNKS
     + gpu.ENC_SPIN
     + STEP_ASUM4
     + STEP_ARGMAX
     + STEP_ATTN1
     + STEP_STREAM
+    + STEP_AHEAD
 
 ## `step` with the options `opts` (experimental, for tuning, ADR 1456): the `gpu.ENC_*` encodings of `Device.run_chunks_with` and
 ## the `STEP_*` options; 0 is the plan of two layers a buffer, encoded serially and waited. Every option but `gpu.ENC_NO_BARRIER`
