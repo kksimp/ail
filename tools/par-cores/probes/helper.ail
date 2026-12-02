@@ -1,6 +1,6 @@
 # A helper beside the main loop (conc.par.28): the main loop is decode.ail's (169 regions of 128 small tasks a token, 20
 # tokens); the helper is a task of regions of its own that runs until the main loop ends. Word 1 of the command line
-# is the mode: `alone` (no helper), `shared` (the helper starts in the default pool) or `spare` (after
+# is the mode (word 2 `compute`: the helper does arithmetic only): `alone` (no helper), `shared` (the helper starts in the default pool) or `spare` (after
 # `task.spare(true)`, in the spare pool). Prints the helper's regions done, then the main loop's milliseconds on
 # standard error. A helper on a spare unit slows the main loop least and still gets its rate (the issue #2092: 0.51
 # to 0.72 times the speed when it shares the main workers).
@@ -13,25 +13,33 @@ fn row_sum(t List[float], r int) float
         a += t[base + k]
     a
 
-fn helper(stop Atomic[bool]) int
+fn spin_sum(r int) float
+    mut a := 0.0
+    for k in 0..1024
+        a += ((r + k) % 13).to_float() * 0.5
+    a
+
+## `kind` 0: sums rows of a 64 KB table; 1: arithmetic only, no memory traffic (tells bandwidth contention from the rest).
+fn helper(stop Atomic[bool], kind int) int
     mut t := [0.5 for _ in 0..16 * 1024]
     mut out := [0.0 for _ in 0..16]
     mut done := 0
     while not stop.load()
         par for i in 0..16
-            out[i] = row_sum(t, i)
+            out[i] = if kind == 0 then row_sum(t, i) else spin_sum(i)
         done += 1
     done
 
 fn main() ! Trapped
     words := env.args()
     mode := if words.len() > 0 then words[0] else "alone"
+    kind := if words.len() > 1 and words[1] == "compute" then 1 else 0
     stop := Atomic(false)
     g := TaskGroup[int]()
     if mode == "spare"
         task.spare(true)
     if mode != "alone"
-        g.add(spawn helper(stop))
+        g.add(spawn helper(stop, kind))
     task.spare(false)
     rows := 128 * 64
     mut t := [0.25 for _ in 0..rows * 1024]

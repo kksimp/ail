@@ -31,7 +31,7 @@ for kv in sys.argv[4:]:
     k, v = kv.split("=", 1); env[k] = v
 ts, hs = [], []
 for _ in range(runs):
-    r = subprocess.run([exe, mode], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    r = subprocess.run([exe] + mode.split(","), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     m = [l for l in r.stderr.splitlines() if l.startswith("loop ms ")]
     ts.append(float(m[0].split()[2]) if m else -1)
     hs.append(int(r.stdout.split("helper regions")[1]) if "helper regions" in r.stdout else 0)
@@ -41,8 +41,11 @@ P
 }
 echo "=== helper beside the main loop (decode-shaped)"
 printf "%-26s" "alone";            ms "$W/helper" "$RUNS" alone
-printf "%-26s" "helper shared";     ms "$W/helper" "$RUNS" shared
-printf "%-26s" "helper spare qos17"; ms "$W/helper" "$RUNS" spare
-printf "%-26s" "helper spare qos9";  ms "$W/helper" "$RUNS" spare AIL_SPARE_QOS=9
-printf "%-26s" "helper spare qos25"; ms "$W/helper" "$RUNS" spare AIL_SPARE_QOS=25
+printf "%-26s" "shared";           ms "$W/helper" "$RUNS" shared
+printf "%-26s" "shared compute";   ms "$W/helper" "$RUNS" shared,compute
+for n in 1 2 4; do
+  printf "%-26s" "spare $n";         ms "$W/helper" "$RUNS" spare AIL_SPARE_THREADS=$n
+  printf "%-26s" "spare $n compute"; ms "$W/helper" "$RUNS" spare,compute AIL_SPARE_THREADS=$n
+done
+printf "%-26s" "spare 4 qos9";      ms "$W/helper" "$RUNS" spare AIL_SPARE_QOS=9
 echo DONE
