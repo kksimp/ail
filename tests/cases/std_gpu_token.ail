@@ -255,6 +255,17 @@ fn main() ! gpu.GpuError
                 la[i] == lb[i] or (la[i] != la[i] and lb[i] != lb[i]),
                 "STEP_AHEAD gives the bits without it",
             )
+        tc := dh.step_with(xp, p, token.STEP_DEFAULT - token.STEP_ATTN2)?
+        lc := dh.read_logits()?
+        mut big := 0.0
+        mut worst := 0.0
+        for i in 0..la.len()
+            big = big.max(la[i].abs())
+            worst = worst.max((lc[i] - la[i]).abs())
+        assert(
+            tc >= 0 and tc < 100 and worst <= 0.01 * big + 0.000001,
+            "the attention without the short-run shape is within the float mode's error",
+        )
     # std.gpu.50: a prepared buffer runs when committed
     pj := quant.gemv_u4f_job_sized(pf3, pw, px, psc, pbi, pres, pout, 8, 1, 32, 32, 0, true, 8, 64)
     pp := dev.prepare([[pj]], 0)?
