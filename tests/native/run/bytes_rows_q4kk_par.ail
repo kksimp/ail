@@ -1,0 +1,107 @@
+# type.bytes.33: `rows_q4_k` for 10 tokens (not a multiple of four, so `sx` is copied padded) from many `par` tasks at
+# once while other tasks allocate and set off collections: every task's rows are bit for bit the loop over `sums_q4_k`
+# (kksimp/ail#2116: the padded copy was named only by a pointer-free block, so a collection freed it under the fold).
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `rows` rows of `nb` Q4_K super-blocks: `d` and `dmin` from a pool of half-precision numbers, the rest from `gen`.
+fn q4k(mode int, rows int, nb int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    raw := gen(mode, rows * nb * 144, seed)
+    mut out := List[u8]()
+    for b in 0..rows * nb
+        out.push_f16_le(pool[(b * 7 + seed) % 10])
+        out.push_f16_le(pool[(b * 3 + seed + 4) % 10])
+        for j in 4..144
+            out.push_u8(raw.u8(144 * b + j))
+    bytes.from_list(out)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i].is_nan() and b[i].is_nan())
+            return false
+    true
+
+## The loop a caller writes without `rows_q4_k`: each token's sums by `sums_q4_k`, row `r` token `j` at `r * k + j`.
+fn reference(w bytes, xs List[bytes], sx List[float], nb int, r0 int, r1 int) List[float]
+    rb := 144 * nb
+    k := xs.len()
+    mut ys := List[float]()
+    mut s := List[int]()
+    for r in r0..r1
+        for j in 0..k
+            s.sums_q4_k(w[r * rb..(r + 1) * rb], xs[j])
+            mut acc := 0.0
+            for b in 0..nb
+                at := r * rb + 144 * b
+                acc += sx[b * k + j]
+                    * (w.f16_le(at) * s[2 * b].to_float() - w.f16_le(at + 2) * s[2 * b + 1].to_float())
+            ys.push(acc)
+    ys
+
+## Rows `r0..r1` by `rows_q4_k`, eight rows a call, or (`churn`) a pile of short-lived lists instead.
+fn work(w bytes, xt bytes, sx List[float], nb int, r0 int, r1 int, churn bool) List[float]
+    mut ys := List[float]()
+    if churn
+        mut keep := 0
+        for i in 0..400
+            junk := [(i * j).to_float() for j in 0..300]
+            keep += junk.len()
+        ys.push(keep.to_float())
+        return ys
+    mut a := r0
+    while a < r1
+        ys.rows_q4_k(w, xt, sx, [], nb, a, (a + 8).min(r1))
+        junk := [a.to_float() for _j in 0..200]
+        ys.push(junk[0])
+        _ := ys.pop()
+        a += 8
+    ys
+
+fn main()
+    k := 10
+    nb := 6
+    rows := 96
+    w := q4k(0, rows, nb, 11)
+    mut xs := List[bytes]()
+    mut acts := noise(0, 1)
+    for t in 0..k
+        p := noise(256 * nb, 100 + t)
+        xs.push(p)
+        acts = acts.concat(p)
+    xt := acts.block_i8(256 * nb)
+    sx := [((i * 13 + nb) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb * k]
+    want := reference(w, xs, sx, nb, 0, rows)
+    mut bad := 0
+    rounds := 300
+    for _r in 0..rounds
+        parts := [
+            work(w, xt, sx, nb, 16 * (j / 2), 16 * (j / 2) + 16, j % 2 == 1) par
+            for j in 0..12
+        ]
+        for j in 0..6
+            got := parts[2 * j]
+            if not same(got, want[16 * k * j..16 * k * (j + 1)])
+                bad += 1
+    print("{rounds} rounds of 6 tasks, {bad} with other sums")
