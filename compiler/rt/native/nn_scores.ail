@@ -19,3 +19,12 @@ fn vec_scores2h(blk int)
         vec_dot16hx2(p, q + t * step, r, hd, both)
         storef(oa + 8 * t, loadf(both) * scale)
         storef(ob + 8 * t, loadf(both + 8) * scale)
+
+## `rt.vec_mix16h2(blk)` (type.bytes.38): `rt.vec_mix16h` for two heads at once, each row of 16 halves widened once for both:
+## `oa[i] = oa[i] + vec_dot16h(a, q + 32 * i, 16)` and the same for `b` into `ob`, `i` below the rows. Assembled on ARM64
+## (compiler/a64/kernels_scores.ail); this body is its definition (and the x86-64 path, `vec_mix16h` a head).
+## The words of `blk`: 0 head `a`'s 16 weights, 8 head `b`'s, 16 the first row, 24 the rows (a multiple of 2, not 0), 32 and 40
+## the sums of `a` and `b` (a double a row, added to).
+fn vec_mix16h2(blk int)
+    vec_mix16h(load64(blk), load64(blk + 16), load64(blk + 24), load64(blk + 32))
+    vec_mix16h(load64(blk + 8), load64(blk + 16), load64(blk + 24), load64(blk + 40))

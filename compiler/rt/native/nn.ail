@@ -199,8 +199,18 @@ fn nn_mix_f16(out List[int], wt List[int], t0 int, wstride int, rep int, vc str,
     vd := str_addr(vc) + 16 + vb
     if vrow == 16 and hd >= 4
         body := hd / 4 * 4
+        blk := alloc(48, KIND_ATOMIC)
+        store64(blk + 16, vd)
+        store64(blk + 24, body)
         for j in 0..rep
-            vec_mix16h(wd + 8 * j * wstride, vd, body, d + 8 * j * hd)
+            if j % 2 == 0 and j + 1 < rep
+                store64(blk, wd + 8 * j * wstride)
+                store64(blk + 8, wd + 8 * (j + 1) * wstride)
+                store64(blk + 32, d + 8 * j * hd)
+                store64(blk + 40, d + 8 * (j + 1) * hd)
+                vec_mix16h2(blk)
+            elif j % 2 == 0
+                vec_mix16h(wd + 8 * j * wstride, vd, body, d + 8 * j * hd)
             for i in body..hd
                 storef(
                     d + 8 * (j * hd + i),
