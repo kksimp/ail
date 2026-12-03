@@ -53,6 +53,16 @@ pub struct QMat
     pub has_bias bool
     ## The parts of a matrix in GGUF K-quant formats (`upload_kmat`); empty for MLX's 4-bit format (`w`, `sc`, `bi`).
     pub kparts List[KBuf] = []
+    ## The parts of a stacked MLX matrix each in buffers of its own (`upload_qmat_parts_at`, std.gpu.54): one product a part;
+    ## empty when `w`, `sc` and `bi` hold every row.
+    pub mparts List[MBuf] = []
+
+## A part of a stacked MLX matrix on the device: its rows, weights, scales and biases (std.gpu.54).
+pub struct MBuf
+    pub rows int
+    pub w gpu.Buffer
+    pub sc gpu.Buffer
+    pub bi gpu.Buffer
 
 ## A part of a matrix in a GGUF K-quant format (std.gpu.53): `fmt` 4 (Q4_K) or 6 (Q6_K), `rows` rows of `cols / 256`
 ## blocks as the file stores them, and the bias of its outputs (empty for none).
@@ -248,6 +258,46 @@ pub fn upload_qmat_at(dev gpu.Device, file bytes, cols int, parts List[QSpan]) Q
         has_bias: any_bias(biases),
     )
 
+## `upload_qmat_at` with no copy of a stacked matrix either (std.gpu.54): every part is its own `map_range` buffers, and the
+## float modes run one product a part, each writing its rows (one dispatch more a part a token than the joined matrix; for
+## a model whose copy would not fit memory well). Each part but the last has a multiple of 64 rows.
+pub fn upload_qmat_parts_at(
+    dev gpu.Device,
+    file bytes,
+    cols int,
+    parts List[QSpan],
+) QMat ! gpu.GpuError
+    if parts.len() == 1
+        return upload_qmat_at(dev, file, cols, parts)
+    mut rows := 0
+    mut ms := List[MBuf]()
+    for i in 0..parts.len()
+        p := parts[i]
+        assert(p.w.len == p.rows * cols / 2, "std.gpu.54: half a byte a weight")
+        assert(
+            i == parts.len() - 1 or p.rows % 64 == 0,
+            "std.gpu.54: a part of a multiple of 64 rows",
+        )
+        ms.push(MBuf(
+            rows: p.rows,
+            w: dev.map_range(file, p.w.off, p.w.len)?,
+            sc: dev.map_range(file, p.sc.off, p.sc.len)?,
+            bi: dev.map_range(file, p.bi.off, p.bi.len)?,
+        ))
+        rows += p.rows
+    biases := [p.bias for p in parts]
+    unused := dev.buffer(8)?
+    QMat(
+        rows: rows,
+        cols: cols,
+        w: unused,
+        sc: unused,
+        bi: unused,
+        bias: stacked_bias(dev, [p.rows for p in parts], biases)?,
+        has_bias: any_bias(biases),
+        mparts: ms,
+    )
+
 ## `upload_kmat` from a mapped file (`fs.map`, std.gpu.54): every part is the file's own pages on Metal
 ## (`Device.map_range`, no copy), adjacent parts of one format that are adjacent in the file one range and one job, the
 ## others one job each. No `bytes` are made.
@@ -385,6 +435,14 @@ pub fn open_decoder(
         cfg.planes <= 0 or not uses_kquant(layers, head),
         "std.gpu.53: K-quant matrices run in the float modes (planes 0 or -1)",
     )
+    mut parted := head.mparts.len() > 0
+    for l in layers
+        for m in [l.qkv, l.o, l.gu, l.down]
+            parted = parted or m.mparts.len() > 0
+    assert(
+        not parted or cfg.planes <= 0 and cfg.group % 32 == 0,
+        "std.gpu.54: a matrix of parts in buffers of their own runs in the float modes, groups of a multiple of 32",
+    )
     w := cfg.nkv * cfg.hd
     mut kcs := List[gpu.Buffer]()
     mut vcs := List[gpu.Buffer]()
@@ -491,6 +549,8 @@ fn gemv_shape(kind int, half bool)(int, int)
 
 ## The number of jobs `products` makes for `m`.
 fn product_jobs(m QMat) int
+    if m.mparts.len() > 0
+        return m.mparts.len()
     ks := m.kparts
     if ks.len() == 2 and ks[0].fmt == 4 and ks[1].fmt == 6 and ks[0].rows % 4 == 0
         return 1
@@ -507,6 +567,32 @@ fn Decoder.products(
     has_res bool,
     st bool,
 ) List[gpu.Job]
+    if m.mparts.len() > 0
+        # std.gpu.54: one product a part, its rows of `out` and `res` bound at their offsets
+        kind := self.product_kind(m)
+        mut mj := List[gpu.Job]()
+        mut at := 0
+        for part in m.mparts
+            sub := QMat(
+                rows: part.rows,
+                cols: m.cols,
+                w: part.w,
+                sc: part.sc,
+                bi: part.bi,
+                bias: m.bias,
+                has_bias: false,
+            )
+            j := self.product_of(sub, kind, p, out, res, has_res, st)
+            mj.push(gpu.Job(
+                p: j.p,
+                bufs: j.bufs,
+                consts: j.consts,
+                n: j.n,
+                tg: j.tg,
+                offs: [0, 0, 0, 0, 4 * at, 4 * at],
+            ))
+            at += part.rows
+        return mj
     if m.kparts.len() == 0
         return [self.product(m, p, out, res, has_res, st)]
     half := self.cfg.planes < 0
@@ -556,13 +642,29 @@ fn Decoder.product(
     has_res bool,
     st bool,
 ) gpu.Job
+    self.product_of(m, self.product_kind(m), p, out, res, has_res, st)
+
+## The class of a float product's shape (std.gpu.52): 2 the down product, 1 the stacked gate and up, 3 the head, 0 the others.
+fn Decoder.product_kind(self, m QMat) int
+    if m.cols
+        == self.cfg.ffn then 2 elif m.rows
+        == 2 * self.cfg.ffn then 1 elif m.rows
+        == self.cfg.vocab then 3 else 0
+
+## `product` with the shape class `kind`.
+fn Decoder.product_of(
+    self,
+    m QMat,
+    kind int,
+    p Pack,
+    out gpu.Buffer,
+    res gpu.Buffer,
+    has_res bool,
+    st bool,
+) gpu.Job
     groups := m.cols / self.cfg.group
     if self.cfg.planes <= 0
         # std.gpu.52: the fast float product, `p.xf` the activations
-        kind := if m.cols
-            == self.cfg.ffn then 2 else if m.rows
-            == 2 * self.cfg.ffn then 1 else if m.rows
-            == self.cfg.vocab then 3 else 0
         if st and self.cfg.planes < 0
             # ADR 1459: the stream form, short runs of loads a thread
             s := stream_shape(kind)
@@ -1392,6 +1494,8 @@ fn Prefiller.fprod(
     out gpu.Buffer,
     rows int,
     ntok int,
+    ostride int,
+    obase int,
     offs List[int],
 ) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
@@ -1417,6 +1521,8 @@ fn Prefiller.fprod(
             c.sfmt,
             m.has_bias,
             rps,
+            ostride,
+            obase,
             offs,
         )
     bt := gemm_tile(ntok)
@@ -1448,9 +1554,11 @@ fn Prefiller.fprod(
             m.has_bias,
             8,
             32,
+            ostride,
+            obase,
             offs,
         )
-    quant.gemm_f_job(
+    quant.gemm_f_job_shape(
         self.gemm_pipe(bt)?,
         m.w,
         m.sc,
@@ -1465,6 +1573,9 @@ fn Prefiller.fprod(
         c.sfmt,
         m.has_bias,
         bt,
+        64,
+        ostride,
+        obase,
         offs,
     )
 
@@ -1483,7 +1594,35 @@ fn Prefiller.apply(
     if m.kparts.len() > 0
         return self.kprods(m, x, cols, out, ntok, tok0)
     if self.float_products()
-        return [self.fprod(m, x, out, m.rows, ntok, [0, 0, 0, 4 * cols * tok0])?]
+        if m.mparts.len() > 0
+            # std.gpu.54: one product a part, each writing its rows of every token
+            mut pj := List[gpu.Job]()
+            mut at := 0
+            for part in m.mparts
+                sub := QMat(
+                    rows: part.rows,
+                    cols: m.cols,
+                    w: part.w,
+                    sc: part.sc,
+                    bi: part.bi,
+                    bias: m.bias,
+                    has_bias: m.has_bias,
+                )
+                pj.push(
+                    self.fprod(
+                        sub,
+                        x,
+                        out,
+                        part.rows,
+                        ntok,
+                        m.rows,
+                        at,
+                        [0, 0, 0, 4 * cols * tok0],
+                    )?,
+                )
+                at += part.rows
+            return pj
+        return [self.fprod(m, x, out, m.rows, ntok, m.rows, 0, [0, 0, 0, 4 * cols * tok0])?]
     mut jobs := [self.pack(x, cols, ntok, tok0)]
     jobs.extend(self.product(m, out, ntok, tok0)?)
     jobs
@@ -1623,7 +1762,7 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
             ))
         else
             offs := [r0 * (m.cols / 2), sco, sco, 0, (if m.has_bias then 4 * r0 else 0)]
-            jobs.push(self.fprod(m, self.h, self.hsb, rn, ntok, offs)?)
+            jobs.push(self.fprod(m, self.h, self.hsb, rn, ntok, rn, 0, offs)?)
         jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
     jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
     jobs
