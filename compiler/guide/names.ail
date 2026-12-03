@@ -1,0 +1,320 @@
+## Levels 2 and 3 of the guide (ADR 1472): the names that may stand at the end of an
+## unfinished program. After `x.` they are the fields and methods of `x`'s type;
+## elsewhere they are the locals in scope, the module's functions, types and constants,
+## the modules it can name, and the built-in functions. The facts come from the checker
+## (`check.analyze`, as `ail api --locals` and `--type` use them) on the text closed as
+## the prefix verdict closes it, with the statement at the end replaced by a probe.
+use api
+use ast
+use check
+use load
+use syntax
+
+## One name that may come next.
+pub struct NameInfo
+    pub name str
+    ## `local`, `param`, `self`, `loop`, `fn`, `type`, `const`, `module`, `builtin`,
+    ## `field`, `method` or `variant`.
+    pub kind str
+    ## Its type, a function's parameters and result, or empty.
+    pub detail str
+
+## Names help rank a model's choices or repair a line; they never forbid one. A name
+## the text declares further down (a function `main` calls, a method written after its
+## first use) is not in the list, and built-in methods come from the method table
+## (docs/design/builtin-methods.txt), which may miss a rare form.
+pub struct Names
+    ## False when the end of the text gave no place for a name the checker could see
+    ## (a syntax error before it, a string, a receiver of unknown type): any name may come.
+    pub known bool
+    ## After `x.`: the members of `x`'s type.
+    pub member bool
+    ## After `x.`: the type of `x` as the checker writes it.
+    pub receiver str
+    ## The unfinished name at the end (`pri`); every name listed starts with it.
+    pub partial str
+    pub names List[NameInfo]
+
+## The name of the probe binding put in place of the statement at the end.
+PROBE := "guide_probe_value"
+
+## The free built-in functions and values a name may be, besides the prelude's.
+BUILTINS := [
+    "print",
+    "unreachable",
+    "assert",
+    "assert_eq",
+    "assert_err",
+    "assert_near",
+    "zip",
+    "old",
+    "result",
+    "Task",
+    "TaskGroup",
+    "Channel",
+    "Mutex",
+    "Atomic",
+    "List",
+    "Map",
+    "Set",
+]
+
+fn unknown_names(partial str) Names
+    Names(known: false, member: false, receiver: "", partial: partial, names: [])
+
+## The names that may stand at the end of `text`, an unfinished program. `std` is the
+## directory of the standard modules.
+pub fn Guide.names(mut self, text str, std str) Names
+    if self.follow(text).open
+        # Inside a string, a character or a comment.
+        return unknown_names("")
+    cs := text.chars()
+    mut end := cs.len()
+    while end > 0 and (cs[end - 1].is_alnum() or cs[end - 1] == '_')
+        end -= 1
+    partial := cs[end..].join("")
+    member := end > 0 and cs[end - 1] == '.' and (end < 2 or cs[end - 2] != '.')
+    before := cs[..(if member then end - 1 else end)].join("")
+    # The statement at the end starts at the first token after the last line break the
+    # lexer made (NEWLINE, INDENT or DEDENT): lines above it are complete.
+    lexed := syntax.lex("{before}\n")
+    lines := before.split("\n")
+    cursor := lines.len()
+    mut toks := [t for t in lexed.tokens if t.pos.line <= cursor and t.tok != syntax.Tok.Eof]
+    # The NEWLINE the lexer added after the last line is not a break the text made.
+    if toks.len() > 0
+        and toks[toks.len() - 1].tok == syntax.Tok.Newline
+        and toks[toks.len() - 1].pos.line == cursor
+        toks.pop()
+    mut k := toks.len()
+    while k > 0 and not is_break(toks[k - 1].tok)
+        k -= 1
+    stmt_line := if k < toks.len() then toks[k].pos.line else cursor
+    mut receiver := ""
+    if member
+        if k >= toks.len()
+            return unknown_names(partial)
+        # The receiver: the postfix chain that ends at the `.`.
+        start := receiver_start(toks, k)
+        first := toks[start].pos
+        line_text := lines[first.line - 1]
+        receiver = if first.line == cursor then line_text.chars()[first.col - 1..].join("") else ""
+        if receiver == "" or receiver.contains("\n")
+            return unknown_names(partial)
+    head := lines[..stmt_line - 1].join("\n")
+    stmt := lines[stmt_line - 1]
+    indent := stmt.chars().take_while(|c| c == ' ').len()
+    pad := " ".repeat(indent)
+    probe := if member then "{pad}{PROBE} := {receiver}" else "{pad}{PROBE} := 0"
+    body := if head == "" then "{probe}\n" else "{head}\n{probe}\n"
+    probe_line := stmt_line
+    open := open_blocks(body, self.follow(body))
+    if open.unfinished != ""
+        return unknown_names(partial)
+    full := "{body}{open.close_value}"
+    mut over := Map[str, str]()
+    over[PREFIX_PATH] = full
+    loaded := load.load_with(PREFIX_PATH, std, over) else return unknown_names(partial)
+    if loaded.diags.len() > 0
+        return unknown_names(partial)
+    analysis := check.analyze(loaded.program, true)
+    prog := loaded.program
+    file := prog.files.find(|f| f.path == PREFIX_PATH) else return unknown_names(partial)
+    base := file.base
+    if member
+        mut ty := ""
+        for l in analysis.locals
+            if l.name == PROBE
+                and l.at != none
+                and (l.at else ast.Pos(line: 0, col: 0)).line == base + probe_line
+                ty = l.ty
+        if ty == "" or ty == "?"
+            return unknown_names(partial)
+        found := members(prog, ty)
+        return Names(
+            known: true,
+            member: true,
+            receiver: ty,
+            partial: partial,
+            names: [n for n in found if n.name.starts_with(partial)],
+        )
+    mut out := List[NameInfo]()
+    mut seen := Set[str]()
+    full_lines := full.split("\n")
+    vis := api.visible_locals(analysis.locals, full_lines, base + probe_line, indent + 1)
+    for l in vis
+        if l.name != PROBE and seen.add(l.name)
+            out.push(NameInfo(name: l.name, kind: local_kind(l.kind), detail: l.ty))
+    for f in prog.fns
+        if f.owner == none and f.within == ast.Within.TopLevel and in_root(
+            prog,
+            f.pos,
+        ) and seen.add(f.name)
+            out.push(NameInfo(name: f.name, kind: "fn", detail: signature(f)))
+    for s in prog.structs
+        if in_root(prog, s.pos) and seen.add(s.name)
+            out.push(NameInfo(name: s.name, kind: "type", detail: "struct"))
+    for e in prog.enums
+        if in_root(prog, e.pos) and seen.add(e.name)
+            out.push(NameInfo(name: e.name, kind: "type", detail: "enum"))
+    # A variant may be written alone where its enum is known (`return BadLine(n: 3)`).
+    for e in prog.enums
+        if in_root(prog, e.pos)
+            for v in e.variants
+                if seen.add(v.name)
+                    out.push(NameInfo(name: v.name, kind: "variant", detail: e.name))
+    for t in prog.traits
+        if in_root(prog, t.pos) and seen.add(t.name)
+            out.push(NameInfo(name: t.name, kind: "type", detail: "trait"))
+    for c in prog.consts
+        if in_root(prog, c.pos) and seen.add(c.name)
+            out.push(NameInfo(name: c.name, kind: "const", detail: ""))
+    # Modules: the ones the text imports, and every standard module, which a file may
+    # name without `use` (std.use.4).
+    for u in prog.uses
+        name := if a := u.alias then a.name else u.path[u.path.len() - 1].name
+        if seen.add(name)
+            out.push(NameInfo(name: name, kind: "module", detail: u.path.map(|i| i.name).join(".")))
+    for m in load.std_module_names()
+        parts := m.split(".")
+        if parts.len() != 2
+            continue
+        short := parts[1]
+        if seen.add(short)
+            out.push(NameInfo(name: short, kind: "module", detail: m))
+    for f in prog.fns
+        if f.owner == none
+            and f.within == ast.Within.TopLevel
+            and check.is_prelude_line(f.pos.line)
+            and seen.add(f.name)
+            out.push(NameInfo(name: f.name, kind: "builtin", detail: signature(f)))
+    for b in BUILTINS
+        if seen.add(b)
+            out.push(NameInfo(name: b, kind: "builtin", detail: ""))
+    Names(
+        known: true,
+        member: false,
+        receiver: "",
+        partial: partial,
+        names: [n for n in out if n.name.starts_with(partial)],
+    )
+
+fn local_kind(k str) str
+    match k
+        "param" | "move param" => "param"
+        "self" => "self"
+        "loop" => "loop"
+        _ => "local"
+
+## Whether `at` is in the text's own file (the root module), not a module it imports.
+fn in_root(prog ast.Program, at ast.Pos) bool
+    check.module_at(prog, at) == "" and not check.is_prelude_line(at.line)
+
+## `(a int, b str) int`, a function's parameters and result as written.
+fn signature(f ast.FnDecl) str
+    params := [p.name for p in f.params].join(", ")
+    "({params})"
+
+## The token where the postfix chain ending just before `toks[k..]`'s `.` starts: names,
+## `.name`, calls and indexes, back to the start of the statement.
+fn receiver_start(toks List[syntax.Token], k int) int
+    mut i := toks.len()
+    mut depth := 0
+    while i > k
+        i -= 1
+        match toks[i].tok
+            Sym(s) =>
+                if s == ")" or s == "]"
+                    depth += 1
+                elif s == "(" or s == "["
+                    if depth == 0
+                        return i + 1
+                    depth -= 1
+                elif depth == 0 and s != "."
+                    return i + 1
+            Ident(_) | Int(_) | Str(_) | Interp(_) | Char(_) | Bytes(_) | Float(_) | IntMin => continue
+            Kw(w) =>
+                if depth == 0 and w != "self"
+                    return i + 1
+            Newline | Indent | Dedent | Eof =>
+                if depth == 0
+                    return i + 1
+    k
+
+## The fields and methods of the type the checker writes as `ty`.
+fn members(prog ast.Program, ty str) List[NameInfo]
+    if ty.ends_with("?")
+        # An optional has no methods; its value is taken with `else` first.
+        return []
+    # `any Trait`: the trait's methods.
+    plain := ty.strip_prefix("any ") else ty
+    head := (plain.split("[")[0]).split(".").last() else plain
+    parts := plain.split("[")
+    elem := if parts.len() > 1 then parts[1] else ""
+    mut out := List[NameInfo]()
+    mut seen := Set[str]()
+    for m in builtin_methods(head, elem)
+        if seen.add(m.0)
+            out.push(NameInfo(name: m.0, kind: "method", detail: m.1))
+    for s in prog.structs
+        if s.name == head
+            for f in s.fields
+                if seen.add(f.name)
+                    out.push(NameInfo(name: f.name, kind: "field", detail: ""))
+    # Methods: `fn T.m`, the functions of `impl Trait for T`, and the default methods of those traits.
+    mut traits := Set[str]()
+    if ty.starts_with("any ")
+        traits.add(head)
+    for im in prog.impls
+        if im.target.name == head
+            traits.add(im.trait_name)
+            for i in im.methods
+                if seen.add(prog.fns[i].name)
+                    out.push(NameInfo(
+                        name: prog.fns[i].name,
+                        kind: "method",
+                        detail: signature(prog.fns[i]),
+                    ))
+    for f in prog.fns
+        if o := f.owner
+            if o.name == head and f.receiver != none and seen.add(f.name)
+                out.push(NameInfo(name: f.name, kind: "method", detail: signature(f)))
+    for t in prog.traits
+        if traits.contains(t.name)
+            for i in t.methods
+                if seen.add(prog.fns[i].name)
+                    out.push(NameInfo(
+                        name: prog.fns[i].name,
+                        kind: "method",
+                        detail: signature(prog.fns[i]),
+                    ))
+    out
+
+## The built-in methods of a type, by name, with their signatures: the method table's
+## rows (`methods_text.ail`), then the checker's lists for the names it has no row for.
+fn builtin_methods(head str, elem str) List[(str, str)]
+    sized := ["u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64"]
+    table := if sized.contains(head) then "int" else head
+    mut out := List[(str, str)]()
+    for row in BUILTIN_METHODS
+        if row.starts_with("{table}.")
+            rest := row.slice(table.len() + 1)
+            name := rest.split("(")[0]
+            out.push((name, rest))
+    mut names := match head
+        "str" => check.STR_METHODS
+        "bytes" => check.BYTES_METHODS
+        "char" => check.CHAR_METHODS
+        "int" => check.INT_METHODS
+        "float" => check.FLOAT_METHODS
+        "f32" => check.F32_METHODS
+        "List" => check.LIST_METHODS.concat(check.LIST_FN_METHODS)
+        "Map" => check.MAP_METHODS
+        "Set" => check.SET_METHODS
+        _ => if sized.contains(head) then check.SIZED_INT_METHODS else []
+    if head == "List" and elem.starts_with("u8")
+        names = names.concat(check.BYTE_LIST_METHODS)
+    for n in names
+        if not out.any(|m| m.0 == n)
+            out.push((n, ""))
+    out

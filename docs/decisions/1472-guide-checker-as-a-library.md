@@ -52,8 +52,17 @@ process, once a token, on text that is unfinished by construction.
   open bracket, and an `if` on the last line when the next line could continue it. **`error`** means no later text
   removes it. An error counts only when it survives every closing: none after the last line, a `todo` ending each open
   block, and a body under a last line that may open one. `mod.main.1` is dropped, because a `main` usually comes last.
-- **Levels 2 and 3** (separate changes): the names in scope where a name may stand, and after `x.` the fields and
-  methods of `x`'s type, from the checker.
+- **Names (levels 2 and 3).** `Guide.names(text, std) Names` lists what may stand at the end of the text. After `x.` it
+  gives the fields and methods of `x`'s type. Elsewhere it gives the locals in scope, the module's functions, types,
+  constants and enum variants, the modules it may name (the standard modules need no `use`, std.use.4) and the free
+  built-ins. Each entry has a kind and a type or signature, and every entry starts with the unfinished name at the end.
+  The facts are the checker's own, the ones `ail api --locals` and `--type` read (`check.analyze`). The guide closes the
+  text as the prefix verdict does, with the statement at the end replaced by a probe binding, `guide_probe_value :=
+  RECEIVER`, whose type is the receiver's. Built-in methods come from `docs/design/builtin-methods.txt`, which
+  `check-method-table.py` keeps in step with the checker; `gen-grammar.py` copies it into `methods_text.ail`. **Names
+  rank; they never forbid.** A name the text declares further down is missing, and so are the methods of the
+  concurrency handles and of a few natively implemented std types, so a runner uses the list to rank or repair, and
+  only `follow` to mask.
 
 ## Measured
 
@@ -74,6 +83,10 @@ Prefix verdict: about 1.8 ms a check on 4 to 6 KB programs, against 21 ms for a 
 prefix of the 300 corpus programs (29,767 checks) there is no `error`; on the 463 programs of `tests/mistakes`, the
 whole file is an `error` in 435 (the rest are `pending`: a name never declared, which a finished text turns into an
 error).
+
+Names: at every `x.m` and call `f(` of the 300 corpus programs (17,431 places), the checker could see the place in
+15,389 (88%; the rest are receivers broken over lines or unfinished statements), and the name written there was listed
+in 15,180 of those (98.6%). About 2.3 ms a call, so a runner asks once per name position, not per token.
 
 Soundness: every prefix of every file `tools/check-grammar.py` checks (3,384 files, 4.98 million prefixes), cut at each line
 start, line end and word boundary, is never `dead`; every character prefix of the three programs above is never `dead`.
