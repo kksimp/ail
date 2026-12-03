@@ -1250,6 +1250,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1467](1467-neural-decode-session.md) | `std.neural` decode session: on-device pick head, `Session.feed`/`truncate`/`submit`, `engine`, compiled-model cache (std.neural.21 to 26) *(delegated)* | Accepted | 2026-12-02 |
 | [1472](1472-guide-checker-as-a-library.md) | `compiler/guide`: what may follow an unfinished program, a stable library for guided decoding (Earley over grammar.ebnf) *(delegated)* | Accepted | 2026-12-03 |
 | [1473](1473-traps-of-fallible-tasks-are-trapped.md) | A trap in a task whose function can fail is its `Trapped` failure (`wait`, `wait_all`), and `t.wait()?` passes `Trapped` on instead of ending the program (amends conc.task.6, conc.task.8, native.task.1; kksimp/ail#1742) *(delegated)* | Accepted | 2026-12-03 |
+| [1484](1484-pack-i8-rows.md) | `pack_i8_rows`: 8-bit activation packing in the GGUF rows order, with a `mid` correction (type.bytes.58) *(delegated)* | Accepted | 2026-12-03 |
 | [1485](1485-prove-lanes-range-report.md) | `ail prove --lanes`: what byte ranges bought in lane kernels; `from_list` of literals is constant (prove.cmd.3) *(delegated)* | Accepted | 2026-12-03 |
 | [1488](1488-mid-size-blocks-from-thread-cache.md) | With threads, 10 to 14 KiB blocks come from the running thread's cache, a refill takes several (amends conc.par.24) *(delegated)* | Accepted | 2026-12-03 |
-| [1484](1484-pack-i8-rows.md) | `pack_i8_rows`: 8-bit activation packing in the GGUF rows order, with a `mid` correction (type.bytes.58) *(delegated)* | Accepted | 2026-12-03 |
+| [1489](1489-vector-max-min-sqrt.md) | `max`, `min` and `sqrt` of `float` in vector lanes, bit-exact (native.vec.12) *(delegated)* | Accepted | 2026-12-03 |
