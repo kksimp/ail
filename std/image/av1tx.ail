@@ -30,17 +30,26 @@ SINPI_4_9 := 3803
 pub struct Tx
     pub t List[int]
     copy List[int]
-    cos List[int]
+    c256 List[int]
+    s256 List[int]
+    perm List[int]
 
 ## A transform workspace (the cosine table of 7.13.2.1 and room for 64 points).
 pub fn new_tx() Tx
-    Tx(t: zeros(64), copy: zeros(64), cos: cos128_lookup())
+    cos := cos128_lookup()
+    mut c256 := List[int]()
+    mut s256 := List[int]()
+    for a in 0..256
+        c256.push(cos_at(cos, a))
+        s256.push(cos_at(cos, a - 64))
+    mut perm := List[int]()
+    for n in 0..7
+        for i in 0..64
+            perm.push(if i < (1 << n) then brev(n, i) else 0)
+    Tx(t: zeros(64), copy: zeros(64), c256: c256, s256: s256, perm: perm)
 
 fn zeros(n int) List[int]
-    mut out := List[int]()
-    for _ in 0..n
-        out.push(0)
-    out
+    [0 for _ in 0..n]
 
 fn cos128_lookup() List[int]
     [
@@ -131,29 +140,31 @@ fn brev(bits int, x int) int
         i += 1
     t
 
-fn Tx.cos128(self, angle int) int
+# cos128 of 7.13.2.1, for any angle, from the table of the first quadrant.
+fn cos_at(cos List[int], angle int) int
     a := angle & 255
     if a <= 64
-        return self.cos[a]
+        return cos[a]
     if a <= 128
-        return 0 - self.cos[128 - a]
+        return 0 - cos[128 - a]
     if a <= 192
-        return 0 - self.cos[a - 128]
-    self.cos[256 - a]
-
-fn Tx.sin128(self, angle int) int
-    self.cos128(angle - 64)
+        return 0 - cos[a - 128]
+    cos[256 - a]
 
 # B(a, b, angle, flip): the butterfly rotation of 7.13.2.1.
 fn Tx.b(mut self, a int, b int, angle int, flip bool)
-    x := self.t[a] * self.cos128(angle) - self.t[b] * self.sin128(angle)
-    y := self.t[a] * self.sin128(angle) + self.t[b] * self.cos128(angle)
+    c := self.c256[angle & 255]
+    sn := self.s256[angle & 255]
+    ta := self.t[a]
+    tb := self.t[b]
+    x := ta * c - tb * sn
+    y := ta * sn + tb * c
     if flip
-        self.t[a] = round2(y, 12)
-        self.t[b] = round2(x, 12)
+        self.t[a] = (y + 2048) >> 12
+        self.t[b] = (x + 2048) >> 12
     else
-        self.t[a] = round2(x, 12)
-        self.t[b] = round2(y, 12)
+        self.t[a] = (x + 2048) >> 12
+        self.t[b] = (y + 2048) >> 12
 
 # H(a, b, flip, r): the Hadamard rotation of 7.13.2.1, clamped to r bits.
 fn Tx.h(mut self, a0 int, b0 int, flip bool, r int)
@@ -161,10 +172,20 @@ fn Tx.h(mut self, a0 int, b0 int, flip bool, r int)
     b := if flip then a0 else b0
     x := self.t[a]
     y := self.t[b]
-    lo := 0 - (1 << (r - 1))
     hi := (1 << (r - 1)) - 1
-    self.t[a] = clip3(lo, hi, x + y)
-    self.t[b] = clip3(lo, hi, x - y)
+    lo := 0 - hi - 1
+    mut s := x + y
+    if s > hi
+        s = hi
+    elif s < lo
+        s = lo
+    mut d := x - y
+    if d > hi
+        d = hi
+    elif d < lo
+        d = lo
+    self.t[a] = s
+    self.t[b] = d
 
 ## The inverse DCT of 2^n points (7.13.2.3) on the first 2^n entries of `t`, with its
 ## input permutation (7.13.2.2).
@@ -175,8 +196,9 @@ fn Tx.idct(mut self, n int, r int)
         self.copy[i] = self.t[i]
         i += 1
     i = 0
+    base := n * 64
     while i < n0
-        self.t[i] = self.copy[brev(n, i)]
+        self.t[i] = self.copy[self.perm[base + i]]
         i += 1
     if n == 6
         for k in 0..16
@@ -470,17 +492,28 @@ pub fn Tx.inverse(
     rect := log2w - log2h == 1 or log2h - log2w == 1
     clo := 0 - (1 << (crange - 1))
     chi := (1 << (crange - 1)) - 1
+    # A row of zeros transforms to zeros (every 1D transform is linear and Round2(0) is 0),
+    # so only rows with a coefficient run; `rows_live` counts them.
+    mut rows_live := 0
     mut i := 0
     while i < h
         mut j := 0
+        mut live := false
         if i < 32
             while j < w
-                self.t[j] = if j < 32 then dq[i * w + j] else 0
+                v := if j < 32 then dq[i * w + j] else 0
+                self.t[j] = v
+                if v != 0
+                    live = true
                 j += 1
-        else
+        if not live
+            j = 0
             while j < w
-                self.t[j] = 0
+                res[i * w + j] = 0
                 j += 1
+            i += 1
+            continue
+        rows_live += 1
         if rect
             j = 0
             while j < w
@@ -495,6 +528,35 @@ pub fn Tx.inverse(
             res[i * w + j] = clip3(clo, chi, round2(self.t[j], rshift))
             j += 1
         i += 1
+    # When only the first row is non-zero and its values are all equal (a DC-only block of a
+    # DCT row transform), every column has the same input: transform one and copy it.
+    mut same := rows_live == 1 and not lossless
+    if same
+        mut k := 1
+        while k < w and same
+            if res[k] != res[0] or res[0] == 0
+                same = false
+            k += 1
+        k = w
+        while k < w * h and same
+            if res[k] != 0
+                same = false
+            k += 1
+    if same
+        i = 0
+        while i < h
+            self.t[i] = res[i * w]
+            i += 1
+        self.run(ck, log2h, crange)
+        i = 0
+        while i < h
+            v := round2(self.t[i], cshift)
+            mut k := 0
+            while k < w
+                res[i * w + k] = v
+                k += 1
+            i += 1
+        return
     mut j := 0
     while j < w
         i = 0

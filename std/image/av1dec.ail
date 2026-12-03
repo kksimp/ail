@@ -88,6 +88,8 @@ COEFF_BASE_RANGE := 12
 BR_CDF_SIZE := 4
 SIG_COEF_CONTEXTS := 42
 SIG_COEF_CONTEXTS_2D := 26
+# The row stride of Dec.lv: the widest coded transform (32) and four columns of zeros.
+LV := 36
 SIG_COEF_CONTEXTS_EOB := 4
 
 SEG_LVL_ALT_Q := 0
@@ -116,10 +118,7 @@ SGRPROJ_SGR_BITS := 8
 EDGE := 16
 
 fn zeros(n int) List[int]
-    mut out := List[int]()
-    for _ in 0..n
-        out.push(0)
-    out
+    [0 for _ in 0..n]
 
 fn filled(n int, v int) List[int]
     mut out := List[int]()
@@ -203,6 +202,9 @@ struct Tabs
     cbc_off List[int]
     sig_ref List[int]
     mag_ref List[int]
+    # The same offsets in the padded level buffer `lv` of Dec (stride LV).
+    sig_off List[int]
+    mag_off List[int]
     scan_default List[List[int]]
     scan_mrow List[List[int]]
     scan_mcol List[List[int]]
@@ -579,6 +581,8 @@ fn tabs(qm bool) Tabs
     scan_mcol[8] = av1tab.mcol_scan_16x8()
     scan_mcol[13] = av1tab.mcol_scan_4x16()
     scan_mcol[14] = av1tab.mcol_scan_16x4()
+    sig_ref := av1tab.sig_ref_diff_offset()
+    mag_ref := av1tab.mag_ref_offset_with_tx_class()
     Tabs(
         n4w: av1tab.num_4x4_blocks_wide(),
         n4h: av1tab.num_4x4_blocks_high(),
@@ -602,8 +606,10 @@ fn tabs(qm bool) Tabs
         in_set_intra: av1tab.tx_type_in_set_intra(),
         intra_mode_ctx: av1tab.intra_mode_context(),
         cbc_off: av1tab.coeff_base_ctx_offset(),
-        sig_ref: av1tab.sig_ref_diff_offset(),
-        mag_ref: av1tab.mag_ref_offset_with_tx_class(),
+        sig_ref: sig_ref,
+        mag_ref: mag_ref,
+        sig_off: [sig_ref[k * 2] * LV + sig_ref[k * 2 + 1] for k in 0..15],
+        mag_off: [mag_ref[k * 2] * LV + mag_ref[k * 2 + 1] for k in 0..9],
         scan_default: scan_default,
         scan_mrow: scan_mrow,
         scan_mcol: scan_mcol,
@@ -856,6 +862,9 @@ struct Dec
     max_luma_h int
     # Coefficients of the transform block (Quant, Dequant, Residual) and its type.
     quant List[int]
+    # The levels of the transform block being read, capped at 15, at row * LV + column, with
+    # four zero rows and columns past its edges, so the contexts read neighbours unchecked.
+    lv List[int]
     dq List[int]
     res List[int]
     plane_tx_type int
@@ -1024,6 +1033,7 @@ fn new_dec(st av1.Stream) Dec
         max_luma_w: 0,
         max_luma_h: 0,
         quant: zeros(1024),
+        lv: zeros(LV * LV),
         dq: zeros(64 * 64),
         res: zeros(64 * 64),
         plane_tx_type: 0,
@@ -2277,6 +2287,14 @@ fn Dec.coeffs(mut self, p int, start_x int, start_y int, tx int) int
         adj := self.t.adj[tx]
         bwl := self.t.txwl2[adj]
         hgt := self.t.txh[adj]
+        mut r := 0
+        while r < hgt + 4
+            mut q := r * LV
+            end := q + (1 << bwl) + 4
+            while q < end
+                self.lv[q] = 0
+                q += 1
+            r += 1
         mut c := eob - 1
         while c >= 0
             pos := scan[c]
@@ -2302,6 +2320,8 @@ fn Dec.coeffs(mut self, p int, start_x int, start_y int, tx int) int
                         break
                     idx += 1
             self.quant[pos] = level
+            lrow := pos >> bwl
+            self.lv[lrow * LV + pos - (lrow << bwl)] = if level < 15 then level else 15
             c -= 1
         c = 0
         while c < eob
@@ -2376,33 +2396,31 @@ fn Dec.coeff_base_eob_ctx(self, c int, bwl int, hgt int) int
     3
 
 fn Dec.coeff_base_ctx(self, tx int, cls int, pos int, bwl int, hgt int) int
-    width := 1 << bwl
     row := pos >> bwl
     col := pos - (row << bwl)
-    mut mag := 0
-    for idx in 0..5
-        ref_row := row + self.t.sig_ref[(cls * 5 + idx) * 2]
-        ref_col := col + self.t.sig_ref[(cls * 5 + idx) * 2 + 1]
-        if ref_row >= 0 and ref_col >= 0 and ref_row < hgt and ref_col < width
-            mag += min(abs(self.quant[(ref_row << bwl) + ref_col]), 3)
+    at := row * LV + col
+    lv := self.lv
+    o := self.t.sig_off
+    k := cls * 5
+    mut mag := min(lv[at + o[k]], 3) + min(lv[at + o[k + 1]], 3)
+    mag += min(lv[at + o[k + 2]], 3) + min(lv[at + o[k + 3]], 3)
+    mag += min(lv[at + o[k + 4]], 3)
     ctx := min((mag + 1) >> 1, 4)
     if cls == 0
         if row == 0 and col == 0
             return 0
         return ctx + self.t.cbc_off[tx * 25 + min(row, 4) * 5 + min(col, 4)]
     idx := if cls == 2 then row else col
-    ctx + [SIG_COEF_CONTEXTS_2D, SIG_COEF_CONTEXTS_2D + 5, SIG_COEF_CONTEXTS_2D + 10][min(idx, 2)]
+    ctx + SIG_COEF_CONTEXTS_2D + 5 * min(idx, 2)
 
 fn Dec.coeff_br_ctx(self, cls int, pos int, bwl int, txh int) int
-    txw := 1 << bwl
     row := pos >> bwl
     col := pos - (row << bwl)
-    mut mag := 0
-    for idx in 0..3
-        ref_row := row + self.t.mag_ref[(cls * 3 + idx) * 2]
-        ref_col := col + self.t.mag_ref[(cls * 3 + idx) * 2 + 1]
-        if ref_row >= 0 and ref_col >= 0 and ref_row < txh and ref_col < txw
-            mag += min(self.quant[ref_row * txw + ref_col], COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1)
+    at := row * LV + col
+    lv := self.lv
+    o := self.t.mag_off
+    k := cls * 3
+    mut mag := lv[at + o[k]] + lv[at + o[k + 1]] + lv[at + o[k + 2]]
     mag = min((mag + 1) >> 1, 6)
     if pos == 0
         return mag
@@ -3164,13 +3182,6 @@ fn Dec.cdef_direction(self, r int, c int) List[int]
             y_dir = k
     [y_dir, (best - cost[(y_dir + 4) & 7]) >> 10]
 
-fn constrain(diff int, threshold int, damping int) int
-    if threshold == 0
-        return 0
-    adj := max(0, damping - floor_log2(threshold))
-    v := clip3(0, abs(diff), threshold - (abs(diff) >> adj))
-    if diff < 0 then 0 - v else v
-
 # The sample at (x, y) of the plane for CDEF, or -1 outside the frame (cdef_get_at, 7.15.3).
 fn Dec.cdef_at_px(self, p int, x int, y int, sx int, sy int) int
     cr := (y << sy) >> 2
@@ -3179,7 +3190,9 @@ fn Dec.cdef_at_px(self, p int, x int, y int, sx int, sy int) int
         return -1
     self.cur[self.px_at(p, x, y)]
 
-# The CDEF filter process (7.15.3).
+# The CDEF filter process (7.15.3). The 12 taps (primary and two secondary directions, two
+# distances, both signs) are worked out once per block; a block whose taps all lie inside the
+# frame reads them with no availability check.
 fn Dec.cdef_filter(
     self,
     mut out List[int],
@@ -3191,6 +3204,8 @@ fn Dec.cdef_filter(
     damping int,
     dir int,
 )
+    if pri == 0 and sec == 0
+        return
     sx := if p > 0 then self.sub_x else 0
     sy := if p > 0 then self.sub_y else 0
     x0 := (c * 4) >> sx
@@ -3200,6 +3215,165 @@ fn Dec.cdef_filter(
     bd := self.bit_depth - 8
     ti := ((pri >> bd) & 1) * 2
     dirs := self.t.cdef_dirs
+    stride := self.stride[p]
+    # Per tap: row offset, column offset, weight, and whether it is primary.
+    mut dy := List[int]()
+    mut dx := List[int]()
+    mut wt := List[int]()
+    mut prim := List[bool]()
+    for k in 0..2
+        for sign in [-1, 1]
+            d0 := dir * 4 + k * 2
+            dy.push(sign * dirs[d0])
+            dx.push(sign * dirs[d0 + 1])
+            wt.push(self.t.pri_taps[ti + k])
+            prim.push(true)
+            for off in [-2, 2]
+                d1 := ((dir + off) & 7) * 4 + k * 2
+                dy.push(sign * dirs[d1])
+                dx.push(sign * dirs[d1 + 1])
+                wt.push(self.t.sec_taps[ti + k])
+                prim.push(false)
+    pri_adj := if pri > 0 then max(0, damping - floor_log2(pri)) else 0
+    sec_adj := if sec > 0 then max(0, damping - floor_log2(sec)) else 0
+    last_r := ((y0 + h + 1) << sy) >> 2
+    last_c := ((x0 + w + 1) << sx) >> 2
+    inside := y0 >= 2 and x0 >= 2 and last_r < self.f.mi_rows and last_c < self.f.mi_cols
+    if inside
+        # Primary taps first (4), then secondary (8), as offsets into the plane.
+        mut po := List[int]()
+        mut pw := List[int]()
+        mut so := List[int]()
+        mut sw := List[int]()
+        for t in 0..12
+            if prim[t]
+                po.push(dy[t] * stride + dx[t])
+                pw.push(wt[t])
+            else
+                so.push(dy[t] * stride + dx[t])
+                sw.push(wt[t])
+        po0 := po[0]
+        po1 := po[1]
+        po2 := po[2]
+        po3 := po[3]
+        so0 := so[0]
+        so1 := so[1]
+        so2 := so[2]
+        so3 := so[3]
+        so4 := so[4]
+        so5 := so[5]
+        so6 := so[6]
+        so7 := so[7]
+        pw0 := pw[0]
+        pw1 := pw[2]
+        sw0 := sw[0]
+        sw1 := sw[4]
+        cur := self.cur
+        for i in 0..h
+            row := self.px_at(p, x0, y0 + i)
+            for j in 0..w
+                at := row + j
+                x := cur[at]
+                mut sum := 0
+                mut hi := x
+                mut lo := x
+                if pri > 0
+                    v0 := cur[at + po0]
+                    if v0 > hi
+                        hi = v0
+                    if v0 < lo
+                        lo = v0
+                    sum += pw0 * constrain_adj(v0 - x, pri, pri_adj)
+                    v1 := cur[at + po1]
+                    if v1 > hi
+                        hi = v1
+                    if v1 < lo
+                        lo = v1
+                    sum += pw0 * constrain_adj(v1 - x, pri, pri_adj)
+                    v2 := cur[at + po2]
+                    if v2 > hi
+                        hi = v2
+                    if v2 < lo
+                        lo = v2
+                    sum += pw1 * constrain_adj(v2 - x, pri, pri_adj)
+                    v3 := cur[at + po3]
+                    if v3 > hi
+                        hi = v3
+                    if v3 < lo
+                        lo = v3
+                    sum += pw1 * constrain_adj(v3 - x, pri, pri_adj)
+                else
+                    v0 := cur[at + po0]
+                    if v0 > hi
+                        hi = v0
+                    if v0 < lo
+                        lo = v0
+                    v1 := cur[at + po1]
+                    if v1 > hi
+                        hi = v1
+                    if v1 < lo
+                        lo = v1
+                    v2 := cur[at + po2]
+                    if v2 > hi
+                        hi = v2
+                    if v2 < lo
+                        lo = v2
+                    v3 := cur[at + po3]
+                    if v3 > hi
+                        hi = v3
+                    if v3 < lo
+                        lo = v3
+                s0 := cur[at + so0]
+                if s0 > hi
+                    hi = s0
+                if s0 < lo
+                    lo = s0
+                sum += sw0 * constrain_adj(s0 - x, sec, sec_adj)
+                s1 := cur[at + so1]
+                if s1 > hi
+                    hi = s1
+                if s1 < lo
+                    lo = s1
+                sum += sw0 * constrain_adj(s1 - x, sec, sec_adj)
+                s2 := cur[at + so2]
+                if s2 > hi
+                    hi = s2
+                if s2 < lo
+                    lo = s2
+                sum += sw0 * constrain_adj(s2 - x, sec, sec_adj)
+                s3 := cur[at + so3]
+                if s3 > hi
+                    hi = s3
+                if s3 < lo
+                    lo = s3
+                sum += sw0 * constrain_adj(s3 - x, sec, sec_adj)
+                s4 := cur[at + so4]
+                if s4 > hi
+                    hi = s4
+                if s4 < lo
+                    lo = s4
+                sum += sw1 * constrain_adj(s4 - x, sec, sec_adj)
+                s5 := cur[at + so5]
+                if s5 > hi
+                    hi = s5
+                if s5 < lo
+                    lo = s5
+                sum += sw1 * constrain_adj(s5 - x, sec, sec_adj)
+                s6 := cur[at + so6]
+                if s6 > hi
+                    hi = s6
+                if s6 < lo
+                    lo = s6
+                sum += sw1 * constrain_adj(s6 - x, sec, sec_adj)
+                s7 := cur[at + so7]
+                if s7 > hi
+                    hi = s7
+                if s7 < lo
+                    lo = s7
+                sum += sw1 * constrain_adj(s7 - x, sec, sec_adj)
+                neg := if sum < 0 then 1 else 0
+                out[at] = clip3(lo, hi, x + ((8 + sum - neg) >> 4))
+        return
     for i in 0..h
         for j in 0..w
             at := self.px_at(p, x0 + j, y0 + i)
@@ -3207,35 +3381,30 @@ fn Dec.cdef_filter(
             mut sum := 0
             mut hi := x
             mut lo := x
-            for k in 0..2
-                for sign in [-1, 1]
-                    d0 := dir * 4 + k * 2
-                    v := self.cdef_at_px(
-                        p,
-                        x0 + j + sign * dirs[d0 + 1],
-                        y0 + i + sign * dirs[d0],
-                        sx,
-                        sy,
-                    )
-                    if v >= 0
-                        sum += self.t.pri_taps[ti + k] * constrain(v - x, pri, damping)
-                        hi = max(v, hi)
-                        lo = min(v, lo)
-                    for off in [-2, 2]
-                        d1 := ((dir + off) & 7) * 4 + k * 2
-                        s := self.cdef_at_px(
-                            p,
-                            x0 + j + sign * dirs[d1 + 1],
-                            y0 + i + sign * dirs[d1],
-                            sx,
-                            sy,
-                        )
-                        if s >= 0
-                            sum += self.t.sec_taps[ti + k] * constrain(s - x, sec, damping)
-                            hi = max(s, hi)
-                            lo = min(s, lo)
+            for t in 0..12
+                v := self.cdef_at_px(p, x0 + j + dx[t], y0 + i + dy[t], sx, sy)
+                if v >= 0
+                    if prim[t]
+                        if pri > 0
+                            sum += wt[t] * constrain_adj(v - x, pri, pri_adj)
+                    elif sec > 0
+                        sum += wt[t] * constrain_adj(v - x, sec, sec_adj)
+                    if v > hi
+                        hi = v
+                    if v < lo
+                        lo = v
             neg := if sum < 0 then 1 else 0
             out[at] = clip3(lo, hi, x + ((8 + sum - neg) >> 4))
+
+# constrain (7.15.3) with its damping adjustment worked out by the caller.
+fn constrain_adj(diff int, threshold int, adj int) int
+    a := if diff < 0 then 0 - diff else diff
+    mut v := threshold - (a >> adj)
+    if v < 0
+        v = 0
+    if v > a
+        v = a
+    if diff < 0 then 0 - v else v
 
 # ---- loop restoration (7.17) ----
 
