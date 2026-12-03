@@ -149,7 +149,7 @@ pub fn generate(m mir.Module) codegen.Image
 
 ## `win` is set for the Windows target: `target()` is then 3 (ADR 0608).
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, win bool)
-    f := codegen.split_for_calls(codegen.split_edges(mir.hold_consts(f0)))
+    f := codegen.split_for_calls(codegen.split_edges(mir.hold_consts(f0, [])))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
     mut uses := [0 for _ in 0..f.vals.len()]
@@ -953,8 +953,8 @@ fn Gen.compare(mut self, i mir.Inst) int
             self.a.alu_ri("cmp", r, k)
         return swapped(cc)
     # A spilled operand is compared from its slot (one operation with the
-    # jump when the other is in a register).
-    if is_slot(self.loc[y]) and not is_slot(self.loc[x])
+    # jump when the other is in a register; a load and the compare when both are spilled).
+    if is_slot(self.loc[y])
         self.a.alu_rm("cmp", self.gpr(x, S0), self.slot(self.loc[y]))
         return cc
     if is_slot(self.loc[x]) and is_reg(self.loc[y])
@@ -1951,6 +1951,12 @@ fn Gen.bounds(mut self, i mir.Inst)
             self.a.jcc(CC_AE, self.stub(3, i.arg(0), i.arg(1), i.site, ""))
             self.stubs[self.stubs.len() - 1].undo = 4
             return
+    # A length held in a stack slot is compared from there (one instruction, not a load and a compare).
+    if is_slot(self.loc[i.arg(1)]) and self.imm32(i.arg(0)) == none
+        self.a.alu_rm("cmp", self.gpr(i.arg(0), S1), self.slot(self.loc[i.arg(1)]))
+        self.a.jcc(CC_AE, self.stub(3, i.arg(0), i.arg(1), i.site, ""))
+        self.stubs[self.stubs.len() - 1].undo = 4
+        return
     l := self.gpr(i.arg(1), S0)
     if k := self.imm32(i.arg(0))
         self.a.alu_ri("cmp", l, k)

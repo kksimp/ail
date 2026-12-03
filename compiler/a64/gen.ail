@@ -195,7 +195,10 @@ fn add_code(mut img codegen.Image, a Asm, name str)
         img.relocs.push(codegen.Reloc(at: fx.at + base, kind: fx.kind, sym: fx.sym, tail: 0))
 
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, os int)
-    f := codegen.split_for_calls(codegen.split_edges(mir.split_vec4(mir.hold_consts(f0))))
+    f := codegen.split_for_calls(codegen.split_edges(mir.split_vec4(mir.hold_consts(
+        f0,
+        free_masks(f0),
+    ))))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
     mut uses := [0 for _ in 0..f.vals.len()]
@@ -820,6 +823,19 @@ fn Gen.pick_reg(mut self, v int, scratch int) int
     if self.imm(v) == 0
         return XZR
     self.gpr(v, scratch)
+
+## The wide constants of `f` that `and`, `orr` and `eor` hold as a logical immediate: `mir.hold_consts` leaves
+## those reads alone (ADR 1160).
+fn free_masks(f mir.Func) List[int]
+    mut out := List[int]()
+    for b in f.blocks
+        for i in b.insts
+            if i.op == "const"
+                and (i.imm < -2147483648 or i.imm > 2147483647)
+                and logical_imm(i.imm) >= 0
+                and not out.contains(i.imm)
+                out.push(i.imm)
+    out
 
 ## `tst` of a `band` whose result is only compared with zero.
 fn Gen.test_mask(mut self, bt mir.Inst)

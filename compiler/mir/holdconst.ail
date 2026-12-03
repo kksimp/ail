@@ -11,7 +11,8 @@
 ## or one instruction).
 ##
 ## Kept out: 0.0 (one instruction that reads no memory on both targets), constants passed on an edge, loops with
-## a call (the copy would need a register that survives it), and more than `MAX_HELD` constants in one loop.
+## a call (the copy would need a register that survives it; a collector poll or a `push` is no call here: their slow
+## paths save the registers, as `codegen.is_call` says), and more than `MAX_HELD` constants in one loop.
 ## Inner loops go first, so a constant sits just outside the innermost loop that reads it.
 ## `AIL_OPT_OFF=holdconst` turns the pass off.
 
@@ -29,7 +30,12 @@ KEEPS_CONST := ["div", "rem", "mul", "shl", "shr", "sar"]
 fn is_wide(x int) bool
     x < -2147483648 or x > 2147483647
 
-pub fn hold_consts(f Func) Func
+## The bit operations: a target with logical immediates (arm64 `and`/`orr`/`eor`) reads some wide masks for free.
+LOGIC_OPS := ["band", "bor", "bxor"]
+
+## `free`: the wide constants the target encodes in a bit operation itself (arm64 logical immediates; none on x86-64).
+## A read of one of them by `band`, `bor` or `bxor` needs no register, so it neither counts nor is swapped.
+pub fn hold_consts(f Func, free List[int]) Func
     if opt_off("holdconst") or f.name.starts_with("rt.")
         return f
     mut wanted := false
@@ -55,7 +61,8 @@ pub fn hold_consts(f Func) Func
         mut calls := false
         for b in lp.blocks
             for i in g.blocks[b].insts
-                if i.op == "call" or i.op == "icall"
+                if i.op == "icall"
+                    or i.op == "call" and i.name != GC_POLL and not is_push_name(i.name)
                     calls = true
         if calls
             continue
@@ -72,7 +79,9 @@ pub fn hold_consts(f Func) Func
                     if a >= nv
                         continue
                     d := inst_of(f, defs, a) else continue
-                    if d.op == "const" and is_wide(d.imm)
+                    if d.op == "const"
+                        and is_wide(d.imm)
+                        and not (LOGIC_OPS.contains(i.op) and free.contains(d.imm))
                         wide[d.imm] = (wide.get(d.imm) else 0) + 1
         # The constants the loop reads, and the copy of each.
         mut consts := List[float]()
@@ -96,6 +105,7 @@ pub fn hold_consts(f Func) Func
                     if d.op == "const"
                         and is_wide(d.imm)
                         and not KEEPS_CONST.contains(i.op)
+                        and not (LOGIC_OPS.contains(i.op) and free.contains(d.imm))
                         and (wide.get(d.imm) else 0) >= MIN_WIDE_USES
                         mut at := -1
                         for c in 0..iconsts.len()
