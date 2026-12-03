@@ -188,6 +188,8 @@ fn main() !
         "effects" =>
             io.exit(load.effects_command(args[1..], path.join(path.dir(compiler_dir()), "std")))
         "prove" =>
+            if args.len() > 1 and args[1] == "--lanes"
+                io.exit(prove_lanes_command(args[2..]))
             io.exit(load.prove_command(args[1..], path.join(path.dir(compiler_dir()), "std")))
         "check-errors" =>
             io.exit(api.errors_command(args[1..], path.join(path.dir(compiler_dir()), "std")))
@@ -309,6 +311,36 @@ fn lanes_command(rest List[str]) int
     if lines.is_empty()
         print("  every lane value is in a vector register")
     for l in lines
+        print(l)
+    0
+
+## `ail prove --lanes [--json] FILE` (prove.cmd.3, kksimp/ail#1639): for each byte dot product the optimiser left, the
+## bound of its unsigned bytes, what gives it, and the instructions that bound picks (compiler/mir/rangereport.ail).
+fn prove_lanes_command(rest List[str]) int
+    json := rest.contains("--json")
+    files := [a for a in rest if a != "--json"]
+    if files.len() != 1 or files[0].starts_with("-")
+        io.eprint("usage: ail prove --lanes [--json] FILE (prove.cmd.3)")
+        return 2
+    file := files[0]
+    dir := compiler_dir()
+    std := path.join(path.dir(dir), "std")
+    rt := runtime_with(path.join(dir, "rt/native"), file, "0", "0") else err
+        io.eprint("error[native.build.3]: can't read the runtime: {err}")
+        return 2
+    m := lower_file(file, rt, std) else err
+        io.eprint("error[native.build.3]: {err}")
+        return 1
+    rows := mir.range_rows(m)
+    if json
+        items := [
+            "\{\"fn\":{Json.Str(r.func).to_text()},\"k\":{r.k},\"bound\":{r.bound},\"source\":{Json.Str(r.source).to_text()},\"narrow\":{r.narrow}}"
+            for r in rows
+        ]
+        print("\{\"ail_api\":1,\"prove_lanes\":1,\"narrow\":{[r for r in rows if r.narrow].len()},\"total\":{rows.len()},\"dots\":[{items.join(",")}]}")
+        return 0
+    print("lane ranges ({file})")
+    for l in mir.range_report(rows)
         print(l)
     0
 

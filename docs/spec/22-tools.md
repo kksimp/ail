@@ -2947,7 +2947,8 @@ fn main()
 
 `ail prove` lists the contract checks the checker proves and leaves out
 ([contract.prove.1-3](20-contracts.md),
-[ADR 1055](../decisions/1055-contracts-proved-by-interval-facts.md)).
+[ADR 1055](../decisions/1055-contracts-proved-by-interval-facts.md)), and `ail prove --lanes` what byte ranges bought
+in lane kernels ([ADR 1485](../decisions/1485-prove-lanes-range-report.md)).
 
 **prove.cmd.1** — `ail prove [--json] FILE|DIR` loads and checks the program as
 `ail check` does; a program with errors prints them and exits 2, as does any
@@ -2985,6 +2986,26 @@ fn digit(n int) int
 
 fn main()
     print(digit(7))
+```
+
+**prove.cmd.3** — `ail prove --lanes [--json] FILE` builds FILE's code as `ail build` optimises it, without writing an
+executable, and prints `lane ranges (FILE)`, then for each byte dot product (`U8x32.dot4_u8i8`, std.lane.10) left in
+it, under the function it ended up in, ``dot4_u8i8 K: unsigned bytes at most B, from SOURCE: FORM``: `B` is the
+largest byte the unsigned operand can hold, `SOURCE` what gives that bound, and `FORM` the instructions it picks on
+x86-64 without AVX-VNNI (`vpmaddubsw` when `B` is at most 127, else the widening form). The last line is
+`N of M byte dot products narrowed by range`. With `--json` the answer is one object: `ail_api` (1), `prove_lanes`
+(1), `narrow`, `total` and `dots`, a list with `fn`, `k`, `bound`, `source` and `narrow` for each. A program that does
+not build prints its error and exits 1; any other flag or a missing operand exits 2. *(ADR 1485)*
+
+```ail tool=prove,--lanes,--json,FILE expect="narrow":true rules=prove.cmd.3
+fn dot(w lane.U8x32, x lane.I8x32) int
+    nib := lane.U8x32.from_list([15 for _ in 0..32])
+    w.bit_and(nib).dot4_u8i8(x, lane.I32x8.splat(0)).sum()
+
+fn main()
+    w := lane.U8x32.from_list([i * 7 for i in 0..32])
+    x := lane.I8x32.from_list([i - 16 for i in 0..32])
+    print(dot(w, x))
 ```
 
 ## Evaluating expressions
