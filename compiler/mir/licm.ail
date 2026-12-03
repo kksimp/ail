@@ -38,7 +38,7 @@ fn licm_loop(mut g Func, defs List[Def], lp LoopInfo)
                 stored.add(i.imm)
             elif i.op == "call" or i.op == "icall" or i.op == "utrap" or i.op == "trap"
                 return
-            elif i.op == "prim" and not pure_prim(i.name)
+            elif i.op == "prim" and not pure_prim(i.name) and not read_prim(i.name)
                 return
     mut lifted := List[Inst]()
     for b in lp.blocks
@@ -85,3 +85,10 @@ fn licm_solid(g Func, defs List[Def], v int) bool
         or i.name == "rt.list_new_for"
         or i.name == "rt.list_copy"
         or i.name == "rt.obj_new"
+
+## A primitive that reads memory and writes none: a binary read of `bytes` or a list (`load64`, `pload32`, ...,
+## type.bytes.15) leaves every field and header as it was.
+pub fn read_prim(name str) bool
+    match name
+        "load8" | "load64" | "loadf" | "loadf32" | "pload8" | "pload16" | "pload32" | "pload64" => true
+        _ => false
