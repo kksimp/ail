@@ -1,0 +1,89 @@
+## std.gpu.kv8 (spec std.gpu.56, ADR 1470): the 8-bit key and value cache on Metal, as `std.gpu` dispatches. The cache is
+## Q8_0 blocks (type.bytes.57): a KV head's rows of `hd / 32` blocks (34 bytes each) a position, `maxn` positions a KV
+## head, KV head after KV head. `write_job` rounds a token's keys or values into it with the integer-exact rule of
+## `push_q8_0`, so the GPU and the CPU write the same bytes for the same halves. `Attn.jobs` is one token's attention over
+## such caches in two dispatches: chunks of 256 positions a threadgroup (the scores as integer block sums of the query in
+## `i8`, the chunk's largest score, its exponentials and its weighted values), then one threadgroup a head that merges the
+## chunks. No position limit beyond the cache. The order of the float sums is the GPU's, so outputs are close to the CPU's
+## (`rows_q8_0`, `softmax_rows`, `mix_q8_0`), not the same bits. Metal only.
+
+use std.gpu
+use std.gpu.decode
+
+## The kernels. Blocks are read as 16-bit halves (34 is not a multiple of 4).
+KV8_MSL := "#include <metal_stdlib>\nusing namespace metal;\n\n// The block of the 32 halves at `h` at `o` (std.gpu.56, the rule of type.bytes.57): d = the half nearest a / 127 (the\n// single quotient, correctly rounded, then rounded to half: the exact quotient is never within 2^-19 of a half's midpoint),\n// each weight round(h / d), halves away from zero (the correctly rounded single quotient is a tie only when it is one).\nstatic inline void kv8_block(thread const half *h, device uchar *o) \{\n    float a = 0.0f;\n    for (int i = 0; i < 32; i++) a = max(a, fabs(float(h[i])));\n    half d = half(precise::divide(a, 127.0f));\n    ushort db = as_type<ushort>(d);\n    o[0] = uchar(db & 255u);\n    o[1] = uchar(db >> 8);\n    float df = float(d);\n    for (int i = 0; i < 32; i++) \{\n        int q = 0;\n        if (db != 0u) q = int(clamp(round(precise::divide(float(h[i]), df)), -127.0f, 127.0f));\n        o[2 + i] = uchar(q & 255);\n    }\n}\n\n// Thread i writes block i % (hd / 32) of KV head i / (hd / 32) of the token at position `pos`, from `x` (`nkv * hd` halves).\nkernel void kv8_write(\n    device const half *x [[buffer(0)]],\n    device uchar *cache [[buffer(1)]],\n    constant int &hd [[buffer(2)]],\n    constant int &maxn [[buffer(3)]],\n    constant int &pos [[buffer(4)]],\n    uint i [[thread_position_in_grid]]) \{\n    int nbk = hd / 32;\n    int kvh = int(i) / nbk;\n    int b = int(i) % nbk;\n    half h[32];\n    for (int k = 0; k < 32; k++) h[k] = x[32 * int(i) + k];\n    kv8_block(h, cache + (ulong(kvh) * ulong(maxn) + ulong(pos)) * ulong(34 * nbk) + ulong(34 * b));\n}\n\n// The same from `f32` numbers, each rounded to half first (to nearest, ties to even).\nkernel void kv8_write_f(\n    device const float *x [[buffer(0)]],\n    device uchar *cache [[buffer(1)]],\n    constant int &hd [[buffer(2)]],\n    constant int &maxn [[buffer(3)]],\n    constant int &pos [[buffer(4)]],\n    uint i [[thread_position_in_grid]]) \{\n    int nbk = hd / 32;\n    int kvh = int(i) / nbk;\n    int b = int(i) % nbk;\n    half h[32];\n    for (int k = 0; k < 32; k++) h[k] = half(x[32 * int(i) + k]);\n    kv8_block(h, cache + (ulong(kvh) * ulong(maxn) + ulong(pos)) * ulong(34 * nbk) + ulong(34 * b));\n}\n\nstatic inline float kv8_scale(device const uchar *blk) \{\n    return float(as_type<half>(*(device const ushort *)blk));\n}\n\n// One chunk of 256 positions of one head, a threadgroup of 256 (threadgroup g: head g / nchunks, chunk g % nchunks). `hd` a\n// multiple of 32 dividing 256. The query (f32, `nh * hd`) is rounded to i8 a block of 32 by its largest magnitude; a position's\n// score is the sum over its blocks, in order, of float(isum) * (d * sq), times `scale`. Writes, at `part + g * (hd + 2)`, the\n// chunk's largest score m, the sum l of exp(score - m) and the `hd` sums of exp(score - m) * d * q of the values.\nkernel void kv8_part(\n    device const float *q [[buffer(0)]],\n    device const uchar *kc [[buffer(1)]],\n    device const uchar *vc [[buffer(2)]],\n    device float *part [[buffer(3)]],\n    constant int &n [[buffer(4)]],\n    constant int &rep [[buffer(5)]],\n    constant int &hd [[buffer(6)]],\n    constant int &maxn [[buffer(7)]],\n    constant int &scale_bits [[buffer(8)]],\n    constant int &nchunks [[buffer(9)]],\n    uint gid [[thread_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]],\n    uint sg [[simdgroup_index_in_threadgroup]],\n    uint lane [[thread_index_in_simdgroup]]) \{\n    threadgroup float qf[256];\n    threadgroup char qi[256];\n    threadgroup float sq[8];\n    threadgroup float sc[256];\n    threadgroup float red[8];\n    threadgroup float acc[256];\n    int g = int(gid) / 256;\n    int h = g / nchunks;\n    int c = g % nchunks;\n    int kvh = h / rep;\n    int nbk = hd / 32;\n    int rowb = 34 * nbk;\n    if (int(lid) < hd) qf[lid] = q[h * hd + int(lid)];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (int(lid) < nbk) \{\n        float a = 0.0f;\n        for (int i = 0; i < 32; i++) a = max(a, fabs(qf[32 * int(lid) + i]));\n        sq[lid] = a == 0.0f ? 1.0f : a / 127.0f;\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (int(lid) < hd) qi[lid] = char(clamp(round(qf[lid] / sq[int(lid) / 32]), -127.0f, 127.0f));\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    int t = c * 256 + int(lid);\n    float s = -INFINITY;\n    if (t < n) \{\n        device const uchar *row = kc + (ulong(kvh) * ulong(maxn) + ulong(t)) * ulong(rowb);\n        float acc0 = 0.0f;\n        for (int b = 0; b < nbk; b++) \{\n            device const uchar *blk = row + 34 * b;\n            device const ushort *w = (device const ushort *)(blk + 2);\n            int isum = 0;\n            for (int k = 0; k < 16; k++) \{\n                ushort v = w[k];\n                isum += int(as_type<char>(uchar(v & 255u))) * int(qi[32 * b + 2 * k]) + int(as_type<char>(uchar(v >> 8))) * int(qi[32 * b + 2 * k + 1]);\n            }\n            acc0 = acc0 + float(isum) * (kv8_scale(blk) * sq[b]);\n        }\n        s = acc0 * as_type<float>(scale_bits);\n    }\n    float mx = simd_max(s);\n    if (lane == 0u) red[sg] = mx;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    mx = red[0];\n    for (int i = 1; i < 8; i++) mx = max(mx, red[i]);\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float e = t < n ? exp(s - mx) : 0.0f;\n    sc[lid] = e;\n    float l = simd_sum(e);\n    if (lane == 0u) red[sg] = l;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float tot = 0.0f;\n    for (int i = 0; i < 8; i++) tot += red[i];\n    int parts = 256 / hd;\n    int f = int(lid) % hd;\n    int p = int(lid) / hd;\n    int t1 = min(256, n - c * 256);\n    float o = 0.0f;\n    for (int k = p; k < t1; k += parts) \{\n        device const uchar *blk = vc + (ulong(kvh) * ulong(maxn) + ulong(c * 256 + k)) * ulong(rowb) + ulong(34 * (f / 32));\n        o = fma(sc[k] * kv8_scale(blk), float(as_type<char>(blk[2 + f % 32])), o);\n    }\n    acc[lid] = o;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    device float *pp = part + ulong(g) * ulong(hd + 2);\n    if (int(lid) < hd) \{\n        float r = 0.0f;\n        for (int k = 0; k < parts; k++) r += acc[k * hd + int(lid)];\n        pp[2 + int(lid)] = r;\n    }\n    if (lid == 0u) \{\n        pp[0] = mx;\n        pp[1] = tot;\n    }\n}\n\n// The chunks of head g merged, a threadgroup of `hd` threads a head: m = the largest chunk maximum, then\n// out = sum(o_c * exp(m_c - m)) / sum(l_c * exp(m_c - m)), chunks in order.\nkernel void kv8_merge(\n    device const float *part [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &hd [[buffer(2)]],\n    constant int &nchunks [[buffer(3)]],\n    uint gid [[thread_position_in_grid]]) \{\n    int h = int(gid) / hd;\n    int f = int(gid) % hd;\n    device const float *pp = part + ulong(h * nchunks) * ulong(hd + 2);\n    float m = -INFINITY;\n    for (int c = 0; c < nchunks; c++) m = max(m, pp[c * (hd + 2)]);\n    float l = 0.0f;\n    float o = 0.0f;\n    for (int c = 0; c < nchunks; c++) \{\n        float k = exp(pp[c * (hd + 2)] - m);\n        l = fma(pp[c * (hd + 2) + 1], k, l);\n        o = fma(pp[c * (hd + 2) + 2 + f], k, o);\n    }\n    out[gid] = o / l;\n}\n"
+
+## The positions of one chunk of `Attn.jobs`.
+pub CHUNK := 256
+
+## The pipelines of the 8-bit cache (std.gpu.56).
+pub struct Kv8
+    pub write gpu.Pipeline
+    pub write_f gpu.Pipeline
+    pub part gpu.Pipeline
+    pub merge gpu.Pipeline
+
+## Compiles the kernels once (std.gpu.56). Metal only: on Vulkan it returns the error of `Device.library`.
+pub fn pipelines(dev gpu.Device) Kv8 ! gpu.GpuError
+    if dev.vulkan()
+        return gpu.GpuError(why: "std.gpu.56: the 8-bit cache kernels are Metal only")
+    lib := dev.library(KV8_MSL)?
+    Kv8(
+        write: lib.pipeline(dev, "kv8_write")?,
+        write_f: lib.pipeline(dev, "kv8_write_f")?,
+        part: lib.pipeline(dev, "kv8_part")?,
+        merge: lib.pipeline(dev, "kv8_merge")?,
+    )
+
+## The bytes of a cache of `nkv` KV heads of `hd` numbers (a multiple of 32) and `maxn` positions (std.gpu.56).
+pub fn cache_bytes(nkv int, hd int, maxn int) int
+    nkv * maxn * 34 * (hd / 32)
+
+## The bytes of the scratch of `Attn.jobs` for `nh` heads of `hd` and up to `maxn` positions.
+pub fn scratch_bytes(nh int, hd int, maxn int) int
+    4 * nh * ((maxn + CHUNK - 1) / CHUNK) * (hd + 2)
+
+## Writes the token at `pos` into `cache` (std.gpu.56): `x` holds `nkv * hd` numbers, halves (`half` true) or `f32`; the
+## blocks are those `push_q8_0` makes of the same halves, bit for bit.
+pub fn Kv8.write_job(self, x gpu.Buffer, half bool, cache gpu.Buffer, nkv int, hd int, maxn int, pos int) gpu.Job
+    assert(hd % 32 == 0 and hd >= 32 and pos >= 0 and pos < maxn, "std.gpu.56: hd a multiple of 32, pos inside the cache")
+    gpu.Job(
+        p: if half then self.write else self.write_f,
+        bufs: [x, cache],
+        consts: [hd, maxn, pos],
+        n: nkv * hd / 32,
+    )
+
+## One token's attention (std.gpu.56): `q` holds `nh * hd` `f32` (head `h` uses KV head `h / (nh / nkv)`), the caches
+## positions `0 .. n - 1`; `out` gets `nh * hd` `f32`. `scratch` is at least `scratch_bytes(nh, hd, n)`. `hd` is 32, 64,
+## 128 or 256; `scale` multiplies the scores (usually `1 / sqrt(hd)`).
+pub fn Kv8.attn_jobs(
+    self,
+    q gpu.Buffer,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    scratch gpu.Buffer,
+    out gpu.Buffer,
+    n int,
+    nh int,
+    nkv int,
+    hd int,
+    maxn int,
+    scale float,
+) List[gpu.Job]
+    assert(
+        n >= 1 and n <= maxn and nkv >= 1 and nh % nkv == 0 and (hd == 32 or hd == 64 or hd == 128 or hd == 256),
+        "std.gpu.56: 1 <= n <= maxn, whole query groups, hd 32, 64, 128 or 256",
+    )
+    nchunks := (n + CHUNK - 1) / CHUNK
+    bits := decode.f32_bits(scale.to_f32())
+    [
+        gpu.Job(
+            p: self.part,
+            bufs: [q, kc, vc, scratch],
+            consts: [n, nh / nkv, hd, maxn, bits, nchunks],
+            n: nh * nchunks * CHUNK,
+            tg: CHUNK,
+        ),
+        gpu.Job(p: self.merge, bufs: [scratch, out], consts: [hd, nchunks], n: nh * hd, tg: hd),
+    ]

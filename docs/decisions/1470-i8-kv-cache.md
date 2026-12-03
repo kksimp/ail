@@ -4,7 +4,7 @@
 - **Date:** 2026-12-03
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer approved the 8-bit cache idea on 2026-12-03 (kksimp/ail#2148)
 - **Topic:** 04 — Types
-- **Spec rules:** [type.bytes.57](../spec/04-types.md)
+- **Spec rules:** [type.bytes.57](../spec/04-types.md), [std.gpu.56](../spec/std-gpu.md)
 - **Relates to:** [ADR 1361](1361-decode-step-kernels.md), [ADR 1346](1346-rows-fold-kernels.md), [ADR 1344](1344-block-q-multi-token.md)
 
 ## Context
@@ -32,7 +32,13 @@ Cloud x86-64 and qemu ARM64, `tests/native/run/kvq_q8.ail`: 96 `mix_q8_0` cases 
 ## Consequences
 
 - ail-llm opts in with its own quality check against the half-precision cache (kksimp/Ail-LLM#98); the half-precision path is unchanged.
-- The GPU part (a Metal writer that gives the same bytes, and Q8_0 attention kernels for the decoder) follows as its own change with its own rule.
+- The GPU part is `std.gpu.kv8` (std.gpu.56), a module of its own so the decoder's files are untouched; the decoder or ail-llm wires it in.
+
+## The GPU part (std.gpu.56)
+
+- **The writer** `kv8_write` is the same rule in Metal: `half(precise::divide(a, 127.0f))` and `round(precise::divide(h, d))`. A correctly rounded single quotient is far enough from every midpoint and tie (the bounds above), so the bytes equal `push_q8_0`'s. Before any Mac run, the kernel's code compiled as C++ gave the same bytes as `push_q8_0` on 200,000 blocks (random numbers at 40 scales, ties, every finite half pattern).
+- **The attention** has two dispatches. First, a threadgroup of 256 for each head and chunk of 256 positions: the query in `i8`, one position a thread (integer block sums, the fold in single precision), the chunk's maximum, its exponentials and the weighted values. Then a threadgroup a head merges the chunks with the usual rescaling by `exp(m_c - m)`. The decoder's one-job kernels keep the scores of a head in threadgroup memory and so stop at 2,048 positions; the 8-bit cache matters most beyond that, so it has no such limit.
+- **Rejected:** wiring it into `Decoder.step` here. `std/gpu/token.ail` belongs to the GPU lane; a module of jobs lets the decoder (or ail-llm) choose how to use it.
 
 ## Rejected alternatives
 
