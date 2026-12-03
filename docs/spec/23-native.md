@@ -805,8 +805,11 @@ interval of `i` (native.range.1) lies within `0` and the length that the branche
 before it give `xs`, where nothing in the function changes `xs`'s length: `xs` is a
 parameter or the result of a call, and only `len`, `get`, `set`, `cap` and `data`
 read it (a call, a store, a jump or a return that takes it ends the rule for it).
+The same length decides a comparison with `xs.len()` or `xs.len() - c`, such as the
+range test of a lane load (`at <= xs.len() - 32`, std.lane.14), which reads the list
+through its `data` and so leaves this rule in force for its other accesses.
 Every other access keeps its check and its trap. `AIL_OPT_OFF=vrbounds` turns it
-off. *(ADR 1392)*
+off. *(ADRs 1392, 1480)*
 
 ```ail rules=native.range.4
 fn sum(m List[int], c int) int
