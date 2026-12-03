@@ -208,11 +208,10 @@ fn Lower.lane_static(mut self, n str, name str, args List[ast.Arg], npos ast.Pos
     user_call(key, [b.id, at.id], sig.ret, npos, key)
     finish(unreachable_term())
     cur = good
-    x := op(
-        if bcast then "lbcast16" else "lload",
-        [b.id, op("add", [at.id, konst(16, Ty.Int)], Ty.Int)],
-        Ty.Vec4,
-    )
+    # The bytes start 16 past the object (its header): that is the `imm` of the load, not an `add` of its own.
+    mut ld := inst(-1, if bcast then "lbcast16" else "lload", [b.id, at.id])
+    ld.imm = 16
+    x := emit(ld, Ty.Vec4)
     Val(id: self.lane_obj(sig.ret, x), ty: sig.ret)
 
 ## `lane.hsum8(a, b, c, d, e, f, g, h)` (std.lane.11): the eight vectors to one, as `lhsum8`.
