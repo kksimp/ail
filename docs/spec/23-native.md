@@ -591,6 +591,24 @@ fn main()
     print(row(a, b, 8, 32))
 ```
 
+**native.bce.22** — Outside a loop that native.bce.11 serves, a list read or written twice or more (`xs[i]`,
+`xs[i] = v`) in a run of instructions that cannot change a list's length or element pointer (no call, no store but
+to an element or a struct's field, no primitive with effects) may read its length and element pointer once for the
+run. Each check keeps its place, index, site and the length it reports, so a trap is the same, after the same
+effects. `AIL_OPT_OFF=splitget` reads them at every access. *(ADR 1479)*
+
+```ail rules=native.bce.22
+fn pair(mut w List[u8], sb List[u8], k int)
+    w[0] = sb[k]          # sb's and w's element pointers read once,
+    w[1] = sb[k + 1]      # and `k + 1` is the load's displacement
+
+fn main()
+    mut w := [(0).to_u8() for _ in 0..2]
+    sb := [(x * 3).to_u8() for x in 0..8]
+    pair(mut w, sb, 2)
+    print(w)              # [6, 9]
+```
+
 **native.promote.1** — In a counted loop (native.bce.1) that has no loop inside
 it, whose every operation is unchecked (no trap can happen in it) and calls
 nothing, the elements `xs[x + k]` it assigns, with `xs` and `x` unchanged by
