@@ -1,0 +1,42 @@
+## 32-bit integer math in a kernel (kksimp/ail#1623 item 2): `u32_le` words as `u32`, nibbles with `u32` bit ops,
+## products summed in `i32`; `ail gpu-msl` emits `uint` and `int`, which Apple GPUs run natively. The loop
+## parameter is the third, whatever its name, and the comprehension is a `return` (#1623 item 8).
+struct Dim
+    rows int
+    words int
+
+fn row(d bytes, m Dim, which int, x List[int]) int
+    mut s := 0.to_i32()
+    mut at := 4 * which * m.words
+    for w in 0..m.words
+        v := d.u32_le(at).to_u32()
+        for k in 0..8
+            q := (v >> (4 * k)) & 15
+            s += (q.to_i32() - 8) * x[8 * w + k].to_i32()
+        at += 4
+    s.to_int()
+
+fn mv(d bytes, m Dim, x List[int]) List[int]
+    return [row(d, m, r, x) par for r in 0..m.rows]
+
+fn main()
+    m := Dim(rows: 5000, words: 4)
+    mut bl := List[u8]()
+    for i in 0..4 * m.rows * m.words
+        bl.push((i * 2654435761 % 251).to_u8())
+    d := bytes.from_list(bl)
+    x := [(k * 7) % 255 - 127 for k in 0..8 * m.words]
+    got := mv(d, m, x)
+    mut bad := 0
+    for r in 0..m.rows
+        mut s := 0
+        for w in 0..m.words
+            at := 4 * (r * m.words + w)
+            for k in 0..8
+                b := bl[at + k / 2].to_int()
+                q := if k % 2 == 0 then b & 15 else b >> 4
+                s += (q - 8) * x[8 * w + k]
+        if got[r] != s
+            bad += 1
+    print(got.len())
+    print(bad)

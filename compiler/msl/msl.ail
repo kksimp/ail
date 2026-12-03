@@ -4,11 +4,15 @@
 ## thread number; every name the body reads is a buffer (a `List`) or a
 ## constant (a scalar), and a list the body writes with `out[i] = e` is a
 ## buffer written. Float results follow the approximate-precision rule of ADR 0247 (`float` is
-## single precision on the GPU); `int` is `long`, so integer kernels equal the CPU bit for bit.
+## single precision on the GPU); `int` is `long`, so integer kernels equal the CPU bit for bit. A sized
+## integer is computed in its own width (`i32` is `int`, `u32` is `uint`), so a kernel that converts to
+## `u32` or `i32` gets 32-bit integer math, which Apple GPUs run natively (they emulate 64-bit, #1623 item 2);
+## where the CPU would trap (overflow, a conversion out of range) the kernel wraps, as std.gpu.6 says.
 ## The subset: `int`, `float`, `f32`, sized ints and `bool` scalars and lists of them; `+ - * / %`,
 ## comparisons, `and`, `or`, `not`, negation; `let`, assignment and `op=` to a local or to an
 ## element of a list; `if`/`elif`/`else`, `while`, counted inner `for`, `break`, `continue`; and the methods
-## `shr shl bit_and bit_or bit_xor abs min max sqrt to_float to_int to_f32` and `len`. Anything else
+## `shr shl bit_and bit_or bit_xor abs min max sqrt to_float to_int to_f32`, the sized conversions
+## `to_i8 to_u8 to_i16 to_u16 to_i32 to_u32 to_i64 to_u64` and `len`. Anything else
 ## is reported with the reason, and the loop stays on the CPU.
 use ast
 use syntax
@@ -80,6 +84,27 @@ fn msl_type(ty str) str
         "i8" => "char"
         "bool" => "bool"
         _ => ""
+
+## The type of the one argument of a shift as written (a literal is an `int`).
+fn args_ty(args List[ast.Arg], vals List[Ex]) str
+    if is_int_lit(args[0].value)
+        return "int"
+    vals[0].ty
+
+## A shift count for a `ty` receiver.
+fn count(ty str, c Ex) str
+    if ty == "int" or c.ty == ty
+        return c.text
+    "{msl_type(ty)}({c.text})"
+
+## The sized integer types other than `int`.
+SIZED := ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"]
+
+## `text` cast back to `ty` when MSL promoted it to `int`.
+fn wrap(narrow bool, ty str, text str) str
+    if narrow
+        return "{msl_type(ty)}{text}"
+    text
 
 fn Em.reject(mut self, why str) Ex
     if self.why.is_empty()
@@ -195,17 +220,51 @@ fn Em.index_expr(mut self, recv ast.Expr, idx ast.Expr) Ex
 fn Em.unary_expr(mut self, op ast.UnOp, x ast.Expr) Ex
     v := self.expr(x)
     match op
-        Neg => Ex(text: "(-{v.text})", ty: v.ty)
+        Neg => Ex(text: wrap(is_narrow(v.ty), v.ty, "(-{v.text})"), ty: v.ty)
         Not => Ex(text: "(!{v.text})", ty: "bool")
         Spawn => self.reject("`spawn`")
 
+## A literal `e` (emitted as `x`) given the type `ty` of the other operand, as the checker types it: `s + 3`
+## with `s` an `i32` adds an `i32` 3. Anything else is `x` unchanged.
+fn fit(e ast.Expr, x Ex, ty str) Ex
+    if x.ty == ty
+        return x
+    if x.ty == "int" and is_int(ty) and is_int_lit(e)
+        t := msl_type(ty)
+        inner := if x.text.starts_with("long(") then x.text.slice(5, x.text.len() - 1) else x.text
+        return Ex(text: "{t}({inner})", ty: ty)
+    if x.ty == "float" and ty == "f32" and is_float_lit(e)
+        return Ex(text: x.text, ty: ty)
+    x
+
+fn is_int_lit(e ast.Expr) bool
+    match e
+        Int(_, _) => true
+        Unary(o, x, _) => o == ast.UnOp.Neg and is_int_lit(x)
+        _ => false
+
+fn is_float_lit(e ast.Expr) bool
+    match e
+        Float(_, _) => true
+        Unary(o, x, _) => o == ast.UnOp.Neg and is_float_lit(x)
+        _ => false
+
+## Whether MSL promotes `ty`'s arithmetic to `int` (C's integer promotions), so a result is cast back.
+fn is_narrow(ty str) bool
+    ty == "u8" or ty == "i8" or ty == "u16" or ty == "i16"
+
 fn Em.binary_expr(mut self, op ast.BinOp, l ast.Expr, r ast.Expr) Ex
-    a := self.expr(l)
-    b := self.expr(r)
+    a0 := self.expr(l)
+    b0 := self.expr(r)
+    a := fit(l, a0, b0.ty)
+    b := fit(r, b0, a.ty)
     if a.ty != b.ty
         return self.reject("operands of two types, `{a.ty}` and `{b.ty}`")
-    ty := if is_cmp(op) then "bool" else a.ty
-    Ex(text: "({a.text} {op_text(op)} {b.text})", ty: ty)
+    if is_cmp(op)
+        return Ex(text: "({a.text} {op_text(op)} {b.text})", ty: "bool")
+    if is_narrow(a.ty)
+        return Ex(text: "{msl_type(a.ty)}({a.text} {op_text(op)} {b.text})", ty: a.ty)
+    Ex(text: "({a.text} {op_text(op)} {b.text})", ty: a.ty)
 
 fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
     if name == "len" and args.is_empty()
@@ -228,24 +287,33 @@ fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
     x := self.expr(recv)
     mut vals := List[Ex]()
     for a in args
-        vals.push(self.expr(a.value))
+        vals.push(fit(a.value, self.expr(a.value), x.ty))
     one := vals.len() == 1
+    # The sized conversions: the value in that type's width (it wraps where the CPU would trap, std.gpu.6).
+    if name.starts_with("to_") and SIZED.contains(name.slice(3, name.len()))
+        if vals.is_empty() and is_num(x.ty)
+            to := name.slice(3, name.len())
+            return Ex(text: "{msl_type(to)}({x.text})", ty: to)
+        return self.reject("the method `{name}` on a `{x.ty}`")
+    nw := is_narrow(x.ty)
     match name
         "shr" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} >> {vals[0].text})", ty: x.ty)
+            # The count is an `int` (expr.bit.2, type.num.23); for a sized receiver it is cast to its width.
+            if one and is_int(x.ty) and is_int(args_ty(args, vals))
+                return Ex(text: wrap(nw, x.ty, "({x.text} >> {count(x.ty, vals[0])})"), ty: x.ty)
         "shl" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} << {vals[0].text})", ty: x.ty)
+            # The count is an `int` (expr.bit.2, type.num.23); for a sized receiver it is cast to its width.
+            if one and is_int(x.ty) and is_int(args_ty(args, vals))
+                return Ex(text: wrap(nw, x.ty, "({x.text} << {count(x.ty, vals[0])})"), ty: x.ty)
         "bit_and" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} & {vals[0].text})", ty: x.ty)
+            if one and is_int(x.ty) and vals[0].ty == x.ty
+                return Ex(text: wrap(nw, x.ty, "({x.text} & {vals[0].text})"), ty: x.ty)
         "bit_or" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} | {vals[0].text})", ty: x.ty)
+            if one and is_int(x.ty) and vals[0].ty == x.ty
+                return Ex(text: wrap(nw, x.ty, "({x.text} | {vals[0].text})"), ty: x.ty)
         "bit_xor" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} ^ {vals[0].text})", ty: x.ty)
+            if one and is_int(x.ty) and vals[0].ty == x.ty
+                return Ex(text: wrap(nw, x.ty, "({x.text} ^ {vals[0].text})"), ty: x.ty)
         "wrapping_add" =>
             if one and x.ty == "int" and vals[0].ty == "int"
                 return Ex(text: "long(ulong({x.text}) + ulong({vals[0].text}))", ty: "int")
@@ -348,7 +416,7 @@ fn Em.stmt(mut self, s ast.Stmt, depth int) List[str]
             []
 
 fn Em.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, p str) List[str]
-    v := self.expr(value)
+    v0 := self.expr(value)
     mut lhs := ""
     mut lty := ""
     match target
@@ -373,6 +441,7 @@ fn Em.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, p str) Li
         _ =>
             self.reject("an assignment target the GPU subset does not have")
             return []
+    v := fit(value, v0, lty)
     if lty != v.ty
         self.reject("an assignment of `{v.ty}` to a `{lty}`")
         return []
@@ -626,7 +695,9 @@ fn fn_kernels(f ast.FnDecl) List[str]
             _ => continue
     out
 
-## The parallel comprehensions `[f(.., r, ..) par for r in 0..n]` in `e`, as (callee, loop variable).
+## The parallel comprehensions `[f(.., r, ..) par for r in 0..n]` in `e`, as the callee and the position of
+## the argument that is the loop variable (the parameter at that position is the kernel's thread number, whatever
+## its name, as the offload in compiler/mir/lower_gpu.ail matches it).
 fn comps_of(e ast.Expr) List[str]
     mut out := List[str]()
     match e
@@ -636,11 +707,11 @@ fn comps_of(e ast.Expr) List[str]
                     Call(callee, args, _) =>
                         match callee
                             Name(fname, _) =>
-                                for a in args
-                                    match a.value
+                                for i in 0..args.len()
+                                    match args[i].value
                                         Name(v, _) =>
                                             if v == clauses[0].var
-                                                out.push("{fname} {v}")
+                                                out.push("{fname} {i}")
                                         _ => continue
                             _ => out.push("")
                     _ => out.push("")
@@ -666,6 +737,11 @@ fn stmts_comps(body List[ast.Stmt]) List[str]
                 for l in comps_of(e)
                     if l != ""
                         out.push(l)
+            Return(value, _) =>
+                if e := value
+                    for l in comps_of(e)
+                        if l != ""
+                            out.push(l)
             _ => continue
     out
 
@@ -679,11 +755,8 @@ fn comp_kernels(f ast.FnDecl, prog ast.Program) List[str]
             if c.name != parts[0]
                 continue
             mut loop_param := ""
-            mut pos := -1
-            for i in 0..c.params.len()
-                if c.params[i].name == parts[1]
-                    pos = i
-            if pos >= 0
+            pos := parts[1].to_int() else -1
+            if pos >= 0 and pos < c.params.len()
                 loop_param = c.params[pos].name
             kname := "{f.name}_{c.name}{k}"
             k += 1
