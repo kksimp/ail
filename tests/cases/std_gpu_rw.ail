@@ -1,7 +1,9 @@
 ## std.gpu.3: a buffer's reads and writes are whole-block copies (kksimp/ail#1599) with the same numbers as before: floats
 ## rounded to single precision, 32-bit integers sign-extended, sums read as `read_i32`, short and empty reads.
+## `decode.open32` on Vulkan fails with `GpuError` (std.gpu.4, std.gpu.25).
 ## Prints `gpu rw ok` on every host: where there is neither Metal nor Vulkan it stops there.
 use std.gpu
+use std.gpu.decode
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
@@ -25,4 +27,11 @@ fn main() ! gpu.GpuError
     # A write shorter than an earlier one leaves the rest as it was.
     b.write_f32([1.5])
     assert(b.read_i32(2) == [1069547520, 7], "a short write")
+    # An MSL library on a Vulkan device is a `GpuError` of std.gpu.4, not a trap loading the Objective-C runtime.
+    if dev.vulkan()
+        _ := decode.open32(dev) else e
+            assert(e.why.starts_with("std.gpu.4"), "open32 on Vulkan: {e.why}")
+            print("gpu rw ok")
+            return
+        assert(false, "open32 opened on Vulkan")
     print("gpu rw ok")
