@@ -43,6 +43,18 @@ Cloud, 4 equal vCPU: tools/par-cores/probes/spare.ail with `AIL_SPARE_THREADS=1`
 nested-wait case with one spare worker do not stall. Whether QoS 17 keeps a macOS spare worker on the efficiency cores is measured
 on the M2 (see the PR).
 
+## Measured on the M2 (4 + 4, load about 3; tools/par-cores/mac-spare-job.sh, 15 runs, decode-shaped main loop)
+
+| helper | main loop median | helper regions |
+|---|---|---|
+| none | 116 ms | |
+| in the default pool, beside the main loop | 128 | 4148 |
+| spare pool, 1 worker | 122 | 4489 |
+| spare pool, 2 workers | 128 | 3025 |
+| spare pool, 4 workers | 131 | 3044 |
+
+An arithmetic-only helper gives the same figures, so it is not memory bandwidth. The cost rises with the number of spare workers, and the helper does fewer regions with more of them: its regions are about 40 us, and waking and joining four efficiency cores for each is the cost. Binding works (QoS 25 puts the helper on the fast cores: 156 ms). So a spare helper beats sharing only at 1 or 2 workers; set `AIL_SPARE_THREADS` for it, or run the helper's work as one task rather than as tiny `par` regions. A program-set cap (`task.set_spare_threads`) is the follow-up if ail-llm wants it.
+
 ## Rejected alternatives
 
 - **A `spawn on spare` form or a keyword.** A syntax change, which needs the designer's approval (AGENTS.md).
