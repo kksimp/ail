@@ -1238,10 +1238,18 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1462](1462-gpu-attention-short-runs.md) | A head's GPU attention in short runs of loads: 10.90 ms a token on the M2 (std.gpu.50) *(delegated)* | Accepted | 2026-12-02 |
 | [1463](1463-rows-q6k-fast.md) | `ys.rows_q6_k_fast`: opt-in fast Q6_K rows, one activation scale a super-block, single precision (type.bytes.55) *(delegated)* | Accepted | 2026-12-02 |
 | [1469](1469-rows-q4k-planes.md) | `ys.rows_q4_k_planes`: Q4_K rows for up to five prompt tokens of three digit planes, the sums and fold in the runtime's kernels (type.bytes.56) *(delegated)* | Accepted | 2026-12-03 |
+| [1471](1471-std-sched.md) | `std.sched`: compute units and a learned row split between them, bus-aware, with no probing tax (std.sched.1 to std.sched.8) *(delegated)* | Accepted | 2026-12-03 |
 | [1464](1464-heap-goal-held-to-free-memory.md) | Linux: a heap goal above 256 MiB is held so the heap fits in three quarters of the memory it holds plus `MemAvailable`; never below one times live *(delegated)* | Accepted | 2026-12-02 |
 | [1465](1465-gpu-mapped-weights.md) | GPU weights from a mapped file with no `bytes` copies (std.gpu.54) *(delegated)* | Accepted | 2026-12-02 |
 | [1468](1468-gpu-float-batched-product.md) | The float batched product of GPU prefill, and its attention in one job (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
+| [1476](1476-gpu-small-prefill-batches.md) | Small GPU prefill batches: `gemv_t`, tiles of 16 and 32 x 128 (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
+| [1477](1477-gpu-kquant-prefill.md) | GGUF K-quant matrices in the GPU Prefiller: the tiled product unpacking Q4_K and Q6_K blocks (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
+| [1470](1470-i8-kv-cache.md) | An 8-bit key and value cache: Q8_0 blocks, an exact writer `push_q8_0` and the value mix `mix_q8_0` (type.bytes.57) *(delegated)* | Accepted | 2026-12-03 |
 | [1451](1451-std-neural-core-ml.md) | `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13) *(delegated)* | Accepted | 2026-12-01 |
 | [1466](1466-core-topology-and-spare-pool.md) | `task.cores_fast/slow/logical` and a spare pool on the cores the default pool does not use (conc.par.28) *(delegated)* | Accepted | 2026-12-02 |
 | [1467](1467-neural-decode-session.md) | `std.neural` decode session: on-device pick head, `Session.feed`/`truncate`/`submit`, `engine`, compiled-model cache (std.neural.21 to 26) *(delegated)* | Accepted | 2026-12-02 |
+| [1472](1472-guide-checker-as-a-library.md) | `compiler/guide`: what may follow an unfinished program, a stable library for guided decoding (Earley over grammar.ebnf) *(delegated)* | Accepted | 2026-12-03 |
+| [1473](1473-traps-of-fallible-tasks-are-trapped.md) | A trap in a task whose function can fail is its `Trapped` failure (`wait`, `wait_all`), and `t.wait()?` passes `Trapped` on instead of ending the program (amends conc.task.6, conc.task.8, native.task.1; kksimp/ail#1742) *(delegated)* | Accepted | 2026-12-03 |
+| [1485](1485-prove-lanes-range-report.md) | `ail prove --lanes`: what byte ranges bought in lane kernels; `from_list` of literals is constant (prove.cmd.3) *(delegated)* | Accepted | 2026-12-03 |
+| [1488](1488-mid-size-blocks-from-thread-cache.md) | With threads, 10 to 14 KiB blocks come from the running thread's cache, a refill takes several (amends conc.par.24) *(delegated)* | Accepted | 2026-12-03 |
 | [1484](1484-pack-i8-rows.md) | `pack_i8_rows`: 8-bit activation packing in the GGUF rows order, with a `mid` correction (type.bytes.58) *(delegated)* | Accepted | 2026-12-03 |

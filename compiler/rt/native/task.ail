@@ -557,23 +557,10 @@ fn on_trap(kind int, a int, b int, head str, op str, tail str)
         det_end(p + P_DET, k + 1)
     restart(stack_top(p, k), k)
 
-## `t.wait()?` in `main`: sleep until the task ends, then its result word; a
-## trapped task ends the program as the interpreter's uncaught `Trapped`
-## does (conc.task.6, native.task.1).
-fn task_wait(rec int, at1 str, at2 str) int
-    det_yield()
-    if wait_done_dl(rec, true)
-        return 0
-    if atomic_load(rec + T_STATE) == 3
-        report_trapped(rec, at1, at2)
-    if atomic_load(rec + T_STATE) == 4
-        err_restore(load64(rec + T_RESULT))
-        return 0
-    load64(rec + T_RESULT)
-
-## `t.wait() else ...`: the result, or, when the task trapped, the failure
-## `Trapped(rule, message)` in the error slot (conc.task.6) and 0.
-fn task_try(rec int, at str, own int) int
+## `t.wait() else ...` and `t.wait()?`: the result, or, when the task trapped,
+## the failure `Trapped(rule, message)` in the error slot and 0, whether or not
+## the task's function has errors of its own (conc.task.6, ADR 1473).
+fn task_try(rec int, at str) int
     det_yield()
     if wait_done_dl(rec, true)
         return 0
@@ -582,9 +569,6 @@ fn task_try(rec int, at str, own int) int
         return 0
     if atomic_load(rec + T_STATE) != 3
         return load64(rec + T_RESULT)
-    # A function with an error type of its own can't hold a `Trapped`.
-    if own != 0
-        report_trapped(rec, at, at)
     trapped_error(rec, at)
     0
 
@@ -694,51 +678,6 @@ fn wait_leave()
     else
         store64(p + P_BLOCKED, load64(p + P_BLOCKED) - 1)
     unlock(p + P_LOCK)
-
-## `error: Trapped(rule: "RULE", message: "LINE:COL: MESSAGE")` on standard
-## error, then exit 1. The trap's head is `PATH:LINE:COL: trap[RULE]: `.
-fn report_trapped(rec int, at1 str, at2 str)
-    h := load64(rec + T_HEAD)
-    n := load64(h)
-    d := h + 16
-    # `trap[`
-    mut t := 0
-    while t + 5 <= n and not is_trap_mark(d + t)
-        t += 1
-    # The location: the digits and colon before `: trap[`.
-    mut j := t - 3
-    while j >= 0 and load8(d + j) >= 48 and load8(d + j) <= 57
-        j -= 1
-    j -= 1
-    while j >= 0 and load8(d + j) >= 48 and load8(d + j) <= 57
-        j -= 1
-    # The program ends here, so the main thread's cleanups run (own.defer.1).
-    unwind_run()
-    flush()
-    out_str("error: Trapped(rule: \"")
-    mut e := t + 5
-    while e < n and load8(d + e) != 93
-        e += 1
-    out_bytes(d + t + 5, e - t - 5)
-    out_str("\", message: \"")
-    # A trap from the runtime has no `L:C: ` before `trap[`.
-    if t >= 3
-        out_bytes(d + j + 1, t - j - 2)
-        out_byte(32)
-    trap_body(
-        load64(rec + T_KIND),
-        load64(rec + T_A),
-        load64(rec + T_B),
-        str_at(load64(rec + T_OP)),
-    )
-    out_str("\")\n")
-    # The trace: the `wait` and the `?` that passed the trap on (err.ctx.1).
-    out_str(at1)
-    out_byte(10)
-    out_str(at2)
-    out_byte(10)
-    flush_to(2)
-    sys_exit(1)
 
 fn is_trap_mark(a int) bool
     load8(a) == 116
@@ -2012,10 +1951,9 @@ fn group_result(g int, i int) int
 
 ## `g.wait_all()`: waits for every task. The first task, in add order, that
 ## trapped (state 3) or failed (state 4) is the failure in the error slot, and
-## the tasks after it are cancelled (conc.task.8, ADR 1209). `own`: the tasks
-## have an error type of their own, which can't hold a `Trapped`, so a trap
-## ends the program as `t.wait()` of such a task does (`task_try`).
-fn group_wait(g int, at str, own int)
+## the tasks after it are cancelled (conc.task.8, ADR 1209). A trap is a
+## `Trapped` there whether or not the tasks have errors of their own (ADR 1473).
+fn group_wait(g int, at str)
     n := load64(g)
     mut bad := 0
     for i in 0..n
@@ -2032,8 +1970,6 @@ fn group_wait(g int, at str, own int)
     if atomic_load(bad + T_STATE) == 4
         err_restore(load64(bad + T_RESULT))
         return
-    if own != 0
-        report_trapped(bad, at, at)
     trapped_error(bad, at)
 
 ## The block that holds the group ends: wait for the tasks, and a trap in one

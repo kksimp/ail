@@ -1,0 +1,33 @@
+## std.gpu.8: loops shorter than the offload minimum of std.gpu.6 that make or read a device vector stay on the device,
+## with list and `bytes` arguments before the vector argument (they wait until the vector decides the loop, then are
+## copied in their places), and a short loop with no vector is declined with nothing copied. Exact values in single
+## precision, so the GPU and the CPU print the same; the same lines on every host and with or without `--accel`.
+use std.gpu
+
+fn scale(x List[float], k float, i int) float
+    x[i] * k
+
+fn mix(w bytes, base List[float], v List[float], i int) float
+    w.u8(i).to_float() + base[i] + v[i]
+
+fn wsum(w bytes, ys List[int], i int) int
+    w.u8(i) + ys[i]
+
+fn main()
+    n := 100
+    base := [(i % 16).to_float() for i in 0..n]
+    w := bytes.from_list([((i * 7) % 32).to_u8() for i in 0..n])
+    a := gpu.vec([scale(base, 2.0, i) par for i in 0..n])
+    # A short loop that reads a vector, its list and `bytes` arguments first: a host list result.
+    m := [mix(w, base, a.as_list(), i) par for i in 0..n]
+    print(m[..6])
+    print(m.sum())
+    # A short loop with no vector: the CPU.
+    idx := [i for i in 0..n]
+    ys := [wsum(w, idx, i) par for i in 0..n]
+    print(ys.sum())
+    # A short vector chain read back once.
+    b := gpu.vec([mix(w, base, a.as_list(), i) par for i in 0..n])
+    print(b.to_list().sum())
+    a.free()
+    b.free()

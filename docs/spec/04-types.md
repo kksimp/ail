@@ -2085,6 +2085,38 @@ fn main()
     print([0.0, 1.0].silu_mul([2.0, 2.0], 0, 2)[0])   # 0.0
 ```
 
+**type.bytes.57** — *(experimental)* An 8-bit key and value cache in Q8_0 blocks (34 bytes: a little-endian half-precision
+scale `d`, then 32 `i8` weights, the block of `type.bytes.25`). `out.push_q8_0(xs)` on a `mut` `List[u8]` appends one block
+for each 32 numbers of the `List[float]` `xs`, in order. For a block, `h` is each number rounded to half precision
+(`type.bytes.21`), `a` the largest `|h|`, `d` the half-precision number nearest `a / 127.0` (ties to even), and each weight
+`round(h / d)`, halves away from zero, at most 127 in magnitude; a `d` of zero gives weights of 0. These are exact functions
+of the halves, so every target, and a GPU writer given the same halves, writes the same bytes. A length that is not a
+multiple of 32 (or above 2^27), or a number that is NaN or an infinity in half precision, traps. The scores of a query
+against such keys are `rows_q8_0` (`type.bytes.33`, one lane a token, `cx` zeros) of the query rounded to `i8` a block of
+32: exact integer block sums, folded in block order. `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)` on a
+`List[float]` of `rep` heads of `hd = out.len() / rep` numbers (a multiple of 32) adds the value rows: row `t` (below `n`)
+is `hd / 32` blocks from byte `vb + t * step` of `vc`; for head `j`, feature `i` and `t` from 0 to `n - 1` in order, with
+`w = wt[t0 + j * wstride + t]` and `d`, `q` the scale and weight of feature `i` in row `t`,
+`out[j * hd + i] = out[j * hd + i] + (w * d) * q`, every product and sum rounded on its own, so the results are the same on
+every target and a query's results do not depend on the other queries of a call. `rep` outside 1 to 1024, `n` outside 0 to
+2^27, a negative offset or stride, or a weight or value row outside its list or bytes traps. *(ADR 1470)*
+
+```ail rules=type.bytes.57
+fn main()
+    mut vs := List[u8]()
+    mut v := [0.0 for _i in 0..32]
+    v[0] = 127.0
+    v[1] = -1.0
+    v[2] = 0.5                           # 0.5 / 1.0 is a tie: away from zero, 1
+    vs.push_q8_0(v)
+    vc := bytes.from_list(vs)
+    print(vc.len())                      # 34
+    print([vc.f16_le(0), vc.i8(2).to_float(), vc.i8(3).to_float(), vc.i8(4).to_float()])   # [1.0, 127.0, -1.0, 1.0]
+    mut out := [0.0 for _i in 0..32]
+    out.mix_q8_0([0.5], 0, 0, 1, vc, 0, 34, 1)
+    print(out[0..3])                     # [63.5, -0.5, 0.5]
+```
+
 **type.bytes.45** — `xs.copy_forward(from, to, n)` on a `mut` `List[u8]` copies `n` bytes inside the list, one at a
 time from the first: for `i` from 0 to `n - 1`, `xs[to + i] = xs[from + i]`. When the source starts below the destination
 and the ranges overlap, the copy repeats the first `to - from` bytes of the source (the match copy of an LZ decoder:

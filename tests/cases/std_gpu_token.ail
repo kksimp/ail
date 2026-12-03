@@ -1,9 +1,25 @@
 ## std.gpu.45-48, 51: a decode token and a prefill batch on the device (`upload_qmat`, `upload_f32`, `open_decoder`, `step`, `read_logits`) on a
-## one-layer model. Prints `gpu token ok` on every host: where there is no Metal it stops there. The bits against the CPU
-## are checked by `tools/gpu/layer/run.sh decoder` (std.gpu.49).
+## one-layer model, and with its stacked matrices as parts (`upload_qmat_parts_at`, std.gpu.54). Prints `gpu token ok`
+## on every host: where there is no Metal it stops there. The bits against the CPU are checked by
+## `tools/gpu/layer/run.sh decoder` (std.gpu.49).
 use std.gpu
 use std.gpu.quant
 use std.gpu.token
+
+## The matrix of `p` (`cols` columns, groups of 64) as two parts in buffers of their own, its rows split at `cut`: the
+## three byte strings as one "file" (std.gpu.54).
+fn parts_of(dev gpu.Device, p token.QPart, cols int, cut int) token.QMat ! gpu.GpuError
+    file := p.w.concat(p.sc).concat(p.bi)
+    sb := cols / 32
+    span := |off int, len int| token.Span(off: off, len: len)
+    piece := |r0 int, n int| token.QSpan(
+        rows: n,
+        w: span(r0 * cols / 2, n * cols / 2),
+        sc: span(p.w.len() + r0 * sb, n * sb),
+        bi: span(p.w.len() + p.sc.len() + r0 * sb, n * sb),
+        bias: if p.bias.len() > 0 then p.bias[r0..r0 + n] else [],
+    )
+    token.upload_qmat_parts_at(dev, file, cols, [piece(0, cut), piece(cut, p.rows - cut)])
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
@@ -206,6 +222,35 @@ fn main() ! gpu.GpuError
     tsh := pfh.run([[0.25 for _i in 0..64], [0.75 for _i in 0..64]], 1, true)?
     okh := tsh.len() == 2 and tsh[0] >= 0 and tsh[0] < 100 and tsh[1] >= 0 and tsh[1] < 100
     assert(okh, "planes -1: the batched head")
+    # std.gpu.54: the stacked matrices as parts in buffers of their own (`upload_qmat_parts_at`) give the logits and tokens
+    # of the joined ones
+    layerp := token.TokenLayer(
+        qkv: parts_of(dev, parth(128, 64, true), 64, 64)?,
+        o: qmh(64, 64, false)?,
+        gu: parts_of(dev, parth(256, 64, false), 64, 128)?,
+        down: qmh(64, 128, false)?,
+        ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+    )
+    assert(layerp.gu.mparts.len() == 2, "two parts of their own")
+    dp := token.open_decoder(
+        dev,
+        cfgh,
+        [layerp],
+        token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        qmh(100, 64, false)?,
+    )?
+    xs := [((k * 13) % 17).to_float() / 8.0 - 1.0 for k in 0..64]
+    tj := dh.step(xs, 0)?
+    lj := dh.read_logits()?
+    tp := dp.step(xs, 0)?
+    assert(tp == tj and dp.read_logits()? == lj, "the parts give the joined matrix's logits")
+    mut pfp := token.open_prefiller(dp, 4)?
+    batch := [[0.25 for _i in 0..64], [0.75 for _i in 0..64], xs]
+    assert(
+        pfp.run(batch, 1, true)? == pfh.run(batch, 1, true)?,
+        "the parts give the joined matrix's tokens",
+    )
     # std.gpu.50: the attention sum with 128-bit loads and the register argmax give the bits and token of the plain ones, and
     # `step`'s one-job attention numbers within the float mode's error, at every length of the cache
     plain := token.STEP_DEFAULT - token.STEP_ATTN1 - token.STEP_ASUM4 - token.STEP_ARGMAX
@@ -280,6 +325,8 @@ fn main() ! gpu.GpuError
     dev.commit_prepared(pp)
     dev.wait_prepared(pp, gpu.ENC_SPIN)?
     assert(pout.read_f32(8) == [65.0 for _i in 0..8], "a prepared buffer runs its jobs")
+    pns := dev.prepared_ns(pp)
+    assert(pns >= 0 and pns < 1000000000, "a prepared buffer's device time is under a second")
     # std.gpu.52: the stream form alone, every shape class: 8 rows of one group of 64, every weight 1, scale 1.0, x all 1 (half)
     hx := dev.upload(bytes.from_list([
         if i % 2 == 1 then 0x3C.to_u8() else 0.to_u8()
