@@ -174,15 +174,15 @@ fn main() ! gpu.GpuError
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
-kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le` or `i64_le`) are copied once and
+kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le`, `i64_le`, or `f16_le` and `bf16_le` as `float`) are copied once and
 kept (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
 constants, and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
 from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and denormal handling, and an `int` computation that would trap on
-the CPU (overflow, division by zero) is not trapped. The loop is offloaded only when `n`
+the CPU (overflow, division by zero) is not trapped. A kernel whose function is `let`s, one counted `for` that only adds into a `mut` accumulator (`acc += e`, or `acc = acc.wrapping_add(e)`; other `mut` locals the loop changes only by a fixed step a turn), and then the accumulator, runs a row across a SIMD group when every row of the group takes at least 16 steps: lane `l` of the group's `w` lanes adds the steps `lo + l`, `lo + l + w`, ... in order, and the `w` lane sums are added as the tree of std.gpu.42 (`w` is 32 on Apple GPUs, fewer for the last rows of some grids). An `int` sum is the same either way; a `float` sum has this order. *(ADR 1486)* The loop is offloaded only when `n`
 is at least 4096 (`AIL_GPU_MIN=N` sets another minimum); if Metal is missing, the kernel does not compile or the run fails, the
 comprehension runs on the CPU as it was written, and no later loop retries a failed
 host. `--deny accel` and `--deterministic` keep every loop on the CPU, whatever `--accel` says.
-Without `--accel` nothing is offloaded. *(ADR 1322, ADR 0247, ADR 0958)*
+Without `--accel` nothing is offloaded. *(ADR 1322, ADR 0247, ADR 0958, ADR 1486)*
 
 ```ail rules=std.gpu.6 norun
 struct Lin

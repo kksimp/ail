@@ -6,6 +6,7 @@
 - **Topic:** GPU; Effects
 - **Spec rules:** std.gpu.6 ([std-gpu.md](../spec/std-gpu.md)); `eff.cap.2`
 - **Extends:** [ADR 0247](0247-std-tensor-and-accel-capability.md), [ADR 0958](0958-gpu-compute-first.md), ADR 1319
+- **Amended by:** [ADR 1486](1486-gpu-simd-row-kernels.md) (SIMD-group row kernels, float sum order, `f16_le`/`bf16_le`)
 
 ## Context
 
