@@ -105,3 +105,12 @@ them more.
 because their generators pick a cheaper form from it. Rejected: hoisting every constant (register pressure, small
 constants are one instruction), a hook in `alloc.ail` (the copy is an ordinary value, so the allocator already keeps
 it in a register or a slot). Test: `tests/native/run/holdconst_wide.ail`. Not built or measured in the cloud (Mac gate).
+
+## Amendment 2026-12-03: a collector poll is no call (kksimp/ail#1598 item 5)
+
+The pass skipped every loop with a `call`, and every loop has one: the collector's poll (mem.gc.2), whose slow path
+saves the registers itself, as a full `push` does (`codegen.is_call` already treats both so). The wide constants of
+the amendment above were therefore never held, and the issue's kernel still did `movabs $0xf0000000f` before each
+`and`. A poll or a `push` no longer counts as a call here. Measured (cloud x86-64, callgrind, the issue's
+reproducer): one-row kernel 88.5 M to 79.9 M instructions, two-row kernel 162.2 M to 145.0 M (-10%); the copy of a
+loop that bounds-check versioning keeps for the trap path still calls the trap and keeps its constants.
