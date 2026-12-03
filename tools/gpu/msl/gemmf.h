@@ -258,6 +258,8 @@ kernel void gemv_u4t(
     constant int &group [[buffer(9)]],
     constant int &sfmt [[buffer(10)]],
     constant int &hasb [[buffer(11)]],
+    constant int &ostride [[buffer(12)]],
+    constant int &obase [[buffer(13)]],
     uint tg [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]) {
@@ -309,7 +311,8 @@ kernel void gemv_u4t(
         for (int r = 0; r < MT_RPS; r++) {
             float sum = simd_sum(part[t][r]);
             int row = row0 + r;
-            if (lane == 0 && row < rows) out[ulong(t) * ulong(rows) + ulong(row)] = sum + (hasb != 0 ? bias[row] : 0.0f);
+            if (lane == 0 && row < rows)
+                out[ulong(t) * ulong(ostride) + ulong(obase + row)] = sum + (hasb != 0 ? bias[obase + row] : 0.0f);
         }
     }
 }

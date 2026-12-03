@@ -732,6 +732,10 @@ read-only for kernels, and the view must outlive it. In `std.gpu.token`, a `Span
 `upload_qmat` and `upload_kmat`. A matrix of one MLX part is three `map_range` buffers; the parts of a stacked MLX matrix
 (q, k and v; gate and up) are copied once from the file into one buffer. K-quant parts are `map_range` buffers, one a
 part, except that adjacent parts of one format that are adjacent in the file share one range and one job.
+`token.upload_qmat_parts_at(dev, view, cols, parts)` keeps a stacked MLX matrix's parts apart: each part is its own three
+`map_range` buffers (`QMat.mparts`, `MBuf`s of `rows`, `w`, `sc`, `bi`), and the decoder and prefiller run one product a
+part, each writing its rows at the part's offset in the output; every part but the last has a multiple of 64 rows (else a
+trap), and one part is `upload_qmat_at`. The decoder takes this form only in the float modes with groups of a multiple of 32 (else a trap).
 tests/cases/std_gpu_map.ail checks the bytes, a kernel over a mapped range that does not start on a page, and the matrices
 against `upload_qmat` and `upload_kmat`. *(ADR 1465)*
 
