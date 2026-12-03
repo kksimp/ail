@@ -1328,9 +1328,14 @@ fn gemm_tile(ntok int) int
 ## The float batched product's pipeline for a tile of `bt` tokens. With half-precision activations (`planes` -1) the weights' tile
 ## is half precision (456 tok/s for a batch of 64 on the M2, against 417 with f32), with f32 activations f32;
 ## `AIL_GPU_GEMM_HALF` 0 or 1 sets it.
-fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
+## Whether the float batched product keeps its weights' tile in half precision: with half-precision activations, unless
+## `AIL_GPU_GEMM_HALF` is 0 (1 sets it with f32 activations too).
+fn Prefiller.halfw(self) bool
     knob := env.get("AIL_GPU_GEMM_HALF") else ""
-    halfw := if knob == "" then self.dec.cfg.planes < 0 else knob == "1"
+    if knob == "" then self.dec.cfg.planes < 0 else knob == "1"
+
+fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
+    halfw := self.halfw()
     halfx := halfw and (env.get("AIL_GPU_GEMM_HALFX") else "") == "1"
     key := "gemmf {bt} {halfw} {halfx}"
     if not self.pipes.contains(key)
@@ -1376,6 +1381,36 @@ fn Prefiller.fprod(
             offs,
         )
     bt := gemm_tile(ntok)
+    if bt == 8 and m.cols % 128 == 0 and (env.get("AIL_GPU_GEMM_SMALL") else "") != "0"
+        # a few tokens: tiles of 32 rows by 128 columns a step
+        key := "gemmf small {self.halfw()}"
+        if not self.pipes.contains(key)
+            self.pipes[key] = quant.gemm_f_pipeline_shape(
+                self.dec.dev,
+                8,
+                32,
+                128,
+                self.halfw(),
+                false,
+            )?
+        return quant.gemm_f_job_shape(
+            self.pipes[key],
+            m.w,
+            m.sc,
+            m.bi,
+            x,
+            m.bias,
+            out,
+            rows,
+            m.cols,
+            ntok,
+            c.group,
+            c.sfmt,
+            m.has_bias,
+            8,
+            32,
+            offs,
+        )
     quant.gemm_f_job(
         self.gemm_pipe(bt)?,
         m.w,
