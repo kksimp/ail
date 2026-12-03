@@ -758,21 +758,27 @@ fn main() ! gpu.GpuError
     print(m.rows)
 ```
 
-**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw)` (`bt` 8, 32 or
-64 tokens a tile; any other traps) and `quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, bt,
+**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw, halfx)` (`bt` 8,
+16, 32 or 64 tokens a tile; any other traps) and `quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, bt,
 offs)` make `out[t * rows + row]`, the product of `rows` rows of an MLX 4-bit matrix (`cols` columns, `group` a multiple of 32)
 by token `t` of the `ntok` tokens of `x` (f32, token-major), plus `bias[row]` where `hasb`; `offs` are the buffers' byte offsets
 as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup memory and multiplies it by `bt` tokens with
-SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision. The sums are in the GPU's order, within
+SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision, with `halfx` the activations' tile
+too. `quant.gemm_f_pipeline_shape(dev, bt, br, bk, halfw, halfx)` and `gemm_f_job_shape(..., bt, br, offs)` take tiles of `br`
+rows and steps of `bk` columns: 64 x 32 as `gemm_f_pipeline`, or 32 x 128 (`cols` a multiple of 128) for 8 or 16 tokens; any
+other shape traps. `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
+batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
+unpacked once for the batch, with no threadgroup memory. The sums are in the GPU's order, within
 `1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
-group a multiple of 32) a `Prefiller` runs its products this way: a tile of 8 for batches of up to 8 tokens, else 32, the
-weights in half precision with half-precision activations; the head of a batch in slices of rows into the logits' buffer. With
+group a multiple of 32) a `Prefiller` runs its products this way: `gemv_t` for batches of 1 or 2 tokens, a tile of 8 (32 x 128
+where the columns allow) for batches of up to 8, of 16 up to 16, else 32, the weights in half precision with half-precision
+activations; a batch of up to 8 tokens takes the decode step's larger command buffers, the last waited by spinning (std.gpu.50); the head of a batch in slices of rows into the logits' buffer. With
 half-precision activations, positions below 2048 and `hd / 4` at most 32 and dividing 512, its attention is one job, a
 threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`). The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
-precisions, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both float modes, and
-`tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
-*(ADR 1468)*
+precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
+float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
+*(ADR 1468, ADR 1476)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
@@ -789,7 +795,7 @@ fn main() ! gpu.GpuError
     x := dev.buffer(4 * 2 * 32)?
     x.write_f32([1.0 for _ in 0..64])
     out := dev.buffer(4 * 2 * 16)?
-    p := quant.gemm_f_pipeline(dev, 8, false)?
+    p := quant.gemm_f_pipeline(dev, 8, false, false)?
     dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
     print(out.read_f32(32)[0])
 ```
