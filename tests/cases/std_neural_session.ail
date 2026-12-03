@@ -1,0 +1,117 @@
+## std.neural.21-26: a stateful greedy decode of a small model. The model keeps the ids it was fed in a state, sums
+## those at positions up to `pos` and picks the id nearest that sum (`logits = -v/8 - |v - sum|`), so a rolled-back
+## position must not see the entries past it. The package is written on every host and the spec size printed; where
+## Core ML runs, the session is fed, truncated, reset and submitted, and each pick is checked.
+use std.neural
+use std.fs
+
+fn halves(xs List[float]) bytes
+    mut b := List[u8]()
+    for x in xs
+        b.push_f16_le(x)
+    bytes.from_list(b)
+
+fn tiny() neural.Program
+    mut p := neural.program()
+    ids := p.input_of("ids", [1], neural.DType.I32)
+    pos := p.input_of("pos", [1], neural.DType.I32)
+    cache := p.state("cache", [8, 1])
+    x := p.reshape(p.cast(ids, neural.DType.F16), [1, 1])
+    b := p.concat([pos, p.int_tensor([0])], 0)
+    e := p.concat([p.add(pos, p.int_tensor([1])), p.int_tensor([1])], 0)
+    c := p.slice_update(p.read_state(cache), x, b, e)
+    p.write_state(cache, c)
+    zero := p.scalar(0.0, neural.DType.F16)
+    one := p.scalar(1.0, neural.DType.F16)
+    rows := p.weight_f16(halves([i.to_float() for i in 0..8]), [8, 1])
+    mask := p.maximum(p.sub(one, p.maximum(p.sub(rows, p.cast(pos, neural.DType.F16)), zero)), zero)
+    s := p.reshape(p.reduce_sum(p.mul(c, mask), [0]), [1, 1, 1, 1])
+    vs := p.weight_f16(halves([i.to_float() for i in 0..8]), [1, 8, 1, 1])
+    p.pick_head(p.sub(p.mul(p.scalar(-0.125, neural.DType.F16), vs), p.abs(p.sub(vs, s))), 1, true)
+    p
+
+## What the model should pick when the sum is `s`: its id, the next best id, and the log-probability of the best.
+fn want_logprob(s int) float
+    mut tot := 0.0
+    for v in 0..8
+        tot += (-0.125 * v.to_float() - (v - s).to_float().abs() + 0.125 * s.to_float()).exp()
+    -tot.ln()
+
+fn expect(what str, got neural.Pick, id int, second int)
+    ok := got.id == id and got.second == second and (got.margin - 0.875).abs() < 0.02
+    lp_ok := (got.logprob - want_logprob(id)).abs() < 0.05
+    if not ok or not lp_ok
+        print("{what}: got {got}, wanted {id}, {second}, logprob {want_logprob(id)}")
+
+fn feed_fails(mut s neural.Session, ids List[int]) bool
+    _ := s.feed(ids) else e
+        return e.why.contains("std.neural.23")
+    false
+
+fn run(dir str) ! neural.NeuralError
+    mut m := neural.load("{dir}/tiny.mlpackage", neural.Units.Cpu)?
+    mut s := m.session(8)?
+    pk1 := s.feed([1])?
+    expect("feed 1", pk1, 1, 0)
+    pk2 := s.feed([2])?
+    expect("feed 2", pk2, 3, 2)
+    pk3 := s.feed([1])?
+    expect("feed 1 again", pk3, 4, 3)
+    if s.position() != 3
+        print("position {s.position()}")
+    # a refused draft: back to one position, the next token overwrites the entry at 1, the stale one at 2 is not read
+    s.truncate(1)
+    pk4 := s.feed([2])?
+    expect("after truncate", pk4, 3, 2)
+    pk5 := s.feed([4])?
+    expect("after truncate 2", pk5, 7, 6)
+    s.reset()
+    pk6 := s.feed([1, 1, 1])?
+    expect("three at once", pk6, 3, 2)
+    s.reset()
+    j1 := s.submit([3])?
+    pk7 := j1.result()?
+    expect("job 1", pk7, 3, 2)
+    j2 := s.submit([2])?
+    pk8 := j2.result()?
+    expect("job 2", pk8, 5, 4)
+    if s.position() != 2
+        print("position after jobs {s.position()}")
+    # past max_positions, and an empty feed, fail
+    if not feed_fails(mut s, [1, 1, 1, 1, 1, 1, 1])
+        print("a feed past max_positions did not fail")
+    if not feed_fails(mut s, [])
+        print("a feed of no tokens did not fail")
+    s.release()?
+    # the engine query and the cache of compiled models
+    if not neural.engine()
+        print("engine: false on a host with Core ML")
+    cache := "{dir}/compiled"
+    a := neural.compile_cached("{dir}/tiny.mlpackage", cache)?
+    b := neural.compile_cached("{dir}/tiny.mlpackage", cache)?
+    if a != b or not fs.exists(a)
+        print("compile_cached: {a} {b}")
+    l := neural.load_cached("{dir}/tiny.mlpackage", cache, neural.Units.NeuralEngine)?
+    g := l.engine_gain(3)?
+    if g <= 0.0
+        print("engine_gain {g}")
+    l.release()
+
+## std.neural.21: `log` is an op like the others (spec only).
+fn log_op() int
+    mut q := neural.program()
+    x := q.input("x", [1, 4])
+    q.output("y", q.log(q.exp(x)))
+    q.spec().len()
+
+fn main() ! neural.NeuralError
+    print("log spec bytes: {log_op()}")
+    p := tiny()
+    print("tiny spec bytes: {p.spec().len()}")
+    dir := fs.make_temp_dir("std-neural-session-") else e
+        return neural.NeuralError(why: "{e}")
+    p.save("{dir}/tiny.mlpackage")?
+    print("engine matches available: {neural.engine() == neural.available()}")
+    if neural.available()
+        run(dir)?
+    print("neural session ok")

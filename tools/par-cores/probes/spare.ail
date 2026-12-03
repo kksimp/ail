@@ -1,0 +1,47 @@
+# The spare pool (conc.par.28): tasks started after `task.spare(true)`, and the loops inside them, run
+# on the spare workers. Prints one line a check; the same on every machine except the last, which names the
+# CPUs a spare task may run on (Linux).
+fn weigh(i int) int
+    mut s := 0
+    for k in 0..300
+        s += (i * k + k) % 13
+    s
+
+fn loop_sum(n int) int
+    mut out := List[int]()
+    for i in 0..n
+        out.push(weigh(i))
+    mut total := 0
+    par for i in 0..n
+        total += out[i]
+    total
+
+fn inner() int
+    loop_sum(2000)
+
+fn outer() int ! Trapped
+    # A spare task that waits for a spare task: with one spare worker a second one must start.
+    h := spawn inner()
+    h.wait()?
+
+fn cpus() str
+    text := fs.read_text("/proc/thread-self/status") else return "none"
+    for line in text.lines()
+        if line.starts_with("Cpus_allowed_list")
+            return line
+    "none"
+
+fn main() ! Trapped
+    want := loop_sum(2000)
+    print("topology {task.cores_fast() + task.cores_slow() == task.cores_logical()}")
+    print("spare {task.spare_threads()}")
+    task.spare(true)
+    a := spawn loop_sum(2000)
+    b := spawn outer()
+    c := spawn cpus()
+    task.spare(false)
+    d := spawn loop_sum(2000)
+    print("loop {a.wait()? == want}")
+    print("nested {b.wait()? == want}")
+    print("default {d.wait()? == want}")
+    print(c.wait()?)

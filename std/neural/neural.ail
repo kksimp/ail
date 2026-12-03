@@ -25,6 +25,7 @@ use std.mem
 use std.fs
 use std.protobuf
 use std.file
+use std.hash
 
 extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(
     r int,
@@ -563,6 +564,41 @@ pub fn Program.argmax(mut self, x Val, axis int) Val
     )
     out
 
+## `ln(x)`, elementwise (std.neural.21).
+pub fn Program.log(mut self, x Val) Val
+    eps := self.scalar(0.0, x.dt)
+    out := Val(name: self.fresh("log"), shape: x.shape, dt: x.dt)
+    self.emit("log", [("x", [x.name]), ("epsilon", [eps.name])], out, [])
+    out
+
+## Ends a model in the choice a greedy decode needs, computed on the device so the logits are never read back
+## (std.neural.21). Along `axis` of `logits` it makes the outputs `top` (the index of the largest, `I32`) and `logprob`
+## (its log-probability, `ln(exp(max) / sum(exp(x)))`, in the logits' type); with `second` also `second` (the index of
+## the largest of the others) and `margin` (the largest minus it). `logprob` sums `exp(x - max)` after scaling it by
+## 1/1024, so 151,936 terms stay below half precision's 65,504; elements tied for the largest are all left out of
+## `second`'s search (it names another element only when the largest is alone). A `Session` reads these four names.
+pub fn Program.pick_head(mut self, logits Val, axis int, second bool)
+    dt := logits.dt
+    if dt == DType.I32
+        unreachable("std.neural.21: pick_head of I32 logits")
+    m := self.reduce_max(logits, [axis])
+    top := self.argmax(logits, axis)
+    e := self.exp(self.sub(logits, m))
+    sum := self.reduce_sum(self.mul(e, self.scalar(0.0009765625, dt)), [axis])
+    lp := self.sub(self.scalar(-6.931471805599453, dt), self.log(sum))
+    self.output("top", top)
+    self.output("logprob", lp)
+    if second
+        # 1 at the elements equal to the largest, fading to 0 at a gap of 1/1024
+        gap := self.sub(m, logits)
+        hit := self.maximum(
+            self.sub(self.scalar(1.0, dt), self.mul(gap, self.scalar(1024.0, dt))),
+            self.scalar(0.0, dt),
+        )
+        rest := self.sub(logits, self.mul(hit, self.scalar(60000.0, dt)))
+        self.output("second", self.argmax(rest, axis))
+        self.output("margin", self.sub(m, self.reduce_max(rest, [axis])))
+
 ## The sum of `x` over `axes`, which are kept with size 1 (std.neural.8).
 pub fn Program.reduce_sum(mut self, x Val, axes List[int]) Val
     self.reduce("reduce_sum", x, axes)
@@ -931,6 +967,7 @@ pub struct Model
     opts int
     units Units
     state int
+    path str
     pub inputs List[Feature]
     pub outputs List[Feature]
 
@@ -1258,6 +1295,7 @@ pub fn load(path str, units Units) Model ! NeuralError
         objc_autoreleasePoolPop(pool)
         Model(
             state: state,
+            path: compiled,
             obj: model,
             provider: provider,
             opts: opts,
@@ -1483,3 +1521,238 @@ pub fn Model.release(self)
                 CVPixelBufferRelease(t.pb)
             else
                 free(t.base)
+
+## --- A stateful greedy decode (std.neural.22 to 26) ---------------------------------------------------------------
+
+## The model's choice after the last token a `feed` gave it: `id` is the index of its largest logit and `logprob` its
+## log-probability; `second` and `margin` are the next best id and how far below the best it is, or -1 and 0.0 when
+## the model has no `second` output (std.neural.22).
+pub struct Pick
+    pub id int
+    pub logprob float
+    pub second int
+    pub margin float
+
+fn no_pick() Pick
+    Pick(id: -1, logprob: 0.0, second: -1, margin: 0.0)
+
+## What a finished job sends back.
+struct Reply
+    ok bool
+    pick Pick
+    why str
+
+## A decode over a model, one token after another, with the key/value cache kept inside the model as its state
+## (std.neural.22). The model follows a convention, which `Program.pick_head` writes the end of:
+##
+## - inputs `ids` (`I32`, `width` elements) and `pos` (`I32`, one element: the position of the first of `ids`);
+## - outputs `top` (`I32`) and `logprob`, one element for each of `ids`, and optionally `second` and `margin`;
+## - attention for the token at position `q` reads cache positions up to `q` only, so entries past the session's
+##   position, left by a refused draft or by padding, are never read and the next token overwrites them.
+##
+## Only one `feed` or `submit` runs at a time; the session is released with `release`.
+pub unique struct Session
+    model Model
+    pos int
+    cap int
+    width int
+    busy Atomic[bool]
+    group TaskGroup
+
+## A feed in flight on a task of its own (`Session.submit`, std.neural.25).
+pub struct Job
+    replies Channel[Reply]
+
+fn find_input(m Model, name str) Feature?
+    for t in m.inputs
+        if t.name == name
+            return t
+    none
+
+fn find_output(m Model, name str) Feature?
+    for t in m.outputs
+        if t.name == name
+            return t
+    none
+
+## A session over `self`, at position 0, for at most `max_positions` positions (std.neural.22). Fails when the model
+## does not follow the convention above. The session owns the model from here on.
+pub fn Model.session(self, max_positions int) Session ! NeuralError
+    if max_positions < 1
+        return NeuralError(why: "std.neural.22: max_positions {max_positions} is not positive")
+    ids := find_input(self, "ids") else
+        return NeuralError(why: "std.neural.22: the model has no input `ids`")
+    pos := find_input(self, "pos") else
+        return NeuralError(why: "std.neural.22: the model has no input `pos`")
+    if ids.dt != DType.I32 or pos.dt != DType.I32 or pos.count != 1 or ids.count < 1
+        return NeuralError(why: "std.neural.22: `ids` is I32 of 1 or more elements and `pos` I32 of one")
+    top := find_output(self, "top") else
+        return NeuralError(why: "std.neural.22: the model has no output `top`")
+    lp := find_output(self, "logprob") else
+        return NeuralError(why: "std.neural.22: the model has no output `logprob`")
+    if top.dt != DType.I32 or top.count != ids.count or lp.count != ids.count or lp.dt == DType.I32
+        return NeuralError(why: "std.neural.22: `top` is I32 and `logprob` float, one element for each of `ids`")
+    Session(
+        model: self,
+        pos: 0,
+        cap: max_positions,
+        width: ids.count,
+        busy: Atomic(false),
+        group: TaskGroup(),
+    )
+
+## The pick of element `i` of the model's outputs.
+fn read_pick(m Model, i int) Pick
+    top := m.output("top").read_ints()
+    lp := m.output("logprob").read()
+    mut second := -1
+    mut margin := 0.0
+    if s := find_output(m, "second")
+        second = s.read_ints()[i]
+        if g := find_output(m, "margin")
+            margin = g.read()[i]
+    Pick(id: top[i], logprob: lp[i], second: second, margin: margin)
+
+## Runs `ids` through the model from position `start`, `width` tokens a run (the last run padded with zeros: its
+## padding sits past the new position), and the pick after the last of them.
+fn run_chunks(m Model, ids List[int], start int, width int) Pick ! NeuralError
+    idf := m.input("ids")
+    pf := m.input("pos")
+    mut at := 0
+    mut last := no_pick()
+    while at < ids.len()
+        k := (ids.len() - at).min(width)
+        mut chunk := [ids[i] for i in at..at + k]
+        while chunk.len() < width
+            chunk.push(0)
+        idf.write_ints(chunk)
+        pf.write_ints([start + at])
+        m.run()?
+        last = read_pick(m, k - 1)
+        at += k
+    last
+
+fn Session.check_room(self, what str, n int) ! NeuralError
+    if self.busy.load()
+        return NeuralError(why: "std.neural.23: {what} while a job runs: wait for it first")
+    if n < 1
+        return NeuralError(why: "std.neural.23: {what} of no tokens")
+    if self.pos + n > self.cap
+        return NeuralError(why: "std.neural.23: {what} of {n} tokens at position {self.pos} past {self.cap} positions")
+
+## Feeds the tokens `ids` at the session's next positions and returns the pick after the last of them: its argmax and
+## log-probability, computed on the device (std.neural.23). More tokens than the model's `ids` input holds run as
+## several predictions. Fails past `max_positions`, with no tokens, or while a job runs.
+pub fn Session.feed(mut self, ids List[int]) Pick ! NeuralError
+    self.check_room("feed", ids.len())?
+    got := run_chunks(self.model, ids, self.pos, self.width)?
+    self.pos += ids.len()
+    got
+
+## The number of positions the session holds (std.neural.23).
+pub fn Session.position(self) int
+    self.pos
+
+## Rolls the session back to `n` positions, such as after a refused draft: nothing is copied, as the model never
+## reads past the position (std.neural.24). Traps when `n` is negative or past the position, or while a job runs.
+pub fn Session.truncate(mut self, n int)
+    if self.busy.load()
+        unreachable("std.neural.24: truncate while a job runs")
+    if n < 0 or n > self.pos
+        unreachable("std.neural.24: truncate to {n} of {self.pos} positions")
+    self.pos = n
+
+## Starts over: position 0 and the model's states zeroed (std.neural.24). Traps while a job runs.
+pub fn Session.reset(mut self)
+    if self.busy.load()
+        unreachable("std.neural.24: reset while a job runs")
+    self.model.reset()
+    self.pos = 0
+
+fn job_task(m Model, ids List[int], start int, width int, out Channel[Reply], busy Atomic[bool])
+    r := run_chunks(m, ids, start, width) else e
+        busy.store(false)
+        out.send(Reply(ok: false, pick: no_pick(), why: e.why))
+        return
+    busy.store(false)
+    out.send(Reply(ok: true, pick: r, why: ""))
+
+## `feed` on a task of its own: returns at once with a `Job` while the prediction runs, so the caller can do other
+## work, such as the main model's pass (std.neural.25). The session's position has moved on by `ids.len()`; the
+## session takes no other call until the job has ended (`Job.result`), and a failed job leaves the position
+## where it was past, so the caller truncates.
+pub fn Session.submit(mut self, ids List[int]) Job ! NeuralError
+    self.check_room("submit", ids.len())?
+    replies := Channel[Reply](1)
+    self.busy.store(true)
+    self.group.add(spawn job_task(self.model, ids, self.pos, self.width, replies, self.busy))
+    self.pos += ids.len()
+    Job(replies: replies)
+
+## Waits for the job and returns its pick; only the calling task sleeps (std.neural.25). Fails with what the
+## prediction failed with.
+pub fn Job.result(self) Pick ! NeuralError
+    r := self.replies.recv() else
+        return NeuralError(why: "std.neural.25: the job ended without a result")
+    if not r.ok
+        return NeuralError(why: r.why)
+    r.pick
+
+## Waits for any job still running, then frees the model and its buffers (std.neural.22).
+pub fn Session.release(mut self) ! NeuralError
+    self.group.wait_all() else e
+        return NeuralError(why: "std.neural.25: a job trapped: {e.message}")
+    self.model.release()
+
+## True when this host has a Neural Engine Core ML can use: macOS on Apple silicon, the only macOS AIL runs on
+## (std.neural.26). Elsewhere, and where a program must not take that for granted, a program also times its model
+## (`Model.engine_gain`).
+pub fn engine() bool
+    coreml()
+
+## How many times faster the model runs on the units it was loaded for than on the CPU alone, over `runs` runs of
+## its inputs as they are (std.neural.26). Core ML's own report of where each op ran is asynchronous and cannot be
+## read from AIL (ADR 1451); a ratio of about 1.3 or more says the model's ops reached the Neural Engine or the GPU,
+## about 1 says they did not. Load the model, and call this before the first `feed`: it runs the model.
+pub fn Model.engine_gain(self, runs int) float ! NeuralError
+    if runs < 1
+        return NeuralError(why: "std.neural.26: engine_gain of {runs} runs")
+    cpu := load(self.path, Units.Cpu)?
+    cpu.run()?
+    self.run()?
+    t0 := time.mono_ns()
+    for _ in 0..runs
+        cpu.run()?
+    t1 := time.mono_ns()
+    for _ in 0..runs
+        self.run()?
+    t2 := time.mono_ns()
+    cpu.release()
+    (t1 - t0).to_float() / (t2 - t1).max(1).to_float()
+
+fn weight_stamp(base str) str
+    m := fs.metadata("{base}/weights/weight.bin") else e
+        return "none"
+    "{m.size}-{m.modified_ms}"
+
+## The compiled model of the package `package` kept in the directory `cache`, compiling it only when it is not there
+## yet (std.neural.26). The name is a hash of the package's model file and its weight file's size and date, so a
+## changed package compiles again. Returns the path of the compiled model, for `load`.
+pub fn compile_cached(package str, cache str) str ! NeuralError
+    if not coreml()
+        return unavailable("std.neural.26")
+    base := "{package}/Data/com.apple.CoreML"
+    spec := fs.read_bytes("{base}/model.mlmodel") else e
+        return NeuralError(why: "std.neural.26: cannot read {package}: {e}")
+    out := "{cache}/{hash.sha256(spec)}-{weight_stamp(base)}.mlmodelc"
+    if fs.exists(out)
+        return out
+    if not fs.exists(cache)
+        fs.make_dir(cache) else e
+            return NeuralError(why: "std.neural.26: cannot make {cache}: {e}")
+    compile(package, out)?
+    out
+
+## `load` of the package `package` through `compile_cached` (std.neural.26).
+pub fn load_cached(package str, cache str, units Units) Model ! NeuralError
+    load(compile_cached(package, cache)?, units)

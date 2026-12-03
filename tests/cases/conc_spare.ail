@@ -1,0 +1,36 @@
+# conc.par.28: the core queries add up, and a task started after `task.spare(true)` gives the result
+# of the default pool whether or not the machine has a spare pool. ADR 1466.
+
+fn weigh(i int) int
+    mut s := 0
+    for k in 0..200
+        s += (i * k + k) % 13
+    s
+
+fn run(n int) int
+    mut out := List[int]()
+    for i in 0..n
+        out.push(weigh(i))
+    mut total := 0
+    par for i in 0..n
+        total += out[i]
+    total
+
+fn nested() int ! Trapped
+    h := spawn run(500)
+    h.wait()?
+
+fn main() ! Trapped
+    print("add up {task.cores_fast() + task.cores_slow() == task.cores_logical()}")
+    print("fast {task.cores_fast() >= 1} slow {task.cores_slow() >= 0}")
+    print("spare {task.spare_threads() >= 0}")
+    want := run(3000)
+    task.spare(true)
+    a := spawn run(3000)
+    b := spawn nested()
+    task.spare(false)
+    task.spare(false)
+    c := spawn run(3000)
+    print("spare task {a.wait()? == want}")
+    print("nested {b.wait()? == run(500)}")
+    print("default task {c.wait()? == want}")
