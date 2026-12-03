@@ -755,3 +755,39 @@ fn main() ! gpu.GpuError
     ])?
     print(m.rows)
 ```
+
+**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw)` (`bt` 8, 32 or
+64 tokens a tile; any other traps) and `quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, bt,
+offs)` make `out[t * rows + row]`, the product of `rows` rows of an MLX 4-bit matrix (`cols` columns, `group` a multiple of 32)
+by token `t` of the `ntok` tokens of `x` (f32, token-major), plus `bias[row]` where `hasb`; `offs` are the buffers' byte offsets
+as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup memory and multiplies it by `bt` tokens with
+SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision. The sums are in the GPU's order, within
+`1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
+group a multiple of 32) a `Prefiller` runs its products this way: a tile of 8 for batches of up to 8 tokens, else 32, the
+weights in half precision with half-precision activations; the head of a batch in slices of rows into the logits' buffer. With
+half-precision activations, positions below 2048 and `hd / 4` at most 32 and dividing 512, its attention is one job, a
+threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`). The chosen tokens are those
+of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
+precisions, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both float modes, and
+`tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
+*(ADR 1468)*
+
+```ail rules=std.gpu.55 norun
+use std.gpu
+use std.gpu.quant
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    w := dev.upload(bytes.from_list([0x21.to_u8() for _ in 0..32 * 16]))?
+    # one group a row: the scale 1.0 (half 0x3C00) and the bias 0 of each of the 16 rows
+    sc := dev.upload(bytes.from_list([(if i % 2 == 1 then 0x3C else 0).to_u8() for i in 0..32]))?
+    bi := dev.upload(bytes.from_list([0.to_u8() for _ in 0..32]))?
+    x := dev.buffer(4 * 2 * 32)?
+    x.write_f32([1.0 for _ in 0..64])
+    out := dev.buffer(4 * 2 * 16)?
+    p := quant.gemm_f_pipeline(dev, 8, false)?
+    dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
+    print(out.read_f32(32)[0])
+```
