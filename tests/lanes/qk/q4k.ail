@@ -221,6 +221,67 @@ pub fn q4k_rows_dot4_s(w bytes, rows int, nsb int, x bytes, xs List[int]) List[i
             out.push(summs)
     out
 
+## `q4k_rows_dot4_s` with the scale bytes taken from one `U8x32` load by `get` (no bounds test per byte) and the eight
+## activation sums from one `load_ints`: the byte reads and list reads of `q4k_rows_dot4_s` each carry a range check.
+pub fn q4k_rows_dot4_g(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int]
+    lo := lane.U8x32.splat(15)
+    zero := lane.I32x8.splat(0)
+    mut out := List[int]()
+    for r in 0..rows
+        for s in 0..nsb
+            at := (r * nsb + s) * 144
+            sv := lane.U8x32.load(w, at)
+            t0 := sv.get(4)
+            t1 := sv.get(5)
+            t2 := sv.get(6)
+            t3 := sv.get(7)
+            t4 := sv.get(8)
+            t5 := sv.get(9)
+            t6 := sv.get(10)
+            t7 := sv.get(11)
+            t8 := sv.get(12)
+            t9 := sv.get(13)
+            t10 := sv.get(14)
+            t11 := sv.get(15)
+            xv := lane.I32x8.load_ints(xs, 8 * s)
+            s0 := t0 & 63
+            s1 := t1 & 63
+            s2 := t2 & 63
+            s3 := t3 & 63
+            s4 := (t8 & 15) | ((t0 >> 6) << 4)
+            s5 := (t9 & 15) | ((t1 >> 6) << 4)
+            s6 := (t10 & 15) | ((t2 >> 6) << 4)
+            s7 := (t11 & 15) | ((t3 >> 6) << 4)
+            m4 := (t8 >> 4) | ((t4 >> 6) << 4)
+            m5 := (t9 >> 4) | ((t5 >> 6) << 4)
+            m6 := (t10 >> 4) | ((t6 >> 6) << 4)
+            m7 := (t11 >> 4) | ((t7 >> 6) << 4)
+            summs := (t4 & 63) * xv.get(0)
+                + (t5 & 63) * xv.get(1)
+                + (t6 & 63) * xv.get(2)
+                + (t7 & 63) * xv.get(3)
+                + m4 * xv.get(4)
+                + m5 * xv.get(5)
+                + m6 * xv.get(6)
+                + m7 * xv.get(7)
+            xa := s * 256
+            v0 := lane.U8x32.load(w, at + 16)
+            v1 := lane.U8x32.load(w, at + 48)
+            v2 := lane.U8x32.load(w, at + 80)
+            v3 := lane.U8x32.load(w, at + 112)
+            d0 := v0.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xa + 0), zero)
+            d1 := v0.shr(4).dot4_u8i8(lane.I8x32.load(x, xa + 32), zero)
+            d2 := v1.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xa + 64), zero)
+            d3 := v1.shr(4).dot4_u8i8(lane.I8x32.load(x, xa + 96), zero)
+            d4 := v2.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xa + 128), zero)
+            d5 := v2.shr(4).dot4_u8i8(lane.I8x32.load(x, xa + 160), zero)
+            d6 := v3.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xa + 192), zero)
+            d7 := v3.shr(4).dot4_u8i8(lane.I8x32.load(x, xa + 224), zero)
+            h := lane.hsum8(d0, d1, d2, d3, d4, d5, d6, d7)
+            out.push(h.get(0) * s0 + h.get(1) * s1 + h.get(2) * s2 + h.get(3) * s3 + h.get(4) * s4 + h.get(5) * s5 + h.get(6) * s6 + h.get(7) * s7)
+            out.push(summs)
+    out
+
 ## The scalar loop that defines the result.
 pub fn q4k_ref(w bytes, rows int, nsb int, x bytes) List[int]
     mut out := List[int]()
