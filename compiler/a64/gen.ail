@@ -358,6 +358,11 @@ fn Gen.gpr(mut self, v int, scratch int) int
     if is_reg(l)
         return l
     if is_slot(l)
+        # Read right after the store of the same slot (nothing emitted since, no label bound): a move from the
+        # register it was stored from replaces the load (no store-to-load wait on the dispatch of a loop).
+        if self.a.st_end == self.a.here() and self.a.st_loc == l
+            self.a.mov_rr(scratch, self.a.st_reg)
+            return scratch
         self.a.ldr(scratch, SP, self.slot(l))
         return scratch
     i := self.remat[v]
@@ -438,6 +443,9 @@ fn Gen.put_gpr(mut self, v int, r int)
     l := self.loc[v]
     if is_slot(l)
         self.a.str(r, SP, self.slot(l))
+        self.a.st_end = self.a.here()
+        self.a.st_loc = l
+        self.a.st_reg = r
     elif is_reg(l)
         self.a.mov_rr(l, r)
 
