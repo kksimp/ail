@@ -1,0 +1,321 @@
+## std.sched (spec std.sched.1-8, ADR 1471): the machine's compute units and a learned split of one site's rows between
+## them. A unit is a class of CPU cores, a GPU or the Neural Engine; a `Split` holds the shares of a site whose rows can
+## run on several units at the same time, and learns them from the work the program does anyway.
+##
+##     mut s := sched.split([gpu_unit, cpu_unit], [3.0, 1.0])
+##     rows := s.plan(n, 32)        # [r0, r1], r0 + r1 == n
+##     # start the GPU's r0 rows, run the CPU's r1 rows, wait for the GPU, time each from the start
+##     s.done(rows, [gpu_ns, cpu_ns])
+##
+## The split changes which unit computes which rows, nothing else: the program says the units give equal rows by
+## splitting them (conc.par.1). Under `--deterministic` time does not pass and the declared shares stay.
+
+## What a unit is (std.sched.1).
+pub enum Kind
+    Cpu
+    Gpu
+    Neural
+
+## Where a unit reads memory (std.sched.1): `Shared` units read the same memory over one bus, so one running beside
+## another can slow it; a `Discrete` unit has memory of its own.
+pub enum Domain
+    Shared
+    Discrete
+
+## One unit (std.sched.1): `lanes` is how many cores of a CPU class, 1 for a device.
+pub struct Unit
+    pub name str
+    pub kind Kind
+    pub lanes int
+    pub domain Domain
+
+## A unit the program declares, such as a GPU it opened (std.sched.1).
+pub fn unit(name str, kind Kind, lanes int, domain Domain) Unit
+    requires lanes >= 1
+    Unit(name: name, kind: kind, lanes: lanes, domain: domain)
+
+## The CPU classes (std.sched.1, conc.par.28): `cpu.fast`, the cores of the default pool, then `cpu.slow`, the spare pool's
+## cores, when the machine has a spare pool.
+pub fn units() List[Unit]
+    mut us := List[Unit]()
+    us.push(Unit(name: "cpu.fast", kind: Kind.Cpu, lanes: task.cores_fast().max(1), domain: Domain.Shared))
+    spare := task.spare_threads()
+    if spare > 0
+        us.push(Unit(name: "cpu.slow", kind: Kind.Cpu, lanes: spare, domain: Domain.Shared))
+    us
+
+## A cost not measured yet.
+UNKNOWN := -1.0
+
+## How far a new time moves a cost: a quarter of the way (std.sched.4).
+STEP := 0.25
+
+## The share of a site's time probes may lose (std.sched.5).
+BUDGET := 0.005
+
+## How much faster a placement must be predicted before the split moves to it (std.sched.5).
+MARGIN := 0.05
+
+## How far the placement in use may drift from its cost when chosen before the others are probed again (std.sched.5).
+DRIFT := 0.25
+
+## The learned state of one split (std.sched.3-6).
+struct State
+    ## The shares of the split, one a unit, summing to 1 (std.sched.3).
+    shares List[float]
+    ## Nanoseconds a row of each unit while another unit ran rows beside it, `UNKNOWN` before the first (std.sched.4).
+    beside List[float]
+    ## Nanoseconds a row of each unit while it ran alone (std.sched.4).
+    alone List[float]
+    ## The placement in use: -1 is the split, `k` all rows on unit `k` (std.sched.5).
+    place int
+    ## The cost a row of the placement in use when it was chosen, `UNKNOWN` until measured (std.sched.5).
+    chosen float
+    ## Placements to probe: -1 the split, `k` unit `k` alone; each is probed once (std.sched.5).
+    queue List[int]
+    ## The placement of a probe started by `plan` and not yet `done`, -2 for none.
+    probing int
+    ## Time the site has run, and the time probes lost against the placement in use (std.sched.5).
+    total float
+    lost float
+    budget float
+    margin float
+    runs int
+
+## One site's split of rows between units (std.sched.2). Share it between tasks freely: its state is behind a `Mutex`.
+pub struct Split
+    ## The units, in the order of `plan`'s rows.
+    pub units List[Unit]
+    lock Mutex[State]
+
+## A split of a site's rows between `units` (2 to 8) with the declared `shares` (one a unit, not negative, not all 0),
+## else it traps (std.sched.2). The first runs use the declared shares: all rows go to one unit when only it has a
+## share.
+pub fn split(units List[Unit], shares List[float]) Split
+    requires units.len() >= 2 and units.len() <= 8
+    requires shares.len() == units.len()
+    mut sum := 0.0
+    mut some := 0
+    mut only := 0
+    for i in 0..shares.len()
+        assert(shares[i] >= 0.0, "std.sched.2: a share is not negative")
+        sum += shares[i]
+        if shares[i] > 0.0
+            some += 1
+            only = i
+    assert(sum > 0.0, "std.sched.2: some share is above 0")
+    mut norm := List[float]()
+    mut beside := List[float]()
+    mut alone := List[float]()
+    mut queue := List[int]()
+    for i in 0..shares.len()
+        # Declared for one unit only, the split it may probe gives every unit an equal share.
+        norm.push(if some == 1 then 1.0 / shares.len().to_float() else shares[i] / sum)
+        beside.push(UNKNOWN)
+        alone.push(UNKNOWN)
+    place := if some == 1 then only else -1
+    if place != -1
+        queue.push(-1)
+    for k in 0..units.len()
+        if k != place
+            queue.push(k)
+    st := State(
+        shares: norm,
+        beside: beside,
+        alone: alone,
+        place: place,
+        chosen: UNKNOWN,
+        queue: queue,
+        probing: -2,
+        total: 0.0,
+        lost: 0.0,
+        budget: BUDGET,
+        margin: MARGIN,
+        runs: 0,
+    )
+    Split(units: units, lock: Mutex(st))
+
+## Sets the share of the site's time probes may lose (0 never probes) and the predicted gain a switch needs
+## (std.sched.5). Both are fractions from 0 to 1.
+pub fn Split.tune(self, budget float, margin float)
+    # `assert`, not `requires`: a contract's trap prints the receiver, and a `Mutex` does not print natively.
+    assert(budget >= 0.0 and budget <= 1.0 and margin >= 0.0 and margin <= 1.0, "std.sched.5: budget and margin are fractions")
+    lk := self.lock
+    with lk as mut g
+        g.budget = budget
+        g.margin = margin
+
+## `n` rows cut by `shares`, each part a multiple of `align` but the last part with rows, which takes what is left
+## (std.sched.3).
+fn cut(shares List[float], n int, align int) List[int]
+    mut rows := List[int]()
+    mut last := -1
+    for i in 0..shares.len()
+        rows.push(0)
+        if shares[i] > 0.0
+            last = i
+    mut used := 0
+    for i in 0..shares.len()
+        if i == last
+            rows[i] = n - used
+        elif shares[i] > 0.0
+            want := (n.to_float() * shares[i] / align.to_float()).round().to_int() * align
+            r := want.min(n - used).max(0)
+            rows[i] = r
+            used += r
+    rows
+
+## The shares of placement `p`: the split's for -1, all on unit `p` otherwise.
+fn shares_of(g State, p int) List[float]
+    if p == -1
+        return g.shares
+    mut s := List[float]()
+    for i in 0..g.shares.len()
+        s.push(if i == p then 1.0 else 0.0)
+    s
+
+## The rows each unit runs for a job of `n` rows, in the order of `units`, summing to `n`: each a multiple of `align`
+## but the last unit given rows, which takes the rest (std.sched.3). A run may be a probe (std.sched.5); every plan is
+## followed by one `done` with the same rows.
+pub fn Split.plan(self, n int, align int) List[int]
+    assert(n >= 0 and align >= 1, "std.sched.3: n is not negative and align is at least 1")
+    lk := self.lock
+    mut p := 0
+    mut sh := List[float]()
+    with lk as mut g
+        g.runs += 1
+        p = g.place
+        if g.probing == -2 and g.queue.len() > 0 and g.budget > 0.0 and g.chosen != UNKNOWN
+            # A probe could at worst take twice the placement in use: it starts only when that loss fits the budget.
+            if g.lost + g.chosen * n.to_float() <= g.budget * g.total
+                p = g.queue[0]
+                g.probing = p
+        sh = shares_of(g, p)
+    cut(sh, n, align)
+
+## Moves `old` a quarter of the way to `x`; the first time measured is taken as it is (std.sched.4).
+fn step(old float, x float) float
+    if old == UNKNOWN
+        return x
+    old + STEP * (x - old)
+
+## The predicted nanoseconds a row of placement `p`, `UNKNOWN` when a cost it needs is not measured (std.sched.5).
+fn cost_of(g State, p int) float
+    if p >= 0
+        return g.alone[p]
+    # Units beside each other finish together when each has rows in proportion to its rate: a row then costs
+    # 1 / (the sum of the rates).
+    mut rate := 0.0
+    for i in 0..g.shares.len()
+        if g.shares[i] > 0.0
+            c := g.beside[i]
+            if c == UNKNOWN or c <= 0.0
+                return UNKNOWN
+            rate += 1.0 / c
+    1.0 / rate
+
+## Records a job's times: `rows` as `plan` gave them and `ns[i]`, the nanoseconds from the job's start until unit `i`'s
+## rows were done (std.sched.4). Units with no rows or no time are skipped; a job with no time changes nothing.
+pub fn Split.done(self, rows List[int], ns List[int])
+    assert(rows.len() == self.units.len() and ns.len() == self.units.len(), "std.sched.4: one row count and one time a unit")
+    lk := self.lock
+    with lk as mut g
+        mut n := 0
+        mut wall := 0
+        mut busy := 0
+        mut only := -1
+        for i in 0..rows.len()
+            if rows[i] > 0
+                n += rows[i]
+                busy += 1
+                only = i
+                wall = wall.max(ns[i])
+        if n == 0 or wall <= 0
+            if g.probing != -2
+                g.queue.remove_at(0)
+                g.probing = -2
+            return
+        per := wall.to_float() / n.to_float()
+        if busy == 1
+            g.alone[only] = step(g.alone[only], per)
+        else
+            for i in 0..rows.len()
+                if rows[i] > 0 and ns[i] > 0
+                    g.beside[i] = step(g.beside[i], ns[i].to_float() / rows[i].to_float())
+        g.total += wall.to_float()
+        this := if busy == 1 then only else -1
+        if g.probing != -2 and this == g.probing
+            g.lost += (wall.to_float() - g.chosen * n.to_float()).max(0.0)
+            g.queue.remove_at(0)
+            g.probing = -2
+        elif this == g.place
+            if g.chosen == UNKNOWN
+                g.chosen = per
+            elif (per - g.chosen).abs() > DRIFT * g.chosen and g.queue.len() == 0
+                # The placement in use drifted (another program took a unit, a thermal state): probe the others again.
+                for k in -1..g.units()
+                    if k != g.place
+                        g.queue.push(k)
+                g.chosen = per
+        if this == -1
+            # Rebalance the split: shares in proportion to the rates measured beside each other.
+            c := cost_of(g, -1)
+            if c != UNKNOWN
+                for i in 0..g.shares.len()
+                    if g.shares[i] > 0.0
+                        g.shares[i] = c / g.beside[i]
+        choose(mut g)
+
+## The number of units of a state.
+fn State.units(self) int
+    self.shares.len()
+
+## Moves to the placement predicted fastest when it beats the one in use by more than the margin (std.sched.5).
+fn choose(mut g State)
+    now := cost_of(g, g.place)
+    if now == UNKNOWN
+        return
+    mut best := g.place
+    mut best_c := now
+    for p in -1..g.units()
+        c := cost_of(g, p)
+        if c != UNKNOWN and c < best_c
+            best = p
+            best_c = c
+    if best != g.place and best_c < (1.0 - g.margin) * now
+        g.place = best
+        g.chosen = best_c
+
+## The placement in use: -1 when rows are split, `k` when every row runs on unit `k` (std.sched.6).
+pub fn Split.placement(self) int
+    lk := self.lock
+    mut p := 0
+    with lk as mut g
+        p = g.place
+    p
+
+## The split's shares, one a unit, summing to 1 (std.sched.6). A unit with no share is not in the split.
+pub fn Split.shares(self) List[float]
+    lk := self.lock
+    mut s := List[float]()
+    with lk as mut g
+        s = g.shares
+    s
+
+## Nanoseconds a row of unit `i` with other units running beside it (`beside` true) or alone, -1.0 before it was
+## measured (std.sched.6).
+pub fn Split.cost(self, i int, beside bool) float
+    assert(i >= 0 and i < self.units.len(), "std.sched.6: a unit of the split")
+    lk := self.lock
+    mut c := 0.0
+    with lk as mut g
+        c = if beside then g.beside[i] else g.alone[i]
+    c
+
+## How many times `plan` has been called (std.sched.6).
+pub fn Split.runs(self) int
+    lk := self.lock
+    mut n := 0
+    with lk as mut g
+        n = g.runs
+    n
