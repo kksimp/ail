@@ -1171,6 +1171,26 @@ fn main()
     print([g[i].tanh() for i in 0..9])
 ```
 
+**native.vec.12** — A loop of native.vec.4 may also call `max`, `min` and `sqrt` on `float`s computed in the body
+(`max` and `min` with any `float` as the other operand). `sqrt` is one correctly rounded lane operation, as the
+scalar one is. `a.max(b)` gives `b` in a lane where `a < b` or where `b` is a NaN and `a` is not, else `a`; `a.min(b)`
+gives `b` where `a > b` or where `a` is a NaN and `b` is not, else `a`: the default methods of `Ord` over `cmp`
+(type.num.11), so every lane is one of the operands bit for bit, including signed zeros and NaN payloads. No lane
+leaves the pass. `AIL_OPT_OFF=vminmax` keeps such a loop scalar. *(ADR 1489)*
+
+```ail rules=native.vec.12
+fn relu(mut y List[float], x List[float])
+    for i in 0..x.len()
+        y[i] = x[i].max(0.0).min(6.0)
+
+fn main()
+    x := [i.to_float() * 1.5 - 4.0 for i in 0..9]
+    mut y := [0.0 for _ in 0..9]
+    relu(mut y, x)
+    print(y)
+    print([x[i].max(0.0).sqrt() for i in 0..9])
+```
+
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
 `bytes` `w` as `u8`, and adds to a carried `int` sum the product of its low nibble (`& 15`) and byte `k` of a `bytes` `x`
 read as `i8`, plus the product of its high nibble (`>> 4`) and byte `h + k` of `x` read as `i8`, with `h` fixed in the
