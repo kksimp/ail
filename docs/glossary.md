@@ -137,6 +137,7 @@ diagnostics, and AI interfaces. Entries are alphabetical.
 | **Gap (checker)** | A construct the AIL checker in `compiler/check/` doesn't type yet. The function that uses it is left out of the comparison with `ail check`, and its value is unknown (ADR 0378). |
 | **Garlic** | The web browser written in AIL (own repository kksimp/garlic): text mode first, with a page model for agents. See garlic-browser.md in that repository. |
 | **Graceful shutdown** | A server stop that refuses new connections and lets requests already arriving finish ([ADR 0640](decisions/0640-samesite-and-graceful-shutdown.md)). |
+| **Guide** | `compiler/guide`, the compiler module a model runner links to ask, once a token, what may follow an unfinished program: `dead`, `open`, the words, symbols and token classes allowed, and a `forced` continuation ([ADR 1472](decisions/1472-guide-checker-as-a-library.md)). |
 | **Grid** | `Grid[T]`, the prelude's 2-D list in one flat block, row by row: `Grid.fill(rows, cols, v)`, `g[i, j]` (`type.grid.*`, [ADR 0937](decisions/0937-grid-flat-2d-list.md)). |
 | **Heap** | `Heap[T]`, the prelude's priority queue: `Heap[int]()` pops smallest first, `Heap[int](max_first: true)` largest first (`type.heap.*`, [ADR 1086](decisions/1086-heap-and-deque.md)). |
 | **Heap goal** | The bytes a native program may allocate before the next collection: the live bytes times a slack, at least a floor; both widen only while collecting takes more than a set share of run time (mem.gc.5, ADR 1187). |

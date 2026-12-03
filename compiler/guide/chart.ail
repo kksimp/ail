@@ -1,0 +1,193 @@
+## An Earley recogniser over `grammar.ail`'s productions (gram.ebnf.1). One column per
+## token: feeding a token adds a column, and going back drops columns, so a prefix
+## that only grows (a model writing code) costs one column a token. Prediction of a
+## nullable rule moves the dot over it at once (Aycock and Horspool), so completion
+## never has to look back into the column it is building.
+
+## A token as the recogniser sees it: its class (`CLASSES` in grammar.ail, or `SYM`)
+## and, for a name, a keyword or a symbol, its spelling.
+pub struct Lexeme
+    pub class str
+    pub text str
+
+## Keys of items: dotted position * ORIGINS + origin column.
+ORIGINS := 4194304
+
+pub struct Chart
+    pub g Grammar
+    ## Terminals by spelling: `w:if` (a keyword), `n:then` (a contextual word), `s:=>` (a symbol).
+    spell Map[str, int]
+    class_ids Map[str, int]
+    ## Per production, its first dotted position; per dotted position, the symbol after
+    ## the dot (-1 at the end) and its production.
+    first List[int]
+    next List[int]
+    prod_of List[int]
+    ## The items of every column, in order: dotted position and origin column.
+    dp List[int]
+    org List[int]
+    ## Where each column's items start; the last column runs to the end of `dp`.
+    cols List[int]
+    ## Per column: whether the token before it is a DEDENT (AFTER_BLOCK holds).
+    dedent List[bool]
+
+## A chart with column 0 made: before the first token of a file.
+pub fn new_chart(g Grammar) Chart
+    mut spell := Map[str, int]()
+    for t in 0..g.terms
+        key := match g.kinds[t]
+            Word => "w:{g.names[t]}"
+            Name => "n:{g.names[t]}"
+            Sym => "s:{g.names[t]}"
+            Class | AfterBlock => ""
+        if key != ""
+            spell[key] = t
+    mut class_ids := Map[str, int]()
+    for c in CLASSES
+        class_ids[c] = g.names.index_of(c) else unreachable("grammar: no class {c}")
+    mut first := List[int]()
+    mut next := List[int]()
+    mut prod_of := List[int]()
+    for p in 0..g.rhs.len()
+        first.push(next.len())
+        for s in g.rhs[p]
+            next.push(s)
+            prod_of.push(p)
+        next.push(-1)
+        prod_of.push(p)
+    mut c := Chart(
+        g: g,
+        spell: spell,
+        class_ids: class_ids,
+        first: first,
+        next: next,
+        prod_of: prod_of,
+        dp: [],
+        org: [],
+        cols: [0],
+        dedent: [false],
+    )
+    mut seen := Set[int]()
+    for p in c.g.by_rule[c.g.start - c.g.terms]
+        c.add(0, c.first[p], 0, mut seen)
+    c.close(0, mut seen)
+    c
+
+## The number of tokens fed.
+pub fn Chart.len(self) int
+    self.cols.len() - 1
+
+## Go back to just after the first `n` tokens.
+pub fn Chart.rollback(mut self, n int)
+    if n >= self.cols.len() - 1
+        return
+    keep := self.cols[n + 1]
+    while self.dp.len() > keep
+        self.dp.pop()
+        self.org.pop()
+    while self.cols.len() > n + 1
+        self.cols.pop()
+        self.dedent.pop()
+
+## The terminals a token of this class and spelling matches.
+pub fn Chart.matches(self, lx Lexeme) List[int]
+    mut out := List[int]()
+    some := self.class_ids["ANY"]
+    match lx.class
+        "NAME" =>
+            out.push(self.class_ids["NAME"])
+            out.push(some)
+            if t := self.spell.get("n:{lx.text}")
+                out.push(t)
+        "KEYWORD" =>
+            out.push(self.class_ids["KEYWORD"])
+            out.push(some)
+            if t := self.spell.get("w:{lx.text}")
+                out.push(t)
+        "SYM" =>
+            if t := self.spell.get("s:{lx.text}")
+                out.push(t)
+            if lx.text != "(" and lx.text != ")"
+                out.push(some)
+        "INT" | "FLOAT" | "CHAR" | "BYTES" | "STRING" =>
+            out.push(self.class_ids[lx.class])
+            out.push(some)
+        _ =>
+            if t := self.class_ids.get(lx.class)
+                out.push(t)
+    out
+
+## Feed one token. False, with the chart unchanged, when no item can take it: the
+## tokens so far are then no prefix of any program the grammar accepts.
+pub fn Chart.feed(mut self, lx Lexeme) bool
+    ts := self.matches(lx)
+    col := self.cols.len() - 1
+    from := self.cols[col]
+    to := self.dp.len()
+    self.cols.push(to)
+    self.dedent.push(lx.class == "DEDENT")
+    mut seen := Set[int]()
+    for k in from..to
+        s := self.next[self.dp[k]]
+        if s >= 0 and s < self.g.terms and ts.contains(s)
+            self.add(col + 1, self.dp[k] + 1, self.org[k], mut seen)
+    if self.dp.len() == to
+        self.cols.pop()
+        self.dedent.pop()
+        return false
+    self.close(col + 1, mut seen)
+    true
+
+fn Chart.add(mut self, col int, dp int, org int, mut seen Set[int])
+    if seen.add(dp * ORIGINS + org)
+        self.dp.push(dp)
+        self.org.push(org)
+
+## Predict and complete in column `col` until nothing new is added.
+fn Chart.close(mut self, col int, mut seen Set[int])
+    terms := self.g.terms
+    after := self.class_ids["AFTER_BLOCK"]
+    mut predicted := Set[int]()
+    # Rules found empty in this column: nullable ones, and ones that end at an
+    # AFTER_BLOCK here, which matches no token but is no empty rule.
+    mut empty := Set[int]()
+    mut k := self.cols[col]
+    while k < self.dp.len()
+        dp := self.dp[k]
+        org := self.org[k]
+        s := self.next[dp]
+        if s < 0
+            a := self.g.lhs[self.prod_of[dp]]
+            if org < col or empty.add(a)
+                end := if org + 1 < self.cols.len() then self.cols[org + 1] else self.dp.len()
+                for j in self.cols[org]..end
+                    if self.next[self.dp[j]] == a
+                        self.add(col, self.dp[j] + 1, self.org[j], mut seen)
+        elif s >= terms
+            if predicted.add(s)
+                for p in self.g.by_rule[s - terms]
+                    self.add(col, self.first[p], col, mut seen)
+            if self.g.nullable[s] or empty.contains(s)
+                self.add(col, dp + 1, org, mut seen)
+        elif s == after and self.dedent[col]
+            self.add(col, dp + 1, org, mut seen)
+        k += 1
+
+## The terminals that may come next (AFTER_BLOCK left out: it matches no token).
+pub fn Chart.expected(self) List[int]
+    terms := self.g.terms
+    mut out := Set[int]()
+    for k in self.cols[self.cols.len() - 1]..self.dp.len()
+        s := self.next[self.dp[k]]
+        if s >= 0 and s < terms and self.g.kinds[s] != TermKind.AfterBlock
+            out.add(s)
+    out.sorted()
+
+## Whether the tokens fed are a whole program: `Start` is complete from column 0.
+pub fn Chart.complete(self) bool
+    for k in self.cols[self.cols.len() - 1]..self.dp.len()
+        if self.next[self.dp[k]] < 0
+            and self.org[k] == 0
+            and self.g.lhs[self.prod_of[self.dp[k]]] == self.g.start
+            return true
+    false

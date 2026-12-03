@@ -1,0 +1,538 @@
+## The guide: what may follow an unfinished AIL program (ADR 1472, kksimp/ail#1637).
+## A model that writes AIL asks it at each token, in process, so it can keep to text
+## that can still become a program that checks.
+##
+## This is the one module of the compiler with a stable API: `new`, `Guide.viable`,
+## `Guide.follow` and the fields of `Follow`. Another package uses it with a line
+## `dep ailc path DIR/compiler caps fs,env,proc,clock,random` in its `ail.pkg` and
+## `use ailc.guide`.
+##
+## Level 1 (this file): the lexer (`syntax.lex`, the compiler's own) and the grammar
+## of docs/spec/grammar.ebnf (gram.ebnf.1). The grammar accepts every file that
+## compiles (tools/check-grammar.py), so the answers are sound: text that can still
+## become a program that checks is never ruled out. Some text that can't is let
+## through (types, names, the rules the checker adds).
+use syntax
+
+## What may come next at the end of a text.
+pub struct Follow
+    ## Nothing can be said: the text ends inside a string, a character or a comment, or
+    ## where the lexer cannot read it. Any text may follow.
+    pub open bool
+    ## Nothing that follows can make a program: the text so far breaks the grammar.
+    pub dead bool
+    ## The unfinished token at the end, when the text ends in the middle of one (`pri`,
+    ## `=`, `12`): what comes next must continue it or end it. Empty when the text ends
+    ## in a space, a newline or a token that nothing can extend.
+    pub partial str
+    ## Reserved and contextual words that may come next (`if`, `then`), each starting with `partial`.
+    pub words List[str]
+    ## Symbols that may come next (`(`, `:=`), each starting with `partial`.
+    pub symbols List[str]
+    ## Classes of tokens that may come next: `NAME`, `INT`, `FLOAT`, `CHAR`, `BYTES`,
+    ## `STRING`, `NEWLINE` (the line may end), `EOF` (the program may end).
+    pub classes List[str]
+    ## At the start of a line: the indentation widths, in spaces, the line may take;
+    ## empty inside brackets or after a line that goes on, where any width will do.
+    pub widths List[int]
+    ## The text that must come next when only one can, without `partial` (`)`, `then`,
+    ## the rest of `else`); none when there is a choice.
+    pub forced str?
+
+## The guide's state: the grammar's chart for the tokens it was last given. Keep one
+## guide for one text that grows; each call reuses the chart for the tokens that did
+## not change.
+pub struct Guide
+    chart Chart
+    fed List[Lexeme]
+    keywords Set[str]
+    ## The text before the last declaration that starts in column 1, and its tokens:
+    ## the lexer starts afresh at such a line (gram.rec.5), so only the rest is lexed
+    ## again on each call.
+    head str
+    head_lex List[Lexeme]
+
+## A guide for a new text.
+pub fn new() Guide
+    mut kw := Set[str]()
+    for w in syntax.keywords()
+        kw.add(w)
+    kw.add("uhwhatnow?")
+    Guide(chart: new_chart(build(GRAMMAR_RULES, kw)), fed: [], keywords: kw, head: "", head_lex: [])
+
+## Where the end of a text stands, for the grammar.
+struct Frontier
+    open bool
+    dead bool
+    ## The tokens before the end that nothing later can change.
+    lexemes List[Lexeme]
+    partial str
+    ## The text ends in a comment: the line's tokens are complete, any text may follow.
+    in_comment bool
+    ## The text ends at the start of a line, after `width` spaces.
+    line_start bool
+    ## The line above ended with a NEWLINE, left out of `lexemes`.
+    newline_pending bool
+    width int
+    ## The blocks open at the end of `lexemes` (INDENT less DEDENT).
+    depth int
+
+## Whether some text after `text` can make a program the grammar accepts. Ask it for
+## each candidate token: `g.viable(prefix + piece)`.
+pub fn Guide.viable(mut self, text str) bool
+    not self.follow(text).dead
+
+## What may come next after `text`.
+pub fn Guide.follow(mut self, text str) Follow
+    cut := head_end(text)
+    # The head's tokens known unchanged since the last call.
+    mut kept := self.head_lex.len()
+    if cut == 0
+        kept = 0
+        self.head = ""
+        self.head_lex = []
+    else
+        head := text.slice(0, cut)
+        if head != self.head
+            if self.head != "" and head.starts_with(self.head)
+                # The head grew by whole declarations: lex only what was added.
+                kept = self.head_lex.len()
+                for t in syntax.lex(head.slice(self.head.len())).tokens
+                    if t.tok != syntax.Tok.Eof
+                        self.head_lex.push(lexeme(t))
+            else
+                kept = 0
+                self.head_lex = [
+                    lexeme(t)
+                    for t in syntax.lex(head).tokens if t.tok != syntax.Tok.Eof
+                ]
+            self.head = head
+    f := frontier(if cut == 0 then text else text.slice(cut))
+    if f.dead
+        return dead_follow()
+    if f.open
+        return open_follow()
+    if not self.sync(f.lexemes, kept)
+        return dead_follow()
+    if f.in_comment
+        return open_follow()
+    if not f.line_start
+        exp := self.chart.expected()
+        mut out := self.describe(exp, f.partial)
+        if f.partial != "" and out.words.len() + out.symbols.len() + out.classes.len() == 0
+            return dead_follow()
+        if f.partial != ""
+            and out.words.len() + out.classes.len() == 0
+            and out.symbols == [f.partial]
+            # A symbol that nothing longer may replace is complete: say what follows it.
+            self.chart.feed(Lexeme(class: "SYM", text: f.partial))
+            out = self.describe(self.chart.expected(), "")
+            self.chart.rollback(self.chart.len() - 1)
+        out.forced = forced_text(out, out.partial)
+        return out
+    self.line_start(f)
+
+fn open_follow() Follow
+    Follow(
+        open: true,
+        dead: false,
+        partial: "",
+        words: [],
+        symbols: [],
+        classes: [],
+        widths: [],
+        forced: none,
+    )
+
+fn dead_follow() Follow
+    Follow(
+        open: false,
+        dead: true,
+        partial: "",
+        words: [],
+        symbols: [],
+        classes: [],
+        widths: [],
+        forced: none,
+    )
+
+## Bring the chart to `lexemes`, reusing the columns of the common start.
+## The tokens are the head's, then `tail`; the first `kept` of the head's are the
+## last call's, so they need no comparing.
+fn Guide.sync(mut self, tail List[Lexeme], kept int) bool
+    h := self.head_lex.len()
+    total := h + tail.len()
+    mut same := kept.min(self.fed.len())
+    while same < total and same < self.fed.len()
+        lx := if same < h then self.head_lex[same] else tail[same - h]
+        if lx != self.fed[same]
+            break
+        same += 1
+    self.chart.rollback(same)
+    while self.fed.len() > same
+        self.fed.pop()
+    for i in same..total
+        lx := if i < h then self.head_lex[i] else tail[i - h]
+        if not self.chart.feed(lx)
+            return false
+        self.fed.push(lx)
+    true
+
+## Where the last line before the text's last line that starts a declaration in
+## column 1 begins (gram.rec.5), or 0. A multi-line string open across it (an odd
+## count of `"""`) keeps the whole text together.
+fn head_end(text str) int
+    mut best := -1
+    for w in ["\nfn ", "\npub ", "\nstruct ", "\nenum ", "\ntrait ", "\nimpl ", "\nuse "]
+        if at := text.rfind(w)
+            if at > best
+                best = at
+    if best < 0
+        return 0
+    head := text.slice(0, best + 1)
+    if head.count("\"\"\"") % 2 != 0
+        return 0
+    best + 1
+
+## The words, symbols and classes of `exp`, the terminals that may come next, that
+## can begin with `partial`.
+fn Guide.describe(self, exp List[int], partial str) Follow
+    mut words := Set[str]()
+    mut symbols := Set[str]()
+    mut classes := Set[str]()
+    name_like := partial == "" or is_name(partial)
+    digit := partial != "" and partial.chars()[0].is_digit()
+    for t in exp
+        spelling := self.chart.g.names[t]
+        match self.chart.g.kinds[t]
+            Word | Name =>
+                if spelling.starts_with(partial)
+                    words.add(spelling)
+            Sym =>
+                if spelling.starts_with(partial)
+                    symbols.add(spelling)
+            AfterBlock => continue
+            Class =>
+                match spelling
+                    "NAME" =>
+                        if name_like
+                            classes.add("NAME")
+                    "KEYWORD" =>
+                        for w in self.keywords
+                            if w.starts_with(partial)
+                                words.add(w)
+                    "ANY" =>
+                        # An attribute's arguments: any token but a bracket or the layout.
+                        if name_like
+                            classes.add("NAME")
+                            for w in self.keywords
+                                if w.starts_with(partial)
+                                    words.add(w)
+                        if partial == "" or digit
+                            classes.add("INT")
+                            classes.add("FLOAT")
+                        if partial == ""
+                            for c in ["CHAR", "BYTES", "STRING"]
+                                classes.add(c)
+                        for s in SYMBOLS
+                            if s.starts_with(partial) and s != "(" and s != ")"
+                                symbols.add(s)
+                    "INT" | "FLOAT" =>
+                        if partial == "" or digit
+                            classes.add(spelling)
+                    "BYTES" =>
+                        if partial == "" or partial == "b"
+                            classes.add(spelling)
+                    "STRING" =>
+                        if partial == "" or partial == "r"
+                            classes.add(spelling)
+                    "INDENT" | "DEDENT" => continue
+                    _ =>
+                        if partial == ""
+                            classes.add(spelling)
+    Follow(
+        open: false,
+        dead: false,
+        partial: partial,
+        words: words.sorted(),
+        symbols: symbols.sorted(),
+        classes: classes.sorted(),
+        widths: [],
+        forced: none,
+    )
+
+## The symbols of the lexer (lex.sym), for `ANY`.
+SYMBOLS := [
+    "!",
+    "!=",
+    "%",
+    "%=",
+    "&",
+    "&=",
+    "(",
+    ")",
+    "*",
+    "*=",
+    "+",
+    "+=",
+    ",",
+    "-",
+    "-=",
+    ".",
+    "..",
+    "..=",
+    "/",
+    "/=",
+    ":",
+    ":=",
+    "<",
+    "<<",
+    "<<=",
+    "<=",
+    "=",
+    "==",
+    "=>",
+    ">",
+    ">=",
+    ">>",
+    ">>=",
+    "?",
+    "@",
+    "[",
+    "]",
+    "^",
+    "^=",
+    "\{",
+    "|",
+    "|=",
+    "||",
+    "}",
+    "~",
+]
+
+## Words that can begin a line which continues the statement above (lex.stmt.2 (4-5)).
+LEADING := [".", "and", "or", "+", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "<<", ">>"]
+
+## The one text that must come next, if there is exactly one.
+fn forced_text(f Follow, partial str) str?
+    if f.classes.len() > 0 or f.words.len() + f.symbols.len() != 1
+        return none
+    whole := if f.words.len() == 1 then f.words[0] else f.symbols[0]
+    rest := whole.slice(partial.len())
+    if rest == "" then none else rest
+
+## At the start of a line: the line may continue the statement above (a leading
+## operator or `.name`), start a statement at a width the blocks allow, or the
+## program may end.
+fn Guide.line_start(mut self, f Frontier) Follow
+    n := self.chart.len()
+    if not f.newline_pending
+        # Inside brackets, after a comma or an operator, or at the start of the file:
+        # no layout is made, so the line takes any width.
+        if n == 0 and f.width > 0
+            return dead_follow()
+        mut out := self.describe(self.chart.expected(), "")
+        out.widths = if n == 0 then [0] else []
+        return out
+    mut words := Set[str]()
+    mut symbols := Set[str]()
+    mut classes := Set[str]()
+    mut widths := List[int]()
+    # A line that continues the statement above: the line above then has no NEWLINE.
+    for t in self.chart.expected()
+        s := self.chart.g.names[t]
+        if LEADING.contains(s)
+            if s.chars()[0].is_alpha()
+                words.add(s)
+            else
+                symbols.add(s)
+    if not self.chart.feed(Lexeme(class: "NEWLINE", text: ""))
+        if words.len() + symbols.len() == 0
+            return dead_follow()
+        return Follow(
+            open: false,
+            dead: false,
+            partial: "",
+            words: words.sorted(),
+            symbols: symbols.sorted(),
+            classes: [],
+            widths: [],
+            forced: none,
+        )
+    m := self.chart.len()
+    # A new statement at each width the blocks allow, from this line's spaces on.
+    for k in 0..f.depth + 2
+        w := k * 4
+        if w < f.width
+            continue
+        layout := if k > f.depth then [Lexeme(class: "INDENT", text: "")] else [
+            Lexeme(class: "DEDENT", text: "")
+            for _ in k..f.depth
+        ]
+        mut ok := true
+        for lx in layout
+            if ok and not self.chart.feed(lx)
+                ok = false
+        if ok
+            mut starts := false
+            for t in self.chart.expected()
+                s := self.chart.g.names[t]
+                if s != "EOF" and s != "INDENT" and s != "DEDENT"
+                    starts = true
+                    match self.chart.g.kinds[t]
+                        Word | Name => words.add(s)
+                        Sym => symbols.add(s)
+                        Class =>
+                            if s == "KEYWORD"
+                                for x in self.keywords
+                                    words.add(x)
+                            elif s != "ANY" and s != "NEWLINE"
+                                classes.add(s)
+                        AfterBlock => continue
+            if starts
+                widths.push(w)
+        self.chart.rollback(m)
+    # The end of the program: every block closed, then EOF.
+    mut end := [Lexeme(class: "DEDENT", text: "") for _ in 0..f.depth]
+    end.push(Lexeme(class: "EOF", text: ""))
+    mut ends := true
+    for lx in end
+        if ends and not self.chart.feed(lx)
+            ends = false
+    self.chart.rollback(n)
+    if ends
+        classes.add("EOF")
+    if widths.len() == 0 and words.len() + symbols.len() == 0 and not ends
+        return dead_follow()
+    out := Follow(
+        open: false,
+        dead: false,
+        partial: "",
+        words: words.sorted(),
+        symbols: symbols.sorted(),
+        classes: classes.sorted(),
+        widths: widths,
+        forced: none,
+    )
+    out
+
+fn is_name(s str) bool
+    cs := s.chars()
+    if cs.len() == 0 or not (cs[0].is_alpha() or cs[0] == '_')
+        return false
+    cs.all(|c| c.is_alnum() or c == '_')
+
+## The lexeme the grammar sees for a token.
+fn lexeme(t syntax.Token) Lexeme
+    match t.tok
+        Ident(n) => Lexeme(class: "NAME", text: n)
+        Kw(w) => Lexeme(class: "KEYWORD", text: w)
+        Sym(s) => Lexeme(class: "SYM", text: s)
+        Str(_) | Interp(_) => Lexeme(class: "STRING", text: "")
+        Bytes(_) => Lexeme(class: "BYTES", text: "")
+        Char(_) => Lexeme(class: "CHAR", text: "")
+        Int(_) | IntMin => Lexeme(class: "INT", text: "")
+        Float(_) => Lexeme(class: "FLOAT", text: "")
+        Newline => Lexeme(class: "NEWLINE", text: "")
+        Indent => Lexeme(class: "INDENT", text: "")
+        Dedent => Lexeme(class: "DEDENT", text: "")
+        Eof => Lexeme(class: "EOF", text: "")
+
+## Lex `text` as an unfinished file and say where its end stands.
+fn frontier(text str) Frontier
+    lines := text.split("\n")
+    cursor := lines.len()
+    cur := lines[cursor - 1]
+    # A newline after the text closes nothing that the text left open, and every
+    # token the lexer adds to end the file lands on the line after it.
+    lexed := syntax.lex("{text}\n")
+    for d in lexed.diags
+        # lex.stmt.2 is a bracket still open, which later text closes; a line's
+        # indentation (lex.block.*) is final once its first token is written.
+        if d.pos.line >= cursor and d.rule != "lex.stmt.2"
+            dead := d.rule.starts_with("lex.block.")
+            return Frontier(
+                open: not dead,
+                dead: dead,
+                lexemes: [],
+                partial: "",
+                in_comment: false,
+                line_start: false,
+                newline_pending: false,
+                width: 0,
+                depth: 0,
+            )
+    mut in_comment := false
+    for c in lexed.comments
+        if c.pos.line == cursor
+            in_comment = true
+    mut toks := [t for t in lexed.tokens if t.pos.line <= cursor]
+    lead := cur.chars().take_while(|c| c == ' ' or c == '\t')
+    blank := lead.len() == cur.len() or (in_comment and cur.trim_start().starts_with("#"))
+    if not blank
+        and toks.len() > 0
+        and toks[toks.len() - 1].tok == syntax.Tok.Newline
+        and toks[toks.len() - 1].pos.line == cursor
+        # The line isn't over: its NEWLINE is the lexer's guess.
+        toks.pop()
+    # At the start of a line, the NEWLINE of the line above is not certain yet: a line
+    # that starts with an operator or `.name` takes it back (lex.stmt.2).
+    mut newline_pending := false
+    if blank
+        and not in_comment
+        and toks.len() > 0
+        and toks[toks.len() - 1].tok == syntax.Tok.Newline
+        toks.pop()
+        newline_pending = true
+    mut partial := ""
+    if not blank and not in_comment and toks.len() > 0
+        last := toks[toks.len() - 1]
+        if last.pos.line == cursor and extendable(
+            last.tok,
+            cur.chars().skip(last.pos.col - 1).join(""),
+        )
+            tail := cur.chars().skip(last.pos.col - 1)
+            if not tail.any(|c| c == ' ' or c == '\t')
+                partial = tail.join("")
+                toks.pop()
+    mut depth := 0
+    mut lexemes := List[Lexeme]()
+    for t in toks
+        lx := lexeme(t)
+        if lx.class == "INDENT"
+            depth += 1
+        elif lx.class == "DEDENT"
+            depth -= 1
+        if lx.class != "EOF"
+            lexemes.push(lx)
+    if blank and lead.contains('\t')
+        return Frontier(
+            open: true,
+            dead: false,
+            lexemes: [],
+            partial: "",
+            in_comment: false,
+            line_start: false,
+            newline_pending: false,
+            width: 0,
+            depth: 0,
+        )
+    Frontier(
+        open: false,
+        dead: false,
+        lexemes: lexemes,
+        partial: partial,
+        in_comment: in_comment,
+        line_start: blank and not in_comment,
+        newline_pending: newline_pending,
+        width: if blank then lead.len() else 0,
+        depth: depth,
+    )
+
+## A token that more characters could make longer: a name, a word, a number, or a
+## symbol that begins a longer one (`=` of `==`, not `)`).
+fn extendable(t syntax.Tok, text str) bool
+    match t
+        Sym(s) => SYMBOLS.any(|x| x.len() > s.len() and x.starts_with(s))
+        Ident(_) | Kw(_) | Int(_) | Float(_) | IntMin => true
+        Str(_) | Interp(_) | Bytes(_) | Char(_) | Newline | Indent | Dedent | Eof => false
