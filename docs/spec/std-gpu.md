@@ -770,7 +770,12 @@ threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both float modes, and
 `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
-*(ADR 1468)*
+`quant.gemm_k_pipeline(dev, fmt, bt, halfw)` and `quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, hasb, bt, ostride,
+obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
+256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
+matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one).
+tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
+weights. *(ADR 1468, ADR 1477)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
