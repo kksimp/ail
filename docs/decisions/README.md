@@ -1243,6 +1243,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1468](1468-gpu-float-batched-product.md) | The float batched product of GPU prefill, and its attention in one job (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
 | [1476](1476-gpu-small-prefill-batches.md) | Small GPU prefill batches: `gemv_t`, tiles of 16 and 32 x 128 (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
 | [1477](1477-gpu-kquant-prefill.md) | GGUF K-quant matrices in the GPU Prefiller: the tiled product unpacking Q4_K and Q6_K blocks (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
+| [1487](1487-gpu-tree-verification.md) | Tree verification in the GPU Prefiller: a position and an ancestor mask a token, `keep` for the accepted branch (std.gpu.51) *(delegated)* | Accepted | 2026-12-03 |
 | [1451](1451-std-neural-core-ml.md) | `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13) *(delegated)* | Accepted | 2026-12-01 |
 | [1466](1466-core-topology-and-spare-pool.md) | `task.cores_fast/slow/logical` and a spare pool on the cores the default pool does not use (conc.par.28) *(delegated)* | Accepted | 2026-12-02 |
 | [1467](1467-neural-decode-session.md) | `std.neural` decode session: on-device pick head, `Session.feed`/`truncate`/`submit`, `engine`, compiled-model cache (std.neural.21 to 26) *(delegated)* | Accepted | 2026-12-02 |

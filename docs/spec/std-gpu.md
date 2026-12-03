@@ -620,7 +620,16 @@ its logits are reduced to each token's first largest (`argmax_part_f32`), and `a
 the slices, so no logits of the whole vocabulary are held and the head weights are read once a batch, not once a token. The
 tokens are those of one-token heads (the first largest of the same logits). `Job.offs` binds a job's buffers at byte offsets
 (multiples of 256), which the slices use for their scales.
-*(ADR 1438)*
+`Prefiller.run_tree(xs, pos0, parents)` checks a tree of tokens in one pass: `parents[i]` is the batch index of token `i`'s
+parent, below `i`, or -1 for a child of the token at `pos0 - 1` (else a trap). Token `i` is at position `pos0` plus its depth in
+the tree (its RoPE angle), its keys and values go to cache slot `pos0 + i`, and it attends to the positions below `pos0` and the
+slots of its ancestors and itself only (`attn_tree_tok`); it returns the chosen token after each token. `Prefiller.tree_ok(pos0,
+ntok)` says whether a batch can take the one-job attention of std.gpu.55, which a tree pass needs (else a trap).
+`Prefiller.keep(pos0, path)` then moves the keys and values of the accepted branch (batch indices going up, each the parent of
+the next, `path[k] >= k`) to slots `pos0 ..` (`kv_pick`, through buffers of its own), so the caches hold the branch as a run of
+`step`s would; a path already in place costs nothing. A tree token's numbers are those of its branch run as a chain within the
+float mode's error (the attention's sums are in another order). tests/cases/std_gpu_token.ail checks a tree's tokens against its
+branches as chains, and a step after `keep` against the step after the chain. *(ADR 1438, ADR 1487)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
