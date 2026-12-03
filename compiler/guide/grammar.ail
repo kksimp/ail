@@ -1,0 +1,260 @@
+## The grammar of docs/spec/grammar.ebnf (gram.ebnf.1) as plain productions for the
+## Earley recogniser in `chart.ail`. Each `[ a ]`, `{ a }` and `( a | b )` becomes a
+## rule of its own: `[ a ]` is `a` or nothing, `{ a }` is nothing or itself then `a`.
+## Terminals come first in the symbol numbering, rules after them.
+
+## How a terminal matches a token.
+pub enum TermKind
+    ## NAME, KEYWORD, INT, FLOAT, CHAR, BYTES, STRING, NEWLINE, INDENT, DEDENT, EOF, ANY
+    Class
+    ## AFTER_BLOCK: matches no token; holds right after a DEDENT.
+    AfterBlock
+    ## `'if'`: a reserved word (lex.kw.1).
+    Word
+    ## `'then'`: a name with this spelling (a contextual word).
+    Name
+    ## `'=>'`
+    Sym
+
+pub struct Grammar
+    ## Each symbol's name: a token class, a terminal's spelling, a rule's name, or `#N` for a made rule.
+    pub names List[str]
+    ## Symbols `0..terms` are terminals.
+    pub terms int
+    pub kinds List[TermKind]
+    ## Each production's left side and right side.
+    pub lhs List[int]
+    pub rhs List[List[int]]
+    ## The productions of each rule, by `symbol - terms`.
+    pub by_rule List[List[int]]
+    pub nullable List[bool]
+    ## The start rule: `Start = Module`.
+    pub start int
+
+CLASSES := [
+    "NAME",
+    "KEYWORD",
+    "INT",
+    "FLOAT",
+    "CHAR",
+    "BYTES",
+    "STRING",
+    "NEWLINE",
+    "INDENT",
+    "DEDENT",
+    "EOF",
+    "ANY",
+    "AFTER_BLOCK",
+]
+
+## A piece of a rule's text.
+struct Piece
+    ## `q` a quoted terminal, `i` a name, `o` one of `= ; | { } [ ] ( )`
+    kind char
+    text str
+
+## One node of a rule before it is flattened: `t` terminal, `r` a rule's name, `s` a
+## sequence, `a` a choice, `o` optional, `m` repeated.
+struct Node
+    kind char
+    text str
+    kids List[Node]
+
+struct Reader
+    pieces List[Piece]
+    at int
+
+fn pieces_of(text str) List[Piece]
+    cs := text.chars()
+    mut out := List[Piece]()
+    mut i := 0
+    while i < cs.len()
+        c := cs[i]
+        if c == ' '
+            i += 1
+        elif c == '\''
+            mut j := i + 1
+            mut t := List[char]()
+            while cs[j] != '\''
+                if cs[j] == '\\'
+                    j += 1
+                t.push(cs[j])
+                j += 1
+            out.push(Piece(kind: 'q', text: t.join("")))
+            i = j + 1
+        elif c.is_alpha() or c == '_'
+            mut j := i
+            while j < cs.len() and (cs[j].is_alnum() or cs[j] == '_')
+                j += 1
+            out.push(Piece(kind: 'i', text: cs[i..j].join("")))
+            i = j
+        else
+            out.push(Piece(kind: 'o', text: "{c}"))
+            i += 1
+    out
+
+fn Reader.peek(self) Piece
+    if self.at < self.pieces.len() then self.pieces[self.at] else Piece(kind: 'e', text: "")
+
+fn Reader.is_op(self, op str) bool
+    p := self.peek()
+    p.kind == 'o' and p.text == op
+
+fn Reader.expect(mut self, op str)
+    if not self.is_op(op)
+        unreachable("grammar.ebnf: expected {op} at piece {self.at}")
+    self.at += 1
+
+fn Reader.choice(mut self) Node
+    mut alts := [self.sequence()]
+    while self.is_op("|")
+        self.at += 1
+        alts.push(self.sequence())
+    if alts.len() == 1 then alts[0] else Node(kind: 'a', text: "", kids: alts)
+
+fn Reader.sequence(mut self) Node
+    mut items := List[Node]()
+    while true
+        p := self.peek()
+        if p.kind == 'q'
+            self.at += 1
+            items.push(Node(kind: 't', text: p.text, kids: []))
+        elif p.kind == 'i'
+            self.at += 1
+            items.push(Node(kind: 'r', text: p.text, kids: []))
+        elif self.is_op("\{")
+            self.at += 1
+            e := self.choice()
+            self.expect("}")
+            items.push(Node(kind: 'm', text: "", kids: [e]))
+        elif self.is_op("[")
+            self.at += 1
+            e := self.choice()
+            self.expect("]")
+            items.push(Node(kind: 'o', text: "", kids: [e]))
+        elif self.is_op("(")
+            self.at += 1
+            items.push(self.choice())
+            self.expect(")")
+        else
+            break
+    if items.len() == 1 then items[0] else Node(kind: 's', text: "", kids: items)
+
+## The grammar's symbols while it is built.
+struct Builder
+    ## Productions by their rule's name, made rules included.
+    prods List[(str, List[str])]
+    made int
+
+## The symbols of `n` as one item of a sequence: a terminal or rule name, or a new rule.
+fn Builder.item(mut self, n Node) str
+    match n.kind
+        't' => "'{n.text}"
+        'r' => n.text
+        _ => self.made_rule(n)
+
+fn Builder.made_rule(mut self, n Node) str
+    self.made += 1
+    name := "#{self.made}"
+    match n.kind
+        'a' =>
+            for k in n.kids
+                self.prods.push((name, self.items(k)))
+        'o' =>
+            self.prods.push((name, []))
+            self.prods.push((name, self.items(n.kids[0])))
+        'm' =>
+            self.prods.push((name, []))
+            mut body := [name]
+            body.extend(self.items(n.kids[0]))
+            self.prods.push((name, body))
+        _ => self.prods.push((name, self.items(n)))
+    name
+
+## The right side for `n` as a whole production.
+fn Builder.items(mut self, n Node) List[str]
+    if n.kind == 's'
+        mut out := List[str]()
+        for k in n.kids
+            out.push(self.item(k))
+        return out
+    if n.kind == 'a'
+        return [self.made_rule(n)]
+    [self.item(n)]
+
+## The grammar from its rules' text (`grammar_text.ail`).
+pub fn build(rules List[str], keywords Set[str]) Grammar
+    mut b := Builder(prods: [], made: 0)
+    b.prods.push(("Start", ["Module"]))
+    for text in rules
+        mut r := Reader(pieces: pieces_of(text), at: 0)
+        head := r.peek()
+        r.at += 1
+        r.expect("=")
+        body := r.choice()
+        r.expect(";")
+        match body.kind
+            'a' =>
+                for k in body.kids
+                    b.prods.push((head.text, b.items(k)))
+            _ => b.prods.push((head.text, b.items(body)))
+    # Terminals first: the classes, then every quoted spelling.
+    mut names := List[str]()
+    mut ids := Map[str, int]()
+    mut kinds := List[TermKind]()
+    for c in CLASSES
+        ids[c] = names.len()
+        names.push(c)
+        kinds.push(if c == "AFTER_BLOCK" then TermKind.AfterBlock else TermKind.Class)
+    for p in b.prods
+        for s in p.1
+            if s.starts_with("'") and not ids.contains(s)
+                spelling := s.slice(1)
+                ids[s] = names.len()
+                names.push(spelling)
+                kinds.push(term_kind(spelling, keywords))
+    terms := names.len()
+    for p in b.prods
+        if not ids.contains(p.0)
+            ids[p.0] = names.len()
+            names.push(p.0)
+    mut lhs := List[int]()
+    mut rhs := List[List[int]]()
+    mut by_rule := [List[int]() for _ in terms..names.len()]
+    for p in b.prods
+        left := ids[p.0]
+        by_rule[left - terms].push(lhs.len())
+        lhs.push(left)
+        mut right := List[int]()
+        for s in p.1
+            id := ids.get(s) else unreachable("grammar.ebnf: {p.0} uses undefined {s}")
+            right.push(id)
+        rhs.push(right)
+    # A rule is nullable when one of its productions is all nullable; AFTER_BLOCK
+    # matches no token but is not nullable: the recogniser tests it where it stands.
+    mut nullable := [false for _ in 0..names.len()]
+    mut changed := true
+    while changed
+        changed = false
+        for i in 0..lhs.len()
+            if not nullable[lhs[i]] and rhs[i].all(|s| nullable[s])
+                nullable[lhs[i]] = true
+                changed = true
+    Grammar(
+        names: names,
+        terms: terms,
+        kinds: kinds,
+        lhs: lhs,
+        rhs: rhs,
+        by_rule: by_rule,
+        nullable: nullable,
+        start: ids["Start"],
+    )
+
+fn term_kind(spelling str, keywords Set[str]) TermKind
+    if keywords.contains(spelling)
+        return TermKind.Word
+    first := spelling.chars()[0]
+    if first.is_alpha() or first == '_'
+        return TermKind.Name
+    TermKind.Sym
