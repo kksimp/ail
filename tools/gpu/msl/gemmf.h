@@ -75,7 +75,60 @@ static inline float mf_scale(ushort h, int sfmt) {
     return sfmt == 1 ? as_type<float>(uint(h) << 16) : float(as_type<half>(h));
 }
 
-// Buffers: 0 weights, 1 scales, 2 biases, 3 x, 4 bias, 5 out. Constants: 6 rows, 7 cols, 8 ntok, 9 group, 10 sfmt, 11 hasb.
+// `MF_FMT`: the matrix's format. 0 MLX 4-bit (above). 4 GGUF Q4_K: rows of `cols / 256` blocks of 144 bytes (d and dmin,
+// halves; 12 bytes of 6-bit scales and mins of 8 sub-blocks of 32; 128 bytes where chunk c holds sub-block 2c in its low
+// nibbles and 2c + 1 in its high ones), weight = d * sc[j] * q - dmin * m[j]. 6 GGUF Q6_K: blocks of 210 bytes (ql 128, qh 64,
+// 16 i8 scales, d), weight `i` of a block (half n = i / 128, k = i % 128 / 32, l = i % 32) = d * sc[8n + l / 16 + 2k] * (q - 32)
+// with q the low (k < 2) or high nibble of ql[64n + 32 (k % 2) + l] and bits 2k, 2k + 1 of qh[32n + l] on top. A step of 32
+// columns is one sub-block (Q4_K) or one k of a half (Q6_K); a thread unpacks 16 of its weights.
+#ifndef MF_FMT
+#define MF_FMT 0
+#endif
+
+// The 16 weights of columns `k0 + 16 hh ..` of the row at `rp` (its first byte) in a K format, into `v`.
+static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread float *v) {
+    int blk = k0 / 256;
+    int i = k0 % 256;
+#if MF_FMT == 4
+    device const uchar *bp = rp + ulong(blk) * 144ul;
+    device const uint *hw = (device const uint *)bp;
+    uint h0 = hw[0], h1 = hw[1], h2 = hw[2], h3 = hw[3];
+    int j = i / 32;
+    int k = (j & 3) * 8;
+    uint sj, mj;
+    if (j < 4) {
+        sj = (h1 >> k) & 63u;
+        mj = (h2 >> k) & 63u;
+    } else {
+        sj = ((h3 >> k) & 15u) | (((h1 >> (k + 6)) & 3u) << 4);
+        mj = ((h3 >> (k + 4)) & 15u) | (((h2 >> (k + 6)) & 3u) << 4);
+    }
+    float d = float(as_type<half>(ushort(h0 & 0xFFFFu))) * float(sj);
+    float m = float(as_type<half>(ushort(h0 >> 16))) * float(mj);
+    uint4 q = *(device const uint4 *)(bp + 16 + 32 * (j / 2) + 16 * hh);
+    uint sh = (j & 1) * 4;
+    for (int e = 0; e < 4; e++)
+        for (int b = 0; b < 4; b++) v[4 * e + b] = fma(d, float((q[e] >> (8 * b + sh)) & 15u), -m);
+#else
+    device const uchar *bp = rp + ulong(blk) * 210ul;
+    int n = i / 128;
+    int k = i % 128 / 32;
+    int l0 = 16 * hh;
+    float d = float(as_type<half>(ushort(uint(bp[208]) | (uint(bp[209]) << 8))));
+    float sc = d * float(as_type<char>(bp[192 + 8 * n + hh + 2 * k]));
+    device const uchar *ql = bp + 64 * n + 32 * (k % 2) + l0;
+    device const uchar *qh = bp + 128 + 32 * n + l0;
+    int qs = 4 * (k / 2);
+    for (int e = 0; e < 16; e++) {
+        int q = ((ql[e] >> qs) & 15) | (((qh[e] >> (2 * k)) & 3) << 4);
+        v[e] = sc * float(q - 32);
+    }
+#endif
+}
+
+// Buffers: 0 weights, 1 scales, 2 biases, 3 x, 4 bias, 5 out. Constants: 6 rows, 7 cols, 8 ntok, 9 group, 10 sfmt, 11 hasb,
+// 12 ostride, 13 obase: row `r` of token `t` goes to `out[t * ostride + obase + r]` and adds `bias[obase + r]` (a part of a
+// stacked matrix; `rows` and 0 for a whole one). The K formats leave 1, 2, 9 and 10 unused.
 kernel void MF_NAME(
     device const uchar *w [[buffer(0)]],
     device const ushort *sc [[buffer(1)]],
@@ -89,6 +142,8 @@ kernel void MF_NAME(
     constant int &group [[buffer(9)]],
     constant int &sfmt [[buffer(10)]],
     constant int &hasb [[buffer(11)]],
+    constant int &ostride [[buffer(12)]],
+    constant int &obase [[buffer(13)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -107,7 +162,11 @@ kernel void MF_NAME(
     int lb = (int(tid) % MF_TPR) * MF_WB;
     bool row_in = r0 + lr < rows;
     int row = row_in ? r0 + lr : rows - 1;
+#if MF_FMT == 0
     device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
+#else
+    device const uchar *wp = w + ulong(row) * ulong(cols / 256 * (MF_FMT == 4 ? 144 : 210));
+#endif
     int st = int(sg) % MF_NT * (8 * MF_SGT);
     int sr = int(sg) / MF_NT * (8 * MF_SGR);
     simdgroup_float8x8 acc[MF_SGT][MF_SGR];
@@ -120,17 +179,27 @@ kernel void MF_NAME(
             int t = t0 + e / (MF_BK / 4);
             u[q] = e < MF_BT * MF_BK / 4 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % (MF_BK / 4) * 4)) : float4(0.0f);
         }
+#if MF_FMT == 0
         uint wv[MF_WB / 4];
         for (int k = 0; k < MF_WB / 4; k++) wv[k] = ((device const uint *)(wp + k0 / 2))[k];
         int g = (k0 + 2 * lb) / group;
         float s = row_in ? mf_scale(sc[row * groups + g], sfmt) : 0.0f;
         float b = row_in ? mf_scale(bi[row * groups + g], sfmt) : 0.0f;
+#else
+        float kv[16];
+        mf_kweights(wp, k0, int(tid) % 2, kv);
+        if (!row_in)
+            for (int e = 0; e < 16; e++) kv[e] = 0.0f;
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < (MF_BT * MF_BK / 4 + 127) / 128; q++) {
             int e = int(tid) + 128 * q;
             if (e < MF_BT * MF_BK / 4) *(threadgroup MF_XT4 *)(xs + e / (MF_BK / 4) * MF_LD + e % (MF_BK / 4) * 4) = MF_XT4(u[q]);
         }
         threadgroup MF_WT *wr = ws + lr * MF_LD + 2 * lb;
+#if MF_FMT != 0
+        for (int e = 0; e < 16; e++) wr[e] = MF_WT(kv[e]);
+#else
         for (int k = 0; k < MF_WB / 4; k++) {
             uint wd = wv[k];
             for (int j = 0; j < 4; j++) {
@@ -139,6 +208,7 @@ kernel void MF_NAME(
                 wr[8 * k + 2 * j + 1] = MF_WT(fma(s, float(byte >> 4), b));
             }
         }
+#endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int kk = 0; kk < MF_BK; kk += 8) {
             MF_XM a[MF_SGT];
@@ -156,7 +226,8 @@ kernel void MF_NAME(
     for (int e = int(tid); e < MF_BT * MF_BR; e += 128) {
         int t = t0 + e / MF_BR;
         int r = r0 + e % MF_BR;
-        if (t < ntok && r < rows) out[ulong(t) * ulong(rows) + ulong(r)] = cs[e] + (hasb != 0 ? bias[r] : 0.0f);
+        if (t < ntok && r < rows)
+            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
     }
 }
 

@@ -1117,10 +1117,6 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     c := d.cfg
     dev := d.dev
     assert(nmax >= 1 and nmax <= 64, "std.gpu.51: a batch of 1 to 64 tokens")
-    assert(
-        d.kqs.len() == 0,
-        "std.gpu.53: K-quant matrices have no batched pass yet; step them one token at a time",
-    )
     w := c.nkv * c.hd
     stride := c.dim + 2 * w
     nb := (c.maxn + 15) / 16
@@ -1317,7 +1313,50 @@ fn Prefiller.product(
 
 ## Whether the batched products are the float batched product (std.gpu.55): the float modes, groups of a multiple of 32.
 fn Prefiller.float_products(self) bool
-    self.dec.cfg.planes <= 0 and self.dec.cfg.group % 32 == 0
+    c := self.dec.cfg
+    c.planes <= 0 and (c.group % 32 == 0 or self.dec.kqs.len() > 0)
+
+## The tiled product's pipeline of a K-quant format (`fmt` 4 or 6) and a tile of `bt` tokens; the weights' tile as `gemm_pipe`.
+fn Prefiller.gemm_kpipe(mut self, fmt int, bt int) gpu.Pipeline ! gpu.GpuError
+    knob := env.get("AIL_GPU_GEMM_HALF") else ""
+    halfw := if knob == "" then self.dec.cfg.planes < 0 else knob == "1"
+    key := "gemmk {fmt} {bt} {halfw}"
+    if not self.pipes.contains(key)
+        self.pipes[key] = quant.gemm_k_pipeline(self.dec.dev, fmt, bt, halfw)?
+    self.pipes[key]
+
+## The K-quant matrix `m` by tokens `tok0 ..` (`ntok`) of `x` (`cols` numbers each) into `out`, token-major (std.gpu.55): one
+## tiled product a part, each writing its rows of `out`.
+fn Prefiller.kprods(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    cols int,
+    out gpu.Buffer,
+    ntok int,
+    tok0 int,
+) List[gpu.Job] ! gpu.GpuError
+    bt := gemm_tile(ntok)
+    mut jobs := List[gpu.Job]()
+    mut at := 0
+    for k in m.kparts
+        jobs.push(quant.gemm_k_job(
+            self.gemm_kpipe(k.fmt, bt)?,
+            k.w,
+            x,
+            m.bias,
+            out,
+            k.rows,
+            m.cols,
+            ntok,
+            m.has_bias,
+            bt,
+            m.rows,
+            at,
+            [0, 0, 0, 4 * cols * tok0],
+        ))
+        at += k.rows
+    jobs
 
 ## The float batched product's tile: 8 tokens for a batch of up to 8, 16 up to 16, else 32 (`AIL_GPU_GEMM_TILE` sets 8, 16, 32 or 64; 64 measured
 ## 3.7 times slower than 32 for a batch of 64 on the M2).
@@ -1443,6 +1482,8 @@ fn Prefiller.apply(
     tok0 int,
 ) List[gpu.Job] ! gpu.GpuError
     c := self.dec.cfg
+    if m.kparts.len() > 0
+        return self.kprods(m, x, cols, out, ntok, tok0)
     if self.float_products()
         return [self.fprod(m, x, out, m.rows, ntok, [0, 0, 0, 4 * cols * tok0])?]
     mut jobs := [self.pack(x, cols, ntok, tok0)]
@@ -1561,8 +1602,30 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
         r0 := sl * rs
         rn := (c.vocab - r0).min(rs)
         sco := r0 * groups * 2
-        offs := [r0 * (m.cols / 2), sco, sco, 0, (if m.has_bias then 4 * r0 else 0)]
-        jobs.push(self.fprod(m, self.h, self.hsb, rn, ntok, offs)?)
+        if m.kparts.len() > 0
+            # a K-quant head is one part: its rows from `r0` are a whole number of blocks on
+            assert(m.kparts.len() == 1, "std.gpu.55: a K-quant head of one part")
+            k := m.kparts[0]
+            rbytes := m.cols / 256 * (if k.fmt == 4 then 144 else 210)
+            bt := gemm_tile(ntok)
+            jobs.push(quant.gemm_k_job(
+                self.gemm_kpipe(k.fmt, bt)?,
+                k.w,
+                self.h,
+                m.bias,
+                self.hsb,
+                rn,
+                m.cols,
+                ntok,
+                m.has_bias,
+                bt,
+                rn,
+                0,
+                [r0 * rbytes, 0, 0, 0, (if m.has_bias then 4 * r0 else 0)],
+            ))
+        else
+            offs := [r0 * (m.cols / 2), sco, sco, 0, (if m.has_bias then 4 * r0 else 0)]
+            jobs.push(self.fprod(m, self.h, self.hsb, rn, ntok, offs)?)
         jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
     jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
     jobs

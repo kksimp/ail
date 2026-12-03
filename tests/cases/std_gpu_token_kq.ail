@@ -1,7 +1,7 @@
 ## std.gpu.53: a decode token with GGUF K-quant matrices (`upload_kmat`; Q4_K and Q6_K parts stacked in one matrix) against
 ## the same weights in MLX's 4-bit format. Every weight is `s * q - 8 s` with `s = 1/64` and `q` a 4-bit code, which both
 ## formats hold exactly (Q4_K: d 1/512, scale 8, dmin 1/256, min 32; Q6_K: d 1/512, scale 8, code q + 24), so the two models'
-## logits differ only by the order of the sums. Prints `gpu token kq ok` on every host: where there is no Metal it stops there.
+## logits differ only by the order of the sums. A batch through each model's `Prefiller` chooses the same tokens (std.gpu.55). Prints `gpu token kq ok` on every host: where there is no Metal it stops there.
 use std.gpu
 use std.gpu.token
 
@@ -171,4 +171,14 @@ fn main() ! gpu.GpuError
         print("split o: max |logit| {big2}, max difference {diff2}")
     p2 := dk2.profile(0, 1)?
     assert(p2[8].0 == "o.1", "profile names the second part of o")
+    # std.gpu.55: a batch through the K-quant model's Prefiller (the tiled product unpacking the file's blocks, the stacked
+    # Q4_K and Q6_K parts writing their rows) chooses the tokens of the MLX model's batch
+    xs := [[((t * 7 + i * 3) % 13).to_float() / 8.0 - 0.7 for i in 0..256] for t in 0..6]
+    mut pfm := token.open_prefiller(dm, 8)?
+    mut pfk := token.open_prefiller(dk, 8)?
+    tm := pfm.run(xs, 1, true)?
+    tk := pfk.run(xs, 1, true)?
+    if tm != tk
+        bad += 1
+        print("prefill: K-quant tokens {tk}, MLX tokens {tm}")
     print(if bad == 0 then "gpu token kq ok" else "gpu token kq: {bad} positions differ")
