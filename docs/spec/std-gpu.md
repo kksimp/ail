@@ -724,7 +724,8 @@ copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf
 copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
 `fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
 file's own pages (`newBufferWithBytesNoCopy` over the whole pages around the range), with no copy, and a kernel sees the
-range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range`. Such a buffer is
+range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range` (with `AIL_GPU_MAP_REPORT=1` a line on stderr says which ranges were mapped and why the
+others were copied, and one says each stacked matrix copied). Such a buffer is
 read-only for kernels, and the view must outlive it. In `std.gpu.token`, a `Span` is a range of a mapped file (`off`,
 `len`); `token.upload_qmat_at(dev, view, cols, parts)` takes `QSpan`s (`rows`, `w`, `sc`, `bi` as spans, a `bias`) and
 `token.upload_kmat_at(dev, view, cols, parts)` takes `KSpan`s (`fmt`, `rows`, `w`, `bias`), and both make the `QMat` of
