@@ -1186,9 +1186,12 @@ fn Prefiller.product(
 fn Prefiller.float_products(self) bool
     self.dec.cfg.planes <= 0 and self.dec.cfg.group % 32 == 0
 
-## The float batched product's tile: 8 tokens for a batch of up to 8, else 32.
+## The float batched product's tile: 8 tokens for a batch of up to 8, 32 up to 32, else 64 (`AIL_GPU_GEMM_TILE` sets it).
 fn gemm_tile(ntok int) int
-    if ntok <= 8 then 8 else 32
+    knob := (env.get("AIL_GPU_GEMM_TILE") else "0").to_int() else 0
+    if knob == 8 or knob == 32 or knob == 64
+        return knob
+    if ntok <= 8 then 8 elif ntok <= 32 then 32 else 64
 
 fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
     key := "gemmf {bt}"
@@ -1210,25 +1213,23 @@ fn Prefiller.apply(
     c := self.dec.cfg
     if self.float_products()
         bt := gemm_tile(ntok)
-        return [
-            quant.gemm_f_job(
-                self.gemm_pipe(bt)?,
-                m.w,
-                m.sc,
-                m.bi,
-                x,
-                m.bias,
-                out,
-                m.rows,
-                m.cols,
-                ntok,
-                c.group,
-                c.sfmt,
-                m.has_bias,
-                bt,
-                [0, 0, 0, 4 * cols * tok0],
-            ),
-        ]
+        return [quant.gemm_f_job(
+            self.gemm_pipe(bt)?,
+            m.w,
+            m.sc,
+            m.bi,
+            x,
+            m.bias,
+            out,
+            m.rows,
+            m.cols,
+            ntok,
+            c.group,
+            c.sfmt,
+            m.has_bias,
+            bt,
+            [0, 0, 0, 4 * cols * tok0],
+        )]
     mut jobs := [self.pack(x, cols, ntok, tok0)]
     jobs.extend(self.product(m, out, ntok, tok0)?)
     jobs

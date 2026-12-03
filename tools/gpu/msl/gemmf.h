@@ -6,9 +6,9 @@
 // read once for 32 tokens, where the integer product of the batch reads it once a token's digit and the fold then walks every
 // group again.
 //
-// Tile: a threadgroup of 128 threads (4 SIMD groups) makes `MF_BT` tokens (32, or 8 for a small batch) x 64 rows. With 32,
-// SIMD group s makes tokens 16 * (s % 2) .. +16 of rows 32 * (s / 2) .. +32 (2 x 4 accumulators); with 8, the 8 tokens of rows
-// 16 * s .. +16 (1 x 2). A step takes 32 columns: the threads load the tile's activations and 8 bytes of weights each (16
+// Tile: a threadgroup of 128 threads (4 SIMD groups) makes `MF_BT` tokens (8, 32 or 64) x 64 rows. With 32 or 64, SIMD group s
+// makes the tokens `MF_BT / 2 * (s % 2)` .. +`MF_BT / 2` of rows 32 * (s / 2) .. +32 (2 x 4 or 4 x 4 accumulators, each of the
+// 8 x 8 blocks it loads used 4 times); with 8, the 8 tokens of rows 16 * s .. +16 (1 x 2). A step takes 32 columns: the threads load the tile's activations and 8 bytes of weights each (16
 // weights of one group, as `group` is a multiple of 32) into threadgroup memory, then each SIMD group makes its products of
 // 8 x 8 matrices for each of the 4 slices of 8 columns. Tokens past `ntok` and rows past `rows` are zeros and are not written.
 #include <metal_stdlib>
@@ -18,15 +18,14 @@ using namespace metal;
 #ifndef MF_BT
 #define MF_BT 32
 #endif
-#if MF_BT == 32
-#define MF_SGT 2
-#define MF_SGR 4
+// SIMD groups along the tokens of the tile (`MF_NT`; the others along its rows) and the 8 x 8 blocks of a SIMD group
+#if MF_BT == 8
+#define MF_NT 1
 #else
-#define MF_SGT 1
-#define MF_SGR 2
+#define MF_NT 2
 #endif
-// SIMD groups along the tokens of the tile; the others are along its rows
-#define MF_NT (MF_BT / (8 * MF_SGT))
+#define MF_SGT (MF_BT / (8 * MF_NT))
+#define MF_SGR (64 / (8 * (4 / MF_NT)))
 #define MF_BR 64
 #define MF_BK 32
 #define MF_LD 40
@@ -55,9 +54,11 @@ kernel void MF_NAME(
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float xs[MF_BT * MF_LD];
-    threadgroup float ws[MF_BR * MF_LD];
-    threadgroup float cs[MF_BT * MF_BR];
+    // the tiles of a step; after the last step, the results (`MF_BT * MF_BR` numbers fit in the same memory)
+    threadgroup float smem[(MF_BT + MF_BR) * MF_LD];
+    threadgroup float *xs = smem;
+    threadgroup float *ws = smem + MF_BT * MF_LD;
+    threadgroup float *cs = smem;
     int nrt = (rows + MF_BR - 1) / MF_BR;
     int r0 = (int(tg) % nrt) * MF_BR;
     int t0 = (int(tg) / nrt) * MF_BT;
@@ -109,6 +110,7 @@ kernel void MF_NAME(
                 for (int j = 0; j < MF_SGR; j++) simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int i = 0; i < MF_SGT; i++)
         for (int j = 0; j < MF_SGR; j++) simdgroup_store(acc[i][j], cs + (st + 8 * i) * MF_BR + sr + 8 * j, MF_BR);
     threadgroup_barrier(mem_flags::mem_threadgroup);
