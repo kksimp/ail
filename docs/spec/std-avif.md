@@ -2,17 +2,16 @@
 
 Chapter key: `std`
 
-> **Status:** Drafted. Written in AIL in `std/image/avif.ail` (ADR 1408) and tested by `tests/cases/std_avif_info.ail`.
+> **Status:** Drafted. Written in AIL in `std/image/avif.ail` (ADR 1408, ADR 1433) and tested by
+> `tests/cases/std_avif_info.ail` and `tests/cases/std_avif_decode.ail`.
 
-What an AVIF file says about its picture, read from the HEIF container (ISO 14496-12 boxes, ISO 23008-12) without
-decoding the AV1 data. Every function is pure (`eff.infer.1`); the module is in scope without `use` and is named `avif`.
-It reads no files: pass it `fs.read_bytes(path)?`. `avif` has **no pixel decoder yet**: the AV1 intra decoder is being built in
-`std.image.av1` and `std.image.av1dec` (std.avif.6 to std.avif.9; colour conversion, alpha and `avif.decode` are still to come,
-issue 1759).
+What an AVIF file says about its picture, read from the HEIF container (ISO 14496-12 boxes, ISO 23008-12), and the picture
+itself as RGBA (`avif.decode`, through the AV1 intra decoder of `std.image.av1dec`). Every function is pure (`eff.infer.1`);
+the module is in scope without `use` and is named `avif`. It reads no files: pass it `fs.read_bytes(path)?`.
 
 ## The module
 
-**std.avif.1** — `avif` provides `info`, `is_avif`, and the types `AvifError`, `AvifKind` and `Info`. `is_avif(data bytes) bool`
+**std.avif.1** — `avif` provides `info`, `is_avif`, `decode`, and the types `AvifError`, `AvifKind` and `Info`. `is_avif(data bytes) bool`
 says whether `data` starts with an `ftyp` box whose major or compatible brands include `avif` or `avis`. *(ADR 1408)*
 
 **std.avif.2** — `info(data bytes) Info ! AvifError` gives, for the primary item (`pitm`): `width` and `height` from its
@@ -77,7 +76,7 @@ inverse transforms (7.12, 7.13), then the loop filter (7.14), CDEF (7.15) and lo
 self-guided, by stripes). `Picture` has `width`, `height`, `bit_depth`, `mono`, `sub_x`, `sub_y`, and `planes` (Y, then U
 and V unless monochrome), plane `i` being `pw[i]` by `ph[i]` samples, row-major: the decoded frame before film grain. Every tile must end as `exit_symbol` (8.2.4) requires: one bit then zeros,
 at most 14 bits of padding; `av1.Symbols.exit_ok()` checks it and a tile that fails is `BadStream`. `Unsupported`: intra
-block copy, superres, 4:2:2, a frame split over several tile group OBUs, a frame that loads saved probabilities.
+block copy, film grain, superres, 4:2:2, a frame split over several tile group OBUs, a frame that loads saved probabilities.
 The tests compare every sample, by per-plane sums and hashes, with FFmpeg's dav1d and libaom decoders on 25 libaom streams:
 twelve encoded with the loop filters off (4:2:0, 4:4:4, monochrome, 10-bit, odd size, 2x2 tiles, lossless, quantiser
 matrices, 128x128 superblocks with delta q and delta lf, segmentation, low and high quantisers) and nine with them on (each
@@ -103,4 +102,40 @@ fn main()
     mut res := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     tx.inverse([64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], mut res, 2, 2, 0, false, 8, 0)
     print(res[0] == res[15])
+```
+
+## Decoding: `avif.decode`
+
+**std.avif.10** — *(experimental)* `decode(data bytes) image.Image ! AvifError` decodes the primary item to RGBA at 8 bits, as
+`png.decode` and `webp.decode` do. The item's bytes come from its `iloc` extents (construction method 0, in the file, or 1, in
+`idat`); an `av01` item is decoded by `av1dec.decode` (std.avif.8). The range (full or limited) is the AV1 sequence header's;
+the matrix is the `colr` `nclx` property's, or the sequence header's when there is none. Conversion is libavif's reference
+conversion, in single precision: each sample is normalised (limited range: Y from 16 and chroma from 128 at 8 bits, over 219 and
+224, scaled by the bit depth), 4:2:0 chroma is upsampled by the 9:3:3:1 bilinear filter (the neighbour toward the pixel, the
+sample itself at the picture's edges), the H.273 matrix applies (0 identity; 1 BT.709; 4 FCC; 5, 6, and the unspecified 2 and
+reserved 3, BT.601; 7 SMPTE 240M; 9 BT.2020 non-constant luminance), and each channel is clamped to [0, 1], scaled to 255 and
+rounded half up. Monochrome gives grey. `Unsupported`: matrix 8 (YCgCo) and 10 or more, item types other than `av01` and
+`grid`, construction method 2, and what `av1dec.decode` reports as unsupported (its other errors are `BadImage`). The transforms
+`irot`, `imir` and `clap` are not applied, as `jpeg.decode` leaves EXIF orientation alone. *(ADR 1433)*
+
+**std.avif.11** — *(experimental)* Alpha is the auxiliary image linked to the primary item by an `auxl` reference whose `auxC`
+type names alpha, decoded the same way and the same size as the colour image. Its Y plane is the alpha channel: limited range is
+stretched to full first (`((v - 16) * max + 109) / 219` at 8 bits, clamped), and 10- and 12-bit values are scaled to 8 bits
+and rounded half up. With a `prem` reference from the colour image to the alpha image the colour is premultiplied, and each
+channel is divided by alpha (in [0, 1], capped at 1) before rounding; zero alpha gives black. Without alpha, alpha is 255.
+*(ADR 1433)*
+
+**std.avif.12** — *(experimental)* A `grid` item (ISO 23008-12 6.6.2.3) is `rows x columns` input images, its `dimg`
+references in order, placed left to right and top to bottom and cut to the output size; the inputs are `av01` items of one
+size and format, and the columns and rows must cover the output with no input wholly outside it. The grid is assembled in YUV,
+then converted, so chroma upsampling crosses the joins. An alpha grid works the same way. The tests compare every pixel with
+libavif's own decoder (`avifdec`, built without libyuv) on 17 files written by Pillow, FFmpeg and `avifenc`: 4:2:0, odd size,
+4:4:4, limited range, monochrome, alpha, premultiplied alpha, 10 and 12 bits, BT.709, BT.2020, FCC, SMPTE 240M, the identity
+matrix, grids with and without alpha, and 10-bit alpha (`tools/avif/rgba_fixtures.sh`). *(ADR 1433)*
+
+```ail tool=run,FILE expect=NotAvif rules=std.avif.10,std.avif.11,std.avif.12
+fn main()
+    _ := avif.decode(b"not avif") else err
+        print(err.kind.name())
+        return
 ```

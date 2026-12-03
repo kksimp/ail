@@ -1,8 +1,9 @@
 ## std.image.av1dec (ADR 1433): the pixel decoder of one AV1 intra frame, written in AIL from
 ## the AV1 specification. It reads the tiles of the frame `av1.parse` found: partitions, the
 ## mode info of intra blocks, transform sizes and types, the coefficients (5.11), and
-## reconstructs every block by intra prediction (7.11.2), dequantisation and the inverse
-## transforms (7.12, 7.13, in std.image.av1tx). Section numbers are the specification's.
+## reconstructs every block by intra prediction (7.11.2, 7.11.4), dequantisation and the
+## inverse transforms (7.12, 7.13, in std.image.av1tx), then runs the loop filter, CDEF and
+## loop restoration (7.14, 7.15, 7.17). Section numbers are the specification's.
 ##
 ##     p := av1dec.decode(payload)?
 ##     print("{p.width}x{p.height}, {p.planes.len()} planes")
@@ -11,7 +12,7 @@ use std.image.av1
 use std.image.av1tab
 use std.image.av1tx
 
-## A decoded picture before the loop filters: `planes` holds Y, then U and V unless the
+## A decoded picture: `planes` holds Y, then U and V unless the
 ## stream is monochrome, each `pw[i]` by `ph[i]` samples, row-major, at `bit_depth` bits.
 pub struct Picture
     pub width int
@@ -1053,6 +1054,8 @@ pub fn decode(data bytes) Picture ! av1.Av1Error
         return unsupported("a frame that loads saved probabilities (primary_ref_frame)")
     if s.subsampling_x == 1 and s.subsampling_y == 0
         return unsupported("4:2:2 chroma")
+    if f.apply_grain
+        return unsupported("film grain synthesis")
     mut d := new_dec(st)
     num_tiles := f.tile_cols * f.tile_rows
     mut pos := st.tile_off * 8
