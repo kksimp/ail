@@ -59,9 +59,11 @@ struct LayoutState
     by Map[str, Layout]
     ## The structs that may keep small struct fields in place (`Lower.inline_fields`).
     cands List[str]
+    ## The values that are the address of a field kept in place, as "fn|value".
+    places Set[str]
 
 fn new_layouts() LayoutState
-    LayoutState(by: {}, cands: [])
+    LayoutState(by: {}, cands: [], places: Set[str]())
 
 ## The size of an object of struct `n`, in slots.
 fn Lower.struct_words(self, n str) int
@@ -160,7 +162,9 @@ fn Lower.load(mut self, obj int, k int, t Ty) int
     if l := self.packed_of(obj)
         if k >= 0 and k < l.word.len()
             if l.inl[k] > 0
-                return self.inline_addr(obj, l.word[k], t)
+                at := self.inline_addr(obj, l.word[k], t)
+                lay.places.add("{fname}|{at}")
+                return at
             w := self.load_word(obj, l.word[k], if l.bit[k] < 0 then t else Ty.Int)
             if l.bit[k] < 0
                 return w
@@ -345,3 +349,10 @@ fn Lower.copy_struct_words(mut self, n str, src int, dst int)
             self.put_inline(dst, l, k, self.inline_addr(src, l.word[k], slots[k].ty))
         else
             self.store_word(dst, l.word[k], self.load_word(src, l.word[k], slots[k].ty))
+
+## Whether argument `e`, lowered to `v`, is a field kept in place that another
+## name may change during the call: its path isn't owned by a local, so a `ref`
+## or a global may reach it. The callee then gets a copy, as it got the old
+## object before (mem.layout.6).
+fn Lower.aliased_place(self, e ast.Expr, v int) bool
+    lay.places.len() > 0 and lay.places.contains("{fname}|{v}") and self.path_ty(e) == none
