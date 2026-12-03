@@ -133,6 +133,56 @@ fn bench(
             best_s = label
     print("BEST {name}: {best_s}, {best_g:.1} GB/s against the token kernel's {g0:.1}")
 
+## The token kernels of one format against each other at one shape (`names` with their rows a SIMD group and SIMD groups
+## splitting a row, from `_rN` and `_kN`), 2, 4 and 8 SIMD groups a threadgroup; the first name's output is the reference.
+fn tokens(
+    dev gpu.Device,
+    src str,
+    name str,
+    q4 bool,
+    rows int,
+    cols int,
+    copies int,
+    reps int,
+    names List[str],
+) ! gpu.GpuError
+    nb := cols / 256
+    bs := if q4 then 144 else 210
+    mut ws := List[gpu.Buffer]()
+    for k in 0..copies
+        ws.push(dev.upload(blocks(rows, nb, bs, q4, k))?)
+    xb := dev.upload(xhalves(cols))?
+    res := dev.buffer(4 * rows)?
+    out := dev.buffer(4 * rows)?
+    per_product := rows * nb * bs
+    fmt := if q4 then "Q4_K" else "Q6_K"
+    print("== {name} ({fmt}): {rows} x {cols}, {copies} copies, {per_product.to_float() / 1000000.0:.1} MB a product")
+    mut base := List[float]()
+    mut best_g := 0.0
+    mut best_s := ""
+    for kn in names
+        p := dev.pipeline(src, kn)?
+        mut rps := 1
+        mut ks := 1
+        for part in kn.split("_")
+            if part.starts_with("r")
+                rps = part.chars()[1..].join("").to_int() else 1
+            if part.starts_with("k") and part.len() == 2
+                ks = part.chars()[1..].join("").to_int() else 1
+        for nsg in [2, 4, 8]
+            t := best_ms(dev, kjobs(p, ws, xb, res, out, rows, nb, rps * nsg / ks, nsg, reps))?
+            got := out.read_f32(rows)
+            if base.len() == 0
+                base = got
+            e := worst_rel(got, base)
+            g := (reps * per_product).to_float() / (t / 1000.0) / 1000000000.0
+            note := if e > 0.001 then " DIFFERS {e}" else ""
+            print("  {kn} nsg {nsg}: {t / reps.to_float() * 1000.0:.1} us, {g:.1} GB/s{note}")
+            if g > best_g and e <= 0.001
+                best_g = g
+                best_s = "{kn} nsg {nsg}"
+    print("BEST {name}: {best_s}, {best_g:.1} GB/s")
+
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("no metal")
@@ -142,13 +192,32 @@ fn main() ! gpu.GpuError
         return
     print("device {dev.name()}")
     if (env.args().first() else "") == "7b"
-        # the 7B Q4_K_M shapes, each against the kernel `kquant.q4_k_at` / `q6_k_at` picks for it with half activations
-        bench(dev, src, "gate+up 7B", true, 37888, 3584, 3, 6, "gemv_q4ks16_r1_k2_x1", 1, 4)?
-        bench(dev, src, "down 7B", false, 3584, 18944, 3, 6, "gemv_q6kbs_r1_x1", 1, 2)?
-        bench(dev, src, "down 7B", true, 3584, 18944, 3, 6, "gemv_q4ks16_r1_k2_x1", 1, 4)?
-        bench(dev, src, "o 7B", true, 3584, 3584, 12, 24, "gemv_q4ks16_r1_k2_x1", 1, 4)?
-        bench(dev, src, "qk 7B", true, 4096, 3584, 12, 24, "gemv_q4ks16_r1_k2_x1", 1, 4)?
-        bench(dev, src, "head 7B", false, 152064, 3584, 1, 3, "gemv_q6kbs_r8_x1", 8, 4)?
+        # the 7B Q4_K_M shapes: the kernel `kquant.q4_k_at` / `q6_k_at` picks with half activations first, then the others
+        q4 := [
+            "gemv_q4ks16_r1_k2_x1",
+            "gemv_q4ks32_r1_x1",
+            "gemv_q4ks32_r8_x1",
+            "gemv_q4kq32_r4_x1",
+            "gemv_q4kq32_r8_x1",
+            "gemv_q4kq8_r4_x1",
+            "gemv_q4kb_r4_x1",
+            "gemv_q4k_r2_x1",
+        ]
+        q6 := [
+            "gemv_q6kbs_r1_x1",
+            "gemv_q6kbs_r8_x1",
+            "gemv_q6kb_r2_x1",
+            "gemv_q6kb_r4_x1",
+            "gemv_q6k_r2_x1",
+            "gemv_q6k_r4_x1",
+        ]
+        tokens(dev, src, "gate+up 7B", true, 37888, 3584, 3, 6, q4)?
+        tokens(dev, src, "down 7B", false, 3584, 18944, 3, 6, q6)?
+        tokens(dev, src, "down 7B", true, 3584, 18944, 3, 6, q4)?
+        tokens(dev, src, "o 7B", true, 3584, 3584, 12, 24, q4)?
+        tokens(dev, src, "qk 7B", true, 4096, 3584, 12, 24, q4)?
+        head6 := ["gemv_q6kbs_r8_x1", "gemv_q6kbs_r1_x1", "gemv_q6kb_r4_x1", "gemv_q6k_r8_x1"]
+        tokens(dev, src, "head 7B", false, 152064, 3584, 1, 3, head6)?
         return
     bench(dev, src, "head", false, 151936, 1536, 2, 6, "gemv_q6kb_r4_x1", 4, 2)?
     bench(dev, src, "gate+up", true, 17920, 1536, 6, 12, "gemv_q4kq32_r4_x1", 4, 2)?
