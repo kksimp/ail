@@ -40,6 +40,15 @@ fn Lower.shape_from(self, t Ty, outer List[str], offs List[int], base int) str
             used := self.hash_uses(n)
             if used.len() > 0
                 return self.used_struct_shape(n, used, outer, offs, base)
+            if l := lay.by.get(n)
+                if has_list_in_place(l)
+                    return self.in_place_list_shape(
+                        n,
+                        l,
+                        with_name(outer, n),
+                        with_off(offs, base),
+                        base,
+                    )
             ts := self.phys_tys(n)
             self.shapes_from(ts, with_name(outer, n), with_off(offs, base), base)
         Enum(n) =>
@@ -100,6 +109,36 @@ fn Lower.used_struct_shape(
             return ""
         out = "{out}{s}"
     "{head}{out}"
+
+## `S n ; shapes` for struct `n` that keeps a list header in place (mem.layout.7):
+## such a field is `J` and its `L` shape, and spans the list's three words.
+fn Lower.in_place_list_shape(self, n str, l Layout, outer List[str], offs List[int], base int) str
+    slots := structs[n]
+    mut count := 0
+    for k in 0..slots.len()
+        count += if l.inl[k] > 0 and l.inner[k] != "" then l.inl[k] else 1
+    head := "S{count};"
+    mut out := ""
+    for k in 0..slots.len()
+        if l.inl[k] > 0 and l.inner[k] != ""
+            for ps in structs[l.inner[k]]
+                s := self.shape_from(ps.ty, outer, offs, base + head.len() + out.len())
+                if s == ""
+                    return ""
+                out = "{out}{s}"
+            continue
+        mark := if l.inl[k] > 0 then "J" else ""
+        s := self.shape_from(slots[k].ty, outer, offs, base + head.len() + out.len() + mark.len())
+        if s == ""
+            return ""
+        out = "{out}{mark}{s}"
+    "{head}{out}"
+
+fn has_list_in_place(l Layout) bool
+    for k in 0..l.inl.len()
+        if l.inl[k] > 0 and l.inner[k] == ""
+            return true
+    false
 
 ## The shapes of the field types `ts` one after the other from offset `base`,
 ## or "!" when one can't be a key.

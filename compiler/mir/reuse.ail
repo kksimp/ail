@@ -95,11 +95,21 @@ fn escaping(f Func, by_name Map[str, int], free List[List[bool]]) Escape
     for blk in f.blocks
         for i in blk.insts
             for a in 0..i.argc()
-                if not keeps_nothing(i, a, by_name, free)
+                if not keeps_nothing(i, a, by_name, free) or takes_data(f, i)
                     e.mark(i.arg(a))
         if blk.term.value >= 0
             e.mark(blk.term.value)
     e
+
+## Whether `i` reads a list's data word as a word (a list header copied into a
+## struct field kept in place, mem.layout.7, or into a `mut` parameter): the
+## elements block then outlives the list object.
+fn takes_data(f Func, i Inst) bool
+    if i.op != "load" or i.imm != 16
+        return false
+    match f.vals[i.arg(0)]
+        List(_) => true
+        _ => false
 
 ## Whether instruction `i` keeps no reference to its argument `a` (true for
 ## arguments that can't be lists).

@@ -59,9 +59,11 @@ struct LayoutState
     by Map[str, Layout]
     ## The structs that may keep small struct fields in place (`Lower.inline_fields`).
     cands List[str]
+    ## The list headers read in place this function, as `FUNCTION|VALUE` (mem.layout.7).
+    lists Set[str]
 
 fn new_layouts() LayoutState
-    LayoutState(by: {}, cands: [])
+    LayoutState(by: {}, cands: [], lists: Set[str]())
 
 ## The size of an object of struct `n`, in slots.
 fn Lower.struct_words(self, n str) int
@@ -160,7 +162,10 @@ fn Lower.load(mut self, obj int, k int, t Ty) int
     if l := self.packed_of(obj)
         if k >= 0 and k < l.word.len()
             if l.inl[k] > 0
-                return self.inline_addr(obj, l.word[k], t)
+                at := self.inline_addr(obj, l.word[k], t)
+                if l.inner[k] == ""
+                    lay.lists.add("{fname}|{at}")
+                return at
             w := self.load_word(obj, l.word[k], if l.bit[k] < 0 then t else Ty.Int)
             if l.bit[k] < 0
                 return w
@@ -218,7 +223,10 @@ fn Lower.copy_fields_into(mut self, n str, x int, obj int)
     l := lay.by.get(n) else return
     for k in 0..slots.len()
         if l.inl[k] > 0
-            self.put_inline(obj, l, k, self.inline_addr(x, l.word[k], slots[k].ty))
+            mut at := self.inline_addr(x, l.word[k], slots[k].ty)
+            if l.inner[k] == ""
+                at = self.copy_value(Val(id: at, ty: slots[k].ty))
+            self.put_inline(obj, l, k, at)
             continue
         if l.bit[k] >= 0
             continue
@@ -269,7 +277,14 @@ fn Lower.inline_fields(mut self)
             word.push(tys.len())
             w := self.field_inline_width(sl.ty)
             inl.push(w)
-            if w > 0
+            if w > 0 and in_place_list(sl.ty)
+                # A list's three header words (mem.layout.7).
+                placed = true
+                inner.push("")
+                tys.push(sl.ty)
+                tys.push(Ty.Int)
+                tys.push(Ty.Int)
+            elif w > 0
                 placed = true
                 pn := struct_name(sl.ty) else ""
                 inner.push(pn)
@@ -290,6 +305,8 @@ fn Lower.inline_fields(mut self)
 
 ## The slots a field of type `t` takes in place in its parent, or 0.
 fn Lower.field_inline_width(self, t Ty) int
+    if in_place_list(t)
+        return if opt_off("listinline") then 0 else 3
     n := struct_name(t) else return 0
     if uniq.types.contains(n) or lay.by.contains(n) or n.starts_with("std.") or n.contains("[")
         return 0
@@ -301,6 +318,12 @@ fn Lower.field_inline_width(self, t Ty) int
             return 0
     slots.len()
 
+## Whether a field of type `t` is a list, whose header words a parent keeps in place (mem.layout.7).
+fn in_place_list(t Ty) bool
+    match t
+        List(_) => true
+        _ => false
+
 ## A `ref` or an optional `ref`: one word that a copy shares (own.ref.1).
 fn ref_word(t Ty) bool
     match t
@@ -311,10 +334,15 @@ fn ref_word(t Ty) bool
                 _ => false
         _ => false
 
+## Whether value `v` is a list header kept in its parent (mem.layout.7): the
+## parent's words, so a binding of it can't take it over (lower_steal.ail).
+fn Lower.in_place_header(self, v int) bool
+    lay.lists.len() > 0 and lay.lists.contains("{fname}|{v}")
+
 ## Whether field `k` of struct `n` is kept in place: its words need no copy of their own.
 fn Lower.kept_in_place(self, n str, k int) bool
     l := lay.by.get(n) else return false
-    k < l.inl.len() and l.inl[k] > 0
+    k < l.inl.len() and l.inl[k] > 0 and l.inner[k] != ""
 
 ## The address of the struct kept in place at word `w` of `obj`, as a value of type `t`.
 fn Lower.inline_addr(mut self, obj int, w int, t Ty) int
@@ -326,6 +354,12 @@ fn Lower.inline_addr(mut self, obj int, w int, t Ty) int
 ## through the field's address.
 fn Lower.put_inline(mut self, obj int, l Layout, k int, v int)
     pn := l.inner[k]
+    if pn == ""
+        # A list header kept in place (mem.layout.7): `v` is a list nobody else holds.
+        dst := self.inline_addr(obj, l.word[k], Ty.Int)
+        for i in 0..3
+            self.store_word(dst, i, self.load_word(v, i, Ty.Int))
+        return
     dst := self.inline_addr(obj, l.word[k], Ty.Struct(pn))
     ps := structs[pn]
     for i in 0..ps.len()
