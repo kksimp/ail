@@ -80,10 +80,11 @@ fn main() ! gpu.GpuError
                     m += (wv * xv[t * cols + c]).abs()
                 want.push(s + bv[r])
                 mag.push(m + bv[r].abs())
-        for cfg in [[8, 0], [32, 0], [64, 0], [8, 1], [32, 1], [64, 1], [8, 2], [32, 2], [64, 2]]
-            bt := cfg[0]
-            halfw := cfg[1] >= 1
-            halfx := cfg[1] == 2
+        for k in 0..12
+            bt := [8, 16, 32, 64][k % 4]
+            prec := k / 4
+            halfw := prec >= 1
+            halfx := prec == 2
             rel := if halfx then 0.002 elif halfw then 0.001 else 0.00001
             p := quant.gemm_f_pipeline(dev, bt, halfw, halfx)?
             job := quant.gemm_f_job(
@@ -109,7 +110,7 @@ fn main() ! gpu.GpuError
                 ok := (got[i] - want[i]).abs() <= rel * mag[i] + 0.000001
                 assert(
                     ok,
-                    "std.gpu.55: shape {shape} tile {bt} half {cfg[1]} element {i}: {got[i]}, want {want[i]}",
+                    "std.gpu.55: shape {shape} tile {bt} precision {prec} element {i}: {got[i]}, want {want[i]}",
                 )
         # std.gpu.55: the small-batch product, the first 1 to 8 tokens
         pt := quant.gemv_t_pipeline(dev)?

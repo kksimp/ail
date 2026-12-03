@@ -6,7 +6,7 @@
 // read once for 32 tokens, where the integer product of the batch reads it once a token's digit and the fold then walks every
 // group again.
 //
-// Tile: a threadgroup of 128 threads (4 SIMD groups) makes `MF_BT` tokens (8, 32 or 64) x 64 rows. With 32 or 64, SIMD group s
+// Tile: a threadgroup of 128 threads (4 SIMD groups) makes `MF_BT` tokens (8, 16, 32 or 64) x 64 rows. With 32 or 64, SIMD group s
 // makes the tokens `MF_BT / 2 * (s % 2)` .. +`MF_BT / 2` of rows 32 * (s / 2) .. +32 (2 x 4 or 4 x 4 accumulators, each of the
 // 8 x 8 blocks it loads used 4 times); with 8, the 8 tokens of rows 16 * s .. +16 (1 x 2). A step takes 32 columns: the threads load the tile's activations and 8 bytes of weights each (16
 // weights of one group, as `group` is a multiple of 32) into threadgroup memory, then each SIMD group makes its products of
