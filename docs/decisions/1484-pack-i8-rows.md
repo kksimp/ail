@@ -4,7 +4,7 @@
 - **Date:** 2026-12-03
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); ail-llm speed ask #2133
 - **Topic:** 04 — Types
-- **Spec rules:** [type.bytes.58](../spec/04-types.md)
+- **Spec rules:** [type.bytes.58](../spec/04-types.md), [type.bytes.59](../spec/04-types.md) (amended 2026-12-03)
 - **Relates to:** [ADR 1411](1411-pack-planes-pack-i8.md), [ADR 1346](1346-rows-fold-kernels.md), [ADR 1453](1453-rows-q6k.md)
 
 ## Context
@@ -20,6 +20,10 @@ inputs in their own order and want `mid * (sum - s * k)` with `mid` -0.5 (0 for 
   `sx` the scales then the corrections `mid * (sum - s * k)`. The receiver-and-result shape of ADR 1411 is kept.
 - The x86-64 and ARM64 kernels of ADR 1411 gain a natural-order form (`rt.vec_pack_i8n`): the same code without the even and
   odd shuffle. `mid` is applied after the kernel, so the kernel's numbers stay those of the definition.
+- `sx.pack_i8_rows_block(x, group, mid, tokens)` (amendment, 2026-12-03): up to 16 tokens one after the other, packed each
+  as above, returned in `block_i8`'s lanes with `sx` and `cx` interleaved (`group_index * tokens + token`), which is what the
+  rows calls take for a prefill block. It replaces the caller's per-token concatenation, `block_i8` call and interleaving
+  loops. A separate name, not a fourth argument to `pack_i8_rows`: the built-in method table has one signature a name.
 - On a 2.3 GHz x86-64 container, one thread, groups of 32: 17 us for 8,960 inputs against 30 us for the plain AIL loop
   (ail-llm's loop with pushes is slower still); 1,536 inputs about 3 us for both. The in-order `sum` of each group is a chain
   of dependent adds and bounds both; M2 numbers are not measured.
@@ -29,4 +33,5 @@ inputs in their own order and want `mid * (sum - s * k)` with `mid` -0.5 (0 for 
 - A flag on `pack_i8` for the order: a boolean argument reads worse than a name, and the corrections differ too.
 - Handing back the plain `sum - s * k` and letting the caller scale it: every caller multiplies by its `mid` anyway, and an
   extra pass over `sx` costs a loop the call exists to remove.
-- Writing several tokens straight into `block_i8`'s lanes: a separate step, left for a follow-up once this form is in use.
+- Taking the tokens column by column (`x[c * tokens + t]`): the kernel streams a token's inputs in order, so that layout
+  would need a gather inside the call; callers that hold columns already gather each token's list.
