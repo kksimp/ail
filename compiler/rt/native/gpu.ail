@@ -398,7 +398,30 @@ fn gpu_sample(p int, n int) int
         i += 1
     s
 
-## A `bytes` argument: copied once into a buffer that later calls reuse while the object is the same.
+## Pages of a mapped file a no-copy buffer covers: 16 KiB, the page of macOS on Apple silicon (as std.gpu.54).
+GPU_MAP_PAGE := 16384
+
+## A buffer over the file's own pages when `b` is a whole `fs.map` or `fs.map_shared` view (std.gpu.6, std.gpu.54,
+## kksimp/ail#1623 item 7): the weights are resident once, not once in the file and again in a copy. 0 when `b` is not
+## such a view or Metal refuses the range; the caller then copies. The kernels only read a `bytes` argument.
+fn gpu_nocopy(st int, b str) int
+    data := gpu_vec_mapped(b)
+    if data == 0
+        return 0
+    n := load64(str_addr(b))
+    span := (n + GPU_MAP_PAGE - 1) / GPU_MAP_PAGE * GPU_MAP_PAGE
+    gpu_msg(
+        st,
+        load64(st + 8 * GS_DEV),
+        "newBufferWithBytesNoCopy:length:options:deallocator:",
+        data,
+        span,
+        0,
+        0,
+    )
+
+## A `bytes` argument: bound with no copy over a mapped file's pages (`gpu_nocopy`), else copied once into a buffer; later
+## calls reuse the buffer while the object is the same.
 fn gpu_arg_bytes(h int, b str)
     if load64(h + 8 * GC_OK) == 0
         return
@@ -416,11 +439,13 @@ fn gpu_arg_bytes(h int, b str)
         if load64(e) == p and load64(e + 8) == n and load64(e + 16) == sample
             gpu_push(h, GK_KEEP, load64(e + 24))
             return
-    buf := gpu_buffer(st, n)
+    mut buf := gpu_nocopy(st, b)
     if buf == 0
-        store64(h + 8 * GC_OK, 0)
-        return
-    copy_bytes(gpu_msg(st, buf, "contents", 0, 0, 0, 0), p + 16, n)
+        buf = gpu_buffer(st, n)
+        if buf == 0
+            store64(h + 8 * GC_OK, 0)
+            return
+        copy_bytes(gpu_msg(st, buf, "contents", 0, 0, 0, 0), p + 16, n)
     if cnt < GPU_BUF_MAX
         e := tab + 32 * cnt
         store64(e, p)
