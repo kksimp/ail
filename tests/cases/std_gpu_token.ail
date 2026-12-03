@@ -206,6 +206,25 @@ fn main() ! gpu.GpuError
     tsh := pfh.run([[0.25 for _i in 0..64], [0.75 for _i in 0..64]], 1, true)?
     okh := tsh.len() == 2 and tsh[0] >= 0 and tsh[0] < 100 and tsh[1] >= 0 and tsh[1] < 100
     assert(okh, "planes -1: the batched head")
+    # std.gpu.51: a tree pass (`run_tree`) chooses the tokens of each branch run as a chain, and after `keep` the caches hold
+    # the accepted branch as the chain left them (the float mode's error: the sums are in another order)
+    assert(pfh.tree_ok(5, 4), "the half-activation mode takes a tree")
+    xv := |k int| [((k * 11 + i * 5) % 13).to_float() / 6.0 - 1.0 for i in 0..64]
+    ca := pfh.run([xv(1), xv(2), xv(4)], 5, true)?
+    dh.step(xv(5), 8)?
+    tla := dh.read_logits()?
+    cb := pfh.run([xv(1), xv(3)], 5, true)?
+    tt := pfh.run_tree([xv(1), xv(2), xv(3), xv(4)], 5, [-1, 0, 0, 1])?
+    assert(tt == [ca[0], ca[1], cb[1], ca[2]], "each branch's tokens: {tt} against {ca} and {cb}")
+    pfh.keep(5, [0, 1, 3])?
+    dh.step(xv(5), 8)?
+    tlt := dh.read_logits()?
+    mut tbig := 0.0
+    mut tworst := 0.0
+    for i in 0..tla.len()
+        tbig = tbig.max(tla[i].abs())
+        tworst = tworst.max((tlt[i] - tla[i]).abs())
+    assert(tworst <= 0.01 * tbig + 0.000001, "keep leaves the chain's caches: {tworst} of {tbig}")
     # std.gpu.50: the attention sum with 128-bit loads and the register argmax give the bits and token of the plain ones, and
     # `step`'s one-job attention numbers within the float mode's error, at every length of the cache
     plain := token.STEP_DEFAULT - token.STEP_ATTN1 - token.STEP_ASUM4 - token.STEP_ARGMAX

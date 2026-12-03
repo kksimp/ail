@@ -1109,6 +1109,11 @@ pub struct Prefiller
     cand gpu.Buffer
     btoks gpu.Buffer
     ctoks List[gpu.Buffer]
+    # a tree pass (issue 2146): each token's mask of the batch's slots, the accepted branch's slots, its keys and values
+    masks gpu.Buffer
+    kidx gpu.Buffer
+    kt gpu.Buffer
+    vt gpu.Buffer
 
 ## Makes the buffers of a `Prefiller` for `d`, for batches of up to `nmax` tokens (at most 64).
 pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
@@ -1158,6 +1163,10 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         cand: dev.buffer(8 * nmax * (c.vocab / 32 + 1))?,
         btoks: dev.buffer(4 * nmax)?,
         ctoks: toks,
+        masks: dev.buffer(8 * nmax)?,
+        kidx: dev.buffer(4 * nmax)?,
+        kt: dev.buffer(2 * nmax * w)?,
+        vt: dev.buffer(2 * nmax * w)?,
     )
 
 ## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
@@ -1637,13 +1646,28 @@ fn Prefiller.attn_jobs(
     vc gpu.Buffer,
     pos0 int,
     ntok int,
+    tree bool,
 ) List[gpu.Job] ! gpu.GpuError
     c := self.dec.cfg
     stride := c.dim + 2 * c.nkv * c.hd
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
-    hd4 := c.hd / 4
-    fast := c.planes < 0 and pos0 + ntok <= 2048 and c.hd % 4 == 0 and hd4 <= 32 and 512 % hd4 == 0
-    if not fast
+    if tree
+        if not self.pipes.contains("attn tree")
+            self.pipes["attn tree"] = quant.gemv_entry_pipeline(
+                self.dec.dev,
+                "attn_tree_tok",
+                1,
+                1,
+                1,
+            )?
+        return [gpu.Job(
+            p: self.pipes["attn tree"],
+            bufs: [self.qkv, kc, vc, self.att, self.masks],
+            consts: [pos0, c.nkv, c.nh / c.nkv, c.hd, sb, c.nh, stride],
+            n: ntok * c.nh * 512,
+            tg: 512,
+        )]
+    if not self.tree_ok(pos0, ntok)
         return self.pf.attn(
             self.qkv,
             kc,
@@ -1668,6 +1692,13 @@ fn Prefiller.attn_jobs(
         tg: 512,
     )]
 
+## Whether a batch of `ntok` tokens at `pos0 ..` can take the one-job attention (`attn_two_tok`, and a tree pass's
+## `attn_tree_tok`): half-precision activations, positions below 2048, `hd / 4` at most 32 and dividing 512.
+pub fn Prefiller.tree_ok(self, pos0 int, ntok int) bool
+    c := self.dec.cfg
+    hd4 := c.hd / 4
+    c.planes < 0 and pos0 + ntok <= 2048 and c.hd % 4 == 0 and hd4 <= 32 and 512 % hd4 == 0
+
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
     mut out := names
@@ -1679,6 +1710,74 @@ fn tagged(names List[str], n int, label str) List[str]
 ## writing the caches as `Decoder.step` would (std.gpu.51). Returns the chosen token after the last one, or with `all` after
 ## each of them (to check a draft); the numbers are those of `step` at every position (std.gpu.49), one token at a time.
 pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[int] ! gpu.GpuError
+    self.pass(xs, pos0, all, [])
+
+## Checks a tree of tokens in one pass (std.gpu.51, issue 2146): `parents[i]` is the batch index of token `i`'s parent, below
+## `i`, or -1 for a child of the token at `pos0 - 1`. Token `i` is at position `pos0` plus its depth (RoPE) and in cache slot
+## `pos0 + i`, and attends to the positions below `pos0` and the slots of its ancestors and itself. Returns the chosen token
+## after each token, within the float mode's error of `Decoder.step` along the token's branch. The caches' slots `pos0 ..`
+## then hold every token's keys and values: `keep` moves the accepted branch's into place. `tree_ok` must hold.
+pub fn Prefiller.run_tree(
+    mut self,
+    xs List[List[float]],
+    pos0 int,
+    parents List[int],
+) List[int] ! gpu.GpuError
+    assert(parents.len() == xs.len(), "std.gpu.51: a parent for each token")
+    for i in 0..parents.len()
+        assert(parents[i] >= -1 and parents[i] < i, "std.gpu.51: a parent comes before its child")
+    assert(
+        self.tree_ok(pos0, xs.len()),
+        "std.gpu.51: a tree pass takes the one-job attention (tree_ok)",
+    )
+    self.pass(xs, pos0, true, parents)
+
+## After `run_tree` at `pos0`, moves the keys and values of the accepted branch `path` (batch indices, each the parent of the
+## next, the first a child of `pos0 - 1`) to the cache slots `pos0 ..`, so the caches hold the branch as a run of `step`s
+## would; the slots after it are free. A path whose tokens are already in place costs nothing.
+pub fn Prefiller.keep(mut self, pos0 int, path List[int]) ! gpu.GpuError
+    d := self.dec
+    c := d.cfg
+    n := path.len()
+    assert(
+        n <= self.nmax and pos0 + n <= c.maxn,
+        "std.gpu.51: the path is inside the batch and the caches",
+    )
+    mut moved := false
+    for k in 0..n
+        assert(
+            path[k] >= k and (k == 0 or path[k] > path[k - 1]),
+            "std.gpu.51: a path of batch indices going up",
+        )
+        moved = moved or path[k] != k
+    if not moved
+        return
+    self.kidx.write_i32(path)
+    if not self.pipes.contains("kv pick")
+        self.pipes["kv pick"] = quant.gemv_entry_pipeline(d.dev, "kv_pick", 1, 1, 1)?
+    p := self.pipes["kv pick"]
+    w := c.nkv * c.hd
+    pick := |from gpu.Buffer, to gpu.Buffer, fb int, tb int, fix int| gpu.Job(
+        p: p,
+        bufs: [from, to, self.kidx],
+        consts: [w, fb, tb, fix, n],
+        n: n * w,
+    )
+    mut jobs := List[gpu.Job]()
+    for li in 0..c.layers
+        jobs.push(pick(d.kcs[li], self.kt, pos0, 0, 1))
+        jobs.push(pick(d.vcs[li], self.vt, pos0, 0, 1))
+        jobs.push(pick(self.kt, d.kcs[li], 0, pos0, 0))
+        jobs.push(pick(self.vt, d.vcs[li], 0, pos0, 0))
+    d.dev.run_all(jobs)?
+
+fn Prefiller.pass(
+    mut self,
+    xs List[List[float]],
+    pos0 int,
+    all bool,
+    parents List[int],
+) List[int] ! gpu.GpuError
     d := self.dec
     c := d.cfg
     ntok := xs.len()
@@ -1693,10 +1792,28 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
         assert(x.len() == c.dim, "std.gpu.51: one input of dim numbers")
         flat.extend(x)
     self.x.write_f32(flat)
+    tree := parents.len() > 0
+    mut depth := List[int]()
+    mut masks := List[int]()
+    for t in 0..ntok
+        up := if tree then parents[t] else t - 1
+        depth.push(if up < 0 then 0 else depth[up] + 1)
+        # bits 0 to 31 and 32 to 63 of the slots the token sees: its parent's and its own
+        mut lo := if up < 0 then 0 else masks[2 * up]
+        mut hi := if up < 0 then 0 else masks[2 * up + 1]
+        if t < 32
+            lo = lo | (1 << t)
+        else
+            hi = hi | (1 << (t - 32))
+        masks.push(lo)
+        masks.push(hi)
+    if tree
+        # as 32-bit words: a set bit 31 is the word's sign
+        self.masks.write_i32([if m >= (1 << 31) then m - (1 << 32) else m for m in masks])
     mut cs := List[float]()
     mut sn := List[float]()
     for t in 0..ntok
-        tb := rope_tables(c, pos0 + t)
+        tb := rope_tables(c, pos0 + depth[t])
         cs.extend(tb.0)
         sn.extend(tb.1)
     self.cs.write_f32(cs)
@@ -1720,7 +1837,7 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
         jobs.push(self.pf.rope(self.qkv, self.cs, self.sn, c.hd, stride, c.nh + c.nkv, ntok))
         jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, c.dim, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")
-        jobs.extend(self.attn_jobs(kc, vc, pos0, ntok)?)
+        jobs.extend(self.attn_jobs(kc, vc, pos0, ntok, tree)?)
         names = tagged(names, jobs.len(), "attn")
         jobs.extend(self.apply(l.o, self.att, c.dim, self.ov, ntok, 0)?)
         names = tagged(names, jobs.len(), "pack+product o")
