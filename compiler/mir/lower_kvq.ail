@@ -1,0 +1,58 @@
+## The 8-bit key and value cache (type.bytes.57, ADR 1470): `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)` on a
+## `List[float]` (dispatched from `nn_call`, lower_nn.ail) and `out.push_q8_0(xs)` on a `List[u8]` (from
+## `bytesbulk_push`, lower_bytesbulk.ail): each a check (`rt.kvq_*_check`), then one runtime call of rt/native/kvq.ail;
+## a failed check calls `rt.kvq_trap` in a cold block.
+use ast
+
+fn Lower.kvq_guard(mut self, code int, name str, npos ast.Pos)
+    fail := new_block()
+    self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("type.bytes.57", npos)
+    call("rt.kvq_trap", [code, self.str_value(name), texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+
+## `xs.mix_q8_0(...)` with `xs` the lowered `List[float]`; none when an argument has another type.
+fn Lower.kvq_mix(mut self, xs Val, args List[ast.Arg], npos ast.Pos) Val?
+    wt := self.nn_floats(args[0].value)?
+    t0 := self.nn_int(args[1].value)?
+    wstride := self.nn_int(args[2].value)?
+    rep := self.nn_int(args[3].value)?
+    vc := self.lower_value(args[4].value, Ty.Bytes)?
+    vb := self.nn_int(args[5].value)?
+    step := self.nn_int(args[6].value)?
+    n := self.nn_int(args[7].value)?
+    if vc.ty != Ty.Bytes
+        return none
+    code := call(
+        "rt.kvq_mix_check",
+        [
+            self.nn_len(xs).id,
+            self.nn_len(wt).id,
+            t0.id,
+            wstride.id,
+            rep.id,
+            self.nn_len(vc).id,
+            vb.id,
+            step.id,
+            n.id,
+        ],
+        Ty.Int,
+    )
+    self.kvq_guard(code, "mix_q8_0", npos)
+    call(
+        "rt.kvq_mix_q8_0",
+        [xs.id, wt.id, t0.id, wstride.id, rep.id, vc.id, vb.id, step.id, n.id],
+        Ty.Unit,
+    )
+    Val(id: -1, ty: Ty.Unit)
+
+## `out.push_q8_0(xs)` with `out` the `List[u8]` and `xs` a lowered `List[float]`.
+fn Lower.kvq_push(mut self, out Val, xs Val, npos ast.Pos) Val
+    code := call("rt.kvq_push_check", [xs.id], Ty.Int)
+    self.kvq_guard(code, "push_q8_0", npos)
+    call("rt.kvq_push_q8_0", [out.id, xs.id], Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)

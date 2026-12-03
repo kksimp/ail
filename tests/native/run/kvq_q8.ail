@@ -1,0 +1,205 @@
+# type.bytes.57 (ADR 1470): the 8-bit key and value cache. `push_q8_0` writes the blocks the rule defines (checked
+# against the definition written out with `push_f16_le` and `f16_le`, and on blocks whose bytes are known: exact
+# multiples, ties, a zero block, subnormal scales, clamped weights); `mix_q8_0` (`rt.vec_mixq8` where it is assembled) is
+# bit for bit the loop a caller writes, over several heads, offsets, strides and starting sums with both zeros; and a
+# whole attention head through the query in `i8`, `rows_q8_0`, `softmax_rows` and `mix_q8_0` stays close to the same head in
+# doubles. Compared by the bytes of each double.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+POOL := [0.0, -0.0, 1.0, -0.5, 0.0625, 1.0e-6, -300.0, 0.3333, 7.25, -2.0e-7, 1.0e-30, 0.999, 65504.0, -1.5]
+
+## `n` doubles: from POOL, or random ones in -2..2.
+fn nums(n int, seed int, pooled bool) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = step(x)
+        if pooled
+            out.push(POOL[((x >> 40) & 255) % POOL.len()])
+        else
+            out.push((((x >> 11) & 2097151) % 2000001 - 1000000).to_float() * 0.000002)
+    out
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    mut x := List[u8]()
+    mut y := List[u8]()
+    for i in 0..a.len()
+        x.push_f64_le(a[i])
+        y.push_f64_le(b[i])
+    x == y
+
+## A number rounded to half precision, as a double.
+fn half(x float) float
+    mut b := List[u8]()
+    b.push_f16_le(x)
+    bytes.from_list(b).f16_le(0)
+
+## The rule's block of the 32 numbers of `xs` from `at`, written out.
+fn ref_block(xs List[float], at int) bytes
+    mut a := 0.0
+    for i in 0..32
+        a = a.max(half(xs[at + i]).abs())
+    mut out := List[u8]()
+    out.push_f16_le(a / 127.0)
+    d := bytes.from_list(out).f16_le(0)
+    for i in 0..32
+        mut q := 0
+        if d != 0.0
+            v := half(xs[at + i]) / d
+            q = ((v.abs() + 0.5).floor().to_int()).min(127)
+            if v < 0.0
+                q = 0 - q
+        out.push_i8(q)
+    bytes.from_list(out)
+
+fn hex(b bytes) str
+    b.hex()
+
+fn writer_cases() int
+    mut bad := 0
+    # Known blocks: 127 and 1 (scale 1.0); a tie, 63.5 / 0.5 = 127 and 0.25 / 0.5 = 0.5 rounds away to 1; all zeros.
+    mut a := [0.0 for _i in 0..32]
+    a[0] = 127.0
+    a[1] = -1.0
+    a[2] = 0.5
+    a[3] = -0.5
+    mut out := List[u8]()
+    out.push_q8_0(a)
+    print(hex(bytes.from_list(out)[0..8]))
+    mut b := [0.0 for _i in 0..32]
+    b[0] = 63.5
+    b[1] = 0.25
+    b[2] = -0.25
+    b[3] = 0.75
+    mut out2 := List[u8]()
+    out2.push_q8_0(b)
+    print(hex(bytes.from_list(out2)[0..8]))
+    mut out3 := List[u8]()
+    out3.push_q8_0([0.0 for _i in 0..32])
+    print(hex(bytes.from_list(out3)))
+    # Tiny numbers (a subnormal scale, and one so small it is zero) and the largest half.
+    for v in [1.0e-6, 1.0e-9, 65504.0, -65504.0]
+        mut c := [v * ((i % 5) - 2).to_float() / 2.0 for i in 0..32]
+        mut o := List[u8]()
+        o.push_q8_0(c)
+        print(hex(bytes.from_list(o)[0..8]))
+    # Random and pooled blocks, several at once, against the definition.
+    mut seed := 11
+    for nb in [1, 2, 3, 8]
+        for pooled in [false, true]
+            xs := nums(32 * nb, seed, pooled)
+            mut got := List[u8]()
+            got.push_u8(7)
+            got.push_q8_0(xs)
+            mut want := List[u8]()
+            want.push_u8(7)
+            for k in 0..nb
+                want.push_bytes(ref_block(xs, 32 * k))
+            if got != want
+                bad += 1
+                print("writer differs: nb {nb} pooled {pooled}")
+            seed += 1
+    bad
+
+## One call against the loop: `rep` heads of `hd` features, `n` value rows `step` bytes apart from byte `vb`, the
+## weights of head `j` from `t0 + j * ws`.
+fn mix_case(hd int, rep int, n int, t0 int, ws int, vb int, seed int, pooled bool) bool
+    nbk := hd / 32
+    rowb := 34 * nbk
+    stp := rowb + seed % 3 * 34
+    mut vs := List[u8]()
+    for _i in 0..vb
+        vs.push_u8(165)
+    for t in 0..n
+        vs.push_q8_0(nums(hd, seed + 3 * t, pooled))
+        for _p in rowb..stp
+            vs.push_u8(90)
+    vc := bytes.from_list(vs)
+    wt := nums(t0 + (rep - 1) * ws + n + 3, seed + 1, false)
+    start := nums(rep * hd, seed + 2, true)
+    mut got := start.slice(0)
+    got.mix_q8_0(wt, t0, ws, rep, vc, vb, stp, n)
+    mut want := start.slice(0)
+    for j in 0..rep
+        for t in 0..n
+            r := vb + t * stp
+            w := wt[t0 + j * ws + t]
+            for i in 0..hd
+                blk := r + 34 * (i / 32)
+                c := w * vc.f16_le(blk)
+                want[j * hd + i] = want[j * hd + i] + c * vc.i8(blk + 2 + i % 32).to_float()
+    same(got, want)
+
+## A head of 128 through the 8-bit path against the same head in doubles: `n` keys and values, one query.
+fn attention_case(n int, seed int) float
+    hd := 128
+    q := nums(hd, seed, false)
+    mut kc := List[u8]()
+    mut vc := List[u8]()
+    mut ks := List[List[float]]()
+    mut vs := List[List[float]]()
+    for t in 0..n
+        k := nums(hd, seed + 10 + t, false)
+        v := nums(hd, seed + 5000 + t, false)
+        kc.push_q8_0(k)
+        vc.push_q8_0(v)
+        ks.push(k)
+        vs.push(v)
+    scale := 1.0 / (hd.to_float()).sqrt()
+    # Scores: the query rounded to `i8` a block of 32 by its largest magnitude, then the integer block sums of every
+    # key row (one lane, `cx` 0).
+    mut sx := List[float]()
+    mut qi := List[u8]()
+    for b in 0..hd / 32
+        mut a := 0.0
+        for i in 0..32
+            a = a.max(q[32 * b + i].abs())
+        s := if a == 0.0 then 1.0 else a / 127.0
+        sx.push(s)
+        for i in 0..32
+            qi.push_i8((q[32 * b + i] / s).round().to_int())
+    xt := bytes.from_list(qi).block_i8(hd)
+    mut sc := List[float]()
+    sc.rows_q8_0(bytes.from_list(kc), xt, sx, [0.0 for _b in 0..hd / 32], hd / 32, 0, n)
+    mut w := [sc[t] * scale for t in 0..n]
+    w.softmax_rows(n)
+    mut out := [0.0 for _i in 0..hd]
+    out.mix_q8_0(w, 0, 0, 1, bytes.from_list(vc), 0, 34 * hd / 32, n)
+    # The same head in doubles.
+    mut reference := [q.dot(ks[t]) * scale for t in 0..n]
+    reference.softmax_rows(n)
+    mut err := 0.0
+    for i in 0..hd
+        mut r := 0.0
+        for t in 0..n
+            r += reference[t] * vs[t][i]
+        err = err.max((r - out[i]).abs())
+    err
+
+fn main()
+    mut bad := writer_cases()
+    mut cases := 0
+    mut seed := 1
+    for hd in [32, 64, 128]
+        for rep in [1, 2, 3, 6]
+            for n in [1, 2, 7, 33]
+                for pooled in [false, true]
+                    t0 := seed % 5
+                    ws := n + seed % 3
+                    vb := seed % 4
+                    if not mix_case(hd, rep, n, t0, ws, vb, seed, pooled)
+                        bad += 1
+                        print("mix differs: hd {hd} rep {rep} n {n} pooled {pooled} seed {seed}")
+                    cases += 1
+                    seed += 1
+    print("{cases} mix cases")
+    for n in [1, 16, 100]
+        e := attention_case(n, 900 + n)
+        if e > 0.03
+            bad += 1
+            print("attention off by {e} at {n} positions")
+    print(if bad == 0 then "all match" else "{bad} differ")
