@@ -177,3 +177,72 @@ fn cores_win() int
     if fast < 2 or fast >= all
         return 0
     fast
+
+## The CPUs in a list such as `0-7,16-19` as a bit mask (CPUs 0 to 63).
+fn cores_list_mask(p int, n int) int
+    mut mask := 0
+    mut cur := 0
+    mut lo := -1
+    mut have := false
+    mut i := 0
+    while i <= n
+        ch := if i < n then load8(p + i) else 10
+        if ch >= 48 and ch <= 57
+            cur = cur * 10 + ch - 48
+            have = true
+        elif ch == 45
+            lo = cur
+            cur = 0
+        else
+            if have
+                mut k := if lo >= 0 then lo else cur
+                while k <= cur and k < 63
+                    mask = mask.bit_or(1.shl(k))
+                    k += 1
+            cur = 0
+            lo = -1
+            have = false
+        i += 1
+    mask
+
+## The logical CPUs of the slow cores as a bit mask, 0 when unknown (conc.par.28): Intel's `cpu_atom/cpus`, else
+## the Arm cores with under half the highest `cpu_capacity` (the cores `cores_capacity` leaves out of the fast ones).
+fn cores_slow_mask() int
+    b := alloc_raw(512, KIND_BYTES)
+    r := cores_root(b)
+    r2 := cores_put(b, r, "/cpu_atom/cpus")
+    store8(b + r2, 0)
+    n := cores_read(b, b + 256, 250)
+    if n > 0
+        m := cores_list_mask(b + 256, n)
+        if m != 0
+            return m
+    r1 := cores_put(b, r, "/system/cpu/cpu")
+    caps := alloc_raw(8 * 64, KIND_BYTES)
+    mut seen := 0
+    mut top := 0
+    for i in 0..63
+        o := cores_put_int(b, r1, i)
+        o2 := cores_put(b, o, "/cpu_capacity")
+        store8(b + o2, 0)
+        k := cores_read(b, b + 256, 20)
+        if k <= 0
+            break
+        mut v := 0
+        mut j := 0
+        while j < k
+            ch := load8(b + 256 + j)
+            if ch < 48 or ch > 57
+                break
+            v = v * 10 + ch - 48
+            j += 1
+        store64(caps + 8 * seen, v)
+        seen += 1
+        if v > top
+            top = v
+    mut mask := 0
+    if seen >= 2
+        for j in 0..seen
+            if load64(caps + 8 * j) * 2 < top
+                mask = mask.bit_or(1.shl(j))
+    mask

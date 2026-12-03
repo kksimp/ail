@@ -1,0 +1,37 @@
+## std.net.95 (#1998): net.preconnect opens a pooled connection with no request; the next request to
+## the origin uses it.
+use std.net
+
+## One connection: the server accepts it before any request is sent, then answers one request.
+fn serve(l net.Listener) !
+    c := l.accept()?
+    line := c.read_line()? else "none"
+    print("request {line}")
+    mut seen := 0
+    while seen < 8
+        h := c.read_line()? else break
+        if h.trim() == ""
+            break
+        seen += 1
+    c.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+    c.close()
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    t := spawn serve(l)
+    url := "http://127.0.0.1:{port}/x"
+    net.preconnect(url, net.options())?
+    before := net.stats()
+    print("opened {before["connections_opened"]} reused {before["connections_reused"]}")
+    r := net.get(url)?
+    print("{r.status} {r.body}")
+    after := net.stats()
+    print("opened {after["connections_opened"]} reused {after["connections_reused"]}")
+    t.wait()?
+    l.close()
+    # A port nobody listens on fails like a request does.
+    net.preconnect("http://127.0.0.1:{port}/", net.options()) else err
+        print("refused: {err.kind}")
+        return
+    print("connected")

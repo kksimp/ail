@@ -1,6 +1,6 @@
 # native-abi.md §1 (ADR 0385): a call keeps the callee-saved float registers (xmm8 to xmm13 on x86-64, d8 to d15 on
 # ARM64). The assembled kernels behind `sums_q*`, `block_q*`, `block_u4i8`, `dot_u4i8` and `rows_*` (type.bytes.23 to
-# type.bytes.35) and `scores_f16` and `mix_f16` (type.bytes.38) work in those registers, so each call here sits between eight live floats of the caller, and the
+# type.bytes.35) and `scores_f16` and `mix_f16` (type.bytes.38; `rt.vec_mix16h`, kksimp/ail#1964) work in those registers, so each call here sits between eight live floats of the caller, and the
 # floats must come back as a run with no call gives them. Prints the calls that changed a float, then `ok`.
 fn noise(n int, seed int) bytes
     mut x := seed
@@ -66,6 +66,19 @@ fn call(
     elif op == 31
         ys.clear()
         ys.rows_u4i8(w, sc, sc, xt, sx, sx, sx, w.len(), g, 0, 1)
+    elif op == 35
+        # type.bytes.32: the fused kernels of four rows (`nb` is `rb` here): one plane, three as they are, bf16 scales, lanes.
+        ys.clear()
+        ys.rows_u4i8(w, sc, sc, x, sx, sx, sx, nb, g, 0, 4)
+    elif op == 36 or op == 39
+        ys.clear()
+        ys.rows_u4i8(w, sc, sc, x, sx, [], sx, nb, g, 0, 4)
+    elif op == 37
+        ys.clear()
+        ys.rows_u4i8_bf16(w, sc, sc, x, sx, sx, sx, nb, g, 0, 4)
+    elif op == 38
+        ys.clear()
+        ys.rows_u4i8(w, sc, sc, x, sx, sx, sx, nb, g, 0, 4)
     elif op == 32
         ys.clear()
         ys.rows_q4_0(w, xt, sx, sx, nb, 0, 1)
@@ -87,6 +100,16 @@ fn call(
         ys.push(0.0)
         ys.push(0.0)
         ys.mix_f16(sx, 0, g, 2, w, 0, g)
+    elif op == 43
+        # One query head against `g` keys of 16 by `rt.vec_dots16h` (kksimp/ail#1964), two at a time and a tail.
+        ys.clear()
+        ys.scores_f16(sx, 0, 1, w, 0, 32, 16, g, 0.5)
+    elif op == 42
+        # Rows of 16 through `rt.vec_mix16h` (kksimp/ail#1964): one head of `g` rows, four at a time and a tail.
+        ys.clear()
+        for _i in 0..g
+            ys.push(0.0)
+        ys.mix_f16(sx, 0, 16, 1, w, 0, 16)
     0
 
 fn run(
@@ -177,6 +200,23 @@ fn main()
                 r := run(op, noise(rb, 3), b"", xt, halves(2), sx, 0, g, 1.5, 2.5)
                 if r != want()
                     print("changed: rows_u4i8 op {op} g {g} k {k}: {r}")
+    for g in [32, 64]
+        rb := 4 * g
+        w := noise(4 * rb, 3)
+        for op in [35, 36, 37]
+            x := if op == 36 then noise(6 * rb, 5) else noise(2 * rb, 5).block_i8(2 * rb)
+            r := run(op, w, x, b"", halves(16), [0.25, 0.5, 0.75, 1.0], rb, g, 1.5, 2.5)
+            if r != want()
+                print("changed: rows_u4i8 four rows op {op} g {g}: {r}")
+        for planes in [1, 3]
+            for t in [2, 5, 8, 13]
+                if planes == 3 and t > 8
+                    continue
+                x := noise(t * planes * 2 * rb, 5).block_i8_lanes(2 * rb, g, planes)
+                sx := [0.25 * i.to_float() for i in 0..4 * t]
+                r := run(if planes == 1 then 38 else 39, w, x, b"", halves(16), sx, rb, g, 1.5, 2.5)
+                if r != want()
+                    print("changed: rows_u4i8 lanes planes {planes} g {g} t {t}: {r}")
     for op in [32, 33, 34]
         for k in [1, 5]
             nb := 2
@@ -192,4 +232,12 @@ fn main()
             r := run(op, halves(6 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
             if r != want()
                 print("changed: nn_dot2 op {op} g {g}: {r}")
+    for g in [4, 7, 8, 13]
+        sx := [0.25 * i.to_float() for i in 0..16]
+        r := run(42, halves(32 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
+        if r != want()
+            print("changed: mix16h rows {g}: {r}")
+        r2 := run(43, halves(32 * g), b"", b"", b"", sx, 0, g, 1.5, 2.5)
+        if r2 != want()
+            print("changed: dots16h keys {g}: {r2}")
     print("ok")

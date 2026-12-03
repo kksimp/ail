@@ -154,6 +154,13 @@ as a pointer). A struct is a value: reading one from a place to bind,
 store, push or return it copies it, deeply through the lists and structs
 it holds (a generated `copy.T` function); fields change in place.
 
+A struct of 17 or more fields with two or more `bool` fields (not generic,
+unique, error or standard-library) keeps the other fields in their own slots,
+in order, and the `bool`s as bits of flag slots after them, 32 to a slot
+(ADR pending, `compiler/mir/lower_layout.ail`). Unused bits are zero. Code that
+reads such an object by slot, outside the compiler's own field access, must
+use that layout; `AIL_OPT_OFF=boolpack` keeps one slot per field.
+
 **Table object** (`Map` and `Set`, ADR 0568; `compiler/rt/native/map.ail`):
 
 ```text
@@ -208,7 +215,14 @@ copied):
 +8   ...  fields  one 8-byte slot per field of the variant, in order
 ```
 
-A variant without fields of such an enum is one shared object per program,
+An enum of up to 128 variants has no `index` word (mem.layout.3, ADR 1425): the variant is
+bits 9 to 15 of the header word at -8, and the fields start at +0. A variant without fields
+has no payload. An enum of more variants has the object above.
+
+A variant field that is a struct of 1 to 8 slots, all numbers or texts, is stored in
+the object in place of the pointer: its slots follow one after another, and a later field's
+word moves up (mem.layout.2, ADR 1424). A pattern binding of such a field is the address
+inside the object. A variant without fields of such an enum is one shared object per program,
 built by the generated `init.enums` into a program global before `main`
 runs; program globals (computed constants, ADR 0604) follow the runtime's
 first `RT_GLOBALS` (16) slots, and the image's global area is sized from the

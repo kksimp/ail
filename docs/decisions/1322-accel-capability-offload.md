@@ -53,8 +53,8 @@ Not done: 32-bit integer math (item 2), which needs value-range bounds in the em
 
 `newLibraryWithSource` was given no options, which compiles with fast math. The host and `std.gpu` `Device.pipeline` now
 pass `MTLCompileOptions` with `mathMode` safe and `mathFloatingPointFunctions` precise (`setFastMathEnabled:NO` where
-`setMathMode:` is missing), and every emitted source starts with `#pragma METAL fp contract(off)`. Not verified on a Mac
-yet. Parts 2 and 3 (an exact offload class, calls in kernels) wait for the designer (they change what `--deterministic`
+`setMathMode:` is missing), and every emitted source starts with `#pragma METAL fp contract(off)`. The probe `tools/gpu/float_semantics.ail` checks it on a Mac (NaN kept, `inf * 0` NaN,
+`a * b + c` not fused); the first run is the job `mac-1650-float-semantics.sh`. Parts 2 and 3 (an exact offload class, calls in kernels) wait for the designer (they change what `--deterministic`
 permits).
 
 ## Amendment 2026-11-29 (kksimp/ail#1649 part 1)

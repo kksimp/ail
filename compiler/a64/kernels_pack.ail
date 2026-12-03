@@ -1,0 +1,167 @@
+## `rt.vec_pack_planes(blk) int` and `rt.vec_pack_i8(blk) int` on ARM64 (kksimp/ail#1887): the NEON forms of the x86-64
+## kernels of compiler/x64/kernels_pack.ail, with the same block (described at `pack_run` in compiler/rt/native/rows.ail) and
+## the same results bit for bit; `pack_def` there is the definition. Per group a scalar pass in input order (`fabs`, `fadd`,
+## `fmax`, the AIL order), the scale and `inv = 1 / s` as in AIL (a group whose sum is not finite stops the kernel, which
+## returns the groups done). Then per 16 inputs: `fmul` by `inv`, `frinta` (to nearest, ties away from zero: AIL's `round`,
+## rt.float_round, for every finite double), `fcvtzs` (exact), `xtn` to words, the digits by word shifts (`shl #24`, `sshr
+## #24`, `sub`, `sshr #8`), `sqxtn` twice to bytes (no digit saturates), and `tbl` into the even and odd inputs, eight bytes
+## to each half of the group's plane. One plane adds its `xi` as words (`saddlv` to 64 bits) and stores `sum - s * si`.
+## x0 = blk, x1 the group's inputs, x2 its plane 0 bytes, x3 = n, x4 = group, x5 groups left, x6 the scales out, x7 = group
+## / 2, x8 the inputs of the step, x9 the step's even bytes (plane 0), x10 the input index, x11 and x12 store addresses, x13
+## scratch, x14 the bits of `sum(x)`, x15 the bits of `s`. v0 to v3 the words of inputs 0-3, 4-7, 8-11, 12-15; v4 to v15
+## the digits (plane `p` in v`4 + 4p`..); v16 to v23 the doubles; v24 to v28 scratch; v29 the shuffle; v30 the `xi` sums;
+## v31 `inv`.
+use codegen
+
+pub fn is_pack_kernel(name str) bool
+    name == "rt.vec_pack_planes" or name == "rt.vec_pack_i8" or name == "rt.vec_pack_ok"
+
+pub fn gen_pack_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_pack_planes" => pack_kernel(mut a, true)
+        "rt.vec_pack_i8" => pack_kernel(mut a, false)
+        _ => pack_yes(mut a)
+
+## `rt.vec_pack_ok() int`: 1, the kernels above are assembled here.
+fn pack_yes(mut a Asm)
+    a.mov_ri(0, 1)
+    a.ret()
+
+## The 16 bytes of the words v`r`..v`r + 3` (signed, each in -128..127) to v28, then the even inputs' 8 bytes to `[x11]`
+## and the odd ones' to `[x12]`.
+fn pack_bytes(mut a Asm, r int)
+    a.lsqxtn4h(26, r)
+    a.lsqxtn2_8h(26, r + 1)
+    a.lsqxtn4h(27, r + 2)
+    a.lsqxtn2_8h(27, r + 3)
+    a.lsqxtn8b(28, 26)
+    a.lsqxtn2_16b(28, 27)
+    a.ltbl(28, 28, 29, 1)
+    a.str_d(28, 11, 0)
+    a.umov_hi(13, 28)
+    a.str(13, 12, 0)
+
+fn pack_kernel(mut a Asm, three bool)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 8)
+    a.ldr(3, 0, 16)
+    a.ldr(4, 0, 24)
+    a.ldr(5, 0, 32)
+    a.ldr(6, 0, 40)
+    a.shift_ri("lsr", 7, 4, 1)
+    a.mov_ri(13, 0x0e0c0a0806040200)
+    a.fmov_dx(29, 13)
+    a.mov_ri(13, 0x0f0d0b0907050301)
+    a.fmov_dx(24, 13)
+    a.vins_hi(29, 24)
+    done := a.label()
+    group := a.label()
+    a.cbz(5, done)
+    a.bind(group)
+    # The scalar pass: d16 the sum (of |x|, or of x), d17 max(|x|).
+    a.vzero(16)
+    a.vzero(17)
+    a.mov_rr(8, 1)
+    a.mov_rr(10, 4)
+    scan := a.label()
+    a.bind(scan)
+    a.ldr_d(18, 8, 0)
+    a.alu_ri("add", 8, 8, 8)
+    if three
+        a.fop1("fabs", 18, 18)
+    else
+        a.fop1("fabs", 19, 18)
+        a.fmax_d(17, 17, 19)
+    a.fop("fadd", 16, 16, 18)
+    a.alu_ri("subs", 10, 10, 1)
+    a.b_cond(NE, scan)
+    # Not finite: the definition takes this group on.
+    a.mov_ri(13, 0x7ff0000000000000)
+    a.fmov_dx(18, 13)
+    a.fcmp(16, 18)
+    a.b_cond(PL, done)
+    a.fmov_xd(14, 16)
+    # s (d20, its bits in x15) and inv (v31).
+    m := if three then 16 else 17
+    one := a.label()
+    a.vzero(18)
+    a.fmov_imm(20, 112)
+    a.fcmp(m, 18)
+    a.b_cond(LE, one)
+    a.ldr_d(19, 0, 48)
+    a.fop("fdiv", 20, m, 19)
+    a.bind(one)
+    a.fmov_imm(21, 112)
+    a.fop("fdiv", 21, 21, 20)
+    a.vdup(31, 21)
+    a.str_d(20, 6, 0)
+    a.fmov_xd(15, 20)
+    if not three
+        a.vzero(30)
+    # 16 inputs a step.
+    a.mov_rr(8, 1)
+    a.mov_rr(9, 2)
+    a.mov_rr(10, 4)
+    step := a.label()
+    a.bind(step)
+    a.ldp_q(16, 17, 8, 0)
+    a.ldp_q(18, 19, 8, 32)
+    a.ldp_q(20, 21, 8, 64)
+    a.ldp_q(22, 23, 8, 96)
+    a.alu_ri("add", 8, 8, 128)
+    for k in 16..24
+        a.vop("fmul", k, k, 31)
+        a.vfrinta2d(k, k)
+        a.vfcvtzs2d(k, k)
+    for w in 0..4
+        a.vxtn(w, 16 + 2 * w)
+        a.vxtn2(w, 17 + 2 * w)
+    if three
+        for w in 0..4
+            a.lshl4s(24, w, 24)
+            a.lsshr4s(4 + w, 24, 24)
+            a.lsub4s(25, w, 4 + w)
+            a.lsshr4s(25, 25, 8)
+            a.lshl4s(24, 25, 24)
+            a.lsshr4s(8 + w, 24, 24)
+            a.lsub4s(12 + w, 25, 8 + w)
+            a.lsshr4s(12 + w, 12 + w, 8)
+        for p in 0..3
+            if p == 0
+                a.mov_rr(11, 9)
+            elif p == 1
+                a.alu_rr("add", 11, 9, 3)
+            else
+                a.alu_rr("add", 11, 11, 3)
+            a.alu_rr("add", 12, 11, 7)
+            pack_bytes(mut a, 4 + 4 * p)
+    else
+        for w in 0..4
+            a.vadd4s(30, 30, w)
+        a.mov_rr(11, 9)
+        a.alu_rr("add", 12, 9, 7)
+        pack_bytes(mut a, 0)
+    a.alu_ri("add", 9, 9, 8)
+    a.alu_ri("subs", 10, 10, 16)
+    a.b_cond(NE, step)
+    if three
+        a.alu_ri("add", 6, 6, 8)
+    else
+        # sum - s * si.
+        a.vsaddlv4s(24, 30)
+        a.fmov_xd(13, 24)
+        a.scvtf(24, 13)
+        a.fmov_dx(20, 15)
+        a.fop("fmul", 24, 20, 24)
+        a.fmov_dx(16, 14)
+        a.fop("fsub", 24, 16, 24)
+        a.str_d(24, 6, 8)
+        a.alu_ri("add", 6, 6, 16)
+    a.add_lsl(1, 1, 4, 3)
+    a.alu_rr("add", 2, 2, 4)
+    a.alu_ri("subs", 5, 5, 1)
+    a.b_cond(NE, group)
+    a.bind(done)
+    a.ldr(13, 0, 32)
+    a.alu_rr("sub", 0, 13, 5)
+    a.ret()

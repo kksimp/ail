@@ -4,7 +4,7 @@
 - **Date:** 2026-12-01
 - **Decided by:** AI (delegated, ADR 0076; the table licence under Kaleb's delegation to the coordinator)
 - **Topic:** Standard library, images
-- **Spec rules:** std.avif.6 to std.avif.12 (reserved; written with the decoder)
+- **Spec rules:** std.avif.6 to std.avif.12 (std.avif.6 written with slice 2; the rest with the decoder)
 - **Issues:** ail#1759; extends ADR 1408
 
 ## Context

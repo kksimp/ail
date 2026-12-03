@@ -1195,11 +1195,52 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1411](1411-pack-planes-pack-i8.md) | `pack_planes` and `pack_i8`: activation packing for the block product on the CPU *(delegated)* | Accepted | 2026-11-30 |
 | [1418](1418-parked-registers-are-the-callers.md) | The registers a parking thread publishes are its caller's, whatever the routine's code uses (`gc_regs` reads the save slots); mem.gc.10 *(decided by AI)* |
 | [1417](1417-f32-tree-profile.md) | The f32 profile: sums as trees, `rows_u4i8_f32`, one kernel a product *(delegated)* | Accepted | 2026-11-30 |
+| [1434](1434-std-font.md) | `std.font`: font metrics, cmap, kerning and variable advances in std *(delegated)* | Accepted | 2026-12-01 |
+| [1436](1436-derive-generated-constants.md) | A derive generator may write a top-level constant (amends `ct.gen.1`) *(delegated)* | Accepted | 2026-12-01 |
 | [1420](1420-enum-variant-field-default.md) | A variant without fields is a struct field default (amends `type.struct.8`) *(delegated)* | Accepted | 2026-11-30 |
 | [1419](1419-device-tree-sums.md) | The device kernels of the f32 profile sum as trees (std.gpu.43) *(delegated)* | Accepted | 2026-11-30 |
+| [1447](1447-u64-mul-hi.md) | `u64.mul_hi`: the high half of a 64-bit product (type.num.22) *(delegated)* | Accepted | 2026-12-01 |
+| [1441](1441-first-request-speed.md) | `TCP_NODELAY`, side-by-side HTTP/1.1 dials, `net.preconnect` (std.net.95), set-based `psl` *(delegated)* | Accepted | 2026-12-01 |
+| [1438](1438-std-gpu-token-decoder.md) | `std.gpu.token`: a decode token in one command buffer (std.gpu.45 to std.gpu.49) *(delegated)* | Accepted | 2026-12-01 |
+| [1427](1427-one-digit-pack-correction.md) | The one-digit activation pack carries a rounding correction (std.gpu.44) *(delegated)* | Accepted | 2026-12-01 |
+| [1424](1424-struct-fields-in-enum-objects.md) | Native enums: a variant field that is a struct of numbers and texts is stored in the enum object, not as a pointer to its own block *(delegated)* | Accepted | 2026-12-01 |
 | [1423](1423-empty-lists-share-an-element-block.md) | Native lists: an empty list shares an element block with no room instead of allocating one, so `[]` is one heap block *(delegated)* | Accepted | 2026-11-30 |
 | [1426](1426-byte-dot-loops.md) | Byte dot loops (`s += a.u8(i) * b.i8(i)`) run as one `rt.bytes_dot` call behind exact-trap guards (native.vec.9) *(delegated)* | Accepted | 2026-11-30 |
 | [1428](1428-fast-cores-on-linux-and-windows.md) | The fast cores are read on Linux and Windows; the pool stays whole there until a hybrid machine has timed it (`conc.par.26`) *(delegated)* | Accepted | 2026-12-01 |
+| [1435](1435-wide-regions-use-efficiency-cores.md) | Long regions use the efficiency cores too, learned per site, fast cores as the baseline (`conc.par.27`) *(delegated)* | Accepted | 2026-12-01 |
 | [1422](1422-regex-line-terminator-flag.md) | `(?l)`: JavaScript line terminators in `std.regex` (`std.regex.30`) *(delegated)* | Accepted | 2026-11-30 |
 | [1431](1431-float-tanh-erf.md) | `x.tanh()` and `x.erf()` on `float`, fdlibm ports, experimental (type.num.21) *(delegated)* | Accepted | 2026-12-01 |
 | [1433](1433-avif-decoder-av1-intra.md) | An AV1 intra-frame decoder for `std.image.avif`; tables generated from the AV1 specification *(delegated)* | Accepted | 2026-12-01 |
+| [1425](1425-enum-variant-in-header.md) | Native enums: the variant index of an enum of up to 128 variants lives in the object's header word, so a one-field variant is 16 bytes, not 32 *(delegated)* | Accepted | 2026-12-01 |
+| [1430](1430-nibble-dot-loops.md) | Packed 4-bit dot loops run as one `dot_u4i8` kernel call (native.vec.10) *(delegated)* | Accepted | 2026-12-01 |
+| [1429](1429-time-context-switches.md) | `time.voluntary_switches` and `time.involuntary_switches` (`std.time.6`) *(delegated)* | Accepted | 2026-12-01 |
+| [1432](1432-vector-tanh-erf.md) | `tanh` and `erf` in vector lanes, bit-exact (native.vec.11) *(delegated)* | Accepted | 2026-12-01 |
+| [1437](1437-fused-rows-and-token-lanes.md) | Fused `rows_u4i8` kernels, the lanes of several tokens, assembled packing (type.bytes.51-52; amends 1389) *(delegated)* | Accepted | 2026-12-01 |
+| [1440](1440-std-app-font-weight-variations-presented.md) | `std.app`: numeric weight and `font-variation-settings` on text (`StrStyled`, `Measure`) and the `presented` event *(delegated)* | Accepted | 2026-12-01 |
+| [1439](1439-attention-kernels-and-fused-prefetch.md) | `mix_f16` and `scores_f16` kernels (`rt.vec_mix16h`, `rt.vec_dots16h`, same bits) and a 16 K prefetch in the fused rows kernels on x86-64 *(delegated)* | Accepted | 2026-12-01 |
+| [1442](1442-list-u8-in-place-stores.md) | In-place stores on a `List[u8]`: `xs.set_u16_le(at, v)` and its kin (type.bytes.53) *(delegated)* | Accepted | 2026-12-01 |
+| [1443](1443-to-float-sign-and-bare-point.md) | `to_float` reads a leading `+` and a bare point (amends `type.num.8`, ADR 0130) *(delegated)* | Accepted | 2026-12-01 |
+| [1444](1444-clock-and-sleep-cost.md) | `time.mono_ns` without an environment scan; `sleep_ms` lends its worker (#2000, #1996) *(delegated)* | Accepted | 2026-12-01 |
+| [1445](1445-char-offset-memo.md) | Slicing a large non-ASCII string continues from the last offset found (#1985) *(delegated)* | Accepted | 2026-12-01 |
+| [1446](1446-vdso-clock.md) | The Linux clocks call the vDSO through `ffi_ccall` (#2000; extends 1444) *(delegated)* | Accepted | 2026-12-01 |
+| [1450](1450-escape-analysis-stages.md) | Escape analysis for #1974: report what stays on the heap, then widen SROA and stack allocation *(delegated)* | Accepted | 2026-12-01 |
+| [1449](1449-take-over-an-overwritten-field.md) | A binding takes a field's object when the next statement overwrites the field (#1987) *(delegated)* | Accepted | 2026-12-01 |
+| [1448](1448-gpu-fast-float-product.md) | A fast float mode for the 4-bit GPU product (std.gpu.52) *(delegated)* | Accepted | 2026-12-01 |
+| [1454](1454-pack-bool-fields.md) | Pack the `bool` fields of structs with 17 or more fields into flag slots (#1977 part 2, #2057) *(delegated)* | Accepted | 2026-12-01 |
+| [1452](1452-rows-q4k-fused.md) | One-token `rows_q4_k`: sums and fold in one kernel, three raw digit planes accepted (amends 1346, type.bytes.33) *(delegated)* | Accepted | 2026-12-01 |
+| [1453](1453-rows-q6k.md) | `ys.rows_q6_k`: one token of Q6_K rows, sums and fold in one call (type.bytes.54) *(delegated)* | Accepted | 2026-12-01 |
+| [1455](1455-gpu-kquant-float-products.md) | `std.gpu.kquant`: float products of GGUF Q4_K and Q6_K matrices (std.gpu.53) *(delegated)* | Accepted | 2026-12-01 |
+| [1456](1456-gpu-token-overhead.md) | Single-token GPU overhead: encoder, command buffers, the std.mem table (std.gpu.50) *(delegated)* | Accepted | 2026-12-01 |
+| [1458](1458-par-learn-line-25us.md) | A region learned too small for the pool is one under 25 us in order, not 80 us (amends 1317, conc.par.21) *(delegated)* | Accepted | 2026-12-01 |
+| [1459](1459-gpu-stream-products.md) | The float products in short runs of loads a thread: 13.05 to 11.64 ms a token on the M2 (std.gpu.52) *(delegated)* | Accepted | 2026-12-02 |
+| [1460](1460-gpu-token-ahead.md) | The next GPU token encoded while this one runs, one command buffer a token (std.gpu.50) *(delegated)* | Accepted | 2026-12-02 |
+| [1461](1461-gpu-kquant-stream-products.md) | The Q4_K and Q6_K GPU products in the stream form (std.gpu.53) *(delegated)* | Accepted | 2026-12-02 |
+| [1462](1462-gpu-attention-short-runs.md) | A head's GPU attention in short runs of loads: 10.90 ms a token on the M2 (std.gpu.50) *(delegated)* | Accepted | 2026-12-02 |
+| [1463](1463-rows-q6k-fast.md) | `ys.rows_q6_k_fast`: opt-in fast Q6_K rows, one activation scale a super-block, single precision (type.bytes.55) *(delegated)* | Accepted | 2026-12-02 |
+| [1469](1469-rows-q4k-planes.md) | `ys.rows_q4_k_planes`: Q4_K rows for up to five prompt tokens of three digit planes, the sums and fold in the runtime's kernels (type.bytes.56) *(delegated)* | Accepted | 2026-12-03 |
+| [1464](1464-heap-goal-held-to-free-memory.md) | Linux: a heap goal above 256 MiB is held so the heap fits in three quarters of the memory it holds plus `MemAvailable`; never below one times live *(delegated)* | Accepted | 2026-12-02 |
+| [1465](1465-gpu-mapped-weights.md) | GPU weights from a mapped file with no `bytes` copies (std.gpu.54) *(delegated)* | Accepted | 2026-12-02 |
+| [1468](1468-gpu-float-batched-product.md) | The float batched product of GPU prefill, and its attention in one job (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
+| [1451](1451-std-neural-core-ml.md) | `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13) *(delegated)* | Accepted | 2026-12-01 |
+| [1466](1466-core-topology-and-spare-pool.md) | `task.cores_fast/slow/logical` and a spare pool on the cores the default pool does not use (conc.par.28) *(delegated)* | Accepted | 2026-12-02 |
+| [1467](1467-neural-decode-session.md) | `std.neural` decode session: on-device pick head, `Session.feed`/`truncate`/`submit`, `engine`, compiled-model cache (std.neural.21 to 26) *(delegated)* | Accepted | 2026-12-02 |

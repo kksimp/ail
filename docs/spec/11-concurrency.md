@@ -48,7 +48,11 @@ acquire-release and relaxed orderings. *(ADR 0025)*
 holding `v`. `T` MUST be `int` or `bool`. An atomic is a handle: copies of
 it, copies passed to tasks, and the copies a parallel loop's iterations see
 are the same cell, so tasks and `par for` share it without a `ref` or a
-`Mutex`. *(ADR 0320)*
+`Mutex`. An atomic may be optional (`Atomic[int]?`) as a field, a parameter or
+a local; `none` is no cell, and `x else ...` or `if c := x` gives the shared
+cell. A struct field of atomic type has no default (`type.struct.8`: a default
+is a plain constant, and `Atomic(v)` makes a new cell): write the field as
+`Atomic[int]? = none` and pass the cell in the literal. *(ADR 0320)*
 
 **conc.atomic.4** — `a.load()` returns the value, `a.store(v)` replaces it,
 and `a.cas(old, new)` replaces it with `new` only if it equals `old`,
@@ -865,12 +869,12 @@ loop encloses (in its function, or in a chunk, reached by a call, of a region wi
 threads: such a loop runs in order there), learns what it costs. The first runs go to the pool (`conc.par.14`). One that
 finished within 400 microseconds is timed once in order on its next run; from then on the
 region takes the pool only when its iterations, at the nanoseconds each took in order (the
-mean of its last two runs in order), would take at least 80 microseconds, and else runs in
+mean of its last two runs in order), would take at least 25 microseconds, and else runs in
 order and is timed again. Sizes change from run to run, so the estimate is per iteration.
 This only chooses between the pool and the order of `conc.par.5`: results, traps and the
 effects seen never depend on it (`conc.par.1`). With `AIL_PAR_LOG` set, a region run in
 order says `par: N iterations in order, about T ns learned (conc.par.21)` on standard error.
-*(ADR 1317)*
+*(ADR 1317, ADR 1458)*
 
 ```ail rules=conc.par.21
 fn main()
@@ -989,6 +993,64 @@ fn main()
     par for i in 0..4
         out[i] = i * i
     print(out)                                # [0, 1, 4, 9] on every machine
+```
+
+**conc.par.27** — On a machine that reports fast and slow cores (`conc.par.26`; macOS with
+`AIL_PAR_WIDE` unset, or any system with `AIL_PAR_WIDE=1`), with `AIL_THREADS` unset and
+`task.set_threads` never called, the pool is the fast cores (`conc.par.24`) and a long region
+may also use the slow ones. A region whose estimated work is about a millisecond or more
+learns, for its site, whether that is faster: after a warm-up it is timed three times on the fast
+cores and three times on every core, runs on every core only when the best time is at least 10%
+under the fast cores' best, and is tried again every 512 runs. A region of about 30 ms or more
+goes onto every core on its first run. The slow cores' workers take work only while such a
+region runs, and on macOS ask for a lower quality-of-service class. `task.threads()` stays the
+fast-core count. `AIL_PAR_WIDE=0` keeps the fast cores alone. Only the time of a region can
+change (`conc.par.1`). *(ADR 1435)*
+
+```ail rules=conc.par.27
+fn main()
+    mut out := [0 for _ in 0..200000]
+    par for i in 0..200000
+        mut a := 0
+        for k in 0..50
+            a += (i + k) % 7
+        out[i] = a
+    mut total := 0
+    for v in out
+        total += v
+    print(total)
+```
+
+**conc.par.28** — *(experimental)* A program can ask how many cores of each kind there are and run work on the
+cores the default pool does not use. `task.cores_logical()` is the number of logical cores the process may run on,
+`task.cores_fast()` the performance cores (`conc.par.26`) and `task.cores_slow()` the efficiency cores; on a machine
+whose cores are alike `cores_fast()` is every core and `cores_slow()` is 0, and on every machine
+`cores_fast() + cores_slow() == cores_logical()`. The spare pool is a second set of workers with a queue of its own:
+`task.spare_threads()` is how many it has, the efficiency cores of a machine that reports two kinds (0 on a machine
+with alike cores, and on Windows, where a thread cannot be kept on them), or `n` when `AIL_SPARE_THREADS=n` is set
+(0 for none). After `task.spare(true)` the tasks the calling thread starts with `spawn` run in the spare pool,
+until `task.spare(false)` or until the calling task ends. A task in the spare pool starts its tasks and the runners
+of its `par for` loops there too, and its loops use at most `task.spare_threads()` workers, so it never takes a worker
+from the default pool. A spare worker is kept off the fast cores: on Linux it is bound to the slow CPUs, on macOS it
+runs at the quality-of-service class 17 (`AIL_SPARE_QOS` names another), and the spare workers sleep with no
+spinning. With no spare pool `task.spare` does nothing and the tasks run in the default pool, so a program that must
+not share the main cores checks `task.spare_threads() > 0` first. Results are those of the sequential program
+(`conc.par.1`); only where a task runs changes. `task.spare` has the `io` effect, the queries none.
+*(ADR 1466; see also `conc.par.24`, `conc.par.27`)*
+
+```ail rules=conc.par.28
+fn work(n int) int
+    mut s := 0
+    for i in 0..n
+        s += i % 7
+    s
+
+fn main() ! Trapped
+    print(task.cores_fast() + task.cores_slow() == task.cores_logical())   # true
+    task.spare(true)
+    h := spawn work(1000)    # in the spare pool when there is one
+    task.spare(false)
+    print(h.wait()?)         # 2997
 ```
 
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start

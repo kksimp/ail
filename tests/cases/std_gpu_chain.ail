@@ -1,9 +1,14 @@
 ## std.gpu.7: jobs chained in one `run_all` (one command buffer, one encoder) each see what the ones before wrote: 40
-## increments of one buffer in one batch give 40. Prints `gpu chain ok` on every host: where there is no Metal it stops there.
+## increments of one buffer in one batch give 40. std.gpu.50: the same 40 split over `run_chunks` (a command buffer a chunk)
+## give 40 more. Prints `gpu chain ok` on every host: where there is no Metal it stops there.
 use std.gpu
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
+        print("gpu chain ok")
+        return
+    # Metal only: a Vulkan device (Linux, Windows) stops here too
+    if dev.vulkan()
         print("gpu chain ok")
         return
     src := "#include <metal_stdlib>\nusing namespace metal;\nkernel void bump(device int* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = a[i] + 1; }"
@@ -17,4 +22,26 @@ fn main() ! gpu.GpuError
     for i in 0..4096
         assert(got[i] == 40, "a chained dispatch did not see the one before at {i}: {got[i]}")
     dev.run_all([])?
+    mut chunks := List[List[gpu.Job]]()
+    for c in 0..4
+        chunks.push(jobs[c * 10..c * 10 + 10])
+    dev.run_chunks(chunks)?
+    got2 := a.read_i32(4096)
+    for i in 0..4096
+        assert(got2[i] == 80, "a chunk did not see the chunk before at {i}: {got2[i]}")
+    # the encodings of `run_chunks_with` other than ENC_NO_BARRIER keep every chunk's order: 40 more each
+    mut want := 80
+    for opts in [
+        0,
+        gpu.ENC_SPIN,
+        gpu.ENC_CONCURRENT,
+        gpu.ENC_UNRETAINED,
+        gpu.ENC_SPIN + gpu.ENC_UNRETAINED,
+    ]
+        dev.run_chunks_with(chunks, opts)?
+        want += 40
+        got3 := a.read_i32(4096)
+        for i in 0..4096
+            assert(got3[i] == want, "run_chunks_with {opts} at {i}: {got3[i]}, not {want}")
+    dev.run_chunks([])?
     print("gpu chain ok")

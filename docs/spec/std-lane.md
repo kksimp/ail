@@ -101,6 +101,22 @@ fn main()
     print(lane.I32x8.splat(70000).wrapping_mul(lane.I32x8.splat(70000)).get(0))   # 605032704
 ```
 
+**std.lane.17** — *(experimental)* `T.from_words(w0, w1, w2, w3)` of `U8x32`, `I8x32`, `I16x16` and `I32x8` builds the value
+from its four 64-bit words (`std.lane.1`): lane `i` of `bits` bits is bits `(i * bits) % 64` upward of word `i * bits / 64`, so
+`U8x32.from_words(0x0f0f0f0f0f0f0f0f, 0x0f0f0f0f0f0f0f0f, 0, 0)` is 16 bytes of `0x0f` and 16 of 0. It takes any four `int`s and
+never traps. With literal words the value is a constant that the compiler builds once, outside the loop that uses it; the same
+value from `from_list` (a list built at run time) is rebuilt from the list's four words on every use, which costs a loop of
+quantized rows about a third of its speed (Q4_0 rows of 1,536 columns, x86-64: 5.6 against 8.2 GMAC/s). The result is the bits
+`from_list` would give. *(ADR 1332 amendment 2026-12-01)*
+
+```ail rules=std.lane.17
+fn main()
+    lo := lane.U8x32.from_words(0x0f0f0f0f0f0f0f0f, 0x0f0f0f0f0f0f0f0f, 0, 0)
+    print("{lo.get(0)} {lo.get(15)} {lo.get(16)}")       # 15 15 0
+    w := lane.I16x16.from_words(-1, 0, 0x0001000200030004, 0)
+    print("{w.get(0)} {w.get(1)} {w.get(8)} {w.get(11)}") # -1 -1 4 1
+```
+
 ## Examples
 
 ```ail

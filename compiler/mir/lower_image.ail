@@ -57,7 +57,7 @@ fn Lower.image_shape(self, t Ty, outer List[str], offs List[int], base int) str
             if k >= 0
                 return "@{offs[k]};"
             slots := structs.get(n) else return ""
-            if uniq.types.contains(n)
+            if uniq.types.contains(n) or self.is_packed(n)
                 return ""
             ts := [sl.ty for sl in slots]
             self.image_fields("S", ts, with_name(outer, "s:{n}"), with_off(offs, base), base)
@@ -70,9 +70,13 @@ fn Lower.image_shape(self, t Ty, outer List[str], offs List[int], base int) str
             cases := enums.get(n) else return ""
             ns := with_name(outer, "e:{n}")
             inside := with_off(offs, base)
-            mut out := "E{cases.len()};"
+            mut out := "{if self.hdr_tag(n) then "H" else "E"}{cases.len()};"
             for c in cases
                 ts := [f.ty for f in c.fields]
+                # The image writer knows no in-place structs (mem.layout.2): such a constant is computed at start-up.
+                for ft in ts
+                    if self.inline_width(ft) > 0
+                        return ""
                 one := self.image_fields("V", ts, ns, inside, base + out.len())
                 if one == ""
                     return ""

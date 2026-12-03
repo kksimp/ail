@@ -141,6 +141,7 @@ aren't run.
 | std | [Standard library: stats](std-stats.md) | `std` | Drafted |
 | std | [Standard library: throttle](std-throttle.md) | `std` | Drafted |
 | std | [Standard library: pick](std-pick.md) | `std` | Drafted |
+| std | [Standard library: font](std-font.md) | `std` | Drafted |
 | std | [Standard library: uuid](std-uuid.md) | `std` | Drafted |
 | std | [Standard library: base32](std-base32.md) | `std` | Drafted |
 | std | [Standard library: base58](std-base58.md) | `std` | Drafted |
@@ -164,6 +165,7 @@ aren't run.
 | std | [Standard library: `std.audio` sound](std-audio.md) | `std` | Drafted |
 | std | [Standard library: terminal control](std-term.md) | `std` | Drafted |
 | std | [Standard library: `std.gpu` Metal compute](std-gpu.md) | `std` | Experimental |
+| std | [Standard library: `std.neural` Neural Engine through Core ML](std-neural.md) | `std` | Experimental |
 | std | [Standard library: URLs](std-url.md) | `std` | Drafted |
 | std | [Standard library: text templates](std-template.md) | `std` | Drafted |
 | std | [Standard library: Server-Sent Events](std-sse.md) | `std` | Drafted |

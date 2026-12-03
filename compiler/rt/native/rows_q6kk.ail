@@ -1,0 +1,121 @@
+## `rows_q6_k` for two or more tokens, or one token in lanes (type.bytes.54): the sums of `block_q6_k` of a chunk of rows,
+## every token of a row in its own lane (the three planes of the exact form joined into one first, `vec_join3`), folded per
+## group as the one-token form does: with `s = d * scale`, one plane `acc = acc + s * (sx * v + cx)` per group, three planes
+## `acc = acc + (sa * sx_a * va + sb * sx_b * vb)` per pair of groups, every multiply and add rounded on its own. Assembled on
+## x86-64 (compiler/x64/kernels_foldk.ail) and ARM64 (compiler/a64/kernels_foldk.ail); this body is their definition.
+
+## The fold of `blk[16]` rows. The words of `blk`: 0 the sums of the first row (moved on a row), 8 `nb`, 16 the rows, 24 the
+## bytes from a group's sums to the next (`8 * tw`), 40 the weights of the first row (moved on a row), 48 the bytes of a row
+## of weights (`210 * nb`), 56 `sx` (`kp` doubles a group, token `j` at `8 * j`), 64 the bytes of a row's sums, 72 `cx` (as
+## `sx`; 0: three planes), 80 the doubles out (moved on a row), 88 `8 * kp` (the bytes of a row out and of a group of `sx`),
+## 96 `kp / 4`. Token lanes `0..kp` are folded and stored.
+fn vec_fold_q6kk(blk int)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    sxd := load64(blk + 56)
+    cxd := load64(blk + 72)
+    kb := load64(blk + 88)
+    kp := 4 * load64(blk + 96)
+    for _r in 0..load64(blk + 16)
+        sums := load64(blk)
+        w := load64(blk + 40)
+        out := load64(blk + 80)
+        for j in 0..kp
+            mut acc := 0.0
+            for b in 0..nb
+                bp := w + 210 * b
+                d := rows_f16(bp + 208)
+                for i in 0..8
+                    ga := 16 * b + 2 * i
+                    sa := d * bq_i8(bp + 192 + 2 * i).to_float()
+                    sb := d * bq_i8(bp + 193 + 2 * i).to_float()
+                    va := load64(sums + gb * ga + 8 * j).to_float()
+                    vb := load64(sums + gb * (ga + 1) + 8 * j).to_float()
+                    xa := sxd + kb * ga + 8 * j
+                    if cxd != 0
+                        ca := cxd + kb * ga + 8 * j
+                        acc = acc + sa * (loadf(xa) * va + loadf(ca))
+                        acc = acc + sb * (loadf(xa + kb) * vb + loadf(ca + kb))
+                    else
+                        acc = acc + (sa * loadf(xa) * va + sb * loadf(xa + kb) * vb)
+            storef(out + 8 * j, acc)
+        store64(blk, sums + load64(blk + 64))
+        store64(blk + 40, w + load64(blk + 48))
+        store64(blk + 80, out + kb)
+
+## Rows `r0..r1` of the Q6_K matrix `w` against `k` tokens in the lanes of `xt` (`tw` lanes; three a token when `cx` is
+## empty), `sx` and `cx` `k` numbers a group; pushes `(r1 - r0) * k` floats onto `ys` (room made), the token the faster
+## index. A chunk of rows at a time: `block_q6_k`'s sums, the planes joined, then the fold.
+fn rows_q6kk(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+)
+    tw := load64(str_addr(xt)) / (256 * nb)
+    k := load64(list_addr(sx)) / (16 * nb)
+    one := load64(list_addr(cx)) != 0
+    if one and tw >= 4 and dp_ok()
+        sxp := load64(list_addr(sx) + 16)
+        rows_q6kf(ys, str_addr(w) + 16 + wo, xt, sxp, load64(list_addr(cx) + 16), nb, k, tw, r0, r1)
+        return
+    kp := (k + 3) / 4 * 4
+    padded := kp != k
+    groups := 16 * nb
+    step := (ROWS_CHUNK / (tw * groups)).max(1)
+    out := list_news(1)
+    # `sx` and `cx` padded with zeros to `kp` tokens, and a row out of `kp` doubles, when `k` is not a multiple of 4.
+    pad := list_news(if padded then kp * (2 * groups + 1) else 1)
+    pp := load64(list_addr(pad) + 16)
+    blk := alloc_raw(128, KIND_ATOMIC)
+    store64(blk + 8, nb)
+    store64(blk + 24, 8 * tw)
+    store64(blk + 48, 210 * nb)
+    store64(blk + 64, 8 * tw * groups)
+    store64(blk + 88, 8 * kp)
+    store64(blk + 96, kp / 4)
+    store64(blk + 56, load64(list_addr(sx) + 16))
+    store64(blk + 72, if one then load64(list_addr(cx) + 16) else 0)
+    if padded
+        rows_pad(load64(list_addr(sx) + 16), pp, groups, k, kp)
+        store64(blk + 56, pp)
+        if one
+            rows_pad(load64(list_addr(cx) + 16), pp + 8 * kp * groups, groups, k, kp)
+            store64(blk + 72, pp + 8 * kp * groups)
+    blkj := alloc_raw(32, KIND_ATOMIC)
+    store64(blkj + 8, k)
+    store64(blkj + 24, 8 * tw)
+    wp := str_addr(w) + 16 + wo
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        bmq_run(3, out, w, wo, xt, nb, a.shl(32).bit_or(b))
+        o := load64(list_addr(out) + 16)
+        if not one
+            store64(blkj, o)
+            store64(blkj + 16, (b - a) * groups)
+            vec_join3(blkj)
+        yq := list_addr(ys)
+        mut yo := load64(yq + 16) + 8 * load64(yq)
+        store64(blk, o)
+        store64(blk + 40, wp + a * 210 * nb)
+        if padded
+            sc := pp + 16 * kp * groups
+            for _r in a..b
+                store64(blk + 80, sc)
+                store64(blk + 16, 1)
+                vec_fold_q6kk(blk)
+                for j in 0..k
+                    storef(yo + 8 * j, loadf(sc + 8 * j))
+                yo += 8 * k
+        else
+            store64(blk + 80, yo)
+            store64(blk + 16, b - a)
+            vec_fold_q6kk(blk)
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b

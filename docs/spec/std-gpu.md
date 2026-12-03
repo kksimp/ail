@@ -343,9 +343,9 @@ other (a row's number does not depend on the other rows). Two kernels of `layer.
 `Ops32.attn_fast` reads q at its start. Five more jobs fuse neighbours with the same expressions, so the bits are those of
 the separate jobs. The three that pack write a digit plane a buffer (`x0`, `x1`, `x2`: byte `c` of plane `p` is digit `p` of
 column `c` in the order of `std.gpu.20`), the form the fused product of `std.gpu.37` reads:
-`k32.rms_pack(x, w, x0, x1, x2, sx, xs, n, eps, mode, group, planes)` is `Ops32.rms` in `mode` then the packing of its
-output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, n, group, planes)` is `swiglu_at` then the packing;
-`k32.attn_sum_pack(scratch, x0, x1, x2, sx, xs, n, heads, hd, maxn, group, planes)` replaces the last job of
+`k32.rms_pack(x, w, x0, x1, x2, sx, xs, cx, n, eps, mode, group, planes, mid)` is `Ops32.rms` in `mode` then the packing of its
+output, which is not stored; `k32.swiglu_pack(gu, x0, x1, x2, sx, xs, cx, n, group, planes, mid)` is `swiglu_at` then the packing;
+`k32.attn_sum_pack(scratch, x0, x1, x2, sx, xs, cx, n, heads, hd, maxn, group, planes, mid)` replaces the last job of
 `Ops32.attn_fast` and packs the attention's output.
 `k32.fold_rows(sums, sc, bi, sx, xs, bias, res, out, rows, groups, planes, has_bias, has_res)` is mode 0 of `Ops32.fold`,
 then `+ bias[row]` and `res[row] +` where asked.
@@ -447,13 +447,13 @@ kernels add a token to the grid and to the offsets and change no operation. A ca
 cache the decode step fills when it is run on the same tokens one at a time. `Prefill32.rms(x, w, y, n, eps_bits, mode, base,
 ntok)` is `Ops32.rms` of tokens `base .. base + ntok - 1`, in and out at the token's row. *(ADR 1370)*
 
-**std.gpu.28** — `Prefill32.pack(x, xt, sx, xs, cols, group, ntok, tok0, planes)` packs rows `tok0 ..` of `x` for one product of
+**std.gpu.28** — `Prefill32.pack(x, xt, sx, xs, cx, cols, group, ntok, tok0, planes, mid)` packs rows `tok0 ..` of `x` for one product of
 `planes * ntok` lanes of the integer kernel (`block_u4i8` on the device, `tw = planes * ntok`): the expressions of
 `Kernels32.pack` (`planes` 3) or of `planes` 1 of std.gpu.21 (one digit from -127 to 127, the scale the group's largest
 magnitude over 127). The digits of token `t`, plane `p`, are lane `p * ntok + t` (plane-major), 4 inputs a lane word as in
-the one-token layout; `sx` and `xs` hold `cols / group` numbers a token, token-major. *(ADR 1370)*
+the one-token layout; `sx` and `xs` hold `cols / group` numbers a token, token-major. With `planes` 1 it also writes `cx` (`cols / group` a token) as std.gpu.44 gives it; with 3, `cx` is not written. *(ADR 1370, ADR 1427)*
 
-**std.gpu.29** — `Prefill32.fold(sums, sc, bi, sx, xs, bias, out, groups, ntok, rows, hasb, sfmt, planes)` is `Ops32.fold` mode 0 for
+**std.gpu.29** — `Prefill32.fold(sums, sc, bi, sx, xs, cx, bias, out, groups, ntok, rows, hasb, sfmt, planes, mid)` is `Ops32.fold` mode 0 (with `planes` 1, mode 1 with `cx` of std.gpu.44) for
 the sums of such a product, the groups added in order from 0.0, then the bias (`hasb` 1) as `Ops32.add` adds it; `out[t * rows + row]`.
 The weights are read once for all `ntok` tokens, which is what prefill gains over decoding the tokens one at a time. *(ADR 1370)*
 
@@ -546,3 +546,248 @@ the in-order sum, and `dot32`, the attention's weighted sum and the packing's su
 (terms in device or threadgroup memory, any length), `E32Acc` (a thread adding terms as it makes them) and `rms32_k`, all one bit
 pattern; `decode.tree32(xs List[f32]) f32` is the CPU definition, the same padding and pairs, which a program and the cloud replay
 (`tools/gpu/layer/replay.cpp`) check the device kernels against. *(ADR 1419)*
+
+**std.gpu.44** — *(experimental)* The one-digit packing of the f32 profile has the rounding correction of 8-bit activations. With
+`planes` 1 the three packing jobs of `std.gpu.21` (`rms_pack`, `swiglu_pack`, `attn_sum_pack`) write, besides the digits, `sx[g]` (the
+group's largest magnitude over 127, or 1.0) and `xs[g]` (the inputs' sum in order), `cx[g] = mid * (xs[g] - sx[g] * float(d))` with `d`
+the integer sum of the group's digits and `mid` the middle weight (7.5 for 4-bit MLX; an `f32` argument), each operation one `f32`
+operation. What rounding took from the group is `sum(x) - sx * d`; the correction gives it back at the middle weight, so a
+product's term in mode 1 of `fold32_term`, `s * (sx * v + cx) + b * xs`, is the 4-bit product of the unrounded inputs but for
+each input's rounding error times its weight's distance from the middle. With `planes` 3 `cx` is not written and `mid` not read.
+The one-digit mode is opt-in; three digits stay the exact one. The batched prefill packing (`pack_tok`) writes it too and its fold uses it. *(ADR 1427)*
+
+## The on-device decoder (`std.gpu.token`)
+
+**std.gpu.45** — *(experimental)* `token.upload_qmat(dev, cols, parts)` makes a `QMat` of `cols` columns from `QPart`s stacked
+row after row (the q, k and v of a layer; the gate and up): the packed 4-bit weights (`cols / 2` bytes a row), the scales and
+the biases of the groups (`rows * cols / group` two-byte numbers each, half precision or bfloat16 as the model's `sfmt` says), and
+the bias of the output where any part has one (a part without one adds zero). `token.upload_f32(dev, xs)` is a buffer of `f32`
+numbers (the norm weights). The bytes are copied once, at upload. *(ADR 1438)*
+
+**std.gpu.46** — *(experimental)* `token.open_decoder(dev, cfg, layers, lnf, head)` compiles the kernels of the f32 profile and
+makes the key and value caches (`cfg.maxn` positions of half-precision numbers a layer) and the scratch of a model of
+`cfg.layers` layers; `cfg.dim` and `cfg.ffn` are multiples of `cfg.group`, `cfg.hd` of 4, `cfg.planes` is 1 or 3.
+`Decoder.step(x, pos)` writes the `dim` numbers `x` (the embedded input) and the rotation tables of `pos`, runs every layer, the
+final norm, the head and the argmax with one `Device.run_all` (one command buffer, one wait) and reads back four bytes: the
+chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. *(ADR 1438)*
+
+**std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
+in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups; a longer
+row (groups of 32 or 64 columns) runs as `k32.product_simd(bufs, rows, groups, mode, rb, gb, s, sg, res, has_res)`, the same
+product with one SIMD group a row, 2 lanes a group and the tree of std.gpu.42 by SIMD shuffles (no threadgroup memory, the same
+bits). Either reads the scales and biases in the model's format (`cfg.sfmt`). The output projection
+and the down projection add the residual in the same job. *(ADR 1438)*
+
+**std.gpu.48** — *(experimental)* `Decoder.read_logits()` reads the `vocab` logits of the last `step` as `f32` values; a program
+that only wants the token never reads them. *(ADR 1438)*
+
+**std.gpu.49** — *(experimental)* A token's numbers are those of the f32 profile in its fused form: RMSNorm in mode 1 (std.gpu.43),
+the weights of the attention by `attn_softmax16`, device trees for every row sum (std.gpu.43), and with `planes` 1 the one-digit
+packing with its correction (std.gpu.44). The CPU reference is `tlayer_cpu` of tools/gpu/layer/layer.ail, with which
+`tools/gpu/layer/run.sh decoder` compares the logits and token of every position of a small model, bit for bit, on Metal. *(ADR 1438)*
+
+**std.gpu.50** — *(experimental)* `Device.run_chunks(chunks)` is `Device.run_all` over `chunks` (a list of job lists) in order, each
+chunk its own command buffer committed as soon as it is encoded, so the device runs a chunk while the CPU encodes the next. A
+dispatch sees what every earlier one wrote, across chunks, as in one buffer; the call waits for the last chunk and reports the
+first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encoding of `opts` (bit flags, 0 that of `run_chunks`):
+`gpu.ENC_SPIN` waits for the last chunk by reading its status in a loop, the earlier ones as before; `gpu.ENC_CONCURRENT`,
+`gpu.ENC_NO_BARRIER` and `gpu.ENC_UNRETAINED` are for measuring only (`ENC_NO_BARRIER` leaves the numbers undefined).
+`Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
+and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
+128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits), and below
+position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode) and the
+products in the stream form (std.gpu.52); there, with Metal, a token is one command buffer whose jobs read the position from a
+buffer, and after committing it `step` encodes the next token's buffer while the device runs (`token.STEP_AHEAD`, the same bits;
+the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
+chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
+as `run_chunks_with` does. `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
+token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
+activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
+11.64 ms with the stream products, 11.23 ms encoding ahead, and 10.90 ms with `step`'s default, whose attention also takes
+the short-run shape (`token.STEP_ATTN2`: the scores a SIMD group a position, the values in `half4` loads; at position 1023
+11.92 ms against 13.58). *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462)*
+
+**std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
+tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
+positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 to std.gpu.36 (the weights read once for all of
+them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
+after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
+mode 1, the same trees and packing (std.gpu.49), so a batch and the same tokens one at a time agree bit for bit.
+With `all` and more than one token the head is batched too: the vocabulary is cut into slices of rows (`Prefiller.head_rows`, by
+default as many as the sums' buffer holds, a multiple of 256), each slice's product reads its weights once for every token,
+its logits are reduced to each token's first largest (`argmax_part_f32`), and `argmax_merge_f32` takes the first largest over
+the slices, so no logits of the whole vocabulary are held and the head weights are read once a batch, not once a token. The
+tokens are those of one-token heads (the first largest of the same logits). `Job.offs` binds a job's buffers at byte offsets
+(multiples of 256), which the slices use for their scales.
+*(ADR 1438)*
+
+**std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
+`quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
+bfloat16 scales as `sfmt`) and multiplies the `f32` activations with fused multiply-adds, a SIMD group of 32 threads making 4
+rows with 128-bit weight loads and `simd_sum`; the norm, SwiGLU and attention sum write plain `f32` vectors (no packing). The
+numbers are not those of the f32 profile or the CPU (the sums are in the GPU's order), the integer modes (`planes` 3 and 1)
+stay the exact options, and a `Prefiller` of a float decoder packs one digit. `planes` -1 is the same mode with half-precision activations (a group of 64 only): `quant.gemv_u4h` with the producers `rms_h`, `swiglu_h` and `attn_sum_h`, half the activation reads; the products use the shape of each class that measured best. With half-precision activations
+`Decoder.step` runs the products in the stream form (`token.STEP_STREAM`; `quant.gemv_s_pipeline(dev, lb, rps, nsg, ks)` and
+`quant.gemv_s_job`, `tools/gpu/msl/gemvs.h`): a lane reads `lb` bytes (4, 8 or 16) of each of its `rps` rows at a time, the 32 lanes
+a contiguous stretch of each row, and `ks` SIMD groups of a threadgroup of `nsg` split the same rows and add their sums in
+threadgroup memory, so each thread makes a short run of loads. Its sums are in another order than `gemv_u4h`'s: on the 1.5B
+shape the logits differ by at most 3.1e-4 of the largest, with the same token. *(ADR 1448, ADR 1459)*
+
+```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51,std.gpu.52 norun
+use std.gpu
+use std.gpu.token
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    cfg := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 1,
+        vocab: 100,
+        group: 32,
+        maxn: 16,
+        planes: 3,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    part := |rows int, cols int, bias bool| token.QPart(
+        rows: rows,
+        w: bytes.from_list([(i * 37 % 256).to_u8() for i in 0..rows * cols / 2]),
+        sc: bytes.from_list([if i % 2 == 1 then 0x20.to_u8() else 0.to_u8() for i in 0..rows * cols / 32 * 2]),
+        bi: bytes.from_list([0.to_u8() for _i in 0..rows * cols / 32 * 2]),
+        bias: if bias then [0.0 for _r in 0..rows] else [],
+    )
+    qm := |rows int, cols int, bias bool| token.upload_qmat(dev, cols, [part(rows, cols, bias)])
+    layer := token.TokenLayer(
+        qkv: qm(128, 64, true)?,
+        o: qm(64, 64, false)?,
+        gu: qm(256, 64, false)?,
+        down: qm(64, 128, false)?,
+        ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+    )
+    d := token.open_decoder(dev, cfg, [layer], token.upload_f32(dev, [1.0 for _i in 0..64])?, qm(100, 64, false)?)?
+    t := d.step([0.5 for _i in 0..64], 0)?
+    n := d.read_logits()?.len()
+    print("{t} {n}")
+```
+
+**std.gpu.53** — *(experimental)* `use std.gpu.kquant`: `kquant.open(dev)?` compiles float products of GGUF Q4_K and Q6_K matrices
+by one vector (Metal only). `kq.q4_k(w, x, half_x, res, has_res, out, rows, cols)` and `kq.q6_k(...)` return a `Job` that
+writes `out[r] = res[r] + sum_c W[r][c] * x[c]` (`res` only with `has_res`) for the `rows` rows of the matrix `w` as the file
+stores it (row after row of 144-byte Q4_K or 210-byte Q6_K blocks of 256 columns; `cols` a multiple of 256) and the `cols`
+activations in `x`, `f32`, or half precision with `half_x`. A lane dequantises its part of a block in registers (Q4_K: a 32-byte chunk, two
+sub-blocks' 6-bit scales and mins taken from the header words; Q6_K: four sub-blocks) and adds the products with fused
+multiply-adds; `simd_sum` makes the row. The sums are in the device's order, so there is no bit promise: a row agrees with the
+product of the format's dequantised weights to `f32` rounding (relative `1e-5` of the sum of magnitudes), which
+tests/cases/std_gpu_kquant.ail and `tools/gpu/test_msl.sh` check. On the M2, alone and with half activations, a 151936 x 1536
+Q4_K matrix takes 1.51 ms (87 GB/s) and in Q6_K 2.37 ms (81 GB/s). `kq.q4_k_at(..., obase)` and `kq.q6_k_at` write row `r` to
+`out[obase + r]` and add `res[obase + r]`, so the parts of a stacked matrix can each be in its own format. In `std.gpu.token`,
+`token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4 or 6, `rows`, the blocks, a bias) that `Decoder.step`
+multiplies with these products, one job a part, in the float modes only (`planes` 0 or -1; `open_decoder` fails otherwise);
+`Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
+tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
+the stream form (`tools/gpu/msl/gemvk.h`, GEMVKS): a long row is split over two SIMD groups that add their sums in threadgroup
+memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. Cold on the M2:
+the Q6_K head 77.2 to 83.0 GB/s, gate and up 68.4 to 74.6, the Q4_K down product 67.9 to 75.9, the Q6_K one 75.4 to 79.8, q, k and
+v 44.4 to 54.3. *(ADR 1455, ADR 1461)*
+
+```ail rules=std.gpu.53 norun
+use std.gpu
+use std.gpu.kquant
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    kq := kquant.open(dev)?
+    w := dev.upload(bytes.from_list([0.to_u8() for _i in 0..4 * 144]))?
+    x := dev.buffer(4 * 256)?
+    x.write_f32([1.0 for _i in 0..256])
+    out := dev.buffer(4 * 4)?
+    dev.run_all([kq.q4_k(w, x, false, out, false, out, 4, 256)])?
+    print(out.read_f32(4))
+```
+
+**std.gpu.54** — *(experimental)* Weights from a mapped file with no `bytes` copies. `dev.upload(data)` copies `data` into
+the new buffer with one `memmove`. `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
+copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf` at byte `at`; a range outside `data` or a
+copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
+`fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
+file's own pages (`newBufferWithBytesNoCopy` over the whole pages around the range), with no copy, and a kernel sees the
+range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range`. Such a buffer is
+read-only for kernels, and the view must outlive it. In `std.gpu.token`, a `Span` is a range of a mapped file (`off`,
+`len`); `token.upload_qmat_at(dev, view, cols, parts)` takes `QSpan`s (`rows`, `w`, `sc`, `bi` as spans, a `bias`) and
+`token.upload_kmat_at(dev, view, cols, parts)` takes `KSpan`s (`fmt`, `rows`, `w`, `bias`), and both make the `QMat` of
+`upload_qmat` and `upload_kmat`. A matrix of one MLX part is three `map_range` buffers; the parts of a stacked MLX matrix
+(q, k and v; gate and up) are copied once from the file into one buffer. K-quant parts are `map_range` buffers, one a
+part, except that adjacent parts of one format that are adjacent in the file share one range and one job.
+tests/cases/std_gpu_map.ail checks the bytes, a kernel over a mapped range that does not start on a page, and the matrices
+against `upload_qmat` and `upload_kmat`. *(ADR 1465)*
+
+```ail rules=std.gpu.54 norun
+use std.gpu
+use std.gpu.token
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    view := fs.map("model.safetensors") else
+        print("no file")
+        return
+    m := token.upload_qmat_at(dev, view, 1536, [
+        token.QSpan(
+            rows: 1536,
+            w: token.Span(off: 4096, len: 1536 * 768),
+            sc: token.Span(off: 1183744, len: 1536 * 24 * 2),
+            bi: token.Span(off: 1257472, len: 1536 * 24 * 2),
+            bias: [],
+        ),
+    ])?
+    print(m.rows)
+```
+
+**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw)` (`bt` 8, 32 or
+64 tokens a tile; any other traps) and `quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, bt,
+offs)` make `out[t * rows + row]`, the product of `rows` rows of an MLX 4-bit matrix (`cols` columns, `group` a multiple of 32)
+by token `t` of the `ntok` tokens of `x` (f32, token-major), plus `bias[row]` where `hasb`; `offs` are the buffers' byte offsets
+as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup memory and multiplies it by `bt` tokens with
+SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision. The sums are in the GPU's order, within
+`1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
+group a multiple of 32) a `Prefiller` runs its products this way: a tile of 8 for batches of up to 8 tokens, else 32, the
+weights in half precision with half-precision activations; the head of a batch in slices of rows into the logits' buffer. With
+half-precision activations, positions below 2048 and `hd / 4` at most 32 and dividing 512, its attention is one job, a
+threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`). The chosen tokens are those
+of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
+precisions, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both float modes, and
+`tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
+*(ADR 1468)*
+
+```ail rules=std.gpu.55 norun
+use std.gpu
+use std.gpu.quant
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    w := dev.upload(bytes.from_list([0x21.to_u8() for _ in 0..32 * 16]))?
+    # one group a row: the scale 1.0 (half 0x3C00) and the bias 0 of each of the 16 rows
+    sc := dev.upload(bytes.from_list([(if i % 2 == 1 then 0x3C else 0).to_u8() for i in 0..32]))?
+    bi := dev.upload(bytes.from_list([0.to_u8() for _ in 0..32]))?
+    x := dev.buffer(4 * 2 * 32)?
+    x.write_f32([1.0 for _ in 0..64])
+    out := dev.buffer(4 * 2 * 16)?
+    p := quant.gemm_f_pipeline(dev, 8, false)?
+    dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
+    print(out.read_f32(32)[0])
+```

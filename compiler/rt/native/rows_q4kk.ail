@@ -1,0 +1,85 @@
+## The fold of `rows_q4_k` for two or more tokens (type.bytes.33, ADR 1346): the sums of `block_q4_k` of a chunk of rows,
+## every token of a row in its own lane, folded per super-block as `acc = acc + sx * (d * sumi - dmin * summs)`, the
+## multiplies and adds rounded one at a time in that order, so each lane has the bits of the scalar fold. Assembled on
+## x86-64 (four tokens a `ymm` of doubles, compiler/x64/kernels_foldk.ail) and ARM64 (two a `v.2d`,
+## compiler/a64/kernels_foldk.ail); this body is their definition.
+
+## The fold of `blk[16]` rows. The words of `blk`: 0 the sums of the first row (moved on a row), 8 `nb`, 16 the rows, 24
+## the bytes from a super-block's sums to the next (`16 * tw`), 32 from its `sumi` lanes to its `summs` lanes (`8 * tw`),
+## 40 the weights of the first row (moved on a row), 48 the bytes of a row of weights, 56 `sx` (`kp` doubles a super-block,
+## token `j` at `8 * j`), 64 the bytes of a row's sums (`nb * blk[24]`), 80 the doubles out (moved on a row), 88 `8 * kp`
+## (the bytes of a row out and of a super-block of `sx`), 96 `kp / 4`. Token lanes `0..kp` are folded and stored.
+fn vec_fold_q4kk(blk int)
+    nb := load64(blk + 8)
+    gb := load64(blk + 24)
+    hb := load64(blk + 32)
+    sxd := load64(blk + 56)
+    kb := load64(blk + 88)
+    kp := 4 * load64(blk + 96)
+    for _r in 0..load64(blk + 16)
+        sums := load64(blk)
+        w := load64(blk + 40)
+        out := load64(blk + 80)
+        for j in 0..kp
+            mut acc := 0.0
+            for h in 0..nb
+                bp := w + 144 * h
+                at := sums + gb * h + 8 * j
+                sumi := load64(at).to_float()
+                summs := load64(at + hb).to_float()
+                acc = acc
+                    + loadf(sxd + kb * h + 8 * j) * (rows_f16(bp) * sumi - rows_f16(bp + 2) * summs)
+            storef(out + 8 * j, acc)
+        store64(blk, sums + load64(blk + 64))
+        store64(blk + 40, w + load64(blk + 48))
+        store64(blk + 80, out + kb)
+
+## The block of `vec_fold_q4kk` for `k` tokens in `tw` lanes, `nb` super-blocks a row, `sx` at `sxd` (`k` a super-block):
+## when `k` is not a multiple of 4, `sx` is copied padded to `kp` tokens at `pad` (room for `kp * (nb + 1)` doubles, the
+## caller's list) and word 112 holds a scratch row out (`kp` doubles, after it), else 0.
+fn rows_q4kk_blk(sxd int, nb int, k int, tw int, pad int) int
+    kp := (k + 3) / 4 * 4
+    blk := alloc_raw(128, KIND_ATOMIC)
+    store64(blk + 8, nb)
+    store64(blk + 24, 16 * tw)
+    store64(blk + 32, 8 * tw)
+    store64(blk + 48, 144 * nb)
+    store64(blk + 64, 16 * tw * nb)
+    store64(blk + 88, 8 * kp)
+    store64(blk + 96, kp / 4)
+    if kp == k
+        store64(blk + 56, sxd)
+        store64(blk + 112, 0)
+    else
+        rows_pad(sxd, pad, nb, k, kp)
+        store64(blk + 56, pad)
+        store64(blk + 112, pad + 8 * kp * nb)
+    blk
+
+## `rows` rows of a chunk (sums at `sums`, weights at `w`) folded and pushed onto `ys` (room made), `k` floats a row. `pad`
+## is the data of the caller's padding list, read again by the caller after each allocation of the loop: `blk` is
+## pointer-free and the collector's roots are only the stack and registers, so the list would otherwise be freed and its
+## memory given to another task's allocation while the scales and scratch row are still read here (kksimp/ail#2116).
+fn rows_q4kk_run(blk int, ys List[float], sums int, w int, k int, rows int, pad int)
+    yq := list_addr(ys)
+    mut yo := load64(yq + 16) + 8 * load64(yq)
+    store64(blk, sums)
+    store64(blk + 40, w)
+    if load64(blk + 112) != 0
+        store64(blk + 56, pad)
+        store64(blk + 112, pad + load64(blk + 88) * load64(blk + 8))
+    if load64(blk + 112) == 0
+        store64(blk + 80, yo)
+        store64(blk + 16, rows)
+        vec_fold_q4kk(blk)
+    else
+        # One row at a time into the scratch row, then its first `k` lanes.
+        sc := load64(blk + 112)
+        for _r in 0..rows
+            store64(blk + 80, sc)
+            store64(blk + 16, 1)
+            vec_fold_q4kk(blk)
+            for j in 0..k
+                storef(yo + 8 * j, loadf(sc + 8 * j))
+            yo += 8 * k
+    store64(yq, load64(yq) + rows * k)

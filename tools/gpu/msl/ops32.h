@@ -277,6 +277,59 @@ kernel void argmax_f32(
     }
 }
 
+// The first largest of each token's slice of rows (a batched head with a fused argmax): token `gid` of `x` holds `rows`
+// numbers (token-major, `x[gid * rows + j]`), the slice starts at row `soff` of the whole vocabulary and is number `slice` of
+// `nslices`. Writes its value and its index (`soff` added) to `cand[2 * (gid * nslices + slice)]` and the next float (as bits).
+// One threadgroup of 256 a token; the choice is `argmax_f32`'s, the lowest index of the largest.
+kernel void argmax_part_f32(
+    device const float *x [[buffer(0)]],
+    device float *cand [[buffer(1)]],
+    constant int &rows [[buffer(2)]],
+    constant int &soff [[buffer(3)]],
+    constant int &slice [[buffer(4)]],
+    constant int &nslices [[buffer(5)]],
+    OPS_ARGS)
+{
+    threadgroup float bv[256];
+    threadgroup int bi[256];
+    device const float *xt = x + long(gid) * long(rows);
+    int best = int(lid) < rows ? int(lid) : 0;
+    for (int j = int(lid) + 256; j < rows; j += 256) if (xt[j] > xt[best]) best = j;
+    bv[lid] = xt[best];
+    bi[lid] = best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0) {
+        int b = bi[0];
+        float v = bv[0];
+        for (int l = 1; l < 256; l++) {
+            if (bv[l] > v || (!(v > bv[l]) && bi[l] < b)) { v = bv[l]; b = bi[l]; }
+        }
+        int at = 2 * (int(gid) * nslices + slice);
+        cand[at] = v;
+        cand[at + 1] = as_type<float>(b + soff);
+    }
+}
+
+// The first largest over the slices of `argmax_part_f32`: token `i`'s choice is the first slice's unless a later slice's value
+// is larger, so the result is `argmax_f32`'s over the whole row. One thread a token.
+kernel void argmax_merge_f32(
+    device const float *cand [[buffer(0)]],
+    device int *out [[buffer(1)]],
+    constant int &nslices [[buffer(2)]],
+    constant int &ntok [[buffer(3)]],
+    OPS_ARGS)
+{
+    if (int(i) >= ntok) return;
+    int at = 2 * int(i) * nslices;
+    float v = cand[at];
+    int b = as_type<int>(cand[at + 1]);
+    for (int s = 1; s < nslices; s++) {
+        float w = cand[at + 2 * s];
+        if (w > v) { v = w; b = as_type<int>(cand[at + 2 * s + 1]); }
+    }
+    out[i] = b;
+}
+
 // The finished float of a row from the sums of an integer kernel (see fold_f64): the same five modes with `f32` terms, the
 // groups added in order from 0.0f; `float(v)` rounds the integer to nearest even. One threadgroup of 32 an output: the 32 threads compute 32 groups' terms, thread 0 adds them in order.
 kernel void fold_f32(

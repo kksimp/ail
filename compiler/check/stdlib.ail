@@ -152,6 +152,7 @@ STD_FUNCTIONS := [
         "options",
         "post",
         "post_bytes",
+        "preconnect",
         "request",
         "request_bytes",
         "serve",
@@ -211,8 +212,31 @@ STD_FUNCTIONS := [
     ],
     ["tensor", "from", "from_f32_le", "from_fn", "zeros"],
     ["gc", "hint", "stats", "tune"],
-    ["task", "cancelled", "check", "limit_alloc", "select", "set_threads", "stack_left", "threads"],
-    ["time", "cpu_ms", "mono_ns", "now_ms", "since_ms", "sleep_ms"],
+    [
+        "task",
+        "cancelled",
+        "check",
+        "cores_fast",
+        "cores_logical",
+        "cores_slow",
+        "limit_alloc",
+        "select",
+        "set_threads",
+        "spare",
+        "spare_threads",
+        "stack_left",
+        "threads",
+    ],
+    [
+        "time",
+        "cpu_ms",
+        "involuntary_switches",
+        "mono_ns",
+        "now_ms",
+        "since_ms",
+        "sleep_ms",
+        "voluntary_switches",
+    ],
     ["tz", "offset", "system"],
     ["ui", "clipboard_get", "clipboard_set", "key_code", "open"],
 ]
@@ -600,6 +624,11 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [text, Ty.Bytes, text],
             ret: self.fails_with("net.NetError", self.std_struct(net_response(f))),
         )
+    if key == "net.preconnect"
+        return StdSig(
+            params: [text, self.std_struct("net.Options")],
+            ret: self.fails_with("net.NetError", Ty.Unit),
+        )
     if key == "net.request" or key == "net.request_bytes"
         return StdSig(
             params: [text, text, self.std_struct("net.Options")],
@@ -716,6 +745,14 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # conc.par.18
     if key == "task.threads" or key == "task.stack_left"
         return StdSig(params: [], ret: Ty.Int)
+    # conc.par.28
+    if key == "task.cores_fast"
+        or key == "task.cores_slow"
+        or key == "task.cores_logical"
+        or key == "task.spare_threads"
+        return StdSig(params: [], ret: Ty.Int)
+    if key == "task.spare"
+        return StdSig(params: [Ty.Bool], ret: Ty.Unit)
     if key == "task.limit_alloc"
         return StdSig(params: [Ty.Int], ret: Ty.Unit)
     if key == "task.set_threads"
@@ -726,6 +763,8 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [Ty.Int], ret: Ty.Unit)
     if key == "time.mono_ns" or key == "time.cpu_ms"
         return StdSig(params: [], ret: Ty.Int)
+    if key == "time.voluntary_switches" or key == "time.involuntary_switches"
+        return StdSig(params: [], ret: Ty.Opt(Ty.Int))
     if key == "time.since_ms"
         return StdSig(params: [Ty.Int], ret: Ty.Int)
     if key == "os.signals"

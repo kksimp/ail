@@ -639,6 +639,23 @@ fn gpu_vec_ptr(tok int) int
         return 0
     gpu_msg(load64(global(GPU_ST)), tok, "contents", 0, 0, 0, 0)
 
+## The address of the first byte of `b` (std.gpu.54): `Device.upload` copies from it with one `memmove`, and
+## `Device.map_range` makes a buffer over the pages of an `fs.map` view there.
+fn gpu_vec_addr(b str) int
+    str_addr(b) + 16
+
+## The address of the first byte of `b` when `b` is a whole `fs.map` or `fs.map_shared` view (its head block's tag and
+## size, as `fs_unmap` checks them), else 0 (std.gpu.54): only a view's pages can back a no-copy buffer.
+fn gpu_vec_mapped(b str) int
+    data := str_addr(b) + 16
+    if target() == 3 or data % 16384 != 0
+        return 0
+    base := data - 16384
+    size := load64(base + 8)
+    if load64(base) != 4704375180457170481 or size <= 0 or size != load64(str_addr(b))
+        return 0
+    data
+
 ## Gives a device vector's buffer back to the pool.
 fn gpu_vec_free(tok int) int
     st := load64(global(GPU_ST))

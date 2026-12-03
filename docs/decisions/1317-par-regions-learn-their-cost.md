@@ -1,6 +1,6 @@
 # 1317. A parallel region times itself in order once it finishes fast on the pool, and stays in order while the pool would not repay
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 1458](1458-par-learn-line-25us.md) (the line is 25 us)
 - **Date:** 2026-11-28
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); asked for by the designer (top priority, make ail-llm fast in pure AIL, kksimp/ail#1598 item 7, 2026-11-28)
 - **Topic:** 11 — Concurrency

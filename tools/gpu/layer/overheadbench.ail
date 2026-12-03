@@ -1,0 +1,253 @@
+## Where a float-mode decode token loses time outside the weight reads (ADR 1456). Mac only.
+##
+## `./ail run tools/gpu/layer/overheadbench.ail gemv`: the half-activation products of a 1.5B layer, many back to back in one
+## command buffer, in the serial encoder (today), a concurrent encoder with a buffer barrier between dispatches, and a
+## concurrent one with none (timing only); each on distinct copies of the weights and on one matrix again and again.
+##
+## `./ail run tools/gpu/layer/overheadbench.ail token [POS [REPS]]`: a whole token (28 layers, half activations) at `POS` in
+## each option of `Decoder.step_with`, its median time, and whether its token and logits are those of options 0 (the plan before
+## ADR 1456).
+## With `AIL_GPU_CHUNK_TIMING=1` every step prints when each command buffer was committed, started and ended.
+## Shape: Qwen-style 1.5B (dim 1536, 12 heads, 2 KV heads, head 128, ffn 8960, vocab 151936, group 64); made-up weights.
+use std.gpu
+use std.gpu.decode
+use std.gpu.quant
+use std.gpu.token
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed * 2654435761 % 4294967296
+    for _i in 0..4096
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push((s / 65536 % 256).to_u8())
+    mut b := bytes.from_list(xs)
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+## `n` copies of the half-precision number with the bits `h`.
+fn halves(n int, h int) bytes
+    bytes.from_list([if i % 2 == 1 then (h / 256).to_u8() else (h % 256).to_u8() for i in 0..n * 2])
+
+struct Mat
+    w gpu.Buffer
+    sc gpu.Buffer
+    bi gpu.Buffer
+
+fn median(xs List[float]) float
+    xs.sorted()[xs.len() / 2]
+
+## `count` products of `rows` x `cols` back to back, over `copies` distinct matrices, in each encoding.
+fn bench_gemv(
+    dev gpu.Device,
+    name str,
+    rows int,
+    cols int,
+    rps int,
+    nsg int,
+    count int,
+    copies int,
+) ! gpu.GpuError
+    group := 64
+    gb := group / 2
+    groups := cols / group
+    rb := cols / 2
+    mut ms := List[Mat]()
+    for k in 0..copies
+        ms.push(Mat(
+            w: dev.upload(noise(rows * rb, k + 1))?,
+            sc: dev.upload(halves(rows * groups, 0x2800))?,
+            bi: dev.upload(halves(rows * groups, 0x9000))?,
+        ))
+    xb := dev.upload(halves(cols, 0x3a00))?
+    res := dev.buffer(4 * rows)?
+    out := dev.buffer(4 * rows)?
+    p := quant.gemv_entry_pipeline(dev, "gemv_u4h", rps, nsg, 1)?
+    mut jobs := List[gpu.Job]()
+    for r in 0..count
+        m := ms[r % copies]
+        jobs.push(quant.gemv_u4f_job_sized(
+            p,
+            m.w,
+            xb,
+            m.sc,
+            m.bi,
+            res,
+            out,
+            rows,
+            groups,
+            rb,
+            gb,
+            0,
+            false,
+            rps * nsg,
+            32 * nsg,
+        ))
+    mb := (rows * rb + 4 * rows * groups).to_float() / 1000000.0
+    mut line := "{name} x{count}, {copies} copies ({mb:.1} MB):"
+    for opts in [0, gpu.ENC_CONCURRENT, gpu.ENC_CONCURRENT + gpu.ENC_NO_BARRIER]
+        dev.run_chunks_with([jobs], opts)?
+        mut runs := List[float]()
+        for _t in 0..5
+            t0 := time.mono_ns()
+            dev.run_chunks_with([jobs], opts)?
+            runs.push((time.mono_ns() - t0).to_float() / 1000.0 / count.to_float())
+        line = "{line}  enc {opts} {median(runs):.1} us"
+    print(line)
+
+## `count` RMSNorms of 1536 numbers back to back (a small job: the fixed cost of a dispatch), in each encoding; the
+## alternate jobs write two buffers, so each reads what the one before it wrote.
+fn bench_small(dev gpu.Device, count int) ! gpu.GpuError
+    o := decode.open32(dev)?
+    a := token.upload_f32(dev, [1.0 for _i in 0..1536])?
+    b := token.upload_f32(dev, [1.0 for _i in 0..1536])?
+    w := token.upload_f32(dev, [1.0 for _i in 0..1536])?
+    jobs := [
+        if r % 2 == 0 then o.rms(
+            a,
+            w,
+            b,
+            1536,
+            0.000001.to_f32(),
+            0,
+        ) else o.rms(b, w, a, 1536, 0.000001.to_f32(), 0)
+        for r in 0..count
+    ]
+    mut line := "rms 1536 x{count}:"
+    for opts in [0, gpu.ENC_CONCURRENT, gpu.ENC_CONCURRENT + gpu.ENC_NO_BARRIER]
+        dev.run_chunks_with([jobs], opts)?
+        mut runs := List[float]()
+        for _t in 0..5
+            t0 := time.mono_ns()
+            dev.run_chunks_with([jobs], opts)?
+            runs.push((time.mono_ns() - t0).to_float() / 1000.0 / count.to_float())
+        line = "{line}  enc {opts} {median(runs):.1} us"
+    print(line)
+
+fn mat(dev gpu.Device, rows int, cols int, group int, seed int) token.QMat ! gpu.GpuError
+    p := token.QPart(
+        rows: rows,
+        w: noise(rows * cols / 2, seed),
+        # scale 2^-9 and bias -7.5 scale: weights centred on zero within +-0.015, so the activations stay finite in half precision
+        sc: halves(rows * cols / group, 0x1800),
+        bi: halves(rows * cols / group, 0xA380),
+        bias: [],
+    )
+    token.upload_qmat(dev, cols, [p])?
+
+fn cfg() token.TokenCfg
+    token.TokenCfg(
+        dim: 1536,
+        nh: 12,
+        nkv: 2,
+        hd: 128,
+        ffn: 8960,
+        layers: 28,
+        vocab: 151936,
+        group: 64,
+        maxn: 1024,
+        planes: -1,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 1000000.0,
+        mid: 7.5,
+    )
+
+fn input(i int, dim int) List[float]
+    [((i * 7 + k * 13) % 17).to_float() / 8.0 - 1.0 for k in 0..dim]
+
+fn bench_token(dev gpu.Device, pos int, reps int) ! gpu.GpuError
+    c := cfg()
+    mut ls := List[token.TokenLayer]()
+    w := c.nkv * c.hd
+    ones := |n int| token.upload_f32(dev, [1.0 for _i in 0..n])
+    for l in 0..c.layers
+        ls.push(token.TokenLayer(
+            qkv: mat(dev, c.dim + 2 * w, c.dim, c.group, 10 * l + 1)?,
+            o: mat(dev, c.dim, c.dim, c.group, 10 * l + 2)?,
+            gu: mat(dev, 2 * c.ffn, c.dim, c.group, 10 * l + 3)?,
+            down: mat(dev, c.dim, c.ffn, c.group, 10 * l + 4)?,
+            ln1: ones(c.dim)?,
+            ln2: ones(c.dim)?,
+        ))
+    d := token.open_decoder(dev, c, ls, ones(c.dim)?, mat(dev, c.vocab, c.dim, c.group, 99)?)?
+    for p in 0..pos
+        d.step(input(p, c.dim), p)?
+    x := input(pos, c.dim)
+    base_tok := d.step_with(x, pos, 0)?
+    base := d.read_logits()?
+    split := token.STEP_SPLIT_FIRST
+    con := gpu.ENC_CONCURRENT
+    mut big := 0.0
+    for v in base
+        if v.abs() > big
+            big = v.abs()
+    print("position {pos}, {reps} steps each, half activations; reference token {base_tok}, max |logit| {big:.3e}")
+    spin := gpu.ENC_SPIN
+    bigc := token.STEP_BIG_CHUNKS
+    all := [
+        0,
+        token.STEP_DEFAULT,
+        split + spin,
+        bigc + spin,
+        bigc + spin + split,
+        bigc + split,
+        token.STEP_DEFAULT + split,
+        token.STEP_DEFAULT - token.STEP_ATTN1,
+        token.STEP_DEFAULT - token.STEP_ARGMAX,
+        token.STEP_DEFAULT - token.STEP_STREAM,
+        token.STEP_DEFAULT - token.STEP_AHEAD,
+        token.STEP_DEFAULT - token.STEP_ATTN2,
+        token.STEP_DEFAULT - token.STEP_AHEAD - token.STEP_ATTN2,
+        con + gpu.ENC_NO_BARRIER,
+    ]
+    # Checks first, one step each; then the timing in rounds, every option once a round, so a change of load during the run
+    # falls on every option alike.
+    for opts in all
+        t := d.step_with(x, pos, opts)?
+        lg := d.read_logits()?
+        mut differ := 0
+        mut nan := 0
+        mut worst := 0.0
+        for i in 0..lg.len()
+            if lg[i] != lg[i]
+                nan += 1
+            if lg[i] != base[i] and not (lg[i] != lg[i] and base[i] != base[i])
+                differ += 1
+            if (lg[i] - base[i]).abs() > worst
+                worst = (lg[i] - base[i]).abs()
+        verdict := if differ == 0
+            and t == base_tok then "same bits" else "DIFFERS ({differ} logits, max error / max |logit| {worst / big:.2e})"
+        print("check opts {opts}: token {t}  {verdict}, {nan} NaN logits")
+    mut runs := [List[float]() for _o in all]
+    for _r in 0..reps
+        for k in 0..all.len()
+            t0 := time.mono_ns()
+            d.step_with(x, pos, all[k])?
+            runs[k].push((time.mono_ns() - t0).to_float() / 1000000.0)
+    for k in 0..all.len()
+        rs := runs[k].sorted()
+        print("opts {all[k]}: median {median(rs):.2} ms, min {rs[0]:.2}, quarter {rs[rs.len() / 4]:.2}")
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    dev := gpu.open() else
+        print("no metal")
+        return
+    print("device {dev.name()}")
+    what := if args.len() > 0 then args[0] else "token"
+    if what == "gemv"
+        bench_small(dev, 48)?
+        bench_small(dev, 336)?
+        bench_gemv(dev, "qkv", 2048, 1536, 4, 4, 48, 24)?
+        bench_gemv(dev, "qkv", 2048, 1536, 4, 4, 48, 1)?
+        bench_gemv(dev, "o", 1536, 1536, 4, 4, 48, 24)?
+        bench_gemv(dev, "gate+up", 17920, 1536, 4, 4, 12, 6)?
+        bench_gemv(dev, "gate+up", 17920, 1536, 4, 4, 12, 1)?
+        bench_gemv(dev, "down", 1536, 8960, 2, 4, 24, 12)?
+        bench_gemv(dev, "down", 1536, 8960, 2, 4, 24, 1)?
+        return
+    pos := if args.len() > 1 then args[1].to_int() else 255 else 255
+    reps := if args.len() > 2 then args[2].to_int() else 25 else 25
+    bench_token(dev, pos, reps)?

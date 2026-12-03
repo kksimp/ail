@@ -119,6 +119,10 @@ struct Dec
     coef List[u16]
     # sample planes: (bw * ss) x (bh * ss) bytes per component
     plane List[u8]
+    # sizes of coef and plane, which are allocated at the first scan, not at the frame header (info reads no scan)
+    coef_n int
+    plane_n int
+    planes bool
     blk List[int]
     wpos List[int]
     nac int
@@ -255,6 +259,7 @@ fn Dec.read(mut self, header_only bool) ! JpegError
         if p >= n
             if self.frame and not header_only and self.past == 0 and self.complete()
                 # a missing end-of-image marker after whole scans is tolerated
+                self.alloc()
                 return
             return bad(Truncated, "the file ends before the end-of-image marker")
         m := d[p].to_int()
@@ -294,6 +299,7 @@ fn Dec.read(mut self, header_only bool) ! JpegError
                 return bad(Corrupt, "a scan before the frame header")
             if header_only
                 return
+            self.alloc()
             self.pos = end
             self.scan(seg, end)?
             p = self.pos
@@ -309,6 +315,7 @@ fn Dec.read(mut self, header_only bool) ! JpegError
         return bad(Corrupt, "no frame header")
     if header_only
         return
+    self.alloc()
     if self.past > 0
         return bad(Truncated, "the image data ends early")
 
@@ -465,9 +472,17 @@ fn Dec.sof(mut self, seg int, end int, progressive bool) ! JpegError
         poff += c.bw * c.bh * ss * ss
         self.comps[i] = c
     self.frame = true
-    if progressive
-        self.coef = [(32768).to_u16() for _ in 0..coff]
-    self.plane = bytes.zeros(poff).to_list()
+    self.coef_n = coff
+    self.plane_n = poff
+
+## Allocates the coefficient and sample buffers sized by the frame header, once, before the first scan.
+fn Dec.alloc(mut self)
+    if self.planes
+        return
+    self.planes = true
+    if self.prog
+        self.coef = [(32768).to_u16() for _ in 0..self.coef_n]
+    self.plane = bytes.zeros(self.plane_n).to_list()
 
 ## Reads the orientation tag (0x0112) from the first IFD of an EXIF block.
 fn Dec.exif(mut self, t int, end int)

@@ -133,10 +133,12 @@ static inline void layer32_pack_group(
 // thread writes its own digits. Measured on an M2, a GPU thread that walks a group alone costs more than the whole
 // group at once; only the sums the CPU's order fixes are left to one thread. The numbers are those of
 // layer32_pack_group; the digits go to a buffer a plane (`x0`, `x1`, `x2`: `block_i8` of one lane, the layout the fused
-// products of fused32.h read), one byte an input, a group's even inputs before its odd ones. `planes` 1 writes `x0` only.
+// products of fused32.h read), one byte an input, a group's even inputs before its odd ones. `planes` 1 writes `x0` only and also `cx[g] = mid * (xs[g] - sx[g] * float(sum of the group's digits))` (std.gpu.44): what the digits' rounding took
+// from the group, given back at the middle weight `mid` (7.5 for 4-bit MLX), the correction of mode 1 of `fold32_term`.
 #define LAYER32_PACK_TG(V) \
     threadgroup float tv[LAYER32_GROUP_MAX]; \
     threadgroup float tinv[1]; \
+    threadgroup int txi[LAYER32_GROUP_MAX]; \
     int gi = int(gid); \
     int j = int(lid); \
     float mine = (V); \
@@ -166,6 +168,7 @@ static inline void layer32_pack_group(
         float d = y - float(xi); \
         if (d >= 0.5f) xi = xi + 1; \
         else if (d <= -0.5f) xi = xi - 1; \
+        txi[j] = xi; \
         int c = gi * group + (j % 2) * (group / 2) + j / 2; \
         int d0 = ((xi + 128) & 255) - 128; \
         x0[c] = uchar(d0 & 255); \
@@ -175,6 +178,14 @@ static inline void layer32_pack_group(
             int d2 = (r1 - d1) >> 8; \
             x1[c] = uchar(d1 & 255); \
             x2[c] = uchar(d2 & 255); \
+        } \
+    } \
+    if (planes == 1) { \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        if (j == 0) { \
+            int si = 0; \
+            for (int t = 0; t < group; t++) si += txi[t]; \
+            cx[gi] = as_type<float>(mid_bits) * (xs[gi] - sx[gi] * float(si)); \
         } \
     }
 
@@ -189,12 +200,14 @@ kernel void rms_pack_f32(
     device uchar *x2 [[buffer(4)]],
     device float *sx [[buffer(5)]],
     device float *xs [[buffer(6)]],
-    constant int &n [[buffer(7)]],
-    constant int &eps_bits [[buffer(8)]],
-    constant int &mode [[buffer(9)]],
-    constant int &group [[buffer(10)]],
-    constant int &lim [[buffer(11)]],
-    constant int &planes [[buffer(12)]],
+    device float *cx [[buffer(7)]],
+    constant int &n [[buffer(8)]],
+    constant int &eps_bits [[buffer(9)]],
+    constant int &mode [[buffer(10)]],
+    constant int &group [[buffer(11)]],
+    constant int &lim [[buffer(12)]],
+    constant int &planes [[buffer(13)]],
+    constant int &mid_bits [[buffer(14)]],
     OPS_ARGS)
 {
     threadgroup float sq[4096];
@@ -211,10 +224,12 @@ kernel void swiglu_pack_f32(
     device uchar *x2 [[buffer(3)]],
     device float *sx [[buffer(4)]],
     device float *xs [[buffer(5)]],
-    constant int &n [[buffer(6)]],
-    constant int &group [[buffer(7)]],
-    constant int &lim [[buffer(8)]],
-    constant int &planes [[buffer(9)]],
+    device float *cx [[buffer(6)]],
+    constant int &n [[buffer(7)]],
+    constant int &group [[buffer(8)]],
+    constant int &lim [[buffer(9)]],
+    constant int &planes [[buffer(10)]],
+    constant int &mid_bits [[buffer(11)]],
     OPS_ARGS)
 {
     float g0 = gu[i];
@@ -241,12 +256,14 @@ kernel void attn_sum_pack_f32(
     device uchar *x2 [[buffer(3)]],
     device float *sx [[buffer(4)]],
     device float *xs [[buffer(5)]],
-    constant int &n [[buffer(6)]],
-    constant int &hd [[buffer(7)]],
-    constant int &maxn [[buffer(8)]],
-    constant int &group [[buffer(9)]],
-    constant int &lim [[buffer(10)]],
-    constant int &planes [[buffer(11)]],
+    device float *cx [[buffer(6)]],
+    constant int &n [[buffer(7)]],
+    constant int &hd [[buffer(8)]],
+    constant int &maxn [[buffer(9)]],
+    constant int &group [[buffer(10)]],
+    constant int &lim [[buffer(11)]],
+    constant int &planes [[buffer(12)]],
+    constant int &mid_bits [[buffer(13)]],
     OPS_ARGS)
 {
     LAYER32_PACK_TG(layer32_attn_sum(sc, int(i), n, hd, maxn))
@@ -297,19 +314,19 @@ kernel void fold_rows_f32(
 // rotated key and the value go to position `pos` of the caches as halves; the k and v in `qkv` are left as they were.
 // Thread i is pair i % (hd / 2) of head i / (hd / 2); heads 0 .. nh are q's, the nkv after them the keys'. With
 // `has_bias`, `bias[r]` is first added to every number read (`add_f32` of the product's bias), and q is stored with it.
-kernel void rope_qkv_f32(
-    device float *qkv [[buffer(0)]],
-    device const float *cs [[buffer(1)]],
-    device const float *sn [[buffer(2)]],
-    device ushort *kc [[buffer(3)]],
-    device ushort *vc [[buffer(4)]],
-    device const float *bias [[buffer(5)]],
-    constant int &hd [[buffer(6)]],
-    constant int &pos [[buffer(7)]],
-    constant int &nh [[buffer(8)]],
-    constant int &w [[buffer(9)]],
-    constant int &has_bias [[buffer(10)]],
-    OPS_ARGS)
+static inline void rope_qkv_body(
+    device float *qkv,
+    device const float *cs,
+    device const float *sn,
+    device ushort *kc,
+    device ushort *vc,
+    device const float *bias,
+    int hd,
+    int pos,
+    int nh,
+    int w,
+    int has_bias,
+    uint i)
 {
     int half_ = hd / 2;
     int h = int(i) / half_;
@@ -339,6 +356,42 @@ kernel void rope_qkv_f32(
         vc[pos * w + kb + j] = as_type<ushort>(half(v0));
         vc[pos * w + kb + j + half_] = as_type<ushort>(half(v1));
     }
+}
+
+kernel void rope_qkv_f32(
+    device float *qkv [[buffer(0)]],
+    device const float *cs [[buffer(1)]],
+    device const float *sn [[buffer(2)]],
+    device ushort *kc [[buffer(3)]],
+    device ushort *vc [[buffer(4)]],
+    device const float *bias [[buffer(5)]],
+    constant int &hd [[buffer(6)]],
+    constant int &pos [[buffer(7)]],
+    constant int &nh [[buffer(8)]],
+    constant int &w [[buffer(9)]],
+    constant int &has_bias [[buffer(10)]],
+    OPS_ARGS)
+{
+    rope_qkv_body(qkv, cs, sn, kc, vc, bias, hd, pos, nh, w, has_bias, i);
+}
+
+// `rope_qkv_f32` with the position read from `posb[0]` (std.gpu.50, ADR 1460): a token's command buffer that does not depend
+// on its position, so the next one can be encoded while this one runs.
+kernel void rope_qkv_pf32(
+    device float *qkv [[buffer(0)]],
+    device const float *cs [[buffer(1)]],
+    device const float *sn [[buffer(2)]],
+    device ushort *kc [[buffer(3)]],
+    device ushort *vc [[buffer(4)]],
+    device const float *bias [[buffer(5)]],
+    device const int *posb [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &nh [[buffer(8)]],
+    constant int &w [[buffer(9)]],
+    constant int &has_bias [[buffer(10)]],
+    OPS_ARGS)
+{
+    rope_qkv_body(qkv, cs, sn, kc, vc, bias, hd, posb[0], nh, w, has_bias, i);
 }
 
 // `attn_softmax_f32` of ops32.h with the sum of the weights in the 16-lane order of `dot32` (std.gpu.21): the sum is
@@ -467,6 +520,7 @@ static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, 
     }
     return total;
 }
+#endif  // __METAL_VERSION__ (the product macro below is plain code; tools/gpu/test_product32.cpp instantiates it)
 
 // A one-token product with its fold (std.gpu.21): `fold_u4i8` of fused32.h for one lane, with the layout of the threads
 // a choice of the caller. A threadgroup is `rpt` rows of `tpr` threads: thread `lid` is thread `lid % tpr` of row
@@ -479,6 +533,8 @@ static inline int3 layer32_u4i8x3(device const uint *wp, device const uint *xa, 
 // With `rounds` a thread does one group of each round of `tpr` groups, and the row's first thread adds a round's terms
 // before the next (the layout of `fold_u4i8`, which is the faster one for a row of many groups); the memory is then
 // `rpt * tpr` terms.
+// Without rounds and with `tpr` a power of two from 4 up to `groups`, the threads of a row add the terms together: each sums an aligned
+// subtree of the padded tree (`e32_subtree_tg`), then the row's first thread adds the `tpr` partial sums: the same tree, the same bits.
 // With `tpr` 1 and no rounds a thread does its whole row and adds the terms as it makes them: nothing is shared and
 // there is no barrier, whatever `rpt` is (the threadgroup is then only a way to fill the GPU's groups of 32 threads).
 // Buffer 10 is `res`: with `has_res` the output is `res[row] + sum` (`add_f32` of the residual), else it is not read.
@@ -529,6 +585,11 @@ kernel void NAME(                                                               
     bool alone = tpr == 1 && rounds == 0;                                                                               \
     E32Acc acc;                                                                                                         \
     e32_acc_init(acc);                                                                                                  \
+    int cp = 4;                                                                                                         \
+    while (cp < groups) cp *= 2;                                                                                        \
+    bool coop = rounds == 0 && xp == 0 && tpr >= 4 && (tpr & (tpr - 1)) == 0 && groups >= tpr && cp >= tpr;            \
+    int csz = cp / tpr;                                                                                                 \
+    float coop_total = 0.0f;                                                                                            \
     for (int r = 0; r < nr; r++) {                                                                                      \
         int base = r * span;                                                                                            \
         int lim = base + span < groups ? base + span : groups;                                                          \
@@ -561,6 +622,19 @@ kernel void NAME(                                                               
         if (alone)                                                                                                      \
             break;                                                                                                      \
         threadgroup_barrier(mem_flags::mem_threadgroup);                                                                \
+        if (coop) {                                                                                                     \
+            float part = live ? e32_subtree_tg(terms + rl * span, t * csz, csz, groups) : 0.0f;                         \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+            if (live) terms[rl * span + t] = part;                                                                      \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+            if (t == 0 && live) {                                                                                       \
+                E32Acc a2;                                                                                              \
+                e32_acc_init(a2);                                                                                       \
+                for (int k = 0; k < tpr; k++) e32_acc_push(a2, terms[rl * span + k]);                                   \
+                coop_total = e32_acc_top(a2);                                                                           \
+            }                                                                                                           \
+            break;                                                                                                      \
+        }                                                                                                               \
         if (t == 0 && live) {                                                                                           \
             int cnt = xp == 1 ? 1 : lim - base;                                                                         \
             for (int k = 0; k < cnt; k++)                                                                               \
@@ -570,10 +644,11 @@ kernel void NAME(                                                               
             threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
     }                                                                                                                   \
     if (t == 0 && live) {                                                                                               \
-        float total = e32_acc_done(acc);                                                                                \
+        float total = coop ? coop_total : e32_acc_done(acc);                                                            \
         out[row] = has_res != 0 ? res[row] + total : total;                                                             \
     }                                                                                                                   \
 }
+#ifdef __METAL_VERSION__
 LAYER32_PRODUCT(product_u4i8_f32_c32, 32)
 LAYER32_PRODUCT(product_u4i8_f32_c64, 64)
 LAYER32_PRODUCT(product_u4i8_f32_c128, 128)

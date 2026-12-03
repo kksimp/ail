@@ -1,0 +1,58 @@
+## Test driver for the ARM64 encoders of the fused `rows_u4i8` kernels (`compiler/a64/asm_rows4.ail`, type.bytes.32), run by
+## the `asm` gate suite (tools/gate/asm.ail). Prints `intent|bytes` per case; the harness checks each against llvm-mc.
+
+use a64.asm
+
+fn emit(text str, a asm.Asm)
+    mut s := ""
+    for b in a.code
+        s = "{s} {b}"
+    print("{text}|{s}")
+
+fn main()
+    for k in 0..40
+        d := k % 32
+        n := (k * 7 + 3) % 32
+        m := (k * 11 + 5) % 32
+        x := (k * 5 + 1) % 31
+        off := 16 * ((k * 13) % 127 - 64)
+        sh := (k * 3) % 32
+        mut fa := asm.new_asm()
+        fa.vfrinta2d(d, n)
+        emit("frinta v{d}.2d, v{n}.2d", fa)
+        mut fm := asm.new_asm()
+        fm.fmax_d(d, n, m)
+        emit("fmax d{d}, d{n}, d{m}", fm)
+        mut a := asm.new_asm()
+        a.ldp_q(d, m, x, off)
+        emit("ldp q{d}, q{m}, [x{x}, #{off}]", a)
+        mut b := asm.new_asm()
+        b.stp_q(d, m, x, off)
+        emit("stp q{d}, q{m}, [x{x}, #{off}]", b)
+        mut c := asm.new_asm()
+        c.ldp_q_post(d, m, x, off)
+        emit("ldp q{d}, q{m}, [x{x}], #{off}", c)
+        mut e := asm.new_asm()
+        e.ld1r2d_post(d, x)
+        emit("ld1r \{ v{d}.2d }, [x{x}], #8", e)
+        mut f := asm.new_asm()
+        f.vtrn1_4s(d, n, m)
+        emit("trn1 v{d}.4s, v{n}.4s, v{m}.4s", f)
+        mut g := asm.new_asm()
+        g.vtrn2_4s(d, n, m)
+        emit("trn2 v{d}.4s, v{n}.4s, v{m}.4s", g)
+        mut h := asm.new_asm()
+        h.vsshll2d(d, n, sh)
+        emit("sshll v{d}.2d, v{n}.2s, #{sh}", h)
+        mut i := asm.new_asm()
+        i.vsshll2d_hi(d, n, sh)
+        emit("sshll2 v{d}.2d, v{n}.4s, #{sh}", i)
+        mut j := asm.new_asm()
+        j.vscvtf2d(d, n)
+        emit("scvtf v{d}.2d, v{n}.2d", j)
+        mut l := asm.new_asm()
+        l.vdup_hi(d, n)
+        emit("dup v{d}.2d, v{n}.d[1]", l)
+        mut fp := asm.new_asm()
+        fp.vfaddp_2d(d, n, m)
+        emit("faddp v{d}.2d, v{n}.2d, v{m}.2d", fp)

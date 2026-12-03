@@ -89,6 +89,7 @@ struct Planes32
     x2 gpu.Buffer
     sx gpu.Buffer
     xs gpu.Buffer
+    cx gpu.Buffer
 
 fn Planes32.make(dev gpu.Device, cols int, groups int) Planes32 ! gpu.GpuError
     Planes32(
@@ -97,6 +98,7 @@ fn Planes32.make(dev gpu.Device, cols int, groups int) Planes32 ! gpu.GpuError
         x2: dev.buffer(cols)?,
         sx: dev.buffer(4 * groups)?,
         xs: dev.buffer(4 * groups)?,
+        cx: dev.buffer(4 * groups)?,
     )
 
 ## The planes of `o` hold the digits of `self.xt` (4 lanes: plane p of column c is byte (c / 4) * 16 + c % 4 + 4 * p).
@@ -251,7 +253,7 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.Gp
                 (32, 4),
                 (groups, 1),
                 (groups, 3),
-                (groups, 12),
+                (groups, 9),
                 (1, 32),
             ]
                 tpr, rpt := lay
@@ -295,6 +297,57 @@ fn check_product(dev gpu.Device, k32 layer.Kernels32, o32 decode.Ops32) ! gpu.Gp
                     got.read_f32(rows) == sumb.read_f32(rows),
                     "product with a residual differs: {groups} groups, mode {mode}, {tpr} threads a row",
                 )
+            # std.gpu.21: the SIMD-group product gives the same bits
+            for sg in [1, 2, 4]
+                dev.run_all([k32.product_simd(
+                    gbufs,
+                    rows,
+                    groups,
+                    mode,
+                    groups * gb,
+                    gb,
+                    fs,
+                    sg,
+                    got,
+                    false,
+                )])?
+                assert(
+                    got.read_f32(rows) == want.read_f32(rows),
+                    "product_simd differs: {groups} groups, mode {mode}, {sg} SIMD groups",
+                )
+
+## `Prefill32.argmax_part` over slices of the vocabulary and `argmax_merge`: the first largest of every token's whole row
+## (std.gpu.51).
+fn check_argmax_slices(dev gpu.Device) ! gpu.GpuError
+    pf := layer.open_prefill(dev)?
+    ntok := 3
+    rn := 300
+    for ns in [1, 2, 3]
+        xs := vals(ntok * rn * ns, 5.0, 13)
+        cand := dev.buffer(8 * ntok * ns)?
+        out := dev.buffer(4 * ntok)?
+        mut jobs := List[gpu.Job]()
+        mut parts := List[gpu.Buffer]()
+        for sl in 0..ns
+            pb := dev.buffer(4 * ntok * rn)?
+            pb.write_f32([
+                xs[(t * ns + sl) * rn + j].to_f32().to_float()
+                for t in 0..ntok
+                for j in 0..rn
+            ])
+            parts.push(pb)
+        for sl in 0..ns
+            jobs.push(pf.argmax_part(parts[sl], cand, rn, sl * rn, sl, ns, ntok))
+        jobs.push(pf.argmax_merge(cand, out, ns, ntok))
+        dev.run_all(jobs)?
+        mut want := List[int]()
+        for t in 0..ntok
+            mut best := 0
+            for k in 1..ns * rn
+                if xs[(t * ns + k / rn) * rn + k % rn].to_f32() > xs[(t * ns + best / rn) * rn + best % rn].to_f32()
+                    best = k
+            want.push(best)
+        assert(out.read_i32(ntok) == want, "argmax over {ns} slices differs")
 
 ## `Kernels32.attn_softmax16`: the weights of each head, their sum the tree of the `exp32` values (std.gpu.43).
 fn check_softmax16(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
@@ -323,6 +376,10 @@ fn check_softmax16(dev gpu.Device, k32 layer.Kernels32) ! gpu.GpuError
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
+        print("gpu layer ok")
+        return
+    # Metal only: a Vulkan device (Linux, Windows) stops here too
+    if dev.vulkan()
         print("gpu layer ok")
         return
     lk := layer.open(dev)?
@@ -406,7 +463,22 @@ fn main() ! gpu.GpuError
     dev.run_all([
         o32.rms(xr, wr, yr, fcols, eps, 0),
         k32.pack(yr, a1.xt, a1.sx, a1.xs, fcols, fgroup),
-        k32.rms_pack(xr, wr, a2.x0, a2.x1, a2.x2, a2.sx, a2.xs, fcols, eps, 0, fgroup, 3),
+        k32.rms_pack(
+            xr,
+            wr,
+            a2.x0,
+            a2.x1,
+            a2.x2,
+            a2.sx,
+            a2.xs,
+            a2.cx,
+            fcols,
+            eps,
+            0,
+            fgroup,
+            3,
+            7.5.to_f32(),
+        ),
     ])?
     a1.same(a2, fcols, fgroups, "rms_pack")
     gub := dev.buffer(4 * 2 * fcols)?
@@ -416,18 +488,55 @@ fn main() ! gpu.GpuError
     dev.run_all([
         k32.swiglu_at(gub, yr, fcols),
         k32.pack(yr, b1.xt, b1.sx, b1.xs, fcols, fgroup),
-        k32.swiglu_pack(gub, b2.x0, b2.x1, b2.x2, b2.sx, b2.xs, fcols, fgroup, 3),
+        k32.swiglu_pack(
+            gub,
+            b2.x0,
+            b2.x1,
+            b2.x2,
+            b2.sx,
+            b2.xs,
+            b2.cx,
+            fcols,
+            fgroup,
+            3,
+            7.5.to_f32(),
+        ),
     ])?
     b1.same(b2, fcols, fgroups, "swiglu_pack")
     # one digit: every byte of a group is a digit from -127 to 127, and the largest magnitude is 127
     c1 := Planes32.make(dev, fcols, fgroups)?
-    dev.run_all([k32.swiglu_pack(gub, c1.x0, c1.x0, c1.x0, c1.sx, c1.xs, fcols, fgroup, 1)])?
+    dev.run_all([k32.swiglu_pack(
+        gub,
+        c1.x0,
+        c1.x0,
+        c1.x0,
+        c1.sx,
+        c1.xs,
+        c1.cx,
+        fcols,
+        fgroup,
+        1,
+        7.5.to_f32(),
+    )])?
     one_digit := buf_bytes(c1.x0, fcols)
     mut top := 0
     for i in 0..fgroup
         d := one_digit.i8(i).abs()
         top = top.max(d)
     assert(top == 127, "one-digit packing: the largest digit is {top}")
+    # the rounding correction (std.gpu.44): cx[g] = mid * (xs[g] - sx[g] * the group's digit sum), in f32
+    c_sx := c1.sx.read_f32(fgroups)
+    c_xs := c1.xs.read_f32(fgroups)
+    c_cx := c1.cx.read_f32(fgroups)
+    for g in 0..fgroups
+        mut si := 0
+        for j in 0..fgroup
+            si += one_digit.i8(g * fgroup + j)
+        want := 7.5.to_f32() * (c_xs[g].to_f32() - c_sx[g].to_f32() * si.to_f32())
+        assert(
+            c_cx[g].to_f32() == want,
+            "one-digit packing: the correction of group {g} is {c_cx[g]}, not {want}",
+        )
     frows := 3
     sums := dev.buffer(4 * frows * fgroups * 4)?
     sums.write_i32([
@@ -487,12 +596,14 @@ fn main() ! gpu.GpuError
         d2.x2,
         d2.sx,
         d2.xs,
+        d2.cx,
         apos,
         ah,
         ahd,
         apos,
         32,
         3,
+        7.5.to_f32(),
     )
     dev.run_all(fused)?
     d1.same(d2, ah * ahd, 2, "attn_sum_pack")
@@ -502,7 +613,22 @@ fn main() ! gpu.GpuError
     dev.run_all([
         o32.rms(xr, wr, yr, fcols, eps, 1),
         k32.pack(yr, a3.xt, a3.sx, a3.xs, fcols, fgroup),
-        k32.rms_pack(xr, wr, a4.x0, a4.x1, a4.x2, a4.sx, a4.xs, fcols, eps, 1, fgroup, 3),
+        k32.rms_pack(
+            xr,
+            wr,
+            a4.x0,
+            a4.x1,
+            a4.x2,
+            a4.sx,
+            a4.xs,
+            a4.cx,
+            fcols,
+            eps,
+            1,
+            fgroup,
+            3,
+            7.5.to_f32(),
+        ),
     ])?
     a3.same(a4, fcols, fgroups, "rms_pack mode 1")
     # rope_qkv: q rotated in place, the rotated key and the value appended as halves
@@ -593,6 +719,7 @@ fn main() ! gpu.GpuError
             check16(dev, lk, q, ks.concat(k), vs.concat(v), n, heads, nkv, hd)?
     check_softmax16(dev, k32)?
     check_product(dev, k32, o32)?
+    check_argmax_slices(dev)?
     assert(
         layer.product_slot(24) == 0 and layer.product_slot(33) == 1 and layer.product_slot(512) == 4,
         "product_slot",

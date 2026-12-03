@@ -1,0 +1,83 @@
+## `rows_q6_k` for tokens in lanes with one plane (`cx` given) where the dot product instructions are (`dp_ok`: ARM64
+## `sdot`, x86-64 AVX-VNNI or AVX512-VNNI) (type.bytes.54): the block sums and the
+## fold of `vec_fold_q6kk` in one pass, the sums never stored. A chunk of rows at a time, super-block by super-block; each
+## row's `tw` sums live in `out` between super-blocks, so each token's terms are added in the order of the definition
+## (`acc = acc + s * (sx * v + cx)`, `s = d * scale`, group after group, every multiply and add rounded on its own) and the
+## bits are those of `rows_q6kk`'s two-pass path. Assembled on ARM64 and x86-64 (compiler/a64/kernels_rq6k.ail,
+## compiler/x64/kernels_rq6k.ail); this body is their definition.
+
+## The rows of a call of `vec_rq6k`: their `tw` sums stay in the first level of cache.
+RQ6K_ROWS := 32
+
+## The words of `blk`: 0 the weights of the chunk's first row, 8 `nb`, 16 the rows, 24 the activations (`block_i8` over `tw`
+## lanes), 32 `sx` and 40 `cx` (`tw` doubles a group, token `j` of group `h` at `8 * (h * tw + j)`), 48 the sums out (`tw`
+## doubles a row, added to), 56 `tw` (4, 8 or 16). Every one of the `tw` lanes is folded.
+fn vec_rq6k(blk int)
+    w := load64(blk)
+    nb := load64(blk + 8)
+    rows := load64(blk + 16)
+    x := load64(blk + 24)
+    sx := load64(blk + 32)
+    cx := load64(blk + 40)
+    out := load64(blk + 48)
+    tw := load64(blk + 56)
+    v := alloc_raw(128, KIND_ATOMIC)
+    for b in 0..nb
+        for r in 0..rows
+            bp := w + 210 * nb * r + 210 * b
+            d := rows_f16(bp + 208)
+            o := out + 8 * tw * r
+            for j in 0..tw
+                bk_block(3, bp, x, tw, j, 256 * b, v, 1)
+                mut acc := loadf(o + 8 * j)
+                for g in 0..16
+                    s := d * bq_i8(bp + 192 + g).to_float()
+                    at := 8 * ((16 * b + g) * tw + j)
+                    acc = acc + s * (loadf(sx + at) * load64(v + 8 * g).to_float() + loadf(cx + at))
+                storef(o + 8 * j, acc)
+
+## `vec_rq6k` with AVX512-VNNI (x86-64; the kernel is `vec_rq6k`'s with EVEX encodings).
+fn vec_rq6k_dz(blk int)
+    vec_rq6k(blk)
+
+## `rows_q6kk`'s one-plane form for `k` tokens in `tw` lanes (4 to 16) by `vec_rq6k`: rows `r0..r1` of `w` from `wp`,
+## `(r1 - r0) * k` floats at the end of `ys` (room made by the caller), the token the faster index. `sx` and `cx` (lists' data,
+## `k` a group) are padded to `tw` when `k` is less.
+fn rows_q6kf(ys List[float], wp int, xt str, sx int, cx int, nb int, k int, tw int, r0 int, r1 int)
+    groups := 16 * nb
+    direct := k == tw
+    pad := list_news(if direct then 1 else 2 * tw * groups + RQ6K_ROWS * tw)
+    pp := load64(list_addr(pad) + 16)
+    blk := alloc_raw(64, KIND_ATOMIC)
+    store64(blk + 8, nb)
+    store64(blk + 24, str_addr(xt) + 16)
+    store64(blk + 32, sx)
+    store64(blk + 40, cx)
+    store64(blk + 56, tw)
+    sc := pp + 16 * tw * groups
+    if not direct
+        rows_pad(sx, pp, groups, k, tw)
+        rows_pad(cx, pp + 8 * tw * groups, groups, k, tw)
+        store64(blk + 32, pp)
+        store64(blk + 40, pp + 8 * tw * groups)
+    yq := list_addr(ys)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + RQ6K_ROWS)
+        yo := load64(yq + 16) + 8 * load64(yq)
+        o := if direct then yo else sc
+        for i in 0..(b - a) * tw
+            storef(o + 8 * i, 0.0)
+        store64(blk, wp + 210 * nb * a)
+        store64(blk + 16, b - a)
+        store64(blk + 48, o)
+        if dp_z()
+            vec_rq6k_dz(blk)
+        else
+            vec_rq6k(blk)
+        if not direct
+            for r in 0..b - a
+                for j in 0..k
+                    storef(yo + 8 * (r * k + j), loadf(sc + 8 * (r * tw + j)))
+        store64(yq, load64(yq) + (b - a) * k)
+        a = b

@@ -201,6 +201,8 @@ struct Lower
     map_memo MapMemo
     ## Which structs lists keep in place (native.flat.1, lower_flat.ail).
     flat FlatState
+    ## The structs whose `bool` fields are packed (lower_layout.ail).
+    lay LayoutState
 
 ## The primitives of the runtime (native-abi.md §6), with their result types.
 PRIMS := {
@@ -219,6 +221,7 @@ PRIMS := {
     "list_at": "list",
     "str_at": "str",
     "float_bits": "int",
+    "mulhi_u64": "int",
     "bits_float": "float",
     "f32_round": "float",
     "target": "int",
@@ -273,6 +276,47 @@ fn lower_round(
     lazy int,
     pooled Set[str],
     flat0 FlatState,
+) FlatRound ! Problems
+    # The lowering's own state (the `Lower`, its copy of the sources and of every function) ends with
+    # `lower_unoptimized`, so the passes below run without it: it was about a fifth of the compiler's peak
+    # live bytes when it built itself.
+    mut m := Module(
+        path: "",
+        funcs: [],
+        strs: [],
+        sites: [],
+        lines: [],
+        files: [],
+        file_lines: [],
+        notes: [],
+    )
+    r := lower_unoptimized(input, rt, lazy, pooled, flat0, mut m)?
+    if m.funcs.len() == 0
+        # The round found structs to box (`r.m` is none), or `m` was never filled.
+        return r
+    inline_module(mut m)
+    mark_recursion(mut m)
+    mut errs := List[Problem]()
+    for f in m.funcs
+        for err in verify(f)
+            errs.push(Problem(
+                rule: "native.build.2",
+                pos: ast.Pos(line: 1, col: 1),
+                message: "internal error: invalid MIR after inlining: {f.name}: {err}",
+            ))
+    if errs.len() > 0
+        return Problems(items: errs, files: [m.path for _ in errs])
+    FlatRound(m: m, boxed: r.boxed, why: r.why)
+
+## One round of lowering into `m`, before the module passes (`lower_round`); `m` keeps no functions when
+## the round found structs to box.
+fn lower_unoptimized(
+    input List[Source],
+    rt ast.Program?,
+    lazy int,
+    pooled Set[str],
+    flat0 FlatState,
+    mut m Module,
 ) FlatRound ! Problems
     # type.distinct.7: distinct types are their bases in native code (lower_distinct.ail).
     srcs := with_error_owners(shadow_free(erase_distinct(input), lazy))
@@ -371,6 +415,7 @@ fn lower_round(
         fl: new_fn_lit_state(),
         map_memo: no_map_memo(),
         flat: flat0,
+        lay: new_layouts(),
     )
     l.note_lazy_names(srcs)
     for src in srcs
@@ -454,7 +499,7 @@ fn lower_round(
             files: [srcs[l.problem_files[k]].path for k in order],
         )
     l.flat_report()
-    mut m := Module(
+    m = Module(
         path: srcs[0].path,
         funcs: l.funcs,
         strs: l.strs,
@@ -464,19 +509,7 @@ fn lower_round(
         file_lines: [src.text.lines() for src in srcs],
         notes: l.tk.notes,
     )
-    inline_module(mut m)
-    mark_recursion(mut m)
-    mut errs := List[Problem]()
-    for f in m.funcs
-        for err in verify(f)
-            errs.push(Problem(
-                rule: "native.build.2",
-                pos: ast.Pos(line: 1, col: 1),
-                message: "internal error: invalid MIR after inlining: {f.name}: {err}",
-            ))
-    if errs.len() > 0
-        return Problems(items: errs, files: [srcs[0].path for _ in errs])
-    FlatRound(m: m, boxed: l.flat.boxed, why: l.flat.why)
+    FlatRound(m: none, boxed: l.flat.boxed, why: l.flat.why)
 
 ## The runtime functions the code generators call by name, besides those
 ## the MIR calls.
@@ -499,6 +532,9 @@ RT_ROOTS := [
     "rt.list_new_fors",
     "rt.fill",
     "rt.bytes_dot",
+    "rt.bytes_dot_u8u8",
+    "rt.bytes_sum_u8",
+    "rt.bytes_dot4h",
     "rt.gc_poll",
 ]
 
@@ -1315,6 +1351,8 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
+    if self.stolen(e)
+        return v.id
     if is_branchy(e) and place_tail(e, true)
         if v.ty.is_coll()
             return copy_coll(v)
@@ -2124,6 +2162,9 @@ fn Lower.lower_prim(mut self, name str, args List[ast.Arg]) Val?
     # (native-abi.md §11); the code generator calls it through its GOT slot.
     if name == "import_call"
         return Val(id: self.call("libsys.{sym}", vs, Ty.Int), ty: Ty.Int)
+    # type.num.22 for the runtime, where numbers are plain words: the high half of the unsigned product.
+    if name == "mulhi_u64" and vs.len() == 2
+        return Val(id: self.op("umulh", vs, Ty.Int), ty: Ty.Int)
     t := match PRIMS[name]
         "int" => Ty.Int
         "float" => Ty.Float
@@ -2359,7 +2400,7 @@ fn Lower.lower_method(
             return self.unsupported(npos, "this method call")
         mut arg_want := str_arg_want(r.ty, name)
         if e := r.ty.elem()
-            arg_want = if name == "push" then e else bytesint_want(name, e)
+            arg_want = if name == "push" then e else bytesint_want(name, e, vs.len())
             if name == "join"
                 arg_want = Ty.Str
         vs.push(self.lower_value(a.value, if arg_want.is_unknown() then none else arg_want)?)

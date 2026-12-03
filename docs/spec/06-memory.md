@@ -169,7 +169,11 @@ the live bytes and 32 MiB, and it narrows again when the share falls. On a
 heap under 48 MiB a widening is a trial: it is undone, and not tried again for
 a while, when the run time per allocated byte rose by more than 1% over the
 next few collections; the
-toolchain's own compiler (`compiler/main.ail`) may widen to five times. After a
+toolchain's own compiler (`compiler/main.ail`) may widen to five times. On
+Linux a goal above 256 MiB is held so that the live bytes and the goal fit in
+three quarters of the pages the heap holds plus the memory the system has
+available (`MemAvailable`), and never below one times the live bytes; a
+program's own settings (`mem.gc.9`) are left as they are. After a
 collection, free pages the next goal does not need go back to the system
 (Linux and macOS). Blocks the collector never scans (strings, bytes and lists
 of bytes, bools, `int`s or `float`s) count an eighth of their size toward the live bytes the goal
@@ -179,7 +183,7 @@ growing list leaves no dead copy behind. When the process has
 worker threads, each thread allocates from a cache of its own and takes the
 shared lock only to refill it. When the heap spans 32 MB or more, the threads
 parked for the collection help mark. Neither changes what a program observes.
-*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334)*
+*(ADR 0564, ADR 0943, ADR 0944, ADR 1187, ADR 1226, ADR 1311, ADR 1334, ADR 1464)*
 
 ```ail rules=mem.gc.2,mem.gc.3,mem.gc.4,mem.gc.5
 fn main()
@@ -249,6 +253,55 @@ fn main()
     print("{xs} {names}")               # [7] ["a", "b"]
 ```
 
+**mem.layout.2** — [definitional] A variant field whose type is a struct of one to eight fields, each a number or
+a text, is kept in the enum value itself, not as a separate value. Nothing a program observes changes: a field read
+from a variant is a value that is copied when stored, as before, and `==`, ordering, text, map keys and patterns see the
+same fields. *(ADR 1424)*
+
+```ail rules=mem.layout.2
+struct Pos
+    line int
+    col int
+
+enum Node
+    Num(pos Pos, v int)
+    Pair(l Pos, r Pos)
+
+fn main()
+    p := Pos(line: 3, col: 4)
+    n := Node.Num(p, 7)
+    q := Node.Pair(l: p, r: Pos(line: 5, col: 6))
+    match n
+        Num(pos, v) => print("{pos.line} {pos.col} {v}")   # 3 4 7
+        _ => print("no")
+    match q
+        Pair(l, r) => print("{l.col} {r.line}")           # 4 5
+        _ => print("no")
+    print(n == Node.Num(Pos(line: 3, col: 4), 7))          # true
+```
+
+**mem.layout.3** — [definitional] The variant of an enum value takes no word of the value's own: the
+runtime keeps it with the value's bookkeeping, so a variant with one field is no larger than the field and
+a variant without fields takes none. Nothing a program observes changes except its memory use and run time.
+*(ADR 1425)*
+
+```ail rules=mem.layout.3
+enum Value
+    Num(n float)
+    Flag(b bool)
+    Nothing
+
+fn show(v Value) str
+    match v
+        Num(n) => "num {n}"
+        Flag(b) => "flag {b}"
+        Nothing => "nothing"
+
+fn main()
+    for v in [Value.Num(1.5), Value.Flag(true), Value.Nothing]
+        print(show(v))   # num 1.5, flag true, nothing
+```
+
 **mem.gc.8** — `std.gc` gives a program a say in when the collector runs and a view of
 what it cost. `gc.hint() bool` is "now is a cheap moment": when at least half of the
 bytes the heap goal allows have been allocated since the last collection it collects now
@@ -272,6 +325,58 @@ fn main()
     print(keep.len())                         # 1000
     print((s.get("collections") else -1) >= 0)  # true
     print(ran)                                # false
+```
+
+**mem.layout.4** — [definitional] A struct of 17 or more fields with two or more `bool` fields keeps its `bool`s as
+bits of shared words, not a word each. Nothing a program observes changes: reads, writes, `mut` places, copies, `==`,
+text and map keys see the same fields. *(ADR 1454)*
+
+```ail rules=mem.layout.4
+struct Page
+    id int
+    a int
+    b int
+    c int
+    d int
+    e int
+    f int
+    g int
+    h int
+    i int
+    j int
+    k int
+    title str
+    dark bool
+    wide bool
+    loaded bool
+    cached bool
+
+fn main()
+    mut p := Page(
+        id: 1,
+        a: 2,
+        b: 3,
+        c: 4,
+        d: 5,
+        e: 6,
+        f: 7,
+        g: 8,
+        h: 9,
+        i: 10,
+        j: 11,
+        k: 12,
+        title: "t",
+        dark: true,
+        wide: false,
+        loaded: false,
+        cached: true,
+    )
+    q := p
+    p.wide = true
+    p.dark = false
+    print("{p.dark} {p.wide} {p.loaded} {p.cached}") # false true false true
+    print("{q.dark} {q.wide} {q.loaded} {q.cached}") # true false false true
+    print("{p == q} {p.title} {p.k}") # false t 12
 ```
 
 **mem.gc.9** — A program can trade memory for collections. `AIL_GC_GOAL_MB` is the least

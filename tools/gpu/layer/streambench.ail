@@ -1,0 +1,160 @@
+## Read speed of the float product with half-precision activations (std.gpu.52) on the 1.5B matrices, ADR 1459: the token's
+## kernel `gemv_u4h` in its shapes against the sweep form of tools/gpu/msl/gemvs.h (bytes a load, rows a SIMD group, SIMD groups a
+## threadgroup, SIMD groups splitting a row). Each matrix is made in enough copies that a run reads from memory, not the cache; a
+## run is a chain of dependent dispatches, as in a token. Prints GB/s (weights, scales and biases) and checks every output against
+## the token kernel's. Run from the repository root: `./ail run tools/gpu/layer/streambench.ail` (Mac only).
+use std.fs
+use std.gpu
+use std.gpu.quant
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut xs := List[u8]()
+    mut s := seed * 2654435761 % 4294967296
+    for _i in 0..4096
+        s = (s * 1103515245 + 12345) % 2147483648
+        xs.push((s / 65536 % 256).to_u8())
+    mut b := bytes.from_list(xs)
+    while b.len() < n
+        b = b.concat(b)
+    b[0..n]
+
+fn halves(n int, hi int) bytes
+    bytes.from_list([if i % 2 == 1 then hi.to_u8() else 0.to_u8() for i in 0..n * 2])
+
+## `n` half-precision activations, high bytes from a short cycle of +-0.25, +-0.5, +-1.
+fn xhalves(n int) bytes
+    his := [0x34, 0xB8, 0x3C, 0xB4, 0x38, 0xBC, 0x38, 0x34, 0xB4]
+    bytes.from_list([if i % 2 == 1 then his[i / 2 % 9].to_u8() else 0.to_u8() for i in 0..n * 2])
+
+struct Mat
+    w gpu.Buffer
+    sc gpu.Buffer
+    bi gpu.Buffer
+
+## Best of three runs of `jobs`, in ms.
+fn best_ms(dev gpu.Device, jobs List[gpu.Job]) float ! gpu.GpuError
+    dev.run_all(jobs)?
+    mut best := 1000000.0
+    for _t in 0..3
+        t0 := time.mono_ns()
+        dev.run_all(jobs)?
+        t := (time.mono_ns() - t0).to_float() / 1000000.0
+        if t < best
+            best = t
+    best
+
+fn worst_rel(got List[float], base List[float]) float
+    mut big := 0.0
+    mut worst := 0.0
+    for i in 0..base.len()
+        if base[i].abs() > big
+            big = base[i].abs()
+        e := (got[i] - base[i]).abs()
+        if e > worst
+            worst = e
+    worst / big.max(0.000001)
+
+fn bench_shape(
+    dev gpu.Device,
+    src str,
+    name str,
+    rows int,
+    cols int,
+    copies int,
+    reps int,
+    tok (int, int),
+) ! gpu.GpuError
+    groups := cols / 64
+    rb := cols / 2
+    mut ms := List[Mat]()
+    for k in 0..copies
+        ms.push(Mat(
+            w: dev.upload(noise(rows * rb, k + 1))?,
+            sc: dev.upload(halves(rows * groups, 0x28))?,
+            bi: dev.upload(halves(rows * groups, 0x90))?,
+        ))
+    xb := dev.upload(xhalves(cols))?
+    res := dev.buffer(4 * rows)?
+    out := dev.buffer(4 * rows)?
+    per_product := rows * rb + 4 * rows * groups
+    print("== {name}: {rows} x {cols}, {copies} copies, {per_product.to_float() / 1000000.0:.1} MB a product")
+    # the token's kernel and shape
+    p0 := quant.gemv_entry_pipeline(dev, "gemv_u4h", tok.0, tok.1, 1)?
+    mut j0 := List[gpu.Job]()
+    for r in 0..reps
+        m := ms[r % copies]
+        j0.push(quant.gemv_u4f_job_sized(
+            p0,
+            m.w,
+            xb,
+            m.sc,
+            m.bi,
+            res,
+            out,
+            rows,
+            groups,
+            rb,
+            32,
+            0,
+            false,
+            tok.0 * tok.1,
+            32 * tok.1,
+        ))
+    t0 := best_ms(dev, j0)?
+    base := out.read_f32(rows)
+    g0 := (reps * per_product).to_float() / (t0 / 1000.0) / 1000000000.0
+    print("  token gemv_u4h rps {tok.0} nsg {tok.1}: {t0 / reps.to_float() * 1000.0:.1} us, {g0:.1} GB/s")
+    mut shapes := List[List[int]]()
+    for lb in [4, 8, 16]
+        for rps in [1, 2, 4, 8]
+            for nsg in [2, 4, 8]
+                shapes.push([lb, rps, nsg, 1])
+        for rps in [1, 2, 4]
+            for nk in [[4, 2], [8, 2], [4, 4], [8, 4], [8, 8]]
+                shapes.push([lb, rps, nk[0], nk[1]])
+    mut best_g := 0.0
+    mut best_s := ""
+    for s in shapes
+        lb := s[0]
+        rps := s[1]
+        nsg := s[2]
+        ks := s[3]
+        p := dev.pipeline(
+            "#define S_LB {lb}\n#define S_RPS {rps}\n#define S_NSG {nsg}\n#define S_KS {ks}\n{src}",
+            "gemv_s",
+        )?
+        per := rps * nsg / ks
+        mut jobs := List[gpu.Job]()
+        for r in 0..reps
+            m := ms[r % copies]
+            jobs.push(gpu.Job(
+                p: p,
+                bufs: [m.w, xb, m.sc, m.bi, res, out],
+                consts: [rows, groups, rb, 0, 0],
+                n: (rows + per - 1) / per * 32 * nsg,
+                tg: 32 * nsg,
+            ))
+        t := best_ms(dev, jobs)?
+        e := worst_rel(out.read_f32(rows), base)
+        g := (reps * per_product).to_float() / (t / 1000.0) / 1000000000.0
+        note := if e > 0.001 then " DIFFERS {e}" else ""
+        label := "lb {lb} rps {rps} nsg {nsg} ks {ks}"
+        print("  {label}: {t / reps.to_float() * 1000.0:.1} us, {g:.1} GB/s{note}")
+        if g > best_g and e <= 0.001
+            best_g = g
+            best_s = label
+    print("BEST {name}: {best_s}, {best_g:.1} GB/s against the token kernel's {g0:.1}")
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no metal")
+        return
+    src := fs.read_text("tools/gpu/msl/gemvs.h") else
+        print("run from the repository root")
+        return
+    print("device {dev.name()}")
+    bench_shape(dev, src, "head", 151936, 1536, 2, 6, (4, 4))?
+    bench_shape(dev, src, "gate+up", 17920, 1536, 6, 12, (4, 4))?
+    bench_shape(dev, src, "down", 1536, 8960, 12, 24, (2, 4))?
+    bench_shape(dev, src, "qkv", 2048, 1536, 24, 48, (4, 4))?

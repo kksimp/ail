@@ -122,6 +122,18 @@ fn Lower.bytes_method(mut self, r Val, name str, vs List[Val], npos ast.Pos) Val
         return self.bdot_whole_call(r, vs[0], name, npos)
     if nargs == 1 and name == "block_i8" and vs[0].ty == Ty.Int
         return self.bblock_pack(r, vs[0], npos)
+    # kksimp/ail#1799: the lanes of several tokens for `rows_u4i8`, checked by `rt.lanes_pack_check` (rt/native/rows.ail).
+    if nargs == 3
+        and name == "block_i8_lanes"
+        and vs[0].ty == Ty.Int
+        and vs[1].ty == Ty.Int
+        and vs[2].ty == Ty.Int
+        code := call("rt.lanes_pack_check", [r.id, vs[0].id, vs[1].id, vs[2].id], Ty.Int)
+        self.rows_guard(code, name, "type.bytes.32", npos)
+        return Val(
+            id: call("rt.lanes_pack", [r.id, vs[0].id, vs[1].id, vs[2].id], Ty.Bytes),
+            ty: Ty.Bytes,
+        )
     if nargs == 1 and name == "hex" and vs[0].ty == Ty.Str
         return Val(id: call("rt.bytes_hex_sep", [r.id, vs[0].id], Ty.Str), ty: Ty.Str)
     if nargs == 1 and vs[0].ty == Ty.Bytes

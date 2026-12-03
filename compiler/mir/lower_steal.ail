@@ -1,0 +1,66 @@
+## A value moved out of a field and the field overwritten at once (#1987, own.val.1):
+##
+##     mut xs := s.xs else []
+##     s.xs = none
+##
+## `xs := place` copies the object the place holds so the two stay independent. When the next
+## statement assigns a literal that reads nothing to that same place, nobody else can see the old
+## object afterwards, so the binding takes it over and the copy (quadratic in a loop that pushes
+## through the field) is not made. Paths through a `ref` are never stable (own.ref.1), which is
+## why `elide_moves` does not cover them: here nothing runs between the read and the overwrite.
+
+use ast
+
+## The text of the field path `a.b.c`, "" for anything else.
+fn steal_path(e ast.Expr) str
+    match e
+        Name(n, _) => n
+        Member(r, f, _) =>
+            base := steal_path(r)
+            if base == "" then "" else "{base}.{f}"
+        _ => ""
+
+## The place a binding reads, looking through `else`.
+fn steal_source(e ast.Expr) ast.Expr
+    match e
+        OrElse(x, _, _) => steal_source(x)
+        _ => e
+
+fn steal_member(e ast.Expr) bool
+    match e
+        Member => true
+        _ => false
+
+## An assigned value that reads no place and runs nothing: `none`, `[]`.
+fn steal_inert(e ast.Expr) bool
+    match e
+        NoneLit => true
+        ListLit(items, _) => items.len() == 0
+        _ => false
+
+## Before statement `at` of `body`: when it binds a field path and the next statement overwrites that
+## path with an inert value, remember the binding's value position in `facts.steal`.
+fn Lower.note_steal(mut self, body List[ast.Stmt], at int)
+    facts.steal = ""
+    if at + 1 >= body.len()
+        return
+    match body[at]
+        Let(_, _, _, value, _) =>
+            src := steal_source(value)
+            if not steal_member(src)
+                return
+            path := steal_path(src)
+            if path == ""
+                return
+            match body[at + 1]
+                Assign(target, op, v, _) =>
+                    if op == none and steal_path(target) == path and steal_inert(v)
+                        p := expr_pos(value)
+                        facts.steal = "{fname}|{p.line}:{p.col}"
+                _ => return
+        _ => return
+
+## Whether the binding of `e` takes its object over (see the top of the file).
+fn Lower.stolen(self, e ast.Expr) bool
+    p := expr_pos(e)
+    facts.steal != "" and facts.steal == "{fname}|{p.line}:{p.col}"
