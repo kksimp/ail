@@ -1993,7 +1993,11 @@ for each loop of the function `FN` (`name`, or `Type.method`), prints where the
 loop is and what the optimizer did with it: whether its list bounds checks were
 removed ([native.bce.1](23-native.md)) and, when they stayed, each access that
 kept its check with the reason and, where one exists, a fix; whether the loop
-runs in a vector kernel ([native.vec.1](23-native.md)); whether its list
+was unrolled ([native.unroll.1](23-native.md)); whether the loop runs in a
+vector kernel ([native.vec.1](23-native.md)), in vector lanes several elements
+a pass ([native.vec.4](23-native.md)), with pairs of its operations in one
+vector register ([native.vec.3](23-native.md)) or as one byte-dot call
+([native.vec.9](23-native.md)); whether its list
 headers are kept in registers ([native.bce.11](23-native.md)); whether the checker
 finds its iterations independent ([conc.par.6](11-concurrency.md)); and each
 call that stays in it with the reason it was not inlined. Before the loops it
@@ -2061,6 +2065,17 @@ fn total(xs List[int]) int
 
 fn main()
     print(total([1, 2, 3]))
+```
+
+```ail tool=perf,--explain,axpy,FILE expect=elements rules=tool.perf.1,tool.perf.2,native.vec.4
+fn axpy(mut y List[float], a float, x List[float])
+    for i in 0..y.len().min(x.len())
+        y[i] = y[i] + a * x[i]
+
+fn main()
+    mut y := [1.0, 2.0, 3.0, 4.0, 5.0]
+    axpy(mut y, 0.5, [2.0, 2.0, 2.0, 2.0, 2.0])
+    print(y)
 ```
 
 ```ail tool=perf,--explain,main,FILE expect=keep rules=tool.perf.1,native.flat.1
