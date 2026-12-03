@@ -112,6 +112,38 @@ fn main() ! gpu.GpuError
                     ok,
                     "std.gpu.55: shape {shape} tile {bt} precision {prec} element {i}: {got[i]}, want {want[i]}",
                 )
+        # std.gpu.55: tiles of 32 rows by 128 columns a step (`gemm_f_pipeline_shape`), where the columns allow
+        if cols % 128 == 0
+            for k in 0..4
+                bt := [8, 32][k % 2]
+                halfw := k >= 2
+                rel := if halfw then 0.001 else 0.00001
+                p := quant.gemm_f_pipeline_shape(dev, bt, 32, 128, halfw, false)?
+                dev.run_all([quant.gemm_f_job_shape(
+                    p,
+                    w,
+                    sc,
+                    bi,
+                    x,
+                    bias,
+                    out,
+                    rows,
+                    cols,
+                    ntok,
+                    group,
+                    0,
+                    true,
+                    bt,
+                    32,
+                    [],
+                )])?
+                gs := out.read_f32(ntok * rows)
+                for i in 0..ntok * rows
+                    ok := (gs[i] - want[i]).abs() <= rel * mag[i] + 0.000001
+                    assert(
+                        ok,
+                        "std.gpu.55: shape {shape} 32 x 128 tile {bt} half {halfw} element {i}",
+                    )
         # std.gpu.55: the small-batch product, the first 1 to 8 tokens, 1, 2 and 4 rows a SIMD group
         n8 := ntok.min(8)
         for rps in [1, 2, 4]

@@ -24,11 +24,20 @@ using namespace metal;
 #else
 #define MF_NT 2
 #endif
-#define MF_SGT (MF_BT / (8 * MF_NT))
-#define MF_SGR (64 / (8 * (4 / MF_NT)))
+// rows a tile (`MF_BR`, 64 or 32) and columns a step (`MF_BK`, 32 or 128; `cols` a multiple of it): 64 x 32 by default, 32 x 128
+// for a few tokens (four times the columns between two barriers, each thread loading 16 bytes of weights a step)
+#ifndef MF_BR
 #define MF_BR 64
+#endif
+#ifndef MF_BK
 #define MF_BK 32
-#define MF_LD 40
+#endif
+#define MF_SGT (MF_BT / (8 * MF_NT))
+#define MF_SGR (MF_BR / (8 * (4 / MF_NT)))
+#define MF_LD (MF_BK + 8)
+// threads a row and bytes of weights a thread loads each step
+#define MF_TPR (128 / MF_BR)
+#define MF_WB (MF_BK / 2 / MF_TPR)
 // `MF_HALFW` 1: the dequantised weights kept as half-precision numbers in threadgroup memory (the precision of MLX's own
 // half-precision products), which halves their memory, so more threadgroups fit on a core; the activations stay f32
 #ifndef MF_HALFW
@@ -149,8 +158,8 @@ kernel void MF_NAME(
     int groups = cols / group;
     int rb = cols / 2;
     // this thread's loads: weights of row `lr`, bytes `lb ..` +8 of the step; activations as float4s `e`, `e + 128`, ...
-    int lr = int(tid) / 2;
-    int lb = (int(tid) % 2) * 8;
+    int lr = int(tid) / MF_TPR;
+    int lb = (int(tid) % MF_TPR) * MF_WB;
     bool row_in = r0 + lr < rows;
     int row = row_in ? r0 + lr : rows - 1;
 #if MF_FMT == 0
@@ -164,15 +173,16 @@ kernel void MF_NAME(
     for (int i = 0; i < MF_SGT; i++)
         for (int j = 0; j < MF_SGR; j++) acc[i][j] = simdgroup_float8x8(0.0f);
     for (int k0 = 0; k0 < cols; k0 += MF_BK) {
-        float4 u[(MF_BT * 8 + 127) / 128];
-        for (int q = 0; q < (MF_BT * 8 + 127) / 128; q++) {
+        float4 u[(MF_BT * MF_BK / 4 + 127) / 128];
+        for (int q = 0; q < (MF_BT * MF_BK / 4 + 127) / 128; q++) {
             int e = int(tid) + 128 * q;
-            int t = t0 + e / 8;
-            u[q] = e < MF_BT * 8 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % 8 * 4)) : float4(0.0f);
+            int t = t0 + e / (MF_BK / 4);
+            u[q] = e < MF_BT * MF_BK / 4 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % (MF_BK / 4) * 4)) : float4(0.0f);
         }
 #if MF_FMT == 0
-        uint2 wv = *(device const uint2 *)(wp + k0 / 2);
-        int g = k0 / group;
+        uint wv[MF_WB / 4];
+        for (int k = 0; k < MF_WB / 4; k++) wv[k] = ((device const uint *)(wp + k0 / 2))[k];
+        int g = (k0 + 2 * lb) / group;
         float s = row_in ? mf_scale(sc[row * groups + g], sfmt) : 0.0f;
         float b = row_in ? mf_scale(bi[row * groups + g], sfmt) : 0.0f;
 #else
@@ -182,15 +192,15 @@ kernel void MF_NAME(
             for (int e = 0; e < 16; e++) kv[e] = 0.0f;
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int q = 0; q < (MF_BT * 8 + 127) / 128; q++) {
+        for (int q = 0; q < (MF_BT * MF_BK / 4 + 127) / 128; q++) {
             int e = int(tid) + 128 * q;
-            if (e < MF_BT * 8) *(threadgroup MF_XT4 *)(xs + e / 8 * MF_LD + e % 8 * 4) = MF_XT4(u[q]);
+            if (e < MF_BT * MF_BK / 4) *(threadgroup MF_XT4 *)(xs + e / (MF_BK / 4) * MF_LD + e % (MF_BK / 4) * 4) = MF_XT4(u[q]);
         }
         threadgroup MF_WT *wr = ws + lr * MF_LD + 2 * lb;
 #if MF_FMT != 0
         for (int e = 0; e < 16; e++) wr[e] = MF_WT(kv[e]);
 #else
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < MF_WB / 4; k++) {
             uint wd = wv[k];
             for (int j = 0; j < 4; j++) {
                 uint byte = (wd >> (8 * j)) & 0xFFu;
