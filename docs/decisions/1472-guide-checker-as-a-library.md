@@ -43,9 +43,17 @@ process, once a token, on text that is unfinished by construction.
   columns after the first difference and feeds the rest. The text before the last line that starts a declaration in
   column 1 is lexed once and kept (the lexer starts afresh at such a line, gram.rec.5); when it grows by whole
   declarations only the added part is lexed. A call relexes the current declaration only.
+- **The prefix verdict.** `Guide.check_prefix(text, std) Verdict` checks a program cut at a line end in process, as
+  `ail check` checks a file (`load.load_with` with the text given, then the checker), with `std` the standard
+  modules' directory. The text is closed first: a `todo` body where the last line must open a block, a `_ => todo` arm
+  in each open `match`. Each error is then sorted. **`pending`** means later text may settle it. That covers a name,
+  type, method or field the text may still declare (unless the checker offers a fix, as for `len(x)`), the rules that
+  only mean "not written yet" (trait.impl.3, trait.decl.1, type.coll.13, err.use.2, conc.task.5), an unfinished line or
+  open bracket, and an `if` on the last line when the next line could continue it. **`error`** means no later text
+  removes it. An error counts only when it survives every closing: none after the last line, a `todo` ending each open
+  block, and a body under a last line that may open one. `mod.main.1` is dropped, because a `main` usually comes last.
 - **Levels 2 and 3** (separate changes): the names in scope where a name may stand, and after `x.` the fields and
-  methods of `x`'s type, from the checker. A prefix verdict (`ok`, `error` with the diagnostics, or `pending` for what
-  later text can settle) replaces the gate's spawned `ail check`.
+  methods of `x`'s type, from the checker.
 
 ## Measured
 
@@ -61,6 +69,11 @@ builds each prefix string, which the times include):
 About one call in 200 takes 1.5 to 2.5 ms, at a steady interval of about 100 characters whatever the text: collector
 pauses, not the recogniser. Most of a call is relexing the current declaration (the lexer reads about 50 ns a byte); the
 chart costs a few microseconds a token.
+
+Prefix verdict: about 1.8 ms a check on 4 to 6 KB programs, against 21 ms for a spawned `ail check`. Over every line
+prefix of the 300 corpus programs (29,767 checks) there is no `error`; on the 463 programs of `tests/mistakes`, the
+whole file is an `error` in 435 (the rest are `pending`: a name never declared, which a finished text turns into an
+error).
 
 Soundness: every prefix of every file `tools/check-grammar.py` checks (3,384 files, 4.98 million prefixes), cut at each line
 start, line end and word boundary, is never `dead`; every character prefix of the three programs above is never `dead`.
