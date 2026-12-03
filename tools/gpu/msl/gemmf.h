@@ -105,7 +105,7 @@ static inline void mf_kweights(device const uchar *rp, int k0, int hh, thread fl
     int n = i / 128;
     int k = i % 128 / 32;
     int l0 = 16 * hh;
-    float d = float(as_type<half>(ushort(bp[208]) | ushort(ushort(bp[209]) << 8)));
+    float d = float(as_type<half>(ushort(uint(bp[208]) | (uint(bp[209]) << 8))));
     float sc = d * float(as_type<char>(bp[192 + 8 * n + hh + 2 * k]));
     device const uchar *ql = bp + 64 * n + 32 * (k % 2) + l0;
     device const uchar *qh = bp + 128 + 32 * n + l0;
