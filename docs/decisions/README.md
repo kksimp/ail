@@ -1254,3 +1254,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1485](1485-prove-lanes-range-report.md) | `ail prove --lanes`: what byte ranges bought in lane kernels; `from_list` of literals is constant (prove.cmd.3) *(delegated)* | Accepted | 2026-12-03 |
 | [1488](1488-mid-size-blocks-from-thread-cache.md) | With threads, 10 to 14 KiB blocks come from the running thread's cache, a refill takes several (amends conc.par.24) *(delegated)* | Accepted | 2026-12-03 |
 | [1489](1489-vector-max-min-sqrt.md) | `max`, `min` and `sqrt` of `float` in vector lanes, bit-exact (native.vec.12) *(delegated)* | Accepted | 2026-12-03 |
+| [1474](1474-list-u8-reads-in-registers.md) | `List[u8]` word reads keep the list in registers and join native.bce.21; `common_prefix` compares its first word inline *(delegated)* | Accepted | 2026-12-03 |
