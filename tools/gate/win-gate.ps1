@@ -19,6 +19,8 @@ if ($missing) { "GATE RED (missing tools on PATH: $($missing -join ' '); install
 if (-not $env:TMPDIR) { $env:TMPDIR = $env:TEMP -replace '\\', '/' }
 $out = Join-Path $env:TEMP 'ail-gate'
 New-Item -ItemType Directory -Force -Path $out | Out-Null
+# Logs of an earlier run would be counted again by the shard check below (three earlier runs left 12 of 4 shards, ran 900 of 300): start from an empty log directory.
+Get-ChildItem $out -Filter 'gate_*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 $ail = Join-Path $root 'ail.ps1'
 $fails = 0
 $pattern = '^RED |^test .* FAILED|panicked at|differs from|^error|disagreement|FAIL '
