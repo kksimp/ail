@@ -42,7 +42,7 @@ tests: 13 (`ail test` lists them)
 
 ## load (183 items)
 
-## mir (1387 items)
+## mir (1388 items)
 
 ## msl (26 items)
 
