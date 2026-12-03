@@ -1336,6 +1336,56 @@ fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
         self.pipes[key] = quant.gemm_f_pipeline(self.dec.dev, bt, halfw)?
     self.pipes[key]
 
+## The float product of rows of `m` (`rows` of them, the slice `offs` binds) by `ntok` tokens of `x` into `out` (std.gpu.55): the
+## small-batch product for up to 8 tokens (`AIL_GPU_GEMV_T=0` turns it off), else the tiled one.
+fn Prefiller.fprod(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    rows int,
+    ntok int,
+    offs List[int],
+) gpu.Job ! gpu.GpuError
+    c := self.dec.cfg
+    if ntok <= 8 and (env.get("AIL_GPU_GEMV_T") else "") != "0"
+        if not self.pipes.contains("gemvt")
+            self.pipes["gemvt"] = quant.gemv_t_pipeline(self.dec.dev)?
+        return quant.gemv_t_job(
+            self.pipes["gemvt"],
+            m.w,
+            m.sc,
+            m.bi,
+            x,
+            m.bias,
+            out,
+            rows,
+            m.cols,
+            ntok,
+            c.group,
+            c.sfmt,
+            m.has_bias,
+            offs,
+        )
+    bt := gemm_tile(ntok)
+    quant.gemm_f_job(
+        self.gemm_pipe(bt)?,
+        m.w,
+        m.sc,
+        m.bi,
+        x,
+        m.bias,
+        out,
+        rows,
+        m.cols,
+        ntok,
+        c.group,
+        c.sfmt,
+        m.has_bias,
+        bt,
+        offs,
+    )
+
 ## Tokens `tok0 ..` (`ntok` of them) of `x` (`cols` numbers each) by `m` into `out`, token-major: packed and the integer
 ## product, or in the float modes the float batched product (std.gpu.55), which reads `x` as it is.
 fn Prefiller.apply(
@@ -1349,24 +1399,7 @@ fn Prefiller.apply(
 ) List[gpu.Job] ! gpu.GpuError
     c := self.dec.cfg
     if self.float_products()
-        bt := gemm_tile(ntok)
-        return [quant.gemm_f_job(
-            self.gemm_pipe(bt)?,
-            m.w,
-            m.sc,
-            m.bi,
-            x,
-            m.bias,
-            out,
-            m.rows,
-            m.cols,
-            ntok,
-            c.group,
-            c.sfmt,
-            m.has_bias,
-            bt,
-            [0, 0, 0, 4 * cols * tok0],
-        )]
+        return [self.fprod(m, x, out, m.rows, ntok, [0, 0, 0, 4 * cols * tok0])?]
     mut jobs := [self.pack(x, cols, ntok, tok0)]
     jobs.extend(self.product(m, out, ntok, tok0)?)
     jobs
@@ -1478,30 +1511,13 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
     assert(rs >= 1 and rs <= cap, "std.gpu.51: a head slice fits the logits' buffer")
     assert(rs == c.vocab or rs % 256 == 0, "std.gpu.55: head slices start at multiples of 256 rows")
     ns := (c.vocab + rs - 1) / rs
-    bt := gemm_tile(ntok)
-    p := self.gemm_pipe(bt)?
     mut jobs := List[gpu.Job]()
     for sl in 0..ns
         r0 := sl * rs
         rn := (c.vocab - r0).min(rs)
         sco := r0 * groups * 2
-        jobs.push(quant.gemm_f_job(
-            p,
-            m.w,
-            m.sc,
-            m.bi,
-            self.h,
-            m.bias,
-            self.hsb,
-            rn,
-            m.cols,
-            ntok,
-            c.group,
-            c.sfmt,
-            m.has_bias,
-            bt,
-            [r0 * (m.cols / 2), sco, sco, 0, (if m.has_bias then 4 * r0 else 0)],
-        ))
+        offs := [r0 * (m.cols / 2), sco, sco, 0, (if m.has_bias then 4 * r0 else 0)]
+        jobs.push(self.fprod(m, self.h, self.hsb, rn, ntok, offs)?)
         jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
     jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
     jobs

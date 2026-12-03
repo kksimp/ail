@@ -1,6 +1,6 @@
 ## std.gpu.55: the float batched product of prefill (`quant.gemm_f_pipeline`, `quant.gemm_f_job`) against the product of the
 ## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
-## groups of 32 and 64, a bias, the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
+## groups of 32 and 64, a bias, the small-batch product of 1 to 8 tokens, the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
 ## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
 ## where there is no Metal it stops there.
 use std.gpu
@@ -110,6 +110,29 @@ fn main() ! gpu.GpuError
                     ok,
                     "std.gpu.55: shape {shape} tile {bt} half {halfw} element {i}: {got[i]}, want {want[i]}",
                 )
+        # std.gpu.55: the small-batch product, the first 1 to 8 tokens
+        pt := quant.gemv_t_pipeline(dev)?
+        n8 := ntok.min(8)
+        dev.run_all([quant.gemv_t_job(
+            pt,
+            w,
+            sc,
+            bi,
+            x,
+            bias,
+            out,
+            rows,
+            cols,
+            n8,
+            group,
+            0,
+            true,
+            [],
+        )])?
+        gt := out.read_f32(n8 * rows)
+        for i in 0..n8 * rows
+            ok := (gt[i] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
+            assert(ok, "std.gpu.55: shape {shape} small batch element {i}: {gt[i]}, want {want[i]}")
         # rows from 32 and tokens from 1, bound at offsets: rows 32 .. 32 + 16 of token 1 onwards
         if rows >= 48 and ntok >= 2
             p := quant.gemm_f_pipeline(dev, 8, false)?
@@ -140,4 +163,28 @@ fn main() ! gpu.GpuError
                     i := (t + 1) * rows + r0 + r
                     ok := (got[t * 16 + r] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
                     assert(ok, "std.gpu.55: a slice at offsets, token {t + 1} row {r0 + r}")
+            # the same slice by the small-batch product
+            n2 := n1.min(8)
+            dev.run_all([quant.gemv_t_job(
+                pt,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                16,
+                cols,
+                n2,
+                group,
+                0,
+                true,
+                offs,
+            )])?
+            g2 := out.read_f32(n2 * 16)
+            for t in 0..n2
+                for r in 0..16
+                    i := (t + 1) * rows + r0 + r
+                    ok := (g2[t * 16 + r] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
+                    assert(ok, "std.gpu.55: a small batch at offsets, token {t + 1} row {r0 + r}")
     print("gpu gemmf ok")
