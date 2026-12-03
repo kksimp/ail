@@ -1369,6 +1369,42 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
     jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
     jobs
 
+## The attention of the batch's `ntok` tokens at positions `pos0 ..` (std.gpu.55): with half-precision activations, positions
+## below 2048 and `hd / 4` at most 32 and dividing 512, one job, a threadgroup of 512 for each token and head in the short-run
+## shape of decode (`attn_two_tok`, the numbers of `attn_two_h` at each position); otherwise the four jobs of `Prefill32.attn`.
+fn Prefiller.attn_jobs(mut self, kc gpu.Buffer, vc gpu.Buffer, pos0 int, ntok int) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    stride := c.dim + 2 * c.nkv * c.hd
+    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    hd4 := c.hd / 4
+    fast := c.planes < 0 and pos0 + ntok <= 2048 and c.hd % 4 == 0 and hd4 <= 32 and 512 % hd4 == 0
+    if not fast
+        return self.pf.attn(
+            self.qkv,
+            kc,
+            vc,
+            self.scratch,
+            self.att,
+            pos0,
+            ntok,
+            c.nh,
+            c.nkv,
+            c.hd,
+            stride,
+            sb,
+        )
+    if not self.pipes.contains("attn tok")
+        self.pipes["attn tok"] = quant.gemv_entry_pipeline(self.dec.dev, "attn_two_tok", 1, 1, 1)?
+    [
+        gpu.Job(
+            p: self.pipes["attn tok"],
+            bufs: [self.qkv, kc, vc, self.att],
+            consts: [pos0, c.nkv, c.nh / c.nkv, c.hd, sb, c.nh, stride],
+            n: ntok * c.nh * 512,
+            tg: 512,
+        ),
+    ]
+
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
     mut out := names
@@ -1389,7 +1425,6 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
     stride := c.dim + 2 * w
     half := c.hd / 2
     eps_bits := decode.f32_bits(c.eps.to_f32())
-    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     mut flat := List[float]()
     for x in xs
         assert(x.len() == c.dim, "std.gpu.51: one input of dim numbers")
@@ -1419,20 +1454,7 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
         jobs.push(self.pf.rope(self.qkv, self.cs, self.sn, c.hd, stride, c.nh + c.nkv, ntok))
         jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, c.dim, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")
-        jobs.extend(self.pf.attn(
-            self.qkv,
-            kc,
-            vc,
-            self.scratch,
-            self.att,
-            pos0,
-            ntok,
-            c.nh,
-            c.nkv,
-            c.hd,
-            stride,
-            sb,
-        ))
+        jobs.extend(self.attn_jobs(kc, vc, pos0, ntok)?)
         names = tagged(names, jobs.len(), "attn")
         jobs.extend(self.apply(l.o, self.att, c.dim, self.ov, ntok, 0)?)
         names = tagged(names, jobs.len(), "pack+product o")
