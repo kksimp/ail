@@ -9,6 +9,7 @@
 ##     print("{p.width}x{p.height}, {p.planes.len()} planes")
 
 use std.image.av1
+use std.lane
 use std.image.av1tab
 use std.image.av1tx
 
@@ -90,6 +91,9 @@ SIG_COEF_CONTEXTS := 42
 SIG_COEF_CONTEXTS_2D := 26
 # The row stride of Dec.lv: the widest coded transform (32) and four columns of zeros.
 LV := 36
+# The row stride of the CDEF block buffer and where its filtered rows start (12 rows of 16).
+CDEF_ROWS := 16
+CDEF_OUT := 192
 SIG_COEF_CONTEXTS_EOB := 4
 
 SEG_LVL_ALT_Q := 0
@@ -3096,19 +3100,21 @@ fn Dec.lf_wide(mut self, plane int, at int, step int, log2 int)
 # Returns CdefFrame: the frame with each 8x8 block deringed.
 fn Dec.cdef(self) List[int]
     mut out := self.cur
+    # The 8x8 block with two samples around it, in rows of CDEF_ROWS, then the filtered rows (cdef_rows8).
+    mut blk := [0.to_i32() for _ in 0..CDEF_OUT + 64]
     mut r := 0
     while r < self.f.mi_rows
         mut c := 0
         while c < self.f.mi_cols
             idx := self.cdef_idx[self.cdef_at(r, c)]
             if idx != -1
-                self.cdef_block(mut out, r, c, idx)
+                self.cdef_block(mut out, mut blk, r, c, idx)
             c += 2
         r += 2
     out
 
 # The CDEF block process (7.15.1).
-fn Dec.cdef_block(self, mut out List[int], r int, c int, idx int)
+fn Dec.cdef_block(self, mut out List[int], mut blk List[i32], r int, c int, idx int)
     skip := self.skips[self.mi(r, c)] == 1
         and self.skips[self.mi(r + 1, c)] == 1
         and self.skips[self.mi(r, c + 1)] == 1
@@ -3124,14 +3130,14 @@ fn Dec.cdef_block(self, mut out List[int], r int, c int, idx int)
     dir := if pri == 0 then 0 else y_dir
     var_str := if (var >> 6) != 0 then min(floor_log2(var >> 6), 12) else 0
     pri = if var != 0 then (pri * (4 + var_str) + 8) >> 4 else 0
-    self.cdef_filter(mut out, 0, r, c, pri, sec, self.f.cdef_damping + bd, dir)
+    self.cdef_filter(mut out, mut blk, 0, r, c, pri, sec, self.f.cdef_damping + bd, dir)
     if self.planes == 1
         return
     upri := self.f.cdef_uv_pri[idx] << bd
     usec := self.f.cdef_uv_sec[idx] << bd
     udir := if upri == 0 then 0 else self.t.cdef_uv_dir[self.sub_x * 16 + self.sub_y * 8 + y_dir]
     for p in 1..3
-        self.cdef_filter(mut out, p, r, c, upri, usec, self.f.cdef_damping + bd - 1, udir)
+        self.cdef_filter(mut out, mut blk, p, r, c, upri, usec, self.f.cdef_damping + bd - 1, udir)
 
 # The CDEF direction process (7.15.2): [yDir, var].
 fn Dec.cdef_direction(self, r int, c int) List[int]
@@ -3196,6 +3202,7 @@ fn Dec.cdef_at_px(self, p int, x int, y int, sx int, sy int) int
 fn Dec.cdef_filter(
     self,
     mut out List[int],
+    mut blk List[i32],
     p int,
     r int,
     c int,
@@ -3269,6 +3276,25 @@ fn Dec.cdef_filter(
         sw0 := sw[0]
         sw1 := sw[4]
         cur := self.cur
+        if w == 8 and pri_adj <= 16 and sec_adj <= 16
+            mut bo := List[int]()
+            for t in 0..12
+                if prim[t]
+                    bo.push(dy[t] * CDEF_ROWS + dx[t])
+            for t in 0..12
+                if not prim[t]
+                    bo.push(dy[t] * CDEF_ROWS + dx[t])
+            row0 := self.px_at(p, x0, y0)
+            for rr in 0..h + 4
+                src := row0 + (rr - 2) * stride - 2
+                for cc in 0..12
+                    blk[rr * CDEF_ROWS + cc] = cur[src + cc].to_i32()
+            cdef_rows8(mut blk, h, bo, pri, sec, pri_adj, sec_adj, pw0, pw1, sw0, sw1)
+            for i in 0..h
+                row := self.px_at(p, x0, y0 + i)
+                for j in 0..8
+                    out[row + j] = blk[CDEF_OUT + i * 8 + j].to_int()
+            return
         for i in 0..h
             row := self.px_at(p, x0, y0 + i)
             for j in 0..w
@@ -3397,6 +3423,100 @@ fn Dec.cdef_filter(
             out[at] = clip3(lo, hi, x + ((8 + sum - neg) >> 4))
 
 # constrain (7.15.3) with its damping adjustment worked out by the caller.
+# The rows of an 8-wide CDEF block on lanes (7.15.2), eight samples at a time: `blk` holds the block with two
+# samples around it (row `i`, column `j` at `(i + 2) * CDEF_ROWS + j + 2`) and gets the filtered rows at
+# `CDEF_OUT + i * 8`. `bo` holds the four primary then eight secondary tap offsets. The same arithmetic as the scalar path: constrain is `clamp(d, -t, t)` with
+# `t = max(0, s - (|d| >> adj))`, the shift a multiply by `2^(16 - adj)` then a shift by 16.
+fn cdef_rows8(
+    mut blk List[i32],
+    h int,
+    bo List[int],
+    pri int,
+    sec int,
+    pri_adj int,
+    sec_adj int,
+    pw0 int,
+    pw1 int,
+    sw0 int,
+    sw1 int,
+)
+    zero := lane.I32x8.splat(0)
+    eight := lane.I32x8.splat(8)
+    ps := lane.I32x8.splat(pri)
+    ss := lane.I32x8.splat(sec)
+    pm := lane.I32x8.splat(1 << (16 - pri_adj))
+    sm := lane.I32x8.splat(1 << (16 - sec_adj))
+    pw0v := lane.I32x8.splat(pw0)
+    pw1v := lane.I32x8.splat(pw1)
+    sw0v := lane.I32x8.splat(sw0)
+    sw1v := lane.I32x8.splat(sw1)
+    mut i := 0
+    while i < h
+        at := (i + 2) * CDEF_ROWS + 2
+        x := lane.I32x8.load_i32(blk, at)
+        v0 := lane.I32x8.load_i32(blk, at + bo[0])
+        v1 := lane.I32x8.load_i32(blk, at + bo[1])
+        v2 := lane.I32x8.load_i32(blk, at + bo[2])
+        v3 := lane.I32x8.load_i32(blk, at + bo[3])
+        s0 := lane.I32x8.load_i32(blk, at + bo[4])
+        s1 := lane.I32x8.load_i32(blk, at + bo[5])
+        s2 := lane.I32x8.load_i32(blk, at + bo[6])
+        s3 := lane.I32x8.load_i32(blk, at + bo[7])
+        s4 := lane.I32x8.load_i32(blk, at + bo[8])
+        s5 := lane.I32x8.load_i32(blk, at + bo[9])
+        s6 := lane.I32x8.load_i32(blk, at + bo[10])
+        s7 := lane.I32x8.load_i32(blk, at + bo[11])
+        hi := x
+            .max(v0)
+            .max(v1)
+            .max(v2)
+            .max(v3)
+            .max(s0)
+            .max(s1)
+            .max(s2)
+            .max(s3)
+            .max(s4)
+            .max(s5)
+            .max(s6)
+            .max(s7)
+        lo := x
+            .min(v0)
+            .min(v1)
+            .min(v2)
+            .min(v3)
+            .min(s0)
+            .min(s1)
+            .min(s2)
+            .min(s3)
+            .min(s4)
+            .min(s5)
+            .min(s6)
+            .min(s7)
+        mut sum := zero
+        if pri > 0
+            sum = sum.wrapping_add(pw0v.wrapping_mul(cdef_cons(v0.wrapping_sub(x), ps, pm, zero)))
+            sum = sum.wrapping_add(pw0v.wrapping_mul(cdef_cons(v1.wrapping_sub(x), ps, pm, zero)))
+            sum = sum.wrapping_add(pw1v.wrapping_mul(cdef_cons(v2.wrapping_sub(x), ps, pm, zero)))
+            sum = sum.wrapping_add(pw1v.wrapping_mul(cdef_cons(v3.wrapping_sub(x), ps, pm, zero)))
+        if sec > 0
+            sum = sum.wrapping_add(sw0v.wrapping_mul(cdef_cons(s0.wrapping_sub(x), ss, sm, zero)))
+            sum = sum.wrapping_add(sw0v.wrapping_mul(cdef_cons(s1.wrapping_sub(x), ss, sm, zero)))
+            sum = sum.wrapping_add(sw0v.wrapping_mul(cdef_cons(s2.wrapping_sub(x), ss, sm, zero)))
+            sum = sum.wrapping_add(sw0v.wrapping_mul(cdef_cons(s3.wrapping_sub(x), ss, sm, zero)))
+            sum = sum.wrapping_add(sw1v.wrapping_mul(cdef_cons(s4.wrapping_sub(x), ss, sm, zero)))
+            sum = sum.wrapping_add(sw1v.wrapping_mul(cdef_cons(s5.wrapping_sub(x), ss, sm, zero)))
+            sum = sum.wrapping_add(sw1v.wrapping_mul(cdef_cons(s6.wrapping_sub(x), ss, sm, zero)))
+            sum = sum.wrapping_add(sw1v.wrapping_mul(cdef_cons(s7.wrapping_sub(x), ss, sm, zero)))
+        # x + ((8 + sum - (sum < 0)) >> 4), clamped to the taps' range.
+        y := x.wrapping_add(sum.wrapping_add(sum.shr(31)).wrapping_add(eight).shr(4))
+        y.min(hi).max(lo).store_i32(mut blk, CDEF_OUT + i * 8)
+        i += 1
+
+# constrain of 7.15.2 on lanes: `clamp(d, -t, t)`, `t = max(0, s - ((|d| * m) >> 16))`.
+fn cdef_cons(d lane.I32x8, s lane.I32x8, m lane.I32x8, zero lane.I32x8) lane.I32x8
+    t := s.wrapping_sub(d.abs().wrapping_mul(m).shr(16)).max(zero)
+    d.min(t).max(zero.wrapping_sub(t))
+
 fn constrain_adj(diff int, threshold int, adj int) int
     a := if diff < 0 then 0 - diff else diff
     mut v := threshold - (a >> adj)
