@@ -76,7 +76,9 @@ fn main() ! gpu.GpuError
 
 **std.gpu.8** — `gpu.vec([f(..) par for r in 0..n])` is a `gpu.Vec`, a list of `float` that may stay on the GPU. Offloaded
 under `--accel` as in std.gpu.6, the dispatch joins the thread's open command buffer and returns at once with no wait,
-so a pass of many kernels commits once; elsewhere the vector holds the list, so one program runs on every host. A kernel
+so a pass of many kernels commits once. A comprehension whose result is a vector, or that reads one with `v.as_list()`, is
+offloaded whatever its length (the minimum of std.gpu.6 does not apply), so a short step does not cut a chain of
+vectors in two; elsewhere the vector holds the list, so one program runs on every host. A kernel
 call takes a vector as `v.as_list()` and binds its buffer without a copy (the dispatches run in program order); when
 that call is not offloaded the vector's numbers are read first. `v.to_list()`, `v.get(i)` and `gpu.flush()` commit and
 wait; `v.len()` does not. `v.free()` gives the device buffer back. `v.as_list()` traps on a vector that is still on the
