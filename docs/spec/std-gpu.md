@@ -600,7 +600,8 @@ products in the stream form (std.gpu.52); there, with Metal, a token is one comm
 buffer, and after committing it `step` encodes the next token's buffer while the device runs (`token.STEP_AHEAD`, the same bits;
 the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
-as `run_chunks_with` does. `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+as `run_chunks_with` does; after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
+the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
 activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
@@ -723,7 +724,8 @@ copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf
 copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
 `fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
 file's own pages (`newBufferWithBytesNoCopy` over the whole pages around the range), with no copy, and a kernel sees the
-range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range`. Such a buffer is
+range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range` (with `AIL_GPU_MAP_REPORT=1` a line on stderr says which ranges were mapped and why the
+others were copied, and one says each stacked matrix copied). Such a buffer is
 read-only for kernels, and the view must outlive it. In `std.gpu.token`, a `Span` is a range of a mapped file (`off`,
 `len`); `token.upload_qmat_at(dev, view, cols, parts)` takes `QSpan`s (`rows`, `w`, `sc`, `bi` as spans, a `bias`) and
 `token.upload_kmat_at(dev, view, cols, parts)` takes `KSpan`s (`fmt`, `rows`, `w`, `bias`), and both make the `QMat` of
