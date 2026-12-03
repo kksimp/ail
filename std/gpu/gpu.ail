@@ -518,6 +518,19 @@ pub fn Device.wait_prepared(self, p Prepared, opts int) ! GpuError
             if status != 4
                 return GpuError(why: "std.gpu.5: the kernel did not complete (status {status}): {error_text(msg0(cmd, "error"))}")
 
+## The device time of `p` after `wait_prepared`, in nanoseconds: its last command buffer's `GPUEndTime` minus its first's
+## `GPUStartTime` (std.gpu.50), so a caller that splits work between the CPU and the GPU sees the GPU's own finish; 0 when
+## the device reports no times.
+pub fn Device.prepared_ns(self, p Prepared) int
+    if p.cmds.len() == 0
+        return 0
+    unsafe
+        gs := kvc_seconds(p.cmds[0], "GPUStartTime")
+        ge := kvc_seconds(p.cmds[p.cmds.len() - 1], "GPUEndTime")
+        if gs <= 0.0 or ge < gs
+            return 0
+        ((ge - gs) * 1000000000.0).to_int()
+
 ## A number property of an Objective-C object read through key-value coding as text, so no floating-point return is needed
 ## from `objc_msgSend` (timing only).
 fn kvc_seconds(o int, key str) float
