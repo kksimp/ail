@@ -122,9 +122,9 @@ process may use, each region using only the workers its work repays
 number, 1 to 64; anything else is ignored) sets the size (`conc.par.9`,
 `conc.par.7`). `spawn f(args)` takes a free
 function of the subset's types and copies a list argument (`conc.share.1`);
-`t.wait()?` is the task's result, and if the task trapped it ends the
-program as an uncaught `Trapped` does: `error: Trapped(rule: "R", message:
-"L:C: M")` on standard error, exit status 1. A `par for` gives the
+`t.wait()?` is the task's result, and if the task trapped it passes
+`Trapped` on (ADR 1473); uncaught in `main` it is reported as `error:
+Trapped(rule: "R", message: "L:C: M")` on standard error, exit status 1. A `par for` gives the
 sequential result (`conc.par.1`): a chunk that traps, or a sum that would
 leave `int` at any point, makes it run in order (`conc.par.4`,
 `conc.par.11`), except in a loop that updates an atomic, which reports the
@@ -134,6 +134,24 @@ interpreter's wherever the interpreter defines it (`conc.task.9`); `print`
 holds a lock for one statement, so lines from different tasks don't mix.
 On macOS the threads are libSystem's pthreads, bound at load by dyld. *(ADRs
 0599–0601)*
+
+```ail rules=native.task.1
+fn pick(n int) int
+    xs := [10, 20, 30]
+    xs[n]
+
+fn sum(a int, b int) int ! Trapped
+    x := spawn pick(a)
+    y := spawn pick(b)
+    x.wait()? + y.wait()?
+
+fn main()
+    print(sum(0, 2) else 0)
+    s := sum(1, 8) else err
+        print(err.rule)   # type.coll.4
+        0
+    print(s)
+```
 
 **native.task.2** — A pool worker asleep in a blocking network wait
 (`accept`, a read, a write or a connect) stops counting as running, as in

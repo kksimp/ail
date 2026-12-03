@@ -5,6 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer approved `TaskGroup[T]` as a language change on 2026-11-26 and asked for its gaps to be filled
 - **Topic:** 9 — Concurrency
 - **Spec rules:** [conc.task.8](../spec/11-concurrency.md), [conc.task.10](../spec/11-concurrency.md)
+- **Amended by:** [ADR 1473](1473-traps-of-fallible-tasks-are-trapped.md)
 - **Amends:** [ADR 1204](1204-task-group-results.md), [ADR 0187](0187-trapped-and-task-groups.md), [ADR 0996](0996-try-recv-and-group-fields.md)
 
 ## Context
@@ -24,7 +25,8 @@ couldn't be a field of a `unique` struct, so a type that starts jobs couldn't co
   or trapped; the tasks added after it are cancelled (`conc.cancel.1`) and still waited, so none is left running.
   After a failure there are no results.
 - A trap in a task of such a group ends the program, as `t.wait()` of a task with errors of its own already does
-  natively.
+  natively. *(Amended by [ADR 1473](1473-traps-of-fallible-tasks-are-trapped.md): the trap is the
+  group's failure `Trapped`.)*
 - A failed task whose error `wait_all` never reported ends the program when the group's block ends (or its owner is
   released), reported as an error that reached `main`, with the context line "a task of a `TaskGroup` failed and
   `wait_all()` never read its error". An error is never dropped silently; the same holds for traps (ADR 0187).
