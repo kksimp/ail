@@ -1377,7 +1377,8 @@ fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
     self.pipes[key]
 
 ## The float product of rows of `m` (`rows` of them, the slice `offs` binds) by `ntok` tokens of `x` into `out` (std.gpu.55): the
-## small-batch product for up to 8 tokens (`AIL_GPU_GEMV_T` N uses it up to N tokens, 0 never; `AIL_GPU_GEMVT_RPS` its rows a
+## small-batch product for 1 or 2 tokens (M2: 14.8 and 25.2 ms a batch against 32.5 and 32.8 with the tile of 8, but 45.8 at 4;
+## `AIL_GPU_GEMV_T` N uses it up to N tokens, at most 8, 0 never; `AIL_GPU_GEMVT_RPS` its rows a
 ## SIMD group, 1, 2 or 4), else the tiled one.
 fn Prefiller.fprod(
     mut self,
@@ -1389,7 +1390,7 @@ fn Prefiller.fprod(
     offs List[int],
 ) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
-    upto := (env.get("AIL_GPU_GEMV_T") else "8").to_int() else 8
+    upto := (env.get("AIL_GPU_GEMV_T") else "2").to_int() else 2
     if ntok <= upto.min(8)
         rk := (env.get("AIL_GPU_GEMVT_RPS") else "2").to_int() else 2
         rps := if rk == 1 or rk == 4 then rk else 2
