@@ -42,10 +42,11 @@ The batch of 32 chooses the tokens of 32 steps in every row. At 64 tokens with h
 
 ## Rejected alternatives
 
-- **Tile 64 with f32 weights**: its threadgroup memory leaves one threadgroup a core; 3.7 times slower than tile 32. With half
+- **Tile 64 with f32 weights**: 3.7 times slower than tile 32, most likely because its 20 KB of threadgroup memory leave one
+  threadgroup a core. With half
   weights it ties tile 32, so 32 stays the default.
-- **Half-precision activations in the tiles too**: the decode step reads f32 activations into its products; kept f32 so the
-  batch stays near the step's numbers.
+- **Half-precision activations in the tiles too**: not measured yet. With a tile of 32 tokens the activations' tile is half the
+  size of the weights' f32 tile, so halving the weights saves more memory; a follow-up can try both.
 - **The integer product with more tokens a pass**: it still reads each weight once a digit and folds every group; the float
   product reads it once a tile.
 
