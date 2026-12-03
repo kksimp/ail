@@ -41,8 +41,22 @@ using namespace metal;
 #define MF_WT float
 #define MF_WM simdgroup_float8x8
 #endif
+// `MF_HALFX` 1: the activations' tile in half precision too (the precision of the half-activation mode's own products)
+#ifndef MF_HALFX
+#define MF_HALFX 0
+#endif
+#if MF_HALFX
+#define MF_XT half
+#define MF_XT4 half4
+#define MF_XM simdgroup_half8x8
+#else
+#define MF_XT float
+#define MF_XT4 float4
+#define MF_XM simdgroup_float8x8
+#endif
 // threadgroup memory in floats: the tiles of a step, or after the last step the `MF_BT * MF_BR` results, whichever is larger
-#define MF_TILES (MF_BT * MF_LD + (MF_BR * MF_LD * sizeof(MF_WT) + 3) / 4)
+#define MF_XOFF ((MF_BT * MF_LD * sizeof(MF_XT) + 15) / 16 * 4)
+#define MF_TILES (MF_XOFF + (MF_BR * MF_LD * sizeof(MF_WT) + 3) / 4)
 #define MF_SMEM (MF_TILES > MF_BT * MF_BR ? MF_TILES : MF_BT * MF_BR)
 #ifndef MF_NAME
 #define MF_NAME gemm_u4f
@@ -71,8 +85,8 @@ kernel void MF_NAME(
     uint sg [[simdgroup_index_in_threadgroup]]) {
     // the tiles of a step; after the last step, the results
     threadgroup float smem[MF_SMEM];
-    threadgroup float *xs = smem;
-    threadgroup MF_WT *ws = (threadgroup MF_WT *)(smem + MF_BT * MF_LD);
+    threadgroup MF_XT *xs = (threadgroup MF_XT *)smem;
+    threadgroup MF_WT *ws = (threadgroup MF_WT *)(smem + MF_XOFF);
     threadgroup float *cs = smem;
     int nrt = (rows + MF_BR - 1) / MF_BR;
     int r0 = (int(tg) % nrt) * MF_BR;
@@ -104,7 +118,7 @@ kernel void MF_NAME(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int q = 0; q < (MF_BT * 8 + 127) / 128; q++) {
             int e = int(tid) + 128 * q;
-            if (e < MF_BT * 8) *(threadgroup float4 *)(xs + e / 8 * MF_LD + e % 8 * 4) = u[q];
+            if (e < MF_BT * 8) *(threadgroup MF_XT4 *)(xs + e / 8 * MF_LD + e % 8 * 4) = MF_XT4(u[q]);
         }
         threadgroup MF_WT *wr = ws + lr * MF_LD + 2 * lb;
         for (int k = 0; k < 2; k++) {
@@ -117,7 +131,7 @@ kernel void MF_NAME(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int kk = 0; kk < MF_BK; kk += 8) {
-            simdgroup_float8x8 a[MF_SGT];
+            MF_XM a[MF_SGT];
             MF_WM bm[MF_SGR];
             for (int i = 0; i < MF_SGT; i++) simdgroup_load(a[i], xs + (st + 8 * i) * MF_LD + kk, MF_LD);
             for (int j = 0; j < MF_SGR; j++) simdgroup_load(bm[j], ws + (sr + 8 * j) * MF_LD + kk, MF_LD, ulong2(0, 0), true);

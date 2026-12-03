@@ -756,7 +756,7 @@ fn main() ! gpu.GpuError
     print(m.rows)
 ```
 
-**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw)` (`bt` 8, 32 or
+**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw, halfx)` (`bt` 8, 32 or
 64 tokens a tile; any other traps) and `quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, bt,
 offs)` make `out[t * rows + row]`, the product of `rows` rows of an MLX 4-bit matrix (`cols` columns, `group` a multiple of 32)
 by token `t` of the `ntok` tokens of `x` (f32, token-major), plus `bias[row]` where `hasb`; `offs` are the buffers' byte offsets
@@ -787,7 +787,7 @@ fn main() ! gpu.GpuError
     x := dev.buffer(4 * 2 * 32)?
     x.write_f32([1.0 for _ in 0..64])
     out := dev.buffer(4 * 2 * 16)?
-    p := quant.gemm_f_pipeline(dev, 8, false)?
+    p := quant.gemm_f_pipeline(dev, 8, false, false)?
     dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
     print(out.read_f32(32)[0])
 ```
