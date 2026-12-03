@@ -14,6 +14,8 @@ fn is_rows_name(name str) bool
         or name == "rows_q8_0"
         or name == "rows_q4_k"
         or name == "rows_q6_k"
+        or name == "rows_q6_k_fast"
+        or name == "rows_q4_k_planes"
 
 ## The trap of a check that returned `code` (0 for no failure), for the method `name`.
 fn Lower.rows_guard(mut self, code int, name str, rule str, npos ast.Pos)
@@ -30,7 +32,8 @@ fn Lower.rows_guard(mut self, code int, name str, rule str, npos ast.Pos)
 ## `ys.rows_*(...)`; none (not this call) for a receiver or arguments it does not take.
 fn Lower.rows_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos ast.Pos) Val?
     f32 := name.starts_with("rows_u4i8_f32")
-    want := if name.starts_with("rows_u4i8") then 11 else 7
+    six := name == "rows_q6_k_fast" or name == "rows_q4_k_planes"
+    want := if name.starts_with("rows_u4i8") then 11 elif six then 6 else 7
     if args.len() != want
         return none
     for a in args
@@ -41,6 +44,8 @@ fn Lower.rows_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos a
         return none
     if name.starts_with("rows_u4i8")
         return self.rows_u4i8_call(ys, name, args, npos)
+    if six
+        return self.rows_q6f_call(ys, name, args, npos)
     self.rows_q_call(ys, name, args, npos)
 
 fn Lower.rows_floats(mut self, e ast.Expr, elem Ty) Val?
@@ -131,4 +136,27 @@ fn Lower.rows_q_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Po
     self.rows_guard(code, name, if kind == 3 then "type.bytes.54" else "type.bytes.33", npos)
     span := op("add", [op("mul", [n[1].id, konst(4294967296, Ty.Int)], Ty.Int), n[2].id], Ty.Int)
     call("rt.rows_q", [k, ys.id, w.list, w.from, xt.id, sx.id, cx.id, n[0].id, span], Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)
+
+## `ys.rows_q6_k_fast(w, xt, sx, nb, r0, r1)` (type.bytes.55, ADR 1463): by `rt.rows_q6f` after `rt.rows_q6f_check`;
+## `ys.rows_q4_k_planes` with the same arguments (type.bytes.56, ADR 1469) by `rt.rows_q4k3` after `rt.rows_q4k3_check`.
+fn Lower.rows_q6f_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Pos) Val?
+    f := if name == "rows_q6_k_fast" then "rt.rows_q6f" else "rt.rows_q4k3"
+    w := self.bdot_operand(args[0].value)?
+    xt := self.lower_value(args[1].value, Ty.Bytes)?
+    sx := self.rows_floats(args[2].value, Ty.Float)?
+    mut n := List[Val]()
+    for i in 3..6
+        n.push(self.lower_value(args[i].value, Ty.Int)?)
+    if xt.ty != Ty.Bytes
+        return self.unsupported(npos, "`.{name}()` with these arguments")
+    for v in n
+        if v.ty != Ty.Int
+            return self.unsupported(npos, "`.{name}()` with these arguments")
+    wn := op("sub", [w.to, w.from], Ty.Int)
+    code := call("{f}_check", [wn, xt.id, sx.id, n[0].id, n[1].id, n[2].id], Ty.Int)
+    rule := if f == "rt.rows_q6f" then "type.bytes.55" else "type.bytes.56"
+    self.rows_guard(code, name, rule, npos)
+    span := op("add", [op("mul", [n[1].id, konst(4294967296, Ty.Int)], Ty.Int), n[2].id], Ty.Int)
+    call(f, [ys.id, w.list, w.from, xt.id, sx.id, n[0].id, span], Ty.Unit)
     Val(id: -1, ty: Ty.Unit)

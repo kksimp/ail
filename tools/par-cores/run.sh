@@ -29,4 +29,18 @@ want=$(AIL_THREADS=1 "$tmp/compute")
 got=$(AIL_CPU_SYSFS=tools/par-cores/hybrid22 AIL_PAR_WIDE=1 AIL_PAR_LOG=1 "$tmp/compute" 2>"$tmp/wide.log")
 if [ "$got" != "$want" ]; then echo "par-cores: wide result '$got' wanted '$want'"; bad=1; fi
 if [ "$(nproc)" -ge 4 ] && ! grep -q "4 of 2 workers" "$tmp/wide.log"; then echo "par-cores: no wide region: $(head -2 "$tmp/wide.log")"; bad=1; fi
+# The spare pool (conc.par.28): with the 2 + 2 tree the spare pool is the 2 slow CPUs (2-3), a spare task's
+# thread is bound to them, and the results are those of the default pool; one spare worker still runs a task
+# that waits for a task of its own.
+./ail build tools/par-cores/probes/spare.ail -o "$tmp/spare"
+sp=$(AIL_CPU_SYSFS=tools/par-cores/hybrid22 "$tmp/spare")
+case "$sp" in
+  *"spare 2"*"loop true"*"nested true"*"default true"*) ;;
+  *) echo "par-cores: spare pool wanted spare 2 and true results, got: $sp"; bad=1 ;;
+esac
+if [ "$(nproc)" -ge 4 ]; then
+  case "$sp" in *"2-3") ;; *) echo "par-cores: a spare task was not bound to CPUs 2-3: $sp"; bad=1 ;; esac
+fi
+sp1=$(AIL_SPARE_THREADS=1 timeout 60 "$tmp/spare") || { echo "par-cores: spare pool of one stalled"; bad=1; }
+case "$sp1" in *"spare 1"*"nested true"*) ;; *) echo "par-cores: spare 1 got: $sp1"; bad=1 ;; esac
 if [ $bad = 0 ]; then echo "par-cores: GREEN"; else echo "par-cores: RED"; exit 1; fi

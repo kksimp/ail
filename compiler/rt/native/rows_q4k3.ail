@@ -1,0 +1,70 @@
+## `ys.rows_q4_k_planes(w, xt, sx, nb, r0, r1)` (type.bytes.56, ADR 1469): `rows_q4_k` for one to five tokens of three digit
+## planes each, the exact form of a prompt block. The tokens are in the lanes of `block_i8` (lanes `3j..3j + 2` the planes of
+## token `j`), or one token's three planes are as they are (`3 * 256 * nb` bytes, as `rows_q4_k` takes them). The sums are
+## those of `block_q4_k` (the block kernel of the CPU), a token's three lanes joined as `s0 + 256 * s1 + 65536 * s2` in place
+## (`vec_join3`), and the fold that of `rows_q4_k` in token lanes (`vec_fold_q4kk`), so each token gets the float it gives
+## alone.
+
+## Why `rows_q4_k_planes` cannot run (`wn` the bytes of `w`): 0 for no reason, else the code of `rows_trap`.
+fn rows_q4k3_check(wn int, xt str, sx List[float], nb int, r0 int, r1 int) int
+    if nb < 1 or nb > 1048576
+        return 1
+    if r0 < 0 or r1 < r0 or r1 > 2147483647 or r1 * nb * 144 > wn
+        return 2
+    n := load64(str_addr(xt))
+    xk := 256 * nb
+    sn := load64(list_addr(sx))
+    if sn == 0 or sn % nb != 0
+        return 4
+    k := sn / nb
+    if (r1 - r0) * k > 134217728
+        return 6
+    if k == 1 and n == 3 * xk
+        return 0
+    if n != 4 * xk and n != 8 * xk and n != 16 * xk
+        return 3
+    if 3 * k > n / xk
+        return 11
+    0
+
+## Pushes the `k` floats of each row `r0..r1` of `w` (from byte `wo`) to `ys`, token the faster index.
+fn rows_q4k3(ys List[float], w str, wo int, xt str, sx List[float], nb int, span int)
+    r0 := span.shr(32)
+    r1 := span.bit_and(4294967295)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
+    rows_room(ys, rows * k)
+    if rows == 0
+        return
+    if k == 1 and rows_q4k_raw3(xt, nb)
+        rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
+        return
+    tw := load64(str_addr(xt)) / (256 * nb)
+    step := (ROWS_CHUNK / (2 * tw * nb)).max(1)
+    out := list_news(1)
+    # `sx` padded with zeros to `kp` tokens when `k` is not a multiple of 4, and the pad lanes dropped (`rows_q4kk_blk`).
+    kp := (k + 3) / 4 * 4
+    kpad := list_news(if kp != k then kp * (nb + 1) else 1)
+    kk := rows_q4kk_blk(load64(list_addr(sx) + 16), nb, k, tw, load64(list_addr(kpad) + 16))
+    blkj := alloc_raw(32, KIND_ATOMIC)
+    store64(blkj + 8, k)
+    store64(blkj + 24, 8 * tw)
+    mut a := r0
+    while a < r1
+        b := r1.min(a + step)
+        bmq_run(2, out, w, wo, xt, nb, a.shl(32).bit_or(b))
+        o := load64(list_addr(out) + 16)
+        # Two groups of `tw` lanes a super-block (`sumi`, then `summs`), each token's three lanes joined into lane `j`.
+        store64(blkj, o)
+        store64(blkj + 16, 2 * (b - a) * nb)
+        vec_join3(blkj)
+        rows_q4kk_run(
+            kk,
+            ys,
+            o,
+            str_addr(w) + 16 + wo + 144 * nb * a,
+            k,
+            b - a,
+            load64(list_addr(kpad) + 16),
+        )
+        a = b

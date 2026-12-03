@@ -1,0 +1,94 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The heap goal held to the memory the system has free (mem.gc.5, ADR 1464). A goal
+## widened for speed (`heap_goal.ail`) lets the heap grow to several times
+## the live bytes; on a machine short of memory that growth goes to swap, a
+## collection then reads swapped pages and takes longer, and a longer
+## collection widens the goal again. So a goal above `HA_MIN` is cut so that
+## the live bytes and the goal fit in three quarters of what the heap holds
+## plus what the system has available. It never goes below one times the live
+## bytes or the floor, and a program's own settings (mem.gc.9) are left as
+## they are.
+## Linux reads `MemAvailable` from /proc/meminfo; macOS and Windows keep the
+## goal as it is for now. Names here start with `ha_`.
+
+# Its words of the heap state block, `HA_BUF` and `HA_OFF`, are named in heap_goal.ail.
+## Goals this small are never checked: they cannot press a machine, and a
+## program that collects often pays no reading.
+HA_MIN := 268435456
+HA_BUF_SIZE := 4096
+
+## `goal` held so that the live bytes and the goal fit in three quarters of
+## the memory the heap may count on: the pages it holds now and the memory the
+## system has available. At least `least` and `floor`.
+fn ha_cap(goal int, least int, floor int) int
+    if goal <= HA_MIN or hs(HA_OFF) != 0 or hs(HG_UGROW) > 0 or hs(HG_UFLOOR) > 0
+        return goal
+    if target() != 0 and target() != 1
+        return goal
+    avail := ha_avail()
+    if avail < 0
+        return goal
+    held := hs(H_TOP) - hs(H_BASE) - hs(HG_OUT) * PAGE
+    room := (held + avail) / 4 * 3 - hs(H_LIVE)
+    mut g := if goal > room then room else goal
+    if g < least
+        g = least
+    if g < floor
+        g = floor
+    if g > goal then goal else g
+
+## The bytes the system has available (`MemAvailable`), or -1 when it does
+## not say. Allocates nothing: a collection is running.
+fn ha_avail() int
+    mut b := hs(HA_BUF)
+    if b == 0
+        b = sys_mmap(HA_BUF_SIZE)
+        if b <= 0
+            return -1
+        hset(HA_BUF, b)
+    path := str_addr("/proc/meminfo")
+    n := load64(path)
+    copy_bytes(b, path + 16, n)
+    store8(b + n, 0)
+    # O_RDONLY | O_CLOEXEC.
+    fd := os_open(b, 524288, 0)
+    if fd < 0
+        # No /proc: stop asking.
+        hset(HA_OFF, 1)
+        return -1
+    got := os_read(fd, b, HA_BUF_SIZE - 1)
+    os_close(fd)
+    if got <= 0
+        return -1
+    ha_field(b, got, str_addr("MemAvailable:"))
+
+## The number of kilobytes after the label at `key` (a string's address) in
+## the `n` bytes at `b`, in bytes; -1 when the label is not there.
+fn ha_field(b int, n int, key int) int
+    k := load64(key)
+    mut i := 0
+    while i + k <= n
+        mut same := true
+        mut j := 0
+        while same and j < k
+            if load8(b + i + j) != load8(key + 16 + j)
+                same = false
+            j += 1
+        if same
+            mut p := i + k
+            while p < n and load8(b + p) == 32
+                p += 1
+            mut v := 0
+            mut digits := 0
+            while p < n and load8(b + p) >= 48 and load8(b + p) <= 57
+                v = v * 10 + load8(b + p) - 48
+                digits += 1
+                p += 1
+            return if digits > 0 then v * 1024 else -1
+        # The next line.
+        while i < n and load8(b + i) != 10
+            i += 1
+        i += 1
+    -1

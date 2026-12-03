@@ -1021,6 +1021,38 @@ fn main()
     print(total)
 ```
 
+**conc.par.28** — *(experimental)* A program can ask how many cores of each kind there are and run work on the
+cores the default pool does not use. `task.cores_logical()` is the number of logical cores the process may run on,
+`task.cores_fast()` the performance cores (`conc.par.26`) and `task.cores_slow()` the efficiency cores; on a machine
+whose cores are alike `cores_fast()` is every core and `cores_slow()` is 0, and on every machine
+`cores_fast() + cores_slow() == cores_logical()`. The spare pool is a second set of workers with a queue of its own:
+`task.spare_threads()` is how many it has, the efficiency cores of a machine that reports two kinds (0 on a machine
+with alike cores, and on Windows, where a thread cannot be kept on them), or `n` when `AIL_SPARE_THREADS=n` is set
+(0 for none). After `task.spare(true)` the tasks the calling thread starts with `spawn` run in the spare pool,
+until `task.spare(false)` or until the calling task ends. A task in the spare pool starts its tasks and the runners
+of its `par for` loops there too, and its loops use at most `task.spare_threads()` workers, so it never takes a worker
+from the default pool. A spare worker is kept off the fast cores: on Linux it is bound to the slow CPUs, on macOS it
+runs at the quality-of-service class 17 (`AIL_SPARE_QOS` names another), and the spare workers sleep with no
+spinning. With no spare pool `task.spare` does nothing and the tasks run in the default pool, so a program that must
+not share the main cores checks `task.spare_threads() > 0` first. Results are those of the sequential program
+(`conc.par.1`); only where a task runs changes. `task.spare` has the `io` effect, the queries none.
+*(ADR 1466; see also `conc.par.24`, `conc.par.27`)*
+
+```ail rules=conc.par.28
+fn work(n int) int
+    mut s := 0
+    for i in 0..n
+        s += i % 7
+    s
+
+fn main() ! Trapped
+    print(task.cores_fast() + task.cores_slow() == task.cores_logical())   # true
+    task.spare(true)
+    h := spawn work(1000)    # in the spare pool when there is one
+    task.spare(false)
+    print(h.wait()?)         # 2997
+```
+
 **conc.par.18** — `task.threads()` returns the pool's cap: at the start
 `AIL_THREADS`, or the cores the process may use (`conc.par.17`).
 `task.set_threads(n)` sets the cap to `n`, clamped to 1 to 64, from the next

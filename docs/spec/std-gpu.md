@@ -595,10 +595,18 @@ first failure. `Device.run_chunks_with(chunks, opts)` is the same with an encodi
 `Decoder.step` (std.gpu.46) runs a token as one chunk for the first layer, then one for every nine (the last also has the head
 and the argmax), spins on the last, and, with half-precision activations and `maxn` a multiple of 64, sums the attention with
 128-bit loads in the same order and finds the largest logit with 1024 threads (the same token for finite logits), and below
-position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode); `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+position 2048 runs a head's attention in one job (the sums in the GPU's own order, as the products of the float mode) and the
+products in the stream form (std.gpu.52); there, with Metal, a token is one command buffer whose jobs read the position from a
+buffer, and after committing it `step` encodes the next token's buffer while the device runs (`token.STEP_AHEAD`, the same bits;
+the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
+chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
+as `run_chunks_with` does. `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
-activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, and 12.98 ms with `step`'s default. *(ADR 1438, ADR 1456)*
+activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
+11.64 ms with the stream products, 11.23 ms encoding ahead, and 10.90 ms with `step`'s default, whose attention also takes
+the short-run shape (`token.STEP_ATTN2`: the scores a SIMD group a position, the values in `half4` loads; at position 1023
+11.92 ms against 13.58). *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
 tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
@@ -619,7 +627,12 @@ tokens are those of one-token heads (the first largest of the same logits). `Job
 bfloat16 scales as `sfmt`) and multiplies the `f32` activations with fused multiply-adds, a SIMD group of 32 threads making 4
 rows with 128-bit weight loads and `simd_sum`; the norm, SwiGLU and attention sum write plain `f32` vectors (no packing). The
 numbers are not those of the f32 profile or the CPU (the sums are in the GPU's order), the integer modes (`planes` 3 and 1)
-stay the exact options, and a `Prefiller` of a float decoder packs one digit. `planes` -1 is the same mode with half-precision activations (a group of 64 only): `quant.gemv_u4h` with the producers `rms_h`, `swiglu_h` and `attn_sum_h`, half the activation reads; the products use the shape of each class that measured best. *(ADR 1448)*
+stay the exact options, and a `Prefiller` of a float decoder packs one digit. `planes` -1 is the same mode with half-precision activations (a group of 64 only): `quant.gemv_u4h` with the producers `rms_h`, `swiglu_h` and `attn_sum_h`, half the activation reads; the products use the shape of each class that measured best. With half-precision activations
+`Decoder.step` runs the products in the stream form (`token.STEP_STREAM`; `quant.gemv_s_pipeline(dev, lb, rps, nsg, ks)` and
+`quant.gemv_s_job`, `tools/gpu/msl/gemvs.h`): a lane reads `lb` bytes (4, 8 or 16) of each of its `rps` rows at a time, the 32 lanes
+a contiguous stretch of each row, and `ks` SIMD groups of a threadgroup of `nsg` split the same rows and add their sums in
+threadgroup memory, so each thread makes a short run of loads. Its sums are in another order than `gemv_u4h`'s: on the 1.5B
+shape the logits differ by at most 3.1e-4 of the largest, with the same token. *(ADR 1448, ADR 1459)*
 
 ```ail rules=std.gpu.45,std.gpu.46,std.gpu.47,std.gpu.48,std.gpu.49,std.gpu.50,std.gpu.51,std.gpu.52 norun
 use std.gpu
@@ -681,7 +694,11 @@ Q4_K matrix takes 1.51 ms (87 GB/s) and in Q6_K 2.37 ms (81 GB/s). `kq.q4_k_at(.
 `token.upload_kmat(dev, cols, parts)` makes a `QMat` of `KPart`s (`fmt` 4 or 6, `rows`, the blocks, a bias) that `Decoder.step`
 multiplies with these products, one job a part, in the float modes only (`planes` 0 or -1; `open_decoder` fails otherwise);
 `Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
-tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. *(ADR 1455)*
+tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
+the stream form (`tools/gpu/msl/gemvk.h`, GEMVKS): a long row is split over two SIMD groups that add their sums in threadgroup
+memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. Cold on the M2:
+the Q6_K head 77.2 to 83.0 GB/s, gate and up 68.4 to 74.6, the Q4_K down product 67.9 to 75.9, the Q6_K one 75.4 to 79.8, q, k and
+v 44.4 to 54.3. *(ADR 1455, ADR 1461)*
 
 ```ail rules=std.gpu.53 norun
 use std.gpu
@@ -698,4 +715,79 @@ fn main() ! gpu.GpuError
     out := dev.buffer(4 * 4)?
     dev.run_all([kq.q4_k(w, x, false, out, false, out, 4, 256)])?
     print(out.read_f32(4))
+```
+
+**std.gpu.54** — *(experimental)* Weights from a mapped file with no `bytes` copies. `dev.upload(data)` copies `data` into
+the new buffer with one `memmove`. `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
+copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf` at byte `at`; a range outside `data` or a
+copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
+`fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
+file's own pages (`newBufferWithBytesNoCopy` over the whole pages around the range), with no copy, and a kernel sees the
+range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range`. Such a buffer is
+read-only for kernels, and the view must outlive it. In `std.gpu.token`, a `Span` is a range of a mapped file (`off`,
+`len`); `token.upload_qmat_at(dev, view, cols, parts)` takes `QSpan`s (`rows`, `w`, `sc`, `bi` as spans, a `bias`) and
+`token.upload_kmat_at(dev, view, cols, parts)` takes `KSpan`s (`fmt`, `rows`, `w`, `bias`), and both make the `QMat` of
+`upload_qmat` and `upload_kmat`. A matrix of one MLX part is three `map_range` buffers; the parts of a stacked MLX matrix
+(q, k and v; gate and up) are copied once from the file into one buffer. K-quant parts are `map_range` buffers, one a
+part, except that adjacent parts of one format that are adjacent in the file share one range and one job.
+tests/cases/std_gpu_map.ail checks the bytes, a kernel over a mapped range that does not start on a page, and the matrices
+against `upload_qmat` and `upload_kmat`. *(ADR 1465)*
+
+```ail rules=std.gpu.54 norun
+use std.gpu
+use std.gpu.token
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    view := fs.map("model.safetensors") else
+        print("no file")
+        return
+    m := token.upload_qmat_at(dev, view, 1536, [
+        token.QSpan(
+            rows: 1536,
+            w: token.Span(off: 4096, len: 1536 * 768),
+            sc: token.Span(off: 1183744, len: 1536 * 24 * 2),
+            bi: token.Span(off: 1257472, len: 1536 * 24 * 2),
+            bias: [],
+        ),
+    ])?
+    print(m.rows)
+```
+
+**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw)` (`bt` 8, 32 or
+64 tokens a tile; any other traps) and `quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, bt,
+offs)` make `out[t * rows + row]`, the product of `rows` rows of an MLX 4-bit matrix (`cols` columns, `group` a multiple of 32)
+by token `t` of the `ntok` tokens of `x` (f32, token-major), plus `bias[row]` where `hasb`; `offs` are the buffers' byte offsets
+as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup memory and multiplies it by `bt` tokens with
+SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision. The sums are in the GPU's order, within
+`1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
+group a multiple of 32) a `Prefiller` runs its products this way: a tile of 8 for batches of up to 8 tokens, else 32, the
+weights in half precision with half-precision activations; the head of a batch in slices of rows into the logits' buffer. With
+half-precision activations, positions below 2048 and `hd / 4` at most 32 and dividing 512, its attention is one job, a
+threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`). The chosen tokens are those
+of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
+precisions, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both float modes, and
+`tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
+*(ADR 1468)*
+
+```ail rules=std.gpu.55 norun
+use std.gpu
+use std.gpu.quant
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    w := dev.upload(bytes.from_list([0x21.to_u8() for _ in 0..32 * 16]))?
+    # one group a row: the scale 1.0 (half 0x3C00) and the bias 0 of each of the 16 rows
+    sc := dev.upload(bytes.from_list([(if i % 2 == 1 then 0x3C else 0).to_u8() for i in 0..32]))?
+    bi := dev.upload(bytes.from_list([0.to_u8() for _ in 0..32]))?
+    x := dev.buffer(4 * 2 * 32)?
+    x.write_f32([1.0 for _ in 0..64])
+    out := dev.buffer(4 * 2 * 16)?
+    p := quant.gemm_f_pipeline(dev, 8, false)?
+    dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
+    print(out.read_f32(32)[0])
 ```

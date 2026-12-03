@@ -153,6 +153,10 @@ fn main() ! gpu.GpuError
     assert(t0 >= 0 and t0 < 100, "the float mode returns a token of the vocabulary")
     mut pf0 := token.open_prefiller(d0, 4)?
     assert(pf0.run([[0.25 for _i in 0..64]], 1, true)?.len() == 1, "the float mode's prefill runs")
+    # issue 2091: a batch of two with `all` runs the batched head, one digit in the float mode
+    ts0 := pf0.run([[0.25 for _i in 0..64], [0.75 for _i in 0..64]], 2, true)?
+    ok0 := ts0.len() == 2 and ts0[0] >= 0 and ts0[0] < 100 and ts0[1] >= 0 and ts0[1] < 100
+    assert(ok0, "planes 0: the batched head")
     # std.gpu.52: the half-precision activations (`planes` -1, a group of 64)
     cfgh := token.TokenCfg(
         dim: 64,
@@ -198,6 +202,10 @@ fn main() ! gpu.GpuError
     )?
     th := dh.step([0.5 for _i in 0..64], 0)?
     assert(th >= 0 and th < 100, "the half-activation mode returns a token of the vocabulary")
+    mut pfh := token.open_prefiller(dh, 4)?
+    tsh := pfh.run([[0.25 for _i in 0..64], [0.75 for _i in 0..64]], 1, true)?
+    okh := tsh.len() == 2 and tsh[0] >= 0 and tsh[0] < 100 and tsh[1] >= 0 and tsh[1] < 100
+    assert(okh, "planes -1: the batched head")
     # std.gpu.50: the attention sum with 128-bit loads and the register argmax give the bits and token of the plain ones, and
     # `step`'s one-job attention numbers within the float mode's error, at every length of the cache
     plain := token.STEP_DEFAULT - token.STEP_ATTN1 - token.STEP_ASUM4 - token.STEP_ARGMAX
@@ -231,5 +239,73 @@ fn main() ! gpu.GpuError
         assert(
             worst <= 0.01 * big + 0.000001,
             "the one-job attention is within the float mode's error",
+        )
+        td := dh.step_with(xp, p, token.STEP_DEFAULT - token.STEP_STREAM)?
+        ld := dh.read_logits()?
+        mut worst2 := 0.0
+        for i in 0..la.len()
+            worst2 = worst2.max((ld[i] - lc[i]).abs())
+        assert(
+            td >= 0 and td < 100 and worst2 <= 0.01 * big + 0.000001,
+            "the products without the stream form are within the float mode's error",
+        )
+    # std.gpu.50: `step`, which encodes the next token during this one (`STEP_AHEAD`), gives the bits and token of the plan
+    # without it, at every length of the cache, the prepared buffer of each step used by the next
+    for p in 1..60
+        xp := [((p * 5 + k * 11) % 13).to_float() / 8.0 - 0.75 for k in 0..64]
+        ta := dh.step(xp, p)?
+        la := dh.read_logits()?
+        tb := dh.step_with(xp, p, token.STEP_DEFAULT - token.STEP_AHEAD)?
+        lb := dh.read_logits()?
+        assert(ta == tb, "STEP_AHEAD gives the token without it")
+        for i in 0..la.len()
+            assert(
+                la[i] == lb[i] or (la[i] != la[i] and lb[i] != lb[i]),
+                "STEP_AHEAD gives the bits without it",
+            )
+        tc := dh.step_with(xp, p, token.STEP_DEFAULT - token.STEP_ATTN2)?
+        lc := dh.read_logits()?
+        mut big := 0.0
+        mut worst := 0.0
+        for i in 0..la.len()
+            big = big.max(la[i].abs())
+            worst = worst.max((lc[i] - la[i]).abs())
+        assert(
+            tc >= 0 and tc < 100 and worst <= 0.01 * big + 0.000001,
+            "the attention without the short-run shape is within the float mode's error",
+        )
+    # std.gpu.50: a prepared buffer runs when committed
+    pj := quant.gemv_u4f_job_sized(pf3, pw, px, psc, pbi, pres, pout, 8, 1, 32, 32, 0, true, 8, 64)
+    pp := dev.prepare([[pj]], 0)?
+    dev.commit_prepared(pp)
+    dev.wait_prepared(pp, gpu.ENC_SPIN)?
+    assert(pout.read_f32(8) == [65.0 for _i in 0..8], "a prepared buffer runs its jobs")
+    # std.gpu.52: the stream form alone, every shape class: 8 rows of one group of 64, every weight 1, scale 1.0, x all 1 (half)
+    hx := dev.upload(bytes.from_list([
+        if i % 2 == 1 then 0x3C.to_u8() else 0.to_u8()
+        for i in 0..128
+    ]))?
+    for sh in [[4, 1, 2, 1], [8, 2, 4, 2], [16, 4, 8, 8], [8, 8, 2, 1]]
+        ps := quant.gemv_s_pipeline(dev, sh[0], sh[1], sh[2], sh[3])?
+        dev.run_all([quant.gemv_s_job(
+            ps,
+            pw,
+            hx,
+            psc,
+            pbi,
+            pres,
+            pout,
+            8,
+            1,
+            32,
+            0,
+            true,
+            sh[1],
+            sh[2],
+            sh[3],
+        )])?
+        assert(
+            pout.read_f32(8) == [65.0 for _i in 0..8],
+            "gemv_s: every row is 64, plus the residual 1",
         )
     print("gpu token ok")

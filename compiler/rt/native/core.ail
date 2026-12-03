@@ -244,11 +244,18 @@ fn stack_left() int
     if target() == 3
         p := alloc(16, KIND_ATOMIC)
         import_call("GetCurrentThreadStackLimits", p, p + 8, 0, 0)
-        return here - load64(p)
+        low := load64(p)
+        # The main thread's check traps at `low` plus the reserve (`STACK_RESERVE`, or half a stack of 2 MiB or
+        # less) while no task has started, so its stack ends there; after the first task the limit is the
+        # guard page and the reserve stays, so the value is the same before and after (conc.task.11).
+        if win_worker_index() < 0
+            size := load64(p + 8) - low
+            return here - (low + (if size > 2 * STACK_RESERVE then STACK_RESERVE else size / 2))
+        return here - low
     w := worker_index()
     if w >= 0
         return here - (load64(global(STACKS)) + w * STACK_SZ) - WORKER_STACK_KEEP
-    lim := load64(global(STACK_LIMIT))
+    lim := main_limit()
     if lim != 0
         return here - lim
     here - (load64(global(STACK_TOP)) - stack_use())
