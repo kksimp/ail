@@ -1970,6 +1970,39 @@ fn main()
     print(ys)                            # [2176.0]
 ```
 
+**type.bytes.56** — *(experimental)* `ys.rows_q4_k_planes(w, xt, sx, nb, r0, r1)` on a `List[float]` is `rows_q4_k`
+(`type.bytes.33`) for `k = sx.len() / nb` tokens (1 to 5) of three `i8` digit planes each, the exact form of a prompt block:
+`xt` holds them in the lanes of `block_i8(256 * nb)` (`type.bytes.24`), lanes `3j..3j + 2` the planes of token `j`, or one
+token's planes as they are (`3 * 256 * nb` bytes). A token's `sumi` and `summs` are `s0 + 256 * s1 + 65536 * s2` of its
+planes' sums (wrapping), and each row and token adds its super-blocks in order as `acc = acc + sx * (d * sumi - dmin *
+summs)`, every multiply and add rounded on its own. It pushes `(r1 - r0) * k` floats, element `row * k + token`, `sx` at
+`block * k + token`; each is the float that token alone gives in `rows_q4_k`. A trap unless `nb` is 1 to 1048576, the rows
+lie inside `w`, `sx` is a non-empty multiple of `nb` long and `xt` is one token's three planes or `block_i8` lanes holding
+`3 * k` of them at least. *(ADR 1469)*
+
+```ail rules=type.bytes.56
+fn main()
+    # One Q4_K super-block: `d` 1.0, `dmin` 0, every group's scale 1 and min 0, every 4-bit weight 1.
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    blk.push_f16_le(0.0)
+    for i in 0..12
+        blk.push_u8(if i < 4 or i >= 8 then 1 else 0)
+    for _i in 0..128
+        blk.push_u8(0x11)
+    w := bytes.from_list(blk)
+    # Two tokens, every activation of a plane the same: planes (1, 0, 0) and (2, 1, 0).
+    mut acts := List[u8]()
+    for v in [1, 0, 0, 2, 1, 0]
+        for _i in 0..256
+            acts.push_u8(v)
+    xt := bytes.from_list(acts).block_i8(256)
+    mut ys := List[float]()
+    # sumi: 256 * 1 = 256 and 256 * 2 + 256 * 256 * 1 = 66048, times `sx` 1.0 and 0.5.
+    ys.rows_q4_k_planes(w, xt, [1.0, 0.5], 1, 0, 1)
+    print(ys)                            # [256.0, 33024.0]
+```
+
 **type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
 `out.sums_q2_k(w, x)` on a `List[int]` store the exact integer sums of a row of GGUF K-quant super-blocks `w` (256 weights
 each) against the `i8` activations `x` (256 bytes a block, `x[256b..256b + 256]` meets block `b`), as `type.bytes.25` does for
