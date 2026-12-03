@@ -213,14 +213,11 @@ pub fn Buffer.release(self)
             return
         msg0(self.obj, "release")
 
-## Copies `xs` into the buffer from its start.
+## Copies `xs` into the buffer from its start: one copy of the list's bytes.
 fn Buffer.put(self, xs List[u8])
+    b := bytes.from_list(xs)
     unsafe
-        tmp := mem.alloc(xs.len(), 0.to_u8())
-        for i in 0..xs.len()
-            tmp.offset(i).write(xs[i])
-        copy_in(self.dev != 0, self.base, addr_of(tmp), xs.len())
-        mem.free(tmp)
+        copy_in(self.dev != 0, self.base, gpu_vec_addr(b), b.len())
 
 ## Copies `n` bytes to `dst`: by `memcpy` into Metal memory, by `vk_copy` where the host is Vulkan (no libc call).
 fn copy_in(vk bool, dst int, src int, n int)
@@ -230,16 +227,15 @@ fn copy_in(vk bool, dst int, src int, n int)
         else
             memcpy(dst, src, n)
 
-## `n` bytes at the address `base`.
+## `n` bytes at the address `base`: a zeroed block (one allocation) filled by one copy (kksimp/ail#1599: the reads of a
+## buffer run at memory speed, not a byte at a time).
 fn copy_out(vk bool, base int, n int) bytes
-    mut xs := List[u8]()
+    if n <= 0
+        return bytes.from_list(List[u8]())
+    b := bytes.from_list([0.to_u8() for _ in 0..n])
     unsafe
-        tmp := mem.alloc(n, 0.to_u8())
-        copy_in(vk, addr_of(tmp), base, n)
-        for i in 0..n
-            xs.push(tmp.offset(i).read())
-        mem.free(tmp)
-    bytes.from_list(xs)
+        copy_in(vk, gpu_vec_addr(b), base, n)
+    b
 
 ## The first `n` bytes of the buffer (std.gpu.10).
 pub fn Buffer.take(self, n int) bytes
@@ -249,17 +245,12 @@ pub fn Buffer.take(self, n int) bytes
 ## (std.gpu.3). Traps when they do not fit.
 pub fn Buffer.write_f32(self, xs List[float])
     mut b := List[u8]()
-    for x in xs
-        b.push_f32_le(x)
+    b.push_f32s_le([x.to_f32() for x in xs])
     self.put(b)
 
 ## The first `n` single-precision floats of the buffer (std.gpu.3).
 pub fn Buffer.read_f32(self, n int) List[float]
-    b := self.take(n * 4)
-    mut out := []
-    for i in 0..n
-        out.push(b.f32_le(i * 4))
-    out
+    [x.to_float() for x in self.take(n * 4).f32s_le(0, n)]
 
 ## Stores `xs` as 32-bit integers from the start of the buffer (std.gpu.3).
 pub fn Buffer.write_i32(self, xs List[int])
@@ -270,11 +261,7 @@ pub fn Buffer.write_i32(self, xs List[int])
 
 ## The first `n` 32-bit integers of the buffer (std.gpu.3).
 pub fn Buffer.read_i32(self, n int) List[int]
-    b := self.take(n * 4)
-    mut out := []
-    for i in 0..n
-        out.push(b.i32_le(i * 4))
-    out
+    self.take(n * 4).i32s_le(0, n)
 
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
 ## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text.
@@ -706,11 +693,7 @@ pub fn Vec.to_list(self) List[float]
     unsafe
         base := gpu_vec_ptr(self.dev)
         assert(base != 0, "std.gpu.8: the queued kernels did not complete")
-        b := copy_out(false, base, self.n * 4)
-        mut out := []
-        for i in 0..self.n
-            out.push(b.f32_le(i * 4))
-        out
+        [x.to_float() for x in copy_out(false, base, self.n * 4).f32s_le(0, self.n)]
 
 ## The `i`th number; traps outside `0..len`.
 pub fn Vec.get(self, i int) float
@@ -3623,6 +3606,8 @@ pub struct Library
 
 ## Compiles the MSL `source` once (std.gpu.4).
 pub fn Device.library(self, source str) Library ! GpuError
+    if self.vk != 0
+        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan; use a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
         opts := compile_options()
