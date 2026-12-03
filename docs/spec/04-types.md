@@ -2990,6 +2990,22 @@ fn main()
     print(4294967296.to_u64().mul_hi(4294967296.to_u64()))  # 1
 ```
 
+**type.num.23** — Every sized integer has `a.bit_and(b)`, `a.bit_or(b)`, `a.bit_xor(b)` (`b` of the same type),
+`a.bit_not()`, `a.shl(n)` and `a.shr(n)` (`n` an `int`), and so the operators of `expr.bit.3`, computed in the type's
+width: the result is the type's own, and never traps except for the count. `shl` drops the bits that leave the width;
+`shr` is logical on an unsigned type (zeros come in) and arithmetic on a signed one (copies of the sign bit come in).
+A count outside `0..width` (`0..=63` for `u64`, `0..=7` for `u8`) traps (`expr.bit.2`). *(ADR 1475)*
+
+```ail rules=type.num.23
+fn main()
+    a := 0.to_u64().wrapping_sub(1.to_u64())      # 2^64 - 1
+    print(a.shr(60))                              # 15
+    print((200).to_u8().shl(1))                   # 144
+    print((-100).to_i8().shr(2))                  # -25
+    x := 12345.to_u64().bit_xor(12409.to_u64())
+    print(x.trailing_zeros().shr(3))              # 0
+```
+
 **type.num.17** — `int` integer math. `a.gcd(b)` is the greatest common
 divisor and `a.lcm(b)` the least common multiple, both never negative; the
 sign of the operands is ignored, `gcd(0, 0)` is 0 and `lcm` with a 0 is 0.

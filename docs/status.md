@@ -269,6 +269,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - `is_empty` on strings and collections, `path.stem` (ADR 0630).
 - List `chunks`, `windows`, `counts` and string `center` (lane 192, ADR 0629).
 - Integer and float math helpers (std-gap lane 13, ADR 1227, `type.num.17-18` in [04-types](spec/04-types.md)): `int` `gcd`, `lcm`, `isqrt`, `is_pow2`, `log2`; `leading_zeros`, `trailing_zeros`, `count_ones` on every integer type (ADR 1380, one `lzcnt`/`tzcnt`/`popcnt` or `clz`/`rbit`/`cnt`); `float` `log2`, `is_nan`, `is_finite`, `is_infinite`; `float.PI`, `E`, `TAU`, `INF`, `NAN`.
+- Bit methods and operators on every sized integer (`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl`, `shr`, and `& | ^ ~ << >>`), in the type's width, `shr` logical on unsigned types (ADR 1475, type.num.23): `compiler/mir/lower_sizedbits.ail`; tests `sized_bits`, `sized_bits_trap`.
 - `std.log` fields (std-gap lane 19, ADR 1228, `std.log.3-8`): `key=value` fields, JSON lines and a file target.
 - `std.test` golden files and fixture directories (ADR 1229, `test.golden.*`, `test.temp.*` in [19-testing](spec/19-testing.md)).
 - `std.net.http` gzip responses (ADR 1230, `http.gzip.1-3`): `r.gzip()` and `http.accepts_gzip`.
