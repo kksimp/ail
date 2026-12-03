@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Rewrites tests/data/av1/dec_*.obu: one-frame AV1 streams made by libaom through FFmpeg with the
-# loop filter, CDEF and loop restoration off, one per decoder path (4:2:0, odd size, 4:4:4,
-# monochrome, 10-bit, tiles, lossless, quantiser matrices, 128x128 superblocks with delta q and delta lf, segmentation, low
-# and high quantisers), then the expected output of tests/cases/av1_decode from FFmpeg's dav1d and
+# Rewrites tests/data/av1/dec_*.obu: one-frame AV1 streams made by libaom through FFmpeg. The
+# first set has the loop filter, CDEF and loop restoration off, one per decoder path (4:2:0, odd
+# size, 4:4:4, monochrome, 10-bit, tiles, lossless, quantiser matrices, 128x128 superblocks with
+# delta q and delta lf, segmentation, low and high quantisers); the dec_f* set turns the filters
+# on, one at a time and then together across the same paths. Then the expected output of tests/cases/av1_decode from FFmpeg's dav1d and
 # libaom decoders (tools/avif/decode_golden.py). The source is a noisy Mandelbrot set, so libaom
 # picks natural-image tools (no palette). Needs ffmpeg with libaom-av1 and libdav1d.
 set -euo pipefail
@@ -29,4 +30,14 @@ mk sb128 192x128 -still-picture 1 -cpu-used 4 -pix_fmt yuv420p -crf 40 -aom-para
 mk lowq 64x48 -still-picture 1 -cpu-used 4 -pix_fmt yuv420p -crf 3 -aom-params $nf
 mk seg 128x96 -still-picture 0 -cpu-used 4 -pix_fmt yuv420p -crf 40 -aom-params $nf:aq-mode=1
 mk highq 128x96 -still-picture 1 -cpu-used 2 -pix_fmt yuv420p -crf 55 -aom-params $nf
+r=enable-restoration=1
+mk flf 128x96 -still-picture 1 -cpu-used 6 -pix_fmt yuv420p -crf 45 -aom-params enable-cdef=0:enable-restoration=0
+mk fcdef 128x96 -still-picture 1 -cpu-used 6 -pix_fmt yuv420p -crf 45 -aom-params enable-restoration=0:loopfilter-control=0
+mk flr 256x192 -still-picture 1 -cpu-used 2 -pix_fmt yuv420p -crf 40 -aom-params $r
+mk fodd 157x101 -still-picture 1 -cpu-used 3 -pix_fmt yuv420p -crf 45 -aom-params $r
+mk fgray 96x80 -still-picture 1 -cpu-used 3 -pix_fmt gray -crf 40 -aom-params $r
+mk fy10 128x96 -still-picture 1 -cpu-used 3 -pix_fmt yuv444p10le -crf 45 -aom-params $r
+mk fsb128 192x128 -still-picture 1 -cpu-used 3 -pix_fmt yuv420p -crf 40 -aom-params $r:sb-size=128:deltaq-mode=2:delta-lf-mode=1
+mk fseg 128x96 -still-picture 0 -cpu-used 3 -pix_fmt yuv420p -crf 40 -aom-params $r:aq-mode=1
+mk ftiles 256x128 -still-picture 1 -cpu-used 4 -pix_fmt yuv420p -crf 45 -tile-columns 1 -tile-rows 1 -aom-params $r
 python3 tools/avif/decode_golden.py "$out"/dec_*.obu > tests/cases/av1_decode.out

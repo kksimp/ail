@@ -90,6 +90,7 @@ SIG_COEF_CONTEXTS_2D := 26
 SIG_COEF_CONTEXTS_EOB := 4
 
 SEG_LVL_ALT_Q := 0
+SEG_LVL_ALT_LF_Y_V := 1
 SEG_LVL_SKIP := 6
 DELTA_Q_SMALL := 3
 DELTA_LF_SMALL := 3
@@ -105,6 +106,10 @@ RESTORE_SGRPROJ := 2
 SGRPROJ_PARAMS_BITS := 4
 SGRPROJ_PRJ_SUBEXP_K := 4
 SGRPROJ_PRJ_BITS := 7
+SGRPROJ_RST_BITS := 4
+SGRPROJ_MTABLE_BITS := 20
+SGRPROJ_RECIP_BITS := 12
+SGRPROJ_SGR_BITS := 8
 
 # The edge arrays (AboveRow, LeftCol) are indexed from -16.
 EDGE := 16
@@ -211,6 +216,11 @@ struct Tabs
     filter_taps List[int]
     edge_kernel List[int]
     sgr_params List[int]
+    cdef_uv_dir List[int]
+    div_table List[int]
+    pri_taps List[int]
+    sec_taps List[int]
+    cdef_dirs List[int]
 
 fn tabs(qm bool) Tabs
     # Partition_Subsize[10][22], 9.3.
@@ -612,6 +622,11 @@ fn tabs(qm bool) Tabs
         filter_taps: av1tab.intra_filter_taps(),
         edge_kernel: av1tab.intra_edge_kernel(),
         sgr_params: av1tab.sgr_params(),
+        cdef_uv_dir: av1tab.cdef_uv_dir(),
+        div_table: av1tab.div_table(),
+        pri_taps: av1tab.cdef_pri_taps(),
+        sec_taps: av1tab.cdef_sec_taps(),
+        cdef_dirs: av1tab.cdef_directions(),
     )
 
 # ---- the adaptive distributions of a tile (8.3) ----
@@ -813,6 +828,11 @@ struct Dec
     left List[int]
     edge List[int]
     pred List[int]
+    # The loop restoration stripe of the block being restored (7.17.1).
+    stripe_start int
+    stripe_end int
+    plane_end_x int
+    plane_end_y int
 
 fn Dec.n4w(self, b int) int
     self.t.n4w[b]
@@ -969,6 +989,10 @@ fn new_dec(st av1.Stream) Dec
         left: zeros(EDGE + 288),
         edge: zeros(EDGE + 288),
         pred: zeros(64 * 64),
+        stripe_start: 0,
+        stripe_end: 0,
+        plane_end_x: 0,
+        plane_end_y: 0,
     )
 
 # ---- the tile group and the tiles (5.11.1, 5.11.2) ----
@@ -976,8 +1000,8 @@ fn new_dec(st av1.Stream) Dec
 fn bit_at(data bytes, pos int) int
     (data[pos >> 3].to_int() >> (7 - (pos & 7))) & 1
 
-## Decodes the picture of an AV1 stream (an AVIF item's payload): the frame before the loop
-## filter, CDEF and loop restoration (std.avif.8).
+## Decodes the picture of an AV1 stream (an AVIF item's payload), after the loop filter, CDEF
+## and loop restoration (std.avif.8).
 pub fn decode(data bytes) Picture ! av1.Av1Error
     st := av1.parse(data)?
     s := st.seq
@@ -1041,9 +1065,14 @@ pub fn decode(data bytes) Picture ! av1.Av1Error
             return bad("tile {tile} does not end where its data ends (exit_symbol, 8.2.4)")
         at += size
         tile += 1
-    d.picture(st)
+    # decode_frame_wrapup (7.4): the loop filter, CDEF, then loop restoration.
+    if f.lf_level[0] != 0 or f.lf_level[1] != 0
+        d.loop_filter()
+    cdef := d.cdef()
+    out := d.restore(cdef)
+    d.picture(st, out)
 
-fn Dec.picture(self, st av1.Stream) Picture
+fn Dec.picture(self, st av1.Stream, frame List[int]) Picture
     mut pw := List[int]()
     mut ph := List[int]()
     mut out := List[List[int]]()
@@ -1056,7 +1085,7 @@ fn Dec.picture(self, st av1.Stream) Picture
         for y in 0..h
             base := self.off[p] + y * self.stride[p]
             for x in 0..w
-                px.push(self.cur[base + x])
+                px.push(frame[base + x])
         pw.push(w)
         ph.push(h)
         out.push(px)
@@ -2635,3 +2664,510 @@ fn Dec.predict_cfl(mut self, p int, sx0 int, sy0 int, tx int)
             dc := self.cur[at + j]
             scaled := round2s(alpha * (self.pred[i * w + j] - avg), 6)
             self.cur[at + j] = clip3(0, pmax, dc + scaled)
+
+# ---- the loop filter (7.14) ----
+
+fn Dec.loop_filter(mut self)
+    for plane in 0..self.planes
+        if plane == 0 or self.f.lf_level[1 + plane] != 0
+            row_step := if plane == 0 then 1 else 1 << self.sub_y
+            col_step := if plane == 0 then 1 else 1 << self.sub_x
+            for pass in 0..2
+                mut row := 0
+                while row < self.f.mi_rows
+                    mut col := 0
+                    while col < self.f.mi_cols
+                        self.lf_edge(plane, pass, row, col)
+                        col += col_step
+                    row += row_step
+
+fn Dec.lf_tx_at(self, plane int, r int, c int) int
+    rows := self.left_level.len() / 3
+    self.lf_tx[(plane * rows + r) * self.mis + c]
+
+# The edge loop filter process (7.14.2); every block of a key frame is intra.
+fn Dec.lf_edge(mut self, plane int, pass int, row0 int, col0 int)
+    sx := if plane > 0 then self.sub_x else 0
+    sy := if plane > 0 then self.sub_y else 0
+    dx := if pass == 0 then 1 else 0
+    dy := 1 - dx
+    x := col0 * 4
+    y := row0 * 4
+    row := row0 | sy
+    col := col0 | sx
+    if x >= self.f.width or y >= self.f.height
+        return
+    if (pass == 0 and x == 0) or (pass == 1 and y == 0)
+        return
+    xp := x >> sx
+    yp := y >> sy
+    prev_row := row - (dy << sy)
+    prev_col := col - (dx << sx)
+    tx := self.lf_tx_at(plane, row >> sy, col >> sx)
+    prev_tx := self.lf_tx_at(plane, prev_row >> sy, prev_col >> sx)
+    tx_edge := if pass == 0 then xp % self.t.txw[tx] == 0 else yp % self.t.txh[tx] == 0
+    if not tx_edge
+        return
+    base := if pass == 0 then min(
+        self.t.txw[prev_tx],
+        self.t.txw[tx],
+    ) else min(self.t.txh[prev_tx], self.t.txh[tx])
+    size := if plane == 0 then min(16, base) else min(8, base)
+    mut lvl := self.lf_level(row, col, plane, pass)
+    if lvl == 0
+        lvl = self.lf_level(prev_row, prev_col, plane, pass)
+    if lvl == 0
+        return
+    for i in 0..4
+        self.lf_sample(plane, xp + dy * i, yp + dx * i, lvl, dx, dy, size)
+
+# The adaptive filter strength selection process (7.14.5) of an intra block.
+fn Dec.lf_level(self, row int, col int, plane int, pass int) int
+    at := self.mi(row, col)
+    i := if plane == 0 then pass else plane + 1
+    delta := self.delta_lfs[at * 4 + (if self.f.delta_lf_multi then i else 0)]
+    mut lvl := clip3(0, MAX_LOOP_FILTER, delta + self.f.lf_level[i])
+    seg := self.seg_ids[at]
+    if self.seg_feature(seg, SEG_LVL_ALT_LF_Y_V + i)
+        lvl = clip3(
+            0,
+            MAX_LOOP_FILTER,
+            lvl + self.f.seg_feature_data[seg * 8 + SEG_LVL_ALT_LF_Y_V + i],
+        )
+    if self.f.lf_delta_enabled
+        lvl = clip3(0, MAX_LOOP_FILTER, lvl + self.f.lf_ref_deltas[0] * (1 << (lvl >> 5)))
+    lvl
+
+# The sample filtering process (7.14.6): the masks, then the narrow or a wide filter.
+fn Dec.lf_sample(mut self, plane int, x int, y int, lvl int, dx int, dy int, size int)
+    sharp := self.f.lf_sharpness
+    shift := if sharp > 4 then 2 elif sharp > 0 then 1 else 0
+    limit := if sharp > 0 then clip3(1, 9 - sharp, lvl >> shift) else max(1, lvl >> shift)
+    blimit := 2 * (lvl + 2) + limit
+    thresh := lvl >> 4
+    bd := self.bit_depth - 8
+    at := self.off[plane] + y * self.stride[plane] + x
+    step := dx + dy * self.stride[plane]
+    q0 := self.cur[at]
+    q1 := self.cur[at + step]
+    q2 := self.cur[at + 2 * step]
+    q3 := self.cur[at + 3 * step]
+    p0 := self.cur[at - step]
+    p1 := self.cur[at - 2 * step]
+    p2 := self.cur[at - 3 * step]
+    p3 := self.cur[at - 4 * step]
+    hev := abs(p1 - p0) > (thresh << bd) or abs(q1 - q0) > (thresh << bd)
+    len := if size == 4 then 4 elif plane != 0 then 6 elif size == 8 then 8 else 16
+    lim := limit << bd
+    mut mask := abs(p1 - p0) > lim or abs(q1 - q0) > lim
+    mask = mask or abs(p0 - q0) * 2 + abs(p1 - q1) / 2 > (blimit << bd)
+    if len >= 6
+        mask = mask or abs(p2 - p1) > lim or abs(q2 - q1) > lim
+    if len >= 8
+        mask = mask or abs(p3 - p2) > lim or abs(q3 - q2) > lim
+    if mask
+        return
+    one := 1 << bd
+    mut flat := false
+    if size >= 8
+        flat = abs(p1 - p0) <= one
+            and abs(q1 - q0) <= one
+            and abs(p2 - p0) <= one
+            and abs(q2 - q0) <= one
+        if len >= 8
+            flat = flat and abs(p3 - p0) <= one and abs(q3 - q0) <= one
+    mut flat2 := false
+    if size >= 16
+        flat2 = true
+        for k in 4..7
+            pk := self.cur[at - (k + 1) * step]
+            qk := self.cur[at + k * step]
+            if abs(pk - p0) > one or abs(qk - q0) > one
+                flat2 = false
+    if size == 4 or not flat
+        self.lf_narrow(at, step, hev)
+    elif size == 8 or not flat2
+        self.lf_wide(plane, at, step, 3)
+    else
+        self.lf_wide(plane, at, step, 4)
+
+fn Dec.lf_clamp(self, v int) int
+    half := 1 << (self.bit_depth - 1)
+    clip3(0 - half, half - 1, v)
+
+# The narrow filter process (7.14.6.3).
+fn Dec.lf_narrow(mut self, at int, step int, hev bool)
+    o := 0x80 << (self.bit_depth - 8)
+    ps1 := self.cur[at - 2 * step] - o
+    ps0 := self.cur[at - step] - o
+    qs0 := self.cur[at] - o
+    qs1 := self.cur[at + step] - o
+    mut filter := if hev then self.lf_clamp(ps1 - qs1) else 0
+    filter = self.lf_clamp(filter + 3 * (qs0 - ps0))
+    f1 := self.lf_clamp(filter + 4) >> 3
+    f2 := self.lf_clamp(filter + 3) >> 3
+    self.cur[at] = self.lf_clamp(qs0 - f1) + o
+    self.cur[at - step] = self.lf_clamp(ps0 + f2) + o
+    if not hev
+        f := round2(f1, 1)
+        self.cur[at + step] = self.lf_clamp(qs1 - f) + o
+        self.cur[at - 2 * step] = self.lf_clamp(ps1 + f) + o
+
+# The wide filter process (7.14.6.4).
+fn Dec.lf_wide(mut self, plane int, at int, step int, log2 int)
+    n := if log2 == 4 then 6 elif plane == 0 then 3 else 2
+    n2 := if log2 == 3 and plane == 0 then 0 else 1
+    mut out := List[int]()
+    mut i := 0 - n
+    while i < n
+        mut t := 0
+        mut j := 0 - n
+        while j <= n
+            p := clip3(0 - (n + 1), n, i + j)
+            tap := if abs(j) <= n2 then 2 else 1
+            t += self.cur[at + p * step] * tap
+            j += 1
+        out.push(round2(t, log2))
+        i += 1
+    for k in 0..(2 * n)
+        self.cur[at + (k - n) * step] = out[k]
+
+# ---- CDEF (7.15) ----
+
+# Returns CdefFrame: the frame with each 8x8 block deringed.
+fn Dec.cdef(self) List[int]
+    mut out := self.cur
+    mut r := 0
+    while r < self.f.mi_rows
+        mut c := 0
+        while c < self.f.mi_cols
+            idx := self.cdef_idx[self.cdef_at(r, c)]
+            if idx != -1
+                self.cdef_block(mut out, r, c, idx)
+            c += 2
+        r += 2
+    out
+
+# The CDEF block process (7.15.1).
+fn Dec.cdef_block(self, mut out List[int], r int, c int, idx int)
+    skip := self.skips[self.mi(r, c)] == 1
+        and self.skips[self.mi(r + 1, c)] == 1
+        and self.skips[self.mi(r, c + 1)] == 1
+        and self.skips[self.mi(r + 1, c + 1)] == 1
+    if skip
+        return
+    bd := self.bit_depth - 8
+    dv := self.cdef_direction(r, c)
+    y_dir := dv[0]
+    var := dv[1]
+    mut pri := self.f.cdef_y_pri[idx] << bd
+    sec := self.f.cdef_y_sec[idx] << bd
+    dir := if pri == 0 then 0 else y_dir
+    var_str := if (var >> 6) != 0 then min(floor_log2(var >> 6), 12) else 0
+    pri = if var != 0 then (pri * (4 + var_str) + 8) >> 4 else 0
+    self.cdef_filter(mut out, 0, r, c, pri, sec, self.f.cdef_damping + bd, dir)
+    if self.planes == 1
+        return
+    upri := self.f.cdef_uv_pri[idx] << bd
+    usec := self.f.cdef_uv_sec[idx] << bd
+    udir := if upri == 0 then 0 else self.t.cdef_uv_dir[self.sub_x * 16 + self.sub_y * 8 + y_dir]
+    for p in 1..3
+        self.cdef_filter(mut out, p, r, c, upri, usec, self.f.cdef_damping + bd - 1, udir)
+
+# The CDEF direction process (7.15.2): [yDir, var].
+fn Dec.cdef_direction(self, r int, c int) List[int]
+    mut partial := zeros(8 * 15)
+    x0 := c << 2
+    y0 := r << 2
+    bd := self.bit_depth - 8
+    for i in 0..8
+        at := self.px_at(0, x0, y0 + i)
+        for j in 0..8
+            x := (self.cur[at + j] >> bd) - 128
+            partial[i + j] += x
+            partial[15 + i + j / 2] += x
+            partial[30 + i] += x
+            partial[45 + 3 + i - j / 2] += x
+            partial[60 + 7 + i - j] += x
+            partial[75 + 3 - i / 2 + j] += x
+            partial[90 + j] += x
+            partial[105 + i / 2 + j] += x
+    dt := self.t.div_table
+    mut cost := zeros(8)
+    for i in 0..8
+        cost[2] += partial[30 + i] * partial[30 + i]
+        cost[6] += partial[90 + i] * partial[90 + i]
+    cost[2] *= dt[8]
+    cost[6] *= dt[8]
+    for i in 0..7
+        cost[0] += (partial[i] * partial[i] + partial[14 - i] * partial[14 - i]) * dt[i + 1]
+        cost[4] += (partial[60 + i] * partial[60 + i] + partial[74 - i] * partial[74 - i])
+            * dt[i + 1]
+    cost[0] += partial[7] * partial[7] * dt[8]
+    cost[4] += partial[67] * partial[67] * dt[8]
+    mut i := 1
+    while i < 8
+        b := i * 15
+        for j in 0..5
+            cost[i] += partial[b + 3 + j] * partial[b + 3 + j]
+        cost[i] *= dt[8]
+        for j in 0..3
+            cost[i] += (partial[b + j] * partial[b + j] + partial[b + 10 - j] * partial[b + 10 - j])
+                * dt[2 * j + 2]
+        i += 2
+    mut best := 0
+    mut y_dir := 0
+    for k in 0..8
+        if cost[k] > best
+            best = cost[k]
+            y_dir = k
+    [y_dir, (best - cost[(y_dir + 4) & 7]) >> 10]
+
+fn constrain(diff int, threshold int, damping int) int
+    if threshold == 0
+        return 0
+    adj := max(0, damping - floor_log2(threshold))
+    v := clip3(0, abs(diff), threshold - (abs(diff) >> adj))
+    if diff < 0 then 0 - v else v
+
+# The sample at (x, y) of the plane for CDEF, or -1 outside the frame (cdef_get_at, 7.15.3).
+fn Dec.cdef_at_px(self, p int, x int, y int, sx int, sy int) int
+    cr := (y << sy) >> 2
+    cc := (x << sx) >> 2
+    if cr < 0 or cc < 0 or cr >= self.f.mi_rows or cc >= self.f.mi_cols
+        return -1
+    self.cur[self.px_at(p, x, y)]
+
+# The CDEF filter process (7.15.3).
+fn Dec.cdef_filter(
+    self,
+    mut out List[int],
+    p int,
+    r int,
+    c int,
+    pri int,
+    sec int,
+    damping int,
+    dir int,
+)
+    sx := if p > 0 then self.sub_x else 0
+    sy := if p > 0 then self.sub_y else 0
+    x0 := (c * 4) >> sx
+    y0 := (r * 4) >> sy
+    w := 8 >> sx
+    h := 8 >> sy
+    bd := self.bit_depth - 8
+    ti := ((pri >> bd) & 1) * 2
+    dirs := self.t.cdef_dirs
+    for i in 0..h
+        for j in 0..w
+            at := self.px_at(p, x0 + j, y0 + i)
+            x := self.cur[at]
+            mut sum := 0
+            mut hi := x
+            mut lo := x
+            for k in 0..2
+                for sign in [-1, 1]
+                    d0 := dir * 4 + k * 2
+                    v := self.cdef_at_px(
+                        p,
+                        x0 + j + sign * dirs[d0 + 1],
+                        y0 + i + sign * dirs[d0],
+                        sx,
+                        sy,
+                    )
+                    if v >= 0
+                        sum += self.t.pri_taps[ti + k] * constrain(v - x, pri, damping)
+                        hi = max(v, hi)
+                        lo = min(v, lo)
+                    for off in [-2, 2]
+                        d1 := ((dir + off) & 7) * 4 + k * 2
+                        s := self.cdef_at_px(
+                            p,
+                            x0 + j + sign * dirs[d1 + 1],
+                            y0 + i + sign * dirs[d1],
+                            sx,
+                            sy,
+                        )
+                        if s >= 0
+                            sum += self.t.sec_taps[ti + k] * constrain(s - x, sec, damping)
+                            hi = max(s, hi)
+                            lo = min(s, lo)
+            neg := if sum < 0 then 1 else 0
+            out[at] = clip3(lo, hi, x + ((8 + sum - neg) >> 4))
+
+# ---- loop restoration (7.17) ----
+
+# Returns LrFrame from the deblocked frame (`cur`) and CdefFrame.
+fn Dec.restore(mut self, cdef List[int]) List[int]
+    mut out := cdef
+    if not self.f.uses_lr
+        return out
+    mut y := 0
+    while y < self.f.height
+        mut x := 0
+        while x < self.f.upscaled_width
+            for p in 0..self.planes
+                if self.f.lr_type[p] != RESTORE_NONE
+                    self.restore_block(cdef, mut out, p, y >> 2, x >> 2)
+            x += 4
+        y += 4
+    out
+
+# The loop restore block process (7.17.1).
+fn Dec.restore_block(mut self, cdef List[int], mut out List[int], p int, row int, col int)
+    sx := if p > 0 then self.sub_x else 0
+    sy := if p > 0 then self.sub_y else 0
+    stripe := (row * 4 + 8) / 64
+    self.stripe_start = (stripe * 64 - 8) >> sy
+    self.stripe_end = self.stripe_start + (64 >> sy) - 1
+    unit := self.f.lr_size[p]
+    unit_row := min(self.lr_rows[p] - 1, ((row * 4 + 8) >> sy) / unit)
+    unit_col := min(self.lr_cols[p] - 1, ((col * 4) >> sx) / unit)
+    self.plane_end_x = round2(self.f.upscaled_width, sx) - 1
+    self.plane_end_y = round2(self.f.height, sy) - 1
+    x := (col * 4) >> sx
+    y := (row * 4) >> sy
+    w := min(4 >> sx, self.plane_end_x - x + 1)
+    h := min(4 >> sy, self.plane_end_y - y + 1)
+    u := unit_row * self.lr_cols[p] + unit_col
+    rt := self.lr_t[p][u]
+    if rt == RESTORE_WIENER
+        self.wiener(cdef, mut out, p, u, x, y, w, h)
+    elif rt == RESTORE_SGRPROJ
+        self.self_guided(cdef, mut out, p, u, x, y, w, h)
+
+# The get source sample process (7.17.6).
+fn Dec.lr_src(self, cdef List[int], p int, x0 int, y0 int) int
+    x := max(0, min(self.plane_end_x, x0))
+    mut y := max(0, min(self.plane_end_y, y0))
+    if y < self.stripe_start
+        y = max(self.stripe_start - 2, y)
+        return self.cur[self.px_at(p, x, y)]
+    if y > self.stripe_end
+        y = min(self.stripe_end + 2, y)
+        return self.cur[self.px_at(p, x, y)]
+    cdef[self.px_at(p, x, y)]
+
+# The Wiener filter process (7.17.4), with the rounding of 7.11.3.2 (isCompound 0).
+fn Dec.wiener(self, cdef List[int], mut out List[int], p int, u int, x int, y int, w int, h int)
+    bd := self.bit_depth
+    round0 := if bd == 12 then 5 else 3
+    round1 := if bd == 12 then 9 else 11
+    taps := self.lr_w[p].slice(u * 6, u * 6 + 6)
+    vf := wiener_taps(taps[0], taps[1], taps[2])
+    hf := wiener_taps(taps[3], taps[4], taps[5])
+    offset := 1 << (bd + 7 - round0 - 1)
+    limit := (1 << (bd + 1 + 7 - round0)) - 1
+    mut mid := zeros((h + 6) * w)
+    for r in 0..(h + 6)
+        for c in 0..w
+            mut s := 0
+            for t in 0..7
+                s += hf[t] * self.lr_src(cdef, p, x + c + t - 3, y + r - 3)
+            mid[r * w + c] = clip3(0 - offset, limit - offset, round2(s, round0))
+    pmax := (1 << bd) - 1
+    for r in 0..h
+        for c in 0..w
+            mut s := 0
+            for t in 0..7
+                s += vf[t] * mid[(r + t) * w + c]
+            out[self.px_at(p, x + c, y + r)] = clip3(0, pmax, round2(s, round1))
+
+# The Wiener coefficient process (7.17.5).
+fn wiener_taps(a int, b int, c int) List[int]
+    [a, b, c, 128 - 2 * (a + b + c), c, b, a]
+
+# The self guided filter process (7.17.2).
+fn Dec.self_guided(
+    self,
+    cdef List[int],
+    mut out List[int],
+    p int,
+    u int,
+    x int,
+    y int,
+    w int,
+    h int,
+)
+    set := self.lr_set[p][u]
+    flt0 := self.box_filter(cdef, p, x, y, w, h, set, 0)
+    flt1 := self.box_filter(cdef, p, x, y, w, h, set, 1)
+    w0 := self.lr_x[p][u * 2]
+    w1 := self.lr_x[p][u * 2 + 1]
+    w2 := (1 << SGRPROJ_PRJ_BITS) - w0 - w1
+    r0 := self.t.sgr_params[set * 4]
+    r1 := self.t.sgr_params[set * 4 + 2]
+    pmax := (1 << self.bit_depth) - 1
+    for i in 0..h
+        for j in 0..w
+            at := self.px_at(p, x + j, y + i)
+            uu := cdef[at] << SGRPROJ_RST_BITS
+            mut v := w1 * uu
+            v += if r0 != 0 then w0 * flt0[i * w + j] else w0 * uu
+            v += if r1 != 0 then w2 * flt1[i * w + j] else w2 * uu
+            out[at] = clip3(0, pmax, round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS))
+
+# The box filter process (7.17.3): F, w x h, or nothing when the radius is 0.
+fn Dec.box_filter(
+    self,
+    cdef List[int],
+    p int,
+    x int,
+    y int,
+    w int,
+    h int,
+    set int,
+    pass int,
+) List[int]
+    r := self.t.sgr_params[set * 4 + pass * 2]
+    if r == 0
+        return List[int]()
+    eps := self.t.sgr_params[set * 4 + pass * 2 + 1]
+    bd := self.bit_depth - 8
+    n := (2 * r + 1) * (2 * r + 1)
+    n2e := n * n * eps
+    s := ((1 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e
+    one_over_n := ((1 << SGRPROJ_RECIP_BITS) + n / 2) / n
+    aw := w + 2
+    mut a_arr := zeros((h + 2) * aw)
+    mut b_arr := zeros((h + 2) * aw)
+    for i in 0..(h + 2)
+        for j in 0..aw
+            mut a := 0
+            mut b := 0
+            for dy in 0..(2 * r + 1)
+                for dx in 0..(2 * r + 1)
+                    c := self.lr_src(cdef, p, x + j - 1 + dx - r, y + i - 1 + dy - r)
+                    a += c * c
+                    b += c
+            a = round2(a, 2 * bd)
+            d := round2(b, bd)
+            pp := max(0, a * n - d * d)
+            z := round2(pp * s, SGRPROJ_MTABLE_BITS)
+            a2 := if z
+                >= 255 then 256 elif z
+                == 0 then 1 else ((z << SGRPROJ_SGR_BITS) + z / 2) / (z + 1)
+            b2 := ((1 << SGRPROJ_SGR_BITS) - a2) * b * one_over_n
+            a_arr[i * aw + j] = a2
+            b_arr[i * aw + j] = round2(b2, SGRPROJ_RECIP_BITS)
+    mut f := zeros(w * h)
+    for i in 0..h
+        shift := if pass == 0 and (i & 1) == 1 then 4 else 5
+        for j in 0..w
+            mut a := 0
+            mut b := 0
+            for dy in 0..3
+                for dx in 0..3
+                    mut weight := 0
+                    if pass == 0
+                        if ((i + dy - 1) & 1) == 1
+                            weight = if dx == 1 then 6 else 5
+                    else
+                        weight = if dx == 1 or dy == 1 then 4 else 3
+                    k := (i + dy) * aw + j + dx
+                    a += weight * a_arr[k]
+                    b += weight * b_arr[k]
+            v := a * cdef[self.px_at(p, x + j, y + i)] + b
+            f[i * w + j] = round2(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS)
+    f

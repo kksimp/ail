@@ -4,7 +4,7 @@
 - **Date:** 2026-12-01
 - **Decided by:** AI (delegated, ADR 0076; the table licence under Kaleb's delegation to the coordinator)
 - **Topic:** Standard library, images
-- **Spec rules:** std.avif.6 to std.avif.12 (std.avif.6 with slice 2, std.avif.7 with slice 3, std.avif.8 and std.avif.9 with slices 4 and 5; the rest with the decoder)
+- **Spec rules:** std.avif.6 to std.avif.12 (std.avif.6 with slice 2, std.avif.7 with slice 3, std.avif.8 and std.avif.9 with slices 4 to 6; the rest with the decoder)
 - **Issues:** ail#1759; extends ADR 1408
 
 ## Context
@@ -30,3 +30,4 @@ The decoder needs about 134,000 numbers: the default probability tables, scan or
 ## Progress
 
 - 2026-12-03: slices 4 and 5 together (`std.image.av1dec`, `std.image.av1tx`): the block syntax and the reconstruction before the loop filters. They landed as one change because the block syntax has no checkable output of its own beyond the `exit_symbol` padding check; the pictures are compared sample for sample with dav1d and libaom. Palette and intra block copy (screen content tools) are reported as `Unsupported` and move to slice 7.
+- 2026-12-03: slice 6 in the same change: the loop filter, CDEF and loop restoration (Wiener and self-guided), in `std.image.av1dec` because they read its per-block state. Nine more streams with the filters on match dav1d and libaom sample for sample.

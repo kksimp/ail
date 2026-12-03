@@ -7,8 +7,8 @@ Chapter key: `std`
 What an AVIF file says about its picture, read from the HEIF container (ISO 14496-12 boxes, ISO 23008-12) without
 decoding the AV1 data. Every function is pure (`eff.infer.1`); the module is in scope without `use` and is named `avif`.
 It reads no files: pass it `fs.read_bytes(path)?`. `avif` has **no pixel decoder yet**: the AV1 intra decoder is being built in
-`std.image.av1` and `std.image.av1dec` (std.avif.6 to std.avif.9; the loop filter, CDEF, loop restoration and `avif.decode` are
-still to come, issue 1759).
+`std.image.av1` and `std.image.av1dec` (std.avif.6 to std.avif.9; colour conversion, alpha and `avif.decode` are still to come,
+issue 1759).
 
 ## The module
 
@@ -73,14 +73,15 @@ fn main()
 low-overhead AV1 stream: the tiles of its tile group (5.11: partitions, intra mode info, segment ids, delta q and delta lf,
 CDEF indices, loop restoration units, transform sizes and types, coefficients), intra prediction (7.11.2: DC, directional with
 the edge filter and upsampling, smooth, Paeth, filter intra, chroma from luma), dequantisation with quantiser matrices and the
-inverse transforms (7.12, 7.13). `Picture` has `width`, `height`, `bit_depth`, `mono`, `sub_x`, `sub_y`, and `planes` (Y, then U
-and V unless monochrome), plane `i` being `pw[i]` by `ph[i]` samples, row-major. The samples are those before the loop filter,
-CDEF and loop restoration (later parts of ADR 1433). Every tile must end as `exit_symbol` (8.2.4) requires: one bit then zeros,
+inverse transforms (7.12, 7.13), then the loop filter (7.14), CDEF (7.15) and loop restoration (7.17: Wiener and
+self-guided, by stripes). `Picture` has `width`, `height`, `bit_depth`, `mono`, `sub_x`, `sub_y`, and `planes` (Y, then U
+and V unless monochrome), plane `i` being `pw[i]` by `ph[i]` samples, row-major: the decoded frame before film grain. Every tile must end as `exit_symbol` (8.2.4) requires: one bit then zeros,
 at most 14 bits of padding; `av1.Symbols.exit_ok()` checks it and a tile that fails is `BadStream`. `Unsupported`: palette
 blocks, intra block copy, superres, 4:2:2, a frame split over several tile group OBUs, a frame that loads saved probabilities.
-The tests compare every sample, by per-plane sums and hashes, with FFmpeg's dav1d and libaom decoders on twelve libaom streams
-(4:2:0, 4:4:4, monochrome, 10-bit, odd size, 2x2 tiles, lossless, quantiser matrices, 128x128 superblocks with delta q and delta
-lf, segmentation, low and high quantisers) encoded with the loop filters off. *(ADR 1433)*
+The tests compare every sample, by per-plane sums and hashes, with FFmpeg's dav1d and libaom decoders on 21 libaom streams:
+twelve encoded with the loop filters off (4:2:0, 4:4:4, monochrome, 10-bit, odd size, 2x2 tiles, lossless, quantiser
+matrices, 128x128 superblocks with delta q and delta lf, segmentation, low and high quantisers) and nine with them on (each
+filter alone, then all three across the same paths). *(ADR 1433)*
 
 ```ail rules=std.avif.8
 fn main()
