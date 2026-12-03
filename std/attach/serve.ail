@@ -273,10 +273,17 @@ pub fn run_on[T app.App + attach.Observe](
     hub.replies.close()
     if not wake(s.addr)
         s.l.close()
+    drop_file(s.path)
     if e := failed
-        fs.remove(s.path) else return e
         return e
-    fs.remove(s.path) else return
+
+## Removes the discovery file. A failure is said on standard error and the run goes on: the
+## window's own result matters more, but a file left behind names a listener that is gone
+## (attach.wire.7; on Windows a scanner holding it open is the usual cause, #1711).
+fn drop_file(path str)
+    fs.remove(path) else err
+        if fs.exists(path)
+            io.eprint("attach: can't remove {path}: {err}")
 
 ## Runs `a` in its window as `app.run` does, with the attach listener on
 ## 127.0.0.1 (a free port); its address and token go to `token_path`, which is
