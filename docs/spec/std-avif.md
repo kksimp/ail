@@ -72,16 +72,17 @@ fn main()
 **std.avif.8** — *(experimental, internal)* `av1dec.decode(data bytes) Picture ! Av1Error` decodes the first picture of a
 low-overhead AV1 stream: the tiles of its tile group (5.11: partitions, intra mode info, segment ids, delta q and delta lf,
 CDEF indices, loop restoration units, transform sizes and types, coefficients), intra prediction (7.11.2: DC, directional with
-the edge filter and upsampling, smooth, Paeth, filter intra, chroma from luma), dequantisation with quantiser matrices and the
+the edge filter and upsampling, smooth, Paeth, filter intra, chroma from luma, palette), dequantisation with quantiser matrices and the
 inverse transforms (7.12, 7.13), then the loop filter (7.14), CDEF (7.15) and loop restoration (7.17: Wiener and
 self-guided, by stripes). `Picture` has `width`, `height`, `bit_depth`, `mono`, `sub_x`, `sub_y`, and `planes` (Y, then U
 and V unless monochrome), plane `i` being `pw[i]` by `ph[i]` samples, row-major: the decoded frame before film grain. Every tile must end as `exit_symbol` (8.2.4) requires: one bit then zeros,
-at most 14 bits of padding; `av1.Symbols.exit_ok()` checks it and a tile that fails is `BadStream`. `Unsupported`: palette
-blocks, intra block copy, superres, 4:2:2, a frame split over several tile group OBUs, a frame that loads saved probabilities.
-The tests compare every sample, by per-plane sums and hashes, with FFmpeg's dav1d and libaom decoders on 21 libaom streams:
+at most 14 bits of padding; `av1.Symbols.exit_ok()` checks it and a tile that fails is `BadStream`. `Unsupported`: intra
+block copy, superres, 4:2:2, a frame split over several tile group OBUs, a frame that loads saved probabilities.
+The tests compare every sample, by per-plane sums and hashes, with FFmpeg's dav1d and libaom decoders on 25 libaom streams:
 twelve encoded with the loop filters off (4:2:0, 4:4:4, monochrome, 10-bit, odd size, 2x2 tiles, lossless, quantiser
 matrices, 128x128 superblocks with delta q and delta lf, segmentation, low and high quantisers) and nine with them on (each
-filter alone, then all three across the same paths). *(ADR 1433)*
+filter alone, then all three across the same paths) and four with palette blocks (4:2:0, 10-bit, 4:4:4, monochrome).
+*(ADR 1433)*
 
 ```ail rules=std.avif.8
 fn main()

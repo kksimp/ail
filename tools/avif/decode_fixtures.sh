@@ -3,9 +3,10 @@
 # first set has the loop filter, CDEF and loop restoration off, one per decoder path (4:2:0, odd
 # size, 4:4:4, monochrome, 10-bit, tiles, lossless, quantiser matrices, 128x128 superblocks with
 # delta q and delta lf, segmentation, low and high quantisers); the dec_f* set turns the filters
-# on, one at a time and then together across the same paths. Then the expected output of tests/cases/av1_decode from FFmpeg's dav1d and
-# libaom decoders (tools/avif/decode_golden.py). The source is a noisy Mandelbrot set, so libaom
-# picks natural-image tools (no palette). Needs ffmpeg with libaom-av1 and libdav1d.
+# on, one at a time and then together across the same paths. Their source is a noisy Mandelbrot
+# set, so libaom picks natural-image tools. The dec_p* set is FFmpeg's testsrc2 pattern, for which
+# libaom picks palette blocks. Then the expected output of tests/cases/av1_decode from FFmpeg's
+# dav1d and libaom decoders (tools/avif/decode_golden.py). Needs ffmpeg with libaom-av1 and libdav1d.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=tests/data/av1
@@ -40,4 +41,14 @@ mk fy10 128x96 -still-picture 1 -cpu-used 3 -pix_fmt yuv444p10le -crf 45 -aom-pa
 mk fsb128 192x128 -still-picture 1 -cpu-used 3 -pix_fmt yuv420p -crf 40 -aom-params $r:sb-size=128:deltaq-mode=2:delta-lf-mode=1
 mk fseg 128x96 -still-picture 0 -cpu-used 3 -pix_fmt yuv420p -crf 40 -aom-params $r:aq-mode=1
 mk ftiles 256x128 -still-picture 1 -cpu-used 4 -pix_fmt yuv420p -crf 45 -tile-columns 1 -tile-rows 1 -aom-params $r
+mkp() { # name size options...: palette blocks
+    local name=$1 size=$2
+    shift 2
+    ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=$size" -frames:v 1 \
+        -c:v libaom-av1 -b:v 0 "$@" -f obu "$out/dec_$name.obu"
+}
+mkp pal 128x96 -still-picture 1 -cpu-used 6 -pix_fmt yuv420p -crf 30
+mkp pal10 96x64 -still-picture 1 -cpu-used 4 -pix_fmt yuv420p10le -crf 30
+mkp pal444 96x64 -still-picture 1 -cpu-used 4 -pix_fmt yuv444p -crf 30
+mkp palgray 96x64 -still-picture 1 -cpu-used 4 -pix_fmt gray -crf 30
 python3 tools/avif/decode_golden.py "$out"/dec_*.obu > tests/cases/av1_decode.out

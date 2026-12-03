@@ -221,6 +221,7 @@ struct Tabs
     pri_taps List[int]
     sec_taps List[int]
     cdef_dirs List[int]
+    pal_ctx List[int]
 
 fn tabs(qm bool) Tabs
     # Partition_Subsize[10][22], 9.3.
@@ -627,6 +628,7 @@ fn tabs(qm bool) Tabs
         pri_taps: av1tab.cdef_pri_taps(),
         sec_taps: av1tab.cdef_sec_taps(),
         cdef_dirs: av1tab.cdef_directions(),
+        pal_ctx: av1tab.palette_color_context(),
     )
 
 # ---- the adaptive distributions of a tile (8.3) ----
@@ -652,6 +654,11 @@ struct Cdfs
     skip List[int]
     pal_y_mode List[int]
     pal_uv_mode List[int]
+    pal_y_size List[int]
+    pal_uv_size List[int]
+    # The palette colour CDFs of sizes 2 to 8, five contexts each, one after the other.
+    pal_y_color List[int]
+    pal_uv_color List[int]
     delta_q List[int]
     delta_lf List[int]
     delta_lf_multi List[int]
@@ -708,6 +715,26 @@ fn cdfs(base_q_idx int) Cdfs
         skip: av1tab.default_skip_cdf(),
         pal_y_mode: av1tab.default_palette_y_mode_cdf(),
         pal_uv_mode: av1tab.default_palette_uv_mode_cdf(),
+        pal_y_size: av1tab.default_palette_y_size_cdf(),
+        pal_uv_size: av1tab.default_palette_uv_size_cdf(),
+        pal_y_color: [
+            av1tab.default_palette_size_2_y_color_cdf(),
+            av1tab.default_palette_size_3_y_color_cdf(),
+            av1tab.default_palette_size_4_y_color_cdf(),
+            av1tab.default_palette_size_5_y_color_cdf(),
+            av1tab.default_palette_size_6_y_color_cdf(),
+            av1tab.default_palette_size_7_y_color_cdf(),
+            av1tab.default_palette_size_8_y_color_cdf(),
+        ].flatten(),
+        pal_uv_color: [
+            av1tab.default_palette_size_2_uv_color_cdf(),
+            av1tab.default_palette_size_3_uv_color_cdf(),
+            av1tab.default_palette_size_4_uv_color_cdf(),
+            av1tab.default_palette_size_5_uv_color_cdf(),
+            av1tab.default_palette_size_6_uv_color_cdf(),
+            av1tab.default_palette_size_7_uv_color_cdf(),
+            av1tab.default_palette_size_8_uv_color_cdf(),
+        ].flatten(),
         delta_q: av1tab.default_delta_q_cdf(),
         delta_lf: dlf,
         delta_lf_multi: multi,
@@ -762,6 +789,8 @@ struct Dec
     mi_sizes List[int]
     seg_ids List[int]
     pal_sizes List[int]
+    # PaletteColors: 8 per plane type (Y, UV) per 4x4 block.
+    pal_colors List[int]
     tx_types List[int]
     delta_lfs List[int]
     lf_tx List[int]
@@ -815,6 +844,12 @@ struct Dec
     filter_mode int
     pal_y int
     pal_uv int
+    # The block's palettes (palette_colors_y, _u, _v) and colour maps (64 wide).
+    pal_cy List[int]
+    pal_cu List[int]
+    pal_cv List[int]
+    map_y List[int]
+    map_uv List[int]
     tx_size int
     max_luma_w int
     max_luma_h int
@@ -931,6 +966,7 @@ fn new_dec(st av1.Stream) Dec
         mi_sizes: zeros(mis * rows),
         seg_ids: zeros(mis * rows),
         pal_sizes: zeros(mis * rows * 2),
+        pal_colors: zeros(mis * rows * 16),
         tx_types: zeros(mis * rows),
         delta_lfs: zeros(mis * rows * 4),
         lf_tx: zeros(mis * rows * 3),
@@ -978,6 +1014,11 @@ fn new_dec(st av1.Stream) Dec
         filter_mode: 0,
         pal_y: 0,
         pal_uv: 0,
+        pal_cy: zeros(8),
+        pal_cu: zeros(8),
+        pal_cv: zeros(8),
+        map_y: zeros(64 * 64),
+        map_uv: zeros(64 * 64),
         tx_size: 0,
         max_luma_w: 0,
         max_luma_h: 0,
@@ -1323,6 +1364,7 @@ fn Dec.decode_block(mut self, r int, c int, size int)
     self.intra_frame_mode_info()
     if self.err != ""
         return
+    self.palette_tokens()
     self.read_block_tx_size()
     if self.skip == 1
         self.reset_block_context(bw4, bh4)
@@ -1348,6 +1390,10 @@ fn Dec.decode_block(mut self, r int, c int, size int)
             self.seg_ids[at] = self.segment_id
             self.pal_sizes[at * 2] = self.pal_y
             self.pal_sizes[at * 2 + 1] = self.pal_uv
+            for i in 0..self.pal_y
+                self.pal_colors[at * 16 + i] = self.pal_cy[i]
+            for i in 0..self.pal_uv
+                self.pal_colors[at * 16 + 8 + i] = self.pal_cu[i]
             for i in 0..4
                 self.delta_lfs[at * 4 + i] = self.delta_lf[i]
             x += 1
@@ -1569,7 +1615,7 @@ fn Dec.read_cfl_alphas(mut self)
         a := 1 + self.sd.symbol(mut self.c.cfl_alpha, ctx * 17, 16)
         self.cfl_v = if sign_v == 1 then 0 - a else a
 
-# palette_mode_info (5.11.46): only "no palette" is decoded so far.
+# palette_mode_info (5.11.46).
 fn Dec.palette_mode_info(mut self)
     bctx := self.t.mwl2[self.mi_size] + self.t.mhl2[self.mi_size] - 2
     if self.y_mode == DC_PRED
@@ -1579,12 +1625,173 @@ fn Dec.palette_mode_info(mut self)
         if self.avail_l and self.pal_sizes[self.mi(self.mi_row, self.mi_col - 1) * 2] > 0
             ctx += 1
         if self.sd.symbol(mut self.c.pal_y_mode, (bctx * 3 + ctx) * 3, 2) == 1
-            self.err = "palette blocks"
-            return
+            self.pal_y = self.sd.symbol(mut self.c.pal_y_size, bctx * 8, 7) + 2
+            self.pal_cy = self.read_palette(0, self.pal_y)
     if self.has_chroma and self.uv_mode == DC_PRED
         ctx := if self.pal_y > 0 then 1 else 0
         if self.sd.symbol(mut self.c.pal_uv_mode, ctx * 3, 2) == 1
-            self.err = "palette blocks"
+            self.pal_uv = self.sd.symbol(mut self.c.pal_uv_size, bctx * 8, 7) + 2
+            self.pal_cu = self.read_palette(1, self.pal_uv)
+            n := self.pal_uv
+            bd := self.bit_depth
+            mut v := zeros(8)
+            if self.sd.literal(1) == 1
+                bits := bd - 4 + self.sd.literal(2)
+                v[0] = self.sd.literal(bd)
+                for idx in 1..n
+                    mut delta := self.sd.literal(bits)
+                    if delta != 0 and self.sd.literal(1) == 1
+                        delta = 0 - delta
+                    mut val := v[idx - 1] + delta
+                    if val < 0
+                        val += 1 << bd
+                    if val >= (1 << bd)
+                        val -= 1 << bd
+                    v[idx] = clip3(0, (1 << bd) - 1, val)
+            else
+                for idx in 0..n
+                    v[idx] = self.sd.literal(bd)
+            self.pal_cv = v
+
+# The Y or U colours of palette_mode_info: from the cache, then coded, then sorted. The U
+# deltas are not incremented and their range has no `- 1` (5.11.46).
+fn Dec.read_palette(mut self, plane int, n int) List[int]
+    bd := self.bit_depth
+    cache := self.palette_cache(plane)
+    mut out := List[int]()
+    mut i := 0
+    while i < cache.len() and out.len() < n
+        if self.sd.literal(1) == 1
+            out.push(cache[i])
+        i += 1
+    if out.len() < n
+        out.push(self.sd.literal(bd))
+    if out.len() < n
+        mut bits := bd - 3 + self.sd.literal(2)
+        while out.len() < n
+            mut delta := self.sd.literal(bits)
+            if plane == 0
+                delta += 1
+            v := clip3(0, (1 << bd) - 1, out[out.len() - 1] + delta)
+            out.push(v)
+            range := (1 << bd) - v - (if plane == 0 then 1 else 0)
+            bits = min(bits, ceil_log2(range))
+    out.sort()
+    while out.len() < 8
+        out.push(0)
+    out
+
+# get_palette_cache (5.11.46): the above and left palettes merged without repeats.
+fn Dec.palette_cache(self, plane int) List[int]
+    r := self.mi_row
+    c := self.mi_col
+    mut above := List[int]()
+    if (r * 4) % 64 != 0
+        at := self.mi(r - 1, c)
+        for i in 0..self.pal_sizes[at * 2 + plane]
+            above.push(self.pal_colors[at * 16 + plane * 8 + i])
+    mut left := List[int]()
+    if self.avail_l
+        at := self.mi(r, c - 1)
+        for i in 0..self.pal_sizes[at * 2 + plane]
+            left.push(self.pal_colors[at * 16 + plane * 8 + i])
+    mut out := List[int]()
+    mut ai := 0
+    mut li := 0
+    while ai < above.len() or li < left.len()
+        mut v := 0
+        if li >= left.len() or (ai < above.len() and above[ai] <= left[li])
+            v = above[ai]
+            if li < left.len() and left[li] == v
+                li += 1
+            ai += 1
+        else
+            v = left[li]
+            li += 1
+        if out.len() == 0 or out[out.len() - 1] != v
+            out.push(v)
+    out
+
+# palette_tokens (5.11.49).
+fn Dec.palette_tokens(mut self)
+    mut bh := self.n4h(self.mi_size) * 4
+    mut bw := self.n4w(self.mi_size) * 4
+    mut oh := min(bh, (self.f.mi_rows - self.mi_row) * 4)
+    mut ow := min(bw, (self.f.mi_cols - self.mi_col) * 4)
+    if self.pal_y > 0
+        self.color_map(0, bw, bh, ow, oh)
+    if self.pal_uv > 0
+        bh = bh >> self.sub_y
+        bw = bw >> self.sub_x
+        oh = oh >> self.sub_y
+        ow = ow >> self.sub_x
+        if bw < 4
+            bw += 2
+            ow += 2
+        if bh < 4
+            bh += 2
+            oh += 2
+        self.color_map(1, bw, bh, ow, oh)
+
+fn Dec.color_map(mut self, plane int, bw int, bh int, ow int, oh int)
+    n := if plane == 0 then self.pal_y else self.pal_uv
+    mut m := zeros(64 * 64)
+    m[0] = self.ns(n)
+    # The CDFs of size n start after those of sizes 2 to n - 1 (5 contexts of m + 1 entries).
+    mut base := 0
+    for k in 2..n
+        base += 5 * (k + 1)
+    mut i := 1
+    while i < oh + ow - 1
+        mut j := min(i, ow - 1)
+        while j >= max(0, i - oh + 1)
+            r := i - j
+            mut scores := zeros(8)
+            mut order := [0, 1, 2, 3, 4, 5, 6, 7]
+            if j > 0
+                scores[m[r * 64 + j - 1]] += 2
+            if r > 0 and j > 0
+                scores[m[(r - 1) * 64 + j - 1]] += 1
+            if r > 0
+                scores[m[(r - 1) * 64 + j]] += 2
+            for a in 0..3
+                mut best := scores[a]
+                mut bi := a
+                for b in (a + 1)..n
+                    if scores[b] > best
+                        best = scores[b]
+                        bi = b
+                if bi != a
+                    o := order[bi]
+                    mut k := bi
+                    while k > a
+                        scores[k] = scores[k - 1]
+                        order[k] = order[k - 1]
+                        k -= 1
+                    scores[a] = best
+                    order[a] = o
+            hash := scores[0] + scores[1] * 2 + scores[2] * 2
+            ctx := self.t.pal_ctx[hash]
+            at := base + ctx * (n + 1)
+            idx := if plane
+                == 0 then self.sd.symbol(mut self.c.pal_y_color, at, n) else self.sd.symbol(
+                    mut self.c.pal_uv_color,
+                    at,
+                    n,
+                )
+            m[r * 64 + j] = order[idx]
+            j -= 1
+        i += 1
+    for r in 0..oh
+        for j in ow..bw
+            m[r * 64 + j] = m[r * 64 + ow - 1]
+    for r in oh..bh
+        for j in 0..bw
+            m[r * 64 + j] = m[(oh - 1) * 64 + j]
+    if plane == 0
+        self.map_y = m
+    else
+        self.map_uv = m
 
 # ---- transform sizes (5.11.15 to 5.11.17) ----
 
@@ -1811,6 +2018,52 @@ fn Dec.transform_block(mut self, p int, base_x int, base_y int, tx int, x int, y
     max_y := (self.f.mi_rows * 4) >> sy
     if start_x >= max_x or start_y >= max_y
         return
+    if (p == 0 and self.pal_y > 0) or (p > 0 and self.pal_uv > 0)
+        self.predict_palette(p, start_x, start_y, x, y, tx)
+    else
+        self.predict_block(p, start_x, start_y, x, y, tx, sub_row, sub_col)
+    if p == 0
+        self.max_luma_w = start_x + step_x * 4
+        self.max_luma_h = start_y + step_y * 4
+    if self.skip == 0
+        eob := self.coeffs(p, start_x, start_y, tx)
+        if eob > 0
+            self.reconstruct(p, start_x, start_y, tx)
+    rows := self.left_level.len() / 3
+    for i in 0..step_y
+        for j in 0..step_x
+            lr := (row >> sy) + i
+            lc := (col >> sx) + j
+            if lr < rows and lc < self.mis
+                self.lf_tx[(p * rows + lr) * self.mis + lc] = tx
+            self.decoded[self.bd_at(p, (sub_row >> sy) + i, (sub_col >> sx) + j)] = 1
+
+# The palette prediction process (7.11.4).
+fn Dec.predict_palette(mut self, p int, start_x int, start_y int, x int, y int, tx int)
+    pal := if p == 0 then self.pal_cy elif p == 1 then self.pal_cu else self.pal_cv
+    for i in 0..self.t.txh[tx]
+        at := self.px_at(p, start_x, start_y + i)
+        for j in 0..self.t.txw[tx]
+            k := (y * 4 + i) * 64 + x * 4 + j
+            ci := if p == 0 then self.map_y[k] else self.map_uv[k]
+            self.cur[at + j] = pal[ci]
+
+# Intra prediction of a transform block that is not palette coded (5.11.35).
+fn Dec.predict_block(
+    mut self,
+    p int,
+    start_x int,
+    start_y int,
+    x int,
+    y int,
+    tx int,
+    sub_row int,
+    sub_col int,
+)
+    sx := if p > 0 then self.sub_x else 0
+    sy := if p > 0 then self.sub_y else 0
+    step_x := self.t.txw[tx] >> 2
+    step_y := self.t.txh[tx] >> 2
     is_cfl := p > 0 and self.uv_mode == UV_CFL_PRED
     mode := if p == 0 then self.y_mode elif is_cfl then DC_PRED else self.uv_mode
     log2w := self.t.txwl2[tx]
@@ -1833,21 +2086,6 @@ fn Dec.transform_block(mut self, p int, base_x int, base_y int, tx int, x int, y
     )
     if is_cfl
         self.predict_cfl(p, start_x, start_y, tx)
-    if p == 0
-        self.max_luma_w = start_x + step_x * 4
-        self.max_luma_h = start_y + step_y * 4
-    if self.skip == 0
-        eob := self.coeffs(p, start_x, start_y, tx)
-        if eob > 0
-            self.reconstruct(p, start_x, start_y, tx)
-    rows := self.left_level.len() / 3
-    for i in 0..step_y
-        for j in 0..step_x
-            lr := (row >> sy) + i
-            lc := (col >> sx) + j
-            if lr < rows and lc < self.mis
-                self.lf_tx[(p * rows + lr) * self.mis + lc] = tx
-            self.decoded[self.bd_at(p, (sub_row >> sy) + i, (sub_col >> sx) + j)] = 1
 
 # get_tx_set (5.11.48) of an intra block.
 fn Dec.tx_set(self, tx int) int
