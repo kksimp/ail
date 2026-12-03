@@ -4,7 +4,7 @@ tests: 13 (`ail test` lists them)
 
 ## (root) (85 items)
 
-## a64 (307 items)
+## a64 (308 items)
 
 ## api (346 items)
 
@@ -42,7 +42,7 @@ tests: 13 (`ail test` lists them)
 
 ## load (183 items)
 
-## mir (1386 items)
+## mir (1387 items)
 
 ## msl (26 items)
 
