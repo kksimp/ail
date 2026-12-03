@@ -39,6 +39,12 @@ Measured (cloud x86-64, callgrind): Clove `fast.decompress` on 2 MB of text, 38.
 (-4.7%); the issue's one-row and two-row kernels are unchanged by this part. Test:
 `tests/native/run/slot_share.ail` (rotations and a swap of spilled values across a call).
 
+With values in slots more common, the x86-64 generator compares a spilled operand from its slot in two more
+places: a comparison whose operands are both spilled loads one and compares with the other's slot, and a bounds
+check against a spilled list length is `cmp index, [slot]` (each one instruction fewer). Clove `-m opt` on 300 KB of
+text: 651.1 M to 632.4 M executed instructions, not counting alignment no-ops (-2.9%, both parts). arm64 has no
+memory operands for these and more registers; its code is unchanged by this part.
+
 Rejected: coalescing before allocation (merging live ranges joins values a register could have held apart, and
 needs an interference graph the linear scan does not build); a slot per value with a peephole that drops the copy
 (the copy is not dead, the two slots hold different values for part of the loop).

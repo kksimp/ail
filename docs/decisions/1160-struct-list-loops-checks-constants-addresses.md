@@ -114,3 +114,7 @@ the amendment above were therefore never held, and the issue's kernel still did 
 `and`. A poll or a `push` no longer counts as a call here. Measured (cloud x86-64, callgrind, the issue's
 reproducer): one-row kernel 88.5 M to 79.9 M instructions, two-row kernel 162.2 M to 145.0 M (-10%); the copy of a
 loop that bounds-check versioning keeps for the trap path still calls the trap and keeps its constants.
+On arm64 a wide mask that `and`, `orr` or `eor` encodes as a logical immediate (`0xf0000000f`) costs nothing in the
+instruction, so holding it would only take a register: `hold_consts` takes the target's free masks (`free_masks` in
+`compiler/a64/gen.ail`, none on x86-64) and leaves those reads alone. The issue's two-row kernel on arm64 keeps the
+code it had (checked under qemu).
