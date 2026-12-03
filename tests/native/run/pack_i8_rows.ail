@@ -1,0 +1,69 @@
+# kksimp/ail#2133: `sx.pack_i8_rows(x, group, mid)` against the loop it replaces (ail-llm's `gpack`, 8-bit mode).
+
+struct Ref
+    d List[u8]
+    sx List[float]
+
+fn noise(n int, seed int, scale float) List[float]
+    mut x := seed
+    mut xs := List[float]()
+    for i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        v := (((x >> 33) & 65535) - 32768).to_float() / 32768.0 * scale
+        xs.push(if i % 37 == 5 then 0.0 else v)
+    xs
+
+fn ref_rows(x List[float], group int, mid float) Ref
+    mut a := List[u8]()
+    mut sx := List[float]()
+    mut cx := List[float]()
+    mut g := 0
+    while g < x.len()
+        mut mx := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            mx = mx.max(x[j].abs())
+            sum += x[j]
+        s := if mx > 0.0 then mx / 127.0 else 1.0
+        inv := 1.0 / s
+        sx.push(s)
+        mut si := 0
+        for j in g..g + group
+            xi := (x[j] * inv).round().to_int()
+            si += xi
+            a.push((xi & 255).to_u8())
+        cx.push(mid * (sum - s * si.to_float()))
+        g += group
+    sx.extend(cx)
+    Ref(d: a, sx: sx)
+
+fn differ(got bytes, gs List[float], want Ref) int
+    mut bad := 0
+    if got.len() != want.d.len() or gs.len() != want.sx.len()
+        return 1
+    for i in 0..got.len()
+        if got.u8(i) != want.d[i].to_int()
+            bad += 1
+    for i in 0..gs.len()
+        if gs[i] != want.sx[i]
+            bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    mut runs := 0
+    mut sx := List[float]()
+    for group in [2, 6, 16, 32, 48, 64, 256]
+        for groups in [0, 1, 3, 24]
+            for scale in [0.0, 1e-3, 1.0, 5e4]
+                for mid in [-0.5, 0.0]
+                    x := noise(group * groups, group + groups, scale)
+                    d := sx.pack_i8_rows(x, group, mid)
+                    bad += differ(d, sx, ref_rows(x, group, mid))
+                    runs += 1
+    # Inputs in their own order: the digits of 1..16 over the scale 16 / 127.
+    mut one := List[float]()
+    d := one.pack_i8_rows([(k + 1).to_float() for k in 0..16], 16, -0.5)
+    print([d.i8(k) for k in 0..16])
+    print(one.len())
+    print("runs {runs} bad {bad}")
