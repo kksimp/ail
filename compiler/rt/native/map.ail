@@ -21,7 +21,7 @@
 ##   +104 shift: a hash's index slot is `hash >> shift`, its top bits (ADR 1148)
 ##   +112 str keys only: 32 words, entry addresses by key object (ADR 0936)
 ## The index has twice the array's capacity, so it is at most half full.
-## A table with no entries yet has no arrays of its own (mem.layout.4): `ecap`
+## A table with no entries yet has no arrays of its own (mem.layout.5): `ecap`
 ## and `mask` are 0, `shift` 63 (every hash's slot is 0), and `ents` and `index`
 ## both point at one shared block of zeros (`HE_MAP`), so a probe reads an empty
 ## slot 0 and the first insert makes the arrays.
@@ -330,11 +330,11 @@ fn map_tables(m int, ecap int)
     store64(m + 48, idx)
 
 ## The shared block of an empty table: one index word, zero and never
-## written (mem.layout.4). Made by `rt.init`.
+## written (mem.layout.5). Made by `rt.init`.
 fn map_empty_init()
     hset(HE_MAP, map_alloc(8, 11))
 
-## No arrays yet (mem.layout.4): every probe reads slot 0 of the shared block,
+## No arrays yet (mem.layout.5): every probe reads slot 0 of the shared block,
 ## which is empty, and the first `map_append` makes tables of 8. Before
 ## `map_empty_init` has run, the table gets its arrays at once.
 fn map_lazy(m int)
@@ -466,7 +466,7 @@ fn map_index_put(m int, h int, number int)
 fn map_rebuild(m int)
     used := load64(m + 8)
     ecap := load64(m + 16)
-    # A table with no arrays yet (mem.layout.4) starts at 8 entries.
+    # A table with no arrays yet (mem.layout.5) starts at 8 entries.
     mut ncap := if ecap == 0 then 8 else ecap
     if ecap > 0 and load64(m) * 2 >= ecap
         ncap = ecap * 2
@@ -632,7 +632,7 @@ fn map_copy(m int) int
     store64(n + 80, 0)
     if obj == MAP_BYTES_STR
         map_zero(n + MAP_KCACHE, 32)
-    # A table with no arrays shares the empty block (mem.layout.4).
+    # A table with no arrays shares the empty block (mem.layout.5).
     if load64(m + 16) == 0
         return n
     used := load64(m + 8)
