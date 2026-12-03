@@ -1,0 +1,28 @@
+## `Device.upload` of a file's bytes in slices of 64 MiB (std.gpu.9): the speed of the copy alone, on any version of std.gpu.
+## Run from the repository root: `./ail run tools/gpu/layer/uploadbench.ail FILE`.
+use std.gpu
+use std.time
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    if args.len() == 0
+        print("usage: uploadbench FILE")
+        return
+    dev := gpu.open() else
+        print("no gpu")
+        return
+    view := fs.map(args[0]) else
+        print("cannot map {args[0]}")
+        return
+    n := view.len()
+    mut parts := List[bytes]()
+    mut off := 0
+    while off < n
+        m := (n - off).min(67108864)
+        parts.push(view[off..off + m])
+        off += m
+    t0 := time.mono_ns()
+    for p in parts
+        dev.upload(p)?.release()
+    t := (time.mono_ns() - t0).to_float() / 1000000.0
+    print("upload alone: {t:.1} ms, {n.to_float() / (t / 1000.0) / 1000000000.0:.2} GB/s")

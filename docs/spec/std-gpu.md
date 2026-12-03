@@ -716,3 +716,42 @@ fn main() ! gpu.GpuError
     dev.run_all([kq.q4_k(w, x, false, out, false, out, 4, 256)])?
     print(out.read_f32(4))
 ```
+
+**std.gpu.54** — *(experimental)* Weights from a mapped file with no `bytes` copies. `dev.upload(data)` copies `data` into
+the new buffer with one `memmove`. `dev.upload_range(data, off, n)` is a buffer holding the `n` bytes of `data` from `off`,
+copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf` at byte `at`; a range outside `data` or a
+copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
+`fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
+file's own pages (`newBufferWithBytesNoCopy` over the whole pages around the range), with no copy, and a kernel sees the
+range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range`. Such a buffer is
+read-only for kernels, and the view must outlive it. In `std.gpu.token`, a `Span` is a range of a mapped file (`off`,
+`len`); `token.upload_qmat_at(dev, view, cols, parts)` takes `QSpan`s (`rows`, `w`, `sc`, `bi` as spans, a `bias`) and
+`token.upload_kmat_at(dev, view, cols, parts)` takes `KSpan`s (`fmt`, `rows`, `w`, `bias`), and both make the `QMat` of
+`upload_qmat` and `upload_kmat`. A matrix of one MLX part is three `map_range` buffers; the parts of a stacked MLX matrix
+(q, k and v; gate and up) are copied once from the file into one buffer. K-quant parts are `map_range` buffers, one a
+part, except that adjacent parts of one format that are adjacent in the file share one range and one job.
+tests/cases/std_gpu_map.ail checks the bytes, a kernel over a mapped range that does not start on a page, and the matrices
+against `upload_qmat` and `upload_kmat`. *(ADR 1465)*
+
+```ail rules=std.gpu.54 norun
+use std.gpu
+use std.gpu.token
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    view := fs.map("model.safetensors") else
+        print("no file")
+        return
+    m := token.upload_qmat_at(dev, view, 1536, [
+        token.QSpan(
+            rows: 1536,
+            w: token.Span(off: 4096, len: 1536 * 768),
+            sc: token.Span(off: 1183744, len: 1536 * 24 * 2),
+            bi: token.Span(off: 1257472, len: 1536 * 24 * 2),
+            bias: [],
+        ),
+    ])?
+    print(m.rows)
+```

@@ -15,6 +15,8 @@ extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "ail:rt" fn gpu_vec_sync() int
 extern c "ail:rt" fn gpu_vec_ptr(tok int) int
 extern c "ail:rt" fn gpu_vec_free(tok int) int
+extern c "ail:rt" fn gpu_vec_addr(b bytes) int
+extern c "ail:rt" fn gpu_vec_mapped(b bytes) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_msgSend(r int, s int, a int, b int, c int, d int) int
 extern c "/usr/lib/libobjc.A.dylib" fn objc_getClass(name *u8) int
 extern c "/usr/lib/libobjc.A.dylib" fn sel_registerName(name *u8) int
@@ -40,6 +42,9 @@ pub struct Buffer
     ## Vulkan only (std.gpu.22): the device memory, and the `VkDevice` (0 for a Metal buffer).
     vmem int
     dev int
+    ## The byte offset a kernel sees as the buffer's start: a buffer over the pages of a mapped file whose range does
+    ## not start on a page (`Device.map_range`, std.gpu.54). `base` is already the range's first byte.
+    at int = 0
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -341,7 +346,7 @@ fn Device.dispatch(self, enc int, p Pipeline, bufs List[Buffer], consts List[int
     unsafe
         msg1(enc, "setComputePipelineState:", p.pso)
         for i in 0..bufs.len()
-            msg3(enc, "setBuffer:offset:atIndex:", bufs[i].obj, 0, i)
+            msg3(enc, "setBuffer:offset:atIndex:", bufs[i].obj, bufs[i].at, i)
         cell := mem.alloc(1, 0.to_i32())
         for k in 0..consts.len()
             cell.write(consts[k].to_i32())
@@ -613,7 +618,7 @@ fn Device.encode_with(self, jobs List[Job], cbuf int, slot Map[int, int], opts i
             nb := j.bufs.len()
             for i in 0..nb
                 ids.offset(i).write(j.bufs[i].obj)
-                offs.offset(i).write(if i < j.offs.len() then j.offs[i] else 0)
+                offs.offset(i).write(j.bufs[i].at + (if i < j.offs.len() then j.offs[i] else 0))
             for k in 0..j.consts.len()
                 ids.offset(nb + k).write(cbuf)
                 offs.offset(nb + k).write(CONST_SLOT * slot[j.consts[k]])
@@ -711,29 +716,63 @@ pub fn Vec.free(self)
 ## CPU's; a sum is at most `15 * 128 * 2 * 65536`, which fits in 32 bits.
 U4I8_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void u4i8(device const uchar* w [[buffer(0)]], device const packed_char4* xt [[buffer(1)]], device int* out [[buffer(2)]], constant int& rb [[buffer(3)]], constant int& g [[buffer(4)]], constant int& r0 [[buffer(5)]], constant int& groups [[buffer(6)]], constant int& tw [[buffer(7)]], uint i [[thread_position_in_grid]]) \{\n    uint lane = i % uint(tw);\n    uint gi = i / uint(tw);\n    uint group = gi % uint(groups);\n    ulong row = ulong(gi / uint(groups)) + ulong(r0);\n    device const packed_uchar4* wp = (device const packed_uchar4*)(w + row * ulong(rb) + ulong(group) * ulong(g));\n    uint c0 = group * 2u * uint(g);\n    uint c1 = c0 + uint(g);\n    int acc = 0;\n    for (uint k = 0; k < uint(g) / 4u; k++) \{\n        uchar4 wv = uchar4(wp[k]);\n        char4 lo = as_type<char4>(xt[(c0 / 4u + k) * uint(tw) + lane]);\n        char4 hi = as_type<char4>(xt[(c1 / 4u + k) * uint(tw) + lane]);\n        int4 a = int4(wv & uchar4(15)) * int4(lo) + int4(wv >> 4) * int4(hi);\n        acc += a.x + a.y + a.z + a.w;\n    }\n    out[i] = acc;\n}\n"
 
-## A device buffer holding `data`, copied once (std.gpu.9): the packed weights of a matrix stay in it between calls.
+## A device buffer holding `data`, copied once (std.gpu.9): the packed weights of a matrix stay in it between calls. One
+## `memmove` from the bytes (std.gpu.54).
 pub fn Device.upload(self, data bytes) Buffer ! GpuError
     n := data.len()
     b := self.buffer(if n > 0 then n else 1)?
-    # Through a staging block of 1 MiB (`memcpy` into Metal memory, as `Buffer.put`), 8 bytes a store.
-    unsafe
-        step := 1048576
-        tmp := mem.alloc(step / 8, 0)
-        mut at := 0
-        while at < n
-            m := (n - at).min(step)
-            words := (m + 7) / 8
-            for j in 0..words
-                mut v := 0
-                for t in 0..8
-                    p := at + j * 8 + t
-                    if p < n
-                        v = v.bit_or(data.u8(p).shl(8 * t))
-                tmp.offset(j).write(v)
-            copy_in(b.dev != 0, b.base + at, addr_int(tmp), m)
-            at += m
-        mem.free(tmp)
+    if n > 0
+        unsafe
+            copy_in(b.dev != 0, b.base, gpu_vec_addr(data), n)
     b
+
+## A device buffer holding the `n` bytes of `data` from `off`, copied once with one `memmove` (std.gpu.54): a tensor of a
+## mapped file (`fs.map`) with no `bytes` slice in between.
+pub fn Device.upload_range(self, data bytes, off int, n int) Buffer ! GpuError
+    inside := off >= 0 and n >= 0 and off + n <= data.len()
+    assert(inside, "std.gpu.54: the range is inside the bytes")
+    b := self.buffer(n.max(1))?
+    b.put_range(0, data, off, n)
+    b
+
+## Copies the `n` bytes of `data` from `off` into the buffer at byte `at`, with one `memmove` (std.gpu.54): the parts of
+## a stacked matrix from the ranges of a mapped file.
+pub fn Buffer.put_range(self, at int, data bytes, off int, n int)
+    inside := off >= 0 and n >= 0 and off + n <= data.len()
+    assert(inside, "std.gpu.54: the range is inside the bytes")
+    assert(at >= 0 and at + n <= self.size, "std.gpu.54: the copy fits the buffer")
+    if n > 0
+        unsafe
+            copy_in(self.dev != 0, self.base + at, gpu_vec_addr(data) + off, n)
+
+## Pages of a mapped file a no-copy buffer covers: whole pages of 16 KiB (the page of macOS on Apple silicon, and a
+## multiple of 4 KiB), as `fs.map` lays a view out.
+MAP_PAGE := 16384
+
+## A buffer over the `n` bytes of `view` from `off` (std.gpu.54). Where `view` is a whole `fs.map` or `fs.map_shared` view
+## and the device is Metal, the buffer is the file's own pages (`newBufferWithBytesNoCopy`), with no copy, and the
+## kernels see the range's first byte as the buffer's start; `off` must then be a multiple of 16, as the products' loads
+## need. Anything else (other `bytes`, an offset not a multiple of 16, Vulkan, a range Metal refuses) is
+## `upload_range`, a copy. The pages are read-only: a kernel must not write the buffer. The view must outlive the buffer;
+## `fs.unmap` of the view first makes a later kernel read fault.
+pub fn Device.map_range(self, view bytes, off int, n int) Buffer ! GpuError
+    inside := off >= 0 and n >= 1 and off + n <= view.len()
+    assert(inside, "std.gpu.54: the range is inside the view")
+    if self.vk != 0 or off % 16 != 0
+        return self.upload_range(view, off, n)
+    unsafe
+        data := gpu_vec_mapped(view)
+        if data == 0
+            return self.upload_range(view, off, n)
+        p0 := (data + off) / MAP_PAGE * MAP_PAGE
+        span := (data + off + n - p0 + MAP_PAGE - 1) / MAP_PAGE * MAP_PAGE
+        # A view's mapping is whole pages, its last one rounded up (`fs.map`), so the span stays inside it.
+        s_nocopy := sel("newBufferWithBytesNoCopy:length:options:deallocator:")
+        obj := objc_msgSend(self.dev, s_nocopy, p0, span, 0, 0)
+        if obj == 0
+            return self.upload_range(view, off, n)
+        at := data + off - p0
+        Buffer(obj: obj, base: p0 + at, size: n, vmem: 0, dev: 0, at: at)
 
 ## The kernel `out.block_u4i8(w, xt, rb, g, r0, r1)` as a dispatch for `Device.run_all` (std.gpu.9): `w` the buffer of
 ## the packed weights (`Device.upload`), `xt` the buffer of `acts.block_i8(2 * rb)`, `out` a buffer of

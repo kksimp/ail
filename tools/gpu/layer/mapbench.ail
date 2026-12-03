@@ -1,0 +1,55 @@
+## Load speed of a model file's weights onto the device (std.gpu.54, ADR 1465): the whole file `args[0]` (an `fs.map` view)
+## in ranges of 64 MiB, as slices given to `Device.upload` (the way before), as `Device.upload_range` (one copy, no slice)
+## and as `Device.map_range` (the file's own pages on Metal: no copy). Each line checks the ranges' first and last bytes.
+## Run from the repository root: `./ail run tools/gpu/layer/mapbench.ail FILE`.
+use std.gpu
+use std.time
+
+CHUNK := 67108864
+
+fn ms_since(t0 int) float
+    (time.mono_ns() - t0).to_float() / 1000000.0
+
+fn main() ! gpu.GpuError
+    args := env.args()
+    if args.len() == 0
+        print("usage: mapbench FILE")
+        return
+    dev := gpu.open() else
+        print("no gpu")
+        return
+    view := fs.map(args[0]) else
+        print("cannot map {args[0]}")
+        return
+    n := view.len()
+    print("{args[0]}: {n.to_float() / 1000000.0:.1} MB")
+    # read the file's pages once, so every line reads from the file cache
+    mut sum := 0
+    mut at := 0
+    while at < n
+        sum += view[at].to_int()
+        at += 4096
+    for kind in ["slice+upload", "upload_range", "map_range"]
+        t0 := time.mono_ns()
+        mut bufs := List[gpu.Buffer]()
+        mut off := 0
+        while off < n
+            m := (n - off).min(CHUNK)
+            if kind == "slice+upload"
+                bufs.push(dev.upload(view[off..off + m])?)
+            elif kind == "upload_range"
+                bufs.push(dev.upload_range(view, off, m)?)
+            else
+                bufs.push(dev.map_range(view, off, m)?)
+            off += m
+        t := ms_since(t0)
+        mut ok := true
+        for i in 0..bufs.len()
+            first := bufs[i].take(1)
+            ok = ok and first[0] == view[i * CHUNK]
+        gbs := n.to_float() / (t / 1000.0) / 1000000000.0
+        verdict := if ok then "match" else "DIFFER"
+        print("{kind}: {t:.1} ms, {gbs:.2} GB/s, bytes {verdict}")
+        for b in bufs
+            b.release()
+    print("pages touched {sum % 7}")

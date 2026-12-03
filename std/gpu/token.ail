@@ -158,6 +158,137 @@ pub fn upload_kmat(dev gpu.Device, cols int, parts List[KPart]) QMat ! gpu.GpuEr
         kparts: ks,
     )
 
+## A range of a mapped model file (`fs.map`): `len` bytes from byte `off` (std.gpu.54).
+pub struct Span
+    pub off int
+    pub len int
+
+## `QPart` as ranges of a mapped file: the weights, scales and biases where the file holds them (std.gpu.54).
+pub struct QSpan
+    pub rows int
+    pub w Span
+    pub sc Span
+    pub bi Span
+    pub bias List[float]
+
+## `KPart` as a range of a mapped file: the blocks where the file holds them (std.gpu.54).
+pub struct KSpan
+    pub fmt int
+    pub rows int
+    pub w Span
+    pub bias List[float]
+
+## Whether any of the stacked parts' output biases is not empty.
+fn any_bias(biases List[List[float]]) bool
+    mut has_b := false
+    for b in biases
+        if b.len() > 0
+            has_b = true
+    has_b
+
+## The output bias of stacked parts (`rows` each, a part's `bias` empty for none) on the device: a part without one adds
+## zero.
+fn stacked_bias(dev gpu.Device, rows List[int], biases List[List[float]]) gpu.Buffer ! gpu.GpuError
+    has_b := any_bias(biases)
+    mut total := 0
+    mut bias := List[float]()
+    for i in 0..rows.len()
+        total += rows[i]
+        if has_b
+            if biases[i].len() > 0
+                bias.extend(biases[i])
+            else
+                bias.extend([0.0 for _r in 0..rows[i]])
+    bb := dev.buffer(4 * (if has_b then total else 2))?
+    if has_b
+        bb.write_f32(bias)
+    bb
+
+## The ranges `spans` of `file` one after the other in one device buffer, each copied once from the file's pages.
+fn stacked_copy(dev gpu.Device, file bytes, spans List[Span]) gpu.Buffer ! gpu.GpuError
+    mut n := 0
+    for sp in spans
+        n += sp.len
+    b := dev.buffer(n.max(1))?
+    mut at := 0
+    for sp in spans
+        b.put_range(at, file, sp.off, sp.len)
+        at += sp.len
+    b
+
+## `upload_qmat` from a mapped file (`fs.map`, std.gpu.54): a matrix of one part is the file's own pages on Metal
+## (`Device.map_range`, no copy, where its ranges start on 16 bytes), and the parts of a stacked matrix are copied once
+## from the file into one buffer. No `bytes` are made.
+pub fn upload_qmat_at(dev gpu.Device, file bytes, cols int, parts List[QSpan]) QMat ! gpu.GpuError
+    assert(parts.len() >= 1, "std.gpu.54: a matrix has a part")
+    mut rows := 0
+    for p in parts
+        assert(p.w.len == p.rows * cols / 2, "std.gpu.54: half a byte a weight")
+        rows += p.rows
+    biases := [p.bias for p in parts]
+    bb := stacked_bias(dev, [p.rows for p in parts], biases)?
+    if parts.len() == 1
+        p := parts[0]
+        return QMat(
+            rows: rows,
+            cols: cols,
+            w: dev.map_range(file, p.w.off, p.w.len)?,
+            sc: dev.map_range(file, p.sc.off, p.sc.len)?,
+            bi: dev.map_range(file, p.bi.off, p.bi.len)?,
+            bias: bb,
+            has_bias: any_bias(biases),
+        )
+    QMat(
+        rows: rows,
+        cols: cols,
+        w: stacked_copy(dev, file, [p.w for p in parts])?,
+        sc: stacked_copy(dev, file, [p.sc for p in parts])?,
+        bi: stacked_copy(dev, file, [p.bi for p in parts])?,
+        bias: bb,
+        has_bias: any_bias(biases),
+    )
+
+## `upload_kmat` from a mapped file (`fs.map`, std.gpu.54): every part is the file's own pages on Metal
+## (`Device.map_range`, no copy), adjacent parts of one format that are adjacent in the file one range and one job, the
+## others one job each. No `bytes` are made.
+pub fn upload_kmat_at(dev gpu.Device, file bytes, cols int, parts List[KSpan]) QMat ! gpu.GpuError
+    assert(cols % 256 == 0, "std.gpu.53: a K-quant row is whole blocks of 256 columns")
+    mut rows := 0
+    mut fmts := List[int]()
+    mut spans := List[Span]()
+    mut rs := List[int]()
+    for p in parts
+        ok_fmt := p.fmt == 4 or p.fmt == 6
+        assert(ok_fmt, "std.gpu.53: the K-quant formats are 4 (Q4_K) and 6 (Q6_K)")
+        blocks := p.rows * cols / 256 * (if p.fmt == 4 then 144 else 210)
+        assert(p.w.len == blocks, "std.gpu.53: whole blocks for every row")
+        n := fmts.len()
+        if n > 0 and fmts[n - 1] == p.fmt and spans[n - 1].off + spans[n - 1].len == p.w.off
+            spans[n - 1] = Span(off: spans[n - 1].off, len: spans[n - 1].len + p.w.len)
+            rs[n - 1] += p.rows
+        else
+            fmts.push(p.fmt)
+            spans.push(p.w)
+            rs.push(p.rows)
+        rows += p.rows
+    mut ks := List[KBuf]()
+    for i in 0..fmts.len()
+        w := dev.map_range(file, spans[i].off, spans[i].len)?
+        ks.push(KBuf(fmt: fmts[i], rows: rs[i], w: w))
+    biases := [p.bias for p in parts]
+    bb := stacked_bias(dev, [p.rows for p in parts], biases)?
+    unused := dev.buffer(8)?
+    QMat(
+        rows: rows,
+        cols: cols,
+        w: unused,
+        sc: unused,
+        bi: unused,
+        bias: bb,
+        has_bias: any_bias(biases),
+        kparts: ks,
+    )
+
 ## The numbers as `f32` on the device (the norm weights).
 pub fn upload_f32(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
     b := dev.buffer(4 * xs.len().max(2))?
