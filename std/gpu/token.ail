@@ -1313,6 +1313,64 @@ fn Prefiller.product(
         ),
     ]
 
+## Whether the batched products are the float batched product (std.gpu.55): the float modes, groups of a multiple of 32.
+fn Prefiller.float_products(self) bool
+    self.dec.cfg.planes <= 0 and self.dec.cfg.group % 32 == 0
+
+## The float batched product's tile: 8 tokens for a batch of up to 8, else 32 (`AIL_GPU_GEMM_TILE` sets 8, 32 or 64; 64 measured
+## 3.7 times slower than 32 for a batch of 64 on the M2).
+fn gemm_tile(ntok int) int
+    knob := (env.get("AIL_GPU_GEMM_TILE") else "0").to_int() else 0
+    if knob == 8 or knob == 32 or knob == 64
+        return knob
+    if ntok <= 8 then 8 else 32
+
+## The float batched product's pipeline for a tile of `bt` tokens. With half-precision activations (`planes` -1) the weights' tile
+## is half precision (456 tok/s for a batch of 64 on the M2, against 417 with f32), with f32 activations f32;
+## `AIL_GPU_GEMM_HALF` 0 or 1 sets it.
+fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
+    knob := env.get("AIL_GPU_GEMM_HALF") else ""
+    halfw := if knob == "" then self.dec.cfg.planes < 0 else knob == "1"
+    key := "gemmf {bt} {halfw}"
+    if not self.pipes.contains(key)
+        self.pipes[key] = quant.gemm_f_pipeline(self.dec.dev, bt, halfw)?
+    self.pipes[key]
+
+## Tokens `tok0 ..` (`ntok` of them) of `x` (`cols` numbers each) by `m` into `out`, token-major: packed and the integer
+## product, or in the float modes the float batched product (std.gpu.55), which reads `x` as it is.
+fn Prefiller.apply(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    cols int,
+    out gpu.Buffer,
+    ntok int,
+    tok0 int,
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    if self.float_products()
+        bt := gemm_tile(ntok)
+        return [quant.gemm_f_job(
+            self.gemm_pipe(bt)?,
+            m.w,
+            m.sc,
+            m.bi,
+            x,
+            m.bias,
+            out,
+            m.rows,
+            m.cols,
+            ntok,
+            c.group,
+            c.sfmt,
+            m.has_bias,
+            bt,
+            [0, 0, 0, 4 * cols * tok0],
+        )]
+    mut jobs := [self.pack(x, cols, ntok, tok0)]
+    jobs.extend(self.product(m, out, ntok, tok0)?)
+    jobs
+
 ## `ntok` tokens' inputs of `cols` numbers (in `x`, rows from `tok0`) packed for a product.
 fn Prefiller.pack(self, x gpu.Buffer, cols int, ntok int, tok0 int) gpu.Job
     c := self.dec.cfg
@@ -1408,6 +1466,86 @@ fn Prefiller.head_jobs(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
     jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
     jobs
 
+## `head_jobs` in the float modes (std.gpu.55): each slice of the head the float batched product of the `ntok` tokens of `h`,
+## into `hsb`, then the same argmax as `head_jobs`.
+fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
+    d := self.dec
+    c := d.cfg
+    m := d.head
+    groups := m.cols / c.group
+    cap := self.sums_len / (c.dim / c.group) / ntok
+    rs := (if self.head_rows > 0 then self.head_rows else cap / 256 * 256).min(c.vocab)
+    assert(rs >= 1 and rs <= cap, "std.gpu.51: a head slice fits the logits' buffer")
+    assert(rs == c.vocab or rs % 256 == 0, "std.gpu.55: head slices start at multiples of 256 rows")
+    ns := (c.vocab + rs - 1) / rs
+    bt := gemm_tile(ntok)
+    p := self.gemm_pipe(bt)?
+    mut jobs := List[gpu.Job]()
+    for sl in 0..ns
+        r0 := sl * rs
+        rn := (c.vocab - r0).min(rs)
+        sco := r0 * groups * 2
+        jobs.push(quant.gemm_f_job(
+            p,
+            m.w,
+            m.sc,
+            m.bi,
+            self.h,
+            m.bias,
+            self.hsb,
+            rn,
+            m.cols,
+            ntok,
+            c.group,
+            c.sfmt,
+            m.has_bias,
+            bt,
+            [r0 * (m.cols / 2), sco, sco, 0, (if m.has_bias then 4 * r0 else 0)],
+        ))
+        jobs.push(self.pf.argmax_part(self.hsb, self.cand, rn, r0, sl, ns, ntok))
+    jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
+    jobs
+
+## The attention of the batch's `ntok` tokens at positions `pos0 ..` (std.gpu.55): with half-precision activations, positions
+## below 2048 and `hd / 4` at most 32 and dividing 512, one job, a threadgroup of 512 for each token and head in the short-run
+## shape of decode (`attn_two_tok`, the numbers of `attn_two_h` at each position); otherwise the four jobs of `Prefill32.attn`.
+fn Prefiller.attn_jobs(
+    mut self,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    pos0 int,
+    ntok int,
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    stride := c.dim + 2 * c.nkv * c.hd
+    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    hd4 := c.hd / 4
+    fast := c.planes < 0 and pos0 + ntok <= 2048 and c.hd % 4 == 0 and hd4 <= 32 and 512 % hd4 == 0
+    if not fast
+        return self.pf.attn(
+            self.qkv,
+            kc,
+            vc,
+            self.scratch,
+            self.att,
+            pos0,
+            ntok,
+            c.nh,
+            c.nkv,
+            c.hd,
+            stride,
+            sb,
+        )
+    if not self.pipes.contains("attn tok")
+        self.pipes["attn tok"] = quant.gemv_entry_pipeline(self.dec.dev, "attn_two_tok", 1, 1, 1)?
+    [gpu.Job(
+        p: self.pipes["attn tok"],
+        bufs: [self.qkv, kc, vc, self.att],
+        consts: [pos0, c.nkv, c.nh / c.nkv, c.hd, sb, c.nh, stride],
+        n: ntok * c.nh * 512,
+        tg: 512,
+    )]
+
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
     mut out := names
@@ -1428,7 +1566,6 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
     stride := c.dim + 2 * w
     half := c.hd / 2
     eps_bits := decode.f32_bits(c.eps.to_f32())
-    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
     mut flat := List[float]()
     for x in xs
         assert(x.len() == c.dim, "std.gpu.51: one input of dim numbers")
@@ -1452,41 +1589,24 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
         kc := d.kcs[li]
         vc := d.vcs[li]
         jobs.push(self.pf.rms(xb, l.ln1, self.h, c.dim, eps_bits, 1, 0, ntok))
-        jobs.push(self.pack(self.h, c.dim, ntok, 0))
         names = tagged(names, jobs.len(), "rms+pack")
-        jobs.extend(self.product(l.qkv, self.qkv, ntok, 0)?)
+        jobs.extend(self.apply(l.qkv, self.h, c.dim, self.qkv, ntok, 0)?)
         names = tagged(names, jobs.len(), "product qkv")
         jobs.push(self.pf.rope(self.qkv, self.cs, self.sn, c.hd, stride, c.nh + c.nkv, ntok))
         jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, c.dim, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")
-        jobs.extend(self.pf.attn(
-            self.qkv,
-            kc,
-            vc,
-            self.scratch,
-            self.att,
-            pos0,
-            ntok,
-            c.nh,
-            c.nkv,
-            c.hd,
-            stride,
-            sb,
-        ))
+        jobs.extend(self.attn_jobs(kc, vc, pos0, ntok)?)
         names = tagged(names, jobs.len(), "attn")
-        jobs.push(self.pack(self.att, c.dim, ntok, 0))
-        jobs.extend(self.product(l.o, self.ov, ntok, 0)?)
+        jobs.extend(self.apply(l.o, self.att, c.dim, self.ov, ntok, 0)?)
         names = tagged(names, jobs.len(), "pack+product o")
         jobs.push(d.o32.add(xb, self.ov, self.x2, ntok * c.dim))
         jobs.push(self.pf.rms(self.x2, l.ln2, self.h2, c.dim, eps_bits, 1, 0, ntok))
-        jobs.push(self.pack(self.h2, c.dim, ntok, 0))
         names = tagged(names, jobs.len(), "add+rms+pack")
-        jobs.extend(self.product(l.gu, self.gu, ntok, 0)?)
+        jobs.extend(self.apply(l.gu, self.h2, c.dim, self.gu, ntok, 0)?)
         names = tagged(names, jobs.len(), "product gu")
         jobs.push(self.pf.swiglu(self.gu, self.a, c.ffn, ntok))
-        jobs.push(self.pack(self.a, c.ffn, ntok, 0))
         names = tagged(names, jobs.len(), "swiglu+pack")
-        jobs.extend(self.product(l.down, self.dn, ntok, 0)?)
+        jobs.extend(self.apply(l.down, self.a, c.ffn, self.dn, ntok, 0)?)
         names = tagged(names, jobs.len(), "product down")
         # The layer's output goes back to `x`, the next layer's input.
         jobs.push(d.o32.add(self.x2, self.dn, self.x, ntok * c.dim))
@@ -1501,14 +1621,16 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
     names = tagged(names, jobs.len(), "rms final")
     batched := all and ntok > 1
     first := if all then 0 else ntok - 1
-    if batched
+    if batched and self.float_products()
+        jobs.extend(self.head_jobs_f(ntok)?)
+        names = tagged(names, jobs.len(), "head")
+    elif batched
         jobs.push(self.pack(self.h, c.dim, ntok, 0))
         jobs.extend(self.head_jobs(ntok)?)
         names = tagged(names, jobs.len(), "head")
     else
         for t in first..ntok
-            jobs.push(self.pack(self.h, c.dim, 1, t))
-            jobs.extend(self.product(d.head, self.hs, 1, t)?)
+            jobs.extend(self.apply(d.head, self.h, c.dim, self.hs, 1, t)?)
             jobs.push(d.o32.argmax(self.hs, self.ctoks[t], c.vocab))
             names = tagged(names, jobs.len(), "head")
     chunks.push(jobs)

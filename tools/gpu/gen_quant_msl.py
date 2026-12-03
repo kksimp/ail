@@ -31,6 +31,8 @@ new += 'FUSED32K_MSL := "' + lit(expanded() + "\n" + read("fused32k.h")) + '"\n'
 new += 'GEMV_MSL := "' + lit(read("gemv.h") + "\n" + read("gemvn.h")) + '"\n'
 # the stream form of the half-activation product (issue 2099): gemvs.h alone, its shape set by the defines in front
 new += 'GEMVS_MSL := "' + lit(read("gemvs.h")) + '"\n'
+# the float batched product of prefill (issue 2130): gemmf.h alone, its tile set by the defines in front
+new += 'GEMMF_MSL := "' + lit(read("gemmf.h")) + '"\n'
 if "--check" in sys.argv:
     if new != cur:
         print("std/gpu/quant.ail is out of date: run tools/gpu/gen_quant_msl.py")

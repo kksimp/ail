@@ -1,0 +1,143 @@
+## std.gpu.55: the float batched product of prefill (`quant.gemm_f_pipeline`, `quant.gemm_f_job`) against the product of the
+## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
+## groups of 32 and 64, a bias, the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
+## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
+## where there is no Metal it stops there.
+use std.gpu
+use std.gpu.quant
+
+## The half-precision numbers whose bits a group's scales and biases use: 1/16, 1/8, 1/4 and -1/8, -1/4, -1/2.
+SCALES := [0x2C00, 0x3000, 0x3400]
+BIASES := [0xB000, 0xB400, 0xB800]
+SVALS := [0.0625, 0.125, 0.25]
+BVALS := [-0.125, -0.25, -0.5]
+
+## Rows, columns, the group and tokens of each case.
+SHAPES := [
+    [100, 128, 64, 5],
+    [70, 96, 32, 33],
+    [64, 256, 64, 1],
+    [130, 64, 32, 8],
+    [66, 64, 64, 70],
+]
+
+fn code(r int, c int) int
+    (r * 7 + c * 3 + r * c / 5) % 16
+
+## Which of the scales (and, one on, the biases) group `g` of row `r` takes.
+fn sel(r int, g int) int
+    (r + 2 * g) % 3
+
+fn halves(xs List[int]) bytes
+    mut b := List[u8]()
+    for h in xs
+        b.push((h % 256).to_u8())
+        b.push((h / 256).to_u8())
+    bytes.from_list(b)
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu gemmf ok")
+        return
+    if dev.vulkan()
+        print("gpu gemmf ok")
+        return
+    for shape in SHAPES
+        rows := shape[0]
+        cols := shape[1]
+        group := shape[2]
+        ntok := shape[3]
+        groups := cols / group
+        mut wb := List[u8]()
+        for r in 0..rows
+            for j in 0..cols / 2
+                wb.push((code(r, 2 * j) + 16 * code(r, 2 * j + 1)).to_u8())
+        w := dev.upload(bytes.from_list(wb))?
+        ks := [sel(i / groups, i % groups) for i in 0..rows * groups]
+        sc := dev.upload(halves([SCALES[k] for k in ks]))?
+        bi := dev.upload(halves([BIASES[(k + 1) % 3] for k in ks]))?
+        mut xv := List[float]()
+        for t in 0..ntok
+            for c in 0..cols
+                xv.push(((t * 13 + c * 5) % 17).to_float() / 8.0 - 1.0)
+        bv := [(r % 9).to_float() / 4.0 for r in 0..rows]
+        x := dev.buffer(4 * ntok * cols)?
+        x.write_f32(xv)
+        bias := dev.buffer(4 * rows)?
+        bias.write_f32(bv)
+        out := dev.buffer(4 * ntok * rows)?
+        # the product of the dequantised weights, and the sum of the terms' magnitudes for the bound
+        mut want := List[float]()
+        mut mag := List[float]()
+        for t in 0..ntok
+            for r in 0..rows
+                mut s := 0.0
+                mut m := 0.0
+                for c in 0..cols
+                    k := sel(r, c / group)
+                    wv := SVALS[k] * code(r, c).to_float() + BVALS[(k + 1) % 3]
+                    s += wv * xv[t * cols + c]
+                    m += (wv * xv[t * cols + c]).abs()
+                want.push(s + bv[r])
+                mag.push(m + bv[r].abs())
+        for cfg in [[8, 0], [32, 0], [64, 0], [8, 1], [32, 1], [64, 1]]
+            bt := cfg[0]
+            halfw := cfg[1] == 1
+            rel := if halfw then 0.001 else 0.00001
+            p := quant.gemm_f_pipeline(dev, bt, halfw)?
+            job := quant.gemm_f_job(
+                p,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                rows,
+                cols,
+                ntok,
+                group,
+                0,
+                true,
+                bt,
+                [],
+            )
+            dev.run_all([job])?
+            got := out.read_f32(ntok * rows)
+            for i in 0..ntok * rows
+                ok := (got[i] - want[i]).abs() <= rel * mag[i] + 0.000001
+                assert(
+                    ok,
+                    "std.gpu.55: shape {shape} tile {bt} half {halfw} element {i}: {got[i]}, want {want[i]}",
+                )
+        # rows from 32 and tokens from 1, bound at offsets: rows 32 .. 32 + 16 of token 1 onwards
+        if rows >= 48 and ntok >= 2
+            p := quant.gemm_f_pipeline(dev, 8, false)?
+            r0 := 32
+            offs := [r0 * cols / 2, r0 * groups * 2, r0 * groups * 2, 4 * cols, 4 * r0]
+            n1 := ntok - 1
+            job := quant.gemm_f_job(
+                p,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                16,
+                cols,
+                n1,
+                group,
+                0,
+                true,
+                8,
+                offs,
+            )
+            dev.run_all([job])?
+            got := out.read_f32(n1 * 16)
+            for t in 0..n1
+                for r in 0..16
+                    i := (t + 1) * rows + r0 + r
+                    ok := (got[t * 16 + r] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
+                    assert(ok, "std.gpu.55: a slice at offsets, token {t + 1} row {r0 + r}")
+    print("gpu gemmf ok")

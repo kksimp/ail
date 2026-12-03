@@ -205,11 +205,12 @@ kernel void attn_one_hp(
 // four dimensions (`half4` loads, consecutive threads consecutive dimensions) over `512 / (hd / 4)` partitions of the positions.
 // One threadgroup of 512 a head, as `attn_one_h`; `hd / 4` at most 32 and dividing 512; `n` at most 2048. The sums are in another
 // order than `attn_one_h`'s.
+template <typename O4>
 static inline void attn_two_body(
     device const float *qkv,
     device const ushort *kc,
     device const ushort *vc,
-    device half *out,
+    device O4 *out,
     int n,
     int nkv,
     int rep,
@@ -262,7 +263,7 @@ static inline void attn_two_body(
     if (int(lid) < hd4) {
         float4 r = float4(0.0f);
         for (int k = 0; k < parts; k++) r += acc[k * hd4 + int(lid)];
-        ((device half4 *)out)[int(h) * hd4 + int(lid)] = half4(r / tot);
+        out[int(h) * hd4 + int(lid)] = O4(r / tot);
     }
 }
 
@@ -284,7 +285,7 @@ kernel void attn_two_h(
     threadgroup float sc[2048];
     threadgroup float red[16];
     threadgroup float4 acc[512];
-    attn_two_body(qkv, kc, vc, out, n, nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
+    attn_two_body(qkv, kc, vc, (device half4 *)out, n, nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
 }
 
 // Buffers and constants as `attn_one_hp` (`n` from `posb[1]`).
@@ -305,6 +306,35 @@ kernel void attn_two_hp(
     threadgroup float sc[2048];
     threadgroup float red[16];
     threadgroup float4 acc[512];
-    attn_two_body(qkv, kc, vc, out, posb[1], nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
+    attn_two_body(qkv, kc, vc, (device half4 *)out, posb[1], nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
+}
+
+// The attention of the `ntok` tokens of a prefill batch in the same shape (std.gpu.55, ADR 1468): threadgroup g is head
+// `g % nh` of token `g / nh`, which is at position `pos0 + g / nh` and sees the positions up to its own; its query at
+// `qkv + t * qstride` (rows of a batch's stacked product), its output, f32, at `out + t * nh * hd`. The caches hold the
+// batch's keys and values already. The numbers are those of `attn_two_h` for each token.
+kernel void attn_two_tok(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant int &pos0 [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    constant int &nh [[buffer(9)]],
+    constant int &qstride [[buffer(10)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float4 acc[512];
+    int t = int(g) / nh;
+    uint h = uint(int(g) % nh);
+    device float4 *o = (device float4 *)(out + ulong(t) * ulong(nh * hd));
+    attn_two_body(qkv + ulong(t) * ulong(qstride), kc, vc, o, pos0 + t + 1, nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
 }
 #endif
