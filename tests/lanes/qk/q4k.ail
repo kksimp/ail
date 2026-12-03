@@ -77,6 +77,150 @@ pub fn q4k_rows_dot4(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int
             out.push(summs)
     out
 
+## `q4k_rows` with the 12 scale bytes read once into locals and the 8 scales and 8 mins computed in straight lines: no call
+## and no branch per scale (the hot loop of `q4k_rows` calls `q4k_sc` eight times and `q4k_mn` eight times a super-block).
+pub fn q4k_rows_s(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int]
+    lo := lane.U8x32.splat(15)
+    mut out := List[int]()
+    for r in 0..rows
+        for s in 0..nsb
+            at := (r * nsb + s) * 144
+            t0 := w[at + 4].to_int()
+            t1 := w[at + 5].to_int()
+            t2 := w[at + 6].to_int()
+            t3 := w[at + 7].to_int()
+            t4 := w[at + 8].to_int()
+            t5 := w[at + 9].to_int()
+            t6 := w[at + 10].to_int()
+            t7 := w[at + 11].to_int()
+            t8 := w[at + 12].to_int()
+            t9 := w[at + 13].to_int()
+            t10 := w[at + 14].to_int()
+            t11 := w[at + 15].to_int()
+            s0 := t0 & 63
+            s1 := t1 & 63
+            s2 := t2 & 63
+            s3 := t3 & 63
+            s4 := (t8 & 15) | ((t0 >> 6) << 4)
+            s5 := (t9 & 15) | ((t1 >> 6) << 4)
+            s6 := (t10 & 15) | ((t2 >> 6) << 4)
+            s7 := (t11 & 15) | ((t3 >> 6) << 4)
+            m4 := (t8 >> 4) | ((t4 >> 6) << 4)
+            m5 := (t9 >> 4) | ((t5 >> 6) << 4)
+            m6 := (t10 >> 4) | ((t6 >> 6) << 4)
+            m7 := (t11 >> 4) | ((t7 >> 6) << 4)
+            xb := 8 * s
+            summs := (t4 & 63) * xs[xb]
+                + (t5 & 63) * xs[xb + 1]
+                + (t6 & 63) * xs[xb + 2]
+                + (t7 & 63) * xs[xb + 3]
+                + m4 * xs[xb + 4]
+                + m5 * xs[xb + 5]
+                + m6 * xs[xb + 6]
+                + m7 * xs[xb + 7]
+            xa := s * 256
+            v0 := lane.U8x32.load(w, at + 16)
+            v1 := lane.U8x32.load(w, at + 48)
+            v2 := lane.U8x32.load(w, at + 80)
+            v3 := lane.U8x32.load(w, at + 112)
+            mut acc := v0
+                .bit_and(lo)
+                .madd_u8i8(lane.I8x32.load(x, xa))
+                .madd_i16(lane.I16x16.splat(s0))
+            acc = acc.wrapping_add(
+                v0.shr(4).madd_u8i8(lane.I8x32.load(x, xa + 32)).madd_i16(lane.I16x16.splat(s1)),
+            )
+            acc = acc.wrapping_add(
+                v1
+                    .bit_and(lo)
+                    .madd_u8i8(lane.I8x32.load(x, xa + 64))
+                    .madd_i16(lane.I16x16.splat(s2)),
+            )
+            acc = acc.wrapping_add(
+                v1.shr(4).madd_u8i8(lane.I8x32.load(x, xa + 96)).madd_i16(lane.I16x16.splat(s3)),
+            )
+            acc = acc.wrapping_add(
+                v2
+                    .bit_and(lo)
+                    .madd_u8i8(lane.I8x32.load(x, xa + 128))
+                    .madd_i16(lane.I16x16.splat(s4)),
+            )
+            acc = acc.wrapping_add(
+                v2.shr(4).madd_u8i8(lane.I8x32.load(x, xa + 160)).madd_i16(lane.I16x16.splat(s5)),
+            )
+            acc = acc.wrapping_add(
+                v3
+                    .bit_and(lo)
+                    .madd_u8i8(lane.I8x32.load(x, xa + 192))
+                    .madd_i16(lane.I16x16.splat(s6)),
+            )
+            acc = acc.wrapping_add(
+                v3.shr(4).madd_u8i8(lane.I8x32.load(x, xa + 224)).madd_i16(lane.I16x16.splat(s7)),
+            )
+            out.push(acc.sum())
+            out.push(summs)
+    out
+
+## `q4k_rows_dot4` with the scales in straight lines (`q4k_rows_s`) and the eight sub-block sums from one `hsum8`: the
+## `madd_u8i8` form is slow on ARM64, `dot4_u8i8` is not.
+pub fn q4k_rows_dot4_s(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int]
+    lo := lane.U8x32.splat(15)
+    zero := lane.I32x8.splat(0)
+    mut out := List[int]()
+    for r in 0..rows
+        for s in 0..nsb
+            at := (r * nsb + s) * 144
+            t0 := w[at + 4].to_int()
+            t1 := w[at + 5].to_int()
+            t2 := w[at + 6].to_int()
+            t3 := w[at + 7].to_int()
+            t4 := w[at + 8].to_int()
+            t5 := w[at + 9].to_int()
+            t6 := w[at + 10].to_int()
+            t7 := w[at + 11].to_int()
+            t8 := w[at + 12].to_int()
+            t9 := w[at + 13].to_int()
+            t10 := w[at + 14].to_int()
+            t11 := w[at + 15].to_int()
+            s0 := t0 & 63
+            s1 := t1 & 63
+            s2 := t2 & 63
+            s3 := t3 & 63
+            s4 := (t8 & 15) | ((t0 >> 6) << 4)
+            s5 := (t9 & 15) | ((t1 >> 6) << 4)
+            s6 := (t10 & 15) | ((t2 >> 6) << 4)
+            s7 := (t11 & 15) | ((t3 >> 6) << 4)
+            m4 := (t8 >> 4) | ((t4 >> 6) << 4)
+            m5 := (t9 >> 4) | ((t5 >> 6) << 4)
+            m6 := (t10 >> 4) | ((t6 >> 6) << 4)
+            m7 := (t11 >> 4) | ((t7 >> 6) << 4)
+            xb := 8 * s
+            summs := (t4 & 63) * xs[xb]
+                + (t5 & 63) * xs[xb + 1]
+                + (t6 & 63) * xs[xb + 2]
+                + (t7 & 63) * xs[xb + 3]
+                + m4 * xs[xb + 4]
+                + m5 * xs[xb + 5]
+                + m6 * xs[xb + 6]
+                + m7 * xs[xb + 7]
+            xa := s * 256
+            v0 := lane.U8x32.load(w, at + 16)
+            v1 := lane.U8x32.load(w, at + 48)
+            v2 := lane.U8x32.load(w, at + 80)
+            v3 := lane.U8x32.load(w, at + 112)
+            d0 := v0.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xa + 0), zero)
+            d1 := v0.shr(4).dot4_u8i8(lane.I8x32.load(x, xa + 32), zero)
+            d2 := v1.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xa + 64), zero)
+            d3 := v1.shr(4).dot4_u8i8(lane.I8x32.load(x, xa + 96), zero)
+            d4 := v2.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xa + 128), zero)
+            d5 := v2.shr(4).dot4_u8i8(lane.I8x32.load(x, xa + 160), zero)
+            d6 := v3.bit_and(lo).dot4_u8i8(lane.I8x32.load(x, xa + 192), zero)
+            d7 := v3.shr(4).dot4_u8i8(lane.I8x32.load(x, xa + 224), zero)
+            h := lane.hsum8(d0, d1, d2, d3, d4, d5, d6, d7)
+            out.push(h.get(0) * s0 + h.get(1) * s1 + h.get(2) * s2 + h.get(3) * s3 + h.get(4) * s4 + h.get(5) * s5 + h.get(6) * s6 + h.get(7) * s7)
+            out.push(summs)
+    out
+
 ## The scalar loop that defines the result.
 pub fn q4k_ref(w bytes, rows int, nsb int, x bytes) List[int]
     mut out := List[int]()

@@ -129,6 +129,17 @@ fn heap_reserve_region(n int) int
         return if p == 0 then -1 else p
     heap_reserve(n)
 
+## `AIL_HUGE_PAGES=1` (mem.tune.1, #2079): ask Linux for transparent huge pages over the heap region
+## (`madvise` with `MADV_HUGEPAGE`, 14), so a program that reads a large heap at random takes fewer TLB
+## misses. Opt-in: 2 MB pages can raise the resident size. macOS and Windows: no effect.
+fn heap_huge_pages()
+    t := target()
+    if t != 0 and t != 1
+        return
+    # `madvise` wants a start on a 4 KiB boundary; the reserved region starts on one at or below H_BASE.
+    base := hs(H_BASE).bit_and(-4096)
+    syscall(if t == 0 then 28 else 233, base, hs(H_LIMIT) - base, 14, 0, 0, 0)
+
 ## Commit the heap up to `end`, in steps of 4 MiB (Windows; elsewhere pages
 ## are committed by touching them).
 fn heap_commit(end int)
