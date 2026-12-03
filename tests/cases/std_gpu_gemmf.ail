@@ -112,29 +112,31 @@ fn main() ! gpu.GpuError
                     ok,
                     "std.gpu.55: shape {shape} tile {bt} precision {prec} element {i}: {got[i]}, want {want[i]}",
                 )
-        # std.gpu.55: the small-batch product, the first 1 to 8 tokens
-        pt := quant.gemv_t_pipeline(dev)?
+        # std.gpu.55: the small-batch product, the first 1 to 8 tokens, 1, 2 and 4 rows a SIMD group
         n8 := ntok.min(8)
-        dev.run_all([quant.gemv_t_job(
-            pt,
-            w,
-            sc,
-            bi,
-            x,
-            bias,
-            out,
-            rows,
-            cols,
-            n8,
-            group,
-            0,
-            true,
-            [],
-        )])?
-        gt := out.read_f32(n8 * rows)
-        for i in 0..n8 * rows
-            ok := (gt[i] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
-            assert(ok, "std.gpu.55: shape {shape} small batch element {i}: {gt[i]}, want {want[i]}")
+        for rps in [1, 2, 4]
+            pt := quant.gemv_t_pipeline(dev, n8, rps)?
+            dev.run_all([quant.gemv_t_job(
+                pt,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                rows,
+                cols,
+                n8,
+                group,
+                0,
+                true,
+                rps,
+                [],
+            )])?
+            gt := out.read_f32(n8 * rows)
+            for i in 0..n8 * rows
+                ok := (gt[i] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
+                assert(ok, "std.gpu.55: shape {shape} small batch rps {rps} element {i}")
         # rows from 32 and tokens from 1, bound at offsets: rows 32 .. 32 + 16 of token 1 onwards
         if rows >= 48 and ntok >= 2
             p := quant.gemm_f_pipeline(dev, 8, false, false)?
@@ -167,6 +169,7 @@ fn main() ! gpu.GpuError
                     assert(ok, "std.gpu.55: a slice at offsets, token {t + 1} row {r0 + r}")
             # the same slice by the small-batch product
             n2 := n1.min(8)
+            pt := quant.gemv_t_pipeline(dev, n2, 2)?
             dev.run_all([quant.gemv_t_job(
                 pt,
                 w,
@@ -181,6 +184,7 @@ fn main() ! gpu.GpuError
                 group,
                 0,
                 true,
+                2,
                 offs,
             )])?
             g2 := out.read_f32(n2 * 16)

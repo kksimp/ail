@@ -1338,7 +1338,8 @@ fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
     self.pipes[key]
 
 ## The float product of rows of `m` (`rows` of them, the slice `offs` binds) by `ntok` tokens of `x` into `out` (std.gpu.55): the
-## small-batch product for up to 8 tokens (`AIL_GPU_GEMV_T=0` turns it off), else the tiled one.
+## small-batch product for up to 8 tokens (`AIL_GPU_GEMV_T` N uses it up to N tokens, 0 never; `AIL_GPU_GEMVT_RPS` its rows a
+## SIMD group, 1, 2 or 4), else the tiled one.
 fn Prefiller.fprod(
     mut self,
     m QMat,
@@ -1349,11 +1350,15 @@ fn Prefiller.fprod(
     offs List[int],
 ) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
-    if ntok <= 8 and (env.get("AIL_GPU_GEMV_T") else "") != "0"
-        if not self.pipes.contains("gemvt")
-            self.pipes["gemvt"] = quant.gemv_t_pipeline(self.dec.dev)?
+    upto := (env.get("AIL_GPU_GEMV_T") else "8").to_int() else 8
+    if ntok <= upto.min(8)
+        rk := (env.get("AIL_GPU_GEMVT_RPS") else "2").to_int() else 2
+        rps := if rk == 1 or rk == 4 then rk else 2
+        key := "gemvt {ntok} {rps}"
+        if not self.pipes.contains(key)
+            self.pipes[key] = quant.gemv_t_pipeline(self.dec.dev, ntok, rps)?
         return quant.gemv_t_job(
-            self.pipes["gemvt"],
+            self.pipes[key],
             m.w,
             m.sc,
             m.bi,
@@ -1366,6 +1371,7 @@ fn Prefiller.fprod(
             c.group,
             c.sfmt,
             m.has_bias,
+            rps,
             offs,
         )
     bt := gemm_tile(ntok)

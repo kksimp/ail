@@ -150,18 +150,19 @@ kernel void MF_NAME(
     }
 }
 
-// The product of small batches (std.gpu.55, ADR 1469): the same matrix by `ntok` tokens, at most `MT_NT` (8), in the shape of the
-// decode step's float product: a SIMD group makes `MT_RPS` rows, a lane reads 16 bytes of each (32 weights, 32 consecutive
-// columns) once and multiplies them by the 32 activations of every token, so the weights are read once for the batch with
-// no threadgroup memory and no barrier. Buffers and constants as `MF_NAME`; a threadgroup is `MT_NSG` SIMD groups.
+// The product of small batches (std.gpu.55): the same matrix by `MT_NT` tokens (1 to 8, one pipeline each), in the shape of the
+// decode step's float product: a SIMD group makes `MT_RPS` rows, a lane takes 16 bytes of each (32 weights, 32 consecutive
+// columns), turns their nibbles into numbers once in column order, and multiplies them by the 32 activations of every token,
+// so the weights are read and unpacked once for the batch, with no threadgroup memory and no barrier. Buffers and constants
+// as `MF_NAME` (`ntok` is `MT_NT`); a threadgroup is `MT_NSG` SIMD groups.
 #ifndef MT_NT
-#define MT_NT 8
+#define MT_NT 1
 #endif
 #ifndef MT_RPS
-#define MT_RPS 4
+#define MT_RPS 2
 #endif
 #ifndef MT_NSG
-#define MT_NSG 2
+#define MT_NSG 4
 #endif
 kernel void gemv_u4t(
     device const uchar *w [[buffer(0)]],
@@ -190,42 +191,40 @@ kernel void gemv_u4t(
         for (int r = 0; r < MT_RPS; r++) part[t][r] = 0.0f;
     for (int c = int(lane); c < nchunk; c += 32) {
         int g = c / cpg;
-        uint4 v[MT_RPS];
+        // the 32 nibbles of each row in column order: byte j holds column 2j (low nibble) and 2j + 1 (high)
+        float4 q[MT_RPS][8];
         float s[MT_RPS], b[MT_RPS];
         for (int r = 0; r < MT_RPS; r++) {
             int row = row0 + r < rows ? row0 + r : rows - 1;
-            v[r] = *(device const uint4 *)(w + ulong(row) * ulong(rb) + ulong(16 * c));
+            uint4 v = *(device const uint4 *)(w + ulong(row) * ulong(rb) + ulong(16 * c));
+            for (int k = 0; k < 4; k++) {
+                uchar4 by = as_type<uchar4>(v[k]);
+                float4 lo = float4(by & uchar4(15));
+                float4 hi = float4(by >> uchar4(4));
+                q[r][2 * k] = float4(lo.x, hi.x, lo.y, hi.y);
+                q[r][2 * k + 1] = float4(lo.z, hi.z, lo.w, hi.w);
+            }
             s[r] = mf_scale(sc[row * groups + g], sfmt);
             b[r] = mf_scale(bi[row * groups + g], sfmt);
         }
         for (int t = 0; t < MT_NT; t++) {
-            if (t >= ntok) break;
             device const float4 *xp = (device const float4 *)(x + ulong(t) * ulong(cols) + ulong(32 * c));
-            float4 u0 = xp[0], u1 = xp[1], u2 = xp[2], u3 = xp[3], u4 = xp[4], u5 = xp[5], u6 = xp[6], u7 = xp[7];
-            // byte j of the chunk holds columns 2j (low nibble) and 2j + 1 (high)
-            float4 l0 = float4(u0.x, u0.z, u1.x, u1.z), h0 = float4(u0.y, u0.w, u1.y, u1.w);
-            float4 l1 = float4(u2.x, u2.z, u3.x, u3.z), h1 = float4(u2.y, u2.w, u3.y, u3.w);
-            float4 l2 = float4(u4.x, u4.z, u5.x, u5.z), h2 = float4(u4.y, u4.w, u5.y, u5.w);
-            float4 l3 = float4(u6.x, u6.z, u7.x, u7.z), h3 = float4(u6.y, u6.w, u7.y, u7.w);
-            float4 sx4 = (l0 + l1) + (l2 + l3) + ((h0 + h1) + (h2 + h3));
+            float4 xs[8];
+            float4 sx4 = float4(0.0f);
+            for (int k = 0; k < 8; k++) {
+                xs[k] = xp[k];
+                sx4 += xs[k];
+            }
             float sumx = (sx4.x + sx4.y) + (sx4.z + sx4.w);
             for (int r = 0; r < MT_RPS; r++) {
-                uint4 wv = v[r];
-                float4 a = float4(as_type<uchar4>(wv.x & 0x0F0F0F0Fu)) * l0;
-                a = fma(float4(as_type<uchar4>(wv.y & 0x0F0F0F0Fu)), l1, a);
-                a = fma(float4(as_type<uchar4>(wv.z & 0x0F0F0F0Fu)), l2, a);
-                a = fma(float4(as_type<uchar4>(wv.w & 0x0F0F0F0Fu)), l3, a);
-                a = fma(float4(as_type<uchar4>((wv.x >> 4) & 0x0F0F0F0Fu)), h0, a);
-                a = fma(float4(as_type<uchar4>((wv.y >> 4) & 0x0F0F0F0Fu)), h1, a);
-                a = fma(float4(as_type<uchar4>((wv.z >> 4) & 0x0F0F0F0Fu)), h2, a);
-                a = fma(float4(as_type<uchar4>((wv.w >> 4) & 0x0F0F0F0Fu)), h3, a);
+                float4 a = q[r][0] * xs[0];
+                for (int k = 1; k < 8; k++) a = fma(q[r][k], xs[k], a);
                 float d = (a.x + a.y) + (a.z + a.w);
                 part[t][r] = fma(s[r], d, fma(b[r], sumx, part[t][r]));
             }
         }
     }
     for (int t = 0; t < MT_NT; t++) {
-        if (t >= ntok) break;
         for (int r = 0; r < MT_RPS; r++) {
             float sum = simd_sum(part[t][r]);
             int row = row0 + r;
