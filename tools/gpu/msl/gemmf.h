@@ -29,6 +29,21 @@ using namespace metal;
 #define MF_BR 64
 #define MF_BK 32
 #define MF_LD 40
+// `MF_HALFW` 1: the dequantised weights kept as half-precision numbers in threadgroup memory (the precision of MLX's own
+// half-precision products), which halves their memory, so more threadgroups fit on a core; the activations stay f32
+#ifndef MF_HALFW
+#define MF_HALFW 0
+#endif
+#if MF_HALFW
+#define MF_WT half
+#define MF_WM simdgroup_half8x8
+#else
+#define MF_WT float
+#define MF_WM simdgroup_float8x8
+#endif
+// threadgroup memory in floats: the tiles of a step, or after the last step the `MF_BT * MF_BR` results, whichever is larger
+#define MF_TILES (MF_BT * MF_LD + (MF_BR * MF_LD * sizeof(MF_WT) + 3) / 4)
+#define MF_SMEM (MF_TILES > MF_BT * MF_BR ? MF_TILES : MF_BT * MF_BR)
 #ifndef MF_NAME
 #define MF_NAME gemm_u4f
 #endif
@@ -54,10 +69,10 @@ kernel void MF_NAME(
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    // the tiles of a step; after the last step, the results (`MF_BT * MF_BR` numbers fit in the same memory)
-    threadgroup float smem[(MF_BT + MF_BR) * MF_LD];
+    // the tiles of a step; after the last step, the results
+    threadgroup float smem[MF_SMEM];
     threadgroup float *xs = smem;
-    threadgroup float *ws = smem + MF_BT * MF_LD;
+    threadgroup MF_WT *ws = (threadgroup MF_WT *)(smem + MF_BT * MF_LD);
     threadgroup float *cs = smem;
     int nrt = (rows + MF_BR - 1) / MF_BR;
     int r0 = (int(tg) % nrt) * MF_BR;
@@ -91,19 +106,19 @@ kernel void MF_NAME(
             int e = int(tid) + 128 * q;
             if (e < MF_BT * 8) *(threadgroup float4 *)(xs + e / 8 * MF_LD + e % 8 * 4) = u[q];
         }
-        threadgroup float *wr = ws + lr * MF_LD + 2 * lb;
+        threadgroup MF_WT *wr = ws + lr * MF_LD + 2 * lb;
         for (int k = 0; k < 2; k++) {
             uint wd = wv[k];
             for (int j = 0; j < 4; j++) {
                 uint byte = (wd >> (8 * j)) & 0xFFu;
-                wr[8 * k + 2 * j] = fma(s, float(byte & 15u), b);
-                wr[8 * k + 2 * j + 1] = fma(s, float(byte >> 4), b);
+                wr[8 * k + 2 * j] = MF_WT(fma(s, float(byte & 15u), b));
+                wr[8 * k + 2 * j + 1] = MF_WT(fma(s, float(byte >> 4), b));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (int kk = 0; kk < MF_BK; kk += 8) {
             simdgroup_float8x8 a[MF_SGT];
-            simdgroup_float8x8 bm[MF_SGR];
+            MF_WM bm[MF_SGR];
             for (int i = 0; i < MF_SGT; i++) simdgroup_load(a[i], xs + (st + 8 * i) * MF_LD + kk, MF_LD);
             for (int j = 0; j < MF_SGR; j++) simdgroup_load(bm[j], ws + (sr + 8 * j) * MF_LD + kk, MF_LD, ulong2(0, 0), true);
             for (int i = 0; i < MF_SGT; i++)

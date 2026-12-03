@@ -1,6 +1,7 @@
 ## std.gpu.55: the float batched product of prefill (`quant.gemm_f_pipeline`, `quant.gemm_f_job`) against the product of the
 ## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
-## groups of 32 and 64, a bias, and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
+## groups of 32 and 64, a bias, the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
+## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
 ## where there is no Metal it stops there.
 use std.gpu
 use std.gpu.quant
@@ -12,7 +13,13 @@ SVALS := [0.0625, 0.125, 0.25]
 BVALS := [-0.125, -0.25, -0.5]
 
 ## Rows, columns, the group and tokens of each case.
-SHAPES := [[100, 128, 64, 5], [70, 96, 32, 33], [64, 256, 64, 1], [130, 64, 32, 8], [66, 64, 64, 70]]
+SHAPES := [
+    [100, 128, 64, 5],
+    [70, 96, 32, 33],
+    [64, 256, 64, 1],
+    [130, 64, 32, 8],
+    [66, 64, 64, 70],
+]
 
 fn code(r int, c int) int
     (r * 7 + c * 3 + r * c / 5) % 16
@@ -73,8 +80,11 @@ fn main() ! gpu.GpuError
                     m += (wv * xv[t * cols + c]).abs()
                 want.push(s + bv[r])
                 mag.push(m + bv[r].abs())
-        for bt in [8, 32, 64]
-            p := quant.gemm_f_pipeline(dev, bt)?
+        for cfg in [[8, 0], [32, 0], [64, 0], [8, 1], [32, 1], [64, 1]]
+            bt := cfg[0]
+            halfw := cfg[1] == 1
+            rel := if halfw then 0.001 else 0.00001
+            p := quant.gemm_f_pipeline(dev, bt, halfw)?
             job := quant.gemm_f_job(
                 p,
                 w,
@@ -95,14 +105,14 @@ fn main() ! gpu.GpuError
             dev.run_all([job])?
             got := out.read_f32(ntok * rows)
             for i in 0..ntok * rows
-                ok := (got[i] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
+                ok := (got[i] - want[i]).abs() <= rel * mag[i] + 0.000001
                 assert(
                     ok,
-                    "std.gpu.55: shape {shape} tile {bt} element {i}: {got[i]}, want {want[i]}",
+                    "std.gpu.55: shape {shape} tile {bt} half {halfw} element {i}: {got[i]}, want {want[i]}",
                 )
         # rows from 32 and tokens from 1, bound at offsets: rows 32 .. 32 + 16 of token 1 onwards
         if rows >= 48 and ntok >= 2
-            p := quant.gemm_f_pipeline(dev, 8)?
+            p := quant.gemm_f_pipeline(dev, 8, false)?
             r0 := 32
             offs := [r0 * cols / 2, r0 * groups * 2, r0 * groups * 2, 4 * cols, 4 * r0]
             n1 := ntok - 1

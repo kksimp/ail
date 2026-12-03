@@ -1186,17 +1186,20 @@ fn Prefiller.product(
 fn Prefiller.float_products(self) bool
     self.dec.cfg.planes <= 0 and self.dec.cfg.group % 32 == 0
 
-## The float batched product's tile: 8 tokens for a batch of up to 8, 32 up to 32, else 64 (`AIL_GPU_GEMM_TILE` sets it).
+## The float batched product's tile: 8 tokens for a batch of up to 8, else 32 (`AIL_GPU_GEMM_TILE` sets 8, 32 or 64; 64 measured
+## 3.7 times slower than 32 for a batch of 64 on the M2).
 fn gemm_tile(ntok int) int
     knob := (env.get("AIL_GPU_GEMM_TILE") else "0").to_int() else 0
     if knob == 8 or knob == 32 or knob == 64
         return knob
-    if ntok <= 8 then 8 elif ntok <= 32 then 32 else 64
+    if ntok <= 8 then 8 else 32
 
+## The float batched product's pipeline for a tile of `bt` tokens; `AIL_GPU_GEMM_HALF=1` keeps the weights' tile in half precision.
 fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
-    key := "gemmf {bt}"
+    halfw := (env.get("AIL_GPU_GEMM_HALF") else "") == "1"
+    key := "gemmf {bt} {halfw}"
     if not self.pipes.contains(key)
-        self.pipes[key] = quant.gemm_f_pipeline(self.dec.dev, bt)?
+        self.pipes[key] = quant.gemm_f_pipeline(self.dec.dev, bt, halfw)?
     self.pipes[key]
 
 ## Tokens `tok0 ..` (`ntok` of them) of `x` (`cols` numbers each) by `m` into `out`, token-major: packed and the integer
@@ -1372,7 +1375,13 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
 ## The attention of the batch's `ntok` tokens at positions `pos0 ..` (std.gpu.55): with half-precision activations, positions
 ## below 2048 and `hd / 4` at most 32 and dividing 512, one job, a threadgroup of 512 for each token and head in the short-run
 ## shape of decode (`attn_two_tok`, the numbers of `attn_two_h` at each position); otherwise the four jobs of `Prefill32.attn`.
-fn Prefiller.attn_jobs(mut self, kc gpu.Buffer, vc gpu.Buffer, pos0 int, ntok int) List[gpu.Job] ! gpu.GpuError
+fn Prefiller.attn_jobs(
+    mut self,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    pos0 int,
+    ntok int,
+) List[gpu.Job] ! gpu.GpuError
     c := self.dec.cfg
     stride := c.dim + 2 * c.nkv * c.hd
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
@@ -1395,15 +1404,13 @@ fn Prefiller.attn_jobs(mut self, kc gpu.Buffer, vc gpu.Buffer, pos0 int, ntok in
         )
     if not self.pipes.contains("attn tok")
         self.pipes["attn tok"] = quant.gemv_entry_pipeline(self.dec.dev, "attn_two_tok", 1, 1, 1)?
-    [
-        gpu.Job(
-            p: self.pipes["attn tok"],
-            bufs: [self.qkv, kc, vc, self.att],
-            consts: [pos0, c.nkv, c.nh / c.nkv, c.hd, sb, c.nh, stride],
-            n: ntok * c.nh * 512,
-            tg: 512,
-        ),
-    ]
+    [gpu.Job(
+        p: self.pipes["attn tok"],
+        bufs: [self.qkv, kc, vc, self.att],
+        consts: [pos0, c.nkv, c.nh / c.nkv, c.hd, sb, c.nh, stride],
+        n: ntok * c.nh * 512,
+        tg: 512,
+    )]
 
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
