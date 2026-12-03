@@ -17,8 +17,8 @@ fn code(r int, c int) int
 fn halves(xs List[int]) bytes
     mut b := List[u8]()
     for h in xs
-        b.push(h % 256)
-        b.push(h / 256)
+        b.push((h % 256).to_u8())
+        b.push((h / 256).to_u8())
     bytes.from_list(b)
 
 fn main() ! gpu.GpuError
@@ -37,12 +37,16 @@ fn main() ! gpu.GpuError
         mut wb := List[u8]()
         for r in 0..rows
             for j in 0..cols / 2
-                wb.push(code(r, 2 * j) + 16 * code(r, 2 * j + 1))
+                wb.push((code(r, 2 * j) + 16 * code(r, 2 * j + 1)).to_u8())
         sel := |r int, g int| (r + 2 * g) % 3
         w := dev.upload(bytes.from_list(wb))?
-        sc := dev.upload(halves([SCALES[sel(i / groups, i % groups)] for i in 0..rows * groups]))?
-        bi := dev.upload(halves([BIASES[(sel(i / groups, i % groups) + 1) % 3] for i in 0..rows * groups]))?
-        xv := [((t * 13 + c * 5) % 17).to_float() / 8.0 - 1.0 for t in 0..ntok for c in 0..cols]
+        ks := [sel(i / groups, i % groups) for i in 0..rows * groups]
+        sc := dev.upload(halves([SCALES[k] for k in ks]))?
+        bi := dev.upload(halves([BIASES[(k + 1) % 3] for k in ks]))?
+        mut xv := List[float]()
+        for t in 0..ntok
+            for c in 0..cols
+                xv.push(((t * 13 + c * 5) % 17).to_float() / 8.0 - 1.0)
         bv := [(r % 9).to_float() / 4.0 for r in 0..rows]
         x := dev.buffer(4 * ntok * cols)?
         x.write_f32(xv)
@@ -65,19 +69,51 @@ fn main() ! gpu.GpuError
                 mag.push(m + bv[r].abs())
         for bt in [8, 32]
             p := quant.gemm_f_pipeline(dev, bt)?
-            job := quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, 0, true, bt, [])
+            job := quant.gemm_f_job(
+                p,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                rows,
+                cols,
+                ntok,
+                group,
+                0,
+                true,
+                bt,
+                [],
+            )
             dev.run_all([job])?
             got := out.read_f32(ntok * rows)
             for i in 0..ntok * rows
                 ok := (got[i] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
-                assert(ok, "std.gpu.55: shape {shape} tile {bt} element {i}: {got[i]} against {want[i]}")
+                assert(ok, "std.gpu.55: shape {shape} tile {bt} element {i}: {got[i]}, want {want[i]}")
         # rows from 32 and tokens from 1, bound at offsets: rows 32 .. 32 + 16 of token 1 onwards
         if rows >= 48 and ntok >= 2
             p := quant.gemm_f_pipeline(dev, 8)?
             r0 := 32
             offs := [r0 * cols / 2, r0 * groups * 2, r0 * groups * 2, 4 * cols, 4 * r0]
             n1 := ntok - 1
-            job := quant.gemm_f_job(p, w, sc, bi, x, bias, out, 16, cols, n1, group, 0, true, 8, offs)
+            job := quant.gemm_f_job(
+                p,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                16,
+                cols,
+                n1,
+                group,
+                0,
+                true,
+                8,
+                offs,
+            )
             dev.run_all([job])?
             got := out.read_f32(n1 * 16)
             for t in 0..n1
