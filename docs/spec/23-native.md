@@ -355,12 +355,13 @@ fn main()
 ```
 
 **native.bce.11** — A loop that only reads and writes the elements of a
-list it did not make (`xs[i]`, `xs[i] = v`, `xs.len()`) may read the list's
+list it did not make (`xs[i]`, `xs[i] = v`, `xs.len()`, and the binary reads and
+`set_` stores of a `List[u8]`, `type.bytes.15`, `type.bytes.53`) may read the list's
 length and element pointer once, before the loop, and use them for every
 access: the lists are a parameter of the function or the result of a call,
 defined outside the loop, and the loop neither passes one to a call, pushes
 to it, nor uses it in any other way. Each check keeps its place, its index,
-its site and the length it reports, so a trap is the same. *(ADR 0890)*
+its site and the length it reports, so a trap is the same. *(ADRs 0890, 1474)*
 
 ```ail rules=native.bce.11
 fn dot(a List[int], b List[int], n int) int
@@ -576,7 +577,9 @@ every pass the loop's bound allows, and the copy of the loop runs without the
 test and without the overflow check of `a + i`. A loop that would read past
 the end, or below 0, runs with its tests and traps (`type.bytes.15`) where it
 did, with the same range in the message, after the same effects.
-`AIL_OPT_OFF=bytesbce` keeps the tests. *(ADR 1330)*
+The same holds for a read of a `List[u8]` `b` that the loop does not pass to a
+call or push to (it may set its bytes): its length can't change in the loop.
+`AIL_OPT_OFF=bytesbce` keeps the tests. *(ADRs 1330, 1474)*
 
 ```ail rules=native.bce.21
 fn row(a bytes, b bytes, base int, n int) int
