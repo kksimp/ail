@@ -397,11 +397,13 @@ in a loop that calls nothing, makes no raw store and stores to no field at that
 offset is the same list on every pass, whatever the loop does to its elements.
 The field load moves in front of the loop (native.fwd.4), and native.bce.11
 then reads the list's length and element pointer once, as for a list
-parameter. A value is independent of every other (ADR 0060 to 0063): only a
-store to a field of that offset, or a call that pushes to the list, can change
+parameter; it moves before the counted-loop guards too, so the field's list
+loses its checks as a parameter would (native.bce.1, native.bce.19). A binary
+read (`type.bytes.15`) writes nothing and does not stop the move. A value is
+independent of every other (ADR 0060 to 0063): only a store to a field of that offset, or a call that pushes to the list, can change
 which list the field holds or how long it is, and either rules the loop out.
 Each check keeps its place, its index and its site, so a trap is the same.
-*(ADR 1320)*
+*(ADRs 1320, 1483)*
 
 ```ail rules=native.bce.20
 struct Model
@@ -589,7 +591,8 @@ fn main()
 **native.bce.21** — In a counted loop (native.bce.1), the test of a `bytes` read
 (`b.u8(at)`, `b.u32_le(at)` and the other reads of `type.bytes.15`) is one more
 access the guard covers, when `b` is defined outside the loop and `at` is the
-counter `i`, a value `a` fixed in the loop, a constant, or `a + i`. The guard
+counter `i`, a value `a` fixed in the loop, a constant, `a + i`, or a second
+loop-carried value that grows by a constant each pass (`at += 8`, as native.bce.19). The guard
 tests `0 <= at` and `at + w <= b.len()` (`w` the read's width in bytes) for
 every pass the loop's bound allows, and the copy of the loop runs without the
 test and without the overflow check of `a + i`. A loop that would read past
