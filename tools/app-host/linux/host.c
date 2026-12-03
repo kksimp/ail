@@ -2045,23 +2045,24 @@ static void handle_line(const char *line) {
     if (!first_view) shot_arm();
 }
 
+/* One line per main-loop pass, from a watch that sits just below GDK_PRIORITY_REDRAW: a
+   stream of view lines no longer starves drawing (#2077). The frame clock paints when its
+   frame is due, and lines keep being applied in between; the watch fires again while the
+   channel's buffer holds a line. */
 static gboolean on_stdin(GIOChannel *ch, GIOCondition cond, gpointer d) {
     (void)d; (void)cond;
-    for (;;) {
-        gchar *line = NULL;
-        gsize len;
-        GIOStatus st = g_io_channel_read_line(ch, &line, &len, NULL, NULL);
-        if (st == G_IO_STATUS_NORMAL) {
-            handle_line(line);
-            g_free(line);
-        } else if (st == G_IO_STATUS_AGAIN) {
-            return TRUE;
-        } else {
-            g_free(line);
-            gtk_main_quit();
-            return FALSE;
-        }
+    gchar *line = NULL;
+    gsize len;
+    GIOStatus st = g_io_channel_read_line(ch, &line, &len, NULL, NULL);
+    if (st == G_IO_STATUS_NORMAL) {
+        handle_line(line);
+        g_free(line);
+        return TRUE;
     }
+    if (st == G_IO_STATUS_AGAIN) return TRUE;
+    g_free(line);
+    gtk_main_quit();
+    return FALSE;
 }
 
 static gboolean on_delete(GtkWidget *w, GdkEvent *e, gpointer d) {
@@ -2113,7 +2114,7 @@ int main(int argc, char **argv) {
     GIOChannel *in = g_io_channel_unix_new(0);
     g_io_channel_set_encoding(in, NULL, NULL);
     g_io_channel_set_flags(in, G_IO_FLAG_NONBLOCK, NULL);
-    g_io_add_watch(in, G_IO_IN | G_IO_HUP | G_IO_ERR, on_stdin, NULL);
+    g_io_add_watch_full(in, GDK_PRIORITY_REDRAW + 1, G_IO_IN | G_IO_HUP | G_IO_ERR, on_stdin, NULL, NULL);
     gtk_main();
     return 0;
 }

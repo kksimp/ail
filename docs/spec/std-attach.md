@@ -137,8 +137,9 @@ protocol reply. A client that sends nothing for 5 seconds is dropped. *(ADR 0884
 **attach.wire.7** — When the window closes, or its host can't start, the
 listener stops before `run` returns: a request not yet answered gets an empty
 line, the connection in progress is closed after its reply, the socket is
-closed and the discovery file is removed. This holds on Linux, macOS and
-Windows. *(ADR 1045)*
+closed and the discovery file is removed. A removal that fails is reported on
+standard error (`attach: can't remove PATH: ERROR`) and `run` still returns the
+window's own result. This holds on Linux, macOS and Windows. *(ADR 1045)*
 
 ```ail norun rules=attach.observe.4,attach.wire.1,attach.wire.6,attach.wire.7
 use std.app
