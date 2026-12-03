@@ -1601,6 +1601,9 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
     mut chunk_names := List[List[str]]()
     mut jobs := List[gpu.Job]()
     mut xb := self.x
+    # issue 2144: a small batch in the decode step's big command buffers, the last one waited by spinning (ADR 1456)
+    small := ntok <= 8 and (env.get("AIL_GPU_PREFILL_SMALL_ENC") else "") != "0"
+    per := if small then BIG_CHUNK_LAYERS else CHUNK_LAYERS
     for li in 0..c.layers
         l := d.layers[li]
         kc := d.kcs[li]
@@ -1629,7 +1632,7 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
         jobs.push(d.o32.add(self.x2, self.dn, self.x, ntok * c.dim))
         names = tagged(names, jobs.len(), "add")
         xb = self.x
-        if li % CHUNK_LAYERS == CHUNK_LAYERS - 1
+        if li % per == per - 1
             chunks.push(jobs)
             chunk_names.push(names)
             jobs = List[gpu.Job]()
@@ -1652,7 +1655,7 @@ pub fn Prefiller.run(mut self, xs List[List[float]], pos0 int, all bool) List[in
             names = tagged(names, jobs.len(), "head")
     chunks.push(jobs)
     chunk_names.push(names)
-    d.dev.run_chunks(chunks)?
+    d.dev.run_chunks_with(chunks, if small then gpu.ENC_SPIN else 0)?
     # `AIL_GPU_PREFILL_TIMING=1` prints what each kind of dispatch costs, each waited for alone (the caches and buffers hold what
     # the pass just wrote, so a job alone does the same work).
     if (env.get("AIL_GPU_PREFILL_TIMING") else "") == "1"
