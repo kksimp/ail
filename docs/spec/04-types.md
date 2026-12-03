@@ -2149,6 +2149,21 @@ fn main()
     print(sx.len())                     # 2: one scale, one correction
 ```
 
+**type.bytes.59** — *(experimental)* `sx.pack_i8_rows_block(x, group, mid, tokens)` on a `List[float]` packs a prefill block:
+`x` is `tokens` tokens (1 to 16) one after the other, `x.len() / tokens` inputs each (a multiple of 4 and of `group`), each
+packed as `type.bytes.58` packs one. The result is their planes in the lanes of `block_i8` (`type.bytes.24`), the `xt` of
+`type.bytes.33` and `type.bytes.54` for `tokens` tokens; `sx` holds the scales at `group_index * tokens + token`, then the
+corrections at the same places, the `sx` and `cx` of those rules. Other shapes trap. *(ADR 1484)*
+
+```ail rules=type.bytes.59
+fn main()
+    mut sx := List[float]()
+    d := sx.pack_i8_rows_block([1.0, 2.0, 3.0, 4.0, -4.0, 0.0, 2.0, 1.0], 4, -0.5, 2)
+    print(d.len())                      # 16: four lanes of 4 columns
+    print(d.i8(4))                      # -127: token 1's first input, in lane 1
+    print(sx.len())                     # 4: two scales, two corrections
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
