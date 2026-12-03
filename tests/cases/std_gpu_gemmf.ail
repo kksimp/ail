@@ -225,4 +225,28 @@ fn main() ! gpu.GpuError
                     i := (t + 1) * rows + r0 + r
                     ok := (g2[t * 16 + r] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
                     assert(ok, "std.gpu.55: a small batch at offsets, token {t + 1} row {r0 + r}")
+    # std.gpu.55: the K-quant forms (`gemm_k_pipeline`, `gemm_k_job`): one block a row whose every weight is 1 (Q4_K: d 1,
+    # scales 1, nibbles 1; Q6_K: d 1, scales 1, q 33), so each output is 256 plus its bias, at `obase + r` of `ostride`
+    q4 := [0x00, 0x3C, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1].concat([0x11 for _i in 0..128])
+    q6 := [0x11 for _i in 0..128]
+        .concat([0xAA for _i in 0..64])
+        .concat([1 for _i in 0..16])
+        .concat([0x00, 0x3C])
+    kbias := dev.buffer(16)?
+    kbias.write_f32([0.0, 10.0, 20.0, 0.0])
+    kx := dev.buffer(4 * 3 * 256)?
+    kx.write_f32([1.0 for _i in 0..3 * 256])
+    for blk in [q4, q6]
+        fmt := if blk.len() == 144 then 4 else 6
+        kw := dev.upload(bytes.from_list([b.to_u8() for b in blk.concat(blk)]))?
+        for halfk in [false, true]
+            kout := dev.buffer(4 * 12)?
+            kout.write_f32([0.0 for _i in 0..12])
+            kp := quant.gemm_k_pipeline(dev, fmt, 8, halfk)?
+            dev.run_all([quant.gemm_k_job(kp, kw, kx, kbias, kout, 2, 256, 3, true, 8, 4, 1, [])])?
+            want := [0.0, 266.0, 276.0, 0.0, 0.0, 266.0, 276.0, 0.0, 0.0, 266.0, 276.0, 0.0]
+            assert(
+                kout.read_f32(12) == want,
+                "std.gpu.55: K-quant {fmt} half {halfk}: {kout.read_f32(12)}",
+            )
     print("gpu gemmf ok")
