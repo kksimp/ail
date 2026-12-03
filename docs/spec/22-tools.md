@@ -2997,7 +2997,7 @@ x86-64 without AVX-VNNI (`vpmaddubsw` when `B` is at most 127, else the widening
 (1), `narrow`, `total` and `dots`, a list with `fn`, `k`, `bound`, `source` and `narrow` for each. A program that does
 not build prints its error and exits 1; any other flag or a missing operand exits 2. *(ADR 1485)*
 
-```ail tool=prove,--lanes,FILE expect="1 of 1 byte dot products narrowed" rules=prove.cmd.3
+```ail tool=prove,--lanes,--json,FILE expect="narrow":true rules=prove.cmd.3
 fn dot(w lane.U8x32, x lane.I8x32) int
     nib := lane.U8x32.from_list([15 for _ in 0..32])
     w.bit_and(nib).dot4_u8i8(x, lane.I32x8.splat(0)).sum()
