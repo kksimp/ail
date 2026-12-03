@@ -84,7 +84,7 @@ fn Asm.vbroadcastsd_m(mut self, dst int, m Mem)
 fn rows4_kernel(mut a Asm, brain bool, planes int)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
-    a.alu_ri("sub", RSP, 320)
+    a.alu_ri("sub", RSP, 384)
     a.mov_ri(RAX, 1085102592571150095)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -115,19 +115,10 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     a.alu_rr("xor", F14, F14)
     a.mov_rm(RAX, at(RDI, 48))
     a.mov_mr(at(RSP, 296), RAX)
-    a.mov_rm(RAX, at(RDI, 24))
-    a.shift_ri("shr", RAX, 2)
-    a.mov_mr(at(RSP, 288), RAX)
+    qend := a.label()
+    rows4_batches(mut a, 288, 304)
     a.bind(batch)
-    a.mov_rm(RDX, at(RDI, 104))
-    a.mov_rm(RAX, at(RSP, 296))
-    rows4_scales(mut a, brain, 0)
-    a.mov_rm(RAX, at(RSP, 296))
-    a.alu_rm("add", RAX, at(RDI, 56))
-    rows4_scales(mut a, brain, 128)
-    a.alu_mi("add", at(RSP, 296), 8)
-    a.mov_ri(F12, 4)
-    a.alu_rr("xor", F13, F13)
+    rows4_batch(mut a, brain, 288, 296, 320, 304, qend)
     a.bind(group)
     for q in 0..4 * planes
         a.vpd_rrr(87, q, q, q)
@@ -192,8 +183,8 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     a.alu_ri("add", F13, 32)
     a.alu_ri("sub", F12, 1)
     a.jcc(CC_NE, group)
-    a.alu_mi("sub", at(RSP, 288), 1)
-    a.jcc(CC_NE, batch)
+    a.jmp(batch)
+    a.bind(qend)
     a.mov_rm(RAX, at(RDI, 88))
     a.vmovupd_mr(at(RAX, 0), 14)
     a.alu_ri("add", RAX, 32)
@@ -206,10 +197,70 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     a.alu_mi("sub", at(RDI, 16), 1)
     a.jcc(CC_NE, quad)
     a.vzeroupper()
-    a.alu_ri("add", RSP, 320)
+    a.alu_ri("add", RSP, 384)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
+
+## A quad's batches: `gpr / 4` full ones at `bat`, and the groups of the last part one (`gpr % 4`, 0 for none) at `last`.
+fn rows4_batches(mut a Asm, bat int, last int)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.shift_ri("shr", RAX, 2)
+    a.mov_mr(at(RSP, bat), RAX)
+    a.mov_rm(RAX, at(RDI, 24))
+    a.alu_ri("and", RAX, 3)
+    a.mov_mr(at(RSP, last), RAX)
+
+## The head of a batch (kksimp/ail#2074): the scales and biases of the next four groups (`rows4_scales` from the pointer at
+## `scur`, which moves on), r12 = 4; or, once the full batches are done, those of the last `gpr % 4` groups, copied first
+## (two bytes each, in a general register) to 8 bytes a row at `part` on the stack with zeros after them, so that nothing
+## past the row's scales is read, r12 = `gpr % 4`, and `last` set to 0; or, with none left, a jump to `qend`. r13 = 0.
+## Uses rax, rdx, r12, r13.
+fn rows4_batch(mut a Asm, brain bool, bat int, scur int, part int, last int, qend int)
+    tail := a.label()
+    done := a.label()
+    a.alu_mi("cmp", at(RSP, bat), 0)
+    a.jcc(CC_E, tail)
+    a.alu_mi("sub", at(RSP, bat), 1)
+    a.mov_rm(RDX, at(RDI, 104))
+    a.mov_rm(RAX, at(RSP, scur))
+    rows4_scales(mut a, brain, 0)
+    a.mov_rm(RAX, at(RSP, scur))
+    a.alu_rm("add", RAX, at(RDI, 56))
+    rows4_scales(mut a, brain, 128)
+    a.alu_mi("add", at(RSP, scur), 8)
+    a.mov_ri(F12, 4)
+    a.jmp(done)
+    a.bind(tail)
+    ls := [a.label(), a.label(), a.label()]
+    for n in 1..4
+        a.alu_mi("cmp", at(RSP, last), n)
+        a.jcc(CC_E, ls[n - 1])
+    a.jmp(qend)
+    for n in 1..4
+        a.bind(ls[n - 1])
+        for pass in 0..2
+            a.mov_rm(RAX, at(RSP, scur))
+            if pass == 1
+                a.alu_rm("add", RAX, at(RDI, 56))
+            a.mov_rm(RDX, at(RDI, 104))
+            for r in 0..4
+                a.alu_rr("xor", F12, F12)
+                for i in 0..n
+                    a.shift_ri("shl", F12, 16)
+                    a.movzx16_rm(F13, at(RAX, 2 * (n - 1 - i)))
+                    a.alu_rr("or", F12, F13)
+                a.mov_mr(at(RSP, part + 8 * r), F12)
+                if r < 3
+                    a.alu_rr("add", RAX, RDX)
+            a.lea(RAX, at(RSP, part))
+            a.mov_ri(RDX, 8)
+            rows4_scales(mut a, brain, 128 * pass)
+        a.mov_ri(F12, n)
+        a.mov_mi(at(RSP, last), 0)
+        a.jmp(done)
+    a.bind(done)
+    a.alu_rr("xor", F13, F13)
 
 ## The scales (or biases) of four groups of four rows, from rax (row 0; row `r` at `rax + r * rdx`), widened to doubles on
 ## the stack at `off`: group `h` of the batch at `off + 32 h`, row `r` in lane `r`. ymm0 to ymm4.
@@ -256,7 +307,9 @@ R4K_BATCHES := 1632
 R4K_SCUR := 1640
 R4K_QUADS := 1648
 R4K_QSC := 1664
-R4K_FRAME := 1696
+R4K_LAST := 1672
+R4K_PART := 1696
+R4K_FRAME := 1728
 
 ## `rt.vec_rows4k_*(blk)` (kksimp/ail#1799; the definition is `rows4k_def` in compiler/rt/native/rows.ail, the words of `blk`
 ## are described there): `rows_u4i8` for the `t` tokens of `block_i8_lanes`, four rows at a time. Per 32 bytes of the four
@@ -311,19 +364,10 @@ fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
     a.mov_rm(F14, at(RDI, 64))
     a.mov_rm(RAX, at(RSP, R4K_QSC))
     a.mov_mr(at(RSP, R4K_SCUR), RAX)
-    a.mov_rm(RAX, at(RDI, 24))
-    a.shift_ri("shr", RAX, 2)
-    a.mov_mr(at(RSP, R4K_BATCHES), RAX)
+    qend := a.label()
+    rows4_batches(mut a, R4K_BATCHES, R4K_LAST)
     a.bind(batch)
-    a.mov_rm(RDX, at(RDI, 104))
-    a.mov_rm(RAX, at(RSP, R4K_SCUR))
-    rows4_scales(mut a, brain, 0)
-    a.mov_rm(RAX, at(RSP, R4K_SCUR))
-    a.alu_rm("add", RAX, at(RDI, 56))
-    rows4_scales(mut a, brain, 128)
-    a.alu_mi("add", at(RSP, R4K_SCUR), 8)
-    a.mov_ri(F12, 4)
-    a.alu_rr("xor", F13, F13)
+    rows4_batch(mut a, brain, R4K_BATCHES, R4K_SCUR, R4K_PART, R4K_LAST, qend)
     a.bind(group)
     # One vector of lanes: the low and the high steps add into two sets of accumulators, so a chain is 8 `vpdpbusd` long.
     nset := if y == 1 then 2 else 1
@@ -423,8 +467,8 @@ fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
     a.alu_ri("add", F13, 32)
     a.alu_ri("sub", F12, 1)
     a.jcc(CC_NE, group)
-    a.alu_mi("sub", at(RSP, R4K_BATCHES), 1)
-    a.jcc(CC_NE, batch)
+    a.jmp(batch)
+    a.bind(qend)
     # The tokens of the four rows out, one row after the other.
     a.mov_rm(RAX, at(RSP, R4K_QUADS + 8))
     for r in 0..4
