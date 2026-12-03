@@ -1237,6 +1237,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1461](1461-gpu-kquant-stream-products.md) | The Q4_K and Q6_K GPU products in the stream form (std.gpu.53) *(delegated)* | Accepted | 2026-12-02 |
 | [1462](1462-gpu-attention-short-runs.md) | A head's GPU attention in short runs of loads: 10.90 ms a token on the M2 (std.gpu.50) *(delegated)* | Accepted | 2026-12-02 |
 | [1463](1463-rows-q6k-fast.md) | `ys.rows_q6_k_fast`: opt-in fast Q6_K rows, one activation scale a super-block, single precision (type.bytes.55) *(delegated)* | Accepted | 2026-12-02 |
+| [1469](1469-rows-q4k-planes.md) | `ys.rows_q4_k_planes`: Q4_K rows for up to five prompt tokens of three digit planes, the sums and fold in the runtime's kernels (type.bytes.56) *(delegated)* | Accepted | 2026-12-03 |
 | [1464](1464-heap-goal-held-to-free-memory.md) | Linux: a heap goal above 256 MiB is held so the heap fits in three quarters of the memory it holds plus `MemAvailable`; never below one times live *(delegated)* | Accepted | 2026-12-02 |
 | [1465](1465-gpu-mapped-weights.md) | GPU weights from a mapped file with no `bytes` copies (std.gpu.54) *(delegated)* | Accepted | 2026-12-02 |
 | [1468](1468-gpu-float-batched-product.md) | The float batched product of GPU prefill, and its attention in one job (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |

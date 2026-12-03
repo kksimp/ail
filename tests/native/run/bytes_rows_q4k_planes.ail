@@ -1,0 +1,116 @@
+# type.bytes.56: `rows_q4_k_planes` for 1 to 5 tokens of three digit planes in the lanes of `block_i8`, or one token's planes
+# as they are: bit for bit the loop over `sums_q4_k` of each plane, joined as `s0 + 256 * s1 + 65536 * s2`, with the fold of
+# `rows_q4_k` written out, and each token the float the one-token `rows_q4_k` gives it; token counts on and off a multiple of
+# four, row counts across a chunk, one to seven super-blocks a row, extreme bytes and half-precision `d` and `dmin`.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## Bytes drawn from the extremes only.
+fn harsh(n int, seed int) bytes
+    pool := [0x00, 0xff, 0x80, 0x7f, 0x88, 0xf0, 0x0f, 0x81]
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8(pool[(x >> 40) & 7])
+    bytes.from_list(xs)
+
+fn gen(mode int, n int, seed int) bytes
+    if mode == 0 then noise(n, seed) else harsh(n, seed)
+
+## `rows` rows of `nb` Q4_K super-blocks: `d` and `dmin` from a pool of half-precision numbers, the rest from `gen`.
+fn q4k(mode int, rows int, nb int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    raw := gen(mode, rows * nb * 144, seed)
+    mut out := List[u8]()
+    for b in 0..rows * nb
+        out.push_f16_le(pool[(b * 7 + seed) % 10])
+        out.push_f16_le(pool[(b * 3 + seed + 4) % 10])
+        for j in 4..144
+            out.push_u8(raw.u8(144 * b + j))
+    bytes.from_list(out)
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i] and not (a[i].is_nan() and b[i].is_nan())
+            return false
+    true
+
+## The loop a caller writes without `rows_q4_k_planes`: each plane's sums by `sums_q4_k`, joined, then the fold.
+fn reference(w bytes, ps List[List[bytes]], sx List[float], nb int, r0 int, r1 int) List[float]
+    rb := 144 * nb
+    k := ps.len()
+    mut ys := List[float]()
+    mut s0 := List[int]()
+    mut s1 := List[int]()
+    mut s2 := List[int]()
+    for r in r0..r1
+        for j in 0..k
+            row := w[r * rb..(r + 1) * rb]
+            s0.sums_q4_k(row, ps[j][0])
+            s1.sums_q4_k(row, ps[j][1])
+            s2.sums_q4_k(row, ps[j][2])
+            mut acc := 0.0
+            for b in 0..nb
+                at := r * rb + 144 * b
+                vi := s0[2 * b].wrapping_add(s1[2 * b] << 8).wrapping_add(s2[2 * b] << 16)
+                vm := s0[2 * b + 1]
+                    .wrapping_add(s1[2 * b + 1] << 8)
+                    .wrapping_add(s2[2 * b + 1] << 16)
+                acc += sx[b * k + j]
+                    * (w.f16_le(at) * vi.to_float() - w.f16_le(at + 2) * vm.to_float())
+            ys.push(acc)
+    ys
+
+fn case(k int, mode int, rows int, nb int) bool
+    w := q4k(mode, rows, nb, 7 + rows + nb + k)
+    mut ps := List[List[bytes]]()
+    mut acts := gen(mode, 0, 1)
+    for t in 0..k
+        mut pt := List[bytes]()
+        for p in 0..3
+            x := gen(mode, 256 * nb, 100 + 3 * t + p + nb)
+            pt.push(x)
+            acts = acts.concat(x)
+        ps.push(pt)
+    sx := [((i * 13 + nb) % 29).to_float() * 0.0173 - 0.2 for i in 0..nb * k]
+    want := reference(w, ps, sx, nb, 1, rows)
+    mut got := [9.5]
+    ww := noise(3, 0).concat(w)
+    got.rows_q4_k_planes(ww[3..ww.len()], acts.block_i8(256 * nb), sx, nb, 1, rows)
+    # Each token alone: the one-token `rows_q4_k` on its raw planes, and `rows_q4_k_planes` on them too.
+    mut ok := got[0] == 9.5 and same(got[1..got.len()], want)
+    for j in 0..k
+        raw := ps[j][0].concat(ps[j][1]).concat(ps[j][2])
+        sj := [sx[b * k + j] for b in 0..nb]
+        mut one := List[float]()
+        one.rows_q4_k(w, raw, sj, [], nb, 1, rows)
+        mut two := List[float]()
+        two.rows_q4_k_planes(w, raw, sj, nb, 1, rows)
+        for r in 0..rows - 1
+            if one[r] != got[1 + r * k + j]
+                and not (one[r].is_nan() and got[1 + r * k + j].is_nan())
+                ok = false
+        ok = ok and same(one, two)
+    ok
+
+fn main()
+    mut n := 0
+    mut bad := 0
+    for k in [1, 2, 3, 4, 5]
+        for mode in [0, 1]
+            for nb in [1, 2, 7]
+                for rows in [2, 5, 40]
+                    n += 1
+                    if not case(k, mode, rows, nb)
+                        bad += 1
+                        print("differs: k {k} mode {mode} nb {nb} rows {rows}")
+    print("{n} cases, {bad} differ")
