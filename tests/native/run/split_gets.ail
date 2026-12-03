@@ -1,0 +1,49 @@
+# Straight-line list accesses through one data pointer (native.bce.22): reads and
+# writes of several lists between calls, checked and unchecked, with element
+# stores that must not hide a later read, and a push that moves the data.
+fn copy4(mut w List[u8], m List[int], sb List[u8], x int) int
+    if m.len() < 64 or w.len() < 8 or sb.len() < 256
+        return -1
+    k0 := m[x.bit_and(63)].bit_and(254)
+    w[0] = sb[k0]
+    w[1] = sb[k0 + 1]
+    k1 := m[x.bit_and(31).wrapping_add(32)].bit_and(254)
+    w[2] = sb[k1]
+    w[3] = sb[k1 + 1]
+    w[0].to_int() + w[1].to_int() + w[2].to_int() + w[3].to_int()
+
+fn checked(xs List[int], ys List[int], i int) int
+    a := xs[i] + ys[i]
+    b := xs[i + 1] - ys[i + 2]
+    a * b + xs[i + 2]
+
+fn swap_in(mut xs List[float], i int, j int)
+    t := xs[i]
+    xs[i] = xs[j]
+    xs[j] = t
+    xs[i] = xs[i] + xs[j]
+
+fn grow(mut xs List[int]) int
+    a := xs[0] + xs[1]
+    xs.push(a)
+    xs[0] = xs[2] + xs[xs.len() - 1]
+    xs[0] + xs[1]
+
+fn main()
+    mut w := [(0).to_u8() for _ in 0..8]
+    m := [x * 99991 for x in 0..64]
+    sb := [(x % 251).to_u8() for x in 0..256]
+    mut r := 0
+    for c in 0..100
+        r += copy4(mut w, m, sb, c * 7)
+    print(r)
+    xs := [i * i for i in 0..10]
+    ys := [3 * i - 7 for i in 0..10]
+    print(checked(xs, ys, 3))
+    mut fs := [1.5, 2.5, 4.0, 8.0]
+    swap_in(mut fs, 0, 3)
+    swap_in(mut fs, 1, 2)
+    print(fs)
+    mut gs := [5, 6, 7]
+    print(grow(mut gs))
+    print(gs)
