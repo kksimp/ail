@@ -1,10 +1,10 @@
-# ADRNUM. `pack_i8_rows`: 8-bit activation packing in the GGUF rows order
+# 1484. `pack_i8_rows`: 8-bit activation packing in the GGUF rows order
 
 - **Status:** Accepted (experimental in 0.3)
 - **Date:** 2026-12-03
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); ail-llm speed ask #2133
 - **Topic:** 04 — Types
-- **Spec rules:** [type.bytes.RULE](../spec/04-types.md)
+- **Spec rules:** [type.bytes.58](../spec/04-types.md)
 - **Relates to:** [ADR 1411](1411-pack-planes-pack-i8.md), [ADR 1346](1346-rows-fold-kernels.md), [ADR 1453](1453-rows-q6k.md)
 
 ## Context

@@ -1244,3 +1244,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1451](1451-std-neural-core-ml.md) | `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13) *(delegated)* | Accepted | 2026-12-01 |
 | [1466](1466-core-topology-and-spare-pool.md) | `task.cores_fast/slow/logical` and a spare pool on the cores the default pool does not use (conc.par.28) *(delegated)* | Accepted | 2026-12-02 |
 | [1467](1467-neural-decode-session.md) | `std.neural` decode session: on-device pick head, `Session.feed`/`truncate`/`submit`, `engine`, compiled-model cache (std.neural.21 to 26) *(delegated)* | Accepted | 2026-12-02 |
+| [1484](1484-pack-i8-rows.md) | `pack_i8_rows`: 8-bit activation packing in the GGUF rows order, with a `mid` correction (type.bytes.58) *(delegated)* | Accepted | 2026-12-03 |
