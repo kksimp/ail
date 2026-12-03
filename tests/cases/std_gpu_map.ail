@@ -1,0 +1,90 @@
+## std.gpu.54: weights from a mapped file (`fs.map`) with no `bytes` copies: `Device.upload_range`, `Buffer.put_range` and
+## `Device.map_range` hold the file's bytes, a kernel reads a mapped range that does not start on a page as an uploaded one,
+## and `token.upload_qmat_at` and `upload_kmat_at` make the matrices of `upload_qmat` and `upload_kmat`. Prints
+## `gpu map ok` on every host: where there is no GPU it stops there.
+use std.gpu
+use std.gpu.token
+
+fn noise(n int, seed int) bytes
+    bytes.from_list([((i * 131 + seed * 17 + i / 7) % 256).to_u8() for i in 0..n])
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu map ok")
+        return
+    dir := env.get("TMPDIR") else "/tmp"
+    path := "{dir}/ail-gpu-map-case.bin"
+    data := noise(70000, 3)
+    fs.write_bytes(path, data) else
+        print("cannot write {path}")
+        return
+    view := fs.map(path) else
+        print("cannot map {path}")
+        return
+    # the ranges hold the file's bytes: a copy, a copy into a buffer at an offset, and the file's own pages
+    up := dev.upload_range(view, 48, 4096)?
+    assert(up.take(4096) == data[48..4144], "upload_range copies the range")
+    put := dev.buffer(8192)?
+    put.put_range(100, view, 20000, 5000)
+    assert(put.take(5100)[100..5100] == data[20000..25000], "put_range copies to its offset")
+    mapped := dev.map_range(view, 16400, 4096)?
+    assert(mapped.take(4096) == data[16400..20496], "map_range holds the file's bytes")
+    heap := dev.map_range(data, 32, 64)?
+    assert(heap.take(64) == data[32..96], "a range of other bytes is a copy")
+    # a kernel sees a mapped range's first byte as the buffer's start: the block sums of 8 rows of 512 bytes
+    rb := 512
+    g := 32
+    rows := 8
+    w0 := 16400
+    acts := dev.upload(noise(2 * rb, 9))?
+    p := dev.u4i8_pipeline()?
+    out_m := dev.buffer(4 * rows * (rb / g))?
+    out_u := dev.buffer(4 * rows * (rb / g))?
+    wm := dev.map_range(view, w0, rows * rb)?
+    wu := dev.upload(data[w0..w0 + rows * rb])?
+    dev.run_all([gpu.u4i8_job(p, wm, acts, out_m, rb, g, 0, rows, 1)])?
+    dev.run_all([gpu.u4i8_job(p, wu, acts, out_u, rb, g, 0, rows, 1)])?
+    same := out_m.read_sums(rows * rb / g) == out_u.read_sums(rows * rb / g)
+    assert(same, "a mapped range gives the sums of the uploaded one")
+    # the matrices of a file's ranges: one part (its own pages) and two stacked (one copy)
+    cols := 64
+    span := |off int, len int| token.Span(off: off, len: len)
+    q1 := token.QSpan(rows: 4, w: span(0, 128), sc: span(128, 16), bi: span(144, 16), bias: [])
+    q2 := token.QSpan(
+        rows: 2,
+        w: span(1024, 64),
+        sc: span(2048, 8),
+        bi: span(4096, 8),
+        bias: [1.0, 2.0],
+    )
+    part := |s token.QSpan| token.QPart(
+        rows: s.rows,
+        w: data[s.w.off..s.w.off + s.w.len],
+        sc: data[s.sc.off..s.sc.off + s.sc.len],
+        bi: data[s.bi.off..s.bi.off + s.bi.len],
+        bias: s.bias,
+    )
+    for parts in [[q1], [q1, q2]]
+        a := token.upload_qmat_at(dev, view, cols, parts)?
+        b := token.upload_qmat(dev, cols, [part(s) for s in parts])?
+        n := a.rows
+        assert(n == b.rows and a.has_bias == b.has_bias, "the same shape and bias")
+        assert(a.w.take(n * cols / 2) == b.w.take(n * cols / 2), "the same weights")
+        assert(a.sc.take(n * 2) == b.sc.take(n * 2), "the same scales")
+        assert(a.bi.take(n * 2) == b.bi.take(n * 2), "the same biases")
+        # a matrix with no output bias has a stand-in buffer of two numbers, which nothing reads
+        if a.has_bias
+            assert(a.bias.take(4 * n) == b.bias.take(4 * n), "the same output bias")
+    # K-quant parts: adjacent in the file and of one format make one range, the others one each
+    k1 := token.KSpan(fmt: 4, rows: 2, w: span(256, 288), bias: [])
+    k2 := token.KSpan(fmt: 4, rows: 1, w: span(544, 144), bias: [])
+    k3 := token.KSpan(fmt: 6, rows: 1, w: span(8192, 210), bias: [])
+    km := token.upload_kmat_at(dev, view, 256, [k1, k2, k3])?
+    assert(km.rows == 4 and km.kparts.len() == 2, "two ranges: the adjacent Q4_K parts, then Q6_K")
+    assert(km.kparts[0].w.take(432) == data[256..688], "the joined range")
+    assert(km.kparts[1].w.take(210) == data[8192..8402], "the Q6_K range")
+    apart := token.upload_kmat_at(dev, view, 256, [k1, k3, k2])?
+    assert(apart.kparts.len() == 3, "parts apart in the file stay apart")
+    fs.remove(path) else
+        print("cannot remove {path}")
+    print("gpu map ok")

@@ -16,7 +16,7 @@ tests: 13 (`ail test` lists them)
 
 ## cheader (55 items)
 
-## check (685 items)
+## check (686 items)
 
 ## checktests (30 items)
 
