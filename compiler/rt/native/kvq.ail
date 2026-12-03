@@ -1,0 +1,123 @@
+## The 8-bit key and value cache of a decode step (type.bytes.57, ADR 1470): `out.push_q8_0(x)` on a `List[u8]` writes
+## Q8_0 blocks (a half-precision scale `d`, then 32 `i8`), and `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)` on a
+## `List[float]` adds the weighted value rows of such a cache. The scores are `rows_q8_0` (type.bytes.33) of the query's
+## `pack_i8`: exact integer block sums, so nothing here computes them.
+##
+## The writer rounds each number to half precision first and then only does operations whose results are exact or
+## correctly rounded from exact operands (see `kvq_block`), so a GPU writer fed the same halves gives the same bytes.
+
+## Why `push_q8_0` cannot run: 0 none, 1 a length that is not a whole number of blocks of 32, 2 a number that is NaN or
+## an infinity in half precision.
+fn kvq_push_check(xs List[int]) int
+    n := load64(list_addr(xs))
+    if n % 32 != 0 or n > 134217728
+        return 1
+    d := load64(list_addr(xs) + 16)
+    for i in 0..n
+        if bytes_conv_f16_pack(float_bits(loadf(d + 8 * i))).bit_and(31744) == 31744
+            return 2
+    0
+
+## The 34 bytes of the Q8_0 block of the 32 doubles at `src`, at `dst`. `h` is each number rounded to half precision
+## (ties to even), `a` the largest `|h|`, `d` the half nearest `a / 127` (the double quotient rounded to half: the exact
+## quotient is never within 2^-19 of a half's midpoint, so the two roundings give the one) and each weight
+## `round(h / d)` (halves away from zero; the double quotient of two halves is a tie only when it is exactly one), at
+## most 127 in magnitude. A `d` of zero makes every weight 0.
+fn kvq_block(src int, dst int)
+    mut a := 0.0
+    for i in 0..32
+        x := bytes_conv_f16_bits(bytes_conv_f16_pack(float_bits(loadf(src + 8 * i))))
+        ax := if x < 0.0 then 0.0 - x else x
+        if ax > a
+            a = ax
+    dh := bytes_conv_f16_pack(float_bits(a / 127.0))
+    store8(dst, dh.bit_and(255))
+    store8(dst + 1, dh.shr(8))
+    d := bytes_conv_f16_bits(dh)
+    for i in 0..32
+        mut q := 0
+        if dh != 0
+            x := bytes_conv_f16_bits(bytes_conv_f16_pack(float_bits(loadf(src + 8 * i))))
+            v := x / d
+            av := if v < 0.0 then 0.0 - v else v
+            m := (av + 0.5).to_int().min(127)
+            q = if v < 0.0 then 0 - m else m
+        store8(dst + 2 + i, q.bit_and(255))
+
+## `out.push_q8_0(xs)`: the `xs.len() / 32` blocks of `xs` in order at the end of `out` (checked by `kvq_push_check`).
+fn kvq_push_q8_0(out List[int], xs List[int])
+    nb := load64(list_addr(xs)) / 32
+    if nb == 0
+        return
+    dst := bytes_conv_room(out, 34 * nb)
+    src := load64(list_addr(xs) + 16)
+    for b in 0..nb
+        kvq_block(src + 256 * b, dst + 34 * b)
+
+## Why `mix_q8_0` cannot run: 0 none, else a code of `kvq_trap`. `m` is the length of `out`, `wn` that of `wt`, `vn`
+## the bytes of `vc`; `out` is `rep` heads of `hd = m / rep` numbers (a multiple of 32); value row `t` (below `n`) is
+## the `hd / 32` blocks from byte `vb + t * step`.
+fn kvq_mix_check(m int, wn int, t0 int, wstride int, rep int, vn int, vb int, step int, n int) int
+    if rep < 1 or rep > 1024 or m > 1048576 or m % rep != 0 or (m / rep) % 32 != 0
+        return 3
+    if n < 0 or n > 134217728 or step < 0 or step > 1099511627776 or vb < 0 or wstride < 0
+        or wstride > 1099511627776
+        return 4
+    if n == 0 or m == 0
+        return 0
+    if t0 < 0 or t0 > wn or n > wn - t0 or t0 + (rep - 1) * wstride + n > wn
+        return 5
+    if vb + (n - 1) * step + 34 * (m / rep / 32) > vn
+        return 6
+    0
+
+## `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)`: for head `j` of `rep` and feature `i` of its `hd`, with
+## `w = wt[t0 + j * wstride + t]` and `d`, `q` the scale and weight of feature `i` in value row `t`, for `t` from 0 to
+## `n - 1` in order: `out[j * hd + i] = out[j * hd + i] + (w * d) * q`, each product and sum rounded on its own. One
+## `vec_mixq8` call a head and block of 32 features.
+fn kvq_mix_q8_0(out List[int], wt List[int], t0 int, wstride int, rep int, vc str, vb int, step int, n int)
+    m := load64(list_addr(out))
+    if n == 0 or m == 0
+        return
+    hd := m / rep
+    d := load64(list_addr(out) + 16)
+    wd := load64(list_addr(wt) + 16) + 8 * t0
+    vd := str_addr(vc) + 16 + vb
+    for j in 0..rep
+        for b in 0..hd / 32
+            vec_mixq8(wd + 8 * j * wstride, vd + 34 * b, step, n, d + 8 * (j * hd + 32 * b))
+
+## `rt.vec_mixq8(w, v, step, n, out)` (type.bytes.57): for the `n` (from 1) value blocks at `v`, `step` bytes apart, in
+## order, the weight `w[t]` times the block's scale, times each of its 32 weights, added to the 32 doubles at `out`
+## (an assembled kernel on x86-64 and ARM64, vectorised across the 32 features, so the same operations in the same order;
+## this body is its definition).
+fn vec_mixq8(w int, v int, step int, n int, out int)
+    for t in 0..n
+        b := v + t * step
+        c := loadf(w + 8 * t) * bytes_conv_f16_bits(load8(b) + load8(b + 1) * 256)
+        for i in 0..32
+            x := load8(b + 2 + i)
+            q := if x < 128 then x else x - 256
+            storef(out + 8 * i, loadf(out + 8 * i) + c * q.to_float())
+
+fn kvq_trap(code int, name str, head str, tail str)
+    flush()
+    out_str(head)
+    out_str("`")
+    out_str(name)
+    if code == 1
+        out_str("` needs a list of a whole number of blocks of 32 numbers, at most 134217728\n")
+    elif code == 2
+        out_str("` needs every number finite in half precision (below 65520 in magnitude)\n")
+    elif code == 3
+        out_str("` needs `rep` from 1 to 1024 and `out` of `rep` heads of a multiple of 32 numbers\n")
+    elif code == 4
+        out_str("` needs `n` from 0 to 134217728 and offsets and strides that are not negative\n")
+    elif code == 5
+        out_str("` needs every head's `n` weights from `t0 + j * wstride` inside the weights\n")
+    else
+        out_str("` needs every value row, `hd / 32` blocks of 34 bytes from `vb + t * step`, inside the cache bytes\n")
+    trap_tail(tail)
+    trace_frames(tail)
+    flush_to(2)
+    sys_exit(1)
