@@ -8,7 +8,7 @@
 ## of the recent run time. After each sweep the free pages the next cycle
 ## will not need go back to the system.
 
-# Words of the heap state block (`heap.ail`); 460-470 are this file's.
+# Words of the heap state block (`heap.ail`); 460-488 are this file's (487 and 488 for heap_avail.ail).
 ## The slack in quarters: the goal is `live / 4 * slack`.
 HG_SLACK := 460
 HG_FLOOR := 461
@@ -47,6 +47,10 @@ HG_WCOLL := 3
 ## between collections, and the growth in percent of the live bytes.
 HG_UFLOOR := 485
 HG_UGROW := 486
+## The buffer `heap_avail.ail` reads the system's free memory into, mapped at
+## its first check, and 1 once the system gave no reading (ADR 1464).
+HA_BUF := 487
+HA_OFF := 488
 ## The counters of `gc.stats()` (mem.gc.8): collections, nanoseconds paused in
 ## all and in the longest one, and the hints that started a collection.
 HG_NCOLL := 480
@@ -215,6 +219,7 @@ fn hg_goal(live int) int
         floor = hs(HG_UFLOOR)
     if goal < floor
         goal = floor
+    goal = ha_cap(goal, live / 4 * HG_SLACK_MIN, floor)
     hg_release(goal)
     goal
 

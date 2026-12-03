@@ -1237,5 +1237,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1461](1461-gpu-kquant-stream-products.md) | The Q4_K and Q6_K GPU products in the stream form (std.gpu.53) *(delegated)* | Accepted | 2026-12-02 |
 | [1462](1462-gpu-attention-short-runs.md) | A head's GPU attention in short runs of loads: 10.90 ms a token on the M2 (std.gpu.50) *(delegated)* | Accepted | 2026-12-02 |
 | [1463](1463-rows-q6k-fast.md) | `ys.rows_q6_k_fast`: opt-in fast Q6_K rows, one activation scale a super-block, single precision (type.bytes.55) *(delegated)* | Accepted | 2026-12-02 |
+| [1464](1464-heap-goal-held-to-free-memory.md) | Linux: a heap goal above 256 MiB is held so the heap fits in three quarters of the memory it holds plus `MemAvailable`; never below one times live *(delegated)* | Accepted | 2026-12-02 |
+| [1465](1465-gpu-mapped-weights.md) | GPU weights from a mapped file with no `bytes` copies (std.gpu.54) *(delegated)* | Accepted | 2026-12-02 |
 | [1451](1451-std-neural-core-ml.md) | `std.neural`: the Apple Neural Engine through Core ML, from AIL (std.neural.1 to std.neural.13) *(delegated)* | Accepted | 2026-12-01 |
 | [1467](1467-neural-decode-session.md) | `std.neural` decode session: on-device pick head, `Session.feed`/`truncate`/`submit`, `engine`, compiled-model cache (std.neural.21 to 26) *(delegated)* | Accepted | 2026-12-02 |
