@@ -279,6 +279,10 @@ fn Lower.gpu_offload(
     src := str_value(ptx.attach(spirv.attach(kernel, f, loop_param, self.struct_decls())))
     entry := str_value("k_{f.name}")
     h := call("rt.gpu_begin", [src, entry, n.id], Ty.Int)
+    # std.gpu.6: the work of one thread, over the call's arguments, decides with `n` whether a dispatch is worth it.
+    work := subst_args(msl.cost_of(f, loop_param, self.fn_decl, self.prefix), f.params, args)
+    wv := self.lower_expr(work, Ty.Int) else return none
+    call("rt.gpu_cost", [h, wv.id], Ty.Unit)
     for p in kernel.params
         if p.kind == "into" or p.kind == "at"
             at := put_at else return none
@@ -612,3 +616,37 @@ fn Lower.try_gpu_put(mut self, recv ast.Expr, args List[ast.Arg], pos ast.Pos) V
     out := self.lower_expr(plain, none)
     self.gpu_busy = false
     out
+
+## The cost expression `e` over `params` with each parameter replaced by its argument (`v.as_list().len()` is `v.len()`,
+## which does not read a device vector).
+fn subst_args(e ast.Expr, params List[ast.Param], args List[ast.Arg]) ast.Expr
+    match e
+        Name(n, _) =>
+            for i in 0..params.len()
+                if params[i].name == n and i < args.len()
+                    return args[i].value
+            e
+        Member(r, f, p) => ast.Expr.Member(recv: subst_args(r, params, args), name: f, name_pos: p)
+        Binary(op, l, r, p) => ast.Expr.Binary(
+            op: op,
+            lhs: subst_args(l, params, args),
+            rhs: subst_args(r, params, args),
+            pos: p,
+        )
+        Method(r, name, p, margs) =>
+            mut x := subst_args(r, params, args)
+            if name == "len"
+                match x
+                    Method(v, "as_list", _, _) => x = v
+                    _ => x = x
+            mut out := List[ast.Arg]()
+            for a in margs
+                out.push(ast.Arg(
+                    label: a.label,
+                    mutable: a.mutable,
+                    moved: a.moved,
+                    value: subst_args(a.value, params, args),
+                    param: a.param,
+                ))
+            ast.Expr.Method(recv: x, name: name, name_pos: p, args: out)
+        _ => e

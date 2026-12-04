@@ -1,0 +1,48 @@
+## Offload by work (std.gpu.6, ADR 1493, kksimp/ail#1649 part 4): a loop runs on the device when its threads times the work of
+## one (the emitter's cost, compiler/msl/msl_cost.ail) reach the work a dispatch and its wait are worth, not when the
+## thread count alone reaches a minimum. `AIL_GPU_MIN=N` set by hand keeps the old test on `n` alone.
+
+## The work, in operations, a dispatch and its wait are worth: about 50 us of the CPU's cores (`AIL_GPU_WORK=N`).
+GPU_MIN_WORK := 262144
+
+## `AIL_GPU_WORK` (digits) or `GPU_MIN_WORK`.
+fn gpu_min_work() int
+    t := os_env_get("AIL_GPU_WORK")
+    a := str_addr(t)
+    n := load64(a)
+    if n == 0 or n > 12
+        return GPU_MIN_WORK
+    mut v := 0
+    for i in 0..n
+        c := load8(a + 16 + i)
+        if c < 48 or c > 57
+            return GPU_MIN_WORK
+        v = v * 10 + c - 48
+    v
+
+## Call `h`'s threads each do about `cost` operations: the call is short (declined unless a device vector keeps it on
+## the device, std.gpu.8) when `n * cost` is under the work of a dispatch.
+fn gpu_cost(h int, cost int)
+    if load64(h + 8 * GC_OK) == 0 or os_env_get("AIL_GPU_MIN") != ""
+        return
+    n := load64(h + 8 * GC_N)
+    work := gpu_min_work()
+    c := if cost < 1 then 1 else cost
+    small := n < (work + c - 1) / c
+    store64(h + 8 * GC_SMALL, if small then 1 else 0)
+    if os_env_get("AIL_PAR_LOG") == ""
+        return
+    out_lock()
+    flush()
+    out_str("gpu: ")
+    out_str(str_at(load64(h + 8 * GC_ENTRY)))
+    out_str(", ")
+    out_int(n)
+    out_str(" threads x ")
+    out_int(c)
+    out_str(" operations against ")
+    out_int(work)
+    out_str(if small then " -> short" else " -> worth a dispatch")
+    out_str(" (std.gpu.6)\n")
+    flush_to(2)
+    out_unlock()
