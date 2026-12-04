@@ -105,6 +105,11 @@ struct Tx
     npc int = 0
     local int = 64
     spec_id Map[int, int] = Map[int, int]()
+    ## Integer results computed from constants only (after unrolling, `1 + k / 4`): what an index is, for choosing
+    ## registers over local memory. They are still computed at run time.
+    kfold Map[int, int] = Map[int, int]()
+    ## Where the first `OpFunction` is.
+    fn_at int = 5
     strides Map[int, int] = Map[int, int]()
     pctys List[int] = []
     locals List[str] = []
@@ -131,6 +136,7 @@ pub fn from_spirv(words List[int]) str ! PtxError
     mut t := Tx(words: words)
     t.next = 4 * words[3]
     t.scan()
+    t.fold()
     t.body()
     if t.err != ""
         return PtxError(why: "std.gpu.58: {t.err}")
@@ -571,9 +577,8 @@ fn Tx.inst(mut self, at int, op int, n int)
             self.fail("a function variable in storage class {self.arg(at, 2)}")
             return
         et := self.types.get(pt.elem) else Ty(kind: TK_OTHER)
-        if et.kind == TK_ARR or et.kind == TK_STRUCT or self.dyn_indexed(id)
-            # An array or structure lives in local memory, where an index may be a run-time value; ptxas keeps what it
-            # can in registers.
+        if self.comps(pt.elem).len() > 64 or self.dyn_indexed(id)
+            # A variable indexed at run time (or too large for registers) lives in local memory.
             self.locals.push("    .local .align 8 .b8 lv{id}[{self.size(pt.elem).max(8)}];")
             base := self.tmp("rd")
             self.emit("mov.u64 {base}, lv{id};")
@@ -718,17 +723,108 @@ fn Tx.access(mut self, at int, n int)
 
 ## Whether an access chain indexes the variable `id` with a run-time value: such a variable lives in local memory.
 fn Tx.dyn_indexed(self, id int) bool
+    # The pointers derived from the variable by access chains; any other use of one (or a word equal to it) counts as
+    # run-time.
+    mut derived := Set[int]()
+    derived.add(id)
+    mut at := self.fn_at
+    while at < self.words.len()
+        n := self.words[at].shr(16).bit_and(65535)
+        if n == 0
+            return true
+        op := self.words[at].bit_and(65535)
+        if op == OP_ACCESS_CHAIN and derived.contains(self.arg(at, 2))
+            for k in 3..n - 1
+                if self.konst(self.arg(at, k)) == none
+                    return true
+            derived.add(self.arg(at, 1))
+        elif op == OP_LOAD and derived.contains(self.arg(at, 2))
+            at += n
+            continue
+        elif op == OP_STORE and derived.contains(self.arg(at, 0))
+            if derived.contains(self.arg(at, 1))
+                return true
+        elif op != OP_VARIABLE and op != OP_ACCESS_CHAIN
+            # an extended instruction's set and number are not ids
+            for k in (if op == OP_EXT_INST then 4 else 0)..n - 1
+                if derived.contains(self.arg(at, k))
+                    return true
+        at += n
+    false
+
+## The integer constant `id` holds, from an `OpConstant` or folded: none for a run-time value or a specialization constant.
+fn Tx.konst(self, id int) int?
+    if self.kfold.contains(id)
+        return self.kfold[id]
+    if self.consts.contains(id) and not self.spec_id.contains(id)
+        return self.consts[id]
+    none
+
+## Folds integer arithmetic on constants into `kfold`, in one pass in order (SPIR-V defines a value before its uses
+## outside phis).
+fn Tx.fold(mut self)
     mut at := 5
     while at < self.words.len()
         n := self.words[at].shr(16).bit_and(65535)
         if n == 0
-            return false
-        if self.words[at].bit_and(65535) == OP_ACCESS_CHAIN and self.arg(at, 2) == id
-            for k in 3..n - 1
-                if not self.consts.contains(self.arg(at, k))
-                    return true
+            return
+        op := self.words[at].bit_and(65535)
+        if op == 54 and self.fn_at == 5
+            self.fn_at = at
+        if [128, 130, 132, 134, 135, 137, 194, 195, 196, 197, 198, 199].contains(op)
+            t := self.types.get(self.arg(at, 0)) else Ty(kind: TK_OTHER)
+            if t.kind == TK_INT and (t.w == 32 or t.w == 64) and n >= 5
+                if a := self.konst(self.arg(at, 2))
+                    if b := self.konst(self.arg(at, 3))
+                        if r := fold_op(op, a, b, t.w)
+                            self.kfold[self.arg(at, 1)] = r
         at += n
-    false
+
+## `a op b` on `w`-bit integers (sign-extended from 32 bits for the signed operations), or none.
+fn fold_op(op int, a0 int, b0 int, w int) int?
+    mask := if w == 64 then -1 else 4294967295
+    ua := a0.bit_and(mask)
+    ub := b0.bit_and(mask)
+    a := if w == 32 and ua.bit_and(2147483648) != 0 then ua.bit_or(-4294967296) else ua
+    b := if w == 32 and ub.bit_and(2147483648) != 0 then ub.bit_or(-4294967296) else ub
+    if (op == 134 or op == 135 or op == 137) and b == 0
+        return none
+    if (op == 134 or op == 137) and (ua < 0 or ub < 0)
+        return none
+    if (op == 194 or op == 195 or op == 196) and (b < 0 or b >= w)
+        return none
+    mut r := 0
+    if op == 128
+        r = a + b
+    elif op == 130
+        r = a - b
+    elif op == 132
+        r = a * b
+    elif op == 134
+        r = ua / ub
+    elif op == 137
+        r = ua % ub
+    elif op == 135
+        if a < 0 or b < 0
+            return none
+        r = a / b
+    elif op == 194
+        r = ua.shr(b)
+    elif op == 195
+        if a < 0
+            return none
+        r = a.shr(b)
+    elif op == 196
+        r = a.shl(b)
+    elif op == 197
+        r = a.bit_or(b)
+    elif op == 198
+        r = a.bit_xor(b)
+    elif op == 199
+        r = a.bit_and(b)
+    else
+        return none
+    r.bit_and(mask)
 
 ## An access chain into a function variable held in registers: constant indices pick a run of its registers.
 fn Tx.access_regs(mut self, at int, n int, id int, base Ptr)
@@ -737,10 +833,9 @@ fn Tx.access_regs(mut self, at int, n int, id int, base Ptr)
     for k in 3..n - 1
         t := self.types.get(cty) else Ty(kind: TK_OTHER)
         ix := self.arg(at, k)
-        if not self.consts.contains(ix)
+        m := self.konst(ix) else
             self.fail("a run-time index into a function variable held in registers")
             return
-        m := self.consts[ix]
         if t.kind == TK_STRUCT
             for q in 0..m
                 lo += self.comps(t.members[q]).len()
