@@ -37,8 +37,10 @@ optional `ref`), is stored in the parent's slots, one after another (`Lower.inli
 The compiler compiling `examples/arith.ail` runs 5% fewer instructions (allocation 664M to 420M instructions under
 callgrind), and a node with a `Pos` is one block instead of two.
 
-A read of a struct argument through a `ref` sees the callee's whole-field writes, as it already saw field writes
-(#2160, pre-existing aliasing of struct arguments).
+A read-only argument that is a field kept in place, on a path a local does not own (through a `ref` or a global), is
+copied before the call (`Lower.aliased_place`, `lower_excl.ail`), so a whole-field write through the `ref` during the
+call does not reach the parameter, as it did not reach the old separate block. Field writes inside the struct still
+reach it, as before (#2160, pre-existing aliasing of struct arguments).
 
 ## Options considered
 
