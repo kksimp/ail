@@ -133,15 +133,15 @@ fn nsf_transmit(o int, fd int, off int, count int, at str) int
                 net_io_fail(o, wnet_errno(code), at)
                 return done
             ms := load64(o + NET_TIMEOUT)
-            w := import_call("WaitForSingleObject", ev, if ms > 0 then ms else 4294967295, 0, 0) & 4294967295
-            if w != 0
+            if nsf_event_wait(ev, if ms > 0 then ms else -1) != 0
                 import_call("CancelIoEx", sock, ov, 0, 0)
                 import_call("WSAGetOverlappedResult", sock, ov, ov + 32, 1, ov + 40, 0)
                 import_call("CloseHandle", ev, 0, 0, 0)
                 net_io_fail(o, -110, at)
                 return done
         store64(ov + 32, 0)
-        if (import_call("WSAGetOverlappedResult", sock, ov, ov + 32, 0, ov + 40, 0) & 4294967295) == 0
+        if (import_call("WSAGetOverlappedResult", sock, ov, ov + 32, 0, ov + 40, 0) & 4294967295)
+            == 0
             code := import_call("WSAGetLastError", 0, 0, 0, 0) & 4294967295
             import_call("CloseHandle", ev, 0, 0, 0)
             net_io_fail(o, wnet_errno(code), at)
@@ -154,3 +154,40 @@ fn nsf_transmit(o int, fd int, off int, count int, at str) int
         net_count(NS_OUT, sent)
     import_call("CloseHandle", ev, 0, 0, 0)
     done
+
+## Wait for the transfer's event, at most `ms` (-1: no limit): 0 once it is
+## signalled. The wait is parked and leaves the worker slot as `net_wait` does
+## (native.task.2), because the reader that drains the socket may be another task of
+## this program, and a collection it starts must not wait on this thread. On a
+## deterministic schedule it polls and lets the other tasks run in between.
+fn nsf_event_wait(ev int, ms int) int
+    if det_on()
+        deadline := if ms < 0 then -1 else time_mono_ms() + ms
+        while true
+            if (import_call("WaitForSingleObject", ev, 0, 0, 0) & 4294967295) == 0
+                return 0
+            if deadline >= 0 and time_mono_ms() >= deadline
+                return 258
+            if det_relax()
+                continue
+            if (import_call("WaitForSingleObject", ev, 1, 0, 0) & 4294967295) == 0
+                return 0
+    pool := load64(global(MULTI)) != 0 and worker_index() >= 0
+    if pool
+        wait_enter()
+    park := net_park_wait(ms)
+    mut ps := 0
+    if park
+        ps = blocked_enter()
+    w := import_call(
+        "WaitForSingleObject",
+        ev,
+        if ms < 0 then 4294967295 else ms,
+        0,
+        0,
+    ) & 4294967295
+    if park
+        blocked_leave(ps)
+    if pool
+        wait_leave()
+    w
