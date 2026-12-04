@@ -1,0 +1,40 @@
+# Loop values held in stack slots across a call share one slot with the versions they are moved to (kksimp/ail#1598
+# item 1, ADR 1321 amended): rotations (`a = b`, `b = new`) and a swap of two spilled values must come out as written.
+## A loop, so the call stays a call.
+fn bump(x int) int
+    mut y := x
+    for _ in 0..(x & 3) + 1
+        y = y.wrapping_mul(31).wrapping_add(7) & 1048575
+    y
+
+fn spin(n int) int
+    mut a := 1
+    mut b := 2
+    mut c := 3
+    mut d := 4
+    mut e := 5
+    mut f := 6
+    mut g := 7
+    mut h := 8
+    mut s0 := 9
+    mut s1 := 10
+    mut acc := 0
+    for i in 0..n
+        k := bump(i)
+        s0 = s1
+        s1 = (k ^ a).wrapping_add(h)
+        t := a
+        a = b.wrapping_add(1)
+        b = t.wrapping_sub(k & 15)
+        c = c.wrapping_add(d >> 1)
+        d = d ^ (e << 2)
+        e = e.wrapping_add(f) & 65535
+        f = f.wrapping_sub(g)
+        g = g.wrapping_add(i)
+        h = h ^ (s0 & 255)
+        acc = acc.wrapping_mul(3).wrapping_add(a ^ b ^ c ^ d ^ e ^ f ^ g ^ h ^ s0 ^ s1)
+    acc
+
+fn main()
+    print(spin(10))
+    print(spin(1000))

@@ -1,0 +1,56 @@
+# stress.gc.1-3, mem.layout.3: an enum object of up to 128 variants keeps its variant in bits 9-15 of
+# its header, and a collection must still verify it (the check called variant 4 and above a bad header).
+# Run by the gate with `AIL_GC_VERIFY=1`.
+
+enum Tok
+    A(n int)
+    B(n int)
+    C(n int)
+    D(n int)
+    E(n int)
+    F(s str)
+    G(n int)
+    H(s str)
+    I(n int)
+    J(n int)
+
+fn make(i int) Tok
+    match i % 10
+        0 => Tok.A(i)
+        1 => Tok.B(i)
+        2 => Tok.C(i)
+        3 => Tok.D(i)
+        4 => Tok.E(i)
+        5 => Tok.F("s{i}")
+        6 => Tok.G(i)
+        7 => Tok.H("h{i}")
+        8 => Tok.I(i)
+        _ => Tok.J(i)
+
+fn weight(t Tok) int
+    match t
+        A(n) => n
+        B(n) => n
+        C(n) => n
+        D(n) => n
+        E(n) => n
+        F(s) => s.len()
+        G(n) => n
+        H(s) => s.len()
+        I(n) => n
+        J(n) => n
+
+fn main()
+    mut total := 0
+    mut keep := List[Tok]()
+    for i in 0..400000
+        t := make(i)
+        total += weight(t)
+        if i % 100 == 0
+            keep.push(t)
+    for t in keep
+        total += weight(t)
+    if keep.len() == 4000 and total > 0
+        print("STRESS GREEN")
+    else
+        print("STRESS RED {total}")

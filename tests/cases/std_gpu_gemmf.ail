@@ -1,6 +1,6 @@
 ## std.gpu.55: the float batched product of prefill (`quant.gemm_f_pipeline`, `quant.gemm_f_job`) against the product of the
 ## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
-## groups of 32 and 64, a bias, the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
+## groups of 32 and 64, a bias, the small-batch product of 1 to 8 tokens, the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
 ## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
 ## where there is no Metal it stops there.
 use std.gpu
@@ -80,11 +80,13 @@ fn main() ! gpu.GpuError
                     m += (wv * xv[t * cols + c]).abs()
                 want.push(s + bv[r])
                 mag.push(m + bv[r].abs())
-        for cfg in [[8, 0], [32, 0], [64, 0], [8, 1], [32, 1], [64, 1]]
-            bt := cfg[0]
-            halfw := cfg[1] == 1
-            rel := if halfw then 0.001 else 0.00001
-            p := quant.gemm_f_pipeline(dev, bt, halfw)?
+        for k in 0..12
+            bt := [8, 16, 32, 64][k % 4]
+            prec := k / 4
+            halfw := prec >= 1
+            halfx := prec == 2
+            rel := if halfx then 0.002 elif halfw then 0.001 else 0.00001
+            p := quant.gemm_f_pipeline(dev, bt, halfw, halfx)?
             job := quant.gemm_f_job(
                 p,
                 w,
@@ -108,11 +110,72 @@ fn main() ! gpu.GpuError
                 ok := (got[i] - want[i]).abs() <= rel * mag[i] + 0.000001
                 assert(
                     ok,
-                    "std.gpu.55: shape {shape} tile {bt} half {halfw} element {i}: {got[i]}, want {want[i]}",
+                    "std.gpu.55: shape {shape} tile {bt} precision {prec} element {i}: {got[i]}, want {want[i]}",
                 )
+        # std.gpu.55: tiles of 32 rows by 128 columns a step (`gemm_f_pipeline_shape`), where the columns allow
+        if cols % 128 == 0
+            for k in 0..4
+                bt := [8, 16][k % 2]
+                halfw := k >= 2
+                rel := if halfw then 0.001 else 0.00001
+                p := quant.gemm_f_pipeline_shape(dev, bt, 32, 128, halfw, false)?
+                dev.run_all([quant.gemm_f_job_shape(
+                    p,
+                    w,
+                    sc,
+                    bi,
+                    x,
+                    bias,
+                    out,
+                    rows,
+                    cols,
+                    ntok,
+                    group,
+                    0,
+                    true,
+                    bt,
+                    32,
+                    rows,
+                    0,
+                    [],
+                )])?
+                gs := out.read_f32(ntok * rows)
+                for i in 0..ntok * rows
+                    ok := (gs[i] - want[i]).abs() <= rel * mag[i] + 0.000001
+                    assert(
+                        ok,
+                        "std.gpu.55: shape {shape} 32 x 128 tile {bt} half {halfw} element {i}",
+                    )
+        # std.gpu.55: the small-batch product, the first 1 to 8 tokens, 1, 2 and 4 rows a SIMD group
+        n8 := ntok.min(8)
+        for rps in [1, 2, 4]
+            pt := quant.gemv_t_pipeline(dev, n8, rps)?
+            dev.run_all([quant.gemv_t_job(
+                pt,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                rows,
+                cols,
+                n8,
+                group,
+                0,
+                true,
+                rps,
+                rows,
+                0,
+                [],
+            )])?
+            gt := out.read_f32(n8 * rows)
+            for i in 0..n8 * rows
+                ok := (gt[i] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
+                assert(ok, "std.gpu.55: shape {shape} small batch rps {rps} element {i}")
         # rows from 32 and tokens from 1, bound at offsets: rows 32 .. 32 + 16 of token 1 onwards
         if rows >= 48 and ntok >= 2
-            p := quant.gemm_f_pipeline(dev, 8, false)?
+            p := quant.gemm_f_pipeline(dev, 8, false, false)?
             r0 := 32
             offs := [r0 * cols / 2, r0 * groups * 2, r0 * groups * 2, 4 * cols, 4 * r0]
             n1 := ntok - 1
@@ -140,4 +203,56 @@ fn main() ! gpu.GpuError
                     i := (t + 1) * rows + r0 + r
                     ok := (got[t * 16 + r] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
                     assert(ok, "std.gpu.55: a slice at offsets, token {t + 1} row {r0 + r}")
+            # the same slice by the small-batch product
+            n2 := n1.min(8)
+            pt := quant.gemv_t_pipeline(dev, n2, 2)?
+            dev.run_all([quant.gemv_t_job(
+                pt,
+                w,
+                sc,
+                bi,
+                x,
+                bias,
+                out,
+                16,
+                cols,
+                n2,
+                group,
+                0,
+                true,
+                2,
+                16,
+                0,
+                offs,
+            )])?
+            g2 := out.read_f32(n2 * 16)
+            for t in 0..n2
+                for r in 0..16
+                    i := (t + 1) * rows + r0 + r
+                    ok := (g2[t * 16 + r] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
+                    assert(ok, "std.gpu.55: a small batch at offsets, token {t + 1} row {r0 + r}")
+    # std.gpu.55: the K-quant forms (`gemm_k_pipeline`, `gemm_k_job`): one block a row whose every weight is 1 (Q4_K: d 1,
+    # scales 1, nibbles 1; Q6_K: d 1, scales 1, q 33), so each output is 256 plus its bias, at `obase + r` of `ostride`
+    q4 := [0x00, 0x3C, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1].concat([0x11 for _i in 0..128])
+    q6 := [0x11 for _i in 0..128]
+        .concat([0xAA for _i in 0..64])
+        .concat([1 for _i in 0..16])
+        .concat([0x00, 0x3C])
+    kbias := dev.buffer(16)?
+    kbias.write_f32([0.0, 10.0, 20.0, 0.0])
+    kx := dev.buffer(4 * 3 * 256)?
+    kx.write_f32([1.0 for _i in 0..3 * 256])
+    for blk in [q4, q6]
+        fmt := if blk.len() == 144 then 4 else 6
+        kw := dev.upload(bytes.from_list([b.to_u8() for b in blk.concat(blk)]))?
+        for halfk in [false, true]
+            kout := dev.buffer(4 * 12)?
+            kout.write_f32([0.0 for _i in 0..12])
+            kp := quant.gemm_k_pipeline(dev, fmt, 8, halfk)?
+            dev.run_all([quant.gemm_k_job(kp, kw, kx, kbias, kout, 2, 256, 3, true, 8, 4, 1, [])])?
+            want := [0.0, 266.0, 276.0, 0.0, 0.0, 266.0, 276.0, 0.0, 0.0, 266.0, 276.0, 0.0]
+            assert(
+                kout.read_f32(12) == want,
+                "std.gpu.55: K-quant {fmt} half {halfk}: {kout.read_f32(12)}",
+            )
     print("gpu gemmf ok")

@@ -222,7 +222,9 @@ static inline void attn_two_body(
     uint lane,
     threadgroup float *sc,
     threadgroup float *red,
-    threadgroup float4 *acc) {
+    threadgroup float4 *acc,
+    int mbase = 1 << 30,
+    uint2 mask = uint2(0u)) {
     int kvh = int(h) / rep;
     int hd4 = hd / 4;
     device const float4 *q4 = (device const float4 *)(qkv + int(h) * hd);
@@ -233,6 +235,12 @@ static inline void attn_two_body(
     for (int t = int(sg); t < n; t += 16) {
         float4 kv = int(lane) < hd4 ? float4(k4[(t * nkv + kvh) * hd4 + int(lane)]) : float4(0.0f);
         float d = simd_sum(dot(kv, qr)) * scale;
+        // a tree pass (issue 2146): position `mbase + b` counts only where bit `b` of the token's mask is set
+        if (t >= mbase) {
+            int b = t - mbase;
+            uint on = b < 32 ? (mask.x >> b) & 1u : (mask.y >> (b - 32)) & 1u;
+            if (on == 0u) d = -INFINITY;
+        }
         if (lane == 0u) sc[t] = d;
         mx = max(mx, d);
     }
@@ -481,5 +489,54 @@ kernel void attn_two_tok(
     uint h = uint(int(g) % nh);
     device float4 *o = (device float4 *)(out + ulong(t) * ulong(nh * hd));
     attn_two_body(qkv + ulong(t) * ulong(qstride), kc, vc, o, pos0 + t + 1, nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
+}
+
+// The attention of a tree pass (std.gpu.51, issue 2146): `attn_two_tok` where token `t` sees the positions below `pos0` and,
+// of the batch's slots `pos0 ..`, only those whose bit is set in its mask (`masks[t]`, bits 0 to 31 then 32 to 63: its
+// ancestors and itself). A masked position's weight is 0.
+kernel void attn_tree_tok(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    device const uint2 *masks [[buffer(4)]],
+    constant int &pos0 [[buffer(5)]],
+    constant int &nkv [[buffer(6)]],
+    constant int &rep [[buffer(7)]],
+    constant int &hd [[buffer(8)]],
+    constant int &scale_bits [[buffer(9)]],
+    constant int &nh [[buffer(10)]],
+    constant int &qstride [[buffer(11)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[2048];
+    threadgroup float red[16];
+    threadgroup float4 acc[512];
+    int t = int(g) / nh;
+    uint h = uint(int(g) % nh);
+    device float4 *o = (device float4 *)(out + ulong(t) * ulong(nh * hd));
+    attn_two_body(qkv + ulong(t) * ulong(qstride), kc, vc, o, pos0 + t + 1, nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc, pos0, masks[t]);
+}
+
+// Rows of `rl` halves from `from` to `to` (std.gpu.51, issue 2146): row `tb + k` of `to` takes row `fb + idx[k]` of `from` where
+// `fix`, else row `fb + k`, for `k < n`. Moves the keys and values of a tree pass's accepted branch into place, through a
+// buffer of its own as the rows may overlap.
+kernel void kv_pick(
+    device const ushort *from [[buffer(0)]],
+    device ushort *to [[buffer(1)]],
+    device const int *idx [[buffer(2)]],
+    constant int &rl [[buffer(3)]],
+    constant int &fb [[buffer(4)]],
+    constant int &tb [[buffer(5)]],
+    constant int &fix [[buffer(6)]],
+    constant int &n [[buffer(7)]],
+    uint e [[thread_position_in_grid]]) {
+    int k = int(e) / rl;
+    if (k >= n) return;
+    int j = int(e) % rl;
+    int fr = fb + (fix != 0 ? idx[k] : k);
+    to[ulong(tb + k) * ulong(rl) + ulong(j)] = from[ulong(fr) * ulong(rl) + ulong(j)];
 }
 #endif

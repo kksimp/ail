@@ -163,7 +163,9 @@ fn Lower.gen_unchecked(mut self)
 fn Lower.say(mut self, s str)
     call("rt.out_str", [str_value(s)], Ty.Unit)
 
-## The text form of `v` in a message: what `describe` shows.
+## The text form of `v` in a message: what `describe` shows. A value with no
+## text form (a `Mutex`, `Channel`, task group or function, or one that holds
+## one) shows as its type in angle brackets, `<Mutex[int]>`; a struct shows each field (#2075).
 fn Lower.describe(mut self, v Val, pos ast.Pos)
     match v.ty
         Str => call("rt.out_quoted", [v.id], Ty.Unit)
@@ -176,7 +178,40 @@ fn Lower.describe(mut self, v Val, pos ast.Pos)
                 self.say("{slots[k].name}: ")
                 self.describe(Val(id: load(v.id, k, slots[k].ty), ty: slots[k].ty), pos)
             self.say(")")
-        _ => out(v, pos)
+        _ =>
+            if self.describable(v.ty, 0)
+                out(v, pos)
+            else
+                self.say("<{v.ty.name()}>")
+
+## Whether `describe` can show a value of type `t`: it holds nothing without a text form.
+@allow("expr.match.3") fn Lower.describable(self, t Ty, depth int) bool
+    if depth > 8
+        return true
+    match t
+        Chan(_) | Mutex(_) | Group | GroupOf(_, _) | Fn(_, _, _) => false
+        List(x) => self.describable(x, depth + 1)
+        Set(x) => self.describable(x, depth + 1)
+        Opt(x) => self.describable(x, depth + 1)
+        Ref(x) => self.describable(x, depth + 1)
+        Map(k, x) => self.describable(k, depth + 1) and self.describable(x, depth + 1)
+        Tuple(es) =>
+            for e in es
+                if not self.describable(e, depth + 1)
+                    return false
+            true
+        Struct(n) =>
+            for f in structs.get(n) else []
+                if not self.describable(f.ty, depth + 1)
+                    return false
+            true
+        Enum(n) =>
+            for c in enums.get(n) else []
+                for f in c.fields
+                    if not self.describable(f.ty, depth + 1)
+                        return false
+            true
+        _ => true
 
 ## `a = 7, b = 0`: the receiver and parameters with their values.
 fn Lower.describe_args(mut self, args List[NameKey], pos ast.Pos)

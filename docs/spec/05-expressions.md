@@ -745,7 +745,7 @@ hi := (-8).shr(1)           # -4
 ```
 
 **expr.bit.3** — The operators `&`, `|`, `^`, `<<` and `>>` and the prefix
-`~` on `int` are the methods `bit_and`, `bit_or`, `bit_xor`, `shl`, `shr` and
+`~` on `int` and the sized integers (`type.num.23`) are the methods `bit_and`, `bit_or`, `bit_xor`, `shl`, `shr` and
 `bit_not`: `a & b` is `a.bit_and(b)`, `~a` is `a.bit_not()`, and so on, with
 the same results and the same trap (`expr.bit.2`). The operands of a bit
 operator are unary expressions: a name, a literal, a call, `-x`, `~x` or a

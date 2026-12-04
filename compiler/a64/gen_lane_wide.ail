@@ -29,6 +29,23 @@ fn Gen.lane_release(mut self, rs List[int])
         self.sp_shift -= 16
         self.a.ldr_q_post(rs[k], SP)
 
+## `n` registers for temporaries: the scratch registers `X0` and `X1` that are not in `avoid` first (nothing to save),
+## then spares pushed on the stack. Returns the registers and the pushed ones (`lane_release` them).
+fn Gen.lane_temps(mut self, n int, avoid List[int])(List[int], List[int])
+    mut t := List[int]()
+    for c in [X0, X1]
+        if t.len() < n and not avoid.contains(c)
+            t.push(c)
+    mut saved := List[int]()
+    if t.len() < n
+        mut more := avoid
+        for c in t
+            more.push(c)
+        saved = self.lane_spares(n - t.len(), more)
+        for c in saved
+            t.push(c)
+    (t, saved)
+
 ## The register of `v` when it is in one, else -1.
 fn Gen.lane_reg(self, v int) int
     l := self.loc[v]
@@ -131,7 +148,7 @@ fn Gen.lane_dot4(mut self, i mir.Inst)
         self.lane_dot4_wide(i)
         return
     if self.os == MACOS
-        self.lane_dot4_sdot(i)
+        self.lane_dot4_sdot_any(i)
         return
     sdot := self.a.label()
     wide := self.a.label()
@@ -145,7 +162,7 @@ fn Gen.lane_dot4(mut self, i mir.Inst)
     self.a.bind(sdot)
     self.a.cmp_ri(S1, 2)
     self.a.b_cond(NE, wide)
-    self.lane_dot4_sdot(i)
+    self.lane_dot4_sdot_any(i)
     self.a.b(done)
     self.a.bind(wide)
     self.lane_dot4_wide(i)
@@ -160,19 +177,47 @@ fn Gen.lane_dot4_usdot(mut self, i mir.Inst)
     ra := self.lane_reg(i.arg(0))
     if d == pa or d == pb
         # The destination is also an operand: accumulate in a spare register and move the result.
-        t := self.lane_spares(1, [pa, pb, ra, d])
+        tt := self.lane_temps(1, [pa, pb, ra, d])
+        t := tt.0
         pc := self.vpr(i.arg(0), t[0])
         if pc != t[0]
             self.a.vmov(t[0], pc)
         self.a.lusdot(t[0], pa, pb)
         self.a.vmov(d, t[0])
         self.put_vec(i.dst, d)
-        self.lane_release(t)
+        self.lane_release(tt.1)
         return
     pc := self.vpr(i.arg(0), d)
     if pc != d
         self.a.vmov(d, pc)
     self.a.lusdot(d, pa, pb)
+    self.put_vec(i.dst, d)
+
+## `ldot4` with `sdot`: when no byte of `a` is above 127 (`imm` 1, `lane_ranges`) a signed byte is the unsigned one,
+## so `acc + sdot(a, b)` is the result and the bias of `lane_dot4_sdot` is not needed (one instruction, not six).
+fn Gen.lane_dot4_sdot_any(mut self, i mir.Inst)
+    if i.imm != 1
+        self.lane_dot4_sdot(i)
+        return
+    pa := self.vpr(i.arg(1), X0)
+    pb := self.vpr(i.arg(2), X1)
+    d := self.out_fpr(i.dst, X0)
+    ra := self.lane_reg(i.arg(0))
+    if d == pa or d == pb
+        tt := self.lane_temps(1, [pa, pb, ra, d])
+        t := tt.0
+        pc := self.vpr(i.arg(0), t[0])
+        if pc != t[0]
+            self.a.vmov(t[0], pc)
+        self.a.lsdot(t[0], pa, pb)
+        self.a.vmov(d, t[0])
+        self.put_vec(i.dst, d)
+        self.lane_release(tt.1)
+        return
+    pc := self.vpr(i.arg(0), d)
+    if pc != d
+        self.a.vmov(d, pc)
+    self.a.lsdot(d, pa, pb)
     self.put_vec(i.dst, d)
 
 ## `sdot` multiplies signed bytes, so the unsigned bytes `a` are flipped to `a - 128` (xor 0x80, a signed byte) and

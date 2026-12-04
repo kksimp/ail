@@ -122,9 +122,9 @@ process may use, each region using only the workers its work repays
 number, 1 to 64; anything else is ignored) sets the size (`conc.par.9`,
 `conc.par.7`). `spawn f(args)` takes a free
 function of the subset's types and copies a list argument (`conc.share.1`);
-`t.wait()?` is the task's result, and if the task trapped it ends the
-program as an uncaught `Trapped` does: `error: Trapped(rule: "R", message:
-"L:C: M")` on standard error, exit status 1. A `par for` gives the
+`t.wait()?` is the task's result, and if the task trapped it passes
+`Trapped` on (ADR 1473); uncaught in `main` it is reported as `error:
+Trapped(rule: "R", message: "L:C: M")` on standard error, exit status 1. A `par for` gives the
 sequential result (`conc.par.1`): a chunk that traps, or a sum that would
 leave `int` at any point, makes it run in order (`conc.par.4`,
 `conc.par.11`), except in a loop that updates an atomic, which reports the
@@ -134,6 +134,24 @@ interpreter's wherever the interpreter defines it (`conc.task.9`); `print`
 holds a lock for one statement, so lines from different tasks don't mix.
 On macOS the threads are libSystem's pthreads, bound at load by dyld. *(ADRs
 0599–0601)*
+
+```ail rules=native.task.1
+fn pick(n int) int
+    xs := [10, 20, 30]
+    xs[n]
+
+fn sum(a int, b int) int ! Trapped
+    x := spawn pick(a)
+    y := spawn pick(b)
+    x.wait()? + y.wait()?
+
+fn main()
+    print(sum(0, 2) else 0)
+    s := sum(1, 8) else err
+        print(err.rule)   # type.coll.4
+        0
+    print(s)
+```
 
 **native.task.2** — A pool worker asleep in a blocking network wait
 (`accept`, a read, a write or a connect) stops counting as running, as in
@@ -355,12 +373,13 @@ fn main()
 ```
 
 **native.bce.11** — A loop that only reads and writes the elements of a
-list it did not make (`xs[i]`, `xs[i] = v`, `xs.len()`) may read the list's
+list it did not make (`xs[i]`, `xs[i] = v`, `xs.len()`, and the binary reads and
+`set_` stores of a `List[u8]`, `type.bytes.15`, `type.bytes.53`) may read the list's
 length and element pointer once, before the loop, and use them for every
 access: the lists are a parameter of the function or the result of a call,
 defined outside the loop, and the loop neither passes one to a call, pushes
 to it, nor uses it in any other way. Each check keeps its place, its index,
-its site and the length it reports, so a trap is the same. *(ADR 0890)*
+its site and the length it reports, so a trap is the same. *(ADRs 0890, 1474)*
 
 ```ail rules=native.bce.11
 fn dot(a List[int], b List[int], n int) int
@@ -378,11 +397,13 @@ in a loop that calls nothing, makes no raw store and stores to no field at that
 offset is the same list on every pass, whatever the loop does to its elements.
 The field load moves in front of the loop (native.fwd.4), and native.bce.11
 then reads the list's length and element pointer once, as for a list
-parameter. A value is independent of every other (ADR 0060 to 0063): only a
-store to a field of that offset, or a call that pushes to the list, can change
+parameter; it moves before the counted-loop guards too, so the field's list
+loses its checks as a parameter would (native.bce.1, native.bce.19). A binary
+read (`type.bytes.15`) writes nothing and does not stop the move. A value is
+independent of every other (ADR 0060 to 0063): only a store to a field of that offset, or a call that pushes to the list, can change
 which list the field holds or how long it is, and either rules the loop out.
 Each check keeps its place, its index and its site, so a trap is the same.
-*(ADR 1320)*
+*(ADRs 1320, 1483)*
 
 ```ail rules=native.bce.20
 struct Model
@@ -570,13 +591,16 @@ fn main()
 **native.bce.21** — In a counted loop (native.bce.1), the test of a `bytes` read
 (`b.u8(at)`, `b.u32_le(at)` and the other reads of `type.bytes.15`) is one more
 access the guard covers, when `b` is defined outside the loop and `at` is the
-counter `i`, a value `a` fixed in the loop, a constant, or `a + i`. The guard
+counter `i`, a value `a` fixed in the loop, a constant, `a + i`, or a second
+loop-carried value that grows by a constant each pass (`at += 8`, as native.bce.19). The guard
 tests `0 <= at` and `at + w <= b.len()` (`w` the read's width in bytes) for
 every pass the loop's bound allows, and the copy of the loop runs without the
 test and without the overflow check of `a + i`. A loop that would read past
 the end, or below 0, runs with its tests and traps (`type.bytes.15`) where it
 did, with the same range in the message, after the same effects.
-`AIL_OPT_OFF=bytesbce` keeps the tests. *(ADR 1330)*
+The same holds for a read of a `List[u8]` `b` that the loop does not pass to a
+call or push to (it may set its bytes): its length can't change in the loop.
+`AIL_OPT_OFF=bytesbce` keeps the tests. *(ADRs 1330, 1474)*
 
 ```ail rules=native.bce.21
 fn row(a bytes, b bytes, base int, n int) int
@@ -589,6 +613,24 @@ fn main()
     a := bytes.zeros(64)
     b := bytes.zeros(32)
     print(row(a, b, 8, 32))
+```
+
+**native.bce.22** — Outside a loop that native.bce.11 serves, a list read or written twice or more (`xs[i]`,
+`xs[i] = v`) in a run of instructions that cannot change a list's length or element pointer (no call, no store but
+to an element or a struct's field, no primitive with effects) may read its length and element pointer once for the
+run. Each check keeps its place, index, site and the length it reports, so a trap is the same, after the same
+effects. `AIL_OPT_OFF=splitget` reads them at every access. *(ADR 1479)*
+
+```ail rules=native.bce.22
+fn pair(mut w List[u8], sb List[u8], k int)
+    w[0] = sb[k]          # sb's and w's element pointers read once,
+    w[1] = sb[k + 1]      # and `k + 1` is the load's displacement
+
+fn main()
+    mut w := [(0).to_u8() for _ in 0..2]
+    sb := [(x * 3).to_u8() for x in 0..8]
+    pair(mut w, sb, 2)
+    print(w)              # [6, 9]
 ```
 
 **native.promote.1** — In a counted loop (native.bce.1) that has no loop inside
@@ -805,8 +847,11 @@ interval of `i` (native.range.1) lies within `0` and the length that the branche
 before it give `xs`, where nothing in the function changes `xs`'s length: `xs` is a
 parameter or the result of a call, and only `len`, `get`, `set`, `cap` and `data`
 read it (a call, a store, a jump or a return that takes it ends the rule for it).
+The same length decides a comparison with `xs.len()` or `xs.len() - c`, such as the
+range test of a lane load (`at <= xs.len() - 32`, std.lane.14), which reads the list
+through its `data` and so leaves this rule in force for its other accesses.
 Every other access keeps its check and its trap. `AIL_OPT_OFF=vrbounds` turns it
-off. *(ADR 1392)*
+off. *(ADRs 1392, 1480)*
 
 ```ail rules=native.range.4
 fn sum(m List[int], c int) int
@@ -1169,6 +1214,26 @@ fn main()
     g := [x.to_float() * 0.5 - 2.0 for x in 0..9]
     print(gelu(g))
     print([g[i].tanh() for i in 0..9])
+```
+
+**native.vec.12** — A loop of native.vec.4 may also call `max`, `min` and `sqrt` on `float`s computed in the body
+(`max` and `min` with any `float` as the other operand). `sqrt` is one correctly rounded lane operation, as the
+scalar one is. `a.max(b)` gives `b` in a lane where `a < b` or where `b` is a NaN and `a` is not, else `a`; `a.min(b)`
+gives `b` where `a > b` or where `a` is a NaN and `b` is not, else `a`: the default methods of `Ord` over `cmp`
+(type.num.11), so every lane is one of the operands bit for bit, including signed zeros and NaN payloads. No lane
+leaves the pass. `AIL_OPT_OFF=vminmax` keeps such a loop scalar. *(ADR 1489)*
+
+```ail rules=native.vec.12
+fn relu(mut y List[float], x List[float])
+    for i in 0..x.len()
+        y[i] = x[i].max(0.0).min(6.0)
+
+fn main()
+    x := [i.to_float() * 1.5 - 4.0 for i in 0..9]
+    mut y := [0.0 for _ in 0..9]
+    relu(mut y, x)
+    print(y)
+    print([x[i].max(0.0).sqrt() for i in 0..9])
 ```
 
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a

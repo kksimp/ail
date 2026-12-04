@@ -1066,7 +1066,7 @@ fn version(
                 needs.push(Need(kind: "off", x: x, arg: off, off: 0, mul: 0))
                 relax.add("{b}:{k}")
                 relax.add("{defs[idx].block}:{defs[idx].at}")
-    # `b.u8(at)` and its kin on a `bytes` that doesn't change: the test
+    # `b.u8(at)` and its kin on a `bytes`, or a `List[u8]` the loop doesn't resize: the test
     # `0 <= at <= len - w` that traps (type.bytes.15) is one more access the
     # guard covers, and the copy jumps past it (native.bce.21).
     mut byte_drop := Set[int]()
@@ -1090,9 +1090,13 @@ fn version(
                 continue
             ln := inst_of(f, defs, last.arg(0)) else continue
             w := const_of(f, defs, last.arg(1)) else continue
-            if ln.op != "len" or f.vals[ln.arg(0)] != Ty.Bytes or w < 1 or w > 8
+            if ln.op != "len" or w < 1 or w > 8
                 continue
             x := ln.arg(0)
+            # A `List[u8]` read (`d.u32_le(at)`) when the loop can't resize the list.
+            if f.vals[x] != Ty.Bytes
+                and (f.vals[x] != Ty.List(Ty.Sized("u8")) or not clean(f, defs, x, lt))
+                continue
             at := cmp.arg(0)
             if not fixed(defs, inl, hidx, x)
                 continue
@@ -1107,6 +1111,20 @@ fn version(
                 needs.push(Need(kind: "const", x: x, arg: kc + w - 1, off: 0, mul: 0))
             elif fixed(defs, inl, hidx, at)
                 needs.push(Need(kind: "invoff", x: x, arg: at, off: w - 1, mul: 0))
+            elif c.q < 0
+                and c.step < 0
+                and not opt_off("ivstep")
+                and f.blocks[lp.header].params.contains(at)
+                and stride_of(f, defs, lp, at) > 0
+                # `b.i64_le(at)` with `at` a second loop-carried value that grows by a constant (`at += 8`): the
+                # guard tests its first and last read as native.bce.19 does for `xs[m + k]` (#1598 item 3).
+                needs.push(Need(
+                    kind: "ivstep",
+                    x: x,
+                    arg: f.blocks[lp.pre].term.args[0][param_at(f.blocks[lp.header], at)],
+                    off: w - 1,
+                    mul: stride_of(f, defs, lp, at),
+                ))
             else
                 ad := inst_of(f, defs, at) else continue
                 if ad.op != "add" or not inl[defs[at].block]

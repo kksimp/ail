@@ -257,6 +257,7 @@ pub fn Ty.name(self) str
 ## | `vfma` | a, b, c | `a * b + c` on each lane of three `Vec2`s (or `Vec4`s), each lane rounded once, as the scalar `fma` (native.vec.8) |
 ## | `vfcmp` | a, b | on each lane of two vectors of `float`s: all ones where `a < b` (`imm` 0), `a <= b` (1) or `a > b` (2), else zero; zero for a NaN (native.vec.7) |
 ## | `vround` | a | on each lane of a vector of `float`s: `floor` (`imm` 0) or `ceil` (1) (native.vec.7) |
+## | `vsqrt` | a | on each lane of a vector of `float`s: the correctly rounded square root, as the scalar `sqrt` (native.vec.12) |
 ## | `vshl` | a | on each 64-bit lane: `a << imm`, `imm` in 1..63 (native.vec.7) |
 ## | `vsign` | a | an `int` that is not 0 when a lane of the vector `a` has its sign bit set (the overflow mask of a pass, native.vec.6) |
 ## | `vend` | | after the last `Vec4` operation of a loop: clears the upper halves of the 256-bit registers on x86-64 (`vzeroupper`), so code outside AIL pays nothing for them; no code on ARM64 |
@@ -273,7 +274,7 @@ pub fn Ty.name(self) str
 ## | `lwiden` | a | 16 bytes of `a` as sixteen 16-bit lanes: `imm` bit 0 selects the low (0) or high (1) 16 bytes, bit 1 reads them as signed |
 ## | `lmaddubs` | a, b | on the bytes of `a` (unsigned) and `b` (signed): lane `k` of 16 bits is `a[2k] * b[2k] + a[2k+1] * b[2k+1]` saturated to 16 bits (`vpmaddubsw`) |
 ## | `lmaddwd` | a, b | on 16-bit lanes (signed): lane `k` of 32 bits is `a[2k] * b[2k] + a[2k+1] * b[2k+1]`, wrapped to 32 bits (`vpmaddwd`) |
-## | `ldot4` | acc, a, b | `acc` (eight 32-bit lanes) plus, per lane, the four products of the bytes of `a` (unsigned) and `b` (signed), wrapped to 32 bits; `imm` 1 when no byte of `a` is above 127 (`laneranges.ail`), which lets the x86-64 form without VNNI use `vpmaddubsw` |
+## | `ldot4` | acc, a, b | `acc` (eight 32-bit lanes) plus, per lane, the four products of the bytes of `a` (unsigned) and `b` (signed), wrapped to 32 bits; `imm` 1 when no byte of `a` is above 127 (`laneranges.ail`), which lets the x86-64 form without VNNI use `vpmaddubsw` and the ARM64 `sdot` form skip its bias (one instruction, not six) |
 ## | `lhsum` | a | the `int` sum of the eight signed 32-bit lanes of `a` |
 ## | `lhsum8` | a0 to a7 | eight vectors to one whose 32-bit lane `j` is the wrapped sum of the lanes of `aj` |
 ## | `lhsum4` | lo0, hi0 to lo3, hi3 | ARM64 only, made by `vec4_wide.ail` from `lhsum8`: the four-lane halves of four vectors to a `Vec2` whose 32-bit lane `j` is the wrapped sum of the eight lanes of vector `j` |
@@ -487,7 +488,7 @@ pub fn Inst.is_pure(self) bool
         "band" | "bor" | "bxor" | "bnot" | "select" | "fma" | "umulh" => true
         "vfadd" | "vfsub" | "vfmul" | "vfdiv" | "vsplat" | "vpack" | "vlane" | "vhadd" => true
         "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" | "vfma" => true
-        "vfcmp" | "vround" | "vshl" => true
+        "vfcmp" | "vround" | "vshl" | "vsqrt" => true
         "lpack" | "lext" | "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "lalu" | "ltbl" | "lwiden" => true
         "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum8" | "lhsum4" => true
         "add" | "sub" | "mul" | "neg" | "shl" | "shr" | "div" | "rem" => self.site < 0
