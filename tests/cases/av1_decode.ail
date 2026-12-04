@@ -1,0 +1,53 @@
+# Pictures decoded by std.image.av1dec from the streams of tests/data/av1/dec_*.obu (libaom; the
+# dec_f* streams have the loop filter, CDEF and loop restoration on, the dec_p* ones palette blocks). The expected output is FFmpeg's dav1d and libaom decoders' samples of the same
+# streams, summed and hashed per plane by tools/avif/decode_golden.py; this code does not write it.
+use std.image.av1
+use std.image.av1dec
+
+fn show(name str)
+    data := fs.read_bytes("tests/data/av1/{name}.obu") else b""
+    p := av1dec.decode(data) else err
+        print("{name}: {err.kind} {err.why}")
+        return
+    mut parts := List[str]()
+    for pl in p.planes
+        mut sum := 0
+        mut h := 0
+        for v in pl
+            sum += v
+            h = (h * 31 + v) % 2147483647
+        parts.push("{pl.len()} {sum} {h}")
+    print("{name} {p.width}x{p.height} | {parts.join(" | ")}")
+
+fn main()
+    for name in [
+        "dec_fcdef",
+        "dec_fgray",
+        "dec_flf",
+        "dec_flr",
+        "dec_fodd",
+        "dec_fsb128",
+        "dec_fseg",
+        "dec_ftiles",
+        "dec_fy10",
+        "dec_gray",
+        "dec_highq",
+        "dec_lossless",
+        "dec_lowq",
+        "dec_odd",
+        "dec_pal",
+        "dec_pal10",
+        "dec_pal444",
+        "dec_palgray",
+        "dec_qm",
+        "dec_sb128",
+        "dec_seg",
+        "dec_tiles",
+        "dec_y10",
+        "dec_y420",
+        "dec_y444",
+    ]
+        show(name)
+    # exit_symbol (8.2.4): a one-byte tile must end in a one bit followed by zeros.
+    print("exit 0x80 {av1.symbols(b"\x80", 0, 1, true).exit_ok()}")
+    print("exit 0x40 {av1.symbols(b"\x40", 0, 1, true).exit_ok()}")

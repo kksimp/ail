@@ -1,0 +1,35 @@
+## `a.max(b)`, `a.min(b)` and `x.sqrt()` of `float` in vector lanes (native.vec.12): an element-wise loop of
+## native.vec.4 may use them, as in `y[i] = x[i].max(0.0)` or `y[i] = x[i].sqrt()`. `sqrt` is one lane operation,
+## `vsqrt` (`vsqrtpd` on x86-64, `fsqrt` on ARM64), correctly rounded as the scalar one is. `max` and `min` are the
+## default methods of `Ord` over `float`'s `cmp` (type.num.11, ADR 0137; `rt.float_max` and `rt.float_min` in
+## rt/native/math.ail), where a NaN is the greatest value and of two equal numbers (`-0.0` and `0.0` too) the
+## receiver is the result. A lane does the same with
+## comparisons and a select:
+##
+##     a.max(b): b where a < b, or where b is a NaN and a is not; else a
+##     a.min(b): b where a > b, or where a is a NaN and b is not; else a
+##
+## so every lane is one of the two operands, bit for bit, as the scalar call returns it. Neither instruction set's
+## own min or max is used: `maxpd` and ARM64's `fmax` treat NaNs and signed zeros differently. `AIL_OPT_OFF=vminmax`
+## leaves such loops scalar.
+
+## Whether a call is `float`'s `max` or `min`.
+fn vmap_minmax(name str) bool
+    name == "rt.float_max" or name == "rt.float_min"
+
+## The lanes of `a.max(b)` (or `a.min(b)` when `name` is `rt.float_min`) for the vectors `a` and `b` of type `vt`.
+fn vminmax_lanes(mut g Func, vt Ty, name str, a int, b int, mut out List[Inst]) int
+    # All ones in a lane where the operand is a number (a NaN is not `<=` itself).
+    num_a := vexp_op(mut g, vt, "vfcmp", [a, a], VE_LE, mut out)
+    num_b := vexp_op(mut g, vt, "vfcmp", [b, b], VE_LE, mut out)
+    both := vexp_op(mut g, vt, "vand", [num_a, num_b], 0, mut out)
+    if name == "rt.float_max"
+        less := vexp_op(mut g, vt, "vfcmp", [a, b], VE_LT, mut out)
+        # A number `a` and a NaN `b`: `num_a` without `num_b`.
+        nan_b := vexp_op(mut g, vt, "vxor", [num_a, both], 0, mut out)
+        take := vexp_op(mut g, vt, "vor", [less, nan_b], 0, mut out)
+        return vexp_select(mut g, vt, take, b, a, mut out)
+    more := vexp_op(mut g, vt, "vfcmp", [a, b], VE_GT, mut out)
+    nan_a := vexp_op(mut g, vt, "vxor", [num_b, both], 0, mut out)
+    take := vexp_op(mut g, vt, "vor", [more, nan_a], 0, mut out)
+    vexp_select(mut g, vt, take, b, a, mut out)

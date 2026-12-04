@@ -1,0 +1,39 @@
+# The 2D inverse transform of std.image.av1tx (7.13.3) on a lone DC coefficient, for every
+# transform size, against the same transform done in floating point: the DCT of a DC term is
+# the constant DC * cos(pi / 4) in each direction, with the row shift, the 1 / sqrt(2) of 2:1
+# rectangles and the final shift of 4. The integer transform may differ by its rounding only.
+use std.image.av1tx
+
+fn main()
+    widths := [4, 8, 16, 32, 64, 4, 8, 8, 16, 16, 32, 32, 64, 4, 16, 8, 32, 16, 64]
+    heights := [4, 8, 16, 32, 64, 8, 4, 16, 8, 32, 16, 64, 32, 16, 4, 32, 8, 64, 16]
+    shifts := [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]
+    mut tx := av1tx.new_tx()
+    mut worst := 0.0
+    mut i := 0
+    while i < 19
+        w := widths[i]
+        h := heights[i]
+        mut lw := 0
+        while (1 << lw) < w
+            lw += 1
+        mut lh := 0
+        while (1 << lh) < h
+            lh += 1
+        for dc in [1000, -2345, 32000]
+            mut dq := List[int]()
+            for _ in 0..(w * h)
+                dq.push(0)
+            dq[0] = dc
+            mut res := dq.slice(0, dq.len())
+            tx.inverse(dq, mut res, lw, lh, 0, false, 8, shifts[i])
+            mut f := dc.to_float() * (0.5).sqrt()
+            if lw - lh == 1 or lh - lw == 1
+                f = f * (0.5).sqrt()
+            f = f / (1 << shifts[i]).to_float() * (0.5).sqrt() / 16.0
+            for v in res
+                d := (v.to_float() - f).abs()
+                if d > worst
+                    worst = d
+        i += 1
+    print("19 sizes, worst difference from the float transform below 2: {worst < 2.0}")

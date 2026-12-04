@@ -1,0 +1,66 @@
+# Binary reads of a `List[u8]` in loops (native.bce.11, native.bce.21): a list the
+# loop doesn't resize keeps its length and data in registers and the guard tests
+# the range once; a loop that pushes to the list keeps every test. Then
+# `common_prefix` (type.bytes.46) with its first word inline, against a byte loop.
+fn words(d List[u8], n int) int
+    mut s := 0
+    for i in 0..n
+        s = s.wrapping_add(d.u32_le(i))
+    s
+
+fn based(d List[u8], base int, n int) int
+    mut s := 0
+    for i in 0..n
+        s = s.bit_xor(d.i64_le(base + i)).wrapping_mul(31)
+    s
+
+fn fixed_at(d List[u8], at int, n int) int
+    mut s := 0
+    for i in 0..n
+        s += d.u16_be(at) + d.i8(3) + i
+    s
+
+fn growing(mut d List[u8], n int) int
+    mut s := 0
+    for i in 0..n
+        s += d.u32_le(i)
+        d.push(i.bit_and(255).to_u8())
+    s
+
+fn setting(mut d List[u8], n int)
+    for i in 0..n
+        d.set_u16_le(2 * i, i)
+
+fn by_bytes(d List[u8], a int, b int, limit int) int
+    mut n := 0
+    while n < limit and d[a + n] == d[b + n]
+        n += 1
+    n
+
+fn matches(d List[u8]) str
+    mut bad := 0
+    mut total := 0
+    for a in 0..200
+        for b in a + 1..200
+            limit := 200 - b
+            got := d.common_prefix(a, b, limit)
+            if got != by_bytes(d, a, b, limit)
+                bad += 1
+            total += got
+    "{total} matched, {bad} differ"
+
+fn main()
+    mut d := List[u8]()
+    for i in 0..300
+        d.push((i * 7 % 13 + (if i % 50 < 30 then 0 else i)).bit_and(255).to_u8())
+    print(words(d, 297))
+    print(based(d, 5, 280))
+    print(fixed_at(d, 100, 50))
+    print(matches(d))
+    mut g := [d[i] for i in 0..8]
+    print(growing(mut g, 40))
+    print(g.len())
+    mut z := [(0).to_u8() for _ in 0..64]
+    setting(mut z, 32)
+    print(z.u32_le(60))
+    print(words(z, 61))

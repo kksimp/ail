@@ -1,0 +1,63 @@
+# type.bytes.59 (ADR 1484, kksimp/ail#2133): `sx.pack_i8_rows_block(x, group, mid, tokens)` against `pack_i8_rows` per token,
+# the tokens' planes put through `block_i8` and the scales and corrections interleaved (ail-llm's `gblock_of`).
+
+fn noise(n int, seed int, scale float) List[float]
+    mut x := seed
+    mut xs := List[float]()
+    for i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        v := (((x >> 33) & 65535) - 32768).to_float() / 32768.0 * scale
+        xs.push(if i % 37 == 5 then 0.0 else v)
+    xs
+
+fn check(x List[float], group int, mid float, tokens int) int
+    cols := x.len() / tokens
+    gs := cols / group
+    mut all := List[u8]()
+    mut sx := [0.0 for _q in 0..2 * gs * tokens]
+    for t in 0..tokens
+        mut one := List[float]()
+        d := one.pack_i8_rows(x[t * cols..(t + 1) * cols], group, mid)
+        for i in 0..d.len()
+            all.push(d.u8(i).to_u8())
+        for h in 0..gs
+            sx[h * tokens + t] = one[h]
+            sx[gs * tokens + h * tokens + t] = one[gs + h]
+    want := bytes.from_list(all).block_i8(cols)
+    mut got_sx := List[float]()
+    got := got_sx.pack_i8_rows_block(x, group, mid, tokens)
+    if got.len() != want.len() or got_sx.len() != sx.len()
+        return 1
+    mut bad := 0
+    for i in 0..got.len()
+        if got.u8(i) != want.u8(i)
+            bad += 1
+    for i in 0..sx.len()
+        if got_sx[i] != sx[i]
+            bad += 1
+    bad
+
+fn main()
+    mut bad := 0
+    mut runs := 0
+    for tokens in [1, 2, 3, 4, 5, 8, 9, 16]
+        for group in [2, 16, 32, 256]
+            for groups in [1, 2, 7]
+                for scale in [0.0, 1.0, 5e4]
+                    cols := group * groups
+                    if cols % 4 != 0
+                        continue
+                    x := noise(cols * tokens, tokens * 31 + group + groups, scale)
+                    bad += check(x, group, -0.5, tokens)
+                    bad += check(x, group, 0.0, tokens)
+                    runs += 2
+    # Two tokens of 4 inputs: the lanes of `block_i8` (4 wide), one column group.
+    mut sx := List[float]()
+    d := sx.pack_i8_rows_block([1.0, 2.0, 3.0, 4.0, -4.0, 0.0, 2.0, 1.0], 4, -0.5, 2)
+    print(d.len())
+    print([d.i8(k) for k in 0..8])
+    print(sx.len())
+    # No inputs: no bytes, for one token or several.
+    print(sx.pack_i8_rows_block(List[float](), 4, -0.5, 2).len())
+    print(sx.len())
+    print("runs {runs} bad {bad}")

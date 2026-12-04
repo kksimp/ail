@@ -1,0 +1,51 @@
+## own.ref.2 through `any Trait` (#2075): an `any Trait` value can be of any
+## type the program implements the trait for, so it holds a `ref` when one of
+## those types does. The checker sees the whole program's impls.
+use ast
+
+## The first `impl` of trait `tr` whose type holds a `ref`, as an index into
+## `prog.impls` and `impl_info`.
+fn Checker.any_ref_impl(self, tr int, depth int) int?
+    for i in 0..impl_info.len()
+        if t := impl_info[i].tr
+            if t == tr and self.holds_ref(impl_info[i].target, depth + 1)
+                return i
+    none
+
+## Whether an `any` value of trait `tr` can hold a `ref` (own.ref.2).
+fn Checker.any_holds_ref(self, tr int, depth int) bool
+    if _ := self.any_ref_impl(tr, depth)
+        return true
+    false
+
+## The help for own.ref.2 when the `ref` in `t` is reached through `any Trait`:
+## it names the trait and the impl whose type holds the `ref`.
+@allow("expr.match.3") fn Checker.any_ref_help(self, t Ty, depth int) str?
+    if depth > 6
+        return none
+    match t
+        AnyOf(tr) =>
+            if i := self.any_ref_impl(tr, depth)
+                imp := prog.impls[i]
+                return "`any {prog.traits[tr].name}` can hold a `{imp.target.name}` (impl at line {imp.pos.line}), which holds a `ref`; pass plain data, or hold the shared state in a `Mutex`"
+            none
+        ListOf(x) => self.any_ref_help(x, depth + 1)
+        SetOf(x) => self.any_ref_help(x, depth + 1)
+        Opt(x) => self.any_ref_help(x, depth + 1)
+        Res(x, _) => self.any_ref_help(x, depth + 1)
+        MapOf(k, v) =>
+            if h := self.any_ref_help(k, depth + 1)
+                return h
+            self.any_ref_help(v, depth + 1)
+        Struct(i, _) =>
+            for f in field_types[i]
+                if h := self.any_ref_help(f, depth + 1)
+                    return h
+            none
+        Enum(i, _) =>
+            for vs in variant_types[i]
+                for f in vs
+                    if h := self.any_ref_help(f, depth + 1)
+                        return h
+            none
+        _ => none

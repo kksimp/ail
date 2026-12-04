@@ -123,7 +123,11 @@ come from `std.mem` (a pointer from C, or an arbitrary address) is not checked:
 that is what makes the access unsafe. *(ADR 0435)*
 
 **unsafe.ptr.6** — Reading or writing a block that `mem.free` released is a
-run-time trap, until `malloc` hands the same address out again. *(ADR 0435)*
+run-time trap, until `malloc` hands the same address out again. The native
+runtime keeps the addresses of the last 1,024 blocks freed reserved (their
+memory goes back to the system), so no other memory can take them meanwhile;
+an older block's addresses can be handed out again, and memory there is not
+checked against it. *(ADR 0435)*
 
 **unsafe.mem.1** — `std.mem` (`std.mem.1`) allocates memory from C's own
 allocator, so a block may be handed to C and freed there, or the reverse. Every

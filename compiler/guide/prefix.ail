@@ -1,0 +1,265 @@
+## The prefix verdict (ADR 1472): `ail check` on a program cut at a line end, in
+## process. The text is closed (a `todo` body where a block must open, a `_ => todo`
+## arm in each open `match`), checked as `ail check` checks a file, and each error is
+## sorted: one that later text can still settle is pending, the rest are errors.
+use ast
+use check
+use load
+use syntax
+
+## A diagnostic of the prefix, in the text's own lines and columns (1-based).
+pub struct Problem
+    pub rule str
+    pub line int
+    pub col int
+    pub message str
+    ## The first fix the diagnostic offers (`write x.len()`), if any.
+    pub fix str?
+
+pub struct Verdict
+    ## `ok` (the text checks as it stands, closed), `error` (an error that no later
+    ## text can remove) or `pending` (only errors that later text may settle).
+    pub status str
+    ## For `error`: the errors no later text removes.
+    pub errors List[Problem]
+    ## The diagnostics later text may settle, and why the verdict waits.
+    pub pending List[Problem]
+
+## Rules whose error only says "not written yet": a function, type or method declared
+## further down, the arms or methods still to come, an empty value typed by a later
+## line, a task waited further down.
+PENDING_RULES := ["trait.impl.3", "trait.decl.1", "type.coll.13", "err.use.2", "conc.task.5"]
+
+## The path the text is checked under: a file of its own, in no package.
+PREFIX_PATH := "/guide-prefix/prefix.ail"
+
+## Check `text` cut at a line end (a missing final newline is added). `std` is the
+## directory of the standard modules (`std/` next to the compiler).
+pub fn Guide.check_prefix(mut self, text str, std str) Verdict
+    body := if text.ends_with("\n") then text else "{text}\n"
+    lines := body.split("\n").len() - 1
+    next := self.follow(body)
+    open := open_blocks(body, next)
+    # A next line that starts with an operator continues the last one (lex.stmt.2), so
+    # what an `if` on it means is not settled yet.
+    goes_on := next.symbols.any(|x| LEADING.contains(x)) or next.words.any(|x| LEADING.contains(x))
+    if open.unfinished != ""
+        return Verdict(status: "pending", errors: [], pending: [Problem(
+            rule: "",
+            line: lines,
+            col: 1,
+            message: open.unfinished,
+            fix: none,
+        )])
+    first := diagnose("{body}{open.close}", std)
+    # A `main` usually comes last, and a module has none (mod.main.1): no verdict waits for it.
+    mut found := [p for p in first if p.line <= lines and p.rule != "mod.main.1"]
+    if found.any(|p| not pending_rule(p, body))
+        # The last line may be its block's value or a statement: an error counts
+        # only when a `todo` after it, ending every open block, leaves it too.
+        second := diagnose("{body}{open.close_value}", std)
+        found = [p for p in found if pending_rule(p, body) or second.any(|q| same(p, q))]
+    if open.close_body != "" and found.any(|p| p.line == lines and not pending_rule(p, body))
+        # The last line may open a block it doesn't need (`x else err`, then a body):
+        # an error on it counts only when a body under it leaves it too.
+        third := diagnose("{body}{open.close_body}", std)
+        found = [
+            p
+            for p in found if p.line < lines or pending_rule(p, body) or third.any(|q| same(p, q))
+        ]
+    # A body the closing put under the last line ends in a value; an `else` block
+    # that must not (err.else.4) is the closing's doing.
+    waits := |p Problem| pending_rule(
+        p,
+        body,
+    ) or p.line == lines and (goes_on and p.rule.starts_with("expr.if.") or open.body and p.rule == "err.else.4")
+    errors := [p for p in found if not waits(p)]
+    pending := [p for p in found if waits(p)]
+    status := if errors.len() > 0 then "error" elif pending.len() > 0 then "pending" else "ok"
+    Verdict(status: status, errors: errors, pending: pending)
+
+fn same(p Problem, q Problem) bool
+    q.rule == p.rule and q.line == p.line and q.col == p.col
+
+fn pending_rule(p Problem, text str) bool
+    if PENDING_RULES.contains(p.rule)
+        return true
+    if p.rule != "expr.name.1" and p.rule != "type.struct.6"
+        return false
+    # A plain name or type: a function or type the text declares further down. One the
+    # checker offers a fix for is a habit of another language (`len(x)`, `max(a, b)`).
+    if p.message.starts_with("unknown name") or p.message.starts_with("unknown type")
+        return p.fix == none
+    # A method or field of a type the text declares: its `impl`, `fn T.m` or the rest
+    # of its fields may come later.
+    if p.message.starts_with("`")
+        and (p.message.contains("` has no method") or p.message.contains("` has no field"))
+        name := p.message.slice(1).split("`")[0].split("[")[0]
+        for kw in [
+            "struct",
+            "enum",
+            "type",
+            "error struct",
+            "error enum",
+            "unique struct",
+            "unique enum",
+        ]
+            if text.starts_with("{kw} {name}")
+                or text.contains("\n{kw} {name}")
+                or text.contains("pub {kw} {name}")
+                return true
+    false
+
+## The errors of `text` checked as a file, in its own positions.
+fn diagnose(text str, std str) List[Problem]
+    mut over := Map[str, str]()
+    over[PREFIX_PATH] = text
+    loaded := load.load_with(PREFIX_PATH, std, over) else err
+        return [Problem(rule: "load", line: 1, col: 1, message: err.message, fix: none)]
+    mut shown := [load.shown_syntax(d) for d in loaded.diags]
+    if loaded.diags.len() == 0
+        shown = [
+            load.shown_check(d)
+            for d in check.analyze_effects(loaded.program, [], false).report.diags
+        ]
+    mut out := List[Problem]()
+    for d in shown
+        if d.warning
+            continue
+        at := load.locate(loaded.program.files, d.pos)
+        if at.0 != PREFIX_PATH
+            continue
+        out.push(Problem(
+            rule: d.rule,
+            line: at.1.line,
+            col: at.1.col,
+            message: d.message,
+            fix: d.fixes.first(),
+        ))
+    out
+
+## What closes a text cut at a line end.
+struct Closing
+    ## Why it can't be checked yet: a bracket or a statement still open; empty when it can.
+    unfinished str
+    ## The lines that close it: a body where one must open, an arm in each open `match`.
+    close str
+    ## The same with a `todo` ending each open block of statements.
+    close_value str
+    ## A body was put under the last line.
+    body bool
+    ## When the last line may open a block and need not: `close` with a body under it.
+    close_body str
+
+## A block the text leaves open: its body's indentation and what opened it.
+struct Open
+    indent int
+    ## `code` (statements), `match` (arms), `type` (fields, variants, methods) or `other`.
+    kind str
+
+fn open_blocks(text str, next Follow) Closing
+    lines := text.split("\n").len() - 1
+    if next.open
+        return Closing(
+            unfinished: "a string is still open",
+            close: "",
+            close_value: "",
+            body: false,
+            close_body: "",
+        )
+    if not next.dead and next.widths.len() == 0
+        return Closing(
+            unfinished: "a bracket or the last line is still open",
+            close: "",
+            close_value: "",
+            body: false,
+            close_body: "",
+        )
+    toks := [t for t in syntax.lex(text).tokens if t.pos.line <= lines]
+    mut stack := List[Open]()
+    for i in 0..toks.len()
+        match toks[i].tok
+            Indent =>
+                # The header is the logical line before this INDENT.
+                mut s := i - 1
+                while s > 0 and not is_break(toks[s - 1].tok)
+                    s -= 1
+                stack.push(Open(indent: stack.len() * 4 + 4, kind: header_kind(toks[s..i])))
+            Dedent => stack.pop()
+            _ => continue
+    # A header on the last line that needs its body: every width the next line may
+    # take is deeper than the blocks open now.
+    depth := stack.len()
+    mut needs := ""
+    mut last_kind := ""
+    if toks.len() > 0
+        mut s := toks.len() - 1
+        while s > 0 and not is_break(toks[s - 1].tok)
+            s -= 1
+        last_kind = header_kind(toks[s..toks.len() - 1])
+    if not next.dead and next.widths.all(|w| w > depth * 4)
+        needs = last_kind
+    mut optional := List[str]()
+    if needs == "" and last_kind == "code" and next.widths.contains(depth * 4 + 4)
+        optional.push("{" ".repeat(depth * 4 + 4)}todo")
+    mut close := List[str]()
+    mut value := List[str]()
+    if needs != ""
+        pad := " ".repeat(depth * 4 + 4)
+        match needs
+            "match" =>
+                close.push("{pad}_ => todo")
+                value.push("{pad}_ => todo")
+            "code" =>
+                close.push("{pad}todo")
+                value.push("{pad}todo")
+            _ => return Closing(
+                unfinished: "a block must open",
+                close: "",
+                close_value: "",
+                body: false,
+                close_body: "",
+            )
+    mut k := stack.len() - 1
+    while k >= 0
+        o := stack[k]
+        pad := " ".repeat(o.indent)
+        if o.kind == "match"
+            close.push("{pad}_ => todo")
+            value.push("{pad}_ => todo")
+        elif o.kind == "code"
+            value.push("{pad}todo")
+        k -= 1
+    Closing(
+        unfinished: "",
+        close: lines_text(close),
+        close_value: lines_text(value),
+        body: needs != "",
+        close_body: if optional.len() == 0 then "" else lines_text(optional.concat(close)),
+    )
+
+fn lines_text(xs List[str]) str
+    if xs.len() == 0 then "" else "{xs.join("\n")}\n"
+
+fn is_break(t syntax.Tok) bool
+    t == syntax.Tok.Newline or t == syntax.Tok.Indent or t == syntax.Tok.Dedent
+
+## What a block's header line opens.
+fn header_kind(header List[syntax.Token]) str
+    mut depth := 0
+    for t in header
+        match t.tok
+            Sym(s) =>
+                if s == "(" or s == "[" or s == "\{"
+                    depth += 1
+                elif s == ")" or s == "]" or s == "}"
+                    depth -= 1
+            Kw(w) =>
+                if depth == 0 and w == "match"
+                    return "match"
+                if depth == 0 and (w == "struct" or w == "enum" or w == "trait" or w == "impl")
+                    return "type"
+                if depth == 0 and w == "select"
+                    return "other"
+            _ => continue
+    "code"

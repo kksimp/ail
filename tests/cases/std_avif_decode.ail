@@ -1,0 +1,43 @@
+## std.avif.10-12: `avif.decode` turns AVIF files into RGBA. The files in tests/data/avif/ were written by libavif
+## (through Pillow and avifenc) and FFmpeg; the expected output is libavif's own decoder (avifdec, its reference
+## conversion with no libyuv) on the same files, summed and hashed by tools/avif/rgba_golden.py, never by this code.
+use std.image.avif
+
+fn show(name str)
+    data := fs.read_bytes("tests/data/avif/{name}.avif") else b""
+    img := avif.decode(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    mut sums := [0, 0, 0, 0]
+    mut h := 0
+    mut i := 0
+    while i < img.pixels.len()
+        v := img.pixels[i].to_int()
+        sums[i % 4] += v
+        h = (h * 31 + v) % 2147483647
+        i += 1
+    print("{name} {img.width}x{img.height} | {sums[0]} {sums[1]} {sums[2]} {sums[3]} | {h}")
+
+fn main()
+    for name in [
+        "ff10",
+        "ff12",
+        "ff2020",
+        "ff240",
+        "ff709",
+        "fffcc",
+        "ffgbr",
+        "gray",
+        "grid",
+        "grid_alpha",
+        "lim420",
+        "odd420",
+        "prem",
+        "rgb420",
+        "rgb444",
+        "rgba",
+        "rgba10",
+    ]
+        show(name)
+    # Not an AVIF file, and a file with no AV1 decoder input.
+    show("missing")
