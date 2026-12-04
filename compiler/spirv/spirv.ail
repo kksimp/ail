@@ -1,0 +1,853 @@
+## SPIR-V for an offloaded parallel comprehension (ADR 1496, std.gpu.60): the kernel of compiler/msl, for the same
+## function and loop variable, as a SPIR-V 1.3 compute module a Vulkan device runs (AMD, NVIDIA and Intel on Windows
+## and Linux). Pure words out, no side effects, so it is tested without a GPU. The buffers and their order are those
+## of the MSL kernel (`msl.KParam`): each list or `bytes` argument is a storage buffer at set 0, binding k; the scalars,
+## the lengths and the thread count follow as 64-bit words of one more storage buffer (a `float` scalar in the low 32
+## bits as `f32`), so the runtime binds the same arguments on both hosts. `int` is a 64-bit integer (the device needs
+## `shaderInt64`), `float` single precision, and every float add, subtract, multiply and divide is `NoContraction`
+## (`fp contract(off)` of the MSL). Where the subset of this emitter is smaller than the MSL one (sized integers,
+## a float `%`), there is no module and the loop stays on the CPU off macOS.
+use ast
+use msl
+
+## The marker of a SPIR-V module appended to the MSL source as a comment line, then the module's words as 8 hex
+## digits each, little-endian words in order (std.gpu.60).
+pub MARK := "// spirv:"
+## The marker of the reason there is no module, so the Vulkan host can say why it declines (`AIL_PAR_LOG`).
+pub NONE := "// spirv-none: "
+
+## Threads of a workgroup, and the workgroups of one row of a dispatch: the thread number is `x + y * 2097152` of the
+## global invocation id.
+pub LOCAL := 64
+pub ROW_THREADS := 2097152
+
+## A value: its id and its AIL type (`int`, `float`, `bool`).
+struct Val
+    id int
+    ty str
+
+## The module under construction and the function's emitter.
+struct Em
+    var str
+    env Map[str, str]
+    params List[msl.KParam]
+    why str
+    next int
+    types Map[str, int]
+    consts Map[str, int]
+    head List[int]
+    decor List[int]
+    globals List[int]
+    vars List[int]
+    code List[int]
+    ## local name -> its Function variable
+    locals Map[str, int]
+    ## buffer name -> (variable id, binding)
+    bufs Map[str, int]
+    ## scalar or `NAME_len` name -> its loaded value
+    scalars Map[str, int]
+    ## the loop merge and continue labels of the enclosing loops
+    merges List[int]
+    conts List[int]
+    glsl int
+    gid int
+    idx int
+
+fn Em.reject(mut self, why str) Val
+    if self.why.is_empty()
+        self.why = why
+    Val(id: 0, ty: "int")
+
+fn Em.id(mut self) int
+    self.next += 1
+    self.next
+
+## One instruction: the opcode and its operand words.
+fn put(mut out List[int], op int, args List[int])
+    out.push((args.len() + 1).shl(16).bit_or(op))
+    for a in args
+        out.push(a)
+
+## A literal string as words: UTF-8 bytes, nul-terminated, padded to a word.
+fn text_words(s str) List[int]
+    b := s.to_bytes()
+    mut out := List[int]()
+    mut i := 0
+    while i <= b.len()
+        mut w := 0
+        for k in 0..4
+            if i + k < b.len()
+                w = w.bit_or(b[i + k].to_int().shl(8 * k))
+        out.push(w)
+        i += 4
+    out
+
+## The id of the type `key` (`void`, `bool`, `i64`, `u64`, `u32`, `f32`, `v3u32`), made once.
+fn Em.ty(mut self, key str) int
+    if t := self.types.get(key)
+        return t
+    t := self.id()
+    match key
+        "void" => put(mut self.globals, 19, [t])
+        "bool" => put(mut self.globals, 20, [t])
+        "i64" => put(mut self.globals, 21, [t, 64, 1])
+        "u64" => put(mut self.globals, 21, [t, 64, 0])
+        "u32" => put(mut self.globals, 21, [t, 32, 0])
+        "f32" => put(mut self.globals, 22, [t, 32])
+        _ => put(mut self.globals, 23, [t, self.ty("u32"), 3])
+    self.types[key] = t
+    t
+
+## The pointer type to `key` in the storage class `sc` (1 Input, 7 Function, 12 StorageBuffer).
+fn Em.ptr(mut self, sc int, inner int) int
+    key := "p{sc}_{inner}"
+    if t := self.types.get(key)
+        return t
+    t := self.id()
+    put(mut self.globals, 32, [t, sc, inner])
+    self.types[key] = t
+    t
+
+## The SPIR-V type of an AIL scalar type of the subset, or 0.
+fn Em.ty_of(mut self, ty str) int
+    match ty
+        "int" => self.ty("i64")
+        "i64" => self.ty("i64")
+        "float" => self.ty("f32")
+        "f32" => self.ty("f32")
+        "bool" => self.ty("bool")
+        _ => 0
+
+## The subset's name for an AIL type: `int`, `float` or `bool`, or "".
+fn kind_of(ty str) str
+    match ty
+        "int" => "int"
+        "i64" => "int"
+        "float" => "float"
+        "f32" => "float"
+        "bool" => "bool"
+        _ => ""
+
+fn Em.konst(mut self, key str, ty int, words List[int]) int
+    if c := self.consts.get(key)
+        return c
+    c := self.id()
+    mut args := [ty, c]
+    for w in words
+        args.push(w)
+    put(mut self.globals, 43, args)
+    self.consts[key] = c
+    c
+
+fn Em.ci64(mut self, v int) int
+    self.konst("i{v}", self.ty("i64"), [v.bit_and(4294967295), v.shr(32).bit_and(4294967295)])
+
+fn Em.cu64(mut self, v int) int
+    self.konst("U{v}", self.ty("u64"), [v.bit_and(4294967295), v.shr(32).bit_and(4294967295)])
+
+fn Em.cu32(mut self, v int) int
+    self.konst("u{v}", self.ty("u32"), [v.bit_and(4294967295)])
+
+fn Em.cf32(mut self, x float) int
+    mut l := List[u8]()
+    l.push_f32_le(x)
+    bits := bytes.from_list(l).u32_le(0)
+    self.konst("f{bits}", self.ty("f32"), [bits])
+
+fn Em.cbool(mut self, b bool) int
+    key := if b then "T" else "F"
+    if c := self.consts.get(key)
+        return c
+    c := self.id()
+    put(mut self.globals, if b then 41 else 42, [self.ty("bool"), c])
+    self.consts[key] = c
+    c
+
+## An instruction with a result: `op` of type `ty` over `args`; the result id.
+fn Em.r(mut self, op int, ty int, args List[int]) int
+    v := self.id()
+    mut all := [ty, v]
+    for a in args
+        all.push(a)
+    put(mut self.code, op, all)
+    v
+
+## A float arithmetic result, decorated `NoContraction` so no fused multiply-add changes a bit.
+fn Em.fr(mut self, op int, a int, b int) int
+    v := self.r(op, self.ty("f32"), [a, b])
+    put(mut self.decor, 71, [v, 42])
+    v
+
+fn Em.ext(mut self, ty int, inst int, args List[int]) int
+    mut all := [self.glsl, inst]
+    for a in args
+        all.push(a)
+    self.r(12, ty, all)
+
+fn Em.label(mut self, l int)
+    put(mut self.code, 248, [l])
+
+fn Em.branch(mut self, l int)
+    put(mut self.code, 249, [l])
+
+fn Em.local_var(mut self, ty int) int
+    v := self.id()
+    put(mut self.vars, 59, [self.ptr(7, ty), v, 7])
+    v
+
+fn Em.load(mut self, ty int, p int) int
+    self.r(61, ty, [p])
+
+fn Em.store(mut self, p int, v int)
+    put(mut self.code, 62, [p, v])
+
+## An `int` as a `u32` (an index into a buffer).
+fn Em.to_u32(mut self, v int) int
+    self.r(113, self.ty("u32"), [v])
+
+## A `u32` as an `int`, zero-extended.
+fn Em.from_u32(mut self, v int) int
+    self.r(124, self.ty("i64"), [self.r(113, self.ty("u64"), [v])])
+
+## The pointer to element `i` (an `int`) of the buffer `name`, whose elements are `elem`.
+fn Em.elem_ptr(mut self, name str, elem int, i int) int
+    self.r(65, self.ptr(12, elem), [self.bufs[name], self.ci64(0), self.to_u32(i)])
+
+## ---- expressions
+
+fn Em.expr(mut self, e ast.Expr) Val
+    match e
+        Int(v, _) =>
+            n := v.to_int() else return self.reject("an integer literal out of range")
+            Val(id: self.ci64(n), ty: "int")
+        Float(v, _) =>
+            t := "{v}"
+            if t.contains("inf") or t.contains("nan")
+                return self.reject("a float literal that is not finite")
+            Val(id: self.cf32(v), ty: "float")
+        Bool(b, _) => Val(id: self.cbool(b), ty: "bool")
+        Name(n, _) => self.name_expr(n)
+        Index(recv, idx, _) => self.index_expr(recv, idx)
+        Unary(op, x, _) => self.unary_expr(op, x)
+        Binary(op, l, r, _) => self.binary_expr(op, l, r)
+        Method(recv, name, _, args) => self.method_expr(recv, name, args)
+        Member(recv, field, _) =>
+            match recv
+                Name(p, _) => self.name_expr("{p}_{field}")
+                _ => self.reject("a field of something that is not a struct argument")
+        _ => self.reject("an expression the SPIR-V subset does not have")
+
+fn Em.name_expr(mut self, n str) Val
+    if n == self.var
+        return Val(id: self.idx, ty: "int")
+    ty := kind_of(self.env.get(n) else "")
+    if ty.is_empty()
+        return self.reject("`{n}` has a type the SPIR-V subset does not have")
+    if v := self.locals.get(n)
+        return Val(id: self.load(self.ty_of(ty), v), ty: ty)
+    if s := self.scalars.get(n)
+        return Val(id: s, ty: ty)
+    self.reject("`{n}` is not an argument of the kernel")
+
+fn Em.index_expr(mut self, recv ast.Expr, idx ast.Expr) Val
+    match recv
+        Name(n, _) =>
+            if not self.bufs.contains(n) or self.locals.contains(n)
+                return self.reject("an index of something that is not a list argument")
+            el := kind_of(msl_elem(self.env.get(n) else ""))
+            if el != "int" and el != "float"
+                return self.reject("a list of a type the SPIR-V subset does not have")
+            i := self.expr(idx)
+            if i.ty != "int"
+                return self.reject("an index that is not an `int`")
+            t := self.ty_of(el)
+            Val(id: self.load(t, self.elem_ptr(n, t, i.id)), ty: el)
+        _ => self.reject("an index of something that is not a list argument")
+
+## 1 for `and`, 2 for `or`, 0 for any other operator.
+fn logic_of(op ast.BinOp) int
+    match op
+        And => 1
+        Or => 2
+        Add | Sub | Mul | Div | Rem | Eq | Ne | Lt | Le | Gt | Ge => 0
+
+## The name `e` is, or "".
+fn name_of(e ast.Expr) str
+    match e
+        Name(n, _) => n
+        _ => ""
+
+## The element type of `List[T]`, or "".
+fn msl_elem(ty str) str
+    if ty.starts_with("List[") and ty.ends_with("]")
+        return ty.slice(5, ty.len() - 1)
+    ""
+
+fn Em.unary_expr(mut self, op ast.UnOp, x ast.Expr) Val
+    v := self.expr(x)
+    match op
+        Neg =>
+            if v.ty == "int"
+                return Val(id: self.r(126, self.ty("i64"), [v.id]), ty: "int")
+            if v.ty == "float"
+                return Val(id: self.r(127, self.ty("f32"), [v.id]), ty: "float")
+            self.reject("`-` of a `{v.ty}`")
+        Not =>
+            if v.ty != "bool"
+                return self.reject("`not` of a `{v.ty}`")
+            Val(id: self.r(168, self.ty("bool"), [v.id]), ty: "bool")
+        Spawn => self.reject("`spawn`")
+
+## `l and r` / `l or r`, with `r` evaluated only when it decides, as in the MSL (a guard such as `i < n and xs[i] > 0`
+## keeps its read inside the list).
+fn Em.short_circuit(mut self, is_and bool, l ast.Expr, r ast.Expr) Val
+    a := self.expr(l)
+    if a.ty != "bool"
+        return self.reject("`and`/`or` of a `{a.ty}`")
+    tb := self.ty("bool")
+    res := self.local_var(tb)
+    self.store(res, a.id)
+    rhs := self.id()
+    merge := self.id()
+    put(mut self.code, 247, [merge, 0])
+    put(mut self.code, 250, if is_and then [a.id, rhs, merge] else [a.id, merge, rhs])
+    self.label(rhs)
+    b := self.expr(r)
+    if b.ty != "bool"
+        return self.reject("`and`/`or` of a `{b.ty}`")
+    self.store(res, b.id)
+    self.branch(merge)
+    self.label(merge)
+    Val(id: self.load(tb, res), ty: "bool")
+
+fn Em.binary_expr(mut self, op ast.BinOp, l ast.Expr, r ast.Expr) Val
+    lg := logic_of(op)
+    if lg != 0
+        return self.short_circuit(lg == 1, l, r)
+    a := self.expr(l)
+    b := self.expr(r)
+    if a.ty != b.ty
+        return self.reject("operands of two types, `{a.ty}` and `{b.ty}`")
+    tb := self.ty("bool")
+    if a.ty == "int"
+        ti := self.ty("i64")
+        match op
+            Add => return Val(id: self.r(128, ti, [a.id, b.id]), ty: "int")
+            Sub => return Val(id: self.r(130, ti, [a.id, b.id]), ty: "int")
+            Mul => return Val(id: self.r(132, ti, [a.id, b.id]), ty: "int")
+            Div => return Val(id: self.r(135, ti, [a.id, b.id]), ty: "int")
+            Rem => return Val(id: self.r(138, ti, [a.id, b.id]), ty: "int")
+            Eq => return Val(id: self.r(170, tb, [a.id, b.id]), ty: "bool")
+            Ne => return Val(id: self.r(171, tb, [a.id, b.id]), ty: "bool")
+            Lt => return Val(id: self.r(177, tb, [a.id, b.id]), ty: "bool")
+            Le => return Val(id: self.r(179, tb, [a.id, b.id]), ty: "bool")
+            Gt => return Val(id: self.r(173, tb, [a.id, b.id]), ty: "bool")
+            Ge => return Val(id: self.r(175, tb, [a.id, b.id]), ty: "bool")
+            _ => return self.reject("an operator on `int`")
+    if a.ty == "float"
+        match op
+            Add => return Val(id: self.fr(129, a.id, b.id), ty: "float")
+            Sub => return Val(id: self.fr(131, a.id, b.id), ty: "float")
+            Mul => return Val(id: self.fr(133, a.id, b.id), ty: "float")
+            Div => return Val(id: self.fr(136, a.id, b.id), ty: "float")
+            Eq => return Val(id: self.r(180, tb, [a.id, b.id]), ty: "bool")
+            Ne => return Val(id: self.r(183, tb, [a.id, b.id]), ty: "bool")
+            Lt => return Val(id: self.r(184, tb, [a.id, b.id]), ty: "bool")
+            Le => return Val(id: self.r(188, tb, [a.id, b.id]), ty: "bool")
+            Gt => return Val(id: self.r(186, tb, [a.id, b.id]), ty: "bool")
+            Ge => return Val(id: self.r(190, tb, [a.id, b.id]), ty: "bool")
+            _ => return self.reject("`%` or another operator on `float`")
+    if a.ty == "bool"
+        match op
+            Eq => return Val(id: self.r(164, tb, [a.id, b.id]), ty: "bool")
+            Ne => return Val(id: self.r(165, tb, [a.id, b.id]), ty: "bool")
+            _ => return self.reject("an operator on `bool`")
+    self.reject("an operator on `{a.ty}`")
+
+## Byte `at` (an `int`) of the `bytes` buffer `name`, as an `int` 0 to 255; the buffer is read as 32-bit words.
+fn Em.byte_at(mut self, name str, at int) int
+    tu := self.ty("u32")
+    ti := self.ty("i64")
+    word := self.r(195, ti, [at, self.ci64(2)])
+    w := self.load(tu, self.elem_ptr(name, tu, word))
+    sh := self.to_u32(self.r(132, ti, [self.r(199, ti, [at, self.ci64(3)]), self.ci64(8)]))
+    b := self.r(199, tu, [self.r(194, tu, [w, sh]), self.cu32(255)])
+    self.from_u32(b)
+
+## The little-endian unsigned number of `k` bytes from `at` (an `int`).
+fn Em.bytes_le(mut self, name str, at int, k int) int
+    ti := self.ty("i64")
+    mut v := self.byte_at(name, at)
+    for j in 1..k
+        b := self.byte_at(name, self.r(128, ti, [at, self.ci64(j)]))
+        v = self.r(197, ti, [v, self.r(196, ti, [b, self.ci64(8 * j)])])
+    v
+
+fn Em.bytes_method(mut self, bn str, name str, args List[ast.Arg]) Val
+    if args.len() != 1
+        return self.reject("the method `{name}` on bytes")
+    at := self.expr(args[0].value)
+    if at.ty != "int"
+        return self.reject("a byte index that is not an `int`")
+    ti := self.ty("i64")
+    match name
+        "u8" => Val(id: self.byte_at(bn, at.id), ty: "int")
+        "u16_le" => Val(id: self.bytes_le(bn, at.id, 2), ty: "int")
+        "u32_le" => Val(id: self.bytes_le(bn, at.id, 4), ty: "int")
+        "i32_le" =>
+            u := self.bytes_le(bn, at.id, 4)
+            Val(
+                id: self.r(195, ti, [self.r(196, ti, [u, self.ci64(32)]), self.ci64(32)]),
+                ty: "int",
+            )
+        "i64_le" => Val(id: self.bytes_le(bn, at.id, 8), ty: "int")
+        _ => self.reject("the method `{name}` on bytes")
+
+fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Val
+    rn := name_of(recv)
+    if name == "len" and args.is_empty()
+        if s := self.scalars.get("{rn}_len")
+            return Val(id: s, ty: "int")
+        return self.reject("`len` of something that is not a list argument")
+    if rn != "" and (self.env.get(rn) else "") == "bytes" and not self.locals.contains(rn)
+        return self.bytes_method(rn, name, args)
+    x := self.expr(recv)
+    mut vals := List[Val]()
+    for a in args
+        vals.push(self.expr(a.value))
+    one := vals.len() == 1 and vals[0].ty == x.ty
+    ti := self.ty("i64")
+    tf := self.ty("f32")
+    int1 := x.ty == "int" and vals.len() == 1 and vals[0].ty == "int"
+    match name
+        "shr" =>
+            if int1
+                return Val(id: self.r(195, ti, [x.id, vals[0].id]), ty: "int")
+        "shl" =>
+            if int1
+                return Val(id: self.r(196, ti, [x.id, vals[0].id]), ty: "int")
+        "bit_and" =>
+            if int1
+                return Val(id: self.r(199, ti, [x.id, vals[0].id]), ty: "int")
+        "bit_or" =>
+            if int1
+                return Val(id: self.r(197, ti, [x.id, vals[0].id]), ty: "int")
+        "bit_xor" =>
+            if int1
+                return Val(id: self.r(198, ti, [x.id, vals[0].id]), ty: "int")
+        "wrapping_add" =>
+            if int1
+                return Val(id: self.r(128, ti, [x.id, vals[0].id]), ty: "int")
+        "wrapping_sub" =>
+            if int1
+                return Val(id: self.r(130, ti, [x.id, vals[0].id]), ty: "int")
+        "wrapping_mul" =>
+            if int1
+                return Val(id: self.r(132, ti, [x.id, vals[0].id]), ty: "int")
+        "abs" =>
+            if vals.is_empty() and x.ty == "int"
+                return Val(id: self.ext(ti, 5, [x.id]), ty: "int")
+            if vals.is_empty() and x.ty == "float"
+                return Val(id: self.ext(tf, 4, [x.id]), ty: "float")
+        "min" =>
+            if one and x.ty == "int"
+                return Val(id: self.ext(ti, 39, [x.id, vals[0].id]), ty: "int")
+            if one and x.ty == "float"
+                return Val(id: self.ext(tf, 37, [x.id, vals[0].id]), ty: "float")
+        "max" =>
+            if one and x.ty == "int"
+                return Val(id: self.ext(ti, 42, [x.id, vals[0].id]), ty: "int")
+            if one and x.ty == "float"
+                return Val(id: self.ext(tf, 40, [x.id, vals[0].id]), ty: "float")
+        "sqrt" =>
+            if vals.is_empty() and x.ty == "float"
+                return Val(id: self.ext(tf, 31, [x.id]), ty: "float")
+        "to_float" =>
+            if vals.is_empty() and x.ty == "int"
+                return Val(id: self.r(111, tf, [x.id]), ty: "float")
+            if vals.is_empty() and x.ty == "float"
+                return x
+        "to_f32" =>
+            if vals.is_empty() and x.ty == "int"
+                return Val(id: self.r(111, tf, [x.id]), ty: "float")
+            if vals.is_empty() and x.ty == "float"
+                return x
+        "to_int" =>
+            if vals.is_empty() and x.ty == "float"
+                return Val(id: self.r(110, ti, [x.id]), ty: "int")
+            if vals.is_empty() and x.ty == "int"
+                return x
+        _ => return self.reject("the method `{name}`")
+    self.reject("the method `{name}` on a `{x.ty}`")
+
+## ---- statements
+
+## Starts a block nobody branches to, after a `break` or `continue`, so the statements after it have a block.
+fn Em.dead(mut self)
+    self.label(self.id())
+
+fn Em.block(mut self, body List[ast.Stmt])
+    saved := self.locals
+    saved_env := self.env
+    for s in body
+        self.stmt(s)
+    self.locals = saved
+    self.env = saved_env
+
+fn Em.stmt(mut self, s ast.Stmt)
+    match s
+        Let(name, _, _, value, otherwise) =>
+            if otherwise != none
+                self.reject("a `let` with `else`")
+                return
+            v := self.expr(value)
+            t := self.ty_of(v.ty)
+            if t == 0
+                self.reject("a value of the type `{v.ty}`")
+                return
+            p := self.local_var(t)
+            self.store(p, v.id)
+            self.env[name] = v.ty
+            self.locals[name] = p
+        Assign(target, op, value, _) => self.assign(target, op, value)
+        While(cond, body, _) => self.loop_stmt(cond, body, "", none, none)
+        For(is_par, var, _, _, iter, body, _) =>
+            if is_par
+                self.reject("a `par for` inside the kernel")
+                return
+            match iter
+                Range(lo, hi, inclusive, pos) =>
+                    h := hi else
+                        self.reject("an open range")
+                        return
+                    l := lo else ast.Expr.Int(value: "0", pos: pos)
+                    self.for_range(var, l, h, inclusive, body)
+                _ => self.reject("a `for` over something that is not a range")
+        Break(_, target) =>
+            if target != none or self.merges.is_empty()
+                self.reject("a labeled `break`")
+                return
+            self.branch(self.merges[self.merges.len() - 1])
+            self.dead()
+        Continue(_, target) =>
+            if target != none or self.conts.is_empty()
+                self.reject("a labeled `continue`")
+                return
+            self.branch(self.conts[self.conts.len() - 1])
+            self.dead()
+        Eval(e) =>
+            match e
+                If(branches, els, _, _) => self.if_stmt(branches, 0, els)
+                _ => self.reject("an expression statement")
+        _ => self.reject("a statement the SPIR-V subset does not have")
+
+fn Em.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr)
+    match target
+        Name(n, pos) =>
+            p := self.locals.get(n) else
+                self.reject("an assignment to `{n}`, which is not declared in the body")
+                return
+            mut v := self.expr(value)
+            if o := op
+                v = self.combine(o, ast.Expr.Name(name: n, pos: pos), value)
+            if v.ty != kind_of(self.env[n])
+                self.reject("an assignment of `{v.ty}` to a `{self.env[n]}`")
+                return
+            self.store(p, v.id)
+        Index(recv, idx, _) =>
+            match recv
+                Name(n, _) =>
+                    if not self.bufs.contains(n)
+                        self.reject("an assignment to something that is not a list argument")
+                        return
+                    match idx
+                        Name(i, _) =>
+                            if i != self.var
+                                self.reject("a write to `{n}` at an index other than the loop variable")
+                                return
+                        _ =>
+                            self.reject("a write to `{n}` at an index other than the loop variable")
+                            return
+                    el := kind_of(msl_elem(self.env.get(n) else ""))
+                    mut v := self.expr(value)
+                    if o := op
+                        v = self.combine(o, target, value)
+                    if v.ty != el
+                        self.reject("an assignment of `{v.ty}` to a `{el}`")
+                        return
+                    self.store(self.elem_ptr(n, self.ty_of(el), self.idx), v.id)
+                _ => self.reject("an assignment to something that is not a list argument")
+        _ => self.reject("an assignment target the SPIR-V subset does not have")
+
+## `target op value` for `target op= value`.
+fn Em.combine(mut self, op ast.BinOp, target ast.Expr, value ast.Expr) Val
+    self.binary_expr(op, target, value)
+
+## A loop: `cond` tested before each pass, `body`, and for a counted loop the step of `var`.
+fn Em.loop_stmt(mut self, cond ast.Expr, body List[ast.Stmt], var str, cell int?, step bool?)
+    header := self.id()
+    test := self.id()
+    inner := self.id()
+    cont := self.id()
+    merge := self.id()
+    self.branch(header)
+    self.label(header)
+    put(mut self.code, 246, [merge, cont, 0])
+    self.branch(test)
+    self.label(test)
+    c := self.expr(cond)
+    if c.ty != "bool"
+        self.reject("a loop condition that is not a `bool`")
+        return
+    put(mut self.code, 250, [c.id, inner, merge])
+    self.label(inner)
+    self.merges.push(merge)
+    self.conts.push(cont)
+    self.block(body)
+    self.merges.pop()
+    self.conts.pop()
+    self.branch(cont)
+    self.label(cont)
+    if p := cell
+        ti := self.ty("i64")
+        self.store(p, self.r(128, ti, [self.load(ti, p), self.ci64(1)]))
+    self.branch(header)
+    self.label(merge)
+
+## `for var in lo..hi` (or `..=`): `hi` is read before each pass, as the MSL `for` does.
+fn Em.for_range(mut self, var str, lo ast.Expr, hi ast.Expr, inclusive bool, body List[ast.Stmt])
+    l := self.expr(lo)
+    if l.ty != "int"
+        self.reject("a range that is not of integers")
+        return
+    ti := self.ty("i64")
+    p := self.local_var(ti)
+    self.store(p, l.id)
+    saved := self.locals
+    saved_env := self.env
+    self.locals[var] = p
+    self.env[var] = "int"
+    pos := ast.expr_start(hi)
+    cond := ast.Expr.Binary(
+        op: if inclusive then ast.BinOp.Le else ast.BinOp.Lt,
+        lhs: ast.Expr.Name(name: var, pos: pos),
+        rhs: hi,
+        pos: pos,
+    )
+    self.loop_stmt(cond, body, var, p, true)
+    self.locals = saved
+    self.env = saved_env
+
+## `if c1 ... elif c2 ... else ...` from branch `k`: a selection whose else block holds the rest.
+fn Em.if_stmt(mut self, branches List[ast.Branch], k int, els List[ast.Stmt]?)
+    match branches[k].cond
+        Test(ce) =>
+            c := self.expr(ce)
+            if c.ty != "bool"
+                self.reject("an `if` condition that is not a `bool`")
+                return
+            then_l := self.id()
+            else_l := self.id()
+            merge := self.id()
+            put(mut self.code, 247, [merge, 0])
+            put(mut self.code, 250, [c.id, then_l, else_l])
+            self.label(then_l)
+            self.block(branches[k].body)
+            self.branch(merge)
+            self.label(else_l)
+            if k + 1 < branches.len()
+                self.if_stmt(branches, k + 1, els)
+            elif e := els
+                self.block(e)
+            self.branch(merge)
+            self.label(merge)
+        Bind(_, _, _) => self.reject("an `if` that binds a name")
+
+## ---- the module
+
+fn new_em(var str, env Map[str, str], params List[msl.KParam]) Em
+    Em(
+        var: var,
+        env: env,
+        params: params,
+        why: "",
+        next: 0,
+        types: Map[str, int](),
+        consts: Map[str, int](),
+        head: [],
+        decor: [],
+        globals: [],
+        vars: [],
+        code: [],
+        locals: Map[str, int](),
+        bufs: Map[str, int](),
+        scalars: Map[str, int](),
+        merges: [],
+        conts: [],
+        glsl: 0,
+        gid: 0,
+        idx: 0,
+    )
+
+## The storage buffer `name` at `binding`, of elements of type `elem` (`stride` bytes), read-only unless `writes`.
+fn Em.buffer(mut self, name str, binding int, elem int, stride int, writes bool) int
+    arr := self.id()
+    put(mut self.globals, 29, [arr, elem])
+    put(mut self.decor, 71, [arr, 6, stride])
+    st := self.id()
+    put(mut self.globals, 30, [st, arr])
+    put(mut self.decor, 71, [st, 2])
+    put(mut self.decor, 72, [st, 0, 35, 0])
+    if not writes
+        put(mut self.decor, 72, [st, 0, 24])
+    v := self.id()
+    put(mut self.globals, 59, [self.ptr(12, st), v, 12])
+    put(mut self.decor, 71, [v, 34, 0])
+    put(mut self.decor, 71, [v, 33, binding])
+    self.bufs[name] = v
+    v
+
+## The kernel's environment as `msl.kernel_decls` builds it: each parameter's type, a struct's scalar fields as
+## `p_field`, and `_out` the result list.
+fn kernel_env(f ast.FnDecl, var str, decls Map[str, Map[str, str]]) Map[str, str]
+    mut env := Map[str, str]()
+    for p in f.params
+        t := msl.type_name(p.ty)
+        if p.name == var
+            continue
+        if fields := decls.get(t)
+            env[p.name] = "struct:{t}"
+            for k in fields.keys()
+                env["{p.name}_{k}"] = fields[k]
+        else
+            env[p.name] = t
+    if ret := f.ret
+        env["_out"] = "List[{msl.type_name(ret)}]"
+    env
+
+## The SPIR-V words of the kernel of `f` for `[f(.., var, ..) par for var in 0..n]`, whose MSL kernel `k` gives the
+## arguments in order; or the reason there are none (an empty list and `why`).
+pub fn kernel_words(
+    k msl.Kernel,
+    f ast.FnDecl,
+    var str,
+    decls Map[str, Map[str, str]],
+)(List[int], str)
+    if not k.ok
+        return (List[int](), k.why)
+    body := f.body else return (List[int](), "the function has no body")
+    if body.is_empty()
+        return (List[int](), "the function has no body")
+    mut em := new_em(var, kernel_env(f, var, decls), k.params)
+    em.glsl = em.id()
+    tv3 := em.ty("v3u32")
+    em.gid = em.id()
+    put(mut em.globals, 59, [em.ptr(1, tv3), em.gid, 1])
+    put(mut em.decor, 71, [em.gid, 11, 28])
+    # The buffers in the MSL kernel's order, then the words of the scalars, lengths and thread count.
+    mut nb := 0
+    mut words := List[msl.KParam]()
+    for p in k.params
+        if p.kind == "in" or p.kind == "out"
+            el := kind_of(p.ty)
+            if el != "int" and el != "float"
+                return (List[int](), "a list of `{p.ty}`, which the SPIR-V kernel does not take")
+            t := em.ty_of(el)
+            em.buffer(p.name, nb, t, if el == "int" then 8 else 4, p.kind == "out")
+            nb += 1
+        elif p.kind == "bytes"
+            em.buffer(p.name, nb, em.ty("u32"), 4, false)
+            nb += 1
+        elif p.kind == "scalar" or p.kind == "len"
+            if kind_of(p.ty) != "int" and kind_of(p.ty) != "float"
+                return (List[int](), "a scalar of `{p.ty}`, which the SPIR-V kernel does not take")
+            words.push(p)
+        else
+            return (List[int](), "an argument of the kind `{p.kind}`, which the SPIR-V kernel does not take")
+    em.buffer("#args", nb, em.ty("i64"), 8, false)
+    tvoid := em.ty("void")
+    tfn := em.id()
+    put(mut em.globals, 33, [tfn, tvoid])
+    main := em.id()
+    entry := em.id()
+    put(mut em.code, 54, [tvoid, main, 0, tfn])
+    em.label(entry)
+    # From here the code goes after the function's variables (`em.vars`), which must open the entry block.
+    em.code = []
+    ti := em.ty("i64")
+    tu := em.ty("u32")
+    g := em.load(tv3, em.gid)
+    gx := em.from_u32(em.r(81, tu, [g, 0]))
+    gy := em.from_u32(em.r(81, tu, [g, 1]))
+    em.idx = em.r(128, ti, [gx, em.r(132, ti, [gy, em.ci64(ROW_THREADS)])])
+    for i in 0..words.len()
+        p := words[i]
+        w := em.load(ti, em.elem_ptr("#args", ti, em.ci64(i)))
+        name := if p.kind == "len" then "{p.name}_len" else p.name
+        if kind_of(p.ty) == "float"
+            em.scalars[name] = em.r(124, em.ty("f32"), [em.r(113, tu, [w])])
+        else
+            em.scalars[name] = w
+    n := em.load(ti, em.elem_ptr("#args", ti, em.ci64(words.len())))
+    inside := em.r(177, em.ty("bool"), [em.idx, n])
+    run := em.id()
+    done := em.id()
+    put(mut em.code, 247, [done, 0])
+    put(mut em.code, 250, [inside, run, done])
+    em.label(run)
+    # The function's own statements stay in scope for its value.
+    for st in body[0..body.len() - 1]
+        em.stmt(st)
+    match body[body.len() - 1]
+        Eval(e) =>
+            v := em.expr(e)
+            ret := kind_of(msl.type_name(f.ret else return (List[int](), "the function has no result")))
+            if v.ty != ret
+                em.reject("a result of the type `{v.ty}`")
+            elif em.bufs.contains("_out")
+                em.store(em.elem_ptr("_out", em.ty_of(ret), em.idx), v.id)
+            else
+                em.reject("no result buffer")
+        _ => em.reject("a function that does not end in its value")
+    em.branch(done)
+    em.label(done)
+    put(mut em.code, 253, [])
+    put(mut em.code, 56, [])
+    if not em.why.is_empty()
+        return (List[int](), em.why)
+    mut out := [119734787, 66304, 0, em.next + 1, 0]
+    put(mut out, 17, [1])
+    put(mut out, 17, [11])
+    gw := text_words("GLSL.std.450")
+    mut imp := [em.glsl]
+    for w in gw
+        imp.push(w)
+    put(mut out, 11, imp)
+    put(mut out, 14, [0, 1])
+    mut ep := [5, main]
+    for w in text_words("main")
+        ep.push(w)
+    ep.push(em.gid)
+    put(mut out, 15, ep)
+    put(mut out, 16, [main, 17, LOCAL, 1, 1])
+    for list in [em.decor, em.globals]
+        for w in list
+            out.push(w)
+    put(mut out, 54, [tvoid, main, 0, tfn])
+    put(mut out, 248, [entry])
+    for list in [em.vars, em.code]
+        for w in list
+            out.push(w)
+    (out, "")
+
+## The MSL source of `k` with the SPIR-V module of the same kernel appended as a comment line (`MARK`, then 8 hex
+## digits a word), so one string serves the Metal host and the Vulkan host (std.gpu.60). Without a module (the kernel
+## is outside this emitter's subset) the reason follows `NONE` instead, and the Vulkan host declines.
+pub fn attach(k msl.Kernel, f ast.FnDecl, var str, decls Map[str, Map[str, str]]) str
+    words, why := kernel_words(k, f, var, decls)
+    if words.is_empty()
+        return "{k.source}\n{NONE}{why}"
+    mut hex := List[str]()
+    for w in words
+        hex.push("{w:08x}")
+    "{k.source}\n{MARK}{hex.join("")}"
