@@ -414,6 +414,8 @@ pub struct Decoder
 struct Ahead
     opts List[int]
     preps List[gpu.Prepared]
+    ## the greedy loop's pipelines (`greedy_next`, `greedy_end`), made on its first call
+    gp List[gpu.Pipeline]
 
 ## Compiles the kernels and makes the caches and scratch for `layers` (one `TokenLayer` for each layer of `cfg`), the final
 ## norm `lnf` and the `head` matrix. `dim` and `ffn` are multiples of `group` (16 to 64), `hd` of 4.
@@ -478,7 +480,7 @@ pub fn open_decoder(
         gemv: gemv_pipelines(dev, cfg, k32)?,
         kqs: if uses_kquant(layers, head) then [kquant.open(dev)?] else [],
         posb: dev.buffer(8)?,
-        ahead: ref Ahead(opts: [], preps: []),
+        ahead: ref Ahead(opts: [], preps: [], gp: []),
     )
 
 ## Whether any matrix of the model is in a K-quant format (std.gpu.53).
@@ -1088,6 +1090,69 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     if (env.get("AIL_GPU_TOKEN_TIMING") else "") == "1"
         io.eprint("gpu token {pos}: inputs {ms(t1 - t0)} ms (x {ms(ta - t0)}, rope {ms(tb - ta)}, tables {ms(t1 - tb)}), jobs {ms(t2 - t1)} ms, run {ms(t3 - t2)} ms, read {ms(time.mono_ns() - t3)} ms")
     tok
+
+## The greedy loop on the device (issue 2147): from token `tok` at position `pos` (its embedding the input there), up to `n`
+## tokens, each the argmax of the last, with no CPU work between them: a token's inputs (its embedding row of `emb`, an MLX
+## 4-bit matrix of `vocab` rows of `dim` columns in the model's group and scale format, its position and rotation tables) are made
+## on the device from the last token's argmax. The tokens run in blocks of `GREEDY_BLOCK`, one command buffer a token; after a
+## block the CPU reads its tokens and stops after the first in `stops`. Returns the tokens, the last a stop token or the `n`th.
+## The plan of `step` with `STEP_AHEAD` (half-precision activations, positions below 2048, Metal); the same tokens as `step` fed
+## the same embeddings, made in `f32` as `scale * q + bias`.
+pub fn Decoder.greedy(
+    self,
+    emb QMat,
+    tok int,
+    pos int,
+    n int,
+    stops List[int],
+) List[int] ! gpu.GpuError
+    c := self.cfg
+    opts := STEP_DEFAULT
+    assert(
+        n >= 1 and self.ahead_ok(pos + n - 1, opts),
+        "std.gpu.50: the greedy loop takes the plan of STEP_AHEAD",
+    )
+    assert(
+        emb.rows == c.vocab and emb.cols == c.dim and emb.kparts.len() == 0,
+        "std.gpu.46: an MLX 4-bit embedding",
+    )
+    if self.ahead.gp.len() == 0
+        self.ahead.gp = [
+            quant.gemv_entry_pipeline(self.dev, "greedy_next", 1, 1, 1)?,
+            quant.gemv_entry_pipeline(self.dev, "greedy_end", 1, 1, 1)?,
+        ]
+    half := c.hd / 2
+    mut tabs := List[float]()
+    for k in 0..n
+        t := rope_tables(c, pos + k)
+        tabs.extend(t.0)
+        tabs.extend(t.1)
+    tb := upload_f32(self.dev, tabs)?
+    ctr := self.dev.buffer(8)?
+    ctr.write_i32([0, 0])
+    ids := self.dev.buffer(4 * n)?
+    self.tok.write_i32([tok, 0])
+    body := self.jobs_with(pos, opts).flatten()
+    next := gpu.Job(
+        p: self.ahead.gp[0],
+        bufs: [self.tok, ctr, tb, self.cs, self.sn, self.posb, emb.w, emb.sc, emb.bi, self.x],
+        consts: [c.dim, half, c.group, c.sfmt, pos],
+        n: c.dim.max(half),
+    )
+    end := gpu.Job(p: self.ahead.gp[1], bufs: [self.tok, ctr, ids], consts: [], n: 1)
+    mut out := List[int]()
+    while out.len() < n
+        k := GREEDY_BLOCK.min(n - out.len())
+        self.dev.run_chunks_with([[next].concat(body).concat([end]) for _t in 0..k], gpu.ENC_SPIN)?
+        got := ids.read_i32(out.len() + k)
+        for t in got[out.len()..out.len() + k]
+            out.push(t)
+            if stops.contains(t)
+                return out
+    out
+
+## Tokens a block of `Decoder.greedy`: the most it runs past a stop token.
+pub GREEDY_BLOCK := 8
 
 ## Whether a token at `pos` with the options `opts` runs the plan of `STEP_AHEAD`.
 fn Decoder.ahead_ok(self, pos int, opts int) bool

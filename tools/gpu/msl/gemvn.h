@@ -394,4 +394,57 @@ kernel void kv_pick(
     int fr = fb + (fix != 0 ? idx[k] : k);
     to[ulong(tb + k) * ulong(rl) + ulong(j)] = from[ulong(fr) * ulong(rl) + ulong(j)];
 }
+
+// The greedy loop on the device (issue 2147): the inputs of the next token from the last one's argmax, with no CPU between.
+// `greedy_next` (`dim` threads, at least `hd / 2`): position `pos0 + ctr[0]` into `posb` (as `STEP_AHEAD`), its rotation tables
+// (`tabs`, from `pos0`: `half` cosines then `half` sines a position) into `cs` and `sn`, and row `tok[0]` of the MLX 4-bit
+// embedding (`w` of `dim / 2` bytes a row, `sc` and `bi` a group of `group`, half or bfloat16 as `sfmt`) dequantised into `x`.
+kernel void greedy_next(
+    device const int *tok [[buffer(0)]],
+    device const int *ctr [[buffer(1)]],
+    device const float *tabs [[buffer(2)]],
+    device float *cs [[buffer(3)]],
+    device float *sn [[buffer(4)]],
+    device int *posb [[buffer(5)]],
+    device const uchar *w [[buffer(6)]],
+    device const ushort *sc [[buffer(7)]],
+    device const ushort *bi [[buffer(8)]],
+    device float *x [[buffer(9)]],
+    constant int &dim [[buffer(10)]],
+    constant int &half_hd [[buffer(11)]],
+    constant int &group [[buffer(12)]],
+    constant int &sfmt [[buffer(13)]],
+    constant int &pos0 [[buffer(14)]],
+    uint i [[thread_position_in_grid]]) {
+    int k = ctr[0];
+    if (i == 0u) {
+        posb[0] = pos0 + k;
+        posb[1] = pos0 + k + 1;
+    }
+    if (int(i) < half_hd) {
+        cs[i] = tabs[k * 2 * half_hd + int(i)];
+        sn[i] = tabs[k * 2 * half_hd + half_hd + int(i)];
+    }
+    if (int(i) < dim) {
+        int t = tok[0];
+        int g = t * (dim / group) + int(i) / group;
+        float s = sfmt == 1 ? as_type<float>(uint(sc[g]) << 16) : float(as_type<half>(sc[g]));
+        float b = sfmt == 1 ? as_type<float>(uint(bi[g]) << 16) : float(as_type<half>(bi[g]));
+        uchar by = w[ulong(t) * ulong(dim / 2) + ulong(int(i) / 2)];
+        uint q = (int(i) & 1) != 0 ? uint(by >> 4) : uint(by & 15);
+        x[i] = s * float(q) + b;
+    }
+}
+
+// The end of a token of the greedy loop: its token to `ids[ctr[0]]`, then `ctr[0] + 1` (one thread).
+kernel void greedy_end(
+    device const int *tok [[buffer(0)]],
+    device int *ctr [[buffer(1)]],
+    device int *ids [[buffer(2)]],
+    uint i [[thread_position_in_grid]]) {
+    if (i != 0u) return;
+    int k = ctr[0];
+    ids[k] = tok[0];
+    ctr[0] = k + 1;
+}
 #endif

@@ -270,6 +270,23 @@ fn main() ! gpu.GpuError
         tbig = tbig.max(tla[i].abs())
         tworst = tworst.max((tlt[i] - tla[i]).abs())
     assert(tworst <= 0.01 * tbig + 0.000001, "keep leaves the chain's caches: {tworst} of {tbig}")
+    # issue 2147: the greedy loop on the device gives the tokens of `step` fed each token's embedding (row t of a 4-bit
+    # matrix of the half mode's weights: scale 1/128, bias 0)
+    emb := qmh(100, 64, false)?
+    erow := |t int| [
+        ((((t * 32 + i / 2) * 37 % 256) >> (if i % 2 == 1 then 4 else 0)) & 15).to_float() / 128.0
+        for i in 0..64
+    ]
+    mut chain := List[int]()
+    mut et := 5
+    for k in 0..10
+        et = dh.step(erow(et), 3 + k)?
+        chain.push(et)
+    gl := dh.greedy(emb, 5, 3, 10, [])?
+    assert(gl == chain, "the greedy loop gives step's tokens: {gl} against {chain}")
+    gs := dh.greedy(emb, 5, 3, 10, [chain[2]])?
+    first := chain.index_of(chain[2]) else 2
+    assert(gs == chain[0..first + 1], "the greedy loop stops after a stop token: {gs}")
     # std.gpu.50: the attention sum with 128-bit loads and the register argmax give the bits and token of the plain ones, and
     # `step`'s one-job attention numbers within the float mode's error, at every length of the cache
     plain := token.STEP_DEFAULT - token.STEP_ATTN1 - token.STEP_ASUM4 - token.STEP_ARGMAX
