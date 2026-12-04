@@ -133,11 +133,17 @@ pub fn KQuant.q4_k_at(
         kjob(self.q4k, 4, 2, w, x, res, has_res, out, rows, cols, obase)
     elif rows > 65536
         kjob(self.q4k_h8, 8, 4, w, x, res, has_res, out, rows, cols, obase)
-    elif cols > 2048
+    elif cols > 4096
         # ADR 1461: long rows (the down product) a row split over two SIMD groups, 16 bytes of qs a part
         kjob_split(self.q4k_sk, 1, 4, 2, w, x, res, has_res, out, rows, cols, obase)
-    elif rows > 4096
+    elif rows > 4096 and cols <= 2048
         kjob(self.q4k_s8, 8, 2, w, x, res, has_res, out, rows, cols, obase)
+    elif rows > 2 * cols
+        # the 7B GGUF decode: the 7B gate and up (37888 x 3584), 881 us against 1016 split (M2, kstream 7b)
+        kjob(self.q4k_h8, 8, 2, w, x, res, has_res, out, rows, cols, obase)
+    elif cols > 2048
+        # the 7B o and q, k (3584 and 4096 x 3584): 103 and 114 us against 109 and 121 split
+        kjob(self.q4k_h, 4, 2, w, x, res, has_res, out, rows, cols, obase)
     else
         kjob(self.q4k_s1, 1, 4, w, x, res, has_res, out, rows, cols, obase)
 
