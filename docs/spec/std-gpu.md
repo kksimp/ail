@@ -860,8 +860,8 @@ fn main() ! gpu.GpuError
 ```
 
 **std.gpu.56** — *(experimental)* `std.gpu.kv8`: the 8-bit key and value cache of `type.bytes.57` on Metal. `kv8.pipelines(dev)`
-compiles its kernels (on Vulkan and CUDA, `dev.spirv()`, it returns a `GpuError`). A cache holds `nkv` KV heads of `maxn` rows, a row being the `hd / 32`
-Q8_0 blocks of one position (`kv8.cache_bytes(nkv, hd, maxn)` bytes, KV head after KV head). `k.write_job(x, half, cache, nkv,
+compiles its kernels (on Vulkan and CUDA, `dev.spirv()`, it returns a `GpuError`); a cache holds `nkv` KV heads of `maxn` rows, a row being the `hd / 32`
+Q8_0 blocks of one position (`kv8.cache_bytes(nkv, hd, maxn)` bytes, KV head after KV head), and `k.write_job(x, half, cache, nkv,
 hd, maxn, pos)` writes the token at `pos` from `x` (`nkv * hd` numbers, halves when `half`, else `f32` rounded to half): the
 bytes `push_q8_0` writes for the same halves, bit for bit. `k.attn_jobs(q, kc, vc, scratch, out, n, nh, nkv, hd, maxn, scale)`
 is one token's attention over positions `0 .. n - 1` in two dispatches: chunks of 256 positions (the query rounded to `i8` a block
