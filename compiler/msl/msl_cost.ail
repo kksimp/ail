@@ -1,0 +1,247 @@
+## The work of one thread of a kernel (kksimp/ail#1649 part 4, std.gpu.6): an `int` expression over the kernel
+## function's parameters, so the offload can weigh `n` threads times this against the cost of a dispatch. One unit is
+## one operation (an operator, a method, an index, a read of `bytes`); a counted loop multiplies its body by its trip
+## count when that is a sum or product of parameters, their fields, list lengths, numbers and immutable locals made of
+## them, and by `GUESS_TRIPS` otherwise, as a `while` does. A called function costs its own body, with its parameters
+## replaced by the arguments where those are expressible. The expression never traps: it divides by `max(1)` and adds
+## and multiplies saturating.
+use ast
+
+## The trip count assumed for a loop whose count is not known from the parameters.
+GUESS_TRIPS := 16
+
+struct Coster
+    pos ast.Pos
+    ## Names usable in the cost expression: parameters (to themselves) and immutable locals (to their definitions).
+    known Map[str, ast.Expr]
+    fns Map[str, ast.FnDecl]
+    prefix str
+    depth int
+
+## The cost of one thread of `f` (its parameter `var` is the thread number), as an expression over `f`'s parameters.
+pub fn cost_of(f ast.FnDecl, var str, fns Map[str, ast.FnDecl], prefix str) ast.Expr
+    mut known := Map[str, ast.Expr]()
+    for p in f.params
+        if p.name != var
+            known[p.name] = ast.Expr.Name(name: p.name, pos: f.pos)
+    mut c := Coster(pos: f.pos, known: known, fns: fns, prefix: prefix, depth: 0)
+    body := f.body else return c.lit(1)
+    c.stmts(body)
+
+fn Coster.lit(self, v int) ast.Expr
+    ast.Expr.Int(value: "{v}", pos: self.pos)
+
+fn lit_of(e ast.Expr) int?
+    match e
+        Int(v, _) => v.to_int()
+        _ => none
+
+## `a + b` with the numbers gathered into one constant at the end, saturating.
+fn Coster.add(self, a ast.Expr, b ast.Expr) ast.Expr
+    k := const_part(a).saturating_add(const_part(b))
+    mut rest := List[ast.Expr]()
+    if ra := var_part(a)
+        rest.push(ra)
+    if rb := var_part(b)
+        rest.push(rb)
+    if rest.is_empty()
+        return self.lit(k)
+    mut out := rest[0]
+    if rest.len() == 2
+        out = self.method(out, "saturating_add", rest[1])
+    if k == 0
+        return out
+    self.method(out, "saturating_add", self.lit(k))
+
+## The number added at the end of a sum `x.saturating_add(k)`, or the number itself, else 0.
+fn const_part(e ast.Expr) int
+    if v := lit_of(e)
+        return v
+    match e
+        Method(_, "saturating_add", _, args) =>
+            if args.len() == 1
+                if v := lit_of(args[0].value)
+                    return v
+            0
+        _ => 0
+
+## A sum without its number, or none for a number.
+fn var_part(e ast.Expr) ast.Expr?
+    if lit_of(e) != none
+        return none
+    match e
+        Method(x, "saturating_add", _, args) =>
+            if args.len() == 1 and lit_of(args[0].value) != none
+                return x
+            e
+        _ => e
+
+## `a * b`, folded when both are numbers, saturating otherwise.
+fn Coster.mul(self, a ast.Expr, b ast.Expr) ast.Expr
+    if x := lit_of(a)
+        if y := lit_of(b)
+            return self.lit(x.saturating_mul(y))
+        if x == 1
+            return b
+    if y := lit_of(b)
+        if y == 1
+            return a
+    self.method(a, "saturating_mul", b)
+
+fn Coster.method(self, a ast.Expr, name str, b ast.Expr) ast.Expr
+    if x := lit_of(a)
+        if y := lit_of(b)
+            if name == "max"
+                return self.lit(x.max(y))
+            if name == "saturating_sub"
+                return self.lit(x.saturating_sub(y))
+    ast.Expr.Method(recv: a, name: name, name_pos: self.pos, args: [ast.Arg(
+        label: none,
+        mutable: false,
+        moved: false,
+        value: b,
+        param: none,
+    )])
+
+## `e` as an expression over the parameters, or none (a trip count or a call's argument).
+fn Coster.known_expr(self, e ast.Expr) ast.Expr?
+    match e
+        Int(_, _) => e
+        Name(n, _) => self.known.get(n)
+        Member(r, field, p) =>
+            match r
+                Name(n, _) =>
+                    if self.known.contains(n)
+                        return ast.Expr.Member(recv: self.known[n], name: field, name_pos: p)
+                    none
+                _ => none
+        Method(r, "len", p, margs) =>
+            if not margs.is_empty()
+                return none
+            x := self.known_expr(r) else return none
+            ast.Expr.Method(recv: x, name: "len", name_pos: p, args: [])
+        Binary(op, l, r, _) =>
+            a := self.known_expr(l) else return none
+            b := self.known_expr(r) else return none
+            match op
+                Add => self.add(a, b)
+                Mul => self.mul(a, b)
+                Sub => self.method(a, "saturating_sub", b)
+                Div => ast.Expr.Binary(
+                    op: ast.BinOp.Div,
+                    lhs: a,
+                    rhs: self.method(b, "max", self.lit(1)),
+                    pos: self.pos,
+                )
+                _ => none
+        _ => none
+
+fn Coster.stmts(mut self, body List[ast.Stmt]) ast.Expr
+    mut total := self.lit(0)
+    for s in body
+        total = self.add(total, self.stmt(s))
+    total
+
+fn Coster.stmt(mut self, s ast.Stmt) ast.Expr
+    match s
+        Let(name, _, mutable, value, _) =>
+            if not mutable
+                if x := self.known_expr(value)
+                    self.known[name] = x
+            self.add(self.lit(1), self.expr(value))
+        Assign(_, _, value, _) => self.add(self.lit(1), self.expr(value))
+        Return(value, _) =>
+            if e := value
+                return self.add(self.lit(1), self.expr(e))
+            self.lit(1)
+        Eval(e) => self.expr(e)
+        While(cond, body, _) => self.mul(self.lit(GUESS_TRIPS), self.add(
+            self.expr(cond),
+            self.stmts(body),
+        ))
+        For(_, _, _, _, iter, body, _) =>
+            mut trips := self.lit(GUESS_TRIPS)
+            match iter
+                Range(lo, hi, _, _) =>
+                    if h := hi
+                        if t := self.known_expr(h)
+                            trips = t
+                            if l := lo
+                                if lv := self.known_expr(l)
+                                    if (lit_of(lv) else -1) != 0
+                                        trips = self.method(
+                                            self.method(t, "saturating_sub", lv),
+                                            "max",
+                                            self.lit(0),
+                                        )
+                                else
+                                    trips = self.lit(GUESS_TRIPS)
+                _ => trips = self.lit(GUESS_TRIPS)
+            self.mul(trips, self.add(self.lit(2), self.stmts(body)))
+        _ => self.lit(1)
+
+fn Coster.expr(mut self, e ast.Expr) ast.Expr
+    match e
+        Int(_, _) => self.lit(0)
+        Float(_, _) => self.lit(0)
+        Bool(_, _) => self.lit(0)
+        Name(_, _) => self.lit(0)
+        Member(_, _, _) => self.lit(0)
+        Index(r, i, _) => self.add(self.lit(1), self.add(self.expr(r), self.expr(i)))
+        Unary(_, x, _) => self.add(self.lit(1), self.expr(x))
+        Binary(_, l, r, _) => self.add(self.lit(1), self.add(self.expr(l), self.expr(r)))
+        Method(r, _, _, args) =>
+            mut c := self.add(self.lit(1), self.expr(r))
+            for a in args
+                c = self.add(c, self.expr(a.value))
+            c
+        If(branches, els, _, _) =>
+            mut c := self.lit(0)
+            for b in branches
+                match b.cond
+                    Test(t) => c = self.add(c, self.expr(t))
+                    _ => c = c
+                c = self.add(c, self.stmts(b.body))
+            if x := els
+                c = self.add(c, self.stmts(x))
+            c
+        Call(callee, args, _) => self.call(callee, args)
+        _ => self.lit(1)
+
+## A call: its arguments, then the callee's body with its parameters replaced by the arguments that are known.
+fn Coster.call(mut self, callee ast.Expr, args List[ast.Arg]) ast.Expr
+    mut c := self.lit(1)
+    for a in args
+        c = self.add(c, self.expr(a.value))
+    mut fname := ""
+    match callee
+        Name(n, _) => fname = n
+        _ => return c
+    g := self.fns.get("{self.prefix}{fname}") else return c
+    body := g.body else return c
+    if self.depth > 8 or args.len() != g.params.len()
+        return c
+    mut known := Map[str, ast.Expr]()
+    for i in 0..args.len()
+        if x := self.known_expr(args[i].value)
+            known[g.params[i].name] = x
+    mut sub := Coster(
+        pos: self.pos,
+        known: known,
+        fns: self.fns,
+        prefix: self.prefix,
+        depth: self.depth + 1,
+    )
+    self.add(c, sub.stmts(body))
+
+## The cost expression as AIL text (`ail gpu-msl` prints it after a kernel).
+pub fn cost_text(e ast.Expr) str
+    match e
+        Int(v, _) => v
+        Name(n, _) => n
+        Member(r, f, _) => "{cost_text(r)}.{f}"
+        Binary(_, l, r, _) => "({cost_text(l)} / {cost_text(r)})"
+        Method(r, name, _, args) =>
+            parts := [cost_text(a.value) for a in args]
+            "{cost_text(r)}.{name}({parts.join(", ")})"
+        _ => "?"

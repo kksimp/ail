@@ -7,6 +7,12 @@ pub fn load.auto_fix_on(no_fix bool) bool [env]  ## Whether certain fixes are ap
 pub fn load.has_sure_fix(found List[load.Shown]) bool  ## Whether an error in `found` has a certain first fix.
 pub fn load.auto_fix(files List[ast.SourceFile], found List[load.Shown], std str, skip_root bool) int [fs io]  ## Apply the certain first fix of each error in `found` (a check's diagnostics, at
 pub fn load.certain_rounds(file str, std str) int [clock env fs io proc]  ## The certain fixes in the module files of the program rooted at `file`, round after round (at
+pub struct load.LoadCache
+    parts List[str]  ## The prelude's modules (`## @module`), split once.
+    prelude Map[str, List[syntax.Token]]  ## The prelude's tokens, by the prelude text a program needs.
+    types Map[str, (List[ast.StructDecl], List[ast.EnumDecl])]  ## The standard types' declarations, by the text of `types.ail`.
+pub fn load.new_cache() load.LoadCache
+pub fn load.load_cached(arg str, std str, over Map[str, str], mut cache load.LoadCache) load.Loaded ! load.LoadError [clock env fail fs io mutates proc]  ## `load_with`, keeping what may be kept in `cache`.
 pub fn load.effects_command(rest List[str], std str) int [clock env fs io proc]
 pub fn load.fix_command(rest List[str], std str) int [clock env fs io proc]
 pub struct load.Repair  ## What `check --fix` did (fix.check.1): the rules of the fixes applied, in order, and
@@ -54,4 +60,4 @@ pub fn load.implicit_uses(rows List[int], line int) List[ast.Use]  ## One implic
 pub fn load.keep_implicit(wanted List[ast.Use], written List[ast.Use], lines int) List[ast.Use]  ## The implicit imports of `wanted` that no written import of their file
 ```
 
-trimmed to fit 2000 tokens (~1739); dropped: private items
+trimmed to fit 2000 tokens (~1935); dropped: private items
