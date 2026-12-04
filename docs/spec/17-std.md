@@ -1470,6 +1470,25 @@ fn main()
         print("no input yet")
 ```
 
+**std.io.9** — `redirect_stderr(path str, append bool) ! fs.IoError` reopens standard error on the file
+`path`, created if missing, added to when `append` is true and emptied first when it is false. From then on
+`io.eprint`, `std.log` and the runtime's trap reports write to the file, and a process started later
+inherits it. Output buffered before the call goes to the old standard error. A second call reopens (after a
+log rotation, for example) and closes the previous file. A file that can't be opened leaves standard error
+as it was and fails with its `fs.IoError`. On Linux and macOS the file becomes descriptor 2; on Windows it
+becomes the standard error handle. *(ADR 1502)*
+
+```ail rules=std.io.9
+use std.io
+use std.fs
+
+fn main() ! fs.IoError
+    log := "{fs.temp_dir()}/error.log"
+    io.redirect_stderr(log, false)?
+    io.eprint("worker 3 restarted")
+    print(fs.read_text(log)?.trim())
+```
+
 ## Processes: `std.proc`
 
 **std.proc.1** — `run(cmd str, args List[str], input str?, timeout_ms int?) Output ! ProcError`
