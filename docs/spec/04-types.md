@@ -2092,8 +2092,7 @@ for each 32 numbers of the `List[float]` `xs`, in order. For a block, `h` is eac
 `round(h / d)`, halves away from zero, at most 127 in magnitude; a `d` of zero gives weights of 0. These are exact functions
 of the halves, so every target, and a GPU writer given the same halves, writes the same bytes. A length that is not a
 multiple of 32 (or above 2^27), or a number that is NaN or an infinity in half precision, traps. The scores of a query
-against such keys are `rows_q8_0` (`type.bytes.33`, one lane a token, `cx` zeros) of the query rounded to `i8` a block of
-32: exact integer block sums, folded in block order. `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)` on a
+against such keys are `scores_q8_0` (`type.bytes.60`). `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)` on a
 `List[float]` of `rep` heads of `hd = out.len() / rep` numbers (a multiple of 32) adds the value rows: row `t` (below `n`)
 is `hd / 32` blocks from byte `vb + t * step` of `vc`; for head `j`, feature `i` and `t` from 0 to `n - 1` in order, with
 `w = wt[t0 + j * wstride + t]` and `d`, `q` the scale and weight of feature `i` in row `t`,
@@ -2194,6 +2193,31 @@ fn main()
     print(d.len())                      # 16: four lanes of 4 columns
     print(d.i8(4))                      # -127: token 1's first input, in lane 1
     print(sx.len())                     # 4: two scales, two corrections
+```
+
+**type.bytes.60** — *(experimental)* `sc.scores_q8_0(q, qb, rep, kc, kb, step, hd, n, scale)` on a `List[float]` is
+`scores_f16` (`type.bytes.38`) for keys in Q8_0 blocks (`type.bytes.57`). It pushes `rep * n` numbers, the `n` of query
+head `j` (`q[qb + j * hd..][..hd]`) before those of head `j + 1`, key `t` being the `hd / 32` blocks from byte
+`kb + t * step` of `kc`. Each block of 32 query numbers is rounded to `i8`: `s` is 1 when its largest magnitude `a` is 0,
+else `a / 127.0`, and each byte `round(x / s)`, halves away from zero, at most 127 in magnitude. Number `t` of head `j` is
+`acc * scale`, where `acc` starts at 0.0 and adds `d * (s * v)` for each block in order, `d` the key block's
+half-precision scale and `v` the exact sum of the 32 products of query and key bytes; every product and sum is rounded on its
+own, so the results are the same on every target. `hd` that is not a multiple of 32 from 32 to 4096, `rep` outside 1 to
+1024, more than 2^27 numbers, a negative offset or stride, a query or key outside its list or bytes, or a query number
+that is not finite traps. *(ADR 1470)*
+
+```ail rules=type.bytes.60
+fn main()
+    mut kc := List[u8]()
+    mut k := [0.0 for _i in 0..32]
+    k[0] = 127.0                         # d = 1.0, weight 127
+    kc.push_q8_0(k)
+    mut q := [0.0 for _i in 0..64]
+    q[0] = 127.0                         # head 0: s = 1.0, byte 127
+    q[32] = -127.0                       # head 1: byte -127
+    mut sc := List[float]()
+    sc.scores_q8_0(q, 0, 2, bytes.from_list(kc), 0, 34, 32, 1, 0.5)
+    print(sc)                            # [8064.5, -8064.5]: 127 * 127 * 0.5
 ```
 
 ## Characters

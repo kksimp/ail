@@ -4,7 +4,7 @@
 - **Date:** 2026-12-03
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer approved the 8-bit cache idea on 2026-12-03 (kksimp/ail#2148)
 - **Topic:** 04 — Types
-- **Spec rules:** [type.bytes.57](../spec/04-types.md)
+- **Spec rules:** [type.bytes.57](../spec/04-types.md), [type.bytes.60](../spec/04-types.md) (amended 2026-12-04)
 - **Relates to:** [ADR 1361](1361-decode-step-kernels.md), [ADR 1346](1346-rows-fold-kernels.md), [ADR 1344](1344-block-q-multi-token.md)
 
 ## Context
@@ -15,7 +15,7 @@ For a Qwen 1.5B shape (28 layers, 2 KV heads of 128) a half-precision cache hold
 
 - **The format is Q8_0** (`type.bytes.25`): a half-precision scale and 32 `i8` a block, along the head dimension of one position and KV head. That is 1.0625 bytes a number, 53% of the half-precision cache (15.2 KB a position for the 1.5B). A block belongs to one position, so a position is written once and never changes.
 - **The writer `push_q8_0` is exact.** It rounds each number to half precision, then takes `d` as the half nearest `a / 127` and each weight as `round(h / d)`. Both are exact functions of the halves. The double quotients are correctly rounded and can never fall on the wrong side of a midpoint (`a / 127` is at least 2^-19 away from a half's midpoint; `h / d` is either exactly a tie or at least 2^-12 from one), so a GPU writer with correctly rounded single division gives the same bytes. Rounding to half first makes the input of the CPU and GPU writers the same type.
-- **Scores need no new primitive.** `rows_q8_0` (`type.bytes.33`) with one lane a token and `cx` zeros gives `d * (sx * v)` folded in block order. `v` is the exact integer block sum, already `sdot` and VNNI kernels on ARM64 and x86-64. The GQA query heads of one KV head are the tokens, so a key row is read once for all of them. The query is rounded to `i8` a block of 32 by its largest magnitude in the caller (128 numbers a head). `pack_i8` is not used: it orders a group's even inputs before its odd ones for the 4-bit products.
+- **Scores are `scores_q8_0` (type.bytes.60, amended 2026-12-04).** The first form reused `rows_q8_0` (`type.bytes.33`) with the GQA query heads as its tokens. On the M2 that path was 17% slower than the half-precision cache at 1k to 16k positions: with more than one token, `rows_q` folds the block sums in a scalar AIL loop (54% of the time). `scores_q8_0` has `scores_f16`'s arguments, rounds the query to `i8` itself, and runs one assembled kernel a head (`rt.vec_scoresq8`: x86-64 AVX2 `vpmaddubsw` of `|k|` by the query with the key's sign, exact for every byte; ARM64 `sdot` where the CPU has it, else its AIL definition), the block sums and their fold in one pass over the keys. The fold is `acc = acc + d * (s * v)`, block order, then `acc * scale`, the same bits on both targets. `pack_i8` is not used for the query: it orders a group's even inputs before its odd ones for the 4-bit products.
 - **`mix_q8_0` adds the value rows in double:** `out = out + (w * d) * q` per feature, positions in order, each operation rounded on its own. The assembled kernel `rt.vec_mixq8` (x86-64 AVX2, ARM64 NEON) runs one head and 32 features over all positions in one call. It vectorises across features, so it does the same operations in the same order: the same bits on both targets, and a query's output does not depend on the other queries of a pass.
 
 ## Exactness, stated plainly
@@ -27,7 +27,7 @@ For a Qwen 1.5B shape (28 layers, 2 KV heads of 128) a half-precision cache hold
 
 ## Measured
 
-Cloud x86-64 and qemu ARM64, `tests/native/run/kvq_q8.ail`: 96 `mix_q8_0` cases bit for bit equal to the loop a caller writes (head sizes 32 to 128, 1 to 6 heads, 1 to 33 positions, offsets, strides, pooled extremes), the writer equal to the definition written out, and a 128-wide head over 1 to 100 positions within 0.008 of the same head in doubles (values in -2..2). M2 timing is pending (a Mac job through the coordinator).
+Cloud x86-64 and qemu ARM64, `tests/native/run/kvq_q8.ail`: 96 `mix_q8_0` cases bit for bit equal to the loop a caller writes (head sizes 32 to 128, 1 to 6 heads, 1 to 33 positions, offsets, strides, pooled extremes), the writer equal to the definition written out, and a 128-wide head over 1 to 100 positions within 0.008 of the same head in doubles (values in -2..2). `tests/native/run/kvq_scores.ail`: 96 `scores_q8_0` cases (head sizes 32 to 256, 1 to 6 heads, 1 to 37 keys, raw key bytes from -128 to 127) bit for bit equal to the loop a caller writes, and equal to `rows_q8_0` for one head, on x86-64 and qemu ARM64. Cloud x86-64, 56 KV heads of 6 query heads over 4,096 positions: `scores_f16` 19.0 ms, `scores_q8_0` 11.3 ms.
 
 ## Consequences
 
