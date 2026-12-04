@@ -31,7 +31,7 @@ try {
         try {
             $ProgressPreference = 'SilentlyContinue'
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri "$mirror/ail/$Tag/$asset" -OutFile $file
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 900 -Uri "$mirror/ail/$Tag/$asset" -OutFile $file
             # A mirror copy that fails the pinned hash is discarded and the release is tried.
             if ((Get-FileHash -Algorithm SHA256 $file).Hash.ToLower() -eq $want) { $plain = $true } else {
                 Remove-Item -Force $file
