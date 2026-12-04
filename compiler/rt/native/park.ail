@@ -1,0 +1,270 @@
+## Parked tasks (conc.task.12, ADR 1516, #2224). A task that sleeps in
+## `time.sleep` on a pool worker gives the thread back: its stack is copied
+## into a heap block, the worker runs other tasks, and when the time is up the
+## same worker copies the stack back to the same addresses and the task goes on.
+##
+## A task runs on its worker's stack from a fixed base (`PARK_GAP` below the
+## top, under the worker loop's frames), so the part a parked task owns is
+## [its stack pointer, base). Nothing outside the task may hold the address of
+## something on its stack while it is parked; the runtime parks only where none
+## does (a sleep holding no `lock`). A parked task resumes on the worker that
+## parked it: there is no migration between workers.
+##
+## Linked with the task runtime only (main.ail); `notask.ail` has `park_sleep`.
+
+## Runtime global slot of the park block (native-abi.md §8).
+PARK_SLOT := 76
+## The bytes between a worker's stack top and the base its tasks start at.
+PARK_GAP := 65536
+## Per worker, from `park block + PW_SZ * index`: the worker loop's context (256 bytes),
+## the record of the task it runs from the base (0 none), the first and last task parked
+## in a sleep, the base, and the tasks parked waiting for a word to change.
+PW_CTX := 0
+PW_REC := 256
+PW_HEAD := 264
+PW_TAIL := 272
+PW_BASE := 280
+PW_WORDS := 288
+PW_SZ := 320
+## How often a worker with tasks parked on a word looks at the words, in milliseconds.
+PARK_POLL_MS := 1
+## A parked task's block (`KIND_ENV`, so the collector scans every word of it, the copied
+## stack too): its context, when it wakes (`time_mono_ns`), the next parked task of the
+## worker, its record, the lowest address copied, the bytes copied, the word it waits to
+## change and the value it waits while the word holds (0 and 0 in a sleep), then the stack.
+PB_CTX := 0
+PB_DUE := 256
+PB_NEXT := 264
+PB_REC := 272
+PB_LOW := 280
+PB_LEN := 288
+PB_ADDR := 296
+PB_VAL := 304
+PB_STACK := 312
+
+## Save the caller's registers and stack pointer in the 256 bytes at `buf`;
+## returns 0, and later the `v` of a `ctx_jump(buf, v)` (x64 and a64 ctx_kernels.ail).
+fn ctx_save(buf int) int
+    todo
+
+## Return from the `ctx_save(buf)` that saved `buf` again, with `v`. Never returns.
+fn ctx_jump(buf int, v int)
+    todo
+
+## Call `f(arg)` on a stack whose top is `sp`. Never returns.
+fn ctx_start(sp int, f int, arg int)
+    todo
+
+## Whether tasks park on this target. Windows keeps blocking sleeps until its contexts
+## save the whole of xmm6-xmm15 and its stack limits in the thread block are handled.
+fn park_target() bool
+    target() != 3
+
+## Worker `idx`'s part of the park block, made on first use; 0 when tasks don't park.
+fn park_worker(p int, idx int) int
+    if not park_target() or load64(p + P_DET + D_MODE) != 0
+        return 0
+    mut pb := load64(global(PARK_SLOT))
+    if pb == 0
+        made := alloc(PW_SZ * MAXW, KIND_ENV)
+        if atomic_cas(global(PARK_SLOT), 0, made) == 0
+            pb = made
+        else
+            pb = load64(global(PARK_SLOT))
+    w := pb + PW_SZ * idx
+    if load64(w + PW_BASE) == 0
+        store64(w + PW_BASE, (stack_top(p, idx) - PARK_GAP).bit_and(-16))
+    w
+
+## Run task `rec` on worker `idx` from its base. True when it ended (the caller finishes
+## it), false when it parked.
+fn park_run(p int, idx int, rec int) bool
+    w := park_worker(p, idx)
+    if w == 0
+        dispatch(load64(rec + T_ID), rec)
+        return true
+    r := ctx_save(w + PW_CTX)
+    if r != 0
+        return r == 1
+    store64(w + PW_REC, rec)
+    ctx_start(load64(w + PW_BASE), fn_addr("rt.park_body"), rec)
+    true
+
+## The bottom frame of a task run from the base: back to the worker loop when it ends.
+fn park_body(rec int)
+    dispatch(load64(rec + T_ID), rec)
+    w := load64(global(PARK_SLOT)) + PW_SZ * worker_index()
+    store64(w + PW_REC, 0)
+    ctx_jump(w + PW_CTX, 1)
+
+## `time.sleep(ms)` in a task (conc.task.12): park until the time is up and return true,
+## or false when this task can't park here (not run from a base, holding a `lock`).
+fn park_sleep(ms int) bool
+    w := park_here()
+    if w == 0
+        return false
+    park_now(w, time_mono_ns() + ms * 1000000, 0, 0)
+
+## Sleep while `*a == v` in a task blocked in a channel, `wait` or mutex (`prog_wait`).
+## While its worker has tasks parked in a sleep, the task can't keep the thread past the
+## first one's time, or that one would wait for it: it parks too, until the word changes.
+## May return early, as `futex_wait` may.
+fn park_futex(a int, v int)
+    w := park_here()
+    if w == 0 or load64(w + PW_HEAD) == 0
+        futex_wait(a, v)
+        return
+    k := worker_index()
+    while atomic_load(a).bit_and(4294967295) == v
+        ms := park_wait_ms(k)
+        if ms < 0
+            futex_wait(a, v)
+            return
+        if ms == 0
+            park_now(w, 0, a, v)
+            return
+        futex_wait_timed(a, v, ms)
+
+## This worker's part of the park block when the running task may park now, else 0: it
+## runs from the base and holds no `lock` (the held list is the thread's, and another
+## task run here meanwhile would look like the owner).
+fn park_here() int
+    k := worker_index()
+    pb := load64(global(PARK_SLOT))
+    if k < 0 or pb == 0
+        return 0
+    p := load64(global(TASKS))
+    w := pb + PW_SZ * k
+    rec := load64(p + P_CUR + 8 * k)
+    if rec == 0 or load64(w + PW_REC) != rec or load64(p + P_HELD + 8 * (k + 1)) != 0
+        return 0
+    w
+
+## Park the running task of worker part `w`: until `due` (`time_mono_ns`) when `a` is 0,
+## else until `*a != v`. Returns true when it is resumed, false when it could not park.
+fn park_now(w int, due int, a int, v int) bool
+    k := worker_index()
+    p := load64(global(TASKS))
+    base := load64(w + PW_BASE)
+    room := base - sp() + 256
+    buf := alloc_raw(PB_STACK + room, KIND_ENV)
+    store64(buf + PB_DUE, due)
+    store64(buf + PB_NEXT, 0)
+    store64(buf + PB_REC, load64(w + PW_REC))
+    store64(buf + PB_ADDR, a)
+    store64(buf + PB_VAL, v)
+    if ctx_save(buf + PB_CTX) != 0
+        return true
+    low := load64(buf + PB_CTX)
+    n := base - low
+    if n > room
+        return false
+    store64(buf + PB_LOW, low)
+    store64(buf + PB_LEN, n)
+    copy_bytes(buf + PB_STACK, low, n)
+    if a == 0
+        park_insert(w, buf)
+    else
+        store64(buf + PB_NEXT, load64(w + PW_WORDS))
+        store64(w + PW_WORDS, buf)
+    store64(p + P_CUR + 8 * k, 0)
+    store64(w + PW_REC, 0)
+    ctx_jump(w + PW_CTX, 2)
+    true
+
+## Add a parked task to its worker's list, which is in order of waking. Most sleeps wake
+## after the ones before them, so the end is tried first.
+fn park_insert(w int, buf int)
+    due := load64(buf + PB_DUE)
+    tail := load64(w + PW_TAIL)
+    if tail == 0
+        store64(w + PW_HEAD, buf)
+        store64(w + PW_TAIL, buf)
+        return
+    if due >= load64(tail + PB_DUE)
+        store64(tail + PB_NEXT, buf)
+        store64(w + PW_TAIL, buf)
+        return
+    mut prev := 0
+    mut at := load64(w + PW_HEAD)
+    while at != 0 and load64(at + PB_DUE) <= due
+        prev = at
+        at = load64(at + PB_NEXT)
+    store64(buf + PB_NEXT, at)
+    if prev == 0
+        store64(w + PW_HEAD, buf)
+    else
+        store64(prev + PB_NEXT, buf)
+
+## A parked task of worker `idx` that may go on (its word changed, or its sleep is over):
+## resume it. Returns the task's record when it ran to its end (the caller finishes it),
+## -1 when it parked again, 0 when none could go on.
+fn park_due(p int, idx int) int
+    pb := load64(global(PARK_SLOT))
+    if pb == 0
+        return 0
+    w := pb + PW_SZ * idx
+    buf := park_take(w)
+    if buf == 0
+        return 0
+    rec := load64(buf + PB_REC)
+    store64(p + P_CUR + 8 * idx, rec)
+    store64(w + PW_REC, rec)
+    r := ctx_save(w + PW_CTX)
+    if r != 0
+        return if r == 1 then rec else -1
+    copy_bytes(load64(buf + PB_LOW), buf + PB_STACK, load64(buf + PB_LEN))
+    ctx_jump(buf + PB_CTX, 1)
+    0
+
+## Take the first parked task of worker part `w` that may go on off its list, or 0.
+fn park_take(w int) int
+    mut prev := 0
+    mut at := load64(w + PW_WORDS)
+    while at != 0
+        next := load64(at + PB_NEXT)
+        if atomic_load(load64(at + PB_ADDR)).bit_and(4294967295) != load64(at + PB_VAL)
+            if prev == 0
+                store64(w + PW_WORDS, next)
+            else
+                store64(prev + PB_NEXT, next)
+            return at
+        prev = at
+        at = next
+    buf := load64(w + PW_HEAD)
+    if buf == 0 or load64(buf + PB_DUE) > time_mono_ns()
+        return 0
+    next := load64(buf + PB_NEXT)
+    store64(w + PW_HEAD, next)
+    if next == 0
+        store64(w + PW_TAIL, 0)
+    buf
+
+## How long worker `idx` may sleep waiting for work, in milliseconds: until its first
+## parked task is due, at most `PARK_POLL_MS` while a task is parked on a word, or -1
+## (no limit) when it has neither.
+fn park_wait_ms(idx int) int
+    pb := load64(global(PARK_SLOT))
+    if pb == 0
+        return -1
+    w := pb + PW_SZ * idx
+    mut ms := if load64(w + PW_WORDS) != 0 then PARK_POLL_MS else -1
+    buf := load64(w + PW_HEAD)
+    if buf == 0
+        return ms
+    left := load64(buf + PB_DUE) - time_mono_ns()
+    if left <= 0
+        return 0
+    due := (left + 999999) / 1000000
+    if ms < 0 or due < ms
+        ms = due
+    ms
+
+## Sleep while `*a == v`, as `futex_wait`, but no later than worker `idx`'s first parked
+## task is due.
+fn park_idle(idx int, a int, v int)
+    ms := park_wait_ms(idx)
+    if ms < 0
+        futex_wait(a, v)
+    elif ms > 0
+        futex_wait_timed(a, v, ms)
