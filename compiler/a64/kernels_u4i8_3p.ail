@@ -1,15 +1,18 @@
 ## `rt.vec_blk_u4i8_p3_dp(blk)` on ARM64 (ADR 1410, type.bytes.24, kksimp/ail#1885): the block product of one token's three
 ## digit planes, which follow each other in `xt` (the plane stride `blk[80]`), groups of a multiple of 32 bytes, in one pass
-## over the weights with `sdot`. A step of 32 weight bytes is two loads (`ldp`) and four nibble ops (`and` twice, `ushr`
-## twice) once; then for each plane four activation loads (the 32 low columns and the 32 high ones, `ldp` twice) and four
-## `sdot`, each into an accumulator of its own (plane `p` in v`4p` to v`4p + 3`), so no `sdot` waits on the one before it in
-## the same step. A group's twelve accumulators are added to one a plane, reduced by `addp` and stored as the four words of
-## the lane form (the fourth 0), as `bblock_loops3` (compiler/rt/native/bblock.ail, its definition) gives them: integer sums,
-## exact in any order. The words of `blk` are those of `bblock_u4i8`.
-## x0 = blk, x9 = the weights, x1 = the low columns of plane 0, x4 = its high ones, x11 to x14 = the low and high columns of
-## planes 1 and 2, x10 = the plane stride, x2 = out, x3 = the bytes left in a group, x6 = the groups left in a row, x7 = the
-## rows left. v16 and v17 the weights, v18 and v19 their low nibbles, v20 and v21 the high ones, v22 zero, v23 the mask,
-## v24 to v31 the activations (planes 0 and 2 in v24 to v27, plane 1 in v28 to v31), v12 to v15 the reduction.
+## over the weights with `sdot`, two rows at a time so that each activation load serves both. A step of 16 bytes of each row
+## is two weight loads and four nibble ops (`and`, `ushr` a row); then for each plane two activation loads (16 low columns,
+## 16 high ones) and four `sdot`, each into an accumulator of its own (row A plane `p` in v`2p` and v`2p + 1`, row B in
+## v`6 + 2p` and v`7 + 2p`), so no `sdot` waits on another in the step. The M2 is bound by loads here: a row of the old
+## one-row form took seven `q` loads a 16-byte step, this takes four. An odd last row runs as a pair with itself (both
+## halves store the same words). A group's accumulators are added to one a row and plane, reduced by `addp` and stored as
+## the four words of the lane form (the fourth 0), as `bblock_loops3` (compiler/rt/native/bblock.ail, its definition) gives
+## them: integer sums, exact in any order. The words of `blk` are those of `bblock_u4i8`.
+## x0 = blk, x9 and x15 = the weights of rows A and B, x2 and x5 their sums, x17 = the bytes of a row, x16 = the bytes of a
+## row's sums, x1 = the low columns of plane 0, x4 = its high ones, x11 to x14 = the low and high columns of planes 1 and 2,
+## x10 = the plane stride, x3 = the bytes left in a group, x6 = the groups left in a row, x7 = the rows left, x8 scratch.
+## v16 and v17 the weights of rows A and B, v18 to v21 their low and high nibbles, v22 zero, v23 the mask, v24 to v29 the
+## activations (plane `p` in v`24 + 2p` and v`25 + 2p`), v12 to v15 the reduction.
 fn u4i8_3p_blk(mut a Asm)
     a.vmovi_0f(23)
     a.vzero(22)
@@ -17,10 +20,23 @@ fn u4i8_3p_blk(mut a Asm)
     a.ldr(2, 0, 16)
     a.ldr(7, 0, 48)
     a.ldr(10, 0, 80)
-    rowtop := a.label()
+    a.ldr(6, 0, 40)
+    a.ldr(3, 0, 64)
+    a.mul(17, 6, 3)
+    a.shift_ri("lsl", 16, 6, 5)
+    pairtop := a.label()
+    pair := a.label()
     grptop := a.label()
     top := a.label()
-    a.bind(rowtop)
+    done := a.label()
+    a.bind(pairtop)
+    a.alu_rr("add", 15, 9, 17)
+    a.alu_rr("add", 5, 2, 16)
+    a.alu_ri("sub", 8, 7, 1)
+    a.cbnz(8, pair)
+    a.mov_rr(15, 9)
+    a.mov_rr(5, 2)
+    a.bind(pair)
     a.ldr(1, 0, 8)
     a.ldr(6, 0, 40)
     a.bind(grptop)
@@ -33,38 +49,44 @@ fn u4i8_3p_blk(mut a Asm)
     a.alu_rr("add", 13, 11, 10)
     a.alu_rr("add", 14, 12, 10)
     a.bind(top)
-    a.ldp_q_post(16, 17, 9, 32)
+    a.ldr_q_post(16, 9)
+    a.ldr_q_post(17, 15)
     a.vand(18, 16, 23)
-    a.vand(19, 17, 23)
-    a.vushr16b(20, 16, 4)
+    a.vushr16b(19, 16, 4)
+    a.vand(20, 17, 23)
     a.vushr16b(21, 17, 4)
     for p in 0..3
         lo := if p == 0 then 1 elif p == 1 then 11 else 13
         hi := if p == 0 then 4 elif p == 1 then 12 else 14
-        b := 24 + 4 * (p % 2)
-        a.ldp_q_post(b, b + 1, lo, 32)
-        a.ldp_q_post(b + 2, b + 3, hi, 32)
-        a.lsdot(4 * p, 18, b)
-        a.lsdot(4 * p + 1, 19, b + 1)
-        a.lsdot(4 * p + 2, 20, b + 2)
-        a.lsdot(4 * p + 3, 21, b + 3)
-    a.alu_ri("sub", 3, 3, 32)
+        a.ldr_q_post(24 + 2 * p, lo)
+        a.ldr_q_post(25 + 2 * p, hi)
+        a.lsdot(2 * p, 18, 24 + 2 * p)
+        a.lsdot(2 * p + 1, 19, 25 + 2 * p)
+        a.lsdot(6 + 2 * p, 20, 24 + 2 * p)
+        a.lsdot(7 + 2 * p, 21, 25 + 2 * p)
+    a.alu_ri("sub", 3, 3, 16)
     a.cbnz(3, top)
-    for p in 0..3
-        a.vadd4s(4 * p, 4 * p, 4 * p + 1)
-        a.vadd4s(4 * p + 2, 4 * p + 2, 4 * p + 3)
-        a.vadd4s(4 * p, 4 * p, 4 * p + 2)
-    a.vaddp4s(12, 0, 4)
-    a.vaddp4s(13, 8, 22)
-    a.vaddp4s(12, 12, 13)
-    a.vsxtl2d(14, 12)
-    a.vsxtl2d_hi(15, 12)
-    a.str_q(14, 2, 0)
-    a.str_q(15, 2, 16)
-    a.alu_ri("add", 2, 2, 32)
+    for r in 0..6
+        a.vadd4s(2 * r, 2 * r, 2 * r + 1)
+    for row in 0..2
+        b := 6 * row
+        o := if row == 0 then 2 else 5
+        a.vaddp4s(12, b, b + 2)
+        a.vaddp4s(13, b + 4, 22)
+        a.vaddp4s(12, 12, 13)
+        a.vsxtl2d(14, 12)
+        a.vsxtl2d_hi(15, 12)
+        a.str_q(14, o, 0)
+        a.str_q(15, o, 16)
+        a.alu_ri("add", o, o, 32)
     a.alu_ri("add", 1, 4, 0)
     a.alu_ri("sub", 6, 6, 1)
     a.cbnz(6, grptop)
+    a.mov_rr(9, 15)
+    a.mov_rr(2, 5)
     a.alu_ri("sub", 7, 7, 1)
-    a.cbnz(7, rowtop)
+    a.cbz(7, done)
+    a.alu_ri("sub", 7, 7, 1)
+    a.cbnz(7, pairtop)
+    a.bind(done)
     a.ret()
