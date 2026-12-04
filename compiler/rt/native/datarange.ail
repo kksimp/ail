@@ -37,3 +37,30 @@ fn datarange_words(data int, n int) int
         if a > most
             most = a
     most
+
+## `datarange_absmax` when it reads at most `budget` elements (ADR 1499): a list with more, or a list of lists whose
+## rows hold more, counts as `DATARANGE_CAP` without being read, so the guard fails and the checked nest runs. A
+## scan placed before a nest then never costs more than the nest's own passes.
+fn datarange_absmax_upto(xs List[int], depth int, budget int) int
+    p := list_addr(xs)
+    n := load64(p)
+    if n > budget
+        return DATARANGE_CAP
+    if depth == 2
+        data := load64(p + 16)
+        mut total := 0
+        for i in 0..n
+            total += load64(load64(data + 8 * i))
+            if total > budget
+                return DATARANGE_CAP
+    datarange_absmax(xs, depth)
+
+## `acc` times the trip count of a loop from `lo` up to `hi` (none when `hi <= lo`), at most `DATARANGE_CAP`: the
+## passes of a nest that bound a scan's budget.
+fn datarange_work(acc int, lo int, hi int) int
+    if hi <= lo or acc <= 0
+        return 0
+    trips := hi - lo
+    if trips >= DATARANGE_CAP / acc
+        return DATARANGE_CAP
+    acc * trips

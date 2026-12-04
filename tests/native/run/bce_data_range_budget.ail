@@ -1,0 +1,48 @@
+## A small loop nest over a large list it only reads (native.bce.12, ADR 1499): the data-range scan before the nest
+## reads no more elements than the nest has passes, so a 4 x 4 window over a 1,000,000-element frame, taken once per
+## block, runs its checked loop instead of scanning the frame for every block. The sums are the same either way.
+struct Frame
+    cur List[int]
+    pred List[int]
+    stride int
+    sub int
+
+fn Frame.block(mut self, x0 int, y0 int, w int, h int) int
+    mut avg := 0
+    for i in 0..h
+        for j in 0..w
+            mut t := 0
+            for dy in 0..(self.sub + 1)
+                for dx in 0..(self.sub + 1)
+                    t += self.cur[(y0 + i + dy) * self.stride + x0 + j + dx]
+            self.pred[i * w + j] = t
+            avg += t
+    for i in 0..h
+        at := (y0 + i) * self.stride + x0
+        for j in 0..w
+            self.cur[at + j] = (self.cur[at + j] + self.pred[i * w + j]) % 1000
+    avg
+
+## A nest with as many passes as the list has elements: the scan runs and the checks go.
+fn all(xs List[int], n int) int
+    mut t := 0
+    for i in 0..n
+        for j in 0..n
+            for k in 0..2
+                t += xs[i * n + j] * (k + 1)
+    t
+
+fn main()
+    stride := 1000
+    mut f := Frame(
+        cur: [(k * 7919) % 1009 - 504 for k in 0..stride * stride],
+        pred: [0 for _ in 0..16],
+        stride: stride,
+        sub: 1,
+    )
+    mut total := 0
+    for by in 0..240
+        for bx in 0..240
+            total += f.block(bx * 4, by * 4, 4, 4)
+    print(total)
+    print(all(f.cur, stride))
