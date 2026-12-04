@@ -1,0 +1,260 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `os.service(name)` (std.os.6-7, ADR 1517): run as a Windows service. The
+## Service Control Manager (SCM) calls back on threads it makes, where AIL code
+## may not run (the collector can't see them, ffi.cb.4), so nothing here
+## allocates or returns into the system with its registers changed:
+##
+## - `svc_dispatch` runs on a thread `os.service` starts and calls
+##   `StartServiceCtrlDispatcherW`, which returns only when the service stops.
+## - `svc_main` is the `ServiceMain` the SCM starts: it registers the control
+##   handler, reports SERVICE_RUNNING and ends its thread (`ExitThread`, as the
+##   console handler `sig_win_ctrl` does).
+## - The control handler must return a DWORD into the dispatcher, so it is a
+##   few bytes of machine code written at start (`svc_stub`) that use only
+##   volatile registers: STOP and SHUTDOWN count as the console close event,
+##   which `os.signals` delivers as "TERM" (std.os.4), and report
+##   SERVICE_STOP_PENDING; with no channel watching "TERM" the handler
+##   reports SERVICE_STOPPED and ends the process, as an unhandled TERM ends it
+##   elsewhere. INTERROGATE answers NO_ERROR.
+## - `svc_exit`, from `sys_exit`, reports SERVICE_STOPPED with the exit status
+##   when the program ends, however it ends.
+##
+## The advapi32 calls are found with `GetProcAddress`: the PE writer imports
+## from kernel32 only. On Linux and macOS `os.service` does nothing; on ARM64
+## Windows (experimental) it fails until the handler has ARM64 code.
+##
+## Global slot 75 is the block, made by `os.service` (8-byte words unless noted):
+##   +0     state: 1 starting, 2 running, 3 failed
+##   +8     the error of a failed start (GetLastError)
+##   +16    the service status handle
+##   +24, +56, +88   SERVICE_STATUS (7 DWORDs): running, stop pending, stopped
+##   +128   SERVICE_TABLE_ENTRYW[2]
+##   +256, +512, +768   call frames (ffi_struct.ail) of the dispatcher thread,
+##          `svc_main` and `svc_exit`
+##   +1024  RegisterServiceCtrlHandlerExW, +1032 SetServiceStatus,
+##          +1040 StartServiceCtrlDispatcherW, +1048 ExitProcess, +1056 the handler
+##   +1088  the name as a C string; +1600 scratch C strings; +2048 the name in UTF-16
+
+SVC_SLOT := 75
+SV_STATE := 0
+SV_ERR := 8
+SV_HANDLE := 16
+SV_RUNNING := 24
+SV_PENDING := 56
+SV_STOPPED := 88
+SV_TABLE := 128
+SV_FRAME_D := 256
+SV_FRAME_M := 512
+SV_FRAME_X := 768
+SV_REGISTER := 1024
+SV_SET := 1032
+SV_START := 1040
+SV_EXIT := 1048
+SV_STUB := 1056
+SV_CNAME := 1088
+SV_TMP := 1600
+SV_WNAME := 2048
+
+## `os.service(name)` (std.os.6): register with the SCM and report the
+## service running. Fails with kind `other` when the process was not started
+## by the SCM (error 1063), the name is empty or longer than 256 bytes, or it
+## was called before. Nothing to do on Linux and macOS (std.os.7).
+fn os_service(name str, at str)
+    if target() != 3
+        return
+    n := load64(str_addr(name))
+    if n == 0 or n > 256 or atomic_load(global(SVC_SLOT)) != 0 or not svc_x64()
+        os_error(name, K_OTHER, at)
+        return
+    b := heap_reserve(4096)
+    if b < 0
+        os_error(name, K_OTHER, at)
+        return
+    win_cname(b + SV_CNAME, name)
+    win_wide_raw(b + SV_WNAME, b + SV_CNAME)
+    adv := svc_library(b, "advapi32.dll")
+    k32 := svc_library(b, "kernel32.dll")
+    store64(b + SV_REGISTER, svc_proc(b, adv, "RegisterServiceCtrlHandlerExW"))
+    store64(b + SV_SET, svc_proc(b, adv, "SetServiceStatus"))
+    store64(b + SV_START, svc_proc(b, adv, "StartServiceCtrlDispatcherW"))
+    store64(b + SV_EXIT, svc_proc(b, k32, "ExitProcess"))
+    stub := import_call("VirtualAlloc", 0, 4096, 12288, 64)
+    if load64(b + SV_REGISTER) == 0
+        or load64(b + SV_SET) == 0
+        or load64(b + SV_START) == 0
+        or load64(b + SV_EXIT) == 0
+        or stub == 0
+        os_error(name, K_OTHER, at)
+        return
+    store64(b + SV_STUB, stub)
+    # SERVICE_WIN32_OWN_PROCESS; RUNNING accepts STOP and SHUTDOWN.
+    svc_status(b + SV_RUNNING, 4, 5, 0)
+    svc_status(b + SV_PENDING, 3, 0, 0)
+    svc_dword(b + SV_PENDING + 20, 1)
+    svc_dword(b + SV_PENDING + 24, 30000)
+    svc_status(b + SV_STOPPED, 1, 0, 0)
+    svc_stub(b, stub)
+    store64(b + SV_TABLE, b + SV_WNAME)
+    store64(b + SV_TABLE + 8, fn_addr("rt.svc_main"))
+    store64(b + SV_STATE, 1)
+    atomic_store(global(SVC_SLOT), b)
+    th := import_call("CreateThread", 0, 1048576, fn_addr("rt.svc_dispatch"), 0, 65536, 0)
+    if th == 0
+        atomic_store(global(SVC_SLOT), 0)
+        os_error(name, K_OTHER, at)
+        return
+    import_call("CloseHandle", th, 0, 0, 0)
+    while atomic_load(b + SV_STATE) == 1
+        import_call("Sleep", 1, 0, 0, 0)
+    if atomic_load(b + SV_STATE) != 2
+        atomic_store(global(SVC_SLOT), 0)
+        os_error(name, K_OTHER, at)
+
+## Whether this executable is x86-64: the handler is x86-64 code, so ARM64
+## Windows (experimental) fails with kind `other` for now. The PE header's
+## machine field (0x8664).
+fn svc_x64() bool
+    base := import_call("GetModuleHandleA", 0, 0, 0, 0)
+    if base == 0
+        return false
+    nt := base + load8(base + 60) + 256 * load8(base + 61)
+    load8(nt + 4) + 256 * load8(nt + 5) == 34404
+
+## The module `dll`, loaded (0 when missing).
+fn svc_library(b int, dll str) int
+    win_cname(b + SV_TMP, dll)
+    import_call("LoadLibraryA", b + SV_TMP, 0, 0, 0)
+
+## The address of `fn` in module `h`, or 0.
+fn svc_proc(b int, h int, f str) int
+    if h == 0
+        return 0
+    win_cname(b + SV_TMP, f)
+    import_call("GetProcAddress", h, b + SV_TMP, 0, 0)
+
+## Store the low 32 bits of `v` at `p`.
+fn svc_dword(p int, v int)
+    for i in 0..4
+        store8(p + i, v.shr(8 * i).bit_and(255))
+
+## A SERVICE_STATUS at `p` for an own-process service.
+fn svc_status(p int, state int, accepts int, code int)
+    svc_dword(p, 16)
+    svc_dword(p + 4, state)
+    svc_dword(p + 8, accepts)
+    # ERROR_SERVICE_SPECIFIC_ERROR (1066) carries a non-zero exit status.
+    svc_dword(p + 12, if code == 0 then 0 else 1066)
+    svc_dword(p + 16, code)
+    svc_dword(p + 20, 0)
+    svc_dword(p + 24, 0)
+
+## Call the Win64 function `f` with four integer arguments in frame `fr`.
+fn svc_call(fr int, f int, a int, b int, c int, d int) int
+    store64(fr, f)
+    store64(fr + 8 * FW_INT, a)
+    store64(fr + 8 * (FW_INT + 1), b)
+    store64(fr + 8 * (FW_INT + 2), c)
+    store64(fr + 8 * (FW_INT + 3), d)
+    store64(fr + 8 * FW_AL, 0)
+    store64(fr + 8 * FW_NST, 0)
+    ffi_ccall_win(fr)
+    load64(fr + 8 * FW_RI)
+
+## The dispatcher thread: `StartServiceCtrlDispatcherW` returns at once with
+## error 1063 when the SCM did not start the process, else when the service
+## has stopped.
+fn svc_dispatch() int
+    b := load64(global(SVC_SLOT))
+    if svc_call(b + SV_FRAME_D, load64(b + SV_START), b + SV_TABLE, 0, 0, 0) == 0
+        store64(b + SV_ERR, import_call("GetLastError", 0, 0, 0, 0))
+        atomic_store(b + SV_STATE, 3)
+    import_call("ExitThread", 0, 0, 0, 0)
+    0
+
+## `ServiceMain`, on a thread the SCM makes: register the handler (its
+## context is the block), report RUNNING, and end the thread.
+fn svc_main() int
+    b := load64(global(SVC_SLOT))
+    fr := b + SV_FRAME_M
+    h := svc_call(fr, load64(b + SV_REGISTER), b + SV_WNAME, load64(b + SV_STUB), b, 0)
+    if h == 0
+        store64(b + SV_ERR, import_call("GetLastError", 0, 0, 0, 0))
+        atomic_store(b + SV_STATE, 3)
+        import_call("ExitThread", 0, 0, 0, 0)
+        return 0
+    store64(b + SV_HANDLE, h)
+    svc_call(fr, load64(b + SV_SET), h, b + SV_RUNNING, 0, 0)
+    atomic_store(b + SV_STATE, 2)
+    import_call("ExitThread", 0, 0, 0, 0)
+    0
+
+## The program ends with `status` (`sys_exit`): a running service reports
+## SERVICE_STOPPED with it first, so the SCM shows a failed run as failed.
+fn svc_exit(status int)
+    b := atomic_load(global(SVC_SLOT))
+    if b == 0 or atomic_load(b + SV_STATE) != 2
+        return
+    atomic_store(b + SV_STATE, 4)
+    svc_status(b + SV_STOPPED, 1, 0, status.bit_and(4294967295))
+    svc_call(b + SV_FRAME_X, load64(b + SV_SET), load64(b + SV_HANDLE), b + SV_STOPPED, 0, 0)
+
+## The HandlerEx (control in ecx, context in r9) as x86-64 code at `p`. It
+## uses rax, rcx, rdx and r8-r11 only, and the stack only for its calls.
+fn svc_stub(b int, p int)
+    mut at := p
+    sig_watch := global(SIG_TAB)
+    # cmp ecx, 1; je STOP (+19)
+    at = svc_bytes(at, [131, 249, 1, 116, 19])
+    # cmp ecx, 5; je STOP (+14)
+    at = svc_bytes(at, [131, 249, 5, 116, 14])
+    # cmp ecx, 4; je OK (+6)
+    at = svc_bytes(at, [131, 249, 4, 116, 6])
+    # mov eax, 120 (ERROR_CALL_NOT_IMPLEMENTED); ret
+    at = svc_bytes(at, [184, 120, 0, 0, 0, 195])
+    # OK: xor eax, eax; ret
+    at = svc_bytes(at, [49, 192, 195])
+    # STOP: mov rax, &global(SIG_TAB); mov rax, [rax]; test rax, rax; jz NOWATCH (+64)
+    at = svc_bytes(at, [72, 184])
+    at = svc_word(at, sig_watch)
+    at = svc_bytes(at, [72, 139, 0, 72, 133, 192, 116, 64])
+    # cmp qword [rax + ST_WATCH + 8 * 15], 0; je NOWATCH (+54)
+    at = svc_bytes(at, [72, 131, 184])
+    at = svc_dw(at, ST_WATCH + 120)
+    at = svc_bytes(at, [0, 116, 54])
+    # lock inc qword [rax + ST_WIN + 16]: the console close event (TERM, std.os.4)
+    at = svc_bytes(at, [240, 72, 255, 128])
+    at = svc_dw(at, ST_WIN + 16)
+    # SetServiceStatus(handle, &pending), then return NO_ERROR
+    at = svc_set_call(at, b, b + SV_PENDING)
+    at = svc_bytes(at, [72, 131, 196, 40, 49, 192, 195])
+    # NOWATCH: SetServiceStatus(handle, &stopped); ExitProcess(0)
+    at = svc_set_call(at, b, b + SV_STOPPED)
+    at = svc_bytes(at, [49, 201, 72, 184])
+    at = svc_word(at, load64(b + SV_EXIT))
+    at = svc_bytes(at, [255, 208, 204])
+
+## sub rsp, 40; mov rcx, [handle]; mov rdx, status; call SetServiceStatus
+## (the stack stays at rsp - 40 for the caller to restore). 39 bytes.
+fn svc_set_call(at int, b int, status int) int
+    mut a := svc_bytes(at, [72, 131, 236, 40, 72, 185])
+    a = svc_word(a, b + SV_HANDLE)
+    a = svc_bytes(a, [72, 139, 9, 72, 186])
+    a = svc_word(a, status)
+    a = svc_bytes(a, [72, 184])
+    a = svc_word(a, load64(b + SV_SET))
+    svc_bytes(a, [255, 208])
+
+fn svc_bytes(at int, bs List[int]) int
+    for i in 0..bs.len()
+        store8(at + i, bs[i])
+    at + bs.len()
+
+fn svc_dw(at int, v int) int
+    svc_dword(at, v)
+    at + 4
+
+fn svc_word(at int, v int) int
+    store64(at, v)
+    at + 8

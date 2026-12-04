@@ -1270,3 +1270,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1492](1492-gpu-vector-put.md) | `gpu.Vec.put`: an offloaded comprehension writes a vector in place (std.gpu.57) *(delegated)* | Accepted | 2026-12-04 |
 | [1493](1493-gpu-offload-by-work.md) | GPU offload is decided by work (threads times the emitter's per-thread cost), not by thread count (amends std.gpu.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1497](1497-unicode-general-category.md) | `std.unicode` general category: `category(c)`, `is_letter`, `is_mark`, `is_number`, `is_punct`, `is_symbol` (`std.unicode.20-21`) *(delegated)* | Accepted | 2026-12-04 |
+| [1517](1517-os-service.md) | `os.service(name)`: run as a Windows service; stop and shutdown arrive as `"TERM"` on `os.signals`, the exit status is reported (std.os.6-7) *(delegated)* | Accepted | 2026-12-04 |
