@@ -1062,3 +1062,23 @@ pub fn Symbols.literal(mut self, n int) int
         x = 2 * x + self.bool()
         i += 1
     x
+
+## exit_symbol() (8.2.4): whether the tile ended as the specification requires: no more than 14
+## padding bits were invented past the data, and the trailing bits are a one then zeros up to the
+## end of the padding. A decoder that read the wrong symbols almost never lands on this pattern.
+pub fn Symbols.exit_ok(self) bool
+    if self.max_bits < -14
+        return false
+    over := if self.max_bits + 15 < 15 then self.max_bits + 15 else 15
+    trailing := self.bitpos - over
+    pad_end := self.bitpos + (if self.max_bits > 0 then self.max_bits else 0)
+    if trailing < 0 or pad_end > self.end_bit
+        return false
+    mut p := trailing
+    while p < pad_end
+        bit := (self.data[p >> 3].to_int() >> (7 - p.bit_and(7))).bit_and(1)
+        want := if p == trailing then 1 else 0
+        if bit != want
+            return false
+        p += 1
+    true

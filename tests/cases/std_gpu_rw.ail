@@ -1,0 +1,37 @@
+## std.gpu.3: a buffer's reads and writes are whole-block copies (kksimp/ail#1599) with the same numbers as before: floats
+## rounded to single precision, 32-bit integers sign-extended, sums read as `read_i32`, short and empty reads.
+## `decode.open32` on Vulkan fails with `GpuError` (std.gpu.4, std.gpu.25).
+## Prints `gpu rw ok` on every host: where there is neither Metal nor Vulkan it stops there.
+use std.gpu
+use std.gpu.decode
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu rw ok")
+        return
+    n := 10007
+    b := dev.buffer(4 * n + 8)?
+    xs := [(i % 977).to_float() * 0.1 - 31.7 for i in 0..n]
+    b.write_f32(xs)
+    ys := b.read_f32(n)
+    assert(ys.len() == n, "read_f32 length")
+    for i in 0..n
+        assert(ys[i] == xs[i].to_f32().to_float(), "read_f32 is not the single-precision value")
+    assert(b.read_f32(0).len() == 0, "an empty read")
+    assert(b.read_f32(3) == [ys[0], ys[1], ys[2]], "a short read")
+    b.write_i32([-5, 7, 2147483647, -2147483648, 0])
+    assert(b.read_i32(5) == [-5, 7, 2147483647, -2147483648, 0], "read_i32 differs")
+    assert(b.read_sums(2) == [-5, 7], "read_sums differs")
+    t := b.take(6)
+    assert(t.len() == 6 and t[0] == 251 and t[4] == 7, "take differs")
+    # A write shorter than an earlier one leaves the rest as it was.
+    b.write_f32([1.5])
+    assert(b.read_i32(2) == [1069547520, 7], "a short write")
+    # An MSL library on a Vulkan device is a `GpuError` of std.gpu.4, not a trap loading the Objective-C runtime.
+    if dev.vulkan()
+        _ := decode.open32(dev) else e
+            assert(e.why.starts_with("std.gpu.4"), "open32 on Vulkan: {e.why}")
+            print("gpu rw ok")
+            return
+        assert(false, "open32 opened on Vulkan")
+    print("gpu rw ok")

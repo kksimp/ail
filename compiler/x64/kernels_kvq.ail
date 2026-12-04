@@ -1,0 +1,33 @@
+## `rt.vec_mixq8(w, v, step, n, out)` (type.bytes.57, ADR 1470): for each of the `n` (from 1) Q8_0 value blocks at `v`,
+## `step` bytes apart, in order, `c = w[t] * d` (the block's half-precision scale widened: `vcvtph2ps`, then
+## `vcvtss2sd`, both exact; one `vmulsd`, the operands as `w * d`, which commutes bit for bit) is broadcast, and each of
+## the 32 weights (`vpmovsxbd` four at a time, `vcvtdq2pd`, exact) is multiplied by it and added to its double of
+## `out`: the products and sums of the AIL body in compiler/rt/native/kvq.ail, one per feature, in the order of `t`
+## (no fused multiply-add). The 32 sums stay in ymm0..ymm7 across the blocks; ymm14 and ymm15 are scratch (AIL keeps
+## xmm8 to xmm13 across a call). `vcvtph2ps` reads 8 bytes of the block, of which only the scale is used.
+## rdi = w, rsi = v, rdx = step, rcx = n, r8 = out.
+pub fn is_kvq_kernel(name str) bool
+    name == "rt.vec_mixq8"
+
+pub fn gen_kvq_kernel(mut a Asm)
+    for k in 0..8
+        a.vmovupd_rm(k, at(R8, 32 * k))
+    top := a.label()
+    a.bind(top)
+    a.vcvtph2ps_rm(15, at(RSI, 0))
+    a.vcvtss2sd(15, 15, 15)
+    a.vsd_rrm("fmul", 15, 15, at(RDI, 0))
+    a.vbroadcastsd(15, 15)
+    for k in 0..8
+        a.vpmovsxbd_m(0, 14, at(RSI, 2 + 4 * k))
+        a.vcvtdq2pd_y(14, 14)
+        a.vpd256_rrr("fmul", 14, 14, 15)
+        a.vpd256_rrr("fadd", k, k, 14)
+    a.alu_ri("add", RDI, 8)
+    a.alu_rr("add", RSI, RDX)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+    for k in 0..8
+        a.vmovupd_mr(at(R8, 32 * k), k)
+    a.vzeroupper()
+    a.ret()

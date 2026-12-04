@@ -9,6 +9,7 @@ STANDALONE_HELP := ...
 fn standalone_root() str [env fs io]
 fn standalone(args List[str]) [env fs io proc]
 fn lanes_command(rest List[str]) int [clock env fs io proc]
+fn prove_lanes_command(rest List[str]) int [clock env fs io proc]
 PERF_USAGE := "usage: ail perf FILE [ARGS...] | ail perf --explain FN FILE"
 struct PerfLine
     path str
@@ -104,4 +105,4 @@ fn api_syntax(rest List[str]) [clock env fs io proc]
 fn api_cmd(rest List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1786); dropped: private items, doc comments
+trimmed to fit 2000 tokens (~1807); dropped: private items, doc comments

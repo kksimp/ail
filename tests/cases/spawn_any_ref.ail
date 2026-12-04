@@ -1,0 +1,48 @@
+# own.ref.2 (#2075): an `any Trait` value holds a `ref` when a type the program
+# implements the trait for holds one, so it can't be passed to a spawned task.
+trait Drafter
+    fn draft(self) int
+
+trait Sized
+    fn size(self) int
+
+struct State
+    n int
+
+struct RefDrafter
+    st ref State
+
+impl Drafter for RefDrafter
+    fn draft(self) int
+        st := self.st
+        st.n += 1
+        st.n
+
+struct Box
+    w int
+
+impl Sized for Box
+    fn size(self) int
+        self.w
+
+struct Holder
+    d any Drafter
+
+fn work(d any Drafter) int
+    d.draft()
+
+fn work_all(ds List[Holder]) int
+    ds.len()
+
+fn measure(s any Sized) int
+    s.size()
+
+fn main() ! Trapped
+    s := ref State(n: 0)
+    d := RefDrafter(st: s)
+    a := spawn work(d)
+    b := spawn work_all([Holder(d: d)])
+    c := spawn measure(Box(w: 3))
+    print(a.wait()?)
+    print(b.wait()?)
+    print(c.wait()?)

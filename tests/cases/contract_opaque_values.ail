@@ -1,0 +1,26 @@
+# contract.req.1 (#2075): a contract on a method whose receiver holds a Mutex or Channel
+# builds natively; the trap message shows such a field as <Type>.
+struct Inner
+    m Mutex[int]
+
+struct Pool
+    lock Mutex[int]
+    jobs Channel[int]
+    count Atomic[int]
+    inner List[Inner]
+    n int
+
+fn Pool.take(self, k int) int
+    requires k >= 0
+    k + self.n
+
+fn main()
+    p := Pool(
+        lock: Mutex(0),
+        jobs: Channel[int](4),
+        count: Atomic(0),
+        inner: [Inner(m: Mutex(1))],
+        n: 2,
+    )
+    print(p.take(3))
+    print(p.take(-1))
