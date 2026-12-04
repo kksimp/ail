@@ -2393,6 +2393,33 @@ fn main() !
     c.close()
 ```
 
+**std.net.115** — `l.on_demand(wait_ms int) ! NetError` makes a TLS listener get certificates on demand: a handshake whose server name (SNI) no pair of `l` covers, by exact or wildcard name, queues the name and waits up to `wait_ms` (1 to 60000) for the program to add a pair that covers it with `set_certs` (std.net.97), then answers with it. A handshake still uncovered when the wait ends, or one that sent no name, goes on with the pair std.net.97 picks. The wait runs in the `accept` that runs the handshake, so a server with on-demand names accepts from several tasks. The setting survives `set_certs`. It fails with kind `bad_request` on a listener without TLS or for a wait out of range. *(ADR 1512)*
+
+**std.net.116** — `l.unknown_name(ms int) str? ! NetError` gives the next name a handshake queued (std.net.115), lower case, waiting up to `ms` for one (0 does not wait), and `none` when none came. A name waits in the queue once, but is queued again by a later handshake once taken, so a program that is still fetching a certificate may see it twice. The program decides whether a name is allowed (Caddy's `ask`) and how its certificate is got. It fails with kind `bad_request` before `on_demand` and kind `closed` on a closed listener. *(ADR 1512)*
+
+```ail norun rules=std.net.115,std.net.116
+use std.fs
+use std.net
+
+fn issue(l net.Listener, first net.TlsCert) !
+    mut certs := [first]
+    while true
+        name := l.unknown_name(60000)? else continue
+        if fs.exists("certs/{name}.pem")                        # an allowed name with a certificate
+            certs.push(net.TlsCert(cert: fs.read_text("certs/{name}.pem")?, key: fs.read_text("certs/{name}.key")?))
+            l.set_certs(certs)?
+
+fn main() !
+    first := net.TlsCert(cert: fs.read_text("default.pem")?, key: fs.read_text("default.key")?)
+    l := net.listen_tls_certs("0.0.0.0:443", [first], ["http/1.1"])?
+    l.on_demand(10000)?
+    t := spawn issue(l, first)
+    c := l.accept()?
+    print(c.server_name())
+    c.close()
+    t.wait()?
+```
+
 **std.net.50** — `c.start_tls(host str) ! NetError` runs the TLS 1.3 client handshake of `std.net.13`, for `host`, over a `Conn` that was opened in the clear, and makes the connection read and write the decrypted stream from then on; it is the upgrade of SMTP `STARTTLS` and its kin. The certificate rules are `std.net.5`'s. It fails with kind `protocol` when bytes were read from the connection and not yet used (nothing the peer sent in the clear may be taken as part of the session), with kind `other` when the connection already uses TLS, with kind `closed` on a closed connection, and with kind `tls` (or the transport's kind) when the handshake fails; after a failed handshake the connection is only fit to `close`. A program that reads with `read_line` should read the reply that precedes the upgrade and nothing more. *(ADR 1262)*
 
 ```ail rules=std.net.50

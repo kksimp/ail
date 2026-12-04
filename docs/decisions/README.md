@@ -1278,3 +1278,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1535](1535-tls-ocsp-stapling.md) | OCSP stapling on the TLS server: `l.set_ocsp(i, response)`, checked against the certificate, TLS 1.3 and 1.2 (std.net.101) *(delegated)* | Accepted | 2026-12-04 |
 | [1536](1536-tls-client-certificates.md) | Client certificates on the TLS server (mTLS): `l.verify_clients(roots, required)`, `c.client_cert()`, `c.client_name()`, no resumption (std.net.102) *(delegated)* | Accepted | 2026-12-04 |
 | [1503](1503-tls-listener-suites.md) | `l.tls_suites(names)`: a TLS listener's cipher suites in the server's order (std.net.104) *(delegated)* | Accepted | 2026-12-04 |
+| [1512](1512-on-demand-tls.md) | On-demand TLS: `Listener.on_demand(wait_ms)` and `unknown_name(ms)` (std.net.115-116) *(delegated)* | Accepted | 2026-12-04 |

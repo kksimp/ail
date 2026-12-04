@@ -58,7 +58,9 @@ TKS_CROOTS := 40
 TKS_CMODE := 48
 # The suites in the server's order (`tls_suites`, tls_suites.ail, std.net.104), or 0.
 TKS_SUITES := 56
-TKS_BYTES := 64
+# The on-demand block (tls_on_demand.ail, std.net.115), or 0.
+TKS_OD := 64
+TKS_BYTES := 72
 
 # Stages (`TSS_STAGE`): waiting for the ClientHello, for the second one
 # after a HelloRetryRequest, for the client's Finished, done.
@@ -521,6 +523,8 @@ fn ts_server_name(st int, q int, n int, info int) int
 ## `sign` bytes) comes before any that doesn't, so an ECDSA and an RSA pair
 ## for one name serve both kinds of client.
 fn ts_pick(st int, sni int, sigs int, sign int) int
+    # std.net.115: an on-demand listener may wait here for a pair naming `sni`.
+    tod_wait(st, sni)
     cfgs := load64(load64(st + TSS_SET) + TKS_CFGS)
     mut best := tks_at(cfgs, 0)
     mut best_score := 99
@@ -973,6 +977,7 @@ fn tks_new(cfgs int, alpn int, ticket int) int
     store64(set + TKS_TICKET, if ticket == -1 then tsr_new_key() else ticket)
     store64(set + TKS_TLS12, 0)
     store64(set + TKS_SUITES, 0)
+    store64(set + TKS_OD, 0)
     mut most := 0
     for i in 0..load64(cfgs)
         n := load64(tks_at(cfgs, i) + TK_CERTN)
@@ -1061,6 +1066,7 @@ fn net_set_certs(h int, certs List[int], at str)
     store64(set + TKS_CROOTS, load64(old + TKS_CROOTS))
     store64(set + TKS_CMODE, load64(old + TKS_CMODE))
     store64(set + TKS_SUITES, load64(old + TKS_SUITES))
+    store64(set + TKS_OD, load64(old + TKS_OD))
     atomic_store(o + NET_TLS_CFG, set)
 
 ## `c.server_name()` (std.net.97): the host name a TLS client asked for
