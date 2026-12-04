@@ -33,15 +33,16 @@ fn main() !
     port := (l.addr().split(":").last() else "0").to_int() else 0
     t := spawn serve(l, path, big)
     c := net.connect("127.0.0.1", port)?
-    mut got := List[bytes]()
+    # Reads may end anywhere, so the head is gathered until it has 15 bytes.
+    mut head := b""
     mut total := 0
     while true
         s := c.read_bytes(65536)?
         if s.len() == 0
             break
         total += s.len()
-        got.push(s)
-    head := got[0][0..15]
+        if head.len() < 15
+            head = head + s[0..(if s.len() < 15 - head.len() then s.len() else 15 - head.len())]
     print(head)
     print(total)
     c.close()
