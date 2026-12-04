@@ -2553,6 +2553,23 @@ fn main() !
     print(after["http1_requests"] - before["http1_requests"])  # 1
 ```
 
+**std.net.111** — `relay(a Conn, b Conn, idle_ms int) (int, int) ! NetError` copies bytes both ways between two connections, plain or TLS, from the calling task, and returns how many went from `a` to `b` and from `b` to `a`. Bytes already read into either connection's buffer go first. It ends when either side ends its stream (a close, a TLS close_notify, a reset or a broken pipe) or when neither sends for `idle_ms`; it does not close either connection. A write that makes no progress for the receiving connection's timeout, or a TLS failure, fails with that connection's kind. `idle_ms` below 1, or `a` and `b` the same connection, fails with kind `other`. While it runs no other task may use `a` or `b`. *(ADR 1509)*
+
+```ail norun rules=std.net.111
+use std.net
+
+fn tunnel(client net.Conn) !
+    backend := net.connect("127.0.0.1", 9000)?
+    up, down := net.relay(client, backend, 60000)?
+    print("{up} bytes up, {down} down")
+    client.close()
+    backend.close()
+
+fn main() !
+    l := net.listen("127.0.0.1:8080")?
+    tunnel(l.accept()?)?
+```
+
 **std.net.79** — A signature that a certificate's issuer made is checked once per process: the TLS client keeps the pairs (certificate, issuer certificate) whose signature verified, as SHA-256 digests of their DER bytes, up to 256 pairs, oldest replaced first, behind a lock. The result depends on those two certificates alone, so a later handshake that sends the same chain skips the signature checks of the chain and still checks everything else (dates, names, usage, constraints, trust) and the server's own CertificateVerify signature. *(ADR 1372)*
 
 ```ail norun rules=std.net.79
