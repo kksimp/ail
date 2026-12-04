@@ -2609,6 +2609,25 @@ fn main() !
     print("ok")
 ```
 
+**std.net.112** — `tls_options() TlsOptions` gives the TLS client settings of `connect_tls`: `roots str` (PEM certificates to trust instead of the system's roots; `""` for the system's), `verify bool` (`true`), `server_name str` (the name sent as SNI and checked against the certificate; `""` for the host dialled), `client TlsCert?` (a certificate chain and key to present when the server asks; `none`), and `alpn List[str]` (protocols to offer, in order; empty for none). `verify = false` skips the chain and name checks but still requires the server to prove it holds its certificate's key; it is for tests and closed networks. *(ADR 1510)*
+
+**std.net.113** — `connect_tls_with(host str, port int, ms int, opts TlsOptions) Conn ! NetError` is `connect_tls_within` (std.net.77) with `opts`. It fails with kind `bad_request` before dialling when `roots` holds no PEM certificate, `server_name` is not a host name, or an ALPN name is empty, over 255 bytes, or the names total over 200 bytes; with kind `tls` when `client` does not parse. When the server asks for a certificate, `client` is sent with a CertificateVerify in a scheme the request lists (ECDSA P-256, or RSA-PSS for an RSA key); without one, or with no scheme in common, the client answers with no certificate. `c.alpn()` names the protocol the server chose from `alpn`, or `""`. Session tickets are cached per host and options, so a session is never resumed under different trust settings. `HTTPS_PROXY` applies as for `connect_tls`. *(ADR 1510)*
+
+```ail norun rules=std.net.112,std.net.113
+use std.fs
+use std.net
+
+fn main() !
+    mut o := net.tls_options()
+    o.roots = fs.read_text("internal-ca.pem")?
+    o.server_name = "app.internal"
+    o.client = net.TlsCert(cert: fs.read_text("proxy.pem")?, key: fs.read_text("proxy.key")?)
+    o.alpn = ["h2", "http/1.1"]
+    c := net.connect_tls_with("10.0.0.7", 8443, 3000, o)?
+    print(c.alpn())                                             # h2
+    c.close()
+```
+
 **std.net.85** — `lookup_v6(host str) List[str] ! NetError` gives every IPv6 address of `host`, and `lookup_all(host str) List[str] ! NetError` every address of both families with the IPv6 ones first, each family in the resolver's order and without repeats; both fail with kind `NotFound` for a name with none of the family asked for. `lookup` keeps giving IPv4 addresses only. *(ADR 1376)*
 
 **std.net.86** — an IPv6 address is written as RFC 4291 section 2.2 has it: up to eight groups of one to four hex digits, one `::` for a run of zero groups, and the last 32 bits as `a.b.c.d` if wanted; no zone (`%eth0`). Its text from `lookup_v6`, `lookup_all`, `Conn.peer` and `Listener.addr` is the form of RFC 5952: lower case, no leading zeros, the longest run of two or more zero groups (the first of equals) as `::`, and `::ffff:a.b.c.d` for an IPv4-mapped address. A literal is not looked up: it gives itself, so `lookup_all("[::1]")` is `["::1"]` and `lookup("::1")` fails with `NotFound`. A name with a colon that is not a literal is `NotFound`. *(ADR 1376)*

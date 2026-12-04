@@ -681,7 +681,9 @@ fn tc_client_hello(
     for s in [1027, 1283, 2052, 2053, 2054, 1025, 1281, 1537]
         b = tc_w16(ch, b, s)
     # ALPN (RFC 7301): `h2` then `http/1.1`, when the caller can speak HTTP/2.
-    if alpn != 0
+    if alpn > 3
+        b = tco_alpn_ext(ch, b, alpn)
+    elif alpn != 0
         b = tc_w16(ch, b, 16)
         b = tc_w16(ch, b, 14)
         b = tc_w16(ch, b, 12)
@@ -906,7 +908,11 @@ fn tc_alpn(st int, p int, n int) int
         len := tc_r16(p + i + 2)
         if i + 4 + len > n
             return tc_bad(st, "EncryptedExtensions")
-        if ty == 16 and load64(st + TS_ALPNO) != 0
+        if ty == 16 and load64(st + TS_ALPNO) > 3
+            e := tco_alpn_answer(st, p + i + 4, len)
+            if e != 0
+                return e
+        elif ty == 16 and load64(st + TS_ALPNO) != 0
             q := p + i + 4
             if len < 4 or tc_r16(q) + 2 != len or load8(q + 2) + 3 != len
                 return tc_bad(st, "ALPN extension")
@@ -932,11 +938,17 @@ fn tc_connect(o int, host str) int
 ## `tc_connect`, offering ALPN `h2` and `http/1.1` when `alpn` is not 0; the
 ## server's choice is then `TS_ALPN` (2 `h2`, 1 `http/1.1`).
 fn tc_connect_alpn(o int, host str, alpn int) int
+    tc_connect_full(o, host, alpn, 0)
+
+## `tc_connect_alpn` with the client options block `copt` (tls_copts.ail, std.net.113);
+## an `alpn` above 3 is that block, offering its own protocol list.
+fn tc_connect_full(o int, host str, alpn int, copt int) int
     st := obj_new(TS_BYTES, 4)
     for i in 0..TS_BYTES / 8
         store64(st + 8 * i, 0)
     store64(o + NET_TLS, st)
     store64(st + TS_ALPNO, alpn)
+    store64(st + TS_COPT, copt)
     store64(st + TS_REC, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_PBUF, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_HS, alloc_raw(TC_HS_MAX + 16, KIND_BYTES))
@@ -945,7 +957,7 @@ fn tc_connect_alpn(o int, host str, alpn int) int
     for i in 0..4096
         store64(anchor + 8 * i, 0)
     store64(st + TS_ANCHOR, anchor)
-    ckey := "{host}|{str_at(load64(o + NET_PEER))}|{alpn}"
+    ckey := "{host}|{str_at(load64(o + NET_PEER))}|{tco_alpn_key(alpn)}"
     store64(st + TS_KEY, str_addr(ckey))
     mut psk := 0
     # Kind 4, scanned: the entry holds pointers to the ticket and the key, which a bytes block would
@@ -1159,6 +1171,7 @@ fn tc_connect_alpn(o int, host str, alpn int) int
             if m < 5 or 5 + ctxn > m
                 return tc_bad(st, "CertificateRequest")
             copy_bytes(ctx, hs + 5, ctxn)
+            tco_keep_request(st, hs, m)
             e = tc_tr_add(st, hs, m)
             if e != 0
                 return e
@@ -1237,10 +1250,10 @@ fn tc_connect_alpn(o int, host str, alpn int) int
         store8(signed + 97, 0)
         tc_tr_hash(st, signed + 98)
         signedn := 98 + hl
-        roots := tc_cached_roots(st)
+        roots := tco_roots(st)
         if load64(st + TS_MSG) != 0
             return TC_ERR - 1
-        verdict := tv_chain(chain, roots, host, time_now_ms() / 1000)
+        verdict := tco_chain(st, chain, roots, host)
         if verdict != ""
             return tc_err(st, 1, verdict)
         leaf := x_parse(chain[0][0], chain[0][1])
@@ -1308,19 +1321,8 @@ fn tc_connect_alpn(o int, host str, alpn int) int
         return w
     tc_set_keys(st, false, c_hs)
     if ctxn >= 0
-        cm := alloc_raw(ctxn + 16, KIND_BYTES)
-        store8(cm, 11)
-        tc_w16(cm, 1, 0)
-        store8(cm + 3, ctxn + 4)
-        store8(cm + 4, ctxn)
-        copy_bytes(cm + 5, ctx, ctxn)
-        store8(cm + 5 + ctxn, 0)
-        store8(cm + 6 + ctxn, 0)
-        store8(cm + 7 + ctxn, 0)
-        w = tc_write_record(o, 22, cm, ctxn + 8)
-        if w < 0
-            return w
-        e = tc_tr_add(st, cm, ctxn + 8)
+        # std.net.113: the client certificate of the options, or none.
+        e = tco_client_cert(o, st, ctx, ctxn, hl)
         if e != 0
             return e
     tc_tr_hash(st, th)

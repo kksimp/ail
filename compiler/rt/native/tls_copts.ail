@@ -1,0 +1,287 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## TLS client options (std.net.112-113, ADR 1510, #2274): `net.tls_options()`
+## and `net.connect_tls_with(host, port, ms, opts)`: trusted roots from PEM
+## text instead of the system's, verification off, a server name other than
+## the host dialled, a client certificate, and any ALPN list. The handshake is
+## `tc_connect_full` (tls_client.ail) with an options block at `TS_COPT`.
+
+# The client's options block (CO_*), and the CertificateRequest kept for the
+# client certificate. Server connections use these words for TSS_* fields.
+TS_COPT := 408
+TS_CREQ := 416
+
+CO_ROOTS := 0
+CO_VERIFY := 8
+CO_NAME := 16
+CO_CFG := 24
+CO_ALPN := 32
+CO_CHOSEN := 40
+CO_KEY := 48
+CO_ROOTSN := 56
+CO_BYTES := 64
+
+# The most bytes of protocol names one ALPN offer may carry.
+CO_ALPN_MAX := 200
+
+## `net.tls_options()` (std.net.112): verification on, the system roots, the
+## host as the server name, no client certificate, no ALPN.
+fn net_tls_options() int
+    g := obj_new(40, 4)
+    store64(g, str_addr(""))
+    store64(g + 8, 1)
+    store64(g + 16, str_addr(""))
+    store64(g + 24, 0)
+    store64(g + 32, list_addr(List[str]()))
+    g
+
+## `net.connect_tls_with(host, port, ms, opts)` (std.net.113): the `Conn`, or 0.
+fn net_connect_tls_with(host str, port int, ms int, opts int, at str) int
+    url := "{host}:{port}"
+    if ms <= 0
+        return net_fail(url, "other", "a timeout is at least 1 millisecond, not {ms}", at)
+    co := tco_block(opts, url, at)
+    if co == 0
+        return 0
+    pol_net(host, port, "net.connect_tls")
+    px := proxy_find("https", host, port, url, at)
+    if failed()
+        return 0
+    mut h := 0
+    if px != 0
+        h = net_dial_ms(str_at(load64(px)), load64(px + 8), url, ms, at)
+    else
+        h = net_dial_ms(host, port, url, ms, at)
+    if h == 0
+        return 0
+    o := net_obj(h)
+    store64(o + NET_TIMEOUT, ms)
+    if px != 0 and not proxy_tunnel(h, host, port, px, url, at)
+        return 0
+    name := if load64(co + CO_NAME) != 0 then str_at(load64(co + CO_NAME)) else host
+    te := tc_connect_full(o, name, if load64(co + CO_ALPN) != 0 then co else 0, co)
+    store64(o + NET_TIMEOUT, NET_DEFAULT_MS)
+    if te != 0
+        if te <= -1000000
+            msg := str_at(load64(load64(o + NET_TLS) + TS_MSG))
+            net_close(h)
+            return net_fail(url, "tls", msg, at)
+        net_io_fail(o, te, at)
+        net_close(h)
+        return 0
+    net_wrap(h)
+
+## The options block for the program's `TlsOptions` at `opts`, checked: its
+## address, or 0 after a failure for `url`.
+fn tco_block(opts int, url str, at str) int
+    co := obj_new(CO_BYTES, 4)
+    for i in 0..CO_BYTES / 8
+        store64(co + 8 * i, 0)
+    roots := str_at(load64(opts))
+    if roots.len() > 0
+        anchor := obj_new(8 + 16 * 1000, 4)
+        store64(anchor, 0)
+        mut xs := List[List[int]]()
+        if tc_certs(roots, mut xs, anchor) == 0
+            return net_fail(url, "bad_request", "`roots` holds no certificate; it must be PEM with `-----BEGIN CERTIFICATE-----` blocks", at)
+        store64(co + CO_ROOTS, anchor)
+        store64(co + CO_ROOTSN, xs.len())
+    store64(co + CO_VERIFY, if load64(opts + 8).bit_and(255) != 0 then 1 else 0)
+    name := str_at(load64(opts + 16))
+    if name.len() > 0
+        if name.len() > 253 or name.contains(" ")
+            return net_fail(url, "bad_request", "`server_name` `{name}` is not a host name", at)
+        store64(co + CO_NAME, str_addr(name))
+    client := load64(opts + 24)
+    if client != 0
+        cfg := tk_from_pem(str_at(load64(client)), str_at(load64(client + 8)), "`client.cert`", "`client.key`", 0)
+        if load64(cfg + TK_ERR) != 0
+            return net_fail(url, "tls", str_at(load64(cfg + TK_ERR)), at)
+        store64(co + CO_CFG, cfg)
+    alpn := load64(opts + 32)
+    if load64(alpn) > 0
+        mut total := 0
+        for i in 0..load64(alpn)
+            n := load64(tks_at(alpn, i))
+            if n == 0 or n > 255
+                return net_fail(url, "bad_request", "an ALPN protocol name is 1 to 255 bytes", at)
+            total += n + 1
+        if total > CO_ALPN_MAX
+            return net_fail(url, "bad_request", "the ALPN names come to {total} bytes; at most {CO_ALPN_MAX}", at)
+        store64(co + CO_ALPN, alpn)
+    store64(co + CO_KEY, str_addr(tco_key_text(co, roots, client)))
+    co
+
+## What tells sessions with different options apart in the ticket cache: a
+## session resumed under weaker checks than it was made with must not happen.
+fn tco_key_text(co int, roots str, client int) str
+    mut h := 2166136261
+    for s in [roots, if client != 0 then str_at(load64(client)) else ""]
+        p := str_addr(s)
+        for i in 0..load64(p)
+            h = (h.bit_xor(load8(p + 16 + i)) * 16777619).bit_and(4294967295)
+    mut a := ""
+    alpn := load64(co + CO_ALPN)
+    if alpn != 0
+        for i in 0..load64(alpn)
+            a = "{a},{str_at(tks_at(alpn, i))}"
+    "o{load64(co + CO_VERIFY)}:{h}:{a}"
+
+## The ticket-cache key part for the `alpn` argument of `tc_connect_full`.
+fn tco_alpn_key(alpn int) str
+    if alpn > 3
+        return str_at(load64(alpn + CO_KEY))
+    "{alpn}"
+
+## The ALPN extension (RFC 7301) of the options block `co` at `b` of `ch`.
+fn tco_alpn_ext(ch int, b0 int, co int) int
+    alpn := load64(co + CO_ALPN)
+    mut total := 0
+    for i in 0..load64(alpn)
+        total += load64(tks_at(alpn, i)) + 1
+    mut b := tc_w16(ch, b0, 16)
+    b = tc_w16(ch, b, total + 2)
+    b = tc_w16(ch, b, total)
+    for i in 0..load64(alpn)
+        s := tks_at(alpn, i)
+        b = tc_w8(ch, b, load64(s))
+        copy_bytes(ch + b, s + 16, load64(s))
+        b += load64(s)
+    b
+
+## The server's ALPN answer (`n` bytes at `q`) for an offer from options: one
+## of the names offered, kept for `c.alpn()`.
+fn tco_alpn_answer(st int, q int, n int) int
+    co := load64(st + TS_ALPNO)
+    if n < 4 or tc_r16(q) + 2 != n or load8(q + 2) + 3 != n
+        return tc_bad(st, "ALPN extension")
+    pl := load8(q + 2)
+    alpn := load64(co + CO_ALPN)
+    for i in 0..load64(alpn)
+        s := tks_at(alpn, i)
+        if load64(s) == pl and tls_ct_eq(s + 16, q + 3, pl)
+            store64(co + CO_CHOSEN, s)
+            return 0
+    tc_err(st, 0, "the server chose an application protocol that wasn't offered (no_application_protocol)")
+
+## `c.alpn()` for a client connection made with options.
+fn tco_chosen(st int) str
+    s := load64(load64(st + TS_ALPNO) + CO_CHOSEN)
+    if s == 0 then "" else str_at(s)
+
+## The roots to check the server's chain against: those of the options, or
+## the system's (loaded once).
+fn tco_roots(st int) List[List[int]]
+    co := load64(st + TS_COPT)
+    if co == 0
+        return tc_cached_roots(st)
+    if load64(co + CO_VERIFY) == 0
+        return List[List[int]]()
+    anchor := load64(co + CO_ROOTS)
+    if anchor == 0
+        return tc_cached_roots(st)
+    mut out := List[List[int]]()
+    for i in 0..load64(anchor)
+        out.push(x_parse(load64(anchor + 8 + 16 * i), load64(anchor + 16 + 16 * i)))
+    out
+
+## The chain's verdict ("" when trusted); always "" with verification off.
+fn tco_chain(st int, chain List[List[int]], roots List[List[int]], host str) str
+    co := load64(st + TS_COPT)
+    if co != 0 and load64(co + CO_VERIFY) == 0
+        return ""
+    tv_chain(chain, roots, host, time_now_ms() / 1000)
+
+## Keep a copy of the CertificateRequest (`m` bytes at `hs`) for the client's answer.
+fn tco_keep_request(st int, hs int, m int)
+    c := alloc_raw(m + 8, KIND_BYTES)
+    copy_bytes(c, hs, m)
+    store64(st + TS_CREQ, c)
+    store64(st + TS_CREQ + 8, m)
+
+## The signature schemes of the kept CertificateRequest: its `signature_algorithms`
+## list as (address, length) in `out`, or false.
+fn tco_request_sigs(st int, ctxn int, out int) bool
+    p := load64(st + TS_CREQ)
+    m := load64(st + TS_CREQ + 8)
+    mut i := 5 + ctxn
+    if p == 0 or i + 2 > m
+        return false
+    end := i + 2 + tc_r16(p + i)
+    i += 2
+    if end > m
+        return false
+    while i + 4 <= end
+        ty := tc_r16(p + i)
+        len := tc_r16(p + i + 2)
+        if i + 4 + len > end
+            return false
+        if ty == 13 and len >= 2 and tc_r16(p + i + 4) + 2 == len
+            store64(out, p + i + 6)
+            store64(out + 8, len - 2)
+            return true
+        i += 4 + len
+    false
+
+## The client's answer to a CertificateRequest (context `ctxn` bytes at `ctx`):
+## its certificate and CertificateVerify when the options carry one the server
+## accepts, else an empty Certificate (RFC 8446 section 4.4.2). 0, or an error.
+fn tco_client_cert(o int, st int, ctx int, ctxn int, hl int) int
+    co := load64(st + TS_COPT)
+    cfg := if co != 0 then load64(co + CO_CFG) else 0
+    sigs := alloc_raw(16, KIND_BYTES)
+    mut scheme := 0
+    if cfg != 0 and tco_request_sigs(st, ctxn, sigs)
+        scheme = tk_scheme(cfg, load64(sigs), load64(sigs + 8))
+    if scheme == 0
+        cm := alloc_raw(ctxn + 16, KIND_BYTES)
+        store8(cm, 11)
+        tc_w16(cm, 1, 0)
+        store8(cm + 3, ctxn + 4)
+        store8(cm + 4, ctxn)
+        copy_bytes(cm + 5, ctx, ctxn)
+        store8(cm + 5 + ctxn, 0)
+        store8(cm + 6 + ctxn, 0)
+        store8(cm + 7 + ctxn, 0)
+        w := tc_write_record(o, 22, cm, ctxn + 8)
+        if w < 0
+            return w
+        return tc_tr_add(st, cm, ctxn + 8)
+    # The pair's Certificate message has an empty context: rebuild it with ours.
+    base := load64(cfg + TK_CERT)
+    bn := load64(cfg + TK_CERTN)
+    listn := bn - 5
+    n := 5 + ctxn + listn
+    cm := alloc_raw(n + 8, KIND_BYTES)
+    store8(cm, 11)
+    store8(cm + 1, (n - 4).shr(16).bit_and(255))
+    tc_w16(cm, 2, (n - 4).bit_and(65535))
+    store8(cm + 4, ctxn)
+    copy_bytes(cm + 5, ctx, ctxn)
+    copy_bytes(cm + 5 + ctxn, base + 5, listn)
+    mut w := tc_write_record(o, 22, cm, n)
+    if w < 0
+        return w
+    mut e := tc_tr_add(st, cm, n)
+    if e != 0
+        return e
+    signed := alloc_raw(192, KIND_BYTES)
+    for i in 0..64
+        store8(signed + i, 32)
+    copy_bytes(signed + 64, str_addr("TLS 1.3, client CertificateVerify") + 16, 33)
+    store8(signed + 97, 0)
+    tc_tr_hash(st, signed + 98)
+    cv := alloc_raw(1100, KIND_BYTES)
+    sn := tk_sign(cfg, scheme, signed, 98 + hl, cv + 8)
+    if sn < 0
+        return tc_err(st, 0, "the client couldn't sign its certificate's handshake (internal_error)")
+    store8(cv, 15)
+    store8(cv + 1, 0)
+    tc_w16(cv, 2, sn + 4)
+    tc_w16(cv, 4, scheme)
+    tc_w16(cv, 6, sn)
+    w = tc_write_record(o, 22, cv, sn + 8)
+    if w < 0
+        return w
+    tc_tr_add(st, cv, sn + 8)
