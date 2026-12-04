@@ -283,6 +283,7 @@ All verified on Linux x86-64 and macOS ARM64.
 - Bit methods and operators on every sized integer (`bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl`, `shr`, and `& | ^ ~ << >>`), in the type's width, `shr` logical on unsigned types (ADR 1475, type.num.23): `compiler/mir/lower_sizedbits.ail`; tests `sized_bits`, `sized_bits_trap`.
 - `std.log` fields (std-gap lane 19, ADR 1228, `std.log.3-8`): `key=value` fields, JSON lines and a file target.
 - `std.test` golden files and fixture directories (ADR 1229, `test.golden.*`, `test.temp.*` in [19-testing](spec/19-testing.md)).
+- CRLF checkouts (ADR 1513, #2249): `ail fmt` keeps a file's CRLF line endings (tool.fmt.1), and `test.golden` and `ail test`'s `.out` snapshots read a file's CRLF as LF when the output has no carriage return.
 - `std.net.http` gzip responses (ADR 1230, `http.gzip.1-3`): `r.gzip()` and `http.accepts_gzip`.
 - `std.args` subcommands, environment fallbacks and `--version` (ADR 1231, `std.args.9-11`).
 - `Json.pointer` and `Json.merge` (ADR 1232, `json.pointer.1`, `json.merge.1` in [std-json](spec/std-json.md)).
