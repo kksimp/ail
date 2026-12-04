@@ -824,3 +824,29 @@ fn main() ! gpu.GpuError
     dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
     print(out.read_f32(32)[0])
 ```
+
+## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
+
+**std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
+`nvcuda.dll` on Windows, both found by one `extern c` declaration, `ffi.load.1`): device 0, or the number in `AIL_CUDA_DEVICE`.
+It fails with a `GpuError` of this rule where there is no driver or no device. `AIL_GPU=cuda` makes `gpu.open()` open it, and
+`AIL_GPU=vulkan` the Vulkan device. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
+buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
+wrote. Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
+into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
+sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
+this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
+no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
+tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU. *(ADR 1494)*
+
+```ail rules=std.gpu.58 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open_cuda() else e
+        print(e.why)
+        return
+    b := dev.buffer(8)?
+    b.write_i32([1, 2])
+    print("{dev.name()}: {b.read_i32(2)}")
+```

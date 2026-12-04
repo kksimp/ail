@@ -10,6 +10,7 @@
 ## `MTLSize` is 24 bytes and so travels by reference on arm64.
 use std.mem
 use std.env
+use std.gpu.ptx
 
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "ail:rt" fn gpu_vec_sync() int
@@ -33,6 +34,8 @@ pub struct Device
     label str
     ## The Vulkan state block (std.gpu.22); 0 on Metal.
     vk int
+    ## The CUDA context (std.gpu.58); 0 on Metal and Vulkan. `dev` is then the CUDA device number.
+    cu int = 0
 
 ## A block of shared memory both the CPU and the GPU see (std.gpu.3).
 pub struct Buffer
@@ -45,6 +48,8 @@ pub struct Buffer
     ## The byte offset a kernel sees as the buffer's start: a buffer over the pages of a mapped file whose range does
     ## not start on a page (`Device.map_range`, std.gpu.54). `base` is already the range's first byte.
     at int = 0
+    ## CUDA only (std.gpu.58): the context of page-locked host memory at `base` that the device reads at `obj`.
+    cu int = 0
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -57,10 +62,20 @@ pub struct Pipeline
     nbufs int = 0
     nconsts int = 0
     dev int = 0
+    ## CUDA only (std.gpu.58): the context; `lib` is the module and `func` the kernel.
+    cu int = 0
 
 ## True for a pipeline of the Vulkan host (std.gpu.22).
 pub fn Pipeline.vulkan(self) bool
     self.dev != 0
+
+## True for a pipeline built from SPIR-V (std.gpu.58): the Vulkan host's, or the CUDA host's through PTX.
+pub fn Pipeline.spirv(self) bool
+    self.dev != 0 or self.cu != 0
+
+## True where a buffer is plain host memory the program copies with `memmove` (Vulkan and CUDA), not Metal's.
+fn Buffer.plain(self) bool
+    self.dev != 0 or self.cu != 0
 
 ## The address of `p` as an integer.
 fn addr_of(p *u8) int
@@ -163,6 +178,11 @@ fn has_target_metal() bool
 ## Opens the system's default GPU (std.gpu.1). Fails with `GpuError` where
 ## there is no Metal.
 pub fn open() Device ! GpuError
+    host := env.get("AIL_GPU") else ""
+    if host == "cuda"
+        return cu_open()
+    if host == "vulkan"
+        return vk_open()
     if not has_target_metal()
         if fs.exists("/proc/self")
             return vk_open()
@@ -181,6 +201,11 @@ pub fn open() Device ! GpuError
 pub fn open_vulkan() Device ! GpuError
     vk_open()
 
+## Opens the CUDA device explicitly (std.gpu.58): device 0, or the number in `AIL_CUDA_DEVICE`, through the CUDA driver
+## (`libcuda.so.1` on Linux, `nvcuda.dll` on Windows). A `GpuError` where there is no driver or no device.
+pub fn open_cuda() Device ! GpuError
+    cu_open()
+
 ## The device's name, such as `Apple M1` (std.gpu.1).
 pub fn Device.name(self) str
     self.label
@@ -191,6 +216,8 @@ pub fn Device.buffer(self, size int) Buffer ! GpuError
         return GpuError(why: "std.gpu.3: a buffer needs a positive size")
     if self.vk != 0
         return self.vk_buffer(size)
+    if self.cu != 0
+        return self.cu_buffer(size)
     unsafe
         obj := msg2(self.dev, "newBufferWithLength:options:", size, 0)
         if obj == 0
@@ -207,6 +234,10 @@ pub fn Buffer.size(self) int
 ## Releases the buffer; it is not used afterwards (std.gpu.3).
 pub fn Buffer.release(self)
     unsafe
+        if self.cu != 0
+            cuCtxSetCurrent(self.cu)
+            cuMemFreeHost(self.base - self.at)
+            return
         if self.dev != 0
             vkDestroyBuffer(self.dev, self.obj, 0)
             vkFreeMemory(self.dev, self.vmem, 0)
@@ -217,7 +248,7 @@ pub fn Buffer.release(self)
 fn Buffer.put(self, xs List[u8])
     b := bytes.from_list(xs)
     unsafe
-        copy_in(self.dev != 0, self.base, gpu_vec_addr(b), b.len())
+        copy_in(self.plain(), self.base, gpu_vec_addr(b), b.len())
 
 ## Copies `n` bytes to `dst`: by `memcpy` into Metal memory, by `vk_copy` where the host is Vulkan (no libc call).
 fn copy_in(vk bool, dst int, src int, n int)
@@ -239,7 +270,7 @@ fn copy_out(vk bool, base int, n int) bytes
 
 ## The first `n` bytes of the buffer (std.gpu.10).
 pub fn Buffer.take(self, n int) bytes
-    copy_out(self.dev != 0, self.base, n)
+    copy_out(self.plain(), self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
 ## (std.gpu.3). Traps when they do not fit.
@@ -266,8 +297,8 @@ pub fn Buffer.read_i32(self, n int) List[int]
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
 ## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
-    if self.vk != 0
-        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan; use `Device.spirv_pipeline` or a kernel's own pipeline function")
+    if self.spirv()
+        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan or CUDA; use a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
         src := ns_string(source)
@@ -304,6 +335,10 @@ pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
 ## Releases the pipeline (std.gpu.4).
 pub fn Pipeline.release(self)
     unsafe
+        if self.cu != 0
+            cuCtxSetCurrent(self.cu)
+            cuModuleUnload(self.lib)
+            return
         if self.dev != 0
             vkDestroyPipeline(self.dev, self.pso, 0)
             vkDestroyPipelineLayout(self.dev, self.layout, 0)
@@ -377,6 +412,8 @@ fn Device.finish(self, cmd int) ! GpuError
 pub fn Device.run(self, p Pipeline, bufs List[Buffer], consts List[int], n int) ! GpuError
     if n <= 0
         return
+    if self.cu != 0
+        return self.cu_run([Job(p: p, bufs: bufs, consts: consts, n: n)])
     if self.vk != 0
         return self.vk_run([Job(p: p, bufs: bufs, consts: consts, n: n)])
     unsafe
@@ -391,6 +428,8 @@ CONST_SLOT := 256
 ## Runs every job of `jobs` in order in one command buffer, one compute encoder, and waits once (std.gpu.7). A dispatch
 ## sees what the ones before it wrote. A job of no threads is skipped.
 pub fn Device.run_all(self, jobs List[Job]) ! GpuError
+    if self.cu != 0
+        return self.cu_run(jobs)
     if self.vk != 0
         return self.vk_run(jobs)
     cmd := self.encode_all(jobs)?
@@ -418,6 +457,8 @@ pub ENC_SPIN := 8
 ## the call. `AIL_GPU_CHUNK_TIMING=1` prints, for each chunk, when the CPU committed it and when the device started and
 ## ended it, in milliseconds from the call.
 pub fn Device.run_chunks_with(self, chunks List[List[Job]], opts int) ! GpuError
+    if self.cu != 0
+        return self.cu_run(chunks.flatten())
     if self.vk != 0
         return self.vk_run(chunks.flatten())
     timing := (env.get("AIL_GPU_CHUNK_TIMING") else "") == "1"
@@ -472,7 +513,7 @@ pub struct Prepared
 
 ## Encodes `chunks` (as `run_chunks_with`, one command buffer a chunk, the encoding `opts`) and returns them not committed.
 pub fn Device.prepare(self, chunks List[List[Job]], opts int) Prepared ! GpuError
-    assert(self.vk == 0, "std.gpu.50: prepared command buffers are Metal only")
+    assert(self.vk == 0 and self.cu == 0, "std.gpu.50: prepared command buffers are Metal only")
     consts := self.const_slots(chunks)
     if consts.0 == 0
         return GpuError(why: "std.gpu.7: cannot make the buffer of the constants")
@@ -719,7 +760,7 @@ pub fn Device.upload(self, data bytes) Buffer ! GpuError
     b := self.buffer(if n > 0 then n else 1)?
     if n > 0
         unsafe
-            copy_in(b.dev != 0, b.base, gpu_vec_addr(data), n)
+            copy_in(b.plain(), b.base, gpu_vec_addr(data), n)
     b
 
 ## A device buffer holding the `n` bytes of `data` from `off`, copied once with one `memmove` (std.gpu.54): a tensor of a
@@ -739,7 +780,7 @@ pub fn Buffer.put_range(self, at int, data bytes, off int, n int)
     assert(at >= 0 and at + n <= self.size, "std.gpu.54: the copy fits the buffer")
     if n > 0
         unsafe
-            copy_in(self.dev != 0, self.base + at, gpu_vec_addr(data) + off, n)
+            copy_in(self.plain(), self.base + at, gpu_vec_addr(data) + off, n)
 
 ## `map_range`'s copy, with `AIL_GPU_MAP_REPORT=1` a line on stderr saying why (std.gpu.54).
 fn Device.map_copy(self, view bytes, off int, n int, why str) Buffer ! GpuError
@@ -762,6 +803,8 @@ pub fn Device.map_range(self, view bytes, off int, n int) Buffer ! GpuError
     assert(inside, "std.gpu.54: the range is inside the view")
     if self.vk != 0
         return self.map_copy(view, off, n, "Vulkan")
+    if self.cu != 0
+        return self.map_copy(view, off, n, "CUDA")
     if off % 16 != 0
         return self.map_copy(view, off, n, "offset {off} is {off % 16} past a multiple of 16")
     unsafe
@@ -797,7 +840,7 @@ pub fn u4i8_job(
     tw int,
 ) Job
     assert(
-        p.dev == 0 or (rb % 4 == 0 and g % 4 == 0),
+        not p.spirv() or (rb % 4 == 0 and g % 4 == 0),
         "std.gpu.22: the Vulkan kernel needs `rb` and `g` to be multiples of 4",
     )
     groups := rb / g
@@ -805,8 +848,8 @@ pub fn u4i8_job(
 
 ## The pipeline of the `block_u4i8` kernel (std.gpu.9).
 pub fn Device.u4i8_pipeline(self) Pipeline ! GpuError
-    if self.vk != 0
-        return self.vk_pipeline(spv_u4i8(), 3, 5)
+    if self.spirv()
+        return self.spv_pipeline(spv_u4i8(), 3, 5, VK_GROUP)
     self.pipeline(U4I8_MSL, "u4i8")
 
 ## The first `n` 32-bit integers of the buffer, as the sums a kernel wrote (std.gpu.9).
@@ -818,7 +861,7 @@ U4I8_1_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int dot4(
 ## The pipeline of the one-lane `block_u4i8` kernel (std.gpu.9): 16-byte loads, for `tw` 1 and a `g` that is a multiple of 16
 ## (and so `rb`); use it with `gpu.u4i8_job` in place of `Device.u4i8_pipeline` there.
 pub fn Device.u4i8_pipeline_1(self) Pipeline ! GpuError
-    if self.vk != 0
+    if self.spirv()
         return self.u4i8_pipeline()
     self.pipeline(U4I8_1_MSL, "u4i8_1")
 
@@ -830,13 +873,13 @@ U4I8_SIMD_MSL := "#include <metal_stdlib>\nusing namespace metal;\nstatic int do
 ## The pipeline of the SIMD-group `block_u4i8` kernel for one lane (std.gpu.9), to run with `gpu.u4i8_simd_job`: `tw` 1,
 ## `g` a power of two from 16 to 512 (so `rb` is a multiple of 16).
 pub fn Device.u4i8_pipeline_simd(self) Pipeline ! GpuError
-    if self.vk != 0
+    if self.spirv()
         return self.u4i8_pipeline()
     self.pipeline(U4I8_SIMD_MSL, "u4i8_simd")
 
 ## The dispatch of `Device.u4i8_pipeline_simd` (std.gpu.9): the arguments of `gpu.u4i8_job` with `tw` 1; one SIMD group a row.
 pub fn u4i8_simd_job(p Pipeline, w Buffer, xt Buffer, out Buffer, rb int, g int, r0 int, r1 int) Job
-    if p.dev != 0
+    if p.spirv()
         return u4i8_job(p, w, xt, out, rb, g, r0, r1, 1)
     Job(p: p, bufs: [w, xt, out], consts: [rb, g, r0, rb / g, 1], n: (r1 - r0) * 32)
 
@@ -2988,19 +3031,34 @@ fn spv_fold_f64(soft bool) List[int]
 ## The SPIR-V pipeline of a GGUF kernel (`q8_0`, `q4_0` or `q4_k`; std.gpu.14, std.gpu.15), for `std.gpu.quant`: the
 ## buffers `w`, `xt`, `out` and the constants `nb, r0, tw`. A `GpuError` where the host is not Vulkan.
 pub fn Device.quant_pipeline(self, kind str) Pipeline ! GpuError
-    if self.vk == 0
-        return GpuError(why: "std.gpu.22: quant_pipeline is the Vulkan host's; Metal has its own MSL")
+    if not self.spirv()
+        return GpuError(why: "std.gpu.22: quant_pipeline is the Vulkan and CUDA hosts'; Metal has its own MSL")
     if kind == "q8_0"
-        return self.vk_pipeline(spv_q8_0(), 3, 3)
+        return self.spv_pipeline(spv_q8_0(), 3, 3, VK_GROUP)
     if kind == "q4_0"
-        return self.vk_pipeline(spv_q4_0(), 3, 3)
+        return self.spv_pipeline(spv_q4_0(), 3, 3, VK_GROUP)
     if kind == "q4_k"
-        return self.vk_pipeline(spv_q4_k(), 3, 3)
+        return self.spv_pipeline(spv_q4_k(), 3, 3, VK_GROUP)
     GpuError(why: "std.gpu.22: no kernel `{kind}`")
 
 ## True where the device is a Vulkan one (std.gpu.22).
 pub fn Device.vulkan(self) bool
     self.vk != 0
+
+## True where the device is a CUDA one (std.gpu.58).
+pub fn Device.cuda(self) bool
+    self.cu != 0
+
+## True where the device runs the SPIR-V kernels (std.gpu.58): Vulkan loads them, CUDA loads their PTX translation. Metal
+## runs MSL instead.
+pub fn Device.spirv(self) bool
+    self.vk != 0 or self.cu != 0
+
+## A pipeline of the SPIR-V `code` over `nbufs` buffers, `nconsts` constants and `local` threads a group, on Vulkan or CUDA.
+fn Device.spv_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
+    if self.cu != 0
+        return self.cu_pipeline(code, nbufs, nconsts, local)
+    self.vk_pipeline_local(code, nbufs, nconsts, local)
 
 ## A test kernel of the arithmetic (std.gpu.22): `out[i] = op(a[i], b[i])` for the operation number in the first constant (0 add,
 ## 1 sub, 2 mul, 3 div, 4 sqrt, 5 less-than as 1.0 or 0.0, 6 floor, 7 ceil, 8 exp, 9 a rounded to half precision and back, 10
@@ -3048,31 +3106,32 @@ fn spv_sftest(soft bool) List[int]
 ## std.gpu.13), for `std.gpu.decode`. Binary64 buffers need `shaderFloat64` and `shaderInt64` on the device. A `GpuError`
 ## where the host is not Vulkan.
 pub fn Device.decode_pipeline(self, kind str) Pipeline ! GpuError
-    if self.vk == 0
-        return GpuError(why: "std.gpu.22: decode_pipeline is the Vulkan host's; Metal has its own MSL")
-    soft := vk_st(self.vk, 7) == 0
+    if not self.spirv()
+        return GpuError(why: "std.gpu.22: decode_pipeline is the Vulkan and CUDA hosts'; Metal has its own MSL")
+    # Every CUDA device has native binary64 (std.gpu.58).
+    soft := self.cu == 0 and vk_st(self.vk, 7) == 0
     if kind == "rms"
-        return self.vk_pipeline_local(spv_rms_f64(soft), 3, 4, 64)
+        return self.spv_pipeline(spv_rms_f64(soft), 3, 4, 64)
     if kind == "rope"
-        return self.vk_pipeline_local(spv_rope_f64(soft), 3, 1, 64)
+        return self.spv_pipeline(spv_rope_f64(soft), 3, 1, 64)
     if kind == "add"
-        return self.vk_pipeline_local(spv_add_f64(soft), 3, 0, 64)
+        return self.spv_pipeline(spv_add_f64(soft), 3, 0, 64)
     if kind == "swiglu"
-        return self.vk_pipeline_local(spv_swiglu_f64(soft), 3, 0, 64)
+        return self.spv_pipeline(spv_swiglu_f64(soft), 3, 0, 64)
     if kind == "kv"
-        return self.vk_pipeline_local(spv_kv_append_f16(soft), 4, 2, 64)
+        return self.spv_pipeline(spv_kv_append_f16(soft), 4, 2, 64)
     if kind == "attn"
-        return self.vk_pipeline_local(spv_attn_f16(soft), 5, 7, 64)
+        return self.spv_pipeline(spv_attn_f16(soft), 5, 7, 64)
     if kind == "argmax"
-        return self.vk_pipeline_local(spv_argmax_f64(soft), 2, 1, 256)
+        return self.spv_pipeline(spv_argmax_f64(soft), 2, 1, 256)
     if kind == "fold"
-        return self.vk_pipeline_local(spv_fold_f64(soft), 7, 12, 64)
+        return self.spv_pipeline(spv_fold_f64(soft), 7, 12, 64)
     if kind == "sftest"
-        return self.vk_pipeline_local(spv_sftest(soft), 3, 1, 64)
+        return self.spv_pipeline(spv_sftest(soft), 3, 1, 64)
     GpuError(why: "std.gpu.22: no decode op `{kind}`")
 
 ## Makes this device's decode ops use the software binary64 (std.gpu.22) even where the device has native 64-bit floats and
-## integers, so the software path is testable anywhere. Call it before `decode.open`.
+## integers, so the software path is testable anywhere. Call it before `decode.open`. On CUDA it does nothing (std.gpu.58).
 pub fn Device.force_soft_f64(self)
     if self.vk != 0
         unsafe
@@ -3606,8 +3665,8 @@ pub struct Library
 
 ## Compiles the MSL `source` once (std.gpu.4).
 pub fn Device.library(self, source str) Library ! GpuError
-    if self.vk != 0
-        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan; use a kernel's own pipeline function")
+    if self.spirv()
+        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan or CUDA; use a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
         opts := compile_options()
@@ -3830,3 +3889,251 @@ pub fn u4i8_fast_job(
     if tw == 1
         return u4i8_rows_job(p, w, xt, out, rb, g, r0, r1, 4)
     u4i8_rowsw_job(p, w, xt, out, rb, g, r0, r1, fast_rpt(tw, r1 - r0), tw)
+
+## ---- The CUDA host (std.gpu.58, ADR 1494): Linux and Windows on x86-64. The same `Device`, `Buffer`, `Pipeline`, `Job` and
+## `run_all` as the other hosts, over the CUDA driver API, which every NVIDIA display driver installs (`libcuda.so.1`,
+## `nvcuda.dll`); no toolkit or compiler is involved. A kernel is the SPIR-V module the Vulkan host would load, translated
+## to PTX by `std.gpu.ptx` and compiled by the driver. A `Device` of this host has a non-zero `cu` (its context); buffers
+## are page-locked host memory mapped into the device, so the program reads and writes them in place as on Vulkan. Jobs
+## run in order on the context's default stream, so a dispatch sees what the ones before it wrote (std.gpu.7).
+
+extern c "libcuda.so.1|nvcuda.dll" fn cuInit(flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuDeviceGetCount(out int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuDeviceGet(out int, ordinal int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuDeviceGetName(name int, len int, dev int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuDevicePrimaryCtxRetain(out int, dev int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuCtxSetCurrent(ctx int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuCtxSynchronize() i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemHostAlloc(out int, size int, flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemHostGetDevicePointer_v2(out int, p int, flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemFreeHost(p int) i32
+
+extern c "libcuda.so.1|nvcuda.dll" fn cuModuleLoadDataEx(
+    out int,
+    image int,
+    n int,
+    opts int,
+    vals int,
+) i32
+
+extern c "libcuda.so.1|nvcuda.dll" fn cuModuleGetFunction(out int, m int, name int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuModuleUnload(m int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGetErrorName(err int, out int) i32
+
+extern c "libcuda.so.1|nvcuda.dll" fn cuLaunchKernel(
+    f int,
+    gx int,
+    gy int,
+    gz int,
+    bx int,
+    by int,
+    bz int,
+    shared int,
+    stream int,
+    params int,
+    extra int,
+) i32
+
+## Workgroups of one row of a CUDA grid, as the SPIR-V kernels read their thread number (`spv_begin`).
+CU_ROW_GROUPS := 32768
+## `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`.
+CU_HOST_MAPPED := 3
+## Bytes of the driver's error log for a PTX that does not load.
+CU_LOG := 8192
+
+## True where a CUDA driver is installed (the load of an absent library would trap).
+fn cu_driver_present() bool
+    for d in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/wsl/lib",
+        "/usr/local/cuda/lib64",
+    ]
+        if fs.exists("{d}/libcuda.so.1")
+            return true
+    root := env.get("SystemRoot") else ""
+    root != "" and fs.exists("{root}\\System32\\nvcuda.dll")
+
+fn cu_check(r i32, what str) ! GpuError
+    code := r.to_int()
+    if code != 0
+        mut name := ""
+        unsafe
+            cell := vk_rec(1)
+            if cuGetErrorName(code, addr_int(cell)).to_int() == 0 and cell.read() != 0
+                name = " {vk_text(cell.read(), 64)}"
+        return GpuError(why: "std.gpu.58: {what} failed (CUresult {code}{name})")
+
+fn cu_open() Device ! GpuError
+    if not cu_driver_present()
+        return GpuError(why: "std.gpu.58: no CUDA driver (libcuda.so.1 or nvcuda.dll)")
+    ordinal := (env.get("AIL_CUDA_DEVICE") else "0").to_int() else 0
+    unsafe
+        cu_check(cuInit(0), "cuInit")?
+        cell := vk_rec(1)
+        cu_check(cuDeviceGetCount(addr_int(cell)), "cuDeviceGetCount")?
+        count := cell.read().bit_and(4294967295)
+        if ordinal < 0 or ordinal >= count
+            return GpuError(why: "std.gpu.58: no CUDA device {ordinal} ({count} found)")
+        cell.write(0)
+        cu_check(cuDeviceGet(addr_int(cell), ordinal), "cuDeviceGet")?
+        dev := cell.read().bit_and(4294967295)
+        name := vk_rec(32)
+        cu_check(cuDeviceGetName(addr_int(name), 255, dev), "cuDeviceGetName")?
+        label := vk_text(addr_int(name), 255)
+        mem.free(name)
+        cell.write(0)
+        cu_check(cuDevicePrimaryCtxRetain(addr_int(cell), dev), "cuDevicePrimaryCtxRetain")?
+        ctx := cell.read()
+        mem.free(cell)
+        cu_check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent")?
+        Device(dev: dev, queue: 0, label: label, vk: 0, cu: ctx)
+
+## A buffer of page-locked host memory mapped into the device, zeroed.
+fn Device.cu_buffer(self, size int) Buffer ! GpuError
+    unsafe
+        cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+        words := (size + 7) / 8
+        cell := vk_rec(1)
+        cu_check(
+            cuMemHostAlloc(addr_int(cell), words * 8, CU_HOST_MAPPED),
+            "cuMemHostAlloc of {size} bytes",
+        )?
+        base := cell.read()
+        memset(base, 0, words * 8)
+        cu_check(
+            cuMemHostGetDevicePointer_v2(addr_int(cell), base, 0),
+            "cuMemHostGetDevicePointer",
+        )?
+        dptr := cell.read()
+        mem.free(cell)
+        Buffer(obj: dptr, base: base, size: size, vmem: 0, dev: 0, cu: self.cu)
+
+## The PTX translation of the SPIR-V `code` (std.gpu.58), loaded by the driver.
+fn Device.cu_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
+    text := ptx.from_spirv(code) else e
+        return GpuError(why: "{e}")
+    unsafe
+        cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+        log := vk_rec(CU_LOG / 8)
+        # Two `CUjit_option`s (32-bit): the error log buffer (5) and its size (6); their values are pointer-sized.
+        opts := vk_rec(1)
+        opts.write(w32(5, 6))
+        vals := vk_rec(2)
+        vals.write(addr_int(log))
+        vals.offset(1).write(CU_LOG)
+        cell := vk_rec(1)
+        src := mem.cstr(text)
+        r := cuModuleLoadDataEx(
+            addr_int(cell),
+            addr_of(src),
+            2,
+            addr_int(opts),
+            addr_int(vals),
+        ).to_int()
+        mem.free(src)
+        if r != 0
+            why := vk_text(addr_int(log), CU_LOG)
+            mem.free(log)
+            return GpuError(why: "std.gpu.58: the driver did not load the PTX (CUresult {r}): {why}")
+        mem.free(log)
+        module := cell.read()
+        entry := mem.cstr("ail_kernel")
+        cu_check(
+            cuModuleGetFunction(addr_int(cell), module, addr_of(entry)),
+            "cuModuleGetFunction",
+        )?
+        mem.free(entry)
+        Pipeline(
+            lib: module,
+            func: cell.read(),
+            pso: 0,
+            width: local,
+            layout: 0,
+            nbufs: nbufs,
+            nconsts: nconsts,
+            dev: 0,
+            cu: self.cu,
+        )
+
+## The PTX text of a SPIR-V kernel of `std.gpu` (std.gpu.58), as the CUDA host loads it, on any host: `u4i8`, the quant
+## kinds of `quant_pipeline` and the decode ops of `decode_pipeline`. For tools that check or read the translation.
+pub fn cuda_ptx(kind str) str ! GpuError
+    code := if kind == "u4i8"
+        spv_u4i8()
+    elif kind == "q8_0"
+        spv_q8_0()
+    elif kind == "q4_0"
+        spv_q4_0()
+    elif kind == "q4_k"
+        spv_q4_k()
+    elif kind == "rms"
+        spv_rms_f64(false)
+    elif kind == "rope"
+        spv_rope_f64(false)
+    elif kind == "add"
+        spv_add_f64(false)
+    elif kind == "swiglu"
+        spv_swiglu_f64(false)
+    elif kind == "kv"
+        spv_kv_append_f16(false)
+    elif kind == "attn"
+        spv_attn_f16(false)
+    elif kind == "argmax"
+        spv_argmax_f64(false)
+    elif kind == "fold"
+        spv_fold_f64(false)
+    elif kind == "sftest"
+        spv_sftest(false)
+    else
+        return GpuError(why: "std.gpu.58: no kernel `{kind}`")
+    ptx.from_spirv(code) else e
+        return GpuError(why: "{e}")
+
+## Runs the jobs in order on the default stream and waits once.
+fn Device.cu_run(self, jobs List[Job]) ! GpuError
+    mut live := List[Job]()
+    for j in jobs
+        if j.n > 0
+            if j.p.cu == 0
+                return GpuError(why: "std.gpu.58: a pipeline of another host was given to the CUDA host")
+            if j.bufs.len() != j.p.nbufs or j.consts.len() != j.p.nconsts
+                return GpuError(why: "std.gpu.5: the job binds {j.bufs.len()} buffers and {j.consts.len()} constants, its pipeline takes {j.p.nbufs} and {j.p.nconsts}")
+            live.push(j)
+    if live.len() == 0
+        return
+    unsafe
+        cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+        for j in live
+            nb := j.bufs.len()
+            na := nb + j.consts.len() + 1
+            args := vk_rec(na)
+            ptrs := vk_rec(na)
+            for b in 0..nb
+                off := if b < j.offs.len() then j.offs[b] else 0
+                args.offset(b).write(j.bufs[b].obj + j.bufs[b].at + off)
+            for k in 0..j.consts.len()
+                args.offset(nb + k).write(j.consts[k].bit_and(4294967295))
+            args.offset(na - 1).write(j.n)
+            for i in 0..na
+                ptrs.offset(i).write(addr_int(args) + 8 * i)
+            groups := (j.n + j.p.width - 1) / j.p.width
+            r := cuLaunchKernel(
+                j.p.func,
+                groups.min(CU_ROW_GROUPS),
+                (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
+                1,
+                j.p.width,
+                1,
+                1,
+                0,
+                0,
+                addr_int(ptrs),
+                0,
+            )
+            mem.free(args)
+            mem.free(ptrs)
+            cu_check(r, "cuLaunchKernel")?
+        cu_check(cuCtxSynchronize(), "the kernels")?
