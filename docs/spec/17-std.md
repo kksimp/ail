@@ -2309,6 +2309,19 @@ fn main() !
     l.set_certs([pair("example.com")?, pair("wildcard.example.net")?])?
 ```
 
+**std.net.114** — `l.start_tls(certs List[TlsCert], protocols List[str]) ! NetError` makes the plain listener `l` a TLS listener, as if `listen_tls_certs` (std.net.97) had opened it with `certs` and `protocols`: every `accept` from then on runs the TLS handshake. It serves a listener from `listen_with` (std.net.103), so a TLS port can share its port, set its backlog, or adopt an inherited descriptor. It fails with kind `bad_request` on a listener that already speaks TLS (`set_certs` changes its certificates) and for an empty `certs`, with kind `tls` for a pair that does not load, and with kind `closed` on a closed listener; on a failure the listener stays as it was. *(ADR 1511)*
+
+```ail norun rules=std.net.114
+use std.fs
+use std.net
+
+fn main() !
+    l := net.listen("0.0.0.0:443")?                            # or `listen_with`, std.net.103
+    l.start_tls([net.TlsCert(cert: fs.read_text("site.pem")?, key: fs.read_text("site.key")?)], ["h2", "http/1.1"])?
+    c := l.accept()?
+    print(c.alpn())
+```
+
 **std.net.98** — Session resumption on the TLS server (RFC 8446 section 2.2). After each full handshake a TLS listener sends the client one session ticket: the session's suite, its pre-shared key, its server name and the time it was issued, sealed with AES-256-GCM under the listener's ticket key. A client that offers the ticket back (`pre_shared_key` with `psk_dhe_ke`) gets a resumed handshake: no Certificate and no CertificateVerify, and a fresh X25519 exchange, so a stolen ticket key does not expose past sessions' traffic. The server keeps no session cache. A ticket is accepted only on the first ClientHello (not after a HelloRetryRequest), for up to 7200 seconds after it was issued, for the same cipher suite and the same server name; otherwise the handshake is a full one, as it is for a client that offers no ticket. A ticket whose binder doesn't verify fails the handshake with the alert `decrypt_error`. Early data (0-RTT) is never accepted. The ticket key is 32 random bytes made when the listener opens, kept by `set_certs` (`std.net.97`), and never leaves the process, so tickets from one process are not accepted by another. `c.resumed() bool` on a `Conn` from a TLS listener says whether its handshake resumed a session; it is `false` on any other connection. The client side is `std.tls.5`. *(ADR 1532)*
 
 ```ail norun rules=std.net.98
