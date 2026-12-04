@@ -44,7 +44,7 @@ tests: 13 (`ail test` lists them)
 
 ## mir (1393 items)
 
-## msl (52 items)
+## msl (55 items)
 
 ## obj (69 items)
 

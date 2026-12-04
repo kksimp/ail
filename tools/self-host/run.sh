@@ -30,6 +30,9 @@
 #                 ONLY=none skips stage T (the fixed point alone, as seed.sh asks).
 #   TESTS_ONLY=1  with STAGE1: skip stages 2 and 3 and run stage T with STAGE1
 #                 as the compiler (this checks the harness itself).
+#   SHORT=1       stage 1 is built by the checkout's .native/ail with stage 2's arguments, and stage 3 is skipped when
+#                 stage 1 == stage 2 byte for byte: stage 2 is then the very program that built it, so on the same
+#                 input it writes the same bytes again (seed.sh asks for this).
 #
 # Writes only under OUT_DIR (default: a temp directory); leaves the stage
 # executables and report.md there. Delete it when done: the executables are
@@ -80,13 +83,21 @@ missing=0
 say ""
 
 # ---- stage 1: the seed-hosted build ----
-say "## Stage 1: ./ail build compiler/main.ail"
+if [ -n "${SHORT:-}" ]; then say "## Stage 1: .native/ail builds compiler/main.ail"; else say "## Stage 1: ./ail build compiler/main.ail"; fi
 if [ -n "${STAGE1:-}" ]; then
     stage1="$STAGE1"
     say "stage 1 supplied: $stage1"
 else
     stage1="$out/stage1"
-    if ./ail build compiler/main.ail -o "$stage1" --target "$TARGET" > "$out/stage1.log" 2>&1; then
+    s1() {   # SHORT: the checkout's own compiler (.native/ail, which ./ail builds first) builds stage 1 with the
+             # arguments stage 2 gets below, so the two can be byte-identical; else `ail build` as before.
+        if [ -n "${SHORT:-}" ]; then
+            ./ail help > /dev/null 2>&1 && build_with "$root/.native/ail" compiler/main.ail "$stage1" && cat "$stage1.err"
+        else
+            ./ail build compiler/main.ail -o "$stage1" --target "$TARGET"
+        fi
+    }
+    if s1 > "$out/stage1.log" 2>&1; then
         say "built $stage1 ($(wc -c < "$stage1") bytes)"
     else
         problems=$(grep -c 'error\[' "$out/stage1.log")
@@ -137,17 +148,21 @@ if [ -z "${STAGE1:-}" ]; then
     fi
 fi
 say ""
-say "## Stage 3: stage 2 builds compiler/main.ail (the fixed point)"
-if build_with "$out/stage2" compiler/main.ail "$out/stage3"; then
-    if cmp -s "$out/stage2" "$out/stage3"; then
-        say "stage 2 == stage 3 (byte-identical): fixed point reached"
-    else
-        say "stage 2 != stage 3"
-        cmp "$out/stage2" "$out/stage3" 2>&1 | head -1 | tee -a "$report"
-        blocked "stage 3" "no fixed point"
-    fi
+if [ -n "${SHORT:-}" ] && [ -z "${STAGE1:-}" ] && cmp -s "$out/stage1" "$out/stage2"; then
+    say "## Stage 3: skipped (SHORT): stage 2 is stage 1 byte for byte, so it rebuilds itself: fixed point reached"
 else
-    blocked "stage 3" "stage 2 can't build compiler/main.ail (see $out/stage3.err)"
+    say "## Stage 3: stage 2 builds compiler/main.ail (the fixed point)"
+    if build_with "$out/stage2" compiler/main.ail "$out/stage3"; then
+        if cmp -s "$out/stage2" "$out/stage3"; then
+            say "stage 2 == stage 3 (byte-identical): fixed point reached"
+        else
+            say "stage 2 != stage 3"
+            cmp "$out/stage2" "$out/stage3" 2>&1 | head -1 | tee -a "$report"
+            blocked "stage 3" "no fixed point"
+        fi
+    else
+        blocked "stage 3" "stage 2 can't build compiler/main.ail (see $out/stage3.err)"
+    fi
 fi
 fi
 say ""
