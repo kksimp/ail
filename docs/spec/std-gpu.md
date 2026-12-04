@@ -819,3 +819,23 @@ fn main() ! gpu.GpuError
     dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
     print(out.read_f32(32)[0])
 ```
+
+**std.gpu.60** — *(experimental)* `--accel` on Linux and Windows. The comprehensions std.gpu.6 offloads to Metal on
+macOS run on a Vulkan device there (`libvulkan.so.1`, `vulkan-1.dll`; the best of discrete, integrated, virtual, other
+and CPU devices with a compute queue and `shaderInt64`), under the same rules: the same subset, arguments, minimum,
+`--deny accel`, `--deterministic`, fallback and `gpu.Vec` queueing (std.gpu.8). The kernel is SPIR-V 1.3 the compiler
+emits for the same function (`compiler/spirv`): `int` is a 64-bit integer, `float` single precision, every float add,
+subtract, multiply and divide without contraction, `and` and `or` evaluate their right side only when it decides, and
+`sqrt`, `abs`, `min` and `max` are those of `GLSL.std.450`. A kernel outside that emitter's subset (a sized-integer
+value, a float `%`) has no module and runs on the CPU off macOS; `AIL_PAR_LOG=1` says so. Buffers are host-visible
+memory, as Metal's shared buffers are. *(ADR 1496)*
+
+```ail rules=std.gpu.60 norun
+fn scale(xs List[float], k float, i int) float
+    xs[i] * k
+
+fn main()
+    xs := [i.to_float() for i in 0..8192]
+    ys := [scale(xs, 0.5, i) par for i in 0..8192]
+    print(ys[3])
+```
