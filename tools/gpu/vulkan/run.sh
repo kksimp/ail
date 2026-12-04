@@ -50,9 +50,9 @@ PY
     rm -f "$work/vk.log"
     if [ "$layer" = 1 ]; then
         VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_SETTINGS_PATH="$work/vk_layer_settings.txt" \
-            AIL_PAR_LOG=1 "$work/$t" > "$work/$t.out" 2> "$work/$t.err"
+            AIL_GPU=vulkan AIL_PAR_LOG=1 "$work/$t" > "$work/$t.out" 2> "$work/$t.err"
     else
-        AIL_PAR_LOG=1 "$work/$t" > "$work/$t.out" 2> "$work/$t.err"
+        AIL_GPU=vulkan AIL_PAR_LOG=1 "$work/$t" > "$work/$t.out" 2> "$work/$t.err"
     fi
     if ! diff -q "$work/$t.out" "tests/cases/$t.out" > /dev/null; then
         echo "FAIL $t: output differs"; diff "$work/$t.out" "tests/cases/$t.out" | head -20; fail=1

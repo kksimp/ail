@@ -882,7 +882,10 @@ emits for the same function (`compiler/spirv`): `int` is a 64-bit integer, `floa
 subtract, multiply and divide without contraction, `and` and `or` evaluate their right side only when it decides, and
 `sqrt`, `abs`, `min` and `max` are those of `GLSL.std.450`. A kernel outside that emitter's subset (a sized-integer
 value, a float `%`) has no module and runs on the CPU off macOS; `AIL_PAR_LOG=1` says so. Buffers are host-visible
-memory, as Metal's shared buffers are. *(ADR 1496)*
+memory, as Metal's shared buffers are. *(ADR 1496)* Where a CUDA driver finds an NVIDIA device, the same comprehensions run
+there first (std.gpu.58): the compiler adds the PTX `std.gpu.ptx` makes from the module, the driver compiles it, and
+`AIL_GPU=vulkan` or `AIL_GPU=cuda` picks the host. Its buffers are device memory with a host copy kept in step, so a
+kept list or `bytes` crosses to the device once. *(ADR 1494)*
 
 ```ail rules=std.gpu.60 norun
 fn scale(xs List[float], k float, i int) float
