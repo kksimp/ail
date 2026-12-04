@@ -4,11 +4,19 @@
 ## thread number; every name the body reads is a buffer (a `List`) or a
 ## constant (a scalar), and a list the body writes with `out[i] = e` is a
 ## buffer written. Float results follow the approximate-precision rule of ADR 0247 (`float` is
-## single precision on the GPU); `int` is `long`, so integer kernels equal the CPU bit for bit.
+## single precision on the GPU); `int` is `long`, so integer kernels equal the CPU bit for bit. A sized
+## integer is computed in its own width (`i32` is `int`, `u32` is `uint`), so a kernel that converts to
+## `u32` or `i32` gets 32-bit integer math, which Apple GPUs run natively (they emulate 64-bit, #1623 item 2);
+## where the CPU would trap (overflow, a conversion out of range) the kernel wraps, as std.gpu.6 says.
 ## The subset: `int`, `float`, `f32`, sized ints and `bool` scalars and lists of them; `+ - * / %`,
 ## comparisons, `and`, `or`, `not`, negation; `let`, assignment and `op=` to a local or to an
 ## element of a list; `if`/`elif`/`else`, `while`, counted inner `for`, `break`, `continue`; and the methods
-## `shr shl bit_and bit_or bit_xor abs min max sqrt to_float to_int to_f32` and `len`. Anything else
+## `shr shl bit_and bit_or bit_xor abs min max sqrt mul_add to_float to_int to_f32`, the sized conversions
+## `to_i8 to_u8 to_i16 to_u16 to_i32 to_u32 to_i64 to_u64` and `len`; `if` as a value (each arm one
+## expression); and calls of the program's own functions whose bodies are in the subset (kksimp/ail#1650 part 3):
+## each becomes an MSL `inline` function, transitively, so a kernel shares its helpers with its CPU twin. A called
+## function takes scalars, lists and `bytes` (read only) and structs (their scalar fields), is not recursive, and
+## may `return` early. Anything else
 ## is reported with the reason, and the loop stays on the CPU.
 use ast
 use syntax
@@ -43,6 +51,16 @@ struct Em
     structs Map[str, Map[str, str]]
     why str
     depth int
+    ## The program's functions a kernel may call (by `prefix` + name), the MSL functions emitted for the
+    ## ones it calls (callees first), their names, and the calls being emitted (no recursion).
+    fns Map[str, ast.FnDecl]
+    prefix str
+    helpers List[str]
+    done Set[str]
+    stack Set[str]
+    ## What `return v` is: `out` stores the kernel's result, `fn` returns from a called function, "" is not allowed.
+    ret_mode str
+    ret_ty str
 
 ## The AIL type as written, `List[float]`.
 fn type_text(t ast.TypeRef) str
@@ -80,6 +98,27 @@ fn msl_type(ty str) str
         "i8" => "char"
         "bool" => "bool"
         _ => ""
+
+## The type of the one argument of a shift as written (a literal is an `int`).
+fn args_ty(args List[ast.Arg], vals List[Ex]) str
+    if is_int_lit(args[0].value)
+        return "int"
+    vals[0].ty
+
+## A shift count for a `ty` receiver.
+fn count(ty str, c Ex) str
+    if ty == "int" or c.ty == ty
+        return c.text
+    "{msl_type(ty)}({c.text})"
+
+## The sized integer types other than `int`.
+SIZED := ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"]
+
+## `text` cast back to `ty` when MSL promoted it to `int`.
+fn wrap(narrow bool, ty str, text str) str
+    if narrow
+        return "{msl_type(ty)}{text}"
+    text
 
 fn Em.reject(mut self, why str) Ex
     if self.why.is_empty()
@@ -135,7 +174,8 @@ fn Em.expr(mut self, e ast.Expr) Ex
         Unary(op, x, _) => self.unary_expr(op, x)
         Binary(op, l, r, _) => self.binary_expr(op, l, r)
         Method(recv, name, _, args) => self.method_expr(recv, name, args)
-        Call(_, _, _) => self.reject("a call: only the listed methods are offloaded")
+        Call(callee, args, _) => self.call_expr(callee, args)
+        If(branches, els, _, _) => self.if_expr(branches, els)
         Member(recv, field, _) => self.member_expr(recv, field)
         _ => self.reject("an expression the GPU subset does not have")
 
@@ -195,17 +235,51 @@ fn Em.index_expr(mut self, recv ast.Expr, idx ast.Expr) Ex
 fn Em.unary_expr(mut self, op ast.UnOp, x ast.Expr) Ex
     v := self.expr(x)
     match op
-        Neg => Ex(text: "(-{v.text})", ty: v.ty)
+        Neg => Ex(text: wrap(is_narrow(v.ty), v.ty, "(-{v.text})"), ty: v.ty)
         Not => Ex(text: "(!{v.text})", ty: "bool")
         Spawn => self.reject("`spawn`")
 
+## A literal `e` (emitted as `x`) given the type `ty` of the other operand, as the checker types it: `s + 3`
+## with `s` an `i32` adds an `i32` 3. Anything else is `x` unchanged.
+fn fit(e ast.Expr, x Ex, ty str) Ex
+    if x.ty == ty
+        return x
+    if x.ty == "int" and is_int(ty) and is_int_lit(e)
+        t := msl_type(ty)
+        inner := if x.text.starts_with("long(") then x.text.slice(5, x.text.len() - 1) else x.text
+        return Ex(text: "{t}({inner})", ty: ty)
+    if x.ty == "float" and ty == "f32" and is_float_lit(e)
+        return Ex(text: x.text, ty: ty)
+    x
+
+fn is_int_lit(e ast.Expr) bool
+    match e
+        Int(_, _) => true
+        Unary(o, x, _) => o == ast.UnOp.Neg and is_int_lit(x)
+        _ => false
+
+fn is_float_lit(e ast.Expr) bool
+    match e
+        Float(_, _) => true
+        Unary(o, x, _) => o == ast.UnOp.Neg and is_float_lit(x)
+        _ => false
+
+## Whether MSL promotes `ty`'s arithmetic to `int` (C's integer promotions), so a result is cast back.
+fn is_narrow(ty str) bool
+    ty == "u8" or ty == "i8" or ty == "u16" or ty == "i16"
+
 fn Em.binary_expr(mut self, op ast.BinOp, l ast.Expr, r ast.Expr) Ex
-    a := self.expr(l)
-    b := self.expr(r)
+    a0 := self.expr(l)
+    b0 := self.expr(r)
+    a := fit(l, a0, b0.ty)
+    b := fit(r, b0, a.ty)
     if a.ty != b.ty
         return self.reject("operands of two types, `{a.ty}` and `{b.ty}`")
-    ty := if is_cmp(op) then "bool" else a.ty
-    Ex(text: "({a.text} {op_text(op)} {b.text})", ty: ty)
+    if is_cmp(op)
+        return Ex(text: "({a.text} {op_text(op)} {b.text})", ty: "bool")
+    if is_narrow(a.ty)
+        return Ex(text: "{msl_type(a.ty)}({a.text} {op_text(op)} {b.text})", ty: a.ty)
+    Ex(text: "({a.text} {op_text(op)} {b.text})", ty: a.ty)
 
 fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
     if name == "len" and args.is_empty()
@@ -228,24 +302,33 @@ fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
     x := self.expr(recv)
     mut vals := List[Ex]()
     for a in args
-        vals.push(self.expr(a.value))
+        vals.push(fit(a.value, self.expr(a.value), x.ty))
     one := vals.len() == 1
+    # The sized conversions: the value in that type's width (it wraps where the CPU would trap, std.gpu.6).
+    if name.starts_with("to_") and SIZED.contains(name.slice(3, name.len()))
+        if vals.is_empty() and is_num(x.ty)
+            to := name.slice(3, name.len())
+            return Ex(text: "{msl_type(to)}({x.text})", ty: to)
+        return self.reject("the method `{name}` on a `{x.ty}`")
+    nw := is_narrow(x.ty)
     match name
         "shr" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} >> {vals[0].text})", ty: x.ty)
+            # The count is an `int` (expr.bit.2, type.num.23); for a sized receiver it is cast to its width.
+            if one and is_int(x.ty) and is_int(args_ty(args, vals))
+                return Ex(text: wrap(nw, x.ty, "({x.text} >> {count(x.ty, vals[0])})"), ty: x.ty)
         "shl" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} << {vals[0].text})", ty: x.ty)
+            # The count is an `int` (expr.bit.2, type.num.23); for a sized receiver it is cast to its width.
+            if one and is_int(x.ty) and is_int(args_ty(args, vals))
+                return Ex(text: wrap(nw, x.ty, "({x.text} << {count(x.ty, vals[0])})"), ty: x.ty)
         "bit_and" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} & {vals[0].text})", ty: x.ty)
+            if one and is_int(x.ty) and vals[0].ty == x.ty
+                return Ex(text: wrap(nw, x.ty, "({x.text} & {vals[0].text})"), ty: x.ty)
         "bit_or" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} | {vals[0].text})", ty: x.ty)
+            if one and is_int(x.ty) and vals[0].ty == x.ty
+                return Ex(text: wrap(nw, x.ty, "({x.text} | {vals[0].text})"), ty: x.ty)
         "bit_xor" =>
-            if one and is_int(x.ty)
-                return Ex(text: "({x.text} ^ {vals[0].text})", ty: x.ty)
+            if one and is_int(x.ty) and vals[0].ty == x.ty
+                return Ex(text: wrap(nw, x.ty, "({x.text} ^ {vals[0].text})"), ty: x.ty)
         "wrapping_add" =>
             if one and x.ty == "int" and vals[0].ty == "int"
                 return Ex(text: "long(ulong({x.text}) + ulong({vals[0].text}))", ty: "int")
@@ -264,6 +347,13 @@ fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
         "max" =>
             if one and is_num(x.ty)
                 return Ex(text: "max({x.text}, {vals[0].text})", ty: x.ty)
+        "mul_add" =>
+            # type.num.19: fused, one rounding, as `fma` (the kernel's `fp contract(off)` fuses nothing else).
+            if vals.len() == 2
+                and (x.ty == "float" or x.ty == "f32")
+                and vals[0].ty == x.ty
+                and vals[1].ty == x.ty
+                return Ex(text: "fma({x.text}, {vals[0].text}, {vals[1].text})", ty: x.ty)
         "sqrt" =>
             if vals.is_empty() and (x.ty == "float" or x.ty == "f32")
                 return Ex(text: "sqrt({x.text})", ty: x.ty)
@@ -322,6 +412,7 @@ fn Em.stmt(mut self, s ast.Stmt, depth int) List[str]
             self.locals.add(name)
             ["{p}{t} {name} = {v.text};"]
         Assign(target, op, value, _) => self.assign(target, op, value, p)
+        Return(value, _) => self.return_stmt(value, p)
         While(cond, body, _) =>
             c := self.expr(cond)
             inner := self.block(body, depth + 1)
@@ -348,7 +439,7 @@ fn Em.stmt(mut self, s ast.Stmt, depth int) List[str]
             []
 
 fn Em.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, p str) List[str]
-    v := self.expr(value)
+    v0 := self.expr(value)
     mut lhs := ""
     mut lty := ""
     match target
@@ -363,6 +454,9 @@ fn Em.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, p str) Li
             if name.is_empty()
                 self.reject("an assignment to something that is not a list argument")
                 return []
+            if self.ret_mode == "fn"
+                self.reject("a write to the list `{name}` in a called function")
+                return []
             i := self.expr(idx)
             if i.text != self.var
                 self.reject("a write to `{name}` at an index other than the loop variable")
@@ -373,6 +467,7 @@ fn Em.assign(mut self, target ast.Expr, op ast.BinOp?, value ast.Expr, p str) Li
         _ =>
             self.reject("an assignment target the GPU subset does not have")
             return []
+    v := fit(value, v0, lty)
     if lty != v.ty
         self.reject("an assignment of `{v.ty}` to a `{lty}`")
         return []
@@ -458,6 +553,13 @@ fn new_em(var str, env Map[str, str], structs Map[str, Map[str, str]]) Em
         structs: structs,
         why: "",
         depth: 0,
+        fns: Map[str, ast.FnDecl](),
+        prefix: "",
+        helpers: [],
+        done: Set[str](),
+        stack: Set[str](),
+        ret_mode: "",
+        ret_ty: "",
     )
 
 ## Builds kernel `name` for `par for var in 0..n` with `body`. `env` maps each name the body may use
@@ -470,17 +572,31 @@ pub fn kernel(name str, var str, body List[ast.Stmt], env Map[str, str]) Kernel
 ## Kernel `name` of function `f` run for each value of its parameter `var` (the `r` of
 ## `[f(.., r, ..) par for r in 0..n]`): the other parameters are the arguments, a struct's scalar fields
 ## are constants `p_field`, the function's value is stored in `_out[var]`.
-pub fn kernel_fn(name str, f ast.FnDecl, var str, structs List[ast.StructDecl]) Kernel
+pub fn kernel_fn(
+    name str,
+    f ast.FnDecl,
+    var str,
+    structs List[ast.StructDecl],
+    fns Map[str, ast.FnDecl],
+) Kernel
     mut decls := Map[str, Map[str, str]]()
     for d in structs
         mut fields := Map[str, str]()
         for fl in d.fields
             fields[fl.name] = type_text(fl.ty)
         decls[d.name] = fields
-    kernel_decls(name, f, var, decls)
+    kernel_decls(name, f, var, decls, fns, "")
 
-## `kernel_fn` with the structs given as struct name to field name to AIL type.
-pub fn kernel_decls(name str, f ast.FnDecl, var str, decls Map[str, Map[str, str]]) Kernel
+## `kernel_fn` with the structs given as struct name to field name to AIL type, and the functions the kernel
+## may call as `prefix` + name to declaration.
+pub fn kernel_decls(
+    name str,
+    f ast.FnDecl,
+    var str,
+    decls Map[str, Map[str, str]],
+    fns Map[str, ast.FnDecl],
+    prefix str,
+) Kernel
     mut env := Map[str, str]()
     for p in f.params
         t := type_text(p.ty)
@@ -509,15 +625,23 @@ pub fn kernel_decls(name str, f ast.FnDecl, var str, decls Map[str, Map[str, str
     if body.is_empty()
         return Kernel(ok: false, why: "the function has no body", source: "", params: [])
     mut em := new_em(var, env, decls)
+    em.fns = fns
+    em.prefix = prefix
+    em.stack.add(f.name)
+    em.ret_mode = "out"
+    em.ret_ty = type_text(ret)
     mut lines := em.block(body[0..body.len() - 1], 0)
     last := body[body.len() - 1]
     match last
         Eval(e) =>
-            v := em.expr(e)
+            v := fit(e, em.expr(e), type_text(ret))
             em.outs.add("_out")
             if v.ty != type_text(ret)
                 em.reject("a result of the type `{v.ty}`")
             lines.push("    _out[{var}] = {v.text};")
+        Return(_, _) =>
+            for l in em.stmt(last, 0)
+                lines.push(l)
         _ => em.reject("a function that does not end in its value")
     em.finish(name, var, lines)
 
@@ -578,6 +702,8 @@ fn Em.finish(mut self, name str, var str, lines List[str]) Kernel
     ]
     if not self.bytes_in.is_empty()
         out.push(bytes_helpers())
+    for h in self.helpers
+        out.push(h)
     out.push("kernel void {name}({args.join(", ")}) \{")
     out.push("    long {var} = long(_g);")
     out.push("    if ({var} >= _n) \{ return; }")
@@ -626,7 +752,9 @@ fn fn_kernels(f ast.FnDecl) List[str]
             _ => continue
     out
 
-## The parallel comprehensions `[f(.., r, ..) par for r in 0..n]` in `e`, as (callee, loop variable).
+## The parallel comprehensions `[f(.., r, ..) par for r in 0..n]` in `e`, as the callee and the position of
+## the argument that is the loop variable (the parameter at that position is the kernel's thread number, whatever
+## its name, as the offload in compiler/mir/lower_gpu.ail matches it).
 fn comps_of(e ast.Expr) List[str]
     mut out := List[str]()
     match e
@@ -636,11 +764,11 @@ fn comps_of(e ast.Expr) List[str]
                     Call(callee, args, _) =>
                         match callee
                             Name(fname, _) =>
-                                for a in args
-                                    match a.value
+                                for i in 0..args.len()
+                                    match args[i].value
                                         Name(v, _) =>
                                             if v == clauses[0].var
-                                                out.push("{fname} {v}")
+                                                out.push("{fname} {i}")
                                         _ => continue
                             _ => out.push("")
                     _ => out.push("")
@@ -666,7 +794,19 @@ fn stmts_comps(body List[ast.Stmt]) List[str]
                 for l in comps_of(e)
                     if l != ""
                         out.push(l)
+            Return(value, _) =>
+                if e := value
+                    for l in comps_of(e)
+                        if l != ""
+                            out.push(l)
             _ => continue
+    out
+
+## The program's functions by name.
+fn fns_of(prog ast.Program) Map[str, ast.FnDecl]
+    mut out := Map[str, ast.FnDecl]()
+    for f in prog.fns
+        out[f.name] = f
     out
 
 fn comp_kernels(f ast.FnDecl, prog ast.Program) List[str]
@@ -679,15 +819,12 @@ fn comp_kernels(f ast.FnDecl, prog ast.Program) List[str]
             if c.name != parts[0]
                 continue
             mut loop_param := ""
-            mut pos := -1
-            for i in 0..c.params.len()
-                if c.params[i].name == parts[1]
-                    pos = i
-            if pos >= 0
+            pos := parts[1].to_int() else -1
+            if pos >= 0 and pos < c.params.len()
                 loop_param = c.params[pos].name
             kname := "{f.name}_{c.name}{k}"
             k += 1
-            r := kernel_fn(kname, c, loop_param, prog.structs)
+            r := kernel_fn(kname, c, loop_param, prog.structs, fns_of(prog))
             if r.ok
                 out.push("{kname}: offloaded")
                 out.push(r.source)
@@ -714,3 +851,181 @@ pub fn command(args List[str]) int
         for l in comp_kernels(f, parsed.program)
             print(l)
     0
+
+## `return v`: the kernel's result stored for this thread, or a called function's value.
+fn Em.return_stmt(mut self, value ast.Expr?, p str) List[str]
+    e := value else
+        self.reject("a `return` with no value")
+        return []
+    if self.ret_mode == ""
+        self.reject("a `return` in a loop body")
+        return []
+    v := fit(e, self.expr(e), self.ret_ty)
+    if v.ty != self.ret_ty
+        self.reject("a result of the type `{v.ty}`")
+        return []
+    if self.ret_mode == "out"
+        self.outs.add("_out")
+        return ["{p}_out[{self.var}] = {v.text};", "{p}return;"]
+    ["{p}return {v.text};"]
+
+## `if c then a else b` as a value: MSL's `c ? a : b`, each arm one expression of one type (a literal arm takes the
+## type of the others, as the checker types it).
+fn Em.if_expr(mut self, branches List[ast.Branch], els List[ast.Stmt]?) Ex
+    e := els else return self.reject("an `if` value with no `else`")
+    mut arms := List[ast.Expr]()
+    mut conds := List[str]()
+    for b in branches
+        match b.cond
+            Test(c) =>
+                cx := self.expr(c)
+                if cx.ty != "bool"
+                    return self.reject("an `if` whose condition is not a `bool`")
+                conds.push(cx.text)
+            Bind(_, _, _) => return self.reject("an `if` that binds a name")
+        a := self.arm(b.body) else return self.reject("an `if` value whose arms are not one expression each")
+        arms.push(a)
+    last := self.arm(e) else return self.reject("an `if` value whose arms are not one expression each")
+    arms.push(last)
+    mut vals := List[Ex]()
+    for a in arms
+        vals.push(self.expr(a))
+    mut ty := vals[0].ty
+    for k in 0..arms.len()
+        if not is_int_lit(arms[k]) and not is_float_lit(arms[k])
+            ty = vals[k].ty
+            break
+    mut text := ""
+    mut k := arms.len() - 1
+    while k >= 0
+        x := fit(arms[k], vals[k], ty)
+        if x.ty != ty
+            return self.reject("an `if` value with arms of two types, `{x.ty}` and `{ty}`")
+        text = if k == arms.len() - 1 then x.text else "({conds[k]} ? {x.text} : {text})"
+        k -= 1
+    Ex(text: text, ty: ty)
+
+## The one expression of an arm, or none.
+fn Em.arm(self, body List[ast.Stmt]) ast.Expr?
+    if body.len() != 1
+        return none
+    match body[0]
+        Eval(e) => e
+        _ => none
+
+## `g(a, b)` of a function `g` of the program: the call of its MSL `inline` twin.
+fn Em.call_expr(mut self, callee ast.Expr, args List[ast.Arg]) Ex
+    mut fname := ""
+    match callee
+        Name(n, _) => fname = n
+        _ => return self.reject("a call of something that is not a function by name")
+    g := self.fns.get("{self.prefix}{fname}") else return self.reject("a call of `{fname}`, which is not a function of the program")
+    if self.stack.contains(fname)
+        return self.reject("a recursive call of `{fname}`")
+    if args.len() != g.params.len()
+        return self.reject("a call of `{fname}` that leaves out a parameter")
+    ret := g.ret else return self.reject("a call of `{fname}`, which returns nothing")
+    rty := type_text(ret)
+    if msl_type(rty) == ""
+        return self.reject("a call of `{fname}`, which returns `{rty}`")
+    mut parts := List[str]()
+    for i in 0..args.len()
+        a := args[i]
+        pt := type_text(g.params[i].ty)
+        if a.label != none or a.mutable or g.params[i].mutable
+            return self.reject("a labelled or `mut` argument of `{fname}`")
+        if fields := self.structs.get(pt)
+            match a.value
+                Name(n, _) =>
+                    if (self.env.get(n) else "") != "struct:{pt}"
+                        return self.reject("an argument of `{fname}` that is not a `{pt}` by name")
+                    for k in names_of(fields)
+                        if msl_type(fields[k]) != ""
+                            parts.push(self.name_expr("{n}_{k}").text)
+                _ => return self.reject("an argument of `{fname}` that is not a `{pt}` by name")
+        elif pt == "bytes"
+            bn := self.bytes_of(a.value)
+            if bn.is_empty()
+                return self.reject("an argument of `{fname}` that is not `bytes` by name")
+            self.bytes_in.add(bn)
+            parts.push(bn)
+        elif elem_of(pt) != ""
+            ln := self.list_of(a.value)
+            if ln.is_empty() or self.env[ln] != pt
+                return self.reject("an argument of `{fname}` that is not a `{pt}` by name")
+            self.ins.add(ln)
+            self.lens.add(ln)
+            parts.push("{ln}, {ln}_len")
+        else
+            x := fit(a.value, self.expr(a.value), pt)
+            if x.ty != pt
+                return self.reject("an argument of `{fname}` of the type `{x.ty}` where it takes `{pt}`")
+            parts.push(x.text)
+    hname := self.helper(fname, g, rty)
+    if hname.is_empty()
+        return Ex(text: "0", ty: rty)
+    Ex(text: "{hname}({parts.join(", ")})", ty: rty)
+
+## Emits `g` as an MSL `inline` function once (its callees first) and gives its name, or "" when it is outside the subset.
+fn Em.helper(mut self, fname str, g ast.FnDecl, rty str) str
+    hname := "f_{fname}"
+    if self.done.contains(fname)
+        return hname
+    body := g.body else
+        self.reject("a call of `{fname}`, which has no body")
+        return ""
+    if body.is_empty()
+        self.reject("a call of `{fname}`, which has no body")
+        return ""
+    mut env := Map[str, str]()
+    mut sig := List[str]()
+    for p in g.params
+        t := type_text(p.ty)
+        if fields := self.structs.get(t)
+            env[p.name] = "struct:{t}"
+            for k in names_of(fields)
+                if msl_type(fields[k]) != ""
+                    env["{p.name}_{k}"] = fields[k]
+                    sig.push("{msl_type(fields[k])} {p.name}_{k}")
+        elif t == "bytes"
+            env[p.name] = t
+            sig.push("device const uchar* {p.name}")
+        elif elem_of(t) != "" and msl_type(elem_of(t)) != ""
+            env[p.name] = t
+            sig.push("device const {msl_type(elem_of(t))}* {p.name}, long {p.name}_len")
+        elif msl_type(t) != ""
+            env[p.name] = t
+            sig.push("{msl_type(t)} {p.name}")
+        else
+            self.reject("a call of `{fname}`, whose parameter `{p.name}` is a `{t}`")
+            return ""
+    mut sub := new_em("", env, self.structs)
+    sub.fns = self.fns
+    sub.prefix = self.prefix
+    sub.helpers = self.helpers
+    sub.done = self.done
+    sub.stack = self.stack
+    sub.stack.add(fname)
+    sub.ret_mode = "fn"
+    sub.ret_ty = rty
+    mut lines := sub.block(body[0..body.len() - 1], 0)
+    last := body[body.len() - 1]
+    match last
+        Eval(e) =>
+            v := fit(e, sub.expr(e), rty)
+            if v.ty != rty
+                sub.reject("a result of the type `{v.ty}`")
+            lines.push("    return {v.text};")
+        Return(_, _) =>
+            for l in sub.stmt(last, 0)
+                lines.push(l)
+        _ => sub.reject("a function that does not end in its value")
+    if not sub.why.is_empty()
+        self.reject("`{fname}`: {sub.why}")
+        return ""
+    self.helpers = sub.helpers
+    self.done = sub.done
+    self.done.add(fname)
+    head := "inline {msl_type(rty)} {hname}({sig.join(", ")}) \{"
+    self.helpers.push(cat3([head], lines, ["}"]).join("\n"))
+    hname
