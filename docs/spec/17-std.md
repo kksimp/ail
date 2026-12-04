@@ -1917,6 +1917,20 @@ handle are used from one task at a time (`Server.accept` excepted). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
 `write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
 
+**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1. `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` keeps 128. `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
+
+```ail norun rules=std.net.103
+use std.net
+
+fn main() !
+    mut o := net.listen_options()
+    o.reuse_port = true
+    o.backlog = 4096
+    l := net.listen_with("0.0.0.0:8080", o)?
+    print("listening on descriptor {l.fd()}")
+    l.close()
+```
+
 **std.net.13** — `connect_tls(host str, port int) Conn ! NetError` connects
 and runs the TLS 1.3 handshake of `std.net.5` for `host`, with the same
 certificate rules, and returns a `Conn` that reads and writes the
@@ -1926,8 +1940,8 @@ the handshake. Closing a TLS connection, on either side, first sends the
 stream from a cut connection. `connect_tls` follows `HTTPS_PROXY` and `NO_PROXY` as an `https://` request does (`std.net.30`): it dials the proxy, opens a `CONNECT` tunnel to `host:port`, and runs TLS inside it; `c.peer()` then names the proxy. The server side is `serve_tls` and `listen_tls`
 (`std.net.46`). *(ADR 0421, ADR 0360, ADR 1237, ADR 1367, ADR 1404)*
 
-**std.net.14** — Serving needs a capability of its own. `serve` and
-`listen` have the effects `net`, `net.serve` and `io`; every other `std.net`
+**std.net.14** — Serving needs a capability of its own. `serve`,
+`listen` and `listen_with` have the effects `net`, `net.serve` and `io`; every other `std.net`
 function and the methods of `Server`, `Exchange`, `Listener`, `Conn` and `Udp`
 have `net` and `io`. `--deny net.serve` refuses a program that can start a
 server and still lets it be a client; `--deny net` and `--deterministic`
