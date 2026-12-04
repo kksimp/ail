@@ -859,6 +859,35 @@ fn main() ! gpu.GpuError
     print(out.read_f32(32)[0])
 ```
 
+**std.gpu.56** — *(experimental)* `std.gpu.kv8`: the 8-bit key and value cache of `type.bytes.57` on Metal. `kv8.pipelines(dev)`
+compiles its kernels (on Vulkan and CUDA, `dev.spirv()`, it returns a `GpuError`). A cache holds `nkv` KV heads of `maxn` rows, a row being the `hd / 32`
+Q8_0 blocks of one position (`kv8.cache_bytes(nkv, hd, maxn)` bytes, KV head after KV head). `k.write_job(x, half, cache, nkv,
+hd, maxn, pos)` writes the token at `pos` from `x` (`nkv * hd` numbers, halves when `half`, else `f32` rounded to half): the
+bytes `push_q8_0` writes for the same halves, bit for bit. `k.attn_jobs(q, kc, vc, scratch, out, n, nh, nkv, hd, maxn, scale)`
+is one token's attention over positions `0 .. n - 1` in two dispatches: chunks of 256 positions (the query rounded to `i8` a block
+of 32 by its largest magnitude, each score the exact integer dots of four bytes scaled and summed in single precision, the chunk's
+largest score, its exponentials and its weighted values), then one threadgroup a head that merges the chunks. `out` gets `nh * hd`
+`f32`; `scratch` holds at least `kv8.scratch_bytes(nh, hd, n)` bytes; `nh` is a multiple of `nkv`, `hd` is 64 or 128 and there is
+no position limit beyond `maxn`. The
+order of the float sums is the GPU's: the outputs are within `2e-4` of the largest value of the CPU path of `type.bytes.57`, not
+its bits. Shapes outside these trap. tests/cases/std_gpu_kv8.ail checks both. *(ADR 1470)*
+
+```ail rules=std.gpu.56 norun
+use std.gpu
+use std.gpu.kv8
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    k := kv8.pipelines(dev)?
+    cache := dev.buffer(kv8.cache_bytes(1, 32, 4))?
+    x := dev.buffer(4 * 32)?
+    x.write_f32([1.0 for _ in 0..32])
+    dev.run_all([k.write_job(x, false, cache, 1, 32, 4, 0)])?
+    print(cache.take(34).i8(2))          # 127: 1.0 over the scale 1 / 127
+```
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
