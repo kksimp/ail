@@ -18,11 +18,12 @@ fix  129 items
 fixrun  18 items
 fmt  70 items
 help  14 items
-load  183 items
+load  186 items
 mir  1389 items
-msl  35 items
+msl  45 items
 obj  69 items
 pkg  58 items
+ptx  63 items
 scaffold  9 items
 spirv  16 items
 std.args  40 items

@@ -30,6 +30,8 @@ GS_NSEL := 13
 GS_POOL := 14
 GS_NPOOL := 15
 GS_MIN := 16
+## 1 when the device is CUDA's (gpu_cu.ail), 0 for Metal and Vulkan.
+GS_CU := 17
 GS_SEEN := 18
 GS_NSEEN := 19
 GS_TMP := 20
@@ -96,7 +98,10 @@ fn gpu_ccall(st int, f int, a int, b int, c int, d int, e int, g int) int
 
 fn gpu_init(st int) bool
     if target() != 2
-        return gvk_init(st)
+        pref := gcu_pref()
+        if pref != 2 and gcu_init(st)
+            return true
+        return pref != 1 and gvk_init(st)
     objc := ffi_open_lib("/usr/lib/libobjc.A.dylib")
     metal := ffi_open_lib("/System/Library/Frameworks/Metal.framework/Metal")
     if objc == 0 or metal == 0
@@ -204,7 +209,7 @@ fn gpu_options(st int) int
 ## A shared-memory buffer of `size` bytes, or 0.
 fn gpu_buffer(st int, size int) int
     if target() != 2
-        return gvk_buffer(st, size)
+        return if gcu_on(st) then gcu_buffer(st, size) else gvk_buffer(st, size)
     gpu_msg(st, load64(st + 8 * GS_DEV), "newBufferWithLength:options:", size, 0, 0, 0)
 
 ## A scratch buffer of at least `size` bytes, reused between calls (`gpu_unscratch` gives it back), or 0.
@@ -242,7 +247,7 @@ fn gpu_unscratch(st int, buf int)
 ## `out` word 0 gets the pipeline's thread-group width.
 fn gpu_pipeline(st int, src str, entry str, out int) int
     if target() != 2
-        return gvk_pipeline(st, src, out)
+        return if gcu_on(st) then gcu_pipeline(st, src, out) else gvk_pipeline(st, src, out)
     key := str_addr(src)
     tab := load64(st + 8 * GS_PSO)
     n := load64(st + 8 * GS_NPSO)
@@ -296,7 +301,7 @@ fn gpu_begin(src str, entry str, n int) int
     st := gpu_state()
     # A short loop is not declined yet: a device vector among its arguments, or as its result, keeps it on the device
     # (std.gpu.8). Its list and `bytes` arguments wait (`GK_LAZY*`) until that is known, so a declined loop copies nothing.
-    store64(h + 8 * GC_OK, if st != 0 and n > 0 and gvk_has_module(src) then 1 else 0)
+    store64(h + 8 * GC_OK, if st != 0 and n > 0 and gpu_has_kernel(st, src) then 1 else 0)
     store64(h + 8 * GC_SMALL, if st != 0 and n < load64(st + 8 * GS_MIN) then 1 else 0)
     store64(h + 8 * GC_T0, time_mono_ns())
     h
@@ -608,7 +613,10 @@ fn gpu_run(h int) int
 ## Encodes the call `h` as one dispatch into the command buffer `cmd`.
 fn gpu_encode(st int, cmd int, h int, pso int, width int)
     if target() != 2
-        gvk_encode(st, cmd, h, pso)
+        if gcu_on(st)
+            gcu_encode(st, cmd, h, pso)
+        else
+            gvk_encode(st, cmd, h, pso)
         return
     n := load64(h + 8 * GC_N)
     argc := load64(h + 8 * GC_ARGC)
