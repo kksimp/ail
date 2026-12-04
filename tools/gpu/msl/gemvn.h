@@ -394,4 +394,101 @@ kernel void kv_pick(
     int fr = fb + (fix != 0 ? idx[k] : k);
     to[ulong(tb + k) * ulong(rl) + ulong(j)] = from[ulong(fr) * ulong(rl) + ulong(j)];
 }
+// The RMSNorm folded into the jobs after the next product (`STEP_FOLD`, issue 2147). `gemv_s_fold` wrote the norm's input as
+// `half(x * w * kp)`, so the product's output is `k / kp` times the normed one, `k = 1 / sqrt(mean square of x + eps)`. Every
+// SIMD group of the consumer finds `k` from the residual `x` (`dim` floats) in the same order, so all agree; thread 0 stores the
+// power of two nearest `k` for the next token's producer (the other slot of `fk`).
+static inline float fold_scale(
+    device const float *x,
+    device float *fk,
+    int dim,
+    int eps_bits,
+    int kidx,
+    int pos,
+    uint i,
+    uint lane) {
+    float ss = 0.0f;
+    for (int j = int(lane); j < dim; j += 32) ss = fma(x[j], x[j], ss);
+    ss = simd_sum(ss);
+    float k = 1.0f / sqrt(ss / float(dim) + as_type<float>(eps_bits));
+    float kp = fk[2 * kidx + (pos & 1)];
+    if (i == 0) fk[2 * kidx + 1 - (pos & 1)] = exp2(rint(log2(k)));
+    return k / kp;
+}
+
+// `rope_qkv_pf32` with the q, k and v products scaled by `fold_scale` first (before the bias). Buffers: 0 qkv, 1 cs, 2 sn, 3 kc,
+// 4 vc, 5 bias, 6 posb, 7 x, 8 fk. Constants: 9 hd, 10 nh, 11 w, 12 has_bias, 13 count (the rotation pairs), 14 dim, 15 eps_bits,
+// 16 kidx. The grid is `count` rounded up to whole SIMD groups.
+kernel void rope_fold(
+    device float *qkv [[buffer(0)]],
+    device const float *cs [[buffer(1)]],
+    device const float *sn [[buffer(2)]],
+    device ushort *kc [[buffer(3)]],
+    device ushort *vc [[buffer(4)]],
+    device const float *bias [[buffer(5)]],
+    device const int *posb [[buffer(6)]],
+    device const float *x [[buffer(7)]],
+    device float *fk [[buffer(8)]],
+    constant int &hd [[buffer(9)]],
+    constant int &nh [[buffer(10)]],
+    constant int &w [[buffer(11)]],
+    constant int &has_bias [[buffer(12)]],
+    constant int &count [[buffer(13)]],
+    constant int &dim [[buffer(14)]],
+    constant int &eps_bits [[buffer(15)]],
+    constant int &kidx [[buffer(16)]],
+    uint i [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    int pos = posb[0];
+    float s = fold_scale(x, fk, dim, eps_bits, kidx, pos, i, lane);
+    if (int(i) >= count) return;
+    int half_ = hd / 2;
+    int h = int(i) / half_;
+    int j = int(i) % half_;
+    int b = h * hd;
+    float a = s * qkv[b + j];
+    float c = s * qkv[b + j + half_];
+    if (has_bias != 0) {
+        a = a + bias[b + j];
+        c = c + bias[b + j + half_];
+    }
+    float r0 = a * cs[j] - c * sn[j];
+    float r1 = c * cs[j] + a * sn[j];
+    if (h < nh) {
+        qkv[b + j] = r0;
+        qkv[b + j + half_] = r1;
+    } else {
+        int kb = b - nh * hd;
+        float v0 = s * qkv[b + w + j];
+        float v1 = s * qkv[b + w + j + half_];
+        if (has_bias != 0) {
+            v0 = v0 + bias[b + w + j];
+            v1 = v1 + bias[b + w + j + half_];
+        }
+        kc[pos * w + kb + j] = as_type<ushort>(half(r0));
+        kc[pos * w + kb + j + half_] = as_type<ushort>(half(r1));
+        vc[pos * w + kb + j] = as_type<ushort>(half(v0));
+        vc[pos * w + kb + j + half_] = as_type<ushort>(half(v1));
+    }
+}
+
+// `swiglu_h` with the stacked gate and up product scaled by `fold_scale` first. Buffers: 0 gu, 1 out, 2 x, 3 fk, 4 posb.
+// Constants: 5 n, 6 dim, 7 eps_bits, 8 kidx. The grid is `n` rounded up to whole SIMD groups.
+kernel void swiglu_fold(
+    device const float *gu [[buffer(0)]],
+    device half *out [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *fk [[buffer(3)]],
+    device const int *posb [[buffer(4)]],
+    constant int &n [[buffer(5)]],
+    constant int &dim [[buffer(6)]],
+    constant int &eps_bits [[buffer(7)]],
+    constant int &kidx [[buffer(8)]],
+    uint i [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    float s = fold_scale(x, fk, dim, eps_bits, kidx, posb[0], i, lane);
+    if (int(i) >= n) return;
+    float g = s * gu[i];
+    out[i] = half(g / (1.0f + exp(-g)) * (s * gu[uint(n) + i]));
+}
 #endif

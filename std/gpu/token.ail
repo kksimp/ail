@@ -414,6 +414,10 @@ pub struct Decoder
 struct Ahead
     opts List[int]
     preps List[gpu.Prepared]
+    ## the pipelines of `STEP_FOLD` (the folding products of the o and down shapes, `rope_fold`, `swiglu_fold`) and its buffer of
+    ## prescales (two slots for each norm), made on its first call
+    fp List[gpu.Pipeline]
+    fk List[gpu.Buffer]
 
 ## Compiles the kernels and makes the caches and scratch for `layers` (one `TokenLayer` for each layer of `cfg`), the final
 ## norm `lnf` and the `head` matrix. `dim` and `ffn` are multiples of `group` (16 to 64), `hd` of 4.
@@ -478,7 +482,7 @@ pub fn open_decoder(
         gemv: gemv_pipelines(dev, cfg, k32)?,
         kqs: if uses_kquant(layers, head) then [kquant.open(dev)?] else [],
         posb: dev.buffer(8)?,
-        ahead: ref Ahead(opts: [], preps: []),
+        ahead: ref Ahead(opts: [], preps: [], fp: [], fk: []),
     )
 
 ## Whether any matrix of the model is in a K-quant format (std.gpu.53).
@@ -837,6 +841,95 @@ fn Decoder.swiglu_out(self, p Pack) gpu.Job
         c.mid.to_f32(),
     )
 
+## Whether every layer's o and down products take the folding product (`STEP_FOLD`): its pipelines are made (Metal, half
+## activations) and the matrices are single MLX matrices of the o and down shapes.
+fn Decoder.fold_ok(self) bool
+    if self.ahead.fp.len() != 4
+        return false
+    for l in self.layers
+        for m in [l.o, l.down]
+            if m.mparts.len() + m.kparts.len() > 0
+                return false
+        if self.product_kind(l.o) != 0 or self.product_kind(l.down) != 2
+            return false
+    true
+
+## Makes the pipelines and the prescale buffer of `STEP_FOLD` on the first call that asks for it.
+fn Decoder.fold_ready(self, opts int) ! gpu.GpuError
+    if opts / STEP_FOLD % 2 == 0
+        or self.ahead.fp.len() > 0
+        or self.cfg.planes >= 0
+        or self.dev.vulkan()
+        return
+    a := stream_shape(0)
+    b := stream_shape(2)
+    self.ahead.fp.push(quant.gemv_s_fold_pipeline(self.dev, a[0], a[1], a[2], a[3])?)
+    self.ahead.fp.push(quant.gemv_s_fold_pipeline(self.dev, b[0], b[1], b[2], b[3])?)
+    self.ahead.fp.push(quant.gemv_entry_pipeline(self.dev, "rope_fold", 1, 1, 1)?)
+    self.ahead.fp.push(quant.gemv_entry_pipeline(self.dev, "swiglu_fold", 1, 1, 1)?)
+    nk := 4 * self.cfg.layers
+    fk := self.dev.buffer(4 * nk)?
+    fk.write_f32([1.0 for _ in 0..nk])
+    self.ahead.fk.push(fk)
+
+## The stream product of `m` (the o or the down matrix) by `p` into `out` plus `res`, which also writes `half(out * wn * kp)` into
+## `xh` (`gemv_s_fold`): the input of the norm of weights `wn` and prescale slot `kidx`, unnormalised.
+fn Decoder.fold_product(
+    self,
+    m QMat,
+    p Pack,
+    out gpu.Buffer,
+    res gpu.Buffer,
+    wn gpu.Buffer,
+    xh gpu.Buffer,
+    kidx int,
+) gpu.Job
+    kind := self.product_kind(m)
+    s := stream_shape(kind)
+    per := s[1] * s[2] / s[3]
+    gpu.Job(
+        p: self.ahead.fp[(if kind == 0 then 0 else 1)],
+        bufs: [m.w, p.xf, m.sc, m.bi, res, out, wn, xh, self.ahead.fk[0], self.posb],
+        consts: [m.rows, m.cols / self.cfg.group, m.cols / 2, self.cfg.sfmt, 1, kidx],
+        n: (m.rows + per - 1) / per * 32 * s[2],
+        tg: 32 * s[2],
+    )
+
+## RoPE and the cache write of layer `l` with the q, k and v products scaled by the folded norm of slot `kidx` (`rope_fold`), its
+## residual in `x`.
+fn Decoder.rope_fold(self, l TokenLayer, kc gpu.Buffer, vc gpu.Buffer, kidx int) gpu.Job
+    c := self.cfg
+    count := (c.nh + c.nkv) * (c.hd / 2)
+    n := (count + 31) / 32 * 32
+    gpu.Job(
+        p: self.ahead.fp[2],
+        bufs: [self.qkv, self.cs, self.sn, kc, vc, l.qkv.bias, self.posb, self.x, self.ahead.fk[0]],
+        consts: [
+            c.hd,
+            c.nh,
+            c.nkv * c.hd,
+            if l.qkv.has_bias then 1 else 0,
+            count,
+            c.dim,
+            decode.f32_bits(c.eps.to_f32()),
+            kidx,
+        ],
+        n: n,
+        tg: n.min(256),
+    )
+
+## SwiGLU of the gate and up product scaled by the folded norm of slot `kidx` (`swiglu_fold`), its residual in `x2`, into `p.xf`.
+fn Decoder.swiglu_fold(self, p Pack, kidx int) gpu.Job
+    c := self.cfg
+    n := (c.ffn + 31) / 32 * 32
+    gpu.Job(
+        p: self.ahead.fp[3],
+        bufs: [self.gu, p.xf, self.x2, self.ahead.fk[0], self.posb],
+        consts: [c.ffn, c.dim, decode.f32_bits(c.eps.to_f32()), kidx],
+        n: n,
+        tg: n.min(256),
+    )
+
 ## Layers in a command buffer of a token: 24 dispatches, in the 12 to 48 that measured best (std.gpu.50).
 CHUNK_LAYERS := 2
 
@@ -859,6 +952,7 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     st := c.planes < 0 and opts / STEP_STREAM % 2 == 1
     ap := a1 and opts / STEP_AHEAD % 2 == 1
     at2 := a1 and opts / STEP_ATTN2 % 2 == 1 and c.hd / 4 <= 32 and 512 % (c.hd / 4) == 0
+    fold := ap and st and opts / STEP_FOLD % 2 == 1 and self.fold_ok()
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -869,9 +963,14 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
         vc := self.vcs[li]
         pa := self.pa
         pb := self.pb
-        jobs.push(self.norm(self.x, l.ln1, pa))
+        # `STEP_FOLD`: the norms after the first are the previous product's (`gemv_s_fold`) and the job after the next one's
+        fl := fold and li > 0
+        if not fl
+            jobs.push(self.norm(self.x, l.ln1, pa))
         jobs.extend(self.products(l.qkv, pa, self.qkv, self.qkv, false, st))
-        if ap
+        if fl
+            jobs.push(self.rope_fold(l, kc, vc, 2 * li))
+        elif ap
             # ADR 1460: the position from `posb`, so the jobs are those of every position
             jobs.push(gpu.Job(
                 p: self.gemv[14],
@@ -945,11 +1044,29 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 ))
             else
                 jobs.push(self.attn_out(pa, n))
-        jobs.extend(self.products(l.o, pa, self.x2, self.x, true, st))
-        jobs.push(self.norm(self.x2, l.ln2, pa))
-        jobs.extend(self.products(l.gu, pa, self.gu, self.gu, false, st))
-        jobs.push(self.swiglu_out(pb))
-        jobs.extend(self.products(l.down, pb, self.x, self.x2, true, st))
+        if fold
+            # the o product writes the second norm's input into `pb`, which the gate and up product reads
+            jobs.push(self.fold_product(l.o, pa, self.x2, self.x, l.ln2, pb.xf, 2 * li + 1))
+            jobs.extend(self.products(l.gu, pb, self.gu, self.gu, false, st))
+            jobs.push(self.swiglu_fold(pb, 2 * li + 1))
+        else
+            jobs.extend(self.products(l.o, pa, self.x2, self.x, true, st))
+            jobs.push(self.norm(self.x2, l.ln2, pa))
+            jobs.extend(self.products(l.gu, pa, self.gu, self.gu, false, st))
+            jobs.push(self.swiglu_out(pb))
+        if fold and li < c.layers - 1
+            # the down product writes the next layer's first norm input into `pa` (the final norm stays a job of its own)
+            jobs.push(self.fold_product(
+                l.down,
+                pb,
+                self.x,
+                self.x2,
+                self.layers[li + 1].ln1,
+                pa.xf,
+                2 * li + 2,
+            ))
+        else
+            jobs.extend(self.products(l.down, pb, self.x, self.x2, true, st))
         # A command buffer of two layers is committed as soon as it is encoded (std.gpu.50): the device runs it while the CPU
         # encodes the next. Measured on the M2: 33.0 ms against 38.5 for one buffer, one digit.
         big_cut := (li == 0 or li % BIG_CHUNK_LAYERS == 0) and li < c.layers - 1
@@ -1023,6 +1140,13 @@ pub STEP_AHEAD := 1024
 ## `attn_one_h`'s (ADR 1462). 0.33 ms less a token at position 255 and 1.45 ms less at 1023 on the M2.
 pub STEP_ATTN2 := 2048
 
+## The RMSNorms folded into the jobs around them (an option of `Decoder.step_with` with `STEP_AHEAD` and `STEP_STREAM`, Metal, issue
+## 2147): the o and down products also write the next norm's input as `half(x * w * kp)` (`kp` a power of two near the norm's
+## last scale, so the halves keep their range), and RoPE and SwiGLU, the jobs after the next products, find the scale from the
+## residual and apply the rest of it. 55 dispatches fewer a token on a 28-layer model; the first layer's and the final norm stay
+## jobs. The norm's input is rounded before its scale, so the bits are not those of the plan without it (the float mode's error).
+pub STEP_FOLD := 8192
+
 ## The options of `Decoder.step` (ADR 1456): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register, a head's attention in one job and the stream products (ADR 1459). M2, position
 ## 255, half activations, 25 interleaved steps: 14.28 ms median with none, 13.80 with the first two, 13.22 with four, 12.98 with
@@ -1042,6 +1166,7 @@ pub STEP_DEFAULT := STEP_BIG_CHUNKS
 pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuError
     assert(pos >= 0 and pos < self.cfg.maxn, "std.gpu.46: the position is inside the caches")
     assert(x.len() == self.cfg.dim, "std.gpu.46: one input of dim numbers")
+    self.fold_ready(opts)?
     t0 := time.mono_ns()
     self.x.write_f32(x)
     ta := time.mono_ns()

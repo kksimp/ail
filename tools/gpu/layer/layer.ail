@@ -2667,6 +2667,20 @@ fn decoder_bench(pos int, layers int, planes int) !
         best = best.min(time.mono_ns() - t1)
     print("  step (1 token)        {ms_f(best):>8.2} ms   {1000.0 / ms_f(best):>6.1} tok/s")
     base := best
+    if planes < 0
+        # issue 2147: the norms folded into the jobs around them (`STEP_FOLD`), interleaved with the default, medians of 25
+        mut sa := List[int]()
+        mut sf := List[int]()
+        for _i in 0..25
+            t1 := time.mono_ns()
+            _ := dc.step(x, pos)?
+            t2 := time.mono_ns()
+            _ := dc.step_with(x, pos, token.STEP_DEFAULT + token.STEP_FOLD)?
+            sa.push(t2 - t1)
+            sf.push(time.mono_ns() - t2)
+        sa.sort()
+        sf.sort()
+        print("  step, norms folded    {ms_f(sf[12]):>8.2} ms against {ms_f(sa[12]):.2} (medians of 25, interleaved)")
     mut pf := token.open_prefiller(dc, 64)?
     for n in [1, 2, 4, 8, 12, 16, 32, 64]
         xs := [r.floats(c.dim, 2.0) for _k in 0..n]

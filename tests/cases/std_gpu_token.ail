@@ -338,6 +338,18 @@ fn main() ! gpu.GpuError
             tc >= 0 and tc < 100 and worst <= 0.01 * big + 0.000001,
             "the attention without the short-run shape is within the float mode's error",
         )
+        # issue 2147: the norms folded into the jobs around them (`STEP_FOLD`), within the float mode's error
+        tf := dh.step_with(xp, p, token.STEP_DEFAULT + token.STEP_FOLD)?
+        lf := dh.read_logits()?
+        mut worstf := 0.0
+        for i in 0..la.len()
+            worstf = worstf.max((lf[i] - la[i]).abs())
+        assert(
+            tf >= 0 and tf < 100 and worstf <= 0.01 * big + 0.000001,
+            "the folded norms are within the float mode's error",
+        )
+    # the folding product's pipeline in the shape of the o product
+    _ := quant.gemv_s_fold_pipeline(dev, 8, 1, 8, 1)?
     # std.gpu.50: a prepared buffer runs when committed
     pj := quant.gemv_u4f_job_sized(pf3, pw, px, psc, pbi, pres, pout, 8, 1, 32, 32, 0, true, 8, 64)
     pp := dev.prepare([[pj]], 0)?
