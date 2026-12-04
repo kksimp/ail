@@ -85,9 +85,9 @@ expect() { # name pattern port args...
 }
 # SNI (std.net.97).
 expect "sni exact" "sni=a.test" "$base" -servername a.test
-expect "sni wildcard" "subject=CN = wild" "$base" -servername x.b.test
-expect "sni default" "subject=CN = a$" "$base" -servername other.test
-expect "sni rsa-pss only" "Peer signature type: RSA-PSS" "$base" -servername a.test -sigalgs rsa_pss_rsae_sha256
+expect "sni wildcard" "subject=CN *= *wild" "$base" -servername x.b.test
+expect "sni default" "subject=CN *= *a$" "$base" -servername other.test
+expect "sni rsa-pss only" "Peer signature type: \(RSA-PSS\|rsa_pss_rsae_sha256\)" "$base" -servername a.test -sigalgs rsa_pss_rsae_sha256
 # Tickets (std.net.98), each TLS 1.3 suite.
 for cs in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
   rm -f "$tmp/sess.pem"
@@ -108,8 +108,8 @@ for cs in ECDHE-RSA-AES128-GCM-SHA256 ECDHE-RSA-AES256-GCM-SHA384 ECDHE-RSA-CHAC
   expect "1.2 $cs" "tls=1.2" $((base + 1)) -servername a.test -tls1_2 -cipher "$cs"
 done
 expect "1.2 rsa pkcs1" "tls=1.2" $((base + 1)) -servername a.test -tls1_2 -sigalgs RSA+SHA256
-expect "1.2 rsa pss" "Peer signature type: RSA-PSS" $((base + 1)) -servername a.test -tls1_2 -sigalgs rsa_pss_rsae_sha256
-expect "1.2 sni" "subject=CN = wild" "$base" -servername x.b.test -tls1_2
+expect "1.2 rsa pss" "Peer signature type: \(RSA-PSS\|rsa_pss_rsae_sha256\)" $((base + 1)) -servername a.test -tls1_2 -sigalgs rsa_pss_rsae_sha256
+expect "1.2 sni" "subject=CN *= *wild" "$base" -servername x.b.test -tls1_2
 expect "1.3 still preferred" "tls=1.3" "$base" -servername a.test
 expect "1.2 refused without allow_tls12" "alert protocol version" $((base + 2)) -servername a.test -tls1_2
 expect "1.2 ecdsa without P-256" "alert handshake failure" "$base" -servername a.test -tls1_2 -groups X25519
