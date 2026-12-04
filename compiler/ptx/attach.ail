@@ -1,0 +1,25 @@
+## The PTX of an offloaded loop's kernel for the CUDA host (std.gpu.58, std.gpu.60, ADR 1494): `attach` takes the
+## source compiler/spirv made (the MSL, then `// spirv:` and the module's words in hex) and puts the module's PTX
+## before the SPIR-V line as a block comment (`/* ptx:` .. `*/`), which Metal and Vulkan ignore. A module the
+## translator does not take gets no PTX, and the CUDA host declines that loop.
+
+## The marker of the PTX block (the runtime's gcu_ptx_at looks for it).
+pub MARK := "/* ptx:\n"
+
+## `source` with the PTX of its SPIR-V module, when it has one the translator takes.
+pub fn attach(source str) str
+    at := source.find("\n// spirv:") else return source
+    hex := source.slice(at + 10, source.len()).to_bytes()
+    mut words := List[int]()
+    mut i := 0
+    while i + 8 <= hex.len()
+        mut v := 0
+        for k in 0..8
+            c := hex[i + k].to_int()
+            v = v * 16 + (if c <= 57 then c - 48 else c - 87)
+        words.push(v)
+        i += 8
+    text := from_spirv(words) else return source
+    if text.contains("*/")
+        return source
+    "{source.slice(0, at)}\n{MARK}{text}*/{source.slice(at, source.len())}"

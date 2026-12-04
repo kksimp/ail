@@ -31,9 +31,11 @@ foreach ($t in $tests) {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { "FAIL ${t}: does not build"; $fail = $true; continue }
     if (Test-Path $log) { Remove-Item $log }
     $env:AIL_PAR_LOG = '1'
+    $env:AIL_GPU = 'vulkan'
     if ($layer) { $env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'; $env:VK_LAYER_SETTINGS_PATH = $settings }
     & $exe > (Join-Path $work "$t.out") 2> (Join-Path $work "$t.err")
     Remove-Item Env:AIL_PAR_LOG
+    Remove-Item Env:AIL_GPU
     if ($layer) { Remove-Item Env:VK_INSTANCE_LAYERS; Remove-Item Env:VK_LAYER_SETTINGS_PATH }
     $got = (Get-Content (Join-Path $work "$t.out") -Raw) -replace "`r", ''
     $want = (Get-Content "tests/cases/$t.out" -Raw) -replace "`r", ''
