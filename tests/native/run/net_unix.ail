@@ -2,12 +2,14 @@
 # a stale socket file replaced, a missing one and a too-long path.
 use std.fs
 
-fn echo(l net.Listener) !
+## Echoes one line and returns the peer it saw; main prints it after the wait, so the output order is fixed.
+fn echo(l net.Listener) ! str
     c := l.accept()?
-    print("accepted peer [{c.peer()}]")
+    peer := c.peer()
     line := c.read_line()?
     c.write("got {line}\n")?
     c.close()
+    peer
 
 ## The kind of `listen_unix(p)`'s failure, or "ok".
 fn listen_kind(p str) str
@@ -33,7 +35,8 @@ fn main() !
     c.write("hello\n")?
     print(c.read_line()?)
     c.close()
-    t.wait()?
+    peer := t.wait()?
+    print("accepted peer [{peer}]")
     l.close()
     # The file stays after close; a new listener replaces the stale socket.
     print(fs.exists(path))
