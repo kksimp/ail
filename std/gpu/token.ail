@@ -434,7 +434,7 @@ fn uses_kquant(layers List[TokenLayer], head QMat) bool
 ## product) the shape that measured best on the M2 (rows a SIMD group and SIMD groups a threadgroup; ADR 1448); with half-precision
 ## activations also the producers `rms_h`, `swiglu_h` and `attn_sum_h` (4, 5, 6), `attn_sum_h4` (7), `argmax_h` (8), `attn_one_h` (9)
 ## and the stream form of each product class (10 to 13, `stream_shape`), `rope_qkv_pf32` and `attn_one_hp` (14, 15), and
-## `attn_two_h` and `attn_two_hp` (16, 17).
+## `attn_two_h` and `attn_two_hp` (16, 17), `attn_split_h`, `attn_split_hp` and `attn_merge_h` (18, 19, 20).
 fn gemv_pipelines(
     dev gpu.Device,
     cfg TokenCfg,
@@ -461,6 +461,9 @@ fn gemv_pipelines(
         # the attention in the short-run shape (`STEP_ATTN2`), its constant and `posb` forms (16, 17)
         ps.push(quant.gemv_entry_pipeline(dev, "attn_two_h", 1, 1, 1)?)
         ps.push(quant.gemv_entry_pipeline(dev, "attn_two_hp", 1, 1, 1)?)
+        # the attention split over threadgroups (`STEP_ATTN3`): its constant and `posb` forms and the merge (18, 19, 20)
+        for e in ["attn_split_h", "attn_split_hp", "attn_merge_h"]
+            ps.push(quant.gemv_entry_pipeline(dev, e, 1, 1, 1)?)
     ps
 
 ## The shape of the stream form (`quant.gemv_s_pipeline`: bytes a load, rows a SIMD group, SIMD groups a threadgroup, SIMD
@@ -755,6 +758,31 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     st := c.planes < 0 and opts / STEP_STREAM % 2 == 1
     ap := a1 and opts / STEP_AHEAD % 2 == 1
     at2 := a1 and opts / STEP_ATTN2 % 2 == 1 and c.hd / 4 <= 32 and 512 % (c.hd / 4) == 0
+    at3 := at2 and opts / STEP_ATTN3 % 2 == 1 and 256 % (c.hd / 4) == 0 and c.maxn >= 64
+    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    # issue 2147: a head's attention over 16 threadgroups, then their parts added (`attn_split_h`, `attn_merge_h`)
+    split := |kc gpu.Buffer, vc gpu.Buffer, xf gpu.Buffer, ahead bool| [
+        gpu.Job(
+            p: self.gemv[(if ahead then 19 else 18)],
+            bufs: if ahead then [
+                self.qkv,
+                kc,
+                vc,
+                self.scratch,
+                self.posb,
+            ] else [self.qkv, kc, vc, self.scratch],
+            consts: if ahead then [c.nkv, c.nh / c.nkv, c.hd, sb] else [
+                pos + 1,
+                c.nkv,
+                c.nh / c.nkv,
+                c.hd,
+                sb,
+            ],
+            n: c.nh * 16 * 256,
+            tg: 256,
+        ),
+        gpu.Job(p: self.gemv[20], bufs: [self.scratch, xf], consts: [c.hd], n: c.nh * 32, tg: 32),
+    ]
     n := pos + 1
     w := c.nkv * c.hd
     mut chunks := List[List[gpu.Job]]()
@@ -775,18 +803,21 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 consts: [c.hd, c.nh, c.nkv * c.hd, if l.qkv.has_bias then 1 else 0],
                 n: (c.nh + c.nkv) * (c.hd / 2),
             ))
-            jobs.push(gpu.Job(
-                p: self.gemv[(if at2 then 17 else 15)],
-                bufs: [self.qkv, kc, vc, pa.xf, self.posb],
-                consts: [
-                    c.nkv,
-                    c.nh / c.nkv,
-                    c.hd,
-                    decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt()),
-                ],
-                n: c.nh * 512,
-                tg: 512,
-            ))
+            if at3
+                jobs.extend(split(kc, vc, pa.xf, true))
+            else
+                jobs.push(gpu.Job(
+                    p: self.gemv[(if at2 then 17 else 15)],
+                    bufs: [self.qkv, kc, vc, pa.xf, self.posb],
+                    consts: [
+                        c.nkv,
+                        c.nh / c.nkv,
+                        c.hd,
+                        decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt()),
+                    ],
+                    n: c.nh * 512,
+                    tg: 512,
+                ))
         else
             jobs.push(self.k32.rope_qkv(
                 self.qkv,
@@ -801,7 +832,9 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
                 pos,
                 l.qkv.has_bias,
             ))
-        if a1 and not ap
+        if a1 and not ap and at3
+            jobs.extend(split(kc, vc, pa.xf, false))
+        elif a1 and not ap
             jobs.push(gpu.Job(
                 p: self.gemv[(if at2 then 16 else 9)],
                 bufs: [self.qkv, kc, vc, pa.xf],
@@ -918,6 +951,11 @@ pub STEP_AHEAD := 1024
 ## 32 and dividing 512): a SIMD group a position for the scores, `half4` loads for the values; the sums in another order than
 ## `attn_one_h`'s (ADR 1462). 0.33 ms less a token at position 255 and 1.45 ms less at 1023 on the M2.
 pub STEP_ATTN2 := 2048
+
+## A head's attention split over 16 threadgroups, each a sixteenth of the positions, then their parts added (`attn_split_h`
+## and `attn_merge_h`; an option of `Decoder.step_with` with `STEP_ATTN2`, `hd / 4` dividing 256, `maxn` at least 64): many
+## more threadgroups at long positions; the sums in another order than `attn_two_h`'s (issue 2147).
+pub STEP_ATTN3 := 4096
 
 ## The options of `Decoder.step` (ADR 1456): big command buffers, a spin on the last one, the attention's sum with 128-bit loads,
 ## the argmax with its best value in a register, a head's attention in one job and the stream products (ADR 1459). M2, position

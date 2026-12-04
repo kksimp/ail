@@ -309,6 +309,151 @@ kernel void attn_two_hp(
     attn_two_body(qkv, kc, vc, (device half4 *)out, posb[1], nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc);
 }
 
+// A head's attention split over `AS_NC` threadgroups (issue 2147, the long-cache step): threadgroup `g` makes head `g / AS_NC` over
+// the positions `c, c + AS_NC, c + 2 * AS_NC, ...` below `n` (`c = g % AS_NC`), so every threadgroup has work at any position and
+// the grid does not depend on it; a SIMD group a position for the scores as `attn_two_body`. It writes its largest score, the sum
+// of its exponentials and its unnormalised `hd` sums to `part + (h * AS_NC + c) * (hd + 4)`; `attn_merge_h` adds the parts. 256
+// threads; `hd / 4` at most 32 and dividing 256; `n / AS_NC` at most 256.
+#ifndef AS_NC
+#define AS_NC 16
+#endif
+static inline void attn_split_body(
+    device const float *qkv,
+    device const ushort *kc,
+    device const ushort *vc,
+    device float *part,
+    int n,
+    int nkv,
+    int rep,
+    int hd,
+    int scale_bits,
+    uint g,
+    uint lid,
+    uint sg,
+    uint lane,
+    threadgroup float *sc,
+    threadgroup float *red,
+    threadgroup float4 *acc) {
+    int h = int(g) / AS_NC;
+    int c = int(g) % AS_NC;
+    int kvh = h / rep;
+    int hd4 = hd / 4;
+    device const float4 *q4 = (device const float4 *)(qkv + h * hd);
+    float4 qr = int(lane) < hd4 ? q4[lane] : float4(0.0f);
+    float scale = as_type<float>(scale_bits);
+    device const half4 *k4 = (device const half4 *)kc;
+    // this threadgroup's positions: c + AS_NC * i for i < m
+    int m = n > c ? (n - c + AS_NC - 1) / AS_NC : 0;
+    float mx = -INFINITY;
+    for (int i = int(sg); i < m; i += 8) {
+        int t = c + AS_NC * i;
+        float4 kv = int(lane) < hd4 ? float4(k4[(t * nkv + kvh) * hd4 + int(lane)]) : float4(0.0f);
+        float d = simd_sum(dot(kv, qr)) * scale;
+        if (lane == 0u) sc[i] = d;
+        mx = max(mx, d);
+    }
+    if (lane == 0u) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (int i = 1; i < 8; i++) mx = max(mx, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = 0.0f;
+    for (int i = int(lid); i < m; i += 256) {
+        float e = exp(sc[i] - mx);
+        sc[i] = e;
+        s += e;
+    }
+    s = simd_sum(s);
+    if (lane == 0u) red[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int i = 0; i < 8; i++) tot += red[i];
+    int parts = 256 / hd4;
+    int d4 = int(lid) % hd4;
+    int p = int(lid) / hd4;
+    device const half4 *v4 = (device const half4 *)vc + kvh * hd4 + d4;
+    float4 o = float4(0.0f);
+    for (int i = p; i < m; i += parts) o = fma(sc[i], float4(v4[(c + AS_NC * i) * nkv * hd4]), o);
+    acc[lid] = o;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float *pp = part + ulong(h * AS_NC + c) * ulong(hd + 4);
+    if (int(lid) < hd4) {
+        float4 r = float4(0.0f);
+        for (int k = 0; k < parts; k++) r += acc[k * hd4 + int(lid)];
+        ((device float4 *)(pp + 4))[lid] = r;
+    }
+    if (lid == 0u) {
+        pp[0] = m > 0 ? mx : -INFINITY;
+        pp[1] = tot;
+    }
+}
+
+// Buffers: 0 qkv, 1 k cache, 2 v cache, 3 the parts. Constants: 4 n, 5 nkv, 6 rep, 7 hd, 8 scale_bits.
+kernel void attn_split_h(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device float *part [[buffer(3)]],
+    constant int &n [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[256];
+    threadgroup float red[8];
+    threadgroup float4 acc[256];
+    attn_split_body(qkv, kc, vc, part, n, nkv, rep, hd, scale_bits, g, lid, sg, lane, sc, red, acc);
+}
+
+// As `attn_split_h` with `n` from `posb[1]` (`STEP_AHEAD`).
+kernel void attn_split_hp(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device float *part [[buffer(3)]],
+    device const int *posb [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[256];
+    threadgroup float red[8];
+    threadgroup float4 acc[256];
+    attn_split_body(qkv, kc, vc, part, posb[1], nkv, rep, hd, scale_bits, g, lid, sg, lane, sc, red, acc);
+}
+
+// The parts of `attn_split_h` added: head `h` (threadgroup `h`, `hd / 4` threads) is the sum over its `AS_NC` parts of each part's
+// sums times `exp(its largest - the largest)`, over the same sum of the parts' exponentials; `half` out as `attn_two_h`.
+kernel void attn_merge_h(
+    device const float *part [[buffer(0)]],
+    device half *out [[buffer(1)]],
+    constant int &hd [[buffer(2)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]) {
+    int hd4 = hd / 4;
+    if (int(lid) >= hd4) return;
+    device const float *pp = part + ulong(int(h) * AS_NC) * ulong(hd + 4);
+    float mx = -INFINITY;
+    for (int c = 0; c < AS_NC; c++) mx = max(mx, pp[c * (hd + 4)]);
+    float tot = 0.0f;
+    float4 o = float4(0.0f);
+    for (int c = 0; c < AS_NC; c++) {
+        device const float *pc = pp + c * (hd + 4);
+        float f = pc[0] == -INFINITY ? 0.0f : exp(pc[0] - mx);
+        tot = fma(pc[1], f, tot);
+        o = fma(((device const float4 *)(pc + 4))[lid], float4(f), o);
+    }
+    ((device half4 *)out)[int(h) * hd4 + int(lid)] = half4(o / tot);
+}
+
 // The attention of the `ntok` tokens of a prefill batch in the same shape (std.gpu.55, ADR 1468): threadgroup g is head
 // `g % nh` of token `g / nh`, which is at position `pos0 + g / nh` and sees the positions up to its own; its query at
 // `qkv + t * qstride` (rows of a batch's stacked product), its output, f32, at `out + t * nh * hd`. The caches hold the
