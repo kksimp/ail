@@ -1362,6 +1362,31 @@ fn main()
     print(crypto.open_aes_gcm(key, g, b"") != none)             # true
 ```
 
+**std.crypto.12** — `aead_seal(suite str, key bytes, nonce bytes, plaintext bytes, aad bytes) bytes` encrypts with the caller's 12-byte `nonce` and gives the ciphertext and the 16-byte tag, nothing else; `aead_open(suite, key, nonce, sealed, aad) bytes?` reverses it. `suite` names the AEAD as TLS 1.3 does: `"TLS_AES_128_GCM_SHA256"` (a 16-byte key), `"TLS_AES_256_GCM_SHA384"` or `"TLS_CHACHA20_POLY1305_SHA256"` (32-byte keys). `aead_open` gives `none` when `sealed` is shorter than 16 bytes or its tag doesn't match, checking the tag in constant time before it decrypts. Another suite name, a key of the wrong length, a nonce that is not 12 bytes or a plaintext over 68719476704 bytes traps. This is the AEAD of QUIC and TLS records (RFC 9001 section 5.3), where the nonce is the IV xored with the packet number: **a nonce must never repeat under one key**, which `seal` (std.crypto.9) makes impossible and this does not. No effects; unaudited, as std.crypto.9. *(ADR 1504)*
+
+**std.crypto.13** — `hp_mask(suite str, key bytes, sample bytes) bytes` is the five-byte QUIC header protection mask of RFC 9001 section 5.4 for the 16-byte `sample`: the first five bytes of AES-128 or AES-256 of the sample as one block, or for `"TLS_CHACHA20_POLY1305_SHA256"` five bytes of ChaCha20 key stream with the sample's first four bytes (little-endian) as the block counter and its other twelve as the nonce. Suites, key lengths and traps are as std.crypto.12's; a sample that is not 16 bytes traps. No effects. *(ADR 1504)*
+
+**std.crypto.14** — `hkdf_extract(hash str, salt bytes, ikm bytes) bytes` is HKDF-Extract (RFC 5869), as long as the hash, and `hkdf_expand_label(hash str, secret bytes, label str, context bytes, length int) bytes` is TLS 1.3's HKDF-Expand-Label (RFC 8446 section 7.1), which puts `"tls13 "` before `label`. `hash` is `"sha256"` or `"sha384"`. An empty `salt` is a hash length of zeros. Another hash name, a `secret` that is not a hash length, a `label` over 249 bytes, a `context` over 255 bytes or a `length` outside 0 to 255 hash lengths traps. QUIC derives its keys with labels `"quic key"`, `"quic iv"`, `"quic hp"` and `"quic ku"`. No effects. *(ADR 1504)*
+
+```ail rules=std.crypto.12,std.crypto.13,std.crypto.14
+use std.crypto
+
+fn main()
+    # RFC 9001 appendix A.1: the client's Initial keys for connection ID 8394c8f03e515708.
+    salt := bytes.from_hex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a") else b""
+    initial := crypto.hkdf_extract("sha256", salt, bytes.from_hex("8394c8f03e515708") else b"")
+    secret := crypto.hkdf_expand_label("sha256", initial, "client in", b"", 32)
+    key := crypto.hkdf_expand_label("sha256", secret, "quic key", b"", 16)
+    print(key.hex())                                       # 1f369613dd76d5467730efcbe3b1a22d
+    hp := crypto.hkdf_expand_label("sha256", secret, "quic hp", b"", 16)
+    sample := bytes.from_hex("d1b1c98dd7689fb8ec11d242b123dc9b") else b""
+    print(crypto.hp_mask("TLS_AES_128_GCM_SHA256", hp, sample).hex())   # 437b9aec36
+    nonce := bytes.from_hex("fa044b2f42a3fd3b46fb255e") else b""
+    sealed := crypto.aead_seal("TLS_AES_128_GCM_SHA256", key, nonce, b"ping", b"header")
+    back := crypto.aead_open("TLS_AES_128_GCM_SHA256", key, nonce, sealed, b"header") else b""
+    print(back.to_str() else "")                          # ping
+```
+
 ## Standard input and output: `std.io`
 
 **std.io.1** — `read_line() str?` reads one line from standard input,
