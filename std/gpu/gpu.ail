@@ -37,7 +37,8 @@ pub struct Device
     ## The CUDA context (std.gpu.58); 0 on Metal and Vulkan. `dev` is then the CUDA device number.
     cu int = 0
 
-## A block of shared memory both the CPU and the GPU see (std.gpu.3).
+## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
+## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
 pub struct Buffer
     obj int
     base int
@@ -48,6 +49,9 @@ pub struct Buffer
     ## The byte offset a kernel sees as the buffer's start: a buffer over the pages of a mapped file whose range does
     ## not start on a page (`Device.map_range`, std.gpu.54). `base` is already the range's first byte.
     at int = 0
+    ## Vulkan only (std.gpu.59): the device's state block where the buffer is device memory the host does not map (`base`
+    ## is then 0 and reads and writes go through a staging copy); 0 for a mapped buffer.
+    vk int = 0
     ## CUDA only (std.gpu.58): the context of page-locked host memory at `base` that the device reads at `obj`.
     cu int = 0
 
@@ -187,8 +191,8 @@ fn error_text(err int) str
 fn has_target_metal() bool
     fs.exists("/System/Library/CoreServices/SystemVersion.plist")
 
-## Opens the system's default GPU (std.gpu.1). Fails with `GpuError` where
-## there is no Metal.
+## Opens the system's default GPU (std.gpu.1): Metal on macOS, Vulkan on Linux and Windows (std.gpu.59). Fails with
+## `GpuError` where there is neither.
 pub fn open() Device ! GpuError
     host := env.get("AIL_GPU") else ""
     if host == "cuda"
@@ -196,9 +200,9 @@ pub fn open() Device ! GpuError
     if host == "vulkan"
         return vk_open()
     if not has_target_metal()
-        if fs.exists("/proc/self")
+        if fs.exists("/proc/self") or vk_windows()
             return vk_open()
-        return GpuError(why: "std.gpu.1: Metal is only available on macOS, Vulkan on Linux")
+        return GpuError(why: "std.gpu.1: Metal is only available on macOS, Vulkan on Linux and Windows")
     unsafe
         dev := MTLCreateSystemDefaultDevice()
         if dev == 0
@@ -262,6 +266,10 @@ pub fn Buffer.release(self)
 ## Copies `xs` into the buffer from its start: one copy of the list's bytes.
 fn Buffer.put(self, xs List[u8])
     b := bytes.from_list(xs)
+    if self.vk_local()
+        unsafe
+            self.vk_staged_in(0, gpu_vec_addr(b), b.len())
+        return
     unsafe
         self.copy_from(0, gpu_vec_addr(b), b.len())
 
@@ -287,6 +295,8 @@ fn copy_out(vk bool, base int, n int) bytes
 pub fn Buffer.take(self, n int) bytes
     if self.cu != 0 and self.base == 0
         return cu_read(self, n)
+    if self.vk_local()
+        return self.vk_staged_out(n)
     copy_out(self.plain(), self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
@@ -778,10 +788,9 @@ U4I8_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void u4i8(d
 ## `memmove` from the bytes (std.gpu.54).
 pub fn Device.upload(self, data bytes) Buffer ! GpuError
     n := data.len()
-    b := self.buffer(if n > 0 then n else 1)?
+    b := self.weight_buffer(if n > 0 then n else 1)?
     if n > 0
-        unsafe
-            b.copy_from(0, gpu_vec_addr(data), n)
+        b.put_range(0, data, 0, n)
     b
 
 ## A device buffer holding the `n` bytes of `data` from `off`, copied once with one `memmove` (std.gpu.54): a tensor of a
@@ -789,7 +798,7 @@ pub fn Device.upload(self, data bytes) Buffer ! GpuError
 pub fn Device.upload_range(self, data bytes, off int, n int) Buffer ! GpuError
     inside := off >= 0 and n >= 0 and off + n <= data.len()
     assert(inside, "std.gpu.54: the range is inside the bytes")
-    b := self.buffer(n.max(1))?
+    b := self.weight_buffer(n.max(1))?
     b.put_range(0, data, off, n)
     b
 
@@ -799,6 +808,10 @@ pub fn Buffer.put_range(self, at int, data bytes, off int, n int)
     inside := off >= 0 and n >= 0 and off + n <= data.len()
     assert(inside, "std.gpu.54: the range is inside the bytes")
     assert(at >= 0 and at + n <= self.size, "std.gpu.54: the copy fits the buffer")
+    if n > 0 and self.vk_local()
+        unsafe
+            self.vk_staged_in(at, gpu_vec_addr(data) + off, n)
+        return
     if n > 0
         unsafe
             self.copy_from(at, gpu_vec_addr(data) + off, n)
@@ -3171,25 +3184,64 @@ fn spv_bytes(words List[int]) bytes
 
 extern c fn memmove(dst int, src int, n int) int
 extern c fn memset(dst int, c int, n int) int
-extern c "libvulkan.so.1" fn vkCreateInstance(info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkEnumeratePhysicalDevices(inst int, count int, out int) i32
-extern c "libvulkan.so.1" fn vkGetPhysicalDeviceProperties(pd int, out int)
-extern c "libvulkan.so.1" fn vkGetPhysicalDeviceFeatures(pd int, out int)
-extern c "libvulkan.so.1" fn vkGetPhysicalDeviceQueueFamilyProperties(pd int, count int, out int)
-extern c "libvulkan.so.1" fn vkGetPhysicalDeviceMemoryProperties(pd int, out int)
-extern c "libvulkan.so.1" fn vkCreateDevice(pd int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkGetDeviceQueue(dev int, family int, index int, out int)
-extern c "libvulkan.so.1" fn vkCreateCommandPool(dev int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
-extern c "libvulkan.so.1" fn vkFreeCommandBuffers(dev int, pool int, count int, bufs int)
-extern c "libvulkan.so.1" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkDestroyBuffer(dev int, buf int, alloc int)
-extern c "libvulkan.so.1" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
-extern c "libvulkan.so.1" fn vkAllocateMemory(dev int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkFreeMemory(dev int, mem int, alloc int)
-extern c "libvulkan.so.1" fn vkBindBufferMemory(dev int, buf int, mem int, offset int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateInstance(info int, alloc int, out int) i32
 
-extern c "libvulkan.so.1" fn vkMapMemory(
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumeratePhysicalDevices(
+    inst int,
+    count int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceProperties(pd int, out int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceFeatures(pd int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceQueueFamilyProperties(
+    pd int,
+    count int,
+    out int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceMemoryProperties(pd int, out int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateDevice(pd int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetDeviceQueue(dev int, family int, index int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateCommandPool(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateCommandBuffers(dev int, info int, out int) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkFreeCommandBuffers(
+    dev int,
+    pool int,
+    count int,
+    bufs int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateBuffer(dev int, info int, alloc int, out int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyBuffer(dev int, buf int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferMemoryRequirements(dev int, buf int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateMemory(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkFreeMemory(dev int, mem int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkBindBufferMemory(
+    dev int,
+    buf int,
+    mem int,
+    offset int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkMapMemory(
     dev int,
     mem int,
     offset int,
@@ -3198,14 +3250,34 @@ extern c "libvulkan.so.1" fn vkMapMemory(
     out int,
 ) i32
 
-extern c "libvulkan.so.1" fn vkCreateShaderModule(dev int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkDestroyShaderModule(dev int, m int, alloc int)
-extern c "libvulkan.so.1" fn vkCreateDescriptorSetLayout(dev int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkDestroyDescriptorSetLayout(dev int, l int, alloc int)
-extern c "libvulkan.so.1" fn vkCreatePipelineLayout(dev int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkDestroyPipelineLayout(dev int, l int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateShaderModule(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
 
-extern c "libvulkan.so.1" fn vkCreateComputePipelines(
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyShaderModule(dev int, m int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateDescriptorSetLayout(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyDescriptorSetLayout(dev int, l int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreatePipelineLayout(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipelineLayout(dev int, l int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateComputePipelines(
     dev int,
     cache int,
     count int,
@@ -3214,12 +3286,19 @@ extern c "libvulkan.so.1" fn vkCreateComputePipelines(
     out int,
 ) i32
 
-extern c "libvulkan.so.1" fn vkDestroyPipeline(dev int, p int, alloc int)
-extern c "libvulkan.so.1" fn vkCreateDescriptorPool(dev int, info int, alloc int, out int) i32
-extern c "libvulkan.so.1" fn vkDestroyDescriptorPool(dev int, p int, alloc int)
-extern c "libvulkan.so.1" fn vkAllocateDescriptorSets(dev int, info int, out int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyPipeline(dev int, p int, alloc int)
 
-extern c "libvulkan.so.1" fn vkUpdateDescriptorSets(
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateDescriptorPool(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyDescriptorPool(dev int, p int, alloc int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkAllocateDescriptorSets(dev int, info int, out int) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkUpdateDescriptorSets(
     dev int,
     nwrites int,
     writes int,
@@ -3227,11 +3306,11 @@ extern c "libvulkan.so.1" fn vkUpdateDescriptorSets(
     copies int,
 )
 
-extern c "libvulkan.so.1" fn vkBeginCommandBuffer(cb int, info int) i32
-extern c "libvulkan.so.1" fn vkEndCommandBuffer(cb int) i32
-extern c "libvulkan.so.1" fn vkCmdBindPipeline(cb int, point int, pipe int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkBeginCommandBuffer(cb int, info int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkEndCommandBuffer(cb int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindPipeline(cb int, point int, pipe int)
 
-extern c "libvulkan.so.1" fn vkCmdBindDescriptorSets(
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdBindDescriptorSets(
     cb int,
     point int,
     layout int,
@@ -3242,7 +3321,7 @@ extern c "libvulkan.so.1" fn vkCmdBindDescriptorSets(
     dyn int,
 )
 
-extern c "libvulkan.so.1" fn vkCmdPushConstants(
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdPushConstants(
     cb int,
     layout int,
     stages int,
@@ -3251,9 +3330,9 @@ extern c "libvulkan.so.1" fn vkCmdPushConstants(
     values int,
 )
 
-extern c "libvulkan.so.1" fn vkCmdDispatch(cb int, x int, y int, z int)
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdDispatch(cb int, x int, y int, z int)
 
-extern c "libvulkan.so.1" fn vkCmdPipelineBarrier(
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdPipelineBarrier(
     cb int,
     src int,
     dst int,
@@ -3266,16 +3345,41 @@ extern c "libvulkan.so.1" fn vkCmdPipelineBarrier(
     imgs int,
 )
 
-extern c "libvulkan.so.1" fn vkQueueSubmit(queue int, count int, infos int, fence int) i32
-extern c "libvulkan.so.1" fn vkQueueWaitIdle(queue int) i32
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
+    queue int,
+    count int,
+    infos int,
+    fence int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle(queue int) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBuffer(
+    cb int,
+    src int,
+    dst int,
+    count int,
+    regions int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdFillBuffer(
+    cb int,
+    dst int,
+    off int,
+    size int,
+    data int,
+)
 
 ## Threads of a workgroup in the SPIR-V kernels, and the workgroups of one row of a dispatch (`spv_u4i8` reads
 ## `x + y * 2097152` as its thread number: 32768 workgroups of 64).
 VK_GROUP := 64
 VK_ROW_GROUPS := 32768
-## State block words: instance, physical device, device, queue, queue family, command pool, memory type count, then
-## the property flags of each memory type from word 8.
-VK_ST_WORDS := 48
+## State block words: instance, physical device, device, queue, queue family, command pool, memory type count, native
+## 64-bit flag, the property flags of each memory type from word 8, at word 40 1 where weights go to device memory
+## (std.gpu.59), and the size of each memory type's heap from word 48.
+VK_ST_WORDS := 80
+VK_ST_LOCAL := 40
+VK_ST_HEAPS := 48
 
 ## `n` zeroed words of host memory for a Vulkan structure.
 fn vk_rec(n int) *int
@@ -3326,8 +3430,15 @@ fn vk_copy(dst int, src int, n int)
     unsafe
         memmove(dst, src, n)
 
+## True on Windows, whose Vulkan loader is `vulkan-1.dll` in the system directory (std.gpu.59).
+fn vk_windows() bool
+    (env.get("OS") else "") == "Windows_NT"
+
 ## True where a Vulkan loader is installed (the load of an absent library would trap).
 fn vk_loader_present() bool
+    if vk_windows()
+        root := env.get("SystemRoot") else "C:\\Windows"
+        return fs.exists("{root}\\System32\\vulkan-1.dll")
     for d in [
         "/usr/lib/x86_64-linux-gnu",
         "/usr/lib/aarch64-linux-gnu",
@@ -3352,7 +3463,7 @@ fn vk_st(vk int, i int) int
 ## Opens the best Vulkan device with a compute queue: discrete over integrated over virtual over other over a CPU one.
 fn vk_open() Device ! GpuError
     if not vk_loader_present()
-        return GpuError(why: "std.gpu.1: no Metal on this host and no Vulkan loader (libvulkan.so.1)")
+        return GpuError(why: "std.gpu.1: no Metal on this host and no Vulkan loader (libvulkan.so.1, vulkan-1.dll)")
     unsafe
         app := vk_rec(7)
         app.offset(2).write(addr_of(mem.cstr("ail")))
@@ -3441,46 +3552,189 @@ fn vk_open() Device ! GpuError
         st.offset(7).write(wide_word)
         for t in 0..ntypes
             st.offset(8 + t).write(vk_u32(addr_int(mp), 4 + 8 * t))
+            heap := vk_u32(addr_int(mp), 8 + 8 * t).min(15)
+            st.offset(VK_ST_HEAPS + t).write(vk_words(addr_int(mp) + 264 + 16 * heap).read())
+        # std.gpu.59: a discrete GPU (`VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU`) reads host memory over the bus, so weights
+        # go to its own memory.
+        if best_score == 4
+            st.offset(VK_ST_LOCAL).write(1)
         Device(dev: dev, queue: queue, label: best_name, vk: addr_int(st))
 
 ## A host-visible, coherent Vulkan buffer of `size` bytes (rounded up to whole words), zeroed and mapped for good.
 fn Device.vk_buffer(self, size int) Buffer ! GpuError
+    self.vk_make(size, false)
+
+## The memory types of the mask `bits` a buffer may use, best first (std.gpu.59). A mapped buffer (`local` false) needs
+## host-visible coherent memory: device memory the host maps when its heap is at least 1 GiB (Resizable BAR, an
+## integrated GPU, lavapipe), then host memory, then the small window of device memory a discrete GPU without
+## Resizable BAR maps (256 MiB on most AMD cards), which a few large buffers would exhaust. A device-memory buffer
+## (`local` true) takes device memory the host does not map, then any device memory, then host memory.
+fn Device.vk_types(self, bits int, local bool) List[int]
+    mut out := List[int]()
+    for want in [3, 2, 1]
+        for t in 0..vk_st(self.vk, 6)
+            if bits.shr(t).bit_and(1) == 1
+                f := vk_st(self.vk, 8 + t)
+                big := vk_st(self.vk, VK_ST_HEAPS + t) >= 1073741824
+                dl := f.bit_and(1) == 1
+                hv := f.bit_and(6) == 6
+                mut score := 0
+                if local
+                    score = if dl and f.bit_and(2) == 0 then 3 else if dl then 2 else 1
+                elif hv
+                    score = if dl and big then 3 else if not dl then 2 else 1
+                if score == want
+                    out.push(t)
+    out
+
+## A Vulkan buffer of `size` bytes (rounded up to whole words), zeroed: mapped for good, or with `local` in device memory
+## the host does not map (std.gpu.59). A memory type the driver refuses for lack of room is passed over for the next.
+fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
     unsafe
         words := (size + 7) / 8
         bci := vk_rec(7)
         bci.write(12)
         bci.offset(3).write(words * 8)
-        bci.offset(4).write(32)
+        # storage, and the source and destination of a staging copy
+        bci.offset(4).write(35)
         cell := vk_rec(1)
         vk_check(vkCreateBuffer(self.dev, addr_int(bci), 0, addr_int(cell)), "vkCreateBuffer")?
         buf := cell.read()
         req := vk_rec(3)
         vkGetBufferMemoryRequirements(self.dev, buf, addr_int(req))
-        bits := vk_u32(addr_int(req), 16)
-        mut idx := -1
-        ntypes := vk_st(self.vk, 6)
-        for pass in 0..2
-            want := if pass == 0 then 7 else 6
-            for t in 0..ntypes
-                if idx < 0 and bits.shr(t).bit_and(1) == 1 and vk_st(
-                    self.vk,
-                    8 + t,
-                ).bit_and(want) == want
-                    idx = t
-        if idx < 0
+        mut memory := 0
+        mut why := "no host-visible coherent memory"
+        for t in self.vk_types(vk_u32(addr_int(req), 16), local)
+            if memory == 0
+                ai := vk_rec(4)
+                ai.write(5)
+                ai.offset(2).write(req.read())
+                ai.offset(3).write(t)
+                r := vkAllocateMemory(self.dev, addr_int(ai), 0, addr_int(cell)).to_int()
+                if r == 0
+                    memory = cell.read()
+                else
+                    why = "vkAllocateMemory failed (VkResult {r})"
+        if memory == 0
             vkDestroyBuffer(self.dev, buf, 0)
-            return GpuError(why: "std.gpu.3: no host-visible coherent memory for a buffer")
-        ai := vk_rec(4)
-        ai.write(5)
-        ai.offset(2).write(req.read())
-        ai.offset(3).write(idx)
-        vk_check(vkAllocateMemory(self.dev, addr_int(ai), 0, addr_int(cell)), "vkAllocateMemory")?
-        memory := cell.read()
+            return GpuError(why: "std.gpu.3: {why} for a buffer of {size} bytes")
         vk_check(vkBindBufferMemory(self.dev, buf, memory, 0), "vkBindBufferMemory")?
+        if local
+            b := Buffer(obj: buf, base: 0, size: size, vmem: memory, dev: self.dev, vk: self.vk)
+            vk_transfer(self.vk, 0, buf, 0, 0, 0, true)?
+            return b
         vk_check(vkMapMemory(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
         base := cell.read()
         memset(base, 0, words * 8)
         Buffer(obj: buf, base: base, size: size, vmem: memory, dev: self.dev)
+
+## True for a buffer in device memory the host does not map (std.gpu.59).
+fn Buffer.vk_local(self) bool
+    self.vk != 0
+
+## A buffer for bytes the host writes once and kernels read, such as weights (std.gpu.59): device memory on a Vulkan
+## device that keeps its weights there (a discrete GPU, or after `Device.force_local`), else `Device.buffer`.
+fn Device.weight_buffer(self, size int) Buffer ! GpuError
+    if self.vk != 0 and vk_st(self.vk, VK_ST_LOCAL) == 1
+        return self.vk_make(size, true)
+    self.buffer(size)
+
+## Makes this Vulkan device keep the weights of `upload`, `upload_range` and `map_range` in device memory, filled
+## through a staging copy, as a discrete GPU does (std.gpu.59), so the path is testable on any device. Call it before the
+## uploads. Nothing on Metal.
+pub fn Device.force_local(self)
+    if self.vk != 0
+        unsafe
+            vk_words(self.vk + 8 * VK_ST_LOCAL).write(1)
+
+## The bytes a staging buffer holds at a time (std.gpu.59).
+VK_STAGE_BYTES := 67108864
+
+## Copies the `n` bytes at the host address `src` into this device-memory buffer from byte `at`, through a mapped staging
+## buffer of at most `VK_STAGE_BYTES` (std.gpu.59). Kernels submitted later see the bytes.
+fn Buffer.vk_staged_in(self, at int, src int, n int)
+    st := Device(dev: self.dev, queue: vk_st(self.vk, 3), label: "", vk: self.vk)
+    stage := st.vk_make(n.min(VK_STAGE_BYTES), false) else
+        assert(false, "std.gpu.59: no memory for a staging buffer")
+        return
+    mut done := 0
+    while done < n
+        k := (n - done).min(VK_STAGE_BYTES)
+        unsafe
+            vk_copy(stage.base, src + done, k)
+        vk_transfer(self.vk, stage.obj, self.obj, 0, at + done, k, true) else
+            assert(false, "std.gpu.59: the staging copy to the device failed")
+            return
+        done += k
+    stage.release()
+
+## The first `n` bytes of this device-memory buffer, through a mapped staging buffer (std.gpu.59), after the kernels
+## submitted before.
+fn Buffer.vk_staged_out(self, n int) bytes
+    if n <= 0
+        return bytes.from_list(List[u8]())
+    st := Device(dev: self.dev, queue: vk_st(self.vk, 3), label: "", vk: self.vk)
+    stage := st.vk_make(n, false) else
+        assert(false, "std.gpu.59: no memory for a staging buffer")
+        return bytes.from_list(List[u8]())
+    vk_transfer(self.vk, self.obj, stage.obj, 0, 0, n, false) else
+        assert(false, "std.gpu.59: the staging copy from the device failed")
+    out := copy_out(true, stage.base, n)
+    stage.release()
+    out
+
+## One command buffer on the device of the state block `vk`, submitted and waited (std.gpu.59). With `n` 0 it fills the
+## buffer `dst` with zeros; else it copies `n` bytes of buffer `src` from `soff` to buffer `dst` at `doff`. `to_dev`: the
+## copy feeds later kernels (a barrier from the transfer to compute reads); otherwise it follows them and feeds the host
+## (barriers from compute writes to the transfer, and from the transfer to host reads).
+fn vk_transfer(vk int, src int, dst int, soff int, doff int, n int, to_dev bool) ! GpuError
+    dev := vk_st(vk, 2)
+    unsafe
+        cell := vk_rec(1)
+        cbai := vk_rec(4)
+        cbai.write(40)
+        cbai.offset(2).write(vk_st(vk, 5))
+        cbai.offset(3).write(w32(0, 1))
+        vk_check(
+            vkAllocateCommandBuffers(dev, addr_int(cbai), addr_int(cell)),
+            "vkAllocateCommandBuffers",
+        )?
+        cb := vk_rec(1)
+        cb.write(cell.read())
+        begin := vk_rec(4)
+        begin.write(42)
+        begin.offset(2).write(1)
+        vk_check(vkBeginCommandBuffer(cb.read(), addr_int(begin)), "vkBeginCommandBuffer")?
+        bar := vk_rec(3)
+        bar.write(46)
+        if n == 0
+            vkCmdFillBuffer(cb.read(), dst, 0, -1, 0)
+            bar.offset(2).write(w32(4096, 96))
+            vkCmdPipelineBarrier(cb.read(), 4096, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+        else
+            if not to_dev
+                bar.offset(2).write(w32(64, 2048))
+                vkCmdPipelineBarrier(cb.read(), 2048, 4096, 0, 1, addr_int(bar), 0, 0, 0, 0)
+            region := vk_rec(3)
+            region.write(soff)
+            region.offset(1).write(doff)
+            region.offset(2).write(n)
+            vkCmdCopyBuffer(cb.read(), src, dst, 1, addr_int(region))
+            if to_dev
+                bar.offset(2).write(w32(4096, 96))
+                vkCmdPipelineBarrier(cb.read(), 4096, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+            else
+                bar.offset(2).write(w32(4096, 8192))
+                vkCmdPipelineBarrier(cb.read(), 4096, 16384, 0, 1, addr_int(bar), 0, 0, 0, 0)
+        vk_check(vkEndCommandBuffer(cb.read()), "vkEndCommandBuffer")?
+        si := vk_rec(9)
+        si.write(4)
+        si.offset(5).write(1)
+        si.offset(6).write(addr_int(cb))
+        queue := vk_st(vk, 3)
+        vk_check(vkQueueSubmit(queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        vk_check(vkQueueWaitIdle(queue), "vkQueueWaitIdle")?
+        vkFreeCommandBuffers(dev, vk_st(vk, 5), 1, addr_int(cb))
 
 ## A pipeline of the SPIR-V `code` (entry `main`) over `nbufs` storage buffers at bindings 0.. and `nconsts` 32-bit
 ## push constants, then the thread count `n` as one more.
