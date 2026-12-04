@@ -1,0 +1,17 @@
+## Half-precision reads in a kernel (kksimp/ail#1651 part 5, type.bytes.20, std.gpu.6): `b.f16_le(at)` and
+## `b.bf16_le(at)` on a `bytes` argument read the 2 bytes at `at` as an IEEE half or a bfloat16 and widen it
+## to `float`. Both widen exactly to `f32`, so a kernel's value is the CPU's.
+use ast
+
+## The read `b.NAME(at)` of the bytes argument `bn`, as a `float`.
+fn Em.half_read(mut self, bn str, name str, args List[ast.Arg]) Ex
+    if args.len() != 1
+        return self.reject("the method `{name}` on bytes")
+    at := self.expr(args[0].value)
+    if not is_int(at.ty)
+        return self.reject("a byte index that is not an integer")
+    self.bytes_in.add(bn)
+    bits := "ld_u16_le({bn}, {at.text})"
+    if name == "f16_le"
+        return Ex(text: "float(as_type<half>(ushort({bits})))", ty: "float")
+    Ex(text: "as_type<float>(uint({bits}) << 16)", ty: "float")
