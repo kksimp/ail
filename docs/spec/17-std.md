@@ -2222,8 +2222,8 @@ ECDSA P-256 with SHA-256 (deterministic nonces, RFC 6979) or RSASSA-PSS with
 SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older, none
 of these suites, no X25519 or none of these signature schemes gets an alert
 and is dropped. A listener may hold several certificates, picked by the name
-the client asks for (`std.net.97`). There is no session resumption, no early data and no client
-certificate. The signing code is AIL's own and unaudited; its private-key
+the client asks for (`std.net.97`), and resumes sessions from its own
+tickets (`std.net.98`). There is no early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
 operations do not branch on the key. *(ADR 1237)*
 
 **std.net.48** — `use std.net.http` gives `http.serve_tls(addr str, cert str,
@@ -2286,6 +2286,20 @@ fn main() !
     print("the client asked for `{c.server_name()}`")
     # Later, after a renewal:
     l.set_certs([pair("example.com")?, pair("wildcard.example.net")?])?
+```
+
+**std.net.98** — Session resumption on the TLS server (RFC 8446 section 2.2). After each full handshake a TLS listener sends the client one session ticket: the session's suite, its pre-shared key, its server name and the time it was issued, sealed with AES-256-GCM under the listener's ticket key. A client that offers the ticket back (`pre_shared_key` with `psk_dhe_ke`) gets a resumed handshake: no Certificate and no CertificateVerify, and a fresh X25519 exchange, so a stolen ticket key does not expose past sessions' traffic. The server keeps no session cache. A ticket is accepted only on the first ClientHello (not after a HelloRetryRequest), for up to 7200 seconds after it was issued, for the same cipher suite and the same server name; otherwise the handshake is a full one, as it is for a client that offers no ticket. A ticket whose binder doesn't verify fails the handshake with the alert `decrypt_error`. Early data (0-RTT) is never accepted. The ticket key is 32 random bytes made when the listener opens, kept by `set_certs` (`std.net.97`), and never leaves the process, so tickets from one process are not accepted by another. `c.resumed() bool` on a `Conn` from a TLS listener says whether its handshake resumed a session; it is `false` on any other connection. The client side is `std.tls.5`. *(ADR 1532)*
+
+```ail norun rules=std.net.98
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:8443", "cert.pem", "key.pem")?
+    while true
+        c := l.accept()?
+        how := if c.resumed() then "resumed" else "full"
+        print("{c.peer()}: {how} handshake")
+        c.close()
 ```
 
 **std.net.50** — `c.start_tls(host str) ! NetError` runs the TLS 1.3 client handshake of `std.net.13`, for `host`, over a `Conn` that was opened in the clear, and makes the connection read and write the decrypted stream from then on; it is the upgrade of SMTP `STARTTLS` and its kin. The certificate rules are `std.net.5`'s. It fails with kind `protocol` when bytes were read from the connection and not yet used (nothing the peer sent in the clear may be taken as part of the session), with kind `other` when the connection already uses TLS, with kind `closed` on a closed connection, and with kind `tls` (or the transport's kind) when the handshake fails; after a failed handshake the connection is only fit to `close`. A program that reads with `read_line` should read the reply that precedes the upgrade and nothing more. *(ADR 1262)*

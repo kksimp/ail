@@ -1,0 +1,213 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Session resumption for the native TLS 1.3 server (std.net.98, ADR 1532,
+## RFC 8446 sections 2.2, 4.2.11 and 4.6.1). After a full handshake the server
+## sends one NewSessionTicket. The ticket is the session's state sealed with
+## the listener's ticket key (AES-256-GCM): the suite, when it was issued, the
+## age mask, the pre-shared key and the server name. A client that offers it
+## back with `psk_dhe_ke` gets a shorter handshake: no Certificate and no
+## CertificateVerify, a fresh X25519 exchange still, so forward secrecy holds.
+## The server keeps no session cache, so tickets cost no memory and work
+## across every task. No early data (0-RTT) is accepted.
+##
+## A ticket is refused (the client gets a full handshake, which is always
+## allowed) when it doesn't open under the key, is older than its lifetime,
+## names another suite or server name, or follows a HelloRetryRequest. A
+## binder that doesn't verify is an attack or a bug, and fails the handshake
+## (decrypt_error). The ticket key is made at random when a listener opens;
+## `set_certs` keeps it, so renewing certificates doesn't end sessions.
+
+# How long a ticket may be used, in seconds (RFC 8446 allows up to 7 days).
+TSR_LIFE := 7200
+# How far a client's idea of the ticket's age may run ahead of the server's.
+TSR_SKEW_MS := 10000
+# The layout of a ticket: a 12-byte nonce, then the sealed state, then the tag.
+TSR_VERSION := 1
+
+## A fresh ticket key: an AES-256 key schedule from 32 random bytes, or 0 when
+## no random numbers are to be had (tickets are then not sent).
+fn tsr_new_key() int
+    raw := alloc_raw(32, KIND_BYTES)
+    if tc_random(raw, 32) < 0
+        return 0
+    ak := alloc_raw(AK_SIZE, KIND_BYTES)
+    aes_setup(ak, raw, 32)
+    for i in 0..4
+        store64(raw + 8 * i, 0)
+    ak
+
+## The pre_shared_key extension of `n` bytes at `q` (`hello` is the start of
+## the ClientHello body): the first identity and the first binder into `info`.
+fn tsr_parse_psk(st int, q int, n int, hello int, info int) int
+    bad := "the client sent a malformed pre_shared_key (decode_error)"
+    if n < 2
+        return ts_fail(st, 50, bad)
+    idl := tc_r16(q)
+    if idl < 7 or 2 + idl + 2 > n
+        return ts_fail(st, 50, bad)
+    tl := tc_r16(q + 2)
+    if tl == 0 or 4 + tl + 4 > 2 + idl
+        return ts_fail(st, 50, bad)
+    store64(info + TSH_PSKID, q + 4)
+    store64(info + TSH_PSKIDN, tl)
+    a := q + 4 + tl
+    store64(info + TSH_PSKAGE, tc_r16(a) * 65536 + tc_r16(a + 2))
+    b := q + 2 + idl
+    bl := tc_r16(b)
+    if bl < 33 or 2 + idl + 2 + bl != n
+        return ts_fail(st, 50, bad)
+    k := load8(b + 2)
+    if k < 32 or 1 + k > bl
+        return ts_fail(st, 50, bad)
+    store64(info + TSH_BINDER, b + 3)
+    store64(info + TSH_BINDERN, k)
+    # The message header (4 bytes) comes before `hello`.
+    store64(info + TSH_TRUNC, b - (hello - 4))
+    0
+
+## Whether the ClientHello at `hs` (`m` bytes, parsed into `info`) resumes a
+## session this listener issued: on success the pre-shared key is at
+## `TSS_PSK`. 0 for a full handshake or a resumed one, or an error.
+fn tsr_accept(st int, info int, hs int, m int) int
+    if load64(info + TSH_PSKMODE) == 0 or load64(info + TSH_PSKID) == 0
+        return 0
+    ak := load64(load64(st + TSS_SET) + TKS_TICKET)
+    tn := load64(info + TSH_PSKIDN)
+    if ak == 0 or tn < 12 + 16 + 16
+        return 0
+    t := load64(info + TSH_PSKID)
+    pn := tn - 12 - 16
+    pt := alloc_raw(pn + 8, KIND_BYTES)
+    if aes_gcm_open(ak, t, 0, 0, t + 12, tn - 12, pt) != 0
+        return 0
+    if load8(pt) != TSR_VERSION or pn < 16
+        return 0
+    suite := tc_r16(pt + 1)
+    issued := tsr_r64(pt + 3)
+    age_add := tsr_r32(pt + 11)
+    hl := load8(pt + 15)
+    if suite != load64(info + TSH_SUITE) or (hl != 32 and hl != 48) or 16 + hl + 1 > pn
+        return 0
+    sl := load8(pt + 16 + hl)
+    if 17 + hl + sl != pn
+        return 0
+    sni := load64(info + TSH_SNI)
+    if sl != (if sni == 0 then 0 else load64(sni))
+        return 0
+    if sl > 0 and not tls_ct_eq(pt + 17 + hl, sni + 16, sl)
+        return 0
+    now := time_now_ms()
+    age := now - issued
+    if age < 0 or age > TSR_LIFE * 1000
+        return 0
+    client_age := (load64(info + TSH_PSKAGE) - age_add).bit_and(4294967295)
+    if client_age > age + TSR_SKEW_MS
+        return 0
+    # The binder (section 4.2.11.2): the Finished MAC under the binder key over
+    # the ClientHello up to its binders.
+    if load64(info + TSH_BINDERN) != hl
+        return ts_fail(st, 47, "the client's PSK binder has the wrong length (illegal_parameter)")
+    psk := alloc_raw(64, KIND_BYTES)
+    copy_bytes(psk, pt + 16, hl)
+    z := alloc_raw(128, KIND_BYTES)
+    for i in 0..16
+        store64(z + 8 * i, 0)
+    bsec := alloc_raw(256, KIND_BYTES)
+    kdh_extract(hl, z, 0, psk, hl, bsec)
+    kdh_hash(hl, z, 0, bsec + 64)
+    kdh_derive_secret(hl, bsec, "res binder", bsec + 64, bsec + 128)
+    kdh_hash(hl, hs, load64(info + TSH_TRUNC), bsec + 192)
+    want := alloc_raw(64, KIND_BYTES)
+    tc_finished(hl, bsec + 128, bsec + 192, want)
+    ok := tls_ct_eq(want, load64(info + TSH_BINDER), hl)
+    for i in 0..32
+        store64(bsec + 8 * i, 0)
+    for i in 0..(pn + 7) / 8
+        store64(pt + 8 * i, 0)
+    if not ok
+        return ts_fail(st, 51, "the client's PSK binder didn't verify (decrypt_error)")
+    store64(st + TSS_PSK, psk)
+    0
+
+## Send a NewSessionTicket after the client's Finished, from the master secret
+## at `master`: 0, or an error. Nothing is sent when the listener has no key.
+fn tsr_issue(o int, st int, master int) int
+    ak := load64(load64(st + TSS_SET) + TKS_TICKET)
+    if ak == 0
+        return 0
+    hl := load64(st + TS_HL)
+    th := alloc_raw(72, KIND_BYTES)
+    tc_tr_hash(st, th)
+    rms := alloc_raw(72, KIND_BYTES)
+    kdh_derive_secret(hl, master, "res master", th, rms)
+    # One ticket per connection, so its nonce can be a constant (section 4.6.1).
+    nonce := alloc_raw(8, KIND_BYTES)
+    store8(nonce, 0)
+    psk := alloc_raw(72, KIND_BYTES)
+    kdh_expand_label(hl, rms, "resumption", nonce, 1, hl, psk)
+    rnd := alloc_raw(16, KIND_BYTES)
+    if tc_random(rnd, 16) < 0
+        return 0
+    age_add := tsr_r32(rnd + 12)
+    sni := load64(st + TSS_SNI)
+    sl := if sni == 0 then 0 else load64(sni)
+    pn := 17 + hl + sl
+    pt := alloc_raw(pn + 8, KIND_BYTES)
+    store8(pt, TSR_VERSION)
+    tc_w16(pt, 1, load64(st + TS_SUITE))
+    tsr_w64(pt + 3, time_now_ms())
+    tsr_w32(pt + 11, age_add)
+    store8(pt + 15, hl)
+    copy_bytes(pt + 16, psk, hl)
+    store8(pt + 16 + hl, sl)
+    if sl > 0
+        copy_bytes(pt + 17 + hl, sni + 16, sl)
+    tn := 12 + pn + 16
+    msg := alloc_raw(tn + 32, KIND_BYTES)
+    # NewSessionTicket: lifetime, age_add, nonce, ticket, no extensions.
+    store8(msg, 4)
+    tk_w24(msg + 1, 4 + 4 + 2 + 2 + tn + 2)
+    tsr_w32(msg + 4, TSR_LIFE)
+    tsr_w32(msg + 8, age_add)
+    store8(msg + 12, 1)
+    store8(msg + 13, 0)
+    tc_w16(msg, 14, tn)
+    t := msg + 16
+    copy_bytes(t, rnd, 12)
+    aes_gcm_seal(ak, t, 0, 0, pt, pn, t + 12)
+    tc_w16(msg, 16 + tn, 0)
+    for i in 0..(pn + 7) / 8
+        store64(pt + 8 * i, 0)
+    for i in 0..9
+        store64(psk + 8 * i, 0)
+        store64(rms + 8 * i, 0)
+    e := tc_write_record(o, 22, msg, 18 + tn)
+    if e < 0
+        return e
+    0
+
+## `c.resumed()` (std.net.98): whether the server's TLS connection `h` resumed
+## a session from a ticket.
+fn net_tls_resumed(h int) bool
+    o := net_obj(h)
+    if o == 0 or load64(o + NET_TLS) == 0
+        return false
+    st := load64(o + NET_TLS)
+    load64(st + TS_ROLE) == 1 and load64(st + TSS_PSK) != 0
+
+fn tsr_r32(p int) int
+    tc_r16(p) * 65536 + tc_r16(p + 2)
+
+fn tsr_w32(p int, v int)
+    store8(p, v.shr(24).bit_and(255))
+    store8(p + 1, v.shr(16).bit_and(255))
+    store8(p + 2, v.shr(8).bit_and(255))
+    store8(p + 3, v.bit_and(255))
+
+fn tsr_r64(p int) int
+    tsr_r32(p).shl(32).bit_or(tsr_r32(p + 4))
+
+fn tsr_w64(p int, v int)
+    tsr_w32(p, v.shr(32))
+    tsr_w32(p + 4, v)

@@ -1261,3 +1261,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1480](1480-lane-load-keeps-length-facts.md) | A lane load of a `List[u8]` keeps the list's length facts; its range test follows a dominating length test (native.range.4) *(delegated)* | Accepted | 2026-12-03 |
 | [1483](1483-field-lists-before-guards.md) | Field lists before the bounds guards; stepped `bytes` reads in the guard (native.bce.20, native.bce.21) *(delegated)* | Accepted | 2026-12-03 |
 | [1531](1531-tls-certs-from-text-and-sni.md) | TLS certificates from text, SNI over many certificates, `set_certs` (std.net.97) *(delegated)* | Accepted | 2026-12-04 |
+| [1532](1532-tls-server-session-tickets.md) | Session tickets and resumption on the TLS server, `c.resumed()` (std.net.98) *(delegated)* | Accepted | 2026-12-04 |
