@@ -946,7 +946,10 @@ through `subgroupSizeControl` where the device offers it; elsewhere its pipeline
 barriers or SIMD-group operations runs whole threadgroups: a job's `n` must be a multiple of its `tg` (64 when `tg` is 0).
 Results follow Vulkan's precision, not Metal's: division and `sqrt` are within the ULPs Vulkan allows, and `fma` is a
 fused multiply-add. `dev.msl()` is true where translated kernels run and `dev.msl_simd()` where those with SIMD-group
-operations do; both are true on Metal and false on CUDA. *(ADR 1501)*
+operations do; both are true on Metal and CUDA. On a CUDA device the SPIR-V goes on through `std.gpu.ptx` (std.gpu.58):
+the threadgroup is a block of `tg` threads, SIMD-group operations are warp shuffles, and `exp`, `log`, `pow`, `sin`, `cos`
+and `rsqrt` are the hardware's approximate forms (a half float computes them in `float`); a `double` given one of those
+fails with `std.gpu.58`. *(ADR 1501, ADR 1494)*
 
 ```ail rules=std.gpu.61 norun
 use std.gpu
