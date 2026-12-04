@@ -50,6 +50,10 @@ EAW = ["N", "A", "H", "Na", "W", "F"]
 LB = ["AL", "BA", "BB", "BK", "CB", "CL", "CM", "CP", "CR", "EB", "EM", "EX", "GL", "H2", "H3", "HL",
       "HY", "ID", "IN", "IS", "JL", "JT", "JV", "LF", "NL", "NS", "NU", "OP", "PO", "PR", "QU", "RI",
       "SP", "SY", "WJ", "ZW", "ZWJ", "B2", "AK", "AP", "AS", "VF", "VI", "QP", "QF", "XP"]
+# General categories (UnicodeData.txt field 2, std.unicode.20); Cn (unassigned) is the default and is not
+# stored. The order keeps each major class (L, M, N, P, S, Z, C) together for the predicates of std.unicode.21.
+GC = ["Cn", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Mc", "Me", "Nd", "Nl", "No", "Pc", "Pd", "Ps", "Pe", "Pi", "Pf",
+      "Po", "Sm", "Sc", "Sk", "So", "Zs", "Zl", "Zp", "Cc", "Cf", "Cs", "Co"]
 # Bidirectional classes (UAX #9, DerivedBidiClass.txt); L is the default and is not stored.
 BD = ["L", "R", "AL", "EN", "ES", "ET", "AN", "CS", "NSM", "BN", "B", "S", "WS", "ON", "LRE", "LRO", "RLE",
       "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"]
@@ -429,6 +433,7 @@ def build(ucd):
         "LB": range_nums(ranges(read_lb(ucd, gc, pict, eaw))),
         "WB": range_nums(ranges(read_wb(ucd, pict))),
         "BIDI": range_nums(ranges(read_bidi(ucd))),
+        "CAT": range_nums(ranges({c: GC.index(v) for c, v in gc.items()})),
         "BRACKET": map_nums(read_brackets(ucd)),
         "MIRROR": map_nums(read_mirroring(ucd)),
     }
@@ -928,6 +933,10 @@ def write_module(path, enc):
         for i, n in enumerate(names):
             body.append(f"{prefix}_{n.upper()} := {i}")
     body.append(f'BD_NAMES := "{" ".join(BD)}".split(" ")')
+    body.append(f'CAT_NAMES := "{" ".join(GC)}".split(" ")')
+    body.append("# General categories, by index in CAT_NAMES")
+    for i, n in enumerate(GC):
+        body.append(f"CAT_{n.upper()} := {i}")
     for name, s in enc.items():
         body.append(f'T_{name} := "{s}"')
     with open(path, "w", encoding="utf-8") as f:
@@ -1244,6 +1253,53 @@ def write_bidi_test(path, ucd):
         f.write(f"classes: {len(cls)} lines, 0 failing\ncharacters: {len(chars)} lines, 0 failing\n")
 
 
+def write_category_test(path, ucd):
+    """std.unicode.20-21: the category of the first and last code point of every run of UnicodeData.txt,
+    and of the code points on either side."""
+    gc = read_categories(ucd)
+    codes = set()
+    for lo, hi, _ in ranges({c: GC.index(v) for c, v in gc.items()}):
+        for c in (lo - 1, lo, hi, hi + 1):
+            if 0 <= c <= 0x10FFFF and not 0xD800 <= c <= 0xDFFF:
+                codes.add(c)
+    rows = [f"{c:X} {gc.get(c, 'Cn')}" for c in sorted(codes)]
+    lines = [
+        "## std.unicode.20-21 against UnicodeData.txt of the Unicode " + VERSION + " character database: the first and",
+        "## last code point of every run of one general category, and the code points on either side.",
+        "## Written by tools/native/gen_unicode_text.py. Do not edit; run the generator.",
+        "use std.unicode",
+        "",
+        "fn main()",
+        "    mut bad := 0",
+        "    mut n := 0",
+        "    for row in CASES.split(\";\")",
+        "        w := row.words()",
+        "        c := char.from_code(w[0].to_int(16) else 0) else ' '",
+        "        want := w[1]",
+        "        n += 1",
+        "        got := unicode.category(c)",
+        "        major := want.slice(0, 1)",
+        "        preds := [",
+        "            unicode.is_letter(c),",
+        "            unicode.is_mark(c),",
+        "            unicode.is_number(c),",
+        "            unicode.is_punct(c),",
+        "            unicode.is_symbol(c),",
+        "        ]",
+        "        wants := [major == \"L\", major == \"M\", major == \"N\", major == \"P\", major == \"S\"]",
+        "        if got != want or preds != wants",
+        "            bad += 1",
+        "            if bad < 10",
+        "                print(\"{w[0]}: {got}, want {want}\")",
+        "    print(\"{n - bad} of {n} code points\")",
+        "",
+        "CASES := \"" + ";".join(rows) + "\"",
+    ]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return len(rows)
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
@@ -1255,6 +1311,9 @@ def main():
     write_test(os.path.join(root, "tests", "cases", "std_unicode_conformance.ail"), ucd)
     write_segments_test(os.path.join(root, "tests", "cases", "std_unicode_segments.ail"), ucd)
     write_bidi_test(os.path.join(root, "tests", "cases", "std_unicode_bidi.ail"), ucd)
+    ncat = write_category_test(os.path.join(root, "tests", "cases", "std_unicode_category.ail"), ucd)
+    with open(os.path.join(root, "tests", "cases", "std_unicode_category.out"), "w", encoding="utf-8") as f:
+        f.write(f"{ncat} of {ncat} code points\n")
     sizes = ", ".join(f"{k} {len(v)}" for k, v in enc.items())
     print(f"Unicode {VERSION}: {sizes} characters")
 
