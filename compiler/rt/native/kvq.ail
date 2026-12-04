@@ -80,7 +80,8 @@ fn kvq_mix_check(m int, wn int, t0 int, wstride int, rep int, vn int, vb int, st
 ## `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)`: for head `j` of `rep` and feature `i` of its `hd`, with
 ## `w = wt[t0 + j * wstride + t]` and `d`, `q` the scale and weight of feature `i` in value row `t`, for `t` from 0 to
 ## `n - 1` in order: `out[j * hd + i] = out[j * hd + i] + (w * d) * q`, each product and sum rounded on its own. One
-## `vec_mixq8` call a head and block of 32 features.
+## `rt.vec_mixq8x2` call a pair of heads and half block of 16 features (each value row widened once for both), then one
+## `vec_mixq8` call a block for an odd head left. Every feature gets the same operations in the same order either way.
 fn kvq_mix_q8_0(
     out List[int],
     wt List[int],
@@ -99,7 +100,22 @@ fn kvq_mix_q8_0(
     d := load64(list_addr(out) + 16)
     wd := load64(list_addr(wt) + 16) + 8 * t0
     vd := str_addr(vc) + 16 + vb
-    for j in 0..rep
+    blk := alloc(64, KIND_ATOMIC)
+    store64(blk + 24, step)
+    store64(blk + 32, n)
+    mut j := 0
+    while j + 2 <= rep
+        store64(blk, wd + 8 * j * wstride)
+        store64(blk + 8, wd + 8 * (j + 1) * wstride)
+        for b in 0..hd / 32
+            for h in [0, 16]
+                store64(blk + 16, vd + 34 * b)
+                store64(blk + 40, d + 8 * (j * hd + 32 * b + h))
+                store64(blk + 48, d + 8 * ((j + 1) * hd + 32 * b + h))
+                store64(blk + 56, h)
+                vec_mixq8x2(blk)
+        j += 2
+    if j < rep
         for b in 0..hd / 32
             vec_mixq8(wd + 8 * j * wstride, vd + 34 * b, step, n, d + 8 * (j * hd + 32 * b))
 
@@ -236,6 +252,29 @@ fn kvq_scores_def(blk int)
                 + bytes_conv_f16_bits(load8(kb) + load8(kb + 1) * 256)
                     * (loadf(sx + 8 * b) * v.to_float())
         storef(out + 8 * t, acc * scale)
+
+## `rt.vec_mixq8x2(blk)` (type.bytes.57): `vec_mixq8` for two heads and 16 features of a block at once, each value row's
+## 16 weights widened once (an assembled kernel on x86-64 and ARM64; this body is its definition). The words of `blk`: 0
+## and 8 the weights of heads `a` and `b` (a double a row), 16 the first value block, 24 the bytes from a row to the next,
+## 32 the rows (from 1), 40 and 48 the 16 doubles of `a` and `b` added to, 56 the first feature (0 or 16).
+fn vec_mixq8x2(blk int)
+    wa := load64(blk)
+    wb := load64(blk + 8)
+    v := load64(blk + 16)
+    step := load64(blk + 24)
+    oa := load64(blk + 40)
+    ob := load64(blk + 48)
+    h := load64(blk + 56)
+    for t in 0..load64(blk + 32)
+        b := v + t * step
+        d := bytes_conv_f16_bits(load8(b) + load8(b + 1) * 256)
+        ca := loadf(wa + 8 * t) * d
+        cb := loadf(wb + 8 * t) * d
+        for i in 0..16
+            x := load8(b + 2 + h + i)
+            q := (if x < 128 then x else x - 256).to_float()
+            storef(oa + 8 * i, loadf(oa + 8 * i) + ca * q)
+            storef(ob + 8 * i, loadf(ob + 8 * i) + cb * q)
 
 fn kvq_trap(code int, name str, head str, tail str)
     flush()

@@ -6,7 +6,7 @@
 ## order of `t`. The 32 sums stay in v16..v31 across the blocks (feature `f` in lane `f % 2` of v(16 + f / 2)); v0..v7
 ## are scratch (v8..v15 are callee-saved). x0 = w, x1 = v, x2 = step, x3 = n, x4 = out.
 pub fn is_kvq_kernel(name str) bool
-    name == "rt.vec_mixq8" or name == "rt.vec_scoresq8"
+    name == "rt.vec_mixq8" or name == "rt.vec_scoresq8" or name == "rt.vec_mixq8x2"
 
 ## `fcvt dd, hn`: a half-precision number widened to a double (exact).
 pub fn Asm.fcvt_dh(mut self, d int, n int)
@@ -22,6 +22,9 @@ pub fn Asm.vsxtl4s_hi(mut self, d int, n int)
 pub fn gen_kvq_kernel(mut a Asm, name str)
     if name == "rt.vec_scoresq8"
         scoresq8(mut a)
+        return
+    if name == "rt.vec_mixq8x2"
+        mixq8x2(mut a)
         return
     for k in 0..8
         a.ldp_q(16 + 2 * k, 17 + 2 * k, 4, 32 * k)
@@ -109,4 +112,69 @@ fn scoresq8(mut a Asm)
     a.alu_rr("add", 3, 3, 4)
     a.alu_ri("sub", 6, 6, 1)
     a.cbnz(6, key)
+    a.ret()
+
+## `rt.vec_mixq8x2(blk)` (type.bytes.57): `rt.vec_mixq8` for two heads and 16 features of a block, each row's 16 weights
+## widened once for both (`sshll` to halfwords, `sxtl` to words, `scvtf` to singles and `fcvtl` to doubles, all exact,
+## into v0..v7, feature `f` in lane `f % 2` of v(f / 2)). Per row, `c = w * d` a head (`fcvt d, h` exact, one `fmul d`, `w`
+## first as in the AIL body) duplicated into v12 and v13; each feature `fmul` by it and `fadd` (never `fmla`) into its sum:
+## head `a`'s 16 sums in v16..v23, head `b`'s in v24..v31, the operations of the AIL body in compiler/rt/native/kvq.ail in
+## its order. v8..v13 are saved on the stack and restored (v8..v15 are callee-saved). x0 = blk; x1 and x2 the weights of
+## `a` and `b`, x3 the value block (its scale), x9 its first weight used, x4 the step, x5 the rows left, x6 and x7 the sums.
+fn mixq8x2(mut a Asm)
+    for r in 8..14
+        a.str_q_pre(r, 31)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 8)
+    a.ldr(3, 0, 16)
+    a.ldr(4, 0, 24)
+    a.ldr(5, 0, 32)
+    a.ldr(6, 0, 40)
+    a.ldr(7, 0, 48)
+    a.ldr(9, 0, 56)
+    a.alu_rr("add", 9, 9, 3)
+    a.alu_ri("add", 9, 9, 2)
+    for k in 0..4
+        a.ldp_q(16 + 2 * k, 17 + 2 * k, 6, 32 * k)
+        a.ldp_q(24 + 2 * k, 25 + 2 * k, 7, 32 * k)
+    top := a.label()
+    a.bind(top)
+    a.ldr_s(11, 3, 0)
+    a.fcvt_dh(11, 11)
+    a.ldr_d(12, 1, 0)
+    a.fop("fmul", 12, 12, 11)
+    a.vdup(12, 12)
+    a.ldr_d(13, 2, 0)
+    a.fop("fmul", 13, 13, 11)
+    a.vdup(13, 13)
+    a.ldur_q(8, 9, 0)
+    a.vsshll(9, 8)
+    a.vsshll_hi(8, 8)
+    for half in 0..2
+        src := 9 - half
+        base := 4 * half
+        a.vsxtl4s(10, src)
+        a.vsxtl4s_hi(src, src)
+        a.vscvtf4s(10, 10)
+        a.vscvtf4s(src, src)
+        a.vcvtl(base, 10)
+        a.vcvtl2(base + 1, 10)
+        a.vcvtl(base + 2, src)
+        a.vcvtl2(base + 3, src)
+    for k in 0..8
+        a.vop("fmul", 10, k, 12)
+        a.vop("fadd", 16 + k, 16 + k, 10)
+        a.vop("fmul", 11, k, 13)
+        a.vop("fadd", 24 + k, 24 + k, 11)
+    a.alu_ri("add", 1, 1, 8)
+    a.alu_ri("add", 2, 2, 8)
+    a.alu_rr("add", 3, 3, 4)
+    a.alu_rr("add", 9, 9, 4)
+    a.alu_ri("sub", 5, 5, 1)
+    a.cbnz(5, top)
+    for k in 0..4
+        a.stp_q(16 + 2 * k, 17 + 2 * k, 6, 32 * k)
+        a.stp_q(24 + 2 * k, 25 + 2 * k, 7, 32 * k)
+    for i in 0..6
+        a.ldr_q_post(13 - i, 31)
     a.ret()

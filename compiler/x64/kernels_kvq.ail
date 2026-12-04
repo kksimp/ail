@@ -7,11 +7,14 @@
 ## xmm8 to xmm13 across a call). `vcvtph2ps` reads 8 bytes of the block, of which only the scale is used.
 ## rdi = w, rsi = v, rdx = step, rcx = n, r8 = out.
 pub fn is_kvq_kernel(name str) bool
-    name == "rt.vec_mixq8" or name == "rt.vec_scoresq8"
+    name == "rt.vec_mixq8" or name == "rt.vec_scoresq8" or name == "rt.vec_mixq8x2"
 
 pub fn gen_kvq_kernel(mut a Asm, name str)
     if name == "rt.vec_scoresq8"
         scoresq8(mut a)
+        return
+    if name == "rt.vec_mixq8x2"
+        mixq8x2(mut a)
         return
     for k in 0..8
         a.vmovupd_rm(k, at(R8, 32 * k))
@@ -98,5 +101,59 @@ fn scoresq8(mut a Asm)
     a.alu_rr("add", RSI, RDX)
     a.alu_ri("sub", R10, 1)
     a.jcc(CC_NE, key)
+    a.vzeroupper()
+    a.ret()
+
+## `rt.vec_mixq8x2(blk)` (type.bytes.57): `rt.vec_mixq8` for two heads and 16 features of a block, each row's 16 weights
+## widened once (`vpmovsxbd` four at a time into ymm8, `vcvtdq2pd`, exact) for both. Per row, `c = w * d` a head (the half
+## widened by `vcvtph2ps` and `vcvtss2sd`, exact; one `vmulsd`, which commutes bit for bit) broadcast into ymm14 and ymm15;
+## each feature `vmulpd` by it and `vaddpd` into its sum: head `a`'s 16 sums in ymm0..ymm3, head `b`'s in ymm4..ymm7, the
+## operations of the AIL body in compiler/rt/native/kvq.ail in its order. xmm8 and xmm9 (kept by AIL across a call) are
+## saved on the stack and restored. rdi = blk at entry; then r8 and r9 the weights of `a` and `b`, rsi the value block (its
+## scale), rax its first weight used, rdx the step, rcx the rows left, r10 and r11 the sums of `a` and `b`.
+fn mixq8x2(mut a Asm)
+    a.alu_ri("sub", RSP, 32)
+    a.vmovupd_mr128(at(RSP, 0), 8)
+    a.vmovupd_mr128(at(RSP, 16), 9)
+    a.mov_rm(R8, at(RDI, 0))
+    a.mov_rm(R9, at(RDI, 8))
+    a.mov_rm(RSI, at(RDI, 16))
+    a.mov_rm(RDX, at(RDI, 24))
+    a.mov_rm(RCX, at(RDI, 32))
+    a.mov_rm(R10, at(RDI, 40))
+    a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(RAX, at(RDI, 56))
+    a.alu_rr("add", RAX, RSI)
+    a.alu_ri("add", RAX, 2)
+    for k in 0..4
+        a.vmovupd_rm(k, at(R10, 32 * k))
+        a.vmovupd_rm(4 + k, at(R11, 32 * k))
+    top := a.label()
+    a.bind(top)
+    a.vcvtph2ps_rm(9, at(RSI, 0))
+    a.vcvtss2sd(9, 9, 9)
+    a.vsd_rrm("fmul", 14, 9, at(R8, 0))
+    a.vbroadcastsd(14, 14)
+    a.vsd_rrm("fmul", 15, 9, at(R9, 0))
+    a.vbroadcastsd(15, 15)
+    for k in 0..4
+        a.vpmovsxbd_m(0, 8, at(RAX, 4 * k))
+        a.vcvtdq2pd_y(8, 8)
+        a.vpd256_rrr("fmul", 9, 8, 14)
+        a.vpd256_rrr("fadd", k, k, 9)
+        a.vpd256_rrr("fmul", 9, 8, 15)
+        a.vpd256_rrr("fadd", 4 + k, 4 + k, 9)
+    a.alu_ri("add", R8, 8)
+    a.alu_ri("add", R9, 8)
+    a.alu_rr("add", RSI, RDX)
+    a.alu_rr("add", RAX, RDX)
+    a.alu_ri("sub", RCX, 1)
+    a.jcc(CC_NE, top)
+    for k in 0..4
+        a.vmovupd_mr(at(R10, 32 * k), k)
+        a.vmovupd_mr(at(R11, 32 * k), 4 + k)
+    a.vmovupd_rm128(8, at(RSP, 0))
+    a.vmovupd_rm128(9, at(RSP, 16))
+    a.alu_ri("add", RSP, 32)
     a.vzeroupper()
     a.ret()
