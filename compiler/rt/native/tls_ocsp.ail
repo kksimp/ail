@@ -1,0 +1,219 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## OCSP stapling on the TLS server (std.net.101, RFC 6066 section 8 and RFC
+## 8446 section 4.4.2.1). `l.set_ocsp(i, response)` gives the pair `certs[i]`
+## of a TLS listener a DER OCSP response (RFC 6960), checked here to be a
+## successful basic response that says the pair's certificate is good and
+## has not expired; its signature is the client's to check. A client that
+## sends status_request gets it: in the leaf's CertificateEntry in TLS 1.3,
+## in a CertificateStatus message in TLS 1.2.
+
+# The largest response accepted (real ones are a few KiB).
+TSO_MAX := 1048576
+
+## Why the OCSP response of `n` bytes at `r` can't be stapled to the
+## certificate `x` (x_parse) at `now` (Unix seconds), or "".
+fn tso_check(r int, n int, x List[int], now int) str
+    bad := "it isn't a DER OCSPResponse (RFC 6960)"
+    top := der_expect(r, 0, n, DER_SEQUENCE)
+    if top.len() == 0 or top[3] != n
+        return bad
+    st := der_expect(r, top[1], top[3], 10)
+    if st.len() == 0 or st[2] != 1
+        return bad
+    code := load8(r + st[1])
+    if code != 0
+        return "its responseStatus is {code}, not 0 (successful)"
+    rb := der_expect(r, st[3], top[3], 160)
+    if rb.len() == 0
+        return bad
+    rbs := der_expect(r, rb[1], rb[1] + rb[2], DER_SEQUENCE)
+    if rbs.len() == 0
+        return bad
+    ty := der_expect(r, rbs[1], rbs[1] + rbs[2], DER_OID)
+    if ty.len() == 0 or not der_is(r, ty[1], ty[2], "2b0601050507300101")
+        return "it isn't a basic OCSP response (id-pkix-ocsp-basic)"
+    os := der_expect(r, ty[3], rbs[1] + rbs[2], DER_OCTET_STRING)
+    if os.len() == 0
+        return bad
+    basic := der_expect(r, os[1], os[1] + os[2], DER_SEQUENCE)
+    if basic.len() == 0
+        return bad
+    tbs := der_expect(r, basic[1], basic[1] + basic[2], DER_SEQUENCE)
+    if tbs.len() == 0
+        return bad
+    end := tbs[1] + tbs[2]
+    mut i := tbs[1]
+    v := der_any(r, i, end)
+    if v.len() == 0
+        return bad
+    if v[0] == 160
+        i = v[3]
+    rid := der_any(r, i, end)
+    if rid.len() == 0 or (rid[0] != 161 and rid[0] != 162)
+        return bad
+    pa := der_expect(r, rid[3], end, DER_GENERALIZED)
+    if pa.len() == 0
+        return bad
+    resps := der_expect(r, pa[3], end, DER_SEQUENCE)
+    if resps.len() == 0
+        return bad
+    rend := resps[1] + resps[2]
+    mut j := resps[1]
+    while j < rend
+        sr := der_expect(r, j, rend, DER_SEQUENCE)
+        if sr.len() == 0
+            return bad
+        why := tso_single(r, sr[1], sr[1] + sr[2], x, now)
+        if why != "-"
+            return why
+        j = sr[3]
+    "it is for another certificate (no serial number matches)"
+
+## One SingleResponse in `[a, end)`: "" when it says `x` is good and is
+## current, "-" when it is about another certificate, else why not.
+fn tso_single(r int, a int, end int, x List[int], now int) str
+    bad := "it isn't a DER OCSPResponse (RFC 6960)"
+    cid := der_expect(r, a, end, DER_SEQUENCE)
+    if cid.len() == 0
+        return bad
+    cend := cid[1] + cid[2]
+    ha := der_expect(r, cid[1], cend, DER_SEQUENCE)
+    if ha.len() == 0
+        return bad
+    nh := der_expect(r, ha[3], cend, DER_OCTET_STRING)
+    if nh.len() == 0
+        return bad
+    kh := der_expect(r, nh[3], cend, DER_OCTET_STRING)
+    if kh.len() == 0
+        return bad
+    sn := der_expect(r, kh[3], cend, DER_INTEGER)
+    if sn.len() == 0
+        return bad
+    if sn[2] != x[X_SERIALN] or not tls_ct_eq(r + sn[1], x[X_DER] + x[X_SERIAL], sn[2])
+        return "-"
+    cs := der_any(r, cid[3], end)
+    if cs.len() == 0
+        return bad
+    if cs[0] == 161
+        return "it says the certificate is revoked"
+    if cs[0] != 128
+        return "it says the certificate's status is unknown"
+    tu := der_expect(r, cs[3], end, DER_GENERALIZED)
+    if tu.len() == 0
+        return bad
+    this := der_time(r, DER_GENERALIZED, tu[1], tu[2])
+    if this < 0
+        return bad
+    if this > now + 300
+        return "it isn't valid until {der_date(this)} (thisUpdate)"
+    nu := der_any(r, tu[3], end)
+    if nu.len() > 0 and nu[0] == 160
+        t := der_expect(r, nu[1], nu[1] + nu[2], DER_GENERALIZED)
+        if t.len() == 0
+            return bad
+        next := der_time(r, DER_GENERALIZED, t[1], t[2])
+        if next < 0
+            return bad
+        if now > next
+            return "it expired on {der_date(next)} (nextUpdate)"
+    ""
+
+## The TLS 1.3 Certificate message of the pair `cfg` with the OCSP response
+## `rn` bytes at `rp` in the leaf's status_request extension (RFC 8446
+## section 4.4.2.1): its address; the length goes into `TK_CERTSN`.
+fn tso_cert_msg(cfg int, rp int, rn int) int
+    m := load64(cfg + TK_CERT)
+    total := load64(cfg + TK_CERTN)
+    leafn := tc_r24(m + 8)
+    at := 11 + leafn
+    t := total + 8 + rn
+    out := alloc_raw(t + 8, KIND_BYTES)
+    copy_bytes(out, m, at)
+    tc_w16(out, at, 8 + rn)
+    tc_w16(out, at + 2, 5)
+    tc_w16(out, at + 4, 4 + rn)
+    store8(out + at + 6, 1)
+    tk_w24(out + at + 7, rn)
+    copy_bytes(out + at + 10, rp, rn)
+    copy_bytes(out + at + 10 + rn, m + at + 2, total - at - 2)
+    tk_w24(out + 1, t - 4)
+    tk_w24(out + 5, t - 8)
+    store64(cfg + TK_CERTSN, t)
+    out
+
+## The TLS 1.2 CertificateStatus message for the pair `cfg` at `out` (room
+## for `TK_OCSPN` + 8 bytes): its length (RFC 6066 section 8).
+fn tso_status_msg(cfg int, out int) int
+    rp := load64(cfg + TK_OCSP)
+    rn := load64(cfg + TK_OCSPN)
+    store8(out, 22)
+    tk_w24(out + 1, rn + 4)
+    store8(out + 4, 1)
+    tk_w24(out + 5, rn)
+    copy_bytes(out + 8, rp + 16, rn)
+    rn + 8
+
+## Whether the pair `cfg` staples for the ClientHello in `info`.
+fn tso_on(cfg int, info int) bool
+    load64(info + TSH_STATUS) != 0 and load64(cfg + TK_OCSP) != 0
+
+## `l.set_ocsp(i, response)` (std.net.101): staple `response` (DER bytes, a
+## `str` object) to the pair `certs[i]` of the listener `h`, or stop
+## stapling with empty bytes. Handshakes that start afterwards see it.
+fn net_set_ocsp(h int, i int, response str, at str)
+    o := net_obj(h)
+    if o == 0
+        net_closed("listener", at)
+        return
+    addr := str_at(load64(o + NET_ADDR))
+    old := load64(o + NET_TLS_CFG)
+    if old == 0
+        net_fail(addr, "bad_request", "this listener doesn't speak TLS", at)
+        return
+    cfgs := load64(old + TKS_CFGS)
+    n := load64(cfgs)
+    if i < 0 or i >= n
+        many := if n == 1 then "1 certificate" else "{n} certificates"
+        net_fail(addr, "bad_request", "there is no certs[{i}]: the listener has {many}", at)
+        return
+    cfg := tks_at(cfgs, i)
+    fresh := obj_new(TK_BYTES, 4)
+    for k in 0..TK_BYTES / 8
+        store64(fresh + 8 * k, load64(cfg + 8 * k))
+    rp := str_addr(response)
+    rn := load64(rp)
+    store64(fresh + TK_OCSP, 0)
+    store64(fresh + TK_OCSPN, 0)
+    store64(fresh + TK_CERTS, 0)
+    store64(fresh + TK_CERTSN, 0)
+    if rn > 0
+        if rn > TSO_MAX
+            net_fail(
+                addr,
+                "bad_request",
+                "the OCSP response for certs[{i}] is {rn} bytes; the most is {TSO_MAX}",
+                at,
+            )
+            return
+        leaf := load64(cfg + TK_LEAF)
+        x := x_parse(leaf, tc_r24(leaf - 3))
+        why := tso_check(rp + 16, rn, x, time_now_ms() / 1000)
+        if why != ""
+            net_fail(
+                addr,
+                "bad_request",
+                "the OCSP response for certs[{i}] can't be stapled: {why}",
+                at,
+            )
+            return
+        store64(fresh + TK_OCSP, rp)
+        store64(fresh + TK_OCSPN, rn)
+        store64(fresh + TK_CERTS, tso_cert_msg(fresh, rp + 16, rn))
+    mut list := List[int]()
+    for k in 0..n
+        list.push(if k == i then fresh else tks_at(cfgs, k))
+    set := tks_new(list_addr(list), load64(old + TKS_ALPN), load64(old + TKS_TICKET))
+    store64(set + TKS_TLS12, load64(old + TKS_TLS12))
+    atomic_store(o + NET_TLS_CFG, set)

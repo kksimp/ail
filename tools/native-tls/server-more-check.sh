@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The TLS server's certificate sets, tickets, TLS 1.2 and ACME challenge certificates (std.net.97-100, ADRs 1531-1534) against outside
+# The TLS server's certificate sets, tickets, TLS 1.2, ACME challenge certificates and OCSP stapling (std.net.97-101, ADRs 1531-1535) against outside
 # clients: `openssl s_client` picks a certificate by SNI (exact, wildcard, default, RSA-PSS for a client that
 # accepts only that), resumes a session from a ticket with each TLS 1.3 suite, and speaks TLS 1.2 with each
-# ECDHE suite, both groups and both key kinds; an ACME TLS-ALPN-01 client gets the challenge certificate; `curl --tls-max 1.2` fetches a line. A listener that hasn't
+# ECDHE suite, both groups and both key kinds; an ACME TLS-ALPN-01 client gets the challenge certificate; a client sending status_request gets the stapled OCSP response; `curl --tls-max 1.2` fetches a line. A listener that hasn't
 # called `allow_tls12` refuses TLS 1.2. Everything goes through a throwaway CA.
 # Needs OpenSSL 1.1.1 or newer (on macOS the Homebrew openssl@3 is used when installed).
 # Run from the repository root: tools/native-tls/server-more-check.sh
@@ -36,6 +36,10 @@ leaf arsa rsa "DNS:a.test,DNS:localhost"
 "$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout acme.key -out acme.pem \
   -subj "/CN=acme" -days 7 -addext "subjectAltName=DNS:a.test" \
   -addext "1.3.6.1.5.5.7.1.31=critical,DER:0420$(printf '%064d' 7)" 2>/dev/null
+# An OCSP response from the CA saying a.test's certificate is good, for stapling (std.net.101).
+printf "V\t301231000000Z\t\t%s\tunknown\t/CN=a\n" "$("$openssl" x509 -in a.pem -noout -serial | cut -d= -f2)" > ocsp.idx
+"$openssl" ocsp -issuer ca.pem -cert a.pem -reqout ocsp.req > /dev/null 2>&1
+"$openssl" ocsp -index ocsp.idx -rsigner ca.pem -rkey ca.key -CA ca.pem -reqin ocsp.req -respout a.ocsp -ndays 1 > /dev/null 2>&1
 cd - > /dev/null
 cat > "$tmp/srv.ail" <<'P'
 use std.env
@@ -52,6 +56,8 @@ fn main() !
     l := net.listen_tls_certs("127.0.0.1:{a[0]}", certs, ["http/1.1"])?
     if a[3] == "tls12"
         l.allow_tls12(true)?
+    if a[2] != "rsa"
+        l.set_ocsp(0, fs.read_bytes("{a[1]}/a.ocsp")?)?
     while true
         c := l.accept() else err
             continue
@@ -129,6 +135,11 @@ expect "acme other name" "alert number 120\|no application protocol" "$base" -se
 expect "acme not alone" "subject=CN *= *a$" "$base" -servername a.test -alpn acme-tls/1,http/1.1
 unset verify
 expect "acme not for others" "subject=CN *= *a$" "$base" -servername a.test
+# OCSP stapling (std.net.101): the response goes to a client that asks, over TLS 1.3 and 1.2.
+expect "ocsp stapled" "OCSP Response Status: successful" "$base" -servername a.test -status
+expect "ocsp stapled 1.2" "OCSP Response Status: successful" "$base" -servername a.test -status -tls1_2
+expect "ocsp only when asked" "subject=CN *= *a$" "$base" -servername a.test
+expect "ocsp not for other pairs" "OCSP response: no response sent" "$base" -servername x.b.test -status
 if command -v curl > /dev/null; then
   out=$(curl -sS --max-time 10 --cacert "$tmp/ca.pem" --tls-max 1.2 "https://localhost:$base/" 2>&1 || true)
   echo "$out" | grep -q "tls=1.2" || fail "curl --tls-max 1.2" "$out"
