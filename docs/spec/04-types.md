@@ -2198,7 +2198,7 @@ fn main()
 **type.bytes.60** — *(experimental)* `sc.scores_q8_0(q, qb, rep, kc, kb, step, hd, n, scale)` on a `List[float]` is
 `scores_f16` (`type.bytes.38`) for keys in Q8_0 blocks (`type.bytes.57`). It pushes `rep * n` numbers, the `n` of query
 head `j` (`q[qb + j * hd..][..hd]`) before those of head `j + 1`, key `t` being the `hd / 32` blocks from byte
-`kb + t * step` of `kc`. Each block of 32 query numbers is rounded to `i8`: `s` is 1 when its largest magnitude `a` is 0,
+`kb + t * step` of `kc`; each block of 32 query numbers is rounded to `i8`: `s` is 1 when its largest magnitude `a` is 0,
 else `a / 127.0`, and each byte `round(x / s)`, halves away from zero, at most 127 in magnitude. Number `t` of head `j` is
 `acc * scale`, where `acc` starts at 0.0 and adds `d * (s * v)` for each block in order, `d` the key block's
 half-precision scale and `v` the exact sum of the 32 products of query and key bytes; every product and sum is rounded on its

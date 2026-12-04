@@ -33,7 +33,11 @@ try {
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri "$mirror/ail/$Tag/$asset" -OutFile $file
             # A mirror copy that fails the pinned hash is discarded and the release is tried.
-            if ((Get-FileHash -Algorithm SHA256 $file).Hash.ToLower() -eq $want) { $plain = $true } else { Remove-Item -Force $file }
+            if ((Get-FileHash -Algorithm SHA256 $file).Hash.ToLower() -eq $want) { $plain = $true } else {
+                Remove-Item -Force $file
+                # Usually a TAG other than this checkout's pin (tools\release\SEED_TAG): seeds.sha256 holds the pin's hashes only.
+                Write-Host "fetch-seed: $mirror/ail/$Tag/$asset doesn't match the hash in tools\release\seeds.sha256 (is $Tag this checkout's pin?); trying the release"
+            }
         } catch { Remove-Item -Force $file -ErrorAction SilentlyContinue }
     }
     if (-not $plain) { try {
