@@ -1,6 +1,6 @@
 ## std.gpu.45-48, 51: a decode token and a prefill batch on the device (`upload_qmat`, `upload_f32`, `open_decoder`, `step`, `read_logits`) on a
 ## one-layer model, and with its stacked matrices as parts (`upload_qmat_parts_at`, std.gpu.54). Prints `gpu token ok`
-## on every host: where there is no Metal it stops there. The bits against the CPU are checked by
+## on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there. The bits against the CPU are checked by
 ## `tools/gpu/layer/run.sh decoder` (std.gpu.49).
 use std.gpu
 use std.gpu.quant
@@ -25,8 +25,8 @@ fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu token ok")
         return
-    # Metal only: a Vulkan device (Linux, Windows) stops here too
-    if dev.spirv()
+    # MSL kernels with SIMD-group operations: Metal, and Vulkan with 32- or 64-lane subgroups (std.gpu.61); elsewhere it stops here
+    if not dev.msl_simd()
         print("gpu token ok")
         return
     cfg := token.TokenCfg(
