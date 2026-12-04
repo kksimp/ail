@@ -310,6 +310,10 @@ fn net_wait(fd int, events int, ms int) int
 fn net_poll_blocked(fd int, events int, ms int) int
     if ms == 0 or load64(global(MULTI)) == 0 or worker_index() < 0
         return net_poll(fd, events, ms)
+    # A task parks instead (conc.task.12, park.ail).
+    pr := park_poll_one(fd, events, ms)
+    if pr != PARK_NO
+        return pr
     wait_enter()
     r := net_poll(fd, events, ms)
     wait_leave()

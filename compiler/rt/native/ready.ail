@@ -21,6 +21,8 @@
 
 # The most events one `rdy_wait` returns.
 RDY_MAX := 64
+## `park_poll`'s answer when the task did not park (park.ail): the caller waits itself.
+PARK_NO := -1000
 
 ## A new readiness set: its descriptor, or a negative `errno`.
 fn rdy_new() int
@@ -102,6 +104,22 @@ fn rdy_wait(ep int, out int, ms int) int
 fn rdy_wait_blocked(ep int, out int, ms int) int
     if ms == 0 or load64(global(MULTI)) == 0 or worker_index() < 0
         return rdy_wait_raw(ep, out, ms)
+    # A task parks until the set has events (conc.task.12, park.ail); another task may
+    # take them first, so it looks again until the time is up.
+    due := if ms < 0 then 0 else time_mono_ns() + ms * 1000000
+    while true
+        left := if due == 0 then -1 else (due - time_mono_ns() + 999999) / 1000000
+        if due != 0 and left <= 0
+            return 0
+        pr := park_poll_one(ep, 1, left)
+        if pr == PARK_NO
+            break
+        if pr < 0
+            return pr
+        if pr > 0
+            got := rdy_wait_raw(ep, out, 0)
+            if got != 0
+                return got
     wait_enter()
     r := rdy_wait_raw(ep, out, ms)
     wait_leave()

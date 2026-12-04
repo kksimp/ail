@@ -1040,6 +1040,8 @@ fn os_in_fill(rule str) bool
         # §10), as in a sleep or a network wait: a collection another thread
         # asks for must not wait for a line to arrive. The buffer is allocated
         # above, so nothing allocates between enter and leave.
+        # A task parks until there is input (conc.task.12, park.ail).
+        _ := park_poll_one(0, 1, -1)
         multi := load64(global(MULTI)) != 0
         mut parked := 0
         if multi
@@ -1324,6 +1326,10 @@ fn io_input_ready(ms int) bool
         return true
     if target() == 3
         return win_stdin_ready(ms)
+    # A task parks instead (conc.task.12, park.ail).
+    pr := park_poll_one(0, 1, ms)
+    if pr != PARK_NO
+        return pr > 0
     # The pollfd (descriptor 0, POLLIN) and a timespec, allocated before parking.
     pfd := alloc_raw(24, KIND_BYTES)
     store64(pfd, 1.shl(32))
