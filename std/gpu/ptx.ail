@@ -1276,11 +1276,14 @@ fn Tx.text(self) str
 fn Tx.group(mut self, at int, op int, n int, ty int, id int)
     self.sm60 = true
     d := self.def(id, ty)
-    if d.len() != 1
-        self.fail("a subgroup operation on a vector")
-        return
+    cs := self.comps(ty)
+    for k in 0..d.len()
+        self.group1(at, op, cs[k], d[k], k)
+
+## Component `k` of a subgroup operation: `d` of scalar type `ty`.
+fn Tx.group1(mut self, at int, op int, ty int, d str, k int)
     w := self.width(ty)
-    if w != 32 and w != 64
+    if w != 16 and w != 32 and w != 64
         self.fail("a subgroup operation on a {w}-bit value")
         return
     if op >= 349
@@ -1311,24 +1314,35 @@ fn Tx.group(mut self, at int, op int, n int, ty int, id int)
         if (op == 350 or op == 352 or op == 355 or op == 358) != fl
             self.fail("subgroup opcode {op} on the wrong kind of value")
             return
-        x := self.one(self.arg(at, 4))
-        self.emit("mov.b{w} {d[0]}, {x};")
+        x := self.comp(self.arg(at, 4), k)
+        self.emit("mov.b{w} {d}, {x};")
         mut off := c / 2
         while off >= 1
             t := self.tmp(self.cls(ty))
-            self.shfl("bfly", t, d[0], "{off}", w)
-            self.emit("{ins} {d[0]}, {d[0]}, {t};")
+            self.shfl("bfly", t, d, "{off}", w)
+            self.emit("{ins} {d}, {d}, {t};")
             off /= 2
         return
-    x := self.one(self.arg(at, 3))
+    x := self.comp(self.arg(at, 3), k)
     if op == 338
-        self.shfl("idx", d[0], x, "0", w)
+        self.shfl("idx", d, x, "0", w)
         return
     lane := self.shift_amount(self.one(self.arg(at, 4)))
-    self.shfl(if op == 346 then "bfly" else "idx", d[0], x, lane, w)
+    self.shfl(if op == 346 then "bfly" else "idx", d, x, lane, w)
 
-## `shfl.sync` of a 32- or 64-bit register (two shuffles of its halves) over the whole warp.
+## Component `k` of value `id`.
+fn Tx.comp(mut self, id int, k int) str
+    v := self.val(id)
+    v[k.min(v.len() - 1)]
+
+## `shfl.sync` of a 16-, 32- or 64-bit register (two shuffles of its halves) over the whole warp.
 fn Tx.shfl(mut self, mode str, d str, x str, lane str, w int)
+    if w == 16
+        t := self.tmp("r")
+        self.emit("cvt.u32.u16 {t}, {x};")
+        self.emit("shfl.sync.{mode}.b32 {t}, {t}, {lane}, 31, -1;")
+        self.emit("cvt.u16.u32 {d}, {t};")
+        return
     if w == 32
         self.emit("shfl.sync.{mode}.b32 {d}, {x}, {lane}, 31, -1;")
         return
