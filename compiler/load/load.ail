@@ -205,22 +205,31 @@ DERIVE_NAMES := ["TypeInfo", "TypeKind", "FieldInfo", "VariantInfo", "DeriveErro
 ## Read the program at `arg`, a file or a package directory, with every module
 ## it imports. `std` is the directory of the standard modules in AIL.
 pub fn load(arg str, std str) Loaded ! LoadError
-    load_full(arg, std, Map[str, str](), Map[str, str]())
+    mut cache := new_cache()
+    load_full(arg, std, Map[str, str](), Map[str, str](), mut cache)
 
 ## `load`, with the texts the program's own derive generators wrote, by
 ## `TYPE.TRAIT` (ct.derive.1-4): the caller runs them natively and loads
 ## again. A text `@@err MESSAGE` is the generator's `DeriveError`, one
 ## `@@fx REASONS` a generator that isn't compile-time-safe (ct.derive.3).
 pub fn load_derived(arg str, std str, user Map[str, str]) Loaded ! LoadError
-    load_full(arg, std, user, Map[str, str]())
+    mut cache := new_cache()
+    load_full(arg, std, user, Map[str, str](), mut cache)
 
 ## `load` with the text of some files given instead of read from disk, by
 ## path (`ail edit` checks the edited state before anything is written).
 pub fn load_with(arg str, std str, over Map[str, str]) Loaded ! LoadError
-    load_full(arg, std, Map[str, str](), over)
+    mut cache := new_cache()
+    load_full(arg, std, Map[str, str](), over, mut cache)
 
 ## `load` with both: generator texts `user` and file texts `over`.
-fn load_full(arg str, std str, user Map[str, str], over Map[str, str]) Loaded ! LoadError
+fn load_full(
+    arg str,
+    std str,
+    user Map[str, str],
+    over Map[str, str],
+    mut cache LoadCache,
+) Loaded ! LoadError
     mut root := "."
     mut root_files := List[str]()
     if arg.ends_with(".ail")
@@ -232,7 +241,7 @@ fn load_full(arg str, std str, user Map[str, str], over Map[str, str]) Loaded ! 
         root_files = ail_files(arg)
         if root_files.len() == 0
             return LoadError("{arg} has no .ail files (mod.unit.5)")
-    load_package(root, root_files, std, user, over)
+    load_package(root, root_files, std, user, over, mut cache)
 
 ## The `.ail` files directly in `dir`, sorted (mod.unit.1).
 fn ail_files(dir str) List[str]
@@ -245,6 +254,7 @@ fn load_package(
     std str,
     user Map[str, str],
     over Map[str, str],
+    mut cache LoadCache,
 ) Loaded ! LoadError
     # The manifests come first: they say where each package is (mod.pkg.1-3).
     packages := pkg.read(root)
@@ -328,7 +338,7 @@ fn load_package(
     if files.len() > 0 and sources.len() == files.len()
         end_line = files[files.len() - 1].base + sources[sources.len() - 1].lines().len() + 1
     tokens.push(syntax.Token(tok: syntax.Tok.Eof, pos: ast.Pos(line: end_line, col: 1)))
-    mut first := assemble(tokens, files, diags, std, packages, implicit)?
+    mut first := assemble(tokens, files, diags, std, packages, implicit, mut cache)?
     first.texts = sources
     mut done := first
     if diags.len() == 0 and first.diags.len() == 0 and wanted(tokens)
@@ -435,8 +445,11 @@ fn assemble(
     std str,
     packages pkg.Packages,
     implicit List[ast.Use],
+    mut cache LoadCache,
 ) Loaded ! LoadError
-    mut all := prelude_tokens(tokens)
+    # A new list: the prelude's tokens may be the cache's, which must not grow.
+    mut all := List[syntax.Token]()
+    all.extend(prelude_tokens(tokens, mut cache))
     all.extend(tokens)
     # std.use.4: `lru.Cache[str, int]` starts type arguments without `use std.lru` (gen.infer.2).
     mut names := Set[str]()
@@ -447,7 +460,7 @@ fn assemble(
     # std.use.4: the implicit imports whose names the files' own imports leave free.
     kept := keep_implicit(implicit, prog.uses, FILE_LINES)
     prog.uses.extend(kept)
-    add_std_types(mut prog, std)?
+    add_std_types(mut prog, std, mut cache)?
     prog.files = files
     mut found := diags
     found.extend(parsed.diags)
@@ -472,10 +485,17 @@ fn assemble(
     out
 
 ## The prelude's tokens, numbered from `PRELUDE_LINE`.
-@allow("expr.match.3") fn prelude_tokens(tokens List[syntax.Token]) List[syntax.Token]
-    lexed := syntax.lex(prelude_text(tokens))
+@allow("expr.match.3")
+fn prelude_tokens(tokens List[syntax.Token], mut cache LoadCache) List[syntax.Token]
+    if cache.parts.len() == 0
+        cache.parts = split_modules(mir.PRELUDE_EMBED)
+    text := prelude_text(tokens, cache.parts)
+    if hit := cache.prelude.get(text)
+        return hit
+    lexed := syntax.lex(text)
     mut toks := shift(lexed.tokens, PRELUDE_LINE)
     toks.pop()
+    cache.prelude[text] = toks
     toks
 
 ## Whether a token names one of `names` outside its own declaration.
@@ -521,8 +541,7 @@ fn assemble(
 ## The always-read prelude, plus the optional modules the program names
 ## (json.prelude.1, ADR 0161): `json`, `jsonderive`, `default`, `argsderive`, `derive`,
 ## `grid` (ADR 0937), `heap` and `deque` (ADR 1086), `seq` (ADR 1073), and `fail` (ADR 1140).
-@allow("expr.match.3") fn prelude_text(tokens List[syntax.Token]) str
-    parts := split_modules(mir.PRELUDE_EMBED)
+@allow("expr.match.3") fn prelude_text(tokens List[syntax.Token], parts List[str]) str
     want_json_derive := wants(tokens, JSON_DERIVE_NAMES)
     want_json := want_json_derive or wants(tokens, JSON_NAMES)
     mut at_derive := false
@@ -579,22 +598,31 @@ fn split_modules(text str) List[str]
 
 ## Add the standard modules' types to `prog`, each named `module.Type`
 ## (std.use.2).
-fn add_std_types(mut prog ast.Program, std str) !LoadError
+fn add_std_types(mut prog ast.Program, std str, mut cache LoadCache) !LoadError
     src := fs.read_text(path.join(
         std,
         "types.ail",
     )) else return LoadError("can't read the standard types")
+    if hit := cache.types.get(src)
+        prog.structs.extend(hit.0)
+        prog.enums.extend(hit.1)
+        return
     lexed := syntax.lex(src)
     mut toks := shift(lexed.tokens, STD_TYPES_LINE)
     parsed := syntax.parse(toks)
+    mut structs := List[ast.StructDecl]()
     for s in parsed.program.structs
         mut d := s
         d.name = "{STD_TYPES[s.name]}.{s.name}"
-        prog.structs.push(d)
+        structs.push(d)
+    mut enums := List[ast.EnumDecl]()
     for e in parsed.program.enums
         mut d := e
         d.name = "{STD_TYPES[e.name]}.{e.name}"
-        prog.enums.push(d)
+        enums.push(d)
+    cache.types[src] = (structs, enums)
+    prog.structs.extend(structs)
+    prog.enums.extend(enums)
 
 ## One syntax diagnostic per line (gram.rec.1, ADR 0263), as `one_per_line` in
 ## modules.rs: sorted by position, the first report on a line stays. String

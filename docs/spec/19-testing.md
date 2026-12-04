@@ -46,6 +46,9 @@ It also runs the parameterless `@test` functions of each module the file
 imports from its package, or that those modules import, under the name the
 import gives the module (`mod.use.1`): `use a.b` runs those of `a/b` as `b.NAME`,
 `use a.b as c` as `c.NAME`, and a module only another module imports as `a.b.NAME`. *(ADR 0167)*
+`ail test FILE` of a module's file (one with no `main`, whose directory a `main.ail` above it imports,
+directly or through other modules, below the package root) builds that program and runs only FILE's
+tests, under the module's name. *(ADR 0167)*
 
 ```ail tool=test,FILE expect=passed rules=test.run.1
 @test
@@ -54,6 +57,9 @@ fn one()
 ```
 
 ```ail pkg=test_modules tool=test,--json,FILE expect="passed":4,"failed":0 rules=test.run.1
+```
+
+```ail pkg=test_modules tool=test,util/util.ail expect=u.doubles rules=test.run.1
 ```
 
 **test.run.2** — Each test runs in isolation. A trap (including a failed

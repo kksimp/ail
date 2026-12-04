@@ -1,0 +1,220 @@
+main_irow0: offloaded
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+inline long simd_tree_i(long v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); long o = as_type<long>(simd_shuffle(as_type<uint2>(v), ushort(min(b, w - 1u)))); v = long(ulong(v) + ulong(b < w ? o : long(0))); } return v; }
+kernel void main_irow0(device long* _out [[buffer(0)]], device const long* w [[buffer(1)]], device const long* x [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
+    long r = long(_g);
+    bool _wide = true;
+    if (r < _n) {
+        long base = (r * m_cols);
+        long s = long(0);
+        _wide = (m_cols) - (long(0)) >= 16;
+    }
+    _wide = simd_all(_wide);
+    if (!_wide) {
+        if (r >= _n) { return; }
+        long base = (r * m_cols);
+        long s = long(0);
+        for (long c = long(0); c < m_cols; c++) {
+            s = long(ulong(s) + ulong((w[(base + c)] * x[c])));
+        }
+        _out[r] = s;
+        return;
+    }
+    uint _sw = simd_sum(1u);
+    uint _sl = simd_prefix_exclusive_sum(1u);
+    long _sb = long(simd_min(_g));
+    long _cnt = min(long(_sw), _n - _sb);
+    long _mine = long(0);
+    for (long _j = 0; _j < _cnt; _j++) {
+        long r = _sb + _j;
+        long base = (r * m_cols);
+        long s = long(0);
+        for (long c = long(0) + long(_sl); c < m_cols; c += long(_sw)) {
+            s = long(ulong(s) + ulong((w[(base + c)] * x[c])));
+        }
+        s = simd_tree_i(s, _sl, _sw);
+        if (long(_g) == r) { _mine = s; }
+    }
+    if (r >= _n) { return; }
+    _out[r] = _mine;
+}
+// arg out _out int
+// arg in w int
+// arg in x int
+// arg scalar m_cols int
+main_frow1: offloaded
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+inline float simd_tree_f(float v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }
+kernel void main_frow1(device float* _out [[buffer(0)]], device const float* w [[buffer(1)]], device const float* x [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& m_group [[buffer(4)]], constant long& _n [[buffer(5)]], uint _g [[thread_position_in_grid]]) {
+    long r = long(_g);
+    bool _wide = true;
+    if (r < _n) {
+        long gpr = (m_cols / m_group);
+        long at = (r * m_cols);
+        float acc = 0.0f;
+        _wide = (gpr) - (long(0)) >= 16;
+    }
+    _wide = simd_all(_wide);
+    if (!_wide) {
+        if (r >= _n) { return; }
+        long gpr = (m_cols / m_group);
+        long at = (r * m_cols);
+        float acc = 0.0f;
+        for (long g = long(0); g < gpr; g++) {
+            float t = 0.0f;
+            for (long k = long(0); k < m_group; k++) {
+                t += (w[at] * x[((g * m_group) + k)]);
+                at += long(1);
+            }
+            acc += t;
+        }
+        _out[r] = acc;
+        return;
+    }
+    uint _sw = simd_sum(1u);
+    uint _sl = simd_prefix_exclusive_sum(1u);
+    long _sb = long(simd_min(_g));
+    long _cnt = min(long(_sw), _n - _sb);
+    float _mine = 0.0f;
+    for (long _j = 0; _j < _cnt; _j++) {
+        long r = _sb + _j;
+        long gpr = (m_cols / m_group);
+        long at = (r * m_cols);
+        float acc = 0.0f;
+        long _s0_at = at;
+        for (long g = long(0) + long(_sl); g < gpr; g += long(_sw)) {
+            at = _s0_at + (g - (long(0))) * (max(long(0), (m_group) - (long(0))) * (long(1)));
+            float t = 0.0f;
+            for (long k = long(0); k < m_group; k++) {
+                t += (w[at] * x[((g * m_group) + k)]);
+                at += long(1);
+            }
+            acc += t;
+        }
+        acc = simd_tree_f(acc, _sl, _sw);
+        if (long(_g) == r) { _mine = acc; }
+    }
+    if (r >= _n) { return; }
+    _out[r] = _mine;
+}
+// arg out _out float
+// arg in w float
+// arg in x float
+// arg scalar m_cols int
+// arg scalar m_group int
+main_keep2: offloaded
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+kernel void main_keep2(device float* _out [[buffer(0)]], device const float* w [[buffer(1)]], constant long& m_cols [[buffer(2)]], constant long& _n [[buffer(3)]], uint _g [[thread_position_in_grid]]) {
+    long r = long(_g);
+    if (r >= _n) { return; }
+    float acc = 0.0f;
+    for (long c = long(0); c < m_cols; c++) {
+        acc = ((acc * 0.5f) + w[((r * m_cols) + c)]);
+    }
+    _out[r] = acc;
+}
+// arg out _out float
+// arg in w float
+// arg scalar m_cols int
+main_hrow3: offloaded
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+inline long ld_u8(device const uchar* p, long at) { return long(p[at]); }
+inline long ld_u16_le(device const uchar* p, long at) { if ((at & 1) == 0) { return long(*(device const ushort*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8); }
+inline long ld_u32_le(device const uchar* p, long at) { if ((at & 3) == 0) { return long(*(device const uint*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8) | (long(p[at + 2]) << 16) | (long(p[at + 3]) << 24); }
+inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_u32_le(p, at)))); }
+inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
+inline float simd_tree_f(float v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }
+kernel void main_hrow3(device float* _out [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
+    long r = long(_g);
+    bool _wide = true;
+    if (r < _n) {
+        float acc = 0.0f;
+        _wide = (m_cols) - (long(0)) >= 16;
+    }
+    _wide = simd_all(_wide);
+    if (!_wide) {
+        if (r >= _n) { return; }
+        float acc = 0.0f;
+        for (long c = long(0); c < m_cols; c++) {
+            acc += (float(as_type<half>(ushort(ld_u16_le(d, (long(2) * ((r * m_cols) + c)))))) * x[c]);
+        }
+        _out[r] = acc;
+        return;
+    }
+    uint _sw = simd_sum(1u);
+    uint _sl = simd_prefix_exclusive_sum(1u);
+    long _sb = long(simd_min(_g));
+    long _cnt = min(long(_sw), _n - _sb);
+    float _mine = 0.0f;
+    for (long _j = 0; _j < _cnt; _j++) {
+        long r = _sb + _j;
+        float acc = 0.0f;
+        for (long c = long(0) + long(_sl); c < m_cols; c += long(_sw)) {
+            acc += (float(as_type<half>(ushort(ld_u16_le(d, (long(2) * ((r * m_cols) + c)))))) * x[c]);
+        }
+        acc = simd_tree_f(acc, _sl, _sw);
+        if (long(_g) == r) { _mine = acc; }
+    }
+    if (r >= _n) { return; }
+    _out[r] = _mine;
+}
+// arg out _out float
+// arg in x float
+// arg bytes d u8
+// arg scalar m_cols int
+main_brow4: offloaded
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+inline long ld_u8(device const uchar* p, long at) { return long(p[at]); }
+inline long ld_u16_le(device const uchar* p, long at) { if ((at & 1) == 0) { return long(*(device const ushort*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8); }
+inline long ld_u32_le(device const uchar* p, long at) { if ((at & 3) == 0) { return long(*(device const uint*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8) | (long(p[at + 2]) << 16) | (long(p[at + 3]) << 24); }
+inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_u32_le(p, at)))); }
+inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
+inline float simd_tree_f(float v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }
+kernel void main_brow4(device float* _out [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
+    long r = long(_g);
+    bool _wide = true;
+    if (r < _n) {
+        float acc = 0.0f;
+        _wide = (m_cols) - (long(0)) >= 16;
+    }
+    _wide = simd_all(_wide);
+    if (!_wide) {
+        if (r >= _n) { return; }
+        float acc = 0.0f;
+        for (long c = long(0); c < m_cols; c++) {
+            acc += (as_type<float>(uint(ld_u16_le(d, (long(2) * ((r * m_cols) + c)))) << 16) * x[c]);
+        }
+        _out[r] = acc;
+        return;
+    }
+    uint _sw = simd_sum(1u);
+    uint _sl = simd_prefix_exclusive_sum(1u);
+    long _sb = long(simd_min(_g));
+    long _cnt = min(long(_sw), _n - _sb);
+    float _mine = 0.0f;
+    for (long _j = 0; _j < _cnt; _j++) {
+        long r = _sb + _j;
+        float acc = 0.0f;
+        for (long c = long(0) + long(_sl); c < m_cols; c += long(_sw)) {
+            acc += (as_type<float>(uint(ld_u16_le(d, (long(2) * ((r * m_cols) + c)))) << 16) * x[c]);
+        }
+        acc = simd_tree_f(acc, _sl, _sw);
+        if (long(_g) == r) { _mine = acc; }
+    }
+    if (r >= _n) { return; }
+    _out[r] = _mine;
+}
+// arg out _out float
+// arg in x float
+// arg bytes d u8
+// arg scalar m_cols int
