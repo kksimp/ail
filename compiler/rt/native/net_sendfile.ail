@@ -121,6 +121,9 @@ fn nsf_transmit(o int, fd int, off int, count int, at str) int
         store64(ov + 24, ev)
         store64(ov + 32, 0)
         import_call("ResetEvent", ev, 0, 0, 0)
+        # On a handle opened without FILE_FLAG_OVERLAPPED TransmitFile reads from
+        # the file pointer, so the pointer is moved to `pos` as well.
+        import_call("SetFilePointerEx", hf, pos, 0, 0)
         ok := import_call("TransmitFile", sock, hf, want, 0, ov, 0, 0) & 4294967295
         if ok == 0
             code := import_call("WSAGetLastError", 0, 0, 0, 0) & 4294967295
@@ -140,6 +143,13 @@ fn nsf_transmit(o int, fd int, off int, count int, at str) int
                 net_io_fail(o, -110, at)
                 return done
         store64(ov + 32, 0)
+        if (load64(ov) & 4294967295) == 3221225489
+            # STATUS_END_OF_FILE: the file gave out before `want` bytes. What was
+            # sent counts, and the rest is copied, which stops at the real end.
+            sent := load64(ov + 8) & 4294967295
+            import_call("CloseHandle", ev, 0, 0, 0)
+            net_count(NS_OUT, sent)
+            return done + sent + nsf_copy(o, fd, pos + sent, count - done - sent, at)
         if (import_call("WSAGetOverlappedResult", sock, ov, ov + 32, 0, ov + 40, 0) & 4294967295)
             == 0
             code := import_call("WSAGetLastError", 0, 0, 0, 0) & 4294967295
