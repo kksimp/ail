@@ -826,9 +826,10 @@ Q8_0 blocks of one position (`kv8.cache_bytes(nkv, hd, maxn)` bytes, KV head aft
 hd, maxn, pos)` writes the token at `pos` from `x` (`nkv * hd` numbers, halves when `half`, else `f32` rounded to half): the
 bytes `push_q8_0` writes for the same halves, bit for bit. `k.attn_jobs(q, kc, vc, scratch, out, n, nh, nkv, hd, maxn, scale)`
 is one token's attention over positions `0 .. n - 1` in two dispatches: chunks of 256 positions (the query rounded to `i8` a block
-of 32 by its largest magnitude, the scores as exact integer block sums folded in single precision, the chunk's largest score, its
-exponentials and its weighted values), then one threadgroup a head that merges the chunks. `out` gets `nh * hd` `f32`; `scratch`
-holds at least `kv8.scratch_bytes(nh, hd, n)` bytes; `hd` is 32, 64, 128 or 256 and there is no position limit beyond `maxn`. The
+of 32 by its largest magnitude, each score the exact integer dots of four bytes scaled and summed in single precision, the chunk's
+largest score, its exponentials and its weighted values), then one threadgroup a head that merges the chunks. `out` gets `nh * hd`
+`f32`; `scratch` holds at least `kv8.scratch_bytes(nh, hd, n)` bytes; `nh` is a multiple of `nkv`, `hd` is 64 or 128 and there is
+no position limit beyond `maxn`. The
 order of the float sums is the GPU's: the outputs are within `2e-4` of the largest value of the CPU path of `type.bytes.57`, not
 its bits. Shapes outside these trap. tests/cases/std_gpu_kv8.ail checks both. *(ADR 1470)*
 
