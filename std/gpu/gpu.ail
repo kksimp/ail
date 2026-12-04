@@ -699,6 +699,29 @@ pub fn Vec.to_list(self) List[float]
 pub fn Vec.get(self, i int) float
     self.to_list()[i]
 
+## Writes `xs` into the vector from index `at`, in place (std.gpu.57, kksimp/ail#1649 part 2): `v.put(at, [f(..) par for r in 0..n])` offloaded under
+## `--accel` is one queued dispatch writing the vector's own buffer, with no wait and no new buffer (a residual add,
+## a KV append at a position). Elsewhere the list is computed and copied in, waiting for the device first. A copy
+## of a device vector shares its buffer. Traps when `at .. at + xs.len()` is outside the vector.
+pub fn Vec.put(mut self, at int, xs List[float])
+    assert(
+        at >= 0 and at <= self.n - xs.len(),
+        "std.gpu.57: put of {xs.len()} numbers at {at} outside a vector of {self.n}",
+    )
+    if self.dev == 0
+        for k in 0..xs.len()
+            self.host[at + k] = xs[k]
+        return
+    if xs.is_empty()
+        return
+    mut b := List[u8]()
+    b.push_f32s_le([x.to_f32() for x in xs])
+    raw := bytes.from_list(b)
+    unsafe
+        base := gpu_vec_ptr(self.dev)
+        assert(base != 0, "std.gpu.8: the queued kernels did not complete")
+        copy_in(false, base + 4 * at, gpu_vec_addr(raw), raw.len())
+
 ## Gives the device buffer back. The vector is not used afterwards.
 pub fn Vec.free(self)
     if self.dev != 0

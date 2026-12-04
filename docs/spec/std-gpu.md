@@ -83,7 +83,7 @@ call takes a vector as `v.as_list()` and binds its buffer without a copy (the di
 that call is not offloaded the vector's numbers are read first. `v.to_list()`, `v.get(i)` and `gpu.flush()` commit and
 wait; `v.len()` does not. `v.free()` gives the device buffer back. `v.as_list()` traps on a vector that is still on the
 device and is read by a call that was not offloaded. A device failure traps at the wait with a message that starts
-`std.gpu.8`. Only `float` results; `int` and `f16` vectors and a `par for` that writes a vector are later steps.
+`std.gpu.8`. Only `float` results; `int` and `f16` vectors are a later step, and std.gpu.57 writes a vector in place.
 *(kksimp/ail#1649, ADR 1322)*
 
 ```ail rules=std.gpu.8
@@ -99,6 +99,36 @@ fn main()
     print(b.to_list())
     a.free()
     b.free()
+```
+
+**std.gpu.57** — `v.put(at, xs)` writes the list `xs` into the vector `v` from index `at`, in place, and traps (with a
+message that starts `std.gpu.57`) when `at .. at + xs.len()` is not inside `0 .. v.len()`. Under `--accel` (or
+`--accel=marked`), `v.put(at, [f(..) par for r in 0..n])` with `v` a local `gpu.Vec` on the device and `f` in the subset
+of std.gpu.6 is one dispatch that joins the open command buffer as in std.gpu.8 and writes `v`'s own buffer at
+`at + r`: no wait, no new buffer, at any length. The comprehension may read `v` itself as `v.as_list()` only when `at` is
+written as `0` and the function reads that list only at the index of its loop parameter, so each thread reads the
+element it writes and the result equals the CPU's; anything else is not offloaded and says why (std.gpu.41). Where the
+dispatch is not made (no Metal, a vector on the host, a range outside it), the list is computed on the CPU and copied in,
+after waiting for the device. `at` is evaluated once. A copy of a device vector shares its buffer, so a `put` through one
+is seen through the other. *(kksimp/ail#1649 part 2, ADR 1492)*
+
+```ail rules=std.gpu.57
+use std.gpu
+
+fn row(w List[float], pos int, i int) float
+    w[i] + pos.to_float()
+
+fn add(x List[float], d List[float], i int) float
+    x[i] + d[i]
+
+fn main()
+    w := [1.0, 2.0]
+    mut kv := gpu.vec_host([0.0, 0.0, 0.0, 0.0])
+    kv.put(2, [row(w, 1, i) par for i in 0..2])
+    print(kv.to_list())
+    d := [0.5, 0.5, 0.5, 0.5]
+    kv.put(0, [add(kv.as_list(), d, i) par for i in 0..4])
+    print(kv.to_list())
 ```
 
 **std.gpu.9** — *(experimental, provisional rule number)* `dev.upload(data bytes) Buffer ! GpuError` copies `data` once into
