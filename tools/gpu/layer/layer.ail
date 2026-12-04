@@ -2636,7 +2636,7 @@ fn decoder_bench(pos int, layers int, planes int) !
         layers: layers,
         vocab: vocab,
         group: c.group,
-        maxn: 512,
+        maxn: (pos + 16) / 16 * 16 + 496,
         planes: planes,
         sfmt: 0,
         eps: 0.000001,
@@ -2667,6 +2667,16 @@ fn decoder_bench(pos int, layers int, planes int) !
         best = best.min(time.mono_ns() - t1)
     print("  step (1 token)        {ms_f(best):>8.2} ms   {1000.0 / ms_f(best):>6.1} tok/s")
     base := best
+    # issue 2147: the attention split over threadgroups
+    if planes < 0
+        mut b3 := 1000000000000
+        for _i in 0..4
+            t1 := time.mono_ns()
+            _ := dc.step_with(x, pos, token.STEP_DEFAULT + token.STEP_ATTN3)?
+            b3 = b3.min(time.mono_ns() - t1)
+        print("  step, split attention {ms_f(b3):>8.2} ms   {1000.0 / ms_f(b3):>6.1} tok/s")
+    if (env.get("AIL_BENCH_STEP_ONLY") else "") == "1"
+        return
     mut pf := token.open_prefiller(dc, 64)?
     for n in [1, 2, 4, 8, 12, 16, 32, 64]
         xs := [r.floats(c.dim, 2.0) for _k in 0..n]

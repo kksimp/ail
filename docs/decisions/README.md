@@ -1260,4 +1260,9 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1479](1479-straight-line-list-headers.md) | Straight-line list accesses read the list header once (native.bce.22) *(delegated)* | Accepted | 2026-12-03 |
 | [1480](1480-lane-load-keeps-length-facts.md) | A lane load of a `List[u8]` keeps the list's length facts; its range test follows a dominating length test (native.range.4) *(delegated)* | Accepted | 2026-12-03 |
 | [1483](1483-field-lists-before-guards.md) | Field lists before the bounds guards; stepped `bytes` reads in the guard (native.bce.20, native.bce.21) *(delegated)* | Accepted | 2026-12-03 |
+| [1490](1490-lane-min-max-abs-i32-lists.md) | Lane `min`, `max` and `abs`, and `List[i32]` lane loads and stores (std.lane.18, std.lane.19) *(delegated)* | Accepted | 2026-12-03 |
+| [1491](1491-gpu-attention-split.md) | The decode step's attention split over threadgroups from position 640 (std.gpu.50) *(delegated)* | Accepted | 2026-12-04 |
+| [1494](1494-gpu-cuda-host-ptx.md) | `std.gpu` on NVIDIA: a CUDA driver host and a SPIR-V to PTX translator; `|` alternatives in an `extern c` library string (std.gpu.58, ffi.load.1) *(delegated)* | Accepted | 2026-12-04 |
+| [1495](1495-gpu-vulkan-windows-device-memory.md) | `std.gpu` on Windows (`vulkan-1.dll`) and weights in device memory on discrete GPUs (std.gpu.59) *(delegated)* | Accepted | 2026-12-04 |
+| [1496](1496-gpu-accel-vulkan-spirv.md) | `--accel` on Linux and Windows: the offloaded comprehension as SPIR-V on Vulkan (std.gpu.60) *(delegated)* | Accepted | 2026-12-04 |
 | [1497](1497-unicode-general-category.md) | `std.unicode` general category: `category(c)`, `is_letter`, `is_mark`, `is_number`, `is_punct`, `is_symbol` (`std.unicode.20-21`) *(delegated)* | Accepted | 2026-12-04 |
