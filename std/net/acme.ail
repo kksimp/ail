@@ -880,6 +880,12 @@ OID_CN := "2.5.4.3"
 OID_SAN := "2.5.29.17"
 OID_EXT_REQUEST := "1.2.840.113549.1.9.14"
 OID_ACME_ID := "1.3.6.1.5.5.7.1.31"
+OID_BASIC := "2.5.29.19"
+OID_KEY_USAGE := "2.5.29.15"
+OID_EXT_KEY_USAGE := "2.5.29.37"
+OID_SERVER_AUTH := "1.3.6.1.5.5.7.3.1"
+OID_SKI := "2.5.29.14"
+OID_AKI := "2.5.29.35"
 
 fn spki(key bytes) bytes
     der_seq([der_seq([der_oid(OID_EC_KEY), der_oid(OID_P256)]), der_bits(crypto.p256_public(key))])
@@ -953,6 +959,99 @@ pub fn alpn_certificate(domain str, key_authorization str, key bytes) bytes ! Ac
         exts,
     ])
     der_seq([tbs, alg, sign_der(key, tbs)])
+
+# ---- a local certificate authority (acme.15) ----
+
+## acme.15: a self-signed root certificate (DER) for a local certificate
+## authority named `name`, with P-256 key `key`, valid from a day before
+## `now` (Unix seconds) for `days` days. It may sign end certificates only
+## (path length 0).
+pub fn local_ca(key bytes, name str, now int, days int) bytes ! AcmeError
+    check_key(key)?
+    if name == "" or days < 1
+        return fail(AcmeKind.BadArgument, "a local CA needs a name and at least one day")
+    subject := name_cn(name)
+    alg := der_seq([der_oid(OID_ECDSA_SHA256)])
+    ski := key_id(key)
+    exts := tlv(0xA3, der_seq([
+                ext(OID_BASIC, true, der_seq([tlv(0x01, bytes.from_list([0xFF.to_u8()])), der_small(0)])),
+                # keyCertSign and cRLSign: bits 5 and 6.
+                ext(OID_KEY_USAGE, true, tlv(0x03, bytes.from_list([1.to_u8(), 0x06.to_u8()]))),
+                ext(OID_SKI, false, der_octets(ski)),
+            ]))
+    tbs := der_seq([
+        tlv(0xA0, der_small(2)),
+        der_uint(serial()),
+        alg,
+        subject,
+        validity(now, days),
+        subject,
+        spki(key),
+        exts,
+    ])
+    der_seq([tbs, alg, sign_der(key, tbs)])
+
+## acme.15: a server certificate (DER) for `names` (DNS names or IPv4
+## addresses) with P-256 key `key`, signed by the local CA of `local_ca`
+## (its key `ca_key` and name `ca_name`), valid from a day before `now` for
+## `days` days.
+pub fn local_cert(
+    ca_key bytes,
+    ca_name str,
+    key bytes,
+    names List[str],
+    now int,
+    days int,
+) bytes ! AcmeError
+    check_key(ca_key)?
+    check_key(key)?
+    if names.len() == 0 or days < 1
+        return fail(AcmeKind.BadArgument, "a certificate needs a name and at least one day")
+    for n in names
+        if n == "" or n.contains(" ")
+            return fail(AcmeKind.BadArgument, "bad name {n}")
+    alg := der_seq([der_oid(OID_ECDSA_SHA256)])
+    exts := tlv(0xA3, der_seq([
+                ext(OID_BASIC, true, der_seq([])),
+                # digitalSignature: bit 0.
+                ext(OID_KEY_USAGE, true, tlv(0x03, bytes.from_list([7.to_u8(), 0x80.to_u8()]))),
+                ext(OID_EXT_KEY_USAGE, false, der_seq([der_oid(OID_SERVER_AUTH)])),
+                ext(OID_AKI, false, der_seq([tlv(0x80, key_id(ca_key))])),
+                san(names),
+            ]))
+    tbs := der_seq([
+        tlv(0xA0, der_small(2)),
+        der_uint(serial()),
+        alg,
+        name_cn(ca_name),
+        validity(now, days),
+        name_cn(names[0]),
+        spki(key),
+        exts,
+    ])
+    der_seq([tbs, alg, sign_der(ca_key, tbs)])
+
+## One extension: id, critical flag, value.
+fn ext(oid str, critical bool, value bytes) bytes
+    if critical
+        return der_seq([
+            der_oid(oid),
+            tlv(0x01, bytes.from_list([0xFF.to_u8()])),
+            der_octets(value),
+        ])
+    der_seq([der_oid(oid), der_octets(value)])
+
+## A key identifier: the first 20 bytes of the SHA-256 of the public key.
+fn key_id(key bytes) bytes
+    hash.sha256_bytes(crypto.p256_public(key))[0..20]
+
+## A random positive 16-byte serial number.
+fn serial() bytes
+    r := crypto.random_bytes(16)
+    bytes.from_list([(r[0] & 0x7F.to_u8()) | 0x01.to_u8()]) + r[1..]
+
+fn validity(now int, days int) bytes
+    der_seq([utc_time(now - 86400), utc_time(now + days * 86400)])
 
 # ---- PEM (RFC 7468) and keys ----
 

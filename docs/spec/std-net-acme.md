@@ -157,6 +157,28 @@ RFC 8555 error type, such as `urn:ietf:params:acme:error:rateLimited`, or
 `""`), `status` (the HTTP status, 0 when none), `retry_after` (seconds from
 `Retry-After`, 0 when none) and `message`. Details: [below](#more-on-acme14). *(ADR 1532)*
 
+**acme.15** — A local certificate authority, for development and private
+networks: `local_ca(key, name, now, days) bytes ! AcmeError` is a self-signed
+root certificate (DER) with common name `name`, valid from `now` (Unix seconds)
+for `days`, marked as a CA that signs only end certificates (basic constraints
+with path length 0, key usage certificate and CRL signing).
+`local_cert(ca_key, ca_name, key, names, now, days) bytes ! AcmeError` is a
+server certificate (DER) for `names` (DNS names or IPv4 addresses) with the
+public key of `key`, signed by `ca_key` and naming `ca_name` as its issuer, for
+server authentication only. An empty `names`, a non-positive `days` or a bad
+key fails with `BadArgument`. Clients trust these certificates only once the
+root is added to their trust store. *(ADR to be numbered by the integrator)*
+
+```ail tool=run,FILE expect=true rules=acme.15
+use std.net.acme
+
+fn main() !
+    ca_key := acme.new_key()
+    ca := acme.local_ca(ca_key, "Example Local CA", 1764800000, 3650)?
+    leaf := acme.local_cert(ca_key, "Example Local CA", acme.new_key(), ["app.localhost"], 1764800000, 7)?
+    print(acme.cert_info_der(leaf)?.names == ["app.localhost"] and ca.len() > 0)
+```
+
 ## Rejected alternatives
 
 - **Storage, locks and a renewal loop in the module.** Where certificates live
