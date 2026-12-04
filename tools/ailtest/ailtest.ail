@@ -4647,6 +4647,60 @@ fn main_file_of(given str) str
     io.exit(2)
     given
 
+## A module file and the root program that imports it (test.run.1).
+struct ModHome
+    ## The root file, `DIR/main.ail`.
+    main str
+    ## The module file's path under `DIR`, as `module_tests` keys it: `llm/chat.ail`.
+    key str
+
+## When `file` belongs to a module (no `fn main`, and a `main.ail` in a directory above imports its
+## directory, directly or through other modules), that root and the file's key; else none. The search
+## stops at the package root (`ail.pkg`).
+fn module_root(file str) ModHome?
+    text := fs.read_text(file) else return none
+    for l in text.lines()
+        if l.starts_with("fn main(")
+            return none
+    mut rel := path.base(file)
+    mut d := path.dir(file)
+    if d.is_empty()
+        d = "."
+    for _ in 0..8
+        if fs.exists("{d}/ail.pkg") and rel == path.base(file)
+            return none
+        up := path.dir(d)
+        rel = "{path.base(d)}/{rel}"
+        d = if up.is_empty() then "." else up
+        cand := path.join(d, "main.ail")
+        if fs.exists(cand)
+            moddir := path.dir(rel)
+            if imports_dir(cand, d, moddir)
+                return ModHome(main: cand, key: rel)
+            return none
+        if fs.exists("{d}/ail.pkg") or d == "." or d == "/"
+            return none
+    none
+
+## Whether `main` imports the module directory `moddir` (relative to `base`), directly or through
+## the modules it imports (mod.use.1).
+fn imports_dir(main str, base str, moddir str) bool
+    mut queue := use_names((fs.read_text(main) else "").lines())
+    mut seen := Set[str]()
+    mut qi := 0
+    while qi < queue.len()
+        u := queue[qi]
+        qi += 1
+        if u.path == moddir
+            return true
+        if seen.contains(u.path)
+            continue
+        seen.add(u.path)
+        for f in (fs.list_dir("{base}/{u.path}") else []).sorted()
+            if f.ends_with(".ail")
+                queue.extend(use_names((fs.read_text("{base}/{u.path}/{f}") else "").lines()))
+    false
+
 fn main() !
     mut filters := List[str]()
     mut list_only := false
@@ -4814,7 +4868,14 @@ fn main() !
         io.exit(2)
     if files.len() != 1 or (dry and not update)
         io.exit(usage())
-    file := main_file_of(files[0])
+    mut file := main_file_of(files[0])
+    # test.run.1 (#2219): a file of a module is tested through the root that imports it.
+    mut only_mod := ""
+    if home := module_root(file)
+        only_mod = home.key
+        file = home.main
+        files[0] = home.main
+        oracle = false
     if not filters.is_empty() and (update or mutating)
         io.eprint("error[test.filter.3]: `--filter` can't be combined with `--update` or `--mutate`, which need every test")
         io.exit(2)
@@ -4934,6 +4995,12 @@ fn main() !
                 found.left_out.push(Span(first: t.first, last: t.last))
         io.eprint("affected: {keep.len()} of {found.tests.len()} tests")
         found.tests = keep
+    if not only_mod.is_empty()
+        # test.run.1: only the module file's tests; the root's own are left out of the build.
+        for t in found.tests
+            found.left_out.push(Span(first: t.first, last: t.last))
+        found.tests = []
+        found.skipped = []
     mut listed_of := 0
     mut selected_of := 0
     if not filters.is_empty()
@@ -4976,6 +5043,14 @@ fn main() !
         )
     mut mfilt := Set[int]()
     mut mwhy := Map[int, str]()
+    if not only_mod.is_empty()
+        mut labels := Set[str]()
+        for mi in 0..mf.tests.len()
+            if mf.tests[mi].file == only_mod
+                labels.add(mf.tests[mi].module)
+            else
+                mfilt.add(mi)
+        mf.skipped = [k for k in mf.skipped if labels.contains(k.name.split(".").first() else "")]
     if not filters.is_empty()
         for mi in 0..mf.tests.len()
             listed_of += 1
