@@ -20,10 +20,9 @@ foreach ($t in $tests) {
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { "FAIL ${t}: does not build"; $fail = $true; continue }
     $env:AIL_PAR_LOG = '1'
     $env:AIL_GPU = 'cuda'
-    # The program's `gpu:` lines go to stderr; Windows PowerShell would report each as an error record.
-    $ErrorActionPreference = 'SilentlyContinue'
-    & $exe > (Join-Path $work "$t.out") 2> (Join-Path $work "$t.err")
-    $ErrorActionPreference = 'Continue'
+    # The program's `gpu:` lines go to stderr; cmd redirects them as they are, where Windows PowerShell would turn each
+    # into an error record (or drop them).
+    & cmd /c "`"$exe`" > `"$(Join-Path $work "$t.out")`" 2> `"$(Join-Path $work "$t.err")`""
     Remove-Item Env:AIL_PAR_LOG
     Remove-Item Env:AIL_GPU
     $got = (Get-Content (Join-Path $work "$t.out") -Raw) -replace "`r", ''
