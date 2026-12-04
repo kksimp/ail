@@ -33,6 +33,13 @@ pub struct Device
     label str
     ## The Vulkan state block (std.gpu.22); 0 on Metal.
     vk int
+    ## The MSL libraries `pipeline` compiled, by source (std.gpu.4): a source is compiled once a device.
+    libs ref LibCache
+
+## The libraries of a device's `pipeline` calls: `libs[i]` compiled from `srcs[i]`.
+struct LibCache
+    srcs List[str]
+    libs List[int]
 
 ## A block of shared memory both the CPU and the GPU see (std.gpu.3).
 pub struct Buffer
@@ -174,7 +181,13 @@ pub fn open() Device ! GpuError
         queue := msg0(dev, "newCommandQueue")
         if queue == 0
             return GpuError(why: "std.gpu.1: cannot make a command queue")
-        Device(dev: dev, queue: queue, label: text_of(msg0(dev, "name")), vk: 0)
+        Device(
+            dev: dev,
+            queue: queue,
+            label: text_of(msg0(dev, "name")),
+            vk: 0,
+            libs: ref LibCache(srcs: [], libs: []),
+        )
 
 ## Opens the Vulkan device explicitly, on any host that has a Vulkan loader (`libvulkan.so.1`; on macOS a link to MoltenVK in
 ## the directory `AIL_VULKAN_DIR`, with `DYLD_LIBRARY_PATH` naming it), for comparing it with Metal (std.gpu.22).
@@ -264,24 +277,35 @@ pub fn Buffer.read_i32(self, n int) List[int]
     self.take(n * 4).i32s_le(0, n)
 
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
-## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text.
+## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text. A source this device already compiled is not
+## compiled again: its library is kept for the device's life.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
     if self.vk != 0
         return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan; use `Device.spirv_pipeline` or a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
-        src := ns_string(source)
-        opts := compile_options()
-        lib := msg3(self.dev, "newLibraryWithSource:options:error:", src, opts, addr_int(err))
-        if opts != 0
-            msg0(opts, "release")
+        mut lib := 0
+        for i in 0..self.libs.srcs.len()
+            if self.libs.srcs[i] == source
+                lib = self.libs.libs[i]
         if lib == 0
-            text := error_text(err.read())
-            mem.free(err)
-            return GpuError(why: "std.gpu.4: {text}")
+            src := ns_string(source)
+            opts := compile_options()
+            lib = msg3(self.dev, "newLibraryWithSource:options:error:", src, opts, addr_int(err))
+            if opts != 0
+                msg0(opts, "release")
+            if lib == 0
+                text := error_text(err.read())
+                mem.free(err)
+                return GpuError(why: "std.gpu.4: {text}")
+            # the cache's own reference; each pipeline takes one more
+            self.libs.srcs.push(source)
+            self.libs.libs.push(lib)
+        msg0(lib, "retain")
         func := msg1(lib, "newFunctionWithName:", ns_string(entry))
         if func == 0
             mem.free(err)
+            msg0(lib, "release")
             return GpuError(why: "std.gpu.4: no kernel named `{entry}`")
         err.write(0)
         pso := msg2(self.dev, "newComputePipelineStateWithFunction:error:", func, addr_int(err))
@@ -3361,7 +3385,13 @@ fn vk_open() Device ! GpuError
         st.offset(7).write(wide_word)
         for t in 0..ntypes
             st.offset(8 + t).write(vk_u32(addr_int(mp), 4 + 8 * t))
-        Device(dev: dev, queue: queue, label: best_name, vk: addr_int(st))
+        Device(
+            dev: dev,
+            queue: queue,
+            label: best_name,
+            vk: addr_int(st),
+            libs: ref LibCache(srcs: [], libs: []),
+        )
 
 ## A host-visible, coherent Vulkan buffer of `size` bytes (rounded up to whole words), zeroed and mapped for good.
 fn Device.vk_buffer(self, size int) Buffer ! GpuError
