@@ -1,0 +1,80 @@
+## `T.from_list(xs)` of a lane type (std.lane.2) with `xs` a list of integer literals, or `[LIT for _ in 0..N]`, every
+## one in the lane's range and as many as the type has lanes: the four words are computed here and the value is built
+## as `T.from_words` builds it, so the optimiser sees constants (a nibble mask `[15, 15, ...]` gives `lane_ranges` a
+## bound of 15, kksimp/ail#1639). Any other argument, a wrong count or a number out of range is the call of the AIL
+## body, which checks its `requires` and traps as before. `AIL_OPT_OFF=lanelist` keeps the call.
+use ast
+
+## The value of an integer literal or of a negated one.
+@allow("expr.match.3") fn ll_int(e ast.Expr) int?
+    match e
+        Int(v, _) => v.to_int()
+        Unary(o, x, _) =>
+            if o != ast.UnOp.Neg
+                return none
+            match x
+                Int(v, _) =>
+                    n := v.to_int() else return none
+                    0 - n
+                _ => none
+        _ => none
+
+## The numbers of `e`: a list literal of integer literals, or `[LIT for NAME in 0..N]` with literal `N`.
+@allow("expr.match.3") fn ll_items(e ast.Expr) List[int]?
+    match e
+        ListLit(items, _) =>
+            mut out := List[int]()
+            for x in items
+                out.push(ll_int(x)?)
+            out
+        Comp(form, elem, value, clauses, _) =>
+            if form != ast.CompKind.ListComp or value != none or clauses.len() != 1
+                return none
+            c := clauses[0]
+            if c.cond != none or c.unpack.len() > 0
+                return none
+            v := ll_int(elem)?
+            match c.iter
+                Range(lo, hi, inclusive, _) =>
+                    a := ll_int(lo?)?
+                    b := ll_int(hi?)?
+                    if a != 0 or inclusive or b < 0 or b > 64
+                        return none
+                    [v for _ in 0..b]
+                _ => none
+        _ => none
+
+## The four words of `xs` as lanes of `bits` bits, lane `i` in bits `(i * bits) % 64` of word `i * bits / 64` (std.lane.1),
+## or none when a number is outside the lane's range (`signed` or not).
+fn ll_words(xs List[int], bits int, signed bool) List[int]?
+    per := 64 / bits
+    if xs.len() != per * 4
+        return none
+    lo := if signed then 0 - 1.shl(bits - 1) else 0
+    hi := if signed then 1.shl(bits - 1) - 1 else 1.shl(bits) - 1
+    m := 1.shl(bits) - 1
+    mut ws := [0, 0, 0, 0]
+    for i in 0..xs.len()
+        x := xs[i]
+        if x < lo or x > hi
+            return none
+        k := i / per
+        ws[k] = ws[k].bit_or(x.bit_and(m).shl((i % per) * bits))
+    ws
+
+fn Lower.lane_from_list(mut self, n str, args List[ast.Arg]) Val?
+    if args.len() != 1 or args[0].label != none or args[0].mutable or opt_off("lanelist")
+        return none
+    bits := if n.ends_with(".I16x16") then 16 elif n.ends_with(".I32x8") then 32 else 8
+    if not is_lane_struct(n)
+        return none
+    xs := ll_items(args[0].value)?
+    ws := ll_words(xs, bits, not n.ends_with(".U8x32"))?
+    key := "{n}.from_list"
+    if not sigs.contains(key)
+        instance_method(key)
+    sig := sigs.get(key) else return none
+    obj := call("rt.obj_new", [konst(32, Ty.Int), konst(OBJ_STRUCT, Ty.Int)], sig.ret)
+    for k in 0..4
+        self.store(obj, k, konst(ws[k], Ty.Int))
+    Val(id: obj, ty: sig.ret)

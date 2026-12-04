@@ -215,9 +215,8 @@ fn Lower.wait_all_maybe(mut self, e ast.Expr) Maybe?
             self.group_wait_all(g, npos)
         _ => none
 
-## `wait_all` on the group value `g`. A group of tasks that can fail: the first
-## failed task's error, or, as `t.wait()` of such a task, a trap ends the
-## program (ADR 1209).
+## `wait_all` on the group value `g`: the first failed or trapped task's error.
+## A group of tasks that can fail has the error set `E | Trapped` (ADR 1209, ADR 1473).
 fn Lower.group_wait_all(mut self, g Val, npos ast.Pos) Maybe
     mut each := Ty.Unit
     mut own := Ty.Unit
@@ -227,11 +226,7 @@ fn Lower.group_wait_all(mut self, g Val, npos ast.Pos) Maybe
             own = f
         _ => each = Ty.Unit
     fails_own := own != Ty.Unit
-    call(
-        "rt.group_wait",
-        [g.id, trace_line(npos), konst(if fails_own then 1 else 0, Ty.Int)],
-        Ty.Unit,
-    )
+    call("rt.group_wait", [g.id, trace_line(npos)], Ty.Unit)
     chan_deadlock_trap(npos)
     failure := call("rt.failed", [], Ty.Bool)
     present := op("not", [failure], Ty.Bool)
@@ -242,7 +237,7 @@ fn Lower.group_wait_all(mut self, g Val, npos ast.Pos) Maybe
         val: val,
         present: present,
         opt: false,
-        err: if fails_own then own else Ty.Struct(TRAPPED),
+        err: if fails_own then Ty.Unknown else Ty.Struct(TRAPPED),
     )
 
 ## The results of the tasks of group `g`, in the order they were added, as a

@@ -35,13 +35,20 @@ lanes past the tokens are allowed, so `block_i8` lanes of three-plane tokens can
 - `tests/native/run/bytes_rows_q4k_planes.ail`: 90 cases (1 to 5 tokens, extreme bytes, 1 to 7 super-blocks, rows across a
   chunk) against the loop over `sums_q4_k` with the join and fold written out, and each token against the one-token
   `rows_q4_k`.
-- The timing on the M2 is measured through ail-llm once it calls the method.
+- 2026-12-03 amendment: through ail-llm the first form made an exact 74-token prompt about 13% slower on the M2, though one
+  thread was as fast or faster. Each call took a new heap block for its sums (about 50 KB, past the small-block sizes),
+  and a prompt makes tens of thousands of calls from `par` tasks, so collections came often. The call now takes no heap
+  memory after `rows_room`: its control words, padded scales and sums live in a buffer per thread slot, mapped outside
+  the collected heap and kept in the pool block (`P_RQ3`, two words a slot). On 4 cloud cores, 15 runs of 5 tokens in
+  `par`, 8,960 x 1,536: 35.1 to 17.4 ms with 8 rows a task, 21.6 to 17.1 ms with 32. `bytes_rows_q4k_planes_par` checks
+  the rows from many tasks at once on two widths while others allocate.
 
 ## Rejected alternatives
 
 - **Giving `rows_q4_k` a non-empty `cx` to mean one lane a token, as `rows_q6_k` does.** It changes the meaning of calls
   ail-llm makes today.
 - **Telling the forms apart by the lane count.** `block_i8` rounds lanes to 4, 8 or 16, so the counts overlap.
+- **The caller's own scratch list as an argument.** It adds a parameter that has nothing to do with the product.
 - **A new assembled kernel that dots the three planes and joins them in registers.** The block kernels already use the dot
   product instructions, and the join and fold are assembled; one fused kernel saves storing the sums and is left for later
   if the timing shows it matters.

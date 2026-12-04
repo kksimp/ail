@@ -2532,6 +2532,58 @@ fn big_mat(mut r Rng, rows int, cols int, group int, with_bias bool) Mat
         bias: if with_bias then r.floats(rows, 0.3) else [],
     )
 
+## `rows` rows of `cols / 256` GGUF blocks in format `fmt` (4 Q4_K, 6 Q6_K): 64 random blocks repeated, with scales and
+## minimums that keep the weights near those of `big_mat`.
+fn big_kblocks(mut r Rng, fmt int, rows int, cols int) bytes
+    mut b := List[u8]()
+    for _k in 0..64
+        if fmt == 4
+            b.push_f16_le(0.0004)
+            b.push_f16_le(0.0003)
+            for _i in 0..12
+                b.push((r.next() % 64).to_u8())
+            for _i in 0..128
+                b.push((r.next() % 256).to_u8())
+        else
+            for _i in 0..192
+                b.push((r.next() % 256).to_u8())
+            for _i in 0..16
+                b.push((r.next() % 32).to_u8())
+            b.push_f16_le(0.0004)
+    mut out := bytes.from_list(b)
+    n := rows * cols / 256 * (if fmt == 4 then 144 else 210)
+    while out.len() < n
+        out = out + out
+    out[0..n]
+
+## A model-shaped matrix in GGUF K-quant parts as a Q4_K_M file has them: `fmts` the format of each part of `rows` (`split`
+## the rows of the first part).
+fn big_kmat(
+    dev gpu.Device,
+    mut r Rng,
+    rows int,
+    cols int,
+    split int,
+    fmts List[int],
+    bias List[float],
+) token.QMat ! gpu.GpuError
+    b0 := if bias.len() > 0 then bias[0..split] else []
+    mut parts := [token.KPart(
+        fmt: fmts[0],
+        rows: split,
+        w: big_kblocks(mut r, fmts[0], split, cols),
+        bias: b0,
+    )]
+    if fmts.len() > 1
+        b1 := if bias.len() > 0 then bias[split..rows] else []
+        parts.push(token.KPart(
+            fmt: fmts[1],
+            rows: rows - split,
+            w: big_kblocks(mut r, fmts[1], rows - split, cols),
+            bias: b1,
+        ))
+    token.upload_kmat(dev, cols, parts)
+
 fn ms_f(ns int) float
     ns.to_float() / 1000000.0
 
@@ -2551,16 +2603,30 @@ fn decoder_bench(pos int, layers int, planes int) !
     gu := big_mat(mut r, 2 * c.ffn, c.dim, c.group, false)
     down := big_mat(mut r, c.dim, c.ffn, c.group, false)
     head := big_mat(mut r, vocab, c.dim, c.group, false)
+    # `AIL_BENCH_KQ=1`: the matrices in GGUF K-quant parts as a Q4_K_M file has them (v, down and the head in Q6_K)
+    kq := (env.get("AIL_BENCH_KQ") else "") == "1"
     mut tls := List[token.TokenLayer]()
     for _li in 0..layers
-        tls.push(token.TokenLayer(
-            qkv: token.upload_qmat(dev, qkv.cols, [qpart(qkv)])?,
-            o: token.upload_qmat(dev, o.cols, [qpart(o)])?,
-            gu: token.upload_qmat(dev, gu.cols, [qpart(gu)])?,
-            down: token.upload_qmat(dev, down.cols, [qpart(down)])?,
-            ln1: token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?,
-            ln2: token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?,
-        ))
+        ln1 := token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?
+        ln2 := token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?
+        if kq
+            tls.push(token.TokenLayer(
+                qkv: big_kmat(dev, mut r, c.dim + 2 * w, c.dim, c.dim + w, [4, 6], qkv.bias)?,
+                o: big_kmat(dev, mut r, c.dim, c.dim, c.dim, [4], [])?,
+                gu: big_kmat(dev, mut r, 2 * c.ffn, c.dim, 2 * c.ffn, [4], [])?,
+                down: big_kmat(dev, mut r, c.dim, c.ffn, c.dim, [6], [])?,
+                ln1: ln1,
+                ln2: ln2,
+            ))
+        else
+            tls.push(token.TokenLayer(
+                qkv: token.upload_qmat(dev, qkv.cols, [qpart(qkv)])?,
+                o: token.upload_qmat(dev, o.cols, [qpart(o)])?,
+                gu: token.upload_qmat(dev, gu.cols, [qpart(gu)])?,
+                down: token.upload_qmat(dev, down.cols, [qpart(down)])?,
+                ln1: ln1,
+                ln2: ln2,
+            ))
     cfg := token.TokenCfg(
         dim: c.dim,
         nh: c.nh,
@@ -2582,7 +2648,15 @@ fn decoder_bench(pos int, layers int, planes int) !
         cfg,
         tls,
         token.upload_f32(dev, [1.0 + 0.5 * v for v in r.floats(c.dim, 1.0)])?,
-        token.upload_qmat(dev, head.cols, [qpart(head)])?,
+        if kq then big_kmat(
+            dev,
+            mut r,
+            vocab,
+            c.dim,
+            vocab,
+            [6],
+            [],
+        )? else token.upload_qmat(dev, head.cols, [qpart(head)])?,
     )?
     print("decoder-bench: {layers} layers, {planes} digit(s), position {pos}; built in {ms_f(time.mono_ns() - t0):.0} ms")
     x := r.floats(c.dim, 2.0)

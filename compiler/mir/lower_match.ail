@@ -91,12 +91,31 @@ fn Lower.lower_arm(mut self, body List[ast.Stmt], value bool, rty Ty) Val?
                 if tail_error(e)
                     continue
                 result = lower_expr(e, want) else Val(id: -2, ty: Ty.Unit)
+                if fails and result.id >= 0 and self.fallible_call(e)
+                    result = self.arm_pass_error(result)
                 continue
         lower_stmt(st)
     scopes.pop()
     if result.id == -2
         return none
     result
+
+## A failing call as an arm's value passes its error on (err.type.6) right after the
+## call, before the arms' merged value is copied or used: on failure that value is
+## not a list or struct (#2078).
+fn Lower.arm_pass_error(mut self, v Val) Val
+    failure := self.failure_flag()
+    leave := new_block()
+    good := new_block()
+    branch(failure, leave, [], good, [])
+    seal(leave)
+    seal(good)
+    cur = leave
+    self.text_to_fail()
+    defer_all_failing()
+    finish(return_of(self.zero_of(ret)))
+    cur = good
+    v
 
 ## End the current block with a branch to `yes` when pattern `p` matches
 ## scrutinee `s` (whose variant index is `tag`), else to `no`. False after a

@@ -149,7 +149,7 @@ pub fn generate(m mir.Module) codegen.Image
 
 ## `win` is set for the Windows target: `target()` is then 3 (ADR 0608).
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, win bool)
-    f := codegen.split_for_calls(codegen.split_edges(mir.hold_consts(f0)))
+    f := codegen.split_for_calls(codegen.split_edges(mir.hold_consts(f0, [])))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
     mut uses := [0 for _ in 0..f.vals.len()]
@@ -343,6 +343,12 @@ fn Gen.gpr(mut self, v int, scratch int) int
     if is_reg(l)
         return l
     if is_slot(l)
+        # Read right after the store of the same slot (nothing emitted since, no label bound): the register it was
+        # stored from has the value, so a move replaces the load (no store-to-load wait on the dispatch of a loop).
+        if self.a.st_end == self.a.here() and self.a.st_loc == l
+            if self.a.st_reg != scratch
+                self.a.mov_rr(scratch, self.a.st_reg)
+            return scratch
         self.a.mov_rm(scratch, self.slot(l))
         return scratch
     i := self.remat[v]
@@ -386,6 +392,9 @@ fn Gen.put_gpr(mut self, v int, r int)
     l := self.loc[v]
     if is_slot(l)
         self.a.mov_mr(self.slot(l), r)
+        self.a.st_end = self.a.here()
+        self.a.st_loc = l
+        self.a.st_reg = r
     elif is_reg(l)
         self.a.mov_rr(l, r)
 
@@ -953,8 +962,8 @@ fn Gen.compare(mut self, i mir.Inst) int
             self.a.alu_ri("cmp", r, k)
         return swapped(cc)
     # A spilled operand is compared from its slot (one operation with the
-    # jump when the other is in a register).
-    if is_slot(self.loc[y]) and not is_slot(self.loc[x])
+    # jump when the other is in a register; a load and the compare when both are spilled).
+    if is_slot(self.loc[y])
         self.a.alu_rm("cmp", self.gpr(x, S0), self.slot(self.loc[y]))
         return cc
     if is_slot(self.loc[x]) and is_reg(self.loc[y])
@@ -1064,7 +1073,7 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "vsplat" | "vpack" | "vlane" | "vhadd" | "vend" => vec_inst(i)
         "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" => vec_inst(i)
         "vfma" => vec_inst(i)
-        "vfcmp" | "vround" | "vshl" => vec_inst(i)
+        "vfcmp" | "vround" | "vshl" | "vsqrt" => vec_inst(i)
         "lpack" | "lext" | "lwiden" | "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum8" => self.lane_wide_inst(i)
         "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "lalu" | "ltbl" | "lload" | "lstore" | "lbcast16" => self.lane_alu_inst(i)
         "sqrt" | "floor" | "ceil" =>
@@ -1951,6 +1960,12 @@ fn Gen.bounds(mut self, i mir.Inst)
             self.a.jcc(CC_AE, self.stub(3, i.arg(0), i.arg(1), i.site, ""))
             self.stubs[self.stubs.len() - 1].undo = 4
             return
+    # A length held in a stack slot is compared from there (one instruction, not a load and a compare).
+    if is_slot(self.loc[i.arg(1)]) and self.imm32(i.arg(0)) == none
+        self.a.alu_rm("cmp", self.gpr(i.arg(0), S1), self.slot(self.loc[i.arg(1)]))
+        self.a.jcc(CC_AE, self.stub(3, i.arg(0), i.arg(1), i.site, ""))
+        self.stubs[self.stubs.len() - 1].undo = 4
+        return
     l := self.gpr(i.arg(1), S0)
     if k := self.imm32(i.arg(0))
         self.a.alu_ri("cmp", l, k)
