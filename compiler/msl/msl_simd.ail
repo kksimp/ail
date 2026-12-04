@@ -100,6 +100,24 @@ fn simd_mentions(text str, set Set[str]) bool
             return true
     false
 
+## Whether `stmts` leave their own loop with `break` (outside any loop inside them): a lane would stop its share early.
+fn simd_breaks(stmts List[ast.Stmt]) bool
+    for s in stmts
+        match s
+            Break(_, _) => return true
+            Eval(e) =>
+                match e
+                    If(branches, els, _, _) =>
+                        for br in branches
+                            if simd_breaks(br.body)
+                                return true
+                        if e2 := els
+                            if simd_breaks(e2)
+                                return true
+                    _ => continue
+            _ => continue
+    false
+
 ## Whether `stmts` assign to the name `x` anywhere.
 fn simd_assigns(x str, stmts List[ast.Stmt]) bool
     for s in stmts
@@ -244,6 +262,8 @@ fn simd_kernel(
     if (env.get("AIL_GPU_SIMD") else "") == "0"
         return none
     sh := simd_shape(body) else return none
+    if simd_breaks(sh.body)
+        return none
     ret := f.ret else return none
     mut em := new_em(var, types, decls)
     n := body.len()
