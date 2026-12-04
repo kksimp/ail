@@ -29,6 +29,9 @@ value like any other, so pushes, indexing, `mut` arguments and the runtime see n
 - **Moves:** `xs := s.xs` followed by `s.xs = []` copies instead of taking the list over (lower_steal.ail), since the
   binding is the struct's own words. The loop list reuse (ADR 0824) counts a read of a list's data word as an escape,
   so a list whose words were copied into a struct is not emptied and reused next iteration (reuse.ail).
+- **Loops and calls through a `ref`:** `for x in r.xs` copies the list first when the body stores a field or element
+  through any name, and a read-only argument `r.xs` on a path a local does not own is copied (ADR 1481), since a store
+  through another name would now rewrite the words the loop or the callee reads.
 - Generic, `std`, `unique` and packed structs keep the pointer; so do the elements of enum variants. The start-up
   image (Mac) computes such a constant at start-up, as for ADR 1481. `AIL_OPT_OFF=listinline` turns it off.
 
