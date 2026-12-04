@@ -297,6 +297,8 @@ fn Em.method_expr(mut self, recv ast.Expr, name str, args List[ast.Arg]) Ex
     if not bn.is_empty()
         if args.len() != 1
             return self.reject("the method `{name}` on bytes")
+        if name == "f16_le" or name == "bf16_le"
+            return self.half_read(bn, name, args)
         if not (name == "u8" or name == "u16_le" or name == "u32_le" or name == "i32_le" or name == "i64_le")
             return self.reject("the method `{name}` on bytes")
         at := self.expr(args[0].value)
@@ -632,6 +634,8 @@ pub fn kernel_decls(
     )
     if body.is_empty()
         return Kernel(ok: false, why: "the function has no body", source: "", params: [])
+    if k := simd_kernel(name, f, var, env, decls, body)
+        return k
     mut em := new_em(var, env, decls)
     em.fns = fns
     em.prefix = prefix
