@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The TLS server's certificate sets, tickets and TLS 1.2 (std.net.97-99, ADRs 1531-1533) against outside
+# The TLS server's certificate sets, tickets, TLS 1.2 and ACME challenge certificates (std.net.97-100, ADRs 1531-1534) against outside
 # clients: `openssl s_client` picks a certificate by SNI (exact, wildcard, default, RSA-PSS for a client that
 # accepts only that), resumes a session from a ticket with each TLS 1.3 suite, and speaks TLS 1.2 with each
-# ECDHE suite, both groups and both key kinds; `curl --tls-max 1.2` fetches a line. A listener that hasn't
+# ECDHE suite, both groups and both key kinds; an ACME TLS-ALPN-01 client gets the challenge certificate; `curl --tls-max 1.2` fetches a line. A listener that hasn't
 # called `allow_tls12` refuses TLS 1.2. Everything goes through a throwaway CA.
 # Needs OpenSSL 1.1.1 or newer (on macOS the Homebrew openssl@3 is used when installed).
 # Run from the repository root: tools/native-tls/server-more-check.sh
@@ -31,6 +31,11 @@ leaf() { # name kind san
 leaf a ec "DNS:a.test,DNS:localhost"
 leaf wild ec "DNS:*.b.test"
 leaf arsa rsa "DNS:a.test,DNS:localhost"
+# An ACME TLS-ALPN-01 challenge certificate for a.test (RFC 8737): self-signed, with the critical
+# acmeIdentifier extension holding a 32-byte key authorization digest.
+"$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout acme.key -out acme.pem \
+  -subj "/CN=acme" -days 7 -addext "subjectAltName=DNS:a.test" \
+  -addext "1.3.6.1.5.5.7.1.31=critical,DER:0420$(printf '%064d' 7)" 2>/dev/null
 cd - > /dev/null
 cat > "$tmp/srv.ail" <<'P'
 use std.env
@@ -43,7 +48,7 @@ fn pair(dir str, n str) net.TlsCert ! fs.IoError
 ## Answers each connection's first line with what the handshake agreed.
 fn main() !
     a := env.args()
-    certs := if a[2] == "rsa" then [pair(a[1], "arsa")?] else [pair(a[1], "a")?, pair(a[1], "wild")?, pair(a[1], "arsa")?]
+    certs := if a[2] == "rsa" then [pair(a[1], "arsa")?] else [pair(a[1], "a")?, pair(a[1], "acme")?, pair(a[1], "wild")?, pair(a[1], "arsa")?]
     l := net.listen_tls_certs("127.0.0.1:{a[0]}", certs, ["http/1.1"])?
     if a[3] == "tls12"
         l.allow_tls12(true)?
@@ -75,7 +80,7 @@ talk() { # port args...
   local port=$1; shift
   printf 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' |
     perl -e 'alarm shift; exec @ARGV' 10 "$openssl" s_client -connect "127.0.0.1:$port" -CAfile "$tmp/ca.pem" \
-      -verify_return_error -ign_eof "$@" 2>&1 || true
+      ${verify--verify_return_error} -ign_eof "$@" 2>&1 || true
 }
 expect() { # name pattern port args...
   local name=$1 pat=$2; shift 2
@@ -85,9 +90,9 @@ expect() { # name pattern port args...
 }
 # SNI (std.net.97).
 expect "sni exact" "sni=a.test" "$base" -servername a.test
-expect "sni wildcard" "subject=CN = wild" "$base" -servername x.b.test
-expect "sni default" "subject=CN = a$" "$base" -servername other.test
-expect "sni rsa-pss only" "Peer signature type: RSA-PSS" "$base" -servername a.test -sigalgs rsa_pss_rsae_sha256
+expect "sni wildcard" "subject=CN *= *wild" "$base" -servername x.b.test
+expect "sni default" "subject=CN *= *a$" "$base" -servername other.test
+expect "sni rsa-pss only" "Peer signature type: \(RSA-PSS\|rsa_pss_rsae_sha256\)" "$base" -servername a.test -sigalgs rsa_pss_rsae_sha256
 # Tickets (std.net.98), each TLS 1.3 suite.
 for cs in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
   rm -f "$tmp/sess.pem"
@@ -108,12 +113,22 @@ for cs in ECDHE-RSA-AES128-GCM-SHA256 ECDHE-RSA-AES256-GCM-SHA384 ECDHE-RSA-CHAC
   expect "1.2 $cs" "tls=1.2" $((base + 1)) -servername a.test -tls1_2 -cipher "$cs"
 done
 expect "1.2 rsa pkcs1" "tls=1.2" $((base + 1)) -servername a.test -tls1_2 -sigalgs RSA+SHA256
-expect "1.2 rsa pss" "Peer signature type: RSA-PSS" $((base + 1)) -servername a.test -tls1_2 -sigalgs rsa_pss_rsae_sha256
-expect "1.2 sni" "subject=CN = wild" "$base" -servername x.b.test -tls1_2
+expect "1.2 rsa pss" "Peer signature type: \(RSA-PSS\|rsa_pss_rsae_sha256\)" $((base + 1)) -servername a.test -tls1_2 -sigalgs rsa_pss_rsae_sha256
+expect "1.2 sni" "subject=CN *= *wild" "$base" -servername x.b.test -tls1_2
 expect "1.3 still preferred" "tls=1.3" "$base" -servername a.test
 expect "1.2 refused without allow_tls12" "alert protocol version" $((base + 2)) -servername a.test -tls1_2
 expect "1.2 ecdsa without P-256" "alert handshake failure" "$base" -servername a.test -tls1_2 -groups X25519
 expect "1.2 cbc refused" "alert handshake failure" "$base" -servername a.test -tls1_2 -cipher ECDHE-ECDSA-AES128-SHA256
+# ACME TLS-ALPN-01 (std.net.100): the challenge certificate goes only to `acme-tls/1` alone, by exact
+# name; it is self-signed, so these handshakes skip verification.
+verify=""
+expect "acme challenge" "subject=CN *= *acme" "$base" -servername a.test -alpn acme-tls/1
+expect "acme protocol" "ALPN protocol: acme-tls/1" "$base" -servername a.test -alpn acme-tls/1
+expect "acme over 1.2" "subject=CN *= *acme" "$base" -servername a.test -alpn acme-tls/1 -tls1_2
+expect "acme other name" "alert number 120\|no application protocol" "$base" -servername x.b.test -alpn acme-tls/1
+expect "acme not alone" "subject=CN *= *a$" "$base" -servername a.test -alpn acme-tls/1,http/1.1
+unset verify
+expect "acme not for others" "subject=CN *= *a$" "$base" -servername a.test
 if command -v curl > /dev/null; then
   out=$(curl -sS --max-time 10 --cacert "$tmp/ca.pem" --tls-max 1.2 "https://localhost:$base/" 2>&1 || true)
   echo "$out" | grep -q "tls=1.2" || fail "curl --tls-max 1.2" "$out"

@@ -40,7 +40,10 @@ X_NCXN := 29
 X_ALGOID := 30
 X_ALGOIDN := 31
 X_ERR := 32
-X_SIZE := 33
+## 1 when the certificate carries the acmeIdentifier extension of an ACME
+## TLS-ALPN-01 challenge (RFC 8737 section 3).
+X_ACME := 33
+X_SIZE := 34
 
 # Signature algorithms: PKCS#1 v1.5 with SHA-256/384/512 (1-3), PSS (4-6),
 # ECDSA (7-9). 0 is one AIL's TLS doesn't support.
@@ -360,6 +363,14 @@ fn x_extension(mut x List[int], p int, oa int, on int, critical bool, va int, vn
             x[X_NCXN] = e[2]
             i = e[3]
         return i == stop
+    if der_is(p, oa, on, "2b0601050507011f")
+        # id-pe-acmeIdentifier: an OCTET STRING of the 32-byte SHA-256 key
+        # authorization (RFC 8737 section 3).
+        a := der_expect(p, va, end, DER_OCTET_STRING)
+        if a.len() == 0 or a[3] != end or a[2] != 32
+            return false
+        x[X_ACME] = 1
+        return true
     if der_is(p, oa, on, "551d20") or der_is(p, oa, on, "551d24") or der_is(p, oa, on, "551d36")
         return true
     not critical

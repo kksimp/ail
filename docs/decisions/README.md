@@ -1263,3 +1263,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1531](1531-tls-certs-from-text-and-sni.md) | TLS certificates from text, SNI over many certificates, `set_certs` (std.net.97) *(delegated)* | Accepted | 2026-12-04 |
 | [1532](1532-tls-server-session-tickets.md) | Session tickets and resumption on the TLS server, `c.resumed()` (std.net.98) *(delegated)* | Accepted | 2026-12-04 |
 | [1533](1533-tls12-on-the-server.md) | TLS 1.2 on the TLS server: opt-in `allow_tls12`, ECDHE and AEAD only, `c.tls_version()` (std.net.99) *(delegated)* | Accepted | 2026-12-04 |
+| [1534](1534-tls-acme-challenge-certificates.md) | ACME TLS-ALPN-01 challenge certificates on the TLS server, picked by `acme-tls/1` and exact name (std.net.100) *(delegated)* | Accepted | 2026-12-04 |
