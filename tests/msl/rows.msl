@@ -1,4 +1,5 @@
 matvec_row40: offloaded
+// ail: 32 threads an item
 #pragma METAL fp contract(off)
 #include <metal_stdlib>
 using namespace metal;
@@ -9,9 +10,10 @@ inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_
 inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
 inline float simd_tree_f(float v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }
 kernel void matvec_row40(device float* _out [[buffer(0)]], device const float* bf [[buffer(1)]], device const float* x [[buffer(2)]], device const float* xs [[buffer(3)]], device const uchar* d [[buffer(4)]], constant long& m_boff [[buffer(5)]], constant long& m_cols [[buffer(6)]], constant long& m_group [[buffer(7)]], constant long& m_soff [[buffer(8)]], constant long& m_woff [[buffer(9)]], constant long& _n [[buffer(10)]], uint _g [[thread_position_in_grid]]) {
-    long r = long(_g);
+    long r = long(_g) / 32;
+    if (r >= _n) { return; }
     bool _wide = true;
-    if (r < _n) {
+    {
         long gpr = (m_cols / m_group);
         long wpg = (m_group / long(8));
         long at = (m_woff + (r * (m_cols / long(2))));
@@ -21,9 +23,10 @@ kernel void matvec_row40(device float* _out [[buffer(0)]], device const float* b
         float acc = 0.0f;
         _wide = (gpr) - (long(0)) >= 16;
     }
-    _wide = simd_all(_wide);
+    uint _sw = simd_sum(1u);
+    uint _sl = simd_prefix_exclusive_sum(1u);
     if (!_wide) {
-        if (r >= _n) { return; }
+        if (_sl != 0) { return; }
         long gpr = (m_cols / m_group);
         long wpg = (m_group / long(8));
         long at = (m_woff + (r * (m_cols / long(2))));
@@ -47,13 +50,7 @@ kernel void matvec_row40(device float* _out [[buffer(0)]], device const float* b
         _out[r] = acc;
         return;
     }
-    uint _sw = simd_sum(1u);
-    uint _sl = simd_prefix_exclusive_sum(1u);
-    long _sb = long(simd_min(_g));
-    long _cnt = min(long(_sw), _n - _sb);
-    float _mine = 0.0f;
-    for (long _j = 0; _j < _cnt; _j++) {
-        long r = _sb + _j;
+    {
         long gpr = (m_cols / m_group);
         long wpg = (m_group / long(8));
         long at = (m_woff + (r * (m_cols / long(2))));
@@ -83,10 +80,8 @@ kernel void matvec_row40(device float* _out [[buffer(0)]], device const float* b
             bat += long(2);
         }
         acc = simd_tree_f(acc, _sl, _sw);
-        if (long(_g) == r) { _mine = acc; }
+        if (_sl == 0) { _out[r] = acc; }
     }
-    if (r >= _n) { return; }
-    _out[r] = _mine;
 }
 // arg out _out float
 // arg in bf float

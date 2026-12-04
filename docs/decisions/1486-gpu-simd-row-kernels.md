@@ -55,6 +55,14 @@ than one thread a row at 151936 x 1536 (33.7 against 26.9 ms); this run has it 3
 rerun. The gap to mlx is the per-call overhead of the offload path (activations converted, synchronous wait) and 2-byte
 loads a lane; both are outside this decision.
 
+## Amendment 2026-12-04: one SIMD group a row
+
+The first form ran one thread an item and let each SIMD group take its 32 rows one after another. A product of 1536 rows
+was then 48 SIMD groups, too few to fill the GPU. The kernel's source now starts with the line
+`// ail: 32 threads an item`; the runtime (`gpu_lanes` in compiler/rt/native/gpu.ail) then dispatches 32 threads a row in
+thread groups of whole rows, and each SIMD group takes exactly one row. `w` is always 32, so the order no longer depends
+on the grid. A row shorter than 16 steps is added in order by lane 0.
+
 ## Rejected alternatives
 
 - **A contiguous block of the steps a lane** (`lo + l * B` .. `+B`), which keeps a lane on its own cache lines as the
@@ -62,6 +70,8 @@ loads a lane; both are outside this decision.
 - **A std function `math.sum_tree(n, |c| term)`** with the order in index space (the issue's ask): new surface, and the
   loop a program already writes would not speed up. Kept as a later option if kernels need a sum that is not a loop.
 - **Integer sums only:** leaves the float row kernels, the ones ail-llm uses, one thread a row.
+- **A Kernel field or lowering argument for the threads an item**, instead of the mark: needs edits in `msl.ail` and
+  `lower_gpu.ail` (another lane's files) for one number the runtime can read from the source it already holds.
 - **Several rows a SIMD group with the input hoisted across rows:** more registers and a layout choice per kernel; measure
   the simple form first.
 - **Choosing the form from the trip count at build:** trips are runtime values (struct fields), so the kernel picks with

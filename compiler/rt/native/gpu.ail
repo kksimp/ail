@@ -604,23 +604,35 @@ fn gpu_run(h int) int
         gpu_free(h)
     if ok then 1 else 0
 
-## Encodes the call `h` as one dispatch into the command buffer `cmd`.
+## Threads an item of the kernel source at `src`: 32 when its first line is the mark of the MSL emitter's SIMD-group
+## form (compiler/msl/msl_simd.ail, ADR 1486: one SIMD group a row), else 1. The kernel's `_n` and its result
+## stay `n` items; only the grid grows.
+fn gpu_lanes(src int) int
+    if str_at(src).starts_with("// ail: 32 threads an item\n")
+        return 32
+    1
+
+## Encodes the call `h` as one dispatch into the command buffer `cmd`. A thread group is at most `width` threads and,
+## for a kernel of several threads an item, a whole number of items, so a SIMD group never spans two items.
 fn gpu_encode(st int, cmd int, h int, pso int, width int)
-    n := load64(h + 8 * GC_N)
+    items := load64(h + 8 * GC_N)
+    lanes := gpu_lanes(load64(h + 8 * GC_SRC))
+    n := items * lanes
     argc := load64(h + 8 * GC_ARGC)
     enc := gpu_msg(st, cmd, "computeCommandEncoder", 0, 0, 0, 0)
     gpu_msg(st, enc, "setComputePipelineState:", pso, 0, 0, 0)
     tmp := mem_alloc(8 + 48)
     for k in 0..argc
         gpu_bind(st, enc, h, k, tmp)
-    store64(tmp, n)
+    store64(tmp, items)
     gpu_msg(st, enc, "setBytes:length:atIndex:", tmp, 8, argc, 0)
     grid := tmp + 8
     store64(grid, n)
     store64(grid + 8, 1)
     store64(grid + 16, 1)
     group := tmp + 32
-    store64(group, if width < n then width else n)
+    wide := width / lanes * lanes
+    store64(group, if wide < n then wide else n)
     store64(group + 8, 1)
     store64(group + 16, 1)
     gpu_msg(st, enc, "dispatchThreads:threadsPerThreadgroup:", grid, group, 0, 0)
