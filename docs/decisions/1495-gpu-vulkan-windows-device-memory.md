@@ -5,7 +5,7 @@
 - **Decided by:** the designer asked for AMD GPUs on Windows (2026-12-04); the route and the rest AI (delegated, ADR 0076)
 - **Topic:** GPU
 - **Spec rules:** std.gpu.59 ([std-gpu.md](../spec/std-gpu.md))
-- **Extends:** [ADR 1354](1354-gpu-vulkan-spirv-linux.md); uses ADR 1494 (`|` in an `extern c` library); kksimp/ail#2166 parts 1 and 2
+- **Extends:** [ADR 1354](1354-gpu-vulkan-spirv-linux.md); uses [ADR 1494](1494-gpu-cuda-host-ptx.md) (`|` in an `extern c` library); kksimp/ail#2166 parts 1 and 2
 
 ## Context
 
