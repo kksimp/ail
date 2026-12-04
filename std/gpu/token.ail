@@ -1536,6 +1536,35 @@ fn Prefiller.fprod(
             obase,
             offs,
         )
+    # issue 2144: `AIL_GPU_GEMM_SG="RT BK"` takes `gemm_u4sg` for 3 to 8 tokens (for measuring)
+    sgk := (env.get("AIL_GPU_GEMM_SG") else "").split(" ")
+    if sgk.len() == 2 and ntok <= 8
+        rt := sgk[0].to_int() else 16
+        bk := sgk[1].to_int() else 32
+        if m.cols % bk == 0
+            key := "gemmsg {rt} {bk}"
+            if not self.pipes.contains(key)
+                self.pipes[key] = quant.gemm_sg_pipeline(self.dec.dev, rt, bk)?
+            return quant.gemm_sg_job(
+                self.pipes[key],
+                m.w,
+                m.sc,
+                m.bi,
+                x,
+                m.bias,
+                out,
+                rows,
+                m.cols,
+                ntok,
+                c.group,
+                c.sfmt,
+                m.has_bias,
+                rt,
+                bk,
+                ostride,
+                obase,
+                offs,
+            )
     bt := gemm_tile(ntok)
     if bt == 8 and m.cols % 128 == 0 and (env.get("AIL_GPU_GEMM_SMALL") else "") != "0"
         # a few tokens: tiles of 32 rows by 128 columns a step

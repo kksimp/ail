@@ -316,3 +316,98 @@ kernel void gemv_u4t(
         }
     }
 }
+
+// The product of a few tokens with no barrier between SIMD groups (issue 2144): each SIMD group makes `MS_RT` rows (16 or 32) of
+// up to 8 tokens alone. A step of `MS_BK` columns (32 or 64): its lanes dequantise the rows' weights (a lane a part of a row, 8 or
+// 16 bytes) and load the tokens' activations into the SIMD group's own slice of threadgroup memory, then multiply 8 x 8 blocks with
+// SIMD-group matrices; only `simdgroup_barrier` orders a slice. Buffers and constants as `MF_NAME` (`ntok` at most 8); a
+// threadgroup is 4 SIMD groups.
+#ifndef MS_RT
+#define MS_RT 16
+#endif
+#ifndef MS_BK
+#define MS_BK 32
+#endif
+#define MS_LD (MS_BK + 8)
+// lanes a row and bytes a lane loads each step
+#define MS_LPR (32 / MS_RT)
+#define MS_WB (MS_BK / 2 / MS_LPR)
+kernel void gemm_u4sg(
+    device const uchar *w [[buffer(0)]],
+    device const ushort *sc [[buffer(1)]],
+    device const ushort *bi [[buffer(2)]],
+    device const float *x [[buffer(3)]],
+    device const float *bias [[buffer(4)]],
+    device float *out [[buffer(5)]],
+    constant int &rows [[buffer(6)]],
+    constant int &cols [[buffer(7)]],
+    constant int &ntok [[buffer(8)]],
+    constant int &group [[buffer(9)]],
+    constant int &sfmt [[buffer(10)]],
+    constant int &hasb [[buffer(11)]],
+    constant int &ostride [[buffer(12)]],
+    constant int &obase [[buffer(13)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup half wsm[4][MS_RT * MS_LD];
+    threadgroup float xsm[4][8 * MS_LD];
+    threadgroup float csm[4][8 * MS_RT];
+    threadgroup half *ws = wsm[sg];
+    threadgroup float *xs = xsm[sg];
+    int r0 = (int(tg) * 4 + int(sg)) * MS_RT;
+    if (r0 >= rows) return;
+    int groups = cols / group;
+    int rb = cols / 2;
+    int lr = int(lane) / MS_LPR;
+    int lb = (int(lane) % MS_LPR) * MS_WB;
+    bool row_in = r0 + lr < rows;
+    int row = row_in ? r0 + lr : rows - 1;
+    device const uchar *wp = w + ulong(row) * ulong(rb) + ulong(lb);
+    // activations: token `lane / 4`, columns `(lane % 4) * MS_BK / 4 ..` of the step
+    int xt = int(lane) / 4;
+    int xc = (int(lane) % 4) * (MS_BK / 4);
+    bool tok_in = xt < ntok;
+    device const float *xp = x + ulong(tok_in ? xt : 0) * ulong(cols) + ulong(xc);
+    simdgroup_float8x8 acc[MS_RT / 8];
+    for (int j = 0; j < MS_RT / 8; j++) acc[j] = simdgroup_float8x8(0.0f);
+    for (int k0 = 0; k0 < cols; k0 += MS_BK) {
+        uint wv[MS_WB / 4];
+        for (int k = 0; k < MS_WB / 4; k++) wv[k] = ((device const uint *)(wp + k0 / 2))[k];
+        float4 xv[MS_BK / 16];
+        for (int k = 0; k < MS_BK / 16; k++) xv[k] = tok_in ? ((device const float4 *)(xp + k0))[k] : float4(0.0f);
+        int g = (k0 + 2 * lb) / group;
+        float s = row_in ? mf_scale(sc[row * groups + g], sfmt) : 0.0f;
+        float b = row_in ? mf_scale(bi[row * groups + g], sfmt) : 0.0f;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup half *wr = ws + lr * MS_LD + 2 * lb;
+        for (int k = 0; k < MS_WB / 4; k++) {
+            uint wd = wv[k];
+            for (int j = 0; j < 4; j++) {
+                uint byte = (wd >> (8 * j)) & 0xFFu;
+                wr[8 * k + 2 * j] = half(fma(s, float(byte & 15u), b));
+                wr[8 * k + 2 * j + 1] = half(fma(s, float(byte >> 4), b));
+            }
+        }
+        for (int k = 0; k < MS_BK / 16; k++) *(threadgroup float4 *)(xs + xt * MS_LD + xc + 4 * k) = xv[k];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int kk = 0; kk < MS_BK; kk += 8) {
+            simdgroup_float8x8 a;
+            simdgroup_load(a, xs + kk, MS_LD);
+            for (int j = 0; j < MS_RT / 8; j++) {
+                simdgroup_half8x8 bm;
+                simdgroup_load(bm, ws + 8 * j * MS_LD + kk, MS_LD, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[j], a, bm, acc[j]);
+            }
+        }
+    }
+    threadgroup float *cs = csm[sg];
+    for (int j = 0; j < MS_RT / 8; j++) simdgroup_store(acc[j], cs + 8 * j, MS_RT);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = int(lane); e < 8 * MS_RT; e += 32) {
+        int t = e / MS_RT;
+        int r = r0 + e % MS_RT;
+        if (t < ntok && r < rows)
+            out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
+    }
+}

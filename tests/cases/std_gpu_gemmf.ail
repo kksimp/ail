@@ -173,6 +173,37 @@ fn main() ! gpu.GpuError
             for i in 0..n8 * rows
                 ok := (gt[i] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
                 assert(ok, "std.gpu.55: shape {shape} small batch rps {rps} element {i}")
+        # issue 2144: the product with no barrier between SIMD groups (half-precision weights: the looser bound)
+        for sh in [[16, 32], [32, 32], [16, 64], [32, 64]]
+            if cols % sh[1] == 0
+                ps := quant.gemm_sg_pipeline(dev, sh[0], sh[1])?
+                dev.run_all([quant.gemm_sg_job(
+                    ps,
+                    w,
+                    sc,
+                    bi,
+                    x,
+                    bias,
+                    out,
+                    rows,
+                    cols,
+                    n8,
+                    group,
+                    0,
+                    true,
+                    sh[0],
+                    sh[1],
+                    rows,
+                    0,
+                    [],
+                )])?
+                gs := out.read_f32(n8 * rows)
+                for i in 0..n8 * rows
+                    ok := (gs[i] - want[i]).abs() <= 0.001 * mag[i] + 0.000001
+                    assert(
+                        ok,
+                        "std.gpu.55: shape {shape} sg {sh} element {i}: {gs[i]}, want {want[i]}",
+                    )
         # rows from 32 and tokens from 1, bound at offsets: rows 32 .. 32 + 16 of token 1 onwards
         if rows >= 48 and ntok >= 2
             p := quant.gemm_f_pipeline(dev, 8, false, false)?
