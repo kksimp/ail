@@ -1264,3 +1264,9 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1490](1490-lane-min-max-abs-i32-lists.md) | Lane `min`, `max` and `abs`, and `List[i32]` lane loads and stores (std.lane.18, std.lane.19) *(delegated)* | Accepted | 2026-12-03 |
 | [1491](1491-gpu-attention-split.md) | The decode step's attention split over threadgroups from position 640 (std.gpu.50) *(delegated)* | Accepted | 2026-12-04 |
 | [1530](1530-conn-send-file.md) | `Conn.send_file`: zero-copy file sends on a connection (std.net.96) *(delegated)* | Accepted | 2026-12-04 |
+| [1531](1531-tls-certs-from-text-and-sni.md) | TLS certificates from text, SNI over many certificates, `set_certs` (std.net.97) *(delegated)* | Accepted | 2026-12-04 |
+| [1532](1532-tls-server-session-tickets.md) | Session tickets and resumption on the TLS server, `c.resumed()` (std.net.98) *(delegated)* | Accepted | 2026-12-04 |
+| [1533](1533-tls12-on-the-server.md) | TLS 1.2 on the TLS server: opt-in `allow_tls12`, ECDHE and AEAD only, `c.tls_version()` (std.net.99) *(delegated)* | Accepted | 2026-12-04 |
+| [1534](1534-tls-acme-challenge-certificates.md) | ACME TLS-ALPN-01 challenge certificates on the TLS server, picked by `acme-tls/1` and exact name (std.net.100) *(delegated)* | Accepted | 2026-12-04 |
+| [1535](1535-tls-ocsp-stapling.md) | OCSP stapling on the TLS server: `l.set_ocsp(i, response)`, checked against the certificate, TLS 1.3 and 1.2 (std.net.101) *(delegated)* | Accepted | 2026-12-04 |
+| [1536](1536-tls-client-certificates.md) | Client certificates on the TLS server (mTLS): `l.verify_clients(roots, required)`, `c.client_cert()`, `c.client_name()`, no resumption (std.net.102) *(delegated)* | Accepted | 2026-12-04 |

@@ -9,19 +9,33 @@ NET_METHODS := [
     ["Server", "accept", "addr", "close", "shutdown"],
     ["Request", "stop"],
     ["Exchange", "hijack", "respond", "respond_bytes"],
-    ["Listener", "accept", "addr", "close"],
+    [
+        "Listener",
+        "accept",
+        "addr",
+        "allow_tls12",
+        "close",
+        "set_certs",
+        "set_ocsp",
+        "verify_clients",
+    ],
     ["Body", "close", "read_bytes"],
     [
         "Conn",
         "alpn",
+        "client_cert",
+        "client_name",
         "close",
         "peer",
         "read",
         "read_bytes",
         "read_line",
         "send_file",
+        "resumed",
+        "server_name",
         "set_timeout",
         "start_tls",
+        "tls_version",
         "write",
         "write_bytes",
     ],
@@ -65,7 +79,32 @@ fn Checker.net_method(
         ret = self.net_fails(std_named("net.Conn"))
     elif key == "Exchange.hijack"
         ret = self.net_fails(std_named("net.Conn"))
-    elif n == "addr" or n == "peer" or n == "alpn"
+    elif key == "Listener.allow_tls12"
+        # std.net.99 (ADR 1533)
+        params = [Ty.Bool]
+        ret = self.net_fails(Ty.Unit)
+    elif key == "Conn.tls_version"
+        ret = Ty.Str
+    elif key == "Conn.resumed"
+        # std.net.98 (ADR 1532)
+        ret = Ty.Bool
+    elif key == "Listener.verify_clients"
+        # std.net.102 (ADR 1536)
+        params = [Ty.Str, Ty.Bool]
+        ret = self.net_fails(Ty.Unit)
+    elif key == "Conn.client_cert"
+        ret = Ty.Bytes
+    elif key == "Conn.client_name"
+        ret = Ty.Str
+    elif key == "Listener.set_ocsp"
+        # std.net.101 (ADR 1535)
+        params = [Ty.Int, Ty.Bytes]
+        ret = self.net_fails(Ty.Unit)
+    elif key == "Listener.set_certs"
+        # std.net.97 (ADR 1531)
+        params = [Ty.ListOf(std_named("net.TlsCert"))]
+        ret = self.net_fails(Ty.Unit)
+    elif n == "addr" or n == "peer" or n == "alpn" or n == "server_name"
         ret = Ty.Str
     elif key == "Udp.send_to"
         # std.net.74 (ADR 1239)

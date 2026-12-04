@@ -2238,10 +2238,14 @@ client's choice among TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and
 TLS_AES_256_GCM_SHA384, X25519 key exchange (with a HelloRetryRequest when the
 client offered X25519 without a key share), and CertificateVerify by
 ECDSA P-256 with SHA-256 (deterministic nonces, RFC 6979) or RSASSA-PSS with
-SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older, none
-of these suites, no X25519 or none of these signature schemes gets an alert
-and is dropped. There is no session resumption, no early data and no client
-certificate. The signing code is AIL's own and unaudited; its private-key
+SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older (on a listener that hasn't allowed
+TLS 1.2), none of these suites, no X25519 or none of these signature schemes gets an alert
+and is dropped. A listener may hold several certificates, picked by the name
+the client asks for (`std.net.97`), and resumes sessions from its own
+tickets (`std.net.98`), may allow TLS 1.2 (`std.net.99`), answers ACME TLS-ALPN-01
+challenges (`std.net.100`), staples OCSP responses (`std.net.101`), and
+may ask clients for certificates (`std.net.102`). There is no
+early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
 operations do not branch on the key. *(ADR 1237)*
 
 **std.net.48** — `use std.net.http` gives `http.serve_tls(addr str, cert str,
@@ -2279,6 +2283,101 @@ fn main() ! net.NetError
     print("agreed on `{c.alpn()}`")
     line := c.read_line()? else "none"
     c.write("echo {line}\n")?
+    c.close()
+```
+
+**std.net.97** — Certificates from text, one listener for many names. `listen_tls_certs(addr str, certs List[TlsCert], protocols List[str]) Listener ! NetError` is `listen_tls_alpn` (`std.net.49`) with any number of certificates, where `struct TlsCert { cert str, key str }` holds a certificate chain and its private key as PEM text, of the kinds `std.net.46` takes. Each handshake answers with one pair, picked by the host name the client sent in its `server_name` extension (SNI, RFC 6066), compared without case and without a final dot:
+
+1. the first pair whose certificate lists that exact name among its DNS subject alternative names;
+2. else the first whose wildcard name (`*.example.com`) covers it, which matches one label only;
+3. else the first pair in the list, which is also the answer to a client that sent no name.
+
+At each of these steps a pair whose key makes a signature the client accepts comes before one that doesn't, so an ECDSA and an RSA certificate for the same names serve clients of both kinds. A name of more than 255 bytes, or with a byte that isn't printable ASCII, is refused with the alert `illegal_parameter`. `l.set_certs(certs List[TlsCert]) ! NetError` replaces the listener's pairs: handshakes that start afterwards use the new list, and those under way finish with the pairs they began with, so certificates can be renewed without closing the listener. It loads every pair before changing anything, so a pair that fails leaves the old list in place. `c.server_name() str` on a `Conn` from a TLS listener is the name the client asked for, in lower case, or `""` when it sent none or the connection is not a server's TLS connection. An empty `certs` fails with kind `bad_request`; a pair that can't be used fails with kind `tls`, naming it as `certs[I].cert` or `certs[I].key` with the causes of `std.net.46`. `listen_tls_certs` reads no files, so it has the effects of `listen` (`std.net.14`); `listen_tls`, `listen_tls_alpn` and `serve_tls` keep one pair and read it from files. *(ADR 1531)*
+
+```ail norun rules=std.net.97
+use std.fs
+use std.net
+
+fn pair(name str) net.TlsCert ! fs.IoError
+    net.TlsCert(cert: fs.read_text("{name}.pem")?, key: fs.read_text("{name}.key")?)
+
+fn main() !
+    certs := [pair("example.com")?, pair("wildcard.example.net")?]
+    l := net.listen_tls_certs("0.0.0.0:8443", certs, ["http/1.1"])?
+    c := l.accept()?
+    print("the client asked for `{c.server_name()}`")
+    # Later, after a renewal:
+    l.set_certs([pair("example.com")?, pair("wildcard.example.net")?])?
+```
+
+**std.net.98** — Session resumption on the TLS server (RFC 8446 section 2.2). After each full handshake a TLS listener sends the client one session ticket: the session's suite, its pre-shared key, its server name and the time it was issued, sealed with AES-256-GCM under the listener's ticket key. A client that offers the ticket back (`pre_shared_key` with `psk_dhe_ke`) gets a resumed handshake: no Certificate and no CertificateVerify, and a fresh X25519 exchange, so a stolen ticket key does not expose past sessions' traffic. The server keeps no session cache. A ticket is accepted only on the first ClientHello (not after a HelloRetryRequest), for up to 7200 seconds after it was issued, for the same cipher suite and the same server name; otherwise the handshake is a full one, as it is for a client that offers no ticket. A ticket whose binder doesn't verify fails the handshake with the alert `decrypt_error`. Early data (0-RTT) is never accepted. The ticket key is 32 random bytes made when the listener opens, kept by `set_certs` (`std.net.97`), and never leaves the process, so tickets from one process are not accepted by another. `c.resumed() bool` on a `Conn` from a TLS listener says whether its handshake resumed a session; it is `false` on any other connection. The client side is `std.tls.5`. *(ADR 1532)*
+
+```ail norun rules=std.net.98
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:8443", "cert.pem", "key.pem")?
+    while true
+        c := l.accept()?
+        how := if c.resumed() then "resumed" else "full"
+        print("{c.peer()}: {how} handshake")
+        c.close()
+```
+
+**std.net.99** — TLS 1.2 on a TLS listener, for clients that don't speak TLS 1.3. `l.allow_tls12(on bool) ! NetError` on a `Listener` from `listen_tls`, `listen_tls_alpn` or `listen_tls_certs` lets handshakes that start afterwards use TLS 1.2 (RFC 5246) when the client offers no TLS 1.3; it fails with kind `bad_request` on a listener without TLS. Off by default, so a listener speaks TLS 1.3 only (`std.net.47`) until a program asks. The TLS 1.2 handshake takes only ephemeral ECDH, over X25519 or else secp256r1, with an AEAD: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `..._AES_256_GCM_SHA384` and `..._CHACHA20_POLY1305_SHA256` for an ECDSA key, and the same three `TLS_ECDHE_RSA_...` suites for an RSA key, in the client's order of preference. The ServerKeyExchange is signed with ECDSA P-256 and SHA-256, or for RSA with RSA-PSS when the client offers it and else PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512; the certificate is picked as in `std.net.97`. The extended master secret (RFC 7627) is used when the client offers it, `renegotiation_info` (RFC 5746) is answered, and the server random carries the TLS 1.3 downgrade marker (RFC 8446 section 4.1.3). A client offering only TLS 1.1 or older, none of these suites or groups, or no `signature_algorithms` gets an alert and is dropped. There is no static RSA key exchange, no CBC suite, no renegotiation (a request for it ends the connection), no session resumption and no client certificate. `c.tls_version() str` is `"1.3"` or `"1.2"` on a TLS connection and `""` on any other. *(ADR 1533)*
+
+```ail norun rules=std.net.99
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:8443", "cert.pem", "key.pem")?
+    l.allow_tls12(true)?
+    c := l.accept()?
+    print("TLS {c.tls_version()}")
+    c.close()
+```
+
+**std.net.100** — ACME TLS-ALPN-01 challenge certificates (RFC 8737). A pair in a TLS listener's certificates (`std.net.97`) whose certificate carries the critical `acmeIdentifier` extension (OID 1.3.6.1.5.5.7.1.31, a 32-byte digest) is a challenge pair. A handshake whose ALPN list is `acme-tls/1` alone gets the challenge pair whose DNS names include the requested server name exactly (no wildcard), agrees `acme-tls/1` whatever the listener's own protocols are, and is never resumed from a ticket; with no such pair it gets the `no_application_protocol` alert. Every other handshake picks from the other pairs as `std.net.97` says, and gets a challenge pair only when the set holds nothing else. A program answering a challenge adds the pair with `l.set_certs` and removes it the same way once the certificate authority has validated. AIL's TLS client refuses a challenge certificate from a server, with kind `tls`. *(ADR 1534)*
+
+```ail norun rules=std.net.100
+use std.fs
+use std.net
+
+fn main() !
+    site := net.TlsCert(cert: fs.read_text("site.pem")?, key: fs.read_text("site.key")?)
+    challenge := net.TlsCert(cert: fs.read_text("acme.pem")?, key: fs.read_text("acme.key")?)
+    l := net.listen_tls_certs("0.0.0.0:443", [site], ["h2", "http/1.1"])?
+    l.set_certs([site, challenge])?
+    c := l.accept()?
+    print("{c.server_name()} {c.alpn()}")
+    c.close()
+```
+
+**std.net.101** — OCSP stapling (RFC 6066 section 8, RFC 8446 section 4.4.2.1). `l.set_ocsp(i int, response bytes) ! NetError` gives the pair `certs[i]` of a TLS listener's certificates (`std.net.97`) a DER OCSP response (RFC 6960), which handshakes that start afterwards send to a client that asks for one with `status_request`: in the leaf's certificate entry over TLS 1.3, in a CertificateStatus message over TLS 1.2 (`std.net.99`). Clients that don't ask get nothing extra. Empty `response` stops stapling. It fails with kind `bad_request` when the listener has no TLS or no `certs[i]`, or when the response is not a successful basic response with a good status for that certificate's serial number, is not yet valid, or is past its `nextUpdate`, more than 1 MiB, or can't be parsed; the message says which. Its signature is not checked: the client does that. `set_certs` replaces the pairs, and with them their responses. A program fetches a fresh response before `nextUpdate` and sets it again. *(ADR 1535)*
+
+```ail norun rules=std.net.101
+use std.fs
+use std.net
+
+fn main() !
+    site := net.TlsCert(cert: fs.read_text("site.pem")?, key: fs.read_text("site.key")?)
+    l := net.listen_tls_certs("0.0.0.0:443", [site], ["h2", "http/1.1"])?
+    l.set_ocsp(0, fs.read_bytes("site.ocsp")?)?
+    c := l.accept()?
+    c.close()
+```
+
+**std.net.102** — Client certificates on a TLS listener (mutual TLS). `l.verify_clients(roots str, required bool) ! NetError` makes handshakes that start afterwards ask the client for a certificate (CertificateRequest, RFC 8446 section 4.3.2, RFC 5246 section 7.4.4) and check the one it sends against `roots`, PEM text of the certificates trusted for clients: a chain to one of them, the dates, digital-signature key usage, the client-auth (or any) extended key usage and name constraints as in `std.net.5`, and the client's CertificateVerify signature (ECDSA P-256 or P-384, RSA-PSS, and over TLS 1.2 also RSA PKCS#1 v1.5). A bad certificate ends the handshake with `bad_certificate`; a client that sends none is refused when `required` (`certificate_required`, or `handshake_failure` over TLS 1.2) and let in without one otherwise. Empty `roots` stop asking. It fails with kind `bad_request` when the listener has no TLS or `roots` hold no certificate. On a server's TLS connection `c.client_cert() bytes` is the DER certificate the client presented and `c.client_name() str` the common name of its subject, empty when it presented none. A listener that asks for client certificates issues no session tickets and resumes no sessions (`std.net.98`), so every connection presents its certificate. `set_certs`, `set_ocsp` and `allow_tls12` keep the setting. *(ADR 1536)*
+
+```ail norun rules=std.net.102
+use std.fs
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:8443", "cert.pem", "key.pem")?
+    l.verify_clients(fs.read_text("clients-ca.pem")?, true)?
+    c := l.accept()?
+    print("hello {c.client_name()}")
     c.close()
 ```
 
