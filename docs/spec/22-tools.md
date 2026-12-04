@@ -225,6 +225,18 @@ about the same symbol. This holds for `--refs` with or without `DIR`.
 **api.pkg.4** — The single-file forms and their JSON are unchanged (api.out.1,
 api.refs.1). `refs` always names the file each position is in.
 
+## Formatter
+
+**tool.fmt.1** — `ail fmt` keeps the line ending a file uses: when its first line ends in CRLF, the canonical text is
+checked and written with CRLF on every line. `--stdout` prints LF, and a `--check` diff compares the texts with CRLF
+read as LF. *(ADR 1513)*
+
+```ail fragment norun rules=tool.fmt.1
+# A file checked out with CRLF (Git core.autocrlf=true) passes `ail fmt --check` when its layout is canonical.
+fn main()
+    print("canonical")
+```
+
 ## Fixes
 
 **fix.edit.1** — A fix is a titled list of edits to the source, each replacing
