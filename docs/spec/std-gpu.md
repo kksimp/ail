@@ -30,7 +30,9 @@ shared memory, zeroed, that the CPU and GPU both see; a non-positive size is a
 **std.gpu.4** — `Device.pipeline(source, entry) Pipeline ! GpuError` compiles
 the MSL `source` and makes a pipeline of its kernel `entry`. A compile error,
 or a missing kernel, is a `GpuError` that starts `std.gpu.4` and carries the
-Metal compiler's text. `p.release()` frees it. *(ADR 1319)*
+Metal compiler's text. `p.release()` frees it. A source the device already
+compiled is not compiled again: its library is kept for the device's life, so
+the pipelines of one source cost one compile. *(ADR 1319)*
 
 **std.gpu.5** — `Device.run(p, bufs, consts, n) ! GpuError` runs `p` over `n`
 threads and waits for it to finish. `bufs` are bound to buffer indices
