@@ -350,6 +350,9 @@ fn gpu_contents(st int, buf int) int
 
 ## Releases a buffer made by `gpu_buffer`.
 fn gpu_release_buf(st int, buf int)
+    if target() != 2 and gcu_on(st)
+        gcu_release_buf(st, buf)
+        return
     if target() != 2
         vk := load64(st + 8 * GS_DEV)
         dev := load64(vk + 8 * GVK_DEV)
@@ -660,7 +663,7 @@ fn gvk_commit_wait(st int, cmd int) int
 ## A new command buffer: Metal's `commandBuffer`, or a begun Vulkan one (0 when the device refuses).
 fn gpu_cmd(st int) int
     if target() != 2
-        return gvk_cmd(st)
+        return if gcu_on(st) then gcu_cmd(st) else gvk_cmd(st)
     gpu_msg(st, load64(st + 8 * GS_QUEUE), "commandBuffer", 0, 0, 0, 0)
 
 ## Commits the command buffer and waits for it: 1 when it ran, 0 when it failed (or was never made).
@@ -668,7 +671,7 @@ fn gpu_commit_wait(st int, cmd int) int
     if cmd == 0
         return 0
     if target() != 2
-        return gvk_commit_wait(st, cmd)
+        return if gcu_on(st) then gcu_commit_wait(st, cmd) else gvk_commit_wait(st, cmd)
     gpu_msg(st, cmd, "commit", 0, 0, 0, 0)
     gpu_msg(st, cmd, "waitUntilCompleted", 0, 0, 0, 0)
     if gpu_msg(st, cmd, "status", 0, 0, 0, 0) == 4 then 1 else 0
