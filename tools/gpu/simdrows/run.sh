@@ -2,13 +2,40 @@
 # Offloaded row kernels, one thread a row against a SIMD group a row (ADR 1486), on this Mac's GPU, and mlx's f16 matrix
 # times vector at the same shapes when mlx is installed. From the repository root: tools/gpu/simdrows/run.sh
 # "rows off the SIMD order" must be 0 in the SIMD build; in the one-thread build it counts rows whose in-order sum differs.
+# `AIL_GPU_SIMD` is a build-cache key, so the two builds are two binaries.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
-export AIL_GPU_MIN=1
-echo "== one thread a row (AIL_GPU_SIMD=0)"
-AIL_GPU_SIMD=0 AIL_ACCEL=marked ./ail run tools/gpu/simdrows/bench.ail
-echo "== a SIMD group a row"
-AIL_ACCEL=marked ./ail run tools/gpu/simdrows/bench.ail
+export AIL_GPU_MIN=1 AIL_PAR_LOG=1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+echo "== the emitted kernels through the Metal compiler (xcrun metal)"
+./ail run compiler gpu-msl tests/msl/simd.ail > "$tmp/simd.txt"
+python3 - "$tmp/simd.txt" "$tmp" <<'PY'
+import re, sys
+name, body = None, []
+def flush():
+    if name and body:
+        open(f"{sys.argv[2]}/{name}.metal", "w").write("\n".join(body) + "\n")
+for line in open(sys.argv[1]):
+    line = line.rstrip("\n")
+    m = re.match(r"^(\w+): (not )?offloaded", line)
+    if m:
+        flush(); name, body = (m.group(1) if not m.group(2) else None), []; continue
+    if not line.startswith("// arg"):
+        body.append(line)
+flush()
+PY
+for f in "$tmp"/*.metal; do
+    if xcrun -sdk macosx metal -c "$f" -o "${f%.metal}.air" 2> "$tmp/err.txt"; then echo "compiled $(basename "$f")"
+    else echo "METAL ERROR $(basename "$f")"; cat "$tmp/err.txt"; fi
+done
+for side in one simd; do
+    if [ $side = one ]; then echo "== one thread a row (AIL_GPU_SIMD=0)"; export AIL_GPU_SIMD=0
+    else echo "== a SIMD group a row"; unset AIL_GPU_SIMD; fi
+    AIL_ACCEL=marked ./ail run tools/gpu/simdrows/bench.ail 2> "$tmp/log.txt"
+    echo "offload decisions:"; sed -e 's/.*-> //' "$tmp/log.txt" | sort | uniq -c
+    grep -v ' -> ' "$tmp/log.txt" | head -20
+done
 echo "== mlx f16 matrix times vector"
 python3 - <<'PY' || echo "mlx not available"
 import time, mlx.core as mx
