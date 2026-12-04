@@ -1,6 +1,7 @@
 ## The expected type at the end of an unfinished program (ADR 1472, level 4): the
 ## checker's own answer for a `uhwhatnow?` hole (expr.hole.3) put where the next
 ## value goes, and what in scope fits there, best first.
+use ast
 use check
 use load
 use syntax
@@ -56,45 +57,81 @@ pub fn Guide.expected(mut self, text str, std str) Expected
     hole_col := lines[cursor - 1].chars().len() + 1
     # Close the brackets the last statement leaves open, innermost first.
     lexed := syntax.lex("{before}\n")
-    mut stack := List[str]()
+    mut stack := List[syntax.Token]()
     for t in lexed.tokens
         if t.pos.line > cursor
             break
         match t.tok
             Sym(s) =>
                 if s == "(" or s == "[" or s == "\{"
-                    stack.push(s)
+                    stack.push(t)
                 elif (s == ")" or s == "]" or s == "}") and stack.len() > 0
                     stack.pop()
             _ => continue
-    mut closers := ""
-    mut k := stack.len() - 1
-    while k >= 0
-        closers = "{closers}{closer(stack[k])}"
-        k -= 1
-    body := "{before}{HOLE}{closers}\n"
-    open := open_blocks(body, self.follow(body))
-    if open.unfinished != ""
-        return unknown_expected(partial)
-    mut over := Map[str, str]()
-    over[PREFIX_PATH] = "{body}{open.close_value}"
-    loaded := load.load_with(PREFIX_PATH, std, over) else return unknown_expected(partial)
-    if loaded.diags.len() > 0
-        return unknown_expected(partial)
-    for d in check.analyze_effects(loaded.program, [], false).report.diags
-        if d.rule != HOLE_RULE
-            continue
-        at := load.locate(loaded.program.files, d.pos)
-        if at.0 != PREFIX_PATH or at.1.line != cursor or at.1.col != hole_col
-            continue
-        return read_hole(d, partial)
+    # A call closed right after the hole may be short of arguments, and the checker
+    # types no argument of a call with the wrong count (expr.call.1): `todo` fills the
+    # missing ones, and the text is checked again.
+    mut fill := [0 for _ in stack]
+    for _ in 0..3
+        mut closers := ""
+        mut k := stack.len() - 1
+        while k >= 0
+            closers = "{closers}{", todo".repeat(fill[k])}{closer(stack[k].tok)}"
+            k -= 1
+        body := "{before}{HOLE}{closers}\n"
+        open := open_blocks(body, self.follow(body))
+        if open.unfinished != ""
+            return unknown_expected(partial)
+        mut over := Map[str, str]()
+        over[PREFIX_PATH] = "{body}{open.close_value}"
+        loaded := load.load_with(PREFIX_PATH, std, over) else return unknown_expected(partial)
+        if loaded.diags.len() > 0
+            return unknown_expected(partial)
+        diags := check.analyze_effects(loaded.program, [], false).report.diags
+        mut short := false
+        for d in diags
+            at := load.locate(loaded.program.files, d.pos)
+            if at.0 != PREFIX_PATH
+                continue
+            if d.rule == HOLE_RULE and at.1.line == cursor and at.1.col == hole_col
+                found := read_hole(d, partial)
+                if found.known
+                    return found
+            if d.rule == "expr.call.1"
+                if j := short_call(stack, lines, at.1, d.message)
+                    fill[j.0] += j.1
+                    short = true
+        if not short
+            break
     unknown_expected(partial)
 
-fn closer(open str) str
+## The open `(` of a call that `takes N arguments, but M ... given` (M < N) names at
+## `at` (the callee's name starts there), and how many arguments it lacks.
+fn short_call(stack List[syntax.Token], lines List[str], at ast.Pos, message str)(int, int)?
+    words := message.split(" ")
+    mut want := -1
+    mut given := -1
+    for i in 0..words.len() - 1
+        if words[i] == "takes"
+            want = words[i + 1].to_int() else -1
+        if words[i] == "but"
+            given = words[i + 1].to_int() else -1
+    if want < 0 or given < 0 or given >= want
+        return none
+    for j in 0..stack.len()
+        p := stack[j].pos
+        if p.line != at.line or p.col <= at.col or stack[j].tok != syntax.Tok.Sym("(")
+            continue
+        callee := lines[p.line - 1].chars()[at.col - 1..p.col - 1]
+        if callee.all(|c| c.is_alnum() or c == '_' or c == '.')
+            return (j, want - given)
+    none
+
+fn closer(open syntax.Tok) str
     match open
-        "(" => ")"
-        "[" => "]"
-        _ => "}"
+        Sym(s) =>
+            if s == "(" then ")" elif s == "[" then "]" else "}"
+        _ => ""
 
 ## The hole's answer: `uhwhatnow?: expected T; ...` and one note `N. `TEXT`: WHY` a fit.
 fn read_hole(d check.Diag, partial str) Expected
