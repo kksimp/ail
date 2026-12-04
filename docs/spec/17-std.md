@@ -2221,7 +2221,8 @@ client offered X25519 without a key share), and CertificateVerify by
 ECDSA P-256 with SHA-256 (deterministic nonces, RFC 6979) or RSASSA-PSS with
 SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older, none
 of these suites, no X25519 or none of these signature schemes gets an alert
-and is dropped. There is no session resumption, no early data and no client
+and is dropped. A listener may hold several certificates, picked by the name
+the client asks for (`std.net.97`). There is no session resumption, no early data and no client
 certificate. The signing code is AIL's own and unaudited; its private-key
 operations do not branch on the key. *(ADR 1237)*
 
@@ -2261,6 +2262,30 @@ fn main() ! net.NetError
     line := c.read_line()? else "none"
     c.write("echo {line}\n")?
     c.close()
+```
+
+**std.net.97** — Certificates from text, one listener for many names. `listen_tls_certs(addr str, certs List[TlsCert], protocols List[str]) Listener ! NetError` is `listen_tls_alpn` (`std.net.49`) with any number of certificates, where `struct TlsCert { cert str, key str }` holds a certificate chain and its private key as PEM text, of the kinds `std.net.46` takes. Each handshake answers with one pair, picked by the host name the client sent in its `server_name` extension (SNI, RFC 6066), compared without case and without a final dot:
+
+1. the first pair whose certificate lists that exact name among its DNS subject alternative names;
+2. else the first whose wildcard name (`*.example.com`) covers it, which matches one label only;
+3. else the first pair in the list, which is also the answer to a client that sent no name.
+
+At each of these steps a pair whose key makes a signature the client accepts comes before one that doesn't, so an ECDSA and an RSA certificate for the same names serve clients of both kinds. A name of more than 255 bytes, or with a byte that isn't printable ASCII, is refused with the alert `illegal_parameter`. `l.set_certs(certs List[TlsCert]) ! NetError` replaces the listener's pairs: handshakes that start afterwards use the new list, and those under way finish with the pairs they began with, so certificates can be renewed without closing the listener. It loads every pair before changing anything, so a pair that fails leaves the old list in place. `c.server_name() str` on a `Conn` from a TLS listener is the name the client asked for, in lower case, or `""` when it sent none or the connection is not a server's TLS connection. An empty `certs` fails with kind `bad_request`; a pair that can't be used fails with kind `tls`, naming it as `certs[I].cert` or `certs[I].key` with the causes of `std.net.46`. `listen_tls_certs` reads no files, so it has the effects of `listen` (`std.net.14`); `listen_tls`, `listen_tls_alpn` and `serve_tls` keep one pair and read it from files. *(ADR 1531)*
+
+```ail norun rules=std.net.97
+use std.fs
+use std.net
+
+fn pair(name str) net.TlsCert ! fs.IoError
+    net.TlsCert(cert: fs.read_text("{name}.pem")?, key: fs.read_text("{name}.key")?)
+
+fn main() !
+    certs := [pair("example.com")?, pair("wildcard.example.net")?]
+    l := net.listen_tls_certs("0.0.0.0:8443", certs, ["http/1.1"])?
+    c := l.accept()?
+    print("the client asked for `{c.server_name()}`")
+    # Later, after a renewal:
+    l.set_certs([pair("example.com")?, pair("wildcard.example.net")?])?
 ```
 
 **std.net.50** — `c.start_tls(host str) ! NetError` runs the TLS 1.3 client handshake of `std.net.13`, for `host`, over a `Conn` that was opened in the clear, and makes the connection read and write the decrypted stream from then on; it is the upgrade of SMTP `STARTTLS` and its kin. The certificate rules are `std.net.5`'s. It fails with kind `protocol` when bytes were read from the connection and not yet used (nothing the peer sent in the clear may be taken as part of the session), with kind `other` when the connection already uses TLS, with kind `closed` on a closed connection, and with kind `tls` (or the transport's kind) when the handshake fails; after a failed handshake the connection is only fit to `close`. A program that reads with `read_line` should read the reply that precedes the upgrade and nothing more. *(ADR 1262)*

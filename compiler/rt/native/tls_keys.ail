@@ -17,7 +17,10 @@ TK_CERT := 32
 TK_CERTN := 40
 TK_LEAF := 48
 TK_ALPN := 56
-TK_BYTES := 64
+# The certificate's DNS names (subjectAltName), lower case, for SNI (std.net.97):
+# the address of a list of `str` addresses.
+TK_NAMES := 64
+TK_BYTES := 72
 
 # Key types (`TK_KT`).
 TK_RSA := 1
@@ -38,18 +41,34 @@ fn tk_fail(cfg int, msg str) int
 ## `alpn` is the address of the list of application protocols the server
 ## chooses from (RFC 7301), in its order of preference, or 0 for none.
 fn tk_load(cert str, key str, alpn int) int
+    ct := os_fs_read_text(cert)
+    if not os_ok()
+        return tk_fail(tk_new(alpn), "can't read the certificate file `{cert}`: {tk_why()}")
+    kt := os_fs_read_text(key)
+    if not os_ok()
+        return tk_fail(tk_new(alpn), "can't read the key file `{key}`: {tk_why()}")
+    tk_from_pem(ct, kt, "`{cert}`", "`{key}`", alpn)
+
+## An empty pair object.
+fn tk_new(alpn int) int
     cfg := obj_new(TK_BYTES, 4)
     for i in 0..TK_BYTES / 8
         store64(cfg + 8 * i, 0)
     store64(cfg + TK_ALPN, alpn)
-    ct := os_fs_read_text(cert)
-    if not os_ok()
-        return tk_fail(cfg, "can't read the certificate file `{cert}`: {tk_why()}")
+    cfg
+
+## A pair object from the PEM text of a certificate chain `ct` and its key
+## `kt` (std.net.97). `cname` and `kname` say where each came from, for a
+## message: a quoted file name, or "the certificate" and "the key".
+fn tk_from_pem(ct str, kt str, cname str, kname str, alpn int) int
+    cert := cname
+    key := kname
+    cfg := tk_new(alpn)
     ders := der_pem(ct)
     if ders.len() == 0
         return tk_fail(
             cfg,
-            "`{cert}` holds no certificate; it must be PEM, with `-----BEGIN CERTIFICATE-----` blocks, the server's own first",
+            "{cert} holds no certificate; it must be PEM, with `-----BEGIN CERTIFICATE-----` blocks, the server's own first",
         )
     # The Certificate message (RFC 8446 section 4.4.2): no request context,
     # each certificate with no extensions.
@@ -72,17 +91,18 @@ fn tk_load(cert str, key str, alpn int) int
     store64(cfg + TK_CERTN, total)
     leaf := x_parse(msg + 11, ders[0][1])
     if leaf[X_ERR] != 0
-        return tk_fail(cfg, "the first certificate in `{cert}` is malformed: {str_at(leaf[X_ERR])}")
+        return tk_fail(cfg, "the first certificate in {cert} is malformed: {str_at(leaf[X_ERR])}")
     store64(cfg + TK_LEAF, msg + 11)
-    kt := os_fs_read_text(key)
-    if not os_ok()
-        return tk_fail(cfg, "can't read the key file `{key}`: {tk_why()}")
+    mut names := List[int]()
+    for a in tv_sans(leaf, 130)
+        names.push(str_addr(http_lower(a[0], a[1])))
+    store64(cfg + TK_NAMES, list_addr(names))
     e := tk_read_key(cfg, kt, key)
     if e != ""
         return tk_fail(cfg, e)
     m := tk_matches(cfg, leaf)
     if m != ""
-        return tk_fail(cfg, "the key in `{key}` {m} `{cert}`")
+        return tk_fail(cfg, "the key in {key} {m} {cert}")
     cfg
 
 ## Why the last file read failed, for a message.
@@ -161,15 +181,15 @@ fn tk_pem_key(text str) List[int]
 fn tk_read_key(cfg int, text str, kfile str) str
     k := tk_pem_key(text)
     if k.len() == 0
-        return "`{kfile}` holds no private key; it must be PEM, with a `-----BEGIN PRIVATE KEY-----` (or `EC PRIVATE KEY`, `RSA PRIVATE KEY`) block"
+        return "{kfile} holds no private key; it must be PEM, with a `-----BEGIN PRIVATE KEY-----` (or `EC PRIVATE KEY`, `RSA PRIVATE KEY`) block"
     if k[0] == 4
-        return "the key in `{kfile}` is encrypted; AIL's TLS server needs an unencrypted key (for example `openssl pkey -in {kfile} -out plain.pem`)"
+        return "the key in {kfile} is encrypted; AIL's TLS server needs an unencrypted key (for example `openssl pkey -in key.pem -out plain.pem`)"
     p := k[1]
     n := k[2]
     store64(cfg + TK_KDER, p)
     words := alloc_raw(8 * TK_WORDS, KIND_BYTES)
     store64(cfg + TK_KEY, words)
-    bad := "the key in `{kfile}` is malformed (DER)"
+    bad := "the key in {kfile} is malformed (DER)"
     if k[0] == 3
         return if tk_pkcs1(cfg, p, 0, n) then "" else bad
     if k[0] == 2
@@ -194,17 +214,17 @@ fn tk_read_key(cfg int, text str, kfile str) str
     if der_is(p, oid[1], oid[2], "2a8648ce3d0201")
         c := der_expect(p, oid[3], alg[1] + alg[2], DER_OID)
         if c.len() == 0 or not der_is(p, c[1], c[2], "2a8648ce3d030107")
-            return "the key in `{kfile}` is on an elliptic curve other than P-256; AIL's TLS server signs with ECDSA P-256 or RSA keys"
+            return "the key in {kfile} is on an elliptic curve other than P-256; AIL's TLS server signs with ECDSA P-256 or RSA keys"
         return tk_sec1_why(tk_sec1(cfg, p, pk[1], pk[2]), bad, kfile)
     if der_is(p, oid[1], oid[2], "2b6570")
-        return "the key in `{kfile}` is Ed25519; AIL's TLS server signs with ECDSA P-256 or RSA keys (most clients don't accept Ed25519 certificates)"
-    "the key in `{kfile}` is of a type AIL's TLS server can't sign with; use ECDSA P-256 or RSA"
+        return "the key in {kfile} is Ed25519; AIL's TLS server signs with ECDSA P-256 or RSA keys (most clients don't accept Ed25519 certificates)"
+    "the key in {kfile} is of a type AIL's TLS server can't sign with; use ECDSA P-256 or RSA"
 
 ## The message for the outcome `r` of `tk_sec1`.
 fn tk_sec1_why(r str, bad str, kfile str) str
     if r == "" or r == "bad"
         return if r == "" then "" else bad
-    "the key in `{kfile}` {r}"
+    "the key in {kfile} {r}"
 
 ## PKCS#1 RSAPrivateKey (RFC 8017 A.1.2) at [a, a + n) of `p`.
 fn tk_pkcs1(cfg int, p int, a int, n int) bool

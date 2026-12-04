@@ -6,8 +6,9 @@
 ## suites as the client (TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256,
 ## TLS_AES_256_GCM_SHA384, the client's order), X25519 only, with a
 ## HelloRetryRequest when the client offered X25519 without a key share; no
-## resumption, no early data, no client certificates. The certificate and
-## key are tls_keys.ail's. A connection's state is the client's TS_* layout
+## resumption, no early data, no client certificates. The certificates and
+## keys are tls_keys.ail's: a listener holds a set of pairs (TKS_*), and each
+## handshake picks one by the client's server name (SNI, std.net.97). A connection's state is the client's TS_* layout
 ## with `TS_ROLE` 1 and the TSS_* words after it, hung off `NET_TLS` as for
 ## a client, so reads and writes after the handshake are `tc_read` and
 ## `tc_write`.
@@ -24,7 +25,21 @@ TSS_ALERT := 416
 TSS_CCS := 424
 # The application protocol chosen (a `str` address), or 0 (std.net.49).
 TSS_PROTO := 432
-TSS_BYTES := 448
+# The listener's set of pairs at the accept (TKS_*), the server name the
+# client asked for (a `str` address, or 0), and the transcript's capacity.
+TSS_SET := 440
+TSS_SNI := 448
+TSS_TRCAP := 456
+TSS_BYTES := 464
+
+# A set of certificate and key pairs (std.net.97): the list of pair objects
+# (tls_keys.ail), the first the default; the application protocols (a list
+# of `str`, or 0); and the longest Certificate message among the pairs. A
+# set never changes once made: `set_certs` swaps a new one in.
+TKS_CFGS := 0
+TKS_ALPN := 8
+TKS_CERTMAX := 16
+TKS_BYTES := 24
 
 # Stages (`TSS_STAGE`): waiting for the ClientHello, for the second one
 # after a HelloRetryRequest, for the client's Finished, done.
@@ -47,7 +62,8 @@ TSH_SHARE := 24
 TSH_X25519 := 32
 TSH_SCHEME := 40
 TSH_ALPN := 48
-TSH_BYTES := 56
+TSH_SNI := 56
+TSH_BYTES := 64
 
 ## Fail the handshake with `msg`, answering with the alert `code`.
 fn ts_fail(st int, code int, msg str) int
@@ -55,17 +71,20 @@ fn ts_fail(st int, code int, msg str) int
     tc_err(st, 0, msg)
 
 ## Give the socket object `o` of an accepted connection a server state for
-## the key pair `cfg` (tls_keys.ail).
-fn ts_attach(o int, cfg int)
+## the set of key pairs `set` (TKS_*). The first pair serves until the
+## ClientHello names a server.
+fn ts_attach(o int, set int)
     st := obj_new(TSS_BYTES, 4)
     for i in 0..TSS_BYTES / 8
         store64(st + 8 * i, 0)
     store64(st + TS_ROLE, 1)
-    store64(st + TSS_CFG, cfg)
+    store64(st + TSS_SET, set)
+    store64(st + TSS_CFG, tks_at(load64(set + TKS_CFGS), 0))
+    store64(st + TSS_TRCAP, TSS_TR_MAX + load64(set + TKS_CERTMAX))
     store64(st + TS_REC, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_PBUF, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
     store64(st + TS_HS, alloc_raw(TC_HS_MAX + 16, KIND_BYTES))
-    store64(st + TS_TR, alloc_raw(TSS_TR_MAX + load64(cfg + TK_CERTN) + 16, KIND_BYTES))
+    store64(st + TS_TR, alloc_raw(load64(st + TSS_TRCAP) + 16, KIND_BYTES))
     store64(st + TSS_SEC, alloc_raw(256, KIND_BYTES))
     store64(o + NET_TLS, st)
 
@@ -86,7 +105,7 @@ fn ts_ready(o int) bool
 
 fn ts_tr_add(st int, p int, n int) int
     t := load64(st + TS_TRN)
-    if t + n > TSS_TR_MAX + load64(load64(st + TSS_CFG) + TK_CERTN)
+    if t + n > load64(st + TSS_TRCAP)
         return ts_fail(st, 80, "the handshake is too long")
     copy_bytes(load64(st + TS_TR) + t, p, n)
     store64(st + TS_TRN, t + n)
@@ -211,7 +230,12 @@ fn ts_client_hello(st int, p int, n int, info int) int
                 return ts_fail(st, 47, "the client repeated extension {ty} (illegal_parameter)")
             seen.push(ty)
             q := p + off
-            if ty == 43
+            if ty == 0
+                # server_name (RFC 6066 section 3): one host_name
+                e := ts_server_name(st, q, dl, info)
+                if e != 0
+                    return e
+            elif ty == 43
                 # supported_versions
                 if dl < 1 or load8(q) + 1 != dl
                     return ts_fail(
@@ -300,7 +324,9 @@ fn ts_client_hello(st int, p int, n int, info int) int
             40,
             "the client doesn't offer X25519 key exchange, the only group AIL's TLS server has",
         )
-    cfg := load64(st + TSS_CFG)
+    cfg := ts_pick(st, load64(info + TSH_SNI), sigs, sign)
+    store64(st + TSS_CFG, cfg)
+    store64(st + TSS_SNI, load64(info + TSH_SNI))
     scheme := if sign > 0 then tk_scheme(cfg, sigs, sign) else 0
     if scheme == 0
         kind := if load64(cfg + TK_KT) == TK_RSA then "RSA-PSS" else "ECDSA P-256 with SHA-256"
@@ -310,7 +336,7 @@ fn ts_client_hello(st int, p int, n int, info int) int
             "the client doesn't accept {kind} signatures, which this server's key makes",
         )
     store64(info + TSH_SCHEME, scheme)
-    wanted := load64(cfg + TK_ALPN)
+    wanted := load64(load64(st + TSS_SET) + TKS_ALPN)
     if alpnn >= 0 and wanted != 0 and load64(wanted) > 0
         chosen := ts_choose_alpn(wanted, alpn, alpnn)
         if chosen == 0
@@ -325,6 +351,68 @@ fn ts_client_hello(st int, p int, n int, info int) int
     store64(info + TSH_SHARE, share)
     store64(info + TSH_X25519, 1)
     0
+
+## The server_name extension of `n` bytes at `q`: the host name, lower case
+## and without a final dot, into `info` (TSH_SNI). A name that is not
+## printable ASCII, or longer than 255 bytes, is refused (illegal_parameter).
+fn ts_server_name(st int, q int, n int, info int) int
+    if n < 2 or tc_r16(q) + 2 != n
+        return ts_fail(st, 50, "the client sent a malformed server_name (decode_error)")
+    mut k := 2
+    while k + 3 <= n
+        ty := load8(q + k)
+        l := tc_r16(q + k + 1)
+        if k + 3 + l > n
+            return ts_fail(st, 50, "the client sent a malformed server_name (decode_error)")
+        if ty == 0 and load64(info + TSH_SNI) == 0
+            if l == 0 or l > 255
+                return ts_fail(st, 47, "the client's server name is {l} bytes (illegal_parameter)")
+            for i in 0..l
+                c := load8(q + k + 3 + i)
+                if c <= 32 or c >= 127
+                    return ts_fail(
+                        st,
+                        47,
+                        "the client's server name has a byte that is not printable ASCII (illegal_parameter)",
+                    )
+            mut name := http_lower(q + k + 3, l)
+            while name.ends_with(".")
+                name = name.slice(0, name.len() - 1)
+            store64(info + TSH_SNI, str_addr(name))
+        k += 3 + l
+    0
+
+## The pair of the set at `st` to answer with: the first whose certificate
+## names `sni` exactly, else the first whose wildcard covers it, else the
+## first pair. A pair whose key makes a signature the client accepts (`sigs`,
+## `sign` bytes) comes before any that doesn't, so an ECDSA and an RSA pair
+## for one name serve both kinds of client.
+fn ts_pick(st int, sni int, sigs int, sign int) int
+    cfgs := load64(load64(st + TSS_SET) + TKS_CFGS)
+    mut best := tks_at(cfgs, 0)
+    mut best_score := 99
+    for i in 0..load64(cfgs)
+        cfg := tks_at(cfgs, i)
+        mut fit := 0
+        if sni != 0
+            host := str_at(sni)
+            names := load64(cfg + TK_NAMES)
+            for j in 0..load64(names)
+                san := str_at(tks_at(names, j))
+                if san == host
+                    fit = 2
+                elif fit == 0 and tv_dns_matches(san, host)
+                    fit = 1
+        signs := sign > 0 and tk_scheme(cfg, sigs, sign) != 0
+        score := (if signs then 0 else 3) + 2 - fit
+        if score < best_score
+            best = cfg
+            best_score = score
+    best
+
+## Word `i` of the list at `xs` (a list of addresses).
+fn tks_at(xs int, i int) int
+    load64(load64(xs + 16) + 8 * i)
 
 ## The first protocol of the server's list `wanted` (a list of `str`) that
 ## the client's ALPN list (`n` bytes at `p`) names: its `str` address, or 0.
@@ -675,22 +763,13 @@ fn net_listen_tls(addr str, cert str, key str, at str) int
 ## `net.listen_tls_alpn(addr, cert, key, protocols)` (std.net.49): a TLS
 ## `Listener` that chooses among `protocols` by ALPN, or 0.
 fn net_listen_tls_alpn(addr str, cert str, key str, protocols List[int], at str) int
-    xs := list_addr(protocols)
-    data := load64(xs + 16)
-    for k in 0..load64(xs)
-        n := load64(load64(data + 8 * k))
-        if n == 0 or n > 255
-            return net_fail(
-                addr,
-                "bad_request",
-                "an application protocol name is 1 to 255 bytes, not {n}",
-                at,
-            )
     # A copy, so a later change to the program's list changes nothing here.
-    mut own := List[int]()
-    for k in 0..load64(xs)
-        own.push(load64(data + 8 * k))
-    ts_listen(addr, cert, key, list_addr(own), at)
+    alpn := tks_protocols(addr, protocols, at)
+    if alpn < 0
+        return 0
+    if alpn == 0
+        alpn = list_addr(List[int]())
+    ts_listen(addr, cert, key, alpn, at)
 
 ## `net.serve_tls(addr, cert, key)` (std.net.46): a TLS `Server`, or 0. It
 ## chooses ALPN `http/1.1` when the client offers protocols.
@@ -703,12 +782,110 @@ fn ts_listen(addr str, cert str, key str, alpn int, at str) int
     cfg := tk_load(cert, key, alpn)
     if load64(cfg + TK_ERR) != 0
         return net_fail(addr, "tls", str_at(load64(cfg + TK_ERR)), at)
+    mut one := List[int]()
+    one.push(cfg)
+    ts_listen_set(addr, tks_new(list_addr(one), alpn), at)
+
+fn ts_listen_set(addr str, set int, at str) int
     w := net_listen(addr, at)
     if w == 0
         return 0
     o := net_obj(load64(w))
-    store64(o + NET_TLS_CFG, cfg)
+    store64(o + NET_TLS_CFG, set)
     w
+
+## A set of pairs (TKS_*) from the list of pair objects at `cfgs`.
+fn tks_new(cfgs int, alpn int) int
+    set := obj_new(TKS_BYTES, 4)
+    store64(set + TKS_CFGS, cfgs)
+    store64(set + TKS_ALPN, alpn)
+    mut most := 0
+    for i in 0..load64(cfgs)
+        n := load64(tks_at(cfgs, i) + TK_CERTN)
+        if n > most
+            most = n
+    store64(set + TKS_CERTMAX, most)
+    set
+
+## The pairs of the program's `List[net.TlsCert]` at `certs` (std.net.97), as
+## a list of pair objects, or 0 after a failure for `addr`.
+fn tks_load(addr str, certs List[int], alpn int, at str) int
+    xs := list_addr(certs)
+    n := load64(xs)
+    if n == 0
+        return net_fail(addr, "bad_request", "a TLS listener needs at least one certificate", at)
+    mut out := List[int]()
+    for i in 0..n
+        c := tks_at(xs, i)
+        cfg := tk_from_pem(
+            str_at(load64(c)),
+            str_at(load64(c + 8)),
+            "`certs[{i}].cert`",
+            "`certs[{i}].key`",
+            alpn,
+        )
+        if load64(cfg + TK_ERR) != 0
+            return net_fail(addr, "tls", str_at(load64(cfg + TK_ERR)), at)
+        out.push(cfg)
+    list_addr(out)
+
+## The application protocols `protocols` (a `List[str]`) checked and copied,
+## or -1 after a failure for `addr`; 0 for none.
+fn tks_protocols(addr str, protocols List[int], at str) int
+    xs := list_addr(protocols)
+    data := load64(xs + 16)
+    if load64(xs) == 0
+        return 0
+    mut own := List[int]()
+    for k in 0..load64(xs)
+        n := load64(load64(data + 8 * k))
+        if n == 0 or n > 255
+            net_fail(addr, "bad_request", "an application protocol name is 1 to 255 bytes, not {n}", at)
+            return -1
+        own.push(load64(data + 8 * k))
+    list_addr(own)
+
+## `net.listen_tls_certs(addr, certs, protocols)` (std.net.97): a TLS
+## `Listener` that answers each client with the pair its server name picks,
+## choosing among `protocols` by ALPN; or 0.
+fn net_listen_tls_certs(addr str, certs List[int], protocols List[int], at str) int
+    alpn := tks_protocols(addr, protocols, at)
+    if alpn < 0
+        return 0
+    cfgs := tks_load(addr, certs, alpn, at)
+    if cfgs == 0
+        return 0
+    ts_listen_set(addr, tks_new(cfgs, alpn), at)
+
+## `l.set_certs(certs)` (std.net.97): handshakes that start from now on use
+## `certs`; those under way finish with the pairs they began with. Nothing
+## changes when a pair fails to load.
+fn net_set_certs(h int, certs List[int], at str)
+    o := net_obj(h)
+    if o == 0
+        net_closed("listener", at)
+        return
+    old := load64(o + NET_TLS_CFG)
+    if old == 0
+        net_fail(str_at(load64(o + NET_ADDR)), "bad_request", "this listener doesn't speak TLS", at)
+        return
+    alpn := load64(old + TKS_ALPN)
+    cfgs := tks_load(str_at(load64(o + NET_ADDR)), certs, alpn, at)
+    if cfgs == 0
+        return
+    atomic_store(o + NET_TLS_CFG, tks_new(cfgs, alpn))
+
+## `c.server_name()` (std.net.97): the host name a TLS client asked for
+## (SNI), lower case; "" when it named none or `c` isn't a server's TLS
+## connection.
+fn net_server_name(h int) str
+    o := net_obj(h)
+    if o == 0 or load64(o + NET_TLS) == 0
+        return ""
+    st := load64(o + NET_TLS)
+    if load64(st + TS_ROLE) != 1 or load64(st + TSS_SNI) == 0
+        return ""
+    str_at(load64(st + TSS_SNI))
 
 ## `c.alpn()` (std.net.49): the application protocol agreed on a TLS
 ## connection, or "" when none was (or it isn't TLS).
