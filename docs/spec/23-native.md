@@ -429,7 +429,9 @@ accumulator that every pass of the loop changes only by `+=` or `-=` of such
 a value may be taken to lie within its start plus the loop's trip count times
 that value's range, where the guard tests the trip count. The overflow checks
 this proves can't fail may be removed (expr.arith.4); otherwise the loop with
-its checks runs, and traps where it did. *(ADR 0941)*
+its checks runs, and traps where it did. The scan reads at most as many elements as the
+nest has passes, counted from the trip counts known before that enclosing loop; a longer list fails the guard
+unread, so a small nest over a large list never pays for the list. *(ADR 0941, ADR 1499)*
 
 ```ail rules=native.bce.12
 fn main()
