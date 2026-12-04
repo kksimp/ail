@@ -1,0 +1,52 @@
+## std.gpu.59: on a Vulkan device that keeps weights in device memory (a discrete GPU, or after `force_local`), uploads go
+## through a staging copy and the kernels give the CPU's sums; reading a device-memory buffer back gives its bytes.
+## Prints `gpu vk local ok` on every host: where there is no Vulkan device it stops there.
+use std.gpu
+
+fn weights(rows int, rb int) bytes
+    bytes.from_list([((i * 37 + 11) % 256).to_u8() for i in 0..rows * rb])
+
+fn acts(t int, k int) bytes
+    bytes.from_list([((i * 53 + 7) % 256).to_u8() for i in 0..t * k])
+
+fn main() ! gpu.GpuError
+    dev := gpu.open_vulkan() else
+        print("gpu vk local ok")
+        return
+    dev.force_local()
+    rows := 300
+    rb := 512
+    g := 16
+    w := weights(rows, rb)
+    wb := dev.upload(w)?
+    assert(wb.take(w.len()) == w, "the staged weights read back differ")
+    # A stacked matrix from two ranges, as `put_range` fills one from a mapped file.
+    half := rows / 2 * rb
+    ws := dev.upload_range(w, 0, half)?
+    stacked := dev.upload(bytes.from_list([0.to_u8() for _ in 0..w.len()]))?
+    stacked.put_range(0, w, 0, half)
+    stacked.put_range(half, w, half, w.len() - half)
+    assert(stacked.take(w.len()) == w, "the stacked weights differ")
+    assert(ws.take(half) == w[0..half], "the uploaded range differs")
+    p := dev.u4i8_pipeline()?
+    for t in [1, 8]
+        x := acts(t, 2 * rb).block_i8(2 * rb)
+        tw := x.len() / (2 * rb)
+        n := rows * (rb / g) * tw
+        ob := dev.buffer(n * 4)?
+        ob2 := dev.buffer(n * 4)?
+        xb := dev.upload(x)?
+        dev.run_all([
+            gpu.u4i8_job(p, wb, xb, ob, rb, g, 0, rows, tw),
+            gpu.u4i8_job(p, stacked, xb, ob2, rb, g, 0, rows, tw),
+        ])?
+        mut want := List[int]()
+        want.block_u4i8(w, x, rb, g, 0, rows)
+        assert(ob.read_sums(n) == want, "u4i8 sums from device memory differ for {t} tokens")
+        assert(ob2.read_sums(n) == want, "u4i8 sums from the stacked buffer differ for {t} tokens")
+    # More than one staging buffer's worth (64 MiB) goes in several copies.
+    big := bytes.from_list([(i % 251).to_u8() for i in 0..67108864 + 4100])
+    bb := dev.upload(big)?
+    back := bb.take(big.len())
+    assert(back == big, "the large upload differs")
+    print("gpu vk local ok")
