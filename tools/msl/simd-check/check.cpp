@@ -1,6 +1,6 @@
 // Runs the SIMD-group kernels of tests/msl/simd.msl (kksimp/ail#1651, std.gpu.6) through shim.h and compares each row
 // with the definition: an `int` row is the wrapping sum (any order); a `float` row whose group's rows all take at least 16
-// steps is lane `l` of `w` adding its steps l, l + w, ... in order (with -DCHUNK, its l-th contiguous block), then the tree of std.gpu.42 over the `w` lane sums;
+// steps is lane `l` of `w` adding its steps l, l + w, ... in order, then the tree of std.gpu.42 over the `w` lane sums;
 // shorter rows add in order. Grids of every size, threadgroups of 32 to 256, exact and rounded-up grids.
 #include "shim.h"
 #include <cstdio>
@@ -37,12 +37,7 @@ static float tree(std::vector<float> t) {
 static float defined(long trip, int w, const std::function<float(long)>& term) {
     if (trip < 16) { float a = 0.0f; for (long c = 0; c < trip; c++) a += term(c); return a; }
     std::vector<float> part(w, 0.0f);
-#ifdef CHUNK
-    long cb = (trip + w - 1) / w;  // lane l: the l-th contiguous block of cb steps
-    for (int l = 0; l < w; l++) for (long c = l * cb; c < trip && c < (l + 1) * cb; c++) part[l] += term(c);
-#else
     for (int l = 0; l < w; l++) for (long c = l; c < trip; c += w) part[l] += term(c);
-#endif
     return tree(part);
 }
 static float f16(ushort h) {
