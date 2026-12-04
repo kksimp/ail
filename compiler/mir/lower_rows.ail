@@ -16,6 +16,7 @@ fn is_rows_name(name str) bool
         or name == "rows_q6_k"
         or name == "rows_q6_k_fast"
         or name == "rows_q4_k_planes"
+        or (is_qmoe_name(name) and name.starts_with("rows_"))
 
 ## The trap of a check that returned `code` (0 for no failure), for the method `name`.
 fn Lower.rows_guard(mut self, code int, name str, rule str, npos ast.Pos)
@@ -123,7 +124,7 @@ fn Lower.rows_q_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Po
     for v in n
         if v.ty != Ty.Int
             return self.unsupported(npos, "`.{name}()` with these arguments")
-    mut kind := 2
+    mut kind := qmoe_kind(name, 2)
     if name == "rows_q4_0"
         kind = 0
     elif name == "rows_q8_0"
@@ -133,7 +134,12 @@ fn Lower.rows_q_call(mut self, ys Val, name str, args List[ast.Arg], npos ast.Po
     k := konst(kind, Ty.Int)
     wn := op("sub", [w.to, w.from], Ty.Int)
     code := call("rt.rows_q_check", [k, wn, xt.id, sx.id, cx.id, n[0].id, n[1].id, n[2].id], Ty.Int)
-    self.rows_guard(code, name, if kind == 3 then "type.bytes.54" else "type.bytes.33", npos)
+    self.rows_guard(
+        code,
+        name,
+        qmoe_rule(kind, if kind == 3 then "type.bytes.54" else "type.bytes.33"),
+        npos,
+    )
     span := op("add", [op("mul", [n[1].id, konst(4294967296, Ty.Int)], Ty.Int), n[2].id], Ty.Int)
     call("rt.rows_q", [k, ys.id, w.list, w.from, xt.id, sx.id, cx.id, n[0].id, span], Ty.Unit)
     Val(id: -1, ty: Ty.Unit)
