@@ -1,0 +1,56 @@
+## `rt.vec_mixq8(w, v, step, n, out)` (type.bytes.57, ADR 1470): for each of the `n` (from 1) Q8_0 value blocks at `v`,
+## `step` bytes apart, in order, `c = w[t] * d` (`ldr s` reads the scale and two weights, `fcvt d, h` widens the scale
+## exactly; one `fmul d`, `w` first as in the AIL body) is duplicated into v0, and each of the 32 weights (`sshll` to
+## halfwords, words and doublewords, then `scvtf`, exact) is multiplied by it (`fmul`) and added (`fadd`, never `fmla`) to
+## its double of `out`: the products and sums of the AIL body in compiler/rt/native/kvq.ail, one per feature, in the
+## order of `t`. The 32 sums stay in v16..v31 across the blocks (feature `f` in lane `f % 2` of v(16 + f / 2)); v0..v7
+## are scratch (v8..v15 are callee-saved). x0 = w, x1 = v, x2 = step, x3 = n, x4 = out.
+pub fn is_kvq_kernel(name str) bool
+    name == "rt.vec_mixq8"
+
+## `fcvt dd, hn`: a half-precision number widened to a double (exact).
+pub fn Asm.fcvt_dh(mut self, d int, n int)
+    self.word(518176768 + n * 32 + d)
+
+## `sshll vd.4s, vn.4h, #0` and `sshll2 vd.4s, vn.8h, #0`: the low (high) four halfwords sign-extended to words.
+pub fn Asm.vsxtl4s(mut self, d int, n int)
+    self.word(252748800 + n * 32 + d)
+
+pub fn Asm.vsxtl4s_hi(mut self, d int, n int)
+    self.word(1326490624 + n * 32 + d)
+
+pub fn gen_kvq_kernel(mut a Asm)
+    for k in 0..8
+        a.ldp_q(16 + 2 * k, 17 + 2 * k, 4, 32 * k)
+    top := a.label()
+    a.bind(top)
+    a.ldr_s(0, 1, 0)
+    a.fcvt_dh(0, 0)
+    a.ldr_d(1, 0, 0)
+    a.fop("fmul", 0, 1, 0)
+    a.vdup(0, 0)
+    a.ldur_q(1, 1, 2)
+    a.ldur_q(2, 1, 18)
+    for s in 0..2
+        a.vsshll(3, 1 + s)
+        a.vsshll_hi(4, 1 + s)
+        for hh in 0..2
+            a.vsxtl4s(5, 3 + hh)
+            a.vsxtl4s_hi(6, 3 + hh)
+            for ww in 0..2
+                for e in 0..2
+                    if e == 0
+                        a.vsxtl2d(7, 5 + ww)
+                    else
+                        a.vsxtl2d_hi(7, 5 + ww)
+                    a.vscvtf2d(7, 7)
+                    a.vop("fmul", 7, 7, 0)
+                    f := 16 * s + 8 * hh + 4 * ww + 2 * e
+                    a.vop("fadd", 16 + f / 2, 16 + f / 2, 7)
+    a.alu_ri("add", 0, 0, 8)
+    a.alu_rr("add", 1, 1, 2)
+    a.alu_ri("sub", 3, 3, 1)
+    a.cbnz(3, top)
+    for k in 0..8
+        a.stp_q(16 + 2 * k, 17 + 2 * k, 4, 32 * k)
+    a.ret()

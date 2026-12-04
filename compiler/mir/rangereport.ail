@@ -1,0 +1,100 @@
+## What value ranges bought in the lane kernels (`ail prove --lanes FILE`, prove.cmd.3, kksimp/ail#1639): for each
+## `dot4_u8i8` the optimiser left (`ldot4`, std.lane.10), the largest byte its unsigned operand can hold, what bounds
+## it, and the instructions that bound picks (`lane_ranges` in laneranges.ail). Read from the module as the optimiser
+## leaves it, so a dot product inlined into a caller is reported under the caller.
+
+## One `ldot4` of the report: its function, its number in that function (from 1), the bound of its unsigned
+## operand's bytes, what gives that bound, and whether `lane_ranges` chose the narrow form (`imm` 1).
+pub struct RangeRow
+    pub func str
+    pub k int
+    pub bound int
+    pub source str
+    pub narrow bool
+
+## What gives `v` its bound, in words, following `lr_bound`.
+fn rr_source(f Func, defs Map[int, Inst], v int, depth int) str
+    name := if v < f.names.len() and f.names[v] != "" then " `{f.names[v]}`" else ""
+    if depth > 12
+        return "a chain too long to follow"
+    d := defs.get(v) else return "a block parameter{name} (a vector passed in or carried around a loop)"
+    match d.op
+        "vsplat" =>
+            if w := lr_const(defs, d.arg(0))
+                return "a splat of {lr_word_max(w)}"
+            "a splat{name} of a value not known when compiling"
+        "lpack" =>
+            for k in 0..4
+                if lr_const(defs, d.arg(k)) == none
+                    return "a vector{name} whose words are not known when compiling"
+            "constant bytes{name}"
+        "vand" =>
+            a := lr_bound(defs, d.arg(0), depth + 1)
+            b := lr_bound(defs, d.arg(1), depth + 1)
+            side := if a <= b then d.arg(0) else d.arg(1)
+            "`&` with {rr_source(f, defs, side, depth + 1)}"
+        "vor" | "vxor" =>
+            sym := if d.op == "vor" then "|" else "^"
+            "`{sym}` of {rr_source(f, defs, d.arg(0), depth + 1)} and {rr_source(f, defs, d.arg(1), depth + 1)}"
+        "lshr" =>
+            if d.imm / 256 != 8
+                return "a shift of wider lanes"
+            "`>> {d.imm % 256}` of {rr_source(f, defs, d.arg(0), depth + 1)}"
+        "ltbl" => "a table lookup in {rr_source(f, defs, d.arg(0), depth + 1)}"
+        "lload" => "a load from memory{name}"
+        "load" => "a value read from memory{name}"
+        "call" => "the result of a call of `{d.name}`"
+        _ => "`{d.op}`{name}, which gives no bound"
+
+## The rows of every function that keeps an `ldot4`, in module order.
+pub fn range_rows(m Module) List[RangeRow]
+    mut out := List[RangeRow]()
+    for f in m.funcs
+        if f.name.starts_with("rt.")
+            continue
+        mut defs := Map[int, Inst]()
+        mut has := false
+        for b in f.blocks
+            for i in b.insts
+                if i.dst >= 0
+                    defs[i.dst] = i
+                if i.op == "ldot4"
+                    has = true
+        if not has
+            continue
+        mut k := 0
+        for b in f.blocks
+            for i in b.insts
+                if i.op != "ldot4"
+                    continue
+                k += 1
+                out.push(RangeRow(
+                    func: f.name,
+                    k: k,
+                    bound: lr_bound(defs, i.arg(1), 0),
+                    source: rr_source(f, defs, i.arg(1), 0),
+                    narrow: i.imm == 1,
+                ))
+    out
+
+## The instructions a row's bound picks, in words.
+pub fn range_form(r RangeRow) str
+    if r.narrow
+        return "x86-64 without AVX-VNNI uses `vpmaddubsw` and `vpmaddwd` (3 instructions, not 8)"
+    "x86-64 without AVX-VNNI widens every byte to 16 bits (8 instructions); a bound of 127 or less would allow `vpmaddubsw`"
+
+## The text report of `rows` (prove.cmd.3).
+pub fn range_report(rows List[RangeRow]) List[str]
+    mut out := List[str]()
+    mut last := ""
+    for r in rows
+        if r.func != last
+            out.push("{r.func}:")
+            last = r.func
+        out.push("  dot4_u8i8 {r.k}: unsigned bytes at most {r.bound}, from {r.source}: {range_form(r)}")
+    narrow := [r for r in rows if r.narrow].len()
+    if rows.is_empty()
+        out.push("no byte dot product (dot4_u8i8) is left after optimising")
+    else
+        out.push("{narrow} of {rows.len()} byte dot products narrowed by range; AVX-VNNI (`vpdpbusd`) and arm64 (`usdot`, `sdot`) take any bytes")
+    out

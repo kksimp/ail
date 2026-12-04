@@ -1,5 +1,6 @@
 ## `rt.vec_pack_planes(blk) int` and `rt.vec_pack_i8(blk) int` (kksimp/ail#1887): the packing of `pack_planes` and
-## `pack_i8` (std.gpu.17 and std.gpu.20; the definition is `pack_def` in compiler/rt/native/rows.ail, the words of the block
+## `pack_i8`, and `rt.vec_pack_i8n(blk) int` that of `pack_i8_rows` (kksimp/ail#2133: one plane, the inputs in their own
+## order: no shuffle, the 16 bytes of a step stored as they are) (std.gpu.17 and std.gpu.20; the definition is `pack_def` in compiler/rt/native/rows.ail, the words of the block
 ## at `pack_run` there), groups of a multiple of 16 inputs. Per group a scalar pass in input order: `sum(|x|)` (`vaddsd`, the
 ## AIL order), or `sum(x)` and `max(|x|)` for one plane; a group whose sum is not finite stops the kernel, which returns the
 ## groups done, and the definition takes the rest (it traps where AIL traps). Then the scale `s` and `inv = 1 / s` as in AIL,
@@ -15,12 +16,16 @@
 use codegen
 
 pub fn is_pack_kernel(name str) bool
-    name == "rt.vec_pack_planes" or name == "rt.vec_pack_i8" or name == "rt.vec_pack_ok"
+    name == "rt.vec_pack_planes"
+        or name == "rt.vec_pack_i8"
+        or name == "rt.vec_pack_i8n"
+        or name == "rt.vec_pack_ok"
 
 pub fn gen_pack_kernel(mut a Asm, name str)
     match name
-        "rt.vec_pack_planes" => pack_kernel(mut a, true)
-        "rt.vec_pack_i8" => pack_kernel(mut a, false)
+        "rt.vec_pack_planes" => pack_kernel(mut a, true, false)
+        "rt.vec_pack_i8" => pack_kernel(mut a, false, false)
+        "rt.vec_pack_i8n" => pack_kernel(mut a, false, true)
         _ => pack_yes(mut a)
 
 ## `rt.vec_pack_ok() int`: 1, the kernels above are assembled here.
@@ -43,12 +48,14 @@ fn pack_const(mut a Asm, r int, bits int)
 
 ## The bytes of the doublewords of ymm`lo` (inputs 0 to 7) and ymm`hi` (8 to 15), the even inputs' 8 bytes to `[r13 + e]`
 ## and the odd ones' to `[r13 + o]` (index registers).
-fn pack_store(mut a Asm, lo int, hi int, e int, es int, o int)
+## In `natural` order the bytes are not split: inputs 0 to 7 to `[r13 + e]`, 8 to 15 to `[r13 + o]` (`o` then holds 8).
+fn pack_store(mut a Asm, lo int, hi int, e int, es int, o int, natural bool)
     a.vpackssdw(1, 5, lo, hi)
     a.vpermq(5, 5, 0xd8)
     a.vpacksswb(1, 5, 5, 5)
     a.vpermq(5, 5, 0x08)
-    a.vpshufb(0, 5, 5, 11)
+    if not natural
+        a.vpshufb(0, 5, 5, 11)
     a.vmovq_rx(RAX, 5)
     if e < 0
         a.mov_mr(at(F13, 0), RAX)
@@ -70,7 +77,7 @@ fn pack_round(mut a Asm, k int)
     a.vpd256_rrr("fsub", 4, 4, 6)
     a.vcvtpd2dq(k, 4)
 
-fn pack_kernel(mut a Asm, three bool)
+fn pack_kernel(mut a Asm, three bool, natural bool)
     for r in [F12, F13, F14, F15]
         a.push(r)
     a.mov_rm(RSI, at(RDI, 0))
@@ -79,8 +86,11 @@ fn pack_kernel(mut a Asm, three bool)
     a.mov_rm(R9, at(RDI, 24))
     a.mov_rm(R10, at(RDI, 32))
     a.mov_rm(R11, at(RDI, 40))
-    a.mov_rr(F12, R9)
-    a.shift_ri("shr", F12, 1)
+    if natural
+        a.mov_ri(F12, 8)
+    else
+        a.mov_rr(F12, R9)
+        a.shift_ri("shr", F12, 1)
     a.lea(F14, at_index(F12, R8, 1, 0))
     a.lea(F15, at_index(F14, R8, 1, 0))
     pack_const(mut a, 14, 0x3fe0000000000000)
@@ -166,14 +176,14 @@ fn pack_kernel(mut a Asm, three bool)
         a.vpsrad_i(1, 3, 3, 24)
         a.vpsubd(1, 8, 5, 3)
         a.vpsrad_i(1, 8, 8, 8)
-        pack_store(mut a, 4, 1, -1, 1, F12)
-        pack_store(mut a, 6, 3, R8, 1, F14)
-        pack_store(mut a, 7, 8, R8, 2, F15)
+        pack_store(mut a, 4, 1, -1, 1, F12, natural)
+        pack_store(mut a, 6, 3, R8, 1, F14, natural)
+        pack_store(mut a, 7, 8, R8, 2, F15, natural)
     else
         a.vpaddd(1, 9, 9, 0)
         a.vpaddd(1, 9, 9, 2)
-        pack_store(mut a, 0, 2, -1, 1, F12)
-    a.alu_ri("add", F13, 8)
+        pack_store(mut a, 0, 2, -1, 1, F12, natural)
+    a.alu_ri("add", F13, if natural then 16 else 8)
     a.alu_ri("add", RCX, 16)
     a.alu_rr("cmp", RCX, R9)
     a.jcc(CC_B, step)

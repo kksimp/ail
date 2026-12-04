@@ -1,0 +1,48 @@
+# Loops over the list fields of a struct parameter (native.bce.20) and binary
+# reads of `bytes` at a value that steps by a constant (native.bce.21, the
+# `ivstep` form of native.bce.19): the guard tests the range once. The same
+# loops one word too long run checked (field_list_bce_trap).
+struct M
+    pk List[int]
+    d bytes
+
+fn rowm(m M, words int) int
+    mut c := 0
+    mut s := 0
+    for _w in 0..words
+        s = s.wrapping_add(m.pk[c].wrapping_mul(3))
+        s = s.wrapping_add(m.pk[c + 1])
+        s = s.wrapping_add(m.pk[c + 3].bit_xor(s))
+        c += 4
+    s
+
+fn rowd(m M, at0 int, words int) int
+    mut at := at0
+    mut s := 0
+    for _w in 0..words
+        s = s.wrapping_add(m.d.i64_le(at)).wrapping_mul(31)
+        s = s.wrapping_add(m.d.u16_be(at + 0))
+        at += 8
+    s
+
+fn both(m M, at0 int, words int) int
+    mut at := at0
+    mut c := 0
+    mut s := 0
+    for _w in 0..words
+        v := m.d.u32_le(at)
+        s = s.wrapping_add((v & 255).wrapping_mul(m.pk[c]))
+        s = s.wrapping_add((v >> 8).wrapping_mul(m.pk[c + 1]))
+        at += 4
+        c += 2
+    s
+
+fn main()
+    mut l := List[u8]()
+    for i in 0..4000
+        l.push((i * 13 % 256).to_u8())
+    m := M(pk: [i % 17 - 8 for i in 0..4000], d: bytes.from_list(l))
+    print(rowm(m, 1000))
+    print(rowd(m, 3, 499))
+    print(rowd(m, 0, 0))
+    print(both(m, 1, 999))

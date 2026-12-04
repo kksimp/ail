@@ -401,6 +401,12 @@ fn gv_tick()
     if hs(26) == 2 and c >= hs(28) and c < hs(29) and (c - hs(28)) % hs(30) == 0
         gc_verify()
 
+## The header bits `gc_verify` wants clear: the mark and bits 11-15 (bits 9-10
+## are a ref cell's, #2007), except in an enum object (kind 5), whose bits 9-15
+## are its variant (mem.layout.3, ADR 1425).
+fn gv_flag_mask(h int) int
+    if h.bit_and(255) == 5 then 256 else 63744
+
 ## Every free list: each node lies in a page of its class, on a block boundary,
 ## with a zero header. A dangling write into a freed block breaks the chain
 ## word it holds, so this finds that write at the next check.
@@ -459,13 +465,13 @@ fn gc_verify()
                 if h != 0 and not fresh
                     if h.shr(16) > csz - 8
                         gc_bad_header(bs, if k > 0 then bs - csz else bs, csz, 1)
-                    if h.bit_and(63744) != 0
+                    if h.bit_and(gv_flag_mask(h)) != 0
                         gc_bad_header(bs, if k > 0 then bs - csz else bs, csz, 2)
             pi += 1
         elif tag == 2
             np := t.shr(8)
             h := load64(pb)
-            if h.shr(16) > np * PAGE - 8 or h.bit_and(63744) != 0
+            if h.shr(16) > np * PAGE - 8 or h.bit_and(gv_flag_mask(h)) != 0
                 gc_bad_header(pb, pb, np * PAGE, 3)
             pi += np
         elif tag == 4
@@ -479,7 +485,7 @@ fn gc_verify()
                 if h != 0 and not fresh
                     if h.shr(16) > csz - 8
                         gc_bad_header(bs, if k > 0 then bs - csz else bs, csz, 1)
-                    if h.bit_and(63744) != 0
+                    if h.bit_and(gv_flag_mask(h)) != 0
                         gc_bad_header(bs, if k > 0 then bs - csz else bs, csz, 2)
             pi += np
         else

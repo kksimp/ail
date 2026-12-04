@@ -17,11 +17,13 @@ fn pack_trap(code int, head str, tail str)
     flush()
     out_str(head)
     if code == 1
-        out_str("`pack_planes` and `pack_i8` need `group`, an even number from 2 to 65536\n")
+        out_str("`pack_planes`, `pack_i8` and `pack_i8_rows` need `group`, an even number from 2 to 65536\n")
     elif code == 2
-        out_str("`pack_planes` and `pack_i8` need the length of `x` to be a multiple of `group`\n")
+        out_str("`pack_planes`, `pack_i8` and `pack_i8_rows` need the length of `x` (of each token's inputs) to be a multiple of `group`\n")
+    elif code == 4
+        out_str("`pack_i8_rows_block` needs `tokens` from 1 to 16 that divides the length of `x`, each token's inputs a multiple of 4\n")
     else
-        out_str("`pack_planes` and `pack_i8` take at most 134217728 numbers; take fewer\n")
+        out_str("`pack_planes`, `pack_i8` and `pack_i8_rows` take at most 134217728 numbers; take fewer\n")
     trap_tail(tail)
     trace_frames(tail)
     flush_to(2)
@@ -57,3 +59,99 @@ fn pack_i8(sx List[float], x List[float], group int) str
         storef(sd + 8 * (gs + gi), 7.5 * loadf(tmp + 16 * gi + 8))
     store64(list_addr(sx), 2 * gs)
     str_at(r)
+
+## `sx.pack_i8_rows(x, group, mid)` (type.bytes.58, ADR 1484, kksimp/ail#2133): `pack_i8` with the inputs in their own order, the order of
+## `rows_q4_0`, `rows_q8_0`, `rows_q4_k` and `rows_q6_k`, and the corrections `mid * (sum - scale * sum of the digits)`.
+## `sx` is made `2 * n / group` long: the scales, then the corrections.
+fn pack_i8_rows(sx List[float], x List[float], group int, mid float) str
+    pack_i8_rows_block(sx, x, group, mid, 1)
+
+## `sx.pack_i8_rows_block(x, group, mid, tokens)` (type.bytes.58): `x` is `tokens` tokens one after the other, each packed as
+## `pack_i8_rows` packs one; the result is their planes as `block_i8` lays them out (`rt.bblock_pack`, rt/native/bblock.ail),
+## and `sx` holds the scales at `group * tokens + token`, then the corrections at the same places.
+fn pack_i8_rows_block(sx List[float], x List[float], group int, mid float, tokens int) str
+    n := load64(list_addr(x))
+    cols := n / tokens
+    gs := cols / group
+    store64(list_addr(sx), 0)
+    rows_room(sx, 2 * gs * tokens)
+    sd := load64(list_addr(sx) + 16)
+    r := bytes_new(n)
+    # Each token's scale and `sum - scale * si` side by side, token after token.
+    tmp := alloc_raw(16 * gs * tokens + 8, KIND_ATOMIC)
+    blk := alloc_raw(56, KIND_ATOMIC)
+    for t in 0..tokens
+        store64(blk, load64(list_addr(x) + 16) + 8 * t * cols)
+        store64(blk + 8, r + 16 + t * cols)
+        store64(blk + 16, cols)
+        store64(blk + 24, group)
+        store64(blk + 32, gs)
+        store64(blk + 40, tmp + 16 * gs * t)
+        storef(blk + 48, 127.0)
+        done := if pack_fast(group) then vec_pack_i8n(blk) else 0
+        if done < gs
+            store64(blk, load64(blk) + 8 * done * group)
+            store64(blk + 8, load64(blk + 8) + done * group)
+            store64(blk + 32, gs - done)
+            store64(blk + 40, load64(blk + 40) + 16 * done)
+            _ := pack_i8n_def(blk)
+    for t in 0..tokens
+        for gi in 0..gs
+            at := tmp + 16 * (gs * t + gi)
+            storef(sd + 8 * (gi * tokens + t), loadf(at))
+            storef(sd + 8 * (gs * tokens + gi * tokens + t), mid * loadf(at + 8))
+    store64(list_addr(sx), 2 * gs * tokens)
+    # One token is its own layout; no inputs is no bytes (`bblock_pack` divides by `cols`).
+    if tokens == 1 or cols == 0
+        return str_at(r)
+    bblock_pack(str_at(r), cols)
+
+## Why `pack_i8_rows_block` does not run: 0 for none, else a code of `pack_trap` (4: `tokens` from 1 to 16 dividing the
+## length, each token's inputs a multiple of 4 and of `group`).
+fn pack_block_check(x List[float], group int, tokens int) int
+    n := load64(list_addr(x))
+    if tokens < 1 or tokens > 16 or n % tokens != 0
+        return 4
+    cols := n / tokens
+    if cols % 4 != 0
+        return 4
+    c := pack_check(x, group)
+    if c != 0
+        return c
+    if cols % group != 0
+        return 2
+    0
+
+## The kernel (compiler/x64/kernels_pack.ail, compiler/a64/kernels_pack.ail); this body is its definition. It returns the
+## groups done.
+fn vec_pack_i8n(blk int) int
+    pack_i8n_def(blk)
+
+## The one plane of `pack_def` (rt/native/rows.ail, std.gpu.20) with the digits in input order: per group the scale
+## `max / 127.0` (1.0 when 0) and `sum - scale * si` side by side at `blk[40]`, the digits `(x * (1.0 / scale)).round()`.
+fn pack_i8n_def(blk int) int
+    xd := load64(blk)
+    a := load64(blk + 8)
+    group := load64(blk + 24)
+    ng := load64(blk + 32)
+    mut yo := load64(blk + 40)
+    lf := loadf(blk + 48)
+    for gi in 0..ng
+        g := gi * group
+        mut mx := 0.0
+        mut sum := 0.0
+        for j in g..g + group
+            v := loadf(xd + 8 * j)
+            mx = mx.max(v.abs())
+            sum += v
+        s := if mx > 0.0 then mx / lf else 1.0
+        inv := 1.0 / s
+        mut si := 0
+        for j in g..g + group
+            xi := (loadf(xd + 8 * j) * inv).round().to_int()
+            si += xi
+            store8(a + j, xi & 255)
+        storef(yo, s)
+        storef(yo + 8, sum - s * si.to_float())
+        yo += 16
+    ng

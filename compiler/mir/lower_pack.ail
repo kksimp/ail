@@ -1,6 +1,7 @@
-## `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` on a `List[float]` (type.bytes.49, ADR 1411): by
-## `rt.pack_planes` and `rt.pack_i8` (rt/native/pack.ail), after `rt.pack_check`; a failure is a call of `rt.pack_trap` in a
-## cold block.
+## `sx.pack_planes(x, group)` and `sx.pack_i8(x, group)` on a `List[float]` (type.bytes.49, ADR 1411), and
+## `sx.pack_i8_rows(x, group, mid)` (type.bytes.58, kksimp/ail#2133) and `sx.pack_i8_rows_block(x, group, mid, tokens)`
+## (type.bytes.59): by the `rt.` function of the same name (rt/native/pack.ail), after `rt.pack_check`
+## (`rt.pack_block_check`); a failure is a call of `rt.pack_trap` in a cold block.
 use ast
 
 ## The call; none (not this call) for a receiver or arguments it does not take.
@@ -17,14 +18,36 @@ fn Lower.pack_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos a
     g := self.lower_value(args[1].value, Ty.Int)?
     if g.ty != Ty.Int
         return self.unsupported(npos, "`.{name}()` with these arguments")
-    code := call("rt.pack_check", [x.id, g.id], Ty.Int)
+    mut extra := List[int]()
+    if name == "pack_i8_rows" or name == "pack_i8_rows_block"
+        m := self.lower_value(args[2].value, Ty.Float)?
+        if m.ty != Ty.Float
+            return self.unsupported(npos, "`.{name}()` with these arguments")
+        extra.push(m.id)
+    if name == "pack_i8_rows_block"
+        t := self.lower_value(args[3].value, Ty.Int)?
+        if t.ty != Ty.Int
+            return self.unsupported(npos, "`.{name}()` with these arguments")
+        extra.push(t.id)
+    code := if name == "pack_i8_rows_block" then call(
+        "rt.pack_block_check",
+        [x.id, g.id, extra[1]],
+        Ty.Int,
+    ) else call("rt.pack_check", [x.id, g.id], Ty.Int)
     fail := new_block()
     self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
     good := cur
     seal(fail)
     cur = fail
-    texts := trap_texts("type.bytes.49", npos)
+    texts := trap_texts(
+        if name
+            == "pack_i8_rows" then "type.bytes.58" else if name
+            == "pack_i8_rows_block" then "type.bytes.59" else "type.bytes.49",
+        npos,
+    )
     call("rt.pack_trap", [code, texts[0], texts[1]], Ty.Unit)
     finish(unreachable_term())
     cur = good
-    Val(id: call("rt.{name}", [sx.id, x.id, g.id], Ty.Bytes), ty: Ty.Bytes)
+    mut cargs := [sx.id, x.id, g.id]
+    cargs.extend(extra)
+    Val(id: call("rt.{name}", cargs, Ty.Bytes), ty: Ty.Bytes)
