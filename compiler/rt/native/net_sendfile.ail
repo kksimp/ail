@@ -5,9 +5,9 @@
 ## file (`fs.fd_open`) written to a connection without passing through the
 ## program. A plain TCP connection on Linux uses `sendfile(2)` and on macOS
 ## `sendfile(2)` (its BSD form, the count in and out through a pointer), so
-## the kernel copies from the page cache to the socket. A TLS connection
-## must encrypt, and Windows has no `TransmitFile` import yet, so both read
-## the file in 64 KiB parts and write them as `write_bytes` does. The result
+## the kernel copies from the page cache to the socket; Windows uses
+## `TransmitFile` from mswsock.dll (ADR 1507). A TLS connection must encrypt,
+## so it reads the file in 64 KiB parts and writes them as `write_bytes` does. The result
 ## is the number of bytes sent: `count`, or fewer when the file ends first.
 
 NSF_PART := 65536
@@ -27,8 +27,10 @@ fn net_send_file(h int, fd int, off int, count int, at str) int
         sys_exit(1)
     if count == 0
         return 0
-    if load64(o + NET_TLS) != 0 or target() == 3
+    if load64(o + NET_TLS) != 0
         return nsf_copy(o, fd, off, count, at)
+    if target() == 3
+        return nsf_transmit(o, fd, off, count, at)
     sock := load64(o + NET_FD)
     inout := alloc_raw(16, KIND_BYTES)
     mut done := 0
@@ -93,4 +95,62 @@ fn nsf_copy(o int, fd int, off int, count int, at str) int
             net_io_fail(o, e, at)
             return done
         done += n
+    done
+
+## Windows (ADR 1507): `TransmitFile` sends the file from the system cache. The
+## socket is non-blocking, so each call is overlapped: the OVERLAPPED's offset
+## says where in the file to start, and the wait for its event is bounded by the
+## connection's timeout (`CancelIoEx` then, kind `timed_out`). A file the call
+## refuses (not a disk file) is copied as on a TLS connection.
+fn nsf_transmit(o int, fd int, off int, count int, at str) int
+    sock := load64(o + NET_FD)
+    hf := win_h(fd)
+    ev := import_call("CreateEventW", 0, 1, 0, 0)
+    if ev == 0
+        return nsf_copy(o, fd, off, count, at)
+    # OVERLAPPED (32 bytes): Internal, InternalHigh, Offset, OffsetHigh, hEvent;
+    # the bytes sent and the flags go after it.
+    ov := alloc_raw(48, KIND_BYTES)
+    mut done := 0
+    while done < count
+        want := if count - done > NSF_CALL_MAX then NSF_CALL_MAX else count - done
+        pos := off + done
+        store64(ov, 0)
+        store64(ov + 8, 0)
+        store64(ov + 16, pos)
+        store64(ov + 24, ev)
+        store64(ov + 32, 0)
+        import_call("ResetEvent", ev, 0, 0, 0)
+        ok := import_call("TransmitFile", sock, hf, want, 0, ov, 0, 0) & 4294967295
+        if ok == 0
+            code := import_call("WSAGetLastError", 0, 0, 0, 0) & 4294967295
+            if code != 997
+                import_call("CloseHandle", ev, 0, 0, 0)
+                if code == 87 or code == 10045 or code == 1
+                    # ERROR_INVALID_PARAMETER, WSAEOPNOTSUPP, ERROR_INVALID_FUNCTION:
+                    # not a file TransmitFile sends; copy the rest.
+                    return done + nsf_copy(o, fd, pos, count - done, at)
+                net_io_fail(o, wnet_errno(code), at)
+                return done
+            ms := load64(o + NET_TIMEOUT)
+            w := import_call("WaitForSingleObject", ev, if ms > 0 then ms else 4294967295, 0, 0) & 4294967295
+            if w != 0
+                import_call("CancelIoEx", sock, ov, 0, 0)
+                import_call("WSAGetOverlappedResult", sock, ov, ov + 32, 1, ov + 40, 0)
+                import_call("CloseHandle", ev, 0, 0, 0)
+                net_io_fail(o, -110, at)
+                return done
+        store64(ov + 32, 0)
+        if (import_call("WSAGetOverlappedResult", sock, ov, ov + 32, 0, ov + 40, 0) & 4294967295) == 0
+            code := import_call("WSAGetLastError", 0, 0, 0, 0) & 4294967295
+            import_call("CloseHandle", ev, 0, 0, 0)
+            net_io_fail(o, wnet_errno(code), at)
+            return done
+        sent := load64(ov + 32) & 4294967295
+        if sent == 0
+            # The file ended before `count` bytes.
+            break
+        done += sent
+        net_count(NS_OUT, sent)
+    import_call("CloseHandle", ev, 0, 0, 0)
     done
