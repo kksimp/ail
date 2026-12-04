@@ -92,7 +92,7 @@ fn main()
 
 **std.avif.9** — *(experimental, internal)* `av1tx.new_tx()` makes the workspace of the inverse transforms of the AV1
 specification (7.13.2: the DCT of 4 to 64 points, the ADST of 4, 8 and 16 points, the identity transforms, the Walsh-Hadamard
-transform) and `tx.inverse(dq, mut res, log2w, log2h, type, lossless, bit_depth, row_shift)` runs the 2D process of 7.13.3 on the
+transform). `tx.inverse(dq, mut res, log2w, log2h, type, lossless, bit_depth, row_shift)` runs the 2D process of 7.13.3 on the
 dequantised coefficients `dq` into `res` (both `w * h`, row-major), with the intermediate clamping and rounding the specification
 gives. *(ADR 1433)*
 

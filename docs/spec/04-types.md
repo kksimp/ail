@@ -2166,7 +2166,7 @@ fn main()
 ```
 
 **type.bytes.58** — *(experimental)* `sx.pack_i8_rows(x, group, mid)` on a `List[float]` is `pack_i8` (`type.bytes.49`) for
-the GGUF rows calls (`type.bytes.33`, `type.bytes.54`): the same scales, digits and traps, but the digits in the inputs' own
+the GGUF rows calls (`type.bytes.33`, `type.bytes.54`). It has the same scales, digits and traps, but the digits in the inputs' own
 order (as `rows_q4_0`, `rows_q8_0`, `rows_q4_k` and `rows_q6_k` read a plane) and the corrections `mid * (sum - s * k)`
 (`mid` the middle of the weights' range: -0.5 for Q4_0, Q4_K and Q6_K, 0.0 for Q8_0). `sx` holds the `x.len() / group`
 scales followed by as many corrections: for one token and `group` the inputs of one `sx` number of those calls, the two halves

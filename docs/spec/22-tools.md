@@ -3004,7 +3004,7 @@ fn main()
 ```
 
 **prove.cmd.3** — `ail prove --lanes [--json] FILE` builds FILE's code as `ail build` optimises it, without writing an
-executable, and prints `lane ranges (FILE)`, then for each byte dot product (`U8x32.dot4_u8i8`, std.lane.10) left in
+executable, and prints `lane ranges (FILE)`. Then, for each byte dot product (`U8x32.dot4_u8i8`, std.lane.10) left in
 it, under the function it ended up in, ``dot4_u8i8 K: unsigned bytes at most B, from SOURCE: FORM``: `B` is the
 largest byte the unsigned operand can hold, `SOURCE` what gives that bound, and `FORM` the instructions it picks on
 x86-64 without AVX-VNNI (`vpmaddubsw` when `B` is at most 127, else the widening form). The last line is
