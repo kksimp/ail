@@ -1,0 +1,66 @@
+## Lane minimum, maximum and absolute value, and the `List[i32]` loads and stores of `std.lane` (std.lane.18,
+## std.lane.19, ADR 1490). `min`, `max` and `abs` are `lalu` ops (`imm` 7 to 12); `abs` takes its operand twice so
+## the op keeps two operands. `I32x8.load_i32` and `store_i32` are one `lload` or `lstore` at four bytes an element,
+## after the bounds test of `lane_list_ptr`.
+use ast
+
+## The `lalu` form of `min`, `max` and `abs` on an `I16x16` or `I32x8`.
+fn lane_minmax_form(t str, name str) LaneForm?
+    if t != "I16x16" and t != "I32x8"
+        return none
+    wide := if t == "I32x8" then 1 else 0
+    mut f := LaneForm(mop: "lalu", imm: 0, args: [t], ret: t, acc_first: false)
+    match name
+        "min" => f.imm = 7 + 2 * wide
+        "max" => f.imm = 8 + 2 * wide
+        "abs" =>
+            f.imm = 11 + wide
+            f.args = []
+        _ => return none
+    f
+
+## The data address of the `List[i32]` `xs` when its 8 elements from `at` are wholly inside it (std.lane.19); a
+## failure calls `rt.lane_list_trap` in a cold block.
+fn Lower.lane_i32_ptr(mut self, xs int, at int, npos ast.Pos) int
+    last := op("sub", [op("len", [xs], Ty.Int), konst(8, Ty.Int)], Ty.Int)
+    fail := new_block()
+    self.check(op("le", [konst(0, Ty.Int), at], Ty.Bool), fail)
+    self.check(op("le", [at, last], Ty.Bool), fail)
+    good := cur
+    seal(fail)
+    cur = fail
+    texts := trap_texts("std.lane.19", npos)
+    call("rt.lane_list_trap", [texts[0], texts[1]], Ty.Unit)
+    finish(unreachable_term())
+    cur = good
+    p := self.rawop("list_addr", [xs], Ty.Int)
+    self.rawop("load64", [op("add", [p, konst(16, Ty.Int)], Ty.Int)], Ty.Int)
+
+## `I32x8.load_i32(xs, at)`: one `lload` of 32 bytes from element `at`.
+fn Lower.lane_i32_load(mut self, n str, args List[ast.Arg], npos ast.Pos) Val?
+    for a in args
+        if a.label != none or a.mutable
+            return none
+    want := Ty.List(Ty.Sized("i32"))
+    xs := lower_value(args[0].value, want)?
+    at := lower_value(args[1].value, Ty.Int)?
+    if xs.ty != want or at.ty != Ty.Int
+        return none
+    data := self.lane_i32_ptr(xs.id, at.id, npos)
+    x := op("lload", [data, op("shl", [at.id, konst(2, Ty.Int)], Ty.Int)], Ty.Vec4)
+    t := Ty.Struct(n)
+    Val(id: self.lane_obj(t, x), ty: t)
+
+## `v.store_i32(mut xs, at)` on an `I32x8`: one `lstore` of 32 bytes at element `at`.
+fn Lower.lane_i32_store(mut self, r Val, args List[ast.Arg], npos ast.Pos) Val?
+    if args[0].label != none or not args[0].mutable or args[1].label != none or args[1].mutable
+        return none
+    want := Ty.List(Ty.Sized("i32"))
+    xs := deref_use(lower_value(args[0].value, want)?, npos)
+    at := lower_value(args[1].value, Ty.Int)?
+    if xs.ty != want or at.ty != Ty.Int
+        return none
+    v := self.lane_vec(r.id)
+    data := self.lane_i32_ptr(xs.id, at.id, npos)
+    emit(inst(-1, "lstore", [data, op("shl", [at.id, konst(2, Ty.Int)], Ty.Int), v]), Ty.Unit)
+    Val(id: -1, ty: Ty.Unit)

@@ -102,7 +102,7 @@ fn lane_form(t str, name str, n int?) LaneForm?
             f.mop = if name.starts_with("shl") then "lshl" else "lshr"
             f.imm = width * 256 + c
             f.args = []
-        _ => return none
+        _ => return lane_minmax_form(t, name)
     if f.mop == ""
         return none
     f
@@ -127,6 +127,8 @@ fn Lower.lane_call(mut self, s str, name str, r Val, args List[ast.Arg], npos as
     t := s.split(".").last() else ""
     if name == "store_u8" and t == "I16x16" and args.len() == 2
         return self.lane_list_store(s, r, args, npos)
+    if name == "store_i32" and t == "I32x8" and args.len() == 2
+        return self.lane_i32_store(r, args, npos)
     count := if args.len() == 1 then lane_count(args[0]) else none
     if name == "get"
         return self.lane_get(t, r, count)
@@ -147,6 +149,8 @@ fn Lower.lane_call(mut self, s str, name str, r Val, args List[ast.Arg], npos as
         for k in 0..args.len()
             v := lower_value(args[k].value, lane_ty(s, form.args[k]))?
             ops.push(self.lane_vec(v.id))
+    if form.mop == "lalu" and ops.len() == 1
+        ops.push(ops[0])
     if form.acc_first
         ops = [ops[2], ops[0], ops[1]]
     if form.ret == "int"
@@ -184,6 +188,8 @@ fn Lower.lane_static(mut self, n str, name str, args List[ast.Arg], npos ast.Pos
         return self.lane_from_list(n, args)
     if name == "load_u8" and n.ends_with(".I16x16") and args.len() == 2
         return self.lane_list_load(n, args, npos)
+    if name == "load_i32" and n.ends_with(".I32x8") and args.len() == 2
+        return self.lane_i32_load(n, args, npos)
     bcast := name == "bcast16"
     if (name != "load" and not bcast)
         or args.len() != 2
