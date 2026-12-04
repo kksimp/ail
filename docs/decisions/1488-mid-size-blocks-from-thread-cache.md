@@ -28,7 +28,7 @@ flushes the caches as before, so the sweep, the page tags and the collector's vi
 
 Measured (same binary but the runtime, alternated, 5 runs each, 48 tokens, median): 4,200 ms before, 3,914 ms after
 (7%); allocation-lock waits per 16 tokens 5,045 before, 2,679 after; tokens identical. The cloud box is noisy (one
-build spans 3.8 to 4.4 s); the Mac A/B is in the pull request.
+build spans 3.8 to 4.4 s); on the M2 the change is neutral (64 tokens, median 2,262 ms before and 2,249 after with `AIL_THREADS` unset, 2,861 and 2,856 with 8 threads; tokens identical): with 4 workers the lock was not contended there.
 
 ## Rejected alternatives
 
