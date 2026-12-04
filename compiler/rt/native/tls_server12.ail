@@ -69,7 +69,11 @@ fn ts12_hello(st int, info int, alpn int, alpnn int) int
             "the client offers only TLS 1.1 or older; AIL's TLS server speaks TLS 1.2 and 1.3 (protocol_version)",
         )
     if load64(st + TSS_STAGE) == TSS_RETRY
-        return ts_fail(st, 47, "the client dropped TLS 1.3 after a HelloRetryRequest (illegal_parameter)")
+        return ts_fail(
+            st,
+            47,
+            "the client dropped TLS 1.3 after a HelloRetryRequest (illegal_parameter)",
+        )
     groups := load64(info + TSH_GROUPS)
     if groups.bit_and(3) == 0
         return ts_fail(
@@ -97,6 +101,14 @@ fn ts12_hello(st int, info int, alpn int, alpnn int) int
         )
     store64(info + TSH_SCHEME, scheme)
     rsa := load64(cfg + TK_KT) == TK_RSA
+    if not rsa and groups.bit_and(2) == 0
+        # In TLS 1.2 the client's groups also name the curves it verifies
+        # ECDSA certificates on (RFC 8422 section 5.1.1).
+        return ts_fail(
+            st,
+            40,
+            "the client doesn't offer secp256r1, the curve of this server's ECDSA certificate (handshake_failure)",
+        )
     p := load64(info + TSH_SUITES)
     mut suite := 0
     mut i := 0
@@ -278,23 +290,23 @@ fn ts12_flight(o int, st int, info int) int
     group := if load64(info + TSH_GROUPS).bit_and(1) != 0 then 29 else 23
     store64(k + TS12_GROUP, group)
     sec := k + TS12_ECDH
-    pub := alloc_raw(72, KIND_BYTES)
+    kpub := alloc_raw(72, KIND_BYTES)
     mut pn := 32
     if tc_random(sec, 32) < 0
         return ts_fail(st, 80, "no secure random numbers")
     if group == 29
-        x25519_base(pub, sec)
+        x25519_base(kpub, sec)
     else
         while not p256_secret_ok(sec)
             if tc_random(sec, 32) < 0
                 return ts_fail(st, 80, "no secure random numbers")
-        p256_public_raw(pub, sec)
+        p256_public_raw(kpub, sec)
         pn = 65
     ske := alloc_raw(1200, KIND_BYTES)
     store8(ske + 4, 3)
     tc_w16(ske, 5, group)
     store8(ske + 7, pn)
-    copy_bytes(ske + 8, pub, pn)
+    copy_bytes(ske + 8, kpub, pn)
     params := 4 + pn
     signed := alloc_raw(64 + params + 8, KIND_BYTES)
     copy_bytes(signed, k + TS12_CR, 64)
@@ -355,7 +367,11 @@ fn ts12_finish(o int, st int) int
     if e != 0
         return e
     if load64(st + TS_HSN) != m
-        return ts_fail(st, 10, "the client sent more after its ClientKeyExchange (unexpected_message)")
+        return ts_fail(
+            st,
+            10,
+            "the client sent more after its ClientKeyExchange (unexpected_message)",
+        )
     tc_drop(st)
     # The master secret (RFC 7627 section 4 when the client asked for it).
     ms := k + TS12_MS
