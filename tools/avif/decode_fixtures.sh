@@ -5,7 +5,8 @@
 # delta q and delta lf, segmentation, low and high quantisers); the dec_f* set turns the filters
 # on, one at a time and then together across the same paths. Their source is a noisy Mandelbrot
 # set, so libaom picks natural-image tools. The dec_p* set is FFmpeg's testsrc2 pattern, for which
-# libaom picks palette blocks. Then the expected output of tests/cases/av1_decode from FFmpeg's
+# libaom picks palette blocks. The dec_ibc* set
+# repeats a 16x16 noise tile, for which libaom picks intra block copy. Then the expected output of tests/cases/av1_decode from FFmpeg's
 # dav1d and libaom decoders (tools/avif/decode_golden.py). Needs ffmpeg with libaom-av1 and libdav1d.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -53,4 +54,17 @@ mkp pal 128x96 -still-picture 1 -cpu-used 6 -pix_fmt yuv420p -crf 30
 mkp pal10 96x64 -still-picture 1 -cpu-used 4 -pix_fmt yuv420p10le -crf 30
 mkp pal444 96x64 -still-picture 1 -cpu-used 4 -pix_fmt yuv444p -crf 30
 mkp palgray 96x64 -still-picture 1 -cpu-used 4 -pix_fmt gray -crf 30
+mki() { # name tiles options...: intra block copy (libaom uses it only at cpu-used 1 and below on screen content)
+    local name=$1 tiles=$2
+    shift 2
+    ffmpeg -hide_banner -loglevel error -y -f lavfi \
+        -i "color=gray:s=16x16:r=25,noise=alls=60:allf=t,loop=loop=-1:size=1,tile=$tiles,fps=25" -frames:v 1 \
+        -c:v libaom-av1 -b:v 0 -still-picture 1 -cpu-used 1 "$@" -f obu "$out/dec_$name.obu"
+}
+s=tune-content=screen:enable-intrabc=1
+mki ibc 8x10 -pix_fmt yuv420p -crf 45 -aom-params $s
+mki ibc444 8x10 -pix_fmt yuv444p -crf 45 -aom-params $s
+mki ibc10 8x10 -pix_fmt yuv420p10le -crf 45 -aom-params $s
+mki ibcgray 8x10 -pix_fmt gray -crf 45 -aom-params $s
+mki ibcsb128 12x18 -pix_fmt yuv420p -crf 50 -aom-params $s:sb-size=128
 python3 tools/avif/decode_golden.py "$out"/dec_*.obu > tests/cases/av1_decode.out
