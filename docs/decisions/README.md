@@ -1263,6 +1263,9 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1483](1483-field-lists-before-guards.md) | Field lists before the bounds guards; stepped `bytes` reads in the guard (native.bce.20, native.bce.21) *(delegated)* | Accepted | 2026-12-03 |
 | [1490](1490-lane-min-max-abs-i32-lists.md) | Lane `min`, `max` and `abs`, and `List[i32]` lane loads and stores (std.lane.18, std.lane.19) *(delegated)* | Accepted | 2026-12-03 |
 | [1491](1491-gpu-attention-split.md) | The decode step's attention split over threadgroups from position 640 (std.gpu.50) *(delegated)* | Accepted | 2026-12-04 |
+| [1494](1494-gpu-cuda-host-ptx.md) | `std.gpu` on NVIDIA: a CUDA driver host and a SPIR-V to PTX translator; `|` alternatives in an `extern c` library string (std.gpu.58, ffi.load.1) *(delegated)* | Accepted | 2026-12-04 |
+| [1495](1495-gpu-vulkan-windows-device-memory.md) | `std.gpu` on Windows (`vulkan-1.dll`) and weights in device memory on discrete GPUs (std.gpu.59) *(delegated)* | Accepted | 2026-12-04 |
+| [1496](1496-gpu-accel-vulkan-spirv.md) | `--accel` on Linux and Windows: the offloaded comprehension as SPIR-V on Vulkan (std.gpu.60) *(delegated)* | Accepted | 2026-12-04 |
 | [1530](1530-conn-send-file.md) | `Conn.send_file`: zero-copy file sends on a connection (std.net.96) *(delegated)* | Accepted | 2026-12-04 |
 | [1531](1531-tls-certs-from-text-and-sni.md) | TLS certificates from text, SNI over many certificates, `set_certs` (std.net.97) *(delegated)* | Accepted | 2026-12-04 |
 | [1532](1532-tls-server-session-tickets.md) | Session tickets and resumption on the TLS server, `c.resumed()` (std.net.98) *(delegated)* | Accepted | 2026-12-04 |
@@ -1271,3 +1274,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1535](1535-tls-ocsp-stapling.md) | OCSP stapling on the TLS server: `l.set_ocsp(i, response)`, checked against the certificate, TLS 1.3 and 1.2 (std.net.101) *(delegated)* | Accepted | 2026-12-04 |
 | [1536](1536-tls-client-certificates.md) | Client certificates on the TLS server (mTLS): `l.verify_clients(roots, required)`, `c.client_cert()`, `c.client_name()`, no resumption (std.net.102) *(delegated)* | Accepted | 2026-12-04 |
 | [1537](1537-listen-options.md) | `net.listen_with`: backlog, `SO_REUSEPORT`, adopting an inherited listener, `l.fd()` (std.net.103) *(delegated)* | Accepted | 2026-12-04 |
+| [1538](1538-drop-privileges.md) | `proc.drop_privileges(user, group)`: a root server gives root up after binding (std.proc.16) *(delegated)* | Accepted | 2026-12-04 |
