@@ -1273,7 +1273,14 @@ pub fn Stream.window(self) int
 ## buffered meanwhile. A handler that returns without `finish` has its
 ## stream finished (or answered `500` if it never responded).
 pub fn serve_streams(conn net.Conn, handler fn(Stream)) ! H2Error
+    serve_streams_after(conn, b"", handler)?
+
+## std.net.http2.15: `serve_streams` on a connection whose first bytes,
+## `early`, were already read by the caller (a server that looked for the
+## h2c preface before choosing HTTP/1.1 or HTTP/2).
+pub fn serve_streams_after(conn net.Conn, early bytes, handler fn(Stream)) ! H2Error
     mut first := new_session(conn)
+    first.buf = early
     first.streaming = true
     sess := ref first
     sess.c_start()
