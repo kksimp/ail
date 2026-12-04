@@ -12,6 +12,9 @@
 ## activations (sub-block `h` from v`20 + 2h`).
 use codegen
 
+## How far ahead in each row the kernel prefetches, in bytes (0: no prefetch).
+Q4B_PF := 1152
+
 ## The scales of the four rows' super-blocks as words in v4 to v11, the mins as halfwords in v24 to v27. v16 and v17 are
 ## scratch. The bytes are unpacked as `q4a_unpack` does.
 fn q4b_unpack(mut a Asm)
@@ -63,6 +66,9 @@ fn rows4q1_kernel(mut a Asm)
     a.vzero(28)
     a.vzero(29)
     a.bind(sb)
+    if Q4B_PF > 0
+        for r in 0..4
+            a.lprfm(1 + r, Q4B_PF, 1)
     q4b_unpack(mut a)
     for r in 0..4
         a.vzero(r)
