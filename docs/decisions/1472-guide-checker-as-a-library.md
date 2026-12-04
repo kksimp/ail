@@ -65,7 +65,8 @@ process, once a token, on text that is unfinished by construction.
   only `follow` to mask.
 - **The expected type (level 4).** `Guide.expected(text, std) Expected` gives the type the value at the end of the
   text must have and what in scope fits it, best first: the checker's answer for a `uhwhatnow?` hole (expr.hole.3, ADR
-  0868) put where the next value goes, with the brackets the last statement leaves open closed after it. After `p.` the
+  0868) put where the next value goes, with the brackets the last statement leaves open closed after it. The checker types no argument of a call with the
+  wrong count (expr.call.1), so a call short of arguments gets a `todo` for each missing one and is checked again. After `p.` the
   hole stands where the path starts and only the fits that start with it are kept (`p.name`, `p.area()`). A place that
   takes any type (`x := `) is unknown, as is one where no value may start. A runner uses it to rank the names of
   `names` and to pick an argument, never to mask.
@@ -94,10 +95,10 @@ Names: at every `x.m` and call `f(` of the 300 corpus programs (17,431 places), 
 15,389 (88%; the rest are receivers broken over lines or unfinished statements), and the name written there was listed
 in 15,180 of those (98.6%). About 2.3 ms a call, so a runner asks once per name position, not per token.
 
-Expected type: at every call argument and `return` value of the 300 corpus programs that starts with a name (7,519
-places), the checker named the type in 3,959 (53%; the rest take any type, such as a generic parameter, or a
-receiver the checker does not see yet). The name written there was the first fit in 2,040 of those (52%) and among the
-eight shown in 2,620 (66%). About 2.4 ms a call.
+Expected type: at every call argument and `return` value of the 300 corpus programs that starts with a name (7,259
+places), the checker named the type in 5,447 (75%; most of the rest are the first argument of `assert_eq` or `print`,
+which take any type). The name written there was the first fit in 2,959 of those (54%) and among the eight shown in
+3,942 (72%). About 2.7 ms a call.
 
 Soundness: every prefix of every file `tools/check-grammar.py` checks (3,384 files, 4.98 million prefixes), cut at each line
 start, line end and word boundary, is never `dead`; every character prefix of the three programs above is never `dead`.
