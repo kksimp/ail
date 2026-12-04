@@ -1,6 +1,7 @@
 ## std.gpu.54: weights from a mapped file (`fs.map`) with no `bytes` copies: `Device.upload_range`, `Buffer.put_range` and
 ## `Device.map_range` hold the file's bytes, a kernel reads a mapped range that does not start on a page as an uploaded one,
-## and `token.upload_qmat_at` and `upload_kmat_at` make the matrices of `upload_qmat` and `upload_kmat`. Prints
+## and `token.upload_qmat_at` and `upload_kmat_at` make the matrices of `upload_qmat` and `upload_kmat`;
+## `upload_qmat_parts_at` keeps each part in its own buffers. Prints
 ## `gpu map ok` on every host: where there is no GPU it stops there.
 use std.gpu
 use std.gpu.token
@@ -75,6 +76,25 @@ fn main() ! gpu.GpuError
         # a matrix with no output bias has a stand-in buffer of two numbers, which nothing reads
         if a.has_bias
             assert(a.bias.take(4 * n) == b.bias.take(4 * n), "the same output bias")
+    # the parts form: each part in its own mapped buffers, every part but the last a multiple of 64 rows
+    q64 := token.QSpan(
+        rows: 64,
+        w: span(20480, 2048),
+        sc: span(22528, 256),
+        bi: span(22784, 256),
+        bias: [],
+    )
+    one := token.upload_qmat_parts_at(dev, view, cols, [q1])?
+    assert(one.mparts.len() == 0 and one.rows == 4, "one part is the plain matrix")
+    pm := token.upload_qmat_parts_at(dev, view, cols, [q64, q2])?
+    assert(pm.rows == 66 and pm.has_bias and pm.mparts.len() == 2, "two parts of their own")
+    for i in 0..2
+        s := [q64, q2][i]
+        mp := pm.mparts[i]
+        assert(mp.rows == s.rows, "the part's rows")
+        assert(mp.w.take(s.w.len) == data[s.w.off..s.w.off + s.w.len], "the part's weights")
+        assert(mp.sc.take(s.sc.len) == data[s.sc.off..s.sc.off + s.sc.len], "the part's scales")
+        assert(mp.bi.take(s.bi.len) == data[s.bi.off..s.bi.off + s.bi.len], "the part's biases")
     # K-quant parts: adjacent in the file and of one format make one range, the others one each
     k1 := token.KSpan(fmt: 4, rows: 2, w: span(256, 288), bias: [])
     k2 := token.KSpan(fmt: 4, rows: 1, w: span(544, 144), bias: [])

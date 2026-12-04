@@ -1,11 +1,16 @@
-## std.image.avif (spec std.avif.1-5, ADR 1408): what an AVIF file says about its
-## picture, read from the HEIF container (ISO 14496-12 boxes, ISO 23008-12) without
-## decoding the AV1 data: the size, bit depth, chroma format, whether it has
-## an alpha plane and whether it is an image sequence. There is no pixel decoder yet:
-## AV1 intra decoding is a separate, much larger piece of work (issue 1759).
+## std.image.avif (spec std.avif.1-5 and 10-12, ADRs 1408 and 1433): what an AVIF file
+## says about its picture, read from the HEIF container (ISO 14496-12 boxes, ISO 23008-12):
+## the size, bit depth, chroma format, whether it has an alpha plane and whether it is an
+## image sequence; and `avif.decode`, the picture as RGBA, through the AV1 intra decoder of
+## std.image.av1dec.
 ##
 ##     i := avif.info(fs.read_bytes("a.avif")?)?
 ##     print("{i.width}x{i.height} {i.depth}-bit {i.chroma} alpha {i.alpha}")
+##     img := avif.decode(fs.read_bytes("a.avif")?)?
+
+use std.image
+use std.image.av1
+use std.image.av1dec
 
 ## Why an AVIF file could not be read (std.avif.5).
 pub error struct AvifError "avif: {self.why}"
@@ -113,6 +118,100 @@ fn item_id(data bytes, at int, wide bool) int
 
 ## The brands, size, bit depth, chroma format and alpha of an AVIF file, read from its boxes (std.avif.2).
 pub fn info(data bytes) Info ! AvifError
+    h := read_heif(data)?
+    mut width := 0
+    mut height := 0
+    mut have_size := false
+    mut av1c := -1
+    for pr in h.props_of(h.primary)
+        if pr.kind == "ispe" and pr.end - pr.body >= 12
+            width = data.u32_be(pr.body + 4)
+            height = data.u32_be(pr.body + 8)
+            have_size = true
+        elif pr.kind == "av1C"
+            av1c = pr.body
+    if not have_size
+        return bad(AvifKind.BadImage, "the primary item has no ispe property")
+    if av1c < 0
+        # a grid or other derived image: the codec configuration is on its first input
+        for pair in h.dimg
+            if pair.0 == h.primary and av1c < 0
+                for pr in h.props_of(pair.1)
+                    if pr.kind == "av1C"
+                        av1c = pr.body
+    if av1c < 0
+        return bad(AvifKind.BadImage, "the primary item has no av1C property")
+    if width < 1 or height < 1
+        return bad(AvifKind.BadImage, "the size {width}x{height} is not positive")
+    b2 := data[av1c + 2].to_int()
+    depth := if (b2 & 32) != 0 then 12 elif (b2 & 64) != 0 then 10 else 8
+    ssx := (b2 >> 3) & 1
+    ssy := (b2 >> 2) & 1
+    chroma := if (b2 & 16) != 0 then "4:0:0" elif ssx == 1
+        and ssy == 1 then "4:2:0" elif ssx == 1 then "4:2:2" else "4:4:4"
+    Info(
+        width: width,
+        height: height,
+        depth: depth,
+        chroma: chroma,
+        alpha: h.alpha_of(data, h.primary) >= 0,
+        animated: h.brands.split(" ").contains("avis"),
+    )
+
+# ---- the HEIF item graph (ISO 23008-12) ----
+
+## One item: its type (`infe`), where its bytes are (`iloc`: construction method 0 is the
+## file, 1 the `idat` box; extents are offset and length pairs) and its property indices.
+struct Item
+    id int
+    kind str
+    method int
+    extents List[(int, int)]
+
+## The parts of the `meta` box the decoder uses.
+struct Heif
+    brands str
+    primary int
+    items List[Item]
+    props List[Prop]
+    assoc Map[int, List[int]]
+    auxl List[(int, int)]
+    dimg List[(int, int)]
+    prem List[(int, int)]
+    idat_body int
+    idat_end int
+
+fn Heif.props_of(self, id int) List[Prop]
+    mut out := List[Prop]()
+    for p in self.assoc.get(id) else []
+        pr := self.props.get(p - 1) else continue
+        out.push(pr)
+    out
+
+## The item whose `auxl` reference names `id` and whose `auxC` type is alpha, or -1.
+fn Heif.alpha_of(self, data bytes, id int) int
+    for pair in self.auxl
+        if pair.1 == id
+            for pr in self.props_of(pair.0)
+                if pr.kind == "auxC" and data[pr.body + 4..pr.end].text().contains("alpha")
+                    return pair.0
+    -1
+
+fn Heif.item(self, id int) Item?
+    for it in self.items
+        if it.id == id
+            return it
+    none
+
+## An unsigned big-endian number of `n` bytes (0, 4 or 8; iloc field sizes).
+fn read_n(data bytes, at int, n int) int
+    mut v := 0
+    for i in 0..n
+        v = v * 256 + data[at + i].to_int()
+    v
+
+## The meta box of an AVIF file: brands, primary item, items, properties and references.
+fn read_heif(data bytes) Heif ! AvifError
     found := brands(data)
     if found == ""
         return bad(AvifKind.NotAvif, "the data has no ftyp box naming avif or avis")
@@ -153,6 +252,7 @@ pub fn info(data bytes) Info ! AvifError
     # the references: kind -> (from, to) pairs
     mut auxl := List[(int, int)]()
     mut dimg := List[(int, int)]()
+    mut prem := List[(int, int)]()
     iref := find(inner, "iref")
     if iref != none
         r := iref else return bad(AvifKind.BadImage, "there is no iref box")
@@ -167,52 +267,420 @@ pub fn info(data bytes) Info ! AvifError
                     auxl.push((from, to))
                 elif b.kind == "dimg"
                     dimg.push((from, to))
-    mut width := 0
-    mut height := 0
-    mut have_size := false
-    mut av1c := -1
-    for p in assoc.get(primary) else []
-        pr := props.get(p - 1) else continue
-        if pr.kind == "ispe" and pr.end - pr.body >= 12
-            width = data.u32_be(pr.body + 4)
-            height = data.u32_be(pr.body + 8)
-            have_size = true
-        elif pr.kind == "av1C"
-            av1c = pr.body
-    if not have_size
-        return bad(AvifKind.BadImage, "the primary item has no ispe property")
-    if av1c < 0
-        # a grid or other derived image: the codec configuration is on its first input
-        for pair in dimg
-            if pair.0 == primary and av1c < 0
-                for p in assoc.get(pair.1) else []
-                    pr := props.get(p - 1) else continue
-                    if pr.kind == "av1C"
-                        av1c = pr.body
-    if av1c < 0
-        return bad(AvifKind.BadImage, "the primary item has no av1C property")
-    if width < 1 or height < 1
-        return bad(AvifKind.BadImage, "the size {width}x{height} is not positive")
-    b2 := data[av1c + 2].to_int()
-    depth := if (b2 & 32) != 0 then 12 elif (b2 & 64) != 0 then 10 else 8
-    ssx := (b2 >> 3) & 1
-    ssy := (b2 >> 2) & 1
-    chroma := if (b2 & 16) != 0 then "4:0:0" elif ssx == 1
-        and ssy == 1 then "4:2:0" elif ssx == 1 then "4:2:2" else "4:4:4"
-    mut alpha := false
-    for pair in auxl
-        if pair.1 == primary
-            for p in assoc.get(pair.0) else []
-                pr := props.get(p - 1) else continue
-                if pr.kind == "auxC"
-                    urn := data[pr.body + 4..pr.end].text()
-                    if urn.contains("alpha")
-                        alpha = true
-    Info(
-        width: width,
-        height: height,
-        depth: depth,
-        chroma: chroma,
-        alpha: alpha,
-        animated: found.split(" ").contains("avis"),
+                elif b.kind == "prem"
+                    prem.push((from, to))
+    mut items := List[Item]()
+    # iinf (8.11.6): the item types.
+    if iinf := find(inner, "iinf")
+        wide := data[iinf.body].to_int() != 0
+        first := iinf.body + 4 + (if wide then 4 else 2)
+        for b in children(data, first, iinf.end)?
+            if b.kind != "infe" or b.end - b.body < 12
+                continue
+            v := data[b.body].to_int()
+            if v < 2
+                continue
+            id := item_id(data, b.body + 4, v >= 3)
+            t := b.body + 4 + (if v >= 3 then 4 else 2) + 2
+            if t + 4 > b.end
+                return bad(AvifKind.BadBox, "the infe box of item {id} has no item type")
+            items.push(Item(id: id, kind: data[t..t + 4].text(), method: 0, extents: []))
+    # iloc (8.11.3): where each item's bytes are.
+    if iloc := find(inner, "iloc")
+        locs := read_iloc(data, iloc)?
+        for loc in locs
+            mut i := 0
+            while i < items.len()
+                if items[i].id == loc.id
+                    items[i].method = loc.method
+                    items[i].extents = loc.extents
+                i += 1
+    mut idat_body := -1
+    mut idat_end := -1
+    if idat := find(inner, "idat")
+        idat_body = idat.body
+        idat_end = idat.end
+    Heif(
+        brands: found,
+        primary: primary,
+        items: items,
+        props: props,
+        assoc: assoc,
+        auxl: auxl,
+        dimg: dimg,
+        prem: prem,
+        idat_body: idat_body,
+        idat_end: idat_end,
     )
+
+## The entries of an iloc box, as items with no type.
+fn read_iloc(data bytes, b Box) List[Item] ! AvifError
+    if b.end - b.body < 8
+        return bad(AvifKind.BadBox, "the iloc box is too short")
+    version := data[b.body].to_int()
+    if version > 2
+        return bad(AvifKind.Unsupported, "iloc version {version}")
+    sizes := data[b.body + 4].to_int()
+    sizes2 := data[b.body + 5].to_int()
+    off_size := sizes >> 4
+    len_size := sizes & 15
+    base_size := sizes2 >> 4
+    index_size := if version >= 1 then sizes2 & 15 else 0
+    mut at := b.body + 6
+    count := if version < 2 then data.u16_be(at) else data.u32_be(at)
+    at += if version < 2 then 2 else 4
+    mut out := List[Item]()
+    for _ in 0..count
+        head := (if version < 2 then 2 else 4) + (if version >= 1 then 2 else 0) + 2 + base_size + 2
+        if at + head > b.end
+            return bad(AvifKind.Truncated, "the iloc box ends inside an entry")
+        id := if version < 2 then data.u16_be(at) else data.u32_be(at)
+        at += if version < 2 then 2 else 4
+        mut method := 0
+        if version >= 1
+            method = data.u16_be(at) & 15
+            at += 2
+        at += 2
+        base := read_n(data, at, base_size)
+        at += base_size
+        n := data.u16_be(at)
+        at += 2
+        mut extents := List[(int, int)]()
+        for _ in 0..n
+            if at + index_size + off_size + len_size > b.end
+                return bad(AvifKind.Truncated, "the iloc box ends inside an extent")
+            at += index_size
+            off := read_n(data, at, off_size)
+            at += off_size
+            len := read_n(data, at, len_size)
+            at += len_size
+            extents.push((base + off, len))
+        out.push(Item(id: id, kind: "", method: method, extents: extents))
+    out
+
+## The bytes of an item, its extents joined.
+fn item_bytes(data bytes, h Heif, it Item) bytes ! AvifError
+    if it.method == 2
+        return bad(
+            AvifKind.Unsupported,
+            "item {it.id} is built from other items (iloc construction method 2)",
+        )
+    if it.extents.len() == 0
+        return bad(AvifKind.BadImage, "item {it.id} has no data (no iloc entry)")
+    mut base := 0
+    mut limit := data.len()
+    if it.method == 1
+        if h.idat_body < 0
+            return bad(AvifKind.BadImage, "item {it.id} is in an idat box, and there is none")
+        base = h.idat_body
+        limit = h.idat_end
+    mut out := List[u8]()
+    for e in it.extents
+        start := base + e.0
+        end := if e.1 == 0 then limit else start + e.1
+        if start < base or end > limit or start > end
+            return bad(AvifKind.Truncated, "item {it.id} runs past the data")
+        out.push_bytes(data[start..end])
+    bytes.from_list(out)
+
+# ---- decoding (std.avif.10 to std.avif.12) ----
+
+## A decoded item before colour conversion: Y, then U and V unless monochrome.
+struct Pic
+    width int
+    height int
+    depth int
+    mono bool
+    sx int
+    sy int
+    pw List[int]
+    planes List[List[int]]
+    full_range bool
+    matrix int
+
+## The picture of an AVIF file as RGBA (std.avif.10): the primary item (one AV1 image, or a
+## grid of them, std.avif.12) converted from YUV with its colour information, and its alpha
+## auxiliary image if it has one (std.avif.11).
+pub fn decode(data bytes) image.Image ! AvifError
+    h := read_heif(data)?
+    pic := decode_item(data, h, h.primary, true)?
+    mut matrix := pic.matrix
+    for pr in h.props_of(h.primary)
+        if pr.kind == "colr"
+            and pr.end - pr.body >= 11
+            and data[pr.body..pr.body + 4].text() == "nclx"
+            matrix = data.u16_be(pr.body + 8)
+    mut alpha := Pic(
+        width: 0,
+        height: 0,
+        depth: 8,
+        mono: true,
+        sx: 0,
+        sy: 0,
+        pw: [],
+        planes: [[]],
+        full_range: true,
+        matrix: 2,
+    )
+    mut premultiplied := false
+    a := h.alpha_of(data, h.primary)
+    if a >= 0
+        ap := decode_item(data, h, a, true)?
+        if ap.width != pic.width or ap.height != pic.height
+            return bad(
+                AvifKind.BadImage,
+                "the alpha image is {ap.width}x{ap.height}, the colour image {pic.width}x{pic.height}",
+            )
+        alpha = full_range_alpha(ap)
+        # A `prem` reference from the colour image to its alpha (ISO 23008-12 6.6.1).
+        for pair in h.prem
+            if pair.0 == h.primary and pair.1 == a
+                premultiplied = true
+    pixels := to_rgba(pic, matrix, alpha, premultiplied)?
+    image.image(pic.width, pic.height, pixels) else err
+        return bad(AvifKind.Unsupported, err.why)
+
+## One image item: an `av01` item decoded by std.image.av1dec, or a `grid` of them (std.avif.12).
+fn decode_item(data bytes, h Heif, id int, grid_ok bool) Pic ! AvifError
+    it := h.item(id) else return bad(AvifKind.BadImage, "item {id} has no infe entry")
+    payload := item_bytes(data, h, it)?
+    if it.kind == "av01"
+        p := av1dec.decode(payload) else err
+            kind := if err.kind
+                == av1.Av1Kind.Unsupported then AvifKind.Unsupported else AvifKind.BadImage
+            return bad(kind, "item {id}: {err.why}")
+        return Pic(
+            width: p.width,
+            height: p.height,
+            depth: p.bit_depth,
+            mono: p.mono,
+            sx: p.sub_x,
+            sy: p.sub_y,
+            pw: p.pw,
+            planes: p.planes,
+            full_range: p.stream.seq.color_range == 1,
+            matrix: p.stream.seq.matrix,
+        )
+    if it.kind == "grid" and grid_ok
+        return decode_grid(data, h, id, payload)
+    bad(AvifKind.Unsupported, "item {id} is of type {it.kind}")
+
+## A grid item (ISO 23008-12 6.6.2.3): rows x columns tiles of one size, in `dimg` order,
+## placed left to right and top to bottom, the result cut to the output size.
+fn decode_grid(data bytes, h Heif, id int, desc bytes) Pic ! AvifError
+    if desc.len() < 8
+        return bad(AvifKind.BadImage, "the grid of item {id} is {desc.len()} bytes")
+    rows := desc[2].to_int() + 1
+    cols := desc[3].to_int() + 1
+    wide := (desc[1].to_int() & 1) != 0
+    if wide and desc.len() < 12
+        return bad(AvifKind.BadImage, "the grid of item {id} is {desc.len()} bytes")
+    out_w := if wide then desc.u32_be(4) else desc.u16_be(4)
+    out_h := if wide then desc.u32_be(8) else desc.u16_be(6)
+    mut tiles := List[int]()
+    for pair in h.dimg
+        if pair.0 == id
+            tiles.push(pair.1)
+    if tiles.len() != rows * cols
+        return bad(
+            AvifKind.BadImage,
+            "the grid of item {id} is {rows}x{cols} and has {tiles.len()} tiles",
+        )
+    first := decode_item(data, h, tiles[0], false)?
+    tw := first.width
+    th := first.height
+    if out_w < 1
+        or out_h < 1
+        or tw * cols < out_w
+        or th * rows < out_h
+        or tw * (cols - 1) >= out_w
+        or th * (rows - 1) >= out_h
+        return bad(
+            AvifKind.BadImage,
+            "the grid of item {id}: {cols}x{rows} tiles of {tw}x{th} do not make {out_w}x{out_h}",
+        )
+    n := if first.mono then 1 else 3
+    mut pw := List[int]()
+    mut planes := List[List[int]]()
+    for p in 0..n
+        sx := if p > 0 then first.sx else 0
+        sy := if p > 0 then first.sy else 0
+        w := (out_w + sx) >> sx
+        hh := (out_h + sy) >> sy
+        pw.push(w)
+        planes.push([0 for _k in 0..(w * hh)])
+    for t in 0..tiles.len()
+        tile := if t == 0 then first else decode_item(data, h, tiles[t], false)?
+        if tile.width != tw
+            or tile.height != th
+            or tile.depth != first.depth
+            or tile.mono != first.mono
+            or tile.sx != first.sx
+            or tile.sy != first.sy
+            return bad(
+                AvifKind.BadImage,
+                "the tiles of the grid of item {id} differ in size or format",
+            )
+        for p in 0..n
+            sx := if p > 0 then first.sx else 0
+            sy := if p > 0 then first.sy else 0
+            x0 := ((t % cols) * tw) >> sx
+            y0 := ((t / cols) * th) >> sy
+            w := pw[p]
+            hh := planes[p].len() / w
+            src_w := tile.pw[p]
+            src_h := tile.planes[p].len() / src_w
+            for y in 0..src_h
+                if y0 + y < hh
+                    for x in 0..src_w
+                        if x0 + x < w
+                            planes[p][(y0 + y) * w + x0 + x] = tile.planes[p][y * src_w + x]
+    Pic(
+        width: out_w,
+        height: out_h,
+        depth: first.depth,
+        mono: first.mono,
+        sx: first.sx,
+        sy: first.sy,
+        pw: pw,
+        planes: planes,
+        full_range: first.full_range,
+        matrix: first.matrix,
+    )
+
+## An alpha image with a limited range Y plane stretched to full range (std.avif.11).
+fn full_range_alpha(p0 Pic) Pic
+    mut p := p0
+    if p.full_range
+        return p
+    max := (1 << p.depth) - 1
+    shift := p.depth - 8
+    mut i := 0
+    while i < p.planes[0].len()
+        v := ((p.planes[0][i] - (16 << shift)) * max + (219 << shift) / 2) / (219 << shift)
+        p.planes[0][i] = if v < 0 then 0 elif v > max then max else v
+        i += 1
+    p.full_range = true
+    p
+
+## YUV to RGBA (std.avif.10), in single precision in the order libavif's reference
+## conversion uses: each sample normalised by a table (limited range: Y from 16 and chroma from
+## 128 at 8 bits, over 219 and 224, scaled by the bit depth), chroma upsampled by the 9:3:3:1
+## bilinear filter, the matrix of H.273 `matrix_coefficients` (0 identity, 1 BT.709, 4 FCC,
+## 5 and 6 BT.601, 7 SMPTE 240M, 9 BT.2020; 2 and 3 count as BT.601), clamped to [0, 1],
+## divided by alpha when the colour is premultiplied, scaled to 255 and rounded half up.
+fn to_rgba(p Pic, matrix int, alpha Pic, premultiplied bool) bytes ! AvifError
+    mut kr := 0.299.to_f32()
+    mut kb := 0.114.to_f32()
+    if matrix == 1
+        kr = 0.2126.to_f32()
+        kb = 0.0722.to_f32()
+    elif matrix == 4
+        kr = 0.30.to_f32()
+        kb = 0.11.to_f32()
+    elif matrix == 7
+        kr = 0.212.to_f32()
+        kb = 0.087.to_f32()
+    elif matrix == 9
+        kr = 0.2627.to_f32()
+        kb = 0.0593.to_f32()
+    elif matrix == 8 or matrix > 9
+        return bad(AvifKind.Unsupported, "colour conversion with matrix_coefficients {matrix}")
+    one := 1.0.to_f32()
+    two := 2.0.to_f32()
+    kg := one - kr - kb
+    cr_r := two * (one - kr)
+    cb_b := two * (one - kb)
+    gr := kr * (one - kr)
+    gb := kb * (one - kb)
+    shift := p.depth - 8
+    max := (1 << p.depth) - 1
+    y_bias := if p.full_range then 0 else 16 << shift
+    y_range := if p.full_range then max else 219 << shift
+    mut uv_bias := 1 << (p.depth - 1)
+    mut uv_range := if p.full_range then max else 224 << shift
+    if matrix == 0
+        uv_bias = y_bias
+        uv_range = y_range
+    mut ty := List[f32]()
+    mut tuv := List[f32]()
+    for cp in 0..(max + 1)
+        ty.push((cp.to_f32() - y_bias.to_f32()) / y_range.to_f32())
+        tuv.push((cp.to_f32() - uv_bias.to_f32()) / uv_range.to_f32())
+    w9 := 0.5625.to_f32()
+    w3 := 0.1875.to_f32()
+    w1 := 0.0625.to_f32()
+    zero := 0.0.to_f32()
+    half := 0.5.to_f32()
+    full := 255.0.to_f32()
+    w := p.width
+    h := p.height
+    cw := if p.mono then 1 else p.pw[1]
+    has_alpha := alpha.width > 0
+    alpha_max := (1 << alpha.depth) - 1
+    amax := alpha_max.to_f32()
+    mut out := List[u8]()
+    for j in 0..h
+        cj := j >> p.sy
+        aj := if j == 0
+            or (j == h - 1 and (j & 1) == 1)
+            or p.sy == 0 then cj elif (j & 1) == 1 then cj + 1 else cj - 1
+        for i in 0..w
+            yv := ty[p.planes[0][j * w + i]]
+            mut r := yv
+            mut g := yv
+            mut b := yv
+            if not p.mono
+                ci := i >> p.sx
+                ai := if i == 0
+                    or (i == w - 1 and (i & 1) == 1)
+                    or p.sx == 0 then ci elif (i & 1) == 1 then ci + 1 else ci - 1
+                u := p.planes[1]
+                v := p.planes[2]
+                mut cb := tuv[u[cj * cw + ci]]
+                mut cr := tuv[v[cj * cw + ci]]
+                if p.sx == 1 or p.sy == 1
+                    cb = tuv[u[cj * cw + ci]] * w9
+                        + tuv[u[cj * cw + ai]] * w3
+                        + tuv[u[aj * cw + ci]] * w3
+                        + tuv[u[aj * cw + ai]] * w1
+                    cr = tuv[v[cj * cw + ci]] * w9
+                        + tuv[v[cj * cw + ai]] * w3
+                        + tuv[v[aj * cw + ci]] * w3
+                        + tuv[v[aj * cw + ai]] * w1
+                if matrix == 0
+                    r = cr
+                    b = cb
+                else
+                    r = yv + cr_r * cr
+                    b = yv + cb_b * cb
+                    g = yv - two * (gr * cr + gb * cb) / kg
+            r = clamp01_32(r)
+            g = clamp01_32(g)
+            b = clamp01_32(b)
+            mut av := 255
+            if has_alpha
+                raw := alpha.planes[0][j * w + i]
+                av = if alpha.depth == 8 then raw else (half + raw.to_f32() / amax * full).to_int()
+                # Colour premultiplied by alpha is divided by it before rounding.
+                if premultiplied and raw < alpha_max
+                    if raw == 0
+                        r = zero
+                        g = zero
+                        b = zero
+                    else
+                        a := raw.to_f32() / amax
+                        r = min32(r / a, one)
+                        g = min32(g / a, one)
+                        b = min32(b / a, one)
+            out.push((half + r * full).to_int().to_u8())
+            out.push((half + g * full).to_int().to_u8())
+            out.push((half + b * full).to_int().to_u8())
+            out.push(av.to_u8())
+    bytes.from_list(out)
+
+fn clamp01_32(x f32) f32
+    if x < 0.0.to_f32() then 0.0.to_f32() elif x > 1.0.to_f32() then 1.0.to_f32() else x
+
+fn min32(a f32, b f32) f32
+    if a < b then a else b

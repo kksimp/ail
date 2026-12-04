@@ -223,7 +223,8 @@ through any copy is observable through all of them. *(ADR 0063)*
 
 **own.ref.2** — A `ref` value MUST NOT be accessible from more than one task,
 unless it is wrapped in a synchronised type defined by the concurrency
-chapter. *(ADR 0063, ADR 0025)*
+chapter. A value of type `any Trait` holds a `ref` when any type the program
+implements `Trait` for holds one. *(ADR 0063, ADR 0025)*
 
 ```ail fragment
 struct Node

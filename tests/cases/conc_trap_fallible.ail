@@ -1,0 +1,73 @@
+# conc.task.6, conc.task.8: a trap in a task whose function has errors of its
+# own is that task's failure `Trapped`, as for any task: `wait()` and
+# `wait_all()` fail with `E | Trapped`, `?` passes it on, and the program and
+# its other tasks go on (ADR 1473).
+
+error struct BadInput "bad input {self.n}"
+    n int
+
+fn pick(n int) int ! BadInput
+    if n < 0
+        return BadInput(n: n)
+    xs := [10, 20, 30]
+    xs[n]
+
+fn depth(n int) int ! BadInput
+    if n < 0
+        return BadInput(n: n)
+    if n == 0
+        return 0
+    1 + depth(n - 1)?
+
+fn hungry(n int) int ! BadInput
+    task.limit_alloc(1000000)
+    mut xs := [0]
+    for i in 0..n
+        xs.push(i)
+    xs.len()
+
+fn relay(n int) int ! BadInput | Trapped
+    t := spawn pick(n)
+    t.wait()? + 1
+
+## The outcome of `relay(n)`, as one line.
+fn outcome(n int) str
+    v := relay(n) else err
+        match err
+            BadInput => return "{err}"
+            Trapped => return "trapped {err.rule}"
+    "{v}"
+
+fn main() ! BadInput | Trapped
+    for n in [1, -4, 7]
+        t := spawn pick(n)
+        v := t.wait() else err
+            match err
+                BadInput => print("{n}: {err}")
+                Trapped => print("{n}: trapped {err.rule}")
+            continue
+        print("{n}: {v}")
+    d := spawn depth(100000000)
+    _ := d.wait() else err
+        match err
+            BadInput => print("depth: {err}")
+            Trapped => print("depth: trapped {err.rule}")
+        0
+    h := spawn hungry(100000000)
+    _ := h.wait() else err
+        match err
+            BadInput => print("hungry: {err}")
+            Trapped => print("hungry: trapped {err.rule}")
+        0
+    print(outcome(9))
+    print(outcome(-1))
+    g := TaskGroup[int ! BadInput]()
+    g.add(spawn pick(0))
+    g.add(spawn pick(5))
+    rs := g.wait_all() else err
+        match err
+            BadInput => print("group: {err}")
+            Trapped => print("group: trapped {err.rule}")
+        List[int]()
+    print(rs.len())
+    print(relay(2)?)

@@ -1,6 +1,6 @@
 # 1348. Cheaper par regions, part 2: mid-size blocks from the thread cache, no clock on the way in, a hot spin that outlasts the gap
 
-- **Status:** Accepted (experimental in 0.3)
+- **Status:** Accepted (experimental in 0.3); amended by [ADR 1488](1488-mid-size-blocks-from-thread-cache.md) (10 to 14 KiB blocks from the thread cache too)
 - **Date:** 2026-11-29
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer made ail-llm speed top priority (ail-llm list of 2026-11-29, item 3)
 - **Topic:** 11 — Concurrency
