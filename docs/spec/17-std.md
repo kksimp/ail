@@ -2519,6 +2519,24 @@ fn main() !
     l.close()
 ```
 
+**std.net.108** — `c.local() str` is the address of this end of a connection, as the system has it (`getsockname`), in the text `c.peer()` uses: `ip:port`, or `[v6]:port` for IPv6 (std.net.86). A connection accepted on a listener bound to `0.0.0.0` or `[::]` gives the address the client actually reached. It works the same for plain and TLS connections, and is `""` once the connection is closed. *(ADR 1506)*
+
+```ail rules=std.net.108
+use std.net
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    c := net.connect("127.0.0.1", port)?
+    s := l.accept()?
+    print(s.local() == l.addr())                                # true
+    print(c.local() == s.peer())                                # true
+    c.close()
+    print(c.local())                                            # (empty)
+    s.close()
+    l.close()
+```
+
 **std.tls.1** — TLS handshake and record failures: A record that is too long, a Finished message that does not verify, or any other handshake or record error fails with kind `tls` as a `TlsError` of kind `Protocol`, and its message names the defect. *(ADR 0360)*
 
 **std.tls.2** — certificate check failures: A certificate that is malformed, has a bad time, a trailing byte, a non-minimal length or an unexpected element, or that does not match the server, fails with kind `tls` as a `TlsError` of kind `Certificate`. *(ADR 0360)*
