@@ -1,7 +1,7 @@
 ## Offloaded row kernels one thread a row against a SIMD group a row (ADR 1486, kksimp/ail#1651 part 1), on Metal, at
-## the matrix shapes of a 1.5B model: `f16` weights read with `f16_le`, `float` activations. run.sh builds it twice, with
-## and without `AIL_GPU_SIMD=0`, under `--accel=marked`. Checks every row against the order std.gpu.6 defines (exact
-## `f32` bits) when the SIMD form ran, and prints the median time of a product.
+## the matrix shapes of a 1.5B model: `f16` weights read with `f16_le`, `float` activations. run.sh builds it three
+## times (`AIL_GPU_SIMD=0`, the default lane-stride form, `AIL_GPU_SIMD=chunk`) under `--accel=marked`. Checks every
+## row against the order of the SIMD form (exact `f32` bits) and prints the median time of a product.
 use std.gpu
 use std.time
 
@@ -17,15 +17,18 @@ fn hrow(d bytes, x List[float], m Mat, r int) float
     acc
 
 ## A row as std.gpu.6 defines it for a SIMD group of `w` lanes, in `f32`.
-fn defined(d bytes, x List[float], m Mat, r int, w int) float
+## With `chunk`, lane `l` adds the `l`-th contiguous block of the steps instead (`AIL_GPU_SIMD=chunk`).
+fn defined(d bytes, x List[float], m Mat, r int, w int, chunk bool) float
     base := 2 * r * m.cols
+    cb := (m.cols + w - 1) / w
     mut part := List[f32]()
     for l in 0..w
         mut s := 0.0.to_f32()
-        mut c := l
-        while c < m.cols
+        mut c := if chunk then l * cb else l
+        stop := if chunk then (l * cb + cb).min(m.cols) else m.cols
+        while c < stop
             s = s + d.f16_le(base + 2 * c).to_f32() * x[c].to_f32()
-            c += w
+            c += if chunk then 1 else w
         part.push(s)
     mut p := 4
     while p < w
@@ -57,7 +60,8 @@ fn shape(rows int, cols int)
         if y.len() != rows
             print("wrong length")
     ts = ts.sorted()
-    want := [defined(d, x, m, r, 32) par for r in 0..rows]
+    chunk := (env.get("AIL_GPU_SIMD") else "") == "chunk"
+    want := [defined(d, x, m, r, 32, chunk) par for r in 0..rows]
     mut bad := 0
     for r in 0..rows
         if first[r] != want[r]

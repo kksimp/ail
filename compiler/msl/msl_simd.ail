@@ -226,7 +226,8 @@ fn simd_helper(ty str) str
     "inline float simd_tree_f(float v, uint l, uint w) \{ uint p = 4u; while (p < w) \{ p <<= 1; } for (uint m = 1u; m < p; m <<= 1) \{ uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }"
 
 ## The SIMD-group kernel of `f`, or none to build the one-thread kernel. `types` and `decls` are the
-## `env` and `decls` of `kernel_decls`. `AIL_GPU_SIMD=0` at build keeps every kernel one thread a row (for A/B timing).
+## `env` and `decls` of `kernel_decls`. `AIL_GPU_SIMD=0` at build keeps every kernel one thread a row, and
+## `AIL_GPU_SIMD=chunk` gives lane `l` the `l`-th contiguous block of the steps instead of every `w`-th step (both for A/B timing).
 fn simd_kernel(
     name str,
     f ast.FnDecl,
@@ -235,8 +236,10 @@ fn simd_kernel(
     decls Map[str, Map[str, str]],
     body List[ast.Stmt],
 ) Kernel?
-    if (env.get("AIL_GPU_SIMD") else "") == "0"
+    mode := env.get("AIL_GPU_SIMD") else ""
+    if mode == "0"
         return none
+    chunk := mode == "chunk"
     sh := simd_shape(body) else return none
     ret := f.ret else return none
     mut em := new_em(var, types, decls)
@@ -274,8 +277,11 @@ fn simd_kernel(
         step := em.simd_step(c, sh.body, vary) else return none
         if step.is_empty()
             continue
-        saves.push("        long _s0_{c} = {c};")
-        sets.push("            {c} = _s0_{c} + ({sh.var} - ({lo})) * {step};")
+        if chunk
+            saves.push("        {c} = {c} + (_c0 - ({lo})) * {step};")
+        else
+            saves.push("        long _s0_{c} = {c};")
+            sets.push("            {c} = _s0_{c} + ({sh.var} - ({lo})) * {step};")
     loop := em.block(sh.body, 2)
     if not em.why.is_empty() or em.outs.len() != 1
         return none
@@ -305,8 +311,15 @@ fn simd_kernel(
     lines.push("    for (long _j = 0; _j < _cnt; _j++) \{")
     lines.push("        long {var} = _sb + _j;")
     lines.extend(pre2)
-    lines.extend(saves)
-    lines.push("        for (long {sh.var} = {lo} + long(_sl); {sh.var} {cmp} {hi}; {sh.var} += long(_sw)) \{")
+    if chunk
+        lines.push("        long _cb = (({hi}) - ({lo}){one} + long(_sw) - 1) / long(_sw);")
+        lines.push("        long _c0 = ({lo}) + long(_sl) * _cb;")
+        lines.push("        long _c1 = min(_c0 + _cb, ({hi}){one});")
+        lines.extend(saves)
+        lines.push("        for (long {sh.var} = _c0; {sh.var} < _c1; {sh.var}++) \{")
+    else
+        lines.extend(saves)
+        lines.push("        for (long {sh.var} = {lo} + long(_sl); {sh.var} {cmp} {hi}; {sh.var} += long(_sw)) \{")
     lines.extend(sets)
     lines.extend(loop)
     lines.push("        }")

@@ -29,9 +29,10 @@ for f in "$tmp"/*.metal; do
     if xcrun -sdk macosx metal -c "$f" -o "${f%.metal}.air" 2> "$tmp/err.txt"; then echo "compiled $(basename "$f")"
     else echo "METAL ERROR $(basename "$f")"; cat "$tmp/err.txt"; fi
 done
-for side in one simd; do
+for side in one simd chunk; do
     if [ $side = one ]; then echo "== one thread a row (AIL_GPU_SIMD=0)"; export AIL_GPU_SIMD=0
-    else echo "== a SIMD group a row"; unset AIL_GPU_SIMD; fi
+    elif [ $side = simd ]; then echo "== a SIMD group a row, lane-stride steps"; unset AIL_GPU_SIMD
+    else echo "== a SIMD group a row, a contiguous block of steps a lane (AIL_GPU_SIMD=chunk)"; export AIL_GPU_SIMD=chunk; fi
     AIL_ACCEL=marked ./ail run tools/gpu/simdrows/bench.ail 2> "$tmp/log.txt"
     echo "offload decisions:"; sed -e 's/.*-> //' "$tmp/log.txt" | sort | uniq -c
     grep -v ' -> ' "$tmp/log.txt" | head -20
