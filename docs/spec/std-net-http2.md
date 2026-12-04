@@ -212,6 +212,17 @@ a cleartext connection to tell the HTTP/2 preface (h2c with prior
 knowledge) from an HTTP/1.1 request. `early` is taken as the start of the
 stream, before anything read from `conn`. *(ADR 1285)*
 
+**std.net.http2.16** — `serve_streams_upgraded(conn net.Conn, early bytes,
+fields List[Field], body bytes, settings bytes, handler fn(Stream)) !
+H2Error` serves a connection that a client upgraded from HTTP/1.1 with
+`Upgrade: h2c` (RFC 7540 3.2), after the caller has answered `101`. The
+request that asked for the upgrade is stream 1, already complete: `fields`
+are its header fields, pseudo-headers first, and `body` its body.
+`settings` is the client's `HTTP2-Settings` decoded from base64url; it is
+put in force without an acknowledgement, since the `101` is one. The
+client's preface follows, in `early` or on `conn`; the other streams are
+served as by `serve_streams`.
+
 ```ail norun rules=std.net.http2.12,std.net.http2.13,std.net.http2.14
 use std.net.http2
 
