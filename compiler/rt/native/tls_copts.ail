@@ -84,7 +84,12 @@ fn tco_block(opts int, url str, at str) int
         store64(anchor, 0)
         mut xs := List[List[int]]()
         if tc_certs(roots, mut xs, anchor) == 0
-            return net_fail(url, "bad_request", "`roots` holds no certificate; it must be PEM with `-----BEGIN CERTIFICATE-----` blocks", at)
+            return net_fail(
+                url,
+                "bad_request",
+                "`roots` holds no certificate; it must be PEM with `-----BEGIN CERTIFICATE-----` blocks",
+                at,
+            )
         store64(co + CO_ROOTS, anchor)
         store64(co + CO_ROOTSN, xs.len())
     store64(co + CO_VERIFY, if load64(opts + 8).bit_and(255) != 0 then 1 else 0)
@@ -95,7 +100,13 @@ fn tco_block(opts int, url str, at str) int
         store64(co + CO_NAME, str_addr(name))
     client := load64(opts + 24)
     if client != 0
-        cfg := tk_from_pem(str_at(load64(client)), str_at(load64(client + 8)), "`client.cert`", "`client.key`", 0)
+        cfg := tk_from_pem(
+            str_at(load64(client)),
+            str_at(load64(client + 8)),
+            "`client.cert`",
+            "`client.key`",
+            0,
+        )
         if load64(cfg + TK_ERR) != 0
             return net_fail(url, "tls", str_at(load64(cfg + TK_ERR)), at)
         store64(co + CO_CFG, cfg)
@@ -108,7 +119,12 @@ fn tco_block(opts int, url str, at str) int
                 return net_fail(url, "bad_request", "an ALPN protocol name is 1 to 255 bytes", at)
             total += n + 1
         if total > CO_ALPN_MAX
-            return net_fail(url, "bad_request", "the ALPN names come to {total} bytes; at most {CO_ALPN_MAX}", at)
+            return net_fail(
+                url,
+                "bad_request",
+                "the ALPN names come to {total} bytes; at most {CO_ALPN_MAX}",
+                at,
+            )
         store64(co + CO_ALPN, alpn)
     store64(co + CO_KEY, str_addr(tco_key_text(co, roots, client)))
     co
@@ -163,7 +179,11 @@ fn tco_alpn_answer(st int, q int, n int) int
         if load64(s) == pl and tls_ct_eq(s + 16, q + 3, pl)
             store64(co + CO_CHOSEN, s)
             return 0
-    tc_err(st, 0, "the server chose an application protocol that wasn't offered (no_application_protocol)")
+    tc_err(
+        st,
+        0,
+        "the server chose an application protocol that wasn't offered (no_application_protocol)",
+    )
 
 ## `c.alpn()` for a client connection made with options.
 fn tco_chosen(st int) str
@@ -275,7 +295,11 @@ fn tco_client_cert(o int, st int, ctx int, ctxn int, hl int) int
     cv := alloc_raw(1100, KIND_BYTES)
     sn := tk_sign(cfg, scheme, signed, 98 + hl, cv + 8)
     if sn < 0
-        return tc_err(st, 0, "the client couldn't sign its certificate's handshake (internal_error)")
+        return tc_err(
+            st,
+            0,
+            "the client couldn't sign its certificate's handshake (internal_error)",
+        )
     store8(cv, 15)
     store8(cv + 1, 0)
     tc_w16(cv, 2, sn + 4)
