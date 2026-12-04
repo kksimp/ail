@@ -669,23 +669,29 @@ fn Run.clock_threads(mut self, runner str)
             "exit {got.status}, output differs or hung:\n{got.out}",
         )
 
-## conc.task.12 (ADR 1516): with `AIL_PARK=1` sleeping tasks give their worker back; one
-## worker and the default pool, and with the collector checking itself.
+## conc.task.12 and conc.task.13 (ADR 1516): parked tasks give their worker back, in sleeps (`task_park`) and in socket and
+## child waits (`task_park_net`); one worker, the default pool, the collector checking itself, and parking off
+## for the sleeps (parking off holds 64 workers with 300 sockets, so `task_park_net` would hang).
 fn Run.task_park(mut self, runner str)
-    exe := "{self.tmp}/task_park"
-    b := ail("", "build tests/native/threads1/task_park.ail -o {exe}")
-    if b.status != 0
-        self.checks += 1
-        self.red("tests/native/threads1/task_park.ail", "`ail build` failed:\n{b.err}")
-        return
-    for env in ["AIL_PARK=1 AIL_THREADS=1", "AIL_PARK=1", "AIL_PARK=1 AIL_GC_VERIFY=1", ""]
-        self.checks += 1
-        got := sh("{env} perl -e 'alarm 60; exec @ARGV' {runner} {exe}")
-        if got.status != 0 or got.out != slurp("tests/native/threads1/task_park.out")
-            self.red(
-                "parked tasks ({env})",
-                "exit {got.status}, output differs or hung:\n{got.out}",
-            )
+    for name in ["task_park", "task_park_net"]
+        exe := "{self.tmp}/{name}"
+        src := "tests/native/threads1/{name}.ail"
+        b := ail("", "build {src} -o {exe}")
+        if b.status != 0
+            self.checks += 1
+            self.red(src, "`ail build` failed:\n{b.err}")
+            continue
+        mut envs := ["AIL_THREADS=1", "", "AIL_GC_VERIFY=1"]
+        if name == "task_park"
+            envs.push("AIL_PARK=0")
+        for env in envs
+            self.checks += 1
+            got := sh("{env} perl -e 'alarm 60; exec @ARGV' {runner} {exe}")
+            if got.status != 0 or got.out != slurp("tests/native/threads1/{name}.out")
+                self.red(
+                    "parked tasks {name} ({env})",
+                    "exit {got.status}, output differs or hung:\n{got.out}",
+                )
 
 fn Run.sources(mut self)
     # Every runtime source parses as AIL: `ail fmt --check FILE` reports syntax errors (fmt.safe).

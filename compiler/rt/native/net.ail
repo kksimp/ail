@@ -220,10 +220,12 @@ fn net_sys_bind(fd int, sa int) int
         return wnet_bind(fd, sa)
     syscall(os_pick(49, 200, 104), fd, sa, net_sa_len(sa), 0, 0, 0)
 
+## The backlog asks for 4096; the kernel caps it (somaxconn). 128 dropped the SYNs of a
+## burst of connections, each then waiting a second to retry (#2224 proxy row).
 fn net_sys_listen(fd int) int
     if target() == 3
         return wnet_listen(fd)
-    syscall(os_pick(50, 201, 106), fd, 128, 0, 0, 0, 0)
+    syscall(os_pick(50, 201, 106), fd, 4096, 0, 0, 0, 0)
 
 fn net_sys_accept(fd int, sa int, lenp int) int
     if target() == 3
@@ -310,7 +312,7 @@ fn net_wait(fd int, events int, ms int) int
 fn net_poll_blocked(fd int, events int, ms int) int
     if ms == 0 or load64(global(MULTI)) == 0 or worker_index() < 0
         return net_poll(fd, events, ms)
-    # A task parks instead (conc.task.12, park.ail).
+    # A task parks instead (conc.task.13, park.ail).
     pr := park_poll_one(fd, events, ms)
     if pr != PARK_NO
         return pr

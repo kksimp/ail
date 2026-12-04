@@ -1,12 +1,12 @@
-# 1516. A sleeping task gives its worker back; its stack is copied out and back on the same worker (opt-in until slice B)
+# 1516. A sleeping task gives its worker back; its stack is copied out and back on the same worker (and in descriptor waits, on by default)
 
 - **Status:** Accepted
 - **Date:** 2026-12-04
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the mechanism was approved by the
   coordinator for kksimp/ail#2224 with the conditions below
 - **Topic:** 11 Concurrency
-- **Spec rules:** [conc.task.12](../spec/11-concurrency.md)
-- **Issue:** kksimp/ail#2224 (slice A of the design note `g4-runtime-scale/2224-netpoll-design.md`)
+- **Spec rules:** [conc.task.12, conc.task.13](../spec/11-concurrency.md)
+- **Issue:** kksimp/ail#2224 (slices A and B of the design note `g4-runtime-scale/2224-netpoll-design.md`)
 
 ## Context
 
@@ -42,7 +42,7 @@ task its own stack would change all of them.
    the main thread, spare workers, and on Windows (its contexts must also save the upper halves of xmm6-xmm15 and its
    thread block's stack bounds; to do with slice E).
 
-7. **Off by default for now.** The gate found the case the design note's slice order expects: a task blocked in a
+7. **Off by default at first** (replaced by the 2026-12-04 amendment below). The gate found the case the design note's slice order expects: a task blocked in a
    network or process read (`net_poll`, a child's output) can't park yet, and on a worker that holds sleepers it
    holds them too, without limit (`ail run`'s attach server and `app.run_with`'s pump hung
    `tests/cases/attach_run_with`). So this slice parks only with `AIL_PARK=1`, read once when the pool first runs a
@@ -67,6 +67,46 @@ The coordinator's conditions:
 |---|---:|---:|
 | 10,000 tasks, each `sleep_ms(50)` three times with a recursion of 0 to 6 frames | 23.6 s | 0.24 s |
 | 10,000 tasks, each `sleep_ms(1000)` once | (64 at a time) | 1.12 s, 39 MB peak RSS |
+
+## Amendment 2026-12-04: descriptor and timed waits park; on by default (slice B)
+
+1. **A readiness set per worker.** A worker that parks a task on descriptors makes an epoll set (Linux) or a kqueue
+   (macOS) the first time, with a kick descriptor in it (an `eventfd` on Linux, an `EVFILT_USER` event on macOS).
+   Descriptors are added one-shot with a tag, an index into the worker's tag table, so no parked block's address is
+   stored in the kernel and the collector sees every block through slot 76 alone.
+2. **What parks on descriptors** (conc.task.13): the blocked network waits (`net_poll_blocked`, the server's
+   `serve_poll_blocked`, `ready.ail`'s set wait), a child's output and input (`proc.ail`) and standard input. Each
+   asks `park_poll(fds, n, ms)` first; where it can't park (point 6 above, or a second waiter on the same descriptor
+   on that worker) it gets `PARK_NO` and blocks as before. A resumed task always polls again, so a spurious wake
+   costs one `poll`.
+3. **Timed words.** `recv_for`, a timed `select` and HTTP/2's nap park on their word with a time limit
+   (`park_futex_for`), waking when the word changes or at the limit.
+4. **Waking an idle worker.** A worker with descriptor-parked tasks and nothing to run waits in its set instead of the
+   pool's futex, until its first sleeper is due. New work kicks it: `park_kick` after the pool's `futex_wake`, and for
+   every worker when the pool grows.
+5. **On by default.** `AIL_PARK=0` turns parking off, read once when the pool first runs a task. Windows, a
+   deterministic run, the main thread and a task holding a mutex still keep their thread.
+6. **Listen backlog 4096.** `net.listen` asked for a backlog of 128; a burst of connections overflowed it and each
+   dropped SYN waited a second to retry. It asks for 4096, which the kernel caps (`somaxconn`).
+
+Known limits: no migration (above); file-watch and signal waits poll in 100 ms slices and keep their thread; Windows
+does not park (slice E).
+
+`tools/native-net/park/run.sh 10000` (x86-64 Linux container, 4 cores, one task per connection, a Python asyncio
+client on the same machine; parking off is the behaviour before slice B):
+
+TABLE
+
+Rejected for slice B:
+
+- **Keeping parking opt-in:** a server with one task per connection would stop at 64 waiting connections unless its
+  user knew the variable.
+- **One poller thread for every worker** (Go's netpoller): it would hand ready tasks to other workers, which needs
+  migration, or feed a queue per worker, one more thread hop per wake.
+- **Registration kept for a descriptor's life (edge-triggered):** fewer `epoll_ctl` calls, but the runtime would need
+  to learn when a descriptor closes; one-shot registration needs no hook in `close`.
+- **The parked block's address as the event's data:** the kernel would hold the only reference while the block sits
+  in no list, and the collector can't see kernel memory.
 
 ## Rejected alternatives
 
