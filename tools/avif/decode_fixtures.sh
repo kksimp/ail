@@ -39,6 +39,8 @@ mk fodd 157x101 -still-picture 1 -cpu-used 3 -pix_fmt yuv420p -crf 45 -aom-param
 mk fgray 96x80 -still-picture 1 -cpu-used 3 -pix_fmt gray -crf 40 -aom-params $r
 mk fy10 128x96 -still-picture 1 -cpu-used 3 -pix_fmt yuv444p10le -crf 45 -aom-params $r
 mk fsb128 192x128 -still-picture 1 -cpu-used 3 -pix_fmt yuv420p -crf 40 -aom-params $r:sb-size=128:deltaq-mode=2:delta-lf-mode=1
+# 128x128 superblocks whose last row reaches past the frame (mi_rows % 32 below 16).
+mk fsb128e 160x144 -still-picture 1 -cpu-used 3 -pix_fmt yuv420p -crf 40 -aom-params $r:sb-size=128
 mk fseg 128x96 -still-picture 0 -cpu-used 3 -pix_fmt yuv420p -crf 40 -aom-params $r:aq-mode=1
 mk ftiles 256x128 -still-picture 1 -cpu-used 4 -pix_fmt yuv420p -crf 45 -tile-columns 1 -tile-rows 1 -aom-params $r
 mkp() { # name size options...: palette blocks
