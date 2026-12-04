@@ -122,7 +122,26 @@ kernel void main_keep2(device float* _out [[buffer(0)]], device const float* w [
 // arg out _out float
 // arg in w float
 // arg scalar m_cols int
-main_hrow3: offloaded
+main_upto3: offloaded
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+kernel void main_upto3(device float* _out [[buffer(0)]], device const float* w [[buffer(1)]], constant long& m_cols [[buffer(2)]], constant long& _n [[buffer(3)]], uint _g [[thread_position_in_grid]]) {
+    long r = long(_g);
+    if (r >= _n) { return; }
+    float acc = 0.0f;
+    for (long c = long(0); c < m_cols; c++) {
+        if ((w[((r * m_cols) + c)] < 0.0f)) {
+            break;
+        }
+        acc += w[((r * m_cols) + c)];
+    }
+    _out[r] = acc;
+}
+// arg out _out float
+// arg in w float
+// arg scalar m_cols int
+main_hrow4: offloaded
 #pragma METAL fp contract(off)
 #include <metal_stdlib>
 using namespace metal;
@@ -132,7 +151,7 @@ inline long ld_u32_le(device const uchar* p, long at) { if ((at & 3) == 0) { ret
 inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_u32_le(p, at)))); }
 inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
 inline float simd_tree_f(float v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }
-kernel void main_hrow3(device float* _out [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
+kernel void main_hrow4(device float* _out [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
     long r = long(_g);
     bool _wide = true;
     if (r < _n) {
@@ -170,7 +189,7 @@ kernel void main_hrow3(device float* _out [[buffer(0)]], device const float* x [
 // arg in x float
 // arg bytes d u8
 // arg scalar m_cols int
-main_brow4: offloaded
+main_brow5: offloaded
 #pragma METAL fp contract(off)
 #include <metal_stdlib>
 using namespace metal;
@@ -180,7 +199,7 @@ inline long ld_u32_le(device const uchar* p, long at) { if ((at & 3) == 0) { ret
 inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_u32_le(p, at)))); }
 inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
 inline float simd_tree_f(float v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }
-kernel void main_brow4(device float* _out [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
+kernel void main_brow5(device float* _out [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
     long r = long(_g);
     bool _wide = true;
     if (r < _n) {

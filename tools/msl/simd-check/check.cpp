@@ -67,7 +67,7 @@ int main() {
             std::vector<long> w(n * cols), x(cols), out(grid, 0);
             for (auto& v : w) v = (long)rng(); for (auto& v : x) v = (long)rng();
             long mc = cols, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_irow0::main_irow0(out.data(), w.data(), x.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_irow::main_irow(out.data(), w.data(), x.data(), mc, nn, g); }, width);
             for (long r = 0; r < n; r++) {
                 ulong s = 0; for (long c = 0; c < cols; c++) s += ulong(w[r * cols + c]) * ulong(x[c]);
                 if ((ulong)out[r] != s) { if (fails < 20) printf("RED irow n=%ld cols=%ld row %ld\n", n, cols, r); fails++; }
@@ -80,7 +80,7 @@ int main() {
             std::vector<float> w(n * cols), x(cols), out(grid, 0.0f);
             for (auto& v : w) v = uf(rng); for (auto& v : x) v = uf(rng);
             long mc = cols, mg = group, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_frow1::main_frow1(out.data(), w.data(), x.data(), mc, mg, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_frow::main_frow(out.data(), w.data(), x.data(), mc, mg, nn, g); }, width);
             for (long r = 0; r < n; r++) {
                 float want = defined(gpr, width[r], [&](long g) {
                     float t = 0.0f; for (long k = 0; k < group; k++) t += w[r * cols + g * group + k] * x[g * group + k]; return t; });
@@ -96,8 +96,8 @@ int main() {
             std::vector<float> x(cols), oh(grid, 0.0f), ob(grid, 0.0f);
             for (auto& v : x) v = uf(rng);
             long mc = cols, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_hrow3::main_hrow3(oh.data(), x.data(), d.data(), mc, nn, g); }, width);
-            launch(grid, tg, [&](uint g) { k_main_brow4::main_brow4(ob.data(), x.data(), d.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_hrow::main_hrow(oh.data(), x.data(), d.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_brow::main_brow(ob.data(), x.data(), d.data(), mc, nn, g); }, width);
             for (long r = 0; r < n; r++) {
                 auto h = [&](long c) { long at = 2 * (r * cols + c); return ushort(d[at] | (d[at + 1] << 8)); };
                 same_f("hrow", n, tg, up, r, oh[r], defined(cols, width[r], [&](long c) { return f16(h(c)) * x[c]; }));
