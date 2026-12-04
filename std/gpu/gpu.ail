@@ -356,7 +356,7 @@ pub fn Buffer.read_i32(self, n int) List[int]
 ## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text. A source this device already compiled is not
 ## compiled again: its library is kept for the device's life.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
-    if self.vk != 0
+    if self.vk != 0 or self.cu != 0
         for i in 0..self.libs.srcs.len()
             if self.libs.srcs[i] == source
                 return Library(lib: 0, tr: [self.libs.tr[i]]).pipeline(self, entry)
@@ -3167,7 +3167,7 @@ pub fn Device.spirv(self) bool
 pub fn Device.msl(self) bool
     if self.vk != 0
         return vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_ADDR) != 0
-    self.cu == 0
+    true
 
 ## True where the MSL kernels that use SIMD-group operations also run (std.gpu.61): on Vulkan the device must run subgroups of
 ## 32 or 64 lanes (a 64-lane subgroup holds two SIMD groups).
@@ -4350,7 +4350,7 @@ pub struct Library
 
 ## Compiles the MSL `source` once (std.gpu.4).
 pub fn Device.library(self, source str) Library ! GpuError
-    if self.vk != 0
+    if self.vk != 0 or self.cu != 0
         lib := msl.compile(source) else e
             return GpuError(why: e.why)
         return Library(lib: 0, tr: [lib])
@@ -4380,6 +4380,8 @@ pub fn Library.pipeline(self, dev Device, entry str) Pipeline ! GpuError
     if self.tr.len() > 0
         k := self.tr[0].kernel(entry) else e
             return GpuError(why: e.why)
+        if dev.cu != 0
+            return dev.cu_msl_pipeline(k)
         return dev.vk_msl_pipeline(k)
     unsafe
         func := msg1(self.lib, "newFunctionWithName:", ns_string(entry))
@@ -4817,6 +4819,30 @@ pub fn cuda_ptx(kind str) str ! GpuError
         return GpuError(why: "{e}")
 
 ## Runs the jobs in order on the default stream and waits once.
+## A pipeline of a kernel translated from MSL (std.gpu.61) on CUDA: its SPIR-V translated again, to PTX (std.gpu.58). The
+## block's threads are the job's, and SIMD groups are warps. `msl` holds 4 plus the kernel's flags (1 grouped, 2 SIMD).
+fn Device.cu_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
+    mut p := self.cu_pipeline(k.words, k.nbufs, k.nconsts, 64)?
+    p.msl = 4 + (if k.grouped then 1 else 0) + (if k.simd then 2 else 0)
+    p
+
+## The argument block of a translated kernel's job (std.gpu.61): the thread count, each buffer's device address, the
+## constants, written at `blk` on the host.
+fn cu_msl_args(blk int, j Job)
+    unsafe
+        w := vk_words(blk)
+        w.write(j.n)
+        for k in 0..j.bufs.len()
+            off := if k < j.offs.len() then j.offs[k] else 0
+            w.offset(1 + k).write(j.bufs[k].obj + j.bufs[k].at + off)
+        cw := blk + 8 + 8 * j.bufs.len()
+        for k in 0..j.consts.len()
+            a := cw + 4 * k
+            word := vk_words(a - a % 8)
+            sh := 32 * (a % 8 / 4)
+            keep := word.read().bit_and(4294967295.shl(32 - sh))
+            word.write(keep.bit_or(j.consts[k].bit_and(4294967295).shl(sh)))
+
 fn Device.cu_run(self, jobs List[Job]) ! GpuError
     mut live := List[Job]()
     for j in jobs
@@ -4828,9 +4854,66 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             live.push(j)
     if live.len() == 0
         return
+    # std.gpu.61: the argument blocks of the translated kernels, in one block of device memory copied once.
+    mut arena_bytes := 0
+    for j in live
+        if j.p.msl != 0
+            arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
     unsafe
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+        mut arena := 0
+        if arena_bytes > 0
+            host := mem.alloc(arena_bytes / 8, 0)
+            mut at := 0
+            for j in live
+                if j.p.msl != 0
+                    cu_msl_args(addr_int(host) + at, j)
+                    at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+            cell := vk_rec(1)
+            cu_check(cuMemAlloc_v2(addr_int(cell), arena_bytes), "cuMemAlloc_v2")?
+            arena = cell.read()
+            r := cuMemcpyHtoD_v2(arena, addr_int(host), arena_bytes)
+            mem.free(host)
+            if r != 0
+                cuMemFree_v2(arena)
+                return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
+        mut at := 0
         for j in live
+            if j.p.msl != 0
+                width := if j.tg > 0 then j.tg else 64
+                if j.p.msl.bit_and(1) != 0 and j.n % width != 0
+                    if arena != 0
+                        cuMemFree_v2(arena)
+                    return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
+                if j.p.msl.bit_and(2) != 0 and width % 32 != 0
+                    if arena != 0
+                        cuMemFree_v2(arena)
+                    return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
+                arg := vk_rec(1)
+                arg.write(arena + at)
+                ptr := vk_rec(1)
+                ptr.write(addr_int(arg))
+                groups := (j.n + width - 1) / width
+                r := cuLaunchKernel(
+                    j.p.func,
+                    groups.min(CU_ROW_GROUPS),
+                    (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
+                    1,
+                    width,
+                    1,
+                    1,
+                    0,
+                    0,
+                    addr_int(ptr),
+                    0,
+                )
+                mem.free(arg)
+                mem.free(ptr)
+                at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+                if r != 0
+                    cuMemFree_v2(arena)
+                cu_check(r, "cuLaunchKernel")?
+                continue
             nb := j.bufs.len()
             na := nb + j.consts.len() + 1
             args := vk_rec(na)
@@ -4860,4 +4943,7 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             mem.free(args)
             mem.free(ptrs)
             cu_check(r, "cuLaunchKernel")?
-        cu_check(cuCtxSynchronize(), "the kernels")?
+        done := cuCtxSynchronize()
+        if arena != 0
+            cuMemFree_v2(arena)
+        cu_check(done, "the kernels")?
