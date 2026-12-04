@@ -56,7 +56,9 @@ TKS_TLS12 := 32
 # `[count, address, length, ...]`, or 0) and 0 (off), 1 (asked) or 2 (required).
 TKS_CROOTS := 40
 TKS_CMODE := 48
-TKS_BYTES := 56
+# The suites in the server's order (`tls_suites`, tls_suites.ail, std.net.104), or 0.
+TKS_SUITES := 56
+TKS_BYTES := 64
 
 # Stages (`TSS_STAGE`): waiting for the ClientHello, for the second one
 # after a HelloRetryRequest, for the client's Finished, done.
@@ -421,11 +423,19 @@ fn ts_client_hello(st int, p int, n int, info int) int
             off += dl
     if not tls13
         return ts12_hello(st, info, alpn, alpnn)
+    suite = tsu_pick(
+        load64(st + TSS_SET),
+        load64(info + TSH_SUITES),
+        load64(info + TSH_SUITESN),
+        true,
+        false,
+        suite,
+    )
     if suite == 0
         return ts_fail(
             st,
             40,
-            "the client offers none of the TLS 1.3 cipher suites AIL's server has (ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM)",
+            "the client offers none of the TLS 1.3 cipher suites this listener accepts (ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM, or those `tls_suites` names)",
         )
     store64(info + TSH_SUITE, suite)
     if not groups
@@ -962,6 +972,7 @@ fn tks_new(cfgs int, alpn int, ticket int) int
     store64(set + TKS_ALPN, alpn)
     store64(set + TKS_TICKET, if ticket == -1 then tsr_new_key() else ticket)
     store64(set + TKS_TLS12, 0)
+    store64(set + TKS_SUITES, 0)
     mut most := 0
     for i in 0..load64(cfgs)
         n := load64(tks_at(cfgs, i) + TK_CERTN)
@@ -1049,6 +1060,7 @@ fn net_set_certs(h int, certs List[int], at str)
     store64(set + TKS_TLS12, load64(old + TKS_TLS12))
     store64(set + TKS_CROOTS, load64(old + TKS_CROOTS))
     store64(set + TKS_CMODE, load64(old + TKS_CMODE))
+    store64(set + TKS_SUITES, load64(old + TKS_SUITES))
     atomic_store(o + NET_TLS_CFG, set)
 
 ## `c.server_name()` (std.net.97): the host name a TLS client asked for
