@@ -1233,6 +1233,19 @@ fn P.primary(mut self) int
         self.at += 1
     if name == "true" or name == "false"
         return self.node(Node(k: E_NUM, s: name))
+    if name == "make_filled_simdgroup_matrix" and self.peek() == "<"
+        self.at += 1
+        ty := self.type_spec()
+        while self.at < self.toks.len() and self.peek() != ">"
+            self.at += 1
+        self.want(">")
+        self.want("(")
+        args := self.args()
+        return self.node(Node(
+            k: E_CALL,
+            s: "make_filled_simdgroup_matrix:{self.nodes[ty].s}",
+            kids: args,
+        ))
     if name == "as_type" and self.peek() == "<"
         self.at += 1
         ty := self.type_spec()
@@ -1301,6 +1314,9 @@ struct Val
 LV_PTR := 1
 LV_PHYS := 2
 LV_SWZ := 3
+## A `thread` or `threadgroup` value read through a pointer cast to another element type: `id` its byte offset into the
+## array of 32-bit words at `inner` (storage class `sc`), `comps[0]` that array's element type.
+LV_RAW := 4
 
 struct Lv
     k int
@@ -1405,6 +1421,14 @@ fn Lw.t_vec(mut self, el int, n int) int
     if n == 1
         return el
     self.intern(Ty(k: TY_VEC, n: n, el: el))
+
+## An 8 x 8 SIMD-group matrix of `el`: lane `l` (of 32) holds elements `2l` and `2l + 1` in row-major order, so row
+## `l / 4` and columns `2 (l % 4)` and `2 (l % 4) + 1`, as a 2-lane vector (`sp` 2 marks it).
+fn Lw.t_mat(mut self, el int) int
+    self.intern(Ty(k: TY_VEC, n: 2, el: el, sp: 2))
+
+fn Lw.is_mat(self, t int) bool
+    self.tys[t].k == TY_VEC and self.tys[t].sp == 2
 
 fn Lw.t_ptr(mut self, el int, sp int) int
     self.intern(Ty(k: TY_PTR, el: el, sp: if sp == SP_NONE then SP_THREAD else sp))
@@ -1511,6 +1535,11 @@ fn Lw.base_type(mut self, name str) int
         return t
     if self.p.structs.contains(name)
         return self.intern(Ty(k: TY_STRUCT, name: name))
+    # an 8 x 8 SIMD-group matrix: two elements a lane (std.gpu.61)
+    if name == "simdgroup_float8x8"
+        return self.t_mat(self.t_float(32))
+    if name == "simdgroup_half8x8"
+        return self.t_mat(self.t_float(16))
     mut lanes := 1
     packed := name.starts_with("packed_")
     vname := if packed then name.slice(7) else name
@@ -1564,7 +1593,7 @@ fn Lw.sty(mut self, t int) int
     elif x.k == TY_FLOAT
         id = self.id()
         put(mut self.globals, 22, [id, x.bits])
-    elif x.k == TY_VEC and x.sp == 1
+    elif x.k == TY_VEC and x.sp != 0
         id = self.sty(self.t_vec(x.el, x.n))
     elif x.k == TY_VEC
         e := self.sty(x.el)
@@ -1714,7 +1743,75 @@ fn Lw.load(mut self, li int) Val
     if l.k == LV_SWZ
         v := self.load(l.inner)
         return self.swizzle(v, l.comps)
+    if l.k == LV_RAW
+        sc := self.scalar_of(l.ty)
+        mut parts := List[int]()
+        for k in 0..self.lanes(l.ty)
+            parts.push(self.raw_load(l, k * self.size_of(sc), sc))
+        if parts.len() == 1
+            return Val(id: parts[0], ty: l.ty)
+        return Val(id: self.r(80, l.ty, parts), ty: l.ty)
     self.fail("a value that cannot be read")
+
+## The 32-bit word of a raw lvalue's array holding byte `off` (`u32`), and a pointer to it.
+fn Lw.raw_word(mut self, l Lv, off int)(int, int)
+    be := l.comps[0]
+    at := self.r(128, self.i32(), [l.id, self.cint(self.i32(), off)])
+    w := self.r(195, self.i32(), [at, self.cint(self.i32(), 2)])
+    p := if l.comps[1] == 1 then self.chain(l.sc, be, l.inner, [w]) else l.inner
+    (p, at)
+
+## `v` (of type `from`) as type `t`, the same bits.
+fn Lw.bits_as(mut self, t int, from int, v int) int
+    if t == from or self.sty(t) == self.sty(from)
+        return v
+    self.r(124, t, [v])
+
+## Scalar `sc` at byte `off` past a raw lvalue's offset.
+fn Lw.raw_load(mut self, l Lv, off int, sc int) int
+    pw := self.raw_word(l, off)
+    word := self.bits_as(self.u32(), l.comps[0], self.r(61, l.comps[0], [pw.0]))
+    n := self.size_of(sc)
+    if n == 4
+        return self.bits_as(sc, self.u32(), word)
+    sh := self.r(132, self.u32(), [
+        self.r(199, self.u32(), [
+            self.convert(Val(id: pw.1, ty: self.i32()), self.u32()).id,
+            self.u32c(4 - n),
+        ]),
+        self.u32c(8),
+    ])
+    bits := self.r(199, self.u32(), [
+        self.r(194, self.u32(), [word, sh]),
+        self.u32c(if n == 2 then 65535 else 255),
+    ])
+    small := self.r(113, self.t_int(8 * n, false), [bits])
+    self.bits_as(sc, self.t_int(8 * n, false), small)
+
+## Stores scalar `v` of type `sc` at byte `off` past a raw lvalue's offset. A 16- or 8-bit store rewrites its word, so
+## threads must not store into the same word at once (std.gpu's kernels give each thread whole words).
+fn Lw.raw_store(mut self, l Lv, off int, sc int, v int)
+    pw := self.raw_word(l, off)
+    be := l.comps[0]
+    n := self.size_of(sc)
+    if n == 4
+        self.emit(62, [pw.0, self.bits_as(be, sc, v)])
+        return
+    word := self.bits_as(self.u32(), be, self.r(61, be, [pw.0]))
+    sh := self.r(132, self.u32(), [
+        self.r(199, self.u32(), [
+            self.convert(Val(id: pw.1, ty: self.i32()), self.u32()).id,
+            self.u32c(4 - n),
+        ]),
+        self.u32c(8),
+    ])
+    mask := self.r(196, self.u32(), [self.u32c(if n == 2 then 65535 else 255), sh])
+    bits := self.r(196, self.u32(), [
+        self.r(113, self.u32(), [self.bits_as(self.t_int(8 * n, false), sc, v)]),
+        sh,
+    ])
+    keep := self.r(199, self.u32(), [word, self.r(200, self.u32(), [mask])])
+    self.emit(62, [pw.0, self.bits_as(be, self.u32(), self.r(197, self.u32(), [keep, bits]))])
 
 fn Lw.store(mut self, li int, v0 Val)
     l := self.lvs[li]
@@ -1732,6 +1829,12 @@ fn Lw.store(mut self, li int, v0 Val)
             part := if n == 1 then v.id else self.r(81, self.scalar_of(v.ty), [v.id, k])
             cur = self.r(82, whole.ty, [part, cur, l.comps[k]])
         self.store(l.inner, Val(id: cur, ty: whole.ty))
+    elif l.k == LV_RAW
+        sc := self.scalar_of(l.ty)
+        n := self.lanes(l.ty)
+        for k in 0..n
+            part := if n == 1 then v.id else self.r(81, sc, [v.id, k])
+            self.raw_store(l, k * self.size_of(sc), sc, part)
     else
         self.fail("an assignment to something that is not a variable")
 
@@ -2324,9 +2427,29 @@ fn Lw.is_ptr_expr(mut self, i int) bool
     false
 
 ## The memory `p + ix` points at.
+## The element type of the array (or the one object) a `thread` or `threadgroup` pointer points into.
+fn Lw.base_el(self, p Val) int
+    if self.tys[p.bty].k == TY_ARR then self.tys[p.bty].el else p.bty
+
+## True for a `thread` or `threadgroup` pointer cast to an element type other than its array's: its `id` is then a byte offset.
+fn Lw.raw_ptr(self, p Val) bool
+    not self.is_phys(p.ty) and self.tys[p.ty].el != self.base_el(p)
+
 fn Lw.deref(mut self, p Val, ix0 Val) int
     pt := self.tys[p.ty]
     el := pt.el
+    if self.raw_ptr(p)
+        be := self.base_el(p)
+        if self.size_of(be) != 4 or self.tys[be].k == TY_VEC
+            self.fail("a `thread` or `threadgroup` pointer cast to another element type over an array of {self.size_of(be)}-byte elements")
+            return self.lv(Lv(k: 0, id: 0, sc: 0, ty: el))
+        ix := self.convert(ix0, self.i32())
+        at := self.r(128, self.i32(), [p.id, self.r(132, self.i32(), [ix.id, self.cint(
+            self.i32(),
+            self.size_of(el),
+        )])])
+        isarr := if self.tys[p.bty].k == TY_ARR then 1 else 0
+        return self.lv(Lv(k: LV_RAW, id: at, sc: p.bsc, ty: el, inner: p.base, comps: [be, isarr]))
     if self.is_phys(p.ty)
         ix := self.convert(ix0, self.i64())
         off := self.r(132, self.i64(), [ix.id, self.cint(self.i64(), self.size_of(el))])
@@ -2357,7 +2480,12 @@ fn Lw.ptr_add(mut self, p Val, ix0 Val) Val
         ix := self.convert(ix0, self.i64())
         off := self.r(132, self.i64(), [ix.id, self.cint(self.i64(), self.size_of(el))])
         return Val(id: self.r(128, self.u64(), [p.id, self.r(124, self.u64(), [off])]), ty: p.ty)
-    ix := self.convert(ix0, self.i32())
+    mut ix := self.convert(ix0, self.i32())
+    if self.raw_ptr(p)
+        ix = Val(
+            id: self.r(132, self.i32(), [ix.id, self.cint(self.i32(), self.size_of(el))]),
+            ty: self.i32(),
+        )
     Val(id: self.r(128, self.i32(), [p.id, ix.id]), ty: p.ty, base: p.base, bsc: p.bsc, bty: p.bty)
 
 ## An access chain into `base` (storage class `sc`) giving a pointer to a `t`.
@@ -2615,7 +2743,30 @@ fn Lw.cast(mut self, v Val, t int) Val
     if self.is_ptr(t) and self.is_ptr(v.ty)
         if self.is_phys(t) != self.is_phys(v.ty)
             return self.fail("a cast between a device pointer and a thread pointer")
-        return Val(id: v.id, ty: t, base: v.base, bsc: v.bsc, bty: v.bty)
+        if self.is_phys(t)
+            return Val(id: v.id, ty: t, base: v.base, bsc: v.bsc, bty: v.bty)
+        # a `thread` or `threadgroup` pointer counts elements of its array, or bytes once cast to another element type
+        out := Val(id: v.id, ty: t, base: v.base, bsc: v.bsc, bty: v.bty)
+        was := self.raw_ptr(v)
+        now := self.raw_ptr(out)
+        be := self.cint(self.i32(), self.size_of(self.base_el(v)))
+        if now and not was
+            return Val(
+                id: self.r(132, self.i32(), [v.id, be]),
+                ty: t,
+                base: v.base,
+                bsc: v.bsc,
+                bty: v.bty,
+            )
+        if was and not now
+            return Val(
+                id: self.r(135, self.i32(), [v.id, be]),
+                ty: t,
+                base: v.base,
+                bsc: v.bsc,
+                bty: v.bty,
+            )
+        return out
     self.convert(v, t)
 
 ## `as_type<T>(x)`: the same bits as another type of the same size.
@@ -2629,6 +2780,18 @@ fn Lw.as_type(mut self, v Val, t int) Val
 ## `T(args)`: a conversion, or a vector from scalars and vectors.
 fn Lw.ctor(mut self, t int, args List[int]) Val
     tt := self.tys[t]
+    if self.is_mat(t)
+        # `simdgroup_float8x8(v)`: a diagonal matrix of `v`
+        if args.len() != 1
+            return self.fail("a SIMD-group matrix made from {args.len()} values")
+        v := self.convert(self.expr(args[0]), tt.el)
+        zero := self.convert(Val(id: self.cint(self.i32(), 0), ty: self.i32()), tt.el)
+        rc := self.mat_rc()
+        mut parts := List[int]()
+        for c in 0..2
+            on := self.r(170, self.t_bool(), [rc[0], rc[1 + c]])
+            parts.push(self.r(169, tt.el, [on, v.id, zero.id]))
+        return Val(id: self.r(80, t, parts), ty: t)
     if tt.k != TY_VEC
         if args.len() != 1
             return self.fail("a scalar constructor of {args.len()} values")
@@ -2871,6 +3034,111 @@ fn Lw.shuffle(mut self, v Val, id int) Val
     self.grouped = true
     Val(id: self.r(345, v.ty, [self.u32c(3), v.id, id]), ty: v.ty)
 
+## The SIMD-group lane `l` (of 32) and the first lane of its SIMD group in the subgroup.
+fn Lw.simd_lane(mut self)(int, int)
+    sub := self.lane_id()
+    l32 := self.r(199, self.u32(), [sub, self.u32c(31)])
+    (l32, self.r(130, self.u32(), [sub, l32]))
+
+## The row of this lane's two elements of a SIMD-group matrix, and their two columns (`u32`).
+fn Lw.mat_rc(mut self) List[int]
+    l := self.simd_lane().0
+    row := self.r(194, self.u32(), [l, self.u32c(2)])
+    c0 := self.r(132, self.u32(), [self.r(199, self.u32(), [l, self.u32c(3)]), self.u32c(2)])
+    [row, c0, self.r(128, self.u32(), [c0, self.u32c(1)])]
+
+## `simdgroup_load(m, src, per_row, origin, transpose)` and `simdgroup_store(m, dst, per_row, origin, transpose)`: element
+## (r, c) of the matrix at `src[(oy + r) * per_row + ox + c]`, transposed `src[(oy + c) * per_row + ox + r]` (std.gpu.61).
+fn Lw.mat_move(mut self, load bool, args List[int]) Val
+    self.simd = true
+    self.grouped = true
+    if args.len() < 3
+        return self.fail("a SIMD-group matrix load or store takes a matrix, a pointer and the elements a row")
+    p := self.expr(args[1])
+    if not self.is_ptr(p.ty)
+        return self.fail("a SIMD-group matrix load or store through a value that is not a pointer")
+    i64 := self.i64()
+    stride := self.convert(self.expr(args[2]), i64)
+    mut ox := self.cint(i64, 0)
+    mut oy := self.cint(i64, 0)
+    if args.len() > 3
+        o := self.expr(args[3])
+        oe := self.scalar_of(o.ty)
+        ox = self.convert(Val(id: self.r(81, oe, [o.id, 0]), ty: oe), i64).id
+        oy = self.convert(Val(id: self.r(81, oe, [o.id, 1]), ty: oe), i64).id
+    mut tr := self.cbool(false)
+    if args.len() > 4
+        tr = self.convert(self.expr(args[4]), self.t_bool()).id
+    rc := self.mat_rc()
+    row := self.convert(Val(id: rc[0], ty: self.u32()), i64).id
+    mut mt := -1
+    mut li := -1
+    mut mv := Val(id: 0, ty: self.i32())
+    if load
+        li = self.lvalue(args[0])
+        mt = self.lvs[li].ty
+    else
+        mv = self.expr(args[0])
+        mt = mv.ty
+    if not self.is_mat(mt)
+        return self.fail("a SIMD-group matrix load or store of a value that is not a matrix")
+    el := self.tys[mt].el
+    mut parts := List[int]()
+    for c in 0..2
+        col := self.convert(Val(id: rc[1 + c], ty: self.u32()), i64).id
+        rr := self.r(169, i64, [tr, col, row])
+        cc := self.r(169, i64, [tr, row, col])
+        at := self.r(128, i64, [
+            self.r(132, i64, [self.r(128, i64, [oy, rr]), stride.id]),
+            self.r(128, i64, [ox, cc]),
+        ])
+        lv := self.deref(p, Val(id: at, ty: i64))
+        if load
+            parts.push(self.convert(self.load(lv), el).id)
+        else
+            self.store(lv, Val(id: self.r(81, el, [mv.id, c]), ty: el))
+    if load
+        self.store(li, Val(id: self.r(80, mt, parts), ty: mt))
+    Val(id: 0, ty: self.t_void())
+
+## `simdgroup_multiply_accumulate(d, a, b, c)` (`d = a * b + c`) and `simdgroup_multiply(d, a, b)`: each lane makes its two
+## elements of row `r` as the sum over k of `a[r][k] * b[k][c]`, reading the other lanes' elements with shuffles, in the
+## order k = 0 .. 7 with fused multiply-adds (std.gpu.61).
+fn Lw.mat_mul(mut self, acc bool, args List[int]) Val
+    if args.len() != (if acc then 4 else 3)
+        return self.fail("a SIMD-group matrix product of {args.len()} arguments")
+    li := self.lvalue(args[0])
+    dt := self.lvs[li].ty
+    a := self.expr(args[1])
+    b := self.expr(args[2])
+    if not self.is_mat(dt) or not self.is_mat(a.ty) or not self.is_mat(b.ty)
+        return self.fail("a SIMD-group matrix product of values that are not matrices")
+    el := self.tys[dt].el
+    zero := self.convert(Val(id: self.cint(self.i32(), 0), ty: self.i32()), el).id
+    mut sum := if acc then self.convert(self.expr(args[3]), dt) else Val(
+        id: self.r(80, dt, [zero, zero]),
+        ty: dt,
+    )
+    sl := self.simd_lane()
+    l := sl.0
+    base := sl.1
+    arow := self.r(128, self.u32(), [base, self.r(199, self.u32(), [l, self.u32c(28)])])
+    bcol := self.r(128, self.u32(), [base, self.r(199, self.u32(), [l, self.u32c(3)])])
+    v2 := self.t_vec(el, 2)
+    ael := self.tys[a.ty].el
+    for k in 0..8
+        ak := Val(id: self.r(81, ael, [a.id, k % 2]), ty: ael)
+        av := self.convert(self.shuffle(ak, self.r(128, self.u32(), [arow, self.u32c(k / 2)])), el)
+        bv := self.shuffle(
+            Val(id: b.id, ty: self.t_vec(self.tys[b.ty].el, 2)),
+            self.r(128, self.u32(), [bcol, self.u32c(4 * k)]),
+        )
+        bc := self.convert_vec(bv, v2)
+        sv := Val(id: sum.id, ty: v2)
+        sum = Val(id: self.ext(v2, 50, [self.r(80, v2, [av.id, av.id]), bc.id, sv.id]), ty: dt)
+    self.store(li, sum)
+    Val(id: 0, ty: self.t_void())
+
 fn Lw.float_args(mut self, args List[int]) List[Val]
     mut vs := List[Val]()
     mut t := -1
@@ -2905,8 +3173,18 @@ fn Lw.glsl1(mut self, inst int, args List[int]) Val
     Val(id: self.ext(vs[0].ty, inst, ids), ty: vs[0].ty)
 
 fn Lw.builtin(mut self, name str, args List[int]) Val
+    if name.starts_with("make_filled_simdgroup_matrix:")
+        t := self.t_mat(if name.ends_with(":half") then self.t_float(16) else self.f32())
+        v := self.convert(self.expr(args[0]), self.tys[t].el)
+        self.simd = true
+        self.grouped = true
+        return Val(id: self.r(80, t, [v.id, v.id]), ty: t)
+    if name == "simdgroup_load" or name == "simdgroup_store"
+        return self.mat_move(name == "simdgroup_load", args)
+    if name == "simdgroup_multiply_accumulate" or name == "simdgroup_multiply"
+        return self.mat_mul(name == "simdgroup_multiply_accumulate", args)
     if name.starts_with("simdgroup_") and name != "simdgroup_barrier"
-        return self.fail("`{name}`: SIMD-group matrices are not translated")
+        return self.fail("`{name}`: this SIMD-group matrix operation is not translated")
     if name == "threadgroup_barrier" or name == "simdgroup_barrier"
         flags := if args.len() > 0 then (self.cev_flags(args[0])) else 3
         mut sem := 8

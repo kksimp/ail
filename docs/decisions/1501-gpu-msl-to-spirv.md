@@ -39,8 +39,13 @@ with no port. The modules are pure words out, tested without a device.
   `bufferDeviceAddress`, subgroup extended types, 1.3 subgroup size control. The instance asks for Vulkan 1.3.
 - `Device.msl()` and `Device.msl_simd()` say where translated kernels, and those with SIMD-group operations, run.
   The GPU tests now skip on those instead of on `spirv()`.
-- **Not translated:** `simdgroup_matrix` (the `mma` and `gemm_u4f` kernels); `token` keeps its non-matrix paths off
-  Metal. The later route is `VK_KHR_cooperative_matrix`.
+- **SIMD-group matrices** (`gemm_u4f` of prefill, the `mma` kernel) are 8 x 8 values held two elements a lane, row-major
+  (lane `l` holds row `l / 4`, columns `2 (l % 4)` and `+1`); a product reads the other lanes' elements with 3 shuffles a
+  step of k and adds with fused multiply-adds. Correct and portable, slower than matrix units; the later route is
+  `VK_KHR_cooperative_matrix`. `token` still keeps the `mma` integer path to Metal.
+- **A `threadgroup` array seen through a pointer of another element type** (`gemm_u4f`'s half tiles in a float array)
+  counts bytes: loads and stores go to the array's 32-bit words, and a 16- or 8-bit store rewrites its word, so threads
+  must not share a word (std.gpu's kernels give each thread whole words).
 
 ## Consequences
 
