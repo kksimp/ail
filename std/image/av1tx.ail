@@ -34,6 +34,12 @@ pub struct Tx
     copy List[int]
     # Eight columns of up to 64 points for the lane DCT (`idct_lanes`), point `k` at `k * 8`.
     lt List[i32]
+    # Per kind (0 DCT, 1 ADST, 2 identity) and size 2^n, at (kind * 7 + n) * 64 + i: the input point that lane
+    # row i of `lt` takes (the input permutations of 7.13.2.2 and 7.13.2.9), the row of `lt` that output point i
+    # comes from, and whether it is negated (the ADST output step).
+    lin List[int]
+    lout List[int]
+    lneg List[int]
     c256 List[int]
     s256 List[int]
     perm List[int]
@@ -50,10 +56,37 @@ pub fn new_tx() Tx
     for n in 0..7
         for i in 0..64
             perm.push(if i < (1 << n) then brev(n, i) else 0)
+    mut lin := List[int]()
+    mut lout := List[int]()
+    mut lneg := List[int]()
+    for kind in 0..3
+        for n in 0..7
+            n0 := 1 << n
+            for i in 0..64
+                mut a := i
+                mut o := i
+                mut neg := 0
+                if i < n0 and kind == 0
+                    a = brev(n, i)
+                if i < n0 and kind == 1 and n >= 3 and n <= 4
+                    a = if (i & 1) == 1 then i - 1 else n0 - i - 1
+                    if n > 2
+                        b3 := (i >> 3) & 1
+                        b2 := ((i >> 2) & 1) ^ ((i >> 3) & 1)
+                        b1 := ((i >> 1) & 1) ^ ((i >> 2) & 1)
+                        b0 := (i & 1) ^ ((i >> 1) & 1)
+                        o = ((b0 << 3) | (b1 << 2) | (b2 << 1) | b3) >> (4 - n)
+                        neg = i & 1
+                lin.push(a)
+                lout.push(o)
+                lneg.push(neg)
     Tx(
         t: zeros(64),
         copy: zeros(64),
         lt: [0.to_i32() for _ in 0..512],
+        lin: lin,
+        lout: lout,
+        lneg: lneg,
         c256: c256,
         s256: s256,
         perm: perm,
@@ -530,6 +563,100 @@ fn Tx.adst16(mut self, r int)
         self.b(2 + 4 * i, 3 + 4 * i, 32, true)
     self.adst_out(4)
 
+## The cores of the 1D transforms on eight rows or columns at once (std.lane): `lt` holds point `k` of the eight at
+## `k * 8`, already in the transform's input order (`lin`); the caller applies the output order and signs
+## (`lout`, `lneg`). The same arithmetic as the scalar transforms. `lanes_fit` says when no product or sum can leave
+## 32 bits: values of at most `r` bits (the conformance requirement of 7.13.3), the 4-point ADST summing up to
+## 18,556 times its largest input.
+fn lanes_fit(kind int, n int, r int) bool
+    if kind == 1 and n == 2
+        return r <= 16
+    if kind == 1
+        return n <= 4 and r <= 18
+    if kind == 2
+        return n <= 5 and r <= 18
+    r <= 18
+
+fn Tx.core_lanes(mut self, kind int, n int, r int)
+    if kind == 0
+        self.idct_lanes(n, r)
+    elif kind == 1
+        if n == 2
+            self.adst4_lanes()
+        elif n == 3
+            self.adst8_lanes(r)
+        else
+            self.adst16_lanes(r)
+    else
+        self.identity_lanes(n)
+
+fn Tx.adst4_lanes(mut self)
+    t0 := lane.I32x8.load_i32(self.lt, 0)
+    t1 := lane.I32x8.load_i32(self.lt, 8)
+    t2 := lane.I32x8.load_i32(self.lt, 16)
+    t3 := lane.I32x8.load_i32(self.lt, 24)
+    k1 := lane.I32x8.splat(SINPI_1_9)
+    k2 := lane.I32x8.splat(SINPI_2_9)
+    k3 := lane.I32x8.splat(SINPI_3_9)
+    k4 := lane.I32x8.splat(SINPI_4_9)
+    half := lane.I32x8.splat(2048)
+    s0 := k1.wrapping_mul(t0).wrapping_add(k4.wrapping_mul(t2)).wrapping_add(k2.wrapping_mul(t3))
+    s1 := k2.wrapping_mul(t0).wrapping_sub(k1.wrapping_mul(t2)).wrapping_sub(k4.wrapping_mul(t3))
+    s3 := k3.wrapping_mul(t1)
+    s2 := k3.wrapping_mul(t0.wrapping_sub(t2).wrapping_add(t3))
+    s0.wrapping_add(s3).wrapping_add(half).shr(12).store_i32(mut self.lt, 0)
+    s1.wrapping_add(s3).wrapping_add(half).shr(12).store_i32(mut self.lt, 8)
+    s2.wrapping_add(half).shr(12).store_i32(mut self.lt, 16)
+    s0.wrapping_add(s1).wrapping_sub(s3).wrapping_add(half).shr(12).store_i32(mut self.lt, 24)
+
+fn Tx.adst8_lanes(mut self, r int)
+    for i in 0..4
+        self.lb(2 * i, 2 * i + 1, 60 - 16 * i, true)
+    for i in 0..4
+        self.lh(i, 4 + i, false, r)
+    for i in 0..2
+        self.lb(4 + 3 * i, 5 + i, 48 - 32 * i, true)
+    for i in 0..2
+        for j in 0..2
+            self.lh(4 * j + i, 2 + 4 * j + i, false, r)
+    for i in 0..2
+        self.lb(2 + 4 * i, 3 + 4 * i, 32, true)
+
+fn Tx.adst16_lanes(mut self, r int)
+    for i in 0..8
+        self.lb(2 * i, 2 * i + 1, 62 - 8 * i, true)
+    for i in 0..8
+        self.lh(i, 8 + i, false, r)
+    for i in 0..2
+        self.lb(8 + 2 * i, 9 + 2 * i, 56 - 32 * i, true)
+        self.lb(13 + 2 * i, 12 + 2 * i, 8 + 32 * i, true)
+    for i in 0..4
+        for j in 0..2
+            self.lh(8 * j + i, 4 + 8 * j + i, false, r)
+    for i in 0..2
+        for j in 0..2
+            self.lb(4 + 8 * j + 3 * i, 5 + 8 * j + i, 48 - 32 * i, true)
+    for i in 0..2
+        for j in 0..4
+            self.lh(4 * j + i, 2 + 4 * j + i, false, r)
+    for i in 0..4
+        self.lb(2 + 4 * i, 3 + 4 * i, 32, true)
+
+## The inverse ADST of 2^n points (7.13.2.9), n from 2 to 4.
+
+fn Tx.identity_lanes(mut self, n int)
+    half := lane.I32x8.splat(2048)
+    for k in 0..(1 << n)
+        v := lane.I32x8.load_i32(self.lt, k * 8)
+        mut y := v.shl(2)
+        if n == 2
+            y = v.wrapping_mul(lane.I32x8.splat(5793)).wrapping_add(half).shr(12)
+        elif n == 3
+            y = v.wrapping_add(v)
+        elif n == 4
+            y = v.wrapping_mul(lane.I32x8.splat(11586)).wrapping_add(half).shr(12)
+        y.store_i32(mut self.lt, k * 8)
+
 ## The inverse ADST of 2^n points (7.13.2.9), n from 2 to 4.
 fn Tx.iadst(mut self, n int, r int)
     if n == 2
@@ -606,6 +733,70 @@ fn Tx.run(mut self, kind int, n int, r int)
     else
         self.iidentity(n)
 
+## The row pass of `inverse` eight rows at a time on lanes (`lanes_fit` holds): rows of zeros give zeros, as in
+## the scalar pass; returns how many rows have a coefficient.
+fn Tx.rows_lanes(
+    mut self,
+    dq List[int],
+    mut res List[int],
+    log2w int,
+    h int,
+    rk int,
+    rrange int,
+    rect bool,
+    rshift int,
+    clo int,
+    chi int,
+) int
+    w := 1 << log2w
+    base := (rk * 7 + log2w) * 64
+    rround := (1 << rshift) >> 1
+    mut live_rows := 0
+    mut i0 := 0
+    while i0 < h
+        n := if h - i0 < 8 then h - i0 else 8
+        mut any_live := false
+        for r in 0..n
+            i := i0 + r
+            mut live := false
+            if i < 32
+                mut j := 0
+                while j < w and j < 32
+                    if dq[i * w + j] != 0
+                        live = true
+                    j += 1
+            if live
+                live_rows += 1
+                any_live = true
+        if not any_live
+            for r in 0..n
+                for j in 0..w
+                    res[(i0 + r) * w + j] = 0
+            i0 += 8
+            continue
+        # Point k of row r at lt[k * 8 + r], in the transform's input order.
+        for k in 0..w
+            src := self.lin[base + k]
+            for r in 0..8
+                i := i0 + r
+                mut v := 0
+                if r < n and i < 32 and src < 32
+                    v = dq[i * w + src]
+                    if rect
+                        v = round2(v * 2896, 12)
+                self.lt[k * 8 + r] = v.to_i32()
+        self.core_lanes(rk, log2w, rrange)
+        for k in 0..w
+            at := self.lout[base + k] * 8
+            neg := self.lneg[base + k] == 1
+            for r in 0..n
+                mut v := self.lt[at + r].to_int()
+                if neg
+                    v = 0 - v
+                res[(i0 + r) * w + k] = clip3(clo, chi, (v + rround) >> rshift)
+        i0 += 8
+    live_rows
+
 ## The 2D inverse transform (7.13.3) of the dequantised coefficients `dq` (w * h, row-major,
 ## zero outside the top-left 32 x 32) into `res` (w * h). `row_shift` is Transform_Row_Shift
 ## of the size; `lossless` selects the Walsh-Hadamard transform.
@@ -635,6 +826,9 @@ pub fn Tx.inverse(
     # so only rows with a coefficient run; `rows_live` counts them.
     mut rows_live := 0
     mut i := 0
+    if not lossless and lanes_fit(rk, log2w, rrange)
+        rows_live = self.rows_lanes(dq, mut res, log2w, h, rk, rrange, rect, rshift, clo, chi)
+        i = h
     while i < h
         mut j := 0
         mut live := false
@@ -697,24 +891,28 @@ pub fn Tx.inverse(
             i += 1
         return
     mut j := 0
-    if ck == 0 and not lossless and w >= 8 and crange <= 18
-        base := log2h * 64
+    if not lossless and w >= 8 and lanes_fit(ck, log2h, crange)
+        base := (ck * 7 + log2h) * 64
         cround := (1 << cshift) >> 1
         while j < w
             i = 0
             while i < h
-                src := self.perm[base + i] * w + j
+                src := self.lin[base + i] * w + j
                 at := i * 8
                 for k in 0..8
                     self.lt[at + k] = res[src + k].to_i32()
                 i += 1
-            self.idct_lanes(log2h, crange)
+            self.core_lanes(ck, log2h, crange)
             i = 0
             while i < h
-                at := i * 8
+                at := self.lout[base + i] * 8
                 dst := i * w + j
-                for k in 0..8
-                    res[dst + k] = (self.lt[at + k].to_int() + cround) >> cshift
+                if self.lneg[base + i] == 1
+                    for k in 0..8
+                        res[dst + k] = (cround - self.lt[at + k].to_int()) >> cshift
+                else
+                    for k in 0..8
+                        res[dst + k] = (self.lt[at + k].to_int() + cround) >> cshift
                 i += 1
             j += 8
         return
