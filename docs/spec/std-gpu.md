@@ -178,7 +178,7 @@ fn main() ! gpu.GpuError
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
 kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le` or `i64_le`) are copied once and
 kept, except that a whole `fs.map` or `fs.map_shared` view is bound over the file's own pages with no copy, as `Device.map_range` does (std.gpu.54) (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
-constants, and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
+constants, a sized integer in the body is computed in its own width (`i32` and `u32` as 32-bit integers, which the GPU runs natively, where `int` is emulated 64-bit), a call in the body of a function of the program that is itself in the subset (not recursive, its lists and `bytes` read only) runs inside the kernel, `if` may be a value, `mul_add` is one fused `fma` (type.num.19), and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
 from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and denormal handling, and an `int` computation that would trap on
 the CPU (overflow, division by zero) is not trapped. The loop is offloaded only when `n`
 is at least 4096 (`AIL_GPU_MIN=N` sets another minimum); if Metal is missing, the kernel does not compile or the run fails, the
@@ -609,7 +609,10 @@ token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in 
 activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
 11.64 ms with the stream products, 11.23 ms encoding ahead, and 10.90 ms with `step`'s default, whose attention also takes
 the short-run shape (`token.STEP_ATTN2`: the scores a SIMD group a position, the values in `half4` loads; at position 1023
-11.92 ms against 13.58). *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462)*
+11.92 ms against 13.58). From position `token.STEP_SPLIT_FROM` (640) `step` adds `token.STEP_ATTN3`: a head's attention split
+over 16 threadgroups, each a sixteenth of the positions (every sixteenth), then one job adding their parts (`attn_split_h`,
+`attn_merge_h`; the sums in another order, within the float mode's error); on the M2 11.24 ms against 11.52 at position 1023,
+11.75 against 12.72 at 2000, and 0.2 to 0.3 ms more below 256. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462, ADR 1491)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
 tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
@@ -708,7 +711,9 @@ multiplies with these products, one job a part, in the float modes only (`planes
 `Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
 tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
 the stream form (`tools/gpu/msl/gemvk.h`, GEMVKS): a long row is split over two SIMD groups that add their sums in threadgroup
-memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. Cold on the M2:
+memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. At the 7B shapes
+(3,584 columns) only rows over 4,096 columns are split; a Q4_K matrix of more rows than twice its columns (gate and up) takes eight
+rows a SIMD group, and the others four (`gemv_q4kq32`). Cold on the M2:
 the Q6_K head 77.2 to 83.0 GB/s, gate and up 68.4 to 74.6, the Q4_K down product 67.9 to 75.9, the Q6_K one 75.4 to 79.8, q, k and
 v 44.4 to 54.3. *(ADR 1455, ADR 1461)*
 
