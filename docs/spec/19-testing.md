@@ -59,7 +59,7 @@ fn one()
 ```ail pkg=test_modules tool=test,--json,FILE expect="passed":4,"failed":0 rules=test.run.1
 ```
 
-```ail pkg=test_modules tool=test,util/util.ail expect="ok u.doubles" rules=test.run.1
+```ail pkg=test_modules tool=test,util/util.ail expect=u.doubles rules=test.run.1
 ```
 
 **test.run.2** — Each test runs in isolation. A trap (including a failed
