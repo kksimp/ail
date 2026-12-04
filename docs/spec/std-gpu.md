@@ -852,6 +852,7 @@ fn main() ! gpu.GpuError
     x.write_f32([1.0 for _ in 0..32])
     dev.run_all([k.write_job(x, false, cache, 1, 32, 4, 0)])?
     print(cache.take(34).i8(2))          # 127: 1.0 over the scale 1 / 127
+```
 
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
