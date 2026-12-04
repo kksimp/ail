@@ -84,7 +84,7 @@ fn rows_shape(tw int, gpr int, sn int, cn int, xn int, rows int, need_xs int) in
         return 6
     0
 
-## `kind` 0, 1, 2: Q4_0, Q8_0, Q4_K as in bdot_q.ail.
+## `kind` 0, 1, 2: Q4_0, Q8_0, Q4_K as in bdot_q.ail (3 Q6_K; 7 Q5_0 and 8 MXFP4, bq_moe.ail, take Q4_0's checks).
 fn rows_q_check(
     kind int,
     wn int,
@@ -681,7 +681,8 @@ fn rows_q(
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)
         mut done := 0
-        if k == 1 and b - a >= 2
+        # The fold kernel reads a half `d`; MXFP4's scale is an exponent byte (bq_moe.ail), folded below.
+        if k == 1 and b - a >= 2 and kind != 8
             pairs := (b - a) / 2
             store64(blk, o)
             store64(blk + 16, pairs)
@@ -691,13 +692,21 @@ fn rows_q(
             done = 2 * pairs
             yo += 8 * done
             o += 8 * nb * per * tw * done
+        if kind == 8 and k == 1 and one
+            bq_moe_fold1(o, wp + a * nb * stride, nb, tw, sxd, cxd, yo, b - a)
+            store64(yq, load64(yq) + (b - a))
+            a = b
+            continue
         for r in (a + done)..b
             bp := wp + r * nb * stride
             for j in 0..k
                 mut acc := 0.0
                 mut oo := o
                 for h in 0..nb
-                    d := rows_f16(bp + h * stride)
+                    d := if kind == 8 then bq_moe_scale(
+                        8,
+                        bp + h * stride,
+                    ) else rows_f16(bp + h * stride)
                     sxv := loadf(sxd + 8 * (h * k + j))
                     if kind == 2
                         dmin := rows_f16(bp + h * stride + 2)

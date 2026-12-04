@@ -22,6 +22,7 @@ fn is_qsums_name(name str) bool
         or name == "sums_q5_k"
         or name == "sums_q3_k"
         or name == "sums_q2_k"
+        or (is_qmoe_name(name) and name.starts_with("sums_"))
 
 ## `out.sums_q4_0(w, x)`, `sums_q8_0` or `sums_q4_k`: `bytes_qdot`'s sums stored into `out`. The row `w` and the
 ## activations `x` are read in place when they are slices of variables or fields; none for a receiver or arguments
@@ -35,7 +36,7 @@ fn Lower.qsums_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos 
         return none
     w := self.bdot_operand(args[0].value)?
     x := self.bdot_operand(args[1].value)?
-    mut kind := 2
+    mut kind := qmoe_kind(name, 2)
     if name == "sums_q4_0"
         kind = 0
     elif name == "sums_q8_0"
@@ -48,7 +49,10 @@ fn Lower.qsums_call(mut self, recv ast.Expr, name str, args List[ast.Arg], npos 
         kind = 5
     elif name == "sums_q2_k"
         kind = 6
-    textsq := trap_texts(if kind >= 3 then "type.bytes.34" else "type.bytes.25", npos)
+    textsq := trap_texts(
+        qmoe_rule(kind, if kind >= 3 then "type.bytes.34" else "type.bytes.25"),
+        npos,
+    )
     call(
         "rt.bytes_qdot_into",
         [

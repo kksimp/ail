@@ -1,0 +1,100 @@
+## The `sdot` block-sum kernels of the two mixture-of-experts GGUF formats (type.bytes.61, ADR 1500): `rt.vec_q50_dp` (Q5_0,
+## 22-byte blocks) and `rt.vec_qmx_dp` (MXFP4, 17-byte blocks) of compiler/rt/native/bq_moe.ail, whose AIL bodies are their
+## definitions; called only where `dp_ok` says the CPU has `sdot`. x0 = p, x1 = q, x2 = nb (not 0), x3 = out. The loop is
+## that of `rt.vec_q40_dp` (kernels_dp1.ail): four blocks a pass, their word lanes joined by `addp` and widened by `sxtl`,
+## then the blocks left one at a time (`saddlv`). Every weight is a signed byte (Q5_0 -16 to 15, MXFP4 -12 to 12), so one
+## `sdot` a half block is the exact sum. They use v4 to v7 and v16 to v31 only (v8 to v15 are the caller's).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_qmoe_kernel(name str) bool
+    name == "rt.vec_q50_dp" or name == "rt.vec_qmx_dp"
+
+## `cmtst vd.16b, vn.16b, vm.16b`: all ones in byte `i` where `vn` and `vm` share a set bit there, else 0.
+fn Asm.vcmtst16b(mut self, d int, n int, m int)
+    self.word(1310755840 + m * 65536 + n * 32 + d)
+
+## A 128-bit constant into v`r` from its two 64-bit halves, through x9 and v31.
+fn qmoe_const(mut a Asm, r int, lo int, hi int)
+    a.mov_ri(9, lo)
+    a.fmov_dx(r, 9)
+    a.mov_ri(9, hi)
+    a.fmov_dx(31, 9)
+    a.vins_hi(r, 31)
+
+## One block at `[x0 + o]` against the 32 activations at `[x1 + x]` into the word lanes of v`acc`. The nibbles (v4 = 0x0f)
+## of weights 0..15 go to v23 and of 16..31 to v24.
+## Q5_0: `tbl` by v6 and v7 copies byte `i / 8` of `qh` to byte `i`, `cmtst` with the bits `1 << (i % 8)` (v28) is all ones
+## where the fifth bit is set, and `bic` from 16 (v5) leaves 16 where it is clear: the nibble less that is `q - 16`.
+## MXFP4: `tbl` by the table v6 is `kvalues[nibble]`.
+fn qmoe_block(mut a Asm, q5 bool, o int, x int, acc int)
+    a.vzero(acc)
+    a.ldur_q(20, 0, o + (if q5 then 6 else 1))
+    a.ldr_q(21, 1, x)
+    a.ldr_q(22, 1, x + 16)
+    a.vand(23, 20, 4)
+    a.vushr16b(24, 20, 4)
+    if q5
+        a.ldur_q(25, 0, o + 2)
+        a.ltbl(26, 25, 6, 1)
+        a.ltbl(27, 25, 7, 1)
+        a.vcmtst16b(26, 26, 28)
+        a.vcmtst16b(27, 27, 28)
+        a.vbic(26, 5, 26)
+        a.vbic(27, 5, 27)
+        a.vsub16b(23, 23, 26)
+        a.vsub16b(24, 24, 27)
+    else
+        a.ltbl(23, 6, 23, 1)
+        a.ltbl(24, 6, 24, 1)
+    a.lsdot(acc, 23, 21)
+    a.lsdot(acc, 24, 22)
+
+pub fn gen_qmoe_kernel(mut a Asm, name str)
+    q5 := name == "rt.vec_q50_dp"
+    st := if q5 then 22 else 17
+    a.vmovi_0f(4)
+    if q5
+        # 16 in every byte; the index `i / 8` of byte `i` (v6 bytes 0..15, v7 16..31); the bits `1 << (i % 8)`.
+        a.mov_ri(9, 1157442765409226768)
+        a.vdup16b_w(5, 9)
+        qmoe_const(mut a, 6, 0, 72340172838076673)
+        qmoe_const(mut a, 7, 144680345676153346, 217020518514230019)
+        qmoe_const(mut a, 28, -9205322385119247871, -9205322385119247871)
+    else
+        # kvalues: 0, 1, 2, 3, 4, 6, 8, 12, then the same negated.
+        qmoe_const(mut a, 6, 866949542568919296, -794609369730842880)
+    top := a.label()
+    tail := a.label()
+    one := a.label()
+    done := a.label()
+    a.bind(top)
+    a.cmp_ri(2, 4)
+    a.b_cond(LO, tail)
+    for k in 0..4
+        qmoe_block(mut a, q5, st * k, 32 * k, 16 + k)
+    a.vaddp4s(16, 16, 17)
+    a.vaddp4s(18, 18, 19)
+    a.vaddp4s(16, 16, 18)
+    a.vsxtl2d(29, 16)
+    a.vsxtl2d_hi(30, 16)
+    a.str_q(29, 3, 0)
+    a.str_q(30, 3, 16)
+    a.alu_ri("add", 0, 0, 4 * st)
+    a.alu_ri("add", 1, 1, 128)
+    a.alu_ri("add", 3, 3, 32)
+    a.alu_ri("sub", 2, 2, 4)
+    a.b(top)
+    a.bind(tail)
+    a.cbz(2, done)
+    a.bind(one)
+    qmoe_block(mut a, q5, 0, 0, 16)
+    a.vsaddlv4s(16, 16)
+    a.str_d(16, 3, 0)
+    a.alu_ri("add", 0, 0, st)
+    a.alu_ri("add", 1, 1, 32)
+    a.alu_ri("add", 3, 3, 8)
+    a.alu_ri("sub", 2, 2, 1)
+    a.cbnz(2, one)
+    a.bind(done)
+    a.ret()

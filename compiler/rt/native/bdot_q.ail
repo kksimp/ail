@@ -4,8 +4,11 @@
 ## `out`, so a row costs one call, not one a block. The AIL bodies of `rt.vec_q40`, `rt.vec_q80` and `rt.vec_q4k` are
 ## the definitions and what a target without an assembled kernel runs.
 
-## `kind` 0 (Q4_0), 1 (Q8_0), 2 (Q4_K), 3 (Q6_K), 4 (Q5_K), 5 (Q3_K) or 6 (Q2_K): the bytes of a block of `w`.
+## `kind` 0 (Q4_0), 1 (Q8_0), 2 (Q4_K), 3 (Q6_K), 4 (Q5_K), 5 (Q3_K), 6 (Q2_K), 7 (Q5_0) or 8 (MXFP4, bq_moe.ail): the
+## bytes of a block of `w`.
 fn bq_stride(kind int) int
+    if kind >= 7
+        return bq_moe_stride(kind)
     if kind == 0
         return 18
     if kind == 1
@@ -22,7 +25,7 @@ fn bq_stride(kind int) int
 
 ## The bytes of the activations of one block.
 fn bq_xstride(kind int) int
-    if kind >= 2
+    if kind >= 2 and kind < 7
         return 256
     32
 
@@ -49,6 +52,10 @@ fn bq_name(kind int) str
         return "sums_q3_k"
     if kind == 6
         return "sums_q2_k"
+    if kind == 7
+        return "sums_q5_0"
+    if kind == 8
+        return "sums_mxfp4"
     "dot_q4_k"
 
 ## A trap of type.bytes.25: `n` bytes of `w` is not a whole number of blocks of `kind`, or `m` bytes of `x` is not

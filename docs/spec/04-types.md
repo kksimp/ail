@@ -2220,6 +2220,38 @@ fn main()
     print(sc)                            # [8064.5, -8064.5]: 127 * 127 * 0.5
 ```
 
+**type.bytes.61** — *(experimental)* `ys.rows_q5_0(w, xt, sx, cx, nb, r0, r1)`, `ys.rows_mxfp4`, `out.sums_q5_0(w, x)` and
+`out.sums_mxfp4` are `rows_q4_0` (`type.bytes.33`) and `sums_q4_0` (`type.bytes.25`) for the Q5_0 and MXFP4 blocks of
+mixture-of-experts GGUF files. Both have 32 weights a block against 32 bytes of `x`. A **Q5_0** block is 22 bytes: a half-precision `d`, the 32 fifth bits `qh` (a little-endian `u32`), then
+16 bytes of nibbles laid out as Q4_0's; weight `j` is `q - 16`, `q` its nibble plus 16 where bit `j` of `qh` is set. An
+**MXFP4** block (GGUF type 39) is 17 bytes: an exponent byte `e`, then 16 bytes of nibbles laid out as Q4_0's; weight `j` is
+`kvalues[nibble]` with `kvalues = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]`, and the block's scale is
+`2^(e - 128)` in place of `d`. A block's sum is `sum(weight * x)`, exact on every target, and the rows add their terms
+in order as `type.bytes.33` does, unfused. The lanes, `sx`, `cx`, the
+shapes and the traps are those of `type.bytes.33` and `type.bytes.25`. *(ADR 1500)*
+
+```ail rules=type.bytes.61
+fn main()
+    mut q5 := List[u8]()
+    q5.push_f16_le(0.5)
+    for k in 0..20
+        q5.push_u8(if k < 4 then 0xff else 0x11)
+    mut mx := List[u8]()
+    mx.push_u8(129)
+    for _k in 0..16
+        mx.push_u8(0x22)
+    x := bytes.from_list([(3).to_u8() for _k in 0..32])
+    mut sums := List[int]()
+    sums.sums_q5_0(bytes.from_list(q5), x)
+    print(sums)                          # every q is 17: 32 * (17 - 16) * 3 = [96]
+    sums.sums_mxfp4(bytes.from_list(mx), x)
+    print(sums)                          # every nibble 2: 32 * 2 * 3 = [192]
+    mut ys := List[float]()
+    ys.rows_q5_0(bytes.from_list(q5), x.block_i8(32), [1.0], [0.0], 1, 0, 1)
+    ys.rows_mxfp4(bytes.from_list(mx), x.block_i8(32), [1.0], [0.0], 1, 0, 1)
+    print(ys)                            # 0.5 * 96 and 2^(129 - 128) * 192: [48.0, 384.0]
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
