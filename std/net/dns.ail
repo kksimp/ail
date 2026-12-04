@@ -1,0 +1,552 @@
+## std.net.dns (dns.1-dns.8): a small DNS client. Queries over UDP with a
+## TCP retry when the answer is truncated (RFC 1035, RFC 7766), dynamic
+## updates (RFC 2136) over TCP, and TSIG signatures on updates (RFC 8945,
+## HMAC-SHA256, -SHA384 and -SHA512). Written for ACME DNS-01 challenges:
+## put a TXT record in place, then check that the zone's servers answer it.
+## IPv4 servers only, as UDP is (std.net.73).
+##
+## **Unaudited:** the message and signature code is in-house and has had no
+## outside review.
+use std.net
+
+## Record types (dns.1).
+pub A := 1
+pub NS := 2
+pub CNAME := 5
+pub SOA := 6
+pub TXT := 16
+pub AAAA := 28
+## Classes.
+pub IN := 1
+pub NONE := 254
+pub ANY := 255
+
+TSIG_TYPE := 250
+UPDATE_OPCODE := 5
+## Seconds of clock difference a TSIG signature allows (RFC 8945 10).
+FUDGE := 300
+
+## A failed exchange (dns.2): `rcode` is the server's response code (2
+## SERVFAIL, 3 NXDOMAIN, 5 REFUSED, 9 NOTAUTH, ...), or -1 when no usable
+## answer came (network, timeout, malformed or badly signed reply).
+pub error struct DnsError "dns: {self.message}"
+    pub rcode int
+    pub message str
+
+fn dns_fail(rcode int, message str) DnsError
+    DnsError(rcode: rcode, message: message)
+
+## One resource record (dns.3). `data` is the record's wire data; `text()`
+## reads a TXT record and `ip()` an A or AAAA record.
+pub struct Record
+    pub name str
+    pub kind int
+    pub class int = 1
+    pub ttl int = 0
+    pub data bytes = b""
+
+## The strings of a TXT record joined, as ACME and SPF read them.
+pub fn Record.text(self) str
+    mut out := List[str]()
+    mut i := 0
+    while i < self.data.len()
+        n := self.data[i].to_int()
+        if i + 1 + n > self.data.len()
+            break
+        out.push(self.data[i + 1..i + 1 + n].text())
+        i += 1 + n
+    out.join("")
+
+## An A record's address as text; "" for other records.
+pub fn Record.ip(self) str
+    if self.kind == A and self.data.len() == 4
+        return [self.data[i].to_int().to_str() for i in 0..4].join(".")
+    ""
+
+## The wire data of a TXT record holding `s`, cut into strings of 255 bytes.
+pub fn txt_data(s str) bytes
+    b := s.to_bytes()
+    mut out := List[u8]()
+    mut i := 0
+    while true
+        j := if b.len() - i > 255 then i + 255 else b.len()
+        out.push((j - i).to_u8())
+        out.push_bytes(b[i..j])
+        i = j
+        if i >= b.len()
+            break
+    bytes.from_list(out)
+
+## A TSIG key (dns.6): its name, algorithm (`hmac-sha256`, `hmac-sha384`
+## or `hmac-sha512`) and secret (the base64 of a BIND key file, decoded).
+pub struct Tsig
+    pub name str
+    pub algorithm str = "hmac-sha256"
+    pub secret bytes
+
+## One change of an update (dns.5).
+pub enum Change
+    ## Add this record.
+    Add(rec Record)
+    ## Delete the record with this name, type and data.
+    Delete(rec Record)
+    ## Delete every record of this name and type.
+    DeleteAll(name str, kind int)
+
+## The answer to a query (dns.4): its response code, whether the server is
+## authoritative for it, and its records.
+pub struct Answer
+    pub rcode int
+    pub authoritative bool
+    pub answers List[Record]
+    pub authority List[Record]
+
+## Asks `server` (`host:port`, or `host` for port 53) for the records of
+## `name` and type `kind` (dns.4), waiting up to `ms` milliseconds. A
+## response code other than 0 (NOERROR) and 3 (NXDOMAIN) fails.
+pub fn query(server str, name str, kind int, ms int) Answer ! DnsError
+    addr := with_port(server)
+    id := new_id()
+    q := message(id, 0, false, name, kind, IN, [], [])
+    raw := udp_exchange(addr, q, id, ms)?
+    mut a := parse(raw, id)?
+    if a.truncated
+        tcp := tcp_exchange(addr, q, ms)?
+        a = parse(tcp, id)?
+    if a.rcode != 0 and a.rcode != 3
+        return dns_fail(a.rcode, "{server} answered {rcode_name(a.rcode)} for {name}")
+    Answer(rcode: a.rcode, authoritative: a.aa, answers: a.answers, authority: a.authority)
+
+## The zone `name` belongs to (dns.4): the owner of the SOA record that
+## `server` gives for it or for the nearest name above it.
+pub fn zone_of(server str, name str, ms int) str ! DnsError
+    mut at := trim_dot(name)
+    while at != ""
+        a := query(server, at, SOA, ms)?
+        for r in a.answers
+            if r.kind == SOA
+                return trim_dot(r.name)
+        for r in a.authority
+            if r.kind == SOA
+                return trim_dot(r.name)
+        dot := at.find(".") else return dns_fail(-1, "no zone holds {name}")
+        at = at.slice(dot + 1, at.len())
+    dns_fail(-1, "no zone holds {name}")
+
+## The addresses of the name servers of `zone`, as `server` lists them
+## (dns.4), resolved through `server` too.
+pub fn name_servers(server str, zone str, ms int) List[str] ! DnsError
+    a := query(server, zone, NS, ms)?
+    mut out := List[str]()
+    for r in a.answers
+        if r.kind != NS
+            continue
+        host := read_name(r.data, 0, r.data) else continue
+        ips := query(server, host.0, A, ms)?
+        for x in ips.answers
+            if x.kind == A
+                out.push(x.ip())
+    out
+
+## Sends `changes` to `zone` on `server` over TCP (RFC 2136), signed with
+## `key` unless its name is "" (dns.5, dns.6). The server's reply is
+## checked: a response code other than 0 fails, and a signed update that
+## succeeds needs a signed reply that verifies.
+pub fn update(server str, zone str, changes List[Change], key Tsig, ms int) ! DnsError
+    addr := with_port(server)
+    id := new_id()
+    out, mac := signed_update(zone, changes, key, id, time.now_ms() / 1000)?
+    raw := tcp_exchange(addr, out, ms)?
+    a := parse(raw, id)?
+    # A refusal fails either way; only a success must prove who sent it.
+    if a.rcode != 0
+        return dns_fail(a.rcode, "{server} refused the update of {zone}: {rcode_name(a.rcode)}")
+    if key.name != ""
+        verify_reply(key, raw, mac)?
+
+## The update message `update` sends (dns.5, dns.6): `changes` to `zone`
+## with id `id`, signed at `now` (Unix seconds) unless the key's name is "".
+pub fn update_message(zone str, changes List[Change], key Tsig, id int, now int) bytes ! DnsError
+    out, _ := signed_update(zone, changes, key, id, now)?
+    out
+
+## The update message and its MAC ("" unsigned).
+fn signed_update(zone str, changes List[Change], key Tsig, id int, now int)(bytes, bytes) ! DnsError
+    mut ups := List[Record]()
+    for c in changes
+        r := change_record(c)
+        _ := wire_name(r.name)?
+        ups.push(r)
+    _ := wire_name(zone)?
+    msg0 := message(id, UPDATE_OPCODE, false, zone, SOA, IN, ups, [])
+    if key.name == ""
+        return (msg0, b"")
+    mac := tsig_mac(key, msg0, b"", now)?
+    (with_tsig(msg0, key, now, mac, id), mac)
+
+fn change_record(c Change) Record
+    match c
+        Change.Add(r) => r
+        Change.Delete(r) => Record(name: r.name, kind: r.kind, class: NONE, ttl: 0, data: r.data)
+        Change.DeleteAll(n, k) => Record(name: n, kind: k, class: ANY, ttl: 0, data: b"")
+
+## Waits until every server in `servers` answers `value` among the TXT
+## records of `name` (dns.7), asking every `step_ms` for up to `ms`.
+pub fn wait_txt(servers List[str], name str, value str, ms int, step_ms int) ! DnsError
+    start := time.now_ms()
+    while true
+        mut all := true
+        for s in servers
+            a := query(s, name, TXT, 5000) else
+                all = false
+                break
+            if not a.answers.any(|r| r.kind == TXT and r.text() == value)
+                all = false
+                break
+        if all
+            return
+        if time.now_ms() - start > ms
+            return dns_fail(-1, "the TXT record {name} did not reach every name server in time")
+        time.sleep_ms(step_ms)
+
+## The name of a response code.
+pub fn rcode_name(c int) str
+    match c
+        0 => "NOERROR"
+        1 => "FORMERR"
+        2 => "SERVFAIL"
+        3 => "NXDOMAIN"
+        4 => "NOTIMP"
+        5 => "REFUSED"
+        6 => "YXDOMAIN"
+        7 => "YXRRSET"
+        8 => "NXRRSET"
+        9 => "NOTAUTH"
+        10 => "NOTZONE"
+        16 => "BADSIG"
+        17 => "BADKEY"
+        18 => "BADTIME"
+        _ => "rcode {c}"
+
+# ---- messages ----
+
+fn with_port(server str) str
+    if server.contains(":")
+        return server
+    "{server}:53"
+
+fn trim_dot(n str) str
+    if n.ends_with(".")
+        return n.slice(0, n.len() - 1)
+    n
+
+fn new_id() int
+    r := crypto.random_bytes(2)
+    (r[0].to_int() << 8) | r[1].to_int()
+
+## A name in wire form, lower case, uncompressed (dns.8).
+pub fn wire_name(name str) bytes ! DnsError
+    mut out := List[u8]()
+    n := trim_dot(name)
+    if n != ""
+        for label in n.split(".")
+            b := label.to_bytes()
+            if b.len() == 0 or b.len() > 63
+                return dns_fail(-1, "bad name {name}")
+            out.push(b.len().to_u8())
+            out.push_bytes(b)
+    out.push(0)
+    if out.len() > 255
+        return dns_fail(-1, "name too long: {name}")
+    bytes.from_list(out)
+
+fn push_u32(mut out List[u8], n int)
+    out.push_u16_be((n >> 16) & 65535)
+    out.push_u16_be(n & 65535)
+
+## A message: header, one question, then `upd` in the answer or update
+## section (count 0 or more) and `add` records already in wire form.
+fn message(
+    id int,
+    opcode int,
+    rd bool,
+    qname str,
+    qtype int,
+    qclass int,
+    upd List[Record],
+    add List[bytes],
+) bytes
+    mut out := List[u8]()
+    out.push_u16_be(id)
+    # Queries ask for recursion; a server that doesn't recurse ignores it.
+    flags := (opcode << 11) | (if opcode == 0 then 256 else 0)
+    out.push_u16_be(flags)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(upd.len())
+    out.push_u16_be(add.len())
+    out.push_bytes(wire_name(qname) else b"\0")
+    out.push_u16_be(qtype)
+    out.push_u16_be(qclass)
+    for r in upd
+        out.push_bytes(wire_name(r.name) else b"\0")
+        out.push_u16_be(r.kind)
+        out.push_u16_be(r.class)
+        push_u32(mut out, r.ttl)
+        out.push_u16_be(r.data.len())
+        out.push_bytes(r.data)
+    for a in add
+        out.push_bytes(a)
+    bytes.from_list(out)
+
+struct Parsed
+    rcode int
+    aa bool
+    truncated bool
+    answers List[Record]
+    authority List[Record]
+    ## Where the additional section starts, and its count.
+    extra_at int
+    extra int
+
+fn u16(b bytes, i int) int
+    (b[i].to_int() << 8) | b[i + 1].to_int()
+
+## A name at `i` of `msg` (compression pointers followed) and the offset
+## after it.
+fn read_name(b bytes, i0 int, msg bytes)(str, int)?
+    mut labels := List[str]()
+    mut i := i0
+    mut src := b
+    mut after := -1
+    mut jumps := 0
+    while true
+        if i >= src.len()
+            return none
+        n := src[i].to_int()
+        if n == 0
+            i += 1
+            break
+        if n >= 192
+            if i + 1 >= src.len()
+                return none
+            if after < 0
+                after = i + 2
+            jumps += 1
+            if jumps > 32
+                return none
+            i = ((n & 63) << 8) | src[i + 1].to_int()
+            src = msg
+            continue
+        if i + 1 + n > src.len()
+            return none
+        labels.push(src[i + 1..i + 1 + n].text())
+        i += 1 + n
+    (labels.join("."), if after >= 0 then after else i)
+
+fn parse(b bytes, id int) Parsed ! DnsError
+    if b.len() < 12
+        return dns_fail(-1, "short reply")
+    if u16(b, 0) != id
+        return dns_fail(-1, "reply for another query")
+    flags := u16(b, 2)
+    qd := u16(b, 4)
+    an := u16(b, 6)
+    ns := u16(b, 8)
+    mut i := 12
+    for _ in 0..qd
+        got := read_name(b, i, b) else return dns_fail(-1, "malformed reply")
+        i = got.1 + 4
+    answers, j := records(b, i, an)?
+    authority, k := records(b, j, ns)?
+    Parsed(
+        rcode: flags & 15,
+        aa: (flags & 1024) != 0,
+        truncated: (flags & 512) != 0,
+        answers: answers,
+        authority: authority,
+        extra_at: k,
+        extra: u16(b, 10),
+    )
+
+fn records(b bytes, i0 int, n int)(List[Record], int) ! DnsError
+    mut out := List[Record]()
+    mut i := i0
+    for _ in 0..n
+        got := read_name(b, i, b) else return dns_fail(-1, "malformed reply")
+        i = got.1
+        if i + 10 > b.len()
+            return dns_fail(-1, "malformed reply")
+        kind := u16(b, i)
+        class := u16(b, i + 2)
+        ttl := (u16(b, i + 4) << 16) | u16(b, i + 6)
+        len := u16(b, i + 8)
+        i += 10
+        if i + len > b.len()
+            return dns_fail(-1, "malformed reply")
+        mut data := b[i..i + len]
+        # Names inside NS, CNAME and SOA data may point into the message:
+        # write them out whole so the record stands alone.
+        if kind == NS or kind == CNAME
+            nm := read_name(b, i, b) else return dns_fail(-1, "malformed reply")
+            data = wire_name(nm.0)?
+        out.push(Record(name: got.0, kind: kind, class: class, ttl: ttl, data: data))
+        i += len
+    (out, i)
+
+fn udp_exchange(addr str, q bytes, id int, ms int) bytes ! DnsError
+    u := net.udp("0.0.0.0:0") else err
+        return dns_fail(-1, "{err}")
+    u.send_to(addr, q) else err
+        u.close()
+        return dns_fail(-1, "send to {addr}: {err}")
+    start := time.now_ms()
+    while true
+        left := ms - (time.now_ms() - start)
+        if left <= 0
+            break
+        d := u.recv(left) else err
+            u.close()
+            return dns_fail(-1, "{addr}: {err}")
+        got := d else break
+        # A stray datagram (another id, another sender) is not the answer.
+        if got.data.len() >= 2 and u16(got.data, 0) == id
+            u.close()
+            return got.data
+    u.close()
+    dns_fail(-1, "{addr} did not answer in {ms} ms")
+
+fn tcp_exchange(addr str, q bytes, ms int) bytes ! DnsError
+    colon := addr.rfind(":") else return dns_fail(-1, "bad server {addr}")
+    port := addr.slice(colon + 1, addr.len()).to_int() else return dns_fail(-1, "bad server {addr}")
+    c := net.connect_within(addr.slice(0, colon), port, ms) else err
+        return dns_fail(-1, "connect to {addr}: {err}")
+    c.set_timeout(ms)
+    mut out := List[u8]()
+    out.push_u16_be(q.len())
+    out.push_bytes(q)
+    c.write_bytes(bytes.from_list(out)) else err
+        c.close()
+        return dns_fail(-1, "write to {addr}: {err}")
+    mut buf := List[u8]()
+    mut want := -1
+    while want < 0 or buf.len() < want + 2
+        got := c.read_bytes(65536) else err
+            c.close()
+            return dns_fail(-1, "read from {addr}: {err}")
+        if got.len() == 0
+            c.close()
+            return dns_fail(-1, "{addr} closed the connection")
+        buf.push_bytes(got)
+        if want < 0 and buf.len() >= 2
+            want = (buf[0].to_int() << 8) | buf[1].to_int()
+    c.close()
+    b := bytes.from_list(buf)
+    b[2..want + 2]
+
+# ---- TSIG (RFC 8945) ----
+
+fn hmac_of(alg str, key bytes, data bytes) bytes ! DnsError
+    hex := match alg
+        "hmac-sha256" => hash.hmac_sha256(key, data)
+        "hmac-sha384" => hash.hmac_sha384(key, data)
+        "hmac-sha512" => hash.hmac_sha512(key, data)
+        _ => return dns_fail(-1, "unknown TSIG algorithm {alg}")
+    bytes.from_hex(hex) else return dns_fail(-1, "hmac")
+
+## The TSIG variables (RFC 8945 4.3.3): key name, class, TTL, algorithm,
+## time signed, fudge, error, other data.
+fn tsig_vars(key Tsig, now int, code int) bytes ! DnsError
+    mut v := List[u8]()
+    v.push_bytes(wire_name(key.name.to_lower())?)
+    v.push_u16_be(ANY)
+    push_u32(mut v, 0)
+    v.push_bytes(wire_name(key.algorithm.to_lower())?)
+    v.push_u16_be((now >> 32) & 65535)
+    push_u32(mut v, now & 4294967295)
+    v.push_u16_be(FUDGE)
+    v.push_u16_be(code)
+    v.push_u16_be(0)
+    bytes.from_list(v)
+
+## The MAC of `msg` (without its TSIG record); `prior` is the request's MAC
+## when signing a reply.
+fn tsig_mac(key Tsig, msg bytes, prior bytes, now int) bytes ! DnsError
+    mut d := List[u8]()
+    if prior.len() > 0
+        d.push_u16_be(prior.len())
+        d.push_bytes(prior)
+    d.push_bytes(msg)
+    d.push_bytes(tsig_vars(key, now, 0)?)
+    hmac_of(key.algorithm.to_lower(), key.secret, bytes.from_list(d))
+
+## `msg` with a TSIG record added and its additional count raised.
+fn with_tsig(msg bytes, key Tsig, now int, mac bytes, id int) bytes
+    mut out := msg.to_list()
+    arcount := u16(msg, 10) + 1
+    out[10] = (arcount >> 8).to_u8()
+    out[11] = (arcount & 255).to_u8()
+    out.push_bytes(wire_name(key.name.to_lower()) else b"\0")
+    out.push_u16_be(TSIG_TYPE)
+    out.push_u16_be(ANY)
+    push_u32(mut out, 0)
+    mut rd := List[u8]()
+    rd.push_bytes(wire_name(key.algorithm.to_lower()) else b"\0")
+    rd.push_u16_be((now >> 32) & 65535)
+    push_u32(mut rd, now & 4294967295)
+    rd.push_u16_be(FUDGE)
+    rd.push_u16_be(mac.len())
+    rd.push_bytes(mac)
+    rd.push_u16_be(id)
+    rd.push_u16_be(0)
+    rd.push_u16_be(0)
+    out.push_u16_be(rd.len())
+    out.push_bytes(bytes.from_list(rd))
+    bytes.from_list(out)
+
+## Checks the TSIG record that ends a signed reply against the request's
+## MAC `prior`.
+fn verify_reply(key Tsig, raw bytes, prior bytes) ! DnsError
+    p := parse(raw, u16(raw, 0))?
+    if p.extra == 0
+        return dns_fail(-1, "the reply to a signed update is not signed")
+    # Walk to the last additional record: the TSIG.
+    mut i := p.extra_at
+    mut start := -1
+    mut rec := Record(name: "", kind: 0)
+    for _ in 0..p.extra
+        start = i
+        got := records(raw, i, 1)?
+        rec = got.0[0]
+        i = got.1
+    if rec.kind != TSIG_TYPE
+        return dns_fail(-1, "the reply to a signed update is not signed")
+    d := rec.data
+    alg := read_name(d, 0, d) else return dns_fail(-1, "malformed TSIG")
+    j := alg.1
+    if j + 10 > d.len()
+        return dns_fail(-1, "malformed TSIG")
+    signed := (u16(d, j) << 32) | (u16(d, j + 2) << 16) | u16(d, j + 4)
+    fudge := u16(d, j + 6)
+    mlen := u16(d, j + 8)
+    if j + 10 + mlen + 6 > d.len()
+        return dns_fail(-1, "malformed TSIG")
+    mac := d[j + 10..j + 10 + mlen]
+    orig_id := u16(d, j + 10 + mlen)
+    err := u16(d, j + 12 + mlen)
+    if err != 0
+        return dns_fail(err, "the server refused the signature: {rcode_name(err)}")
+    now := time.now_ms() / 1000
+    if (now - signed).abs() > fudge
+        return dns_fail(18, "the signed reply's time is off")
+    # The reply as signed: without the TSIG record, its original id, and
+    # one less additional record.
+    mut body := raw[0..start].to_list()
+    body[0] = (orig_id >> 8).to_u8()
+    body[1] = (orig_id & 255).to_u8()
+    ar := p.extra - 1
+    body[10] = (ar >> 8).to_u8()
+    body[11] = (ar & 255).to_u8()
+    want := tsig_mac(key, bytes.from_list(body), prior, signed)?
+    if not crypto.ct_eq(want, mac)
+        return dns_fail(16, "the reply's signature does not verify")
