@@ -2003,6 +2003,35 @@ fn main()
     print(ys)                            # [256.0, 33024.0]
 ```
 
+**type.bytes.62** — *(experimental)* `ys.rows_q5_k(w, xt, sx, cx, nb, r0, r1)` on a `List[float]` is `rows_q4_k`
+(`type.bytes.33`) for GGUF Q5_K rows (176-byte super-blocks), with the `sumi` and `summs` of `sums_q5_k` (`type.bytes.34`) in
+place of Q4_K's. It takes what `rows_q4_k` takes: one token as one plane (`block_i8(256 * nb)`) or its three digit planes as
+they are (`3 * 256 * nb` bytes, the sums joined as `s0 + 256 * s1 + 65536 * s2`), or 2 to 16 tokens of one plane in the
+lanes of `block_i8`; `cx` is empty. Each row and token adds its super-blocks in order as `acc = acc + sx * (d * sumi - dmin *
+summs)`, every multiply and add rounded on its own, so the result is that of `sums_q5_k` and that fold written out, on every
+target. It pushes `(r1 - r0) * k` floats, element `row * k + token`, `sx` at `block * k + token`, and traps as `rows_q4_k`
+does. *(ADR 1514)*
+
+```ail rules=type.bytes.62
+fn main()
+    # One Q5_K super-block: `d` 1.0, `dmin` 0, every group's scale 1 and min 0, every 4-bit weight 1 and every fifth bit set.
+    mut blk := List[u8]()
+    blk.push_f16_le(1.0)
+    blk.push_f16_le(0.0)
+    for i in 0..12
+        blk.push_u8(if i < 4 or i >= 8 then 1 else 0)
+    for _i in 0..32
+        blk.push_u8(0xff)
+    for _i in 0..128
+        blk.push_u8(0x11)
+    w := bytes.from_list(blk)
+    xt := bytes.from_list([1.to_u8() for _i in 0..256]).block_i8(256)
+    mut ys := List[float]()
+    # Every weight is 1 + 16: sumi is 256 * 17.
+    ys.rows_q5_k(w, xt, [1.0], [], 1, 0, 1)
+    print(ys)                            # [4352.0]
+```
+
 **type.bytes.34** — *(experimental)* `out.sums_q6_k(w, x)`, `out.sums_q5_k(w, x)`, `out.sums_q3_k(w, x)` and
 `out.sums_q2_k(w, x)` on a `List[int]` store the exact integer sums of a row of GGUF K-quant super-blocks `w` (256 weights
 each) against the `i8` activations `x` (256 bytes a block, `x[256b..256b + 256]` meets block `b`), as `type.bytes.25` does for
