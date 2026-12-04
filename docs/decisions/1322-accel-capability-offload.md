@@ -68,3 +68,7 @@ std types have no index operator. The std module reaches the runtime through `ex
 lowering turns into calls of the runtime's own functions. Rejected: hidden laziness behind a `List` (the type should say
 where the data is); a `Vec` finalizer (the collector has none, so `free()` is explicit and a forgotten vector keeps one
 pooled buffer until exit).
+
+## Amendment 2026-12-04
+
+On Linux and Windows the same comprehensions run on Vulkan, as SPIR-V emitted for the same function ([ADR 1496](1496-gpu-accel-vulkan-spirv.md), std.gpu.60).
