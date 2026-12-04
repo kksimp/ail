@@ -63,6 +63,10 @@ was then 48 SIMD groups, too few to fill the GPU. The kernel's source now starts
 thread groups of whole rows, and each SIMD group takes exactly one row. `w` is always 32, so the order no longer depends
 on the grid. A row shorter than 16 steps is added in order by lane 0.
 
+M2, median microseconds (1536 x 1536, 8960 x 1536, 1536 x 8960, 151936 x 1536; `f16` rows): one thread a row 1825, 2033,
+9455, 26609; one SIMD group a row 384, 763, 1206, 5865; mlx 187, 486, 486, 5284. Every row bit-exact to the defined order.
+The host spends 15 to 30 us a call beyond the GPU's own time (`AIL_PAR_LOG`), so the rest of the gap is the kernel.
+
 ## Rejected alternatives
 
 - **A contiguous block of the steps a lane** (`lo + l * B` .. `+B`), which keeps a lane on its own cache lines as the
@@ -70,6 +74,9 @@ on the grid. A row shorter than 16 steps is added in order by lane 0.
 - **A std function `math.sum_tree(n, |c| term)`** with the order in index space (the issue's ask): new surface, and the
   loop a program already writes would not speed up. Kept as a later option if kernels need a sum that is not a loop.
 - **Integer sums only:** leaves the float row kernels, the ones ail-llm uses, one thread a row.
+- **Runs of 2, 4 or 8 neighbouring steps a lane** (more loads in flight): no consistent gain on the M2 (load 1.9): runs
+  of 2 were 281 against 369 us at 1536 x 1536 but slower at 151936 x 1536 (6303 against 5873); runs of 4 won only at
+  1536 x 8960 (1007 against 1203) and lost elsewhere.
 - **A Kernel field or lowering argument for the threads an item**, instead of the mark: needs edits in `msl.ail` and
   `lower_gpu.ail` (another lane's files) for one number the runtime can read from the source it already holds.
 - **Several rows a SIMD group with the input hoisted across rows:** more registers and a layout choice per kernel; measure
