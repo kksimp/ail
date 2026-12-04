@@ -44,7 +44,7 @@ tests: 13 (`ail test` lists them)
 
 ## mir (1393 items)
 
-## msl (52 items)
+## msl (55 items)
 
 ## obj (69 items)
 
@@ -62,6 +62,6 @@ tests: 13 (`ail test` lists them)
 
 ## watch (5 items)
 
-## x64 (375 items)
+## x64 (377 items)
 
 trimmed to fit 4000 tokens (~318); dropped: private items, doc comments, parameter names, members, contracts and examples (docs past their first sentence), fields, variants and test names, signatures (names only)
