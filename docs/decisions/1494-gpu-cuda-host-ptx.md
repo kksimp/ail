@@ -82,3 +82,20 @@ On an RTX 3070 (driver 610.88), under WSL2 Ubuntu 24.04 and native Windows 11, `
 `std_gpu_batch`, `std_gpu_chain`), so the translated integer kernels and binary64 decode ops give the CPU's results there.
 All 13 translated kernels assemble with the toolkit's `ptxas -arch=sm_86` (used only to check, never by the product). Speed
 is not measured yet: buffers are still host memory mapped over PCIe.
+
+## Amendment 2026-12-04 (slice 3: device memory)
+
+CUDA buffers are device memory (`cuMemAlloc`), written and read with `cuMemcpyHtoD` / `cuMemcpyDtoH`; `AIL_CUDA_MAPPED=1`
+keeps page-locked host memory for comparison. `tools/gpu/cuda/bench.ail` on the RTX 3070 (peak about 448 GB/s), one token,
+16 chained jobs, sums equal to the CPU's in every row:
+
+| kernel | Windows, device memory | WSL2, device memory | WSL2, mapped host memory | CPU (Windows) |
+|---|---|---|---|---|
+| Q4_0 head 151,936 x 1536 | 448 us (293 GB/s) | 461 us | 8,960 us | 12,952 us |
+| Q8_0 head | 684 us (362 GB/s) | 699 us | 18,306 us | 19,114 us |
+| Q4_K head | 400 us (328 GB/s) | 410 us | 129,137 us | 10,482 us |
+| Q4_0 MLP 8,960 x 1536 | 31 us | 95 us | 636 us | 486 us |
+| Q4_K MLP | 52 us | 126 us | 3,389 us | 746 us |
+
+Mapped memory is 10 to 300 times slower, so device memory is the only default. Small matrices pay a fixed cost per launch,
+three times larger under WSL2 than on Windows.

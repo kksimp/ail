@@ -73,6 +73,18 @@ pub fn Pipeline.vulkan(self) bool
 pub fn Pipeline.spirv(self) bool
     self.dev != 0 or self.cu != 0
 
+## Copies `n` bytes from the host address `src` into the buffer at byte `at`: a host copy, or on a CUDA buffer in device
+## memory one `cuMemcpyHtoD` (std.gpu.58).
+fn Buffer.copy_from(self, at int, src int, n int)
+    if self.cu != 0 and self.base == 0
+        unsafe
+            cuCtxSetCurrent(self.cu)
+            r := cuMemcpyHtoD_v2(self.obj + at, src, n).to_int()
+            assert(r == 0, "std.gpu.58: a copy to the device failed (CUresult {r})")
+        return
+    unsafe
+        copy_in(self.plain(), self.base + at, src, n)
+
 ## True where a buffer is plain host memory the program copies with `memmove` (Vulkan and CUDA), not Metal's.
 fn Buffer.plain(self) bool
     self.dev != 0 or self.cu != 0
@@ -236,7 +248,10 @@ pub fn Buffer.release(self)
     unsafe
         if self.cu != 0
             cuCtxSetCurrent(self.cu)
-            cuMemFreeHost(self.base - self.at)
+            if self.base == 0
+                cuMemFree_v2(self.obj)
+            else
+                cuMemFreeHost(self.base - self.at)
             return
         if self.dev != 0
             vkDestroyBuffer(self.dev, self.obj, 0)
@@ -248,7 +263,7 @@ pub fn Buffer.release(self)
 fn Buffer.put(self, xs List[u8])
     b := bytes.from_list(xs)
     unsafe
-        copy_in(self.plain(), self.base, gpu_vec_addr(b), b.len())
+        self.copy_from(0, gpu_vec_addr(b), b.len())
 
 ## Copies `n` bytes to `dst`: by `memcpy` into Metal memory, by `vk_copy` where the host is Vulkan (no libc call).
 fn copy_in(vk bool, dst int, src int, n int)
@@ -270,6 +285,8 @@ fn copy_out(vk bool, base int, n int) bytes
 
 ## The first `n` bytes of the buffer (std.gpu.10).
 pub fn Buffer.take(self, n int) bytes
+    if self.cu != 0 and self.base == 0
+        return cu_read(self, n)
     copy_out(self.plain(), self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
@@ -764,7 +781,7 @@ pub fn Device.upload(self, data bytes) Buffer ! GpuError
     b := self.buffer(if n > 0 then n else 1)?
     if n > 0
         unsafe
-            copy_in(b.plain(), b.base, gpu_vec_addr(data), n)
+            b.copy_from(0, gpu_vec_addr(data), n)
     b
 
 ## A device buffer holding the `n` bytes of `data` from `off`, copied once with one `memmove` (std.gpu.54): a tensor of a
@@ -784,7 +801,7 @@ pub fn Buffer.put_range(self, at int, data bytes, off int, n int)
     assert(at >= 0 and at + n <= self.size, "std.gpu.54: the copy fits the buffer")
     if n > 0
         unsafe
-            copy_in(self.plain(), self.base + at, gpu_vec_addr(data) + off, n)
+            self.copy_from(at, gpu_vec_addr(data) + off, n)
 
 ## `map_range`'s copy, with `AIL_GPU_MAP_REPORT=1` a line on stderr saying why (std.gpu.54).
 fn Device.map_copy(self, view bytes, off int, n int, why str) Buffer ! GpuError
@@ -3898,7 +3915,7 @@ pub fn u4i8_fast_job(
 ## `run_all` as the other hosts, over the CUDA driver API, which every NVIDIA display driver installs (`libcuda.so.1`,
 ## `nvcuda.dll`); no toolkit or compiler is involved. A kernel is the SPIR-V module the Vulkan host would load, translated
 ## to PTX by `std.gpu.ptx` and compiled by the driver. A `Device` of this host has a non-zero `cu` (its context); buffers
-## are page-locked host memory mapped into the device, so the program reads and writes them in place as on Vulkan. Jobs
+## are device memory (`base` 0), which the program writes and reads by copies. Jobs
 ## run in order on the context's default stream, so a dispatch sees what the ones before it wrote (std.gpu.7).
 
 extern c "libcuda.so.1|nvcuda.dll" fn cuInit(flags int) i32
@@ -3911,6 +3928,11 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuCtxSynchronize() i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemHostAlloc(out int, size int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemHostGetDevicePointer_v2(out int, p int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemFreeHost(p int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemAlloc_v2(out int, size int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemFree_v2(p int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemsetD8_v2(p int, v int, n int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemcpyHtoD_v2(dst int, src int, n int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuMemcpyDtoH_v2(dst int, src int, n int) i32
 
 extern c "libcuda.so.1|nvcuda.dll" fn cuModuleLoadDataEx(
     out int,
@@ -3937,6 +3959,17 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuLaunchKernel(
     params int,
     extra int,
 ) i32
+
+## The first `n` bytes of a CUDA buffer in device memory: one `cuMemcpyDtoH` into a new `bytes`.
+fn cu_read(b Buffer, n int) bytes
+    if n <= 0
+        return bytes.from_list(List[u8]())
+    out := bytes.from_list([0.to_u8() for _ in 0..n])
+    unsafe
+        cuCtxSetCurrent(b.cu)
+        r := cuMemcpyDtoH_v2(gpu_vec_addr(out), b.obj, n).to_int()
+        assert(r == 0, "std.gpu.58: a copy from the device failed (CUresult {r})")
+    out
 
 ## Workgroups of one row of a CUDA grid, as the SPIR-V kernels read their thread number (`spv_begin`).
 CU_ROW_GROUPS := 32768
@@ -3995,12 +4028,20 @@ fn cu_open() Device ! GpuError
         cu_check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent")?
         Device(dev: dev, queue: 0, label: label, vk: 0, cu: ctx)
 
-## A buffer of page-locked host memory mapped into the device, zeroed.
+## A buffer of device memory, zeroed: kernels read it at the card's own bandwidth, and the program's reads and writes are
+## copies (`cuMemcpyHtoD`, `cuMemcpyDtoH`). `AIL_CUDA_MAPPED=1` makes it page-locked host memory mapped into the device
+## instead, which the card reads over the bus (for measuring the difference).
 fn Device.cu_buffer(self, size int) Buffer ! GpuError
     unsafe
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
         words := (size + 7) / 8
         cell := vk_rec(1)
+        if (env.get("AIL_CUDA_MAPPED") else "") != "1"
+            cu_check(cuMemAlloc_v2(addr_int(cell), words * 8), "cuMemAlloc of {size} bytes")?
+            dptr := cell.read()
+            mem.free(cell)
+            cu_check(cuMemsetD8_v2(dptr, 0, words * 8), "cuMemsetD8")?
+            return Buffer(obj: dptr, base: 0, size: size, vmem: 0, dev: 0, cu: self.cu)
         cu_check(
             cuMemHostAlloc(addr_int(cell), words * 8, CU_HOST_MAPPED),
             "cuMemHostAlloc of {size} bytes",
