@@ -160,7 +160,10 @@ expect "acme not for others" "subject=CN *= *a$" "$base" -servername a.test
 expect "ocsp stapled" "OCSP Response Status: successful" "$base" -servername a.test -status
 expect "ocsp stapled 1.2" "OCSP Response Status: successful" "$base" -servername a.test -status -tls1_2
 expect "ocsp only when asked" "subject=CN *= *a$" "$base" -servername a.test
-expect "ocsp not for other pairs" "OCSP response: no response sent" "$base" -servername x.b.test -status
+out=$(talk "$base" -servername x.b.test -status)
+echo "$out" | grep -q "sni=x.b.test" || fail "ocsp not for other pairs" "$out"
+if echo "$out" | grep -q "OCSP Response Status"; then fail "ocsp not for other pairs" "$out"; fi
+echo "ok   ocsp not for other pairs"
 # Client certificates (std.net.102), required, over TLS 1.3 and 1.2.
 m=$((base + 3))
 for v in -tls1_3 -tls1_2; do
