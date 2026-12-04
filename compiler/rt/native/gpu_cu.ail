@@ -6,8 +6,8 @@
 ## CUDA driver API in place of Vulkan's. The kernel is the PTX compiler/ptx translated from the kernel's SPIR-V module
 ## and appended to the source as a block comment (`/* ptx:` .. `*/`); the driver compiles it. Its parameters are the
 ## same buffers in the same order as on Vulkan, the last one the 64-bit words of the scalars and the thread count.
-## Buffers are page-locked host memory mapped into the device, as Metal's shared buffers and Vulkan's host-visible
-## ones, so the argument handling, kept buffers and `gpu.Vec` queueing of gpu.ail serve all three hosts. The driver
+## Buffers are device memory with a host copy that `gpu_contents` hands out and keeps in step (`gcu_contents`,
+## `gcu_bind`), so the argument handling, kept buffers and `gpu.Vec` queueing of gpu.ail serve all three hosts. The driver
 ## (`nvcuda.dll` on Windows, `libcuda.so.1` elsewhere) is opened with `ffi_open_lib` and every call goes through
 ## `ffi_cs`, so a program that never offloads does not touch it. `AIL_GPU=vulkan` skips this host, and
 ## `AIL_CUDA_DEVICE` picks the device (digits; device 0 by default). Anything missing declines, and the CPU loop runs.
@@ -16,8 +16,12 @@
 GCU_CTX := 0
 GCU_ARGW := 1
 GCU_FN := 13
-GCU_NFN := 13
-GCU_WORDS := 39
+GCU_NFN := 16
+GCU_WORDS := 45
+## Buffer block word 1: the host copy may be newer (`gpu_contents` gave its address), the device's may be newer (a
+## launch wrote the buffer).
+GCU_HOST_NEW := 1
+GCU_DEV_NEW := 2
 ## Command block words: the launches made, a failure, the chunk count, then each chunk's argument buffer.
 GCU_USED := 0
 GCU_FAILED := 1
@@ -37,7 +41,7 @@ fn gcu_fn_name(k int) str
     if k == 4
         return "cuMemHostAlloc"
     if k == 5
-        return "cuMemHostGetDevicePointer_v2"
+        return "cuMemAlloc_v2"
     if k == 6
         return "cuMemFreeHost"
     if k == 7
@@ -50,12 +54,18 @@ fn gcu_fn_name(k int) str
         return "cuCtxSynchronize"
     if k == 11
         return "cuModuleUnload"
+    if k == 13
+        return "cuMemFree_v2"
+    if k == 14
+        return "cuMemcpyHtoD_v2"
+    if k == 15
+        return "cuMemcpyDtoH_v2"
     "cuDeviceGetCount"
 
 fn gcu_fn_desc(k int) str
-    if k == 0 or k == 3 or k == 6 or k == 11
+    if k == 0 or k == 3 or k == 6 or k == 11 or k == 13
         return "q:i"
-    if k == 1 or k == 2 or k == 7 or k == 12
+    if k == 1 or k == 2 or k == 5 or k == 7 or k == 12
         return "qq:i"
     if k == 9
         return "qqqqqqqqqqq:i"
@@ -159,18 +169,21 @@ fn gcu_init(st int) bool
     store64(st + 8 * GS_PEND, mem_alloc(8 * GPU_PEND_MAX))
     true
 
-## A page-locked buffer of `size` bytes (rounded up to 16) mapped into the device, in the words of a Vulkan buffer
-## block: the device address, 0, the host address (`gpu_contents`) and the size; 0 when the driver refuses.
+## A buffer of `size` bytes (rounded up to 16) in device memory, with a page-locked host copy, in the words of a
+## Vulkan buffer block: the device address, the flags (`GCU_HOST_NEW`, `GCU_DEV_NEW`), the host copy's address and the
+## size; 0 when the driver refuses. Mapped host memory is 10 to 300 times slower for a kernel to read (ADR 1494, slice
+## 3), so the copies move only when a side may have changed: `gcu_contents` brings the device's writes back and marks
+## the host copy, and a launch sends a marked host copy first.
 fn gcu_buffer(st int, size int) int
     cu := load64(st + 8 * GS_DEV)
     n := (size + 15) / 16 * 16
     cell := mem_alloc(8)
-    # CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP
-    if not gcu_ok3(cu, 4, cell, n, 3)
+    # CU_MEMHOSTALLOC_PORTABLE
+    if not gcu_ok3(cu, 4, cell, n, 1)
         mem_drop(cell)
         return 0
     host := load64(cell)
-    if not gcu_ok3(cu, 5, cell, host, 0)
+    if not gcu_ok3(cu, 5, cell, n, 0)
         gcu_ok3(cu, 6, host, 0, 0)
         mem_drop(cell)
         return 0
@@ -181,8 +194,31 @@ fn gcu_buffer(st int, size int) int
     mem_drop(cell)
     b
 
+## The host address of a buffer (`gpu_contents` on CUDA): what the device wrote is copied back first, and the host copy
+## is then taken as changed, so the next launch that binds the buffer sends it.
+fn gcu_contents(st int, buf int) int
+    f := load64(buf + 8)
+    if f.bit_and(GCU_DEV_NEW) != 0
+        cu := load64(st + 8 * GS_DEV)
+        gcu_ok3(cu, 3, load64(cu + 8 * GCU_CTX), 0, 0)
+        gcu_ok3(cu, 15, load64(buf + 16), load64(buf), load64(buf + 24))
+    store64(buf + 8, GCU_HOST_NEW)
+    load64(buf + 16)
+
+## Sends a buffer's host copy to the device when it is marked, before a launch that binds it; `writes` marks the
+## device's copy as newer (the launch's result). False when the copy fails.
+fn gcu_bind(cu int, buf int, writes bool) bool
+    f := load64(buf + 8)
+    mut ok := true
+    if f.bit_and(GCU_HOST_NEW) != 0
+        ok = gcu_ok3(cu, 14, load64(buf), load64(buf + 16), load64(buf + 24))
+    store64(buf + 8, if writes then GCU_DEV_NEW else f.bit_and(GCU_DEV_NEW))
+    ok
+
 fn gcu_release_buf(st int, buf int)
-    gcu_ok3(load64(st + 8 * GS_DEV), 6, load64(buf + 16), 0, 0)
+    cu := load64(st + 8 * GS_DEV)
+    gcu_ok3(cu, 13, load64(buf), 0, 0)
+    gcu_ok3(cu, 6, load64(buf + 16), 0, 0)
     mem_drop(buf)
 
 ## The byte offset in `src` of the PTX after compiler/ptx's marker `/* ptx:` and its end `*/`, as (start, end) in
@@ -325,6 +361,8 @@ fn gcu_encode(st int, cmd int, h int, pso int)
         if kind == GK_BUF or kind == GK_KEEP or kind == GK_OUT
             if b < nb - 1
                 store64(vals + 8 * b, load64(v))
+                if not gcu_bind(cu, v, kind == GK_OUT)
+                    store64(cmd + 8 * GCU_FAILED, 1)
             b += 1
         elif w < GVK_SLOT / 8 - 1
             store64(words + 8 * w, v)
@@ -336,6 +374,8 @@ fn gcu_encode(st int, cmd int, h int, pso int)
         mem_drop(ptrs)
         return
     store64(vals + 8 * b, load64(args) + GVK_SLOT * slot)
+    if not gcu_ok3(cu, 14, load64(args) + GVK_SLOT * slot, words, GVK_SLOT)
+        store64(cmd + 8 * GCU_FAILED, 1)
     for k in 0..nb
         store64(ptrs + 8 * k, vals + 8 * k)
     groups := (n + GVK_LOCAL - 1) / GVK_LOCAL
