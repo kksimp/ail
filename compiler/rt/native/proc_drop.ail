@@ -44,7 +44,13 @@ fn pd_mac_lookup(name str, group bool) List[int]
     c := proc_cstr(name)
     if c == 0
         return List[int]()
-    r := if group then import_call("_getgrnam", c, 0, 0, 0) else import_call("_getpwnam", c, 0, 0, 0)
+    r := if group then import_call(
+        "_getgrnam",
+        c,
+        0,
+        0,
+        0,
+    ) else import_call("_getpwnam", c, 0, 0, 0)
     if r == 0
         return List[int]()
     # struct passwd: pw_uid at 16, pw_gid at 20; struct group: gr_gid at 16.
@@ -70,7 +76,12 @@ fn pd_group(group str) int
     n := pd_number(group)
     if n >= 0
         return n
-    found := if target() == 2 then pd_mac_lookup(group, true) else pd_lookup("/etc/group", group, false, 0)
+    found := if target() == 2 then pd_mac_lookup(group, true) else pd_lookup(
+        "/etc/group",
+        group,
+        false,
+        0,
+    )
     if found.len() == 0 then -1 else found[0]
 
 ## The threads of this process (Linux), from /proc/self/status; 1 when it
@@ -89,7 +100,13 @@ fn pd_threads() int
 ## getuid, geteuid, getgid (`which` 0, 1, 2).
 fn pd_id(which int) int
     if target() == 2
-        r := if which == 0 then import_call("_getuid", 0, 0, 0, 0) elif which == 1 then import_call("_geteuid", 0, 0, 0, 0) else import_call("_getgid", 0, 0, 0, 0)
+        r := if which == 0 then import_call("_getuid", 0, 0, 0, 0) elif which == 1 then import_call(
+            "_geteuid",
+            0,
+            0,
+            0,
+            0,
+        ) else import_call("_getgid", 0, 0, 0, 0)
         return r.bit_and(4294967295)
     x64 := [102, 107, 104]
     a64 := [174, 175, 176]
@@ -156,6 +173,14 @@ fn proc_drop_privileges(user str, group str, at str)
     if pd_id(0) != uid or pd_id(1) != uid or pd_id(2) != gid
         os_usage_trap("std.proc.16", "the user didn't change to {uid}:{gid}")
     if uid != 0
-        back := if target() == 2 then import_call("_setuid", 0, 0, 0, 0) else syscall(os_pick(105, 146, 0), 0, 0, 0, 0, 0, 0)
+        back := if target() == 2 then import_call("_setuid", 0, 0, 0, 0) else syscall(
+            os_pick(105, 146, 0),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
         if back == 0
             os_usage_trap("std.proc.16", "the process could take root back after dropping it")
