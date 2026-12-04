@@ -1,0 +1,76 @@
+# 1494. `std.gpu` on NVIDIA: a CUDA driver host and a SPIR-V to PTX translator
+
+- **Status:** Accepted (slice 1: the `ffi.load.1` alternatives)
+- **Date:** 2026-12-04
+- **Decided by:** AI (delegated, ADR 0076); the designer asked for full CUDA support written in AIL (2026-12-04)
+- **Topic:** GPU; FFI
+- **Spec rules:** std.gpu.58 ([std-gpu.md](../spec/std-gpu.md), with slice 2); `ffi.load.1` amended ([14-ffi.md](../spec/14-ffi.md))
+- **Extends:** [ADR 1354](1354-gpu-vulkan-spirv-linux.md), [ADR 1319](1319-gpu-metal-host.md), [ADR 1322](1322-accel-capability-offload.md), [ADR 0431](0431-extern-c-fn-and-dynamic-loading.md)
+
+## Context
+
+The designer wants AIL programs to use NVIDIA GPUs through CUDA, with the whole path in AIL. `std.gpu` has a Metal host
+(MSL text) and a Vulkan host (SPIR-V words built in `std/gpu/gpu.ail`, ADR 1354). Vulkan already runs on NVIDIA, but
+CUDA is the vendor's own path: it reaches device memory, streams and warp operations without a Vulkan layer, and it is
+what NVIDIA users expect. The targets are Linux and Windows on x86-64 (ADR 0004: macOS has no NVIDIA driver).
+
+Constraints: no external compiler in the product (ADR 0010), so no `nvcc`, NVRTC or CUDA toolkit at build or run time;
+no copying from llama.cpp or other projects. The CUDA *driver* (`libcuda.so.1`, `nvcuda.dll`), installed with every
+NVIDIA display driver, is the system's GPU interface, as `Metal.framework` and `libvulkan.so.1` are; its JIT turns PTX
+(NVIDIA's documented virtual assembly) into machine code, as Metal compiles MSL at run time.
+
+## Options considered
+
+### Option A: translate the SPIR-V std.gpu already builds into PTX (chosen)
+A translator in AIL reads the words of a SPIR-V module of the shape `spv_begin`/`spv_finish` make (one `main`, storage
+buffers at bindings 0.., one push-constant block of 32-bit words, workgroup memory, structured control flow) and writes
+PTX text: SSA ids become virtual registers, `OpPhi` becomes moves at the end of each predecessor, branches become `bra`,
+buffers become `.param .u64` pointers, push constants `.param .u32`, workgroup arrays `.shared`, `OpControlBarrier`
+`bar.sync 0`, atomics `atom.global`.
+- **Pros:** every kernel is written once and serves Vulkan and CUDA; the kernels' exactness is already tested against
+  the CPU (lavapipe), so a CUDA mismatch is a translator bug, found by the same tests; the work of porting the Metal-only
+  kernels to SPIR-V (issue #2166) pays twice.
+- **Cons:** one more layer between a kernel and the machine; PTX features with no SPIR-V form in the builder (warp
+  shuffles) need a builder op first.
+
+### Option B: a third kernel set written directly as PTX
+- **Pros:** every PTX feature at hand.
+- **Cons:** each kernel three times (MSL, SPIR-V, PTX), each checked on its own; the opposite of no double work (ADR 0865).
+
+### Option C: run CUDA through Vulkan only
+- **Cons:** not what was asked; no CUDA driver features.
+
+## Decision
+
+1. **`ffi.load.1` alternatives (slice 1).** A library string may list alternatives separated by `|`; each is tried in
+   order by the existing rules and the first that loads wins. `extern c "libcuda.so.1|nvcuda.dll" fn cuInit(...)` is then
+   one declaration for Linux and Windows. It is in its own runtime function (`ffi_open_alts`), and it lets the Vulkan host
+   name `"libvulkan.so.1|vulkan-1.dll"` (issue #2166). No grammar change: the string was already any string.
+2. **CUDA host (slice 2, std.gpu.58).** `gpu.open_cuda()` opens device 0 through the driver API (`cuInit`, `cuDeviceGet`,
+   `cuDevicePrimaryCtxRetain`, `cuModuleLoadData`, `cuModuleGetFunction`, `cuLaunchKernel`, `cuCtxSynchronize`) and gives
+   the same `Device`, `Buffer`, `Pipeline`, `Job` and `run_all` as Metal and Vulkan; a `Device` of this host has a
+   non-zero `cu`. Buffers start as page-locked host memory mapped into the device (the shape of Vulkan's host-visible
+   buffers), so every existing read and write of a buffer works unchanged. Jobs run in order on one stream, which gives
+   the "a dispatch sees what the ones before it wrote" of std.gpu.7. The thread number is the SPIR-V kernels'
+   `(ctaid.x + ctaid.y * 32768) * local + tid.x`.
+3. **Translator (slice 2).** A module of its own, `std.gpu.ptx`, with no import of `std.gpu`, so it is tested on any host
+   by comparing its text with goldens; the run on a GPU is the proof. `quant_pipeline` and `decode_pipeline` serve CUDA by
+   translating their SPIR-V.
+4. **Later slices, each its own PR:** device-local memory for weights (`upload`, `map_range`) with a staging copy;
+   `gpu.open()` preferring CUDA where an NVIDIA device is present, once the kernels match the CPU on the RTX 3070; the
+   Metal-only kernels (`std.gpu.token`, `layer`, `kquant`) as SPIR-V ports shared with Vulkan; warp-level reductions;
+   the `--accel` `par` offload, `gpu.Vec` and `Vec.put` through a CUDA arm of the runtime's offload host.
+
+## Rejected alternatives
+
+- **NVRTC or `nvcc`:** an external compiler (ADR 0010), and the toolkit is not on users' machines.
+- **A host chosen by `cfg`-style conditional declarations:** new syntax.
+- **Calling through `cuGetProcAddress` pointers:** AIL cannot call a C function pointer, and adding that is a language change.
+- **A separate CUDA std module holding `Device` arms:** `std.gpu` would import it and it would import `std.gpu` back
+  (ADR 1354's reason); only the translator, which needs no `std.gpu` type, is its own module.
+
+## Consequences
+
+The CPU stays the reference: a CUDA kernel must give the CPU's integers bit for bit, and the decode ops the CPU's binary64
+bits, as on Vulkan. The tests open CUDA where it exists and stop early elsewhere, so the Mac and Linux gates (no NVIDIA
+device) check the translator's text only; the RTX 3070 on Evas-PC runs them for real before each CUDA PR is called ready.
