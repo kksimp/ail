@@ -1,0 +1,32 @@
+## Lane minimum, maximum and absolute value on ARM64 (std.lane.18, ADR 1490): the `lalu` ops with `imm` 7 to 12 on
+## one 16-byte half, one NEON instruction each. `abs` reads only its first operand.
+use mir
+
+## `smin`, `smax` (three registers) and `abs` (two) on `.8h` and `.4s`.
+pub fn Asm.lsmin8h(mut self, d int, n int, m int)
+    self.word(rrr(1314941952, d, n, m))
+
+pub fn Asm.lsmin4s(mut self, d int, n int, m int)
+    self.word(rrr(1319136256, d, n, m))
+
+pub fn Asm.lsmax8h(mut self, d int, n int, m int)
+    self.word(rrr(1314939904, d, n, m))
+
+pub fn Asm.lsmax4s(mut self, d int, n int, m int)
+    self.word(rrr(1319134208, d, n, m))
+
+pub fn Asm.labs8h(mut self, d int, n int)
+    self.word(1314961408 + n * 32 + d)
+
+pub fn Asm.labs4s(mut self, d int, n int)
+    self.word(1319155712 + n * 32 + d)
+
+## One of the min, max and abs forms of `lalu` into `d`.
+fn Gen.lane_minmax(mut self, i mir.Inst, d int, xa int, xb int)
+    match i.imm
+        7 => a.lsmin8h(d, xa, xb)
+        8 => a.lsmax8h(d, xa, xb)
+        9 => a.lsmin4s(d, xa, xb)
+        10 => a.lsmax4s(d, xa, xb)
+        11 => a.labs8h(d, xa)
+        _ => a.labs4s(d, xa)

@@ -1,0 +1,162 @@
+## The expected type at the end of an unfinished program (ADR 1472, level 4): the
+## checker's own answer for a `uhwhatnow?` hole (expr.hole.3) put where the next
+## value goes, and what in scope fits there, best first.
+use ast
+use check
+use load
+use syntax
+
+## One thing in scope that fits: the text to write and why it fits.
+pub struct Fit
+    pub text str
+    pub why str
+
+pub struct Expected
+    ## Whether the checker could see the place and name a type for it.
+    pub known bool
+    ## The expected type as the checker writes it (`int`, `List[str]`), or empty.
+    pub ty str
+    ## The unfinished name at the end of the text; every fit starts with it.
+    pub partial str
+    ## What fits, best first (locals, fields, methods, functions), at most eight.
+    pub fits List[Fit]
+
+## The rule the hole's answer carries.
+HOLE_RULE := "expr.hole.3"
+HOLE := "uhwhatnow?"
+
+fn unknown_expected(partial str) Expected
+    Expected(known: false, ty: "", partial: partial, fits: [])
+
+## The type the value at the end of `text` must have, and what fits it. Unknown where
+## no value may start (`follow` has no `NAME`), inside a string or comment, or where the
+## place takes any type (`x := `).
+pub fn Guide.expected(mut self, text str, std str) Expected
+    cs := text.chars()
+    mut end := cs.len()
+    while end > 0 and (cs[end - 1].is_alnum() or cs[end - 1] == '_')
+        end -= 1
+    # After `p.` or `p.inner.` the fits that start with the receiver's path are the
+    # members that fit (`p.name`): the hole stands where the path starts.
+    while end > 0 and cs[end - 1] == '.' and (end < 2 or cs[end - 2] != '.')
+        mut s := end - 1
+        while s > 0 and (cs[s - 1].is_alnum() or cs[s - 1] == '_')
+            s -= 1
+        if s == end - 1
+            break
+        end = s
+    partial := cs[end..].join("")
+    if end > 0 and cs[end - 1] == '.'
+        return unknown_expected(partial)
+    before := cs[..end].join("")
+    f := self.follow(before)
+    if f.open or f.dead or not f.classes.contains("NAME")
+        return unknown_expected(partial)
+    lines := before.split("\n")
+    cursor := lines.len()
+    hole_col := lines[cursor - 1].chars().len() + 1
+    # Close the brackets the last statement leaves open, innermost first.
+    lexed := syntax.lex("{before}\n")
+    mut stack := List[syntax.Token]()
+    for t in lexed.tokens
+        if t.pos.line > cursor
+            break
+        match t.tok
+            Sym(s) =>
+                if s == "(" or s == "[" or s == "\{"
+                    stack.push(t)
+                elif (s == ")" or s == "]" or s == "}") and stack.len() > 0
+                    stack.pop()
+            _ => continue
+    # A call closed right after the hole may be short of arguments, and the checker
+    # types no argument of a call with the wrong count (expr.call.1): `todo` fills the
+    # missing ones, and the text is checked again.
+    mut fill := [0 for _ in stack]
+    for _ in 0..3
+        mut closers := ""
+        mut k := stack.len() - 1
+        while k >= 0
+            closers = "{closers}{", todo".repeat(fill[k])}{closer(stack[k].tok)}"
+            k -= 1
+        body := "{before}{HOLE}{closers}\n"
+        open := open_blocks(body, self.follow(body))
+        if open.unfinished != ""
+            return unknown_expected(partial)
+        mut over := Map[str, str]()
+        over[PREFIX_PATH] = "{body}{open.close_value}"
+        loaded := load.load_cached(
+            PREFIX_PATH,
+            std,
+            over,
+            mut self.cache,
+        ) else return unknown_expected(partial)
+        if loaded.diags.len() > 0
+            return unknown_expected(partial)
+        diags := check.analyze_effects(loaded.program, [], false).report.diags
+        mut short := false
+        for d in diags
+            at := load.locate(loaded.program.files, d.pos)
+            if at.0 != PREFIX_PATH
+                continue
+            if d.rule == HOLE_RULE and at.1.line == cursor and at.1.col == hole_col
+                found := read_hole(d, partial)
+                if found.known
+                    return found
+            if d.rule == "expr.call.1"
+                if j := short_call(stack, lines, at.1, d.message)
+                    fill[j.0] += j.1
+                    short = true
+        if not short
+            break
+    unknown_expected(partial)
+
+## The open `(` of a call that `takes N arguments, but M ... given` (M < N) names at
+## `at` (the callee's name starts there), and how many arguments it lacks.
+fn short_call(stack List[syntax.Token], lines List[str], at ast.Pos, message str)(int, int)?
+    words := message.split(" ")
+    mut want := -1
+    mut given := -1
+    for i in 0..words.len() - 1
+        if words[i] == "takes"
+            want = words[i + 1].to_int() else -1
+        if words[i] == "but"
+            given = words[i + 1].to_int() else -1
+    if want < 0 or given < 0 or given >= want
+        return none
+    for j in 0..stack.len()
+        p := stack[j].pos
+        if p.line != at.line or p.col <= at.col or stack[j].tok != syntax.Tok.Sym("(")
+            continue
+        callee := lines[p.line - 1].chars()[at.col - 1..p.col - 1]
+        if callee.all(|c| c.is_alnum() or c == '_' or c == '.')
+            return (j, want - given)
+    none
+
+fn closer(open syntax.Tok) str
+    match open
+        Sym(s) =>
+            if s == "(" then ")" elif s == "[" then "]" else "}"
+        _ => ""
+
+## The hole's answer: `uhwhatnow?: expected T; ...` and one note `N. `TEXT`: WHY` a fit.
+fn read_hole(d check.Diag, partial str) Expected
+    head := "uhwhatnow?: expected "
+    if not d.message.starts_with(head)
+        return unknown_expected(partial)
+    rest := d.message.slice(head.len())
+    quoted := rest.split("; ")[0]
+    ty := if quoted.starts_with("`") and quoted.ends_with("`") then quoted.slice(
+        1,
+        quoted.len() - 1,
+    ) else quoted
+    mut fits := List[Fit]()
+    for n in d.notes
+        parts := n.message.split("`")
+        if parts.len() < 3 or not parts[0].ends_with(". ")
+            continue
+        text := parts[1]
+        after := parts[2..].join("`")
+        why := if after.starts_with(": ") then after.slice(2) else after
+        if text.starts_with(partial)
+            fits.push(Fit(text: text, why: why))
+    Expected(known: true, ty: ty, partial: partial, fits: fits)

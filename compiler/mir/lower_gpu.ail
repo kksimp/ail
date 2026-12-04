@@ -7,6 +7,8 @@
 ## `--deterministic`.
 use ast
 use msl
+use ptx
+use spirv
 
 ## What this build may offload (the `accel` capability): `"all"` for `AIL_ACCEL=1` (every eligible comprehension),
 ## `"marked"` for `AIL_ACCEL=marked` (only a comprehension that is the argument of `gpu.offload`, `gpu.offload_int` or
@@ -201,7 +203,14 @@ fn Lower.gpu_offload(
             pos,
             "`{f.name}` returns `{rname}`, but the call is `{mark_name}`",
         )
-    kernel := msl.kernel_decls("k_{f.name}", f, loop_param, self.struct_decls())
+    kernel := msl.kernel_decls(
+        "k_{f.name}",
+        f,
+        loop_param,
+        self.struct_decls(),
+        self.fn_decl,
+        self.prefix,
+    )
     if not kernel.ok
         return self.gpu_decline(
             marked,
@@ -225,7 +234,9 @@ fn Lower.gpu_offload(
                 )
     # The host call: begin, one argument per kernel parameter in order, run.
     n := self.lower_expr(hi, none) else return none
-    src := str_value(kernel.source)
+    # std.gpu.60: the MSL for Metal with the SPIR-V of the same kernel for Vulkan appended as a comment line, and its
+    # PTX for CUDA before that line as a block comment (std.gpu.58).
+    src := str_value(ptx.attach(spirv.attach(kernel, f, loop_param, self.struct_decls())))
     entry := str_value("k_{f.name}")
     h := call("rt.gpu_begin", [src, entry, n.id], Ty.Int)
     for p in kernel.params

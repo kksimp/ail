@@ -1,0 +1,416 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The CUDA host for loops the compiler offloads (ADR 1494, std.gpu.58 with std.gpu.60): where an NVIDIA driver finds a
+## device, the device steps of gpu.ail (buffers, pipelines, command buffers, commit and wait) reach it through the
+## CUDA driver API in place of Vulkan's. The kernel is the PTX compiler/ptx translated from the kernel's SPIR-V module
+## and appended to the source as a block comment (`/* ptx:` .. `*/`); the driver compiles it. Its parameters are the
+## same buffers in the same order as on Vulkan, the last one the 64-bit words of the scalars and the thread count.
+## Buffers are device memory with a host copy that `gpu_contents` hands out and keeps in step (`gcu_contents`,
+## `gcu_bind`), so the argument handling, kept buffers and `gpu.Vec` queueing of gpu.ail serve all three hosts. The driver
+## (`nvcuda.dll` on Windows, `libcuda.so.1` elsewhere) is opened with `ffi_open_lib` and every call goes through
+## `ffi_cs`, so a program that never offloads does not touch it. `AIL_GPU=vulkan` skips this host, and
+## `AIL_CUDA_DEVICE` picks the device (digits; device 0 by default). Anything missing declines, and the CPU loop runs.
+
+## Device block words: the context, the arguments of a call, then each function's address and `ffi_cs` descriptor.
+GCU_CTX := 0
+GCU_ARGW := 1
+GCU_FN := 13
+GCU_NFN := 16
+GCU_WORDS := 45
+## Buffer block word 1: the host copy may be newer (`gpu_contents` gave its address), the device's may be newer (a
+## launch wrote the buffer).
+GCU_HOST_NEW := 1
+GCU_DEV_NEW := 2
+## Command block words: the launches made, a failure, the chunk count, then each chunk's argument buffer.
+GCU_USED := 0
+GCU_FAILED := 1
+GCU_NCHUNK := 2
+GCU_CHUNKS := 3
+
+## The driver function `k`'s name and `ffi_cs` descriptor (`q` a word, `i` a `CUresult`).
+fn gcu_fn_name(k int) str
+    if k == 0
+        return "cuInit"
+    if k == 1
+        return "cuDeviceGet"
+    if k == 2
+        return "cuDevicePrimaryCtxRetain"
+    if k == 3
+        return "cuCtxSetCurrent"
+    if k == 4
+        return "cuMemHostAlloc"
+    if k == 5
+        return "cuMemAlloc_v2"
+    if k == 6
+        return "cuMemFreeHost"
+    if k == 7
+        return "cuModuleLoadData"
+    if k == 8
+        return "cuModuleGetFunction"
+    if k == 9
+        return "cuLaunchKernel"
+    if k == 10
+        return "cuCtxSynchronize"
+    if k == 11
+        return "cuModuleUnload"
+    if k == 13
+        return "cuMemFree_v2"
+    if k == 14
+        return "cuMemcpyHtoD_v2"
+    if k == 15
+        return "cuMemcpyDtoH_v2"
+    "cuDeviceGetCount"
+
+fn gcu_fn_desc(k int) str
+    if k == 0 or k == 3 or k == 6 or k == 11 or k == 13
+        return "q:i"
+    if k == 1 or k == 2 or k == 5 or k == 7 or k == 12
+        return "qq:i"
+    if k == 9
+        return "qqqqqqqqqqq:i"
+    if k == 10
+        return ":i"
+    "qqq:i"
+
+## Calls driver function `k` with up to eleven word arguments; true for `CUDA_SUCCESS`.
+fn gcu_ok(
+    cu int,
+    k int,
+    a int,
+    b int,
+    c int,
+    d int,
+    e int,
+    f int,
+    g int,
+    h int,
+    i int,
+    j int,
+    l int,
+) bool
+    w := cu + 8 * GCU_ARGW
+    store64(w, a)
+    store64(w + 8, b)
+    store64(w + 16, c)
+    store64(w + 24, d)
+    store64(w + 32, e)
+    store64(w + 40, f)
+    store64(w + 48, g)
+    store64(w + 56, h)
+    store64(w + 64, i)
+    store64(w + 72, j)
+    store64(w + 80, l)
+    r := ffi_cs(load64(cu + 8 * (GCU_FN + 2 * k)), str_at(load64(cu + 8 * (GCU_FN + 2 * k + 1))), w)
+    r.bit_and(4294967295) == 0
+
+fn gcu_ok3(cu int, k int, a int, b int, c int) bool
+    gcu_ok(cu, k, a, b, c, 0, 0, 0, 0, 0, 0, 0, 0)
+
+## Whether the offload runs on CUDA (the state's `GS_CU`).
+fn gcu_on(st int) bool
+    load64(st + 8 * GS_CU) == 1
+
+## `AIL_CUDA_DEVICE` as a device number (digits), or 0.
+fn gcu_ordinal() int
+    t := os_env_get("AIL_CUDA_DEVICE")
+    a := str_addr(t)
+    n := load64(a)
+    if n == 0 or n > 4
+        return 0
+    mut v := 0
+    for i in 0..n
+        c := load8(a + 16 + i)
+        if c < 48 or c > 57
+            return 0
+        v = v * 10 + c - 48
+    v
+
+## Opens the CUDA device for the offload (`gpu_init` off macOS, before Vulkan): the driver, then the device's primary
+## context. The device block goes in the state's `GS_DEV` and `GS_CU` becomes 1; the state's tables are made as for
+## Metal. False where there is no driver or no device.
+fn gcu_init(st int) bool
+    lib := ffi_open_lib(if target() == 3 then "nvcuda.dll" else "libcuda.so.1")
+    if lib == 0
+        return false
+    cu := mem_alloc(8 * GCU_WORDS)
+    for k in 0..GCU_NFN
+        p := gpu_sym(lib, gcu_fn_name(k))
+        if p == 0
+            mem_drop(cu)
+            return false
+        store64(cu + 8 * (GCU_FN + 2 * k), p)
+        store64(cu + 8 * (GCU_FN + 2 * k + 1), str_addr(gcu_fn_desc(k)))
+    cell := mem_alloc(8)
+    if not gcu_ok3(cu, 0, 0, 0, 0) or not gcu_ok3(cu, 12, cell, 0, 0)
+        mem_drop(cell)
+        mem_drop(cu)
+        return false
+    ord := gcu_ordinal()
+    if ord >= load64(cell).bit_and(4294967295) or not gcu_ok3(cu, 1, cell, ord, 0)
+        mem_drop(cell)
+        mem_drop(cu)
+        return false
+    dev := load64(cell).bit_and(4294967295)
+    if not gcu_ok3(cu, 2, cell, dev, 0) or not gcu_ok3(cu, 3, load64(cell), 0, 0)
+        mem_drop(cell)
+        mem_drop(cu)
+        return false
+    store64(cu + 8 * GCU_CTX, load64(cell))
+    mem_drop(cell)
+    store64(st + 8 * GS_DEV, cu)
+    store64(st + 8 * GS_CU, 1)
+    store64(st + 8 * GS_FRAME, mem_alloc(8 * 27))
+    store64(st + 8 * GS_PSO, mem_alloc(8 * 3 * GPU_PSO_MAX))
+    store64(st + 8 * GS_POOL, mem_alloc(8 * 3 * GPU_POOL_MAX))
+    store64(st + 8 * GS_MIN, gpu_min_n())
+    store64(st + 8 * GS_BUF, alloc(8 * 4 * GPU_BUF_MAX, KIND_LDATA))
+    store64(st + 8 * GS_SEEN, mem_alloc(8 * 2 * GPU_SEEN_MAX))
+    store64(st + 8 * GS_PEND, mem_alloc(8 * GPU_PEND_MAX))
+    true
+
+## A buffer of `size` bytes (rounded up to 16) in device memory, with a page-locked host copy, in the words of a
+## Vulkan buffer block: the device address, the flags (`GCU_HOST_NEW`, `GCU_DEV_NEW`), the host copy's address and the
+## size; 0 when the driver refuses. Mapped host memory is 10 to 300 times slower for a kernel to read (ADR 1494, slice
+## 3), so the copies move only when a side may have changed: `gcu_contents` brings the device's writes back and marks
+## the host copy, and a launch sends a marked host copy first.
+fn gcu_buffer(st int, size int) int
+    cu := load64(st + 8 * GS_DEV)
+    n := (size + 15) / 16 * 16
+    cell := mem_alloc(8)
+    # CU_MEMHOSTALLOC_PORTABLE
+    if not gcu_ok3(cu, 4, cell, n, 1)
+        mem_drop(cell)
+        return 0
+    host := load64(cell)
+    if not gcu_ok3(cu, 5, cell, n, 0)
+        gcu_ok3(cu, 6, host, 0, 0)
+        mem_drop(cell)
+        return 0
+    b := mem_alloc(32)
+    store64(b, load64(cell))
+    store64(b + 16, host)
+    store64(b + 24, n)
+    mem_drop(cell)
+    b
+
+## The host address of a buffer (`gpu_contents` on CUDA): what the device wrote is copied back first, and the host copy
+## is then taken as changed, so the next launch that binds the buffer sends it.
+fn gcu_contents(st int, buf int) int
+    f := load64(buf + 8)
+    if f.bit_and(GCU_DEV_NEW) != 0
+        cu := load64(st + 8 * GS_DEV)
+        gcu_ok3(cu, 3, load64(cu + 8 * GCU_CTX), 0, 0)
+        gcu_ok3(cu, 15, load64(buf + 16), load64(buf), load64(buf + 24))
+    store64(buf + 8, GCU_HOST_NEW)
+    load64(buf + 16)
+
+## Sends a buffer's host copy to the device when it is marked, before a launch that binds it; `writes` marks the
+## device's copy as newer (the launch's result). False when the copy fails.
+fn gcu_bind(cu int, buf int, writes bool) bool
+    f := load64(buf + 8)
+    mut ok := true
+    if f.bit_and(GCU_HOST_NEW) != 0
+        ok = gcu_ok3(cu, 14, load64(buf), load64(buf + 16), load64(buf + 24))
+    store64(buf + 8, if writes then GCU_DEV_NEW else f.bit_and(GCU_DEV_NEW))
+    ok
+
+fn gcu_release_buf(st int, buf int)
+    cu := load64(st + 8 * GS_DEV)
+    gcu_ok3(cu, 13, load64(buf), 0, 0)
+    gcu_ok3(cu, 6, load64(buf + 16), 0, 0)
+    mem_drop(buf)
+
+## The byte offset in `src` of the PTX after compiler/ptx's marker `/* ptx:` and its end `*/`, as (start, end) in
+## `out`; false when the source has none.
+fn gcu_ptx_at(src str, out int) bool
+    a := str_addr(src) + 16
+    n := load64(str_addr(src))
+    mark := "/* ptx:\n"
+    m := load64(str_addr(mark))
+    mut i := 0
+    while i + m <= n
+        if load8(a + i) == 47 and load8(a + i + 1) == 42 and load8(a + i + 3) == 112
+            mut same := true
+            for k in 0..m
+                if load8(a + i + k) != load8(str_addr(mark) + 16 + k)
+                    same = false
+            if same
+                mut j := i + m
+                while j + 1 < n
+                    if load8(a + j) == 42 and load8(a + j + 1) == 47
+                        store64(out, i + m)
+                        store64(out + 8, j)
+                        return true
+                    j += 1
+                return false
+        i += 1
+    false
+
+## Whether the `len` bytes at `p` start with `text`.
+fn gcu_text_at(p int, len int, text str) bool
+    t := str_addr(text)
+    m := load64(t)
+    if m > len
+        return false
+    for k in 0..m
+        if load8(p + k) != load8(t + 16 + k)
+            return false
+    true
+
+## Whether the kernel source carries PTX (std.gpu.58): a call without it declines on CUDA.
+fn gcu_has_ptx(src str) bool
+    se := mem_alloc(16)
+    got := gcu_ptx_at(src, se)
+    mem_drop(se)
+    got
+
+## The kernel of `src` (its PTX), kept by the source's address like Metal's: a block of the function, the module, 0
+## and the buffers it binds; 0 when the driver refuses it. `out` word 0 gets the threads of a block.
+fn gcu_pipeline(st int, src str, out int) int
+    key := str_addr(src)
+    tab := load64(st + 8 * GS_PSO)
+    np := load64(st + 8 * GS_NPSO)
+    for i in 0..np
+        if load64(tab + 24 * i) == key
+            store64(out, load64(tab + 24 * i + 16))
+            return load64(tab + 24 * i + 8)
+    se := mem_alloc(16)
+    if not gcu_ptx_at(src, se)
+        mem_drop(se)
+        return 0
+    s := load64(se)
+    e := load64(se + 8)
+    mem_drop(se)
+    a := str_addr(src) + 16
+    image := mem_alloc(e - s + 8)
+    # The buffer parameters: one `.param .u64 b` each.
+    mut nb := 0
+    for k in 0..e - s
+        store8(image + k, load8(a + s + k))
+        if load8(a + s + k) == 46 and gcu_text_at(a + s + k, e - s - k, ".param .u64 b")
+            nb += 1
+    store8(image + e - s, 0)
+    cu := load64(st + 8 * GS_DEV)
+    cell := mem_alloc(8)
+    gcu_ok3(cu, 3, load64(cu + 8 * GCU_CTX), 0, 0)
+    if not gcu_ok3(cu, 7, cell, image, 0)
+        mem_drop(image)
+        mem_drop(cell)
+        return 0
+    mem_drop(image)
+    module := load64(cell)
+    name := mem_cstr("ail_kernel")
+    got := gcu_ok3(cu, 8, cell, module, name)
+    ffi_free_name(name)
+    if not got
+        gcu_ok3(cu, 11, module, 0, 0)
+        mem_drop(cell)
+        return 0
+    pso := mem_alloc(32)
+    store64(pso, load64(cell))
+    store64(pso + 8, module)
+    store64(pso + 24, nb)
+    mem_drop(cell)
+    store64(out, GVK_LOCAL)
+    if np < GPU_PSO_MAX
+        store64(tab + 24 * np, key)
+        store64(tab + 24 * np + 8, pso)
+        store64(tab + 24 * np + 16, GVK_LOCAL)
+        store64(st + 8 * GS_NPSO, np + 1)
+    pso
+
+## A command block (`GCU_USED` ...): the launches go to the context's null stream in order, each seeing what the
+## ones before it wrote, and the commit waits for them.
+fn gcu_cmd(st int) int
+    cu := load64(st + 8 * GS_DEV)
+    if not gcu_ok3(cu, 3, load64(cu + 8 * GCU_CTX), 0, 0)
+        return 0
+    mem_alloc(8 * (GCU_CHUNKS + GVK_MAXCHUNK))
+
+## Launches the call `h` on the stream (Metal's `gpu_encode`): the buffers in order, then the scalars' words and the
+## thread count in a slot of the command's argument buffer, which lives until the commit. A failure marks the command,
+## and its commit reports it.
+fn gcu_encode(st int, cmd int, h int, pso int)
+    if cmd == 0
+        return
+    cu := load64(st + 8 * GS_DEV)
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
+    used := load64(cmd + 8 * GCU_USED)
+    nc := load64(cmd + 8 * GCU_NCHUNK)
+    if used % GVK_SLOTS == 0 and used / GVK_SLOTS >= nc
+        args := if nc < GVK_MAXCHUNK then gcu_buffer(st, GVK_SLOT * GVK_SLOTS) else 0
+        if args == 0
+            store64(cmd + 8 * GCU_FAILED, 1)
+            return
+        store64(cmd + 8 * (GCU_CHUNKS + nc), args)
+        store64(cmd + 8 * GCU_NCHUNK, nc + 1)
+    args := load64(cmd + 8 * (GCU_CHUNKS + used / GVK_SLOTS))
+    slot := used % GVK_SLOTS
+    words := load64(args + 16) + GVK_SLOT * slot
+    nb := load64(pso + 24)
+    # The parameter values (device addresses), then the pointers to them that `cuLaunchKernel` reads.
+    vals := mem_alloc(8 * (nb + 1))
+    ptrs := mem_alloc(8 * (nb + 1))
+    mut b := 0
+    mut w := 0
+    for k in 0..argc
+        kind := load64(h + 8 * (GC_ARGS + 2 * k))
+        v := load64(h + 8 * (GC_ARGS + 2 * k + 1))
+        if kind == GK_BUF or kind == GK_KEEP or kind == GK_OUT
+            if b < nb - 1
+                store64(vals + 8 * b, load64(v))
+                if not gcu_bind(cu, v, kind == GK_OUT)
+                    store64(cmd + 8 * GCU_FAILED, 1)
+            b += 1
+        elif w < GVK_SLOT / 8 - 1
+            store64(words + 8 * w, v)
+            w += 1
+    store64(words + 8 * w, n)
+    if b != nb - 1 or w >= GVK_SLOT / 8 - 1
+        store64(cmd + 8 * GCU_FAILED, 1)
+        mem_drop(vals)
+        mem_drop(ptrs)
+        return
+    store64(vals + 8 * b, load64(args) + GVK_SLOT * slot)
+    if not gcu_ok3(cu, 14, load64(args) + GVK_SLOT * slot, words, GVK_SLOT)
+        store64(cmd + 8 * GCU_FAILED, 1)
+    for k in 0..nb
+        store64(ptrs + 8 * k, vals + 8 * k)
+    groups := (n + GVK_LOCAL - 1) / GVK_LOCAL
+    gx := if groups < GVK_ROW then groups else GVK_ROW
+    gy := (groups + GVK_ROW - 1) / GVK_ROW
+    if not gcu_ok(cu, 9, load64(pso), gx, gy, 1, GVK_LOCAL, 1, 1, 0, 0, ptrs, 0)
+        store64(cmd + 8 * GCU_FAILED, 1)
+    store64(cmd + 8 * GCU_USED, used + 1)
+    mem_drop(vals)
+    mem_drop(ptrs)
+
+## Waits for the command's launches and frees its argument buffers: 1 when they ran, 0 when anything failed.
+fn gcu_commit_wait(st int, cmd int) int
+    cu := load64(st + 8 * GS_DEV)
+    mut ok := load64(cmd + 8 * GCU_FAILED) == 0
+    ok = gcu_ok(cu, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) and ok
+    for c in 0..load64(cmd + 8 * GCU_NCHUNK)
+        gcu_release_buf(st, load64(cmd + 8 * (GCU_CHUNKS + c)))
+    mem_drop(cmd)
+    if ok then 1 else 0
+
+## The host `AIL_GPU` asks for: 1 for `cuda`, 2 for `vulkan`, 0 for either (CUDA first).
+fn gcu_pref() int
+    t := os_env_get("AIL_GPU")
+    a := str_addr(t)
+    n := load64(a)
+    if n == 4 and gcu_text_at(a + 16, n, "cuda")
+        return 1
+    if n == 6 and gcu_text_at(a + 16, n, "vulkan")
+        return 2
+    0
+
+## Whether the kernel source carries the device code this host runs: PTX on CUDA, the SPIR-V module on Vulkan, and
+## the MSL source on Metal.
+fn gpu_has_kernel(st int, src str) bool
+    if st != 0 and gcu_on(st)
+        return gcu_has_ptx(src)
+    gvk_has_module(src)
