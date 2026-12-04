@@ -109,6 +109,7 @@ func openFallbackWindow() {
     win.isReleasedWhenClosed = false
     let hosting = NSHostingView(rootView: Root(model: Model.shared))
     hosting.autoresizingMask = [.width, .height]
+    WindowSize.freeze(hosting)
     win.contentView = hosting
     win.center()
     Edge.own = win

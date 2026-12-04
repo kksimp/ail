@@ -2,6 +2,7 @@
 // (`AIL_APP_SHOT`, kksimp/ail#1752).
 
 import AppKit
+import SwiftUI
 
 /// `AIL_APP_SIZE=WxH` (points) beats the app's own request, which is read from the first `view` line only.
 enum WindowSize {
@@ -15,6 +16,8 @@ enum WindowSize {
     /// The size the first `view` line asked for.
     static var requested: (Int, Int)?
     static var applied = false
+    /// The content size the window was given (std.app.35); edge mode's own window takes it too (kksimp/ail#2229).
+    static var given: (Int, Int)?
 
     /// The size for a window the host opens itself.
     static var initial: (Int, Int) { env ?? (1000, 720) }
@@ -27,11 +30,24 @@ enum WindowSize {
         var want = env ?? requested
         if want == nil, !(ProcessInfo.processInfo.environment["AIL_APP_SHOT"] ?? "").isEmpty { want = initial }
         guard let (w, h) = want, w >= 320, h >= 200, w <= 16384, h <= 16384 else { return }
+        given = (w, h)
         resize(w, h, tries: 20)
     }
 
     /// macOS may restore a saved frame over `defaultSize`, so the size is set on the window itself; the window
     /// may not exist yet, so ask again on the next turn.
+    /// Gives a window the size asked for, if there was one: edge mode's own window replaces SwiftUI's.
+    static func keep(_ win: NSWindow) {
+        if let (w, h) = given { win.setContentSize(NSSize(width: w, height: h)) }
+    }
+
+    /// The hosting view must not size the window from the tree's ideal size: the window is the size asked
+    /// for, and the tree fills it. With the default options a tree that fills its space (a canvas with no
+    /// size) grew the window to the screen's height (kksimp/ail#2229).
+    static func freeze(_ hosting: NSView) {
+        if #available(macOS 13.0, *), let h = hosting as? NSHostingView<Root> { h.sizingOptions = [] }
+    }
+
     private static func resize(_ w: Int, _ h: Int, tries: Int) {
         if let win = Edge.window(nil) {
             win.isRestorable = false

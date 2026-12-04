@@ -345,8 +345,10 @@ enum Edge {
         // The tree fills the whole window, title bar included, whenever SwiftUI lays it out:
         // with the safe area left on, a layout before the window showed stopped a title bar short.
         if #available(macOS 13.3, *) { hosting.safeAreaRegions = [] }
+        WindowSize.freeze(hosting)
         win.contentView = hosting
         win.setFrame(old.frame, display: false)
+        WindowSize.keep(win)
         own = win
         win.makeKeyAndOrderFront(nil)
         old.orderOut(nil)
