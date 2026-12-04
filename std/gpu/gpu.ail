@@ -191,8 +191,9 @@ fn error_text(err int) str
 fn has_target_metal() bool
     fs.exists("/System/Library/CoreServices/SystemVersion.plist")
 
-## Opens the system's default GPU (std.gpu.1): Metal on macOS, Vulkan on Linux and Windows (std.gpu.59). Fails with
-## `GpuError` where there is neither.
+## Opens the system's default GPU (std.gpu.1): Metal on macOS; elsewhere CUDA where an NVIDIA driver and device are
+## present (std.gpu.58), else Vulkan on Linux and Windows (std.gpu.59). `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host.
+## Fails with `GpuError` where there is none.
 pub fn open() Device ! GpuError
     host := env.get("AIL_GPU") else ""
     if host == "cuda"
@@ -200,9 +201,15 @@ pub fn open() Device ! GpuError
     if host == "vulkan"
         return vk_open()
     if not has_target_metal()
+        # An NVIDIA device runs the kernels through CUDA where its driver is installed (std.gpu.58); a host whose CUDA
+        # driver finds no device goes on to Vulkan.
+        if host != "vulkan" and cu_driver_present()
+            cuda := cu_open() else Device(dev: 0, queue: 0, label: "", vk: 0)
+            if cuda.cu != 0
+                return cuda
         if fs.exists("/proc/self") or vk_windows()
             return vk_open()
-        return GpuError(why: "std.gpu.1: Metal is only available on macOS, Vulkan on Linux and Windows")
+        return GpuError(why: "std.gpu.1: no GPU: Metal is only on macOS, Vulkan on Linux and Windows, CUDA where an NVIDIA driver is installed")
     unsafe
         dev := MTLCreateSystemDefaultDevice()
         if dev == 0

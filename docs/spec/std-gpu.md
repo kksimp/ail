@@ -829,8 +829,8 @@ fn main() ! gpu.GpuError
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
 `nvcuda.dll` on Windows, both found by one `extern c` declaration, `ffi.load.1`): device 0, or the number in `AIL_CUDA_DEVICE`.
-It fails with a `GpuError` of this rule where there is no driver or no device. `AIL_GPU=cuda` makes `gpu.open()` open it, and
-`AIL_GPU=vulkan` the Vulkan device. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
+It fails with a `GpuError` of this rule where there is no driver or no device. Off macOS, `gpu.open()` opens it where a CUDA
+driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
 wrote. Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
 into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
