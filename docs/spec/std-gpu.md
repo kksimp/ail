@@ -829,7 +829,7 @@ fn main() ! gpu.GpuError
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
 `nvcuda.dll` on Windows, both found by one `extern c` declaration, `ffi.load.1`): device 0, or the number in `AIL_CUDA_DEVICE`.
-It fails with a `GpuError` of this rule where there is no driver or no device. Off macOS, `gpu.open()` opens it where a CUDA
+It fails with a `GpuError` of this rule where there is no driver or no device; off macOS, `gpu.open()` opens it where a CUDA
 driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
 wrote. Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
@@ -849,6 +849,29 @@ fn main() ! gpu.GpuError
     b := dev.buffer(8)?
     b.write_i32([1, 2])
     print("{dev.name()}: {b.read_i32(2)}")
+```
+
+**std.gpu.59** — *(experimental)* Vulkan on Windows and discrete GPUs. On Windows `gpu.open()` opens a Vulkan device as
+std.gpu.22 does on Linux, through `vulkan-1.dll` (every AMD, NVIDIA and Intel driver installs it;
+without it `open` fails with a `GpuError` that starts `std.gpu.1`). On a discrete GPU the buffers of
+`dev.upload`, `dev.upload_range` and `dev.map_range` are device memory the host does not map, zeroed, filled through
+a host-visible staging buffer (at most 64 MiB a copy) before the call returns, and visible to kernels submitted
+after it; `Buffer.put_range`, `Buffer.take` and the `read_*` and `write_*` methods of such a buffer go through a
+staging copy too. `dev.buffer(size)` stays host-visible: device memory the host maps where that heap is at least
+1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
+BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. `dev.force_local()`
+makes any Vulkan device keep uploads in device memory, for testing; on Metal it does nothing. *(ADR 1495)*
+
+```ail rules=std.gpu.59 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open_vulkan() else
+        print("no Vulkan device")
+        return
+    dev.force_local()
+    w := dev.upload(bytes.from_list([7.to_u8() for _ in 0..64]))?
+    print(w.take(4).len())
 ```
 
 **std.gpu.60** — *(experimental)* `--accel` on Linux and Windows. The comprehensions std.gpu.6 offloads to Metal on
