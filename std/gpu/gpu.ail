@@ -3907,7 +3907,15 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuCtxSynchronize() i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemHostAlloc(out int, size int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemHostGetDevicePointer_v2(out int, p int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuMemFreeHost(p int) i32
-extern c "libcuda.so.1|nvcuda.dll" fn cuModuleLoadDataEx(out int, image int, n int, opts int, vals int) i32
+
+extern c "libcuda.so.1|nvcuda.dll" fn cuModuleLoadDataEx(
+    out int,
+    image int,
+    n int,
+    opts int,
+    vals int,
+) i32
+
 extern c "libcuda.so.1|nvcuda.dll" fn cuModuleGetFunction(out int, m int, name int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuModuleUnload(m int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuGetErrorName(err int, out int) i32
@@ -3989,10 +3997,16 @@ fn Device.cu_buffer(self, size int) Buffer ! GpuError
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
         words := (size + 7) / 8
         cell := vk_rec(1)
-        cu_check(cuMemHostAlloc(addr_int(cell), words * 8, CU_HOST_MAPPED), "cuMemHostAlloc of {size} bytes")?
+        cu_check(
+            cuMemHostAlloc(addr_int(cell), words * 8, CU_HOST_MAPPED),
+            "cuMemHostAlloc of {size} bytes",
+        )?
         base := cell.read()
         memset(base, 0, words * 8)
-        cu_check(cuMemHostGetDevicePointer_v2(addr_int(cell), base, 0), "cuMemHostGetDevicePointer")?
+        cu_check(
+            cuMemHostGetDevicePointer_v2(addr_int(cell), base, 0),
+            "cuMemHostGetDevicePointer",
+        )?
         dptr := cell.read()
         mem.free(cell)
         Buffer(obj: dptr, base: base, size: size, vmem: 0, dev: 0, cu: self.cu)
@@ -4012,7 +4026,13 @@ fn Device.cu_pipeline(self, code List[int], nbufs int, nconsts int, local int) P
         vals.offset(1).write(CU_LOG)
         cell := vk_rec(1)
         src := mem.cstr(text)
-        r := cuModuleLoadDataEx(addr_int(cell), addr_of(src), 2, addr_int(opts), addr_int(vals)).to_int()
+        r := cuModuleLoadDataEx(
+            addr_int(cell),
+            addr_of(src),
+            2,
+            addr_int(opts),
+            addr_int(vals),
+        ).to_int()
         mem.free(src)
         if r != 0
             why := vk_text(addr_int(log), CU_LOG)
@@ -4021,7 +4041,10 @@ fn Device.cu_pipeline(self, code List[int], nbufs int, nconsts int, local int) P
         mem.free(log)
         module := cell.read()
         entry := mem.cstr("ail_kernel")
-        cu_check(cuModuleGetFunction(addr_int(cell), module, addr_of(entry)), "cuModuleGetFunction")?
+        cu_check(
+            cuModuleGetFunction(addr_int(cell), module, addr_of(entry)),
+            "cuModuleGetFunction",
+        )?
         mem.free(entry)
         Pipeline(
             lib: module,
