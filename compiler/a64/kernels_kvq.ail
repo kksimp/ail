@@ -6,7 +6,7 @@
 ## order of `t`. The 32 sums stay in v16..v31 across the blocks (feature `f` in lane `f % 2` of v(16 + f / 2)); v0..v7
 ## are scratch (v8..v15 are callee-saved). x0 = w, x1 = v, x2 = step, x3 = n, x4 = out.
 pub fn is_kvq_kernel(name str) bool
-    name == "rt.vec_mixq8"
+    name == "rt.vec_mixq8" or name == "rt.vec_scoresq8"
 
 ## `fcvt dd, hn`: a half-precision number widened to a double (exact).
 pub fn Asm.fcvt_dh(mut self, d int, n int)
@@ -19,7 +19,10 @@ pub fn Asm.vsxtl4s(mut self, d int, n int)
 pub fn Asm.vsxtl4s_hi(mut self, d int, n int)
     self.word(1326490624 + n * 32 + d)
 
-pub fn gen_kvq_kernel(mut a Asm)
+pub fn gen_kvq_kernel(mut a Asm, name str)
+    if name == "rt.vec_scoresq8"
+        scoresq8(mut a)
+        return
     for k in 0..8
         a.ldp_q(16 + 2 * k, 17 + 2 * k, 4, 32 * k)
     top := a.label()
@@ -53,4 +56,57 @@ pub fn gen_kvq_kernel(mut a Asm)
     a.cbnz(3, top)
     for k in 0..8
         a.stp_q(16 + 2 * k, 17 + 2 * k, 4, 32 * k)
+    a.ret()
+
+## `rt.vec_scoresq8(blk)` (type.bytes.60, ADR 1470), called only where `dp_ok` (ARMv8.2-A dot product): for each key and
+## each block of it, two `sdot` of the 32 key bytes by the 32 query bytes (signed times signed, exact) into v0, `saddlv`
+## to one 64-bit sum, `scvtf` (exact), `fmul` by the query block's scale, `fmul` by the key block's half (`fcvt d, h`,
+## exact) and `fadd` into d6 from zero: the operations of `kvq_scores_def` in compiler/rt/native/kvq.ail in its order
+## (each product commutes bit for bit). The score is `fmul` by `scale` (d7). v0..v7 and v16..v19 only.
+## x0 = blk; x1 the query bytes, x2 the query scales, x3 the key row, x4 the step, x5 `nb`, x6 the keys left, x7 where the
+## next score goes; x9 block `b` of the key, x10 its query bytes, x11 its scale, x12 the blocks left, x13 a sum.
+fn scoresq8(mut a Asm)
+    a.ldr(1, 0, 0)
+    a.ldr(2, 0, 8)
+    a.ldr(3, 0, 16)
+    a.ldr(4, 0, 24)
+    a.ldr(5, 0, 32)
+    a.ldr(6, 0, 40)
+    a.ldr(7, 0, 48)
+    a.ldr_d(7, 0, 56)
+    key := a.label()
+    blk := a.label()
+    a.bind(key)
+    a.vzero(6)
+    a.mov_rr(9, 3)
+    a.mov_rr(10, 1)
+    a.mov_rr(11, 2)
+    a.mov_rr(12, 5)
+    a.bind(blk)
+    a.ldur_q(16, 9, 2)
+    a.ldur_q(17, 9, 18)
+    a.ldr_q_post(18, 10)
+    a.ldr_q_post(19, 10)
+    a.vzero(0)
+    a.lsdot(0, 16, 18)
+    a.lsdot(0, 17, 19)
+    a.vsaddlv4s(0, 0)
+    a.fmov_xd(13, 0)
+    a.scvtf(0, 13)
+    a.ldr_d(1, 11, 0)
+    a.fop("fmul", 0, 0, 1)
+    a.ldr_s(2, 9, 0)
+    a.fcvt_dh(2, 2)
+    a.fop("fmul", 0, 0, 2)
+    a.fop("fadd", 6, 6, 0)
+    a.alu_ri("add", 9, 9, 34)
+    a.alu_ri("add", 11, 11, 8)
+    a.alu_ri("sub", 12, 12, 1)
+    a.cbnz(12, blk)
+    a.fop("fmul", 6, 6, 7)
+    a.str_d(6, 7, 0)
+    a.alu_ri("add", 7, 7, 8)
+    a.alu_rr("add", 3, 3, 4)
+    a.alu_ri("sub", 6, 6, 1)
+    a.cbnz(6, key)
     a.ret()
