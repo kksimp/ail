@@ -1086,20 +1086,19 @@ WP_LIVE := 32
 P_TID := 3072
 P_NEWT := 3584
 
-## Sleep while the low 32 bits of `*a` equal those of `v`; for at most `ms`
-## milliseconds, or with -1 until the word changes.
+## Sleep while the 32-bit word at `a` is `v`, at most `ms` milliseconds (`-1`: no limit), with
+## `WaitOnAddress` (Windows 8 and later), woken by `futex_wake`'s `WakeByAddress*` (#2196: polling
+## with `Sleep(1)` woke a `par` worker 1 to 16 ms late). An unlimited wait still returns every
+## `WIN_WAIT_CAP_MS`, so a store that no wake follows costs a delay, never a hang; the callers
+## look at the word again, as after any futex wait.
 fn win_wait(a int, v int, ms int)
-    want := v.bit_and(4294967295)
-    start := if ms >= 0 then win_tick() else 0
-    mut spins := 0
-    while atomic_load(a).bit_and(4294967295) == want
-        if ms >= 0 and win_tick() - start >= ms
-            return
-        spins += 1
-        if spins < 64
-            import_call("SwitchToThread", 0, 0, 0, 0)
-        else
-            import_call("Sleep", 1, 0, 0, 0)
+    cmp := win_tmp()
+    store64(cmp, v.bit_and(4294967295))
+    t := if ms >= 0 and ms < WIN_WAIT_CAP_MS then ms else WIN_WAIT_CAP_MS
+    import_call("WaitOnAddress", a, cmp, 4, t)
+
+## The longest one `WaitOnAddress` sleeps (`win_wait`).
+WIN_WAIT_CAP_MS := 50
 
 ## Eight words of out-parameter room for this thread's Win32 calls: its own
 ## block of the pool once there are threads, the shared scratch before.
