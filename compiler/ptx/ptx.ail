@@ -571,7 +571,7 @@ fn Tx.inst(mut self, at int, op int, n int)
             self.fail("a function variable in storage class {self.arg(at, 2)}")
             return
         et := self.types.get(pt.elem) else Ty(kind: TK_OTHER)
-        if et.kind == TK_ARR or et.kind == TK_STRUCT
+        if et.kind == TK_ARR or et.kind == TK_STRUCT or self.dyn_indexed(id)
             # An array or structure lives in local memory, where an index may be a run-time value; ptxas keeps what it
             # can in registers.
             self.locals.push("    .local .align 8 .b8 lv{id}[{self.size(pt.elem).max(8)}];")
@@ -676,6 +676,9 @@ fn Tx.access(mut self, at int, n int)
     if base.space == SP_PARAM
         self.ptrs[id] = Ptr(space: SP_PARAM, ty: 0, pc: self.consts.get(self.arg(at, 3)) else 0)
         return
+    if base.space == SP_FUNC
+        self.access_regs(at, n, id, base)
+        return
     if base.space != SP_GLOBAL and base.space != SP_SHARED and base.space != SP_LOCAL
         self.fail("access chain into storage space {base.space}")
         return
@@ -712,6 +715,47 @@ fn Tx.access(mut self, at int, n int)
             self.fail("access chain through type kind {t.kind}")
             return
     self.ptrs[id] = Ptr(space: base.space, ty: cty, addr: addr)
+
+## Whether an access chain indexes the variable `id` with a run-time value: such a variable lives in local memory.
+fn Tx.dyn_indexed(self, id int) bool
+    mut at := 5
+    while at < self.words.len()
+        n := self.words[at].shr(16).bit_and(65535)
+        if n == 0
+            return false
+        if self.words[at].bit_and(65535) == OP_ACCESS_CHAIN and self.arg(at, 2) == id
+            for k in 3..n - 1
+                if not self.consts.contains(self.arg(at, k))
+                    return true
+        at += n
+    false
+
+## An access chain into a function variable held in registers: constant indices pick a run of its registers.
+fn Tx.access_regs(mut self, at int, n int, id int, base Ptr)
+    mut cty := base.ty
+    mut lo := 0
+    for k in 3..n - 1
+        t := self.types.get(cty) else Ty(kind: TK_OTHER)
+        ix := self.arg(at, k)
+        if not self.consts.contains(ix)
+            self.fail("a run-time index into a function variable held in registers")
+            return
+        m := self.consts[ix]
+        if t.kind == TK_STRUCT
+            for q in 0..m
+                lo += self.comps(t.members[q]).len()
+            cty = t.members[m]
+        elif t.kind == TK_VEC or t.kind == TK_ARR
+            lo += m * self.comps(t.elem).len()
+            cty = t.elem
+        else
+            self.fail("access chain through type kind {t.kind}")
+            return
+    cnt := self.comps(cty).len()
+    mut regs := List[str]()
+    for k in lo..lo + cnt
+        regs.push(base.regs[k])
+    self.ptrs[id] = Ptr(space: SP_FUNC, ty: cty, regs: regs)
 
 ## `OpLoad` through any pointer kind.
 fn Tx.load(mut self, at int)
@@ -833,6 +877,13 @@ fn Tx.arith(mut self, at int, op int, n int, ty int, id int)
     a := self.val(self.arg(at, 2))
     b := if n > 4 then self.val(self.arg(at, 3)) else a
     dcs := self.comps(ty)
+    if op == 148
+        # OpDot: a multiply and a chain of fused multiply-adds.
+        fty := fname(self.width(dcs[0]))
+        self.emit("mul.rn.{fty} {d[0]}, {a[0]}, {b[0]};")
+        for k in 1..a.len()
+            self.emit("fma.rn.{fty} {d[0]}, {a[k]}, {b[k]}, {d[0]};")
+        return
     acs := if self.vty.contains(self.arg(at, 2)) then self.comps(self.vty[self.arg(at, 2)]) else dcs
     for k in 0..d.len()
         ak := a[k.min(a.len() - 1)]
@@ -969,11 +1020,11 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
         cnt := self.shift_amount(self.one(self.arg(at, 4)))
         sg := if op == 202 then "s" else "u"
         self.emit("bfe.{sg}{w} {d}, {a}, {off}, {cnt};")
-    elif op == 151
-        if k == 0
-            self.emit("mul.lo.u32 {d}, {a}, {b};")
-        else
-            self.emit("mul.hi.u32 {d}, {a}, {b};")
+    elif op == 151 or op == 152
+        # UMulExtended and SMulExtended: a structure of the low and the high halves.
+        sg := if op == 152 then "s" else "u"
+        half := if k == 0 then "lo" else "hi"
+        self.emit("mul.{half}.{sg}{aw} {d}, {a}, {b};")
     else
         self.fail("opcode {op}")
 
@@ -985,51 +1036,201 @@ fn Tx.shift_amount(mut self, r str) str
     self.emit("cvt.u32.u{rw(r)} {t}, {r};")
     t
 
-## `OpBitcast` of one component: equal widths move, a 64-bit value from or to a pair of 32-bit words.
+## `OpBitcast`: equal component counts move; otherwise one scalar is split into, or packed from, the narrower
+## components of a vector (8-bit components live in 16-bit registers).
 fn Tx.bitcast(mut self, at int, k int, d str)
     dst := self.val(self.arg(at, 1))
     src := self.val(self.arg(at, 2))
     if dst.len() == src.len()
         self.emit("mov.{btype_of(d)} {d}, {src[k]};")
-    elif dst.len() == 1 and src.len() == 2
-        self.emit("mov.b64 {d}, \{{src[0]}, {src[1]}};")
-    elif dst.len() == 2 and src.len() == 1
-        if k == 0
-            self.emit("mov.b64 \{{dst[0]}, {dst[1]}}, {src[0]};")
+        return
+    if k != 0
+        return
+    if dst.len() == 1
+        self.pack(dst[0], src, self.comps(self.type_of(self.arg(at, 2))))
+    elif src.len() == 1
+        self.unpack(dst, self.comps(self.arg(at, 0)), src[0])
     else
         self.fail("a bitcast of {src.len()} components to {dst.len()}")
 
-## The GLSL.std.450 instructions the kernels use: FAbs, SAbs, Floor, Ceil, Sqrt, FMin, SMin, FMax, SMax, FindUMsb.
+## Splits the scalar `s` into the components `d` of types `cs`.
+fn Tx.unpack(mut self, d List[str], cs List[int], s str)
+    cw := self.width(cs[0])
+    if cw * d.len() != rw(s)
+        self.fail("a bitcast of a {rw(s)}-bit value to {d.len()} components of {cw} bits")
+        return
+    if cw != 8
+        self.emit("mov.b{rw(s)} \{{d.join(", ")}}, {s};")
+        return
+    for k in 0..d.len()
+        t := self.tmp(if rw(s) == 64 then "rd" else "r")
+        self.emit("shr.u{rw(s)} {t}, {s}, {8 * k};")
+        self.emit("cvt.u16.u{rw(s)} {d[k]}, {t};")
+
+## Packs the components `s` of types `cs` into the scalar `d`.
+fn Tx.pack(mut self, d str, s List[str], cs List[int])
+    cw := self.width(cs[0])
+    if cw * s.len() != rw(d)
+        self.fail("a bitcast of {s.len()} components of {cw} bits to a {rw(d)}-bit value")
+        return
+    if cw != 8
+        self.emit("mov.b{rw(d)} {d}, \{{s.join(", ")}};")
+        return
+    cls := if rw(d) == 64 then "rd" else "r"
+    for k in 0..s.len()
+        t := self.tmp(cls)
+        self.emit("cvt.u{rw(d)}.u16 {t}, {s[k]};")
+        self.emit("and.b{rw(d)} {t}, {t}, 255;")
+        if k == 0
+            self.emit("mov.b{rw(d)} {d}, {t};")
+        else
+            self.emit("shl.b{rw(d)} {t}, {t}, {8 * k};")
+            self.emit("or.b{rw(d)} {d}, {d}, {t};")
+
+## Component `k` of operand `m` (from 0) of a GLSL.std.450 instruction.
+fn Tx.ext_arg(mut self, at int, m int, k int) str
+    v := self.val(self.arg(at, 4 + m))
+    v[k.min(v.len() - 1)]
+
+## A GLSL.std.450 instruction, component `k`: rounding, absolute value and sign, minimum, maximum and clamp, square roots,
+## exponentials and logarithms, sine and cosine, fused multiply-add, mixing and the most significant bit. A half float
+## computes the approximate functions in `f32`.
 fn Tx.ext(mut self, at int, k int, d str)
     inst := self.arg(at, 3)
-    x := self.one(self.arg(at, 4))
-    fty := fname(rw(d))
-    if inst == 4
+    x := self.ext_arg(at, 0, k)
+    w := rw(d)
+    fty := fname(w)
+    if inst == 1 or inst == 2 or inst == 3 or inst == 8 or inst == 9
+        # Round (half away from zero is approximated by half to even), RoundEven, Trunc, Floor, Ceil.
+        rm := if inst == 3 then "rzi" elif inst == 8 then "rmi" elif inst == 9 then "rpi" else "rni"
+        self.emit("cvt.{rm}.{fty}.{fty} {d}, {x};")
+    elif inst == 4
         self.emit("abs.{fty} {d}, {x};")
-    elif inst == 8
-        self.emit("cvt.rmi.{fty}.{fty} {d}, {x};")
-    elif inst == 9
-        self.emit("cvt.rpi.{fty}.{fty} {d}, {x};")
-    elif inst == 31
-        self.emit("sqrt.rn.{fty} {d}, {x};")
-    elif inst == 75
-        self.emit("bfind.u32 {d}, {x};")
     elif inst == 5
-        self.emit("abs.s{rw(d)} {d}, {x};")
+        self.emit("abs.s{w} {d}, {x};")
+    elif inst == 6
+        # FSign: 1 or -1 with the sign of x, and x itself when it is zero.
+        if w == 16
+            self.fail("FSign of a half float")
+            return
+        one := if w == 64 then "0d3FF0000000000000" else "0f3F800000"
+        zero := if w == 64 then "0d0000000000000000" else "0f00000000"
+        t := self.tmp(if w == 64 then "fd" else "f")
+        p := self.tmp("p")
+        self.emit("copysign.{fty} {t}, {x}, {one};")
+        self.emit("setp.eq.{fty} {p}, {x}, {zero};")
+        self.emit("selp.{fty} {d}, {x}, {t}, {p};")
+    elif inst == 10
+        f := self.tmp(if w == 64 then "fd" elif w == 16 then "rs" else "f")
+        self.emit("cvt.rmi.{fty}.{fty} {f}, {x};")
+        self.emit("sub.rn.{fty} {d}, {x}, {f};")
+    elif inst == 31
+        self.approx_f32(d, w, x, "sqrt.rn.f32", false)
+    elif inst == 32
+        self.approx_f32(d, w, x, "rsqrt.approx.ftz.f32", true)
+    elif inst == 29 or inst == 27
+        # Exp2, and Exp as 2 to the power x times log2(e).
+        self.approx_f32(d, w, x, if inst == 29 then "ex2.approx.ftz.f32" else "exp", true)
+    elif inst == 30 or inst == 28
+        self.approx_f32(d, w, x, if inst == 30 then "lg2.approx.ftz.f32" else "log", true)
+    elif inst == 13 or inst == 14
+        self.approx_f32(
+            d,
+            w,
+            x,
+            if inst == 13 then "sin.approx.ftz.f32" else "cos.approx.ftz.f32",
+            true,
+        )
+    elif inst == 26
+        # Pow: 2 to the power y times log2(x), for x > 0.
+        y := self.ext_arg(at, 1, k)
+        if w == 64
+            self.fail("Pow of a double")
+            return
+        xf := self.to_f32(x, w)
+        yf := self.to_f32(y, w)
+        t := self.tmp("f")
+        self.emit("lg2.approx.ftz.f32 {t}, {xf};")
+        self.emit("mul.rn.f32 {t}, {t}, {yf};")
+        self.emit("ex2.approx.ftz.f32 {t}, {t};")
+        self.from_f32(d, w, t)
+    elif inst == 75
+        self.emit("bfind.u{w} {d}, {x};")
+    elif inst == 74
+        self.emit("bfind.s{w} {d}, {x};")
+    elif inst == 73
+        # FindILsb: the reversed bits' most significant bit (-1 for zero, as `bfind` gives).
+        t := self.tmp(if w == 64 then "rd" else "r")
+        self.emit("brev.b{w} {t}, {x};")
+        self.emit("bfind.shiftamt.u{w} {d}, {t};")
     elif inst == 50
-        y := self.one(self.arg(at, 5))
-        z := self.one(self.arg(at, 6))
+        y := self.ext_arg(at, 1, k)
+        z := self.ext_arg(at, 2, k)
         self.emit("fma.rn.{fty} {d}, {x}, {y}, {z};")
-    elif inst == 37 or inst == 40
-        y := self.one(self.arg(at, 5))
-        mm := if inst == 37 then "min" else "max"
+    elif inst == 46
+        # FMix: x + (y - x) * a.
+        y := self.ext_arg(at, 1, k)
+        a := self.ext_arg(at, 2, k)
+        t := self.tmp(if w == 64 then "fd" elif w == 16 then "rs" else "f")
+        self.emit("sub.rn.{fty} {t}, {y}, {x};")
+        self.emit("fma.rn.{fty} {d}, {t}, {a}, {x};")
+    elif inst == 37 or inst == 40 or inst == 79 or inst == 80
+        y := self.ext_arg(at, 1, k)
+        mm := if inst == 37 or inst == 79 then "min" else "max"
         self.emit("{mm}.{fty} {d}, {x}, {y};")
-    elif inst == 39 or inst == 42
-        y := self.one(self.arg(at, 5))
-        mm := if inst == 39 then "min" else "max"
-        self.emit("{mm}.s{rw(d)} {d}, {x}, {y};")
+    elif inst == 38 or inst == 39 or inst == 41 or inst == 42
+        y := self.ext_arg(at, 1, k)
+        mm := if inst == 38 or inst == 39 then "min" else "max"
+        sg := if inst == 39 or inst == 42 then "s" else "u"
+        self.emit("{mm}.{sg}{w} {d}, {x}, {y};")
+    elif inst == 43 or inst == 81
+        lo := self.ext_arg(at, 1, k)
+        hi := self.ext_arg(at, 2, k)
+        self.emit("max.{fty} {d}, {x}, {lo};")
+        self.emit("min.{fty} {d}, {d}, {hi};")
+    elif inst == 44 or inst == 45
+        lo := self.ext_arg(at, 1, k)
+        hi := self.ext_arg(at, 2, k)
+        sg := if inst == 45 then "s" else "u"
+        self.emit("max.{sg}{w} {d}, {x}, {lo};")
+        self.emit("min.{sg}{w} {d}, {d}, {hi};")
     else
         self.fail("GLSL.std.450 instruction {inst}")
+
+## `x` of width `w` as an `f32` register.
+fn Tx.to_f32(mut self, x str, w int) str
+    if w == 32
+        return x
+    t := self.tmp("f")
+    self.emit("cvt.f32.f{w} {t}, {x};")
+    t
+
+## Writes the `f32` register `t` to `d` of width `w`.
+fn Tx.from_f32(mut self, d str, w int, t str)
+    if w == 32
+        self.emit("mov.f32 {d}, {t};")
+    else
+        self.emit("cvt.rn.f{w}.f32 {d}, {t};")
+
+## A one-operand `f32` function `fn` of `x`: `exp` and `log` are composed from base 2. With `approx`, a double fails.
+fn Tx.approx_f32(mut self, d str, w int, x str, f str, approx bool)
+    if w == 64
+        if approx
+            self.fail("an approximate function ({f}) of a double")
+            return
+        self.emit("{f.replace("f32", "f64")} {d}, {x};")
+        return
+    xf := self.to_f32(x, w)
+    t := self.tmp("f")
+    if f == "exp"
+        self.emit("mul.rn.f32 {t}, {xf}, 0f3FB8AA3B;")
+        self.emit("ex2.approx.ftz.f32 {t}, {t};")
+    elif f == "log"
+        self.emit("lg2.approx.ftz.f32 {t}, {xf};")
+        self.emit("mul.rn.f32 {t}, {t}, 0f3F317218;")
+    else
+        self.emit("{f} {t}, {xf};")
+    self.from_f32(d, w, t)
 
 ## The whole PTX text.
 fn Tx.text(self) str
