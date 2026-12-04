@@ -14,6 +14,8 @@
 
 ## Runtime global slot of the park block (native-abi.md §8).
 PARK_SLOT := 76
+## What the slot holds when parking is off (`park_worker`); never a heap address.
+PARK_OFF := 1
 ## The bytes between a worker's stack top and the base its tasks start at.
 PARK_GAP := 65536
 ## Per worker, from `park block + PW_SZ * index`: the worker loop's context (256 bytes),
@@ -61,16 +63,21 @@ fn park_target() bool
     target() != 3
 
 ## Worker `idx`'s part of the park block, made on first use; 0 when tasks don't park.
+## Until every blocking wait parks (#2224 slice B), parking is on only with `AIL_PARK=1`:
+## a task blocked in a network or process read would hold its worker, and the tasks
+## parked there with it. The slot holds `PARK_OFF` when it is off.
 fn park_worker(p int, idx int) int
     if not park_target() or load64(p + P_DET + D_MODE) != 0
         return 0
     mut pb := load64(global(PARK_SLOT))
     if pb == 0
-        made := alloc(PW_SZ * MAXW, KIND_ENV)
+        made := if env_count("AIL_PARK") == 1 then alloc(PW_SZ * MAXW, KIND_ENV) else PARK_OFF
         if atomic_cas(global(PARK_SLOT), 0, made) == 0
             pb = made
         else
             pb = load64(global(PARK_SLOT))
+    if pb == PARK_OFF
+        return 0
     w := pb + PW_SZ * idx
     if load64(w + PW_BASE) == 0
         store64(w + PW_BASE, (stack_top(p, idx) - PARK_GAP).bit_and(-16))
@@ -131,7 +138,7 @@ fn park_futex(a int, v int)
 fn park_here() int
     k := worker_index()
     pb := load64(global(PARK_SLOT))
-    if k < 0 or pb == 0
+    if k < 0 or pb <= PARK_OFF
         return 0
     p := load64(global(TASKS))
     w := pb + PW_SZ * k
@@ -201,7 +208,7 @@ fn park_insert(w int, buf int)
 ## -1 when it parked again, 0 when none could go on.
 fn park_due(p int, idx int) int
     pb := load64(global(PARK_SLOT))
-    if pb == 0
+    if pb <= PARK_OFF
         return 0
     w := pb + PW_SZ * idx
     buf := park_take(w)
@@ -217,8 +224,16 @@ fn park_due(p int, idx int) int
     ctx_jump(buf + PB_CTX, 1)
     0
 
-## Take the first parked task of worker part `w` that may go on off its list, or 0.
+## Take the first parked task of worker part `w` that may go on off its list, or 0: a sleep
+## that is over first, then a task whose word changed.
 fn park_take(w int) int
+    buf := load64(w + PW_HEAD)
+    if buf != 0 and load64(buf + PB_DUE) <= time_mono_ns()
+        next := load64(buf + PB_NEXT)
+        store64(w + PW_HEAD, next)
+        if next == 0
+            store64(w + PW_TAIL, 0)
+        return buf
     mut prev := 0
     mut at := load64(w + PW_WORDS)
     while at != 0
@@ -231,21 +246,14 @@ fn park_take(w int) int
             return at
         prev = at
         at = next
-    buf := load64(w + PW_HEAD)
-    if buf == 0 or load64(buf + PB_DUE) > time_mono_ns()
-        return 0
-    next := load64(buf + PB_NEXT)
-    store64(w + PW_HEAD, next)
-    if next == 0
-        store64(w + PW_TAIL, 0)
-    buf
+    0
 
 ## How long worker `idx` may sleep waiting for work, in milliseconds: until its first
 ## parked task is due, at most `PARK_POLL_MS` while a task is parked on a word, or -1
 ## (no limit) when it has neither.
 fn park_wait_ms(idx int) int
     pb := load64(global(PARK_SLOT))
-    if pb == 0
+    if pb <= PARK_OFF
         return -1
     w := pb + PW_SZ * idx
     mut ms := if load64(w + PW_WORDS) != 0 then PARK_POLL_MS else -1

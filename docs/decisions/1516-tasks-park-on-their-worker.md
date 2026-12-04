@@ -1,4 +1,4 @@
-# 1516. A sleeping task gives its worker back; its stack is copied out and back on the same worker
+# 1516. A sleeping task gives its worker back; its stack is copied out and back on the same worker (opt-in until slice B)
 
 - **Status:** Accepted
 - **Date:** 2026-12-04
@@ -41,6 +41,13 @@ task its own stack would change all of them.
    run meanwhile would look like the owner), in a deterministic run (the scheduler owns the order, conc.sched.3),
    the main thread, spare workers, and on Windows (its contexts must also save the upper halves of xmm6-xmm15 and its
    thread block's stack bounds; to do with slice E).
+
+7. **Off by default for now.** The gate found the case the design note's slice order expects: a task blocked in a
+   network or process read (`net_poll`, a child's output) can't park yet, and on a worker that holds sleepers it
+   holds them too, without limit (`ail run`'s attach server and `app.run_with`'s pump hung
+   `tests/cases/attach_run_with`). So this slice parks only with `AIL_PARK=1`, read once when the pool first runs a
+   task; slice B makes those waits park and turns it on. The gate runs `tests/native/threads1/task_park.ail` with it
+   on (suite `limits` of nativex).
 
 The coordinator's conditions:
 
