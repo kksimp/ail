@@ -1,0 +1,27 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The alternatives of an `extern c` library string (ffi.load.1, ADR 1494):
+## `"libcuda.so.1|nvcuda.dll"` tries each name between `|` in order, each as
+## `ffi_open_lib` resolves a single name, and the first that loads wins. One
+## declaration then serves Linux and Windows, whose libraries differ in name.
+
+## The handle of the first alternative of `name` that loads; 0 when none does.
+fn ffi_open_alts(name str) int
+    a := str_addr(name)
+    n := load64(a)
+    mut start := 0
+    mut i := 0
+    while i <= n
+        if i == n or load8(a + 16 + i) == 124
+            if start == 0 and i == n
+                return ffi_open_lib(name)
+            if i > start
+                sb_reset()
+                sb_bytes(a + 16 + start, i - start)
+                h := ffi_open_lib(sb_str())
+                if h != 0
+                    return h
+            start = i + 1
+        i += 1
+    0
