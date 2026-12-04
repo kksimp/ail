@@ -9,6 +9,9 @@ or, with the files already in DIR:
 
     python3 tools/native/gen_unicode_text.py DIR
 
+With `--check` (`run.sh --check`), nothing is written: the script prints each
+file whose generated text differs from the tree and exits 1 if any does.
+
 The tables replace the lines between `## BEGIN GENERATED TABLES` and
 `## END GENERATED TABLES` in std/unicode/unicode.ail; nothing else in that
 file is touched. Before writing, the script decodes its own tables and runs
@@ -23,6 +26,8 @@ without `"`, `\\`, `{` and `}`, so a table is a plain AIL string literal.
 Sorted tables store differences from the previous entry (see each table's
 comment in the AIL file)."""
 
+import builtins
+import io
 import os
 import sys
 
@@ -1300,10 +1305,40 @@ def write_category_test(path, ucd):
     return len(rows)
 
 
+STALE = []
+
+
+def open(path, mode="r", **kw):
+    """In --check mode a write compares with the file on disk instead."""
+    if mode != "w" or not CHECK:
+        return builtins.open(path, mode, **kw)
+
+    class Compare(io.StringIO):
+        def close(self):
+            try:
+                with builtins.open(path, encoding="utf-8") as f:
+                    old = f.read()
+            except FileNotFoundError:
+                old = None
+            if old != self.getvalue():
+                STALE.append(path)
+            super().close()
+
+    return Compare()
+
+
+CHECK = False
+
+
 def main():
-    if len(sys.argv) != 2:
+    global CHECK
+    args = sys.argv[1:]
+    if args[:1] == ["--check"]:
+        CHECK = True
+        args = args[1:]
+    if len(args) != 1:
         sys.exit(__doc__)
-    ucd = sys.argv[1]
+    ucd = args[0]
     enc = build(ucd)
     check(Tables(enc), ucd)
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1314,6 +1349,11 @@ def main():
     ncat = write_category_test(os.path.join(root, "tests", "cases", "std_unicode_category.ail"), ucd)
     with open(os.path.join(root, "tests", "cases", "std_unicode_category.out"), "w", encoding="utf-8") as f:
         f.write(f"{ncat} of {ncat} code points\n")
+    if CHECK:
+        root_len = len(root) + 1
+        for path in STALE:
+            print(f"{path[root_len:]}: differs from the generator; run tools/native/unicode-text/run.sh")
+        sys.exit(1 if STALE else 0)
     sizes = ", ".join(f"{k} {len(v)}" for k, v in enc.items())
     print(f"Unicode {VERSION}: {sizes} characters")
 
