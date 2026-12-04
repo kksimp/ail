@@ -1,0 +1,71 @@
+## Offloaded row kernels one thread a row against a SIMD group a row (ADR 1486, kksimp/ail#1651 part 1), on Metal, at
+## the matrix shapes of a 1.5B model: `f16` weights read with `f16_le`, `float` activations. run.sh builds it twice, with
+## and without `AIL_GPU_SIMD=0`, under `--accel=marked`. Checks every row against the order std.gpu.6 defines (exact
+## `f32` bits) when the SIMD form ran, and prints the median time of a product.
+use std.gpu
+use std.time
+
+struct Mat
+    rows int
+    cols int
+
+fn hrow(d bytes, x List[float], m Mat, r int) float
+    base := 2 * r * m.cols
+    mut acc := 0.0
+    for c in 0..m.cols
+        acc += d.f16_le(base + 2 * c) * x[c]
+    acc
+
+## A row as std.gpu.6 defines it for a SIMD group of `w` lanes, in `f32`.
+fn defined(d bytes, x List[float], m Mat, r int, w int) float
+    base := 2 * r * m.cols
+    mut part := List[f32]()
+    for l in 0..w
+        mut s := 0.0.to_f32()
+        mut c := l
+        while c < m.cols
+            s = s + d.f16_le(base + 2 * c).to_f32() * x[c].to_f32()
+            c += w
+        part.push(s)
+    mut p := 4
+    while p < w
+        p *= 2
+    while part.len() < p
+        part.push(0.0.to_f32())
+    while part.len() > 1
+        part = [part[2 * i] + part[2 * i + 1] for i in 0..part.len() / 2]
+    part[0].to_float()
+
+fn product(d bytes, x List[float], m Mat) List[float]
+    gpu.offload([hrow(d, x, m, r) par for r in 0..m.rows])
+
+fn shape(rows int, cols int)
+    m := Mat(rows: rows, cols: cols)
+    mut raw := List[u8]()
+    mut seed := 1651 + rows
+    for _i in 0..rows * cols
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        raw.push_f16_le((seed % 2001 - 1000).to_float() / 4000.0)
+    d := bytes.from_list(raw)
+    x := [((i * 37) % 101 - 50).to_float() / 50.0 for i in 0..cols]
+    first := product(d, x, m)
+    mut ts := List[float]()
+    for _k in 0..15
+        t0 := time.mono_ns()
+        y := product(d, x, m)
+        ts.push((time.mono_ns() - t0).to_float() / 1000.0)
+        if y.len() != rows
+            print("wrong length")
+    ts = ts.sorted()
+    want := [defined(d, x, m, r, 32) par for r in 0..rows]
+    mut bad := 0
+    for r in 0..rows
+        if first[r] != want[r]
+            bad += 1
+    print("{rows} x {cols}: median {ts[ts.len() / 2]} us, best {ts[0]} us, rows off the SIMD order {bad} of {rows}")
+
+fn main()
+    shape(1536, 1536)
+    shape(8960, 1536)
+    shape(1536, 8960)
+    shape(151936, 1536)

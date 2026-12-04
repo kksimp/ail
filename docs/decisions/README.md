@@ -1239,6 +1239,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1463](1463-rows-q6k-fast.md) | `ys.rows_q6_k_fast`: opt-in fast Q6_K rows, one activation scale a super-block, single precision (type.bytes.55) *(delegated)* | Accepted | 2026-12-02 |
 | [1469](1469-rows-q4k-planes.md) | `ys.rows_q4_k_planes`: Q4_K rows for up to five prompt tokens of three digit planes, the sums and fold in the runtime's kernels (type.bytes.56) *(delegated)* | Accepted | 2026-12-03 |
 | [1471](1471-std-sched.md) | `std.sched`: compute units and a learned row split between them, bus-aware, with no probing tax (std.sched.1 to std.sched.8) *(delegated)* | Accepted | 2026-12-03 |
+| [1486](1486-gpu-simd-row-kernels.md) | SIMD-group row kernels (float sums in lane-stride then tree order under `--accel`) and `f16_le`/`bf16_le` reads in offloaded kernels (std.gpu.6) *(delegated)* | Accepted | 2026-12-03 |
 | [1464](1464-heap-goal-held-to-free-memory.md) | Linux: a heap goal above 256 MiB is held so the heap fits in three quarters of the memory it holds plus `MemAvailable`; never below one times live *(delegated)* | Accepted | 2026-12-02 |
 | [1465](1465-gpu-mapped-weights.md) | GPU weights from a mapped file with no `bytes` copies (std.gpu.54) *(delegated)* | Accepted | 2026-12-02 |
 | [1468](1468-gpu-float-batched-product.md) | The float batched product of GPU prefill, and its attention in one job (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
