@@ -37,7 +37,11 @@ static float tree(std::vector<float> t) {
 static float defined(long trip, int w, const std::function<float(long)>& term) {
     if (trip < 16) { float a = 0.0f; for (long c = 0; c < trip; c++) a += term(c); return a; }
     std::vector<float> part(w, 0.0f);
-    for (int l = 0; l < w; l++) for (long c = l; c < trip; c += w) part[l] += term(c);
+#ifndef UNROLL
+#define UNROLL 1
+#endif
+    // lane l takes the runs of UNROLL neighbouring steps l, l + w, l + 2w, ... (counted in runs), each in order
+    for (long c = 0; c < trip; c++) part[(c / UNROLL) % w] += term(c);
     return tree(part);
 }
 static float f16(ushort h) {
@@ -67,7 +71,7 @@ int main() {
             std::vector<long> w(n * cols), x(cols), out(grid, 0);
             for (auto& v : w) v = (long)rng(); for (auto& v : x) v = (long)rng();
             long mc = cols, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_irow0::main_irow0(out.data(), w.data(), x.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_irow::main_irow(out.data(), w.data(), x.data(), mc, nn, g); }, width);
             for (long r = 0; r < n; r++) {
                 ulong s = 0; for (long c = 0; c < cols; c++) s += ulong(w[r * cols + c]) * ulong(x[c]);
                 if ((ulong)out[r] != s) { if (fails < 20) printf("RED irow n=%ld cols=%ld row %ld\n", n, cols, r); fails++; }
@@ -80,7 +84,7 @@ int main() {
             std::vector<float> w(n * cols), x(cols), out(grid, 0.0f);
             for (auto& v : w) v = uf(rng); for (auto& v : x) v = uf(rng);
             long mc = cols, mg = group, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_frow1::main_frow1(out.data(), w.data(), x.data(), mc, mg, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_frow::main_frow(out.data(), w.data(), x.data(), mc, mg, nn, g); }, width);
             for (long r = 0; r < n; r++) {
                 float want = defined(gpr, width[32 * r], [&](long g) {
                     float t = 0.0f; for (long k = 0; k < group; k++) t += w[r * cols + g * group + k] * x[g * group + k]; return t; });
@@ -96,8 +100,8 @@ int main() {
             std::vector<float> x(cols), oh(grid, 0.0f), ob(grid, 0.0f);
             for (auto& v : x) v = uf(rng);
             long mc = cols, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_hrow3::main_hrow3(oh.data(), x.data(), d.data(), mc, nn, g); }, width);
-            launch(grid, tg, [&](uint g) { k_main_brow4::main_brow4(ob.data(), x.data(), d.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_hrow::main_hrow(oh.data(), x.data(), d.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_brow::main_brow(ob.data(), x.data(), d.data(), mc, nn, g); }, width);
             for (long r = 0; r < n; r++) {
                 auto h = [&](long c) { long at = 2 * (r * cols + c); return ushort(d[at] | (d[at + 1] << 8)); };
                 same_f("hrow", n, tg, up, r, oh[r], defined(cols, width[32 * r], [&](long c) { return f16(h(c)) * x[c]; }));

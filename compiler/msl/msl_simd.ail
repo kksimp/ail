@@ -100,6 +100,24 @@ fn simd_mentions(text str, set Set[str]) bool
             return true
     false
 
+## Whether `stmts` leave their own loop with `break` (outside any loop inside them): a lane would stop its share early.
+fn simd_breaks(stmts List[ast.Stmt]) bool
+    for s in stmts
+        match s
+            Break(_, _) => return true
+            Eval(e) =>
+                match e
+                    If(branches, els, _, _) =>
+                        for br in branches
+                            if simd_breaks(br.body)
+                                return true
+                        if e2 := els
+                            if simd_breaks(e2)
+                                return true
+                    _ => continue
+            _ => continue
+    false
+
 ## Whether `stmts` assign to the name `x` anywhere.
 fn simd_assigns(x str, stmts List[ast.Stmt]) bool
     for s in stmts
@@ -241,9 +259,16 @@ fn simd_kernel(
     decls Map[str, Map[str, str]],
     body List[ast.Stmt],
 ) Kernel?
-    if (env.get("AIL_GPU_SIMD") else "") == "0"
+    mode := env.get("AIL_GPU_SIMD") else ""
+    if mode == "0"
         return none
+    # `AIL_GPU_SIMD=uN` (N of 2 to 8): a lane takes runs of N neighbouring steps, for timing (ADR 1486).
+    mut unroll := 1
+    if mode.starts_with("u")
+        unroll = (mode.slice(1).to_int() else 1).max(1).min(8)
     sh := simd_shape(body) else return none
+    if simd_breaks(sh.body)
+        return none
     ret := f.ret else return none
     mut em := new_em(var, types, decls)
     n := body.len()
@@ -308,10 +333,18 @@ fn simd_kernel(
     lines.push("    \{")
     lines.extend(pre2)
     lines.extend(saves)
-    lines.push("        for (long {sh.var} = {lo} + long(_sl); {sh.var} {cmp} {hi}; {sh.var} += long(_sw)) \{")
+    if unroll > 1
+        lines.push("        for (long _cu = {lo} + long(_sl) * {unroll}; _cu {cmp} {hi}; _cu += long(_sw) * {unroll}) \{")
+        lines.push("        for (long _u = 0; _u < {unroll}; _u++) \{")
+        lines.push("            long {sh.var} = _cu + _u;")
+        lines.push("            if (!({sh.var} {cmp} {hi})) \{ break; }")
+    else
+        lines.push("        for (long {sh.var} = {lo} + long(_sl); {sh.var} {cmp} {hi}; {sh.var} += long(_sw)) \{")
     lines.extend(sets)
     lines.extend(loop)
     lines.push("        }")
+    if unroll > 1
+        lines.push("        }")
     lines.push("        {sh.acc} = {tree}({sh.acc}, _sl, _sw);")
     lines.push("        if (_sl == 0) \{ _out[{var}] = {sh.acc}; }")
     lines.push("    }")

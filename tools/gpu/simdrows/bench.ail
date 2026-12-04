@@ -17,16 +17,13 @@ fn hrow(d bytes, x List[float], m Mat, r int) float
     acc
 
 ## A row as std.gpu.6 defines it for a SIMD group of `w` lanes, in `f32`.
-fn defined(d bytes, x List[float], m Mat, r int, w int) float
+## `AIL_GPU_SIMD=uN`: lane `l` takes runs of `N` neighbouring steps instead (the run of a step is `c / N`).
+fn defined(d bytes, x List[float], m Mat, r int, w int, run int) float
     base := 2 * r * m.cols
-    mut part := List[f32]()
-    for l in 0..w
-        mut s := 0.0.to_f32()
-        mut c := l
-        while c < m.cols
-            s = s + d.f16_le(base + 2 * c).to_f32() * x[c].to_f32()
-            c += w
-        part.push(s)
+    mut part := [0.0.to_f32() for _l in 0..w]
+    for c in 0..m.cols
+        l := (c / run) % w
+        part[l] = part[l] + d.f16_le(base + 2 * c).to_f32() * x[c].to_f32()
     mut p := 4
     while p < w
         p *= 2
@@ -57,7 +54,9 @@ fn shape(rows int, cols int)
         if y.len() != rows
             print("wrong length")
     ts = ts.sorted()
-    want := [defined(d, x, m, r, 32) par for r in 0..rows]
+    mode := env.get("AIL_GPU_SIMD") else ""
+    run := if mode.starts_with("u") then (mode.slice(1).to_int() else 1).max(1).min(8) else 1
+    want := [defined(d, x, m, r, 32, run) par for r in 0..rows]
     mut bad := 0
     for r in 0..rows
         if first[r] != want[r]

@@ -6,12 +6,22 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-python3 - "$here/../../../tests/msl/simd.msl" "$tmp/kernels.h" <<'PY'
+#   run.sh        the golden tests/msl/simd.msl
+#   run.sh uN     the emitter's output with AIL_GPU_SIMD=uN (runs of N steps a lane)
+src="$here/../../../tests/msl/simd.msl"
+def=""
+if [ -n "${1:-}" ]; then
+    (cd "$here/../../.." && AIL_GPU_SIMD="$1" ./ail run compiler gpu-msl tests/msl/simd.ail 2>/dev/null) > "$tmp/simd.msl"
+    src="$tmp/simd.msl"; def="-DUNROLL=${1#u}"
+fi
+python3 - "$src" "$tmp/kernels.h" <<'PY'
 import re, sys
 out, name, body = [], None, []
 def flush():
     if name and body:
-        out.append("namespace k_%s {\n%s\n}" % (name, "\n".join(body)))
+        base = re.sub(r"\d+$", "", name)  # main_irow0 -> main_irow, so adding a kernel keeps the names
+        text = "\n".join(body).replace("kernel void %s(" % name, "kernel void %s(" % base)
+        out.append("namespace k_%s {\n%s\n}" % (base, text))
 for line in open(sys.argv[1]):
     line = line.rstrip("\n")
     m = re.match(r"^(\w+): offloaded$", line)
@@ -23,5 +33,5 @@ for line in open(sys.argv[1]):
 flush()
 open(sys.argv[2], "w").write("\n".join(out) + "\n")
 PY
-"${CXX:-g++}" -std=c++20 -O1 -fwrapv -ffp-contract=off -Wno-attributes -pthread -I"$here" -I"$tmp" -o "$tmp/check" "$here/check.cpp"
+"${CXX:-g++}" -std=c++20 -O1 -fwrapv -ffp-contract=off $def -Wno-attributes -pthread -I"$here" -I"$tmp" -o "$tmp/check" "$here/check.cpp"
 "$tmp/check"
