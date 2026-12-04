@@ -1,13 +1,19 @@
 ## The SIMD-group form of a row kernel (kksimp/ail#1651 part 1, #1623 item 4, std.gpu.6). A kernel
 ## `f(.., r)` whose body is `let`s, one counted `for` that only adds into an accumulator, and the
-## accumulator itself runs its loop across a SIMD group when every row of the group takes at least
-## `SIMD_MIN_TRIP` steps: the group takes its rows one at a time, lane `l` of `w` adds the steps
-## `lo + l`, `lo + l + w`, ... in order (so neighbouring lanes read neighbouring data), and the `w`
-## lane sums are added as the tree of std.gpu.42 by SIMD shuffles. Integer sums wrap, so their bits
+## accumulator itself runs one SIMD group a row; when the row takes at least `SIMD_MIN_TRIP` steps,
+## lane `l` of the 32 adds the steps `lo + l`, `lo + l + 32`, ... in order (so neighbouring lanes read
+## neighbouring data), and the 32 lane sums are added as the tree of std.gpu.42 by SIMD shuffles; a
+## shorter row is lane 0's alone, in order. Integer sums wrap, so their bits
 ## are those of the one-thread form; float sums have this defined order. Other `mut` locals the loop
 ## changes must be counters (`x += step`, `step` the same on every turn), set at the top of each turn
 ## from the turn's number. Shorter loops, and any other shape, keep one thread a row.
 use ast
+
+## Threads a row of the SIMD form, and the first line of its source, which tells the runtime to run `SIMD_LANES`
+## threads an item (`gpu_lanes` in compiler/rt/native/gpu.ail). Apple GPUs' SIMD groups are 32 threads, and the runtime's
+## thread groups are whole SIMD groups, so a group is exactly one row.
+SIMD_LANES := 32
+SIMD_MARK := "// ail: 32 threads an item"
 
 ## The fewest loop steps a row needs before its loop is split across a SIMD group.
 SIMD_MIN_TRIP := 16
@@ -92,6 +98,24 @@ fn simd_mentions(text str, set Set[str]) bool
     for w in names(simd_words(text))
         if set.contains(w)
             return true
+    false
+
+## Whether `stmts` leave their own loop with `break` (outside any loop inside them): a lane would stop its share early.
+fn simd_breaks(stmts List[ast.Stmt]) bool
+    for s in stmts
+        match s
+            Break(_, _) => return true
+            Eval(e) =>
+                match e
+                    If(branches, els, _, _) =>
+                        for br in branches
+                            if simd_breaks(br.body)
+                                return true
+                        if e2 := els
+                            if simd_breaks(e2)
+                                return true
+                    _ => continue
+            _ => continue
     false
 
 ## Whether `stmts` assign to the name `x` anywhere.
@@ -238,6 +262,8 @@ fn simd_kernel(
     if (env.get("AIL_GPU_SIMD") else "") == "0"
         return none
     sh := simd_shape(body) else return none
+    if simd_breaks(sh.body)
+        return none
     ret := f.ret else return none
     mut em := new_em(var, types, decls)
     n := body.len()
@@ -286,24 +312,20 @@ fn simd_kernel(
     for l in pre2
         if simd_mentions(l, accs) and not l.trim().starts_with("{msl_type(acc_ty)} {sh.acc} = ")
             return none
-    mut lines := ["    bool _wide = true;", "    if ({var} < _n) \{"]
+    # One SIMD group a row: the grid is 32 threads a row (`SIMD_MARK`), and every lane of a group has the same row.
+    mut lines := ["    bool _wide = true;", "    \{"]
     lines.extend(pre1)
     lines.push("        _wide = ({hi}) - ({lo}){one} >= {SIMD_MIN_TRIP};")
     lines.push("    }")
-    lines.push("    _wide = simd_all(_wide);")
+    lines.push("    uint _sw = simd_sum(1u);")
+    lines.push("    uint _sl = simd_prefix_exclusive_sum(1u);")
     lines.push("    if (!_wide) \{")
-    lines.push("        if ({var} >= _n) \{ return; }")
+    lines.push("        if (_sl != 0) \{ return; }")
     lines.extend(narrow)
     lines.push("        _out[{var}] = {sh.acc};")
     lines.push("        return;")
     lines.push("    }")
-    lines.push("    uint _sw = simd_sum(1u);")
-    lines.push("    uint _sl = simd_prefix_exclusive_sum(1u);")
-    lines.push("    long _sb = long(simd_min(_g));")
-    lines.push("    long _cnt = min(long(_sw), _n - _sb);")
-    lines.push("    {msl_type(acc_ty)} _mine = {zero};")
-    lines.push("    for (long _j = 0; _j < _cnt; _j++) \{")
-    lines.push("        long {var} = _sb + _j;")
+    lines.push("    \{")
     lines.extend(pre2)
     lines.extend(saves)
     lines.push("        for (long {sh.var} = {lo} + long(_sl); {sh.var} {cmp} {hi}; {sh.var} += long(_sw)) \{")
@@ -311,19 +333,16 @@ fn simd_kernel(
     lines.extend(loop)
     lines.push("        }")
     lines.push("        {sh.acc} = {tree}({sh.acc}, _sl, _sw);")
-    lines.push("        if (long(_g) == {var}) \{ _mine = {sh.acc}; }")
+    lines.push("        if (_sl == 0) \{ _out[{var}] = {sh.acc}; }")
     lines.push("    }")
-    lines.push("    if ({var} >= _n) \{ return; }")
-    lines.push("    _out[{var}] = _mine;")
     k := em.finish(name, var, lines)
     if not k.ok
         return none
-    # The finished head returns early for rows past the end; here every lane of the group joins in.
-    early := "    if ({var} >= _n) \{ return; }\n"
+    # The row is the thread's group; the head's early return then holds for the whole group.
     mut src := k.source.replace(
-        "    long {var} = long(_g);\n{early}",
         "    long {var} = long(_g);\n",
+        "    long {var} = long(_g) / {SIMD_LANES};\n",
     )
     at := src.find("kernel void ") else return none
-    src = "{src.slice(0, at)}{simd_helper(acc_ty)}\n{src.slice(at)}"
+    src = "{SIMD_MARK}\n{src.slice(0, at)}{simd_helper(acc_ty)}\n{src.slice(at)}"
     Kernel(ok: true, why: "", source: src, params: k.params)
