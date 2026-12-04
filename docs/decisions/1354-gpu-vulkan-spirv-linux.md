@@ -40,7 +40,7 @@ golden as on Metal, and it compares every sum with the CPU's.
   4 GiB-class device.
 - **`vkQueueSubmit` with a fence per run:** `vkQueueWaitIdle` after one submit is the same wait for one queue.
 - **Taking `--accel` for the explicit kernels:** the program's own call is the choice (ADR 1349); `--accel` stays the
-  opt-in of the `par` offload and stays Metal-only.
+  opt-in of the `par` offload and stays Metal-only (the offload reaches Vulkan in [ADR 1496](1496-gpu-accel-vulkan-spirv.md)).
 
 ## Consequences
 

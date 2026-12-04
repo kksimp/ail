@@ -758,7 +758,11 @@ pub fn Vec.to_list(self) List[float]
     unsafe
         base := gpu_vec_ptr(self.dev)
         assert(base != 0, "std.gpu.8: the queued kernels did not complete")
-        [x.to_float() for x in copy_out(false, base, self.n * 4).f32s_le(0, self.n)]
+        # On Linux and Windows the vector lives in Vulkan memory (std.gpu.60): `memmove`, not libSystem's `memcpy`.
+        [
+            x.to_float()
+            for x in copy_out(not has_target_metal(), base, self.n * 4).f32s_le(0, self.n)
+        ]
 
 ## The `i`th number; traps outside `0..len`.
 pub fn Vec.get(self, i int) float
