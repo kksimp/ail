@@ -1,6 +1,6 @@
 # 1494. `std.gpu` on NVIDIA: a CUDA driver host and a SPIR-V to PTX translator
 
-- **Status:** Accepted (slice 1: the `ffi.load.1` alternatives)
+- **Status:** Accepted (slice 1: the `ffi.load.1` alternatives; slice 2: the CUDA host and the translator)
 - **Date:** 2026-12-04
 - **Decided by:** AI (delegated, ADR 0076); the designer asked for full CUDA support written in AIL (2026-12-04)
 - **Topic:** GPU; FFI
@@ -74,3 +74,11 @@ buffers become `.param .u64` pointers, push constants `.param .u32`, workgroup a
 The CPU stays the reference: a CUDA kernel must give the CPU's integers bit for bit, and the decode ops the CPU's binary64
 bits, as on Vulkan. The tests open CUDA where it exists and stop early elsewhere, so the Mac and Linux gates (no NVIDIA
 device) check the translator's text only; the RTX 3070 on Evas-PC runs them for real before each CUDA PR is called ready.
+
+## Amendment 2026-12-04 (slice 2 measured)
+
+On an RTX 3070 (driver 610.88), under WSL2 Ubuntu 24.04 and native Windows 11, `AIL_GPU=cuda` opened the card and
+`std_gpu_cuda`, `std_gpu_u4i8`, `std_gpu_quant` and `std_gpu_ops` matched their goldens (WSL2 also `std_gpu_rw`,
+`std_gpu_batch`, `std_gpu_chain`), so the translated integer kernels and binary64 decode ops give the CPU's results there.
+All 13 translated kernels assemble with the toolkit's `ptxas -arch=sm_86` (used only to check, never by the product). Speed
+is not measured yet: buffers are still host memory mapped over PCIe.
