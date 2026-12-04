@@ -40,7 +40,7 @@ golden as on Metal, and it compares every sum with the CPU's.
   4 GiB-class device.
 - **`vkQueueSubmit` with a fence per run:** `vkQueueWaitIdle` after one submit is the same wait for one queue.
 - **Taking `--accel` for the explicit kernels:** the program's own call is the choice (ADR 1349); `--accel` stays the
-  opt-in of the `par` offload and stays Metal-only.
+  opt-in of the `par` offload and stays Metal-only (the offload reaches Vulkan in [ADR 1496](1496-gpu-accel-vulkan-spirv.md)).
 
 ## Consequences
 
@@ -67,5 +67,5 @@ which has native doubles, so the soft path is verified without a device that lac
 
 Not done: the SIMD-group (subgroup) form of the kernels, the `par` offload and `gpu.Vec` on
 Vulkan, Windows (Vulkan loader `vulkan-1.dll`), and a device-local staging path for discrete GPUs (buffers are
-host-visible coherent memory, which a discrete card reads over the bus). `rb` and `g` must be multiples of 4.
+host-visible coherent memory, which a discrete card reads over the bus). Windows and the device-local path: [ADR 1495](1495-gpu-vulkan-windows-device-memory.md). `rb` and `g` must be multiples of 4.
 Measured only on lavapipe; real-GPU speed is not known.
