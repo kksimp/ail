@@ -1,0 +1,49 @@
+## Calls of the program's own functions, `if` as a value and `mul_add` in a kernel (kksimp/ail#1650 part 3): the
+## SwiGLU-style row shares `nib`, `dot` and `silu1` with the CPU; each becomes an MSL `inline` function.
+struct Lin
+    rows int
+    cols int
+
+fn nib(d bytes, at int, k int) int
+    b := d.u8(at + k / 2)
+    if k % 2 == 0 then b & 15 else b >> 4
+
+fn dot(d bytes, m Lin, r int, x List[float]) float
+    mut acc := 0.0
+    for c in 0..m.cols
+        q := nib(d, r * m.cols / 2, c) - 8
+        acc = q.to_float().mul_add(x[c], acc)
+    acc
+
+fn silu1(v float) float
+    if v < -8.0
+        return 0.0
+    v / (1.0 + (0.0 - v).max(-60.0) * 0.0 + clamp_exp(v))
+
+fn clamp_exp(v float) float
+    if v > 0.0 then 1.0 / (1.0 + v + v * v / 2.0) else 1.0 - v + v * v / 2.0
+
+fn row(d bytes, m Lin, i int, x List[float]) float
+    g := dot(d, m, i, x)
+    if g == 0.0
+        return 0.0
+    silu1(g) * g
+
+fn mv(d bytes, m Lin, x List[float]) List[float]
+    [row(d, m, r, x) par for r in 0..m.rows]
+
+fn main()
+    m := Lin(rows: 4096, cols: 64)
+    mut bl := List[u8]()
+    for i in 0..m.rows * m.cols / 2
+        bl.push((i * 2654435761 % 251).to_u8())
+    d := bytes.from_list(bl)
+    x := [((k * 7) % 17 - 8).to_float() / 8.0 for k in 0..m.cols]
+    got := mv(d, m, x)
+    mut worst := 0.0
+    for r in 0..m.rows
+        want := row(d, m, r, x)
+        e := (got[r] - want).abs() / (want.abs() + 1.0)
+        worst = worst.max(e)
+    print(got.len())
+    print(worst < 0.001)

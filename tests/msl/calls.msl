@@ -1,0 +1,46 @@
+mv_row0: offloaded
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+inline long ld_u8(device const uchar* p, long at) { return long(p[at]); }
+inline long ld_u16_le(device const uchar* p, long at) { if ((at & 1) == 0) { return long(*(device const ushort*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8); }
+inline long ld_u32_le(device const uchar* p, long at) { if ((at & 3) == 0) { return long(*(device const uint*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8) | (long(p[at + 2]) << 16) | (long(p[at + 3]) << 24); }
+inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_u32_le(p, at)))); }
+inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
+inline long f_nib(device const uchar* d, long at, long k) {
+    long b = ld_u8(d, (at + (k / long(2))));
+    return (((k % long(2)) == long(0)) ? (b & long(15)) : (b >> long(4)));
+}
+inline float f_dot(device const uchar* d, long m_cols, long m_rows, long r, device const float* x, long x_len) {
+    float acc = 0.0f;
+    for (long c = long(0); c < m_cols; c++) {
+        long q = (f_nib(d, ((r * m_cols) / long(2)), c) - long(8));
+        acc = fma(float(q), x[c], acc);
+    }
+    return acc;
+}
+inline float f_clamp_exp(float v) {
+    return ((v > 0.0f) ? (1.0f / ((1.0f + v) + ((v * v) / 2.0f))) : ((1.0f - v) + ((v * v) / 2.0f)));
+}
+inline float f_silu1(float v) {
+    if ((v < (-8.0f))) {
+        return 0.0f;
+    }
+    return (v / ((1.0f + (max((0.0f - v), (-60.0f)) * 0.0f)) + f_clamp_exp(v)));
+}
+kernel void mv_row0(device float* _out [[buffer(0)]], device const float* x [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_cols [[buffer(3)]], constant long& m_rows [[buffer(4)]], constant long& x_len [[buffer(5)]], constant long& _n [[buffer(6)]], uint _g [[thread_position_in_grid]]) {
+    long i = long(_g);
+    if (i >= _n) { return; }
+    float g = f_dot(d, m_cols, m_rows, i, x, x_len);
+    if ((g == 0.0f)) {
+        _out[i] = 0.0f;
+        return;
+    }
+    _out[i] = (f_silu1(g) * g);
+}
+// arg out _out float
+// arg in x float
+// arg bytes d u8
+// arg scalar m_cols int
+// arg scalar m_rows int
+// arg len x int
