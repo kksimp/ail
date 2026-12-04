@@ -1,0 +1,28 @@
+mv_row0: offloaded
+#pragma METAL fp contract(off)
+#include <metal_stdlib>
+using namespace metal;
+inline long ld_u8(device const uchar* p, long at) { return long(p[at]); }
+inline long ld_u16_le(device const uchar* p, long at) { if ((at & 1) == 0) { return long(*(device const ushort*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8); }
+inline long ld_u32_le(device const uchar* p, long at) { if ((at & 3) == 0) { return long(*(device const uint*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8) | (long(p[at + 2]) << 16) | (long(p[at + 3]) << 24); }
+inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_u32_le(p, at)))); }
+inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
+kernel void mv_row0(device long* _out [[buffer(0)]], device const long* x [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_words [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
+    long which = long(_g);
+    if (which >= _n) { return; }
+    int s = int(long(0));
+    long at = ((long(4) * which) * m_words);
+    for (long w = long(0); w < m_words; w++) {
+        uint v = uint(ld_u32_le(d, at));
+        for (long k = long(0); k < long(8); k++) {
+            uint q = ((v >> uint((long(4) * k))) & uint(15));
+            s += ((int(q) - int(8)) * int(x[((long(8) * w) + k)]));
+        }
+        at += long(4);
+    }
+    _out[which] = long(s);
+}
+// arg out _out int
+// arg in x int
+// arg bytes d u8
+// arg scalar m_words int
