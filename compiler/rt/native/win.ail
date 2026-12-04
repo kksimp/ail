@@ -1087,18 +1087,96 @@ P_TID := 3072
 P_NEWT := 3584
 
 ## Sleep while the 32-bit word at `a` is `v`, at most `ms` milliseconds (`-1`: no limit), with
-## `WaitOnAddress` (Windows 8 and later), woken by `futex_wake`'s `WakeByAddress*` (#2196: polling
-## with `Sleep(1)` woke a `par` worker 1 to 16 ms late). An unlimited wait still returns every
+## `WaitOnAddress` (Windows 8 and later), woken by `win_wake` (#2196: polling with `Sleep(1)`
+## woke a `par` worker 1 to 16 ms late). An unlimited wait still returns every
 ## `WIN_WAIT_CAP_MS`, so a store that no wake follows costs a delay, never a hang; the callers
-## look at the word again, as after any futex wait.
+## look at the word again, as after any futex wait. Without the call, the old polling.
 fn win_wait(a int, v int, ms int)
+    f := win_sync(0)
+    if f == 0
+        win_poll(a, v, ms)
+        return
     cmp := win_tmp()
     store64(cmp, v.bit_and(4294967295))
     t := if ms >= 0 and ms < WIN_WAIT_CAP_MS then ms else WIN_WAIT_CAP_MS
-    import_call("WaitOnAddress", a, cmp, 4, t)
+    win_sync_call(f, a, cmp, 4, t)
 
 ## The longest one `WaitOnAddress` sleeps (`win_wait`).
 WIN_WAIT_CAP_MS := 50
+
+## Wake one (`n` 1) or every waiter of `win_wait` on the word at `a`.
+fn win_wake(a int, n int)
+    f := win_sync(if n > 1 then 2 else 1)
+    if f != 0
+        win_sync_call(f, a, 0, 0, 0)
+
+## Sleep while the low 32 bits of `*a` equal those of `v`, polling.
+fn win_poll(a int, v int, ms int)
+    want := v.bit_and(4294967295)
+    start := if ms >= 0 then win_tick() else 0
+    mut spins := 0
+    while atomic_load(a).bit_and(4294967295) == want
+        if ms >= 0 and win_tick() - start >= ms
+            return
+        spins += 1
+        if spins < 64
+            import_call("SwitchToThread", 0, 0, 0, 0)
+        else
+            import_call("Sleep", 1, 0, 0, 0)
+
+## This thread's cells for `WaitOnAddress` (0), `WakeByAddressSingle` (1) and
+## `WakeByAddressAll` (2), after the call frame at `OS_VFRAME` (27 words; the
+## vDSO clock that also uses it is Linux only). Each is 0 until looked up, 1 when
+## missing.
+OS_WSYNC := 65352
+
+## The address of sync call `k`, or 0 when Windows has none. The calls are found
+## with `GetProcAddress` rather than imported: an executable linked by a seed whose
+## PE writer names only kernel32 for them would not start (0xC0000139, #2196).
+fn win_sync(k int) int
+    cells := os_scratch(OS_WSYNC)
+    mut f := load64(cells + 8 * k)
+    if f == 0
+        name := os_scratch(OS_WIN_T + 128)
+        win_cname(name, "api-ms-win-core-synch-l1-2-0.dll")
+        h := import_call("LoadLibraryA", name, 0, 0, 0)
+        for i in 0..3
+            mut g := 1
+            if h != 0
+                win_cname(name, win_sync_name(i))
+                g = import_call("GetProcAddress", h, name, 0, 0)
+                if g == 0
+                    g = 1
+            store64(cells + 8 * i, g)
+        f = load64(cells + 8 * k)
+    if f == 1 then 0 else f
+
+fn win_sync_name(k int) str
+    if k == 0
+        return "WaitOnAddress"
+    if k == 1
+        return "WakeByAddressSingle"
+    "WakeByAddressAll"
+
+## Write `s` at `buf` as a NUL-terminated C string.
+fn win_cname(buf int, s str)
+    a := str_addr(s)
+    n := load64(a)
+    copy_bytes(buf, a + 16, n)
+    store8(buf + n, 0)
+
+## Call the Win64 function at `f` with four integer arguments.
+fn win_sync_call(f int, a int, b int, c int, d int) int
+    fr := os_scratch(OS_VFRAME)
+    store64(fr, f)
+    store64(fr + 8 * FW_INT, a)
+    store64(fr + 8 * (FW_INT + 1), b)
+    store64(fr + 8 * (FW_INT + 2), c)
+    store64(fr + 8 * (FW_INT + 3), d)
+    store64(fr + 8 * FW_AL, 0)
+    store64(fr + 8 * FW_NST, 0)
+    ffi_ccall_win(fr)
+    load64(fr + 8 * FW_RI)
 
 ## Eight words of out-parameter room for this thread's Win32 calls: its own
 ## block of the pool once there are threads, the shared scratch before.
