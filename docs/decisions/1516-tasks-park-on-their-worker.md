@@ -89,13 +89,29 @@ The coordinator's conditions:
 6. **Listen backlog 4096.** `net.listen` asked for a backlog of 128; a burst of connections overflowed it and each
    dropped SYN waited a second to retry. It asks for 4096, which the kernel caps (`somaxconn`).
 
-Known limits: no migration (above); file-watch and signal waits poll in 100 ms slices and keep their thread; Windows
-does not park (slice E).
+7. **Locks held across a wait.** TLS's and HTTP/2's write locks and a child's input lock may be held across a
+   network or child wait. While a task holds one it keeps its worker (`park_hold`): parked, it could resume only on
+   that worker, and a task run there meanwhile that waits for the same lock would hold the worker for good (the gate
+   found this in `net_h2_mux`). Waiting for those write locks, for another task's dial to the same origin, for a
+   signal or (macOS) a file-watch event parks on the word instead of sleeping in slices.
+
+Known limits: no migration (above); a file watch on Linux keeps its thread in 100 ms slices; Windows does not park
+(slice E).
 
 `tools/native-net/park/run.sh 10000` (x86-64 Linux container, 4 cores, one task per connection, a Python asyncio
 client on the same machine; parking off is the behaviour before slice B):
 
-TABLE
+| Row | Parking off (`AIL_PARK=0`) | Parking on (default) |
+|---|---|---|
+| 10,000 keep-alive connections, one request each a second for 10 s | 630 of 100,000 answered (64 workers held) | all 100,000; p50 0.31 ms, p99 18.8 ms; 175 MB RSS, 17.8 KB per connection |
+| 64 clients in a loop for 5 s, no slowloris | 25,300 requests/s, p99 3.6 ms | 35,200 requests/s, p99 3.2 ms |
+| The same beside 1,000 slowloris clients | 0 answered | 34,700 requests/s, p99 3.5 ms |
+| 5,000 requests proxied to an upstream that answers after 1 s | 0 answered | all done in 1.18 s (p50 1.13 s); 5.4 s with the old backlog of 128 |
+
+Park and resume (`tools/native-net/park/cost.ail`, one worker, 1,000 tasks sleeping 1 ms 100 times, 9 frames deep):
+0.45 µs of CPU per park and resume. Parallel programs that never park are unchanged: medians of 15 interleaved runs
+of `tools/perfbench/parallel` and `pool` with parking on and off differ by -2.8% to +2.4%, within run-to-run noise
+(parsum 129 and 127 ms, autopar 129 and 131 ms, mandelbrot 47 and 48 ms, spawn 946 and 961 ms).
 
 Rejected for slice B:
 

@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 N=${1:-10000}
-ulimit -n $((2 * N + 1000)) 2>/dev/null || { echo "need ulimit -n >= $((2 * N + 1000))"; exit 1; }
+ulimit -n $((N + N / 2 + 1000)) 2>/dev/null || { echo "need ulimit -n >= $((N + N / 2 + 1000))"; exit 1; }
 dir=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$dir"' EXIT
 ./ail build tools/native-net/park/server.ail -o "$dir/server"
@@ -21,3 +21,7 @@ for mode in 0 1; do
     python3 "$client" "$port" "$pid" proxy $((N / 2)) || echo "row proxy failed"
     kill "$pid"; wait "$pid" 2>/dev/null || true
 done
+echo "== park and resume cost (AIL_THREADS=1, 1000 tasks x 100 sleeps of 1 ms, 9 frames deep)"
+./ail build tools/native-net/park/cost.ail -o "$dir/cost"
+TIMEFORMAT="cpu user %U sys %S wall %R (divide by 100000 parks)"
+time AIL_THREADS=1 "$dir/cost" 1000 100
