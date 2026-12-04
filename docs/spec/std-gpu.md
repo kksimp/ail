@@ -928,3 +928,40 @@ fn main()
     ys := [scale(xs, 0.5, i) par for i in 0..8192]
     print(ys[3])
 ```
+
+**std.gpu.61** — *(experimental)* MSL kernels on Vulkan. On a Vulkan device `dev.library(source)` and `dev.pipeline(source,
+entry)` translate std.gpu's Metal Shading Language into SPIR-V 1.5 (`std.gpu.msl`), so the kernels of `quant`, `kquant`,
+`decode`, `layer` and `token` run there with the jobs, buffers and constants they have on Metal. The subset is what those
+modules use: the preprocessor (`#define` with parameters and `##`, `#if`, `#ifdef`, `__METAL_VERSION__` 300), C99
+statements, `static inline` functions (every call is inlined), structs, `typedef`, one-level templates, default
+parameters, scalar and vector types to 4 lanes (`half`, `packed_*`), `as_type`, pointer casts between buffer views,
+`threadgroup` arrays, barriers, the `metal_stdlib` math the modules call, and SIMD-group sums, maxima, minima, shuffles and
+broadcasts over 32 lanes. Anything else (`simdgroup_matrix` types, for one) is a `GpuError` starting `std.gpu.61` that
+names the construct and kernel; `pipeline` reports it. Device pointers are buffer device addresses
+(`bufferDeviceAddress`), so the device needs Vulkan 1.2 with that feature, and `shaderFloat16`, `shaderInt8` and 8- and
+16-bit storage where a kernel uses them. A kernel with SIMD-group operations needs subgroups of 32 or 64 lanes, required
+through `subgroupSizeControl` where the device offers it; elsewhere its pipeline fails with `std.gpu.61`. A kernel with
+barriers or SIMD-group operations runs whole threadgroups: a job's `n` must be a multiple of its `tg` (64 when `tg` is 0).
+Results follow Vulkan's precision, not Metal's: division and `sqrt` are within the ULPs Vulkan allows, and `fma` is a
+fused multiply-add. `dev.msl()` is true where translated kernels run and `dev.msl_simd()` where those with SIMD-group
+operations do; both are true on Metal and false on CUDA. *(ADR 1501)*
+
+```ail rules=std.gpu.61 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open()?
+    if not dev.msl()
+        print("no MSL kernels here")
+        return
+    src := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void twice(device float *x [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ x[i] = x[i] * 2.0f; }",
+    ].join("\n")
+    p := dev.pipeline(src, "twice")?
+    x := dev.buffer(16)?
+    x.write_f32([1.0, 2.0, 3.0, 4.0])
+    dev.run_all([gpu.Job(p: p, bufs: [x], consts: [], n: 4)])?
+    print(x.read_f32(4))
+```
