@@ -11,7 +11,9 @@ import re, sys
 out, name, body = [], None, []
 def flush():
     if name and body:
-        out.append("namespace k_%s {\n%s\n}" % (name, "\n".join(body)))
+        base = re.sub(r"\d+$", "", name)  # main_irow0 -> main_irow, so adding a kernel keeps the names
+        text = "\n".join(body).replace("kernel void %s(" % name, "kernel void %s(" % base)
+        out.append("namespace k_%s {\n%s\n}" % (base, text))
 for line in open(sys.argv[1]):
     line = line.rstrip("\n")
     m = re.match(r"^(\w+): offloaded$", line)
