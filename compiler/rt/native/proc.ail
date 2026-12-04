@@ -725,6 +725,8 @@ fn chan_source_send(ch int, s int)
     p := s
     n := load64(p)
     lock(ps + PS_INLOCK)
+    # `ps_round` below must not park while the lock is held (park_hold).
+    park_hold(1)
     mut off := 0
     while off < n
         fd := load64(ps + PS_IN)
@@ -746,6 +748,7 @@ fn chan_source_send(ch int, s int)
         elif w != -4
             os_close(fd)
             store64(ps + PS_IN, -1)
+    park_hold(-1)
     unlock(ps + PS_INLOCK)
 
 ## `c.stdin.close()`: end the child's input.

@@ -47,6 +47,8 @@ PW_IO := 352
 PW_FDS := 360
 PW_NFDS := 368
 PW_SCR := 376
+## How many runtime write locks (`park_hold`) the running task holds; it parks only at 0.
+PW_HOLD := 440
 PW_SZ := 448
 ## After the workers' parts (`PW_SZ * MAXW`): how many workers wait in their readiness set.
 PK_IDLE := 28672
@@ -256,7 +258,20 @@ fn park_here() int
     rec := load64(p + P_CUR + 8 * k)
     if rec == 0 or load64(w + PW_REC) != rec or load64(p + P_HELD + 8 * (k + 1)) != 0
         return 0
+    if load64(w + PW_HOLD) != 0
+        return 0
     w
+
+## A runtime lock that a task may hold across a network or child wait (TLS's and HTTP/2's
+## write locks, a child's input lock) is taken (`d` 1) or let go (-1). While one is held the task keeps its worker:
+## parked, it could resume only on this worker, and a task run here meanwhile that waits
+## for the same lock would hold the worker forever.
+fn park_hold(d int)
+    k := worker_index()
+    pb := load64(global(PARK_SLOT))
+    if k >= 0 and pb > PARK_OFF
+        w := pb + PW_SZ * k
+        store64(w + PW_HOLD, load64(w + PW_HOLD) + d)
 
 ## Park the running task of worker part `w`: in a sleep until `due` (`time_mono_ns`) when
 ## `a` and `pf` are 0; on the word `a` while it holds `v`; on the `nfd` pollfds at `pf`;
