@@ -139,7 +139,10 @@ expect "acme not for others" "subject=CN *= *a$" "$base" -servername a.test
 expect "ocsp stapled" "OCSP Response Status: successful" "$base" -servername a.test -status
 expect "ocsp stapled 1.2" "OCSP Response Status: successful" "$base" -servername a.test -status -tls1_2
 expect "ocsp only when asked" "subject=CN *= *a$" "$base" -servername a.test
-expect "ocsp not for other pairs" "OCSP response: no response sent" "$base" -servername x.b.test -status
+out=$(talk "$base" -servername x.b.test -status)
+echo "$out" | grep -q "sni=x.b.test" || fail "ocsp not for other pairs" "$out"
+if echo "$out" | grep -q "OCSP Response Status"; then fail "ocsp not for other pairs" "$out"; fi
+echo "ok   ocsp not for other pairs"
 if command -v curl > /dev/null; then
   out=$(curl -sS --max-time 10 --cacert "$tmp/ca.pem" --tls-max 1.2 "https://localhost:$base/" 2>&1 || true)
   echo "$out" | grep -q "tls=1.2" || fail "curl --tls-max 1.2" "$out"
