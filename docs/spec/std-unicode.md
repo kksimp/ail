@@ -125,15 +125,16 @@ fn main()
 
 ## General category
 
-**std.unicode.20** — `category(c char) str` is the General_Category of `c` in `UnicodeData.txt`: two letters,
+**std.unicode.20** — `category(c char) str` is the two-letter General_Category of `c` in `UnicodeData.txt`,
+`"Cn"` if unassigned. The values are the categories of UAX #44 that a `char` can have:
 `"Lu"`, `"Ll"`, `"Lt"`, `"Lm"`, `"Lo"`, `"Mn"`, `"Mc"`, `"Me"`, `"Nd"`, `"Nl"`, `"No"`, `"Pc"`, `"Pd"`, `"Ps"`,
-`"Pe"`, `"Pi"`, `"Pf"`, `"Po"`, `"Sm"`, `"Sc"`, `"Sk"`, `"So"`, `"Zs"`, `"Zl"`, `"Zp"`, `"Cc"`, `"Cf"`, `"Co"`, or
-`"Cn"` for a code point the version leaves unassigned. *(ADR 1497)*
+`"Pe"`, `"Pi"`, `"Pf"`, `"Po"`, `"Sm"`, `"Sc"`, `"Sk"`, `"So"`, `"Zs"`, `"Zl"`, `"Zp"`, `"Cc"`, `"Cf"`, `"Co"` and
+`"Cn"`. *(ADR 1497)*
 
 **std.unicode.21** — `is_letter(c)`, `is_mark(c)`, `is_number(c)`, `is_punct(c)` and `is_symbol(c)` are true when
-the category of `c` starts with `L`, `M`, `N`, `P` or `S`: the classes `\p{L}`, `\p{M}`, `\p{N}`, `\p{P}` and
-`\p{S}` of regular expressions. `c.is_alpha()` is the Alphabetic property, which also holds some marks and `Nl`
-numbers, and `c.is_digit()` is ASCII only; `is_number` holds `٣`, `²`, `½` and `①`. *(ADR 1497)*
+the category of `c` starts with `L`, `M`, `N`, `P` or `S`. They match the classes `\p{L}`, `\p{M}`, `\p{N}`, `\p{P}` and
+`\p{S}` of regular expressions; `c.is_alpha()` is the Alphabetic property, which also holds some marks and `Nl`
+numbers, `c.is_digit()` is ASCII only, and `is_number` holds `٣`, `²`, `½` and `①`. *(ADR 1497)*
 
 ```ail rules=std.unicode.20,std.unicode.21
 fn main()
