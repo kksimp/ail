@@ -21,8 +21,8 @@ process, once a token, on text that is unfinished by construction.
 - **Where.** A module of the compiler, `compiler/guide/`, used by another package as a path dependency on the compiler
   directory: `dep ailc path DIR/compiler caps fs,env,proc,clock,random` in its `ail.pkg`, then `use ailc.guide`. ail-llm
   already clones the pinned AIL commit (`.ail-src`), so nothing new is fetched. `guide` is the one compiler module whose
-  public names are a stable API: `guide.new()`, `Guide.follow(text) Follow`, `Guide.viable(text) bool` and the fields of
-  `Follow`. Other compiler modules stay internal and may change in any commit.
+  public names are a stable API: `guide.new()`, `Guide.follow(text) Follow`, `Guide.viable(text) bool`,
+  `Guide.check_prefix`, `Guide.names`, `Guide.expected` and the fields of their answers. Other compiler modules stay internal and may change in any commit.
 - **Level 1: the lexer and the grammar.** The answer comes from the compiler's own lexer (`syntax.lex`) and an Earley
   recogniser built at start from `docs/spec/grammar.ebnf` (copied into `compiler/guide/grammar_text.ail` by
   `tools/guide/gen-grammar.py`; the docs gate runs it with `--check`). `tools/check-grammar.py` proves that the grammar
@@ -58,11 +58,17 @@ process, once a token, on text that is unfinished by construction.
   built-ins. Each entry has a kind and a type or signature, and every entry starts with the unfinished name at the end.
   The facts are the checker's own, the ones `ail api --locals` and `--type` read (`check.analyze`). The guide closes the
   text as the prefix verdict does, with the statement at the end replaced by a probe binding, `guide_probe_value :=
-  RECEIVER`, whose type is the receiver's. Built-in methods come from `docs/design/builtin-methods.txt`, which
+  RECEIVER`, whose type is the receiver's. The methods of the concurrency handles are those `compiler/check/conc.ail` types;
+  the methods of a std type (`file.Reader`) are its module's. Built-in methods come from `docs/design/builtin-methods.txt`, which
   `check-method-table.py` keeps in step with the checker; `gen-grammar.py` copies it into `methods_text.ail`. **Names
-  rank; they never forbid.** A name the text declares further down is missing, and so are the methods of the
-  concurrency handles and of a few natively implemented std types, so a runner uses the list to rank or repair, and
+  rank; they never forbid.** A name the text declares further down is missing, so a runner uses the list to rank or repair, and
   only `follow` to mask.
+- **The expected type (level 4).** `Guide.expected(text, std) Expected` gives the type the value at the end of the
+  text must have and what in scope fits it, best first: the checker's answer for a `uhwhatnow?` hole (expr.hole.3, ADR
+  0868) put where the next value goes, with the brackets the last statement leaves open closed after it. After `p.` the
+  hole stands where the path starts and only the fits that start with it are kept (`p.name`, `p.area()`). A place that
+  takes any type (`x := `) is unknown, as is one where no value may start. A runner uses it to rank the names of
+  `names` and to pick an argument, never to mask.
 
 ## Measured
 
@@ -87,6 +93,11 @@ error).
 Names: at every `x.m` and call `f(` of the 300 corpus programs (17,431 places), the checker could see the place in
 15,389 (88%; the rest are receivers broken over lines or unfinished statements), and the name written there was listed
 in 15,180 of those (98.6%). About 2.3 ms a call, so a runner asks once per name position, not per token.
+
+Expected type: at every call argument and `return` value of the 300 corpus programs that starts with a name (7,519
+places), the checker named the type in 3,959 (53%; the rest take any type, such as a generic parameter, or a
+receiver the checker does not see yet). The name written there was the first fit in 2,040 of those (52%) and among the
+eight shown in 2,620 (66%). About 2.4 ms a call.
 
 Soundness: every prefix of every file `tools/check-grammar.py` checks (3,384 files, 4.98 million prefixes), cut at each line
 start, line end and word boundary, is never `dead`; every character prefix of the three programs above is never `dead`.
