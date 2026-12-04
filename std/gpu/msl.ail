@@ -120,7 +120,30 @@ fn clean_lines(src str) List[str]
     t.split("\n")
 
 PUNCT3 := ["<<=", ">>=", "..."]
-PUNCT2 := ["==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "->", "::", "##"]
+
+PUNCT2 := [
+    "==",
+    "!=",
+    "<=",
+    ">=",
+    "&&",
+    "||",
+    "++",
+    "--",
+    "+=",
+    "-=",
+    "*=",
+    "/=",
+    "%=",
+    "&=",
+    "|=",
+    "^=",
+    "<<",
+    ">>",
+    "->",
+    "::",
+    "##",
+]
 
 ## The tokens of one line from byte `at`.
 fn lex(line str, at int) List[Tok]
@@ -175,8 +198,19 @@ fn lex(line str, at int) List[Tok]
 
 ## Runs the preprocessor over `src`: the tokens of the program, with `__METAL_VERSION__` defined.
 fn preprocess(src str) Pp ! MslError
-    mut pp := Pp(macros: Map[str, Macro](), out: [], pending: [], conds: [], nocontract: false, why: "")
-    pp.macros["__METAL_VERSION__"] = Macro(params: [], fnlike: false, body: [Tok(k: TK_NUM, s: "300")])
+    mut pp := Pp(
+        macros: Map[str, Macro](),
+        out: [],
+        pending: [],
+        conds: [],
+        nocontract: false,
+        why: "",
+    )
+    pp.macros["__METAL_VERSION__"] = Macro(
+        params: [],
+        fnlike: false,
+        body: [Tok(k: TK_NUM, s: "300")],
+    )
     for line in clean_lines(src)
         b := line.to_bytes()
         mut i := 0
@@ -396,7 +430,8 @@ fn Pp.substitute(mut self, mac Macro, args List[List[Tok]]) List[Tok]
         t := mac.body[k]
         idx := if t.k == TK_ID then mac.params.index_of(t.s) else none
         if p := idx
-            pasted := (k > 0 and mac.body[k - 1].k == TK_PASTE) or (k + 1 < n and mac.body[k + 1].k == TK_PASTE)
+            pasted := (k > 0 and mac.body[k - 1].k == TK_PASTE)
+                or (k + 1 < n and mac.body[k + 1].k == TK_PASTE)
             if pasted
                 if args[p].len() == 0
                     raw.push(Tok(k: TK_OTHER, s: ""))
@@ -477,7 +512,18 @@ fn Ev.ternary(mut self) int
         return if c != 0 then a else b
     c
 
-PP_OPS := [["||"], ["&&"], ["|"], ["^"], ["&"], ["==", "!="], ["<", ">", "<=", ">="], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]]
+PP_OPS := [
+    ["||"],
+    ["&&"],
+    ["|"],
+    ["^"],
+    ["&"],
+    ["==", "!="],
+    ["<", ">", "<=", ">="],
+    ["<<", ">>"],
+    ["+", "-"],
+    ["*", "/", "%"],
+]
 
 fn Ev.binary(mut self, level int) int
     if level >= PP_OPS.len()
@@ -540,7 +586,7 @@ fn Ev.unary(mut self) int
     0
 
 ## The value of an integer literal and its suffix kind: 0 `int`, 1 `uint`, 2 `long`, 3 `ulong`.
-fn parse_int(s str) (int, int)?
+fn parse_int(s str)(int, int)?
     b := s.to_bytes()
     mut i := 0
     mut base := 10
@@ -554,7 +600,9 @@ fn parse_int(s str) (int, int)?
     mut some := false
     while i < b.len()
         c := byte(b, i)
-        d := if is_digit(c) then c - 48 elif c >= 97 and c <= 102 then c - 87 elif c >= 65 and c <= 70 then c - 55 else 99
+        d := if is_digit(c) then c - 48 elif c >= 97
+            and c <= 102 then c - 87 elif c >= 65
+            and c <= 70 then c - 55 else 99
         if d >= base
             break
         v = v.wrapping_mul(base).wrapping_add(d)
@@ -659,8 +707,34 @@ struct P
     tnames List[str]
     why str
 
-QUALS := ["const", "constant", "device", "threadgroup", "thread", "static", "inline", "volatile", "constexpr", "metal"]
-SCALARS := ["bool", "char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "half", "float", "void", "size_t"]
+QUALS := [
+    "const",
+    "constant",
+    "device",
+    "threadgroup",
+    "thread",
+    "static",
+    "inline",
+    "volatile",
+    "constexpr",
+    "metal",
+]
+
+SCALARS := [
+    "bool",
+    "char",
+    "uchar",
+    "short",
+    "ushort",
+    "int",
+    "uint",
+    "long",
+    "ulong",
+    "half",
+    "float",
+    "void",
+    "size_t",
+]
 
 ## True for a built-in type name: a scalar or a vector of one (`float4`).
 fn builtin_type(s0 str) bool
@@ -671,7 +745,9 @@ fn builtin_type(s0 str) bool
     if n < 2
         return false
     last := s.slice(n - 1)
-    (last == "2" or last == "3" or last == "4") and SCALARS.contains(s.slice(0, n - 1)) and s.slice(0, n - 1) != "void"
+    (last == "2" or last == "3" or last == "4") and SCALARS.contains(
+        s.slice(0, n - 1),
+    ) and s.slice(0, n - 1) != "void"
 
 fn P.fail(mut self, why str) int
     if self.why.is_empty()
@@ -706,7 +782,10 @@ fn P.node(mut self, n Node) int
     self.nodes.len() - 1
 
 fn P.is_type_name(self, s str) bool
-    builtin_type(s) or self.structs.contains(s) or self.tnames.contains(s) or self.aliases.contains(s)
+    builtin_type(s)
+        or self.structs.contains(s)
+        or self.tnames.contains(s)
+        or self.aliases.contains(s)
 
 ## True where a declaration starts: a qualifier, or a type name followed by a name, `*` or `&`.
 fn P.at_decl(self) bool
@@ -749,7 +828,10 @@ fn P.type_spec(mut self) int
         return self.fail("expected a type")
     mut depth := 0
     mut is_ref := 0
-    while self.peek() == "*" or self.peek() == "&" or self.peek() == "const" or self.peek() == "restrict"
+    while self.peek() == "*"
+        or self.peek() == "&"
+        or self.peek() == "const"
+        or self.peek() == "restrict"
         if self.peek() == "*"
             depth += 1
         elif self.peek() == "&"
@@ -833,7 +915,13 @@ fn P.fn_def(mut self, tps List[str])
                 while self.at < self.toks.len() and self.peek() != "]"
                     self.at += 1
                 self.at += 1
-                self.nodes[ty] = Node(k: N_TYPE, s: self.nodes[ty].s, a: self.nodes[ty].a + 1, b: self.nodes[ty].b, c: 0)
+                self.nodes[ty] = Node(
+                    k: N_TYPE,
+                    s: self.nodes[ty].s,
+                    a: self.nodes[ty].a + 1,
+                    b: self.nodes[ty].b,
+                    c: 0,
+                )
             if not ty_arr
                 self.at += 2
                 attr = self.peek()
@@ -1162,7 +1250,16 @@ fn P.primary(mut self) int
 
 ## Parses the preprocessed tokens of a library.
 fn parse(toks List[Tok]) P ! MslError
-    mut p := P(toks: toks, at: 0, nodes: [], fns: Map[str, List[FnDef]](), structs: Map[str, StructDef](), aliases: Map[str, int](), tnames: [], why: "")
+    mut p := P(
+        toks: toks,
+        at: 0,
+        nodes: [],
+        fns: Map[str, List[FnDef]](),
+        structs: Map[str, StructDef](),
+        aliases: Map[str, int](),
+        tnames: [],
+        why: "",
+    )
     p.program()
     if not p.why.is_empty()
         return MslError(why: p.why)
@@ -1419,7 +1516,10 @@ fn Lw.base_type(mut self, name str) int
     vname := if packed then name.slice(7) else name
     mut s := vname
     last := if vname.len() > 1 then vname.slice(vname.len() - 1) else ""
-    if (last == "2" or last == "3" or last == "4") and SCALARS.contains(vname.slice(0, vname.len() - 1))
+    if (last == "2" or last == "3" or last == "4") and SCALARS.contains(vname.slice(
+        0,
+        vname.len() - 1,
+    ))
         lanes = last.to_int() else 1
         s = vname.slice(0, vname.len() - 1)
     el := match s
@@ -1721,7 +1821,10 @@ fn Lw.cint_like(mut self, t int, v int) int
         self.consts[key] = c
         return c
     if x.k == TY_FLOAT
-        return self.cfloat_bits(t, if x.bits == 16 then f16_bits(v.to_float()) else f32_bits(v.to_float()))
+        return self.cfloat_bits(
+            t,
+            if x.bits == 16 then f16_bits(v.to_float()) else f32_bits(v.to_float()),
+        )
     if x.k == TY_BOOL
         return self.cbool(v != 0)
     self.cint(t, v)
@@ -1914,7 +2017,22 @@ fn Lw.pure(self, i int) bool
         return true
     false
 
-PURE_CALLS := ["min", "max", "fmin", "fmax", "abs", "fabs", "clamp", "fma", "select", "float", "int", "uint", "floor", "ceil"]
+PURE_CALLS := [
+    "min",
+    "max",
+    "fmin",
+    "fmax",
+    "abs",
+    "fabs",
+    "clamp",
+    "fma",
+    "select",
+    "float",
+    "int",
+    "uint",
+    "floor",
+    "ceil",
+]
 
 fn Lw.expr(mut self, i int) Val
     if not self.why.is_empty()
@@ -1978,7 +2096,8 @@ fn Lw.expr_type_hint(mut self, i int) int
     if n.k == E_ID
         s := self.lookup(n.s) else return 0
         if s.k == SY_LV
-            return if self.tys[self.lvs[s.lv].ty].k == TY_VEC and self.lvs[s.lv].k != LV_PTR then 1 else 0
+            return if self.tys[self.lvs[s.lv].ty].k == TY_VEC
+                and self.lvs[s.lv].k != LV_PTR then 1 else 0
         if s.k == SY_VAL
             return if self.tys[s.val.ty].k == TY_VEC then 1 else 0
         return 0
@@ -1989,7 +2108,12 @@ fn Lw.expr_type_hint(mut self, i int) int
 ## True when `.name` on this expression is a vector swizzle of a value that is not an lvalue.
 fn Lw.is_vec_expr(mut self, i int) bool
     n := self.p.nodes[i]
-    if n.k == E_CALL or n.k == E_CTOR or n.k == E_BIN or n.k == E_ASTYPE or n.k == E_CAST or n.k == E_TERN
+    if n.k == E_CALL
+        or n.k == E_CTOR
+        or n.k == E_BIN
+        or n.k == E_ASTYPE
+        or n.k == E_CAST
+        or n.k == E_TERN
         return true
     if n.k == E_ID
         s := self.lookup(n.s) else return false
@@ -2022,7 +2146,8 @@ fn Lw.literal(mut self, s str) Val
     b := s.to_bytes()
     last := byte(b, b.len() - 1)
     is_hex := s.starts_with("0x") or s.starts_with("0X")
-    is_float := not is_hex and (s.contains(".") or s.contains("e") or s.contains("E") or last == 102 or last == 70 or last == 104 or last == 72)
+    is_float := not is_hex
+        and (s.contains(".") or s.contains("e") or s.contains("E") or last == 102 or last == 70 or last == 104 or last == 72)
     if is_float
         mut t := s
         half := last == 104 or last == 72
@@ -2059,7 +2184,16 @@ fn Lw.name_value(mut self, name str) Val
         l := self.lvs[s.lv]
         if self.tys[l.ty].k == TY_ARR and l.k == LV_PTR
             # an array names a pointer to its first element
-            return Val(id: self.cint(self.i32(), 0), ty: self.t_ptr(self.tys[l.ty].el, if l.sc == SC_WORKGROUP then SP_GROUP else SP_THREAD), base: l.id, bsc: l.sc, bty: l.ty)
+            return Val(
+                id: self.cint(self.i32(), 0),
+                ty: self.t_ptr(
+                    self.tys[l.ty].el,
+                    if l.sc == SC_WORKGROUP then SP_GROUP else SP_THREAD,
+                ),
+                base: l.id,
+                bsc: l.sc,
+                bty: l.ty,
+            )
         return self.load(s.lv)
     f := self.f32()
     match name
@@ -2105,9 +2239,19 @@ fn Lw.lvalue(mut self, i int) int
                 return self.lv(Lv(k: LV_PTR, id: p, sc: bl.sc, ty: el))
             if comps.len() == 1 and bl.k == LV_PHYS
                 el := bt.el
-                a := self.r(128, self.u64(), [bl.id, self.cint(self.u64(), comps[0] * self.size_of(el))])
+                a := self.r(128, self.u64(), [bl.id, self.cint(
+                    self.u64(),
+                    comps[0] * self.size_of(el),
+                )])
                 return self.lv(Lv(k: LV_PHYS, id: a, sc: SC_PHYS, ty: el))
-            return self.lv(Lv(k: LV_SWZ, id: 0, sc: 0, ty: self.t_vec(bt.el, comps.len()), comps: comps, inner: base))
+            return self.lv(Lv(
+                k: LV_SWZ,
+                id: 0,
+                sc: 0,
+                ty: self.t_vec(bt.el, comps.len()),
+                comps: comps,
+                inner: base,
+            ))
         if bt.k == TY_STRUCT and bl.k == LV_PTR
             def := self.p.structs.get(bt.name) else
                 self.fail("no struct `{bt.name}`")
@@ -2146,8 +2290,14 @@ fn Lw.index_lv(mut self, a int, b int) int
                 p := self.chain(l.sc, el, l.id, [ix.id])
                 return self.lv(Lv(k: LV_PTR, id: p, sc: l.sc, ty: el))
             if l.k == LV_PHYS
-                off := self.r(132, self.i64(), [self.convert(ix, self.i64()).id, self.cint(self.i64(), self.size_of(el))])
-                addr := self.r(128, self.u64(), [l.id, self.convert(Val(id: off, ty: self.i64()), self.u64()).id])
+                off := self.r(132, self.i64(), [
+                    self.convert(ix, self.i64()).id,
+                    self.cint(self.i64(), self.size_of(el)),
+                ])
+                addr := self.r(128, self.u64(), [
+                    l.id,
+                    self.convert(Val(id: off, ty: self.i64()), self.u64()).id,
+                ])
                 return self.lv(Lv(k: LV_PHYS, id: addr, sc: SC_PHYS, ty: el))
             self.fail("an element of a vector that is not a variable")
             return arr_lv
@@ -2222,7 +2372,10 @@ fn Lw.unary(mut self, op str, a int) Val
     if op == "&"
         return self.address_of(a)
     if op == "*"
-        return self.load(self.deref(self.expr(a), Val(id: self.cint(self.i32(), 0), ty: self.i32())))
+        return self.load(self.deref(self.expr(a), Val(
+            id: self.cint(self.i32(), 0),
+            ty: self.i32(),
+        )))
     if op == "++" or op == "--"
         li := self.lvalue(a)
         nv := self.step(self.load(li), op == "++")
@@ -2234,7 +2387,14 @@ fn Lw.unary(mut self, op str, a int) Val
         return Val(id: self.r(168, b.ty, [b.id]), ty: b.ty)
     v := self.convert(v0, self.promote(v0.ty))
     if op == "-"
-        return Val(id: if self.is_float(v.ty) then self.fop(127, v.ty, [v.id]) else self.r(126, v.ty, [v.id]), ty: v.ty)
+        return Val(
+            id: if self.is_float(v.ty) then self.fop(
+                127,
+                v.ty,
+                [v.id],
+            ) else self.r(126, v.ty, [v.id]),
+            ty: v.ty,
+        )
     if op == "~"
         return Val(id: self.r(200, v.ty, [v.id]), ty: v.ty)
     v
@@ -2248,13 +2408,25 @@ fn Lw.address_of(mut self, a int) Val
         if l.k == LV_PTR and self.tys[l.ty].k == TY_ARR
             ix := self.convert(self.expr(n.b), self.i32())
             el := self.tys[l.ty].el
-            return Val(id: ix.id, ty: self.t_ptr(el, if l.sc == SC_WORKGROUP then SP_GROUP else SP_THREAD), base: l.id, bsc: l.sc, bty: l.ty)
+            return Val(
+                id: ix.id,
+                ty: self.t_ptr(el, if l.sc == SC_WORKGROUP then SP_GROUP else SP_THREAD),
+                base: l.id,
+                bsc: l.sc,
+                bty: l.ty,
+            )
     li := self.lvalue(a)
     l := self.lvs[li]
     if l.k == LV_PHYS
         return Val(id: l.id, ty: self.t_ptr(l.ty, SP_DEVICE))
     if l.k == LV_PTR
-        return Val(id: self.cint(self.i32(), 0), ty: self.t_ptr(l.ty, if l.sc == SC_WORKGROUP then SP_GROUP else SP_THREAD), base: l.id, bsc: l.sc, bty: l.ty)
+        return Val(
+            id: self.cint(self.i32(), 0),
+            ty: self.t_ptr(l.ty, if l.sc == SC_WORKGROUP then SP_GROUP else SP_THREAD),
+            base: l.id,
+            bsc: l.sc,
+            bty: l.ty,
+        )
     self.fail("`&` of something with no address")
 
 fn Lw.binary(mut self, op str, a int, b int) Val
@@ -2272,7 +2444,10 @@ fn Lw.arith(mut self, op str, l Val, r Val) Val
     if op == "<<" or op == ">>"
         lt := self.promote(l.ty)
         lv := self.convert(l, lt)
-        rv := self.convert(r, if self.lanes(lt) > 1 then self.t_vec(self.scalar_of(lt), self.lanes(lt)) else lt)
+        rv := self.convert(
+            r,
+            if self.lanes(lt) > 1 then self.t_vec(self.scalar_of(lt), self.lanes(lt)) else lt,
+        )
         code := if op == "<<" then 196 elif self.is_signed(lt) then 195 else 194
         return Val(id: self.r(code, lt, [lv.id, rv.id]), ty: lt)
     t := self.common(l.ty, r.ty)
@@ -2364,7 +2539,13 @@ fn Lw.ternary(mut self, c int, a int, b int) Val
         if self.is_ptr(t) and not self.is_phys(t)
             if xv.base != yv.base
                 return self.fail("`?:` between pointers into different storage")
-            return Val(id: self.r(169, self.i32(), [cv.id, xv.id, yv.id]), ty: t, base: xv.base, bsc: xv.bsc, bty: xv.bty)
+            return Val(
+                id: self.r(169, self.i32(), [cv.id, xv.id, yv.id]),
+                ty: t,
+                base: xv.base,
+                bsc: xv.bsc,
+                bty: xv.bty,
+            )
         return Val(id: self.r(169, t, [cv.id, xv.id, yv.id]), ty: t)
     then_l := self.id()
     else_l := self.id()
@@ -2407,7 +2588,13 @@ fn Lw.store_sym(mut self, a int, li int, v Val)
                 if s.val.base != 0 and s.val.base != v.base
                     self.fail("the pointer `{n.s}` is pointed into different storage")
                     return
-                self.rebind(n.s, Sym(k: SY_PVAR, lv: s.lv, val: Val(id: 0, ty: s.val.ty, base: v.base, bsc: v.bsc, bty: v.bty)))
+                self.rebind(n.s, Sym(k: SY_PVAR, lv: s.lv, val: Val(
+                    id: 0,
+                    ty: s.val.ty,
+                    base: v.base,
+                    bsc: v.bsc,
+                    bty: v.bty,
+                )))
                 self.store(li, Val(id: v.id, ty: self.i32()))
                 return
     self.store(li, v)
@@ -2542,7 +2729,16 @@ fn Lw.pointer_arg(mut self, a int) Val
         li := self.lvalue(a)
         l := self.lvs[li]
         if l.k == LV_PTR and self.tys[l.ty].k == TY_ARR
-            return Val(id: self.cint(self.i32(), 0), ty: self.t_ptr(self.tys[l.ty].el, if l.sc == SC_WORKGROUP then SP_GROUP else SP_THREAD), base: l.id, bsc: l.sc, bty: l.ty)
+            return Val(
+                id: self.cint(self.i32(), 0),
+                ty: self.t_ptr(
+                    self.tys[l.ty].el,
+                    if l.sc == SC_WORKGROUP then SP_GROUP else SP_THREAD,
+                ),
+                base: l.id,
+                bsc: l.sc,
+                bty: l.ty,
+            )
         if l.k == LV_PHYS and self.tys[l.ty].k == TY_ARR
             return Val(id: l.id, ty: self.t_ptr(self.tys[l.ty].el, SP_DEVICE))
     self.expr(a)
@@ -2616,7 +2812,13 @@ fn Lw.inline(mut self, name str, defs List[FnDef], args List[int]) Val
     flag := if self.early_return(def.body) then self.local_var(self.t_bool()) else 0
     if flag != 0
         self.emit(62, [flag, self.cbool(false)])
-    self.frames.push(Frame(ret_ty: rt, ret_var: ret_var, flag: flag, loop_base: self.merges.len(), kernel: false))
+    self.frames.push(Frame(
+        ret_ty: rt,
+        ret_var: ret_var,
+        flag: flag,
+        loop_base: self.merges.len(),
+        kernel: false,
+    ))
     body := self.p.nodes[def.body]
     self.stmts(body.kids, 0)
     self.frames.pop()
@@ -2633,7 +2835,13 @@ fn Lw.inline(mut self, name str, defs List[FnDef], args List[int]) Val
 fn Lw.store_named(mut self, name str, li int, v Val)
     if s := self.lookup(name)
         if s.k == SY_PVAR
-            self.rebind(name, Sym(k: SY_PVAR, lv: s.lv, val: Val(id: 0, ty: s.val.ty, base: v.base, bsc: v.bsc, bty: v.bty)))
+            self.rebind(name, Sym(k: SY_PVAR, lv: s.lv, val: Val(
+                id: 0,
+                ty: s.val.ty,
+                base: v.base,
+                bsc: v.bsc,
+                bty: v.bty,
+            )))
             self.store(li, Val(id: v.id, ty: self.i32()))
             return
     self.store(li, v)
@@ -2718,7 +2926,11 @@ fn Lw.builtin(mut self, name str, args List[int]) Val
         return self.reduce(358, 356, 357, self.expr(args[0]))
     if name == "simd_min"
         return self.reduce(355, 353, 354, self.expr(args[0]))
-    if name == "simd_shuffle" or name == "simd_broadcast" or name == "simd_shuffle_down" or name == "simd_shuffle_up" or name == "simd_shuffle_xor"
+    if name == "simd_shuffle"
+        or name == "simd_broadcast"
+        or name == "simd_shuffle_down"
+        or name == "simd_shuffle_up"
+        or name == "simd_shuffle_xor"
         v := self.expr(args[0])
         d := self.convert(self.expr(args[1]), self.u32())
         sub := self.lane_id()
@@ -2797,7 +3009,10 @@ fn Lw.builtin(mut self, name str, args List[int]) Val
         v := self.expr(args[0])
         if self.lanes(v.ty) == 1
             return self.convert(v, self.t_bool())
-        return Val(id: self.r(if name == "all" then 155 else 154, self.t_bool(), [v.id]), ty: self.t_bool())
+        return Val(
+            id: self.r(if name == "all" then 155 else 154, self.t_bool(), [v.id]),
+            ty: self.t_bool(),
+        )
     if name == "popcount"
         v := self.expr(args[0])
         return Val(id: self.r(205, v.ty, [v.id]), ty: v.ty)
@@ -3276,7 +3491,8 @@ fn Lw.kernel_fn(mut self, def FnDef)
                 v = gid
             elif prm.attr == "threadgroup_position_in_grid"
                 v = self.group
-            elif prm.attr == "thread_position_in_threadgroup" or prm.attr == "thread_index_in_threadgroup"
+            elif prm.attr == "thread_position_in_threadgroup"
+                or prm.attr == "thread_index_in_threadgroup"
                 v = self.local
             elif prm.attr == "thread_index_in_simdgroup"
                 v = self.r(199, u32, [self.local, self.u32c(31)])
