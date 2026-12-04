@@ -72,8 +72,6 @@ pub struct TaskState
     pars List[ParSite]
     ## The result type of the task a handle variable holds, by variable key.
     rets Map[str, Ty]
-    ## The error type of the task a handle variable holds, when its function can fail.
-    errs Map[str, Ty]
     fails Set[str]
     ## While lowering a chunk function: no loop inside it goes parallel again,
     ## and `+=` on these names also tracks the running sum's extremes.
@@ -113,7 +111,6 @@ pub fn new_task_state() TaskState
         sites: [],
         pars: [],
         rets: {},
-        errs: {},
         fails: Set[str](),
         in_chunk: false,
         owner: "",
@@ -196,7 +193,6 @@ fn Lower.lower_spawn_let(mut self, name str, pos ast.Pos, value ast.Expr)
     if s := sigs.get(site.func)
         if s.fails
             tk.fails.add(key)
-            tk.errs[key] = fn_errs.get(site.func) else Ty.Unknown
 
 fn Lower.lower_spawn(mut self, e ast.Expr, pos ast.Pos) Val?
     match e
@@ -248,7 +244,8 @@ fn Lower.spawn_call(
     tk.sites.push(TaskSite(func: key, params: sig.params, ret: sig.ret, loop: -1))
     Val(id: rec, ty: Ty.Int)
 
-## `t.wait()?`: the task's result, or the program ends with the trap.
+## `t.wait()?`: the task's result, or its failure passed on: its own error or,
+## when it trapped, `Trapped` (conc.task.6, ADR 1473).
 pub fn is_wait_call(e ast.Expr) bool
     match e
         Method(_, name, _, margs) => name == "wait" and margs.len() == 0
@@ -260,23 +257,9 @@ fn Lower.lower_wait(mut self, inner ast.Expr, pos ast.Pos) Val?
             if name == "wait" and margs.len() == 0
                 match recv
                     Name(tname, _) =>
-                        key := lookup(tname) else return unsupported(pos, "`?`")
-                        res := tk.rets.get(key) else return unsupported(pos, "`?`")
-                        h := read_var(key, cur)
-                        at1 := trace_line(npos)
-                        at2 := trace_line(pos)
-                        trace_wait(h, npos)
-                        w := call("rt.task_wait", [h, at1, at2], Ty.Int)
-                        chan_deadlock_trap(npos)
-                        mut v := Val(id: w, ty: res)
-                        if res.is_unit()
-                            v = Val(id: -1, ty: Ty.Unit)
-                        elif res.is_float()
-                            v = Val(id: self.prim_op("bits_float", [w], Ty.Float), ty: Ty.Float)
-                        # The task's own error passes through `?` (conc.task.6).
-                        if fails
-                            return propagate_result(v, none, pos)
-                        return v
+                        m := self.wait_try_var(tname, npos) else return unsupported(pos, "`?`")
+                        self.note_inferred_err(m.err)
+                        return propagate_result(m.val, none, pos)
                     _ => return unsupported(pos, "`wait` on anything but a task variable")
             unsupported(pos, "`?`")
         _ => unsupported(pos, "`?`")
@@ -297,7 +280,7 @@ fn Lower.wait_try_var(mut self, tname str, npos ast.Pos) Maybe?
     own := tk.fails.contains(key)
     trace_wait(h, npos)
     wt := if res.is_unit() or res.is_float() then Ty.Int else res
-    w := call("rt.task_try", [h, trace_line(npos), konst(if own then 1 else 0, Ty.Int)], wt)
+    w := call("rt.task_try", [h, trace_line(npos)], wt)
     chan_deadlock_trap(npos)
     failure := call("rt.failed", [], Ty.Bool)
     mut v := Val(id: w, ty: res)
@@ -309,7 +292,8 @@ fn Lower.wait_try_var(mut self, tname str, npos ast.Pos) Maybe?
         val: v,
         present: op("not", [failure], Ty.Bool),
         opt: false,
-        err: if own then (tk.errs.get(key) else Ty.Unknown) else Ty.Struct(TRAPPED),
+        # A task with errors of its own fails with one of them or `Trapped`.
+        err: if own then Ty.Unknown else Ty.Struct(TRAPPED),
     )
 
 ## `print` holds the output buffer's lock while a program runs tasks, so a

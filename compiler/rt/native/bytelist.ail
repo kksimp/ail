@@ -57,25 +57,26 @@ fn bytelist_copy_forward(xs List[int], from int, to int, n int, head str, tail s
         i += 1
 
 ## `xs.common_prefix(a, b, limit)` (type.bytes.46): how many bytes from `a` and
-## from `b` are equal before the first that differs, at most `limit`. Eight
-## bytes are compared at a time; the first differing word is searched by byte.
+## from `b` are equal before the first that differs, at most `limit`. The
+## compiler inlines the range tests and the first word (lower_bytelist.ail).
 fn bytelist_common_prefix(xs List[int], a int, b int, limit int, head str, tail str) int
     p := list_addr(xs)
     len := load64(p)
     if a < 0 or b < 0 or limit < 0 or a > len - limit or b > len - limit
         bytelist_prefix_trap(a, b, limit, len, head, tail)
     data := load64(p + 16)
-    pa := data + a
-    pb := data + b
-    mut i := 0
+    bytelist_prefix_from(data + a, data + b, 0, limit)
+
+## The common prefix of the `limit` bytes at `pa` and at `pb`, counted from byte
+## `from`, both ranges already tested (type.bytes.46). Eight bytes are compared
+## at a time; in the first word that differs, the lowest differing byte is the
+## lowest set bit of the xor over 8 (the targets are little-endian, ADR 0007).
+fn bytelist_prefix_from(pa int, pb int, from int, limit int) int
+    mut i := from
     while i + 8 <= limit
         x := load64(pa + i).bit_xor(load64(pb + i))
         if x != 0
-            mut y := x
-            while y.bit_and(255) == 0
-                y = y.shr(8)
-                i += 1
-            return i
+            return i + x.trailing_zeros().shr(3)
         i += 8
     while i < limit and load8(pa + i) == load8(pb + i)
         i += 1

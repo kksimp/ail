@@ -195,7 +195,10 @@ fn add_code(mut img codegen.Image, a Asm, name str)
         img.relocs.push(codegen.Reloc(at: fx.at + base, kind: fx.kind, sym: fx.sym, tail: 0))
 
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, os int)
-    f := codegen.split_for_calls(codegen.split_edges(mir.split_vec4(mir.hold_consts(f0))))
+    f := codegen.split_for_calls(codegen.split_edges(mir.split_vec4(mir.hold_consts(
+        f0,
+        free_masks(f0),
+    ))))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
     mut uses := [0 for _ in 0..f.vals.len()]
@@ -355,6 +358,11 @@ fn Gen.gpr(mut self, v int, scratch int) int
     if is_reg(l)
         return l
     if is_slot(l)
+        # Read right after the store of the same slot (nothing emitted since, no label bound): a move from the
+        # register it was stored from replaces the load (no store-to-load wait on the dispatch of a loop).
+        if self.a.st_end == self.a.here() and self.a.st_loc == l
+            self.a.mov_rr(scratch, self.a.st_reg)
+            return scratch
         self.a.ldr(scratch, SP, self.slot(l))
         return scratch
     i := self.remat[v]
@@ -435,6 +443,9 @@ fn Gen.put_gpr(mut self, v int, r int)
     l := self.loc[v]
     if is_slot(l)
         self.a.str(r, SP, self.slot(l))
+        self.a.st_end = self.a.here()
+        self.a.st_loc = l
+        self.a.st_reg = r
     elif is_reg(l)
         self.a.mov_rr(l, r)
 
@@ -821,6 +832,19 @@ fn Gen.pick_reg(mut self, v int, scratch int) int
         return XZR
     self.gpr(v, scratch)
 
+## The wide constants of `f` that `and`, `orr` and `eor` hold as a logical immediate: `mir.hold_consts` leaves
+## those reads alone (ADR 1160).
+fn free_masks(f mir.Func) List[int]
+    mut out := List[int]()
+    for b in f.blocks
+        for i in b.insts
+            if i.op == "const"
+                and (i.imm < -2147483648 or i.imm > 2147483647)
+                and logical_imm(i.imm) >= 0
+                and not out.contains(i.imm)
+                out.push(i.imm)
+    out
+
 ## `tst` of a `band` whose result is only compared with zero.
 fn Gen.test_mask(mut self, bt mir.Inst)
     if k := self.imm(bt.arg(1))
@@ -1177,7 +1201,7 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "vsplat" | "vpack" | "vlane" | "vhadd" => vec_inst(i)
         "viadd" | "visub" | "vand" | "vor" | "vxor" | "vsign" => vec_inst(i)
         "vfma" => vec_inst(i)
-        "vfcmp" | "vround" | "vshl" => vec_inst(i)
+        "vfcmp" | "vround" | "vshl" | "vsqrt" => vec_inst(i)
         "lload" | "lstore" | "lmovi" | "ltbl" | "lshl" | "lshr" | "lashr" | "ladd" | "lsatadd" | "lalu" => lane_inst(i)
         "lpack" | "lext" | "lwiden" | "lmaddubs" | "lmaddwd" | "ldot4" | "lhsum" | "lhsum4" => self.lane_wide_inst(i)
         "ldx" => self.indexed_load(i)

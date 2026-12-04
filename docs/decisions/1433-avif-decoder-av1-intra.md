@@ -4,7 +4,7 @@
 - **Date:** 2026-12-01
 - **Decided by:** AI (delegated, ADR 0076; the table licence under Kaleb's delegation to the coordinator)
 - **Topic:** Standard library, images
-- **Spec rules:** std.avif.6 to std.avif.12 (std.avif.6 written with slice 2; the rest with the decoder)
+- **Spec rules:** std.avif.6 to std.avif.12 (std.avif.6 with slice 2, std.avif.7 with slice 3, std.avif.8 and std.avif.9 with slices 4 to 6; std.avif.10 to std.avif.12 with slice 7)
 - **Issues:** ail#1759; extends ADR 1408
 
 ## Context
@@ -26,3 +26,10 @@ The decoder needs about 134,000 numbers: the default probability tables, scan or
 - **Typing the tables from memory:** about 134,000 values; one wrong digit decodes as noise.
 - **Skipping AV1 and decoding AVIF through a system library:** the standard library has no foreign dependencies (ADR 0010 spirit); browsers must work on a bare machine.
 - **JPEG XL first:** larger than AV1 intra and less served by CDNs.
+
+## Progress
+
+- 2026-12-03: slices 4 and 5 together (`std.image.av1dec`, `std.image.av1tx`): the block syntax and the reconstruction before the loop filters. They landed as one change because the block syntax has no checkable output of its own beyond the `exit_symbol` padding check; the pictures are compared sample for sample with dav1d and libaom. Palette and intra block copy (screen content tools) are reported as `Unsupported` and move to slice 7.
+- 2026-12-03: slice 6 in the same change: the loop filter, CDEF and loop restoration (Wiener and self-guided), in `std.image.av1dec` because they read its per-block state. Nine more streams with the filters on match dav1d and libaom sample for sample.
+- 2026-12-03: palette blocks (5.11.46, 5.11.49, 7.11.4) in the same change, checked on four testsrc2 streams. Intra block copy stays `Unsupported`: it needs the inter prediction path (motion vector stack, variable transform sizes, inter transform types), and libaom uses it only for screen content at its slowest speeds; photographs and the default AVIF encoder settings do not produce it.
+- 2026-12-03: slice 7, `avif.decode`: the HEIF item graph (`iinf`, `iloc`, `idat`, `prem`), grids, alpha, and YUV to RGBA. The conversion follows libavif's reference conversion (single precision, the 9:3:3:1 chroma filter, its order of operations), so the output can be compared pixel for pixel with `avifdec`; libavif's libyuv path rounds differently by up to 2, which is why the expected output comes from a libavif built without libyuv (`tools/avif/rgba_fixtures.sh`). Rejected: converting in double precision (a few pixels in 10,000 off by one from libavif), and matching libyuv's integer tables (an implementation detail of one library, not of the format). YCgCo, the constant-luminance and ICtCp matrices stay `Unsupported` as in libavif 1.1; `irot`, `imir` and `clap` are not applied, as `jpeg.decode` leaves EXIF orientation to `decode_upright`.

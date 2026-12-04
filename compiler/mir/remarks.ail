@@ -6,7 +6,7 @@
 ##
 ## A note line is `perf`, the source file, the line, a kind and a text, joined
 ## by tabs. Kinds: `func` (line 0: facts about the whole function), `loop`,
-## `bce`, `fix`, `hoist`, `vec`, `inline`. The command (compiler/main.ail) adds the
+## `unroll`, `bce`, `fix`, `hoist`, `vec`, `inline`. The command (compiler/main.ail) adds the
 ## `par` facts from the checker and prints the lines grouped by loop.
 
 ## What stops one checked list access from losing its check.
@@ -280,12 +280,13 @@ fn rk_inline_why(funcs List[Func], caller str, name str) str
     RK_EXTERNAL
 
 ## The note lines for the loops of `fin`, the function as the optimizer ends
-## with it. `xf` is the function as the bounds-check pass saw it; `orig` is it
-## before the vector and interchange passes.
+## with it. `xf` is the function before loop unrolling, `sized` after it (what the
+## bounds-check pass saw); `orig` is it before the vector and interchange passes.
 pub fn rk_explain(
     fname str,
     orig Func,
     xf Func,
+    sized Func,
     fin Func,
     notes List[RkNote],
     sites List[Site],
@@ -314,6 +315,10 @@ pub fn rk_explain(
         for k in 0..notes.len()
             if notes[k].rk_key == key and key >= 0
                 found = k
+        copies := if inner then rk_unrolled(sized, key) else 0
+        if copies > 1
+            msg := "yes, the body is copied once for each pass, the counter a constant in each (native.unroll.1)"
+            out.push(rk_line_of(files, place, "unroll", msg))
         if rk_accesses(xf, lp) == 0 and inner
             out.push(rk_line_of(files, place, "bce", "none to remove: the loop has no list access"))
         elif found >= 0 and notes[found].rk_fast
@@ -332,16 +337,22 @@ pub fn rk_explain(
         elif not inner
             msg := "outer loop: checks are removed in the innermost loops (native.bce.1)"
             out.push(rk_line_of(files, place, "bce", msg))
+        elif copies > 1
+            msg := "each copy's constant index is checked or folded on its own (native.unroll.1)"
+            out.push(rk_line_of(files, place, "bce", msg))
         else
             msg := "not analysed (AIL_OPT_OFF names bce, or this loop is a copy the optimizer made)"
             out.push(rk_line_of(files, place, "bce", msg))
-        # Vector kernels (native.vec.1-2).
-        if inner and kernels.is_empty()
+        # Vector kernels (native.vec.1-2) and lanes (native.vec.3-11).
+        lanes := if inner and copies <= 1 then rk_lanes(fin, rk_sites(xf, lp)) else ""
+        if lanes != ""
+            out.push(rk_line_of(files, place, "vec", lanes))
+        elif inner and kernels.is_empty() and copies <= 1
             if reordered
                 msg := "scalar: the loop nest was reordered (native.bce.13) but no kernel matched; kernels exist for `y[i] += a * x[i]` and escape-time loops"
                 out.push(rk_line_of(files, place, "vec", msg))
             else
-                msg := "scalar: no kernel matched; kernels exist for `y[i] += a * x[i]` and escape-time loops (native.vec.1, native.vec.2)"
+                msg := "scalar: no vector kernel or lane pass took the loop (native.vec.1 to native.vec.11)"
                 out.push(rk_line_of(files, place, "vec", msg))
         # Calls left in the loop (ADR 0391).
         mut named := List[str]()
@@ -355,3 +366,98 @@ pub fn rk_explain(
             msg := "`{callee}` is called, not inlined: {rk_inline_why(funcs, fname, callee)} (ADR 0391)"
             out.push(rk_line_of(files, place, "inline", msg))
     out
+
+## The sites of the instructions of `lp`.
+fn rk_sites(f Func, lp LoopInfo) Set[int]
+    mut out := Set[int]()
+    for b in lp.blocks
+        for i in f.blocks[b].insts
+            if i.site >= 0
+                out.add(i.site)
+    out
+
+## How many copies of site `key` the loop unrolling left outside every loop of `g` (native.unroll.1), or 0 when
+## a loop of `g` still holds it.
+fn rk_unrolled(g Func, key int) int
+    if key < 0
+        return 0
+    for lp in find_loops(g)
+        for b in lp.blocks
+            for i in g.blocks[b].insts
+                if i.site == key
+                    return 0
+    mut n := 0
+    for blk in g.blocks
+        for i in blk.insts
+            if i.site == key
+                n += 1
+    n
+
+## What the vector passes made of the loop whose checked copy holds one of the sites `keys` in `fin`, the
+## function as the optimizer ends with it, or "" when they left it scalar. (A check that a later pass proves
+## leaves the loop, so any of the loop's sites names it.) Bounds-check versioning (native.bce.1) puts guards in
+## front of the checked loop; the check-free copy and the vector loops built in front of it (native.vec.4) are
+## what the guards' other edges reach before the loop's exits.
+fn rk_lanes(fin Func, keys Set[int]) str
+    if keys.is_empty()
+        return ""
+    loops := find_loops(fin)
+    mut checked := -1
+    for k in 0..loops.len()
+        if not is_innermost(loops, loops[k])
+            continue
+        for b in loops[k].blocks
+            for i in fin.blocks[b].insts
+                if i.site >= 0 and keys.contains(i.site)
+                    checked = k
+    if checked < 0
+        return ""
+    lp := loops[checked]
+    mut stop := Set[int]()
+    for b in lp.blocks
+        stop.add(b)
+        for t in fin.blocks[b].term.targets
+            if not lp.member[t]
+                stop.add(t)
+    mut pending := List[int]()
+    for g in 0..fin.blocks.len()
+        if lp.member[g] or fin.blocks[g].term.kind != "branch"
+            continue
+        ts := fin.blocks[g].term.targets
+        if not ts.contains(lp.header)
+            continue
+        for t in ts
+            if t != lp.header and not stop.contains(t)
+                pending.push(t)
+    mut seen := Set[int]()
+    mut four := false
+    mut two := false
+    mut mapped := false
+    mut calls := List[str]()
+    while pending.len() > 0 and seen.len() < 256
+        b := pending.pop() else break
+        if seen.contains(b) or stop.contains(b)
+            continue
+        seen.add(b)
+        for i in fin.blocks[b].insts
+            if i.dst >= 0 and fin.vals[i.dst].is_vec4()
+                four = true
+            elif i.dst >= 0 and fin.vals[i.dst].is_vec()
+                two = true
+            if i.op == "vend"
+                mapped = true
+            elif i.op == "call" and i.name.starts_with("rt.bytes_") and not calls.contains(i.name)
+                calls.push(i.name)
+        for t in fin.blocks[b].term.targets
+            pending.push(t)
+    if calls.len() > 0
+        return "runs as one call to {calls.join(", ")} where the loop is long enough, else as written (native.vec.9, native.vec.10)"
+    # The element loops (native.vec.4) leave their vector loops through `vend`; the pairs of native.vec.3 are
+    # vector operations in the loop's own body.
+    if four and mapped
+        return "4 elements a pass, then 2, then the scalar loop for what is left; each element gets the scalar loop's bits (native.vec.4, native.vec.5)"
+    if mapped
+        return "2 elements a pass, then the scalar loop for what is left; each element gets the scalar loop's bits (native.vec.4)"
+    if two or four
+        return "pairs of the body's operations run in one vector register, each with the scalar bits (native.vec.3)"
+    ""

@@ -1,0 +1,31 @@
+# Each prefix is checked as a program cut at a line end: `ok`, `error` (no later text
+# removes it) or `pending` (later text may settle it). Run from the repository root.
+use ailc.guide
+
+fn main()
+    std := "{env.cwd()}/std"
+    mut g := guide.new()
+    for text in [
+        "fn main()\n    x := 1\n",
+        "fn main()\n    x := 1\n    print(x)\n",
+        "fn main()\n    if true\n",
+        "fn main()\n    n := match 3\n",
+        "fn main()\n    xs := [1,\n",
+        "fn main()\n    print(helper(2))\n",
+        "fn helper(n int) int\n    n * 2\n",
+        "struct P\n    x int\n\nfn main()\n    p := P(x: 1)\n    print(p.area())\n",
+        "fn main()\n    x := 1\n    x = 2\n",
+        "fn main()\n    print(len(\"ab\"))\n",
+        "fn main()\n    s := \"a\" + 1\n",
+        "fn main()\n    v := if true\n        == false then 1 else 2\n",
+    ]
+        v := g.check_prefix(text, std)
+        shown := text.trim_end().replace("\n", "⏎")
+        mut line := "{v.status}: {shown}"
+        for p in v.errors
+            line = "{line}\n    error[{p.rule}] {p.line}:{p.col} {p.message}"
+            if fix := p.fix
+                line = "{line} (fix: {fix})"
+        for p in v.pending
+            line = "{line}\n    pending[{p.rule}] {p.message}"
+        print(line)

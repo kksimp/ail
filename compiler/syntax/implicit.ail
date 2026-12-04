@@ -154,6 +154,12 @@ fn type_members(prog ast.Program, ty str, mut cache Map[str, Members]) Members
     cache[ty] = found
     found
 
+## The module of the type whose method this is (its name is qualified, `a.b.T`,
+## after resolution); empty for the root module or before resolution.
+fn SelfCx.owner_module(self) str
+    parts := self.owner.split("[")[0].split(".")
+    parts[0..parts.len() - 1].join(".")
+
 ## trait.method.7: a local or parameter may take a field's name; until its
 ## block ends, the bare name means the local and `self.x` the field (ADR 1121).
 ## (A method's name changes nothing: a method is only reached by a call.)
@@ -318,7 +324,11 @@ fn SelfCx.args(mut self, args List[ast.Arg]) List[ast.Arg]
                 Name(n, npos) =>
                     if not self.methods.contains(n)
                         return ast.Expr.Call(callee, new_args, pos)
+                    # After resolution `free` holds the root module's functions by bare name
+                    # and the others' qualified: a root function is no rival to a method of
+                    # another module's type (a package that uses the compiler as a dependency).
                     if self.free.contains(n)
+                        and (self.owner_module() == "" or PRELUDE_FNS.contains(n))
                         self.diags.push(Diag(
                             rule: "trait.method.7",
                             pos: pos,

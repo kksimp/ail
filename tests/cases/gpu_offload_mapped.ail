@@ -1,0 +1,38 @@
+## `--accel`: a `bytes` argument that is a whole `fs.map` view is bound over the file's pages with no copy on Metal
+## (std.gpu.6, kksimp/ail#1623 item 7), and gives the same results as a copied `bytes` argument and the CPU loop.
+## Prints the same on every host and with or without `--accel`.
+fn rowsum(d bytes, cols int, r int) int
+    mut acc := 0
+    for c in 0..cols
+        acc += d.u8(r * cols + c) * (c + 1)
+    acc
+
+fn sums(d bytes, cols int, rows int) List[int]
+    [rowsum(d, cols, r) par for r in 0..rows]
+
+fn total(xs List[int]) int
+    mut t := 0
+    for x in xs
+        t += x
+    t
+
+fn main()
+    rows := 5000
+    cols := 8
+    data := bytes.from_list([((i * 37 + 11) % 256).to_u8() for i in 0..rows * cols])
+    dir := env.get("TMPDIR") else "/tmp"
+    path := "{dir}/ail-gpu-offload-mapped-{proc.pid()}.bin"
+    fs.write_bytes(path, data) else
+        print("no temp file")
+        return
+    view := fs.map(path) else
+        print("no map")
+        return
+    a := sums(view, cols, rows)
+    b := sums(data, cols, rows)
+    # The second call over the view reuses its buffer (kept by the object).
+    c := sums(view, cols, rows)
+    print(a == b and b == c)
+    print(total(a))
+    fs.remove(path) else
+        return
