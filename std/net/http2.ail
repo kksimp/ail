@@ -549,6 +549,12 @@ fn Session.on_settings(mut self, f Frame) ! H2Error
         if f.data.len() != 0
             return self.die(E_FRAME_SIZE, "a SETTINGS ACK with a payload")
         return
+    self.apply_settings(f.data)?
+    self.send(frame_bytes(T_SETTINGS, F_ACK, 0, b""))?
+
+## The parameters of a SETTINGS payload (RFC 9113 6.5.2) put in force.
+fn Session.apply_settings(mut self, data bytes) ! H2Error
+    f := Frame(ty: T_SETTINGS, flags: 0, sid: 0, data: data)
     if f.data.len() % 6 != 0
         return self.die(E_FRAME_SIZE, "a SETTINGS payload that is not a multiple of 6")
     mut i := 0
@@ -571,7 +577,6 @@ fn Session.on_settings(mut self, f Frame) ! H2Error
             if v < 16384 or v > 16777215
                 return self.die(E_PROTOCOL, "MAX_FRAME_SIZE {v} is out of range")
             self.max_frame = v
-    self.send(frame_bytes(T_SETTINGS, F_ACK, 0, b""))?
 
 fn Session.on_data(mut self, f Frame) ! H2Error
     if f.sid == 0
@@ -1284,6 +1289,51 @@ pub fn serve_streams_after(conn net.Conn, early bytes, handler fn(Stream)) ! H2E
     first.streaming = true
     sess := ref first
     sess.c_start()
+    stream_loop(conn, sess, handler)?
+
+## std.net.http2.16: `serve_streams_after` on a connection a client upgraded
+## from HTTP/1.1 (RFC 7540 3.2), after the caller has answered `101`. The
+## request that asked for the upgrade is stream 1, already complete:
+## `fields` are its header fields (with `:method`, `:scheme`, `:authority`
+## and `:path`) and `body` its body. `settings` is the client's decoded
+## `HTTP2-Settings`, put in force without an acknowledgement (the `101` is
+## one). The client's preface follows, in `early` or on `conn`.
+pub fn serve_streams_upgraded(
+    conn net.Conn,
+    early bytes,
+    fields List[Field],
+    body bytes,
+    settings bytes,
+    handler fn(Stream),
+) ! H2Error
+    mut first := new_session(conn)
+    first.buf = early
+    first.streaming = true
+    sess := ref first
+    sess.c_upgrade(fields, body, settings)
+    stream_loop(conn, sess, handler)?
+
+fn Session.c_upgrade(mut self, fields List[Field], body bytes, settings bytes)
+    self.apply_settings(settings) else err
+        self.err = err
+        return
+    self.start() else err
+        self.err = err
+        return
+    self.streams[1] = StreamState(
+        fields: fields,
+        data: body,
+        ended: true,
+        too_big: false,
+        win: self.init_win,
+        answering: false,
+        out: b"",
+        sent: 0,
+    )
+    self.last_id = 1
+    self.opened.push(1)
+
+fn stream_loop(conn net.Conn, sess ref Session, handler fn(Stream)) ! H2Error
     if e := sess.err
         conn.close()
         return e
