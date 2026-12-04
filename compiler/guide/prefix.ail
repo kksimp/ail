@@ -51,18 +51,18 @@ pub fn Guide.check_prefix(mut self, text str, std str) Verdict
             message: open.unfinished,
             fix: none,
         )])
-    first := diagnose("{body}{open.close}", std)
+    first := self.diagnose("{body}{open.close}", std)
     # A `main` usually comes last, and a module has none (mod.main.1): no verdict waits for it.
     mut found := [p for p in first if p.line <= lines and p.rule != "mod.main.1"]
     if found.any(|p| not pending_rule(p, body))
         # The last line may be its block's value or a statement: an error counts
         # only when a `todo` after it, ending every open block, leaves it too.
-        second := diagnose("{body}{open.close_value}", std)
+        second := self.diagnose("{body}{open.close_value}", std)
         found = [p for p in found if pending_rule(p, body) or second.any(|q| same(p, q))]
     if open.close_body != "" and found.any(|p| p.line == lines and not pending_rule(p, body))
         # The last line may open a block it doesn't need (`x else err`, then a body):
         # an error on it counts only when a body under it leaves it too.
-        third := diagnose("{body}{open.close_body}", std)
+        third := self.diagnose("{body}{open.close_body}", std)
         found = [
             p
             for p in found if p.line < lines or pending_rule(p, body) or third.any(|q| same(p, q))
@@ -111,10 +111,10 @@ fn pending_rule(p Problem, text str) bool
     false
 
 ## The errors of `text` checked as a file, in its own positions.
-fn diagnose(text str, std str) List[Problem]
+fn Guide.diagnose(mut self, text str, std str) List[Problem]
     mut over := Map[str, str]()
     over[PREFIX_PATH] = text
-    loaded := load.load_with(PREFIX_PATH, std, over) else err
+    loaded := load.load_cached(PREFIX_PATH, std, over, mut self.cache) else err
         return [Problem(rule: "load", line: 1, col: 1, message: err.message, fix: none)]
     mut shown := [load.shown_syntax(d) for d in loaded.diags]
     if loaded.diags.len() == 0

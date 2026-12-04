@@ -40,7 +40,7 @@ EOF
   VMLEASE_DIR="$store" "$py" "$store/vmlease.py" list
   echo
   echo "Broker installed. Lanes use: python3 ~/vm-lease/vmlease.py (on the Mac) or ~/mnt/vm-lease/vmlease.py (folder tools)."
-  echo "If macOS asks whether python3 may use the Keychain item truenas-api-key, choose Always Allow."
+  echo "If macOS asks whether security may use the Keychain item truenas-api-key, choose Always Allow."
   ;;
 uninstall)
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true

@@ -1,0 +1,857 @@
+## std.gpu.ptx (spec std.gpu.58, ADR 1494, experimental): SPIR-V to PTX. `from_spirv` reads the words of a compute
+## module of the shape `std.gpu` builds for Vulkan (`spv_begin` .. `spv_finish`: one entry `main`, storage buffers at
+## bindings 0.., one push-constant block of 32-bit words, workgroup arrays, structured control flow) and writes PTX text
+## that the CUDA driver compiles (`cuModuleLoadData`), so a kernel is written once for Vulkan and CUDA. The entry is
+## `ail_kernel`; its parameters are one `.u64` pointer per buffer in binding order, then one `.u32` per push-constant
+## word. Every SSA id is a virtual register (one per component of a vector or structure), `OpPhi` is a move on each
+## incoming edge, a branch is `bra`, and float arithmetic is rounded to nearest (`.rn`), which also keeps the driver from
+## fusing a multiply and an add, as `NoContraction` asks. Function calls (the software binary64 of ADR 1354) are not
+## translated: the CUDA host uses the native binary64 every NVIDIA device has.
+
+pub error struct PtxError "{self.why}"
+    pub why str
+
+OP_EXT_INST := 12
+OP_EXECUTION_MODE := 16
+OP_TYPE_VOID := 19
+OP_TYPE_BOOL := 20
+OP_TYPE_INT := 21
+OP_TYPE_FLOAT := 22
+OP_TYPE_VECTOR := 23
+OP_TYPE_ARRAY := 28
+OP_TYPE_RUNTIME_ARRAY := 29
+OP_TYPE_STRUCT := 30
+OP_TYPE_POINTER := 32
+OP_TYPE_FUNCTION := 33
+OP_CONSTANT_TRUE := 41
+OP_CONSTANT_FALSE := 42
+OP_CONSTANT := 43
+OP_CONSTANT_COMPOSITE := 44
+OP_FUNCTION := 54
+OP_FUNCTION_PARAMETER := 55
+OP_FUNCTION_END := 56
+OP_FUNCTION_CALL := 57
+OP_VARIABLE := 59
+OP_LOAD := 61
+OP_STORE := 62
+OP_ACCESS_CHAIN := 65
+OP_DECORATE := 71
+OP_MEMBER_DECORATE := 72
+OP_COMPOSITE_CONSTRUCT := 80
+OP_COMPOSITE_EXTRACT := 81
+OP_PHI := 245
+OP_LABEL := 248
+OP_BRANCH := 249
+OP_BRANCH_COND := 250
+OP_RETURN := 253
+OP_UNREACHABLE := 255
+
+## Type kinds.
+TK_VOID := 0
+TK_BOOL := 1
+TK_INT := 2
+TK_FLOAT := 3
+TK_VEC := 4
+TK_STRUCT := 5
+TK_ARR := 6
+TK_PTR := 7
+TK_OTHER := 8
+
+## Where a pointer points: a storage buffer, a workgroup array, a function variable (registers), a push-constant word,
+## an input built-in.
+SP_GLOBAL := 0
+SP_SHARED := 1
+SP_FUNC := 2
+SP_PARAM := 3
+SP_INPUT := 4
+
+struct Ty
+    kind int
+    w int = 0
+    signed bool = false
+    elem int = 0
+    n int = 0
+    sc int = 0
+    members List[int] = []
+
+struct Ptr
+    space int
+    ty int
+    addr str = ""
+    regs List[str] = []
+    pc int = 0
+    bi int = 0
+
+struct Tx
+    words List[int]
+    types Map[int, Ty] = Map[int, Ty]()
+    consts Map[int, int] = Map[int, int]()
+    regs Map[int, List[str]] = Map[int, List[str]]()
+    ptrs Map[int, Ptr] = Map[int, Ptr]()
+    binding Map[int, int] = Map[int, int]()
+    builtin Map[int, int] = Map[int, int]()
+    offsets Map[int, int] = Map[int, int]()
+    phis Map[int, List[int]] = Map[int, List[int]]()
+    vty Map[int, int] = Map[int, int]()
+    bufs List[int] = []
+    pcvar int = 0
+    npc int = 0
+    local int = 64
+    pre List[str] = []
+    out List[str] = []
+    shared List[str] = []
+    next int = 0
+    edge int = 0
+    cur int = 0
+    err str = ""
+
+## The PTX of the SPIR-V module `words` (std.gpu.58): one kernel, `ail_kernel`. A `PtxError` names the first construct
+## outside the subset.
+pub fn from_spirv(words List[int]) str ! PtxError
+    if words.len() < 5 or words[0] != 119734787
+        return PtxError(why: "std.gpu.58: not a SPIR-V module")
+    mut t := Tx(words: words)
+    t.next = 4 * words[3]
+    t.scan()
+    t.body()
+    if t.err != ""
+        return PtxError(why: "std.gpu.58: {t.err}")
+    t.text()
+
+## The `n` words of the instruction at `at`, its operands from `at + 1`.
+fn Tx.count(self, at int) int
+    self.words[at].shr(16).bit_and(65535)
+
+fn Tx.op(self, at int) int
+    self.words[at].bit_and(65535)
+
+fn Tx.arg(self, at int, k int) int
+    self.words[at + 1 + k]
+
+fn Tx.fail(mut self, why str)
+    if self.err == ""
+        self.err = why
+
+## The first pass: types, constants, decorations, module variables and the local size.
+fn Tx.scan(mut self)
+    mut at := 5
+    mut label := 0
+    while at < self.words.len()
+        n := self.count(at)
+        if n == 0
+            self.fail("an instruction of no words at word {at}")
+            return
+        op := self.op(at)
+        if op == OP_TYPE_VOID or op == OP_TYPE_FUNCTION
+            self.types[self.arg(at, 0)] = Ty(kind: if op == OP_TYPE_VOID then TK_VOID else TK_OTHER)
+        elif op == OP_TYPE_BOOL
+            self.types[self.arg(at, 0)] = Ty(kind: TK_BOOL)
+        elif op == OP_TYPE_INT
+            self.types[self.arg(at, 0)] = Ty(
+                kind: TK_INT,
+                w: self.arg(at, 1),
+                signed: self.arg(at, 2) == 1,
+            )
+        elif op == OP_TYPE_FLOAT
+            self.types[self.arg(at, 0)] = Ty(kind: TK_FLOAT, w: self.arg(at, 1))
+        elif op == OP_TYPE_VECTOR
+            self.types[self.arg(at, 0)] = Ty(
+                kind: TK_VEC,
+                elem: self.arg(at, 1),
+                n: self.arg(at, 2),
+            )
+        elif op == OP_TYPE_ARRAY
+            self.types[self.arg(at, 0)] = Ty(
+                kind: TK_ARR,
+                elem: self.arg(at, 1),
+                n: self.consts.get(self.arg(at, 2)) else 0,
+            )
+        elif op == OP_TYPE_RUNTIME_ARRAY
+            self.types[self.arg(at, 0)] = Ty(kind: TK_ARR, elem: self.arg(at, 1), n: 0)
+        elif op == OP_TYPE_STRUCT
+            self.types[self.arg(at, 0)] = Ty(kind: TK_STRUCT, members: [
+                self.arg(at, k)
+                for k in 1..n - 1
+            ])
+        elif op == OP_TYPE_POINTER
+            self.types[self.arg(at, 0)] = Ty(
+                kind: TK_PTR,
+                sc: self.arg(at, 1),
+                elem: self.arg(at, 2),
+            )
+        elif op == OP_CONSTANT
+            ty := self.arg(at, 0)
+            mut v := self.arg(at, 2)
+            if n > 4
+                v = v.bit_or(self.arg(at, 3).shl(32))
+            self.consts[self.arg(at, 1)] = v
+        elif op == OP_DECORATE
+            target := self.arg(at, 0)
+            dec := self.arg(at, 1)
+            if dec == 33
+                self.binding[target] = self.arg(at, 2)
+            elif dec == 11
+                self.builtin[target] = self.arg(at, 2)
+        elif op == OP_MEMBER_DECORATE
+            if self.arg(at, 2) == 35
+                self.offsets[self.arg(at, 0) * 64 + self.arg(at, 1)] = self.arg(at, 3)
+        elif op == OP_EXECUTION_MODE
+            if self.arg(at, 1) == 17
+                self.local = self.arg(at, 2)
+        elif op == OP_LABEL
+            label = self.arg(at, 0)
+        elif op == OP_PHI
+            mut ps := self.phis.get(label) else List[int]()
+            ps.push(at)
+            self.phis[label] = ps
+        elif op == OP_FUNCTION_CALL or op == OP_FUNCTION_PARAMETER
+            self.fail("function calls (the software binary64) are not translated")
+        at += n
+
+## The size in bytes of a scalar or of an array of them.
+fn Tx.size(self, ty int) int
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind == TK_INT or t.kind == TK_FLOAT
+        return t.w / 8
+    if t.kind == TK_BOOL
+        return 4
+    if t.kind == TK_VEC
+        return t.n * self.size(t.elem)
+    if t.kind == TK_ARR
+        return t.n * self.size(t.elem)
+    mut s := 0
+    for m in t.members
+        s += self.size(m)
+    s
+
+## The scalar types of a value of type `ty`, in order: one for a scalar, one per component of a vector or structure.
+fn Tx.comps(self, ty int) List[int]
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind == TK_VEC
+        return [t.elem for _ in 0..t.n]
+    if t.kind == TK_STRUCT
+        mut out := List[int]()
+        for m in t.members
+            out.extend(self.comps(m))
+        return out
+    [ty]
+
+## The register class of a scalar type: `p` (predicate), `r` (32-bit integer), `rd` (64-bit integer), `f`, `fd`.
+fn Tx.cls(self, ty int) str
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind == TK_BOOL
+        return "p"
+    if t.kind == TK_FLOAT
+        return if t.w == 64 then "fd" else "f"
+    if t.kind == TK_INT and t.w == 64
+        return "rd"
+    "r"
+
+## The PTX type of a register class for moves, loads and stores.
+fn ptype(cls str) str
+    if cls == "p"
+        return "pred"
+    if cls == "rd"
+        return "u64"
+    if cls == "f"
+        return "f32"
+    if cls == "fd"
+        return "f64"
+    "u32"
+
+## The PTX bit type of a register class.
+fn btype(cls str) str
+    if cls == "rd" or cls == "fd"
+        return "b64"
+    "b32"
+
+## The registers of a new value `id` of type `ty`.
+fn Tx.def(mut self, id int, ty int) List[str]
+    cs := self.comps(ty)
+    if cs.len() > 4
+        self.fail("a value of {cs.len()} components")
+    out := ["%{self.cls(cs[k])}{4 * id + k}" for k in 0..cs.len()]
+    self.regs[id] = out
+    self.vty[id] = ty
+    out
+
+## A fresh register of class `cls`.
+fn Tx.tmp(mut self, cls str) str
+    r := "%{cls}{self.next}"
+    self.next += 1
+    r
+
+## The registers of the value `id`.
+fn Tx.val(mut self, id int) List[str]
+    if self.regs.contains(id)
+        return self.regs[id]
+    self.fail("value %{id} is used before it is defined")
+    ["%r0"]
+
+fn Tx.one(mut self, id int) str
+    self.val(id)[0]
+
+fn Tx.emit(mut self, line str)
+    self.out.push("    {line}")
+
+HEX_DIGITS := "0123456789ABCDEF"
+
+## `v` as `digits` hexadecimal digits (its low `4 * digits` bits).
+fn hex(v int, digits int) str
+    mut s := ""
+    for k in 0..digits
+        d := v.shr(4 * (digits - 1 - k)).bit_and(15)
+        s = "{s}{HEX_DIGITS.slice(d, d + 1)}"
+    s
+
+## The PTX literal of the constant bits `v` of scalar type `ty`.
+fn Tx.lit(self, ty int, v int) str
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind == TK_FLOAT
+        return if t.w == 64 then "0d{hex(v, 16)}" else "0f{hex(v, 8)}"
+    if t.w == 64
+        return "0x{hex(v, 16)}"
+    "0x{hex(v, 8)}"
+
+## The second pass: the entry's parameters, constants, variables and the body of `main`.
+fn Tx.body(mut self)
+    mut at := 5
+    mut in_fn := false
+    while at < self.words.len() and self.err == ""
+        n := self.count(at)
+        op := self.op(at)
+        if op == OP_CONSTANT
+            ty := self.arg(at, 0)
+            id := self.arg(at, 1)
+            r := self.def(id, ty)
+            self.pre.push("    mov.{ptype(self.cls(ty))} {r[0]}, {self.lit(ty, self.consts.get(id) else 0)};")
+        elif op == OP_CONSTANT_TRUE or op == OP_CONSTANT_FALSE
+            r := self.def(self.arg(at, 1), self.arg(at, 0))
+            cmp := if op == OP_CONSTANT_TRUE then "eq" else "ne"
+            self.pre.push("    setp.{cmp}.u32 {r[0]}, 0, 0;")
+        elif op == OP_CONSTANT_COMPOSITE
+            r := self.def(self.arg(at, 1), self.arg(at, 0))
+            mut src := List[str]()
+            for k in 2..n - 1
+                src.extend(self.val(self.arg(at, k)))
+            for k in 0..r.len()
+                self.pre.push("    mov.{btype_of(r[k])} {r[k]}, {src[k]};")
+        elif op == OP_VARIABLE and not in_fn
+            self.global_var(at)
+        elif op == OP_FUNCTION
+            in_fn = true
+        elif op == OP_FUNCTION_END
+            in_fn = false
+        elif in_fn
+            self.inst(at, op, n)
+        at += n
+
+fn Tx.global_var(mut self, at int)
+    pty := self.arg(at, 0)
+    id := self.arg(at, 1)
+    sc := self.arg(at, 2)
+    pt := self.types.get(pty) else Ty(kind: TK_OTHER)
+    inner := pt.elem
+    if sc == 12
+        b := self.binding.get(id) else self.bufs.len()
+        while self.bufs.len() <= b
+            self.bufs.push(0)
+        self.bufs[b] = id
+        base := self.tmp("rd")
+        self.pre.push("    ld.param.u64 {base}, [b{b}];")
+        self.pre.push("    cvta.to.global.u64 {base}, {base};")
+        self.ptrs[id] = Ptr(space: SP_GLOBAL, ty: inner, addr: base)
+    elif sc == 9
+        self.pcvar = id
+        self.npc = (self.types.get(inner) else Ty(kind: TK_OTHER)).members.len()
+        self.ptrs[id] = Ptr(space: SP_PARAM, ty: inner)
+    elif sc == 1
+        self.ptrs[id] = Ptr(space: SP_INPUT, ty: inner, bi: self.builtin.get(id) else 0)
+    elif sc == 4
+        self.shared.push("    .shared .align 8 .b8 sh{id}[{self.size(inner).max(8)}];")
+        base := self.tmp("rd")
+        self.pre.push("    mov.u64 {base}, sh{id};")
+        self.ptrs[id] = Ptr(space: SP_SHARED, ty: inner, addr: base)
+    else
+        self.fail("a module variable in storage class {sc}")
+
+## The phi moves of the edge from the current block to `target`, through fresh registers so a phi that reads another
+## phi of the same block reads its old value.
+fn Tx.edge_moves(mut self, target int)
+    ps := self.phis.get(target) else List[int]()
+    if ps.len() == 0
+        return
+    mut tmps := List[str]()
+    mut dsts := List[str]()
+    for at in ps
+        ty := self.arg(at, 0)
+        id := self.arg(at, 1)
+        dst := if self.regs.contains(id) then self.regs[id] else self.def(id, ty)
+        mut src := List[str]()
+        cnt := self.count(at)
+        mut k := 2
+        while k + 1 <= cnt - 2
+            if self.arg(at, k + 1) == self.cur
+                src = self.val(self.arg(at, k))
+            k += 2
+        if src.len() == 0
+            self.fail("phi %{id} has no value for block %{self.cur}")
+            return
+        for c in 0..dst.len()
+            cl := self.cls(self.comps(ty)[c])
+            tmp := self.tmp(cl)
+            self.emit("mov.{ptype(cl)} {tmp}, {src[c]};")
+            tmps.push(tmp)
+            dsts.push(dst[c])
+    for c in 0..tmps.len()
+        self.emit("mov.{btype_of(dsts[c])} {dsts[c]}, {tmps[c]};")
+
+## The bit type of a register by its name.
+fn btype_of(r str) str
+    if r.starts_with("%rd") or r.starts_with("%fd")
+        return "b64"
+    if r.starts_with("%p")
+        return "pred"
+    "b32"
+
+## One instruction of the function body.
+fn Tx.inst(mut self, at int, op int, n int)
+    if op == OP_LABEL
+        self.cur = self.arg(at, 0)
+        self.out.push("L{self.cur}:")
+        return
+    if op == OP_PHI
+        ty := self.arg(at, 0)
+        id := self.arg(at, 1)
+        if not self.regs.contains(id)
+            self.def(id, ty)
+        return
+    if op == 246 or op == 247
+        return
+    if op == OP_BRANCH
+        self.edge_moves(self.arg(at, 0))
+        self.emit("bra L{self.arg(at, 0)};")
+        return
+    if op == OP_BRANCH_COND
+        c := self.one(self.arg(at, 0))
+        tt := self.arg(at, 1)
+        ft := self.arg(at, 2)
+        if (self.phis.get(tt) else List[int]()).len() == 0
+            and (self.phis.get(ft) else List[int]()).len() == 0
+            self.emit("@{c} bra L{tt};")
+            self.emit("bra L{ft};")
+            return
+        self.edge += 1
+        e := self.edge
+        self.emit("@!{c} bra E{e};")
+        self.edge_moves(tt)
+        self.emit("bra L{tt};")
+        self.out.push("E{e}:")
+        self.edge_moves(ft)
+        self.emit("bra L{ft};")
+        return
+    if op == OP_RETURN or op == OP_UNREACHABLE
+        self.emit("ret;")
+        return
+    if op == OP_VARIABLE
+        id := self.arg(at, 1)
+        pt := self.types.get(self.arg(at, 0)) else Ty(kind: TK_OTHER)
+        if self.arg(at, 2) != 7
+            self.fail("a function variable in storage class {self.arg(at, 2)}")
+            return
+        r := self.def(id, pt.elem)
+        self.ptrs[id] = Ptr(space: SP_FUNC, ty: pt.elem, regs: r)
+        if n > 4
+            src := self.val(self.arg(at, 3))
+            for k in 0..r.len()
+                self.emit("mov.{btype_of(r[k])} {r[k]}, {src[k]};")
+        return
+    if op == OP_ACCESS_CHAIN
+        self.access(at, n)
+        return
+    if op == OP_LOAD
+        self.load(at)
+        return
+    if op == OP_STORE
+        self.store(at)
+        return
+    if op == 224
+        self.emit("bar.sync 0;")
+        return
+    ty := self.arg(at, 0)
+    id := self.arg(at, 1)
+    if op == 240 or op == 241
+        p := self.ptrs.get(self.arg(at, 2)) else Ptr(space: SP_GLOBAL, ty: 0)
+        d := self.def(id, ty)
+        sp := if p.space == SP_SHARED then "shared" else "global"
+        aop := if op == 240 then "and" else "or"
+        self.emit("atom.{sp}.{aop}.b32 {d[0]}, [{p.addr}], {self.one(self.arg(at, 5))};")
+        return
+    if op == OP_COMPOSITE_CONSTRUCT
+        d := self.def(id, ty)
+        mut src := List[str]()
+        for k in 2..n - 1
+            src.extend(self.val(self.arg(at, k)))
+        for k in 0..d.len()
+            self.emit("mov.{btype_of(d[k])} {d[k]}, {src[k]};")
+        return
+    if op == OP_COMPOSITE_EXTRACT
+        src := self.val(self.arg(at, 2))
+        mut cty := self.type_of(self.arg(at, 2))
+        mut idx := 0
+        for k in 3..n - 1
+            t := self.types.get(cty) else Ty(kind: TK_OTHER)
+            m := self.arg(at, k)
+            if t.kind == TK_VEC
+                idx += m * self.comps(t.elem).len()
+                cty = t.elem
+            elif t.kind == TK_STRUCT
+                for q in 0..m
+                    idx += self.comps(t.members[q]).len()
+                cty = t.members[m]
+            else
+                self.fail("CompositeExtract from type kind {t.kind}")
+                return
+        d := self.def(id, ty)
+        for k in 0..d.len()
+            self.emit("mov.{btype_of(d[k])} {d[k]}, {src[idx + k]};")
+        return
+    if op == OP_EXT_INST
+        d := self.def(id, ty)
+        for k in 0..d.len()
+            self.ext(at, k, d[k])
+        return
+    self.arith(at, op, n, ty, id)
+
+## The type of value `id`.
+fn Tx.type_of(mut self, id int) int
+    if self.vty.contains(id)
+        return self.vty[id]
+    self.fail("no type for %{id}")
+    0
+
+## `OpAccessChain`: a buffer element, a workgroup array element, a push-constant word or a function variable.
+fn Tx.access(mut self, at int, n int)
+    id := self.arg(at, 1)
+    base := self.ptrs.get(self.arg(at, 2)) else
+        self.fail("access chain of %{self.arg(at, 2)}, which is not a known pointer")
+        return
+    if base.space == SP_PARAM
+        self.ptrs[id] = Ptr(space: SP_PARAM, ty: 0, pc: self.consts.get(self.arg(at, 3)) else 0)
+        return
+    if base.space != SP_GLOBAL and base.space != SP_SHARED
+        self.fail("access chain into storage space {base.space}")
+        return
+    mut addr := base.addr
+    mut cty := base.ty
+    for k in 3..n - 1
+        t := self.types.get(cty) else Ty(kind: TK_OTHER)
+        ix := self.arg(at, k)
+        if t.kind == TK_STRUCT
+            m := self.consts.get(ix) else 0
+            off := self.offsets.get(cty * 64 + m) else 0
+            if off != 0
+                a2 := self.tmp("rd")
+                self.emit("add.u64 {a2}, {addr}, {off};")
+                addr = a2
+            cty = t.members[m]
+        elif t.kind == TK_ARR or t.kind == TK_VEC
+            es := self.size(t.elem)
+            a2 := self.tmp("rd")
+            r := self.one(ix)
+            if r.starts_with("%rd")
+                self.emit("mad.lo.u64 {a2}, {r}, {es}, {addr};")
+            else
+                self.emit("mad.wide.u32 {a2}, {r}, {es}, {addr};")
+            addr = a2
+            cty = t.elem
+        else
+            self.fail("access chain through type kind {t.kind}")
+            return
+    self.ptrs[id] = Ptr(space: base.space, ty: cty, addr: addr)
+
+## `OpLoad` through any pointer kind.
+fn Tx.load(mut self, at int)
+    ty := self.arg(at, 0)
+    id := self.arg(at, 1)
+    p := self.ptrs.get(self.arg(at, 2)) else
+        self.fail("load through %{self.arg(at, 2)}, which is not a known pointer")
+        return
+    d := self.def(id, ty)
+    if p.space == SP_FUNC
+        for k in 0..d.len()
+            self.emit("mov.{btype_of(d[k])} {d[k]}, {p.regs[k]};")
+    elif p.space == SP_PARAM
+        self.emit("ld.param.u32 {d[0]}, [c{p.pc}];")
+    elif p.space == SP_INPUT
+        sreg := if p.bi
+            == 27 then "%tid" elif p.bi
+            == 26 then "%ctaid" elif p.bi
+            == 25 then "%ntid" else ""
+        xs := ["x", "y", "z"]
+        if p.bi == 28
+            # GlobalInvocationId: the block's number times its size plus the thread's.
+            for k in 0..d.len().min(3)
+                # `mad` takes no special register, so each is moved to a register first.
+                t1 := self.tmp("r")
+                t2 := self.tmp("r")
+                t3 := self.tmp("r")
+                self.emit("mov.u32 {t1}, %ctaid.{xs[k]};")
+                self.emit("mov.u32 {t2}, %ntid.{xs[k]};")
+                self.emit("mov.u32 {t3}, %tid.{xs[k]};")
+                self.emit("mad.lo.u32 {d[k]}, {t1}, {t2}, {t3};")
+            return
+        if sreg == ""
+            self.fail("the input built-in {p.bi}")
+            return
+        for k in 0..d.len().min(3)
+            self.emit("mov.u32 {d[k]}, {sreg}.{xs[k]};")
+    else
+        sp := if p.space == SP_SHARED then "shared" else "global"
+        if d.len() != 1
+            self.fail("a load of a composite from memory")
+            return
+        self.emit("ld.{sp}.{ptype(self.cls(ty))} {d[0]}, [{p.addr}];")
+
+## `OpStore` through any pointer kind.
+fn Tx.store(mut self, at int)
+    p := self.ptrs.get(self.arg(at, 0)) else
+        self.fail("store through %{self.arg(at, 0)}, which is not a known pointer")
+        return
+    v := self.val(self.arg(at, 1))
+    if p.space == SP_FUNC
+        for k in 0..v.len()
+            self.emit("mov.{btype_of(v[k])} {p.regs[k]}, {v[k]};")
+    elif p.space == SP_GLOBAL or p.space == SP_SHARED
+        sp := if p.space == SP_SHARED then "shared" else "global"
+        self.emit("st.{sp}.{ptype(self.cls(p.ty))} [{p.addr}], {v[0]};")
+    else
+        self.fail("a store to storage space {p.space}")
+
+## Integer PTX type of width `w`: signed or unsigned.
+fn ity(w int, signed bool) str
+    sg := if signed then "s" else "u"
+    "{sg}{w}"
+
+## The width of a scalar operand's register.
+fn rw(r str) int
+    if r.starts_with("%rd") or r.starts_with("%fd")
+        return 64
+    32
+
+## Arithmetic, logic, comparisons and conversions, component by component.
+fn Tx.arith(mut self, at int, op int, n int, ty int, id int)
+    d := self.def(id, ty)
+    a := self.val(self.arg(at, 2))
+    b := if n > 4 then self.val(self.arg(at, 3)) else a
+    for k in 0..d.len()
+        ak := a[k.min(a.len() - 1)]
+        bk := b[k.min(b.len() - 1)]
+        self.scalar(at, op, k, d[k], ak, bk)
+
+## Component `k` of an arithmetic result `d` from the operands' components `a` and `b`.
+fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
+    w := rw(d)
+    aw := rw(a)
+    fty := if w == 64 then "f64" else "f32"
+    afty := if aw == 64 then "f64" else "f32"
+    if op == 128
+        self.emit("add.s{w} {d}, {a}, {b};")
+    elif op == 130
+        self.emit("sub.s{w} {d}, {a}, {b};")
+    elif op == 132
+        self.emit("mul.lo.s{w} {d}, {a}, {b};")
+    elif op == 134
+        self.emit("div.u{w} {d}, {a}, {b};")
+    elif op == 137
+        self.emit("rem.u{w} {d}, {a}, {b};")
+    elif op == 135
+        self.emit("div.s{w} {d}, {a}, {b};")
+    elif op == 138
+        self.emit("rem.s{w} {d}, {a}, {b};")
+    elif op == 126
+        self.emit("neg.s{w} {d}, {a};")
+    elif op == 129
+        self.emit("add.rn.{fty} {d}, {a}, {b};")
+    elif op == 131
+        self.emit("sub.rn.{fty} {d}, {a}, {b};")
+    elif op == 133
+        self.emit("mul.rn.{fty} {d}, {a}, {b};")
+    elif op == 136
+        self.emit("div.rn.{fty} {d}, {a}, {b};")
+    elif op == 127
+        self.emit("neg.{fty} {d}, {a};")
+    elif op == 110
+        self.emit("cvt.rzi.s{w}.{afty} {d}, {a};")
+    elif op == 111
+        self.emit("cvt.rn.{fty}.s{aw} {d}, {a};")
+    elif op == 112
+        self.emit("cvt.rn.{fty}.u{aw} {d}, {a};")
+    elif op == 113
+        self.emit("cvt.u{w}.u{aw} {d}, {a};")
+    elif op == 114
+        self.emit("cvt.s{w}.s{aw} {d}, {a};")
+    elif op == 115
+        if w > aw
+            self.emit("cvt.{fty}.{afty} {d}, {a};")
+        else
+            self.emit("cvt.rn.{fty}.{afty} {d}, {a};")
+    elif op == 124
+        self.bitcast(at, k, d)
+    elif op == 156
+        self.emit("testp.notanumber.{afty} {d}, {a};")
+    elif op == 166
+        self.emit("or.pred {d}, {a}, {b};")
+    elif op == 167
+        self.emit("and.pred {d}, {a}, {b};")
+    elif op == 168
+        self.emit("not.pred {d}, {a};")
+    elif op == 169
+        c := self.one(self.arg(at, 2))
+        x := self.val(self.arg(at, 3))
+        y := self.val(self.arg(at, 4))
+        if d.starts_with("%p")
+            t1 := self.tmp("p")
+            t2 := self.tmp("p")
+            self.emit("and.pred {t1}, {c}, {x[k]};")
+            self.emit("not.pred {t2}, {c};")
+            self.emit("and.pred {t2}, {t2}, {y[k]};")
+            self.emit("or.pred {d}, {t1}, {t2};")
+        else
+            self.emit("selp.{btype_of(d)} {d}, {x[k]}, {y[k]}, {c};")
+    elif op >= 170 and op <= 179
+        cmps := ["eq", "ne", "gt", "gt", "ge", "ge", "lt", "lt", "le", "le"]
+        signed := op >= 172 and (op - 172) % 2 == 1
+        cmp := cmps[op - 170]
+        if a.starts_with("%p")
+            t1 := self.tmp("p")
+            self.emit("xor.pred {t1}, {a}, {b};")
+            if op == 170
+                self.emit("not.pred {d}, {t1};")
+            else
+                self.emit("mov.pred {d}, {t1};")
+        else
+            self.emit("setp.{cmp}.{ity(aw, signed)} {d}, {a}, {b};")
+    elif op >= 180 and op <= 191
+        # FOrd* and FUnord* in pairs: equal, not equal, less, greater, less or equal, greater or equal.
+        fcmps := ["eq", "equ", "ne", "neu", "lt", "ltu", "gt", "gtu", "le", "leu", "ge", "geu"]
+        self.emit("setp.{fcmps[op - 180]}.{afty} {d}, {a}, {b};")
+    elif op == 164 or op == 165
+        t1 := self.tmp("p")
+        self.emit("xor.pred {t1}, {a}, {b};")
+        if op == 164
+            self.emit("not.pred {d}, {t1};")
+        else
+            self.emit("mov.pred {d}, {t1};")
+    elif op == 194 or op == 195 or op == 196
+        sh := self.shift_amount(b)
+        sg := if op == 195 then "s" else "u"
+        if op == 196
+            self.emit("shl.b{w} {d}, {a}, {sh};")
+        else
+            self.emit("shr.{sg}{w} {d}, {a}, {sh};")
+    elif op == 197
+        self.emit("or.b{w} {d}, {a}, {b};")
+    elif op == 198
+        self.emit("xor.b{w} {d}, {a}, {b};")
+    elif op == 199
+        self.emit("and.b{w} {d}, {a}, {b};")
+    elif op == 200
+        self.emit("not.b{w} {d}, {a};")
+    elif op == 202 or op == 203
+        off := self.shift_amount(self.one(self.arg(at, 3)))
+        cnt := self.shift_amount(self.one(self.arg(at, 4)))
+        sg := if op == 202 then "s" else "u"
+        self.emit("bfe.{sg}{w} {d}, {a}, {off}, {cnt};")
+    elif op == 151
+        if k == 0
+            self.emit("mul.lo.u32 {d}, {a}, {b};")
+        else
+            self.emit("mul.hi.u32 {d}, {a}, {b};")
+    else
+        self.fail("opcode {op}")
+
+## A shift amount or bit-field operand as a 32-bit register.
+fn Tx.shift_amount(mut self, r str) str
+    if rw(r) == 32
+        return r
+    t := self.tmp("r")
+    self.emit("cvt.u32.u64 {t}, {r};")
+    t
+
+## `OpBitcast` of one component: equal widths move, a 64-bit value from or to a pair of 32-bit words.
+fn Tx.bitcast(mut self, at int, k int, d str)
+    dst := self.val(self.arg(at, 1))
+    src := self.val(self.arg(at, 2))
+    if dst.len() == src.len()
+        self.emit("mov.{btype_of(d)} {d}, {src[k]};")
+    elif dst.len() == 1 and src.len() == 2
+        self.emit("mov.b64 {d}, \{{src[0]}, {src[1]}};")
+    elif dst.len() == 2 and src.len() == 1
+        if k == 0
+            self.emit("mov.b64 \{{dst[0]}, {dst[1]}}, {src[0]};")
+    else
+        self.fail("a bitcast of {src.len()} components to {dst.len()}")
+
+## The GLSL.std.450 instructions the kernels use: FAbs, SAbs, Floor, Ceil, Sqrt, FMin, SMin, FMax, SMax, FindUMsb.
+fn Tx.ext(mut self, at int, k int, d str)
+    inst := self.arg(at, 3)
+    x := self.one(self.arg(at, 4))
+    fty := if rw(d) == 64 then "f64" else "f32"
+    if inst == 4
+        self.emit("abs.{fty} {d}, {x};")
+    elif inst == 8
+        self.emit("cvt.rmi.{fty}.{fty} {d}, {x};")
+    elif inst == 9
+        self.emit("cvt.rpi.{fty}.{fty} {d}, {x};")
+    elif inst == 31
+        self.emit("sqrt.rn.{fty} {d}, {x};")
+    elif inst == 75
+        self.emit("bfind.u32 {d}, {x};")
+    elif inst == 5
+        self.emit("abs.s{rw(d)} {d}, {x};")
+    elif inst == 37 or inst == 40
+        y := self.one(self.arg(at, 5))
+        mm := if inst == 37 then "min" else "max"
+        self.emit("{mm}.{fty} {d}, {x}, {y};")
+    elif inst == 39 or inst == 42
+        y := self.one(self.arg(at, 5))
+        mm := if inst == 39 then "min" else "max"
+        self.emit("{mm}.s{rw(d)} {d}, {x}, {y};")
+    else
+        self.fail("GLSL.std.450 instruction {inst}")
+
+## The whole PTX text.
+fn Tx.text(self) str
+    mut params := List[str]()
+    for b in 0..self.bufs.len()
+        params.push("    .param .u64 b{b}")
+    for c in 0..self.npc
+        params.push("    .param .u32 c{c}")
+    mut lines := [
+        "//",
+        "// Generated by std.gpu.ptx (std.gpu.58) from SPIR-V.",
+        "//",
+        ".version 7.0",
+        ".target sm_50",
+        ".address_size 64",
+        "",
+        ".visible .entry ail_kernel(",
+        params.join(",\n"),
+        ")",
+        ".reqntid {self.local}, 1, 1",
+        "\{",
+    ]
+    for c in ["pred", "b32", "b64", "f32", "f64"]
+        pre := if c
+            == "pred" then "p" elif c
+            == "b32" then "r" elif c
+            == "b64" then "rd" elif c
+            == "f32" then "f" else "fd"
+        lines.push("    .reg .{c} %{pre}<{self.next}>;")
+    lines.extend(self.shared)
+    lines.extend(self.pre)
+    lines.extend(self.out)
+    lines.push("}")
+    lines.push("")
+    lines.join("\n")

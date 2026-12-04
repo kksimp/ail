@@ -176,15 +176,15 @@ fn main() ! gpu.GpuError
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
-kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le` or `i64_le`) are copied once and
+kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le`, `i64_le`, or `f16_le` and `bf16_le` as `float`) are copied once and
 kept, except that a whole `fs.map` or `fs.map_shared` view is bound over the file's own pages with no copy, as `Device.map_range` does (std.gpu.54) (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
-constants, and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
+constants, a sized integer in the body is computed in its own width (`i32` and `u32` as 32-bit integers, which the GPU runs natively, where `int` is emulated 64-bit), a call in the body of a function of the program that is itself in the subset (not recursive, its lists and `bytes` read only) runs inside the kernel, `if` may be a value, `mul_add` is one fused `fma` (type.num.19), and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
 from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and denormal handling, and an `int` computation that would trap on
-the CPU (overflow, division by zero) is not trapped. The loop is offloaded only when `n`
+the CPU (overflow, division by zero) is not trapped. A kernel whose function is `let`s, one counted `for` that only adds into a `mut` accumulator (`acc += e`, or `acc = acc.wrapping_add(e)`; other `mut` locals the loop changes only by a fixed step a turn), and then the accumulator, runs a row across a SIMD group when every row of the group takes at least 16 steps: lane `l` of the group's `w` lanes adds the steps `lo + l`, `lo + l + w`, ... in order, and the `w` lane sums are added as the tree of std.gpu.42 (`w` is 32 on Apple GPUs, fewer for the last rows of some grids). An `int` sum is the same either way; a `float` sum has this order. *(ADR 1486)* The loop is offloaded only when `n`
 is at least 4096 (`AIL_GPU_MIN=N` sets another minimum); if Metal is missing, the kernel does not compile or the run fails, the
 comprehension runs on the CPU as it was written, and no later loop retries a failed
 host. `--deny accel` and `--deterministic` keep every loop on the CPU, whatever `--accel` says.
-Without `--accel` nothing is offloaded. *(ADR 1322, ADR 0247, ADR 0958)*
+Without `--accel` nothing is offloaded. *(ADR 1322, ADR 0247, ADR 0958, ADR 1486)*
 
 ```ail rules=std.gpu.6 norun
 struct Lin
@@ -609,7 +609,10 @@ token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in 
 activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
 11.64 ms with the stream products, 11.23 ms encoding ahead, and 10.90 ms with `step`'s default, whose attention also takes
 the short-run shape (`token.STEP_ATTN2`: the scores a SIMD group a position, the values in `half4` loads; at position 1023
-11.92 ms against 13.58). *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462)*
+11.92 ms against 13.58). From position `token.STEP_SPLIT_FROM` (640) `step` adds `token.STEP_ATTN3`: a head's attention split
+over 16 threadgroups, each a sixteenth of the positions (every sixteenth), then one job adding their parts (`attn_split_h`,
+`attn_merge_h`; the sums in another order, within the float mode's error); on the M2 11.24 ms against 11.52 at position 1023,
+11.75 against 12.72 at 2000, and 0.2 to 0.3 ms more below 256. *(ADR 1438, ADR 1456, ADR 1459, ADR 1460, ADR 1462, ADR 1491)*
 
 **std.gpu.51** — *(experimental)* `token.open_prefiller(decoder, nmax)` makes a `Prefiller` for batches of 1 to `nmax` (at most 64)
 tokens over a `Decoder`'s weights and caches. `Prefiller.run(xs, pos0, all)` runs the embedded inputs `xs` (`dim` numbers each) at
@@ -708,7 +711,9 @@ multiplies with these products, one job a part, in the float modes only (`planes
 `Decoder.profile` names a matrix's later parts `qkv.1`, `qkv.2`, .... A `Prefiller` takes no K-quant matrices yet.
 tests/cases/std_gpu_token_kq.ail checks a token against the same weights in MLX's format. With half activations the products take
 the stream form (`tools/gpu/msl/gemvk.h`, GEMVKS): a long row is split over two SIMD groups that add their sums in threadgroup
-memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. Cold on the M2:
+memory, a matrix of up to 4,096 rows takes one row a SIMD group, and the head eight; the same bound on the sums. At the 7B shapes
+(3,584 columns) only rows over 4,096 columns are split; a Q4_K matrix of more rows than twice its columns (gate and up) takes eight
+rows a SIMD group, and the others four (`gemv_q4kq32`). Cold on the M2:
 the Q6_K head 77.2 to 83.0 GB/s, gate and up 68.4 to 74.6, the Q4_K down product 67.9 to 75.9, the Q6_K one 75.4 to 79.8, q, k and
 v 44.4 to 54.3. *(ADR 1455, ADR 1461)*
 
@@ -821,7 +826,7 @@ fn main() ! gpu.GpuError
 ```
 
 **std.gpu.56** — *(experimental)* `std.gpu.kv8`: the 8-bit key and value cache of `type.bytes.57` on Metal. `kv8.pipelines(dev)`
-compiles its kernels (on Vulkan it returns a `GpuError`). A cache holds `nkv` KV heads of `maxn` rows, a row being the `hd / 32`
+compiles its kernels (on Vulkan and CUDA, `dev.spirv()`, it returns a `GpuError`). A cache holds `nkv` KV heads of `maxn` rows, a row being the `hd / 32`
 Q8_0 blocks of one position (`kv8.cache_bytes(nkv, hd, maxn)` bytes, KV head after KV head). `k.write_job(x, half, cache, nkv,
 hd, maxn, pos)` writes the token at `pos` from `x` (`nkv * hd` numbers, halves when `half`, else `f32` rounded to half): the
 bytes `push_q8_0` writes for the same halves, bit for bit. `k.attn_jobs(q, kc, vc, scratch, out, n, nh, nkv, hd, maxn, scale)`
@@ -847,4 +852,75 @@ fn main() ! gpu.GpuError
     x.write_f32([1.0 for _ in 0..32])
     dev.run_all([k.write_job(x, false, cache, 1, 32, 4, 0)])?
     print(cache.take(34).i8(2))          # 127: 1.0 over the scale 1 / 127
+
+## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
+
+**std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
+`nvcuda.dll` on Windows, both found by one `extern c` declaration, `ffi.load.1`): device 0, or the number in `AIL_CUDA_DEVICE`.
+It fails with a `GpuError` of this rule where there is no driver or no device; off macOS, `gpu.open()` opens it where a CUDA
+driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
+buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
+wrote. Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
+into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
+sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
+this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
+no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
+tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU. *(ADR 1494)*
+
+```ail rules=std.gpu.58 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open_cuda() else e
+        print(e.why)
+        return
+    b := dev.buffer(8)?
+    b.write_i32([1, 2])
+    print("{dev.name()}: {b.read_i32(2)}")
+```
+
+**std.gpu.59** — *(experimental)* Vulkan on Windows and discrete GPUs. On Windows `gpu.open()` opens a Vulkan device as
+std.gpu.22 does on Linux, through `vulkan-1.dll` (every AMD, NVIDIA and Intel driver installs it;
+without it `open` fails with a `GpuError` that starts `std.gpu.1`). On a discrete GPU the buffers of
+`dev.upload`, `dev.upload_range` and `dev.map_range` are device memory the host does not map, zeroed, filled through
+a host-visible staging buffer (at most 64 MiB a copy) before the call returns, and visible to kernels submitted
+after it; `Buffer.put_range`, `Buffer.take` and the `read_*` and `write_*` methods of such a buffer go through a
+staging copy too. `dev.buffer(size)` stays host-visible: device memory the host maps where that heap is at least
+1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
+BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. `dev.force_local()`
+makes any Vulkan device keep uploads in device memory, for testing; on Metal it does nothing. *(ADR 1495)*
+
+```ail rules=std.gpu.59 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open_vulkan() else
+        print("no Vulkan device")
+        return
+    dev.force_local()
+    w := dev.upload(bytes.from_list([7.to_u8() for _ in 0..64]))?
+    print(w.take(4).len())
+```
+
+**std.gpu.60** — *(experimental)* `--accel` on Linux and Windows. The comprehensions std.gpu.6 offloads to Metal on
+macOS run on a Vulkan device there (`libvulkan.so.1`, `vulkan-1.dll`; the best of discrete, integrated, virtual, other
+and CPU devices with a compute queue and `shaderInt64`), under the same rules: the same subset, arguments, minimum,
+`--deny accel`, `--deterministic`, fallback and `gpu.Vec` queueing (std.gpu.8). The kernel is SPIR-V 1.3 the compiler
+emits for the same function (`compiler/spirv`): `int` is a 64-bit integer, `float` single precision, every float add,
+subtract, multiply and divide without contraction, `and` and `or` evaluate their right side only when it decides, and
+`sqrt`, `abs`, `min` and `max` are those of `GLSL.std.450`. A kernel outside that emitter's subset (a sized-integer
+value, a float `%`) has no module and runs on the CPU off macOS; `AIL_PAR_LOG=1` says so. Buffers are host-visible
+memory, as Metal's shared buffers are. *(ADR 1496)* Where a CUDA driver finds an NVIDIA device, the same comprehensions run
+there first (std.gpu.58): the compiler adds the PTX `std.gpu.ptx` makes from the module, the driver compiles it, and
+`AIL_GPU=vulkan` or `AIL_GPU=cuda` picks the host. Its buffers are device memory with a host copy kept in step, so a
+kept list or `bytes` crosses to the device once. *(ADR 1494)*
+
+```ail rules=std.gpu.60 norun
+fn scale(xs List[float], k float, i int) float
+    xs[i] * k
+
+fn main()
+    xs := [i.to_float() for i in 0..8192]
+    ys := [scale(xs, 0.5, i) par for i in 0..8192]
+    print(ys[3])
 ```

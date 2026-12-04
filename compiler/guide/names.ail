@@ -114,7 +114,12 @@ pub fn Guide.names(mut self, text str, std str) Names
     full := "{body}{open.close_value}"
     mut over := Map[str, str]()
     over[PREFIX_PATH] = full
-    loaded := load.load_with(PREFIX_PATH, std, over) else return unknown_names(partial)
+    loaded := load.load_cached(
+        PREFIX_PATH,
+        std,
+        over,
+        mut self.cache,
+    ) else return unknown_names(partial)
     if loaded.diags.len() > 0
         return unknown_names(partial)
     analysis := check.analyze(loaded.program, true)
@@ -248,16 +253,22 @@ fn members(prog ast.Program, ty str) List[NameInfo]
         return []
     # `any Trait`: the trait's methods.
     plain := ty.strip_prefix("any ") else ty
-    head := (plain.split("[")[0]).split(".").last() else plain
+    full := plain.split("[")[0]
+    head := full.split(".").last() else plain
+    # A type of another module is named in full (`std.file.Reader`) after resolution.
+    named := |n str| n == head or n == full
     parts := plain.split("[")
     elem := if parts.len() > 1 then parts[1] else ""
     mut out := List[NameInfo]()
     mut seen := Set[str]()
+    for m in conc_methods(head, elem)
+        if seen.add(m.0)
+            out.push(NameInfo(name: m.0, kind: "method", detail: m.1))
     for m in builtin_methods(head, elem)
         if seen.add(m.0)
             out.push(NameInfo(name: m.0, kind: "method", detail: m.1))
     for s in prog.structs
-        if s.name == head
+        if named(s.name)
             for f in s.fields
                 if seen.add(f.name)
                     out.push(NameInfo(name: f.name, kind: "field", detail: ""))
@@ -266,7 +277,7 @@ fn members(prog ast.Program, ty str) List[NameInfo]
     if ty.starts_with("any ")
         traits.add(head)
     for im in prog.impls
-        if im.target.name == head
+        if named(im.target.name)
             traits.add(im.trait_name)
             for i in im.methods
                 if seen.add(prog.fns[i].name)
@@ -277,7 +288,7 @@ fn members(prog ast.Program, ty str) List[NameInfo]
                     ))
     for f in prog.fns
         if o := f.owner
-            if o.name == head and f.receiver != none and seen.add(f.name)
+            if named(o.name) and f.receiver != none and seen.add(f.name)
                 out.push(NameInfo(name: f.name, kind: "method", detail: signature(f)))
     for t in prog.traits
         if traits.contains(t.name)
@@ -318,3 +329,39 @@ fn builtin_methods(head str, elem str) List[(str, str)]
         if not out.any(|m| m.0 == n)
             out.push((n, ""))
     out
+
+## The methods of the concurrency handles, as `compiler/check/conc.ail` types them
+## (conc.task.6-8, conc.share.*, conc.cancel.1).
+fn conc_methods(head str, elem str) List[(str, str)]
+    t := if elem.ends_with("]") then elem.slice(0, elem.len() - 1) else elem
+    match head
+        "Task" => [("wait", "() {t} ! Trapped"), ("cancel", "()")]
+        "TaskGroup" => [
+            ("add", "(task Task[{t}])"),
+            ("wait_all", "() List[{t}] ! Trapped"),
+            ("cancel", "()"),
+        ]
+        "Channel" => [
+            ("send", "(value {t})"),
+            ("recv", "() {t}?"),
+            ("try_recv", "() {t}?"),
+            ("recv_for", "(ms int) {t}?"),
+            ("close", "()"),
+        ]
+        "Mutex" => [
+            ("get", "() {t}"),
+            ("set", "(value {t})"),
+            ("swap", "(value {t}) {t}"),
+            ("lock", "() {t}"),
+            ("unlock", "(value {t})"),
+        ]
+        "Atomic" =>
+            mut out := [
+                ("load", "() {t}"),
+                ("store", "(value {t})"),
+                ("cas", "(old {t}, new {t}) bool"),
+            ]
+            if t == "int"
+                out.push(("add", "(n int) int"))
+            out
+        _ => []
