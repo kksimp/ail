@@ -519,3 +519,47 @@ pub fn I32x8.sat_sub(self, o I32x8) I32x8
     a := self.to_list()
     b := o.to_list()
     I32x8.from_list([clamp(a[i] - b[i], -2147483648, 2147483647) for i in 0..8])
+
+## Lane-wise minimum, maximum and absolute value (std.lane.18, ADR 1490): `vpminsw`, `vpmaxsw`, `vpabsw` and the `d`
+## forms; on ARM64 `smin`, `smax` and `abs`. The absolute value of the lowest number keeps the low bits, so it is
+## itself, as the instructions give it.
+pub fn I16x16.min(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([if a[i] < b[i] then a[i] else b[i] for i in 0..16], 16, 4))
+
+pub fn I16x16.max(self, o I16x16) I16x16
+    a := self.to_list()
+    b := o.to_list()
+    i16x16_of(words_of([if a[i] > b[i] then a[i] else b[i] for i in 0..16], 16, 4))
+
+pub fn I16x16.abs(self) I16x16
+    a := self.to_list()
+    i16x16_of(words_of([if a[i] < 0 then 0 - a[i] else a[i] for i in 0..16], 16, 4))
+
+pub fn I32x8.min(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    i32x8_of(words_of([if a[i] < b[i] then a[i] else b[i] for i in 0..8], 32, 4))
+
+pub fn I32x8.max(self, o I32x8) I32x8
+    a := self.to_list()
+    b := o.to_list()
+    i32x8_of(words_of([if a[i] > b[i] then a[i] else b[i] for i in 0..8], 32, 4))
+
+pub fn I32x8.abs(self) I32x8
+    a := self.to_list()
+    i32x8_of(words_of([if a[i] < 0 then 0 - a[i] else a[i] for i in 0..8], 32, 4))
+
+## The 8 elements of `xs` from `at` (std.lane.19, ADR 1490); a range not wholly inside the list traps. The native
+## compiler reads them with one 32-byte load after the bounds test.
+pub fn I32x8.load_i32(xs List[i32], at int) I32x8
+    requires in_bounds(xs.len(), at, 8)
+    I32x8.from_list([xs[at + i].to_int() for i in 0..8])
+
+## Writes the 8 lanes into `xs` from `at` (std.lane.19); a write past the end traps. One 32-byte store natively.
+pub fn I32x8.store_i32(self, mut xs List[i32], at int)
+    requires in_bounds(xs.len(), at, 8)
+    v := self.to_list()
+    for i in 0..8
+        xs[at + i] = v[i].to_i32()
