@@ -5,7 +5,7 @@
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); issue #2291; not syntax
 - **Topic:** 17 — Standard library
 - **Spec rules:** [std.net.105, std.net.106, std.net.107](../spec/17-std.md)
-- **Extends:** [ADR 1237](1237-tls-server.md), [ADR 1531](1531-tls-certs-from-text-and-sni.md), [ADR 1504](1504-quic-crypto.md)
+- **Extends:** [ADR 1237](1237-tls-server.md), [ADR 1531](1531-tls-certs-from-text-and-sni.md); ADR 1504 (std.crypto.12-14) gives the packet protection
 
 ## Context
 
