@@ -401,8 +401,12 @@ is the file as written. Any other name `n` is tried as the platform's shared
 library, with and without a `lib` prefix: `n.so` and its versioned names (`.6`,
 `.1`, `.0`, `.2`, `.3`) on Linux; `n.dylib`, `/usr/lib/n.dylib` and `/opt/homebrew/lib/n.dylib`
 on macOS. A declaration without a library names a symbol of the running
-program, which includes the C library. A library that cannot be loaded is a
-run-time trap. *(ADR 0431)*
+program, which includes the C library. A library string may list
+alternatives separated by `|`, such as `"libcuda.so.1|nvcuda.dll"`: each is
+tried in order by the rules above (and `ffi.load.3` on Windows) and the first
+that loads is used, so one declaration serves hosts whose libraries are named
+differently. A library that cannot be loaded, or none of whose alternatives
+loads, is a run-time trap. *(ADR 0431, ADR 1494)*
 
 ```ail tool=run,FILE status=1 expect=trap[ffi.load.1] rules=ffi.load.1
 extern c "definitely_not_a_library" fn f(x int) int
@@ -410,6 +414,14 @@ extern c "definitely_not_a_library" fn f(x int) int
 fn main()
     unsafe
         print(f(1))
+```
+
+```ail tool=run,FILE expect=5 rules=ffi.load.1
+extern c "definitely_not_a_library|c" fn abs(x i32) i32
+
+fn main()
+    unsafe
+        print(abs(-5))
 ```
 
 **ffi.load.2** — A symbol the loaded library does not have is a run-time trap
