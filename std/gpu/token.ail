@@ -911,9 +911,19 @@ fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
 
 ## Runs one token: `x` (the `dim` numbers of the embedded input) at position `pos` through every layer, the head and the
 ## argmax, in one command buffer, and returns the chosen token (std.gpu.46). The caches hold positions `0 .. pos - 1` from
-## the earlier calls; positions are fed in order, from 0.
+## the earlier calls; positions are fed in order, from 0. From position `STEP_SPLIT_FROM` the attention is split over
+## threadgroups (`STEP_ATTN3`).
 pub fn Decoder.step(self, x List[float], pos int) int ! gpu.GpuError
-    self.step_with(x, pos, STEP_DEFAULT)
+    self.step_with(
+        x,
+        pos,
+        if pos >= STEP_SPLIT_FROM then STEP_DEFAULT + STEP_ATTN3 else STEP_DEFAULT,
+    )
+
+## The position from which `step` splits the attention (issue 2147). M2, 1.5B shape, a step in ms without and with the split:
+## 10.45 and 10.76 at position 64, 10.64 and 10.88 at 255, 11.52 and 11.24 at 1023, 12.72 and 11.75 at 2000; the two cross near
+## 640.
+pub STEP_SPLIT_FROM := 640
 
 ## Splits the first job off the first command buffer of a token (an option of `Decoder.step_with`), so the device starts while
 ## the CPU encodes the rest.
