@@ -5,6 +5,7 @@
 - **Decided by:** AI (delegated, ADR 0076; the designer delegated tonight's serious decisions on 2026-10-20)
 - **Topic:** Concurrency ([status.md](../status.md) topic 11)
 - **Spec rules:** conc.task.5, conc.task.6, conc.task.8
+- **Amended by:** [ADR 1473](1473-traps-of-fallible-tasks-are-trapped.md) (a trap in a task that can fail is its `Trapped` failure; `t.wait()?` passes it on)
 
 ## Context
 

@@ -1,0 +1,66 @@
+# What may follow an unfinished program (compiler/guide, ADR 1472): one line a prefix,
+# `⏎` for a newline in it.
+use ailc.guide
+
+fn show(mut g guide.Guide, text str)
+    f := g.follow(text)
+    shown := text.replace("\n", "⏎")
+    if f.dead
+        print("{shown} => dead")
+        return
+    if f.open
+        print("{shown} => open")
+        return
+    mut parts := List[str]()
+    if f.partial != ""
+        parts.push("partial `{f.partial}`")
+    if f.words.len() > 0
+        parts.push("words {f.words.join(" ")}")
+    if f.symbols.len() > 0
+        parts.push("symbols {f.symbols.join(" ")}")
+    if f.classes.len() > 0
+        parts.push("classes {f.classes.join(" ")}")
+    if f.widths.len() > 0
+        parts.push("widths {f.widths}")
+    if forced := f.forced
+        parts.push("forced `{forced}`")
+    print("{shown} => {parts.join("; ")}")
+
+fn main()
+    mut g := guide.new()
+    for text in [
+        "",
+        "fn",
+        "fn main(",
+        "fn main()",
+        "fn main()\n",
+        "fn main()\n    x := ",
+        "fn main()\n    x := 1\n",
+        "fn main()\n    if x\n",
+        "fn main()\n    v := if x then a.len()\n",
+        "fn main()\n    if x\n        y()\n    el",
+        "fn main()\n    v := if x then 1 el",
+        "fn main()\n    v := if x then 1 else 2\n",
+        "fn main()\n    xs := [1, 2",
+        "fn main()\n    xs := [1, 2,\n",
+        "fn main()\n    s := \"abc",
+        "fn main()\n    x := y.",
+        "fn main()\n    x := 1 # note",
+        "fn main()\n    for x i",
+        "struct P\n    x int\n\nimpl Show f",
+        "use std.",
+        # Dead: nothing after these makes a program.
+        "fn main()\n    x := )",
+        "fn 1",
+        "fn main()\n    x := 1 2",
+        "fn main()\n        x := 1",
+        "    x := 1",
+    ]
+        show(mut g, text)
+    # The answer for a text does not depend on what was asked before.
+    mut fresh := guide.new()
+    a := g.follow("fn main()\n    for x i")
+    b := fresh.follow("fn main()\n    for x i")
+    print("same answer after other calls: {a == b}")
+    print("viable `fn main()⏎    x := 1`: {g.viable("fn main()\n    x := 1")}")
+    print("viable `fn main()⏎    x := 1)`: {g.viable("fn main()\n    x := 1)")}")

@@ -1181,6 +1181,12 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
                     continue
                 if want
                     result = self.lower_expr(e, tail) else Val(id: -2, ty: Ty.Unit)
+                    if not top_unit_fails
+                        and self.scopes.len() > 2
+                        and self.fails
+                        and result.id >= 0
+                        and self.fallible_call(e)
+                        result = self.arm_pass_error(result)
                     self.note_tail_local(e)
                     uniq_take(e)
                     continue
@@ -2352,7 +2358,9 @@ fn Lower.lower_method(
     if name == "fold_planes" and args.len() == 4
         if d := self.fold_call(recv, args, npos)
             return d
-    if (name == "pack_planes" or name == "pack_i8") and args.len() == 2
+    if ((name == "pack_planes" or name == "pack_i8") and args.len() == 2)
+        or (name == "pack_i8_rows" and args.len() == 3)
+        or (name == "pack_i8_rows_block" and args.len() == 4)
         if d := self.pack_call(recv, name, args, npos)
             return d
     if is_bmq_name(name) and args.len() == 5

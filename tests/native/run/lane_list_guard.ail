@@ -1,0 +1,29 @@
+# A lane load of a `List[u8]` (std.lane.14) after a length test that covers it
+# (native.range.4): the load and the list's byte stores keep no tests, and give
+# what the checked forms give. A list one byte short of the load still traps
+# (lane_list_guard_trap).
+WS := 4160
+
+fn px(mut wt List[u8], at int, v int)
+    wt[at] = v.bit_and(255).to_u8()
+    wt[at + 1] = v.shr(8).bit_and(255).to_u8()
+
+fn g1(mut wt List[u8], m List[int], x int) int
+    if wt.len() < WS or m.len() < 64
+        return 0
+    px(mut wt, 4096, m[x.bit_and(63)])
+    px(mut wt, 4098, m[x.bit_and(31)])
+    wt[4100] = x.bit_and(255).to_u8()
+    v := lane.I16x16.load_u8(wt, 4096)
+    w := lane.I16x16.load_u8(wt, 4128)
+    v.madd_i16(w).sum() + wt[4101].to_int()
+
+fn main()
+    mut wt := [(i % 7).to_u8() for i in 0..WS]
+    m := [i * 977 for i in 0..64]
+    mut r := 0
+    for c in 0..1000
+        r = r.wrapping_add(g1(mut wt, m, c))
+    print(r)
+    mut short := [(0).to_u8() for _ in 0..WS - 1]
+    print(g1(mut short, m, 5))

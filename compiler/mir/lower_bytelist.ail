@@ -21,16 +21,15 @@ fn Lower.bytelist_method(mut self, r Val, name str, vs List[Val], npos ast.Pos) 
         # type.bytes.15: the bytes at `at` of the list's data.
         w := bytesint_width(k)
         at := vs[0].id
+        # The list's `len` and `data`, as `xs[i]` reads them: a loop that only reads the list keeps both in
+        # registers (native.bce.11) and its range tests go to the loop's guard (native.bce.21).
         self.bytesint_test(self.op("len", [r.id], Ty.Int), at, w, npos)
-        p := self.rawop("list_addr", [r.id], Ty.Int)
-        data := self.rawop("load64", [self.op("add", [p, self.konst(16, Ty.Int)], Ty.Int)], Ty.Int)
+        data := self.op("data", [r.id], Ty.Int)
         return self.bytesint_load(name, k, self.op("add", [data, at], Ty.Int))
     if vs.len() != 3
         return self.unsupported(npos, "`.{name}()` with these arguments")
     if name == "common_prefix"
-        texts := self.trap_texts("type.bytes.46", npos)
-        args := [r.id, vs[0].id, vs[1].id, vs[2].id, texts[0], texts[1]]
-        return Val(id: self.call("rt.bytelist_common_prefix", args, Ty.Int), ty: Ty.Int)
+        return Val(id: self.bytelist_prefix(r.id, vs[0].id, vs[1].id, vs[2].id, npos), ty: Ty.Int)
     texts := self.trap_texts("type.bytes.45", npos)
     self.call(
         "rt.bytelist_copy_forward",
@@ -38,3 +37,64 @@ fn Lower.bytelist_method(mut self, r Val, name str, vs List[Val], npos ast.Pos) 
         Ty.Unit,
     )
     Val(id: -1, ty: Ty.Unit)
+
+## `xs.common_prefix(a, b, limit)` (type.bytes.46). Most calls of a match finder end in the first word, so that word
+## is compared inline: the ranges are tested (a failed test traps as the runtime did), then the two words at `a` and `b`
+## are xor-ed and a difference gives its first byte by `ctz64` (`tzcnt`, `rbit` and `clz`). Only equal first words, or
+## a `limit` under 8, call `rt.bytelist_prefix_from`, which reads through the data pointers, not the list, so a loop
+## that calls it may still keep the list's `len` and `data` in registers (native.bce.11).
+fn Lower.bytelist_prefix(mut self, xs int, a int, b int, limit int, npos ast.Pos) int
+    zero := self.konst(0, Ty.Int)
+    n := self.op("len", [xs], Ty.Int)
+    fail := self.new_block()
+    for v in [limit, a, b]
+        self.check(self.op("le", [zero, v], Ty.Bool), fail)
+    last := self.op("sub", [n, limit], Ty.Int)
+    self.check(self.op("le", [a, last], Ty.Bool), fail)
+    self.check(self.op("le", [b, last], Ty.Bool), fail)
+    good := self.cur
+    self.seal(fail)
+    self.cur = fail
+    texts := self.trap_texts("type.bytes.46", npos)
+    self.call("rt.bytelist_prefix_trap", [a, b, limit, n, texts[0], texts[1]], Ty.Unit)
+    self.finish(unreachable_term())
+    self.cur = good
+    data := self.op("data", [xs], Ty.Int)
+    pa := self.op("add", [data, a], Ty.Int)
+    pb := self.op("add", [data, b], Ty.Int)
+    join := self.new_block()
+    res := self.new_value(Ty.Int, "")
+    self.blocks[join].params.push(res)
+    word := self.new_block()
+    hit := self.new_block()
+    rest := self.new_block()
+    short := self.new_block()
+    self.branch(self.op("le", [self.konst(8, Ty.Int), limit], Ty.Bool), word, [], short, [])
+    self.seal(word)
+    self.seal(short)
+    self.cur = word
+    x := self.op(
+        "bxor",
+        [self.rawop("load64", [pa], Ty.Int), self.rawop("load64", [pb], Ty.Int)],
+        Ty.Int,
+    )
+    self.branch(self.op("ne", [x, zero], Ty.Bool), hit, [], rest, [])
+    self.seal(hit)
+    self.seal(rest)
+    self.cur = hit
+    self.jump(join, [self.op(
+        "shr",
+        [self.rawop("ctz64", [x], Ty.Int), self.konst(3, Ty.Int)],
+        Ty.Int,
+    )])
+    self.cur = rest
+    self.jump(join, [self.call(
+        "rt.bytelist_prefix_from",
+        [pa, pb, self.konst(8, Ty.Int), limit],
+        Ty.Int,
+    )])
+    self.cur = short
+    self.jump(join, [self.call("rt.bytelist_prefix_from", [pa, pb, zero, limit], Ty.Int)])
+    self.seal(join)
+    self.cur = join
+    res
