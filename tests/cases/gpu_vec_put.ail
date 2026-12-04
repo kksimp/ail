@@ -1,0 +1,33 @@
+## std.gpu.57: `v.put(at, [f(..) par for r in 0..n])` writes a vector in place: an append at an offset (a KV row) and a
+## residual add that reads the vector it writes at the thread's own index. Exact values in single precision, so the GPU
+## and the CPU print the same; the same lines on every host and with or without `--accel`.
+use std.gpu
+
+fn row(w List[float], pos int, i int) float
+    w[i] * 2.0 + pos.to_float()
+
+fn add(x List[float], d List[float], i int) float
+    x[i] + d[i]
+
+fn third(base float, i int) float
+    base + (i % 3).to_float()
+
+fn main()
+    d := 8
+    n := 4 * d
+    mut kv := gpu.vec([third(0.0, i) par for i in 0..n])
+    w := [(i % 5).to_float() for i in 0..d]
+    for pos in 0..3
+        kv.put(pos * d, [row(w, pos, i) par for i in 0..d])
+    print(kv.to_list()[..12])
+    print(kv.to_list().sum())
+    mut x := gpu.vec([row(w, 1, i) par for i in 0..d])
+    delta := gpu.vec([third(0.0, i) par for i in 0..d])
+    x.put(0, [add(x.as_list(), delta.as_list(), i) par for i in 0..d])
+    print(x.to_list())
+    mut h := gpu.vec_host([1.0, 2.0, 3.0])
+    h.put(1, [5.0, 6.0])
+    print(h.to_list())
+    kv.free()
+    x.free()
+    delta.free()
