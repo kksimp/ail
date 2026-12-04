@@ -145,17 +145,18 @@ fn Lower.packable(self, key str, s ast.StructDecl, prog ast.Program) bool
             return false
     true
 
-## The type of object `obj`'s struct when its layout is packed.
+## The type of object `obj`'s struct when its layout is packed. A `ref` to the struct, or an option of either, is
+## the same object (a field read through `deref_use` keeps the `ref`'s value, typed `ref T`), so its fields are too.
 fn Lower.packed_of(self, obj int) Layout?
     if lay.by.len() == 0 or obj < 0 or obj >= vals.len()
         return none
-    match vals[obj]
+    self.packed_ty(vals[obj])
+
+fn Lower.packed_ty(self, t Ty) Layout?
+    match t
         Struct(n) => lay.by.get(n)
-        # A `ref S` is the struct object itself (own.ref.1).
-        Ref(x) =>
-            match x
-                Struct(n) => lay.by.get(n)
-                _ => none
+        Ref(inner) => self.packed_ty(inner)
+        Opt(inner) => self.packed_ty(inner)
         _ => none
 
 ## Field `k` of object `obj` of type `t`: a whole slot, a bit of one, or the
