@@ -9,7 +9,22 @@ use std.gpu.kv8
 fn step(x int) int
     x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
 
-POOL := [0.0, -0.0, 1.0, -0.5, 0.0625, 1.0e-6, -300.0, 0.3333, 7.25, 1.5, 127.0, 63.5, 65504.0, -0.25]
+POOL := [
+    0.0,
+    -0.0,
+    1.0,
+    -0.5,
+    0.0625,
+    1.0e-6,
+    -300.0,
+    0.3333,
+    7.25,
+    1.5,
+    127.0,
+    63.5,
+    65504.0,
+    -0.25,
+]
 
 ## `n` numbers in -2..2, or from POOL, already halves.
 fn nums(n int, seed int, pooled bool) List[float]
@@ -17,7 +32,8 @@ fn nums(n int, seed int, pooled bool) List[float]
     mut out := List[float]()
     for _i in 0..n
         x = step(x)
-        v := if pooled then POOL[((x >> 40) & 255) % POOL.len()] else (((x >> 11) & 2097151) % 2000001 - 1000000).to_float() * 0.000002
+        v := if pooled then POOL[((x >> 40) & 255) % POOL.len()] else (((x >> 11) & 2097151) % 2000001 - 1000000).to_float()
+            * 0.000002
         mut b := List[u8]()
         b.push_f16_le(v)
         out.push(bytes.from_list(b).f16_le(0))
@@ -30,7 +46,16 @@ fn halves(xs List[float]) bytes
     bytes.from_list(b)
 
 ## The CPU path of type.bytes.57 for head `h`: `q` its `hd` numbers, the caches `nkv` KV heads of `maxn` rows.
-fn cpu_head(q List[float], kc bytes, vc bytes, kvh int, n int, hd int, maxn int, scale float) List[float]
+fn cpu_head(
+    q List[float],
+    kc bytes,
+    vc bytes,
+    kvh int,
+    n int,
+    hd int,
+    maxn int,
+    scale float,
+) List[float]
     nbk := hd / 32
     rowb := 34 * nbk
     mut sx := List[float]()
@@ -103,14 +128,35 @@ fn main() ! gpu.GpuError
             qb := token_f32(dev, q)?
             out := dev.buffer(4 * nh * hd)?
             scratch := dev.buffer(kv8.scratch_bytes(nh, hd, maxn))?
-            dev.run_all(k.attn_jobs(qb, dev.upload(kcb)?, dev.upload(vcb)?, scratch, out, n, nh, nkv, hd, maxn, scale))?
+            dev.run_all(k.attn_jobs(
+                qb,
+                dev.upload(kcb)?,
+                dev.upload(vcb)?,
+                scratch,
+                out,
+                n,
+                nh,
+                nkv,
+                hd,
+                maxn,
+                scale,
+            ))?
             got := out.read_f32(nh * hd)
             mut err := 0.0
             for h in 0..nh
-                want := cpu_head(q[h * hd..(h + 1) * hd], kcb, vcb, h / (nh / nkv), n, hd, maxn, scale)
+                want := cpu_head(
+                    q[h * hd..(h + 1) * hd],
+                    kcb,
+                    vcb,
+                    h / (nh / nkv),
+                    n,
+                    hd,
+                    maxn,
+                    scale,
+                )
                 for i in 0..hd
                     err = err.max((want[i] - got[h * hd + i]).abs())
-            if err > 0.0001 * 2.0
+            if err > 0.0002
                 bad += 1
                 print("attention off by {err}: hd {hd} n {n}")
     print(if bad == 0 then "gpu kv8 ok" else "gpu kv8: {bad} differ")
