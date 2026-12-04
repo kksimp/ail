@@ -1262,3 +1262,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1483](1483-field-lists-before-guards.md) | Field lists before the bounds guards; stepped `bytes` reads in the guard (native.bce.20, native.bce.21) *(delegated)* | Accepted | 2026-12-03 |
 | [1490](1490-lane-min-max-abs-i32-lists.md) | Lane `min`, `max` and `abs`, and `List[i32]` lane loads and stores (std.lane.18, std.lane.19) *(delegated)* | Accepted | 2026-12-03 |
 | [1491](1491-gpu-attention-split.md) | The decode step's attention split over threadgroups from position 640 (std.gpu.50) *(delegated)* | Accepted | 2026-12-04 |
+| [1494](1494-gpu-cuda-host-ptx.md) | `std.gpu` on NVIDIA: a CUDA driver host and a SPIR-V to PTX translator; `|` alternatives in an `extern c` library string (std.gpu.58, ffi.load.1) *(delegated)* | Accepted | 2026-12-04 |

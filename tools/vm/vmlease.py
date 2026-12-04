@@ -53,7 +53,7 @@ DEFAULT_POLICY = {
     "queue_ttl_min": 120,
     "start_timeout_min": 15,
     "idle_check": True,
-    "busy_load_linux": 1.5,
+    "busy_load_linux": 0.7,
     "busy_cpu_pct_win": 30,
 }
 SSH_KEY = os.path.expanduser("~/.ssh/ail_lanes")
