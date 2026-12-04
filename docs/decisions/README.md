@@ -1276,3 +1276,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1513](1513-crlf-checkouts.md) | CRLF checkouts: `ail fmt` keeps a file's line endings (tool.fmt.1), golden comparisons read CRLF as LF (amends test.golden.3) *(delegated)* | Accepted | 2026-12-04 |
 | [1514](1514-rows-q5k.md) | `ys.rows_q5_k`: fused Q5_K rows, one token in one kernel on x86-64 and ARM64 (type.bytes.62) *(delegated)* | Accepted | 2026-12-04 |
 | [1506](1506-conn-local-address.md) | `Conn.local`: the local address of a connection (std.net.108) *(delegated)* | Accepted | 2026-12-04 |
+| [1508](1508-unix-domain-sockets.md) | Unix-domain sockets: `net.connect_unix`, `connect_unix_within`, `listen_unix` (std.net.109-110) *(delegated)* | Accepted | 2026-12-04 |

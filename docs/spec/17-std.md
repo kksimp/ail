@@ -2511,6 +2511,35 @@ fn main() !
     c.close()
 ```
 
+**std.net.109** — `connect_unix(path str) Conn ! NetError` and `connect_unix_within(path str, ms int) Conn ! NetError` connect to the Unix-domain stream socket at `path` (Linux, macOS, Windows 10 and later), giving up after `ms` or the default connect time. The `Conn` is the TCP one: reads, writes, `set_timeout` and `close` behave as std.net.12 says. Its `peer()` is `unix:PATH`. A path that is empty, holds a NUL byte, or is longer than the system's limit (107 bytes, 103 on macOS) fails with kind `bad_url`; no socket at the path is `not_found`, a socket nobody listens on `refused`. The call needs write access to `path` under the program's `fs` policy and has the `net`, `io` and `fs` effects. *(ADR 1508)*
+
+**std.net.110** — `listen_unix(path str) Listener ! NetError` creates a Unix-domain stream socket file at `path` and listens on it; `accept` gives `Conn`s as a TCP listener does, and `l.addr()` is `unix:PATH`. An accepted connection's `peer()` is `unix:` (the client has no name). The socket file stays after `close`; a later `listen_unix` replaces a socket file that nobody listens on (Linux and macOS), but never another kind of file or a live socket (kind `bind`). File permissions follow the umask. Path rules, policy and effects are those of std.net.109. *(ADR 1508)*
+
+```ail rules=std.net.109,std.net.110
+use std.fs
+use std.net
+
+fn serve(l net.Listener) !
+    c := l.accept()?
+    c.write("hi {c.read_line()?}\n")?
+    c.close()
+
+fn main() !
+    dir := fs.make_temp_dir("ail-unix-")?
+    path := "{dir}/app.sock"
+    l := net.listen_unix(path)?
+    t := spawn serve(l)
+    c := net.connect_unix(path)?
+    c.write("there\n")?
+    print(c.read_line()?)                                       # hi there
+    print(c.peer() == l.addr())                                 # true
+    c.close()
+    t.wait()?
+    l.close()
+    fs.remove(path)?
+    fs.remove(dir)?
+```
+
 **std.net.78** — `stats() Map[str, int]` gives the counters of the process's network use since it started, for tests and network panels: `connections_opened` (connections the process dialled, TCP only, any protocol), `connections_reused` (HTTP requests served by a connection from the pool, `std.net.19`), `tls_full_handshakes` and `tls_resumed_handshakes` (client handshakes, `std.tls.5`), `http1_requests` (HTTP/1.1 requests written, a request sent again counts again), `h2_streams` (HTTP/2 streams that ended with a response, `std.net.31`), and `bytes_in` and `bytes_out` (bytes the process's sockets received and sent, TLS records included). Every key is always present. The counters are shared by all tasks and only grow; the call has no effects (`std.net.1`) and is not recorded: under replay it reports the replaying process's own counters. *(ADR 1372)*
 
 ```ail norun rules=std.net.78
