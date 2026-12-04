@@ -5096,6 +5096,21 @@ fn main()
     print(t.matmul(t))      # tensor.from([1.75, -11.0, 1.375, 15.5], [2, 2]).to_f32()
 ```
 
+**std.tensor.27** — `tensor.from_f32(xs, shape)` is a `Tensor[f32]` of the given shape whose elements are those of the
+`List[f32]` `xs`, in row-major order. The shape follows std.tensor.2 (no negative size, no more than 2^40 elements, and
+as many elements as `xs`); otherwise the call traps with its messages. On native targets the elements are narrowed into
+the packed data in one pass, with no `List[float]` and no second `to_f32` copy in between. Experimental in 0.3
+([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1399)*
+
+```ail rules=std.tensor.27
+fn main()
+    mut xs := List[f32]()
+    for x in [1.5, -2.0, 0.25, 4.0]
+        xs.push(x.to_f32())
+    t := tensor.from_f32(xs, [2, 2])
+    print(t.sum())          # 3.75
+```
+
 **std.tensor.23** — `t.top2(axis)` on a `float` or `f32` tensor gives three
 tensors of the shape without `axis`: the index of each row's best element, the
 index of its second-best, and the margin (best minus second) in `t`'s element
