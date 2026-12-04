@@ -1,0 +1,67 @@
+## Bitwise operations on the sized integers (type.num.23, ADR 1475). A sized
+## value lives in a 64-bit register sign-extended (signed) or zero-extended
+## (unsigned) from its width (lower_sized.ail), so `bit_and`, `bit_or` and
+## `bit_xor` are the 64-bit instruction, `bit_not` is `bnot` (signed, `u64`) or
+## an xor with the width's mask (narrow unsigned), and a shift tests its count
+## against the width, shifts, and brings the result back to the width as
+## `wrapping_*` does. `shr` of an unsigned value is logical: a narrow one is
+## zero-extended already, and `u64` moves its top bit apart.
+use ast
+
+## Whether `name` is one of the bit methods of a sized integer.
+fn is_sized_bits_name(name str) bool
+    name == "bit_and"
+        or name == "bit_or"
+        or name == "bit_xor"
+        or name == "bit_not"
+        or name == "shl"
+        or name == "shr"
+
+## `r.bit_and(b)` and its kin on the sized integer `r`; `none` when the arguments don't fit.
+fn Lower.sized_bitop(mut self, r Val, name str, npos ast.Pos, vs List[Val]) Val?
+    k := sized_kind(r.ty)
+    if name == "bit_not"
+        if vs.len() != 0
+            return none
+        if sized_lo(k) < 0 or k == "u64"
+            return Val(id: op("bnot", [r.id], Ty.Int), ty: r.ty)
+        return Val(id: op("bxor", [r.id, konst(sized_hi(k), Ty.Int)], Ty.Int), ty: r.ty)
+    if vs.len() != 1
+        return none
+    if name == "shl" or name == "shr"
+        # The count is an `int`; a literal count may arrive typed as the receiver.
+        if vs[0].ty != Ty.Int and not same_ty(vs[0].ty, r.ty)
+            return none
+        return Val(id: self.sized_shift(k, name, r.id, vs[0].id, npos), ty: r.ty)
+    if not same_ty(vs[0].ty, r.ty)
+        return none
+    o := if name == "bit_and" then "band" elif name == "bit_or" then "bor" else "bxor"
+    Val(id: op(o, [r.id, vs[0].id], Ty.Int), ty: r.ty)
+
+## `x.shl(n)` or `x.shr(n)` of kind `k`: `n` must be in `0..width` (expr.bit.2 in the type's width).
+fn Lower.sized_shift(mut self, k str, name str, x int, n int, npos ast.Pos) int
+    w := sized_bits(k)
+    args := [n, konst(w, Ty.Int)]
+    self.sized_trap_unless(
+        op("le", [konst(0, Ty.Int), n], Ty.Bool),
+        "expr.bit.2",
+        "rt.sized_shift_msg",
+        args,
+        npos,
+    )
+    self.sized_trap_unless(
+        op("lt", [n, konst(w, Ty.Int)], Ty.Bool),
+        "expr.bit.2",
+        "rt.sized_shift_msg",
+        args,
+        npos,
+    )
+    if name == "shl"
+        return self.sized_wrap(k, op("shl", [x, n], Ty.Int))
+    if k != "u64"
+        return op("shr", [x, n], Ty.Int)
+    # Logical: the low 63 bits shift as they are, and the top bit lands at 63 - n.
+    max := konst(9223372036854775807, Ty.Int)
+    low := op("shr", [op("band", [x, max], Ty.Int), n], Ty.Int)
+    top := op("band", [op("shr", [x, konst(63, Ty.Int)], Ty.Int), konst(1, Ty.Int)], Ty.Int)
+    op("bor", [low, op("shl", [top, op("sub", [konst(63, Ty.Int), n], Ty.Int)], Ty.Int)], Ty.Int)

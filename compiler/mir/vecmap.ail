@@ -160,6 +160,11 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
             if i.site >= 0 and (stores > 0 or (i.op != "add" and i.op != "sub"))
                 return false
             lane.add(i.dst)
+        elif i.op == "sqrt" and g.vals[i.dst] == Ty.Float and not opt_off("vminmax")
+            # The correctly rounded square root, in lanes (`vsqrt`, native.vec.12).
+            if kind != Ty.Float or not lane.contains(i.arg(0))
+                return false
+            lane.add(i.dst)
         elif (i.op == "fneg" or i.op == "abs") and g.vals[i.dst] == Ty.Float
             # The sign bit flipped or cleared, in lanes (native.vec.7).
             if kind != Ty.Float or not lane.contains(i.arg(0))
@@ -169,6 +174,13 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
             # `exp` in lanes (native.vec.7), `tanh` and `erf` (native.vec.11): the lanes they can't do leave the
             # pass like an overflow does, so they come before the first store.
             if kind != Ty.Float or i.argc() != 1 or not lane.contains(i.arg(0)) or stores > 0
+                return false
+            lane.add(i.dst)
+        elif i.op == "call" and vmap_minmax(i.name) and not opt_off("vminmax")
+            # `a.max(b)` and `a.min(b)` of `float` (native.vec.12): compares and a select, no lane left out.
+            if kind != Ty.Float
+                or i.argc() != 2
+                or (not lane.contains(i.arg(0)) and not lane.contains(i.arg(1)))
                 return false
             lane.add(i.dst)
         elif i.op != "const" and i.op != "fconst"
@@ -627,7 +639,7 @@ fn vmap_body(
                 ))
                 lanes[i.dst] = d
                 continue
-            if lanes2 and i.op == "call"
+            if lanes2 and i.op == "call" and vmap_math(i.name)
                 # `rt.float_exp` (native.vec.7): its lanes, and the lanes it did not compute join the mask.
                 e := vmap_math_lanes(
                     mut g,
@@ -665,6 +677,10 @@ fn vmap_body(
                     out.push(inst(sd, "vsplat", [s]))
                 splats[s] = sd
                 ops.push(sd)
+            if lanes2 and i.op == "call"
+                # `rt.float_max` and `rt.float_min` (native.vec.12).
+                lanes[i.dst] = vminmax_lanes(mut g, vt, i.name, ops[0], ops[1], mut out)
+                continue
             d := new_val(mut g, vt)
             if not lanes2
                 mut same := i.with_args(ops)

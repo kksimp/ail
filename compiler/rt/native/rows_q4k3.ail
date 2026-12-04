@@ -27,7 +27,31 @@ fn rows_q4k3_check(wn int, xt str, sx List[float], nb int, r0 int, r1 int) int
         return 11
     0
 
-## Pushes the `k` floats of each row `r0..r1` of `w` (from byte `wo`) to `ys`, token the faster index.
+## The pool block's words for `rows_q4k3_scratch` (free space after `P_PARSE`, core.ail): two a thread slot, a buffer and
+## its bytes.
+P_RQ3 := 14368
+
+## `bytes` of scratch for this thread, outside the collected heap: a call runs in `par` tasks many times a prompt, and a
+## new heap block for its sums every call made the collector run often enough to cost more than the call (13% of an
+## exact prompt on the M2). The buffer is mapped once a thread slot and grown (the old one kept: it is never more than the
+## largest call needs); nothing in it is a pointer. 0 when there is no pool block yet (the caller allocates).
+fn rows_q4k3_scratch(bytes int) int
+    p := load64(global(TASKS))
+    if p == 0
+        return 0
+    s := p + P_RQ3 + 16 * thread_slot()
+    if load64(s + 8) < bytes
+        n := (bytes.max(2 * load64(s + 8)) + 65535) / 65536 * 65536
+        m := sys_mmap(n)
+        if m <= 0
+            return 0
+        store64(s, m)
+        store64(s + 8, n)
+    load64(s)
+
+## Pushes the `k` floats of each row `r0..r1` of `w` (from byte `wo`) to `ys`, token the faster index. After `rows_room`
+## nothing here allocates: the control words, the padded scales and the sums are in `rows_q4k3_scratch`, so no safe point
+## lies between taking it and the last use (no other task runs on this thread in between).
 fn rows_q4k3(ys List[float], w str, wo int, xt str, sx List[float], nb int, span int)
     r0 := span.shr(32)
     r1 := span.bit_and(4294967295)
@@ -40,31 +64,36 @@ fn rows_q4k3(ys List[float], w str, wo int, xt str, sx List[float], nb int, span
         rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
         return
     tw := load64(str_addr(xt)) / (256 * nb)
-    step := (ROWS_CHUNK / (2 * tw * nb)).max(1)
-    out := list_news(1)
-    # `sx` padded with zeros to `kp` tokens when `k` is not a multiple of 4, and the pad lanes dropped (`rows_q4kk_blk`).
+    step := (ROWS_CHUNK / (2 * tw * nb)).max(1).min(rows)
     kp := (k + 3) / 4 * 4
-    kpad := list_news(if kp != k then kp * (nb + 1) else 1)
-    kk := rows_q4kk_blk(load64(list_addr(sx) + 16), nb, k, tw, load64(list_addr(kpad) + 16))
-    blkj := alloc_raw(32, KIND_ATOMIC)
+    # 128 bytes of `blk`, 32 of the join's words, the padded scales and scratch row, then the sums of a chunk.
+    pad := 160
+    so := pad + (8 * kp * (nb + 1) + 63) / 64 * 64
+    need := so + 16 * tw * nb * step
+    mut base := rows_q4k3_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    kk := rows_q4kk_blk_at(base, load64(list_addr(sx) + 16), nb, k, tw, base + pad)
+    blkj := base + 128
     store64(blkj + 8, k)
     store64(blkj + 24, 8 * tw)
+    sums := base + so
+    x := str_addr(xt) + 16
+    wp := str_addr(w) + 16 + wo
     mut a := r0
     while a < r1
         b := r1.min(a + step)
-        bmq_run(2, out, w, wo, xt, nb, a.shl(32).bit_or(b))
-        o := load64(list_addr(out) + 16)
+        p := wp + 144 * nb * a
+        # `block_q4_k`'s kernel of the CPU (bmq_run, kind 2, two or more lanes) into the scratch.
+        if dp_z()
+            vec_mq4k_dz(p, x, sums, nb, b - a, tw)
+        elif dp_ok()
+            vec_mq4k_dp(p, x, sums, nb, b - a, tw)
+        else
+            vec_mq4k(p, x, sums, nb, b - a, tw)
         # Two groups of `tw` lanes a super-block (`sumi`, then `summs`), each token's three lanes joined into lane `j`.
-        store64(blkj, o)
+        store64(blkj, sums)
         store64(blkj + 16, 2 * (b - a) * nb)
         vec_join3(blkj)
-        rows_q4kk_run(
-            kk,
-            ys,
-            o,
-            str_addr(w) + 16 + wo + 144 * nb * a,
-            k,
-            b - a,
-            load64(list_addr(kpad) + 16),
-        )
+        rows_q4kk_run(kk, ys, sums, p, k, b - a, base + pad)
         a = b

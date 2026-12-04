@@ -195,6 +195,8 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
             if first[v] >= 0
                 add_range(mut ranges[v], first[v], last[v])
                 first[v] = -1
+    # The ranges before any hole is cut: a value that ends up in a stack slot keeps it over the loop too.
+    whole := ranges
     cuts := carve_holes(f, order, bstart, bend, live_in, mut ranges, remat, t, heads)
     mut start := [-1 for _ in 0..n]
     mut end := [-1 for _ in 0..n]
@@ -295,6 +297,8 @@ fn allocate_with(f mir.Func, t Target, heads List[int]) Alloc
         weighed: false,
         hot: [],
         func: f,
+        whole: whole,
+        held: Map[int, List[int]](),
     )
     for v in queue
         s.assign(v, f.vals[v].in_float_reg(), t)
@@ -661,6 +665,10 @@ struct Scan
     ## Whether a value is defined or used inside a loop.
     hot List[bool]
     func mir.Func
+    ## Each value's ranges with no hole cut, and the values each stack slot holds: a spilled value shares the slot
+    ## of a value it is moved to or from when their ranges do not meet (`slot_for`).
+    whole List[List[int]]
+    held Map[int, List[int]]
 
 ## Whether `v` is live across a call, so it needs a callee-saved register.
 fn Scan.crosses(self, v int) bool
@@ -839,12 +847,32 @@ fn Scan.sole(self, a int, v int) bool
 
 ## A stack slot for `v`. A `Vec2` takes two that follow each other (native.vec.3) and a `Vec4` four
 ## (native.vec.5); the target reads its bytes from whichever of them has the lowest address.
+##
+## A value moved to or from another one already in a slot (a block parameter and the argument passed to it, a
+## copy, an operation done in its operand's place) takes that slot when no value held there is live with it:
+## the versions of a loop's accumulator then share one slot and the edge back to the loop moves nothing
+## (kksimp/ail#1598 item 1).
 fn Scan.slot_for(mut self, v int) int
-    at := self.new_slot()
     if self.func.vals[v].is_vec()
+        at := self.new_slot()
         self.slots += 1
-    if self.func.vals[v].is_vec4()
-        self.slots += 2
+        if self.func.vals[v].is_vec4()
+            self.slots += 2
+        return at
+    for h in self.hints[v]
+        l := self.loc[h]
+        if l < SLOT_BASE or self.func.vals[h].is_vec()
+            continue
+        mut clash := false
+        for x in self.held.get(l) else []
+            if overlaps(self.whole[x], self.whole[v])
+                clash = true
+                break
+        if not clash
+            self.held[l].push(v)
+            return l
+    at := self.new_slot()
+    self.held[at] = [v]
     at
 
 fn Scan.new_slot(mut self) int

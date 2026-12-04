@@ -411,6 +411,70 @@ fn vr_decide(s VrState, g Func, i Inst, b int) int?
         return 0
     none
 
+## `vr_decide` for a comparison with `xs.len()` or `xs.len() - c` of a stable list (native.range.4): the length is at
+## least what the branches before showed for any `len` of that list, which a test such as a lane load's
+## `at <= xs.len() - 32` (std.lane.14) needs when its `len` is not the one the guard tested (#2071).
+fn vr_decide_len(
+    s VrState,
+    g Func,
+    where List[int],
+    at List[int],
+    lens Map[int, List[int]],
+    i Inst,
+    b int,
+) int?
+    if lens.len() == 0 or not vr_is_rel(i.op) or i.argc() != 2
+        return none
+    x := vr_len_at(s, g, where, at, lens, i.arg(0), b) else return none
+    y := vr_len_at(s, g, where, at, lens, i.arg(1), b) else return none
+    if vr_same(x, vr_at(s, i.arg(0), b)) and vr_same(y, vr_at(s, i.arg(1), b))
+        return none
+    le := x.hi <= y.lo
+    gt := x.lo > y.hi
+    lt := x.hi < y.lo
+    ge := x.lo >= y.hi
+    match i.op
+        "le" => if le then 1 else if gt then 0 else none
+        "lt" => if lt then 1 else if ge then 0 else none
+        "ge" => if ge then 1 else if lt then 0 else none
+        "gt" => if gt then 1 else if le then 0 else none
+        _ => none
+
+## The interval of `v` in block `b`, raised to the least length of its list when `v` is `xs.len()` or
+## `xs.len() - c` of a stable list; `none` when `v` is not an `int`.
+fn vr_len_at(
+    s VrState,
+    g Func,
+    where List[int],
+    at List[int],
+    lens Map[int, List[int]],
+    v int,
+    b int,
+) VRange?
+    if g.vals[v] != Ty.Int
+        return none
+    r := vr_at(s, v, b)
+    if where[v] < 0
+        return r
+    d := g.blocks[where[v]].insts[at[v]]
+    mut lv := v
+    mut c := 0
+    if d.op == "sub"
+        k := vr_const(g, where, at, d.arg(1)) else return r
+        if k < 0 or k > VR_LEN
+            return r
+        lv = d.arg(0)
+        c = k
+    if where[lv] < 0
+        return r
+    ld := g.blocks[where[lv]].insts[at[lv]]
+    if ld.op != "len" or not lens.contains(ld.arg(0))
+        return r
+    least := vr_min_len(s, lens, ld.arg(0), b) - c
+    if least <= r.lo or least > r.hi
+        return r
+    VRange(lo: least, hi: r.hi)
+
 fn vr_is_frel(op str) bool
     op == "flt" or op == "fle" or op == "fgt" or op == "fge" or op == "feq" or op == "fne"
 
@@ -608,6 +672,11 @@ fn vr_apply(mut g Func, dom Doms, late bool)
                     if (i.op == "add" or i.op == "mul") and i.name == ""
                         g.blocks[b].insts[k].name = "nw"
             if cmp and i.dst >= 0
+                if c := vr_decide_len(s, g, where, at, lens, i, b)
+                    mut kc := inst(i.dst, "const", [])
+                    kc.imm = c
+                    g.blocks[b].insts[k] = kc
+                    continue
                 if c := vr_decide(s, g, i, b)
                     mut kc := inst(i.dst, "const", [])
                     kc.imm = c

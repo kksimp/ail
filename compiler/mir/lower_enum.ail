@@ -79,6 +79,13 @@ fn enum_name(t Ty) str?
         Enum(n) => n
         _ => none
 
+## The enum an expected type asks for: `E`, or `E?` (#2178: `Name(..)` for an
+## `ast.Expr?` was ambiguous when another enum had a `Name` variant).
+fn want_enum(t Ty) str?
+    if n := enum_name(t)
+        return n
+    enum_name(t.opt_inner()?)
+
 fn is_enum(t Ty) bool
     enum_name(t) != none
 
@@ -121,7 +128,7 @@ fn Lower.enum_ref(self, e ast.Expr) str?
 ## has a variant of that name.
 fn Lower.bare_variant(self, name str, want Ty?) VariantRef?
     if w := want
-        if n := enum_name(w)
+        if n := want_enum(w)
             k := self.case_index(n, name)
             if k >= 0
                 return VariantRef(en: n, k: k)
@@ -146,7 +153,7 @@ fn Lower.call_variant(self, callee ast.Expr, want Ty?) VariantRef?
     if lookup(name) != none
         return none
     if w := want
-        if n := enum_name(w)
+        if n := want_enum(w)
             k := self.case_index(n, name)
             if k >= 0
                 return VariantRef(en: n, k: k)

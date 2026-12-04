@@ -1,0 +1,38 @@
+# conc.par.24: with threads, blocks of 8 to 14 KiB (lists of about 1,000 to 1,780 numbers) come
+# from the running thread's own cache, a whole span or several free blocks a refill. Tasks build
+# and drop many such lists and keep some alive across the collections they set off; the results
+# are the sequential ones.
+fn fill(seed int, n int) List[int]
+    mut v := List[int]()
+    v.reserve(n)
+    for k in 0..n
+        v.push(seed * 31 + k)
+    v
+
+fn check(v List[int], seed int) int
+    mut bad := 0
+    for k in 0..v.len()
+        if v[k] != seed * 31 + k
+            bad += 1
+    bad
+
+fn work(seed int, rounds int) int
+    mut keep := List[List[int]]()
+    mut bad := 0
+    mut total := 0
+    for r in 0..rounds
+        n := 1000 + (seed * 97 + r * 13) % 800
+        v := fill(seed + r, n)
+        total += v[n - 1] % 1000
+        if r % 16 == 0
+            keep.push(v)
+    for i in 0..keep.len()
+        bad += check(keep[i], seed + i * 16)
+    total * 1000 + bad
+
+fn main()
+    mut out := [0 for _ in 0..16]
+    par for i in 0..16
+        out[i] = work(i, 1500)
+    print(out)
+    print(work(3, 100))

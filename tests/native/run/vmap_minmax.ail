@@ -1,0 +1,104 @@
+# native.vec.12: `a.max(b)`, `a.min(b)` and `x.sqrt()` of `float` in vector lanes give the scalar bits for every
+# argument. For `max` and `min`:
+# a NaN is the greatest value, of two equal numbers (-0.0 and 0.0 too) the receiver is the result, and of two
+# NaNs the receiver's payload is kept.
+fn one_max(a float, b float) float
+    a.max(b)
+
+fn one_min(a float, b float) float
+    a.min(b)
+
+fn relu(mut y List[float], x List[float])
+    for i in 0..x.len()
+        y[i] = x[i].max(0.0)
+
+fn both(mut hi List[float], mut lo List[float], a List[float], b List[float])
+    for i in 0..a.len()
+        hi[i] = a[i].max(b[i])
+        lo[i] = a[i].min(b[i])
+
+fn clamp(mut y List[float], x List[float], lo float, hi float)
+    for i in 0..x.len()
+        y[i] = lo.max(x[i]).min(hi)
+
+fn one_sqrt(x float) float
+    x.sqrt()
+
+fn roots(mut y List[float], x List[float])
+    for i in 0..x.len()
+        y[i] = x[i].sqrt() * 0.5
+
+## The 64 bits of `x`.
+fn bits(x float) int
+    mut xs := List[u8]()
+    xs.push_f64_le(x)
+    bytes.from_list(xs).i64_le(0)
+
+## The double with these bits.
+fn from_bits(k int) float
+    mut xs := List[u8]()
+    xs.push_i64_le(k)
+    bytes.from_list(xs).f64_le(0)
+
+fn specials() List[float]
+    [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1.0 / 0.0,
+        -1.0 / 0.0,
+        from_bits(9221120237041090560),
+        from_bits(9221120237041090561),
+        from_bits(-2251799813685247),
+        2.5e-310,
+        -2.5e-310,
+        1.0e300,
+    ]
+
+fn main()
+    sp := specials()
+    mut a := List[float]()
+    mut b := List[float]()
+    for x in sp
+        for y in sp
+            a.push(x)
+            b.push(y)
+    mut s := 99
+    for _ in 0..1001
+        s = (s * 1103515245 + 12345) % 2147483648
+        a.push(s.to_float() / 2147483648.0 - 0.5)
+        s = (s * 1103515245 + 12345) % 2147483648
+        b.push(s.to_float() / 2147483648.0 - 0.5)
+    n := a.len()
+    for m in [1, 2, 3, 4, 5, 8, 9, 31, n]
+        mut hi := [7.0 for _ in 0..m]
+        mut lo := [7.0 for _ in 0..m]
+        both(mut hi, mut lo, a[0..m], b[0..m])
+        mut bad := 0
+        for i in 0..m
+            if bits(hi[i]) != bits(one_max(a[i], b[i])) or bits(lo[i]) != bits(one_min(a[i], b[i]))
+                bad += 1
+        print("pairs {m}: {bad} differ")
+    mut y := [7.0 for _ in 0..n]
+    relu(mut y, a)
+    mut bad := 0
+    for i in 0..n
+        if bits(y[i]) != bits(one_max(a[i], 0.0))
+            bad += 1
+    print("relu: {bad} differ")
+    mut c := [7.0 for _ in 0..n]
+    clamp(mut c, b, -0.25, 0.25)
+    bad = 0
+    for i in 0..n
+        if bits(c[i]) != bits(one_min(one_max(-0.25, b[i]), 0.25))
+            bad += 1
+    print("clamp: {bad} differ")
+    mut r := [7.0 for _ in 0..n]
+    roots(mut r, a)
+    bad = 0
+    for i in 0..n
+        if bits(r[i]) != bits(one_sqrt(a[i]) * 0.5)
+            bad += 1
+    print("sqrt: {bad} differ")
+    print("{bits(one_max(0.0, -0.0))} {bits(one_max(-0.0, 0.0))} {bits(one_min(sp[6], sp[7]))}")
