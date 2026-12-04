@@ -1,0 +1,53 @@
+## std.net.96: `conn.send_file` sends part of an open file, stops at its end,
+## and waits for the socket when a large file fills its buffer.
+use std.fs
+use std.net
+
+fn serve(l net.Listener, path str, big str) !
+    c := l.accept()?
+    fd := fs.fd_open(path, 0)?
+    a := c.send_file(fd, 6, 5)?
+    b := c.send_file(fd, 0, 6)?
+    # Past the end of the file: only what is there is sent.
+    z := c.send_file(fd, 11, 100)?
+    fs.fd_close(fd)
+    c.write("|{a} {b} {z}|")?
+    bf := fs.fd_open(big, 0)?
+    n := c.send_file(bf, 0, 4000000)?
+    fs.fd_close(bf)
+    c.write("|{n}")?
+    c.close()
+
+fn main() !
+    dir := fs.make_temp_dir("ail-sendfile-")?
+    path := "{dir}/f.txt"
+    big := "{dir}/big.bin"
+    fs.write_text(path, "hello world!")?
+    # 3 MiB, more than a socket buffer holds, so the sender must wait.
+    mut block := List[u8]()
+    for i in 0..1048576
+        block.push((i % 251).to_u8())
+    one := bytes.from_list(block)
+    fs.write_bytes(big, one + one + one)?
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    t := spawn serve(l, path, big)
+    c := net.connect("127.0.0.1", port)?
+    # Reads may end anywhere, so the head is gathered until it has 15 bytes.
+    mut head := b""
+    mut total := 0
+    while true
+        s := c.read_bytes(65536)?
+        if s.len() == 0
+            break
+        total += s.len()
+        if head.len() < 15
+            head = head + s[0..(if s.len() < 15 - head.len() then s.len() else 15 - head.len())]
+    print(head)
+    print(total)
+    c.close()
+    l.close()
+    t.wait()?
+    fs.remove(path)?
+    fs.remove(big)?
+    fs.remove(dir)?

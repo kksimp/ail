@@ -1,0 +1,63 @@
+## std.gpu.58: the CUDA host and the SPIR-V to PTX translation. On every host each SPIR-V kernel of std.gpu translates to
+## PTX with one entry; where an NVIDIA device and driver are present the `block_u4i8` kernel gives the CPU's integer sums
+## there. Prints `gpu cuda ok` on every host: without CUDA it stops after the translation.
+use std.gpu
+use std.gpu.ptx
+
+fn weights(rows int, rb int) bytes
+    bytes.from_list([((i * 37 + 11) % 256).to_u8() for i in 0..rows * rb])
+
+fn acts(k int) bytes
+    bytes.from_list([((i * 53 + 7) % 256).to_u8() for i in 0..k])
+
+fn main() ! gpu.GpuError
+    for kind in [
+        "u4i8",
+        "q8_0",
+        "q4_0",
+        "q4_k",
+        "rms",
+        "rope",
+        "add",
+        "swiglu",
+        "kv",
+        "attn",
+        "argmax",
+        "fold",
+        "sftest",
+    ]
+        text := gpu.cuda_ptx(kind)?
+        assert(
+            text.contains(".entry ail_kernel(") and text.contains(".reqntid"),
+            "{kind}: no PTX entry",
+        )
+    _ := gpu.cuda_ptx("nope") else e
+        assert(e.why.starts_with("std.gpu.58"), "an unknown kernel: {e.why}")
+        ""
+    _ := ptx.from_spirv([1, 2, 3]) else e
+        assert(e.why.starts_with("std.gpu.58"), "not SPIR-V: {e.why}")
+        ""
+    dev := gpu.open_cuda() else e
+        assert(e.why.starts_with("std.gpu.58"), "open_cuda fails with its rule: {e.why}")
+        print("gpu cuda ok")
+        return
+    assert(dev.cuda() and dev.spirv() and not dev.vulkan(), "a CUDA device")
+    b := dev.buffer(16)?
+    b.write_i32([5, -6, 7])
+    assert(b.read_i32(3) == [5, -6, 7], "buffer round trip")
+    rows := 6
+    rb := 64
+    g := 16
+    w := weights(rows, rb)
+    x := acts(2 * rb).block_i8(2 * rb)
+    p := dev.u4i8_pipeline()?
+    assert(p.spirv(), "a SPIR-V pipeline")
+    wb := dev.upload(w)?
+    xb := dev.upload(x)?
+    n := (rows - 1) * (rb / g)
+    ob := dev.buffer(n * 4)?
+    dev.run_all([gpu.u4i8_job(p, wb, xb, ob, rb, g, 1, rows, 1)])?
+    mut want := List[int]()
+    want.block_u4i8(w, x, rb, g, 1, rows)
+    assert(ob.read_sums(n) == want, "u4i8 sums differ on CUDA")
+    print("gpu cuda ok")
