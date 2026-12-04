@@ -1,6 +1,6 @@
 # 1461. The Q4_K and Q6_K GPU products in the stream form (std.gpu.53)
 
-- **Status:** Accepted (experimental in 0.3)
+- **Status:** Accepted (experimental in 0.3); amended 2026-12-03
 - **Date:** 2026-12-02
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); the designer set the target of beating llama.cpp's GPU decode at the same quant (13.4 ms a token, Q4_K_M, M2)
 - **Topic:** 13 — GPU
@@ -30,6 +30,17 @@ each case is the best of `tools/gpu/kbench/kstream.ail` on the M2, cold, as a ch
 Matrices of over 65,536 Q4_K rows keep the 8-row kernel, Q6_K matrices of up to 2,048 columns and fewer rows the 4-row one, and
 the one-job Q4_K over Q6_K q, k, v (std.gpu.53) is unchanged. Every shape of the sweep agreed with the old kernels within 1e-3 of
 the largest output; `tests/cases/std_gpu_kquant.ail` checks each new case against the CPU's dequantised sums (relative 1e-5).
+
+## Amendment (2026-12-03): the 7B shapes
+
+ail-llm's 7B Q4_K_M decode ran at 18.8 tokens a second against llama.cpp's 19.8. At its shapes (3,584 columns) every Q4_K
+matrix took the split form, chosen at the 1.5B's 1,536 columns. `tools/gpu/kbench/kstream.ail 7b` (M2, the token kernels
+against each other): gate and up (37,888 x 3,584) 1,016 us split against 881 with eight rows a SIMD group (`gemv_q4kq32_r8`,
+two SIMD groups a threadgroup); o 109 against 103 and q, k 121 against 114 with four rows (`gemv_q4kq32_r4`); the down product
+(18,944 columns) stays split, 471 to 477 us against 495 at best otherwise. So only rows over 4,096 columns are split, a Q4_K
+matrix of more rows than twice its columns takes eight rows a SIMD group and the others over 2,048 columns four; the 1.5B
+shapes keep their kernels. About 4 ms of a 53 ms token over 28 layers. The Q6_K picks stay: within 2% of the best at every
+7B shape.
 
 ## Rejected alternatives
 
