@@ -38,7 +38,8 @@ TSS_PSK := 472
 # the block of its secrets and randoms (TS12_*) until it is done.
 TSS_V12 := 480
 TSS_MS := 488
-TSS_BYTES := 496
+# 496 and 504: client certificates (tls_mtls.ail, std.net.102).
+TSS_BYTES := 512
 
 # A set of certificate and key pairs (std.net.97): the list of pair objects
 # (tls_keys.ail), the first the default; the application protocols (a list
@@ -51,7 +52,11 @@ TKS_CERTMAX := 16
 TKS_TICKET := 24
 # 1 when handshakes may use TLS 1.2 (`allow_tls12`, std.net.99).
 TKS_TLS12 := 32
-TKS_BYTES := 40
+# Client certificates (tls_mtls.ail, std.net.102): the roots (an anchor of
+# `[count, address, length, ...]`, or 0) and 0 (off), 1 (asked) or 2 (required).
+TKS_CROOTS := 40
+TKS_CMODE := 48
+TKS_BYTES := 56
 
 # Stages (`TSS_STAGE`): waiting for the ClientHello, for the second one
 # after a HelloRetryRequest, for the client's Finished, done.
@@ -741,6 +746,9 @@ fn ts_flight(o int, st int, info int) int
     if e != 0
         return e
     if psk == 0
+        e = tsm_send_request(o, st, false)
+        if e != 0
+            return e
         e = ts_cert_flight(o, st, cfg, info, hl)
         if e != 0
             return e
@@ -766,6 +774,8 @@ fn ts_flight(o int, st int, info int) int
     kdh_derive_secret(hl, master, "c ap traffic", th, keep)
     kdh_derive_secret(hl, master, "s ap traffic", th, s_ap)
     tc_finished(hl, c_hs, th, keep + 64)
+    # The client handshake secret, for its Finished after its certificate.
+    copy_bytes(keep + 192, c_hs, hl)
     # The master secret, for the resumption secret after the client's Finished.
     copy_bytes(keep + 128, master, hl)
     tc_set_keys(st, false, s_ap)
@@ -808,6 +818,9 @@ fn ts_cert_flight(o int, st int, cfg int, info int, hl int) int
 
 ## The client's Finished: checked, then the application keys for reading.
 fn ts_client_finished(o int, st int) int
+    ea := tsm_client_auth13(o, st)
+    if ea != 0
+        return ea
     e := tc_msg(o, true)
     if e != 0
         return e
@@ -1034,6 +1047,8 @@ fn net_set_certs(h int, certs List[int], at str)
         return
     set := tks_new(cfgs, alpn, load64(old + TKS_TICKET))
     store64(set + TKS_TLS12, load64(old + TKS_TLS12))
+    store64(set + TKS_CROOTS, load64(old + TKS_CROOTS))
+    store64(set + TKS_CMODE, load64(old + TKS_CMODE))
     atomic_store(o + NET_TLS_CFG, set)
 
 ## `c.server_name()` (std.net.97): the host name a TLS client asked for

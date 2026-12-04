@@ -2224,7 +2224,8 @@ TLS 1.2), none of these suites, no X25519 or none of these signature schemes get
 and is dropped. A listener may hold several certificates, picked by the name
 the client asks for (`std.net.97`), and resumes sessions from its own
 tickets (`std.net.98`), may allow TLS 1.2 (`std.net.99`), answers ACME TLS-ALPN-01
-challenges (`std.net.100`), and staples OCSP responses (`std.net.101`). There is no
+challenges (`std.net.100`), staples OCSP responses (`std.net.101`), and
+may ask clients for certificates (`std.net.102`). There is no
 early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
 operations do not branch on the key. *(ADR 1237)*
 
@@ -2344,6 +2345,20 @@ fn main() !
     l := net.listen_tls_certs("0.0.0.0:443", [site], ["h2", "http/1.1"])?
     l.set_ocsp(0, fs.read_bytes("site.ocsp")?)?
     c := l.accept()?
+    c.close()
+```
+
+**std.net.102** — Client certificates on a TLS listener (mutual TLS). `l.verify_clients(roots str, required bool) ! NetError` makes handshakes that start afterwards ask the client for a certificate (CertificateRequest, RFC 8446 section 4.3.2, RFC 5246 section 7.4.4) and check the one it sends against `roots`, PEM text of the certificates trusted for clients: a chain to one of them, the dates, digital-signature key usage, the client-auth (or any) extended key usage and name constraints as in `std.net.5`, and the client's CertificateVerify signature (ECDSA P-256 or P-384, RSA-PSS, and over TLS 1.2 also RSA PKCS#1 v1.5). A bad certificate ends the handshake with `bad_certificate`; a client that sends none is refused when `required` (`certificate_required`, or `handshake_failure` over TLS 1.2) and let in without one otherwise. Empty `roots` stop asking. It fails with kind `bad_request` when the listener has no TLS or `roots` hold no certificate. On a server's TLS connection `c.client_cert() bytes` is the DER certificate the client presented and `c.client_name() str` the common name of its subject, empty when it presented none. A listener that asks for client certificates issues no session tickets and resumes no sessions (`std.net.98`), so every connection presents its certificate. `set_certs`, `set_ocsp` and `allow_tls12` keep the setting. *(ADR 1536)*
+
+```ail norun rules=std.net.102
+use std.fs
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:8443", "cert.pem", "key.pem")?
+    l.verify_clients(fs.read_text("clients-ca.pem")?, true)?
+    c := l.accept()?
+    print("hello {c.client_name()}")
     c.close()
 ```
 

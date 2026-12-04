@@ -1,0 +1,128 @@
+# Client certificates on the TLS server (std.net.102): `verify_clients` makes
+# a listener ask for one. AIL's client has no certificate to give, so it is
+# let in without one when the listener only asks, and refused when it
+# requires one; empty roots stop asking. (Clients with certificates, good and
+# bad, over TLS 1.3 and 1.2: tools/native-tls/server-more-check.sh, with
+# OpenSSL.) Ports and the directory vary, so they are not printed.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+## Answers one line per connection, until the listener closes.
+fn answer(l net.Listener)
+    while true
+        c := l.accept() else err
+            return
+        got := c.read_line() else err
+            c.close()
+            continue
+        line := got else "none"
+        c.write("{line} client=`{c.client_name()}` cert bytes={c.client_cert().len()}\n") else err
+            c.close()
+            continue
+        c.close()
+
+## One TLS connection to the listener asking for a.test.
+fn ask(port int) str
+    c := net.connect("127.0.0.1", port) else err
+        return "connect {err.kind}"
+    c.start_tls("a.test") else err
+        c.close()
+        return "{err.kind}: {err.message}"
+    c.write("hello\n") else err
+        return "write {err.kind}"
+    got := c.read_line() else err
+        return "read {err.kind}: {err.message}"
+    c.close()
+    got else "none"
+
+fn main() !
+    args := env.args()
+    if args.len() >= 2 and args[0] == "client"
+        print(ask(args[1].to_int() else 0))
+        return
+    serve() else err
+        print("failed: {err}")
+        return err
+
+## The client side, in a child process that trusts the test CA.
+fn run_client(dir str, port str) !
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", port], opts)?
+    print(out.out.trim())
+    if out.status != 0
+        print("client exit {out.status}: {out.err.trim()}")
+
+fn serve() !
+    dir := fs.make_temp_dir("ail-mtls-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    a := net.TlsCert(cert: a_pem(), key: a_key())
+    l := net.listen_tls_certs("127.0.0.1:0", [a], ["http/1.1"])?
+    t := spawn answer(l)
+    port := l.addr().split(":")[1]
+    print("-- asked")
+    l.verify_clients(ca_pem(), false)?
+    run_client(dir, port)?
+    print("-- required")
+    l.verify_clients(ca_pem(), true)?
+    run_client(dir, port)?
+    print("-- off")
+    l.verify_clients("", false)?
+    run_client(dir, port)?
+    l.verify_clients("not PEM", true) else err
+        print("bad roots: {err.kind}: {err.message}")
+    l.close()
+    t.wait()?
+    plain := net.listen("127.0.0.1:0")?
+    plain.verify_clients(ca_pem(), true) else err
+        print("plain listener: {err.kind}: {err.message}")
+    plain.close()
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA and a.test's pair of tests/native/run/net_tls_ocsp.ail (ECDSA
+## P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBnTCCAUOgAwIBAgIUf9nRaoMqWqUvvT1Vogz8bBA+9YUwCgYIKoZIzj0EAwIw",
+        "GzEZMBcGA1UEAwwQQUlMIE9DU1AgVGVzdCBDQTAgFw0yNjEyMDQwNzA4NDRaGA8y",
+        "MTI2MTExMDA3MDg0NFowGzEZMBcGA1UEAwwQQUlMIE9DU1AgVGVzdCBDQTBZMBMG",
+        "ByqGSM49AgEGCCqGSM49AwEHA0IABCAwa1Qb+K35ONdowMIZDPlTlN2W8FfPzG44",
+        "T/oUljyeC+bQJ5ERcBAM903GzazOrFLV4q75OiSvXPRS+pYXUAKjYzBhMB0GA1Ud",
+        "DgQWBBS81ohWnUS7b8742JW1eh/TmufdSDAfBgNVHSMEGDAWgBS81ohWnUS7b874",
+        "2JW1eh/TmufdSDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggq",
+        "hkjOPQQDAgNIADBFAiEAzLdDlhvcirjOGzg/vduQcXchZz5VlqMRE/aGQpyIlIkC",
+        "IH8fRHuO1S9Od5pofkMxzBMl1wH+waNREWtb0ruOdiB1",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBoDCCAUagAwIBAgIUULr3IKqg9b65HPBMSCtZrBKgduwwCgYIKoZIzj0EAwIw",
+        "GzEZMBcGA1UEAwwQQUlMIE9DU1AgVGVzdCBDQTAgFw0yNjEyMDQwNzA4NDRaGA8y",
+        "MTI2MTExMDA3MDg0NFowDDEKMAgGA1UEAwwBYTBZMBMGByqGSM49AgEGCCqGSM49",
+        "AwEHA0IABINdFVBURxTKUFsYfTLapD4OOfVAdW+4ibQqEjbeor8befE3o4rYK1s4",
+        "5oSiSZUBoxzTIl/bqJQOiHexRxFnCl+jdTBzMBEGA1UdEQQKMAiCBmEudGVzdDAT",
+        "BgNVHSUEDDAKBggrBgEFBQcDATAJBgNVHRMEAjAAMB0GA1UdDgQWBBTenB52B/Ce",
+        "j4p175DyINCgYdeWIDAfBgNVHSMEGDAWgBS81ohWnUS7b8742JW1eh/TmufdSDAK",
+        "BggqhkjOPQQDAgNIADBFAiBpY4tdgGYyj7Xq0oU9r+ylgOXaS2ZL6pbeXtn7qbjt",
+        "WgIhALoRXzZswf3608qsfixIOA9m/L/RlI3p7fuiEcBO0Qvr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgU0eYQND4lQGWziC1",
+        "7TBOW+blK3ovHNVUybCcJZ5KPMihRANCAASDXRVQVEcUylBbGH0y2qQ+Djn1QHVv",
+        "uIm0KhI23qK/G3nxN6OK2CtbOOaEokmVAaMc0yJf26iUDoh3sUcRZwpf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
