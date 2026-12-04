@@ -1,0 +1,34 @@
+## std.net.96: `conn.send_file` sends part of an open file, and stops at its end.
+use std.fs
+use std.net
+
+fn serve(l net.Listener, path str) !
+    c := l.accept()?
+    fd := fs.fd_open(path, 0)?
+    a := c.send_file(fd, 6, 5)?
+    b := c.send_file(fd, 0, 6)?
+    # Past the end of the file: only what is there is sent.
+    z := c.send_file(fd, 11, 100)?
+    fs.fd_close(fd)
+    c.write("|{a} {b} {z}")?
+    c.close()
+
+fn main() !
+    dir := fs.make_temp_dir()?
+    path := "{dir}/f.txt"
+    fs.write_text(path, "hello world!")?
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    t := spawn serve(l, path)
+    c := net.connect("127.0.0.1", port)?
+    mut got := ""
+    while true
+        s := c.read(64)?
+        if s.len() == 0
+            break
+        got = "{got}{s}"
+    print(got)
+    c.close()
+    l.close()
+    t.wait()?
+    fs.remove(dir)?

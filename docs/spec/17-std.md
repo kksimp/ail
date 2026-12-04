@@ -2165,6 +2165,24 @@ fn main() !
     print(r.status)
 ```
 
+**std.net.96** — `c.send_file(fd int, offset int, count int) int ! NetError` writes `count` bytes of an open file to the connection `c`, starting at byte `offset` of the file, and returns how many it sent: `count`, or fewer when the file ends first (0 when `offset` is at or past the end). `fd` is a descriptor from `fs.fd_open(path, 0)` (`std.fs.45`); the call does not move or close it, so one descriptor can serve many requests and ranges. On a plain TCP connection on Linux and macOS the kernel copies the bytes from the file to the socket (`sendfile`), so they never pass through the program's memory. On a TLS connection, and on Windows, the runtime reads the file in 64 KiB parts and writes each as `write_bytes` would; the result is the same bytes. A write that makes no progress for the connection's timeout fails with kind `timed_out`, as `write` does. A negative `offset` or `count` traps. *(ADR 1530)*
+
+```ail norun rules=std.net.96
+use std.fs
+use std.net
+
+fn main() !
+    l := net.listen("127.0.0.1:8080")?
+    c := l.accept()?
+    fd := fs.fd_open("index.html", 0)?
+    m := fs.metadata("index.html")?
+    size := m.size
+    c.write("HTTP/1.1 200 OK\r\ncontent-length: {size}\r\n\r\n")?
+    c.send_file(fd, 0, size)?
+    fs.fd_close(fd)
+    c.close()
+```
+
 **std.net.32** — Readiness sets: the server waits for its listener and its parked keep-alive connections (`std.net.22`) in an `epoll` set on Linux, a `kqueue` set on macOS and a completion port on Windows, so the cost of a wait does not grow with the number of idle connections. Nothing a program can observe changes: the same requests get the same answers in any order, a quiet connection holds up no other, and the deadlines of `std.net.10` and `std.net.22` still apply. A wait on a single connection (a client call, `read`) stays `poll`. If the system gives no set, the server falls back to a `poll` loop over its connections. The native runtime only. *(ADR 1009)*
 
 ```ail norun rules=std.net.32
