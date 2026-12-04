@@ -1,0 +1,25 @@
+## `v.put(at, [f(..) par for r in 0..n])` on the device (std.gpu.57, kksimp/ail#1649 part 2): the kernel's result
+## buffer is the vector's own, written from `at`, so an in-place update (a residual add, a KV append at a position)
+## needs no new buffer and no wait.
+
+## An argument that is the vector written in place (`_out` of a `put` kernel).
+GK_INTO := 9
+
+## The result buffer of call `h` is the device vector `tok` of `len` floats, written at `at .. at + n`. A vector on the
+## host (`tok` 0) or a range outside it declines the call, so the CPU computes the list and `put` writes it (and traps).
+fn gpu_arg_into(h int, tok int, at int, len int, n int)
+    if tok == 0 or at < 0 or n < 0 or at > len - n
+        store64(h + 8 * GC_OK, 0)
+        return
+    if load64(h + 8 * GC_OK) != 0
+        if load64(h + 8 * GC_SMALL) != 0
+            store64(h + 8 * GC_SMALL, 2)
+        gpu_push(h, GK_INTO, tok)
+
+## The result buffer of call `h` that is a vector written in place, or 0 (`gpu_enqueue` takes it as the call's result).
+fn gpu_put_target(h int) int
+    argc := load64(h + 8 * GC_ARGC)
+    for k in 0..argc
+        if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_INTO
+            return load64(h + 8 * (GC_ARGS + 2 * k + 1))
+    0
