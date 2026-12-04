@@ -1,0 +1,674 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The Vulkan host for loops the compiler offloads (ADR 1496, std.gpu.60): on Linux and Windows the calls of
+## gpu.ail (`gpu_begin`, `gpu_arg_*`, `gpu_run`, `gpu_enqueue`, `gpu_vec_*`) reach the device through the few
+## functions here, in place of Metal's. The kernel is the SPIR-V module compiler/spirv appended to the MSL source;
+## its storage buffers are the call's list, `bytes` and result arguments in order, then one buffer of 64-bit words
+## holding the scalars, the lengths and the thread count. The loader (`vulkan-1.dll` on Windows, `libvulkan.so.1`
+## elsewhere) is opened with `ffi_open_lib` and every function found with `ffi_dlsym`, and each call goes through
+## `ffi_cs`, so a program that never offloads does not touch Vulkan. Anything missing (no loader, no device with a
+## compute queue and `shaderInt64`, a kernel with no module) declines, and the CPU loop runs.
+
+## Device block words: instance, physical device, device, queue, queue family, command pool, memory type count, then
+## each memory type's flags from `GVK_TYPES`, each type's heap size from `GVK_HEAPS`, each function's address and its
+## `ffi_cs` descriptor from `GVK_FN`, and the argument words of a call at `GVK_ARGW`.
+GVK_INST := 0
+GVK_PD := 1
+GVK_DEV := 2
+GVK_QUEUE := 3
+GVK_FAMILY := 4
+GVK_POOL := 5
+GVK_NTYPES := 6
+GVK_ENTRY := 7
+GVK_TYPES := 8
+GVK_HEAPS := 40
+GVK_FN := 72
+GVK_NFN := 35
+GVK_ARGW := 142
+GVK_WORDS := 154
+## Threads of a workgroup, and the workgroups of one row of a dispatch (compiler/spirv `LOCAL`, `ROW_THREADS`).
+GVK_LOCAL := 64
+GVK_ROW := 32768
+## A dispatch's words of scalars in the shared argument buffer of a command buffer: 256 bytes (the largest offset
+## alignment a device may ask), so at most 31 words and the thread count.
+GVK_SLOT := 256
+GVK_SLOTS := 256
+## Command buffer block words: the command buffer, the chunk count, then each chunk's descriptor pool and argument
+## buffer, and the dispatches recorded; a chunk holds `GVK_SLOTS` dispatches.
+GVK_CB := 0
+GVK_NCHUNK := 1
+GVK_USED := 2
+GVK_FAILED := 3
+GVK_CHUNKS := 4
+GVK_MAXCHUNK := 64
+
+## The Vulkan function `k`'s name and `ffi_cs` descriptor (`q` a word, `i` a `VkResult`).
+fn gvk_fn_name(k int) str
+    if k == 0
+        return "vkCreateInstance"
+    if k == 1
+        return "vkEnumeratePhysicalDevices"
+    if k == 2
+        return "vkGetPhysicalDeviceProperties"
+    if k == 3
+        return "vkGetPhysicalDeviceFeatures"
+    if k == 4
+        return "vkGetPhysicalDeviceQueueFamilyProperties"
+    if k == 5
+        return "vkGetPhysicalDeviceMemoryProperties"
+    if k == 6
+        return "vkCreateDevice"
+    if k == 7
+        return "vkGetDeviceQueue"
+    if k == 8
+        return "vkCreateCommandPool"
+    if k == 9
+        return "vkAllocateCommandBuffers"
+    if k == 10
+        return "vkFreeCommandBuffers"
+    if k == 11
+        return "vkCreateBuffer"
+    if k == 12
+        return "vkDestroyBuffer"
+    if k == 13
+        return "vkGetBufferMemoryRequirements"
+    if k == 14
+        return "vkAllocateMemory"
+    if k == 15
+        return "vkFreeMemory"
+    if k == 16
+        return "vkBindBufferMemory"
+    if k == 17
+        return "vkMapMemory"
+    if k == 18
+        return "vkCreateShaderModule"
+    if k == 19
+        return "vkCreateDescriptorSetLayout"
+    if k == 20
+        return "vkCreatePipelineLayout"
+    if k == 21
+        return "vkCreateComputePipelines"
+    if k == 22
+        return "vkCreateDescriptorPool"
+    if k == 23
+        return "vkDestroyDescriptorPool"
+    if k == 24
+        return "vkAllocateDescriptorSets"
+    if k == 25
+        return "vkUpdateDescriptorSets"
+    if k == 26
+        return "vkBeginCommandBuffer"
+    if k == 27
+        return "vkEndCommandBuffer"
+    if k == 28
+        return "vkCmdBindPipeline"
+    if k == 29
+        return "vkCmdBindDescriptorSets"
+    if k == 30
+        return "vkCmdDispatch"
+    if k == 31
+        return "vkCmdPipelineBarrier"
+    if k == 32
+        return "vkQueueSubmit"
+    if k == 33
+        return "vkQueueWaitIdle"
+    "vkDestroyShaderModule"
+
+fn gvk_fn_desc(k int) str
+    if k == 2 or k == 3 or k == 5
+        return "qq:"
+    if k == 0 or k == 1 or k == 9 or k == 24
+        return "qqq:i"
+    if k == 4 or k == 12 or k == 13 or k == 15 or k == 23 or k == 28 or k == 34
+        return "qqq:"
+    if k == 7 or k == 10 or k == 30
+        return "qqqq:"
+    if k == 17 or k == 21
+        return "qqqqqq:i"
+    if k == 25
+        return "qqqqq:"
+    if k == 26
+        return "qq:i"
+    if k == 27 or k == 33
+        return "q:i"
+    if k == 29
+        return "qqqqqqqq:"
+    if k == 31
+        return "qqqqqqqqqq:"
+    "qqqq:i"
+
+## Calls Vulkan function `k` with up to ten word arguments; the result word (a `VkResult` in its low 32 bits).
+fn gvk_call(vk int, k int, a int, b int, c int, d int, e int, f int, g int, h int, i int, j int) int
+    w := vk + 8 * GVK_ARGW
+    store64(w, a)
+    store64(w + 8, b)
+    store64(w + 16, c)
+    store64(w + 24, d)
+    store64(w + 32, e)
+    store64(w + 40, f)
+    store64(w + 48, g)
+    store64(w + 56, h)
+    store64(w + 64, i)
+    store64(w + 72, j)
+    ffi_cs(load64(vk + 8 * (GVK_FN + 2 * k)), str_at(load64(vk + 8 * (GVK_FN + 2 * k + 1))), w)
+
+## `gvk_call` of a function that returns a `VkResult`: true for `VK_SUCCESS`.
+fn gvk_ok(vk int, k int, a int, b int, c int, d int, e int, f int) bool
+    gvk_call(vk, k, a, b, c, d, e, f, 0, 0, 0, 0).bit_and(4294967295) == 0
+
+fn gvk_u32(a int) int
+    load64(a).bit_and(4294967295)
+
+fn gvk_st32(a int, v int)
+    for k in 0..4
+        store8(a + k, v.shr(8 * k).bit_and(255))
+
+fn gvk_w32(lo int, hi int) int
+    lo.bit_and(4294967295).bit_or(hi.bit_and(4294967295).shl(32))
+
+## A zeroed block of `n` words for a Vulkan structure.
+fn gvk_rec(n int) int
+    mem_alloc(8 * n)
+
+## Opens the Vulkan device for the offload (`gpu_init` on Linux and Windows): the loader, then the best device with a
+## compute queue and `shaderInt64` (discrete, integrated, virtual, other, then a CPU one such as lavapipe). The
+## device block goes in the state's `GS_DEV`; the state's tables are made as for Metal.
+fn gvk_init(st int) bool
+    lib := ffi_open_lib(if target() == 3 then "vulkan-1.dll" else "libvulkan.so.1")
+    if lib == 0
+        return false
+    vk := mem_alloc(8 * GVK_WORDS)
+    for k in 0..GVK_NFN
+        p := gpu_sym(lib, gvk_fn_name(k))
+        if p == 0
+            return false
+        store64(vk + 8 * (GVK_FN + 2 * k), p)
+        store64(vk + 8 * (GVK_FN + 2 * k + 1), str_addr(gvk_fn_desc(k)))
+    store64(vk + 8 * GVK_ENTRY, mem_cstr("main"))
+    app := gvk_rec(6)
+    store64(app + 16, mem_cstr("ail"))
+    store64(app + 40, gvk_w32(0, 4198400))
+    ci := gvk_rec(8)
+    store64(ci, 1)
+    store64(ci + 24, app)
+    cell := gvk_rec(1)
+    if not gvk_ok(vk, 0, ci, 0, cell, 0, 0, 0)
+        return false
+    inst := load64(cell)
+    store64(vk + 8 * GVK_INST, inst)
+    cnt := gvk_rec(1)
+    store64(cnt, 8)
+    pds := gvk_rec(8)
+    r := gvk_call(vk, 1, inst, cnt, pds, 0, 0, 0, 0, 0, 0, 0).bit_and(4294967295)
+    if r != 0 and r != 5
+        return false
+    mut best := 0
+    mut best_score := -1
+    mut best_family := 0
+    props := gvk_rec(130)
+    feats := gvk_rec(28)
+    fcount := gvk_rec(1)
+    fams := gvk_rec(96)
+    for i in 0..gvk_u32(cnt)
+        pd := load64(pds + 8 * i)
+        gvk_call(vk, 2, pd, props, 0, 0, 0, 0, 0, 0, 0, 0)
+        gvk_call(vk, 3, pd, feats, 0, 0, 0, 0, 0, 0, 0, 0)
+        store64(fcount, 32)
+        gvk_call(vk, 4, pd, fcount, fams, 0, 0, 0, 0, 0, 0, 0)
+        mut family := -1
+        for j in 0..gvk_u32(fcount)
+            if family < 0 and gvk_u32(fams + 24 * j).bit_and(2) != 0
+                family = j
+        kind := gvk_u32(props + 16)
+        score := if kind
+            == 2 then 4 else if kind
+            == 1 then 3 else if kind
+            == 3 then 2 else if kind
+            == 0 then 1 else 0
+        # shaderInt64, feature 40: `int` is 64-bit in every kernel.
+        if family >= 0 and gvk_u32(feats + 160) != 0 and score > best_score
+            best = pd
+            best_score = score
+            best_family = family
+    if best == 0
+        return false
+    store64(vk + 8 * GVK_PD, best)
+    store64(vk + 8 * GVK_FAMILY, best_family)
+    prio := gvk_rec(1)
+    store64(prio, 1065353216)
+    qci := gvk_rec(5)
+    store64(qci, 2)
+    store64(qci + 16, gvk_w32(0, best_family))
+    store64(qci + 24, 1)
+    store64(qci + 32, prio)
+    feat := gvk_rec(28)
+    store64(feat + 160, 1)
+    dci := gvk_rec(9)
+    store64(dci, 3)
+    store64(dci + 16, gvk_w32(0, 1))
+    store64(dci + 24, qci)
+    store64(dci + 64, feat)
+    if not gvk_ok(vk, 6, best, dci, 0, cell, 0, 0)
+        return false
+    dev := load64(cell)
+    store64(vk + 8 * GVK_DEV, dev)
+    gvk_call(vk, 7, dev, best_family, 0, cell, 0, 0, 0, 0, 0, 0)
+    store64(vk + 8 * GVK_QUEUE, load64(cell))
+    pci := gvk_rec(3)
+    store64(pci, 39)
+    store64(pci + 16, gvk_w32(0, best_family))
+    if not gvk_ok(vk, 8, dev, pci, 0, cell, 0, 0)
+        return false
+    store64(vk + 8 * GVK_POOL, load64(cell))
+    mp := gvk_rec(65)
+    gvk_call(vk, 5, best, mp, 0, 0, 0, 0, 0, 0, 0, 0)
+    ntypes := gvk_u32(mp)
+    store64(vk + 8 * GVK_NTYPES, if ntypes > 32 then 32 else ntypes)
+    for t in 0..load64(vk + 8 * GVK_NTYPES)
+        store64(vk + 8 * (GVK_TYPES + t), gvk_u32(mp + 4 + 8 * t))
+        heap := gvk_u32(mp + 8 + 8 * t)
+        store64(vk + 8 * (GVK_HEAPS + t), load64(mp + 264 + 16 * (if heap > 15 then 15 else heap)))
+    store64(st + 8 * GS_DEV, vk)
+    store64(st + 8 * GS_FRAME, mem_alloc(8 * 27))
+    store64(st + 8 * GS_PSO, mem_alloc(8 * 3 * GPU_PSO_MAX))
+    store64(st + 8 * GS_POOL, mem_alloc(8 * 3 * GPU_POOL_MAX))
+    store64(st + 8 * GS_MIN, gpu_min_n())
+    store64(st + 8 * GS_BUF, alloc(8 * 4 * GPU_BUF_MAX, KIND_LDATA))
+    store64(st + 8 * GS_SEEN, mem_alloc(8 * 2 * GPU_SEEN_MAX))
+    store64(st + 8 * GS_PEND, mem_alloc(8 * GPU_PEND_MAX))
+    true
+
+## The rank of memory type `t` for a mapped buffer: device memory the host maps with a heap of at least 1 GiB (Resizable
+## BAR, an integrated GPU, a CPU device) 3, host memory 2, the small mapped window of a discrete GPU 1, unmapped 0
+## (std.gpu.59's order).
+fn gvk_rank(vk int, t int) int
+    f := load64(vk + 8 * (GVK_TYPES + t))
+    if f.bit_and(6) != 6
+        return 0
+    dl := f.bit_and(1) == 1
+    if dl and load64(vk + 8 * (GVK_HEAPS + t)) >= 1073741824
+        return 3
+    if not dl
+        return 2
+    1
+
+## A mapped, coherent buffer of `size` bytes (rounded up to 16): a block of the buffer, its memory, the mapped address
+## (`gpu_contents`) and the size; 0 when the device refuses.
+fn gvk_buffer(st int, size int) int
+    vk := load64(st + 8 * GS_DEV)
+    dev := load64(vk + 8 * GVK_DEV)
+    n := (size + 15) / 16 * 16
+    bci := gvk_rec(7)
+    store64(bci, 12)
+    store64(bci + 24, n)
+    # storage, and the source and destination of a copy
+    store64(bci + 32, 35)
+    cell := gvk_rec(1)
+    if not gvk_ok(vk, 11, dev, bci, 0, cell, 0, 0)
+        return 0
+    buf := load64(cell)
+    req := gvk_rec(3)
+    gvk_call(vk, 13, dev, buf, req, 0, 0, 0, 0, 0, 0, 0)
+    bits := gvk_u32(req + 16)
+    mut memory := 0
+    for want in [3, 2, 1]
+        for t in 0..load64(vk + 8 * GVK_NTYPES)
+            if memory == 0 and bits.shr(t).bit_and(1) == 1 and gvk_rank(vk, t) == want
+                ai := gvk_rec(4)
+                store64(ai, 5)
+                store64(ai + 16, load64(req))
+                store64(ai + 24, t)
+                if gvk_ok(vk, 14, dev, ai, 0, cell, 0, 0)
+                    memory = load64(cell)
+                mem_drop(ai)
+    mem_drop(bci)
+    mem_drop(req)
+    if memory == 0
+        gvk_call(vk, 12, dev, buf, 0, 0, 0, 0, 0, 0, 0, 0)
+        mem_drop(cell)
+        return 0
+    gvk_call(vk, 16, dev, buf, memory, 0, 0, 0, 0, 0, 0, 0)
+    if not gvk_ok(vk, 17, dev, memory, 0, -1, 0, cell)
+        gvk_call(vk, 12, dev, buf, 0, 0, 0, 0, 0, 0, 0, 0)
+        gvk_call(vk, 15, dev, memory, 0, 0, 0, 0, 0, 0, 0, 0)
+        mem_drop(cell)
+        return 0
+    b := mem_alloc(32)
+    store64(b, buf)
+    store64(b + 8, memory)
+    store64(b + 16, load64(cell))
+    store64(b + 24, n)
+    mem_drop(cell)
+    b
+
+## The host address of a buffer's memory: Metal's `contents`, or the mapped address of a Vulkan buffer.
+fn gpu_contents(st int, buf int) int
+    if target() != 2
+        return load64(buf + 16)
+    gpu_msg(st, buf, "contents", 0, 0, 0, 0)
+
+## Releases a buffer made by `gpu_buffer`.
+fn gpu_release_buf(st int, buf int)
+    if target() != 2
+        vk := load64(st + 8 * GS_DEV)
+        dev := load64(vk + 8 * GVK_DEV)
+        gvk_call(vk, 12, dev, load64(buf), 0, 0, 0, 0, 0, 0, 0, 0)
+        gvk_call(vk, 15, dev, load64(buf + 8), 0, 0, 0, 0, 0, 0, 0, 0)
+        mem_drop(buf)
+        return
+    gpu_msg(st, buf, "release", 0, 0, 0, 0)
+
+## The value of hex digit `c`, or -1.
+fn gvk_hex(c int) int
+    if c >= 48 and c <= 57
+        return c - 48
+    if c >= 97 and c <= 102
+        return c - 87
+    -1
+
+## The byte offset in `src` of the SPIR-V words after compiler/spirv's marker `// spirv:`, or -1.
+fn gvk_module_at(src str) int
+    a := str_addr(src) + 16
+    n := load64(str_addr(src))
+    mark := "// spirv:"
+    m := load64(str_addr(mark))
+    mut i := n - m
+    while i >= 0
+        if load8(a + i) == 47 and load8(a + i + 1) == 47 and load8(a + i + 3) == 115
+            mut same := true
+            for k in 0..m
+                if load8(a + i + k) != load8(str_addr(mark) + 16 + k)
+                    same = false
+            if same
+                return i + m
+        i -= 1
+    -1
+
+## Whether the kernel source carries a SPIR-V module (std.gpu.60): a call without one declines on Vulkan.
+fn gvk_has_module(src str) bool
+    target() == 2 or gvk_module_at(src) >= 0
+
+## The pipeline of the kernel in `src` (its SPIR-V module), kept by the source's address like Metal's: a block of the
+## pipeline, its layout and its descriptor set layout, and the storage buffers it binds; 0 when the device refuses it.
+## `out` word 0 gets the workgroup's threads.
+fn gvk_pipeline(st int, src str, out int) int
+    key := str_addr(src)
+    tab := load64(st + 8 * GS_PSO)
+    np := load64(st + 8 * GS_NPSO)
+    for i in 0..np
+        if load64(tab + 24 * i) == key
+            store64(out, load64(tab + 24 * i + 16))
+            return load64(tab + 24 * i + 8)
+    at := gvk_module_at(src)
+    if at < 0
+        return 0
+    a := str_addr(src) + 16
+    nw := (load64(str_addr(src)) - at) / 8
+    if nw < 5
+        return 0
+    code := mem_alloc(4 * nw + 8)
+    for w in 0..nw
+        mut v := 0
+        for k in 0..8
+            v = v * 16 + gvk_hex(load8(a + at + 8 * w + k))
+        gvk_st32(code + 4 * w, v)
+    # The storage buffers: one more than the largest `Binding` decoration (OpDecorate id 33 n).
+    mut nb := 0
+    mut i := 5
+    while i < nw
+        word := gvk_u32(code + 4 * i)
+        len := word.shr(16)
+        if word.bit_and(65535) == 71 and len == 4 and gvk_u32(code + 4 * (i + 2)) == 33
+            b := gvk_u32(code + 4 * (i + 3)) + 1
+            if b > nb
+                nb = b
+        i += if len > 0 then len else 1
+    vk := load64(st + 8 * GS_DEV)
+    dev := load64(vk + 8 * GVK_DEV)
+    cell := gvk_rec(1)
+    smci := gvk_rec(5)
+    store64(smci, 16)
+    store64(smci + 24, 4 * nw)
+    store64(smci + 32, code)
+    if not gvk_ok(vk, 18, dev, smci, 0, cell, 0, 0)
+        return 0
+    module := load64(cell)
+    binds := gvk_rec(3 * nb)
+    for b in 0..nb
+        store64(binds + 24 * b, gvk_w32(b, 7))
+        store64(binds + 24 * b + 8, gvk_w32(1, 32))
+    dslci := gvk_rec(4)
+    store64(dslci, 32)
+    store64(dslci + 16, gvk_w32(0, nb))
+    store64(dslci + 24, binds)
+    if not gvk_ok(vk, 19, dev, dslci, 0, cell, 0, 0)
+        return 0
+    dsl := load64(cell)
+    lay := gvk_rec(1)
+    store64(lay, dsl)
+    plci := gvk_rec(6)
+    store64(plci, 30)
+    store64(plci + 16, gvk_w32(0, 1))
+    store64(plci + 24, lay)
+    if not gvk_ok(vk, 20, dev, plci, 0, cell, 0, 0)
+        return 0
+    layout := load64(cell)
+    cpci := gvk_rec(12)
+    store64(cpci, 29)
+    store64(cpci + 24, 18)
+    store64(cpci + 40, gvk_w32(0, 32))
+    store64(cpci + 48, module)
+    store64(cpci + 56, load64(vk + 8 * GVK_ENTRY))
+    store64(cpci + 72, layout)
+    store64(cpci + 88, gvk_w32(-1, 0))
+    ok := gvk_ok(vk, 21, dev, 0, 1, cpci, 0, cell)
+    gvk_call(vk, 34, dev, module, 0, 0, 0, 0, 0, 0, 0, 0)
+    mem_drop(code)
+    if not ok
+        return 0
+    pso := mem_alloc(32)
+    store64(pso, load64(cell))
+    store64(pso + 8, layout)
+    store64(pso + 16, dsl)
+    store64(pso + 24, nb)
+    store64(out, GVK_LOCAL)
+    if np < GPU_PSO_MAX
+        store64(tab + 24 * np, key)
+        store64(tab + 24 * np + 8, pso)
+        store64(tab + 24 * np + 16, GVK_LOCAL)
+        store64(st + 8 * GS_NPSO, np + 1)
+    pso
+
+## A command buffer, begun, as a block (`GVK_CB` ...): Metal's `commandBuffer`. 0 when the device refuses.
+fn gvk_cmd(st int) int
+    vk := load64(st + 8 * GS_DEV)
+    dev := load64(vk + 8 * GVK_DEV)
+    cbai := gvk_rec(4)
+    store64(cbai, 40)
+    store64(cbai + 16, load64(vk + 8 * GVK_POOL))
+    store64(cbai + 24, gvk_w32(0, 1))
+    cell := gvk_rec(1)
+    begin := gvk_rec(4)
+    store64(begin, 42)
+    store64(begin + 16, 1)
+    ok := gvk_ok(vk, 9, dev, cbai, cell, 0, 0, 0) and gvk_ok(
+        vk,
+        26,
+        load64(cell),
+        begin,
+        0,
+        0,
+        0,
+        0,
+    )
+    cb := load64(cell)
+    mem_drop(cbai)
+    mem_drop(cell)
+    mem_drop(begin)
+    if not ok
+        return 0
+    cmd := mem_alloc(8 * (GVK_CHUNKS + 2 * GVK_MAXCHUNK))
+    store64(cmd + 8 * GVK_CB, cb)
+    cmd
+
+## A new chunk of descriptor sets and argument words for `GVK_SLOTS` dispatches; false when there is no room.
+fn gvk_chunk(st int, cmd int) bool
+    vk := load64(st + 8 * GS_DEV)
+    dev := load64(vk + 8 * GVK_DEV)
+    nc := load64(cmd + 8 * GVK_NCHUNK)
+    if nc >= GVK_MAXCHUNK
+        return false
+    psz := gvk_rec(1)
+    store64(psz, gvk_w32(7, GVK_SLOTS * (GPU_MAX_ARGS + 1)))
+    dpci := gvk_rec(5)
+    store64(dpci, 33)
+    store64(dpci + 16, gvk_w32(0, GVK_SLOTS))
+    store64(dpci + 24, 1)
+    store64(dpci + 32, psz)
+    cell := gvk_rec(1)
+    ok := gvk_ok(vk, 22, dev, dpci, 0, cell, 0, 0)
+    pool := load64(cell)
+    mem_drop(psz)
+    mem_drop(dpci)
+    mem_drop(cell)
+    if not ok
+        return false
+    args := gvk_buffer(st, GVK_SLOT * GVK_SLOTS)
+    if args == 0
+        gvk_call(vk, 23, dev, pool, 0, 0, 0, 0, 0, 0, 0, 0)
+        return false
+    store64(cmd + 8 * (GVK_CHUNKS + 2 * nc), pool)
+    store64(cmd + 8 * (GVK_CHUNKS + 2 * nc + 1), args)
+    store64(cmd + 8 * GVK_NCHUNK, nc + 1)
+    true
+
+## Records the call `h` as one dispatch into the command buffer `cmd`, with a barrier after it so a later dispatch
+## sees what it wrote (Metal's `gpu_encode`). A failure marks the command buffer, and its commit reports it.
+fn gvk_encode(st int, cmd int, h int, pso int)
+    if cmd == 0
+        return
+    vk := load64(st + 8 * GS_DEV)
+    dev := load64(vk + 8 * GVK_DEV)
+    n := load64(h + 8 * GC_N)
+    argc := load64(h + 8 * GC_ARGC)
+    used := load64(cmd + 8 * GVK_USED)
+    if used % GVK_SLOTS == 0 and used / GVK_SLOTS >= load64(cmd + 8 * GVK_NCHUNK)
+        if not gvk_chunk(st, cmd)
+            store64(cmd + 8 * GVK_FAILED, 1)
+            return
+    chunk := cmd + 8 * (GVK_CHUNKS + 2 * (used / GVK_SLOTS))
+    slot := used % GVK_SLOTS
+    args := load64(chunk + 8)
+    words := load64(args + 16) + GVK_SLOT * slot
+    nb := load64(pso + 24)
+    # The buffers in order, then the scalars' words and the thread count.
+    infos := gvk_rec(3 * nb)
+    mut b := 0
+    mut w := 0
+    for k in 0..argc
+        kind := load64(h + 8 * (GC_ARGS + 2 * k))
+        v := load64(h + 8 * (GC_ARGS + 2 * k + 1))
+        if kind == GK_BUF or kind == GK_KEEP or kind == GK_OUT
+            if b < nb - 1
+                store64(infos + 24 * b, load64(v))
+                store64(infos + 24 * b + 16, -1)
+            b += 1
+        elif w < GVK_SLOT / 8 - 1
+            store64(words + 8 * w, v)
+            w += 1
+    store64(words + 8 * w, n)
+    if b != nb - 1 or w >= GVK_SLOT / 8 - 1
+        store64(cmd + 8 * GVK_FAILED, 1)
+        mem_drop(infos)
+        return
+    store64(infos + 24 * b, load64(args))
+    store64(infos + 24 * b + 8, GVK_SLOT * slot)
+    store64(infos + 24 * b + 16, GVK_SLOT)
+    lay := gvk_rec(1)
+    store64(lay, load64(pso + 16))
+    dsai := gvk_rec(5)
+    store64(dsai, 34)
+    store64(dsai + 16, load64(chunk))
+    store64(dsai + 24, 1)
+    store64(dsai + 32, lay)
+    set := gvk_rec(1)
+    got := gvk_ok(vk, 24, dev, dsai, set, 0, 0, 0)
+    mem_drop(lay)
+    mem_drop(dsai)
+    if not got
+        store64(cmd + 8 * GVK_FAILED, 1)
+        mem_drop(infos)
+        mem_drop(set)
+        return
+    writes := gvk_rec(8 * nb)
+    for k in 0..nb
+        e := writes + 64 * k
+        store64(e, 35)
+        store64(e + 16, load64(set))
+        store64(e + 24, gvk_w32(k, 0))
+        store64(e + 32, gvk_w32(1, 7))
+        store64(e + 48, infos + 24 * k)
+    gvk_call(vk, 25, dev, nb, writes, 0, 0, 0, 0, 0, 0, 0)
+    cb := load64(cmd + 8 * GVK_CB)
+    gvk_call(vk, 28, cb, 1, load64(pso), 0, 0, 0, 0, 0, 0, 0)
+    gvk_call(vk, 29, cb, 1, load64(pso + 8), 0, 1, set, 0, 0, 0, 0)
+    groups := (n + GVK_LOCAL - 1) / GVK_LOCAL
+    gx := if groups < GVK_ROW then groups else GVK_ROW
+    gvk_call(vk, 30, cb, gx, (groups + GVK_ROW - 1) / GVK_ROW, 1, 0, 0, 0, 0, 0, 0)
+    bar := gvk_rec(3)
+    store64(bar, 46)
+    store64(bar + 16, gvk_w32(64, 96))
+    gvk_call(vk, 31, cb, 2048, 2048, 0, 1, bar, 0, 0, 0, 0)
+    store64(cmd + 8 * GVK_USED, used + 1)
+    mem_drop(infos)
+    mem_drop(writes)
+    mem_drop(set)
+    mem_drop(bar)
+
+## Ends the command buffer, submits it, waits for the queue, and frees it with its descriptor pools and argument
+## buffers (Metal's `commit`, `waitUntilCompleted` and `status`): 1 when it ran, 0 when anything failed.
+fn gvk_commit_wait(st int, cmd int) int
+    vk := load64(st + 8 * GS_DEV)
+    dev := load64(vk + 8 * GVK_DEV)
+    cb := load64(cmd + 8 * GVK_CB)
+    hbar := gvk_rec(3)
+    store64(hbar, 46)
+    store64(hbar + 16, gvk_w32(64, 8192))
+    gvk_call(vk, 31, cb, 2048, 16384, 0, 1, hbar, 0, 0, 0, 0)
+    mut ok := load64(cmd + 8 * GVK_FAILED) == 0
+    ok = gvk_ok(vk, 27, cb, 0, 0, 0, 0, 0) and ok
+    cbs := gvk_rec(1)
+    store64(cbs, cb)
+    if ok
+        si := gvk_rec(9)
+        store64(si, 4)
+        store64(si + 40, 1)
+        store64(si + 48, cbs)
+        queue := load64(vk + 8 * GVK_QUEUE)
+        ok = gvk_ok(vk, 32, queue, 1, si, 0, 0, 0) and gvk_ok(vk, 33, queue, 0, 0, 0, 0, 0)
+        mem_drop(si)
+    gvk_call(vk, 10, dev, load64(vk + 8 * GVK_POOL), 1, cbs, 0, 0, 0, 0, 0, 0)
+    mem_drop(hbar)
+    mem_drop(cbs)
+    for c in 0..load64(cmd + 8 * GVK_NCHUNK)
+        gvk_call(vk, 23, dev, load64(cmd + 8 * (GVK_CHUNKS + 2 * c)), 0, 0, 0, 0, 0, 0, 0, 0)
+        gpu_release_buf(st, load64(cmd + 8 * (GVK_CHUNKS + 2 * c + 1)))
+    mem_drop(cmd)
+    if ok then 1 else 0
+
+## A new command buffer: Metal's `commandBuffer`, or a begun Vulkan one (0 when the device refuses).
+fn gpu_cmd(st int) int
+    if target() != 2
+        return gvk_cmd(st)
+    gpu_msg(st, load64(st + 8 * GS_QUEUE), "commandBuffer", 0, 0, 0, 0)
+
+## Commits the command buffer and waits for it: 1 when it ran, 0 when it failed (or was never made).
+fn gpu_commit_wait(st int, cmd int) int
+    if cmd == 0
+        return 0
+    if target() != 2
+        return gvk_commit_wait(st, cmd)
+    gpu_msg(st, cmd, "commit", 0, 0, 0, 0)
+    gpu_msg(st, cmd, "waitUntilCompleted", 0, 0, 0, 0)
+    if gpu_msg(st, cmd, "status", 0, 0, 0, 0) == 4 then 1 else 0

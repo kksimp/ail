@@ -67,12 +67,17 @@ fn rows_q6kk(
     kp := (k + 3) / 4 * 4
     padded := kp != k
     groups := 16 * nb
-    step := (ROWS_CHUNK / (tw * groups)).max(1)
-    out := list_news(1)
-    # `sx` and `cx` padded with zeros to `kp` tokens, and a row out of `kp` doubles, when `k` is not a multiple of 4.
-    pad := list_news(if padded then kp * (2 * groups + 1) else 1)
-    pp := load64(list_addr(pad) + 16)
-    blk := alloc_raw(128, KIND_ATOMIC)
+    step := (ROWS_CHUNK / (tw * groups)).max(1).min(r1 - r0)
+    # In `rows_scratch` (no heap block a call, ADR 1469): 128 bytes of `blk`, 32 of the join's words, `sx` and `cx` padded
+    # with zeros to `kp` tokens and a row out of `kp` doubles when `k` is not a multiple of 4, then the sums of a chunk.
+    pp := 160
+    so := pp + (if padded then (8 * kp * (2 * groups + 1) + 63) / 64 * 64 else 0)
+    need := so + 8 * tw * groups * step
+    mut base := rows_scratch(need)
+    if base == 0
+        base = alloc_raw(need, KIND_ATOMIC)
+    blk := base
+    sums := base + so
     store64(blk + 8, nb)
     store64(blk + 24, 8 * tw)
     store64(blk + 48, 210 * nb)
@@ -82,20 +87,28 @@ fn rows_q6kk(
     store64(blk + 56, load64(list_addr(sx) + 16))
     store64(blk + 72, if one then load64(list_addr(cx) + 16) else 0)
     if padded
-        rows_pad(load64(list_addr(sx) + 16), pp, groups, k, kp)
-        store64(blk + 56, pp)
+        rows_pad(load64(list_addr(sx) + 16), base + pp, groups, k, kp)
+        store64(blk + 56, base + pp)
         if one
-            rows_pad(load64(list_addr(cx) + 16), pp + 8 * kp * groups, groups, k, kp)
-            store64(blk + 72, pp + 8 * kp * groups)
-    blkj := alloc_raw(32, KIND_ATOMIC)
+            rows_pad(load64(list_addr(cx) + 16), base + pp + 8 * kp * groups, groups, k, kp)
+            store64(blk + 72, base + pp + 8 * kp * groups)
+    blkj := base + 128
     store64(blkj + 8, k)
     store64(blkj + 24, 8 * tw)
     wp := str_addr(w) + 16 + wo
+    x := str_addr(xt) + 16
     mut a := r0
     while a < r1
         b := r1.min(a + step)
-        bmq_run(3, out, w, wo, xt, nb, a.shl(32).bit_or(b))
-        o := load64(list_addr(out) + 16)
+        # `block_q6_k`'s kernel of the CPU (bmq_run, kind 3, two or more lanes) into the scratch.
+        p := wp + 210 * nb * a
+        if dp_z()
+            vec_mq6k_dz(p, x, sums, nb, b - a, tw)
+        elif dp_ok()
+            vec_mq6k_dp(p, x, sums, nb, b - a, tw)
+        else
+            vec_mq6k(p, x, sums, nb, b - a, tw)
+        o := sums
         if not one
             store64(blkj, o)
             store64(blkj + 16, (b - a) * groups)
@@ -105,7 +118,7 @@ fn rows_q6kk(
         store64(blk, o)
         store64(blk + 40, wp + a * 210 * nb)
         if padded
-            sc := pp + 16 * kp * groups
+            sc := base + pp + 16 * kp * groups
             for _r in a..b
                 store64(blk + 80, sc)
                 store64(blk + 16, 1)
