@@ -854,3 +854,72 @@ fn main() ! gpu.GpuError
     dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
     print(out.read_f32(32)[0])
 ```
+
+## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
+
+**std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
+`nvcuda.dll` on Windows, both found by one `extern c` declaration, `ffi.load.1`): device 0, or the number in `AIL_CUDA_DEVICE`.
+It fails with a `GpuError` of this rule where there is no driver or no device; off macOS, `gpu.open()` opens it where a CUDA
+driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
+buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
+wrote. Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
+into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
+sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
+this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
+no MSL. `gpu.cuda_ptx(kind)` is the PTX of a kernel, on any host. No toolkit, `nvcc` or other compiler is involved.
+tests/cases/std_gpu_cuda.ail translates every kernel and, with a device, compares `block_u4i8` with the CPU. *(ADR 1494)*
+
+```ail rules=std.gpu.58 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open_cuda() else e
+        print(e.why)
+        return
+    b := dev.buffer(8)?
+    b.write_i32([1, 2])
+    print("{dev.name()}: {b.read_i32(2)}")
+```
+
+**std.gpu.59** — *(experimental)* Vulkan on Windows and discrete GPUs. On Windows `gpu.open()` opens a Vulkan device as
+std.gpu.22 does on Linux, through `vulkan-1.dll` (every AMD, NVIDIA and Intel driver installs it;
+without it `open` fails with a `GpuError` that starts `std.gpu.1`). On a discrete GPU the buffers of
+`dev.upload`, `dev.upload_range` and `dev.map_range` are device memory the host does not map, zeroed, filled through
+a host-visible staging buffer (at most 64 MiB a copy) before the call returns, and visible to kernels submitted
+after it; `Buffer.put_range`, `Buffer.take` and the `read_*` and `write_*` methods of such a buffer go through a
+staging copy too. `dev.buffer(size)` stays host-visible: device memory the host maps where that heap is at least
+1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
+BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. `dev.force_local()`
+makes any Vulkan device keep uploads in device memory, for testing; on Metal it does nothing. *(ADR 1495)*
+
+```ail rules=std.gpu.59 norun
+use std.gpu
+
+fn main() ! gpu.GpuError
+    dev := gpu.open_vulkan() else
+        print("no Vulkan device")
+        return
+    dev.force_local()
+    w := dev.upload(bytes.from_list([7.to_u8() for _ in 0..64]))?
+    print(w.take(4).len())
+```
+
+**std.gpu.60** — *(experimental)* `--accel` on Linux and Windows. The comprehensions std.gpu.6 offloads to Metal on
+macOS run on a Vulkan device there (`libvulkan.so.1`, `vulkan-1.dll`; the best of discrete, integrated, virtual, other
+and CPU devices with a compute queue and `shaderInt64`), under the same rules: the same subset, arguments, minimum,
+`--deny accel`, `--deterministic`, fallback and `gpu.Vec` queueing (std.gpu.8). The kernel is SPIR-V 1.3 the compiler
+emits for the same function (`compiler/spirv`): `int` is a 64-bit integer, `float` single precision, every float add,
+subtract, multiply and divide without contraction, `and` and `or` evaluate their right side only when it decides, and
+`sqrt`, `abs`, `min` and `max` are those of `GLSL.std.450`. A kernel outside that emitter's subset (a sized-integer
+value, a float `%`) has no module and runs on the CPU off macOS; `AIL_PAR_LOG=1` says so. Buffers are host-visible
+memory, as Metal's shared buffers are. *(ADR 1496)*
+
+```ail rules=std.gpu.60 norun
+fn scale(xs List[float], k float, i int) float
+    xs[i] * k
+
+fn main()
+    xs := [i.to_float() for i in 0..8192]
+    ys := [scale(xs, 0.5, i) par for i in 0..8192]
+    print(ys[3])
+```

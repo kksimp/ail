@@ -39,9 +39,13 @@ lanes past the tokens are allowed, so `block_i8` lanes of three-plane tokens can
   thread was as fast or faster. Each call took a new heap block for its sums (about 50 KB, past the small-block sizes),
   and a prompt makes tens of thousands of calls from `par` tasks, so collections came often. The call now takes no heap
   memory after `rows_room`: its control words, padded scales and sums live in a buffer per thread slot, mapped outside
-  the collected heap and kept in the pool block (`P_RQ3`, two words a slot). On 4 cloud cores, 15 runs of 5 tokens in
+  the collected heap and kept in the pool block (`P_ROWS_SCR`, two words a slot). On 4 cloud cores, 15 runs of 5 tokens in
   `par`, 8,960 x 1,536: 35.1 to 17.4 ms with 8 rows a task, 21.6 to 17.1 ms with 32. `bytes_rows_q4k_planes_par` checks
   the rows from many tasks at once on two widths while others allocate.
+- 2026-12-04: the same buffer (`rows_scratch`, rt/native/rows.ail) serves `rows_q4_k` for two or more tokens (the
+  `--act 8` prompt, through `rows_q4k_lanes`, the one-lane form of the same code) and `rows_q6_k` for tokens in lanes
+  where its two-pass path runs (three planes, or one plane without the dot product instructions). Neither allocates
+  after `rows_room` now. `bytes_rows_q6kk_par` is the Q6_K check from many tasks.
 
 ## Rejected alternatives
 
