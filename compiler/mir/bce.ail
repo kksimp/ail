@@ -767,6 +767,43 @@ fn data_lists(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) Map[int
 ## The outermost loop at least `depth` levels around `lp` with `r` defined
 ## before it, in which no call, `set` or `push` can change `r` or its rows
 ## (the scans and row floors the guards add are not counted), else -1.
+## The passes of the nest from loop `o` in to `lp`, as known before `o`: the product of the trip counts of the
+## counted loops between them whose start and bound are defined outside `o`, one for the others (a pass runs at
+## least once there). Emitted in `pre` as `rt.datarange_work` calls, which saturate.
+fn scan_budget(
+    f Func,
+    defs List[Def],
+    loops List[LoopInfo],
+    lp LoopInfo,
+    o LoopInfo,
+    mut gd Guard,
+    pre int,
+    mut floor_pre List[int],
+    mut floor_call List[Inst],
+) int
+    mut acc := gd.value(Ty.Int)
+    mut one := inst(acc, "const", [])
+    one.imm = 1
+    floor_pre.push(pre)
+    floor_call.push(one)
+    for q in loops
+        if not (o.member[q.header] and q.member[lp.header])
+            continue
+        c := counted(f, defs, q) else continue
+        if not (outside(defs, o, c.lo) and outside(defs, o, c.bound))
+            continue
+        next := gd.value(Ty.Int)
+        mut w := inst(next, "call", [acc, c.lo, c.bound])
+        w.name = "rt.datarange_work"
+        floor_pre.push(pre)
+        floor_call.push(w)
+        acc = next
+    acc
+
+## Whether `v` is defined outside loop `o` (so it is known in `o`'s preheader).
+fn outside(defs List[Def], o LoopInfo, v int) bool
+    defs[v].block >= 0 and not o.member[defs[v].block]
+
 fn data_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, r int, depth int) int
     mut best := -1
     for k in 0..loops.len()
@@ -786,7 +823,10 @@ fn data_loop(f Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, r int, d
         for blk in o.blocks
             for i in f.blocks[blk].insts
                 if i.op == "call" or i.op == "prim"
-                    if i.name == "rt.datarange_absmax" or i.name == "rt.list_rows_min"
+                    if i.name == "rt.datarange_absmax"
+                        or i.name == "rt.datarange_absmax_upto"
+                        or i.name == "rt.datarange_work"
+                        or i.name == "rt.list_rows_min"
                         continue
                     for a in i.operands()
                         if is_list(f.vals[a])
@@ -1275,14 +1315,28 @@ fn version(
             if kn := floors.get(fkey)
                 m = kn
             else
+                o := data_loop(f, defs, loops, lp, r, 2)
                 dv := gd.value(Ty.Int)
                 mut dk := inst(dv, "const", [])
                 dk.imm = int_rows(f.vals[r])
                 floor_pre.push(pre)
                 floor_call.push(dk)
+                # The scan costs no more than the nest it serves: it reads at most as many elements as the
+                # nest's passes known before the loop, or fails the guard (ADR 1499).
+                budget := scan_budget(
+                    f,
+                    defs,
+                    loops,
+                    lp,
+                    loops[o],
+                    mut gd,
+                    pre,
+                    mut floor_pre,
+                    mut floor_call,
+                )
                 m = gd.value(Ty.Int)
-                mut fc := inst(m, "call", [r, dv])
-                fc.name = "rt.datarange_absmax"
+                mut fc := inst(m, "call", [r, dv, budget])
+                fc.name = "rt.datarange_absmax_upto"
                 floor_pre.push(pre)
                 floor_call.push(fc)
                 floors[fkey] = m

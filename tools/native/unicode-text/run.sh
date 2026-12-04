@@ -3,6 +3,7 @@
 # Unicode 16.0.0 character database (tools/native/gen_unicode_text.py):
 #
 #     tools/native/unicode-text/run.sh
+#     tools/native/unicode-text/run.sh --check   # writes nothing; exit 1 if the tree differs
 #
 # Downloads the eighteen UCD files once into a cache, checks each against the
 # hash pinned below, and stops on a mismatch. Needs python3 and curl.
@@ -50,4 +51,4 @@ d7afdadd1bbd66f5a663ac0e8f7958f18fd9491fc0bc59ec5877cb82db71db7d BidiMirroring.t
 d04a51a90052dcd71c4e91ee5b3a9d973ee35c12406b5a99875ac8163c8f2804 BidiCharacterTest.txt
 PINS
 
-python3 tools/native/gen_unicode_text.py "$CACHE"
+python3 tools/native/gen_unicode_text.py "$@" "$CACHE"

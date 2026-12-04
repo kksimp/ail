@@ -7,6 +7,7 @@
 ## `--deterministic`.
 use ast
 use msl
+use ptx
 use spirv
 
 ## What this build may offload (the `accel` capability): `"all"` for `AIL_ACCEL=1` (every eligible comprehension),
@@ -133,7 +134,20 @@ fn Lower.try_gpu_comp(
             match callee
                 Name(fname, _) =>
                     f := self.fn_decl.get("{self.prefix}{fname}") else return none
-                    return self.gpu_offload(f, args, c, hi, elem, clauses, pos, want, false, "")
+                    return self.gpu_offload(
+                        f,
+                        args,
+                        c,
+                        hi,
+                        elem,
+                        clauses,
+                        pos,
+                        want,
+                        false,
+                        "",
+                        "",
+                        none,
+                    )
                 _ => return none
         _ => return none
 
@@ -158,8 +172,10 @@ fn Lower.gpu_offload(
     want Ty?,
     as_vec bool,
     need str,
+    put_vec str,
+    put_at ast.Expr?,
 ) Val?
-    marked := need != "" or as_vec
+    marked := need != "" or as_vec or put_vec != ""
     mark_name := if need == "int" then "gpu.offload_int" else "gpu.offload"
     if args.len() != f.params.len() or f.params.is_empty()
         return self.gpu_decline(
@@ -196,6 +212,28 @@ fn Lower.gpu_offload(
         )
     if as_vec and rname != "float"
         return self.gpu_decline(marked, pos, "`gpu.vec` takes a function that returns a `float`")
+    # `v.put(at, ..)` (std.gpu.57): the kernel writes `v`'s own buffer from `at`; an argument `v.as_list()` is the
+    # vector written, which a thread reads only at its own index, and only with `at` written as 0.
+    mut into := ""
+    if put_vec != ""
+        if rname != "float"
+            return self.gpu_decline(marked, pos, "`put` takes a function that returns a `float`")
+        into = "-"
+        for i in 0..args.len()
+            match args[i].value
+                Method(r, "as_list", _, _) =>
+                    match r
+                        Name(vn, _) =>
+                            if vn == put_vec
+                                into = f.params[i].name
+                        _ => continue
+                _ => continue
+        if into != "-" and not zero_lit(put_at)
+            return self.gpu_decline(
+                marked,
+                pos,
+                "the comprehension reads `{put_vec}`, which it writes, at an offset that is not written as 0",
+            )
     if need != "" and rname != need
         return self.gpu_decline(
             marked,
@@ -209,6 +247,7 @@ fn Lower.gpu_offload(
         self.struct_decls(),
         self.fn_decl,
         self.prefix,
+        into,
     )
     if not kernel.ok
         return self.gpu_decline(
@@ -217,6 +256,8 @@ fn Lower.gpu_offload(
             "`{f.name}` is outside the kernel subset: {kernel.why}",
         )
     for p in kernel.params
+        if p.kind == "into" or p.kind == "at"
+            continue
         if p.kind == "in" or p.kind == "out"
             if p.ty != "float" and p.ty != "int"
                 return self.gpu_decline(
@@ -233,12 +274,33 @@ fn Lower.gpu_offload(
                 )
     # The host call: begin, one argument per kernel parameter in order, run.
     n := self.lower_expr(hi, none) else return none
-    # std.gpu.60: the MSL for Metal with the SPIR-V of the same kernel for Vulkan appended as a comment line.
-    src := str_value(spirv.attach(kernel, f, loop_param, self.struct_decls()))
+    # std.gpu.60: the MSL for Metal with the SPIR-V of the same kernel for Vulkan appended as a comment line, and its
+    # PTX for CUDA before that line as a block comment (std.gpu.58).
+    src := str_value(ptx.attach(spirv.attach(kernel, f, loop_param, self.struct_decls())))
     entry := str_value("k_{f.name}")
     h := call("rt.gpu_begin", [src, entry, n.id], Ty.Int)
+    # std.gpu.6: the work of one thread, over the call's arguments, decides with `n` whether a dispatch is worth it.
+    work := subst_args(msl.cost_of(f, loop_param, self.fn_decl, self.prefix), f.params, args)
+    wv := self.lower_expr(work, Ty.Int) else return none
+    call("rt.gpu_cost", [h, wv.id], Ty.Unit)
     for p in kernel.params
-        if p.kind == "out"
+        if p.kind == "into" or p.kind == "at"
+            at := put_at else return none
+            av := self.lower_expr(at, none) else return none
+            if p.kind == "at"
+                call("rt.gpu_arg_int", [h, av.id], Ty.Unit)
+                continue
+            vr := ast.Expr.Name(name: put_vec, pos: pos)
+            tok := self.lower_expr(
+                ast.Expr.Member(recv: vr, name: "dev", name_pos: pos),
+                none,
+            ) else return none
+            vn := self.lower_expr(
+                ast.Expr.Member(recv: vr, name: "n", name_pos: pos),
+                none,
+            ) else return none
+            call("rt.gpu_arg_into", [h, tok.id, av.id, vn.id, n.id], Ty.Unit)
+        elif p.kind == "out"
             call(if p.ty == "int" then "rt.gpu_arg_iout" else "rt.gpu_arg_out", [h], Ty.Unit)
         elif p.kind == "bytes" or p.kind == "in"
             mut ex := ast.Expr.Int(value: "0", pos: pos)
@@ -326,6 +388,35 @@ fn Lower.gpu_offload(
     mut else_body := lets
     okname := "#gpuok{nvars}"
     resname := "#gpures{nvars}"
+    if put_vec != ""
+        # Queued like a vector's dispatch; when the host declined, the CPU computes the list and `put` writes it.
+        tok := call("rt.gpu_enqueue", [h], Ty.Int)
+        declare(okname, Ty.Int, tok)
+        at := put_at else return none
+        else_body.push(ast.Stmt.Eval(value: ast.Expr.Method(
+            recv: ast.Expr.Name(name: put_vec, pos: pos),
+            name: "put",
+            name_pos: pos,
+            args: [
+                ast.Arg(label: none, mutable: false, moved: false, value: at, param: none),
+                ast.Arg(label: none, mutable: false, moved: false, value: fallback, param: none),
+            ],
+        )))
+        cond := ast.Expr.Binary(
+            op: ast.BinOp.Eq,
+            lhs: ast.Expr.Name(name: okname, pos: pos),
+            rhs: ast.Expr.Int(value: "0", pos: pos),
+            pos: pos,
+        )
+        self.gpu_busy = true
+        self.lower_stmt(ast.Stmt.Eval(value: ast.Expr.If(
+            branches: [ast.Branch(cond: ast.Cond.Test(value: cond), body: else_body)],
+            els: none,
+            else_err: none,
+            pos: pos,
+        )))
+        self.gpu_busy = false
+        return Val(id: -1, ty: Ty.Unit)
     mut won := ast.Expr.Name(name: resname, pos: pos)
     if as_vec
         # The result stays on the device: `tok` is its buffer, or 0 when the CPU loop ran (std.gpu.8).
@@ -395,7 +486,7 @@ fn Lower.gpu_offload(
 fn Lower.try_gpu_vec(mut self, args List[ast.Arg], pos ast.Pos, want Ty?) Val?
     if self.gpu_busy or self.is_rt or not gpu_marked_allowed() or args.len() != 1
         return none
-    self.gpu_marked(args[0].value, pos, want, true, "")
+    self.gpu_marked(args[0].value, pos, want, true, "", "", none)
 
 ## `gpu.offload([f(..) par for r in 0..n])` and `gpu.offload_int(..)` (std.gpu.40 and std.gpu.41): this one comprehension is offloaded as
 ## `--accel` offloads every one, and it is the only one under `--accel=marked`. `need` is the result type the call names
@@ -403,12 +494,21 @@ fn Lower.try_gpu_vec(mut self, args List[ast.Arg], pos ast.Pos, want Ty?) Val?
 fn Lower.try_gpu_offload(mut self, args List[ast.Arg], pos ast.Pos, want Ty?, need str) Val?
     if self.gpu_busy or self.is_rt or not gpu_marked_allowed() or args.len() != 1
         return none
-    self.gpu_marked(args[0].value, pos, want, false, need)
+    self.gpu_marked(args[0].value, pos, want, false, need, "", none)
 
 ## `gpu_vec_comp` for a marked comprehension: when the compiler has no reason of its own, the shape of the argument is wrong.
-fn Lower.gpu_marked(mut self, e ast.Expr, pos ast.Pos, want Ty?, as_vec bool, need str) Val?
+fn Lower.gpu_marked(
+    mut self,
+    e ast.Expr,
+    pos ast.Pos,
+    want Ty?,
+    as_vec bool,
+    need str,
+    put str,
+    put_at ast.Expr?,
+) Val?
     before := self.tk.notes.len()
-    out := self.gpu_vec_comp(e, pos, want, as_vec, need)
+    out := self.gpu_vec_comp(e, pos, want, as_vec, need, put, put_at)
     if out == none and self.tk.notes.len() == before
         self.gpu_decline(
             true,
@@ -417,7 +517,16 @@ fn Lower.gpu_marked(mut self, e ast.Expr, pos ast.Pos, want Ty?, as_vec bool, ne
         )
     out
 
-fn Lower.gpu_vec_comp(mut self, e ast.Expr, pos ast.Pos, want Ty?, as_vec bool, need str) Val?
+fn Lower.gpu_vec_comp(
+    mut self,
+    e ast.Expr,
+    pos ast.Pos,
+    want Ty?,
+    as_vec bool,
+    need str,
+    put str,
+    put_at ast.Expr?,
+) Val?
     match e
         Comp(form, elem, _, clauses, _) =>
             if form != ast.CompKind.ListComp or clauses.len() != 1
@@ -446,7 +555,98 @@ fn Lower.gpu_vec_comp(mut self, e ast.Expr, pos ast.Pos, want Ty?, as_vec bool, 
                     match callee
                         Name(fname, _) =>
                             f := self.fn_decl.get("{self.prefix}{fname}") else return none
-                            self.gpu_offload(f, args, c, hi, elem, clauses, pos, want, as_vec, need)
+                            self.gpu_offload(
+                                f,
+                                args,
+                                c,
+                                hi,
+                                elem,
+                                clauses,
+                                pos,
+                                want,
+                                as_vec,
+                                need,
+                                put,
+                                put_at,
+                            )
                         _ => none
                 _ => none
         _ => none
+
+## Whether `e` is the literal `0`.
+fn zero_lit(e ast.Expr?) bool
+    x := e else return false
+    match x
+        Int(v, _) => v == "0"
+        _ => false
+
+## `v.put(at, [f(..) par for r in 0..n])` with `v` a `gpu.Vec` local (std.gpu.57, kksimp/ail#1649 part 2): the
+## kernel writes the vector's own buffer from `at`, queued with no wait and no new buffer. Anything else is the
+## plain call, which computes the list and writes it.
+fn Lower.try_gpu_put(mut self, recv ast.Expr, args List[ast.Arg], pos ast.Pos) Val?
+    if self.gpu_busy or self.is_rt or not gpu_marked_allowed() or args.len() != 2
+        return none
+    mut vn := ""
+    match recv
+        Name(n, _) => vn = n
+        _ => return none
+    key := self.lookup(vn) else return none
+    ty := self.var_ty.get(key) else return none
+    tn := ty.name()
+    if not (tn == "gpu.Vec" or tn.ends_with(".gpu.Vec"))
+        return none
+    match args[1].value
+        Comp(_, _, _, _, _) => vn = vn
+        _ => return none
+    if plain_arg(args[0].value)
+        return self.gpu_marked(args[1].value, pos, none, false, "", vn, args[0].value)
+    # The offset is computed once, into a local the kernel call and the CPU's `put` both read.
+    av := self.lower_expr(args[0].value, Ty.Int) else return none
+    nvars += 1
+    atn := "#gpuat{nvars}"
+    declare(atn, Ty.Int, av.id)
+    at := ast.Expr.Name(name: atn, pos: pos)
+    if v := self.gpu_marked(args[1].value, pos, none, false, "", vn, at)
+        return v
+    plain := ast.Expr.Method(recv: recv, name: "put", name_pos: pos, args: [
+        ast.Arg(label: none, mutable: false, moved: false, value: at, param: none),
+        args[1],
+    ])
+    self.gpu_busy = true
+    out := self.lower_expr(plain, none)
+    self.gpu_busy = false
+    out
+
+## The cost expression `e` over `params` with each parameter replaced by its argument (`v.as_list().len()` is `v.len()`,
+## which does not read a device vector).
+fn subst_args(e ast.Expr, params List[ast.Param], args List[ast.Arg]) ast.Expr
+    match e
+        Name(n, _) =>
+            for i in 0..params.len()
+                if params[i].name == n and i < args.len()
+                    return args[i].value
+            e
+        Member(r, f, p) => ast.Expr.Member(recv: subst_args(r, params, args), name: f, name_pos: p)
+        Binary(op, l, r, p) => ast.Expr.Binary(
+            op: op,
+            lhs: subst_args(l, params, args),
+            rhs: subst_args(r, params, args),
+            pos: p,
+        )
+        Method(r, name, p, margs) =>
+            mut x := subst_args(r, params, args)
+            if name == "len"
+                match x
+                    Method(v, "as_list", _, _) => x = v
+                    _ => x = x
+            mut out := List[ast.Arg]()
+            for a in margs
+                out.push(ast.Arg(
+                    label: a.label,
+                    mutable: a.mutable,
+                    moved: a.moved,
+                    value: subst_args(a.value, params, args),
+                    param: a.param,
+                ))
+            ast.Expr.Method(recv: x, name: name, name_pos: p, args: out)
+        _ => e
