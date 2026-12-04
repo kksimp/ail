@@ -52,7 +52,7 @@ and behaviour may change in a minor release. Each is tested like the others. The
 `std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
-`std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
+`std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`,
 `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.textdiff`, `std.textwrap`,
 `std.throttle`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm` and `std.xml`. The signing,
@@ -69,6 +69,7 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `io`, `log`, `args`, `term`, `test` | standard streams, logging, flags, terminal, test fixtures | `std.io`, `std.log`, `std.args`, `std.term`, `test.stub` ([19](19-testing.md)) |
 | `net`, `net.http`, `net.smtp`, `mcp` | TCP, TLS, HTTP, routing, mail, tool servers | `std.net`, [std-net-http.md](std-net-http.md), [std-net-smtp.md](std-net-smtp.md), `std.mcp` |
 | `net.web` | cookies, sessions, CSRF, CORS, file uploads | [std-net-web.md](std-net-web.md) |
+| `net.acme` | ACME certificates for automatic HTTPS (`use std.net.acme`) | [std-net-acme.md](std-net-acme.md) |
 | `net`, `net.http`, `mcp` | TCP, TLS, HTTP, HTTP/2 server, routing, tool servers | `std.net`, [std-net-http.md](std-net-http.md), [std-net-http2.md](std-net-http2.md) (`use std.net.http2`), `std.mcp` |
 | `net`, `net.http`, `net.imap`, `mcp` | TCP, TLS, HTTP, routing, mail reading, tool servers | `std.net`, [std-net-http.md](std-net-http.md), [std-net-imap.md](std-net-imap.md), `std.mcp` |
 | `net`, `net.http`, `net.imap`, `net.smtp`, `mcp` | TCP, TLS, HTTP, routing, mail, tool servers | `std.net`, [std-net-http.md](std-net-http.md), [std-net-imap.md](std-net-imap.md), [std-net-smtp.md](std-net-smtp.md), `std.mcp` |
@@ -149,7 +150,7 @@ the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
 not in the index (`std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
 `std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`,
-`std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
+`std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
 *(ADR 0277, ADR 1126)*
