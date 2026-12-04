@@ -80,6 +80,7 @@ pub struct Pipeline
     cu int = 0
     ## Vulkan only (std.gpu.61): a kernel translated from MSL, whose state block holds its pipeline of each threadgroup width.
     msl int = 0
+    entry str = ""
 
 ## True for a pipeline of the Vulkan host (std.gpu.22).
 pub fn Pipeline.vulkan(self) bool
@@ -509,6 +510,8 @@ pub fn Device.run_all(self, jobs List[Job]) ! GpuError
     if self.cu != 0
         return self.cu_run(jobs)
     if self.vk != 0
+        if (env.get("AIL_GPU_MSL_TRACE") else "") == "1"
+            return self.vk_trace(jobs)
         return self.vk_run(jobs)
     cmd := self.encode_all(jobs)?
     if cmd != 0
@@ -4096,6 +4099,7 @@ fn Device.vk_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
             nconsts: k.nconsts,
             dev: self.dev,
             msl: addr_int(blk),
+            entry: k.name,
         )
 
 ## True when the device runs subgroups of 32 lanes, or of 64 (a SIMD group is then half of one, std.gpu.61).
@@ -4159,6 +4163,31 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
             blk.offset(5 + 2 * n).write(pso)
             blk.offset(3).write(n + 1)
         pso
+
+## Debug only: each job alone, then a count of the NaN or infinite numbers in each of its buffers, as f32 and as halves.
+fn Device.vk_trace(self, jobs List[Job]) ! GpuError
+    for j in jobs
+        self.vk_run([j])?
+        mut line := "trace {j.p.entry} n {j.n} tg {j.tg} consts {j.consts}:"
+        for k in 0..j.bufs.len()
+            b := j.bufs[k]
+            off := if k < j.offs.len() then j.offs[k] else 0
+            size := (b.size - off).min(1 << 22)
+            data := b.take(off + size)
+            mut f := 0
+            mut h := 0
+            mut i := off
+            while i + 4 <= off + size
+                w := data.u32_le(i)
+                if ((w >> 23) & 255) == 255
+                    f += 1
+                if ((w >> 10) & 31) == 31
+                    h += 1
+                if ((w >> 26) & 31) == 31
+                    h += 1
+                i += 4
+            line = "{line} [{k}] f32 {f} f16 {h}"
+        io.eprint(line)
 
 ## Runs the jobs in one command buffer, with a barrier between dispatches, and waits for the queue.
 fn Device.vk_run(self, jobs List[Job]) ! GpuError
