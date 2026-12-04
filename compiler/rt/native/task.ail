@@ -456,11 +456,17 @@ fn worker_main(idx int)
         # cap counts it.
         wact := atomic_load(p + P_WACT)
         is_e := load64(p + P_EMASK).shr(idx).bit_and(1) != 0
-        running := load64(p + P_LIVE) -
+        mut running := load64(p + P_LIVE) -
             load64(p + P_SCNT) -
             load64(p + P_IDLE) -
             load64(p + P_EIDLE) -
             load64(p + P_BLOCKED)
+        # With no wide region an awake efficiency worker takes nothing, so it does not count
+        # against the cap: else a worker of the fast cores could sleep with runners queued
+        # while that one goes back to sleep too, and a region the main thread does not run
+        # (a split loop's, conc.par.20) would never end (#2204).
+        if wact == 0
+            running -= load64(p + P_ECNT) - load64(p + P_EIDLE)
         limit := load64(p + P_TARGET) + (if wact > 0 then load64(p + P_ECNT) else 0)
         if rec != 0 and running <= limit and (wact > 0 or not is_e)
             next := load64(rec + T_NEXT)
