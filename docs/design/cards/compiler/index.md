@@ -29,4 +29,4 @@ spirv  16 items
 std.args  40 items
 syntax  156 items
 watch  5 items
-x64  375 items
+x64  377 items
