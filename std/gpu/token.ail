@@ -1558,6 +1558,8 @@ fn Prefiller.fprod(
     offs List[int],
 ) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
+    if self.st_ok(m, ntok)
+        return self.stprod(m, x, out, out, false, rows, ntok, ostride, obase, offs)?
     upto := (env.get("AIL_GPU_GEMV_T") else "2").to_int() else 2
     if ntok <= upto.min(8)
         rk := (env.get("AIL_GPU_GEMVT_RPS") else "2").to_int() else 2
@@ -1637,6 +1639,91 @@ fn Prefiller.fprod(
         obase,
         offs,
     )
+
+## Whether a product of `m` by `ntok` tokens takes the stream form for a small batch (`stprod`): the float modes, an MLX matrix
+## in groups of 64, at most 8 tokens; `AIL_GPU_GEMV_ST` N takes it up to N tokens, 0 never.
+fn Prefiller.st_ok(self, m QMat, ntok int) bool
+    c := self.dec.cfg
+    upto := (env.get("AIL_GPU_GEMV_ST") else "8").to_int() else 8
+    c.planes <= 0
+        and c.group == 64
+        and m.kparts.len() == 0
+        and ntok <= upto.min(8)
+        and m.cols % 64 == 0
+
+## The stream form for a small batch (std.gpu.55, issue 2144): rows of `m` (the slice `offs` binds) by `ntok` tokens of `x` into
+## `out[t * ostride + obase + row]`, plus `res` at the same index where `has_res`; each weight read once for the batch, in the
+## shape of `Decoder.step`'s product of the same class (`stream_shape`; `AIL_GPU_ST_SHAPE` "lb rps nsg ks" sets it).
+fn Prefiller.stprod(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    res gpu.Buffer,
+    has_res bool,
+    rows int,
+    ntok int,
+    ostride int,
+    obase int,
+    offs List[int],
+) gpu.Job ! gpu.GpuError
+    c := self.dec.cfg
+    knob := (env.get("AIL_GPU_ST_SHAPE") else "").split(" ")
+    mut sh := stream_shape(self.dec.product_kind(m))
+    if knob.len() == 4
+        sh = [k.to_int() else 1 for k in knob]
+    key := "gemvst {ntok} {sh[0]} {sh[1]} {sh[2]} {sh[3]}"
+    if not self.pipes.contains(key)
+        self.pipes[key] = quant.gemv_st_pipeline(self.dec.dev, ntok, sh[0], sh[1], sh[2], sh[3])?
+    quant.gemv_st_job(
+        self.pipes[key],
+        m.w,
+        m.sc,
+        m.bi,
+        x,
+        m.bias,
+        out,
+        res,
+        rows,
+        m.cols,
+        c.sfmt,
+        m.has_bias,
+        has_res,
+        sh[1],
+        sh[2],
+        sh[3],
+        ostride,
+        obase,
+        offs,
+    )
+
+## `x` (`ntok` tokens) by `m` plus `res` into `out`, token-major, in the stream form for a small batch (`st_ok`), one job a part
+## of `m` (std.gpu.54): the residual added in the product, as `Decoder.step` does.
+fn Prefiller.st_res(
+    mut self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    res gpu.Buffer,
+    ntok int,
+) List[gpu.Job] ! gpu.GpuError
+    if m.mparts.len() == 0
+        return [self.stprod(m, x, out, res, true, m.rows, ntok, m.rows, 0, [])?]
+    mut jobs := List[gpu.Job]()
+    mut at := 0
+    for part in m.mparts
+        sub := QMat(
+            rows: part.rows,
+            cols: m.cols,
+            w: part.w,
+            sc: part.sc,
+            bi: part.bi,
+            bias: m.bias,
+            has_bias: m.has_bias,
+        )
+        jobs.push(self.stprod(sub, x, out, res, true, part.rows, ntok, m.rows, at, [])?)
+        at += part.rows
+    jobs
 
 ## Tokens `tok0 ..` (`ntok` of them) of `x` (`cols` numbers each) by `m` into `out`, token-major: packed and the integer
 ## product, or in the float modes the float batched product (std.gpu.55), which reads `x` as it is.
@@ -2028,20 +2115,29 @@ fn Prefiller.pass(
         names = tagged(names, jobs.len(), "rope+kv")
         jobs.extend(self.attn_jobs(kc, vc, pos0, ntok, tree)?)
         names = tagged(names, jobs.len(), "attn")
-        jobs.extend(self.apply(l.o, self.att, c.dim, self.ov, ntok, 0)?)
-        names = tagged(names, jobs.len(), "pack+product o")
-        jobs.push(d.o32.add(xb, self.ov, self.x2, ntok * c.dim))
+        if self.st_ok(l.o, ntok)
+            # issue 2144: the residual added in the product (one dispatch fewer)
+            jobs.extend(self.st_res(l.o, self.att, self.x2, xb, ntok)?)
+            names = tagged(names, jobs.len(), "pack+product o")
+        else
+            jobs.extend(self.apply(l.o, self.att, c.dim, self.ov, ntok, 0)?)
+            names = tagged(names, jobs.len(), "pack+product o")
+            jobs.push(d.o32.add(xb, self.ov, self.x2, ntok * c.dim))
         jobs.push(self.pf.rms(self.x2, l.ln2, self.h2, c.dim, eps_bits, 1, 0, ntok))
         names = tagged(names, jobs.len(), "add+rms+pack")
         jobs.extend(self.apply(l.gu, self.h2, c.dim, self.gu, ntok, 0)?)
         names = tagged(names, jobs.len(), "product gu")
         jobs.push(self.pf.swiglu(self.gu, self.a, c.ffn, ntok))
         names = tagged(names, jobs.len(), "swiglu+pack")
-        jobs.extend(self.apply(l.down, self.a, c.ffn, self.dn, ntok, 0)?)
-        names = tagged(names, jobs.len(), "product down")
         # The layer's output goes back to `x`, the next layer's input.
-        jobs.push(d.o32.add(self.x2, self.dn, self.x, ntok * c.dim))
-        names = tagged(names, jobs.len(), "add")
+        if self.st_ok(l.down, ntok)
+            jobs.extend(self.st_res(l.down, self.a, self.x, self.x2, ntok)?)
+            names = tagged(names, jobs.len(), "product down")
+        else
+            jobs.extend(self.apply(l.down, self.a, c.ffn, self.dn, ntok, 0)?)
+            names = tagged(names, jobs.len(), "product down")
+            jobs.push(d.o32.add(self.x2, self.dn, self.x, ntok * c.dim))
+            names = tagged(names, jobs.len(), "add")
         xb = self.x
         if li % per == per - 1
             chunks.push(jobs)
@@ -2087,6 +2183,27 @@ fn Prefiller.pass(
                 count[label] += 1
         for label in labels
             io.eprint("  prefill {ntok}: {label:<14} {count[label]:>3} dispatches {cost[label].to_float() / 1000000.0:>8.2} ms alone")
+        # issue 2144: the products and the rest each run in the pass's own command buffers (the numbers are then wrong, the
+        # times those of the work)
+        for want in [true, false]
+            mut sub := List[List[gpu.Job]]()
+            mut nj := 0
+            for ci in 0..chunks.len()
+                mut part := List[gpu.Job]()
+                for ji in 0..chunks[ci].len()
+                    label := chunk_names[ci][ji]
+                    if (label.contains("product") or label == "head") == want
+                        part.push(chunks[ci][ji])
+                if part.len() > 0
+                    sub.push(part)
+                nj += part.len()
+            mut best := 1000000000000
+            for _r in 0..3
+                t1 := time.mono_ns()
+                d.dev.run_chunks_with(sub, if small then gpu.ENC_SPIN else 0)?
+                best = best.min(time.mono_ns() - t1)
+            what := if want then "products" else "the rest"
+            io.eprint("  prefill {ntok}: {what:<14} {nj:>3} dispatches {best.to_float() / 1000000.0:>8.2} ms in the pass's buffers")
     if batched
         return self.btoks.read_i32(ntok)
     [self.ctoks[t].read_i32(1)[0] for t in first..ntok]

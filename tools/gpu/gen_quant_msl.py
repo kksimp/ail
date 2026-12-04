@@ -33,6 +33,8 @@ new += 'GEMV_MSL := "' + lit(read("gemv.h") + "\n" + read("gemvn.h")) + '"\n'
 new += 'GEMVS_MSL := "' + lit(read("gemvs.h")) + '"\n'
 # the float batched product of prefill (issue 2130): gemmf.h alone, its tile set by the defines in front
 new += 'GEMMF_MSL := "' + lit(read("gemmf.h")) + '"\n'
+# the stream form for a small batch (issue 2144): gemvst.h alone, its shape and tokens set by the defines in front
+new += 'GEMVST_MSL := "' + lit(read("gemvst.h")) + '"\n'
 if "--check" in sys.argv:
     if new != cur:
         print("std/gpu/quant.ail is out of date: run tools/gpu/gen_quant_msl.py")
