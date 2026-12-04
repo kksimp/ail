@@ -2613,6 +2613,8 @@ fn Lw.arith(mut self, op str, l Val, r Val) Val
             _ => 0
         if code == 0
             return self.fail("`{op}` on floats")
+        if code == 136 and self.nocontract and self.scalar_of(t) == self.f32()
+            return Val(id: self.fdiv_exact(t, lv.id, rv.id), ty: t)
         return Val(id: self.fop(code, t, [lv.id, rv.id]), ty: t)
     code := match op
         "+" => 128
@@ -3165,6 +3167,105 @@ fn Lw.same_args(mut self, args List[int]) List[Val]
         out.push(self.convert(v, t))
     out
 
+## Applies `fdiv_exact` or `fsqrt_exact` lane by lane to a vector `t`.
+fn Lw.exact_lanes(mut self, t int, a int, b int, div bool) int
+    el := self.scalar_of(t)
+    mut parts := List[int]()
+    for k in 0..self.lanes(t)
+        x := self.r(81, el, [a, k])
+        parts.push(
+            if div then self.fdiv_exact(el, x, self.r(81, el, [b, k])) else self.fsqrt_exact(el, x),
+        )
+    self.r(80, t, parts)
+
+## A float operation that the driver must not fuse with another (`NoContraction`).
+fn Lw.nc(mut self, op int, t int, args List[int]) int
+    v := self.r(op, t, args)
+    put(mut self.decor, 71, [v, 42])
+    v
+
+## `a - q b` exactly, for f32 `q` within an ULP or two of `a / b`, with correctly rounded multiplies and adds only (Vulkan
+## does not promise a fused `fma`): Veltkamp's split and Dekker's product give `q b` as `p + err`; `a - p` is exact
+## (Sterbenz) and so is the representable remainder `(a - p) - err`.
+fn Lw.rem_exact(mut self, t int, a int, q int, b int) int
+    qh, ql := self.split(t, q)
+    bh, bl := self.split(t, b)
+    p := self.nc(133, t, [q, b])
+    mut err := self.nc(131, t, [self.nc(133, t, [qh, bh]), p])
+    err = self.nc(129, t, [err, self.nc(133, t, [qh, bl])])
+    err = self.nc(129, t, [err, self.nc(133, t, [ql, bh])])
+    err = self.nc(129, t, [err, self.nc(133, t, [ql, bl])])
+    self.nc(131, t, [self.nc(131, t, [a, p]), err])
+
+## Veltkamp's split of an f32 into two 12-bit halves, `x = hi + lo` exactly.
+fn Lw.split(mut self, t int, x int)(int, int)
+    c := self.nc(133, t, [x, self.cfloat_bits(t, 1166018560)])
+    hi := self.nc(131, t, [c, self.nc(131, t, [c, x])])
+    (hi, self.nc(131, t, [x, hi]))
+
+## `a / b` in f32, correctly rounded, where the source has `fp contract(off)` (std.gpu.61): Vulkan allows 2.5 ULP, and the
+## f32 profile needs the CPU's bits. One Newton step brings the device quotient within an ULP; of it and its neighbour
+## toward `a / b`, the one with the smaller exact remainder `|a - q b|` is the nearest. Infinite, NaN and zero divisors and
+## quotients keep the device quotient.
+fn Lw.fdiv_exact(mut self, t int, a int, b int) int
+    if self.lanes(t) > 1
+        return self.exact_lanes(t, a, b, true)
+    u := self.u32()
+    bt := self.t_bool()
+    zero := self.cfloat_bits(t, 0)
+    inf := self.cfloat_bits(t, 2139095040)
+    q0 := self.r(136, t, [a, b])
+    y := self.r(136, t, [self.cfloat_bits(t, 1065353216), b])
+    q1 := self.nc(129, t, [q0, self.nc(133, t, [self.rem_exact(t, a, q0, b), y])])
+    r1 := self.rem_exact(t, a, q1, b)
+    qb := self.r(124, u, [q1])
+    neg := self.r(172, bt, [qb, self.u32c(2147483647)])
+    up := self.r(164, bt, [self.r(186, bt, [r1, zero]), self.r(186, bt, [b, zero])])
+    inc := self.r(165, bt, [up, neg])
+    nb := self.r(169, u, [
+        inc,
+        self.r(128, u, [qb, self.u32c(1)]),
+        self.r(130, u, [qb, self.u32c(1)]),
+    ])
+    qn := self.r(124, t, [nb])
+    rn := self.rem_exact(t, a, qn, b)
+    better := self.r(184, bt, [self.ext(t, 4, [rn]), self.ext(t, 4, [r1])])
+    q := self.r(169, t, [better, qn, q1])
+    finq := self.r(184, bt, [self.ext(t, 4, [q0]), inf])
+    finb := self.r(184, bt, [self.ext(t, 4, [b]), inf])
+    nz := self.r(186, bt, [self.ext(t, 4, [q0]), zero])
+    ok := self.r(167, bt, [self.r(167, bt, [finq, finb]), nz])
+    self.r(169, t, [ok, q, q0])
+
+## `sqrt(x)` in f32, correctly rounded, where the source has `fp contract(off)` (std.gpu.61). One Newton step, then `lo`, the
+## float at or below the root, from the sign of `x - s s`; the root is past the midpoint of `lo` and the next float exactly
+## when `x - lo lo` (`rem_exact`) exceeds `lo` times its ULP. Zero, negative, infinite and NaN inputs keep the device root.
+fn Lw.fsqrt_exact(mut self, t int, x int) int
+    if self.lanes(t) > 1
+        return self.exact_lanes(t, x, 0, false)
+    u := self.u32()
+    bt := self.t_bool()
+    zero := self.cfloat_bits(t, 0)
+    s0 := self.ext(t, 31, [x])
+    h := self.r(136, t, [self.cfloat_bits(t, 1056964608), s0])
+    s1 := self.nc(129, t, [s0, self.nc(133, t, [self.rem_exact(t, x, s0, s0), h])])
+    r1 := self.rem_exact(t, x, s1, s1)
+    sb := self.r(124, u, [s1])
+    lob := self.r(169, u, [self.r(184, bt, [r1, zero]), self.r(130, u, [sb, self.u32c(1)]), sb])
+    lo := self.r(124, t, [lob])
+    hi := self.r(124, t, [self.r(128, u, [lob, self.u32c(1)])])
+    ulp := self.nc(133, t, [
+        self.r(124, t, [self.r(199, u, [lob, self.u32c(2139095040)])]),
+        self.cfloat_bits(t, 872415232),
+    ])
+    e := self.rem_exact(t, x, lo, lo)
+    s := self.r(169, t, [self.r(186, bt, [e, self.nc(133, t, [lo, ulp])]), hi, lo])
+    ok := self.r(167, bt, [self.r(186, bt, [x, zero]), self.r(184, bt, [
+        x,
+        self.cfloat_bits(t, 2139095040),
+    ])])
+    self.r(169, t, [ok, s, s0])
+
 fn Lw.glsl1(mut self, inst int, args List[int]) Val
     vs := self.float_args(args)
     mut ids := List[int]()
@@ -3252,6 +3353,10 @@ fn Lw.builtin(mut self, name str, args List[int]) Val
         "fmin" => 79
         "fmax" => 80
         _ => 0
+    if gl == 31 and self.nocontract
+        x := self.float_args(args)[0]
+        if self.scalar_of(x.ty) == self.f32()
+            return Val(id: self.fsqrt_exact(x.ty, x.id), ty: x.ty)
     if gl != 0
         return self.glsl1(gl, args)
     if name == "abs" or name == "min" or name == "max" or name == "clamp" or name == "sign"

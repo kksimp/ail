@@ -52,9 +52,11 @@ with no port. The modules are pure words out, tested without a device.
 - On lavapipe the 20 std.gpu test files pass, with the non-SIMD kernels against their CPU references (quant, the
   K-format, fused, ops, ops32, prefill and decode kernels); `std_gpu_msl` covers the subset itself.
 - SIMD kernels (kquant, layer, token) are checked on a device with 32-lane subgroups (the RTX 3070).
-- Precision follows Vulkan: division is within 2.5 ULP and `sqrt` is not correctly rounded, so the bit-exact f32
-  profile relies on the kernels' own exact forms; `fma` is fused. `NoContraction` is set where the source has
-  `#pragma METAL fp contract(off)`.
+- Precision: Vulkan allows 2.5 ULP for division, a `sqrt` that is not correctly rounded and an `fma` that is not fused
+  (lavapipe's is not). Where the source has `#pragma METAL fp contract(off)` (the bit-exact f32 profile), every float
+  result gets `NoContraction`, and f32 `/` and `sqrt` are made correctly rounded: the device result, one Newton step, then
+  the nearer neighbour by exact remainders from Dekker's product, which needs only correctly rounded multiplies and adds.
+  The RTX 3070 needed it: `swiglu` and the f32 packing differed from the CPU in the last bit without it.
 - CUDA gets the same modules once `std.gpu.ptx` handles physical pointers, 8- and 16-bit types, `Float16` and subgroup
   operations (the CUDA lane, ADR 1494).
 
@@ -67,5 +69,7 @@ with no port. The modules are pure words out, tested without a device.
   language project first.
 - **Descriptor sets per buffer** in place of addresses: pointer casts between views of one buffer and byte offsets
   would need one binding per view and type, and the casts in the K-quant kernels would not translate.
+- **Exact division and `sqrt` with `fma`** remainders: shorter, but Vulkan does not promise a fused `fma`, and lavapipe's
+  is not. **Through binary64**: needs `shaderFloat64`, which Intel Arc lacks, and is 1/64 rate on consumer NVIDIA.
 - **Emulating 32-lane SIMD groups on narrower subgroups** with threadgroup memory: barriers in the kernels' divergent
   paths make it unsafe, and every production GPU offers 32 or 64.
