@@ -7,17 +7,45 @@ inline long ld_u16_le(device const uchar* p, long at) { if ((at & 1) == 0) { ret
 inline long ld_u32_le(device const uchar* p, long at) { if ((at & 3) == 0) { return long(*(device const uint*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8) | (long(p[at + 2]) << 16) | (long(p[at + 3]) << 24); }
 inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_u32_le(p, at)))); }
 inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
+inline long simd_tree_i(long v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); long o = as_type<long>(simd_shuffle(as_type<uint2>(v), ushort(min(b, w - 1u)))); v = long(ulong(v) + ulong(b < w ? o : long(0))); } return v; }
 kernel void mv_row0(device long* _out [[buffer(0)]], device const long* pk [[buffer(1)]], device const uchar* d [[buffer(2)]], constant long& m_words [[buffer(3)]], constant long& _n [[buffer(4)]], uint _g [[thread_position_in_grid]]) {
     long r = long(_g);
-    if (r >= _n) { return; }
-    long s = long(0);
-    for (long w = long(0); w < m_words; w++) {
-        long v = ld_i64_le(d, (long(8) * ((r * m_words) + w)));
-        s = long(ulong(s) + ulong(long(ulong((v & long(64424509455))) * ulong(pk[w]))));
+    bool _wide = true;
+    if (r < _n) {
+        long s = long(0);
+        _wide = (m_words) - (long(0)) >= 16;
     }
-    _out[r] = s;
+    _wide = simd_all(_wide);
+    if (!_wide) {
+        if (r >= _n) { return; }
+        long s = long(0);
+        for (long w = long(0); w < m_words; w++) {
+            long v = ld_i64_le(d, (long(8) * ((r * m_words) + w)));
+            s = long(ulong(s) + ulong(long(ulong((v & long(64424509455))) * ulong(pk[w]))));
+        }
+        _out[r] = s;
+        return;
+    }
+    uint _sw = simd_sum(1u);
+    uint _sl = simd_prefix_exclusive_sum(1u);
+    long _sb = long(simd_min(_g));
+    long _cnt = min(long(_sw), _n - _sb);
+    long _mine = long(0);
+    for (long _j = 0; _j < _cnt; _j++) {
+        long r = _sb + _j;
+        long s = long(0);
+        for (long w = long(0) + long(_sl); w < m_words; w += long(_sw)) {
+            long v = ld_i64_le(d, (long(8) * ((r * m_words) + w)));
+            s = long(ulong(s) + ulong(long(ulong((v & long(64424509455))) * ulong(pk[w]))));
+        }
+        s = simd_tree_i(s, _sl, _sw);
+        if (long(_g) == r) { _mine = s; }
+    }
+    if (r >= _n) { return; }
+    _out[r] = _mine;
 }
 // arg out _out int
 // arg in pk int
 // arg bytes d u8
 // arg scalar m_words int
+// cost m.words.saturating_mul(12).saturating_add(1)
