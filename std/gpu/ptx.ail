@@ -27,6 +27,11 @@ OP_CONSTANT_TRUE := 41
 OP_CONSTANT_FALSE := 42
 OP_CONSTANT := 43
 OP_CONSTANT_COMPOSITE := 44
+OP_SPEC_CONSTANT_TRUE := 48
+OP_SPEC_CONSTANT_FALSE := 49
+OP_SPEC_CONSTANT := 50
+OP_SPEC_CONSTANT_COMPOSITE := 51
+OP_CONVERT_U_TO_PTR := 120
 OP_FUNCTION := 54
 OP_FUNCTION_PARAMETER := 55
 OP_FUNCTION_END := 56
@@ -64,6 +69,7 @@ SP_SHARED := 1
 SP_FUNC := 2
 SP_PARAM := 3
 SP_INPUT := 4
+SP_LOCAL := 5
 
 struct Ty
     kind int
@@ -97,6 +103,17 @@ struct Tx
     pcvar int = 0
     npc int = 0
     local int = 64
+    spec_id Map[int, int] = Map[int, int]()
+    strides Map[int, int] = Map[int, int]()
+    pctys List[int] = []
+    locals List[str] = []
+    ## The host sets the threads of a block (a `WorkgroupSize` built-in from a specialization constant): no `.reqntid`.
+    dyn_local bool = false
+    ## Half floats or warp operations: the target is sm_60 (sm_53 has half arithmetic, PTX 6 `shfl.sync`).
+    sm60 bool = false
+    ## The widths of the result and of the first operand of the instruction `scalar` translates.
+    dw int = 32
+    aw int = 32
     pre List[str] = []
     out List[str] = []
     shared List[str] = []
@@ -154,6 +171,8 @@ fn Tx.scan(mut self)
             )
         elif op == OP_TYPE_FLOAT
             self.types[self.arg(at, 0)] = Ty(kind: TK_FLOAT, w: self.arg(at, 1))
+            if self.arg(at, 1) == 16
+                self.sm60 = true
         elif op == OP_TYPE_VECTOR
             self.types[self.arg(at, 0)] = Ty(
                 kind: TK_VEC,
@@ -179,7 +198,7 @@ fn Tx.scan(mut self)
                 sc: self.arg(at, 1),
                 elem: self.arg(at, 2),
             )
-        elif op == OP_CONSTANT
+        elif op == OP_CONSTANT or op == OP_SPEC_CONSTANT
             ty := self.arg(at, 0)
             mut v := self.arg(at, 2)
             if n > 4
@@ -192,6 +211,12 @@ fn Tx.scan(mut self)
                 self.binding[target] = self.arg(at, 2)
             elif dec == 11
                 self.builtin[target] = self.arg(at, 2)
+                if self.arg(at, 2) == 25
+                    self.dyn_local = true
+            elif dec == 1
+                self.spec_id[target] = self.arg(at, 2)
+            elif dec == 6
+                self.strides[target] = self.arg(at, 2)
         elif op == OP_MEMBER_DECORATE
             if self.arg(at, 2) == 35
                 self.offsets[self.arg(at, 0) * 64 + self.arg(at, 1)] = self.arg(at, 3)
@@ -208,27 +233,83 @@ fn Tx.scan(mut self)
             self.fail("function calls (the software binary64) are not translated")
         at += n
 
-## The size in bytes of a scalar or of an array of them.
+## The size in bytes of a value of type `ty` in memory: a scalar, a vector, an array (its `ArrayStride` or the element's
+## size) or a structure (its `Offset`s, or its members in order, each aligned to its own alignment).
 fn Tx.size(self, ty int) int
     t := self.types.get(ty) else Ty(kind: TK_OTHER)
     if t.kind == TK_INT or t.kind == TK_FLOAT
-        return t.w / 8
+        return (t.w / 8).max(1)
     if t.kind == TK_BOOL
         return 4
     if t.kind == TK_VEC
         return t.n * self.size(t.elem)
     if t.kind == TK_ARR
-        return t.n * self.size(t.elem)
-    mut s := 0
-    for m in t.members
-        s += self.size(m)
-    s
+        return t.n * self.stride(ty)
+    if t.kind == TK_STRUCT and t.members.len() > 0
+        last := t.members.len() - 1
+        end := self.member_off(ty, last) + self.size(t.members[last])
+        a := self.align(ty)
+        return (end + a - 1) / a * a
+    0
 
-## The scalar types of a value of type `ty`, in order: one for a scalar, one per component of a vector or structure.
+## The alignment of a type: its largest scalar's size.
+fn Tx.align(self, ty int) int
+    mut a := 1
+    for c in self.comps(ty)
+        a = a.max(self.size(c))
+    a
+
+## The distance between the elements of an array type.
+fn Tx.stride(self, ty int) int
+    if self.strides.contains(ty)
+        return self.strides[ty]
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    self.size(t.elem)
+
+## The byte offset of member `m` of structure type `ty`.
+fn Tx.member_off(self, ty int, m int) int
+    if self.offsets.contains(ty * 64 + m)
+        return self.offsets[ty * 64 + m]
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    mut off := 0
+    for k in 0..m + 1
+        a := self.align(t.members[k])
+        off = (off + a - 1) / a * a
+        if k < m
+            off += self.size(t.members[k])
+    off
+
+## The byte offset of each scalar component of a value of type `ty` (in the order of `comps`).
+fn Tx.comp_offsets(self, ty int) List[int]
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind == TK_VEC
+        return [k * self.size(t.elem) for k in 0..t.n]
+    if t.kind == TK_ARR and t.n > 0
+        mut out := List[int]()
+        for i in 0..t.n
+            for o in self.comp_offsets(t.elem)
+                out.push(i * self.stride(ty) + o)
+        return out
+    if t.kind == TK_STRUCT
+        mut out := List[int]()
+        for m in 0..t.members.len()
+            base := self.member_off(ty, m)
+            for o in self.comp_offsets(t.members[m])
+                out.push(base + o)
+        return out
+    [0]
+
+## The scalar types of a value of type `ty`, in order: one for a scalar, one per component of a vector, structure or
+## sized array.
 fn Tx.comps(self, ty int) List[int]
     t := self.types.get(ty) else Ty(kind: TK_OTHER)
     if t.kind == TK_VEC
         return [t.elem for _ in 0..t.n]
+    if t.kind == TK_ARR and t.n > 0
+        mut out := List[int]()
+        for _ in 0..t.n
+            out.extend(self.comps(t.elem))
+        return out
     if t.kind == TK_STRUCT
         mut out := List[int]()
         for m in t.members
@@ -236,16 +317,29 @@ fn Tx.comps(self, ty int) List[int]
         return out
     [ty]
 
-## The register class of a scalar type: `p` (predicate), `r` (32-bit integer), `rd` (64-bit integer), `f`, `fd`.
+## The register class of a scalar type: `p` (predicate), `rs` (8- and 16-bit integers and half floats), `r` (32-bit
+## integer), `rd` (64-bit integer), `f`, `fd`.
 fn Tx.cls(self, ty int) str
     t := self.types.get(ty) else Ty(kind: TK_OTHER)
     if t.kind == TK_BOOL
         return "p"
+    if (t.kind == TK_INT or t.kind == TK_FLOAT) and t.w <= 16
+        return "rs"
     if t.kind == TK_FLOAT
         return if t.w == 64 then "fd" else "f"
     if t.kind == TK_INT and t.w == 64
         return "rd"
     "r"
+
+## The width in bits of a scalar type (32 for a `bool`, which arithmetic never sees).
+fn Tx.width(self, ty int) int
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind == TK_INT or t.kind == TK_FLOAT
+        return t.w
+    32
+
+fn Tx.is_float(self, ty int) bool
+    (self.types.get(ty) else Ty(kind: TK_OTHER)).kind == TK_FLOAT
 
 ## The PTX type of a register class for moves, loads and stores.
 fn ptype(cls str) str
@@ -257,20 +351,18 @@ fn ptype(cls str) str
         return "f32"
     if cls == "fd"
         return "f64"
+    if cls == "rs"
+        return "u16"
     "u32"
-
-## The PTX bit type of a register class.
-fn btype(cls str) str
-    if cls == "rd" or cls == "fd"
-        return "b64"
-    "b32"
 
 ## The registers of a new value `id` of type `ty`.
 fn Tx.def(mut self, id int, ty int) List[str]
     cs := self.comps(ty)
-    if cs.len() > 4
+    if cs.len() > 64
         self.fail("a value of {cs.len()} components")
-    out := ["%{self.cls(cs[k])}{4 * id + k}" for k in 0..cs.len()]
+    mut out := List[str]()
+    for k in 0..cs.len()
+        out.push(if cs.len() <= 4 then "%{self.cls(cs[k])}{4 * id + k}" else self.tmp(self.cls(cs[k])))
     self.regs[id] = out
     self.vty[id] = ty
     out
@@ -311,6 +403,8 @@ fn Tx.lit(self, ty int, v int) str
         return if t.w == 64 then "0d{hex(v, 16)}" else "0f{hex(v, 8)}"
     if t.w == 64
         return "0x{hex(v, 16)}"
+    if t.w <= 16
+        return "0x{hex(v, 4)}"
     "0x{hex(v, 8)}"
 
 ## The second pass: the entry's parameters, constants, variables and the body of `main`.
@@ -320,16 +414,29 @@ fn Tx.body(mut self)
     while at < self.words.len() and self.err == ""
         n := self.count(at)
         op := self.op(at)
-        if op == OP_CONSTANT
+        if op == OP_SPEC_CONSTANT and (self.spec_id.get(self.arg(at, 1)) else -1) == 0
+            # Specialization constant 0 is the threads of a block, which the host sets at the launch.
+            ty := self.arg(at, 0)
+            r := self.def(self.arg(at, 1), ty)
+            if self.cls(ty) == "rd"
+                t := self.tmp("r")
+                self.pre.push("    mov.u32 {t}, %ntid.x;")
+                self.pre.push("    cvt.u64.u32 {r[0]}, {t};")
+            else
+                self.pre.push("    mov.u32 {r[0]}, %ntid.x;")
+        elif op == OP_CONSTANT or op == OP_SPEC_CONSTANT
             ty := self.arg(at, 0)
             id := self.arg(at, 1)
             r := self.def(id, ty)
             self.pre.push("    mov.{ptype(self.cls(ty))} {r[0]}, {self.lit(ty, self.consts.get(id) else 0)};")
-        elif op == OP_CONSTANT_TRUE or op == OP_CONSTANT_FALSE
+        elif op == OP_CONSTANT_TRUE
+            or op == OP_CONSTANT_FALSE
+            or op == OP_SPEC_CONSTANT_TRUE
+            or op == OP_SPEC_CONSTANT_FALSE
             r := self.def(self.arg(at, 1), self.arg(at, 0))
-            cmp := if op == OP_CONSTANT_TRUE then "eq" else "ne"
+            cmp := if op == OP_CONSTANT_TRUE or op == OP_SPEC_CONSTANT_TRUE then "eq" else "ne"
             self.pre.push("    setp.{cmp}.u32 {r[0]}, 0, 0;")
-        elif op == OP_CONSTANT_COMPOSITE
+        elif op == OP_CONSTANT_COMPOSITE or op == OP_SPEC_CONSTANT_COMPOSITE
             r := self.def(self.arg(at, 1), self.arg(at, 0))
             mut src := List[str]()
             for k in 2..n - 1
@@ -363,7 +470,8 @@ fn Tx.global_var(mut self, at int)
         self.ptrs[id] = Ptr(space: SP_GLOBAL, ty: inner, addr: base)
     elif sc == 9
         self.pcvar = id
-        self.npc = (self.types.get(inner) else Ty(kind: TK_OTHER)).members.len()
+        self.pctys = (self.types.get(inner) else Ty(kind: TK_OTHER)).members
+        self.npc = self.pctys.len()
         self.ptrs[id] = Ptr(space: SP_PARAM, ty: inner)
     elif sc == 1
         self.ptrs[id] = Ptr(space: SP_INPUT, ty: inner, bi: self.builtin.get(id) else 0)
@@ -412,6 +520,8 @@ fn btype_of(r str) str
         return "b64"
     if r.starts_with("%p")
         return "pred"
+    if r.starts_with("%rs")
+        return "b16"
     "b32"
 
 ## One instruction of the function body.
@@ -459,6 +569,17 @@ fn Tx.inst(mut self, at int, op int, n int)
         if self.arg(at, 2) != 7
             self.fail("a function variable in storage class {self.arg(at, 2)}")
             return
+        et := self.types.get(pt.elem) else Ty(kind: TK_OTHER)
+        if et.kind == TK_ARR or et.kind == TK_STRUCT
+            # An array or structure lives in local memory, where an index may be a run-time value; ptxas keeps what it
+            # can in registers.
+            self.locals.push("    .local .align 8 .b8 lv{id}[{self.size(pt.elem).max(8)}];")
+            base := self.tmp("rd")
+            self.emit("mov.u64 {base}, lv{id};")
+            self.ptrs[id] = Ptr(space: SP_LOCAL, ty: pt.elem, addr: base)
+            if n > 4
+                self.mem_store(self.ptrs[id], self.val(self.arg(at, 3)))
+            return
         r := self.def(id, pt.elem)
         self.ptrs[id] = Ptr(space: SP_FUNC, ty: pt.elem, regs: r)
         if n > 4
@@ -468,6 +589,18 @@ fn Tx.inst(mut self, at int, op int, n int)
         return
     if op == OP_ACCESS_CHAIN
         self.access(at, n)
+        return
+    if op == OP_CONVERT_U_TO_PTR
+        # A `PhysicalStorageBuffer` pointer: the 64-bit address of device memory.
+        pt := self.types.get(self.arg(at, 0)) else Ty(kind: TK_OTHER)
+        if pt.sc != 5349
+            self.fail("a pointer made from an integer in storage class {pt.sc}")
+            return
+        a := self.one(self.arg(at, 2))
+        if rw(a) != 64
+            self.fail("a pointer made from a {rw(a)}-bit integer")
+            return
+        self.ptrs[self.arg(at, 1)] = Ptr(space: SP_GLOBAL, ty: pt.elem, addr: a)
         return
     if op == OP_LOAD
         self.load(at)
@@ -516,6 +649,9 @@ fn Tx.inst(mut self, at int, op int, n int)
         for k in 0..d.len()
             self.emit("mov.{btype_of(d[k])} {d[k]}, {src[idx + k]};")
         return
+    if (op >= 349 and op <= 358) or (op >= 337 and op <= 338) or op == 345 or op == 346
+        self.group(at, op, n, ty, id)
+        return
     if op == OP_EXT_INST
         d := self.def(id, ty)
         for k in 0..d.len()
@@ -539,7 +675,7 @@ fn Tx.access(mut self, at int, n int)
     if base.space == SP_PARAM
         self.ptrs[id] = Ptr(space: SP_PARAM, ty: 0, pc: self.consts.get(self.arg(at, 3)) else 0)
         return
-    if base.space != SP_GLOBAL and base.space != SP_SHARED
+    if base.space != SP_GLOBAL and base.space != SP_SHARED and base.space != SP_LOCAL
         self.fail("access chain into storage space {base.space}")
         return
     mut addr := base.addr
@@ -549,16 +685,22 @@ fn Tx.access(mut self, at int, n int)
         ix := self.arg(at, k)
         if t.kind == TK_STRUCT
             m := self.consts.get(ix) else 0
-            off := self.offsets.get(cty * 64 + m) else 0
+            off := self.member_off(cty, m)
             if off != 0
                 a2 := self.tmp("rd")
                 self.emit("add.u64 {a2}, {addr}, {off};")
                 addr = a2
             cty = t.members[m]
         elif t.kind == TK_ARR or t.kind == TK_VEC
-            es := self.size(t.elem)
+            es := if t.kind == TK_ARR then self.stride(cty) else self.size(t.elem)
             a2 := self.tmp("rd")
-            r := self.one(ix)
+            mut r := self.one(ix)
+            if rw(r) == 16
+                r32 := self.tmp("r")
+                ixt := self.type_of(ix)
+                sg := if (self.types.get(ixt) else Ty(kind: TK_OTHER)).signed then "s" else "u"
+                self.emit("cvt.{sg}32.{sg}{self.width(ixt)} {r32}, {r};")
+                r = r32
             if r.starts_with("%rd")
                 self.emit("mad.lo.u64 {a2}, {r}, {es}, {addr};")
             else
@@ -582,13 +724,27 @@ fn Tx.load(mut self, at int)
         for k in 0..d.len()
             self.emit("mov.{btype_of(d[k])} {d[k]}, {p.regs[k]};")
     elif p.space == SP_PARAM
-        self.emit("ld.param.u32 {d[0]}, [c{p.pc}];")
+        self.emit("ld.param.{ptype(self.cls(ty))} {d[0]}, [c{p.pc}];")
     elif p.space == SP_INPUT
         sreg := if p.bi
             == 27 then "%tid" elif p.bi
             == 26 then "%ctaid" elif p.bi
             == 25 then "%ntid" else ""
         xs := ["x", "y", "z"]
+        if p.bi == 29 or p.bi == 41 or p.bi == 36 or p.bi == 40
+            # LocalInvocationIndex (blocks are one-dimensional), SubgroupLocalInvocationId, SubgroupSize (a warp),
+            # SubgroupId.
+            if p.bi == 29
+                self.emit("mov.u32 {d[0]}, %tid.x;")
+            elif p.bi == 41
+                self.emit("mov.u32 {d[0]}, %laneid;")
+            elif p.bi == 36
+                self.emit("mov.u32 {d[0]}, 32;")
+            else
+                t := self.tmp("r")
+                self.emit("mov.u32 {t}, %tid.x;")
+                self.emit("shr.u32 {d[0]}, {t}, 5;")
+            return
         if p.bi == 28
             # GlobalInvocationId: the block's number times its size plus the thread's.
             for k in 0..d.len().min(3)
@@ -607,11 +763,10 @@ fn Tx.load(mut self, at int)
         for k in 0..d.len().min(3)
             self.emit("mov.u32 {d[k]}, {sreg}.{xs[k]};")
     else
-        sp := if p.space == SP_SHARED then "shared" else "global"
-        if d.len() != 1
-            self.fail("a load of a composite from memory")
-            return
-        self.emit("ld.{sp}.{ptype(self.cls(ty))} {d[0]}, [{p.addr}];")
+        cs := self.comps(ty)
+        offs := self.comp_offsets(ty)
+        for k in 0..d.len()
+            self.mem_scalar(true, p, cs[k], offs[k], d[k])
 
 ## `OpStore` through any pointer kind.
 fn Tx.store(mut self, at int)
@@ -622,11 +777,41 @@ fn Tx.store(mut self, at int)
     if p.space == SP_FUNC
         for k in 0..v.len()
             self.emit("mov.{btype_of(v[k])} {p.regs[k]}, {v[k]};")
-    elif p.space == SP_GLOBAL or p.space == SP_SHARED
-        sp := if p.space == SP_SHARED then "shared" else "global"
-        self.emit("st.{sp}.{ptype(self.cls(p.ty))} [{p.addr}], {v[0]};")
+    elif p.space == SP_GLOBAL or p.space == SP_SHARED or p.space == SP_LOCAL
+        self.mem_store(p, v)
     else
         self.fail("a store to storage space {p.space}")
+
+## Stores the registers `v` of a value of the pointer's type, component by component.
+fn Tx.mem_store(mut self, p Ptr, v List[str])
+    cs := self.comps(p.ty)
+    offs := self.comp_offsets(p.ty)
+    if cs.len() != v.len()
+        self.fail("a store of {v.len()} components to a type of {cs.len()}")
+        return
+    for k in 0..v.len()
+        self.mem_scalar(false, p, cs[k], offs[k], v[k])
+
+## One scalar load (`ld`) or store of type `ty` at byte `off` from the pointer: a `bool` is a 32-bit word.
+fn Tx.mem_scalar(mut self, ld bool, p Ptr, ty int, off int, r str)
+    sp := if p.space == SP_SHARED then "shared" elif p.space == SP_LOCAL then "local" else "global"
+    at := if off == 0 then "[{p.addr}]" else "[{p.addr}+{off}]"
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind == TK_BOOL
+        w := self.tmp("r")
+        if ld
+            self.emit("ld.{sp}.u32 {w}, {at};")
+            self.emit("setp.ne.u32 {r}, {w}, 0;")
+        else
+            self.emit("selp.u32 {w}, 1, 0, {r};")
+            self.emit("st.{sp}.u32 {at}, {w};")
+        return
+    mt := if t.kind == TK_INT
+        and t.w == 8 then "u8" elif t.w == 16 then "b16" else ptype(self.cls(ty))
+    if ld
+        self.emit("ld.{sp}.{mt} {r}, {at};")
+    else
+        self.emit("st.{sp}.{mt} {at}, {r};")
 
 ## Integer PTX type of width `w`: signed or unsigned.
 fn ity(w int, signed bool) str
@@ -637,6 +822,8 @@ fn ity(w int, signed bool) str
 fn rw(r str) int
     if r.starts_with("%rd") or r.starts_with("%fd")
         return 64
+    if r.starts_with("%rs")
+        return 16
     32
 
 ## Arithmetic, logic, comparisons and conversions, component by component.
@@ -644,17 +831,35 @@ fn Tx.arith(mut self, at int, op int, n int, ty int, id int)
     d := self.def(id, ty)
     a := self.val(self.arg(at, 2))
     b := if n > 4 then self.val(self.arg(at, 3)) else a
+    dcs := self.comps(ty)
+    acs := if self.vty.contains(self.arg(at, 2)) then self.comps(self.vty[self.arg(at, 2)]) else dcs
     for k in 0..d.len()
         ak := a[k.min(a.len() - 1)]
         bk := b[k.min(b.len() - 1)]
+        self.dw = self.width(dcs[k])
+        self.aw = self.width(acs[k.min(acs.len() - 1)])
+        if (self.dw == 8 or self.aw == 8) and (op < 110 or op > 115) and op != 124
+            self.fail("8-bit arithmetic (opcode {op}); only conversions of 8-bit values are translated")
+            return
         self.scalar(at, op, k, d[k], ak, bk)
+
+## The PTX float type of width `w`.
+fn fname(w int) str
+    if w == 64
+        return "f64"
+    if w == 16
+        return "f16"
+    "f32"
 
 ## Component `k` of an arithmetic result `d` from the operands' components `a` and `b`.
 fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
-    w := rw(d)
-    aw := rw(a)
-    fty := if w == 64 then "f64" else "f32"
-    afty := if aw == 64 then "f64" else "f32"
+    w := self.dw
+    aw := self.aw
+    fty := fname(w)
+    afty := fname(aw)
+    if op == 136 and w == 16
+        self.fail("a half-float division")
+        return
     if op == 128
         self.emit("add.s{w} {d}, {a}, {b};")
     elif op == 130
@@ -776,7 +981,7 @@ fn Tx.shift_amount(mut self, r str) str
     if rw(r) == 32
         return r
     t := self.tmp("r")
-    self.emit("cvt.u32.u64 {t}, {r};")
+    self.emit("cvt.u32.u{rw(r)} {t}, {r};")
     t
 
 ## `OpBitcast` of one component: equal widths move, a 64-bit value from or to a pair of 32-bit words.
@@ -797,7 +1002,7 @@ fn Tx.bitcast(mut self, at int, k int, d str)
 fn Tx.ext(mut self, at int, k int, d str)
     inst := self.arg(at, 3)
     x := self.one(self.arg(at, 4))
-    fty := if rw(d) == 64 then "f64" else "f32"
+    fty := fname(rw(d))
     if inst == 4
         self.emit("abs.{fty} {d}, {x};")
     elif inst == 8
@@ -810,6 +1015,10 @@ fn Tx.ext(mut self, at int, k int, d str)
         self.emit("bfind.u32 {d}, {x};")
     elif inst == 5
         self.emit("abs.s{rw(d)} {d}, {x};")
+    elif inst == 50
+        y := self.one(self.arg(at, 5))
+        z := self.one(self.arg(at, 6))
+        self.emit("fma.rn.{fty} {d}, {x}, {y}, {z};")
     elif inst == 37 or inst == 40
         y := self.one(self.arg(at, 5))
         mm := if inst == 37 then "min" else "max"
@@ -827,31 +1036,103 @@ fn Tx.text(self) str
     for b in 0..self.bufs.len()
         params.push("    .param .u64 b{b}")
     for c in 0..self.npc
-        params.push("    .param .u32 c{c}")
+        params.push("    .param .{ptype(self.cls(self.pctys[c]))} c{c}")
     mut lines := [
         "//",
         "// Generated by std.gpu.ptx (std.gpu.58) from SPIR-V.",
         "//",
         ".version 7.0",
-        ".target sm_50",
+        ".target {if self.sm60 then "sm_60" else "sm_50"}",
         ".address_size 64",
         "",
         ".visible .entry ail_kernel(",
         params.join(",\n"),
         ")",
-        ".reqntid {self.local}, 1, 1",
+        if self.dyn_local then "" else ".reqntid {self.local}, 1, 1",
         "\{",
     ]
-    for c in ["pred", "b32", "b64", "f32", "f64"]
+    for c in ["pred", "b16", "b32", "b64", "f32", "f64"]
         pre := if c
             == "pred" then "p" elif c
+            == "b16" then "rs" elif c
             == "b32" then "r" elif c
             == "b64" then "rd" elif c
             == "f32" then "f" else "fd"
         lines.push("    .reg .{c} %{pre}<{self.next}>;")
     lines.extend(self.shared)
+    lines.extend(self.locals)
     lines.extend(self.pre)
     lines.extend(self.out)
     lines.push("}")
     lines.push("")
     lines.join("\n")
+
+## A subgroup operation (`GroupNonUniform*`, scope subgroup): the subgroup is one warp of 32 threads, and every
+## block's threads are whole warps. A reduction or a clustered reduction of `c` threads is a butterfly of `shfl.sync`
+## over offsets `c / 2` .. 1; a shuffle is `shfl.sync.idx`, a shuffle by xor `shfl.sync.bfly`, a broadcast reads lane
+## `id` (`BroadcastFirst` lane 0). Scans are not translated.
+fn Tx.group(mut self, at int, op int, n int, ty int, id int)
+    self.sm60 = true
+    d := self.def(id, ty)
+    if d.len() != 1
+        self.fail("a subgroup operation on a vector")
+        return
+    w := self.width(ty)
+    if w != 32 and w != 64
+        self.fail("a subgroup operation on a {w}-bit value")
+        return
+    if op >= 349
+        gop := self.arg(at, 3)
+        mut c := 32
+        if gop == 3
+            c = self.consts.get(self.arg(at, 5)) else 0
+        elif gop != 0
+            self.fail("subgroup scan (group operation {gop})")
+            return
+        if c < 1 or c > 32 or c.bit_and(c - 1) != 0
+            self.fail("a clustered reduction of {c} threads")
+            return
+        fl := self.is_float(ty)
+        f := fname(w)
+        ins := [
+            "add.s{w}",
+            "add.rn.{f}",
+            "mul.lo.s{w}",
+            "mul.rn.{f}",
+            "min.s{w}",
+            "min.u{w}",
+            "min.{f}",
+            "max.s{w}",
+            "max.u{w}",
+            "max.{f}",
+        ][op - 349]
+        if (op == 350 or op == 352 or op == 355 or op == 358) != fl
+            self.fail("subgroup opcode {op} on the wrong kind of value")
+            return
+        x := self.one(self.arg(at, 4))
+        self.emit("mov.b{w} {d[0]}, {x};")
+        mut off := c / 2
+        while off >= 1
+            t := self.tmp(self.cls(ty))
+            self.shfl("bfly", t, d[0], "{off}", w)
+            self.emit("{ins} {d[0]}, {d[0]}, {t};")
+            off /= 2
+        return
+    x := self.one(self.arg(at, 3))
+    if op == 338
+        self.shfl("idx", d[0], x, "0", w)
+        return
+    lane := self.shift_amount(self.one(self.arg(at, 4)))
+    self.shfl(if op == 346 then "bfly" else "idx", d[0], x, lane, w)
+
+## `shfl.sync` of a 32- or 64-bit register (two shuffles of its halves) over the whole warp.
+fn Tx.shfl(mut self, mode str, d str, x str, lane str, w int)
+    if w == 32
+        self.emit("shfl.sync.{mode}.b32 {d}, {x}, {lane}, 31, -1;")
+        return
+    lo := self.tmp("r")
+    hi := self.tmp("r")
+    self.emit("mov.b64 \{{lo}, {hi}}, {x};")
+    self.emit("shfl.sync.{mode}.b32 {lo}, {lo}, {lane}, 31, -1;")
+    self.emit("shfl.sync.{mode}.b32 {hi}, {hi}, {lane}, 31, -1;")
+    self.emit("mov.b64 {d}, \{{lo}, {hi}};")
