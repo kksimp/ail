@@ -27,31 +27,7 @@ fn rows_q4k3_check(wn int, xt str, sx List[float], nb int, r0 int, r1 int) int
         return 11
     0
 
-## The pool block's words for `rows_q4k3_scratch` (free space after `P_PARSE`, core.ail): two a thread slot, a buffer and
-## its bytes.
-P_RQ3 := 14368
-
-## `bytes` of scratch for this thread, outside the collected heap: a call runs in `par` tasks many times a prompt, and a
-## new heap block for its sums every call made the collector run often enough to cost more than the call (13% of an
-## exact prompt on the M2). The buffer is mapped once a thread slot and grown (the old one kept: it is never more than the
-## largest call needs); nothing in it is a pointer. 0 when there is no pool block yet (the caller allocates).
-fn rows_q4k3_scratch(bytes int) int
-    p := load64(global(TASKS))
-    if p == 0
-        return 0
-    s := p + P_RQ3 + 16 * thread_slot()
-    if load64(s + 8) < bytes
-        n := (bytes.max(2 * load64(s + 8)) + 65535) / 65536 * 65536
-        m := sys_mmap(n)
-        if m <= 0
-            return 0
-        store64(s, m)
-        store64(s + 8, n)
-    load64(s)
-
-## Pushes the `k` floats of each row `r0..r1` of `w` (from byte `wo`) to `ys`, token the faster index. After `rows_room`
-## nothing here allocates: the control words, the padded scales and the sums are in `rows_q4k3_scratch`, so no safe point
-## lies between taking it and the last use (no other task runs on this thread in between).
+## Pushes the `k` floats of each row `r0..r1` of `w` (from byte `wo`) to `ys`, token the faster index.
 fn rows_q4k3(ys List[float], w str, wo int, xt str, sx List[float], nb int, span int)
     r0 := span.shr(32)
     r1 := span.bit_and(4294967295)
@@ -63,6 +39,25 @@ fn rows_q4k3(ys List[float], w str, wo int, xt str, sx List[float], nb int, span
     if k == 1 and rows_q4k_raw3(xt, nb)
         rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
         return
+    rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 3)
+
+## Rows `r0..r1` of the Q4_K matrix `w` (from byte `wo`) against `k = sx.len() / nb` tokens in the lanes of `xt`, one lane a
+## token (`planes` 1, `rows_q4_k`) or three (`rows_q4_k_planes`), `(r1 - r0) * k` floats at the end of `ys` (room made by the
+## caller). After `rows_room` nothing here allocates: the control words, the padded scales and the sums are in
+## `rows_scratch`, so no safe point lies between taking it and the last use (no other task runs on this thread in between).
+fn rows_q4k_lanes(
+    ys List[float],
+    w str,
+    wo int,
+    xt str,
+    sx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+    planes int,
+)
+    rows := r1 - r0
+    k := load64(list_addr(sx)) / nb
     tw := load64(str_addr(xt)) / (256 * nb)
     step := (ROWS_CHUNK / (2 * tw * nb)).max(1).min(rows)
     kp := (k + 3) / 4 * 4
@@ -70,7 +65,7 @@ fn rows_q4k3(ys List[float], w str, wo int, xt str, sx List[float], nb int, span
     pad := 160
     so := pad + (8 * kp * (nb + 1) + 63) / 64 * 64
     need := so + 16 * tw * nb * step
-    mut base := rows_q4k3_scratch(need)
+    mut base := rows_scratch(need)
     if base == 0
         base = alloc_raw(need, KIND_ATOMIC)
     kk := rows_q4kk_blk_at(base, load64(list_addr(sx) + 16), nb, k, tw, base + pad)
@@ -92,8 +87,9 @@ fn rows_q4k3(ys List[float], w str, wo int, xt str, sx List[float], nb int, span
         else
             vec_mq4k(p, x, sums, nb, b - a, tw)
         # Two groups of `tw` lanes a super-block (`sumi`, then `summs`), each token's three lanes joined into lane `j`.
-        store64(blkj, sums)
-        store64(blkj + 16, 2 * (b - a) * nb)
-        vec_join3(blkj)
+        if planes == 3
+            store64(blkj, sums)
+            store64(blkj + 16, 2 * (b - a) * nb)
+            vec_join3(blkj)
         rows_q4kk_run(kk, ys, sums, p, k, b - a, base + pad)
         a = b

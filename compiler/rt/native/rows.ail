@@ -154,6 +154,28 @@ fn rows_trap(code int, name str, head str, tail str)
     flush_to(2)
     sys_exit(1)
 
+## The pool block's words for `rows_scratch` (free space after `P_PARSE`, core.ail): two a thread slot, a buffer and
+## its bytes.
+P_ROWS_SCR := 14368
+
+## `bytes` of scratch for this thread, outside the collected heap, for the multi-token rows calls (`rows_q4k_lanes`,
+## `rows_q6kk`): a call runs in `par` tasks many times a prompt, and a new heap block for its sums every call made the
+## collector run often enough to cost more than the call (13% of an exact prompt on the M2, ADR 1469). The buffer is mapped once a thread slot and grown (the old one kept: it is never more than the
+## largest call needs); nothing in it is a pointer. 0 when there is no pool block yet (the caller allocates).
+fn rows_scratch(bytes int) int
+    p := load64(global(TASKS))
+    if p == 0
+        return 0
+    s := p + P_ROWS_SCR + 16 * thread_slot()
+    if load64(s + 8) < bytes
+        n := (bytes.max(2 * load64(s + 8)) + 65535) / 65536 * 65536
+        m := sys_mmap(n)
+        if m <= 0
+            return 0
+        store64(s, m)
+        store64(s + 8, n)
+    load64(s)
+
 ## `ys` with room for `more` elements more; its length is not changed.
 fn rows_room(ys List[float], more int)
     q := list_addr(ys)
@@ -627,6 +649,11 @@ fn rows_q(
     if kind == 2 and k == 1 and (rows_q4k_raw3(xt, nb) or rows4q_ok())
         rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
         return
+    # Q4_K, two or more tokens: the sums of a chunk's rows and their fold in token lanes, with no heap block a call
+    # (`rows_q4k_lanes`, rt/native/rows_q4k3.ail).
+    if kind == 2 and k >= 2
+        rows_q4k_lanes(ys, w, wo, xt, sx, nb, r0, r1, 1)
+        return
     sxd := load64(list_addr(sx) + 16)
     cxd := load64(list_addr(cx) + 16)
     wp := str_addr(w) + 16 + wo
@@ -646,32 +673,10 @@ fn rows_q(
     store64(blk + 88, 8 * nb)
     store64(blk + 96, nb * stride)
     store64(blk + 104, 8 * tw)
-    # Q4_K, two or more tokens: the fold of a chunk's rows in lanes (`vec_fold_q4kk`, rt/native/rows_q4kk.ail), `sx` padded
-    # with zeros to `kp` tokens and the pad lanes dropped.
-    kpad := list_news(if kind == 2 and k >= 2 and k % 4 != 0 then (k + 3) / 4 * 4 * (nb + 1) else 1)
-    kk := if kind == 2 and k >= 2 then rows_q4kk_blk(
-        sxd,
-        nb,
-        k,
-        tw,
-        load64(list_addr(kpad) + 16),
-    ) else 0
     mut a := r0
     while a < r1
         b := r1.min(a + step)
         bmq_run(kind, out, w, wo, xt, nb, a.shl(32).bit_or(b))
-        if kk != 0
-            rows_q4kk_run(
-                kk,
-                ys,
-                load64(list_addr(out) + 16),
-                wp + a * nb * stride,
-                k,
-                b - a,
-                load64(list_addr(kpad) + 16),
-            )
-            a = b
-            continue
         yq := list_addr(ys)
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)
