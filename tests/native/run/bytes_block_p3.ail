@@ -49,25 +49,29 @@ fn main()
         a1 := noise(k, 12)
         a2 := noise(k, 13)
         xt := planes(a0, a1, a2, k)
-        mut out := List[int]()
-        out.block_u4i8(w, xt, rb, g, 1, 5)
-        groups := rb / g
-        if out.len() != 4 * groups * 4
-            print("shape {rb}/{g}: {out.len()} sums")
-            bad += 1
-            continue
-        for row in 1..5
-            for grp in 0..groups
-                at := ((row - 1) * groups + grp) * 4
-                if out[at] != want(
-                    w,
-                    a0,
-                    rb,
-                    g,
-                    row,
-                    grp,
-                ) or out[at + 1] != want(w, a1, rb, g, row, grp)
-                    bad += 1
-                if out[at + 2] != want(w, a2, rb, g, row, grp) or out[at + 3] != 0
-                    bad += 1
+        # An even and an odd number of rows: the ARM64 kernel takes rows in pairs.
+        for span in [[1, 5], [0, 3], [2, 3]]
+            r0 := span[0]
+            r1 := span[1]
+            mut out := List[int]()
+            out.block_u4i8(w, xt, rb, g, r0, r1)
+            groups := rb / g
+            if out.len() != (r1 - r0) * groups * 4
+                print("shape {rb}/{g}: {out.len()} sums")
+                bad += 1
+                continue
+            for row in r0..r1
+                for grp in 0..groups
+                    at := ((row - r0) * groups + grp) * 4
+                    if out[at] != want(
+                        w,
+                        a0,
+                        rb,
+                        g,
+                        row,
+                        grp,
+                    ) or out[at + 1] != want(w, a1, rb, g, row, grp)
+                        bad += 1
+                    if out[at + 2] != want(w, a2, rb, g, row, grp) or out[at + 3] != 0
+                        bad += 1
     print("bad {bad}")

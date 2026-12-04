@@ -1266,5 +1266,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1494](1494-gpu-cuda-host-ptx.md) | `std.gpu` on NVIDIA: a CUDA driver host and a SPIR-V to PTX translator; `|` alternatives in an `extern c` library string (std.gpu.58, ffi.load.1) *(delegated)* | Accepted | 2026-12-04 |
 | [1495](1495-gpu-vulkan-windows-device-memory.md) | `std.gpu` on Windows (`vulkan-1.dll`) and weights in device memory on discrete GPUs (std.gpu.59) *(delegated)* | Accepted | 2026-12-04 |
 | [1496](1496-gpu-accel-vulkan-spirv.md) | `--accel` on Linux and Windows: the offloaded comprehension as SPIR-V on Vulkan (std.gpu.60) *(delegated)* | Accepted | 2026-12-04 |
+| [1499](1499-data-range-scan-budget.md) | A data-range scan reads no more elements than its loop nest has passes (native.bce.12) *(delegated)* | Accepted | 2026-12-04 |
 | [1492](1492-gpu-vector-put.md) | `gpu.Vec.put`: an offloaded comprehension writes a vector in place (std.gpu.57) *(delegated)* | Accepted | 2026-12-04 |
 | [1493](1493-gpu-offload-by-work.md) | GPU offload is decided by work (threads times the emitter's per-thread cost), not by thread count (amends std.gpu.6) *(delegated)* | Accepted | 2026-12-04 |
+| [1497](1497-unicode-general-category.md) | `std.unicode` general category: `category(c)`, `is_letter`, `is_mark`, `is_number`, `is_punct`, `is_symbol` (`std.unicode.20-21`) *(delegated)* | Accepted | 2026-12-04 |
