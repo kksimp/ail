@@ -22,7 +22,7 @@ out of `~/Documents`.
 |---|---|---|
 | `auto_approve` | true | grant in arrival order when the VM is free; false (`pause`) waits for `approve` |
 | `one_vm` | true | only one VM runs: the other is shut down to start the asked one, never while it holds a lease |
-| `idle_check` | true | never shut down a VM that is busy with no lease (Linux load >= 1.5, Windows CPU >= 30%) |
+| `idle_check` | true | never shut down a VM that is busy with no lease (Linux 1-minute load >= 0.7, so one busy thread counts; Windows CPU >= 30%) |
 | `default_minutes` / `max_minutes` | 60 / 240 | a lease's length; `extend` is refused while someone waits |
 | `heartbeat_timeout_min` | 20 | a lease that has sent a heartbeat and then goes quiet this long is reclaimed |
 | `queue_ttl_min` | 120 | a queued ask nobody refreshes this long is dropped |
