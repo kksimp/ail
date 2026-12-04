@@ -3123,6 +3123,18 @@ pub fn Device.cuda(self) bool
 pub fn Device.spirv(self) bool
     self.vk != 0 or self.cu != 0
 
+## True where `Device.library` takes std.gpu's MSL kernels (std.gpu.61): Metal compiles them, Vulkan with buffer addresses
+## runs their SPIR-V translation. Kernels with `simdgroup_matrix` types stay Metal only.
+pub fn Device.msl(self) bool
+    if self.vk != 0
+        return vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_ADDR) != 0
+    self.cu == 0
+
+## True where the MSL kernels that use SIMD-group operations also run (std.gpu.61): on Vulkan the device must run subgroups of
+## 32 or 64 lanes (a 64-lane subgroup holds two SIMD groups).
+pub fn Device.msl_simd(self) bool
+    self.msl() and (self.vk == 0 or self.vk_simd32())
+
 ## A pipeline of the SPIR-V `code` over `nbufs` buffers, `nconsts` constants and `local` threads a group, on Vulkan or CUDA.
 fn Device.spv_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
     if self.cu != 0
@@ -3997,7 +4009,10 @@ fn Device.vk_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
         smci.offset(3).write(code.len() * 4)
         smci.offset(4).write(addr_int(arr))
         cell := vk_rec(1)
-        vk_check(vkCreateShaderModule(self.dev, addr_int(smci), 0, addr_int(cell)), "vkCreateShaderModule")?
+        vk_check(
+            vkCreateShaderModule(self.dev, addr_int(smci), 0, addr_int(cell)),
+            "vkCreateShaderModule",
+        )?
         module := cell.read()
         range := vk_rec(2)
         range.write(32)
@@ -4006,7 +4021,10 @@ fn Device.vk_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
         plci.write(30)
         plci.offset(4).write(1)
         plci.offset(5).write(addr_int(range))
-        vk_check(vkCreatePipelineLayout(self.dev, addr_int(plci), 0, addr_int(cell)), "vkCreatePipelineLayout")?
+        vk_check(
+            vkCreatePipelineLayout(self.dev, addr_int(plci), 0, addr_int(cell)),
+            "vkCreatePipelineLayout",
+        )?
         blk := vk_rec(VK_MSL_WORDS)
         blk.write(module)
         blk.offset(1).write(cell.read())
@@ -4074,7 +4092,10 @@ fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
         cpci.offset(8).write(addr_int(spec))
         cpci.offset(9).write(blk.offset(1).read())
         cell := vk_rec(1)
-        vk_check(vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)), "vkCreateComputePipelines")?
+        vk_check(
+            vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            "vkCreateComputePipelines",
+        )?
         pso := cell.read()
         if n < (VK_MSL_WORDS - 4) / 2
             blk.offset(4 + 2 * n).write(width)
@@ -4099,7 +4120,13 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
     for j in live
         if j.p.msl != 0
             arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
-    arena := if arena_bytes > 0 then self.vk_make(arena_bytes, false)? else Buffer(obj: 0, base: 0, size: 0, vmem: 0, dev: 0)
+    arena := if arena_bytes > 0 then self.vk_make(arena_bytes, false)? else Buffer(
+        obj: 0,
+        base: 0,
+        size: 0,
+        vmem: 0,
+        dev: 0,
+    )
     arena_addr := if arena_bytes > 0 then arena.vk_address() else 0
     unsafe
         mut total := 0
@@ -4231,7 +4258,12 @@ fn Device.vk_msl_job(self, cb int, j Job, base int, addr int, at int) int ! GpuE
         vkCmdBindPipeline(cb, 1, pso)
         vkCmdPushConstants(cb, j.p.layout, 32, 0, 8, addr_int(pc))
         groups := (j.n + width - 1) / width
-        vkCmdDispatch(cb, groups.min(VK_ROW_GROUPS), (groups + VK_ROW_GROUPS - 1) / VK_ROW_GROUPS, 1)
+        vkCmdDispatch(
+            cb,
+            groups.min(VK_ROW_GROUPS),
+            (groups + VK_ROW_GROUPS - 1) / VK_ROW_GROUPS,
+            1,
+        )
     at + (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
 
 ## Writes `xs` to the start of the buffer as binary64, 8 bytes a number (std.gpu.10): the bits a `ulong` kernel reads.
