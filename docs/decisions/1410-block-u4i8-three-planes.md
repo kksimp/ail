@@ -27,3 +27,10 @@ one token are in a one-token layout already; reading the weights once for the th
 
 - A new method name: the shape of `xt` already says it, and every caller keeps the same output.
 - Interleaving the planes in one layout: costs a pack for every token; the one-token layout is what `block_i8` makes.
+
+## Amendment 2026-12-04 (kksimp/ail#1885)
+
+The ARM64 kernel (`compiler/a64/kernels_u4i8_3p.ail`) takes two rows a pass, so each activation load serves both: four `q`
+loads a row per 16 weight bytes instead of seven, each `sdot` into an accumulator of its own. M2, one thread, block_p3 micro:
+planes 37 to 38 ns a row (was 42 to 46), 1.38 times the four lane form (was 1.19). A one-row form in 32-byte steps with twelve
+accumulators was tried first and was 3 to 7% slower: the kernel is bound by loads, not by `sdot` latency.
