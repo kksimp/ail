@@ -117,6 +117,23 @@ fn main()
     print("{w.get(0)} {w.get(1)} {w.get(8)} {w.get(11)}") # -1 -1 4 1
 ```
 
+**std.lane.18** — *(experimental)* `a.min(b)` and `a.max(b)` of two `I16x16` or two `I32x8` are the lane-wise signed minimum and
+maximum; `a.abs()` is the lane-wise absolute value, with the lowest number (`-32768`, `-2^31`) its own absolute value, as the low
+bits of the exact one. The native compiler lowers each to one instruction (`vpminsw`, `vpmaxsw`, `vpabsw` and the `d` forms; ARM64
+`smin`, `smax`, `abs`). *(ADR 1490)*
+
+**std.lane.19** — *(experimental)* `I32x8.load_i32(xs List[i32], at)` reads the 8 elements of `xs` from `at` and `v.store_i32(mut xs
+List[i32], at)` writes the lanes there; a range not wholly inside the list traps. Natively each is one 32-byte load or store after the
+bounds test. *(ADR 1490)*
+
+```ail tool=run,FILE expect=4 rules=std.lane.18,std.lane.19
+fn main()
+    mut xs := [(i - 4).to_i32() for i in 0..8]
+    v := lane.I32x8.load_i32(xs, 0)
+    v.abs().min(lane.I32x8.splat(3)).max(lane.I32x8.splat(1)).store_i32(mut xs, 0)
+    print(xs[0].to_int() + xs[4].to_int())
+```
+
 ## Examples
 
 ```ail
