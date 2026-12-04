@@ -1,0 +1,96 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `conn.send_file(fd, offset, count)` (std.net.96, ADR 1530): bytes of an open
+## file (`fs.fd_open`) written to a connection without passing through the
+## program. A plain TCP connection on Linux uses `sendfile(2)` and on macOS
+## `sendfile(2)` (its BSD form, the count in and out through a pointer), so
+## the kernel copies from the page cache to the socket. A TLS connection
+## must encrypt, and Windows has no `TransmitFile` import yet, so both read
+## the file in 64 KiB parts and write them as `write_bytes` does. The result
+## is the number of bytes sent: `count`, or fewer when the file ends first.
+
+NSF_PART := 65536
+# The most one `sendfile` call is asked for (Linux caps a call near 2 GiB).
+NSF_CALL_MAX := 1073741824
+
+## `conn.send_file(fd, offset, count)` on the connection handle `h`.
+fn net_send_file(h int, fd int, off int, count int, at str) int
+    o := net_obj(h)
+    if o == 0
+        net_closed("connection", at)
+        return 0
+    if off < 0 or count < 0
+        flush()
+        out_str("trap[std.net.96]: negative offset or count\n")
+        flush_to(2)
+        sys_exit(1)
+    if count == 0
+        return 0
+    if load64(o + NET_TLS) != 0 or target() == 3
+        return nsf_copy(o, fd, off, count, at)
+    sock := load64(o + NET_FD)
+    inout := alloc_raw(16, KIND_BYTES)
+    mut done := 0
+    while done < count
+        want := if count - done > NSF_CALL_MAX then NSF_CALL_MAX else count - done
+        mut r := 0
+        mut sent := 0
+        if target() == 2
+            # sendfile(fd, s, offset, &len, hdtr, flags): `len` in, bytes sent
+            # out, set even when the call stops at EAGAIN.
+            store64(inout, want)
+            r = syscall(337, fd, sock, off + done, inout, 0, 0)
+            sent = load64(inout)
+            if r == 0 and sent == 0
+                # The file ended.
+                return done
+        else
+            # sendfile(out, in, &offset, count): the count, 0 at the end of the file.
+            store64(inout, off + done)
+            r = syscall(os_pick(40, 71, 0), sock, fd, inout, want, 0, 0)
+            if r == 0
+                return done
+            if r > 0
+                sent = r
+        if sent > 0
+            done += sent
+            net_count(NS_OUT, sent)
+        if r >= 0 or r == -4
+            continue
+        if r == -22 or r == os_pick(-38, -38, -78) or r == os_pick(-95, -95, -45)
+            # EINVAL, ENOSYS or EOPNOTSUPP: the kernel can't send this file
+            # (a pipe, a special file); copy the rest.
+            return done + nsf_copy(o, fd, off + done, count - done, at)
+        if r != -11 and r != -35
+            net_io_fail(o, r, at)
+            return done
+        w := net_wait(sock, 4, load64(o + NET_TIMEOUT))
+        if w == 0
+            net_io_fail(o, -110, at)
+            return done
+        if w < 0
+            net_io_fail(o, w, at)
+            return done
+    done
+
+## Send `count` bytes of `fd` from `off` by reading them: the bytes sent.
+fn nsf_copy(o int, fd int, off int, count int, at str) int
+    buf := alloc_raw(NSF_PART, KIND_BYTES)
+    mut done := 0
+    while done < count
+        want := if count - done > NSF_PART then NSF_PART else count - done
+        n := os_pread(fd, buf, want, off + done)
+        if n == -4
+            continue
+        if n == 0
+            return done
+        if n < 0
+            net_io_fail(o, n, at)
+            return done
+        e := if load64(o + NET_TLS) != 0 then tc_write(o, buf, n) else tc_raw_write(o, buf, n)
+        if e < 0
+            net_io_fail(o, e, at)
+            return done
+        done += n
+    done
