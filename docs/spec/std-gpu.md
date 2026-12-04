@@ -83,7 +83,7 @@ call takes a vector as `v.as_list()` and binds its buffer without a copy (the di
 that call is not offloaded the vector's numbers are read first. `v.to_list()`, `v.get(i)` and `gpu.flush()` commit and
 wait; `v.len()` does not. `v.free()` gives the device buffer back. `v.as_list()` traps on a vector that is still on the
 device and is read by a call that was not offloaded. A device failure traps at the wait with a message that starts
-`std.gpu.8`. Only `float` results; `int` and `f16` vectors and a `par for` that writes a vector are later steps.
+`std.gpu.8`. Only `float` results; `int` and `f16` vectors are a later step, and std.gpu.57 writes a vector in place.
 *(kksimp/ail#1649, ADR 1322)*
 
 ```ail rules=std.gpu.8
@@ -99,6 +99,36 @@ fn main()
     print(b.to_list())
     a.free()
     b.free()
+```
+
+**std.gpu.57** — `v.put(at, xs)` writes the list `xs` into the vector `v` from index `at`, in place, and traps (with a
+message that starts `std.gpu.57`) when `at .. at + xs.len()` is not inside `0 .. v.len()`. Under `--accel` (or
+`--accel=marked`), `v.put(at, [f(..) par for r in 0..n])` with `v` a local `gpu.Vec` on the device and `f` in the subset
+of std.gpu.6 is one dispatch that joins the open command buffer as in std.gpu.8 and writes `v`'s own buffer at
+`at + r`: no wait, no new buffer, at any length. The comprehension may read `v` itself as `v.as_list()` only when `at` is
+written as `0` and the function reads that list only at the index of its loop parameter, so each thread reads the
+element it writes and the result equals the CPU's; anything else is not offloaded and says why (std.gpu.41). Where the
+dispatch is not made (no Metal, a vector on the host, a range outside it), the list is computed on the CPU and copied in,
+after waiting for the device. `at` is evaluated once. A copy of a device vector shares its buffer, so a `put` through one
+is seen through the other. *(kksimp/ail#1649 part 2, ADR 1492)*
+
+```ail rules=std.gpu.57
+use std.gpu
+
+fn row(w List[float], pos int, i int) float
+    w[i] + pos.to_float()
+
+fn add(x List[float], d List[float], i int) float
+    x[i] + d[i]
+
+fn main()
+    w := [1.0, 2.0]
+    mut kv := gpu.vec_host([0.0, 0.0, 0.0, 0.0])
+    kv.put(2, [row(w, 1, i) par for i in 0..2])
+    print(kv.to_list())
+    d := [0.5, 0.5, 0.5, 0.5]
+    kv.put(0, [add(kv.as_list(), d, i) par for i in 0..4])
+    print(kv.to_list())
 ```
 
 **std.gpu.9** — *(experimental, provisional rule number)* `dev.upload(data bytes) Buffer ! GpuError` copies `data` once into
@@ -176,15 +206,17 @@ fn main() ! gpu.GpuError
 **std.gpu.6** — With `--accel` (`ail run`, `ail build`), a parallel comprehension
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
-kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le` or `i64_le`) are copied once and
+kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le`, `i64_le`, or `f16_le` and `bf16_le` as `float`) are copied once and
 kept, except that a whole `fs.map` or `fs.map_shared` view is bound over the file's own pages with no copy, as `Device.map_range` does (std.gpu.54) (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
 constants, a sized integer in the body is computed in its own width (`i32` and `u32` as 32-bit integers, which the GPU runs natively, where `int` is emulated 64-bit), a call in the body of a function of the program that is itself in the subset (not recursive, its lists and `bytes` read only) runs inside the kernel, `if` may be a value, `mul_add` is one fused `fma` (type.num.19), and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
 from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and denormal handling, and an `int` computation that would trap on
-the CPU (overflow, division by zero) is not trapped. The loop is offloaded only when `n`
-is at least 4096 (`AIL_GPU_MIN=N` sets another minimum); if Metal is missing, the kernel does not compile or the run fails, the
+the CPU (overflow, division by zero) is not trapped. A kernel whose function is `let`s, one counted `for` that only adds into a `mut` accumulator (`acc += e`, or `acc = acc.wrapping_add(e)`; other `mut` locals the loop changes only by a fixed step a turn), and then the accumulator, runs a row across a SIMD group when every row of the group takes at least 16 steps: lane `l` of the group's `w` lanes adds the steps `lo + l`, `lo + l + w`, ... in order, and the `w` lane sums are added as the tree of std.gpu.42 (`w` is 32 on Apple GPUs, fewer for the last rows of some grids). An `int` sum is the same either way; a `float` sum has this order. *(ADR 1486)* The loop is offloaded only when its work, `n` times the
+work of one thread (the emitter's count of operations, with each counted loop's trips taken from the arguments where they
+are known and 16 where not), is at least what a dispatch and its wait are worth: 262144 operations (`AIL_GPU_WORK=N` sets
+another amount; `AIL_GPU_MIN=N`, set by hand, decides by `n` alone as before, with the minimum `N`), and `AIL_PAR_LOG` prints the terms; if Metal is missing, the kernel does not compile or the run fails, the
 comprehension runs on the CPU as it was written, and no later loop retries a failed
 host. `--deny accel` and `--deterministic` keep every loop on the CPU, whatever `--accel` says.
-Without `--accel` nothing is offloaded. *(ADR 1322, ADR 0247, ADR 0958)*
+Without `--accel` nothing is offloaded. *(ADR 1322, ADR 0247, ADR 0958, ADR 1486, ADR 1493)*
 
 ```ail rules=std.gpu.6 norun
 struct Lin
@@ -882,7 +914,10 @@ emits for the same function (`compiler/spirv`): `int` is a 64-bit integer, `floa
 subtract, multiply and divide without contraction, `and` and `or` evaluate their right side only when it decides, and
 `sqrt`, `abs`, `min` and `max` are those of `GLSL.std.450`. A kernel outside that emitter's subset (a sized-integer
 value, a float `%`) has no module and runs on the CPU off macOS; `AIL_PAR_LOG=1` says so. Buffers are host-visible
-memory, as Metal's shared buffers are. *(ADR 1496)*
+memory, as Metal's shared buffers are. *(ADR 1496)* Where a CUDA driver finds an NVIDIA device, the same comprehensions run
+there first (std.gpu.58): the compiler adds the PTX `std.gpu.ptx` makes from the module, the driver compiles it, and
+`AIL_GPU=vulkan` or `AIL_GPU=cuda` picks the host. Its buffers are device memory with a host copy kept in step, so a
+kept list or `bytes` crosses to the device once. *(ADR 1494)*
 
 ```ail rules=std.gpu.60 norun
 fn scale(xs List[float], k float, i int) float

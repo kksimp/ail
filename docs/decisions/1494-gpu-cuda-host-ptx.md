@@ -1,6 +1,6 @@
 # 1494. `std.gpu` on NVIDIA: a CUDA driver host and a SPIR-V to PTX translator
 
-- **Status:** Accepted (slice 1: the `ffi.load.1` alternatives; slice 2: the CUDA host and the translator)
+- **Status:** Accepted (slice 1: the `ffi.load.1` alternatives; slice 2: the CUDA host and the translator; slice 5: the `--accel` offload)
 - **Date:** 2026-12-04
 - **Decided by:** AI (delegated, ADR 0076); the designer asked for full CUDA support written in AIL (2026-12-04)
 - **Topic:** GPU; FFI
@@ -99,3 +99,17 @@ keeps page-locked host memory for comparison. `tools/gpu/cuda/bench.ail` on the 
 
 Mapped memory is 10 to 300 times slower, so device memory is the only default. Small matrices pay a fixed cost per launch,
 three times larger under WSL2 than on Windows.
+
+## Amendment 2026-12-04 (slice 5: the `--accel` offload and `gpu.Vec`)
+
+The offloaded comprehension (ADR 1496's SPIR-V module) runs on CUDA too. The translator takes those modules: 64-bit
+integers, `GlobalInvocationId`, signed division and remainder, the float comparisons, `LogicalEqual`, `SAbs`, `FMin`,
+`SMin`, `FMax`, `SMax` and unreachable blocks. The PTX is made at build time and travels in the kernel's source string
+as a block comment (`/* ptx:` .. `*/`) before the SPIR-V line, so `rt.gpu_begin` keeps its signature and Metal and Vulkan
+ignore it. The compiler imports no std module, so `compiler/ptx/ptx.ail` is a copy of `std/gpu/ptx.ail` written by
+`tools/gpu/gen-ptx.py`, which the docs gate runs with `--check`; the translator is still written once. The runtime's
+device steps get a CUDA arm (`compiler/rt/native/gpu_cu.ail`) that `gpu_init` tries before Vulkan. Its buffers are
+device memory with a page-locked host copy: `gpu_contents` copies back what a launch wrote and marks the host copy, and a
+launch sends a marked copy first, so kept lists and `bytes` cross PCIe once. `tools/gpu/cuda/run.sh` and `run.ps1` run
+the eight offload and `gpu.Vec` cases on the device. Rejected: translating at run time in the runtime (the translator in
+every offloading program, and the runtime cannot import a std module); mapped host memory (slice 3's measurements).

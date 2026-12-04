@@ -6,6 +6,7 @@
 - **Topic:** 17 — Standard library; GUI; GPU
 - **Spec rules:** none yet; rule IDs are added to [std-gfx.md](../spec/std-gfx.md) when the code lands
 - **Requested by:** the designer, who wants AIL to replace C, C++ and Rust, with real-time rendering that uses modern hardware well. Design: [gpu-frame-loop.md](../design/gpu-frame-loop.md). Not implemented yet.
+- **Related:** [ADR 1486](1486-gpu-simd-row-kernels.md) (SIMD-group row kernels of offloaded comprehensions)
 
 ## Context
 
