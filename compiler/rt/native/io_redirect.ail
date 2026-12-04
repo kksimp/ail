@@ -1,0 +1,42 @@
+## `io.redirect_stderr(path, append)` (std.io.9, ADR 1502): standard error
+## reopened on a file, for a server's error log. `io.eprint`, `std.log` and the
+## runtime's own trap reports write there from then on. A second call reopens
+## (after a log rotation, say); the previous file is closed.
+##
+## Linux and macOS open the file and move it onto descriptor 2 (`dup2`, `dup3`
+## on Linux ARM64, which has no `dup2`), so a child process started later
+## inherits it too. Windows replaces the standard error handle
+## (`SetStdHandle`) and closes the one it held, unless that is also standard
+## output.
+fn io_redirect_stderr(path str, append bool, at str)
+    pol_fs(path, true, "io.redirect_stderr")
+    # What earlier `io.eprint` calls left in the buffer goes to the old target.
+    flush()
+    p := os_cstr(OS_PATH_A, path)
+    if p == 0
+        os_fail_kind(K_NOT_FOUND)
+        os_error(path, K_NOT_FOUND, at)
+        return
+    fd := os_open(p, os_open_flags(if append then 2 else 1), 438)
+    if fd < 0
+        fsattr_fail(path, fd, at)
+        return
+    if target() == 3
+        old := import_call("GetStdHandle", -12, 0, 0, 0)
+        if import_call("SetStdHandle", -12, fd, 0, 0) == 0
+            r := win_err()
+            import_call("CloseHandle", fd, 0, 0, 0)
+            fsattr_fail(path, r, at)
+            return
+        out := import_call("GetStdHandle", -11, 0, 0, 0)
+        if old != 0 and old != -1 and old != fd and old != out
+            import_call("CloseHandle", old, 0, 0, 0)
+        os_succeed()
+        return
+    if fd != 2
+        r := syscall(os_pick(33, 24, 90), fd, 2, 0, 0, 0, 0)
+        os_close(fd)
+        if r < 0
+            fsattr_fail(path, r, at)
+            return
+    os_succeed()
