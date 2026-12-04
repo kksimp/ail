@@ -44,6 +44,7 @@ OP_LABEL := 248
 OP_BRANCH := 249
 OP_BRANCH_COND := 250
 OP_RETURN := 253
+OP_UNREACHABLE := 255
 
 ## Type kinds.
 TK_VOID := 0
@@ -449,7 +450,7 @@ fn Tx.inst(mut self, at int, op int, n int)
         self.edge_moves(ft)
         self.emit("bra L{ft};")
         return
-    if op == OP_RETURN
+    if op == OP_RETURN or op == OP_UNREACHABLE
         self.emit("ret;")
         return
     if op == OP_VARIABLE
@@ -587,10 +588,22 @@ fn Tx.load(mut self, at int)
             == 27 then "%tid" elif p.bi
             == 26 then "%ctaid" elif p.bi
             == 25 then "%ntid" else ""
+        xs := ["x", "y", "z"]
+        if p.bi == 28
+            # GlobalInvocationId: the block's number times its size plus the thread's.
+            for k in 0..d.len().min(3)
+                # `mad` takes no special register, so each is moved to a register first.
+                t1 := self.tmp("r")
+                t2 := self.tmp("r")
+                t3 := self.tmp("r")
+                self.emit("mov.u32 {t1}, %ctaid.{xs[k]};")
+                self.emit("mov.u32 {t2}, %ntid.{xs[k]};")
+                self.emit("mov.u32 {t3}, %tid.{xs[k]};")
+                self.emit("mad.lo.u32 {d[k]}, {t1}, {t2}, {t3};")
+            return
         if sreg == ""
             self.fail("the input built-in {p.bi}")
             return
-        xs := ["x", "y", "z"]
         for k in 0..d.len().min(3)
             self.emit("mov.u32 {d[k]}, {sreg}.{xs[k]};")
     else
@@ -652,6 +665,12 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
         self.emit("div.u{w} {d}, {a}, {b};")
     elif op == 137
         self.emit("rem.u{w} {d}, {a}, {b};")
+    elif op == 135
+        self.emit("div.s{w} {d}, {a}, {b};")
+    elif op == 138
+        self.emit("rem.s{w} {d}, {a}, {b};")
+    elif op == 126
+        self.emit("neg.s{w} {d}, {a};")
     elif op == 129
         self.emit("add.rn.{fty} {d}, {a}, {b};")
     elif op == 131
@@ -713,9 +732,17 @@ fn Tx.scalar(mut self, at int, op int, k int, d str, a str, b str)
                 self.emit("mov.pred {d}, {t1};")
         else
             self.emit("setp.{cmp}.{ity(aw, signed)} {d}, {a}, {b};")
-    elif op == 184 or op == 186 or op == 188
-        cmp := if op == 184 then "lt" elif op == 186 then "gt" else "le"
-        self.emit("setp.{cmp}.{afty} {d}, {a}, {b};")
+    elif op >= 180 and op <= 191
+        # FOrd* and FUnord* in pairs: equal, not equal, less, greater, less or equal, greater or equal.
+        fcmps := ["eq", "equ", "ne", "neu", "lt", "ltu", "gt", "gtu", "le", "leu", "ge", "geu"]
+        self.emit("setp.{fcmps[op - 180]}.{afty} {d}, {a}, {b};")
+    elif op == 164 or op == 165
+        t1 := self.tmp("p")
+        self.emit("xor.pred {t1}, {a}, {b};")
+        if op == 164
+            self.emit("not.pred {d}, {t1};")
+        else
+            self.emit("mov.pred {d}, {t1};")
     elif op == 194 or op == 195 or op == 196
         sh := self.shift_amount(b)
         sg := if op == 195 then "s" else "u"
@@ -766,7 +793,7 @@ fn Tx.bitcast(mut self, at int, k int, d str)
     else
         self.fail("a bitcast of {src.len()} components to {dst.len()}")
 
-## The GLSL.std.450 instructions the kernels use: FAbs, Floor, Ceil, Sqrt, FindUMsb.
+## The GLSL.std.450 instructions the kernels use: FAbs, SAbs, Floor, Ceil, Sqrt, FMin, SMin, FMax, SMax, FindUMsb.
 fn Tx.ext(mut self, at int, k int, d str)
     inst := self.arg(at, 3)
     x := self.one(self.arg(at, 4))
@@ -781,6 +808,16 @@ fn Tx.ext(mut self, at int, k int, d str)
         self.emit("sqrt.rn.{fty} {d}, {x};")
     elif inst == 75
         self.emit("bfind.u32 {d}, {x};")
+    elif inst == 5
+        self.emit("abs.s{rw(d)} {d}, {x};")
+    elif inst == 37 or inst == 40
+        y := self.one(self.arg(at, 5))
+        mm := if inst == 37 then "min" else "max"
+        self.emit("{mm}.{fty} {d}, {x}, {y};")
+    elif inst == 39 or inst == 42
+        y := self.one(self.arg(at, 5))
+        mm := if inst == 39 then "min" else "max"
+        self.emit("{mm}.s{rw(d)} {d}, {x}, {y};")
     else
         self.fail("GLSL.std.450 instruction {inst}")
 
