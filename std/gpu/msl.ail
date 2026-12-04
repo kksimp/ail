@@ -1390,6 +1390,8 @@ struct Lw
     ## The statements after the one `stmts` is lowering, while `rest_ok` (a declaration there reads them).
     rest List[int] = []
     rest_ok bool = false
+    ## `cev` trusts only names bound to constants (`kev`): a variable's constant initializer may have been overwritten.
+    cev_strict bool = false
 
 fn Lw.fail(mut self, why str) Val
     if self.why.is_empty()
@@ -2059,12 +2061,19 @@ fn Lw.declare(mut self, name str, t int, group bool) int
 fn Lw.node(self, i int) Node
     self.p.nodes[i]
 
+## The value of a constant integer expression whose names are all bound to constants (never variables), or none.
+fn Lw.kev(mut self, i int) int?
+    self.cev_strict = true
+    r := self.cev(i)
+    self.cev_strict = false
+    r
+
 ## The value of a constant integer expression (array lengths), or none.
 fn Lw.cev(mut self, i int) int?
     n := self.p.nodes[i]
     if n.k == E_ID
         s := self.lookup(n.s)?
-        if s.has_k
+        if s.has_k and (s.k == SY_VAL or not self.cev_strict)
             return s.konst
         return none
     if n.k == E_NUM
@@ -2961,7 +2970,7 @@ fn Lw.inline(mut self, name str, defs List[FnDef], args List[int]) Val
             self.tmpl.pop()
             # A constant integer argument the body never assigns is that constant in the body (loop bounds unroll).
             if self.tys[t].k == TY_INT and not self.assigns(def.body, prm.name)
-                if kv := self.cev(arg)
+                if kv := self.kev(arg)
                     syms.push(Sym(
                         k: SY_VAL,
                         val: Val(id: self.cint(t, kv), ty: t),
@@ -3558,7 +3567,7 @@ fn Lw.decl(mut self, n Node, rest List[int]?)
         # compiler folds it (`int e = 2 * i2;` in an unrolled loop): indices made from it stay constant.
         if dn.kids.len() == 0 and dn.a >= 0 and not group and self.tys[t].k == TY_INT
             if rs := rest
-                if kv := self.cev(dn.a)
+                if kv := self.kev(dn.a)
                     if not self.assigns_any(rs, dn.s)
                         self.bind(dn.s, Sym(
                             k: SY_VAL,
@@ -3718,19 +3727,19 @@ fn Lw.unroll(mut self, n Node) bool
     t := self.resolve(dn.b)
     if self.tys[t].k != TY_INT
         return false
-    a := self.cev(dn.a) else return false
+    a := self.kev(dn.a) else return false
     cn := self.p.nodes[n.b]
     if cn.k != E_BIN or self.p.nodes[cn.a].k != E_ID or self.p.nodes[cn.a].s != name
         return false
     if cn.s != "<" and cn.s != "<=" and cn.s != "!="
         return false
-    b := self.cev(cn.b) else return false
+    b := self.kev(cn.b) else return false
     sn := self.p.nodes[n.c]
     mut step := 0
     if (sn.k == E_POST or sn.k == E_UN) and sn.s == "++" and self.is_name(sn.a, name)
         step = 1
     elif sn.k == E_ASSIGN and sn.s == "+=" and self.is_name(sn.a, name)
-        step = self.cev(sn.b) else return false
+        step = self.kev(sn.b) else return false
     if step <= 0
         return false
     mut vals := List[int]()
@@ -3765,6 +3774,10 @@ fn Lw.touches(self, i int, name str) bool
         return true
     if n.k == E_UN and (n.s == "++" or n.s == "--" or n.s == "&") and self.is_name(n.a, name)
         return true
+    if n.k == E_CALL
+        for c in n.kids
+            if self.is_name(c, name)
+                return true
     if n.k == S_DECL
         for d in n.kids
             if self.p.nodes[d].s == name
