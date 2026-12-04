@@ -1,18 +1,18 @@
 # The Windows service test of `os.service` (std.os.6-7, ADR 1517). Run from the
 # repository root in an elevated PowerShell (sc.exe create needs an administrator):
-#   tools\winsvc\run.ps1 [-Exe PROBE.EXE]
-# Builds tools\winsvc\probe.ail (or uses -Exe, a probe built elsewhere, e.g. with
+#   tools\winsvc\run.ps1 [-Prebuilt PROBE.EXE]
+# Builds tools\winsvc\probe.ail (or uses -Prebuilt, a probe built elsewhere, e.g. with
 # `ail build --target x86_64-windows` on Linux), installs it as the service `ailsvcprobe` three
 # ways (console run, stop request, trap) and prints PASS or FAIL for each.
-param([string]$Exe = '')
+param([string]$Prebuilt = '')
 $ErrorActionPreference = 'Stop'
 $root = (Get-Location).Path
 $work = Join-Path $env:TEMP 'ail-winsvc'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $exe = Join-Path $work 'probe.exe'
 $log = Join-Path $work 'probe.log'
-if ($Exe -ne '') {
-    Copy-Item -Force $Exe $exe
+if ($Prebuilt -ne '') {
+    Copy-Item -Force $Prebuilt $exe
 } else {
     & "$root\ail.ps1" build "$root\tools\winsvc\probe.ail" -o $exe
     if ($LASTEXITCODE -ne 0) { Write-Output 'FAIL build'; exit 1 }
