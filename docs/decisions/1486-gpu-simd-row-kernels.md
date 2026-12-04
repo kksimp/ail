@@ -38,8 +38,27 @@ Criterion 1: no new syntax or std name; the order is stated, so a CPU reference 
 are the shape of every fast matrix-vector kernel. `--accel` is already approximate (ADR 0247, ADR 1322), so a defined
 order costs no exact program anything.
 
+## Measurements
+
+M2, `tools/gpu/simdrows/run.sh` (an `f16` weight row read with `f16_le` times a `float` vector, under `--accel=marked`;
+median microseconds a product, load 3 to 4, so noisy):
+
+| Shape | One thread a row | Lane-stride (chosen) | Contiguous block a lane | mlx `f16` |
+|---|---|---|---|---|
+| 1536 x 1536 | 2463 | 1130 | 2596 | 207 |
+| 8960 x 1536 | 1975 | 1211 | 2904 | 552 |
+| 1536 x 8960 | 9410 | 2905 | 16678 | 572 |
+| 151936 x 1536 | 26288 | 17960 | 39409 | 6780 |
+
+Every SIMD row matched the defined order bit for bit. An earlier run at a lower load had the lane-stride form 25% slower
+than one thread a row at 151936 x 1536 (33.7 against 26.9 ms); this run has it 32% faster, so that shape needs a quiet
+rerun. The gap to mlx is the per-call overhead of the offload path (activations converted, synchronous wait) and 2-byte
+loads a lane; both are outside this decision.
+
 ## Rejected alternatives
 
+- **A contiguous block of the steps a lane** (`lo + l * B` .. `+B`), which keeps a lane on its own cache lines as the
+  one-thread form does: measured slower than lane-stride on every shape (table above), and slower than one thread a row.
 - **A std function `math.sum_tree(n, |c| term)`** with the order in index space (the issue's ask): new surface, and the
   loop a program already writes would not speed up. Kept as a later option if kernels need a sum that is not a loop.
 - **Integer sums only:** leaves the float row kernels, the ones ail-llm uses, one thread a row.
