@@ -605,7 +605,10 @@ makes the key and value caches (`cfg.maxn` positions of half-precision numbers a
 `cfg.layers` layers; `cfg.dim` and `cfg.ffn` are multiples of `cfg.group`, `cfg.hd` of 4, `cfg.planes` is 1 or 3.
 `Decoder.step(x, pos)` writes the `dim` numbers `x` (the embedded input) and the rotation tables of `pos`, runs every layer, the
 final norm, the head and the argmax with one `Device.run_all` (one command buffer, one wait) and reads back four bytes: the
-chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. *(ADR 1438)*
+chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. The rotation of position `pos`
+turns pair `i` by `pos * f(i)`: `f` is `cfg.freqs` when it is not empty (`cfg.hd / 2` numbers, such as Llama 3's `rope_freqs`
+or YaRN's; `cfg.theta` is then unused), else `1 / cfg.theta^(2 i / cfg.hd)`. The prompt pass (`Prefiller`, std.gpu.51) uses the same
+frequencies. *(ADR 1438)*
 
 **std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
 in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups; a longer
