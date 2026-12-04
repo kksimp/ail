@@ -2165,6 +2165,37 @@ fn main()
     print(d.i8(0))                      # 32: x[0] over the scale 4 / 127
 ```
 
+**type.bytes.58** — *(experimental)* `sx.pack_i8_rows(x, group, mid)` on a `List[float]` is `pack_i8` (`type.bytes.49`) for
+the GGUF rows calls (`type.bytes.33`, `type.bytes.54`). It has the same scales, digits and traps, but the digits in the inputs' own
+order (as `rows_q4_0`, `rows_q8_0`, `rows_q4_k` and `rows_q6_k` read a plane) and the corrections `mid * (sum - s * k)`
+(`mid` the middle of the weights' range: -0.5 for Q4_0, Q4_K and Q6_K, 0.0 for Q8_0). `sx` holds the `x.len() / group`
+scales followed by as many corrections: for one token and `group` the inputs of one `sx` number of those calls, the two halves
+are its `sx` and `cx`, and `result.block_i8(x.len())` its `xt`. The results are those of the loops written out, on
+every target. *(ADR 1484)*
+
+```ail rules=type.bytes.58
+fn main()
+    mut sx := List[float]()
+    d := sx.pack_i8_rows([1.0, -2.0, 4.0, 0.0], 4, -0.5)
+    print(d.i8(1))                      # -64: x[1], in its own place
+    print(sx.len())                     # 2: one scale, one correction
+```
+
+**type.bytes.59** — *(experimental)* `sx.pack_i8_rows_block(x, group, mid, tokens)` on a `List[float]` packs a prefill block:
+`x` is `tokens` tokens (1 to 16) one after the other, `x.len() / tokens` inputs each (a multiple of 4 and of `group`), each
+packed as `type.bytes.58` packs one. The result is their planes in the lanes of `block_i8` (`type.bytes.24`), the `xt` of
+`type.bytes.33` and `type.bytes.54` for `tokens` tokens; `sx` holds the scales at `group_index * tokens + token`, then the
+corrections at the same places, the `sx` and `cx` of those rules. Other shapes trap. *(ADR 1484)*
+
+```ail rules=type.bytes.59
+fn main()
+    mut sx := List[float]()
+    d := sx.pack_i8_rows_block([1.0, 2.0, 3.0, 4.0, -4.0, 0.0, 2.0, 1.0], 4, -0.5, 2)
+    print(d.len())                      # 16: four lanes of 4 columns
+    print(d.i8(4))                      # -127: token 1's first input, in lane 1
+    print(sx.len())                     # 4: two scales, two corrections
+```
+
 ## Characters
 
 **type.char.1** — `char` is a Unicode scalar value (`type.str.1`). It
@@ -3020,6 +3051,22 @@ fn main()
     print(big.mul_hi(big))                         # 18446744073709551614
     print(big.wrapping_mul(big))                   # 1
     print(4294967296.to_u64().mul_hi(4294967296.to_u64()))  # 1
+```
+
+**type.num.23** — Every sized integer has `a.bit_and(b)`, `a.bit_or(b)`, `a.bit_xor(b)` (`b` of the same type),
+`a.bit_not()`, `a.shl(n)` and `a.shr(n)` (`n` an `int`), and so the operators of `expr.bit.3`, computed in the type's
+width: the result is the type's own, and never traps except for the count. `shl` drops the bits that leave the width;
+`shr` is logical on an unsigned type (zeros come in) and arithmetic on a signed one (copies of the sign bit come in).
+A count outside `0..width` (`0..=63` for `u64`, `0..=7` for `u8`) traps (`expr.bit.2`). *(ADR 1475)*
+
+```ail rules=type.num.23
+fn main()
+    a := 0.to_u64().wrapping_sub(1.to_u64())      # 2^64 - 1
+    print(a.shr(60))                              # 15
+    print((200).to_u8().shl(1))                   # 144
+    print((-100).to_i8().shr(2))                  # -25
+    x := 12345.to_u64().bit_xor(12409.to_u64())
+    print(x.trailing_zeros().shr(3))              # 0
 ```
 
 **type.num.17** — `int` integer math. `a.gcd(b)` is the greatest common

@@ -1,0 +1,59 @@
+## A failing call as a match arm or if branch value passes its error on before the merged value is copied (err.type.6, #2078).
+error struct Boom "boom"
+
+struct S
+    xs List[int]
+
+fn items(ok bool) List[str] ! Boom
+    if not ok
+        return Boom()
+    ["a", "b"]
+
+fn mk(ok bool) S ! Boom
+    if not ok
+        return Boom()
+    S(xs: [1, 2, 3])
+
+fn pick(k int) List[str] ! Boom
+    match k
+        0 =>
+            mut out := List[str]()
+            out.push("z")
+            out
+        1 => items(true)
+        _ => items(false)
+
+fn pick_if(k int) List[str] ! Boom
+    if k == 0
+        mut out := List[str]()
+        out.push("z")
+        out
+    elif k == 1
+        items(true)
+    else
+        items(false)
+
+fn pick_s(k int) S ! Boom
+    match k
+        0 =>
+            s := S(xs: [9])
+            s
+        1 => mk(true)
+        _ => mk(false)
+
+fn main()
+    for k in 0..3
+        a := pick(k) else err
+            print("match caught {err}")
+            continue
+        print("match {a}")
+    for k in 0..3
+        b := pick_if(k) else err
+            print("if caught {err}")
+            continue
+        print("if {b}")
+    for k in 0..3
+        c := pick_s(k) else err
+            print("s caught {err}")
+            continue
+        print("s {c.xs}")

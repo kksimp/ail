@@ -1,0 +1,3414 @@
+## std.image.av1dec (ADR 1433): the pixel decoder of one AV1 intra frame, written in AIL from
+## the AV1 specification. It reads the tiles of the frame `av1.parse` found: partitions, the
+## mode info of intra blocks, transform sizes and types, the coefficients (5.11), and
+## reconstructs every block by intra prediction (7.11.2, 7.11.4), dequantisation and the
+## inverse transforms (7.12, 7.13, in std.image.av1tx), then runs the loop filter, CDEF and
+## loop restoration (7.14, 7.15, 7.17). Section numbers are the specification's.
+##
+##     p := av1dec.decode(payload)?
+##     print("{p.width}x{p.height}, {p.planes.len()} planes")
+
+use std.image.av1
+use std.image.av1tab
+use std.image.av1tx
+
+## A decoded picture: `planes` holds Y, then U and V unless the
+## stream is monochrome, each `pw[i]` by `ph[i]` samples, row-major, at `bit_depth` bits.
+pub struct Picture
+    pub width int
+    pub height int
+    pub bit_depth int
+    pub mono bool
+    pub sub_x int
+    pub sub_y int
+    pub pw List[int]
+    pub ph List[int]
+    pub planes List[List[int]]
+    pub stream av1.Stream
+
+# Block sizes (6.10.4).
+BLOCK_4X4 := 0
+BLOCK_8X8 := 3
+BLOCK_64X64 := 12
+BLOCK_128X128 := 15
+BLOCK_INVALID := 22
+
+# Partitions (6.10.4).
+PARTITION_NONE := 0
+PARTITION_HORZ := 1
+PARTITION_VERT := 2
+PARTITION_SPLIT := 3
+PARTITION_HORZ_A := 4
+PARTITION_HORZ_B := 5
+PARTITION_VERT_A := 6
+PARTITION_VERT_B := 7
+PARTITION_HORZ_4 := 8
+PARTITION_VERT_4 := 9
+
+# Transform sizes (6.10.17).
+TX_4X4 := 0
+TX_8X8 := 1
+TX_16X16 := 2
+TX_32X32 := 3
+TX_64X64 := 4
+TX_16X32 := 9
+TX_32X16 := 10
+TX_32X64 := 11
+TX_64X32 := 12
+TX_16X64 := 17
+TX_64X16 := 18
+TX_MODE_SELECT := 2
+
+# Intra modes (6.10.22).
+DC_PRED := 0
+V_PRED := 1
+H_PRED := 2
+D67_PRED := 8
+SMOOTH_PRED := 9
+SMOOTH_V_PRED := 10
+SMOOTH_H_PRED := 11
+PAETH_PRED := 12
+UV_CFL_PRED := 13
+
+# Transform types and sets (6.10.19, 5.11.48).
+DCT_DCT := 0
+IDTX := 9
+V_DCT := 10
+H_DCT := 11
+V_ADST := 12
+H_ADST := 13
+V_FLIPADST := 14
+H_FLIPADST := 15
+TX_SET_DCTONLY := 0
+TX_SET_INTRA_1 := 1
+
+# Coefficient constants (3).
+NUM_BASE_LEVELS := 2
+COEFF_BASE_RANGE := 12
+BR_CDF_SIZE := 4
+SIG_COEF_CONTEXTS := 42
+SIG_COEF_CONTEXTS_2D := 26
+SIG_COEF_CONTEXTS_EOB := 4
+
+SEG_LVL_ALT_Q := 0
+SEG_LVL_ALT_LF_Y_V := 1
+SEG_LVL_SKIP := 6
+DELTA_Q_SMALL := 3
+DELTA_LF_SMALL := 3
+MAX_LOOP_FILTER := 63
+MAX_ANGLE_DELTA := 3
+ANGLE_STEP := 3
+INTRA_FILTER_SCALE_BITS := 4
+
+# Restoration (6.10.15): RESTORE_NONE 0, WIENER 1, SGRPROJ 2, SWITCHABLE 3.
+RESTORE_NONE := 0
+RESTORE_WIENER := 1
+RESTORE_SGRPROJ := 2
+SGRPROJ_PARAMS_BITS := 4
+SGRPROJ_PRJ_SUBEXP_K := 4
+SGRPROJ_PRJ_BITS := 7
+SGRPROJ_RST_BITS := 4
+SGRPROJ_MTABLE_BITS := 20
+SGRPROJ_RECIP_BITS := 12
+SGRPROJ_SGR_BITS := 8
+
+# The edge arrays (AboveRow, LeftCol) are indexed from -16.
+EDGE := 16
+
+fn zeros(n int) List[int]
+    mut out := List[int]()
+    for _ in 0..n
+        out.push(0)
+    out
+
+fn filled(n int, v int) List[int]
+    mut out := List[int]()
+    for _ in 0..n
+        out.push(v)
+    out
+
+fn part(xs List[int], i int, n int) List[int]
+    xs.slice(i * n, (i + 1) * n)
+
+fn min(a int, b int) int
+    if a < b then a else b
+
+fn max(a int, b int) int
+    if a > b then a else b
+
+fn abs(a int) int
+    if a < 0 then 0 - a else a
+
+fn clip3(lo int, hi int, x int) int
+    if x < lo
+        return lo
+    if x > hi
+        return hi
+    x
+
+fn round2(x int, n int) int
+    if n == 0
+        return x
+    (x + (1 << (n - 1))) >> n
+
+fn round2s(x int, n int) int
+    if x >= 0 then round2(x, n) else 0 - round2(0 - x, n)
+
+fn floor_log2(x int) int
+    mut n := 0
+    mut v := x
+    while v > 1
+        v = v >> 1
+        n += 1
+    n
+
+fn ceil_log2(x int) int
+    if x < 2
+        return 0
+    mut i := 1
+    mut p := 2
+    while p < x
+        i += 1
+        p = p << 1
+    i
+
+fn bad(why str) av1.Av1Error
+    av1.Av1Error(kind: av1.Av1Kind.BadStream, why: why)
+
+fn unsupported(why str) av1.Av1Error
+    av1.Av1Error(kind: av1.Av1Kind.Unsupported, why: why)
+
+# ---- tables: the specification's, from av1tab, and the ones that name constants ----
+
+struct Tabs
+    n4w List[int]
+    n4h List[int]
+    mwl2 List[int]
+    mhl2 List[int]
+    max_tx_depth List[int]
+    txw List[int]
+    txh List[int]
+    txwl2 List[int]
+    txhl2 List[int]
+    subsize List[int]
+    max_tx_rect List[int]
+    split_tx List[int]
+    sqr List[int]
+    sqr_up List[int]
+    adj List[int]
+    ss_size List[int]
+    mode_to_txfm List[int]
+    in_set_intra List[int]
+    intra_mode_ctx List[int]
+    cbc_off List[int]
+    sig_ref List[int]
+    mag_ref List[int]
+    scan_default List[List[int]]
+    scan_mrow List[List[int]]
+    scan_mcol List[List[int]]
+    dc_q List[int]
+    ac_q List[int]
+    row_shift List[int]
+    qm_offset List[int]
+    qm List[int]
+    sm List[List[int]]
+    mode_to_angle List[int]
+    dr_deriv List[int]
+    filter_taps List[int]
+    edge_kernel List[int]
+    sgr_params List[int]
+    cdef_uv_dir List[int]
+    div_table List[int]
+    pri_taps List[int]
+    sec_taps List[int]
+    cdef_dirs List[int]
+    pal_ctx List[int]
+
+fn tabs(qm bool) Tabs
+    # Partition_Subsize[10][22], 9.3.
+    bi := BLOCK_INVALID
+    subsize := [
+        0,
+        bi,
+        bi,
+        3,
+        bi,
+        bi,
+        6,
+        bi,
+        bi,
+        9,
+        bi,
+        bi,
+        12,
+        bi,
+        bi,
+        15,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        2,
+        bi,
+        bi,
+        5,
+        bi,
+        bi,
+        8,
+        bi,
+        bi,
+        11,
+        bi,
+        bi,
+        14,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        1,
+        bi,
+        bi,
+        4,
+        bi,
+        bi,
+        7,
+        bi,
+        bi,
+        10,
+        bi,
+        bi,
+        13,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        0,
+        bi,
+        bi,
+        3,
+        bi,
+        bi,
+        6,
+        bi,
+        bi,
+        9,
+        bi,
+        bi,
+        12,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        2,
+        bi,
+        bi,
+        5,
+        bi,
+        bi,
+        8,
+        bi,
+        bi,
+        11,
+        bi,
+        bi,
+        14,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        2,
+        bi,
+        bi,
+        5,
+        bi,
+        bi,
+        8,
+        bi,
+        bi,
+        11,
+        bi,
+        bi,
+        14,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        1,
+        bi,
+        bi,
+        4,
+        bi,
+        bi,
+        7,
+        bi,
+        bi,
+        10,
+        bi,
+        bi,
+        13,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        1,
+        bi,
+        bi,
+        4,
+        bi,
+        bi,
+        7,
+        bi,
+        bi,
+        10,
+        bi,
+        bi,
+        13,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        17,
+        bi,
+        bi,
+        19,
+        bi,
+        bi,
+        21,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        16,
+        bi,
+        bi,
+        18,
+        bi,
+        bi,
+        20,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+        bi,
+    ]
+    # Subsampled_Size[22][2][2], 5.11.38.
+    ss_size := [
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        bi,
+        0,
+        2,
+        bi,
+        0,
+        0,
+        3,
+        2,
+        1,
+        0,
+        4,
+        3,
+        bi,
+        1,
+        5,
+        bi,
+        3,
+        2,
+        6,
+        5,
+        4,
+        3,
+        7,
+        6,
+        bi,
+        4,
+        8,
+        bi,
+        6,
+        5,
+        9,
+        8,
+        7,
+        6,
+        10,
+        9,
+        bi,
+        7,
+        11,
+        bi,
+        9,
+        8,
+        12,
+        11,
+        10,
+        9,
+        13,
+        12,
+        bi,
+        10,
+        14,
+        bi,
+        12,
+        11,
+        15,
+        14,
+        13,
+        12,
+        16,
+        1,
+        bi,
+        1,
+        17,
+        bi,
+        2,
+        2,
+        18,
+        4,
+        bi,
+        16,
+        19,
+        bi,
+        5,
+        17,
+        20,
+        7,
+        bi,
+        18,
+        21,
+        bi,
+        8,
+        19,
+    ]
+    mut scan_default := List[List[int]]()
+    mut scan_mrow := List[List[int]]()
+    mut scan_mcol := List[List[int]]()
+    for _ in 0..19
+        scan_default.push(List[int]())
+        scan_mrow.push(List[int]())
+        scan_mcol.push(List[int]())
+    scan_default[0] = av1tab.default_scan_4x4()
+    scan_default[1] = av1tab.default_scan_8x8()
+    scan_default[2] = av1tab.default_scan_16x16()
+    scan_default[3] = av1tab.default_scan_32x32()
+    scan_default[5] = av1tab.default_scan_4x8()
+    scan_default[6] = av1tab.default_scan_8x4()
+    scan_default[7] = av1tab.default_scan_8x16()
+    scan_default[8] = av1tab.default_scan_16x8()
+    scan_default[9] = av1tab.default_scan_16x32()
+    scan_default[10] = av1tab.default_scan_32x16()
+    scan_default[13] = av1tab.default_scan_4x16()
+    scan_default[14] = av1tab.default_scan_16x4()
+    scan_default[15] = av1tab.default_scan_8x32()
+    scan_default[16] = av1tab.default_scan_32x8()
+    scan_mrow[0] = av1tab.mrow_scan_4x4()
+    scan_mrow[1] = av1tab.mrow_scan_8x8()
+    scan_mrow[2] = av1tab.mrow_scan_16x16()
+    scan_mrow[5] = av1tab.mrow_scan_4x8()
+    scan_mrow[6] = av1tab.mrow_scan_8x4()
+    scan_mrow[7] = av1tab.mrow_scan_8x16()
+    scan_mrow[8] = av1tab.mrow_scan_16x8()
+    scan_mrow[13] = av1tab.mrow_scan_4x16()
+    scan_mrow[14] = av1tab.mrow_scan_16x4()
+    scan_mcol[0] = av1tab.mcol_scan_4x4()
+    scan_mcol[1] = av1tab.mcol_scan_8x8()
+    scan_mcol[2] = av1tab.mcol_scan_16x16()
+    scan_mcol[5] = av1tab.mcol_scan_4x8()
+    scan_mcol[6] = av1tab.mcol_scan_8x4()
+    scan_mcol[7] = av1tab.mcol_scan_8x16()
+    scan_mcol[8] = av1tab.mcol_scan_16x8()
+    scan_mcol[13] = av1tab.mcol_scan_4x16()
+    scan_mcol[14] = av1tab.mcol_scan_16x4()
+    Tabs(
+        n4w: av1tab.num_4x4_blocks_wide(),
+        n4h: av1tab.num_4x4_blocks_high(),
+        mwl2: av1tab.mi_width_log2(),
+        mhl2: av1tab.mi_height_log2(),
+        max_tx_depth: av1tab.max_tx_depth(),
+        txw: av1tab.tx_width(),
+        txh: av1tab.tx_height(),
+        txwl2: av1tab.tx_width_log2(),
+        txhl2: av1tab.tx_height_log2(),
+        subsize: subsize,
+        # Max_Tx_Size_Rect[22], Split_Tx_Size[19], Tx_Size_Sqr[19], Tx_Size_Sqr_Up[19],
+        # Adjusted_Tx_Size[19] and Mode_To_Txfm[14] (9.3, 5.11.40).
+        max_tx_rect: [0, 5, 6, 1, 7, 8, 2, 9, 10, 3, 11, 12, 4, 4, 4, 4, 13, 14, 15, 16, 17, 18],
+        split_tx: [0, 0, 1, 2, 3, 0, 0, 1, 1, 2, 2, 3, 3, 5, 6, 7, 8, 9, 10],
+        sqr: [0, 1, 2, 3, 4, 0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2],
+        sqr_up: [0, 1, 2, 3, 4, 1, 1, 2, 2, 3, 3, 4, 4, 2, 2, 3, 3, 4, 4],
+        adj: [0, 1, 2, 3, 3, 5, 6, 7, 8, 9, 10, 3, 3, 13, 14, 15, 16, 9, 10],
+        ss_size: ss_size,
+        mode_to_txfm: [0, 1, 2, 0, 3, 1, 2, 2, 1, 3, 1, 2, 3, 0],
+        in_set_intra: av1tab.tx_type_in_set_intra(),
+        intra_mode_ctx: av1tab.intra_mode_context(),
+        cbc_off: av1tab.coeff_base_ctx_offset(),
+        sig_ref: av1tab.sig_ref_diff_offset(),
+        mag_ref: av1tab.mag_ref_offset_with_tx_class(),
+        scan_default: scan_default,
+        scan_mrow: scan_mrow,
+        scan_mcol: scan_mcol,
+        dc_q: av1tab.dc_qlookup(),
+        ac_q: av1tab.ac_qlookup(),
+        row_shift: av1tab.transform_row_shift(),
+        qm_offset: av1tab.qm_offset(),
+        qm: if qm then av1tab.quantizer_matrix() else List[int](),
+        sm: [
+            av1tab.sm_weights_tx_4x4(),
+            av1tab.sm_weights_tx_8x8(),
+            av1tab.sm_weights_tx_16x16(),
+            av1tab.sm_weights_tx_32x32(),
+            av1tab.sm_weights_tx_64x64(),
+        ],
+        mode_to_angle: av1tab.mode_to_angle(),
+        dr_deriv: av1tab.dr_intra_derivative(),
+        filter_taps: av1tab.intra_filter_taps(),
+        edge_kernel: av1tab.intra_edge_kernel(),
+        sgr_params: av1tab.sgr_params(),
+        cdef_uv_dir: av1tab.cdef_uv_dir(),
+        div_table: av1tab.div_table(),
+        pri_taps: av1tab.cdef_pri_taps(),
+        sec_taps: av1tab.cdef_sec_taps(),
+        cdef_dirs: av1tab.cdef_directions(),
+        pal_ctx: av1tab.palette_color_context(),
+    )
+
+# ---- the adaptive distributions of a tile (8.3) ----
+
+struct Cdfs
+    y_mode List[int]
+    uv_cfl List[int]
+    uv_no_cfl List[int]
+    angle List[int]
+    intrabc List[int]
+    part8 List[int]
+    part16 List[int]
+    part32 List[int]
+    part64 List[int]
+    part128 List[int]
+    seg_id List[int]
+    tx8 List[int]
+    tx16 List[int]
+    tx32 List[int]
+    tx64 List[int]
+    filt_mode List[int]
+    filt List[int]
+    skip List[int]
+    pal_y_mode List[int]
+    pal_uv_mode List[int]
+    pal_y_size List[int]
+    pal_uv_size List[int]
+    # The palette colour CDFs of sizes 2 to 8, five contexts each, one after the other.
+    pal_y_color List[int]
+    pal_uv_color List[int]
+    delta_q List[int]
+    delta_lf List[int]
+    delta_lf_multi List[int]
+    itx1 List[int]
+    itx2 List[int]
+    cfl_sign List[int]
+    cfl_alpha List[int]
+    use_wiener List[int]
+    use_sgr List[int]
+    rest_type List[int]
+    txb_skip List[int]
+    eob16 List[int]
+    eob32 List[int]
+    eob64 List[int]
+    eob128 List[int]
+    eob256 List[int]
+    eob512 List[int]
+    eob1024 List[int]
+    eob_extra List[int]
+    dc_sign List[int]
+    base_eob List[int]
+    base List[int]
+    br List[int]
+
+# init_non_coeff_cdfs and init_coeff_cdfs (6.8.2): the defaults, the coefficient ones chosen
+# by base_q_idx.
+fn cdfs(base_q_idx int) Cdfs
+    idx := if base_q_idx
+        <= 20 then 0 elif base_q_idx
+        <= 60 then 1 elif base_q_idx
+        <= 120 then 2 else 3
+    dlf := av1tab.default_delta_lf_cdf()
+    mut multi := List[int]()
+    for _ in 0..4
+        multi.extend(dlf)
+    Cdfs(
+        y_mode: av1tab.default_intra_frame_y_mode_cdf(),
+        uv_cfl: av1tab.default_uv_mode_cfl_allowed_cdf(),
+        uv_no_cfl: av1tab.default_uv_mode_cfl_not_allowed_cdf(),
+        angle: av1tab.default_angle_delta_cdf(),
+        intrabc: av1tab.default_intrabc_cdf(),
+        part8: av1tab.default_partition_w8_cdf(),
+        part16: av1tab.default_partition_w16_cdf(),
+        part32: av1tab.default_partition_w32_cdf(),
+        part64: av1tab.default_partition_w64_cdf(),
+        part128: av1tab.default_partition_w128_cdf(),
+        seg_id: av1tab.default_segment_id_cdf(),
+        tx8: av1tab.default_tx_8x8_cdf(),
+        tx16: av1tab.default_tx_16x16_cdf(),
+        tx32: av1tab.default_tx_32x32_cdf(),
+        tx64: av1tab.default_tx_64x64_cdf(),
+        filt_mode: av1tab.default_filter_intra_mode_cdf(),
+        filt: av1tab.default_filter_intra_cdf(),
+        skip: av1tab.default_skip_cdf(),
+        pal_y_mode: av1tab.default_palette_y_mode_cdf(),
+        pal_uv_mode: av1tab.default_palette_uv_mode_cdf(),
+        pal_y_size: av1tab.default_palette_y_size_cdf(),
+        pal_uv_size: av1tab.default_palette_uv_size_cdf(),
+        pal_y_color: [
+            av1tab.default_palette_size_2_y_color_cdf(),
+            av1tab.default_palette_size_3_y_color_cdf(),
+            av1tab.default_palette_size_4_y_color_cdf(),
+            av1tab.default_palette_size_5_y_color_cdf(),
+            av1tab.default_palette_size_6_y_color_cdf(),
+            av1tab.default_palette_size_7_y_color_cdf(),
+            av1tab.default_palette_size_8_y_color_cdf(),
+        ].flatten(),
+        pal_uv_color: [
+            av1tab.default_palette_size_2_uv_color_cdf(),
+            av1tab.default_palette_size_3_uv_color_cdf(),
+            av1tab.default_palette_size_4_uv_color_cdf(),
+            av1tab.default_palette_size_5_uv_color_cdf(),
+            av1tab.default_palette_size_6_uv_color_cdf(),
+            av1tab.default_palette_size_7_uv_color_cdf(),
+            av1tab.default_palette_size_8_uv_color_cdf(),
+        ].flatten(),
+        delta_q: av1tab.default_delta_q_cdf(),
+        delta_lf: dlf,
+        delta_lf_multi: multi,
+        itx1: av1tab.default_intra_tx_type_set1_cdf(),
+        itx2: av1tab.default_intra_tx_type_set2_cdf(),
+        cfl_sign: av1tab.default_cfl_sign_cdf(),
+        cfl_alpha: av1tab.default_cfl_alpha_cdf(),
+        use_wiener: av1tab.default_use_wiener_cdf(),
+        use_sgr: av1tab.default_use_sgrproj_cdf(),
+        rest_type: av1tab.default_restoration_type_cdf(),
+        txb_skip: part(av1tab.default_txb_skip_cdf(), idx, 5 * 13 * 3),
+        eob16: part(av1tab.default_eob_pt_16_cdf(), idx, 2 * 2 * 6),
+        eob32: part(av1tab.default_eob_pt_32_cdf(), idx, 2 * 2 * 7),
+        eob64: part(av1tab.default_eob_pt_64_cdf(), idx, 2 * 2 * 8),
+        eob128: part(av1tab.default_eob_pt_128_cdf(), idx, 2 * 2 * 9),
+        eob256: part(av1tab.default_eob_pt_256_cdf(), idx, 2 * 2 * 10),
+        eob512: part(av1tab.default_eob_pt_512_cdf(), idx, 2 * 11),
+        eob1024: part(av1tab.default_eob_pt_1024_cdf(), idx, 2 * 12),
+        eob_extra: part(av1tab.default_eob_extra_cdf(), idx, 5 * 2 * 9 * 3),
+        dc_sign: part(av1tab.default_dc_sign_cdf(), idx, 2 * 3 * 3),
+        base_eob: part(av1tab.default_coeff_base_eob_cdf(), idx, 5 * 2 * 4 * 4),
+        base: part(av1tab.default_coeff_base_cdf(), idx, 5 * 2 * 42 * 5),
+        br: part(av1tab.default_coeff_br_cdf(), idx, 5 * 2 * 21 * 5),
+    )
+
+# ---- the decoder state ----
+
+struct Dec
+    s av1.Seq
+    f av1.Frame
+    t Tabs
+    c0 Cdfs
+    c Cdfs
+    sd av1.Symbols
+    tx av1tx.Tx
+    err str
+    planes int
+    sub_x int
+    sub_y int
+    bit_depth int
+    # The frame (CurrFrame): three planes in one list, plane p at `off[p]`, rows `stride[p]` wide.
+    cur List[int]
+    off List[int]
+    stride List[int]
+    # Per 4x4 luma block of the frame, `mis` per row (with room past the edges).
+    mis int
+    y_modes List[int]
+    uv_modes List[int]
+    skips List[int]
+    tx_sizes List[int]
+    inter_tx List[int]
+    mi_sizes List[int]
+    seg_ids List[int]
+    pal_sizes List[int]
+    # PaletteColors: 8 per plane type (Y, UV) per 4x4 block.
+    pal_colors List[int]
+    tx_types List[int]
+    delta_lfs List[int]
+    lf_tx List[int]
+    # Coefficient contexts per plane (5.11.39), `mis` entries each.
+    above_level List[int]
+    above_dc List[int]
+    left_level List[int]
+    left_dc List[int]
+    # BlockDecoded (7.3.1 semantics), 34 x 34 per plane, indexed from -1.
+    decoded List[int]
+    # cdef_idx per 64 x 64 block.
+    cdef_idx List[int]
+    cdef_cols int
+    # Loop restoration units, per plane: type, Wiener taps (2 x 3) and sgr set and xqd (2).
+    lr_units List[int]
+    lr_rows List[int]
+    lr_cols List[int]
+    lr_t List[List[int]]
+    lr_w List[List[int]]
+    lr_set List[List[int]]
+    lr_x List[List[int]]
+    ref_sgr List[int]
+    ref_wiener List[int]
+    # The tile.
+    row_start int
+    row_end int
+    col_start int
+    col_end int
+    current_q int
+    delta_lf List[int]
+    read_deltas bool
+    # The block (5.11.5).
+    mi_row int
+    mi_col int
+    mi_size int
+    has_chroma bool
+    avail_u bool
+    avail_l bool
+    avail_uc bool
+    avail_lc bool
+    skip int
+    segment_id int
+    lossless bool
+    y_mode int
+    uv_mode int
+    angle_y int
+    angle_uv int
+    cfl_u int
+    cfl_v int
+    use_filter_intra bool
+    filter_mode int
+    pal_y int
+    pal_uv int
+    # The block's palettes (palette_colors_y, _u, _v) and colour maps (64 wide).
+    pal_cy List[int]
+    pal_cu List[int]
+    pal_cv List[int]
+    map_y List[int]
+    map_uv List[int]
+    tx_size int
+    max_luma_w int
+    max_luma_h int
+    # Coefficients of the transform block (Quant, Dequant, Residual) and its type.
+    quant List[int]
+    dq List[int]
+    res List[int]
+    plane_tx_type int
+    # Prediction edges (AboveRow, LeftCol), from index -EDGE.
+    above List[int]
+    left List[int]
+    edge List[int]
+    pred List[int]
+    # The loop restoration stripe of the block being restored (7.17.1).
+    stripe_start int
+    stripe_end int
+    plane_end_x int
+    plane_end_y int
+
+fn Dec.n4w(self, b int) int
+    self.t.n4w[b]
+
+fn Dec.n4h(self, b int) int
+    self.t.n4h[b]
+
+fn Dec.is_inside(self, r int, c int) bool
+    c >= self.col_start and c < self.col_end and r >= self.row_start and r < self.row_end
+
+fn Dec.mi(self, r int, c int) int
+    r * self.mis + c
+
+fn Dec.plane_size(self, size int, plane int) int
+    sx := if plane > 0 then self.sub_x else 0
+    sy := if plane > 0 then self.sub_y else 0
+    self.t.ss_size[size * 4 + sx * 2 + sy]
+
+fn Dec.seg_feature(self, seg int, feature int) bool
+    self.f.seg_enabled and self.f.seg_feature_enabled[seg * 8 + feature] == 1
+
+fn Dec.qindex(self, ignore_delta bool, seg int) int
+    if self.seg_feature(seg, SEG_LVL_ALT_Q)
+        data := self.f.seg_feature_data[seg * 8 + SEG_LVL_ALT_Q]
+        mut q := self.f.base_q_idx + data
+        if not ignore_delta and self.f.delta_q_present
+            q = self.current_q + data
+        return clip3(0, 255, q)
+    if not ignore_delta and self.f.delta_q_present
+        return self.current_q
+    self.f.base_q_idx
+
+fn new_dec(st av1.Stream) Dec
+    s := st.seq
+    f := st.frame
+    planes := if s.mono then 1 else 3
+    sb := if s.sb128 then 128 else 64
+    lw := (f.mi_cols * 4 + sb - 1) / sb * sb + sb
+    lh := (f.mi_rows * 4 + sb - 1) / sb * sb + sb
+    mut off := [0, 0, 0]
+    mut stride := [lw, 0, 0]
+    mut total := lw * lh
+    if planes == 3
+        cw := lw >> s.subsampling_x
+        ch := lh >> s.subsampling_y
+        off[1] = total
+        off[2] = total + cw * ch
+        stride[1] = cw
+        stride[2] = cw
+        total += 2 * cw * ch
+    mis := f.mi_cols + 40
+    rows := f.mi_rows + 40
+    c0 := cdfs(f.base_q_idx)
+    # Loop restoration units (7.17): count_units_in_frame of each plane.
+    mut lr_rows := [0, 0, 0]
+    mut lr_cols := [0, 0, 0]
+    mut lr_t := List[List[int]]()
+    mut lr_w := List[List[int]]()
+    mut lr_set := List[List[int]]()
+    mut lr_x := List[List[int]]()
+    for p in 0..3
+        mut n := 0
+        if p < planes and f.lr_type[p] != RESTORE_NONE
+            sx := if p > 0 then s.subsampling_x else 0
+            sy := if p > 0 then s.subsampling_y else 0
+            unit := f.lr_size[p]
+            lr_rows[p] = max((round2(f.height, sy) + (unit >> 1)) / unit, 1)
+            lr_cols[p] = max((round2(f.upscaled_width, sx) + (unit >> 1)) / unit, 1)
+            n = lr_rows[p] * lr_cols[p]
+        lr_t.push(zeros(n))
+        lr_w.push(zeros(n * 6))
+        lr_set.push(zeros(n))
+        lr_x.push(zeros(n * 2))
+    Dec(
+        s: s,
+        f: f,
+        t: tabs(f.using_qmatrix),
+        c0: c0,
+        c: c0,
+        sd: av1.symbols(b"\x00", 0, 1, false),
+        tx: av1tx.new_tx(),
+        err: "",
+        planes: planes,
+        sub_x: s.subsampling_x,
+        sub_y: s.subsampling_y,
+        bit_depth: s.bit_depth,
+        cur: zeros(total),
+        off: off,
+        stride: stride,
+        mis: mis,
+        y_modes: zeros(mis * rows),
+        uv_modes: zeros(mis * rows),
+        skips: zeros(mis * rows),
+        tx_sizes: zeros(mis * rows),
+        inter_tx: zeros(mis * rows),
+        mi_sizes: zeros(mis * rows),
+        seg_ids: zeros(mis * rows),
+        pal_sizes: zeros(mis * rows * 2),
+        pal_colors: zeros(mis * rows * 16),
+        tx_types: zeros(mis * rows),
+        delta_lfs: zeros(mis * rows * 4),
+        lf_tx: zeros(mis * rows * 3),
+        above_level: zeros(mis * 3),
+        above_dc: zeros(mis * 3),
+        left_level: zeros(rows * 3),
+        left_dc: zeros(rows * 3),
+        decoded: zeros(34 * 34 * 3),
+        cdef_idx: filled(((f.mi_rows >> 4) + 2) * ((f.mi_cols >> 4) + 2), -1),
+        cdef_cols: (f.mi_cols >> 4) + 2,
+        lr_units: [0, 0, 0],
+        lr_rows: lr_rows,
+        lr_cols: lr_cols,
+        lr_t: lr_t,
+        lr_w: lr_w,
+        lr_set: lr_set,
+        lr_x: lr_x,
+        ref_sgr: zeros(6),
+        ref_wiener: zeros(18),
+        row_start: 0,
+        row_end: 0,
+        col_start: 0,
+        col_end: 0,
+        current_q: f.base_q_idx,
+        delta_lf: [0, 0, 0, 0],
+        read_deltas: false,
+        mi_row: 0,
+        mi_col: 0,
+        mi_size: 0,
+        has_chroma: false,
+        avail_u: false,
+        avail_l: false,
+        avail_uc: false,
+        avail_lc: false,
+        skip: 0,
+        segment_id: 0,
+        lossless: false,
+        y_mode: 0,
+        uv_mode: 0,
+        angle_y: 0,
+        angle_uv: 0,
+        cfl_u: 0,
+        cfl_v: 0,
+        use_filter_intra: false,
+        filter_mode: 0,
+        pal_y: 0,
+        pal_uv: 0,
+        pal_cy: zeros(8),
+        pal_cu: zeros(8),
+        pal_cv: zeros(8),
+        map_y: zeros(64 * 64),
+        map_uv: zeros(64 * 64),
+        tx_size: 0,
+        max_luma_w: 0,
+        max_luma_h: 0,
+        quant: zeros(1024),
+        dq: zeros(64 * 64),
+        res: zeros(64 * 64),
+        plane_tx_type: 0,
+        above: zeros(EDGE + 288),
+        left: zeros(EDGE + 288),
+        edge: zeros(EDGE + 288),
+        pred: zeros(64 * 64),
+        stripe_start: 0,
+        stripe_end: 0,
+        plane_end_x: 0,
+        plane_end_y: 0,
+    )
+
+# ---- the tile group and the tiles (5.11.1, 5.11.2) ----
+
+fn bit_at(data bytes, pos int) int
+    (data[pos >> 3].to_int() >> (7 - (pos & 7))) & 1
+
+## Decodes the picture of an AV1 stream (an AVIF item's payload), after the loop filter, CDEF
+## and loop restoration (std.avif.8).
+pub fn decode(data bytes) Picture ! av1.Av1Error
+    st := av1.parse(data)?
+    s := st.seq
+    f := st.frame
+    if f.superres_denom != 8
+        return unsupported("superres")
+    if f.primary_ref_frame != 7
+        return unsupported("a frame that loads saved probabilities (primary_ref_frame)")
+    if s.subsampling_x == 1 and s.subsampling_y == 0
+        return unsupported("4:2:2 chroma")
+    if f.apply_grain
+        return unsupported("film grain synthesis")
+    mut d := new_dec(st)
+    num_tiles := f.tile_cols * f.tile_rows
+    mut pos := st.tile_off * 8
+    end := st.tile_off + st.tile_len
+    mut tg_start := 0
+    mut tg_end := num_tiles - 1
+    if num_tiles > 1
+        flag := bit_at(data, pos)
+        pos += 1
+        if flag == 1
+            bits := f.tile_cols_log2 + f.tile_rows_log2
+            tg_start = 0
+            tg_end = 0
+            for _ in 0..bits
+                tg_start = tg_start * 2 + bit_at(data, pos)
+                pos += 1
+            for _ in 0..bits
+                tg_end = tg_end * 2 + bit_at(data, pos)
+                pos += 1
+    mut at := (pos + 7) / 8
+    if tg_start != 0 or tg_end != num_tiles - 1
+        return unsupported("a frame in more than one tile group")
+    mut tile := tg_start
+    while tile <= tg_end
+        row := tile / f.tile_cols
+        col := tile % f.tile_cols
+        mut size := end - at
+        if tile != tg_end
+            if at + f.tile_size_bytes > end
+                return av1.Av1Error(kind: av1.Av1Kind.Truncated, why: "tile {tile} has no size")
+            mut v := 0
+            mut k := f.tile_size_bytes - 1
+            while k >= 0
+                v = v * 256 + data[at + k].to_int()
+                k -= 1
+            size = v + 1
+            at += f.tile_size_bytes
+        if size <= 0 or at + size > end
+            return av1.Av1Error(kind: av1.Av1Kind.Truncated, why: "tile {tile} runs past the data")
+        d.row_start = f.mi_row_starts[row]
+        d.row_end = f.mi_row_starts[row + 1]
+        d.col_start = f.mi_col_starts[col]
+        d.col_end = f.mi_col_starts[col + 1]
+        d.current_q = f.base_q_idx
+        d.sd = av1.symbols(data, at, size, not f.disable_cdf_update)
+        d.c = d.c0
+        d.decode_tile()
+        if d.err != ""
+            return unsupported(d.err)
+        if not d.sd.exit_ok()
+            return bad("tile {tile} does not end where its data ends (exit_symbol, 8.2.4)")
+        at += size
+        tile += 1
+    # decode_frame_wrapup (7.4): the loop filter, CDEF, then loop restoration.
+    if f.lf_level[0] != 0 or f.lf_level[1] != 0
+        d.loop_filter()
+    cdef := d.cdef()
+    out := d.restore(cdef)
+    d.picture(st, out)
+
+fn Dec.picture(self, st av1.Stream, frame List[int]) Picture
+    mut pw := List[int]()
+    mut ph := List[int]()
+    mut out := List[List[int]]()
+    for p in 0..self.planes
+        sx := if p > 0 then self.sub_x else 0
+        sy := if p > 0 then self.sub_y else 0
+        w := (self.f.width + sx) >> sx
+        h := (self.f.height + sy) >> sy
+        mut px := List[int]()
+        for y in 0..h
+            base := self.off[p] + y * self.stride[p]
+            for x in 0..w
+                px.push(frame[base + x])
+        pw.push(w)
+        ph.push(h)
+        out.push(px)
+    Picture(
+        width: self.f.width,
+        height: self.f.height,
+        bit_depth: self.bit_depth,
+        mono: self.s.mono,
+        sub_x: self.sub_x,
+        sub_y: self.sub_y,
+        pw: pw,
+        ph: ph,
+        planes: out,
+        stream: st,
+    )
+
+# decode_tile (5.11.2).
+fn Dec.decode_tile(mut self)
+    for p in 0..3
+        mut i := 0
+        while i < self.mis
+            self.above_level[p * self.mis + i] = 0
+            self.above_dc[p * self.mis + i] = 0
+            i += 1
+    self.delta_lf = [0, 0, 0, 0]
+    for p in 0..self.planes
+        self.ref_sgr[p * 2] = -32
+        self.ref_sgr[p * 2 + 1] = 31
+        for pass in 0..2
+            self.ref_wiener[p * 6 + pass * 3] = 3
+            self.ref_wiener[p * 6 + pass * 3 + 1] = -7
+            self.ref_wiener[p * 6 + pass * 3 + 2] = 15
+    sb_size := if self.s.sb128 then BLOCK_128X128 else BLOCK_64X64
+    sb4 := self.n4w(sb_size)
+    mut r := self.row_start
+    while r < self.row_end
+        rows := self.left_level.len() / 3
+        mut i := 0
+        while i < rows * 3
+            self.left_level[i] = 0
+            self.left_dc[i] = 0
+            i += 1
+        mut c := self.col_start
+        while c < self.col_end
+            self.read_deltas = self.f.delta_q_present
+            self.clear_cdef(r, c)
+            self.clear_block_decoded(r, c, sb4)
+            self.read_lr(r, c, sb_size)
+            self.decode_partition(r, c, sb_size)
+            if self.err != ""
+                return
+            c += sb4
+        r += sb4
+
+fn Dec.cdef_at(self, r int, c int) int
+    ((r >> 4) + 1) * self.cdef_cols + (c >> 4) + 1
+
+fn Dec.clear_cdef(mut self, r int, c int)
+    self.cdef_idx[self.cdef_at(r, c)] = -1
+    if self.s.sb128
+        self.cdef_idx[self.cdef_at(r, c + 16)] = -1
+        self.cdef_idx[self.cdef_at(r + 16, c)] = -1
+        self.cdef_idx[self.cdef_at(r + 16, c + 16)] = -1
+
+fn Dec.bd_at(self, plane int, y int, x int) int
+    plane * 34 * 34 + (y + 1) * 34 + x + 1
+
+fn Dec.clear_block_decoded(mut self, r int, c int, sb4 int)
+    for p in 0..self.planes
+        sx := if p > 0 then self.sub_x else 0
+        sy := if p > 0 then self.sub_y else 0
+        sbw4 := (self.col_end - c) >> sx
+        sbh4 := (self.row_end - r) >> sy
+        mut y := -1
+        while y <= (sb4 >> sy)
+            mut x := -1
+            while x <= (sb4 >> sx)
+                v := if y < 0 and x < sbw4 then 1 elif x < 0 and y < sbh4 then 1 else 0
+                self.decoded[self.bd_at(p, y, x)] = v
+                x += 1
+            y += 1
+        self.decoded[self.bd_at(p, sb4 >> sy, -1)] = 0
+
+# ---- partitions (5.11.4) ----
+
+fn Dec.read_partition(mut self, bsl int, ctx int) int
+    if bsl == 1
+        return self.sd.symbol(mut self.c.part8, ctx * 5, 4)
+    if bsl == 2
+        return self.sd.symbol(mut self.c.part16, ctx * 11, 10)
+    if bsl == 3
+        return self.sd.symbol(mut self.c.part32, ctx * 11, 10)
+    if bsl == 4
+        return self.sd.symbol(mut self.c.part64, ctx * 11, 10)
+    self.sd.symbol(mut self.c.part128, ctx * 9, 8)
+
+fn Dec.partition_probs(self, bsl int, ctx int) List[int]
+    if bsl == 2
+        return self.c.part16.slice(ctx * 11, ctx * 11 + 11)
+    if bsl == 3
+        return self.c.part32.slice(ctx * 11, ctx * 11 + 11)
+    if bsl == 4
+        return self.c.part64.slice(ctx * 11, ctx * 11 + 11)
+    self.c.part128.slice(ctx * 9, ctx * 9 + 9)
+
+fn prob(cdf List[int], i int) int
+    cdf[i] - (if i > 0 then cdf[i - 1] else 0)
+
+fn Dec.decode_partition(mut self, r int, c int, bsize int)
+    if self.err != ""
+        return
+    if r >= self.f.mi_rows or c >= self.f.mi_cols
+        return
+    self.avail_u = self.is_inside(r - 1, c)
+    self.avail_l = self.is_inside(r, c - 1)
+    num4 := self.n4w(bsize)
+    half := num4 >> 1
+    quarter := half >> 1
+    has_rows := r + half < self.f.mi_rows
+    has_cols := c + half < self.f.mi_cols
+    mut partition := PARTITION_SPLIT
+    if bsize < BLOCK_8X8
+        partition = PARTITION_NONE
+    else
+        bsl := self.t.mwl2[bsize]
+        above := if self.avail_u
+            and self.t.mwl2[self.mi_sizes[self.mi(r - 1, c)]] < bsl then 1 else 0
+        left := if self.avail_l
+            and self.t.mhl2[self.mi_sizes[self.mi(r, c - 1)]] < bsl then 1 else 0
+        ctx := left * 2 + above
+        if has_rows and has_cols
+            partition = self.read_partition(bsl, ctx)
+        elif has_cols
+            pc := self.partition_probs(bsl, ctx)
+            mut psum := prob(pc, PARTITION_VERT) + prob(pc, PARTITION_SPLIT) + prob(
+                pc,
+                PARTITION_HORZ_A,
+            ) + prob(pc, PARTITION_VERT_A) + prob(pc, PARTITION_VERT_B)
+            if bsize != BLOCK_128X128
+                psum += prob(pc, PARTITION_VERT_4)
+            mut tmp := [32768 - psum, 32768, 0]
+            partition = if self.sd.symbol(
+                mut tmp,
+                0,
+                2,
+            ) == 1 then PARTITION_SPLIT else PARTITION_HORZ
+        elif has_rows
+            pc := self.partition_probs(bsl, ctx)
+            mut psum := prob(pc, PARTITION_HORZ) + prob(pc, PARTITION_SPLIT) + prob(
+                pc,
+                PARTITION_HORZ_A,
+            ) + prob(pc, PARTITION_HORZ_B) + prob(pc, PARTITION_VERT_A)
+            if bsize != BLOCK_128X128
+                psum += prob(pc, PARTITION_HORZ_4)
+            mut tmp := [32768 - psum, 32768, 0]
+            partition = if self.sd.symbol(
+                mut tmp,
+                0,
+                2,
+            ) == 1 then PARTITION_SPLIT else PARTITION_VERT
+    sub := self.t.subsize[partition * 22 + bsize]
+    split := self.t.subsize[PARTITION_SPLIT * 22 + bsize]
+    if partition == PARTITION_NONE
+        self.decode_block(r, c, sub)
+    elif partition == PARTITION_HORZ
+        self.decode_block(r, c, sub)
+        if has_rows
+            self.decode_block(r + half, c, sub)
+    elif partition == PARTITION_VERT
+        self.decode_block(r, c, sub)
+        if has_cols
+            self.decode_block(r, c + half, sub)
+    elif partition == PARTITION_SPLIT
+        self.decode_partition(r, c, sub)
+        self.decode_partition(r, c + half, sub)
+        self.decode_partition(r + half, c, sub)
+        self.decode_partition(r + half, c + half, sub)
+    elif partition == PARTITION_HORZ_A
+        self.decode_block(r, c, split)
+        self.decode_block(r, c + half, split)
+        self.decode_block(r + half, c, sub)
+    elif partition == PARTITION_HORZ_B
+        self.decode_block(r, c, sub)
+        self.decode_block(r + half, c, split)
+        self.decode_block(r + half, c + half, split)
+    elif partition == PARTITION_VERT_A
+        self.decode_block(r, c, split)
+        self.decode_block(r + half, c, split)
+        self.decode_block(r, c + half, sub)
+    elif partition == PARTITION_VERT_B
+        self.decode_block(r, c, sub)
+        self.decode_block(r, c + half, split)
+        self.decode_block(r + half, c + half, split)
+    elif partition == PARTITION_HORZ_4
+        self.decode_block(r, c, sub)
+        self.decode_block(r + quarter, c, sub)
+        self.decode_block(r + quarter * 2, c, sub)
+        if r + quarter * 3 < self.f.mi_rows
+            self.decode_block(r + quarter * 3, c, sub)
+    else
+        self.decode_block(r, c, sub)
+        self.decode_block(r, c + quarter, sub)
+        self.decode_block(r, c + quarter * 2, sub)
+        if c + quarter * 3 < self.f.mi_cols
+            self.decode_block(r, c + quarter * 3, sub)
+
+# ---- one block (5.11.5) ----
+
+fn Dec.decode_block(mut self, r int, c int, size int)
+    if self.err != ""
+        return
+    self.mi_row = r
+    self.mi_col = c
+    self.mi_size = size
+    bw4 := self.n4w(size)
+    bh4 := self.n4h(size)
+    if bh4 == 1 and self.sub_y == 1 and (r & 1) == 0
+        self.has_chroma = false
+    elif bw4 == 1 and self.sub_x == 1 and (c & 1) == 0
+        self.has_chroma = false
+    else
+        self.has_chroma = self.planes > 1
+    self.avail_u = self.is_inside(r - 1, c)
+    self.avail_l = self.is_inside(r, c - 1)
+    self.avail_uc = self.avail_u
+    self.avail_lc = self.avail_l
+    if self.has_chroma
+        if self.sub_y == 1 and bh4 == 1
+            self.avail_uc = self.is_inside(r - 2, c)
+        if self.sub_x == 1 and bw4 == 1
+            self.avail_lc = self.is_inside(r, c - 2)
+    else
+        self.avail_uc = false
+        self.avail_lc = false
+    self.intra_frame_mode_info()
+    if self.err != ""
+        return
+    self.palette_tokens()
+    self.read_block_tx_size()
+    if self.skip == 1
+        self.reset_block_context(bw4, bh4)
+    mut y := 0
+    while y < bh4
+        mut x := 0
+        while x < bw4
+            at := self.mi(r + y, c + x)
+            self.y_modes[at] = self.y_mode
+            if self.has_chroma
+                self.uv_modes[at] = self.uv_mode
+            x += 1
+        y += 1
+    self.residual()
+    y = 0
+    while y < bh4
+        mut x := 0
+        while x < bw4
+            at := self.mi(r + y, c + x)
+            self.skips[at] = self.skip
+            self.tx_sizes[at] = self.tx_size
+            self.mi_sizes[at] = size
+            self.seg_ids[at] = self.segment_id
+            self.pal_sizes[at * 2] = self.pal_y
+            self.pal_sizes[at * 2 + 1] = self.pal_uv
+            for i in 0..self.pal_y
+                self.pal_colors[at * 16 + i] = self.pal_cy[i]
+            for i in 0..self.pal_uv
+                self.pal_colors[at * 16 + 8 + i] = self.pal_cu[i]
+            for i in 0..4
+                self.delta_lfs[at * 4 + i] = self.delta_lf[i]
+            x += 1
+        y += 1
+
+fn Dec.reset_block_context(mut self, bw4 int, bh4 int)
+    np := if self.has_chroma then 3 else 1
+    for p in 0..np
+        sx := if p > 0 then self.sub_x else 0
+        sy := if p > 0 then self.sub_y else 0
+        mut i := self.mi_col >> sx
+        while i < ((self.mi_col + bw4) >> sx)
+            self.above_level[p * self.mis + i] = 0
+            self.above_dc[p * self.mis + i] = 0
+            i += 1
+        rows := self.left_level.len() / 3
+        i = self.mi_row >> sy
+        while i < ((self.mi_row + bh4) >> sy)
+            self.left_level[p * rows + i] = 0
+            self.left_dc[p * rows + i] = 0
+            i += 1
+
+# intra_frame_mode_info (5.11.7).
+fn Dec.intra_frame_mode_info(mut self)
+    self.skip = 0
+    if self.f.seg_id_pre_skip
+        self.intra_segment_id()
+    if self.f.seg_id_pre_skip and self.seg_feature(self.segment_id, SEG_LVL_SKIP)
+        self.skip = 1
+    else
+        mut ctx := 0
+        if self.avail_u
+            ctx += self.skips[self.mi(self.mi_row - 1, self.mi_col)]
+        if self.avail_l
+            ctx += self.skips[self.mi(self.mi_row, self.mi_col - 1)]
+        self.skip = self.sd.symbol(mut self.c.skip, ctx * 3, 2)
+    if not self.f.seg_id_pre_skip
+        self.intra_segment_id()
+    self.read_cdef()
+    self.read_delta_qindex()
+    self.read_delta_lf()
+    self.read_deltas = false
+    if self.f.allow_intrabc
+        if self.sd.symbol(mut self.c.intrabc, 0, 2) == 1
+            self.err = "intra block copy"
+            return
+    above := if self.avail_u then self.y_modes[self.mi(self.mi_row - 1, self.mi_col)] else DC_PRED
+    left := if self.avail_l then self.y_modes[self.mi(self.mi_row, self.mi_col - 1)] else DC_PRED
+    actx := self.t.intra_mode_ctx[above]
+    lctx := self.t.intra_mode_ctx[left]
+    self.y_mode = self.sd.symbol(mut self.c.y_mode, (actx * 5 + lctx) * 14, 13)
+    self.angle_y = 0
+    if self.mi_size >= BLOCK_8X8 and self.y_mode >= V_PRED and self.y_mode <= D67_PRED
+        self.angle_y = self.sd.symbol(
+            mut self.c.angle,
+            (self.y_mode - V_PRED) * 8,
+            7,
+        ) - MAX_ANGLE_DELTA
+    self.uv_mode = DC_PRED
+    self.angle_uv = 0
+    self.cfl_u = 0
+    self.cfl_v = 0
+    if self.has_chroma
+        bw := self.n4w(self.mi_size) * 4
+        bh := self.n4h(self.mi_size) * 4
+        cfl_ok := if self.lossless then self.plane_size(
+            self.mi_size,
+            1,
+        ) == BLOCK_4X4 else max(bw, bh) <= 32
+        if cfl_ok
+            self.uv_mode = self.sd.symbol(mut self.c.uv_cfl, self.y_mode * 15, 14)
+        else
+            self.uv_mode = self.sd.symbol(mut self.c.uv_no_cfl, self.y_mode * 14, 13)
+        if self.uv_mode == UV_CFL_PRED
+            self.read_cfl_alphas()
+        if self.mi_size >= BLOCK_8X8 and self.uv_mode >= V_PRED and self.uv_mode <= D67_PRED
+            self.angle_uv = self.sd.symbol(
+                mut self.c.angle,
+                (self.uv_mode - V_PRED) * 8,
+                7,
+            ) - MAX_ANGLE_DELTA
+    self.pal_y = 0
+    self.pal_uv = 0
+    bw := self.n4w(self.mi_size) * 4
+    bh := self.n4h(self.mi_size) * 4
+    if self.mi_size >= BLOCK_8X8 and bw <= 64 and bh <= 64 and self.f.allow_screen_content_tools
+        self.palette_mode_info()
+        if self.err != ""
+            return
+    self.use_filter_intra = false
+    if self.s.filter_intra and self.y_mode == DC_PRED and self.pal_y == 0 and max(bw, bh) <= 32
+        self.use_filter_intra = self.sd.symbol(mut self.c.filt, self.mi_size * 3, 2) == 1
+        if self.use_filter_intra
+            self.filter_mode = self.sd.symbol(mut self.c.filt_mode, 0, 5)
+
+fn Dec.intra_segment_id(mut self)
+    if self.f.seg_enabled
+        self.read_segment_id()
+    else
+        self.segment_id = 0
+    self.lossless = self.f.lossless[self.segment_id]
+
+# read_segment_id (5.11.9) and its cdf (8.3.2).
+fn Dec.read_segment_id(mut self)
+    r := self.mi_row
+    c := self.mi_col
+    prev_ul := if self.avail_u and self.avail_l then self.seg_ids[self.mi(r - 1, c - 1)] else -1
+    prev_u := if self.avail_u then self.seg_ids[self.mi(r - 1, c)] else -1
+    prev_l := if self.avail_l then self.seg_ids[self.mi(r, c - 1)] else -1
+    mut pred := 0
+    if prev_u == -1
+        pred = if prev_l == -1 then 0 else prev_l
+    elif prev_l == -1
+        pred = prev_u
+    else
+        pred = if prev_ul == prev_u then prev_u else prev_l
+    if self.skip == 1
+        self.segment_id = pred
+        return
+    mut ctx := 0
+    if prev_ul < 0
+        ctx = 0
+    elif prev_ul == prev_u and prev_ul == prev_l
+        ctx = 2
+    elif prev_ul == prev_u or prev_ul == prev_l or prev_u == prev_l
+        ctx = 1
+    v := self.sd.symbol(mut self.c.seg_id, ctx * 9, 8)
+    self.segment_id = neg_deinterleave(v, pred, self.f.last_active_seg_id + 1)
+
+fn neg_deinterleave(diff int, r int, mx int) int
+    if r == 0
+        return diff
+    if r >= mx - 1
+        return mx - diff - 1
+    if 2 * r < mx
+        if diff <= 2 * r
+            if (diff & 1) == 1
+                return r + ((diff + 1) >> 1)
+            return r - (diff >> 1)
+        return diff
+    if diff <= 2 * (mx - r - 1)
+        if (diff & 1) == 1
+            return r + ((diff + 1) >> 1)
+        return r - (diff >> 1)
+    mx - (diff + 1)
+
+# read_cdef (5.11.56).
+fn Dec.read_cdef(mut self)
+    if self.skip == 1 or self.f.coded_lossless or not self.s.cdef or self.f.allow_intrabc
+        return
+    r := self.mi_row & (0 - 16)
+    c := self.mi_col & (0 - 16)
+    if self.cdef_idx[self.cdef_at(r, c)] == -1
+        v := self.sd.literal(self.f.cdef_bits)
+        w4 := self.n4w(self.mi_size)
+        h4 := self.n4h(self.mi_size)
+        mut i := r
+        while i < r + h4
+            mut j := c
+            while j < c + w4
+                self.cdef_idx[self.cdef_at(i, j)] = v
+                j += 16
+            i += 16
+
+# read_delta_qindex and read_delta_lf (5.11.11, 5.11.12).
+fn Dec.read_delta_qindex(mut self)
+    sb_size := if self.s.sb128 then BLOCK_128X128 else BLOCK_64X64
+    if self.mi_size == sb_size and self.skip == 1
+        return
+    if self.read_deltas
+        mut a := self.sd.symbol(mut self.c.delta_q, 0, 4)
+        if a == DELTA_Q_SMALL
+            rem := self.sd.literal(3) + 1
+            a = self.sd.literal(rem) + (1 << rem) + 1
+        if a != 0
+            sign := self.sd.literal(1)
+            red := if sign == 1 then 0 - a else a
+            self.current_q = clip3(1, 255, self.current_q + (red << self.f.delta_q_res))
+
+fn Dec.read_delta_lf(mut self)
+    sb_size := if self.s.sb128 then BLOCK_128X128 else BLOCK_64X64
+    if self.mi_size == sb_size and self.skip == 1
+        return
+    if self.read_deltas and self.f.delta_lf_present
+        mut count := 1
+        if self.f.delta_lf_multi
+            count = if self.planes > 1 then 4 else 2
+        for i in 0..count
+            mut a := 0
+            if self.f.delta_lf_multi
+                a = self.sd.symbol(mut self.c.delta_lf_multi, i * 5, 4)
+            else
+                a = self.sd.symbol(mut self.c.delta_lf, 0, 4)
+            if a == DELTA_LF_SMALL
+                n := self.sd.literal(3) + 1
+                a = self.sd.literal(n) + (1 << n) + 1
+            if a != 0
+                sign := self.sd.literal(1)
+                red := if sign == 1 then 0 - a else a
+                self.delta_lf[i] = clip3(
+                    0 - MAX_LOOP_FILTER,
+                    MAX_LOOP_FILTER,
+                    self.delta_lf[i] + (red << self.f.delta_lf_res),
+                )
+
+# read_cfl_alphas (5.11.45).
+fn Dec.read_cfl_alphas(mut self)
+    signs := self.sd.symbol(mut self.c.cfl_sign, 0, 8)
+    sign_u := (signs + 1) / 3
+    sign_v := (signs + 1) % 3
+    self.cfl_u = 0
+    self.cfl_v = 0
+    if sign_u != 0
+        ctx := (sign_u - 1) * 3 + sign_v
+        a := 1 + self.sd.symbol(mut self.c.cfl_alpha, ctx * 17, 16)
+        self.cfl_u = if sign_u == 1 then 0 - a else a
+    if sign_v != 0
+        ctx := (sign_v - 1) * 3 + sign_u
+        a := 1 + self.sd.symbol(mut self.c.cfl_alpha, ctx * 17, 16)
+        self.cfl_v = if sign_v == 1 then 0 - a else a
+
+# palette_mode_info (5.11.46).
+fn Dec.palette_mode_info(mut self)
+    bctx := self.t.mwl2[self.mi_size] + self.t.mhl2[self.mi_size] - 2
+    if self.y_mode == DC_PRED
+        mut ctx := 0
+        if self.avail_u and self.pal_sizes[self.mi(self.mi_row - 1, self.mi_col) * 2] > 0
+            ctx += 1
+        if self.avail_l and self.pal_sizes[self.mi(self.mi_row, self.mi_col - 1) * 2] > 0
+            ctx += 1
+        if self.sd.symbol(mut self.c.pal_y_mode, (bctx * 3 + ctx) * 3, 2) == 1
+            self.pal_y = self.sd.symbol(mut self.c.pal_y_size, bctx * 8, 7) + 2
+            self.pal_cy = self.read_palette(0, self.pal_y)
+    if self.has_chroma and self.uv_mode == DC_PRED
+        ctx := if self.pal_y > 0 then 1 else 0
+        if self.sd.symbol(mut self.c.pal_uv_mode, ctx * 3, 2) == 1
+            self.pal_uv = self.sd.symbol(mut self.c.pal_uv_size, bctx * 8, 7) + 2
+            self.pal_cu = self.read_palette(1, self.pal_uv)
+            n := self.pal_uv
+            bd := self.bit_depth
+            mut v := zeros(8)
+            if self.sd.literal(1) == 1
+                bits := bd - 4 + self.sd.literal(2)
+                v[0] = self.sd.literal(bd)
+                for idx in 1..n
+                    mut delta := self.sd.literal(bits)
+                    if delta != 0 and self.sd.literal(1) == 1
+                        delta = 0 - delta
+                    mut val := v[idx - 1] + delta
+                    if val < 0
+                        val += 1 << bd
+                    if val >= (1 << bd)
+                        val -= 1 << bd
+                    v[idx] = clip3(0, (1 << bd) - 1, val)
+            else
+                for idx in 0..n
+                    v[idx] = self.sd.literal(bd)
+            self.pal_cv = v
+
+# The Y or U colours of palette_mode_info: from the cache, then coded, then sorted. The U
+# deltas are not incremented and their range has no `- 1` (5.11.46).
+fn Dec.read_palette(mut self, plane int, n int) List[int]
+    bd := self.bit_depth
+    cache := self.palette_cache(plane)
+    mut out := List[int]()
+    mut i := 0
+    while i < cache.len() and out.len() < n
+        if self.sd.literal(1) == 1
+            out.push(cache[i])
+        i += 1
+    if out.len() < n
+        out.push(self.sd.literal(bd))
+    if out.len() < n
+        mut bits := bd - 3 + self.sd.literal(2)
+        while out.len() < n
+            mut delta := self.sd.literal(bits)
+            if plane == 0
+                delta += 1
+            v := clip3(0, (1 << bd) - 1, out[out.len() - 1] + delta)
+            out.push(v)
+            range := (1 << bd) - v - (if plane == 0 then 1 else 0)
+            bits = min(bits, ceil_log2(range))
+    out.sort()
+    while out.len() < 8
+        out.push(0)
+    out
+
+# get_palette_cache (5.11.46): the above and left palettes merged without repeats.
+fn Dec.palette_cache(self, plane int) List[int]
+    r := self.mi_row
+    c := self.mi_col
+    mut above := List[int]()
+    if (r * 4) % 64 != 0
+        at := self.mi(r - 1, c)
+        for i in 0..self.pal_sizes[at * 2 + plane]
+            above.push(self.pal_colors[at * 16 + plane * 8 + i])
+    mut left := List[int]()
+    if self.avail_l
+        at := self.mi(r, c - 1)
+        for i in 0..self.pal_sizes[at * 2 + plane]
+            left.push(self.pal_colors[at * 16 + plane * 8 + i])
+    mut out := List[int]()
+    mut ai := 0
+    mut li := 0
+    while ai < above.len() or li < left.len()
+        mut v := 0
+        if li >= left.len() or (ai < above.len() and above[ai] <= left[li])
+            v = above[ai]
+            if li < left.len() and left[li] == v
+                li += 1
+            ai += 1
+        else
+            v = left[li]
+            li += 1
+        if out.len() == 0 or out[out.len() - 1] != v
+            out.push(v)
+    out
+
+# palette_tokens (5.11.49).
+fn Dec.palette_tokens(mut self)
+    mut bh := self.n4h(self.mi_size) * 4
+    mut bw := self.n4w(self.mi_size) * 4
+    mut oh := min(bh, (self.f.mi_rows - self.mi_row) * 4)
+    mut ow := min(bw, (self.f.mi_cols - self.mi_col) * 4)
+    if self.pal_y > 0
+        self.color_map(0, bw, bh, ow, oh)
+    if self.pal_uv > 0
+        bh = bh >> self.sub_y
+        bw = bw >> self.sub_x
+        oh = oh >> self.sub_y
+        ow = ow >> self.sub_x
+        if bw < 4
+            bw += 2
+            ow += 2
+        if bh < 4
+            bh += 2
+            oh += 2
+        self.color_map(1, bw, bh, ow, oh)
+
+fn Dec.color_map(mut self, plane int, bw int, bh int, ow int, oh int)
+    n := if plane == 0 then self.pal_y else self.pal_uv
+    mut m := zeros(64 * 64)
+    m[0] = self.ns(n)
+    # The CDFs of size n start after those of sizes 2 to n - 1 (5 contexts of m + 1 entries).
+    mut base := 0
+    for k in 2..n
+        base += 5 * (k + 1)
+    mut i := 1
+    while i < oh + ow - 1
+        mut j := min(i, ow - 1)
+        while j >= max(0, i - oh + 1)
+            r := i - j
+            mut scores := zeros(8)
+            mut order := [0, 1, 2, 3, 4, 5, 6, 7]
+            if j > 0
+                scores[m[r * 64 + j - 1]] += 2
+            if r > 0 and j > 0
+                scores[m[(r - 1) * 64 + j - 1]] += 1
+            if r > 0
+                scores[m[(r - 1) * 64 + j]] += 2
+            for a in 0..3
+                mut best := scores[a]
+                mut bi := a
+                for b in (a + 1)..n
+                    if scores[b] > best
+                        best = scores[b]
+                        bi = b
+                if bi != a
+                    o := order[bi]
+                    mut k := bi
+                    while k > a
+                        scores[k] = scores[k - 1]
+                        order[k] = order[k - 1]
+                        k -= 1
+                    scores[a] = best
+                    order[a] = o
+            hash := scores[0] + scores[1] * 2 + scores[2] * 2
+            ctx := self.t.pal_ctx[hash]
+            at := base + ctx * (n + 1)
+            idx := if plane
+                == 0 then self.sd.symbol(mut self.c.pal_y_color, at, n) else self.sd.symbol(
+                    mut self.c.pal_uv_color,
+                    at,
+                    n,
+                )
+            m[r * 64 + j] = order[idx]
+            j -= 1
+        i += 1
+    for r in 0..oh
+        for j in ow..bw
+            m[r * 64 + j] = m[r * 64 + ow - 1]
+    for r in oh..bh
+        for j in 0..bw
+            m[r * 64 + j] = m[(oh - 1) * 64 + j]
+    if plane == 0
+        self.map_y = m
+    else
+        self.map_uv = m
+
+# ---- transform sizes (5.11.15 to 5.11.17) ----
+
+fn Dec.read_block_tx_size(mut self)
+    self.read_tx_size()
+    bw4 := self.n4w(self.mi_size)
+    bh4 := self.n4h(self.mi_size)
+    mut row := self.mi_row
+    while row < self.mi_row + bh4
+        mut col := self.mi_col
+        while col < self.mi_col + bw4
+            self.inter_tx[self.mi(row, col)] = self.tx_size
+            col += 1
+        row += 1
+
+fn Dec.read_tx_size(mut self)
+    if self.lossless
+        self.tx_size = TX_4X4
+        return
+    max_rect := self.t.max_tx_rect[self.mi_size]
+    max_depth := self.t.max_tx_depth[self.mi_size]
+    self.tx_size = max_rect
+    if self.mi_size > BLOCK_4X4 and self.f.tx_mode == TX_MODE_SELECT
+        above_w := if self.avail_u then self.t.txw[self.inter_tx[self.mi(self.mi_row - 1, self.mi_col)]] else 0
+        left_h := if self.avail_l then self.t.txh[self.inter_tx[self.mi(self.mi_row, self.mi_col - 1)]] else 0
+        ctx := (if above_w >= self.t.txw[max_rect] then 1 else 0)
+            + (if left_h >= self.t.txh[max_rect] then 1 else 0)
+        mut depth := 0
+        if max_depth == 4
+            depth = self.sd.symbol(mut self.c.tx64, ctx * 4, 3)
+        elif max_depth == 3
+            depth = self.sd.symbol(mut self.c.tx32, ctx * 4, 3)
+        elif max_depth == 2
+            depth = self.sd.symbol(mut self.c.tx16, ctx * 4, 3)
+        else
+            depth = self.sd.symbol(mut self.c.tx8, ctx * 3, 2)
+        for _ in 0..depth
+            self.tx_size = self.t.split_tx[self.tx_size]
+
+# get_tx_size (5.11.37).
+fn Dec.plane_tx_size(self, plane int, tx int) int
+    if plane == 0
+        return tx
+    uv := self.t.max_tx_rect[self.plane_size(self.mi_size, plane)]
+    if self.t.txw[uv] == 64 or self.t.txh[uv] == 64
+        if self.t.txw[uv] == 16
+            return TX_16X32
+        if self.t.txh[uv] == 16
+            return TX_32X16
+        return TX_32X32
+    uv
+
+# ---- loop restoration units (5.11.57, 5.11.58) ----
+
+fn Dec.read_lr(mut self, r int, c int, bsize int)
+    if self.f.allow_intrabc
+        return
+    w := self.n4w(bsize)
+    h := self.n4h(bsize)
+    for p in 0..self.planes
+        if self.f.lr_type[p] != RESTORE_NONE
+            sx := if p == 0 then 0 else self.sub_x
+            sy := if p == 0 then 0 else self.sub_y
+            unit := self.f.lr_size[p]
+            rows := self.lr_rows[p]
+            cols := self.lr_cols[p]
+            row_start := (r * (4 >> sy) + unit - 1) / unit
+            row_end := min(rows, ((r + h) * (4 >> sy) + unit - 1) / unit)
+            num := 4 >> sx
+            col_start := (c * num + unit - 1) / unit
+            col_end := min(cols, ((c + w) * num + unit - 1) / unit)
+            mut ur := row_start
+            while ur < row_end
+                mut uc := col_start
+                while uc < col_end
+                    self.read_lr_unit(p, ur * cols + uc)
+                    uc += 1
+                ur += 1
+
+fn Dec.read_lr_unit(mut self, p int, u int)
+    ft := self.f.lr_type[p]
+    mut rt := RESTORE_NONE
+    if ft == RESTORE_WIENER
+        rt = if self.sd.symbol(
+            mut self.c.use_wiener,
+            0,
+            2,
+        ) == 1 then RESTORE_WIENER else RESTORE_NONE
+    elif ft == RESTORE_SGRPROJ
+        rt = if self.sd.symbol(mut self.c.use_sgr, 0, 2) == 1 then RESTORE_SGRPROJ else RESTORE_NONE
+    else
+        rt = self.sd.symbol(mut self.c.rest_type, 0, 3)
+    self.lr_t[p][u] = rt
+    if rt == RESTORE_WIENER
+        taps_min := [-5, -23, -17]
+        taps_max := [10, 8, 46]
+        taps_k := [1, 2, 3]
+        for pass in 0..2
+            first := if p > 0 then 1 else 0
+            if p > 0
+                self.lr_w[p][u * 6 + pass * 3] = 0
+            mut j := first
+            while j < 3
+                at := p * 6 + pass * 3 + j
+                v := self.subexp_ref(taps_min[j], taps_max[j] + 1, taps_k[j], self.ref_wiener[at])
+                self.lr_w[p][u * 6 + pass * 3 + j] = v
+                self.ref_wiener[at] = v
+                j += 1
+    elif rt == RESTORE_SGRPROJ
+        set := self.sd.literal(SGRPROJ_PARAMS_BITS)
+        self.lr_set[p][u] = set
+        xmin := [-96, -32]
+        xmax := [31, 95]
+        for i in 0..2
+            radius := self.t.sgr_params[set * 4 + i * 2]
+            mut v := 0
+            if radius != 0
+                v = self.subexp_ref(
+                    xmin[i],
+                    xmax[i] + 1,
+                    SGRPROJ_PRJ_SUBEXP_K,
+                    self.ref_sgr[p * 2 + i],
+                )
+            elif i == 1
+                v = clip3(xmin[i], xmax[i], (1 << SGRPROJ_PRJ_BITS) - self.ref_sgr[p * 2])
+            self.lr_x[p][u * 2 + i] = v
+            self.ref_sgr[p * 2 + i] = v
+
+fn inverse_recenter(r int, v int) int
+    if v > 2 * r
+        return v
+    if (v & 1) == 1
+        return r - ((v + 1) >> 1)
+    r + (v >> 1)
+
+# decode_signed_subexp_with_ref_bool (5.11.58).
+fn Dec.subexp_ref(mut self, low int, high int, k int, r int) int
+    mx := high - low
+    rr := r - low
+    v := self.subexp_bool(mx, k)
+    x := if (rr << 1) <= mx then inverse_recenter(rr, v) else mx - 1 - inverse_recenter(
+        mx - 1 - rr,
+        v,
+    )
+    x + low
+
+fn Dec.subexp_bool(mut self, num int, k int) int
+    mut i := 0
+    mut mk := 0
+    while true
+        b2 := if i > 0 then k + i - 1 else k
+        a := 1 << b2
+        if num <= mk + 3 * a
+            return self.ns(num - mk) + mk
+        if self.sd.literal(1) == 1
+            i += 1
+            mk += a
+        else
+            return self.sd.literal(b2) + mk
+    0
+
+# NS(n) (4.10.10, arithmetic coded).
+fn Dec.ns(mut self, n int) int
+    w := floor_log2(n) + 1
+    m := (1 << w) - n
+    v := self.sd.literal(w - 1)
+    if v < m
+        return v
+    extra := self.sd.literal(1)
+    (v << 1) - m + extra
+
+# ---- residual (5.11.34 to 5.11.36) ----
+
+fn Dec.residual(mut self)
+    bw := self.n4w(self.mi_size) * 4
+    bh := self.n4h(self.mi_size) * 4
+    wchunks := max(1, bw >> 6)
+    hchunks := max(1, bh >> 6)
+    size_chunk := if wchunks > 1 or hchunks > 1 then BLOCK_64X64 else self.mi_size
+    np := if self.has_chroma then 3 else 1
+    for cy in 0..hchunks
+        for cx in 0..wchunks
+            for p in 0..np
+                tx := if self.lossless then TX_4X4 else self.plane_tx_size(p, self.tx_size)
+                step_x := self.t.txw[tx] >> 2
+                step_y := self.t.txh[tx] >> 2
+                psz := self.plane_size(size_chunk, p)
+                n4w := self.n4w(psz)
+                n4h := self.n4h(psz)
+                sx := if p > 0 then self.sub_x else 0
+                sy := if p > 0 then self.sub_y else 0
+                base_x := (self.mi_col >> sx) * 4
+                base_y := (self.mi_row >> sy) * 4
+                mut y := 0
+                while y < n4h
+                    mut x := 0
+                    while x < n4w
+                        self.transform_block(
+                            p,
+                            base_x,
+                            base_y,
+                            tx,
+                            x + ((cx << 4) >> sx),
+                            y + ((cy << 4) >> sy),
+                        )
+                        if self.err != ""
+                            return
+                        x += step_x
+                    y += step_y
+
+fn Dec.transform_block(mut self, p int, base_x int, base_y int, tx int, x int, y int)
+    start_x := base_x + 4 * x
+    start_y := base_y + 4 * y
+    sx := if p > 0 then self.sub_x else 0
+    sy := if p > 0 then self.sub_y else 0
+    row := (start_y << sy) >> 2
+    col := (start_x << sx) >> 2
+    sb_mask := if self.s.sb128 then 31 else 15
+    sub_row := row & sb_mask
+    sub_col := col & sb_mask
+    step_x := self.t.txw[tx] >> 2
+    step_y := self.t.txh[tx] >> 2
+    max_x := (self.f.mi_cols * 4) >> sx
+    max_y := (self.f.mi_rows * 4) >> sy
+    if start_x >= max_x or start_y >= max_y
+        return
+    if (p == 0 and self.pal_y > 0) or (p > 0 and self.pal_uv > 0)
+        self.predict_palette(p, start_x, start_y, x, y, tx)
+    else
+        self.predict_block(p, start_x, start_y, x, y, tx, sub_row, sub_col)
+    if p == 0
+        self.max_luma_w = start_x + step_x * 4
+        self.max_luma_h = start_y + step_y * 4
+    if self.skip == 0
+        eob := self.coeffs(p, start_x, start_y, tx)
+        if eob > 0
+            self.reconstruct(p, start_x, start_y, tx)
+    rows := self.left_level.len() / 3
+    for i in 0..step_y
+        for j in 0..step_x
+            lr := (row >> sy) + i
+            lc := (col >> sx) + j
+            if lr < rows and lc < self.mis
+                self.lf_tx[(p * rows + lr) * self.mis + lc] = tx
+            self.decoded[self.bd_at(p, (sub_row >> sy) + i, (sub_col >> sx) + j)] = 1
+
+# The palette prediction process (7.11.4).
+fn Dec.predict_palette(mut self, p int, start_x int, start_y int, x int, y int, tx int)
+    pal := if p == 0 then self.pal_cy elif p == 1 then self.pal_cu else self.pal_cv
+    for i in 0..self.t.txh[tx]
+        at := self.px_at(p, start_x, start_y + i)
+        for j in 0..self.t.txw[tx]
+            k := (y * 4 + i) * 64 + x * 4 + j
+            ci := if p == 0 then self.map_y[k] else self.map_uv[k]
+            self.cur[at + j] = pal[ci]
+
+# Intra prediction of a transform block that is not palette coded (5.11.35).
+fn Dec.predict_block(
+    mut self,
+    p int,
+    start_x int,
+    start_y int,
+    x int,
+    y int,
+    tx int,
+    sub_row int,
+    sub_col int,
+)
+    sx := if p > 0 then self.sub_x else 0
+    sy := if p > 0 then self.sub_y else 0
+    step_x := self.t.txw[tx] >> 2
+    step_y := self.t.txh[tx] >> 2
+    is_cfl := p > 0 and self.uv_mode == UV_CFL_PRED
+    mode := if p == 0 then self.y_mode elif is_cfl then DC_PRED else self.uv_mode
+    log2w := self.t.txwl2[tx]
+    log2h := self.t.txhl2[tx]
+    have_left := (if p == 0 then self.avail_l else self.avail_lc) or x > 0
+    have_above := (if p == 0 then self.avail_u else self.avail_uc) or y > 0
+    have_ar := self.decoded[self.bd_at(p, (sub_row >> sy) - 1, (sub_col >> sx) + step_x)] == 1
+    have_bl := self.decoded[self.bd_at(p, (sub_row >> sy) + step_y, (sub_col >> sx) - 1)] == 1
+    self.predict_intra(
+        p,
+        start_x,
+        start_y,
+        have_left,
+        have_above,
+        have_ar,
+        have_bl,
+        mode,
+        log2w,
+        log2h,
+    )
+    if is_cfl
+        self.predict_cfl(p, start_x, start_y, tx)
+
+# get_tx_set (5.11.48) of an intra block.
+fn Dec.tx_set(self, tx int) int
+    up := self.t.sqr_up[tx]
+    if up > TX_32X32
+        return TX_SET_DCTONLY
+    if up == TX_32X32
+        return TX_SET_DCTONLY
+    if self.f.reduced_tx_set
+        return 2
+    if self.t.sqr[tx] == TX_16X16
+        return 2
+    TX_SET_INTRA_1
+
+# compute_tx_type (5.11.40) of an intra block.
+fn Dec.compute_tx_type(self, p int, tx int, bx int, by int) int
+    if self.lossless or self.t.sqr_up[tx] > TX_32X32
+        return DCT_DCT
+    set := self.tx_set(tx)
+    if p == 0
+        return self.tx_types[self.mi(by, bx)]
+    t := self.t.mode_to_txfm[self.uv_mode]
+    if self.t.in_set_intra[set * 16 + t] == 0
+        return DCT_DCT
+    t
+
+fn tx_class(t int) int
+    if t == V_DCT or t == V_ADST or t == V_FLIPADST
+        return 2
+    if t == H_DCT or t == H_ADST or t == H_FLIPADST
+        return 1
+    0
+
+# transform_type (5.11.47).
+fn Dec.transform_type(mut self, x4 int, y4 int, tx int)
+    set := self.tx_set(tx)
+    mut t := DCT_DCT
+    q := if self.f.seg_enabled then self.qindex(true, self.segment_id) else self.f.base_q_idx
+    if set > 0 and q > 0
+        intra_dir := if self.use_filter_intra then [
+            0,
+            1,
+            2,
+            6,
+            0,
+        ][self.filter_mode] else self.y_mode
+        sq := self.t.sqr[tx]
+        if set == TX_SET_INTRA_1
+            v := self.sd.symbol(mut self.c.itx1, (sq * 13 + intra_dir) * 8, 7)
+            t = [IDTX, DCT_DCT, V_DCT, H_DCT, 3, 1, 2][v]
+        else
+            v := self.sd.symbol(mut self.c.itx2, (sq * 13 + intra_dir) * 6, 5)
+            t = [IDTX, DCT_DCT, 3, 1, 2][v]
+    for i in 0..(self.t.txw[tx] >> 2)
+        for j in 0..(self.t.txh[tx] >> 2)
+            self.tx_types[self.mi(y4 + j, x4 + i)] = t
+
+fn Dec.scan(self, tx int) List[int]
+    if tx == TX_16X64
+        return self.t.scan_default[TX_16X32]
+    if tx == TX_64X16
+        return self.t.scan_default[TX_32X16]
+    if self.t.sqr_up[tx] == TX_64X64
+        return self.t.scan_default[TX_32X32]
+    pt := self.plane_tx_type
+    if pt == IDTX
+        return self.t.scan_default[tx]
+    if pt == V_DCT or pt == V_ADST or pt == V_FLIPADST
+        return self.t.scan_mrow[tx]
+    if pt == H_DCT or pt == H_ADST or pt == H_FLIPADST
+        return self.t.scan_mcol[tx]
+    self.t.scan_default[tx]
+
+# coeffs (5.11.39) with the contexts of 8.3.2.
+fn Dec.coeffs(mut self, p int, start_x int, start_y int, tx int) int
+    x4 := start_x >> 2
+    y4 := start_y >> 2
+    w4 := self.t.txw[tx] >> 2
+    h4 := self.t.txh[tx] >> 2
+    tx_ctx := (self.t.sqr[tx] + self.t.sqr_up[tx] + 1) >> 1
+    ptype := if p > 0 then 1 else 0
+    seg_eob := if tx == TX_16X64 or tx == TX_64X16 then 512 else min(
+        1024,
+        self.t.txw[tx] * self.t.txh[tx],
+    )
+    mut i := 0
+    while i < seg_eob
+        self.quant[i] = 0
+        i += 1
+    mut eob := 0
+    mut cul := 0
+    mut dc_cat := 0
+    rows := self.left_level.len() / 3
+    mut max_x4 := self.f.mi_cols
+    mut max_y4 := self.f.mi_rows
+    if p > 0
+        max_x4 = max_x4 >> self.sub_x
+        max_y4 = max_y4 >> self.sub_y
+    # all_zero and its context.
+    w := self.t.txw[tx]
+    h := self.t.txh[tx]
+    bsize := self.plane_size(self.mi_size, p)
+    bw := self.n4w(bsize) * 4
+    bh := self.n4h(bsize) * 4
+    mut ctx := 0
+    if p == 0
+        mut top := 0
+        mut left := 0
+        for k in 0..w4
+            if x4 + k < max_x4
+                top = max(top, self.above_level[x4 + k])
+        for k in 0..h4
+            if y4 + k < max_y4
+                left = max(left, self.left_level[y4 + k])
+        top = min(top, 255)
+        left = min(left, 255)
+        if bw == w and bh == h
+            ctx = 0
+        elif top == 0 and left == 0
+            ctx = 1
+        elif top == 0 or left == 0
+            ctx = 2 + (if max(top, left) > 3 then 1 else 0)
+        elif max(top, left) <= 3
+            ctx = 4
+        elif min(top, left) <= 3
+            ctx = 5
+        else
+            ctx = 6
+    else
+        mut above := 0
+        mut left := 0
+        for k in 0..w4
+            if x4 + k < max_x4
+                above = above | self.above_level[p * self.mis + x4 + k] | self.above_dc[p * self.mis + x4 + k]
+        for k in 0..h4
+            if y4 + k < max_y4
+                left = left | self.left_level[p * rows + y4 + k] | self.left_dc[p * rows + y4 + k]
+        ctx = (if above != 0 then 1 else 0) + (if left != 0 then 1 else 0) + 7
+        if bw * bh > w * h
+            ctx += 3
+    all_zero := self.sd.symbol(mut self.c.txb_skip, (tx_ctx * 13 + ctx) * 3, 2)
+    if all_zero == 1
+        if p == 0
+            for a in 0..w4
+                for b in 0..h4
+                    self.tx_types[self.mi(y4 + b, x4 + a)] = DCT_DCT
+    else
+        if p == 0
+            self.transform_type(x4, y4, tx)
+        self.plane_tx_type = self.compute_tx_type(p, tx, x4, y4)
+        scan := self.scan(tx)
+        cls := tx_class(self.plane_tx_type)
+        multi := min(self.t.txwl2[tx], 5) + min(self.t.txhl2[tx], 5) - 4
+        ectx := if cls == 0 then 0 else 1
+        mut pt := 0
+        if multi == 0
+            pt = self.sd.symbol(mut self.c.eob16, (ptype * 2 + ectx) * 6, 5) + 1
+        elif multi == 1
+            pt = self.sd.symbol(mut self.c.eob32, (ptype * 2 + ectx) * 7, 6) + 1
+        elif multi == 2
+            pt = self.sd.symbol(mut self.c.eob64, (ptype * 2 + ectx) * 8, 7) + 1
+        elif multi == 3
+            pt = self.sd.symbol(mut self.c.eob128, (ptype * 2 + ectx) * 9, 8) + 1
+        elif multi == 4
+            pt = self.sd.symbol(mut self.c.eob256, (ptype * 2 + ectx) * 10, 9) + 1
+        elif multi == 5
+            pt = self.sd.symbol(mut self.c.eob512, ptype * 11, 10) + 1
+        else
+            pt = self.sd.symbol(mut self.c.eob1024, ptype * 12, 11) + 1
+        eob = if pt < 2 then pt else (1 << (pt - 2)) + 1
+        mut shift := max(-1, pt - 3)
+        if shift >= 0
+            extra := self.sd.symbol(
+                mut self.c.eob_extra,
+                ((tx_ctx * 2 + ptype) * 9 + pt - 3) * 3,
+                2,
+            )
+            if extra == 1
+                eob += 1 << shift
+            mut k := 1
+            while k < max(0, pt - 2)
+                shift = max(0, pt - 2) - 1 - k
+                if self.sd.literal(1) == 1
+                    eob += 1 << shift
+                k += 1
+        adj := self.t.adj[tx]
+        bwl := self.t.txwl2[adj]
+        hgt := self.t.txh[adj]
+        mut c := eob - 1
+        while c >= 0
+            pos := scan[c]
+            mut level := 0
+            if c == eob - 1
+                bctx := self.coeff_base_eob_ctx(c, bwl, hgt)
+                level = self.sd.symbol(
+                    mut self.c.base_eob,
+                    ((tx_ctx * 2 + ptype) * 4 + bctx) * 4,
+                    3,
+                ) + 1
+            else
+                bctx := self.coeff_base_ctx(tx, cls, pos, bwl, hgt)
+                level = self.sd.symbol(mut self.c.base, ((tx_ctx * 2 + ptype) * 42 + bctx) * 5, 4)
+            if level > NUM_BASE_LEVELS
+                rctx := self.coeff_br_ctx(cls, pos, bwl, hgt)
+                at := ((min(tx_ctx, TX_32X32) * 2 + ptype) * 21 + rctx) * 5
+                mut idx := 0
+                while idx < COEFF_BASE_RANGE / (BR_CDF_SIZE - 1)
+                    br := self.sd.symbol(mut self.c.br, at, BR_CDF_SIZE)
+                    level += br
+                    if br < BR_CDF_SIZE - 1
+                        break
+                    idx += 1
+            self.quant[pos] = level
+            c -= 1
+        c = 0
+        while c < eob
+            pos := scan[c]
+            mut sign := 0
+            if self.quant[pos] != 0
+                if c == 0
+                    sign = self.sd.symbol(
+                        mut self.c.dc_sign,
+                        (ptype * 3 + self.dc_sign_ctx(p, x4, y4, w4, h4, max_x4, max_y4)) * 3,
+                        2,
+                    )
+                else
+                    sign = self.sd.literal(1)
+            if self.quant[pos] > NUM_BASE_LEVELS + COEFF_BASE_RANGE
+                mut length := 0
+                while true
+                    length += 1
+                    if self.sd.literal(1) == 1
+                        break
+                    if length > 32
+                        self.err = "a coefficient longer than 32 bits"
+                        return 0
+                mut x := 1
+                mut k := length - 2
+                while k >= 0
+                    x = (x << 1) | self.sd.literal(1)
+                    k -= 1
+                self.quant[pos] = x + COEFF_BASE_RANGE + NUM_BASE_LEVELS
+            if pos == 0 and self.quant[pos] > 0
+                dc_cat = if sign == 1 then 1 else 2
+            self.quant[pos] = self.quant[pos] & 1048575
+            cul += self.quant[pos]
+            if sign == 1
+                self.quant[pos] = 0 - self.quant[pos]
+            c += 1
+        cul = min(63, cul)
+    for k in 0..w4
+        self.above_level[p * self.mis + x4 + k] = cul
+        self.above_dc[p * self.mis + x4 + k] = dc_cat
+    for k in 0..h4
+        self.left_level[p * rows + y4 + k] = cul
+        self.left_dc[p * rows + y4 + k] = dc_cat
+    eob
+
+fn Dec.dc_sign_ctx(self, p int, x4 int, y4 int, w4 int, h4 int, max_x4 int, max_y4 int) int
+    rows := self.left_level.len() / 3
+    mut s := 0
+    for k in 0..w4
+        if x4 + k < max_x4
+            v := self.above_dc[p * self.mis + x4 + k]
+            if v == 1
+                s -= 1
+            elif v == 2
+                s += 1
+    for k in 0..h4
+        if y4 + k < max_y4
+            v := self.left_dc[p * rows + y4 + k]
+            if v == 1
+                s -= 1
+            elif v == 2
+                s += 1
+    if s < 0 then 1 elif s > 0 then 2 else 0
+
+fn Dec.coeff_base_eob_ctx(self, c int, bwl int, hgt int) int
+    if c == 0
+        return 0
+    if c <= (hgt << bwl) / 8
+        return 1
+    if c <= (hgt << bwl) / 4
+        return 2
+    3
+
+fn Dec.coeff_base_ctx(self, tx int, cls int, pos int, bwl int, hgt int) int
+    width := 1 << bwl
+    row := pos >> bwl
+    col := pos - (row << bwl)
+    mut mag := 0
+    for idx in 0..5
+        ref_row := row + self.t.sig_ref[(cls * 5 + idx) * 2]
+        ref_col := col + self.t.sig_ref[(cls * 5 + idx) * 2 + 1]
+        if ref_row >= 0 and ref_col >= 0 and ref_row < hgt and ref_col < width
+            mag += min(abs(self.quant[(ref_row << bwl) + ref_col]), 3)
+    ctx := min((mag + 1) >> 1, 4)
+    if cls == 0
+        if row == 0 and col == 0
+            return 0
+        return ctx + self.t.cbc_off[tx * 25 + min(row, 4) * 5 + min(col, 4)]
+    idx := if cls == 2 then row else col
+    ctx + [SIG_COEF_CONTEXTS_2D, SIG_COEF_CONTEXTS_2D + 5, SIG_COEF_CONTEXTS_2D + 10][min(idx, 2)]
+
+fn Dec.coeff_br_ctx(self, cls int, pos int, bwl int, txh int) int
+    txw := 1 << bwl
+    row := pos >> bwl
+    col := pos - (row << bwl)
+    mut mag := 0
+    for idx in 0..3
+        ref_row := row + self.t.mag_ref[(cls * 3 + idx) * 2]
+        ref_col := col + self.t.mag_ref[(cls * 3 + idx) * 2 + 1]
+        if ref_row >= 0 and ref_col >= 0 and ref_row < txh and ref_col < txw
+            mag += min(self.quant[ref_row * txw + ref_col], COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1)
+    mag = min((mag + 1) >> 1, 6)
+    if pos == 0
+        return mag
+    if cls == 0
+        if row < 2 and col < 2
+            return mag + 7
+        return mag + 14
+    if cls == 1
+        if col == 0
+            return mag + 7
+        return mag + 14
+    if row == 0
+        return mag + 7
+    mag + 14
+
+# ---- reconstruction (7.12.3) ----
+
+fn Dec.px_at(self, p int, x int, y int) int
+    self.off[p] + y * self.stride[p] + x
+
+fn Dec.reconstruct(mut self, p int, x int, y int, tx int)
+    mut dq_denom := 1
+    if tx == TX_32X32 or tx == TX_16X32 or tx == TX_32X16 or tx == TX_16X64 or tx == TX_64X16
+        dq_denom = 2
+    elif tx == TX_64X64 or tx == TX_32X64 or tx == TX_64X32
+        dq_denom = 4
+    log2w := self.t.txwl2[tx]
+    log2h := self.t.txhl2[tx]
+    w := 1 << log2w
+    h := 1 << log2h
+    tw := min(32, w)
+    th := min(32, h)
+    pt := self.plane_tx_type
+    flip_ud := pt == 4 or pt == 8 or pt == V_FLIPADST or pt == 6
+    flip_lr := pt == 5 or pt == 7 or pt == H_FLIPADST or pt == 6
+    q := self.qindex(false, self.segment_id)
+    bdi := ((self.bit_depth - 8) >> 1) * 256
+    dc_delta := if p
+        == 0 then self.f.delta_q_y_dc elif p
+        == 1 then self.f.delta_q_u_dc else self.f.delta_q_v_dc
+    ac_delta := if p == 0 then 0 elif p == 1 then self.f.delta_q_u_ac else self.f.delta_q_v_ac
+    dcq := self.t.dc_q[bdi + clip3(0, 255, q + dc_delta)]
+    acq := self.t.ac_q[bdi + clip3(0, 255, q + ac_delta)]
+    mut qm_level := 15
+    if self.f.using_qmatrix and not self.f.lossless[self.segment_id]
+        qm_level = if p == 0 then self.f.qm_y elif p == 1 then self.f.qm_u else self.f.qm_v
+    use_qm := self.f.using_qmatrix and pt < IDTX and qm_level < 15
+    qm_base := (qm_level * 2 + (if p > 0 then 1 else 0)) * 3344 + self.t.qm_offset[tx]
+    lim := 1 << (7 + self.bit_depth)
+    mut i := 0
+    while i < h * w
+        self.dq[i] = 0
+        i += 1
+    i = 0
+    while i < th
+        mut j := 0
+        while j < tw
+            v := self.quant[i * tw + j]
+            if v != 0
+                mut q2 := if i == 0 and j == 0 then dcq else acq
+                if use_qm
+                    q2 = round2(q2 * self.t.qm[qm_base + i * tw + j], 5)
+                dqv := v * q2
+                mag := (abs(dqv) & 16777215) / dq_denom
+                self.dq[i * w + j] = clip3(0 - lim, lim - 1, if dqv < 0 then 0 - mag else mag)
+            j += 1
+        i += 1
+    self.tx.inverse(
+        self.dq,
+        mut self.res,
+        log2w,
+        log2h,
+        pt,
+        self.lossless,
+        self.bit_depth,
+        self.t.row_shift[tx],
+    )
+    pmax := (1 << self.bit_depth) - 1
+    i = 0
+    while i < h
+        yy := if flip_ud then h - i - 1 else i
+        mut j := 0
+        while j < w
+            xx := if flip_lr then w - j - 1 else j
+            at := self.px_at(p, x + xx, y + yy)
+            self.cur[at] = clip3(0, pmax, self.cur[at] + self.res[i * w + j])
+            j += 1
+        i += 1
+
+# ---- intra prediction (7.11.2) ----
+
+fn Dec.is_smooth(self, r int, c int, p int) bool
+    m := if p == 0 then self.y_modes[self.mi(r, c)] else self.uv_modes[self.mi(r, c)]
+    m == SMOOTH_PRED or m == SMOOTH_V_PRED or m == SMOOTH_H_PRED
+
+fn Dec.filter_type(self, p int) int
+    mut above_s := false
+    mut left_s := false
+    if (if p == 0 then self.avail_u else self.avail_uc)
+        mut r := self.mi_row - 1
+        mut c := self.mi_col
+        if p > 0
+            if self.sub_x == 1 and (self.mi_col & 1) == 0
+                c += 1
+            if self.sub_y == 1 and (self.mi_row & 1) == 1
+                r -= 1
+        above_s = self.is_smooth(r, c, p)
+    if (if p == 0 then self.avail_l else self.avail_lc)
+        mut r := self.mi_row
+        mut c := self.mi_col - 1
+        if p > 0
+            if self.sub_x == 1 and (self.mi_col & 1) == 1
+                c -= 1
+            if self.sub_y == 1 and (self.mi_row & 1) == 0
+                r += 1
+        left_s = self.is_smooth(r, c, p)
+    if above_s or left_s then 1 else 0
+
+fn edge_strength(w int, h int, ft int, delta int) int
+    d := abs(delta)
+    wh := w + h
+    mut s := 0
+    if ft == 0
+        if wh <= 8
+            if d >= 56
+                s = 1
+        elif wh <= 12
+            if d >= 40
+                s = 1
+        elif wh <= 16
+            if d >= 40
+                s = 1
+        elif wh <= 24
+            if d >= 8
+                s = 1
+            if d >= 16
+                s = 2
+            if d >= 32
+                s = 3
+        elif wh <= 32
+            s = 1
+            if d >= 4
+                s = 2
+            if d >= 32
+                s = 3
+        else
+            s = 3
+    else
+        if wh <= 8
+            if d >= 40
+                s = 1
+            if d >= 64
+                s = 2
+        elif wh <= 16
+            if d >= 20
+                s = 1
+            if d >= 48
+                s = 2
+        elif wh <= 24
+            if d >= 4
+                s = 3
+        else
+            s = 3
+    s
+
+fn use_upsample(w int, h int, ft int, delta int) bool
+    d := abs(delta)
+    wh := w + h
+    if d <= 0 or d >= 40
+        return false
+    if ft == 0
+        return wh <= 16
+    wh <= 8
+
+# The intra edge filter (7.11.2.12) of AboveRow (left false) or LeftCol (left true).
+fn Dec.edge_filter(mut self, sz int, strength int, left bool)
+    if strength == 0
+        return
+    for i in 0..sz
+        self.edge[i] = if left then self.left[EDGE + i - 1] else self.above[EDGE + i - 1]
+    mut i := 1
+    while i < sz
+        mut s := 0
+        for j in 0..5
+            k := clip3(0, sz - 1, i - 2 + j)
+            s += self.t.edge_kernel[(strength - 1) * 5 + j] * self.edge[k]
+        if left
+            self.left[EDGE + i - 1] = (s + 8) >> 4
+        else
+            self.above[EDGE + i - 1] = (s + 8) >> 4
+        i += 1
+
+# The intra edge upsample process (7.11.2.11).
+fn Dec.edge_upsample(mut self, num int, left bool)
+    pmax := (1 << self.bit_depth) - 1
+    # dup[0..num+3]
+    self.edge[0] = if left then self.left[EDGE - 1] else self.above[EDGE - 1]
+    mut i := -1
+    while i < num
+        self.edge[i + 2] = if left then self.left[EDGE + i] else self.above[EDGE + i]
+        i += 1
+    self.edge[num + 2] = if left then self.left[EDGE + num - 1] else self.above[EDGE + num - 1]
+    if left
+        self.left[EDGE - 2] = self.edge[0]
+    else
+        self.above[EDGE - 2] = self.edge[0]
+    i = 0
+    while i < num
+        s := 0 - self.edge[i] + 9 * self.edge[i + 1] + 9 * self.edge[i + 2] - self.edge[i + 3]
+        v := clip3(0, pmax, round2(s, 4))
+        if left
+            self.left[EDGE + 2 * i - 1] = v
+            self.left[EDGE + 2 * i] = self.edge[i + 2]
+        else
+            self.above[EDGE + 2 * i - 1] = v
+            self.above[EDGE + 2 * i] = self.edge[i + 2]
+        i += 1
+
+fn Dec.predict_intra(
+    mut self,
+    p int,
+    x int,
+    y int,
+    have_left bool,
+    have_above bool,
+    have_ar bool,
+    have_bl bool,
+    mode int,
+    log2w int,
+    log2h int,
+)
+    w := 1 << log2w
+    h := 1 << log2h
+    sx := if p > 0 then self.sub_x else 0
+    sy := if p > 0 then self.sub_y else 0
+    max_x := ((self.f.mi_cols * 4) >> sx) - 1
+    max_y := ((self.f.mi_rows * 4) >> sy) - 1
+    bd := self.bit_depth
+    pmax := (1 << bd) - 1
+    n := w + h
+    if not have_above and have_left
+        v := self.cur[self.px_at(p, x - 1, y)]
+        for i in 0..n
+            self.above[EDGE + i] = v
+    elif not have_above and not have_left
+        for i in 0..n
+            self.above[EDGE + i] = (1 << (bd - 1)) - 1
+    else
+        limit := min(max_x, x + (if have_ar then 2 * w else w) - 1)
+        row := self.px_at(p, 0, y - 1)
+        for i in 0..n
+            self.above[EDGE + i] = self.cur[row + min(limit, x + i)]
+    if not have_left and have_above
+        v := self.cur[self.px_at(p, x, y - 1)]
+        for i in 0..n
+            self.left[EDGE + i] = v
+    elif not have_left and not have_above
+        for i in 0..n
+            self.left[EDGE + i] = (1 << (bd - 1)) + 1
+    else
+        limit := min(max_y, y + (if have_bl then 2 * h else h) - 1)
+        for i in 0..n
+            self.left[EDGE + i] = self.cur[self.px_at(p, x - 1, min(limit, y + i))]
+    mut corner := 1 << (bd - 1)
+    if have_above and have_left
+        corner = self.cur[self.px_at(p, x - 1, y - 1)]
+    elif have_above
+        corner = self.cur[self.px_at(p, x, y - 1)]
+    elif have_left
+        corner = self.cur[self.px_at(p, x - 1, y)]
+    self.above[EDGE - 1] = corner
+    self.left[EDGE - 1] = corner
+    if p == 0 and self.use_filter_intra
+        self.pred_recursive(w, h)
+    elif mode >= V_PRED and mode <= D67_PRED
+        self.pred_directional(p, x, y, have_left, have_above, mode, w, h, max_x, max_y)
+    elif mode == SMOOTH_PRED or mode == SMOOTH_V_PRED or mode == SMOOTH_H_PRED
+        self.pred_smooth(mode, log2w, log2h, w, h)
+    elif mode == DC_PRED
+        self.pred_dc(have_left, have_above, log2w, log2h, w, h)
+    else
+        self.pred_paeth(w, h)
+    mut i := 0
+    while i < h
+        at := self.px_at(p, x, y + i)
+        mut j := 0
+        while j < w
+            self.cur[at + j] = self.pred[i * w + j]
+            j += 1
+        i += 1
+
+fn Dec.pred_paeth(mut self, w int, h int)
+    tl := self.above[EDGE - 1]
+    for i in 0..h
+        for j in 0..w
+            a := self.above[EDGE + j]
+            l := self.left[EDGE + i]
+            base := a + l - tl
+            pl := abs(base - l)
+            pt := abs(base - a)
+            ptl := abs(base - tl)
+            self.pred[i * w + j] = if pl <= pt and pl <= ptl then l elif pt <= ptl then a else tl
+
+fn Dec.pred_dc(mut self, have_left bool, have_above bool, log2w int, log2h int, w int, h int)
+    pmax := (1 << self.bit_depth) - 1
+    mut avg := 1 << (self.bit_depth - 1)
+    if have_left and have_above
+        mut sum := 0
+        for k in 0..h
+            sum += self.left[EDGE + k]
+        for k in 0..w
+            sum += self.above[EDGE + k]
+        sum += (w + h) >> 1
+        avg = sum / (w + h)
+    elif have_left
+        mut sum := 0
+        for k in 0..h
+            sum += self.left[EDGE + k]
+        avg = clip3(0, pmax, (sum + (h >> 1)) >> log2h)
+    elif have_above
+        mut sum := 0
+        for k in 0..w
+            sum += self.above[EDGE + k]
+        avg = clip3(0, pmax, (sum + (w >> 1)) >> log2w)
+    mut i := 0
+    while i < w * h
+        self.pred[i] = avg
+        i += 1
+
+fn Dec.pred_smooth(mut self, mode int, log2w int, log2h int, w int, h int)
+    wx := self.t.sm[log2w - 2]
+    wy := self.t.sm[log2h - 2]
+    bl := self.left[EDGE + h - 1]
+    tr := self.above[EDGE + w - 1]
+    for i in 0..h
+        for j in 0..w
+            mut v := 0
+            if mode == SMOOTH_PRED
+                s := wy[i] * self.above[EDGE + j]
+                    + (256 - wy[i]) * bl
+                    + wx[j] * self.left[EDGE + i]
+                    + (256 - wx[j]) * tr
+                v = round2(s, 9)
+            elif mode == SMOOTH_V_PRED
+                v = round2(wy[i] * self.above[EDGE + j] + (256 - wy[i]) * bl, 8)
+            else
+                v = round2(wx[j] * self.left[EDGE + i] + (256 - wx[j]) * tr, 8)
+            self.pred[i * w + j] = v
+
+fn Dec.pred_recursive(mut self, w int, h int)
+    pmax := (1 << self.bit_depth) - 1
+    w4 := w >> 2
+    h2 := h >> 1
+    mut pv := [0, 0, 0, 0, 0, 0, 0]
+    for i2 in 0..h2
+        for j4 in 0..w4
+            for i in 0..7
+                if i < 5
+                    if i2 == 0
+                        pv[i] = self.above[EDGE + (j4 << 2) + i - 1]
+                    elif j4 == 0 and i == 0
+                        pv[i] = self.left[EDGE + (i2 << 1) - 1]
+                    else
+                        pv[i] = self.pred[((i2 << 1) - 1) * w + (j4 << 2) + i - 1]
+                elif j4 == 0
+                    pv[i] = self.left[EDGE + (i2 << 1) + i - 5]
+                else
+                    pv[i] = self.pred[((i2 << 1) + i - 5) * w + (j4 << 2) - 1]
+            for i1 in 0..2
+                for j1 in 0..4
+                    mut pr := 0
+                    for i in 0..7
+                        pr += self.t.filter_taps[(self.filter_mode * 8 + (i1 << 2) + j1) * 7 + i]
+                            * pv[i]
+                    self.pred[((i2 << 1) + i1) * w + (j4 << 2) + j1] = clip3(0, pmax, round2s(
+                        pr,
+                        INTRA_FILTER_SCALE_BITS,
+                    ))
+
+fn Dec.pred_directional(
+    mut self,
+    p int,
+    x int,
+    y int,
+    have_left bool,
+    have_above bool,
+    mode int,
+    w int,
+    h int,
+    max_x int,
+    max_y int,
+)
+    delta := if p == 0 then self.angle_y else self.angle_uv
+    angle := self.t.mode_to_angle[mode] + delta * ANGLE_STEP
+    mut up_above := 0
+    mut up_left := 0
+    if self.s.intra_edge
+        if angle != 90 and angle != 180
+            if angle > 90 and angle < 180 and w + h >= 24
+                s := self.left[EDGE] * 5 + self.above[EDGE - 1] * 6 + self.above[EDGE] * 5
+                v := round2(s, 4)
+                self.left[EDGE - 1] = v
+                self.above[EDGE - 1] = v
+            ft := self.filter_type(p)
+            if have_above
+                strength := edge_strength(w, h, ft, angle - 90)
+                num := min(w, max_x - x + 1) + (if angle < 90 then h else 0) + 1
+                self.edge_filter(num, strength, false)
+            if have_left
+                strength := edge_strength(w, h, ft, angle - 180)
+                num := min(h, max_y - y + 1) + (if angle > 180 then w else 0) + 1
+                self.edge_filter(num, strength, true)
+        ft := self.filter_type(p)
+        if use_upsample(w, h, ft, angle - 90)
+            up_above = 1
+            self.edge_upsample(w + (if angle < 90 then h else 0), false)
+        if use_upsample(w, h, ft, angle - 180)
+            up_left = 1
+            self.edge_upsample(h + (if angle > 180 then w else 0), true)
+    mut dx := 0
+    mut dy := 0
+    if angle < 90
+        dx = self.t.dr_deriv[angle]
+    elif angle > 90 and angle < 180
+        dx = self.t.dr_deriv[180 - angle]
+    if angle > 90 and angle < 180
+        dy = self.t.dr_deriv[angle - 90]
+    elif angle > 180
+        dy = self.t.dr_deriv[270 - angle]
+    for i in 0..h
+        for j in 0..w
+            mut v := 0
+            if angle < 90
+                idx := (i + 1) * dx
+                base := (idx >> (6 - up_above)) + (j << up_above)
+                shift := ((idx << up_above) >> 1) & 31
+                max_base := (w + h - 1) << up_above
+                if base < max_base
+                    v = round2(
+                        self.above[EDGE + base] * (32 - shift) + self.above[EDGE + base + 1] * shift,
+                        5,
+                    )
+                else
+                    v = self.above[EDGE + max_base]
+            elif angle > 90 and angle < 180
+                idx := (j << 6) - (i + 1) * dx
+                base := idx >> (6 - up_above)
+                if base >= 0 - (1 << up_above)
+                    shift := ((idx << up_above) >> 1) & 31
+                    v = round2(
+                        self.above[EDGE + base] * (32 - shift) + self.above[EDGE + base + 1] * shift,
+                        5,
+                    )
+                else
+                    idx2 := (i << 6) - (j + 1) * dy
+                    base2 := idx2 >> (6 - up_left)
+                    shift := ((idx2 << up_left) >> 1) & 31
+                    v = round2(
+                        self.left[EDGE + base2] * (32 - shift) + self.left[EDGE + base2 + 1] * shift,
+                        5,
+                    )
+            elif angle > 180
+                idx := (j + 1) * dy
+                base := (idx >> (6 - up_left)) + (i << up_left)
+                shift := ((idx << up_left) >> 1) & 31
+                v = round2(
+                    self.left[EDGE + base] * (32 - shift) + self.left[EDGE + base + 1] * shift,
+                    5,
+                )
+            elif angle == 90
+                v = self.above[EDGE + j]
+            else
+                v = self.left[EDGE + i]
+            self.pred[i * w + j] = v
+
+# Chroma from luma (7.11.5).
+fn Dec.predict_cfl(mut self, p int, sx0 int, sy0 int, tx int)
+    w := self.t.txw[tx]
+    h := self.t.txh[tx]
+    sx := self.sub_x
+    sy := self.sub_y
+    alpha := if p == 1 then self.cfl_u else self.cfl_v
+    pmax := (1 << self.bit_depth) - 1
+    mut avg := 0
+    for i in 0..h
+        ly := min((sy0 + i) << sy, self.max_luma_h - (1 << sy))
+        for j in 0..w
+            lx := min((sx0 + j) << sx, self.max_luma_w - (1 << sx))
+            mut t := 0
+            for dy in 0..(sy + 1)
+                for dx in 0..(sx + 1)
+                    t += self.cur[self.px_at(0, lx + dx, ly + dy)]
+            v := t << (3 - sx - sy)
+            self.pred[i * w + j] = v
+            avg += v
+    avg = round2(avg, self.t.txwl2[tx] + self.t.txhl2[tx])
+    for i in 0..h
+        at := self.px_at(p, sx0, sy0 + i)
+        for j in 0..w
+            dc := self.cur[at + j]
+            scaled := round2s(alpha * (self.pred[i * w + j] - avg), 6)
+            self.cur[at + j] = clip3(0, pmax, dc + scaled)
+
+# ---- the loop filter (7.14) ----
+
+fn Dec.loop_filter(mut self)
+    for plane in 0..self.planes
+        if plane == 0 or self.f.lf_level[1 + plane] != 0
+            row_step := if plane == 0 then 1 else 1 << self.sub_y
+            col_step := if plane == 0 then 1 else 1 << self.sub_x
+            for pass in 0..2
+                mut row := 0
+                while row < self.f.mi_rows
+                    mut col := 0
+                    while col < self.f.mi_cols
+                        self.lf_edge(plane, pass, row, col)
+                        col += col_step
+                    row += row_step
+
+fn Dec.lf_tx_at(self, plane int, r int, c int) int
+    rows := self.left_level.len() / 3
+    self.lf_tx[(plane * rows + r) * self.mis + c]
+
+# The edge loop filter process (7.14.2); every block of a key frame is intra.
+fn Dec.lf_edge(mut self, plane int, pass int, row0 int, col0 int)
+    sx := if plane > 0 then self.sub_x else 0
+    sy := if plane > 0 then self.sub_y else 0
+    dx := if pass == 0 then 1 else 0
+    dy := 1 - dx
+    x := col0 * 4
+    y := row0 * 4
+    row := row0 | sy
+    col := col0 | sx
+    if x >= self.f.width or y >= self.f.height
+        return
+    if (pass == 0 and x == 0) or (pass == 1 and y == 0)
+        return
+    xp := x >> sx
+    yp := y >> sy
+    prev_row := row - (dy << sy)
+    prev_col := col - (dx << sx)
+    tx := self.lf_tx_at(plane, row >> sy, col >> sx)
+    prev_tx := self.lf_tx_at(plane, prev_row >> sy, prev_col >> sx)
+    tx_edge := if pass == 0 then xp % self.t.txw[tx] == 0 else yp % self.t.txh[tx] == 0
+    if not tx_edge
+        return
+    base := if pass == 0 then min(
+        self.t.txw[prev_tx],
+        self.t.txw[tx],
+    ) else min(self.t.txh[prev_tx], self.t.txh[tx])
+    size := if plane == 0 then min(16, base) else min(8, base)
+    mut lvl := self.lf_level(row, col, plane, pass)
+    if lvl == 0
+        lvl = self.lf_level(prev_row, prev_col, plane, pass)
+    if lvl == 0
+        return
+    for i in 0..4
+        self.lf_sample(plane, xp + dy * i, yp + dx * i, lvl, dx, dy, size)
+
+# The adaptive filter strength selection process (7.14.5) of an intra block.
+fn Dec.lf_level(self, row int, col int, plane int, pass int) int
+    at := self.mi(row, col)
+    i := if plane == 0 then pass else plane + 1
+    delta := self.delta_lfs[at * 4 + (if self.f.delta_lf_multi then i else 0)]
+    mut lvl := clip3(0, MAX_LOOP_FILTER, delta + self.f.lf_level[i])
+    seg := self.seg_ids[at]
+    if self.seg_feature(seg, SEG_LVL_ALT_LF_Y_V + i)
+        lvl = clip3(
+            0,
+            MAX_LOOP_FILTER,
+            lvl + self.f.seg_feature_data[seg * 8 + SEG_LVL_ALT_LF_Y_V + i],
+        )
+    if self.f.lf_delta_enabled
+        lvl = clip3(0, MAX_LOOP_FILTER, lvl + self.f.lf_ref_deltas[0] * (1 << (lvl >> 5)))
+    lvl
+
+# The sample filtering process (7.14.6): the masks, then the narrow or a wide filter.
+fn Dec.lf_sample(mut self, plane int, x int, y int, lvl int, dx int, dy int, size int)
+    sharp := self.f.lf_sharpness
+    shift := if sharp > 4 then 2 elif sharp > 0 then 1 else 0
+    limit := if sharp > 0 then clip3(1, 9 - sharp, lvl >> shift) else max(1, lvl >> shift)
+    blimit := 2 * (lvl + 2) + limit
+    thresh := lvl >> 4
+    bd := self.bit_depth - 8
+    at := self.off[plane] + y * self.stride[plane] + x
+    step := dx + dy * self.stride[plane]
+    q0 := self.cur[at]
+    q1 := self.cur[at + step]
+    q2 := self.cur[at + 2 * step]
+    q3 := self.cur[at + 3 * step]
+    p0 := self.cur[at - step]
+    p1 := self.cur[at - 2 * step]
+    p2 := self.cur[at - 3 * step]
+    p3 := self.cur[at - 4 * step]
+    hev := abs(p1 - p0) > (thresh << bd) or abs(q1 - q0) > (thresh << bd)
+    len := if size == 4 then 4 elif plane != 0 then 6 elif size == 8 then 8 else 16
+    lim := limit << bd
+    mut mask := abs(p1 - p0) > lim or abs(q1 - q0) > lim
+    mask = mask or abs(p0 - q0) * 2 + abs(p1 - q1) / 2 > (blimit << bd)
+    if len >= 6
+        mask = mask or abs(p2 - p1) > lim or abs(q2 - q1) > lim
+    if len >= 8
+        mask = mask or abs(p3 - p2) > lim or abs(q3 - q2) > lim
+    if mask
+        return
+    one := 1 << bd
+    mut flat := false
+    if size >= 8
+        flat = abs(p1 - p0) <= one
+            and abs(q1 - q0) <= one
+            and abs(p2 - p0) <= one
+            and abs(q2 - q0) <= one
+        if len >= 8
+            flat = flat and abs(p3 - p0) <= one and abs(q3 - q0) <= one
+    mut flat2 := false
+    if size >= 16
+        flat2 = true
+        for k in 4..7
+            pk := self.cur[at - (k + 1) * step]
+            qk := self.cur[at + k * step]
+            if abs(pk - p0) > one or abs(qk - q0) > one
+                flat2 = false
+    if size == 4 or not flat
+        self.lf_narrow(at, step, hev)
+    elif size == 8 or not flat2
+        self.lf_wide(plane, at, step, 3)
+    else
+        self.lf_wide(plane, at, step, 4)
+
+fn Dec.lf_clamp(self, v int) int
+    half := 1 << (self.bit_depth - 1)
+    clip3(0 - half, half - 1, v)
+
+# The narrow filter process (7.14.6.3).
+fn Dec.lf_narrow(mut self, at int, step int, hev bool)
+    o := 0x80 << (self.bit_depth - 8)
+    ps1 := self.cur[at - 2 * step] - o
+    ps0 := self.cur[at - step] - o
+    qs0 := self.cur[at] - o
+    qs1 := self.cur[at + step] - o
+    mut filter := if hev then self.lf_clamp(ps1 - qs1) else 0
+    filter = self.lf_clamp(filter + 3 * (qs0 - ps0))
+    f1 := self.lf_clamp(filter + 4) >> 3
+    f2 := self.lf_clamp(filter + 3) >> 3
+    self.cur[at] = self.lf_clamp(qs0 - f1) + o
+    self.cur[at - step] = self.lf_clamp(ps0 + f2) + o
+    if not hev
+        f := round2(f1, 1)
+        self.cur[at + step] = self.lf_clamp(qs1 - f) + o
+        self.cur[at - 2 * step] = self.lf_clamp(ps1 + f) + o
+
+# The wide filter process (7.14.6.4).
+fn Dec.lf_wide(mut self, plane int, at int, step int, log2 int)
+    n := if log2 == 4 then 6 elif plane == 0 then 3 else 2
+    n2 := if log2 == 3 and plane == 0 then 0 else 1
+    mut out := List[int]()
+    mut i := 0 - n
+    while i < n
+        mut t := 0
+        mut j := 0 - n
+        while j <= n
+            p := clip3(0 - (n + 1), n, i + j)
+            tap := if abs(j) <= n2 then 2 else 1
+            t += self.cur[at + p * step] * tap
+            j += 1
+        out.push(round2(t, log2))
+        i += 1
+    for k in 0..(2 * n)
+        self.cur[at + (k - n) * step] = out[k]
+
+# ---- CDEF (7.15) ----
+
+# Returns CdefFrame: the frame with each 8x8 block deringed.
+fn Dec.cdef(self) List[int]
+    mut out := self.cur
+    mut r := 0
+    while r < self.f.mi_rows
+        mut c := 0
+        while c < self.f.mi_cols
+            idx := self.cdef_idx[self.cdef_at(r, c)]
+            if idx != -1
+                self.cdef_block(mut out, r, c, idx)
+            c += 2
+        r += 2
+    out
+
+# The CDEF block process (7.15.1).
+fn Dec.cdef_block(self, mut out List[int], r int, c int, idx int)
+    skip := self.skips[self.mi(r, c)] == 1
+        and self.skips[self.mi(r + 1, c)] == 1
+        and self.skips[self.mi(r, c + 1)] == 1
+        and self.skips[self.mi(r + 1, c + 1)] == 1
+    if skip
+        return
+    bd := self.bit_depth - 8
+    dv := self.cdef_direction(r, c)
+    y_dir := dv[0]
+    var := dv[1]
+    mut pri := self.f.cdef_y_pri[idx] << bd
+    sec := self.f.cdef_y_sec[idx] << bd
+    dir := if pri == 0 then 0 else y_dir
+    var_str := if (var >> 6) != 0 then min(floor_log2(var >> 6), 12) else 0
+    pri = if var != 0 then (pri * (4 + var_str) + 8) >> 4 else 0
+    self.cdef_filter(mut out, 0, r, c, pri, sec, self.f.cdef_damping + bd, dir)
+    if self.planes == 1
+        return
+    upri := self.f.cdef_uv_pri[idx] << bd
+    usec := self.f.cdef_uv_sec[idx] << bd
+    udir := if upri == 0 then 0 else self.t.cdef_uv_dir[self.sub_x * 16 + self.sub_y * 8 + y_dir]
+    for p in 1..3
+        self.cdef_filter(mut out, p, r, c, upri, usec, self.f.cdef_damping + bd - 1, udir)
+
+# The CDEF direction process (7.15.2): [yDir, var].
+fn Dec.cdef_direction(self, r int, c int) List[int]
+    mut partial := zeros(8 * 15)
+    x0 := c << 2
+    y0 := r << 2
+    bd := self.bit_depth - 8
+    for i in 0..8
+        at := self.px_at(0, x0, y0 + i)
+        for j in 0..8
+            x := (self.cur[at + j] >> bd) - 128
+            partial[i + j] += x
+            partial[15 + i + j / 2] += x
+            partial[30 + i] += x
+            partial[45 + 3 + i - j / 2] += x
+            partial[60 + 7 + i - j] += x
+            partial[75 + 3 - i / 2 + j] += x
+            partial[90 + j] += x
+            partial[105 + i / 2 + j] += x
+    dt := self.t.div_table
+    mut cost := zeros(8)
+    for i in 0..8
+        cost[2] += partial[30 + i] * partial[30 + i]
+        cost[6] += partial[90 + i] * partial[90 + i]
+    cost[2] *= dt[8]
+    cost[6] *= dt[8]
+    for i in 0..7
+        cost[0] += (partial[i] * partial[i] + partial[14 - i] * partial[14 - i]) * dt[i + 1]
+        cost[4] += (partial[60 + i] * partial[60 + i] + partial[74 - i] * partial[74 - i])
+            * dt[i + 1]
+    cost[0] += partial[7] * partial[7] * dt[8]
+    cost[4] += partial[67] * partial[67] * dt[8]
+    mut i := 1
+    while i < 8
+        b := i * 15
+        for j in 0..5
+            cost[i] += partial[b + 3 + j] * partial[b + 3 + j]
+        cost[i] *= dt[8]
+        for j in 0..3
+            cost[i] += (partial[b + j] * partial[b + j] + partial[b + 10 - j] * partial[b + 10 - j])
+                * dt[2 * j + 2]
+        i += 2
+    mut best := 0
+    mut y_dir := 0
+    for k in 0..8
+        if cost[k] > best
+            best = cost[k]
+            y_dir = k
+    [y_dir, (best - cost[(y_dir + 4) & 7]) >> 10]
+
+fn constrain(diff int, threshold int, damping int) int
+    if threshold == 0
+        return 0
+    adj := max(0, damping - floor_log2(threshold))
+    v := clip3(0, abs(diff), threshold - (abs(diff) >> adj))
+    if diff < 0 then 0 - v else v
+
+# The sample at (x, y) of the plane for CDEF, or -1 outside the frame (cdef_get_at, 7.15.3).
+fn Dec.cdef_at_px(self, p int, x int, y int, sx int, sy int) int
+    cr := (y << sy) >> 2
+    cc := (x << sx) >> 2
+    if cr < 0 or cc < 0 or cr >= self.f.mi_rows or cc >= self.f.mi_cols
+        return -1
+    self.cur[self.px_at(p, x, y)]
+
+# The CDEF filter process (7.15.3).
+fn Dec.cdef_filter(
+    self,
+    mut out List[int],
+    p int,
+    r int,
+    c int,
+    pri int,
+    sec int,
+    damping int,
+    dir int,
+)
+    sx := if p > 0 then self.sub_x else 0
+    sy := if p > 0 then self.sub_y else 0
+    x0 := (c * 4) >> sx
+    y0 := (r * 4) >> sy
+    w := 8 >> sx
+    h := 8 >> sy
+    bd := self.bit_depth - 8
+    ti := ((pri >> bd) & 1) * 2
+    dirs := self.t.cdef_dirs
+    for i in 0..h
+        for j in 0..w
+            at := self.px_at(p, x0 + j, y0 + i)
+            x := self.cur[at]
+            mut sum := 0
+            mut hi := x
+            mut lo := x
+            for k in 0..2
+                for sign in [-1, 1]
+                    d0 := dir * 4 + k * 2
+                    v := self.cdef_at_px(
+                        p,
+                        x0 + j + sign * dirs[d0 + 1],
+                        y0 + i + sign * dirs[d0],
+                        sx,
+                        sy,
+                    )
+                    if v >= 0
+                        sum += self.t.pri_taps[ti + k] * constrain(v - x, pri, damping)
+                        hi = max(v, hi)
+                        lo = min(v, lo)
+                    for off in [-2, 2]
+                        d1 := ((dir + off) & 7) * 4 + k * 2
+                        s := self.cdef_at_px(
+                            p,
+                            x0 + j + sign * dirs[d1 + 1],
+                            y0 + i + sign * dirs[d1],
+                            sx,
+                            sy,
+                        )
+                        if s >= 0
+                            sum += self.t.sec_taps[ti + k] * constrain(s - x, sec, damping)
+                            hi = max(s, hi)
+                            lo = min(s, lo)
+            neg := if sum < 0 then 1 else 0
+            out[at] = clip3(lo, hi, x + ((8 + sum - neg) >> 4))
+
+# ---- loop restoration (7.17) ----
+
+# Returns LrFrame from the deblocked frame (`cur`) and CdefFrame.
+fn Dec.restore(mut self, cdef List[int]) List[int]
+    mut out := cdef
+    if not self.f.uses_lr
+        return out
+    mut y := 0
+    while y < self.f.height
+        mut x := 0
+        while x < self.f.upscaled_width
+            for p in 0..self.planes
+                if self.f.lr_type[p] != RESTORE_NONE
+                    self.restore_block(cdef, mut out, p, y >> 2, x >> 2)
+            x += 4
+        y += 4
+    out
+
+# The loop restore block process (7.17.1).
+fn Dec.restore_block(mut self, cdef List[int], mut out List[int], p int, row int, col int)
+    sx := if p > 0 then self.sub_x else 0
+    sy := if p > 0 then self.sub_y else 0
+    stripe := (row * 4 + 8) / 64
+    self.stripe_start = (stripe * 64 - 8) >> sy
+    self.stripe_end = self.stripe_start + (64 >> sy) - 1
+    unit := self.f.lr_size[p]
+    unit_row := min(self.lr_rows[p] - 1, ((row * 4 + 8) >> sy) / unit)
+    unit_col := min(self.lr_cols[p] - 1, ((col * 4) >> sx) / unit)
+    self.plane_end_x = round2(self.f.upscaled_width, sx) - 1
+    self.plane_end_y = round2(self.f.height, sy) - 1
+    x := (col * 4) >> sx
+    y := (row * 4) >> sy
+    w := min(4 >> sx, self.plane_end_x - x + 1)
+    h := min(4 >> sy, self.plane_end_y - y + 1)
+    u := unit_row * self.lr_cols[p] + unit_col
+    rt := self.lr_t[p][u]
+    if rt == RESTORE_WIENER
+        self.wiener(cdef, mut out, p, u, x, y, w, h)
+    elif rt == RESTORE_SGRPROJ
+        self.self_guided(cdef, mut out, p, u, x, y, w, h)
+
+# The get source sample process (7.17.6).
+fn Dec.lr_src(self, cdef List[int], p int, x0 int, y0 int) int
+    x := max(0, min(self.plane_end_x, x0))
+    mut y := max(0, min(self.plane_end_y, y0))
+    if y < self.stripe_start
+        y = max(self.stripe_start - 2, y)
+        return self.cur[self.px_at(p, x, y)]
+    if y > self.stripe_end
+        y = min(self.stripe_end + 2, y)
+        return self.cur[self.px_at(p, x, y)]
+    cdef[self.px_at(p, x, y)]
+
+# The Wiener filter process (7.17.4), with the rounding of 7.11.3.2 (isCompound 0).
+fn Dec.wiener(self, cdef List[int], mut out List[int], p int, u int, x int, y int, w int, h int)
+    bd := self.bit_depth
+    round0 := if bd == 12 then 5 else 3
+    round1 := if bd == 12 then 9 else 11
+    taps := self.lr_w[p].slice(u * 6, u * 6 + 6)
+    vf := wiener_taps(taps[0], taps[1], taps[2])
+    hf := wiener_taps(taps[3], taps[4], taps[5])
+    offset := 1 << (bd + 7 - round0 - 1)
+    limit := (1 << (bd + 1 + 7 - round0)) - 1
+    mut mid := zeros((h + 6) * w)
+    for r in 0..(h + 6)
+        for c in 0..w
+            mut s := 0
+            for t in 0..7
+                s += hf[t] * self.lr_src(cdef, p, x + c + t - 3, y + r - 3)
+            mid[r * w + c] = clip3(0 - offset, limit - offset, round2(s, round0))
+    pmax := (1 << bd) - 1
+    for r in 0..h
+        for c in 0..w
+            mut s := 0
+            for t in 0..7
+                s += vf[t] * mid[(r + t) * w + c]
+            out[self.px_at(p, x + c, y + r)] = clip3(0, pmax, round2(s, round1))
+
+# The Wiener coefficient process (7.17.5).
+fn wiener_taps(a int, b int, c int) List[int]
+    [a, b, c, 128 - 2 * (a + b + c), c, b, a]
+
+# The self guided filter process (7.17.2).
+fn Dec.self_guided(
+    self,
+    cdef List[int],
+    mut out List[int],
+    p int,
+    u int,
+    x int,
+    y int,
+    w int,
+    h int,
+)
+    set := self.lr_set[p][u]
+    flt0 := self.box_filter(cdef, p, x, y, w, h, set, 0)
+    flt1 := self.box_filter(cdef, p, x, y, w, h, set, 1)
+    w0 := self.lr_x[p][u * 2]
+    w1 := self.lr_x[p][u * 2 + 1]
+    w2 := (1 << SGRPROJ_PRJ_BITS) - w0 - w1
+    r0 := self.t.sgr_params[set * 4]
+    r1 := self.t.sgr_params[set * 4 + 2]
+    pmax := (1 << self.bit_depth) - 1
+    for i in 0..h
+        for j in 0..w
+            at := self.px_at(p, x + j, y + i)
+            uu := cdef[at] << SGRPROJ_RST_BITS
+            mut v := w1 * uu
+            v += if r0 != 0 then w0 * flt0[i * w + j] else w0 * uu
+            v += if r1 != 0 then w2 * flt1[i * w + j] else w2 * uu
+            out[at] = clip3(0, pmax, round2(v, SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS))
+
+# The box filter process (7.17.3): F, w x h, or nothing when the radius is 0.
+fn Dec.box_filter(
+    self,
+    cdef List[int],
+    p int,
+    x int,
+    y int,
+    w int,
+    h int,
+    set int,
+    pass int,
+) List[int]
+    r := self.t.sgr_params[set * 4 + pass * 2]
+    if r == 0
+        return List[int]()
+    eps := self.t.sgr_params[set * 4 + pass * 2 + 1]
+    bd := self.bit_depth - 8
+    n := (2 * r + 1) * (2 * r + 1)
+    n2e := n * n * eps
+    s := ((1 << SGRPROJ_MTABLE_BITS) + n2e / 2) / n2e
+    one_over_n := ((1 << SGRPROJ_RECIP_BITS) + n / 2) / n
+    aw := w + 2
+    mut a_arr := zeros((h + 2) * aw)
+    mut b_arr := zeros((h + 2) * aw)
+    for i in 0..(h + 2)
+        for j in 0..aw
+            mut a := 0
+            mut b := 0
+            for dy in 0..(2 * r + 1)
+                for dx in 0..(2 * r + 1)
+                    c := self.lr_src(cdef, p, x + j - 1 + dx - r, y + i - 1 + dy - r)
+                    a += c * c
+                    b += c
+            a = round2(a, 2 * bd)
+            d := round2(b, bd)
+            pp := max(0, a * n - d * d)
+            z := round2(pp * s, SGRPROJ_MTABLE_BITS)
+            a2 := if z
+                >= 255 then 256 elif z
+                == 0 then 1 else ((z << SGRPROJ_SGR_BITS) + z / 2) / (z + 1)
+            b2 := ((1 << SGRPROJ_SGR_BITS) - a2) * b * one_over_n
+            a_arr[i * aw + j] = a2
+            b_arr[i * aw + j] = round2(b2, SGRPROJ_RECIP_BITS)
+    mut f := zeros(w * h)
+    for i in 0..h
+        shift := if pass == 0 and (i & 1) == 1 then 4 else 5
+        for j in 0..w
+            mut a := 0
+            mut b := 0
+            for dy in 0..3
+                for dx in 0..3
+                    mut weight := 0
+                    if pass == 0
+                        if ((i + dy - 1) & 1) == 1
+                            weight = if dx == 1 then 6 else 5
+                    else
+                        weight = if dx == 1 or dy == 1 then 4 else 3
+                    k := (i + dy) * aw + j + dx
+                    a += weight * a_arr[k]
+                    b += weight * b_arr[k]
+            v := a * cdef[self.px_at(p, x + j, y + i)] + b
+            f[i * w + j] = round2(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS)
+    f

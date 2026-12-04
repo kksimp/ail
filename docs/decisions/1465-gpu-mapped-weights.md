@@ -1,6 +1,6 @@
 # 1465. GPU weights from a mapped file with no `bytes` copies (std.gpu.54)
 
-- **Status:** Accepted (experimental in 0.3)
+- **Status:** Accepted (experimental in 0.3); amended 2026-12-03
 - **Date:** 2026-12-02
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); asked for by ail-llm (kksimp/ail#2119)
 - **Topic:** 13 — GPU
@@ -42,6 +42,18 @@ and rereads them instead of swapping them.
   file's pages needs one product job a part, which costs dispatches in every token; that is a separate measurement.
 - A buffer over a view is read-only for kernels, and `fs.unmap` of its view before the buffer is released makes a later
   kernel read fault.
+
+## Amendment (2026-12-03): stacked MLX matrices as mapped parts
+
+Issue 2145: the 7B MLX file was still copied whole, as its stacked matrices are most of it.
+`token.upload_qmat_parts_at(dev, view, cols, parts)` keeps each part of a stacked MLX matrix in its own three `map_range`
+buffers (`QMat.mparts`, `MBuf`). The decoder (float modes only) and the `Prefiller` run one product a part, each writing its
+rows at the part's offset in the output (`gemm_f_job_shape` and `gemv_t_job` take an output stride and base); every part but
+the last is a multiple of 64 rows, so a part starts on a whole tile. A layer then costs two more product dispatches a token
+(q, k, v and gate, up), against no copy of the matrices; `upload_qmat_at` stays for callers that prefer one job a matrix.
+tests/cases/std_gpu_map.ail checks the parts' bytes, and tests/cases/std_gpu_token.ail that a decoder and prefiller with
+parts give the joined matrices' logits and tokens. The runner chooses the form; the 7B load and decode with parts are
+measured on ail-llm's side.
 
 ## Rejected alternatives
 

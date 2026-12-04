@@ -1,0 +1,64 @@
+# std.sched.1-6: a split learns from reported times. The times are made up, so the result does not depend on the machine.
+
+## Nanoseconds a row of unit `i`: `beside` when two units have rows, else `alone`.
+fn fake(rows List[int], beside List[float], alone List[float]) List[int]
+    mut busy := 0
+    for r in rows
+        if r > 0
+            busy += 1
+    mut ns := List[int]()
+    for i in 0..rows.len()
+        c := if busy > 1 then beside[i] else alone[i]
+        ns.push((rows[i].to_float() * c).to_int())
+    ns
+
+fn drive(s sched.Split, runs int, beside List[float], alone List[float])
+    for _ in 0..runs
+        rows := s.plan(4096, 32)
+        s.done(rows, fake(rows, beside, alone))
+
+fn show(s sched.Split)
+    sh := s.shares()
+    print("placement {s.placement()} shares {sh[0]:.2} {sh[1]:.2}")
+
+fn main()
+    us := sched.units()
+    print(us[0].name)
+    print(us[0].lanes >= 1)
+    gpu := sched.unit("gpu", sched.Kind.Gpu, 1, sched.Domain.Shared)
+    cpu := us[0]
+
+    # Declared 3 to 1; the GPU is 3 times the CPU's rate beside it, and a split beats either alone.
+    s := sched.split([gpu, cpu], [3.0, 1.0])
+    first := s.plan(4096, 32)
+    print("{first[0]} {first[1]}")
+    s.done(first, fake(first, [1.0, 3.0], [0.8, 2.0]))
+    drive(s, 3000, [1.0, 3.0], [0.8, 2.0])
+    show(s)
+    print("{s.cost(0, true):.2} {s.cost(1, true):.2} {s.cost(0, false):.2} {s.cost(1, false):.2}")
+
+    # Another program takes the GPU: the split drifts, the others are probed again and the CPU alone wins.
+    drive(s, 6000, [6.0, 3.0], [5.0, 1.5])
+    show(s)
+
+    # The bus is the limit: beside each other both slow down, and the GPU alone wins.
+    b := sched.split([gpu, cpu], [3.0, 1.0])
+    drive(b, 3000, [1.2, 4.0], [0.8, 2.0])
+    show(b)
+    rows := b.plan(4096, 32)
+    print("{rows[0]} {rows[1]}")
+    b.done(rows, fake(rows, [1.2, 4.0], [0.8, 2.0]))
+
+    # Declared for the GPU only, with no probe budget: the rows stay there.
+    g := sched.split([gpu, cpu], [1.0, 0.0])
+    g.tune(0.0, 0.05)
+    drive(g, 500, [1.0, 3.0], [0.8, 2.0])
+    print("placement {g.placement()} runs {g.runs()}")
+
+    # No time recorded (as under --deterministic): the declared shares stay.
+    d := sched.split([gpu, cpu], [1.0, 1.0])
+    for _ in 0..100
+        r := d.plan(1000, 8)
+        d.done(r, [0, 0])
+    r := d.plan(1000, 8)
+    print("{r[0]} {r[1]} {d.cost(0, true)}")

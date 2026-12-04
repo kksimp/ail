@@ -161,7 +161,7 @@ fn main() !
 The called function must be a declared function or associated function,
 and no argument is passed `mut` (`conc.share.1`). If the task's function
 returns `T ! E`, `wait()` returns `T ! E | Trapped`: the task's own failure
-passes through. `Trapped` is a prelude error type,
+passes through, and a trap in it is `Trapped` as in any task (ADR 1473). `Trapped` is a prelude error type,
 `error struct Trapped { rule str, message str }`, where `message` starts
 with the trap's `LINE:COL`. *(ADR 0187)*
 
@@ -199,8 +199,8 @@ return nothing. The errors are named: `TaskGroup[!T]` is an error.
 `wait_all()` returns `List[T] ! E | Trapped` (`! E | Trapped`), and its
 failure is that of the first task, in the order added, that failed or
 trapped; the tasks added after that one are cancelled (`conc.cancel.1`) and
-still waited. A trap in a task of such a group ends the program, as
-`t.wait()` of a task with errors of its own does. *(ADR 1209)* When the block
+still waited. A trap in a task of such a group is its failure `Trapped`.
+*(ADR 1209, ADR 1473)* When the block
 that holds the group ends, it waits for the tasks not yet waited; if one of
 them trapped, that trap ends the owner's task too, since nothing else would
 report it; if one failed and `wait_all` never reported it, the error ends the
@@ -243,6 +243,45 @@ fn main() !
         g.add(spawn parse(n))
     xs := g.wait_all() else err
         print("failed: {err}")
+        List[int]()
+    print(xs.len())
+```
+
+A trap in a task that can fail is contained as in any task: `wait()` and
+`wait_all()` fail with `Trapped`, `?` passes it on, and the other tasks and
+the program go on. *(ADR 1473)*
+
+```ail rules=conc.task.6,conc.task.8
+error struct BadInput "bad input {n}"
+    n int
+
+fn pick(n int) int ! BadInput
+    if n < 0
+        return BadInput(n: n)
+    xs := [10, 20, 30]
+    xs[n]
+
+fn relay(n int) int ! BadInput | Trapped
+    t := spawn pick(n)
+    t.wait()?
+
+fn main()
+    t := spawn pick(7)
+    v := t.wait() else err
+        match err
+            BadInput => print("bad input")
+            Trapped => print("trapped: {err.rule}")   # type.coll.4
+        0
+    print(v)
+    r := relay(9) else err
+        print("relay failed: {err}")
+        0
+    print(r)
+    g := TaskGroup[int ! BadInput]()
+    g.add(spawn pick(0))
+    g.add(spawn pick(5))
+    xs := g.wait_all() else err
+        print("group failed: {err}")
         List[int]()
     print(xs.len())
 ```
@@ -927,12 +966,12 @@ others at a lower one. Only the time of a region changes: results, traps and eff
 `conc.par.1`. *(ADR 1327, amended)*
 
 
-**conc.par.24** — A block of 232 to 8192 bytes (a list of 30 to 1000 numbers, a task record) a
+**conc.par.24** — A block of 232 to 14336 bytes (a list of 30 to 1,790 numbers, a task record) a
 task allocates comes from the running thread's own cache, as a small block does (ADR 0943),
 and no lock is taken once a refill has put blocks in it; a refill takes up to 16 KiB of such blocks
-at a time. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
+at a time, and at least four free blocks or a whole new span of the larger sizes. On macOS with performance and efficiency cores, and with `AIL_THREADS` unset, the pool
 is as large as the performance cores, and its workers ask for the interactive quality of service.
-This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348)*
+This changes how long a region takes and nothing else (`conc.par.1`). *(ADR 1348, ADR 1488)*
 
 ```ail rules=conc.par.24
 fn row(i int, n int) float

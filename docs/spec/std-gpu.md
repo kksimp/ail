@@ -76,7 +76,9 @@ fn main() ! gpu.GpuError
 
 **std.gpu.8** — `gpu.vec([f(..) par for r in 0..n])` is a `gpu.Vec`, a list of `float` that may stay on the GPU. Offloaded
 under `--accel` as in std.gpu.6, the dispatch joins the thread's open command buffer and returns at once with no wait,
-so a pass of many kernels commits once; elsewhere the vector holds the list, so one program runs on every host. A kernel
+so a pass of many kernels commits once. A comprehension whose result is a vector, or that reads one with `v.as_list()`, is
+offloaded whatever its length (the minimum of std.gpu.6 does not apply), so a short step does not cut a chain of
+vectors in two; elsewhere the vector holds the list, so one program runs on every host. A kernel
 call takes a vector as `v.as_list()` and binds its buffer without a copy (the dispatches run in program order); when
 that call is not offloaded the vector's numbers are read first. `v.to_list()`, `v.get(i)` and `gpu.flush()` commit and
 wait; `v.len()` does not. `v.free()` gives the device buffer back. `v.as_list()` traps on a vector that is still on the
@@ -175,7 +177,7 @@ fn main() ! gpu.GpuError
 `[f(a, b, r) par for r in 0..n]` on macOS, where `f` returns a `float` or an `int` and its
 body is in the subset of the MSL emitter (`compiler/msl`), may run on the GPU as one
 kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit integer buffers (an `int` result is a list of 64-bit integers, equal to the CPU's except where the CPU would trap), `bytes` (read with `u8`, `u16_le`, `u32_le`, `i32_le` or `i64_le`) are copied once and
-kept (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
+kept, except that a whole `fs.map` or `fs.map_shared` view is bound over the file's own pages with no copy, as `Device.map_range` does (std.gpu.54) (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
 constants, and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
 from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and denormal handling, and an `int` computation that would trap on
 the CPU (overflow, division by zero) is not trapped. The loop is offloaded only when `n`
@@ -600,7 +602,8 @@ products in the stream form (std.gpu.52); there, with Metal, a token is one comm
 buffer, and after committing it `step` encodes the next token's buffer while the device runs (`token.STEP_AHEAD`, the same bits;
 the next call with the same options writes its inputs and commits that buffer at once). `Device.prepare(chunks, opts)` encodes
 chunks without committing them (a `Prepared`), `Device.commit_prepared(p)` commits them and `Device.wait_prepared(p, opts)` waits
-as `run_chunks_with` does. `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
+as `run_chunks_with` does; after it `Device.prepared_ns(p)` is their device time in nanoseconds, the last buffer's end minus
+the first's start (0 when the device reports none). `Decoder.step_with(x, pos, opts)` takes the options of `token.STEP_*` and `gpu.ENC_*`,
 0 for two layers a chunk waited as before, and every option but `ENC_NO_BARRIER` gives the bits of every other. On the M2 a
 token of 28 layers took 33.0 ms in chunks of 12 to 24 dispatches and 38.5 ms in one buffer, one digit, the same bits; with half
 activations 14.43 ms in chunks of two layers, 13.90 ms with big chunks and the spin, 12.98 ms with the one-job attention, and
@@ -620,7 +623,16 @@ its logits are reduced to each token's first largest (`argmax_part_f32`), and `a
 the slices, so no logits of the whole vocabulary are held and the head weights are read once a batch, not once a token. The
 tokens are those of one-token heads (the first largest of the same logits). `Job.offs` binds a job's buffers at byte offsets
 (multiples of 256), which the slices use for their scales.
-*(ADR 1438)*
+`Prefiller.run_tree(xs, pos0, parents)` checks a tree of tokens in one pass: `parents[i]` is the batch index of token `i`'s
+parent, below `i`, or -1 for a child of the token at `pos0 - 1` (else a trap). Token `i` is at position `pos0` plus its depth in
+the tree (its RoPE angle), its keys and values go to cache slot `pos0 + i`, and it attends to the positions below `pos0` and the
+slots of its ancestors and itself only (`attn_tree_tok`); it returns the chosen token after each token. `Prefiller.tree_ok(pos0,
+ntok)` says whether a batch can take the one-job attention of std.gpu.55, which a tree pass needs (else a trap).
+`Prefiller.keep(pos0, path)` then moves the keys and values of the accepted branch (batch indices going up, each the parent of
+the next, `path[k] >= k`) to slots `pos0 ..` (`kv_pick`, through buffers of its own), so the caches hold the branch as a run of
+`step`s would; a path already in place costs nothing. A tree token's numbers are those of its branch run as a chain within the
+float mode's error (the attention's sums are in another order). tests/cases/std_gpu_token.ail checks a tree's tokens against its
+branches as chains, and a step after `keep` against the step after the chain. *(ADR 1438, ADR 1487)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
@@ -723,13 +735,18 @@ copied the same way, and `buf.put_range(at, data, off, n)` copies them into `buf
 copy past the end of `buf` traps. `dev.map_range(view, off, n)` is a buffer over the same bytes: where `view` is a whole
 `fs.map` or `fs.map_shared` view (std.fs.36, std.fs.56), the device is Metal and `off` is a multiple of 16, it is the
 file's own pages (`newBufferWithBytesNoCopy` over the whole pages around the range), with no copy, and a kernel sees the
-range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range`. Such a buffer is
+range's first byte as the buffer's start (a job's offsets add to it); anything else is `upload_range` (with `AIL_GPU_MAP_REPORT=1` a line on stderr says which ranges were mapped and why the
+others were copied, and one says each stacked matrix copied). Such a buffer is
 read-only for kernels, and the view must outlive it. In `std.gpu.token`, a `Span` is a range of a mapped file (`off`,
 `len`); `token.upload_qmat_at(dev, view, cols, parts)` takes `QSpan`s (`rows`, `w`, `sc`, `bi` as spans, a `bias`) and
 `token.upload_kmat_at(dev, view, cols, parts)` takes `KSpan`s (`fmt`, `rows`, `w`, `bias`), and both make the `QMat` of
 `upload_qmat` and `upload_kmat`. A matrix of one MLX part is three `map_range` buffers; the parts of a stacked MLX matrix
 (q, k and v; gate and up) are copied once from the file into one buffer. K-quant parts are `map_range` buffers, one a
 part, except that adjacent parts of one format that are adjacent in the file share one range and one job.
+`token.upload_qmat_parts_at(dev, view, cols, parts)` keeps a stacked MLX matrix's parts apart: each part is its own three
+`map_range` buffers (`QMat.mparts`, `MBuf`s of `rows`, `w`, `sc`, `bi`), and the decoder and prefiller run one product a
+part, each writing its rows at the part's offset in the output; every part but the last has a multiple of 64 rows (else a
+trap), and one part is `upload_qmat_at`. The decoder takes this form only in the float modes with groups of a multiple of 32 (else a trap).
 tests/cases/std_gpu_map.ail checks the bytes, a kernel over a mapped range that does not start on a page, and the matrices
 against `upload_qmat` and `upload_kmat`. *(ADR 1465)*
 
@@ -756,21 +773,32 @@ fn main() ! gpu.GpuError
     print(m.rows)
 ```
 
-**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw)` (`bt` 8, 32 or
-64 tokens a tile; any other traps) and `quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, bt,
+**std.gpu.55** — *(experimental)* The float batched product of prefill. `quant.gemm_f_pipeline(dev, bt, halfw, halfx)` (`bt` 8,
+16, 32 or 64 tokens a tile; any other traps) and `quant.gemm_f_job(p, w, sc, bi, x, bias, out, rows, cols, ntok, group, sfmt, hasb, bt,
 offs)` make `out[t * rows + row]`, the product of `rows` rows of an MLX 4-bit matrix (`cols` columns, `group` a multiple of 32)
 by token `t` of the `ntok` tokens of `x` (f32, token-major), plus `bias[row]` where `hasb`; `offs` are the buffers' byte offsets
 as `Job.offs`. A threadgroup dequantises a tile of 64 rows once into threadgroup memory and multiplies it by `bt` tokens with
-SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision. The sums are in the GPU's order, within
+SIMD-group matrices; with `halfw` the dequantised weights are rounded to half precision, with `halfx` the activations' tile
+too. `quant.gemm_f_pipeline_shape(dev, bt, br, bk, halfw, halfx)` and `gemm_f_job_shape(..., bt, br, offs)` take tiles of `br`
+rows and steps of `bk` columns: 64 x 32 as `gemm_f_pipeline`, or 32 x 128 (`cols` a multiple of 128) for 8 or 16 tokens; any
+other shape traps. `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
+batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
+unpacked once for the batch, with no threadgroup memory. The sums are in the GPU's order, within
 `1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
-group a multiple of 32) a `Prefiller` runs its products this way: a tile of 8 for batches of up to 8 tokens, else 32, the
-weights in half precision with half-precision activations; the head of a batch in slices of rows into the logits' buffer. With
+group a multiple of 32) a `Prefiller` runs its products this way: `gemv_t` for batches of 1 or 2 tokens, a tile of 8 (32 x 128
+where the columns allow) for batches of up to 8, of 16 up to 16, else 32, the weights in half precision with half-precision
+activations; a batch of up to 8 tokens takes the decode step's larger command buffers, the last waited by spinning (std.gpu.50); the head of a batch in slices of rows into the logits' buffer. With
 half-precision activations, positions below 2048 and `hd / 4` at most 32 and dividing 512, its attention is one job, a
 threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`). The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
-precisions, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both float modes, and
-`tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
-*(ADR 1468)*
+precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
+float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
+`quant.gemm_k_pipeline(dev, fmt, bt, halfw)` and `quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, hasb, bt, ostride,
+obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
+256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
+matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one).
+tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
+weights. *(ADR 1468, ADR 1476, ADR 1477)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
@@ -787,7 +815,7 @@ fn main() ! gpu.GpuError
     x := dev.buffer(4 * 2 * 32)?
     x.write_f32([1.0 for _ in 0..64])
     out := dev.buffer(4 * 2 * 16)?
-    p := quant.gemm_f_pipeline(dev, 8, false)?
+    p := quant.gemm_f_pipeline(dev, 8, false, false)?
     dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
     print(out.read_f32(32)[0])
 ```

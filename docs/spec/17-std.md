@@ -97,6 +97,7 @@ server of `std.net` (`std.net.46` to `std.net.49`) are experimental too, and una
 | `stats` | mean, median, stdev, percentile, histogram | [std-stats.md](std-stats.md) |
 | `throttle` | token bucket, sliding-window limiter, paced channels | [std-throttle.md](std-throttle.md) |
 | `pick` | run the fastest of several equal forms, timed per site | [std-pick.md](std-pick.md) |
+| `sched` | the machine's compute units and a learned split of a site's rows between them (experimental) | [std-sched.md](std-sched.md) |
 | `font` | read fonts (TrueType, OpenType metrics, collections, WOFF 1): cmap, advances, kerning, names, variable axes | [std-font.md](std-font.md) |
 | `bitset`, `bloom` | dense bit sets, Bloom filters | [std-bitset.md](std-bitset.md), [std-bloom.md](std-bloom.md) |
 | `encoding` | WHATWG text encodings: decode and encode Shift_JIS, GBK, Big5, EUC-JP, EUC-KR, ISO-8859-x, windows-125x, UTF-16; streaming decoder | [std-encoding.md](std-encoding.md) |

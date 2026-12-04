@@ -43,4 +43,15 @@ if [ "$(nproc)" -ge 4 ]; then
 fi
 sp1=$(AIL_SPARE_THREADS=1 timeout 60 "$tmp/spare") || { echo "par-cores: spare pool of one stalled"; bad=1; }
 case "$sp1" in *"spare 1"*"nested true"*) ;; *) echo "par-cores: spare 1 got: $sp1"; bad=1 ;; esac
+# A split loop's region (conc.par.20) is run by workers only: after a wide block, a narrow one must not wait
+# for efficiency workers that take nothing (#2204). 96 runs, 16 at a time; before the fix about 2% hung.
+./ail build tests/native/run/par_split_trap.ail -o "$tmp/split"
+for _ in 1 2 3 4 5 6; do
+  for _ in $(seq 16); do
+    (rc=0; AIL_CPU_SYSFS=tools/par-cores/hybrid22 AIL_PAR_WIDE=1 timeout 30 "$tmp/split" >/dev/null 2>&1 || rc=$?; echo "$rc" >>"$tmp/split.rc") &
+  done
+  wait
+done
+hung=$(grep -c '^124$' "$tmp/split.rc" || true)
+if [ "$hung" != 0 ]; then echo "par-cores: split loop hung in $hung of 96 runs"; bad=1; fi
 if [ $bad = 0 ]; then echo "par-cores: GREEN"; else echo "par-cores: RED"; exit 1; fi

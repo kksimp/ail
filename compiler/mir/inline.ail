@@ -74,27 +74,16 @@ pub fn inline_module(mut out Module)
             vf := vec_loops(slice_views(f))
             xf := interchange(vf)
             mut loop_notes := List[RkNote]()
-            sized := known_lists(mark_nonneg(unroll_loops(xf)))
-            f = forwarded(hoist_headers(fill_loops(
+            # Field loads a loop repeats move out first, so a list field of a parameter is fixed for the guards (native.bce.20).
+            sized := hoist_loads(known_lists(mark_nonneg(unroll_loops(xf))))
+            f = forwarded(split_gets(hoist_headers(fill_loops(
                 kept_lengths(
                     iv_sums(bce_noting(sized, reserve, grow_only, want, mut loop_notes)),
                     reserve and grow_only,
                 ),
                 fills and not opt_off("fill"),
-            )))
+            ))))
             f = late_checks(f)
-            if want
-                lines := rk_explain(
-                    orig.name,
-                    orig,
-                    xf,
-                    f,
-                    loop_notes,
-                    out.sites,
-                    out.files,
-                    out.funcs,
-                )
-                out.notes.extend(lines)
             if not opt_off("fold")
                 fold_addresses(mut f)
             lane_fuse(mut f)
@@ -103,6 +92,19 @@ pub fn inline_module(mut out Module)
             if not opt_off("slp")
                 slp_pairs(mut f)
             promote_elements(mut f)
+            if want
+                lines := rk_explain(
+                    orig.name,
+                    orig,
+                    xf,
+                    sized,
+                    f,
+                    loop_notes,
+                    out.sites,
+                    out.files,
+                    out.funcs,
+                )
+                out.notes.extend(lines)
         if not opt_off("fold")
             fold_prim_addresses(mut f)
         out.funcs[k] = f
@@ -287,6 +289,9 @@ fn inlinable_upto(f Func, allocs bool, limit int) bool
         n += blk.insts.len()
         for i in blk.insts
             if i.op == "call" and allocs and i.name == "rt.obj_new"
+                continue
+            # The failed range test of a binary read notes the length for its trap message (type.bytes.15).
+            if i.op == "call" and i.name == "rt.note_len"
                 continue
             if i.op == "call"
                 or i.op == "icall"

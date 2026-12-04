@@ -6,7 +6,12 @@
 ## block's end, an access to a freed block and a second `free` trap. Memory
 ## that didn't come from `std.mem` isn't in the table and isn't checked.
 ## The table is its own mapping (global slot `MEM_TAB`): a count, a capacity,
-## then three words per block, its start, its end and 1 while it is live.
+## the quarantine ring and how many blocks entered it, then three words per
+## block, its start, its end and 1 while it is live.
+## A freed block's addresses stay reserved while it is among the last
+## `MEMTAB_QUARANTINE` blocks freed (its pages go back to the system), so no
+## other mapping can take them while its entry says freed. The oldest leaves
+## the table when its addresses are returned (#2095).
 ## The entries are sorted by start, and no two overlap with their 16-byte
 ## headers (`memtab_add` drops what a new block overlaps), so an address is at
 ## most one entry's `[start, end]`, found by binary search: a check costs
@@ -15,6 +20,8 @@
 
 # Global slot 44 (integrator item 261).
 MEM_TAB := 44
+# How many freed blocks keep their addresses reserved (unsafe.ptr.6).
+MEMTAB_QUARANTINE := 1024
 
 ## The index of the last entry of `t` (`n` entries) whose start is at most `a`, or -1.
 fn memtab_find(t int, n int, a int) int
@@ -22,7 +29,7 @@ fn memtab_find(t int, n int, a int) int
     mut hi := n
     while lo < hi
         mid := (lo + hi) / 2
-        if load64(t + 16 + 24 * mid) <= a
+        if load64(t + 32 + 24 * mid) <= a
             lo = mid + 1
         else
             hi = mid
@@ -39,27 +46,27 @@ fn memtab_add(p int, bytes int)
     # The entries that overlap `[p - 16, p + bytes)` with their headers are a run around the place of `p`: from the
     # last one starting at or below `p` (or the first after it), while they start before `p + bytes + 16`.
     mut i := memtab_find(t, n, p)
-    if i < 0 or load64(t + 16 + 24 * i + 8) <= p - 16
+    if i < 0 or load64(t + 32 + 24 * i + 8) <= p - 16
         i += 1
     mut j := i
-    while j < n and load64(t + 16 + 24 * j) - 16 < p + bytes
+    while j < n and load64(t + 32 + 24 * j) - 16 < p + bytes
         j += 1
     # Entries `i .. j` go; the new one takes their place.
     if j > i
-        copy_bytes(t + 16 + 24 * (i + 1), t + 16 + 24 * j, 24 * (n - j))
+        copy_bytes(t + 32 + 24 * (i + 1), t + 32 + 24 * j, 24 * (n - j))
         n = n - (j - i) + 1
     else
         if n == load64(t + 8)
             t = memtab_grow(t, 2 * n)
         mut k := n
         while k > i
-            e := t + 16 + 24 * k
+            e := t + 32 + 24 * k
             store64(e, load64(e - 24))
             store64(e + 8, load64(e - 16))
             store64(e + 16, load64(e - 8))
             k -= 1
         n += 1
-    e := t + 16 + 24 * i
+    e := t + 32 + 24 * i
     store64(e, p)
     store64(e + 8, p + bytes)
     store64(e + 16, 1)
@@ -67,13 +74,16 @@ fn memtab_add(p int, bytes int)
 
 ## A table with room for `cap` blocks holding the entries of `old` (0 for none).
 fn memtab_grow(old int, cap int) int
-    base := heap_reserve(16 + 24 * cap)
+    base := heap_reserve(32 + 24 * cap)
     if base < 0
         fail(1, 0, 0)
     n := if old == 0 then 0 else load64(old)
-    copy_bytes(base + 16, old + 16, 24 * n)
+    copy_bytes(base + 32, old + 32, 24 * n)
     store64(base, n)
     store64(base + 8, cap)
+    if old != 0
+        store64(base + 16, load64(old + 16))
+        store64(base + 24, load64(old + 24))
     store64(global(MEM_TAB), base)
     base
 
@@ -87,7 +97,7 @@ fn memtab_check(a int, w int) int
     i := memtab_find(t, load64(t), a)
     if i < 0
         return 0
-    e := t + 16 + 24 * i
+    e := t + 32 + 24 * i
     hi := load64(e + 8)
     if load64(e + 16) != 0
         if a < hi
@@ -104,13 +114,68 @@ fn memtab_free(p int) int
     i := memtab_find(t, load64(t), p)
     if i < 0
         return 1
-    e := t + 16 + 24 * i
+    e := t + 32 + 24 * i
     if load64(e) != p
         return 1
     if load64(e + 16) != 0
         store64(e + 16, 0)
         return 0
     2
+
+## Remove the entry of the block that starts at `p`, if there is one: its
+## addresses go back to the system and nothing of the program points there.
+fn memtab_remove(p int)
+    t := load64(global(MEM_TAB))
+    if t == 0
+        return
+    n := load64(t)
+    i := memtab_find(t, n, p)
+    if i < 0 or load64(t + 32 + 24 * i) != p
+        return
+    copy_bytes(t + 32 + 24 * i, t + 32 + 24 * (i + 1), 24 * (n - i - 1))
+    store64(t, n - 1)
+
+## After `mem.free(p)` marked a block of the program's own freed: its pages go
+## back to the system, but its addresses stay reserved, so an access through a
+## stale pointer still meets the freed entry (unsafe.ptr.6). The block that was
+## freed `MEMTAB_QUARANTINE` frees ago is unmapped and leaves the table, so no
+## entry is left for addresses the system can hand out again (#2095).
+## Windows keeps a freed block until the process ends (`mem_free`).
+fn memtab_quarantine(p int)
+    tg := target()
+    if tg == 3
+        return
+    base := p - 16
+    size := load64(base)
+    # mmap(base, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE)
+    k := if tg == 0 then 9 else if tg == 1 then 222 else 197
+    flags := if tg == 2 then 4178 else 16434
+    syscall(k, base, size, 0, flags, -1, 0)
+    t := load64(global(MEM_TAB))
+    mut ring := load64(t + 16)
+    if ring == 0
+        ring = heap_reserve(16 * MEMTAB_QUARANTINE)
+        if ring < 0
+            fail(1, 0, 0)
+        store64(t + 16, ring)
+    c := load64(t + 24)
+    slot := ring + 16 * (c % MEMTAB_QUARANTINE)
+    if c >= MEMTAB_QUARANTINE
+        old := load64(slot)
+        memtab_remove(old + 16)
+        unmap := if tg == 0 then 11 else if tg == 1 then 215 else 73
+        syscall(unmap, old, load64(slot + 8), 0, 0, 0, 0)
+    store64(slot, base)
+    store64(slot + 8, size)
+    store64(t + 24, c + 1)
+
+## `mem.free(p)` once `memtab_free` gave `st`: a block of the program's own (0)
+## goes to the quarantine, any other pointer to `mem_free`.
+fn mem_release(p int, st int)
+    if st == 0
+        memtab_quarantine(p)
+    else
+        mem_free(p)
 
 fn memtab_oob_msg(a int, w int) int
     sb_reset()
