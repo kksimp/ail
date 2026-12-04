@@ -61,6 +61,9 @@ struct Em
     ## What `return v` is: `out` stores the kernel's result, `fn` returns from a called function, "" is not allowed.
     ret_mode str
     ret_ty str
+    ## A kernel that writes an existing vector in place (`v.put(at, ..)`, std.gpu.57): "" for none, else "-" or the
+    ## parameter that reads that same vector, which a thread may read only at its own index.
+    into str
 
 ## The AIL type as written, `List[float]`.
 fn type_text(t ast.TypeRef) str
@@ -229,6 +232,8 @@ fn Em.index_expr(mut self, recv ast.Expr, idx ast.Expr) Ex
     i := self.expr(idx)
     if not is_int(i.ty)
         return self.reject("an index that is not an integer")
+    if name == self.into and i.text != self.var
+        return self.reject("a read of `{name}`, the vector written in place, at an index other than `{self.var}`")
     self.ins.add(name)
     Ex(text: "{name}[{i.text}]", ty: elem_of(self.env[name]))
 
@@ -562,6 +567,7 @@ fn new_em(var str, env Map[str, str], structs Map[str, Map[str, str]]) Em
         stack: Set[str](),
         ret_mode: "",
         ret_ty: "",
+        into: "",
     )
 
 ## Builds kernel `name` for `par for var in 0..n` with `body`. `env` maps each name the body may use
@@ -580,6 +586,7 @@ pub fn kernel_fn(
     var str,
     structs List[ast.StructDecl],
     fns Map[str, ast.FnDecl],
+    into str,
 ) Kernel
     mut decls := Map[str, Map[str, str]]()
     for d in structs
@@ -587,7 +594,7 @@ pub fn kernel_fn(
         for fl in d.fields
             fields[fl.name] = type_text(fl.ty)
         decls[d.name] = fields
-    kernel_decls(name, f, var, decls, fns, "")
+    kernel_decls(name, f, var, decls, fns, "", into)
 
 ## `kernel_fn` with the structs given as struct name to field name to AIL type, and the functions the kernel
 ## may call as `prefix` + name to declaration.
@@ -598,6 +605,7 @@ pub fn kernel_decls(
     decls Map[str, Map[str, str]],
     fns Map[str, ast.FnDecl],
     prefix str,
+    into str,
 ) Kernel
     mut env := Map[str, str]()
     for p in f.params
@@ -633,6 +641,7 @@ pub fn kernel_decls(
     em.prefix = prefix
     em.stack.add(f.name)
     em.ret_mode = "out"
+    em.into = into
     em.ret_ty = type_text(ret)
     mut lines := em.block(body[0..body.len() - 1], 0)
     last := body[body.len() - 1]
@@ -642,7 +651,7 @@ pub fn kernel_decls(
             em.outs.add("_out")
             if v.ty != type_text(ret)
                 em.reject("a result of the type `{v.ty}`")
-            lines.push("    _out[{var}] = {v.text};")
+            lines.push("    {em.out_slot()} = {v.text};")
         Return(_, _) =>
             for l in em.stmt(last, 0)
                 lines.push(l)
@@ -679,7 +688,11 @@ fn Em.finish(mut self, name str, var str, lines List[str]) Kernel
         t := msl_type(el)
         k := params.len()
         if self.outs.contains(n)
-            params.push(KParam(name: n, kind: "out", ty: el))
+            params.push(KParam(
+                name: n,
+                kind: if n == "_out" and self.into != "" then "into" else "out",
+                ty: el,
+            ))
             args.push("device {t}* {n} [[buffer({k})]]")
         else
             params.push(KParam(name: n, kind: "in", ty: el))
@@ -696,6 +709,9 @@ fn Em.finish(mut self, name str, var str, lines List[str]) Kernel
         k := params.len()
         params.push(KParam(name: n, kind: "len", ty: "int"))
         args.push("constant long& {n}_len [[buffer({k})]]")
+    if self.into != ""
+        params.push(KParam(name: "_at", kind: "at", ty: "int"))
+        args.push("constant long& _at [[buffer({params.len() - 1})]]")
     k := params.len()
     args.push("constant long& _n [[buffer({k})]]")
     args.push("uint _g [[thread_position_in_grid]]")
@@ -798,6 +814,14 @@ fn stmts_comps(body List[ast.Stmt]) List[str]
                 for l in comps_of(e)
                     if l != ""
                         out.push(l)
+                # `v.put(at, [..])` (std.gpu.57): a kernel writing the vector in place.
+                match e
+                    Method(_, "put", _, pargs) =>
+                        if pargs.len() == 2
+                            for l in comps_of(pargs[1].value)
+                                if l != ""
+                                    out.push("{l} put")
+                    _ => continue
             Return(value, _) =>
                 if e := value
                     for l in comps_of(e)
@@ -828,12 +852,20 @@ fn comp_kernels(f ast.FnDecl, prog ast.Program) List[str]
                 loop_param = c.params[pos].name
             kname := "{f.name}_{c.name}{k}"
             k += 1
-            r := kernel_fn(kname, c, loop_param, prog.structs, fns_of(prog))
+            r := kernel_fn(
+                kname,
+                c,
+                loop_param,
+                prog.structs,
+                fns_of(prog),
+                if parts.len() > 2 then "-" else "",
+            )
             if r.ok
                 out.push("{kname}: offloaded")
                 out.push(r.source)
                 for q in r.params
                     out.push("// arg {q.kind} {q.name} {q.ty}")
+                out.push("// cost {cost_text(cost_of(c, loop_param, fns_of(prog), ""))}")
             else
                 out.push("{kname}: not offloaded: {r.why}")
     out
@@ -856,6 +888,12 @@ pub fn command(args List[str]) int
             print(l)
     0
 
+## Where this thread's result goes: `_out[r]`, or `_out[_at + r]` for a vector written in place.
+fn Em.out_slot(self) str
+    if self.into != ""
+        return "_out[_at + {self.var}]"
+    "_out[{self.var}]"
+
 ## `return v`: the kernel's result stored for this thread, or a called function's value.
 fn Em.return_stmt(mut self, value ast.Expr?, p str) List[str]
     e := value else
@@ -870,7 +908,7 @@ fn Em.return_stmt(mut self, value ast.Expr?, p str) List[str]
         return []
     if self.ret_mode == "out"
         self.outs.add("_out")
-        return ["{p}_out[{self.var}] = {v.text};", "{p}return;"]
+        return ["{p}{self.out_slot()} = {v.text};", "{p}return;"]
     ["{p}return {v.text};"]
 
 ## `if c then a else b` as a value: MSL's `c ? a : b`, each arm one expression of one type (a literal arm takes the
@@ -957,6 +995,8 @@ fn Em.call_expr(mut self, callee ast.Expr, args List[ast.Arg]) Ex
             ln := self.list_of(a.value)
             if ln.is_empty() or self.env[ln] != pt
                 return self.reject("an argument of `{fname}` that is not a `{pt}` by name")
+            if ln == self.into
+                return self.reject("`{ln}`, the vector written in place, passed to `{fname}`")
             self.ins.add(ln)
             self.lens.add(ln)
             parts.push("{ln}, {ln}_len")

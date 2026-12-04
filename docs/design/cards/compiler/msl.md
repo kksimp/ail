@@ -13,9 +13,11 @@ pub struct msl.Kernel  ## A kernel, or why there is none.
     pub params List[msl.KParam]
 pub fn msl.type_name(t ast.TypeRef) str  ## The AIL type as written, `float`, `List[float]`.
 pub fn msl.kernel(name str, var str, body List[ast.Stmt], env Map[str, str]) msl.Kernel  ## Builds kernel `name` for `par for var in 0..n` with `body`. `env` maps each name the body may use
-pub fn msl.kernel_fn(name str, f ast.FnDecl, var str, structs List[ast.StructDecl], fns Map[str, ast.FnDecl]) msl.Kernel [env]  ## Kernel `name` of function `f` run for each value of its parameter `var` (the `r` of
-pub fn msl.kernel_decls(name str, f ast.FnDecl, var str, decls Map[str, Map[str, str]], fns Map[str, ast.FnDecl], prefix str) msl.Kernel [env]  ## `kernel_fn` with the structs given as struct name to field name to AIL type, and the functions the kernel
+pub fn msl.kernel_fn(name str, f ast.FnDecl, var str, structs List[ast.StructDecl], fns Map[str, ast.FnDecl], into str) msl.Kernel [env]  ## Kernel `name` of function `f` run for each value of its parameter `var` (the `r` of
+pub fn msl.kernel_decls(name str, f ast.FnDecl, var str, decls Map[str, Map[str, str]], fns Map[str, ast.FnDecl], prefix str, into str) msl.Kernel [env]  ## `kernel_fn` with the structs given as struct name to field name to AIL type, and the functions the kernel
 pub fn msl.command(args List[str]) int [env fs io]  ## `ail gpu-msl FILE`: the kernel of each top-level `par for` in FILE, or why not (a development
+pub fn msl.cost_of(f ast.FnDecl, var str, fns Map[str, ast.FnDecl], prefix str) ast.Expr  ## The cost of one thread of `f` (its parameter `var` is the thread number), as an expression over `f`'s parameters.
+pub fn msl.cost_text(e ast.Expr) str  ## The cost expression as AIL text (`ail gpu-msl` prints it after a kernel).
 ```
 
-trimmed to fit 2000 tokens (~440); dropped: private items
+trimmed to fit 2000 tokens (~560); dropped: private items
