@@ -77,10 +77,10 @@ self-guided, by stripes). `Picture` has `width`, `height`, `bit_depth`, `mono`, 
 and V unless monochrome), plane `i` being `pw[i]` by `ph[i]` samples, row-major: the decoded frame before film grain. Every tile must end as `exit_symbol` (8.2.4) requires: one bit then zeros,
 at most 14 bits of padding; `av1.Symbols.exit_ok()` checks it and a tile that fails is `BadStream`. `Unsupported`: intra
 block copy, film grain, superres, 4:2:2, a frame split over several tile group OBUs, a frame that loads saved probabilities.
-The tests compare every sample, by per-plane sums and hashes, with FFmpeg's dav1d and libaom decoders on 25 libaom streams:
+The tests compare every sample, by per-plane sums and hashes, with FFmpeg's dav1d and libaom decoders on 26 libaom streams:
 twelve encoded with the loop filters off (4:2:0, 4:4:4, monochrome, 10-bit, odd size, 2x2 tiles, lossless, quantiser
-matrices, 128x128 superblocks with delta q and delta lf, segmentation, low and high quantisers) and nine with them on (each
-filter alone, then all three across the same paths) and four with palette blocks (4:2:0, 10-bit, 4:4:4, monochrome).
+matrices, 128x128 superblocks with delta q and delta lf, segmentation, low and high quantisers) and ten with them on (each
+filter alone, then all three across the same paths, and 128x128 superblocks that reach past the bottom of the frame) and four with palette blocks (4:2:0, 10-bit, 4:4:4, monochrome).
 *(ADR 1433)*
 
 ```ail rules=std.avif.8

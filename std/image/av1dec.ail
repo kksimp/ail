@@ -94,6 +94,8 @@ LV := 36
 # The row stride of the CDEF block buffer and where its filtered rows start (12 rows of 16).
 CDEF_ROWS := 16
 CDEF_OUT := 192
+# The size of one shifted copy of a 4-wide block (cdef_filter): eight rows of four.
+CDEF_SHIFT := 32
 SIG_COEF_CONTEXTS_EOB := 4
 
 SEG_LVL_ALT_Q := 0
@@ -989,8 +991,8 @@ fn new_dec(st av1.Stream) Dec
         left_level: zeros(rows * 3),
         left_dc: zeros(rows * 3),
         decoded: zeros(34 * 34 * 3),
-        cdef_idx: filled(((f.mi_rows >> 4) + 2) * ((f.mi_cols >> 4) + 2), -1),
-        cdef_cols: (f.mi_cols >> 4) + 2,
+        cdef_idx: filled(((f.mi_rows >> 4) + 3) * ((f.mi_cols >> 4) + 3), -1),
+        cdef_cols: (f.mi_cols >> 4) + 3,
         lr_units: [0, 0, 0],
         lr_rows: lr_rows,
         lr_cols: lr_cols,
@@ -3289,11 +3291,62 @@ fn Dec.cdef_filter(
                 src := row0 + (rr - 2) * stride - 2
                 for cc in 0..12
                     blk[rr * CDEF_ROWS + cc] = cur[src + cc].to_i32()
-            cdef_rows8(mut blk, h, bo, pri, sec, pri_adj, sec_adj, pw0, pw1, sw0, sw1)
+            cdef_rows8(
+                mut blk,
+                h,
+                CDEF_ROWS,
+                2 * CDEF_ROWS + 2,
+                bo,
+                pri,
+                sec,
+                pri_adj,
+                sec_adj,
+                pw0,
+                pw1,
+                sw0,
+                sw1,
+            )
             for i in 0..h
                 row := self.px_at(p, x0, y0 + i)
                 for j in 0..8
                     out[row + j] = blk[CDEF_OUT + i * 8 + j].to_int()
+            return
+        if w == 4 and (h & 1) == 0 and pri_adj <= 16 and sec_adj <= 16
+            # Two rows of four per lane value: five copies of the block, each shifted by one tap column
+            # (dx = -2 to 2), four samples a row, so rows i and i + 1 of one copy are eight neighbours.
+            mut bo := List[int]()
+            for t in 0..12
+                if prim[t]
+                    bo.push(dx[t] * CDEF_SHIFT + dy[t] * 4)
+            for t in 0..12
+                if not prim[t]
+                    bo.push(dx[t] * CDEF_SHIFT + dy[t] * 4)
+            row0 := self.px_at(p, x0, y0)
+            for rr in 0..h + 4
+                src := row0 + (rr - 2) * stride
+                for d in 0..5
+                    at := d * CDEF_SHIFT + rr * 4
+                    for cc in 0..4
+                        blk[at + cc] = cur[src + cc + d - 2].to_i32()
+            cdef_rows8(
+                mut blk,
+                h / 2,
+                8,
+                2 * CDEF_SHIFT + 8,
+                bo,
+                pri,
+                sec,
+                pri_adj,
+                sec_adj,
+                pw0,
+                pw1,
+                sw0,
+                sw1,
+            )
+            for i in 0..h
+                row := self.px_at(p, x0, y0 + i)
+                for j in 0..4
+                    out[row + j] = blk[CDEF_OUT + i * 4 + j].to_int()
             return
         for i in 0..h
             row := self.px_at(p, x0, y0 + i)
@@ -3423,13 +3476,16 @@ fn Dec.cdef_filter(
             out[at] = clip3(lo, hi, x + ((8 + sum - neg) >> 4))
 
 # constrain (7.15.3) with its damping adjustment worked out by the caller.
-# The rows of an 8-wide CDEF block on lanes (7.15.2), eight samples at a time: `blk` holds the block with two
-# samples around it (row `i`, column `j` at `(i + 2) * CDEF_ROWS + j + 2`) and gets the filtered rows at
-# `CDEF_OUT + i * 8`. `bo` holds the four primary then eight secondary tap offsets. The same arithmetic as the scalar path: constrain is `clamp(d, -t, t)` with
-# `t = max(0, s - (|d| >> adj))`, the shift a multiply by `2^(16 - adj)` then a shift by 16.
+# CDEF on lanes (7.15.2), eight samples at a time: `n` lane values, the `i`th read at `first + i * step` of `blk`
+# and its taps at the offsets `bo` from there (four primary, then eight secondary), written to `CDEF_OUT + i * 8`.
+# An 8-wide block is one row per value; a 4-wide block two rows (cdef_filter lays out the samples for each). The
+# same arithmetic as the scalar path: constrain is `clamp(d, -t, t)` with `t = max(0, s - (|d| >> adj))`, the
+# shift a multiply by `2^(16 - adj)` then a shift by 16.
 fn cdef_rows8(
     mut blk List[i32],
-    h int,
+    n int,
+    step int,
+    first int,
     bo List[int],
     pri int,
     sec int,
@@ -3451,8 +3507,8 @@ fn cdef_rows8(
     sw0v := lane.I32x8.splat(sw0)
     sw1v := lane.I32x8.splat(sw1)
     mut i := 0
-    while i < h
-        at := (i + 2) * CDEF_ROWS + 2
+    while i < n
+        at := first + i * step
         x := lane.I32x8.load_i32(blk, at)
         v0 := lane.I32x8.load_i32(blk, at + bo[0])
         v1 := lane.I32x8.load_i32(blk, at + bo[1])
