@@ -2393,6 +2393,25 @@ fn main() !
     c.close()
 ```
 
+**std.net.105** — `net.quic_tls(l Listener, protocols List[str], params bytes) QuicTls ! NetError` starts the server side of a QUIC connection's TLS 1.3 handshake (RFC 9001 section 4), which carries handshake messages in CRYPTO frames with no TLS records. It answers with `l`'s certificate set as it is at the call (`std.net.97`, picked by SNI), `l`'s `tls_suites` order (`std.net.104`) and client-certificate setting (`std.net.102`), so a TLS port and its QUIC port serve the same certificates and `set_certs` reaches handshakes that start afterwards. It chooses among `protocols` by ALPN and sends `params`, the encoded QUIC transport parameters, in the quic_transport_parameters extension. It fails with kind `bad_request` when `l` has no TLS, `protocols` is empty or a protocol name is not 1 to 255 bytes, or `params` is over 65000 bytes. TLS 1.2 never applies, no session ticket is issued and early data is never accepted. *(ADR 1505)*
+
+**std.net.106** — On a `QuicTls` `q`, `q.feed(level int, data bytes) ! NetError` takes the CRYPTO bytes the client sent at `level` (0 Initial, 2 Handshake), in order and in pieces of any size, and runs the handshake as far as they allow. `q.take(level int) bytes` gives the CRYPTO bytes to send at a level since the last `take` (the ServerHello or HelloRetryRequest at 0, the rest at 2). `q.secret(level int, write bool) bytes` is the traffic secret of level 2 or 3 (1-RTT), the server's when `write` and the client's otherwise, empty until the handshake has made it; QUIC derives packet keys from it with `crypto.hkdf_expand_label` (`std.crypto.14`) using `q.suite()`, the TLS 1.3 suite name, empty before the ClientHello. `q.done()` is true once the client's Finished has verified; `q.peer_params()` is the client's transport parameters, `q.alpn()` the agreed protocol and `q.server_name()` the SNI name. Data at a level the handshake isn't at, or after it is done, is a failure. *(ADR 1505)*
+
+**std.net.107** — A QUIC handshake fails, with kind `tls`, on the TLS failures of `std.net.47` and when the client sends a legacy session id, offers no TLS 1.3, sends no quic_transport_parameters extension, or agrees no application protocol (RFC 9001 sections 8.1-8.4). After a failure every `feed` fails and `q.alert() int` is the TLS alert, which the program sends as the QUIC CONNECTION_CLOSE error code 0x100 plus the alert (RFC 9001 section 4.8); it is 0 otherwise. `q.close()` forgets the handshake. *(ADR 1505)*
+
+```ail norun rules=std.net.105,std.net.106,std.net.107
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:443", "cert.pem", "key.pem")?
+    q := net.quic_tls(l, ["h3"], b"\x04\x04\x80\x10\x00\x00")?
+    q.feed(0, b"")?                       # the CRYPTO bytes of the client's Initial packets
+    hello := q.take(0)                    # to send in the server's Initial packets
+    keys := q.secret(2, true)             # Handshake keys, with q.suite()
+    print("{hello.len()} {keys.len()} {q.done()} {q.alert()}")
+    q.close()
+```
+
 **std.net.50** — `c.start_tls(host str) ! NetError` runs the TLS 1.3 client handshake of `std.net.13`, for `host`, over a `Conn` that was opened in the clear, and makes the connection read and write the decrypted stream from then on; it is the upgrade of SMTP `STARTTLS` and its kin. The certificate rules are `std.net.5`'s. It fails with kind `protocol` when bytes were read from the connection and not yet used (nothing the peer sent in the clear may be taken as part of the session), with kind `other` when the connection already uses TLS, with kind `closed` on a closed connection, and with kind `tls` (or the transport's kind) when the handshake fails; after a failed handshake the connection is only fit to `close`. A program that reads with `read_line` should read the reply that precedes the upgrade and nothing more. *(ADR 1262)*
 
 ```ail rules=std.net.50
