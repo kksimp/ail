@@ -7,6 +7,7 @@
 - **Spec rules:** none yet (design only; the module isn't implemented)
 - **Extends:** [ADR 0026](0026-hardware-feature-acceleration.md), [ADR 0165](0165-capability-denial.md)
 - **Open question:** [OQ-090](../open-questions.md) (driver compilers and ADR 0010)
+- **Related:** [ADR 1486](1486-gpu-simd-row-kernels.md) (the defined float order of offloaded row kernels)
 
 ## Context
 

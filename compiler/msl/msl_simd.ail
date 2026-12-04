@@ -1,0 +1,329 @@
+## The SIMD-group form of a row kernel (kksimp/ail#1651 part 1, #1623 item 4, std.gpu.6). A kernel
+## `f(.., r)` whose body is `let`s, one counted `for` that only adds into an accumulator, and the
+## accumulator itself runs its loop across a SIMD group when every row of the group takes at least
+## `SIMD_MIN_TRIP` steps: the group takes its rows one at a time, lane `l` of `w` adds the steps
+## `lo + l`, `lo + l + w`, ... in order (so neighbouring lanes read neighbouring data), and the `w`
+## lane sums are added as the tree of std.gpu.42 by SIMD shuffles. Integer sums wrap, so their bits
+## are those of the one-thread form; float sums have this defined order. Other `mut` locals the loop
+## changes must be counters (`x += step`, `step` the same on every turn), set at the top of each turn
+## from the turn's number. Shorter loops, and any other shape, keep one thread a row.
+use ast
+
+## The fewest loop steps a row needs before its loop is split across a SIMD group.
+SIMD_MIN_TRIP := 16
+
+struct Shape
+    prefix List[ast.Stmt]
+    acc str
+    var str
+    lo ast.Expr?
+    hi ast.Expr
+    inclusive bool
+    body List[ast.Stmt]
+    counters List[str]
+
+## The body's shape, or none: `let`s, one `for` over a range, then the accumulator by name.
+fn simd_shape(body List[ast.Stmt]) Shape?
+    n := body.len()
+    if n < 3
+        return none
+    mut acc := ""
+    match body[n - 1]
+        Eval(e) =>
+            match e
+                Name(a, _) => acc = a
+                _ => return none
+        _ => return none
+    mut zero_acc := false
+    mut counters := List[str]()
+    for s in body[0..n - 2]
+        match s
+            Let(name, _, mutable, value, otherwise) =>
+                if otherwise != none
+                    return none
+                if name == acc
+                    if not mutable
+                        return none
+                    match value
+                        Int(v, _) => zero_acc = v == "0"
+                        Float(v, _) => zero_acc = v == 0.0
+                        _ => zero_acc = false
+                elif mutable
+                    counters.push(name)
+            _ => return none
+    if not zero_acc
+        return none
+    match body[n - 2]
+        For(is_par, v, _, _, iter, b, _) =>
+            if is_par
+                return none
+            match iter
+                Range(l, h, i, _) =>
+                    hx := h else return none
+                    return Shape(
+                        prefix: body[0..n - 2],
+                        acc: acc,
+                        var: v,
+                        lo: l,
+                        hi: hx,
+                        inclusive: i,
+                        body: b,
+                        counters: counters,
+                    )
+                _ => return none
+        _ => return none
+
+## The identifiers in `text`.
+fn simd_words(text str) Set[str]
+    mut out := Set[str]()
+    mut cur := ""
+    for c in text.chars()
+        if c.is_alpha() or c.is_digit() or c == '_'
+            cur = "{cur}{c}"
+        else
+            if not cur.is_empty()
+                out.add(cur)
+            cur = ""
+    if not cur.is_empty()
+        out.add(cur)
+    out
+
+fn simd_mentions(text str, set Set[str]) bool
+    for w in names(simd_words(text))
+        if set.contains(w)
+            return true
+    false
+
+## Whether `stmts` assign to the name `x` anywhere.
+fn simd_assigns(x str, stmts List[ast.Stmt]) bool
+    for s in stmts
+        match s
+            Assign(target, _, _, _) =>
+                match target
+                    Name(n, _) =>
+                        if n == x
+                            return true
+                    _ => continue
+            While(_, b, _) =>
+                if simd_assigns(x, b)
+                    return true
+            For(_, _, _, _, _, b, _) =>
+                if simd_assigns(x, b)
+                    return true
+            Eval(e) =>
+                match e
+                    If(branches, els, _, _) =>
+                        for br in branches
+                            if simd_assigns(x, br.body)
+                                return true
+                        if e2 := els
+                            if simd_assigns(x, e2)
+                                return true
+                    _ => continue
+            _ => continue
+    false
+
+## The names `stmts` declare, at any depth (`let`s and loop variables).
+fn simd_declared(stmts List[ast.Stmt], mut out Set[str])
+    for s in stmts
+        match s
+            Let(name, _, _, _, _) => out.add(name)
+            While(_, b, _) => simd_declared(b, mut out)
+            For(_, v, _, _, _, b, _) =>
+                out.add(v)
+                simd_declared(b, mut out)
+            Eval(e) =>
+                match e
+                    If(branches, els, _, _) =>
+                        for br in branches
+                            simd_declared(br.body, mut out)
+                        if e2 := els
+                            simd_declared(e2, mut out)
+                    _ => continue
+            _ => continue
+
+## How much one pass over `body` adds to the counter `x`, as MSL text ("" for nothing), or none
+## when it is not a fixed step: every change is `x += step` with `step` free of the names in
+## `vary`, outside any `if` or `while`, or inside counted loops whose bounds are free of `vary`.
+fn Em.simd_step(mut self, x str, body List[ast.Stmt], vary Set[str]) str?
+    mut parts := List[str]()
+    for s in body
+        match s
+            Let(name, _, _, _, _) =>
+                if name == x
+                    return none
+            Assign(target, op, value, _) =>
+                match target
+                    Name(n, _) =>
+                        if n == x
+                            o := op else return none
+                            mut is_add := false
+                            match o
+                                Add => is_add = true
+                                _ => is_add = false
+                            if not is_add
+                                return none
+                            e := self.expr(value)
+                            if e.ty != "int" or simd_mentions(e.text, vary)
+                                return none
+                            parts.push(e.text)
+                    _ => continue
+            For(_, v, _, _, iter, b, _) =>
+                if v == x
+                    return none
+                d := self.simd_step(x, b, vary) else return none
+                if not d.is_empty()
+                    match iter
+                        Range(lo, hi, incl, _) =>
+                            l := if a := lo then self.expr(a).text else "long(0)"
+                            hx := hi else return none
+                            h := self.expr(hx).text
+                            if simd_mentions(l, vary) or simd_mentions(h, vary)
+                                return none
+                            one := if incl then " + 1" else ""
+                            parts.push("max(long(0), ({h}) - ({l}){one}) * {d}")
+                        _ => return none
+            While(_, b, _) =>
+                if simd_assigns(x, b)
+                    return none
+            Eval(e) =>
+                match e
+                    If(branches, els, _, _) =>
+                        for br in branches
+                            if simd_assigns(x, br.body)
+                                return none
+                        if e2 := els
+                            if simd_assigns(x, e2)
+                                return none
+                    _ => continue
+            _ => continue
+    if parts.is_empty()
+        return ""
+    "({parts.join(" + ")})"
+
+## Whether the loop's lines use `acc` only to add into it.
+fn simd_acc_only_added(lines List[str], acc str) bool
+    mut only := Set[str]()
+    only.add(acc)
+    add_to := "{acc} += "
+    wrap := "{acc} = long(ulong({acc}) + ulong("
+    for l in lines
+        t := l.trim()
+        mut rest := t
+        if t.starts_with(add_to)
+            rest = t.slice(add_to.len())
+        elif t.starts_with(wrap)
+            rest = t.slice(wrap.len())
+        if simd_mentions(rest, only)
+            return false
+    true
+
+## The tree sum of std.gpu.42 over the lanes of a SIMD group, for `float` or `int` terms: lane `l` of `w`
+## holds a term, and every lane gets the sum. A block of lanes past `w` adds `+0.0`.
+fn simd_helper(ty str) str
+    if ty == "int"
+        return "inline long simd_tree_i(long v, uint l, uint w) \{ uint p = 4u; while (p < w) \{ p <<= 1; } for (uint m = 1u; m < p; m <<= 1) \{ uint b = (l ^ m) & ~(m - 1u); long o = as_type<long>(simd_shuffle(as_type<uint2>(v), ushort(min(b, w - 1u)))); v = long(ulong(v) + ulong(b < w ? o : long(0))); } return v; }"
+    "inline float simd_tree_f(float v, uint l, uint w) \{ uint p = 4u; while (p < w) \{ p <<= 1; } for (uint m = 1u; m < p; m <<= 1) \{ uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }"
+
+## The SIMD-group kernel of `f`, or none to build the one-thread kernel. `types` and `decls` are the
+## `env` and `decls` of `kernel_decls`. `AIL_GPU_SIMD=0` at build keeps every kernel one thread a row (for A/B timing).
+fn simd_kernel(
+    name str,
+    f ast.FnDecl,
+    var str,
+    types Map[str, str],
+    decls Map[str, Map[str, str]],
+    body List[ast.Stmt],
+) Kernel?
+    if (env.get("AIL_GPU_SIMD") else "") == "0"
+        return none
+    sh := simd_shape(body) else return none
+    ret := f.ret else return none
+    mut em := new_em(var, types, decls)
+    n := body.len()
+    # The one-thread form, for groups whose rows are short.
+    narrow := em.block(body[0..n - 1], 1)
+    em.outs.add("_out")
+    acc_ty := em.env.get(sh.acc) else return none
+    if acc_ty != type_text(ret) or not em.why.is_empty()
+        return none
+    if acc_ty != "int" and acc_ty != "float" and acc_ty != "f32"
+        return none
+    zero := if acc_ty == "int" then "long(0)" else "0.0f"
+    tree := if acc_ty == "int" then "simd_tree_i" else "simd_tree_f"
+    # The trip of a row.
+    pre1 := em.block(sh.prefix, 1)
+    lo := if l := sh.lo then em.expr(l).text else "long(0)"
+    hi := em.expr(sh.hi).text
+    one := if sh.inclusive then " + 1" else ""
+    cmp := if sh.inclusive then "<=" else "<"
+    # The striped loop.
+    pre2 := em.block(sh.prefix, 1)
+    mut vary := Set[str]()
+    vary.add(sh.var)
+    for c in sh.counters
+        vary.add(c)
+    simd_declared(sh.body, mut vary)
+    mut sets := List[str]()
+    mut saves := List[str]()
+    for c in sh.counters
+        if not simd_assigns(c, sh.body)
+            continue
+        if (em.env.get(c) else "") != "int"
+            return none
+        step := em.simd_step(c, sh.body, vary) else return none
+        if step.is_empty()
+            continue
+        saves.push("        long _s0_{c} = {c};")
+        sets.push("            {c} = _s0_{c} + ({sh.var} - ({lo})) * {step};")
+    loop := em.block(sh.body, 2)
+    if not em.why.is_empty() or em.outs.len() != 1
+        return none
+    if not simd_acc_only_added(loop, sh.acc)
+        return none
+    mut accs := Set[str]()
+    accs.add(sh.acc)
+    for l in pre2
+        if simd_mentions(l, accs) and not l.trim().starts_with("{msl_type(acc_ty)} {sh.acc} = ")
+            return none
+    mut lines := ["    bool _wide = true;", "    if ({var} < _n) \{"]
+    lines.extend(pre1)
+    lines.push("        _wide = ({hi}) - ({lo}){one} >= {SIMD_MIN_TRIP};")
+    lines.push("    }")
+    lines.push("    _wide = simd_all(_wide);")
+    lines.push("    if (!_wide) \{")
+    lines.push("        if ({var} >= _n) \{ return; }")
+    lines.extend(narrow)
+    lines.push("        _out[{var}] = {sh.acc};")
+    lines.push("        return;")
+    lines.push("    }")
+    lines.push("    uint _sw = simd_sum(1u);")
+    lines.push("    uint _sl = simd_prefix_exclusive_sum(1u);")
+    lines.push("    long _sb = long(simd_min(_g));")
+    lines.push("    long _cnt = min(long(_sw), _n - _sb);")
+    lines.push("    {msl_type(acc_ty)} _mine = {zero};")
+    lines.push("    for (long _j = 0; _j < _cnt; _j++) \{")
+    lines.push("        long {var} = _sb + _j;")
+    lines.extend(pre2)
+    lines.extend(saves)
+    lines.push("        for (long {sh.var} = {lo} + long(_sl); {sh.var} {cmp} {hi}; {sh.var} += long(_sw)) \{")
+    lines.extend(sets)
+    lines.extend(loop)
+    lines.push("        }")
+    lines.push("        {sh.acc} = {tree}({sh.acc}, _sl, _sw);")
+    lines.push("        if (long(_g) == {var}) \{ _mine = {sh.acc}; }")
+    lines.push("    }")
+    lines.push("    if ({var} >= _n) \{ return; }")
+    lines.push("    _out[{var}] = _mine;")
+    k := em.finish(name, var, lines)
+    if not k.ok
+        return none
+    # The finished head returns early for rows past the end; here every lane of the group joins in.
+    early := "    if ({var} >= _n) \{ return; }\n"
+    mut src := k.source.replace(
+        "    long {var} = long(_g);\n{early}",
+        "    long {var} = long(_g);\n",
+    )
+    at := src.find("kernel void ") else return none
+    src = "{src.slice(0, at)}{simd_helper(acc_ty)}\n{src.slice(at)}"
+    Kernel(ok: true, why: "", source: src, params: k.params)

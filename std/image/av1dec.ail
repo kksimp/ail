@@ -82,6 +82,9 @@ V_FLIPADST := 14
 H_FLIPADST := 15
 TX_SET_DCTONLY := 0
 TX_SET_INTRA_1 := 1
+TX_SET_INTER_1 := 1
+TX_SET_INTER_2 := 2
+TX_SET_INTER_3 := 3
 
 # Coefficient constants (3).
 NUM_BASE_LEVELS := 2
@@ -94,9 +97,16 @@ LV := 36
 # The row stride of the CDEF block buffer and where its filtered rows start (12 rows of 16).
 CDEF_ROWS := 16
 CDEF_OUT := 192
+# The size of one shifted copy of a 4-wide block (cdef_filter): eight rows of four.
+CDEF_SHIFT := 32
 SIG_COEF_CONTEXTS_EOB := 4
 
 SEG_LVL_ALT_Q := 0
+# Intra block copy (5.11.26, 7.10.2).
+MV_BORDER := 128
+REF_CAT_LEVEL := 640
+INTRABC_DELAY_PIXELS := 256
+MAX_REF_MV_STACK_SIZE := 8
 SEG_LVL_ALT_LF_Y_V := 1
 SEG_LVL_SKIP := 6
 DELTA_Q_SMALL := 3
@@ -128,6 +138,11 @@ fn filled(n int, v int) List[int]
     mut out := List[int]()
     for _ in 0..n
         out.push(v)
+    out
+
+fn twice(xs List[int]) List[int]
+    mut out := xs
+    out.extend(xs)
     out
 
 fn part(xs List[int], i int, n int) List[int]
@@ -675,6 +690,18 @@ struct Cdfs
     delta_lf_multi List[int]
     itx1 List[int]
     itx2 List[int]
+    # The inter transform types and the transform split tree of an intra block copy block.
+    etx1 List[int]
+    etx2 List[int]
+    etx3 List[int]
+    txfm_split List[int]
+    # The motion vector distributions of MV_INTRABC_CONTEXT, the only one an intra frame uses,
+    # per component (row, then column).
+    mv_joint List[int]
+    mv_sign List[int]
+    mv_class List[int]
+    mv_class0_bit List[int]
+    mv_bit List[int]
     cfl_sign List[int]
     cfl_alpha List[int]
     use_wiener List[int]
@@ -751,6 +778,15 @@ fn cdfs(base_q_idx int) Cdfs
         delta_lf_multi: multi,
         itx1: av1tab.default_intra_tx_type_set1_cdf(),
         itx2: av1tab.default_intra_tx_type_set2_cdf(),
+        etx1: av1tab.default_inter_tx_type_set1_cdf(),
+        etx2: av1tab.default_inter_tx_type_set2_cdf(),
+        etx3: av1tab.default_inter_tx_type_set3_cdf(),
+        txfm_split: av1tab.default_txfm_split_cdf(),
+        mv_joint: av1tab.default_mv_joint_cdf(),
+        mv_sign: twice(av1tab.default_mv_sign_cdf()),
+        mv_class: av1tab.default_mv_class_cdf(),
+        mv_class0_bit: twice(av1tab.default_mv_class0_bit_cdf()),
+        mv_bit: twice(av1tab.default_mv_bit_cdf()),
         cfl_sign: av1tab.default_cfl_sign_cdf(),
         cfl_alpha: av1tab.default_cfl_alpha_cdf(),
         use_wiener: av1tab.default_use_wiener_cdf(),
@@ -803,6 +839,9 @@ struct Dec
     # PaletteColors: 8 per plane type (Y, UV) per 4x4 block.
     pal_colors List[int]
     tx_types List[int]
+    # IsInters (-1 until the block is decoded) and Mvs (row, column) per 4x4 block.
+    is_inters List[int]
+    mvs List[int]
     delta_lfs List[int]
     lf_tx List[int]
     # Coefficient contexts per plane (5.11.39), `mis` entries each.
@@ -845,6 +884,13 @@ struct Dec
     skip int
     segment_id int
     lossless bool
+    # is_inter: 1 for an intra block copy block. Mv[0] (row, column) and the stack of 7.10.2.
+    is_inter int
+    mv_row int
+    mv_col int
+    ref_stack List[int]
+    weights List[int]
+    num_mv int
     y_mode int
     uv_mode int
     angle_y int
@@ -982,6 +1028,8 @@ fn new_dec(st av1.Stream) Dec
         pal_sizes: zeros(mis * rows * 2),
         pal_colors: zeros(mis * rows * 16),
         tx_types: zeros(mis * rows),
+        is_inters: filled(mis * rows, -1),
+        mvs: zeros(mis * rows * 2),
         delta_lfs: zeros(mis * rows * 4),
         lf_tx: zeros(mis * rows * 3),
         above_level: zeros(mis * 3),
@@ -989,8 +1037,8 @@ fn new_dec(st av1.Stream) Dec
         left_level: zeros(rows * 3),
         left_dc: zeros(rows * 3),
         decoded: zeros(34 * 34 * 3),
-        cdef_idx: filled(((f.mi_rows >> 4) + 2) * ((f.mi_cols >> 4) + 2), -1),
-        cdef_cols: (f.mi_cols >> 4) + 2,
+        cdef_idx: filled(((f.mi_rows >> 4) + 3) * ((f.mi_cols >> 4) + 3), -1),
+        cdef_cols: (f.mi_cols >> 4) + 3,
         lr_units: [0, 0, 0],
         lr_rows: lr_rows,
         lr_cols: lr_cols,
@@ -1018,6 +1066,12 @@ fn new_dec(st av1.Stream) Dec
         skip: 0,
         segment_id: 0,
         lossless: false,
+        is_inter: 0,
+        mv_row: 0,
+        mv_col: 0,
+        ref_stack: zeros(MAX_REF_MV_STACK_SIZE * 2),
+        weights: zeros(MAX_REF_MV_STACK_SIZE),
+        num_mv: 0,
         y_mode: 0,
         uv_mode: 0,
         angle_y: 0,
@@ -1393,8 +1447,14 @@ fn Dec.decode_block(mut self, r int, c int, size int)
             self.y_modes[at] = self.y_mode
             if self.has_chroma
                 self.uv_modes[at] = self.uv_mode
+            self.is_inters[at] = self.is_inter
+            if self.is_inter == 1
+                self.mvs[at * 2] = self.mv_row
+                self.mvs[at * 2 + 1] = self.mv_col
             x += 1
         y += 1
+    if self.is_inter == 1
+        self.predict_intrabc()
     self.residual()
     y = 0
     while y < bh4
@@ -1453,10 +1513,19 @@ fn Dec.intra_frame_mode_info(mut self)
     self.read_delta_qindex()
     self.read_delta_lf()
     self.read_deltas = false
-    if self.f.allow_intrabc
-        if self.sd.symbol(mut self.c.intrabc, 0, 2) == 1
-            self.err = "intra block copy"
-            return
+    self.is_inter = 0
+    if self.f.allow_intrabc and self.sd.symbol(mut self.c.intrabc, 0, 2) == 1
+        self.is_inter = 1
+        self.y_mode = DC_PRED
+        self.uv_mode = DC_PRED
+        self.angle_y = 0
+        self.angle_uv = 0
+        self.use_filter_intra = false
+        self.pal_y = 0
+        self.pal_uv = 0
+        self.find_mv_stack()
+        self.assign_mv()
+        return
     above := if self.avail_u then self.y_modes[self.mi(self.mi_row - 1, self.mi_col)] else DC_PRED
     left := if self.avail_l then self.y_modes[self.mi(self.mi_row, self.mi_col - 1)] else DC_PRED
     actx := self.t.intra_mode_ctx[above]
@@ -1813,9 +1882,25 @@ fn Dec.color_map(mut self, plane int, bw int, bh int, ow int, oh int)
 # ---- transform sizes (5.11.15 to 5.11.17) ----
 
 fn Dec.read_block_tx_size(mut self)
-    self.read_tx_size()
     bw4 := self.n4w(self.mi_size)
     bh4 := self.n4h(self.mi_size)
+    if self.f.tx_mode == TX_MODE_SELECT
+        and self.mi_size > BLOCK_4X4
+        and self.is_inter == 1
+        and self.skip == 0
+        and not self.lossless
+        max_tx := self.t.max_tx_rect[self.mi_size]
+        tw4 := self.t.txw[max_tx] >> 2
+        th4 := self.t.txh[max_tx] >> 2
+        mut r := self.mi_row
+        while r < self.mi_row + bh4
+            mut c := self.mi_col
+            while c < self.mi_col + bw4
+                self.read_var_tx_size(r, c, max_tx, 0)
+                c += tw4
+            r += th4
+        return
+    self.read_tx_size(self.skip == 0 or self.is_inter == 0)
     mut row := self.mi_row
     while row < self.mi_row + bh4
         mut col := self.mi_col
@@ -1824,16 +1909,24 @@ fn Dec.read_block_tx_size(mut self)
             col += 1
         row += 1
 
-fn Dec.read_tx_size(mut self)
+fn Dec.read_tx_size(mut self, allow_select bool)
     if self.lossless
         self.tx_size = TX_4X4
         return
     max_rect := self.t.max_tx_rect[self.mi_size]
     max_depth := self.t.max_tx_depth[self.mi_size]
     self.tx_size = max_rect
-    if self.mi_size > BLOCK_4X4 and self.f.tx_mode == TX_MODE_SELECT
-        above_w := if self.avail_u then self.t.txw[self.inter_tx[self.mi(self.mi_row - 1, self.mi_col)]] else 0
-        left_h := if self.avail_l then self.t.txh[self.inter_tx[self.mi(self.mi_row, self.mi_col - 1)]] else 0
+    if self.mi_size > BLOCK_4X4 and allow_select and self.f.tx_mode == TX_MODE_SELECT
+        mut above_w := 0
+        if self.avail_u
+            a := self.mi(self.mi_row - 1, self.mi_col)
+            above_w = if self.is_inters[a]
+                == 1 then self.n4w(self.mi_sizes[a]) * 4 else self.t.txw[self.inter_tx[a]]
+        mut left_h := 0
+        if self.avail_l
+            l := self.mi(self.mi_row, self.mi_col - 1)
+            left_h = if self.is_inters[l]
+                == 1 then self.n4h(self.mi_sizes[l]) * 4 else self.t.txh[self.inter_tx[l]]
         ctx := (if above_w >= self.t.txw[max_rect] then 1 else 0)
             + (if left_h >= self.t.txh[max_rect] then 1 else 0)
         mut depth := 0
@@ -1980,6 +2073,314 @@ fn Dec.ns(mut self, n int) int
     extra := self.sd.literal(1)
     (v << 1) - m + extra
 
+# ---- intra block copy (5.11.26, 5.11.32, 7.10.2, 7.11.3) ----
+# An intra frame has one reference, INTRA_FRAME, so only blocks that use intra block copy are
+# candidates (their RefFrame[0] is INTRA_FRAME and is_inter is 1), compound and temporal
+# candidates never occur, and force_integer_mv is 1 (allow_high_precision_mv is 0).
+
+# find_mv_stack(0) (7.10.2) for an intra block copy block: RefStackMv[0..2] and NumMvFound.
+fn Dec.find_mv_stack(mut self)
+    bw4 := self.n4w(self.mi_size)
+    bh4 := self.n4h(self.mi_size)
+    self.num_mv = 0
+    for i in 0..MAX_REF_MV_STACK_SIZE
+        self.weights[i] = 0
+    self.scan_row(-1)
+    self.scan_col(-1)
+    if max(bw4, bh4) <= 16
+        self.scan_point(-1, bw4)
+    num_nearest := self.num_mv
+    for i in 0..num_nearest
+        self.weights[i] += REF_CAT_LEVEL
+    self.scan_point(-1, -1)
+    self.scan_row(-3)
+    self.scan_col(-3)
+    if bh4 > 1
+        self.scan_row(-5)
+    if bw4 > 1
+        self.scan_col(-5)
+    self.sort_stack(0, num_nearest)
+    self.sort_stack(num_nearest, self.num_mv)
+    # The extra search (7.10.2.12) finds no candidate whose reference is past INTRA_FRAME; the
+    # global motion vector of INTRA_FRAME is zero.
+    mut i := self.num_mv
+    while i < 2
+        self.ref_stack[i * 2] = 0
+        self.ref_stack[i * 2 + 1] = 0
+        i += 1
+    # Clamping (7.10.2.14).
+    for k in 0..self.num_mv
+        self.ref_stack[k * 2] = self.clamp_mv_row(self.ref_stack[k * 2], MV_BORDER + bh4 * 32)
+        self.ref_stack[k * 2 + 1] = self.clamp_mv_col(
+            self.ref_stack[k * 2 + 1],
+            MV_BORDER + bw4 * 32,
+        )
+
+# The scan row process (7.10.2.2).
+fn Dec.scan_row(mut self, delta int)
+    bw4 := self.n4w(self.mi_size)
+    end4 := min(min(bw4, self.f.mi_cols - self.mi_col), 16)
+    mut dr := delta
+    mut dc := 0
+    if abs(dr) > 1
+        dr += self.mi_row & 1
+        dc = 1 - (self.mi_col & 1)
+    mut i := 0
+    while i < end4
+        r := self.mi_row + dr
+        c := self.mi_col + dc + i
+        if not self.is_inside(r, c)
+            break
+        mut len := min(bw4, self.n4w(self.mi_sizes[self.mi(r, c)]))
+        if abs(dr) > 1
+            len = max(2, len)
+        if bw4 >= 16
+            len = max(4, len)
+        self.add_ref_mv(r, c, len * 2)
+        i += len
+
+# The scan col process (7.10.2.3).
+fn Dec.scan_col(mut self, delta int)
+    bh4 := self.n4h(self.mi_size)
+    end4 := min(min(bh4, self.f.mi_rows - self.mi_row), 16)
+    mut dr := 0
+    mut dc := delta
+    if abs(dc) > 1
+        dr = 1 - (self.mi_row & 1)
+        dc += self.mi_col & 1
+    mut i := 0
+    while i < end4
+        r := self.mi_row + dr + i
+        c := self.mi_col + dc
+        if not self.is_inside(r, c)
+            break
+        mut len := min(bh4, self.n4h(self.mi_sizes[self.mi(r, c)]))
+        if abs(dc) > 1
+            len = max(2, len)
+        if bh4 >= 16
+            len = max(4, len)
+        self.add_ref_mv(r, c, len * 2)
+        i += len
+
+# The scan point process (7.10.2.4): only a location already decoded in this frame.
+fn Dec.scan_point(mut self, dr int, dc int)
+    r := self.mi_row + dr
+    c := self.mi_col + dc
+    if self.is_inside(r, c) and self.is_inters[self.mi(r, c)] >= 0
+        self.add_ref_mv(r, c, 4)
+
+# The add reference motion vector and search stack processes (7.10.2.7, 7.10.2.8).
+fn Dec.add_ref_mv(mut self, r int, c int, weight int)
+    at := self.mi(r, c)
+    if self.is_inters[at] != 1
+        return
+    mr := lower_mv(self.mvs[at * 2])
+    mc := lower_mv(self.mvs[at * 2 + 1])
+    for i in 0..self.num_mv
+        if self.ref_stack[i * 2] == mr and self.ref_stack[i * 2 + 1] == mc
+            self.weights[i] += weight
+            return
+    if self.num_mv < MAX_REF_MV_STACK_SIZE
+        self.ref_stack[self.num_mv * 2] = mr
+        self.ref_stack[self.num_mv * 2 + 1] = mc
+        self.weights[self.num_mv] = weight
+        self.num_mv += 1
+
+# The lower precision process (7.10.2.10) with force_integer_mv equal to 1.
+fn lower_mv(v int) int
+    a := (abs(v) + 3) >> 3
+    if v > 0 then a << 3 else -(a << 3)
+
+# The sorting process (7.10.2.11): a stable sort by weight, largest first.
+fn Dec.sort_stack(mut self, start int, last int)
+    mut end := last
+    while end > start
+        mut new_end := start
+        mut i := start + 1
+        while i < end
+            if self.weights[i - 1] < self.weights[i]
+                w := self.weights[i - 1]
+                self.weights[i - 1] = self.weights[i]
+                self.weights[i] = w
+                for k in 0..2
+                    v := self.ref_stack[(i - 1) * 2 + k]
+                    self.ref_stack[(i - 1) * 2 + k] = self.ref_stack[i * 2 + k]
+                    self.ref_stack[i * 2 + k] = v
+                new_end = i
+            i += 1
+        end = new_end
+
+# clamp_mv_row and clamp_mv_col (5.11.53, 5.11.54).
+fn Dec.clamp_mv_row(self, v int, border int) int
+    bh4 := self.n4h(self.mi_size)
+    top := -(self.mi_row * 32)
+    bottom := (self.f.mi_rows - bh4 - self.mi_row) * 32
+    clip3(top - border, bottom + border, v)
+
+fn Dec.clamp_mv_col(self, v int, border int) int
+    bw4 := self.n4w(self.mi_size)
+    left := -(self.mi_col * 32)
+    right := (self.f.mi_cols - bw4 - self.mi_col) * 32
+    clip3(left - border, right + border, v)
+
+# assign_mv(0) (5.11.26) with use_intrabc: the predicted vector, then read_mv (5.11.32).
+fn Dec.assign_mv(mut self)
+    mut pr := self.ref_stack[0]
+    mut pc := self.ref_stack[1]
+    if pr == 0 and pc == 0
+        pr = self.ref_stack[2]
+        pc = self.ref_stack[3]
+    if pr == 0 and pc == 0
+        sb4 := if self.s.sb128 then 32 else 16
+        if self.mi_row - sb4 < self.row_start
+            pr = 0
+            pc = -(sb4 * 4 + INTRABC_DELAY_PIXELS) * 8
+        else
+            pr = -(sb4 * 4 * 8)
+            pc = 0
+    joint := self.sd.symbol(mut self.c.mv_joint, 0, 4)
+    mut dr := 0
+    mut dc := 0
+    if joint == 2 or joint == 3
+        dr = self.read_mv_component(0)
+    if joint == 1 or joint == 3
+        dc = self.read_mv_component(1)
+    self.mv_row = pr + dr
+    self.mv_col = pc + dc
+
+# read_mv_component (5.11.32) with force_integer_mv: mv_class0_fr and mv_fr are 3, the
+# high precision bits 1.
+fn Dec.read_mv_component(mut self, comp int) int
+    sign := self.sd.symbol(mut self.c.mv_sign, comp * 3, 2)
+    cls := self.sd.symbol(mut self.c.mv_class, comp * 12, 11)
+    mut mag := 0
+    if cls == 0
+        bit := self.sd.symbol(mut self.c.mv_class0_bit, comp * 3, 2)
+        mag = ((bit << 3) | 7) + 1
+    else
+        mut d := 0
+        for i in 0..cls
+            d = d | (self.sd.symbol(mut self.c.mv_bit, (comp * 10 + i) * 3, 2) << i)
+        mag = (2 << (cls + 2)) + ((d << 3) | 7) + 1
+    if sign == 1 then -mag else mag
+
+# read_var_tx_size (5.11.17).
+fn Dec.read_var_tx_size(mut self, row int, col int, tx int, depth int)
+    if row >= self.f.mi_rows or col >= self.f.mi_cols
+        return
+    mut split := 0
+    if tx != TX_4X4 and depth != 2
+        split = self.sd.symbol(mut self.c.txfm_split, self.txfm_split_ctx(row, col, tx) * 3, 2)
+    w4 := self.t.txw[tx] >> 2
+    h4 := self.t.txh[tx] >> 2
+    if split == 1
+        sub := self.t.split_tx[tx]
+        step_w := self.t.txw[sub] >> 2
+        step_h := self.t.txh[sub] >> 2
+        mut i := 0
+        while i < h4
+            mut j := 0
+            while j < w4
+                self.read_var_tx_size(row + i, col + j, sub, depth + 1)
+                j += step_w
+            i += step_h
+    else
+        for i in 0..h4
+            for j in 0..w4
+                self.inter_tx[self.mi(row + i, col + j)] = tx
+        self.tx_size = tx
+
+# The context of txfm_split (8.3.2).
+fn Dec.txfm_split_ctx(self, row int, col int, tx int) int
+    above := if self.above_tx_width(row, col) < self.t.txw[tx] then 1 else 0
+    left := if self.left_tx_height(row, col) < self.t.txh[tx] then 1 else 0
+    size := min(64, max(self.n4w(self.mi_size), self.n4h(self.mi_size)) * 4)
+    max_tx := self.find_tx_size(size, size)
+    (if self.t.sqr_up[tx] != max_tx then 3 else 0) + (TX_64X64 - max_tx) * 6 + above + left
+
+fn Dec.above_tx_width(self, row int, col int) int
+    if row == self.mi_row
+        if not self.avail_u
+            return 64
+        a := self.mi(row - 1, col)
+        if self.skips[a] == 1 and self.is_inters[a] == 1
+            return self.n4w(self.mi_sizes[a]) * 4
+    self.t.txw[self.inter_tx[self.mi(row - 1, col)]]
+
+fn Dec.left_tx_height(self, row int, col int) int
+    if col == self.mi_col
+        if not self.avail_l
+            return 64
+        l := self.mi(row, col - 1)
+        if self.skips[l] == 1 and self.is_inters[l] == 1
+            return self.n4h(self.mi_sizes[l]) * 4
+    self.t.txh[self.inter_tx[self.mi(row, col - 1)]]
+
+# find_tx_size (5.11.36): the transform size of w x h samples.
+fn Dec.find_tx_size(self, w int, h int) int
+    mut tx := 0
+    while self.t.txw[tx] != w or self.t.txh[tx] != h
+        tx += 1
+    tx
+
+# transform_tree (5.11.36).
+fn Dec.transform_tree(mut self, x int, y int, w int, h int)
+    if x >= self.f.mi_cols * 4 or y >= self.f.mi_rows * 4 or self.err != ""
+        return
+    luma := self.inter_tx[self.mi(y >> 2, x >> 2)]
+    if w <= self.t.txw[luma] and h <= self.t.txh[luma]
+        self.transform_block(0, x, y, self.find_tx_size(w, h), 0, 0)
+    elif w > h
+        self.transform_tree(x, y, w / 2, h)
+        self.transform_tree(x + w / 2, y, w / 2, h)
+    elif w < h
+        self.transform_tree(x, y, w, h / 2)
+        self.transform_tree(x, y + h / 2, w, h / 2)
+    else
+        self.transform_tree(x, y, w / 2, h / 2)
+        self.transform_tree(x + w / 2, y, w / 2, h / 2)
+        self.transform_tree(x, y + h / 2, w / 2, h / 2)
+        self.transform_tree(x + w / 2, y + h / 2, w / 2, h / 2)
+
+# compute_prediction (5.11.33) of an intra block copy block: every plane predicted whole from the
+# frame being decoded (RefFrames[..][0] is INTRA_FRAME, so someUseIntra is 1), by the block inter
+# prediction process (7.11.3.3, 7.11.3.4) with the BILINEAR filter, no scaling, and the reference
+# extending to MiCols x MiRows 4x4 blocks.
+fn Dec.predict_intrabc(mut self)
+    np := if self.has_chroma then 3 else 1
+    round0 := if self.bit_depth == 12 then 5 else 3
+    round1 := if self.bit_depth == 12 then 9 else 11
+    pmax := (1 << self.bit_depth) - 1
+    for p in 0..np
+        sx := if p > 0 then self.sub_x else 0
+        sy := if p > 0 then self.sub_y else 0
+        psz := self.plane_size(self.mi_size, p)
+        w := self.n4w(psz) * 4
+        h := self.n4h(psz) * 4
+        x := (self.mi_col >> sx) * 4
+        y := (self.mi_row >> sy) * 4
+        # Positions in 1/16 sample: integer part and filter phase.
+        ox := (x << 4) + ((2 * self.mv_col) >> sx)
+        oy := (y << 4) + ((2 * self.mv_row) >> sy)
+        fx := (ox & 15) * 8
+        fy := (oy & 15) * 8
+        ix := ox >> 4
+        iy := oy >> 4
+        last_x := ((self.f.mi_cols * 4 + sx) >> sx) - 1
+        last_y := ((self.f.mi_rows * 4 + sy) >> sy) - 1
+        base := self.off[p]
+        st := self.stride[p]
+        for i in 0..h
+            r0 := base + clip3(0, last_y, iy + i) * st
+            r1 := base + clip3(0, last_y, iy + i + 1) * st
+            at := self.px_at(p, x, y + i)
+            for j in 0..w
+                c0 := clip3(0, last_x, ix + j)
+                c1 := clip3(0, last_x, ix + j + 1)
+                a := round2((128 - fx) * self.cur[r0 + c0] + fx * self.cur[r0 + c1], round0)
+                b := round2((128 - fx) * self.cur[r1 + c0] + fx * self.cur[r1 + c1], round0)
+                self.cur[at + j] = clip3(0, pmax, round2((128 - fy) * a + fy * b, round1))
+
 # ---- residual (5.11.34 to 5.11.36) ----
 
 fn Dec.residual(mut self)
@@ -2002,6 +2403,16 @@ fn Dec.residual(mut self)
                 sy := if p > 0 then self.sub_y else 0
                 base_x := (self.mi_col >> sx) * 4
                 base_y := (self.mi_row >> sy) * 4
+                if self.is_inter == 1 and not self.lossless and p == 0
+                    self.transform_tree(
+                        (self.mi_col + (cx << 4)) * 4,
+                        (self.mi_row + (cy << 4)) * 4,
+                        n4w * 4,
+                        n4h * 4,
+                    )
+                    if self.err != ""
+                        return
+                    continue
                 mut y := 0
                 while y < n4h
                     mut x := 0
@@ -2035,11 +2446,13 @@ fn Dec.transform_block(mut self, p int, base_x int, base_y int, tx int, x int, y
     max_y := (self.f.mi_rows * 4) >> sy
     if start_x >= max_x or start_y >= max_y
         return
-    if (p == 0 and self.pal_y > 0) or (p > 0 and self.pal_uv > 0)
-        self.predict_palette(p, start_x, start_y, x, y, tx)
-    else
-        self.predict_block(p, start_x, start_y, x, y, tx, sub_row, sub_col)
-    if p == 0
+    # An intra block copy block was predicted whole by predict_intrabc.
+    if self.is_inter == 0
+        if (p == 0 and self.pal_y > 0) or (p > 0 and self.pal_uv > 0)
+            self.predict_palette(p, start_x, start_y, x, y, tx)
+        else
+            self.predict_block(p, start_x, start_y, x, y, tx, sub_row, sub_col)
+    if p == 0 and self.is_inter == 0
         self.max_luma_w = start_x + step_x * 4
         self.max_luma_h = start_y + step_y * 4
     if self.skip == 0
@@ -2104,11 +2517,17 @@ fn Dec.predict_block(
     if is_cfl
         self.predict_cfl(p, start_x, start_y, tx)
 
-# get_tx_set (5.11.48) of an intra block.
+# get_tx_set (5.11.48).
 fn Dec.tx_set(self, tx int) int
     up := self.t.sqr_up[tx]
     if up > TX_32X32
         return TX_SET_DCTONLY
+    if self.is_inter == 1
+        if self.f.reduced_tx_set or up == TX_32X32
+            return TX_SET_INTER_3
+        if self.t.sqr[tx] == TX_16X16
+            return TX_SET_INTER_2
+        return TX_SET_INTER_1
     if up == TX_32X32
         return TX_SET_DCTONLY
     if self.f.reduced_tx_set
@@ -2117,17 +2536,32 @@ fn Dec.tx_set(self, tx int) int
         return 2
     TX_SET_INTRA_1
 
-# compute_tx_type (5.11.40) of an intra block.
+# compute_tx_type (5.11.40).
 fn Dec.compute_tx_type(self, p int, tx int, bx int, by int) int
     if self.lossless or self.t.sqr_up[tx] > TX_32X32
         return DCT_DCT
     set := self.tx_set(tx)
     if p == 0
         return self.tx_types[self.mi(by, bx)]
+    if self.is_inter == 1
+        t := self.tx_types[self.mi(max(self.mi_row, by << self.sub_y), max(self.mi_col, bx << self.sub_x))]
+        if not in_set_inter(set, t)
+            return DCT_DCT
+        return t
     t := self.t.mode_to_txfm[self.uv_mode]
     if self.t.in_set_intra[set * 16 + t] == 0
         return DCT_DCT
     t
+
+# Tx_Type_In_Set_Inter (5.11.40).
+fn in_set_inter(set int, t int) bool
+    if set == TX_SET_INTER_1
+        return true
+    if set == TX_SET_INTER_2
+        return t < V_ADST
+    if set == TX_SET_INTER_3
+        return t == DCT_DCT or t == IDTX
+    t == DCT_DCT
 
 fn tx_class(t int) int
     if t == V_DCT or t == V_ADST or t == V_FLIPADST
@@ -2141,7 +2575,35 @@ fn Dec.transform_type(mut self, x4 int, y4 int, tx int)
     set := self.tx_set(tx)
     mut t := DCT_DCT
     q := if self.f.seg_enabled then self.qindex(true, self.segment_id) else self.f.base_q_idx
-    if set > 0 and q > 0
+    if set > 0 and q > 0 and self.is_inter == 1
+        sq := self.t.sqr[tx]
+        if set == TX_SET_INTER_1
+            v := self.sd.symbol(mut self.c.etx1, sq * 17, 16)
+            t = [
+                IDTX,
+                V_DCT,
+                H_DCT,
+                V_ADST,
+                H_ADST,
+                V_FLIPADST,
+                H_FLIPADST,
+                DCT_DCT,
+                1,
+                2,
+                4,
+                5,
+                3,
+                6,
+                7,
+                8,
+            ][v]
+        elif set == TX_SET_INTER_2
+            v := self.sd.symbol(mut self.c.etx2, 0, 12)
+            t = [IDTX, V_DCT, H_DCT, DCT_DCT, 1, 2, 4, 5, 3, 6, 7, 8][v]
+        else
+            v := self.sd.symbol(mut self.c.etx3, sq * 3, 2)
+            t = [IDTX, DCT_DCT][v]
+    elif set > 0 and q > 0
         intra_dir := if self.use_filter_intra then [
             0,
             1,
@@ -3289,11 +3751,62 @@ fn Dec.cdef_filter(
                 src := row0 + (rr - 2) * stride - 2
                 for cc in 0..12
                     blk[rr * CDEF_ROWS + cc] = cur[src + cc].to_i32()
-            cdef_rows8(mut blk, h, bo, pri, sec, pri_adj, sec_adj, pw0, pw1, sw0, sw1)
+            cdef_rows8(
+                mut blk,
+                h,
+                CDEF_ROWS,
+                2 * CDEF_ROWS + 2,
+                bo,
+                pri,
+                sec,
+                pri_adj,
+                sec_adj,
+                pw0,
+                pw1,
+                sw0,
+                sw1,
+            )
             for i in 0..h
                 row := self.px_at(p, x0, y0 + i)
                 for j in 0..8
                     out[row + j] = blk[CDEF_OUT + i * 8 + j].to_int()
+            return
+        if w == 4 and (h & 1) == 0 and pri_adj <= 16 and sec_adj <= 16
+            # Two rows of four per lane value: five copies of the block, each shifted by one tap column
+            # (dx = -2 to 2), four samples a row, so rows i and i + 1 of one copy are eight neighbours.
+            mut bo := List[int]()
+            for t in 0..12
+                if prim[t]
+                    bo.push(dx[t] * CDEF_SHIFT + dy[t] * 4)
+            for t in 0..12
+                if not prim[t]
+                    bo.push(dx[t] * CDEF_SHIFT + dy[t] * 4)
+            row0 := self.px_at(p, x0, y0)
+            for rr in 0..h + 4
+                src := row0 + (rr - 2) * stride
+                for d in 0..5
+                    at := d * CDEF_SHIFT + rr * 4
+                    for cc in 0..4
+                        blk[at + cc] = cur[src + cc + d - 2].to_i32()
+            cdef_rows8(
+                mut blk,
+                h / 2,
+                8,
+                2 * CDEF_SHIFT + 8,
+                bo,
+                pri,
+                sec,
+                pri_adj,
+                sec_adj,
+                pw0,
+                pw1,
+                sw0,
+                sw1,
+            )
+            for i in 0..h
+                row := self.px_at(p, x0, y0 + i)
+                for j in 0..4
+                    out[row + j] = blk[CDEF_OUT + i * 4 + j].to_int()
             return
         for i in 0..h
             row := self.px_at(p, x0, y0 + i)
@@ -3423,13 +3936,16 @@ fn Dec.cdef_filter(
             out[at] = clip3(lo, hi, x + ((8 + sum - neg) >> 4))
 
 # constrain (7.15.3) with its damping adjustment worked out by the caller.
-# The rows of an 8-wide CDEF block on lanes (7.15.2), eight samples at a time: `blk` holds the block with two
-# samples around it (row `i`, column `j` at `(i + 2) * CDEF_ROWS + j + 2`) and gets the filtered rows at
-# `CDEF_OUT + i * 8`. `bo` holds the four primary then eight secondary tap offsets. The same arithmetic as the scalar path: constrain is `clamp(d, -t, t)` with
-# `t = max(0, s - (|d| >> adj))`, the shift a multiply by `2^(16 - adj)` then a shift by 16.
+# CDEF on lanes (7.15.2), eight samples at a time: `n` lane values, the `i`th read at `first + i * step` of `blk`
+# and its taps at the offsets `bo` from there (four primary, then eight secondary), written to `CDEF_OUT + i * 8`.
+# An 8-wide block is one row per value; a 4-wide block two rows (cdef_filter lays out the samples for each). The
+# same arithmetic as the scalar path: constrain is `clamp(d, -t, t)` with `t = max(0, s - (|d| >> adj))`, the
+# shift a multiply by `2^(16 - adj)` then a shift by 16.
 fn cdef_rows8(
     mut blk List[i32],
-    h int,
+    n int,
+    step int,
+    first int,
     bo List[int],
     pri int,
     sec int,
@@ -3451,8 +3967,8 @@ fn cdef_rows8(
     sw0v := lane.I32x8.splat(sw0)
     sw1v := lane.I32x8.splat(sw1)
     mut i := 0
-    while i < h
-        at := (i + 2) * CDEF_ROWS + 2
+    while i < n
+        at := first + i * step
         x := lane.I32x8.load_i32(blk, at)
         v0 := lane.I32x8.load_i32(blk, at + bo[0])
         v1 := lane.I32x8.load_i32(blk, at + bo[1])
