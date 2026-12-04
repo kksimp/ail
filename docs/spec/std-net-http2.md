@@ -205,6 +205,13 @@ connection's task. A gRPC method is a handler that reads messages with `read`,
 answers with `respond(200, {"content-type": "application/grpc"})`, `write` and
 `finish({"grpc-status": "0"})`. *(ADR 1285)*
 
+**std.net.http2.15** — `serve_streams_after(conn net.Conn, early bytes,
+handler fn(Stream)) ! H2Error` is `serve_streams` on a connection whose first
+bytes the caller has already read, such as a server that reads the start of
+a cleartext connection to tell the HTTP/2 preface (h2c with prior
+knowledge) from an HTTP/1.1 request. `early` is taken as the start of the
+stream, before anything read from `conn`. *(ADR 1285)*
+
 ```ail norun rules=std.net.http2.12,std.net.http2.13,std.net.http2.14
 use std.net.http2
 

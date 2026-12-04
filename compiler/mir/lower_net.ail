@@ -24,6 +24,14 @@ fn net_fn(rt str, params List[Ty], ret Ty, fails bool) NetFn
 fn net_module_lookup(name str) NetFn?
     match name
         "listen" => net_fn("rt.net_listen", [Ty.Str], Ty.Struct(NET_LISTENER), true)
+        # std.net.103 (ADR 1537), net_listen_opts.ail.
+        "listen_options" => net_fn("rt.net_listen_options", [], Ty.Struct(NET_LISTEN_OPTIONS), false)
+        "listen_with" => net_fn(
+            "rt.net_listen_with",
+            [Ty.Str, Ty.Struct(NET_LISTEN_OPTIONS)],
+            Ty.Struct(NET_LISTENER),
+            true,
+        )
         "serve" => net_fn("rt.net_listen", [Ty.Str], Ty.Struct(NET_SERVER), true)
         # std.net.46: the TLS forms take the certificate and key files.
         "listen_tls" => net_fn(
@@ -42,6 +50,13 @@ fn net_module_lookup(name str) NetFn?
             "rt.net_serve_tls",
             [Ty.Str, Ty.Str, Ty.Str],
             Ty.Struct(NET_SERVER),
+            true,
+        )
+        # std.net.97 (ADR 1531): PEM texts, a pair picked by SNI.
+        "listen_tls_certs" => net_fn(
+            "rt.net_listen_tls_certs",
+            [Ty.Str, Ty.List(Ty.Struct(NET_TLS_CERT)), Ty.List(Ty.Str)],
+            Ty.Struct(NET_LISTENER),
             true,
         )
         "connect_tls" => net_fn("rt.net_connect_tls", [Ty.Str, Ty.Int], Ty.Struct(NET_CONN), true)
@@ -106,10 +121,18 @@ fn net_method_lookup(key str) NetFn?
         "net.Conn.write_bytes" => net_fn("rt.net_write", [Ty.Bytes], Ty.Unit, true)
         "net.Conn.read_line" => net_fn("rt.net_read_line", [], Ty.Opt(s), true)
         "net.Conn.write" => net_fn("rt.net_write", [s], Ty.Unit, true)
+        # std.net.96 (ADR 1530), net_sendfile.ail.
+        "net.Conn.send_file" => net_fn("rt.net_send_file", [Ty.Int, Ty.Int, Ty.Int], Ty.Int, true)
         "net.Conn.set_timeout" => net_fn("rt.net_set_timeout", [Ty.Int], Ty.Unit, true)
         "net.Conn.start_tls" => net_fn("rt.net_start_tls", [Ty.Str], Ty.Unit, true)
         "net.Conn.peer" => net_fn("rt.net_peer", [], s, false)
         "net.Conn.alpn" => net_fn("rt.net_alpn", [], s, false)
+        "net.Conn.server_name" => net_fn("rt.net_server_name", [], s, false)
+        # std.net.98 (ADR 1532), tls_resume.ail.
+        "net.Conn.resumed" => net_fn("rt.net_tls_resumed", [], Ty.Bool, false)
+        # std.net.99 (ADR 1533), tls_server12.ail.
+        "net.Conn.tls_version" => net_fn("rt.net_tls_version", [], s, false)
+        "net.Listener.allow_tls12" => net_fn("rt.net_allow_tls12", [Ty.Bool], Ty.Unit, true)
         "net.Conn.close" => net_fn("rt.net_close", [], Ty.Unit, false)
         "net.Server.accept" => net_fn("rt.serve_accept", [], Ty.Struct(NET_EXCHANGE), true)
         "net.Server.addr" => net_fn("rt.net_addr", [], s, false)
@@ -134,6 +157,24 @@ fn net_method_lookup(key str) NetFn?
         "net.Listener.accept" => net_fn("rt.net_accept", [], Ty.Struct(NET_CONN), true)
         "net.Listener.addr" => net_fn("rt.net_addr", [], s, false)
         "net.Listener.close" => net_fn("rt.net_close", [], Ty.Unit, false)
+        # std.net.102 (ADR 1536), tls_mtls.ail.
+        "net.Listener.verify_clients" => net_fn(
+            "rt.net_verify_clients",
+            [s, Ty.Bool],
+            Ty.Unit,
+            true,
+        )
+        "net.Conn.client_cert" => net_fn("rt.net_client_cert", [], Ty.Bytes, false)
+        "net.Conn.client_name" => net_fn("rt.net_client_name", [], s, false)
+        # std.net.101 (ADR 1535), tls_ocsp.ail.
+        "net.Listener.set_ocsp" => net_fn("rt.net_set_ocsp", [Ty.Int, Ty.Bytes], Ty.Unit, true)
+        "net.Listener.set_certs" => net_fn(
+            "rt.net_set_certs",
+            [Ty.List(Ty.Struct(NET_TLS_CERT))],
+            Ty.Unit,
+            true,
+        )
+        "net.Listener.fd" => net_fn("rt.net_listener_fd", [], Ty.Int, false)
         "net.Udp.send_to" => net_fn("rt.net_udp_send_to", [s, Ty.Bytes], Ty.Unit, true)
         "net.Udp.recv" => net_fn("rt.net_udp_recv", [Ty.Int], Ty.Opt(Ty.Struct(NET_DATAGRAM)), true)
         "net.Udp.addr" => net_fn("rt.net_addr", [], s, false)

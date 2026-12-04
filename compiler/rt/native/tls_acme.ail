@@ -1,0 +1,40 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## ACME TLS-ALPN-01 challenge certificates on the TLS server (RFC 8737,
+## std.net.100). A pair whose certificate carries the critical acmeIdentifier
+## extension is a challenge pair: it answers only a handshake whose ALPN list
+## is `acme-tls/1` alone and whose server name is one of its DNS names exactly,
+## and that handshake gets only a challenge pair. Every other handshake picks
+## from the other pairs as before (ts_pick).
+
+## True when the client's ALPN list (`n` bytes at `p`, -1 for none) is the
+## single protocol `acme-tls/1` (RFC 8737 section 3).
+fn tsa_offered(p int, n int) bool
+    n == 11 and load8(p) == 10 and tls_ct_eq(p + 1, tsa_protocol() + 16, 10)
+
+## The key pair for the ClientHello in `info`: a challenge pair when the
+## client asks for `acme-tls/1` (marking `info` TSH_ACME), else ts_pick's
+## choice. 0, after ts_fail, when no challenge pair has the name.
+fn tsa_cfg(st int, info int, sigs int, sign int, alpn int, alpnn int) int
+    sni := load64(info + TSH_SNI)
+    if not tsa_offered(alpn, alpnn)
+        return ts_pick(st, sni, sigs, sign)
+    store64(info + TSH_ACME, 1)
+    if sni != 0
+        cfgs := load64(load64(st + TSS_SET) + TKS_CFGS)
+        host := str_at(sni)
+        for i in 0..load64(cfgs)
+            cfg := tks_at(cfgs, i)
+            if load64(cfg + TK_ACME) != 0
+                names := load64(cfg + TK_NAMES)
+                for j in 0..load64(names)
+                    if str_at(tks_at(names, j)) == host
+                        return cfg
+    name := if sni == 0 then "a handshake without a server name" else "`{str_at(sni)}`"
+    ts_fail(st, 120, "no ACME challenge certificate for {name} (no_application_protocol)")
+    0
+
+## The protocol a challenge handshake agrees: `acme-tls/1`.
+fn tsa_protocol() int
+    str_addr("acme-tls/1")

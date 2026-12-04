@@ -1256,6 +1256,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1485](1485-prove-lanes-range-report.md) | `ail prove --lanes`: what byte ranges bought in lane kernels; `from_list` of literals is constant (prove.cmd.3) *(delegated)* | Accepted | 2026-12-03 |
 | [1488](1488-mid-size-blocks-from-thread-cache.md) | With threads, 10 to 14 KiB blocks come from the running thread's cache, a refill takes several (amends conc.par.24) *(delegated)* | Accepted | 2026-12-03 |
 | [1489](1489-vector-max-min-sqrt.md) | `max`, `min` and `sqrt` of `float` in vector lanes, bit-exact (native.vec.12) *(delegated)* | Accepted | 2026-12-03 |
+| [1532](1532-std-net-acme.md) | `std.net.acme`: an ACME client for automatic HTTPS (RFC 8555, 8737, 9773) *(delegated)* | Accepted | 2026-12-04 |
 | [1474](1474-list-u8-reads-in-registers.md) | `List[u8]` word reads keep the list in registers and join native.bce.21; `common_prefix` compares its first word inline *(delegated)* | Accepted | 2026-12-03 |
 | [1475](1475-sized-integer-bit-methods.md) | Bit methods and operators on the sized integers, in the type's width (type.num.23) *(delegated)* | Accepted | 2026-12-03 |
 | [1479](1479-straight-line-list-headers.md) | Straight-line list accesses read the list header once (native.bce.22) *(delegated)* | Accepted | 2026-12-03 |
@@ -1270,3 +1271,11 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1492](1492-gpu-vector-put.md) | `gpu.Vec.put`: an offloaded comprehension writes a vector in place (std.gpu.57) *(delegated)* | Accepted | 2026-12-04 |
 | [1493](1493-gpu-offload-by-work.md) | GPU offload is decided by work (threads times the emitter's per-thread cost), not by thread count (amends std.gpu.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1497](1497-unicode-general-category.md) | `std.unicode` general category: `category(c)`, `is_letter`, `is_mark`, `is_number`, `is_punct`, `is_symbol` (`std.unicode.20-21`) *(delegated)* | Accepted | 2026-12-04 |
+| [1530](1530-conn-send-file.md) | `Conn.send_file`: zero-copy file sends on a connection (std.net.96) *(delegated)* | Accepted | 2026-12-04 |
+| [1531](1531-tls-certs-from-text-and-sni.md) | TLS certificates from text, SNI over many certificates, `set_certs` (std.net.97) *(delegated)* | Accepted | 2026-12-04 |
+| [1532](1532-tls-server-session-tickets.md) | Session tickets and resumption on the TLS server, `c.resumed()` (std.net.98) *(delegated)* | Accepted | 2026-12-04 |
+| [1533](1533-tls12-on-the-server.md) | TLS 1.2 on the TLS server: opt-in `allow_tls12`, ECDHE and AEAD only, `c.tls_version()` (std.net.99) *(delegated)* | Accepted | 2026-12-04 |
+| [1534](1534-tls-acme-challenge-certificates.md) | ACME TLS-ALPN-01 challenge certificates on the TLS server, picked by `acme-tls/1` and exact name (std.net.100) *(delegated)* | Accepted | 2026-12-04 |
+| [1535](1535-tls-ocsp-stapling.md) | OCSP stapling on the TLS server: `l.set_ocsp(i, response)`, checked against the certificate, TLS 1.3 and 1.2 (std.net.101) *(delegated)* | Accepted | 2026-12-04 |
+| [1536](1536-tls-client-certificates.md) | Client certificates on the TLS server (mTLS): `l.verify_clients(roots, required)`, `c.client_cert()`, `c.client_name()`, no resumption (std.net.102) *(delegated)* | Accepted | 2026-12-04 |
+| [1537](1537-listen-options.md) | `net.listen_with`: backlog, `SO_REUSEPORT`, adopting an inherited listener, `l.fd()` (std.net.103) *(delegated)* | Accepted | 2026-12-04 |
