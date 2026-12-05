@@ -124,6 +124,8 @@ fn sc_entry(ws int, path str) int
 
 ## Shell sort of the entries in `data[0..n]` by their paths' bytes.
 fn sc_sort(data int, n int)
+    # The entries move in place (ADR 1541).
+    store_wb_words(data, n)
     mut gap := n / 2
     while gap > 0
         for i in gap..n
@@ -437,10 +439,10 @@ fn sc_spawn(ws int, path str)
 ## a buffer of its own.
 fn scan_chunk(rec int)
     job := load64(rec + T_ARGS)
-    store64(job, alloc_raw(SC_BUF_SIZE, KIND_BYTES))
+    store_wb_put(job, alloc_raw(SC_BUF_SIZE, KIND_BYTES))
     r := sc_walk(job, str_at(load64(job + SW_PATH)), 99)
     store64(job + SW_ERR, r)
-    store64(job, 0)
+    store_wb_put(job, 0)
 
 ## Whether job `job` ended and read its directory.
 fn sc_job_ok(job int) bool
@@ -510,7 +512,7 @@ fn fs_scan(root str, same_device bool, at str) int
     store64(ws + SW_FE, list_addr(List[int]()))
     store64(ws + SW_FS, list_addr(List[int]()))
     sc_merge(ws)
-    store64(ws, 0)
+    store_wb_put(ws, 0)
     s := obj_new(16, 4)
     store64(s, load64(ws + SW_FE))
     store64(s + 8, load64(ws + SW_FS))
