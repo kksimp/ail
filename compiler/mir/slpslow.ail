@@ -1,0 +1,243 @@
+## Slow operations of two passes in two lanes (native.vec.13, ADR pending). An unrolled block (native.unroll.1)
+## computes `mag := dt / (d2 * d2.sqrt())` once per pair of an n-body step: ten square roots and ten divisions,
+## each waiting on the one before it in program order only because the pass that reads `mag` comes first. Two
+## such chains, one per lane, become one `vsqrt` and one `vfdiv`: the chain of the later pass moves up to just
+## before the first reader of the earlier one, then both run as one two-lane computation.
+##
+## A seed is a `sqrt`; its tail is the run of `float` arithmetic that reads only it (one reader each), the
+## `sqrt`'s operand, or a value defined before the block (copied into both lanes). Two seeds pair when their tails
+## have the same shape. The later seed's input and what it needs inside the block move up, unless one of them is
+## not pure or a load, or a load would cross a store that may touch its element or anything that may call or trap.
+## Every lane does its scalar operation with the operands in the written order, so every result has the bits of
+## the scalar code. `AIL_OPT_OFF=slpslow` turns it off.
+
+## One `sqrt` and what follows it.
+struct SlowTail
+    ## The positions of the `sqrt` and of each operation of the tail, in order.
+    at List[int]
+    ## The `sqrt`'s operand and the tail's result.
+    input int
+    out int
+    ## Per operation after the `sqrt`: which operand is the chain (0 or 1) and the other one, -1 for the input.
+    side List[int]
+    other List[int]
+    shape str
+
+pub fn slow_packs(mut g Func)
+    if opt_off("slpslow") or g.name.starts_with("rt.")
+        return
+    mut consts := Map[int, int]()
+    for blk in g.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+    for b in 0..g.blocks.len()
+        mut seeds := 0
+        for i in g.blocks[b].insts
+            if i.op == "sqrt"
+                seeds += 1
+        # Each pairing moves code, so the block is looked at again until none is left.
+        mut round := 0
+        while seeds >= 2 and round < seeds
+            round += 1
+            if not slow_pair_one(mut g, b, consts)
+                break
+
+## Pair the first two seeds of block `b` that can pair; false when none can.
+fn slow_pair_one(mut g Func, b int, consts Map[int, int]) bool
+    insts := g.blocks[b].insts
+    n := insts.len()
+    nv := g.vals.len()
+    mut pos := [-1 for _ in 0..nv]
+    for k in 0..n
+        if insts[k].dst >= 0
+            pos[insts[k].dst] = k
+    mut uses := [0 for _ in 0..nv]
+    for blk in g.blocks
+        for i in blk.insts
+            for u in i.operands()
+                if u >= 0
+                    uses[u] += 1
+        for u in blk.term.uses()
+            if u >= 0
+                uses[u] += 1
+    mut tails := List[SlowTail]()
+    for k in 0..n
+        if insts[k].op == "sqrt" and insts[k].dst >= 0 and g.vals[insts[k].dst] == Ty.Float
+            tails.push(slow_tail(g, insts, pos, uses, k))
+    for x in 0..tails.len()
+        for y in x + 1..tails.len()
+            if tails[x].shape != tails[y].shape
+                continue
+            # Each seed pairs at most once: it is gone once paired.
+            if slow_try(mut g, b, insts, pos, consts, tails[x], tails[y])
+                return true
+    false
+
+## The tail of the `sqrt` at `k`.
+fn slow_tail(g Func, insts List[Inst], pos List[int], uses List[int], k int) SlowTail
+    input := insts[k].arg(0)
+    mut t := SlowTail(at: [k], input: input, out: insts[k].dst, side: [], other: [], shape: "sqrt")
+    mut cur := insts[k].dst
+    mut at := k
+    while uses[cur] == 1
+        mut next := -1
+        for q in at + 1..insts.len()
+            if insts[q].operands().contains(cur)
+                next = q
+                break
+        if next < 0
+            break
+        u := insts[next]
+        if not slow_arith(u.op) or u.dst < 0 or g.vals[u.dst] != Ty.Float or u.arg(0) == u.arg(1)
+            break
+        side := if u.arg(0) == cur then 0 else 1
+        o := u.arg(1 - side)
+        mut other := -2
+        if o == input
+            other = -1
+        elif pos[o] < 0
+            other = o
+        if other == -2
+            break
+        t.at.push(next)
+        t.side.push(side)
+        t.other.push(other)
+        what := if other == -1 then "in" else "v{other}"
+        t.shape = "{t.shape}|{u.op}{side}{what}"
+        cur = u.dst
+        at = next
+    t.out = cur
+    t
+
+fn slow_arith(op str) bool
+    op == "fadd" or op == "fsub" or op == "fmul" or op == "fdiv"
+
+## Pair the tails `a` (the earlier) and `c`: move what `c`'s input needs up to the first reader of either result,
+## then compute both tails there in two lanes.
+fn slow_try(
+    mut g Func,
+    b int,
+    insts List[Inst],
+    pos List[int],
+    consts Map[int, int],
+    a SlowTail,
+    c SlowTail,
+) bool
+    n := insts.len()
+    # Only a tail with a slow operation besides its `sqrt` pays for the pack and the two lane reads.
+    if a.at.len() < 2
+        return false
+    mut first := n
+    for q in 0..n
+        ops := insts[q].operands()
+        if ops.contains(a.out) or ops.contains(c.out)
+            first = q
+            break
+    # The earlier tail must be done before the first reader; the later one's operations all come after it.
+    if a.at[a.at.len() - 1] >= first or c.at[0] < first
+        return false
+    # What moves: `c`'s input and what it reads inside the block, from `first` on.
+    mut moving := [false for _ in 0..n]
+    mut work := [c.input]
+    while work.len() > 0
+        v := work.pop() else break
+        p := pos[v]
+        if p < first or moving[p]
+            continue
+        i := insts[p]
+        if not slow_movable(i)
+            return false
+        moving[p] = true
+        for u in i.operands()
+            if u >= 0
+                work.push(u)
+    # A moved load must not cross a store that may touch its element, nor anything else that is not pure.
+    for p in first..n
+        if not moving[p] or not slow_load(insts[p])
+            continue
+        for q in first..p
+            if moving[q]
+                continue
+            j := insts[q]
+            if j.is_pure() or slow_load(j) or j.op == "data"
+                continue
+            if slow_store(j) and slow_apart(insts[p], j, consts)
+                continue
+            return false
+    # The lanes, built at `first`.
+    mut vec := List[Inst]()
+    lane := slow_val(mut g, Ty.Vec2)
+    vec.push(inst(lane, "vpack", [a.input, c.input]))
+    mut cur := slow_val(mut g, Ty.Vec2)
+    vec.push(inst(cur, "vsqrt", [lane]))
+    mut splats := Map[int, int]()
+    for k in 0..a.side.len()
+        o := a.other[k]
+        mut x := lane
+        if o >= 0
+            x = splats.get(o) else -1
+            if x < 0
+                x = slow_val(mut g, Ty.Vec2)
+                vec.push(inst(x, "vsplat", [o]))
+                splats[o] = x
+        op := insts[a.at[k + 1]].op
+        d := slow_val(mut g, Ty.Vec2)
+        args := if a.side[k] == 0 then [cur, x] else [x, cur]
+        vec.push(inst(d, "v{op}", args))
+        cur = d
+    vec.push(inst(a.out, "vlane", [cur]))
+    mut hi := inst(c.out, "vlane", [cur])
+    hi.imm = 1
+    vec.push(hi)
+    mut gone := [false for _ in 0..n]
+    for p in a.at
+        gone[p] = true
+    for p in c.at
+        gone[p] = true
+    mut out := List[Inst]()
+    for q in 0..first
+        if not gone[q]
+            out.push(insts[q])
+    for q in first..n
+        if moving[q]
+            out.push(insts[q])
+    out.extend(vec)
+    for q in first..n
+        if not moving[q] and not gone[q]
+            out.push(insts[q])
+    g.blocks[b].insts = out
+    true
+
+fn slow_val(mut g Func, t Ty) int
+    g.vals.push(t)
+    g.names.push("")
+    g.vals.len() - 1
+
+## What may move up: a load of elements, or pure arithmetic that cannot trap.
+fn slow_movable(i Inst) bool
+    if i.dst < 0
+        return false
+    slow_load(i) or i.is_pure() and i.op != "div" and i.op != "rem"
+
+fn slow_load(i Inst) bool
+    i.op == "ldx" or i.op == "vldx"
+
+fn slow_store(i Inst) bool
+    i.op == "stx" or i.op == "vstx"
+
+## Whether a load and a store touch different elements of one base: the same index value, or two constant
+## indexes, with element ranges that do not meet.
+fn slow_apart(ld Inst, st Inst, consts Map[int, int]) bool
+    if ld.arg(0) != st.arg(0) or ld.imm != st.imm
+        return false
+    mut lo := ld.elem_off()
+    mut so := st.elem_off()
+    if ld.arg(1) != st.arg(1)
+        lc := consts.get(ld.arg(1)) else return false
+        sc := consts.get(st.arg(1)) else return false
+        lo += lc
+        so += sc
+    lw := if ld.op == "vldx" then 2 else 1
+    sw := if st.op == "vstx" then 2 else 1
+    lo + lw <= so or so + sw <= lo

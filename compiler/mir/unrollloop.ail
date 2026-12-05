@@ -11,8 +11,7 @@
 ## by 1, leaves only from its header, has one latch that jumps back, never
 ## returns, carries a value besides its counter (loops that only store by
 ## index are left to the vector passes), runs at most `UNROLL_TRIP` passes and
-## has `trip * instructions <= UNROLL_BUDGET`. A nest goes whole, outer loop
-## first, when all its copies fit `UNROLL_NEST_BUDGET` (ADR 1528).
+## has `trip * instructions <= UNROLL_BUDGET`.
 
 ## The most passes a loop may have.
 UNROLL_TRIP := 16
@@ -26,16 +25,12 @@ pub fn unroll_loops(f Func) Func
         return f
     mut g := f
     mut changed := false
-    mut nested := false
     mut round := 0
     while round < 16
         round += 1
-        did := unroll_one(mut g, nested)
-        if did == UNROLL_NONE
+        if not unroll_one(mut g)
             break
         changed = true
-        if did == UNROLL_NEST
-            nested = true
         # The original loop is unreachable now; dropping it lets the next
         # round see the loops around it, and folding makes the bounds of
         # the loops a nest's copies hold constants (`for j in i + 1..5`).
@@ -60,34 +55,26 @@ struct Unroll
     trip int
     latch int
 
-## What `unroll_one` did.
-UNROLL_NONE := 0
-UNROLL_LOOP := 1
-UNROLL_NEST := 2
-
-## Unroll one loop. An innermost loop must carry a value besides its counter,
-## unless a nest of this function was unrolled (`nested`): its inner loops,
-## now counting between constants, carry nothing and go too (ADR 1528).
-fn unroll_one(mut g Func, nested bool) int
+fn unroll_one(mut g Func) bool
     defs := defs_of(g)
     loops := find_loops(g)
     for lp in loops
         if not is_innermost(loops, lp)
             continue
-        u := unroll_plan(g, defs, lp, UNROLL_BUDGET, if nested then 1 else 2) else continue
+        u := unroll_plan(g, defs, lp, UNROLL_BUDGET) else continue
         unroll_apply(mut g, lp, u)
-        return UNROLL_LOOP
+        return true
     # A nest goes whole: its outer loop first, so that each copy's inner loop
     # counts between constants and the next rounds take it (native.unroll.1).
     for lp in loops
         if is_innermost(loops, lp)
             continue
-        u := unroll_plan(g, defs, lp, UNROLL_NEST_BUDGET, 1) else continue
+        u := unroll_plan(g, defs, lp, UNROLL_NEST_BUDGET) else continue
         if not unroll_nest_fits(g, defs, loops, lp, u)
             continue
         unroll_apply(mut g, lp, u)
-        return UNROLL_NEST
-    UNROLL_NONE
+        return true
+    false
 
 ## The most instructions a nest may grow to, its inner loops unrolled too.
 UNROLL_NEST_BUDGET := 1000
@@ -138,13 +125,12 @@ fn unroll_nest_fits(g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, u
             total += g.blocks[b].insts.len() * u.trip
     total <= UNROLL_NEST_BUDGET
 
-## `params`: the fewest header parameters the loop must have (2: it carries a value besides its counter).
-fn unroll_plan(g Func, defs List[Def], lp LoopInfo, budget int, params int) Unroll?
+fn unroll_plan(g Func, defs List[Def], lp LoopInfo, budget int) Unroll?
     if lp.exits != 1 or lp.pre < 0 or lp.latches.len() != 1
         return none
     h := g.blocks[lp.header]
     t := h.term
-    if h.params.len() < params
+    if h.params.len() < 1
         or t.kind != "branch"
         or not lp.member[t.targets[0]]
         or lp.member[t.targets[1]]
