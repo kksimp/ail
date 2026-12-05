@@ -1,0 +1,117 @@
+## The block-sum kernels of the two mixture-of-experts GGUF formats (type.bytes.61, ADR 1500): `rt.vec_q50` (Q5_0, 22-byte
+## blocks) and `rt.vec_qmx` (MXFP4, 17-byte blocks) of compiler/rt/native/bq_moe.ail, whose AIL bodies are their
+## definitions. rdi = p, rsi = q, rdx = nb (not 0), rcx = out. The loop is that of `rt.vec_q40` (kernels_q40.ail): four
+## blocks a pass joined by `vphaddd` into four words, then the blocks left one at a time.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_qmoe_kernel(name str) bool
+    name == "rt.vec_q50" or name == "rt.vec_qmx"
+
+## One block into the eight doublewords of ymm `r`, whose sum is the block's; the block at `[rdi + o]`, its activations at
+## `[rsi + x]`. The 16 nibble bytes are broadcast to both lanes, the high lane shifted right by 4 (ymm7) and all masked
+## with 15 (ymm4): weights 0..15 in the low lane, 16..31 in the high one.
+## Q5_0: `vpshufb` by ymm12 copies byte `i / 8` of `qh` (broadcast) to byte `i`, `vpand` and `vpcmpeqb` with the bits
+## `1 << (i % 8)` (ymm13) make 0xff where weight `i`'s fifth bit is set, and `vpandn` with 16 (ymm6) leaves 16 where it is
+## clear; `vpmaddubsw` of the nibbles and of that by the activations, their word difference, is `sum((q - 16) * x)` in
+## pairs (each under 8192 in size, never saturating).
+## MXFP4: `vpshufb` of the table ymm12 by the nibbles is `kvalues[nibble] + 12` (0 to 24, unsigned); less `12 * x` (ymm6)
+## it is `kvalues[nibble] * x` in pairs (under 6200 in size).
+## `vpmaddwd` by ones (ymm5) widens the words to doublewords.
+fn qmoe_block(mut a Asm, q5 bool, o int, x int, r int)
+    a.vbroadcasti128_rm(1, at(RDI, o + (if q5 then 6 else 1)))
+    a.vpsrlvd256(1, 1, 7)
+    a.vint_rr(1, 1, 219, 1, 1, 4)
+    if q5
+        a.vint_rm(1, 2, 88, 2, 0, at(RDI, o + 2))
+        a.vint_rr(1, 2, 0, 2, 2, 12)
+        a.vint_rr(1, 1, 219, 2, 2, 13)
+        a.vint_rr(1, 1, 116, 2, 2, 13)
+        a.vint_rr(1, 1, 223, 2, 2, 6)
+        a.vint_rm(1, 2, 4, 1, 1, at(RSI, x))
+        a.vint_rm(1, 2, 4, 2, 2, at(RSI, x))
+        a.vint_rr(1, 1, 249, 2, 1, 2)
+    else
+        a.vint_rr(1, 2, 0, 1, 12, 1)
+        a.vint_rm(1, 2, 4, 2, 1, at(RSI, x))
+        a.vint_rm(1, 2, 4, 3, 6, at(RSI, x))
+        a.vint_rr(1, 1, 249, 2, 2, 3)
+    a.vint_rr(1, 1, 245, r, 2, 5)
+
+## A 64-bit `v` broadcast to the four quadwords of ymm `r` (through rax).
+fn qmoe_splat(mut a Asm, r int, v int)
+    a.mov_ri(RAX, v)
+    a.vmovq_xr(r, RAX)
+    a.vpbroadcastq(r, r)
+
+## The 32 bytes of the quadwords `q0` to `q3` into ymm `r`, through the stack at `[rsp]`.
+fn qmoe_quads(mut a Asm, r int, q0 int, q1 int, q2 int, q3 int)
+    qs := [q0, q1, q2, q3]
+    for i in 0..4
+        a.mov_ri(RAX, qs[i])
+        a.mov_mr(at(RSP, 8 * i), RAX)
+    a.vmovdqu_rm(1, r, at(RSP, 0))
+
+pub fn gen_qmoe_kernel(mut a Asm, name str)
+    if not is_qmoe_kernel(name)
+        unreachable("x64: no kernel {name} yet")
+    q5 := name == "rt.vec_q50"
+    st := if q5 then 22 else 17
+    qmoe_splat(mut a, 4, 1085102592571150095)
+    qmoe_splat(mut a, 5, 281479271743489)
+    a.alu_ri("sub", RSP, 32)
+    qmoe_quads(mut a, 7, 0, 0, 17179869188, 17179869188)
+    if q5
+        # 16 in every byte; the index `i / 8` of byte `i`; the bits `1 << (i % 8)`.
+        qmoe_splat(mut a, 6, 1157442765409226768)
+        qmoe_quads(mut a, 12, 0, 72340172838076673, 144680345676153346, 217020518514230019)
+        qmoe_splat(mut a, 13, -9205322385119247871)
+    else
+        # 12 in every byte; `kvalues + 12` in both lanes.
+        qmoe_splat(mut a, 6, 868082074056920076)
+        lo := 1735031616625839372
+        hi := 1132531488000780
+        qmoe_quads(mut a, 12, lo, hi, lo, hi)
+    a.alu_ri("add", RSP, 32)
+    top := a.label()
+    tail := a.label()
+    one := a.label()
+    done := a.label()
+    a.bind(top)
+    a.alu_ri("cmp", RDX, 4)
+    a.jcc(CC_B, tail)
+    a.prefetch(at(RDI, 4096), 1)
+    for k in 0..4
+        qmoe_block(mut a, q5, st * k, 32 * k, 8 + k)
+    a.vphaddd256(8, 8, 9)
+    a.vphaddd256(10, 10, 11)
+    a.vphaddd256(8, 8, 10)
+    a.vextracti128_hi(9, 8)
+    a.vpaddd_rrr(8, 8, 9)
+    a.vpmovsxdq(8, 8)
+    a.vmovups_mr(at(RCX, 0), 8)
+    a.alu_ri("add", RDI, 4 * st)
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("sub", RDX, 4)
+    a.jmp(top)
+    a.bind(tail)
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_E, done)
+    a.bind(one)
+    qmoe_block(mut a, q5, 0, 0, 8)
+    a.vphaddd256(8, 8, 8)
+    a.vphaddd256(8, 8, 8)
+    a.vextracti128_hi(9, 8)
+    a.vpaddd_rrr(8, 8, 9)
+    a.vpmovsxdq(8, 8)
+    a.vmovq_rx(RAX, 8)
+    a.mov_mr(at(RCX, 0), RAX)
+    a.alu_ri("add", RDI, st)
+    a.alu_ri("add", RSI, 32)
+    a.alu_ri("add", RCX, 8)
+    a.alu_ri("sub", RDX, 1)
+    a.jcc(CC_NE, one)
+    a.bind(done)
+    a.vzeroupper()
+    a.ret()

@@ -1,7 +1,8 @@
 ## The 8-bit key and value cache of a decode step (type.bytes.57, ADR 1470): `out.push_q8_0(x)` on a `List[u8]` writes
 ## Q8_0 blocks (a half-precision scale `d`, then 32 `i8`), and `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)` on a
-## `List[float]` adds the weighted value rows of such a cache. The scores are `rows_q8_0` (type.bytes.33) of the query's
-## `pack_i8`: exact integer block sums, so nothing here computes them.
+## `List[float]` adds the weighted value rows of such a cache. `sc.scores_q8_0(q, qb, rep, kc, kb, step, hd, n, scale)`
+## (type.bytes.60) pushes the scores of `rep` query heads against such keys: the query in `i8`, exact integer block sums
+## and their fold in one pass (`rt.vec_scoresq8`).
 ##
 ## The writer rounds each number to half precision first and then only does operations whose results are exact or
 ## correctly rounded from exact operands (see `kvq_block`), so a GPU writer fed the same halves gives the same bytes.
@@ -79,7 +80,8 @@ fn kvq_mix_check(m int, wn int, t0 int, wstride int, rep int, vn int, vb int, st
 ## `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)`: for head `j` of `rep` and feature `i` of its `hd`, with
 ## `w = wt[t0 + j * wstride + t]` and `d`, `q` the scale and weight of feature `i` in value row `t`, for `t` from 0 to
 ## `n - 1` in order: `out[j * hd + i] = out[j * hd + i] + (w * d) * q`, each product and sum rounded on its own. One
-## `vec_mixq8` call a head and block of 32 features.
+## `rt.vec_mixq8x2` call a pair of heads and half block of 16 features (each value row widened once for both), then one
+## `vec_mixq8` call a block for an odd head left. Every feature gets the same operations in the same order either way.
 fn kvq_mix_q8_0(
     out List[int],
     wt List[int],
@@ -98,7 +100,22 @@ fn kvq_mix_q8_0(
     d := load64(list_addr(out) + 16)
     wd := load64(list_addr(wt) + 16) + 8 * t0
     vd := str_addr(vc) + 16 + vb
-    for j in 0..rep
+    blk := alloc(64, KIND_ATOMIC)
+    store64(blk + 24, step)
+    store64(blk + 32, n)
+    mut j := 0
+    while j + 2 <= rep
+        store64(blk, wd + 8 * j * wstride)
+        store64(blk + 8, wd + 8 * (j + 1) * wstride)
+        for b in 0..hd / 32
+            for h in [0, 16]
+                store64(blk + 16, vd + 34 * b)
+                store64(blk + 40, d + 8 * (j * hd + 32 * b + h))
+                store64(blk + 48, d + 8 * ((j + 1) * hd + 32 * b + h))
+                store64(blk + 56, h)
+                vec_mixq8x2(blk)
+        j += 2
+    if j < rep
         for b in 0..hd / 32
             vec_mixq8(wd + 8 * j * wstride, vd + 34 * b, step, n, d + 8 * (j * hd + 32 * b))
 
@@ -115,6 +132,150 @@ fn vec_mixq8(w int, v int, step int, n int, out int)
             q := if x < 128 then x else x - 256
             storef(out + 8 * i, loadf(out + 8 * i) + c * q.to_float())
 
+## Why `scores_q8_0` cannot run: 0 none, else a code of `kvq_trap`. `kn` is the bytes of `kc`.
+fn kvq_scores_check(q List[int], qb int, rep int, kn int, kb int, step int, hd int, n int) int
+    if hd < 32
+        or hd > 4096
+        or hd % 32 != 0
+        or n < 0
+        or n > 134217728
+        or step < 0
+        or step > 1099511627776
+        or kb < 0
+        or kb > 1099511627776
+        return 7
+    qn := load64(list_addr(q))
+    qd := load64(list_addr(q) + 16)
+    if rep < 1 or rep > 1024 or rep * n > 134217728
+        return 11
+    if qb < 0 or qb > qn or rep * hd > qn - qb
+        return 8
+    if n > 0 and kb + (n - 1) * step + 34 * (hd / 32) > kn
+        return 9
+    for i in 0..rep * hd
+        if float_bits(loadf(qd + 8 * (qb + i))).shr(52).bit_and(2047) == 2047
+            return 10
+    0
+
+## The query block of the 32 doubles at `src` in `i8` (type.bytes.60): `s` = 1 when the largest magnitude `a` is 0, else
+## `a / 127`; each byte `round(x / s)`, halves away from zero (`floor` of the magnitude and its exact remainder, so no
+## rounding of `+ 0.5` decides it), at most 127 in magnitude, at `dst`. Returns `s`.
+fn kvq_query(src int, dst int) float
+    mut a := 0.0
+    for i in 0..32
+        x := loadf(src + 8 * i)
+        ax := if x < 0.0 then 0.0 - x else x
+        if ax > a
+            a = ax
+    s := if a == 0.0 then 1.0 else a / 127.0
+    for i in 0..32
+        v := loadf(src + 8 * i) / s
+        av := if v < 0.0 then 0.0 - v else v
+        mut m := av.to_int()
+        if av - m.to_float() >= 0.5
+            m += 1
+        m = m.min(127)
+        store8(dst + i, (if v < 0.0 then 0 - m else m).bit_and(255))
+    s
+
+## `sc.scores_q8_0(q, qb, rep, kc, kb, step, hd, n, scale)`: pushes `rep * n` numbers, the `n` of query head `j` before
+## those of head `j + 1`. One `rt.vec_scoresq8` call a head (its query rounded by `kvq_query`); on ARM64 without the dot
+## product instructions the definition runs.
+fn kvq_scores_q8_0(
+    sc List[int],
+    q List[int],
+    qb int,
+    rep int,
+    kc str,
+    kb int,
+    step int,
+    hd int,
+    n int,
+    scale float,
+)
+    list_reserve(sc, 0, rep * n, 1, 8)
+    p := list_addr(sc)
+    len := load64(p)
+    if n > 0
+        d := load64(p + 16)
+        nb := hd / 32
+        qd := load64(list_addr(q) + 16) + 8 * qb
+        qi := alloc(hd, KIND_ATOMIC)
+        sx := alloc(8 * nb, KIND_ATOMIC)
+        blk := alloc(64, KIND_ATOMIC)
+        store64(blk, qi)
+        store64(blk + 8, sx)
+        store64(blk + 24, step)
+        store64(blk + 32, nb)
+        store64(blk + 40, n)
+        storef(blk + 56, scale)
+        sdot := target() == 0 or target() == 3 or dp_ok()
+        for j in 0..rep
+            for b in 0..nb
+                storef(sx + 8 * b, kvq_query(qd + 8 * (j * hd + 32 * b), qi + 32 * b))
+            store64(blk + 16, str_addr(kc) + 16 + kb)
+            store64(blk + 48, d + 8 * (len + j * n))
+            if sdot
+                vec_scoresq8(blk)
+            else
+                kvq_scores_def(blk)
+    store64(p, len + rep * n)
+
+## `rt.vec_scoresq8(blk)` (type.bytes.60): one head's scores against `n` keys (an assembled kernel on x86-64, AVX2, and
+## ARM64, `sdot`; this body is its definition). The words of `blk`: 0 the head's `hd` query bytes (`i8`), 8 its `nb`
+## block scales (doubles), 16 the first key row, 24 the bytes from a row to the next, 32 `nb` (from 1), 40 `n` (from 1),
+## 48 where the `n` scores go (a double a key), 56 `scale` (a double).
+fn vec_scoresq8(blk int)
+    kvq_scores_def(blk)
+
+## The definition of `rt.vec_scoresq8`: for key `t`, `acc` from 0 adds `d * (s * v)` a block in order (`v` the exact sum
+## of the 32 products of query and key bytes, `s` the query block's scale, `d` the key block's half), each operation
+## rounded on its own; the score is `acc * scale`.
+fn kvq_scores_def(blk int)
+    qi := load64(blk)
+    sx := load64(blk + 8)
+    k := load64(blk + 16)
+    step := load64(blk + 24)
+    nb := load64(blk + 32)
+    out := load64(blk + 48)
+    scale := loadf(blk + 56)
+    for t in 0..load64(blk + 40)
+        mut acc := 0.0
+        for b in 0..nb
+            kb := k + t * step + 34 * b
+            mut v := 0
+            for i in 0..32
+                x := load8(kb + 2 + i)
+                y := load8(qi + 32 * b + i)
+                v += (if x < 128 then x else x - 256) * (if y < 128 then y else y - 256)
+            acc = acc
+                + bytes_conv_f16_bits(load8(kb) + load8(kb + 1) * 256)
+                    * (loadf(sx + 8 * b) * v.to_float())
+        storef(out + 8 * t, acc * scale)
+
+## `rt.vec_mixq8x2(blk)` (type.bytes.57): `vec_mixq8` for two heads and 16 features of a block at once, each value row's
+## 16 weights widened once (an assembled kernel on x86-64 and ARM64; this body is its definition). The words of `blk`: 0
+## and 8 the weights of heads `a` and `b` (a double a row), 16 the first value block, 24 the bytes from a row to the next,
+## 32 the rows (from 1), 40 and 48 the 16 doubles of `a` and `b` added to, 56 the first feature (0 or 16).
+fn vec_mixq8x2(blk int)
+    wa := load64(blk)
+    wb := load64(blk + 8)
+    v := load64(blk + 16)
+    step := load64(blk + 24)
+    oa := load64(blk + 40)
+    ob := load64(blk + 48)
+    h := load64(blk + 56)
+    for t in 0..load64(blk + 32)
+        b := v + t * step
+        d := bytes_conv_f16_bits(load8(b) + load8(b + 1) * 256)
+        ca := loadf(wa + 8 * t) * d
+        cb := loadf(wb + 8 * t) * d
+        for i in 0..16
+            x := load8(b + 2 + h + i)
+            q := (if x < 128 then x else x - 256).to_float()
+            storef(oa + 8 * i, loadf(oa + 8 * i) + ca * q)
+            storef(ob + 8 * i, loadf(ob + 8 * i) + cb * q)
+
 fn kvq_trap(code int, name str, head str, tail str)
     flush()
     out_str(head)
@@ -130,8 +291,18 @@ fn kvq_trap(code int, name str, head str, tail str)
         out_str("` needs `n` from 0 to 134217728 and offsets and strides that are not negative\n")
     elif code == 5
         out_str("` needs every head's `n` weights from `t0 + j * wstride` inside the weights\n")
-    else
+    elif code == 6
         out_str("` needs every value row, `hd / 32` blocks of 34 bytes from `vb + t * step`, inside the cache bytes\n")
+    elif code == 7
+        out_str("` needs `hd` a multiple of 32 from 32 to 4096, `n` from 0 to 134217728 and offsets and strides that are not negative\n")
+    elif code == 8
+        out_str("` needs `q[qb..qb + rep * hd]` to be inside the query list\n")
+    elif code == 9
+        out_str("` needs every key row, `hd / 32` blocks of 34 bytes from `kb + t * step`, inside the cache bytes\n")
+    elif code == 10
+        out_str("` needs every query number finite\n")
+    else
+        out_str("` needs `rep` from 1 to 1024 and `rep * n` at most 134217728\n")
     trap_tail(tail)
     trace_frames(tail)
     flush_to(2)
