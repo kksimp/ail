@@ -1,0 +1,574 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## TLS 1.2 on the native TLS server (std.net.99, ADR 1533, RFC 5246), for
+## clients that don't speak TLS 1.3, on a listener that allows it
+## (`l.allow_tls12(true)`). Only what is still considered strong: ephemeral
+## ECDH (X25519, else secp256r1) with an AEAD (AES-128-GCM and AES-256-GCM,
+## RFC 5288; ChaCha20-Poly1305, RFC 7905), signed with the listener's ECDSA
+## P-256 or RSA key (RSA-PSS when the client offers it, else PKCS#1 v1.5).
+## No static RSA key exchange, no CBC, no compression, no renegotiation, no
+## session resumption. The extended master secret (RFC 7627) is used when
+## the client offers it, and renegotiation_info (RFC 5746) is answered.
+## The server random ends in the TLS 1.3 downgrade marker (RFC 8446 4.1.3).
+##
+## The handshake is two steps of `ts_step`: the ClientHello answered with
+## ServerHello, Certificate, ServerKeyExchange and ServerHelloDone
+## (`ts12_flight`), then the client's ClientKeyExchange, ChangeCipherSpec and
+## Finished, answered with ChangeCipherSpec and Finished (`ts12_finish`).
+## After it the record layer seals and opens TLS 1.2 records
+## (`ts12_seal_record`, `ts12_open_record`), which tls_client.ail calls when
+## `ts12_on` is true.
+
+# The handshake's secrets and randoms (TSS_MS), a block of TS12_BYTES:
+# client random, server random, master secret, our ECDH secret, the group,
+# whether the extended master secret is used, and the signature scheme.
+TS12_CR := 0
+TS12_SR := 32
+TS12_MS := 64
+TS12_ECDH := 112
+TS12_GROUP := 152
+TS12_EMS := 160
+TS12_SCHEME := 168
+TS12_BYTES := 176
+
+## Whether `s` is a TLS 1.2 suite for an RSA (`rsa`) or ECDSA key:
+## ECDHE with AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305.
+fn ts12_suite_ok(rsa bool, s int) bool
+    if rsa
+        return s == 49199 or s == 49200 or s == 52392
+    s == 49195 or s == 49196 or s == 52393
+
+## Whether the connection state `st` is a server's TLS 1.2 connection.
+fn ts12_on(st int) bool
+    load64(st + TS_ROLE) == 1 and load64(st + TSS_V12) != 0
+
+fn ts12_chacha(st int) bool
+    s := load64(st + TS_SUITE)
+    s == 52392 or s == 52393
+
+## Whether the TLS 1.2 suite `s` uses SHA-384 (its PRF and transcript).
+fn ts12_sha384(s int) bool
+    s == 49196 or s == 49200
+
+## The ClientHello of a client that doesn't offer TLS 1.3, parsed into `info`:
+## 2 to go on with TLS 1.2, or an error. `alpn` and `alpnn` are the client's
+## protocol list.
+fn ts12_hello(st int, info int, alpn int, alpnn int) int
+    set := load64(st + TSS_SET)
+    if load64(set + TKS_TLS12) == 0
+        return ts_fail(
+            st,
+            70,
+            "the client offers only TLS 1.2 or older; this listener speaks TLS 1.3 only (protocol_version; `allow_tls12` lets TLS 1.2 in)",
+        )
+    if load64(info + TSH_LEGACY) < 771
+        return ts_fail(
+            st,
+            70,
+            "the client offers only TLS 1.1 or older; AIL's TLS server speaks TLS 1.2 and 1.3 (protocol_version)",
+        )
+    if load64(st + TSS_STAGE) == TSS_RETRY
+        return ts_fail(
+            st,
+            47,
+            "the client dropped TLS 1.3 after a HelloRetryRequest (illegal_parameter)",
+        )
+    groups := load64(info + TSH_GROUPS)
+    if groups.bit_and(3) == 0
+        return ts_fail(
+            st,
+            40,
+            "the client offers neither X25519 nor secp256r1 key exchange, the groups AIL's TLS server has (handshake_failure)",
+        )
+    sigs := load64(info + TSH_SIGS)
+    sign := load64(info + TSH_SIGN)
+    if sign == 0
+        return ts_fail(
+            st,
+            40,
+            "the client sent no signature_algorithms; AIL's TLS 1.2 server doesn't sign with SHA-1 (handshake_failure)",
+        )
+    cfg := ts_pick(st, load64(info + TSH_SNI), sigs, sign)
+    store64(st + TSS_CFG, cfg)
+    store64(st + TSS_SNI, load64(info + TSH_SNI))
+    scheme := ts12_scheme(cfg, sigs, sign)
+    if scheme == 0
+        return ts_fail(
+            st,
+            40,
+            "the client doesn't accept a signature this server's key makes (handshake_failure)",
+        )
+    store64(info + TSH_SCHEME, scheme)
+    rsa := load64(cfg + TK_KT) == TK_RSA
+    if not rsa and groups.bit_and(2) == 0
+        # In TLS 1.2 the client's groups also name the curves it verifies
+        # ECDSA certificates on (RFC 8422 section 5.1.1).
+        return ts_fail(
+            st,
+            40,
+            "the client doesn't offer secp256r1, the curve of this server's ECDSA certificate (handshake_failure)",
+        )
+    p := load64(info + TSH_SUITES)
+    mut suite := 0
+    mut i := 0
+    while i + 1 < load64(info + TSH_SUITESN) and suite == 0
+        s := tc_r16(p + i)
+        if ts12_suite_ok(rsa, s)
+            suite = s
+        i += 2
+    if suite == 0
+        return ts_fail(
+            st,
+            40,
+            "the client offers none of the TLS 1.2 ECDHE suites with AES-GCM or ChaCha20-Poly1305 for this server's key (handshake_failure)",
+        )
+    store64(info + TSH_SUITE, suite)
+    e := ts_alpn(st, info, alpn, alpnn)
+    if e != 0
+        return e
+    2
+
+## The signature scheme for a TLS 1.2 ServerKeyExchange with the pair `cfg`:
+## ECDSA P-256 with SHA-256; for RSA, RSA-PSS when offered, else PKCS#1 v1.5
+## with SHA-256, SHA-384 or SHA-512. 0 when the client takes none.
+fn ts12_scheme(cfg int, p int, n int) int
+    want := if load64(cfg + TK_KT) == TK_RSA then [2052, 2053, 2054, 1025, 1281, 1537] else [1027]
+    for s in want
+        mut i := 0
+        while i + 2 <= n
+            if tc_r16(p + i) == s
+                return s
+            i += 2
+    0
+
+## Sign `mn` bytes at `msg` with `scheme` for TLS 1.2: the signature's length
+## at `out`, or -1. PKCS#1 v1.5 schemes are signed here; the rest by `tk_sign`.
+fn ts12_sign(cfg int, scheme int, msg int, mn int, out int) int
+    if scheme == 1025 or scheme == 1281 or scheme == 1537
+        return ts12_rsa_pkcs1_sign(load64(cfg + TK_KEY), scheme.shr(8) - 4, msg, mn, out)
+    tk_sign(cfg, scheme, msg, mn, out)
+
+## RSASSA-PKCS1-v1_5 (RFC 8017 8.2.1) with hash `alg` (0 SHA-256, 1 SHA-384,
+## 2 SHA-512): the signature's length at `out`, or -1. Checked with the public
+## key before it is sent, as `tk_rsa_pss_sign` does.
+fn ts12_rsa_pkcs1_sign(words int, alg int, msg int, mn int, out int) int
+    np := load64(words)
+    nn := load64(words + 8)
+    ep := load64(words + 16)
+    en := load64(words + 24)
+    kb := (tk_bits(np, nn) + 7) / 8
+    di := rsa_digest_info(alg)
+    hl := sig_hlen(alg)
+    tn := di[1] + hl
+    if kb < tn + 11 or kb > 1024
+        return -1
+    em := alloc_raw(kb + 8, KIND_BYTES)
+    store8(em, 0)
+    store8(em + 1, 1)
+    for i in 2..kb - tn - 1
+        store8(em + i, 255)
+    store8(em + kb - tn - 1, 0)
+    copy_bytes(em + kb - tn, di[0], di[1])
+    sig_hash(alg, msg, mn, em + kb - hl)
+    tk_rsa_private(words, em, kb, out, kb)
+    if not rsa_verify_pkcs1(alg, np, nn, ep, en, msg, mn, out, kb)
+        return -1
+    kb
+
+## The PRF of TLS 1.2 (RFC 5246 section 5): `n` bytes of P_hash(secret,
+## label + seed) at `out`, with the suite's hash (`hl` 32 or 48 bytes).
+fn ts12_prf(hl int, secret int, sn int, label str, seed int, seedn int, out int, n int)
+    ln := load64(str_addr(label))
+    ls := alloc_raw(ln + seedn + 8, KIND_BYTES)
+    copy_bytes(ls, str_addr(label) + 16, ln)
+    copy_bytes(ls + ln, seed, seedn)
+    lsn := ln + seedn
+    a := alloc_raw(64 + lsn + 8, KIND_BYTES)
+    kdh_hmac(hl, secret, sn, ls, lsn, a)
+    blk := alloc_raw(72, KIND_BYTES)
+    mut done := 0
+    while done < n
+        copy_bytes(a + hl, ls, lsn)
+        kdh_hmac(hl, secret, sn, a, hl + lsn, blk)
+        k := if n - done < hl then n - done else hl
+        copy_bytes(out + done, blk, k)
+        done += k
+        kdh_hmac(hl, secret, sn, a, hl, blk)
+        copy_bytes(a, blk, hl)
+
+## The pair's Certificate message in the TLS 1.2 form (no request context, no
+## per-certificate extensions), from its TLS 1.3 form: its length at `out`.
+fn ts12_certificate(cfg int, out int) int
+    m := load64(cfg + TK_CERT)
+    total := load64(cfg + TK_CERTN)
+    mut i := 8
+    mut b := 7
+    while i + 3 <= total
+        cl := tc_r24(m + i)
+        tk_w24(out + b, cl)
+        copy_bytes(out + b + 3, m + i + 3, cl)
+        b += 3 + cl
+        i += 3 + cl + 2
+    store8(out, 11)
+    tk_w24(out + 1, b - 4)
+    tk_w24(out + 4, b - 7)
+    b
+
+## Answer the ClientHello at `TS_HS` (parsed into `info`) with the TLS 1.2
+## server flight.
+fn ts12_flight(o int, st int, info int) int
+    cfg := load64(st + TSS_CFG)
+    suite := load64(info + TSH_SUITE)
+    store64(st + TSS_V12, 1)
+    store64(st + TS_SUITE, suite)
+    hl := if ts12_sha384(suite) then 48 else 32
+    store64(st + TS_HL, hl)
+    hs := load64(st + TS_HS)
+    mut e := ts_tr_add(st, hs, load64(st + TS_MLEN))
+    if e != 0
+        return e
+    k := alloc_raw(TS12_BYTES, KIND_BYTES)
+    store64(st + TSS_MS, k)
+    copy_bytes(k + TS12_CR, load64(info + TSH_CRAND), 32)
+    if tc_random(k + TS12_SR, 24) < 0
+        return ts_fail(st, 80, "no secure random numbers")
+    # The downgrade marker "DOWNGRD" 01: this server speaks TLS 1.3.
+    marker := [68, 79, 87, 78, 71, 82, 68, 1]
+    for i in 0..8
+        store8(k + TS12_SR + 24 + i, marker[i])
+    store64(k + TS12_EMS, load64(info + TSH_EMS))
+    scheme := load64(info + TSH_SCHEME)
+    store64(k + TS12_SCHEME, scheme)
+    proto := load64(info + TSH_ALPN)
+    store64(st + TSS_PROTO, proto)
+    # ServerHello: no session id (no resumption), the suite, no compression.
+    sh := alloc_raw(400, KIND_BYTES)
+    mut b := 4
+    b = tc_w16(sh, b, 771)
+    copy_bytes(sh + b, k + TS12_SR, 32)
+    b += 32
+    b = tc_w8(sh, b, 0)
+    b = tc_w16(sh, b, suite)
+    b = tc_w8(sh, b, 0)
+    ext := b
+    b += 2
+    if load64(info + TSH_RENEG) != 0
+        b = tc_w16(sh, b, 65281)
+        b = tc_w16(sh, b, 1)
+        b = tc_w8(sh, b, 0)
+    if load64(info + TSH_EMS) != 0
+        b = tc_w16(sh, b, 23)
+        b = tc_w16(sh, b, 0)
+    if load64(info + TSH_ECPF) != 0
+        b = tc_w16(sh, b, 11)
+        b = tc_w16(sh, b, 2)
+        b = tc_w8(sh, b, 1)
+        b = tc_w8(sh, b, 0)
+    if proto != 0
+        pl := load64(proto)
+        b = tc_w16(sh, b, 16)
+        b = tc_w16(sh, b, pl + 3)
+        b = tc_w16(sh, b, pl + 1)
+        b = tc_w8(sh, b, pl)
+        copy_bytes(sh + b, proto + 16, pl)
+        b += pl
+    tc_w16(sh, ext, b - ext - 2)
+    store8(sh, 2)
+    store8(sh + 1, 0)
+    tc_w16(sh, 2, b - 4)
+    tc_drop(st)
+    e = ts_send(o, st, sh, b)
+    if e != 0
+        return e
+    cert := alloc_raw(load64(cfg + TK_CERTN) + 16, KIND_BYTES)
+    e = ts_send(o, st, cert, ts12_certificate(cfg, cert))
+    if e != 0
+        return e
+    # ServerKeyExchange: the named group, our share, and a signature over
+    # client_random, server_random and those parameters.
+    group := if load64(info + TSH_GROUPS).bit_and(1) != 0 then 29 else 23
+    store64(k + TS12_GROUP, group)
+    sec := k + TS12_ECDH
+    kpub := alloc_raw(72, KIND_BYTES)
+    mut pn := 32
+    if tc_random(sec, 32) < 0
+        return ts_fail(st, 80, "no secure random numbers")
+    if group == 29
+        x25519_base(kpub, sec)
+    else
+        while not p256_secret_ok(sec)
+            if tc_random(sec, 32) < 0
+                return ts_fail(st, 80, "no secure random numbers")
+        p256_public_raw(kpub, sec)
+        pn = 65
+    ske := alloc_raw(1200, KIND_BYTES)
+    store8(ske + 4, 3)
+    tc_w16(ske, 5, group)
+    store8(ske + 7, pn)
+    copy_bytes(ske + 8, kpub, pn)
+    params := 4 + pn
+    signed := alloc_raw(64 + params + 8, KIND_BYTES)
+    copy_bytes(signed, k + TS12_CR, 64)
+    copy_bytes(signed + 64, ske + 4, params)
+    at := 4 + params
+    sn := ts12_sign(cfg, scheme, signed, 64 + params, ske + at + 4)
+    if sn < 0
+        return ts_fail(st, 80, "the server couldn't sign its key exchange (internal_error)")
+    tc_w16(ske, at, scheme)
+    tc_w16(ske, at + 2, sn)
+    n := at + 4 + sn
+    store8(ske, 12)
+    tk_w24(ske + 1, n - 4)
+    e = ts_send(o, st, ske, n)
+    if e != 0
+        return e
+    done := alloc_raw(8, KIND_BYTES)
+    store8(done, 14)
+    tk_w24(done + 1, 0)
+    e = ts_send(o, st, done, 4)
+    if e != 0
+        return e
+    store64(st + TSS_STAGE, TSS12_KEX)
+    0
+
+## The client's ClientKeyExchange, ChangeCipherSpec and Finished, answered
+## with ours: 1 when the handshake is done, or an error.
+fn ts12_finish(o int, st int) int
+    mut e := tc_msg(o, false)
+    if e != 0
+        return e
+    k := load64(st + TSS_MS)
+    hl := load64(st + TS_HL)
+    hs := load64(st + TS_HS)
+    m := load64(st + TS_MLEN)
+    if load8(hs) != 16
+        return ts_fail(
+            st,
+            10,
+            "the client sent handshake message {load8(hs)} where ClientKeyExchange belongs (unexpected_message)",
+        )
+    group := load64(k + TS12_GROUP)
+    want := if group == 29 then 32 else 65
+    if m != 5 + want or load8(hs + 4) != want
+        return ts_fail(st, 50, "the client's key share has the wrong length (decode_error)")
+    pms := alloc_raw(40, KIND_BYTES)
+    if group == 29
+        x25519_raw(pms, k + TS12_ECDH, hs + 5)
+        mut zero := true
+        for i in 0..32
+            if load8(pms + i) != 0
+                zero = false
+        if zero
+            return ts_fail(st, 47, "the client's X25519 key share is invalid (illegal_parameter)")
+    elif not p256_ecdh_raw(pms, k + TS12_ECDH, hs + 5)
+        return ts_fail(st, 47, "the client's secp256r1 key share is invalid (illegal_parameter)")
+    e = ts_tr_add(st, hs, m)
+    if e != 0
+        return e
+    if load64(st + TS_HSN) != m
+        return ts_fail(
+            st,
+            10,
+            "the client sent more after its ClientKeyExchange (unexpected_message)",
+        )
+    tc_drop(st)
+    # The master secret (RFC 7627 section 4 when the client asked for it).
+    ms := k + TS12_MS
+    if load64(k + TS12_EMS) != 0
+        th := alloc_raw(72, KIND_BYTES)
+        tc_tr_hash(st, th)
+        ts12_prf(hl, pms, 32, "extended master secret", th, hl, ms, 48)
+    else
+        ts12_prf(hl, pms, 32, "master secret", k + TS12_CR, 64, ms, 48)
+    for i in 0..5
+        store64(pms + 8 * i, 0)
+    # The key block: client key, server key, client IV, server IV.
+    klen := if load64(st + TS_SUITE) == 49195 or load64(st + TS_SUITE) == 49199 then 16 else 32
+    ivlen := if ts12_chacha(st) then 12 else 4
+    seed := alloc_raw(72, KIND_BYTES)
+    copy_bytes(seed, k + TS12_SR, 32)
+    copy_bytes(seed + 32, k + TS12_CR, 32)
+    kb := alloc_raw(2 * klen + 2 * ivlen + 8, KIND_BYTES)
+    ts12_prf(hl, ms, 48, "key expansion", seed, 64, kb, 2 * klen + 2 * ivlen)
+    # ChangeCipherSpec, in the clear, turns the client's keys on.
+    r := tc_read_record(o)
+    if r == 1
+        return tc_err(st, 0, "{tc_peer(st)} closed the connection during the TLS exchange")
+    if r != 0
+        return r
+    if load64(st + TS_TYPE) == 21
+        return tc_alert(st, load64(st + TS_PLAIN), load64(st + TS_PLEN))
+    if load64(st + TS_TYPE) != 20 or load64(st + TS_PLEN) != 1 or load8(load64(st + TS_PLAIN)) != 1
+        return ts_fail(
+            st,
+            10,
+            "the client sent a record of type {load64(st + TS_TYPE)} where ChangeCipherSpec belongs (unexpected_message)",
+        )
+    ts12_set_keys(st, true, kb, klen, kb + 2 * klen, ivlen)
+    e = tc_msg(o, false)
+    if e != 0
+        return e
+    hs2 := load64(st + TS_HS)
+    m2 := load64(st + TS_MLEN)
+    if load8(hs2) != 20 or m2 != 16
+        return ts_fail(
+            st,
+            10,
+            "the client sent handshake message {load8(hs2)} where Finished belongs (unexpected_message)",
+        )
+    th2 := alloc_raw(72, KIND_BYTES)
+    tc_tr_hash(st, th2)
+    vd := alloc_raw(16, KIND_BYTES)
+    ts12_prf(hl, ms, 48, "client finished", th2, hl, vd, 12)
+    if not tls_ct_eq(vd, hs2 + 4, 12)
+        return ts_fail(st, 51, "the client's Finished didn't verify (decrypt_error)")
+    e = ts_tr_add(st, hs2, m2)
+    if e != 0
+        return e
+    if load64(st + TS_HSN) != m2
+        return ts_fail(st, 10, "the client sent more after its Finished (unexpected_message)")
+    tc_drop(st)
+    # Ours: ChangeCipherSpec, then Finished under the server's keys.
+    ccs := alloc_raw(8, KIND_BYTES)
+    store8(ccs, 20)
+    store8(ccs + 1, 3)
+    store8(ccs + 2, 3)
+    store8(ccs + 3, 0)
+    store8(ccs + 4, 1)
+    store8(ccs + 5, 1)
+    w := tc_raw_write(o, ccs, 6)
+    if w < 0
+        return w
+    ts12_set_keys(st, false, kb + klen, klen, kb + 2 * klen + ivlen, ivlen)
+    tc_tr_hash(st, th2)
+    fin := alloc_raw(24, KIND_BYTES)
+    store8(fin, 20)
+    tk_w24(fin + 1, 12)
+    ts12_prf(hl, ms, 48, "server finished", th2, hl, fin + 4, 12)
+    w2 := tc_write_record(o, 22, fin, 16)
+    if w2 < 0
+        return w2
+    for i in 0..TS12_BYTES / 8
+        store64(k + 8 * i, 0)
+    for i in 0..(2 * klen + 2 * ivlen + 7) / 8
+        store64(kb + 8 * i, 0)
+    store64(st + TSS_MS, 0)
+    store64(st + TS_TR, 0)
+    store64(st + TS_TRN, 0)
+    store64(st + TSS_STAGE, TSS_DONE)
+    1
+
+## Turn on one direction's keys: `klen` key bytes at `key`, `ivlen` IV bytes
+## at `iv` (the 4-byte salt for AES-GCM, the 12-byte IV for ChaCha20).
+fn ts12_set_keys(st int, read bool, key int, klen int, iv int, ivlen int)
+    kd := st + (if read then TS_RKEY else TS_WKEY)
+    ivd := st + (if read then TS_RIV else TS_WIV)
+    copy_bytes(kd, key, klen)
+    for i in 0..12
+        store8(ivd + i, 0)
+    copy_bytes(ivd, iv, ivlen)
+    if not ts12_chacha(st)
+        ak := alloc_raw(AK_SIZE, KIND_BYTES)
+        aes_setup(ak, key, klen)
+        store64(st + (if read then TS_RAK else TS_WAK), ak)
+    store64(st + (if read then TS_RSEQ else TS_WSEQ), 0)
+    store64(st + (if read then TS_RON else TS_WON), 1)
+
+## The 13 bytes a TLS 1.2 AEAD record authenticates: the sequence number, the
+## type, the version and the plaintext's length.
+fn ts12_aad(seq int, ty int, n int, out int)
+    tsr_w64(out, seq)
+    store8(out + 8, ty)
+    store8(out + 9, 3)
+    store8(out + 10, 3)
+    tc_w16(out, 11, n)
+
+## The nonce of a record: the AES-GCM salt and the 8-byte explicit part at
+## `explicit`, or for ChaCha20 the IV with the sequence number mixed in.
+fn ts12_nonce(st int, iv int, seq int, explicit int, out int)
+    if ts12_chacha(st)
+        tc_nonce(iv, seq, out)
+        return
+    copy_bytes(out, iv, 4)
+    copy_bytes(out + 4, explicit, 8)
+
+## Open the protected record of type `ty` and `len` bytes at `rec` into
+## `TS_PLAIN` and `TS_PLEN`: 0, or an error.
+fn ts12_open_record(st int, ty int, rec int, len int) int
+    chacha := ts12_chacha(st)
+    over := if chacha then 16 else 24
+    if len < over
+        return tc_err(st, 0, "a record from {tc_peer(st)} is too short (bad_record_mac)")
+    n := len - over
+    if n > 16384
+        return tc_err(st, 0, "{tc_peer(st)} sent an oversized record (record_overflow)")
+    seq := load64(st + TS_RSEQ)
+    aad := alloc_raw(16, KIND_BYTES)
+    ts12_aad(seq, ty, n, aad)
+    nonce := alloc_raw(16, KIND_BYTES)
+    ts12_nonce(st, st + TS_RIV, seq, rec, nonce)
+    pbuf := load64(st + TS_PBUF)
+    bad := if chacha then chacha_open(st + TS_RKEY, nonce, aad, 13, rec, len, pbuf) else aes_gcm_open(
+        load64(st + TS_RAK),
+        nonce,
+        aad,
+        13,
+        rec + 8,
+        len - 8,
+        pbuf,
+    )
+    if bad != 0
+        return tc_err(st, 0, "a record from {tc_peer(st)} failed authentication (bad_record_mac)")
+    store64(st + TS_RSEQ, seq + 1)
+    store64(st + TS_TYPE, ty)
+    store64(st + TS_PLAIN, pbuf)
+    store64(st + TS_PLEN, n)
+    0
+
+## Seal `k` bytes at `p` as a TLS 1.2 record of type `ty` at `out` (room for
+## `k + 29`): the record's length.
+fn ts12_seal_record(st int, ty int, p int, k int, out int) int
+    seq := load64(st + TS_WSEQ)
+    aad := alloc_raw(16, KIND_BYTES)
+    ts12_aad(seq, ty, k, aad)
+    store8(out, ty)
+    store8(out + 1, 3)
+    store8(out + 2, 3)
+    nonce := alloc_raw(16, KIND_BYTES)
+    store64(st + TS_WSEQ, seq + 1)
+    if ts12_chacha(st)
+        tc_nonce(st + TS_WIV, seq, nonce)
+        chacha_seal(st + TS_WKEY, nonce, aad, 13, p, k, out + 5)
+        tc_w16(out, 3, k + 16)
+        return 5 + k + 16
+    # The explicit nonce is the sequence number: unique under the key.
+    tsr_w64(out + 5, seq)
+    ts12_nonce(st, st + TS_WIV, seq, out + 5, nonce)
+    aes_gcm_seal(load64(st + TS_WAK), nonce, aad, 13, p, k, out + 13)
+    tc_w16(out, 3, 8 + k + 16)
+    5 + 8 + k + 16
+
+## `l.allow_tls12(on)` (std.net.99): whether handshakes that start from now on
+## may use TLS 1.2. The listener's set of pairs is copied with the flag.
+fn net_allow_tls12(h int, on bool, at str)
+    o := net_obj(h)
+    if o == 0
+        net_closed("listener", at)
+        return
+    old := load64(o + NET_TLS_CFG)
+    if old == 0
+        net_fail(str_at(load64(o + NET_ADDR)), "bad_request", "this listener doesn't speak TLS", at)
+        return
+    set := obj_new(TKS_BYTES, 4)
+    for i in 0..TKS_BYTES / 8
+        store64(set + 8 * i, load64(old + 8 * i))
+    store64(set + TKS_TLS12, if on then 1 else 0)
+    atomic_store(o + NET_TLS_CFG, set)
+
+## `c.tls_version()` (std.net.99): "1.3" or "1.2" on a TLS connection, "" otherwise.
+fn net_tls_version(h int) str
+    o := net_obj(h)
+    if o == 0 or load64(o + NET_TLS) == 0
+        return ""
+    if ts12_on(load64(o + NET_TLS)) then "1.2" else "1.3"

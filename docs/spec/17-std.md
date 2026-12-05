@@ -2281,11 +2281,12 @@ client's choice among TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256 and
 TLS_AES_256_GCM_SHA384, X25519 key exchange (with a HelloRetryRequest when the
 client offered X25519 without a key share), and CertificateVerify by
 ECDSA P-256 with SHA-256 (deterministic nonces, RFC 6979) or RSASSA-PSS with
-SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older, none
-of these suites, no X25519 or none of these signature schemes gets an alert
+SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older (on a listener that hasn't allowed
+TLS 1.2), none of these suites, no X25519 or none of these signature schemes gets an alert
 and is dropped. A listener may hold several certificates, picked by the name
 the client asks for (`std.net.97`), and resumes sessions from its own
-tickets (`std.net.98`). There is no early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
+tickets (`std.net.98`), and may allow TLS 1.2 (`std.net.99`). There is no
+early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
 operations do not branch on the key. *(ADR 1237)*
 
 **std.net.48** — `use std.net.http` gives `http.serve_tls(addr str, cert str,
@@ -2362,6 +2363,19 @@ fn main() !
         how := if c.resumed() then "resumed" else "full"
         print("{c.peer()}: {how} handshake")
         c.close()
+```
+
+**std.net.99** — TLS 1.2 on a TLS listener, for clients that don't speak TLS 1.3. `l.allow_tls12(on bool) ! NetError` on a `Listener` from `listen_tls`, `listen_tls_alpn` or `listen_tls_certs` lets handshakes that start afterwards use TLS 1.2 (RFC 5246) when the client offers no TLS 1.3; it fails with kind `bad_request` on a listener without TLS. Off by default, so a listener speaks TLS 1.3 only (`std.net.47`) until a program asks. The TLS 1.2 handshake takes only ephemeral ECDH, over X25519 or else secp256r1, with an AEAD: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `..._AES_256_GCM_SHA384` and `..._CHACHA20_POLY1305_SHA256` for an ECDSA key, and the same three `TLS_ECDHE_RSA_...` suites for an RSA key, in the client's order of preference. The ServerKeyExchange is signed with ECDSA P-256 and SHA-256, or for RSA with RSA-PSS when the client offers it and else PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512; the certificate is picked as in `std.net.97`. The extended master secret (RFC 7627) is used when the client offers it, `renegotiation_info` (RFC 5746) is answered, and the server random carries the TLS 1.3 downgrade marker (RFC 8446 section 4.1.3). A client offering only TLS 1.1 or older, none of these suites or groups, or no `signature_algorithms` gets an alert and is dropped. There is no static RSA key exchange, no CBC suite, no renegotiation (a request for it ends the connection), no session resumption and no client certificate. `c.tls_version() str` is `"1.3"` or `"1.2"` on a TLS connection and `""` on any other. *(ADR 1533)*
+
+```ail norun rules=std.net.99
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:8443", "cert.pem", "key.pem")?
+    l.allow_tls12(true)?
+    c := l.accept()?
+    print("TLS {c.tls_version()}")
+    c.close()
 ```
 
 **std.net.50** — `c.start_tls(host str) ! NetError` runs the TLS 1.3 client handshake of `std.net.13`, for `host`, over a `Conn` that was opened in the clear, and makes the connection read and write the decrypted stream from then on; it is the upgrade of SMTP `STARTTLS` and its kin. The certificate rules are `std.net.5`'s. It fails with kind `protocol` when bytes were read from the connection and not yet used (nothing the peer sent in the clear may be taken as part of the session), with kind `other` when the connection already uses TLS, with kind `closed` on a closed connection, and with kind `tls` (or the transport's kind) when the handshake fails; after a failed handshake the connection is only fit to `close`. A program that reads with `read_line` should read the reply that precedes the upgrade and nothing more. *(ADR 1262)*

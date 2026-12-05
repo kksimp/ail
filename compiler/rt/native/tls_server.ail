@@ -34,7 +34,11 @@ TSS_SNI := 456
 TSS_TRCAP := 464
 # The pre-shared key of a resumed handshake (an address of `TS_HL` bytes), or 0.
 TSS_PSK := 472
-TSS_BYTES := 480
+# TLS 1.2 (tls_server12.ail, std.net.99): 1 once the handshake is TLS 1.2, and
+# the block of its secrets and randoms (TS12_*) until it is done.
+TSS_V12 := 480
+TSS_MS := 488
+TSS_BYTES := 496
 
 # A set of certificate and key pairs (std.net.97): the list of pair objects
 # (tls_keys.ail), the first the default; the application protocols (a list
@@ -45,7 +49,9 @@ TKS_ALPN := 8
 TKS_CERTMAX := 16
 # The session ticket key (tls_resume.ail): an AES-256 key schedule, or 0.
 TKS_TICKET := 24
-TKS_BYTES := 32
+# 1 when handshakes may use TLS 1.2 (`allow_tls12`, std.net.99).
+TKS_TLS12 := 32
+TKS_BYTES := 40
 
 # Stages (`TSS_STAGE`): waiting for the ClientHello, for the second one
 # after a HelloRetryRequest, for the client's Finished, done.
@@ -53,6 +59,8 @@ TSS_HELLO := 0
 TSS_RETRY := 1
 TSS_FINISH := 2
 TSS_DONE := 3
+# TLS 1.2: waiting for ClientKeyExchange, ChangeCipherSpec and Finished.
+TSS12_KEX := 4
 
 TSS_TR_MAX := 65536
 # How long each flight of a handshake may take on `listen_tls`.
@@ -80,7 +88,22 @@ TSH_PSKAGE := 88
 TSH_BINDER := 96
 TSH_BINDERN := 104
 TSH_TRUNC := 112
-TSH_BYTES := 120
+# For TLS 1.2 (tls_server12.ail): the client random, the groups offered (bit 1
+# X25519, bit 2 secp256r1), whether it asked for the extended master secret,
+# signalled secure renegotiation, or sent ec_point_formats; its cipher suites
+# (address and length), signature_algorithms (address and length) and
+# legacy_version.
+TSH_CRAND := 120
+TSH_GROUPS := 128
+TSH_EMS := 136
+TSH_RENEG := 144
+TSH_SUITES := 152
+TSH_SUITESN := 160
+TSH_SIGS := 168
+TSH_SIGN := 176
+TSH_ECPF := 184
+TSH_LEGACY := 192
+TSH_BYTES := 200
 
 ## Fail the handshake with `msg`, answering with the alert `code`.
 fn ts_fail(st int, code int, msg str) int
@@ -135,6 +158,8 @@ fn ts_step(o int) int
     stage := load64(st + TSS_STAGE)
     if stage == TSS_FINISH
         return ts_client_finished(o, st)
+    if stage == TSS12_KEX
+        return ts12_finish(o, st)
     e := tc_msg(o, stage == TSS_RETRY)
     if e != 0
         return e
@@ -160,6 +185,8 @@ fn ts_step(o int) int
     r := ts_client_hello(st, hs + 4, m - 4, info)
     if r < 0
         return r
+    if r == 2
+        return ts12_flight(o, st, info)
     if r == 1
         if stage == TSS_RETRY
             return ts_fail(
@@ -191,11 +218,15 @@ fn ts_client_hello(st int, p int, n int, info int) int
         return ts_fail(st, 50, "the client sent a malformed {what} (decode_error)")
     store64(info + TSH_SID, p + 35)
     store64(info + TSH_SIDN, sl)
+    store64(info + TSH_LEGACY, tc_r16(p))
+    store64(info + TSH_CRAND, p + 2)
     mut off := 35 + sl
     cn := tc_r16(p + off)
     off += 2
     if cn % 2 != 0 or off + cn + 1 > n
         return ts_fail(st, 50, "the client sent a malformed {what} (decode_error)")
+    store64(info + TSH_SUITES, p + off)
+    store64(info + TSH_SUITESN, cn)
     mut suite := 0
     mut i := 0
     while i < cn and suite == 0
@@ -203,6 +234,12 @@ fn ts_client_hello(st int, p int, n int, info int) int
         if s == 4865 or s == 4866 or s == 4867
             suite = s
         i += 2
+    mut j := 0
+    while j < cn
+        # TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746 section 3.3)
+        if tc_r16(p + off + j) == 255
+            store64(info + TSH_RENEG, 1)
+        j += 2
     off += cn
     comps := load8(p + off)
     if off + 1 + comps > n
@@ -256,6 +293,21 @@ fn ts_client_hello(st int, p int, n int, info int) int
                 e := ts_server_name(st, q, dl, info)
                 if e != 0
                     return e
+            elif ty == 23
+                # extended_master_secret (RFC 7627), for TLS 1.2
+                store64(info + TSH_EMS, 1)
+            elif ty == 11
+                # ec_point_formats (RFC 8422), for TLS 1.2: uncompressed only
+                store64(info + TSH_ECPF, 1)
+            elif ty == 65281
+                # renegotiation_info (RFC 5746): empty on a first handshake
+                if dl != 1 or load8(q) != 0
+                    return ts_fail(
+                        st,
+                        40,
+                        "the client sent a renegotiation_info for a renegotiation (handshake_failure)",
+                    )
+                store64(info + TSH_RENEG, 1)
             elif ty == 45
                 # psk_key_exchange_modes: AIL's server takes psk_dhe_ke (1) only
                 if dl < 1 or load8(q) + 1 != dl
@@ -301,8 +353,12 @@ fn ts_client_hello(st int, p int, n int, info int) int
                     )
                 mut k := 2
                 while k + 1 < dl
-                    if tc_r16(q + k) == 29
+                    g := tc_r16(q + k)
+                    if g == 29
                         groups = true
+                        store64(info + TSH_GROUPS, load64(info + TSH_GROUPS).bit_or(1))
+                    if g == 23
+                        store64(info + TSH_GROUPS, load64(info + TSH_GROUPS).bit_or(2))
                     k += 2
             elif ty == 51
                 # key_share: the client's shares, one per group
@@ -337,6 +393,8 @@ fn ts_client_hello(st int, p int, n int, info int) int
                     )
                 sigs = q + 2
                 sign = dl - 2
+                store64(info + TSH_SIGS, sigs)
+                store64(info + TSH_SIGN, sign)
             elif ty == 16
                 # application_layer_protocol_negotiation (RFC 7301)
                 if dl < 2 or tc_r16(q) + 2 != dl
@@ -349,11 +407,7 @@ fn ts_client_hello(st int, p int, n int, info int) int
                 alpnn = dl - 2
             off += dl
     if not tls13
-        return ts_fail(
-            st,
-            70,
-            "the client offers only TLS 1.2 or older; AIL's TLS server speaks TLS 1.3 only (protocol_version)",
-        )
+        return ts12_hello(st, info, alpn, alpnn)
     if suite == 0
         return ts_fail(
             st,
@@ -379,6 +433,18 @@ fn ts_client_hello(st int, p int, n int, info int) int
             "the client doesn't accept {kind} signatures, which this server's key makes",
         )
     store64(info + TSH_SCHEME, scheme)
+    ea := ts_alpn(st, info, alpn, alpnn)
+    if ea != 0
+        return ea
+    if share == 0
+        return 1
+    store64(info + TSH_SHARE, share)
+    store64(info + TSH_X25519, 1)
+    0
+
+## Choose the application protocol among the client's (`alpnn` bytes at
+## `alpn`, or -1 for none) into `info`: 0, or an error.
+fn ts_alpn(st int, info int, alpn int, alpnn int) int
     wanted := load64(load64(st + TSS_SET) + TKS_ALPN)
     if alpnn >= 0 and wanted != 0 and load64(wanted) > 0
         chosen := ts_choose_alpn(wanted, alpn, alpnn)
@@ -389,10 +455,6 @@ fn ts_client_hello(st int, p int, n int, info int) int
                 "the client offered no application protocol this server speaks ({ts_alpn_names(wanted)}) (no_application_protocol)",
             )
         store64(info + TSH_ALPN, chosen)
-    if share == 0
-        return 1
-    store64(info + TSH_SHARE, share)
-    store64(info + TSH_X25519, 1)
     0
 
 ## The server_name extension of `n` bytes at `q`: the host name, lower case
@@ -866,6 +928,7 @@ fn tks_new(cfgs int, alpn int, ticket int) int
     store64(set + TKS_CFGS, cfgs)
     store64(set + TKS_ALPN, alpn)
     store64(set + TKS_TICKET, if ticket == -1 then tsr_new_key() else ticket)
+    store64(set + TKS_TLS12, 0)
     mut most := 0
     for i in 0..load64(cfgs)
         n := load64(tks_at(cfgs, i) + TK_CERTN)
@@ -946,7 +1009,9 @@ fn net_set_certs(h int, certs List[int], at str)
     cfgs := tks_load(str_at(load64(o + NET_ADDR)), certs, alpn, at)
     if cfgs == 0
         return
-    atomic_store(o + NET_TLS_CFG, tks_new(cfgs, alpn, load64(old + TKS_TICKET)))
+    set := tks_new(cfgs, alpn, load64(old + TKS_TICKET))
+    store64(set + TKS_TLS12, load64(old + TKS_TLS12))
+    atomic_store(o + NET_TLS_CFG, set)
 
 ## `c.server_name()` (std.net.97): the host name a TLS client asked for
 ## (SNI), lower case; "" when it named none or `c` isn't a server's TLS

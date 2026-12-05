@@ -1,0 +1,106 @@
+# `allow_tls12` and `tls_version` (std.net.99) from AIL: a TLS 1.3 client still
+# gets TLS 1.3 from a listener that allows TLS 1.2, and a listener without TLS
+# refuses `allow_tls12`. The TLS 1.2 handshake itself needs an outside client:
+# tools/native-tls/server-more-check.sh runs it against OpenSSL and curl.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+fn answer(l net.Listener)
+    c := l.accept() else err
+        print("accept {err.kind}")
+        return
+    _ := c.read_line() else err
+        c.close()
+        return
+    c.write("server says {c.tls_version()}\n") else err
+        c.close()
+        return
+    c.close()
+
+fn client(port int)
+    c := net.connect("127.0.0.1", port) else err
+        print("connect {err.kind}")
+        return
+    c.start_tls("a.test") else err
+        print("tls {err.kind}: {err.message}")
+        return
+    print("client says {c.tls_version()}")
+    c.write("hi\n") else err
+        return
+    got := c.read_line() else err
+        return
+    print(got else "none")
+    c.close()
+
+fn main() !
+    args := env.args()
+    if args.len() == 2 and args[0] == "client"
+        client(args[1].to_int() else 0)
+        return
+    dir := fs.make_temp_dir("ail-tls12-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: a_pem(), key: a_key())], [])?
+    l.allow_tls12(true)?
+    t := spawn answer(l)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+    for line in out.out.trim().split("\n")
+        print(line)
+    t.wait()?
+    l.close()
+    plain := net.listen("127.0.0.1:0")?
+    plain.allow_tls12(true) else err
+        print("plain listener: {err.kind}: {err.message}")
+    plain.close()
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
