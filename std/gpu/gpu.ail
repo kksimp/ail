@@ -36,6 +36,13 @@ pub struct Device
     vk int
     ## The CUDA context (std.gpu.58); 0 on Metal and Vulkan. `dev` is then the CUDA device number.
     cu int = 0
+    ## The MSL libraries `pipeline` compiled, by source (std.gpu.4): a source is compiled once a device.
+    libs ref LibCache
+
+## The libraries of a device's `pipeline` calls: `libs[i]` compiled from `srcs[i]`.
+struct LibCache
+    srcs List[str]
+    libs List[int]
 
 ## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
 ## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
@@ -204,7 +211,13 @@ pub fn open() Device ! GpuError
         # An NVIDIA device runs the kernels through CUDA where its driver is installed (std.gpu.58); a host whose CUDA
         # driver finds no device goes on to Vulkan.
         if host != "vulkan" and cu_driver_present()
-            cuda := cu_open() else Device(dev: 0, queue: 0, label: "", vk: 0)
+            cuda := cu_open() else Device(
+                dev: 0,
+                queue: 0,
+                label: "",
+                vk: 0,
+                libs: ref LibCache(srcs: [], libs: []),
+            )
             if cuda.cu != 0
                 return cuda
         if fs.exists("/proc/self") or vk_windows()
@@ -217,7 +230,13 @@ pub fn open() Device ! GpuError
         queue := msg0(dev, "newCommandQueue")
         if queue == 0
             return GpuError(why: "std.gpu.1: cannot make a command queue")
-        Device(dev: dev, queue: queue, label: text_of(msg0(dev, "name")), vk: 0)
+        Device(
+            dev: dev,
+            queue: queue,
+            label: text_of(msg0(dev, "name")),
+            vk: 0,
+            libs: ref LibCache(srcs: [], libs: []),
+        )
 
 ## Opens the Vulkan device explicitly, on any host that has a Vulkan loader (`libvulkan.so.1`; on macOS a link to MoltenVK in
 ## the directory `AIL_VULKAN_DIR`, with `DYLD_LIBRARY_PATH` naming it), for comparing it with Metal (std.gpu.22).
@@ -329,24 +348,35 @@ pub fn Buffer.read_i32(self, n int) List[int]
     self.take(n * 4).i32s_le(0, n)
 
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
-## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text.
+## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text. A source this device already compiled is not
+## compiled again: its library is kept for the device's life.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
     if self.spirv()
         return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan or CUDA; use a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
-        src := ns_string(source)
-        opts := compile_options()
-        lib := msg3(self.dev, "newLibraryWithSource:options:error:", src, opts, addr_int(err))
-        if opts != 0
-            msg0(opts, "release")
+        mut lib := 0
+        for i in 0..self.libs.srcs.len()
+            if self.libs.srcs[i] == source
+                lib = self.libs.libs[i]
         if lib == 0
-            text := error_text(err.read())
-            mem.free(err)
-            return GpuError(why: "std.gpu.4: {text}")
+            src := ns_string(source)
+            opts := compile_options()
+            lib = msg3(self.dev, "newLibraryWithSource:options:error:", src, opts, addr_int(err))
+            if opts != 0
+                msg0(opts, "release")
+            if lib == 0
+                text := error_text(err.read())
+                mem.free(err)
+                return GpuError(why: "std.gpu.4: {text}")
+            # the cache's own reference; each pipeline takes one more
+            self.libs.srcs.push(source)
+            self.libs.libs.push(lib)
+        msg0(lib, "retain")
         func := msg1(lib, "newFunctionWithName:", ns_string(entry))
         if func == 0
             mem.free(err)
+            msg0(lib, "release")
             return GpuError(why: "std.gpu.4: no kernel named `{entry}`")
         err.write(0)
         pso := msg2(self.dev, "newComputePipelineStateWithFunction:error:", func, addr_int(err))
@@ -3588,7 +3618,13 @@ fn vk_open() Device ! GpuError
         # go to its own memory.
         if best_score == 4
             st.offset(VK_ST_LOCAL).write(1)
-        Device(dev: dev, queue: queue, label: best_name, vk: addr_int(st))
+        Device(
+            dev: dev,
+            queue: queue,
+            label: best_name,
+            vk: addr_int(st),
+            libs: ref LibCache(srcs: [], libs: []),
+        )
 
 ## A host-visible, coherent Vulkan buffer of `size` bytes (rounded up to whole words), zeroed and mapped for good.
 fn Device.vk_buffer(self, size int) Buffer ! GpuError
@@ -3683,7 +3719,13 @@ VK_STAGE_BYTES := 67108864
 ## Copies the `n` bytes at the host address `src` into this device-memory buffer from byte `at`, through a mapped staging
 ## buffer of at most `VK_STAGE_BYTES` (std.gpu.59). Kernels submitted later see the bytes.
 fn Buffer.vk_staged_in(self, at int, src int, n int)
-    st := Device(dev: self.dev, queue: vk_st(self.vk, 3), label: "", vk: self.vk)
+    st := Device(
+        dev: self.dev,
+        queue: vk_st(self.vk, 3),
+        label: "",
+        vk: self.vk,
+        libs: ref LibCache(srcs: [], libs: []),
+    )
     stage := st.vk_make(n.min(VK_STAGE_BYTES), false) else
         assert(false, "std.gpu.59: no memory for a staging buffer")
         return
@@ -3703,7 +3745,13 @@ fn Buffer.vk_staged_in(self, at int, src int, n int)
 fn Buffer.vk_staged_out(self, n int) bytes
     if n <= 0
         return bytes.from_list(List[u8]())
-    st := Device(dev: self.dev, queue: vk_st(self.vk, 3), label: "", vk: self.vk)
+    st := Device(
+        dev: self.dev,
+        queue: vk_st(self.vk, 3),
+        label: "",
+        vk: self.vk,
+        libs: ref LibCache(srcs: [], libs: []),
+    )
     stage := st.vk_make(n, false) else
         assert(false, "std.gpu.59: no memory for a staging buffer")
         return bytes.from_list(List[u8]())
@@ -4310,7 +4358,14 @@ fn cu_open() Device ! GpuError
         ctx := cell.read()
         mem.free(cell)
         cu_check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent")?
-        Device(dev: dev, queue: 0, label: label, vk: 0, cu: ctx)
+        Device(
+            dev: dev,
+            queue: 0,
+            label: label,
+            vk: 0,
+            cu: ctx,
+            libs: ref LibCache(srcs: [], libs: []),
+        )
 
 ## A buffer of device memory, zeroed: kernels read it at the card's own bandwidth, and the program's reads and writes are
 ## copies (`cuMemcpyHtoD`, `cuMemcpyDtoH`). `AIL_CUDA_MAPPED=1` makes it page-locked host memory mapped into the device

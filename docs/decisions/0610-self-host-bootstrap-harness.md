@@ -33,3 +33,18 @@ first blocker, so one command shows progress.
   designer runs.
 - **Comparing only test programs.** They pass for any correct backend; only
   the fixed point shows the compiler compiles *itself* correctly.
+
+## Amendment 2026-12-04: the short fixed point for seeds
+
+Decided by: AI (delegated, ADR 0076), at the designer's request to cut seed time.
+
+With `SHORT=1` (which `tools/release/seed.sh` sets), stage 1 is built by the checkout's own compiler
+(`.native/ail`) with the same arguments as stage 2, and stage 3 is skipped when stage 1 and stage 2 are
+byte-identical. Stage 2 is then the very program that built it, so on the same input it writes the same bytes
+again: stage 3 can only repeat stage 2. Without `SHORT` the harness is unchanged. `seed.sh` also prints the
+elapsed time of each step, builds the targets `SEED_JOBS` at a time (default 1, since one compiler build takes
+several GB), and with `--expect FILE` refuses to publish unless every seed matches a hash list built on another
+host. Seeds are reproducible: the cloud, Evas-PC (Windows) and the Mac build the same bytes from one commit.
+
+Rejected: reusing a stage 2 from an earlier gate run. It saves one more build, but the seed's compiler would
+then come from outside the run that publishes it.

@@ -2697,7 +2697,10 @@ fn snap_update(file str, text str, recs List[SnapRec], dry bool, json bool) !
     if stem != file and fs.exists(expected)
         run := proc.run(ail_path(), ["run", file]) else return
         old := fs.read_text(expected) else ""
-        if run.out != old
+        # test.golden.3: a CRLF checkout of the `.out` file is not a change when the output has no carriage return.
+        same := run.out == old
+            or (not run.out.contains("\r") and run.out == old.replace("\r\n", "\n"))
+        if not same
             change := SnapChange(kind: "out", line: 1, col: 1, old: old, new: run.out)
             out = "{out}{snap_report(expected, old, run.out, [change], json)}"
             count += 1
