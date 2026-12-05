@@ -1,4 +1,4 @@
-## std.image.avif (spec std.avif.1-5 and 10-12, ADRs 1408 and 1433): what an AVIF file
+## std.image.avif (spec std.avif.1-5 and 10-13, ADRs 1408 and 1433): what an AVIF file
 ## says about its picture, read from the HEIF container (ISO 14496-12 boxes, ISO 23008-12):
 ## the size, bit depth, chroma format, whether it has an alpha plane and whether it is an
 ## image sequence; and `avif.decode`, the picture as RGBA, through the AV1 intra decoder of
@@ -7,10 +7,12 @@
 ##     i := avif.info(fs.read_bytes("a.avif")?)?
 ##     print("{i.width}x{i.height} {i.depth}-bit {i.chroma} alpha {i.alpha}")
 ##     img := avif.decode(fs.read_bytes("a.avif")?)?
+##     up := avif.decode_upright(fs.read_bytes("b.avif")?)?   # clap, irot and imir applied
 
 use std.image
 use std.image.av1
 use std.image.av1dec
+use std.image.ops
 
 ## Why an AVIF file could not be read (std.avif.5).
 pub error struct AvifError "avif: {self.why}"
@@ -397,6 +399,7 @@ struct Pic
     planes List[List[int]]
     full_range bool
     matrix int
+    primaries int
 
 ## The picture of an AVIF file as RGBA (std.avif.10): the primary item (one AV1 image, or a
 ## grid of them, std.avif.12) converted from YUV with its colour information, and its alpha
@@ -405,10 +408,12 @@ pub fn decode(data bytes) image.Image ! AvifError
     h := read_heif(data)?
     pic := decode_item(data, h, h.primary, true)?
     mut matrix := pic.matrix
+    mut primaries := pic.primaries
     for pr in h.props_of(h.primary)
         if pr.kind == "colr"
             and pr.end - pr.body >= 11
             and data[pr.body..pr.body + 4].text() == "nclx"
+            primaries = data.u16_be(pr.body + 4)
             matrix = data.u16_be(pr.body + 8)
     mut alpha := Pic(
         width: 0,
@@ -421,6 +426,7 @@ pub fn decode(data bytes) image.Image ! AvifError
         planes: [[]],
         full_range: true,
         matrix: 2,
+        primaries: 2,
     )
     mut premultiplied := false
     a := h.alpha_of(data, h.primary)
@@ -436,9 +442,67 @@ pub fn decode(data bytes) image.Image ! AvifError
         for pair in h.prem
             if pair.0 == h.primary and pair.1 == a
                 premultiplied = true
-    pixels := to_rgba(pic, matrix, alpha, premultiplied)?
+    pixels := to_rgba(pic, matrix, primaries, alpha, premultiplied)?
     image.image(pic.width, pic.height, pixels) else err
         return bad(AvifKind.Unsupported, err.why)
+
+## The picture of `decode` with the transforms of the primary item applied, as a viewer shows
+## it (std.avif.13): the clean aperture (`clap`) crops it, then `irot` turns it a quarter turn
+## counterclockwise per step, then `imir` mirrors it (axis 0 top to bottom, 1 left to right).
+## A clean aperture that is not a whole-pixel rectangle inside the picture is `BadImage`.
+pub fn decode_upright(data bytes) image.Image ! AvifError
+    mut img := decode(data)?
+    h := read_heif(data)?
+    for pr in h.props_of(h.primary)
+        if pr.kind == "clap" and pr.end - pr.body >= 32
+            img = clean_aperture(img, data, pr.body)?
+    for pr in h.props_of(h.primary)
+        if pr.kind == "irot" and pr.end > pr.body
+            turns := data[pr.body].to_int() & 3
+            if turns == 1
+                img = ops.rotate270(img)
+            elif turns == 2
+                img = ops.rotate180(img)
+            elif turns == 3
+                img = ops.rotate90(img)
+    for pr in h.props_of(h.primary)
+        if pr.kind == "imir" and pr.end > pr.body
+            img = if (data[pr.body].to_int() & 1)
+                == 0 then ops.flip_vertical(img) else ops.flip_horizontal(img)
+    img
+
+## The crop of a `clap` box at `at` (ISO 14496-12 12.1.4): a width and height and a centre
+## offset, each a fraction, the rectangle centred on the picture's centre plus the offset.
+fn clean_aperture(img image.Image, data bytes, at int) image.Image ! AvifError
+    wn := data.u32_be(at)
+    wd := data.u32_be(at + 4)
+    hn := data.u32_be(at + 8)
+    hd := data.u32_be(at + 12)
+    mut on := data.u32_be(at + 16)
+    od := data.u32_be(at + 20)
+    mut vn := data.u32_be(at + 24)
+    vd := data.u32_be(at + 28)
+    # The offsets are signed.
+    if on >= (1 << 31)
+        on -= (1 << 32)
+    if vn >= (1 << 31)
+        vn -= (1 << 32)
+    why := "the clean aperture is not a whole-pixel rectangle inside the picture"
+    if wd == 0 or hd == 0 or od == 0 or vd == 0 or wn % wd != 0 or hn % hd != 0
+        return bad(AvifKind.BadImage, why)
+    cw := wn / wd
+    ch := hn / hd
+    # left = offset + (width - cw) / 2, as one fraction over 2 * od.
+    xn := 2 * on + (img.width - cw) * od
+    yn := 2 * vn + (img.height - ch) * vd
+    if xn % (2 * od) != 0 or yn % (2 * vd) != 0
+        return bad(AvifKind.BadImage, why)
+    x := xn / (2 * od)
+    y := yn / (2 * vd)
+    if cw <= 0 or ch <= 0 or x < 0 or y < 0 or x + cw > img.width or y + ch > img.height
+        return bad(AvifKind.BadImage, why)
+    ops.crop(img, x, y, cw, ch) else err
+        return bad(AvifKind.BadImage, err.why)
 
 ## One image item: an `av01` item decoded by std.image.av1dec, or a `grid` of them (std.avif.12).
 fn decode_item(data bytes, h Heif, id int, grid_ok bool) Pic ! AvifError
@@ -460,6 +524,7 @@ fn decode_item(data bytes, h Heif, id int, grid_ok bool) Pic ! AvifError
             planes: p.planes,
             full_range: p.stream.seq.color_range == 1,
             matrix: p.stream.seq.matrix,
+            primaries: p.stream.seq.color_primaries,
         )
     if it.kind == "grid" and grid_ok
         return decode_grid(data, h, id, payload)
@@ -546,6 +611,7 @@ fn decode_grid(data bytes, h Heif, id int, desc bytes) Pic ! AvifError
         planes: planes,
         full_range: first.full_range,
         matrix: first.matrix,
+        primaries: first.primaries,
     )
 
 ## An alpha image with a limited range Y plane stretched to full range (std.avif.11).
@@ -569,9 +635,10 @@ fn full_range_alpha(p0 Pic) Pic
 ## bilinear filter, the matrix of H.273 `matrix_coefficients` (0 identity, 1 BT.709, 4 FCC,
 ## 5 and 6 BT.601, 7 SMPTE 240M, 9 BT.2020; 2 and 3 count as BT.601), clamped to [0, 1],
 ## divided by alpha when the colour is premultiplied, scaled to 255 and rounded half up.
-fn to_rgba(p Pic, matrix int, alpha Pic, premultiplied bool) bytes ! AvifError
+fn to_rgba(p Pic, matrix int, primaries int, alpha Pic, premultiplied bool) bytes ! AvifError
     mut kr := 0.299.to_f32()
     mut kb := 0.114.to_f32()
+    ycgco := matrix == 8
     if matrix == 1
         kr = 0.2126.to_f32()
         kb = 0.0722.to_f32()
@@ -584,7 +651,13 @@ fn to_rgba(p Pic, matrix int, alpha Pic, premultiplied bool) bytes ! AvifError
     elif matrix == 9
         kr = 0.2627.to_f32()
         kb = 0.0593.to_f32()
-    elif matrix == 8 or matrix > 9
+    elif matrix == 12
+        k := chroma_derived(primaries)
+        kr = k.0
+        kb = k.1
+    elif ycgco and not p.full_range
+        return bad(AvifKind.Unsupported, "YCgCo (matrix_coefficients 8) in limited range")
+    elif matrix == 10 or matrix == 11 or matrix > 12
         return bad(AvifKind.Unsupported, "colour conversion with matrix_coefficients {matrix}")
     one := 1.0.to_f32()
     two := 2.0.to_f32()
@@ -651,6 +724,12 @@ fn to_rgba(p Pic, matrix int, alpha Pic, premultiplied bool) bytes ! AvifError
                 if matrix == 0
                     r = cr
                     b = cb
+                elif ycgco
+                    # H.273 equations 47 to 50.
+                    t := yv - cb
+                    g = yv + cb
+                    b = t - cr
+                    r = t + cr
                 else
                     r = yv + cr_r * cr
                     b = yv + cb_b * cb
@@ -678,6 +757,143 @@ fn to_rgba(p Pic, matrix int, alpha Pic, premultiplied bool) bytes ! AvifError
             out.push((half + b * full).to_int().to_u8())
             out.push(av.to_u8())
     bytes.from_list(out)
+
+## The xy chromaticities of red, green, blue and white of H.273 `colour_primaries` (Table 2);
+## BT.709's for a value with none.
+fn primaries_xy(cp int) List[f32]
+    if cp == 4
+        return [
+            0.67.to_f32(),
+            0.33.to_f32(),
+            0.21.to_f32(),
+            0.71.to_f32(),
+            0.14.to_f32(),
+            0.08.to_f32(),
+            0.310.to_f32(),
+            0.316.to_f32(),
+        ]
+    if cp == 5
+        return [
+            0.64.to_f32(),
+            0.33.to_f32(),
+            0.29.to_f32(),
+            0.60.to_f32(),
+            0.15.to_f32(),
+            0.06.to_f32(),
+            0.3127.to_f32(),
+            0.3290.to_f32(),
+        ]
+    if cp == 6 or cp == 7
+        return [
+            0.630.to_f32(),
+            0.340.to_f32(),
+            0.310.to_f32(),
+            0.595.to_f32(),
+            0.155.to_f32(),
+            0.070.to_f32(),
+            0.3127.to_f32(),
+            0.3290.to_f32(),
+        ]
+    if cp == 8
+        return [
+            0.681.to_f32(),
+            0.319.to_f32(),
+            0.243.to_f32(),
+            0.692.to_f32(),
+            0.145.to_f32(),
+            0.049.to_f32(),
+            0.310.to_f32(),
+            0.316.to_f32(),
+        ]
+    if cp == 9
+        return [
+            0.708.to_f32(),
+            0.292.to_f32(),
+            0.170.to_f32(),
+            0.797.to_f32(),
+            0.131.to_f32(),
+            0.046.to_f32(),
+            0.3127.to_f32(),
+            0.3290.to_f32(),
+        ]
+    if cp == 10
+        return [
+            1.0.to_f32(),
+            0.0.to_f32(),
+            0.0.to_f32(),
+            1.0.to_f32(),
+            0.0.to_f32(),
+            0.0.to_f32(),
+            0.3333.to_f32(),
+            0.3333.to_f32(),
+        ]
+    if cp == 11
+        return [
+            0.680.to_f32(),
+            0.320.to_f32(),
+            0.265.to_f32(),
+            0.690.to_f32(),
+            0.150.to_f32(),
+            0.060.to_f32(),
+            0.314.to_f32(),
+            0.351.to_f32(),
+        ]
+    if cp == 12
+        return [
+            0.680.to_f32(),
+            0.320.to_f32(),
+            0.265.to_f32(),
+            0.690.to_f32(),
+            0.150.to_f32(),
+            0.060.to_f32(),
+            0.3127.to_f32(),
+            0.3290.to_f32(),
+        ]
+    if cp == 22
+        return [
+            0.630.to_f32(),
+            0.340.to_f32(),
+            0.295.to_f32(),
+            0.605.to_f32(),
+            0.155.to_f32(),
+            0.077.to_f32(),
+            0.3127.to_f32(),
+            0.3290.to_f32(),
+        ]
+    [
+        0.64.to_f32(),
+        0.33.to_f32(),
+        0.3.to_f32(),
+        0.6.to_f32(),
+        0.15.to_f32(),
+        0.06.to_f32(),
+        0.3127.to_f32(),
+        0.329.to_f32(),
+    ]
+
+## KR and KB of the chromaticity-derived non-constant luminance matrix (matrix_coefficients 12,
+## H.273 equations 32 and 33), in single precision.
+fn chroma_derived(cp int)(f32, f32)
+    v := primaries_xy(cp)
+    one := 1.0.to_f32()
+    rx := v[0]
+    ry := v[1]
+    gx := v[2]
+    gy := v[3]
+    bx := v[4]
+    by := v[5]
+    wx := v[6]
+    wy := v[7]
+    rz := one - (rx + ry)
+    gz := one - (gx + gy)
+    bz := one - (bx + by)
+    wz := one - (wx + wy)
+    den := wy * (rx * (gy * bz - by * gz) + gx * (by * rz - ry * bz) + bx * (ry * gz - gy * rz))
+    kr := (ry * (wx * (gy * bz - by * gz) + wy * (bx * gz - gx * bz) + wz * (gx * by - bx * gy)))
+        / den
+    kb := (by * (wx * (ry * gz - gy * rz) + wy * (gx * rz - rx * gz) + wz * (rx * gy - gx * ry)))
+        / den
+    (kr, kb)
 
 fn clamp01_32(x f32) f32
     if x < 0.0.to_f32() then 0.0.to_f32() elif x > 1.0.to_f32() then 1.0.to_f32() else x

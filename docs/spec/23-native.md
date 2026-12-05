@@ -621,7 +621,8 @@ fn main()
 `xs[i] = v`) in a run of instructions that cannot change a list's length or element pointer (no call, no store but
 to an element or a struct's field, no primitive with effects) may read its length and element pointer once for the
 run. Each check keeps its place, index, site and the length it reports, so a trap is the same, after the same
-effects. `AIL_OPT_OFF=splitget` reads them at every access. *(ADR 1479)*
+effects. A split access still reuses an element an earlier access of the same list and index already read, on
+every path to it (native.fwd.1). `AIL_OPT_OFF=splitget` reads them at every access. *(ADR 1479)*
 
 ```ail rules=native.bce.22
 fn pair(mut w List[u8], sb List[u8], k int)
