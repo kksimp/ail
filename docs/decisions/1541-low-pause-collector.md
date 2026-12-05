@@ -38,8 +38,32 @@ chosen per build.
 
 ### Choosing the collector (lane A)
 
-*To be filled: which entry points make a build low-pause, `--gc`, the
-`ail.pkg` key, byte-identical default builds.*
+4. A build is low-pause when its lowered runtime holds `rt.net_sys_listen` or
+   `rt.nlo_listen`: every listening socket is made by one of them (`net.listen`
+   and so `http.run`, the TLS listeners, `net.listen_unix`; Windows goes through
+   `net_sys_listen`). The test runs right after `lower_rt`
+   (`compiler/mir/lower_gcmode.ail`, one dispatch line in `lower.ail`), on the
+   functions the program really reaches, so a program that only imports
+   `std.net` to dial out stays default. A UDP socket is not a listener.
+5. `ail build --gc low-pause|default` and the root package's `package ... gc
+   low-pause|default` (mod.pkg.13) override it; the flag wins, a dependency's
+   key chooses nothing, any other value is an error. The driver
+   (`main.ail runtime_gc`) adds `fn gc_pick_low_pause` or `fn gc_pick_default`
+   to the runtime's text, which the lowering looks for, as it already does for
+   `lim_loop_polls`. The choice is part of the build cache key, so editing
+   `ail.pkg` rebuilds.
+6. A low-pause build lowers `rt.gc_lowpause_start` (`gc_select.ail`,
+   `hset(H_GCMODE, 1)`) and `rt.gc_wb`, calls the first at each return of
+   `rt.init` (after `heap_init`, before `main` and its constants), and carries
+   the note `gc\tlow-pause` in `Module.notes`. Later passes ask
+   `gc_lowpause_module(m)` (lane B's barrier pass); the driver never prints
+   the note.
+7. A default build changes nothing: no note, no extra function, no call. On
+   the cloud host every perfbench program, every example and the compiler
+   itself build to the same bytes as before this section (list in the PR).
+   The gate's `build_cache` suite checks the choice by comparing executables:
+   a batch program equals its `--gc default` build, a listener equals its
+   `--gc low-pause` build, and the `ail.pkg` key and the flag over it.
 
 ### Barrier in compiled code (lane B)
 
@@ -61,6 +85,14 @@ buffers, black allocation, the goal.*
 latency numbers.*
 
 ## Rejected alternatives
+
+- **Choosing by the source text (an import of `std.net`, like the task
+  runtime's choice):** a program that only dials out, or a library that has a
+  listener the program never calls, would pay the barrier for nothing.
+- **A field on `Module` for the mode:** `Module` is built in many places; the
+  note needs no new field and survives the inliner like the other notes.
+- **A new `ail.pkg` line (`gc low-pause` on its own):** the `package` line
+  already holds the settings of the whole program (`caps`, `unsafe`).
 
 - **Low-pause for every program:** 2 to 5% slower pointer-heavy batch code
   (compilers, binarytrees) for pauses they do not need (Kaleb, 2026-12-05).

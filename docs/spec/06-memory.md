@@ -408,6 +408,24 @@ registers the routine's own code uses. A value held only in such a register of a
 parked at a loop's stop point, a lock wait or a task wait is therefore a root
 (`mem.gc.2`). *(ADR 1418, ADR 0599; kksimp/ail#1923)*
 
+**mem.gc.11** — A build uses one of two collectors. A program that listens for connections
+(`net.listen` and the listeners built on it, such as `http.run`, a TLS listener or
+`net.listen_unix`) gets the low-pause collector, which keeps the pauses short while the
+program serves; every other program gets the default collector, which spends the least time
+in total. The choice follows from the code the build links, not from a run, so a program
+that can listen gets the low-pause collector even on runs that never do. `ail build --gc
+low-pause|default` overrides it, as does the root package's `gc` key (`mod.pkg.13`); the flag
+wins over the key. The choice changes no output, and the time of a collection stays unspecified
+(`mem.nospec.1`). *(ADR 1541)*
+
+```ail rules=mem.gc.11
+fn main()
+    mut keep := List[int]()
+    for i in 0..1000
+        keep.push(i)
+    print(keep.len())                         # 1000: a batch program, the default collector
+```
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT
