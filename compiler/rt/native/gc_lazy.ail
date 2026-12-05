@@ -1,0 +1,140 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The lazy sweep (ADR 1540). A collection ends after marking: the pages are
+## swept later, a few at a time, by the allocator when it is about to take a
+## page (`heap_pages_try`), and whatever is left by the next collection
+## before it marks. The free blocks of each batch join the classes' free
+## lists at once, in page order, so the lists end as the eager sweep's.
+## While pages are owed, the allocator takes no free page among them (one
+## that was free at the collection would be swept again as unreached), and
+## the free-run index is off (the page table is walked). The goal is set when
+## the last page is swept; until then the last goal stays.
+
+# Words of the heap state block (281-287 are gc_par's and the parallel sweep's).
+## The next page to sweep, and the end of the pages owed (0 when none).
+H_SWCUR := 288
+H_SWTOP := 289
+## 1 while a lazy sweep's pause is counted and its goal not yet set.
+H_SWTIMED := 290
+## 1 asks the next collection to sweep at once (room is needed now).
+H_SWEAGER := 291
+## Pages swept each time the allocator takes a page.
+SW_BATCH := 16
+## Batches a class with no free block sweeps before it takes a new page.
+SW_FILL := 4
+## Batches swept before the heap would grow, between looks for a free run.
+SW_GROW := 32
+
+## Start a lazy sweep of the `top_i` pages, when this collection may: false
+## means the caller sweeps now. The windows and lists are reset by the caller.
+fn gc_lazy_start(top_i int) bool
+    if hs(26) != 0 or hs(LK_STATE) != 0 or hs(H_SWEAGER) != 0 or top_i == 0
+        return false
+    # Block 0 counts the live and unscanned bytes of the whole sweep.
+    r := gc_sweep_block(0)
+    store64(r + 8 * 112, 0)
+    hset(H_SWCUR, 0)
+    hset(H_SWTOP, top_i)
+    hset(HR_OK, 2)
+    hset(H_HINT, 0)
+    hset(H_NOFIT, 0)
+    hset(H_ALLOCD, 0)
+    # The pause ends here: count it now (the goal comes when the sweep ends).
+    hg_pause()
+    hset(H_SWTIMED, 1)
+    true
+
+## Sweep the next `SW_BATCH` pages owed; the caller holds the allocation
+## lock (or is the only thread). Ends the sweep after the last page.
+fn gc_lazy_pay()
+    cur := hs(H_SWCUR)
+    top := hs(H_SWTOP)
+    # A large block or a span counts as one page: it is swept whole from its
+    # first page, so its other pages cost nothing.
+    pt := hs(H_PAGES)
+    mut to := cur
+    mut k := 0
+    while k < SW_BATCH and to < top
+        t := load64(pt + 8 * to)
+        tag := t.bit_and(255)
+        to += if tag == 2 then t.shr(8) elif tag == 4 then t.shr(32).bit_and(255) else 1
+        k += 1
+    if to > top
+        to = top
+    gc_lazy_batch(cur, to)
+    if to >= top
+        gc_lazy_end(true)
+
+## Before class `idx` takes a new page: sweep up to `SW_FILL` batches until the
+## class has a free block. Whether it has one.
+fn gc_lazy_fill(idx int) bool
+    mut k := 0
+    while k < SW_FILL and hs(H_SWTOP) != 0 and hs(H_HEADS + idx) == 0
+        gc_lazy_pay()
+        k += 1
+    hs(H_HEADS + idx) != 0
+
+## No free run fits and pages are still owed: sweep `SW_GROW` batches more
+## (the caller then pays one and looks again).
+fn gc_lazy_grow()
+    mut k := 0
+    while k < SW_GROW and hs(H_SWTOP) != 0
+        gc_lazy_pay()
+        k += 1
+
+## Sweep pages `from` to `to` into block 1 and add it to the free lists and to
+## block 0's counts.
+fn gc_lazy_batch(from int, to int)
+    r := gc_sweep_block(1)
+    gc_sweep_range(r, from, to)
+    for idx in 0..56
+        head := load64(r + 8 * idx)
+        if head != 0
+            store64(load64(r + 8 * (56 + idx)) + 8, hs(H_HEADS + idx))
+            hset(H_HEADS + idx, head)
+    b0 := hs(H_GSBUF)
+    store64(b0 + 8 * 112, load64(b0 + 8 * 112) + load64(r + 8 * 112))
+    store64(b0 + 8 * 113, load64(b0 + 8 * 113) + load64(r + 8 * 113))
+    hset(H_SWCUR, to)
+    # Pages this batch freed are below every page still owed: look from them.
+    if hs(H_HINT) > from
+        hset(H_HINT, from)
+    hset(H_NOFIT, 0)
+
+## Sweep every page still owed, if any. `goal` sets the next goal as the eager
+## sweep does; a collection about to start passes false.
+fn gc_lazy_finish(goal bool)
+    if hs(H_SWTOP) == 0
+        return
+    gc_lazy_batch(hs(H_SWCUR), hs(H_SWTOP))
+    gc_lazy_end(goal)
+
+## Sweep every page still owed, from outside the allocator (`gc.stats()`):
+## with threads, under the allocation lock.
+fn gc_lazy_settle()
+    if hs(H_SWTOP) == 0
+        return
+    if load64(global(MULTI)) == 0
+        gc_lazy_finish(true)
+        return
+    lock(global(ALLOC_LOCK))
+    atomic_store(global(ALLOC_OWNER), thread_id())
+    gc_lazy_finish(true)
+    atomic_store(global(ALLOC_OWNER), 0)
+    unlock(global(ALLOC_LOCK))
+
+fn gc_lazy_end(goal bool)
+    b0 := hs(H_GSBUF)
+    live := load64(b0 + 8 * 112)
+    big := load64(b0 + 8 * 113)
+    hset(H_SWCUR, 0)
+    hset(H_SWTOP, 0)
+    hset(H_LIVE, live)
+    hset(H_HINT, 0)
+    hset(H_NOFIT, 0)
+    hr_invalidate()
+    if goal
+        hset(H_THRESH, gc_thresh(live, live - big / 8 * 7))
+        hset(H_FASTLIM, if load64(global(MULTI)) == 0 and hs(26) == 0 then hs(H_THRESH) else 0)
+    hset(H_SWTIMED, 0)

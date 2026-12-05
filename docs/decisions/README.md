@@ -1311,3 +1311,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1526](1526-i32-lanes.md) | `List[i32]` element loops run in 32-bit vector lanes, eight elements a pass, traps unchanged (native.vec.13) *(delegated)* | Accepted | 2026-12-05 |
 | [1528](1528-unrolled-nests-block-guard.md) | Small counted nests unroll whole; one length test per block of constant indexes; pairs at constant indexes (native.bce.24) *(delegated)* | Accepted | 2026-12-05 |
 | [1543](1543-runtime-parsed-on-demand.md) | The native runtime's function bodies are lexed and parsed only when a program reaches them; executables unchanged *(delegated)* | Accepted | 2026-12-05 |
+| [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
