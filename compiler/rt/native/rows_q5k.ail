@@ -1,0 +1,95 @@
+## `ys.rows_q5_k(w, xt, sx, cx, nb, r0, r1)` (type.bytes.62, ADR 1514): GGUF Q5_K rows, the block sums of `sums_q5_k`
+## (type.bytes.34: `sumi` and `summs` a 176-byte super-block) and their fold in one call, as `rows_q4_k` folds Q4_K's
+## (type.bytes.33). One token, one plane (`block_i8(256 * nb)`) or the three digit planes as they are (`3 * 256 * nb`
+## bytes, sums joined as `s0 + 256 * s1 + 65536 * s2`), comes here: four rows at a time in one kernel where it is assembled
+## (`rt.vec_rows4q5_1`, `rt.vec_rows4q5_3`: compiler/x64/kernels_rows4q5.ail, compiler/a64/kernels_rows4q5.ail), the rest by
+## `rows4q5_def`. Tokens in the lanes of `block_i8` go through `rows_q` with the Q4_K fold. Each row and token adds its
+## super-blocks in order as `acc = acc + sx * (d * sumi - dmin * summs)`, every multiply and add on its own, so the bits are
+## those of `sums_q5_k` and that fold on every target.
+
+## Whether the fused Q5_K kernels are assembled on this target and CPU (where the fused Q4_K ones are, `rows4q_ok`).
+fn rows4q5_ok() bool
+    rows4_ok() and vec_rows4q5_ok() == 1
+
+## 1 where `rt.vec_rows4q5_1` and `rt.vec_rows4q5_3` are assembled; this body (0) is what other targets run.
+fn vec_rows4q5_ok() int
+    0
+
+## Rows `r0..r1` of the Q5_K matrix `w` (from byte `wo`, `nb` super-blocks a row) against one token `xt` (one plane, or the
+## three raw planes), `sx` one number a super-block; `ys` has room for `r1 - r0` more. The control words and both scratches
+## are in `rows_scratch`, so nothing here allocates after `rows_room`: the call runs from `par` tasks many times a token
+## (ADR 1469).
+fn rows_q5k_one(ys List[float], w str, wo int, xt str, sx List[float], nb int, r0 int, r1 int)
+    planes := if rows_q4k_raw3(xt, nb) then 3 else 1
+    rows := r1 - r0
+    rb := 176 * nb
+    need := 128 + 16 * nb * planes + 64 + 48 * nb
+    mut blk := rows_scratch(need)
+    if blk == 0
+        blk = alloc_raw(need, KIND_ATOMIC)
+    yq := list_addr(ys)
+    store64(blk, str_addr(w) + 16 + wo + r0 * rb)
+    store64(blk + 8, str_addr(xt) + 16)
+    store64(blk + 24, nb)
+    store64(blk + 32, load64(list_addr(sx) + 16))
+    store64(blk + 40, load64(yq + 16) + 8 * load64(yq))
+    store64(blk + 48, 256 * nb)
+    store64(blk + 56, rb)
+    # The kernel's activation sums (one halfword a sub-block of each plane), then `rows4q5_def`'s block sums.
+    store64(blk + 64, blk + 128)
+    store64(blk + 72, blk + 128 + 16 * nb * planes + 64)
+    mut done := 0
+    if rows >= 4 and rows4q5_ok()
+        quads := rows / 4
+        store64(blk + 16, quads)
+        if planes == 3
+            vec_rows4q5_3(blk)
+        else
+            vec_rows4q5_1(blk)
+        done = 4 * quads
+    if done < rows
+        store64(blk, str_addr(w) + 16 + wo + (r0 + done) * rb)
+        store64(blk + 40, load64(yq + 16) + 8 * (load64(yq) + done))
+        store64(blk + 16, rows - done)
+        rows4q5_def(blk, planes)
+    store64(yq, load64(yq) + rows)
+
+## The fused kernels (these bodies are their definitions). The words of `blk` are those of `rows4q_def` (rows_q4k.ail) with
+## 176-byte super-blocks; 72 the block sums of `rows4q5_def`. Rows are stored in order, one double each.
+fn vec_rows4q5_1(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q5_def(blk, 1)
+
+fn vec_rows4q5_3(blk int)
+    store64(blk + 16, 4 * load64(blk + 16))
+    rows4q5_def(blk, 3)
+
+## `blk[16]` rows from `blk[0]`, each by `bq_run_at` a plane (the sums of `sums_q5_k`) and the fold.
+fn rows4q5_def(blk int, planes int)
+    mut w := load64(blk)
+    x := load64(blk + 8)
+    nb := load64(blk + 24)
+    sxd := load64(blk + 32)
+    mut out := load64(blk + 40)
+    cols := load64(blk + 48)
+    rb := load64(blk + 56)
+    sums := load64(blk + 72)
+    for _r in 0..load64(blk + 16)
+        for p in 0..planes
+            bq_run_at(4, w, x + p * cols, nb, sums + 16 * nb * p)
+        mut acc := 0.0
+        for sb in 0..nb
+            mut si := 0
+            mut sm := 0
+            mut m := 1
+            for p in 0..planes
+                si += m * load64(sums + 16 * (nb * p + sb))
+                sm += m * load64(sums + 16 * (nb * p + sb) + 8)
+                m *= 256
+            bp := w + 176 * sb
+            acc = acc
+                + loadf(sxd + 8 * sb)
+                    * (rows_f16(bp) * si.to_float() - rows_f16(bp + 2) * sm.to_float())
+        storef(out, acc)
+        out += 8
+        w += rb

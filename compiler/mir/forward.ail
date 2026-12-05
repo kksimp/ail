@@ -203,7 +203,7 @@ fn remember(f Func, defs List[Def], i Inst, o FwOpts, mut k Known, mut repl List
     if i.op == "len" or i.op == "cap" or i.op == "data"
         return look(f, i, key_of(i.op, args, i), mut k.header)
     if i.op == "get" or i.op == "ldx"
-        ek := key_of(i.op, args, i)
+        ek := fw_elem_key(f, defs, i.op, args, i)
         k.elem_base[ek] = args[0]
         found := look(f, i, ek, mut k.elem)
         if found >= 0 or i.op == "ldx"
@@ -226,7 +226,7 @@ fn remember(f Func, defs List[Def], i Inst, o FwOpts, mut k Known, mut repl List
         fw_forget_elems(f, defs, o, mut k, args[0])
         k.raw = Map[str, int]()
         op := if i.op == "set" then "get" else "ldx"
-        sk := key_of(op, [args[0], args[1]], i)
+        sk := fw_elem_key(f, defs, op, [args[0], args[1]], i)
         k.elem[sk] = args[2]
         k.elem_base[sk] = args[0]
         if i.op == "set"
@@ -309,6 +309,27 @@ fn clear(mut k Known, keep_checks bool)
     k.raw = Map[str, int]()
     if not keep_checks
         k.passed = Map[str, int]()
+
+## The key of an element read or write (native.fwd.1, native.bce.22). A `get` or `set` of a list at an index, and an `ldx` or `stx`
+## at that index through the list's `data` with the elements' own width, are one element, so they share a key: an
+## access that splitget.ail split apart (native.bce.22) still meets the whole one it repeats in another block. Any
+## other `ldx` or `stx` (folded offset, other width, another base) keeps a key of its own.
+fn fw_elem_key(f Func, defs List[Def], op str, args List[int], i Inst) str
+    if i.fimm == 0.0 and i.name == ""
+        if op == "get" and i.imm == 0
+            return "elem|{alias_root(f, defs, args[0])}|{args[1]}"
+        if op == "ldx"
+            x := alias_list(f, defs, args[0])
+            if x >= 0
+                if e := fw_list_elem(f.vals[x])
+                    if e.elem_bytes() == i.imm
+                        return "elem|{x}|{args[1]}"
+    key_of(op, args, i)
+
+fn fw_list_elem(t Ty) Ty?
+    match t
+        List(e) => e
+        _ => none
 
 fn key_of(op str, args List[int], i Inst) str
     "{op}|{args}|{i.imm}|{i.fimm}|{i.name}"
