@@ -103,7 +103,9 @@ TSH_SIGS := 168
 TSH_SIGN := 176
 TSH_ECPF := 184
 TSH_LEGACY := 192
-TSH_BYTES := 200
+# 1 when the client asks for an ACME challenge certificate (tls_acme.ail).
+TSH_ACME := 200
+TSH_BYTES := 208
 
 ## Fail the handshake with `msg`, answering with the alert `code`.
 fn ts_fail(st int, code int, msg str) int
@@ -421,7 +423,9 @@ fn ts_client_hello(st int, p int, n int, info int) int
             40,
             "the client doesn't offer X25519 key exchange, the only group AIL's TLS server has",
         )
-    cfg := ts_pick(st, load64(info + TSH_SNI), sigs, sign)
+    cfg := tsa_cfg(st, info, sigs, sign, alpn, alpnn)
+    if cfg == 0
+        return TC_ERR
     store64(st + TSS_CFG, cfg)
     store64(st + TSS_SNI, load64(info + TSH_SNI))
     scheme := if sign > 0 then tk_scheme(cfg, sigs, sign) else 0
@@ -445,6 +449,9 @@ fn ts_client_hello(st int, p int, n int, info int) int
 ## Choose the application protocol among the client's (`alpnn` bytes at
 ## `alpn`, or -1 for none) into `info`: 0, or an error.
 fn ts_alpn(st int, info int, alpn int, alpnn int) int
+    if load64(info + TSH_ACME) != 0
+        store64(info + TSH_ALPN, tsa_protocol())
+        return 0
     wanted := load64(load64(st + TSS_SET) + TKS_ALPN)
     if alpnn >= 0 and wanted != 0 and load64(wanted) > 0
         chosen := ts_choose_alpn(wanted, alpn, alpnn)
@@ -496,8 +503,11 @@ fn ts_pick(st int, sni int, sigs int, sign int) int
     cfgs := load64(load64(st + TSS_SET) + TKS_CFGS)
     mut best := tks_at(cfgs, 0)
     mut best_score := 99
+    # Challenge pairs (tls_acme.ail) serve only `acme-tls/1` handshakes.
     for i in 0..load64(cfgs)
         cfg := tks_at(cfgs, i)
+        if load64(cfg + TK_ACME) != 0
+            continue
         mut fit := 0
         if sni != 0
             host := str_at(sni)

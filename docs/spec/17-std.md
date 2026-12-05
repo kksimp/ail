@@ -2285,7 +2285,8 @@ SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older (on a li
 TLS 1.2), none of these suites, no X25519 or none of these signature schemes gets an alert
 and is dropped. A listener may hold several certificates, picked by the name
 the client asks for (`std.net.97`), and resumes sessions from its own
-tickets (`std.net.98`), and may allow TLS 1.2 (`std.net.99`). There is no
+tickets (`std.net.98`), may allow TLS 1.2 (`std.net.99`), and answers ACME TLS-ALPN-01
+challenges (`std.net.100`). There is no
 early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
 operations do not branch on the key. *(ADR 1237)*
 
@@ -2375,6 +2376,22 @@ fn main() !
     l.allow_tls12(true)?
     c := l.accept()?
     print("TLS {c.tls_version()}")
+    c.close()
+```
+
+**std.net.100** — ACME TLS-ALPN-01 challenge certificates (RFC 8737). A pair in a TLS listener's certificates (`std.net.97`) whose certificate carries the critical `acmeIdentifier` extension (OID 1.3.6.1.5.5.7.1.31, a 32-byte digest) is a challenge pair. A handshake whose ALPN list is `acme-tls/1` alone gets the challenge pair whose DNS names include the requested server name exactly (no wildcard), agrees `acme-tls/1` whatever the listener's own protocols are, and is never resumed from a ticket; with no such pair it gets the `no_application_protocol` alert. Every other handshake picks from the other pairs as `std.net.97` says, and gets a challenge pair only when the set holds nothing else. A program answering a challenge adds the pair with `l.set_certs` and removes it the same way once the certificate authority has validated. AIL's TLS client refuses a challenge certificate from a server, with kind `tls`. *(ADR 1534)*
+
+```ail norun rules=std.net.100
+use std.fs
+use std.net
+
+fn main() !
+    site := net.TlsCert(cert: fs.read_text("site.pem")?, key: fs.read_text("site.key")?)
+    challenge := net.TlsCert(cert: fs.read_text("acme.pem")?, key: fs.read_text("acme.key")?)
+    l := net.listen_tls_certs("0.0.0.0:443", [site], ["h2", "http/1.1"])?
+    l.set_certs([site, challenge])?
+    c := l.accept()?
+    print("{c.server_name()} {c.alpn()}")
     c.close()
 ```
 
