@@ -36,8 +36,9 @@ H_FASTLIM := 24
 ## to the page pool without its blocks being read.
 H_PMARK := 31
 ## The threads' allocation caches, one `TB_SIZE` block per thread slot, made
-## by `pool` (ADR 0943). Words 281-287 are the parallel marker's and the
-## parallel sweep's (`gc_par.ail`, `gc.ail`, ADR 1529). Words 14-23 are
+## by `pool` (ADR 0943). Words 281-291 are the parallel marker's, the
+## parallel sweep's (`gc_par.ail`, `gc.ail`, ADR 1529) and the lazy sweep's
+## (`gc_lazy.ail`, ADR 1540). Words 14-23 are
 ## taken: the collector saves registers there.
 H_TBLK := 280
 H_HEADS := 32
@@ -270,12 +271,19 @@ fn heap_pages_try(np int, tried int, zero int) int
     top := hs(H_TOP)
     pt := hs(H_PAGES)
     top_i := (top - base) / PAGE
+    # A page is not taken while the last sweep still owes pages: the
+    # allocator sweeps a few first (ADR 1540), and the pages not yet swept
+    # are stepped over below.
+    if hs(H_SWTOP) != 0
+        gc_lazy_pay()
+    sw_cur := hs(H_SWCUR)
+    sw_top := hs(H_SWTOP)
     hint := hs(H_HINT)
     nofit := hs(H_NOFIT)
     mut i := hint
     mut run := 0
     mut start := 0
-    if hr_ready()
+    if sw_top == 0 and hr_ready()
         # The free-run index (heap_runs.ail): the lowest run that fits, else
         # the run at the top, which new pages continue.
         s := hr_take(np)
@@ -288,6 +296,10 @@ fn heap_pages_try(np int, tried int, zero int) int
         # Whole spans are stepped over by their first page's count.
         mut lowest := -1
         while i < top_i and run < np
+            if i >= sw_cur and i < sw_top
+                run = 0
+                i = sw_top
+                continue
             t := load64(pt + 8 * i)
             if t == 0
                 if run == 0
@@ -306,7 +318,10 @@ fn heap_pages_try(np int, tried int, zero int) int
     else
         # No free run this long exists below the top until the next sweep.
         i = top_i
-        while i > 0 and run < np and load64(pt + 8 * (i - 1)) == 0
+        while i > 0
+            and run < np
+            and load64(pt + 8 * (i - 1)) == 0
+            and (i - 1 < sw_cur or i - 1 >= sw_top)
             i -= 1
             run += 1
     if run == np
@@ -316,6 +331,11 @@ fn heap_pages_try(np int, tried int, zero int) int
         if zero != 0
             zero_words(p, np * PAGE)
         return p
+    if sw_top != 0
+        # The heap does not grow while the last sweep owes pages: sweep more
+        # of them and look again (ADR 1540).
+        gc_lazy_grow()
+        return heap_pages_try(np, tried, zero)
     # A free run at the end continues into new pages.
     mut first := top_i
     if run > 0
@@ -325,8 +345,15 @@ fn heap_pages_try(np int, tried int, zero int) int
     if end > hs(H_LIMIT) or end < p
         fail(1, 0, 0)
     if limits_over(end - hs(H_BASE))
+        if hs(H_SWTOP) != 0
+            # The pages the sweep still owes may make room.
+            gc_lazy_finish(true)
+            return heap_pages_try(np, tried, zero)
         if tried == 0
+            # Room is needed now: this collection sweeps at once.
+            hset(H_SWEAGER, 1)
             gc_collect()
+            hset(H_SWEAGER, 0)
             return heap_pages_try(np, 1, zero)
         limits_trap()
     limits_pages()
@@ -616,6 +643,14 @@ fn alloc_locked_in(n int, kind int, zero int, leaf int) int
     else
         b = hs(H_BUMP + idx)
         if b == 0 or b + csz > hs(H_BEND + idx)
+            if hs(H_SWTOP) != 0 and gc_lazy_fill(idx)
+                # The pages the last sweep owed gave this class free blocks.
+                b = hs(H_HEADS + idx)
+                hset(H_HEADS + idx, load64(b + 8))
+                if zero != 0
+                    zero_words(b + 8, csz - 8)
+                store64(b, kind + n * 65536)
+                return b + 8
             # The page is not zeroed here; blocks carved from a reused page
             # are zeroed one by one when a zeroed block is asked for.
             if idx > 36 and idx <= 39
@@ -797,6 +832,10 @@ fn tb_refill(m int, s int, idx int, csz int)
         store64(s + 8 * H_BUMP, gb)
         store64(s + 8 * H_BEND, ge)
         heap_account(ge - gb)
+        return
+    if hs(H_SWTOP) != 0 and gc_lazy_fill(idx)
+        # The pages the last sweep owed gave this class free blocks.
+        tb_refill(m, s, idx, csz)
         return
     if idx > 36 and idx <= 39
         sb := mid_span(idx, csz)
