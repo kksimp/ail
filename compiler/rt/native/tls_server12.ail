@@ -335,6 +335,9 @@ fn ts12_flight(o int, st int, info int) int
     e = ts_send(o, st, ske, n)
     if e != 0
         return e
+    e = tsm_send_request(o, st, true)
+    if e != 0
+        return e
     done := alloc_raw(8, KIND_BYTES)
     store8(done, 14)
     tk_w24(done + 1, 0)
@@ -350,6 +353,15 @@ fn ts12_finish(o int, st int) int
     mut e := tc_msg(o, false)
     if e != 0
         return e
+    # The client's Certificate first, when the server asked (tls_mtls.ail).
+    if load64(st + TSS_CREQ) != 0
+        e = tsm_certificate(st, true)
+        if e != 0
+            return e
+        e = tc_msg(o, false)
+        if e != 0
+            return e
+    peer := load64(st + TSS_PEER) != 0
     k := load64(st + TSS_MS)
     hl := load64(st + TS_HL)
     hs := load64(st + TS_HS)
@@ -378,7 +390,7 @@ fn ts12_finish(o int, st int) int
     e = ts_tr_add(st, hs, m)
     if e != 0
         return e
-    if load64(st + TS_HSN) != m
+    if load64(st + TS_HSN) != m and not peer
         return ts_fail(
             st,
             10,
@@ -403,6 +415,20 @@ fn ts12_finish(o int, st int) int
     copy_bytes(seed + 32, k + TS12_CR, 32)
     kb := alloc_raw(2 * klen + 2 * ivlen + 8, KIND_BYTES)
     ts12_prf(hl, ms, 48, "key expansion", seed, 64, kb, 2 * klen + 2 * ivlen)
+    if peer
+        # CertificateVerify: a signature over every handshake message so far.
+        e = tc_msg(o, false)
+        if e != 0
+            return e
+        e = tsm_verify(st, true, load64(st + TS_TR), load64(st + TS_TRN))
+        if e != 0
+            return e
+        if load64(st + TS_HSN) != 0
+            return ts_fail(
+                st,
+                10,
+                "the client sent more after its CertificateVerify (unexpected_message)",
+            )
     # ChangeCipherSpec, in the clear, turns the client's keys on.
     r := tc_read_record(o)
     if r == 1

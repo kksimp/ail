@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The TLS server's certificate sets, tickets, TLS 1.2, ACME challenge certificates and OCSP stapling (std.net.97-101, ADRs 1531-1535) against outside
+# The TLS server's certificate sets, tickets, TLS 1.2, ACME challenge certificates, OCSP stapling and client certificates (std.net.97-102, ADRs 1531-1536) against outside
 # clients: `openssl s_client` picks a certificate by SNI (exact, wildcard, default, RSA-PSS for a client that
 # accepts only that), resumes a session from a ticket with each TLS 1.3 suite, and speaks TLS 1.2 with each
-# ECDHE suite, both groups and both key kinds; an ACME TLS-ALPN-01 client gets the challenge certificate; a client sending status_request gets the stapled OCSP response; `curl --tls-max 1.2` fetches a line. A listener that hasn't
+# ECDHE suite, both groups and both key kinds; an ACME TLS-ALPN-01 client gets the challenge certificate; a client sending status_request gets the stapled OCSP response; a listener requiring client certificates takes good ones and refuses the rest; `curl --tls-max 1.2` fetches a line. A listener that hasn't
 # called `allow_tls12` refuses TLS 1.2. Everything goes through a throwaway CA.
 # Needs OpenSSL 1.1.1 or newer (on macOS the Homebrew openssl@3 is used when installed).
 # Run from the repository root: tools/native-tls/server-more-check.sh
@@ -31,6 +31,24 @@ leaf() { # name kind san
 leaf a ec "DNS:a.test,DNS:localhost"
 leaf wild ec "DNS:*.b.test"
 leaf arsa rsa "DNS:a.test,DNS:localhost"
+# Client certificates (std.net.102): alice (ECDSA) and bob (RSA) from the CA, mallory from another CA,
+# and eve with a server-only certificate.
+"$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca2.key -out ca2.pem \
+  -subj "/CN=Other CA" -days 30 -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+client() { # name kind ca eku
+  printf "extendedKeyUsage=%s\nkeyUsage=digitalSignature\nbasicConstraints=CA:FALSE\n" "$4" > "$1.cnf"
+  if [ "$2" = rsa ]; then
+    "$openssl" req -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.csr" -subj "/CN=$1" 2>/dev/null
+  else
+    "$openssl" req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$1.key" -out "$1.csr" -subj "/CN=$1" 2>/dev/null
+  fi
+  "$openssl" x509 -req -in "$1.csr" -CA "$3.pem" -CAkey "$3.key" -CAcreateserial -out "$1.pem" -days 30 -extfile "$1.cnf" 2>/dev/null
+}
+client alice ec ca clientAuth
+client bob rsa ca clientAuth
+client mallory ec ca2 clientAuth
+client eve ec ca serverAuth
 # An ACME TLS-ALPN-01 challenge certificate for a.test (RFC 8737): self-signed, with the critical
 # acmeIdentifier extension holding a 32-byte key authorization digest.
 "$openssl" req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout acme.key -out acme.pem \
@@ -54,8 +72,10 @@ fn main() !
     a := env.args()
     certs := if a[2] == "rsa" then [pair(a[1], "arsa")?] else [pair(a[1], "a")?, pair(a[1], "acme")?, pair(a[1], "wild")?, pair(a[1], "arsa")?]
     l := net.listen_tls_certs("127.0.0.1:{a[0]}", certs, ["http/1.1"])?
-    if a[3] == "tls12"
+    if a[3] == "tls12" or a[3] == "mtls"
         l.allow_tls12(true)?
+    if a[3] == "mtls"
+        l.verify_clients(fs.read_text("{a[1]}/ca.pem")?, true)?
     if a[2] != "rsa"
         l.set_ocsp(0, fs.read_bytes("{a[1]}/a.ocsp")?)?
     while true
@@ -64,7 +84,7 @@ fn main() !
         _ := c.read_line() else err
             c.close()
             continue
-        body := "sni={c.server_name()} resumed={c.resumed()} tls={c.tls_version()}\n"
+        body := "sni={c.server_name()} resumed={c.resumed()} tls={c.tls_version()} client={c.client_name()}\n"
         c.write("HTTP/1.1 200 OK\r\ncontent-length: {body.len()}\r\nconnection: close\r\n\r\n{body}") else err
             c.close()
             continue
@@ -79,6 +99,7 @@ start() { # port kind tls12
 start "$base" mixed tls12
 start $((base + 1)) rsa tls12
 start $((base + 2)) mixed only13
+start $((base + 3)) mixed mtls
 sleep 1
 fail() { echo "FAIL $1"; echo "$2" | tail -20; exit 1; }
 # An outside client, stopped after 10 seconds.
@@ -143,6 +164,17 @@ out=$(talk "$base" -servername x.b.test -status)
 echo "$out" | grep -q "sni=x.b.test" || fail "ocsp not for other pairs" "$out"
 if echo "$out" | grep -q "OCSP Response Status"; then fail "ocsp not for other pairs" "$out"; fi
 echo "ok   ocsp not for other pairs"
+# Client certificates (std.net.102), required, over TLS 1.3 and 1.2.
+m=$((base + 3))
+for v in -tls1_3 -tls1_2; do
+  expect "mtls ecdsa $v" "client=alice" "$m" -servername a.test -cert "$tmp/alice.pem" -key "$tmp/alice.key" "$v"
+  expect "mtls rsa $v" "client=bob" "$m" -servername a.test -cert "$tmp/bob.pem" -key "$tmp/bob.key" "$v"
+  expect "mtls other CA $v" "alert bad certificate\|alert number 42" "$m" -servername a.test -cert "$tmp/mallory.pem" -key "$tmp/mallory.key" "$v"
+  expect "mtls server-only certificate $v" "alert bad certificate\|alert number 42" "$m" -servername a.test -cert "$tmp/eve.pem" -key "$tmp/eve.key" "$v"
+done
+expect "mtls none 1.3" "certificate required\|alert number 116" "$m" -servername a.test
+expect "mtls none 1.2" "alert handshake failure" "$m" -servername a.test -tls1_2
+expect "mtls rsa pkcs1 1.2" "client=bob" "$m" -servername a.test -cert "$tmp/bob.pem" -key "$tmp/bob.key" -tls1_2 -client_sigalgs RSA+SHA256
 if command -v curl > /dev/null; then
   out=$(curl -sS --max-time 10 --cacert "$tmp/ca.pem" --tls-max 1.2 "https://localhost:$base/" 2>&1 || true)
   echo "$out" | grep -q "tls=1.2" || fail "curl --tls-max 1.2" "$out"

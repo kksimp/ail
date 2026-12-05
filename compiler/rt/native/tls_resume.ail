@@ -73,6 +73,7 @@ fn tsr_accept(st int, info int, hs int, m int) int
     if load64(info + TSH_PSKMODE) == 0
         or load64(info + TSH_PSKID) == 0
         or load64(info + TSH_ACME) != 0
+        or tsm_on(load64(st + TSS_SET))
         return 0
     ak := load64(load64(st + TSS_SET) + TKS_TICKET)
     tn := load64(info + TSH_PSKIDN)
@@ -136,7 +137,8 @@ fn tsr_accept(st int, info int, hs int, m int) int
 ## at `master`: 0, or an error. Nothing is sent when the listener has no key.
 fn tsr_issue(o int, st int, master int) int
     ak := load64(load64(st + TSS_SET) + TKS_TICKET)
-    if ak == 0
+    # No tickets where clients present certificates (tls_mtls.ail).
+    if ak == 0 or tsm_on(load64(st + TSS_SET))
         return 0
     hl := load64(st + TS_HL)
     th := alloc_raw(72, KIND_BYTES)
