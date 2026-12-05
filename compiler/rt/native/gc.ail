@@ -268,9 +268,10 @@ fn gc_sweep()
         hset(H_BUMP + c, 0)
         hset(H_BEND + c, 0)
     mut live := 0
-    # Bytes in large blocks the collector never scans (strings, bytes, scalar
-    # lists of other than 8-byte elements): a collection costs nothing for them,
-    # so the goal counts an eighth of them.
+    # Bytes the collector never scans: large blocks of strings, bytes and scalar
+    # lists, and leaf strings (marked in a side map, mem.gc.7). A collection costs
+    # almost nothing for them, so the goal counts a thirty-second of them: a
+    # small goal keeps the allocation area in cache (mem.gc.5).
     mut big := 0
     mut pi := 0
     while pi < top_i
@@ -335,6 +336,7 @@ fn gc_sweep()
                 store64(pt + 8 * pi, 0)
             else
                 live += marked * t.shr(16).bit_and(65535)
+                big += marked * t.shr(16).bit_and(65535)
             pi += 1
         elif tag == 4
             np := t.shr(32).bit_and(255)
@@ -357,7 +359,7 @@ fn gc_sweep()
     hset(H_NOFIT, 0)
     hr_invalidate()
     hset(H_ALLOCD, 0)
-    hset(H_THRESH, gc_thresh(live, live - big / 8 * 7))
+    hset(H_THRESH, gc_thresh(live, live - big / 32 * 31))
     hset(H_FASTLIM, if load64(global(MULTI)) == 0 and hs(26) == 0 then hs(H_THRESH) else 0)
 
 ## `AIL_GC_VERIFY` set: before marking, check every allocated block's header
