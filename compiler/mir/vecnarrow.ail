@@ -1,0 +1,98 @@
+## `List[i32]` loops in 32-bit lanes (native.vec.13, ADR 1526). A loop over `i32` elements, as in
+##
+##     for i in 0..xs.len()
+##         xs[i] = (xs[i].to_int() + 1).to_i32()
+##
+## is the `int` loop of native.vec.6 with two more branches: `to_i32()` tests `x >= -2^31` and `x <= 2^31 - 1`,
+## each with a block that traps when it fails, so the body is a chain of blocks. `vnarrow_chain` merges the chain
+## into one block without the two tests, and `vecmap.ail` builds its vector loops from that block with 32-bit
+## lanes: eight elements a pass in a `Vec4`, four in a `Vec2`.
+##
+## Each lane holds the value as 32 bits. Every `add` and `sub` in lanes, checked or not, adds its 32-bit overflow
+## to the pass's mask, so a pass whose lanes all fit has every value equal to the scalar loop's: an `add` or `sub`
+## of two values in `i32` range overflows 32 bits exactly when its `int` result is outside that range, and the
+## bitwise three keep values in range. The dropped tests therefore hold in such a pass. A pass where a lane went
+## out of range writes nothing and leaves, and the original loop runs from there, traps at the element the
+## scalar loop would and with the same message (`rt.sized_msg`).
+
+## The merged body of the loop `lp` whose body starts at block `start` (the header's true target), and the values
+## its range tests read, or none when a block of the chain is not one this pass knows. Each block but the last
+## ends in a branch on `ge x, -2^31` or `le x, 2^31 - 1` whose true target is the next block of the chain and whose
+## false target is outside the loop; the last jumps back to the header. The chain is every block of the loop
+## but the header.
+pub struct VChain
+    pub body Block
+    pub tested List[int]
+
+pub fn vnarrow_chain(g Func, defs List[Def], lp LoopInfo, start int) VChain?
+    mut insts := List[Inst]()
+    mut tested := List[int]()
+    mut b := start
+    mut seen := 0
+    while true
+        if not lp.member[b] or b == lp.header or seen >= lp.blocks.len()
+            return none
+        blk := g.blocks[b]
+        if blk.params.len() > 0
+            return none
+        seen += 1
+        t := blk.term
+        if t.kind == "jump"
+            if t.targets[0] != lp.header or seen != lp.blocks.len() - 1
+                return none
+            for i in blk.insts
+                insts.push(i)
+            return VChain(body: Block(params: [], insts: insts, term: t), tested: tested)
+        if t.kind != "branch" or not lp.member[t.targets[0]] or lp.member[t.targets[1]]
+            return none
+        if t.args[0].len() > 0 or not vnarrow_trap(g.blocks[t.targets[1]])
+            return none
+        x := vnarrow_test(g, defs, blk, t.cond) else return none
+        tested.push(x)
+        for i in blk.insts
+            if i.dst != t.cond
+                insts.push(i)
+        b = t.targets[0]
+    none
+
+## The value `x` of a range test `cond` of block `blk` (`ge x, -2^31` or `le x, 2^31 - 1`), when nothing else in
+## the block reads `cond`.
+fn vnarrow_test(g Func, defs List[Def], blk Block, cond int) int?
+    mut test := -1
+    for at in 0..blk.insts.len()
+        i := blk.insts[at]
+        if i.dst == cond
+            test = at
+        for u in i.operands()
+            if u == cond
+                return none
+    if test < 0
+        return none
+    i := blk.insts[test]
+    if i.argc() != 2
+        return none
+    k := const_of(g, defs, i.arg(1)) else return none
+    if i.op == "ge" and k == -2147483648
+        return i.arg(0)
+    if i.op == "le" and k == 2147483647
+        return i.arg(0)
+    none
+
+## Whether `blk` only traps: a range test's failure.
+fn vnarrow_trap(blk Block) bool
+    if blk.term.kind != "unreachable"
+        return false
+    for i in blk.insts
+        if i.op == "trap"
+            return true
+    false
+
+## Whether the constant `n` is in `i32` range.
+pub fn vnarrow_fits(n int) bool
+    n >= -2147483648 and n <= 2147483647
+
+## `n` (in `i32` range) in both 32-bit halves of an `int`: a 32-bit lane constant for `vsplat`.
+pub fn vnarrow_pair(n int) int
+    lo := n.bit_and(4294967295)
+    hi := if lo >= 2147483648 then lo - 4294967296 else lo
+    lo + hi * 4294967296

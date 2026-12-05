@@ -32,10 +32,14 @@ Q6R_M30 := 752
 Q6R_FRAME := 784
 
 pub fn is_rows4q6_kernel(name str) bool
-    name == "rt.vec_rows4q6_1" or name == "rt.vec_rows4q6_3"
+    name == "rt.vec_rows4q6_1"
+        or name == "rt.vec_rows4q6_3"
+        or name == "rt.vec_rows4q6_1a"
+        or name == "rt.vec_rows4q6_3a"
 
 pub fn gen_rows4q6_kernel(mut a Asm, name str)
-    rows4q6_kernel(mut a, if name == "rt.vec_rows4q6_3" then 3 else 1)
+    planes := if name == "rt.vec_rows4q6_3" or name == "rt.vec_rows4q6_3a" then 3 else 1
+    rows4q6_kernel(mut a, planes, not name.ends_with("a"))
 
 ## The scratch: 32 times the sum of each group of 16 activations, in four words, a pair of groups in 32 bytes, plane after
 ## plane (`blk[8]`, `blk[64]`).
@@ -112,7 +116,7 @@ fn q6r_weights(mut a Asm, r int, t int)
     a.vpand(1, 13, 13, 15)
     a.vpor(1, 12, 12, 13)
 
-fn rows4q6_kernel(mut a Asm, planes int)
+fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.alu_ri("sub", RSP, Q6R_FRAME)
@@ -156,7 +160,12 @@ fn rows4q6_kernel(mut a Asm, planes int)
         for r in 0..4
             q6r_weights(mut a, r, t)
             for p in 0..planes
-                a.vpdpbusd_m(1, 4 * p + r, 12, q4r_x(p, 32 * t))
+                if vnni
+                    a.vpdpbusd_m(1, 4 * p + r, 12, q4r_x(p, 32 * t))
+                else
+                    a.vpmaddubsw_m(1, 13, 12, q4r_x(p, 32 * t))
+                    a.vpmaddwd_m(1, 13, 13, at(RSP, Q6R_ONEW))
+                    a.vpaddd(1, 4 * p + r, 4 * p + r, 13)
         for p in 0..planes
             b := 4 * p
             a.vphaddd(1, b, b, b + 1)
