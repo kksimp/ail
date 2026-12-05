@@ -1,7 +1,9 @@
-## Self-recursive calls inlined once (ADR 0890, pass 3): a small function
+## Self-recursive calls inlined (ADR 0890, pass 3): a small function
 ## that calls itself gets a copy of its own body at each of those calls, so
 ## a recursion of depth d makes about d / 2 calls and each pair shares the
-## callee-saved saves, the frame and the stack check. The copy's own
+## callee-saved saves, the frame and the stack check. A function small enough
+## gets copies of the copies, up to `UNROLL_LEVELS` levels (ADR NNNN), so most
+## leaves of a recursion are reached with no call. The copy's own
 ## recursive calls stay calls, and carry the frame they were inlined into, so a
 ## trap's stack still lists every source frame (trace.frame.2): the code
 ## generators give such a call one call-table row per frame, and
@@ -10,11 +12,18 @@
 ## Functions with at most this many instructions are unrolled.
 UNROLL_LIMIT := 60
 
+## The copies are themselves unrolled, up to this many levels in all, while
+## the grown function stays within `UNROLL_DEEP_LIMIT` instructions: a
+## function of `n` instructions and `c` self calls grows by `n * c^k` at level
+## `k`.
+UNROLL_LEVELS := 3
+UNROLL_DEEP_LIMIT := 480
+
 ## The most self calls a function may have to be unrolled.
 UNROLL_CALLS := 3
 
-## Inline the body of `f` into each of its own direct calls, once. Returns
-## whether anything changed.
+## Inline the body of `f` into each of its own direct calls, and the copies' calls
+## up to `UNROLL_LEVELS` levels while it stays small. Returns whether anything changed.
 pub fn unroll_self(mut f Func, mut sites List[Site]) bool
     unroll_self_upto(mut f, mut sites, UNROLL_LIMIT)
 
@@ -45,6 +54,28 @@ pub fn unroll_self_upto(mut f Func, mut sites List[Site], limit int) bool
     if calls.len() == 0 or calls.len() > UNROLL_CALLS or n > limit
         return false
     body := f
+    mut changed := false
+    mut rounds := 1
+    mut level := n * calls.len()
+    mut grown := n + level
+    while rounds < UNROLL_LEVELS
+        level = level * calls.len()
+        if grown + level > UNROLL_DEEP_LIMIT
+            break
+        grown += level
+        rounds += 1
+    for _ in 0..rounds
+        if changed
+            # The copies' own self calls, for the next round.
+            for blk in f.blocks
+                for i in blk.insts
+                    if i.op == "call" and i.name == f.name and i.dst >= 0
+                        calls.add(i.dst)
+        changed = unroll_round(mut f, body, mut calls, mut sites) or changed
+    changed
+
+## Inline `body` into each self call of `f` whose result is in `calls`.
+fn unroll_round(mut f Func, body Func, mut calls Set[int], mut sites List[Site]) bool
     mut changed := false
     mut again := true
     while again
