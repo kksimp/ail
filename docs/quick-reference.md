@@ -383,8 +383,6 @@ so it takes no `mut` parameters, `mut self`, `defer` or contracts.
   type from context and must fit. Operators need two values of one type and trap on overflow; no implicit
   widening. Convert with `x.to_u8()` (traps if it doesn't fit), `to_int()`, `to_float()`, `to_f32()`;
   `wrapping_add`, `checked_add` (`int?`) and `saturating_add` work on every integer. `n.abs()`, `min`, `max`, `n.to_hex()`.
-  A `List[i32]` (likewise `u8`, `u16`, `u32`, `f32`) stores each element at that width; `List[int]` takes 8 bytes. Use the
-  narrow form for large index or count arrays whose values fit: half the memory traffic (OQ-145).
 - Bits on `int` (64-bit two's complement): `& | ^ ~ << >>` (`>>` arithmetic; `k` in `0..=63`, else trap `expr.bit.2`);
   `x &= e` works on a plain name. A bit operator never mixes with another operator without parentheses
   (`expr.bit.4`): write `(x & 1) == 0`, `(a + b) & m`.

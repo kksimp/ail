@@ -574,9 +574,15 @@ types over `int` would both put methods on `int`.
 `List[int]` stores 8 bytes per element. A program that keeps node indexes in `List[int]`
 moves twice the bytes of C code that keeps them in `int` (4 bytes). binarytrees (depth 18,
 cachegrind with a 32 KiB L1 and an 8 MiB last level): AIL has 2.2x C's L1 data misses and
-5x its last-level misses. On a large-cache cloud Xeon AIL runs at 0.80x C (depth 18:
-`List[int]` 0.208 s, `List[i32]` 0.221 s, C `int` 0.261 s, C `int64_t` 0.270 s); on ail-linux,
-with a smaller cache, it is 1.04x C. The C twin stays as a C programmer writes it.
+5x its last-level misses. Wall time (s; cloud min of 3 runs, ail-linux min of 9), with ADR 1518:
+
+| host, depth | C `int` | C `int64_t` | AIL `List[int]` | AIL `List[i32]` |
+|---|---:|---:|---:|---:|
+| cloud Xeon, 18 | 0.261 | 0.270 | 0.208 | 0.221 |
+| ail-linux, 20 | 1.338 | 1.493 | 1.377 | 1.478 |
+
+Width costs C 4-12%, but `List[i32]` is slower than `List[int]` in AIL today, so the
+narrow form does not pay yet. The C twin stays as a C programmer writes it.
 
 The compiler cannot narrow statically: the stored values are `xs.len()` results, and no
 bound below 2^31 holds for a list's length.
@@ -586,14 +592,15 @@ bound below 2^31 holds for a list's length.
   change. Con: a width test on every load and store of every `List[int]`, including code that
   never benefits, unless analysis proves a list stays narrow or wide; every runtime list
   helper, `ref`, slice and FFI view learns two layouts; core representation, hard to undo.
-- **B. Narrow types in source.** `List[i32]` already stores 4 bytes; the quick reference
-  says to use it for large index arrays. Pro: no runtime cost, the width is visible where
+- **B. Narrow types in source.** `List[i32]` already stores 4 bytes; the docs would
+  name it for large index arrays. Pro: no runtime cost, the width is visible where
   the list is declared. Con: casts at each use (`.to_i32()`, `.to_int()`); programs that
   don't know the idiom pay the footprint.
 - **C. B plus a hint.** `ail check` (or `ail perf`) suggests `List[i32]` for a large
   `List[int]` whose stores are all known small. Pro: guides programs and models to B. Con:
   the evidence is usually dynamic, so the hint is rare.
 
-**Recommendation:** B now (done with this entry); C if models keep writing `List[int]` for
-index arrays; A only with a measurement showing the width test is free on common code.
+**Recommendation:** none of these yet. First make `List[i32]` loads and stores as cheap as
+`List[int]`'s (a code generation gap, no design question); then measure B again; A only with
+a measurement showing the width test is free on common code.
 **Decision needed from:** Kaleb (core representation, a cost users cannot opt out of).
