@@ -1267,6 +1267,26 @@ fn main()
     print([x[i].max(0.0).sqrt() for i in 0..9])
 ```
 
+**native.vec.13** — The loops of native.vec.6 may also be loops over `i32` elements (type.num.15) whose body
+converts the result back with `to_i32()`; a vector pass then holds eight or four elements in 32-bit lanes. The
+other operand of an operation may be a constant in `i32` range. A value out of `i32` range still traps as
+type.num.15 says, at the same element and with the same message: each pass tests whether any `+` or `-` of its
+lanes left 32 bits before it stores anything, and if one did the pass writes nothing and the remaining iterations
+run one at a time. A middle value outside `i32` range that the scalar loop allows also runs one at a time.
+`AIL_OPT_OFF=vnarrow` keeps such a loop scalar. *(ADR 1526)*
+
+```ail rules=native.vec.13
+fn bump(mut xs List[i32], b List[i32])
+    for i in 0..xs.len()
+        xs[i] = (xs[i].to_int() + b[i].to_int() - 7).to_i32()
+
+fn main()
+    mut xs := [(x * 3).to_i32() for x in 0..13]
+    b := [(100 - x).to_i32() for x in 0..13]
+    bump(mut xs, b)
+    print(xs)
+```
+
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
 `bytes` `w` as `u8`, and adds to a carried `int` sum the product of its low nibble (`& 15`) and byte `k` of a `bytes` `x`
 read as `i8`, plus the product of its high nibble (`>> 4`) and byte `h + k` of `x` read as `i8`, with `h` fixed in the
