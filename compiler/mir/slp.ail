@@ -1,6 +1,8 @@
 ## Pairing adjacent `float` element operations into two-lane vector operations (native.vec.3, ADR 1066).
 ##
-## Inside one block, two stores of `float`s to elements `k` and `k + 1` of the same base and index seed a pair.
+## Inside one block, two stores of `float`s to elements `k` and `k + 1` of the same base and index seed a pair; two
+## constant indexes count by their values (unrolled code, ADR 1528), and a store pairs only with the next store to
+## its base.
 ## The two stored values become one `Vec2` when they are the same arithmetic operation (`fadd fsub fmul fdiv`)
 ## on operands that pair in turn, down to two loads of adjacent elements; a value both lanes share is splat,
 ## and two unrelated values are packed. `x * x + y * y` over a pair's lanes becomes one multiply and a `vhadd`.
@@ -40,14 +42,20 @@ struct SlpState
     lane_no List[int]
     ## The `store` or `hadd` pack an instruction belongs to, else -1.
     inst_pack List[int]
+    ## The integer constants of the function, by value: an index that is one
+    ## (unrolled code, native.unroll.1) pairs by its value plus the offset.
+    consts Map[int, int]
 
 ## The least number of instructions a block's pairs must save.
 SLP_GAIN := 2
 
 pub fn slp_pairs(mut g Func)
     mut total := [0 for _ in 0..g.vals.len()]
+    mut consts := Map[int, int]()
     for blk in g.blocks
         for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
             for u in i.operands()
                 total[u] += 1
         for u in blk.term.uses()
@@ -58,9 +66,9 @@ pub fn slp_pairs(mut g Func)
             if i.op == "stx" and i.imm == 8
                 stores += 1
         if stores >= 2
-            slp_block(mut g, b, total)
+            slp_block(mut g, b, total, consts)
 
-fn slp_block(mut g Func, b int, total List[int])
+fn slp_block(mut g Func, b int, total List[int], consts Map[int, int])
     insts := g.blocks[b].insts
     n := insts.len()
     nv := total.len()
@@ -79,6 +87,7 @@ fn slp_block(mut g Func, b int, total List[int])
         lane_pack: [-1 for _ in 0..nv],
         lane_no: [0 for _ in 0..nv],
         inst_pack: [-1 for _ in 0..n],
+        consts: consts,
     )
     slp_seed(mut s)
     if s.packs.len() == 0
@@ -206,13 +215,16 @@ fn slp_seed(mut s SlpState)
             continue
         for j in k + 1..n
             o := s.insts[j]
-            if s.inst_pack[j] >= 0 or not slp_elem(s, o, "stx")
+            # A later access to the same element ends the search: the store would move past it.
+            if (o.op == "ldx" or o.op == "stx") and not slp_alias_apart(s, i, o)
+                break
+            if not slp_elem(s, o, "stx") or o.arg(0) != i.arg(0)
                 continue
-            if o.arg(0) != i.arg(0) or o.arg(1) != i.arg(1)
-                continue
-            step := o.elem_off() - i.elem_off()
-            if step != 1 and step != -1
-                continue
+            # Only the next store to the base may be the partner: pairing across stores to other elements makes
+            # lanes of different steps, and loads that partly overlap earlier stores (a stalled store forward).
+            step := slp_off(s, o) - slp_off(s, i)
+            if s.inst_pack[j] >= 0 or slp_index(s, o) != slp_index(s, i) or step != 1 and step != -1
+                break
             low := if step == 1 then k else j
             high := if step == 1 then j else k
             mark := s.packs.len()
@@ -221,7 +233,7 @@ fn slp_seed(mut s SlpState)
             v := slp_real(mut s, v0, v1)
             if v < 0
                 slp_undo(mut s, mark)
-                continue
+                break
             made := slp_push(mut s, "store", low, high, v, j)
             s.inst_pack[k] = made
             s.inst_pack[j] = made
@@ -240,7 +252,10 @@ fn slp_real(mut s SlpState, a int, b int) int
     ia := s.insts[pa]
     ib := s.insts[pb]
     if slp_elem(s, ia, "ldx") and slp_elem(s, ib, "ldx")
-        if ia.arg(0) != ib.arg(0) or ia.arg(1) != ib.arg(1) or ib.elem_off() != ia.elem_off() + 1
+        if ia.arg(0) != ib.arg(0) or slp_index(
+            s,
+            ia,
+        ) != slp_index(s, ib) or slp_off(s, ib) != slp_off(s, ia) + 1
             return -1
         return slp_add(mut s, "load", a, b, "", -1, -1, if pa < pb then pa else pb)
     if ia.op != ib.op or not slp_arith(ia.op) or not s.floats[a] or not s.floats[b]
@@ -349,8 +364,27 @@ fn slp_access(i Inst) int
 
 ## Whether two element accesses may touch the same bytes: unless they have the same base, index and element
 ## size and different offsets.
-fn slp_alias(x Inst, y Inst) bool
-    x.arg(0) != y.arg(0) or x.arg(1) != y.arg(1) or x.imm != y.imm or x.elem_off() == y.elem_off()
+fn slp_alias(s SlpState, x Inst, y Inst) bool
+    x.arg(0) != y.arg(0) or slp_index(
+        s,
+        x,
+    ) != slp_index(s, y) or x.imm != y.imm or slp_off(s, x) == slp_off(s, y)
+
+## Whether two element accesses are known to touch different elements of one base (same index, offsets apart).
+fn slp_alias_apart(s SlpState, x Inst, y Inst) bool
+    x.arg(0) == y.arg(0) and slp_index(
+        s,
+        x,
+    ) == slp_index(s, y) and x.imm == y.imm and slp_off(s, x) != slp_off(s, y)
+
+## The index value of an element access, or -2 for any constant index, whose value then counts in `slp_off`.
+fn slp_index(s SlpState, i Inst) int
+    if s.consts.contains(i.arg(1)) then -2 else i.arg(1)
+
+## The element offset of an access from its index value: the constant index plus the offset, else the offset.
+fn slp_off(s SlpState, i Inst) int
+    c := s.consts.get(i.arg(1)) else return i.elem_off()
+    c + i.elem_off()
 
 fn slp_callish(i Inst) bool
     i.op == "call" or i.op == "icall" or i.op == "prim" or i.op == "utrap" or i.op == "trap"
@@ -376,7 +410,7 @@ fn slp_legal(s SlpState) bool
         for j in 0..n
             if j == k or what[j] == 0 or (what[j] == 1 and what[k] == 1)
                 continue
-            if what[j] != 3 and not slp_alias(s.insts[k], s.insts[j])
+            if what[j] != 3 and not slp_alias(s, s.insts[k], s.insts[j])
                 continue
             if fin[j] == fin[k] or (j < k) != (fin[j] < fin[k])
                 return false
