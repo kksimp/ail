@@ -30,6 +30,25 @@ since the heap goal tracks the live data (ADR 1187), so the stall grew.
   context-mixing coder free of the check.
 - `AIL_OPT_OFF=gcpoll` builds without stop points, for measuring.
 
+### Amended 2026-12-05: short runs (decided by AI, delegated)
+
+- A loop whose header tests something else but which leaves, on a block every turn passes, unless `p < n` for a constant
+  `n` of at most 4,096 and a counter `p` from a constant of at least 0, +1 per turn (`while cand >= 0 and chain < 32`), gets
+  none either.
+- An innermost counted loop whose bound is not a constant (`for i in 0..r`, `while i < j`) gets a copy without stop points
+  (`compiler/mir/gcpoll_short.ail`). Before the loop, once per entry, `0 <= start` and `bound - start <= 4096` choose the
+  copy; a longer run takes the loop with stop points. The loop needs one block before it that only jumps in, no inner loop,
+  at most 16 blocks and one exit block; the values it defines that later code reads become parameters of that block. A
+  short run's turns are bounded as in the constant case, so mem.gc.2 now speaks of runs.
+- `AIL_OPT_OFF=pollcopy` turns the copy off.
+
+Instructions (callgrind, x86-64): fannkuch(9) 167.2 M to 153.9 M (-8%: its swap and advance loops run 9 to 12 turns),
+matmul 147.7 M to 123.7 M, spectralnorm 43.0 M to 40.6 M, lzr -0.5% (the short-exit rule another -0.2%); no program of the thirteen in `tools/perfbench` grows.
+Without any stop point fannkuch is 137.0 M; the rest is its flips loop (`while k != 0`), which has no counter to bound.
+
+Rejected: **a stop point every 4,096 turns** (`test counter, 4095` before the compare of the request word). No wall-time
+gain, and the extra live value cost collatz 4.7% and matmul 5.5%.
+
 ## Measured (Linux x86-64, 4 vCPU cloud container, noisy)
 
 | | before (main + #1731) | after | v0.2.0 |
