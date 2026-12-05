@@ -636,6 +636,25 @@ fn main()
     print(w)              # [6, 9]
 ```
 
+**native.bce.23** — In a counted loop with one counter `p` that starts at a constant and steps by 1, whose header
+tests `p < k` and whose next block tests `x + p < b` (`k`, `x` and `b` unchanged in the loop, `x + p` proved not
+to overflow) and leaves to the same place, the two tests may become one: `p < min(k, b - x)`, with `b - x`
+saturated at the ends of `int`, computed once before the outermost loop in which `k`, `x` and `b` don't change.
+The loop runs the same turns and leaves with the same values, on x86-64 and ARM64. `AIL_OPT_OFF=fuse` keeps both
+tests. *(ADR 1524)*
+
+```ail rules=native.bce.23
+fn same(data List[int], i int, j int, n int) int
+    mut l := 0
+    while l < 8 and i + l < n and data[j + l] == data[i + l]
+        l += 1
+    l
+
+fn main()
+    data := [1, 2, 3, 1, 2, 3, 1, 2]
+    print(same(data, 3, 0, data.len()))   # 5
+```
+
 **native.promote.1** — In a counted loop (native.bce.1) that has no loop inside
 it, whose every operation is unchecked (no trap can happen in it) and calls
 nothing, the elements `xs[x + k]` it assigns, with `xs` and `x` unchanged by
