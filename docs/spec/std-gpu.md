@@ -925,8 +925,12 @@ a host-visible staging buffer (at most 64 MiB a copy) before the call returns, a
 after it; `Buffer.put_range`, `Buffer.take` and the `read_*` and `write_*` methods of such a buffer go through a
 staging copy too. `dev.buffer(size)` stays host-visible: device memory the host maps where that heap is at least
 1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
-BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. `dev.force_local()`
-makes any Vulkan device keep uploads in device memory, for testing; on Metal it does nothing. *(ADR 1495)*
+BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
+device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
+the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
+argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. `dev.force_local()` makes any
+Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
+nothing. *(ADR 1495)*
 
 ```ail rules=std.gpu.59 norun
 use std.gpu

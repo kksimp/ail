@@ -68,6 +68,9 @@ pub struct Buffer
     vk int = 0
     ## CUDA only (std.gpu.58): the context of page-locked host memory at `base` that the device reads at `obj`.
     cu int = 0
+    ## Vulkan only (std.gpu.59): the device's state block where the buffer is mapped device memory the host reads uncached
+    ## (not `HOST_CACHED`, as the window of a discrete GPU): reads go through a cached staging copy; 0 otherwise.
+    rd int = 0
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -332,6 +335,8 @@ pub fn Buffer.take(self, n int) bytes
         return cu_read(self, n)
     if self.vk_local()
         return self.vk_staged_out(n)
+    if self.rd != 0
+        return vk_read_back(self.rd, self.obj, n)
     copy_out(self.plain(), self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
@@ -3473,9 +3478,14 @@ VK_ROW_GROUPS := 32768
 ## State block words: instance, physical device, device, queue, queue family, command pool, memory type count, native
 ## 64-bit flag, the property flags of each memory type from word 8, at word 40 1 where weights go to device memory
 ## (std.gpu.59), and the size of each memory type's heap from word 48.
-VK_ST_WORDS := 80
+VK_ST_WORDS := 96
 VK_ST_LOCAL := 40
 VK_ST_HEAPS := 48
+## std.gpu.59: the buffer of the argument blocks of translated kernels, kept between submits and grown (buffer, memory,
+## mapped address, bytes, device address from word 80), and the cached staging buffer of reads (buffer, memory, mapped
+## address, bytes from word 85).
+VK_ST_ARENA := 80
+VK_ST_RB := 85
 ## std.gpu.61: what translated kernels may use (`VK_MSL_*` bits), and the subgroup sizes: the default, smallest and largest.
 VK_ST_MSL := 41
 VK_ST_SUB := 42
@@ -3772,12 +3782,13 @@ fn vk_subgroups(pd int, api int) List[int]
 fn Device.vk_buffer(self, size int) Buffer ! GpuError
     self.vk_make(size, false)
 
-## The memory types of the mask `bits` a buffer may use, best first (std.gpu.59). A mapped buffer (`local` false) needs
+## The memory types of the mask `bits` a buffer may use, best first (std.gpu.59). A mapped buffer (`mode` 0) needs
 ## host-visible coherent memory: device memory the host maps when its heap is at least 1 GiB (Resizable BAR, an
 ## integrated GPU, lavapipe), then host memory, then the small window of device memory a discrete GPU without
 ## Resizable BAR maps (256 MiB on most AMD cards), which a few large buffers would exhaust. A device-memory buffer
-## (`local` true) takes device memory the host does not map, then any device memory, then host memory.
-fn Device.vk_types(self, bits int, local bool) List[int]
+## (`mode` 1) takes device memory the host does not map, then any device memory, then host memory. A staging buffer the
+## host reads (`mode` 2) takes host-visible coherent memory the CPU caches (`HOST_CACHED`), host memory first.
+fn Device.vk_types(self, bits int, mode int) List[int]
     mut out := List[int]()
     for want in [3, 2, 1]
         for t in 0..vk_st(self.vk, 6)
@@ -3786,9 +3797,12 @@ fn Device.vk_types(self, bits int, local bool) List[int]
                 big := vk_st(self.vk, VK_ST_HEAPS + t) >= 1073741824
                 dl := f.bit_and(1) == 1
                 hv := f.bit_and(6) == 6
+                cached := f.bit_and(8) == 8
                 mut score := 0
-                if local
+                if mode == 1
                     score = if dl and f.bit_and(2) == 0 then 3 else if dl then 2 else 1
+                elif mode == 2 and hv
+                    score = if cached and not dl then 3 else if cached then 2 else 1
                 elif hv
                     score = if dl and big then 3 else if not dl then 2 else 1
                 if score == want
@@ -3798,6 +3812,11 @@ fn Device.vk_types(self, bits int, local bool) List[int]
 ## A Vulkan buffer of `size` bytes (rounded up to whole words), zeroed: mapped for good, or with `local` in device memory
 ## the host does not map (std.gpu.59). A memory type the driver refuses for lack of room is passed over for the next.
 fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
+    self.vk_alloc(size, if local then 1 else 0)
+
+## `vk_make` with the memory types of `mode` (`vk_types`).
+fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
+    local := mode == 1
     unsafe
         words := (size + 7) / 8
         bci := vk_rec(7)
@@ -3812,8 +3831,9 @@ fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
         req := vk_rec(3)
         vkGetBufferMemoryRequirements(self.dev, buf, addr_int(req))
         mut memory := 0
+        mut flags := 0
         mut why := "no host-visible coherent memory"
-        for t in self.vk_types(vk_u32(addr_int(req), 16), local)
+        for t in self.vk_types(vk_u32(addr_int(req), 16), mode)
             if memory == 0
                 ai := vk_rec(4)
                 ai.write(5)
@@ -3827,6 +3847,7 @@ fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
                 r := vkAllocateMemory(self.dev, addr_int(ai), 0, addr_int(cell)).to_int()
                 if r == 0
                     memory = cell.read()
+                    flags = vk_st(self.vk, 8 + t)
                 else
                     why = "vkAllocateMemory failed (VkResult {r})"
         if memory == 0
@@ -3840,7 +3861,16 @@ fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
         vk_check(vkMapMemory(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
         base := cell.read()
         memset(base, 0, words * 8)
-        Buffer(obj: buf, base: base, size: size, vmem: memory, dev: self.dev)
+        # device memory the CPU reads uncached (a discrete GPU's window: about 30 MB/s on an RTX 3070, issue 2319)
+        slow := flags.bit_and(1) == 1 and flags.bit_and(8) == 0 or vk_st(self.vk, VK_ST_LOCAL) == 2
+        Buffer(
+            obj: buf,
+            base: base,
+            size: size,
+            vmem: memory,
+            dev: self.dev,
+            rd: if slow then self.vk else 0,
+        )
 
 ## True for a buffer in device memory the host does not map (std.gpu.59).
 fn Buffer.vk_local(self) bool
@@ -3849,17 +3879,17 @@ fn Buffer.vk_local(self) bool
 ## A buffer for bytes the host writes once and kernels read, such as weights (std.gpu.59): device memory on a Vulkan
 ## device that keeps its weights there (a discrete GPU, or after `Device.force_local`), else `Device.buffer`.
 fn Device.weight_buffer(self, size int) Buffer ! GpuError
-    if self.vk != 0 and vk_st(self.vk, VK_ST_LOCAL) == 1
+    if self.vk != 0 and vk_st(self.vk, VK_ST_LOCAL) >= 1
         return self.vk_make(size, true)
     self.buffer(size)
 
 ## Makes this Vulkan device keep the weights of `upload`, `upload_range` and `map_range` in device memory, filled
-## through a staging copy, as a discrete GPU does (std.gpu.59), so the path is testable on any device. Call it before the
-## uploads. Nothing on Metal.
+## through a staging copy, and read the mapped buffers of `buffer` through a cached staging copy, as a discrete GPU does
+## (std.gpu.59), so the paths are testable on any device. Call it before the uploads and buffers. Nothing on Metal.
 pub fn Device.force_local(self)
     if self.vk != 0
         unsafe
-            vk_words(self.vk + 8 * VK_ST_LOCAL).write(1)
+            vk_words(self.vk + 8 * VK_ST_LOCAL).write(2)
 
 ## The bytes a staging buffer holds at a time (std.gpu.59).
 VK_STAGE_BYTES := 67108864
@@ -3891,23 +3921,40 @@ fn Buffer.vk_staged_in(self, at int, src int, n int)
 ## The first `n` bytes of this device-memory buffer, through a mapped staging buffer (std.gpu.59), after the kernels
 ## submitted before.
 fn Buffer.vk_staged_out(self, n int) bytes
+    vk_read_back(self.vk, self.obj, n)
+
+## The first `n` bytes of the Vulkan buffer `obj` of the device with state block `vk`, after the kernels submitted before:
+## one copy on the device into a staging buffer the CPU caches, kept in the state block and grown (std.gpu.59), then a
+## copy out of it. Reading device memory through a mapping is uncached and about 1,000 times slower on a discrete GPU.
+fn vk_read_back(vk int, obj int, n int) bytes
     if n <= 0
         return bytes.from_list(List[u8]())
-    st := Device(
-        dev: self.dev,
-        queue: vk_st(self.vk, 3),
-        label: "",
-        vk: self.vk,
-        libs: ref LibCache(srcs: [], libs: []),
-    )
-    stage := st.vk_make(n, false) else
-        assert(false, "std.gpu.59: no memory for a staging buffer")
-        return bytes.from_list(List[u8]())
-    vk_transfer(self.vk, self.obj, stage.obj, 0, 0, n, false) else
+    if vk_st(vk, VK_ST_RB + 3) < n
+        st := Device(
+            dev: vk_st(vk, 2),
+            queue: vk_st(vk, 3),
+            label: "",
+            vk: vk,
+            libs: ref LibCache(srcs: [], libs: []),
+        )
+        mut cap := 65536
+        while cap < n
+            cap *= 2
+        stage := st.vk_alloc(cap, 2) else
+            assert(false, "std.gpu.59: no memory for a staging buffer")
+            return bytes.from_list(List[u8]())
+        unsafe
+            if vk_st(vk, VK_ST_RB) != 0
+                vkDestroyBuffer(vk_st(vk, 2), vk_st(vk, VK_ST_RB), 0)
+                vkFreeMemory(vk_st(vk, 2), vk_st(vk, VK_ST_RB + 1), 0)
+            w := vk_words(vk + 8 * VK_ST_RB)
+            w.write(stage.obj)
+            w.offset(1).write(stage.vmem)
+            w.offset(2).write(stage.base)
+            w.offset(3).write(cap)
+    vk_transfer(vk, obj, vk_st(vk, VK_ST_RB), 0, 0, n, false) else
         assert(false, "std.gpu.59: the staging copy from the device failed")
-    out := copy_out(true, stage.base, n)
-    stage.release()
-    out
+    copy_out(true, vk_st(vk, VK_ST_RB + 2), n)
 
 ## One command buffer on the device of the state block `vk`, submitted and waited (std.gpu.59). With `n` 0 it fills the
 ## buffer `dst` with zeros; else it copies `n` bytes of buffer `src` from `soff` to buffer `dst` at `doff`. `to_dev`: the
@@ -4181,14 +4228,10 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
     for j in live
         if j.p.msl != 0
             arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
-    arena := if arena_bytes > 0 then self.vk_make(arena_bytes, false)? else Buffer(
-        obj: 0,
-        base: 0,
-        size: 0,
-        vmem: 0,
-        dev: 0,
-    )
-    arena_addr := if arena_bytes > 0 then arena.vk_address() else 0
+    if arena_bytes > 0
+        self.vk_arena(arena_bytes)?
+    arena_base := vk_st(self.vk, VK_ST_ARENA + 2)
+    arena_addr := vk_st(self.vk, VK_ST_ARENA + 4)
     unsafe
         mut total := 0
         mut sets := 0
@@ -4231,7 +4274,7 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         mut at := 0
         for j in live
             if j.p.msl != 0
-                at = self.vk_msl_job(cb.read(), j, arena.base, arena_addr, at)?
+                at = self.vk_msl_job(cb.read(), j, arena_base, arena_addr, at)?
                 vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
                 continue
             nb := j.bufs.len()
@@ -4289,8 +4332,27 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cb))
         if dpool != 0
             vkDestroyDescriptorPool(self.dev, dpool, 0)
-        if arena_bytes > 0
-            arena.release()
+
+## The mapped buffer of at least `size` bytes of argument blocks of translated kernels (std.gpu.61), kept in the state
+## block between submits and grown to a power of two (std.gpu.59): a buffer made and freed for every submit cost about a
+## millisecond a token on Windows. A submit waits for its kernels, so the next one may reuse it.
+fn Device.vk_arena(self, size int) ! GpuError
+    if vk_st(self.vk, VK_ST_ARENA + 3) >= size
+        return
+    mut cap := 4096
+    while cap < size
+        cap *= 2
+    b := self.vk_alloc(cap, 0)?
+    unsafe
+        if vk_st(self.vk, VK_ST_ARENA) != 0
+            vkDestroyBuffer(self.dev, vk_st(self.vk, VK_ST_ARENA), 0)
+            vkFreeMemory(self.dev, vk_st(self.vk, VK_ST_ARENA + 1), 0)
+        w := vk_words(self.vk + 8 * VK_ST_ARENA)
+        w.write(b.obj)
+        w.offset(1).write(b.vmem)
+        w.offset(2).write(b.base)
+        w.offset(3).write(cap)
+        w.offset(4).write(b.vk_address())
 
 ## Records one job of a translated kernel (std.gpu.61): its argument block at byte `at` of the arena (mapped at `base`,
 ## device address `addr`), the push constant, the dispatch. The next free byte of the arena.
