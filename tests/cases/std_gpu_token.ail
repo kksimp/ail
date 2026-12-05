@@ -141,6 +141,33 @@ fn main() ! gpu.GpuError
     assert(d.read_debug("x")?.len() == 64, "read_debug reads the hidden state")
     prof := d.profile(1, 1)?
     assert(prof.len() == 15 and prof[14].0 == "argmax", "profile times the layer and head jobs")
+    # std.gpu.46, issue 2293: `cfg.freqs` given as the frequencies `theta` makes gives the same logits at position 1
+    cfgf := token.TokenCfg(
+        dim: cfg.dim,
+        nh: cfg.nh,
+        nkv: cfg.nkv,
+        hd: cfg.hd,
+        ffn: cfg.ffn,
+        layers: cfg.layers,
+        vocab: cfg.vocab,
+        group: cfg.group,
+        maxn: cfg.maxn,
+        planes: cfg.planes,
+        sfmt: cfg.sfmt,
+        eps: cfg.eps,
+        theta: 1.0,
+        mid: cfg.mid,
+        freqs: [1.0 / cfg.theta.pow(2.0 * i.to_float() / cfg.hd.to_float()) for i in 0..cfg.hd / 2],
+    )
+    lnf := token.upload_f32(dev, [1.0 for _i in 0..64])?
+    hq := qm(100, 64, false)?
+    mut logits := List[List[float]]()
+    for c in [cfg, cfgf]
+        dc := token.open_decoder(dev, c, [layer], lnf, hq)?
+        dc.step([0.5 for _i in 0..64], 0)?
+        dc.step([0.25 for _i in 0..64], 1)?
+        logits.push(dc.read_logits()?)
+    assert(logits[0] == logits[1], "cfg.freqs: the same rotation as theta gives the same logits")
     # std.gpu.52: the fast float mode (`planes` 0) on the same weights
     cfg0 := token.TokenCfg(
         dim: cfg.dim,

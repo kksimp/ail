@@ -130,7 +130,8 @@ fn first_difference(want str, got str) str
     right := if n < b.len() then "\"{b[n]}\"" else "the end"
     "line {n + 1}: expected {left}, got {right}"
 
-## Compares `actual` with the file `testdata/NAME.golden` beside the test file, byte for byte. A difference, or a
+## Compares `actual` with the file `testdata/NAME.golden` beside the test file, byte for byte, except that the file's
+## CRLF line endings read as LF when `actual` holds no carriage return (test.golden.3). A difference, or a
 ## missing file, fails the test and names the first differing line. With `AIL_UPDATE_GOLDEN=1` in the environment of
 ## `ail test` the file is written instead (and `testdata/` made), and the test passes. `name` is a plain file name
 ## (letters, digits, `_`, `-`, `.`; no `/`).
@@ -147,7 +148,9 @@ pub fn golden(name str, actual str)
         fs.write_text(file, actual) else err
             assert(false, "test.golden.2: can't write {file}: {err}")
         return
-    want := fs.read_text(file) else ""
+    read := fs.read_text(file) else ""
+    # test.golden.3: a CRLF checkout (Git `core.autocrlf=true` on Windows) still matches LF output.
+    want := if actual.contains("\r") then read else read.replace("\r\n", "\n")
     if not fs.exists(file)
         assert(
             false,

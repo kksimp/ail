@@ -275,8 +275,9 @@ fn pool() int
     # The stack check compares against the main stack's limit, and a worker's
     # stack lies below it: a worker's call lands in the check's slow path, which
     # measures the stack pointer against the worker's own slot (`STACKS`, `STACK_SZ`).
-    # Windows threads have stacks of the system's making, so there is no limit there;
-    # deep recursion meets the guard page instead.
+    # Windows threads have stacks of the system's making. x86-64 code checks each thread against its own stack
+    # (x64 `WIN_STACK_KEEP`, ADR 1473) and never reads this limit; arm64 Windows (experimental) has no check on a
+    # worker, so deep recursion there meets the guard page.
     if target() == 3
         store64(global(STACK_LIMIT), 0)
     # macOS may place the region above the main stack, where no worker's stack pointer is below the
@@ -2177,7 +2178,7 @@ fn win_start_thread(p int, idx int)
         import_call("SwitchToThread", 0, 0, 0, 0)
     store64(p + P_NEWT + 8, idx)
     # STACK_SIZE_PARAM_IS_A_RESERVATION: STACK_SZ bytes of address space, committed as used.
-    h := import_call("CreateThread", 0, STACK_SZ, fn_addr("rt.win_thread_entry"), 0, 0, 0)
+    h := import_call("CreateThread", 0, STACK_SZ, fn_addr("rt.win_thread_entry"), 0, 65536, 0)
     if h == 0
         err_begin()
         out_str("CreateThread failed, error ")

@@ -23,9 +23,18 @@ tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 # AIL_SEED_HOST unset: the default mirror; set to empty or `none`: no mirror (ADR 1210).
 host="${AIL_SEED_HOST-https://seeds.voltare.us}"; [ "$host" = none ] && host=""
 sum256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+# The mirror download has no total time cap (a slow link must still finish the ~22 MB): it gives up only when the
+# transfer stalls (under 10 KB/s for 60 s), and resumes where it stopped, up to four tries.
+mirror_get() {
+    local i
+    for i in 1 2 3 4; do
+        curl -fsSL --connect-timeout 20 --speed-limit 10240 --speed-time 60 -C - -o "$tmp/$asset" "$host/ail/$tag/$asset" 2>/dev/null && return 0
+        echo "fetch-seed: mirror download stopped (try $i of 4); resuming" >&2
+    done
+    return 1
+}
 # A mirror copy that fails the pinned hash is discarded, and the next source is tried.
-if command -v curl >/dev/null 2>&1 && [ -n "$host" ] &&
-    curl -fsSL --max-time 120 -o "$tmp/$asset" "$host/ail/$tag/$asset" 2>/dev/null && [ "$(sum256 "$tmp/$asset")" = "$want" ]; then
+if command -v curl >/dev/null 2>&1 && [ -n "$host" ] && mirror_get && [ "$(sum256 "$tmp/$asset")" = "$want" ]; then
     :
 elif rm -f "$tmp/$asset"; command -v curl >/dev/null 2>&1 &&
     curl -fsSL -o "$tmp/$asset" "https://github.com/$repo/releases/download/$tag/$asset" 2>/dev/null; then
@@ -41,7 +50,7 @@ elif [ -n "${GITHUB_TOKEN:-}" ]; then
     curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/octet-stream" \
         -o "$tmp/$asset" "https://api.github.com/repos/$repo/releases/assets/$id"
 else
-    echo "fetch-seed: can't download $asset from release $tag (needs curl; for a private copy, sign in with gh or set GITHUB_TOKEN)" >&2; exit 2
+    echo "fetch-seed: can't download $asset for $tag: the mirror failed and there is no GitHub release (interim seeds are on the mirror only; check the network, or AIL_SEED_HOST)" >&2; exit 2
 fi
 if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum "$tmp/$asset" | cut -d' ' -f1)"
 else got="$(shasum -a 256 "$tmp/$asset" | cut -d' ' -f1)"; fi
