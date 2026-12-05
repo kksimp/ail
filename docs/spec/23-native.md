@@ -1096,7 +1096,8 @@ fn main()
 a time while four remain, then two at a time, then one: on x86-64 with one
 256-bit register a value (AVX, in the baseline, plat.isa.1), on ARM64 with two
 128-bit registers. Before the first vector pass, single iterations run until
-the first store's element is on a 32-byte boundary (at most three). Each lane
+the first store's element is on a 32-byte boundary (at most three), unless
+fewer than 32 iterations are left. Each lane
 still performs its scalar operation with the operands in the written order,
 so every result has the bits of the scalar loop, and the conditions of
 native.vec.4 are unchanged. On x86-64 a vector may live in any of the 14
