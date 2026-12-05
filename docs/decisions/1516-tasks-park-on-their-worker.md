@@ -76,7 +76,7 @@ The coordinator's conditions:
    Descriptors are added one-shot with a tag, an index into the worker's tag table, so no parked block's address is
    stored in the kernel and the collector sees every block through the pool word alone.
 2. **What parks on descriptors** (conc.task.13): the blocked network waits (`net_poll_blocked`, the server's
-   `serve_poll_blocked`, `ready.ail`'s set wait), a child's output and input (`proc.ail`) and standard input. Each
+   `serve_poll_blocked`, `ready.ail`'s set wait, `net.relay`'s two-socket wait), a child's output and input (`proc.ail`) and standard input. Each
    asks `park_poll(fds, n, ms)` first; where it can't park (point 6 above, or a second waiter on the same descriptor
    on that worker) it gets `PARK_NO` and blocks as before. A resumed task always polls again, so a spurious wake
    costs one `poll`.
