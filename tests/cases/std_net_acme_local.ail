@@ -1,0 +1,26 @@
+## acme.15: a local certificate authority signs a server certificate that
+## cert_info reads back; bad arguments fail.
+use std.net.acme
+
+fn main() !
+    ca_key := acme.new_key()
+    ca := acme.local_ca(ca_key, "Allium Local CA", 1764800000, 3650)?
+    key := acme.new_key()
+    leaf := acme.local_cert(
+        ca_key,
+        "Allium Local CA",
+        key,
+        ["app.localhost", "127.0.0.1"],
+        1764800000,
+        7,
+    )?
+    info := acme.cert_info_der(leaf)?
+    print(info.names)
+    print((info.not_after - info.not_before) / 86400)
+    root := acme.cert_info_der(ca)?
+    print((root.not_after - root.not_before) / 86400)
+    print(acme.pem("CERTIFICATE", ca).starts_with("-----BEGIN CERTIFICATE-----"))
+    bad := acme.local_cert(ca_key, "Allium Local CA", key, [], 1764800000, 7) else err
+        print("{err.kind}")
+        b""
+    print(bad.len())

@@ -1,0 +1,46 @@
+# std.net.sse (std.sse.15): the decoder, fed a stream in pieces cut at every
+# place: CRLF split between pieces, a lone CR at the end of a piece, a byte
+# order mark split in two, comments, ids and retry, and an event left
+# without its blank line at the end.
+use std.net.sse
+
+fn flat(s str) str
+    s.replace("\n", "/")
+
+fn show(ev sse.Event) str
+    "{ev.name}|{flat(ev.data)}|id={ev.id}|retry={ev.retry}"
+
+fn run(pieces List[bytes])
+    mut d := sse.decoder()
+    mut got := List[str]()
+    for p in pieces
+        for ev in d.feed(p)
+            got.push(show(ev))
+    for ev in d.finish()
+        got.push(show(ev))
+    print(got.join(" ; "))
+
+fn main()
+    whole := b"\xef\xbb\xbf: hi\r\nevent: delta\r\ndata: {\"a\":1}\r\n\r\nid: 7\rretry: 250\rdata: x\rdata: y\r\rdata: [DONE]\n\ndata: cut"
+    run([whole])
+    # Every split point gives the same events.
+    mut same := true
+    for k in 0..whole.len() + 1
+        mut d := sse.decoder()
+        mut a := List[str]()
+        for ev in d.feed(whole[0..k])
+            a.push(show(ev))
+        for ev in d.feed(whole[k..whole.len()])
+            a.push(show(ev))
+        if a.len() != 3
+            same = false
+            print("split {k}: {a.len()} events")
+    print("all splits agree: {same}")
+    # One byte at a time.
+    run([whole[k..k + 1] for k in 0..whole.len()])
+    # A lone CR as the last byte ends its line at finish.
+    run([b"data: z\n\r"])
+    run([b"data: z\r", b"\r"])
+    mut d := sse.decoder()
+    _ := d.feed(b"id: 9\ndata: q\n\n")
+    print("last id {d.last_id}")
