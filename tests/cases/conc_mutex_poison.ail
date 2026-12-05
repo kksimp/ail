@@ -1,0 +1,28 @@
+# conc.share.6 (ADR 1515): `with` changes the value in place; a trap inside
+# the block poisons the mutex until `set` gives it a known value again.
+fn half(m Mutex[Map[str, int]], k str)
+    with m as mut x
+        x["a"] = 1
+        xs := [1]
+        x["b"] = xs[k.len()]
+
+fn peek(m Mutex[Map[str, int]]) int
+    m.get().len()
+
+fn main()
+    m := Mutex(Map[str, int]())
+    with m as mut x
+        x["z"] = 0
+    t := spawn half(m, "missing")
+    t.wait() else
+        print("trapped inside `with`")
+    p := spawn peek(m)
+    n := p.wait() else err
+        print(err.rule)
+        -1
+    print(n)
+    m.set({"fresh": 1})
+    with m as mut x
+        x["fresh"] += 1
+    print(m.get())
+    print(m.get().get("fresh") else 0)
