@@ -1,16 +1,19 @@
-## The 8-bit key and value cache (type.bytes.57, ADR 1470): `out.mix_q8_0(wt, t0, wstride, rep, vc, vb, step, n)` on a
-## `List[float]` (dispatched from `nn_call`, lower_nn.ail) and `out.push_q8_0(xs)` on a `List[u8]` (from
-## `bytesbulk_push`, lower_bytesbulk.ail): each a check (`rt.kvq_*_check`), then one runtime call of rt/native/kvq.ail;
-## a failed check calls `rt.kvq_trap` in a cold block.
+## The 8-bit key and value cache (type.bytes.57, type.bytes.60, ADR 1470): `out.mix_q8_0(wt, t0, wstride, rep, vc, vb,
+## step, n)` and `sc.scores_q8_0(q, qb, rep, kc, kb, step, hd, n, scale)` on a `List[float]` (dispatched from `nn_call`,
+## lower_nn.ail) and `out.push_q8_0(xs)` on a `List[u8]` (from `bytesbulk_push`, lower_bytesbulk.ail): each a check
+## (`rt.kvq_*_check`), then one runtime call of rt/native/kvq.ail; a failed check calls `rt.kvq_trap` in a cold block.
 use ast
 
 fn Lower.kvq_guard(mut self, code int, name str, npos ast.Pos)
+    self.kvq_guard_rule(code, name, "type.bytes.57", npos)
+
+fn Lower.kvq_guard_rule(mut self, code int, name str, rule str, npos ast.Pos)
     fail := new_block()
     self.check(op("eq", [code, konst(0, Ty.Int)], Ty.Bool), fail)
     good := cur
     seal(fail)
     cur = fail
-    texts := trap_texts("type.bytes.57", npos)
+    texts := trap_texts(rule, npos)
     call("rt.kvq_trap", [code, self.str_value(name), texts[0], texts[1]], Ty.Unit)
     finish(unreachable_term())
     cur = good
@@ -46,6 +49,32 @@ fn Lower.kvq_mix(mut self, xs Val, args List[ast.Arg], npos ast.Pos) Val?
     call(
         "rt.kvq_mix_q8_0",
         [xs.id, wt.id, t0.id, wstride.id, rep.id, vc.id, vb.id, step.id, n.id],
+        Ty.Unit,
+    )
+    Val(id: -1, ty: Ty.Unit)
+
+## `sc.scores_q8_0(...)` with `sc` the lowered `List[float]`; none when an argument has another type.
+fn Lower.kvq_scores(mut self, sc Val, args List[ast.Arg], npos ast.Pos) Val?
+    q := self.nn_floats(args[0].value)?
+    qb := self.nn_int(args[1].value)?
+    rep := self.nn_int(args[2].value)?
+    kc := self.lower_value(args[3].value, Ty.Bytes)?
+    kb := self.nn_int(args[4].value)?
+    step := self.nn_int(args[5].value)?
+    hd := self.nn_int(args[6].value)?
+    n := self.nn_int(args[7].value)?
+    scale := self.lower_value(args[8].value, Ty.Float)?
+    if kc.ty != Ty.Bytes or scale.ty != Ty.Float
+        return none
+    code := call(
+        "rt.kvq_scores_check",
+        [q.id, qb.id, rep.id, self.nn_len(kc).id, kb.id, step.id, hd.id, n.id],
+        Ty.Int,
+    )
+    self.kvq_guard_rule(code, "scores_q8_0", "type.bytes.60", npos)
+    call(
+        "rt.kvq_scores_q8_0",
+        [sc.id, q.id, qb.id, rep.id, kc.id, kb.id, step.id, hd.id, n.id, scale.id],
         Ty.Unit,
     )
     Val(id: -1, ty: Ty.Unit)
