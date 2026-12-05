@@ -486,8 +486,8 @@ fn h2_dyn_evict(c int, target int)
         nm := str_addr(str_at(load64(dyn + 8 * last)))
         vl := str_addr(str_at(load64(dyn + 8 * (130 + last))))
         store64(c + H2_DSZ, load64(c + H2_DSZ) - (load64(nm) + load64(vl) + 32))
-        store64(dyn + 8 * last, 0)
-        store64(dyn + 8 * (130 + last), 0)
+        store_wb_put(dyn + 8 * last, 0)
+        store_wb_put(dyn + 8 * (130 + last), 0)
         store64(c + H2_DN, last)
 
 fn h2_dyn_add(c int, name str, value str)
@@ -497,6 +497,9 @@ fn h2_dyn_add(c int, name str, value str)
         return
     dyn := load64(c + H2_DYN)
     n := load64(c + H2_DN)
+    # The entries move up a place (ADR 1541).
+    store_wb_words(dyn, n)
+    store_wb_words(dyn + 8 * 130, n)
     mut i := n
     while i > 0
         store64(dyn + 8 * i, load64(dyn + 8 * (i - 1)))
@@ -617,7 +620,7 @@ fn h2_stream_end(c int, s int)
     mut i := 0
     while i < H2_SLOTS
         if load64(tab + 8 * i) == s
-            store64(tab + 8 * i, 0)
+            store_wb_put(tab + 8 * i, 0)
         i += 1
     unlock(c + H2_SLK)
 
@@ -681,8 +684,8 @@ fn h2_wunlock(c int)
 ## got no frame before the connection closed, sent again only when the
 ## connection was reused).
 fn h2_stream_fail(c int, s int, kind str, msg str, retry bool)
-    store64(s + H2S_KIND, str_addr(kind))
-    store64(s + H2S_MSG, str_addr(msg))
+    store_wb_put(s + H2S_KIND, str_addr(kind))
+    store_wb_put(s + H2S_MSG, str_addr(msg))
     store64(s + H2S_RETRY, if retry then 1 else 0)
     if atomic_cas(s + H2S_DONE, 0, 2) == 0
         h2_signal(c)
@@ -724,14 +727,14 @@ fn h2_unuse(c int)
 fn h2_fatal(c int, kind str, msg str) int
     lock(c + H2_SLK)
     if load64(c + H2_FMSG) == 0
-        store64(c + H2_FKIND, str_addr(kind))
-        store64(c + H2_FMSG, str_addr(msg))
+        store_wb_put(c + H2_FKIND, str_addr(kind))
+        store_wb_put(c + H2_FMSG, str_addr(msg))
     tab := load64(c + H2_STREAMS)
     for i in 0..H2_SLOTS
         s := load64(tab + 8 * i)
         if s != 0 and atomic_load(s + H2S_DONE) == 0
-            store64(s + H2S_KIND, str_addr(kind))
-            store64(s + H2S_MSG, str_addr(msg))
+            store_wb_put(s + H2S_KIND, str_addr(kind))
+            store_wb_put(s + H2S_MSG, str_addr(msg))
             store64(s + H2S_RETRY, if kind == "closed" and load64(s + H2S_GOT) == 0 then 2 else 0)
             atomic_store(s + H2S_DONE, 2)
     unlock(c + H2_SLK)
@@ -879,7 +882,7 @@ fn h2_send_headers(c int, sid int, blk int, end_stream bool) int
 fn h2_block_done(c int) int
     store64(c + H2_INBLK, 0)
     s := h2_stream_find(c, load64(c + H2_BSID))
-    store64(c + H2_CUR, s)
+    store_wb_put(c + H2_CUR, s)
     blk := load64(c + H2_BLK)
     if h2_decode(c, load64(blk), load64(blk + 8)) == 0
         return h2_proto(c, "a bad header block: {str_at(load64(c + H2_ERR))} (COMPRESSION_ERROR)")
@@ -927,7 +930,7 @@ fn h2_unqueue(s int, max int) int
     copy_bytes(r + 16, data + 16 + off, n)
     atomic_add(s + H2S_AVAIL, 0 - n)
     if n == left
-        store64(s + H2S_QH, node)
+        store_wb_put(s + H2S_QH, node)
     else
         store64(node + Q_OFF, off + n)
     r
@@ -964,7 +967,7 @@ fn h2_goaway(c int, last int, code int) int
     for i in 0..H2_SLOTS
         s := load64(tab + 8 * i)
         if s != 0 and load64(s + H2S_ID) > last and atomic_load(s + H2S_DONE) == 0
-            store64(s + H2S_KIND, str_addr("protocol"))
+            store_wb_put(s + H2S_KIND, str_addr("protocol"))
             store64(
                 s + H2S_MSG,
                 str_addr("the server won't process the request: GOAWAY, {h2_err_name(code)} ({code})"),
@@ -1352,7 +1355,7 @@ fn h2_exchange(
 ## next ones; with the pool full of busy connections it is this request's alone.
 fn h2_publish(key2 str, h int, c int)
     o := load64(c + H2_O)
-    store64(o + NET_H2, c)
+    store_wb_put(o + NET_H2, c)
     store64(o + NET_DEADLINE, 0)
     atomic_store(c + H2_USE, 1)
     if not pool_add_h2(key2, h, c)

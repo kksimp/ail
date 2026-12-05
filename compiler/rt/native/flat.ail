@@ -33,7 +33,7 @@ fn flat_push(xs List[int], w int) int
         fresh := alloc_raw(cap * w, KIND_ATOMIC)
         copy_list(fresh, data, n * w)
         store64(p + 8, cap)
-        store64(p + 16, fresh)
+        store_wb_put(p + 16, fresh)
         data = fresh
     store64(p, n + 1)
     data + n * w
@@ -78,7 +78,7 @@ fn flat_push_refs(xs List[int], w int) int
         if (n + 1) * w <= h.shr(16)
             fits = true
             if h.bit_and(255) != kind
-                store64(data - 8, h - h.bit_and(255) + kind)
+                store_wb_hdr(data - 8, 255, kind)
     if not fits
         mut cap := n * 2
         if cap < 4
@@ -86,7 +86,7 @@ fn flat_push_refs(xs List[int], w int) int
         fresh := alloc_raw(cap * w, kind)
         copy_list(fresh, data, n * w)
         store64(p + 8, cap)
-        store64(p + 16, fresh)
+        store_wb_put(p + 16, fresh)
         data = fresh
     store64(p, n + 1)
     data + n * w
@@ -123,13 +123,13 @@ fn flat_gather(grp int, word int, out List[int], w int)
         if total * w <= h.shr(16)
             fits = true
             if h.bit_and(255) != kind
-                store64(data - 8, h - h.bit_and(255) + kind)
+                store_wb_hdr(data - 8, 255, kind)
     if not fits
         cap := if total < 4 then 4 else total
         fresh := alloc_raw(cap * w, kind)
         copy_list(fresh, data, n0 * w)
         store64(p + 8, cap)
-        store64(p + 16, fresh)
+        store_wb_put(p + 16, fresh)
         data = fresh
     for c in 0..load64(grp)
         rec := load64(grp + 8 + 8 * c)
@@ -176,4 +176,4 @@ fn flat_reserve(xs List[int], lo int, hi int, per int, w int)
     fresh := alloc_raw(cap * w, kind)
     copy_list(fresh, data, n * w)
     store64(p + 8, cap)
-    store64(p + 16, fresh)
+    store_wb_put(p + 16, fresh)
