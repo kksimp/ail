@@ -1279,3 +1279,11 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1536](1536-tls-client-certificates.md) | Client certificates on the TLS server (mTLS): `l.verify_clients(roots, required)`, `c.client_cert()`, `c.client_name()`, no resumption (std.net.102) *(delegated)* | Accepted | 2026-12-04 |
 | [1503](1503-tls-listener-suites.md) | `l.tls_suites(names)`: a TLS listener's cipher suites in the server's order (std.net.104) *(delegated)* | Accepted | 2026-12-04 |
 | [1512](1512-on-demand-tls.md) | On-demand TLS: `Listener.on_demand(wait_ms)` and `unknown_name(ms)` (std.net.115-116) *(delegated)* | Accepted | 2026-12-04 |
+| [1500](1500-rows-q5-0-mxfp4.md) | `rows_q5_0`, `rows_mxfp4`, `sums_q5_0`, `sums_mxfp4`: the Q5_0 and MXFP4 blocks of mixture-of-experts GGUF files, AVX2 and `sdot` kernels (type.bytes.61) *(delegated)* | Accepted | 2026-12-04 |
+| [1502](1502-io-redirect-stderr.md) | `io.redirect_stderr(path, append)`: standard error reopened on a log file (std.io.9) *(delegated)* | Accepted | 2026-12-04 |
+| [1504](1504-quic-crypto.md) | QUIC packet protection in `std.crypto`: explicit-nonce AEAD, header protection mask, HKDF with TLS labels (std.crypto.12-14) *(delegated)* | Accepted | 2026-12-04 |
+| [1513](1513-crlf-checkouts.md) | CRLF checkouts: `ail fmt` keeps a file's line endings (tool.fmt.1), golden comparisons read CRLF as LF (amends test.golden.3) *(delegated)* | Accepted | 2026-12-04 |
+| [1514](1514-rows-q5k.md) | `ys.rows_q5_k`: fused Q5_K rows, one token in one kernel on x86-64 and ARM64 (type.bytes.62) *(delegated)* | Accepted | 2026-12-04 |
+| [1506](1506-conn-local-address.md) | `Conn.local`: the local address of a connection (std.net.108) *(delegated)* | Accepted | 2026-12-04 |
+| [1508](1508-unix-domain-sockets.md) | Unix-domain sockets: `net.connect_unix`, `connect_unix_within`, `listen_unix` (std.net.109-110) *(delegated)* | Accepted | 2026-12-04 |
+| [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |

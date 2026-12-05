@@ -1,0 +1,226 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `net.relay(a, b, idle_ms)` (std.net.111, ADR 1509, #2261): copy bytes both
+## ways between two connections, plain or TLS, from one task, until either
+## side ends or neither sends for `idle_ms`. One task owns both connections'
+## TLS state, so nothing is shared between threads. Bytes already read into a
+## connection's buffer, and TLS plaintext already decrypted, go first; then
+## the task waits on both sockets at once and reads whichever is ready.
+
+NR_PART := 65536
+
+## The relay of the two `Conn`s whose structs are at `ca` and `cb`: a pair
+## `(bytes a to b, bytes b to a)`, or 0 after a failure.
+fn net_relay(ca int, cb int, idle int, at str) int
+    a := net_obj(load64(ca))
+    b := net_obj(load64(cb))
+    if a == 0 or b == 0
+        return net_closed("connection", at)
+    if a == b
+        return net_fail(
+            str_at(load64(a + NET_PEER)),
+            "other",
+            "`relay` needs two different connections",
+            at,
+        )
+    if idle <= 0
+        return net_fail("", "other", "an idle time is at least 1 millisecond, not {idle}", at)
+    buf := alloc_raw(NR_PART, KIND_BYTES)
+    mut ab := 0
+    mut ba := 0
+    while true
+        # What is already buffered on either side goes first.
+        n1 := nr_take(a, buf)
+        if n1 > 0
+            e := nr_send(b, buf, n1)
+            if e < 0
+                return nr_end(b, e, ab, ba, at)
+            ab += n1
+            continue
+        n2 := nr_take(b, buf)
+        if n2 > 0
+            e := nr_send(a, buf, n2)
+            if e < 0
+                return nr_end(a, e, ab, ba, at)
+            ba += n2
+            continue
+        if nr_eof(a) or nr_eof(b)
+            return nr_pair(ab, ba)
+        w := nr_poll2(load64(a + NET_FD), load64(b + NET_FD), idle)
+        if w == 0
+            return nr_pair(ab, ba)
+        if w < 0
+            return net_io_fail(a, w, at)
+        if w.bit_and(1) != 0
+            r := nr_read(a, buf)
+            if r == 0
+                return nr_pair(ab, ba)
+            if r < 0 and r != -11
+                return nr_end(a, r, ab, ba, at)
+            if r > 0
+                e := nr_send(b, buf, r)
+                if e < 0
+                    return nr_end(b, e, ab, ba, at)
+                ab += r
+        if w.bit_and(2) != 0
+            r := nr_read(b, buf)
+            if r == 0
+                return nr_pair(ab, ba)
+            if r < 0 and r != -11
+                return nr_end(b, r, ab, ba, at)
+            if r > 0
+                e := nr_send(a, buf, r)
+                if e < 0
+                    return nr_end(a, e, ab, ba, at)
+                ba += r
+    0
+
+fn nr_pair(ab int, ba int) int
+    g := obj_new(16, 4)
+    store64(g, ab)
+    store64(g + 8, ba)
+    g
+
+## A failure `e` on `o`: a reset or a broken pipe is the end of the tunnel, as a
+## close is; a timeout or a TLS failure fails the relay.
+fn nr_end(o int, e int, ab int, ba int, at str) int
+    if e > -1000000 and e != -110 and net_errno_kind(-e) == "closed"
+        return nr_pair(ab, ba)
+    net_io_fail(o, e, at)
+
+## Whether `o` has seen the end of its stream with nothing left to give.
+fn nr_eof(o int) bool
+    if load64(o + NET_FLAGS).bit_and(NET_EOF) != 0
+        return true
+    st := load64(o + NET_TLS)
+    st != 0 and load64(st + TS_CLOSED) != 0
+
+## Bytes `o` already holds (its read buffer, then decrypted TLS plaintext),
+## up to NR_PART, moved to `buf`: their count, or 0.
+fn nr_take(o int, buf int) int
+    pos := load64(o + NET_POS)
+    len := load64(o + NET_LEN)
+    if pos < len
+        n := if len - pos < NR_PART then len - pos else NR_PART
+        copy_bytes(buf, load64(o + NET_BUF) + pos, n)
+        store64(o + NET_POS, pos + n)
+        return n
+    st := load64(o + NET_TLS)
+    if st == 0
+        return 0
+    pp := load64(st + TS_PPOS)
+    pl := load64(st + TS_PLEN)
+    if pp < pl and load64(st + TS_TYPE) == 23 and load64(st + TS_CLOSED) == 0
+        k := if pl - pp < NR_PART then pl - pp else NR_PART
+        copy_bytes(buf, load64(st + TS_PLAIN) + pp, k)
+        store64(st + TS_PPOS, pp + k)
+        return k
+    0
+
+## Write `n` bytes of `buf` to `o`: 0, or a negative `errno`.
+fn nr_send(o int, buf int, n int) int
+    e := if load64(o + NET_TLS) != 0 then tc_write(o, buf, n) else tc_raw_write(o, buf, n)
+    if e < 0
+        return e
+    0
+
+## Read what `o`'s socket has: the count, 0 at the end of the stream, -11 when
+## nothing came (a TLS handshake message, or a spurious wake), or an error.
+fn nr_read(o int, buf int) int
+    st := load64(o + NET_TLS)
+    if st == 0
+        while true
+            r := net_sys_recv(load64(o + NET_FD), buf, NR_PART)
+            if r != -4
+                return if r == -35 then -11 else r
+        return 0
+    # TLS: one record, as `tc_read` takes it, but never waiting for a next one:
+    # a session ticket must not hold the other direction up.
+    if load64(st + TS_CLOSED) != 0
+        return 0
+    r := tc_read_record(o)
+    if r == 1
+        store64(st + TS_CLOSED, 1)
+        return 0
+    if r != 0
+        return r
+    ty := load64(st + TS_TYPE)
+    if ty == 23
+        return nr_take(o, buf)
+    if ty == 21
+        if load64(st + TS_PLEN) != 2
+            return tc_err(st, 0, "{tc_peer(st)} sent a malformed alert")
+        e := tc_alert_app(st, load64(st + TS_PLAIN))
+        store64(st + TS_PLEN, 0)
+        return e
+    if ty == 22
+        e := tc_post(o)
+        store64(st + TS_PLEN, 0)
+        if e != 0
+            return e
+        return -11
+    tc_err(
+        st,
+        0,
+        "{tc_peer(st)} sent a record of type {ty} after the handshake (unexpected_message)",
+    )
+
+## Wait up to `ms` for either socket to be readable (or closed): bit 1 for `fa`,
+## bit 2 for `fb`, 0 on timeout, or a negative `errno`.
+fn nr_poll2(fa int, fb int, ms int) int
+    if not det_on()
+        return nr_poll2_once(fa, fb, ms)
+    # A deterministic schedule: poll without waiting and let the others run (as `net_wait`).
+    deadline := time_mono_ms() + ms
+    while true
+        r := nr_poll2_once(fa, fb, 0)
+        if r != 0
+            return r
+        if time_mono_ms() >= deadline
+            return 0
+        if det_relax()
+            continue
+        r2 := nr_poll2_once(fa, fb, 1)
+        if r2 != 0
+            return r2
+    0
+
+fn nr_poll2_once(fa int, fb int, ms int) int
+    pf := alloc_z(16, KIND_BYTES, 1)
+    store64(pf, fa.bit_and(4294967295).bit_or(4294967296))
+    store64(pf + 8, fb.bit_and(4294967295).bit_or(4294967296))
+    multi := ms != 0 and load64(global(MULTI)) != 0 and worker_index() >= 0
+    if multi
+        wait_enter()
+    mut r := 0
+    if target() == 3
+        r = wnet_poll(pf, 2, ms)
+    else
+        ts := alloc_raw(16, KIND_BYTES)
+        park := net_park_wait(ms)
+        while true
+            mut ps := 0
+            if park
+                ps = blocked_enter()
+            if target() == 1
+                store64(ts, ms / 1000)
+                store64(ts + 8, ms % 1000 * 1000000)
+                r = syscall(73, pf, 2, ts, 0, 0, 0)
+            else
+                r = syscall(if target() == 2 then 230 else 7, pf, 2, ms, 0, 0, 0)
+            if park
+                blocked_leave(ps)
+            if r != -4
+                break
+    if multi
+        wait_leave()
+    if r <= 0
+        return r
+    # Readable, error, hang-up or invalid (1, 8, 16, 32) in the revents at bit 48.
+    mut out := 0
+    if load64(pf).shr(48).bit_and(57) != 0
+        out += 1
+    if load64(pf + 8).shr(48).bit_and(57) != 0
+        out += 2
+    out
