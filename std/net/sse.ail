@@ -1,11 +1,12 @@
-## std.net.sse (spec std.sse.1-14, ADR 1253): Server-Sent Events, the
+## std.net.sse (spec std.sse.1-15, ADR 1253): Server-Sent Events, the
 ## `text/event-stream` format of the WHATWG HTML standard (section 9.2), over
 ## `net.Conn`. A server accepts clients with `listen` and `Server.accept`,
 ## decides with `Request.open` or `Request.refuse`, and writes events to the
 ## `Stream` it gets (`send`, `comment`, or `pump` from a `Channel[Event]`
 ## with keep-alive comments). A client `connect`s to a URL and reads events
 ## with `next`; when the connection drops it reconnects after the server's
-## `retry` time and sends the `Last-Event-ID` header.
+## `retry` time and sends the `Last-Event-ID` header. A `Decoder` reads a
+## stream from bytes with no connection, for proxies (std.sse.15).
 ##
 ## Not here: serving through `http.Router` (a router handler returns one
 ## `net.Response`, so a response that stays open needs its own listener), a
@@ -643,3 +644,109 @@ pub fn Server.run_with(self, handler fn(Request), workers int) ! Trapped
     for _ in 0..workers
         g.add(spawn serve_worker(self, handler))
     g.wait_all()?
+
+# ---------------------------------------------------------------- decoder
+
+## std.sse.15: an event-stream parser with no connection: bytes go in as they
+## arrive (`feed`), whole events come out. It keeps a line or an event that
+## is cut between two pieces until the rest comes. Proxies and gateways read
+## a stream they pass on with it.
+pub struct Decoder
+    buf bytes
+    first bool
+    name str
+    data str
+    has_data bool
+    retry int
+    ## The id of the last event with one (std.sse.9).
+    pub last_id str
+
+## std.sse.15: a decoder at the start of a stream.
+pub fn decoder() Decoder
+    Decoder(buf: b"", first: true, name: "", data: "", has_data: false, retry: -1, last_id: "")
+
+## std.sse.15: the events completed by `piece`, in order. Lines end with CRLF,
+## LF or a lone CR (a CR at the end of a piece waits for the next byte), a
+## byte order mark at the start is skipped, comments are dropped, and fields
+## are read as `Client.next` reads them (std.sse.9).
+pub fn Decoder.feed(mut self, piece bytes) List[Event]
+    mut out := List[Event]()
+    self.buf = if self.buf.len() == 0 then piece else self.buf + piece
+    if self.first
+        if self.buf.len() < 3 and b"\xef\xbb\xbf".starts_with(self.buf)
+            return out
+        if self.buf.len() >= 3 and self.buf[0..3] == b"\xef\xbb\xbf"
+            self.buf = self.buf[3..self.buf.len()]
+        self.first = false
+    mut at := 0
+    n := self.buf.len()
+    mut i := 0
+    while i < n
+        c := self.buf[i]
+        if c == 10 or c == 13
+            if c == 13 and i + 1 == n
+                break
+            line := self.buf[at..i].text()
+            i += if c == 13 and self.buf[i + 1] == 10 then 2 else 1
+            at = i
+            if ev := self.take_line(line)
+                out.push(ev)
+            continue
+        i += 1
+    self.buf = if at == 0 then self.buf else self.buf[at..n]
+    out
+
+## std.sse.15: the end of the stream. A line ended by a CR that was the last
+## byte is read; an event with no blank line after it is dropped, as the HTML
+## standard says, and the decoder starts over.
+pub fn Decoder.finish(mut self) List[Event]
+    mut out := List[Event]()
+    if self.buf.len() > 0 and self.buf[self.buf.len() - 1] == 13
+        line := self.buf[0..self.buf.len() - 1].text()
+        if ev := self.take_line(line)
+            out.push(ev)
+    self.buf = b""
+    self.name = ""
+    self.data = ""
+    self.has_data = false
+    self.retry = -1
+    out
+
+## One line; an event when it is the blank line that ends one with data.
+fn Decoder.take_line(mut self, line str) Event?
+    if line == ""
+        if not self.has_data
+            self.name = ""
+            self.retry = -1
+            return none
+        ev := Event(
+            name: if self.name == "" then "message" else self.name,
+            data: self.data,
+            id: self.last_id,
+            retry: self.retry,
+        )
+        self.name = ""
+        self.data = ""
+        self.has_data = false
+        self.retry = -1
+        return ev
+    if line.starts_with(":")
+        return none
+    colon := line.find(":") else -1
+    field := if colon < 0 then line else line.slice(0, colon)
+    mut value := if colon < 0 then "" else line.slice(colon + 1, line.len())
+    if value.starts_with(" ")
+        value = value.slice(1, value.len())
+    if field == "event"
+        self.name = value
+    elif field == "data"
+        self.data = if self.has_data then "{self.data}\n{value}" else value
+        self.has_data = true
+    elif field == "id"
+        if not value.contains("\0")
+            self.last_id = value
+    elif field == "retry"
+        if ms := value.to_int()
+            if ms >= 0
+                self.retry = ms
+    none
