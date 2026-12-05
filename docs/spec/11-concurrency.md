@@ -356,6 +356,28 @@ fn main()
     print(task.stack_left() > start - 4096) # true: back where it was
 ```
 
+**conc.task.12** — *(experimental, with `AIL_PARK=1` until network and process waits park too)* A task that sleeps in
+`time.sleep_ms` on a pool worker gives the worker back for the sleep, so many sleeping tasks need no thread each. While its worker holds such a task, a
+task that waits on that worker (a channel, `wait`, a mutex, a parallel loop) gives the worker back too, until what it
+waits for changes. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
+in a deterministic run (conc.sched.3) and on Windows. Without `AIL_PARK=1` every task keeps its worker. A task that gave its worker back goes on later on the same
+worker, never on another; it waits at least as long as it asked, as before. A program cannot tell the difference
+except by time and threads used. *(ADR 1516)*
+
+```ail rules=conc.task.12
+use std.time
+
+fn nap(i int) int
+    time.sleep_ms(50)
+    i
+
+fn main() !
+    mut g := TaskGroup[int]()
+    for i in 0..1000
+        g.add(spawn nap(i))
+    print(g.wait_all()?.len())               # 1000: with AIL_PARK=1 in about 50 ms
+```
+
 ## Cancellation
 
 

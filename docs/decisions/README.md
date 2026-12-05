@@ -1278,3 +1278,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1506](1506-conn-local-address.md) | `Conn.local`: the local address of a connection (std.net.108) *(delegated)* | Accepted | 2026-12-04 |
 | [1508](1508-unix-domain-sockets.md) | Unix-domain sockets: `net.connect_unix`, `connect_unix_within`, `listen_unix` (std.net.109-110) *(delegated)* | Accepted | 2026-12-04 |
 | [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |
+| [1516](1516-tasks-park-on-their-worker.md) | A task sleeping on a pool worker gives the worker back: its stack is copied out and back on the same worker; opt-in with `AIL_PARK=1` for now (conc.task.12) *(delegated)* | Accepted | 2026-12-04 |
