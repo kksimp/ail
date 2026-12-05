@@ -1281,3 +1281,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1515](1515-mutex-in-place-poison.md) | `with` changes a mutex's value in place; a trap inside it poisons the mutex until `set` (amends conc.share.5, conc.share.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |
 | [1530](1530-conn-send-file.md) | `Conn.send_file`: zero-copy file sends on a connection (std.net.96) *(delegated)* | Accepted | 2026-12-04 |
+| [1531](1531-tls-certs-from-text-and-sni.md) | TLS certificates from text, SNI over many certificates, `set_certs` (std.net.97) *(delegated)* | Accepted | 2026-12-04 |
