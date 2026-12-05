@@ -1,7 +1,7 @@
 ## std.gpu.53: a decode token with GGUF K-quant matrices (`upload_kmat`; Q4_K and Q6_K parts stacked in one matrix) against
 ## the same weights in MLX's 4-bit format. Every weight is `s * q - 8 s` with `s = 1/64` and `q` a 4-bit code, which both
 ## formats hold exactly (Q4_K: d 1/512, scale 8, dmin 1/256, min 32; Q6_K: d 1/512, scale 8, code q + 24), so the two models'
-## logits differ only by the order of the sums. A batch through each model's `Prefiller` chooses the same tokens (std.gpu.55). Prints `gpu token kq ok` on every host: where there is no Metal it stops there.
+## logits differ only by the order of the sums. A batch through each model's `Prefiller` chooses the same tokens (std.gpu.55). Prints `gpu token kq ok` on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
 use std.gpu
 use std.gpu.token
 
@@ -62,7 +62,7 @@ fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu token kq ok")
         return
-    if dev.spirv()
+    if not dev.msl_simd()
         print("gpu token kq ok")
         return
     cfg := token.TokenCfg(

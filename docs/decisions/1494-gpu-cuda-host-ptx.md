@@ -113,3 +113,31 @@ device memory with a page-locked host copy: `gpu_contents` copies back what a la
 launch sends a marked copy first, so kept lists and `bytes` cross PCIe once. `tools/gpu/cuda/run.sh` and `run.ps1` run
 the eight offload and `gpu.Vec` cases on the device. Rejected: translating at run time in the runtime (the translator in
 every offloading program, and the runtime cannot import a std module); mapped host memory (slice 3's measurements).
+
+## Amendment 2026-12-04 (slice 6: std.gpu's MSL kernels on CUDA)
+
+ADR 1501 translates std.gpu's MSL kernels to SPIR-V for Vulkan. On a CUDA device that SPIR-V goes on through the
+translator, so `quant`, `kquant`, `decode`, `layer` and `token` run on NVIDIA with no third kernel set. The translator
+adds what those modules use: `PhysicalStorageBuffer` pointers from `OpConvertUToPtr`, 8- and 16-bit integers and half
+floats in `.b16` registers (8-bit values only through conversions and bitcasts), function-scope structs and arrays, and
+any variable indexed at run time, in `.local` memory, the workgroup size from specialization constant 0 (`%ntid.x`, no
+`.reqntid`), clustered subgroup reductions and shuffles as `shfl.sync`, bitcasts between a scalar and a vector of
+narrower components, `OpDot`, `UMulExtended` and `SMulExtended`, and the GLSL.std.450 rounding, minimum, maximum,
+clamp, exponential, logarithm, power, sine, cosine, reciprocal square root, mix and bit-find instructions. All 197
+kernels of the modules translate. The transcendental functions use the hardware's approximate instructions (`ex2`,
+`lg2`, `sin`, `cos`, `rsqrt`); Metal's fast math is the same class, so results stay within the modules' test tolerances.
+A job passes one parameter, the device address of its argument block (ADR 1501's layout); the host packs all of a
+command's blocks into one upload, in device memory kept between commands.
+
+ptxas, unlike a Vulkan driver, does not unroll a small loop over a thread's array and keep the array in registers: the
+K-quant products ran from `.local` memory, the vocabulary head ten times slower than on Vulkan on the same card.
+`std.gpu.msl` therefore does what Metal's compiler does: a `for` loop with constant bounds, at most 16 trips and a body
+that never assigns its index or leaves early is unrolled with the index a constant; an integer declaration with a
+constant initializer that nothing after it assigns, and a constant by-value argument, are that constant; a pointer
+parameter the body never steps stays a value. The operations and their order do not change, so results keep their bits.
+The translator folds integer arithmetic on constants and keeps a function variable in registers unless an access chain
+indexes it at run time. ail-llm's decode on the RTX 3070 went from 17.6 to 56 tokens a second (Vulkan: 36). Rejected:
+unrolling in the translator (it would clone SPIR-V blocks; the source level is simpler and Vulkan sees the same shape).
+
+Rejected: a CUDA-specific MSL front end (two translators of one language); exact
+`exp` and `log` sequences (slower, and no kernel needs more than Metal's precision).

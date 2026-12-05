@@ -478,11 +478,13 @@ fn main() !
 **conc.share.5** — `Mutex(v)` (or `Mutex[T](v)`) holds a value shared
 between tasks. `m.get()` returns a copy, `m.set(v)` replaces it, and
 `m.swap(v)` replaces it and returns the old value; each is one indivisible
-step. For a read-modify-write, `x := m.lock()` waits until no other task
+step. A call that only reads through `m.get()`, such as `m.get().get(k)`,
+reads the value in place and copies only its result; `set` also clears a
+poisoned mutex (`conc.share.6`). For a read-modify-write, `x := m.lock()` waits until no other task
 holds the lock, takes it, and returns a copy; `m.unlock(v)` stores `v` and
 releases it. Other tasks' `get`, `set`, `swap` and `lock` wait while it is
 held. `lock` while already holding it, `unlock` without holding it, and a
-task that ends while holding it each trap. *(ADR 0189)*
+task that ends while holding it each trap. *(ADR 0189, ADR 1515)*
 
 ```ail rules=conc.race.1,conc.share.2,conc.share.5
 fn add(m Mutex[int], n int)
@@ -501,13 +503,14 @@ fn main()
 
 **conc.share.6** — `with m as mut x` followed by a block holds mutex `m`
 (a `Mutex[T]`) for the block: it waits and takes the lock as `m.lock()`
-does, binds `x`, a `mut` local of type `T`, to a copy of the value, and runs
-the block. When the block ends by any path (its end, `break`, `continue`,
-`return` or `?`), the value of `x` is stored in `m` and the lock is
-released. If the block traps, the lock is released and `m` keeps the value
-it had before the block. The block MUST NOT name `m` again. A `with` whose
+does, binds `x`, a `mut` local of type `T`, to the value, and runs the block,
+which changes it in place. When the block ends by any path (its end, `break`,
+`continue`, `return` or `?`), the value of `x` is stored in `m` and the lock
+is released. If the block traps, the lock is released and `m` is poisoned:
+every later `get`, `swap`, `lock` or `with` on it traps, naming the block,
+until `m.set(v)` gives it a known value. The block MUST NOT name `m` again. A `with` whose
 `m` isn't a `Mutex`, a `with m as x` without `mut`, and a use of `m` in the
-block are compile-time errors. `with` is reserved (`lex.kw.1`). *(ADR 0301)*
+block are compile-time errors. `with` is reserved (`lex.kw.1`). *(ADR 0301, ADR 1515)*
 
 ```ail rules=conc.share.6
 fn add(m Mutex[int], n int)
