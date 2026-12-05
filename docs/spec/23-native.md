@@ -1736,6 +1736,25 @@ resolve. A package that has a dependency (`dep NAME path DIR`) isn't staged
 yet: the dependency's own imports resolve against the wrong root, and its tests
 are reported as not in the native subset yet. *(ADR 0679)*
 
+**native.memop.1** — On x86-64 a `float` operation reads a constant or a spilled operand from memory, with no load first.
+`+`, `-`, `*`, `/` and the comparisons take their second operand as a memory operand when it is a constant of the
+pool or a value in a spill slot; `+` and `*` swap a constant that is not a NaN into that place, which gives the same
+bits. A `+0.0` that must be in a register is made with `vxorpd`, not loaded. Every result and every comparison is the
+one the load-first code gives, NaN included. ARM64 is unchanged: its floating-point instructions take registers only,
+so there is nothing to fold, and the lockstep rule (ADR 0008) asks only for the best code on each target.
+*(ADR 1521)*
+
+```ail rules=native.memop.1
+fn scale(x float) float
+    if x > 0.5
+        return x * 2.0 + 0.25
+    x / 4.0 - 1.0
+
+fn main()
+    print(scale(1.0))
+    print(scale(0.0))
+```
+
 ## Checked examples for the native rules
 
 Each block runs `ail test` or `ail build` with the options on its fence. The rules below have no observable output the harness can check (a Windows image, the cache, a backend fault, a package staging run), so their blocks are `norun`: checked, not run (native.build.2, native.build.4, native.build.5, native.test.5).

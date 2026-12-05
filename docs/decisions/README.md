@@ -1292,6 +1292,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1506](1506-conn-local-address.md) | `Conn.local`: the local address of a connection (std.net.108) *(delegated)* | Accepted | 2026-12-04 |
 | [1508](1508-unix-domain-sockets.md) | Unix-domain sockets: `net.connect_unix`, `connect_unix_within`, `listen_unix` (std.net.109-110) *(delegated)* | Accepted | 2026-12-04 |
 | [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |
+| [1521](1521-x64-float-memory-operands.md) | x86-64 float operations read pool constants and spilled operands as memory operands; +0.0 by `vxorpd` (native.memop.1) *(delegated)* | Accepted | 2026-12-05 |
 | [1515](1515-mutex-in-place-poison.md) | `with` changes a mutex's value in place; a trap inside it poisons the mutex until `set` (amends conc.share.5, conc.share.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |
 | [1537](1537-listen-options.md) | `net.listen_with`: backlog, `SO_REUSEPORT`, adopting an inherited listener, `l.fd()` (std.net.103) *(delegated)* | Accepted | 2026-12-04 |
