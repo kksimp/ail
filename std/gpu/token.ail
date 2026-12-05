@@ -32,6 +32,8 @@ pub struct TokenCfg
     pub eps float
     pub theta float
     pub mid float
+    ## The `hd / 2` rotation frequencies (Llama 3 `rope_freqs`, YaRN); empty for `1 / theta^(2 i / hd)` (std.gpu.46).
+    pub freqs List[float] = []
 
 ## Rows of a matrix as the model file holds them: `rows` rows of packed 4-bit weights (`cols / 2` bytes each) with the
 ## scale and bias of each group (`rows * cols / group` two-byte numbers each), and the bias of the output (empty for none).
@@ -432,6 +434,10 @@ pub fn open_decoder(
     assert(
         cfg.dim % cfg.group == 0 and cfg.ffn % cfg.group == 0 and cfg.hd % 4 == 0,
         "std.gpu.46: dim and ffn are multiples of the group and hd of 4",
+    )
+    assert(
+        cfg.freqs.is_empty() or cfg.freqs.len() == cfg.hd / 2,
+        "std.gpu.46: cfg.freqs holds hd / 2 rotation frequencies, or none",
     )
     assert(
         cfg.planes <= 0 or not uses_kquant(layers, head),
@@ -1007,10 +1013,14 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     chunks.push(jobs)
     chunks
 
-## The rotation tables of position `pos`: `cos` and `sin` of `pos / theta^(2 i / hd)`, as `f32` (the CPU reference's).
+## The rotation tables of position `pos`: `cos` and `sin` of `pos * f` for each frequency `f`, as `f32` (the CPU
+## reference's). The frequencies are `cfg.freqs` when not empty, else `1 / theta^(2 i / hd)` (std.gpu.46).
 fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
     half := c.hd / 2
-    inv := [1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..half]
+    inv := if c.freqs.is_empty() then [
+        1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float())
+        for i in 0..half
+    ] else c.freqs
     ([(pos.to_float() * f).cos().to_f32().to_float() for f in inv], [(pos.to_float() * f).sin().to_f32().to_float() for f in inv])
 
 ## Runs one token: `x` (the `dim` numbers of the embedded input) at position `pos` through every layer, the head and the
