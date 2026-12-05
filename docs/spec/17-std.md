@@ -1712,6 +1712,27 @@ fn main()
     print(proc.pid() > 0)                  # true
 ```
 
+**std.proc.16** — `drop_privileges(user str, group str) ! ProcError` makes the
+program run on as `user` and `group`, so a server started as root binds its
+ports and then gives root up. Each is a name or a number; `group` `""` is the
+user's own group. The supplementary groups become that one group, then the
+group and the user change, and the change is checked: afterwards the program
+can't take root back. A user or group that doesn't exist fails with kind
+`not_found` (`cmd` names it), a change the program may not make (it isn't root)
+with `permission`, and Windows with `other`. Dropping to the user the program
+already runs as changes nothing. Linux changes the user of one thread at a
+time, so on Linux the call traps (`std.proc.16`) when the program already runs
+more than one thread: call it before starting tasks or servers, right after
+`net.listen`. Needs the `proc` and `io` capabilities. *(ADR 1538)*
+
+```ail rules=std.proc.16
+use std.proc
+
+fn main()
+    proc.drop_privileges("no-such-user", "") else err
+        print(err.kind)                    # proc.ProcKind.NotFound
+```
+
 ## Signals: `std.os`
 
 **std.os.1** — `signals(names List[str]) Channel[str]` returns a channel that

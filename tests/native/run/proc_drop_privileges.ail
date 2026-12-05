@@ -1,0 +1,39 @@
+# proc.drop_privileges (std.proc.16): unknown names fail with `not_found`,
+# dropping to the user the program already runs as changes nothing, and a
+# child drops to `nobody`: as root it then runs as nobody, and otherwise the
+# change is refused with `permission`.
+use std.env
+use std.proc
+
+fn main() !
+    args := env.args()
+    if args.len() >= 1 and args[0] == "child"
+        child()
+        return
+    parent()?
+
+## What `drop_privileges` says: "ok" or the error's kind.
+fn attempt(user str, group str) str
+    proc.drop_privileges(user, group) else err
+        return "{err.kind}"
+    "ok"
+
+## The child: drop to nobody, then show who it is now.
+fn child()
+    r := attempt("nobody", "")
+    print(r)
+    if r == "ok"
+        out := proc.run("id", ["-un"]) else
+            return
+        print(out.out.trim())
+
+fn parent() !
+    print("unknown user: {attempt("no-such-user-for-ail", "")}")
+    print("unknown group: {attempt("nobody", "no-such-group-for-ail")}")
+    uid := proc.run("id", ["-u"])?.out.trim()
+    print("same user: {attempt(uid, "")}")
+    out := proc.run(env.program(), ["child"])?
+    got := out.out.trim().replace("\n", " ")
+    # Root becomes nobody; anyone else may not.
+    want := if uid == "0" then "ok nobody" else "proc.ProcKind.Permission"
+    print("drop to nobody: {if got == want then "as expected" else got}")
