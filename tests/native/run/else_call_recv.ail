@@ -1,0 +1,47 @@
+## `else` on a method that can fail, called on a call's result (#2287, err.else.1):
+## a function's result, a constructor's, another module's, a chain, and a user
+## method named `get` (not `Map.get`).
+use else_call_mod
+
+struct C
+    n int
+
+fn make() C
+    C(n: 1)
+
+fn C.fetch(self, a int) int ! str
+    if a < 0
+        return "neg"
+    a + self.n
+
+fn C.get(self, a int) int ! str
+    if a < 0
+        return "neg {a}"
+    a * 10
+
+fn C.again(self) C
+    C(n: self.n + 1)
+
+## A free function with a method's name must not stand in for the method.
+fn fetch(a int) int
+    a * 1000
+
+fn main()
+    x := make().fetch(1) else err
+        print("bad {err}")
+        return
+    y := make().get(2) else err
+        print("bad {err}")
+        return
+    z := make().get(-3) else err
+        print("got {err}")
+        -1
+    w := C(n: 5).fetch(1) else 0
+    v := make().again().again().fetch(1) else 0
+    t := else_call_mod.open(7).exchange("abc") else err
+        print("bad {err}")
+        return
+    u := else_call_mod.Client(id: 8).exchange("") else err
+        print("got {err}")
+        0
+    print("{x} {y} {z} {w} {v} {t} {u} {fetch(2)}")

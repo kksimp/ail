@@ -315,11 +315,8 @@ fn hash_sha256_hw(src int, n int, out int)
         hash_put_be(out + 4 * i, load64(h + 8 * (i / 2)).shr(32 * (i % 2)).bit_and(M32), 4)
         i += 1
 
-## SHA-256 of the `n` bytes at `src`: the 32-byte digest goes to `out`.
-fn hash_sha256_raw(src int, n int, out int)
-    if sha_hw_ok() != 0
-        hash_sha256_hw(src, n, out)
-        return
+## The 64 round constants of SHA-256, 8 bytes each, as `hash_sha256_block` reads them.
+fn hash_sha256_kp() int
     k := [
         1116352408,
         1899447441,
@@ -386,6 +383,18 @@ fn hash_sha256_raw(src int, n int, out int)
         3204031479,
         3329325298,
     ]
+    kp := alloc(512, KIND_BYTES)
+    mut i := 0
+    while i < 64
+        store64(kp + 8 * i, k[i])
+        i += 1
+    kp
+
+## SHA-256 of the `n` bytes at `src`: the 32-byte digest goes to `out`.
+fn hash_sha256_raw(src int, n int, out int)
+    if sha_hw_ok() != 0
+        hash_sha256_hw(src, n, out)
+        return
     iv := [
         1779033703,
         3144134277,
@@ -403,11 +412,7 @@ fn hash_sha256_raw(src int, n int, out int)
         i += 1
     w := alloc(512, KIND_BYTES)
     kw := alloc(512, KIND_BYTES)
-    kp := alloc(512, KIND_BYTES)
-    i = 0
-    while i < 64
-        store64(kp + 8 * i, k[i])
-        i += 1
+    kp := hash_sha256_kp()
     full := n - n % 64
     mut off := 0
     while off < full
