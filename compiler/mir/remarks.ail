@@ -433,6 +433,7 @@ fn rk_lanes(fin Func, keys Set[int]) str
     mut four := false
     mut two := false
     mut mapped := false
+    mut lanes32 := false
     mut calls := List[str]()
     while pending.len() > 0 and seen.len() < 256
         b := pending.pop() else break
@@ -446,6 +447,8 @@ fn rk_lanes(fin Func, keys Set[int]) str
                 two = true
             if i.op == "vend"
                 mapped = true
+            elif (i.op == "viadd" or i.op == "visub") and i.imm == 32
+                lanes32 = true
             elif i.op == "call" and i.name.starts_with("rt.bytes_") and not calls.contains(i.name)
                 calls.push(i.name)
         for t in fin.blocks[b].term.targets
@@ -454,6 +457,8 @@ fn rk_lanes(fin Func, keys Set[int]) str
         return "runs as one call to {calls.join(", ")} where the loop is long enough, else as written (native.vec.9, native.vec.10)"
     # The element loops (native.vec.4) leave their vector loops through `vend`; the pairs of native.vec.3 are
     # vector operations in the loop's own body.
+    if four and mapped and lanes32
+        return "8 `i32` elements a pass in 32-bit lanes, then 4, then the scalar loop for what is left; a lane out of `i32` range leaves the pass before it stores (native.vec.13)"
     if four and mapped
         return "4 elements a pass, then 2, then the scalar loop for what is left; each element gets the scalar loop's bits (native.vec.4, native.vec.5)"
     if mapped

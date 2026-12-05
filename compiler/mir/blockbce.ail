@@ -1,0 +1,162 @@
+## Constant indexes in one block (native.bce.24, ADR 1528). Fully unrolled
+## code (native.unroll.1) reads and writes a list at constant indexes:
+## `s[3] -= dx * m` for each pair of an n-body step. Each access checks its
+## index on its own. A block that indexes a list at three or more constant
+## indexes, and in which nothing can change that list's length, is versioned
+## like a counted loop (native.bce.1): a guard compares the length with the
+## largest of those indexes once, and a copy of the block without those
+## checks runs when it holds. The original block runs otherwise, so a trap
+## names the same line, with the same message, after the same effects.
+## `AIL_OPT_OFF=blockbce` turns it off.
+
+## The fewest constant-index checks on one list that pay for a guard.
+BLOCK_BCE_MIN := 3
+
+pub fn block_checks(f Func) Func
+    if opt_off("blockbce") or f.name.starts_with("rt.")
+        return f
+    mut g := f
+    n0 := g.blocks.len()
+    mut consts := Map[int, int]()
+    for blk in g.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+    defs := defs_of(g)
+    # Values used outside the block that defines them (a jump's arguments
+    # count for the block that jumps).
+    mut far := [false for _ in 0..g.vals.len()]
+    for b in 0..n0
+        for i in g.blocks[b].insts
+            for a in i.operands()
+                if a >= 0 and defs[a].block != b
+                    far[a] = true
+        for a in g.blocks[b].term.uses()
+            if a >= 0 and defs[a].block != b
+                far[a] = true
+    for b in 0..n0
+        lists := bb_lists(g, b, consts, defs)
+        if lists.len() == 0
+            continue
+        mut local := true
+        for i in g.blocks[b].insts
+            if i.dst >= 0 and far[i.dst] and i.op != "const"
+                local = false
+        if local
+            bb_version(mut g, b, lists, consts)
+    g
+
+## The list block `b` indexes most often at `BLOCK_BCE_MIN` or more constant indexes,
+## each with its largest such index, when nothing in the block can change
+## it: no call, and the list defined before the block and used in it only
+## by `get`, `set` and `len`.
+fn bb_lists(g Func, b int, consts Map[int, int], defs List[Def]) Map[int, int]
+    blk := g.blocks[b]
+    mut most := Map[int, int]()
+    mut count := Map[int, int]()
+    for i in blk.insts
+        if i.op == "call"
+            return Map[int, int]()
+        if (i.op == "get" or i.op == "set") and i.site >= 0
+            l := i.arg(0)
+            x := consts.get(i.arg(1)) else continue
+            if x < 0 or defs[l].block == b and defs[l].at >= 0 or not is_list(g.vals[l])
+                continue
+            if x > (most.get(l) else -1)
+                most[l] = x
+            count[l] = (count.get(l) else 0) + 1
+    # One list per block: the one with the most such checks.
+    mut best := -1
+    for l in most.keys()
+        if count[l] >= BLOCK_BCE_MIN and (best < 0 or count[l] > count[best])
+            best = l
+    mut out := Map[int, int]()
+    for l in most.keys()
+        if l != best
+            continue
+        mut ok := true
+        for i in blk.insts
+            for j in 0..i.argc()
+                if i.arg(j) == l
+                    if not (j == 0 and (i.op == "get" or i.op == "set" or i.op == "len"))
+                        ok = false
+        for a in blk.term.uses()
+            if a == l
+                ok = false
+        if ok
+            out[l] = most[l]
+    out
+
+fn bb_fresh(mut g Func, t Ty) int
+    v := g.vals.len()
+    g.vals.push(t)
+    g.names.push("")
+    v
+
+## Split block `b` into a guard that tests each list in `lists` against its
+## largest index, the original block, and a copy whose accesses at those
+## indexes have no check.
+fn bb_version(mut g Func, b int, lists Map[int, int], consts Map[int, int])
+    orig := g.blocks[b]
+    slow := g.blocks.len()
+    fast := slow + 1
+    mut guard := List[Inst]()
+    mut data := Map[int, int]()
+    mut cond := -1
+    for l in lists.keys()
+        ln := bb_fresh(mut g, Ty.Int)
+        guard.push(inst(ln, "len", [l]))
+        top := bb_fresh(mut g, Ty.Int)
+        mut c := inst(top, "const", [])
+        c.imm = lists[l]
+        guard.push(c)
+        ok := bb_fresh(mut g, Ty.Bool)
+        guard.push(inst(ok, "lt", [top, ln]))
+        cond = ok
+        d := bb_fresh(mut g, Ty.Int)
+        guard.push(inst(d, "data", [l]))
+        data[l] = d
+    # The copy: every value it defines is new; the accesses the guard covers
+    # become `ldx` and `stx` on the list's data.
+    # Constants move into the guard, which comes before both copies, so a
+    # later block may still use them.
+    mut body := List[Inst]()
+    for i in orig.insts
+        if i.op == "const"
+            guard.insert(0, i)
+        else
+            body.push(i)
+    mut rn := Map[int, int]()
+    for i in body
+        if i.dst >= 0
+            rn[i.dst] = bb_fresh(mut g, g.vals[i.dst])
+    mut insts := List[Inst]()
+    for i in body
+        mut c := i.with_args([rn.get(a) else a for a in i.operands()])
+        if i.dst >= 0
+            c.dst = rn[i.dst]
+        if (i.op == "get" or i.op == "set") and i.site >= 0 and data.contains(i.arg(0))
+            if x := consts.get(i.arg(1))
+                if x >= 0 and x <= lists[i.arg(0)]
+                    base := data[i.arg(0)]
+                    idx := rn.get(i.arg(1)) else i.arg(1)
+                    if i.op == "get"
+                        c = c.with_args([base, idx])
+                        c.op = "ldx"
+                        c.imm = g.vals[i.dst].elem_bytes()
+                    else
+                        val := rn.get(i.arg(2)) else i.arg(2)
+                        c = c.with_args([base, idx, val])
+                        c.op = "stx"
+                        c.imm = g.vals[i.arg(2)].elem_bytes()
+                    c.site = -1
+        insts.push(c)
+    mut t := orig.term
+    if t.cond >= 0
+        t.cond = rn.get(t.cond) else t.cond
+    if t.value >= 0
+        t.value = rn.get(t.value) else t.value
+    t.args = [[rn.get(a) else a for a in edge] for edge in t.args]
+    g.blocks.push(Block(params: [], insts: body, term: orig.term))
+    g.blocks.push(Block(params: [], insts: insts, term: t))
+    g.blocks[b] = Block(params: orig.params, insts: guard, term: branch_on(cond, fast, slow))
