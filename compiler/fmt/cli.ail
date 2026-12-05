@@ -49,13 +49,16 @@ pub fn command(args List[str]) int
             io.eprint("{file}: internal error in the formatter (fmt.safe): {done.why}; the file is unchanged")
             failed = true
             continue
-        out := done.text
+        # tool.fmt.1: a file whose first line ends in CRLF is checked and written with CRLF line endings.
+        crlf := crlf_file(src)
+        out := if crlf then with_crlf(done.text) else done.text
         if to_stdout
-            emit(out)
+            emit(done.text)
         elif out != src
             changed = true
             if check
-                emit(diff(file, src, out))
+                d := diff(file, src.replace("\r\n", "\n"), done.text.replace("\r\n", "\n"))
+                emit(if d != "" then d else "{file}: mixed line endings; `ail fmt` ends every line with CRLF (tool.fmt.1)\n")
             else
                 fs.write_text(file, out) else err
                     io.eprint("error: can't write {file}: {err.kind}")
@@ -75,6 +78,16 @@ fn emit(text str)
         print(text.slice(0, text.chars().len() - 1))
     elif text != ""
         io.eprint("internal: output without a final newline")
+
+## tool.fmt.1: whether the file's first line ends in CRLF (a Git `core.autocrlf=true` checkout on Windows).
+fn crlf_file(src str) bool
+    if not src.contains("\n")
+        return false
+    src.split("\n")[0].ends_with("\r")
+
+## `text` with every line ending CRLF; a line that already ends in CRLF keeps one `\r`.
+fn with_crlf(text str) str
+    text.replace("\r\n", "\n").replace("\n", "\r\n")
 
 struct Target
     path str

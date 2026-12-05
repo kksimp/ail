@@ -337,7 +337,8 @@ fn main() !
 
 **conc.task.11** — *(experimental)* `task.stack_left() int` is the number of bytes of native stack the calling thread
 has left: the distance from its stack pointer to the end of its stack. The main thread's stack ends at its size limit
-less the runtime's reserve, a worker's at the bottom of its own stack, and it is right in a task and out of one, and
+less the runtime's reserve, a worker's at the bottom of its own stack less the reserve its stack check keeps (on
+Windows x86-64, 512 KiB above the bottom of each thread's stack, ADR 1473), and it is right in a task and out of one, and
 before and after the first task starts. It reads no state a task could change, so it has no effect. A recursive
 interpreter compares it with the most one call of its own needs and raises its own error before the runtime's stack
 check, or the guard page, ends the program. *(ADR 1374)*

@@ -1,0 +1,155 @@
+# type.bytes.61 (ADR 1500): `sums_q5_0`, `sums_mxfp4`, `rows_q5_0` and `rows_mxfp4`, bit for bit what a loop over the
+# blocks written with the formats' definitions gives: every remainder of the four-block kernel loop, one plane and three,
+# one token and several, odd row counts, and the extreme MXFP4 exponents.
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    for i in 0..a.len()
+        if a[i] != b[i]
+            return false
+    true
+
+fn stride(kind int) int
+    if kind == 7 then 22 else 17
+
+## `rows * nb` blocks of `kind` (7 Q5_0, 8 MXFP4): noise, with a half-precision `d` (a subnormal, a negative, a zero and
+## a large one among them) at the start of every Q5_0 block and the exponents 0 and 255 among the MXFP4 ones.
+fn blocks(kind int, n int, seed int) bytes
+    pool := [0.0625, -0.5, 0.000001, 0.0, 60000.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    st := stride(kind)
+    body := noise(n * st, seed)
+    mut out := List[u8]()
+    for b in 0..n
+        if kind == 7
+            out.push_f16_le(pool[(b * 7 + seed) % pool.len()])
+            for i in 2..st
+                out.push_u8(body.u8(b * st + i))
+        else
+            e := if b % 9 == 4 then 0 elif b % 9 == 7 then 255 else 110 + body.u8(b * st) % 36
+            out.push_u8(e)
+            for i in 1..st
+                out.push_u8(body.u8(b * st + i))
+    bytes.from_list(out)
+
+fn kv(n int) int
+    [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12][n]
+
+## Weight `j` of the block at byte `o` of `w`, by the definition of type.bytes.61.
+fn weight(kind int, w bytes, o int, j int) int
+    if kind == 7
+        qh := w.u32_le(o + 2)
+        v := w.u8(o + 6 + j % 16)
+        nib := if j < 16 then v & 15 else v >> 4
+        return nib + 16 * ((qh >> j) & 1) - 16
+    v := w.u8(o + 1 + j % 16)
+    kv(if j < 16 then v & 15 else v >> 4)
+
+fn scale(kind int, w bytes, o int) float
+    if kind == 7
+        return w.f16_le(o)
+    mut s := 1.0
+    e := w.u8(o) - 128
+    for _i in 0..e.abs()
+        s = if e > 0 then s * 2.0 else s / 2.0
+    s
+
+fn ref_sums(kind int, w bytes, x bytes) List[int]
+    nb := w.len() / stride(kind)
+    mut out := List[int]()
+    for b in 0..nb
+        mut s := 0
+        for j in 0..32
+            s += weight(kind, w, b * stride(kind), j) * x.i8(32 * b + j)
+        out.push(s)
+    out
+
+fn sums(label str, kind int, nb int)
+    w := blocks(kind, nb, 11 + nb)
+    x := noise(32 * nb, 40 + nb)
+    mut got := [7, 7, 7]
+    if kind == 7
+        got.sums_q5_0(w, x)
+    else
+        got.sums_mxfp4(w, x)
+    print("{label} {got == ref_sums(kind, w, x)} {got.len()}")
+
+## The loop a caller writes without `rows_q5_0` and `rows_mxfp4`: `k` tokens of `planes` planes, `acts` their planes one
+## after the other (token `t`'s plane `p` at `(planes * t + p) * cols`).
+fn ref_rows(
+    kind int,
+    w bytes,
+    acts bytes,
+    planes int,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+) List[float]
+    k := sx.len() / nb
+    cols := 32 * nb
+    st := stride(kind)
+    mut ys := List[float]()
+    for r in r0..r1
+        for j in 0..k
+            mut acc := 0.0
+            for h in 0..nb
+                o := (r * nb + h) * st
+                mut vs := List[int]()
+                for p in 0..planes
+                    base := (planes * j + p) * cols + 32 * h
+                    mut s := 0
+                    for t in 0..32
+                        s += weight(kind, w, o, t) * acts.i8(base + t)
+                    vs.push(s)
+                d := scale(kind, w, o)
+                if planes == 1
+                    acc = acc + d * (sx[h * k + j] * vs[0].to_float() + cx[h * k + j])
+                else
+                    v := vs[0].wrapping_add(vs[1] << 8).wrapping_add(vs[2] << 16)
+                    acc = acc + d * sx[h * k + j] * v.to_float()
+            ys.push(acc)
+    ys
+
+fn rows(label str, kind int, k int, planes int, nrows int, nb int)
+    w := blocks(kind, nrows * nb, 5 + nrows)
+    mut acts := noise(0, 1)
+    for t in 0..k * planes
+        acts = acts.concat(noise(32 * nb, 200 + t))
+    xt := acts.block_i8(32 * nb)
+    sx := fl(nb * k, 2)
+    cx := if planes == 1 then fl(nb * k, 6) else []
+    mut ys := [1.5]
+    if kind == 7
+        ys.rows_q5_0(w, xt, sx, cx, nb, 1, nrows)
+    else
+        ys.rows_mxfp4(w, xt, sx, cx, nb, 1, nrows)
+    want := [1.5].concat(ref_rows(kind, w, acts, planes, sx, cx, nb, 1, nrows))
+    print("{label} {same(ys, want)} {ys.len()}")
+
+fn main()
+    for nb in [1, 2, 3, 4, 5, 7, 8, 9, 13]
+        sums("q5_0 sums nb {nb}", 7, nb)
+        sums("mxfp4 sums nb {nb}", 8, nb)
+    for kind in [7, 8]
+        name := if kind == 7 then "q5_0" else "mxfp4"
+        rows("{name} one token one plane odd rows", kind, 1, 1, 8, 5)
+        rows("{name} one token one plane even rows", kind, 1, 1, 9, 4)
+        rows("{name} one token three planes", kind, 1, 3, 7, 3)
+        rows("{name} four tokens one plane", kind, 4, 1, 5, 2)
+        rows("{name} seven tokens one plane", kind, 7, 1, 4, 3)
+        rows("{name} two tokens three planes", kind, 2, 3, 6, 9)
+        rows("{name} sixteen tokens one plane", kind, 16, 1, 3, 1)
+        rows("{name} many rows", kind, 1, 1, 70, 8)

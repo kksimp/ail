@@ -35,7 +35,7 @@ The full set of import paths, which the compiler's module list
 | `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
-| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
 compile-time error that lists the modules. *(ADR 0157, ADR 1126)*
@@ -49,7 +49,7 @@ its signatures.
 **Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
 and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
 `std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
-`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
@@ -148,7 +148,7 @@ imports something else under it. A local with the name hides the module to
 the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
 not in the index (`std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
-`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`,
+`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`,
 `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
@@ -1362,6 +1362,31 @@ fn main()
     print(crypto.open_aes_gcm(key, g, b"") != none)             # true
 ```
 
+**std.crypto.12** — `aead_seal(suite str, key bytes, nonce bytes, plaintext bytes, aad bytes) bytes` encrypts with the caller's 12-byte `nonce` and gives the ciphertext and the 16-byte tag, nothing else; `aead_open(suite, key, nonce, sealed, aad) bytes?` reverses it. `suite` names the AEAD as TLS 1.3 does: `"TLS_AES_128_GCM_SHA256"` (a 16-byte key), `"TLS_AES_256_GCM_SHA384"` or `"TLS_CHACHA20_POLY1305_SHA256"` (32-byte keys). `aead_open` gives `none` when `sealed` is shorter than 16 bytes or its tag doesn't match, checking the tag in constant time before it decrypts. Another suite name, a key of the wrong length, a nonce that is not 12 bytes or a plaintext over 68719476704 bytes traps. This is the AEAD of QUIC and TLS records (RFC 9001 section 5.3), where the nonce is the IV xored with the packet number: **a nonce must never repeat under one key**, which `seal` (std.crypto.9) makes impossible and this does not. No effects; unaudited, as std.crypto.9. *(ADR 1504)*
+
+**std.crypto.13** — `hp_mask(suite str, key bytes, sample bytes) bytes` is the five-byte QUIC header protection mask of RFC 9001 section 5.4 for the 16-byte `sample`. It is the first five bytes of AES-128 or AES-256 of the sample as one block, or for `"TLS_CHACHA20_POLY1305_SHA256"` five bytes of ChaCha20 key stream with the sample's first four bytes (little-endian) as the block counter and its other twelve as the nonce. Suites, key lengths and traps are as std.crypto.12's; a sample that is not 16 bytes traps. No effects. *(ADR 1504)*
+
+**std.crypto.14** — `hkdf_extract(hash str, salt bytes, ikm bytes) bytes` is HKDF-Extract (RFC 5869), as long as the hash. `hkdf_expand_label(hash str, secret bytes, label str, context bytes, length int) bytes` is TLS 1.3's HKDF-Expand-Label (RFC 8446 section 7.1), which puts `"tls13 "` before `label`; `hash` is `"sha256"` or `"sha384"`; an empty `salt` is a hash length of zeros, and another hash name, a `secret` that is not a hash length, a `label` over 249 bytes, a `context` over 255 bytes or a `length` outside 0 to 255 hash lengths traps. QUIC derives its keys with labels `"quic key"`, `"quic iv"`, `"quic hp"` and `"quic ku"`. No effects. *(ADR 1504)*
+
+```ail rules=std.crypto.12,std.crypto.13,std.crypto.14
+use std.crypto
+
+fn main()
+    # RFC 9001 appendix A.1: the client's Initial keys for connection ID 8394c8f03e515708.
+    salt := bytes.from_hex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a") else b""
+    initial := crypto.hkdf_extract("sha256", salt, bytes.from_hex("8394c8f03e515708") else b"")
+    secret := crypto.hkdf_expand_label("sha256", initial, "client in", b"", 32)
+    key := crypto.hkdf_expand_label("sha256", secret, "quic key", b"", 16)
+    print(key.hex())                                       # 1f369613dd76d5467730efcbe3b1a22d
+    hp := crypto.hkdf_expand_label("sha256", secret, "quic hp", b"", 16)
+    sample := bytes.from_hex("d1b1c98dd7689fb8ec11d242b123dc9b") else b""
+    print(crypto.hp_mask("TLS_AES_128_GCM_SHA256", hp, sample).hex())   # 437b9aec36
+    nonce := bytes.from_hex("fa044b2f42a3fd3b46fb255e") else b""
+    sealed := crypto.aead_seal("TLS_AES_128_GCM_SHA256", key, nonce, b"ping", b"header")
+    back := crypto.aead_open("TLS_AES_128_GCM_SHA256", key, nonce, sealed, b"header") else b""
+    print(back.to_str() else "")                          # ping
+```
+
 ## Standard input and output: `std.io`
 
 **std.io.1** — `read_line() str?` reads one line from standard input,
@@ -1468,6 +1493,25 @@ fn main()
         print(io.read_line() else "")
     else
         print("no input yet")
+```
+
+**std.io.9** — `redirect_stderr(path str, append bool) ! fs.IoError` reopens standard error on the file
+`path`. The file is created if missing, added to when `append` is true and emptied first when it is false, and from then on
+`io.eprint`, `std.log` and the runtime's trap reports write to the file, and a process started later
+inherits it; output buffered before the call goes to the old standard error. A second call reopens (after a
+log rotation, for example) and closes the previous file. A file that can't be opened leaves standard error
+as it was and fails with its `fs.IoError`. On Linux and macOS the file becomes descriptor 2; on Windows it
+becomes the standard error handle. *(ADR 1502)*
+
+```ail rules=std.io.9
+use std.io
+use std.fs
+
+fn main() ! fs.IoError
+    log := "{fs.temp_dir()}/error.log"
+    io.redirect_stderr(log, false)?
+    io.eprint("worker 3 restarted")
+    print(fs.read_text(log)?.trim())
 ```
 
 ## Processes: `std.proc`
@@ -2538,6 +2582,37 @@ fn main() !
     c.close()
 ```
 
+**std.net.109** — `connect_unix(path str) Conn ! NetError` and `connect_unix_within(path str, ms int) Conn ! NetError` connect to the Unix-domain stream socket at `path` (Linux, macOS, Windows 10 and later), giving up after `ms` or the default connect time. The `Conn` is the TCP one: reads, writes, `set_timeout` and `close` behave as std.net.12 says. Its `peer()` is `unix:PATH`. A path that is empty, holds a NUL byte, or is longer than the system's limit (107 bytes, 103 on macOS) fails with kind `bad_url`; no socket at the path is `not_found`, a socket nobody listens on `refused`. The call needs write access to `path` under the program's `fs` policy and has the `net`, `io` and `fs` effects. *(ADR 1508)*
+
+**std.net.110** — `listen_unix(path str) Listener ! NetError` creates a Unix-domain stream socket file at `path` and listens on it; `accept` gives `Conn`s as a TCP listener does, and `l.addr()` is `unix:PATH`. An accepted connection's `peer()` is `unix:` (the client has no name). The socket file stays after `close`; a later `listen_unix` replaces a socket file that nobody listens on (Linux and macOS), but never another kind of file or a live socket (kind `bind`). File permissions follow the umask. Path rules, policy and effects are those of std.net.109. *(ADR 1508)*
+
+```ail rules=std.net.109,std.net.110
+use std.fs
+use std.net
+use std.proc
+
+fn serve(l net.Listener) !
+    c := l.accept()?
+    c.write("hi {c.read_line()?}\n")?
+    c.close()
+
+fn main() !
+    dir := "ail-unix-{proc.pid()}"                              # short: macOS allows 103 bytes
+    fs.make_dir(dir)?
+    path := "{dir}/app.sock"
+    l := net.listen_unix(path)?
+    t := spawn serve(l)
+    c := net.connect_unix(path)?
+    c.write("there\n")?
+    print(c.read_line()?)                                       # hi there
+    print(c.peer() == l.addr())                                 # true
+    c.close()
+    t.wait()?
+    l.close()
+    fs.remove(path)?
+    fs.remove(dir)?
+```
+
 **std.net.78** — `stats() Map[str, int]` gives the counters of the process's network use since it started, for tests and network panels: `connections_opened` (connections the process dialled, TCP only, any protocol), `connections_reused` (HTTP requests served by a connection from the pool, `std.net.19`), `tls_full_handshakes` and `tls_resumed_handshakes` (client handshakes, `std.tls.5`), `http1_requests` (HTTP/1.1 requests written, a request sent again counts again), `h2_streams` (HTTP/2 streams that ended with a response, `std.net.31`), and `bytes_in` and `bytes_out` (bytes the process's sockets received and sent, TLS records included). Every key is always present. The counters are shared by all tasks and only grow; the call has no effects (`std.net.1`) and is not recorded: under replay it reports the replaying process's own counters. *(ADR 1372)*
 
 ```ail norun rules=std.net.78
@@ -2549,6 +2624,23 @@ fn main() !
     after := net.stats()
     print(after["bytes_in"] - before["bytes_in"] > 0)    # true
     print(after["http1_requests"] - before["http1_requests"])  # 1
+```
+
+**std.net.111** — `relay(a Conn, b Conn, idle_ms int) (int, int) ! NetError` copies bytes both ways between two connections, plain or TLS, from the calling task, and returns how many went from `a` to `b` and from `b` to `a`. Bytes already read into either connection's buffer go first. It ends when either side ends its stream (a close, a TLS close_notify, a reset or a broken pipe) or when neither sends for `idle_ms`; it does not close either connection. A write that makes no progress for the receiving connection's timeout, or a TLS failure, fails with that connection's kind. `idle_ms` below 1, or `a` and `b` the same connection, fails with kind `other`. While it runs no other task may use `a` or `b`. *(ADR 1509)*
+
+```ail norun rules=std.net.111
+use std.net
+
+fn tunnel(client net.Conn) !
+    backend := net.connect("127.0.0.1", 9000)?
+    up, down := net.relay(client, backend, 60000)?
+    print("{up} bytes up, {down} down")
+    client.close()
+    backend.close()
+
+fn main() !
+    l := net.listen("127.0.0.1:8080")?
+    tunnel(l.accept()?)?
 ```
 
 **std.net.79** — A signature that a certificate's issuer made is checked once per process: the TLS client keeps the pairs (certificate, issuer certificate) whose signature verified, as SHA-256 digests of their DER bytes, up to 256 pairs, oldest replaced first, behind a lock. The result depends on those two certificates alone, so a later handshake that sends the same chain skips the signature checks of the chain and still checks everything else (dates, names, usage, constraints, trust) and the server's own CertificateVerify signature. *(ADR 1372)*
@@ -2587,6 +2679,24 @@ fn main() !
     c := net.connect("localhost", port)?                        # ::1 first, then 127.0.0.1
     print(c.peer().starts_with("127.0.0.1:"))                   # true
     c.close()
+    l.close()
+```
+
+**std.net.108** — `c.local() str` is the address of this end of a connection, as the system has it (`getsockname`), in the text `c.peer()` uses: `ip:port`, or `[v6]:port` for IPv6 (std.net.86). A connection accepted on a listener bound to `0.0.0.0` or `[::]` gives the address the client actually reached. It works the same for plain and TLS connections, and is `""` once the connection is closed. *(ADR 1506)*
+
+```ail rules=std.net.108
+use std.net
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    c := net.connect("127.0.0.1", port)?
+    s := l.accept()?
+    print(s.local() == l.addr())                                # true
+    print(c.local() == s.peer())                                # true
+    c.close()
+    print(c.local())                                            # (empty)
+    s.close()
     l.close()
 ```
 

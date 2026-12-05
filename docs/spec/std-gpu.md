@@ -30,7 +30,9 @@ shared memory, zeroed, that the CPU and GPU both see; a non-positive size is a
 **std.gpu.4** — `Device.pipeline(source, entry) Pipeline ! GpuError` compiles
 the MSL `source` and makes a pipeline of its kernel `entry`. A compile error,
 or a missing kernel, is a `GpuError` that starts `std.gpu.4` and carries the
-Metal compiler's text. `p.release()` frees it. *(ADR 1319)*
+Metal compiler's text. `p.release()` frees it. A source the device already
+compiled is not compiled again: its library is kept for the device's life, so
+the pipelines of one source cost one compile. *(ADR 1319)*
 
 **std.gpu.5** — `Device.run(p, bufs, consts, n) ! GpuError` runs `p` over `n`
 threads and waits for it to finish. `bufs` are bound to buffer indices
@@ -210,7 +212,7 @@ kernel over `n` threads: `float` lists become `f32` buffers, `int` lists 64-bit 
 kept, except that a whole `fs.map` or `fs.map_shared` view is bound over the file's own pages with no copy, as `Device.map_range` does (std.gpu.54) (a `bytes` buffer stays tied to the object, which the runtime keeps alive; a long `float` list is kept by its full contents once it has been seen twice unchanged, so a changed list is never served from a stale buffer), a struct argument's `int` and `float` fields and the lists' lengths are
 constants, a sized integer in the body is computed in its own width (`i32` and `u32` as 32-bit integers, which the GPU runs natively, where `int` is emulated 64-bit), a call in the body of a function of the program that is itself in the subset (not recursive, its lists and `bytes` read only) runs inside the kernel, `if` may be a value, `mul_add` is one fused `fma` (type.num.19), and the result is the list of the kernel's results. Kernels are compiled with safe math (`MTLCompileOptions` `mathMode` safe and precise library functions, or fast math off before macOS 15) and `#pragma METAL fp contract(off)`, so no reassociation, no assumption of no NaN or infinity and no contraction of `a * b + c`. The result still differs
 from the CPU's by `f32` rounding (ADR 0247) and the device's rounding mode and denormal handling, and an `int` computation that would trap on
-the CPU (overflow, division by zero) is not trapped. A kernel whose function is `let`s, one counted `for` that only adds into a `mut` accumulator (`acc += e`, or `acc = acc.wrapping_add(e)`; other `mut` locals the loop changes only by a fixed step a turn), and then the accumulator, runs a row across a SIMD group when every row of the group takes at least 16 steps: lane `l` of the group's `w` lanes adds the steps `lo + l`, `lo + l + w`, ... in order, and the `w` lane sums are added as the tree of std.gpu.42 (`w` is 32 on Apple GPUs, fewer for the last rows of some grids). An `int` sum is the same either way; a `float` sum has this order. *(ADR 1486)* The loop is offloaded only when its work, `n` times the
+the CPU (overflow, division by zero) is not trapped. A kernel whose function is `let`s, one counted `for` that only adds into a `mut` accumulator (`acc += e`, or `acc = acc.wrapping_add(e)`; other `mut` locals the loop changes only by a fixed step a turn), and then the accumulator, runs as one SIMD group of 32 threads a row: when the row takes at least 16 steps, lane `l` adds the steps `lo + l`, `lo + l + 32`, ... in order, and the 32 lane sums are added as the tree of std.gpu.42; a shorter row is added in order by one lane. An `int` sum is the same either way; a `float` sum has this order. *(ADR 1486)* The loop is offloaded only when its work, `n` times the
 work of one thread (the emitter's count of operations, with each counted loop's trips taken from the arguments where they
 are known and 16 where not), is at least what a dispatch and its wait are worth: 262144 operations (`AIL_GPU_WORK=N` sets
 another amount; `AIL_GPU_MIN=N`, set by hand, decides by `n` alone as before, with the minimum `N`), and `AIL_PAR_LOG` prints the terms; if Metal is missing, the kernel does not compile or the run fails, the
@@ -603,7 +605,10 @@ makes the key and value caches (`cfg.maxn` positions of half-precision numbers a
 `cfg.layers` layers; `cfg.dim` and `cfg.ffn` are multiples of `cfg.group`, `cfg.hd` of 4, `cfg.planes` is 1 or 3.
 `Decoder.step(x, pos)` writes the `dim` numbers `x` (the embedded input) and the rotation tables of `pos`, runs every layer, the
 final norm, the head and the argmax with one `Device.run_all` (one command buffer, one wait) and reads back four bytes: the
-chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. *(ADR 1438)*
+chosen token. Positions are fed in order from 0; the caches hold what the earlier calls wrote. The rotation of position `pos`
+turns pair `i` by `pos * f(i)`: `f` is `cfg.freqs` when it is not empty (`cfg.hd / 2` numbers, such as Llama 3's `rope_freqs`
+or YaRN's; `cfg.theta` is then unused), else `1 / cfg.theta^(2 i / cfg.hd)`. The prompt pass (`Prefiller`, std.gpu.51) uses the same
+frequencies. *(ADR 1438)*
 
 **std.gpu.47** — *(experimental)* The products of a token are the fused product of `Kernels32.product` (std.gpu.21, std.gpu.37)
 in the layout measured best on the M2 (ADR 1369): 4 threads a row and 8 rows a threadgroup for a row of at most 32 groups; a longer
@@ -855,6 +860,35 @@ fn main() ! gpu.GpuError
     p := quant.gemm_f_pipeline(dev, 8, false, false)?
     dev.run_all([quant.gemm_f_job(p, w, sc, bi, x, out, out, 16, 32, 2, 32, 0, false, 8, [])])?
     print(out.read_f32(32)[0])
+```
+
+**std.gpu.56** — *(experimental)* `std.gpu.kv8`: the 8-bit key and value cache of `type.bytes.57` on Metal. `kv8.pipelines(dev)`
+compiles its kernels (on Vulkan and CUDA, `dev.spirv()`, it returns a `GpuError`); a cache holds `nkv` KV heads of `maxn` rows, a row being the `hd / 32`
+Q8_0 blocks of one position (`kv8.cache_bytes(nkv, hd, maxn)` bytes, KV head after KV head), and `k.write_job(x, half, cache, nkv,
+hd, maxn, pos)` writes the token at `pos` from `x` (`nkv * hd` numbers, halves when `half`, else `f32` rounded to half): the
+bytes `push_q8_0` writes for the same halves, bit for bit. `k.attn_jobs(q, kc, vc, scratch, out, n, nh, nkv, hd, maxn, scale)`
+is one token's attention over positions `0 .. n - 1` in two dispatches: chunks of 256 positions (the query rounded to `i8` a block
+of 32 by its largest magnitude, each score the exact integer dots of four bytes scaled and summed in single precision, the chunk's
+largest score, its exponentials and its weighted values), then one threadgroup a head that merges the chunks. `out` gets `nh * hd`
+`f32`; `scratch` holds at least `kv8.scratch_bytes(nh, hd, n)` bytes; `nh` is a multiple of `nkv`, `hd` is 64 or 128 and there is
+no position limit beyond `maxn`. The
+order of the float sums is the GPU's: the outputs are within `2e-4` of the largest value of the CPU path of `type.bytes.57`, not
+its bits. Shapes outside these trap. tests/cases/std_gpu_kv8.ail checks both. *(ADR 1470)*
+
+```ail rules=std.gpu.56 norun
+use std.gpu
+use std.gpu.kv8
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("no device")
+        return
+    k := kv8.pipelines(dev)?
+    cache := dev.buffer(kv8.cache_bytes(1, 32, 4))?
+    x := dev.buffer(4 * 32)?
+    x.write_f32([1.0 for _ in 0..32])
+    dev.run_all([k.write_job(x, false, cache, 1, 32, 4, 0)])?
+    print(cache.take(34).i8(2))          # 127: 1.0 over the scale 1 / 127
 ```
 
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)

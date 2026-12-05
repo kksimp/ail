@@ -129,15 +129,66 @@ pub struct Frame
     pub tx_mode int
     pub reduced_tx_set bool
     pub apply_grain bool
+    pub grain Grain
     pub header_bytes int
 
+## The film grain parameters of a frame (5.9.30, 6.8.20), read when `apply_grain` is set. The
+## points are (value, scaling) pairs; the auto-regressive coefficients have 128 taken off.
+pub struct Grain
+    pub seed int
+    pub y_points List[(int, int)]
+    pub chroma_from_luma bool
+    pub cb_points List[(int, int)]
+    pub cr_points List[(int, int)]
+    pub scaling_shift int
+    pub ar_lag int
+    pub ar_y List[int]
+    pub ar_cb List[int]
+    pub ar_cr List[int]
+    pub ar_shift int
+    pub scale_shift int
+    pub cb_mult int
+    pub cb_luma_mult int
+    pub cb_offset int
+    pub cr_mult int
+    pub cr_luma_mult int
+    pub cr_offset int
+    pub overlap bool
+    pub clip_restricted bool
+
+fn no_grain() Grain
+    Grain(
+        seed: 0,
+        y_points: [],
+        chroma_from_luma: false,
+        cb_points: [],
+        cr_points: [],
+        scaling_shift: 8,
+        ar_lag: 0,
+        ar_y: [],
+        ar_cb: [],
+        ar_cr: [],
+        ar_shift: 6,
+        scale_shift: 0,
+        cb_mult: 0,
+        cb_luma_mult: 0,
+        cb_offset: 0,
+        cr_mult: 0,
+        cr_luma_mult: 0,
+        cr_offset: 0,
+        overlap: false,
+        clip_restricted: false,
+    )
+
 ## A parsed stream: the sequence header, the header of the picture and where its
-## tile data is (`tile_off`, `tile_len`: the tile group OBU's payload in `data`).
+## tile data is (`tile_off`, `tile_len`: the first tile group's payload in `data`; `groups`:
+## every tile group of the picture as (offset, length), the first one included).
 pub struct Stream
     pub seq Seq
     pub frame Frame
     pub tile_off int
     pub tile_len int
+    pub groups List[(int, int)]
 
 # The bit reader of 4.10: `f(n)` reads n bits, most significant first. A read past
 # the end sets `over` and returns 0, and the caller checks `over` once.
@@ -483,6 +534,7 @@ fn read_frame(mut b Bits, s Seq) Frame ! Av1Error
         tx_mode: 0,
         reduced_tx_set: false,
         apply_grain: false,
+        grain: no_grain(),
         header_bytes: 0,
     )
     id_len := s.additional_frame_id_len + s.delta_frame_id_len + 1
@@ -856,40 +908,56 @@ fn read_lr(mut b Bits, s Seq, mut f Frame)
         f.lr_size[1] = f.lr_size[0] >> uv
         f.lr_size[2] = f.lr_size[0] >> uv
 
-## 5.9.30 film_grain_params: read to reach the end of the header; only `apply_grain` is kept.
+## 5.9.30 film_grain_params into `f.grain`. Only shown frames that are not inter frames reach
+## here, so `update_grain` is 1.
 fn read_film_grain(mut b Bits, s Seq, mut f Frame)
     if not s.film_grain_present or not f.show_frame
         return
     f.apply_grain = b.flag()
     if not f.apply_grain
         return
-    b.f(16)
+    mut g := no_grain()
+    g.seed = b.f(16)
     ny := b.f(4)
-    b.f(16 * ny)
-    csl := if s.mono then false else b.flag()
-    mut ncb := 0
-    mut ncr := 0
-    if not (s.mono or csl or (s.subsampling_x == 1 and s.subsampling_y == 1 and ny == 0))
-        ncb = b.f(4)
-        b.f(16 * ncb)
-        ncr = b.f(4)
-        b.f(16 * ncr)
-    b.f(2)
-    lag := b.f(2)
-    npl := 2 * lag * (lag + 1)
+    for _ in 0..ny
+        v := b.f(8)
+        g.y_points.push((v, b.f(8)))
+    g.chroma_from_luma = if s.mono then false else b.flag()
+    if not (s.mono or g.chroma_from_luma or (s.subsampling_x == 1 and s.subsampling_y == 1 and ny == 0))
+        ncb := b.f(4)
+        for _ in 0..ncb
+            v := b.f(8)
+            g.cb_points.push((v, b.f(8)))
+        ncr := b.f(4)
+        for _ in 0..ncr
+            v := b.f(8)
+            g.cr_points.push((v, b.f(8)))
+    g.scaling_shift = b.f(2) + 8
+    g.ar_lag = b.f(2)
+    npl := 2 * g.ar_lag * (g.ar_lag + 1)
     npc := if ny > 0 then npl + 1 else npl
     if ny > 0
-        b.f(8 * npl)
-    if csl or ncb > 0
-        b.f(8 * npc)
-    if csl or ncr > 0
-        b.f(8 * npc)
-    b.f(4)
-    if ncb > 0
-        b.f(25)
-    if ncr > 0
-        b.f(25)
-    b.f(2)
+        for _ in 0..npl
+            g.ar_y.push(b.f(8) - 128)
+    if g.chroma_from_luma or g.cb_points.len() > 0
+        for _ in 0..npc
+            g.ar_cb.push(b.f(8) - 128)
+    if g.chroma_from_luma or g.cr_points.len() > 0
+        for _ in 0..npc
+            g.ar_cr.push(b.f(8) - 128)
+    g.ar_shift = b.f(2) + 6
+    g.scale_shift = b.f(2)
+    if g.cb_points.len() > 0
+        g.cb_mult = b.f(8)
+        g.cb_luma_mult = b.f(8)
+        g.cb_offset = b.f(9)
+    if g.cr_points.len() > 0
+        g.cr_mult = b.f(8)
+        g.cr_luma_mult = b.f(8)
+        g.cr_offset = b.f(9)
+    g.overlap = b.flag()
+    g.clip_restricted = b.flag()
+    f.grain = g
 
 ## Reads the OBUs of `data` (5.3, a low-overhead stream: every OBU has a size field, or the
 ## last one runs to the end) up to the first picture: the sequence header, then the frame
@@ -898,9 +966,9 @@ pub fn parse(data bytes) Stream ! Av1Error
     mut b := Bits(data: data, pos: 0, end: data.len(), over: false)
     mut seq := none
     mut frame := none
-    mut tile_off := 0
-    mut tile_len := 0
-    while b.pos / 8 < data.len() and tile_len == 0
+    mut groups := List[(int, int)]()
+    mut done := false
+    while b.pos / 8 < data.len() and not done
         start := b.pos / 8
         if b.f(1) != 0
             return bad(Av1Kind.BadStream, "obu_forbidden_bit is set at byte {start}")
@@ -916,7 +984,11 @@ pub fn parse(data bytes) Stream ! Av1Error
         body := b.pos / 8
         if b.over or body + size > data.len()
             return bad(Av1Kind.Truncated, "an OBU at byte {start} runs past the end")
-        if kind == OBU_SEQUENCE_HEADER
+        # The picture ends at the next frame, frame header or temporal unit.
+        if groups.len() > 0
+            and (kind == OBU_FRAME or kind == OBU_FRAME_HEADER or kind == OBU_TEMPORAL_DELIMITER)
+            done = true
+        elif kind == OBU_SEQUENCE_HEADER
             mut sb := Bits(data: data, pos: body * 8, end: body + size, over: false)
             seq = read_seq(mut sb)?
         elif kind == OBU_FRAME or kind == OBU_FRAME_HEADER
@@ -928,18 +1000,17 @@ pub fn parse(data bytes) Stream ! Av1Error
             fr.header_bytes = hdr_end - body
             frame = fr
             if kind == OBU_FRAME
-                tile_off = hdr_end
-                tile_len = body + size - hdr_end
+                groups.push((hdr_end, body + size - hdr_end))
             # A separate frame header OBU is followed by tile group OBUs: the loop goes on.
-        elif kind == OBU_TILE_GROUP
-            tile_off = body
-            tile_len = size
-        b.pos = (body + size) * 8
+        elif kind == OBU_TILE_GROUP and frame != none
+            groups.push((body, size))
+        if not done
+            b.pos = (body + size) * 8
     s := seq else return bad(Av1Kind.BadStream, "no sequence header")
     f := frame else return bad(Av1Kind.BadStream, "no frame header")
-    if tile_len == 0
+    if groups.len() == 0 or groups[0].1 == 0
         return bad(Av1Kind.BadStream, "no tile data")
-    Stream(seq: s, frame: f, tile_off: tile_off, tile_len: tile_len)
+    Stream(seq: s, frame: f, tile_off: groups[0].0, tile_len: groups[0].1, groups: groups)
 
 # ---- the symbol decoder (8.2) ----
 
