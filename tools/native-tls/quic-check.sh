@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# The QUIC TLS handshake (`net.quic_tls`, std.net.105-107, ADR 1505) against aioquic's TLS 1.3 client, CRYPTO
+# bytes only (RFC 9001 section 4): every suite, the server's suite order, a HelloRetryRequest, and the refusals
+# QUIC asks for (no transport parameters, no or no common ALPN). Both sides must derive the same Handshake and
+# 1-RTT secrets, and the client must verify the certificate and Finished. aioquic (BSD-3-Clause, a test tool
+# only) is installed into a throwaway virtual environment. Run from the repository root: tools/native-tls/quic-check.sh
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+python3 -m venv "$tmp/venv" > /dev/null
+"$tmp/venv/bin/pip" install -q aioquic==1.9.2 > /dev/null 2>&1
+(
+  cd "$tmp"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout ca.key -out ca.pem \
+    -subj "/CN=AIL Local CA" -days 30 -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+  printf "subjectAltName=DNS:a.test\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\nbasicConstraints=CA:FALSE\n" > a.cnf
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout a.key -out a.csr -subj "/CN=a" 2>/dev/null
+  openssl x509 -req -in a.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out a.pem -days 30 -extfile a.cnf 2>/dev/null
+)
+./ail build tools/native-tls/quic/srv.ail -o "$tmp/srv" > /dev/null
+fail() { echo "FAIL $1"; echo "$2" | tail -20; exit 1; }
+run() { timeout 60 "$tmp/venv/bin/python" -I tools/native-tls/quic/harness.py "$tmp/srv" "$tmp" "$@" 2>&1 || true; }
+good() { # name expected-suite server-suites client-suites mode
+  local name=$1 want=$2; shift 2
+  out=$(run "$@")
+  echo "$out" | grep -q "client state CLIENT_POST_HANDSHAKE" || fail "$name" "$out"
+  echo "$out" | grep -q "^suite $want" || fail "$name" "$out"
+  [ "$(echo "$out" | grep -c "^secret .* match$")" = 4 ] || fail "$name" "$out"
+  echo "$out" | grep -q "DIFFER" && fail "$name" "$out"
+  echo "$out" | grep -q "^alpn h3" || fail "$name" "$out"
+  echo "$out" | grep -q "^server params 0104800075300304800005" || fail "$name" "$out"
+  echo "$out" | grep -q "^done .*sni=a.test peer=0f0400010203" || fail "$name" "$out"
+  echo "ok   $name"
+}
+bad() { # name pattern server-suites client-suites mode
+  local name=$1 pat=$2; shift 2
+  out=$(run "$@")
+  echo "$out" | grep -q -- "$pat" || fail "$name" "$out"
+  echo "ok   $name"
+}
+good "default" TLS_AES_256_GCM_SHA384 "" ""
+good "aes-128" TLS_AES_128_GCM_SHA256 "" AES_128_GCM_SHA256
+good "chacha20" TLS_CHACHA20_POLY1305_SHA256 "" CHACHA20_POLY1305_SHA256
+good "server order" TLS_CHACHA20_POLY1305_SHA256 "TLS_CHACHA20_POLY1305_SHA256,TLS_AES_128_GCM_SHA256" \
+  AES_256_GCM_SHA384,AES_128_GCM_SHA256,CHACHA20_POLY1305_SHA256
+good "hello retry" TLS_AES_256_GCM_SHA384 "" "" hrr
+bad "no transport parameters" "^error 109 " "" "" noparams
+bad "no alpn" "^error 120 " "" "" noalpn
+bad "no common alpn" "^error 120 " "" "" badalpn
+echo "quic-check: all passed"
