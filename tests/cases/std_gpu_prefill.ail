@@ -1,8 +1,7 @@
 ## std.gpu.27, std.gpu.30 and std.gpu.36: the token-batched ops of prefill give, for each token of a batch, the bits of the
 ## one-token op: RMSNorm of tokens `base ..`, RoPE with a row of cosines and sines a token, and SwiGLU of the stacked
 ## gate and up product. The attention, packing, product and cache kernels are checked end to end against the CPU's decode
-## tokens by `tools/gpu/layer/layer.ail check` and its cloud replay (ADR 1370). Prints `gpu prefill ok` on every host: where
-## there is no Metal it stops there.
+## tokens by `tools/gpu/layer/layer.ail check` and its cloud replay (ADR 1370). Prints `gpu prefill ok` on every host: where the MSL kernels don't run (std.gpu.61) it stops there.
 use std.gpu
 use std.gpu.decode
 use std.gpu.layer
@@ -27,7 +26,7 @@ fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu prefill ok")
         return
-    if dev.spirv()
+    if not dev.msl()
         print("gpu prefill ok")
         return
     pf := layer.open_prefill(dev)?
