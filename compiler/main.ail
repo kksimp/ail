@@ -782,18 +782,16 @@ fn runtime_with(dir str, path str, ms str, mb str) !ast.Program
     # A baked time limit also makes `while` loops check it (run.limit.6).
     if ms != "0"
         texts.push("fn lim_loop_polls() bool\n    true\n")
-    # The runtime is lexed and parsed once, as one text. A runtime file with a
-    # syntax error fails the build with the error shown, instead of compiling
-    # whatever the parser recovered to (a `&` once dropped the rest of its
-    # statement silently): only then is each file parsed alone, to name it.
-    lexed := syntax.lex(texts.join("\n"))
-    parsed := syntax.parse(lexed.tokens)
-    if lexed.diags.len() > 0 or parsed.diags.len() > 0
+    # The runtime is lexed and parsed once, as one text, with its function
+    # bodies held back until lowering reaches them (ADR 1543). A runtime file
+    # with a syntax error fails the build with the error shown, instead of
+    # compiling whatever the parser recovered to (a `&` once dropped the rest
+    # of its statement silently): only then is each file parsed alone, to name it.
+    parsed := mir.rt_parse(texts.join("\n"))
+    if parsed.diags.len() > 0
         for k in 0..names.len()
             runtime_syntax("{dir}/{names[k]}", raw[k])
-        mut diags := lexed.diags
-        diags.extend(parsed.diags)
-        for d in diags
+        for d in parsed.diags
             io.eprint("{dir}:{d.pos.line}:{d.pos.col}: error[{d.rule}]: {d.msg}")
         io.exit(1)
     parsed.program
