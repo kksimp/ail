@@ -105,7 +105,9 @@ TSH_ECPF := 184
 TSH_LEGACY := 192
 # 1 when the client asks for an ACME challenge certificate (tls_acme.ail).
 TSH_ACME := 200
-TSH_BYTES := 208
+# 1 when the client asks for an OCSP response (status_request, tls_ocsp.ail).
+TSH_STATUS := 208
+TSH_BYTES := 216
 
 ## Fail the handshake with `msg`, answering with the alert `code`.
 fn ts_fail(st int, code int, msg str) int
@@ -298,6 +300,10 @@ fn ts_client_hello(st int, p int, n int, info int) int
             elif ty == 23
                 # extended_master_secret (RFC 7627), for TLS 1.2
                 store64(info + TSH_EMS, 1)
+            elif ty == 5
+                # status_request (RFC 6066 section 8): type ocsp (1)
+                if dl >= 1 and load8(q) == 1
+                    store64(info + TSH_STATUS, 1)
             elif ty == 11
                 # ec_point_formats (RFC 8422), for TLS 1.2: uncompressed only
                 store64(info + TSH_ECPF, 1)
@@ -771,7 +777,11 @@ fn ts_flight(o int, st int, info int) int
 ## Certificate and CertificateVerify, over the transcript through Certificate,
 ## for the pair `cfg`; skipped on a resumed handshake.
 fn ts_cert_flight(o int, st int, cfg int, info int, hl int) int
-    mut e := ts_send(o, st, load64(cfg + TK_CERT), load64(cfg + TK_CERTN))
+    # The leaf carries the OCSP response when the client asked (tls_ocsp.ail).
+    staple := tso_on(cfg, info)
+    m := if staple then load64(cfg + TK_CERTS) else load64(cfg + TK_CERT)
+    mn := if staple then load64(cfg + TK_CERTSN) else load64(cfg + TK_CERTN)
+    mut e := ts_send(o, st, m, mn)
     if e != 0
         return e
     signed := alloc_raw(192, KIND_BYTES)
@@ -944,6 +954,9 @@ fn tks_new(cfgs int, alpn int, ticket int) int
         n := load64(tks_at(cfgs, i) + TK_CERTN)
         if n > most
             most = n
+        ns := load64(tks_at(cfgs, i) + TK_CERTSN)
+        if ns > most
+            most = ns
     store64(set + TKS_CERTMAX, most)
     set
 

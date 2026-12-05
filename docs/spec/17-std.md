@@ -2285,8 +2285,8 @@ SHA-256, SHA-384 or SHA-512. A client that offers only TLS 1.2 or older (on a li
 TLS 1.2), none of these suites, no X25519 or none of these signature schemes gets an alert
 and is dropped. A listener may hold several certificates, picked by the name
 the client asks for (`std.net.97`), and resumes sessions from its own
-tickets (`std.net.98`), may allow TLS 1.2 (`std.net.99`), and answers ACME TLS-ALPN-01
-challenges (`std.net.100`). There is no
+tickets (`std.net.98`), may allow TLS 1.2 (`std.net.99`), answers ACME TLS-ALPN-01
+challenges (`std.net.100`), and staples OCSP responses (`std.net.101`). There is no
 early data and no client certificate. The signing code is AIL's own and unaudited; its private-key
 operations do not branch on the key. *(ADR 1237)*
 
@@ -2392,6 +2392,20 @@ fn main() !
     l.set_certs([site, challenge])?
     c := l.accept()?
     print("{c.server_name()} {c.alpn()}")
+    c.close()
+```
+
+**std.net.101** — OCSP stapling (RFC 6066 section 8, RFC 8446 section 4.4.2.1). `l.set_ocsp(i int, response bytes) ! NetError` gives the pair `certs[i]` of a TLS listener's certificates (`std.net.97`) a DER OCSP response (RFC 6960), which handshakes that start afterwards send to a client that asks for one with `status_request`: in the leaf's certificate entry over TLS 1.3, in a CertificateStatus message over TLS 1.2 (`std.net.99`). Clients that don't ask get nothing extra. Empty `response` stops stapling. It fails with kind `bad_request` when the listener has no TLS or no `certs[i]`, or when the response is not a successful basic response with a good status for that certificate's serial number, is not yet valid, or is past its `nextUpdate`, more than 1 MiB, or can't be parsed; the message says which. Its signature is not checked: the client does that. `set_certs` replaces the pairs, and with them their responses. A program fetches a fresh response before `nextUpdate` and sets it again. *(ADR 1535)*
+
+```ail norun rules=std.net.101
+use std.fs
+use std.net
+
+fn main() !
+    site := net.TlsCert(cert: fs.read_text("site.pem")?, key: fs.read_text("site.key")?)
+    l := net.listen_tls_certs("0.0.0.0:443", [site], ["h2", "http/1.1"])?
+    l.set_ocsp(0, fs.read_bytes("site.ocsp")?)?
+    c := l.accept()?
     c.close()
 ```
 

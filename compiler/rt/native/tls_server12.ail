@@ -267,6 +267,11 @@ fn ts12_flight(o int, st int, info int) int
         b = tc_w16(sh, b, 2)
         b = tc_w8(sh, b, 1)
         b = tc_w8(sh, b, 0)
+    staple := tso_on(cfg, info)
+    if staple
+        # status_request, empty: a CertificateStatus follows (RFC 6066 section 8)
+        b = tc_w16(sh, b, 5)
+        b = tc_w16(sh, b, 0)
     if proto != 0
         pl := load64(proto)
         b = tc_w16(sh, b, 16)
@@ -287,6 +292,11 @@ fn ts12_flight(o int, st int, info int) int
     e = ts_send(o, st, cert, ts12_certificate(cfg, cert))
     if e != 0
         return e
+    if staple
+        cs := alloc_raw(load64(cfg + TK_OCSPN) + 16, KIND_BYTES)
+        e = ts_send(o, st, cs, tso_status_msg(cfg, cs))
+        if e != 0
+            return e
     # ServerKeyExchange: the named group, our share, and a signature over
     # client_random, server_random and those parameters.
     group := if load64(info + TSH_GROUPS).bit_and(1) != 0 then 29 else 23
