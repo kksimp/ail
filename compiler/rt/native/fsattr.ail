@@ -267,7 +267,13 @@ fn fs_symlink(to str, path str, at str)
         # 2: SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE; 1 added when the target is a directory.
         ta := fsattr_win_target_attrs(to, path, v)
         flags := if ta >= 0 and ta.bit_and(16) != 0 then 3 else 2
-        if import_call("CreateSymbolicLinkW", w, v, flags, 0) == 0
+        # It returns a BOOLEAN: only the low byte counts, the rest of the
+        # register is whatever the call left there.
+        mut ok := import_call("CreateSymbolicLinkW", w, v, flags, 0).bit_and(255) != 0
+        if not ok and import_call("GetLastError", 0, 0, 0, 0) == 87
+            # Windows 10 before 1703 refuses the unprivileged flag itself.
+            ok = import_call("CreateSymbolicLinkW", w, v, flags - 2, 0).bit_and(255) != 0
+        if not ok
             fsattr_fail(path, win_err(), at)
             return
         os_succeed()

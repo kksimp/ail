@@ -43,7 +43,7 @@ NET_BYTES := 136
 # (ready.ail, std.net.32): 0 none, negative unavailable.
 NET_HANDLE := 104
 NET_POLLER := 112
-# A TLS listener's certificate and key (tls_keys.ail, std.net.46), else 0.
+# A TLS listener's set of certificate and key pairs (tls_server.ail TKS_*, std.net.46, std.net.97), else 0.
 NET_TLS_CFG := 120
 
 # `NET_FLAGS` bits.
@@ -661,35 +661,8 @@ fn net_split(addr str, out int) int
 ## `net.listen(addr)` (std.net.12): the handle of a `Listener`, or 0 after a
 ## failure.
 fn net_listen(addr str, at str) int
-    pol_serve(addr)
-    out := alloc_raw(8, KIND_BYTES)
-    port := net_split(addr, out)
-    if port < 0
-        return net_fail(addr, "bad_url", "`{addr}` is not an address (HOST:PORT)", at)
-    host := os_str_from(str_addr(addr) + 16, load64(out))
-    # A name listens on its IPv4 address, as it always has; an IPv6 literal (`[::]` takes IPv4
-    # connections too) on that one (std.net.87).
-    xs := net_resolve_na(
-        host,
-        if net_ip6(net_unbracket(host), alloc_raw(16, KIND_BYTES)) then 6 else 4,
-    )
-    if xs.len() == 0
-        return net_fail(addr, "not_found", "`{addr}` has no address", at)
-    fd := net_sys_socket(xs[0])
-    if fd < 0
-        return net_fail(addr, net_errno_kind(-fd), "can't listen on {addr}", at)
-    net_sys_reuse(fd)
-    if xs[0] == NA_V6 and xs[1] == 0 and xs[2] == 0
-        net_sys_dual(fd)
-    r := net_sys_bind(fd, net_sockaddr_na(xs, 0, port))
-    if r < 0
-        net_sys_close(fd)
-        return net_fail(addr, net_errno_kind(-r), "can't listen on {addr}", at)
-    r2 := net_sys_listen(fd)
-    if r2 < 0
-        net_sys_close(fd)
-        return net_fail(addr, net_errno_kind(-r2), "can't listen on {addr}", at)
-    net_wrap(net_add(fd, NET_LISTENER, "", net_name(fd, false)))
+    # The backlog it has always had (net_listen_opts.ail has the options, std.net.103).
+    net_listen_core(addr, false, 128, at)
 
 ## Connect to `host:port`: the handle of a connection, or 0 after a failure
 ## whose `net.NetError` names `url`.
