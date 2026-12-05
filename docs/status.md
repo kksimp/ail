@@ -373,6 +373,7 @@ All verified on Linux x86-64 and macOS ARM64.
 ### Native heap and collector (lane 171)
 
 Struct `bool` packing (ADR 1454, mem.layout.4, #2057): a struct of 17 or more fields with two or more `bool`s keeps them as bits of flag slots, 32 to a slot (`compiler/mir/lower_layout.ail`, native-abi.md); `AIL_OPT_OFF=boolpack` turns it off. Test `bool_pack`.
+Small struct fields in place (ADR 1481, mem.layout.6, #2070, #2029): a struct field whose struct has 1 to 8 slots of numbers, texts or `ref`s is stored in its parent's slots (`Lower.inline_fields`, `compiler/mir/lower_layout.ail`, native-abi.md); `AIL_OPT_OFF=structinline` turns it off. Test `struct_fields_in_place`.
 
 `compiler/rt/native/heap.ail`, `gc.ail`: `rt.alloc(n, kind)` with a header word, a heap of 16,960-byte pages (ADR 1158; a whole page plus nine cache lines, was one, so a table's rows spread over the cache sets; ADR 0562 amendment) with size-class free lists, and a stop-the-world conservative mark-sweep collector that runs when the bytes allocated since the last collection pass `max(16 MiB, 2 x live bytes)` (ADR 0564 amendments). Peak resident size is about three times the live data: `binarytrees 20` runs in 80 MiB and 10 GB of short-lived lists in 16 MiB (Linux x86-64, ADR 0564). Tests: `tests/native/run/gc_*.ail` (x86-64 and ARM64 under qemu, also with a collection every 4 KiB), `tests/native/heavy/`. With threads, each loop turn of program code is a stop point (one compare and branch, ADR 1384, `tests/cases/gc_loop_poll`). Not yet: precise stack maps, a generational collector.
 

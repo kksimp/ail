@@ -230,6 +230,10 @@ slots the MIR uses. `==` on an enum with fields compares the index when one
 side is a variant without fields, the index and that variant's fields when
 one side is built in place, else calls the generated `eq.E`.
 
+A struct field of the same kind (1 to 8 slots, all numbers, texts or `ref`s) is stored in
+its parent struct's slots the same way (mem.layout.6, ADR 1481): `p.at` is the address
+inside the parent, and a write to it or to one of its fields writes those words in place.
+
 **Generic instances** (ADR 0536). Each generic function, struct or enum is
 compiled once per set of type arguments, as a plain function or type named
 with them: `first[int]`, `Box[str]`, `Box[str].get`, `Pair[int, str]`.
