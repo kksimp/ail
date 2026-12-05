@@ -432,12 +432,12 @@ fn rows_u4i8(
         a = b
 
 ## Whether the fused kernels of `rows4_run` and `rows4k_run` are assembled on this target and CPU: x86-64 with AVX-VNNI (the
-## `vpdpbusd` of `rt.vec_blk_u4i8_1_dp`, compiler/x64/kernels_rows4.ail), x86-64 without it in the `_a2` forms (`rows_a2`,
-## rt/native/rows_a2.ail, kksimp/ail#2370), or ARM64 with the dot product (`sdot`, compiler/a64/kernels_rows4.ail).
+## `vpdpbusd` of `rt.vec_blk_u4i8_1_dp`, compiler/x64/kernels_rows4.ail), x86-64 without it in the `_a2` forms (`rows4_a2`,
+## rt/native/rows_a2.ail, ADR 1542, kksimp/ail#2370), or ARM64 with the dot product (`sdot`, compiler/a64/kernels_rows4.ail).
 ## `vec_rows4_ok` is assembled on both to return 1; this body (0) is what any other target runs. `AIL_ROWS4=0` in the
 ## environment turns them off (`rows4_on`, rt/native/bdp.ail), for timing.
 fn rows4_ok() bool
-    (dp_ok() and not dp_z() and rows4_on() and vec_rows4_ok() == 1) or rows_a2()
+    (dp_ok() and not dp_z() and rows4_on() and vec_rows4_ok() == 1) or rows4_a2()
 
 fn vec_rows4_ok() int
     0
@@ -484,8 +484,8 @@ fn rows4_run(
     store64(blk + 88, load64(yq + 16) + 8 * load64(yq))
     store64(blk + 96, 2 * rb)
     store64(blk + 104, 2 * gpr)
-    if rows_a2()
-        rows4_a2(blk, mode, raw3)
+    if rows4_a2()
+        rows4_run_a2(blk, mode, raw3)
     elif mode == 0
         if raw3
             vec_rows4_h3(blk)
@@ -651,7 +651,7 @@ fn rows_q(
             rows_q6kk(ys, w, wo, xt, sx, cx, nb, r0, r1)
         return
     # One Q4_K token, fused or as three raw planes (rt/native/rows_q4k.ail).
-    if kind == 2 and k == 1 and (rows_q4k_raw3(xt, nb) or rows4q_ok())
+    if kind == 2 and k == 1 and (rows_q4k_raw3(xt, nb) or rows4q_ok() or rows4_a2())
         rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
         return
     # One Q5_K token, one plane or three raw planes (rt/native/rows_q5k.ail).
@@ -1056,8 +1056,8 @@ fn rows4k_run(
     store64(blk + 120, 4 * (t - 4 * (nb - 1)))
     store64(blk + 128, 32 * y)
     store64(blk + 136, 96 * nb)
-    if quads > 0 and rows_a2()
-        rows4k_a2(blk, mode, planes, y)
+    if quads > 0 and rows4_a2()
+        rows4k_run_a2(blk, mode, planes, y)
     elif quads > 0
         if mode == 0
             if planes == 1

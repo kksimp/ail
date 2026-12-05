@@ -195,9 +195,8 @@ fn add_code(mut img codegen.Image, a Asm, name str)
         img.relocs.push(codegen.Reloc(at: fx.at + base, kind: fx.kind, sym: fx.sym, tail: 0))
 
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, os int)
-    f := codegen.split_for_calls(codegen.split_edges(mir.split_vec4(mir.hold_consts(
-        f0,
-        free_masks(f0),
+    f := codegen.split_for_calls(codegen.split_edges(mir.split_vec4(mir.remat_branch_compares(
+        mir.hold_consts(f0, free_masks(f0)),
     ))))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
@@ -859,7 +858,9 @@ fn Gen.test_mask(mut self, bt mir.Inst)
 
 ## Jump to `yes` when `r` is non-zero (`nz`) or zero, else to `no`, with
 ## `cbnz` or `cbz`, falling through where the next block allows.
-fn Gen.branch_reg(mut self, nz bool, r int, yes int, no int)
+fn Gen.branch_reg(mut self, nz bool, r int, yes0 int, no0 int)
+    yes := self.through(yes0)
+    no := self.through(no0)
     if yes == self.next_block
         if nz
             self.a.cbz(r, self.blabels[no])
@@ -875,13 +876,40 @@ fn Gen.branch_reg(mut self, nz bool, r int, yes int, no int)
 
 ## Jump to `yes` when `cc` holds, else to `no`, falling through where the
 ## next block allows.
-fn Gen.branch_to(mut self, cc int, yes int, no int)
+fn Gen.branch_to(mut self, cc int, yes0 int, no0 int)
+    yes := self.through(yes0)
+    no := self.through(no0)
     if yes == self.next_block
         self.a.b_cond(invert(cc), self.blabels[no])
     else
         self.a.b_cond(cc, self.blabels[yes])
         if no != self.next_block
             self.a.b(self.blabels[no])
+
+## The block a jump to `b` can go to instead: past blocks that are empty and
+## only jump on with nothing to move (a loop exit whose hole loads went away,
+## an edge split for a phi the allocator coalesced), at most four of them
+## (a jump threaded at emission; no result changes).
+fn Gen.through(self, b int) int
+    mut at := b
+    for _ in 0..4
+        if at == self.wrap or at == 0 or at == self.next_block
+            return at
+        h := self.f.blocks[at]
+        if h.insts.len() > 0 or h.term.kind != "jump" or h.term.targets[0] == at
+            return at
+        for hl in self.holes
+            if hl.block == at
+                return at
+        to := h.term.targets[0]
+        ps := self.f.blocks[to].params
+        args := h.term.args[0]
+        for j in 0..ps.len()
+            l := self.loc[ps[j]]
+            if l != self.loc[args[j]] or l < 0
+                return at
+        at = to
+    at
 
 ## Whether block `to` is only a comparison and a branch: a jump to it is
 ## cheaper as the comparison and branch themselves, one instruction fewer
@@ -922,7 +950,7 @@ fn Gen.goto(mut self, to int, args List[int], inline bool)
             self.gen_inst(i)
         self.goto(h.term.targets[0], h.term.args[0], false)
     else
-        self.a.b(self.blabels[to])
+        self.a.b(self.blabels[self.through(to)])
 
 ## The most instructions a copied dispatch has (native.match.2).
 DISPATCH_MAX := 32
@@ -1085,6 +1113,8 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "add" | "sub" => self.add_sub(i)
         "mul" =>
             if i.site < 0 and self.mul_by_power(i)
+                return
+            if i.site >= 0 and self.double_checked(i)
                 return
             ra := self.gpr(i.arg(0), S0)
             rb := self.gpr(i.arg(1), S1)
@@ -1271,6 +1301,23 @@ fn Gen.add_sub(mut self, i mir.Inst)
                 return
     self.a.alu_rr(if checked then "{op}s" else op, d, self.gpr(x, S0), self.gpr(y, S1))
     self.finish_add(i, d, inplace)
+
+## A checked `n * 2` (either order) as `adds d, n, n`: the overflow flag is the product's, in one instruction
+## where `smulh`, `mul` and a sign compare take three. The stub still reports `n * 2`.
+fn Gen.double_checked(mut self, i mir.Inst) bool
+    mut n := i.arg(0)
+    if self.imm(i.arg(1)) != 2
+        if self.imm(i.arg(0)) != 2
+            return false
+        n = i.arg(1)
+    if mir.opt_off("mul2")
+        return false
+    r := self.gpr(n, S0)
+    d := self.out_checked(i.dst, i)
+    self.a.alu_rr("adds", d, r, r)
+    self.a.b_cond(VS, self.stub(0, i.arg(0), i.arg(1), i.site, "*"))
+    self.put_gpr(i.dst, d)
+    true
 
 fn Gen.finish_add(mut self, i mir.Inst, d int, inplace bool)
     if i.site >= 0

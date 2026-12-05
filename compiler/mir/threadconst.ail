@@ -1,0 +1,152 @@
+## Edges that decide a comparison (native.thread.1, ADR 1520). A join block
+## that only compares one of its parameters with a constant and branches on
+## the result, such as `t > 0.0` after an inlined `hit` whose misses all
+## return `-1.0`, is bypassed on every edge that passes a constant for that
+## parameter: the edge goes straight to the target the comparison picks, with
+## that target's arguments. The block still runs for the other edges. An edge
+## is redirected only when every value the block defines stays dominated by
+## it, so nothing reads a parameter the bypassing edge never set. A loop
+## header is left alone.
+## `AIL_OPT_OFF=threadconst` turns it off.
+
+pub fn thread_consts(mut g Func)
+    if opt_off("threadconst") or g.name.starts_with("rt.")
+        return
+    n := g.blocks.len()
+    mut ints := Map[int, int]()
+    mut floats := Map[int, float]()
+    mut uses := [0 for _ in 0..g.vals.len()]
+    for blk in g.blocks
+        for i in blk.insts
+            for u in i.operands()
+                uses[u] += 1
+            if i.dst >= 0 and i.op == "const"
+                ints[i.dst] = i.imm
+            if i.dst >= 0 and i.op == "fconst"
+                floats[i.dst] = i.fimm
+        for u in blk.term.uses()
+            uses[u] += 1
+    # Loop headers keep their test: a loop's first pass entering its body
+    # straight from the preheader would give the body a second way in.
+    dom0 := dominators(g)
+    mut header := [false for _ in 0..n]
+    for q in 0..n
+        for x in g.blocks[q].term.targets
+            if dom0.has(q, x)
+                header[x] = true
+    mut changed := false
+    for b in 1..n
+        if header[b]
+            continue
+        blk := g.blocks[b]
+        t := blk.term
+        if blk.insts.len() != 1 or t.kind != "branch" or blk.params.len() == 0
+            continue
+        c := blk.insts[0]
+        if c.dst != t.cond or uses[c.dst] != 1 or c.argc() != 2 or not tc_compare(c.op)
+            continue
+        if t.targets[0] == b or t.targets[1] == b
+            continue
+        # The parameter compared, and on which side.
+        mut pi := -1
+        mut side := -1
+        for k in 0..blk.params.len()
+            if c.arg(0) == blk.params[k]
+                pi = k
+                side = 0
+            elif c.arg(1) == blk.params[k]
+                pi = k
+                side = 1
+        if pi < 0
+            continue
+        other := c.arg(1 - side)
+        saved := [g.blocks[q].term for q in 0..n]
+        mut moved := false
+        for q in 0..n
+            if q == b
+                continue
+            mut qt := g.blocks[q].term
+            for e in 0..qt.targets.len()
+                if qt.targets[e] != b
+                    continue
+                a := qt.args[e][pi]
+                x := if side == 0 then a else other
+                y := if side == 0 then other else a
+                r := tc_eval(c.op, x, y, ints, floats)
+                if r < 0
+                    continue
+                pick := if r == 1 then 0 else 1
+                mut sub := Map[int, int]()
+                for k in 0..blk.params.len()
+                    sub[blk.params[k]] = qt.args[e][k]
+                qt.targets[e] = t.targets[pick]
+                qt.args[e] = [sub.get(v) else v for v in t.args[pick]]
+                moved = true
+            g.blocks[q].term = qt
+        if not moved
+            continue
+        if tc_dominated(g, b)
+            changed = true
+        else
+            for q in 0..n
+                g.blocks[q].term = saved[q]
+    if changed
+        simplify_in(mut g)
+
+fn tc_compare(op str) bool
+    match op
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" | "flt" | "fle" | "fgt" | "fge" | "feq" | "fne" => true
+        _ => false
+
+## `x OP y` when both are constants of the comparison's kind: 1 true, 0
+## false, -1 unknown (a NaN constant is left alone).
+fn tc_eval(op str, x int, y int, ints Map[int, int], floats Map[int, float]) int
+    if op.starts_with("f")
+        a := floats.get(x) else return -1
+        b := floats.get(y) else return -1
+        if a != a or b != b
+            return -1
+        r := match op
+            "flt" => a < b
+            "fle" => a <= b
+            "fgt" => a > b
+            "fge" => a >= b
+            "feq" => a == b
+            _ => a != b
+        return if r then 1 else 0
+    a := ints.get(x) else return -1
+    b := ints.get(y) else return -1
+    r := match op
+        "lt" => a < b
+        "le" => a <= b
+        "gt" => a > b
+        "ge" => a >= b
+        "eq" => a == b
+        _ => a != b
+    if r then 1 else 0
+
+## Whether every use of a value block `b` defines (a parameter or its one
+## instruction) is still in a block `b` dominates.
+fn tc_dominated(g Func, b int) bool
+    dom := dominators(g)
+    blk := g.blocks[b]
+    mut mine := Set[int]()
+    for p in blk.params
+        mine.add(p)
+    for i in blk.insts
+        if i.dst >= 0
+            mine.add(i.dst)
+    for u in 0..g.blocks.len()
+        if u == b
+            continue
+        mut reads := false
+        for i in g.blocks[u].insts
+            for a in i.operands()
+                if mine.contains(a)
+                    reads = true
+        for a in g.blocks[u].term.uses()
+            if mine.contains(a)
+                reads = true
+        if reads and not dom.has(u, b)
+            return false
+    true

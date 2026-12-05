@@ -1,27 +1,16 @@
 ## Runtime: part of the AIL native runtime; linked into user executables
 ## under the Runtime Exception (see LICENSE).
 ##
-## The `_a2` forms of the fused row kernels (kksimp/ail#2370): on x86-64 CPUs with AVX2 and no AVX-VNNI (AMD Zen 2 to Zen 4,
-## Intel Skylake to Comet Lake) the one-token kernels of `rows_q4_k`, `rows_q5_k`, `rows_q6_k`, `rows_q6_k_fast` and
-## `rows_u4i8`, and those of `rows_u4i8` on the lanes of `block_i8_lanes`, are assembled again with each `vpdpwssd` as `vpmaddwd` and `vpaddd` and each `vpdpbusd` as `vpmaddubsw`,
+## More `_a2` forms of the fused row kernels (kksimp/ail#2370), beside the K-quant ones of ADR 1542: on x86-64 CPUs where
+## the VNNI kernels do not run (`rows4_a2`, rt/native/rows_q4k.ail: AMD Zen 2 to Zen 4, Intel Skylake to Comet Lake) the
+## one-token kernels of `rows_q6_k_fast` and `rows_u4i8`, and those of `rows_u4i8` on the lanes of `block_i8_lanes`, are
+## assembled again with each `vpdpwssd` as `vpmaddwd` and `vpaddd` and each `vpdpbusd` as `vpmaddubsw`,
 ## `vpmaddwd` against words of 1 and `vpaddd` (`Asm.novnni`, compiler/x64/asm_lane.ail). Their unsigned bytes are below 128,
 ## so no pair saturates and the sums, and so the floats, are those of the VNNI kernels and of the definitions bit for bit.
 ## The AIL bodies here are the definitions; no other target calls them.
 
-## True on x86-64 when the fused one-token row kernels run in their `_a2` form: the CPU has no AVX-VNNI (`dp_level` 2, or
-## 3 for AVX512-VNNI alone, which the fused `rows4` kernels have no `_dz` form for). `AIL_ROWS4=0` turns them off as it does
-## the VNNI forms (`rows4_on`).
-fn rows_a2() bool
-    t := target()
-    if t != 0 and t != 3
-        return false
-    if not rows4_on() or vec_rows4_ok() != 1
-        return false
-    v := dp_level()
-    v == 2 or v == 3
-
 ## `rows4_run`'s kernel in the `_a2` form (rt/native/rows.ail).
-fn rows4_a2(blk int, mode int, raw3 bool)
+fn rows4_run_a2(blk int, mode int, raw3 bool)
     if mode == 0
         if raw3 then vec_rows4_h3_a2(blk) else vec_rows4_h1_a2(blk)
     elif raw3
@@ -30,7 +19,7 @@ fn rows4_a2(blk int, mode int, raw3 bool)
         vec_rows4_b1_a2(blk)
 
 ## `rows4k_run`'s kernel in the `_a2` form (rt/native/rows.ail): one plane takes `y` 1 or 2, three planes 1 to 3.
-fn rows4k_a2(blk int, mode int, planes int, y int)
+fn rows4k_run_a2(blk int, mode int, planes int, y int)
     if mode == 0
         if planes == 1
             if y == 1 then vec_rows4k_h11_a2(blk) else vec_rows4k_h12_a2(blk)
@@ -48,24 +37,6 @@ fn rows4k_a2(blk int, mode int, planes int, y int)
         vec_rows4k_b32_a2(blk)
     else
         vec_rows4k_b33_a2(blk)
-
-fn vec_rows4q_1_a2(blk int)
-    vec_rows4q_1(blk)
-
-fn vec_rows4q_3_a2(blk int)
-    vec_rows4q_3(blk)
-
-fn vec_rows4q5_1_a2(blk int)
-    vec_rows4q5_1(blk)
-
-fn vec_rows4q5_3_a2(blk int)
-    vec_rows4q5_3(blk)
-
-fn vec_rows4q6_1_a2(blk int)
-    vec_rows4q6_1(blk)
-
-fn vec_rows4q6_3_a2(blk int)
-    vec_rows4q6_3(blk)
 
 fn vec_rows4q6f_a2(blk int)
     vec_rows4q6f(blk)

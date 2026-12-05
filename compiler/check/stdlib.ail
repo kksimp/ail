@@ -177,7 +177,7 @@ STD_FUNCTIONS := [
         "udp",
     ],
     ["once", "get", "set"],
-    ["os", "hostname", "signals"],
+    ["os", "hostname", "service", "signals"],
     [
         "path",
         "abs",
@@ -227,7 +227,7 @@ STD_FUNCTIONS := [
         "replace_first",
         "split",
     ],
-    ["tensor", "from", "from_f32_le", "from_fn", "zeros"],
+    ["tensor", "from", "from_f32", "from_f32_le", "from_fn", "zeros"],
     ["gc", "hint", "stats", "tune"],
     [
         "task",
@@ -384,6 +384,11 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(
             params: [Ty.ListOf(Ty.Unknown), Ty.ListOf(Ty.Int)],
             ret: self.tensor_ty(Ty.Unknown),
+        )
+    if key == "tensor.from_f32"
+        return StdSig(
+            params: [Ty.ListOf(Ty.Num("f32")), Ty.ListOf(Ty.Int)],
+            ret: self.tensor_ty(Ty.Num("f32")),
         )
     if key == "tensor.from_f32_le"
         return StdSig(params: [Ty.Bytes, Ty.ListOf(Ty.Int)], ret: self.tensor_ty(Ty.Num("f32")))
@@ -854,6 +859,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [Ty.Int], ret: Ty.Int)
     if key == "os.signals"
         return StdSig(params: [Ty.ListOf(text)], ret: Ty.Conc("Channel", text))
+    # std.os.6 (ADR 1517): run as a Windows service.
+    if key == "os.service"
+        return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Unit))
     # std.os.5 (ADR 1213): the machine's host name.
     if key == "os.hostname"
         return StdSig(params: [], ret: text)

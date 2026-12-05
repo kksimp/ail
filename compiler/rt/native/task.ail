@@ -368,6 +368,7 @@ fn task_start(rec int)
     unlock(p + P_LOCK)
     if idle > 0
         futex_wake(p + P_SEQ, 1)
+        park_kick(1)
     if fresh >= 0
         start_thread(p, fresh)
 
@@ -450,6 +451,12 @@ fn worker_main(idx int)
         # Between tasks is a safe point: park if a collection wants the world.
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
+        # A parked task of this worker whose sleep is over goes first (conc.task.12).
+        done := park_due(p, idx)
+        if done != 0
+            if done > 0
+                task_ran(p, idx, done)
+            continue
         lock(p + P_LOCK)
         rec := load64(p + P_HEAD)
         # Past the cap `set_threads` lowered: take nothing, sleep (conc.par.18).
@@ -482,16 +489,10 @@ fn worker_main(idx int)
                 spare_clear(p, idx + 1)
             if load64(rec + T_ID) == PAR_RUNNER
                 par_run(rec, idx)
-            else
-                dispatch(load64(rec + T_ID), rec)
-            store64(p + P_CUR + 8 * idx, 0)
-            held_release(idx + 1)
-            if failed()
-                # The task's own error (conc.task.6) waits for `wait`.
-                store64(rec + T_RESULT, err_box())
-                finish_task(rec, 4)
-            else
-                finish_task(rec, 2)
+            elif not park_run(p, idx, rec)
+                # It parked (conc.task.12): it ends later, from `park_due`.
+                continue
+            task_ran(p, idx, rec)
         else
             if not spun
                 # Regions follow each other in a program that runs them: look for the
@@ -505,7 +506,7 @@ fn worker_main(idx int)
                 es := load64(p + P_ESEQ)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) + 1)
                 unlock(p + P_LOCK)
-                futex_wait(p + P_ESEQ, es.bit_and(4294967295))
+                park_idle(idx, p + P_ESEQ, es.bit_and(4294967295))
                 lock(p + P_LOCK)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) - 1)
                 unlock(p + P_LOCK)
@@ -513,10 +514,21 @@ fn worker_main(idx int)
             s := load64(p + P_SEQ)
             store64(p + P_IDLE, load64(p + P_IDLE) + 1)
             unlock(p + P_LOCK)
-            futex_wait(p + P_SEQ, s.bit_and(4294967295))
+            park_idle(idx, p + P_SEQ, s.bit_and(4294967295))
             lock(p + P_LOCK)
             store64(p + P_IDLE, load64(p + P_IDLE) - 1)
             unlock(p + P_LOCK)
+
+## Task `rec` ran to its end on worker `idx`: release its locks and publish its result.
+fn task_ran(p int, idx int, rec int)
+    store64(p + P_CUR + 8 * idx, 0)
+    held_release(idx + 1)
+    if failed()
+        # The task's own error (conc.task.6) waits for `wait`.
+        store64(rec + T_RESULT, err_box())
+        finish_task(rec, 4)
+    else
+        finish_task(rec, 2)
 
 ## Publish a task's end (its result is already stored) and wake its waiters.
 fn finish_task(rec int, state int)
@@ -674,6 +686,7 @@ fn wait_enter()
     unlock(p + P_LOCK)
     if wake
         futex_wake(p + P_SEQ, 1)
+        park_kick(1)
     if fresh >= 0
         start_thread(p, fresh)
 
@@ -1393,6 +1406,7 @@ fn task_set_threads(n int)
     store64(p + P_SEQ, load64(p + P_SEQ) + 1)
     unlock(p + P_LOCK)
     futex_wake(p + P_SEQ, MAXW)
+    park_kick(MAXW)
 
 ## `task.cores_logical()` (conc.par.28): the logical cores this process may run on.
 fn task_cores_logical() int
@@ -1701,7 +1715,7 @@ fn blocked_leave(s int)
         # `GC_REQ` 2 is the mark phase, which a parked thread helps with.
         mut g := atomic_load(global(GC_REQ))
         while g != 0
-            if g == 2
+            if g == 2 or g == 3
                 gc_par_help()
             else
                 futex_wait_raw(global(GC_REQ), 1)
@@ -1758,6 +1772,32 @@ fn gc_par_mark() bool
     futex_wake(global(GC_REQ), 2147483647)
     futex_wake(p + P_SEQ, 2147483647)
     gc_par_work()
+    atomic_store(global(GC_REQ), 1)
+    while atomic_load(m + 8 * H_MIN) != 0
+        yield_cpu()
+    true
+
+## Sweep with the parked threads' help (ADR 1529), on the heap and with the
+## threads that `gc_par_mark` asks for: `GS_CHUNKS` ranges of the `top_i`
+## pages, each into its own results block, which `gc_sweep` joins in page
+## order. False leaves the sweep to this thread alone.
+fn gc_par_sweep(top_i int) bool
+    if load64(global(MULTI)) == 0 or hs(26) != 0 or hs(H_TOP) - hs(H_BASE) < GCP_MIN_HEAP
+        return false
+    p := load64(global(TASKS))
+    if load64(p + P_LIVE) == 0 or load64(p + P_DET + D_MODE) != 0
+        return false
+    m := heap_state()
+    for k in 0..GS_CHUNKS
+        _ := gc_sweep_block(k)
+    atomic_store(m + 8 * H_GSNEXT, 0)
+    atomic_store(m + 8 * H_GSDONE, 0)
+    atomic_store(global(GC_REQ), 3)
+    futex_wake(global(GC_REQ), 2147483647)
+    futex_wake(p + P_SEQ, 2147483647)
+    gc_sweep_work()
+    while atomic_load(m + 8 * H_GSDONE) < GS_CHUNKS
+        yield_cpu()
     atomic_store(global(GC_REQ), 1)
     while atomic_load(m + 8 * H_MIN) != 0
         yield_cpu()

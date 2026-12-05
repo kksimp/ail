@@ -8,15 +8,21 @@
 use codegen
 
 pub fn is_rows4q5_kernel(name str) bool
-    name == "rt.vec_rows4q5_1" or name == "rt.vec_rows4q5_3" or name == "rt.vec_rows4q5_ok"
+    name == "rt.vec_rows4q5_1"
+        or name == "rt.vec_rows4q5_3"
+        or name == "rt.vec_rows4q5_ok"
+        or name == "rt.vec_rows4q5_1a"
+        or name == "rt.vec_rows4q5_3a"
 
 pub fn gen_rows4q5_kernel(mut a Asm, name str)
     match name
-        "rt.vec_rows4q5_1" => rows4q5_kernel(mut a, 1)
-        "rt.vec_rows4q5_3" => rows4q5_kernel(mut a, 3)
+        "rt.vec_rows4q5_1" => rows4q5_kernel(mut a, 1, true)
+        "rt.vec_rows4q5_3" => rows4q5_kernel(mut a, 3, true)
+        "rt.vec_rows4q5_1a" => rows4q5_kernel(mut a, 1, false)
+        "rt.vec_rows4q5_3a" => rows4q5_kernel(mut a, 3, false)
         _ => rows4_yes(mut a)
 
-fn rows4q5_kernel(mut a Asm, planes int)
+fn rows4q5_kernel(mut a Asm, planes int, vnni bool)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.alu_ri("sub", RSP, Q4R_FRAME)
@@ -76,7 +82,11 @@ fn rows4q5_kernel(mut a Asm, planes int)
                 a.vpbroadcastw_m(1, 15, at(RSP, Q4R_TBL + 32 * r + 2 * j))
                 for p in 0..planes
                     a.vpmaddubsw_m(1, 14, n, q4r_x(p, 32 * j))
-                    a.dpwssd_k(1, 4 * p + r, 14, 15)
+                    if vnni
+                        a.vpdpwssd(1, 4 * p + r, 14, 15)
+                    else
+                        a.vpmaddwd(1, 14, 14, 15)
+                        a.vpaddd(1, 4 * p + r, 4 * p + r, 14)
     # sumi: plane `p` in xmm `4p`, lane `r` row `r`.
     for p in 0..planes
         b := 4 * p

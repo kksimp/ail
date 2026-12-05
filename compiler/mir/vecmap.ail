@@ -46,14 +46,28 @@ pub fn vec_maps(mut g Func)
         vmap_loop(mut g, defs, loops, lp)
 
 fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
-    if lp.blocks.len() != 2 or not is_innermost(loops, lp)
+    if lp.blocks.len() < 2 or not is_innermost(loops, lp)
         return false
-    c := counted(g, defs, lp) else return false
+    # A body of more than one block: the `i32` loops of native.vec.13 (vecnarrow.ail), in 32-bit lanes (`esz` 4,
+    # the element size in bytes).
+    narrow := lp.blocks.len() > 2
+    if narrow and opt_off("vnarrow")
+        return false
+    esz := if narrow then 4 else 8
+    mut cc := counted(g, defs, lp)
+    if narrow
+        cc = counted_multi(g, defs, lp)
+    c := cc else return false
     if c.step >= 0 or c.q >= 0 or lp.pre < 0 or g.blocks[lp.pre].term.kind != "jump"
         return false
     h := lp.header
     hb := g.blocks[h]
-    bb := g.blocks[c.body]
+    mut bb := g.blocks[c.body]
+    mut tested := List[int]()
+    if narrow
+        ch := vnarrow_chain(g, defs, lp, c.body) else return false
+        bb = ch.body
+        tested = ch.tested
     if bb.params.len() > 0 or bb.term.kind != "jump" or bb.term.targets[0] != h
         return false
     if hb.insts.len() != 1 or hb.insts[0].dst != hb.term.cond
@@ -110,7 +124,9 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
     mut kind := Ty.Unit
     for i in bb.insts
         if i.op == "ldx" or i.op == "stx"
-            if i.imm != 8
+            if i.imm != esz or (narrow and i.elem_off() != 0)
+                return false
+            if narrow and i.op == "stx" and g.vals[i.arg(2)] != Ty.Sized("i32")
                 return false
             if not counters.contains(i.arg(1)) and not offs.contains(i.arg(1))
                 return false
@@ -118,11 +134,19 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
             if defs[base].block < 0 or lp.member[defs[base].block] or alias_list(g, defs, base) < 0
                 return false
             if i.op == "ldx"
-                if i.dst < 0 or (g.vals[i.dst] != Ty.Float and g.vals[i.dst] != Ty.Int)
+                if i.dst < 0
                     return false
-                if kind != Ty.Unit and kind != g.vals[i.dst]
+                mut et := g.vals[i.dst]
+                if narrow
+                    # An `i32` element is an `int` lane of 32 bits.
+                    if et != Ty.Sized("i32")
+                        return false
+                    et = Ty.Int
+                elif et != Ty.Float and et != Ty.Int
                     return false
-                kind = g.vals[i.dst]
+                if kind != Ty.Unit and kind != et
+                    return false
+                kind = et
                 lane.add(i.dst)
             else
                 if not lane.contains(i.arg(2))
@@ -135,6 +159,8 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
             lane.add(i.dst)
         elif i.op == "copy"
             if not lane.contains(i.arg(0))
+                return false
+            if narrow and g.vals[i.dst] != Ty.Int and g.vals[i.dst] != Ty.Sized("i32")
                 return false
             lane.add(i.dst)
         elif i.op == "add" and vmap_counter_add(steps, hb.params, back, i)
@@ -156,8 +182,15 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
                 if at := here.get(u)
                     if bb.insts[at].op != "const"
                         return false
-            # A checked operation after a store: the pass could not be left with nothing written.
-            if i.site >= 0 and (stores > 0 or (i.op != "add" and i.op != "sub"))
+                    # A constant of a 32-bit lane is in `i32` range.
+                    if narrow and not vnarrow_fits(bb.insts[at].imm)
+                        return false
+                elif narrow
+                    return false
+            # An operation with an overflow mask after a store: the pass could not be left with nothing written.
+            # In 32-bit lanes every `add` and `sub` has one.
+            masked := i.site >= 0 or (narrow and (i.op == "add" or i.op == "sub"))
+            if masked and (stores > 0 or (i.op != "add" and i.op != "sub"))
                 return false
             lane.add(i.dst)
         elif i.op == "sqrt" and g.vals[i.dst] == Ty.Float and not opt_off("vminmax")
@@ -187,6 +220,10 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
             return false
     if stores == 0
         return false
+    # Each dropped range test reads a lane, which a pass with no overflow keeps in range.
+    for x in tested
+        if not lane.contains(x)
+            return false
     # Accesses at two different counters need lists that are apart.
     for x in access
         if x.op != "stx"
@@ -194,7 +231,7 @@ fn vmap_loop(mut g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo) bool
         for y in access
             if not vmap_same_index(offs, x, y) and not alias_apart(g, defs, x.arg(0), y.arg(0))
                 return false
-    vmap_build(mut g, lp, c, steps, offs)
+    vmap_build(mut g, lp, c, bb, esz, steps, offs)
     true
 
 ## An index that is a counter plus a value that does not change in the loop (native.vec.8): `counter` is the
@@ -253,19 +290,36 @@ fn vmap_counter_add(steps List[int], params List[int], back List[int], i Inst) b
             return true
     false
 
+## The fewest iterations left for which the vector loops first peel scalar iterations to align their stores.
+PEEL_MIN := 32
+
 ## Add the vector loops in front of the loop `lp`. While `p < bound` and the first store's element is not on a
 ## 32-byte boundary (a list's elements start 8 bytes past a 16-byte one), a scalar iteration runs first (`peel`,
-## at most three), so no 16- or 32-byte store straddles a cache line. The vector loops then count in bytes: `p`
+## at most three, and only with `PEEL_MIN` iterations or more left), so no 16- or 32-byte store of a long run
+## straddles a cache line. The vector loops then count in bytes: `p`
 ## and each counter used as an index is carried as `8 * x`, read by `vldx`/`vstx` directly (no address arithmetic
 ## per access, which halves the loop's speed on Apple cores). The four-lane loop (native.vec.5) steps by 32 and
 ## runs while `8 * p < 8 * (bound - 3)`, that is while four iterations remain; the two-lane loop steps by 16 and
 ## runs while `8 * p < 8 * (bound - 1)`, at most once after the four-lane one. A join turns the counters back
 ## into elements and enters the original loop, which does what is left.
-fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int, Off])
+##
+## With `esz` 4 (native.vec.13) the counters are carried as `4 * x`, a pass does eight or four elements, the loops
+## run while eight or four iterations remain, and no iteration is peeled: the body `bb` has lost its range tests,
+## so a scalar copy of it can't run.
+fn vmap_build(
+    mut g Func,
+    lp LoopInfo,
+    c Counted,
+    bb Block,
+    esz int,
+    steps List[int],
+    offs Map[int, Off],
+)
     h := lp.header
     hb := g.blocks[h]
-    bb := g.blocks[c.body]
     np := hb.params.len()
+    narrow := esz == 4
+    lg := if narrow then 2 else 3
     # Which parameters the vector loops carry in bytes: the loop's counter and every counter used as an index.
     mut wide := [false for _ in 0..np]
     wide[c.k] = true
@@ -331,8 +385,8 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
     pt_term := Term(
         kind: "branch",
         cond: pt_cond,
-        targets: [pa, vj],
-        args: [[], tparams],
+        targets: [if narrow then pb else pa, vj],
+        args: [if narrow then tparams else [], tparams],
         value: -1,
     )
     mut store := bb.insts[0]
@@ -373,29 +427,49 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
         inst(sh, "shl", [sidx, three]),
         inst(addr, "add", [store.arg(0), sh]),
         inst(low, "band", [addr, mask]),
-        inst(odd, "ne", [low, nought]),
     ])
+    if opt_off("vpeelshort")
+        pa_insts.push(inst(odd, "ne", [low, nought]))
+    else
+        # A short run (fewer than `PEEL_MIN` iterations left) peels nothing: its few vector stores may straddle a
+        # line, which costs less than up to three scalar iterations (fannkuch's copies of 9 to 12 elements).
+        # `bound - p` can't overflow: `0 <= p < bound`.
+        left := new_val(mut g, Ty.Int)
+        least := new_val(mut g, Ty.Int)
+        long := new_val(mut g, Ty.Bool)
+        lowl := new_val(mut g, Ty.Int)
+        pa_insts.extend([
+            inst(left, "sub", [c.bound, tp]),
+            vmap_const(least, PEEL_MIN),
+            inst(long, "ge", [left, least]),
+            inst(lowl, "select", [long, low, nought]),
+            inst(odd, "ne", [lowl, nought]),
+        ])
     pa_term := Term(kind: "branch", cond: odd, targets: [pe, pb], args: [[], tparams], value: -1)
     # A peeled iteration: the body as it is, with the counters stepped by 1 (`p + 1` can't overflow: `p < bound`),
     # then the test again.
     mut pe_insts := List[Inst]()
-    narrow := [false for _ in 0..np]
+    bytes1 := [false for _ in 0..np]
     mut unused := List[Inst]()
-    pe_body := vmap_body(
-        mut g,
-        bb,
-        hb.params,
-        tparams,
-        steps,
-        narrow,
-        1,
-        offs,
-        mut unused,
-        mut pe_insts,
-    )
-    pe_next := pe_body.nexts
-    # The limits `8 * (bound - 1)` and `8 * (bound - 3)`: `bound >= 1` here (`0 <= p < bound` held), and a bound
-    # past 2^59 (no list is that long) skips the vector loops rather than overflow.
+    mut pe_next := tparams
+    if not narrow
+        pe_body := vmap_body(
+            mut g,
+            bb,
+            hb.params,
+            tparams,
+            steps,
+            bytes1,
+            1,
+            8,
+            offs,
+            mut unused,
+            mut pe_insts,
+        )
+        pe_next = pe_body.nexts
+    # The limits `8 * (bound - 1)` and `8 * (bound - 3)` (`4 * (bound - 3)` and `4 * (bound - 7)` for 32-bit lanes):
+    # `bound >= 1` here (`0 <= p < bound` held), and a bound past 2^59 (no list is that long) skips the vector loops
+    # rather than overflow.
     one := new_val(mut g, Ty.Int)
     bm1 := new_val(mut g, Ty.Int)
     tri := new_val(mut g, Ty.Int)
@@ -403,9 +477,9 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
     top := new_val(mut g, Ty.Int)
     fits := new_val(mut g, Ty.Bool)
     pb_insts := [
-        vmap_const(one, 1),
+        vmap_const(one, 16 / esz - 1),
         inst(bm1, "sub", [c.bound, one]),
-        vmap_const(tri, 3),
+        vmap_const(tri, 32 / esz - 1),
         inst(bm3, "sub", [c.bound, tri]),
         vmap_const(top, 576460752303423488),
         inst(fits, "lt", [c.bound, top]),
@@ -416,7 +490,7 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
     lim := new_val(mut g, Ty.Int)
     lim4 := new_val(mut g, Ty.Int)
     k3 := new_val(mut g, Ty.Int)
-    mut pc_insts := [vmap_const(k3, 3), inst(lim, "shl", [bm1, k3]), inst(lim4, "shl", [bm3, k3])]
+    mut pc_insts := [vmap_const(k3, lg), inst(lim, "shl", [bm1, k3]), inst(lim4, "shl", [bm3, k3])]
     mut starts := List[int]()
     for j in 0..np
         if wide[j]
@@ -432,7 +506,19 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
     wh_insts := [inst(cw, "lt", [wparams[c.k], lim4])]
     mut wh_term := Term(kind: "branch", cond: cw, targets: [wb, vh], args: [[], wparams], value: -1)
     mut wb_insts := List[Inst]()
-    wbody := vmap_body(mut g, bb, hb.params, wparams, steps, wide, 4, offs, mut pre, mut wb_insts)
+    wbody := vmap_body(
+        mut g,
+        bb,
+        hb.params,
+        wparams,
+        steps,
+        wide,
+        4,
+        esz,
+        offs,
+        mut pre,
+        mut wb_insts,
+    )
     # The two-lane loop: while `8 * p < 8 * (bound - 1)`.
     c1 := new_val(mut g, Ty.Bool)
     vh_insts := [inst(c1, "lt", [vparams[c.k], lim])]
@@ -441,7 +527,19 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
     # The two-lane loop's constants and splats are made after the four-lane loop (`pre2`), not before it: the
     # four-lane loop's splats then have the vector registers to themselves while it runs.
     mut pre2 := List[Inst]()
-    vbody := vmap_body(mut g, bb, hb.params, vparams, steps, wide, 2, offs, mut pre2, mut vb_insts)
+    vbody := vmap_body(
+        mut g,
+        bb,
+        hb.params,
+        vparams,
+        steps,
+        wide,
+        2,
+        esz,
+        offs,
+        mut pre2,
+        mut vb_insts,
+    )
     pc_insts.extend(pre)
     # A body with checked operations is two blocks; the second ones follow the join.
     wc := first + 11
@@ -457,7 +555,7 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
     wh_term.args[1] = wparams
     # Out of the vector loops (`vend`), and back to elements.
     k3x := new_val(mut g, Ty.Int)
-    mut vx_insts := [inst(-1, "vend", []), vmap_const(k3x, 3)]
+    mut vx_insts := [inst(-1, "vend", []), vmap_const(k3x, lg)]
     mut ends := List[int]()
     for j in 0..np
         if wide[j]
@@ -468,7 +566,11 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
             ends.push(xparams[j])
     g.blocks.push(Block(params: tparams, insts: pt_insts, term: pt_term))
     g.blocks.push(Block(params: [], insts: pa_insts, term: pa_term))
-    g.blocks.push(Block(params: [], insts: pe_insts, term: jump_to(pt, pe_next)))
+    g.blocks.push(Block(
+        params: [],
+        insts: pe_insts,
+        term: jump_to(if narrow then vj else pt, pe_next),
+    ))
     g.blocks.push(Block(params: bparams, insts: pb_insts, term: pb_term))
     g.blocks.push(Block(params: [], insts: pc_insts, term: jump_to(wh, starts)))
     g.blocks.push(Block(params: wparams, insts: wh_insts, term: wh_term))
@@ -549,6 +651,7 @@ fn vmap_body(
     steps List[int],
     bytes8 List[bool],
     width int,
+    esz int,
     offs Map[int, Off],
     mut pre List[Inst],
     mut out List[Inst],
@@ -556,6 +659,9 @@ fn vmap_body(
     # Each old value's new one: `lanes` for a vector (or a scalar in the peeled copy), `scal` for a scalar of the
     # new block. `stays` holds the new constants made in `pre`.
     lanes2 := width > 1
+    # 32-bit lanes (native.vec.13): a pass does `width * 8 / esz` elements.
+    narrow := esz == 4
+    mut kval := Map[int, int]()
     mut lanes := Map[int, int]()
     mut scal := Map[int, int]()
     for j in 0..params.len()
@@ -576,6 +682,8 @@ fn vmap_body(
                 stays.add(d)
             else
                 out.push(k)
+            if i.op == "const"
+                kval[d] = i.imm
             scal[i.dst] = d
         elif i.op == "copy"
             lanes[i.dst] = lanes.get(i.arg(0)) else -1
@@ -590,7 +698,7 @@ fn vmap_body(
                 if eight < 0
                     k3 := new_val(mut g, Ty.Int)
                     eight = new_val(mut g, Ty.Int)
-                    pre.push(vmap_const(k3, 3))
+                    pre.push(vmap_const(k3, if narrow then 2 else 3))
                     pre.push(inst(eight, "shl", [iv, k3]))
                     inv8[iv] = eight
                 out.push(inst(d, "add", [cn, eight]))
@@ -608,7 +716,7 @@ fn vmap_body(
             mut ld := inst(d, if lanes2 then "vldx" else "ldx", [i.arg(0), idx])
             ld.fimm = i.fimm
             # In lanes the index is the counter in bytes (`imm` 1).
-            ld.imm = if lanes2 then 1 else 8
+            ld.imm = if lanes2 then 1 else i.imm
             out.push(ld)
             lanes[i.dst] = d
         elif i.op == "stx"
@@ -618,7 +726,7 @@ fn vmap_body(
             idx := vmap_scalar(scal, i.arg(1))
             mut st := inst(-1, if lanes2 then "vstx" else "stx", [i.arg(0), idx, val])
             st.fimm = i.fimm
-            st.imm = if lanes2 then 1 else 8
+            st.imm = if lanes2 then 1 else i.imm
             out.push(st)
         else
             vt := vmap_ty(width, g.vals[i.dst])
@@ -671,7 +779,12 @@ fn vmap_body(
                     ops.push(sp)
                     continue
                 sd := new_val(mut g, vt)
-                if stays.contains(s) or (scal.get(u) else -1) < 0
+                if narrow and kval.contains(s)
+                    # A constant in each 32-bit lane.
+                    pair := new_val(mut g, Ty.Int)
+                    pre.push(vmap_const(pair, vnarrow_pair(kval[s])))
+                    pre.push(inst(sd, "vsplat", [pair]))
+                elif stays.contains(s) or (scal.get(u) else -1) < 0
                     pre.push(inst(sd, "vsplat", [s]))
                 else
                     out.push(inst(sd, "vsplat", [s]))
@@ -687,11 +800,15 @@ fn vmap_body(
                 same.dst = d
                 out.push(same)
             else
-                out.push(inst(d, vmap_lane_op(i.op), ops))
-                if i.site >= 0 and vmap_int_op(i.op)
+                mut lo := inst(d, vmap_lane_op(i.op), ops)
+                addsub := i.op == "add" or i.op == "sub"
+                if narrow and addsub
+                    lo.imm = 32
+                out.push(lo)
+                if (i.site >= 0 and vmap_int_op(i.op)) or (narrow and addsub)
                     x1 := new_val(mut g, vt)
                     x2 := new_val(mut g, vt)
-                    over := new_val(mut g, vt)
+                    mut over := new_val(mut g, vt)
                     if i.op == "add"
                         out.push(inst(x1, "vxor", [ops[0], d]))
                         out.push(inst(x2, "vxor", [ops[1], d]))
@@ -699,6 +816,15 @@ fn vmap_body(
                         out.push(inst(x1, "vxor", [ops[0], ops[1]]))
                         out.push(inst(x2, "vxor", [ops[0], d]))
                     out.push(inst(over, "vand", [x1, x2]))
+                    if narrow
+                        # Bit 31 of each 32-bit lane also to bit 63, which `vsign` tests.
+                        up := new_val(mut g, vt)
+                        mut sh := inst(up, "vshl", [over])
+                        sh.imm = 32
+                        out.push(sh)
+                        both := new_val(mut g, vt)
+                        out.push(inst(both, "vor", [over, up]))
+                        over = both
                     if guard < 0
                         guard = over
                     else
@@ -707,7 +833,7 @@ fn vmap_body(
                         guard = both
             lanes[i.dst] = d
     inc := new_val(mut g, Ty.Int)
-    out.push(vmap_const(inc, width))
+    out.push(vmap_const(inc, if lanes2 then width * 8 / esz else 1))
     inc16 := new_val(mut g, Ty.Int)
     out.push(vmap_const(inc16, 8 * width))
     mut nexts := List[int]()

@@ -636,6 +636,44 @@ fn main()
     print(w)              # [6, 9]
 ```
 
+**native.bce.23** — In a counted loop with one counter `p` that starts at a constant and steps by 1, whose header
+tests `p < k` and whose next block tests `x + p < b` (`k`, `x` and `b` unchanged in the loop, `x + p` proved not
+to overflow) and leaves to the same place. Then the two tests may become one: `p < min(k, b - x)`, with `b - x`
+saturated at the ends of `int`, computed once before the outermost loop in which `k`, `x` and `b` don't change.
+The loop runs the same turns and leaves with the same values, on x86-64 and ARM64. `AIL_OPT_OFF=fuse` keeps both
+tests. *(ADR 1524)*
+
+```ail rules=native.bce.23
+fn same(data List[int], i int, j int, n int) int
+    mut l := 0
+    while l < 8 and i + l < n and data[j + l] == data[i + l]
+        l += 1
+    l
+
+fn main()
+    data := [1, 2, 3, 1, 2, 3, 1, 2]
+    print(same(data, 3, 0, data.len()))   # 5
+```
+
+**native.bce.24** — A basic block that reads or writes one list at three or more constant indexes, and in which
+nothing can change that list's length (no call; the list used only by those accesses and `len`), may be preceded by
+one test of the list's length against the largest of those indexes. When the test holds, a copy of the block runs
+with those accesses unchecked; otherwise the block runs as written, so a trap names the same access, with the same
+message, after the same effects. Fully unrolled nests (native.unroll.1) produce such blocks. `AIL_OPT_OFF=blockbce`
+keeps every check. *(ADR 1528)*
+
+```ail rules=native.bce.24
+fn kick(mut s List[float])
+    s[0] += s[4]          # one length test covers indexes 0 to 5
+    s[1] += s[5]
+    s[2] -= s[4] * s[5]
+
+fn main()
+    mut s := [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    kick(mut s)
+    print(s)
+```
+
 **native.promote.1** — In a counted loop (native.bce.1) that has no loop inside
 it, whose every operation is unchecked (no trap can happen in it) and calls
 nothing, the elements `xs[x + k]` it assigns, with `xs` and `x` unchanged by
@@ -672,7 +710,12 @@ at most 400. The copies keep the loop's checks and trap sites in the same order,
 so a result and a trap are those of the loop, and the shifts, offsets and
 addresses that depend on the counter fold to constants before the later passes
 (native.bce.1, native.fwd.1) run. A loop that carries nothing is left to
-native.vec.4. `AIL_OPT_OFF=unrollloop` keeps the loop. *(issue #1598)*
+native.vec.4. A nest counted the same way, whose inner loops count from a
+constant, or from the outer counter plus a constant, to a constant, may be
+replaced whole, outer loop first, when its copies add up to at most 1000
+instructions; its loops then go whether they carry a value or not, and the
+copies form one block (native.bce.24). `AIL_OPT_OFF=unrollloop` keeps the
+loop. *(issue #1598; nests ADR 1528)*
 
 ```ail rules=native.unroll.1
 fn nibbles(v int, w List[int]) int
@@ -973,6 +1016,33 @@ fn main()
     print(count([3, 1, 3, 2], 5) + 9223372036854775807)
 ```
 
+**native.branch.1** — A two-way branch on an integer comparison (`==`, `!=`,
+`<`, `<=`, `>`, `>=`) compiles as a compare and a conditional jump: `cmp` and
+`jcc` on x86-64, `cmp` and `b.cond` on arm64. When the comparison is also read
+elsewhere (by another branch, or as a value) or is not the last instruction of
+its block, the branch recomputes it from the same operands at the end of its
+block rather than testing a stored `bool`; the stored one is kept only while
+something else reads it. Results, traps and trap stacks are unchanged: a
+comparison neither traps nor has an effect. `AIL_OPT_OFF=rematcmp` turns it
+off. *(ADR 1522)*
+
+```ail rules=native.branch.1
+fn walk(n int) int
+    if n <= 0
+        return 1
+    big := n > 3
+    mut s := 0
+    if big
+        s += walk(n - 3)
+    s += walk(n - 1)
+    if big
+        s += 1
+    s
+
+fn main()
+    print(walk(10))
+```
+
 **native.vec.1** — In a nest swapped under native.bce.13 whose term is
 `x * y`, with `y` the element `j` of a list and nothing else depending on
 `j`, the inner loop may be one call of a vector kernel per `k` that computes
@@ -1029,7 +1099,8 @@ fn main()
 ```
 
 **native.vec.3** — Inside one basic block, the stores of two `float`s to
-elements `k` and `k + 1` of the same list at the same index value may become
+elements `k` and `k + 1` of the same list at the same index value (or at two
+constant indexes, whose values plus offsets differ by one) may become
 one two-lane vector store, and the values stored one two-lane computation,
 when both are the same operation (`+`, `-`, `*`, `/`) on operands that pair
 the same way, down to loads of two adjacent elements; a value both lanes use
@@ -1041,8 +1112,9 @@ code. A paired load is done at the earlier of its two loads and a paired
 store at the later of its two stores, only when every two accesses that may
 touch the same element, one of them a store, keep their order, and no access
 moves across an operation that can trap or call. Checked accesses (`get`,
-`set` with a bounds check) are never paired. `AIL_OPT_OFF=slp` turns the
-pairing off. *(ADR 1066)*
+`set` with a bounds check) are never paired. A store pairs only with the next
+store to the same list, and no access to its element may come between.
+`AIL_OPT_OFF=slp` turns the pairing off. *(ADR 1066; constant indexes ADR 1528)*
 
 ```ail rules=native.vec.3
 fn main()
@@ -1096,7 +1168,8 @@ fn main()
 a time while four remain, then two at a time, then one: on x86-64 with one
 256-bit register a value (AVX, in the baseline, plat.isa.1), on ARM64 with two
 128-bit registers. Before the first vector pass, single iterations run until
-the first store's element is on a 32-byte boundary (at most three). Each lane
+the first store's element is on a 32-byte boundary (at most three), unless
+fewer than 32 iterations are left. Each lane
 still performs its scalar operation with the operands in the written order,
 so every result has the bits of the scalar loop, and the conditions of
 native.vec.4 are unchanged. On x86-64 a vector may live in any of the 14
@@ -1237,6 +1310,26 @@ fn main()
     relu(mut y, x)
     print(y)
     print([x[i].max(0.0).sqrt() for i in 0..9])
+```
+
+**native.vec.13** — The loops of native.vec.6 may also be loops over `i32` elements (type.num.15) whose body
+converts the result back with `to_i32()`; a vector pass then holds eight or four elements in 32-bit lanes. The
+other operand of an operation may be a constant in `i32` range. A value out of `i32` range still traps as
+type.num.15 says, at the same element and with the same message: each pass tests whether any `+` or `-` of its
+lanes left 32 bits before it stores anything, and if one did the pass writes nothing and the remaining iterations
+run one at a time. A middle value outside `i32` range that the scalar loop allows also runs one at a time.
+`AIL_OPT_OFF=vnarrow` keeps such a loop scalar. *(ADR 1526)*
+
+```ail rules=native.vec.13
+fn bump(mut xs List[i32], b List[i32])
+    for i in 0..xs.len()
+        xs[i] = (xs[i].to_int() + b[i].to_int() - 7).to_i32()
+
+fn main()
+    mut xs := [(x * 3).to_i32() for x in 0..13]
+    b := [(100 - x).to_i32() for x in 0..13]
+    bump(mut xs, b)
+    print(xs)
 ```
 
 **native.vec.10** — A counted loop from 0 with no bounds check left (native.bce.1) whose body reads byte `k` of a
@@ -1597,7 +1690,10 @@ fn main()
 **native.stack.2** — A function whose every result is an object it built
 itself, and that is not used as a function value, may build the result in an
 object its caller provides; each direct caller provides one in its frame when
-it only reads the result or lends it to a call, else on the heap. *(ADR 0923)*
+it only reads the result or lends it to a call, else on the heap. A result
+picked where paths join (`mut c := ...; if ... c = ...; c`) qualifies when
+every field of each joined object is an `int`, `float` or `bool`: the object
+is copied into the caller's object as its path reaches the join. *(ADR 0923)*
 
 ```ail rules=native.stack.2
 struct P
@@ -1735,6 +1831,45 @@ and the rewritten copy as the root module's only file, so its `use` lines
 resolve. A package that has a dependency (`dep NAME path DIR`) isn't staged
 yet: the dependency's own imports resolve against the wrong root, and its tests
 are reported as not in the native subset yet. *(ADR 0679)*
+
+**native.thread.1** — A join that only compares a parameter with a constant is skipped by edges that pass a constant.
+Such a block (one comparison of one of its parameters with a constant, then a branch on it) is bypassed on each
+`jump` whose argument for that parameter is a constant: the jump goes to the target the comparison picks, with that
+target's arguments. An edge is redirected only if every value the block defines stays dominated by it; a loop header
+is left alone. Results and traps are unchanged. `AIL_OPT_OFF=threadconst` turns it off. *(ADR 1520)*
+
+```ail rules=native.thread.1
+fn hit(b float) float
+    if b < 0.0
+        return -1.0
+    b.sqrt()
+
+fn main()
+    mut n := 0
+    for i in 0..9
+        if hit(i.to_float() - 4.0) > 0.0
+            n += 1
+    print(n)
+```
+
+**native.memop.1** — On x86-64 a `float` operation reads a constant or a spilled operand from memory, with no load first.
+`+`, `-`, `*`, `/` and the comparisons take their second operand as a memory operand when it is a constant of the
+pool or a value in a spill slot; `+` and `*` swap a constant that is not a NaN into that place, which gives the same
+bits. A `+0.0` that must be in a register is made with `vxorpd`, not loaded. Every result and every comparison is the
+one the load-first code gives, NaN included. ARM64 is unchanged: its floating-point instructions take registers only,
+so there is nothing to fold, and the lockstep rule (ADR 0008) asks only for the best code on each target.
+*(ADR 1521)*
+
+```ail rules=native.memop.1
+fn scale(x float) float
+    if x > 0.5
+        return x * 2.0 + 0.25
+    x / 4.0 - 1.0
+
+fn main()
+    print(scale(1.0))
+    print(scale(0.0))
+```
 
 ## Checked examples for the native rules
 

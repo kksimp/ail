@@ -129,3 +129,19 @@ Rejected: returning the fields in registers (the ABI has one result register
 and no multi-value return), converting functions called through function
 values (the caller cannot know to pass the object).
 `AIL_OPT_OFF=sret` turns it off.
+
+## Amendment 2026-12-05: results picked at a join (native.stack.2)
+
+`trace` stopped qualifying once its colour became `mut col := ...; if ...
+col = ...; col`: the `return` hands back a join block's parameter, not an
+object. A return block with no instructions that returns its own parameter
+now qualifies when every edge into it is a `jump` passing an object built in
+the function whose every word some `store` fills with an `int`, `float` or
+`bool`. At the end of each such jump the object's words are copied into the
+caller's object and the join gets that object; the built objects no longer
+escape, so `stackify` keeps them in the frame. Raytrace: 15% fewer
+instructions (callgrind, 400x400), level with gcc's count.
+Rejected: building every path's object in the caller's object directly (two
+paths' objects can both be live, as `col` is read to build the reflected
+colour, so one would overwrite the other), copying on `branch` edges (the copy
+would run on the other edge too and could overwrite a result built there).
