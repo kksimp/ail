@@ -1,0 +1,219 @@
+## std.gpu.61: the MSL subset translated to SPIR-V (`std.gpu.msl`), with no device: macros with `##`, `#if`, structs,
+## templates, default parameters, `as_type`, halves, packed vectors, pointer casts, threadgroup arrays and SIMD-group
+## operations translate, and what is outside the subset is an `MslError` naming the construct. Then, where translated kernels
+## run (`dev.msl()`, also Metal), the same library against the CPU. Prints the same lines on every host.
+use std.gpu
+use std.gpu.msl
+
+fn source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "#define TWICE(T) static inline T twice_##T(T v) \{ return v + v; }",
+        "TWICE(float)",
+        "TWICE(int)",
+        "#if __METAL_VERSION__ >= 300",
+        "#define SCALE 3",
+        "#else",
+        "#define SCALE 5",
+        "#endif",
+        "struct Pair \{ int a; int b; };",
+        "template <typename T> static inline T pick(T x, T y, int k = 0) \{ return k == 0 ? x : y; }",
+        "static inline Pair make(int a) \{ Pair p; p.a = a; p.b = a * SCALE; return p; }",
+        "kernel void mix(device const float *x [[buffer(0)]], device float *y [[buffer(1)]], device int *z [[buffer(2)]],",
+        "                constant int &k [[buffer(3)]], uint i [[thread_position_in_grid]]) \{",
+        "    Pair p = make(int(i));",
+        "    y[i] = fma(twice_float(x[i]), 0.5f, float(pick(p.a, p.b, k)));",
+        "    z[i] = twice_int(p.b) + int(as_type<uint>(1.0f) >> 23);",
+        "}",
+        "kernel void bytes4(device const uchar *b [[buffer(0)]], device uint *out [[buffer(1)]], uint i [[thread_position_in_grid]]) \{",
+        "    device const packed_uchar4 *v = (device const packed_uchar4 *)(b + 4 * i);",
+        "    uchar4 c = uchar4(v[0]);",
+        "    device const ushort *h = (device const ushort *)(b + 4 * i);",
+        "    out[i] = uint(c.x) + uint(c.y) * 2u + uint(c.z) * 3u + uint(c.w) * 4u + uint(float(as_type<half>(ushort(0x3C00u)))) + (uint(h[1]) << 16);",
+        "}",
+        "kernel void tgsum(device const int *x [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]],",
+        "                  uint t [[thread_index_in_threadgroup]], uint g [[threadgroup_position_in_grid]]) \{",
+        "    threadgroup int part[64];",
+        "    part[t] = x[i];",
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+        "    for (uint s = 32u; s > 0u; s >>= 1) \{",
+        "        if (t < s) part[t] += part[t + s];",
+        "        threadgroup_barrier(mem_flags::mem_threadgroup);",
+        "    }",
+        "    if (t == 0u) out[g] = part[0];",
+        "}",
+        "kernel void simdsum(device const float *x [[buffer(0)]], device float *out [[buffer(1)]], uint i [[thread_position_in_grid]],",
+        "                    uint lane [[thread_index_in_simdgroup]]) \{",
+        "    float s = simd_sum(x[i]);",
+        "    float m = simd_max(x[i]);",
+        "    float r = simd_shuffle(x[i], 31u - lane);",
+        "    out[i] = s + m * 1000.0f + r * 1000000.0f;",
+        "}",
+        "kernel void tiles(device const float *a [[buffer(0)]], device const half *b [[buffer(1)]], device float *c [[buffer(2)]],",
+        "                  uint i [[thread_position_in_grid]], uint t [[thread_index_in_threadgroup]]) \{",
+        "    threadgroup float hs[32];",
+        "    threadgroup half *bt = (threadgroup half *)hs;",
+        "    bt[2u * t] = b[2u * t];",
+        "    bt[2u * t + 1u] = b[2u * t + 1u];",
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);",
+        "    simdgroup_float8x8 ma;",
+        "    simdgroup_half8x8 mb;",
+        "    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(1.0f);",
+        "    simdgroup_float8x8 one = simdgroup_float8x8(2.0f);",
+        "    simdgroup_load(ma, a, 8);",
+        "    simdgroup_load(mb, bt, 8, ulong2(0, 0), true);",
+        "    simdgroup_multiply_accumulate(acc, ma, mb, acc);",
+        "    simdgroup_multiply(acc, acc, one);",
+        "    simdgroup_store(acc, c, 8);",
+        "}",
+    ]
+    lines.join("\n")
+
+## The f32 profile's exact forms: with `fp contract(off)`, `/` and `sqrt` are correctly rounded on every device.
+fn exact_source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "#pragma METAL fp contract(off)",
+        "kernel void exact(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float2 *o [[buffer(2)]], uint i [[thread_position_in_grid]]) \{",
+        "    o[i] = float2(a[i] / b[i], precise::sqrt(a[i]));",
+        "}",
+    ]
+    lines.join("\n")
+
+fn main() ! gpu.GpuError
+    lib := msl.compile(source()) else e
+        print("compile: {e.why}")
+        return
+    print(lib.kernels())
+    for name in lib.kernels()
+        k := lib.kernel(name) else e
+            print("{name}: {e.why}")
+            continue
+        # SPIR-V's magic number and version 1.5
+        print("{name}: {k.words[0] == 0x07230203 and k.words[1] == 0x10500}, {k.nbufs} buffers, {k.nconsts} constants, grouped {k.grouped}, simd {k.simd}")
+    print(msl.args_bytes(3, 1))
+    bad_lib := msl.compile("kernel void f(device float *x [[buffer(0)]]) \{ x[0] = undefined_name; }") else e
+        print(e.why)
+        return
+    _ := bad_lib.kernel("f") else e
+        print(e.why)
+        msl.Kernel(name: "f", words: [], nbufs: 0, nconsts: 0, grouped: false, simd: false)
+    dev := gpu.open() else
+        print("gpu msl ok")
+        return
+    if not dev.msl()
+        print("gpu msl ok")
+        return
+    n := 256
+    x := dev.buffer(4 * n)?
+    x.write_f32([(i % 7).to_float() for i in 0..n])
+    y := dev.buffer(4 * n)?
+    z := dev.buffer(4 * n)?
+    src := source()
+    mut bad := 0
+    for k in [0, 1]
+        dev.run_all([gpu.Job(p: dev.pipeline(src, "mix")?, bufs: [x, y, z], consts: [k], n: n)])?
+        ys := y.read_f32(n)
+        zs := z.read_i32(n)
+        for i in 0..n
+            if ys[i] != (i % 7).to_float() + (if k == 0 then i else 3 * i).to_float()
+                or zs[i] != 6 * i + 127
+                bad += 1
+    b := dev.upload(bytes.from_list([(j * 13 % 256).to_u8() for j in 0..4 * n]))?
+    o := dev.buffer(4 * n)?
+    dev.run_all([gpu.Job(p: dev.pipeline(src, "bytes4")?, bufs: [b, o], consts: [], n: n)])?
+    os := o.read_i32(n)
+    for i in 0..n
+        c := [0, 1, 2, 3].map(|q| (4 * i + q) * 13 % 256)
+        if os[i].bit_and(4294967295)
+            != c[0] + 2 * c[1] + 3 * c[2] + 4 * c[3] + 1 + (c[2] + 256 * c[3]) * 65536
+            bad += 1
+    xi := dev.buffer(4 * n)?
+    xi.write_i32([i * i % 101 for i in 0..n])
+    sums := dev.buffer(4 * 4)?
+    dev.run_all([gpu.Job(
+        p: dev.pipeline(src, "tgsum")?,
+        bufs: [xi, sums],
+        consts: [],
+        n: n,
+        tg: 64,
+    )])?
+    got := sums.read_i32(4)
+    for g in 0..4
+        mut s := 0
+        for i in 64 * g..64 * g + 64
+            s += i * i % 101
+        if got[g] != s
+            bad += 1
+    if dev.msl_simd()
+        out := dev.buffer(4 * n)?
+        dev.run_all([gpu.Job(
+            p: dev.pipeline(src, "simdsum")?,
+            bufs: [x, out],
+            consts: [],
+            n: n,
+            tg: 64,
+        )])?
+        sv := out.read_f32(n)
+        for i in 0..n
+            g := i / 32 * 32
+            mut s := 0.0
+            mut m := 0.0
+            for j in g..g + 32
+                s += (j % 7).to_float()
+                m = m.max((j % 7).to_float())
+            r := ((g + 31 - (i - g)) % 7).to_float()
+            if sv[i] != s + m * 1000.0 + r * 1000000.0
+                bad += 1
+        # (a * b^T + 1) * 2I, with b read as halves through a cast threadgroup pointer
+        am := dev.buffer(4 * 64)?
+        am.write_f32([((i * 5) % 9).to_float() - 4.0 for i in 0..64])
+        mut bl := List[u8]()
+        for i in 0..64
+            h := 15360 + 1024 * ((i * 3) % 4)
+            bl.push_u8(h % 256)
+            bl.push_u8(h / 256)
+        bm := dev.upload(bytes.from_list(bl))?
+        cm := dev.buffer(4 * 64)?
+        dev.run_all([gpu.Job(
+            p: dev.pipeline(src, "tiles")?,
+            bufs: [am, bm, cm],
+            consts: [],
+            n: 32,
+            tg: 32,
+        )])?
+        cv := cm.read_f32(64)
+        bv := [[1.0, 2.0, 4.0, 8.0][(i * 3) % 4] for i in 0..64]
+        for r in 0..8
+            for c in 0..8
+                mut want := 1.0
+                for k in 0..8
+                    want += ((((r * 8 + k) * 5) % 9).to_float() - 4.0) * bv[c * 8 + k]
+                if cv[r * 8 + c] != 2.0 * want
+                    bad += 1
+    # correctly rounded `/` and `sqrt`: f64 results rounded once more to f32 are the f32 ones
+    ne := 4096
+    av := [
+        ((i * 2654435761 % 1000003).to_float() / 997.0 + 0.001).to_f32().to_float()
+        for i in 0..ne
+    ]
+    bv := [((i * 40503 % 999983).to_float() / 7919.0 + 0.003).to_f32().to_float() for i in 0..ne]
+    ab := dev.buffer(4 * ne)?
+    bb := dev.buffer(4 * ne)?
+    eb := dev.buffer(8 * ne)?
+    ab.write_f32(av)
+    bb.write_f32(bv)
+    dev.run_all([gpu.Job(
+        p: dev.pipeline(exact_source(), "exact")?,
+        bufs: [ab, bb, eb],
+        consts: [],
+        n: ne,
+    )])?
+    ev := eb.read_f32(2 * ne)
+    for i in 0..ne
+        if ev[2 * i] != (av[i] / bv[i]).to_f32().to_float()
+            or ev[2 * i + 1] != av[i].sqrt().to_f32().to_float()
+            bad += 1
+    print(if bad == 0 then "gpu msl ok" else "gpu msl: {bad} values off")
