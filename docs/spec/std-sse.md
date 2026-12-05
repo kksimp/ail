@@ -287,6 +287,25 @@ fn main()
     srv.close()
 ```
 
+**std.sse.15** — `sse.decoder() Decoder` parses an event stream with no
+connection. `d.feed(piece bytes) List[Event]` returns the events that `piece`
+completes, keeping a line or event cut between pieces until the rest arrives;
+lines, comments, a leading byte order mark and the fields are read as
+`std.sse.9` reads them, and `d.last_id` is the last id seen. `d.finish()
+List[Event]` ends the stream: a final line ended by a lone CR is read, and an
+event with no blank line after it is dropped. A proxy reads a stream it passes
+on with it.
+
+```ail
+use std.net.sse
+
+fn main()
+    mut d := sse.decoder()
+    a := d.feed(b"data: hel")
+    b := d.feed(b"lo\n\n")
+    print("{a.len()} {b[0].data}")
+```
+
 ### `std.sse` reference
 
 Details moved out of the numbered rules above, so `ail explain` stays short.
