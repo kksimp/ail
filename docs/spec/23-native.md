@@ -655,6 +655,25 @@ fn main()
     print(same(data, 3, 0, data.len()))   # 5
 ```
 
+**native.bce.24** — A basic block that reads or writes one list at three or more constant indexes, and in which
+nothing can change that list's length (no call; the list used only by those accesses and `len`), may be preceded by
+one test of the list's length against the largest of those indexes. When the test holds, a copy of the block runs
+with those accesses unchecked; otherwise the block runs as written, so a trap names the same access, with the same
+message, after the same effects. Fully unrolled nests (native.unroll.1) produce such blocks. `AIL_OPT_OFF=blockbce`
+keeps every check. *(ADR 1528)*
+
+```ail rules=native.bce.24
+fn kick(mut s List[float])
+    s[0] += s[4]          # one length test covers indexes 0 to 5
+    s[1] += s[5]
+    s[2] -= s[4] * s[5]
+
+fn main()
+    mut s := [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    kick(mut s)
+    print(s)
+```
+
 **native.promote.1** — In a counted loop (native.bce.1) that has no loop inside
 it, whose every operation is unchecked (no trap can happen in it) and calls
 nothing, the elements `xs[x + k]` it assigns, with `xs` and `x` unchanged by
@@ -691,7 +710,12 @@ at most 400. The copies keep the loop's checks and trap sites in the same order,
 so a result and a trap are those of the loop, and the shifts, offsets and
 addresses that depend on the counter fold to constants before the later passes
 (native.bce.1, native.fwd.1) run. A loop that carries nothing is left to
-native.vec.4. `AIL_OPT_OFF=unrollloop` keeps the loop. *(issue #1598)*
+native.vec.4. A nest counted the same way, whose inner loops count from a
+constant, or from the outer counter plus a constant, to a constant, may be
+replaced whole, outer loop first, when its copies add up to at most 1000
+instructions; its loops then go whether they carry a value or not, and the
+copies form one block (native.bce.24). `AIL_OPT_OFF=unrollloop` keeps the
+loop. *(issue #1598; nests ADR 1528)*
 
 ```ail rules=native.unroll.1
 fn nibbles(v int, w List[int]) int
@@ -1075,7 +1099,8 @@ fn main()
 ```
 
 **native.vec.3** — Inside one basic block, the stores of two `float`s to
-elements `k` and `k + 1` of the same list at the same index value may become
+elements `k` and `k + 1` of the same list at the same index value (or at two
+constant indexes, whose values plus offsets differ by one) may become
 one two-lane vector store, and the values stored one two-lane computation,
 when both are the same operation (`+`, `-`, `*`, `/`) on operands that pair
 the same way, down to loads of two adjacent elements; a value both lanes use
@@ -1087,8 +1112,9 @@ code. A paired load is done at the earlier of its two loads and a paired
 store at the later of its two stores, only when every two accesses that may
 touch the same element, one of them a store, keep their order, and no access
 moves across an operation that can trap or call. Checked accesses (`get`,
-`set` with a bounds check) are never paired. `AIL_OPT_OFF=slp` turns the
-pairing off. *(ADR 1066)*
+`set` with a bounds check) are never paired. A store pairs only with the next
+store to the same list, and no access to its element may come between.
+`AIL_OPT_OFF=slp` turns the pairing off. *(ADR 1066; constant indexes ADR 1528)*
 
 ```ail rules=native.vec.3
 fn main()
