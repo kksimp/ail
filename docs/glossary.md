@@ -336,7 +336,7 @@ diagnostics, and AI interfaces. Entries are alphabetical.
 | **Weak memory model** | A model (as on ARM) in which loads and stores can be observed out of order unless barriers or ordered atomics are used. |
 | **Whole-program optimisation** | Optimising across all modules at once (specialisation, devirtualisation, cross-module constant propagation). See OQ-017. |
 | **Window host** | The main thread that owns the window and serves the program's requests (now the `std.app` host process, ADR 0838), because macOS allows windows only on the main thread (ADR 0178). |
-| **`with` block** | `with m as mut x` and a block: holds mutex `m`, with its value in `x`, and stores `x` back however the block ends; a trap keeps the old value (`conc.share.6`, ADR 0301). |
+| **`with` block** | `with m as mut x` and a block: holds mutex `m`, with its value in `x`, and stores `x` back however the block ends; the block changes the value in place, and a trap inside it poisons the mutex until `m.set(v)` (`conc.share.6`, ADR 0301, ADR 1515). |
 | **Schedule sanitizer** | `ail sanitize`: runs a program on the fixed schedule and under seeded random schedules and reports any run whose result differs (ADR 0967). |
 | **Leak report** | `ail leak`: the collector counts live bytes by object kind and by root at each collection, and reports growth and the roots that hold it (ADR 0969). |
 | **Work stealing** | A scheduler in which each worker thread has its own queue of work and idle workers take work from the others' queues; the runtime uses one such pool for tasks and parallel loops (ADR 0238). |
