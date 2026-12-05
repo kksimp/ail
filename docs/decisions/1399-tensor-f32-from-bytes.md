@@ -34,3 +34,11 @@ saying a one-column product is bound by the add latency and `dot` is the call fo
 
 Ask 4 (the kernel reading quantised rows directly) and an ARM64 register-blocked kernel (needs a Mac to measure; a
 job is queued by the coordinator).
+
+## Amendment 2026-12-04: `tensor.from_f32(xs, shape)` (std.tensor.27, #2214 part 1)
+
+A `List[f32]` still holds one 8-byte word an element, so no view is possible; `tensor.from_f32(xs, shape)` builds a
+`Tensor[f32]` from it in one pass (the elements narrowed into the packed data), with std.tensor.2's shape rules and
+messages. It replaces `tensor.from(xs.to_list_float, shape).to_f32()` (two copies and a `List[float]`). This answers
+the rejected-alternative line "Building from a packed `List[f32]`" as far as the current list form allows; a true view
+waits for packed `f32` lists. Ask 4 (quantized rows into the matmul) is a separate change.

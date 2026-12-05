@@ -1,0 +1,43 @@
+# A result picked at a join (`mut c := ...; if ... c = ...; c`) is copied into
+# the object the caller provides at the jump to the join (native.stack.2), so
+# the objects built on each path stay in the frame.
+struct V
+    x float
+    y float
+    n int
+
+fn V.swap(self) V
+    V(x: self.y, y: self.x, n: self.n + 1)
+
+fn pick(a float, b float, k int) V
+    mut c := V(x: a, y: b, n: k)
+    if k % 3 == 0
+        c = c.swap()
+    elif k % 3 == 1
+        c = V(x: c.x * 2.0, y: c.y + c.x, n: c.n * 10)
+    c
+
+fn deep(v V, d int) V
+    mut c := V(x: v.x + 1.0, y: v.y * 0.5, n: d)
+    if d > 0
+        r := deep(c, d - 1)
+        c = V(x: c.x + r.y, y: r.x - c.y, n: c.n + r.n)
+    c
+
+fn main()
+    mut keep := List[V]()
+    mut sx := 0.0
+    mut sn := 0
+    for k in 0..9
+        v := pick(k.to_float(), 1.5, k)
+        sx += v.x * 3.0 + v.y
+        sn += v.n
+        keep.push(pick(0.5, k.to_float(), k + 1))
+    print(sx)
+    print(sn)
+    print(keep[2].x + keep[7].y)
+    print(keep[4].n)
+    r := deep(V(x: 1.0, y: 2.0, n: 0), 4)
+    print(r.x)
+    print(r.y)
+    print(r.n)

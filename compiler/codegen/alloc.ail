@@ -360,6 +360,7 @@ fn carve_holes(
     t Target,
     heads List[int],
 ) List[Cut]
+    mut weight := List[int]()
     nb := f.blocks.len()
     n := f.vals.len()
     mut cuts := List[Cut]()
@@ -424,12 +425,26 @@ fn carve_holes(
             # The loop's own temporaries need a few more.
             if live + 3 <= regs
                 continue
+            # Only as many values as the loop lacks registers for wait in slots, the ones used least first: each cut
+            # costs a store before the loop and a load after it.
+            if weight.len() == 0
+                weight = use_weights(f)
+            mut idle := List[int]()
             for v in live_in[lp.header]
                 # A vector waits in no slot: the moves around a loop carry one word (native.vec.6).
                 if remat[v] or hot[v] or f.vals[v].is_float() != fl or f.vals[v].is_vec()
                     continue
                 if not spans(ranges[v], cs, ce)
                     continue
+                mut at := idle.len()
+                while at > 0 and weight[idle[at - 1]] > weight[v]
+                    at -= 1
+                idle.insert(at, v)
+            mut want := live + 3 - regs
+            for v in idle
+                if want == 0
+                    break
+                want -= 1
                 mut cut := List[int]()
                 mut k := 0
                 while k < ranges[v].len()

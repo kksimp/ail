@@ -30,6 +30,10 @@ ms). ADR 1142 kept four lanes for later because ADR 0008 wants both instruction 
 4. **Three loops in front of the original.** Single iterations until the first store's element is on a 32-byte
    boundary (0 to 3; ADR 1142 peeled to 16), then four a pass while four remain, then two a pass (at most once),
    then the original loop for what is left. All vector loops count in bytes as before.
+   *Amended 2026-12-05 (AI, delegated):* no single iterations when fewer than 32 are left (`PEEL_MIN`): a few
+   stores that straddle a line cost less than up to three scalar iterations. Fannkuch(9), whose copies are 9 to 12
+   elements, 175.5 M to 167.2 M instructions (-4.8%); no other program of `tools/perfbench` changes.
+   `AIL_OPT_OFF=vpeelshort` keeps the old peel.
 5. **`vend`.** After the vector loops x86-64 runs `vzeroupper`: code outside AIL (the C library, system
    libraries) may use the registers without VEX and is slowed by a dirty upper half. No code on ARM64.
 6. **Exact results, as ADR 1142.** One scalar operation per lane, operands in order, never fused; nothing
