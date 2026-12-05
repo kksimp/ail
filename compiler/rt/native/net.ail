@@ -608,6 +608,8 @@ fn net_sockaddr(ip int, port int) int
 fn net_addr_text(sa int) str
     if net_sa_v6(sa)
         return net_addr_text6(sa)
+    if net_sa_unix(sa)
+        return net_unix_text(sa)
     sb_reset()
     for i in 0..4
         if i > 0
@@ -619,11 +621,10 @@ fn net_addr_text(sa int) str
 
 ## The text of an `ip:port` the socket `fd` has.
 fn net_name(fd int, peer bool) str
-    sa := alloc_raw(32, KIND_BYTES)
+    # 112 bytes: room for a `sockaddr_un` (net_unix.ail).
+    sa := alloc_z(112, KIND_BYTES, 1)
     lenp := alloc_raw(8, KIND_BYTES)
-    store64(sa, 0)
-    store64(sa + 8, 0)
-    store64(lenp, 32)
+    store64(lenp, 112)
     net_sys_sockname(fd, sa, lenp, peer)
     net_addr_text(sa)
 
@@ -792,7 +793,7 @@ fn net_accept(h int, at str) int
     if o == 0 or load64(o + NET_KIND) != NET_LISTENER
         return net_closed("listener", at)
     mut fd := load64(o + NET_FD)
-    sa := alloc_raw(32, KIND_BYTES)
+    sa := alloc_z(112, KIND_BYTES, 1)
     lenp := alloc_raw(8, KIND_BYTES)
     while true
         # `l.close()` on another task must end this wait (std.net.12): closing a
@@ -801,7 +802,7 @@ fn net_accept(h int, at str) int
         fd := load64(o + NET_FD)
         if fd < 0
             return net_closed("listener", at)
-        store64(lenp, 32)
+        store64(lenp, 112)
         r := net_sys_accept(fd, sa, lenp)
         if r >= 0
             net_sys_accepted(r)

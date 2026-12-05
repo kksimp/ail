@@ -92,13 +92,17 @@ COEFF_BASE_RANGE := 12
 BR_CDF_SIZE := 4
 SIG_COEF_CONTEXTS := 42
 SIG_COEF_CONTEXTS_2D := 26
+# The superres numerator (7.16, 5.9.8).
+SUPERRES_NUM := 8
 # The row stride of Dec.lv: the widest coded transform (32) and four columns of zeros.
 LV := 36
-# The row stride of the CDEF block buffer and where its filtered rows start (12 rows of 16).
+# The row stride of the CDEF block buffer and where its filtered rows start: after 12 rows of 16,
+# or five shifted copies of a 4-wide block.
 CDEF_ROWS := 16
-CDEF_OUT := 192
-# The size of one shifted copy of a 4-wide block (cdef_filter): eight rows of four.
-CDEF_SHIFT := 32
+CDEF_OUT := 240
+# The size of one shifted copy of a 4-wide block (cdef_filter): twelve rows of four, for the
+# 4x8 chroma blocks of 4:2:2.
+CDEF_SHIFT := 48
 SIG_COEF_CONTEXTS_EOB := 4
 
 SEG_LVL_ALT_Q := 0
@@ -1116,73 +1120,86 @@ pub fn decode(data bytes) Picture ! av1.Av1Error
     st := av1.parse(data)?
     s := st.seq
     f := st.frame
-    if f.superres_denom != 8
-        return unsupported("superres")
     if f.primary_ref_frame != 7
         return unsupported("a frame that loads saved probabilities (primary_ref_frame)")
-    if s.subsampling_x == 1 and s.subsampling_y == 0
-        return unsupported("4:2:2 chroma")
-    if f.apply_grain
-        return unsupported("film grain synthesis")
     mut d := new_dec(st)
     num_tiles := f.tile_cols * f.tile_rows
-    mut pos := st.tile_off * 8
-    end := st.tile_off + st.tile_len
-    mut tg_start := 0
-    mut tg_end := num_tiles - 1
-    if num_tiles > 1
-        flag := bit_at(data, pos)
-        pos += 1
-        if flag == 1
-            bits := f.tile_cols_log2 + f.tile_rows_log2
-            tg_start = 0
-            tg_end = 0
-            for _ in 0..bits
-                tg_start = tg_start * 2 + bit_at(data, pos)
-                pos += 1
-            for _ in 0..bits
-                tg_end = tg_end * 2 + bit_at(data, pos)
-                pos += 1
-    mut at := (pos + 7) / 8
-    if tg_start != 0 or tg_end != num_tiles - 1
-        return unsupported("a frame in more than one tile group")
-    mut tile := tg_start
-    while tile <= tg_end
-        row := tile / f.tile_cols
-        col := tile % f.tile_cols
-        mut size := end - at
-        if tile != tg_end
-            if at + f.tile_size_bytes > end
-                return av1.Av1Error(kind: av1.Av1Kind.Truncated, why: "tile {tile} has no size")
-            mut v := 0
-            mut k := f.tile_size_bytes - 1
-            while k >= 0
-                v = v * 256 + data[at + k].to_int()
-                k -= 1
-            size = v + 1
-            at += f.tile_size_bytes
-        if size <= 0 or at + size > end
-            return av1.Av1Error(kind: av1.Av1Kind.Truncated, why: "tile {tile} runs past the data")
-        d.row_start = f.mi_row_starts[row]
-        d.row_end = f.mi_row_starts[row + 1]
-        d.col_start = f.mi_col_starts[col]
-        d.col_end = f.mi_col_starts[col + 1]
-        d.current_q = f.base_q_idx
-        d.sd = av1.symbols(data, at, size, not f.disable_cdf_update)
-        d.c = d.c0
-        d.decode_tile()
-        if d.err != ""
-            return unsupported(d.err)
-        if not d.sd.exit_ok()
-            return bad("tile {tile} does not end where its data ends (exit_symbol, 8.2.4)")
-        at += size
-        tile += 1
+    # Each tile group OBU (5.11.1) names the tiles it holds; together they must hold every tile
+    # of the frame, in order.
+    mut tile := 0
+    for g in st.groups
+        mut pos := g.0 * 8
+        end := g.0 + g.1
+        mut tg_start := 0
+        mut tg_end := num_tiles - 1
+        if num_tiles > 1
+            flag := bit_at(data, pos)
+            pos += 1
+            if flag == 1
+                bits := f.tile_cols_log2 + f.tile_rows_log2
+                tg_start = 0
+                tg_end = 0
+                for _ in 0..bits
+                    tg_start = tg_start * 2 + bit_at(data, pos)
+                    pos += 1
+                for _ in 0..bits
+                    tg_end = tg_end * 2 + bit_at(data, pos)
+                    pos += 1
+        mut at := (pos + 7) / 8
+        if tg_start != tile or tg_end < tg_start or tg_end >= num_tiles
+            return bad("a tile group holds tiles {tg_start} to {tg_end}, expected from tile {tile}")
+        while tile <= tg_end
+            row := tile / f.tile_cols
+            col := tile % f.tile_cols
+            mut size := end - at
+            if tile != tg_end
+                if at + f.tile_size_bytes > end
+                    return av1.Av1Error(kind: av1.Av1Kind.Truncated, why: "tile {tile} has no size")
+                mut v := 0
+                mut k := f.tile_size_bytes - 1
+                while k >= 0
+                    v = v * 256 + data[at + k].to_int()
+                    k -= 1
+                size = v + 1
+                at += f.tile_size_bytes
+            if size <= 0 or at + size > end
+                return av1.Av1Error(
+                    kind: av1.Av1Kind.Truncated,
+                    why: "tile {tile} runs past the data",
+                )
+            d.row_start = f.mi_row_starts[row]
+            d.row_end = f.mi_row_starts[row + 1]
+            d.col_start = f.mi_col_starts[col]
+            d.col_end = f.mi_col_starts[col + 1]
+            d.current_q = f.base_q_idx
+            d.sd = av1.symbols(data, at, size, not f.disable_cdf_update)
+            d.c = d.c0
+            d.decode_tile()
+            if d.err != ""
+                return unsupported(d.err)
+            if not d.sd.exit_ok()
+                return bad("tile {tile} does not end where its data ends (exit_symbol, 8.2.4)")
+            at += size
+            tile += 1
+    if tile != num_tiles
+        return av1.Av1Error(
+            kind: av1.Av1Kind.Truncated,
+            why: "the frame has {tile} of its {num_tiles} tiles",
+        )
     # decode_frame_wrapup (7.4): the loop filter, CDEF, then loop restoration.
     if f.lf_level[0] != 0 or f.lf_level[1] != 0
         d.loop_filter()
-    cdef := d.cdef()
+    mut cdef := d.cdef()
+    # The upscaling process (7.16) widens the deblocked and the deringed frames before loop
+    # restoration.
+    if f.superres_denom != SUPERRES_NUM
+        cdef = d.superres(cdef)
     out := d.restore(cdef)
-    d.picture(st, out)
+    mut pic := d.picture(st, out)
+    # The film grain synthesis process (7.18.3) on the output picture.
+    if f.apply_grain
+        add_grain(mut pic, f.grain, s.matrix)
+    pic
 
 fn Dec.picture(self, st av1.Stream, frame List[int]) Picture
     mut pw := List[int]()
@@ -1191,7 +1208,7 @@ fn Dec.picture(self, st av1.Stream, frame List[int]) Picture
     for p in 0..self.planes
         sx := if p > 0 then self.sub_x else 0
         sy := if p > 0 then self.sub_y else 0
-        w := (self.f.width + sx) >> sx
+        w := (self.f.upscaled_width + sx) >> sx
         h := (self.f.height + sy) >> sy
         mut px := List[int]()
         for y in 0..h
@@ -1202,7 +1219,7 @@ fn Dec.picture(self, st av1.Stream, frame List[int]) Picture
         ph.push(h)
         out.push(px)
     Picture(
-        width: self.f.width,
+        width: self.f.upscaled_width,
         height: self.f.height,
         bit_depth: self.bit_depth,
         mono: self.s.mono,
@@ -1970,9 +1987,11 @@ fn Dec.read_lr(mut self, r int, c int, bsize int)
             cols := self.lr_cols[p]
             row_start := (r * (4 >> sy) + unit - 1) / unit
             row_end := min(rows, ((r + h) * (4 >> sy) + unit - 1) / unit)
-            num := 4 >> sx
-            col_start := (c * num + unit - 1) / unit
-            col_end := min(cols, ((c + w) * num + unit - 1) / unit)
+            # With superres the units are counted in upscaled samples.
+            num := (4 >> sx) * self.f.superres_denom
+            den := unit * SUPERRES_NUM
+            col_start := (c * num + den - 1) / den
+            col_end := min(cols, ((c + w) * num + den - 1) / den)
             mut ur := row_start
             while ur < row_end
                 mut uc := col_start
@@ -4217,3 +4236,292 @@ fn Dec.box_filter(
             v := a * cdef[self.px_at(p, x + j, y + i)] + b
             f[i * w + j] = round2(v, SGRPROJ_SGR_BITS + shift - SGRPROJ_RST_BITS)
     f
+
+# ---- film grain synthesis (7.18.3) ----
+
+# get_random_number (7.18.3.2): `bits` bits from the 16-bit register `r[0]`.
+fn grain_rand(mut r List[int], bits int) int
+    v := r[0]
+    bit := (v ^ (v >> 1) ^ (v >> 3) ^ (v >> 12)) & 1
+    nv := (v >> 1) | (bit << 15)
+    r[0] = nv
+    (nv >> (16 - bits)) & ((1 << bits) - 1)
+
+# White noise of `w` x `h` (7.18.3.3), or zeros when the plane has no grain.
+fn grain_noise(mut r List[int], gauss List[int], w int, h int, on bool, shift int) List[int]
+    mut out := [0 for _ in 0..w * h]
+    if on
+        for i in 0..w * h
+            out[i] = round2(gauss[grain_rand(mut r, 11)], shift)
+    out
+
+# ScalingLut of one plane (7.18.3.4) from its (value, scaling) points.
+fn grain_lut(points List[(int, int)]) List[int]
+    mut lut := [0 for _ in 0..256]
+    n := points.len()
+    if n == 0
+        return lut
+    for x in 0..points[0].0
+        lut[x] = points[0].1
+    for i in 0..n - 1
+        dy := points[i + 1].1 - points[i].1
+        dx := points[i + 1].0 - points[i].0
+        delta := dy * ((65536 + (dx >> 1)) / dx)
+        for x in 0..dx
+            lut[points[i].0 + x] = points[i].1 + ((x * delta + 32768) >> 16)
+    for x in points[n - 1].0..256
+        lut[x] = points[n - 1].1
+    lut
+
+# scale_lut (7.18.3.5).
+fn grain_scale(lut List[int], index int, bd int) int
+    shift := bd - 8
+    x := index >> shift
+    if bd == 8 or x == 255
+        return lut[x]
+    rem := index - (x << shift)
+    lut[x] + round2((lut[x + 1] - lut[x]) * rem, shift)
+
+# The film grain synthesis process (7.18.3), applied to the output picture `p`.
+fn add_grain(mut p Picture, g av1.Grain, matrix int)
+    bd := p.bit_depth
+    w := p.width
+    h := p.height
+    sub_x := p.sub_x
+    sub_y := p.sub_y
+    nplanes := p.planes.len()
+    gmin := 0 - (128 << (bd - 8))
+    gmax := (256 << (bd - 8)) - 1 - (128 << (bd - 8))
+    gauss := av1tab.gaussian_sequence()
+    shift := 12 - bd + g.scale_shift
+    ny := g.y_points.len()
+    # 7.18.3.3: luma grain, 82 x 73, then its auto-regressive filter.
+    mut r := [g.seed]
+    mut luma := grain_noise(mut r, gauss, 82, 73, ny > 0, shift)
+    lag := g.ar_lag
+    if ny > 0
+        for y in 3..73
+            for x in 3..79
+                mut s := 0
+                mut pos := 0
+                for dr in (0 - lag)..1
+                    for dc in (0 - lag)..(lag + 1)
+                        if dr == 0 and dc == 0
+                            break
+                        s += luma[(y + dr) * 82 + x + dc] * g.ar_y[pos]
+                        pos += 1
+                luma[y * 82 + x] = clip3(gmin, gmax, luma[y * 82 + x] + round2(s, g.ar_shift))
+    cw := if sub_x == 1 then 44 else 82
+    ch := if sub_y == 1 then 38 else 73
+    mut cb := List[int]()
+    mut cr := List[int]()
+    cb_on := g.cb_points.len() > 0 or g.chroma_from_luma
+    cr_on := g.cr_points.len() > 0 or g.chroma_from_luma
+    if nplanes > 1
+        r[0] = g.seed ^ 0xb524
+        cb = grain_noise(mut r, gauss, cw, ch, cb_on, shift)
+        r[0] = g.seed ^ 0x49d8
+        cr = grain_noise(mut r, gauss, cw, ch, cr_on, shift)
+        for y in 3..ch
+            for x in 3..cw - 3
+                mut s0 := 0
+                mut s1 := 0
+                mut pos := 0
+                for dr in (0 - lag)..1
+                    for dc in (0 - lag)..(lag + 1)
+                        # With no luma grain there is no luma coefficient, and `pos` is past the end.
+                        last := dr == 0 and dc == 0
+                        c0 := if cb_on and not (last and ny == 0) then g.ar_cb[pos] else 0
+                        c1 := if cr_on and not (last and ny == 0) then g.ar_cr[pos] else 0
+                        if last
+                            if ny > 0
+                                mut l := 0
+                                lx := ((x - 3) << sub_x) + 3
+                                ly := ((y - 3) << sub_y) + 3
+                                for i in 0..sub_y + 1
+                                    for j in 0..sub_x + 1
+                                        l += luma[(ly + i) * 82 + lx + j]
+                                l = round2(l, sub_x + sub_y)
+                                s0 += l * c0
+                                s1 += l * c1
+                            break
+                        s0 += cb[(y + dr) * cw + x + dc] * c0
+                        s1 += cr[(y + dr) * cw + x + dc] * c1
+                        pos += 1
+                cb[y * cw + x] = clip3(gmin, gmax, cb[y * cw + x] + round2(s0, g.ar_shift))
+                cr[y * cw + x] = clip3(gmin, gmax, cr[y * cw + x] + round2(s1, g.ar_shift))
+    # 7.18.3.4.
+    lut_y := grain_lut(g.y_points)
+    lut_cb := if g.chroma_from_luma then lut_y else grain_lut(g.cb_points)
+    lut_cr := if g.chroma_from_luma then lut_y else grain_lut(g.cr_points)
+    # 7.18.3.5: noise stripes of 34 luma rows, one per 32 rows, then the noise image.
+    stripes := (h + 1) / 2 / 16 + 1
+    mut noise := List[List[int]]()
+    for pl in 0..nplanes
+        psx := if pl > 0 then sub_x else 0
+        psy := if pl > 0 then sub_y else 0
+        sw := ((w + psx) >> psx) + 34
+        sh := 34 >> psy
+        noise.push([0 for _ in 0..stripes * sh * sw])
+    mut num := 0
+    mut y := 0
+    while y < (h + 1) / 2
+        r[0] = g.seed ^ (((num * 37 + 178) & 255) << 8) ^ ((num * 173 + 105) & 255)
+        mut x := 0
+        while x < (w + 1) / 2
+            rnd := grain_rand(mut r, 8)
+            ox := rnd >> 4
+            oy := rnd & 15
+            for pl in 0..nplanes
+                psx := if pl > 0 then sub_x else 0
+                psy := if pl > 0 then sub_y else 0
+                sw := ((w + psx) >> psx) + 34
+                sh := 34 >> psy
+                pox := if psx == 1 then 6 + ox else 9 + ox * 2
+                poy := if psy == 1 then 6 + oy else 9 + oy * 2
+                src := if pl == 0 then luma elif pl == 1 then cb else cr
+                srcw := if pl == 0 then 82 else cw
+                base := num * sh * sw
+                for i in 0..sh
+                    for j in 0..(34 >> psx)
+                        mut v := src[(poy + i) * srcw + pox + j]
+                        if psx == 0
+                            at := base + i * sw + x * 2 + j
+                            if j < 2 and g.overlap and x > 0
+                                old := noise[pl][at]
+                                v = if j == 0 then old * 27 + v * 17 else old * 17 + v * 27
+                                v = clip3(gmin, gmax, round2(v, 5))
+                            noise[pl][at] = v
+                        else
+                            at := base + i * sw + x + j
+                            if j == 0 and g.overlap and x > 0
+                                v = clip3(gmin, gmax, round2(noise[pl][at] * 23 + v * 22, 5))
+                            noise[pl][at] = v
+            x += 16
+        num += 1
+        y += 16
+    # The noise image, blending the stripes vertically.
+    mut img := List[List[int]]()
+    for pl in 0..nplanes
+        psx := if pl > 0 then sub_x else 0
+        psy := if pl > 0 then sub_y else 0
+        sw := ((w + psx) >> psx) + 34
+        sh := 34 >> psy
+        pw := (w + psx) >> psx
+        ph := (h + psy) >> psy
+        mut out := [0 for _ in 0..pw * ph]
+        for yy in 0..ph
+            n := yy >> (5 - psy)
+            i := yy - (n << (5 - psy))
+            for xx in 0..pw
+                mut v := noise[pl][n * sh * sw + i * sw + xx]
+                if psy == 0
+                    if i < 2 and n > 0 and g.overlap
+                        old := noise[pl][(n - 1) * sh * sw + (i + 32) * sw + xx]
+                        v = if i == 0 then old * 27 + v * 17 else old * 17 + v * 27
+                        v = clip3(gmin, gmax, round2(v, 5))
+                elif i < 1 and n > 0 and g.overlap
+                    old := noise[pl][(n - 1) * sh * sw + (i + 16) * sw + xx]
+                    v = clip3(gmin, gmax, round2(old * 23 + v * 22, 5))
+                out[yy * pw + xx] = v
+        img.push(out)
+    # Blending the noise with the picture.
+    mut min_v := 0
+    mut max_l := (256 << (bd - 8)) - 1
+    mut max_c := max_l
+    if g.clip_restricted
+        min_v = 16 << (bd - 8)
+        max_l = 235 << (bd - 8)
+        max_c = if matrix == 0 then max_l else 240 << (bd - 8)
+    pix_max := (1 << bd) - 1
+    if nplanes > 1
+        cpw := (w + sub_x) >> sub_x
+        cph := (h + sub_y) >> sub_y
+        for yy in 0..cph
+            for xx in 0..cpw
+                lx := xx << sub_x
+                ly := yy << sub_y
+                lnx := min(lx + 1, w - 1)
+                mut avg := p.planes[0][ly * w + lx]
+                if sub_x == 1
+                    avg = round2(avg + p.planes[0][ly * w + lnx], 1)
+                at := yy * cpw + xx
+                if cb_on
+                    orig := p.planes[1][at]
+                    mut merged := avg
+                    if not g.chroma_from_luma
+                        comb := avg * (g.cb_luma_mult - 128) + orig * (g.cb_mult - 128)
+                        merged = clip3(0, pix_max, (comb >> 6) + ((g.cb_offset - 256) << (bd - 8)))
+                    nz := round2(grain_scale(lut_cb, merged, bd) * img[1][at], g.scaling_shift)
+                    p.planes[1][at] = clip3(min_v, max_c, orig + nz)
+                if cr_on
+                    orig := p.planes[2][at]
+                    mut merged := avg
+                    if not g.chroma_from_luma
+                        comb := avg * (g.cr_luma_mult - 128) + orig * (g.cr_mult - 128)
+                        merged = clip3(0, pix_max, (comb >> 6) + ((g.cr_offset - 256) << (bd - 8)))
+                    nz := round2(grain_scale(lut_cr, merged, bd) * img[2][at], g.scaling_shift)
+                    p.planes[2][at] = clip3(min_v, max_c, orig + nz)
+    if ny > 0
+        for i in 0..w * h
+            orig := p.planes[0][i]
+            nz := round2(grain_scale(lut_y, orig, bd) * img[0][i], g.scaling_shift)
+            p.planes[0][i] = clip3(min_v, max_l, orig + nz)
+
+# ---- superres (7.16) ----
+
+# The upscaling process (7.16): `self.cur` (the deblocked frame) and `cdef` (the deringed one)
+# widened from FrameWidth to UpscaledWidth, in a new layout that `self.off` and `self.stride`
+# then describe. Returns the upscaled `cdef`.
+fn Dec.superres(mut self, cdef List[int]) List[int]
+    lw := (self.f.upscaled_width + 7) / 8 * 8 + 64
+    rows := if self.planes > 1 then self.off[1]
+        / self.stride[0] else self.cur.len()
+        / self.stride[0]
+    mut off := [0, 0, 0]
+    mut stride := [lw, 0, 0]
+    mut total := lw * rows
+    if self.planes == 3
+        cw := lw >> self.sub_x
+        ch := rows >> self.sub_y
+        off[1] = total
+        off[2] = total + cw * ch
+        stride[1] = cw
+        stride[2] = cw
+        total += 2 * cw * ch
+    mut up_cur := zeros(total)
+    mut up_cdef := zeros(total)
+    filt := av1tab.upscale_filter()
+    pix_max := (1 << self.bit_depth) - 1
+    for p in 0..self.planes
+        sx := if p > 0 then self.sub_x else 0
+        sy := if p > 0 then self.sub_y else 0
+        down_w := round2(self.f.width, sx)
+        up_w := round2(self.f.upscaled_width, sx)
+        ph := round2(self.f.height, sy)
+        step := ((down_w << 14) + up_w / 2) / up_w
+        err := up_w * step - (down_w << 14)
+        # `/` truncates toward zero, as the specification's does.
+        mut init := (0 - ((up_w - down_w) << 13) + up_w / 2) / up_w + (1 << 7) - err / 2
+        init = init & ((1 << 14) - 1)
+        max_x := (self.f.mi_cols >> sx) * 4 - 1
+        for y in 0..ph
+            src_row := self.off[p] + y * self.stride[p]
+            dst_row := off[p] + y * stride[p]
+            for x in 0..up_w
+                src_x := 0 - (1 << 14) + init + x * step
+                px := src_x >> 14
+                sub := (src_x & ((1 << 14) - 1)) >> 8
+                mut a := 0
+                mut b := 0
+                for k in 0..8
+                    sxk := clip3(0, max_x, px + k - 3)
+                    tap := filt[sub * 8 + k]
+                    a += self.cur[src_row + sxk] * tap
+                    b += cdef[src_row + sxk] * tap
+                up_cur[dst_row + x] = clip3(0, pix_max, round2(a, 7))
+                up_cdef[dst_row + x] = clip3(0, pix_max, round2(b, 7))
+    self.cur = up_cur
+    self.off = off
+    self.stride = stride
+    up_cdef
