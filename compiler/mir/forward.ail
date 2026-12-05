@@ -60,6 +60,8 @@ struct FwOpts
     check bool
     alias bool
     loop bool
+    ## native.fwd.5: `AIL_OPT_OFF=fwdcidx`.
+    cidx bool
 
 ## What `remember` asks of the instruction, besides a value to reuse.
 FW_NONE := -1
@@ -89,6 +91,7 @@ pub fn forward_loads(f0 Func) Func
         check: not opt_off("fwdcheck"),
         alias: not opt_off("fwdalias"),
         loop: not opt_off("fwdloop"),
+        cidx: not opt_off("fwdcidx"),
     )
     defs := defs_of(f)
     # Each loop header with one preheader: its loop.
@@ -223,10 +226,10 @@ fn remember(f Func, defs List[Def], i Inst, o FwOpts, mut k Known, mut repl List
         clear(mut k, false)
         return FW_NONE
     if i.op == "set" or i.op == "stx"
-        fw_forget_elems(f, defs, o, mut k, args[0])
-        k.raw = Map[str, int]()
         op := if i.op == "set" then "get" else "ldx"
         sk := fw_elem_key(f, defs, op, [args[0], args[1]], i)
+        fw_forget_elems(f, defs, o, mut k, args[0], sk)
+        k.raw = Map[str, int]()
         k.elem[sk] = args[2]
         k.elem_base[sk] = args[0]
         if i.op == "set"
@@ -346,14 +349,36 @@ fn look(f Func, i Inst, key str, mut seen Map[str, int]) int
 
 ## An element store to the list or base `x`: forget the elements of every list
 ## not known to be another list (native.fwd.4).
-fn fw_forget_elems(f Func, defs List[Def], o FwOpts, mut k Known, x int)
+## A store keyed `sk` at a constant index keeps the same list's elements at
+## other constant indexes (native.fwd.5): `s[3] -= a` leaves `s[4]` known.
+fn fw_forget_elems(f Func, defs List[Def], o FwOpts, mut k Known, x int, sk str)
     mut kept := Map[str, int]()
-    if o.alias
-        for key in k.elem.keys()
+    at := fw_const_elem(f, defs, sk)
+    for key in k.elem.keys()
+        if o.alias
             if base := k.elem_base.get(key)
                 if alias_apart(f, defs, x, base)
                     kept[key] = k.elem[key]
+                    continue
+        if at.list != "" and o.cidx
+            other := fw_const_elem(f, defs, key)
+            if other.list == at.list and other.index != at.index
+                kept[key] = k.elem[key]
     k.elem = kept
+
+## The list and constant index of an element key `elem|LIST|INDEX`; `list`
+## is "" for any other key or an index that isn't a constant.
+struct FwAt
+    list str
+    index int
+
+fn fw_const_elem(f Func, defs List[Def], key str) FwAt
+    parts := key.split("|")
+    if parts.len() != 3 or parts[0] != "elem"
+        return FwAt(list: "", index: 0)
+    v := parts[2].to_int() else return FwAt(list: "", index: 0)
+    c := const_of(f, defs, v) else return FwAt(list: "", index: 0)
+    FwAt(list: parts[1], index: c)
 
 ## What is known at the header of `lp`: what its preheader ended with (`start`),
 ## less what any instruction of the loop may write (native.fwd.4). Checks that
@@ -370,7 +395,15 @@ fn fw_kill(f Func, defs List[Def], i Inst, o FwOpts, mut k Known)
     if i.op == "lstore"
         clear(mut k, false)
     elif i.op == "set" or i.op == "stx"
-        fw_forget_elems(f, defs, o, mut k, i.arg(0))
+        op := if i.op == "set" then "get" else "ldx"
+        fw_forget_elems(
+            f,
+            defs,
+            o,
+            mut k,
+            i.arg(0),
+            fw_elem_key(f, defs, op, [i.arg(0), i.arg(1)], i),
+        )
         k.raw = Map[str, int]()
     elif i.op == "store"
         if fw_object(f.vals[i.arg(0)])
