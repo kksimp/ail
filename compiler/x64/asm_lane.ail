@@ -437,6 +437,37 @@ pub fn Asm.vpdpwssds(mut self, l int, dst int, a int, b int)
 pub fn Asm.vpdpwssds_m(mut self, l int, dst int, a int, m Mem)
     self.vint_rm(l, 2, 83, dst, a, m)
 
+## `vpdpwssd dst, a, b`, or in the `_a2` kernels (`novnni`, no VNNI) `vpmaddwd a, a, b` and `vpaddd dst, dst, a`: the same
+## doublewords, since both add the two products of a lane and the accumulator modulo 2^32. `a` is lost in the second form,
+## so the caller passes a register it no longer needs.
+pub fn Asm.dpwssd_k(mut self, l int, dst int, a int, b int)
+    if self.novnni
+        self.vpmaddwd(l, a, a, b)
+        self.vpaddd(l, dst, dst, a)
+    else
+        self.vpdpwssd(l, dst, a, b)
+
+## `vpdpbusd dst, a, m` (the bytes of `a` unsigned, those at `m` signed), or in the `_a2` kernels (`novnni`) `vpmaddubsw tmp,
+## a, m`, `vpmaddwd tmp, tmp, ones` (`ones` 16 words of 1) and `vpaddd dst, dst, tmp`. `vpmaddubsw` saturates a pair's sum
+## to 16 bits, so the forms agree only where every pair `a0 * m0 + a1 * m1` is within -32768 to 32767: the caller's bytes
+## of `a` are below 128 (4-bit and 6-bit weights, the constant 32). `tmp` may be `a` when `a` is not needed after.
+pub fn Asm.dpbusd_k(mut self, l int, dst int, a int, m Mem, tmp int, ones Mem)
+    if self.novnni
+        self.vpmaddubsw_m(l, tmp, a, m)
+        self.vpmaddwd_m(l, tmp, tmp, ones)
+        self.vpaddd(l, dst, dst, tmp)
+    else
+        self.vpdpbusd_m(l, dst, a, m)
+
+## `dpbusd_k` with the signed bytes in register `b`.
+pub fn Asm.dpbusd_kr(mut self, l int, dst int, a int, b int, tmp int, ones Mem)
+    if self.novnni
+        self.vpmaddubsw(l, tmp, a, b)
+        self.vpmaddwd_m(l, tmp, tmp, ones)
+        self.vpaddd(l, dst, dst, tmp)
+    else
+        self.vpdpbusd(l, dst, a, b)
+
 pub fn Asm.vpermd(mut self, dst int, a int, b int)
     self.vint_rr(1, 2, 54, dst, a, b)
 
