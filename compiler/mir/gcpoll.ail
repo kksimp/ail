@@ -41,18 +41,78 @@ SHORT_LOOP := 4096
 
 ## Put a stop point at the end of each block that jumps back to a loop's
 ## header, before its jump, so the header stays the compare and branch the
-## code generators rotate.
+## code generators rotate. A loop whose header tests something else but
+## that leaves within `SHORT_LOOP` turns by a counter tested on every turn
+## (`while cand >= 0 and chain < 32`) gets none either.
 fn gc_poll_loops(mut f Func)
     defs := defs_of(f)
+    dom := dominators(f)
     mut done := Set[int]()
     for lp in find_loops(f)
         if c := counted_multi(f, defs, lp)
             if n := const_of(f, defs, c.bound)
                 if n <= SHORT_LOOP
                     continue
+        elif short_exit(f, defs, dom, lp)
+            continue
         for b in lp.latches
             if not done.contains(b)
                 done.add(b)
                 mut park := inst(-1, "call", [])
                 park.name = GC_POLL
                 f.blocks[b].insts.push(park)
+
+## The value block `b` passes to parameter `k` of `header`, when it only jumps there.
+fn latch_arg(f Func, b int, header int, k int) int?
+    t := f.blocks[b].term
+    if t.kind != "jump" or t.targets[0] != header or k >= t.args[0].len()
+        return none
+    t.args[0][k]
+
+## Whether a block on every turn's path (it dominates every latch) leaves
+## the loop unless `p < n`, for a constant `n` of at most `SHORT_LOOP` and a
+## header parameter `p` that starts at a constant from 0 and that every latch
+## passes as `p + 1`.
+fn short_exit(f Func, defs List[Def], dom Doms, lp LoopInfo) bool
+    if lp.pre < 0
+        return false
+    h := f.blocks[lp.header]
+    for b in lp.blocks
+        t := f.blocks[b].term
+        if t.kind != "branch" or not lp.member[t.targets[0]] or lp.member[t.targets[1]]
+            continue
+        mut every := true
+        for l in lp.latches
+            if not dom.has(l, b)
+                every = false
+        if not every
+            continue
+        cmp := inst_of(f, defs, t.cond) else continue
+        if cmp.op != "lt"
+            continue
+        p := cmp.arg(0)
+        mut k := -1
+        for j in 0..h.params.len()
+            if h.params[j] == p
+                k = j
+        if k < 0
+            continue
+        mut steps := true
+        for l in lp.latches
+            nx := latch_arg(f, l, lp.header, k) else -1
+            if nx < 0
+                steps = false
+                break
+            if d := inst_of(f, defs, nx)
+                if d.op != "add" or d.arg(0) != p or const_of(f, defs, d.arg(1)) != 1
+                    steps = false
+            else
+                steps = false
+        if not steps
+            continue
+        if n := const_of(f, defs, cmp.arg(1))
+            start := latch_arg(f, lp.pre, lp.header, k) else -1
+            if s0 := const_of(f, defs, start)
+                if s0 >= 0 and n <= SHORT_LOOP
+                    return true
+    false
