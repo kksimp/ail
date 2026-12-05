@@ -32,6 +32,8 @@ for path in sys.argv[1:]:
         planes = [(w, h)]
     elif "444" in pix:
         planes = [(w, h)] * 3
+    elif "422" in pix:
+        planes = [(w, h)] + [((w + 1) // 2, h)] * 2
     else:
         planes = [(w, h)] + [((w + 1) // 2, (h + 1) // 2)] * 2
     parts = []
