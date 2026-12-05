@@ -19,11 +19,11 @@ fixrun  18 items
 fmt  72 items
 help  14 items
 load  186 items
-mir  1398 items
+mir  1403 items
 msl  55 items
 obj  69 items
 pkg  58 items
-ptx  63 items
+ptx  70 items
 scaffold  9 items
 spirv  16 items
 std.args  40 items

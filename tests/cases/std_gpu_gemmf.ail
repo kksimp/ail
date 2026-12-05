@@ -2,7 +2,7 @@
 ## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
 ## groups of 32 and 64, a bias, the small-batch product of 1 to 8 tokens, the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
 ## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
-## where there is no Metal it stops there.
+## where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
 use std.gpu
 use std.gpu.quant
 
@@ -39,7 +39,8 @@ fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu gemmf ok")
         return
-    if dev.spirv()
+    # MSL kernels with SIMD-group operations and matrices: Metal, and Vulkan with 32- or 64-lane subgroups (std.gpu.61)
+    if not dev.msl_simd()
         print("gpu gemmf ok")
         return
     for shape in SHAPES

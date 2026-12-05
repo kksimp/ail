@@ -128,14 +128,15 @@ fn Lower.fresh_unwrap(mut self, w int, elem Ty) Val
 fn Lower.stored(mut self, e ast.Expr, v Val) Val
     some(Val(id: copy_if_place(e, v), ty: v.ty))
 
-## Trap with the runtime's message when `r` is 0 (`lock` on a held mutex).
+## Trap with the runtime's message when `r` is 0 (`lock` on a held mutex,
+## or a poisoned one, conc.share.6).
 fn Lower.mutex_lock_check(mut self, r int, pos ast.Pos)
     found := new_block()
     cont := new_block()
     branch(op("eq", [r, konst(0, Ty.Int)], Ty.Bool), found, [], cont, [])
     seal(found)
     cur = found
-    tensor_trap_if(call("rt.chan_fault", [], Ty.Int), "conc.share.5", pos)
+    tensor_trap_if(call("rt.chan_fault", [], Ty.Int), "conc.share.6", pos)
     jump(cont, [])
     seal(cont)
     cur = cont
@@ -162,7 +163,7 @@ fn Lower.lower_sync_method(mut self, r Val, name str, npos ast.Pos, args List[as
         return unsupported(npos, "`.{name}()` on `TaskGroup`")
     elem := mutex_elem(r.ty) else return unsupported(npos, "`.{name}()` on `{r.ty.name()}`")
     if name == "get" and args.len() == 0
-        return self.fresh_unwrap(call("rt.mutex_get", [r.id], Ty.Opt(elem)), elem)
+        return self.mutex_get(r, elem, npos)
     if name == "lock" and args.len() == 0
         w := call("rt.mutex_lock", [r.id], Ty.Opt(elem))
         self.mutex_lock_check(w, npos)
@@ -176,10 +177,135 @@ fn Lower.lower_sync_method(mut self, r Val, name str, npos ast.Pos, args List[as
             call("rt.mutex_set", [r.id, w.id], Ty.Unit)
             return Val(id: -1, ty: Ty.Unit)
         if name == "swap"
-            return self.fresh_unwrap(call("rt.mutex_swap", [r.id, w.id], Ty.Opt(elem)), elem)
+            old := call("rt.mutex_swap", [r.id, w.id], Ty.Opt(elem))
+            self.mutex_lock_check(old, npos)
+            return self.fresh_unwrap(old, elem)
         tensor_trap_if(call("rt.mutex_unlock", [r.id, w.id], Ty.Int), "conc.share.5", npos)
         return Val(id: -1, ty: Ty.Unit)
     unsupported(npos, "`.{name}()` on `{r.ty.name()}`")
+
+## `m.get()`. A `with` block changes the value in place (ADR 1515), so a
+## value that needs a copy is copied while the mutex is held; a poisoned
+## mutex traps (conc.share.6). A read-only call through it (`mutex_read_call`)
+## reads the value in place and lets the mutex go after the call.
+fn Lower.mutex_get(mut self, r Val, elem Ty, npos ast.Pos) Val
+    raw := tk.raw_get != "" and tk.raw_get == "{npos.line}:{npos.col}"
+    if not raw and not needs_copy(elem)
+        w := call("rt.mutex_get", [r.id], Ty.Opt(elem))
+        self.mutex_lock_check(w, npos)
+        return unwrap(Val(id: w, ty: Ty.Opt(elem)))
+    h := call("rt.mutex_hold", [r.id], Ty.Int)
+    self.mutex_lock_check(h, npos)
+    w := call("rt.mutex_val", [r.id], Ty.Opt(elem))
+    if raw
+        tk.raw_get = ""
+        tk.raw_m = r.id
+        tk.raw_h = h
+        return unwrap(Val(id: w, ty: Ty.Opt(elem)))
+    x := self.fresh_unwrap(w, elem)
+    call("rt.mutex_drop", [r.id, h], Ty.Unit)
+    x
+
+## `m.get().get(k)`, `m.get().contains(k)`, `m.get().len()` and the other
+## calls of `mutex_read_name` read the value `m` holds in place, under its
+## lock, instead of copying all of it (#2275, ADR 1515). The result is copied
+## before the lock goes when it could alias the value. The arguments must be
+## `calm` (no call, no early exit), since they run while the lock is held.
+fn Lower.mutex_read_call(
+    mut self,
+    recv ast.Expr,
+    name str,
+    npos ast.Pos,
+    args List[ast.Arg],
+    want Ty?,
+) Val?
+    if tk.raw_get != "" or not mutex_read_name(name)
+        return none
+    p := zero_arg_get(recv) else return none
+    for a in args
+        if a.mutable or a.label != none or not calm(a.value)
+            return none
+    tk.raw_get = "{p.line}:{p.col}"
+    tk.raw_h = -1
+    got := self.lower_method(recv, name, npos, args, want)
+    tk.raw_get = ""
+    v := got else return none
+    if tk.raw_h < 0
+        return v
+    out := self.own_result(v)
+    call("rt.mutex_drop", [tk.raw_m, tk.raw_h], Ty.Unit)
+    tk.raw_h = -1
+    out
+
+## Whether `x.get(k) else ...` is such a read (`lower_or_else` then lowers
+## it as a read and its `else` after the lock is let go).
+fn mutex_read_get(e ast.Expr) bool
+    match e
+        Method(recv, name, _, args) => name == "get"
+            and zero_arg_get(recv) != none
+            and args.len() == 1
+            and calm(args[0].value)
+        _ => false
+
+## An argument that can run while a mutex is held: no call that could take
+## the same mutex, and no `?`, `else` or `match` that could leave early.
+@allow("expr.match.3") fn calm(e ast.Expr) bool
+    match e
+        Int | Float | Bool | Str | Char | Name => true
+        Member(r, _, _) => calm(r)
+        Unary(_, x, _) => calm(x)
+        Binary(_, l, r, _) => calm(l) and calm(r)
+        Index(r, i, _) => calm(r) and calm(i)
+        Interp(parts, _) => [q for q in parts if not calm_part(q)].len() == 0
+        _ => false
+
+fn calm_part(q ast.InterpPart) bool
+    match q
+        Lit(_) => true
+        Hole(v) => calm(v)
+        Fmt(v, _) => calm(v)
+
+## The caller's own copy of a value read in place: deep for a list, map,
+## set, struct or tuple, also inside an optional.
+fn Lower.own_result(mut self, v Val) Val
+    if needs_copy(v.ty)
+        return Val(id: copy_value(v), ty: v.ty)
+    inner := v.ty.opt_inner() else return v
+    if not needs_copy(inner)
+        return v
+    join := new_block()
+    r := new_value(v.ty, "")
+    blocks[join].params.push(r)
+    yes := new_block()
+    no := new_block()
+    branch(op("ne", [v.id, konst(0, Ty.Int)], Ty.Bool), yes, [], no, [])
+    seal(yes)
+    cur = yes
+    c := copy_value(Val(id: op("copy", [v.id], inner), ty: inner))
+    jump(join, [op("copy", [c], v.ty)])
+    seal(no)
+    cur = no
+    jump(join, [v.id])
+    seal(join)
+    cur = join
+    Val(id: r, ty: v.ty)
+
+## Where the name of `e` is written when `e` is a call `x.get()`.
+fn zero_arg_get(e ast.Expr) ast.Pos?
+    match e
+        Method(_, g, gpos, gargs) => if g == "get" and gargs.len() == 0 then gpos else none
+        _ => none
+
+## Calls that read their receiver and leave it as it is.
+fn mutex_read_name(name str) bool
+    name == "get"
+        or name == "contains"
+        or name == "len"
+        or name == "is_empty"
+        or name == "first"
+        or name == "last"
+        or name == "keys"
+        or name == "values"
 
 ## The task record `g.add(...)` moves into a group: a `spawn` or a handle.
 fn Lower.group_member(mut self, e ast.Expr) int?
@@ -257,17 +383,20 @@ fn Lower.group_results(mut self, g int, e Ty) Val
     self.count_close(c)
     Val(id: out, ty: t)
 
-## `with m as mut x` (conc.share.6): `x` is a copy of the value while the
-## block holds the lock; the value of `x` goes back when the block ends.
+## `with m as mut x` (conc.share.6, ADR 1515): `x` is the value itself while
+## the block holds the lock; the value of `x` is stored when the block ends.
 fn Lower.lower_with(mut self, mex ast.Expr, var str, body List[ast.Stmt], pos ast.Pos)
     mv := lower_value(mex, none) else return
     m := deref(mv)
     elem := mutex_elem(m.ty) else
         problem(pos, "`with` of a `{m.ty.name()}`")
         return
-    w := call("rt.mutex_lock", [m.id], Ty.Opt(elem))
+    # In place (ADR 1515): a trap inside the block poisons `m`, and this is the
+    # message every later use traps with (conc.share.6).
+    msg := str_value("a task trapped inside the `with` block at {path}:{pos.line} and left this mutex's value half-written; `m.set(v)` gives it a known value again")
+    w := call("rt.mutex_with", [m.id, msg], Ty.Opt(elem))
     self.mutex_lock_check(w, pos)
-    x := self.fresh_unwrap(w, elem)
+    x := unwrap(Val(id: w, ty: Ty.Opt(elem)))
     scopes.push(Map[str, str]())
     declare(var, elem, x.id)
     key := lookup(var) else
