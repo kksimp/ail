@@ -1736,6 +1736,26 @@ resolve. A package that has a dependency (`dep NAME path DIR`) isn't staged
 yet: the dependency's own imports resolve against the wrong root, and its tests
 are reported as not in the native subset yet. *(ADR 0679)*
 
+**native.thread.1** — A join that only compares a parameter with a constant is skipped by edges that pass a constant.
+Such a block (one comparison of one of its parameters with a constant, then a branch on it) is bypassed on each
+`jump` whose argument for that parameter is a constant: the jump goes to the target the comparison picks, with that
+target's arguments. An edge is redirected only if every value the block defines stays dominated by it; a loop header
+is left alone. Results and traps are unchanged. `AIL_OPT_OFF=threadconst` turns it off. *(ADR 1520)*
+
+```ail rules=native.thread.1
+fn hit(b float) float
+    if b < 0.0
+        return -1.0
+    b.sqrt()
+
+fn main()
+    mut n := 0
+    for i in 0..9
+        if hit(i.to_float() - 4.0) > 0.0
+            n += 1
+    print(n)
+```
+
 ## Checked examples for the native rules
 
 Each block runs `ail test` or `ail build` with the options on its fence. The rules below have no observable output the harness can check (a Windows image, the cache, a backend fault, a package staging run), so their blocks are `norun`: checked, not run (native.build.2, native.build.4, native.build.5, native.test.5).
