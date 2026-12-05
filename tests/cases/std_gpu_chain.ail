@@ -1,14 +1,14 @@
 ## std.gpu.7: jobs chained in one `run_all` (one command buffer, one encoder) each see what the ones before wrote: 40
 ## increments of one buffer in one batch give 40. std.gpu.50: the same 40 split over `run_chunks` (a command buffer a chunk)
-## give 40 more. Prints `gpu chain ok` on every host: where there is no Metal it stops there.
+## give 40 more. Prints `gpu chain ok` on every host: where the MSL kernels don't run (std.gpu.61) it stops there.
 use std.gpu
 
 fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu chain ok")
         return
-    # Metal only: a Vulkan device (Linux, Windows) stops here too
-    if dev.spirv()
+    # MSL kernels: Metal, and Vulkan through their SPIR-V translation (std.gpu.61); elsewhere it stops here
+    if not dev.msl()
         print("gpu chain ok")
         return
     src := "#include <metal_stdlib>\nusing namespace metal;\nkernel void bump(device int* a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{ a[i] = a[i] + 1; }"
