@@ -568,3 +568,32 @@ types over `int` would both put methods on `int`.
 
 **Recommendation:** A after 0.2, when an app needs it; B until then.
 **Decision needed from:** AI (delegated, ADR 0076).
+
+## OQ-145 — Adaptive element width for `List[int]` (binarytrees, 2026-12-05)
+
+`List[int]` stores 8 bytes per element. A program that keeps node indexes in `List[int]`
+moves twice the bytes of C code that keeps them in `int` (4 bytes). binarytrees (depth 18,
+cachegrind with a 32 KiB L1 and an 8 MiB last level): AIL has 2.2x C's L1 data misses and
+5x its last-level misses. On a large-cache cloud Xeon AIL runs at 0.80x C (depth 18:
+`List[int]` 0.208 s, `List[i32]` 0.221 s, C `int` 0.261 s, C `int64_t` 0.270 s); on ail-linux,
+with a smaller cache, it is 1.04x C. The C twin stays as a C programmer writes it.
+
+The compiler cannot narrow statically: the stored values are `xs.len()` results, and no
+bound below 2^31 holds for a list's length.
+
+- **A. Adaptive width.** Every `List[int]` starts 4 bytes wide and widens (one copy) on the
+  first stored value outside `i32`, as V8's element kinds do. Pro: tight lists with no source
+  change. Con: a width test on every load and store of every `List[int]`, including code that
+  never benefits, unless analysis proves a list stays narrow or wide; every runtime list
+  helper, `ref`, slice and FFI view learns two layouts; core representation, hard to undo.
+- **B. Narrow types in source.** `List[i32]` already stores 4 bytes; the quick reference
+  says to use it for large index arrays. Pro: no runtime cost, the width is visible where
+  the list is declared. Con: casts at each use (`.to_i32()`, `.to_int()`); programs that
+  don't know the idiom pay the footprint.
+- **C. B plus a hint.** `ail check` (or `ail perf`) suggests `List[i32]` for a large
+  `List[int]` whose stores are all known small. Pro: guides programs and models to B. Con:
+  the evidence is usually dynamic, so the hint is rare.
+
+**Recommendation:** B now (done with this entry); C if models keep writing `List[int]` for
+index arrays; A only with a measurement showing the width test is free on common code.
+**Decision needed from:** Kaleb (core representation, a cost users cannot opt out of).
