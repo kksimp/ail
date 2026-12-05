@@ -1,6 +1,6 @@
 ## std.gpu.45-48, 51: a decode token and a prefill batch on the device (`upload_qmat`, `upload_f32`, `open_decoder`, `step`, `read_logits`) on a
 ## one-layer model, and with its stacked matrices as parts (`upload_qmat_parts_at`, std.gpu.54). Prints `gpu token ok`
-## on every host: where there is no Metal it stops there. The bits against the CPU are checked by
+## on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there. The bits against the CPU are checked by
 ## `tools/gpu/layer/run.sh decoder` (std.gpu.49).
 use std.gpu
 use std.gpu.quant
@@ -25,8 +25,8 @@ fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu token ok")
         return
-    # Metal only: a Vulkan device (Linux, Windows) stops here too
-    if dev.spirv()
+    # MSL kernels with SIMD-group operations: Metal, and Vulkan with 32- or 64-lane subgroups (std.gpu.61); elsewhere it stops here
+    if not dev.msl_simd()
         print("gpu token ok")
         return
     cfg := token.TokenCfg(
@@ -379,14 +379,15 @@ fn main() ! gpu.GpuError
                 t3 >= 0 and t3 < 100 and worst3 <= 0.01 * big + 0.000001,
                 "the split attention is within the float mode's error at {p}: {worst3} of {big}",
             )
-    # std.gpu.50: a prepared buffer runs when committed
-    pj := quant.gemv_u4f_job_sized(pf3, pw, px, psc, pbi, pres, pout, 8, 1, 32, 32, 0, true, 8, 64)
-    pp := dev.prepare([[pj]], 0)?
-    dev.commit_prepared(pp)
-    dev.wait_prepared(pp, gpu.ENC_SPIN)?
-    assert(pout.read_f32(8) == [65.0 for _i in 0..8], "a prepared buffer runs its jobs")
-    pns := dev.prepared_ns(pp)
-    assert(pns >= 0 and pns < 1000000000, "a prepared buffer's device time is under a second")
+    # std.gpu.50: a prepared buffer runs when committed (Metal only)
+    if not dev.spirv()
+        pj := quant.gemv_u4f_job_sized(pf3, pw, px, psc, pbi, pres, pout, 8, 1, 32, 32, 0, true, 8, 64)
+        pp := dev.prepare([[pj]], 0)?
+        dev.commit_prepared(pp)
+        dev.wait_prepared(pp, gpu.ENC_SPIN)?
+        assert(pout.read_f32(8) == [65.0 for _i in 0..8], "a prepared buffer runs its jobs")
+        pns := dev.prepared_ns(pp)
+        assert(pns >= 0 and pns < 1000000000, "a prepared buffer's device time is under a second")
     # std.gpu.52: the stream form alone, every shape class: 8 rows of one group of 64, every weight 1, scale 1.0, x all 1 (half)
     hx := dev.upload(bytes.from_list([
         if i % 2 == 1 then 0x3C.to_u8() else 0.to_u8()

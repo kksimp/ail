@@ -1,0 +1,389 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The TLS 1.3 server handshake for QUIC (std.net.105-107, ADR 1505, RFC 9001
+## section 4): the handshake of tls_server.ail with no records. The program
+## feeds the CRYPTO frame bytes of each encryption level (0 Initial, 2
+## Handshake, 3 1-RTT) and takes the bytes to send at each level; the traffic
+## secrets of each level appear as the handshake makes them. The connection
+## state is a server's (TSS_*) on a socket object with no socket, hung off a
+## handle like a connection's, so `server_name` and `alpn` are the TLS
+## connection's. `TSS_QUIC` points at the QT_* block; tls_client.ail sends a
+## server's handshake messages here (`qt_out`), reports its keys here
+## (`qt_keys`) and never reads a record for it (`qt_of`).
+##
+## The client must send the quic_transport_parameters extension (57), offer
+## TLS 1.3, offer ALPN and send no legacy session id (RFC 9001 sections
+## 8.1-8.4); the server's EncryptedExtensions carries the program's transport
+## parameters. No session tickets are issued and early data is never
+## accepted. TLS 1.2 never applies.
+
+# The QT_* block: per level (0 to 3) the bytes to send (address, length,
+# capacity); per level the read and write secrets (addresses, or 0); how many
+# secrets each direction has had; the client's transport parameters and the
+# program's (`str` addresses); the alert of a failed handshake.
+QT_OUT := 0
+QT_SEC := 96
+QT_RN := 160
+QT_WN := 168
+QT_PEER := 176
+QT_OURS := 184
+QT_FAILED := 192
+QT_BYTES := 200
+
+# A socket object's kind for a QUIC handshake (NET_KIND), and the stand-in
+# for its descriptor, which no real descriptor equals.
+NET_QUIC := 4
+QT_NOFD := 1099511627776
+
+# What a step returns when it needs more CRYPTO bytes (tc_msg).
+QT_WAIT := -999999
+
+## The QT_* block of a TLS state, or 0 for any state that isn't QUIC's.
+fn qt_of(st int) int
+    if load64(st + TS_ROLE) != 1
+        return 0
+    load64(st + TSS_QUIC)
+
+## A handshake message the server writes (tc_write_record): kept for the
+## level the write keys are at. Nothing goes out at the 1-RTT level: no
+## session tickets for QUIC yet.
+fn qt_out(q int, p int, n int) int
+    level := if load64(q + QT_WN) == 0 then 0 else 1 + load64(q + QT_WN)
+    if level > 2
+        return 0
+    b := q + QT_OUT + 24 * level
+    len := load64(b + 8)
+    mut cap := load64(b + 16)
+    if len + n > cap
+        cap = (len + n) * 2 + 256
+        fresh := alloc_raw(cap, KIND_BYTES)
+        if len > 0
+            copy_bytes(fresh, load64(b), len)
+        store64(b, fresh)
+        store64(b + 16, cap)
+    copy_bytes(load64(b) + len, p, n)
+    store64(b + 8, len + n)
+    0
+
+## The traffic secret at `secret` became the keys of one direction
+## (tc_set_keys): kept as the next level's, Handshake then 1-RTT.
+fn qt_keys(q int, hl int, read bool, secret int)
+    nk := q + (if read then QT_RN else QT_WN)
+    count := load64(nk)
+    level := if count == 0 then 2 else 3
+    keep := alloc_raw(hl, KIND_BYTES)
+    copy_bytes(keep, secret, hl)
+    store64(q + QT_SEC + 16 * level + (if read then 0 else 8), keep)
+    store64(nk, count + 1)
+
+## `net.quic_tls(l, protocols, params)` (std.net.105): a handshake that
+## answers with the certificate set `l` has now, choosing among `protocols` by
+## ALPN, and sends `params` as the server's transport parameters; or 0.
+fn net_quic_tls(l int, protocols List[int], params str, at str) int
+    h := load64(l)
+    o0 := net_obj(h)
+    if o0 == 0
+        net_closed("listener", at)
+        return 0
+    addr := str_at(load64(o0 + NET_ADDR))
+    old := load64(o0 + NET_TLS_CFG)
+    if old == 0
+        return net_fail(addr, "bad_request", "this listener doesn't speak TLS", at)
+    alpn := tks_protocols(addr, protocols, at)
+    if alpn < 0
+        return 0
+    if alpn == 0
+        return net_fail(
+            addr,
+            "bad_request",
+            "QUIC needs at least one application protocol (RFC 9001 section 8.1)",
+            at,
+        )
+    pn := load64(str_addr(params))
+    if pn > 65000
+        return net_fail(
+            addr,
+            "bad_request",
+            "transport parameters are at most 65000 bytes, not {pn}",
+            at,
+        )
+    # The listener's set as it is now, with the QUIC protocols and no TLS 1.2.
+    set := obj_new(TKS_BYTES, 4)
+    for i in 0..TKS_BYTES / 8
+        store64(set + 8 * i, load64(old + 8 * i))
+    store64(set + TKS_ALPN, alpn)
+    store64(set + TKS_TLS12, 0)
+    store64(set + TKS_CERTMAX, load64(old + TKS_CERTMAX) + pn + 8)
+    q := obj_new(QT_BYTES, 4)
+    for i in 0..QT_BYTES / 8
+        store64(q + 8 * i, 0)
+    store64(q + QT_OURS, str_addr(params))
+    hh := net_add(QT_NOFD, NET_QUIC, "", addr)
+    o := net_obj(hh)
+    ts_attach(o, set)
+    store64(load64(o + NET_TLS) + TSS_QUIC, q)
+    net_wrap(hh)
+
+## The socket object of a QUIC handshake handle, or 0 after a failure.
+fn qt_obj(h int, at str) int
+    o := net_obj(h)
+    if o == 0
+        net_closed("QUIC handshake", at)
+        return 0
+    o
+
+## `q.feed(level, data)` (std.net.106): the client's CRYPTO bytes at `level`,
+## in order; the handshake goes as far as they allow. A failure is kind `tls`
+## and ends the handshake; `q.alert()` is then the TLS alert to close with.
+fn net_quic_feed(h int, level int, data str, at str)
+    o := qt_obj(h, at)
+    if o == 0
+        return
+    st := load64(o + NET_TLS)
+    q := load64(st + TSS_QUIC)
+    addr := str_at(load64(o + NET_ADDR))
+    if load64(q + QT_FAILED) != 0
+        net_fail(addr, "tls", "this QUIC handshake already failed", at)
+        return
+    stage := load64(st + TSS_STAGE)
+    want := if stage == TSS_DONE then 3 else (if stage == TSS_FINISH then 2 else 0)
+    p := str_addr(data)
+    n := load64(p)
+    if n == 0
+        return
+    if level != want
+        qt_fail(
+            o,
+            st,
+            q,
+            ts_fail(
+                st,
+                10,
+                "CRYPTO data at level {level} where level {want} belongs (unexpected_message)",
+            ),
+            at,
+        )
+        return
+    if stage == TSS_DONE
+        # Post-handshake messages (NewSessionTicket is the server's only): none
+        # from a client is valid here.
+        qt_fail(
+            o,
+            st,
+            q,
+            ts_fail(
+                st,
+                10,
+                "the client sent a handshake message after the handshake (unexpected_message)",
+            ),
+            at,
+        )
+        return
+    hs := load64(st + TS_HS)
+    have := load64(st + TS_HSN)
+    if have + n > TC_HS_MAX
+        qt_fail(o, st, q, ts_fail(st, 80, "the client sent too much handshake data"), at)
+        return
+    copy_bytes(hs + have, p + 16, n)
+    store64(st + TS_HSN, have + n)
+    while true
+        s := load64(st + TSS_STAGE)
+        if s == TSS_DONE
+            return
+        if s == TSS_HELLO or s == TSS_RETRY
+            m := qt_msg_len(st)
+            if m == 0
+                return
+            e0 := qt_hello_checks(st, q, hs, m)
+            if e0 != 0
+                qt_fail(o, st, q, e0, at)
+                return
+        r := ts_step(o)
+        if r == QT_WAIT
+            return
+        if r < 0
+            qt_fail(o, st, q, r, at)
+            return
+        if load64(st + TSS_STAGE) == TSS_FINISH and load64(st + TSS_PROTO) == 0
+            qt_fail(
+                o,
+                st,
+                q,
+                ts_fail(
+                    st,
+                    120,
+                    "the client agreed no application protocol (no_application_protocol)",
+                ),
+                at,
+            )
+            return
+        if load64(st + TS_HSN) == 0
+            return
+
+## The length of the whole handshake message at TS_HS, 0 until it is all there.
+fn qt_msg_len(st int) int
+    n := load64(st + TS_HSN)
+    if n < 4
+        return 0
+    len := tc_r24(load64(st + TS_HS) + 1)
+    if n < 4 + len then 0 else 4 + len
+
+## What QUIC asks of a ClientHello (RFC 9001 sections 8.1-8.4) on top of TLS:
+## 0, or an error. The client's transport parameters are kept.
+fn qt_hello_checks(st int, q int, hs int, m int) int
+    if load8(hs) != 1 or m < 42
+        return 0
+    p := hs + 4
+    n := m - 4
+    if load8(p + 34) != 0
+        return ts_fail(
+            st,
+            47,
+            "a QUIC client sent a legacy session id (RFC 9001 section 8.4; illegal_parameter)",
+        )
+    mut off := 35
+    off += 2 + tc_r16(p + off)
+    if off >= n
+        return 0
+    off += 1 + load8(p + off)
+    if off + 2 > n
+        return ts_fail(st, 109, "a QUIC client sent no extensions (missing_extension)")
+    end := off + 2 + tc_r16(p + off)
+    off += 2
+    mut params := -1
+    mut alpn := false
+    mut v13 := false
+    while off + 4 <= end and end <= n
+        ty := tc_r16(p + off)
+        dl := tc_r16(p + off + 2)
+        d := p + off + 4
+        if off + 4 + dl > end
+            return 0
+        if ty == 57
+            params = off + 4
+            store64(q + QT_PEER, str_addr(crypto_bytes_of(d, dl)))
+        if ty == 16
+            alpn = true
+        if ty == 43 and dl >= 1
+            vn := load8(d)
+            mut i := 0
+            while i + 1 < vn and i + 3 <= dl
+                if tc_r16(d + 1 + i) == 772
+                    v13 = true
+                i += 2
+        off += 4 + dl
+    if not v13
+        return ts_fail(st, 70, "a QUIC client must offer TLS 1.3 (protocol_version)")
+    if params < 0
+        return ts_fail(
+            st,
+            109,
+            "a QUIC client sent no quic_transport_parameters extension (missing_extension)",
+        )
+    if not alpn
+        return ts_fail(
+            st,
+            120,
+            "a QUIC client offered no application protocol (no_application_protocol)",
+        )
+    0
+
+## Record the failure `e` of the handshake on `o` as a NetError of kind `tls`.
+fn qt_fail(o int, st int, q int, e int, at str)
+    store64(q + QT_FAILED, 1)
+    if load64(st + TSS_ALERT) == 0
+        store64(st + TSS_ALERT, if e > TC_ERR then 80 else 10)
+    why := if e > TC_ERR then "the QUIC handshake failed ({e})" else str_at(load64(st + TS_MSG))
+    net_fail(str_at(load64(o + NET_ADDR)), "tls", why, at)
+
+## The server's EncryptedExtensions body gets the quic_transport_parameters
+## extension (tls_server.ail's `ts_flight`): the message's new length.
+fn qt_ee(st int, ee int, en int) int
+    q := qt_of(st)
+    if q == 0
+        return en
+    ours := load64(q + QT_OURS)
+    pn := load64(ours)
+    mut b := en
+    b = tc_w16(ee, b, 57)
+    b = tc_w16(ee, b, pn)
+    copy_bytes(ee + b, ours + 16, pn)
+    b += pn
+    tc_w16(ee, 2, b - 4)
+    tc_w16(ee, 4, b - 6)
+    b
+
+## Room the server's EncryptedExtensions needs for the transport parameters.
+fn qt_ee_room(st int) int
+    q := qt_of(st)
+    if q == 0 then 0 else load64(load64(q + QT_OURS)) + 8
+
+## `q.take(level)` (std.net.106): the CRYPTO bytes to send at `level` since the
+## last take, in order.
+fn net_quic_take(h int, level int) str
+    o := net_obj(h)
+    if o == 0 or level < 0 or level > 3
+        return crypto_bytes_of(0, 0)
+    q := load64(load64(o + NET_TLS) + TSS_QUIC)
+    b := q + QT_OUT + 24 * level
+    out := crypto_bytes_of(load64(b), load64(b + 8))
+    store64(b + 8, 0)
+    out
+
+## `q.secret(level, write)` (std.net.106): the traffic secret the client
+## writes with (`write` false) or the server writes with at `level` (2 or 3);
+## empty until the handshake has made it.
+fn net_quic_secret(h int, level int, write bool) str
+    o := net_obj(h)
+    if o == 0 or level < 0 or level > 3
+        return crypto_bytes_of(0, 0)
+    st := load64(o + NET_TLS)
+    q := load64(st + TSS_QUIC)
+    s := load64(q + QT_SEC + 16 * level + (if write then 8 else 0))
+    if s == 0
+        return crypto_bytes_of(0, 0)
+    crypto_bytes_of(s, load64(st + TS_HL))
+
+## `q.suite()` (std.net.106): the cipher suite chosen, "" before the
+## ClientHello.
+fn net_quic_suite(h int) str
+    o := net_obj(h)
+    if o == 0
+        return ""
+    match load64(load64(o + NET_TLS) + TS_SUITE)
+        4865 => "TLS_AES_128_GCM_SHA256"
+        4866 => "TLS_AES_256_GCM_SHA384"
+        4867 => "TLS_CHACHA20_POLY1305_SHA256"
+        _ => ""
+
+## `q.done()` (std.net.106): whether the client's Finished has verified.
+fn net_quic_done(h int) bool
+    o := net_obj(h)
+    o != 0 and load64(load64(o + NET_TLS) + TSS_STAGE) == TSS_DONE
+
+## `q.peer_params()` (std.net.106): the client's transport parameters, empty
+## before its ClientHello.
+fn net_quic_peer_params(h int) str
+    o := net_obj(h)
+    if o == 0
+        return crypto_bytes_of(0, 0)
+    pp := load64(load64(load64(o + NET_TLS) + TSS_QUIC) + QT_PEER)
+    if pp == 0 then crypto_bytes_of(0, 0) else str_at(pp)
+
+## `q.alert()` (std.net.106): the TLS alert of a failed handshake (QUIC's
+## error code is 0x100 plus it, RFC 9001 section 4.8), 0 otherwise.
+fn net_quic_alert(h int) int
+    o := net_obj(h)
+    if o == 0
+        return 0
+    st := load64(o + NET_TLS)
+    if load64(load64(st + TSS_QUIC) + QT_FAILED) == 0
+        return 0
+    load64(st + TSS_ALERT)
+
+## `q.close()` (std.net.106): forget the handshake. There is no socket.
+fn net_quic_close(h int)
+    o := net_obj(h)
+    if o != 0 and load64(o + NET_KIND) == NET_QUIC
+        store64(o + NET_FD, -1)

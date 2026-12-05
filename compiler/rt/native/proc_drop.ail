@@ -1,0 +1,186 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `proc.drop_privileges(user, group)` (std.proc.16): a server started as
+## root binds its ports, then runs on as an ordinary user. The user and group
+## are names or numbers; names come from /etc/passwd and /etc/group on Linux
+## and from the directory service on macOS. The supplementary groups become
+## the one group, then the group, then the user change, and the change is
+## checked: root can't be taken back. Linux changes the user of one thread at
+## a time, so the call traps when the program already runs more than one.
+
+## A decimal number in `s`, or -1.
+fn pd_number(s str) int
+    p := str_addr(s)
+    n := load64(p)
+    if n == 0 or n > 10
+        return -1
+    mut v := 0
+    for i in 0..n
+        c := load8(p + 16 + i)
+        if c < 48 or c > 57
+            return -1
+        v = v * 10 + c - 48
+    v
+
+## The line of the colon-separated `file` (/etc/passwd or /etc/group) whose
+## first field is `name` (or, with `by_id`, whose third field is `id`): its
+## third and fourth fields as `[id, gid]`, or `[]`.
+fn pd_lookup(file str, name str, by_id bool, id int) List[int]
+    text := os_fs_read_text(file)
+    if not os_ok()
+        return List[int]()
+    for line in text.split("\n")
+        f := line.split(":")
+        if f.len() >= 3
+            v := pd_number(f[2])
+            if v >= 0 and ((by_id and v == id) or (not by_id and f[0] == name))
+                g := if f.len() >= 4 then pd_number(f[3]) else -1
+                return [v, g]
+    List[int]()
+
+## macOS: `getpwnam` or `getgrnam` (`group`) of `name`: `[id, gid]`, or `[]`.
+fn pd_mac_lookup(name str, group bool) List[int]
+    c := proc_cstr(name)
+    if c == 0
+        return List[int]()
+    r := if group then import_call(
+        "_getgrnam",
+        c,
+        0,
+        0,
+        0,
+    ) else import_call("_getpwnam", c, 0, 0, 0)
+    if r == 0
+        return List[int]()
+    # struct passwd: pw_uid at 16, pw_gid at 20; struct group: gr_gid at 16.
+    id := load64(r + 16).bit_and(4294967295)
+    gid := if group then id else load64(r + 20).bit_and(4294967295)
+    [id, gid]
+
+## The user's `[uid, primary gid]` (the gid -1 when unknown), or `[]`.
+fn pd_user(user str) List[int]
+    n := pd_number(user)
+    if target() == 2
+        if n >= 0
+            r := import_call("_getpwuid", n, 0, 0, 0)
+            return if r == 0 then [n, -1] else [n, load64(r + 20).bit_and(4294967295)]
+        return pd_mac_lookup(user, false)
+    if n >= 0
+        found := pd_lookup("/etc/passwd", "", true, n)
+        return if found.len() == 0 then [n, -1] else found
+    pd_lookup("/etc/passwd", user, false, 0)
+
+## The group's gid, or -1.
+fn pd_group(group str) int
+    n := pd_number(group)
+    if n >= 0
+        return n
+    found := if target() == 2 then pd_mac_lookup(group, true) else pd_lookup(
+        "/etc/group",
+        group,
+        false,
+        0,
+    )
+    if found.len() == 0 then -1 else found[0]
+
+## The threads of this process (Linux), from /proc/self/status; 1 when it
+## can't tell.
+fn pd_threads() int
+    s := os_fs_read_text("/proc/self/status")
+    if not os_ok()
+        return 1
+    for line in s.split("\n")
+        if line.starts_with("Threads:")
+            p := str_addr(line)
+            v := pd_number(os_str_from(p + 24, load64(p) - 8).trim())
+            return if v > 0 then v else 1
+    1
+
+## getuid, geteuid, getgid (`which` 0, 1, 2).
+fn pd_id(which int) int
+    if target() == 2
+        r := if which == 0 then import_call("_getuid", 0, 0, 0, 0) elif which == 1 then import_call(
+            "_geteuid",
+            0,
+            0,
+            0,
+            0,
+        ) else import_call("_getgid", 0, 0, 0, 0)
+        return r.bit_and(4294967295)
+    x64 := [102, 107, 104]
+    a64 := [174, 175, 176]
+    syscall(os_pick(x64[which], a64[which], 0), 0, 0, 0, 0, 0, 0)
+
+## setgroups([gid]), setgid(gid), setuid(uid): 0, or the first failure's
+## negative `errno`.
+fn pd_switch(uid int, gid int) int
+    gs := alloc_raw(8, KIND_BYTES)
+    store64(gs, gid)
+    if target() == 2
+        if import_call("_setgroups", 1, gs, 0, 0) != 0
+            return -1
+        if import_call("_setgid", gid, 0, 0, 0) != 0
+            return -1
+        if import_call("_setuid", uid, 0, 0, 0) != 0
+            return -1
+        return 0
+    # Linux takes 32-bit gid_t entries.
+    store64(gs, gid.bit_and(4294967295))
+    r := syscall(os_pick(116, 159, 0), 1, gs, 0, 0, 0, 0)
+    if r < 0
+        return r
+    r2 := syscall(os_pick(106, 144, 0), gid, 0, 0, 0, 0, 0)
+    if r2 < 0
+        return r2
+    syscall(os_pick(105, 146, 0), uid, 0, 0, 0, 0, 0)
+
+## `proc.drop_privileges(user, group)`: run on as `user` and `group` ("" for
+## the user's own group); 0 after a failure with `proc.ProcError` (cmd: the
+## user): `not_found` for an unknown user or group, `permission` when the
+## process may not change to them, `other` on Windows.
+fn proc_drop_privileges(user str, group str, at str)
+    if target() == 3
+        proc_fail(user, "other", at)
+        return
+    found := pd_user(user)
+    if found.len() == 0
+        proc_fail(user, "not_found", at)
+        return
+    uid := found[0]
+    mut gid := found[1]
+    if load64(str_addr(group)) > 0
+        gid = pd_group(group)
+        if gid < 0
+            proc_fail(group, "not_found", at)
+            return
+    if gid < 0
+        proc_fail(user, "not_found", at)
+        return
+    if pd_id(0) == uid and pd_id(1) == uid and pd_id(2) == gid
+        return
+    if target() != 2
+        t := pd_threads()
+        if t > 1
+            os_usage_trap(
+                "std.proc.16",
+                "`proc.drop_privileges` runs before the program starts tasks or servers that run threads ({t} threads run now): Linux would change only one of them",
+            )
+    if pd_switch(uid, gid) != 0
+        proc_fail(user, "permission", at)
+        return
+    # Checked, not assumed: the ids are the new ones, and root is gone for good.
+    if pd_id(0) != uid or pd_id(1) != uid or pd_id(2) != gid
+        os_usage_trap("std.proc.16", "the user didn't change to {uid}:{gid}")
+    if uid != 0
+        back := if target() == 2 then import_call("_setuid", 0, 0, 0, 0) else syscall(
+            os_pick(105, 146, 0),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        if back == 0
+            os_usage_trap("std.proc.16", "the process could take root back after dropping it")
