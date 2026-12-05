@@ -1229,7 +1229,8 @@ fn P.primary(mut self) int
     # `metal::name`, `mem_flags::mem_device`, `precise::sqrt`: the last part names it
     while self.peek() == "::"
         self.at += 1
-        name = self.peek()
+        # `precise::divide` and `precise::sqrt` are correctly rounded on Metal; the name keeps the mark
+        name = if name == "precise" then "precise_{self.peek()}" else self.peek()
         self.at += 1
     if name == "true" or name == "false"
         return self.node(Node(k: E_NUM, s: name))
@@ -3296,7 +3297,24 @@ fn Lw.glsl1(mut self, inst int, args List[int]) Val
         ids.push(v.id)
     Val(id: self.ext(vs[0].ty, inst, ids), ty: vs[0].ty)
 
-fn Lw.builtin(mut self, name str, args List[int]) Val
+fn Lw.builtin(mut self, full str, args List[int]) Val
+    # `precise::divide` and `precise::sqrt`: correctly rounded in f32, as on Metal; other `precise::` names as plain ones
+    if full == "precise_divide" or full == "precise_sqrt"
+        vs := self.float_args(args)
+        t := vs[0].ty
+        if self.scalar_of(t) == self.f32()
+            return Val(
+                id: if full
+                    == "precise_sqrt" then self.fsqrt_exact(t, vs[0].id) else self.fdiv_exact(
+                        t,
+                        vs[0].id,
+                        vs[1].id,
+                    ),
+                ty: t,
+            )
+        if full == "precise_divide"
+            return Val(id: self.fop(136, t, [vs[0].id, vs[1].id]), ty: t)
+    name := if full.starts_with("precise_") then full.slice(8) else full
     if name.starts_with("make_filled_simdgroup_matrix:")
         t := self.t_mat(if name.ends_with(":half") then self.t_float(16) else self.f32())
         v := self.convert(self.expr(args[0]), self.tys[t].el)

@@ -979,9 +979,10 @@ SIMD-group sums, maxima, minima, shuffles and broadcasts over 32 lanes, and 8 x 
 16-bit storage where a kernel uses them. A kernel with SIMD-group operations needs subgroups of 32 or 64 lanes, required
 through `subgroupSizeControl` where the device offers it; elsewhere its pipeline fails with `std.gpu.61`. A kernel with
 barriers or SIMD-group operations runs whole threadgroups: a job's `n` must be a multiple of its `tg` (64 when `tg` is 0).
-In a source with `#pragma METAL fp contract(off)` (the f32 profile) f32 `/` and `sqrt` are correctly rounded and no
-multiply and add are fused, as on Metal; elsewhere division and `sqrt` are within the ULPs Vulkan allows, and `fma` need
-not be fused (Vulkan does not promise it). `dev.msl()` is true where translated kernels run and `dev.msl_simd()` where those with SIMD-group
+`precise::divide` and `precise::sqrt` are correctly rounded in f32, as Metal promises. In a source with `#pragma METAL fp
+contract(off)` (the f32 profile) no multiply and add are fused, and on Vulkan f32 `/` and `sqrt` are also correctly
+rounded there (Metal promises that only for the `precise::` forms); elsewhere division and `sqrt` are within the ULPs
+Vulkan allows, and `fma` need not be fused (Vulkan does not promise it). `dev.msl()` is true where translated kernels run and `dev.msl_simd()` where those with SIMD-group
 operations do; both are true on Metal and CUDA. On a CUDA device the SPIR-V goes on through `std.gpu.ptx` (std.gpu.58):
 the threadgroup is a block of `tg` threads, SIMD-group operations are warp shuffles, and `exp`, `log`, `pow`, `sin`, `cos`
 and `rsqrt` are the hardware's approximate forms (a half float computes them in `float`); a `double` given one of those
