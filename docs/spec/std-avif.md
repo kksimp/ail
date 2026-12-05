@@ -3,7 +3,7 @@
 Chapter key: `std`
 
 > **Status:** Drafted. Written in AIL in `std/image/avif.ail` (ADR 1408, ADR 1433) and tested by
-> `tests/cases/std_avif_info.ail` and `tests/cases/std_avif_decode.ail`.
+> `tests/cases/std_avif_info.ail`, `tests/cases/std_avif_decode.ail` and `tests/cases/std_avif_upright.ail`.
 
 What an AVIF file says about its picture, read from the HEIF container (ISO 14496-12 boxes, ISO 23008-12), and the picture
 itself as RGBA (`avif.decode`, through the AV1 intra decoder of `std.image.av1dec`). Every function is pure (`eff.infer.1`);
@@ -40,7 +40,8 @@ property is missing, or the size is not positive) and `why`. Nothing traps. *(AD
 **std.avif.6** — *(experimental, internal)* `av1.parse(data bytes) Stream ! Av1Error` reads a low-overhead AV1 stream (OBUs with
 size fields, as an AVIF item holds them) up to the first picture: the sequence header (`Seq`), the header of the first intra frame
 (`Frame`: a key frame or an intra-only frame, from a `frame` OBU or a frame header OBU) and where its tile group lies in `data`
-(`tile_off`, `tile_len`). Written from the AV1 specification (5.3 OBUs, 5.5 sequence header, 5.9 frame header). `Av1Error` has `kind`
+(`tile_off`, `tile_len`; `groups` lists every tile group OBU of the picture as `(offset, length)`, and `Frame.grain` holds the film
+grain parameters of 5.9.30). Written from the AV1 specification (5.3 OBUs, 5.5 sequence header, 5.9 frame header). `Av1Error` has `kind`
 (`Truncated`: the data ends inside an OBU or a header; `BadStream`: the forbidden bit is set, a frame comes before the sequence header,
 or there is no frame or tile data; `Unsupported`: an inter frame, `show_existing_frame`, a reserved profile) and `why`. It does not
 trap. It is the first part of the decoder of ADR 1433 and gives no pixels yet. The tests compare every header field with FFmpeg's
@@ -76,13 +77,19 @@ vector stack of 7.10.2, the transform split tree, the inter transform types, and
 being decoded), dequantisation with quantiser matrices and the
 inverse transforms (7.12, 7.13), then the loop filter (7.14), CDEF (7.15) and loop restoration (7.17: Wiener and
 self-guided, by stripes). `Picture` has `width`, `height`, `bit_depth`, `mono`, `sub_x`, `sub_y`, and `planes` (Y, then U
-and V unless monochrome), plane `i` being `pw[i]` by `ph[i]` samples, row-major: the decoded frame before film grain. Every tile must end as `exit_symbol` (8.2.4) requires: one bit then zeros,
-at most 14 bits of padding; `av1.Symbols.exit_ok()` checks it and a tile that fails is `BadStream`. `Unsupported`: film grain, superres, 4:2:2, a frame split over several tile group OBUs, a frame that loads saved probabilities.
+and V unless monochrome), plane `i` being `pw[i]` by `ph[i]` samples, row-major: the output frame, after superres upscaling
+(7.16, between CDEF and loop restoration) and film grain synthesis (7.18.3). Chroma may be 4:2:0, 4:2:2 or 4:4:4, and the tiles
+may be split over several tile group OBUs, in order. Every tile must end as `exit_symbol` (8.2.4) requires: one bit then zeros,
+at most 14 bits of padding; `av1.Symbols.exit_ok()` checks it and a tile that fails is `BadStream`. `Unsupported`: a frame that
+loads saved probabilities (it cannot be an intra frame).
 The tests compare every sample, by per-plane sums and hashes, with FFmpeg's dav1d and libaom decoders on 31 libaom streams:
 twelve encoded with the loop filters off (4:2:0, 4:4:4, monochrome, 10-bit, odd size, 2x2 tiles, lossless, quantiser
 matrices, 128x128 superblocks with delta q and delta lf, segmentation, low and high quantisers) and ten with them on (each
 filter alone, then all three across the same paths, and 128x128 superblocks that reach past the bottom of the frame) four with palette blocks (4:2:0, 10-bit, 4:4:4, monochrome) and five with intra block copy (4:2:0, 4:4:4, 10-bit,
-monochrome, 128x128 superblocks).
+monochrome, 128x128 superblocks); then four 4:2:2 (filters off and on, 10-bit, palette), seven with film grain (libaom's
+parameter sets for 4:2:0, 10-bit, 4:4:4, 10-bit 4:2:2, monochrome and chroma scaled from luma, and its denoiser's grain), one
+with two tile groups, and six with superres from aomenc (denominators 9 to 16, 4:2:2, 10-bit 4:4:4, monochrome, and one with
+loop restoration, film grain and two tile groups together).
 *(ADR 1433)*
 
 ```ail rules=std.avif.8
@@ -116,9 +123,12 @@ conversion, in single precision: each sample is normalised (limited range: Y fro
 224, scaled by the bit depth), 4:2:0 chroma is upsampled by the 9:3:3:1 bilinear filter (the neighbour toward the pixel, the
 sample itself at the picture's edges), the H.273 matrix applies (0 identity; 1 BT.709; 4 FCC; 5, 6, and the unspecified 2 and
 reserved 3, BT.601; 7 SMPTE 240M; 9 BT.2020 non-constant luminance), and each channel is clamped to [0, 1], scaled to 255 and
-rounded half up. Monochrome gives grey. `Unsupported`: matrix 8 (YCgCo) and 10 or more, item types other than `av01` and
-`grid`, construction method 2, and what `av1dec.decode` reports as unsupported (its other errors are `BadImage`). The transforms
-`irot`, `imir` and `clap` are not applied, as `jpeg.decode` leaves EXIF orientation alone. *(ADR 1433)*
+rounded half up. 4:2:2 chroma is upsampled across rows only, by 3:1. Matrix 8 (YCgCo, full range) follows H.273 equations 47 to 50,
+and matrix 12 (chromaticity-derived non-constant luminance) takes KR and KB from the colour primaries by equations 32 and 33, in
+single precision. Monochrome gives grey. `Unsupported`: YCgCo in limited range, matrices 10, 11 and 13 or more, item types other
+than `av01` and `grid`, construction method 2, and what `av1dec.decode` reports as unsupported (its other errors are `BadImage`).
+The transforms `irot`, `imir` and `clap` are not applied, as `jpeg.decode` leaves EXIF orientation alone; `decode_upright`
+(std.avif.13) applies them. *(ADR 1433)*
 
 **std.avif.11** — *(experimental)* Alpha is the auxiliary image linked to the primary item by an `auxl` reference whose `auxC`
 type names alpha, decoded the same way and the same size as the colour image. Its Y plane is the alpha channel: limited range is
@@ -131,13 +141,30 @@ channel is divided by alpha (in [0, 1], capped at 1) before rounding; zero alpha
 references in order, placed left to right and top to bottom and cut to the output size; the inputs are `av01` items of one
 size and format, and the columns and rows must cover the output with no input wholly outside it. The grid is assembled in YUV,
 then converted, so chroma upsampling crosses the joins. An alpha grid works the same way. The tests compare every pixel with
-libavif's own decoder (`avifdec`, built without libyuv) on 17 files written by Pillow, FFmpeg and `avifenc`: 4:2:0, odd size,
-4:4:4, limited range, monochrome, alpha, premultiplied alpha, 10 and 12 bits, BT.709, BT.2020, FCC, SMPTE 240M, the identity
-matrix, grids with and without alpha, and 10-bit alpha (`tools/avif/rgba_fixtures.sh`). *(ADR 1433)*
+libavif's own decoder (`avifdec`, built without libyuv) on 27 files written by Pillow, FFmpeg, `avifenc` and `aomenc`: 4:2:0, odd
+size, 4:4:4, limited range, monochrome, alpha, premultiplied alpha, 10 and 12 bits, BT.709, BT.2020, FCC, SMPTE 240M, the identity
+matrix, grids with and without alpha, 10-bit alpha, 4:2:2 (8 and 10 bits, and with alpha), film grain, YCgCo, matrix 12 with DCI-P3
+and BT.2020 primaries, and superres with two tile groups (`tools/avif/rgba_fixtures.sh`). *(ADR 1433)*
 
 ```ail tool=run,FILE expect=NotAvif rules=std.avif.10,std.avif.11,std.avif.12
 fn main()
     _ := avif.decode(b"not avif") else err
+        print(err.kind.name())
+        return
+```
+
+**std.avif.13** — *(experimental)* `decode_upright(data bytes) image.Image ! AvifError` is `decode` with the primary item's transforms
+applied as a viewer shows them: the clean aperture, then the rotation, then the mirror. A `clap` box (ISO 14496-12 12.1.4) crops to
+its width and height, centred on the picture's centre plus its signed offset; each value is a fraction, and a rectangle that is not
+whole pixels inside the picture is `BadImage`. `irot` turns the picture a quarter turn counterclockwise per step (0 to 3). `imir`
+mirrors it, top to bottom for axis 0 and left to right for axis 1, as libavif's and libheif's writers and readers do. The tests compare
+every pixel with libheif's `heif-convert`, which applies the transforms, on seven lossless 4:4:4 files from `avifenc` (each rotation,
+each mirror, a rotation with a mirror, a crop with a negative offset, and a crop with a rotation and a mirror;
+`tools/avif/rgba_fixtures.sh`, `tools/avif/upright_golden.py`). *(ADR 1433)*
+
+```ail tool=run,FILE expect=NotAvif rules=std.avif.13
+fn main()
+    _ := avif.decode_upright(b"not avif") else err
         print(err.kind.name())
         return
 ```

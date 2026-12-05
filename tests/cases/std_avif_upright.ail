@@ -1,0 +1,21 @@
+## std.avif.13: `avif.decode_upright` applies an AVIF file's clean aperture (clap), rotation (irot) and mirror
+## (imir). The files in tests/data/avif/ were written by libavif's avifenc, lossless; the expected output is
+## libheif's heif-convert on the same files, which applies the transforms, summed and hashed by
+## tools/avif/upright_golden.py, never by this code.
+use std.image.avif
+
+fn main()
+    for name in ["crop", "croprot", "mir0", "mir1", "rot1", "rot2", "rot3mir1"]
+        data := fs.read_bytes("tests/data/avif/{name}.avif") else b""
+        img := avif.decode_upright(data) else err
+            print("{name}: {err.kind.name()}: {err.why}")
+            continue
+        mut sums := [0, 0, 0, 0]
+        mut h := 0
+        mut i := 0
+        while i < img.pixels.len()
+            v := img.pixels[i].to_int()
+            sums[i % 4] += v
+            h = (h * 31 + v) % 2147483647
+            i += 1
+        print("{name} {img.width}x{img.height} | {sums[0]} {sums[1]} {sums[2]} {sums[3]} | {h}")
