@@ -1304,4 +1304,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1518](1518-self-recursion-three-levels.md) | Small self-recursive functions are unrolled up to three levels, within 480 instructions, and the remaining self calls get the callee's leaf test in front (amends 0890 pass 3) *(delegated)* | Accepted | 2026-12-05 |
 | [1519](1519-interpolation-builder-once.md) | An interpolation finds its text builder once; a lone `int` hole is `rt.fmt_int`, written two digits at a time *(delegated)* | Accepted | 2026-12-05 |
 | [1522](1522-branch-compare-at-branch.md) | A branch on an integer comparison that would not fuse recomputes it at the end of its block (native.branch.1) *(delegated)* | Accepted | 2026-12-05 |
+| [1525](1525-list-int-width.md) | `List[int]` stays 8 bytes: no run-time adaptive width; sized lists are the fast opt-in; compile-time narrowing where proven (resolves OQ-145) | Accepted | 2026-12-05 |
 | [1481](1481-small-struct-fields-in-place.md) | A small struct field is stored in its parent struct's slots (mem.layout.6) *(delegated)* | Accepted | 2026-12-03 |
