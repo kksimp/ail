@@ -12,6 +12,7 @@ use std.mem
 use std.env
 use std.gpu.ptx
 use std.gpu.msl
+use std.time
 
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "ail:rt" fn gpu_vec_sync() int
@@ -4685,6 +4686,10 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuModuleLoadDataEx(
 extern c "libcuda.so.1|nvcuda.dll" fn cuModuleGetFunction(out int, m int, name int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuModuleUnload(m int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuGetErrorName(err int, out int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventCreate(out int, flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventRecord(ev int, stream int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventElapsedTime(ms int, start int, end int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventDestroy_v2(ev int) i32
 
 extern c "libcuda.so.1|nvcuda.dll" fn cuLaunchKernel(
     f int,
@@ -4884,6 +4889,27 @@ pub fn cuda_ptx(kind str) str ! GpuError
     ptx.from_spirv(code) else e
         return GpuError(why: "{e}")
 
+## A CUDA event recorded on the default stream now (timing only).
+fn cu_event() int
+    unsafe
+        cell := vk_rec(1)
+        cuEventCreate(addr_int(cell), 0)
+        ev := cell.read()
+        mem.free(cell)
+        cuEventRecord(ev, 0)
+        ev
+
+## Milliseconds between two recorded CUDA events, after they completed (timing only).
+fn cu_event_ms(a int, b int) float
+    unsafe
+        cell := vk_rec(1)
+        cuEventElapsedTime(addr_int(cell), a, b)
+        bits := cell.read().bit_and(4294967295)
+        mem.free(cell)
+        mut xs := List[u8]()
+        xs.push_u32_le(bits)
+        bytes.from_list(xs).f32_le(0)
+
 ## Runs the jobs in order on the default stream and waits once.
 ## A pipeline of a kernel translated from MSL (std.gpu.61) on CUDA: its SPIR-V translated again, to PTX (std.gpu.58). The
 ## block's threads are the job's, and SIMD groups are warps. `msl` holds 4 plus the kernel's flags (1 grouped, 2 SIMD).
@@ -4940,6 +4966,11 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             live.push(j)
     if live.len() == 0
         return
+    # `AIL_GPU_CU_TIMING=1` prints how long the CPU took to launch the jobs and how long the device ran them (CUDA events
+    # around them), so launch-bound runs show; `2` adds each job's device time.
+    timing := (env.get("AIL_GPU_CU_TIMING") else "0").to_int() else 0
+    t0 := time.mono_ns()
+    mut evs := List[int]()
     # std.gpu.61: the argument blocks of the translated kernels, in one block of device memory copied once.
     mut arena_bytes := 0
     for j in live
@@ -4959,8 +4990,12 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             r := cuMemcpyHtoD_v2(arena, host, arena_bytes)
             if r != 0
                 return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
+        if timing > 0
+            evs.push(cu_event())
         mut at := 0
         for j in live
+            if timing > 1 and evs.len() > 0
+                evs.push(cu_event())
             if j.p.msl != 0
                 width := if j.tg > 0 then j.tg else 64
                 if j.p.msl.bit_and(1) != 0 and j.n % width != 0
@@ -5019,4 +5054,17 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             mem.free(args)
             mem.free(ptrs)
             cu_check(r, "cuLaunchKernel")?
+        if timing > 0
+            evs.push(cu_event())
+        t1 := time.mono_ns()
         cu_check(cuCtxSynchronize(), "the kernels")?
+        if timing > 0
+            t2 := time.mono_ns()
+            all := cu_event_ms(evs[0], evs[evs.len() - 1])
+            io.eprint("cuda run: {live.len()} jobs, launched in {(t1 - t0).to_float() / 1000000.0:.3} ms, device {all:.3} ms, wall {(t2 - t0).to_float() / 1000000.0:.3} ms")
+            if timing > 1
+                for i in 0..live.len()
+                    j := live[i]
+                    io.eprint("  job {i}: n {j.n} tg {j.tg} bufs {j.bufs.len()} device {1000.0 * cu_event_ms(evs[i + 1], evs[i + 2]):.1} us")
+            for e in evs
+                cuEventDestroy_v2(e)
