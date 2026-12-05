@@ -449,6 +449,7 @@ fn lower_unoptimized(
         l.declare_struct_fields(srcs[k].prog)
         l.declare_enums(srcs[k].prog)
         l.quiet_lazy(k, before)
+    l.inline_fields()
     for k in 0..srcs.len()
         l.enter_file(k)
         before := l.problems.len()
@@ -1255,7 +1256,8 @@ fn Lower.fallback_jump(mut self, x ast.Expr, t Ty, join int, pos ast.Pos)
     if v.id < 0
         self.problem(expr_pos(x), "this expression has no value")
         return
-    self.jump(join, [self.convert(v, t, pos)])
+    # A place fallback is copied, as the result is a value of its own (own.val.1, #2152).
+    self.jump(join, [self.convert(Val(id: self.copy_if_place(x, v), ty: v.ty), t, pos)])
 
 ## The receiver of `s.to_int()` when `e` is that call.
 fn str_to_int_recv(e ast.Expr) ast.Expr?
@@ -1359,7 +1361,7 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
-    if self.stolen(e)
+    if self.stolen(e) and not self.in_place_header(v.id)
         return v.id
     if is_branchy(e) and place_tail(e, true)
         if v.ty.is_coll()
@@ -1595,7 +1597,8 @@ fn Lower.lower_for(
             elem = e
             list = l.id
             copied = l.id != l0.id
-            if mutates(body, iter) and l.id == l0.id and not mutable and not self.fixed_place(iter)
+            shared := mutates(body, iter) or self.header_shared(l.id, body)
+            if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
                 list = self.copy_list(l)
                 copied = true
             lo = self.konst(0, Ty.Int)
@@ -1962,6 +1965,7 @@ fn Lower.lower_if(
         if bound != ""
             u := if failable then bval else unwrap(bval)
             self.declare(bound, u.ty, u.id)
+            self.note_bound_borrowed(bound, br.cond, failable)
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(br.body, value)
         self.scopes.pop()
