@@ -54,8 +54,12 @@ fn Lower.gen_const_init(mut self)
         return
     mut order := List[int]()
     mut state := [0 for _ in global_consts]
+    mut deps := List[List[int]]()
+    mut bodies := Map[str, Set[str]]()
     for k in 0..global_consts.len()
-        self.const_order(k, mut order, mut state)
+        deps.push(self.const_deps(k, mut bodies))
+    for k in 0..global_consts.len()
+        const_order(k, deps, mut order, mut state)
     # A build that may keep constants in a start-up image (lower_image.ail).
     if auto_par.contains(IMAGE_ON)
         self.image_consts(order)
@@ -75,59 +79,64 @@ fn Lower.gen_const_init(mut self)
     end_fn("init.consts", ast.Pos(line: 1, col: 1))
     enter_file(0)
 
-## Depth first: the computed constants `global_consts[k]` names, then it.
+## Depth first: the computed constants `global_consts[k]` reads, then it.
 ## A cycle is the checker's to report (mod.const.1); it is cut here.
-fn Lower.const_order(self, k int, mut order List[int], mut state List[int])
+fn const_order(k int, deps List[List[int]], mut order List[int], mut state List[int])
     if state[k] != 0
         return
     state[k] = 1
-    c := global_consts[k]
-    mut refs := List[str]()
-    names_in(c.decl.value, mut refs)
-    for n in refs
-        for j in 0..global_consts.len()
-            if global_consts[j].key == "{file_prefix[c.file]}{n}"
-                self.const_order(j, mut order, mut state)
+    for j in deps[k]
+        const_order(j, deps, mut order, mut state)
     state[k] = 2
     order.push(k)
 
-## The names an expression reads, roughly: enough to order constants.
-fn names_in(e ast.Expr, mut out List[str])
-    match e
-        Name(n, _) => out.push(n)
-        Unary(_, x, _) => names_in(x, mut out)
-        Binary(_, a, b, _) =>
-            names_in(a, mut out)
-            names_in(b, mut out)
-        Call(callee, args, _) =>
-            names_in(callee, mut out)
-            for a in args
-                names_in(a.value, mut out)
-        Method(recv, _, _, args) =>
-            names_in(recv, mut out)
-            for a in args
-                names_in(a.value, mut out)
-        Member(recv, _, _) => names_in(recv, mut out)
-        Index(recv, index, _) =>
-            names_in(recv, mut out)
-            names_in(index, mut out)
-        ListLit(items, _) =>
-            for x in items
-                names_in(x, mut out)
-        MapLit(entries, _) =>
-            for en in entries
-                names_in(en.key, mut out)
-                names_in(en.value, mut out)
-        SetLit(items, _) =>
-            for x in items
-                names_in(x, mut out)
-        Interp(parts, _) =>
-            for p in parts
-                match p
-                    Hole(x) => names_in(x, mut out)
-                    Fmt(x, _) => names_in(x, mut out)
-                    Lit => continue
-        _ => return
+## The computed constants `global_consts[k]` reads: those its value names, and
+## those named in the body of a function it calls, however deep, in any file
+## (mod.const.3: constants have no order; #2241). An imported module's name
+## stands for all of that module's constants. `bodies` keeps each function's
+## names, read once.
+fn Lower.const_deps(self, k int, mut bodies Map[str, Set[str]]) List[int]
+    c := global_consts[k]
+    mut want := Set[str]()
+    mut seen := Set[str]()
+    mut pending := List[str]()
+    mut first := Set[str]()
+    ast.expr_names(c.decl.value, mut first)
+    self.const_dep_names(first, c.file, mut want, mut seen, mut pending)
+    while fk := pending.pop()
+        f := fn_decl.get(fk) else continue
+        if not bodies.contains(fk)
+            mut ns := Set[str]()
+            for st in f.body else []
+                ast.stmt_names(st, mut ns)
+            bodies[fk] = ns
+        self.const_dep_names(bodies[fk], fn_file.get(fk) else 0, mut want, mut seen, mut pending)
+    mut out := List[int]()
+    for j in 0..global_consts.len()
+        g := global_consts[j]
+        if j != k and (want.contains(g.key) or want.contains("{file_prefix[g.file]}*"))
+            out.push(j)
+    out
+
+## Each name in `ns`, read in file `f`, into `want` (a constant's key, or `m.*`
+## for a module); a function of the file's module not yet `seen` onto `pending`.
+fn Lower.const_dep_names(
+    self,
+    ns Set[str],
+    f int,
+    mut want Set[str],
+    mut seen Set[str],
+    mut pending List[str],
+)
+    pre := file_prefix[f]
+    for n in ns
+        key := "{pre}{n}"
+        want.add(key)
+        if m := file_aliases[f].get(n)
+            want.add("{m}.*")
+        if fn_decl.contains(key) and not seen.contains(key)
+            seen.add(key)
+            pending.push(key)
 
 ## Call `init.enums` and `init.consts` at the start of `main`, as needed.
 fn Lower.call_inits(mut self)
