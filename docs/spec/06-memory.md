@@ -408,6 +408,15 @@ registers the routine's own code uses. A value held only in such a register of a
 parked at a loop's stop point, a lock wait or a task wait is therefore a root
 (`mem.gc.2`). *(ADR 1418, ADR 0599; kksimp/ail#1923)*
 
+**mem.gc.11** — A program that listens (`net.listen`, `http.run`) gets the low-pause
+collector, others the default one. `ail build --gc low-pause|default` and the `gc` key
+(`mod.pkg.13`) override it. Output does not change. *(ADR 1541)*
+
+```ail rules=mem.gc.11
+fn main()
+    print(1)                                  # 1: a batch program, the default collector
+```
+
 ## What a program may not rely on
 
 **mem.nospec.1** — The time of a collection is unspecified. A program MUST NOT

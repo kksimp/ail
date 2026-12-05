@@ -1,0 +1,29 @@
+## The `ail.pkg` key that chooses the collector (mod.pkg.13, mem.gc.11, ADR 1541): `gc low-pause` or
+## `gc default` on the root package's `package` line overrides the build's own choice. A dependency's
+## key is read and checked but chooses nothing: the program's owner picks its collector.
+use syntax
+
+## The two values of the key and of `ail build --gc` (mem.gc.11).
+pub GC_VALUES := ["low-pause", "default"]
+
+## The `gc` pair of a `package` line, checked (mod.pkg.13).
+fn gc_key(keys List[Pair], mut diags List[syntax.Diag]) str?
+    p := find_pair(keys, "gc") else return none
+    if not GC_VALUES.contains(p.value)
+        diags.push(diag(
+            "mod.pkg.13",
+            p.pos,
+            "`gc {p.value}` is not a collector",
+            "write `gc low-pause` for short pauses or `gc default` for the batch collector",
+        ))
+        return none
+    p.value
+
+## The collector a build of `file` (a `.ail` file or a package directory) uses when `flag`
+## (`ail build --gc`) is "": the root manifest's `gc` value, or "" to let the build choose (mem.gc.11).
+pub fn gc_choice(file str, flag str) str
+    if flag != ""
+        return flag
+    root := if file.ends_with(".ail") then path.dir(file) else file
+    src := fs.read_text(path.join(if root == "" then "." else root, "ail.pkg")) else return ""
+    parse(src).manifest.gc else ""
