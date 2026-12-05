@@ -1,6 +1,6 @@
 # 0301. Scoped mutex access: `with m as mut x`
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 1515](1515-mutex-in-place-poison.md) (in place, a trap poisons)
 - **Date:** 2026-10-20
 - **Decided by:** AI (delegated, ADR 0076; the designer delegated tonight's serious decisions on 2026-10-20)
 - **Topic:** 11 Concurrency
