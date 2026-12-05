@@ -1,0 +1,25 @@
+# A problem that cuts a function's lowering short must not leave its open task
+# group behind for the next function (#2260): `next_fn`'s early `return` once
+# ended `serve`'s group, naming a value `next_fn` doesn't have, and the compiler
+# trapped or reported invalid MIR. Only the two problems below are expected.
+struct Logs
+    files Map[str, Channel[str]] = {}
+
+fn work(n int)
+    print("{n}")
+
+fn serve(logs Logs) int
+    a := [1, 2, 3, 4, 5, 6, 7, 8]
+    b := a.len() * 3 + a[0] * a[1] + a[2] * a[3] + a[4] * a[5] + a[6] * a[7]
+    g := TaskGroup()
+    for p, ch in logs.files
+        g.add(spawn work(b))
+    next_fn(b)
+
+fn next_fn(n int) int
+    if n < 0
+        return 0
+    n + 1
+
+fn main()
+    print("{serve(Logs())}")
