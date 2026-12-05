@@ -12,6 +12,13 @@ use ast
 fn owns_fresh(e ast.Expr) bool
     match e
         Name | Index | Member | ListLit | MapLit | Call => true
+        # `f()?` passes on the call's own value (#2084).
+        Try(x, _, _) => is_plain_call(x)
+        _ => false
+
+fn is_plain_call(e ast.Expr) bool
+    match e
+        Call => true
         _ => false
 
 ## Whether `e` lies inside a stable binding: a parameter or local without
@@ -240,6 +247,33 @@ fn Lower.note_owned(mut self, name str, value ast.Expr)
     key := lookup(name) else return
     if owns_fresh(value)
         facts.owned.add("{fname}|{key}")
+
+## `name := value else other`: the local owns its object, as `bind_let`'s
+## does, when `value` makes one nobody else holds and the `else` either
+## leaves or gives a new value; its last use then moves (own.val.1, #2084).
+## A fallback or handler that may be a place is not copied, so it keeps the
+## copies.
+fn Lower.note_else_owned(mut self, name str, value ast.Expr, other ast.Else)
+    if not owns_fresh(value)
+        return
+    leaves := match other
+        Leave => true
+        Fallback(x) => fresh_fallback(x)
+        Handler => false
+    if not leaves
+        return
+    key := lookup(name) else return
+    ty := var_ty.get(key) else return
+    if is_uniq(ty)
+        return
+    facts.owned.add("{fname}|{key}")
+    facts.locals.add("{fname}|{key}")
+
+## Whether an `else` fallback makes a new value: a literal or a call.
+fn fresh_fallback(x ast.Expr) bool
+    match x
+        Int | Float | Bool | Char | Str | ListLit | MapLit | Call => true
+        _ => false
 
 ## An assignment of a value that isn't fresh ends the local's ownership.
 fn Lower.note_assigned(mut self, key str, value ast.Expr)
@@ -475,3 +509,18 @@ fn stmt_defers(s ast.Stmt) bool
     match s
         Defer => true
         _ => false
+
+## `if v := e`: unless `e` is a call that makes its value, `v` is the value
+## another holder keeps (a map entry from `get`, an optional local), so
+## returning or storing it copies (own.val.1, #2233).
+fn Lower.note_bound_borrowed(mut self, name str, cond ast.Cond, failable bool)
+    if failable
+        return
+    match cond
+        Bind(_, _, x) =>
+            key := lookup(name) else return
+            # A `unique` value moves out (`m.remove(k)`); nothing else holds it.
+            ty := var_ty.get(key) else return
+            if not is_plain_call(x) and not is_uniq(ty)
+                borrowed.add(key)
+        _ => return
