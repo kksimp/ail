@@ -72,7 +72,112 @@ pub fn unroll_self_upto(mut f Func, mut sites List[Site], limit int) bool
                     if i.op == "call" and i.name == f.name and i.dst >= 0
                         calls.add(i.dst)
         changed = unroll_round(mut f, body, mut calls, mut sites) or changed
+    if changed
+        peel_guards(mut f, body, mut sites)
     changed
+
+## The ops an entry test may copy into a caller: they read and compare, and
+## a check among them traps as it would in the callee (its frame is kept).
+fn peelable(op str) bool
+    match op
+        "const" | "get" | "len" | "data" | "ldx" | "bounds" => true
+        "lt" | "le" | "gt" | "ge" | "eq" | "ne" => true
+        _ => false
+
+## A marker for the call `guard_body` leaves in its copy: `peel_guards` gives
+## it back the call it stands for.
+PEEL_MARK := -424242
+
+## `body` cut to its entry test (ADR 1518): when the entry block reads and
+## compares only, and one side of its branch returns at once with no call,
+## the copy does the test, that side's return, and on the other side calls
+## the function. Inlined at a self call, the leaves of a recursion are then
+## reached with no call at all.
+fn guard_body(body Func) Func?
+    e := body.blocks[0]
+    if e.term.kind != "branch"
+        return none
+    for i in e.insts
+        if not peelable(i.op)
+            return none
+    mut leaf := -1
+    mut call := -1
+    for k in 0..2
+        t := e.term.targets[k]
+        tb := body.blocks[t]
+        if t != 0 and tb.params.len() == 0 and tb.term.kind == "return"
+            mut plain := true
+            for i in tb.insts
+                if not peelable(i.op)
+                    plain = false
+            if plain and leaf < 0
+                leaf = k
+    if leaf < 0
+        return none
+    for blk in body.blocks
+        for i in blk.insts
+            if i.op == "call" and i.name == body.name and call < 0
+                call = 0
+    if call < 0
+        return none
+    mut g := Func(
+        name: body.name,
+        params: body.params,
+        ret: body.ret,
+        blocks: [],
+        vals: body.vals,
+        names: body.names,
+    )
+    r := new_val(mut g, body.ret)
+    mut c := inst(r, "call", e.params)
+    c.name = body.name
+    c.imm = PEEL_MARK
+    mut targets := [2, 2]
+    targets[leaf] = 1
+    g.blocks.push(Block(params: e.params, insts: e.insts, term: Term(
+        kind: "branch",
+        cond: e.term.cond,
+        targets: targets,
+        args: [[], []],
+        value: -1,
+    )))
+    g.blocks.push(body.blocks[e.term.targets[leaf]])
+    g.blocks.push(Block(params: [], insts: [c], term: return_of(r)))
+    g
+
+## Each self call left after unrolling becomes the callee's entry test with
+## the call on the side that recurses (`guard_body`). The call keeps its own
+## position and frame, so a trap's stack is the same.
+fn peel_guards(mut f Func, body Func, mut sites List[Site])
+    if opt_off("peel")
+        return
+    g := guard_body(body) else return
+    mut done := Set[int]()
+    mut again := true
+    while again
+        again = false
+        for b in 0..f.blocks.len()
+            for at in 0..f.blocks[b].insts.len()
+                i := f.blocks[b].insts[at]
+                if i.op == "call"
+                    and i.name == f.name
+                    and i.imm != PEEL_MARK
+                    and not done.contains(i.dst)
+                    nb := f.blocks.len()
+                    inline_call(mut f, b, at, g, mut sites)
+                    for k in nb..f.blocks.len()
+                        for j in 0..f.blocks[k].insts.len()
+                            if f.blocks[k].insts[j].imm == PEEL_MARK
+                                and f.blocks[k].insts[j].op == "call"
+                                mut c := f.blocks[k].insts[j]
+                                c.imm = i.imm
+                                c.site = i.site
+                                f.blocks[k].insts[j] = c
+                                done.add(c.dst)
+                    again = true
+                    break
+            if again
+                break
 
 ## Inline `body` into each self call of `f` whose result is in `calls`.
 fn unroll_round(mut f Func, body Func, mut calls Set[int], mut sites List[Site]) bool

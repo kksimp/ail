@@ -1,4 +1,4 @@
-# 1518. Self-recursion unrolled up to three levels
+# 1518. Self-recursion unrolled up to three levels, leaf tests at the remaining calls
 
 - **Status:** Accepted
 - **Date:** 2026-12-05
@@ -21,6 +21,13 @@ MIR instructions. A function of `n` instructions and `c` self calls grows by `n 
 the first level is unchanged (any function pass 3 took before still gets it). Each level inlines the
 original body, so traps in a copy name every source frame as before.
 
+Unrolling never removes the calls at the bottom of the copies, and in a tree half of those reach a
+leaf. So each self call left over gets the callee's entry test in front of it, when the entry block
+only reads and compares (`get`, `len`, `bounds`, comparisons) and one side of its branch returns at
+once with no call: that side's value is used in place, and the call is made only on the other side.
+The test is copied as an inlined frame of the call, and the call keeps its own position, so a trap in
+the test or below the call prints the same stack. `AIL_OPT_OFF=peel` keeps the plain calls.
+
 ## Measurements
 
 Cloud x86-64 (Xeon 2.3 GHz), AIL_THREADS=1, depth 20, min of 11 interleaved runs:
@@ -28,7 +35,8 @@ Cloud x86-64 (Xeon 2.3 GHz), AIL_THREADS=1, depth 20, min of 11 interleaved runs
 | | wall s | instructions (depth 16) |
 |---|---:|---:|
 | main 5f23fc97 | 1.284 | 845 M |
-| this ADR | 1.075 | 751 M |
+| three levels | 1.075 | 751 M |
+| three levels and leaf tests | 1.067 (vs 1.098 for three levels in the same run) | 706 M (`check` 277 M to 232 M) |
 | gcc -O2 | 1.139 | 544 M |
 
 Two levels gave -3%, four levels the same as three with 25% more code; three is the knee. The other
@@ -38,7 +46,10 @@ perfbench programs run the same instructions (none has a small self-recursive ho
 
 - **Four or more levels.** No gain past three (751 M vs 737 M instructions, wall within noise) and the
   code doubles each level.
-- **Turning `1 + f(a) + f(b)` into an accumulator loop.** It reorders checked additions, so an overflow
-  could trap at another place; it needs its own proof that the sum can't overflow.
+- **Copying the leaf test of an entry block with effects** (`make` pushes before it tests `depth`).
+  The test would have to move before the pushes; left for a later change.
+- **Turning `1 + f(a) + f(b)` into an accumulator loop.** gcc -O3 on the C written like AIL's lowering
+  runs more instructions with the loop (298 M) than with deep inlining (190 M), and the loop reorders
+  checked additions, so an overflow could trap at another place.
 - **4-byte list elements where values fit.** Worth ~0.1 s on this program but changes `List[int]`'s
   layout for the runtime and collector; a design question, not an optimizer pass.

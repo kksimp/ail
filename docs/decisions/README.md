@@ -1280,4 +1280,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |
 | [1515](1515-mutex-in-place-poison.md) | `with` changes a mutex's value in place; a trap inside it poisons the mutex until `set` (amends conc.share.5, conc.share.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |
-| [1518](1518-self-recursion-three-levels.md) | Small self-recursive functions are unrolled up to three levels, within 480 instructions (amends 0890 pass 3) *(delegated)* | Accepted | 2026-12-05 |
+| [1518](1518-self-recursion-three-levels.md) | Small self-recursive functions are unrolled up to three levels, within 480 instructions, and the remaining self calls get the callee's leaf test in front (amends 0890 pass 3) *(delegated)* | Accepted | 2026-12-05 |
