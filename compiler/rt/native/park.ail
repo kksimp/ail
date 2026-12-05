@@ -224,15 +224,36 @@ fn park_poll(pf int, n int, ms int) int
         return PARK_NO
     due := if ms < 0 then 0 else time_mono_ns() + ms * 1000000
     ts := alloc(16, KIND_BYTES)
+    mut nap := 1
     while true
         r := park_poll_now(pf, n, ts)
         if r != 0 and r != -4
             return r
-        if due != 0 and time_mono_ns() >= due
+        now := time_mono_ns()
+        if due != 0 and now >= due
             return 0
-        if not park_now(w, due, 0, 0, pf, n)
+        if park_fds_taken(w, pf, n)
+            # Another task parked here waits on one of these descriptors (several
+            # `http.run` workers on one listener): sleep-park and poll again, 1 ms
+            # at first, doubling to 16 ms, instead of holding the worker.
+            mut wake := now + nap * 1000000
+            if due != 0 and due < wake
+                wake = due
+            if not park_now(w, wake, 0, 0, 0, 0)
+                return PARK_NO
+            if nap < 16
+                nap *= 2
+        elif not park_now(w, due, 0, 0, pf, n)
             return PARK_NO
     0
+
+## Whether a task parked on worker part `w` already waits on one of the `n` pollfds at `pf`.
+fn park_fds_taken(w int, pf int, n int) bool
+    for i in 0..n
+        fd := park_fd(pf, i)
+        if fd >= 0 and fd < load64(w + PW_NFDS) and load8(load64(w + PW_FDS) + fd) != 0
+            return true
+    false
 
 ## `park_poll` for one descriptor and its poll events; 1 when it is ready.
 fn park_poll_one(fd int, events int, ms int) int
