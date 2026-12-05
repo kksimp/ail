@@ -162,7 +162,11 @@ fn Lower.lower_sync_method(mut self, r Val, name str, npos ast.Pos, args List[as
         return unsupported(npos, "`.{name}()` on `TaskGroup`")
     elem := mutex_elem(r.ty) else return unsupported(npos, "`.{name}()` on `{r.ty.name()}`")
     if name == "get" and args.len() == 0
-        return self.fresh_unwrap(call("rt.mutex_get", [r.id], Ty.Opt(elem)), elem)
+        w := call("rt.mutex_get", [r.id], Ty.Opt(elem))
+        if tk.raw_get != "" and tk.raw_get == "{npos.line}:{npos.col}"
+            tk.raw_get = ""
+            return unwrap(Val(id: w, ty: Ty.Opt(elem)))
+        return self.fresh_unwrap(w, elem)
     if name == "lock" and args.len() == 0
         w := call("rt.mutex_lock", [r.id], Ty.Opt(elem))
         self.mutex_lock_check(w, npos)
@@ -180,6 +184,38 @@ fn Lower.lower_sync_method(mut self, r Val, name str, npos ast.Pos, args List[as
         tensor_trap_if(call("rt.mutex_unlock", [r.id, w.id], Ty.Int), "conc.share.5", npos)
         return Val(id: -1, ty: Ty.Unit)
     unsupported(npos, "`.{name}()` on `{r.ty.name()}`")
+
+## The receiver of a method call. In `m.get().get(k)`, `m.get().contains(k)`
+## or `m.get().len()` the call only reads, so it reads the value `m` holds
+## without the copy `get` makes: a stored value is never changed in place
+## (`set`, `swap`, `unlock` and the end of a `with` store another one), and a
+## result that could alias it is copied where it is kept, as for a variable
+## (conc.share.5, #2275).
+fn Lower.lower_recv(mut self, recv ast.Expr, name str) Val?
+    if not mutex_read_name(name)
+        return lower_value(recv, none)
+    p := zero_arg_get(recv) else return lower_value(recv, none)
+    tk.raw_get = "{p.line}:{p.col}"
+    v := lower_value(recv, none)
+    tk.raw_get = ""
+    v
+
+## Where the name of `e` is written when `e` is a call `x.get()`.
+fn zero_arg_get(e ast.Expr) ast.Pos?
+    match e
+        Method(_, g, gpos, gargs) => if g == "get" and gargs.len() == 0 then gpos else none
+        _ => none
+
+## Calls that read their receiver and leave it as it is.
+fn mutex_read_name(name str) bool
+    name == "get"
+        or name == "contains"
+        or name == "len"
+        or name == "is_empty"
+        or name == "first"
+        or name == "last"
+        or name == "keys"
+        or name == "values"
 
 ## The task record `g.add(...)` moves into a group: a `spawn` or a handle.
 fn Lower.group_member(mut self, e ast.Expr) int?
