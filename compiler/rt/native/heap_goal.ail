@@ -134,6 +134,16 @@ fn hg_begin()
 ## The next collection point after a sweep that left `live` bytes
 ## (`gc_thresh`). Also gives the pages the goal does not need back.
 fn hg_goal(live int) int
+    # A lazy sweep (ADR 1540) timed the pause when it ended; the goal is set
+    # once the sweep is done.
+    if hs(H_SWTIMED) == 0
+        hg_pause()
+    hset(H_SWTIMED, 0)
+    hg_goal_after(live)
+
+## The pause of the collection that ends now, counted for `gc.stats()` and for
+## the share of time spent collecting.
+fn hg_pause()
     now := hg_now()
     mut took := now - hs(HG_T0)
     mut span := now - hs(HG_TEND)
@@ -151,6 +161,13 @@ fn hg_goal(live int) int
     hset(HG_GC, gc)
     hset(HG_ALL, whole)
     hset(HG_TEND, now)
+
+## The goal after the pause `hg_pause` counted: the slack follows the share of
+## time spent collecting.
+fn hg_goal_after(live int) int
+    now := hg_now()
+    gc := hs(HG_GC)
+    whole := hs(HG_ALL)
     mut slack := hs(HG_SLACK)
     mut floor := hs(HG_FLOOR)
     # With threads the allocations are not counted, so a trial cannot be

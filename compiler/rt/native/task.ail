@@ -132,7 +132,10 @@ T_IDX := 264
 # and the limit it was given, for the message.
 T_BUDGET := 272
 T_LIMIT := 280
-T_SIZE := 288
+# The children in the `T_KIDS` list, and the count at which `kids_prune` next runs.
+T_KN := 288
+T_KMAX := 296
+T_SIZE := 304
 # The `T_ID` of a record that is not a task but a runner: it takes chunks of the group in
 # its first argument until none is left.
 PAR_RUNNER := 1073741826
@@ -325,6 +328,16 @@ fn task_new(id int) int
     parent := cur_task()
     if parent != 0
         store64(rec + T_PAR, parent)
+        # The list keeps only children a cancel can still reach: the finished ones go
+        # once it has doubled, so a long task that starts many (a loop's chunks, a
+        # server's connections) keeps none of them alive (conc.cancel.3).
+        nk := load64(parent + T_KN) + 1
+        if nk > load64(parent + T_KMAX)
+            kept := kids_prune(parent)
+            store64(parent + T_KN, kept + 1)
+            store64(parent + T_KMAX, 2 * kept + 64)
+        else
+            store64(parent + T_KN, nk)
         store64(rec + T_SIB, load64(parent + T_KIDS))
         # Publish the child, then look at the parent's cancel; `task_cancel`
         # sets the cancel, then walks the children. Both sides are
@@ -337,6 +350,36 @@ fn task_new(id int) int
         if atomic_load(parent + T_CANC) != 0
             atomic_store(rec + T_CANC, 1)
     rec
+
+## Take the finished children of `rec` off its `T_KIDS` list, with none of their own
+## left (a finished child's list is pruned first), and give how many stay. Only the
+## thread running `rec` adds to its list, and it calls this; a finished child adds to
+## its list no more. A `task_cancel` walking the list meanwhile still reaches every
+## child that stays: a child taken off keeps its `T_SIB`.
+fn kids_prune(rec int) int
+    mut kept := 0
+    mut last := 0
+    mut kid := load64(rec + T_KIDS)
+    while kid != 0
+        next := load64(kid + T_SIB)
+        mut gone := false
+        if atomic_load(kid + T_STATE) != 0
+            if load64(kid + T_KIDS) != 0
+                kids_prune(kid)
+            gone = load64(kid + T_KIDS) == 0
+        if not gone
+            if last == 0
+                atomic_store(rec + T_KIDS, kid)
+            else
+                atomic_store(last + T_SIB, kid)
+            last = kid
+            kept += 1
+        kid = next
+    if last == 0
+        atomic_store(rec + T_KIDS, 0)
+    else
+        atomic_store(last + T_SIB, 0)
+    kept
 
 ## Queue the task and make sure a worker will take it: wake an idle one, or
 ## start one while fewer than the target are running.
@@ -1665,6 +1708,9 @@ fn par_gather(grp int, word int, out List[int], size int)
         k := load64(q)
         copy_list(load64(p + 16) + size * n, load64(q + 16), size * k)
         store64(p, n + k)
+        # The chunk's list is garbage now: a record or group a sleeping worker still
+        # points at must not keep it alive.
+        store64(rec + T_ARGS + 8 * word, 0)
 
 # ---- atomics (ADR 0600) ----
 
