@@ -1271,7 +1271,6 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1492](1492-gpu-vector-put.md) | `gpu.Vec.put`: an offloaded comprehension writes a vector in place (std.gpu.57) *(delegated)* | Accepted | 2026-12-04 |
 | [1493](1493-gpu-offload-by-work.md) | GPU offload is decided by work (threads times the emitter's per-thread cost), not by thread count (amends std.gpu.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1497](1497-unicode-general-category.md) | `std.unicode` general category: `category(c)`, `is_letter`, `is_mark`, `is_number`, `is_punct`, `is_symbol` (`std.unicode.20-21`) *(delegated)* | Accepted | 2026-12-04 |
-| [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |
 | [1502](1502-io-redirect-stderr.md) | `io.redirect_stderr(path, append)`: standard error reopened on a log file (std.io.9) *(delegated)* | Accepted | 2026-12-04 |
 | [1504](1504-quic-crypto.md) | QUIC packet protection in `std.crypto`: explicit-nonce AEAD, header protection mask, HKDF with TLS labels (std.crypto.12-14) *(delegated)* | Accepted | 2026-12-04 |
 | [1513](1513-crlf-checkouts.md) | CRLF checkouts: `ail fmt` keeps a file's line endings (tool.fmt.1), golden comparisons read CRLF as LF (amends test.golden.3) *(delegated)* | Accepted | 2026-12-04 |
@@ -1279,3 +1278,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1506](1506-conn-local-address.md) | `Conn.local`: the local address of a connection (std.net.108) *(delegated)* | Accepted | 2026-12-04 |
 | [1508](1508-unix-domain-sockets.md) | Unix-domain sockets: `net.connect_unix`, `connect_unix_within`, `listen_unix` (std.net.109-110) *(delegated)* | Accepted | 2026-12-04 |
 | [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |
+| [1515](1515-mutex-in-place-poison.md) | `with` changes a mutex's value in place; a trap inside it poisons the mutex until `set` (amends conc.share.5, conc.share.6) *(delegated)* | Accepted | 2026-12-04 |
+| [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |

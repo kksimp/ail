@@ -3635,8 +3635,8 @@ fn vk_open() Device ! GpuError
         msl_bits := if api >= 4202496 then vk_msl_features(best, api, feat) else 0
         if wide
             feat.offset(21).write(w32(0, 1))
-        i16 := if msl_bits.bit_and(VK_MSL_I16) != 0 then 1 else 0
-        feat.offset(22).write(w32(if wide then 1 else 0, i16))
+        has_i16 := if msl_bits.bit_and(VK_MSL_I16) != 0 then 1 else 0
+        feat.offset(22).write(w32(if wide then 1 else 0, has_i16))
         if api >= 4202496
             feat.write(1000059000)
             dci.offset(1).write(addr_int(feat))
@@ -3710,10 +3710,10 @@ fn vk_msl_features(pd int, api int, feat *int) int
         on11 := vk_u32(addr_int(q11), 16) != 0
         on8 := vk_u32(addr_int(q12), 24) != 0
         f16 := vk_u32(addr_int(q12), 44) != 0
-        i8 := vk_u32(addr_int(q12), 48) != 0
+        has_i8 := vk_u32(addr_int(q12), 48) != 0
         ext := vk_u32(addr_int(q12), 152) != 0
         bda := vk_u32(addr_int(q12), 168) != 0
-        i16 := vk_u32(addr_int(q2), 16 + 4 * 41) != 0
+        has_i16 := vk_u32(addr_int(q2), 16 + 4 * 41) != 0
         sizes := has13 and vk_u32(addr_int(q13), 44) != 0
         full := has13 and vk_u32(addr_int(q13), 48) != 0
         e11 := vk_rec(8)
@@ -3737,10 +3737,10 @@ fn vk_msl_features(pd int, api int, feat *int) int
         if f16
             bits = bits.bit_or(VK_MSL_F16)
             e12.offset(5).write(w32(0, 1))
-        if i8
+        if has_i8
             bits = bits.bit_or(VK_MSL_I8)
             e12.offset(6).write(w32(1, 0))
-        if i16
+        if has_i16
             bits = bits.bit_or(VK_MSL_I16)
         if sizes
             bits = bits.bit_or(VK_MSL_SIZES)
@@ -4832,10 +4832,10 @@ fn Device.cu_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
 
 ## The device memory for `bytes` of argument blocks (std.gpu.61): one block a device, kept and grown to a power of two, with
 ## a host block of the same size to write them in. A command waits for its kernels, so the next one may reuse it.
-fn Device.cu_arena(self, bytes int) int ! GpuError
-    if bytes > self.libs.arena_cap
+fn Device.cu_arena(self, size int) int ! GpuError
+    if size > self.libs.arena_cap
         mut cap := 4096
-        while cap < bytes
+        while cap < size
             cap *= 2
         unsafe
             if self.libs.arena != 0

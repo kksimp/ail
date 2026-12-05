@@ -70,14 +70,15 @@ fn source() str
     ]
     lines.join("\n")
 
-## The f32 profile's exact forms: with `fp contract(off)`, `/` and `sqrt` are correctly rounded on every device.
+## `precise::divide` and `precise::sqrt` are correctly rounded in f32 on every host (Metal promises it; the translation
+## makes them so on Vulkan, std.gpu.61).
 fn exact_source() str
     lines := [
         "#include <metal_stdlib>",
         "using namespace metal;",
         "#pragma METAL fp contract(off)",
         "kernel void exact(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float2 *o [[buffer(2)]], uint i [[thread_position_in_grid]]) \{",
-        "    o[i] = float2(a[i] / b[i], precise::sqrt(a[i]));",
+        "    o[i] = float2(precise::divide(a[i], b[i]), precise::sqrt(a[i]));",
         "}",
     ]
     lines.join("\n")
@@ -193,7 +194,7 @@ fn main() ! gpu.GpuError
                     want += ((((r * 8 + k) * 5) % 9).to_float() - 4.0) * bv[c * 8 + k]
                 if cv[r * 8 + c] != 2.0 * want
                     bad += 1
-    # correctly rounded `/` and `sqrt`: f64 results rounded once more to f32 are the f32 ones
+    # correctly rounded `precise::divide` and `precise::sqrt`: f64 results rounded once more to f32 are the f32 ones
     ne := 4096
     av := [
         ((i * 2654435761 % 1000003).to_float() / 997.0 + 0.001).to_f32().to_float()

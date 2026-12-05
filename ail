@@ -386,7 +386,11 @@ if { [ -n "$help_route" ] || [ -n "$native_errors" ] || [ -n "$native_api" ] || 
     want_stage=2; [ -z "${AIL_USE_SEED:-}" ] || want_stage=1
     have_stage="$(cat "$root/.native/ail.stage" 2>/dev/null || true)"
     # AIL_NATIVE_FRESH=1 (the gate sets it after its first build): the caller says the sources have not changed, so skip the scan.
-    if [ ! -x "$native" ] || [ "$have_stage" != "$want_stage" ] || { [ "${AIL_NATIVE_FRESH:-}" != 1 ] && [ -n "$(find "$root/compiler" "$root/std" -name '*.ail' -newer "$native" 2>/dev/null | head -n 1)" ]; }; then
+    # A changed seed pin, or a seed newer than the CLI, always rebuilds: FRESH says nothing about the seed.
+    seed_moved=
+    if [ "$(cat "$root/.native/seed.tag" 2>/dev/null)" != "$(head -n 1 "$root/tools/release/SEED_TAG" 2>/dev/null)" ] ||
+        { [ -e "$root/.native/seed" ] && [ "$root/.native/seed" -nt "$native" ]; }; then seed_moved=1; fi
+    if [ ! -x "$native" ] || [ -n "$seed_moved" ] || [ "$have_stage" != "$want_stage" ] || { [ "${AIL_NATIVE_FRESH:-}" != 1 ] && [ -n "$(find "$root/compiler" "$root/std" -name '*.ail' -newer "$native" 2>/dev/null | head -n 1)" ]; }; then
         mkdir -p "$root/.native"
         log="$native.log"
         stage1="$native.1.$$"
