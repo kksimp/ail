@@ -12,17 +12,23 @@ Prints one line per row: `row ... key=value ...`. A request or connect that take
 10 s (30 s for `up`) counts as an error; a row that cannot connect at all exits non-zero.
 """
 import asyncio
+import subprocess
 import sys
 import time
 
 
 def rss_kb(pid):
-    out = {}
-    with open(f"/proc/{pid}/status") as f:
-        for line in f:
-            if line.startswith(("VmRSS:", "VmHWM:")):
-                out[line.split(":")[0]] = int(line.split()[1])
-    return out
+    """The server's resident and peak resident KB: /proc on Linux, `ps` elsewhere (no peak there)."""
+    try:
+        out = {}
+        with open(f"/proc/{pid}/status") as f:
+            for line in f:
+                if line.startswith(("VmRSS:", "VmHWM:")):
+                    out[line.split(":")[0]] = int(line.split()[1])
+        return out
+    except FileNotFoundError:
+        kb = int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.split()[0])
+        return {"VmRSS": kb, "VmHWM": kb}
 
 
 def pct(xs, p):

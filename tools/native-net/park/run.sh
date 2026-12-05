@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # #2224 benchmark (ADR 1516): parked tasks under Allium's three loads, parking off and on.
-# Usage: tools/native-net/park/run.sh [CONNS]   (default 10000; Linux only, reads /proc)
+# Usage: tools/native-net/park/run.sh [CONNS]   (default 10000; Linux and macOS; on macOS the peak is the last RSS)
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 N=${1:-10000}
