@@ -1,0 +1,172 @@
+# net.listen_tls_certs, Listener.set_certs and Conn.server_name (std.net.97):
+# one TLS listener with two certificates picks one by the name the client
+# asks for (SNI): an exact name, a wildcard, and the first pair for any other
+# name. The client child trusts the test CA, so a handshake that succeeds
+# shows the right certificate was sent. Ports and the directory vary, so they
+# are not printed.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+## Answers one line per connection with the name the client asked for, until
+## the listener closes.
+fn answer(l net.Listener)
+    while true
+        c := l.accept() else err
+            return
+        got := c.read_line() else err
+            c.close()
+            continue
+        line := got else "none"
+        c.write("{line} sni={c.server_name()}\n") else err
+            c.close()
+            continue
+        c.close()
+
+## One TLS connection to the listener asking for `host`.
+fn ask(port int, host str) str
+    c := net.connect("127.0.0.1", port) else err
+        return "{host}: connect {err.kind}"
+    c.start_tls(host) else err
+        c.close()
+        return "{host}: {err.kind}"
+    c.write("hello {host}\n") else err
+        return "{host}: write {err.kind}"
+    got := c.read_line() else err
+        return "{host}: read {err.kind}"
+    c.close()
+    got else "{host}: none"
+
+## The client side, in a child process that trusts the test CA.
+fn client(port int, hosts List[str])
+    for h in hosts
+        print(ask(port, h))
+
+fn main() !
+    args := env.args()
+    if args.len() >= 2 and args[0] == "client"
+        client(args[1].to_int() else 0, args[2..])
+        return
+    serve() else err
+        print("failed: {err}")
+        return err
+
+fn run_client(dir str, port str, hosts List[str]) !
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    mut argv := ["client", port]
+    for h in hosts
+        argv.push(h)
+    out := proc.run_with(env.program(), argv, opts)?
+    for line in out.out.trim().split("\n")
+        print(line)
+    if out.status != 0
+        print("client exit {out.status}: {out.err.trim()}")
+
+## A listener with no certificates is refused.
+fn empty() str
+    l := net.listen_tls_certs("127.0.0.1:0", [], []) else err
+        return "empty {err.kind}: {err.message}"
+    l.close()
+    "empty: listened"
+
+fn serve() !
+    dir := fs.make_temp_dir("ail-sni-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    a := net.TlsCert(cert: a_pem(), key: a_key())
+    wild := net.TlsCert(cert: wild_pem(), key: wild_key())
+    l := net.listen_tls_certs("127.0.0.1:0", [a, wild], ["http/1.1"])?
+    t := spawn answer(l)
+    port := l.addr().split(":")[1]
+    print("-- a.test first")
+    run_client(dir, port, ["a.test", "x.b.test", "b.test", "A.TEST", "other.test"])?
+    # Swap the certificates: the wildcard pair is now the first (the default).
+    l.set_certs([wild])?
+    print("-- after set_certs([wild])")
+    run_client(dir, port, ["x.b.test", "a.test"])?
+    # A pair that fails to load changes nothing.
+    bad := net.TlsCert(cert: a_pem(), key: wild_key())
+    l.set_certs([wild, bad]) else err
+        print("set_certs {err.kind}: {err.message}")
+    print(empty())
+    l.close()
+    t.wait()?
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## A leaf for `*.b.test` and `b.test`, issued by the test CA.
+fn wild_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBwDCCAWWgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UcwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjATMREwDwYDVQQDDAgqLmIudGVzdDBZMBMGByqGSM49AgEG",
+        "CCqGSM49AwEHA0IABDJcgv38VhhZrNWUzoaxKDNKT+aiZ2fv6Ox59ZfGFKfmHRZh",
+        "qMmzU0yM9d2ireczwZAZz8RpM4sygkh6+7lNO2WjgY0wgYowGwYDVR0RBBQwEoII",
+        "Ki5iLnRlc3SCBmIudGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMC",
+        "B4AwCQYDVR0TBAIwADAdBgNVHQ4EFgQUaNahpDt5EBPChgz/leGO2Is0cUIwHwYD",
+        "VR0jBBgwFoAUDhhyiS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSQAwRgIh",
+        "AIYsbjSC6Hi0PMTsP3kn+thtbuMCKLmgW0aKmu99oqq4AiEAk8UVa0j5cm0Ul+bn",
+        "v+VKAWvyr5CuOmwYq6F6kxIcNlk=",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn wild_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3Bsxjhv66MAiUdxx",
+        "lt3ofmzx6Z5j3Xr6FWE382khwwyhRANCAAQyXIL9/FYYWazVlM6GsSgzSk/momdn",
+        "7+jsefWXxhSn5h0WYajJs1NMjPXdoq3nM8GQGc/EaTOLMoJIevu5TTtl",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

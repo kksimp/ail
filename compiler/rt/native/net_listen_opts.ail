@@ -1,0 +1,144 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `net.listen_with(addr, opts)` (std.net.103): a TCP listener with a
+## connection backlog, shared ports (SO_REUSEPORT) or an inherited listening
+## socket, and `l.fd()`, the listener's descriptor, for handing it to a new
+## process (zero-downtime upgrades). `net.listen` is `listen_with` with the
+## defaults it has always had.
+
+# The words of a `net.ListenOptions`.
+NLO_REUSE := 0
+NLO_BACKLOG := 8
+NLO_FD := 16
+NLO_BYTES := 24
+
+# The backlog of `net.listen_options()`: nginx's default, and within every
+# platform's own limit (Linux somaxconn is 4096, macOS 128 clamps it).
+NLO_DEFAULT_BACKLOG := 511
+
+## `net.listen_options()`: no shared port, a backlog of 511, no inherited
+## socket (fd -1).
+fn net_listen_options() int
+    o := obj_new(NLO_BYTES, 4)
+    store64(o + NLO_REUSE, 0)
+    store64(o + NLO_BACKLOG, NLO_DEFAULT_BACKLOG)
+    store64(o + NLO_FD, -1)
+    o
+
+## `net.listen_with(addr, opts)`: a listener on `addr`, or on the inherited
+## listening socket `opts.fd`; 0 after a failure.
+fn net_listen_with(addr str, opts int, at str) int
+    backlog := load64(opts + NLO_BACKLOG)
+    if backlog < 1 or backlog > 65535
+        return net_fail(addr, "bad_request", "a listen backlog is 1 to 65535, not {backlog}", at)
+    fd := load64(opts + NLO_FD)
+    if fd >= 0
+        return nlo_adopt(addr, fd, backlog, at)
+    net_listen_core(addr, load64(opts + NLO_REUSE) != 0, backlog, at)
+
+## A listener on `addr` with `backlog` pending connections, sharing its port
+## with other sockets that ask for it too when `share`.
+fn net_listen_core(addr str, share bool, backlog int, at str) int
+    pol_serve(addr)
+    out := alloc_raw(8, KIND_BYTES)
+    port := net_split(addr, out)
+    if port < 0
+        return net_fail(addr, "bad_url", "`{addr}` is not an address (HOST:PORT)", at)
+    if share and target() == 3
+        return net_fail(addr, "other", "Windows has no shared listening ports (SO_REUSEPORT)", at)
+    host := os_str_from(str_addr(addr) + 16, load64(out))
+    # A name listens on its IPv4 address, as it always has; an IPv6 literal (`[::]` takes IPv4
+    # connections too) on that one (std.net.87).
+    xs := net_resolve_na(
+        host,
+        if net_ip6(net_unbracket(host), alloc_raw(16, KIND_BYTES)) then 6 else 4,
+    )
+    if xs.len() == 0
+        return net_fail(addr, "not_found", "`{addr}` has no address", at)
+    fd := net_sys_socket(xs[0])
+    if fd < 0
+        return net_fail(addr, net_errno_kind(-fd), "can't listen on {addr}", at)
+    net_sys_reuse(fd)
+    if share
+        nlo_reuse_port(fd)
+    if xs[0] == NA_V6 and xs[1] == 0 and xs[2] == 0
+        net_sys_dual(fd)
+    r := net_sys_bind(fd, net_sockaddr_na(xs, 0, port))
+    if r < 0
+        net_sys_close(fd)
+        return net_fail(addr, net_errno_kind(-r), "can't listen on {addr}", at)
+    r2 := nlo_listen(fd, backlog)
+    if r2 < 0
+        net_sys_close(fd)
+        return net_fail(addr, net_errno_kind(-r2), "can't listen on {addr}", at)
+    net_wrap(net_add(fd, NET_LISTENER, "", net_name(fd, false)))
+
+## SO_REUSEPORT on `fd` (Linux level 1 option 15, macOS 0xffff and 0x200):
+## sockets of any process of the same user may bind the same port, and the
+## kernel spreads the connections over them (Linux) or gives them to the
+## last one (macOS).
+fn nlo_reuse_port(fd int)
+    p := alloc_raw(8, KIND_BYTES)
+    store64(p, 1)
+    syscall(
+        os_pick(54, 208, 105),
+        fd,
+        if target() == 2 then 65535 else 1,
+        if target() == 2 then 512 else 15,
+        p,
+        4,
+        0,
+    )
+
+## listen(2) on `fd` with `backlog`: 0 or a negative `errno`.
+fn nlo_listen(fd int, backlog int) int
+    if target() == 3
+        return wnet_ret(import_call("listen", fd, backlog, 0, 0))
+    syscall(os_pick(50, 201, 106), fd, backlog, 0, 0, 0, 0)
+
+## A listener on the inherited descriptor `fd`, which must be a listening
+## TCP socket; `addr` names it in messages ("" for its own address).
+fn nlo_adopt(addr0 str, fd int, backlog int, at str) int
+    what := if load64(str_addr(addr0)) == 0 then "descriptor {fd}" else addr0
+    if target() == 3
+        return net_fail(what, "other", "Windows can't adopt an inherited listening socket", at)
+    # SO_TYPE (Linux level 1 option 3, macOS 0xffff and 0x1008): a stream
+    # socket; getsockopt fails on a descriptor that isn't a socket.
+    if nlo_sockopt(fd, 3, 4104) != 1
+        return net_fail(what, "bad_request", "descriptor {fd} isn't a TCP socket", at)
+    # Listening: SO_ACCEPTCONN on Linux (option 30). macOS doesn't answer
+    # that option, so it asks listen(2), which keeps a listening socket
+    # listening (with this backlog) and refuses a connected one.
+    ok := if target() == 2 then nlo_listen(fd, backlog) == 0 else nlo_sockopt(fd, 30, 0) == 1
+    if not ok
+        return net_fail(what, "bad_request", "descriptor {fd} is a socket that isn't listening", at)
+    # Non-blocking, as the runtime's own sockets are: F_SETFL with O_NONBLOCK.
+    syscall(os_pick(72, 25, 92), fd, 4, if target() == 2 then 4 else 2048, 0, 0, 0)
+    net_wrap(net_add(fd, NET_LISTENER, "", net_name(fd, false)))
+
+## The socket option `linux` (macOS `mac`) of `fd` at level SOL_SOCKET, or a
+## negative `errno`.
+fn nlo_sockopt(fd int, linux int, mac int) int
+    v := alloc_raw(8, KIND_BYTES)
+    store64(v, 0)
+    n := alloc_raw(8, KIND_BYTES)
+    store64(n, 4)
+    r := syscall(
+        os_pick(55, 209, 118),
+        fd,
+        if target() == 2 then 65535 else 1,
+        if target() == 2 then mac else linux,
+        v,
+        n,
+        0,
+    )
+    if r < 0 then r else load64(v).bit_and(4294967295)
+
+## `l.fd()`: the listener's descriptor (a socket handle on Windows), or -1
+## once it is closed.
+fn net_listener_fd(h int) int
+    o := net_obj(h)
+    if o == 0
+        return -1
+    load64(o + NET_FD)

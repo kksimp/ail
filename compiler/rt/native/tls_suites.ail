@@ -1,0 +1,115 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `l.tls_suites(names)` (std.net.104, ADR 1503): the cipher suites a TLS
+## listener accepts, in the server's order of preference. The listener's set
+## (TKS_SUITES) holds the order packed in one word, four bits a suite, first
+## suite lowest: 1-3 the TLS 1.3 suites, 4-9 the TLS 1.2 ones (`tsu_code`).
+## A version the list names no suite of keeps every suite it has, in the
+## client's order (std.net.47, std.net.99).
+
+## The suite number (RFC 8446, RFC 5288, RFC 7905) of code `k` (1 to 9).
+fn tsu_code(k int) int
+    match k
+        1 => 4865
+        2 => 4866
+        3 => 4867
+        4 => 49195
+        5 => 49196
+        6 => 52393
+        7 => 49199
+        8 => 49200
+        9 => 52392
+        _ => 0
+
+## The code (1 to 9) of a suite's IANA or OpenSSL name, 0 for any other.
+fn tsu_named(s str) int
+    match s
+        "TLS_AES_128_GCM_SHA256" => 1
+        "TLS_AES_256_GCM_SHA384" => 2
+        "TLS_CHACHA20_POLY1305_SHA256" => 3
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" | "ECDHE-ECDSA-AES128-GCM-SHA256" => 4
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" | "ECDHE-ECDSA-AES256-GCM-SHA384" => 5
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" | "ECDHE-ECDSA-CHACHA20-POLY1305" => 6
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256" | "ECDHE-RSA-AES128-GCM-SHA256" => 7
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384" | "ECDHE-RSA-AES256-GCM-SHA384" => 8
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" | "ECDHE-RSA-CHACHA20-POLY1305" => 9
+        _ => 0
+
+## `l.tls_suites(names)` (std.net.104): handshakes that start afterwards
+## accept only the named suites and choose by their order. An empty list, an
+## unknown name or a name given twice fails with `bad_request`, and the
+## listener keeps what it had.
+fn net_tls_suites(h int, names List[int], at str)
+    o := net_obj(h)
+    if o == 0
+        net_closed("listener", at)
+        return
+    addr := str_at(load64(o + NET_ADDR))
+    old := load64(o + NET_TLS_CFG)
+    if old == 0
+        net_fail(addr, "bad_request", "this listener doesn't speak TLS", at)
+        return
+    xs := list_addr(names)
+    n := load64(xs)
+    data := load64(xs + 16)
+    if n == 0
+        net_fail(addr, "bad_request", "`tls_suites` needs at least one cipher suite", at)
+        return
+    mut packed := 0
+    mut seen := 0
+    for i in 0..n
+        name := str_at(load64(data + 8 * i))
+        k := tsu_named(name)
+        if k == 0
+            net_fail(
+                addr,
+                "bad_request",
+                "unknown or unsupported cipher suite \"{name}\"; AIL's TLS server has the TLS 1.3 suites TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256, and TLS_ECDHE_ECDSA_WITH_ and TLS_ECDHE_RSA_WITH_ AES_128_GCM_SHA256, AES_256_GCM_SHA384 and CHACHA20_POLY1305_SHA256 (OpenSSL names too)",
+                at,
+            )
+            return
+        bit := 1.shl(k)
+        if seen.bit_and(bit) != 0
+            net_fail(addr, "bad_request", "cipher suite \"{name}\" is named twice", at)
+            return
+        seen = seen.bit_or(bit)
+        packed = packed.bit_or(k.shl(4 * i))
+    set := obj_new(TKS_BYTES, 4)
+    for i in 0..TKS_BYTES / 8
+        store64(set + 8 * i, load64(old + 8 * i))
+    store64(set + TKS_SUITES, packed)
+    atomic_store(o + NET_TLS_CFG, set)
+
+## The suite to use from the client's `cn` bytes of suites at `p`: for TLS
+## 1.3 (`v13`) or TLS 1.2 with an RSA (`rsa`) or ECDSA key. When the
+## listener's set orders this version's suites, the first of them the client
+## offers, or 0; otherwise `dflt`, the client's first.
+fn tsu_pick(set int, p int, cn int, v13 bool, rsa bool, dflt int) int
+    packed := load64(set + TKS_SUITES)
+    mut named := false
+    mut q := packed
+    while q != 0
+        k := q.bit_and(15)
+        q = q.shr(4)
+        if tsu_fits(k, v13, rsa)
+            named = true
+            mut i := 0
+            while i + 1 < cn
+                if tc_r16(p + i) == tsu_code(k)
+                    return tsu_code(k)
+                i += 2
+        elif v13 == (k <= 3)
+            # A suite of this version for the other key kind still means
+            # the list orders this version.
+            named = true
+    if named then 0 else dflt
+
+## Whether code `k` is a TLS 1.3 suite (`v13`), or a TLS 1.2 suite for the
+## key kind.
+fn tsu_fits(k int, v13 bool, rsa bool) bool
+    if v13
+        return k >= 1 and k <= 3
+    if rsa
+        return k >= 7 and k <= 9
+    k >= 4 and k <= 6

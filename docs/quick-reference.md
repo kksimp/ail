@@ -646,7 +646,7 @@ More modules, each with a row in [std-modules.md](std-modules.md) (`use` where i
 
 - Text and data formats: `args`, `log`, `csv`, `ini`, `toml`, `yaml`, `xml`, `html`, `markdown`, `template`, `textwrap`, `textdiff`, `unicode`, `regex`, `i18n`, `feed`, `graphql`, `protobuf`, `cbor`, `msgpack`, `url`, `validate`, `qr`, `barcode`, `humanize`, `decimal`, `semver`, `uuid`, `base32`, `base58`, `compress`, `tar`, `wasm`.
 - Data and state: `hash`, `crypto` (`ct_eq`, never `==`, for MACs), `mem`, `task`, `db` (not SQLite), `db.postgres`, `db.mysql`, `db.redis`, `sqlite` (read a file), `kv`, `lru`, `ordcoll`, `bitset`, `bloom`, `bigint`, `random`, `stats`, `tensor`.
-- Network and services: `net.http2`, `net.grpc`, `net.web` (cookies, sessions), `net.websocket`, `net.sse`, `net.imap`, `net.smtp`, `net.jar`, `cloud.s3`, `oauth2`, `jwt` (unaudited), `jobs`, `cron`, `throttle`, `resilience`.
+- Network and services: `net.http2`, `net.grpc`, `net.web` (cookies, sessions), `net.websocket`, `net.sse`, `net.imap`, `net.smtp`, `net.acme` (unaudited), `net.jar`, `cloud.s3`, `oauth2`, `jwt` (unaudited), `jobs`, `cron`, `throttle`, `resilience`.
 - Terminal, graphics and hardware: `term`, `ui`, `ui.widgets`, `app`, `gfx`, `screen`, `audio`, `image`, `media.webm`, `video.vp9`, `attach`, `hw`.
 
 ## Tests and assertions
