@@ -35,12 +35,18 @@ fn rows_q4k_one(ys List[float], w str, wo int, xt str, sx List[float], nb int, r
     store64(blk + 48, 256 * nb)
     store64(blk + 56, rb)
     mut done := 0
-    if rows >= 4 and rows4q_ok()
+    a2 := rows4_a2()
+    if rows >= 4 and (rows4q_ok() or a2)
         quads := rows / 4
         # The kernel's scratch: the activation sums of each plane's sub-blocks (one word each), written by the kernel.
         store64(blk + 64, alloc_raw(16 * nb * planes + 64, KIND_ATOMIC))
         store64(blk + 16, quads)
-        if planes == 3
+        if a2
+            if planes == 3
+                vec_rows4q_3a(blk)
+            else
+                vec_rows4q_1a(blk)
+        elif planes == 3
             vec_rows4q_3(blk)
         else
             vec_rows4q_1(blk)
@@ -64,6 +70,21 @@ fn vec_rows4q_1(blk int)
 fn vec_rows4q_3(blk int)
     store64(blk + 16, 4 * load64(blk + 16))
     rows4q_def(blk, 3)
+
+## The AVX2 forms (x86-64 without AVX-VNNI, `rows4_a2`): the same kernels with `vpmaddwd` and `vpaddd` in place of
+## `vpdpwssd`, the same integers.
+fn vec_rows4q_1a(blk int)
+    vec_rows4q_1(blk)
+
+fn vec_rows4q_3a(blk int)
+    vec_rows4q_3(blk)
+
+## True on x86-64 where the VNNI kernels do not run (no AVX-VNNI, or AVX512-VNNI only; every x86-64-v3 CPU has AVX2), unless
+## `AIL_ROWS4=0`: the one-token Q4_K, Q5_K and Q6_K rows (type.bytes.33, type.bytes.54, type.bytes.62) run the AVX2 forms of
+## the fused kernels (ADR 1542; runtime dispatch over the x86-64-v3 baseline, ADR 0005).
+fn rows4_a2() bool
+    t := target()
+    (t == 0 or t == 3) and rows4_on() and not (dp_ok() and not dp_z()) and vec_rows4q_ok() == 1
 
 ## `blk[16]` rows from `blk[0]`, each by `bq_run_at` a plane (the sums of `sums_q4_k`, type.bytes.25) and the fold.
 fn rows4q_def(blk int, planes int)
