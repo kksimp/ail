@@ -1387,6 +1387,11 @@ struct Lw
     width int
     sublane int
     depth int
+    ## The statements after the one `stmts` is lowering, while `rest_ok` (a declaration there reads them).
+    rest List[int] = []
+    rest_ok bool = false
+    ## `cev` trusts only names bound to constants (`kev`): a variable's constant initializer may have been overwritten.
+    cev_strict bool = false
 
 fn Lw.fail(mut self, why str) Val
     if self.why.is_empty()
@@ -2056,12 +2061,19 @@ fn Lw.declare(mut self, name str, t int, group bool) int
 fn Lw.node(self, i int) Node
     self.p.nodes[i]
 
+## The value of a constant integer expression whose names are all bound to constants (never variables), or none.
+fn Lw.kev(mut self, i int) int?
+    self.cev_strict = true
+    r := self.cev(i)
+    self.cev_strict = false
+    r
+
 ## The value of a constant integer expression (array lengths), or none.
 fn Lw.cev(mut self, i int) int?
     n := self.p.nodes[i]
     if n.k == E_ID
         s := self.lookup(n.s)?
-        if s.has_k
+        if s.has_k and (s.k == SY_VAL or not self.cev_strict)
             return s.konst
         return none
     if n.k == E_NUM
@@ -2956,6 +2968,17 @@ fn Lw.inline(mut self, name str, defs List[FnDef], args List[int]) Val
             self.tmpl.push(binds)
             t := self.resolve(prm.ty)
             self.tmpl.pop()
+            # A constant integer argument the body never assigns is that constant in the body (loop bounds unroll).
+            if self.tys[t].k == TY_INT and not self.assigns(def.body, prm.name)
+                if kv := self.kev(arg)
+                    syms.push(Sym(
+                        k: SY_VAL,
+                        val: Val(id: self.cint(t, kv), ty: t),
+                        has_k: true,
+                        konst: kv,
+                    ))
+                    names.push(prm.name)
+                    continue
             var := self.local_var(t)
             li := self.lv(Lv(k: LV_PTR, id: var, sc: SC_FUNCTION, ty: t))
             self.store(li, v)
@@ -2965,8 +2988,8 @@ fn Lw.inline(mut self, name str, defs List[FnDef], args List[int]) Val
     self.push_scope()
     for k in 0..names.len()
         s := syms[k]
-        if s.k == SY_VAL and self.is_ptr(s.val.ty)
-            # a pointer parameter may be stepped (`p += 4`): it lives in a variable
+        if s.k == SY_VAL and self.is_ptr(s.val.ty) and self.assigns(def.body, names[k])
+            # a pointer parameter the body steps (`p += 4`) lives in a variable
             li := self.declare(names[k], s.val.ty, false)
             self.store_named(names[k], li, s.val)
         else
@@ -3469,6 +3492,8 @@ fn Lw.stmts(mut self, kids List[int], from int)
         if self.dead or not self.why.is_empty()
             return
         s := kids[k]
+        self.rest = kids.slice(k + 1, kids.len())
+        self.rest_ok = true
         self.stmt(s)
         if self.p.nodes[s].k == S_RET
             return
@@ -3503,12 +3528,14 @@ fn Lw.stmt(mut self, i int)
         return
     n := self.p.nodes[i]
     k := n.k
+    ok := self.rest_ok
+    self.rest_ok = false
     if k == S_BLOCK
         self.push_scope()
         self.stmts(n.kids, 0)
         self.pop_scope()
     elif k == S_DECL
-        self.decl(n)
+        self.decl(n, if ok then self.rest else none)
     elif k == S_EXPR
         self.expr(n.a)
     elif k == S_IF
@@ -3530,12 +3557,25 @@ fn Lw.stmt(mut self, i int)
             return
         self.branch(self.conts[self.conts.len() - 1])
 
-fn Lw.decl(mut self, n Node)
+fn Lw.decl(mut self, n Node, rest List[int]?)
     tn := self.p.nodes[n.a]
     group := tn.b == SP_GROUP and tn.a == 0
     for d in n.kids
         dn := self.p.nodes[d]
         mut t := self.resolve(dn.b)
+        # An integer with a constant initializer that nothing after it in its block assigns is that constant, as a
+        # compiler folds it (`int e = 2 * i2;` in an unrolled loop): indices made from it stay constant.
+        if dn.kids.len() == 0 and dn.a >= 0 and not group and self.tys[t].k == TY_INT
+            if rs := rest
+                if kv := self.kev(dn.a)
+                    if not self.assigns_any(rs, dn.s)
+                        self.bind(dn.s, Sym(
+                            k: SY_VAL,
+                            val: Val(id: self.cint(t, kv), ty: t),
+                            has_k: true,
+                            konst: kv,
+                        ))
+                        continue
         mut dims := dn.kids
         mut k := dims.len() - 1
         while k >= 0
@@ -3633,6 +3673,8 @@ fn Lw.if_stmt(mut self, n Node)
         self.dead = true
 
 fn Lw.loop_stmt(mut self, n Node)
+    if self.unroll(n)
+        return
     self.push_scope()
     if n.a >= 0
         self.stmt(n.a)
@@ -3665,6 +3707,118 @@ fn Lw.loop_stmt(mut self, n Node)
     self.branch(header)
     self.label(merge)
     self.pop_scope()
+
+## The most iterations a loop with constant bounds is unrolled to.
+UNROLL_MAX := 16
+
+## Unrolls `for (int i = A; i < B; i++)` (also `<=`, `!=`, `i += C`, `++i`) with constant `A`, `B` and `C`, at most
+## `UNROLL_MAX` iterations, and a body with no `break`, `continue` or `return` that never assigns `i` or takes its address:
+## each copy sees `i` as a constant, so the arrays it indexes keep constant indices, as Metal's compiler unrolls them.
+fn Lw.unroll(mut self, n Node) bool
+    if n.k != S_FOR or n.a < 0 or n.b < 0 or n.c < 0
+        return false
+    init := self.p.nodes[n.a]
+    if init.k != S_DECL or init.kids.len() != 1
+        return false
+    dn := self.p.nodes[init.kids[0]]
+    if dn.kids.len() != 0 or dn.a < 0
+        return false
+    name := dn.s
+    t := self.resolve(dn.b)
+    if self.tys[t].k != TY_INT
+        return false
+    a := self.kev(dn.a) else return false
+    cn := self.p.nodes[n.b]
+    if cn.k != E_BIN or self.p.nodes[cn.a].k != E_ID or self.p.nodes[cn.a].s != name
+        return false
+    if cn.s != "<" and cn.s != "<=" and cn.s != "!="
+        return false
+    b := self.kev(cn.b) else return false
+    sn := self.p.nodes[n.c]
+    mut step := 0
+    if (sn.k == E_POST or sn.k == E_UN) and sn.s == "++" and self.is_name(sn.a, name)
+        step = 1
+    elif sn.k == E_ASSIGN and sn.s == "+=" and self.is_name(sn.a, name)
+        step = self.kev(sn.b) else return false
+    if step <= 0
+        return false
+    mut vals := List[int]()
+    mut v := a
+    while (cn.s == "<" and v < b) or (cn.s == "<=" and v <= b) or (cn.s == "!=" and v != b)
+        vals.push(v)
+        if vals.len() > UNROLL_MAX
+            return false
+        v += step
+    if self.touches(n.d, name)
+        return false
+    for x in vals
+        self.push_scope()
+        self.bind(name, Sym(k: SY_VAL, val: Val(id: self.cint(t, x), ty: t), has_k: true, konst: x))
+        self.stmt(n.d)
+        self.pop_scope()
+    true
+
+fn Lw.is_name(self, i int, name str) bool
+    i >= 0 and self.p.nodes[i].k == E_ID and self.p.nodes[i].s == name
+
+## True when the subtree at `i` has a `break`, `continue` or `return`, assigns `name`, takes its address or declares it.
+fn Lw.touches(self, i int, name str) bool
+    if i < 0
+        return false
+    n := self.p.nodes[i]
+    if n.k == N_TYPE
+        return false
+    if n.k == S_BREAK or n.k == S_CONT or n.k == S_RET
+        return true
+    if (n.k == E_ASSIGN or n.k == E_POST) and self.is_name(n.a, name)
+        return true
+    if n.k == E_UN and (n.s == "++" or n.s == "--" or n.s == "&") and self.is_name(n.a, name)
+        return true
+    if n.k == E_CALL
+        for c in n.kids
+            if self.is_name(c, name)
+                return true
+    if n.k == S_DECL
+        for d in n.kids
+            if self.p.nodes[d].s == name
+                return true
+    for c in [n.a, n.b, n.c, n.d]
+        if self.touches(c, name)
+            return true
+    for c in n.kids
+        if self.touches(c, name)
+            return true
+    false
+
+## True when any statement of `kids` assigns `name`, takes its address, passes it to a call or declares it again.
+fn Lw.assigns_any(self, kids List[int], name str) bool
+    for k in kids
+        if self.assigns(k, name)
+            return true
+    false
+
+fn Lw.assigns(self, i int, name str) bool
+    if i < 0
+        return false
+    n := self.p.nodes[i]
+    if n.k == N_TYPE
+        return false
+    if (n.k == E_ASSIGN or n.k == E_POST) and self.is_name(n.a, name)
+        return true
+    if n.k == E_UN and (n.s == "++" or n.s == "--" or n.s == "&") and self.is_name(n.a, name)
+        return true
+    if n.k == E_CALL
+        for c in n.kids
+            if self.is_name(c, name)
+                return true
+    if n.k == S_DECL
+        for d in n.kids
+            if self.p.nodes[d].s == name
+                return true
+    for c in [n.a, n.b, n.c, n.d]
+        if self.assigns(c, name)
+            return true
+    self.assigns_any(n.kids, name)
 
 fn Lw.do_stmt(mut self, n Node)
     header := self.id()
