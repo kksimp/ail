@@ -39,7 +39,9 @@ TSS_PSK := 472
 TSS_V12 := 480
 TSS_MS := 488
 # 496 and 504: client certificates (tls_mtls.ail, std.net.102).
-TSS_BYTES := 512
+# A QUIC handshake's block (tls_quic.ail, std.net.105), or 0.
+TSS_QUIC := 512
+TSS_BYTES := 520
 
 # A set of certificate and key pairs (std.net.97): the list of pair objects
 # (tls_keys.ail), the first the default; the application protocols (a list
@@ -736,7 +738,7 @@ fn ts_flight(o int, st int, info int) int
     tc_set_keys(st, true, c_hs)
 
     # EncryptedExtensions: the application protocol, when one was chosen.
-    ee := alloc_raw(300, KIND_BYTES)
+    ee := alloc_raw(300 + qt_ee_room(st), KIND_BYTES)
     mut en := 6
     proto := load64(info + TSH_ALPN)
     store64(st + TSS_PROTO, proto)
@@ -752,6 +754,7 @@ fn ts_flight(o int, st int, info int) int
     store8(ee + 1, 0)
     tc_w16(ee, 2, en - 4)
     tc_w16(ee, 4, en - 6)
+    en = qt_ee(st, ee, en)
     e = ts_send(o, st, ee, en)
     if e != 0
         return e
