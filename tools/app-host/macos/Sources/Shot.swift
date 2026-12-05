@@ -34,20 +34,27 @@ enum WindowSize {
         resize(w, h, tries: 20)
     }
 
-    /// macOS may restore a saved frame over `defaultSize`, so the size is set on the window itself; the window
-    /// may not exist yet, so ask again on the next turn.
     /// Gives a window the size asked for, if there was one: edge mode's own window replaces SwiftUI's.
     static func keep(_ win: NSWindow) {
         if let (w, h) = given { win.setContentSize(NSSize(width: w, height: h)) }
     }
 
-    /// The hosting view must not size the window from the tree's ideal size: the window is the size asked
-    /// for, and the tree fills it. With the default options a tree that fills its space (a canvas with no
-    /// size) grew the window to the screen's height (kksimp/ail#2229).
-    static func freeze(_ hosting: NSView) {
+    /// The hosting view inside a plain container view: the window is the size asked for, and the tree fills it.
+    /// As the window's own content view, the hosting view sized the window on every layout; in edge mode it
+    /// added the title bar's height each time, so the window grew 32 points per layout until it filled the
+    /// screen's height (kksimp/ail#2229). Its sizing options are off too, so no constraint reaches the window.
+    static func contained(_ hosting: NSView) -> NSView {
         if #available(macOS 13.0, *), let h = hosting as? NSHostingView<Root> { h.sizingOptions = [] }
+        let box = NSView(frame: hosting.frame)
+        hosting.frame = box.bounds
+        hosting.autoresizingMask = [.width, .height]
+        box.autoresizingMask = [.width, .height]
+        box.addSubview(hosting)
+        return box
     }
 
+    /// macOS may restore a saved frame over `defaultSize`, so the size is set on the window itself; the window
+    /// may not exist yet, so ask again on the next turn.
     private static func resize(_ w: Int, _ h: Int, tries: Int) {
         if let win = Edge.window(nil) {
             win.isRestorable = false
