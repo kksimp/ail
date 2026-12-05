@@ -1,6 +1,6 @@
 # 0189. Mutex access: `get`, `set`, `swap`, and `lock`/`unlock` pairs
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 1515](1515-mutex-in-place-poison.md) (`get` holds the lock while it copies)
 - **Date:** 2026-10-20
 - **Decided by:** AI (delegated, ADR 0076; the designer delegated tonight's serious decisions on 2026-10-20)
 - **Topic:** Concurrency ([status.md](../status.md) topic 11)
