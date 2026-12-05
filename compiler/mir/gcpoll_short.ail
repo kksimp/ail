@@ -1,0 +1,204 @@
+## Short runs of counted loops without stop points (mem.gc.2): an innermost
+## counted loop whose bound is not a constant (`while i < j`, `for i in 0..r`)
+## gets a copy with no stop point, which runs when the loop has at most
+## `SHORT_LOOP` turns to go when it starts: `0 <= start` and
+## `bound - start <= SHORT_LOOP` (with two counters, the second one's start is
+## the bound). A longer run takes the loop with its stop points. The test runs
+## once per entry, before the loop, so a loop of a few turns (fannkuch's flips)
+## pays one compare instead of a look at the request word on every turn.
+##
+## The loop must have one block before it that only jumps to its header, no
+## loop inside it, and one block it leaves to, whose every predecessor is in
+## the loop. That block takes, as parameters, the values the loop defines and
+## the code after it reads: they come from the loop or from its copy.
+## `AIL_OPT_OFF=pollcopy` turns it off.
+
+## The headers of the copies made, which get no stop points.
+pub fn short_copies(mut f Func) Set[int]
+    mut made := Set[int]()
+    if opt_off("pollcopy")
+        return made
+    mut tried := Set[int]()
+    mut again := true
+    while again
+        again = false
+        loops := find_loops(f)
+        for lp in loops
+            if tried.contains(lp.header) or made.contains(lp.header)
+                continue
+            tried.add(lp.header)
+            if lp.pre < 0 or lp.blocks.len() > 16
+                continue
+            mut inner := true
+            for o in loops
+                if o.header != lp.header and lp.member[o.header]
+                    inner = false
+            if not inner
+                continue
+            defs := defs_of(f)
+            c := counted_multi(f, defs, lp) else continue
+            if const_of(f, defs, c.bound) != none
+                continue
+            if h := copy_short(mut f, lp, c)
+                made.add(h)
+                # The blocks changed: find the loops again.
+                again = true
+                break
+    made
+
+fn copy_short(mut f Func, lp LoopInfo, c Counted) int?
+    n := f.blocks.len()
+    pt := f.blocks[lp.pre].term
+    if pt.kind != "jump" or pt.targets[0] != lp.header
+        return none
+    # The one block the loop leaves to.
+    mut exit := -1
+    for b in lp.blocks
+        for x in f.blocks[b].term.targets
+            if lp.member[x]
+                continue
+            if exit >= 0 and exit != x
+                return none
+            exit = x
+    if exit < 0
+        return none
+    # The exit may have predecessors outside the loop (the slower copy of a versioned loop, native.bce.10): the code
+    # after it then reads nothing the loop defines, which would not dominate it.
+    mut shared := false
+    for b in 0..n
+        if lp.member[b]
+            continue
+        for x in f.blocks[b].term.targets
+            if x == exit
+                shared = true
+    # The values the loop defines.
+    mut inl := [false for _ in 0..f.vals.len()]
+    for b in lp.blocks
+        for p in f.blocks[b].params
+            inl[p] = true
+        for i in f.blocks[b].insts
+            if i.dst >= 0
+                inl[i.dst] = true
+    # Those read after it.
+    mut outs := List[int]()
+    mut seen := Set[int]()
+    for b in 0..n
+        if lp.member[b]
+            continue
+        mut reads := List[int]()
+        for i in f.blocks[b].insts
+            reads.extend(i.operands())
+        reads.extend(f.blocks[b].term.uses())
+        for u in reads
+            if u >= 0 and inl[u] and not seen.contains(u)
+                seen.add(u)
+                outs.push(u)
+    if shared and outs.len() > 0
+        return none
+    # The copy's values.
+    mut vm := Map[int, int]()
+    for b in lp.blocks
+        for p in f.blocks[b].params
+            vm[p] = poll_val(mut f, p)
+        for i in f.blocks[b].insts
+            if i.dst >= 0
+                vm[i.dst] = poll_val(mut f, i.dst)
+    mut cb := Map[int, int]()
+    mut at := n
+    for b in lp.blocks
+        cb[b] = at
+        at += 1
+    # The exit's new parameters, and every read after the loop renamed to them.
+    mut qs := Map[int, int]()
+    mut qlist := List[int]()
+    for u in outs
+        q := poll_val(mut f, u)
+        qs[u] = q
+        qlist.push(q)
+    for b in 0..n
+        if lp.member[b]
+            continue
+        for k in 0..f.blocks[b].insts.len()
+            f.blocks[b].insts[k] = f.blocks[b].insts[k].with_args([
+                poll_renamed(qs, a)
+                for a in f.blocks[b].insts[k].operands()
+            ])
+        mut t := f.blocks[b].term
+        t.cond = poll_renamed(qs, t.cond)
+        t.value = poll_renamed(qs, t.value)
+        t.args = [[poll_renamed(qs, a) for a in edge] for edge in t.args]
+        f.blocks[b].term = t
+    f.blocks[exit].params.extend(qlist)
+    # The copy, then the loop's own edges to the exit pass the values out.
+    for b in lp.blocks
+        blk := f.blocks[b]
+        mut insts := List[Inst]()
+        for i in blk.insts
+            mut r := i.with_args([poll_renamed(vm, a) for a in i.operands()])
+            r.dst = if i.dst >= 0 then vm[i.dst] else -1
+            insts.push(r)
+        t := blk.term
+        mut nt := t
+        nt.cond = poll_renamed(vm, t.cond)
+        nt.value = poll_renamed(vm, t.value)
+        nt.targets = [if lp.member[x] then cb[x] else x for x in t.targets]
+        nt.args = [[poll_renamed(vm, a) for a in edge] for edge in t.args]
+        for e in 0..t.targets.len()
+            if t.targets[e] == exit
+                nt.args[e].extend([vm[u] for u in outs])
+        f.blocks.push(Block(params: [vm[p] for p in blk.params], insts: insts, term: nt))
+    for b in lp.blocks
+        for e in 0..f.blocks[b].term.targets.len()
+            if f.blocks[b].term.targets[e] == exit
+                f.blocks[b].term.args[e].extend(outs)
+    # Before the loop: `bound - start <= SHORT_LOOP`, with `0 <= start` first unless the start is a constant (the
+    # difference only overflows downwards when `start >= 0`, to a large number, which takes the loop with stop
+    # points).
+    args := pt.args[0]
+    copy_in := f.blocks.len()
+    f.blocks.push(Block(params: [], insts: [], term: jump_to(cb[lp.header], args)))
+    poll_in := f.blocks.len()
+    f.blocks.push(Block(params: [], insts: [], term: jump_to(lp.header, args)))
+    most := poll_val_ty(mut f, Ty.Int)
+    fits := poll_val_ty(mut f, Ty.Bool)
+    mut km := inst(most, "const", [])
+    km.imm = SHORT_LOOP
+    mut test := List[Inst]()
+    test.push(km)
+    start := const_of(f, defs_of(f), c.lo)
+    mut span := c.bound
+    if start != 0
+        span = poll_val_ty(mut f, Ty.Int)
+        test.push(inst(span, "sub", [c.bound, c.lo]))
+    test.push(inst(fits, "le", [span, most]))
+    # `counted_multi` takes a constant start only from 0.
+    if start != none
+        f.blocks[lp.pre].insts.extend(test)
+        f.blocks[lp.pre].term = branch_on(fits, copy_in, poll_in)
+    else
+        nought := poll_val_ty(mut f, Ty.Int)
+        nn := poll_val_ty(mut f, Ty.Bool)
+        mut k0 := inst(nought, "const", [])
+        k0.imm = 0
+        f.blocks[lp.pre].insts.extend([k0, inst(nn, "ge", [c.lo, nought])])
+        span_in := f.blocks.len()
+        f.blocks.push(Block(params: [], insts: test, term: branch_on(fits, copy_in, poll_in)))
+        f.blocks[lp.pre].term = branch_on(nn, span_in, poll_in)
+    cb[lp.header]
+
+fn poll_val(mut f Func, like int) int
+    f.vals.push(f.vals[like])
+    f.names.push(f.names[like])
+    f.vals.len() - 1
+
+fn poll_val_ty(mut f Func, t Ty) int
+    f.vals.push(t)
+    f.names.push("")
+    f.vals.len() - 1
+
+fn poll_renamed(m Map[int, int], v int) int
+    if v < 0
+        return v
+    if got := m.get(v)
+        return got
+    v
