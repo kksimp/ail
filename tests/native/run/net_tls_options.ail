@@ -1,0 +1,28 @@
+# net.tls_options and connect_tls_with (std.net.112-113): the defaults, and the
+# options it refuses before dialling anything.
+fn try(label str, o net.TlsOptions, ms int)
+    c := net.connect_tls_with("localhost", 1, ms, o) else err
+        print("{label}: {err.kind} {err.message}")
+        return
+    c.close()
+    print("{label}: connected")
+
+fn main()
+    d := net.tls_options()
+    print("[{d.roots}] {d.verify} [{d.server_name}] {d.client == none} {d.alpn.len()}")
+    try("zero ms", d, 0)
+    mut r := net.tls_options()
+    r.roots = "not pem"
+    try("roots", r, 1000)
+    mut a := net.tls_options()
+    a.alpn = ["h2", ""]
+    try("empty alpn", a, 1000)
+    mut l := net.tls_options()
+    l.alpn = ["x".repeat(150), "y".repeat(100)]
+    try("long alpn", l, 1000)
+    mut k := net.tls_options()
+    k.client = net.TlsCert(cert: "", key: "")
+    try("client", k, 1000)
+    mut n := net.tls_options()
+    n.server_name = "bad name"
+    try("name", n, 1000)

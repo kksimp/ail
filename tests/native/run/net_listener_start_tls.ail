@@ -1,0 +1,104 @@
+# Listener.start_tls (std.net.114): a plain listener, then TLS on it; every later
+# accept runs the handshake. The client is this program run again with
+# SSL_CERT_FILE naming the test CA (certificates as in net_tls_serve.ail).
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+fn echo(l net.Listener)
+    c := l.accept() else err
+        print("accept {err.kind}")
+        return
+    got := c.read_line() else err
+        c.close()
+        return
+    c.write("tls {got else "-"} alpn=[{c.alpn()}] sni={c.server_name()}\n") else err
+        c.close()
+        return
+    c.close()
+
+fn client(port int) ! net.NetError
+    c := net.connect_tls("localhost", port)?
+    c.write("hi\n")?
+    print(c.read_line()? else "-")
+    c.close()
+
+fn kind_of(l net.Listener, certs List[net.TlsCert], protocols List[str]) str
+    l.start_tls(certs, protocols) else err
+        return "{err.kind}"
+    "ok"
+
+fn main() !
+    a := env.args()
+    if a.len() == 2 and a[0] == "client"
+        client(a[1].to_int() else 0)?
+        return
+    dir := fs.make_temp_dir("ail-tls-start-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    pair := net.TlsCert(cert: ec_pem(), key: ec_key())
+    l := net.listen("127.0.0.1:0")?
+    print(kind_of(l, [], []))
+    print(kind_of(l, [net.TlsCert(cert: "x", key: "y")], []))
+    print(kind_of(l, [pair], ["http/1.1"]))
+    print(kind_of(l, [pair], []))
+    t := spawn echo(l)
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", l.addr().split(":")[1]], opts)?
+    print(out.out.trim())
+    print("client exit {out.status}")
+    t.wait()?
+    l.close()
+    print(kind_of(l, [pair], []))
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBkzCCATmgAwIBAgIUEC8xXZV0aV5xNmeNjyuo1jlEQ1AwCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLQUlMIFRlc3QgQ0EwIBcNMjYxMTI3MDcxMjU5WhgPMjEyNjEx",
+        "MDMwNzEyNTlaMBYxFDASBgNVBAMMC0FJTCBUZXN0IENBMFkwEwYHKoZIzj0CAQYI",
+        "KoZIzj0DAQcDQgAEdNl0skkDyBKVCm8pnh9DLMDADAU+umzzKHys8nBWRCOO9iVR",
+        "cxLGUtQh59/R/SCubRqstSrRNJEebPkGsqjLQqNjMGEwHQYDVR0OBBYEFFCNBRwA",
+        "s7FV9WICae8aH6nljlTBMB8GA1UdIwQYMBaAFFCNBRwAs7FV9WICae8aH6nljlTB",
+        "MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMAoGCCqGSM49BAMCA0gA",
+        "MEUCIQCGwlEd0fZVMp+1p4MFGkYcIgCpNYCz4QmVI8IYPDUG6gIgWhyxlxuLeZ78",
+        "idTGyViByLTqc1NR2OIK1ZuiK+WaZM4=",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `localhost` and 127.0.0.1 with an ECDSA P-256 key, issued by the test CA.
+fn ec_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBuzCCAWGgAwIBAgIUJMCwBl7k/XXETkWoS2SZEcKrMF8wCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLQUlMIFRlc3QgQ0EwIBcNMjYxMTI3MDcxMjU5WhgPMjEyNjEx",
+        "MDMwNzEyNTlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG",
+        "SM49AwEHA0IABAD9Qq25hOzk+f571w06OGb3OXQWyqwYnC37lD1rB/U6pidGjZ3L",
+        "3qNZYJGItcOFY3gX0pL73I8whmJT7rsR41ajgYwwgYkwGgYDVR0RBBMwEYIJbG9j",
+        "YWxob3N0hwR/AAABMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAsGA1UdDwQEAwIHgDAJ",
+        "BgNVHRMEAjAAMB0GA1UdDgQWBBS7DjTOoe2cfczmGqn+oFaVTTJ5SDAfBgNVHSME",
+        "GDAWgBRQjQUcALOxVfViAmnvGh+p5Y5UwTAKBggqhkjOPQQDAgNIADBFAiEAnocv",
+        "jlbv2JmRaCFhsXk+7RTcA0Ig+2vCWxv+kcIL+eECIGTf6ErR9utI5iYsdrYdZZiM",
+        "rjOIIgIF4qWTbeYvCkxG",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn ec_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSIOlhzTazaO6J4i/",
+        "iImaA/PkWTS6M/Su4n6wBWMhH0ahRANCAAQA/UKtuYTs5Pn+e9cNOjhm9zl0Fsqs",
+        "GJwt+5Q9awf1OqYnRo2dy96jWWCRiLXDhWN4F9KS+9yPMIZiU+67EeNW",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## The same key, SEC 1 (`EC PRIVATE KEY`).

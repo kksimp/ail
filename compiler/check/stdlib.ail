@@ -144,6 +144,7 @@ STD_FUNCTIONS := [
         "net",
         "connect",
         "connect_tls",
+        "connect_tls_with",
         "connect_tls_within",
         "connect_unix",
         "connect_unix_within",
@@ -153,6 +154,9 @@ STD_FUNCTIONS := [
         "listen",
         "listen_tls",
         "listen_tls_alpn",
+        "listen_tls_certs",
+        "listen_options",
+        "listen_with",
         "listen_unix",
         "lookup",
         "lookup_all",
@@ -168,6 +172,8 @@ STD_FUNCTIONS := [
         "serve",
         "serve_tls",
         "stats",
+        "quic_tls",
+        "tls_options",
         "udp",
     ],
     ["once", "get", "set"],
@@ -192,6 +198,7 @@ STD_FUNCTIONS := [
     ],
     [
         "proc",
+        "drop_privileges",
         "kill",
         "options",
         "pid",
@@ -630,6 +637,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
             ret: self.fails_with("proc.ProcError", self.std_struct("proc.Child")),
         )
+    # std.proc.16 (ADR 1538): run on as another user after binding ports.
+    if key == "proc.drop_privileges"
+        return StdSig(params: [text, text], ret: self.fails_with("proc.ProcError", Ty.Unit))
     # std.proc.15 (ADR 1213): the program's own process id.
     if key == "proc.pid"
         return StdSig(params: [], ret: Ty.Int)
@@ -668,6 +678,14 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: Ty.Unit)
     if key == "mem.null"
         return StdSig(params: [], ret: u8_ptr)
+    # std.net.103 (ADR 1537): listener options.
+    if key == "net.listen_options"
+        return StdSig(params: [], ret: self.std_struct("net.ListenOptions"))
+    if key == "net.listen_with"
+        return StdSig(
+            params: [text, self.std_struct("net.ListenOptions")],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Listener")),
+        )
     if key == "net.options"
         return StdSig(params: [], ret: self.std_struct("net.Options"))
     if key == "once.get"
@@ -712,9 +730,23 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [text, text, text, Ty.ListOf(text)],
             ret: self.fails_with("net.NetError", self.std_struct("net.Listener")),
         )
+    # std.net.97: a TLS listener from PEM texts, picking a pair by SNI.
+    if key == "net.listen_tls_certs"
+        return StdSig(
+            params: [text, Ty.ListOf(self.std_struct("net.TlsCert")), Ty.ListOf(text)],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Listener")),
+        )
     if key == "net.connect" or key == "net.connect_tls"
         return StdSig(
             params: [text, Ty.Int],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
+        )
+    # std.net.112-113 (ADR 1510): TLS client options.
+    if key == "net.tls_options"
+        return StdSig(params: [], ret: self.std_struct("net.TlsOptions"))
+    if key == "net.connect_tls_with"
+        return StdSig(
+            params: [text, Ty.Int, Ty.Int, self.std_struct("net.TlsOptions")],
             ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
         )
     # std.net.109-110 (ADR 1508): Unix-domain sockets.
@@ -751,6 +783,12 @@ fn Checker.std_signature(self, module str, f str) StdSig
             "net.NetError",
             self.std_struct("net.Udp"),
         ))
+    # std.net.105 (ADR 1505): a QUIC handshake on a TLS listener's certificates.
+    if key == "net.quic_tls"
+        return StdSig(
+            params: [self.std_struct("net.Listener"), Ty.ListOf(text), Ty.Bytes],
+            ret: self.fails_with("net.NetError", self.std_struct("net.QuicTls")),
+        )
     if key == "net.lookup" or key == "net.lookup_v6" or key == "net.lookup_all"
         return StdSig(params: [text], ret: self.fails_with("net.NetError", Ty.ListOf(text)))
     if key == "regex.compile"
