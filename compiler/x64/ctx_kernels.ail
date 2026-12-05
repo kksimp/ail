@@ -1,0 +1,63 @@
+## Task contexts on x86-64 (#2224, ADR 1516): the three kernels a parked task
+## uses (compiler/rt/native/park.ail). A context is 256 bytes: 0 the stack
+## pointer after `ctx_save` returns, 8 its return address, 16 rbx, 24 rbp,
+## 32-56 r12-r15, 64 rsi, 72 rdi, 80-152 the low halves of xmm6-xmm15 (every
+## register the AIL convention keeps across a call, which keeps only scalars in
+## xmm registers). Win64 also keeps the upper halves; tasks don't park there yet
+## (park.ail `park_target`).
+use mir
+use codegen
+
+## Whether `name` is one of the context kernels.
+pub fn is_ctx_kernel(name str) bool
+    name == "rt.ctx_save" or name == "rt.ctx_jump" or name == "rt.ctx_start"
+
+pub fn gen_ctx_kernel(mut a Asm, name str)
+    match name
+        "rt.ctx_save" => kernel_ctx_save(mut a)
+        "rt.ctx_jump" => kernel_ctx_jump(mut a)
+        _ => kernel_ctx_start(mut a)
+
+## The registers a context keeps, in order from byte 16.
+fn ctx_ints() List[int]
+    [RBX, RBP, 12, 13, 14, 15, RSI, RDI]
+
+## `ctx_save(buf)`: rdi = buf. Returns 0; a `ctx_jump(buf, v)` later returns
+## `v` from it again, with the registers and stack pointer of this call.
+fn kernel_ctx_save(mut a Asm)
+    a.mov_rm(RAX, at(RSP, 0))
+    a.mov_mr(at(RDI, 8), RAX)
+    a.lea(RAX, at(RSP, 8))
+    a.mov_mr(at(RDI, 0), RAX)
+    regs := ctx_ints()
+    for k in 0..regs.len()
+        a.mov_mr(at(RDI, 16 + 8 * k), regs[k])
+    for k in 0..10
+        a.vmovsd_mr(at(RDI, 80 + 8 * k), 6 + k)
+    a.alu_rr("xor", RAX, RAX)
+    a.ret()
+
+## `ctx_jump(buf, v)`: rdi = buf, rsi = v. Never returns: `ctx_save(buf)` returns `v`.
+fn kernel_ctx_jump(mut a Asm)
+    a.mov_rr(RAX, RSI)
+    a.mov_rr(R11, RDI)
+    for k in 0..10
+        a.vmovsd_rm(6 + k, at(R11, 80 + 8 * k))
+    regs := ctx_ints()
+    for k in 0..regs.len()
+        a.mov_rm(regs[k], at(R11, 16 + 8 * k))
+    a.mov_rm(RSP, at(R11, 0))
+    a.mov_rm(R11, at(R11, 8))
+    a.jmp_reg(R11)
+
+## `ctx_start(sp, f, arg)`: rdi = sp, rsi = f, rdx = arg. Calls `f(arg)` on a
+## stack that starts at `sp` (rounded down to 16 bytes, with 32 bytes of Win64
+## shadow space); `f` never returns. rbp 0 ends a trap's frame walk there.
+fn kernel_ctx_start(mut a Asm)
+    a.mov_rr(RSP, RDI)
+    a.alu_ri("and", RSP, -16)
+    a.alu_ri("sub", RSP, 32)
+    a.alu_rr("xor", RBP, RBP)
+    a.mov_rr(RDI, RDX)
+    a.call_reg(RSI)
+    a.ud2()

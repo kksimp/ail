@@ -53,15 +53,19 @@ fn Lower.lower_interp_value(mut self, parts List[ast.InterpPart], pos ast.Pos) V
                 scalars += 1
     if pieces.len() == 0
         return Val(id: str_value(""), ty: Ty.Str)
+    # `"{n}"` alone is the number's text (ADR 1519).
+    if pieces.len() == 1 and kinds[0] == 1
+        return Val(id: call("rt.fmt_int", [pieces[0]], Ty.Str), ty: Ty.Str)
     if scalars > 0
-        call("rt.sb_begin", [], Ty.Unit)
+        # The builder's address once for every piece (ADR 1519).
+        c := call("rt.sb_open", [], Ty.Int)
         for k in 0..pieces.len()
             name := if kinds[k]
-                == 0 then "rt.sb_text" else if kinds[k]
-                == 1 then "rt.put_int" else if kinds[k]
-                == 2 then "rt.sb_add_char" else "rt.put_bool"
-            call(name, [pieces[k]], Ty.Unit)
-        return Val(id: call("rt.sb_str", [], Ty.Str), ty: Ty.Str)
+                == 0 then "rt.sb_text_at" else if kinds[k]
+                == 1 then "rt.put_int_at" else if kinds[k]
+                == 2 then "rt.sb_char_at" else "rt.put_bool_at"
+            call(name, [c, pieces[k]], Ty.Unit)
+        return Val(id: call("rt.sb_str_at", [c], Ty.Str), ty: Ty.Str)
     mut acc := pieces[0]
     mut at := 1
     while at < pieces.len()
