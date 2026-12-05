@@ -1,0 +1,61 @@
+# Listener.on_demand and unknown_name (std.net.115-116): the calls' refusals, and
+# an empty queue. Handshakes against a real client are tools/native-tls/on-demand-check.sh.
+fn od(l net.Listener, ms int) str
+    l.on_demand(ms) else err
+        return "{err.kind} {err.message}"
+    "ok"
+
+fn next(l net.Listener, ms int) str
+    got := l.unknown_name(ms) else err
+        return "{err.kind} {err.message}"
+    got else "none"
+
+fn main() !
+    plain := net.listen("127.0.0.1:0")?
+    print(od(plain, 1000))
+    print(next(plain, 0))
+    plain.close()
+    l := net.listen_tls_certs("127.0.0.1:0", [net.TlsCert(cert: ec_pem(), key: ec_key())], [])?
+    print(next(l, 0))
+    print(od(l, 0))
+    print(od(l, 60001))
+    print(od(l, 500))
+    print(next(l, 0))
+    print(next(l, 30))
+    print(next(l, -1))
+    # The setting survives a change of certificates.
+    l.set_certs([net.TlsCert(cert: ec_pem(), key: ec_key())])?
+    print(next(l, 0))
+    l.close()
+    print(next(l, 0))
+
+## The test certificate of net_tls_serve.ail (ECDSA P-256, `localhost`).
+fn ec_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBuzCCAWGgAwIBAgIUJMCwBl7k/XXETkWoS2SZEcKrMF8wCgYIKoZIzj0EAwIw",
+        "FjEUMBIGA1UEAwwLQUlMIFRlc3QgQ0EwIBcNMjYxMTI3MDcxMjU5WhgPMjEyNjEx",
+        "MDMwNzEyNTlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG",
+        "SM49AwEHA0IABAD9Qq25hOzk+f571w06OGb3OXQWyqwYnC37lD1rB/U6pidGjZ3L",
+        "3qNZYJGItcOFY3gX0pL73I8whmJT7rsR41ajgYwwgYkwGgYDVR0RBBMwEYIJbG9j",
+        "YWxob3N0hwR/AAABMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAsGA1UdDwQEAwIHgDAJ",
+        "BgNVHRMEAjAAMB0GA1UdDgQWBBS7DjTOoe2cfczmGqn+oFaVTTJ5SDAfBgNVHSME",
+        "GDAWgBRQjQUcALOxVfViAmnvGh+p5Y5UwTAKBggqhkjOPQQDAgNIADBFAiEAnocv",
+        "jlbv2JmRaCFhsXk+7RTcA0Ig+2vCWxv+kcIL+eECIGTf6ErR9utI5iYsdrYdZZiM",
+        "rjOIIgIF4qWTbeYvCkxG",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn ec_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSIOlhzTazaO6J4i/",
+        "iImaA/PkWTS6M/Su4n6wBWMhH0ahRANCAAQA/UKtuYTs5Pn+e9cNOjhm9zl0Fsqs",
+        "GJwt+5Q9awf1OqYnRo2dy96jWWCRiLXDhWN4F9KS+9yPMIZiU+67EeNW",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## The same key, SEC 1 (`EC PRIVATE KEY`).

@@ -275,8 +275,9 @@ fn pool() int
     # The stack check compares against the main stack's limit, and a worker's
     # stack lies below it: a worker's call lands in the check's slow path, which
     # measures the stack pointer against the worker's own slot (`STACKS`, `STACK_SZ`).
-    # Windows threads have stacks of the system's making, so there is no limit there;
-    # deep recursion meets the guard page instead.
+    # Windows threads have stacks of the system's making. x86-64 code checks each thread against its own stack
+    # (x64 `WIN_STACK_KEEP`, ADR 1473) and never reads this limit; arm64 Windows (experimental) has no check on a
+    # worker, so deep recursion there meets the guard page.
     if target() == 3
         store64(global(STACK_LIMIT), 0)
     # macOS may place the region above the main stack, where no worker's stack pointer is below the
@@ -367,6 +368,7 @@ fn task_start(rec int)
     unlock(p + P_LOCK)
     if idle > 0
         futex_wake(p + P_SEQ, 1)
+        park_kick(1)
     if fresh >= 0
         start_thread(p, fresh)
 
@@ -449,6 +451,12 @@ fn worker_main(idx int)
         # Between tasks is a safe point: park if a collection wants the world.
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
+        # A parked task of this worker whose sleep is over goes first (conc.task.12).
+        done := park_due(p, idx)
+        if done != 0
+            if done > 0
+                task_ran(p, idx, done)
+            continue
         lock(p + P_LOCK)
         rec := load64(p + P_HEAD)
         # Past the cap `set_threads` lowered: take nothing, sleep (conc.par.18).
@@ -481,16 +489,10 @@ fn worker_main(idx int)
                 spare_clear(p, idx + 1)
             if load64(rec + T_ID) == PAR_RUNNER
                 par_run(rec, idx)
-            else
-                dispatch(load64(rec + T_ID), rec)
-            store64(p + P_CUR + 8 * idx, 0)
-            held_release(idx + 1)
-            if failed()
-                # The task's own error (conc.task.6) waits for `wait`.
-                store64(rec + T_RESULT, err_box())
-                finish_task(rec, 4)
-            else
-                finish_task(rec, 2)
+            elif not park_run(p, idx, rec)
+                # It parked (conc.task.12): it ends later, from `park_due`.
+                continue
+            task_ran(p, idx, rec)
         else
             if not spun
                 # Regions follow each other in a program that runs them: look for the
@@ -504,7 +506,7 @@ fn worker_main(idx int)
                 es := load64(p + P_ESEQ)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) + 1)
                 unlock(p + P_LOCK)
-                futex_wait(p + P_ESEQ, es.bit_and(4294967295))
+                park_idle(idx, p + P_ESEQ, es.bit_and(4294967295))
                 lock(p + P_LOCK)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) - 1)
                 unlock(p + P_LOCK)
@@ -512,10 +514,21 @@ fn worker_main(idx int)
             s := load64(p + P_SEQ)
             store64(p + P_IDLE, load64(p + P_IDLE) + 1)
             unlock(p + P_LOCK)
-            futex_wait(p + P_SEQ, s.bit_and(4294967295))
+            park_idle(idx, p + P_SEQ, s.bit_and(4294967295))
             lock(p + P_LOCK)
             store64(p + P_IDLE, load64(p + P_IDLE) - 1)
             unlock(p + P_LOCK)
+
+## Task `rec` ran to its end on worker `idx`: release its locks and publish its result.
+fn task_ran(p int, idx int, rec int)
+    store64(p + P_CUR + 8 * idx, 0)
+    held_release(idx + 1)
+    if failed()
+        # The task's own error (conc.task.6) waits for `wait`.
+        store64(rec + T_RESULT, err_box())
+        finish_task(rec, 4)
+    else
+        finish_task(rec, 2)
 
 ## Publish a task's end (its result is already stored) and wake its waiters.
 fn finish_task(rec int, state int)
@@ -673,6 +686,7 @@ fn wait_enter()
     unlock(p + P_LOCK)
     if wake
         futex_wake(p + P_SEQ, 1)
+        park_kick(1)
     if fresh >= 0
         start_thread(p, fresh)
 
@@ -1392,6 +1406,7 @@ fn task_set_threads(n int)
     store64(p + P_SEQ, load64(p + P_SEQ) + 1)
     unlock(p + P_LOCK)
     futex_wake(p + P_SEQ, MAXW)
+    park_kick(MAXW)
 
 ## `task.cores_logical()` (conc.par.28): the logical cores this process may run on.
 fn task_cores_logical() int
@@ -1802,7 +1817,9 @@ fn gc_scan_threads()
 # ---- Mutex and TaskGroup (conc.share.5, conc.task.8) ----
 #
 # A mutex is a record: +0 lock word, +8 the value (as an optional holds it),
-# +16 the holder's thread id or 0, +24 wake word. A group is a record: +0 the
+# +16 the holder's thread id or 0, +24 wake word, +32 the next mutex its
+# holder holds, +40 state (M_INPLACE, M_POISON), +48 the trap message of a
+# poisoned mutex (ADR 1515), +56 how many threads sleep on the wake word. A group is a record: +0 the
 # count, +8 whether `wait_all` has run, +16 the array of task records.
 
 M_LOCK := 0
@@ -1810,9 +1827,17 @@ M_VAL := 8
 M_OWN := 16
 M_WAKE := 24
 M_NEXT := 32
+M_STATE := 40
+M_WHERE := 48
+M_SLEEPERS := 56
+
+# A `with` block is changing the value in place (conc.share.6).
+M_INPLACE := 1
+# A task trapped inside such a block: the value may be half-written.
+M_POISON := 2
 
 fn mutex_new(v int) int
-    m := alloc(40, KIND_ENV)
+    m := alloc(64, KIND_ENV)
     store64(m + M_VAL, v)
     m
 
@@ -1840,6 +1865,7 @@ fn mutex_enter(m int, take bool) int
             race_acquire(m)
             return 1
         w := load64(m + M_WAKE)
+        atomic_add(m + M_SLEEPERS, 1)
         unlock(m + M_LOCK)
         k := worker_index()
         if k >= 0
@@ -1847,31 +1873,88 @@ fn mutex_enter(m int, take bool) int
         prog_wait(m + M_WAKE, w, "a mutex another task holds", false)
         if k >= 0
             wait_leave()
+        atomic_add(m + M_SLEEPERS, -1)
     0
 
 fn mutex_leave(m int)
     race_release(m)
     unlock(m + M_LOCK)
 
-## `m.get()`.
+## The trap message of a poisoned mutex (conc.share.6, ADR 1515) left in
+## `CHAN_FAULT`: 0 when it is poisoned, else 1.
+fn mutex_poison_fault(m int) int
+    if load64(m + M_STATE).bit_and(M_POISON) == 0
+        return 1
+    store64(global(CHAN_FAULT), load64(m + M_WHERE))
+    0
+
+## `m.get()`: hold the mutex while the value is copied, since a `with` block
+## changes it in place (conc.share.5, ADR 1515). 1 when this call took it, 2
+## when this thread held it already (after `lock`), 0 with the trap message
+## in `CHAN_FAULT` when it is poisoned. `mutex_val` reads the value and
+## `mutex_drop` lets it go.
+fn mutex_hold(m int) int
+    det_yield()
+    if mutex_enter(m, true) == 0
+        return 2
+    if mutex_poison_fault(m) == 0
+        held_drop(m)
+        store64(m + M_OWN, 0)
+        mutex_wake(m)
+        mutex_leave(m)
+        return 0
+    mutex_leave(m)
+    1
+
+fn mutex_val(m int) int
+    load64(m + M_VAL)
+
+fn mutex_drop(m int, h int)
+    if h != 1
+        return
+    lock(m + M_LOCK)
+    held_drop(m)
+    store64(m + M_OWN, 0)
+    mutex_wake(m)
+    race_release(m)
+    unlock(m + M_LOCK)
+
+## Wake the tasks waiting for `m` (its lock word is held). A sleeper counts
+## itself under the lock before it sleeps, so with none the system call is
+## skipped.
+fn mutex_wake(m int)
+    store64(m + M_WAKE, (load64(m + M_WAKE) + 1).bit_and(4294967295))
+    if atomic_load(m + M_SLEEPERS) != 0
+        futex_wake(m + M_WAKE, 1000000)
+    det_wake(m + M_WAKE)
+    atomic_add(global(CHAN_EPOCH), 1)
+
+## `m.get()` of a value that needs no copy.
 fn mutex_get(m int) int
     det_yield()
     mutex_enter(m, false)
+    if mutex_poison_fault(m) == 0
+        mutex_leave(m)
+        return 0
     v := load64(m + M_VAL)
     mutex_leave(m)
     v
 
-## `m.set(v)`.
+## `m.set(v)`: also gives a poisoned mutex a known value again (ADR 1515).
 fn mutex_set(m int, v int)
     det_yield()
     mutex_enter(m, false)
     store64(m + M_VAL, v)
+    store64(m + M_STATE, 0)
     mutex_leave(m)
 
 ## `m.swap(v)`: the old value.
 fn mutex_swap(m int, v int) int
     det_yield()
     mutex_enter(m, false)
+    if mutex_poison_fault(m) == 0
+        mutex_leave(m)
+        return 0
     old := load64(m + M_VAL)
     store64(m + M_VAL, v)
     mutex_leave(m)
@@ -1882,8 +1965,26 @@ fn mutex_lock(m int) int
     det_yield()
     if mutex_enter(m, true) == 0
         return mutex_fault("`lock` while already holding the mutex")
+    if mutex_poison_fault(m) == 0
+        held_drop(m)
+        store64(m + M_OWN, 0)
+        mutex_wake(m)
+        mutex_leave(m)
+        return 0
     v := load64(m + M_VAL)
     mutex_leave(m)
+    v
+
+## `with m as mut x` (conc.share.6, ADR 1515): `m.lock()`, and the block
+## changes the value in place. `msg` is the trap message, naming the block,
+## for every later use if a trap inside it poisons the mutex.
+fn mutex_with(m int, msg str) int
+    v := mutex_lock(m)
+    if v != 0
+        lock(m + M_LOCK)
+        store64(m + M_STATE, M_INPLACE)
+        store64(m + M_WHERE, str_addr(msg))
+        unlock(m + M_LOCK)
     v
 
 ## `m.unlock(v)`: 0, or the message of the trap.
@@ -1894,12 +1995,10 @@ fn mutex_unlock(m int, v int) int
         unlock(m + M_LOCK)
         return str_addr("`unlock` without holding the mutex from `lock`")
     store64(m + M_VAL, v)
+    store64(m + M_STATE, 0)
     held_drop(m)
     store64(m + M_OWN, 0)
-    store64(m + M_WAKE, (load64(m + M_WAKE) + 1).bit_and(4294967295))
-    futex_wake(m + M_WAKE, 1000000)
-    det_wake(m + M_WAKE)
-    atomic_add(global(CHAN_EPOCH), 1)
+    mutex_wake(m)
     race_release(m)
     unlock(m + M_LOCK)
     0
@@ -2028,19 +2127,19 @@ fn held_drop(m int)
     if load64(at) == m
         store64(at, load64(m + M_NEXT))
 
-## A task ended or trapped while holding mutexes: release them, keeping the
-## values they had (conc.share.5, conc.share.6).
+## A task ended or trapped while holding mutexes: release them. A value
+## from `lock` stays as it was (conc.share.5); one a `with` block was
+## changing in place is poisoned (conc.share.6, ADR 1515).
 fn held_release(slot int)
     at := pool() + P_HELD + 8 * slot
     while load64(at) != 0
         m := load64(at)
         store64(at, load64(m + M_NEXT))
         lock(m + M_LOCK)
+        if load64(m + M_STATE).bit_and(M_INPLACE) != 0
+            store64(m + M_STATE, M_POISON)
         store64(m + M_OWN, 0)
-        store64(m + M_WAKE, (load64(m + M_WAKE) + 1).bit_and(4294967295))
-        futex_wake(m + M_WAKE, 1000000)
-        det_wake(m + M_WAKE)
-        atomic_add(global(CHAN_EPOCH), 1)
+        mutex_wake(m)
         unlock(m + M_LOCK)
 
 # ---- cancellation (conc.cancel.1-4) ----
@@ -2177,7 +2276,7 @@ fn win_start_thread(p int, idx int)
         import_call("SwitchToThread", 0, 0, 0, 0)
     store64(p + P_NEWT + 8, idx)
     # STACK_SIZE_PARAM_IS_A_RESERVATION: STACK_SZ bytes of address space, committed as used.
-    h := import_call("CreateThread", 0, STACK_SZ, fn_addr("rt.win_thread_entry"), 0, 0, 0)
+    h := import_call("CreateThread", 0, STACK_SZ, fn_addr("rt.win_thread_entry"), 0, 65536, 0)
     if h == 0
         err_begin()
         out_str("CreateThread failed, error ")

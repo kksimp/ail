@@ -35,7 +35,7 @@ The full set of import paths, which the compiler's module list
 | `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
 | `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
-| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
+| `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
 compile-time error that lists the modules. *(ADR 0157, ADR 1126)*
@@ -49,7 +49,7 @@ its signatures.
 **Experimental modules.** A module first released after 0.2.0 is *experimental* in 0.3: its names, signatures
 and behaviour may change in a minor release. Each is tested like the others. The experimental modules are
 `std.barcode`, `std.base32`, `std.base58`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cloud.s3`, `std.cron`,
-`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
+`std.db`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.decimal`, `std.encoding`, `std.feed`, `std.gpu`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.graphql`,
 `std.html`, `std.humanize`, `std.i18n`, `std.image`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`,
 `std.image.png`, `std.image.webp`, `std.ini`, `std.jobs`, `std.jwt`, `std.lane`, `std.lru`, `std.markdown`, `std.msgpack`,
 `std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.smtp`, `std.net.sse`,
@@ -149,7 +149,7 @@ imports something else under it. A local with the name hides the module to
 the end of the local's block: calling a built-in module's function through it
 is a compile-time error that says so. The parts of another module that are
 not in the index (`std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`,
-`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.quant`, `std.gpu.token`,
+`std.db.redis`, `std.gfx.host`, `std.gfx.watch`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`,
 `std.net.acme`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`,
 `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`,
 `std.ui.widgets`) still need `use`. `use std.NAME` stays valid and behaves as `std.use.1`.
@@ -1363,6 +1363,31 @@ fn main()
     print(crypto.open_aes_gcm(key, g, b"") != none)             # true
 ```
 
+**std.crypto.12** — `aead_seal(suite str, key bytes, nonce bytes, plaintext bytes, aad bytes) bytes` encrypts with the caller's 12-byte `nonce` and gives the ciphertext and the 16-byte tag, nothing else; `aead_open(suite, key, nonce, sealed, aad) bytes?` reverses it. `suite` names the AEAD as TLS 1.3 does: `"TLS_AES_128_GCM_SHA256"` (a 16-byte key), `"TLS_AES_256_GCM_SHA384"` or `"TLS_CHACHA20_POLY1305_SHA256"` (32-byte keys). `aead_open` gives `none` when `sealed` is shorter than 16 bytes or its tag doesn't match, checking the tag in constant time before it decrypts. Another suite name, a key of the wrong length, a nonce that is not 12 bytes or a plaintext over 68719476704 bytes traps. This is the AEAD of QUIC and TLS records (RFC 9001 section 5.3), where the nonce is the IV xored with the packet number: **a nonce must never repeat under one key**, which `seal` (std.crypto.9) makes impossible and this does not. No effects; unaudited, as std.crypto.9. *(ADR 1504)*
+
+**std.crypto.13** — `hp_mask(suite str, key bytes, sample bytes) bytes` is the five-byte QUIC header protection mask of RFC 9001 section 5.4 for the 16-byte `sample`. It is the first five bytes of AES-128 or AES-256 of the sample as one block, or for `"TLS_CHACHA20_POLY1305_SHA256"` five bytes of ChaCha20 key stream with the sample's first four bytes (little-endian) as the block counter and its other twelve as the nonce. Suites, key lengths and traps are as std.crypto.12's; a sample that is not 16 bytes traps. No effects. *(ADR 1504)*
+
+**std.crypto.14** — `hkdf_extract(hash str, salt bytes, ikm bytes) bytes` is HKDF-Extract (RFC 5869), as long as the hash. `hkdf_expand_label(hash str, secret bytes, label str, context bytes, length int) bytes` is TLS 1.3's HKDF-Expand-Label (RFC 8446 section 7.1), which puts `"tls13 "` before `label`; `hash` is `"sha256"` or `"sha384"`; an empty `salt` is a hash length of zeros, and another hash name, a `secret` that is not a hash length, a `label` over 249 bytes, a `context` over 255 bytes or a `length` outside 0 to 255 hash lengths traps. QUIC derives its keys with labels `"quic key"`, `"quic iv"`, `"quic hp"` and `"quic ku"`. No effects. *(ADR 1504)*
+
+```ail rules=std.crypto.12,std.crypto.13,std.crypto.14
+use std.crypto
+
+fn main()
+    # RFC 9001 appendix A.1: the client's Initial keys for connection ID 8394c8f03e515708.
+    salt := bytes.from_hex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a") else b""
+    initial := crypto.hkdf_extract("sha256", salt, bytes.from_hex("8394c8f03e515708") else b"")
+    secret := crypto.hkdf_expand_label("sha256", initial, "client in", b"", 32)
+    key := crypto.hkdf_expand_label("sha256", secret, "quic key", b"", 16)
+    print(key.hex())                                       # 1f369613dd76d5467730efcbe3b1a22d
+    hp := crypto.hkdf_expand_label("sha256", secret, "quic hp", b"", 16)
+    sample := bytes.from_hex("d1b1c98dd7689fb8ec11d242b123dc9b") else b""
+    print(crypto.hp_mask("TLS_AES_128_GCM_SHA256", hp, sample).hex())   # 437b9aec36
+    nonce := bytes.from_hex("fa044b2f42a3fd3b46fb255e") else b""
+    sealed := crypto.aead_seal("TLS_AES_128_GCM_SHA256", key, nonce, b"ping", b"header")
+    back := crypto.aead_open("TLS_AES_128_GCM_SHA256", key, nonce, sealed, b"header") else b""
+    print(back.to_str() else "")                          # ping
+```
+
 ## Standard input and output: `std.io`
 
 **std.io.1** — `read_line() str?` reads one line from standard input,
@@ -1469,6 +1494,25 @@ fn main()
         print(io.read_line() else "")
     else
         print("no input yet")
+```
+
+**std.io.9** — `redirect_stderr(path str, append bool) ! fs.IoError` reopens standard error on the file
+`path`. The file is created if missing, added to when `append` is true and emptied first when it is false, and from then on
+`io.eprint`, `std.log` and the runtime's trap reports write to the file, and a process started later
+inherits it; output buffered before the call goes to the old standard error. A second call reopens (after a
+log rotation, for example) and closes the previous file. A file that can't be opened leaves standard error
+as it was and fails with its `fs.IoError`. On Linux and macOS the file becomes descriptor 2; on Windows it
+becomes the standard error handle. *(ADR 1502)*
+
+```ail rules=std.io.9
+use std.io
+use std.fs
+
+fn main() ! fs.IoError
+    log := "{fs.temp_dir()}/error.log"
+    io.redirect_stderr(log, false)?
+    io.eprint("worker 3 restarted")
+    print(fs.read_text(log)?.trim())
 ```
 
 ## Processes: `std.proc`
@@ -1669,6 +1713,27 @@ fn main()
     print(proc.pid() > 0)                  # true
 ```
 
+**std.proc.16** — `drop_privileges(user str, group str) ! ProcError` makes the
+program run on as `user` and `group`, so a server started as root binds its
+ports and then gives root up. Each is a name or a number; `group` `""` is the
+user's own group. The supplementary groups become that one group, then the
+group and the user change, and the change is checked: afterwards the program
+can't take root back. A user or group that doesn't exist fails with kind
+`not_found` (`cmd` names it), a change the program may not make (it isn't root)
+with `permission`, and Windows with `other`. Dropping to the user the program
+already runs as changes nothing. Linux changes the user of one thread at a
+time, so on Linux the call traps (`std.proc.16`) when the program already runs
+more than one thread: call it before starting tasks or servers, right after
+`net.listen`. Needs the `proc` and `io` capabilities. *(ADR 1538)*
+
+```ail rules=std.proc.16
+use std.proc
+
+fn main()
+    proc.drop_privileges("no-such-user", "") else err
+        print(err.kind)                    # proc.ProcKind.NotFound
+```
+
 ## Signals: `std.os`
 
 **std.os.1** — `signals(names List[str]) Channel[str]` returns a channel that
@@ -1704,6 +1769,34 @@ fn main()
     stop := os.signals(["INT", "TERM"])
     name := stop.recv() else return
     print("{name}: shutting down")
+    stop.close()
+```
+
+**std.os.6** — `service(name str) ! IoError` makes the program the Windows
+service `name`: it registers with the Service Control Manager and reports the
+service running. It fails with kind `other` when the Service Control Manager
+did not start the process (so one program also runs from a console), when
+`name` is empty or longer than 256 bytes, on a second call, and on ARM64
+Windows for now. On Linux and macOS it does nothing and succeeds, since
+systemd and launchd need no call. Needs the `proc` capability. *(ADR 1517)*
+
+**std.os.7** — While the program runs as a service, a stop or shutdown request
+from the Service Control Manager is delivered as `"TERM"` to the channels of
+`signals` (std.os.1) and the service is reported stopping; when no open channel
+names `"TERM"`, the service is reported stopped and the process ends, as an
+unhandled `"TERM"` ends it elsewhere. When the program ends, however it ends,
+the service is reported stopped with the exit status, so a trap shows as a
+failed service. *(ADR 1517)*
+
+```ail norun rules=std.os.6,std.os.7
+use std.os
+
+fn main()
+    os.service("example") else err
+        print("not started as a service: {err.kind}")
+    stop := os.signals(["INT", "TERM"])
+    sig := stop.recv() else return
+    print("stopping on {sig}")
     stop.close()
 ```
 
@@ -1917,7 +2010,7 @@ handle are used from one task at a time (`Server.accept` excepted). After
 `close`, every operation fails with kind `closed`. `read_bytes` and
 `write_bytes` are the undecoded forms (`std.net.16`). *(ADR 0421)*
 
-**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1. `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` keeps 128. `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
+**std.net.103** — `listen_with(addr str, opts ListenOptions) Listener ! NetError` is `listen` with options. `listen_options() ListenOptions` gives the defaults: `reuse_port` false, `backlog` 511, `fd` -1; `backlog` (1 to 65535, else kind `bad_request`) is how many connections the kernel queues before `accept` takes them, capped by the system's own limit; `listen` keeps 128; `reuse_port` true sets `SO_REUSEPORT`, so listeners of any process of the same user can bind the same address and port, each also asking for it; on Linux the kernel spreads new connections over them. It fails with kind `other` on Windows. `fd` 0 or more adopts an inherited listening socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't a listening TCP socket fails with kind `bad_request`, and Windows fails with kind `other`. `l.fd() int` is the listener's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS a listener's descriptor stays open in child processes (`std.proc`), so a program hands its listeners to a new version of itself by passing `l.fd()` to it, for upgrades with no refused connection. *(ADR 1537)*
 
 ```ail norun rules=std.net.103
 use std.net
@@ -2180,7 +2273,7 @@ fn main() !
     print(r.status)
 ```
 
-**std.net.96** — `c.send_file(fd int, offset int, count int) int ! NetError` writes `count` bytes of an open file to the connection `c`, starting at byte `offset` of the file, and returns how many it sent: `count`, or fewer when the file ends first (0 when `offset` is at or past the end). `fd` is a descriptor from `fs.fd_open(path, 0)` (`std.fs.45`); the call does not move or close it, so one descriptor can serve many requests and ranges. On a plain TCP connection on Linux and macOS the kernel copies the bytes from the file to the socket (`sendfile`), so they never pass through the program's memory. On a TLS connection, and on Windows, the runtime reads the file in 64 KiB parts and writes each as `write_bytes` would; the result is the same bytes. A write that makes no progress for the connection's timeout fails with kind `timed_out`, as `write` does. A negative `offset` or `count` traps. *(ADR 1530)*
+**std.net.96** — `c.send_file(fd int, offset int, count int) int ! NetError` writes `count` bytes of an open file to the connection `c`, starting at byte `offset` of the file, and returns how many it sent: `count`, or fewer when the file ends first (0 when `offset` is at or past the end). `fd` is a descriptor from `fs.fd_open(path, 0)` (`std.fs.45`); the call does not move or close it, so one descriptor can serve many requests and ranges. On a plain TCP connection the kernel copies the bytes from the file to the socket (`sendfile` on Linux and macOS, `TransmitFile` on Windows), so they never pass through the program's memory. On a TLS connection, and for a file the kernel can't send this way, the runtime reads the file in 64 KiB parts and writes each as `write_bytes` would; the result is the same bytes. A write that makes no progress for the connection's timeout fails with kind `timed_out`, as `write` does. A negative `offset` or `count` traps. *(ADR 1530, ADR 1507)*
 
 ```ail norun rules=std.net.96
 use std.fs
@@ -2300,7 +2393,7 @@ fn main() ! net.NetError
     c.close()
 ```
 
-**std.net.97** — Certificates from text, one listener for many names. `listen_tls_certs(addr str, certs List[TlsCert], protocols List[str]) Listener ! NetError` is `listen_tls_alpn` (`std.net.49`) with any number of certificates, where `struct TlsCert { cert str, key str }` holds a certificate chain and its private key as PEM text, of the kinds `std.net.46` takes. Each handshake answers with one pair, picked by the host name the client sent in its `server_name` extension (SNI, RFC 6066), compared without case and without a final dot:
+**std.net.97** — Certificates from text, one listener for many names. `listen_tls_certs(addr str, certs List[TlsCert], protocols List[str]) Listener ! NetError` is `listen_tls_alpn` (`std.net.49`) with any number of certificates, where `struct TlsCert { cert str, key str }` holds a certificate chain and its private key as PEM text, of the kinds `std.net.46` takes; each handshake answers with one pair, picked by the host name the client sent in its `server_name` extension (SNI, RFC 6066), compared without case and without a final dot:
 
 1. the first pair whose certificate lists that exact name among its DNS subject alternative names;
 2. else the first whose wildcard name (`*.example.com`) covers it, which matches one label only;
@@ -2324,6 +2417,19 @@ fn main() !
     l.set_certs([pair("example.com")?, pair("wildcard.example.net")?])?
 ```
 
+**std.net.114** — `l.start_tls(certs List[TlsCert], protocols List[str]) ! NetError` makes the plain listener `l` a TLS listener, as if `listen_tls_certs` (std.net.97) had opened it with `certs` and `protocols`: every `accept` from then on runs the TLS handshake. It serves a listener from `listen_with` (std.net.103), so a TLS port can share its port, set its backlog, or adopt an inherited descriptor. It fails with kind `bad_request` on a listener that already speaks TLS (`set_certs` changes its certificates) and for an empty `certs`, with kind `tls` for a pair that does not load, and with kind `closed` on a closed listener; on a failure the listener stays as it was. *(ADR 1511)*
+
+```ail norun rules=std.net.114
+use std.fs
+use std.net
+
+fn main() !
+    l := net.listen("0.0.0.0:443")?                            # or `listen_with`, std.net.103
+    l.start_tls([net.TlsCert(cert: fs.read_text("site.pem")?, key: fs.read_text("site.key")?)], ["h2", "http/1.1"])?
+    c := l.accept()?
+    print(c.alpn())
+```
+
 **std.net.98** — Session resumption on the TLS server (RFC 8446 section 2.2). After each full handshake a TLS listener sends the client one session ticket: the session's suite, its pre-shared key, its server name and the time it was issued, sealed with AES-256-GCM under the listener's ticket key. A client that offers the ticket back (`pre_shared_key` with `psk_dhe_ke`) gets a resumed handshake: no Certificate and no CertificateVerify, and a fresh X25519 exchange, so a stolen ticket key does not expose past sessions' traffic. The server keeps no session cache. A ticket is accepted only on the first ClientHello (not after a HelloRetryRequest), for up to 7200 seconds after it was issued, for the same cipher suite and the same server name; otherwise the handshake is a full one, as it is for a client that offers no ticket. A ticket whose binder doesn't verify fails the handshake with the alert `decrypt_error`. Early data (0-RTT) is never accepted. The ticket key is 32 random bytes made when the listener opens, kept by `set_certs` (`std.net.97`), and never leaves the process, so tickets from one process are not accepted by another. `c.resumed() bool` on a `Conn` from a TLS listener says whether its handshake resumed a session; it is `false` on any other connection. The client side is `std.tls.5`. *(ADR 1532)*
 
 ```ail norun rules=std.net.98
@@ -2338,7 +2444,7 @@ fn main() !
         c.close()
 ```
 
-**std.net.99** — TLS 1.2 on a TLS listener, for clients that don't speak TLS 1.3. `l.allow_tls12(on bool) ! NetError` on a `Listener` from `listen_tls`, `listen_tls_alpn` or `listen_tls_certs` lets handshakes that start afterwards use TLS 1.2 (RFC 5246) when the client offers no TLS 1.3; it fails with kind `bad_request` on a listener without TLS. Off by default, so a listener speaks TLS 1.3 only (`std.net.47`) until a program asks. The TLS 1.2 handshake takes only ephemeral ECDH, over X25519 or else secp256r1, with an AEAD: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `..._AES_256_GCM_SHA384` and `..._CHACHA20_POLY1305_SHA256` for an ECDSA key, and the same three `TLS_ECDHE_RSA_...` suites for an RSA key, in the client's order of preference. The ServerKeyExchange is signed with ECDSA P-256 and SHA-256, or for RSA with RSA-PSS when the client offers it and else PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512; the certificate is picked as in `std.net.97`. The extended master secret (RFC 7627) is used when the client offers it, `renegotiation_info` (RFC 5746) is answered, and the server random carries the TLS 1.3 downgrade marker (RFC 8446 section 4.1.3). A client offering only TLS 1.1 or older, none of these suites or groups, or no `signature_algorithms` gets an alert and is dropped. There is no static RSA key exchange, no CBC suite, no renegotiation (a request for it ends the connection), no session resumption and no client certificate. `c.tls_version() str` is `"1.3"` or `"1.2"` on a TLS connection and `""` on any other. *(ADR 1533)*
+**std.net.99** — TLS 1.2 on a TLS listener, for clients that don't speak TLS 1.3. `l.allow_tls12(on bool) ! NetError` on a `Listener` from `listen_tls`, `listen_tls_alpn` or `listen_tls_certs` lets handshakes that start afterwards use TLS 1.2 (RFC 5246) when the client offers no TLS 1.3; it fails with kind `bad_request` on a listener without TLS; off by default, so a listener speaks TLS 1.3 only (`std.net.47`) until a program asks. The TLS 1.2 handshake takes only ephemeral ECDH, over X25519 or else secp256r1, with an AEAD: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `..._AES_256_GCM_SHA384` and `..._CHACHA20_POLY1305_SHA256` for an ECDSA key, and the same three `TLS_ECDHE_RSA_...` suites for an RSA key, in the client's order of preference. The ServerKeyExchange is signed with ECDSA P-256 and SHA-256, or for RSA with RSA-PSS when the client offers it and else PKCS#1 v1.5 with SHA-256, SHA-384 or SHA-512; the certificate is picked as in `std.net.97`. The extended master secret (RFC 7627) is used when the client offers it, `renegotiation_info` (RFC 5746) is answered, and the server random carries the TLS 1.3 downgrade marker (RFC 8446 section 4.1.3). A client offering only TLS 1.1 or older, none of these suites or groups, or no `signature_algorithms` gets an alert and is dropped. There is no static RSA key exchange, no CBC suite, no renegotiation (a request for it ends the connection), no session resumption and no client certificate. `c.tls_version() str` is `"1.3"` or `"1.2"` on a TLS connection and `""` on any other. *(ADR 1533)*
 
 ```ail norun rules=std.net.99
 use std.net
@@ -2393,6 +2499,65 @@ fn main() !
     c := l.accept()?
     print("hello {c.client_name()}")
     c.close()
+```
+
+**std.net.104** — `l.tls_suites(names List[str]) ! NetError` on a TLS listener sets the cipher suites that handshakes starting afterwards accept, in the server's order of preference. Each name is an IANA name (`TLS_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`) or, for TLS 1.2, the OpenSSL name (`ECDHE-ECDSA-AES128-GCM-SHA256`) of a suite of `std.net.47` or `std.net.99`; the handshake picks the first listed suite the client offers (for TLS 1.2, the first for the key the certificate choice gave), whatever the client's own order, and ends with `handshake_failure` when the client offers none of them. A version none of whose suites is listed keeps all of them, in the client's order, so a list of TLS 1.2 suites leaves TLS 1.3 as it was. It fails with kind `bad_request`, changing nothing, on a listener without TLS, an empty list, a name that isn't one of these suites, or a name given twice. `set_certs`, `set_ocsp`, `allow_tls12` and `verify_clients` keep the setting, and a second call replaces it. *(ADR 1503)*
+
+```ail norun rules=std.net.104
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:8443", "cert.pem", "key.pem")?
+    l.allow_tls12(true)?
+    l.tls_suites(["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256", "ECDHE-ECDSA-AES256-GCM-SHA384"])?
+    c := l.accept()?
+    c.close()
+```
+
+**std.net.105** — `net.quic_tls(l Listener, protocols List[str], params bytes) QuicTls ! NetError` starts the server side of a QUIC connection's TLS 1.3 handshake (RFC 9001 section 4), which carries handshake messages in CRYPTO frames with no TLS records. It answers with `l`'s certificate set as it is at the call (`std.net.97`, picked by SNI), `l`'s `tls_suites` order (`std.net.104`) and client-certificate setting (`std.net.102`), so a TLS port and its QUIC port serve the same certificates and `set_certs` reaches handshakes that start afterwards. It chooses among `protocols` by ALPN and sends `params`, the encoded QUIC transport parameters, in the quic_transport_parameters extension. It fails with kind `bad_request` when `l` has no TLS, `protocols` is empty or a protocol name is not 1 to 255 bytes, or `params` is over 65000 bytes. TLS 1.2 never applies, no session ticket is issued and early data is never accepted. *(ADR 1505)*
+
+**std.net.106** — On a `QuicTls` `q`, `q.feed(level int, data bytes) ! NetError` takes the CRYPTO bytes the client sent at `level` (0 Initial, 2 Handshake), in order and in pieces of any size, and runs the handshake as far as they allow. `q.take(level int) bytes` gives the CRYPTO bytes to send at a level since the last `take` (the ServerHello or HelloRetryRequest at 0, the rest at 2); `q.secret(level int, write bool) bytes` is the traffic secret of level 2 or 3 (1-RTT), the server's when `write` and the client's otherwise, empty until the handshake has made it; QUIC derives packet keys from it with `crypto.hkdf_expand_label` (`std.crypto.14`) using `q.suite()`, the TLS 1.3 suite name, empty before the ClientHello. `q.done()` is true once the client's Finished has verified; `q.peer_params()` is the client's transport parameters, `q.alpn()` the agreed protocol and `q.server_name()` the SNI name. Data at a level the handshake isn't at, or after it is done, is a failure. *(ADR 1505)*
+
+**std.net.107** — A QUIC handshake fails, with kind `tls`, on the TLS failures of `std.net.47` and when the client sends a legacy session id, offers no TLS 1.3, sends no quic_transport_parameters extension, or agrees no application protocol (RFC 9001 sections 8.1-8.4). After a failure every `feed` fails and `q.alert() int` is the TLS alert, which the program sends as the QUIC CONNECTION_CLOSE error code 0x100 plus the alert (RFC 9001 section 4.8); it is 0 otherwise. `q.close()` forgets the handshake. *(ADR 1505)*
+
+```ail norun rules=std.net.105,std.net.106,std.net.107
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:443", "cert.pem", "key.pem")?
+    q := net.quic_tls(l, ["h3"], b"\x04\x04\x80\x10\x00\x00")?
+    q.feed(0, b"")?                       # the CRYPTO bytes of the client's Initial packets
+    hello := q.take(0)                    # to send in the server's Initial packets
+    keys := q.secret(2, true)             # Handshake keys, with q.suite()
+    print("{hello.len()} {keys.len()} {q.done()} {q.alert()}")
+    q.close()
+```
+
+**std.net.115** — `l.on_demand(wait_ms int) ! NetError` makes a TLS listener get certificates on demand: a handshake whose server name (SNI) no pair of `l` covers, by exact or wildcard name, queues the name and waits up to `wait_ms` (1 to 60000) for the program to add a pair that covers it with `set_certs` (std.net.97), then answers with it. A handshake still uncovered when the wait ends, or one that sent no name, goes on with the pair std.net.97 picks. The wait runs in the `accept` that runs the handshake, so a server with on-demand names accepts from several tasks. The setting survives `set_certs`. It fails with kind `bad_request` on a listener without TLS or for a wait out of range. *(ADR 1512)*
+
+**std.net.116** — `l.unknown_name(ms int) str? ! NetError` gives the next name a handshake queued (std.net.115), lower case, waiting up to `ms` for one (0 does not wait), and `none` when none came. A name waits in the queue once, but is queued again by a later handshake once taken, so a program that is still fetching a certificate may see it twice. The program decides whether a name is allowed (Caddy's `ask`) and how its certificate is got. It fails with kind `bad_request` before `on_demand` and kind `closed` on a closed listener. *(ADR 1512)*
+
+```ail norun rules=std.net.115,std.net.116
+use std.fs
+use std.net
+
+fn issue(l net.Listener, first net.TlsCert) !
+    mut certs := [first]
+    while true
+        name := l.unknown_name(60000)? else continue
+        if fs.exists("certs/{name}.pem")                        # an allowed name with a certificate
+            certs.push(net.TlsCert(cert: fs.read_text("certs/{name}.pem")?, key: fs.read_text("certs/{name}.key")?))
+            l.set_certs(certs)?
+
+fn main() !
+    first := net.TlsCert(cert: fs.read_text("default.pem")?, key: fs.read_text("default.key")?)
+    l := net.listen_tls_certs("0.0.0.0:443", [first], ["http/1.1"])?
+    l.on_demand(10000)?
+    t := spawn issue(l, first)
+    c := l.accept()?
+    print(c.server_name())
+    c.close()
+    t.wait()?
 ```
 
 **std.net.50** — `c.start_tls(host str) ! NetError` runs the TLS 1.3 client handshake of `std.net.13`, for `host`, over a `Conn` that was opened in the clear, and makes the connection read and write the decrypted stream from then on; it is the upgrade of SMTP `STARTTLS` and its kin. The certificate rules are `std.net.5`'s. It fails with kind `protocol` when bytes were read from the connection and not yet used (nothing the peer sent in the clear may be taken as part of the session), with kind `other` when the connection already uses TLS, with kind `closed` on a closed connection, and with kind `tls` (or the transport's kind) when the handshake fails; after a failed handshake the connection is only fit to `close`. A program that reads with `read_line` should read the reply that precedes the upgrade and nothing more. *(ADR 1262)*
@@ -2599,6 +2764,37 @@ fn main() !
     c.close()
 ```
 
+**std.net.109** — `connect_unix(path str) Conn ! NetError` and `connect_unix_within(path str, ms int) Conn ! NetError` connect to the Unix-domain stream socket at `path` (Linux, macOS, Windows 10 and later), giving up after `ms` or the default connect time. The `Conn` is the TCP one: reads, writes, `set_timeout` and `close` behave as std.net.12 says. Its `peer()` is `unix:PATH`; A path that is empty, holds a NUL byte, or is longer than the system's limit (107 bytes, 103 on macOS) fails with kind `bad_url`; no socket at the path is `not_found`, a socket nobody listens on `refused`. The call needs write access to `path` under the program's `fs` policy and has the `net`, `io` and `fs` effects. *(ADR 1508)*
+
+**std.net.110** — `listen_unix(path str) Listener ! NetError` creates a Unix-domain stream socket file at `path` and listens on it; `accept` gives `Conn`s as a TCP listener does, and `l.addr()` is `unix:PATH`. An accepted connection's `peer()` is `unix:` (the client has no name). The socket file stays after `close`; a later `listen_unix` replaces a socket file that nobody listens on (Linux and macOS), but never another kind of file or a live socket (kind `bind`). File permissions follow the umask. Path rules, policy and effects are those of std.net.109. *(ADR 1508)*
+
+```ail rules=std.net.109,std.net.110
+use std.fs
+use std.net
+use std.proc
+
+fn serve(l net.Listener) !
+    c := l.accept()?
+    c.write("hi {c.read_line()?}\n")?
+    c.close()
+
+fn main() !
+    dir := "ail-unix-{proc.pid()}"                              # short: macOS allows 103 bytes
+    fs.make_dir(dir)?
+    path := "{dir}/app.sock"
+    l := net.listen_unix(path)?
+    t := spawn serve(l)
+    c := net.connect_unix(path)?
+    c.write("there\n")?
+    print(c.read_line()?)                                       # hi there
+    print(c.peer() == l.addr())                                 # true
+    c.close()
+    t.wait()?
+    l.close()
+    fs.remove(path)?
+    fs.remove(dir)?
+```
+
 **std.net.78** — `stats() Map[str, int]` gives the counters of the process's network use since it started, for tests and network panels: `connections_opened` (connections the process dialled, TCP only, any protocol), `connections_reused` (HTTP requests served by a connection from the pool, `std.net.19`), `tls_full_handshakes` and `tls_resumed_handshakes` (client handshakes, `std.tls.5`), `http1_requests` (HTTP/1.1 requests written, a request sent again counts again), `h2_streams` (HTTP/2 streams that ended with a response, `std.net.31`), and `bytes_in` and `bytes_out` (bytes the process's sockets received and sent, TLS records included). Every key is always present. The counters are shared by all tasks and only grow; the call has no effects (`std.net.1`) and is not recorded: under replay it reports the replaying process's own counters. *(ADR 1372)*
 
 ```ail norun rules=std.net.78
@@ -2612,6 +2808,23 @@ fn main() !
     print(after["http1_requests"] - before["http1_requests"])  # 1
 ```
 
+**std.net.111** — `relay(a Conn, b Conn, idle_ms int) (int, int) ! NetError` copies bytes both ways between two connections, plain or TLS, from the calling task, and returns how many went from `a` to `b` and from `b` to `a`. Bytes already read into either connection's buffer go first. It ends when either side ends its stream (a close, a TLS close_notify, a reset or a broken pipe) or when neither sends for `idle_ms`; it does not close either connection. A write that makes no progress for the receiving connection's timeout, or a TLS failure, fails with that connection's kind. `idle_ms` below 1, or `a` and `b` the same connection, fails with kind `other`. While it runs no other task may use `a` or `b`. *(ADR 1509)*
+
+```ail norun rules=std.net.111
+use std.net
+
+fn tunnel(client net.Conn) !
+    backend := net.connect("127.0.0.1", 9000)?
+    up, down := net.relay(client, backend, 60000)?
+    print("{up} bytes up, {down} down")
+    client.close()
+    backend.close()
+
+fn main() !
+    l := net.listen("127.0.0.1:8080")?
+    tunnel(l.accept()?)?
+```
+
 **std.net.79** — A signature that a certificate's issuer made is checked once per process: the TLS client keeps the pairs (certificate, issuer certificate) whose signature verified, as SHA-256 digests of their DER bytes, up to 256 pairs, oldest replaced first, behind a lock. The result depends on those two certificates alone, so a later handshake that sends the same chain skips the signature checks of the chain and still checks everything else (dates, names, usage, constraints, trust) and the server's own CertificateVerify signature. *(ADR 1372)*
 
 ```ail norun rules=std.net.79
@@ -2622,6 +2835,25 @@ fn main() !
     # A later handshake that gets the same chain skips the chain's signature checks.
     net.get("https://example.com/")?
     print("ok")
+```
+
+**std.net.112** — `tls_options() TlsOptions` gives the TLS client settings of `connect_tls`: `roots str` (PEM certificates to trust instead of the system's roots; `""` for the system's), `verify bool` (`true`), `server_name str` (the name sent as SNI and checked against the certificate; `""` for the host dialled), `client TlsCert?` (a certificate chain and key to present when the server asks; `none`), and `alpn List[str]` (protocols to offer, in order; empty for none). `verify = false` skips the chain and name checks but still requires the server to prove it holds its certificate's key; it is for tests and closed networks. *(ADR 1510)*
+
+**std.net.113** — `connect_tls_with(host str, port int, ms int, opts TlsOptions) Conn ! NetError` is `connect_tls_within` (std.net.77) with `opts`. It fails with kind `bad_request` before dialling when `roots` holds no PEM certificate, `server_name` is not a host name, or an ALPN name is empty, over 255 bytes, or the names total over 200 bytes; with kind `tls` when `client` does not parse; when the server asks for a certificate, `client` is sent with a CertificateVerify in a scheme the request lists (ECDSA P-256, or RSA-PSS for an RSA key); without one, or with no scheme in common, the client answers with no certificate. `c.alpn()` names the protocol the server chose from `alpn`, or `""`. Session tickets are cached per host and options, so a session is never resumed under different trust settings. `HTTPS_PROXY` applies as for `connect_tls`. *(ADR 1510)*
+
+```ail norun rules=std.net.112,std.net.113
+use std.fs
+use std.net
+
+fn main() !
+    mut o := net.tls_options()
+    o.roots = fs.read_text("internal-ca.pem")?
+    o.server_name = "app.internal"
+    o.client = net.TlsCert(cert: fs.read_text("proxy.pem")?, key: fs.read_text("proxy.key")?)
+    o.alpn = ["h2", "http/1.1"]
+    c := net.connect_tls_with("10.0.0.7", 8443, 3000, o)?
+    print(c.alpn())                                             # h2
+    c.close()
 ```
 
 **std.net.85** — `lookup_v6(host str) List[str] ! NetError` gives every IPv6 address of `host`, and `lookup_all(host str) List[str] ! NetError` every address of both families with the IPv6 ones first, each family in the resolver's order and without repeats; both fail with kind `NotFound` for a name with none of the family asked for. `lookup` keeps giving IPv4 addresses only. *(ADR 1376)*
@@ -2648,6 +2880,24 @@ fn main() !
     c := net.connect("localhost", port)?                        # ::1 first, then 127.0.0.1
     print(c.peer().starts_with("127.0.0.1:"))                   # true
     c.close()
+    l.close()
+```
+
+**std.net.108** — `c.local() str` is the address of this end of a connection, as the system has it (`getsockname`), in the text `c.peer()` uses: `ip:port`, or `[v6]:port` for IPv6 (std.net.86). A connection accepted on a listener bound to `0.0.0.0` or `[::]` gives the address the client actually reached; it works the same for plain and TLS connections, and is `""` once the connection is closed. *(ADR 1506)*
+
+```ail rules=std.net.108
+use std.net
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    c := net.connect("127.0.0.1", port)?
+    s := l.accept()?
+    print(s.local() == l.addr())                                # true
+    print(c.local() == s.peer())                                # true
+    c.close()
+    print(c.local())                                            # (empty)
+    s.close()
     l.close()
 ```
 
@@ -5226,6 +5476,44 @@ fn main()
     t := tensor.from_f32_le(bytes.from_list(raw), [2, 2])
     print(t.sum())          # 3.75
     print(t.matmul(t))      # tensor.from([1.75, -11.0, 1.375, 15.5], [2, 2]).to_f32()
+```
+
+**std.tensor.27** — `tensor.from_f32(xs, shape)` is a `Tensor[f32]` of the given shape whose elements are those of the
+`List[f32]` `xs`, in row-major order. The shape follows std.tensor.2 (no negative size, no more than 2^40 elements, and
+as many elements as `xs`); otherwise the call traps with its messages. On native targets the elements are narrowed into
+the packed data in one pass, with no `List[float]` and no second `to_f32` copy in between. Experimental in 0.3
+([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1399)*
+
+```ail rules=std.tensor.27
+fn main()
+    mut xs := List[f32]()
+    for x in [1.5, -2.0, 0.25, 4.0]
+        xs.push(x.to_f32())
+    t := tensor.from_f32(xs, [2, 2])
+    print(t.sum())          # 3.75
+```
+
+**std.tensor.28** — *(experimental)* `w.matmul_q(kind, m, x)` on `bytes` multiplies `m` rows of quantized weights by the
+`k` by `n` `Tensor[f32]` `x` and gives an `m` by `n` `Tensor[f32]`. `kind` is `"q4_k"`, `"q6_k"` or `"q8_0"`; `w` holds
+`m` rows of `k / 256` super-blocks (Q4_K, 144 bytes; Q6_K, 210 bytes) or `k / 32` blocks (Q8_0, 34 bytes) in the layouts of
+`type.bytes.30`. Weight `(i, p)` is dequantised in `f32`, each product and difference rounded to `f32`: Q4_K
+`d * sc * q - dmin * mn` (`d1 = d * sc` and `m1 = dmin * mn` rounded first, as GGUF's reference), Q6_K `(d * scale) * (q - 32)`,
+Q8_0 `d * q`, `d` and `dmin` the half-precision numbers of the block read as `f32`. Element `(i, j)` of the result adds
+`dq(w(i, p)) * x(p, j)` for `p` from 0 to `k - 1`, in that order, starting from zero, as `f32` operations, unfused: the
+order and rounding of std.tensor.7, so the result is the same on every target. The call traps (naming the sizes) for another
+`kind`, a negative `m`, an `x` that is not 2-D, a `k` that is not a multiple of the block size, or a `w` whose length is not
+exactly `m * (k / block) * block bytes`. It runs on the calling thread; split the rows of `w` to use several. Rows are
+dequantised one at a time into a `k`-element buffer, so no copy of all the weights is made. It differs from `rows_q4_k` and
+its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498)*
+
+```ail rules=std.tensor.28
+fn main()
+    mut q := List[u8]()
+    q.push_f16_le(0.5)                      # d
+    for l in 0..32
+        q.push((l + 240).bit_and(255).to_u8())  # digits -16 to 15
+    x := tensor.from([1.0 for _i in 0..32], [32, 1]).to_f32()
+    print(bytes.from_list(q).matmul_q("q8_0", 1, x))   # tensor.from([-8.0], [1, 1]).to_f32()
 ```
 
 **std.tensor.23** — `t.top2(axis)` on a `float` or `f32` tensor gives three

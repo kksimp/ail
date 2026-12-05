@@ -103,6 +103,7 @@ pub BYTES_METHODS := [
     "dot_q4_0",
     "dot_q8_0",
     "dot_q4_k",
+    "matmul_q",
 ]
 
 ## type.bytes.17-18: the pushes a `List[u8]` has beside the methods of every list.
@@ -180,6 +181,8 @@ fn is_sums_q_name(n str) bool
         or n == "sums_q5_k"
         or n == "sums_q3_k"
         or n == "sums_q2_k"
+        or n == "sums_q5_0"
+        or n == "sums_mxfp4"
 
 fn binary_kind(n str) str?
     for k in BINARY_KINDS
@@ -595,6 +598,9 @@ fn read(params List[Ty], result Ty) Builtin?
             # type.bytes.25: the exact integer sums of a row of GGUF blocks, one `int` a block (two for Q4_K).
             if n == "dot_q4_0" or n == "dot_q8_0" or n == "dot_q4_k"
                 return read([Ty.Bytes], Ty.ListOf(Ty.Int))
+            # std.tensor.28 (ADR 1498): a `Tensor[f32]` product of quantized weight rows and a `Tensor[f32]`.
+            if n == "matmul_q"
+                return read([Ty.Str, Ty.Int, Ty.Unknown], Ty.Unknown)
             none
         Char =>
             if ["is_digit", "is_alpha", "is_alnum", "is_space", "is_upper", "is_lower"].contains(n)
@@ -774,6 +780,24 @@ fn read(params List[Ty], result Ty) Builtin?
                     Ty.Unit,
                     Need.NoNeed,
                 )
+            # type.bytes.60: one token's scores against an 8-bit key cache, pushed to the list.
+            if e == Ty.Float and n == "scores_q8_0"
+                return make(
+                    true,
+                    [
+                        Ty.ListOf(Ty.Float),
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Bytes,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Int,
+                        Ty.Float,
+                    ],
+                    Ty.Unit,
+                    Need.NoNeed,
+                )
             if e == Ty.Float and n == "softmax_rows"
                 return make(true, [Ty.Int], Ty.Unit, Need.NoNeed)
             # type.bytes.57: the value rows of an 8-bit cache, added into the list.
@@ -869,7 +893,7 @@ fn read(params List[Ty], result Ty) Builtin?
                     Need.NoNeed,
                 )
             if e == Ty.Float
-                and (n == "rows_q4_0" or n == "rows_q8_0" or n == "rows_q4_k" or n == "rows_q6_k")
+                and (n == "rows_q4_0" or n == "rows_q8_0" or n == "rows_q4_k" or n == "rows_q5_k" or n == "rows_q6_k" or n == "rows_q5_0" or n == "rows_mxfp4")
                 return make(
                     true,
                     [
@@ -1259,6 +1283,10 @@ fn Checker.builtin_call(mut self, recv ast.Expr, rt Ty, n str, at ast.Pos, args 
             "the smallest `int` is written `-9223372036854775807 - 1` and the largest `9223372036854775807`; `xs.{n}()` on a list gives a `T?`",
         )
         return b.ret
+    # std.tensor.28 (ADR 1498): the tensor type is the checker's, so the signature is made here.
+    if rt == Ty.Bytes and n == "matmul_q"
+        tt := self.tensor_ty(Ty.Num("f32"))
+        return check_call(n, plain_sig(false, [Ty.Str, Ty.Int, tt], tt), [], args, recv, at, none)
     elem := elem_of(rt)
     mut ok := true
     mut what := ""

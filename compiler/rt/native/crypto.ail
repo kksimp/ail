@@ -54,31 +54,119 @@ fn crypto_hkdf_sha256(ikm str, salt str, info str, len int) str
     crypto_bytes_of(out, len)
 
 ## std.crypto.4: PBKDF2-HMAC-SHA-256 (RFC 8018) with `iters` rounds, `len` bytes.
+## The HMAC's inner and outer states after the key's padded block are made once
+## a call, so a round is two compressions of a padded block made once (issue
+## 2265); the compressions run on the CPU's SHA instructions where it has them.
 fn crypto_pbkdf2_sha256(password str, salt str, iters int, len int) str
     pp := str_addr(password)
     pk := pp + 16
     kn := load64(pp)
     ps := str_addr(salt)
     sn := load64(ps)
+    hw := sha_hw_ok()
+    # the key block, then the inner and outer pads of it; sc: w, kw and the round constants
+    key := alloc_raw(64, KIND_BYTES)
+    crypto_zero(key, 64)
+    if kn > 64
+        hash_sha256_raw(pk, kn, key)
+    else
+        copy_bytes(key, pk, kn)
+    pad := alloc_raw(64, KIND_BYTES)
+    sc := alloc_raw(1536, KIND_BYTES)
+    if hw == 0
+        copy_bytes(sc + 1024, hash_sha256_kp(), 512)
+    ist := alloc_raw(64, KIND_BYTES)
+    ost := alloc_raw(64, KIND_BYTES)
+    crypto_pad_state(hw, key, 54, pad, ist, sc)
+    crypto_pad_state(hw, key, 92, pad, ost, sc)
+    # one padded block of a 32-byte message after the 64-byte pad: 768 bits
+    ib := alloc_raw(64, KIND_BYTES)
+    ob := alloc_raw(64, KIND_BYTES)
+    crypto_zero(ib, 64)
+    crypto_zero(ob, 64)
+    store8(ib + 32, 128)
+    store8(ob + 32, 128)
+    hash_put_be(ib + 56, 768, 8)
+    hash_put_be(ob + 56, 768, 8)
+    st := alloc_raw(64, KIND_BYTES)
     blocks := (len + 31) / 32
     out := alloc_raw(blocks * 32 + 32, KIND_BYTES)
     seed := alloc_raw(sn + 4, KIND_BYTES)
     copy_bytes(seed, ps + 16, sn)
-    u := alloc_raw(32, KIND_BYTES)
     t := alloc_raw(32, KIND_BYTES)
     mut b := 1
     while b <= blocks
         hash_put_be(seed + sn, b, 4)
-        kdh_hmac(32, pk, kn, seed, sn + 4, u)
-        copy_bytes(t, u, 32)
+        # U1 = HMAC(P, S || INT(b)); ib's first 32 bytes hold U(j - 1) from here on
+        kdh_hmac(32, pk, kn, seed, sn + 4, ib)
+        copy_bytes(t, ib, 32)
         mut j := 1
         while j < iters
-            kdh_hmac(32, pk, kn, u, 32, u)
+            copy_bytes(st, ist, 64)
+            crypto_sha_block(hw, st, ib, sc)
+            crypto_sha_out(hw, st, ob)
+            copy_bytes(st, ost, 64)
+            crypto_sha_block(hw, st, ob, sc)
+            crypto_sha_out(hw, st, ib)
             mut i := 0
             while i < 32
-                store8(t + i, load8(t + i).bit_xor(load8(u + i)))
-                i += 1
+                store64(t + i, load64(t + i).bit_xor(load64(ib + i)))
+                i += 8
             j += 1
         copy_bytes(out + 32 * (b - 1), t, 32)
         b += 1
     crypto_bytes_of(out, len)
+
+## `n` zero bytes at `p` (`n` a multiple of 8).
+fn crypto_zero(p int, n int)
+    mut i := 0
+    while i < n
+        store64(p + i, 0)
+        i += 8
+
+## The SHA-256 state at `h` after the one block `key` XOR `x` (54 the inner
+## pad, 92 the outer), from the initial value; `pad` is 64 bytes of scratch.
+fn crypto_pad_state(hw int, key int, x int, pad int, h int, sc int)
+    mut i := 0
+    while i < 64
+        store8(pad + i, load8(key + i).bit_xor(x))
+        i += 1
+    if hw != 0
+        store64(h, -4942790177982912921)
+        store64(h + 8, -6534734903820487822)
+        store64(h + 16, -7276294671082564993)
+        store64(h + 24, 6620516960021240235)
+    else
+        iv := [
+            1779033703,
+            3144134277,
+            1013904242,
+            2773480762,
+            1359893119,
+            2600822924,
+            528734635,
+            1541459225,
+        ]
+        i = 0
+        while i < 8
+            store64(h + 8 * i, iv[i])
+            i += 1
+    crypto_sha_block(hw, h, pad, sc)
+
+## One 64-byte block at `blk` into the SHA-256 state at `h`: eight packed
+## 32-bit words on the SHA instructions (hash_sha_hw.ail), else eight 8-byte
+## words with the scratch `sc` (w, kw, the round constants) of hash.ail.
+fn crypto_sha_block(hw int, h int, blk int, sc int)
+    if hw != 0
+        sha_hw_blocks(h, blk, 1)
+    else
+        hash_sha256_block(h, blk, sc, sc + 512, sc + 1024)
+
+## The 32-byte big-endian digest of the state at `h` into `out`.
+fn crypto_sha_out(hw int, h int, out int)
+    mut i := 0
+    while i < 8
+        v := if hw
+            != 0 then load64(h + 8 * (i / 2)).shr(32 * (i % 2)).bit_and(M32) else load64(h + 8 * i)
+        hash_put_be(out + 4 * i, v, 4)
+        i += 1

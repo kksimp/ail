@@ -39,6 +39,13 @@ STACK_WORKERS := 64
 STACK_SLOT_SZ := 8388608
 STACK_KEEP := 1048576
 
+## Windows threads get stacks of the system's making, anywhere in memory, so there each call checks the stack pointer
+## against its own thread's stack: the TEB's `DeallocationStack` (the lowest address of the stack's reservation, at
+## `gs:[0x1478]`) plus this reserve, half of the main thread's 1 MiB (obj/pe.ail) and the main thread's limit before
+## (rt `STACK_LIMIT`), on the main thread and every worker alike (err.trap.1, ADR 1473).
+WIN_TEB_STACK_LOW := 5240
+WIN_STACK_KEEP := 524288
+
 ## A move of the parallel moves at an edge or a call: into location `dst`
 ## from location `src`, or from a constant (`imm`) or a symbol's address.
 struct Move
@@ -149,7 +156,9 @@ pub fn generate(m mir.Module) codegen.Image
 
 ## `win` is set for the Windows target: `target()` is then 3 (ADR 0608).
 fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir.Func, win bool)
-    f := codegen.split_for_calls(codegen.split_edges(mir.hold_consts(f0, [])))
+    f := codegen.split_for_calls(codegen.split_edges(
+        mir.remat_branch_compares(mir.hold_consts(f0, [])),
+    ))
     al := codegen.allocate(f, registers())
     mut remat := [mir.inst(-1, "", []) for _ in 0..f.vals.len()]
     mut uses := [0 for _ in 0..f.vals.len()]
@@ -376,9 +385,32 @@ fn Gen.xmm(mut self, v int, scratch int) int
         self.a.vmovsd_rm(scratch, self.slot(l))
         return scratch
     i := self.remat[v]
+    if codegen.f64_bits(i.fimm) == 0
+        # +0.0 needs no load: `vxorpd` zeroes the register (native.memop.1).
+        self.a.vpd_rrr(87, scratch, scratch, scratch)
+        return scratch
     sym := self.f64_const(i.fimm)
     self.a.vmovsd_rm(scratch, at_sym(sym, 0))
     scratch
+
+## Whether a `float` operand is read from memory rather than a register: a
+## spill slot or a constant of the pool, which an operation can take as its
+## memory operand instead of a load first (native.memop.1, ADR 1521).
+fn Gen.float_in_memory(self, v int) bool
+    l := self.loc[v]
+    not is_reg(l) and (is_slot(l) or self.remat[v].op == "fconst")
+
+## Whether `v` is a pool constant that is not a NaN.
+fn Gen.float_const_operand(self, v int) bool
+    i := self.remat[v]
+    not is_reg(self.loc[v]) and i.op == "fconst" and i.fimm == i.fimm
+
+## The memory operand of a `float_in_memory` value.
+fn Gen.float_mem(mut self, v int) Mem
+    l := self.loc[v]
+    if is_slot(l)
+        return self.slot(l)
+    at_sym(self.f64_const(self.remat[v].fimm), 0)
 
 ## The register to compute `v` into: its own, or `scratch`.
 fn Gen.out_gpr(self, v int, scratch int) int
@@ -794,7 +826,7 @@ fn Gen.goto(mut self, to int, args List[int], inline bool)
             self.gen_inst(i)
         self.goto(h.term.targets[0], h.term.args[0], false)
     else
-        self.a.jmp(self.blabels[to])
+        self.a.jmp(self.blabels[self.through(to)])
 
 ## The most instructions a copied dispatch has (native.match.2).
 DISPATCH_MAX := 32
@@ -888,7 +920,9 @@ fn Gen.rotates(self, to int) bool
 
 ## Jump to `yes` when `cc` holds, else to `no`, falling through where the
 ## next block allows. A float comparison's condition may be a pair (§cc_of).
-fn Gen.branch_to(mut self, cc int, yes int, no int)
+fn Gen.branch_to(mut self, cc int, yes0 int, no0 int)
+    yes := self.through(yes0)
+    no := self.through(no0)
     if cc >= 16
         # `feq`: ZF and not PF; `fne`: not ZF or PF.
         if cc == 16
@@ -906,6 +940,31 @@ fn Gen.branch_to(mut self, cc int, yes int, no int)
     self.a.jcc(cc, self.blabels[yes])
     if no != self.next_block
         self.a.jmp(self.blabels[no])
+
+## The block a jump to `b` can go to instead: past blocks that are empty and
+## only jump on with nothing to move (a loop exit whose hole loads went away,
+## an edge split for a phi the allocator coalesced), at most four of them
+## (a jump threaded at emission; no result changes).
+fn Gen.through(self, b int) int
+    mut at := b
+    for _ in 0..4
+        if at == self.wrap or at == 0 or at == self.next_block
+            return at
+        h := self.f.blocks[at]
+        if h.insts.len() > 0 or h.term.kind != "jump" or h.term.targets[0] == at
+            return at
+        for hl in self.holes
+            if hl.block == at
+                return at
+        to := h.term.targets[0]
+        ps := self.f.blocks[to].params
+        args := h.term.args[0]
+        for j in 0..ps.len()
+            l := self.loc[ps[j]]
+            if l != self.loc[args[j]] or l < 0
+                return at
+        at = to
+    at
 
 fn invert(cc int) int
     if cc % 2 == 0 then cc + 1 else cc - 1
@@ -943,8 +1002,11 @@ fn Gen.compare(mut self, i mir.Inst) int
         # `a < b` is `b > a`: ucomisd sets CF for less and for NaN alike.
         flip := i.op == "flt" or i.op == "fle"
         xa := self.xmm(if flip then y else x, X0)
-        xb := self.xmm(if flip then x else y, X1)
-        self.a.vucomisd(xa, xb)
+        b := if flip then x else y
+        if self.float_in_memory(b)
+            self.a.vucomisd_rm(xa, self.float_mem(b))
+        else
+            self.a.vucomisd(xa, self.xmm(b, X1))
         return cc
     if k := self.imm32(y)
         r := self.gpr(x, S0)
@@ -1055,10 +1117,20 @@ fn Gen.gen_inst(mut self, i mir.Inst)
             self.a.movzx8_rr(r, S1)
             self.put_gpr(i.dst, r)
         "fadd" | "fsub" | "fmul" | "fdiv" =>
-            xa := self.xmm(i.arg(0), X0)
-            xb := self.xmm(i.arg(1), X1)
+            mut a := i.arg(0)
+            mut b := i.arg(1)
+            if (i.op == "fadd" or i.op == "fmul")
+                and self.float_const_operand(a)
+                and not self.float_in_memory(b)
+                # A constant that is not a NaN gives the same bits on either side.
+                a = i.arg(1)
+                b = i.arg(0)
+            xa := self.xmm(a, X0)
             d := self.out_xmm(i.dst, X0)
-            self.a.vsd_rrr(i.op, d, xa, xb)
+            if self.float_in_memory(b)
+                self.a.vsd_rrm(i.op, d, xa, self.float_mem(b))
+            else
+                self.a.vsd_rrr(i.op, d, xa, self.xmm(b, X1))
             self.put_xmm(i.dst, d)
         "fma" => self.fma_inst(i)
         "fneg" | "abs" =>
@@ -1579,8 +1651,14 @@ fn Gen.call_out(mut self, i mir.Inst)
             self.a.ud2()
             return
     if i.site >= 0 and self.sites.list[i.site].kind != "frame"
-        # The stack check of err.trap.1 (ADR 0535): below the limit, trap.
-        self.a.alu_rm("cmp", RSP, at_sym("globals", 8 * STACK_LIMIT))
+        # The stack check of err.trap.1 (ADR 0535): below the limit, trap. On Windows the limit is the
+        # thread's own (`WIN_STACK_KEEP`); S0 is free before the call's moves.
+        if self.win
+            self.a.mov_gs(S0, WIN_TEB_STACK_LOW)
+            self.a.alu_ri("add", S0, WIN_STACK_KEEP)
+            self.a.alu_rr("cmp", RSP, S0)
+        else
+            self.a.alu_rm("cmp", RSP, at_sym("globals", 8 * STACK_LIMIT))
         back := self.a.label()
         self.a.jcc(CC_B, self.stack_stub(i.site, back))
         self.a.bind(back)
@@ -2092,7 +2170,8 @@ fn Gen.store_byte(mut self, mem Mem, v int)
 fn Gen.gen_stubs(mut self)
     for s in self.stubs
         self.a.bind(s.label)
-        if s.back >= 0
+        # Windows checked the thread's own limit already (`WIN_STACK_KEEP`): below it is a trap.
+        if s.back >= 0 and not self.win
             # A worker's own limit: its offset in its slot must be past the reserve (S0 is dead here).
             trap := self.a.label()
             self.a.mov_rr(S0, RSP)

@@ -25,7 +25,12 @@ fn net_module_lookup(name str) NetFn?
     match name
         "listen" => net_fn("rt.net_listen", [Ty.Str], Ty.Struct(NET_LISTENER), true)
         # std.net.103 (ADR 1537), net_listen_opts.ail.
-        "listen_options" => net_fn("rt.net_listen_options", [], Ty.Struct(NET_LISTEN_OPTIONS), false)
+        "listen_options" => net_fn(
+            "rt.net_listen_options",
+            [],
+            Ty.Struct(NET_LISTEN_OPTIONS),
+            false,
+        )
         "listen_with" => net_fn(
             "rt.net_listen_with",
             [Ty.Str, Ty.Struct(NET_LISTEN_OPTIONS)],
@@ -61,6 +66,27 @@ fn net_module_lookup(name str) NetFn?
         )
         "connect_tls" => net_fn("rt.net_connect_tls", [Ty.Str, Ty.Int], Ty.Struct(NET_CONN), true)
         "connect" => net_fn("rt.net_connect", [Ty.Str, Ty.Int], Ty.Struct(NET_CONN), true)
+        "tls_options" => net_fn("rt.net_tls_options", [], Ty.Struct(NET_TLS_OPTIONS), false)
+        "connect_tls_with" => net_fn(
+            "rt.net_connect_tls_with",
+            [Ty.Str, Ty.Int, Ty.Int, Ty.Struct(NET_TLS_OPTIONS)],
+            Ty.Struct(NET_CONN),
+            true,
+        )
+        "connect_unix" => net_fn("rt.net_connect_unix", [Ty.Str], Ty.Struct(NET_CONN), true)
+        "connect_unix_within" => net_fn(
+            "rt.net_connect_unix_within",
+            [Ty.Str, Ty.Int],
+            Ty.Struct(NET_CONN),
+            true,
+        )
+        "listen_unix" => net_fn("rt.net_listen_unix", [Ty.Str], Ty.Struct(NET_LISTENER), true)
+        "relay" => net_fn(
+            "rt.net_relay",
+            [Ty.Struct(NET_CONN), Ty.Struct(NET_CONN), Ty.Int],
+            Ty.Tuple([Ty.Int, Ty.Int]),
+            true,
+        )
         "connect_within" => net_fn(
             "rt.net_connect_within",
             [Ty.Str, Ty.Int, Ty.Int],
@@ -106,6 +132,13 @@ fn net_module_lookup(name str) NetFn?
         "stats" => net_fn("rt.net_stats", [], Ty.Map(key: Ty.Str, val: Ty.Int), false)
         # std.net.73, std.net.76 (ADR 1239), net_udp.ail.
         "udp" => net_fn("rt.net_udp", [Ty.Str], Ty.Struct(NET_UDP), true)
+        # std.net.105-106 (ADR 1505), tls_quic.ail.
+        "quic_tls" => net_fn(
+            "rt.net_quic_tls",
+            [Ty.Struct(NET_LISTENER), Ty.List(Ty.Str), Ty.Bytes],
+            Ty.Struct(NET_QUIC_TLS),
+            true,
+        )
         "lookup" => net_fn("rt.net_lookup", [Ty.Str], Ty.List(Ty.Str), true)
         # std.net.85 (ADR 1376), net_v6.ail.
         "lookup_v6" => net_fn("rt.net_lookup_v6", [Ty.Str], Ty.List(Ty.Str), true)
@@ -126,6 +159,7 @@ fn net_method_lookup(key str) NetFn?
         "net.Conn.set_timeout" => net_fn("rt.net_set_timeout", [Ty.Int], Ty.Unit, true)
         "net.Conn.start_tls" => net_fn("rt.net_start_tls", [Ty.Str], Ty.Unit, true)
         "net.Conn.peer" => net_fn("rt.net_peer", [], s, false)
+        "net.Conn.local" => net_fn("rt.net_local", [], s, false)
         "net.Conn.alpn" => net_fn("rt.net_alpn", [], s, false)
         "net.Conn.server_name" => net_fn("rt.net_server_name", [], s, false)
         # std.net.98 (ADR 1532), tls_resume.ail.
@@ -167,7 +201,19 @@ fn net_method_lookup(key str) NetFn?
         "net.Conn.client_cert" => net_fn("rt.net_client_cert", [], Ty.Bytes, false)
         "net.Conn.client_name" => net_fn("rt.net_client_name", [], s, false)
         # std.net.101 (ADR 1535), tls_ocsp.ail.
+        # std.net.104 (ADR 1503), tls_suites.ail.
+        "net.Listener.tls_suites" => net_fn("rt.net_tls_suites", [Ty.List(s)], Ty.Unit, true)
         "net.Listener.set_ocsp" => net_fn("rt.net_set_ocsp", [Ty.Int, Ty.Bytes], Ty.Unit, true)
+        # std.net.114 (ADR 1511), tls_listen_adopt.ail.
+        "net.Listener.start_tls" => net_fn(
+            "rt.net_listener_start_tls",
+            [Ty.List(Ty.Struct(NET_TLS_CERT)), Ty.List(s)],
+            Ty.Unit,
+            true,
+        )
+        # std.net.115-116 (ADR 1512), tls_on_demand.ail.
+        "net.Listener.on_demand" => net_fn("rt.net_on_demand", [Ty.Int], Ty.Unit, true)
+        "net.Listener.unknown_name" => net_fn("rt.net_unknown_name", [Ty.Int], Ty.Opt(s), true)
         "net.Listener.set_certs" => net_fn(
             "rt.net_set_certs",
             [Ty.List(Ty.Struct(NET_TLS_CERT))],
@@ -178,6 +224,16 @@ fn net_method_lookup(key str) NetFn?
         "net.Udp.send_to" => net_fn("rt.net_udp_send_to", [s, Ty.Bytes], Ty.Unit, true)
         "net.Udp.recv" => net_fn("rt.net_udp_recv", [Ty.Int], Ty.Opt(Ty.Struct(NET_DATAGRAM)), true)
         "net.Udp.addr" => net_fn("rt.net_addr", [], s, false)
+        "net.QuicTls.feed" => net_fn("rt.net_quic_feed", [Ty.Int, Ty.Bytes], Ty.Unit, true)
+        "net.QuicTls.take" => net_fn("rt.net_quic_take", [Ty.Int], Ty.Bytes, false)
+        "net.QuicTls.secret" => net_fn("rt.net_quic_secret", [Ty.Int, Ty.Bool], Ty.Bytes, false)
+        "net.QuicTls.suite" => net_fn("rt.net_quic_suite", [], s, false)
+        "net.QuicTls.done" => net_fn("rt.net_quic_done", [], Ty.Bool, false)
+        "net.QuicTls.peer_params" => net_fn("rt.net_quic_peer_params", [], Ty.Bytes, false)
+        "net.QuicTls.alert" => net_fn("rt.net_quic_alert", [], Ty.Int, false)
+        "net.QuicTls.server_name" => net_fn("rt.net_server_name", [], s, false)
+        "net.QuicTls.alpn" => net_fn("rt.net_alpn", [], s, false)
+        "net.QuicTls.close" => net_fn("rt.net_quic_close", [], Ty.Unit, false)
         "net.Udp.close" => net_fn("rt.net_close", [], Ty.Unit, false)
         _ => none
 

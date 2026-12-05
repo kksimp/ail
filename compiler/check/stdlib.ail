@@ -102,13 +102,18 @@ STD_FUNCTIONS := [
     ],
     [
         "crypto",
+        "aead_open",
+        "aead_seal",
         "ct_eq",
         "ecdsa_p256_sign",
         "ecdsa_p256_verify",
         "ed25519_public",
         "ed25519_sign",
         "ed25519_verify",
+        "hkdf_expand_label",
+        "hkdf_extract",
         "hkdf_sha256",
+        "hp_mask",
         "open",
         "open_aes_gcm",
         "p256_ecdh",
@@ -132,22 +137,27 @@ STD_FUNCTIONS := [
         "read_bytes",
         "read_exact",
         "read_line",
+        "redirect_stderr",
         "write_bytes",
     ],
     [
         "net",
         "connect",
         "connect_tls",
+        "connect_tls_with",
         "connect_tls_within",
+        "connect_unix",
+        "connect_unix_within",
         "connect_within",
         "get",
         "get_bytes",
         "listen",
-        "listen_options",
         "listen_tls",
         "listen_tls_alpn",
         "listen_tls_certs",
+        "listen_options",
         "listen_with",
+        "listen_unix",
         "lookup",
         "lookup_all",
         "lookup_v6",
@@ -156,15 +166,18 @@ STD_FUNCTIONS := [
         "post",
         "post_bytes",
         "preconnect",
+        "relay",
         "request",
         "request_bytes",
         "serve",
         "serve_tls",
         "stats",
+        "quic_tls",
+        "tls_options",
         "udp",
     ],
     ["once", "get", "set"],
-    ["os", "hostname", "signals"],
+    ["os", "hostname", "service", "signals"],
     [
         "path",
         "abs",
@@ -185,6 +198,7 @@ STD_FUNCTIONS := [
     ],
     [
         "proc",
+        "drop_privileges",
         "kill",
         "options",
         "pid",
@@ -213,7 +227,7 @@ STD_FUNCTIONS := [
         "replace_first",
         "split",
     ],
-    ["tensor", "from", "from_f32_le", "from_fn", "zeros"],
+    ["tensor", "from", "from_f32", "from_f32_le", "from_fn", "zeros"],
     ["gc", "hint", "stats", "tune"],
     [
         "task",
@@ -371,6 +385,11 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [Ty.ListOf(Ty.Unknown), Ty.ListOf(Ty.Int)],
             ret: self.tensor_ty(Ty.Unknown),
         )
+    if key == "tensor.from_f32"
+        return StdSig(
+            params: [Ty.ListOf(Ty.Num("f32")), Ty.ListOf(Ty.Int)],
+            ret: self.tensor_ty(Ty.Num("f32")),
+        )
     if key == "tensor.from_f32_le"
         return StdSig(params: [Ty.Bytes, Ty.ListOf(Ty.Int)], ret: self.tensor_ty(Ty.Num("f32")))
     if key == "tensor.from_fn"
@@ -502,6 +521,17 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Bytes)
     if key == "crypto.open" or key == "crypto.open_aes_gcm"
         return StdSig(params: [Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Opt(Ty.Bytes))
+    # std.crypto.12-14 (ADR 1504): QUIC packet protection; suites and hashes are named by text.
+    if key == "crypto.aead_seal"
+        return StdSig(params: [text, Ty.Bytes, Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Bytes)
+    if key == "crypto.aead_open"
+        return StdSig(params: [text, Ty.Bytes, Ty.Bytes, Ty.Bytes, Ty.Bytes], ret: Ty.Opt(Ty.Bytes))
+    if key == "crypto.hp_mask"
+        return StdSig(params: [text, Ty.Bytes, Ty.Bytes], ret: Ty.Bytes)
+    if key == "crypto.hkdf_extract"
+        return StdSig(params: [text, Ty.Bytes, Ty.Bytes], ret: Ty.Bytes)
+    if key == "crypto.hkdf_expand_label"
+        return StdSig(params: [text, Ty.Bytes, text, Ty.Bytes, Ty.Int], ret: Ty.Bytes)
     if key == "env.args"
         return StdSig(params: [], ret: Ty.ListOf(text))
     if key == "env.get"
@@ -563,6 +593,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
     # std.io.6: `write_bytes` writes raw bytes to standard output.
     if key == "io.write_bytes"
         return StdSig(params: [Ty.Bytes], ret: Ty.Unit)
+    # std.io.9: `redirect_stderr` reopens standard error on a file.
+    if key == "io.redirect_stderr"
+        return StdSig(params: [text, Ty.Bool], ret: self.fails_with("fs.IoError", Ty.Unit))
     # std.io.4: `exit` never returns.
     if key == "io.exit"
         return StdSig(params: [Ty.Int], ret: Ty.Never)
@@ -609,6 +642,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
             ret: self.fails_with("proc.ProcError", self.std_struct("proc.Child")),
         )
+    # std.proc.16 (ADR 1538): run on as another user after binding ports.
+    if key == "proc.drop_privileges"
+        return StdSig(params: [text, text], ret: self.fails_with("proc.ProcError", Ty.Unit))
     # std.proc.15 (ADR 1213): the program's own process id.
     if key == "proc.pid"
         return StdSig(params: [], ret: Ty.Int)
@@ -710,6 +746,37 @@ fn Checker.std_signature(self, module str, f str) StdSig
             params: [text, Ty.Int],
             ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
         )
+    # std.net.112-113 (ADR 1510): TLS client options.
+    if key == "net.tls_options"
+        return StdSig(params: [], ret: self.std_struct("net.TlsOptions"))
+    if key == "net.connect_tls_with"
+        return StdSig(
+            params: [text, Ty.Int, Ty.Int, self.std_struct("net.TlsOptions")],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
+        )
+    # std.net.109-110 (ADR 1508): Unix-domain sockets.
+    if key == "net.connect_unix"
+        return StdSig(params: [text], ret: self.fails_with(
+            "net.NetError",
+            self.std_struct("net.Conn"),
+        ))
+    if key == "net.connect_unix_within"
+        return StdSig(
+            params: [text, Ty.Int],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Conn")),
+        )
+    if key == "net.listen_unix"
+        return StdSig(params: [text], ret: self.fails_with(
+            "net.NetError",
+            self.std_struct("net.Listener"),
+        ))
+    # std.net.111 (ADR 1509): bytes both ways between two connections.
+    if key == "net.relay"
+        conn := self.std_struct("net.Conn")
+        return StdSig(
+            params: [conn, conn, Ty.Int],
+            ret: self.fails_with("net.NetError", Ty.Tuple([Ty.Int, Ty.Int])),
+        )
     if key == "net.connect_within" or key == "net.connect_tls_within"
         return StdSig(
             params: [text, Ty.Int, Ty.Int],
@@ -721,6 +788,12 @@ fn Checker.std_signature(self, module str, f str) StdSig
             "net.NetError",
             self.std_struct("net.Udp"),
         ))
+    # std.net.105 (ADR 1505): a QUIC handshake on a TLS listener's certificates.
+    if key == "net.quic_tls"
+        return StdSig(
+            params: [self.std_struct("net.Listener"), Ty.ListOf(text), Ty.Bytes],
+            ret: self.fails_with("net.NetError", self.std_struct("net.QuicTls")),
+        )
     if key == "net.lookup" or key == "net.lookup_v6" or key == "net.lookup_all"
         return StdSig(params: [text], ret: self.fails_with("net.NetError", Ty.ListOf(text)))
     if key == "regex.compile"
@@ -786,6 +859,9 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [Ty.Int], ret: Ty.Int)
     if key == "os.signals"
         return StdSig(params: [Ty.ListOf(text)], ret: Ty.Conc("Channel", text))
+    # std.os.6 (ADR 1517): run as a Windows service.
+    if key == "os.service"
+        return StdSig(params: [text], ret: self.fails_with("fs.IoError", Ty.Unit))
     # std.os.5 (ADR 1213): the machine's host name.
     if key == "os.hostname"
         return StdSig(params: [], ret: text)

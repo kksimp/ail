@@ -621,7 +621,8 @@ fn main()
 `xs[i] = v`) in a run of instructions that cannot change a list's length or element pointer (no call, no store but
 to an element or a struct's field, no primitive with effects) may read its length and element pointer once for the
 run. Each check keeps its place, index, site and the length it reports, so a trap is the same, after the same
-effects. `AIL_OPT_OFF=splitget` reads them at every access. *(ADR 1479)*
+effects. A split access still reuses an element an earlier access of the same list and index already read, on
+every path to it (native.fwd.1). `AIL_OPT_OFF=splitget` reads them at every access. *(ADR 1479)*
 
 ```ail rules=native.bce.22
 fn pair(mut w List[u8], sb List[u8], k int)
@@ -972,6 +973,33 @@ fn main()
     print(count([3, 1, 3, 2], 5) + 9223372036854775807)
 ```
 
+**native.branch.1** — A two-way branch on an integer comparison (`==`, `!=`,
+`<`, `<=`, `>`, `>=`) compiles as a compare and a conditional jump: `cmp` and
+`jcc` on x86-64, `cmp` and `b.cond` on arm64. When the comparison is also read
+elsewhere (by another branch, or as a value) or is not the last instruction of
+its block, the branch recomputes it from the same operands at the end of its
+block rather than testing a stored `bool`; the stored one is kept only while
+something else reads it. Results, traps and trap stacks are unchanged: a
+comparison neither traps nor has an effect. `AIL_OPT_OFF=rematcmp` turns it
+off. *(ADR 1522)*
+
+```ail rules=native.branch.1
+fn walk(n int) int
+    if n <= 0
+        return 1
+    big := n > 3
+    mut s := 0
+    if big
+        s += walk(n - 3)
+    s += walk(n - 1)
+    if big
+        s += 1
+    s
+
+fn main()
+    print(walk(10))
+```
+
 **native.vec.1** — In a nest swapped under native.bce.13 whose term is
 `x * y`, with `y` the element `j` of a list and nothing else depending on
 `j`, the inner loop may be one call of a vector kernel per `k` that computes
@@ -1095,7 +1123,8 @@ fn main()
 a time while four remain, then two at a time, then one: on x86-64 with one
 256-bit register a value (AVX, in the baseline, plat.isa.1), on ARM64 with two
 128-bit registers. Before the first vector pass, single iterations run until
-the first store's element is on a 32-byte boundary (at most three). Each lane
+the first store's element is on a 32-byte boundary (at most three), unless
+fewer than 32 iterations are left. Each lane
 still performs its scalar operation with the operands in the written order,
 so every result has the bits of the scalar loop, and the conditions of
 native.vec.4 are unchanged. On x86-64 a vector may live in any of the 14
@@ -1596,7 +1625,10 @@ fn main()
 **native.stack.2** — A function whose every result is an object it built
 itself, and that is not used as a function value, may build the result in an
 object its caller provides; each direct caller provides one in its frame when
-it only reads the result or lends it to a call, else on the heap. *(ADR 0923)*
+it only reads the result or lends it to a call, else on the heap. A result
+picked where paths join (`mut c := ...; if ... c = ...; c`) qualifies when
+every field of each joined object is an `int`, `float` or `bool`: the object
+is copied into the caller's object as its path reaches the join. *(ADR 0923)*
 
 ```ail rules=native.stack.2
 struct P
@@ -1734,6 +1766,45 @@ and the rewritten copy as the root module's only file, so its `use` lines
 resolve. A package that has a dependency (`dep NAME path DIR`) isn't staged
 yet: the dependency's own imports resolve against the wrong root, and its tests
 are reported as not in the native subset yet. *(ADR 0679)*
+
+**native.thread.1** — A join that only compares a parameter with a constant is skipped by edges that pass a constant.
+Such a block (one comparison of one of its parameters with a constant, then a branch on it) is bypassed on each
+`jump` whose argument for that parameter is a constant: the jump goes to the target the comparison picks, with that
+target's arguments. An edge is redirected only if every value the block defines stays dominated by it; a loop header
+is left alone. Results and traps are unchanged. `AIL_OPT_OFF=threadconst` turns it off. *(ADR 1520)*
+
+```ail rules=native.thread.1
+fn hit(b float) float
+    if b < 0.0
+        return -1.0
+    b.sqrt()
+
+fn main()
+    mut n := 0
+    for i in 0..9
+        if hit(i.to_float() - 4.0) > 0.0
+            n += 1
+    print(n)
+```
+
+**native.memop.1** — On x86-64 a `float` operation reads a constant or a spilled operand from memory, with no load first.
+`+`, `-`, `*`, `/` and the comparisons take their second operand as a memory operand when it is a constant of the
+pool or a value in a spill slot; `+` and `*` swap a constant that is not a NaN into that place, which gives the same
+bits. A `+0.0` that must be in a register is made with `vxorpd`, not loaded. Every result and every comparison is the
+one the load-first code gives, NaN included. ARM64 is unchanged: its floating-point instructions take registers only,
+so there is nothing to fold, and the lockstep rule (ADR 0008) asks only for the best code on each target.
+*(ADR 1521)*
+
+```ail rules=native.memop.1
+fn scale(x float) float
+    if x > 0.5
+        return x * 2.0 + 0.25
+    x / 4.0 - 1.0
+
+fn main()
+    print(scale(1.0))
+    print(scale(0.0))
+```
 
 ## Checked examples for the native rules
 

@@ -34,7 +34,7 @@ fn net_listen_with(addr str, opts int, at str) int
         return net_fail(addr, "bad_request", "a listen backlog is 1 to 65535, not {backlog}", at)
     fd := load64(opts + NLO_FD)
     if fd >= 0
-        return nlo_adopt(addr, fd, at)
+        return nlo_adopt(addr, fd, backlog, at)
     net_listen_core(addr, load64(opts + NLO_REUSE) != 0, backlog, at)
 
 ## A listener on `addr` with `backlog` pending connections, sharing its port
@@ -99,12 +99,27 @@ fn nlo_listen(fd int, backlog int) int
 
 ## A listener on the inherited descriptor `fd`, which must be a listening
 ## TCP socket; `addr` names it in messages ("" for its own address).
-fn nlo_adopt(addr0 str, fd int, at str) int
+fn nlo_adopt(addr0 str, fd int, backlog int, at str) int
     what := if load64(str_addr(addr0)) == 0 then "descriptor {fd}" else addr0
     if target() == 3
         return net_fail(what, "other", "Windows can't adopt an inherited listening socket", at)
-    # SO_ACCEPTCONN (Linux level 1 option 30, macOS 0xffff and 2): 1 on a
-    # listening socket; getsockopt fails on a descriptor that isn't a socket.
+    # SO_TYPE (Linux level 1 option 3, macOS 0xffff and 0x1008): a stream
+    # socket; getsockopt fails on a descriptor that isn't a socket.
+    if nlo_sockopt(fd, 3, 4104) != 1
+        return net_fail(what, "bad_request", "descriptor {fd} isn't a TCP socket", at)
+    # Listening: SO_ACCEPTCONN on Linux (option 30). macOS doesn't answer
+    # that option, so it asks listen(2), which keeps a listening socket
+    # listening (with this backlog) and refuses a connected one.
+    ok := if target() == 2 then nlo_listen(fd, backlog) == 0 else nlo_sockopt(fd, 30, 0) == 1
+    if not ok
+        return net_fail(what, "bad_request", "descriptor {fd} is a socket that isn't listening", at)
+    # Non-blocking, as the runtime's own sockets are: F_SETFL with O_NONBLOCK.
+    syscall(os_pick(72, 25, 92), fd, 4, if target() == 2 then 4 else 2048, 0, 0, 0)
+    net_wrap(net_add(fd, NET_LISTENER, "", net_name(fd, false)))
+
+## The socket option `linux` (macOS `mac`) of `fd` at level SOL_SOCKET, or a
+## negative `errno`.
+fn nlo_sockopt(fd int, linux int, mac int) int
     v := alloc_raw(8, KIND_BYTES)
     store64(v, 0)
     n := alloc_raw(8, KIND_BYTES)
@@ -113,16 +128,12 @@ fn nlo_adopt(addr0 str, fd int, at str) int
         os_pick(55, 209, 118),
         fd,
         if target() == 2 then 65535 else 1,
-        if target() == 2 then 2 else 30,
+        if target() == 2 then mac else linux,
         v,
         n,
         0,
     )
-    if r < 0 or load64(v).bit_and(4294967295) == 0
-        return net_fail(what, "bad_request", "descriptor {fd} isn't a listening socket", at)
-    # Non-blocking, as the runtime's own sockets are: F_SETFL with O_NONBLOCK.
-    syscall(os_pick(72, 25, 92), fd, 4, if target() == 2 then 4 else 2048, 0, 0, 0)
-    net_wrap(net_add(fd, NET_LISTENER, "", net_name(fd, false)))
+    if r < 0 then r else load64(v).bit_and(4294967295)
 
 ## `l.fd()`: the listener's descriptor (a socket handle on Windows), or -1
 ## once it is closed.

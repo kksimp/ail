@@ -317,6 +317,16 @@ pub fn Asm.mov_rm(mut self, dst int, m Mem)
 pub fn Asm.mov_mr(mut self, m Mem, src int)
     self.op_rm(false, 137, src, m)
 
+## `mov dst, qword gs:[disp]`: a word at a fixed offset of the thread's own block, the TEB on Windows x64
+## (`gs` holds its address there). `[disp32]` with no base or index: SIB 0x25.
+pub fn Asm.mov_gs(mut self, dst int, disp int)
+    self.byte(101)
+    self.rex(1, dst, 0, 0, false)
+    self.byte(139)
+    self.byte(low(dst) * 8 + 4)
+    self.byte(37)
+    self.u32(disp)
+
 ## `mov qword [m], imm32` (sign-extended).
 pub fn Asm.mov_mi(mut self, m Mem, v int)
     self.rex(1, 0, index_of(m), base_of(m), false)
@@ -823,6 +833,10 @@ pub fn Asm.vroundsd(mut self, dst int, a int, b int, mode int)
 ## `vucomisd a, b`: the flags of comparing `a` with `b`.
 pub fn Asm.vucomisd(mut self, a int, b int)
     self.vex_rr(1, 1, 0, 46, a, 0, b)
+
+## `vucomisd a, [m]`: the flags of comparing `a` with a `float` in memory.
+pub fn Asm.vucomisd_rm(mut self, a int, m Mem)
+    self.vex_rm(1, 1, 0, 46, a, 0, m, 0)
 
 ## `vmovss` between an xmm register and memory: one single (a load zeroes the
 ## rest of the register).

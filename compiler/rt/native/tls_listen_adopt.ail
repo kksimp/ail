@@ -1,0 +1,30 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `l.start_tls(certs, protocols)` (std.net.114, ADR 1511, #2278): make a
+## plain listener a TLS listener, as `listen_tls_certs` makes one, so a
+## listener from `listen_with` (a shared port, a backlog, an inherited
+## descriptor) can serve TLS: every later `accept` runs the handshake.
+
+## `l.start_tls(certs, protocols)` on the listener handle `h`.
+fn net_listener_start_tls(h int, certs List[int], protocols List[int], at str)
+    o := net_obj(h)
+    if o == 0 or load64(o + NET_KIND) != NET_LISTENER
+        net_closed("listener", at)
+        return
+    addr := str_at(load64(o + NET_ADDR))
+    if load64(o + NET_TLS_CFG) != 0
+        net_fail(
+            addr,
+            "bad_request",
+            "this listener already speaks TLS; use `set_certs` to change its certificates",
+            at,
+        )
+        return
+    alpn := tks_protocols(addr, protocols, at)
+    if alpn < 0
+        return
+    cfgs := tks_load(addr, certs, alpn, at)
+    if cfgs == 0
+        return
+    atomic_store(o + NET_TLS_CFG, tks_new(cfgs, alpn, -1))

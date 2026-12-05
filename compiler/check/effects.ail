@@ -110,7 +110,18 @@ STD_EFFECTS := [
     # std.crypto.1-4, 9-10: values only, except the system generator (effect `random`).
     StdEffects(
         module: "crypto",
-        names: ["ct_eq", "hkdf_sha256", "open", "open_aes_gcm", "pbkdf2_sha256"],
+        names: [
+            "aead_open",
+            "aead_seal",
+            "ct_eq",
+            "hkdf_expand_label",
+            "hkdf_extract",
+            "hkdf_sha256",
+            "hp_mask",
+            "open",
+            "open_aes_gcm",
+            "pbkdf2_sha256",
+        ],
         effects: [],
     ),
     # std.crypto.5-8: signing and key agreement are values; a new P-256 key is `random`.
@@ -151,6 +162,7 @@ STD_EFFECTS := [
             "run_with",
             "run_bytes_with",
             "start_with",
+            "drop_privileges",
         ],
         effects: ["proc", "io"],
     ),
@@ -159,6 +171,8 @@ STD_EFFECTS := [
     StdEffects(module: "proc", names: ["options"], effects: []),
     StdEffects(module: "proc", names: ["pid"], effects: ["env"]),
     StdEffects(module: "io", names: ["read_line", "read_all", "read_bytes", "read_exact", "input_ready", "write_bytes", "eprint", "exit"], effects: ["io"]),
+    # std.io.9: standard error reopened on a file writes that file.
+    StdEffects(module: "io", names: ["redirect_stderr"], effects: ["io", "fs"]),
     # std.net.14: a server needs the narrower capability as well.
     StdEffects(module: "net", names: ["serve", "listen", "listen_tls_certs", "listen_with"], effects: ["net", "net.serve", "io"]),
     # std.net.46: a TLS server also reads its certificate and key files.
@@ -167,6 +181,8 @@ STD_EFFECTS := [
         names: ["serve_tls", "listen_tls", "listen_tls_alpn"],
         effects: ["net", "net.serve", "io", "fs"],
     ),
+    # std.net.105 (ADR 1505): a QUIC handshake answers a client of the network.
+    StdEffects(module: "net", names: ["quic_tls"], effects: ["net"]),
     # std.net.1: every request reaches the network.
     StdEffects(
         module: "net",
@@ -178,12 +194,15 @@ STD_EFFECTS := [
             "post_bytes",
             "request_bytes",
             "preconnect",
+            "relay",
             "options",
             "listen_options",
             "connect",
             "connect_tls",
             "connect_within",
             "connect_tls_within",
+            "connect_tls_with",
+            "tls_options",
             # std.net.73, std.net.76 (ADR 1239): a UDP socket is a client until it sends.
             "udp",
             "lookup",
@@ -191,6 +210,12 @@ STD_EFFECTS := [
             "lookup_v6",
         ],
         effects: ["net", "io"],
+    ),
+    # std.net.109-110 (ADR 1508): a Unix-domain socket is a file too.
+    StdEffects(
+        module: "net",
+        names: ["connect_unix", "connect_unix_within", "listen_unix"],
+        effects: ["net", "io", "fs"],
     ),
     # std.path.1, std.regex.1: text only, so no effects.
     StdEffects(
@@ -208,7 +233,7 @@ STD_EFFECTS := [
     ),
     StdEffects(module: "time", names: ["cpu_ms", "involuntary_switches", "mono_ns", "now_ms", "since_ms", "sleep_ms", "voluntary_switches"], effects: ["clock"]),
     # std.os.1 (ADR 1011): watching signals reaches the process.
-    StdEffects(module: "os", names: ["signals"], effects: ["proc"]),
+    StdEffects(module: "os", names: ["signals", "service"], effects: ["proc"]),
     # std.os.5 (ADR 1213): the host name is a fact of the machine, as the environment is.
     StdEffects(module: "os", names: ["hostname"], effects: ["env"]),
     # std.tz.1-2: reads the tz database files, and `TZ`.

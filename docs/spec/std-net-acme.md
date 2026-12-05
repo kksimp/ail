@@ -2,7 +2,7 @@
 
 Chapter key: `acme`
 
-> **Status:** Drafted. Implemented in AIL (`std/net/acme.ail`, ADR 1532) over
+> **Status:** Drafted. Implemented in AIL (`std/net/acme.ail`, ADR 1539) over
 > `std.net`, `std.crypto` and `std.hash`. Tested offline
 > (`tests/cases/std_net_acme.ail`) and against Pebble (`tools/acme-interop/run.sh`).
 > **Unaudited:** the signing, request and certificate code is in-house and has
@@ -47,18 +47,18 @@ keys and requests (`new_key`, `thumbprint`, `key_pem`, `key_from_pem`, `csr`),
 certificates (`pem`, `pem_blocks`, `cert_info`, `cert_info_der`), renewal
 (`cert_id`, `renew_at`, `Client.renewal_window`) and the errors (`AcmeError`,
 `AcmeKind`). The constants `LETS_ENCRYPT`, `LETS_ENCRYPT_STAGING` and `ZEROSSL`
-are directory URLs; `ALPN_PROTOCOL` is `acme-tls/1`. *(ADR 1532)*
+are directory URLs; `ALPN_PROTOCOL` is `acme-tls/1`. *(ADR 1539)*
 
 **acme.2** — `connect(url str, key bytes, o Options) Client ! AcmeError` reads
 the directory at `url` and returns a client for the account key `key`. It sends
 nothing signed. `c.directory` holds the URLs and `meta` fields
 (`terms`, `eab_required`, `profiles`); `c.account` is the account URL, `""`
-until `register` or `find_account`. Details: [below](#more-on-acme2). *(ADR 1532)*
+until `register` or `find_account`. Details: [below](#more-on-acme2). *(ADR 1539)*
 
 **acme.3** — `options() Options` is 30-second requests (`timeout_ms`), two
 minutes of polling (`wait_ms`) at two-second intervals (`poll_ms`) and the
 server's default certificate profile (`profile` `""`). `c.options` may be
-changed at any time. *(ADR 1532)*
+changed at any time. *(ADR 1539)*
 
 **acme.4** — Keys are 32-byte P-256 secrets (`std.crypto.7`). `new_key()` makes
 one (effect `random`). `thumbprint(key) str` is the RFC 7638 thumbprint of its
@@ -66,7 +66,7 @@ public key, base64url. `key_pem(key) str ! AcmeError` writes it as a SEC 1
 `EC PRIVATE KEY` PEM block, the form `net.serve_tls` loads; `key_from_pem(text)
 bytes ! AcmeError` reads that form or an unencrypted PKCS #8 `PRIVATE KEY`
 block. A key that is not 32 bytes, or a PEM text with no P-256 key, fails with
-`BadArgument`. *(ADR 1532)*
+`BadArgument`. *(ADR 1539)*
 
 ```ail tool=run,FILE expect=true rules=acme.4
 use std.net.acme
@@ -84,14 +84,14 @@ agree, kid, hmac_key)` adds external account binding (RFC 8555 section 7.3.4)
 for CAs that need it, such as ZeroSSL; `hmac_key` is base64url.
 `c.find_account() str ! AcmeError` finds the account without creating one and
 fails with `Unauthorized` when there is none. `c.update_contacts(contacts)`
-replaces the contacts. *(ADR 1532)*
+replaces the contacts. *(ADR 1539)*
 
 **acme.6** — `c.new_order(names List[str], replaces str) Order ! AcmeError`
 orders a certificate for DNS names (`*.` for a wildcard) and IPv4 addresses
 (RFC 8738); `replaces` is the `cert_id` of the certificate it renews, or `""`
 (RFC 9773 section 5). `c.order(url)` reads an order again. Names are sent in
 lowercase. No names, or a name with a space, `/` or `:`, fails with
-`BadArgument`; IPv6 identifiers are not supported. *(ADR 1532)*
+`BadArgument`; IPv6 identifiers are not supported. *(ADR 1539)*
 
 **acme.7** — `c.authorization(url) Authorization ! AcmeError` reads one of an
 order's `authorizations`, with its `challenges`. `c.respond(ch)` tells the
@@ -99,13 +99,13 @@ server a challenge's answer is in place; `c.wait_authorization(url)` polls until
 it is `Valid` (returned) or not `Pending` any more (`Invalid`, with the failed
 challenge's detail), at most `Options.wait_ms` (`Timeout`). `c.deactivate(url)`
 gives an authorization up. Polls wait for the server's `Retry-After`, at most
-60 seconds, or `Options.poll_ms`. *(ADR 1532)*
+60 seconds, or `Options.poll_ms`. *(ADR 1539)*
 
 **acme.8** — `c.pending(domain, ch) Pending ! AcmeError` is what a solver must
-put in place for challenge `ch`. Details: [below](#more-on-acme8). *(ADR 1532)*
+put in place for challenge `ch`. Details: [below](#more-on-acme8). *(ADR 1539)*
 
 **acme.9** — `c.obtain(names, solver Solver, replaces str) Issued ! AcmeError`
-gets a certificate in one call. Details: [below](#more-on-acme9). *(ADR 1532)*
+gets a certificate in one call. Details: [below](#more-on-acme9). *(ADR 1539)*
 
 **acme.10** — `csr(key bytes, names List[str]) bytes ! AcmeError` is a PKCS #10
 certificate request (RFC 2986), DER, signed with ECDSA SHA-256: the names in
@@ -114,11 +114,11 @@ characters. ECDSA nonces are derived (RFC 6979), so the same key and names give
 the same bytes. `c.finalize(o, csr_der) Order ! AcmeError` sends it for a
 `Ready` order and polls until the order is `Valid` (returned, with its
 `certificate` URL) or failed; `c.wait_order(url)` is that poll alone.
-`c.download(url) str ! AcmeError` is the chain as PEM, the leaf first. *(ADR 1532)*
+`c.download(url) str ! AcmeError` is the chain as PEM, the leaf first. *(ADR 1539)*
 
 **acme.11** — `c.revoke(cert_der bytes, reason int) ! AcmeError` revokes a
 certificate the account holds; `reason` is an RFC 5280 reason code (0
-unspecified, 1 key compromise, 4 superseded, 5 cessation of operation). *(ADR 1532)*
+unspecified, 1 key compromise, 4 superseded, 5 cessation of operation). *(ADR 1539)*
 
 ## Certificates and renewal
 
@@ -130,7 +130,7 @@ DER certificate: `not_before` and `not_after` (Unix seconds), `names` (the
 subjectAltName DNS names and IPv4 addresses, in order), `serial` (the serial
 number's DER content bytes), `issuer_key_id` (the authority key identifier,
 empty when absent) and `der`. A text with no certificate, or DER that does not
-parse, fails with `BadCert`. Nothing here checks a signature or a chain. *(ADR 1532)*
+parse, fails with `BadCert`. Nothing here checks a signature or a chain. *(ADR 1539)*
 
 ```ail tool=run,FILE expect=BadCert rules=acme.12
 use std.net.acme
@@ -150,12 +150,12 @@ fn main()
 `retry_after` (seconds until asking again; 21600 when the server says nothing),
 or `none` when the server has no renewal information. `renew_at(info) int` is
 the fallback: the second at which a third of the certificate's lifetime is
-left. *(ADR 1532)*
+left. *(ADR 1539)*
 
 **acme.14** — Every failure is an `AcmeError` with `kind`, `problem` (the
 RFC 8555 error type, such as `urn:ietf:params:acme:error:rateLimited`, or
 `""`), `status` (the HTTP status, 0 when none), `retry_after` (seconds from
-`Retry-After`, 0 when none) and `message`. Details: [below](#more-on-acme14). *(ADR 1532)*
+`Retry-After`, 0 when none) and `message`. Details: [below](#more-on-acme14). *(ADR 1539)*
 
 ## Rejected alternatives
 

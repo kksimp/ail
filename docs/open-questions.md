@@ -568,3 +568,7 @@ types over `int` would both put methods on `int`.
 
 **Recommendation:** A after 0.2, when an app needs it; B until then.
 **Decision needed from:** AI (delegated, ADR 0076).
+
+## OQ-145 — Adaptive element width for `List[int]` (binarytrees, 2026-12-05)
+
+**Resolved** 2026-12-05 by the designer: [ADR 1525](decisions/1525-list-int-width.md) (no run-time adaptive width; sized lists made fast; compile-time narrowing where proven).

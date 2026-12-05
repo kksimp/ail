@@ -1,7 +1,6 @@
 ## std.gpu.37: each fused kernel (the integer dot and the f32 fold in one threadgroup) gives, bit for bit, what `Ops32.fold` gives
 ## from the sums of the CPU's block kernels (`block_u4i8`, `block_q4_0`, `block_q8_0`, `block_q4_k`): MLX 4-bit modes 0 and 1,
-## Q4_0 and Q8_0 modes 2 and 3, Q4_K mode 4, for 1 and 4 lanes. Prints `gpu fused ok` on every host: where there is no Metal it
-## stops there.
+## Q4_0 and Q8_0 modes 2 and 3, Q4_K mode 4, for 1 and 4 lanes. Prints `gpu fused ok` on every host: where the MSL kernels don't run (std.gpu.61) it stops there.
 use std.gpu
 use std.gpu.decode
 use std.gpu.quant
@@ -318,8 +317,8 @@ fn main() ! gpu.GpuError
     dev := gpu.open() else
         print("gpu fused ok")
         return
-    # Metal only: a Vulkan device (Linux, Windows) stops here too
-    if dev.spirv()
+    # MSL kernels: Metal, and Vulkan through their SPIR-V translation (std.gpu.61); elsewhere it stops here
+    if not dev.msl()
         print("gpu fused ok")
         return
     ops := decode.open32(dev)?

@@ -76,6 +76,7 @@ fn sys_exit(status int)
     code := race_exit(status)
     t := target()
     if t == 3
+        svc_exit(code)
         import_call("ExitProcess", code, 0, 0, 0)
         return
     k := if t == 0 then 231 else if t == 1 then 94 else 1
@@ -179,7 +180,7 @@ fn futex_wait_raw_t(a int, v int, t int)
 
 fn futex_wake(a int, n int)
     if target() == 3
-        # Waiters on Windows poll the word (`win_wait`), so there is nobody to wake.
+        win_wake(a, n)
         return
     if target() == 2
         op := if n > 1 then 257 else 1
@@ -234,24 +235,20 @@ fn worker_index() int
 ## stack pointer and the end of its stack. The main thread's stack ends at its
 ## The bytes a worker's stack check keeps free at the bottom of its slot (x64 and a64 `STACK_KEEP`).
 WORKER_STACK_KEEP := 1048576
+## The bytes a Windows thread's stack check keeps free at the bottom of its stack (x64 `WIN_STACK_KEEP`).
+WIN_STACK_KEEP := 524288
 
 ## size limit less the runtime's reserve (`stack_use`), a worker's at the bottom
 ## of its slice of the stack region less the reserve its stack check keeps
 ## (`WORKER_STACK_KEEP`, the code generators' `STACK_KEEP`, #1741), a Windows
-## thread's at its own limit.
+## thread's `WIN_STACK_KEEP` above the bottom of its own stack.
 fn stack_left() int
     here := sp()
     if target() == 3
         p := alloc(16, KIND_ATOMIC)
         import_call("GetCurrentThreadStackLimits", p, p + 8, 0, 0)
-        low := load64(p)
-        # The main thread's check traps at `low` plus the reserve (`STACK_RESERVE`, or half a stack of 2 MiB or
-        # less) while no task has started, so its stack ends there; after the first task the limit is the
-        # guard page and the reserve stays, so the value is the same before and after (conc.task.11).
-        if win_worker_index() < 0
-            size := load64(p + 8) - low
-            return here - (low + (if size > 2 * STACK_RESERVE then STACK_RESERVE else size / 2))
-        return here - low
+        # Every thread's check traps at the bottom of its stack plus `WIN_STACK_KEEP` (x64 gen.ail, ADR 1473).
+        return here - (load64(p) + WIN_STACK_KEEP)
     w := worker_index()
     if w >= 0
         return here - (load64(global(STACKS)) + w * STACK_SZ) - WORKER_STACK_KEEP
@@ -336,13 +333,11 @@ fn init(argc int, argv int)
     else
         p := alloc(16, KIND_ATOMIC)
         import_call("GetCurrentThreadStackLimits", p, p + 8, 0, 0)
+        # The code checks each thread against its own stack (x64 `WIN_STACK_KEEP`); this is the main thread's limit
+        # for the runtime's own uses (`main_limit`).
         low := load64(p)
-        size := load64(p + 8) - low
-        if low > 0 and size > 0
-            store64(
-                global(STACK_LIMIT),
-                if size > 2 * STACK_RESERVE then low + STACK_RESERVE else low + size / 2,
-            )
+        if low > 0
+            store64(global(STACK_LIMIT), low + WIN_STACK_KEEP)
 
 ## Windows (target 3) hands the program no `argv` or `envp`: build them from
 ## `GetCommandLineW` (UTF-16, by the rules of `CommandLineToArgvW`, with `""` in a quoted part a literal quote, program

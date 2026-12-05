@@ -264,6 +264,17 @@ if ($route) {
     $nativeDir = Join-Path $root '.native'
     $native = Join-Path $nativeDir "ail$exe"
     $stale = -not (Test-Path $native)
+    # A changed seed pin, or a seed newer than the CLI, always rebuilds, AIL_NATIVE_FRESH or not: FRESH says the sources
+    # have not changed, nothing about the seed (an ail-win checkout kept a stage 2 built by an older seed).
+    if (-not $stale) {
+        $pinTag = (Get-Content (Join-Path $root 'tools\release\SEED_TAG') -TotalCount 1 -ErrorAction SilentlyContinue)
+        $seedTagFile = Join-Path $nativeDir 'seed.tag'
+        $cachedTag = if (Test-Path $seedTagFile) { (Get-Content $seedTagFile -TotalCount 1) } else { '' }
+        $seedFile = Join-Path $nativeDir "seed$exe"
+        if ($cachedTag -ne $pinTag -or ((Test-Path $seedFile) -and (Get-Item $seedFile).LastWriteTimeUtc -gt (Get-Item $native).LastWriteTimeUtc)) {
+            $stale = $true
+        }
+    }
     # AIL_NATIVE_FRESH=1 (win-gate.ps1 sets it after its first build): the caller says the sources have not changed, so
     # skip the scan of every .ail file under compiler\ and std\ that each call would otherwise make.
     if (-not $stale -and $env:AIL_NATIVE_FRESH -ne '1') {
@@ -431,7 +442,9 @@ if ($route) {
         }
         'build' {
             # The native CLI's build doesn't check: check the file (the first operand) first.
-            $f = $rest | Where-Object { (& $isFile $_) -and (Test-Path $_ -PathType Leaf) } | Select-Object -First 1
+            # mod.unit.5: the operand after `-o` is the output, never the program, even when an earlier build left it there.
+            $buildOps = @(); for ($j = 0; $j -lt $rest.Count; $j++) { if ($rest[$j] -eq '-o') { $j++ } else { $buildOps += $rest[$j] } }
+            $f = $buildOps | Where-Object { (& $isFile $_) -and (Test-Path $_ -PathType Leaf) } | Select-Object -First 1
             # native.build.3: a directory built with no `-o` gives DIR/NAME.exe, NAME being the directory's own name.
             $d = $rawRest | Where-Object { (& $isFile $_) -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -First 1
             if (-not $f -and $d -and -not ($rawRest -contains '-o')) {
