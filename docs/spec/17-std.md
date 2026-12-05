@@ -2460,6 +2460,19 @@ fn main() !
     c.close()
 ```
 
+**std.net.104** — `l.tls_suites(names List[str]) ! NetError` on a TLS listener sets the cipher suites that handshakes starting afterwards accept, in the server's order of preference. Each name is an IANA name (`TLS_AES_256_GCM_SHA384`, `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`) or, for TLS 1.2, the OpenSSL name (`ECDHE-ECDSA-AES128-GCM-SHA256`) of a suite of `std.net.47` or `std.net.99`. The handshake picks the first listed suite the client offers (for TLS 1.2, the first for the key the certificate choice gave), whatever the client's own order, and ends with `handshake_failure` when the client offers none of them. A version none of whose suites is listed keeps all of them, in the client's order, so a list of TLS 1.2 suites leaves TLS 1.3 as it was. It fails with kind `bad_request`, changing nothing, on a listener without TLS, an empty list, a name that isn't one of these suites, or a name given twice. `set_certs`, `set_ocsp`, `allow_tls12` and `verify_clients` keep the setting, and a second call replaces it. *(ADR 1503)*
+
+```ail norun rules=std.net.104
+use std.net
+
+fn main() !
+    l := net.listen_tls("0.0.0.0:8443", "cert.pem", "key.pem")?
+    l.allow_tls12(true)?
+    l.tls_suites(["TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256", "ECDHE-ECDSA-AES256-GCM-SHA384"])?
+    c := l.accept()?
+    c.close()
+```
+
 **std.net.50** — `c.start_tls(host str) ! NetError` runs the TLS 1.3 client handshake of `std.net.13`, for `host`, over a `Conn` that was opened in the clear, and makes the connection read and write the decrypted stream from then on; it is the upgrade of SMTP `STARTTLS` and its kin. The certificate rules are `std.net.5`'s. It fails with kind `protocol` when bytes were read from the connection and not yet used (nothing the peer sent in the clear may be taken as part of the session), with kind `other` when the connection already uses TLS, with kind `closed` on a closed connection, and with kind `tls` (or the transport's kind) when the handshake fails; after a failed handshake the connection is only fit to `close`. A program that reads with `read_line` should read the reply that precedes the upgrade and nothing more. *(ADR 1262)*
 
 ```ail rules=std.net.50
