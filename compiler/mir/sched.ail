@@ -1,0 +1,194 @@
+## Ordering a block for few live `float`s (native.sched.1, ADR 1523). In a block whose order as written keeps more
+## `float` values alive at once than the target has vector registers, the instructions are listed again, one at a
+## time, from those whose inputs are all ready: first one that ends the most live values, then one that adds none,
+## then the earliest as written. A pure instruction moves freely; a load or store keeps its order with every other
+## memory access except a load next to a load, or two element accesses of one list at different constant indexes;
+## anything else that is not pure (a call, a trap, a check) keeps its place among them. A constant is rebuilt at
+## each use, so constants go first. The comparison a branch reads stays last. The new order is kept only when its
+## peak is lower. Every instruction still computes what it did, so every result has the same bits.
+## `AIL_OPT_OFF=sched` turns it off.
+
+## The vector registers the allocator may give `float`s on both targets (x86-64 has 14 besides two scratch).
+SCHED_FLOATS := 14
+
+pub fn sched_blocks(mut g Func)
+    if opt_off("sched") or g.name.starts_with("rt.")
+        return
+    nv := g.vals.len()
+    mut total := [0 for _ in 0..nv]
+    for blk in g.blocks
+        for i in blk.insts
+            for u in i.operands()
+                total[u] += 1
+        for u in blk.term.uses()
+            total[u] += 1
+    for b in 0..g.blocks.len()
+        if g.blocks[b].insts.len() >= 8
+            sched_block(mut g, b, total)
+
+fn sched_float(g Func, v int) bool
+    v >= 0 and g.vals[v].in_float_reg()
+
+fn sched_remat(i Inst) bool
+    i.op == "const" or i.op == "fconst" or i.op == "str" or i.op == "fnaddr"
+
+## The most `float`s alive at once when the block runs in `order`.
+fn sched_peak(g Func, insts List[Inst], order List[int], inner List[int], total List[int]) int
+    mut left := [0 for _ in 0..g.vals.len()]
+    for k in order
+        for u in insts[k].operands()
+            left[u] += 1
+    mut live := 0
+    mut peak := 0
+    for k in order
+        i := insts[k]
+        for u in sched_distinct(i.operands())
+            if sched_float(g, u) and not sched_remat_value(g, u, insts)
+                left[u] -= sched_count(i.operands(), u)
+                if left[u] == 0 and total[u] == inner[u] and sched_defined_here(u, insts)
+                    live -= 1
+        if sched_float(g, i.dst) and not sched_remat(i)
+            live += 1
+            if live > peak
+                peak = live
+    peak
+
+fn sched_remat_value(g Func, v int, insts List[Inst]) bool
+    for i in insts
+        if i.dst == v
+            return sched_remat(i)
+    false
+
+fn sched_defined_here(v int, insts List[Inst]) bool
+    for i in insts
+        if i.dst == v
+            return true
+    false
+
+fn sched_distinct(xs List[int]) List[int]
+    mut out := List[int]()
+    for x in xs
+        if not out.contains(x)
+            out.push(x)
+    out
+
+fn sched_count(xs List[int], v int) int
+    mut n := 0
+    for x in xs
+        if x == v
+            n += 1
+    n
+
+## What an instruction does to memory: 0 nothing (pure), 1 a load, 2 a store, 3 anything else.
+fn sched_kind(i Inst) int
+    if i.is_pure()
+        return 0
+    if i.op == "ldx" or i.op == "load" or i.op == "vldx"
+        return 1
+    if i.op == "stx" or i.op == "store" or i.op == "vstx"
+        return 2
+    3
+
+## Whether two memory instructions may swap: two loads, or element accesses of one list at different constant
+## indexes (whole elements of the same size).
+fn sched_swap(g Func, x Inst, y Inst, consts Map[int, int]) bool
+    kx := sched_kind(x)
+    ky := sched_kind(y)
+    if kx == 1 and ky == 1
+        return true
+    if kx == 3 or ky == 3
+        return false
+    if (x.op == "ldx" or x.op == "stx") and (y.op == "ldx" or y.op == "stx")
+        if x.arg(0) != y.arg(0) or x.imm != y.imm
+            return false
+        cx := consts.get(x.arg(1)) else return false
+        cy := consts.get(y.arg(1)) else return false
+        return cx + x.elem_off() != cy + y.elem_off()
+    false
+
+fn sched_block(mut g Func, b int, total List[int])
+    insts := g.blocks[b].insts
+    n := insts.len()
+    nv := g.vals.len()
+    mut inner := [0 for _ in 0..nv]
+    for i in insts
+        for u in i.operands()
+            inner[u] += 1
+    before := sched_peak(g, insts, [k for k in 0..n], inner, total)
+    if before <= SCHED_FLOATS
+        return
+    mut consts := Map[int, int]()
+    for blk in g.blocks
+        for i in blk.insts
+            if i.op == "const" and i.dst >= 0
+                consts[i.dst] = i.imm
+    mut pos := Map[int, int]()
+    for k in 0..n
+        if insts[k].dst >= 0
+            pos[insts[k].dst] = k
+    # The comparison the branch reads, when it is the last instruction, stays last.
+    t := g.blocks[b].term
+    mut tail := -1
+    if n > 0 and t.kind == "branch" and insts[n - 1].dst == t.cond
+        tail = n - 1
+    # Edges: what each instruction waits for.
+    mut waits := [0 for _ in 0..n]
+    mut after := [List[int]() for _ in 0..n]
+    for k in 0..n
+        i := insts[k]
+        for u in sched_distinct(i.operands())
+            if p := pos.get(u)
+                if p < k
+                    waits[k] += 1
+                    after[p].push(k)
+        if sched_kind(i) != 0
+            for j in 0..k
+                if sched_kind(insts[j]) != 0 and not sched_swap(g, insts[j], i, consts)
+                    waits[k] += 1
+                    after[j].push(k)
+    mut left := [0 for _ in 0..nv]
+    for i in insts
+        for u in i.operands()
+            left[u] += 1
+    mut done := [false for _ in 0..n]
+    mut order := List[int]()
+    for k in 0..n
+        if sched_remat(insts[k]) and waits[k] == 0 and k != tail
+            order.push(k)
+            done[k] = true
+            for s in after[k]
+                waits[s] -= 1
+    while order.len() < n
+        mut best := -1
+        mut best_net := 0
+        for k in 0..n
+            if done[k] or waits[k] > 0 or (k == tail and order.len() < n - 1)
+                continue
+            i := insts[k]
+            mut net := 0
+            if sched_float(g, i.dst) and not sched_remat(i)
+                net += 1
+            for u in sched_distinct(i.operands())
+                if sched_float(g, u) and left[u] == sched_count(
+                    i.operands(),
+                    u,
+                ) and total[u] == inner[u]
+                    if p := pos.get(u)
+                        if not sched_remat(insts[p])
+                            net -= 1
+            if best < 0 or net < best_net
+                best = k
+                best_net = net
+        if best < 0
+            # Cannot happen: the edges only point forward.
+            return
+        order.push(best)
+        done[best] = true
+        for u in insts[best].operands()
+            left[u] -= 1
+        for s in after[best]
+            waits[s] -= 1
+    after_peak := sched_peak(g, insts, order, inner, total)
+    if after_peak >= before
+        return
+    g.blocks[b].insts = [insts[k] for k in order]
