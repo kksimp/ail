@@ -9,9 +9,14 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Set-Location $root
 # A std.app program would open the host's window and wait for ever: a host path that doesn't exist makes `app.run` fail at once.
 if (-not $env:AIL_APP_HOST) { $env:AIL_APP_HOST = 'C:/nonexistent/ail-app-host' }
-# The suites run `sh`, `perl`, `rm` and friends: Git for Windows has them in usr\bin. Put that on PATH, or stop here.
-$gitUsr = Join-Path $env:ProgramFiles 'Git\usr\bin'
-if ((Test-Path $gitUsr) -and (($env:PATH -split ';') -notcontains $gitUsr)) { $env:PATH = "$env:PATH;$gitUsr" }
+# The suites run `sh`, `perl`, `rm` and friends: Git for Windows has them in usr\bin. Put Git's bin and usr\bin FIRST on PATH, or
+# stop here: later on PATH, `bash` can be WSL's (the WindowsApps alias or System32\bash.exe), whose `./ail` reports linux,
+# fetches the Linux seed and leaves a Linux ELF in .native\ail for the next suite.
+$gitDirs = @('Git\usr\bin', 'Git\bin') | ForEach-Object { Join-Path $env:ProgramFiles $_ } | Where-Object { Test-Path $_ }
+if ($gitDirs) {
+    $rest = ($env:PATH -split ';') | Where-Object { $_ -and ($gitDirs -notcontains $_.TrimEnd('\')) }
+    $env:PATH = (@($gitDirs) + @($rest)) -join ';'
+}
 $missing = @('sh', 'perl', 'rm', 'mktemp') | Where-Object { -not (Get-Command $_ -ErrorAction SilentlyContinue) }
 if ($missing) { "GATE RED (missing tools on PATH: $($missing -join ' '); install Git for Windows or add its usr\bin)"; exit 1 }
 # gate.ail builds into $TMPDIR (default /tmp) and Git's perl and sh start the programs from there: with TMPDIR unset, /tmp means
