@@ -1,0 +1,53 @@
+## The store barrier on x86-64 (ADR 1541, mir/lower_barrier.ail): a compare of
+## the marking word with zero and a branch never taken outside a mark. The
+## cold path, after the function's blocks, loads the word the store will
+## overwrite into rdi and calls `rt.gc_wb` with the caller-saved registers kept
+## around it (`gen_colds`); stack slots are `rbp`-relative, so the operands are
+## read there as anywhere.
+use mir
+use codegen
+
+fn Gen.wbar(mut self, i mir.Inst)
+    slow := self.a.label()
+    done := self.a.label()
+    if i.name.ends_with("!")
+        self.a.jmp(slow)
+    else
+        self.a.mov_rm(S0, at_sym("globals", 8 * mir.HEAP_SLOT))
+        self.a.alu_mi("cmp", at(S0, 8 * mir.H_MARKING_WORD), 0)
+        self.a.jcc(CC_NE, slow)
+    self.a.bind(done)
+    self.colds.push(ColdPush(slow: slow, done: done, inst: i))
+
+## A cold path's call: a barrier's `rt.gc_wb` of the old word, else the call itself.
+fn Gen.cold_call(mut self, i mir.Inst)
+    if i.op != "wbar"
+        self.call_out(i)
+        return
+    self.wbar_old(i)
+    mut c := mir.inst(-1, "call", [])
+    c.name = mir.GC_WB
+    self.call_out(c)
+
+## The word barrier `i` guards, into rdi; 0 for a `set` out of bounds.
+fn Gen.wbar_old(mut self, i mir.Inst)
+    form := i.name.replace("!", "")
+    if form == "store"
+        self.a.mov_rm(RDI, at(self.gpr(i.arg(0), S0), i.imm))
+    elif form == "stx"
+        self.a.mov_rm(RDI, self.indexed_mem(i))
+    elif form == "load64"
+        self.a.mov_rm(RDI, self.address(i))
+    else
+        l := self.gpr(i.arg(0), S0)
+        skip := self.a.label()
+        got := self.a.label()
+        x := self.gpr(i.arg(1), S1)
+        self.a.alu_rm("cmp", x, at(l, 0))
+        self.a.jcc(CC_AE, skip)
+        self.a.mov_rm(S0, at(l, 16))
+        self.a.mov_rm(RDI, at_index(S0, x, 8, 0))
+        self.a.jmp(got)
+        self.a.bind(skip)
+        self.a.mov_ri(RDI, 0)
+        self.a.bind(got)
