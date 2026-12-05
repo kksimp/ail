@@ -1,0 +1,138 @@
+## `rt.vec_rows4q5_1` and `rt.vec_rows4q5_3` (type.bytes.62, ADR 1514): `rows_q5_k` for one token, four rows at a time, the
+## Q4_K kernel of compiler/x64/kernels_rows4q.ail with Q5_K's 176-byte super-blocks (`qh` at byte 16, `qs` at 48): each
+## chunk's nibbles get their fifth bit from `qh` (bit `2c` for the low nibbles of chunk `c`, `2c + 1` for the high: `vpsrlw`,
+## `vpand` with bytes of 1, `vpsllw` by 4, `vpor`), so the weights are 0 to 31 and `vpmaddubsw` stays below 2^13. The words
+## of `blk`, the activation sums, the scales and mins (Q4_K's 12 bytes at byte 4) and the order of every multiply and add of
+## the fold are those of `rows4q_kernel`, so the bits are those of the definition `rows4q5_def` in
+## compiler/rt/native/rows_q5k.ail. Registers as there; ymm14 and ymm15 also hold `qh` while a row's chunk is split.
+use codegen
+
+pub fn is_rows4q5_kernel(name str) bool
+    name == "rt.vec_rows4q5_1" or name == "rt.vec_rows4q5_3" or name == "rt.vec_rows4q5_ok"
+
+pub fn gen_rows4q5_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_rows4q5_1" => rows4q5_kernel(mut a, 1)
+        "rt.vec_rows4q5_3" => rows4q5_kernel(mut a, 3)
+        _ => rows4_yes(mut a)
+
+fn rows4q5_kernel(mut a Asm, planes int)
+    for r in [RBX, F12, F13, F14, F15]
+        a.push(r)
+    a.alu_ri("sub", RSP, Q4R_FRAME)
+    q4r_const(mut a, 1085102592571150095, Q4R_MASK)
+    q4r_const(mut a, 4843621399236968448, Q4R_MAGIC)
+    q4r_const(mut a, 72340172838076673, Q4R_ONEB)
+    q4r_const(mut a, 281479271743489, Q4R_ONEW)
+    q4r_xsums(mut a, planes)
+    a.mov_rm(R8, at(RDI, 56))
+    a.mov_rr(R9, R8)
+    a.alu_rr("add", R9, R8)
+    a.mov_rr(R10, R9)
+    a.alu_rr("add", R10, R8)
+    a.mov_rm(R11, at(RDI, 48))
+    a.mov_rm(F13, at(RDI, 24))
+    a.shift_ri("shl", F13, 4)
+    a.mov_rm(RSI, at(RDI, 0))
+    quad := a.label()
+    sb := a.label()
+    a.bind(quad)
+    a.mov_rm(RCX, at(RDI, 8))
+    a.mov_rm(RBX, at(RDI, 64))
+    a.mov_rm(RAX, at(RDI, 32))
+    a.mov_mr(at(RSP, Q4R_SXC), RAX)
+    a.mov_rm(F12, at(RDI, 24))
+    a.vpd_rrr(87, 0, 0, 0)
+    a.vmovupd_mr(at(RSP, Q4R_ACC), 0)
+    a.bind(sb)
+    for r in 0..4
+        for k in 0..3
+            a.prefetch(q4r_row(r, Q4R_PF + 64 * k), 1)
+    q4r_unpack(mut a)
+    for q in 0..4 * planes
+        a.vpd_rrr(87, q, q, q)
+    for c in 0..4
+        for r in 0..4
+            a.vmovdqu_rm(1, 12, q4r_row(r, 48 + 32 * c))
+            a.vint_rm(1, 1, 219, 13, 12, at(RSP, Q4R_MASK))
+            a.vpsrlw_ri(1, 12, 12, 4)
+            a.vint_rm(1, 1, 219, 12, 12, at(RSP, Q4R_MASK))
+            # The fifth bits: bit `2c` of `qh` for the low nibbles, bit `2c + 1` for the high, each moved to bit 4.
+            a.vmovdqu_rm(1, 14, q4r_row(r, 16))
+            if c == 0
+                a.vint_rm(1, 1, 219, 15, 14, at(RSP, Q4R_ONEB))
+            else
+                a.vpsrlw_ri(1, 15, 14, 2 * c)
+                a.vint_rm(1, 1, 219, 15, 15, at(RSP, Q4R_ONEB))
+            a.vpsllw_i(1, 15, 15, 4)
+            a.vpor(1, 13, 13, 15)
+            a.vpsrlw_ri(1, 14, 14, 2 * c + 1)
+            a.vint_rm(1, 1, 219, 14, 14, at(RSP, Q4R_ONEB))
+            a.vpsllw_i(1, 14, 14, 4)
+            a.vpor(1, 12, 12, 14)
+            for h in 0..2
+                j := 2 * c + h
+                n := if h == 0 then 13 else 12
+                a.vpbroadcastw_m(1, 15, at(RSP, Q4R_TBL + 32 * r + 2 * j))
+                for p in 0..planes
+                    a.vpmaddubsw_m(1, 14, n, q4r_x(p, 32 * j))
+                    a.vpdpwssd(1, 4 * p + r, 14, 15)
+    # sumi: plane `p` in xmm `4p`, lane `r` row `r`.
+    for p in 0..planes
+        b := 4 * p
+        a.vphaddd(1, b, b, b + 1)
+        a.vphaddd(1, b + 2, b + 2, b + 3)
+        a.vphaddd(1, b, b, b + 2)
+        a.vextracti128_hi(b + 1, b)
+        a.vpaddd(0, b, b, b + 1)
+    # summs: plane `p` in xmm `4p + 1`.
+    for p in 0..planes
+        for r in 0..4
+            a.vmovdqu_rm(0, 12 + r, at(RSP, Q4R_TBL + 32 * r + 16))
+            m := if p == 0 then at(RBX, 0) else at_index(RBX, F13, p, 0)
+            a.vpmaddwd_m(0, 12 + r, 12 + r, m)
+        a.vphaddd(0, 12, 12, 13)
+        a.vphaddd(0, 14, 14, 15)
+        a.vphaddd(0, 4 * p + 1, 12, 14)
+    if planes == 1
+        a.vcvtdq2pd_y(0, 0)
+        a.vcvtdq2pd_y(1, 1)
+    else
+        for b in [0, 1]
+            for p in 0..3
+                a.vpmovsxdq(b + 4 * p, b + 4 * p)
+            a.vpsllq_i(1, b + 4, b + 4, 8)
+            a.vpsllq_i(1, b + 8, b + 8, 16)
+            a.vpaddq_rrr(b, b, b + 4)
+            a.vpaddq_rrr(b, b, b + 8)
+            a.vpaddq_m(1, b, b, at(RSP, Q4R_MAGIC))
+            a.vpd256_rrm("fsub", b, b, at(RSP, Q4R_MAGIC))
+    q4r_halves(mut a, 0, 2)
+    q4r_halves(mut a, 2, 3)
+    a.vpd256_rrr("fmul", 0, 2, 0)
+    a.vpd256_rrr("fmul", 1, 3, 1)
+    a.vpd256_rrr("fsub", 0, 0, 1)
+    a.mov_rm(RAX, at(RSP, Q4R_SXC))
+    a.vbroadcastsd_m(1, at(RAX, 0))
+    a.vpd256_rrr("fmul", 0, 1, 0)
+    a.vmovupd_rm(1, at(RSP, Q4R_ACC))
+    a.vpd256_rrr("fadd", 1, 1, 0)
+    a.vmovupd_mr(at(RSP, Q4R_ACC), 1)
+    a.alu_mi("add", at(RSP, Q4R_SXC), 8)
+    a.alu_ri("add", RSI, 176)
+    a.alu_ri("add", RCX, 256)
+    a.alu_ri("add", RBX, 16)
+    a.alu_ri("sub", F12, 1)
+    a.jcc(CC_NE, sb)
+    a.mov_rm(RAX, at(RDI, 40))
+    a.vmovupd_mr(at(RAX, 0), 1)
+    a.alu_ri("add", RAX, 32)
+    a.mov_mr(at(RDI, 40), RAX)
+    a.alu_rr("add", RSI, R10)
+    a.alu_mi("sub", at(RDI, 16), 1)
+    a.jcc(CC_NE, quad)
+    a.vzeroupper()
+    a.alu_ri("add", RSP, Q4R_FRAME)
+    for r in [F15, F14, F13, F12, RBX]
+        a.pop(r)
+    a.ret()
