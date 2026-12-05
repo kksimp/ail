@@ -973,6 +973,33 @@ fn main()
     print(count([3, 1, 3, 2], 5) + 9223372036854775807)
 ```
 
+**native.branch.1** — A two-way branch on an integer comparison (`==`, `!=`,
+`<`, `<=`, `>`, `>=`) compiles as a compare and a conditional jump: `cmp` and
+`jcc` on x86-64, `cmp` and `b.cond` on arm64. When the comparison is also read
+elsewhere (by another branch, or as a value) or is not the last instruction of
+its block, the branch recomputes it from the same operands at the end of its
+block rather than testing a stored `bool`; the stored one is kept only while
+something else reads it. Results, traps and trap stacks are unchanged: a
+comparison neither traps nor has an effect. `AIL_OPT_OFF=rematcmp` turns it
+off. *(ADR 1522)*
+
+```ail rules=native.branch.1
+fn walk(n int) int
+    if n <= 0
+        return 1
+    big := n > 3
+    mut s := 0
+    if big
+        s += walk(n - 3)
+    s += walk(n - 1)
+    if big
+        s += 1
+    s
+
+fn main()
+    print(walk(10))
+```
+
 **native.vec.1** — In a nest swapped under native.bce.13 whose term is
 `x * y`, with `y` the element `j` of a list and nothing else depending on
 `j`, the inner loop may be one call of a vector kernel per `k` that computes
