@@ -203,15 +203,50 @@ fn gc_drain_in(c int)
 W_BUMP := 600
 W_BEND := 656
 
+## The sweep's results (ADR 1529): a block of `GS_W` words per range of pages,
+## so ranges can be swept by several threads at once (`gc_par_sweep`) and
+## joined afterwards in page order. Words 0-55 are each class's free chain
+## (lowest address first, the last page first), 56-111 the last block of each
+## chain, 112 the live bytes and 113 the bytes of large unscanned blocks.
+GS_W := 114
+## The ranges of a sweep with helpers: enough that a thread that finishes
+## early takes another, few enough that joining them costs nothing.
+GS_CHUNKS := 64
+## Words of the heap state block: the results blocks (`GS_CHUNKS` of them,
+## mapped at the first collection), the next range to take and the ranges done.
+H_GSBUF := 285
+H_GSNEXT := 286
+H_GSDONE := 287
+
+## Results block `k`, its words cleared.
+fn gc_sweep_block(k int) int
+    if hs(H_GSBUF) == 0
+        b := sys_mmap(8 * GS_W * GS_CHUNKS)
+        if b < 0
+            fail(1, 0, 0)
+        hset(H_GSBUF, b)
+    r := hs(H_GSBUF) + 8 * GS_W * k
+    for w in 0..GS_W
+        store64(r + 8 * w, 0)
+    r
+
+## Put the free blocks of one page (chain `head`, whose last block is `last`)
+## in front of class `idx`'s chain of results block `r`.
+fn gc_sweep_keep(r int, idx int, head int, last int)
+    if load64(r + 8 * idx) == 0
+        store64(r + 8 * (56 + idx), last)
+    store64(r + 8 * idx, head)
+
 ## The sweep of one leaf page at `pb` (page `pi`) of `per` blocks of `csz`: a
 ## block is live when its byte in the side map is set, and no live block is read
 ## or written. Returns the live blocks.
-fn gc_sweep_leaf(pb int, pi int, per int, csz int, idx int) int
+fn gc_sweep_leaf(r int, pb int, pi int, per int, csz int, idx int) int
     lm := hs(H_LMAP) + pi * LMAP_STRIDE
     w0 := hs(W_BUMP + idx)
     w1 := hs(W_BEND + idx)
     mut marked := 0
-    mut head := hs(H_HEADS + idx)
+    mut head := load64(r + 8 * idx)
+    mut last := 0
     mut k := per - 1
     while k >= 0
         bs := pb + k * csz
@@ -221,18 +256,21 @@ fn gc_sweep_leaf(pb int, pi int, per int, csz int, idx int) int
         else
             store64(bs, 0)
             store64(bs + 8, head)
+            if last == 0
+                last = bs
             head = bs
         k -= 1
-    if marked != 0
-        hset(H_HEADS + idx, head)
+    if marked != 0 and last != 0
+        gc_sweep_keep(r, idx, head, last)
     marked
 
 ## The sweep of one mid-size span at `pb` of `per` blocks of `csz`: as a small
 ## page, chaining the free blocks onto the class's list when any block is
 ## live. Returns the live blocks.
-fn gc_sweep_span(pb int, per int, csz int, idx int) int
+fn gc_sweep_span(r int, pb int, per int, csz int, idx int) int
     mut marked := 0
-    mut head := hs(H_HEADS + idx)
+    mut head := load64(r + 8 * idx)
+    mut last := 0
     mut k := per - 1
     while k >= 0
         bs := pb + k * csz
@@ -243,10 +281,12 @@ fn gc_sweep_span(pb int, per int, csz int, idx int) int
         else
             store64(bs, 0)
             store64(bs + 8, head)
+            if last == 0
+                last = bs
             head = bs
         k -= 1
-    if marked != 0
-        hset(H_HEADS + idx, head)
+    if marked != 0 and last != 0
+        gc_sweep_keep(r, idx, head, last)
     marked
 
 ## Free what is unmarked, clear the marks, and rebuild the free lists.
@@ -254,12 +294,10 @@ fn gc_sweep_span(pb int, per int, csz int, idx int) int
 ## reached does so without being read (`H_PMARK`).
 fn gc_sweep()
     base := hs(H_BASE)
-    pt := hs(H_PAGES)
-    pm := hs(H_PMARK)
     top_i := (hs(H_TOP) - base) / PAGE
     # The blocks of each class's page being filled that were never handed out
     # (`BUMP` to `BEND`) hold an old object's words, since a reused page isn't
-    # zeroed: they are free whatever their bits say. Words 200-279 of the
+    # zeroed: they are free whatever their bits say. Words 600-711 of the
     # state block keep the windows through the sweep.
     for c in 0..56
         hset(W_BUMP + c, hs(H_BUMP + c))
@@ -267,13 +305,49 @@ fn gc_sweep()
         hset(H_HEADS + c, 0)
         hset(H_BUMP + c, 0)
         hset(H_BEND + c, 0)
+    # Several threads sweep ranges of pages at once on a large heap (ADR
+    # 1529); the ranges are joined in page order, so the free lists are the
+    # same as one thread's.
+    n := if gc_par_sweep(top_i) then GS_CHUNKS else 1
+    if n == 1
+        gc_sweep_range(gc_sweep_block(0), 0, top_i)
     mut live := 0
     # Bytes in large blocks the collector never scans (strings, bytes, scalar
     # lists of other than 8-byte elements): a collection costs nothing for them,
     # so the goal counts an eighth of them.
     mut big := 0
-    mut pi := 0
-    while pi < top_i
+    for k in 0..n
+        r := hs(H_GSBUF) + 8 * GS_W * k
+        for idx in 0..56
+            head := load64(r + 8 * idx)
+            if head != 0
+                store64(load64(r + 8 * (56 + idx)) + 8, hs(H_HEADS + idx))
+                hset(H_HEADS + idx, head)
+        live += load64(r + 8 * 112)
+        big += load64(r + 8 * 113)
+    hset(H_LIVE, live)
+    hset(H_HINT, 0)
+    hset(H_NOFIT, 0)
+    hr_invalidate()
+    hset(H_ALLOCD, 0)
+    hset(H_THRESH, gc_thresh(live, live - big / 8 * 7))
+    hset(H_FASTLIM, if load64(global(MULTI)) == 0 and hs(26) == 0 then hs(H_THRESH) else 0)
+
+## Range `k` of `n` of the `top_i` pages: its first page.
+fn gc_sweep_from(k int, top_i int) int
+    top_i * k / GS_CHUNKS
+
+## Sweep pages `from` to `to` into results block `r`. A range may start inside a
+## large block or a span (tag 3 or 5): those pages are skipped, and the range
+## that holds the block's first page sweeps it whole, past its own end.
+fn gc_sweep_range(r int, from int, to int)
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    pm := hs(H_PMARK)
+    mut live := 0
+    mut big := 0
+    mut pi := from
+    while pi < to
         t := load64(pt + 8 * pi)
         tag := t.bit_and(255)
         pb := base + pi * PAGE
@@ -292,7 +366,8 @@ fn gc_sweep()
             # first), count the live ones. A page with none goes back to the
             # page pool and its chain is dropped.
             mut marked := 0
-            mut head := hs(H_HEADS + idx)
+            mut head := load64(r + 8 * idx)
+            mut last := 0
             mut k := per - 1
             while k >= 0
                 bs := pb + k * csz
@@ -303,13 +378,16 @@ fn gc_sweep()
                 else
                     store64(bs, 0)
                     store64(bs + 8, head)
+                    if last == 0
+                        last = bs
                     head = bs
                 k -= 1
             if marked == 0
                 store64(pt + 8 * pi, 0)
             else
                 live += marked * csz
-                hset(H_HEADS + idx, head)
+                if last != 0
+                    gc_sweep_keep(r, idx, head, last)
             pi += 1
         elif tag == 2
             np := t.shr(8)
@@ -330,7 +408,7 @@ fn gc_sweep()
             if load8(pm + pi) != 0
                 store8(pm + pi, 0)
                 csz := t.shr(16).bit_and(65535)
-                marked = gc_sweep_leaf(pb, pi, PAGE / csz, csz, t.shr(8).bit_and(255))
+                marked = gc_sweep_leaf(r, pb, pi, PAGE / csz, csz, t.shr(8).bit_and(255))
             if marked == 0
                 store64(pt + 8 * pi, 0)
             else
@@ -343,7 +421,7 @@ fn gc_sweep()
             mut marked := 0
             if load8(pm + pi) != 0
                 store8(pm + pi, 0)
-                marked = gc_sweep_span(pb, np * PAGE / csz, csz, idx)
+                marked = gc_sweep_span(r, pb, np * PAGE / csz, csz, idx)
             if marked == 0
                 for k in 0..np
                     store64(pt + 8 * (pi + k), 0)
@@ -352,13 +430,8 @@ fn gc_sweep()
             pi += np
         else
             pi += 1
-    hset(H_LIVE, live)
-    hset(H_HINT, 0)
-    hset(H_NOFIT, 0)
-    hr_invalidate()
-    hset(H_ALLOCD, 0)
-    hset(H_THRESH, gc_thresh(live, live - big / 8 * 7))
-    hset(H_FASTLIM, if load64(global(MULTI)) == 0 and hs(26) == 0 then hs(H_THRESH) else 0)
+    store64(r + 8 * 112, live)
+    store64(r + 8 * 113, big)
 
 ## `AIL_GC_VERIFY` set: before marking, check every allocated block's header
 ## (a payload that fits the block, no stray flag bits) and say which block is

@@ -1305,4 +1305,6 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1519](1519-interpolation-builder-once.md) | An interpolation finds its text builder once; a lone `int` hole is `rt.fmt_int`, written two digits at a time *(delegated)* | Accepted | 2026-12-05 |
 | [1522](1522-branch-compare-at-branch.md) | A branch on an integer comparison that would not fuse recomputes it at the end of its block (native.branch.1) *(delegated)* | Accepted | 2026-12-05 |
 | [1525](1525-list-int-width.md) | `List[int]` stays 8 bytes: no run-time adaptive width; sized lists are the fast opt-in; compile-time narrowing where proven (resolves OQ-145) | Accepted | 2026-12-05 |
+| [1524](1524-fused-loop-bounds.md) | Two bounds on one loop counter become one test (native.bce.23) *(delegated)* | Accepted | 2026-12-05 |
+| [1529](1529-parallel-sweep.md) | Native: the parked threads help sweep on heaps of 32 MB and more, ranges joined in page order *(delegated)* | Accepted | 2026-12-05 |
 | [1478](1478-empty-tables-allocate-on-first-insert.md) | Native maps: an empty `Map` or `Set` points its arrays at one shared zero block and makes them at the first insert (mem.layout.5) *(delegated)* | Accepted | 2026-12-03 |

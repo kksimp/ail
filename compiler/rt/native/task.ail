@@ -1715,7 +1715,7 @@ fn blocked_leave(s int)
         # `GC_REQ` 2 is the mark phase, which a parked thread helps with.
         mut g := atomic_load(global(GC_REQ))
         while g != 0
-            if g == 2
+            if g == 2 or g == 3
                 gc_par_help()
             else
                 futex_wait_raw(global(GC_REQ), 1)
@@ -1772,6 +1772,32 @@ fn gc_par_mark() bool
     futex_wake(global(GC_REQ), 2147483647)
     futex_wake(p + P_SEQ, 2147483647)
     gc_par_work()
+    atomic_store(global(GC_REQ), 1)
+    while atomic_load(m + 8 * H_MIN) != 0
+        yield_cpu()
+    true
+
+## Sweep with the parked threads' help (ADR 1529), on the heap and with the
+## threads that `gc_par_mark` asks for: `GS_CHUNKS` ranges of the `top_i`
+## pages, each into its own results block, which `gc_sweep` joins in page
+## order. False leaves the sweep to this thread alone.
+fn gc_par_sweep(top_i int) bool
+    if load64(global(MULTI)) == 0 or hs(26) != 0 or hs(H_TOP) - hs(H_BASE) < GCP_MIN_HEAP
+        return false
+    p := load64(global(TASKS))
+    if load64(p + P_LIVE) == 0 or load64(p + P_DET + D_MODE) != 0
+        return false
+    m := heap_state()
+    for k in 0..GS_CHUNKS
+        _ := gc_sweep_block(k)
+    atomic_store(m + 8 * H_GSNEXT, 0)
+    atomic_store(m + 8 * H_GSDONE, 0)
+    atomic_store(global(GC_REQ), 3)
+    futex_wake(global(GC_REQ), 2147483647)
+    futex_wake(p + P_SEQ, 2147483647)
+    gc_sweep_work()
+    while atomic_load(m + 8 * H_GSDONE) < GS_CHUNKS
+        yield_cpu()
     atomic_store(global(GC_REQ), 1)
     while atomic_load(m + 8 * H_MIN) != 0
         yield_cpu()
