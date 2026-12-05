@@ -1,0 +1,163 @@
+# type.bytes.60 (ADR 1470): `scores_q8_0` (`rt.vec_scoresq8` where it is assembled) is bit for bit the loop a caller
+# writes: the query rounded to `i8` a block of 32, the exact block sums, `acc = acc + d * (s * v)` in block order, then
+# `acc * scale`. Over head sizes 32 to 256, 1 to 6 heads, 1 to 37 keys, offsets, strides, pooled extremes, every key byte
+# from -128 to 127, a zero query block and ties; and a head of 128 against `rows_q8_0`. Compared by the bytes of each double.
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+POOL := [
+    0.0,
+    -0.0,
+    1.0,
+    -0.5,
+    0.0625,
+    1.0e-6,
+    -300.0,
+    0.3333,
+    7.25,
+    -2.0e-7,
+    1.0e-30,
+    0.999,
+    65504.0,
+    -1.5,
+    127.0,
+    63.5,
+]
+
+## `n` doubles: from POOL, or random ones in -2..2.
+fn nums(n int, seed int, pooled bool) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = step(x)
+        if pooled
+            out.push(POOL[((x >> 40) & 255) % POOL.len()])
+        else
+            out.push((((x >> 11) & 2097151) % 2000001 - 1000000).to_float() * 0.000002)
+    out
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    mut x := List[u8]()
+    mut y := List[u8]()
+    for i in 0..a.len()
+        x.push_f64_le(a[i])
+        y.push_f64_le(b[i])
+    x == y
+
+## The rule's rounding of one query block: its scale, and its bytes pushed to `qi`.
+fn query_block(q List[float], at int, mut qi List[int]) float
+    mut a := 0.0
+    for i in 0..32
+        a = a.max(q[at + i].abs())
+    s := if a == 0.0 then 1.0 else a / 127.0
+    for i in 0..32
+        v := q[at + i] / s
+        mut m := v.abs().floor().to_int()
+        if v.abs() - m.to_float() >= 0.5
+            m += 1
+        m = m.min(127)
+        qi.push(if v < 0.0 then 0 - m else m)
+    s
+
+## One call against the loop: `rep` heads of `hd` from `qb`, `n` key rows `stp` bytes apart from byte `kb`.
+fn case(hd int, rep int, n int, qb int, kb int, seed int, pooled bool) bool
+    nb := hd / 32
+    rowb := 34 * nb
+    stp := rowb + seed % 3 * 34
+    mut ks := List[u8]()
+    for _i in 0..kb
+        ks.push_u8(165)
+    mut x := seed * 7 + 1
+    for t in 0..n
+        if seed % 4 == 0
+            # Raw rows: every byte, -128 included, under random half scales.
+            for _b in 0..nb
+                x = step(x)
+                ks.push_f16_le(((x >> 20) & 1023).to_float() / 256.0 - 2.0)
+                for _i in 0..32
+                    x = step(x)
+                    ks.push_u8((x >> 33) & 255)
+        else
+            ks.push_q8_0(nums(hd, seed + 3 * t, pooled))
+        for _p in rowb..stp
+            ks.push_u8(90)
+    kc := bytes.from_list(ks)
+    mut q := nums(qb + rep * hd + 2, seed + 1, pooled)
+    if seed % 5 == 1
+        for i in 0..32
+            q[qb + i] = 0.0
+    scale := 1.0 / (hd.to_float()).sqrt()
+    start := nums(3, seed + 2, true)
+    mut got := start.slice(0)
+    got.scores_q8_0(q, qb, rep, kc, kb, stp, hd, n, scale)
+    mut want := start.slice(0)
+    for j in 0..rep
+        mut qi := List[int]()
+        mut sx := List[float]()
+        for b in 0..nb
+            sx.push(query_block(q, qb + j * hd + 32 * b, mut qi))
+        for t in 0..n
+            mut acc := 0.0
+            for b in 0..nb
+                blk := kb + t * stp + 34 * b
+                mut v := 0
+                for i in 0..32
+                    v += qi[32 * b + i] * kc.i8(blk + 2 + i)
+                acc = acc + kc.f16_le(blk) * (sx[b] * v.to_float())
+            want.push(acc * scale)
+    same(got, want)
+
+## A head of 128 against `rows_q8_0` with one lane a token and `cx` zeros: the same scores before `scale`, as long as no
+## term is -0.
+fn rows_case(n int, seed int) bool
+    hd := 128
+    q := nums(hd, seed, false)
+    mut kc := List[u8]()
+    for t in 0..n
+        kc.push_q8_0(nums(hd, seed + 10 + t, false))
+    mut got := List[float]()
+    got.scores_q8_0(q, 0, 1, bytes.from_list(kc), 0, 34 * hd / 32, hd, n, 1.0)
+    mut qi := List[int]()
+    mut sx := List[float]()
+    for b in 0..hd / 32
+        sx.push(query_block(q, 32 * b, mut qi))
+    mut qb := List[u8]()
+    for v in qi
+        qb.push_i8(v)
+    mut want := List[float]()
+    want.rows_q8_0(
+        bytes.from_list(kc),
+        bytes.from_list(qb).block_i8(hd),
+        sx,
+        [0.0 for _b in 0..hd / 32],
+        hd / 32,
+        0,
+        n,
+    )
+    same(got, want)
+
+fn main()
+    mut bad := 0
+    mut cases := 0
+    mut seed := 1
+    for hd in [32, 64, 128, 256]
+        for rep in [1, 2, 6]
+            for n in [1, 2, 7, 37]
+                for pooled in [false, true]
+                    if not case(hd, rep, n, seed % 3, seed % 5, seed, pooled)
+                        bad += 1
+                        print("scores differ: hd {hd} rep {rep} n {n} pooled {pooled} seed {seed}")
+                    cases += 1
+                    seed += 1
+    print("{cases} score cases")
+    for n in [1, 5, 300]
+        if not rows_case(n, 40 + n)
+            bad += 1
+            print("rows_q8_0 differs at {n}")
+    mut empty := List[float]()
+    empty.scores_q8_0([1.0 for _i in 0..64], 0, 2, b"", 0, 0, 32, 0, 1.0)
+    print("empty {empty.len()}")
+    print(if bad == 0 then "all match" else "{bad} differ")

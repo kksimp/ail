@@ -1648,10 +1648,17 @@ class HostForm : Form
         bool ok = false;
         try
         {
+            // The client area only, as the macOS and Linux hosts write (kksimp/ail#2237): the window rectangle
+            // also holds the title bar and the invisible resize border (about 8 px left, right and below).
             using (var bmp = new Bitmap(Width, Height))
             {
                 DrawToBitmap(bmp, new Rectangle(0, 0, Width, Height));
-                bmp.Save(path, ImageFormat.Png);
+                Point at = PointToScreen(Point.Empty);
+                var area = Rectangle.Intersect(
+                    new Rectangle(at.X - Bounds.X, at.Y - Bounds.Y, ClientSize.Width, ClientSize.Height),
+                    new Rectangle(0, 0, Width, Height));
+                if (area.Width <= 0 || area.Height <= 0) area = new Rectangle(0, 0, Width, Height);
+                using (var client = bmp.Clone(area, bmp.PixelFormat)) client.Save(path, ImageFormat.Png);
                 ok = true;
             }
         }
