@@ -112,7 +112,7 @@ chosen per build.
    | objects in the frame (`salloc`) | the stack is a root, marked in the start stop |
    | globals (`prim global` bases) | roots, marked in the start stop |
    | an object from `rt.obj_new`, `rt.alloc`, `rt.env_new`, `rt.fnlit_new` or a `rt.list_new*` earlier in the same block with no call between, or an address in one | a mark starts and ends only at a call (the world stops at polls and allocations): the object is born marked, or no mark ran while it was filled |
-   | stores past a list's length (`push`) | the collector scans only the first `len` elements |
+   | stores past a list's length (`push`) | a word past `len` was left there by `pop` or `clear`, which hand it to the marker first (lane C) |
    | the runtime's functions (`rt.`) | they call `gc_wb` themselves (lane C); their inlined copies keep those calls |
 
 5. `AIL_GC_BARRIERS=always` (a test hook; it also makes the build
