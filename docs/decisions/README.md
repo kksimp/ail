@@ -1307,3 +1307,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1525](1525-list-int-width.md) | `List[int]` stays 8 bytes: no run-time adaptive width; sized lists are the fast opt-in; compile-time narrowing where proven (resolves OQ-145) | Accepted | 2026-12-05 |
 | [1529](1529-parallel-sweep.md) | Native: the parked threads help sweep on heaps of 32 MB and more, ranges joined in page order *(delegated)* | Accepted | 2026-12-05 |
 | [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
+| [1541](1541-low-pause-collector.md) | Native: a low-pause collector (SATB marking in slices, store barrier), chosen automatically for programs that serve; `--gc` and the `ail.pkg` key override it | Accepted | 2026-12-05 |
