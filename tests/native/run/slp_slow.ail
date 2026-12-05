@@ -1,0 +1,26 @@
+# Two `sqrt` chains of the same shape in one block run in two lanes
+# (slpslow): the later chain's input moves up to the first reader of the
+# earlier result. A load that a store between may change does not move.
+fn apart(mut s List[float], dt float)
+    a := s[0] * s[0] + 1.0
+    m1 := dt / (a * a.sqrt())
+    s[4] = s[4] + m1
+    b := s[1] * s[1] + 2.0
+    m2 := dt / (b * b.sqrt())
+    s[5] = s[5] + m2
+
+fn after_store(mut s List[float], dt float)
+    a := s[0] * s[0] + 1.0
+    m1 := dt / (a * a.sqrt())
+    s[1] = s[1] + m1
+    b := s[1] * s[1] + 2.0
+    m2 := dt / (b * b.sqrt())
+    s[5] = s[5] + m2
+
+fn main()
+    mut s := [0.5, 1.5, 2.5, 3.5, 4.5, 5.5]
+    for _ in 0..3
+        apart(mut s, 0.01)
+        after_store(mut s, 0.02)
+    for v in s
+        print("{v:.15}")
