@@ -12,40 +12,19 @@
 ## The object that contains address `w`: the address of its header word, or
 ## 0 when `w` is not inside the heap or lies in an unallocated block.
 fn gc_find(w int) int
-    base := hs(H_BASE)
-    if w < base or w >= hs(H_TOP)
+    # The state block's address is read once: each `hs` would load it again.
+    h := heap_state()
+    base := load64(h + 8 * H_BASE)
+    if w < base or w >= load64(h + 8 * H_TOP)
         return 0
     pi := (w - base) / PAGE
-    t := load64(hs(H_PAGES) + 8 * pi)
+    t := load64(load64(h + 8 * H_PAGES) + 8 * pi)
     tag := t.bit_and(255)
     pb := base + pi * PAGE
     if tag == 1
-        # The entry holds the block size and its reciprocal (heap.ail).
-        csz := t.shr(16).bit_and(65535)
-        bs := pb + ((w - pb) * t.shr(32)).shr(32) * csz
-        if bs + csz > pb + PAGE
-            return 0
-        # Blocks of the page being filled that are not yet handed out may hold
-        # an old object's words (a reused page is not zeroed): not objects.
-        idx := t.shr(8).bit_and(255)
-        if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
-            return 0
-        # The sweep reads only the pages a pointer reached (`H_PMARK`).
-        store8(hs(H_PMARK) + pi, 1)
-        return bs
+        return gc_find_small(h, w, pi, pb, t)
     if tag == 6
-        # A leaf page (mem.gc.7): the mark is a byte of the side map, and the
-        # block is never read. Nothing is left to scan, so the answer is 0.
-        csz := t.shr(16).bit_and(65535)
-        k := ((w - pb) * t.shr(32)).shr(32)
-        bs := pb + k * csz
-        if bs + csz > pb + PAGE
-            return 0
-        idx := t.shr(8).bit_and(255)
-        if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
-            return 0
-        store8(hs(H_PMARK) + pi, 1)
-        store8(hs(H_LMAP) + pi * LMAP_STRIDE + k, 1)
+        gc_mark_leaf(h, w, pi, pb, t)
         return 0
     if tag == 2
         return pb
@@ -54,6 +33,37 @@ fn gc_find(w int) int
     if tag >= 4 and tag <= 5
         return gc_find_mid(w, pi, t)
     0
+
+## `gc_find` for a page of small blocks (tag 1): `h` is the state block, `pi`
+## the page, `pb` its address and `t` its table entry, which holds the block
+## size and its reciprocal (heap.ail).
+fn gc_find_small(h int, w int, pi int, pb int, t int) int
+    csz := t.shr(16).bit_and(65535)
+    bs := pb + ((w - pb) * t.shr(32)).shr(32) * csz
+    if bs + csz > pb + PAGE
+        return 0
+    # Blocks of the page being filled that are not yet handed out may hold
+    # an old object's words (a reused page is not zeroed): not objects.
+    idx := t.shr(8).bit_and(255)
+    if bs >= load64(h + 8 * (H_BUMP + idx)) and bs < load64(h + 8 * (H_BEND + idx))
+        return 0
+    # The sweep reads only the pages a pointer reached (`H_PMARK`).
+    store8(load64(h + 8 * H_PMARK) + pi, 1)
+    bs
+
+## A pointer into a leaf page (tag 6, mem.gc.7): the mark is a byte of the side
+## map, and the block is never read. Nothing is left to scan.
+fn gc_mark_leaf(h int, w int, pi int, pb int, t int)
+    csz := t.shr(16).bit_and(65535)
+    k := ((w - pb) * t.shr(32)).shr(32)
+    bs := pb + k * csz
+    if bs + csz > pb + PAGE
+        return
+    idx := t.shr(8).bit_and(255)
+    if bs >= load64(h + 8 * (H_BUMP + idx)) and bs < load64(h + 8 * (H_BEND + idx))
+        return
+    store8(load64(h + 8 * H_PMARK) + pi, 1)
+    store8(load64(h + 8 * H_LMAP) + pi * LMAP_STRIDE + k, 1)
 
 ## `gc_find` that marks nothing: the object that holds `w`, a block of a leaf
 ## page too (the leak report and the image dump read headers).
@@ -108,7 +118,19 @@ fn gc_mark(w int)
 ## (parallel marking): both set the same bit and both scan it, which is only
 ## work done twice.
 fn gc_mark_in(c int, w int)
-    bs := gc_find(w)
+    # The page of small blocks, the usual case, is looked up here without
+    # a call; the others go to `gc_find`.
+    h := heap_state()
+    base := load64(h + 8 * H_BASE)
+    if w < base or w >= load64(h + 8 * H_TOP)
+        return
+    pi := (w - base) / PAGE
+    t := load64(load64(h + 8 * H_PAGES) + 8 * pi)
+    tag := t.bit_and(255)
+    if tag == 6
+        gc_mark_leaf(h, w, pi, base + pi * PAGE, t)
+        return
+    bs := if tag == 1 then gc_find_small(h, w, pi, base + pi * PAGE, t) else gc_find(w)
     if bs != 0
         h := load64(bs)
         kind := h.bit_and(255)
