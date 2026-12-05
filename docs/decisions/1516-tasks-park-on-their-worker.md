@@ -51,8 +51,9 @@ task its own stack would change all of them.
 
 The coordinator's conditions:
 
-- **The collector sees parked stacks.** Each parked block is a heap object of a scanned kind reachable from global
-  slot 76 (`PARK_SLOT`), the per-worker park block; nothing else is needed. Tested with 10,000 tasks, up to 5,000
+- **The collector sees parked stacks.** Each parked block is a heap object of a scanned kind reachable from the
+  per-worker park block, whose address is in a pool word (`P_PARKB`) inside the part of the pool the collector
+  already scans (`gc_scan_threads`); nothing else is needed. Tested with 10,000 tasks, up to 5,000
   parked at once, with `AIL_GC_VERIFY=1` and `AIL_GC_GOAL_MB=1`, ten runs each.
 - **Nothing outside a parked task points into its stack.** The runtime parks only where none does: in a sleep or a
   `prog_wait`, holding no lock. The per-thread text builder holds no partial text across a call
@@ -81,3 +82,6 @@ The coordinator's conditions:
   while a worker has a task parked on a word, which needs a blocked task on a worker with sleepers.
 - **Parking inside `futex_wait` everywhere:** runtime locks (allocation, output, the pool) wait there, and parking
   allocates; only `prog_wait`, which holds no runtime lock, parks.
+- **A global slot for the park block** (first version, slot 76): a runtime built by a seed from before the slot lays
+  out the program's globals there, so the seed-built CLI (`ail.ps1`, stage 1 of `./ail` and of a seed cut) would
+  read and write a program global as the park block. The pool word needs no seed.
