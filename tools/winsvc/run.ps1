@@ -37,11 +37,11 @@ function Wait-State($want) {
 }
 Remove-Probe
 
-# 1. From a console the call fails with kind `other` and the program goes on.
+# 1. From a console the call fails with kind `Other` (`fs.IoKind.Other`) and the program goes on.
 Remove-Item -Force -ErrorAction SilentlyContinue $log
 & $exe $log wait
 $t = if (Test-Path $log) { Get-Content $log -Raw } else { '' }
-Check 'console run' ($t -match 'console other') $t
+Check 'console run' ($t -match 'console fs.IoKind.Other') $t
 
 # 2. As a service: RUNNING, then `sc stop` arrives as TERM and the exit code is 0.
 Remove-Item -Force -ErrorAction SilentlyContinue $log
