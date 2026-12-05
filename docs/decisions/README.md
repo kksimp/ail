@@ -1296,3 +1296,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |
 | [1537](1537-listen-options.md) | `net.listen_with`: backlog, `SO_REUSEPORT`, adopting an inherited listener, `l.fd()` (std.net.103) *(delegated)* | Accepted | 2026-12-04 |
 | [1538](1538-drop-privileges.md) | `proc.drop_privileges(user, group)`: a root server gives root up after binding (std.proc.16) *(delegated)* | Accepted | 2026-12-04 |
+| [1478](1478-empty-tables-allocate-on-first-insert.md) | Native maps: an empty `Map` or `Set` points its arrays at one shared zero block and makes them at the first insert (mem.layout.5) *(delegated)* | Accepted | 2026-12-03 |

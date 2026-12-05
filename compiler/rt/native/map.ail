@@ -21,6 +21,10 @@
 ##   +104 shift: a hash's index slot is `hash >> shift`, its top bits (ADR 1148)
 ##   +112 str keys only: 32 words, entry addresses by key object (ADR 0936)
 ## The index has twice the array's capacity, so it is at most half full.
+## A table with no entries yet has no arrays of its own (mem.layout.5): `ecap`
+## and `mask` are 0, `shift` 63 (every hash's slot is 0), and `ents` and `index`
+## both point at one shared block of zeros (`HE_MAP`), so a probe reads an empty
+## slot 0 and the first insert makes the arrays.
 ## `compiler/mir/lower_mapfast.ail` reads this layout too (native.map.1).
 
 MAP_BYTES := 112
@@ -31,6 +35,10 @@ MAP_KCACHE := 112
 ## The table object's size for key kind `kind`.
 fn map_bytes(kind int) int
     if kind == 1 then MAP_BYTES_STR else MAP_BYTES
+
+## Word of the heap state block holding the shared block of an empty table
+## (`HE_DATA` + 2, made by `map_empty_init`, kept by `gc_pin_empty`).
+HE_MAP := 497
 
 ## Heap kinds (native-abi.md): 7 table, 3 entries (scanned word by word),
 ## 11 index (no pointers). `alloc(n, kind)`.
@@ -321,6 +329,27 @@ fn map_tables(m int, ecap int)
     map_zero(idx, ecap * 2)
     store64(m + 48, idx)
 
+## The shared block of an empty table: one index word, zero and never
+## written (mem.layout.5). Made by `rt.init`.
+fn map_empty_init()
+    hset(HE_MAP, map_alloc(8, 11))
+
+## No arrays yet (mem.layout.5): every probe reads slot 0 of the shared block,
+## which is empty, and the first `map_append` makes tables of 8. Before
+## `map_empty_init` has run, the table gets its arrays at once.
+fn map_lazy(m int)
+    z := hs(HE_MAP)
+    if z == 0
+        map_tables(m, 8)
+        return
+    if load64(m + 32) == 1
+        map_zero(m + MAP_KCACHE, 32)
+    store64(m + 16, 0)
+    store64(m + 24, 0)
+    store64(m + 104, 63)
+    store64(m + 40, z)
+    store64(m + 48, z)
+
 ## An empty map or set. `kind` is the key kind; `vmode` and `vinfo` say how
 ## a copy treats values.
 fn map_new(kind int, vmode int, vinfo int) int
@@ -333,7 +362,7 @@ fn map_new(kind int, vmode int, vinfo int) int
     store64(m + 80, 0)
     store64(m + 88, 0)
     store64(m + 96, if kind == 1 or kind > 15 then 0 else map_hash_int(0))
-    map_tables(m, 8)
+    map_lazy(m)
     m
 
 ## `get` then assignment on one key is the common pattern: the entry of the
@@ -437,7 +466,10 @@ fn map_index_put(m int, h int, number int)
 fn map_rebuild(m int)
     used := load64(m + 8)
     ecap := load64(m + 16)
-    ncap := if load64(m) * 2 >= ecap then ecap * 2 else ecap
+    # A table with no arrays yet (mem.layout.5) starts at 8 entries.
+    mut ncap := if ecap == 0 then 8 else ecap
+    if ecap > 0 and load64(m) * 2 >= ecap
+        ncap = ecap * 2
     old := load64(m + 40)
     store64(m + 80, 0)
     map_tables(m, ncap)
@@ -538,7 +570,9 @@ fn map_clear(m int)
     store64(m, 0)
     store64(m + 8, 0)
     if ecap > 64
-        map_tables(m, 8)
+        map_lazy(m)
+        return
+    if ecap == 0
         return
     if load64(m + 32) == 1
         map_zero(m + MAP_KCACHE, 32)
@@ -598,6 +632,9 @@ fn map_copy(m int) int
     store64(n + 80, 0)
     if obj == MAP_BYTES_STR
         map_zero(n + MAP_KCACHE, 32)
+    # A table with no arrays shares the empty block (mem.layout.5).
+    if load64(m + 16) == 0
+        return n
     used := load64(m + 8)
     ents := map_alloc(load64(m + 16) * 24, 3)
     copy_bytes(ents, load64(m + 40), 24 * used)
