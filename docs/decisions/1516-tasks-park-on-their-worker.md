@@ -77,9 +77,11 @@ The coordinator's conditions:
    stored in the kernel and the collector sees every block through the pool word alone.
 2. **What parks on descriptors** (conc.task.13): the blocked network waits (`net_poll_blocked`, the server's
    `serve_poll_blocked`, `ready.ail`'s set wait, `net.relay`'s two-socket wait), a child's output and input (`proc.ail`) and standard input. Each
-   asks `park_poll(fds, n, ms)` first; where it can't park (point 6 above, or a second waiter on the same descriptor
-   on that worker) it gets `PARK_NO` and blocks as before. A resumed task always polls again, so a spurious wake
-   costs one `poll`.
+   asks `park_poll(fds, n, ms)` first; where it can't park (point 6 above) it gets `PARK_NO` and blocks as before.
+   A resumed task always polls again, so a spurious wake costs one `poll`. A second task waiting on a descriptor
+   another task on the same worker is parked on (`http.run`'s workers on one listener) can't register it again; it
+   parks as a sleep and polls again, 1 ms at first, doubling to 16 ms. Blocking there instead held the worker, and
+   tasks parked on it, until a connection came (`std_net_keepalive_tasks` hung, 2026-12-05).
 3. **Timed words.** `recv_for`, a timed `select` and HTTP/2's nap park on their word with a time limit
    (`park_futex_for`), waking when the word changes or at the limit.
 4. **Waking an idle worker.** A worker with descriptor-parked tasks and nothing to run waits in its set instead of the
