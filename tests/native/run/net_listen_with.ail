@@ -1,0 +1,70 @@
+# net.listen_with and Listener.fd (std.net.103): the default options, two
+# listeners sharing a port with `reuse_port` (and refused without it), a bad
+# backlog, and a listener handed to a child process, which adopts it by its
+# descriptor and answers the parent's connection. Ports and descriptors vary,
+# so they are not printed.
+use std.env
+use std.net
+use std.proc
+
+fn main() !
+    args := env.args()
+    if args.len() >= 2 and args[0] == "child"
+        child(args[1].to_int() else -1)?
+        return
+    parent()?
+
+## The child: adopt the inherited listener `fd` and answer one connection.
+fn child(fd int) !
+    mut o := net.listen_options()
+    o.fd = fd
+    l := net.listen_with("", o)?
+    c := l.accept()?
+    got := c.read_line()? else "none"
+    c.write("child heard: {got}\n")?
+    c.close()
+
+## Run the child with the listener's descriptor.
+fn run_child(fd int) !
+    mut opts := proc.options()
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["child", "{fd}"], opts)?
+    if out.status != 0
+        print("child exit {out.status}: {out.err.trim()}")
+
+## What `listen_with` says to `addr` and `o`: "listens" or its error.
+fn attempt(addr str, o net.ListenOptions) str
+    l := net.listen_with(addr, o) else err
+        return "{err.kind}: {err.message}"
+    l.close()
+    "listens"
+
+fn parent() !
+    d := net.listen_options()
+    print("defaults: reuse_port={d.reuse_port} backlog={d.backlog} fd={d.fd}")
+    mut shared := net.listen_options()
+    shared.reuse_port = true
+    a := net.listen_with("127.0.0.1:0", shared)?
+    port := a.addr().split(":")[1]
+    b := net.listen_with("127.0.0.1:{port}", shared)?
+    print("shared port: both listen")
+    print("without reuse_port: {attempt("127.0.0.1:{port}", net.listen_options()).split(":")[0]}")
+    b.close()
+    a.close()
+    mut tiny := net.listen_options()
+    tiny.backlog = 0
+    print("backlog 0: {attempt("127.0.0.1:0", tiny)}")
+    mut not_socket := net.listen_options()
+    not_socket.fd = 1000
+    print("fd 1000: {attempt("", not_socket)}")
+    # The handoff: the child adopts the listener; the parent only connects.
+    l := net.listen_with("127.0.0.1:0", net.listen_options())?
+    lport := (l.addr().split(":")[1]).to_int() else 0
+    t := spawn run_child(l.fd())
+    c := net.connect("127.0.0.1", lport)?
+    c.write("hello\n")?
+    print(c.read_line()? else "none")
+    c.close()
+    t.wait()?
+    l.close()
+    print("closed: fd={l.fd()}")

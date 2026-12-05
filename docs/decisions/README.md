@@ -1287,3 +1287,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1534](1534-tls-acme-challenge-certificates.md) | ACME TLS-ALPN-01 challenge certificates on the TLS server, picked by `acme-tls/1` and exact name (std.net.100) *(delegated)* | Accepted | 2026-12-04 |
 | [1535](1535-tls-ocsp-stapling.md) | OCSP stapling on the TLS server: `l.set_ocsp(i, response)`, checked against the certificate, TLS 1.3 and 1.2 (std.net.101) *(delegated)* | Accepted | 2026-12-04 |
 | [1536](1536-tls-client-certificates.md) | Client certificates on the TLS server (mTLS): `l.verify_clients(roots, required)`, `c.client_cert()`, `c.client_name()`, no resumption (std.net.102) *(delegated)* | Accepted | 2026-12-04 |
+| [1537](1537-listen-options.md) | `net.listen_with`: backlog, `SO_REUSEPORT`, adopting an inherited listener, `l.fd()` (std.net.103) *(delegated)* | Accepted | 2026-12-04 |
