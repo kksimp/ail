@@ -1,0 +1,37 @@
+use std.env
+use std.fs
+use std.io
+use std.net
+
+## A QUIC handshake driven over standard input: `LEVEL HEX` lines of CRYPTO
+## data in, `send LEVEL HEX`, `secret LEVEL r|w HEX` and the results out.
+fn main() !
+    a := env.args()
+    certs := [net.TlsCert(cert: fs.read_text(a[0])?, key: fs.read_text(a[1])?)]
+    l := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"])?
+    if a.len() > 2
+        l.tls_suites(a[2].split(","))?
+    q := net.quic_tls(l, ["h3", "hq-interop"], bytes.from_hex("0104800075300304800005") else b"")?
+    mut seen := List[str]()
+    while true
+        line := io.read_line() else break
+        parts := line.split(" ")
+        lv := parts[0].to_int() else 0
+        q.feed(lv, bytes.from_hex(parts[1]) else b"") else err
+            print("error {q.alert()} {err.message}")
+            break
+        for level in [0, 2, 3]
+            out := q.take(level)
+            if out.len() > 0
+                print("send {level} {out.hex()}")
+            for w in [false, true]
+                s := q.secret(level, w)
+                key := "{level}{w}"
+                if s.len() > 0 and not seen.contains(key)
+                    seen.push(key)
+                    print("secret {level} {if w then "w" else "r"} {s.hex()}")
+        if q.done()
+            print("done suite={q.suite()} alpn={q.alpn()} sni={q.server_name()} peer={q.peer_params().hex()}")
+        print("ok")
+    q.close()
+    l.close()
