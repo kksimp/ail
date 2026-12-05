@@ -1,0 +1,59 @@
+# conc.task.13 (ADR 1516): tasks blocked on a socket or a child's output give their worker back. 300 readers
+# (more than the 64 workers) wait on sockets fed only after 300 sleepers finish, beside children run with
+# `proc.run`; with parking off the readers hold every worker and the sleepers wait behind them.
+use std.net
+use std.proc
+use std.time
+
+fn reader(port int) int
+    c := net.connect("127.0.0.1", port) else return -1
+    got := c.read_line() else return -2
+    line := got else return -3
+    c.close()
+    line.to_int() else -4
+
+fn sleeper(i int) int
+    time.sleep_ms(20)
+    i
+
+fn child(i int) int
+    out := proc.run("sh", ["-c", "sleep 0.05; echo {i}"]) else return -1
+    out.out.trim().to_int() else -2
+
+fn main()
+    l := net.listen("127.0.0.1:0") else err
+        print("listen {err.kind}")
+        return
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    n := 300
+    mut readers := TaskGroup[int]()
+    for i in 0..n
+        readers.add(spawn reader(port))
+    mut conns := List[net.Conn]()
+    for i in 0..n
+        c := l.accept() else err
+            print("accept {err.kind}")
+            return
+        conns.push(c)
+    mut sleepers := TaskGroup[int]()
+    for i in 0..n
+        sleepers.add(spawn sleeper(i))
+    mut children := TaskGroup[int]()
+    for i in 0..8
+        children.add(spawn child(i))
+    slept := sleepers.wait_all() else
+        print("sleepers failed")
+        return
+    print("sleepers {slept.len()} sum {slept.sum()}")
+    for i in 0..n
+        conns[i].write("{i}\n") else err
+            print("write {err.kind}")
+            return
+    read := readers.wait_all() else
+        print("readers failed")
+        return
+    print("readers {read.len()} sum {read.sum()}")
+    kids := children.wait_all() else
+        print("children failed")
+        return
+    print("children {kids.len()} sum {kids.sum()}")

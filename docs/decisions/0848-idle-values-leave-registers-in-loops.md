@@ -26,6 +26,12 @@ which the loop never touches, held registers.
    `emit_move` (`Alloc.holes`). The loop needs one block before it that only
    jumps in, blocks that follow each other in layout, and exits whose every
    predecessor is in the loop; any other loop is left alone.
+   *Amended 2026-12-05 (AI, delegated):* only as many values lose their range
+   as the loop is short of registers (live at the header plus three, minus the
+   registers), those with the fewest weighted uses first (`use_weights`).
+   Cutting every idle value cost loads after the loop and pressure the loop
+   did not need: lzr 15.97 G to 14.59 G instructions (-8.6%), fannkuch -0.6%,
+   raytrace -0.1%, no program of `tools/perfbench` grows.
 2. **A checked `mul`'s result avoids its operands' registers** when another
    register is free. The overflow stub reports both operands, so a product in
    an operand's register went through scratch and cost two moves.

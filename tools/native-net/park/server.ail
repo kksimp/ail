@@ -1,0 +1,68 @@
+## #2224 benchmark server (ADR 1516): one plain task per connection, as Allium serves.
+## A line `hi` is answered `ok` at once; a line `up` is proxied to an upstream in the same
+## process that answers after a second (Allium's slow upstream). Prints `ready ADDR` on stderr once
+## it listens on PORT (first argument, 0 for any).
+use std.env
+use std.io
+use std.net
+use std.time
+
+fn upstream_conn(c net.Conn) int
+    while true
+        got := c.read_line() else err
+            break
+        line := got else break
+        time.sleep_ms(1000)
+        c.write("{line} done\n") else err
+            break
+    c.close()
+    0
+
+fn upstream(l net.Listener) int
+    mut g := TaskGroup[int]()
+    while true
+        c := l.accept() else err
+            break
+        g.add(spawn upstream_conn(c))
+    _ := g.wait_all() else return 0
+    0
+
+fn ask_upstream(port int) str
+    u := net.connect("127.0.0.1", port) else err
+        return "upstream connect {err.kind}"
+    u.write("up\n") else err
+        return "upstream write {err.kind}"
+    got := u.read_line() else err
+        return "upstream read {err.kind}"
+    u.close()
+    got else "upstream closed"
+
+fn serve_conn(c net.Conn, up int) int
+    while true
+        got := c.read_line() else err
+            break
+        line := got else break
+        reply := if line == "up" then ask_upstream(up) else "ok"
+        c.write("{reply}\n") else err
+            break
+    c.close()
+    0
+
+fn main()
+    args := env.args()
+    port := if args.len() > 0 then args[0] else "0"
+    up := net.listen("127.0.0.1:0") else err
+        print("upstream listen {err.kind}")
+        return
+    up_port := (up.addr().split(":").last() else "0").to_int() else 0
+    l := net.listen("127.0.0.1:{port}") else err
+        print("listen {err.kind}")
+        return
+    io.eprint("ready {l.addr()}")
+    mut g := TaskGroup[int]()
+    g.add(spawn upstream(up))
+    while true
+        c := l.accept() else err
+            break
+        g.add(spawn serve_conn(c, up_port))
+    _ := g.wait_all() else return

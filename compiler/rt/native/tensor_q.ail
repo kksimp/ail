@@ -1,0 +1,190 @@
+## `w.matmul_q(kind, m, x)` (std.tensor.28, ADR 1498): `m` rows of GGUF blocks times a `k` by `n` `Tensor[f32]`.
+## Each row of `w` is dequantised into one `k`-element `f32` buffer (reused for every row), then multiplied by
+## `vec_mm32b`, the kernel of `a.matmul(b)` (std.tensor.7, ADR 1328), so the sums are those of the plain triple loop.
+## Block layouts are those of type.bytes.30 (Q4_K, Q6_K, Q8_0).
+
+## The kind code of the text `kind`: 1 `q4_k`, 2 `q6_k`, 3 `q8_0`, else 0.
+fn mq_kind(kind str) int
+    p := str_addr(kind)
+    if load64(p) != 4
+        return 0
+    a := load8(p + 16)
+    b := load8(p + 17)
+    c := load8(p + 18)
+    d := load8(p + 19)
+    if a == 113 and c == 95
+        if b == 52 and d == 107
+            return 1
+        if b == 54 and d == 107
+            return 2
+        if b == 56 and d == 48
+            return 3
+    0
+
+## Weights in a block: 256 for Q4_K and Q6_K, 32 for Q8_0.
+fn mq_block(code int) int
+    if code == 3
+        return 32
+    256
+
+## Bytes in a block: 144, 210 or 34.
+fn mq_bytes(code int) int
+    if code == 1
+        return 144
+    if code == 2
+        return 210
+    34
+
+## The message of `w.matmul_q(kind, m, x)` failing (std.tensor.28), or 0.
+fn tensor_matmul_q_fault(w str, kind str, m int, x int) int
+    code := mq_kind(kind)
+    if code == 0
+        sb_reset()
+        sb_text("`matmul_q` takes the kind \"q4_k\", \"q6_k\" or \"q8_0\"")
+        return str_addr(sb_str())
+    if load64(x + 8) != 2
+        sb_reset()
+        sb_text("`matmul_q` needs a 2-D tensor, but the shape is ")
+        put_sizes(x + 32, load64(x + 8))
+        return str_addr(sb_str())
+    k := load64(x + 32)
+    bs := mq_block(code)
+    if m < 0
+        sb_reset()
+        sb_text("`matmul_q` needs a row count of at least 0, not ")
+        put_int(m)
+        return str_addr(sb_str())
+    if k % bs != 0
+        sb_reset()
+        sb_text("`matmul_q` of ")
+        put_int(k)
+        sb_text(" inner elements: ")
+        sb_text(if code == 3 then "Q8_0" else "a K-quant")
+        sb_text(" blocks hold ")
+        put_int(bs)
+        return str_addr(sb_str())
+    need := m * (k / bs) * mq_bytes(code)
+    n := load64(str_addr(w))
+    if m > 1099511627776 or n != need
+        sb_reset()
+        sb_text("`matmul_q` of ")
+        put_int(m)
+        sb_text(" rows of ")
+        put_int(k)
+        sb_text(" weights takes ")
+        if m > 1099511627776
+            sb_text("too many bytes")
+        else
+            put_int(need)
+            sb_text(" bytes, but the bytes hold ")
+            put_int(n)
+        return str_addr(sb_str())
+    0
+
+## The signed byte at `a`.
+fn mq_i8(a int) int
+    v := load8(a)
+    if v >= 128
+        return v - 256
+    v
+
+## The half-precision number at `a`, as a float (exact).
+fn mq_f16(a int) float
+    bytes_conv_f16_bits(load8(a) + 256 * load8(a + 1))
+
+## The 6-bit scale and minimum `j` (0..7) of a Q4_K super-block whose 12 scale bytes start at `s`.
+## Returns `sc + 256 * mn`.
+fn mq_scale_min(s int, j int) int
+    if j < 4
+        return load8(s + j).bit_and(63) + 256 * load8(s + j + 4).bit_and(63)
+    lo := load8(s + j + 4)
+    sc := lo.bit_and(15).bit_or(load8(s + j - 4).shr(6).shl(4))
+    mn := lo.shr(4).bit_or(load8(s + j).shr(6).shl(4))
+    sc + 256 * mn
+
+## One Q4_K super-block at `b` dequantised into 256 words at `out`: `d1 = d * sc`, `m1 = dmin * mn`, each weight
+## `d1 * q - m1`, every product and difference rounded to `f32`.
+fn mq_deq_q4k(b int, out int)
+    d := mq_f16(b)
+    dmin := mq_f16(b + 2)
+    for c in 0..4
+        s1 := mq_scale_min(b + 4, 2 * c)
+        s2 := mq_scale_min(b + 4, 2 * c + 1)
+        d1 := f32_round(d * s1.bit_and(255).to_float())
+        m1 := f32_round(dmin * s1.shr(8).to_float())
+        d2 := f32_round(d * s2.bit_and(255).to_float())
+        m2 := f32_round(dmin * s2.shr(8).to_float())
+        q := b + 16 + 32 * c
+        for l in 0..32
+            v := load8(q + l)
+            storef(out + 8 * (64 * c + l), f32_round(f32_round(d1 * v.bit_and(15).to_float()) - m1))
+            storef(out + 8 * (64 * c + 32 + l), f32_round(f32_round(d2 * v.shr(4).to_float()) - m2))
+
+## One Q6_K super-block at `b` into 256 words at `out`: `d * sc` rounded, times the signed 6-bit digit.
+fn mq_deq_q6k(b int, out int)
+    d := mq_f16(b + 208)
+    for h in 0..2
+        ql := b + 64 * h
+        qh := b + 128 + 32 * h
+        sc := b + 192 + 8 * h
+        o := out + 8 * 128 * h
+        for l in 0..32
+            i := l / 16
+            lo1 := load8(ql + l)
+            lo2 := load8(ql + l + 32)
+            hi := load8(qh + l)
+            q1 := lo1.bit_and(15).bit_or(hi.bit_and(3).shl(4)) - 32
+            q2 := lo2.bit_and(15).bit_or(hi.shr(2).bit_and(3).shl(4)) - 32
+            q3 := lo1.shr(4).bit_or(hi.shr(4).bit_and(3).shl(4)) - 32
+            q4 := lo2.shr(4).bit_or(hi.shr(6).bit_and(3).shl(4)) - 32
+            storef(o + 8 * l, f32_round(f32_round(d * mq_i8(sc + i).to_float()) * q1.to_float()))
+            storef(
+                o + 8 * (l + 32),
+                f32_round(f32_round(d * mq_i8(sc + i + 2).to_float()) * q2.to_float()),
+            )
+            storef(
+                o + 8 * (l + 64),
+                f32_round(f32_round(d * mq_i8(sc + i + 4).to_float()) * q3.to_float()),
+            )
+            storef(
+                o + 8 * (l + 96),
+                f32_round(f32_round(d * mq_i8(sc + i + 6).to_float()) * q4.to_float()),
+            )
+
+## One Q8_0 block at `b` into 32 words at `out`: `d * q`.
+fn mq_deq_q80(b int, out int)
+    d := mq_f16(b)
+    for l in 0..32
+        storef(out + 8 * l, f32_round(d * mq_i8(b + 2 + l).to_float()))
+
+## `w.matmul_q(kind, m, x)` once `tensor_matmul_q_fault` found nothing wrong: an `m` by `n` `f32` tensor.
+fn tensor_matmul_q(w str, kind str, m int, x int) int
+    code := mq_kind(kind)
+    k := load64(x + 32)
+    n := load64(x + 40)
+    bs := mq_block(code)
+    bb := mq_bytes(code)
+    nb := k / bs
+    t := tensor_new(2, 2, m * n)
+    store64(t + 32, m)
+    store64(t + 40, n)
+    if m == 0 or n == 0 or k == 0
+        return t
+    wide := alloc(8 * k + 8, KIND_ATOMIC)
+    row := alloc(4 * k + 8, KIND_ATOMIC)
+    src := str_addr(w) + 16
+    db := tensor_data(x)
+    out := tensor_data(t)
+    for i in 0..m
+        for b in 0..nb
+            blk := src + (i * nb + b) * bb
+            dst := wide + 8 * b * bs
+            if code == 1
+                mq_deq_q4k(blk, dst)
+            elif code == 2
+                mq_deq_q6k(blk, dst)
+            else
+                mq_deq_q80(blk, dst)
+        vec_narrow(row, wide, k)
+        vec_mm32b(out + 4 * i * n, row, db, n, k, 1)
+    t
