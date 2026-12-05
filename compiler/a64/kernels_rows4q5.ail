@@ -1,0 +1,159 @@
+## `rt.vec_rows4q5_1` and `rt.vec_rows4q5_3` on ARM64 (type.bytes.62, ADR 1514): `rows_q5_k` for one token, four rows at a
+## time, the Q4_K kernel of compiler/a64/kernels_rows4q.ail with Q5_K's 176-byte super-blocks (`qh` at byte 16, `qs` at 48):
+## each chunk's nibbles get their fifth bit from `qh` (bit `2c` for the low nibbles of chunk `c`, `2c + 1` for the high,
+## moved to bit 4 by `ushr`, `shl #7`, `ushr #3` and `orr`) before the `sdot`s, so the weights are 0 to 31. The words of
+## `blk`, the activation sums, the scales and mins (Q4_K's 12 bytes at byte 4), and the order of every multiply and add of
+## the fold are those of `rows4q_kernel`, so the bits are those of the definition `rows4q5_def` in
+## compiler/rt/native/rows_q5k.ail. Registers as there; v12 and v13 also hold `qh` while a row's chunk is split.
+use codegen
+
+pub fn is_rows4q5_kernel(name str) bool
+    name == "rt.vec_rows4q5_1" or name == "rt.vec_rows4q5_3" or name == "rt.vec_rows4q5_ok"
+
+pub fn gen_rows4q5_kernel(mut a Asm, name str)
+    match name
+        "rt.vec_rows4q5_1" => rows4q5_kernel(mut a, 1)
+        "rt.vec_rows4q5_3" => rows4q5_kernel(mut a, 3)
+        _ => rows4_yes(mut a)
+
+## `shl vd.16b, vn.16b, #k`.
+fn Asm.q5a_shl16b(mut self, d int, n int, k int)
+    self.word(1325421568 + (8 + k) * 65536 + n * 32 + d)
+
+fn rows4q5_kernel(mut a Asm, planes int)
+    a.push_pair(19, 20)
+    a.push_pair(21, 22)
+    a.alu_ri("sub", SP, SP, Q4A_FRAME)
+    a.vmovi_0f(15)
+    a.mov_ri(19, 1061109567)
+    a.mov_ri(20, 252645135)
+    a.mov_ri(21, 50529027)
+    q4a_xsums(mut a, planes)
+    a.ldr(9, 0, 24)
+    a.shift_ri("lsl", 9, 9, 4)
+    quad := a.label()
+    sb := a.label()
+    a.bind(quad)
+    a.ldr(1, 0, 0)
+    a.ldr(14, 0, 56)
+    a.alu_rr("add", 2, 1, 14)
+    a.alu_rr("add", 3, 2, 14)
+    a.alu_rr("add", 4, 3, 14)
+    a.ldr(5, 0, 8)
+    a.ldr(14, 0, 48)
+    a.alu_rr("add", 6, 5, 14)
+    a.alu_rr("add", 7, 6, 14)
+    a.ldr(8, 0, 64)
+    a.ldr(13, 0, 32)
+    a.ldr(12, 0, 24)
+    a.vzero(16)
+    a.stp_q(16, 16, SP, Q4A_ACC)
+    a.bind(sb)
+    q4a_unpack(mut a)
+    for q in 0..4 * planes
+        a.vzero(q)
+    for c in 0..4
+        for p in 0..planes
+            for h in 0..2
+                v := 20 + 4 * p + 2 * h
+                a.ldp_q(v, v + 1, 5 + p, 64 * c + 32 * h)
+        for r in 0..4
+            a.ldp_q(16, 17, 1 + r, 48 + 32 * c)
+            a.vand(18, 16, 15)
+            a.vand(19, 17, 15)
+            a.vushr16b(16, 16, 4)
+            a.vushr16b(17, 17, 4)
+            # The fifth bits: bit `2c` of `qh` for the low nibbles, bit `2c + 1` for the high, each moved to bit 4.
+            for k in 0..2
+                a.ldr_q(12, 1 + r, 16 + 16 * k)
+                if c == 0
+                    a.q5a_shl16b(13, 12, 7)
+                else
+                    a.vushr16b(13, 12, 2 * c)
+                    a.q5a_shl16b(13, 13, 7)
+                a.vushr16b(13, 13, 3)
+                a.vorr(18 + k, 18 + k, 13)
+                a.vushr16b(12, 12, 2 * c + 1)
+                a.q5a_shl16b(12, 12, 7)
+                a.vushr16b(12, 12, 3)
+                a.vorr(16 + k, 16 + k, 12)
+            for h in 0..2
+                j := 2 * c + h
+                n := if h == 0 then 18 else 16
+                a.alu_ri("add", 11, SP, Q4A_TBL + 32 * r + 4 * j)
+                a.vld1r4s_post(13, 11)
+                for p in 0..planes
+                    t := if p % 2 == 0 then 12 else 14
+                    v := 20 + 4 * p + 2 * h
+                    a.vzero(t)
+                    a.lsdot(t, n, v)
+                    a.lsdot(t, n + 1, v + 1)
+                    a.q4a_mla4s(4 * p + r, t, 13)
+    # sumi: plane `p` in v`4p`, lane `r` row `r`.
+    for p in 0..planes
+        b := 4 * p
+        a.vaddp4s(b, b, b + 1)
+        a.vaddp4s(b + 2, b + 2, b + 3)
+        a.vaddp4s(b, b, b + 2)
+    # summs: plane `p` in v`4p + 1`.
+    for r in 0..4
+        a.ldr_q(24 + r, SP, Q4A_MTB + 16 * r)
+    a.mov_rr(10, 8)
+    for p in 0..planes
+        if p > 0
+            a.alu_rr("add", 10, 10, 9)
+        a.ldr_q(20, 10, 0)
+        for r in 0..4
+            a.vzero(16 + r)
+            a.vsmlal(16 + r, 24 + r, 20)
+            a.vsmlal_hi(16 + r, 24 + r, 20)
+        a.vaddp4s(16, 16, 17)
+        a.vaddp4s(18, 18, 19)
+        a.vaddp4s(4 * p + 1, 16, 18)
+    # sumi as doubles in v28 (rows 0, 1) and v29 (rows 2, 3), summs in v30 and v31.
+    for b in [0, 1]
+        lo := 28 + 2 * b
+        a.vsxtl2d(lo, b)
+        a.vsxtl2d_hi(lo + 1, b)
+        if planes == 3
+            for p in 1..3
+                a.vsshll2d(26, b + 4 * p, 8 * p)
+                a.vsshll2d_hi(27, b + 4 * p, 8 * p)
+                a.vadd2d(lo, lo, 26)
+                a.vadd2d(lo + 1, lo + 1, 27)
+        a.vscvtf2d(lo, lo)
+        a.vscvtf2d(lo + 1, lo + 1)
+    q4a_halves(mut a, 0, 24, 25)
+    q4a_halves(mut a, 1, 22, 23)
+    a.ld1r2d_post(21, 13)
+    a.ldp_q(16, 17, SP, Q4A_ACC)
+    for k in 0..2
+        a.vop("fmul", 24 + k, 24 + k, 28 + k)
+        a.vop("fmul", 22 + k, 22 + k, 30 + k)
+        a.vop("fsub", 24 + k, 24 + k, 22 + k)
+        a.vop("fmul", 24 + k, 21, 24 + k)
+        a.vop("fadd", 16 + k, 16 + k, 24 + k)
+    a.stp_q(16, 17, SP, Q4A_ACC)
+    for r in 0..4
+        a.alu_ri("add", 1 + r, 1 + r, 176)
+    for p in 0..planes
+        a.alu_ri("add", 5 + p, 5 + p, 256)
+    a.alu_ri("add", 8, 8, 16)
+    a.alu_ri("subs", 12, 12, 1)
+    a.b_cond(NE, sb)
+    a.ldr(11, 0, 40)
+    a.stp_q(16, 17, 11, 0)
+    a.alu_ri("add", 11, 11, 32)
+    a.str(11, 0, 40)
+    a.ldr(11, 0, 0)
+    a.ldr(14, 0, 56)
+    a.add_lsl(11, 11, 14, 2)
+    a.str(11, 0, 0)
+    a.ldr(11, 0, 16)
+    a.alu_ri("subs", 11, 11, 1)
+    a.str(11, 0, 16)
+    a.b_cond(NE, quad)
+    a.alu_ri("add", SP, SP, Q4A_FRAME)
+    a.pop_pair(21, 22)
+    a.pop_pair(19, 20)
+    a.ret()
