@@ -141,3 +141,14 @@ unrolling in the translator (it would clone SPIR-V blocks; the source level is s
 
 Rejected: a CUDA-specific MSL front end (two translators of one language); exact
 `exp` and `log` sequences (slower, and no kernel needs more than Metal's precision).
+
+## Amendment 2026-12-05 (vector loads)
+
+The translator wrote every vector access one component at a time, so a `uint4` weight load of the stream product
+(`gemv_s`) was four 32-bit loads and a `half4` activation load four 16-bit ones; ptxas does not merge them, since it cannot
+prove the alignment. An `OpLoad` or `OpStore` of a 2- or 4-lane vector of 8- to 64-bit numbers, at most 16 bytes, whose
+`Aligned` operand is at least its size (Metal's vector types are aligned to their size, and `std.gpu.msl` writes that
+alignment) is now one `ld.v2`/`ld.v4` or `st.v2`/`st.v4`; a `packed_*` access (aligned to its component) stays one a lane.
+On `ptxas -arch=sm_86` (checking only) `gemv_s` becomes `LDG.E.128` weight loads and `LDG.E.64` activation loads, and all
+197 kernels of the modules still assemble (40 of them use vector accesses). The values and their order do not change.
+Rejected: merging adjacent scalar loads in the translator (needs alignment proofs SPIR-V does not carry).

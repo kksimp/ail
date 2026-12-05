@@ -903,6 +903,8 @@ fn Tx.load(mut self, at int)
         for k in 0..d.len().min(3)
             self.emit("mov.u32 {d[k]}, {sreg}.{xs[k]};")
     else
+        if self.mem_vec(true, p, ty, d, self.mem_align(at, 3))
+            return
         cs := self.comps(ty)
         offs := self.comp_offsets(ty)
         for k in 0..d.len()
@@ -918,9 +920,45 @@ fn Tx.store(mut self, at int)
         for k in 0..v.len()
             self.emit("mov.{btype_of(v[k])} {p.regs[k]}, {v[k]};")
     elif p.space == SP_GLOBAL or p.space == SP_SHARED or p.space == SP_LOCAL
+        if self.mem_vec(false, p, p.ty, v, self.mem_align(at, 2))
+            return
         self.mem_store(p, v)
     else
         self.fail("a store to storage space {p.space}")
+
+## The alignment an `OpLoad` (`k` 3) or `OpStore` (`k` 2) at `at` promises in its memory operands (`Aligned`), or 0.
+fn Tx.mem_align(self, at int, k int) int
+    if self.count(at) <= k + 2
+        return 0
+    mask := self.arg(at, k)
+    if mask.bit_and(2) == 0
+        return 0
+    # `Volatile` (1) has no operand, so `Aligned`'s literal comes first.
+    self.arg(at, k + 1)
+
+## One vector load or store (`ld.v2`, `ld.v4`, ...) of a 2- or 4-lane vector of 8-, 16-, 32- or 64-bit numbers of at most
+## 16 bytes whose address is aligned to its size (`align`, from `Aligned`), as Metal's vector accesses are: one memory
+## instruction in place of one a lane. False, emitting nothing, for any other access.
+fn Tx.mem_vec(mut self, ld bool, p Ptr, ty int, r List[str], align int) bool
+    t := self.types.get(ty) else Ty(kind: TK_OTHER)
+    if t.kind != TK_VEC or (t.n != 2 and t.n != 4) or r.len() != t.n
+        return false
+    e := self.types.get(t.elem) else Ty(kind: TK_OTHER)
+    if e.kind != TK_INT and e.kind != TK_FLOAT
+        return false
+    bytes := t.n * e.w / 8
+    if bytes > 16 or align < bytes or self.comp_offsets(ty) != [k * e.w / 8 for k in 0..t.n]
+        return false
+    sp := if p.space == SP_SHARED then "shared" elif p.space == SP_LOCAL then "local" else "global"
+    mt := if e.kind == TK_INT
+        and e.w == 8 then "u8" elif e.w == 16 then "b16" else ptype(self.cls(t.elem))
+    list := r.join(", ")
+    regs := "\{{list}}"
+    if ld
+        self.emit("ld.{sp}.v{t.n}.{mt} {regs}, [{p.addr}];")
+    else
+        self.emit("st.{sp}.v{t.n}.{mt} [{p.addr}], {regs};")
+    true
 
 ## Stores the registers `v` of a value of the pointer's type, component by component.
 fn Tx.mem_store(mut self, p Ptr, v List[str])
