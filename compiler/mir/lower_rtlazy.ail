@@ -1,0 +1,114 @@
+## The native runtime parsed on demand (ADR 1543): the runtime is about
+## 64,000 lines, and a program reaches a few hundred of its 3,400 functions.
+## `rt_parse` lexes and parses the runtime with every function body replaced
+## by `todo`, so the declarations (signatures and constants) are whole; each
+## function's own text rides in its `doc`, and `Lower.rt_full` lexes and
+## parses that text when `lower_rt` first reaches the function. Line numbers
+## are those of the joined runtime text, as if it were parsed whole.
+
+use ast
+use syntax
+
+## Marks a `doc` that holds a function's text: the line it starts on, `:`,
+## then the text.
+RT_LAZY_MARK := "\u{0}rtlazy:"
+
+## The runtime parsed with its function bodies held back, and the
+## diagnostics of that parse.
+pub struct RtParsed
+    pub program ast.Program
+    pub diags List[syntax.Diag]
+
+## Whether `line` starts an item: something in column 1 that isn't a
+## comment.
+fn rt_item_line(line str) bool
+    line.len() > 0
+        and not line.starts_with(" ")
+        and not line.starts_with("\t")
+        and not line.starts_with("#")
+
+## Parse the joined runtime `text` with every function body held back.
+pub fn rt_parse(text str) RtParsed
+    mut lines := text.split("\n")
+    mut chunks := Map[str, str]()
+    mut i := 0
+    while i < lines.len()
+        if not lines[i].starts_with("fn ")
+            i += 1
+            continue
+        start := i
+        # The signature ends on the line where its parentheses close.
+        mut depth := 0
+        mut sig := i
+        while sig < lines.len()
+            for c in lines[sig].chars()
+                if c == '('
+                    depth += 1
+                elif c == ')'
+                    depth -= 1
+            if depth <= 0
+                break
+            sig += 1
+        # The body: the indented lines up to the next item. Column-1 comments
+        # and blank lines after the last indented line stay outside.
+        mut end := sig
+        mut k := sig + 1
+        while k < lines.len() and not rt_item_line(lines[k])
+            if lines[k].len() > 0 and not lines[k].starts_with("#")
+                end = k
+            k += 1
+        if end > sig
+            name := rt_fn_name(lines[start])
+            if name != "" and not chunks.contains(name)
+                chunks[name] = "{RT_LAZY_MARK}{start}:{lines[start..end + 1].join("\n")}"
+                lines[sig + 1] = "    todo"
+                for b in sig + 2..end + 1
+                    lines[b] = ""
+        i = k
+    lexed := syntax.lex(lines.join("\n"))
+    parsed := syntax.parse(lexed.tokens)
+    mut diags := lexed.diags
+    diags.extend(parsed.diags)
+    mut prog := parsed.program
+    for f in 0..prog.fns.len()
+        if prog.fns[f].owner == none
+            if c := chunks.get(prog.fns[f].name)
+                prog.fns[f].doc = c
+    RtParsed(program: prog, diags: diags)
+
+## The name of the function declared on `line` (`fn NAME(...`), else "".
+fn rt_fn_name(line str) str
+    open := line.find("(") else return ""
+    name := line.slice(3, open)
+    if name.contains(".") or name.contains("[") or name.contains(" ")
+        return ""
+    name
+
+## `f` with its body: parsed now when `rt_parse` held it back. A syntax error
+## in it is a problem of the build, as one in the whole runtime is.
+fn Lower.rt_full(mut self, f ast.FnDecl) ast.FnDecl
+    d := f.doc else return f
+    if not d.starts_with(RT_LAZY_MARK)
+        return f
+    rest := d.slice(RT_LAZY_MARK.len(), d.len())
+    colon := rest.find(":") else return f
+    base := rest.slice(0, colon).to_int() else return f
+    lexed := syntax.lex(rest.slice(colon + 1, rest.len()))
+    mut toks := List[syntax.Token]()
+    for t in lexed.tokens
+        toks.push(syntax.Token(tok: t.tok, pos: ast.Pos(line: t.pos.line + base, col: t.pos.col)))
+    parsed := syntax.parse(toks)
+    # The lexer's positions are the chunk's own; the parser's are shifted.
+    for dg in lexed.diags
+        self.problem(
+            ast.Pos(line: dg.pos.line + base, col: dg.pos.col),
+            "runtime function `{f.name}`: error[{dg.rule}]: {dg.msg}",
+        )
+    for dg in parsed.diags
+        self.problem(dg.pos, "runtime function `{f.name}`: error[{dg.rule}]: {dg.msg}")
+    if parsed.program.fns.len() != 1 or parsed.program.fns[0].name != f.name
+        self.problem(f.pos, "runtime function `{f.name}` didn't parse on its own")
+        return f
+    mut full := parsed.program.fns[0]
+    full.doc = none
+    full
