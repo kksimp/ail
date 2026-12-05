@@ -141,3 +141,10 @@ unrolling in the translator (it would clone SPIR-V blocks; the source level is s
 
 Rejected: a CUDA-specific MSL front end (two translators of one language); exact
 `exp` and `log` sequences (slower, and no kernel needs more than Metal's precision).
+
+## Amendment 2026-12-05 (launch timing)
+
+`AIL_GPU_CU_TIMING=1` makes `run_all` on CUDA print the CPU time to launch its jobs, the device time between CUDA events
+recorded before the first and after the last, and the wall time; `2` adds each job's device time. A decode token is
+about 340 launches through `cuLaunchKernel` on Windows, so this tells launch-bound tokens from kernel-bound ones before
+work goes into either (kksimp/ail#2166). Diagnostic only; nothing changes without the variable.
