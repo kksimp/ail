@@ -431,7 +431,9 @@ if ($route) {
         }
         'build' {
             # The native CLI's build doesn't check: check the file (the first operand) first.
-            $f = $rest | Where-Object { (& $isFile $_) -and (Test-Path $_ -PathType Leaf) } | Select-Object -First 1
+            # mod.unit.5: the operand after `-o` is the output, never the program, even when an earlier build left it there.
+            $buildOps = @(); for ($j = 0; $j -lt $rest.Count; $j++) { if ($rest[$j] -eq '-o') { $j++ } else { $buildOps += $rest[$j] } }
+            $f = $buildOps | Where-Object { (& $isFile $_) -and (Test-Path $_ -PathType Leaf) } | Select-Object -First 1
             # native.build.3: a directory built with no `-o` gives DIR/NAME.exe, NAME being the directory's own name.
             $d = $rawRest | Where-Object { (& $isFile $_) -and (Test-Path -LiteralPath $_ -PathType Container) } | Select-Object -First 1
             if (-not $f -and $d -and -not ($rawRest -contains '-o')) {

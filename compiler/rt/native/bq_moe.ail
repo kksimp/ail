@@ -1,0 +1,122 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The two GGUF block formats of mixture-of-experts files (type.bytes.61, ADR 1500, kksimp/ail#2270): `kind` 7 is Q5_0 and
+## `kind` 8 is MXFP4, both 32 weights a block against 32 `i8` activations, one exact integer sum a block, as Q4_0 is
+## (bdot_q.ail). `out.sums_q5_0(w, x)`, `out.sums_mxfp4(w, x)`, `ys.rows_q5_0(...)` and `ys.rows_mxfp4(...)` reach them
+## through `bq_run_at`, `bmq_run` and `rows_q`. The AIL bodies of `rt.vec_q50` and `rt.vec_qmx` are the definitions the
+## assembled kernels (AVX2 on x86-64, `sdot` on ARM64 as `rt.vec_q50_dp` and `rt.vec_qmx_dp`) are checked against.
+
+## The bytes of a block of `kind` 7 or 8.
+fn bq_moe_stride(kind int) int
+    if kind == 7
+        return 22
+    17
+
+## Weight `j` (0 to 31) of the Q5_0 block at `w` (22 bytes: a half `d`, the 32 fifth bits `qh` as a little-endian `u32`,
+## then 16 bytes of nibbles: weight `j` the low nibble of byte `j`, weight `j + 16` the high one), as `q - 16`.
+fn bq_q5_0(w int, j int) int
+    v := load8(w + 6 + j % 16)
+    nib := if j < 16 then v & 15 else v >> 4
+    hi := (load8(w + 2 + j / 8) >> (j % 8)) & 1
+    nib + 16 * hi - 16
+
+## The value of the MXFP4 nibble `n` before the block's scale: `kvalues[n]` of type.bytes.61, the E2M1 numbers doubled
+## (0, 1, 2, 3, 4, 6, 8, 12, then the same negated).
+fn bq_mxv(n int) int
+    m := n & 7
+    v := if m < 5 then m elif m == 5 then 6 elif m == 6 then 8 else 12
+    if n >= 8
+        return 0 - v
+    v
+
+## Weight `j` (0 to 31) of the MXFP4 block at `w` (17 bytes: the E8M0 exponent `e`, then 16 bytes of nibbles laid out
+## as Q4_0's), before the scale `2^(e - 128)`.
+fn bq_mx(w int, j int) int
+    v := load8(w + 1 + j % 16)
+    bq_mxv(if j < 16 then v & 15 else v >> 4)
+
+## Weight `j` of the block of `kind` 7 or 8 at `w`.
+fn bq_moe_w(kind int, w int, j int) int
+    if kind == 7
+        return bq_q5_0(w, j)
+    bq_mx(w, j)
+
+## The scale of the block of `kind` 7 or 8 at `w`: Q5_0's half `d` widened exactly; MXFP4's `2^(e - 128)`, a normal
+## double for every `e` (made from its exponent bits).
+fn bq_moe_scale(kind int, w int) float
+    if kind == 7
+        return rows_f16(w)
+    bits_float((load8(w) + 895).shl(52))
+
+## `rt.vec_q50(p, q, nb, out)`: for each of the `nb` Q5_0 blocks at `p` and the 32 `i8` activations a block at `q`, the
+## exact `sum((q - 16) * x)`, a 64-bit word a block from `out`.
+fn vec_q50(p int, q int, nb int, out int)
+    bq_moe_row(7, p, q, nb, out)
+
+## `rt.vec_qmx(p, q, nb, out)`: the same for MXFP4 blocks, `sum(kvalues[nibble] * x)`.
+fn vec_qmx(p int, q int, nb int, out int)
+    bq_moe_row(8, p, q, nb, out)
+
+## `vec_q50` and `vec_qmx` with the dot product instructions (assembled on ARM64 only, and only called when `dp_ok` is true).
+fn vec_q50_dp(p int, q int, nb int, out int)
+    bq_moe_row(7, p, q, nb, out)
+
+fn vec_qmx_dp(p int, q int, nb int, out int)
+    bq_moe_row(8, p, q, nb, out)
+
+## The definition of the row kernels: block `b` of `kind` against `x[32b..32b + 32]`.
+fn bq_moe_row(kind int, p int, q int, nb int, out int)
+    st := bq_moe_stride(kind)
+    for b in 0..nb
+        w := p + st * b
+        x := q + 32 * b
+        mut s := 0
+        for j in 0..32
+            s = s + bq_moe_w(kind, w, j) * bq_i8(x + j)
+        store64(out + 8 * b, s)
+
+## The row kernel of `kind` 7 or 8 for this CPU (from `bq_run_at`).
+fn bq_moe_run(kind int, p int, q int, nb int, d int)
+    dp := arm_dp()
+    if kind == 7
+        if dp
+            vec_q50_dp(p, q, nb, d)
+        else
+            vec_q50(p, q, nb, d)
+    elif dp
+        vec_qmx_dp(p, q, nb, d)
+    else
+        vec_qmx(p, q, nb, d)
+
+## `rows` rows of `nb` blocks of `kind` 7 or 8 at `p` against the `tw` (4, 8 or 16) token lanes of `block_i8` at `x`:
+## `d[(r * nb + b) * tw + l]` is the block's sum for token `l`, as `bmq_run` lays it out (from `bmq_run`).
+fn bmq_moe(kind int, p int, x int, d int, nb int, rows int, tw int)
+    st := bq_moe_stride(kind)
+    for r in 0..rows
+        for b in 0..nb
+            w := p + (r * nb + b) * st
+            for l in 0..tw
+                mut s := 0
+                for j in 0..32
+                    s = s + bq_moe_w(kind, w, j) * bmq_x(x, tw, l, 32 * b + j)
+                store64(d + 8 * ((r * nb + b) * tw + l), s)
+
+## The fold of `rows_mxfp4` for one token of one plane (from `rows_q`): for each of `rows` rows of `nb` blocks from `bp`, its
+## sums from `o` (`tw` words a block), `acc = acc + d * (sx * v + cx)` over its blocks in order, `d` the block's
+## `2^(e - 128)`, the float stored from `yo`. The terms are those of the general loop of `rows_q`.
+fn bq_moe_fold1(o int, bp int, nb int, tw int, sxd int, cxd int, yo int, rows int)
+    mut p := bp
+    mut oo := o
+    for r in 0..rows
+        mut acc := 0.0
+        mut hx := sxd
+        mut hc := cxd
+        for _h in 0..nb
+            d := bits_float((load8(p) + 895).shl(52))
+            acc = acc + d * (loadf(hx) * load64(oo).to_float() + loadf(hc))
+            p += 17
+            hx += 8
+            hc += 8
+            oo += 8 * tw
+        storef(yo + 8 * r, acc)
