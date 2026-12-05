@@ -5,8 +5,9 @@
 ## the handshake (RFC 8446) over the record layer of tls_client.ail. The same
 ## suites as the client (TLS_CHACHA20_POLY1305_SHA256, TLS_AES_128_GCM_SHA256,
 ## TLS_AES_256_GCM_SHA384, the client's order), X25519 only, with a
-## HelloRetryRequest when the client offered X25519 without a key share; no
-## resumption, no early data, no client certificates. The certificates and
+## HelloRetryRequest when the client offered X25519 without a key share;
+## resumption by session ticket (tls_resume.ail, std.net.98); no early data,
+## no client certificates. The certificates and
 ## keys are tls_keys.ail's: a listener holds a set of pairs (TKS_*), and each
 ## handshake picks one by the client's server name (SNI, std.net.97). A connection's state is the client's TS_* layout
 ## with `TS_ROLE` 1 and the TSS_* words after it, hung off `NET_TLS` as for
@@ -31,7 +32,9 @@ TSS_PROTO := 432
 TSS_SET := 448
 TSS_SNI := 456
 TSS_TRCAP := 464
-TSS_BYTES := 472
+# The pre-shared key of a resumed handshake (an address of `TS_HL` bytes), or 0.
+TSS_PSK := 472
+TSS_BYTES := 480
 
 # A set of certificate and key pairs (std.net.97): the list of pair objects
 # (tls_keys.ail), the first the default; the application protocols (a list
@@ -40,7 +43,9 @@ TSS_BYTES := 472
 TKS_CFGS := 0
 TKS_ALPN := 8
 TKS_CERTMAX := 16
-TKS_BYTES := 24
+# The session ticket key (tls_resume.ail): an AES-256 key schedule, or 0.
+TKS_TICKET := 24
+TKS_BYTES := 32
 
 # Stages (`TSS_STAGE`): waiting for the ClientHello, for the second one
 # after a HelloRetryRequest, for the client's Finished, done.
@@ -64,7 +69,18 @@ TSH_X25519 := 32
 TSH_SCHEME := 40
 TSH_ALPN := 48
 TSH_SNI := 56
-TSH_BYTES := 64
+# Resumption (tls_resume.ail): 1 when the client offered psk_dhe_ke; its
+# first ticket and its length, the ticket's obfuscated age; the first binder
+# and its length; and how many bytes of the ClientHello message the binders
+# cover (everything before the binders list).
+TSH_PSKMODE := 64
+TSH_PSKID := 72
+TSH_PSKIDN := 80
+TSH_PSKAGE := 88
+TSH_BINDER := 96
+TSH_BINDERN := 104
+TSH_TRUNC := 112
+TSH_BYTES := 120
 
 ## Fail the handshake with `msg`, answering with the alert `code`.
 fn ts_fail(st int, code int, msg str) int
@@ -158,6 +174,10 @@ fn ts_step(o int) int
             47,
             "the client changed its cipher suites after HelloRetryRequest (illegal_parameter)",
         )
+    if stage == TSS_HELLO
+        e2 := tsr_accept(st, info, hs, m)
+        if e2 != 0
+            return e2
     ts_flight(o, st, info)
 
 ## Parse the ClientHello of `n` bytes at `p` into `info` (TSH_*): 0, 1 when
@@ -234,6 +254,28 @@ fn ts_client_hello(st int, p int, n int, info int) int
             if ty == 0
                 # server_name (RFC 6066 section 3): one host_name
                 e := ts_server_name(st, q, dl, info)
+                if e != 0
+                    return e
+            elif ty == 45
+                # psk_key_exchange_modes: AIL's server takes psk_dhe_ke (1) only
+                if dl < 1 or load8(q) + 1 != dl
+                    return ts_fail(
+                        st,
+                        50,
+                        "the client sent a malformed psk_key_exchange_modes (decode_error)",
+                    )
+                for k in 1..dl
+                    if load8(q + k) == 1
+                        store64(info + TSH_PSKMODE, 1)
+            elif ty == 41
+                # pre_shared_key: the last extension (RFC 8446 section 4.2.11)
+                if off + dl != n
+                    return ts_fail(
+                        st,
+                        47,
+                        "the client's pre_shared_key isn't its last extension (illegal_parameter)",
+                    )
+                e := tsr_parse_psk(st, q, dl, p, info)
                 if e != 0
                     return e
             elif ty == 43
@@ -497,6 +539,11 @@ fn ts_server_hello(out int, st int, info int, rnd int, pubkey int, retry bool) i
         b = tc_w16(out, b, 32)
         copy_bytes(out + b, pubkey, 32)
         b += 32
+        if load64(st + TSS_PSK) != 0
+            # pre_shared_key: the client's first identity was chosen.
+            b = tc_w16(out, b, 41)
+            b = tc_w16(out, b, 2)
+            b = tc_w16(out, b, 0)
     tc_w16(out, ext, b - ext - 2)
     store8(out, 2)
     store8(out + 1, 0)
@@ -580,7 +627,8 @@ fn ts_flight(o int, st int, info int) int
     eh := sec + 320
     kdh_hash(hl, zeros, 0, eh)
     early := sec
-    kdh_extract(hl, zeros, 0, zeros, hl, early)
+    psk := load64(st + TSS_PSK)
+    kdh_extract(hl, zeros, 0, if psk != 0 then psk else zeros, hl, early)
     derived := sec + 64
     kdh_derive_secret(hl, early, "derived", eh, derived)
     hsec := sec + 128
@@ -614,31 +662,10 @@ fn ts_flight(o int, st int, info int) int
     e = ts_send(o, st, ee, en)
     if e != 0
         return e
-    e = ts_send(o, st, load64(cfg + TK_CERT), load64(cfg + TK_CERTN))
-    if e != 0
-        return e
-
-    # CertificateVerify over the transcript through Certificate.
-    signed := alloc_raw(192, KIND_BYTES)
-    for i in 0..64
-        store8(signed + i, 32)
-    copy_bytes(signed + 64, str_addr("TLS 1.3, server CertificateVerify") + 16, 33)
-    store8(signed + 97, 0)
-    tc_tr_hash(st, signed + 98)
-    scheme := load64(info + TSH_SCHEME)
-    cv := alloc_raw(1100, KIND_BYTES)
-    sn := tk_sign(cfg, scheme, signed, 98 + hl, cv + 8)
-    if sn < 0
-        return ts_fail(st, 80, "the server couldn't sign its handshake (internal_error)")
-    store8(cv, 15)
-    store8(cv + 1, 0)
-    tc_w16(cv, 2, sn + 4)
-    tc_w16(cv, 4, scheme)
-    tc_w16(cv, 6, sn)
-    e = ts_send(o, st, cv, sn + 8)
-    if e != 0
-        return e
-
+    if psk == 0
+        e = ts_cert_flight(o, st, cfg, info, hl)
+        if e != 0
+            return e
     tc_tr_hash(st, th)
     fin := alloc_raw(72, KIND_BYTES)
     store8(fin, 20)
@@ -661,10 +688,40 @@ fn ts_flight(o int, st int, info int) int
     kdh_derive_secret(hl, master, "c ap traffic", th, keep)
     kdh_derive_secret(hl, master, "s ap traffic", th, s_ap)
     tc_finished(hl, c_hs, th, keep + 64)
+    # The master secret, for the resumption secret after the client's Finished.
+    copy_bytes(keep + 128, master, hl)
     tc_set_keys(st, false, s_ap)
     for i in 0..64
         store64(sec + 8 * i, 0)
     store64(st + TSS_STAGE, TSS_FINISH)
+    0
+
+## Certificate and CertificateVerify, over the transcript through Certificate,
+## for the pair `cfg`; skipped on a resumed handshake.
+fn ts_cert_flight(o int, st int, cfg int, info int, hl int) int
+    mut e := ts_send(o, st, load64(cfg + TK_CERT), load64(cfg + TK_CERTN))
+    if e != 0
+        return e
+    signed := alloc_raw(192, KIND_BYTES)
+    for i in 0..64
+        store8(signed + i, 32)
+    copy_bytes(signed + 64, str_addr("TLS 1.3, server CertificateVerify") + 16, 33)
+    store8(signed + 97, 0)
+    tc_tr_hash(st, signed + 98)
+    scheme := load64(info + TSH_SCHEME)
+    cv := alloc_raw(1100, KIND_BYTES)
+    sn := tk_sign(cfg, scheme, signed, 98 + hl, cv + 8)
+    if sn < 0
+        return ts_fail(st, 80, "the server couldn't sign its handshake (internal_error)")
+    store8(cv, 15)
+    store8(cv + 1, 0)
+    tc_w16(cv, 2, sn + 4)
+    tc_w16(cv, 4, scheme)
+    tc_w16(cv, 6, sn)
+    e = ts_send(o, st, cv, sn + 8)
+    if e != 0
+        return e
+
     0
 
 ## The client's Finished: checked, then the application keys for reading.
@@ -690,8 +747,15 @@ fn ts_client_finished(o int, st int) int
             10,
             "the client's handshake message spanned a key change (unexpected_message)",
         )
+    # The transcript through the client's Finished gives the resumption secret.
+    e2 := ts_tr_add(st, hs, m)
+    if e2 != 0
+        return e2
     tc_drop(st)
     tc_set_keys(st, true, keep)
+    e3 := tsr_issue(o, st, keep + 128)
+    if e3 < 0
+        return e3
     for i in 0..32
         store64(keep + 8 * i, 0)
     store64(st + TS_TR, 0)
@@ -785,7 +849,7 @@ fn ts_listen(addr str, cert str, key str, alpn int, at str) int
         return net_fail(addr, "tls", str_at(load64(cfg + TK_ERR)), at)
     mut one := List[int]()
     one.push(cfg)
-    ts_listen_set(addr, tks_new(list_addr(one), alpn), at)
+    ts_listen_set(addr, tks_new(list_addr(one), alpn, -1), at)
 
 fn ts_listen_set(addr str, set int, at str) int
     w := net_listen(addr, at)
@@ -795,11 +859,13 @@ fn ts_listen_set(addr str, set int, at str) int
     store64(o + NET_TLS_CFG, set)
     w
 
-## A set of pairs (TKS_*) from the list of pair objects at `cfgs`.
-fn tks_new(cfgs int, alpn int) int
+## A set of pairs (TKS_*) from the list of pair objects at `cfgs`, with the
+## session ticket key `ticket` (tls_resume.ail), or a new one when it is -1.
+fn tks_new(cfgs int, alpn int, ticket int) int
     set := obj_new(TKS_BYTES, 4)
     store64(set + TKS_CFGS, cfgs)
     store64(set + TKS_ALPN, alpn)
+    store64(set + TKS_TICKET, if ticket == -1 then tsr_new_key() else ticket)
     mut most := 0
     for i in 0..load64(cfgs)
         n := load64(tks_at(cfgs, i) + TK_CERTN)
@@ -861,11 +927,12 @@ fn net_listen_tls_certs(addr str, certs List[int], protocols List[int], at str) 
     cfgs := tks_load(addr, certs, alpn, at)
     if cfgs == 0
         return 0
-    ts_listen_set(addr, tks_new(cfgs, alpn), at)
+    ts_listen_set(addr, tks_new(cfgs, alpn, -1), at)
 
 ## `l.set_certs(certs)` (std.net.97): handshakes that start from now on use
 ## `certs`; those under way finish with the pairs they began with. Nothing
-## changes when a pair fails to load.
+## changes when a pair fails to load. The session ticket key stays, so
+## sessions resume across the change (std.net.98).
 fn net_set_certs(h int, certs List[int], at str)
     o := net_obj(h)
     if o == 0
@@ -879,7 +946,7 @@ fn net_set_certs(h int, certs List[int], at str)
     cfgs := tks_load(str_at(load64(o + NET_ADDR)), certs, alpn, at)
     if cfgs == 0
         return
-    atomic_store(o + NET_TLS_CFG, tks_new(cfgs, alpn))
+    atomic_store(o + NET_TLS_CFG, tks_new(cfgs, alpn, load64(old + TKS_TICKET)))
 
 ## `c.server_name()` (std.net.97): the host name a TLS client asked for
 ## (SNI), lower case; "" when it named none or `c` isn't a server's TLS
