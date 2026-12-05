@@ -88,38 +88,60 @@ fn peelable(op str) bool
 ## it back the call it stands for.
 PEEL_MARK := -424242
 
-## `body` cut to its entry test (ADR 1518): when the entry block reads and
-## compares only, and one side of its branch returns at once with no call,
-## the copy does the test, that side's return, and on the other side calls
-## the function. Inlined at a self call, the leaves of a recursion are then
-## reached with no call at all.
+## The ops a test copied ahead of an entry block with effects may use: they
+## read no memory, so running them before the block's effects changes nothing.
+fn peel_compare(op str) bool
+    match op
+        "const" | "lt" | "le" | "gt" | "ge" | "eq" | "ne" => true
+        _ => false
+
+## The side of a branch that returns at once: the blocks it runs, through
+## jumps with no arguments, to a `return`, with no self call. Empty when there
+## is none.
+fn leaf_path(body Func, start int) List[int]
+    mut path := List[int]()
+    mut b := start
+    while path.len() < 8
+        if b == 0 or body.blocks[b].params.len() > 0
+            return []
+        blk := body.blocks[b]
+        for i in blk.insts
+            if i.op == "call" and i.name == body.name or i.op == "icall"
+                return []
+        path.push(b)
+        if blk.term.kind == "return"
+            return path
+        if blk.term.kind != "jump" or blk.term.args[0].len() > 0
+            return []
+        b = blk.term.targets[0]
+    []
+
+## `body` cut to its entry test (ADR 1518): when one side of the entry
+## block's branch returns at once with no self call, the copy does the test,
+## that side's return, and on the other side calls the function. Inlined at
+## a self call, the leaves of a recursion are then reached with no call at
+## all. An entry block that only reads and compares is the test itself;
+## otherwise the test is the constants and comparisons the condition needs,
+## run first, and the leaf side runs the whole entry block as it was.
 fn guard_body(body Func) Func?
     e := body.blocks[0]
     if e.term.kind != "branch"
         return none
-    for i in e.insts
-        if not peelable(i.op)
-            return none
     mut leaf := -1
-    mut call := -1
+    mut path := List[int]()
     for k in 0..2
-        t := e.term.targets[k]
-        tb := body.blocks[t]
-        if t != 0 and tb.params.len() == 0 and tb.term.kind == "return"
-            mut plain := true
-            for i in tb.insts
-                if not peelable(i.op)
-                    plain = false
-            if plain and leaf < 0
-                leaf = k
+        p := leaf_path(body, e.term.targets[k])
+        if p.len() > 0 and leaf < 0
+            leaf = k
+            path = p
     if leaf < 0
         return none
-    for blk in body.blocks
-        for i in blk.insts
-            if i.op == "call" and i.name == body.name and call < 0
-                call = 0
-    if call < 0
-        return none
+    mut pure := true
+    for i in e.insts
+        if not peelable(i.op)
+            pure = false
+        if i.op == "call" and i.name == body.name or i.op == "icall"
+            return none
     mut g := Func(
         name: body.name,
         params: body.params,
@@ -128,20 +150,51 @@ fn guard_body(body Func) Func?
         vals: body.vals,
         names: body.names,
     )
+    mut test := List[Inst]()
+    mut cond := e.term.cond
+    mut lead := List[Inst]()
+    if pure
+        test = e.insts
+    else
+        # The condition's own instructions, renamed, ahead of the block.
+        mut need := Set[int]()
+        need.add(cond)
+        mut k := e.insts.len() - 1
+        while k >= 0
+            i := e.insts[k]
+            if i.dst >= 0 and need.contains(i.dst)
+                if not peel_compare(i.op)
+                    return none
+                for a in i.operands()
+                    need.add(a)
+            k -= 1
+        mut fresh := Map[int, int]()
+        for i in e.insts
+            if i.dst >= 0 and need.contains(i.dst)
+                v := new_val(mut g, body.vals[i.dst])
+                fresh[i.dst] = v
+                mut c := i.with_args([fresh.get(a) else a for a in i.operands()])
+                c.dst = v
+                test.push(c)
+        cond = fresh.get(cond) else return none
+        lead = e.insts
     r := new_val(mut g, body.ret)
     mut c := inst(r, "call", e.params)
     c.name = body.name
     c.imm = PEEL_MARK
     mut targets := [2, 2]
     targets[leaf] = 1
-    g.blocks.push(Block(params: e.params, insts: e.insts, term: Term(
+    g.blocks.push(Block(params: e.params, insts: test, term: Term(
         kind: "branch",
-        cond: e.term.cond,
+        cond: cond,
         targets: targets,
         args: [[], []],
         value: -1,
     )))
-    g.blocks.push(body.blocks[e.term.targets[leaf]])
+    mut run := lead
+    for b in path
+        run.extend(body.blocks[b].insts)
+    g.blocks.push(Block(params: [], insts: run, term: body.blocks[path[path.len() - 1]].term))
     g.blocks.push(Block(params: [], insts: [c], term: return_of(r)))
     g
 
