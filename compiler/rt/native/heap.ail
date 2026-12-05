@@ -36,9 +36,10 @@ H_FASTLIM := 24
 ## to the page pool without its blocks being read.
 H_PMARK := 31
 ## The threads' allocation caches, one `TB_SIZE` block per thread slot, made
-## by `pool` (ADR 0943). Words 281-293 are the parallel marker's, the
+## by `pool` (ADR 0943). Words 281-299 and 444-445 are the parallel marker's, the
 ## parallel sweep's (`gc_par.ail`, `gc.ail`, ADR 1529), the lazy sweep's
-## (`gc_lazy.ail`, ADR 1540) and the collector mode's (`gc_mode.ail`, ADR 1541). Words 14-23 are
+## (`gc_lazy.ail`, ADR 1540), the collector mode's and the incremental marker's
+## (`gc_mode.ail`, `gc_inc.ail`, ADR 1541). Words 14-23 are
 ## taken: the collector saves registers there.
 H_TBLK := 280
 H_HEADS := 32
@@ -264,7 +265,8 @@ fn zero_words(p int, n int)
 fn heap_pages(np int, zero int) int
     heap_pages_try(np, 0, zero)
 
-## `tried` is 1 after a collection made room for a memory cap; `zero` 0 lets
+## `tried` bit 0 is set after a collection made room for a memory cap, bit 1
+## once a low-pause build swept a little and may grow; `zero` 0 lets
 ## reused pages keep their old contents.
 fn heap_pages_try(np int, tried int, zero int) int
     base := hs(H_BASE)
@@ -318,7 +320,10 @@ fn heap_pages_try(np int, tried int, zero int) int
     else
         # No free run this long exists below the top until the next sweep.
         i = top_i
-        while i > 0 and run < np and load64(pt + 8 * (i - 1)) == 0 and (i - 1 < sw_cur or i - 1 >= sw_top)
+        while i > 0
+            and run < np
+            and load64(pt + 8 * (i - 1)) == 0
+            and (i - 1 < sw_cur or i - 1 >= sw_top)
             i -= 1
             run += 1
     if run == np
@@ -328,7 +333,13 @@ fn heap_pages_try(np int, tried int, zero int) int
         if zero != 0
             zero_words(p, np * PAGE)
         return p
-    if sw_top != 0
+    if sw_top != 0 and tried < 2
+        if hs(H_GCMODE) != 0
+            # A low-pause build sweeps a few batches and then grows: a long
+            # sweep here would be a pause, and its paced sweep (gc_inc.ail) ends
+            # by half the goal, which bounds the growth.
+            gc_inc_grow()
+            return heap_pages_try(np, tried + 2, zero)
         # The heap does not grow while the last sweep owes pages: sweep more
         # of them and look again (ADR 1540).
         gc_lazy_grow()
@@ -346,7 +357,7 @@ fn heap_pages_try(np int, tried int, zero int) int
             # The pages the sweep still owes may make room.
             gc_lazy_finish(true)
             return heap_pages_try(np, tried, zero)
-        if tried == 0
+        if tried.bit_and(1) == 0
             # Room is needed now: this collection sweeps at once.
             hset(H_SWEAGER, 1)
             gc_collect()
@@ -366,6 +377,11 @@ fn heap_pages_try(np int, tried int, zero int) int
 fn heap_account(bytes int)
     budget_charge(bytes)
     mut a := hs(H_ALLOCD) + bytes
+    if hs(H_GCMODE) != 0
+        # The low-pause collector marks in steps paid by allocation (gc_inc.ail).
+        hset(H_ALLOCD, a)
+        gc_inc_account(bytes, a)
+        return
     if a > hs(H_THRESH)
         gc_collect()
         a = hs(H_ALLOCD) + bytes
@@ -538,7 +554,11 @@ fn alloc_slow(n int, kind int, zero int) int
     # With threads, the shared heap state is guarded by one lock; each thread
     # refills its own cache under it (ADR 0599, ADR 0943).
     if load64(global(MULTI)) == 0
-        return alloc_locked(n, kind, zero)
+        p := alloc_locked(n, kind, zero)
+        # An object made while a low-pause mark runs is born marked (gc_inc.ail).
+        if hs(H_MARKING) != 0
+            gc_inc_black(p)
+        return p
     # A block of a larger class (a list of 64 floats, a task record) comes from the
     # thread's own cache too, with no lock, once a refill has put some there (conc.par.24, ADR 1348).
     if n > 232
@@ -548,12 +568,17 @@ fn alloc_slow(n int, kind int, zero int) int
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     mut p := 0
-    if (n + 23) / 16 * 16 > MID_MAX or hs(26) != 0
+    if (n + 23) / 16 * 16 > MID_MAX or hs(26) != 0 or hs(H_MARKING) != 0
         p = alloc_locked(n, kind, zero)
     else
         p = tb_alloc(n, kind, zero)
+    if hs(H_MARKING) != 0
+        gc_inc_black(p)
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
+    # A low-pause mark is paid for outside the lock (gc_inc.ail).
+    if hs(H_MARKING) != 0
+        gc_inc_pay()
     p
 
 ## `alloc_slow` for a string of 232 bytes or fewer (`alloc_str`): from the leaf
@@ -564,12 +589,25 @@ fn alloc_slow_leaf(n int) int
     if hs(26) != 0 or hs(LK_STATE) != 0
         return alloc_slow(n, KIND_STR, 0)
     if load64(global(MULTI)) == 0
-        return alloc_locked_in(n, KIND_STR, 0, LEAF)
+        p := alloc_locked_in(n, KIND_STR, 0, LEAF)
+        if hs(H_MARKING) != 0
+            gc_inc_black(p)
+        return p
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
-    p := tb_alloc_in(n, KIND_STR, 0, LEAF)
+    p := if hs(H_MARKING) != 0 then alloc_locked_in(
+        n,
+        KIND_STR,
+        0,
+        LEAF,
+    ) else tb_alloc_in(n, KIND_STR, 0, LEAF)
+    if hs(H_MARKING) != 0
+        gc_inc_black(p)
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
+    # A low-pause mark is paid for outside the lock (gc_inc.ail).
+    if hs(H_MARKING) != 0
+        gc_inc_pay()
     p
 
 ## A string object of `n` payload bytes (kind `KIND_STR`, contents unspecified, as
@@ -749,7 +787,10 @@ fn tb_alloc_in(n int, kind int, zero int, leaf int) int
     m := heap_state()
     s := heap_tb(m) + 8 * idx
     # A refill may collect, which empties every cache: look again after it.
+    # While a low-pause mark runs the caches stay empty (gc_inc.ail).
     while not tb_ready(s, csz)
+        if hs(H_MARKING) != 0
+            return alloc_locked_in(n, kind, zero, leaf)
         tb_refill(m, s, idx, csz)
     mut b := load64(s + 8 * H_HEADS)
     if b != 0
