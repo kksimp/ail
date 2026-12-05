@@ -1,0 +1,91 @@
+# conc.task.12 (ADR 1516): tasks that sleep give their worker back; sleeps in recursion, a
+# channel fed after sleeps, a task waiting for its sleeping child, a sleep holding a mutex
+# (keeps the worker) and a trap after a sleep.
+use std.time
+
+fn deep(n int) int
+    if n == 0
+        time.sleep_ms(5)
+        return 0
+    xs := [n, n * 2]
+    deep(n - 1) + xs[1] - xs[0]
+
+fn sleeper(i int) int
+    mut s := 0
+    for r in 0..3
+        s += deep(i % 5)
+    s
+
+fn producer(ch Channel[int]) int
+    for i in 0..5
+        time.sleep_ms(3)
+        ch.send(i)
+    0
+
+fn consumer(ch Channel[int]) int
+    mut s := 0
+    for i in 0..5
+        s += ch.recv() else 0
+    s
+
+fn child(i int) int
+    time.sleep_ms(4)
+    i + 1
+
+fn parent(i int) int
+    t := spawn child(i)
+    time.sleep_ms(2)
+    t.wait() else 0
+
+fn counter(m Mutex[int]) int
+    for i in 0..10
+        with m as mut x
+            x += 1
+        time.sleep_ms(1)
+    0
+
+fn locked(m Mutex[int]) int
+    # A sleep inside `with` keeps the thread: the lock is the thread's.
+    with m as mut x
+        time.sleep_ms(2)
+        x += 100
+    0
+
+fn late_trap(i int) int
+    time.sleep_ms(3)
+    xs := [1, 2, 3]
+    xs[i]
+
+fn main()
+    mut g := TaskGroup[int]()
+    for i in 0..200
+        g.add(spawn sleeper(i))
+    rs := g.wait_all() else return
+    mut sum := 0
+    for r in rs
+        sum += r
+    print("sleepers {sum}")
+    ch := Channel[int](1)
+    mut pc := TaskGroup[int]()
+    pc.add(spawn producer(ch))
+    pc.add(spawn consumer(ch))
+    got := pc.wait_all() else return
+    print("channel {got[1]}")
+    mut ps := TaskGroup[int]()
+    for i in 0..20
+        ps.add(spawn parent(i))
+    pr := ps.wait_all() else return
+    mut psum := 0
+    for r in pr
+        psum += r
+    print("parents {psum}")
+    m := Mutex(0)
+    mut cs := TaskGroup[int]()
+    for i in 0..8
+        cs.add(spawn counter(m))
+    cs.add(spawn locked(m))
+    _ := cs.wait_all() else return
+    print("mutex {m.get()}")
+    t := spawn late_trap(7)
+    r := t.wait() else -1
+    print("trap after a sleep {r}")

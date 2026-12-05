@@ -394,14 +394,17 @@ fn proc_run_core(cmd str, args List[int], input int, timeout int, at str, raw bo
             if left <= 0
                 timed_out = true
                 break
-        # Park for the collector while waiting, so other tasks can collect.
-        multi := load64(global(MULTI)) != 0
-        mut parked := 0
-        if multi
-            parked = blocked_enter()
-        r := proc_poll(pfd, left, ts)
-        if multi
-            blocked_leave(parked)
+        # A task parks instead (conc.task.12, park.ail); else park for the collector
+        # while waiting, so other tasks can collect.
+        mut r := park_poll(pfd, 3, left)
+        if r == PARK_NO
+            multi := load64(global(MULTI)) != 0
+            mut parked := 0
+            if multi
+                parked = blocked_enter()
+            r = proc_poll(pfd, left, ts)
+            if multi
+                blocked_leave(parked)
         if r == -4 or r == 0
             continue
         if r < 0
@@ -597,13 +600,16 @@ fn ps_round(ps int, want_in bool, ms int)
     store64(pf, ifd.bit_and(4294967295).bit_or(17179869184))
     store64(pf + 8, load64(ps + PS_OUT).bit_and(4294967295).bit_or(4294967296))
     store64(pf + 16, load64(ps + PS_ERR).bit_and(4294967295).bit_or(4294967296))
-    multi := load64(global(MULTI)) != 0
-    mut parked := 0
-    if multi
-        parked = blocked_enter()
-    r := proc_poll(pf, ms, pf + 24)
-    if multi
-        blocked_leave(parked)
+    # A task parks instead (conc.task.12, park.ail).
+    mut r := park_poll(pf, 3, ms)
+    if r == PARK_NO
+        multi := load64(global(MULTI)) != 0
+        mut parked := 0
+        if multi
+            parked = blocked_enter()
+        r = proc_poll(pf, ms, pf + 24)
+        if multi
+            blocked_leave(parked)
     if r <= 0
         return
     ro := load64(pf + 8).shr(48)
@@ -719,6 +725,8 @@ fn chan_source_send(ch int, s int)
     p := s
     n := load64(p)
     lock(ps + PS_INLOCK)
+    # `ps_round` below must not park while the lock is held (park_hold).
+    park_hold(1)
     mut off := 0
     while off < n
         fd := load64(ps + PS_IN)
@@ -740,6 +748,7 @@ fn chan_source_send(ch int, s int)
         elif w != -4
             os_close(fd)
             store64(ps + PS_IN, -1)
+    park_hold(-1)
     unlock(ps + PS_INLOCK)
 
 ## `c.stdin.close()`: end the child's input.

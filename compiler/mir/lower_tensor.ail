@@ -88,7 +88,33 @@ fn Lower.lower_tensor_from_f32_le(mut self, args List[ast.Arg], npos ast.Pos) Va
     self.tensor_trap_if(msg, "std.tensor.26", npos)
     Val(id: call("rt.tensor_from_f32_le", [b.id, shape.id], t), ty: t)
 
-## `tensor.NAME(...)`: `from`, `from_f32_le`, `zeros` and `from_fn` (std.tensor.2, std.tensor.25, std.tensor.26).
+## `tensor.from_f32(xs, shape)` (std.tensor.27): a `Tensor[f32]` from a `List[f32]`, in one pass over its elements.
+fn Lower.lower_tensor_from_f32(mut self, args List[ast.Arg], npos ast.Pos) Val?
+    if args.len() != 2
+        or args[0].label != none
+        or args[0].mutable
+        or args[1].label != none
+        or args[1].mutable
+        return unsupported(npos, "`tensor.from_f32` with this many arguments")
+    xs := lower_value(args[0].value, Ty.List(Ty.F32))?
+    shape := lower_value(args[1].value, Ty.List(Ty.Int))?
+    if not same_ty(xs.ty, Ty.List(Ty.F32)) or not same_ty(shape.ty, Ty.List(Ty.Int))
+        return unsupported(npos, "`tensor.from_f32` with a list of `{xs.ty.name()}`")
+    t := Ty.Tensor(Ty.F32)
+    msg := call("rt.tensor_f32_list_fault", [xs.id, shape.id], Ty.Int)
+    self.tensor_trap_if(msg, "std.tensor.2", npos)
+    Val(id: call("rt.tensor_from_f32_list", [xs.id, shape.id], t), ty: t)
+
+## `w.matmul_q(kind, m, x)` (std.tensor.28, ADR 1498): `m` rows of quantized weights times a `Tensor[f32]`.
+fn Lower.tensor_matmul_q(mut self, r Val, vs List[Val], npos ast.Pos) Val?
+    t := Ty.Tensor(Ty.F32)
+    if vs.len() != 3 or vs[0].ty != Ty.Str or vs[1].ty != Ty.Int or not same_ty(vs[2].ty, t)
+        return unsupported(npos, "`.matmul_q()` with these arguments")
+    msg := call("rt.tensor_matmul_q_fault", [r.id, vs[0].id, vs[1].id, vs[2].id], Ty.Int)
+    self.tensor_trap_if(msg, "std.tensor.28", npos)
+    Val(id: call("rt.tensor_matmul_q", [r.id, vs[0].id, vs[1].id, vs[2].id], t), ty: t)
+
+## `tensor.NAME(...)`: `from`, `from_f32`, `from_f32_le`, `zeros` and `from_fn` (std.tensor.2, std.tensor.25, std.tensor.26).
 fn Lower.lower_tensor_call(mut self, name str, args List[ast.Arg], npos ast.Pos, want Ty?) Val?
     if name == "from"
         v := self.lower_tensor_from(args, npos)?
@@ -97,6 +123,8 @@ fn Lower.lower_tensor_call(mut self, name str, args List[ast.Arg], npos ast.Pos,
             if tensor_f32(w) and v.ty == Ty.Tensor(Ty.Float)
                 return Val(id: call("rt.tensor_to_f32", [v.id], w), ty: w)
         return v
+    if name == "from_f32"
+        return self.lower_tensor_from_f32(args, npos)
     if name == "from_f32_le"
         return self.lower_tensor_from_f32_le(args, npos)
     if name == "zeros"

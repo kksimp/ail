@@ -144,6 +144,23 @@ fn tensor_from_f32_le(b str, shape List[int]) int
     copy_bytes(tensor_data(t), str_addr(b) + 16, 4 * n)
     t
 
+## The message of `tensor.from_f32(xs, shape)` failing (std.tensor.27), or 0: the shape's element count must be the
+## list's length (the messages of std.tensor.2).
+fn tensor_f32_list_fault(xs List[int], shape List[int]) int
+    shape_fault_n(load64(list_addr(xs)), shape)
+
+## `tensor.from_f32(xs, shape)` once `tensor_f32_list_fault` found nothing wrong: the elements of the `List[f32]` (words
+## that hold values of `f32`) narrowed into the packed data in one pass.
+fn tensor_from_f32_list(xs List[int], shape List[int]) int
+    q := list_addr(xs)
+    sp := list_addr(shape)
+    rank := load64(sp)
+    n := load64(q)
+    t := tensor_new(2, rank, n)
+    tensor_copy_words(t + 32, load64(sp + 16), rank)
+    vec_narrow(tensor_data(t), load64(q + 16), n)
+    t
+
 ## The message of `tensor.zeros(shape)` failing (std.tensor.2), or 0.
 fn tensor_zeros_fault(shape List[int]) int
     sp := list_addr(shape)
