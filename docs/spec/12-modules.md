@@ -332,10 +332,9 @@ directory. *(ADR 1084)*
 ```ail pkg=version_ok tool=fix,--migrate,DIR expect=0.2 rules=mod.pkg.12
 ```
 
-**mod.pkg.13** — The `package` line may hold `gc low-pause` or `gc default`, which chooses the
-collector of every build of the program in place of the choice `mem.gc.11` makes. Only the
-root package's key counts; a dependency's is checked and has no effect. `ail build --gc`
-wins over it. Any other value is a compile-time error at the value. *(ADR 1541)*
+**mod.pkg.13** — `gc low-pause` or `gc default` on the root `package` line chooses the
+collector in place of `mem.gc.11`'s choice; `ail build --gc` wins over it, and a
+dependency's key has no effect. Another value is a compile-time error. *(ADR 1541)*
 
 ```ail pkg=manifest_errors tool=check,DIR status=2 expect=mod.pkg.13 rules=mod.pkg.13
 ```
