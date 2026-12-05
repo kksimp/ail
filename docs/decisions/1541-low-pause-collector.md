@@ -53,7 +53,10 @@ chosen per build.
    `lim_loop_polls`. The choice is part of the build cache key, so editing
    `ail.pkg` rebuilds.
 6. A low-pause build lowers `rt.gc_lowpause_start` (`gc_select.ail`,
-   `hset(H_GCMODE, 1)`) and `rt.gc_wb`, calls the first at each return of
+   `hset(H_GCMODE, 1)`), `rt.gc_wb` and `rt.gc_wb_range`, gives
+   `rt.store_wb_on` (the runtime barriers' test, false as written so a default
+   build folds the barriers away) the body of `rt.gc_wb_on_lowpause` (`H_MARKING != 0`)
+   before the inliner runs, calls the first at each return of
    `rt.init` (after `heap_init`, before `main` and its constants), and carries
    the note `gc\tlow-pause` in `Module.notes`. Later passes ask
    `gc_lowpause_module(m)` (lane B's barrier pass); the driver never prints
