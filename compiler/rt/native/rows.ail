@@ -84,7 +84,7 @@ fn rows_shape(tw int, gpr int, sn int, cn int, xn int, rows int, need_xs int) in
         return 6
     0
 
-## `kind` 0, 1, 2: Q4_0, Q8_0, Q4_K as in bdot_q.ail.
+## `kind` 0, 1, 2: Q4_0, Q8_0, Q4_K as in bdot_q.ail (3 Q6_K; 7 Q5_0 and 8 MXFP4, bq_moe.ail, take Q4_0's checks).
 fn rows_q_check(
     kind int,
     wn int,
@@ -103,15 +103,17 @@ fn rows_q_check(
     xk := nb * bq_xstride(kind)
     if kind == 3
         return rows_q6k_check(n, xk, load64(list_addr(sx)), load64(list_addr(cx)), nb, r1 - r0)
-    # Q4_K also takes the three raw digit planes of one token (`3 * xk` bytes, rt/native/rows_q4k.ail).
-    raw3 := kind == 2 and n == 3 * xk and load64(list_addr(sx)) == nb
+    # Q4_K and Q5_K also take the three raw digit planes of one token (`3 * xk` bytes, rt/native/rows_q4k.ail,
+    # rows_q5k.ail).
+    kk := kind == 2 or kind == 4
+    raw3 := kk and n == 3 * xk and load64(list_addr(sx)) == nb
     if n != xk and n != 4 * xk and n != 8 * xk and n != 16 * xk and not raw3
         return 3
     cn := load64(list_addr(cx))
-    if kind == 2 and cn != 0
+    if kk and cn != 0
         return 7
-    if kind == 2
-        # Q4_K has one lane a token: no planes.
+    if kk
+        # Q4_K and Q5_K have one lane a token: no planes.
         sn := load64(list_addr(sx))
         if sn == 0 or sn % nb != 0
             return 4
@@ -649,6 +651,10 @@ fn rows_q(
     if kind == 2 and k == 1 and (rows_q4k_raw3(xt, nb) or rows4q_ok())
         rows_q4k_one(ys, w, wo, xt, sx, nb, r0, r1)
         return
+    # One Q5_K token, one plane or three raw planes (rt/native/rows_q5k.ail).
+    if kind == 4 and k == 1 and (tw == 1 or rows_q4k_raw3(xt, nb))
+        rows_q5k_one(ys, w, wo, xt, sx, nb, r0, r1)
+        return
     # Q4_K, two or more tokens: the sums of a chunk's rows and their fold in token lanes, with no heap block a call
     # (`rows_q4k_lanes`, rt/native/rows_q4k3.ail).
     if kind == 2 and k >= 2
@@ -669,7 +675,7 @@ fn rows_q(
     store64(blk + 48, stride)
     store64(blk + 56, sxd)
     store64(blk + 64, if one then cxd else 0)
-    store64(blk + 72, if kind == 2 then 2 else if one then 0 else 1)
+    store64(blk + 72, if kind == 2 or kind == 4 then 2 else if one then 0 else 1)
     store64(blk + 88, 8 * nb)
     store64(blk + 96, nb * stride)
     store64(blk + 104, 8 * tw)
@@ -681,7 +687,8 @@ fn rows_q(
         mut yo := load64(yq + 16) + 8 * load64(yq)
         mut o := load64(list_addr(out) + 16)
         mut done := 0
-        if k == 1 and b - a >= 2
+        # The fold kernel reads a half `d`; MXFP4's scale is an exponent byte (bq_moe.ail), folded below.
+        if k == 1 and b - a >= 2 and kind != 8
             pairs := (b - a) / 2
             store64(blk, o)
             store64(blk + 16, pairs)
@@ -691,15 +698,23 @@ fn rows_q(
             done = 2 * pairs
             yo += 8 * done
             o += 8 * nb * per * tw * done
+        if kind == 8 and k == 1 and one
+            bq_moe_fold1(o, wp + a * nb * stride, nb, tw, sxd, cxd, yo, b - a)
+            store64(yq, load64(yq) + (b - a))
+            a = b
+            continue
         for r in (a + done)..b
             bp := wp + r * nb * stride
             for j in 0..k
                 mut acc := 0.0
                 mut oo := o
                 for h in 0..nb
-                    d := rows_f16(bp + h * stride)
+                    d := if kind == 8 then bq_moe_scale(
+                        8,
+                        bp + h * stride,
+                    ) else rows_f16(bp + h * stride)
                     sxv := loadf(sxd + 8 * (h * k + j))
-                    if kind == 2
+                    if kind == 2 or kind == 4
                         dmin := rows_f16(bp + h * stride + 2)
                         sumi := load64(oo + 8 * j).to_float()
                         summs := load64(oo + 8 * (tw + j)).to_float()

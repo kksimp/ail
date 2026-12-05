@@ -1,7 +1,7 @@
 // Runs the SIMD-group kernels of tests/msl/simd.msl (kksimp/ail#1651, std.gpu.6) through shim.h and compares each row
 // with the definition: an `int` row is the wrapping sum (any order); a `float` row whose group's rows all take at least 16
 // steps is lane `l` of `w` adding its steps l, l + w, ... in order, then the tree of std.gpu.42 over the `w` lane sums;
-// shorter rows add in order. Grids of every size, threadgroups of 32 to 256, exact and rounded-up grids.
+// shorter rows are one lane adding in order. 32 threads a row, every row count, threadgroups of 32 to 256 threads.
 #include "shim.h"
 #include <cstdio>
 #include <functional>
@@ -59,15 +59,15 @@ int main() {
     long ns[] = {1, 5, 31, 32, 33, 100, 257};
     long tgs[] = {32, 64, 96, 256};
     int runs = 0;
-    for (long n : ns) for (long tg : tgs) for (int up = 0; up < 2; up++) {
-        long grid = up ? (n + 31) / 32 * 32 : n;
+    for (long n : ns) for (long tg : tgs) for (int up = 0; up < 1; up++) {
+        long grid = 32 * n;  // 32 threads a row (the `// ail: 32 threads an item` mark), thread groups whole rows
         std::vector<int> width;
         // int rows: wrapping sums of 64-bit products.
         for (long cols : {8L, 37L, 300L}) {
             std::vector<long> w(n * cols), x(cols), out(grid, 0);
             for (auto& v : w) v = (long)rng(); for (auto& v : x) v = (long)rng();
             long mc = cols, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_irow0::main_irow0(out.data(), w.data(), x.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_irow::main_irow(out.data(), w.data(), x.data(), mc, nn, g); }, width);
             for (long r = 0; r < n; r++) {
                 ulong s = 0; for (long c = 0; c < cols; c++) s += ulong(w[r * cols + c]) * ulong(x[c]);
                 if ((ulong)out[r] != s) { if (fails < 20) printf("RED irow n=%ld cols=%ld row %ld\n", n, cols, r); fails++; }
@@ -80,9 +80,9 @@ int main() {
             std::vector<float> w(n * cols), x(cols), out(grid, 0.0f);
             for (auto& v : w) v = uf(rng); for (auto& v : x) v = uf(rng);
             long mc = cols, mg = group, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_frow1::main_frow1(out.data(), w.data(), x.data(), mc, mg, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_frow::main_frow(out.data(), w.data(), x.data(), mc, mg, nn, g); }, width);
             for (long r = 0; r < n; r++) {
-                float want = defined(gpr, width[r], [&](long g) {
+                float want = defined(gpr, width[32 * r], [&](long g) {
                     float t = 0.0f; for (long k = 0; k < group; k++) t += w[r * cols + g * group + k] * x[g * group + k]; return t; });
                 same_f("frow", n, tg, up, r, out[r], want);
             }
@@ -96,12 +96,12 @@ int main() {
             std::vector<float> x(cols), oh(grid, 0.0f), ob(grid, 0.0f);
             for (auto& v : x) v = uf(rng);
             long mc = cols, nn = n;
-            launch(grid, tg, [&](uint g) { k_main_hrow3::main_hrow3(oh.data(), x.data(), d.data(), mc, nn, g); }, width);
-            launch(grid, tg, [&](uint g) { k_main_brow4::main_brow4(ob.data(), x.data(), d.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_hrow::main_hrow(oh.data(), x.data(), d.data(), mc, nn, g); }, width);
+            launch(grid, tg, [&](uint g) { k_main_brow::main_brow(ob.data(), x.data(), d.data(), mc, nn, g); }, width);
             for (long r = 0; r < n; r++) {
                 auto h = [&](long c) { long at = 2 * (r * cols + c); return ushort(d[at] | (d[at + 1] << 8)); };
-                same_f("hrow", n, tg, up, r, oh[r], defined(cols, width[r], [&](long c) { return f16(h(c)) * x[c]; }));
-                same_f("brow", n, tg, up, r, ob[r], defined(cols, width[r], [&](long c) { return bf16(h(c)) * x[c]; }));
+                same_f("hrow", n, tg, up, r, oh[r], defined(cols, width[32 * r], [&](long c) { return f16(h(c)) * x[c]; }));
+                same_f("brow", n, tg, up, r, ob[r], defined(cols, width[32 * r], [&](long c) { return bf16(h(c)) * x[c]; }));
             }
             runs++;
         }
