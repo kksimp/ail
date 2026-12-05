@@ -356,6 +356,56 @@ fn main()
     print(task.stack_left() > start - 4096) # true: back where it was
 ```
 
+**conc.task.12** — A task that sleeps in
+`time.sleep_ms` on a pool worker gives the worker back for the sleep, so many sleeping tasks need no thread each. While its worker holds such a task, a
+task that waits on that worker (a channel, `wait`, a mutex, a parallel loop) gives the worker back too, until what it
+waits for changes. A task sleeping with a mutex held (in `with` or after `lock`) keeps its worker, as does every task
+in a deterministic run (conc.sched.3) and on Windows. With `AIL_PARK=0` in the environment every task keeps its worker. A task that gave its worker back goes on later on the same
+worker, never on another; it waits at least as long as it asked, as before. A program cannot tell the difference
+except by time and threads used. *(ADR 1516)*
+
+```ail rules=conc.task.12
+use std.time
+
+fn nap(i int) int
+    time.sleep_ms(50)
+    i
+
+fn main() !
+    mut g := TaskGroup[int]()
+    for i in 0..1000
+        g.add(spawn nap(i))
+    print(g.wait_all()?.len())               # 1000, in about 50 ms
+```
+
+**conc.task.13** — A task on a pool worker that waits for a socket (std.net and the protocols over it), for a child
+process's output or input (std.proc) or for standard input, or waits with a time limit on a channel (`recv_for`, a
+timed `select`), gives its worker back as in conc.task.12, under the same exceptions, until the descriptor is ready,
+the channel changes or the limit passes. A second task waiting on the same descriptor on the same worker keeps its
+worker. *(ADR 1516, amendment 2026-12-04)*
+
+```ail rules=conc.task.13
+use std.net
+
+fn reader(port int) int
+    c := net.connect("127.0.0.1", port) else return -1
+    got := c.read_line() else return -2
+    (got else "").len()
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := (l.addr().split(":").last() else "0").to_int() else 0
+    mut g := TaskGroup[int]()
+    for i in 0..200
+        g.add(spawn reader(port))       # 200 waiting readers, more than the 64 workers
+    mut conns := List[net.Conn]()
+    for i in 0..200
+        conns.push(l.accept()?)
+    for c in conns
+        c.write("hi\n")?
+    print(g.wait_all()?.sum())          # 400
+```
+
 ## Cancellation
 
 

@@ -1280,3 +1280,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |
 | [1515](1515-mutex-in-place-poison.md) | `with` changes a mutex's value in place; a trap inside it poisons the mutex until `set` (amends conc.share.5, conc.share.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |
+| [1516](1516-tasks-park-on-their-worker.md) | A task sleeping on a pool worker gives the worker back: its stack is copied out and back on the same worker; socket, process, stdin and timed channel waits park too, on by default (conc.task.12, conc.task.13) *(delegated)* | Accepted | 2026-12-04 |
