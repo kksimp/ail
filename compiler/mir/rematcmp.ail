@@ -1,0 +1,56 @@
+## Branch conditions recomputed at the branch (native.branch.1, ADR 1522). The code generators
+## fuse a comparison into the branch (`cmp` and `jcc`, `cmp` and `b.cond`) only when it is the last instruction of
+## the block and the branch is its only use. A comparison used twice (a peeled leaf test, ADR 1518, read by the
+## branch before each of two calls), or followed by other instructions, is otherwise kept as a `bool`: `setcc`,
+## a zero extension, often a spill across a call, and a `test` at each branch.
+## This pass runs on the function the generator is about to allocate: each branch on an integer comparison that
+## would not fuse gets its own copy of the comparison at the end of its block, which fuses. The operands dominate
+## the original comparison, so they dominate the copy. The original is dropped when no use is left.
+## `AIL_OPT_OFF=rematcmp` turns the pass off.
+
+## The comparisons the generators fuse into a branch on both targets.
+FUSED_COMPARES := ["eq", "ne", "lt", "le", "gt", "ge"]
+
+pub fn remat_branch_compares(f Func) Func
+    if opt_off("rematcmp")
+        return f
+    defs := defs_of(f)
+    mut uses := [0 for _ in 0..f.vals.len()]
+    for blk in f.blocks
+        for i in blk.insts
+            for u in i.operands()
+                uses[u] += 1
+        for u in blk.term.uses()
+            uses[u] += 1
+    mut g := f
+    mut copied := List[int]()
+    for b in 0..f.blocks.len()
+        blk := f.blocks[b]
+        if blk.term.kind != "branch"
+            continue
+        c := blk.term.cond
+        n := blk.insts.len()
+        if n > 0 and blk.insts[n - 1].dst == c and uses[c] == 1
+            continue
+        d := defs[c]
+        if d.at < 0
+            continue
+        orig := f.blocks[d.block].insts[d.at]
+        if not FUSED_COMPARES.contains(orig.op)
+            continue
+        g.vals.push(f.vals[c])
+        g.names.push("")
+        nc := g.vals.len() - 1
+        mut k := orig
+        k.dst = nc
+        g.blocks[b].insts.push(k)
+        g.blocks[b].term.cond = nc
+        uses[c] -= 1
+        if not copied.contains(c)
+            copied.push(c)
+    if copied.len() == 0
+        return f
+    for b in 0..g.blocks.len()
+        if g.blocks[b].insts.any(|i| copied.contains(i.dst) and uses[i.dst] == 0)
+            g.blocks[b].insts = g.blocks[b].insts.filter(|i| not (copied.contains(i.dst) and uses[i.dst] == 0))
+    g
