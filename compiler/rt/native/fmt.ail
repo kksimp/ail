@@ -130,6 +130,47 @@ fn sb_add_char(ch int)
     len := load64(c + 8)
     store64(c + 8, len + u8_put(load64(c) + len, ch))
 
+# One interpolation finds its thread's builder once (ADR 1519): `sb_open`
+# empties it and gives its address, and the pieces and `sb_str_at` take that
+# address, which does not change while the builder grows.
+
+fn sb_open() int
+    c := if load64(global(MULTI)) == 0 then global(SB_PTR) else sb_threaded()
+    store64(c + 8, 0)
+    c
+
+fn sb_text_at(c int, s str)
+    p := str_addr(s)
+    n := load64(p)
+    while load64(c + 8) + n > load64(c + 16)
+        sb_grow()
+    len := load64(c + 8)
+    copy_bytes(load64(c) + len, p + 16, n)
+    store64(c + 8, len + n)
+
+fn put_int_at(c int, n int)
+    while load64(c + 8) + 48 > load64(c + 16)
+        sb_grow()
+    len := load64(c + 8)
+    store64(c + 8, len + write_int(load64(c) + len, n))
+
+fn sb_char_at(c int, ch int)
+    while load64(c + 8) + 4 > load64(c + 16)
+        sb_grow()
+    len := load64(c + 8)
+    store64(c + 8, len + u8_put(load64(c) + len, ch))
+
+fn put_bool_at(c int, b bool)
+    sb_text_at(c, if b then "true" else "false")
+
+fn sb_str_at(c int) str
+    n := load64(c + 8)
+    p := load64(c)
+    s := str_new(n, utf8_chars(p, n))
+    if n > 0
+        copy_bytes(s + 16, p, n)
+    str_at(s)
+
 ## The builder's text to standard output.
 fn sb_out()
     c := if load64(global(MULTI)) == 0 then global(SB_PTR) else sb_threaded()
@@ -169,10 +210,39 @@ fn put_bool(b bool)
 
 # ---- strings of numbers, for `to_str`, interpolation and format specs ----
 
+## Decimal, written straight into a string of the right size: its digits
+## counted against powers of ten, then written from the last (ADR 1519). The
+## magnitude is kept negative, so the smallest `int` needs no special case.
 fn fmt_int(n int) str
-    sb_reset()
-    put_int(n)
-    sb_str()
+    neg := if n < 0 then n else 0 - n
+    mut len := 1
+    mut p := -10
+    while neg <= p
+        len += 1
+        if len == 19
+            break
+        p = p * 10
+    if n < 0
+        len += 1
+    s := str_new(len, len)
+    mut q := s + 16 + len
+    mut v := neg
+    # Two digits at a time from the pairs "00" to "99".
+    pairs := str_addr("00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+        + 16
+    while v <= -10
+        q -= 2
+        r := v / 100
+        k := pairs + 2 * (r * 100 - v)
+        store8(q, load8(k))
+        store8(q + 1, load8(k + 1))
+        v = r
+    if v != 0 or n == 0
+        q -= 1
+        store8(q, 48 - v)
+    if n < 0
+        store8(s + 16, 45)
+    str_at(s)
 
 ## The text of a `List[int]`: `[1, -2, 3]` (type.str.3).
 fn fmt_int_list(xs List[int]) str

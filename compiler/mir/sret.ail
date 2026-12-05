@@ -27,30 +27,116 @@ fn sret_size(f Func) int
                     objs[i.dst] = bytes
     mut size := 0
     mut ret := Set[int]()
-    for blk in f.blocks
+    for b in 0..f.blocks.len()
+        blk := f.blocks[b]
         if blk.term.kind == "return"
             v := blk.term.value
             if v < 0
                 return 0
-            bytes := objs.get(v) else return 0
-            if size != 0 and size != bytes
+            if objs.contains(v)
+                bytes := objs[v]
+                if size != 0 and size != bytes
+                    return 0
+                size = bytes
+                ret.add(v)
+            elif sret_join(f, b) < 0
                 return 0
-            size = bytes
-            ret.add(v)
+    via := sret_via(f, objs)
+    for o in via.keys()
+        if ret.contains(o) or size != 0 and size != objs[o]
+            return 0
+        size = objs[o]
+    for b in 0..f.blocks.len()
+        pi := sret_join(f, b)
+        if pi < 0
+            continue
+        # Every edge into a join hands it an object `sret_via` copies.
+        for blk in f.blocks
+            for k in 0..blk.term.targets.len()
+                if blk.term.targets[k] == b
+                    if blk.term.kind != "jump" or not via.contains(blk.term.args[k][pi])
+                        return 0
     if size == 0
         return 0
-    # Nothing but field accesses and the return may touch these objects.
+    # Nothing but field accesses and the return may touch these objects; an
+    # object copied on its edge may also be that jump's argument.
     for blk in f.blocks
         for i in blk.insts
             for j in 0..i.argc()
-                if ret.contains(i.arg(j))
+                v := i.arg(j)
+                if ret.contains(v) or via.contains(v)
                     if not ((i.op == "load" or i.op == "store") and j == 0)
                         return 0
         if blk.term.kind != "return"
-            for v in blk.term.uses()
-                if ret.contains(v)
-                    return 0
+            for k in 0..blk.term.args.len()
+                pi := sret_join(f, blk.term.targets[k])
+                for a in 0..blk.term.args[k].len()
+                    v := blk.term.args[k][a]
+                    if ret.contains(v)
+                        or via.contains(v) and not (blk.term.kind == "jump" and a == pi)
+                        return 0
+            if blk.term.cond >= 0 and (ret.contains(blk.term.cond) or via.contains(blk.term.cond))
+                return 0
     size
+
+## The parameter index of a join `b(p): return p` (a block with no
+## instructions that returns its own parameter), else -1.
+fn sret_join(f Func, b int) int
+    if b <= 0
+        return -1
+    blk := f.blocks[b]
+    if blk.term.kind != "return" or blk.insts.len() != 0
+        return -1
+    for k in 0..blk.params.len()
+        if blk.params[k] == blk.term.value
+            return k
+    -1
+
+## The objects that a `jump` hands to a return join (`mut col := ...; if ...
+## col = ...; col`), each with the type of every word: a word some `store`
+## fills with an `int`, `float` or `bool`. Such an object stays as it is and
+## is copied into the result just before its jump, so it never escapes and
+## `stackify` keeps it in the frame. An object with a word of another type, or
+## a word nothing stores, is left out, and the function keeps its shape.
+fn sret_via(f Func, objs Map[int, int]) Map[int, List[Ty]]
+    mut via := Map[int, List[Ty]]()
+    for blk in f.blocks
+        if blk.term.kind != "jump"
+            continue
+        pi := sret_join(f, blk.term.targets[0])
+        if pi < 0
+            continue
+        o := blk.term.args[0][pi]
+        bytes := objs.get(o) else continue
+        via[o] = [Ty.Int for _ in 0..bytes / 8]
+    if via.len() == 0
+        return via
+    mut seen := Map[int, List[bool]]()
+    for o in via.keys()
+        seen[o] = [false for _ in 0..via[o].len()]
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "store" and i.argc() == 2 and via.contains(i.arg(0))
+                w := i.imm / 8
+                if i.imm >= 0 and i.imm % 8 == 0 and w < via[i.arg(0)].len()
+                    t := f.vals[i.arg(1)]
+                    if sret_scalar(t)
+                        via[i.arg(0)][w] = t
+                        seen[i.arg(0)][w] = true
+    mut out := Map[int, List[Ty]]()
+    for o in via.keys()
+        mut all := true
+        for s in seen[o]
+            if not s
+                all = false
+        if all
+            out[o] = via[o]
+    out
+
+fn sret_scalar(t Ty) bool
+    match t
+        Int | Float | Bool => true
+        _ => false
 
 ## Give `f` its result parameter: the returned objects become that parameter.
 fn sret_callee(mut f Func)
@@ -63,11 +149,40 @@ fn sret_callee(mut f Func)
     for blk in f.blocks
         if blk.term.kind == "return"
             ret.add(blk.term.value)
+    mut objs := Map[int, int]()
+    for blk in f.blocks
+        for i in blk.insts
+            if i.op == "call" and i.name == "rt.obj_new" and i.dst >= 0 and i.argc() == 2
+                bytes := consts.get(i.arg(0)) else continue
+                objs[i.dst] = bytes
+    via := sret_via(f, objs)
     out := f.vals.len()
     f.vals.push(f.ret)
     f.names.push("out")
     f.blocks[0].params.push(out)
     f.params.push(out)
+    # An object handed to a return join is copied into the result, word by
+    # word, at the end of the block that jumps; the join then gets `out`.
+    for b in 0..f.blocks.len()
+        blk := f.blocks[b]
+        if blk.term.kind != "jump"
+            continue
+        pi := sret_join(f, blk.term.targets[0])
+        if pi < 0
+            continue
+        o := blk.term.args[0][pi]
+        tys := via.get(o) else continue
+        for w in 0..tys.len()
+            t := f.vals.len()
+            f.vals.push(tys[w])
+            f.names.push("")
+            mut ld := inst(t, "load", [o])
+            ld.imm = w * 8
+            f.blocks[b].insts.push(ld)
+            mut st := inst(-1, "store", [out, t])
+            st.imm = w * 8
+            f.blocks[b].insts.push(st)
+        f.blocks[b].term.args[0][pi] = out
     for b in 0..f.blocks.len()
         for k in 0..f.blocks[b].insts.len()
             i := f.blocks[b].insts[k]

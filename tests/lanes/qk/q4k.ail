@@ -221,6 +221,250 @@ pub fn q4k_rows_dot4_s(w bytes, rows int, nsb int, x bytes, xs List[int]) List[i
             out.push(summs)
     out
 
+## `q4k_rows_dot4_s` for four rows at a time (`rows` a multiple of 4): the eight activation vectors of a super-block are
+## loaded once and used by the four rows, which are four independent chains. `out` is the same list as `q4k_rows_dot4_s`.
+pub fn q4k_rows_dot4_s4(w bytes, rows int, nsb int, x bytes, xs List[int]) List[int]
+    lo := lane.U8x32.splat(15)
+    zero := lane.I32x8.splat(0)
+    mut out := [0 for _ in 0..rows * nsb * 2]
+    for g in 0..rows / 4
+        for s in 0..nsb
+            xa := s * 256
+            x0 := lane.I8x32.load(x, xa + 0)
+            x1 := lane.I8x32.load(x, xa + 32)
+            x2 := lane.I8x32.load(x, xa + 64)
+            x3 := lane.I8x32.load(x, xa + 96)
+            x4 := lane.I8x32.load(x, xa + 128)
+            x5 := lane.I8x32.load(x, xa + 160)
+            x6 := lane.I8x32.load(x, xa + 192)
+            x7 := lane.I8x32.load(x, xa + 224)
+            xb := 8 * s
+            at0 := ((4 * g + 0) * nsb + s) * 144
+            t0_0 := w[at0 + 4].to_int()
+            t0_1 := w[at0 + 5].to_int()
+            t0_2 := w[at0 + 6].to_int()
+            t0_3 := w[at0 + 7].to_int()
+            t0_4 := w[at0 + 8].to_int()
+            t0_5 := w[at0 + 9].to_int()
+            t0_6 := w[at0 + 10].to_int()
+            t0_7 := w[at0 + 11].to_int()
+            t0_8 := w[at0 + 12].to_int()
+            t0_9 := w[at0 + 13].to_int()
+            t0_10 := w[at0 + 14].to_int()
+            t0_11 := w[at0 + 15].to_int()
+            s0_0 := t0_0 & 63
+            s0_1 := t0_1 & 63
+            s0_2 := t0_2 & 63
+            s0_3 := t0_3 & 63
+            s0_4 := (t0_8 & 15) | ((t0_0 >> 6) << 4)
+            s0_5 := (t0_9 & 15) | ((t0_1 >> 6) << 4)
+            s0_6 := (t0_10 & 15) | ((t0_2 >> 6) << 4)
+            s0_7 := (t0_11 & 15) | ((t0_3 >> 6) << 4)
+            m0_4 := (t0_8 >> 4) | ((t0_4 >> 6) << 4)
+            m0_5 := (t0_9 >> 4) | ((t0_5 >> 6) << 4)
+            m0_6 := (t0_10 >> 4) | ((t0_6 >> 6) << 4)
+            m0_7 := (t0_11 >> 4) | ((t0_7 >> 6) << 4)
+            summs0 := (t0_4 & 63) * xs[xb + 0]
+                + (t0_5 & 63) * xs[xb + 1]
+                + (t0_6 & 63) * xs[xb + 2]
+                + (t0_7 & 63) * xs[xb + 3]
+                + m0_4 * xs[xb + 4]
+                + m0_5 * xs[xb + 5]
+                + m0_6 * xs[xb + 6]
+                + m0_7 * xs[xb + 7]
+            v0_0 := lane.U8x32.load(w, at0 + 16)
+            v0_1 := lane.U8x32.load(w, at0 + 48)
+            v0_2 := lane.U8x32.load(w, at0 + 80)
+            v0_3 := lane.U8x32.load(w, at0 + 112)
+            d0_0 := v0_0.bit_and(lo).dot4_u8i8(x0, zero)
+            d0_1 := v0_0.shr(4).dot4_u8i8(x1, zero)
+            d0_2 := v0_1.bit_and(lo).dot4_u8i8(x2, zero)
+            d0_3 := v0_1.shr(4).dot4_u8i8(x3, zero)
+            d0_4 := v0_2.bit_and(lo).dot4_u8i8(x4, zero)
+            d0_5 := v0_2.shr(4).dot4_u8i8(x5, zero)
+            d0_6 := v0_3.bit_and(lo).dot4_u8i8(x6, zero)
+            d0_7 := v0_3.shr(4).dot4_u8i8(x7, zero)
+            h0 := lane.hsum8(d0_0, d0_1, d0_2, d0_3, d0_4, d0_5, d0_6, d0_7)
+            o0 := ((4 * g + 0) * nsb + s) * 2
+            out[o0] = h0.get(0) * s0_0
+                + h0.get(1) * s0_1
+                + h0.get(2) * s0_2
+                + h0.get(3) * s0_3
+                + h0.get(4) * s0_4
+                + h0.get(5) * s0_5
+                + h0.get(6) * s0_6
+                + h0.get(7) * s0_7
+            out[o0 + 1] = summs0
+            at1 := ((4 * g + 1) * nsb + s) * 144
+            t1_0 := w[at1 + 4].to_int()
+            t1_1 := w[at1 + 5].to_int()
+            t1_2 := w[at1 + 6].to_int()
+            t1_3 := w[at1 + 7].to_int()
+            t1_4 := w[at1 + 8].to_int()
+            t1_5 := w[at1 + 9].to_int()
+            t1_6 := w[at1 + 10].to_int()
+            t1_7 := w[at1 + 11].to_int()
+            t1_8 := w[at1 + 12].to_int()
+            t1_9 := w[at1 + 13].to_int()
+            t1_10 := w[at1 + 14].to_int()
+            t1_11 := w[at1 + 15].to_int()
+            s1_0 := t1_0 & 63
+            s1_1 := t1_1 & 63
+            s1_2 := t1_2 & 63
+            s1_3 := t1_3 & 63
+            s1_4 := (t1_8 & 15) | ((t1_0 >> 6) << 4)
+            s1_5 := (t1_9 & 15) | ((t1_1 >> 6) << 4)
+            s1_6 := (t1_10 & 15) | ((t1_2 >> 6) << 4)
+            s1_7 := (t1_11 & 15) | ((t1_3 >> 6) << 4)
+            m1_4 := (t1_8 >> 4) | ((t1_4 >> 6) << 4)
+            m1_5 := (t1_9 >> 4) | ((t1_5 >> 6) << 4)
+            m1_6 := (t1_10 >> 4) | ((t1_6 >> 6) << 4)
+            m1_7 := (t1_11 >> 4) | ((t1_7 >> 6) << 4)
+            summs1 := (t1_4 & 63) * xs[xb + 0]
+                + (t1_5 & 63) * xs[xb + 1]
+                + (t1_6 & 63) * xs[xb + 2]
+                + (t1_7 & 63) * xs[xb + 3]
+                + m1_4 * xs[xb + 4]
+                + m1_5 * xs[xb + 5]
+                + m1_6 * xs[xb + 6]
+                + m1_7 * xs[xb + 7]
+            v1_0 := lane.U8x32.load(w, at1 + 16)
+            v1_1 := lane.U8x32.load(w, at1 + 48)
+            v1_2 := lane.U8x32.load(w, at1 + 80)
+            v1_3 := lane.U8x32.load(w, at1 + 112)
+            d1_0 := v1_0.bit_and(lo).dot4_u8i8(x0, zero)
+            d1_1 := v1_0.shr(4).dot4_u8i8(x1, zero)
+            d1_2 := v1_1.bit_and(lo).dot4_u8i8(x2, zero)
+            d1_3 := v1_1.shr(4).dot4_u8i8(x3, zero)
+            d1_4 := v1_2.bit_and(lo).dot4_u8i8(x4, zero)
+            d1_5 := v1_2.shr(4).dot4_u8i8(x5, zero)
+            d1_6 := v1_3.bit_and(lo).dot4_u8i8(x6, zero)
+            d1_7 := v1_3.shr(4).dot4_u8i8(x7, zero)
+            h1 := lane.hsum8(d1_0, d1_1, d1_2, d1_3, d1_4, d1_5, d1_6, d1_7)
+            o1 := ((4 * g + 1) * nsb + s) * 2
+            out[o1] = h1.get(0) * s1_0
+                + h1.get(1) * s1_1
+                + h1.get(2) * s1_2
+                + h1.get(3) * s1_3
+                + h1.get(4) * s1_4
+                + h1.get(5) * s1_5
+                + h1.get(6) * s1_6
+                + h1.get(7) * s1_7
+            out[o1 + 1] = summs1
+            at2 := ((4 * g + 2) * nsb + s) * 144
+            t2_0 := w[at2 + 4].to_int()
+            t2_1 := w[at2 + 5].to_int()
+            t2_2 := w[at2 + 6].to_int()
+            t2_3 := w[at2 + 7].to_int()
+            t2_4 := w[at2 + 8].to_int()
+            t2_5 := w[at2 + 9].to_int()
+            t2_6 := w[at2 + 10].to_int()
+            t2_7 := w[at2 + 11].to_int()
+            t2_8 := w[at2 + 12].to_int()
+            t2_9 := w[at2 + 13].to_int()
+            t2_10 := w[at2 + 14].to_int()
+            t2_11 := w[at2 + 15].to_int()
+            s2_0 := t2_0 & 63
+            s2_1 := t2_1 & 63
+            s2_2 := t2_2 & 63
+            s2_3 := t2_3 & 63
+            s2_4 := (t2_8 & 15) | ((t2_0 >> 6) << 4)
+            s2_5 := (t2_9 & 15) | ((t2_1 >> 6) << 4)
+            s2_6 := (t2_10 & 15) | ((t2_2 >> 6) << 4)
+            s2_7 := (t2_11 & 15) | ((t2_3 >> 6) << 4)
+            m2_4 := (t2_8 >> 4) | ((t2_4 >> 6) << 4)
+            m2_5 := (t2_9 >> 4) | ((t2_5 >> 6) << 4)
+            m2_6 := (t2_10 >> 4) | ((t2_6 >> 6) << 4)
+            m2_7 := (t2_11 >> 4) | ((t2_7 >> 6) << 4)
+            summs2 := (t2_4 & 63) * xs[xb + 0]
+                + (t2_5 & 63) * xs[xb + 1]
+                + (t2_6 & 63) * xs[xb + 2]
+                + (t2_7 & 63) * xs[xb + 3]
+                + m2_4 * xs[xb + 4]
+                + m2_5 * xs[xb + 5]
+                + m2_6 * xs[xb + 6]
+                + m2_7 * xs[xb + 7]
+            v2_0 := lane.U8x32.load(w, at2 + 16)
+            v2_1 := lane.U8x32.load(w, at2 + 48)
+            v2_2 := lane.U8x32.load(w, at2 + 80)
+            v2_3 := lane.U8x32.load(w, at2 + 112)
+            d2_0 := v2_0.bit_and(lo).dot4_u8i8(x0, zero)
+            d2_1 := v2_0.shr(4).dot4_u8i8(x1, zero)
+            d2_2 := v2_1.bit_and(lo).dot4_u8i8(x2, zero)
+            d2_3 := v2_1.shr(4).dot4_u8i8(x3, zero)
+            d2_4 := v2_2.bit_and(lo).dot4_u8i8(x4, zero)
+            d2_5 := v2_2.shr(4).dot4_u8i8(x5, zero)
+            d2_6 := v2_3.bit_and(lo).dot4_u8i8(x6, zero)
+            d2_7 := v2_3.shr(4).dot4_u8i8(x7, zero)
+            h2 := lane.hsum8(d2_0, d2_1, d2_2, d2_3, d2_4, d2_5, d2_6, d2_7)
+            o2 := ((4 * g + 2) * nsb + s) * 2
+            out[o2] = h2.get(0) * s2_0
+                + h2.get(1) * s2_1
+                + h2.get(2) * s2_2
+                + h2.get(3) * s2_3
+                + h2.get(4) * s2_4
+                + h2.get(5) * s2_5
+                + h2.get(6) * s2_6
+                + h2.get(7) * s2_7
+            out[o2 + 1] = summs2
+            at3 := ((4 * g + 3) * nsb + s) * 144
+            t3_0 := w[at3 + 4].to_int()
+            t3_1 := w[at3 + 5].to_int()
+            t3_2 := w[at3 + 6].to_int()
+            t3_3 := w[at3 + 7].to_int()
+            t3_4 := w[at3 + 8].to_int()
+            t3_5 := w[at3 + 9].to_int()
+            t3_6 := w[at3 + 10].to_int()
+            t3_7 := w[at3 + 11].to_int()
+            t3_8 := w[at3 + 12].to_int()
+            t3_9 := w[at3 + 13].to_int()
+            t3_10 := w[at3 + 14].to_int()
+            t3_11 := w[at3 + 15].to_int()
+            s3_0 := t3_0 & 63
+            s3_1 := t3_1 & 63
+            s3_2 := t3_2 & 63
+            s3_3 := t3_3 & 63
+            s3_4 := (t3_8 & 15) | ((t3_0 >> 6) << 4)
+            s3_5 := (t3_9 & 15) | ((t3_1 >> 6) << 4)
+            s3_6 := (t3_10 & 15) | ((t3_2 >> 6) << 4)
+            s3_7 := (t3_11 & 15) | ((t3_3 >> 6) << 4)
+            m3_4 := (t3_8 >> 4) | ((t3_4 >> 6) << 4)
+            m3_5 := (t3_9 >> 4) | ((t3_5 >> 6) << 4)
+            m3_6 := (t3_10 >> 4) | ((t3_6 >> 6) << 4)
+            m3_7 := (t3_11 >> 4) | ((t3_7 >> 6) << 4)
+            summs3 := (t3_4 & 63) * xs[xb + 0]
+                + (t3_5 & 63) * xs[xb + 1]
+                + (t3_6 & 63) * xs[xb + 2]
+                + (t3_7 & 63) * xs[xb + 3]
+                + m3_4 * xs[xb + 4]
+                + m3_5 * xs[xb + 5]
+                + m3_6 * xs[xb + 6]
+                + m3_7 * xs[xb + 7]
+            v3_0 := lane.U8x32.load(w, at3 + 16)
+            v3_1 := lane.U8x32.load(w, at3 + 48)
+            v3_2 := lane.U8x32.load(w, at3 + 80)
+            v3_3 := lane.U8x32.load(w, at3 + 112)
+            d3_0 := v3_0.bit_and(lo).dot4_u8i8(x0, zero)
+            d3_1 := v3_0.shr(4).dot4_u8i8(x1, zero)
+            d3_2 := v3_1.bit_and(lo).dot4_u8i8(x2, zero)
+            d3_3 := v3_1.shr(4).dot4_u8i8(x3, zero)
+            d3_4 := v3_2.bit_and(lo).dot4_u8i8(x4, zero)
+            d3_5 := v3_2.shr(4).dot4_u8i8(x5, zero)
+            d3_6 := v3_3.bit_and(lo).dot4_u8i8(x6, zero)
+            d3_7 := v3_3.shr(4).dot4_u8i8(x7, zero)
+            h3 := lane.hsum8(d3_0, d3_1, d3_2, d3_3, d3_4, d3_5, d3_6, d3_7)
+            o3 := ((4 * g + 3) * nsb + s) * 2
+            out[o3] = h3.get(0) * s3_0
+                + h3.get(1) * s3_1
+                + h3.get(2) * s3_2
+                + h3.get(3) * s3_3
+                + h3.get(4) * s3_4
+                + h3.get(5) * s3_5
+                + h3.get(6) * s3_6
+                + h3.get(7) * s3_7
+            out[o3 + 1] = summs3
+    out
+
 ## The scalar loop that defines the result.
 pub fn q4k_ref(w bytes, rows int, nsb int, x bytes) List[int]
     mut out := List[int]()

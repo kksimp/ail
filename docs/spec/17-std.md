@@ -1772,6 +1772,34 @@ fn main()
     stop.close()
 ```
 
+**std.os.6** — `service(name str) ! IoError` makes the program the Windows
+service `name`: it registers with the Service Control Manager and reports the
+service running. It fails with kind `other` when the Service Control Manager
+did not start the process (so one program also runs from a console), when
+`name` is empty or longer than 256 bytes, on a second call, and on ARM64
+Windows for now. On Linux and macOS it does nothing and succeeds, since
+systemd and launchd need no call. Needs the `proc` capability. *(ADR 1517)*
+
+**std.os.7** — While the program runs as a service, a stop or shutdown request
+from the Service Control Manager is delivered as `"TERM"` to the channels of
+`signals` (std.os.1) and the service is reported stopping; when no open channel
+names `"TERM"`, the service is reported stopped and the process ends, as an
+unhandled `"TERM"` ends it elsewhere. When the program ends, however it ends,
+the service is reported stopped with the exit status, so a trap shows as a
+failed service. *(ADR 1517)*
+
+```ail norun rules=std.os.6,std.os.7
+use std.os
+
+fn main()
+    os.service("example") else err
+        print("not started as a service: {err.kind}")
+    stop := os.signals(["INT", "TERM"])
+    sig := stop.recv() else return
+    print("stopping on {sig}")
+    stop.close()
+```
+
 **std.os.5** — `hostname() str` is the machine's host name as the system
 reports it (`gethostname`; the DNS host name on Windows), or `""` when it
 gives none. Needs the `env` capability. *(ADR 1213)*
@@ -5448,6 +5476,44 @@ fn main()
     t := tensor.from_f32_le(bytes.from_list(raw), [2, 2])
     print(t.sum())          # 3.75
     print(t.matmul(t))      # tensor.from([1.75, -11.0, 1.375, 15.5], [2, 2]).to_f32()
+```
+
+**std.tensor.27** — `tensor.from_f32(xs, shape)` is a `Tensor[f32]` of the given shape whose elements are those of the
+`List[f32]` `xs`, in row-major order. The shape follows std.tensor.2 (no negative size, no more than 2^40 elements, and
+as many elements as `xs`); otherwise the call traps with its messages. On native targets the elements are narrowed into
+the packed data in one pass, with no `List[float]` and no second `to_f32` copy in between. Experimental in 0.3
+([ADR 1305](../decisions/1305-experimental-std-modules.md)). *(ADR 1399)*
+
+```ail rules=std.tensor.27
+fn main()
+    mut xs := List[f32]()
+    for x in [1.5, -2.0, 0.25, 4.0]
+        xs.push(x.to_f32())
+    t := tensor.from_f32(xs, [2, 2])
+    print(t.sum())          # 3.75
+```
+
+**std.tensor.28** — *(experimental)* `w.matmul_q(kind, m, x)` on `bytes` multiplies `m` rows of quantized weights by the
+`k` by `n` `Tensor[f32]` `x` and gives an `m` by `n` `Tensor[f32]`. `kind` is `"q4_k"`, `"q6_k"` or `"q8_0"`; `w` holds
+`m` rows of `k / 256` super-blocks (Q4_K, 144 bytes; Q6_K, 210 bytes) or `k / 32` blocks (Q8_0, 34 bytes) in the layouts of
+`type.bytes.30`. Weight `(i, p)` is dequantised in `f32`, each product and difference rounded to `f32`: Q4_K
+`d * sc * q - dmin * mn` (`d1 = d * sc` and `m1 = dmin * mn` rounded first, as GGUF's reference), Q6_K `(d * scale) * (q - 32)`,
+Q8_0 `d * q`, `d` and `dmin` the half-precision numbers of the block read as `f32`. Element `(i, j)` of the result adds
+`dq(w(i, p)) * x(p, j)` for `p` from 0 to `k - 1`, in that order, starting from zero, as `f32` operations, unfused: the
+order and rounding of std.tensor.7, so the result is the same on every target. The call traps (naming the sizes) for another
+`kind`, a negative `m`, an `x` that is not 2-D, a `k` that is not a multiple of the block size, or a `w` whose length is not
+exactly `m * (k / block) * block bytes`. It runs on the calling thread; split the rows of `w` to use several. Rows are
+dequantised one at a time into a `k`-element buffer, so no copy of all the weights is made. It differs from `rows_q4_k` and
+its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498)*
+
+```ail rules=std.tensor.28
+fn main()
+    mut q := List[u8]()
+    q.push_f16_le(0.5)                      # d
+    for l in 0..32
+        q.push((l + 240).bit_and(255).to_u8())  # digits -16 to 15
+    x := tensor.from([1.0 for _i in 0..32], [32, 1]).to_f32()
+    print(bytes.from_list(q).matmul_q("q8_0", 1, x))   # tensor.from([-8.0], [1, 1]).to_f32()
 ```
 
 **std.tensor.23** — `t.top2(axis)` on a `float` or `f32` tensor gives three
