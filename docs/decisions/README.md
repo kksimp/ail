@@ -1310,3 +1310,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1529](1529-parallel-sweep.md) | Native: the parked threads help sweep on heaps of 32 MB and more, ranges joined in page order *(delegated)* | Accepted | 2026-12-05 |
 | [1526](1526-i32-lanes.md) | `List[i32]` element loops run in 32-bit vector lanes, eight elements a pass, traps unchanged (native.vec.13) *(delegated)* | Accepted | 2026-12-05 |
 | [1528](1528-unrolled-nests-block-guard.md) | Small counted nests unroll whole; one length test per block of constant indexes; pairs at constant indexes (native.bce.24) *(delegated)* | Accepted | 2026-12-05 |
+| [1478](1478-empty-tables-allocate-on-first-insert.md) | Native maps: an empty `Map` or `Set` points its arrays at one shared zero block and makes them at the first insert (mem.layout.5) *(delegated)* | Accepted | 2026-12-03 |
