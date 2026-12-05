@@ -569,7 +569,9 @@ directory. A normal run never writes it. *(ADR 1229)*
 
 **test.golden.3** — Otherwise the text must equal the file's exactly, newlines included. A difference, or a missing
 file, fails the test with the file's path, the first differing line (`line N: expected "A", got "B"`) and the
-`AIL_UPDATE_GOLDEN=1 ail test` line that accepts the new output. *(ADR 1229)*
+`AIL_UPDATE_GOLDEN=1 ail test` line that accepts the new output. When `actual` holds no carriage return, the file's
+CRLF line endings read as LF, so a Windows checkout with `core.autocrlf=true` matches; the `.out` files that
+`ail test --update` compares follow the same rule. *(ADR 1229, ADR 1513)*
 
 **test.golden.4** — `name` is a plain file name: not empty, and with no `/`, `\`, `:` or `..` part. Anything else
 fails the test. *(ADR 1229)*

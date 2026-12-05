@@ -1,0 +1,67 @@
+# Unix-domain sockets (std.net.109-110): connect, listen, accept, the addresses,
+# a stale socket file replaced, a missing one and a too-long path.
+use std.fs
+use std.proc
+
+## Echoes one line and returns the peer it saw; main prints it after the wait, so the output order is fixed.
+fn echo(l net.Listener) ! str
+    c := l.accept()?
+    peer := c.peer()
+    line := c.read_line()?
+    c.write("got {line}\n")?
+    c.close()
+    peer
+
+## The kind of `listen_unix(p)`'s failure, or "ok".
+fn listen_kind(p str) str
+    l := net.listen_unix(p) else err
+        return err.kind.to_str()
+    l.close()
+    "ok"
+
+fn connect_kind(p str) str
+    c := net.connect_unix(p) else err
+        return err.kind.to_str()
+    c.close()
+    "ok"
+
+fn main() !
+    # A short directory under the working one: a socket path must fit in 103 bytes on macOS, and the system temp
+    # directory there can be longer than that (std.net.109).
+    dir := "ail-unix-{proc.pid()}"
+    fs.make_dir(dir)?
+    path := "{dir}/s.sock"
+    l := net.listen_unix(path)?
+    print(l.addr() == "unix:{path}")
+    t := spawn echo(l)
+    c := net.connect_unix(path)?
+    print(c.peer() == "unix:{path}")
+    c.write("hello\n")?
+    print(c.read_line()?)
+    c.close()
+    peer := t.wait()?
+    print("accepted peer [{peer}]")
+    l.close()
+    # The file stays after close; a new listener replaces the stale socket.
+    print(fs.exists(path))
+    l2 := net.listen_unix(path)?
+    c2 := net.connect_unix_within(path, 2000)?
+    s2 := l2.accept()?
+    c2.write_bytes(b"xy")?
+    print(s2.read_bytes(8)?.len())
+    c2.close()
+    s2.close()
+    # A second listener on a live socket fails.
+    print("busy {listen_kind(path)}")
+    l2.close()
+    # A regular file is never replaced.
+    other := "{dir}/plain"
+    fs.write_text(other, "x")?
+    print("plain {listen_kind(other)}")
+    # No socket at the path.
+    print("missing {connect_kind("{dir}/none.sock")}")
+    long := "{dir}/{"a".repeat(120)}"
+    print("long {connect_kind(long)}")
+    fs.remove(path)?
+    fs.remove(other)?
+    fs.remove(dir)?

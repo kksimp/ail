@@ -47,3 +47,16 @@ Native: `rt.task_try` and `rt.group_wait` no longer take whether the task has er
 and `rt.report_trapped` are gone. `t.wait()?` lowers as `t.wait() else` followed by `?`. A program that relied on a
 fallible task's trap ending it now gets `Trapped` where it handles the task's errors; one that passes them on with
 `?` to `main` ends as before. Test: `tests/cases/conc_trap_fallible.ail`.
+
+## Amendment 2026-12-04: the stack check of a Windows task
+
+On Windows a stack overflow in a task ended the process (0xC0000005): worker threads get stacks of the system's
+making, anywhere in memory, so the one stack limit the generated code compares against (`STACK_LIMIT`) was cleared
+when the pool started, and only the guard page was left. Now x86-64 Windows code checks every call site that has a
+stack check against the calling thread's own stack: the TEB's `DeallocationStack` (`gs:[0x1478]`) plus 512 KiB, the
+main thread's limit before (half its 1 MiB stack). Below it is `err.trap.1`, which a task's waiter gets as `Trapped`.
+The cost is one load and one add per checked call on Windows only. `task.stack_left()` uses the same limit, and worker
+threads now reserve their 8 MiB (`STACK_SIZE_PARAM_IS_A_RESERVATION`) instead of committing it. arm64 Windows
+(experimental) is unchanged. Rejected: a vectored handler for `STATUS_STACK_OVERFLOW` (it runs on the exhausted
+stack, and the guard must be reset with `_resetstkoflw` before the thread can trap again), and a stack region of the
+runtime's own for Windows workers (`CreateThread` takes no stack address).
