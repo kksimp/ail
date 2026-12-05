@@ -19,7 +19,7 @@ fixrun  18 items
 fmt  72 items
 help  14 items
 load  186 items
-mir  1464 items
+mir  1470 items
 msl  55 items
 obj  69 items
 pkg  58 items
