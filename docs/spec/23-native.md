@@ -1597,7 +1597,10 @@ fn main()
 **native.stack.2** — A function whose every result is an object it built
 itself, and that is not used as a function value, may build the result in an
 object its caller provides; each direct caller provides one in its frame when
-it only reads the result or lends it to a call, else on the heap. *(ADR 0923)*
+it only reads the result or lends it to a call, else on the heap. A result
+picked where paths join (`mut c := ...; if ... c = ...; c`) qualifies when
+every field of each joined object is an `int`, `float` or `bool`: the object
+is copied into the caller's object as its path reaches the join. *(ADR 0923)*
 
 ```ail rules=native.stack.2
 struct P
