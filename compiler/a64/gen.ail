@@ -859,7 +859,9 @@ fn Gen.test_mask(mut self, bt mir.Inst)
 
 ## Jump to `yes` when `r` is non-zero (`nz`) or zero, else to `no`, with
 ## `cbnz` or `cbz`, falling through where the next block allows.
-fn Gen.branch_reg(mut self, nz bool, r int, yes int, no int)
+fn Gen.branch_reg(mut self, nz bool, r int, yes0 int, no0 int)
+    yes := self.through(yes0)
+    no := self.through(no0)
     if yes == self.next_block
         if nz
             self.a.cbz(r, self.blabels[no])
@@ -875,13 +877,40 @@ fn Gen.branch_reg(mut self, nz bool, r int, yes int, no int)
 
 ## Jump to `yes` when `cc` holds, else to `no`, falling through where the
 ## next block allows.
-fn Gen.branch_to(mut self, cc int, yes int, no int)
+fn Gen.branch_to(mut self, cc int, yes0 int, no0 int)
+    yes := self.through(yes0)
+    no := self.through(no0)
     if yes == self.next_block
         self.a.b_cond(invert(cc), self.blabels[no])
     else
         self.a.b_cond(cc, self.blabels[yes])
         if no != self.next_block
             self.a.b(self.blabels[no])
+
+## The block a jump to `b` can go to instead: past blocks that are empty and
+## only jump on with nothing to move (a loop exit whose hole loads went away,
+## an edge split for a phi the allocator coalesced), at most four of them
+## (a jump threaded at emission; no result changes).
+fn Gen.through(self, b int) int
+    mut at := b
+    for _ in 0..4
+        if at == self.wrap or at == 0 or at == self.next_block
+            return at
+        h := self.f.blocks[at]
+        if h.insts.len() > 0 or h.term.kind != "jump" or h.term.targets[0] == at
+            return at
+        for hl in self.holes
+            if hl.block == at
+                return at
+        to := h.term.targets[0]
+        ps := self.f.blocks[to].params
+        args := h.term.args[0]
+        for j in 0..ps.len()
+            l := self.loc[ps[j]]
+            if l != self.loc[args[j]] or l < 0
+                return at
+        at = to
+    at
 
 ## Whether block `to` is only a comparison and a branch: a jump to it is
 ## cheaper as the comparison and branch themselves, one instruction fewer
@@ -922,7 +951,7 @@ fn Gen.goto(mut self, to int, args List[int], inline bool)
             self.gen_inst(i)
         self.goto(h.term.targets[0], h.term.args[0], false)
     else
-        self.a.b(self.blabels[to])
+        self.a.b(self.blabels[self.through(to)])
 
 ## The most instructions a copied dispatch has (native.match.2).
 DISPATCH_MAX := 32
