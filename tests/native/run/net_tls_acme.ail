@@ -1,0 +1,151 @@
+# ACME TLS-ALPN-01 challenge certificates (std.net.100, RFC 8737): a pair
+# whose certificate carries the critical acmeIdentifier extension loads, and
+# it is never served to an ordinary handshake, even listed first; AIL's
+# client refuses a challenge certificate. (A handshake offering `acme-tls/1`
+# alone gets it: tools/native-tls/server-more-check.sh checks that with
+# OpenSSL.) Ports and the directory vary, so they are not printed.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+## Answers one line per connection with the name the client asked for, until
+## the listener closes.
+fn answer(l net.Listener)
+    while true
+        c := l.accept() else err
+            return
+        got := c.read_line() else err
+            c.close()
+            continue
+        line := got else "none"
+        c.write("{line} sni={c.server_name()} alpn={c.alpn()}\n") else err
+            c.close()
+            continue
+        c.close()
+
+## One TLS connection to the listener asking for `host`.
+fn ask(port int, host str) str
+    c := net.connect("127.0.0.1", port) else err
+        return "{host}: connect {err.kind}"
+    c.start_tls(host) else err
+        c.close()
+        return "{host}: {err.kind}: {err.message}"
+    c.write("hello {host}\n") else err
+        return "{host}: write {err.kind}"
+    got := c.read_line() else err
+        return "{host}: read {err.kind}"
+    c.close()
+    got else "{host}: none"
+
+fn main() !
+    args := env.args()
+    if args.len() >= 2 and args[0] == "client"
+        print(ask(args[1].to_int() else 0, "a.test"))
+        return
+    serve() else err
+        print("failed: {err}")
+        return err
+
+## The client side, in a child process that trusts the test CA.
+fn run_client(dir str, port str) !
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", port], opts)?
+    print(out.out.trim())
+    if out.status != 0
+        print("client exit {out.status}: {out.err.trim()}")
+
+fn serve() !
+    dir := fs.make_temp_dir("ail-acme-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    challenge := net.TlsCert(cert: acme_pem(), key: acme_key())
+    a := net.TlsCert(cert: a_pem(), key: a_key())
+    l := net.listen_tls_certs("127.0.0.1:0", [challenge, a], ["http/1.1"])?
+    t := spawn answer(l)
+    port := l.addr().split(":")[1]
+    print("-- challenge pair first, then a.test")
+    run_client(dir, port)?
+    # Only the challenge pair: an ordinary client gets it as the last resort
+    # and refuses it.
+    l.set_certs([challenge])?
+    print("-- challenge pair alone")
+    run_client(dir, port)?
+    l.close()
+    t.wait()?
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## A TLS-ALPN-01 challenge certificate for a.test (self-signed, valid to
+## 2126); never trusted outside this test.
+fn acme_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBvDCCAWOgAwIBAgIUf4kwsoj8jfpTSAIhQovu5xm1xmswCgYIKoZIzj0EAwIw",
+        "DzENMAsGA1UEAwwEYWNtZTAgFw0yNjEyMDQwNzAxMTFaGA8yMTI2MTExMDA3MDEx",
+        "MVowDzENMAsGA1UEAwwEYWNtZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABAkU",
+        "jNVf+F37uWEM/1Wvy+eaD6z0Vm07EVk2zT2aLqWZrVgg/hJxieGLiPZQFR54dlcW",
+        "zGt1+FnGT2DzAdW7eA2jgZowgZcwHQYDVR0OBBYEFK3EZmeGFrBrBcegeSRN/vvB",
+        "ACFBMB8GA1UdIwQYMBaAFK3EZmeGFrBrBcegeSRN/vvBACFBMA8GA1UdEwEB/wQF",
+        "MAMBAf8wEQYDVR0RBAowCIIGYS50ZXN0MDEGCCsGAQUFBwEfAQH/BCIEIAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHMAoGCCqGSM49BAMCA0cAMEQCICgp",
+        "6uq8/WrX5CWh1XKN3E4zhUhg/qHttwgR1LQSJxNpAiBOEXKOcQq7N2DVByzB6Mzg",
+        "w9Gni/98J3elklCeWCyywQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn acme_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvSEfUaL8phriFDaR",
+        "e5ciq39CXs+GQUSi131b2pAjhMOhRANCAAQJFIzVX/hd+7lhDP9Vr8vnmg+s9FZt",
+        "OxFZNs09mi6lma1YIP4ScYnhi4j2UBUeeHZXFsxrdfhZxk9g8wHVu3gN",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")
+
+## The SNI test's CA and a.test pair (tests/native/run/net_tls_sni.ail).
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

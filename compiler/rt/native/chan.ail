@@ -264,7 +264,8 @@ fn prog_wait(a int, v int, what str, report bool) bool
     atomic_add(global(BLOCKED_N), 1)
     mut dead := false
     if worker_index() >= 0
-        futex_wait(a, v)
+        # A task may park instead (conc.task.12, park.ail).
+        park_futex(a, v)
     else
         mut idle := 0
         # A deadlock needs every task blocked; while one still runs (or reads a
@@ -457,7 +458,7 @@ fn chan_recv_for(ch int, ms int) int
             k := worker_index()
             if k >= 0
                 wait_enter()
-            futex_wait_timed(w, 0, left)
+            park_futex_for(w, 0, left)
             if k >= 0
                 wait_leave()
             task_block_on(0)

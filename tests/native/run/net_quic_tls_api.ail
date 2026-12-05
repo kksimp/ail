@@ -1,0 +1,63 @@
+# `net.quic_tls` (std.net.105-107) from AIL: what a fresh handshake reports,
+# the refusals at the call, and a handshake failing on bad input. A whole
+# handshake needs a QUIC client: tools/native-tls/quic-check.sh runs it
+# against aioquic.
+use std.net
+
+fn main() !
+    certs := [net.TlsCert(cert: a_pem(), key: a_key())]
+    l := net.listen_tls_certs("127.0.0.1:0", certs, ["http/1.1"])?
+    q := net.quic_tls(l, ["h3"], b"\x01\x02")?
+    print("fresh: done={q.done()} suite=\"{q.suite()}\" alert={q.alert()} take={q.take(0).len()} secret={q.secret(2, true).len()}")
+    # CRYPTO data at the Handshake level before any ClientHello.
+    q.feed(2, b"\x14\x00\x00\x00") else err
+        print("{err.kind}: {err.message}")
+    print("alert {q.alert()}")
+    q.feed(0, b"\x01") else err
+        print("again: {err.message}")
+    q.close()
+    # A ClientHello that isn't one.
+    q2 := net.quic_tls(l, ["h3"], b"")?
+    q2.feed(0, b"\x02\x00\x00\x02\x03\x03") else err
+        print("{err.kind}: alert {q2.alert()}")
+    q2.close()
+    if _ := net.quic_tls(l, [], b"")
+        print("no protocols: accepted")
+    else err
+        print("{err.kind}: {err.message}")
+    plain := net.listen("127.0.0.1:0")?
+    if _ := net.quic_tls(plain, ["h3"], b"")
+        print("plain listener: accepted")
+    else err
+        print("plain listener: {err.kind}: {err.message}")
+    plain.close()
+    l.close()
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

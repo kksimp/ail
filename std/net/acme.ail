@@ -1,0 +1,1257 @@
+## std.net.acme (spec acme.1-14, ADR 1539): an ACME client (RFC 8555) that
+## gets certificates from Let's Encrypt, ZeroSSL or any ACME server, with
+## renewal information (RFC 9773), the HTTP-01, DNS-01 and TLS-ALPN-01
+## challenges (RFC 8737), and the certificate request, key and certificate
+## formats they need. UNAUDITED: the signing and parsing code is in-house and
+## has had no outside review.
+##
+##     key := acme.new_key()
+##     mut c := acme.connect(acme.LETS_ENCRYPT_STAGING, key, acme.options())?
+##     c.register(["mailto:ops@example.com"], true)?
+##     got := c.obtain(["example.com"], solver)?
+##     fs.write_text("example.com.pem", got.chain)?
+##
+## The caller answers the challenges (serves the HTTP-01 file, sets the DNS
+## TXT record, or serves the TLS-ALPN-01 certificate) through a `Solver`, and
+## keeps the keys and certificates: the module stores nothing.
+use std.net
+use std.hash
+use std.crypto
+use std.time
+
+## Let's Encrypt's production directory. Real certificates, strict rate limits.
+pub LETS_ENCRYPT := "https://acme-v02.api.letsencrypt.org/directory"
+## Let's Encrypt's staging directory: untrusted certificates, generous limits. Test here first.
+pub LETS_ENCRYPT_STAGING := "https://acme-staging-v02.api.letsencrypt.org/directory"
+## ZeroSSL's directory. It needs external account binding (`register_eab`).
+pub ZEROSSL := "https://acme.zerossl.com/v2/DV90"
+
+## The ALPN protocol name of the TLS-ALPN-01 challenge (RFC 8737 section 6.2).
+pub ALPN_PROTOCOL := "acme-tls/1"
+
+## Why a call failed (acme.14).
+pub enum AcmeKind
+    ## An argument the module refuses before sending: no names, a bad key, a bad PEM block.
+    BadArgument
+    ## The request could not be sent or the answer not read.
+    Net
+    ## The server's answer is not what RFC 8555 says it should be.
+    Protocol
+    ## The server rejected the nonce three times in a row.
+    BadNonce
+    ## The server's rate limit was hit; `retry_after` says when to try again.
+    RateLimited
+    ## The account key or account is not accepted (`unauthorized`, `accountDoesNotExist`).
+    Unauthorized
+    ## Any other problem document from the server; `problem` holds its type.
+    Rejected
+    ## A challenge, authorization or order became `invalid`.
+    Invalid
+    ## An authorization or order did not settle before `Options.wait_ms`.
+    Timeout
+    ## The solver could not set up a challenge answer.
+    Solver
+    ## A certificate that could not be read.
+    BadCert
+
+## A failure (acme.14). `problem` is the RFC 8555 error type such as
+## `urn:ietf:params:acme:error:rateLimited` ("" when there was none), `status`
+## the HTTP status (0 when no answer came), `retry_after` seconds to wait (0:
+## the server gave none).
+pub error struct AcmeError "{self.message}"
+    pub kind AcmeKind
+    pub problem str
+    pub status int
+    pub retry_after int
+    pub message str
+
+## The state of an order, authorization or challenge (RFC 8555 section 7.1.6).
+pub enum Status
+    Pending
+    Ready
+    Processing
+    Valid
+    Invalid
+    Deactivated
+    Expired
+    Revoked
+
+## The URLs a directory lists (acme.2). `renewal_info` is "" when the server
+## has no ARI (RFC 9773); `terms` is the terms-of-service URL, "" when none.
+pub struct Directory
+    pub new_nonce str
+    pub new_account str
+    pub new_order str
+    pub revoke_cert str
+    pub key_change str
+    pub renewal_info str
+    pub terms str
+    pub eab_required bool
+    pub profiles List[str]
+
+## How a client waits and talks (acme.3).
+pub struct Options
+    ## Each HTTP request's timeout.
+    pub timeout_ms int
+    ## How long `wait_authorization` and `wait_order` poll before `Timeout`.
+    pub wait_ms int
+    ## The poll interval when the server sends no `Retry-After`.
+    pub poll_ms int
+    ## The certificate profile to ask for in a new order ("" for the server's default).
+    pub profile str
+
+## A session with one ACME server under one account key (acme.2).
+pub struct Client
+    pub directory Directory
+    ## The account URL (the JWS `kid`); "" until `register` or `find_account`.
+    pub account str
+    pub options Options
+    key bytes
+    thumb str
+    nonce str
+
+## One challenge of an authorization (RFC 8555 section 8).
+pub struct Challenge
+    ## `http-01`, `dns-01`, `tls-alpn-01` or another type the server offers.
+    pub kind str
+    pub url str
+    pub token str
+    pub status Status
+    ## The problem detail when the challenge failed, else "".
+    pub error str
+
+## What the server needs proved for one identifier (RFC 8555 section 7.1.4).
+pub struct Authorization
+    pub url str
+    ## The DNS name or IP address, without any `*.` prefix.
+    pub identifier str
+    pub status Status
+    pub wildcard bool
+    pub challenges List[Challenge]
+
+## A certificate order (RFC 8555 section 7.1.3).
+pub struct Order
+    pub url str
+    pub status Status
+    pub identifiers List[str]
+    pub authorizations List[str]
+    pub finalize str
+    ## The certificate URL once the order is `valid`, else "".
+    pub certificate str
+    ## The problem detail when the order failed, else "".
+    pub error str
+
+## What a solver must put in place for one challenge (acme.8).
+pub struct Pending
+    ## The identifier being proved, without any `*.` prefix.
+    pub domain str
+    pub kind str
+    pub token str
+    ## `TOKEN.THUMBPRINT` (RFC 8555 section 8.1).
+    pub key_authorization str
+    ## HTTP-01: serve `key_authorization` as `text/plain` at this path on port 80.
+    pub http_path str
+    ## DNS-01: set a TXT record named `dns_name` to `dns_value`.
+    pub dns_name str
+    pub dns_value str
+    ## TLS-ALPN-01: on port 443, for `domain` with ALPN `acme-tls/1`, serve this
+    ## self-signed certificate (DER) and its key (`key_pem` of `alpn_key`).
+    pub alpn_cert bytes
+    pub alpn_key bytes
+
+## How `obtain` answers challenges (acme.9). `present` puts the answer in
+## place and fails with `Fail(msg: ...)` when it can't; `cleanup` takes it away and is
+## called for every `present` that was called, whatever happened after.
+pub struct Solver
+    pub kind str
+    pub present fn(Pending) ! Fail
+    pub cleanup fn(Pending)
+
+## A certificate that `obtain` got (acme.9). `chain` is PEM, the leaf first;
+## `key` is the certificate's P-256 secret key (`key_pem` writes it out).
+pub struct Issued
+    pub chain str
+    pub key bytes
+    pub info CertInfo
+    pub order Order
+
+## What `cert_info` reads from a certificate (acme.12). Times are Unix seconds.
+pub struct CertInfo
+    pub not_before int
+    pub not_after int
+    ## The subjectAltName DNS names and IPv4 addresses.
+    pub names List[str]
+    ## The serial number's DER content bytes.
+    pub serial bytes
+    ## The authority key identifier, empty when the certificate has none.
+    pub issuer_key_id bytes
+    ## The whole certificate, DER.
+    pub der bytes
+
+## A renewal window from the server (RFC 9773), in Unix seconds (acme.13).
+pub struct Window
+    pub start int
+    pub end int
+    ## The server's explanation URL, "" when none.
+    pub explanation str
+    ## Seconds until the client should ask again (from `Retry-After`; 21600 by default).
+    pub retry_after int
+
+## acme.3: the defaults: 30-second requests, two minutes of polling at
+## two-second intervals, the server's default profile.
+pub fn options() Options
+    Options(timeout_ms: 30000, wait_ms: 120000, poll_ms: 2000, profile: "")
+
+## acme.4: a new P-256 account or certificate key (32 secret bytes).
+pub fn new_key() bytes
+    crypto.p256_secret()
+
+fn fail(kind AcmeKind, message str) AcmeError
+    AcmeError(kind: kind, problem: "", status: 0, retry_after: 0, message: message)
+
+fn from_net(err net.NetError) AcmeError
+    fail(AcmeKind.Net, "{err.kind}: {err.message}")
+
+# ---- base64url and JSON text ----
+
+## base64url without padding (RFC 8555 section 6.1, RFC 7515 section 2).
+pub fn b64u(b bytes) str
+    b.base64().replace("+", "-").replace("/", "_").replace("=", "")
+
+fn b64u_decode(s str) bytes?
+    plain := s.trim().replace("-", "+").replace("_", "/")
+    r := plain.len() % 4
+    if r == 1
+        return none
+    padded := if r == 2 then "{plain}==" elif r == 3 then "{plain}=" else plain
+    bytes.from_base64(padded)
+
+fn q(s str) str
+    Json.Str(s).to_text()
+
+# ---- keys and JWS (RFC 7515, RFC 7638) ----
+
+fn check_key(key bytes) ! AcmeError
+    if key.len() != 32
+        return fail(AcmeKind.BadArgument, "a P-256 key is 32 bytes, not {key.len()}")
+    if key == bytes.from_list([0.to_u8() for _ in 0..32])
+        return fail(AcmeKind.BadArgument, "the P-256 key is all zeros")
+
+## The key's JWK with members in the order RFC 7638 hashes them.
+fn jwk(key bytes) str
+    p := crypto.p256_public(key)
+    x := b64u(p[1..33])
+    y := b64u(p[33..65])
+    "\{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}"
+
+## acme.4: the JWK thumbprint of `key`'s public key (RFC 7638), base64url.
+pub fn thumbprint(key bytes) str
+    b64u(hash.sha256_bytes(jwk(key)))
+
+fn jws(key bytes, protected str, payload str) str
+    p := b64u(protected.to_bytes())
+    body := b64u(payload.to_bytes())
+    sig := crypto.ecdsa_p256_sign(key, "{p}.{body}".to_bytes())
+    "\{\"protected\":{q(p)},\"payload\":{q(body)},\"signature\":{q(b64u(sig))}}"
+
+# ---- the directory and requests ----
+
+## acme.2: a client for the directory at `url` with the account key `key`
+## (from `new_key` or `key_from_pem`). Reads the directory and nothing else.
+pub fn connect(url str, key bytes, o Options) Client ! AcmeError
+    check_key(key)?
+    mut ro := net.options()
+    ro.timeout_ms = o.timeout_ms
+    r := net.request("GET", url, ro) else err
+        return from_net(err)
+    if r.status != 200
+        return fail(AcmeKind.Protocol, "the directory {url} answered {r.status}")
+    d := parse_json(r.body) else return fail(
+        AcmeKind.Protocol,
+        "the directory at {url} is not JSON",
+    )
+    meta := d.get("meta") else Json.Obj([])
+    mut profiles := List[str]()
+    if pj := meta.get("profiles")
+        if members := pj.as_obj()
+            for m in members
+                profiles.push(m.key)
+    dir := Directory(
+        new_nonce: d.str("newNonce") else "",
+        new_account: d.str("newAccount") else "",
+        new_order: d.str("newOrder") else "",
+        revoke_cert: d.str("revokeCert") else "",
+        key_change: d.str("keyChange") else "",
+        renewal_info: d.str("renewalInfo") else "",
+        terms: meta.str("termsOfService") else "",
+        eab_required: meta.bool("externalAccountRequired") else false,
+        profiles: profiles,
+    )
+    if dir.new_nonce == "" or dir.new_account == "" or dir.new_order == ""
+        return fail(
+            AcmeKind.Protocol,
+            "the directory at {url} lacks newNonce, newAccount or newOrder",
+        )
+    Client(directory: dir, account: "", options: o, key: key, thumb: thumbprint(key), nonce: "")
+
+## A response that passed: its status, headers and body.
+struct Reply
+    status int
+    headers Map[str, str]
+    body str
+
+fn retry_seconds(h Map[str, str]) int
+    v := h.get("retry-after") else return 0
+    v.trim().to_int() else 0
+
+fn Client.fresh_nonce(mut self) ! AcmeError
+    mut ro := net.options()
+    ro.timeout_ms = self.options.timeout_ms
+    r := net.request("HEAD", self.directory.new_nonce, ro) else err
+        return from_net(err)
+    self.nonce = r.headers.get("replay-nonce") else return fail(
+        AcmeKind.Protocol,
+        "newNonce answered {r.status} with no Replay-Nonce",
+    )
+
+fn problem(status int, h Map[str, str], body str) AcmeError
+    j := parse_json(body) else Json.Obj([])
+    kind := j.str("type") else ""
+    detail := j.str("detail") else body.trim()
+    mut k := AcmeKind.Rejected
+    short := kind.strip_prefix("urn:ietf:params:acme:error:") else kind
+    if short == "badNonce"
+        k = AcmeKind.BadNonce
+    elif short == "rateLimited"
+        k = AcmeKind.RateLimited
+    elif short == "unauthorized" or short == "accountDoesNotExist"
+        k = AcmeKind.Unauthorized
+    msg := if detail
+        == "" then "the server answered {status} ({kind})" else "{detail} ({status} {short})"
+    AcmeError(kind: k, problem: kind, status: status, retry_after: retry_seconds(h), message: msg)
+
+## A signed POST (RFC 8555 section 6.2). `payload` is JSON text, or "" for
+## POST-as-GET. A `badNonce` answer is retried with the new nonce, three times.
+fn Client.post(mut self, url str, payload str, accept str) Reply ! AcmeError
+    mut tries := 0
+    while true
+        if self.nonce == ""
+            self.fresh_nonce()?
+        who := if self.account == "" then "\"jwk\":{jwk(self.key)}" else "\"kid\":{q(self.account)}"
+        protected := "\{\"alg\":\"ES256\",{who},\"nonce\":{q(self.nonce)},\"url\":{q(url)}}"
+        self.nonce = ""
+        mut ro := net.options()
+        ro.timeout_ms = self.options.timeout_ms
+        ro.max_redirects = 0
+        ro.headers = {"content-type": "application/jose+json"}
+        if accept != ""
+            ro.headers["accept"] = accept
+        ro.body = jws(self.key, protected, payload)
+        r := net.request("POST", url, ro) else err
+            return from_net(err)
+        if n := r.headers.get("replay-nonce")
+            self.nonce = n
+        if r.status >= 400
+            p := problem(r.status, r.headers, r.body)
+            if p.kind == AcmeKind.BadNonce and tries < 3
+                tries += 1
+                continue
+            return p
+        return Reply(status: r.status, headers: r.headers, body: r.body)
+    unreachable("the loop returns")
+
+fn body_json(r Reply, what str) Json ! AcmeError
+    parse_json(r.body) else return fail(AcmeKind.Protocol, "the {what} is not JSON")
+
+# ---- accounts (RFC 8555 section 7.3) ----
+
+fn contacts_json(contacts List[str]) str
+    "[{[q(c) for c in contacts].join(",")}]"
+
+## acme.5: creates the account for this key, or finds the one it already
+## has, and sets `account`. `agree` says the terms of service are accepted.
+pub fn Client.register(mut self, contacts List[str], agree bool) str ! AcmeError
+    payload := "\{\"termsOfServiceAgreed\":{agree},\"contact\":{contacts_json(contacts)}}"
+    self.account_post(payload)
+
+## acme.5: `register` with external account binding (RFC 8555 section
+## 7.3.4), which ZeroSSL and some private CAs need. `kid` and `hmac_key`
+## (base64url) come from the CA's dashboard.
+pub fn Client.register_eab(
+    mut self,
+    contacts List[str],
+    agree bool,
+    kid str,
+    hmac_key str,
+) str ! AcmeError
+    mac := b64u_decode(hmac_key) else return fail(
+        AcmeKind.BadArgument,
+        "the EAB HMAC key is not base64url",
+    )
+    if mac.len() == 0 or kid == ""
+        return fail(AcmeKind.BadArgument, "external account binding needs a key id and an HMAC key")
+    protected := b64u("\{\"alg\":\"HS256\",\"kid\":{q(kid)},\"url\":{q(self.directory.new_account)}}".to_bytes())
+    payload := b64u(jwk(self.key).to_bytes())
+    sig := hash.hmac_sha256_bytes(mac, "{protected}.{payload}")
+    eab := "\{\"protected\":{q(protected)},\"payload\":{q(payload)},\"signature\":{q(b64u(sig))}}"
+    body := "\{\"termsOfServiceAgreed\":{agree},\"contact\":{contacts_json(contacts)},\"externalAccountBinding\":{eab}}"
+    self.account_post(body)
+
+## acme.5: finds the account of this key without creating one; fails with
+## `Unauthorized` when there is none.
+pub fn Client.find_account(mut self) str ! AcmeError
+    self.account_post("\{\"onlyReturnExisting\":true}")
+
+fn Client.account_post(mut self, payload str) str ! AcmeError
+    self.account = ""
+    r := self.post(self.directory.new_account, payload, "")?
+    url := r.headers.get("location") else return fail(
+        AcmeKind.Protocol,
+        "newAccount answered with no Location",
+    )
+    self.account = url
+    url
+
+## acme.5: replaces the account's contacts.
+pub fn Client.update_contacts(mut self, contacts List[str]) ! AcmeError
+    self.need_account()?
+    _ := self.post(self.account, "\{\"contact\":{contacts_json(contacts)}}", "")?
+
+fn Client.need_account(self) ! AcmeError
+    if self.account == ""
+        return fail(AcmeKind.BadArgument, "no account: call register or find_account first")
+
+# ---- orders, authorizations and challenges (RFC 8555 section 7.4, 7.5) ----
+
+fn status_of(text str) Status ! AcmeError
+    match text
+        "pending" => Status.Pending
+        "ready" => Status.Ready
+        "processing" => Status.Processing
+        "valid" => Status.Valid
+        "invalid" => Status.Invalid
+        "deactivated" => Status.Deactivated
+        "expired" => Status.Expired
+        "revoked" => Status.Revoked
+        _ => fail(AcmeKind.Protocol, "unknown status \"{text}\"")
+
+fn error_detail(j Json) str
+    e := j.get("error") else return ""
+    d := e.str("detail") else ""
+    t := e.str("type") else ""
+    if d == "" then t else d
+
+fn order_of(url str, j Json) Order ! AcmeError
+    mut ids := List[str]()
+    for i in j.arr("identifiers") else []
+        ids.push(i.str("value") else "")
+    mut auths := List[str]()
+    for a in j.arr("authorizations") else []
+        auths.push(a.as_str() else "")
+    Order(
+        url: url,
+        status: status_of(j.str("status") else "")?,
+        identifiers: ids,
+        authorizations: auths,
+        finalize: j.str("finalize") else "",
+        certificate: j.str("certificate") else "",
+        error: error_detail(j),
+    )
+
+## True when `name` is a dotted IPv4 address.
+fn is_ipv4(name str) bool
+    parts := name.split(".")
+    if parts.len() != 4
+        return false
+    for p in parts
+        if p.len() == 0 or p.len() > 3
+            return false
+        n := p.to_int() else return false
+        if n > 255 or "{n}" != p
+            return false
+    true
+
+fn check_names(names List[str]) ! AcmeError
+    if names.len() == 0
+        return fail(AcmeKind.BadArgument, "a certificate needs at least one name")
+    for n in names
+        if n == "" or n.contains(" ") or n.contains("/") or n.contains(":")
+            return fail(AcmeKind.BadArgument, "\"{n}\" is not a DNS name or IPv4 address")
+
+fn identifiers_json(names List[str]) str
+    mut out := List[str]()
+    for n in names
+        kind := if is_ipv4(n) then "ip" else "dns"
+        out.push("\{\"type\":\"{kind}\",\"value\":{q(n.to_lower())}}")
+    "[{out.join(",")}]"
+
+## acme.6: a new order for `names` (DNS names, `*.` wildcards, IPv4
+## addresses). `replaces` is the ARI certificate id of the certificate this
+## one renews (`cert_id`), or "" (RFC 9773 section 5).
+pub fn Client.new_order(mut self, names List[str], replaces str) Order ! AcmeError
+    self.need_account()?
+    check_names(names)?
+    mut payload := "\{\"identifiers\":{identifiers_json(names)}"
+    if self.options.profile != ""
+        payload = "{payload},\"profile\":{q(self.options.profile)}"
+    if replaces != ""
+        payload = "{payload},\"replaces\":{q(replaces)}"
+    r := self.post(self.directory.new_order, "{payload}}", "")?
+    url := r.headers.get("location") else return fail(
+        AcmeKind.Protocol,
+        "newOrder answered with no Location",
+    )
+    order_of(url, body_json(r, "order")?)
+
+## acme.6: the order at `url`, as it is now.
+pub fn Client.order(mut self, url str) Order ! AcmeError
+    r := self.post(url, "", "")?
+    order_of(url, body_json(r, "order")?)
+
+## acme.7: the authorization at `url`, as it is now.
+pub fn Client.authorization(mut self, url str) Authorization ! AcmeError
+    r := self.post(url, "", "")?
+    self.authorization_from(url, r)
+
+## acme.7: tells the server the challenge is ready to be checked.
+pub fn Client.respond(mut self, ch Challenge) ! AcmeError
+    _ := self.post(ch.url, "\{}", "")?
+
+## acme.7: gives up the authorization (RFC 8555 section 7.5.2).
+pub fn Client.deactivate(mut self, url str) ! AcmeError
+    _ := self.post(url, "\{\"status\":\"deactivated\"}", "")?
+
+fn Client.pause(self, h Map[str, str])
+    s := retry_seconds(h)
+    ms := if s > 0 then (if s > 60 then 60000 else s * 1000) else self.options.poll_ms
+    time.sleep_ms(ms)
+
+## acme.7: polls the authorization until it is `valid` (returned) or
+## `invalid` (`Invalid`, with the failed challenge's detail), at most
+## `Options.wait_ms`.
+pub fn Client.wait_authorization(mut self, url str) Authorization ! AcmeError
+    start := time.now_ms()
+    while true
+        r := self.post(url, "", "")?
+        a := self.authorization_from(url, r)?
+        if a.status == Status.Valid
+            return a
+        if a.status != Status.Pending
+            mut why := ""
+            for c in a.challenges
+                if c.error != ""
+                    why = c.error
+            return AcmeError(
+                kind: AcmeKind.Invalid,
+                problem: "",
+                status: 0,
+                retry_after: 0,
+                message: "the authorization for {a.identifier} is {a.status.name().to_lower()}: {why}",
+            )
+        if time.now_ms() - start > self.options.wait_ms
+            return fail(AcmeKind.Timeout, "the authorization for {a.identifier} is still pending")
+        self.pause(r.headers)
+    unreachable("the loop returns")
+
+fn Client.authorization_from(self, url str, r Reply) Authorization ! AcmeError
+    j := body_json(r, "authorization")?
+    mut chs := List[Challenge]()
+    for c in j.arr("challenges") else []
+        chs.push(Challenge(
+            kind: c.str("type") else "",
+            url: c.str("url") else "",
+            token: c.str("token") else "",
+            status: status_of(c.str("status") else "")?,
+            error: error_detail(c),
+        ))
+    ident := j.get("identifier") else Json.Obj([])
+    Authorization(
+        url: url,
+        identifier: ident.str("value") else "",
+        status: status_of(j.str("status") else "")?,
+        wildcard: j.bool("wildcard") else false,
+        challenges: chs,
+    )
+
+## acme.8: what a solver must put in place to answer `ch` for `domain`.
+## TLS-ALPN-01 gets a fresh key and certificate; the others need no randomness.
+pub fn Client.pending(self, domain str, ch Challenge) Pending ! AcmeError
+    ka := "{ch.token}.{self.thumb}"
+    mut cert := b""
+    mut ckey := b""
+    if ch.kind == "tls-alpn-01"
+        ckey = new_key()
+        cert = alpn_certificate(domain, ka, ckey)?
+    Pending(
+        domain: domain,
+        kind: ch.kind,
+        token: ch.token,
+        key_authorization: ka,
+        http_path: "/.well-known/acme-challenge/{ch.token}",
+        dns_name: "_acme-challenge.{domain}",
+        dns_value: b64u(hash.sha256_bytes(ka)),
+        alpn_cert: cert,
+        alpn_key: ckey,
+    )
+
+## acme.10: sends the certificate request (DER, from `csr`) to finalize a
+## `ready` order and polls until it is `valid` (returned, with its
+## `certificate` URL) or `invalid`.
+pub fn Client.finalize(mut self, o Order, csr_der bytes) Order ! AcmeError
+    r := self.post(o.finalize, "\{\"csr\":{q(b64u(csr_der))}}", "")?
+    got := order_of(o.url, body_json(r, "order")?)?
+    if got.status == Status.Valid
+        return got
+    self.wait_order(o.url)
+
+## acme.10: polls the order until it is `valid` (returned) or `invalid`.
+pub fn Client.wait_order(mut self, url str) Order ! AcmeError
+    start := time.now_ms()
+    while true
+        r := self.post(url, "", "")?
+        o := order_of(url, body_json(r, "order")?)?
+        if o.status == Status.Valid
+            return o
+        if o.status == Status.Invalid
+            or o.status == Status.Expired
+            or o.status == Status.Deactivated
+            return AcmeError(
+                kind: AcmeKind.Invalid,
+                problem: "",
+                status: 0,
+                retry_after: 0,
+                message: "the order is {o.status.name().to_lower()}: {o.error}",
+            )
+        if time.now_ms() - start > self.options.wait_ms
+            return fail(AcmeKind.Timeout, "the order is still {o.status.name().to_lower()}")
+        self.pause(r.headers)
+    unreachable("the loop returns")
+
+## acme.10: the certificate chain at `url` as PEM, the leaf first.
+pub fn Client.download(mut self, url str) str ! AcmeError
+    r := self.post(url, "", "application/pem-certificate-chain")?
+    if not r.body.contains("-----BEGIN CERTIFICATE-----")
+        return fail(AcmeKind.Protocol, "the certificate download is not PEM")
+    r.body
+
+## acme.11: revokes a certificate (DER) this account holds. `reason` is an
+## RFC 5280 reason code (0 unspecified, 1 key compromise, 4 superseded, 5
+## cessation of operation).
+pub fn Client.revoke(mut self, cert_der bytes, reason int) ! AcmeError
+    self.need_account()?
+    _ := self.post(
+        self.directory.revoke_cert,
+        "\{\"certificate\":{q(b64u(cert_der))},\"reason\":{reason}}",
+        "",
+    )?
+
+## acme.9: gets a certificate for `names` in one call: a new order, every
+## authorization answered through `solver` (whose `cleanup` always runs), a
+## fresh P-256 key, the request, the wait and the download. `replaces` is as
+## in `new_order`.
+pub fn Client.obtain(mut self, names List[str], solver Solver, replaces str) Issued ! AcmeError
+    mut o := self.new_order(names, replaces)?
+    for url in o.authorizations
+        a := self.authorization(url)?
+        if a.status == Status.Valid
+            continue
+        if a.status != Status.Pending
+            return fail(
+                AcmeKind.Invalid,
+                "the authorization for {a.identifier} is {a.status.name().to_lower()}",
+            )
+        ch := a.challenges.find(|c| c.kind == solver.kind) else return fail(
+            AcmeKind.Solver,
+            "the server offers no {solver.kind} challenge for {a.identifier}",
+        )
+        p := self.pending(a.identifier, ch)?
+        present := solver.present
+        cleanup := solver.cleanup
+        present(p) else err
+            cleanup(p)
+            return fail(AcmeKind.Solver, "{solver.kind} for {a.identifier}: {err}")
+        self.respond(ch) else err
+            cleanup(p)
+            return err
+        _ := self.wait_authorization(url) else err
+            cleanup(p)
+            return err
+        cleanup(p)
+    if o.status != Status.Ready
+        o = self.wait_ready(o.url)?
+    key := new_key()
+    req := csr(key, names)?
+    done := self.finalize(o, req)?
+    chain := self.download(done.certificate)?
+    info := cert_info(chain)?
+    Issued(chain: chain, key: key, info: info, order: done)
+
+fn Client.wait_ready(mut self, url str) Order ! AcmeError
+    start := time.now_ms()
+    while true
+        o := self.order(url)?
+        if o.status == Status.Ready or o.status == Status.Valid
+            return o
+        if o.status != Status.Pending
+            return fail(AcmeKind.Invalid, "the order is {o.status.name().to_lower()}: {o.error}")
+        if time.now_ms() - start > self.options.wait_ms
+            return fail(AcmeKind.Timeout, "the order did not become ready")
+        time.sleep_ms(self.options.poll_ms)
+    unreachable("the loop returns")
+
+# ---- renewal (RFC 9773) ----
+
+## acme.13: the ARI certificate id of a certificate: base64url of its
+## authority key identifier, a dot, base64url of its serial number.
+pub fn cert_id(info CertInfo) str ! AcmeError
+    if info.issuer_key_id.len() == 0
+        return fail(AcmeKind.BadCert, "the certificate has no authority key identifier")
+    "{b64u(info.issuer_key_id)}.{b64u(info.serial)}"
+
+## acme.13: the server's suggested renewal window for a certificate, or
+## `none` when the server has no renewal information.
+pub fn Client.renewal_window(self, info CertInfo) Window? ! AcmeError
+    if self.directory.renewal_info == ""
+        return none
+    id := cert_id(info)?
+    base := self.directory.renewal_info.strip_suffix("/") else self.directory.renewal_info
+    mut ro := net.options()
+    ro.timeout_ms = self.options.timeout_ms
+    r := net.request("GET", "{base}/{id}", ro) else err
+        return from_net(err)
+    if r.status != 200
+        return problem(r.status, r.headers, r.body)
+    j := parse_json(r.body) else return fail(
+        AcmeKind.Protocol,
+        "the renewal information is not JSON",
+    )
+    w := j.get("suggestedWindow") else return fail(
+        AcmeKind.Protocol,
+        "the renewal information has no window",
+    )
+    start := rfc3339(w.str("start") else "") else return fail(
+        AcmeKind.Protocol,
+        "a bad window start",
+    )
+    end := rfc3339(w.str("end") else "") else return fail(AcmeKind.Protocol, "a bad window end")
+    ra := retry_seconds(r.headers)
+    Window(
+        start: start,
+        end: end,
+        explanation: j.str("explanationURL") else "",
+        retry_after: if ra > 0 then ra else 21600,
+    )
+
+## acme.13: the Unix second at which a certificate should be renewed when
+## the server gives no window: when a third of its lifetime is left.
+pub fn renew_at(info CertInfo) int
+    info.not_after - (info.not_after - info.not_before) / 3
+
+## Unix seconds of an RFC 3339 time (`2026-01-02T03:04:05Z`, fractions and
+## offsets allowed).
+fn rfc3339(s str) int?
+    if s.len() < 20
+        return none
+    y := s.slice(0, 4).to_int()?
+    mo := s.slice(5, 7).to_int()?
+    d := s.slice(8, 10).to_int()?
+    h := s.slice(11, 13).to_int()?
+    mi := s.slice(14, 16).to_int()?
+    se := s.slice(17, 19).to_int()?
+    mut rest := s.slice(19)
+    if rest.starts_with(".")
+        mut i := 1
+        cs := rest.chars()
+        while i < cs.len() and cs[i].is_digit()
+            i += 1
+        rest = rest.slice(i)
+    mut off := 0
+    if rest == "Z" or rest == "z"
+        off = 0
+    elif rest.len() == 6
+        oh := rest.slice(1, 3).to_int()?
+        om := rest.slice(4, 6).to_int()?
+        off = oh * 3600 + om * 60
+        if rest.starts_with("-")
+            off = -off
+    else
+        return none
+    days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se - off
+
+fn days_from_civil(y0 int, m int, d int) int
+    y := if m <= 2 then y0 - 1 else y0
+    era := (if y >= 0 then y else y - 399) / 400
+    yoe := y - era * 400
+    mp := (m + 9) % 12
+    doy := (153 * mp + 2) / 5 + d - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+
+## (year, month, day) of a day count from 1970-01-01.
+fn civil_from_days(days int)(int, int, int)
+    z := days + 719468
+    era := (if z >= 0 then z else z - 146096) / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    d := doy - (153 * mp + 2) / 5 + 1
+    m := if mp < 10 then mp + 3 else mp - 9
+    y := yoe + era * 400 + (if m <= 2 then 1 else 0)
+    (y, m, d)
+
+# ---- DER (X.690) writing ----
+
+fn der_len(n int) bytes
+    mut out := List[u8]()
+    if n < 128
+        out.push(n.to_u8())
+    elif n < 256
+        out.push(0x81.to_u8())
+        out.push(n.to_u8())
+    elif n < 65536
+        out.push(0x82.to_u8())
+        out.push((n >> 8).to_u8())
+        out.push((n & 255).to_u8())
+    else
+        out.push(0x83.to_u8())
+        out.push((n >> 16).to_u8())
+        out.push(((n >> 8) & 255).to_u8())
+        out.push((n & 255).to_u8())
+    bytes.from_list(out)
+
+fn tlv(tag int, body bytes) bytes
+    bytes.from_list([tag.to_u8()]) + der_len(body.len()) + body
+
+fn cat(parts List[bytes]) bytes
+    mut out := List[u8]()
+    for p in parts
+        out.push_bytes(p)
+    bytes.from_list(out)
+
+fn der_seq(parts List[bytes]) bytes
+    tlv(0x30, cat(parts))
+
+fn der_set(parts List[bytes]) bytes
+    tlv(0x31, cat(parts))
+
+## An INTEGER from unsigned big-endian bytes.
+fn der_uint(b bytes) bytes
+    mut i := 0
+    while i < b.len() - 1 and b[i] == 0.to_u8()
+        i += 1
+    v := b[i..]
+    if v[0] >= 0x80.to_u8()
+        return tlv(0x02, bytes.from_list([0.to_u8()]) + v)
+    tlv(0x02, v)
+
+fn der_small(n int) bytes
+    tlv(0x02, bytes.from_list([n.to_u8()]))
+
+fn der_oid(dotted str) bytes
+    parts := [p.to_int() else 0 for p in dotted.split(".")]
+    mut out := List[u8]()
+    out.push((parts[0] * 40 + parts[1]).to_u8())
+    for v in parts[2..]
+        mut stack := List[u8]()
+        mut x := v
+        stack.push((x & 127).to_u8())
+        x = x >> 7
+        while x > 0
+            stack.push(((x & 127) | 128).to_u8())
+            x = x >> 7
+        stack.reverse()
+        out.extend(stack)
+    tlv(0x06, bytes.from_list(out))
+
+fn der_bits(b bytes) bytes
+    tlv(0x03, bytes.from_list([0.to_u8()]) + b)
+
+fn der_utf8(s str) bytes
+    tlv(0x0C, s.to_bytes())
+
+fn der_octets(b bytes) bytes
+    tlv(0x04, b)
+
+OID_EC_KEY := "1.2.840.10045.2.1"
+OID_P256 := "1.2.840.10045.3.1.7"
+OID_ECDSA_SHA256 := "1.2.840.10045.4.3.2"
+OID_CN := "2.5.4.3"
+OID_SAN := "2.5.29.17"
+OID_EXT_REQUEST := "1.2.840.113549.1.9.14"
+OID_ACME_ID := "1.3.6.1.5.5.7.1.31"
+OID_BASIC := "2.5.29.19"
+OID_KEY_USAGE := "2.5.29.15"
+OID_EXT_KEY_USAGE := "2.5.29.37"
+OID_SERVER_AUTH := "1.3.6.1.5.5.7.3.1"
+OID_SKI := "2.5.29.14"
+OID_AKI := "2.5.29.35"
+
+fn spki(key bytes) bytes
+    der_seq([der_seq([der_oid(OID_EC_KEY), der_oid(OID_P256)]), der_bits(crypto.p256_public(key))])
+
+fn name_cn(cn str) bytes
+    der_seq([der_set([der_seq([der_oid(OID_CN), der_utf8(cn)])])])
+
+fn ipv4_bytes(name str) bytes
+    bytes.from_list([(p.to_int() else 0).to_u8() for p in name.split(".")])
+
+fn san(names List[str]) bytes
+    mut gn := List[bytes]()
+    for n in names
+        if is_ipv4(n)
+            gn.push(tlv(0x87, ipv4_bytes(n)))
+        else
+            gn.push(tlv(0x82, n.to_lower().to_bytes()))
+    der_seq([der_oid(OID_SAN), der_octets(der_seq(gn))])
+
+## The signature of `tbs` as DER `SEQUENCE { r, s }`, in a BIT STRING.
+fn sign_der(key bytes, tbs bytes) bytes
+    rs := crypto.ecdsa_p256_sign(key, tbs)
+    der_bits(der_seq([der_uint(rs[0..32]), der_uint(rs[32..64])]))
+
+## acme.10: a PKCS #10 certificate request (RFC 2986), DER, for `names`
+## under the P-256 key `key`, signed with ECDSA SHA-256. The names go in
+## subjectAltName; the first is also the common name when it fits in 64 characters.
+pub fn csr(key bytes, names List[str]) bytes ! AcmeError
+    check_key(key)?
+    check_names(names)?
+    subject := if names[0].len() <= 64 then name_cn(names[0].to_lower()) else der_seq([])
+    ext_req := der_seq([der_oid(OID_EXT_REQUEST), der_set([der_seq([san(names)])])])
+    info := der_seq([der_small(0), subject, spki(key), tlv(0xA0, ext_req)])
+    der_seq([info, der_seq([der_oid(OID_ECDSA_SHA256)]), sign_der(key, info)])
+
+fn utc_time(secs int) bytes
+    y, m, d := civil_from_days(secs / 86400)
+    r := secs % 86400
+    yy := y % 100
+    text := "{yy:02}{m:02}{d:02}{r / 3600:02}{(r % 3600) / 60:02}{r % 60:02}Z"
+    tlv(0x17, text.to_bytes())
+
+## acme.8: the self-signed certificate (DER) that answers TLS-ALPN-01 for
+## `domain` (RFC 8737 section 3): subjectAltName `domain` and the critical
+## acmeIdentifier extension holding SHA-256 of the key authorization. Valid
+## from a day ago to a week ahead.
+pub fn alpn_certificate(domain str, key_authorization str, key bytes) bytes ! AcmeError
+    check_key(key)?
+    check_names([domain])?
+    now := time.now_ms() / 1000
+    serial := crypto.random_bytes(16)
+    sn := bytes.from_list([(serial[0] & 0x7F.to_u8())]) + serial[1..]
+    digest := hash.sha256_bytes(key_authorization)
+    acme_id := der_seq([
+        der_oid(OID_ACME_ID),
+        tlv(0x01, bytes.from_list([0xFF.to_u8()])),
+        der_octets(der_octets(digest)),
+    ])
+    exts := tlv(0xA3, der_seq([san([domain]), acme_id]))
+    alg := der_seq([der_oid(OID_ECDSA_SHA256)])
+    issuer := name_cn("ACME challenge {domain}")
+    validity := der_seq([utc_time(now - 86400), utc_time(now + 7 * 86400)])
+    tbs := der_seq([
+        tlv(0xA0, der_small(2)),
+        der_uint(sn),
+        alg,
+        issuer,
+        validity,
+        issuer,
+        spki(key),
+        exts,
+    ])
+    der_seq([tbs, alg, sign_der(key, tbs)])
+
+# ---- a local certificate authority (acme.15) ----
+
+## acme.15: a self-signed root certificate (DER) for a local certificate
+## authority named `name`, with P-256 key `key`, valid from a day before
+## `now` (Unix seconds) for `days` days. It may sign end certificates only
+## (path length 0).
+pub fn local_ca(key bytes, name str, now int, days int) bytes ! AcmeError
+    check_key(key)?
+    if name == "" or days < 1
+        return fail(AcmeKind.BadArgument, "a local CA needs a name and at least one day")
+    subject := name_cn(name)
+    alg := der_seq([der_oid(OID_ECDSA_SHA256)])
+    ski := key_id(key)
+    exts := tlv(0xA3, der_seq([
+                ext(OID_BASIC, true, der_seq([tlv(0x01, bytes.from_list([0xFF.to_u8()])), der_small(0)])),
+                # keyCertSign and cRLSign: bits 5 and 6.
+                ext(OID_KEY_USAGE, true, tlv(0x03, bytes.from_list([1.to_u8(), 0x06.to_u8()]))),
+                ext(OID_SKI, false, der_octets(ski)),
+            ]))
+    tbs := der_seq([
+        tlv(0xA0, der_small(2)),
+        der_uint(serial()),
+        alg,
+        subject,
+        validity(now, days),
+        subject,
+        spki(key),
+        exts,
+    ])
+    der_seq([tbs, alg, sign_der(key, tbs)])
+
+## acme.15: a server certificate (DER) for `names` (DNS names or IPv4
+## addresses) with P-256 key `key`, signed by the local CA of `local_ca`
+## (its key `ca_key` and name `ca_name`), valid from a day before `now` for
+## `days` days.
+pub fn local_cert(
+    ca_key bytes,
+    ca_name str,
+    key bytes,
+    names List[str],
+    now int,
+    days int,
+) bytes ! AcmeError
+    check_key(ca_key)?
+    check_key(key)?
+    if names.len() == 0 or days < 1
+        return fail(AcmeKind.BadArgument, "a certificate needs a name and at least one day")
+    for n in names
+        if n == "" or n.contains(" ")
+            return fail(AcmeKind.BadArgument, "bad name {n}")
+    alg := der_seq([der_oid(OID_ECDSA_SHA256)])
+    exts := tlv(0xA3, der_seq([
+                ext(OID_BASIC, true, der_seq([])),
+                # digitalSignature: bit 0.
+                ext(OID_KEY_USAGE, true, tlv(0x03, bytes.from_list([7.to_u8(), 0x80.to_u8()]))),
+                ext(OID_EXT_KEY_USAGE, false, der_seq([der_oid(OID_SERVER_AUTH)])),
+                ext(OID_AKI, false, der_seq([tlv(0x80, key_id(ca_key))])),
+                san(names),
+            ]))
+    tbs := der_seq([
+        tlv(0xA0, der_small(2)),
+        der_uint(serial()),
+        alg,
+        name_cn(ca_name),
+        validity(now, days),
+        name_cn(names[0]),
+        spki(key),
+        exts,
+    ])
+    der_seq([tbs, alg, sign_der(ca_key, tbs)])
+
+## One extension: id, critical flag, value.
+fn ext(oid str, critical bool, value bytes) bytes
+    if critical
+        return der_seq([
+            der_oid(oid),
+            tlv(0x01, bytes.from_list([0xFF.to_u8()])),
+            der_octets(value),
+        ])
+    der_seq([der_oid(oid), der_octets(value)])
+
+## A key identifier: the first 20 bytes of the SHA-256 of the public key.
+fn key_id(key bytes) bytes
+    hash.sha256_bytes(crypto.p256_public(key))[0..20]
+
+## A random positive 16-byte serial number.
+fn serial() bytes
+    r := crypto.random_bytes(16)
+    bytes.from_list([(r[0] & 0x7F.to_u8()) | 0x01.to_u8()]) + r[1..]
+
+fn validity(now int, days int) bytes
+    der_seq([utc_time(now - 86400), utc_time(now + days * 86400)])
+
+# ---- PEM (RFC 7468) and keys ----
+
+## acme.12: DER bytes as a PEM block with the given label, lines of 64.
+pub fn pem(label str, der bytes) str
+    b := der.base64()
+    mut lines := List[str]()
+    mut i := 0
+    while i < b.len()
+        end := if i + 64 < b.len() then i + 64 else b.len()
+        lines.push(b.slice(i, end))
+        i = end
+    "-----BEGIN {label}-----\n{lines.join("\n")}\n-----END {label}-----\n"
+
+## acme.12: the DER bytes of every PEM block labelled `label` in `text`, in order.
+pub fn pem_blocks(text str, label str) List[bytes]
+    mut out := List[bytes]()
+    mut inside := false
+    mut acc := List[str]()
+    for raw in text.lines()
+        line := raw.trim()
+        if line == "-----BEGIN {label}-----"
+            inside = true
+            acc.clear()
+        elif line == "-----END {label}-----"
+            if inside
+                if d := bytes.from_base64(acc.join(""))
+                    out.push(d)
+            inside = false
+        elif inside
+            acc.push(line)
+    out
+
+## acme.4: the key as a SEC 1 `EC PRIVATE KEY` PEM block, the form
+## `std.net`'s TLS server loads (`net.serve_tls`).
+pub fn key_pem(key bytes) str ! AcmeError
+    check_key(key)?
+    der := der_seq([
+        der_small(1),
+        der_octets(key),
+        tlv(0xA0, der_oid(OID_P256)),
+        tlv(0xA1, der_bits(crypto.p256_public(key))),
+    ])
+    pem("EC PRIVATE KEY", der)
+
+## One DER element: its tag, where its content starts and ends.
+struct Tlv
+    tag int
+    start int
+    end int
+
+fn read_tlv(b bytes, at int) Tlv?
+    if at + 2 > b.len()
+        return none
+    tag := b[at].to_int()
+    first := b[at + 1].to_int()
+    mut len := 0
+    mut start := at + 2
+    if first < 128
+        len = first
+    else
+        n := first - 128
+        if n < 1 or n > 4 or start + n > b.len()
+            return none
+        for i in 0..n
+            len = (len << 8) | b[start + i].to_int()
+        start += n
+    if start + len > b.len()
+        return none
+    Tlv(tag: tag, start: start, end: start + len)
+
+## The elements inside a constructed element, in order.
+fn children(b bytes, t Tlv) List[Tlv]?
+    mut out := List[Tlv]()
+    mut at := t.start
+    while at < t.end
+        c := read_tlv(b, at)?
+        if c.end > t.end
+            return none
+        out.push(c)
+        at = c.end
+    out
+
+fn content(b bytes, t Tlv) bytes
+    b[t.start..t.end]
+
+## The 32-byte secret of a SEC 1 ECPrivateKey (DER), with leading zero
+## bytes put back.
+fn sec1_secret(b bytes, outer Tlv) bytes?
+    kids := children(b, outer)?
+    if kids.len() < 2 or kids[1].tag != 0x04
+        return none
+    s := content(b, kids[1])
+    if s.len() > 32
+        return none
+    bytes.from_list([0.to_u8() for _ in 0..(32 - s.len())]) + s
+
+## acme.4: the P-256 secret key in a PEM `EC PRIVATE KEY` (SEC 1) or
+## unencrypted `PRIVATE KEY` (PKCS #8) block.
+pub fn key_from_pem(text str) bytes ! AcmeError
+    for der in pem_blocks(text, "EC PRIVATE KEY")
+        outer := read_tlv(der, 0) else continue
+        k := sec1_secret(der, outer) else continue
+        check_key(k)?
+        return k
+    for der in pem_blocks(text, "PRIVATE KEY")
+        outer := read_tlv(der, 0) else continue
+        kids := children(der, outer) else continue
+        if kids.len() < 3 or kids[2].tag != 0x04
+            continue
+        alg := content(der, kids[1])
+        if alg.find(der_oid(OID_P256)) == none
+            return fail(AcmeKind.BadArgument, "the PKCS #8 key is not a P-256 key")
+        inner := content(der, kids[2])
+        io := read_tlv(inner, 0) else continue
+        k := sec1_secret(inner, io) else continue
+        check_key(k)?
+        return k
+    fail(AcmeKind.BadArgument, "no P-256 `EC PRIVATE KEY` or `PRIVATE KEY` PEM block")
+
+# ---- reading certificates (RFC 5280) ----
+
+fn two(b bytes, at int) int
+    (b[at].to_int() - 48) * 10 + b[at + 1].to_int() - 48
+
+fn read_time(b bytes, t Tlv) int?
+    s := content(b, t)
+    mut y := 0
+    mut at := 0
+    if t.tag == 0x17 and s.len() >= 13
+        yy := two(s, 0)
+        y = if yy >= 50 then 1900 + yy else 2000 + yy
+        at = 2
+    elif t.tag == 0x18 and s.len() >= 15
+        y = two(s, 0) * 100 + two(s, 2)
+        at = 4
+    else
+        return none
+    days := days_from_civil(y, two(s, at), two(s, at + 2))
+    days * 86400 + two(s, at + 4) * 3600 + two(s, at + 6) * 60 + two(s, at + 8)
+
+## acme.12: the dates, names, serial and authority key id of the first
+## certificate in a PEM chain (or of DER bytes, with `cert_info_der`).
+pub fn cert_info(chain str) CertInfo ! AcmeError
+    blocks := pem_blocks(chain, "CERTIFICATE")
+    if blocks.len() == 0
+        return fail(AcmeKind.BadCert, "no CERTIFICATE PEM block")
+    cert_info_der(blocks[0])
+
+## acme.12: `cert_info` for one certificate as DER.
+pub fn cert_info_der(der bytes) CertInfo ! AcmeError
+    bad := fail(AcmeKind.BadCert, "the certificate is not well-formed DER")
+    outer := read_tlv(der, 0) else return bad
+    top := children(der, outer) else return bad
+    if top.len() < 1
+        return bad
+    tbs := children(der, top[0]) else return bad
+    mut i := 0
+    if tbs.len() > 0 and tbs[0].tag == 0xA0
+        i = 1
+    if tbs.len() < i + 6
+        return bad
+    serial := content(der, tbs[i])
+    validity := children(der, tbs[i + 3]) else return bad
+    if validity.len() != 2
+        return bad
+    nb := read_time(der, validity[0]) else return bad
+    na := read_time(der, validity[1]) else return bad
+    mut names := List[str]()
+    mut aki := b""
+    for t in tbs[(i + 6)..]
+        if t.tag != 0xA3
+            continue
+        wrap := children(der, t) else return bad
+        if wrap.len() != 1
+            return bad
+        for ext in children(der, wrap[0]) else return bad
+            parts := children(der, ext) else return bad
+            if parts.len() < 2
+                return bad
+            oid := content(der, parts[0])
+            value := content(der, parts[parts.len() - 1])
+            if oid == bytes.from_list([0x55.to_u8(), 0x1D.to_u8(), 0x11.to_u8()])
+                gt := read_tlv(value, 0) else return bad
+                for g in children(value, gt) else return bad
+                    v := content(value, g)
+                    if g.tag == 0x82
+                        names.push(v.text())
+                    elif g.tag == 0x87 and v.len() == 4
+                        names.push("{v[0]}.{v[1]}.{v[2]}.{v[3]}")
+            elif oid == bytes.from_list([0x55.to_u8(), 0x1D.to_u8(), 0x23.to_u8()])
+                at := read_tlv(value, 0) else return bad
+                for k in children(value, at) else return bad
+                    if k.tag == 0x80
+                        aki = content(value, k)
+    CertInfo(
+        not_before: nb,
+        not_after: na,
+        names: names,
+        serial: serial,
+        issuer_key_id: aki,
+        der: der,
+    )

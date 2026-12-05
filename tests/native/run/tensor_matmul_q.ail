@@ -1,0 +1,34 @@
+# std.tensor.28: `w.matmul_q(kind, m, x)` multiplies quantized weight rows by a `Tensor[f32]`.
+fn pad(mut raw List[u8], n int, v int)
+    for _i in 0..n
+        raw.push(v.to_u8())
+
+fn main()
+    ones := tensor.from([1.0 for _i in 0..256], [256, 1]).to_f32()
+    # Q8_0: d = 0.5, digits -16..15, so the row sums to 0.5 * -16.
+    mut q8 := List[u8]()
+    q8.push_f16_le(0.5)
+    for l in 0..32
+        q8.push((l + 240).bit_and(255).to_u8())
+    x8 := tensor.from([(if i % 2 == 0 then 1.0 else 2.0) for i in 0..64], [32, 2]).to_f32()
+    print(bytes.from_list(q8).matmul_q("q8_0", 1, x8))
+    # Q4_K: d = 1, dmin = 0.5; the first two 64-chunks have scale 2 and minimum 4, the others none.
+    mut q4 := List[u8]()
+    q4.push_f16_le(1.0)
+    q4.push_f16_le(0.5)
+    pad(mut q4, 4, 2)
+    pad(mut q4, 4, 4)
+    pad(mut q4, 4, 0)
+    pad(mut q4, 128, 0x21)
+    print(bytes.from_list(q4).matmul_q("q4_k", 1, ones))
+    # Q6_K: d = 0.25, every scale 1, low digits 1 and high digits 2 (and so -31 and -30 after the bias).
+    mut q6 := List[u8]()
+    pad(mut q6, 128, 0x21)
+    pad(mut q6, 64, 0)
+    pad(mut q6, 16, 1)
+    q6.push_f16_le(0.25)
+    print(bytes.from_list(q6).matmul_q("q6_k", 1, ones))
+    # Two rows are two products; no rows is an empty tensor.
+    two := bytes.from_list(q8).concat(bytes.from_list(q8))
+    print(two.matmul_q("q8_0", 2, tensor.from([1.0 for _i in 0..32], [32, 1]).to_f32()))
+    print(two[..0].matmul_q("q8_0", 0, tensor.from([1.0 for _i in 0..32], [32, 1]).to_f32()).shape())

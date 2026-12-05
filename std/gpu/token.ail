@@ -1315,6 +1315,8 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     tb := time.mono_ns()
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
+    # the position for the jobs that read it from `posb` (`rope_qkv_pf32`, `attn_one_hp`, ...), on every path
+    self.posb.write_i32([pos, pos + 1])
     if self.opt.len() > 0 and not self.cfg.freqs_swa.is_empty()
         t2s := rope_tables_of(self.cfg.freqs_swa, pos)
         self.opt[0].cs2.write_f32(t2s.0)
@@ -1323,7 +1325,6 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     mut t2 := t1
     if self.ahead_ok(pos, opts)
         # ADR 1460: this token's buffer was encoded during the last call with these options, or is encoded now
-        self.posb.write_i32([pos, pos + 1])
         mut k := 0
         while k < self.ahead.opts.len() and self.ahead.opts[k] != opts
             k += 1
@@ -1690,7 +1691,8 @@ fn Prefiller.product(
     tw := prefill_planes(c) * ntok
     key := "{tw} {m.rows}"
     ch := mma_choice(ntok, c.group)
-    mma := ch.0
+    # the matrix units are Metal only: `simdgroup_matrix` is not translated (std.gpu.61)
+    mma := ch.0 and not dev.spirv()
     nsg := ch.1
     if mma and not self.pipes.contains("mma")
         self.pipes["mma"] = dev.pipeline(mma_source(nsg), "u4i8_mma")?
@@ -1982,7 +1984,8 @@ fn Prefiller.head_jobs(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
     )
     ns := (c.vocab + rs - 1) / rs
     ch := mma_choice(ntok, c.group)
-    mma := ch.0
+    # the matrix units are Metal only: `simdgroup_matrix` is not translated (std.gpu.61)
+    mma := ch.0 and not dev.spirv()
     nsg := ch.1
     key := "head {tw} {mma}"
     if not self.pipes.contains(key)

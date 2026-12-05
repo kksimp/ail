@@ -1,0 +1,230 @@
+## acme.2, acme.5-11, acme.13: the client against a scripted ACME server on
+## loopback. The server checks every JWS signature (ES256 over the account
+## key), answers one request with `badNonce` to make the client retry, and
+## walks one order from pending to valid. tools/acme-interop/run.sh runs the
+## same calls against Pebble.
+use std.net
+use std.net.acme
+use std.crypto
+
+LEAF := """
+    -----BEGIN CERTIFICATE-----
+    MIIBbTCCARSgAwIBAgIFAKGyw9QwCgYIKoZIzj0EAwIwEjEQMA4GA1UEAwwHVGVz
+    dCBDQTAeFw0yNjAxMDEwMDAwMDBaFw0yNjA0MDExMjMwMTVaMBcxFTATBgNVBAMM
+    DGV4YW1wbGUudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABD7RE7eIO0xZ
+    Bjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna
+    4vju/OgqN0CjUjBQMC0GA1UdEQQmMCSCDGV4YW1wbGUudGVzdIIOKi5leGFtcGxl
+    LnRlc3SHBMAAAgcwHwYDVR0jBBgwFoAUzNKz6vWQiGmwoerIPW2JWYYxm80wCgYI
+    KoZIzj0EAwIDRwAwRAIgUgN1xp7mlyWjxtmrmp9bU99gCX4caqDDJe+vQQSs8AEC
+    IC/HSbzRHrBwnS1I7juPG4XdmRSg4N7XoGrUt2+4EVWT
+    -----END CERTIFICATE-----
+    """
+
+fn b64u_dec(s str) bytes
+    plain := s.replace("-", "+").replace("_", "/")
+    r := plain.len() % 4
+    padded := if r == 2 then "{plain}==" elif r == 3 then "{plain}=" else plain
+    bytes.from_base64(padded) else b""
+
+## What the scripted server remembers between requests.
+struct Ca
+    base str
+    nonce int
+    account_key bytes
+    bad_nonce_sent bool
+    responded bool
+    finalized bool
+    checked int
+    log List[str]
+
+fn reply(status int, headers Map[str, str], body str) net.Response
+    net.Response(status: status, headers: headers, body: body)
+
+## Checks the JWS of a POST; returns its payload text, or `none` for a bad signature.
+fn Ca.verify(mut self, body str) str?
+    j := parse_json(body) else return none
+    p := j.str("protected")?
+    pl := j.str("payload")?
+    sig := b64u_dec(j.str("signature")?)
+    header := parse_json(b64u_dec(p).text()) else return none
+    if header.str("alg")? != "ES256"
+        return none
+    if jwk := header.get("jwk")
+        x := b64u_dec(jwk.str("x")?)
+        y := b64u_dec(jwk.str("y")?)
+        self.account_key = bytes.from_list([4.to_u8()]) + x + y
+    elif header.str("kid")? != "{self.base}/acct/1"
+        return none
+    if not crypto.ecdsa_p256_verify(self.account_key, "{p}.{pl}".to_bytes(), sig)
+        return none
+    self.checked += 1
+    b64u_dec(pl).text()
+
+fn Ca.order_json(self) str
+    status := if self.finalized then "valid" elif self.responded then "ready" else "pending"
+    "\{\"status\":\"{status}\",\"identifiers\":[\{\"type\":\"dns\",\"value\":\"example.test\"}],\"authorizations\":[\"{self.base}/authz/1\"],\"finalize\":\"{self.base}/finalize/1\",\"certificate\":\"{if self.finalized then "{self.base}/cert/1" else ""}\"}"
+
+fn Ca.authz_json(self) str
+    st := if self.responded then "valid" else "pending"
+    "\{\"status\":\"{st}\",\"identifier\":\{\"type\":\"dns\",\"value\":\"example.test\"},\"challenges\":[\{\"type\":\"http-01\",\"url\":\"{self.base}/chall/1\",\"token\":\"tok1\",\"status\":\"{st}\"},\{\"type\":\"dns-01\",\"url\":\"{self.base}/chall/2\",\"token\":\"tok2\",\"status\":\"pending\"}]}"
+
+fn Ca.answer(mut self, req net.Request) net.Response
+    self.nonce += 1
+    mut n := {"replay-nonce": "n{self.nonce}"}
+    path := req.path
+    if req.method == "GET" and path == "/dir"
+        b := self.base
+        return reply(
+            200,
+            {},
+            "\{\"newNonce\":\"{b}/nonce\",\"newAccount\":\"{b}/new-acct\",\"newOrder\":\"{b}/new-order\",\"revokeCert\":\"{b}/revoke\",\"renewalInfo\":\"{b}/renewal\",\"meta\":\{\"termsOfService\":\"{b}/tos\",\"profiles\":\{\"classic\":\"x\"}}}",
+        )
+    if path == "/nonce"
+        return reply(200, n, "")
+    if req.method == "GET" and path.starts_with("/renewal/")
+        self.log.push("renewal {path.slice(9)}")
+        return reply(
+            200,
+            {"retry-after": "3600"},
+            "\{\"suggestedWindow\":\{\"start\":\"2026-03-01T00:00:00Z\",\"end\":\"2026-03-03T12:00:00.5+00:00\"}}",
+        )
+    payload := self.verify(req.body) else return reply(
+        400,
+        n,
+        "\{\"type\":\"urn:ietf:params:acme:error:malformed\",\"detail\":\"bad JWS\"}",
+    )
+    shown := if payload.contains("externalAccountBinding") then "with eab" elif payload.contains("\"csr\"") then "a request" else payload
+    self.log.push("{path} {shown}")
+    if path == "/new-order" and not self.bad_nonce_sent
+        self.bad_nonce_sent = true
+        return reply(
+            400,
+            n,
+            "\{\"type\":\"urn:ietf:params:acme:error:badNonce\",\"detail\":\"stale\"}",
+        )
+    if path == "/new-acct"
+        n["location"] = "{self.base}/acct/1"
+        return reply(
+            if payload.contains("onlyReturnExisting") then 200 else 201,
+            n,
+            "\{\"status\":\"valid\"}",
+        )
+    if path == "/acct/1"
+        return reply(200, n, "\{\"status\":\"valid\"}")
+    if path == "/new-order"
+        n["location"] = "{self.base}/order/1"
+        return reply(201, n, self.order_json())
+    if path == "/order/1"
+        return reply(200, n, self.order_json())
+    if path == "/authz/1"
+        if payload.contains("deactivated")
+            return reply(
+                200,
+                n,
+                "\{\"status\":\"deactivated\",\"identifier\":\{\"type\":\"dns\",\"value\":\"example.test\"},\"challenges\":[]}",
+            )
+        return reply(200, n, self.authz_json())
+    if path == "/chall/1"
+        self.responded = true
+        return reply(200, n, "\{\"type\":\"http-01\",\"status\":\"processing\"}")
+    if path == "/finalize/1"
+        self.finalized = true
+        return reply(200, n, self.order_json())
+    if path == "/cert/1"
+        return reply(200, n, LEAF)
+    if path == "/revoke"
+        return reply(200, n, "")
+    if path == "/limit"
+        n["retry-after"] = "30"
+        return reply(
+            429,
+            n,
+            "\{\"type\":\"urn:ietf:params:acme:error:rateLimited\",\"detail\":\"too many\"}",
+        )
+    reply(404, n, "")
+
+fn run_ca(srv net.Server, out Channel[List[str]])
+    mut ca := Ca(
+        base: "http://{srv.addr()}",
+        nonce: 0,
+        account_key: b"",
+        bad_nonce_sent: false,
+        responded: false,
+        finalized: false,
+        checked: 0,
+        log: [],
+    )
+    while true
+        ex := srv.accept() else break
+        ex.respond(ca.answer(ex.request)) else continue
+    ca.log.push("verified {ca.checked} signatures")
+    out.send(ca.log)
+
+fn present(p acme.Pending) ! Fail
+    print("present {p.kind} {p.domain} {p.http_path} {p.key_authorization.starts_with("tok1.")}")
+
+fn cleanup(p acme.Pending)
+    print("cleanup {p.domain}")
+
+fn client(base str) ! acme.AcmeError
+    mut o := acme.options()
+    o.poll_ms = 10
+    mut c := acme.connect("{base}/dir", acme.new_key(), o)?
+    print("{c.directory.terms.ends_with("/tos")} {c.directory.profiles}")
+    _ := c.new_order(["example.test"], "") else err
+        print("before register: {err.kind.name()}")
+        acme.Order(
+            url: "",
+            status: acme.Status.Pending,
+            identifiers: [],
+            authorizations: [],
+            finalize: "",
+            certificate: "",
+            error: "",
+        )
+    acct := c.register(["mailto:ops@example.test"], true)?
+    print(acct.ends_with("/acct/1"))
+    print(c.find_account()? == acct)
+    c.update_contacts(["mailto:other@example.test"])?
+    got := c.obtain(
+        ["example.test"],
+        acme.Solver(kind: "http-01", present: present, cleanup: cleanup),
+        "",
+    )?
+    print("{got.order.status.name()} {got.info.names}")
+    # The steps `obtain` takes, one by one, on the same (now valid) order.
+    ord := c.order(got.order.url)?
+    a := c.authorization(ord.authorizations[0])?
+    print("{a.identifier} {a.status.name()} {[ch.kind for ch in a.challenges]}")
+    print(c.wait_authorization(ord.authorizations[0])?.status.name())
+    print(c.wait_order(ord.url)?.certificate.ends_with("/cert/1"))
+    print(c.finalize(ord, acme.csr(acme.new_key(), ["example.test"])?)?.status.name())
+    print(c.download(ord.certificate)?.contains("BEGIN CERTIFICATE"))
+    c.deactivate(ord.authorizations[0])?
+    if w := c.renewal_window(got.info)?
+        print("window {w.end - w.start} retry {w.retry_after}")
+    c.revoke(got.info.der, 4)?
+    _ := c.download("{base}/limit") else err
+        print("{err.kind.name()} {err.status} {err.retry_after}")
+        ""
+    # External account binding: a second client registers with a CA-issued key id and HMAC key.
+    mut c2 := acme.connect("{base}/dir", acme.new_key(), o)?
+    print(
+        c2
+            .register_eab(["mailto:ops@example.test"], true, "kid-1", acme.b64u(b"hmac secret"))?
+            .ends_with("/acct/1"),
+    )
+    _ := c2.register_eab([], true, "kid-1", "!!") else err
+        print("eab {err.kind.name()}")
+        ""
+
+fn main()
+    srv := net.serve("127.0.0.1:0") else return
+    out := Channel[List[str]](1)
+    g := TaskGroup()
+    g.add(spawn run_ca(srv, out))
+    client("http://{srv.addr()}") else err
+        print("client failed: {err}")
+    srv.close()
+    for line in out.recv() else []
+        print(line)

@@ -191,9 +191,14 @@ fn nr_poll2_once(fa int, fb int, ms int) int
     store64(pf, fa.bit_and(4294967295).bit_or(4294967296))
     store64(pf + 8, fb.bit_and(4294967295).bit_or(4294967296))
     multi := ms != 0 and load64(global(MULTI)) != 0 and worker_index() >= 0
+    # A task parks instead (conc.task.13, park.ail): the other end may be a task
+    # parked on this worker.
+    mut r := if multi then park_poll(pf, 2, ms) else PARK_NO
+    if r != PARK_NO
+        return nr_poll2_bits(pf, r)
     if multi
         wait_enter()
-    mut r := 0
+    r = 0
     if target() == 3
         r = wnet_poll(pf, 2, ms)
     else
@@ -215,6 +220,10 @@ fn nr_poll2_once(fa int, fb int, ms int) int
                 break
     if multi
         wait_leave()
+    nr_poll2_bits(pf, r)
+
+## The result of a poll `r` of the two descriptors at `pf` as `nr_poll2` gives it.
+fn nr_poll2_bits(pf int, r int) int
     if r <= 0
         return r
     # Readable, error, hang-up or invalid (1, 8, 16, 32) in the revents at bit 48.
