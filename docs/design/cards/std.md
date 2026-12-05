@@ -146,11 +146,26 @@ struct Listener  ## std.net.12: raw TCP.
     handle int
 struct Conn
     handle int
+struct ListenOptions  ## std.net.103 (ADR 1537): how `listen_with` opens a listener.
+    reuse_port bool
+    backlog int
+    fd int
 struct Udp  ## std.net.73-75 (ADR 1239): a UDP socket, and one datagram it received.
     handle int
 struct Datagram
     data bytes
     from str
+struct QuicTls  ## std.net.105-107 (ADR 1505): a QUIC connection's TLS handshake.
+    handle int
+struct TlsCert  ## std.net.97 (ADR 1531): a certificate chain and its private key, as PEM text,
+    cert str
+    key str
+struct TlsOptions  ## std.net.112 (ADR 1510): how `net.connect_tls_with` checks the server and
+    roots str
+    verify bool
+    server_name str
+    client net.TlsCert?
+    alpn List[str]
 struct Window  ## std.ui (ADR 0177). A window is a handle; its cells live in the bootstrap.
     handle int
 struct Size
