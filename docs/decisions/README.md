@@ -1283,6 +1283,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1507](1507-windows-transmitfile.md) | Windows `send_file` through `TransmitFile` from mswsock.dll (amends std.net.96) *(delegated)* | Accepted | 2026-12-04 |
 | [1510](1510-tls-client-options.md) | TLS client options: `net.tls_options()` and `connect_tls_with` (std.net.112-113) *(delegated)* | Accepted | 2026-12-04 |
 | [1511](1511-listener-start-tls.md) | `Listener.start_tls`: TLS on a listener the program already has (std.net.114) *(delegated)* | Accepted | 2026-12-04 |
+| [1512](1512-on-demand-tls.md) | On-demand TLS: `Listener.on_demand(wait_ms)` and `unknown_name(ms)` (std.net.115-116) *(delegated)* | Accepted | 2026-12-04 |
 | [1500](1500-rows-q5-0-mxfp4.md) | `rows_q5_0`, `rows_mxfp4`, `sums_q5_0`, `sums_mxfp4`: the Q5_0 and MXFP4 blocks of mixture-of-experts GGUF files, AVX2 and `sdot` kernels (type.bytes.61) *(delegated)* | Accepted | 2026-12-04 |
 | [1502](1502-io-redirect-stderr.md) | `io.redirect_stderr(path, append)`: standard error reopened on a log file (std.io.9) *(delegated)* | Accepted | 2026-12-04 |
 | [1504](1504-quic-crypto.md) | QUIC packet protection in `std.crypto`: explicit-nonce AEAD, header protection mask, HKDF with TLS labels (std.crypto.12-14) *(delegated)* | Accepted | 2026-12-04 |
