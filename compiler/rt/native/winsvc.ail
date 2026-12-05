@@ -25,7 +25,10 @@
 ## from kernel32 only. On Linux and macOS `os.service` does nothing; on ARM64
 ## Windows (experimental) it fails until the handler has ARM64 code.
 ##
-## Global slot 75 is the block, made by `os.service` (8-byte words unless noted):
+## The block, made by `os.service`, hangs off the signal table (`ST_SVC`, signal.ail):
+## no global slot of its own, so a runtime built by an older seed, whose program globals
+## start where a new slot would be, never reads a program global as the block. 8-byte
+## words unless noted:
 ##   +0     state: 1 starting, 2 running, 3 failed
 ##   +8     the error of a failed start (GetLastError)
 ##   +16    the service status handle
@@ -37,7 +40,6 @@
 ##          +1040 StartServiceCtrlDispatcherW, +1048 ExitProcess, +1056 the handler
 ##   +1088  the name as a C string; +1600 scratch C strings; +2048 the name in UTF-16
 
-SVC_SLOT := 75
 SV_STATE := 0
 SV_ERR := 8
 SV_HANDLE := 16
@@ -65,13 +67,15 @@ fn os_service(name str, at str)
     if target() != 3
         return
     n := load64(str_addr(name))
-    if n == 0 or n > 256 or atomic_load(global(SVC_SLOT)) != 0 or not svc_x64()
+    if n == 0 or n > 256 or svc_block() != 0 or not svc_x64()
         os_error(name, K_OTHER, at)
         return
+    t := sig_table()
     b := heap_reserve(4096)
-    if b < 0
+    if b < 0 or t == 0
         os_error(name, K_OTHER, at)
         return
+    cell := t + ST_SVC
     win_cname(b + SV_CNAME, name)
     win_wide_raw(b + SV_WNAME, b + SV_CNAME)
     adv := svc_library(b, "advapi32.dll")
@@ -99,18 +103,23 @@ fn os_service(name str, at str)
     store64(b + SV_TABLE, b + SV_WNAME)
     store64(b + SV_TABLE + 8, fn_addr("rt.svc_main"))
     store64(b + SV_STATE, 1)
-    atomic_store(global(SVC_SLOT), b)
+    atomic_store(cell, b)
     th := import_call("CreateThread", 0, 1048576, fn_addr("rt.svc_dispatch"), 0, 65536, 0)
     if th == 0
-        atomic_store(global(SVC_SLOT), 0)
+        atomic_store(cell, 0)
         os_error(name, K_OTHER, at)
         return
     import_call("CloseHandle", th, 0, 0, 0)
     while atomic_load(b + SV_STATE) == 1
         import_call("Sleep", 1, 0, 0, 0)
     if atomic_load(b + SV_STATE) != 2
-        atomic_store(global(SVC_SLOT), 0)
+        atomic_store(cell, 0)
         os_error(name, K_OTHER, at)
+
+## The service block, or 0 before `os.service` (or after it failed).
+fn svc_block() int
+    t := atomic_load(global(SIG_TAB))
+    if t == 0 then 0 else atomic_load(t + ST_SVC)
 
 ## Whether this executable is x86-64: the handler is x86-64 code, so ARM64
 ## Windows (experimental) fails with kind `other` for now. The PE header's
@@ -166,7 +175,7 @@ fn svc_call(fr int, f int, a int, b int, c int, d int) int
 ## error 1063 when the SCM did not start the process, else when the service
 ## has stopped.
 fn svc_dispatch() int
-    b := load64(global(SVC_SLOT))
+    b := svc_block()
     if svc_call(b + SV_FRAME_D, load64(b + SV_START), b + SV_TABLE, 0, 0, 0) == 0
         store64(b + SV_ERR, import_call("GetLastError", 0, 0, 0, 0))
         atomic_store(b + SV_STATE, 3)
@@ -176,7 +185,7 @@ fn svc_dispatch() int
 ## `ServiceMain`, on a thread the SCM makes: register the handler (its
 ## context is the block), report RUNNING, and end the thread.
 fn svc_main() int
-    b := load64(global(SVC_SLOT))
+    b := svc_block()
     fr := b + SV_FRAME_M
     h := svc_call(fr, load64(b + SV_REGISTER), b + SV_WNAME, load64(b + SV_STUB), b, 0)
     if h == 0
@@ -193,7 +202,7 @@ fn svc_main() int
 ## The program ends with `status` (`sys_exit`): a running service reports
 ## SERVICE_STOPPED with it first, so the SCM shows a failed run as failed.
 fn svc_exit(status int)
-    b := atomic_load(global(SVC_SLOT))
+    b := svc_block()
     if b == 0 or atomic_load(b + SV_STATE) != 2
         return
     atomic_store(b + SV_STATE, 4)

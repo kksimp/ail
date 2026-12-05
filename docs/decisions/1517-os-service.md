@@ -46,8 +46,9 @@ delivers as `"TERM"` (std.os.4), and report SERVICE_STOP_PENDING; with no
 channel watching `"TERM"` it reports SERVICE_STOPPED and ends the process.
 `sys_exit` reports SERVICE_STOPPED with the exit status (std.os.7), so a trap
 or a non-zero exit shows as a failed service. advapi32 is reached with
-`LoadLibraryA`/`GetProcAddress` (the PE writer imports kernel32 only). Global
-slot 75 holds the state block; the program's globals start at 76.
+`LoadLibraryA`/`GetProcAddress` (the PE writer imports kernel32 only). The
+state block hangs off the signal table (global slot 66, word +600), so it
+needs no new global slot.
 
 ## Rationale
 
@@ -63,6 +64,11 @@ callback ABI untouched, and it is small enough to check by disassembly.
 
 ## Rejected alternatives
 
+- **A global slot of its own (75):** a runtime built by a seed from before the
+  slot puts the program's first global there, so `sys_exit` read a program
+  global as the block and every Windows program built by the seed-built CLI
+  crashed (found on ail-win and Evas-PC, 2026-12-05). The signal table is an
+  existing slot.
 - B: AIL code on SCM threads; boilerplate in every server.
 - C: an extra binary and a third party between the SCM and the program.
 - A compiler-made callback adapter for runtime functions: changes the callback
