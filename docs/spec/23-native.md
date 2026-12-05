@@ -638,7 +638,7 @@ fn main()
 
 **native.bce.23** — In a counted loop with one counter `p` that starts at a constant and steps by 1, whose header
 tests `p < k` and whose next block tests `x + p < b` (`k`, `x` and `b` unchanged in the loop, `x + p` proved not
-to overflow) and leaves to the same place, the two tests may become one: `p < min(k, b - x)`, with `b - x`
+to overflow) and leaves to the same place. Then the two tests may become one: `p < min(k, b - x)`, with `b - x`
 saturated at the ends of `int`, computed once before the outermost loop in which `k`, `x` and `b` don't change.
 The loop runs the same turns and leaves with the same values, on x86-64 and ARM64. `AIL_OPT_OFF=fuse` keeps both
 tests. *(ADR 1524)*
