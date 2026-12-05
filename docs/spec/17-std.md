@@ -2518,6 +2518,7 @@ fn main() !
 ```ail rules=std.net.109,std.net.110
 use std.fs
 use std.net
+use std.proc
 
 fn serve(l net.Listener) !
     c := l.accept()?
@@ -2525,7 +2526,8 @@ fn serve(l net.Listener) !
     c.close()
 
 fn main() !
-    dir := fs.make_temp_dir("ail-unix-")?
+    dir := "ail-unix-{proc.pid()}"                              # short: macOS allows 103 bytes
+    fs.make_dir(dir)?
     path := "{dir}/app.sock"
     l := net.listen_unix(path)?
     t := spawn serve(l)

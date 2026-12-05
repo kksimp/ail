@@ -1,6 +1,7 @@
 # Unix-domain sockets (std.net.109-110): connect, listen, accept, the addresses,
 # a stale socket file replaced, a missing one and a too-long path.
 use std.fs
+use std.proc
 
 ## Echoes one line and returns the peer it saw; main prints it after the wait, so the output order is fixed.
 fn echo(l net.Listener) ! str
@@ -25,7 +26,10 @@ fn connect_kind(p str) str
     "ok"
 
 fn main() !
-    dir := fs.make_temp_dir("ail-unix-")?
+    # A short directory under the working one: a socket path must fit in 103 bytes on macOS, and the system temp
+    # directory there can be longer than that (std.net.109).
+    dir := "ail-unix-{proc.pid()}"
+    fs.make_dir(dir)?
     path := "{dir}/s.sock"
     l := net.listen_unix(path)?
     print(l.addr() == "unix:{path}")
