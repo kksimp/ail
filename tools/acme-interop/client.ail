@@ -1,0 +1,128 @@
+## std.net.acme against Pebble (tools/acme-interop/run.sh): an account, then a
+## certificate through each challenge type, renewal information, a renewal
+## that names the old certificate, and a revocation. Not a gate test.
+##
+##     ail run client.ail DIRECTORY_URL WORK_DIR
+use std.net
+use std.net.acme
+use std.fs
+use std.env
+
+## The HTTP-01 answers: one file per token under WORK_DIR/http.
+fn http_present(dir str) fn(acme.Pending) ! Fail
+    |p| http_write(dir, p)
+
+fn http_write(dir str, p acme.Pending) ! Fail
+    fs.write_text("{dir}/{p.token}", p.key_authorization) else err
+        return Fail(msg: "{err}")
+
+fn http_cleanup(dir str) fn(acme.Pending)
+    |p| http_remove(dir, p)
+
+fn http_remove(dir str, p acme.Pending)
+    fs.remove("{dir}/{p.token}") else return
+
+## Serves WORK_DIR/http on 127.0.0.1:5002, Pebble's HTTP-01 port.
+fn serve_http(dir str) ! net.NetError
+    srv := net.serve("127.0.0.1:5002")?
+    while true
+        ex := srv.accept()?
+        token := ex.request.path.strip_prefix("/.well-known/acme-challenge/") else ""
+        body := fs.read_text("{dir}/{token}") else ""
+        status := if body == "" then 404 else 200
+        ex.respond(net.Response(status: status, headers: {}, body: body))?
+
+## DNS-01: the TXT record goes to pebble-challtestsrv's management API.
+fn dns_present(p acme.Pending) ! Fail
+    body := "\{\"host\":\"{p.dns_name}.\",\"value\":\"{p.dns_value}\"}"
+    r := net.post("http://127.0.0.1:8055/set-txt", body, "application/json") else err
+        return Fail(msg: "{err}")
+    if r.status != 200
+        return Fail(msg: "set-txt answered {r.status}")
+
+fn dns_cleanup(p acme.Pending)
+    _ := net.post(
+        "http://127.0.0.1:8055/clear-txt",
+        "\{\"host\":\"{p.dns_name}.\"}",
+        "application/json",
+    ) else return
+
+## TLS-ALPN-01: write the challenge certificate for alpn.py, which serves it on 127.0.0.1:5001.
+fn alpn_present(dir str) fn(acme.Pending) ! Fail
+    |p| alpn_write(dir, p)
+
+fn alpn_write(dir str, p acme.Pending) ! Fail
+    key := acme.key_pem(p.alpn_key) else err
+        return Fail(msg: "{err}")
+    fs.write_text("{dir}/alpn.pem", acme.pem("CERTIFICATE", p.alpn_cert)) else err
+        return Fail(msg: "{err}")
+    fs.write_text("{dir}/alpn.key", key) else err
+        return Fail(msg: "{err}")
+    fs.write_text("{dir}/alpn.ready", p.domain) else err
+        return Fail(msg: "{err}")
+
+fn alpn_cleanup(p acme.Pending)
+    return
+
+## The HTTP-01 server.
+fn background(hdir str)
+    g := TaskGroup()
+    g.add(spawn run_http(hdir))
+
+fn run_http(dir str)
+    serve_http(dir) else err
+        print("http-01 server: {err}")
+
+fn check(what str, names List[str], got acme.Issued) ! Fail
+    if got.info.names.sorted() != names.sorted()
+        return Fail(msg: "{what}: names {got.info.names}")
+    if got.info.not_after <= got.info.not_before
+        return Fail(msg: "{what}: dates")
+    print("ok {what}: {names.join(" ")} until {got.info.not_after}")
+
+fn main()
+    args := env.args()
+    hdir := "{args[1]}/http"
+    fs.make_dir(hdir) else return
+    # The group lives in main, so `io.exit` ends the program while the server runs.
+    g := TaskGroup()
+    g.add(spawn background(hdir))
+    run(args[0], args[1]) else err
+        print("FAIL: {err}")
+        io.exit(1)
+    io.exit(0)
+
+fn run(url str, work str) !
+    hdir := "{work}/http"
+    key := acme.new_key()
+    mut c := acme.connect(url, key, acme.options())?
+    acct := c.register(["mailto:ops@example.test"], true)?
+    again := c.find_account()?
+    print("account {acct == again}")
+    c.update_contacts(["mailto:other@example.test"])?
+
+    http := acme.Solver(kind: "http-01", present: http_present(hdir), cleanup: http_cleanup(hdir))
+    a := c.obtain(["a.example.test", "b.example.test"], http, "")?
+    check("http-01", ["a.example.test", "b.example.test"], a)?
+
+    dns := acme.Solver(kind: "dns-01", present: dns_present, cleanup: dns_cleanup)
+    w := c.obtain(["*.example.test", "example.test"], dns, "")?
+    check("dns-01", ["*.example.test", "example.test"], w)?
+
+    alpn := acme.Solver(kind: "tls-alpn-01", present: alpn_present(work), cleanup: alpn_cleanup)
+    t := c.obtain(["alpn.example.test"], alpn, "")?
+    check("tls-alpn-01", ["alpn.example.test"], t)?
+
+    # Renewal information, then a renewal that names the certificate it replaces.
+    if win := c.renewal_window(a.info)?
+        print("ari window ok {win.start < win.end}")
+    id := acme.cert_id(a.info)?
+    r := c.obtain(["a.example.test", "b.example.test"], http, id)?
+    check("renewal", ["a.example.test", "b.example.test"], r)?
+
+    # The key file the TLS server loads, and a revocation.
+    fs.write_text("{work}/a.pem", a.chain)?
+    fs.write_text("{work}/a.key", acme.key_pem(a.key)?)?
+    print("key round trip {acme.key_from_pem(acme.key_pem(a.key)?)? == a.key}")
+    c.revoke(a.info.der, 4)?
+    print("revoked")

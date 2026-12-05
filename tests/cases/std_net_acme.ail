@@ -1,0 +1,65 @@
+## acme.4, acme.10, acme.12, acme.13: keys, thumbprints, certificate requests,
+## PEM, certificate reading and renewal times, with no server. The client's
+## protocol runs against Pebble in tools/acme-interop/run.sh.
+use std.net.acme
+use std.hash
+use std.crypto
+
+LEAF := """
+    -----BEGIN CERTIFICATE-----
+    MIIBbTCCARSgAwIBAgIFAKGyw9QwCgYIKoZIzj0EAwIwEjEQMA4GA1UEAwwHVGVz
+    dCBDQTAeFw0yNjAxMDEwMDAwMDBaFw0yNjA0MDExMjMwMTVaMBcxFTATBgNVBAMM
+    DGV4YW1wbGUudGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABD7RE7eIO0xZ
+    Bjg3nbDCHNoWdC7QJVBIv0MzkdN0vCHRkJkgmszEyKIkyEOvpPTGigkNBNpemIna
+    4vju/OgqN0CjUjBQMC0GA1UdEQQmMCSCDGV4YW1wbGUudGVzdIIOKi5leGFtcGxl
+    LnRlc3SHBMAAAgcwHwYDVR0jBBgwFoAUzNKz6vWQiGmwoerIPW2JWYYxm80wCgYI
+    KoZIzj0EAwIDRwAwRAIgUgN1xp7mlyWjxtmrmp9bU99gCX4caqDDJe+vQQSs8AEC
+    IC/HSbzRHrBwnS1I7juPG4XdmRSg4N7XoGrUt2+4EVWT
+    -----END CERTIFICATE-----
+    """
+
+fn fixed_key() bytes
+    bytes.from_list([(i + 1).to_u8() for i in 0..32])
+
+fn main() !
+    key := fixed_key()
+    # acme.4: the thumbprint and the PEM round trip.
+    print(acme.thumbprint(key))
+    text := acme.key_pem(key)?
+    print(text.lines()[0])
+    back := acme.key_from_pem(text)?
+    print(back == key)
+    _ := acme.key_from_pem("nothing here") else err
+        print(err.kind.name())
+        b""
+    _ := acme.key_pem(b"short") else err
+        print(err.kind.name())
+        ""
+    # acme.10: the request is deterministic (RFC 6979 nonces), so its digest is fixed.
+    req := acme.csr(key, ["Example.test", "www.example.test", "192.0.2.7"])?
+    print(req.len())
+    print(hash.sha256(req))
+    _ := acme.csr(key, List[str]()) else err
+        print(err.kind.name())
+        b""
+    # acme.12: PEM blocks and a certificate's fields.
+    info := acme.cert_info(LEAF)?
+    print("{info.not_before} {info.not_after}")
+    print(info.names)
+    print(info.serial.hex())
+    print(acme.cert_id(info)?)
+    # acme.13: a third of the lifetime before the end.
+    print(acme.renew_at(info))
+    blocks := acme.pem_blocks(LEAF, "CERTIFICATE")
+    print(blocks.len())
+    print(acme.pem("CERTIFICATE", blocks[0]).trim() == LEAF.trim())
+    if _ := acme.cert_info("no PEM")
+        print("unexpected")
+    else err
+        print(err.kind.name())
+    # acme.8: the TLS-ALPN-01 certificate carries the name, and is fresh.
+    ck := acme.new_key()
+    alpn := acme.alpn_certificate("example.test", "tok.thumb", ck)?
+    ai := acme.cert_info_der(alpn)?
+    print(ai.names)
+    print(ai.not_after - ai.not_before)
