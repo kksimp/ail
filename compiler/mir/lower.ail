@@ -449,6 +449,7 @@ fn lower_unoptimized(
         l.declare_struct_fields(srcs[k].prog)
         l.declare_enums(srcs[k].prog)
         l.quiet_lazy(k, before)
+    l.inline_fields()
     for k in 0..srcs.len()
         l.enter_file(k)
         before := l.problems.len()
@@ -1359,7 +1360,7 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
 fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if is_uniq(v.ty)
         return uniq_move(e, v)
-    if self.stolen(e)
+    if self.stolen(e) and not self.in_place_header(v.id)
         return v.id
     if is_branchy(e) and place_tail(e, true)
         if v.ty.is_coll()
@@ -1595,7 +1596,8 @@ fn Lower.lower_for(
             elem = e
             list = l.id
             copied = l.id != l0.id
-            if mutates(body, iter) and l.id == l0.id and not mutable and not self.fixed_place(iter)
+            shared := mutates(body, iter) or self.header_shared(l.id, body)
+            if shared and l.id == l0.id and not mutable and not self.fixed_place(iter)
                 list = self.copy_list(l)
                 copied = true
             lo = self.konst(0, Ty.Int)
