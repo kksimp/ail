@@ -1086,6 +1086,8 @@ fn Gen.gen_inst(mut self, i mir.Inst)
         "mul" =>
             if i.site < 0 and self.mul_by_power(i)
                 return
+            if i.site >= 0 and self.double_checked(i)
+                return
             ra := self.gpr(i.arg(0), S0)
             rb := self.gpr(i.arg(1), S1)
             d := self.out_checked(i.dst, i)
@@ -1271,6 +1273,23 @@ fn Gen.add_sub(mut self, i mir.Inst)
                 return
     self.a.alu_rr(if checked then "{op}s" else op, d, self.gpr(x, S0), self.gpr(y, S1))
     self.finish_add(i, d, inplace)
+
+## A checked `n * 2` (either order) as `adds d, n, n`: the overflow flag is the product's, in one instruction
+## where `smulh`, `mul` and a sign compare take three. The stub still reports `n * 2`.
+fn Gen.double_checked(mut self, i mir.Inst) bool
+    mut n := i.arg(0)
+    if self.imm(i.arg(1)) != 2
+        if self.imm(i.arg(0)) != 2
+            return false
+        n = i.arg(1)
+    if mir.opt_off("mul2")
+        return false
+    r := self.gpr(n, S0)
+    d := self.out_checked(i.dst, i)
+    self.a.alu_rr("adds", d, r, r)
+    self.a.b_cond(VS, self.stub(0, i.arg(0), i.arg(1), i.site, "*"))
+    self.put_gpr(i.dst, d)
+    true
 
 fn Gen.finish_add(mut self, i mir.Inst, d int, inplace bool)
     if i.site >= 0
