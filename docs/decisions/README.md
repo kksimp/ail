@@ -1296,3 +1296,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |
 | [1537](1537-listen-options.md) | `net.listen_with`: backlog, `SO_REUSEPORT`, adopting an inherited listener, `l.fd()` (std.net.103) *(delegated)* | Accepted | 2026-12-04 |
 | [1538](1538-drop-privileges.md) | `proc.drop_privileges(user, group)`: a root server gives root up after binding (std.proc.16) *(delegated)* | Accepted | 2026-12-04 |
+| [1481](1481-small-struct-fields-in-place.md) | A small struct field is stored in its parent struct's slots (mem.layout.6) *(delegated)* | Accepted | 2026-12-03 |
+| [1482](1482-list-fields-in-place.md) | A struct's list field keeps its header words in the struct (mem.layout.7) *(delegated)* | Accepted | 2026-12-03 |

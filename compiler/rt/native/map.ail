@@ -99,7 +99,7 @@ fn map_hash(kind int, k int) int
 # shapes (a struct or tuple, one word per field), `E` or `H` n `;` and n variants
 # `V` m `;` and m shapes (an enum whose first word is the variant, or, as `H`, whose header word holds it), `O` and
 # a shape (an optional: 0 is `none`, and a word, float or optional inside is
-# boxed), `I` and an `S` shape (a variant's struct kept in the object: its fields are consecutive words, mem.layout.2), `@` n `;` (the shape at offset n: a type that holds itself), `_` (a
+# boxed), `I` and an `S` shape (a variant's struct kept in the object: its fields are consecutive words, mem.layout.2), `J` and an `L` shape (a struct field's list header kept in the struct, three words, mem.layout.7), `@` n `;` (the shape at offset n: a type that holds itself), `_` (a
 # struct field that `impl Hash ... uses` leaves out: neither hashed nor compared).
 
 fn shape_at(sh int, p int) int
@@ -124,7 +124,7 @@ fn shape_semi(sh int, p int) int
 ## The index after the shape that starts at `p`.
 fn shape_end(sh int, p int) int
     c := shape_at(sh, p)
-    if c == 76 or c == 79 or c == 73
+    if c == 76 or c == 79 or c == 73 or c == 74
         return shape_end(sh, p + 1)
     if c == 64
         return shape_semi(sh, p + 1)
@@ -196,8 +196,15 @@ fn shape_hash(sh int, p int, v int, h int) int
         n := shape_num(sh, p + 1)
         mut i := shape_semi(sh, p + 1)
         mut r := h
-        for k in 0..n
-            r = shape_hash(sh, i, load64(v + 8 * k), r)
+        mut w := 0
+        for _ in 0..n
+            if shape_at(sh, i) == 74
+                # `J` and an `L` shape: a list header kept in the struct, three words (mem.layout.7).
+                r = shape_hash(sh, i + 1, v + 8 * w, r)
+                w += 3
+            else
+                r = shape_hash(sh, i, load64(v + 8 * w), r)
+                w += 1
             i = shape_end(sh, i)
         return r
     tag := shape_tag(c, v)
@@ -253,9 +260,16 @@ fn shape_eq(sh int, p int, a int, b int) bool
     if c == 83
         n := shape_num(sh, p + 1)
         mut i := shape_semi(sh, p + 1)
-        for k in 0..n
-            if not shape_eq(sh, i, load64(a + 8 * k), load64(b + 8 * k))
-                return false
+        mut w := 0
+        for _ in 0..n
+            if shape_at(sh, i) == 74
+                if not shape_eq(sh, i + 1, a + 8 * w, b + 8 * w)
+                    return false
+                w += 3
+            else
+                if not shape_eq(sh, i, load64(a + 8 * w), load64(b + 8 * w))
+                    return false
+                w += 1
             i = shape_end(sh, i)
         return true
     tag := shape_tag(c, a)

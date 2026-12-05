@@ -1,0 +1,84 @@
+## List fields kept in place (mem.layout.7): a struct keeps a list field's header words in its
+## own slots; pushes, copies, mut arguments, keys, refs, flat lists and reused loop lists see the same values.
+struct O
+    a int
+    xs List[int]
+    names List[str]
+
+struct Box
+    o O
+    tag str
+
+fn grow(mut xs List[int], n int)
+    for i in 0..n
+        xs.push(i)
+
+fn reset(mut o O)
+    o = O(a: 0, xs: [9], names: [])
+
+fn total(mut xs List[int]) int
+    mut t := 0
+    for x in xs
+        t += x
+    t
+
+struct S
+    a int
+    xs List[int]
+
+struct Tm
+    k int
+    args List[List[int]]
+
+fn steal_and_reuse()
+    mut s := S(a: 1, xs: [1, 2, 3])
+    xs := s.xs
+    s.xs = []
+    print("{xs} {s.xs}")
+    mut ts := [Tm(k: 0, args: [[1]]), Tm(k: 1, args: [[2]])]
+    for b in 0..ts.len()
+        mut u := ts[b]
+        u.args = [[a + 1 for a in ys] for ys in u.args]
+        ts[b] = u
+    print("{ts[0].args} {ts[1].args}")
+
+fn main()
+    steal_and_reuse()
+    mut o := O(a: 1, xs: [], names: [])
+    o.xs.push(5)
+    o.names.push("a")
+    grow(mut o.xs, 3)
+    print("{o.xs} {o.names} {o.xs.len()}")
+    mut p := o
+    p.xs.push(99)
+    p.xs[0] = -1
+    print("{o.xs} {p.xs} {o == p}")
+    q := p.xs
+    p.xs = [7, 8]
+    print("{q} {p.xs}")
+    reset(mut p)
+    print("{p.xs} {p.a}")
+    mut all := List[O]()
+    for i in 0..2000
+        all.push(O(a: i, xs: [i, i + 1], names: ["n{i}"]))
+    all[3].xs.push(42)
+    mut keep := List[ref O]()
+    for i in 0..300000
+        keep.push(ref O(a: i, xs: [], names: []))
+    for i in 0..1000
+        keep[i].xs.push(i)
+    mut t := 0
+    for k in keep
+        t += k.xs.len() + k.a
+    print("{all[3].xs} {all[1999].names} {t}")
+    mut s := Set[O]()
+    s.add(o)
+    s.add(O(a: 1, xs: [5, 0, 1, 2], names: ["a"]))
+    mut m := Map[O, int]()
+    m[o] = 3
+    print("{s.len()} {m.get(O(a: 1, xs: [5, 0, 1, 2], names: ["a"])) else -1}")
+    mut b := Box(o: o, tag: "t")
+    b.o.xs.push(6)
+    print("{b.o.xs} {o.xs} {b}")
+    sorted := [O(a: 2, xs: [1], names: []), O(a: 1, xs: [2], names: [])]
+    print([x.a for x in sorted])
