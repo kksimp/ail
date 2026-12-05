@@ -60,7 +60,7 @@ fn qt_out(q int, p int, n int) int
         fresh := alloc_raw(cap, KIND_BYTES)
         if len > 0
             copy_bytes(fresh, load64(b), len)
-        store64(b, fresh)
+        store_wb_put(b, fresh)
         store64(b + 16, cap)
     copy_bytes(load64(b) + len, p, n)
     store64(b + 8, len + n)
@@ -74,7 +74,7 @@ fn qt_keys(q int, hl int, read bool, secret int)
     level := if count == 0 then 2 else 3
     keep := alloc_raw(hl, KIND_BYTES)
     copy_bytes(keep, secret, hl)
-    store64(q + QT_SEC + 16 * level + (if read then 0 else 8), keep)
+    store_wb_put(q + QT_SEC + 16 * level + (if read then 0 else 8), keep)
     store64(nk, count + 1)
 
 ## `net.quic_tls(l, protocols, params)` (std.net.105): a handshake that
@@ -122,7 +122,7 @@ fn net_quic_tls(l int, protocols List[int], params str, at str) int
     hh := net_add(QT_NOFD, NET_QUIC, "", addr)
     o := net_obj(hh)
     ts_attach(o, set)
-    store64(load64(o + NET_TLS) + TSS_QUIC, q)
+    store_wb_put(load64(o + NET_TLS) + TSS_QUIC, q)
     net_wrap(hh)
 
 ## The socket object of a QUIC handshake handle, or 0 after a failure.
@@ -262,7 +262,7 @@ fn qt_hello_checks(st int, q int, hs int, m int) int
             return 0
         if ty == 57
             params = off + 4
-            store64(q + QT_PEER, str_addr(crypto_bytes_of(d, dl)))
+            store_wb_put(q + QT_PEER, str_addr(crypto_bytes_of(d, dl)))
         if ty == 16
             alpn = true
         if ty == 43 and dl >= 1
