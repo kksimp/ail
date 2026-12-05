@@ -23,8 +23,9 @@ three more things, all listed in the Allium web server's v1 spec (section 5.4):
    field, as `net.options()` and `proc.options()` are. Fields: `reuse_port` (false), `backlog` (511), `fd` (-1). New
    needs become new fields, not new functions.
 2. **`listen` keeps its backlog of 128**, so no existing program changes; `listen_options()` defaults to nginx's 511.
-3. **`fd` adopts an inherited listening socket**, checked with `SO_ACCEPTCONN` so a wrong number fails clearly instead
-   of failing on the first `accept`. **`l.fd()`** gives a listener's descriptor to pass on.
+3. **`fd` adopts an inherited listening socket**, checked so a wrong number fails clearly instead of failing on the first
+   `accept`: it must be a stream socket (`SO_TYPE`) that listens (`SO_ACCEPTCONN` on Linux; macOS has no such option, so
+   there `listen(2)` is called again, which keeps a listening socket listening and refuses a connected one). **`l.fd()`** gives a listener's descriptor to pass on.
 4. **No new inheritance mechanism.** The runtime opens sockets without close-on-exec, so on Linux and macOS a child
    started with `std.proc` already holds them; the spec now states that, and the handoff is "pass `l.fd()` in an
    argument or the environment".

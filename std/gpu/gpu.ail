@@ -11,6 +11,7 @@
 use std.mem
 use std.env
 use std.gpu.ptx
+use std.gpu.msl
 
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "ail:rt" fn gpu_vec_sync() int
@@ -36,6 +37,19 @@ pub struct Device
     vk int
     ## The CUDA context (std.gpu.58); 0 on Metal and Vulkan. `dev` is then the CUDA device number.
     cu int = 0
+    ## The MSL libraries `pipeline` compiled, by source (std.gpu.4): a source is compiled once a device.
+    libs ref LibCache
+
+## The libraries of a device's `pipeline` calls: `libs[i]` compiled from `srcs[i]`; on Vulkan `tr[i]` translated from
+## `srcs[i]` (std.gpu.61).
+struct LibCache
+    srcs List[str]
+    libs List[int]
+    tr List[msl.Library] = []
+    ## CUDA (std.gpu.61): the device memory of the argument blocks and its host copy, kept between commands and grown.
+    arena int = 0
+    arena_host int = 0
+    arena_cap int = 0
 
 ## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
 ## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
@@ -68,6 +82,8 @@ pub struct Pipeline
     dev int = 0
     ## CUDA only (std.gpu.58): the context; `lib` is the module and `func` the kernel.
     cu int = 0
+    ## Vulkan only (std.gpu.61): a kernel translated from MSL, whose state block holds its pipeline of each threadgroup width.
+    msl int = 0
 
 ## True for a pipeline of the Vulkan host (std.gpu.22).
 pub fn Pipeline.vulkan(self) bool
@@ -204,7 +220,13 @@ pub fn open() Device ! GpuError
         # An NVIDIA device runs the kernels through CUDA where its driver is installed (std.gpu.58); a host whose CUDA
         # driver finds no device goes on to Vulkan.
         if host != "vulkan" and cu_driver_present()
-            cuda := cu_open() else Device(dev: 0, queue: 0, label: "", vk: 0)
+            cuda := cu_open() else Device(
+                dev: 0,
+                queue: 0,
+                label: "",
+                vk: 0,
+                libs: ref LibCache(srcs: [], libs: []),
+            )
             if cuda.cu != 0
                 return cuda
         if fs.exists("/proc/self") or vk_windows()
@@ -217,7 +239,13 @@ pub fn open() Device ! GpuError
         queue := msg0(dev, "newCommandQueue")
         if queue == 0
             return GpuError(why: "std.gpu.1: cannot make a command queue")
-        Device(dev: dev, queue: queue, label: text_of(msg0(dev, "name")), vk: 0)
+        Device(
+            dev: dev,
+            queue: queue,
+            label: text_of(msg0(dev, "name")),
+            vk: 0,
+            libs: ref LibCache(srcs: [], libs: []),
+        )
 
 ## Opens the Vulkan device explicitly, on any host that has a Vulkan loader (`libvulkan.so.1`; on macOS a link to MoltenVK in
 ## the directory `AIL_VULKAN_DIR`, with `DYLD_LIBRARY_PATH` naming it), for comparing it with Metal (std.gpu.22).
@@ -329,24 +357,44 @@ pub fn Buffer.read_i32(self, n int) List[int]
     self.take(n * 4).i32s_le(0, n)
 
 ## Compiles the MSL `source` and makes a pipeline of its kernel `entry`
-## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text.
+## (std.gpu.4). A compile error is a `GpuError` carrying the compiler's text. A source this device already compiled is not
+## compiled again: its library is kept for the device's life.
 pub fn Device.pipeline(self, source str, entry str) Pipeline ! GpuError
+    if self.vk != 0 or self.cu != 0
+        for i in 0..self.libs.srcs.len()
+            if self.libs.srcs[i] == source
+                return Library(lib: 0, tr: [self.libs.tr[i]]).pipeline(self, entry)
+        lib := self.library(source)?
+        self.libs.srcs.push(source)
+        self.libs.libs.push(0)
+        self.libs.tr.push(lib.tr[0])
+        return lib.pipeline(self, entry)
     if self.spirv()
-        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan or CUDA; use a kernel's own pipeline function")
+        return GpuError(why: "std.gpu.61: MSL source runs on Metal and Vulkan; the CUDA host takes a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
-        src := ns_string(source)
-        opts := compile_options()
-        lib := msg3(self.dev, "newLibraryWithSource:options:error:", src, opts, addr_int(err))
-        if opts != 0
-            msg0(opts, "release")
+        mut lib := 0
+        for i in 0..self.libs.srcs.len()
+            if self.libs.srcs[i] == source
+                lib = self.libs.libs[i]
         if lib == 0
-            text := error_text(err.read())
-            mem.free(err)
-            return GpuError(why: "std.gpu.4: {text}")
+            src := ns_string(source)
+            opts := compile_options()
+            lib = msg3(self.dev, "newLibraryWithSource:options:error:", src, opts, addr_int(err))
+            if opts != 0
+                msg0(opts, "release")
+            if lib == 0
+                text := error_text(err.read())
+                mem.free(err)
+                return GpuError(why: "std.gpu.4: {text}")
+            # the cache's own reference; each pipeline takes one more
+            self.libs.srcs.push(source)
+            self.libs.libs.push(lib)
+        msg0(lib, "retain")
         func := msg1(lib, "newFunctionWithName:", ns_string(entry))
         if func == 0
             mem.free(err)
+            msg0(lib, "release")
             return GpuError(why: "std.gpu.4: no kernel named `{entry}`")
         err.write(0)
         pso := msg2(self.dev, "newComputePipelineStateWithFunction:error:", func, addr_int(err))
@@ -777,6 +825,29 @@ pub fn Vec.to_list(self) List[float]
 ## The `i`th number; traps outside `0..len`.
 pub fn Vec.get(self, i int) float
     self.to_list()[i]
+
+## Writes `xs` into the vector from index `at`, in place (std.gpu.57, kksimp/ail#1649 part 2): `v.put(at, [f(..) par for r in 0..n])` offloaded under
+## `--accel` is one queued dispatch writing the vector's own buffer, with no wait and no new buffer (a residual add,
+## a KV append at a position). Elsewhere the list is computed and copied in, waiting for the device first. A copy
+## of a device vector shares its buffer. Traps when `at .. at + xs.len()` is outside the vector.
+pub fn Vec.put(mut self, at int, xs List[float])
+    assert(
+        at >= 0 and at <= self.n - xs.len(),
+        "std.gpu.57: put of {xs.len()} numbers at {at} outside a vector of {self.n}",
+    )
+    if self.dev == 0
+        for k in 0..xs.len()
+            self.host[at + k] = xs[k]
+        return
+    if xs.is_empty()
+        return
+    mut b := List[u8]()
+    b.push_f32s_le([x.to_f32() for x in xs])
+    raw := bytes.from_list(b)
+    unsafe
+        base := gpu_vec_ptr(self.dev)
+        assert(base != 0, "std.gpu.8: the queued kernels did not complete")
+        copy_in(false, base + 4 * at, gpu_vec_addr(raw), raw.len())
 
 ## Gives the device buffer back. The vector is not used afterwards.
 pub fn Vec.free(self)
@@ -3095,6 +3166,18 @@ pub fn Device.cuda(self) bool
 pub fn Device.spirv(self) bool
     self.vk != 0 or self.cu != 0
 
+## True where `Device.library` takes std.gpu's MSL kernels (std.gpu.61): Metal compiles them, Vulkan with buffer addresses
+## runs their SPIR-V translation. Kernels with `simdgroup_matrix` types stay Metal only.
+pub fn Device.msl(self) bool
+    if self.vk != 0
+        return vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_ADDR) != 0
+    true
+
+## True where the MSL kernels that use SIMD-group operations also run (std.gpu.61): on Vulkan the device must run subgroups of
+## 32 or 64 lanes (a 64-lane subgroup holds two SIMD groups).
+pub fn Device.msl_simd(self) bool
+    self.msl() and (self.vk == 0 or self.vk_simd32())
+
 ## A pipeline of the SPIR-V `code` over `nbufs` buffers, `nconsts` constants and `local` threads a group, on Vulkan or CUDA.
 fn Device.spv_pipeline(self, code List[int], nbufs int, nconsts int, local int) Pipeline ! GpuError
     if self.cu != 0
@@ -3201,6 +3284,12 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkEnumeratePhysicalDevices(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceProperties(pd int, out int)
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceFeatures(pd int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceFeatures2(pd int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceProperties2(pd int, out int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetBufferDeviceAddress(dev int, info int) int
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetPhysicalDeviceQueueFamilyProperties(
     pd int,
@@ -3387,6 +3476,17 @@ VK_ROW_GROUPS := 32768
 VK_ST_WORDS := 80
 VK_ST_LOCAL := 40
 VK_ST_HEAPS := 48
+## std.gpu.61: what translated kernels may use (`VK_MSL_*` bits), and the subgroup sizes: the default, smallest and largest.
+VK_ST_MSL := 41
+VK_ST_SUB := 42
+VK_ST_SUBMIN := 43
+VK_ST_SUBMAX := 44
+VK_MSL_ADDR := 1
+VK_MSL_F16 := 2
+VK_MSL_I8 := 4
+VK_MSL_I16 := 8
+VK_MSL_SIZES := 16
+VK_MSL_FULL := 32
 
 ## `n` zeroed words of host memory for a Vulkan structure.
 fn vk_rec(n int) *int
@@ -3474,7 +3574,7 @@ fn vk_open() Device ! GpuError
     unsafe
         app := vk_rec(7)
         app.offset(2).write(addr_of(mem.cstr("ail")))
-        app.offset(5).write(w32(0, 4198400))
+        app.offset(5).write(w32(0, 4206592))
         ci := vk_rec(8)
         ci.write(1)
         ci.offset(3).write(addr_int(app))
@@ -3528,11 +3628,20 @@ fn vk_open() Device ! GpuError
         have := vk_rec(28)
         vkGetPhysicalDeviceFeatures(best, addr_int(have))
         wide := vk_u32(addr_int(have), 156) != 0 and vk_u32(addr_int(have), 160) != 0
-        feat := vk_rec(28)
+        bprops := vk_rec(130)
+        vkGetPhysicalDeviceProperties(best, addr_int(bprops))
+        api := vk_u32(addr_int(bprops), 0)
+        feat := vk_rec(30)
+        msl_bits := if api >= 4202496 then vk_msl_features(best, api, feat) else 0
         if wide
-            feat.offset(19).write(w32(0, 1))
-            feat.offset(20).write(1)
-            dci.offset(8).write(addr_int(feat))
+            feat.offset(21).write(w32(0, 1))
+        has_i16 := if msl_bits.bit_and(VK_MSL_I16) != 0 then 1 else 0
+        feat.offset(22).write(w32(if wide then 1 else 0, has_i16))
+        if api >= 4202496
+            feat.write(1000059000)
+            dci.offset(1).write(addr_int(feat))
+        elif wide
+            dci.offset(8).write(addr_int(feat) + 16)
         vk_check(vkCreateDevice(best, addr_int(dci), 0, addr_int(cell)), "vkCreateDevice")?
         dev := cell.read()
         vkGetDeviceQueue(dev, best_family, 0, addr_int(cell))
@@ -3565,7 +3674,99 @@ fn vk_open() Device ! GpuError
         # go to its own memory.
         if best_score == 4
             st.offset(VK_ST_LOCAL).write(1)
-        Device(dev: dev, queue: queue, label: best_name, vk: addr_int(st))
+        st.offset(VK_ST_MSL).write(msl_bits)
+        if api >= 4198400
+            sub := vk_subgroups(best, api)
+            st.offset(VK_ST_SUB).write(sub[0])
+            st.offset(VK_ST_SUBMIN).write(sub[1])
+            st.offset(VK_ST_SUBMAX).write(sub[2])
+        Device(
+            dev: dev,
+            queue: queue,
+            label: best_name,
+            vk: addr_int(st),
+            libs: ref LibCache(srcs: [], libs: []),
+        )
+
+## The features translated kernels use (std.gpu.61), where the device has them: chained from `feat` (a
+## `VkPhysicalDeviceFeatures2` the device is created with) as the Vulkan 1.1, 1.2 and 1.3 feature records. The bits of
+## `VK_MSL_*` it enabled; `VK_MSL_ADDR` needs buffer device addresses and 8- and 16-bit storage buffer access.
+fn vk_msl_features(pd int, api int, feat *int) int
+    unsafe
+        q11 := vk_rec(8)
+        q12 := vk_rec(26)
+        q13 := vk_rec(10)
+        q2 := vk_rec(30)
+        q2.write(1000059000)
+        q2.offset(1).write(addr_int(q11))
+        q11.write(49)
+        q11.offset(1).write(addr_int(q12))
+        q12.write(51)
+        has13 := api >= 4206592
+        if has13
+            q12.offset(1).write(addr_int(q13))
+        q13.write(53)
+        vkGetPhysicalDeviceFeatures2(pd, addr_int(q2))
+        on11 := vk_u32(addr_int(q11), 16) != 0
+        on8 := vk_u32(addr_int(q12), 24) != 0
+        f16 := vk_u32(addr_int(q12), 44) != 0
+        has_i8 := vk_u32(addr_int(q12), 48) != 0
+        ext := vk_u32(addr_int(q12), 152) != 0
+        bda := vk_u32(addr_int(q12), 168) != 0
+        has_i16 := vk_u32(addr_int(q2), 16 + 4 * 41) != 0
+        sizes := has13 and vk_u32(addr_int(q13), 44) != 0
+        full := has13 and vk_u32(addr_int(q13), 48) != 0
+        e11 := vk_rec(8)
+        e12 := vk_rec(26)
+        e13 := vk_rec(10)
+        e11.write(49)
+        e11.offset(1).write(addr_int(e12))
+        e12.write(51)
+        e13.write(53)
+        if has13
+            e12.offset(1).write(addr_int(e13))
+        feat.offset(1).write(addr_int(e11))
+        mut bits := 0
+        if bda and on8 and on11
+            bits = VK_MSL_ADDR
+            e11.offset(2).write(1)
+            e12.offset(3).write(1)
+            e12.offset(21).write(1)
+            if ext
+                e12.offset(19).write(1)
+        if f16
+            bits = bits.bit_or(VK_MSL_F16)
+            e12.offset(5).write(w32(0, 1))
+        if has_i8
+            bits = bits.bit_or(VK_MSL_I8)
+            e12.offset(6).write(w32(1, 0))
+        if has_i16
+            bits = bits.bit_or(VK_MSL_I16)
+        if sizes
+            bits = bits.bit_or(VK_MSL_SIZES)
+            e13.offset(5).write(w32(0, 1))
+        if full
+            bits = bits.bit_or(VK_MSL_FULL)
+            e13.offset(6).write(1)
+        bits
+
+## The device's subgroup sizes: the default, the smallest and the largest (equal without size control).
+fn vk_subgroups(pd int, api int) List[int]
+    unsafe
+        sg := vk_rec(4)
+        sc := vk_rec(4)
+        sg.write(1000094000)
+        if api >= 4206592
+            sg.offset(1).write(addr_int(sc))
+        sc.write(1000225000)
+        p2 := vk_rec(134)
+        p2.write(1000059001)
+        p2.offset(1).write(addr_int(sg))
+        vkGetPhysicalDeviceProperties2(pd, addr_int(p2))
+        size := vk_u32(addr_int(sg), 16)
+        lo := vk_u32(addr_int(sc), 16)
+        hi := vk_u32(addr_int(sc), 20)
+        [size, if lo > 0 then lo else size, if hi > 0 then hi else size]
 
 ## A host-visible, coherent Vulkan buffer of `size` bytes (rounded up to whole words), zeroed and mapped for good.
 fn Device.vk_buffer(self, size int) Buffer ! GpuError
@@ -3602,8 +3803,9 @@ fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
         bci := vk_rec(7)
         bci.write(12)
         bci.offset(3).write(words * 8)
-        # storage, and the source and destination of a staging copy
-        bci.offset(4).write(35)
+        # storage, and the source and destination of a staging copy; with an address for translated kernels (std.gpu.61)
+        addr := vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_ADDR) != 0
+        bci.offset(4).write(if addr then 35 + 131072 else 35)
         cell := vk_rec(1)
         vk_check(vkCreateBuffer(self.dev, addr_int(bci), 0, addr_int(cell)), "vkCreateBuffer")?
         buf := cell.read()
@@ -3617,6 +3819,11 @@ fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
                 ai.write(5)
                 ai.offset(2).write(req.read())
                 ai.offset(3).write(t)
+                if addr
+                    fl := vk_rec(3)
+                    fl.write(1000060000)
+                    fl.offset(2).write(2)
+                    ai.offset(1).write(addr_int(fl))
                 r := vkAllocateMemory(self.dev, addr_int(ai), 0, addr_int(cell)).to_int()
                 if r == 0
                     memory = cell.read()
@@ -3660,7 +3867,13 @@ VK_STAGE_BYTES := 67108864
 ## Copies the `n` bytes at the host address `src` into this device-memory buffer from byte `at`, through a mapped staging
 ## buffer of at most `VK_STAGE_BYTES` (std.gpu.59). Kernels submitted later see the bytes.
 fn Buffer.vk_staged_in(self, at int, src int, n int)
-    st := Device(dev: self.dev, queue: vk_st(self.vk, 3), label: "", vk: self.vk)
+    st := Device(
+        dev: self.dev,
+        queue: vk_st(self.vk, 3),
+        label: "",
+        vk: self.vk,
+        libs: ref LibCache(srcs: [], libs: []),
+    )
     stage := st.vk_make(n.min(VK_STAGE_BYTES), false) else
         assert(false, "std.gpu.59: no memory for a staging buffer")
         return
@@ -3680,7 +3893,13 @@ fn Buffer.vk_staged_in(self, at int, src int, n int)
 fn Buffer.vk_staged_out(self, n int) bytes
     if n <= 0
         return bytes.from_list(List[u8]())
-    st := Device(dev: self.dev, queue: vk_st(self.vk, 3), label: "", vk: self.vk)
+    st := Device(
+        dev: self.dev,
+        queue: vk_st(self.vk, 3),
+        label: "",
+        vk: self.vk,
+        libs: ref LibCache(srcs: [], libs: []),
+    )
     stage := st.vk_make(n, false) else
         assert(false, "std.gpu.59: no memory for a staging buffer")
         return bytes.from_list(List[u8]())
@@ -3820,6 +4039,131 @@ fn Device.vk_pipeline_local(
             dev: self.dev,
         )
 
+## The device address a translated kernel sees as the buffer's start (std.gpu.61).
+fn Buffer.vk_address(self) int
+    unsafe
+        info := vk_rec(3)
+        info.write(1000244001)
+        info.offset(2).write(self.obj)
+        vkGetBufferDeviceAddress(self.dev, addr_int(info)) + self.at
+
+## The words of a translated kernel's state block: module, layout, flags (1 grouped, 2 SIMD), cached pipelines, then
+## (width, pipeline) pairs.
+VK_MSL_WORDS := 36
+
+## A pipeline of a kernel translated from MSL (std.gpu.61): no descriptors, one push constant (the argument block's
+## address); the pipeline of each threadgroup width is made when a job first asks for it.
+fn Device.vk_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
+    bits := vk_st(self.vk, VK_ST_MSL)
+    if bits.bit_and(VK_MSL_ADDR) == 0
+        return GpuError(why: "std.gpu.61: this Vulkan device has no buffer device addresses or 8- and 16-bit storage access, which translated kernels need")
+    if k.simd and not self.vk_simd32()
+        return GpuError(why: "std.gpu.61: the kernel `{k.name}` uses SIMD-group operations of 32 lanes, and this device runs subgroups of {vk_st(self.vk, VK_ST_SUBMIN)} to {vk_st(self.vk, VK_ST_SUBMAX)}")
+    unsafe
+        code := k.words
+        arr := vk_rec((code.len() + 1) / 2)
+        for i in 0..code.len()
+            w := arr.offset(i / 2)
+            w.write(w.read().bit_or(code[i].bit_and(4294967295).shl(32 * (i % 2))))
+        smci := vk_rec(5)
+        smci.write(16)
+        smci.offset(3).write(code.len() * 4)
+        smci.offset(4).write(addr_int(arr))
+        cell := vk_rec(1)
+        vk_check(
+            vkCreateShaderModule(self.dev, addr_int(smci), 0, addr_int(cell)),
+            "vkCreateShaderModule",
+        )?
+        module := cell.read()
+        range := vk_rec(2)
+        range.write(32)
+        range.offset(1).write(8)
+        plci := vk_rec(7)
+        plci.write(30)
+        plci.offset(4).write(1)
+        plci.offset(5).write(addr_int(range))
+        vk_check(
+            vkCreatePipelineLayout(self.dev, addr_int(plci), 0, addr_int(cell)),
+            "vkCreatePipelineLayout",
+        )?
+        blk := vk_rec(VK_MSL_WORDS)
+        blk.write(module)
+        blk.offset(1).write(cell.read())
+        blk.offset(2).write((if k.grouped then 1 else 0) + (if k.simd then 2 else 0))
+        Pipeline(
+            lib: module,
+            func: 0,
+            pso: 0,
+            width: 1024,
+            layout: cell.read(),
+            nbufs: k.nbufs,
+            nconsts: k.nconsts,
+            dev: self.dev,
+            msl: addr_int(blk),
+        )
+
+## True when the device runs subgroups of 32 lanes, or of 64 (a SIMD group is then half of one, std.gpu.61).
+fn Device.vk_simd32(self) bool
+    lo := vk_st(self.vk, VK_ST_SUBMIN)
+    hi := vk_st(self.vk, VK_ST_SUBMAX)
+    sized := vk_st(self.vk, VK_ST_MSL).bit_and(VK_MSL_SIZES) != 0
+    if sized
+        return (lo <= 32 and hi >= 32) or (lo <= 64 and hi >= 64)
+    sub := vk_st(self.vk, VK_ST_SUB)
+    sub == 32 or sub == 64
+
+## The `VkPipeline` of a translated kernel for threadgroups of `width` threads, made once (std.gpu.61).
+fn Device.vk_msl_pso(self, p Pipeline, width int) int ! GpuError
+    unsafe
+        blk := vk_words(p.msl)
+        n := blk.offset(3).read()
+        for i in 0..n
+            if blk.offset(4 + 2 * i).read() == width
+                return blk.offset(5 + 2 * i).read()
+        flags := blk.offset(2).read()
+        data := vk_rec(1)
+        data.write(width)
+        entry := vk_rec(2)
+        entry.offset(1).write(4)
+        spec := vk_rec(4)
+        spec.write(1)
+        spec.offset(1).write(addr_int(entry))
+        spec.offset(2).write(4)
+        spec.offset(3).write(addr_int(data))
+        cpci := vk_rec(12)
+        cpci.write(29)
+        cpci.offset(3).write(18)
+        cpci.offset(5).write(w32(0, 32))
+        if flags.bit_and(2) != 0
+            bits := vk_st(self.vk, VK_ST_MSL)
+            lo := vk_st(self.vk, VK_ST_SUBMIN)
+            hi := vk_st(self.vk, VK_ST_SUBMAX)
+            if bits.bit_and(VK_MSL_SIZES) != 0
+                want := if lo <= 32 and hi >= 32 then 32 else 64
+                if width % want != 0
+                    return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
+                req := vk_rec(3)
+                req.write(1000225001)
+                req.offset(2).write(want)
+                cpci.offset(4).write(addr_int(req))
+                full := if bits.bit_and(VK_MSL_FULL) != 0 then 2 else 0
+                cpci.offset(5).write(w32(full, 32))
+        cpci.offset(6).write(blk.read())
+        cpci.offset(7).write(addr_of(mem.cstr("main")))
+        cpci.offset(8).write(addr_int(spec))
+        cpci.offset(9).write(blk.offset(1).read())
+        cell := vk_rec(1)
+        vk_check(
+            vkCreateComputePipelines(self.dev, 0, 1, addr_int(cpci), 0, addr_int(cell)),
+            "vkCreateComputePipelines",
+        )?
+        pso := cell.read()
+        if n < (VK_MSL_WORDS - 4) / 2
+            blk.offset(4 + 2 * n).write(width)
+            blk.offset(5 + 2 * n).write(pso)
+            blk.offset(3).write(n + 1)
+        pso
+
 ## Runs the jobs in one command buffer, with a barrier between dispatches, and waits for the queue.
 fn Device.vk_run(self, jobs List[Job]) ! GpuError
     mut live := List[Job]()
@@ -3832,23 +4176,41 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             live.push(j)
     if live.len() == 0
         return
+    # std.gpu.61: the argument blocks of the translated kernels, in one host-visible buffer
+    mut arena_bytes := 0
+    for j in live
+        if j.p.msl != 0
+            arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+    arena := if arena_bytes > 0 then self.vk_make(arena_bytes, false)? else Buffer(
+        obj: 0,
+        base: 0,
+        size: 0,
+        vmem: 0,
+        dev: 0,
+    )
+    arena_addr := if arena_bytes > 0 then arena.vk_address() else 0
     unsafe
         mut total := 0
+        mut sets := 0
         for j in live
-            total += j.bufs.len()
-        psz := vk_rec(1)
-        psz.write(w32(7, total))
-        dpci := vk_rec(5)
-        dpci.write(33)
-        dpci.offset(2).write(w32(0, live.len()))
-        dpci.offset(3).write(1)
-        dpci.offset(4).write(addr_int(psz))
+            if j.p.msl == 0
+                total += j.bufs.len()
+                sets += 1
         cell := vk_rec(1)
-        vk_check(
-            vkCreateDescriptorPool(self.dev, addr_int(dpci), 0, addr_int(cell)),
-            "vkCreateDescriptorPool",
-        )?
-        dpool := cell.read()
+        mut dpool := 0
+        if sets > 0
+            psz := vk_rec(1)
+            psz.write(w32(7, total.max(1)))
+            dpci := vk_rec(5)
+            dpci.write(33)
+            dpci.offset(2).write(w32(0, sets))
+            dpci.offset(3).write(1)
+            dpci.offset(4).write(addr_int(psz))
+            vk_check(
+                vkCreateDescriptorPool(self.dev, addr_int(dpci), 0, addr_int(cell)),
+                "vkCreateDescriptorPool",
+            )?
+            dpool = cell.read()
         cbai := vk_rec(4)
         cbai.write(40)
         cbai.offset(2).write(vk_st(self.vk, 5))
@@ -3866,7 +4228,12 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         bar := vk_rec(3)
         bar.write(46)
         bar.offset(2).write(w32(64, 96))
+        mut at := 0
         for j in live
+            if j.p.msl != 0
+                at = self.vk_msl_job(cb.read(), j, arena.base, arena_addr, at)?
+                vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+                continue
             nb := j.bufs.len()
             lc := vk_rec(1)
             lc.write(j.p.func)
@@ -3920,7 +4287,45 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
         vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
         vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cb))
-        vkDestroyDescriptorPool(self.dev, dpool, 0)
+        if dpool != 0
+            vkDestroyDescriptorPool(self.dev, dpool, 0)
+        if arena_bytes > 0
+            arena.release()
+
+## Records one job of a translated kernel (std.gpu.61): its argument block at byte `at` of the arena (mapped at `base`,
+## device address `addr`), the push constant, the dispatch. The next free byte of the arena.
+fn Device.vk_msl_job(self, cb int, j Job, base int, addr int, at int) int ! GpuError
+    width := if j.tg > 0 then j.tg else 64
+    mut flags := 0
+    unsafe
+        flags = vk_words(j.p.msl).offset(2).read()
+    if flags.bit_and(1) != 0 and j.n % width != 0
+        return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
+    pso := self.vk_msl_pso(j.p, width)?
+    unsafe
+        blk := vk_words(base + at)
+        blk.write(j.n)
+        for k in 0..j.bufs.len()
+            off := if k < j.offs.len() then j.offs[k] else 0
+            blk.offset(1 + k).write(j.bufs[k].vk_address() + off)
+        cw := base + at + 8 + 8 * j.bufs.len()
+        for k in 0..j.consts.len()
+            w := vk_words(cw + 4 * k - (cw + 4 * k) % 8)
+            sh := 32 * ((cw + 4 * k) % 8 / 4)
+            keep := w.read().bit_and(4294967295.shl(32 - sh))
+            w.write(keep.bit_or(j.consts[k].bit_and(4294967295).shl(sh)))
+        pc := vk_rec(1)
+        pc.write(addr + at)
+        vkCmdBindPipeline(cb, 1, pso)
+        vkCmdPushConstants(cb, j.p.layout, 32, 0, 8, addr_int(pc))
+        groups := (j.n + width - 1) / width
+        vkCmdDispatch(
+            cb,
+            groups.min(VK_ROW_GROUPS),
+            (groups + VK_ROW_GROUPS - 1) / VK_ROW_GROUPS,
+            1,
+        )
+    at + (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
 
 ## Writes `xs` to the start of the buffer as binary64, 8 bytes a number (std.gpu.10): the bits a `ulong` kernel reads.
 pub fn Buffer.write_f64(self, xs List[float])
@@ -3944,11 +4349,17 @@ pub fn f64_halves(x float) List[int]
 ## compiling the source again.
 pub struct Library
     lib int
+    ## Vulkan (std.gpu.61): the parsed MSL, whose kernels are translated to SPIR-V when asked for.
+    tr List[msl.Library] = []
 
 ## Compiles the MSL `source` once (std.gpu.4).
 pub fn Device.library(self, source str) Library ! GpuError
+    if self.vk != 0 or self.cu != 0
+        lib := msl.compile(source) else e
+            return GpuError(why: e.why)
+        return Library(lib: 0, tr: [lib])
     if self.spirv()
-        return GpuError(why: "std.gpu.4: MSL source does not run on Vulkan or CUDA; use a kernel's own pipeline function")
+        return GpuError(why: "std.gpu.61: MSL source runs on Metal and Vulkan; the CUDA host takes a kernel's own pipeline function")
     unsafe
         err := mem.alloc(1, 0)
         opts := compile_options()
@@ -3970,6 +4381,12 @@ pub fn Device.library(self, source str) Library ! GpuError
 
 ## The pipeline of kernel `entry` of the library (std.gpu.4). It holds its own reference: `Pipeline.release` is safe.
 pub fn Library.pipeline(self, dev Device, entry str) Pipeline ! GpuError
+    if self.tr.len() > 0
+        k := self.tr[0].kernel(entry) else e
+            return GpuError(why: e.why)
+        if dev.cu != 0
+            return dev.cu_msl_pipeline(k)
+        return dev.vk_msl_pipeline(k)
     unsafe
         func := msg1(self.lib, "newFunctionWithName:", ns_string(entry))
         if func == 0
@@ -4287,7 +4704,14 @@ fn cu_open() Device ! GpuError
         ctx := cell.read()
         mem.free(cell)
         cu_check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent")?
-        Device(dev: dev, queue: 0, label: label, vk: 0, cu: ctx)
+        Device(
+            dev: dev,
+            queue: 0,
+            label: label,
+            vk: 0,
+            cu: ctx,
+            libs: ref LibCache(srcs: [], libs: []),
+        )
 
 ## A buffer of device memory, zeroed: kernels read it at the card's own bandwidth, and the program's reads and writes are
 ## copies (`cuMemcpyHtoD`, `cuMemcpyDtoH`). `AIL_CUDA_MAPPED=1` makes it page-locked host memory mapped into the device
@@ -4399,6 +4823,50 @@ pub fn cuda_ptx(kind str) str ! GpuError
         return GpuError(why: "{e}")
 
 ## Runs the jobs in order on the default stream and waits once.
+## A pipeline of a kernel translated from MSL (std.gpu.61) on CUDA: its SPIR-V translated again, to PTX (std.gpu.58). The
+## block's threads are the job's, and SIMD groups are warps. `msl` holds 4 plus the kernel's flags (1 grouped, 2 SIMD).
+fn Device.cu_msl_pipeline(self, k msl.Kernel) Pipeline ! GpuError
+    mut p := self.cu_pipeline(k.words, k.nbufs, k.nconsts, 64)?
+    p.msl = 4 + (if k.grouped then 1 else 0) + (if k.simd then 2 else 0)
+    p
+
+## The device memory for `bytes` of argument blocks (std.gpu.61): one block a device, kept and grown to a power of two, with
+## a host block of the same size to write them in. A command waits for its kernels, so the next one may reuse it.
+fn Device.cu_arena(self, size int) int ! GpuError
+    if size > self.libs.arena_cap
+        mut cap := 4096
+        while cap < size
+            cap *= 2
+        unsafe
+            if self.libs.arena != 0
+                cuMemFree_v2(self.libs.arena)
+                mem.free(vk_words(self.libs.arena_host))
+                self.libs.arena = 0
+                self.libs.arena_cap = 0
+            cell := vk_rec(1)
+            cu_check(cuMemAlloc_v2(addr_int(cell), cap), "cuMemAlloc_v2")?
+            self.libs.arena = cell.read()
+            self.libs.arena_host = addr_int(mem.alloc(cap / 8, 0))
+            self.libs.arena_cap = cap
+    self.libs.arena
+
+## The argument block of a translated kernel's job (std.gpu.61): the thread count, each buffer's device address, the
+## constants, written at `blk` on the host.
+fn cu_msl_args(blk int, j Job)
+    unsafe
+        w := vk_words(blk)
+        w.write(j.n)
+        for k in 0..j.bufs.len()
+            off := if k < j.offs.len() then j.offs[k] else 0
+            w.offset(1 + k).write(j.bufs[k].obj + j.bufs[k].at + off)
+        cw := blk + 8 + 8 * j.bufs.len()
+        for k in 0..j.consts.len()
+            a := cw + 4 * k
+            word := vk_words(a - a % 8)
+            sh := 32 * (a % 8 / 4)
+            keep := word.read().bit_and(4294967295.shl(32 - sh))
+            word.write(keep.bit_or(j.consts[k].bit_and(4294967295).shl(sh)))
+
 fn Device.cu_run(self, jobs List[Job]) ! GpuError
     mut live := List[Job]()
     for j in jobs
@@ -4410,9 +4878,56 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             live.push(j)
     if live.len() == 0
         return
+    # std.gpu.61: the argument blocks of the translated kernels, in one block of device memory copied once.
+    mut arena_bytes := 0
+    for j in live
+        if j.p.msl != 0
+            arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
     unsafe
         cu_check(cuCtxSetCurrent(self.cu), "cuCtxSetCurrent")?
+        mut arena := 0
+        if arena_bytes > 0
+            arena = self.cu_arena(arena_bytes)?
+            host := self.libs.arena_host
+            mut at := 0
+            for j in live
+                if j.p.msl != 0
+                    cu_msl_args(host + at, j)
+                    at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+            r := cuMemcpyHtoD_v2(arena, host, arena_bytes)
+            if r != 0
+                return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
+        mut at := 0
         for j in live
+            if j.p.msl != 0
+                width := if j.tg > 0 then j.tg else 64
+                if j.p.msl.bit_and(1) != 0 and j.n % width != 0
+                    return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
+                if j.p.msl.bit_and(2) != 0 and width % 32 != 0
+                    return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
+                arg := vk_rec(1)
+                arg.write(arena + at)
+                ptr := vk_rec(1)
+                ptr.write(addr_int(arg))
+                groups := (j.n + width - 1) / width
+                r := cuLaunchKernel(
+                    j.p.func,
+                    groups.min(CU_ROW_GROUPS),
+                    (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
+                    1,
+                    width,
+                    1,
+                    1,
+                    0,
+                    0,
+                    addr_int(ptr),
+                    0,
+                )
+                mem.free(arg)
+                mem.free(ptr)
+                at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+                cu_check(r, "cuLaunchKernel")?
+                continue
             nb := j.bufs.len()
             na := nb + j.consts.len() + 1
             args := vk_rec(na)

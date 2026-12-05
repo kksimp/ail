@@ -46,6 +46,9 @@ It also runs the parameterless `@test` functions of each module the file
 imports from its package, or that those modules import, under the name the
 import gives the module (`mod.use.1`): `use a.b` runs those of `a/b` as `b.NAME`,
 `use a.b as c` as `c.NAME`, and a module only another module imports as `a.b.NAME`. *(ADR 0167)*
+`ail test FILE` of a module's file (one with no `main`, whose directory a `main.ail` above it imports,
+directly or through other modules, below the package root) builds that program and runs only FILE's
+tests, under the module's name. *(ADR 0167)*
 
 ```ail tool=test,FILE expect=passed rules=test.run.1
 @test
@@ -54,6 +57,9 @@ fn one()
 ```
 
 ```ail pkg=test_modules tool=test,--json,FILE expect="passed":4,"failed":0 rules=test.run.1
+```
+
+```ail pkg=test_modules tool=test,util/util.ail expect=u.doubles rules=test.run.1
 ```
 
 **test.run.2** — Each test runs in isolation. A trap (including a failed
@@ -563,7 +569,9 @@ directory. A normal run never writes it. *(ADR 1229)*
 
 **test.golden.3** — Otherwise the text must equal the file's exactly, newlines included. A difference, or a missing
 file, fails the test with the file's path, the first differing line (`line N: expected "A", got "B"`) and the
-`AIL_UPDATE_GOLDEN=1 ail test` line that accepts the new output. *(ADR 1229)*
+`AIL_UPDATE_GOLDEN=1 ail test` line that accepts the new output. When `actual` holds no carriage return, the file's
+CRLF line endings read as LF, so a Windows checkout with `core.autocrlf=true` matches; the `.out` files that
+`ail test --update` compares follow the same rule. *(ADR 1229, ADR 1513)*
 
 **test.golden.4** — `name` is a plain file name: not empty, and with no `/`, `\`, `:` or `..` part. Anything else
 fails the test. *(ADR 1229)*

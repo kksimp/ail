@@ -39,7 +39,9 @@ TSS_PSK := 472
 TSS_V12 := 480
 TSS_MS := 488
 # 496 and 504: client certificates (tls_mtls.ail, std.net.102).
-TSS_BYTES := 512
+# A QUIC handshake's block (tls_quic.ail, std.net.105), or 0.
+TSS_QUIC := 512
+TSS_BYTES := 520
 
 # A set of certificate and key pairs (std.net.97): the list of pair objects
 # (tls_keys.ail), the first the default; the application protocols (a list
@@ -56,7 +58,11 @@ TKS_TLS12 := 32
 # `[count, address, length, ...]`, or 0) and 0 (off), 1 (asked) or 2 (required).
 TKS_CROOTS := 40
 TKS_CMODE := 48
-TKS_BYTES := 56
+# The suites in the server's order (`tls_suites`, tls_suites.ail, std.net.104), or 0.
+TKS_SUITES := 56
+# The on-demand block (tls_on_demand.ail, std.net.115), or 0.
+TKS_OD := 64
+TKS_BYTES := 72
 
 # Stages (`TSS_STAGE`): waiting for the ClientHello, for the second one
 # after a HelloRetryRequest, for the client's Finished, done.
@@ -421,11 +427,19 @@ fn ts_client_hello(st int, p int, n int, info int) int
             off += dl
     if not tls13
         return ts12_hello(st, info, alpn, alpnn)
+    suite = tsu_pick(
+        load64(st + TSS_SET),
+        load64(info + TSH_SUITES),
+        load64(info + TSH_SUITESN),
+        true,
+        false,
+        suite,
+    )
     if suite == 0
         return ts_fail(
             st,
             40,
-            "the client offers none of the TLS 1.3 cipher suites AIL's server has (ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM)",
+            "the client offers none of the TLS 1.3 cipher suites this listener accepts (ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM, or those `tls_suites` names)",
         )
     store64(info + TSH_SUITE, suite)
     if not groups
@@ -511,6 +525,8 @@ fn ts_server_name(st int, q int, n int, info int) int
 ## `sign` bytes) comes before any that doesn't, so an ECDSA and an RSA pair
 ## for one name serve both kinds of client.
 fn ts_pick(st int, sni int, sigs int, sign int) int
+    # std.net.115: an on-demand listener may wait here for a pair naming `sni`.
+    tod_wait(st, sni)
     cfgs := load64(load64(st + TSS_SET) + TKS_CFGS)
     mut best := tks_at(cfgs, 0)
     mut best_score := 99
@@ -726,7 +742,7 @@ fn ts_flight(o int, st int, info int) int
     tc_set_keys(st, true, c_hs)
 
     # EncryptedExtensions: the application protocol, when one was chosen.
-    ee := alloc_raw(300, KIND_BYTES)
+    ee := alloc_raw(300 + qt_ee_room(st), KIND_BYTES)
     mut en := 6
     proto := load64(info + TSH_ALPN)
     store64(st + TSS_PROTO, proto)
@@ -742,6 +758,7 @@ fn ts_flight(o int, st int, info int) int
     store8(ee + 1, 0)
     tc_w16(ee, 2, en - 4)
     tc_w16(ee, 4, en - 6)
+    en = qt_ee(st, ee, en)
     e = ts_send(o, st, ee, en)
     if e != 0
         return e
@@ -962,6 +979,8 @@ fn tks_new(cfgs int, alpn int, ticket int) int
     store64(set + TKS_ALPN, alpn)
     store64(set + TKS_TICKET, if ticket == -1 then tsr_new_key() else ticket)
     store64(set + TKS_TLS12, 0)
+    store64(set + TKS_SUITES, 0)
+    store64(set + TKS_OD, 0)
     mut most := 0
     for i in 0..load64(cfgs)
         n := load64(tks_at(cfgs, i) + TK_CERTN)
@@ -1049,6 +1068,8 @@ fn net_set_certs(h int, certs List[int], at str)
     store64(set + TKS_TLS12, load64(old + TKS_TLS12))
     store64(set + TKS_CROOTS, load64(old + TKS_CROOTS))
     store64(set + TKS_CMODE, load64(old + TKS_CMODE))
+    store64(set + TKS_SUITES, load64(old + TKS_SUITES))
+    store64(set + TKS_OD, load64(old + TKS_OD))
     atomic_store(o + NET_TLS_CFG, set)
 
 ## `c.server_name()` (std.net.97): the host name a TLS client asked for
@@ -1075,4 +1096,6 @@ fn net_alpn(h int) str
         return if proto == 0 then "" else str_at(proto)
     if load64(st + TS_ALPNO) == 0
         return ""
+    if load64(st + TS_ALPNO) > 3
+        return tco_chosen(st)
     if load64(st + TS_ALPN) == 2 then "h2" else "http/1.1"

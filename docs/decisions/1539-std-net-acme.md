@@ -1,6 +1,7 @@
-# 1532. `std.net.acme`: an ACME client for automatic HTTPS
+# 1539. `std.net.acme`: an ACME client for automatic HTTPS
 
 - **Status:** Accepted
+- **Renumbered:** 2026-12-05, from 1532, which [ADR 1532](1532-tls-server-session-tickets.md) also took; the integrator gave this one 1539.
 - **Date:** 2026-12-04
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 13 — Standard library

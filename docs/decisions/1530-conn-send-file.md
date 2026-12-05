@@ -1,6 +1,6 @@
 # 1530. `Conn.send_file`: zero-copy file sends on a connection
 
-- **Status:** Accepted
+- **Status:** Accepted; amended by [ADR 1507](1507-windows-transmitfile.md) (Windows uses `TransmitFile`)
 - **Date:** 2026-12-04
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md))
 - **Topic:** 17 Standard library

@@ -1,0 +1,77 @@
+## The SIMD-group form of a row kernel (kksimp/ail#1651 part 1): an `int` and a `float` sum whose
+## loop is split across a SIMD group when it is long enough, with a counter advanced in an inner loop.
+struct Dims
+    rows int
+    cols int
+    group int
+
+fn irow(w List[int], x List[int], m Dims, r int) int
+    base := r * m.cols
+    mut s := 0
+    for c in 0..m.cols
+        s = s.wrapping_add(w[base + c] * x[c])
+    s
+
+fn frow(w List[float], x List[float], m Dims, r int) float
+    gpr := m.cols / m.group
+    mut at := r * m.cols
+    mut acc := 0.0
+    for g in 0..gpr
+        mut t := 0.0
+        for k in 0..m.group
+            t += w[at] * x[g * m.group + k]
+            at += 1
+        acc += t
+    acc
+
+## Half-precision weights read from bytes (#1651 part 5).
+fn hrow(d bytes, x List[float], m Dims, r int) float
+    mut acc := 0.0
+    for c in 0..m.cols
+        acc += d.f16_le(2 * (r * m.cols + c)) * x[c]
+    acc
+
+fn brow(d bytes, x List[float], m Dims, r int) float
+    mut acc := 0.0
+    for c in 0..m.cols
+        acc += d.bf16_le(2 * (r * m.cols + c)) * x[c]
+    acc
+
+## A loop that can stop early keeps one thread a row: a lane would stop only its own share.
+fn upto(w List[float], m Dims, r int) float
+    mut acc := 0.0
+    for c in 0..m.cols
+        if w[r * m.cols + c] < 0.0
+            break
+        acc += w[r * m.cols + c]
+    acc
+
+## A loop that reads the accumulator keeps one thread a row.
+fn keep(w List[float], m Dims, r int) float
+    mut acc := 0.0
+    for c in 0..m.cols
+        acc = acc * 0.5 + w[r * m.cols + c]
+    acc
+
+fn main()
+    m := Dims(rows: 3, cols: 64, group: 16)
+    w := [0 for _ in 0..m.rows * m.cols]
+    x := [1 for _ in 0..m.cols]
+    wf := [0.5 for _ in 0..m.rows * m.cols]
+    xf := [2.0 for _ in 0..m.cols]
+    a := [irow(w, x, m, r) par for r in 0..m.rows]
+    b := [frow(wf, xf, m, r) par for r in 0..m.rows]
+    c := [keep(wf, m, r) par for r in 0..m.rows]
+    u := [upto(wf, m, r) par for r in 0..m.rows]
+    mut hl := List[u8]()
+    for _i in 0..m.rows * m.cols
+        hl.push_f16_le(0.5)
+    hb := bytes.from_list(hl)
+    h := [hrow(hb, xf, m, r) par for r in 0..m.rows]
+    bb := [brow(hb, xf, m, r) par for r in 0..m.rows]
+    print(a)
+    print(b)
+    print(c)
+    print(u)
+    print(h)
+    print(bb)

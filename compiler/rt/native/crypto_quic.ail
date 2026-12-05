@@ -1,0 +1,148 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The packet protection pieces of QUIC (RFC 9001 section 5) in `std.crypto`
+## (std.crypto.12-14, ADR 1504), over the TLS primitives: an AEAD with the
+## caller's nonce (`aead_seal`, `aead_open`), the header protection mask
+## (`hp_mask`) and HKDF with the TLS 1.3 label (`hkdf_extract`,
+## `hkdf_expand_label`). A suite is named as TLS 1.3 names it; a hash is
+## "sha256" or "sha384". A wrong name or length is the program's mistake and
+## traps with the rule.
+
+## 1 TLS_AES_128_GCM_SHA256, 2 TLS_AES_256_GCM_SHA384,
+## 3 TLS_CHACHA20_POLY1305_SHA256; any other name traps under `rule`.
+fn cq_suite(s str, rule str) int
+    k := match s
+        "TLS_AES_128_GCM_SHA256" => 1
+        "TLS_AES_256_GCM_SHA384" => 2
+        "TLS_CHACHA20_POLY1305_SHA256" => 3
+        _ => 0
+    if k == 0
+        cq_trap(
+            rule,
+            "unknown suite \"{s}\"; QUIC's are TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and TLS_CHACHA20_POLY1305_SHA256",
+        )
+    k
+
+fn cq_trap(rule str, why str)
+    trap_begin("trap[{rule}]: ")
+    out_str(why)
+    trap_end("")
+
+## The key length of suite `k`: 16 for AES-128, 32 for the others.
+fn cq_key_len(k int) int
+    if k == 1 then 16 else 32
+
+## The length of the `bytes` value `b`, and its data address.
+fn cq_len(b str) int
+    load64(str_addr(b))
+
+fn cq_data(b str) int
+    str_addr(b) + 16
+
+fn cq_need(rule str, name str, what str, b str, n int)
+    if cq_len(b) != n
+        cq_trap(rule, "`{name}` needs a {n}-byte {what}, not {cq_len(b)} bytes")
+
+## std.crypto.12: `crypto.aead_seal(suite, key, nonce, plain, aad)`, the
+## ciphertext and the 16-byte tag; nothing else is added.
+fn crypto_aead_seal(suite str, key str, nonce str, plain str, aad str) str
+    k := cq_suite(suite, "std.crypto.12")
+    cq_need("std.crypto.12", "aead_seal", "key", key, cq_key_len(k))
+    cq_need("std.crypto.12", "aead_seal", "nonce", nonce, 12)
+    n := cq_len(plain)
+    if n > 68719476704
+        cq_trap("std.crypto.12", "`aead_seal` takes at most 68719476704 bytes of plaintext")
+    out := alloc_raw(n + 32, KIND_BYTES)
+    if k == 3
+        chacha_seal(cq_data(key), cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(plain), n, out)
+    else
+        ak := alloc_raw(AK_SIZE, KIND_BYTES)
+        aes_setup(ak, cq_data(key), cq_key_len(k))
+        aes_gcm_seal(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(plain), n, out)
+    crypto_bytes_of(out, n + 16)
+
+## std.crypto.12: `crypto.aead_open(suite, key, nonce, sealed, aad)`, the
+## plaintext, or `none` (0) when `sealed` is shorter than a tag or its tag
+## does not match.
+fn crypto_aead_open(suite str, key str, nonce str, sealed str, aad str) str
+    k := cq_suite(suite, "std.crypto.12")
+    cq_need("std.crypto.12", "aead_open", "key", key, cq_key_len(k))
+    cq_need("std.crypto.12", "aead_open", "nonce", nonce, 12)
+    total := cq_len(sealed)
+    if total < 16
+        return str_at(0)
+    out := alloc_raw(total, KIND_BYTES)
+    mut r := 0
+    if k == 3
+        r = chacha_open(
+            cq_data(key),
+            cq_data(nonce),
+            cq_data(aad),
+            cq_len(aad),
+            cq_data(sealed),
+            total,
+            out,
+        )
+    else
+        ak := alloc_raw(AK_SIZE, KIND_BYTES)
+        aes_setup(ak, cq_data(key), cq_key_len(k))
+        r = aes_gcm_open(ak, cq_data(nonce), cq_data(aad), cq_len(aad), cq_data(sealed), total, out)
+    if r != 0
+        return str_at(0)
+    crypto_bytes_of(out, total - 16)
+
+## std.crypto.13: `crypto.hp_mask(suite, hp_key, sample)`, the five-byte
+## header protection mask of RFC 9001 section 5.4: the first five bytes of
+## AES (128 or 256) of the 16-byte sample, or for ChaCha20 the key stream at
+## the counter of the sample's first four bytes (little-endian) and the nonce
+## of its other twelve.
+fn crypto_hp_mask(suite str, key str, sample str) str
+    k := cq_suite(suite, "std.crypto.13")
+    cq_need("std.crypto.13", "hp_mask", "key", key, cq_key_len(k))
+    cq_need("std.crypto.13", "hp_mask", "sample", sample, 16)
+    s := cq_data(sample)
+    out := alloc_raw(64, KIND_BYTES)
+    if k == 3
+        st := alloc_raw(128, KIND_BYTES)
+        x := alloc_raw(128, KIND_BYTES)
+        chacha_block(cq_data(key), tls_le32(s), s + 4, out, st, x)
+    else
+        ak := alloc_raw(AK_SIZE, KIND_BYTES)
+        aes_setup(ak, cq_data(key), cq_key_len(k))
+        sc := alloc_raw(AS_SIZE + 288, KIND_BYTES)
+        aes_blocks(ak, s, 16, out, sc)
+    crypto_bytes_of(out, 5)
+
+## The hash length of "sha256" (32) or "sha384" (48); any other name traps.
+fn cq_hash(h str) int
+    if h == "sha256"
+        return 32
+    if h == "sha384"
+        return 48
+    cq_trap("std.crypto.14", "unknown hash \"{h}\"; HKDF here takes \"sha256\" or \"sha384\"")
+    0
+
+## std.crypto.14: `crypto.hkdf_extract(hash, salt, ikm)`, HKDF-Extract (RFC
+## 5869): the pseudorandom key, as long as the hash.
+fn crypto_hkdf_extract(hash str, salt str, ikm str) str
+    hl := cq_hash(hash)
+    out := alloc_raw(hl, KIND_BYTES)
+    kdh_extract(hl, cq_data(salt), cq_len(salt), cq_data(ikm), cq_len(ikm), out)
+    crypto_bytes_of(out, hl)
+
+## std.crypto.14: `crypto.hkdf_expand_label(hash, secret, label, context,
+## length)`, TLS 1.3's HKDF-Expand-Label (RFC 8446 section 7.1): `label`
+## gets the prefix "tls13 ".
+fn crypto_hkdf_expand_label(hash str, secret str, label str, context str, length int) str
+    hl := cq_hash(hash)
+    cq_need("std.crypto.14", "hkdf_expand_label", "secret", secret, hl)
+    if cq_len(label) > 249
+        cq_trap("std.crypto.14", "`hkdf_expand_label` takes a label of at most 249 bytes")
+    if cq_len(context) > 255
+        cq_trap("std.crypto.14", "`hkdf_expand_label` takes a context of at most 255 bytes")
+    if length < 0 or length > 255 * hl
+        cq_trap("std.crypto.14", "`hkdf_expand_label` needs a length from 0 to {255 * hl}")
+    out := alloc_raw(length + 8, KIND_BYTES)
+    kdh_expand_label(hl, cq_data(secret), label, cq_data(context), cq_len(context), length, out)
+    crypto_bytes_of(out, length)
