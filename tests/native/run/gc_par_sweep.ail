@@ -1,0 +1,63 @@
+# ADR 1529: on a heap over 32 MB with workers, the parked threads sweep ranges
+# of pages at once and the free lists are joined in page order. Live data of
+# every block size (small lists, short and long strings, mid-size lists,
+# large lists) stays intact across the collections the workers set off, and
+# the freed blocks are handed out again.
+fn row(seed int, n int) List[int]
+    mut r := List[int]()
+    for j in 0..n
+        r.push(seed * 7 + j)
+    r
+
+fn text(seed int) str
+    mut s := "s{seed}"
+    for _ in 0..seed % 40
+        s = "{s}x"
+    s
+
+fn check_rows(rows List[List[int]], seed int, n int) bool
+    for i in 0..rows.len()
+        r := rows[i]
+        if r.len() != n or r[0] != (seed + i) * 7 or r[n - 1] != (seed + i) * 7 + n - 1
+            return false
+    true
+
+fn churn(seed int, rounds int) int
+    mut total := 0
+    for k in 0..rounds
+        small := row(seed + k, 8)
+        mid := row(seed + k, 600)
+        s := text(seed + k)
+        total += small[7] + mid[599] + s.len()
+        if k % 50 == 0
+            big := row(seed + k, 20000)
+            total += big[19999]
+    total
+
+fn main()
+    mut smalls := List[List[int]]()
+    for i in 0..300000
+        smalls.push(row(i, 8))
+    mut texts := List[str]()
+    for i in 0..200000
+        texts.push(text(i))
+    mut mids := List[List[int]]()
+    for i in 0..2000
+        mids.push(row(i, 700))
+    mut bigs := List[List[int]]()
+    for i in 0..40
+        bigs.push(row(i, 30000))
+    mut sums := [0 for _ in 0..16]
+    par for i in 0..16
+        sums[i] = churn(i * 1000, 3000)
+    print(sums)
+    print(check_rows(smalls, 0, 8))
+    print(check_rows(mids, 0, 700))
+    print(check_rows(bigs, 0, 30000))
+    mut ok := true
+    for i in 0..texts.len()
+        if texts[i] != text(i)
+            ok = false
+    print(ok)
+    after := row(5, 100)
+    print(after[99])

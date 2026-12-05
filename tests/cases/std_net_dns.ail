@@ -49,31 +49,60 @@ fn main() !
     print("{a.rcode} {a.authoritative} {[r.text() for r in a.answers]}")
     b := dns.query("127.0.0.1:{port}", "big.example.test", dns.TXT, 2000)?
     print("{[r.text().len() for r in b.answers]}")
+    # The zone from an SOA in the authority section, its name servers
+    # resolved through the same server, an update over TCP, and the wait
+    # for a TXT record every server already answers.
+    print(dns.zone_of("127.0.0.1:{port}", "www.example.test", 2000)?)
+    print(dns.name_servers("127.0.0.1:{port}", "example.test", 2000)?)
+    dns.update("127.0.0.1:{port}", "example.test", changes, plain, 2000)?
+    print("updated")
+    dns.wait_txt(["127.0.0.1:{port}"], "_acme-challenge.example.test", "token-1", 2000, 50)?
+    print("propagated")
     u.close()
     l.close()
     g.wait_all() else return
 
-## The answer to query `q`: one TXT record; for `big.` a truncated UDP
-## answer with none, or over TCP one of 600 bytes.
+## The answer to query `q`: an update succeeds; an SOA question for a name
+## under example.test gets that zone's SOA in the authority section; NS
+## gives ns1.example.test and A 127.0.0.1; any other question one TXT
+## record, and for `big.` a truncated UDP answer with none, or over TCP
+## one of 600 bytes.
 fn reply_to(q bytes, tcp bool) bytes
+    mut out := List[u8]()
+    out.push_bytes(q[0..2])
+    if ((q[2].to_int() >> 3) & 15) == 5
+        out.push_u16_be(43008)
+        for _ in 0..4
+            out.push_u16_be(0)
+        return bytes.from_list(out)
     mut i := 12
     while q[i] != 0
         i += 1 + q[i].to_int()
     question := q[12..i + 5]
+    kind := q.u16_be(i + 1)
     big := q[13..16].text() == "big"
-    mut out := List[u8]()
-    out.push_bytes(q[0..2])
-    out.push_u16_be(if big and not tcp then 34688 else 34176)
+    trunc := big and not tcp and kind == dns.TXT
+    out.push_u16_be(if trunc then 34688 else 34176)
     out.push_u16_be(1)
-    out.push_u16_be(if big and not tcp then 0 else 1)
-    out.push_u16_be(0)
+    out.push_u16_be(if trunc or kind == dns.SOA then 0 else 1)
+    out.push_u16_be(if kind == dns.SOA then 1 else 0)
     out.push_u16_be(0)
     out.push_bytes(question)
-    if big and not tcp
+    if trunc
         return bytes.from_list(out)
-    data := dns.txt_data(if big then "x".repeat(600) else "token-1")
-    out.push_bytes(b"\xc0\x0c")
-    out.push_u16_be(dns.TXT)
+    if kind == dns.SOA
+        out.push_bytes(dns.wire_name("example.test") else b"")
+    else
+        out.push_bytes(b"\xc0\x0c")
+    data := if kind == dns.SOA
+        b""
+    elif kind == dns.NS
+        dns.wire_name("ns1.example.test") else b""
+    elif kind == dns.A
+        b"\x7f\x00\x00\x01"
+    else
+        dns.txt_data(if big then "x".repeat(600) else "token-1")
+    out.push_u16_be(kind)
     out.push_u16_be(dns.IN)
     out.push_u16_be(0)
     out.push_u16_be(60)
@@ -87,8 +116,13 @@ fn serve_udp(u net.Udp)
         got := d else return
         u.send_to(got.from, reply_to(got.data, false)) else return
 
+## Two connections: the truncated query asked again, then the update.
 fn serve_tcp(l net.Listener)
-    c := l.accept() else return
+    for _ in 0..2
+        serve_tcp_one(l) else return
+
+fn serve_tcp_one(l net.Listener) !
+    c := l.accept()?
     head := c.read_bytes(2) else return
     n := (head[0].to_int() << 8) | head[1].to_int()
     mut q := List[u8]()
