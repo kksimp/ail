@@ -1,0 +1,55 @@
+## Task contexts on ARM64 (#2224, ADR 1516): the three kernels a parked task
+## uses (compiler/rt/native/park.ail). A context is 256 bytes: 0 the stack
+## pointer, 8 the return address (x30), 16-88 x19-x28, 96 x29, 112-168
+## d8-d15 (every register AAPCS64 keeps across a call).
+use mir
+use codegen
+
+## Whether `name` is one of the context kernels.
+pub fn is_ctx_kernel(name str) bool
+    name == "rt.ctx_save" or name == "rt.ctx_jump" or name == "rt.ctx_start"
+
+pub fn gen_ctx_kernel(mut a Asm, name str)
+    match name
+        "rt.ctx_save" => kernel_ctx_save(mut a)
+        "rt.ctx_jump" => kernel_ctx_jump(mut a)
+        _ => kernel_ctx_start(mut a)
+
+## `ctx_save(buf)`: x0 = buf. Returns 0; a `ctx_jump(buf, v)` later returns
+## `v` from it again, with the registers and stack pointer of this call.
+fn kernel_ctx_save(mut a Asm)
+    a.mov_rr(16, SP)
+    a.str(16, 0, 0)
+    a.str(LR, 0, 8)
+    for k in 0..10
+        a.str(19 + k, 0, 16 + 8 * k)
+    a.str(FP, 0, 96)
+    for k in 0..8
+        a.str_d(8 + k, 0, 112 + 8 * k)
+    a.mov_ri(0, 0)
+    a.ret()
+
+## `ctx_jump(buf, v)`: x0 = buf, x1 = v. Never returns: `ctx_save(buf)` returns `v`.
+fn kernel_ctx_jump(mut a Asm)
+    for k in 0..8
+        a.ldr_d(8 + k, 0, 112 + 8 * k)
+    for k in 0..10
+        a.ldr(19 + k, 0, 16 + 8 * k)
+    a.ldr(FP, 0, 96)
+    a.ldr(LR, 0, 8)
+    a.ldr(16, 0, 0)
+    a.mov_rr(SP, 16)
+    a.mov_rr(0, 1)
+    a.ret()
+
+## `ctx_start(sp, f, arg)`: x0 = sp, x1 = f, x2 = arg. Calls `f(arg)` on a
+## stack that starts at `sp` (rounded down to 16 bytes); `f` never returns.
+## x29 0 ends a trap's frame walk there.
+fn kernel_ctx_start(mut a Asm)
+    a.logic_ri("and", 16, 0, -16)
+    a.mov_rr(SP, 16)
+    a.mov_ri(FP, 0)
+    a.mov_ri(LR, 0)
+    a.mov_rr(0, 2)
+    a.blr(1)
+    a.brk()
