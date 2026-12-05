@@ -352,7 +352,7 @@ fn Gen.gpr(mut self, v int, scratch int) int
     if is_slot(l)
         # Read right after the store of the same slot (nothing emitted since, no label bound): the register it was
         # stored from has the value, so a move replaces the load (no store-to-load wait on the dispatch of a loop).
-        if self.a.st_end == self.a.here() and self.a.st_loc == l
+        if self.a.st_end == self.a.here() and self.a.st_loc == l and self.a.st_reg < ST_FLOAT
             if self.a.st_reg != scratch
                 self.a.mov_rr(scratch, self.a.st_reg)
             return scratch
@@ -380,6 +380,11 @@ fn Gen.xmm(mut self, v int, scratch int) int
     if is_reg(l)
         return l - codegen.FLOAT_BASE
     if is_slot(l)
+        # Read right after the store of the same slot: the register it was stored from still has it (as `gpr`).
+        if self.a.st_end == self.a.here() and self.a.st_loc == l and self.a.st_reg >= ST_FLOAT
+            if self.a.st_reg - ST_FLOAT != scratch
+                self.a.vmov_rr(scratch, self.a.st_reg - ST_FLOAT)
+            return scratch
         self.a.vmovsd_rm(scratch, self.slot(l))
         return scratch
     i := self.remat[v]
@@ -405,10 +410,16 @@ fn Gen.put_gpr(mut self, v int, r int)
     elif is_reg(l)
         self.a.mov_rr(l, r)
 
+## `st_reg` of a store from a vector register: its number plus this.
+ST_FLOAT := 1000
+
 fn Gen.put_xmm(mut self, v int, x int)
     l := self.loc[v]
     if is_slot(l)
         self.a.vmovsd_mr(self.slot(l), x)
+        self.a.st_end = self.a.here()
+        self.a.st_loc = l
+        self.a.st_reg = x + ST_FLOAT
     elif is_reg(l)
         self.a.vmov_rr(l - codegen.FLOAT_BASE, x)
 

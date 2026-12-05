@@ -40,9 +40,14 @@ struct SlpState
     lane_no List[int]
     ## The `store` or `hadd` pack an instruction belongs to, else -1.
     inst_pack List[int]
+    ## Seeded at pairs of `fdiv`s rather than stores: an operation is made as soon as its operands are ready.
+    roots bool
 
 ## The least number of instructions a block's pairs must save.
 SLP_GAIN := 2
+
+## What pairing a `sqrt` or an `fdiv` counts for beyond the one instruction it saves.
+SLP_SLOW_WEIGHT := 6
 
 pub fn slp_pairs(mut g Func)
     mut total := [0 for _ in 0..g.vals.len()]
@@ -58,9 +63,26 @@ pub fn slp_pairs(mut g Func)
             if i.op == "stx" and i.imm == 8
                 stores += 1
         if stores >= 2
-            slp_block(mut g, b, total)
+            slp_block(mut g, b, total, false)
+    if opt_off("slproots")
+        return
+    # The counts again: the store pass may have changed the blocks.
+    mut total2 := [0 for _ in 0..g.vals.len()]
+    for blk in g.blocks
+        for i in blk.insts
+            for u in i.operands()
+                total2[u] += 1
+        for u in blk.term.uses()
+            total2[u] += 1
+    for b in 0..g.blocks.len()
+        mut roots := 0
+        for i in g.blocks[b].insts
+            if i.op == "sqrt" and i.dst >= 0 and g.vals[i.dst] == Ty.Float
+                roots += 1
+        if roots >= 2
+            slp_block(mut g, b, total2, true)
 
-fn slp_block(mut g Func, b int, total List[int])
+fn slp_block(mut g Func, b int, total List[int], roots bool)
     insts := g.blocks[b].insts
     n := insts.len()
     nv := total.len()
@@ -79,11 +101,16 @@ fn slp_block(mut g Func, b int, total List[int])
         lane_pack: [-1 for _ in 0..nv],
         lane_no: [0 for _ in 0..nv],
         inst_pack: [-1 for _ in 0..n],
+        roots: roots,
     )
-    slp_seed(mut s)
+    if roots
+        slp_seed_roots(mut s)
+    else
+        slp_seed(mut s)
     if s.packs.len() == 0
         return
-    slp_sums(mut s, total)
+    if not roots
+        slp_sums(mut s, total)
     # A splat or a gather is made just before the first operation that reads it.
     for k in 0..s.packs.len()
         if s.packs[k].kind == "op"
@@ -92,7 +119,7 @@ fn slp_block(mut g Func, b int, total List[int])
             py := s.packs[k].y
             if not slp_is_real(s, px) and s.packs[px].at > at
                 s.packs[px].at = at
-            if not slp_is_real(s, py) and s.packs[py].at > at
+            if py >= 0 and not slp_is_real(s, py) and s.packs[py].at > at
                 s.packs[py].at = at
     if not slp_legal(s)
         return
@@ -127,6 +154,9 @@ fn slp_block(mut g Func, b int, total List[int])
         if s.inst_pack[k] >= 0 or (d >= 0 and s.lane_pack[d] >= 0 and not keep[d])
             gone[k] = true
             saved += 1
+            # A square root or a division takes many cycles; a pair of them runs as one.
+            if roots and (insts[k].op == "sqrt" or insts[k].op == "fdiv")
+                saved += SLP_SLOW_WEIGHT
     for p in s.packs
         if p.kind == "gather"
             if p.at < n
@@ -166,6 +196,8 @@ fn slp_block(mut g Func, b int, total List[int])
                 ld.imm = 8
                 ld.fimm = lane0.fimm
                 out.push(ld)
+            elif cur.kind == "op" and cur.y < 0
+                out.push(inst(dst, "v{cur.op}", [s.packs[cur.x].dst]))
             elif cur.kind == "op"
                 out.push(inst(dst, "v{cur.op}", [s.packs[cur.x].dst, s.packs[cur.y].dst]))
             elif cur.kind == "splat"
@@ -243,6 +275,11 @@ fn slp_real(mut s SlpState, a int, b int) int
         if ia.arg(0) != ib.arg(0) or ia.arg(1) != ib.arg(1) or ib.elem_off() != ia.elem_off() + 1
             return -1
         return slp_add(mut s, "load", a, b, "", -1, -1, if pa < pb then pa else pb)
+    if s.roots and ia.op == "sqrt" and ib.op == "sqrt" and s.floats[a] and s.floats[b]
+        x := slp_operand(mut s, ia.arg(0), ib.arg(0))
+        if s.lane_pack[a] >= 0 or s.lane_pack[b] >= 0
+            return -1
+        return slp_add(mut s, "op", a, b, "sqrt", x, -1, slp_ready(s, x, -1, pa, pb))
     if ia.op != ib.op or not slp_arith(ia.op) or not s.floats[a] or not s.floats[b]
         return -1
     x := slp_operand(mut s, ia.arg(0), ib.arg(0))
@@ -252,7 +289,53 @@ fn slp_real(mut s SlpState, a int, b int) int
     # An operand may have taken one of the two as its own lane.
     if s.lane_pack[a] >= 0 or s.lane_pack[b] >= 0
         return -1
-    slp_add(mut s, "op", a, b, ia.op, x, y, if pa > pb then pa else pb)
+    slp_add(mut s, "op", a, b, ia.op, x, y, slp_ready(s, x, y, pa, pb))
+
+## Where an operation pack is made: at the later of its two scalar instructions, or, seeded at roots, as soon as
+## its operand packs and the scalar values a gather or splat reads are ready (pure arithmetic moves freely).
+fn slp_ready(s SlpState, x int, y int, pa int, pb int) int
+    if not s.roots
+        return if pa > pb then pa else pb
+    mut at := 0
+    for k in [x, y]
+        if k < 0
+            continue
+        p := s.packs[k]
+        if slp_is_real(s, k)
+            if p.at > at
+                at = p.at
+        else
+            for v in [p.a, p.b]
+                if v >= 0 and s.pos[v] + 1 > at
+                    at = s.pos[v] + 1
+    at
+
+## Pair the `fdiv`s of a block whose operand trees are the same operations, from the first down (native.vec.3).
+fn slp_seed_roots(mut s SlpState)
+    n := s.insts.len()
+    for k in 0..n
+        i := s.insts[k]
+        if i.op != "fdiv" or i.dst < 0 or not s.floats[i.dst] or s.lane_pack[i.dst] >= 0
+            continue
+        for j in k + 1..n
+            o := s.insts[j]
+            if o.op != "fdiv" or o.dst < 0 or not s.floats[o.dst] or s.lane_pack[o.dst] >= 0
+                continue
+            mark := s.packs.len()
+            v := slp_real(mut s, i.dst, o.dst)
+            if v < 0 or not slp_has_sqrt(s, v)
+                slp_undo(mut s, mark)
+                continue
+            break
+
+## Whether a pack reads a paired `sqrt`, directly or below.
+fn slp_has_sqrt(s SlpState, k int) bool
+    if k < 0 or not slp_is_real(s, k)
+        return false
+    p := s.packs[k]
+    if p.kind == "op" and p.op == "sqrt"
+        return true
+    slp_has_sqrt(s, p.x) or slp_has_sqrt(s, p.y)
 
 fn slp_add(mut s SlpState, kind str, a int, b int, op str, x int, y int, at int) int
     s.packs.push(SlpPack(kind: kind, a: a, b: b, op: op, x: x, y: y, at: at, dst: -1))
