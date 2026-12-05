@@ -65,9 +65,26 @@ pub fn rt_parse(text str) RtParsed
                 for b in sig + 2..end + 1
                     lines[b] = ""
         i = k
-    lexed := syntax.lex(lines.join("\n"))
-    parsed := syntax.parse(lexed.tokens)
-    mut diags := lexed.diags
+    # Blank and comment-only lines are left out of the text lexed, most of the
+    # runtime once its bodies are held back; `orig` maps each line kept to its
+    # number in the joined text, so positions are the same.
+    mut kept := List[str]()
+    mut orig := List[int]()
+    for n in 0..lines.len()
+        t := lines[n].trim_start()
+        if t.len() > 0 and not t.starts_with("#")
+            kept.push(lines[n])
+            orig.push(n + 1)
+    lexed := syntax.lex(kept.join("\n"))
+    mut toks := List[syntax.Token]()
+    for t in lexed.tokens
+        toks.push(syntax.Token(tok: t.tok, pos: rt_line_at(orig, t.pos)))
+    parsed := syntax.parse(toks)
+    mut diags := List[syntax.Diag]()
+    for d in lexed.diags
+        mut moved := d
+        moved.pos = rt_line_at(orig, d.pos)
+        diags.push(moved)
     diags.extend(parsed.diags)
     mut prog := parsed.program
     for f in 0..prog.fns.len()
@@ -75,6 +92,15 @@ pub fn rt_parse(text str) RtParsed
             if c := chunks.get(prog.fns[f].name)
                 prog.fns[f].doc = c
     RtParsed(program: prog, diags: diags)
+
+## Position `p` of the kept lines (`rt_parse`) in the joined text; the end
+## of the text past the last kept line.
+fn rt_line_at(orig List[int], p ast.Pos) ast.Pos
+    if p.line >= 1 and p.line <= orig.len()
+        return ast.Pos(line: orig[p.line - 1], col: p.col)
+    if orig.len() == 0
+        return p
+    ast.Pos(line: orig[orig.len() - 1] + p.line - orig.len(), col: p.col)
 
 ## The name of the function declared on `line` (`fn NAME(...`), else "".
 fn rt_fn_name(line str) str
