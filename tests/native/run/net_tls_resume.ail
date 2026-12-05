@@ -1,0 +1,131 @@
+# Session tickets on the TLS server (std.net.98): a client's second connection
+# resumes the first one's session, `c.resumed()` says so on the server, and a
+# ticket still works after `set_certs` (the server renews its pair after the
+# first connection). The client child trusts the test CA and
+# counts its resumed handshakes with `net.stats()`. Ports and the directory
+# vary, so they are not printed.
+use std.env
+use std.fs
+use std.net
+use std.proc
+
+## Answers one line per connection with whether it resumed, until the
+## listener closes; at the first, swaps in `renew` before answering, so the
+## client's next connection meets the new set.
+fn answer(l net.Listener, renew net.TlsCert)
+    mut n := 0
+    while true
+        c := l.accept() else err
+            return
+        n += 1
+        if n == 1
+            l.set_certs([renew]) else err
+                print("set_certs {err.kind}")
+        got := c.read_line() else err
+            c.close()
+            continue
+        line := got else "none"
+        c.write("{line} resumed={c.resumed()} sni={c.server_name()}\n") else err
+            c.close()
+            continue
+        c.close()
+
+## One TLS connection asking for `host`; the line the server answered.
+fn ask(port int, host str, n int) str
+    c := net.connect("127.0.0.1", port) else err
+        return "connect {err.kind}"
+    c.start_tls(host) else err
+        c.close()
+        return "{host}: {err.kind}: {err.message}"
+    c.write("hello {n}\n") else err
+        return "write {err.kind}"
+    got := c.read_line() else err
+        return "read {err.kind}"
+    c.close()
+    got else "none"
+
+## The client side, in a child process that trusts the test CA.
+fn client(port int, count int)
+    for n in 0..count
+        print(ask(port, "a.test", n))
+    s := net.stats()
+    print("client: {s["tls_full_handshakes"]} full, {s["tls_resumed_handshakes"]} resumed")
+
+fn main() !
+    args := env.args()
+    if args.len() == 3 and args[0] == "client"
+        client(args[1].to_int() else 0, args[2].to_int() else 0)
+        return
+    serve() else err
+        print("failed: {err}")
+        return err
+
+fn run_client(dir str, port str, count int) !
+    mut opts := proc.options()
+    opts.env = {"SSL_CERT_FILE": "{dir}/ca.pem"}
+    opts.timeout_ms = 60000
+    out := proc.run_with(env.program(), ["client", port, "{count}"], opts)?
+    for line in out.out.trim().split("\n")
+        print(line)
+    if out.status != 0
+        print("client exit {out.status}: {out.err.trim()}")
+
+fn serve() !
+    dir := fs.make_temp_dir("ail-resume-")?
+    fs.write_text("{dir}/ca.pem", ca_pem())?
+    a := net.TlsCert(cert: a_pem(), key: a_key())
+    l := net.listen_tls_certs("127.0.0.1:0", [a], [])?
+    t := spawn answer(l, a)
+    port := l.addr().split(":")[1]
+    print("-- three connections: one full handshake, then two resumed")
+    run_client(dir, port, 3)?
+    l.close()
+    t.wait()?
+    fs.remove("{dir}/ca.pem")?
+    fs.remove(dir)?
+
+## The test CA (ECDSA P-256, valid to 2126); never trusted outside this test.
+fn ca_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBmjCCAUGgAwIBAgIUcd5EJACTmbXtQ2xd++iTC8tDz7cwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjAaMRgwFgYDVQQDDA9BSUwgU05JIFRlc3QgQ0EwWTATBgcq",
+        "hkjOPQIBBggqhkjOPQMBBwNCAAT/vno0N73tWxGIepVLdmtS9dszlI+IZAc6Ck5X",
+        "ooV2CHkbuFx2mmkvEOdhjCDzThTUeswWqO27EPlKITzl5ynRo2MwYTAdBgNVHQ4E",
+        "FgQUDhhyiS5nCWLj7lvDiEKWI3LdGCQwHwYDVR0jBBgwFoAUDhhyiS5nCWLj7lvD",
+        "iEKWI3LdGCQwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI",
+        "zj0EAwIDRwAwRAIgPi2Ba+EOJJKW0WoJk5yzNjRlrEn8T07lDW8c3PL5mVkCICDr",
+        "yLDhHUh7/ENuyyFXML14JsJATcMivu0PB8JA7Snr",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## A leaf for `a.test`, issued by the test CA.
+fn a_pem() str
+    [
+        "-----BEGIN CERTIFICATE-----",
+        "MIIBszCCAVmgAwIBAgIUIhutvET7iPfL6bsUT2ahH+R22UYwCgYIKoZIzj0EAwIw",
+        "GjEYMBYGA1UEAwwPQUlMIFNOSSBUZXN0IENBMCAXDTI2MTIwNDA2MDUxMloYDzIx",
+        "MjYxMTEwMDYwNTEyWjARMQ8wDQYDVQQDDAZhLnRlc3QwWTATBgcqhkjOPQIBBggq",
+        "hkjOPQMBBwNCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/7Oh9LRHJthKfS5RJBN7/",
+        "hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtfo4GDMIGAMBEGA1UdEQQKMAiCBmEu",
+        "dGVzdDATBgNVHSUEDDAKBggrBgEFBQcDATALBgNVHQ8EBAMCB4AwCQYDVR0TBAIw",
+        "ADAdBgNVHQ4EFgQUOdgBVZOuNQgdcWZSJVNXuIbNeqgwHwYDVR0jBBgwFoAUDhhy",
+        "iS5nCWLj7lvDiEKWI3LdGCQwCgYIKoZIzj0EAwIDSAAwRQIgBCjWJVjtzIsa4tFv",
+        "mVdKEBwa/L1ZNsQZhvrjGWm3h6YCIQCDoWEq3ZjSsRghGV1Vbgbh+DQOxigsc2Zz",
+        "83Eg8CAiNQ==",
+        "-----END CERTIFICATE-----",
+        "",
+    ].join("\n")
+
+## Its key, PKCS#8.
+fn a_key() str
+    [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgB6fGd3kxIQ+FS7qa",
+        "GKjKh7zqwT1BzC5z6yowqj39dJuhRANCAAQfAJ48SrJ+f2MIkjom38n3/fHu0TK/",
+        "7Oh9LRHJthKfS5RJBN7/hEUzu44idEBAAXYD3fjk2W9rrYIlBw+7zVtf",
+        "-----END PRIVATE KEY-----",
+        "",
+    ].join("\n")

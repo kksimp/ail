@@ -1256,6 +1256,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1485](1485-prove-lanes-range-report.md) | `ail prove --lanes`: what byte ranges bought in lane kernels; `from_list` of literals is constant (prove.cmd.3) *(delegated)* | Accepted | 2026-12-03 |
 | [1488](1488-mid-size-blocks-from-thread-cache.md) | With threads, 10 to 14 KiB blocks come from the running thread's cache, a refill takes several (amends conc.par.24) *(delegated)* | Accepted | 2026-12-03 |
 | [1489](1489-vector-max-min-sqrt.md) | `max`, `min` and `sqrt` of `float` in vector lanes, bit-exact (native.vec.12) *(delegated)* | Accepted | 2026-12-03 |
+| [1539](1539-std-net-acme.md) | `std.net.acme`: an ACME client for automatic HTTPS (RFC 8555, 8737, 9773) *(delegated)* | Accepted | 2026-12-04 |
 | [1474](1474-list-u8-reads-in-registers.md) | `List[u8]` word reads keep the list in registers and join native.bce.21; `common_prefix` compares its first word inline *(delegated)* | Accepted | 2026-12-03 |
 | [1475](1475-sized-integer-bit-methods.md) | Bit methods and operators on the sized integers, in the type's width (type.num.23) *(delegated)* | Accepted | 2026-12-03 |
 | [1479](1479-straight-line-list-headers.md) | Straight-line list accesses read the list header once (native.bce.22) *(delegated)* | Accepted | 2026-12-03 |
@@ -1267,10 +1268,23 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1495](1495-gpu-vulkan-windows-device-memory.md) | `std.gpu` on Windows (`vulkan-1.dll`) and weights in device memory on discrete GPUs (std.gpu.59) *(delegated)* | Accepted | 2026-12-04 |
 | [1496](1496-gpu-accel-vulkan-spirv.md) | `--accel` on Linux and Windows: the offloaded comprehension as SPIR-V on Vulkan (std.gpu.60) *(delegated)* | Accepted | 2026-12-04 |
 | [1499](1499-data-range-scan-budget.md) | A data-range scan reads no more elements than its loop nest has passes (native.bce.12) *(delegated)* | Accepted | 2026-12-04 |
-| [1500](1500-rows-q5-0-mxfp4.md) | `rows_q5_0`, `rows_mxfp4`, `sums_q5_0`, `sums_mxfp4`: the Q5_0 and MXFP4 blocks of mixture-of-experts GGUF files, AVX2 and `sdot` kernels (type.bytes.61) *(delegated)* | Accepted | 2026-12-04 |
 | [1492](1492-gpu-vector-put.md) | `gpu.Vec.put`: an offloaded comprehension writes a vector in place (std.gpu.57) *(delegated)* | Accepted | 2026-12-04 |
 | [1493](1493-gpu-offload-by-work.md) | GPU offload is decided by work (threads times the emitter's per-thread cost), not by thread count (amends std.gpu.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1497](1497-unicode-general-category.md) | `std.unicode` general category: `category(c)`, `is_letter`, `is_mark`, `is_number`, `is_punct`, `is_symbol` (`std.unicode.20-21`) *(delegated)* | Accepted | 2026-12-04 |
+| [1530](1530-conn-send-file.md) | `Conn.send_file`: zero-copy file sends on a connection (std.net.96) *(delegated)* | Accepted | 2026-12-04 |
+| [1531](1531-tls-certs-from-text-and-sni.md) | TLS certificates from text, SNI over many certificates, `set_certs` (std.net.97) *(delegated)* | Accepted | 2026-12-04 |
+| [1532](1532-tls-server-session-tickets.md) | Session tickets and resumption on the TLS server, `c.resumed()` (std.net.98) *(delegated)* | Accepted | 2026-12-04 |
+| [1533](1533-tls12-on-the-server.md) | TLS 1.2 on the TLS server: opt-in `allow_tls12`, ECDHE and AEAD only, `c.tls_version()` (std.net.99) *(delegated)* | Accepted | 2026-12-04 |
+| [1534](1534-tls-acme-challenge-certificates.md) | ACME TLS-ALPN-01 challenge certificates on the TLS server, picked by `acme-tls/1` and exact name (std.net.100) *(delegated)* | Accepted | 2026-12-04 |
+| [1535](1535-tls-ocsp-stapling.md) | OCSP stapling on the TLS server: `l.set_ocsp(i, response)`, checked against the certificate, TLS 1.3 and 1.2 (std.net.101) *(delegated)* | Accepted | 2026-12-04 |
+| [1536](1536-tls-client-certificates.md) | Client certificates on the TLS server (mTLS): `l.verify_clients(roots, required)`, `c.client_cert()`, `c.client_name()`, no resumption (std.net.102) *(delegated)* | Accepted | 2026-12-04 |
+| [1503](1503-tls-listener-suites.md) | `l.tls_suites(names)`: a TLS listener's cipher suites in the server's order (std.net.104) *(delegated)* | Accepted | 2026-12-04 |
+| [1505](1505-quic-tls-handshake.md) | `net.quic_tls`: the TLS server handshake for QUIC, CRYPTO bytes in and out, secrets per level (std.net.105-107) *(delegated)* | Accepted | 2026-12-04 |
+| [1507](1507-windows-transmitfile.md) | Windows `send_file` through `TransmitFile` from mswsock.dll (amends std.net.96) *(delegated)* | Accepted | 2026-12-04 |
+| [1510](1510-tls-client-options.md) | TLS client options: `net.tls_options()` and `connect_tls_with` (std.net.112-113) *(delegated)* | Accepted | 2026-12-04 |
+| [1511](1511-listener-start-tls.md) | `Listener.start_tls`: TLS on a listener the program already has (std.net.114) *(delegated)* | Accepted | 2026-12-04 |
+| [1512](1512-on-demand-tls.md) | On-demand TLS: `Listener.on_demand(wait_ms)` and `unknown_name(ms)` (std.net.115-116) *(delegated)* | Accepted | 2026-12-04 |
+| [1500](1500-rows-q5-0-mxfp4.md) | `rows_q5_0`, `rows_mxfp4`, `sums_q5_0`, `sums_mxfp4`: the Q5_0 and MXFP4 blocks of mixture-of-experts GGUF files, AVX2 and `sdot` kernels (type.bytes.61) *(delegated)* | Accepted | 2026-12-04 |
 | [1502](1502-io-redirect-stderr.md) | `io.redirect_stderr(path, append)`: standard error reopened on a log file (std.io.9) *(delegated)* | Accepted | 2026-12-04 |
 | [1504](1504-quic-crypto.md) | QUIC packet protection in `std.crypto`: explicit-nonce AEAD, header protection mask, HKDF with TLS labels (std.crypto.12-14) *(delegated)* | Accepted | 2026-12-04 |
 | [1513](1513-crlf-checkouts.md) | CRLF checkouts: `ail fmt` keeps a file's line endings (tool.fmt.1), golden comparisons read CRLF as LF (amends test.golden.3) *(delegated)* | Accepted | 2026-12-04 |
@@ -1281,3 +1295,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1520](1520-thread-constant-edges.md) | Edges that pass a constant skip a join that only compares it (native.thread.1) *(delegated)* | Accepted | 2026-12-05 |
 | [1515](1515-mutex-in-place-poison.md) | `with` changes a mutex's value in place; a trap inside it poisons the mutex until `set` (amends conc.share.5, conc.share.6) *(delegated)* | Accepted | 2026-12-04 |
 | [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |
+| [1537](1537-listen-options.md) | `net.listen_with`: backlog, `SO_REUSEPORT`, adopting an inherited listener, `l.fd()` (std.net.103) *(delegated)* | Accepted | 2026-12-04 |
+| [1538](1538-drop-privileges.md) | `proc.drop_privileges(user, group)`: a root server gives root up after binding (std.proc.16) *(delegated)* | Accepted | 2026-12-04 |
