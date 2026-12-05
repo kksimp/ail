@@ -1,0 +1,332 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Client certificates on the TLS server, mutual TLS (std.net.102, RFC 8446
+## section 4.3.2 and 4.4, RFC 5246 section 7.4.4 and 7.4.8).
+## `l.verify_clients(roots, required)` makes a listener ask each client for a
+## certificate (CertificateRequest) and check what it sends against the
+## listener's own `roots`: the chain to one of them, the dates, key usage,
+## the client-auth extended key usage, and the CertificateVerify signature.
+## A client with no certificate is refused when `required`, else let in
+## without one. `c.client_cert()` and `c.client_name()` give the program the
+## certificate. Sessions are not resumed on such a listener (tls_resume.ail):
+## a resumed handshake would skip the client's certificate.
+
+# The words of a connection's server state (after tls_server.ail's): 1 once
+# the server asked for a certificate, and the client's leaf certificate (a
+# `bytes` object of its DER), or 0.
+TSS_CREQ := 496
+TSS_PEER := 504
+
+# The signature schemes the server takes in a client's CertificateVerify:
+# ECDSA P-256 and P-384 with SHA-256 and SHA-384, RSA-PSS with SHA-256, -384
+# and -512, and for TLS 1.2 also RSA PKCS#1 v1.5 with those hashes.
+fn tsm_schemes(tls12 bool) List[int]
+    if tls12 then [
+        1027,
+        1283,
+        2052,
+        2053,
+        2054,
+        1025,
+        1281,
+        1537,
+    ] else [1027, 1283, 2052, 2053, 2054]
+
+## The x_verify algorithm of `scheme` in a client's CertificateVerify, or 0.
+fn tsm_alg(scheme int, tls12 bool) int
+    if tls12
+        if scheme == 1025
+            return 1
+        if scheme == 1281
+            return 2
+        if scheme == 1537
+            return 3
+    tc_scheme_alg(scheme)
+
+## Whether the listener's set `set` asks clients for certificates.
+fn tsm_on(set int) bool
+    load64(set + TKS_CMODE) != 0
+
+## The CertificateRequest at `out` (room for 64 bytes): its length. TLS 1.3:
+## an empty context and signature_algorithms. TLS 1.2: the certificate types
+## (RSA, ECDSA), the signature algorithms and no CA names.
+fn tsm_request(tls12 bool, out int) int
+    schemes := tsm_schemes(tls12)
+    mut b := 4
+    if tls12
+        b = tc_w8(out, b, 2)
+        b = tc_w8(out, b, 1)
+        b = tc_w8(out, b, 64)
+        b = tc_w16(out, b, 2 * schemes.len())
+        for s in schemes
+            b = tc_w16(out, b, s)
+        b = tc_w16(out, b, 0)
+    else
+        b = tc_w8(out, b, 0)
+        b = tc_w16(out, b, 6 + 2 * schemes.len())
+        b = tc_w16(out, b, 13)
+        b = tc_w16(out, b, 2 + 2 * schemes.len())
+        b = tc_w16(out, b, 2 * schemes.len())
+        for s in schemes
+            b = tc_w16(out, b, s)
+    store8(out, 13)
+    tk_w24(out + 1, b - 4)
+    b
+
+## Send the CertificateRequest when the listener asks for client
+## certificates: 0 or an error.
+fn tsm_send_request(o int, st int, tls12 bool) int
+    if not tsm_on(load64(st + TSS_SET))
+        return 0
+    out := alloc_raw(64, KIND_BYTES)
+    store64(st + TSS_CREQ, 1)
+    ts_send(o, st, out, tsm_request(tls12, out))
+
+## Whether the EKU list of `c` allows client authentication (or any use).
+fn tsm_eku_ok(c List[int]) bool
+    if c[X_EKU] < 0
+        return true
+    p := c[X_DER]
+    end := c[X_EKU] + c[X_EKUN]
+    mut i := c[X_EKU]
+    while i < end
+        o := der_expect(p, i, end, DER_OID)
+        if o.len() == 0
+            return false
+        if der_is(p, o[1], o[2], "2b06010505070302") or der_is(p, o[1], o[2], "551d2500")
+            return true
+        i = o[3]
+    false
+
+## Verify the client's chain `chain` (each `[address, length]`, the leaf
+## first) against the listener's client roots at `now`: "" or the message.
+fn tsm_chain(st int, chain List[List[int]], now int) str
+    anchor := load64(load64(st + TSS_SET) + TKS_CROOTS)
+    mut roots := List[List[int]]()
+    for k in 0..load64(anchor)
+        roots.push(x_parse(load64(anchor + 8 + 16 * k), load64(anchor + 16 + 16 * k)))
+    leaf := x_parse(chain[0][0], chain[0][1])
+    if leaf[X_ERR] != 0
+        return "the client's certificate is malformed: {str_at(leaf[X_ERR])}"
+    mut pool := List[List[int]]()
+    for i in 1..chain.len()
+        c := x_parse(chain[i][0], chain[i][1])
+        if c[X_ERR] == 0
+            pool.push(c)
+    d := tv_dates(leaf, now)
+    if d != ""
+        return "the client's certificate: {d}"
+    if not tsm_eku_ok(leaf)
+        return "the client's certificate for `{x_name(leaf)}` isn't for clients (extended key usage)"
+    if leaf[X_KU] >= 0 and leaf[X_KU].bit_and(TV_DIGITAL_SIGNATURE) == 0
+        return "the client's certificate for `{x_name(leaf)}` doesn't allow signing (key usage)"
+    mut used := List[int]()
+    for i in 0..pool.len()
+        used.push(0)
+    mut path := [leaf]
+    mut best := [0]
+    if tv_extend(mut path, pool, roots, now, mut used, mut best)
+        return ""
+    if best[0] != 0
+        return "the client's certificate: {str_at(best[0])}"
+    "the client's certificate for `{x_name(leaf)}` was issued by `{x_issuer_name(leaf)}`, which isn't among the roots this listener trusts for clients"
+
+## The client's Certificate at `TS_HS` (the TLS 1.3 form, or the TLS 1.2 one
+## with `tls12`): checked, added to the transcript and dropped. 0 with the
+## leaf at `TSS_PEER`, or 0 with none (when not required), or an error.
+fn tsm_certificate(st int, tls12 bool) int
+    hs := load64(st + TS_HS)
+    m := load64(st + TS_MLEN)
+    if load8(hs) != 11
+        return ts_fail(
+            st,
+            10,
+            "the client sent handshake message {load8(hs)} where its Certificate belongs (unexpected_message)",
+        )
+    bad := "the client sent a malformed Certificate (decode_error)"
+    head := if tls12 then 7 else 8
+    if m < head
+        return ts_fail(st, 50, bad)
+    if not tls12 and load8(hs + 4) != 0
+        return ts_fail(
+            st,
+            47,
+            "the client's Certificate has a request context the server didn't send (illegal_parameter)",
+        )
+    if tc_r24(hs + head - 3) + head != m
+        return ts_fail(st, 50, bad)
+    copy := alloc_raw(m + 8, KIND_BYTES)
+    copy_bytes(copy, hs, m)
+    mut chain := List[List[int]]()
+    mut off := head
+    while off < m
+        if off + 3 > m
+            return ts_fail(st, 50, bad)
+        dn := tc_r24(copy + off)
+        off += 3
+        if dn == 0 or off + dn > m
+            return ts_fail(st, 50, bad)
+        chain.push([copy + off, dn])
+        off += dn
+        if not tls12
+            if off + 2 > m
+                return ts_fail(st, 50, bad)
+            off += 2 + tc_r16(copy + off)
+    if off != m
+        return ts_fail(st, 50, bad)
+    e := ts_tr_add(st, hs, m)
+    if e != 0
+        return e
+    tc_drop(st)
+    if chain.len() == 0
+        if load64(load64(st + TSS_SET) + TKS_CMODE) == 2
+            return ts_fail(
+                st,
+                if tls12 then 40 else 116,
+                "the client sent no certificate, and this listener requires one (certificate_required)",
+            )
+        return 0
+    why := tsm_chain(st, chain, time_now_ms() / 1000)
+    if why != ""
+        return ts_fail(st, 42, "{why} (bad_certificate)")
+    leaf := str_new(chain[0][1], 0)
+    copy_bytes(leaf + 16, chain[0][0], chain[0][1])
+    store64(st + TSS_PEER, leaf)
+    0
+
+## The client's CertificateVerify at `TS_HS`, over the `n` bytes at `signed`:
+## checked against `TSS_PEER`, added to the transcript and dropped.
+fn tsm_verify(st int, tls12 bool, signed int, n int) int
+    hs := load64(st + TS_HS)
+    m := load64(st + TS_MLEN)
+    if load8(hs) != 15
+        return ts_fail(
+            st,
+            10,
+            "the client sent handshake message {load8(hs)} where its CertificateVerify belongs (unexpected_message)",
+        )
+    if m < 8 or tc_r16(hs + 6) + 8 != m
+        return ts_fail(st, 50, "the client sent a malformed CertificateVerify (decode_error)")
+    scheme := tc_r16(hs + 4)
+    sl := tc_r16(hs + 6)
+    alg := tsm_alg(scheme, tls12)
+    if alg == 0
+        return ts_fail(
+            st,
+            47,
+            "the client signed with scheme {tc_hex(scheme, 4)}, which the server didn't offer (illegal_parameter)",
+        )
+    peer := load64(st + TSS_PEER)
+    leaf := x_parse(peer + 16, load64(peer))
+    if alg >= 7
+        want := if alg == 7 then 0 else 1
+        if leaf[X_KT] != 2 or leaf[X_CURVE] != want
+            return ts_fail(
+                st,
+                47,
+                "the client signed with scheme {tc_hex(scheme, 4)}, which doesn't match its certificate's key (illegal_parameter)",
+            )
+    sig := alloc_raw(sl + 8, KIND_BYTES)
+    copy_bytes(sig, hs + 8, sl)
+    if not x_verify(leaf, alg, signed, n, sig, sl)
+        return ts_fail(
+            st,
+            51,
+            "the client's handshake signature doesn't match its certificate (decrypt_error)",
+        )
+    e := ts_tr_add(st, hs, m)
+    if e != 0
+        return e
+    tc_drop(st)
+    0
+
+## TLS 1.3: the client's Certificate and CertificateVerify after the
+## server's Finished, when the server asked; then the client's expected
+## Finished is over the transcript through them (keyed by the client
+## handshake secret at `keep` + 192). 0 or an error.
+fn tsm_client_auth13(o int, st int) int
+    if load64(st + TSS_CREQ) == 0
+        return 0
+    mut e := tc_msg(o, true)
+    if e != 0
+        return e
+    e = tsm_certificate(st, false)
+    if e != 0
+        return e
+    hl := load64(st + TS_HL)
+    if load64(st + TSS_PEER) != 0
+        signed := alloc_raw(192, KIND_BYTES)
+        for i in 0..64
+            store8(signed + i, 32)
+        copy_bytes(signed + 64, str_addr("TLS 1.3, client CertificateVerify") + 16, 33)
+        store8(signed + 97, 0)
+        tc_tr_hash(st, signed + 98)
+        e = tc_msg(o, true)
+        if e != 0
+            return e
+        e = tsm_verify(st, false, signed, 98 + hl)
+        if e != 0
+            return e
+    keep := load64(st + TSS_SEC)
+    th := alloc_raw(72, KIND_BYTES)
+    tc_tr_hash(st, th)
+    tc_finished(hl, keep + 192, th, keep + 64)
+    0
+
+## `l.verify_clients(roots, required)` (std.net.102): ask clients of the
+## listener `h` for certificates that lead to one of the PEM certificates in
+## `roots`, refusing clients without one when `required`; empty `roots`
+## stops asking. Handshakes that start afterwards see it.
+fn net_verify_clients(h int, roots str, required bool, at str)
+    o := net_obj(h)
+    if o == 0
+        net_closed("listener", at)
+        return
+    addr := str_at(load64(o + NET_ADDR))
+    old := load64(o + NET_TLS_CFG)
+    if old == 0
+        net_fail(addr, "bad_request", "this listener doesn't speak TLS", at)
+        return
+    set := obj_new(TKS_BYTES, 4)
+    for i in 0..TKS_BYTES / 8
+        store64(set + 8 * i, load64(old + 8 * i))
+    if load64(str_addr(roots)) == 0
+        store64(set + TKS_CROOTS, 0)
+        store64(set + TKS_CMODE, 0)
+    else
+        anchor := obj_new(8 + 16 * 1000, 4)
+        store64(anchor, 0)
+        mut certs := List[List[int]]()
+        if tc_certs(roots, mut certs, anchor) == 0
+            net_fail(
+                addr,
+                "bad_request",
+                "the client roots hold no certificate; they must be PEM, with `-----BEGIN CERTIFICATE-----` blocks",
+                at,
+            )
+            return
+        store64(set + TKS_CROOTS, anchor)
+        store64(set + TKS_CMODE, if required then 2 else 1)
+    atomic_store(o + NET_TLS_CFG, set)
+
+## `c.client_cert()` (std.net.102): the DER certificate the client presented
+## on a server's TLS connection, or empty bytes.
+fn net_client_cert(h int) str
+    o := net_obj(h)
+    if o != 0 and load64(o + NET_TLS) != 0
+        st := load64(o + NET_TLS)
+        if load64(st + TS_ROLE) == 1 and load64(st + TSS_PEER) != 0
+            return str_at(load64(st + TSS_PEER))
+    str_at(str_new(0, 0))
+
+## `c.client_name()` (std.net.102): the common name of the client's
+## certificate's subject, or "".
+fn net_client_name(h int) str
+    o := net_obj(h)
+    if o != 0 and load64(o + NET_TLS) != 0
+        st := load64(o + NET_TLS)
+        if load64(st + TS_ROLE) == 1 and load64(st + TSS_PEER) != 0
+            peer := load64(st + TSS_PEER)
+            return x_name(x_parse(peer + 16, load64(peer)))
+    ""

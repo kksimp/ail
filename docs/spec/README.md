@@ -156,6 +156,7 @@ aren't run.
 | attach | [Attach and `@observe`](std-attach.md) | `attach` | Drafted |
 | std | [Standard library: HTTP server and router](std-net-http.md) | `http` | Drafted |
 | std | [Standard library: SMTP client and MIME messages](std-net-smtp.md) | `smtp` | Drafted |
+| std | [Standard library: ACME client for automatic HTTPS](std-net-acme.md) | `acme` | Drafted |
 | std | [Standard library: HTTP/2 server](std-net-http2.md) | `std` | Drafted |
 | std | [Standard library: IMAP client and MIME parser](std-net-imap.md) | `imap` | Drafted |
 | std | [Standard library: native windows](std-app.md) | `std` | Drafted |
