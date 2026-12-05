@@ -1772,6 +1772,33 @@ fn main()
     stop.close()
 ```
 
+**std.os.6** — `service(name str) ! IoError` makes the program the Windows
+service `name`: it registers with the Service Control Manager and reports the
+service running. It fails with kind `other` when the Service Control Manager
+did not start the process (so one program also runs from a console), when
+`name` is empty or longer than 256 bytes, on a second call, and on ARM64
+Windows for now. On Linux and macOS it does nothing and succeeds, since
+systemd and launchd need no call. Needs the `proc` capability. *(ADR 1517)*
+
+**std.os.7** — While the program runs as a service, a stop or shutdown request
+from the Service Control Manager is delivered as `"TERM"` to the channels of
+`signals` (std.os.1) and the service is reported stopping; when no open channel
+names `"TERM"`, the service is reported stopped and the process ends, as an
+unhandled `"TERM"` ends it elsewhere. When the program ends, however it ends,
+the service is reported stopped with the exit status, so a trap shows as a
+failed service. *(ADR 1517)*
+
+```ail norun rules=std.os.6,std.os.7
+use std.os
+
+fn main()
+    os.service("example") else err
+        print("not started as a service: {err.kind}")
+    stop := os.signals(["INT", "TERM"])
+    stop.recv() else return
+    stop.close()
+```
+
 **std.os.5** — `hostname() str` is the machine's host name as the system
 reports it (`gethostname`; the DNS host name on Windows), or `""` when it
 gives none. Needs the `env` capability. *(ADR 1213)*
