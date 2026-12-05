@@ -1795,7 +1795,8 @@ fn main()
     os.service("example") else err
         print("not started as a service: {err.kind}")
     stop := os.signals(["INT", "TERM"])
-    stop.recv() else return
+    sig := stop.recv() else return
+    print("stopping on {sig}")
     stop.close()
 ```
 
