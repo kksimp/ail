@@ -3082,20 +3082,20 @@ fn Lw.mat_move(mut self, load bool, args List[int]) Val
     p := self.expr(args[1])
     if not self.is_ptr(p.ty)
         return self.fail("a SIMD-group matrix load or store through a value that is not a pointer")
-    i64 := self.i64()
-    stride := self.convert(self.expr(args[2]), i64)
-    mut ox := self.cint(i64, 0)
-    mut oy := self.cint(i64, 0)
+    t_i64 := self.i64()
+    stride := self.convert(self.expr(args[2]), t_i64)
+    mut ox := self.cint(t_i64, 0)
+    mut oy := self.cint(t_i64, 0)
     if args.len() > 3
         o := self.expr(args[3])
         oe := self.scalar_of(o.ty)
-        ox = self.convert(Val(id: self.r(81, oe, [o.id, 0]), ty: oe), i64).id
-        oy = self.convert(Val(id: self.r(81, oe, [o.id, 1]), ty: oe), i64).id
+        ox = self.convert(Val(id: self.r(81, oe, [o.id, 0]), ty: oe), t_i64).id
+        oy = self.convert(Val(id: self.r(81, oe, [o.id, 1]), ty: oe), t_i64).id
     mut tr := self.cbool(false)
     if args.len() > 4
         tr = self.convert(self.expr(args[4]), self.t_bool()).id
     rc := self.mat_rc()
-    row := self.convert(Val(id: rc[0], ty: self.u32()), i64).id
+    row := self.convert(Val(id: rc[0], ty: self.u32()), t_i64).id
     mut mt := -1
     mut li := -1
     mut mv := Val(id: 0, ty: self.i32())
@@ -3110,14 +3110,14 @@ fn Lw.mat_move(mut self, load bool, args List[int]) Val
     el := self.tys[mt].el
     mut parts := List[int]()
     for c in 0..2
-        col := self.convert(Val(id: rc[1 + c], ty: self.u32()), i64).id
-        rr := self.r(169, i64, [tr, col, row])
-        cc := self.r(169, i64, [tr, row, col])
-        at := self.r(128, i64, [
-            self.r(132, i64, [self.r(128, i64, [oy, rr]), stride.id]),
-            self.r(128, i64, [ox, cc]),
+        col := self.convert(Val(id: rc[1 + c], ty: self.u32()), t_i64).id
+        rr := self.r(169, t_i64, [tr, col, row])
+        cc := self.r(169, t_i64, [tr, row, col])
+        at := self.r(128, t_i64, [
+            self.r(132, t_i64, [self.r(128, t_i64, [oy, rr]), stride.id]),
+            self.r(128, t_i64, [ox, cc]),
         ])
-        lv := self.deref(p, Val(id: at, ty: i64))
+        lv := self.deref(p, Val(id: at, ty: t_i64))
         if load
             parts.push(self.convert(self.load(lv), el).id)
         else
@@ -3945,12 +3945,12 @@ fn new_lw(p P, nocontract bool) Lw
 ## The SPIR-V ids of the kernel's function body: the argument block, thread numbers, parameters, then the body.
 fn Lw.kernel_fn(mut self, def FnDef)
     self.glsl = self.id()
-    u32 := self.u32()
-    u64 := self.u64()
-    v3 := self.t_vec(u32, 3)
+    t_u32 := self.u32()
+    t_u64 := self.u64()
+    v3 := self.t_vec(t_u32, 3)
     # the push constant: one 64-bit address
     blk := self.id()
-    put(mut self.globals, 30, [blk, self.sty(u64)])
+    put(mut self.globals, 30, [blk, self.sty(t_u64)])
     put(mut self.decor, 71, [blk, 2])
     put(mut self.decor, 72, [blk, 0, 35, 0])
     bp := self.id()
@@ -3963,12 +3963,12 @@ fn Lw.kernel_fn(mut self, def FnDef)
     put(mut self.decor, 71, [wid, 11, 26])
     self.iface.push(wid)
     lidx := self.id()
-    put(mut self.globals, 59, [self.pty(SC_INPUT, u32), lidx, SC_INPUT])
+    put(mut self.globals, 59, [self.pty(SC_INPUT, t_u32), lidx, SC_INPUT])
     put(mut self.decor, 71, [lidx, 11, 29])
     self.iface.push(lidx)
     # the threadgroup width: specialization constant 0, the WorkgroupSize built-in
     sx := self.id()
-    put(mut self.globals, 50, [self.sty(u32), sx, 64])
+    put(mut self.globals, 50, [self.sty(t_u32), sx, 64])
     put(mut self.decor, 71, [sx, 1, 0])
     one := self.u32c(1)
     wg := self.id()
@@ -3977,15 +3977,15 @@ fn Lw.kernel_fn(mut self, def FnDef)
     self.width = sx
     entry := self.id()
     self.label(entry)
-    pm := self.chain(SC_PUSH, u64, pc, [self.cint(self.i32(), 0)])
-    self.args = self.r(61, u64, [pm])
-    self.nthreads = self.arg_word(u32, 0, 4)
+    pm := self.chain(SC_PUSH, t_u64, pc, [self.cint(self.i32(), 0)])
+    self.args = self.r(61, t_u64, [pm])
+    self.nthreads = self.arg_word(t_u32, 0, 4)
     w3 := self.r(61, v3, [wid])
-    wx := self.r(81, u32, [w3, 0])
-    wy := self.r(81, u32, [w3, 1])
-    self.group = self.r(128, u32, [wx, self.r(132, u32, [wy, self.u32c(32768)])])
-    self.local = self.r(61, u32, [lidx])
-    gid := self.r(128, u32, [self.r(132, u32, [self.group, sx]), self.local])
+    wx := self.r(81, t_u32, [w3, 0])
+    wy := self.r(81, t_u32, [w3, 1])
+    self.group = self.r(128, t_u32, [wx, self.r(132, t_u32, [wy, self.u32c(32768)])])
+    self.local = self.r(61, t_u32, [lidx])
+    gid := self.r(128, t_u32, [self.r(132, t_u32, [self.group, sx]), self.local])
     # threads past the count do nothing (a grouped kernel is dispatched with none)
     run := self.id()
     stop := self.id()
@@ -4010,7 +4010,7 @@ fn Lw.kernel_fn(mut self, def FnDef)
                 if prm.slot >= nb
                     self.fail("the buffer `{prm.name}` is at index {prm.slot}, after a constant")
                     return
-                addr := self.arg_word(u64, 8 + 8 * prm.slot, 8)
+                addr := self.arg_word(t_u64, 8 + 8 * prm.slot, 8)
                 li := self.declare(prm.name, t, false)
                 self.store(li, Val(id: addr, ty: t))
             else
@@ -4032,11 +4032,11 @@ fn Lw.kernel_fn(mut self, def FnDef)
                 or prm.attr == "thread_index_in_threadgroup"
                 v = self.local
             elif prm.attr == "thread_index_in_simdgroup"
-                v = self.r(199, u32, [self.local, self.u32c(31)])
+                v = self.r(199, t_u32, [self.local, self.u32c(31)])
             elif prm.attr == "simdgroup_index_in_threadgroup"
-                v = self.r(194, u32, [self.local, self.u32c(5)])
+                v = self.r(194, t_u32, [self.local, self.u32c(5)])
             elif prm.attr == "simdgroups_per_threadgroup"
-                v = self.r(194, u32, [sx, self.u32c(5)])
+                v = self.r(194, t_u32, [sx, self.u32c(5)])
             elif prm.attr == "threads_per_threadgroup"
                 v = sx
             elif prm.attr == "threads_per_grid"
@@ -4044,7 +4044,7 @@ fn Lw.kernel_fn(mut self, def FnDef)
             else
                 self.fail("the argument attribute `{prm.attr}`")
                 return
-            mut val := Val(id: v, ty: u32)
+            mut val := Val(id: v, ty: t_u32)
             if self.tys[t].k == TY_VEC
                 el := self.convert(val, self.tys[t].el)
                 z := self.cint_like(self.tys[t].el, 0)
@@ -4129,7 +4129,7 @@ fn text_words(s str) List[int]
     out
 
 ## Translates every kernel of `src`, for tests: one line a kernel, its words and argument counts or why it failed.
-pub fn debug_translate(src str) List[str] ! MslError
+fn debug_translate(src str) List[str] ! MslError
     lib := compile(src)?
     mut out := List[str]()
     for name in lib.kernels()
