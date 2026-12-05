@@ -46,6 +46,13 @@ Cloud x86-64 (Xeon 2.3 GHz), AIL_THREADS=1, depth 20, min of 11 interleaved runs
 Two levels gave -3%, four levels the same as three with 25% more code; three is the knee. The other
 perfbench programs run the same instructions (none has a small self-recursive hot function).
 
+## Amendment (2026-12-05, #2359)
+
+The entry test is found after joining straight-line blocks (`merge_blocks`): a checked
+conversion such as `(-1).to_i32()` made the entry block end in a jump, so the binarytrees twin
+with `List[i32]` indexes got no peel. Callgrind, depth 16: 864 M -> 779 M instructions
+(`List[int]`: 667 M, unchanged).
+
 ## Rejected alternatives
 
 - **Four or more levels.** No gain past three (751 M vs 737 M instructions, wall within noise) and the
