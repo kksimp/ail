@@ -253,9 +253,13 @@ fn vmap_counter_add(steps List[int], params List[int], back List[int], i Inst) b
             return true
     false
 
+## The fewest iterations left for which the vector loops first peel scalar iterations to align their stores.
+PEEL_MIN := 32
+
 ## Add the vector loops in front of the loop `lp`. While `p < bound` and the first store's element is not on a
 ## 32-byte boundary (a list's elements start 8 bytes past a 16-byte one), a scalar iteration runs first (`peel`,
-## at most three), so no 16- or 32-byte store straddles a cache line. The vector loops then count in bytes: `p`
+## at most three, and only with `PEEL_MIN` iterations or more left), so no 16- or 32-byte store of a long run
+## straddles a cache line. The vector loops then count in bytes: `p`
 ## and each counter used as an index is carried as `8 * x`, read by `vldx`/`vstx` directly (no address arithmetic
 ## per access, which halves the loop's speed on Apple cores). The four-lane loop (native.vec.5) steps by 32 and
 ## runs while `8 * p < 8 * (bound - 3)`, that is while four iterations remain; the two-lane loop steps by 16 and
@@ -373,8 +377,24 @@ fn vmap_build(mut g Func, lp LoopInfo, c Counted, steps List[int], offs Map[int,
         inst(sh, "shl", [sidx, three]),
         inst(addr, "add", [store.arg(0), sh]),
         inst(low, "band", [addr, mask]),
-        inst(odd, "ne", [low, nought]),
     ])
+    if opt_off("vpeelshort")
+        pa_insts.push(inst(odd, "ne", [low, nought]))
+    else
+        # A short run (fewer than `PEEL_MIN` iterations left) peels nothing: its few vector stores may straddle a
+        # line, which costs less than up to three scalar iterations (fannkuch's copies of 9 to 12 elements).
+        # `bound - p` can't overflow: `0 <= p < bound`.
+        left := new_val(mut g, Ty.Int)
+        least := new_val(mut g, Ty.Int)
+        long := new_val(mut g, Ty.Bool)
+        lowl := new_val(mut g, Ty.Int)
+        pa_insts.extend([
+            inst(left, "sub", [c.bound, tp]),
+            vmap_const(least, PEEL_MIN),
+            inst(long, "ge", [left, least]),
+            inst(lowl, "select", [long, low, nought]),
+            inst(odd, "ne", [lowl, nought]),
+        ])
     pa_term := Term(kind: "branch", cond: odd, targets: [pe, pb], args: [[], tparams], value: -1)
     # A peeled iteration: the body as it is, with the counters stepped by 1 (`p + 1` can't overflow: `p < bound`),
     # then the test again.
