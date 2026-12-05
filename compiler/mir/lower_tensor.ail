@@ -105,6 +105,15 @@ fn Lower.lower_tensor_from_f32(mut self, args List[ast.Arg], npos ast.Pos) Val?
     self.tensor_trap_if(msg, "std.tensor.2", npos)
     Val(id: call("rt.tensor_from_f32_list", [xs.id, shape.id], t), ty: t)
 
+## `w.matmul_q(kind, m, x)` (std.tensor.28, ADR 1498): `m` rows of quantized weights times a `Tensor[f32]`.
+fn Lower.tensor_matmul_q(mut self, r Val, vs List[Val], npos ast.Pos) Val?
+    t := Ty.Tensor(Ty.F32)
+    if vs.len() != 3 or vs[0].ty != Ty.Str or vs[1].ty != Ty.Int or not same_ty(vs[2].ty, t)
+        return unsupported(npos, "`.matmul_q()` with these arguments")
+    msg := call("rt.tensor_matmul_q_fault", [r.id, vs[0].id, vs[1].id, vs[2].id], Ty.Int)
+    self.tensor_trap_if(msg, "std.tensor.28", npos)
+    Val(id: call("rt.tensor_matmul_q", [r.id, vs[0].id, vs[1].id, vs[2].id], t), ty: t)
+
 ## `tensor.NAME(...)`: `from`, `from_f32`, `from_f32_le`, `zeros` and `from_fn` (std.tensor.2, std.tensor.25, std.tensor.26).
 fn Lower.lower_tensor_call(mut self, name str, args List[ast.Arg], npos ast.Pos, want Ty?) Val?
     if name == "from"
