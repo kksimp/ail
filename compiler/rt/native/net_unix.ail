@@ -1,0 +1,195 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## Unix-domain stream sockets (std.net.109-110, ADR 1508, #2269):
+## `net.connect_unix(path)`, `connect_unix_within(path, ms)` and
+## `listen_unix(path)` give the same `Conn` and `Listener` handles as TCP, so
+## reads, writes, timeouts, `accept` and `close` are the TCP code. AF_UNIX is 1
+## on Linux, macOS and Windows 10+; the address is `sockaddr_un`.
+
+NU_TIMEOUT := -999999
+
+# The longest path: `sun_path` is 108 bytes on Linux and Windows, 104 on macOS,
+# with room for the NUL.
+fn nu_max() int
+    if target() == 2 then 103 else 107
+
+## A `sockaddr_un` for `path` (112 bytes, zeroed): its length goes to `lenp`.
+fn nu_sockaddr(path str, lenp int) int
+    sa := alloc_z(112, KIND_BYTES, 1)
+    n := load64(str_addr(path))
+    if target() == 2
+        store8(sa, 2 + n + 1)
+        store8(sa + 1, 1)
+    else
+        store8(sa, 1)
+        store8(sa + 1, 0)
+    copy_bytes(sa + 2, str_addr(path) + 16, n)
+    store64(lenp, 2 + n + 1)
+    sa
+
+## Whether `sa` (from accept, getsockname or getpeername) is a `sockaddr_un`.
+fn net_sa_unix(sa int) bool
+    if target() == 2
+        return load8(sa + 1) == 1
+    load8(sa) == 1 and load8(sa + 1) == 0
+
+## `unix:PATH` for a `sockaddr_un`; `unix:` for an unnamed end (a client that
+## did not bind) or a Linux abstract name.
+fn net_unix_text(sa int) str
+    mut n := 0
+    while n < 106 and load8(sa + 2 + n) != 0
+        n += 1
+    p := os_str_from(sa + 2, n)
+    "unix:{p}"
+
+## A new non-blocking AF_UNIX stream socket, or a negative `errno`.
+fn nu_socket() int
+    if target() == 3
+        return wnet_socket(1, 1)
+    fd := syscall(os_pick(41, 198, 97), 1, 1, 0, 0, 0, 0)
+    if fd < 0
+        return fd
+    syscall(os_pick(72, 25, 92), fd, 4, if target() == 2 then 4 else 2048, 0, 0, 0)
+    if target() == 2
+        # SO_NOSIGPIPE, as for TCP.
+        p := alloc_raw(8, KIND_BYTES)
+        store64(p, 1)
+        syscall(105, fd, 65535, 4130, p, 4, 0)
+    fd
+
+fn nu_connect_sys(fd int, sa int, n int) int
+    if target() == 3
+        r := wnet_ret(import_call("connect", fd, sa, n, 0))
+        return if r == -11 then -115 else r
+    syscall(os_pick(42, 203, 98), fd, sa, n, 0, 0, 0)
+
+fn nu_bind_sys(fd int, sa int, n int) int
+    if target() == 3
+        return wnet_ret(import_call("bind", fd, sa, n, 0))
+    syscall(os_pick(49, 200, 104), fd, sa, n, 0, 0, 0)
+
+## A path the socket calls can take: "" when it fits, else the failure's message.
+fn nu_check(path str) str
+    n := load64(str_addr(path))
+    if n == 0
+        return "a socket path is not empty"
+    if n > nu_max()
+        return "the socket path `{path}` is longer than {nu_max()} bytes"
+    for i in 0..n
+        if load8(str_addr(path) + 16 + i) == 0
+            return "a socket path has no NUL byte"
+    ""
+
+## Connect a new socket to `path` within `ms`: the socket, NU_TIMEOUT on a timeout, or
+## another negative `errno`.
+fn nu_dial(path str, ms int) int
+    lenp := alloc_raw(8, KIND_BYTES)
+    sa := nu_sockaddr(path, lenp)
+    fd := nu_socket()
+    if fd < 0
+        return fd
+    deadline := time_mono_ms() + ms
+    while true
+        r := nu_connect_sys(fd, sa, load64(lenp))
+        if r == 0
+            return fd
+        if r == -4
+            continue
+        if r == -11
+            # Linux: the listener's backlog is full; try again until the time runs out.
+            left := deadline - time_mono_ms()
+            if left <= 0
+                net_sys_close(fd)
+                return NU_TIMEOUT
+            time_sleep_ms(if left < 5 then left else 5)
+            continue
+        if r != -115 and r != -36
+            net_sys_close(fd)
+            return r
+        left := deadline - time_mono_ms()
+        w := net_conn_wait(fd, if left < 1 then 1 else left)
+        if w == 0
+            net_sys_close(fd)
+            return NU_TIMEOUT
+        se := if w < 0 then -w else net_sys_soerr(fd)
+        if se != 0
+            net_sys_close(fd)
+            return 0 - se
+        return fd
+    -1
+
+## `net.connect_unix_within(path, ms)` (std.net.109): the `Conn`, or 0.
+fn net_connect_unix_within(path str, ms int, at str) int
+    url := "unix:{path}"
+    bad := nu_check(path)
+    if bad != ""
+        return net_fail(url, "bad_url", bad, at)
+    if ms <= 0
+        return net_fail(url, "other", "a timeout is at least 1 millisecond, not {ms}", at)
+    pol_fs(path, true, "net.connect_unix")
+    fd := nu_dial(path, ms)
+    if fd == NU_TIMEOUT
+        return net_fail(url, "timed_out", "can't connect to {url}: connection timed out", at)
+    if fd == -2
+        return net_fail(url, "not_found", "can't connect to {url}: no such socket", at)
+    if fd < 0
+        return net_fail(url, net_errno_kind(-fd), "can't connect to {url}", at)
+    net_count(NS_OPENED, 1)
+    net_wrap(net_add(fd, NET_CONN, url, ""))
+
+## `net.connect_unix(path)` (std.net.109).
+fn net_connect_unix(path str, at str) int
+    net_connect_unix_within(path, NET_DEFAULT_MS, at)
+
+## `net.listen_unix(path)` (std.net.110): the `Listener`, or 0. A socket file left
+## by a listener that is gone (nothing accepts on it) is replaced; any other
+## file at `path` fails with kind `bind` (std.net.110).
+fn net_listen_unix(path str, at str) int
+    url := "unix:{path}"
+    bad := nu_check(path)
+    if bad != ""
+        return net_fail(url, "bad_url", bad, at)
+    pol_fs(path, true, "net.listen_unix")
+    lenp := alloc_raw(8, KIND_BYTES)
+    sa := nu_sockaddr(path, lenp)
+    fd := nu_socket()
+    if fd < 0
+        return net_fail(url, net_errno_kind(-fd), "can't listen on {url}", at)
+    mut r := nu_bind_sys(fd, sa, load64(lenp))
+    if (r == -98 or r == -48) and nu_stale(path)
+        n := load64(str_addr(path))
+        c := alloc_z(n + 8, KIND_BYTES, 1)
+        copy_bytes(c, str_addr(path) + 16, n)
+        os_unlink(c, false)
+        r = nu_bind_sys(fd, sa, load64(lenp))
+    if r < 0
+        net_sys_close(fd)
+        return net_fail(url, net_errno_kind(-r), "can't listen on {url}", at)
+    r2 := net_sys_listen(fd)
+    if r2 < 0
+        net_sys_close(fd)
+        return net_fail(url, net_errno_kind(-r2), "can't listen on {url}", at)
+    net_wrap(net_add(fd, NET_LISTENER, "", url))
+
+## Whether `path` is a socket nobody listens on: a socket file (never a regular
+## file) that refuses a connect. Windows never replaces a file.
+fn nu_stale(path str) bool
+    if target() == 3
+        return false
+    n := load64(str_addr(path))
+    c := alloc_z(n + 8, KIND_BYTES, 1)
+    copy_bytes(c, str_addr(path) + 16, n)
+    st := alloc_z(256, KIND_BYTES, 1)
+    if os_stat(c, st) < 0
+        return false
+    moff := os_pick(24, 16, 8)
+    # S_IFSOCK
+    if (load8(st + moff) + load8(st + moff + 1) * 256).bit_and(61440) != 49152
+        return false
+    fd := nu_dial(path, 200)
+    if fd >= 0
+        net_sys_close(fd)
+        return false
+    # ECONNREFUSED (Linux 111, macOS 61; Winsock's maps to 111).
+    fd == -111 or fd == -61
