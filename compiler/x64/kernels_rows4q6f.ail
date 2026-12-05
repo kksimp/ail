@@ -11,7 +11,8 @@
 ## four rows' sums, `vcvtdq2pd` (exact), `vmulpd` by `d * sx` and `vaddpd` into the rows' sums: in double, in the order of
 ## the definition, so the bits are its bits.
 ## rdi = blk, rsi the super-block's activations, rcx its scratch, rdx its `sx`, r9 row 0's super-block, r10 a row's, r11 the
-## bytes of a row, r8 the super-blocks left, rax scratch. Frame: the four rows' `d * sx` (32 bytes), the `vpermd` indices.
+## bytes of a row, r8 the super-blocks left, rax scratch. Frame: the four rows' `d * sx` (32 bytes), the `vpermd` indices,
+## words of 1 (the `_a2` form, kksimp/ail#2370: `dpbusd_k`).
 ## ymm0 to ymm3 and ymm9 the dot products, ymm4 to ymm8 the unpacking (`mq6k_row`), ymm10 and ymm11 the rows' integer sums,
 ## ymm12 the four rows' sums (ymm8 to ymm12 callee-saved: `kernel_keeps_xmm`), ymm13 the 32 bytes, then the indices,
 ## ymm14 = 48 bytes, ymm15 = 15 bytes.
@@ -57,7 +58,7 @@ fn rq6f_row(mut a Asm, r int)
             acc := if h == 0 then qt elif qt == 3 then 9 else qt + 1
             p := 4 * h + qt
             a.vmovdqu_rm(1, acc, at(RCX, 32 * p))
-            a.vpdpbusd_m(1, acc, 7, at(RSI, 32 * p))
+            a.dpbusd_k(1, acc, 7, at(RSI, 32 * p), 7, at(RSP, 64))
         if h == 0
             a.vphaddd(1, 0, 0, 1)
             a.vphaddd(1, 2, 2, 3)
@@ -85,7 +86,9 @@ fn rq6f_row(mut a Asm, r int)
         a.vphaddd(1, 10, 10, 11)
 
 fn gen_rows4q6f_kernel(mut a Asm)
-    a.alu_ri("sub", RSP, 64)
+    a.alu_ri("sub", RSP, 96)
+    # words of 1 at 64, for `dpbusd_k` in the `_a2` form
+    q4r_const(mut a, 281479271743489, 64)
     a.mov_ri(RAX, 1085102592571150095)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -103,7 +106,7 @@ fn gen_rows4q6f_kernel(mut a Asm)
     lp := a.label()
     a.bind(lp)
     a.vpxor(1, 0, 0, 0)
-    a.vpdpbusd_m(1, 0, 13, at(RSI, 0))
+    a.dpbusd_k(1, 0, 13, at(RSI, 0), 1, at(RSP, 64))
     a.vpxor(1, 1, 1, 1)
     a.vpsubd(1, 0, 1, 0)
     a.vmovdqu_mr(1, at(RCX, 0), 0)
@@ -157,6 +160,6 @@ fn gen_rows4q6f_kernel(mut a Asm)
     a.mov_mr(at(RDI, 0), R9)
     a.alu_mi("sub", at(RDI, 16), 1)
     a.jcc(CC_NE, quad)
-    a.alu_ri("add", RSP, 64)
+    a.alu_ri("add", RSP, 96)
     a.vzeroupper()
     a.ret()

@@ -81,10 +81,19 @@ fn Asm.vcvtph2ps_y(mut self, dst int, src int)
 fn Asm.vbroadcastsd_m(mut self, dst int, m Mem)
     self.vex256_rm(1, 2, 25, dst, 0, m)
 
+## The stack of `rows4_kernel` past the batch counters: words of 1 for `dpbusd_k` in the `_a2` form (kksimp/ail#2370), and
+## the nibble mask, which the `_a2` form with three planes reads from memory so that ymm15 is `dpbusd_k`'s scratch.
+R4_ONEW := 352
+R4_MASK := 384
+R4_FRAME := 416
+
 fn rows4_kernel(mut a Asm, brain bool, planes int)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
-    a.alu_ri("sub", RSP, 384)
+    a.alu_ri("sub", RSP, R4_FRAME)
+    if a.novnni
+        q4r_const(mut a, 281479271743489, R4_ONEW)
+        q4r_const(mut a, 1085102592571150095, R4_MASK)
     a.mov_ri(RAX, 1085102592571150095)
     a.vmovq_xr(15, RAX)
     a.vpbroadcastq(15, 15)
@@ -132,11 +141,32 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
         a.prefetch(pm, 1)
         a.vmovdqu_rm(1, 12, wm)
         a.vpsrlw_ri(1, 13, 12, 4)
-        a.vint_rr(1, 1, 219, 12, 12, 15)
-        a.vint_rr(1, 1, 219, 13, 13, 15)
+        # In the `_a2` form: with one plane the split weights are not needed after their product, so they are `dpbusd_k`'s
+        # scratch; with three, ymm15 is (the mask is read from the stack).
+        tmp := if planes == 1 then -1 else 15
+        if a.novnni and planes == 3
+            a.vint_rm(1, 1, 219, 12, 12, at(RSP, R4_MASK))
+            a.vint_rm(1, 1, 219, 13, 13, at(RSP, R4_MASK))
+        else
+            a.vint_rr(1, 1, 219, 12, 12, 15)
+            a.vint_rr(1, 1, 219, 13, 13, 15)
         for p in 0..planes
-            a.vpdpbusd_m(1, 4 * p + r, 12, at(xps[p], 0))
-            a.vpdpbusd_m(1, 4 * p + r, 13, at_index(xps[p], R11, 1, 0))
+            a.dpbusd_k(
+                1,
+                4 * p + r,
+                12,
+                at(xps[p], 0),
+                if tmp < 0 then 12 else tmp,
+                at(RSP, R4_ONEW),
+            )
+            a.dpbusd_k(
+                1,
+                4 * p + r,
+                13,
+                at_index(xps[p], R11, 1, 0),
+                if tmp < 0 then 13 else tmp,
+                at(RSP, R4_ONEW),
+            )
     a.alu_ri("add", RSI, 32)
     for p in 0..planes
         a.alu_ri("add", xps[p], 32)
@@ -197,7 +227,7 @@ fn rows4_kernel(mut a Asm, brain bool, planes int)
     a.alu_mi("sub", at(RDI, 16), 1)
     a.jcc(CC_NE, quad)
     a.vzeroupper()
-    a.alu_ri("add", RSP, 384)
+    a.alu_ri("add", RSP, R4_FRAME)
     for r in [F15, F14, F13, F12, RBX]
         a.pop(r)
     a.ret()
@@ -309,7 +339,8 @@ R4K_QUADS := 1648
 R4K_QSC := 1664
 R4K_LAST := 1672
 R4K_PART := 1696
-R4K_FRAME := 1728
+R4K_ONEW := 1728
+R4K_FRAME := 1760
 
 ## `rt.vec_rows4k_*(blk)` (kksimp/ail#1799; the definition is `rows4k_def` in compiler/rt/native/rows.ail, the words of `blk`
 ## are described there): `rows_u4i8` for the `t` tokens of `block_i8_lanes`, four rows at a time. Per 32 bytes of the four
@@ -328,6 +359,8 @@ fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
     for r in [RBX, F12, F13, F14, F15]
         a.push(r)
     a.alu_ri("sub", RSP, R4K_FRAME)
+    if a.novnni
+        q4r_const(mut a, 281479271743489, R4K_ONEW)
     a.mov_ri(RAX, 1085102592571150095)
     a.vmovq_xr(0, RAX)
     a.vpbroadcastq(0, 0)
@@ -395,13 +428,16 @@ fn rows4k_kernel(mut a Asm, brain bool, planes int, y int)
             for v in 0..y
                 a.vmovdqu_rm(1, xr + v, at(RCX, 32 * (st * y + v)))
         for r in 0..4
-            a.vpbroadcastd_m(1, bc + r, at(RSP, R4K_W + 64 * r + 32 * (st / 8) + 4 * (st % 8)))
+            # The `_a2` form (kksimp/ail#2370) broadcasts each row into ymm `bc` in turn and takes `bc + 1` as `dpbusd_k`'s
+            # scratch, so it needs two registers past the lanes for any `y`.
+            br := if a.novnni then bc else bc + r
+            a.vpbroadcastd_m(1, br, at(RSP, R4K_W + 64 * r + 32 * (st / 8) + 4 * (st % 8)))
             for v in 0..y
                 acc := (if nset == 2 then 4 * y * (st / 8) else 0) + r * y + v
                 if inreg
-                    a.vpdpbusd(1, acc, bc + r, xr + v)
+                    a.dpbusd_kr(1, acc, br, xr + v, bc + 1, at(RSP, R4K_ONEW))
                 else
-                    a.vpdpbusd_m(1, acc, bc + r, at(RCX, 32 * (st * y + v)))
+                    a.dpbusd_k(1, acc, br, at(RCX, 32 * (st * y + v)), bc + 1, at(RSP, R4K_ONEW))
     a.alu_ri("add", RSI, 32)
     a.alu_ri("add", RCX, 512 * y)
     a.alu_ri("sub", R11, 1)
