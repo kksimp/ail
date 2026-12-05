@@ -55,6 +55,10 @@ fn bq_tag(kind int) str
         return "q3_k"
     if kind == 6
         return "q2_k"
+    if kind == 7
+        return "q5_0"
+    if kind == 8
+        return "mxfp4"
     "q4_k"
 
 ## `out.block_q4_0(w, xt, nb, r0, r1)` and its siblings (`span` is `r0 * 2^32 + r1`, checked): the sums of rows `r0..r1`
@@ -83,7 +87,9 @@ fn bmq_run(kind int, out List[int], w str, wo int, xt str, nb int, span int)
         for r in 0..rows
             bq_run_at(kind, p + r * nb * bq_stride(kind), x, nb, d + 8 * r * per)
         return
-    if kind == 0
+    if kind >= 7
+        bmq_moe(kind, p, x, d, nb, rows, tw)
+    elif kind == 0
         if dp_z()
             vec_mq40_dz(p, x, d, nb, rows, tw)
         elif dp_ok()
@@ -213,7 +219,9 @@ fn dotprod_linux_arm() int
 
 ## The row kernel of `kind` over `nb` blocks at `p` and `q` into `d`.
 fn bq_run_at(kind int, p int, q int, nb int, d int)
-    if kind < 3 and dp_ok()
+    if kind >= 7
+        bq_moe_run(kind, p, q, nb, d)
+    elif kind < 3 and dp_ok()
         if kind == 0
             vec_q40_dp(p, q, nb, d)
         elif kind == 1

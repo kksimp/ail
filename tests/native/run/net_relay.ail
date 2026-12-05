@@ -1,0 +1,54 @@
+# net.relay (std.net.111): a tunnel between a client and a backend, both ways,
+# ended by a close and by the idle time.
+
+## The backend: echoes each line upper-cased until the client closes.
+fn backend(l net.Listener) !
+    c := l.accept()?
+    while true
+        got := c.read_line()?
+        line := got else break
+        c.write("{line.to_upper()}\n")?
+    c.close()
+
+## The proxy: one client in, one connection out, relayed.
+fn proxy(front net.Listener, port int, idle int) !
+    a := front.accept()?
+    b := net.connect("127.0.0.1", port)?
+    up, down := net.relay(a, b, idle)?
+    print("relayed {up} up, {down} down")
+    a.close()
+    b.close()
+
+fn port_of(l net.Listener) int
+    l.addr().split(":")[1].to_int() else 0
+
+fn main() !
+    back := net.listen("127.0.0.1:0")?
+    front := net.listen("127.0.0.1:0")?
+    tb := spawn backend(back)
+    tp := spawn proxy(front, port_of(back), 5000)
+    c := net.connect("127.0.0.1", port_of(front))?
+    # Bytes sent before the relay starts reach the backend too.
+    c.write("hello\nsecond line\n")?
+    print(c.read_line()? else "")
+    print(c.read_line()? else "")
+    big := "x".repeat(200000)
+    c.write("{big}\n")?
+    got := c.read_line()? else ""
+    print(got.len())
+    c.close()
+    tp.wait()?
+    tb.wait()?
+    # Idle: nobody sends, so the relay ends after 200 ms.
+    back2 := net.listen("127.0.0.1:0")?
+    tb2 := spawn backend(back2)
+    tp2 := spawn proxy(front, port_of(back2), 200)
+    c2 := net.connect("127.0.0.1", port_of(front))?
+    tp2.wait()?
+    # The proxy closed both sides: the client sees the end.
+    print(c2.read_line()? == none)
+    c2.close()
+    tb2.wait()?
+    front.close()
+    back.close()
+    back2.close()
