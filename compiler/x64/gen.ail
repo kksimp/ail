@@ -383,9 +383,32 @@ fn Gen.xmm(mut self, v int, scratch int) int
         self.a.vmovsd_rm(scratch, self.slot(l))
         return scratch
     i := self.remat[v]
+    if codegen.f64_bits(i.fimm) == 0
+        # +0.0 needs no load: `vxorpd` zeroes the register (native.memop.1).
+        self.a.vpd_rrr(87, scratch, scratch, scratch)
+        return scratch
     sym := self.f64_const(i.fimm)
     self.a.vmovsd_rm(scratch, at_sym(sym, 0))
     scratch
+
+## Whether a `float` operand is read from memory rather than a register: a
+## spill slot or a constant of the pool, which an operation can take as its
+## memory operand instead of a load first (native.memop.1, ADR 1521).
+fn Gen.float_in_memory(self, v int) bool
+    l := self.loc[v]
+    not is_reg(l) and (is_slot(l) or self.remat[v].op == "fconst")
+
+## Whether `v` is a pool constant that is not a NaN.
+fn Gen.float_const_operand(self, v int) bool
+    i := self.remat[v]
+    not is_reg(self.loc[v]) and i.op == "fconst" and i.fimm == i.fimm
+
+## The memory operand of a `float_in_memory` value.
+fn Gen.float_mem(mut self, v int) Mem
+    l := self.loc[v]
+    if is_slot(l)
+        return self.slot(l)
+    at_sym(self.f64_const(self.remat[v].fimm), 0)
 
 ## The register to compute `v` into: its own, or `scratch`.
 fn Gen.out_gpr(self, v int, scratch int) int
@@ -950,8 +973,11 @@ fn Gen.compare(mut self, i mir.Inst) int
         # `a < b` is `b > a`: ucomisd sets CF for less and for NaN alike.
         flip := i.op == "flt" or i.op == "fle"
         xa := self.xmm(if flip then y else x, X0)
-        xb := self.xmm(if flip then x else y, X1)
-        self.a.vucomisd(xa, xb)
+        b := if flip then x else y
+        if self.float_in_memory(b)
+            self.a.vucomisd_rm(xa, self.float_mem(b))
+        else
+            self.a.vucomisd(xa, self.xmm(b, X1))
         return cc
     if k := self.imm32(y)
         r := self.gpr(x, S0)
@@ -1062,10 +1088,20 @@ fn Gen.gen_inst(mut self, i mir.Inst)
             self.a.movzx8_rr(r, S1)
             self.put_gpr(i.dst, r)
         "fadd" | "fsub" | "fmul" | "fdiv" =>
-            xa := self.xmm(i.arg(0), X0)
-            xb := self.xmm(i.arg(1), X1)
+            mut a := i.arg(0)
+            mut b := i.arg(1)
+            if (i.op == "fadd" or i.op == "fmul")
+                and self.float_const_operand(a)
+                and not self.float_in_memory(b)
+                # A constant that is not a NaN gives the same bits on either side.
+                a = i.arg(1)
+                b = i.arg(0)
+            xa := self.xmm(a, X0)
             d := self.out_xmm(i.dst, X0)
-            self.a.vsd_rrr(i.op, d, xa, xb)
+            if self.float_in_memory(b)
+                self.a.vsd_rrm(i.op, d, xa, self.float_mem(b))
+            else
+                self.a.vsd_rrr(i.op, d, xa, self.xmm(b, X1))
             self.put_xmm(i.dst, d)
         "fma" => self.fma_inst(i)
         "fneg" | "abs" =>
