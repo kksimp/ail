@@ -1308,7 +1308,8 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1525](1525-list-int-width.md) | `List[int]` stays 8 bytes: no run-time adaptive width; sized lists are the fast opt-in; compile-time narrowing where proven (resolves OQ-145) | Accepted | 2026-12-05 |
 | [1524](1524-fused-loop-bounds.md) | Two bounds on one loop counter become one test (native.bce.23) *(delegated)* | Accepted | 2026-12-05 |
 | [1529](1529-parallel-sweep.md) | Native: the parked threads help sweep on heaps of 32 MB and more, ranges joined in page order *(delegated)* | Accepted | 2026-12-05 |
-| [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
-| [1541](1541-low-pause-collector.md) | Native: a low-pause collector (SATB marking in slices, store barrier), chosen automatically for programs that serve; `--gc` and the `ail.pkg` key override it | Accepted | 2026-12-05 |
 | [1526](1526-i32-lanes.md) | `List[i32]` element loops run in 32-bit vector lanes, eight elements a pass, traps unchanged (native.vec.13) *(delegated)* | Accepted | 2026-12-05 |
 | [1528](1528-unrolled-nests-block-guard.md) | Small counted nests unroll whole; one length test per block of constant indexes; pairs at constant indexes (native.bce.24) *(delegated)* | Accepted | 2026-12-05 |
+| [1543](1543-runtime-parsed-on-demand.md) | The native runtime's function bodies are lexed and parsed only when a program reaches them; executables unchanged *(delegated)* | Accepted | 2026-12-05 |
+| [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
+| [1541](1541-low-pause-collector.md) | Native: a low-pause collector (SATB marking in slices, store barrier), chosen automatically for programs that serve; `--gc` and the `ail.pkg` key override it | Accepted | 2026-12-05 |

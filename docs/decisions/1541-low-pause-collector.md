@@ -51,7 +51,8 @@ chosen per build.
    (`main.ail runtime_gc`) adds `fn gc_pick_low_pause` or `fn gc_pick_default`
    to the runtime's text, which the lowering looks for, as it already does for
    `lim_loop_polls`. The choice is part of the build cache key, so editing
-   `ail.pkg` rebuilds.
+   `ail.pkg` rebuilds. Carrying the flag to the cache key takes about 25
+   lines of `main.ail`, more than the one hot-file line ADR 0823 allows.
 6. A low-pause build lowers `rt.gc_lowpause_start` (`gc_select.ail`,
    `hset(H_GCMODE, 1)`), `rt.gc_wb` and `rt.gc_wb_range`, gives
    `rt.store_wb_on` (the runtime barriers' test, false as written so a default
