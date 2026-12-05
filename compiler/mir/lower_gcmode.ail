@@ -8,7 +8,7 @@
 ## (main.ail `runtime_with`).
 ##
 ## A low-pause build calls `rt.gc_lowpause_start` at the end of `rt.init`,
-## which sets the heap word `H_GCMODE` before `main` runs, links `rt.gc_wb`
+## which sets the heap word `H_GCMODE` before `main` runs, links `rt.gc_wb` and `rt.gc_wb_range`
 ## (the barrier's slow path, which compiled code calls), and carries
 ## `GC_LOWPAUSE_NOTE` in `Module.notes`, which the passes after the lowering
 ## test with `gc_lowpause_module`.
@@ -31,7 +31,8 @@ pub fn gc_lowpause_module(m Module) bool
 fn Lower.gc_mode_pick(mut self, r ast.Program)
     if not self.gc_wants_lowpause()
         return
-    self.gc_lower_rt_more(r, ["rt.gc_lowpause_start", "rt.gc_wb"])
+    self.gc_lower_rt_more(r, ["rt.gc_lowpause_start", "rt.gc_wb", "rt.gc_wb_range"])
+    self.gc_barriers_on(r)
     for k in 0..self.funcs.len()
         if self.funcs[k].name == "rt.init"
             for b in 0..self.funcs[k].blocks.len()
@@ -40,6 +41,24 @@ fn Lower.gc_mode_pick(mut self, r ast.Program)
                     start.name = "rt.gc_lowpause_start"
                     self.funcs[k].blocks[b].insts.push(start)
     self.tk.notes.push(GC_LOWPAUSE_NOTE)
+
+## The runtime's barriers test `rt.store_wb_on` (store_wb.ail), lowered as
+## false so that a default build folds them away; a low-pause build gets the
+## body of `rt.gc_wb_on_lowpause` (true) in its place before the inliner runs.
+fn Lower.gc_barriers_on(mut self, r ast.Program)
+    mut at := -1
+    for k in 0..self.funcs.len()
+        if self.funcs[k].name == "rt.store_wb_on"
+            at = k
+    if at < 0
+        return
+    self.gc_lower_rt_more(r, ["rt.gc_wb_on_lowpause"])
+    for f in self.funcs
+        if f.name == "rt.gc_wb_on_lowpause"
+            mut on := f
+            on.name = "rt.store_wb_on"
+            self.funcs[at] = on
+            return
 
 ## The override first (`--gc`, the `gc` key), else whether the program listens.
 fn Lower.gc_wants_lowpause(self) bool

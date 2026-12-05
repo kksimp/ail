@@ -59,8 +59,12 @@ chosen per build.
    `gc_lowpause_module(m)` (lane B's barrier pass); the driver never prints
    the note.
 7. A default build changes nothing: no note, no extra function, no call. On
-   the cloud host every perfbench program, every example and the compiler
-   itself build to the same bytes as before this section (list in the PR).
+   the cloud host, with the same runtime text, 217 of 221 programs (every
+   perfbench program, the compiler itself, every example but four) build to
+   the same bytes as before this section; the four are the examples that
+   listen (`http2_hello`, `http_router`, `loopback`, `static_server`), now
+   low-pause. Like any new runtime file, `gc_select.ail` moves the line
+   numbers that traps inside later runtime files print.
    The gate's `build_cache` suite checks the choice by comparing executables:
    a batch program equals its `--gc default` build, a listener equals its
    `--gc low-pause` build, and the `ail.pkg` key and the flag over it.
