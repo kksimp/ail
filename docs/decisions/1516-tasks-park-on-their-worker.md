@@ -51,8 +51,9 @@ task its own stack would change all of them.
 
 The coordinator's conditions:
 
-- **The collector sees parked stacks.** Each parked block is a heap object of a scanned kind reachable from global
-  slot 76 (`PARK_SLOT`), the per-worker park block; nothing else is needed. Tested with 10,000 tasks, up to 5,000
+- **The collector sees parked stacks.** Each parked block is a heap object of a scanned kind reachable from the
+  per-worker park block, whose address is in a pool word (`P_PARKB`) inside the part of the pool the collector
+  already scans (`gc_scan_threads`); nothing else is needed. Tested with 10,000 tasks, up to 5,000
   parked at once, with `AIL_GC_VERIFY=1` and `AIL_GC_GOAL_MB=1`, ten runs each.
 - **Nothing outside a parked task points into its stack.** The runtime parks only where none does: in a sleep or a
   `prog_wait`, holding no lock. The per-thread text builder holds no partial text across a call
@@ -73,7 +74,7 @@ The coordinator's conditions:
 1. **A readiness set per worker.** A worker that parks a task on descriptors makes an epoll set (Linux) or a kqueue
    (macOS) the first time, with a kick descriptor in it (an `eventfd` on Linux, an `EVFILT_USER` event on macOS).
    Descriptors are added one-shot with a tag, an index into the worker's tag table, so no parked block's address is
-   stored in the kernel and the collector sees every block through slot 76 alone.
+   stored in the kernel and the collector sees every block through the pool word alone.
 2. **What parks on descriptors** (conc.task.13): the blocked network waits (`net_poll_blocked`, the server's
    `serve_poll_blocked`, `ready.ail`'s set wait), a child's output and input (`proc.ail`) and standard input. Each
    asks `park_poll(fds, n, ms)` first; where it can't park (point 6 above, or a second waiter on the same descriptor
@@ -137,3 +138,6 @@ Rejected for slice B:
   while a worker has a task parked on a word, which needs a blocked task on a worker with sleepers.
 - **Parking inside `futex_wait` everywhere:** runtime locks (allocation, output, the pool) wait there, and parking
   allocates; only `prog_wait`, which holds no runtime lock, parks.
+- **A global slot for the park block** (first version, slot 76): a runtime built by a seed from before the slot lays
+  out the program's globals there, so the seed-built CLI (`ail.ps1`, stage 1 of `./ail` and of a seed cut) would
+  read and write a program global as the park block. The pool word needs no seed.

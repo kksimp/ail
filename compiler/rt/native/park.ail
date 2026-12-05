@@ -17,9 +17,12 @@
 ##
 ## Linked with the task runtime only (main.ail); `notask.ail` has the entry points.
 
-## Runtime global slot of the park block (native-abi.md §8).
-PARK_SLOT := 76
-## What the slot holds when parking is off (`park_worker`); never a heap address.
+## The pool word (task.ail) that holds the park block. The collector scans the pool's
+## first `P_PARK` bytes (`gc_scan_threads`), so the block and every parked task's block
+## are reachable through it. A pool word, not a global slot: a runtime built by an older
+## seed lays out the program's globals where a new slot would be.
+P_PARKB := 816
+## What the word holds when parking is off (`park_worker`); never a heap address.
 PARK_OFF := 1
 ## The bytes between a worker's stack top and the base its tasks start at.
 PARK_GAP := 65536
@@ -103,17 +106,17 @@ fn park_target() bool
     target() != 3
 
 ## Worker `idx`'s part of the park block, made on first use; 0 when tasks don't park.
-## `AIL_PARK=0` turns parking off (the slot then holds `PARK_OFF`), to compare.
+## `AIL_PARK=0` turns parking off (the word then holds `PARK_OFF`), to compare.
 fn park_worker(p int, idx int) int
     if not park_target() or load64(p + P_DET + D_MODE) != 0
         return 0
-    mut pb := load64(global(PARK_SLOT))
+    mut pb := load64(p + P_PARKB)
     if pb == 0
         made := if env_count("AIL_PARK") == 0 then PARK_OFF else alloc(PK_SZ, KIND_ENV)
-        if atomic_cas(global(PARK_SLOT), 0, made) == 0
+        if atomic_cas(p + P_PARKB, 0, made) == 0
             pb = made
         else
-            pb = load64(global(PARK_SLOT))
+            pb = load64(p + P_PARKB)
     if pb == PARK_OFF
         return 0
     w := pb + PW_SZ * idx
@@ -135,10 +138,15 @@ fn park_run(p int, idx int, rec int) bool
     ctx_start(load64(w + PW_BASE), fn_addr("rt.park_body"), rec)
     true
 
+## The park block (0 before the pool first runs a task, `PARK_OFF` when parking is off).
+fn park_block() int
+    p := load64(global(TASKS))
+    if p == 0 then 0 else load64(p + P_PARKB)
+
 ## The bottom frame of a task run from the base: back to the worker loop when it ends.
 fn park_body(rec int)
     dispatch(load64(rec + T_ID), rec)
-    w := load64(global(PARK_SLOT)) + PW_SZ * worker_index()
+    w := park_block() + PW_SZ * worker_index()
     store64(w + PW_REC, 0)
     ctx_jump(w + PW_CTX, 1)
 
@@ -250,7 +258,7 @@ fn park_poll_now(pf int, n int, ts int) int
 ## task run here meanwhile would look like the owner).
 fn park_here() int
     k := worker_index()
-    pb := load64(global(PARK_SLOT))
+    pb := park_block()
     if k < 0 or pb <= PARK_OFF
         return 0
     p := load64(global(TASKS))
@@ -268,7 +276,7 @@ fn park_here() int
 ## for the same lock would hold the worker forever.
 fn park_hold(d int)
     k := worker_index()
-    pb := load64(global(PARK_SLOT))
+    pb := park_block()
     if k >= 0 and pb > PARK_OFF
         w := pb + PW_SZ * k
         store64(w + PW_HOLD, load64(w + PW_HOLD) + d)
@@ -371,7 +379,7 @@ fn park_unlink(w int, buf int)
 ## it ran to its end (the caller finishes it), -1 when it parked again, 0 when none could
 ## go on.
 fn park_due(p int, idx int) int
-    pb := load64(global(PARK_SLOT))
+    pb := park_block()
     if pb <= PARK_OFF
         return 0
     w := pb + PW_SZ * idx
@@ -426,7 +434,7 @@ fn park_take(w int) int
 ## parked task's time, at most `PARK_POLL_MS` while a task is parked on a word, 0 when one
 ## is ready, or -1 (no limit) when it has none of these.
 fn park_wait_ms(idx int) int
-    pb := load64(global(PARK_SLOT))
+    pb := park_block()
     if pb <= PARK_OFF
         return -1
     w := pb + PW_SZ * idx
@@ -449,7 +457,7 @@ fn park_wait_ms(idx int) int
 ## spawn kicks it (`park_kick`).
 fn park_idle(idx int, a int, v int)
     ms := park_wait_ms(idx)
-    pb := load64(global(PARK_SLOT))
+    pb := park_block()
     if pb > PARK_OFF and ms != 0
         w := pb + PW_SZ * idx
         if load64(w + PW_IO) > 0
@@ -523,7 +531,7 @@ fn park_set(w int) bool
 ## A task was queued: kick up to `n` workers that wait in their readiness set, as
 ## `futex_wake` wakes the ones asleep on the queue's word.
 fn park_kick(n int)
-    pb := load64(global(PARK_SLOT))
+    pb := park_block()
     if pb <= PARK_OFF or atomic_load(pb + PK_IDLE) == 0
         return
     mut left := n
