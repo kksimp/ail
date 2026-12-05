@@ -897,9 +897,10 @@ token at position `p` attends `p - swa + 1 .. p`) and `freqs_swa` (the window la
 `qn` and `kn` (the RMSNorm of each query and key head after the qkv product and its bias, before RoPE: `hd` weights shared by
 the heads, or `nh * hd` and `nkv * hd` for one norm over all of them), `post1` and `post2` (the RMSNorm of the attention's and
 of the feed-forward's output before each is added to the residual) and `swa`. The query width `nh * hd` may differ from `dim`.
-All default to none. `Decoder.plain()` is whether a model has none of them and `nh * hd` is `dim`; `Decoder.step` takes only
-a plain model, and any other runs every token through `Prefiller.run` (one or more at a time), with the generic attention
-of std.gpu.32 to std.gpu.35 (no tree pass). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
+All default to none. `Decoder.plain()` is whether a model has none of them and `nh * hd` is `dim`. A model that is not runs in the float modes
+with K-quant matrices only: `Decoder.step` then runs its own plan (the products with `f32` inputs, the q and k norms before
+RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
+and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
 
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)

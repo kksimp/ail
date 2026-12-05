@@ -430,6 +430,23 @@ pub struct Decoder
     posb gpu.Buffer
     ## The command buffers of the next token, encoded while this one ran (`STEP_AHEAD`).
     ahead ref Ahead
+    ## A model with options (std.gpu.62): its kernels and buffers, one entry; empty for a plain model.
+    opt List[OptDec]
+
+## What `Decoder.step` needs for a model with options (std.gpu.62): the prefill kernels of the attention and SwiGLU, the
+## option kernels, each layer's option buffers, `f32` inputs of the products (`h` of `dim`, `att` of `nh * hd`, `a` of
+## `ffn`), two `dim` temporaries for the post norms, and the window layers' rotation tables.
+struct OptDec
+    pf layer.Prefill32
+    ps List[gpu.Pipeline]
+    lo List[LayerOpts]
+    h gpu.Buffer
+    att gpu.Buffer
+    a gpu.Buffer
+    t1 gpu.Buffer
+    t2 gpu.Buffer
+    cs2 gpu.Buffer
+    sn2 gpu.Buffer
 
 ## The command buffers `STEP_AHEAD` encoded for the next token, one set for each value of the options it was asked with.
 struct Ahead
@@ -491,7 +508,7 @@ pub fn open_decoder(
         head: head,
         x: dev.buffer(4 * cfg.dim)?,
         x2: dev.buffer(4 * cfg.dim)?,
-        qkv: dev.buffer(4 * (cfg.dim + 2 * w))?,
+        qkv: dev.buffer(4 * (cfg.dim.max(cfg.nh * cfg.hd) + 2 * w))?,
         scratch: dev.buffer(4 * cfg.nh * (cfg.maxn + cfg.hd * nb))?,
         gu: dev.buffer(8 * cfg.ffn)?,
         logits: dev.buffer(4 * cfg.vocab)?,
@@ -504,17 +521,173 @@ pub fn open_decoder(
         kqs: if uses_kquant(layers, head) then [kquant.open(dev)?] else [],
         posb: dev.buffer(8)?,
         ahead: ref Ahead(opts: [], preps: []),
+        opt: if plain_of(cfg, layers) then [] else [open_opt(dev, cfg, layers, head)?],
     )
 
 ## Whether the decoder is the plain one `step` runs (std.gpu.46): no model option of std.gpu.62 and `nh * hd` equal to `dim`.
 ## A model that is not runs its tokens through `open_prefiller` and `Prefiller.run`, one or more at a time.
 pub fn Decoder.plain(self) bool
-    c := self.cfg
+    plain_of(self.cfg, self.layers)
+
+fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
     mut ok := c.act == 0 and c.att_scale == 0.0 and c.att_cap == 0.0 and c.swa == 0 and c.freqs_swa.is_empty()
     ok = ok and c.nh * c.hd == c.dim
-    for l in self.layers
+    for l in layers
         ok = ok and l.qn.is_empty() and l.kn.is_empty() and l.post1.is_empty() and l.post2.is_empty() and not l.swa
     ok
+
+## The option kernels and buffers of a model with options (std.gpu.62); every matrix is a K-quant one, so the products
+## take `f32` inputs in both float modes.
+fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptDec ! gpu.GpuError
+    assert(c.planes <= 0, "std.gpu.62: a model with options runs in the float modes")
+    mut kq := head.kparts.len() > 0
+    for l in layers
+        kq = kq and l.qkv.kparts.len() > 0 and l.o.kparts.len() > 0 and l.gu.kparts.len() > 0 and l.down.kparts.len() > 0
+        assert(
+            l.qn.is_empty() and l.kn.is_empty() or not l.qkv.has_bias,
+            "std.gpu.62: q and k norms come after the qkv bias, which the step adds with RoPE",
+        )
+    assert(kq, "std.gpu.62: a model with options has K-quant matrices (std.gpu.53)")
+    lib := dev.library(OPTS_MSL)?
+    mut ps := List[gpu.Pipeline]()
+    for e in ["head_rms_tok_f32", "geglu_tok_f32", "attn_scores_opt_tok_f32"]
+        ps.push(lib.pipeline(dev, e)?)
+    mut lo := List[LayerOpts]()
+    for l in layers
+        lo.push(layer_opts(dev, l)?)
+    OptDec(
+        pf: layer.open_prefill(dev)?,
+        ps: ps,
+        lo: lo,
+        h: dev.buffer(4 * c.dim)?,
+        att: dev.buffer(4 * c.nh * c.hd)?,
+        a: dev.buffer(4 * c.ffn)?,
+        t1: dev.buffer(4 * c.dim)?,
+        t2: dev.buffer(4 * c.dim)?,
+        cs2: dev.buffer(2 * c.hd)?,
+        sn2: dev.buffer(2 * c.hd)?,
+    )
+
+## The K-quant product of `m` by the `f32` input `x` into `out`, plus `res` where `has_res` (std.gpu.53, std.gpu.62).
+fn Decoder.kjobs(self, m QMat, x gpu.Buffer, out gpu.Buffer, res gpu.Buffer, has_res bool) List[gpu.Job]
+    ks := m.kparts
+    if ks.len() == 2 and ks[0].fmt == 4 and ks[1].fmt == 6 and ks[0].rows % 4 == 0
+        return [self.kqs[0].q4_k_q6_k_at(ks[0].w, ks[1].w, ks[0].rows, x, false, res, has_res, out, m.rows, m.cols, 0)]
+    mut jobs := List[gpu.Job]()
+    mut at := 0
+    for k in ks
+        jobs.push(
+            if k.fmt == 4 then self.kqs[0].q4_k_at(k.w, x, false, res, has_res, out, k.rows, m.cols, at) else self.kqs[0].q6_k_at(
+                k.w,
+                x,
+                false,
+                res,
+                has_res,
+                out,
+                k.rows,
+                m.cols,
+                at,
+            ),
+        )
+        at += k.rows
+    jobs
+
+## The jobs of one token at `pos` of a model with options (std.gpu.62), every product a K-quant one with `f32` inputs:
+## the norms, the q and k norms, RoPE and the cache write of `Kernels32.rope_qkv`, the attention of std.gpu.32 to std.gpu.35
+## with the options' scores, the post norms and GeGLU where the model has them, the head and the argmax.
+fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
+    c := self.cfg
+    o := self.opt[0]
+    qd := c.nh * c.hd
+    stride := qd + 2 * c.nkv * c.hd
+    eps := c.eps.to_f32()
+    epsb := decode.f32_bits(eps)
+    sb := decode.f32_bits(if c.att_scale == 0.0 then 1.0.to_f32() / c.hd.to_f32().sqrt() else c.att_scale.to_f32())
+    n := pos + 1
+    swa_t := not c.freqs_swa.is_empty()
+    mut chunks := List[List[gpu.Job]]()
+    mut jobs := List[gpu.Job]()
+    for li in 0..c.layers
+        l := self.layers[li]
+        lo := o.lo[li]
+        kc := self.kcs[li]
+        vc := self.vcs[li]
+        jobs.push(self.o32.rms(self.x, l.ln1, o.h, c.dim, eps, 1))
+        jobs.extend(self.kjobs(l.qkv, o.h, self.qkv, self.qkv, false))
+        for which in 0..2
+            ws := if which == 0 then l.qn else l.kn
+            if not ws.is_empty()
+                heads := if which == 0 then c.nh else c.nkv
+                width := if ws.len() == c.hd then c.hd else heads * c.hd
+                nv := if width == c.hd then heads else 1
+                jobs.push(gpu.Job(
+                    p: o.ps[0],
+                    bufs: [self.qkv, if which == 0 then lo.qn else lo.kn],
+                    consts: [stride, if which == 0 then 0 else qd, width, nv, epsb],
+                    n: nv * 64,
+                    tg: 64,
+                ))
+        lt := swa_t and l.swa
+        jobs.push(self.k32.rope_qkv(
+            self.qkv,
+            if lt then o.cs2 else self.cs,
+            if lt then o.sn2 else self.sn,
+            kc,
+            vc,
+            l.qkv.bias,
+            c.nh,
+            c.nkv,
+            c.hd,
+            pos,
+            l.qkv.has_bias,
+        ))
+        rest := o.pf.attn(self.qkv, kc, vc, self.scratch, o.att, pos, 1, c.nh, c.nkv, c.hd, stride, sb)
+        jobs.push(gpu.Job(
+            p: o.ps[2],
+            bufs: [self.qkv, kc, self.scratch],
+            consts: [
+                pos,
+                c.nkv,
+                c.nh / c.nkv,
+                c.hd,
+                n,
+                sb,
+                c.nh,
+                stride,
+                decode.f32_bits(c.att_cap.to_f32()),
+                if l.swa then c.swa else 0,
+            ],
+            n: c.nh * ((n + 3) / 4) * 64,
+            tg: 64,
+        ))
+        for k in 1..rest.len()
+            jobs.push(rest[k])
+        if l.post1.is_empty()
+            jobs.extend(self.kjobs(l.o, o.att, self.x2, self.x, true))
+        else
+            jobs.extend(self.kjobs(l.o, o.att, o.t1, o.t1, false))
+            jobs.push(self.o32.rms(o.t1, lo.post1, o.t2, c.dim, eps, 1))
+            jobs.push(self.o32.add(self.x, o.t2, self.x2, c.dim))
+        jobs.push(self.o32.rms(self.x2, l.ln2, o.h, c.dim, eps, 1))
+        jobs.extend(self.kjobs(l.gu, o.h, self.gu, self.gu, false))
+        if c.act == 1
+            jobs.push(gpu.Job(p: o.ps[1], bufs: [self.gu, o.a], consts: [c.ffn], n: c.ffn))
+        else
+            jobs.push(o.pf.swiglu(self.gu, o.a, c.ffn, 1))
+        if l.post2.is_empty()
+            jobs.extend(self.kjobs(l.down, o.a, self.x, self.x2, true))
+        else
+            jobs.extend(self.kjobs(l.down, o.a, o.t1, o.t1, false))
+            jobs.push(self.o32.rms(o.t1, lo.post2, o.t2, c.dim, eps, 1))
+            jobs.push(self.o32.add(self.x2, o.t2, self.x, c.dim))
+        if li % BIG_CHUNK_LAYERS == BIG_CHUNK_LAYERS - 1 and li < c.layers - 1
+            chunks.push(jobs)
+            jobs = List[gpu.Job]()
+    jobs.push(self.o32.rms(self.x, self.lnf, o.h, c.dim, eps, 1))
+    jobs.extend(self.kjobs(self.head, o.h, self.logits, self.logits, false))
+    jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
+    chunks.push(jobs)
+    chunks
 
 ## Whether any matrix of the model is in a K-quant format (std.gpu.53).
 fn uses_kquant(layers List[TokenLayer], head QMat) bool
@@ -886,6 +1059,8 @@ fn Decoder.jobs(self, pos int) List[List[gpu.Job]]
 ## `jobs` with the options of `Decoder.step_with` that change the plan, `STEP_BIG_CHUNKS`, `STEP_ASUM4`, `STEP_ARGMAX`, `STEP_ATTN1` and
 ## `STEP_STREAM`.
 fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
+    if self.opt.len() > 0
+        return self.opt_jobs(pos)
     c := self.cfg
     big := opts / STEP_BIG_CHUNKS % 2 == 1
     asum4 := c.planes < 0 and opts / STEP_ASUM4 % 2 == 1 and c.maxn % 64 == 0
@@ -1133,7 +1308,6 @@ pub STEP_DEFAULT := STEP_BIG_CHUNKS
 pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuError
     assert(pos >= 0 and pos < self.cfg.maxn, "std.gpu.46: the position is inside the caches")
     assert(x.len() == self.cfg.dim, "std.gpu.46: one input of dim numbers")
-    assert(self.plain(), "std.gpu.62: a model with options runs through the Prefiller (Decoder.plain)")
     t0 := time.mono_ns()
     self.x.write_f32(x)
     ta := time.mono_ns()
@@ -1141,6 +1315,10 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     tb := time.mono_ns()
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
+    if self.opt.len() > 0 and not self.cfg.freqs_swa.is_empty()
+        t2s := rope_tables_of(self.cfg.freqs_swa, pos)
+        self.opt[0].cs2.write_f32(t2s.0)
+        self.opt[0].sn2.write_f32(t2s.1)
     t1 := time.mono_ns()
     mut t2 := t1
     if self.ahead_ok(pos, opts)
@@ -1184,7 +1362,8 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
 ## Whether a token at `pos` with the options `opts` runs the plan of `STEP_AHEAD`.
 fn Decoder.ahead_ok(self, pos int, opts int) bool
     c := self.cfg
-    opts / STEP_AHEAD % 2 == 1
+    self.opt.is_empty()
+        and opts / STEP_AHEAD % 2 == 1
         and opts / STEP_ATTN1 % 2 == 1
         and c.planes < 0
         and pos < 2048
