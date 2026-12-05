@@ -1,0 +1,161 @@
+## The store barrier in compiled code (ADR 1541, mem.gc.11): in a low-pause
+## build, before a store overwrites a word that may hold a heap pointer in an
+## object that may be older than the running mark, the old word goes to the
+## marker (the contract is in rt/native/gc_mode.ail). This pass runs last, after
+## every other pass, and puts a `wbar` before each such store of a user
+## function; the runtime's own stores call `gc_wb` themselves (lane C). A
+## default build never runs it, so its code is unchanged.
+##
+## `wbar` reads the operands that address the guarded word, with the guarded
+## store's `imm` and `fimm`; `name` says how they address it:
+##
+## | name | args | the word |
+## |---|---|---|
+## | `store` | object | at byte offset `imm` (a struct, tuple, enum, closure or `any` field) |
+## | `set` | list, index | element `index` (none when out of bounds: the `set` traps next) |
+## | `stx` | base, index | element `index + fimm` of the 8-byte elements at `base` |
+## | `load64` | the address operands of a `store64` primitive | the word that primitive writes |
+##
+## An `rt.fill` of pointer words (x86-64 emits it inline) gets a call of
+## `rt.gc_wb_range` over the run instead.
+##
+## The code generators read the marking word (`global(HEAP)`, then heap word
+## `H_MARKING`) and branch on it; only a running mark takes the cold path,
+## which loads the old word and calls `rt.gc_wb` with the caller-saved
+## registers kept around it, as a full `push` does. A name ending in `!`
+## (`AIL_GC_BARRIERS=always` while a low-pause build compiles, a test hook)
+## always takes the cold path, so every barrier's code runs; `rt.gc_wb`
+## returns at once while no mark runs.
+
+## The runtime's `HEAP` global slot (rt/native/heap.ail) and its marking word
+## `H_MARKING` (rt/native/gc_mode.ail), which the code generators read.
+pub HEAP_SLOT := 10
+pub H_MARKING_WORD := 293
+
+## The barrier's slow path (rt/native/gc_mode.ail).
+pub GC_WB := "rt.gc_wb"
+
+## The slow path for a run of words (`rt.fill` of pointers, which x86-64
+## emits inline): it tests the marking word itself.
+pub GC_WB_RANGE := "rt.gc_wb_range"
+
+## Runtime calls that return a new object: a store into it before the next
+## call needs no barrier (a mark can only start or end at a call).
+WB_FRESH := [
+    "rt.obj_new",
+    "rt.alloc",
+    "rt.env_new",
+    "rt.fnlit_new",
+    "rt.list_new",
+    "rt.list_new_for",
+    "rt.list_news",
+    "rt.list_new_fors",
+]
+
+pub fn gc_barriers(mut m Module)
+    if not gc_lowpause_module(m)
+        return
+    always := (env.get("AIL_GC_BARRIERS") else "") == "always"
+    mut found := 0
+    mut rt := false
+    for f in m.funcs
+        if f.name == GC_WB or f.name == GC_WB_RANGE
+            found += 1
+        rt = rt or f.name.starts_with("rt.")
+    # A listing of the MIR without the runtime (`ail run compiler mir`) links nothing.
+    if not rt
+        return
+    if found < 2
+        unreachable("native.build.2: a low-pause build without {GC_WB} and {GC_WB_RANGE}")
+    for k in 0..m.funcs.len()
+        if not m.funcs[k].name.starts_with("rt.")
+            wb_func(mut m.funcs[k], always)
+
+## A `wbar` before each store of `f` that may overwrite a heap pointer in an
+## object older than the mark.
+fn wb_func(mut f Func, always bool)
+    defs := defs_of(f)
+    for b in 0..f.blocks.len()
+        mut out := List[Inst]()
+        # Objects made in this block since its last call, and addresses in them.
+        mut fresh := Set[int]()
+        mut added := false
+        for i in f.blocks[b].insts
+            if w := wb_for(f, defs, i, fresh)
+                mut x := w
+                if always and x.op == "wbar"
+                    x.name = "{x.name}!"
+                out.push(x)
+                added = true
+            out.push(i)
+            if i.op == "call" or i.op == "icall" or i.op == "prim" and not wb_mem_prim(i.name)
+                fresh = Set[int]()
+                if i.op == "call" and WB_FRESH.contains(i.name) and i.dst >= 0
+                    fresh.add(i.dst)
+            elif (i.op == "copy" or i.op == "add" or i.op == "data")
+                and i.dst >= 0
+                and fresh.contains(i.arg(0))
+                fresh.add(i.dst)
+        if added
+            f.blocks[b].insts = out
+
+## The primitives that only read or write memory: no call, so no mark starts.
+fn wb_mem_prim(name str) bool
+    name.starts_with("load") or name.starts_with("store") or name == "global"
+
+## The barrier `i` needs, if any.
+fn wb_for(f Func, defs List[Def], i Inst, fresh Set[int]) Inst?
+    if i.op == "store"
+        if i.imm < 0 or not wb_ptr(f.vals[i.arg(1)]) or wb_young(f, defs, i.arg(0), fresh)
+            return none
+        mut w := inst(-1, "wbar", [i.arg(0)])
+        w.name = "store"
+        w.imm = i.imm
+        return w
+    if i.op == "set"
+        if not wb_ptr(f.vals[i.arg(2)])
+            return none
+        mut w := inst(-1, "wbar", [i.arg(0), i.arg(1)])
+        w.name = "set"
+        return w
+    if i.op == "stx"
+        if i.imm != 8 or not wb_ptr(f.vals[i.arg(2)]) or wb_young(f, defs, i.arg(0), fresh)
+            return none
+        mut w := inst(-1, "wbar", [i.arg(0), i.arg(1)])
+        w.name = "stx"
+        w.imm = 8
+        w.fimm = i.fimm
+        return w
+    if i.op == "call" and i.name == "rt.fill" and i.argc() == 4
+        # `rt.fill(p, n, v, size)` overwrites `n` words from `p` when `size` is 8.
+        words := const_of(f, defs, i.arg(3)) == 8
+        if not words or not wb_ptr(f.vals[i.arg(2)]) or wb_young(f, defs, i.arg(0), fresh)
+            return none
+        mut w := inst(-1, "call", [i.arg(0), i.arg(1)])
+        w.name = GC_WB_RANGE
+        return w
+    if i.op == "prim" and i.name == "store64"
+        n := i.argc()
+        if not wb_ptr(f.vals[i.arg(n - 1)]) or wb_young(f, defs, i.arg(0), fresh)
+            return none
+        mut w := inst(-1, "wbar", [i.arg(k) for k in 0..n - 1])
+        w.name = "load64"
+        w.imm = i.imm
+        return w
+    none
+
+## Whether the object or address `v` needs no barrier: an object made in the
+## frame (`salloc`), a global (a root, marked at the mark's start), or a new
+## object not yet past a call.
+fn wb_young(f Func, defs List[Def], v int, fresh Set[int]) bool
+    if fresh.contains(v)
+        return true
+    d := inst_of(f, defs, v) else return false
+    d.op == "salloc" or d.op == "prim" and d.name == "global"
+
+## Whether a value of type `t` may be a heap pointer (a word the collector
+## follows); numbers, flags and vectors never are.
+fn wb_ptr(t Ty) bool
+    match t
+        Int | Float | Bool | Byte | Char | F32 | Sized | Vec2 | Vec4 | Unit => false
+        _ => true

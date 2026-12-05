@@ -75,8 +75,61 @@ chosen per build.
 
 ### Barrier in compiled code (lane B)
 
-*To be filled: the MIR op, the store sites covered and the classes left out
-with their reason, x64 and a64 code.*
+1. A low-pause build (`gc_lowpause_module`, lane A) runs one more pass, last,
+   after every loop pass and the collector polls
+   (`compiler/mir/lower_barrier.ail`): it puts the MIR op
+   `wbar` before each store of a user function that may overwrite a heap
+   pointer in an object older than the mark. `wbar` carries the guarded
+   store's address operands, `imm` and `fimm`, and names their form (`store`,
+   `set`, `stx`, or `load64` for a `store64` primitive). A default build never
+   runs the pass, so its code is byte-identical.
+2. Code: the marking word is read through `global(HEAP)` and compared with
+   zero, and a branch never taken outside a mark goes to a cold path after the
+   function's blocks (x86-64 `mov`, `cmp`, `jne`; ARM64 `adr`, two `ldr`,
+   `cbnz`; `x64/gen_wbar.ail`, `a64/gen_wbar.ail`). The cold path loads the
+   old word, keeps the caller-saved registers around a call of `rt.gc_wb`, as
+   a full `push` and a collector poll do, and jumps back, so no value leaves
+   its register for the barrier. On ARM64 the old word is loaded before the
+   stack pointer moves, since spill slots are `sp`-relative. A `set` out of
+   bounds passes 0, and the `set` traps next.
+3. Stores covered, by MIR op, when the stored value's type may be a heap
+   pointer (anything but a number, flag, `char`, `f32`, sized integer, vector
+   or unit):
+
+   | op | sites |
+   |---|---|
+   | `store` (offset 0 or more) | struct fields (whole slots of packed structs too), `ref` fields, tuple elements, enum payloads, `any` box words, memo tables |
+   | `set` | list elements |
+   | `stx` (8-byte elements) | list elements after bounds-check removal, the words of flat list elements |
+   | `store64` primitive | closure environment words, map values stored inline (`m[k] = v`), the table's last-key word, task records, chunk results |
+   | `call rt.fill` of 8-byte pointer elements | a loop that stores one value into a run of elements (`fill.ail`); x86-64 emits the fill inline, so a call of `rt.gc_wb_range` over the run goes before it |
+
+4. Left out, with the reason:
+
+   | class | why none is needed |
+   |---|---|
+   | values of number, flag, `char`, `f32`, sized-integer and vector types; `storef`, `store8`, sized list elements, `vstx`, `lstore` | never a heap pointer, so the old word isn't either |
+   | header words (negative offsets) | not a pointer |
+   | objects in the frame (`salloc`) | the stack is a root, marked in the start stop |
+   | globals (`prim global` bases) | roots, marked in the start stop |
+   | an object from `rt.obj_new`, `rt.alloc`, `rt.env_new`, `rt.fnlit_new` or a `rt.list_new*` earlier in the same block with no call between, or an address in one | a mark starts and ends only at a call (the world stops at polls and allocations): the object is born marked, or no mark ran while it was filled |
+   | stores past a list's length (`push`) | a word past `len` was left there by `pop` or `clear`, which hand it to the marker first (lane C) |
+   | the runtime's functions (`rt.`) | they call `gc_wb` themselves (lane C); their inlined copies keep those calls |
+
+5. `AIL_GC_BARRIERS=always` (a test hook; it also makes the build
+   low-pause, lane A) makes every barrier take its cold path, so each
+   barrier's address, load and call run while no mark is running
+   (`rt.gc_wb` returns at once). With it, on the cloud host, the gate's
+   `cases`, `nativex`, `std`, `sched`, `stress`, `native_misc` and `globals`
+   suites pass on x86-64, and all 947 programs of `tests/native/run` print the
+   same as a default build on x86-64 and, under qemu, on ARM64, except those
+   that fail under qemu without barriers too (FFI libraries, a program that
+   runs itself). A `wbar` in a MIR listing with no runtime is never made.
+6. Cost in a low-pause build while no mark runs (callgrind, cloud host):
+   0.0 to 0.1% more instructions on the perfbench programs and the allocation
+   benchmarks (`regex_scan`, 53 barriers, +0.10%; `binarytrees`, whose stores
+   fill new objects, has one). A default build is byte-identical: the 104
+   perfbench programs on x86-64 and ARM64, and the compiler's own build.
 
 ### Barrier in the runtime (lane C)
 
