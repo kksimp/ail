@@ -1305,3 +1305,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1519](1519-interpolation-builder-once.md) | An interpolation finds its text builder once; a lone `int` hole is `rt.fmt_int`, written two digits at a time *(delegated)* | Accepted | 2026-12-05 |
 | [1522](1522-branch-compare-at-branch.md) | A branch on an integer comparison that would not fuse recomputes it at the end of its block (native.branch.1) *(delegated)* | Accepted | 2026-12-05 |
 | [1525](1525-list-int-width.md) | `List[int]` stays 8 bytes: no run-time adaptive width; sized lists are the fast opt-in; compile-time narrowing where proven (resolves OQ-145) | Accepted | 2026-12-05 |
+| [1528](1528-unrolled-nests-block-guard.md) | Small counted nests unroll whole; one length test per block of constant indexes; pairs at constant indexes (native.bce.24) *(delegated)* | Accepted | 2026-12-05 |
