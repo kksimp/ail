@@ -32,6 +32,8 @@ pub struct TokenCfg
     pub eps float
     pub theta float
     pub mid float
+    ## The `hd / 2` rotation frequencies (Llama 3 `rope_freqs`, YaRN); empty for `1 / theta^(2 i / hd)` (std.gpu.46).
+    pub freqs List[float] = []
 
 ## Rows of a matrix as the model file holds them: `rows` rows of packed 4-bit weights (`cols / 2` bytes each) with the
 ## scale and bias of each group (`rows * cols / group` two-byte numbers each), and the bias of the output (empty for none).
@@ -432,6 +434,10 @@ pub fn open_decoder(
     assert(
         cfg.dim % cfg.group == 0 and cfg.ffn % cfg.group == 0 and cfg.hd % 4 == 0,
         "std.gpu.46: dim and ffn are multiples of the group and hd of 4",
+    )
+    assert(
+        cfg.freqs.is_empty() or cfg.freqs.len() == cfg.hd / 2,
+        "std.gpu.46: cfg.freqs holds hd / 2 rotation frequencies, or none",
     )
     assert(
         cfg.planes <= 0 or not uses_kquant(layers, head),
@@ -1007,10 +1013,14 @@ fn Decoder.jobs_with(self, pos int, opts int) List[List[gpu.Job]]
     chunks.push(jobs)
     chunks
 
-## The rotation tables of position `pos`: `cos` and `sin` of `pos / theta^(2 i / hd)`, as `f32` (the CPU reference's).
+## The rotation tables of position `pos`: `cos` and `sin` of `pos * f` for each frequency `f`, as `f32` (the CPU
+## reference's). The frequencies are `cfg.freqs` when not empty, else `1 / theta^(2 i / hd)` (std.gpu.46).
 fn rope_tables(c TokenCfg, pos int)(List[float], List[float])
     half := c.hd / 2
-    inv := [1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float()) for i in 0..half]
+    inv := if c.freqs.is_empty() then [
+        1.0 / c.theta.pow(2.0 * i.to_float() / c.hd.to_float())
+        for i in 0..half
+    ] else c.freqs
     ([(pos.to_float() * f).cos().to_f32().to_float() for f in inv], [(pos.to_float() * f).sin().to_f32().to_float() for f in inv])
 
 ## Runs one token: `x` (the `dim` numbers of the embedded input) at position `pos` through every layer, the head and the
@@ -1097,11 +1107,12 @@ pub fn Decoder.step_with(self, x List[float], pos int, opts int) int ! gpu.GpuEr
     tb := time.mono_ns()
     self.cs.write_f32(t.0)
     self.sn.write_f32(t.1)
+    # the position for the jobs that read it from `posb` (`rope_qkv_pf32`, `attn_one_hp`, ...), on every path
+    self.posb.write_i32([pos, pos + 1])
     t1 := time.mono_ns()
     mut t2 := t1
     if self.ahead_ok(pos, opts)
         # ADR 1460: this token's buffer was encoded during the last call with these options, or is encoded now
-        self.posb.write_i32([pos, pos + 1])
         mut k := 0
         while k < self.ahead.opts.len() and self.ahead.opts[k] != opts
             k += 1
@@ -1432,7 +1443,8 @@ fn Prefiller.product(
     tw := prefill_planes(c) * ntok
     key := "{tw} {m.rows}"
     ch := mma_choice(ntok, c.group)
-    mma := ch.0
+    # the matrix units are Metal only: `simdgroup_matrix` is not translated (std.gpu.61)
+    mma := ch.0 and not dev.spirv()
     nsg := ch.1
     if mma and not self.pipes.contains("mma")
         self.pipes["mma"] = dev.pipeline(mma_source(nsg), "u4i8_mma")?
@@ -1724,7 +1736,8 @@ fn Prefiller.head_jobs(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
     )
     ns := (c.vocab + rs - 1) / rs
     ch := mma_choice(ntok, c.group)
-    mma := ch.0
+    # the matrix units are Metal only: `simdgroup_matrix` is not translated (std.gpu.61)
+    mma := ch.0 and not dev.spirv()
     nsg := ch.1
     key := "head {tw} {mma}"
     if not self.pipes.contains(key)

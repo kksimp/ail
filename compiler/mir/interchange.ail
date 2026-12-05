@@ -438,11 +438,23 @@ fn swapped(f Func, defs List[Def], loops List[LoopInfo], n Nest) Func?
         dv := gd.value(Ty.Int)
         mut dk := inst(dv, "const", [])
         dk.imm = int_rows(f.vals[x])
-        m := gd.value(Ty.Int)
-        mut fc := inst(m, "call", [x, dv])
-        fc.name = "rt.datarange_absmax"
         scan_pre.push(loops[o].pre)
         scan_insts.push(dk)
+        # No more elements than the nest's passes (ADR 1499, bce.ail `scan_budget`).
+        budget := scan_budget(
+            f,
+            defs,
+            loops,
+            n.kl,
+            loops[o],
+            mut gd,
+            loops[o].pre,
+            mut scan_pre,
+            mut scan_insts,
+        )
+        m := gd.value(Ty.Int)
+        mut fc := inst(m, "call", [x, dv, budget])
+        fc.name = "rt.datarange_absmax_upto"
         scan_pre.push(loops[o].pre)
         scan_insts.push(fc)
         gd.check(gd.emit("le", [m, gd.konst(DATA)], Ty.Bool))

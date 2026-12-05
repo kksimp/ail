@@ -100,6 +100,11 @@ places), the checker named the type in 5,447 (75%; most of the rest are the firs
 which take any type). The name written there was the first fit in 2,959 of those (54%) and among the eight shown in
 3,942 (72%). About 2.7 ms a call.
 
+The guide keeps a `load.LoadCache` (`compiler/load/cache.ail`): the prelude's modules, the lexed prelude and the parsed
+standard types, keyed by their text, so each check after the first skips them. A load of a 6 KB program goes from about
+1.4 ms to 0.9 ms, and an `expected` call from 2.4 ms to 2.1 ms, with the same answers; the rest is lexing, parsing,
+resolving and checking the program itself.
+
 Soundness: every prefix of every file `tools/check-grammar.py` checks (3,384 files, 4.98 million prefixes), cut at each line
 start, line end and word boundary, is never `dead`; every character prefix of the three programs above is never `dead`.
 

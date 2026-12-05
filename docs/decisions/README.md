@@ -1239,6 +1239,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1463](1463-rows-q6k-fast.md) | `ys.rows_q6_k_fast`: opt-in fast Q6_K rows, one activation scale a super-block, single precision (type.bytes.55) *(delegated)* | Accepted | 2026-12-02 |
 | [1469](1469-rows-q4k-planes.md) | `ys.rows_q4_k_planes`: Q4_K rows for up to five prompt tokens of three digit planes, the sums and fold in the runtime's kernels (type.bytes.56) *(delegated)* | Accepted | 2026-12-03 |
 | [1471](1471-std-sched.md) | `std.sched`: compute units and a learned row split between them, bus-aware, with no probing tax (std.sched.1 to std.sched.8) *(delegated)* | Accepted | 2026-12-03 |
+| [1486](1486-gpu-simd-row-kernels.md) | SIMD-group row kernels (float sums in lane-stride then tree order under `--accel`) and `f16_le`/`bf16_le` reads in offloaded kernels (std.gpu.6) *(delegated)* | Accepted | 2026-12-03 |
 | [1464](1464-heap-goal-held-to-free-memory.md) | Linux: a heap goal above 256 MiB is held so the heap fits in three quarters of the memory it holds plus `MemAvailable`; never below one times live *(delegated)* | Accepted | 2026-12-02 |
 | [1465](1465-gpu-mapped-weights.md) | GPU weights from a mapped file with no `bytes` copies (std.gpu.54) *(delegated)* | Accepted | 2026-12-02 |
 | [1468](1468-gpu-float-batched-product.md) | The float batched product of GPU prefill, and its attention in one job (std.gpu.55) *(delegated)* | Accepted | 2026-12-03 |
@@ -1265,3 +1266,17 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1494](1494-gpu-cuda-host-ptx.md) | `std.gpu` on NVIDIA: a CUDA driver host and a SPIR-V to PTX translator; `|` alternatives in an `extern c` library string (std.gpu.58, ffi.load.1) *(delegated)* | Accepted | 2026-12-04 |
 | [1495](1495-gpu-vulkan-windows-device-memory.md) | `std.gpu` on Windows (`vulkan-1.dll`) and weights in device memory on discrete GPUs (std.gpu.59) *(delegated)* | Accepted | 2026-12-04 |
 | [1496](1496-gpu-accel-vulkan-spirv.md) | `--accel` on Linux and Windows: the offloaded comprehension as SPIR-V on Vulkan (std.gpu.60) *(delegated)* | Accepted | 2026-12-04 |
+| [1499](1499-data-range-scan-budget.md) | A data-range scan reads no more elements than its loop nest has passes (native.bce.12) *(delegated)* | Accepted | 2026-12-04 |
+| [1500](1500-rows-q5-0-mxfp4.md) | `rows_q5_0`, `rows_mxfp4`, `sums_q5_0`, `sums_mxfp4`: the Q5_0 and MXFP4 blocks of mixture-of-experts GGUF files, AVX2 and `sdot` kernels (type.bytes.61) *(delegated)* | Accepted | 2026-12-04 |
+| [1492](1492-gpu-vector-put.md) | `gpu.Vec.put`: an offloaded comprehension writes a vector in place (std.gpu.57) *(delegated)* | Accepted | 2026-12-04 |
+| [1493](1493-gpu-offload-by-work.md) | GPU offload is decided by work (threads times the emitter's per-thread cost), not by thread count (amends std.gpu.6) *(delegated)* | Accepted | 2026-12-04 |
+| [1497](1497-unicode-general-category.md) | `std.unicode` general category: `category(c)`, `is_letter`, `is_mark`, `is_number`, `is_punct`, `is_symbol` (`std.unicode.20-21`) *(delegated)* | Accepted | 2026-12-04 |
+| [1502](1502-io-redirect-stderr.md) | `io.redirect_stderr(path, append)`: standard error reopened on a log file (std.io.9) *(delegated)* | Accepted | 2026-12-04 |
+| [1504](1504-quic-crypto.md) | QUIC packet protection in `std.crypto`: explicit-nonce AEAD, header protection mask, HKDF with TLS labels (std.crypto.12-14) *(delegated)* | Accepted | 2026-12-04 |
+| [1513](1513-crlf-checkouts.md) | CRLF checkouts: `ail fmt` keeps a file's line endings (tool.fmt.1), golden comparisons read CRLF as LF (amends test.golden.3) *(delegated)* | Accepted | 2026-12-04 |
+| [1514](1514-rows-q5k.md) | `ys.rows_q5_k`: fused Q5_K rows, one token in one kernel on x86-64 and ARM64 (type.bytes.62) *(delegated)* | Accepted | 2026-12-04 |
+| [1506](1506-conn-local-address.md) | `Conn.local`: the local address of a connection (std.net.108) *(delegated)* | Accepted | 2026-12-04 |
+| [1508](1508-unix-domain-sockets.md) | Unix-domain sockets: `net.connect_unix`, `connect_unix_within`, `listen_unix` (std.net.109-110) *(delegated)* | Accepted | 2026-12-04 |
+| [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |
+| [1515](1515-mutex-in-place-poison.md) | `with` changes a mutex's value in place; a trap inside it poisons the mutex until `set` (amends conc.share.5, conc.share.6) *(delegated)* | Accepted | 2026-12-04 |
+| [1501](1501-gpu-msl-to-spirv.md) | std.gpu's MSL kernels on Vulkan: the Metal Shading Language translated to SPIR-V in AIL (`std.gpu.msl`, std.gpu.61) *(delegated)* | Accepted | 2026-12-04 |

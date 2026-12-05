@@ -30,6 +30,8 @@ GS_NSEL := 13
 GS_POOL := 14
 GS_NPOOL := 15
 GS_MIN := 16
+## 1 when the device is CUDA's (gpu_cu.ail), 0 for Metal and Vulkan.
+GS_CU := 17
 GS_SEEN := 18
 GS_NSEEN := 19
 GS_TMP := 20
@@ -96,7 +98,10 @@ fn gpu_ccall(st int, f int, a int, b int, c int, d int, e int, g int) int
 
 fn gpu_init(st int) bool
     if target() != 2
-        return gvk_init(st)
+        pref := gcu_pref()
+        if pref != 2 and gcu_init(st)
+            return true
+        return pref != 1 and gvk_init(st)
     objc := ffi_open_lib("/usr/lib/libobjc.A.dylib")
     metal := ffi_open_lib("/System/Library/Frameworks/Metal.framework/Metal")
     if objc == 0 or metal == 0
@@ -204,7 +209,7 @@ fn gpu_options(st int) int
 ## A shared-memory buffer of `size` bytes, or 0.
 fn gpu_buffer(st int, size int) int
     if target() != 2
-        return gvk_buffer(st, size)
+        return if gcu_on(st) then gcu_buffer(st, size) else gvk_buffer(st, size)
     gpu_msg(st, load64(st + 8 * GS_DEV), "newBufferWithLength:options:", size, 0, 0, 0)
 
 ## A scratch buffer of at least `size` bytes, reused between calls (`gpu_unscratch` gives it back), or 0.
@@ -242,7 +247,7 @@ fn gpu_unscratch(st int, buf int)
 ## `out` word 0 gets the pipeline's thread-group width.
 fn gpu_pipeline(st int, src str, entry str, out int) int
     if target() != 2
-        return gvk_pipeline(st, src, out)
+        return if gcu_on(st) then gcu_pipeline(st, src, out) else gvk_pipeline(st, src, out)
     key := str_addr(src)
     tab := load64(st + 8 * GS_PSO)
     n := load64(st + 8 * GS_NPSO)
@@ -296,7 +301,7 @@ fn gpu_begin(src str, entry str, n int) int
     st := gpu_state()
     # A short loop is not declined yet: a device vector among its arguments, or as its result, keeps it on the device
     # (std.gpu.8). Its list and `bytes` arguments wait (`GK_LAZY*`) until that is known, so a declined loop copies nothing.
-    store64(h + 8 * GC_OK, if st != 0 and n > 0 and gvk_has_module(src) then 1 else 0)
+    store64(h + 8 * GC_OK, if st != 0 and n > 0 and gpu_has_kernel(st, src) then 1 else 0)
     store64(h + 8 * GC_SMALL, if st != 0 and n < load64(st + 8 * GS_MIN) then 1 else 0)
     store64(h + 8 * GC_T0, time_mono_ns())
     h
@@ -498,7 +503,7 @@ fn gpu_arg_iout(h int)
 fn gpu_bind(st int, enc int, h int, k int, tmp int)
     kind := load64(h + 8 * (GC_ARGS + 2 * k))
     v := load64(h + 8 * (GC_ARGS + 2 * k + 1))
-    if kind == GK_BUF or kind == GK_KEEP or kind == GK_OUT
+    if kind == GK_BUF or kind == GK_KEEP or kind == GK_OUT or kind == GK_INTO
         gpu_msg(st, enc, "setBuffer:offset:atIndex:", v, 0, k, 0)
     elif kind == GK_INT
         store64(tmp, v)
@@ -605,26 +610,41 @@ fn gpu_run(h int) int
         gpu_free(h)
     if ok then 1 else 0
 
-## Encodes the call `h` as one dispatch into the command buffer `cmd`.
+## Threads an item of the kernel source at `src`: 32 when its first line is the mark of the MSL emitter's SIMD-group
+## form (compiler/msl/msl_simd.ail, ADR 1486: one SIMD group a row), else 1. The kernel's `_n` and its result
+## stay `n` items; only the grid grows.
+fn gpu_lanes(src int) int
+    if str_at(src).starts_with("// ail: 32 threads an item\n")
+        return 32
+    1
+
+## Encodes the call `h` as one dispatch into the command buffer `cmd`. A thread group is at most `width` threads and,
+## for a kernel of several threads an item, a whole number of items, so a SIMD group never spans two items.
 fn gpu_encode(st int, cmd int, h int, pso int, width int)
     if target() != 2
-        gvk_encode(st, cmd, h, pso)
+        if gcu_on(st)
+            gcu_encode(st, cmd, h, pso)
+        else
+            gvk_encode(st, cmd, h, pso)
         return
-    n := load64(h + 8 * GC_N)
+    items := load64(h + 8 * GC_N)
+    lanes := gpu_lanes(load64(h + 8 * GC_SRC))
+    n := items * lanes
     argc := load64(h + 8 * GC_ARGC)
     enc := gpu_msg(st, cmd, "computeCommandEncoder", 0, 0, 0, 0)
     gpu_msg(st, enc, "setComputePipelineState:", pso, 0, 0, 0)
     tmp := mem_alloc(8 + 48)
     for k in 0..argc
         gpu_bind(st, enc, h, k, tmp)
-    store64(tmp, n)
+    store64(tmp, items)
     gpu_msg(st, enc, "setBytes:length:atIndex:", tmp, 8, argc, 0)
     grid := tmp + 8
     store64(grid, n)
     store64(grid + 8, 1)
     store64(grid + 16, 1)
     group := tmp + 32
-    store64(group, if width < n then width else n)
+    wide := width / lanes * lanes
+    store64(group, if wide < n then wide else n)
     store64(group + 8, 1)
     store64(group + 16, 1)
     gpu_msg(st, enc, "dispatchThreads:threadsPerThreadgroup:", grid, group, 0, 0)
@@ -671,6 +691,7 @@ fn gpu_enqueue(h int) int
         if load64(h + 8 * (GC_ARGS + 2 * k)) == GK_OUT
             out_buf = gpu_scratch(st, load64(h + 8 * (GC_ARGS + 2 * k + 1)) * n + 8)
             store64(h + 8 * (GC_ARGS + 2 * k + 1), out_buf)
+    out_buf = if out_buf == 0 then gpu_put_target(h) else out_buf
     if out_buf == 0
         gpu_log(h, "the CPU (no result buffer)")
         gpu_free(h)

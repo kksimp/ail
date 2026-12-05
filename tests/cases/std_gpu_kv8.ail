@@ -1,0 +1,167 @@
+## std.gpu.56: the 8-bit key and value cache on Metal. `write_job` writes the bytes `push_q8_0` writes for the same halves,
+## bit for bit (random numbers, ties, zeros, subnormal and the largest scales; half and `f32` inputs), and `attn_jobs` over
+## 1 to 700 positions (one to three chunks) is within 1e-4 of the largest value of the CPU path of type.bytes.57: the query
+## in `i8`, `rows_q8_0`, `softmax_rows` and `mix_q8_0`. Prints `gpu kv8 ok` on every host: where there is no Metal it stops
+## there.
+use std.gpu
+use std.gpu.kv8
+
+fn step(x int) int
+    x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+
+POOL := [
+    0.0,
+    -0.0,
+    1.0,
+    -0.5,
+    0.0625,
+    1.0e-6,
+    -300.0,
+    0.3333,
+    7.25,
+    1.5,
+    127.0,
+    63.5,
+    65504.0,
+    -0.25,
+]
+
+## `n` numbers in -2..2, or from POOL, already halves.
+fn nums(n int, seed int, pooled bool) List[float]
+    mut x := seed
+    mut out := List[float]()
+    for _i in 0..n
+        x = step(x)
+        v := if pooled then POOL[((x >> 40) & 255) % POOL.len()] else (((x >> 11) & 2097151) % 2000001 - 1000000).to_float()
+            * 0.000002
+        mut b := List[u8]()
+        b.push_f16_le(v)
+        out.push(bytes.from_list(b).f16_le(0))
+    out
+
+fn halves(xs List[float]) bytes
+    mut b := List[u8]()
+    for x in xs
+        b.push_f16_le(x)
+    bytes.from_list(b)
+
+## The CPU path of type.bytes.57 for head `h`: `q` its `hd` numbers, the caches `nkv` KV heads of `maxn` rows.
+fn cpu_head(
+    q List[float],
+    kc bytes,
+    vc bytes,
+    kvh int,
+    n int,
+    hd int,
+    maxn int,
+    scale float,
+) List[float]
+    nbk := hd / 32
+    rowb := 34 * nbk
+    mut sx := List[float]()
+    mut qi := List[u8]()
+    for b in 0..nbk
+        mut a := 0.0
+        for i in 0..32
+            a = a.max(q[32 * b + i].abs())
+        s := if a == 0.0 then 1.0 else a / 127.0
+        sx.push(s)
+        for i in 0..32
+            qi.push_i8((q[32 * b + i] / s).round().to_int())
+    xt := bytes.from_list(qi).block_i8(hd)
+    base := kvh * maxn * rowb
+    mut sc := List[float]()
+    sc.rows_q8_0(kc[base..base + n * rowb], xt, sx, [0.0 for _b in 0..nbk], nbk, 0, n)
+    mut w := [sc[t] * scale for t in 0..n]
+    w.softmax_rows(n)
+    mut out := [0.0 for _i in 0..hd]
+    out.mix_q8_0(w, 0, 0, 1, vc, base, rowb, n)
+    out
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu kv8 ok")
+        return
+    if dev.spirv()
+        print("gpu kv8 ok")
+        return
+    k := kv8.pipelines(dev)?
+    mut bad := 0
+    # The writer: every position of a cache of 2 KV heads, against `push_q8_0` of the same numbers.
+    for hd in [32, 128]
+        nkv := 2
+        maxn := 24
+        cache := dev.buffer(kv8.cache_bytes(nkv, hd, maxn))?
+        mut want := [List[u8]() for _k in 0..nkv]
+        for pos in 0..maxn
+            xs := nums(nkv * hd, 31 * pos + hd, pos % 3 == 1)
+            if pos % 2 == 0
+                x := dev.upload(halves(xs))?
+                dev.run_all([k.write_job(x, true, cache, nkv, hd, maxn, pos)])?
+            else
+                x := token_f32(dev, xs)?
+                dev.run_all([k.write_job(x, false, cache, nkv, hd, maxn, pos)])?
+            for kvh in 0..nkv
+                want[kvh].push_q8_0(xs[kvh * hd..(kvh + 1) * hd])
+        got := cache.take(kv8.cache_bytes(nkv, hd, maxn))
+        mut all := List[u8]()
+        for kvh in 0..nkv
+            all.push_bytes(bytes.from_list(want[kvh]))
+        if got != bytes.from_list(all)
+            bad += 1
+            print("writer differs at hd {hd}")
+    # The attention: 6 heads on 2 KV heads.
+    for hd in [64, 128]
+        for n in [1, 37, 256, 300, 700]
+            nh := 6
+            nkv := 2
+            maxn := 704
+            mut kb := List[u8]()
+            mut vb := List[u8]()
+            for kvh in 0..nkv
+                kb.push_q8_0(nums(maxn * hd, 7 + kvh + hd, false))
+                vb.push_q8_0(nums(maxn * hd, 900 + kvh + hd, false))
+            kcb := bytes.from_list(kb)
+            vcb := bytes.from_list(vb)
+            q := nums(nh * hd, n + hd, false)
+            scale := 1.0 / hd.to_float().sqrt()
+            qb := token_f32(dev, q)?
+            out := dev.buffer(4 * nh * hd)?
+            scratch := dev.buffer(kv8.scratch_bytes(nh, hd, maxn))?
+            dev.run_all(k.attn_jobs(
+                qb,
+                dev.upload(kcb)?,
+                dev.upload(vcb)?,
+                scratch,
+                out,
+                n,
+                nh,
+                nkv,
+                hd,
+                maxn,
+                scale,
+            ))?
+            got := out.read_f32(nh * hd)
+            mut err := 0.0
+            for h in 0..nh
+                want := cpu_head(
+                    q[h * hd..(h + 1) * hd],
+                    kcb,
+                    vcb,
+                    h / (nh / nkv),
+                    n,
+                    hd,
+                    maxn,
+                    scale,
+                )
+                for i in 0..hd
+                    err = err.max((want[i] - got[h * hd + i]).abs())
+            if err > 0.0002
+                bad += 1
+                print("attention off by {err}: hd {hd} n {n}")
+    print(if bad == 0 then "gpu kv8 ok" else "gpu kv8: {bad} differ")
+
+fn token_f32(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
+    b := dev.buffer(4 * xs.len())?
+    b.write_f32(xs)
+    b

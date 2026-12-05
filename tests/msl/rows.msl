@@ -1,4 +1,5 @@
 matvec_row40: offloaded
+// ail: 32 threads an item
 #pragma METAL fp contract(off)
 #include <metal_stdlib>
 using namespace metal;
@@ -7,30 +8,80 @@ inline long ld_u16_le(device const uchar* p, long at) { if ((at & 1) == 0) { ret
 inline long ld_u32_le(device const uchar* p, long at) { if ((at & 3) == 0) { return long(*(device const uint*)(p + at)); } return long(p[at]) | (long(p[at + 1]) << 8) | (long(p[at + 2]) << 16) | (long(p[at + 3]) << 24); }
 inline long ld_i32_le(device const uchar* p, long at) { return long(int(uint(ld_u32_le(p, at)))); }
 inline long ld_i64_le(device const uchar* p, long at) { return ld_u32_le(p, at) | (ld_u32_le(p, at + 4) << 32); }
+inline float simd_tree_f(float v, uint l, uint w) { uint p = 4u; while (p < w) { p <<= 1; } for (uint m = 1u; m < p; m <<= 1) { uint b = (l ^ m) & ~(m - 1u); float o = simd_shuffle(v, ushort(min(b, w - 1u))); v = v + (b < w ? o : 0.0f); } return v; }
 kernel void matvec_row40(device float* _out [[buffer(0)]], device const float* bf [[buffer(1)]], device const float* x [[buffer(2)]], device const float* xs [[buffer(3)]], device const uchar* d [[buffer(4)]], constant long& m_boff [[buffer(5)]], constant long& m_cols [[buffer(6)]], constant long& m_group [[buffer(7)]], constant long& m_soff [[buffer(8)]], constant long& m_woff [[buffer(9)]], constant long& _n [[buffer(10)]], uint _g [[thread_position_in_grid]]) {
-    long r = long(_g);
+    long r = long(_g) / 32;
     if (r >= _n) { return; }
-    long gpr = (m_cols / m_group);
-    long wpg = (m_group / long(8));
-    long at = (m_woff + (r * (m_cols / long(2))));
-    long sat = (m_soff + ((r * gpr) * long(2)));
-    long bat = (m_boff + ((r * gpr) * long(2)));
-    long c = long(0);
-    float acc = 0.0f;
-    for (long g = long(0); g < gpr; g++) {
-        float s = 0.0f;
-        for (long _w = long(0); _w < wpg; _w++) {
-            long v = ld_u32_le(d, at);
-            s += (float((v & long(15))) * x[c]);
-            s += (float(((v >> long(4)) & long(15))) * x[(c + long(1))]);
-            at += long(4);
-            c += long(8);
-        }
-        acc += ((bf[ld_u16_le(d, sat)] * s) + (bf[ld_u16_le(d, bat)] * xs[g]));
-        sat += long(2);
-        bat += long(2);
+    bool _wide = true;
+    {
+        long gpr = (m_cols / m_group);
+        long wpg = (m_group / long(8));
+        long at = (m_woff + (r * (m_cols / long(2))));
+        long sat = (m_soff + ((r * gpr) * long(2)));
+        long bat = (m_boff + ((r * gpr) * long(2)));
+        long c = long(0);
+        float acc = 0.0f;
+        _wide = (gpr) - (long(0)) >= 16;
     }
-    _out[r] = acc;
+    uint _sw = simd_sum(1u);
+    uint _sl = simd_prefix_exclusive_sum(1u);
+    if (!_wide) {
+        if (_sl != 0) { return; }
+        long gpr = (m_cols / m_group);
+        long wpg = (m_group / long(8));
+        long at = (m_woff + (r * (m_cols / long(2))));
+        long sat = (m_soff + ((r * gpr) * long(2)));
+        long bat = (m_boff + ((r * gpr) * long(2)));
+        long c = long(0);
+        float acc = 0.0f;
+        for (long g = long(0); g < gpr; g++) {
+            float s = 0.0f;
+            for (long _w = long(0); _w < wpg; _w++) {
+                long v = ld_u32_le(d, at);
+                s += (float((v & long(15))) * x[c]);
+                s += (float(((v >> long(4)) & long(15))) * x[(c + long(1))]);
+                at += long(4);
+                c += long(8);
+            }
+            acc += ((bf[ld_u16_le(d, sat)] * s) + (bf[ld_u16_le(d, bat)] * xs[g]));
+            sat += long(2);
+            bat += long(2);
+        }
+        _out[r] = acc;
+        return;
+    }
+    {
+        long gpr = (m_cols / m_group);
+        long wpg = (m_group / long(8));
+        long at = (m_woff + (r * (m_cols / long(2))));
+        long sat = (m_soff + ((r * gpr) * long(2)));
+        long bat = (m_boff + ((r * gpr) * long(2)));
+        long c = long(0);
+        float acc = 0.0f;
+        long _s0_at = at;
+        long _s0_sat = sat;
+        long _s0_bat = bat;
+        long _s0_c = c;
+        for (long g = long(0) + long(_sl); g < gpr; g += long(_sw)) {
+            at = _s0_at + (g - (long(0))) * (max(long(0), (wpg) - (long(0))) * (long(4)));
+            sat = _s0_sat + (g - (long(0))) * (long(2));
+            bat = _s0_bat + (g - (long(0))) * (long(2));
+            c = _s0_c + (g - (long(0))) * (max(long(0), (wpg) - (long(0))) * (long(8)));
+            float s = 0.0f;
+            for (long _w = long(0); _w < wpg; _w++) {
+                long v = ld_u32_le(d, at);
+                s += (float((v & long(15))) * x[c]);
+                s += (float(((v >> long(4)) & long(15))) * x[(c + long(1))]);
+                at += long(4);
+                c += long(8);
+            }
+            acc += ((bf[ld_u16_le(d, sat)] * s) + (bf[ld_u16_le(d, bat)] * xs[g]));
+            sat += long(2);
+            bat += long(2);
+        }
+        acc = simd_tree_f(acc, _sl, _sw);
+        if (_sl == 0) { _out[r] = acc; }
+    }
 }
 // arg out _out float
 // arg in bf float
@@ -42,3 +93,4 @@ kernel void matvec_row40(device float* _out [[buffer(0)]], device const float* b
 // arg scalar m_group int
 // arg scalar m_soff int
 // arg scalar m_woff int
+// cost (m.cols / m.group.max(1)).saturating_mul((m.group / 8).saturating_mul(18).saturating_add(14)).saturating_add(18)

@@ -360,14 +360,8 @@ fn Lower.method_key(self, recv ast.Expr, name str) str?
     if en := enum_ref(recv)
         return "{en}.{name}"
     # `S(...).f(...)`: a method of the struct a constructor call builds.
-    match recv
-        Call(c, _, _) =>
-            match c
-                Name(n, _) =>
-                    if k := type_key(n)
-                        return "{k}.{name}"
-                _ => name
-        _ => name
+    if k := self.ctor_key(recv)
+        return "{k}.{name}"
     match self.recv_ty(recv)?
         Struct(s) => "{s}.{name}"
         Enum(s) => "{s}.{name}"
@@ -382,6 +376,15 @@ fn Lower.method_key(self, recv ast.Expr, name str) str?
             owners := traits.impls.get(t)?
             one := owners.first()?
             "{one}.{name}"
+        _ => none
+
+## The type `S` of a constructor call `S(...)`.
+fn Lower.ctor_key(self, e ast.Expr) str?
+    match e
+        Call(c, _, _) =>
+            match c
+                Name(n, _) => type_key(n)
+                _ => none
         _ => none
 
 ## The struct a `ref S` points to.
@@ -418,8 +421,20 @@ fn Lower.recv_ty(self, e ast.Expr) Ty?
                 _ => none
         Try(x, _, _) => self.recv_ty(x)?.opt_inner()
         Method(r, n, _, _) =>
+            # `m.S(...)`, a constructor of another module's struct (#2287).
+            if m := module_name(r)
+                if k := type_key("{m}.{n}")
+                    return Ty.Struct(k)
             key := self.method_key(r, n)?
             sigs.get(key)?.ret
+        # `f(...)`, a call of a function, so `f(...).m() else` finds `m` (#2287).
+        Call(c, _, _) =>
+            match c
+                Name(n, _) =>
+                    if lookup(n) != none
+                        return none
+                    self.callee_sig(n)?.ret
+                _ => none
         _ => none
 
 fn Lower.method_returns_error(self, recv ast.Expr, name str) bool
@@ -1170,7 +1185,7 @@ fn Lower.default_enum_text(mut self, key str, cases List[Case], v Val) int?
 fn Lower.lower_or_else(mut self, x ast.Expr, other ast.Else, pos ast.Pos) Val?
     if is_list_pop(x)
         return lower_pop_else(x, other, pos)
-    if self.is_get_call(x)
+    if self.is_get_call(x) and not mutex_read_get(x)
         return lower_get_else(x, other, pos)
     self.lower_else(x, other, pos)
 

@@ -337,7 +337,8 @@ fn main() !
 
 **conc.task.11** — *(experimental)* `task.stack_left() int` is the number of bytes of native stack the calling thread
 has left: the distance from its stack pointer to the end of its stack. The main thread's stack ends at its size limit
-less the runtime's reserve, a worker's at the bottom of its own stack, and it is right in a task and out of one, and
+less the runtime's reserve, a worker's at the bottom of its own stack less the reserve its stack check keeps (on
+Windows x86-64, 512 KiB above the bottom of each thread's stack, ADR 1473), and it is right in a task and out of one, and
 before and after the first task starts. It reads no state a task could change, so it has no effect. A recursive
 interpreter compares it with the most one call of its own needs and raises its own error before the runtime's stack
 check, or the guard page, ends the program. *(ADR 1374)*
@@ -477,11 +478,13 @@ fn main() !
 **conc.share.5** — `Mutex(v)` (or `Mutex[T](v)`) holds a value shared
 between tasks. `m.get()` returns a copy, `m.set(v)` replaces it, and
 `m.swap(v)` replaces it and returns the old value; each is one indivisible
-step. For a read-modify-write, `x := m.lock()` waits until no other task
+step. A call that only reads through `m.get()`, such as `m.get().get(k)`,
+reads the value in place and copies only its result; `set` also clears a
+poisoned mutex (`conc.share.6`). For a read-modify-write, `x := m.lock()` waits until no other task
 holds the lock, takes it, and returns a copy; `m.unlock(v)` stores `v` and
 releases it. Other tasks' `get`, `set`, `swap` and `lock` wait while it is
 held. `lock` while already holding it, `unlock` without holding it, and a
-task that ends while holding it each trap. *(ADR 0189)*
+task that ends while holding it each trap. *(ADR 0189, ADR 1515)*
 
 ```ail rules=conc.race.1,conc.share.2,conc.share.5
 fn add(m Mutex[int], n int)
@@ -500,13 +503,14 @@ fn main()
 
 **conc.share.6** — `with m as mut x` followed by a block holds mutex `m`
 (a `Mutex[T]`) for the block: it waits and takes the lock as `m.lock()`
-does, binds `x`, a `mut` local of type `T`, to a copy of the value, and runs
-the block. When the block ends by any path (its end, `break`, `continue`,
-`return` or `?`), the value of `x` is stored in `m` and the lock is
-released. If the block traps, the lock is released and `m` keeps the value
-it had before the block. The block MUST NOT name `m` again. A `with` whose
+does, binds `x`, a `mut` local of type `T`, to the value, and runs the block,
+which changes it in place. When the block ends by any path (its end, `break`,
+`continue`, `return` or `?`), the value of `x` is stored in `m` and the lock
+is released. If the block traps, the lock is released and `m` is poisoned:
+every later `get`, `swap`, `lock` or `with` on it traps, naming the block,
+until `m.set(v)` gives it a known value. The block MUST NOT name `m` again. A `with` whose
 `m` isn't a `Mutex`, a `with m as x` without `mut`, and a use of `m` in the
-block are compile-time errors. `with` is reserved (`lex.kw.1`). *(ADR 0301)*
+block are compile-time errors. `with` is reserved (`lex.kw.1`). *(ADR 0301, ADR 1515)*
 
 ```ail rules=conc.share.6
 fn add(m Mutex[int], n int)
