@@ -38,9 +38,9 @@
 
 # Words of the heap state block (292-293 are gc_mode.ail's, ADR 1541).
 ## Work the allocation owes the marker (changed atomically with threads).
-H_IOWED := 295
+H_IOWED := 446
 ## Work per allocated byte, in sixteenths.
-H_IRATIO := 296
+H_IRATIO := 447
 ## Allocated bytes (`H_ALLOCD`) at which the mark is finished at once.
 H_IHARD := 297
 ## Allocated bytes at which the allocator next sweeps owed pages (`gc_inc_pace`).
@@ -292,6 +292,13 @@ fn gc_inc_wb(old int)
     c := gc_inc_local()
     if c != 0
         gc_inc_mark_cas(c, old)
+        return
+    # This thread has no stack of its own (the map failed): the shared one,
+    # under its lock, so the old word is never dropped.
+    m := heap_state()
+    gcp_lock(m)
+    gc_inc_mark_cas(gc_stack(), old)
+    gcp_unlock(m)
 
 # ---- threads ----
 
@@ -367,6 +374,8 @@ fn gc_inc_mark_cas(c int, w int)
             if kind != KIND_STR and kind != KIND_BYTES and kind != KIND_ATOMIC
                 mut top := load64(c + 16)
                 if top + 1 >= load64(c + 8)
+                    if c == gc_stack()
+                        fail(1, 0, 0)
                     gc_par_spill(c)
                     top = load64(c + 16)
                 store64(load64(c) + 8 * top, bs)

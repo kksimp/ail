@@ -518,6 +518,10 @@ fn worker_main(idx int)
                 if gc_inc_help(p + P_HEAD)
                     continue
                 lock(p + P_LOCK)
+                # A task pushed while the lock was let go woke nobody.
+                if load64(p + P_HEAD) != 0
+                    unlock(p + P_LOCK)
+                    continue
             s := load64(p + P_SEQ)
             store64(p + P_IDLE, load64(p + P_IDLE) + 1)
             unlock(p + P_LOCK)
@@ -1891,7 +1895,6 @@ M_POISON := 2
 
 fn mutex_new(v int) int
     m := alloc(64, KIND_ENV)
-    task_wb(m + M_VAL)
     store64(m + M_VAL, v)
     m
 

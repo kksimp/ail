@@ -84,7 +84,7 @@ collector would collect, and pays the mark while it runs.
    the block's own page, and rejects a header whose size does not fit the
    block.
 7. **Goal:** the heap goal is four fifths of the default's, for the garbage
-   made during a mark. Words used: 294-299 and 444-445 (294 is spare).
+   made during a mark. Words used: 297-299 and 444-447.
 8. **The sweep's pace:** while pages are owed, an allocation sweeps one batch
    per MiB and the heap takes pages at its top rather than sweeping 32
    batches at once, so the owed sweep does not become a pause.
@@ -94,7 +94,8 @@ No observable guarantee is added, so mem.gc.12 stays unused.
 Measured on the cloud host (4 cores), `reqlat` with 200,000 sessions and 2
 million requests: worst GC pause 31 to 67 ms default, 0.15 to 1.9 ms
 low-pause; worst request 36 to 67 ms default, 1.3 to 3.6 ms low-pause; p99.9 request 37 µs default, 28 to 34 µs low-pause; wall time 1.8 s
-default, 2.2 to 2.4 s low-pause (the barrier and the slow-path allocation);
+default, 2.2 to 2.4 s low-pause, about 28% more (the barrier and the
+slow-path allocation), a cost only server builds pay;
 peak RSS 434 MB default, 413 MB low-pause. Default builds are unchanged: the
 added code runs behind `H_GCMODE` or `H_MARKING`.
 
