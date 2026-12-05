@@ -1,0 +1,181 @@
+## Two bounds on one counter in one test (native.loop.fuse): a counted loop `while l < k and x + l < b`
+## (lzr's match compare, `while l < 66 and i + l < n and ...`) tests `l < k` in its header and `x + l < b` in
+## the block after it. With `x` and `b` fixed in the loop and `x + l` unchecked (the compiler proved it does not
+## overflow), `x + l < b` is `l < b - x`, so the header tests `l < lim` with `lim = min(k, b - x)` and the second
+## test goes. `b - x` saturates at the ends of `int`, so `lim` is right whatever their signs. `lim` is computed
+## once, in front of the outermost loop round it in which `x`, `b` and `k` don't change (in lzr, once per call
+## of `find` instead of once per chain step). `AIL_OPT_OFF=fuse` turns it off.
+
+pub fn fuse_bounds(mut m Module)
+    if opt_off("fuse")
+        return
+    for k in 0..m.funcs.len()
+        if not m.funcs[k].name.starts_with("rt.")
+            fuse_loops(mut m.funcs[k])
+
+fn fuse_loops(mut f Func)
+    mut tried := Set[int]()
+    mut again := true
+    while again
+        again = false
+        loops := find_loops(f)
+        for lp in loops
+            if tried.contains(lp.header)
+                continue
+            tried.add(lp.header)
+            if fuse_one(mut f, loops, lp)
+                again = true
+                break
+
+fn fuse_one(mut f Func, loops List[LoopInfo], lp LoopInfo) bool
+    defs := defs_of(f)
+    c := counted_multi(f, defs, lp) else return false
+    if c.q >= 0 or c.step >= 0
+        return false
+    start := const_of(f, defs, c.lo) else return false
+    if start < 0
+        return false
+    h := f.blocks[lp.header]
+    cmp := inst_of(f, defs, h.term.cond) else return false
+    if cmp.op != "lt" or cmp.arg(0) != c.p or cmp.arg(1) != c.bound
+        return false
+    if fuse_uses(f, h.term.cond) != 1
+        return false
+    s := h.term.targets[0]
+    if s == lp.header or f.blocks[s].params.len() > 0 or fuse_preds(f, s) != 1
+        return false
+    st := f.blocks[s].term
+    if st.kind != "branch" or st.targets[1] != h.term.targets[1] or not lp.member[st.targets[0]]
+        return false
+    if not fuse_same(st.args[1], h.term.args[1])
+        return false
+    sc := inst_of(f, defs, st.cond) else return false
+    if sc.op != "lt" or defs[st.cond].block != s or fuse_uses(f, st.cond) != 1
+        return false
+    sum := inst_of(f, defs, sc.arg(0)) else return false
+    if sum.op != "add" or sum.site >= 0
+        return false
+    mut x := -1
+    if sum.arg(1) == c.p
+        x = sum.arg(0)
+    elif sum.arg(0) == c.p
+        x = sum.arg(1)
+    else
+        return false
+    b := sc.arg(1)
+    if f.vals[x] != Ty.Int or f.vals[b] != Ty.Int
+        return false
+    for v in [x, b]
+        if defs[v].block < 0 or lp.member[defs[v].block]
+            return false
+    kc := const_of(f, defs, c.bound)
+    if kc == none and (defs[c.bound].block < 0 or lp.member[defs[c.bound].block])
+        return false
+    # Where `lim` goes: before the outermost loop round this one that defines none of `x`, `b` and `k`.
+    mut at := lp.pre
+    mut size := lp.blocks.len()
+    for o in loops
+        if o.header == lp.header or not o.member[lp.header] or o.pre < 0 or o.blocks.len() <= size
+            continue
+        if o.member[defs[x].block] or o.member[defs[b].block]
+            continue
+        if kc == none and o.member[defs[c.bound].block]
+            continue
+        at = o.pre
+        size = o.blocks.len()
+    if at < 0
+        return false
+    mut k := c.bound
+    mut code := List[Inst]()
+    if n := kc
+        k = fuse_val(mut f, Ty.Int)
+        code.push(fuse_const(k, n))
+    # d = b - x, saturated: it overflowed when b and x differ in sign and d's sign differs from b's.
+    zero := fuse_val(mut f, Ty.Int)
+    most := fuse_val(mut f, Ty.Int)
+    least := fuse_val(mut f, Ty.Int)
+    d := fuse_val(mut f, Ty.Int)
+    bx := fuse_val(mut f, Ty.Int)
+    bd := fuse_val(mut f, Ty.Int)
+    both := fuse_val(mut f, Ty.Int)
+    ov := fuse_val(mut f, Ty.Bool)
+    up := fuse_val(mut f, Ty.Bool)
+    sat := fuse_val(mut f, Ty.Int)
+    dd := fuse_val(mut f, Ty.Int)
+    less := fuse_val(mut f, Ty.Bool)
+    lim := fuse_val(mut f, Ty.Int)
+    code.extend([
+        fuse_const(zero, 0),
+        fuse_const(most, 9223372036854775807),
+        fuse_const(least, -9223372036854775807 - 1),
+        inst(d, "sub", [b, x]),
+        inst(bx, "bxor", [b, x]),
+        inst(bd, "bxor", [b, d]),
+        inst(both, "band", [bx, bd]),
+        inst(ov, "lt", [both, zero]),
+        inst(up, "ge", [b, zero]),
+        inst(sat, "select", [up, most, least]),
+        inst(dd, "select", [ov, sat, d]),
+        inst(less, "lt", [dd, k]),
+        inst(lim, "select", [less, dd, k]),
+    ])
+    f.blocks[at].insts.extend(code)
+    # The header tests the limit; the block after it goes on.
+    hd := defs[h.term.cond]
+    f.blocks[lp.header].insts[hd.at] = cmp.with_args([c.p, lim])
+    f.blocks[s].term = jump_to(st.targets[0], st.args[0])
+    # Its compare has no other use.
+    f.blocks[s].insts.remove_at(defs[st.cond].at)
+    true
+
+fn fuse_same(a List[int], b List[int]) bool
+    if a.len() != b.len()
+        return false
+    for k in 0..a.len()
+        if a[k] != b[k]
+            return false
+    true
+
+fn fuse_preds(f Func, s int) int
+    mut n := 0
+    for blk in f.blocks
+        for t in blk.term.targets
+            if t == s
+                n += 1
+    n
+
+fn fuse_uses(f Func, v int) int
+    mut n := 0
+    for blk in f.blocks
+        for i in blk.insts
+            for a in i.operands()
+                if a == v
+                    n += 1
+        for u in blk.term.uses()
+            if u == v
+                n += 1
+    n
+
+fn fuse_val(mut f Func, t Ty) int
+    f.vals.push(t)
+    f.names.push("")
+    f.vals.len() - 1
+
+fn fuse_const(v int, n int) Inst
+    mut k := inst(v, "const", [])
+    k.imm = n
+    k
+
+## A constant that `v` never exceeds: `v` itself when constant, or the `min(d, k)` that `fuse_one` builds
+## (`select (lt d k), d, k`) for a constant `k`. The stop-point pass (mem.gc.2) reads it.
+pub fn fuse_most(f Func, defs List[Def], v int) int?
+    if n := const_of(f, defs, v)
+        return n
+    s := inst_of(f, defs, v)?
+    if s.op != "select"
+        return none
+    k := const_of(f, defs, s.arg(2))?
+    t := inst_of(f, defs, s.arg(0))?
+    if t.op == "lt" and t.arg(0) == s.arg(1) and t.arg(1) == s.arg(2)
+        return k
+    none
