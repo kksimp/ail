@@ -1,0 +1,81 @@
+# Low-pause collector stress (lane E): values move between old maps and sets
+# while collections run. Insert, replace, remove and the moves a growing map
+# makes all overwrite pointer words in tables that predate the collection;
+# the deletion barrier must record what they held. Each check prints 0.
+
+fn rec(seed int) List[str]
+    ["r{seed}", "s{seed * 3}"]
+
+fn bad(v List[str], seed int) int
+    if v.len() == 2 and v[0] == "r{seed}" and v[1] == "s{seed * 3}"
+        return 0
+    1
+
+fn main()
+    n := 30000
+    mut m1 := Map[str, List[str]]()
+    mut m2 := Map[str, List[str]]()
+    mut seeds1 := Map[str, int]()
+    mut seeds2 := Map[str, int]()
+    mut names := Set[str]()
+    for i in 0..n
+        m1["a{i}"] = rec(i)
+        seeds1["a{i}"] = i
+        m2["b{i}"] = rec(n + i)
+        seeds2["b{i}"] = n + i
+        names.add("n{i}")
+    mut next := 2 * n
+    mut x := 11
+    for r in 0..200000
+        x = (x * 1103515245 + 12345) % 2147483648
+        i := x % n
+        j := (x / n) % n
+        ka := "a{i}"
+        kb := "b{j}"
+        op := r % 5
+        if op == 0
+            # Move m2's value into m1, replacing m1's, then give m2 a new one.
+            m1[ka] = m2[kb]
+            seeds1[ka] = seeds2[kb]
+            m2[kb] = rec(next)
+            seeds2[kb] = next
+            next += 1
+        elif op == 1
+            # Take the value out of m1 and put it back under the same key: the
+            # table holds it nowhere in between.
+            if v := m1.remove(ka)
+                s := seeds1.remove(ka) else -1
+                m1[ka] = v
+                seeds1[ka] = s
+        elif op == 2
+            # Grow a map by fresh keys (rehash moves every entry), then drop them.
+            if r % 20000 == 2
+                for k in 0..n
+                    m2["tmp{k}"] = rec(k)
+                for k in 0..n
+                    m2.remove("tmp{k}")
+        elif op == 3
+            names.remove("n{i}")
+            names.add("n{i}")
+            names.add("x{next}")
+            names.remove("x{next}")
+        else
+            t := m1[ka]
+            ts := seeds1[ka]
+            m1[ka] = m2[kb]
+            seeds1[ka] = seeds2[kb]
+            m2[kb] = t
+            seeds2[kb] = ts
+    mut wrong := 0
+    for k, v in m1
+        wrong += bad(v, seeds1[k])
+    for k, v in m2
+        wrong += bad(v, seeds2[k])
+    mut missing := 0
+    for i in 0..n
+        if not names.contains("n{i}")
+            missing += 1
+    print(wrong)
+    print(missing)
+    print(m1.len() + m2.len())
+    print(names.len())

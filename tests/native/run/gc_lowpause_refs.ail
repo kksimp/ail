@@ -1,0 +1,102 @@
+# Low-pause collector stress (lane E): shared cells rewired while collections
+# run. Nodes in `ref` cells form chains; each step unlinks a node from one
+# chain and links it into another, so the only pointer to it moves from an
+# object the mark may not have reached into one it may already have scanned.
+# Optional fields, enum payloads and closures stored in old objects are
+# overwritten too. Each check prints 0.
+
+struct Node
+    id int
+    label str
+    next Node?
+
+struct Head
+    first Node?
+    count int
+
+enum Slot
+    Empty
+    Holds(text str, nums List[int])
+
+fn chain(base int, n int) Node?
+    mut out := Node(id: base, label: "n{base}", next: none)
+    for k in 1..n
+        out = Node(id: base + k, label: "n{base + k}", next: out)
+    out
+
+fn walk(h Head)(int, int)
+    mut n := 0
+    mut bad := 0
+    mut cur := h.first
+    while c := cur
+        if c.label != "n{c.id}"
+            bad += 1
+        n += 1
+        cur = c.next
+    (n, bad)
+
+struct Cell
+    f fn(int) int
+    tag str
+
+fn adder(k int) fn(int) int
+    |v| v + k
+
+fn main()
+    heads := [ref Head(first: chain(i * 1000, 50), count: 50) for i in 0..400]
+    mut slots := [Slot.Holds("s{i}", [i, i]) for i in 0..20000]
+    cells := [ref Cell(f: adder(i), tag: "c{i}") for i in 0..2000]
+    mut x := 3
+    mut moved := 0
+    for r in 0..120000
+        x = (x * 1103515245 + 12345) % 2147483648
+        a := heads[x % 400]
+        b := heads[(x / 400) % 400]
+        if a.count > 1 and a != b
+            # Unlink a's first node and push it onto b.
+            if f := a.first
+                a.first = f.next
+                a.count -= 1
+                b.first = Node(id: f.id, label: f.label, next: b.first)
+                b.count += 1
+                moved += 1
+        i := x % 20000
+        j := (x / 7) % 20000
+        match slots[j]
+            Holds(s, v) =>
+                slots[i] = Slot.Holds(s, v)
+            Empty =>
+                slots[i] = Slot.Empty
+        if r % 3 == 0
+            slots[j] = Slot.Holds("t{r}", [r])
+        c := cells[x % 2000]
+        k := (x / 2000) % 2000
+        c.f = adder(k)
+        c.tag = "c{k}"
+    mut total := 0
+    mut bad := 0
+    for h in heads
+        n, b := walk(h)
+        if n != h.count
+            bad += 1
+        total += n
+        bad += b
+    mut sbad := 0
+    for s in slots
+        match s
+            Holds(t, v) =>
+                if v.is_empty() or not (t.starts_with("s") or t.starts_with("t"))
+                    sbad += 1
+            Empty =>
+                sbad += 0
+    mut cbad := 0
+    for c in cells
+        k := c.tag.slice(1, c.tag.len()).to_int() else -1
+        g := c.f
+        if g(1) != k + 1
+            cbad += 1
+    print(bad)
+    print(sbad)
+    print(cbad)
+    print(total)
+    print(moved > 0)

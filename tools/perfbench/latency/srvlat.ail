@@ -1,0 +1,89 @@
+# Request latency over a local socket: the server half of a server-shaped
+# benchmark. Each connection is a task that keeps SESSIONS / CONNS live
+# sessions (a name, four tags, sixteen numbers, as reqlat); a request is an
+# 8-byte little-endian session id, and the answer the 8-byte weight of the new
+# session that replaces the old one. A negative id ends the connection.
+# srvlat_client.c times every request; twin server: srvlat.c.
+# Usage: srvlat [SESSIONS] [CONNS]. Prints `port N` on standard error once it
+# listens, then the checksum of every weight on standard output at the end.
+# It listens with std.net, so an automatic build picks the low-pause collector
+# (ADR 1541).
+use std.gc
+
+struct Session
+    name str
+    tags List[str]
+    vals List[int]
+
+fn arg(i int, default int) int
+    args := env.args()
+    if args.len() <= i
+        return default
+    n := args[i].to_int() else return default
+    n
+
+fn make(id int, i int) Session
+    mut tags := List[str]()
+    for j in 0..4
+        tags.push("t{j}-{id}")
+    mut vals := List[int]()
+    for j in 0..16
+        vals.push(id * 16 + j + i)
+    Session(name: "user-{id}-{i}", tags: tags, vals: vals)
+
+fn weigh(s Session) int
+    mut t := s.name.len()
+    for g in s.tags
+        t += g.len()
+    for v in s.vals
+        t += v
+    t
+
+## One connection: answers requests until a negative id or the end of input.
+fn serve(c net.Conn, k int) int
+    mut sessions := List[Session]()
+    for id in 0..k
+        sessions.push(make(id, 0))
+    mut sum := 0
+    mut i := 0
+    mut pend := List[u8]()
+    while true
+        b := c.read_bytes(4096) else return sum
+        if b.len() == 0
+            return sum
+        pend.push_bytes(b)
+        mut out := List[u8]()
+        mut at := 0
+        while at + 8 <= pend.len()
+            id := pend.i64_le(at)
+            at += 8
+            if id < 0
+                c.close()
+                return sum
+            s := make(id % k, i)
+            w := weigh(s)
+            sessions[id % k] = s
+            sum += w
+            i += 1
+            out.push_i64_le(w)
+        pend = pend[at..]
+        if not out.is_empty()
+            c.write_bytes(bytes.from_list(out)) else return sum
+    sum
+
+fn main() !
+    k := arg(0, 200000)
+    conns := arg(1, 1)
+    l := net.listen("127.0.0.1:0")?
+    io.eprint("port {l.addr().split(":")[1]}")
+    g := TaskGroup[int]()
+    for _ in 0..conns
+        c := l.accept()?
+        g.add(spawn serve(c, k / conns))
+    sums := g.wait_all()?
+    mut total := 0
+    for s in sums
+        total += s
+    print("checksum {total}")
+    st := gc.stats()
+    io.eprint("gc collections {st.get("collections") else 0} max_pause_us {st.get("max_pause_us") else 0} pause_us {st.get("pause_us") else 0}")

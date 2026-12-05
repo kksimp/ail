@@ -305,6 +305,9 @@ fn gc_sweep()
         hset(H_HEADS + c, 0)
         hset(H_BUMP + c, 0)
         hset(H_BEND + c, 0)
+    # The sweep is left to the allocator, a few pages at a time (ADR 1540).
+    if gc_lazy_start(top_i)
+        return
     # Several threads sweep ranges of pages at once on a large heap (ADR
     # 1529); the ranges are joined in page order, so the free lists are the
     # same as one thread's.
@@ -677,6 +680,9 @@ fn gc_hint() bool
 ## `collections`, `pause_us` (all pauses), `max_pause_us`, `hinted` (collections
 ## a hint started) and `live_bytes` (after the last collection).
 fn gc_stats() int
+    # `live_bytes` is the last collection's: a lazy sweep still owing pages
+    # ends first (ADR 1540).
+    gc_lazy_settle()
     m := map_new(1, 0, 0)
     map_set(m, str_addr("collections"), hs(HG_NCOLL))
     map_set(m, str_addr("pause_us"), hs(HG_PAUSE) / 1000)
@@ -705,6 +711,8 @@ fn gc_collect()
     hg_begin()
     # Blocks in the threads' caches go back first (ADR 0943).
     tb_flush()
+    # The last collection's sweep must end before marks are set again.
+    gc_lazy_finish(false)
     m := heap_state()
     if hs(26) != 0
         gc_verify()
@@ -722,6 +730,7 @@ fn gc_collect()
         if not gc_par_mark()
             gc_drain()
     gc_pin_empty()
+    gc_snapcheck(sp)
     if hs(25) != 0
         gc_census()
     gc_sweep()

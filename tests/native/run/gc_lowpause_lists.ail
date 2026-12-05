@@ -1,0 +1,109 @@
+# Low-pause collector stress (lane E): pointers move between old lists while
+# collections run. A snapshot-at-the-beginning mark loses an object when a
+# pointer is copied into a list it has already scanned and then overwritten
+# where it has not; the deletion barrier must record the old value. Every
+# store here overwrites a pointer in a list that predates the collection:
+# element assignment, swap, insert, remove_at, sort, clear and extend. The
+# same program runs in both collector modes; each check prints 0.
+
+fn row(seed int) List[int]
+    [seed, seed * 3, seed + 7]
+
+fn bad(r List[int], seed int) int
+    if r.len() == 3 and r[0] == seed and r[1] == seed * 3 and r[2] == seed + 7
+        return 0
+    1
+
+fn word(seed int) str
+    "w{seed}-{seed % 97}"
+
+## Texts nobody keeps, so the collector runs while pointers move.
+fn churn(n int, salt int) int
+    mut t := 0
+    for i in 0..n
+        s := "garbage {i} and {salt}"
+        t += s.len()
+    t
+
+fn main()
+    n := 40000
+    mut a := List[List[int]]()
+    mut b := List[List[int]]()
+    mut sa := List[int]()
+    mut sb := List[int]()
+    for i in 0..n
+        a.push(row(i))
+        sa.push(i)
+        b.push(row(n + i))
+        sb.push(n + i)
+    mut ws := [word(i) for i in 0..n]
+    mut next := 2 * n
+    mut x := 7
+    mut junk := 0
+    for r in 0..300000
+        x = (x * 1103515245 + 12345) % 2147483648
+        i := x % n
+        j := (x / n) % n
+        op := r % 8
+        if op == 0
+            # Copy b[j] into a[i], then overwrite b[j]: the old b[j] lives on in a only.
+            a[i] = b[j]
+            sa[i] = sb[j]
+            b[j] = row(next)
+            sb[j] = next
+            next += 1
+        elif op == 1
+            t := a[i]
+            ts := sa[i]
+            a[i] = b[j]
+            sa[i] = sb[j]
+            b[j] = t
+            sb[j] = ts
+        elif op == 2
+            a.swap(i, j)
+            sa.swap(i, j)
+        elif op == 3
+            # Remove from the middle of b and put it back at another place in a,
+            # replacing what a held there.
+            v := b.remove_at(j)
+            vs := sb.remove_at(j)
+            b.insert(i, row(next))
+            sb.insert(i, next)
+            next += 1
+            a[i] = v
+            sa[i] = vs
+        elif op == 4
+            ws[i] = ws[j]
+            ws[j] = word(next)
+            next += 1
+        elif op == 5
+            junk += churn(4, r)
+        elif op == 6 and r % 50000 == 6
+            # Reorder a whole list in place: every element word is rewritten.
+            mut pairs := [(sa[k], a[k]) for k in 0..n]
+            pairs.sort(by: |p| (p.0 * 7919) % 104729)
+            a.clear()
+            sa.clear()
+            for p in pairs
+                a.push(p.1)
+                sa.push(p.0)
+        elif op == 7 and r % 70000 == 7
+            # Empty b and refill it from a copy of itself: the old elements are
+            # only in the copy while b is cleared.
+            keep := b[..]
+            keeps := sb[..]
+            b.clear()
+            sb.clear()
+            b.extend(keep)
+            sb.extend(keeps)
+    mut wrong := 0
+    for k in 0..n
+        wrong += bad(a[k], sa[k]) + bad(b[k], sb[k])
+    mut wbad := 0
+    for k in 0..n
+        if not ws[k].starts_with("w")
+            wbad += 1
+    print(wrong)
+    print(wbad)
+    print(a.len() + b.len())
+    print(junk > 0)
