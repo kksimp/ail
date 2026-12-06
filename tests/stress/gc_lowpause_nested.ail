@@ -1,0 +1,39 @@
+# stress.gc: the low-pause collector (mem.gc.11, ADR 1541) with eight threads. The program opens a listener, so it is
+# built low-pause, and builds lists of lists in auto-parallel loops while the mark runs in slices. A row whose only
+# path at the mark's start was a chunk's built list (task.ail `par_gather`) shows as a wrong total or a trap if that
+# path is dropped without the barrier.
+
+fn grid(n int, v int) List[List[int]]
+    mut g := List[List[int]]()
+    for i in 0..n
+        mut row := List[int]()
+        for j in 0..n
+            row.push(v + i * n + j)
+        g.push(row)
+    g
+
+fn rounds(count int) int
+    mut cube := List[List[List[int]]]()
+    for round in 0..count
+        g := grid(20, round)
+        if round % 100 == 0
+            cube.push(g)
+        mut junk := List[float]()
+        for i in 0..200
+            junk.push(i.to_float() * 1.5)
+    mut total := 0
+    for g in cube
+        for row in g
+            for x in row
+                total += x
+    total
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    l.close()
+    task.set_threads(8)
+    mut bad := 0
+    for k in 0..40
+        if rounds(3000) != 19794000
+            bad += 1
+    print(if bad == 0 then "STRESS GREEN" else "STRESS RED {bad}")
