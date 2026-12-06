@@ -131,6 +131,7 @@ struct Gen
     uses List[int]
     stubs List[Stub]
     colds List[ColdPush]
+    wbars List[mir.Inst]
     saved List[int]
     slots int
     frame int
@@ -225,6 +226,7 @@ fn gen_func(mut img codegen.Image, m mir.Module, sites ref codegen.Sites, f0 mir
         uses: uses,
         stubs: [],
         colds: [],
+        wbars: [],
         saved: al.saved,
         caller_used: codegen.caller_used(al, registers()),
         slots: al.slots,
@@ -1264,6 +1266,7 @@ fn Gen.gen_inst(mut self, i mir.Inst)
                 self.a.str(self.pick_reg(v, S1), r, i.imm)
         "copy" => self.parallel([self.move_of(self.loc[i.dst], i.arg(0))])
         "select" => self.pick_value(i, i, i, 0)
+        "wbar" => self.wbar(i)
         "salloc" =>
             # Slots count upwards from `sp`: the header word, then the fields.
             d := self.out_gpr(i.dst, S1)
@@ -1524,6 +1527,8 @@ fn Gen.push(mut self, i mir.Inst)
 fn Gen.gen_colds(mut self)
     for c in self.colds
         self.a.bind(c.slow)
+        if c.name == mir.GC_WB
+            self.wbar_old()
         # The runtime may use any caller-saved register: keep ours around it.
         # Spill slots are `sp`-relative, so the arguments go to scratch first.
         # A poll (`l` -1) passes none.
