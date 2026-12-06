@@ -898,7 +898,9 @@ fn main() ! gpu.GpuError
 It fails with a `GpuError` of this rule where there is no driver or no device; off macOS, `gpu.open()` opens it where a CUDA
 driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
-wrote. Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
+wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
+it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
+Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
 into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
