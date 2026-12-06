@@ -51,6 +51,13 @@ struct LibCache
     arena int = 0
     arena_host int = 0
     arena_cap int = 0
+    ## CUDA (std.gpu.58): the stream of replayed runs, the shape of the last run (`cu_shape`) and the graph captured for it
+    ## (an instantiated `CUgraphExec`, 0 for none), and whether capturing failed once on this device.
+    cu_stream int = 0
+    cu_sig List[int] = []
+    cu_exec int = 0
+    cu_graph int = 0
+    cu_graph_off bool = false
 
 ## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
 ## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
@@ -4628,6 +4635,14 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuEventCreate(out int, flags int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventRecord(ev int, stream int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventElapsedTime(ms int, start int, end int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuEventDestroy_v2(ev int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamCreate(out int, flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamSynchronize(stream int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamBeginCapture_v2(stream int, mode int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamEndCapture(stream int, out int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGraphInstantiateWithFlags(out int, graph int, flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGraphLaunch(exec int, stream int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGraphExecDestroy(exec int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGraphDestroy(graph int) i32
 
 extern c "libcuda.so.1|nvcuda.dll" fn cuLaunchKernel(
     f int,
@@ -4848,6 +4863,116 @@ fn cu_event_ms(a int, b int) float
         xs.push_u32_le(bits)
         bytes.from_list(xs).f32_le(0)
 
+## Launches a translated kernel's job (std.gpu.61) of threadgroups of `width` on `stream`, its argument block at the device
+## address `blk`.
+fn cu_launch_msl(j Job, width int, blk int, stream int) i32
+    unsafe
+        arg := vk_rec(1)
+        arg.write(blk)
+        ptr := vk_rec(1)
+        ptr.write(addr_int(arg))
+        groups := (j.n + width - 1) / width
+        r := cuLaunchKernel(
+            j.p.func,
+            groups.min(CU_ROW_GROUPS),
+            (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
+            1,
+            width,
+            1,
+            1,
+            0,
+            stream,
+            addr_int(ptr),
+            0,
+        )
+        mem.free(arg)
+        mem.free(ptr)
+        r
+
+## The shape of a run of translated kernels (std.gpu.58): the arena's address, then each job's kernel, threads and
+## threadgroup width and its argument block's size. Two runs of one shape launch the same kernels with the same
+## parameters (the argument blocks are at the same addresses); only the blocks' contents differ.
+fn cu_shape(live List[Job], arena int) List[int]
+    mut sig := [arena]
+    for j in live
+        sig.push(j.p.func)
+        sig.push(j.n)
+        sig.push(j.tg)
+        sig.push(msl.args_bytes(j.bufs.len(), j.consts.len()))
+    sig
+
+## Runs `live` as a CUDA graph when this run has the shape of the last one (std.gpu.58): the kernels launched once on a
+## stream under capture become one graph, and each later run of that shape is one `cuGraphLaunch` after its argument
+## blocks were copied, in place of a launch a job (about 300 a decode token, each tens of microseconds of CPU on
+## Windows, which left the device idle: kksimp/ail#2166). False when the run is not replayed: a job outside std.gpu.61,
+## a new shape (remembered for the next run), `AIL_CUDA_GRAPH=0`, or a capture the driver refused (graphs are then off
+## for the device).
+fn Device.cu_replay(self, live List[Job], arena int) bool ! GpuError
+    if self.libs.cu_graph_off or (env.get("AIL_CUDA_GRAPH") else "") == "0"
+        return false
+    for j in live
+        if j.p.msl == 0
+            return false
+    sig := cu_shape(live, arena)
+    if sig != self.libs.cu_sig
+        self.cu_drop_graph()
+        self.libs.cu_sig = sig
+        return false
+    unsafe
+        cell := vk_rec(1)
+        if self.libs.cu_stream == 0
+            # CU_STREAM_NON_BLOCKING: the legacy default stream cannot be captured
+            if cuStreamCreate(addr_int(cell), 1).to_int() != 0
+                self.libs.cu_graph_off = true
+                mem.free(cell)
+                return false
+            self.libs.cu_stream = cell.read()
+        stream := self.libs.cu_stream
+        if self.libs.cu_exec == 0
+            # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
+            if cuStreamBeginCapture_v2(stream, 1).to_int() != 0
+                self.libs.cu_graph_off = true
+                mem.free(cell)
+                return false
+            mut at := 0
+            mut ok := true
+            for j in live
+                width := if j.tg > 0 then j.tg else 64
+                if cu_launch_msl(j, width, arena + at, stream).to_int() != 0
+                    ok = false
+                at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+            cell.write(0)
+            ended := cuStreamEndCapture(stream, addr_int(cell)).to_int() == 0
+            graph := cell.read()
+            if not ok or not ended or graph == 0
+                if graph != 0
+                    cuGraphDestroy(graph)
+                self.libs.cu_graph_off = true
+                mem.free(cell)
+                return false
+            cell.write(0)
+            if cuGraphInstantiateWithFlags(addr_int(cell), graph, 0).to_int() != 0
+                cuGraphDestroy(graph)
+                self.libs.cu_graph_off = true
+                mem.free(cell)
+                return false
+            self.libs.cu_graph = graph
+            self.libs.cu_exec = cell.read()
+        mem.free(cell)
+        cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
+        cu_check(cuStreamSynchronize(stream), "the kernels")?
+    true
+
+## Frees the graph of the last run's shape, if any (std.gpu.58).
+fn Device.cu_drop_graph(self)
+    unsafe
+        if self.libs.cu_exec != 0
+            cuGraphExecDestroy(self.libs.cu_exec)
+            self.libs.cu_exec = 0
+        if self.libs.cu_graph != 0
+            cuGraphDestroy(self.libs.cu_graph)
+            self.libs.cu_graph = 0
+
 ## Runs the jobs in order on the default stream and waits once.
 ## A pipeline of a kernel translated from MSL (std.gpu.61) on CUDA: its SPIR-V translated again, to PTX (std.gpu.58). The
 ## block's threads are the job's, and SIMD groups are warps. `msl` holds 4 plus the kernel's flags (1 grouped, 2 SIMD).
@@ -4928,6 +5053,8 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             r := cuMemcpyHtoD_v2(arena, host, arena_bytes)
             if r != 0
                 return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
+        if timing == 0 and self.cu_replay(live, arena)?
+            return
         if timing > 0
             evs.push(cu_event())
         mut at := 0
@@ -4940,26 +5067,7 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
                     return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
                 if j.p.msl.bit_and(2) != 0 and width % 32 != 0
                     return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
-                arg := vk_rec(1)
-                arg.write(arena + at)
-                ptr := vk_rec(1)
-                ptr.write(addr_int(arg))
-                groups := (j.n + width - 1) / width
-                r := cuLaunchKernel(
-                    j.p.func,
-                    groups.min(CU_ROW_GROUPS),
-                    (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
-                    1,
-                    width,
-                    1,
-                    1,
-                    0,
-                    0,
-                    addr_int(ptr),
-                    0,
-                )
-                mem.free(arg)
-                mem.free(ptr)
+                r := cu_launch_msl(j, width, arena + at, 0)
                 at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
                 cu_check(r, "cuLaunchKernel")?
                 continue
