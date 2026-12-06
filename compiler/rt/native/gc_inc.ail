@@ -467,12 +467,16 @@ fn gc_inc_pay()
         gc_inc_give_back(c)
         gcp_unlock(m)
     elif gc_inc_idle()
-        lock(global(ALLOC_LOCK))
-        atomic_store(global(ALLOC_OWNER), thread_id())
-        if hs(H_MARKING) != 0
-            gc_inc_finish()
-        atomic_store(global(ALLOC_OWNER), 0)
-        unlock(global(ALLOC_LOCK))
+        gc_inc_end()
+
+## No thread has mark work left: finish the mark, under the allocation lock.
+fn gc_inc_end()
+    lock(global(ALLOC_LOCK))
+    atomic_store(global(ALLOC_OWNER), thread_id())
+    if hs(H_MARKING) != 0
+        gc_inc_finish()
+    atomic_store(global(ALLOC_OWNER), 0)
+    unlock(global(ALLOC_LOCK))
 
 ## Move stack `c`'s entries to the shared one (`H_MLOCK` held, or the world
 ## stopped).
@@ -498,25 +502,25 @@ fn gc_inc_take_all()
             gc_inc_give_back(c)
 
 ## An idle worker before it sleeps (task.ail `worker_main`): while a mark
-## runs, mark on this thread's stack, waiting 1 ms whenever no work is left,
-## until the mark ends or a task is queued (`head`, the pool's queue word). It parks when a stop is
-## asked for, keeping its stack, which the finish takes. True when it marked
-## anything.
+## runs and no task is queued (`head`, the pool's queue word), mark one slice
+## on this thread's stack, or, with no work left, end the mark when no thread
+## has any, else wait 1 ms for the allocating threads to share theirs. It
+## parks when a stop is asked for, keeping its stack, which the finish takes.
+## One step at a time: the worker loop between steps resumes a parked task
+## that may go on (park.ail), which a mark no allocation pays for must not
+## hold up. True when it took a step.
 fn gc_inc_help(head int) bool
-    if hs(H_MARKING) == 0 or hs(H_TBLK) == 0
+    if hs(H_MARKING) == 0 or hs(H_TBLK) == 0 or load64(head) != 0
         return false
     c := gc_inc_local()
     if c == 0
         return false
-    m := heap_state()
-    mut did := false
-    while hs(H_MARKING) != 0 and load64(head) == 0
-        if atomic_load(global(GC_REQ)) != 0
-            gc_park()
-            continue
-        if gc_inc_timed(c, GI_HELP_WORK) == 0
-            # The allocating threads share what they have left after each
-            # slice: look again in a moment.
-            futex_wait_timed(m + 8 * H_MARKING, 1, 1)
-        did = true
-    did
+    if atomic_load(global(GC_REQ)) != 0
+        gc_park()
+        return true
+    if gc_inc_timed(c, GI_HELP_WORK) == 0
+        if gc_inc_idle()
+            gc_inc_end()
+        else
+            futex_wait_timed(heap_state() + 8 * H_MARKING, 1, 1)
+    true
