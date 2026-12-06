@@ -3,6 +3,8 @@
 ## pkg
 ```
 pub fn pkg.command(args List[str]) int [clock env fs io proc]  ## Run `ail pkg ARGS`; the exit status. Only `update` exists.
+pub pkg.GC_VALUES := ...  ## The two values of the key and of `ail build --gc` (mem.gc.11).
+pub fn pkg.gc_choice(file str, flag str) str [fs io]  ## The collector a build of `file` (a `.ail` file or a package directory) uses when `flag`
 pub pkg.LOCK := "ail.lock"  ## The lockfile's name (mod.pkg.8).
 pub struct pkg.Options  ## How the command that loads the program treats fetching and the lock. The
     pub write_lock bool  ## Write `ail.lock` when it is absent or stale (`run`, `test`).
@@ -49,6 +51,7 @@ pub struct pkg.Manifest
     pub deps List[pkg.Dep]
     pub version str?  ## The `ail MAJOR.MINOR` line's version and where it is; none without the line (mod.pkg.10).
     pub version_pos ast.Pos
+    pub gc str?  ## The `package` line's `gc low-pause|default`; none without it (mod.pkg.13).
 pub struct pkg.Parsed
     pub manifest pkg.Manifest
     pub diags List[syntax.Diag]
@@ -76,4 +79,4 @@ pub fn pkg.read_with(root str, opts pkg.Options) pkg.Packages [clock env fs io p
 pub fn pkg.update(packages pkg.Packages, names List[str]) (List[str], List[syntax.Diag])  ## The lines `locked NAME COMMIT` of the dependencies resolved, or the
 ```
 
-trimmed to fit 2000 tokens (~1607); dropped: private items
+trimmed to fit 2000 tokens (~1730); dropped: private items
