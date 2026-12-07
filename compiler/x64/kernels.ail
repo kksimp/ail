@@ -68,6 +68,23 @@ pub fn is_kernel(name str) bool
         or is_ctx_kernel(name)
         or is_dp2_kernel(name)
         or is_dz(name)
+        or is_a2(name)
+
+## A kernel `X_a2` is the fused kernel `X` assembled for x86-64 CPUs with AVX2 and no VNNI (`Asm.novnni`, kksimp/ail#2370):
+## `a2_base` is the name of `X`, "" for any other name: the `rows_u4i8` kernels (one token and lanes) and `rows4q6f`, whose
+## `vpdpbusd` go through `dpbusd_k` (the K-quant kernels have their own `a` forms, ADR 1542).
+fn a2_base(name str) str
+    if not name.ends_with("_a2")
+        return ""
+    b := name.slice(0, name.len() - 3)
+    if b.ends_with("_ok")
+        return ""
+    if is_rows4_kernel(b) or is_rows4q6f_kernel(b)
+        return b
+    ""
+
+fn is_a2(name str) bool
+    a2_base(name) != ""
 
 ## A kernel `X_dz` is the kernel `X_dp` assembled with the EVEX form of `vpdpbusd` (AVX512-VNNI, for CPUs without AVX-VNNI):
 ## `dz_base` is the name of the `_dp` kernel, "" for any other name.
@@ -107,6 +124,9 @@ pub fn gen_kernel(mut img codegen.Image, name str)
     if is_dz(name)
         a.evex = true
         kn = dz_base(name)
+    if is_a2(name)
+        a.novnni = true
+        kn = a2_base(name)
     # As in `gen_func`: jumps stay inside 32-byte lines (native.jump.1).
     lined := jump_lines()
     a.window = if lined then JUMP_LINE else 0
