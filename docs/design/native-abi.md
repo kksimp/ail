@@ -181,6 +181,10 @@ use that layout; `AIL_OPT_OFF=boolpack` keeps one slot per field.
 +112 ptr  kcache  `str` keys only: 32 entry addresses, slot by key object address
 ```
 
+A table that has never held an entry has no arrays of its own (mem.layout.5, ADR 1478): `ecap` and `mask`
+are 0, `shift` is 63, and `ents` and `index` point at one shared 8-byte block of zeros (heap state word 497), so
+every probe reads an empty slot 0 and the first insert makes tables of 8.
+
 A `str`-keyed table is 368 bytes, others 112. A key cache slot counts only
 when its entry still holds that very string object (ADR 0936).
 
