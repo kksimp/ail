@@ -1,0 +1,130 @@
+# std.net.http2.15-16: `serve_streams_after` serves a connection whose first
+# bytes the caller already read, and `serve_streams_upgraded` one a client
+# upgraded from HTTP/1.1, whose request is stream 1.
+use std.net.http2
+
+fn on_stream(s http2.Stream)
+    s.respond(200, {"content-type": "text/plain"}) else err
+        return
+    s.write("path {s.path}".to_bytes()) else err
+        return
+    s.finish({}) else err
+        return
+
+## Reads the first bytes itself, as a server that looks for the h2c preface
+## does, then hands them over.
+fn serve_after(l net.Listener) ! net.NetError | http2.H2Error
+    conn := l.accept()?
+    conn.set_timeout(5000)
+    early := conn.read_bytes(9)?
+    http2.serve_streams_after(conn, early, on_stream)?
+
+## The upgrade request was `GET /up`; the caller has answered `101`.
+fn serve_upgraded(l net.Listener) ! net.NetError | http2.H2Error
+    conn := l.accept()?
+    conn.set_timeout(5000)
+    fields := [
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: "/up"),
+        http2.Field(name: ":authority", value: "localhost"),
+    ]
+    http2.serve_streams_upgraded(conn, b"", fields, b"", b"", on_stream)?
+
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn request(target str) bytes
+    http2.encode([
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: target),
+        http2.Field(name: ":authority", value: "localhost"),
+    ])
+
+struct Got
+    ty int
+    flags int
+    sid int
+    data bytes
+
+struct Client
+    conn net.Conn
+    buf bytes
+
+fn Client.complete(self) bool
+    if self.buf.len() < 9
+        return false
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    self.buf.len() >= 9 + n
+
+fn Client.next(mut self) Got ! net.NetError
+    while not self.complete()
+        chunk := self.conn.read_bytes(65536)?
+        if chunk.len() == 0
+            return Got(ty: -1, flags: 0, sid: 0, data: b"")
+        self.buf = self.buf + chunk
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    g := Got(
+        ty: self.buf[3].to_int(),
+        flags: self.buf[4].to_int(),
+        sid: self.buf.u32_be(5),
+        data: self.buf[9..9 + n],
+    )
+    self.buf = self.buf[9 + n..self.buf.len()]
+    g
+
+## Sends `hello`, gathers every stream's headers and data until `want`
+## streams have ended and prints them by stream, then says goodbye and waits
+## for the close.
+fn talk(port int, hello bytes, want int) ! net.NetError | http2.H2Error
+    conn := net.connect("127.0.0.1", port)?
+    conn.set_timeout(5000)
+    mut c := Client(conn: conn, buf: b"")
+    c.conn.write_bytes(hello)?
+    mut d := http2.decoder()
+    mut lines := Map[int, List[str]]()
+    mut ended := 0
+    while ended < want
+        g := c.next()?
+        if g.ty < 0
+            print("closed early")
+            return
+        if g.ty == 1
+            for f in d.decode(g.data)?
+                lines.push(g.sid, "{f.name}: {f.value}")
+        if g.ty == 0 and g.data.len() > 0
+            lines.push(g.sid, "data: {g.data.text()}")
+        if (g.ty == 0 or g.ty == 1) and g.flags.bit_and(1) != 0
+            ended += 1
+    for sid in [1, 3]
+        for line in lines.get(sid) else List[str]()
+            print("  {sid} {line}")
+    c.conn.write_bytes(frame(7, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00"))?
+    while true
+        eg := c.next()?
+        if eg.ty < 0
+            break
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    port := l.addr().split(":")[1].to_int() else 0
+    print("after")
+    s1 := spawn serve_after(l)
+    talk(port, PREFACE + frame(4, 0, 0, b"") + frame(1, 5, 1, request("/a")), 1)?
+    s1.wait()?
+    print("upgraded")
+    s2 := spawn serve_upgraded(l)
+    talk(port, PREFACE + frame(4, 0, 0, b"") + frame(1, 5, 3, request("/b")), 2)?
+    s2.wait()?
+    print("done")

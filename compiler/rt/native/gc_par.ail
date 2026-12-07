@@ -105,13 +105,30 @@ fn gc_par_work()
                 return
             gcp_yield()
 
-## A parked thread saw the mark phase start (`GC_REQ` 2): take part unless
-## it is already over. The collector waits for `H_MIN` to reach 0 before it
-## sweeps.
+## A parked thread saw the mark phase (`GC_REQ` 2) or the sweep phase (3)
+## start: take part unless it is already over. The collector waits for
+## `H_MIN` to reach 0 before it sweeps, and again before it joins the sweep's
+## results.
 fn gc_par_help()
     m := heap_state()
     atomic_add(m + 8 * H_MIN, 1)
-    if atomic_load(global(GC_REQ)) == 2 and atomic_load(m + 8 * H_MDONE) == 0
+    g := atomic_load(global(GC_REQ))
+    if g == 2 and atomic_load(m + 8 * H_MDONE) == 0
         gc_par_work()
+    elif g == 3
+        gc_sweep_work()
     atomic_add(m + 8 * H_MIN, -1)
     gcp_yield()
+
+## Sweep ranges of pages until none is left, on any thread taking part (ADR
+## 1529): each range has its own results block, so no lock is needed.
+fn gc_sweep_work()
+    m := heap_state()
+    top_i := (hs(H_TOP) - hs(H_BASE)) / PAGE
+    while true
+        k := atomic_add(m + 8 * H_GSNEXT, 1)
+        if k >= GS_CHUNKS
+            return
+        r := hs(H_GSBUF) + 8 * GS_W * k
+        gc_sweep_range(r, gc_sweep_from(k, top_i), gc_sweep_from(k + 1, top_i))
+        atomic_add(m + 8 * H_GSDONE, 1)

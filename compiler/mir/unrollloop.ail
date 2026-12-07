@@ -11,7 +11,8 @@
 ## by 1, leaves only from its header, has one latch that jumps back, never
 ## returns, carries a value besides its counter (loops that only store by
 ## index are left to the vector passes), runs at most `UNROLL_TRIP` passes and
-## has `trip * instructions <= UNROLL_BUDGET`.
+## has `trip * instructions <= UNROLL_BUDGET`. A nest goes whole, outer loop
+## first, when all its copies fit `UNROLL_NEST_BUDGET` (ADR 1528).
 
 ## The most passes a loop may have.
 UNROLL_TRIP := 16
@@ -25,20 +26,30 @@ pub fn unroll_loops(f Func) Func
         return f
     mut g := f
     mut changed := false
+    mut nested := false
     mut round := 0
-    while round < 8
+    while round < 16
         round += 1
-        if not unroll_one(mut g)
+        did := unroll_one(mut g, nested)
+        if did == UNROLL_NONE
             break
         changed = true
+        if did == UNROLL_NEST
+            nested = true
         # The original loop is unreachable now; dropping it lets the next
-        # round see the loops around it.
+        # round see the loops around it, and folding makes the bounds of
+        # the loops a nest's copies hold constants (`for j in i + 1..5`).
+        simplify_in(mut g)
+        fold_in(mut g)
         simplify_in(mut g)
     if changed
         fold_in(mut g)
         simplify_in(mut g)
         fold_in(mut g)
         simplify_in(mut g)
+        # The copies end in jumps to the next one: one block each, so the
+        # passes that look at one block see the whole unrolled body.
+        merge_blocks_in(mut g)
     g
 
 ## What `unroll_plan` found out about a loop.
@@ -49,23 +60,91 @@ struct Unroll
     trip int
     latch int
 
-fn unroll_one(mut g Func) bool
+## What `unroll_one` did.
+UNROLL_NONE := 0
+UNROLL_LOOP := 1
+UNROLL_NEST := 2
+
+## Unroll one loop. An innermost loop must carry a value besides its counter,
+## unless a nest of this function was unrolled (`nested`): its inner loops,
+## now counting between constants, carry nothing and go too (ADR 1528).
+fn unroll_one(mut g Func, nested bool) int
     defs := defs_of(g)
     loops := find_loops(g)
     for lp in loops
         if not is_innermost(loops, lp)
             continue
-        u := unroll_plan(g, defs, lp) else continue
+        u := unroll_plan(g, defs, lp, UNROLL_BUDGET, if nested then 1 else 2) else continue
         unroll_apply(mut g, lp, u)
-        return true
-    false
+        return UNROLL_LOOP
+    # A nest goes whole: its outer loop first, so that each copy's inner loop
+    # counts between constants and the next rounds take it (native.unroll.1).
+    for lp in loops
+        if is_innermost(loops, lp)
+            continue
+        u := unroll_plan(g, defs, lp, UNROLL_NEST_BUDGET, 1) else continue
+        if not unroll_nest_fits(g, defs, loops, lp, u)
+            continue
+        unroll_apply(mut g, lp, u)
+        return UNROLL_NEST
+    UNROLL_NONE
 
-fn unroll_plan(g Func, defs List[Def], lp LoopInfo) Unroll?
+## The most instructions a nest may grow to, its inner loops unrolled too.
+UNROLL_NEST_BUDGET := 1000
+
+## Whether the nest `lp` (with `u`) still fits once its inner loops are
+## unrolled as well: every loop in it is innermost and counts below a
+## constant from a constant or from the outer counter plus a constant, and
+## the copies add up to at most `UNROLL_NEST_BUDGET` instructions, each
+## inner loop counted at the passes it makes in each outer pass.
+fn unroll_nest_fits(g Func, defs List[Def], loops List[LoopInfo], lp LoopInfo, u Unroll) bool
+    p := g.blocks[lp.header].params[u.k]
+    mut inner := [false for _ in 0..g.blocks.len()]
+    mut total := 0
+    for other in loops
+        if other.header == lp.header or not lp.member[other.header]
+            continue
+        if not is_innermost(loops, other) or other.pre < 0
+            return false
+        h := g.blocks[other.header]
+        if h.term.kind != "branch" or h.params.len() < 1
+            return false
+        cmp := inst_of(g, defs, h.term.cond) else return false
+        if cmp.op != "lt" or cmp.arg(0) != h.params[0]
+            return false
+        hi := const_of(g, defs, cmp.arg(1)) else return false
+        start := g.blocks[other.pre].term.args[0][0]
+        # The inner start: a constant, or the outer counter plus one (`by`).
+        mut lo := 0
+        mut by := 0
+        if c := const_of(g, defs, start)
+            lo = c
+        else
+            a := inst_of(g, defs, start) else return false
+            if a.op != "add" or a.arg(0) != p
+                return false
+            lo = const_of(g, defs, a.arg(1)) else return false
+            by = 1
+        mut size := 0
+        for b in other.blocks
+            inner[b] = true
+            size += g.blocks[b].insts.len()
+        for j in 0..u.trip
+            first := lo + by * (u.lo + j)
+            if hi > first
+                total += size * (hi - first)
+    for b in lp.blocks
+        if not inner[b]
+            total += g.blocks[b].insts.len() * u.trip
+    total <= UNROLL_NEST_BUDGET
+
+## `params`: the fewest header parameters the loop must have (2: it carries a value besides its counter).
+fn unroll_plan(g Func, defs List[Def], lp LoopInfo, budget int, params int) Unroll?
     if lp.exits != 1 or lp.pre < 0 or lp.latches.len() != 1
         return none
     h := g.blocks[lp.header]
     t := h.term
-    if h.params.len() < 2
+    if h.params.len() < params
         or t.kind != "branch"
         or not lp.member[t.targets[0]]
         or lp.member[t.targets[1]]
@@ -90,7 +169,7 @@ fn unroll_plan(g Func, defs List[Def], lp LoopInfo) Unroll?
     if step.op != "add" or step.arg(0) != p or const_of(g, defs, step.arg(1)) != 1
         return none
     trip := hi - lo
-    if trip < 1 or trip > UNROLL_TRIP
+    if trip < 0 or trip > UNROLL_TRIP
         return none
     mut size := 0
     for b in lp.blocks
@@ -101,7 +180,7 @@ fn unroll_plan(g Func, defs List[Def], lp LoopInfo) Unroll?
         for i in blk.insts
             if i.op == "salloc" or i.op == "vend"
                 return none
-    if size * trip > UNROLL_BUDGET
+    if size * trip > budget
         return none
     Unroll(k: k, lo: lo, trip: trip, latch: latch)
 

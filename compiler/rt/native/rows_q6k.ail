@@ -56,12 +56,18 @@ fn rows_q6k_one(
     store64(blk + 56, rb)
     store64(blk + 72, if planes == 1 then load64(list_addr(cx) + 16) else 0)
     mut done := 0
-    if rows >= 4 and rows4q_ok()
+    a2 := rows4_a2()
+    if rows >= 4 and (rows4q_ok() or a2)
         quads := rows / 4
         # The kernel's scratch: per plane and group of 16 activations, 32 times their sum in four words (16 bytes).
         store64(blk + 64, alloc_raw(256 * nb * planes + 64, KIND_ATOMIC))
         store64(blk + 16, quads)
-        if planes == 3
+        if a2
+            if planes == 3
+                vec_rows4q6_3a(blk)
+            else
+                vec_rows4q6_1a(blk)
+        elif planes == 3
             vec_rows4q6_3(blk)
         else
             vec_rows4q6_1(blk)
@@ -85,6 +91,14 @@ fn vec_rows4q6_1(blk int)
 fn vec_rows4q6_3(blk int)
     store64(blk + 16, 4 * load64(blk + 16))
     rows4q6_def(blk, 3)
+
+## The AVX2 forms (`rows4_a2`): `vpmaddubsw`, `vpmaddwd` against ones and `vpaddd` in place of `vpdpbusd`; a 6-bit weight
+## times an `i8`, two to a word, stays below 2^14, so no word saturates and the integers are the same.
+fn vec_rows4q6_1a(blk int)
+    vec_rows4q6_1(blk)
+
+fn vec_rows4q6_3a(blk int)
+    vec_rows4q6_3(blk)
 
 ## `blk[16]` rows from `blk[0]`, each by `bq_run_at` a plane (the sums of `sums_q6_k`, type.bytes.25) and the fold.
 fn rows4q6_def(blk int, planes int)

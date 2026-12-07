@@ -1,0 +1,81 @@
+# `List[i32]` loops in 32-bit lanes (native.vec.13): add and subtract, the bitwise operations, a constant and a
+# value from before the loop as the other operand, a list read and written in place, a middle value outside
+# `i32` range that the scalar loop allows, every length from 0 to 40, and values next to the ends of the range
+# that must not trap.
+fn sum2(mut c List[i32], a List[i32], b List[i32])
+    for i in 0..a.len()
+        c[i] = (a[i].to_int() + b[i].to_int()).to_i32()
+
+fn diff_c(mut c List[i32], a List[i32])
+    for i in 0..a.len()
+        c[i] = (a[i].to_int() - 12345).to_i32()
+
+fn diff_k(mut c List[i32], a List[i32], k int)
+    for i in 0..a.len()
+        c[i] = (a[i].to_int() - k).to_i32()
+
+fn bits(mut c List[i32], a List[i32], b List[i32])
+    for i in 0..a.len()
+        c[i] = ((a[i].to_int() & 1023) | (b[i].to_int() ^ 85)).to_i32()
+
+fn bump(mut xs List[i32])
+    for i in 0..xs.len()
+        xs[i] = (xs[i].to_int() + 1).to_i32()
+
+fn chain(mut c List[i32], a List[i32], b List[i32], n int)
+    for i in 0..n
+        t := a[i].to_int() - b[i].to_int()
+        c[i] = (t + a[i].to_int() + 7).to_i32()
+
+fn wide(mut c List[i32], a List[i32], b List[i32])
+    for i in 0..a.len()
+        c[i] = (a[i].to_int() - b[i].to_int() + b[i].to_int()).to_i32()
+
+fn made(a List[i32], b List[i32]) List[i32]
+    [(a[i].to_int() - b[i].to_int()).to_i32() for i in 0..a.len()]
+
+fn run(n int)
+    a := [(x * 37 - 100).to_i32() for x in 0..n]
+    b := [(1000 - x * x * 3).to_i32() for x in 0..n]
+    mut c := [(0).to_i32() for _ in 0..n]
+    sum2(mut c, a, b)
+    print("n {n} sum2 {c}")
+    diff_c(mut c, a)
+    print("n {n} diffc {c}")
+    diff_k(mut c, a, 777)
+    print("n {n} diffk {c}")
+    bits(mut c, a, b)
+    print("n {n} bits {c}")
+    bump(mut c)
+    print("n {n} bump {c}")
+    mut d := [(9).to_i32() for _ in 0..n]
+    chain(mut d, a, b, n)
+    print("n {n} chain {d}")
+    print("n {n} made {made(a, b)}")
+    mut e := a
+    sum2(mut e, a, a)
+    print("n {n} self {e}")
+
+fn main()
+    for n in 0..41
+        run(n)
+    top := 2147483647
+    low := 0 - top - 1
+    edge := [top, low, top - 1, low + 1, 0, -1, 1, top, low, 5, top - 5, 0, 7, -7, 100, low + 9]
+    other := [0, 0, 1, -1, low, top, -1, low + top, top - top, -5, 5, top, -7, 7, -100, -9]
+    ea := [x.to_i32() for x in edge]
+    eb := [x.to_i32() for x in other]
+    mut out := [(0).to_i32() for _ in 0..edge.len()]
+    sum2(mut out, ea, eb)
+    print(out)
+    wide(mut out, ea, [(top).to_i32() for _ in 0..edge.len()])
+    print(out)
+    mut w := [(0).to_i32() for _ in 0..20]
+    wide(mut w, [(low + 3).to_i32() for _ in 0..20], [(top).to_i32() for _ in 0..20])
+    print(w)
+    mut big := [(x - 500).to_i32() for x in 0..1003]
+    bump(mut big)
+    mut s := 0
+    for x in big
+        s += x.to_int()
+    print("sum {s}")

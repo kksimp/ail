@@ -70,6 +70,47 @@ Wall time (medians of 10 runs, `race.py` helpers, not `run.sh`):
 - Adopted by the integrator (2026-10-21): treat a change under **10%** of the
   median as noise, for runs of 0.3 s or more. Report the spread with any
   wall-time claim, and back it with an instruction-count change where one exists.
+## Compile time (`compile.py`)
+
+`python3 -I tools/perfbench/compile.py [--runs N] [-o OUT.md]` times `ail check` and `ail build`
+(cold cache, cached, after a one-line edit) against `gcc -fsyntax-only`, `gcc -O2`, `clang -O2`
+and `rustc -C opt-level=3` (also `--emit=metadata` and `-C incremental`) on the 14 programs with
+C and Rust twins. Baseline, cloud Linux x86-64 (4 cores), main 83ee5f1e, 2026-12-05, medians of
+the per-program best of 3, in ms:
+
+| check AIL / gcc / rustc | cold AIL / gcc / clang / rustc | cached AIL / rustc | edit AIL / rustc |
+|---|---|---|---|
+| 24 / 12 / 70 | 1301 / 67 / 99 / 206 | 68 / 116 | 1270 / 200 |
+
+`ail check` is faster than `rustc --emit=metadata` and a cache hit is faster than a warm rustc
+incremental build, but a cold or edited build is about 20x gcc and 6x rustc: nearly all of it is
+the runtime (`compiler/rt/native/`, 64,000 lines) parsed and compiled again for every program,
+and any edit rebuilds the whole program.
+
+## Request latency (`latency/`)
+
+`latency/reqlat` is a server-shaped loop: 200,000 live sessions, each request builds a new one
+(a name, four tags, sixteen numbers) and replaces an old one, timed one request at a time;
+twins in C (malloc/free) and Rust. `python3 -I tools/perfbench/latency/run.py [--runs N]
+[--threads N]` checks the outputs agree and gives the median over runs of p50, p99, p99.9 and the
+worst request, the collector's worst pause (`gc.stats()`, mem.gc.8) and peak RSS. Baseline, same
+host and commit, AIL_THREADS=1, 2,000,000 requests, 5 runs:
+
+| lang | p50 us | p99 us | p99.9 us | max us | gc max pause us | MB |
+|---|---:|---:|---:|---:|---:|---:|
+| AIL | 0.43 | 3.9 | 17.1 | 193,265 | 193,092 | 437 |
+| C | 0.96 | 1.8 | 21.8 | 1,802 | | 104 |
+| Rust | 1.10 | 2.2 | 26.1 | 265 | | 110 |
+
+The typical request is twice as fast as C (bump allocation), but each of the three
+stop-the-world collections stops every request for about 0.2 s, and the heap is 4x C's.
+
+## Peak memory (`mem.py`)
+
+Same host and commit, AIL_THREADS=1: 15 of 20 programs within 3% of C. The gaps:
+gcchurn 108 vs 21 MB (5.2x), binarytrees 18 vs 15 (1.22x), matmul 20 vs 16 (1.21x),
+gcints 446 vs 383 (1.16x), lzr 349 vs 306 (1.14x), matmul1400 52 vs 47 (1.11x).
+
 ## NumPy twins
 `numpy/` holds three `std.tensor` programs with NumPy twins (`f32_chain`,
 `f32_matmul`, `softmax`). `numpy/run.sh [RUNS]` checks that the outputs match

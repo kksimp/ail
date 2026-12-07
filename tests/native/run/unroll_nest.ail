@@ -1,0 +1,27 @@
+# A small counted nest is unrolled whole (native.unroll.1), its block of
+# constant indexes checks the list once (blockbce), and adjacent element
+# stores at constant indexes pair into two-lane operations (native.vec.3).
+# The results are the scalar ones, bit for bit.
+fn step(mut s List[float], dt float)
+    for i in 0..4
+        bi := i * 4
+        for j in i + 1..4
+            bj := j * 4
+            dx := s[bi] - s[bj]
+            dy := s[bi + 1] - s[bj + 1]
+            d2 := dx * dx + dy * dy + 0.01
+            mag := dt / (d2 * d2.sqrt())
+            s[bi + 2] -= dx * mag
+            s[bi + 3] -= dy * mag
+            s[bj + 2] += dx * mag
+            s[bj + 3] += dy * mag
+    for b in 0..4
+        s[b * 4] += dt * s[b * 4 + 2]
+        s[b * 4 + 1] += dt * s[b * 4 + 3]
+
+fn main()
+    mut s := [0.0, 0.0, 0.1, -0.2, 1.0, 0.5, 0.0, 0.3, -1.5, 2.0, 0.2, 0.0, 3.0, -1.0, -0.1, 0.1]
+    for _ in 0..1000
+        step(mut s, 0.01)
+    for v in s
+        print("{v:.12}")

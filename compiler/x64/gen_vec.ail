@@ -76,7 +76,7 @@ fn Gen.vec4_inst(mut self, i mir.Inst)
             xa := self.vreg(i.arg(0), X0)
             xb := self.vreg(i.arg(1), X1)
             d := out_xmm(i.dst, X0)
-            a.vlogic256_rrr(lane_opcode(i.op), d, xa, xb)
+            a.vlogic256_rrr(lane_opcode(i.op, i.imm), d, xa, xb)
             self.put_vec(i.dst, d)
         "vfadd" | "vfsub" | "vfmul" | "vfdiv" =>
             xa := self.vreg(i.arg(0), X0)
@@ -114,11 +114,12 @@ fn cmp_predicate(imm int) int
         1 => 18
         _ => 30
 
-## `vpaddq`, `vpsubq`, `vpand`, `vpor`, `vpxor`: the opcode of an `int` lane operation (native.vec.6).
-fn lane_opcode(op str) int
+## `vpaddq`, `vpsubq`, `vpand`, `vpor`, `vpxor`: the opcode of an `int` lane operation (native.vec.6); `imm` 32
+## adds and subtracts 32-bit lanes, `vpaddd` and `vpsubd` (native.vec.13).
+fn lane_opcode(op str, imm int) int
     match op
-        "viadd" => 212
-        "visub" => 251
+        "viadd" => if imm == 32 then 254 else 212
+        "visub" => if imm == 32 then 250 else 251
         "vand" => 219
         "vor" => 235
         _ => 239
@@ -186,7 +187,7 @@ fn Gen.vec_inst(mut self, i mir.Inst)
             xa := self.vreg(i.arg(0), X0)
             xb := self.vreg(i.arg(1), X1)
             d := out_xmm(i.dst, X0)
-            a.vpd_rrr(lane_opcode(i.op), d, xa, xb)
+            a.vpd_rrr(lane_opcode(i.op, i.imm), d, xa, xb)
             self.put_vec(i.dst, d)
         "vfcmp" =>
             xa := self.vreg(i.arg(0), X0)

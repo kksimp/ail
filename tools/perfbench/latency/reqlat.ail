@@ -1,0 +1,69 @@
+# Request latency with a live heap: a server-shaped loop over K live sessions.
+# Each request builds a new session (a name, four tags, sixteen numbers),
+# sums it and replaces an old one, so the live heap stays the same size and
+# the old session becomes garbage. Every request is timed alone; the spread
+# (p99, p99.9, max) shows the collector's pauses. Twins: reqlat.c, reqlat.rs.
+# Usage: reqlat [REQUESTS] [SESSIONS]. Timings go to standard error.
+use std.gc
+use std.time
+
+struct Session
+    name str
+    tags List[str]
+    vals List[int]
+
+fn arg(i int, default int) int
+    args := env.args()
+    if args.len() <= i
+        return default
+    n := args[i].to_int() else return default
+    n
+
+fn make(id int, i int) Session
+    mut tags := List[str]()
+    for j in 0..4
+        tags.push("t{j}-{id}")
+    mut vals := List[int]()
+    for j in 0..16
+        vals.push(id * 16 + j + i)
+    Session(name: "user-{id}-{i}", tags: tags, vals: vals)
+
+fn weigh(s Session) int
+    mut t := s.name.len()
+    for g in s.tags
+        t += g.len()
+    for v in s.vals
+        t += v
+    t
+
+fn pct(sorted List[int], p int) int
+    sorted[(sorted.len() - 1) * p / 1000]
+
+fn main()
+    n := arg(0, 2000000)
+    k := arg(1, 200000)
+    mut sessions := List[Session]()
+    for id in 0..k
+        sessions.push(make(id, 0))
+    mut lat := List[int]()
+    for _ in 0..n
+        lat.push(0)
+    mut x := 12345
+    mut sum := 0
+    s0 := gc.stats()
+    for i in 0..n
+        t0 := time.mono_ns()
+        x = (x * 1103515245 + 12345) % 2147483648
+        id := x % k
+        s := make(id, i)
+        sum += weigh(s)
+        sessions[id] = s
+        lat[i] = time.mono_ns() - t0
+    s1 := gc.stats()
+    lat.sort()
+    print("checksum {sum}")
+    c := (s1.get("collections") else 0) - (s0.get("collections") else 0)
+    pmax := s1.get("max_pause_us") else 0
+    ptot := (s1.get("pause_us") else 0) - (s0.get("pause_us") else 0)
+    io.eprint("lat_ns p50 {pct(lat, 500)} p99 {pct(lat, 990)} p999 {pct(lat, 999)} max {lat[n - 1]}")
+    io.eprint("gc collections {c} max_pause_us {pmax} pause_us {ptot}")
