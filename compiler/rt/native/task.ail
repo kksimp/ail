@@ -55,6 +55,14 @@ P_LASTREG := 104
 P_CLASSES := 112
 P_PCORES := 120
 P_CUR := 128
+# `AIL_PAR_PROF=N` (conc.par.22): the block where regions add up where their time went, else 0.
+P_PROF := 640
+# Workers whose `P_AVAIL` word is 1 (conc.par.22): `task_start` looks at the words only when
+# this is above 0.
+P_NAVAIL := 648
+# Each worker's word while it looks for work (conc.par.22), 32 bytes a worker, 64 of them, to 31232:
+# 0 not looking, 1 looking, else the task record `task_start` queued for it to take.
+P_AVAIL := 29184
 # The main stack's real limit when `STACK_LIMIT` was raised past the worker stacks, else 0 (macOS; a64 `P_MAINLIM`).
 P_MAINLIM := 768
 # Wide regions (conc.par.27): the table of what each site learned about running on the efficiency
@@ -227,6 +235,12 @@ fn pool() int
     store64(q + P_TARGET, cores())
     if os_env_get("AIL_PAR_LOG") != ""
         store64(q + P_LOG, 1)
+    pf := env_count("AIL_PAR_PROF")
+    if pf > 0
+        blk := sys_mmap(4096)
+        if blk > 0
+            store64(blk + PF_EVERY, if pf == 1 then 1000 else pf)
+            store64(q + P_PROF, blk)
     store64(q + P_PCORES, perf_cores())
     if os_env_get("AIL_PAR_CLASSES") == "1"
         wt := sys_mmap(64 * SITE_TBL)
@@ -338,8 +352,8 @@ fn task_new(id int) int
             atomic_store(rec + T_CANC, 1)
     rec
 
-## Queue the task and make sure a worker will take it: wake an idle one, or
-## start one while fewer than the target are running.
+## Hand the task to a worker that looks for work, or queue it and make sure a worker
+## will take it: wake an idle one, or start one while fewer than the target are running.
 fn task_start(rec int)
     p := pool()
     if load64(p + P_DET + D_MODE) != 0
@@ -347,6 +361,11 @@ fn task_start(rec int)
         return
     if spare_route(p, rec)
         spare_start(p, rec)
+        return
+    atomic_add(global(TASKS_LIVE), 1)
+    # A worker looking for work takes the task from its word, with no lock and no wake: a wake
+    # is a system call, and where the sleeper's core is idle often an interrupt too (conc.par.22).
+    if avail_hand(p, rec)
         return
     lock(p + P_LOCK)
     tail := load64(p + P_TAIL)
@@ -356,7 +375,6 @@ fn task_start(rec int)
         store64(tail + T_NEXT, rec)
     store64(p + P_TAIL, rec)
     store64(p + P_SEQ, load64(p + P_SEQ) + 1)
-    atomic_add(global(TASKS_LIVE), 1)
     idle := load64(p + P_IDLE)
     live := load64(p + P_LIVE)
     mut fresh := -1
@@ -367,6 +385,8 @@ fn task_start(rec int)
         fresh = live
     unlock(p + P_LOCK)
     if idle > 0
+        if load64(p + P_PROF) != 0
+            atomic_add(load64(p + P_PROF) + PF_WAKES, 1)
         futex_wake(p + P_SEQ, 1)
         park_kick(1)
     if fresh >= 0
@@ -447,6 +467,8 @@ fn worker_main(idx int)
         spare_main(idx)
         return
     mut spun := false
+    # When this worker last ended a task: it looks for the next for `SPIN_NS` from then (conc.par.22).
+    mut free_at := 0
     while true
         # Between tasks is a safe point: park if a collection wants the world.
         if atomic_load(global(GC_REQ)) != 0
@@ -456,6 +478,20 @@ fn worker_main(idx int)
         if done != 0
             if done > 0
                 task_ran(p, idx, done)
+            continue
+        # An empty queue needs no lock to see: the workers of a region that just ended would
+        # all take it at once, and a lock that sleeps costs two system calls (conc.par.22).
+        if not spun and atomic_load(p + P_HEAD) == 0
+            got := spin_for_work(p, idx, free_at)
+            spun = got < 0
+            if got > 0
+                free_at = run_handed(p, idx, got)
+            continue
+        # Not looking any more: a task handed meanwhile runs first.
+        handed := avail_off(p, idx)
+        if handed != 0
+            spun = false
+            free_at = run_handed(p, idx, handed)
             continue
         lock(p + P_LOCK)
         rec := load64(p + P_HEAD)
@@ -493,14 +529,17 @@ fn worker_main(idx int)
                 # It parked (conc.task.12): it ends later, from `park_due`.
                 continue
             task_ran(p, idx, rec)
+            free_at = avail_after(p, idx)
         else
             if not spun
                 # Regions follow each other in a program that runs them: look for the
                 # next one for a moment before sleeping (conc.par.22). The queue is
                 # looked at again under the lock before the worker sleeps.
                 unlock(p + P_LOCK)
-                spun = true
-                spin_for_work(p, idx)
+                got := spin_for_work(p, idx, free_at)
+                spun = got < 0
+                if got > 0
+                    free_at = run_handed(p, idx, got)
                 continue
             if is_e
                 es := load64(p + P_ESEQ)
@@ -536,7 +575,9 @@ fn finish_task(rec int, state int)
         chunk_end(rec, state)
         return
     atomic_xchg(rec + T_STATE, state)
-    futex_wake(rec + T_STATE, 2147483647)
+    # Nothing waits on a runner (conc.par.22): no wake, which is a system call.
+    if load64(rec + T_ID) != PAR_RUNNER
+        futex_wake(rec + T_STATE, 2147483647)
     det_wake(rec + T_STATE)
     atomic_add(global(TASKS_LIVE), -1)
     atomic_add(global(CHAN_EPOCH), 1)
@@ -1003,6 +1044,7 @@ fn par_start_held(id int, env int, lo int, hi int, work int) int
 fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     p := pool()
     atomic_add(p + P_REGION, 1)
+    tp := if load64(p + P_PROF) != 0 then time_mono_ns() else 0
     # No clock read on the way in: the start time is only for the learned worker counts
     # (conc.par.23), and workers look at the end of the last region (`par_wait`).
     mut t0 := if load64(p + P_CLASSES) != 0 then time_mono_ns() else 0
@@ -1037,7 +1079,9 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     size := (n + chunks - 1) / chunks
     chunks = (n + size - 1) / size
     par_log(n, work, w, chunks)
-    grp := alloc(8 * chunks + 96, KIND_ENV)
+    if tp != 0
+        atomic_add(load64(p + P_PROF) + PF_PLAN, time_mono_ns() - tp)
+    grp := alloc(8 * chunks + G_WORDS, KIND_ENV)
     store64(grp, chunks)
     if wide
         store64(g_wide(grp), 1)
@@ -1065,14 +1109,25 @@ fn par_start_in(id int, env int, lo int, hi int, work int, held bool) int
     mut runners := if worker_index() < 0 and not held then w - 1 else w
     if runners > chunks
         runners = chunks
+    if tp != 0
+        atomic_add(load64(p + P_PROF) + PF_RECS, time_mono_ns() - tp)
+        store64(g_prof(grp), tp)
+        store64(g_prof(grp) + PG_W, runners + (if worker_index() < 0 and not held then 1 else 0))
     for _ in 0..runners
+        ta := if tp != 0 then time_mono_ns() else 0
         r := task_new(PAR_RUNNER)
         store64(r + T_ARGS, grp)
+        tb := if tp != 0 then time_mono_ns() else 0
         task_start(r)
+        if tp != 0
+            atomic_add(load64(p + P_PROF) + PF_NEW, tb - ta)
+            atomic_add(load64(p + P_PROF) + PF_QUEUE, time_mono_ns() - tb)
     if wide
         # The runners are queued: wake the efficiency workers (`P_ESEQ` changes after the queue).
         store64(p + P_ESEQ, load64(p + P_ESEQ) + 1)
         futex_wake(p + P_ESEQ, 2147483647)
+    if tp != 0
+        atomic_add(load64(p + P_PROF) + PF_SETUP, time_mono_ns() - tp)
     grp
 
 ## The words of a group after its records (`chunks` of them, and `win_tick`'s):
@@ -1137,6 +1192,20 @@ fn par_wpick(p int, ent int, w int) int
 ## 1 when the region of the group is wide (conc.par.27).
 fn g_wide(grp int) int
     grp + 88 + 8 * load64(grp)
+
+## The bytes of a group past its records.
+G_WORDS := 144
+
+## `AIL_PAR_PROF` (conc.par.22): the region's start, the latest start and end of a chunk
+## (from the start), the chunks' time in all, the longest chunk and the threads that run them.
+fn g_prof(grp int) int
+    grp + 96 + 8 * load64(grp)
+
+PG_START := 8
+PG_END := 16
+PG_BUSY := 24
+PG_LONG := 32
+PG_W := 40
 
 ## A region of at least this many estimated operations (about a millisecond) may go wide, and one
 ## of `WIDE_BIG` goes wide the first time it runs.
@@ -1224,7 +1293,10 @@ fn par_run(rec int, idx int)
             gc_park()
         crec := load64(grp + 8 + 8 * c)
         store64(p + P_CUR + 8 * idx, crec)
+        ts := if load64(p + P_PROF) != 0 then time_mono_ns() else 0
         dispatch(load64(crec + T_ID), crec)
+        if ts != 0
+            prof_chunk(grp, ts)
         store64(p + P_CUR + 8 * idx, rec)
         chunk_end(crec, 2)
 
@@ -1243,30 +1315,116 @@ fn chunk_end(rec int, state int)
 
 ## How long the caller of a region looks at the end of its chunks before it sleeps, and
 ## how long a worker looks for the next task after a region ended (conc.par.22), in
-## nanoseconds; a worker looks only within `SPIN_AFTER_NS` of the end of a region.
+## nanoseconds; a worker looks only within `SPIN_AFTER_NS` of the end of a region or while
+## one runs, and while one runs for up to `SPIN_MAX_NS` after its own task ended.
 SPIN_CALLER_NS := 100000
 SPIN_NS := 200000
 SPIN_AFTER_NS := 500000
+SPIN_MAX_NS := 2000000
 
-## A worker with nothing to do: if a region ended a moment ago, look at the queue
-## for `SPIN_NS` before sleeping; it is a wait of microseconds in a program that runs
-## regions one after another, and an idle program never gets here soon after a region.
-fn spin_for_work(p int, idx int)
+## A worker with nothing to do: if a region ended a moment ago, look for work for
+## `SPIN_NS` from `free_at` (when its last task ended, 0: from now) before sleeping; it is a
+## wait of microseconds in a program that runs regions one after another, and an idle
+## program never gets here soon after a region. While it looks, its `P_AVAIL` word is 1 and
+## `task_start` may hand it a task there, with no lock and no wake. The task handed to it,
+## 0 to look at the queue (work is queued, or a collection wants the world), -1 to sleep.
+fn spin_for_work(p int, idx int, free_at int) int
+    w := p + P_AVAIL + 32 * idx
+    if atomic_load(w) >= 2
+        return avail_off(p, idx)
     last := load64(p + P_LASTREG)
-    if last == 0
-        return
+    t0 := time_mono_ns()
     # The main thread runs chunks too: with a worker to a core, the last one would
     # share a core with a runner, and every spinner makes a runner late.
-    if idx + 1 >= load64(p + P_TARGET)
-        return
-    t0 := time_mono_ns()
-    if t0 - last > SPIN_AFTER_NS
-        return
+    if last == 0
+        or idx + 1 >= load64(p + P_TARGET)
+        or (t0 - last > SPIN_AFTER_NS and atomic_load(p + P_REGION) == 0)
+        h := avail_off(p, idx)
+        return if h != 0 then h else -1
+    start := if free_at != 0 and t0 - free_at < SPIN_NS then free_at else t0
+    mut from := start
+    is_e := load64(p + P_EMASK).shr(idx).bit_and(1) != 0
+    if not is_e
+        avail_on(p, idx)
     mut i := 0
-    while atomic_load(p + P_HEAD) == 0 and atomic_load(global(GC_REQ)) == 0
+    # A task queued while no worker looked: after a second look still finds it there, the
+    # worker goes for it.
+    mut seen := false
+    while atomic_load(w) < 2
         i += 1
-        if i % 256 == 0 and time_mono_ns() - t0 > SPIN_NS
-            return
+        if i % 1024 == 0
+            if atomic_load(global(GC_REQ)) != 0
+                return avail_off(p, idx)
+            h := atomic_load(p + P_HEAD) != 0
+            if h and (seen or is_e)
+                return avail_off(p, idx)
+            seen = h
+            now := time_mono_ns()
+            # While a region runs this worker's part of it is over and the next region is
+            # near: the time counts from now, up to `SPIN_MAX_NS` in all.
+            if atomic_load(p + P_REGION) > 0 and now - start < SPIN_MAX_NS
+                from = now
+            if now - from > SPIN_NS
+                g := avail_off(p, idx)
+                return if g != 0 then g else -1
+    avail_off(p, idx)
+
+## Worker `idx` ended a task: it looks for the next one from now (`P_AVAIL`), unless it is past
+## the cap or an efficiency worker (conc.par.18, conc.par.27). The time, for `spin_for_work`.
+fn avail_after(p int, idx int) int
+    if idx + 1 < load64(p + P_TARGET) and load64(p + P_EMASK).shr(idx).bit_and(1) == 0
+        avail_on(p, idx)
+    time_mono_ns()
+
+## Run the task `rec` handed to worker `idx`; when it ended (`avail_after`), or 0 when it parked.
+fn run_handed(p int, idx int, rec int) int
+    store64(p + P_CUR + 8 * idx, rec)
+    if atomic_load(p + P_SON) != 0
+        spare_clear(p, idx + 1)
+    if load64(rec + T_ID) == PAR_RUNNER
+        par_run(rec, idx)
+    elif not park_run(p, idx, rec)
+        # It parked (conc.task.12): it ends later, from `park_due`.
+        return 0
+    task_ran(p, idx, rec)
+    avail_after(p, idx)
+
+## Worker `idx` looks for work (`P_AVAIL`).
+fn avail_on(p int, idx int)
+    w := p + P_AVAIL + 32 * idx
+    if atomic_load(w) == 0
+        atomic_add(p + P_NAVAIL, 1)
+        atomic_store(w, 1)
+
+## Worker `idx` stops looking: the task handed to it, which it must run, else 0. Only the
+## worker and `avail_hand` (1 to a task) write the word.
+fn avail_off(p int, idx int) int
+    w := p + P_AVAIL + 32 * idx
+    while true
+        v := atomic_load(w)
+        if v == 0
+            return 0
+        if v != 1
+            atomic_store(w, 0)
+            return v
+        if atomic_cas(w, 1, 0) == 1
+            atomic_add(p + P_NAVAIL, -1)
+            return 0
+    0
+
+## Hand the task `rec` to a worker that looks for work: true, else false when none looks.
+fn avail_hand(p int, rec int) bool
+    if atomic_load(p + P_NAVAIL) <= 0
+        return false
+    mut n := load64(p + P_LIVE)
+    if n > MAXW
+        n = MAXW
+    for i in 0..n
+        w := p + P_AVAIL + 32 * i
+        if atomic_load(w) == 1 and atomic_cas(w, 1, rec) == 1
+            atomic_add(p + P_NAVAIL, -1)
+            return true
+    false
 
 ## Wait for every chunk; whether none trapped. The main thread runs chunks itself
 ## first, as a worker of the region; it then looks at the last ones for a moment and
@@ -1284,7 +1442,10 @@ fn par_wait(grp int) bool
                 gc_park()
             crec := load64(grp + 8 + 8 * c)
             store64(p + P_MCHUNK, crec)
+            ts := if load64(p + P_PROF) != 0 then time_mono_ns() else 0
             dispatch(load64(crec + T_ID), crec)
+            if ts != 0
+                prof_chunk(grp, ts)
             store64(p + P_MCHUNK, 0)
             chunk_end(crec, 2)
     if atomic_load(g_fin(grp)) == 0
@@ -1335,7 +1496,103 @@ fn par_wait(grp int) bool
         store64(slot, if old == 0 or per < old then per else old)
     if target() == 3
         par_win_note(grp)
+    if load64(p + P_PROF) != 0
+        prof_region(p, grp, now)
     ok
+
+# ---- where the time of the regions goes (conc.par.22) ----
+
+# The profile block: how often it reports, the regions since the last report, then sums of
+# nanoseconds over them (a region is timed from the entry of `par_start`): to the end of
+# `par_start`, to the latest chunk's start, to the latest chunk's end, to the end of `par_wait`,
+# the chunks' own time, the longest chunk's, the threads that ran chunks, and the regions' chunks.
+PF_EVERY := 0
+PF_N := 8
+PF_SETUP := 16
+PF_START := 24
+PF_END := 32
+PF_TOT := 40
+PF_BUSY := 48
+PF_LONG := 56
+PF_W := 64
+PF_CHUNKS := 72
+PF_PLAN := 80
+PF_RECS := 88
+PF_NEW := 96
+PF_QUEUE := 104
+PF_WAKES := 112
+
+fn atomic_max(a int, v int)
+    while true
+        c := atomic_load(a)
+        if v <= c or atomic_cas(a, c, v) == c
+            return
+
+## A chunk of `grp` that began at `ts` (nanoseconds) has ended.
+fn prof_chunk(grp int, ts int)
+    te := time_mono_ns()
+    g := g_prof(grp)
+    t0 := load64(g)
+    if t0 == 0
+        return
+    atomic_max(g + PG_START, ts - t0)
+    atomic_max(g + PG_END, te - t0)
+    atomic_add(g + PG_BUSY, te - ts)
+    atomic_max(g + PG_LONG, te - ts)
+
+## The region of `grp` ended at `now`: add it up, and every `PF_EVERY` regions print the means
+## on standard error and start again.
+fn prof_region(p int, grp int, now int)
+    g := g_prof(grp)
+    t0 := load64(g)
+    if t0 == 0
+        return
+    b := load64(p + P_PROF)
+    atomic_add(b + PF_START, load64(g + PG_START))
+    atomic_add(b + PF_END, load64(g + PG_END))
+    atomic_add(b + PF_TOT, now - t0)
+    atomic_add(b + PF_BUSY, load64(g + PG_BUSY))
+    atomic_add(b + PF_LONG, load64(g + PG_LONG))
+    atomic_add(b + PF_W, load64(g + PG_W))
+    atomic_add(b + PF_CHUNKS, load64(grp))
+    n := atomic_add(b + PF_N, 1) + 1
+    if n < load64(b + PF_EVERY)
+        return
+    out_lock()
+    flush()
+    out_str("par prof: ")
+    out_int(n)
+    out_str(" regions, mean ns: setup ")
+    out_int(load64(b + PF_SETUP) / n)
+    out_str(" (plan ")
+    out_int(load64(b + PF_PLAN) / n)
+    out_str(", records ")
+    out_int(load64(b + PF_RECS) / n)
+    out_str(", runner records ")
+    out_int(load64(b + PF_NEW) / n)
+    out_str(", queue ")
+    out_int(load64(b + PF_QUEUE) / n)
+    out_str(", wakes x100 ")
+    out_int(load64(b + PF_WAKES) * 100 / n)
+    out_str("), last start ")
+    out_int(load64(b + PF_START) / n)
+    out_str(", last end ")
+    out_int(load64(b + PF_END) / n)
+    out_str(", region ")
+    out_int(load64(b + PF_TOT) / n)
+    out_str("; chunks ")
+    out_int(load64(b + PF_BUSY) / n)
+    out_str(" in all, longest ")
+    out_int(load64(b + PF_LONG) / n)
+    out_str("; threads x100 ")
+    out_int(load64(b + PF_W) * 100 / n)
+    out_str(", chunks x100 ")
+    out_int(load64(b + PF_CHUNKS) * 100 / n)
+    out_str(" (conc.par.22)\n")
+    flush_to(2)
+    out_unlock()
+    for o in 1..15
+        store64(b + 8 * o, 0)
 
 ## The main thread's chunk trapped (conc.par.11, conc.par.22): the trap to report is the
 ## first one in order, and the chunks before this one have all been taken. Wait for them;
@@ -1827,6 +2084,8 @@ fn gc_scan_threads()
     me := thread_slot()
     n := 1 + load64(p + P_LIVE)
     gc_scan_range(p, p + P_PARK)
+    # A task handed to a worker that has not taken it yet is only in that worker's word (conc.par.22).
+    gc_scan_range(p + P_AVAIL, p + P_AVAIL + 32 * MAXW)
     # Each thread's text builder (fmt.ail) points at a heap buffer.
     gc_scan_range(p + P_SB, p + P_SB + 24 * (n + 1))
     gc_scan_range(p + P_ERR, p + P_ERR + 24 * (n + 1))

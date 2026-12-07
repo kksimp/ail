@@ -986,10 +986,18 @@ The chunks of a region are not queued one by one: a task record holds each, and 
 worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
 counter. The main thread runs chunks as one more worker and waits only when none is left, and the
 last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
-worker with nothing to run looks at the queue for 200 microseconds before it sleeps, when the
-previous region ended within the last 500 microseconds (the workers of a pool with fewer cores than
-workers, the last one, sleep at once); an idle program sleeps at once and uses no processor time.
-A region reads no clock on the way in, and a spinning thread reads it once in 256 looks. This changes how long a region takes and nothing else: the chunks, their order
+worker with nothing to run looks for work for 200 microseconds from the end of its last task before
+it sleeps, when the previous region ended within the last 500 microseconds or a region runs (while
+one runs, for up to 2 milliseconds); the workers of a pool with fewer cores than workers, the last
+one, sleep at once, and an idle program sleeps at once and uses no processor time. A worker that
+looks for work says so in a word of its own, and a task started meanwhile (a region's runner) is
+handed to it there: no lock, no queue and no wake, which is a system call and, where the sleeper's
+core idles, an interrupt between cores. A runner's end wakes nobody, since nothing waits on it.
+A region reads no clock on the way in, and a spinning thread reads it once in 1024 looks. With
+`AIL_PAR_PROF=N` in the environment (off by default) every N regions (1: 1000) print on standard
+error where their time went, as means in nanoseconds from the region's start: the setup and its
+parts, the start and end of the latest chunk, the region's end, the chunks' time in all and the
+longest chunk, the threads and chunks a region used, and the wakes it needed. This changes how long a region takes and nothing else: the chunks, their order
 and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
 is reported after the chunks before it ended, so it is still the trap of the first failing
 iteration in order. A region of a split loop (`conc.par.20`) is the exception: the main thread
