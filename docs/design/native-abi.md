@@ -181,6 +181,10 @@ use that layout; `AIL_OPT_OFF=boolpack` keeps one slot per field.
 +112 ptr  kcache  `str` keys only: 32 entry addresses, slot by key object address
 ```
 
+A table that has never held an entry has no arrays of its own (mem.layout.5, ADR 1478): `ecap` and `mask`
+are 0, `shift` is 63, and `ents` and `index` point at one shared 8-byte block of zeros (heap state word 497), so
+every probe reads an empty slot 0 and the first insert makes tables of 8.
+
 A `str`-keyed table is 368 bytes, others 112. A key cache slot counts only
 when its entry still holds that very string object (ADR 0936).
 
@@ -229,6 +233,13 @@ first `RT_GLOBALS` (16) slots, and the image's global area is sized from the
 slots the MIR uses. `==` on an enum with fields compares the index when one
 side is a variant without fields, the index and that variant's fields when
 one side is built in place, else calls the generated `eq.E`.
+
+A struct field of the same kind (1 to 8 slots, all numbers, texts or `ref`s) is stored in
+its parent struct's slots the same way (mem.layout.6, ADR 1481): `p.at` is the address
+inside the parent, and a write to it or to one of its fields writes those words in place.
+A `List[T]` field keeps the list's three header words (length, capacity, elements) in the
+parent the same way (mem.layout.7, ADR 1482): `p.xs` is the address of those words. A key shape
+marks such a field `J` before its `L` shape.
 
 **Generic instances** (ADR 0536). Each generic function, struct or enum is
 compiled once per set of type arguments, as a plain function or type named

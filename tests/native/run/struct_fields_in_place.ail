@@ -1,0 +1,82 @@
+## Struct fields kept in place (mem.layout.6): a field whose struct holds only numbers,
+## texts and refs lives in its parent's slots; reads, writes, copies, `==`, `<`, keys,
+## text, patterns, `mut` arguments, refs, lists and tasks see the same values.
+struct Pos
+    line int
+    col int
+    file str
+
+fn Pos.shift(mut self, d int)
+    self.line += d
+    self.col += d
+
+fn Pos.text(self) str
+    "{self.file}:{self.line}"
+
+struct Node
+    id int
+    at Pos
+    kids List[int]
+
+enum Tree
+    Leaf(n Node)
+    Pair(a Node, b Node)
+
+struct Holder
+    n Node
+
+fn edit(h ref Holder, p Pos) str
+    h.n.at = Pos(line: 999, col: 0, file: "new")
+    p.text()
+
+fn first[T](xs List[T]) T
+    xs[0]
+
+fn main() ! Trapped
+    mut n := Node(id: 1, at: Pos(line: 3, col: 4, file: "a"), kids: [1])
+    n.at.shift(10)
+    print("{n.at.text()} {n.at.col}")
+    r := ref Node(id: 2, at: Pos(line: 1, col: 1, file: "b"), kids: [])
+    r.at.line += 5
+    r.at.shift(1)
+    print("{r.at.line} {r.at.col}")
+    h := ref Holder(n: n)
+    print(edit(h, Pos(line: 1, col: 1, file: "z")))
+    print(h.n.at.text())
+    mut seen := Set[Node]()
+    seen.add(n)
+    mut m := Map[Node, int]()
+    m[n] = 7
+    n2 := Node(id: 1, at: Pos(line: 13, col: 14, file: "a"), kids: [1])
+    print("{seen.contains(n2)} {m.get(n2) else -1} {n == n2}")
+    mut xs := List[Node]()
+    for i in 0..5
+        xs.push(Node(id: i, at: Pos(line: i, col: i * 2, file: "f{i}"), kids: [i]))
+    xs[2].at.line = 77
+    ys := xs
+    xs[3].at.file = "changed"
+    print("{xs[2].at.line} {ys[3].at.file} {xs[3].at.file} {first(xs).at.text()}")
+    sorted := xs.sorted()
+    print([x.id for x in sorted])
+    t := Tree.Pair(a: xs[0], b: xs[2])
+    match t
+        Leaf(x) => print(x.id)
+        Pair(a, b) => print("{a.at.text()} {b.at.text()}")
+    f := || n.at.text()
+    n.at.line = 0
+    print(f())
+    match xs[4]
+        Node(id, at: Pos(line, col, file), kids) => print("{id} {file}:{line}:{col} {kids}")
+    mut total := 0
+    par for i in 0..xs.len()
+        total += 0
+    t1 := spawn pos_text(xs[1].at)
+    print(t1.wait()?)
+    print(xs[1])
+
+fn pos_text(p Pos) str
+    p.text()
+
+impl Ord for Pos
+
+impl Ord for Node

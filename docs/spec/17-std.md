@@ -2899,7 +2899,7 @@ fn main() !
     tunnel(l.accept()?)?
 ```
 
-**std.net.119** — `wait_readable(conns List[Conn], ms int) int ! NetError` waits until one of `conns` has something to read and returns its index; when several have, the lowest. A connection is ready when it holds bytes already read into its buffer or decrypted TLS plaintext, when its socket has bytes, or when it has reached its end or failed (a read then says which). It returns -1 when none is ready after `ms` milliseconds; 0 or less polls once without waiting. It reads nothing, so a TLS connection that is ready may still wait in `read_bytes` for the rest of a record. An empty list or more than 1024 connections fails with kind `other`, a closed connection with kind `closed`. With it one task serves several connections, each still used from that task alone (std.net.41). *(ADR 1549)*
+**std.net.119** — `wait_readable(conns List[Conn], ms int) int ! NetError` waits until one of `conns` has something to read and returns its index; when several have, the lowest. A connection is ready when it holds bytes already read into its buffer or decrypted TLS plaintext, when its socket has bytes, or when it has reached its end or failed (a read then says which). It returns -1 when none is ready after `ms` milliseconds; 0 or less polls once without waiting. It reads nothing, so a TLS connection that is ready may still wait in `read_bytes` for the rest of a record. An empty list or more than 1024 connections fails with kind `other`, a closed connection with kind `closed`. With it one task serves several connections, each still used from that task alone (std.net.41). *(ADR 1550)*
 
 ```ail norun rules=std.net.119
 use std.net
