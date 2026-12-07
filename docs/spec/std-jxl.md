@@ -78,7 +78,7 @@ luminance of the image's primaries and `g = 1.2 * 1.111^log2(target / 1000)`; a 
 `g > 1`, else `F`, as libjxl's decoder gives it. A progressive frame's HF passes each add their coefficients shifted left by the
 pass's shift. An LF frame (level 1 to 3, decoded at 1/8, 1/64 or 1/512 of the size, VarDCT or modular) is not shown;
 its XYB samples, B taken relative to Y, are the LF of the next frame that names it, whose LF groups then carry no LF
-coefficients. Custom dequant matrices in mode 6 give per channel distance bands (the first times 64) weighted as the
+coefficients and which skips adaptive LF smoothing. Custom dequant matrices in mode 6 give per channel distance bands (the first times 64) weighted as the
 default DCT tables are. Extra channels (alpha)
 decode as modular images beside the XYB planes. A grey image gives the green channel. Samples are rounded to the
 image's bit depth; the tests require every sample within 1 of libjxl's decoder, since float rounding differs.

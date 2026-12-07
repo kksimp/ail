@@ -49,6 +49,9 @@ patches, splines, noise and the XYB colour space.
   the frame's alpha times itself, or the alpha alone, was off by up to 255). The blending info of a multiply frame
   with extra channels carries the clamp bit but no alpha channel; reading neither misparsed such frames (reported as
   a restoration filter on a modular frame or a truncated header), reading both failed the same way.
+- **No LF smoothing after an LF frame (2026-12-07).** A frame whose LF comes from an LF frame skips adaptive LF
+  smoothing in libjxl's decoder. Smoothing it was off by up to 18 levels at distances of 3 and more, which a random
+  sweep of encoder options found. The distance-1 fixtures had hidden it.
 - **Filters and upsampling on lossy modular frames (2026-12-07).** libjxl upsamples XYB modular frames 2x at
   high distances and applies Gaborish and the edge-preserving filter to them when asked. They decode as VarDCT frames
   do, with every block of the filter given the header's modular sigma. This was the first guess, and it matched
