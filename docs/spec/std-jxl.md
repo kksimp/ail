@@ -2,8 +2,8 @@
 
 Chapter key: `std`
 
-> **Status:** Drafted. Written in AIL in `std/image/jxl.ail` (ADR 1546) and tested by `tests/cases/std_jxl_info.ail`
-> and `tests/cases/std_jxl_decode.ail`.
+> **Status:** Drafted. Written in AIL in `std/image/jxl.ail` (ADR 1546) and tested by `tests/cases/std_jxl_info.ail`,
+> `tests/cases/std_jxl_decode.ail` and `tests/cases/std_jxl_lossy.ail`.
 
 JPEG XL images (ISO/IEC 18181-1 codestream, 18181-2 container): what the image header says, and the picture as RGBA.
 Every function is pure (`eff.infer.1`); the module is in scope without `use` and is named `jxl`. It reads no files:
@@ -51,9 +51,22 @@ explicit), global and per-group trees, LF groups and passes, the table of conten
 every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl wrote at efforts 1 to 9: grey, RGB, RGBA,
 grey with alpha, 16-bit, palettes, several groups, a container file and an animation. *(ADR 1546)*
 
-**std.jxl.7** — *(experimental)* `Unsupported` for now: VarDCT frames, the XYB colour space (lossy modular), patches,
-splines, noise, upsampled frames and extra channels, LF frames, floating-point samples, blend modes other than replace,
-add and blend, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
+**std.jxl.7** — *(experimental)* `Unsupported` for now: splines, noise, LF frames and frames that use one,
+progressive (multi-pass) VarDCT frames, custom dequant matrices, 4x and 8x upsampling (and 2x with custom weights or
+extra channels), a recompressed JPEG (YCbCr VarDCT), an XYB image whose colour encoding is not sRGB primaries and white
+point with the sRGB or linear transfer, an ICC profile or a custom opsin matrix or tone mapping on an XYB image, a shown
+lossy modular frame, patches with extra channels or with blend modes other than replace, add and multiply, a
+subsampled extra channel, a restoration filter on a modular frame, floating-point samples, blend modes other than
+replace, add and blend, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
+
+**std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K): the LF image and the block layout, quant field,
+sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block context map, coefficient orders with
+their permutations, the 27 transforms (DCT from 2x2 to 256x256, identity, the AFV corner transforms), dequantization
+with the default tables, chroma from luma, Gaborish, the edge-preserving filter at 1 to 3 passes, 2x upsampling,
+patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. Extra channels (alpha)
+decode as modular images beside the XYB planes. A grey image gives the green channel. Samples are rounded to the
+image's bit depth; the tests require every sample within 1 of libjxl's decoder, since float rounding differs.
+*(ADR 1546)*
 
 **std.jxl.9** — *(experimental)* `decode_animation(data bytes) Animation ! JxlError` gives every shown frame composed on
 the canvas (`width` x `height`): a frame with a crop or a blend mode is drawn over the reference frame its `source`

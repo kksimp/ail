@@ -3534,13 +3534,18 @@ fn epf(
         inv.push(1.0 / (sq * sharp[i].to_float() / 7.0).min(-0.0001))
     kmin := kinv / 0.3
     steps := if iters == 1 then [1] else if iters == 2 then [1, 2] else [0, 1, 2]
+    pw := w + 6
+    scale := [40.0, 5.0, 3.5]
     mut cur := img
     for st in steps
         nbx := if st == 0 then [0, -1, 0, 1, -2, -1, 1, 2, -1, 0, 1, 0] else [0, -1, 1, 0]
         nby := if st == 0 then [-2, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 2] else [-1, 0, 0, 1]
-        px := if st == 2 then [0] else [0, 0, -1, 1, 0]
-        py := if st == 2 then [0] else [0, -1, 0, 0, 1]
+        mut nbo := List[int]()
+        for n in 0..nbx.len()
+            nbo.push(nby[n] * pw + nbx[n])
+        po := if st == 2 then [0] else [0, -pw, -1, 1, pw]
         ss := if st == 0 then 0.9 else if st == 2 then 6.5 else 1.0
+        pad := [pad3(cur[0], w, h), pad3(cur[1], w, h), pad3(cur[2], w, h)]
         mut out := cur
         mut y := 0
         while y < h
@@ -3550,40 +3555,47 @@ fn epf(
                 if s >= kmin
                     border := x % 8 == 0 or x % 8 == 7 or y % 8 == 0 or y % 8 == 7
                     k := 1.65 * s * ss * (if border then 2.0 / 3.0 else 1.0)
+                    at := (y + 3) * pw + x + 3
                     mut tw := 1.0
-                    mut acc := [cur[0][y * w + x], cur[1][y * w + x], cur[2][y * w + x]]
-                    mut n := 0
-                    while n < nbx.len()
-                        dx := nbx[n]
-                        dy := nby[n]
+                    mut a0 := pad[0][at]
+                    mut a1 := pad[1][at]
+                    mut a2 := pad[2][at]
+                    for no in nbo
                         mut sad := 0.0
                         mut c := 0
                         while c < 3
-                            a := cur[c]
+                            pc := pad[c]
                             mut t := 0.0
-                            mut p := 0
-                            while p < px.len()
-                                ya := mirror(y + py[p], h) * w + mirror(x + px[p], w)
-                                yb := mirror(y + dy + py[p], h) * w + mirror(x + dx + px[p], w)
-                                t += (a[ya] - a[yb]).abs()
-                                p += 1
-                            sad += [40.0, 5.0, 3.5][c] * t
+                            for p in po
+                                t += (pc[at + p] - pc[at + no + p]).abs()
+                            sad += scale[c] * t
                             c += 1
                         wgt := (1.0 + sad * k).max(0.0)
                         tw += wgt
-                        nb := mirror(y + dy, h) * w + mirror(x + dx, w)
-                        c = 0
-                        while c < 3
-                            acc[c] = acc[c] + wgt * cur[c][nb]
-                            c += 1
-                        n += 1
-                    out[0][y * w + x] = acc[0] / tw
-                    out[1][y * w + x] = acc[1] / tw
-                    out[2][y * w + x] = acc[2] / tw
+                        a0 += wgt * pad[0][at + no]
+                        a1 += wgt * pad[1][at + no]
+                        a2 += wgt * pad[2][at + no]
+                    out[0][y * w + x] = a0 / tw
+                    out[1][y * w + x] = a1 / tw
+                    out[2][y * w + x] = a2 / tw
                 x += 1
             y += 1
         cur = out
     cur
+
+# A plane with a 3-sample mirrored border on every side (rows of w + 6).
+fn pad3(a List[float], w int, h int) List[float]
+    mut out := List[float]()
+    out.reserve((w + 6) * (h + 6))
+    mut y := -3
+    while y < h + 3
+        row := mirror(y, h) * w
+        mut x := -3
+        while x < w + 3
+            out.push(a[row + mirror(x, w)])
+            x += 1
+        y += 1
+    out
 
 # 2x upsampling (K.2) with the default weights: each output sample is a 5x5 weighted
 # sum of the input around it, clamped to that window's range; cropped to `ow` x `oh`.
@@ -3795,6 +3807,8 @@ fn decode_vardct(
 ) Decoded ! JxlError
     if (f.flags & 32) != 0
         return bad(JxlKind.Unsupported, "a frame that takes its LF from an LF frame")
+    if f.npasses > 1
+        return bad(JxlKind.Unsupported, "a progressive VarDCT frame ({f.npasses} passes)")
     if f.ycc
         return bad(JxlKind.Unsupported, "a recompressed JPEG (YCbCr VarDCT, std.jxl.10)")
     if not m.plain or (m.tf != 13 and m.tf != 8)

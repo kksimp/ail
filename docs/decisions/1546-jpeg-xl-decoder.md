@@ -4,7 +4,7 @@
 - **Date:** 2026-12-07
 - **Decided by:** AI (delegated, ADR 0076)
 - **Topic:** Standard library, images
-- **Spec rules:** std.jxl.1 to std.jxl.10 (std.jxl.8 and std.jxl.10 reserved for VarDCT and lossless JPEG recompression)
+- **Spec rules:** std.jxl.1 to std.jxl.10 (std.jxl.10 reserved for lossless JPEG recompression)
 - **Issues:** ail#2312 (split from ail#1759)
 
 ## Context
@@ -25,8 +25,17 @@ patches, splines, noise and the XYB colour space.
   `imagecodecs`) and `tools/jxl/golden.py` and `info_golden.py` take the expected output from libjxl's decoder. A
   Python prototype of the decoder was checked the same way first; it is not kept.
 - **Order of work, one PR each:** (1) container, headers, entropy coding and modular frames (lossless images and
-  animations), this change; (2) VarDCT and the XYB colour space (lossy images, lossy modular); (3) patches, splines,
-  noise, upsampling, LF frames; (4) lossless JPEG recompression (`jbrd`), std.jxl.10.
+  animations); (2) VarDCT and the XYB colour space with patches, 2x upsampling and alpha (std.jxl.8); (3) splines,
+  noise, 4x and 8x upsampling, LF frames, progressive passes, custom dequant matrices; (4) lossless JPEG recompression
+  (`jbrd`), std.jxl.10.
+- **Lossy output is compared within 1 level.** libjxl reconstructs in 32-bit floats with its own rounding; this decoder
+  uses 64-bit floats. `tools/jxl/lossy_fixtures.py` stores libjxl's decode of each lossy test file as a lossless JPEG
+  XL beside it (decoded by the modular path, itself pixel-exact against libjxl), and the test requires every sample
+  within 1. Where the public description left a constant or an order open, it was settled by black-box comparison
+  with libjxl's output on files whose header was rewritten to switch single filters on and off (the edge-preserving
+  filter's distance scale, its passes for 2 iterations, the default of 2 iterations, chroma from luma before LF
+  smoothing), never by reading libjxl. DCT4X4 blocks (rare in libjxl's output) follow the transposed layout the AFV
+  corner's 4x4 DCT was shown to use; no test file contains one.
 - **Output.** RGBA at 8 bits like the other decoders; deeper samples are rounded half up. The ICC profile is read and
   not applied, as `png.decode` leaves `iCCP` alone.
 
