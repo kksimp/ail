@@ -1845,12 +1845,55 @@ fn Prefiller.halfw(self) bool
     knob := env.get("AIL_GPU_GEMM_HALF") else ""
     if knob == "" then self.dec.cfg.planes < 0 else knob == "1"
 
-fn Prefiller.gemm_pipe(mut self, bt int) gpu.Pipeline ! gpu.GpuError
+## Whether its activations' tile is half precision too: with the weights' tile in half precision and half-precision activations
+## (the precision of the activations the decode step multiplies), unless `AIL_GPU_GEMM_HALFX` is 0 (1 sets it with f32 ones).
+fn Prefiller.halfx(self) bool
+    knob := env.get("AIL_GPU_GEMM_HALFX") else ""
+    self.halfw() and (if knob == "" then self.dec.cfg.planes < 0 else knob == "1")
+
+## The float batched product's shape for `rows` rows of `cols` columns by `ntok` tokens in tiles of `bt` (std.gpu.55): rows a
+## tile, columns a step, and 1 where each SIMD group writes its own results. With a half-precision activations' tile and 32 or
+## more tokens a tile: 32 x 64 where tiles of 64 rows make fewer than 256 threadgroups (more threadgroups on the cores for
+## qkv, o and down), 128 x 32 from 512 (16 accumulators a SIMD group for gate and up, the head), else 64 x 64; otherwise
+## 64 x 32. `AIL_GPU_GEMM_ROWS` (32, 64, 128) and `AIL_GPU_GEMM_BK` (32, 64, 128) set them (the step made to fit 4 to 16
+## bytes a thread), `AIL_GPU_GEMM_SGOUT` 0 writes the results through the whole tile; ROWS 64, BK 32, SGOUT 0 and
+## `AIL_GPU_GEMM_HALFX` 0 are the product before ADR 1553.
+fn Prefiller.gemm_shape(self, rows int, cols int, ntok int, bt int) List[int]
+    n64 := (rows + 63) / 64 * ((ntok + bt - 1) / bt)
+    big := self.halfx() and bt >= 32
+    mut br := if not big then 64 elif n64 < 256 then 32 elif n64 >= 512 then 128 else 64
+    mut bk := if big and br != 128 then 64 else 32
+    kr := (env.get("AIL_GPU_GEMM_ROWS") else "0").to_int() else 0
+    if kr == 32 or kr == 64 or kr == 128
+        br = kr
+        bk = if big and br != 128 then 64 else 32
+    kk := (env.get("AIL_GPU_GEMM_BK") else "0").to_int() else 0
+    if kk == 32 or kk == 64 or kk == 128
+        bk = kk
+    if bt == 64 and br == 128
+        # at most 16 accumulators a SIMD group (std.gpu.55)
+        br = 64
+    bk = bk.max(32).max(1024 / br).min(4096 / br)
+    if cols % bk != 0
+        br = 64
+        bk = 32
+    sgout := if (env.get("AIL_GPU_GEMM_SGOUT") else "") == "0" then 0 else 1
+    [br, bk, sgout]
+
+fn Prefiller.gemm_pipe(mut self, bt int, sh List[int]) gpu.Pipeline ! gpu.GpuError
     halfw := self.halfw()
-    halfx := halfw and (env.get("AIL_GPU_GEMM_HALFX") else "") == "1"
-    key := "gemmf {bt} {halfw} {halfx}"
+    halfx := self.halfx()
+    key := "gemmf {bt} {halfw} {halfx} {sh}"
     if not self.pipes.contains(key)
-        self.pipes[key] = quant.gemm_f_pipeline(self.dec.dev, bt, halfw, halfx)?
+        self.pipes[key] = quant.gemm_f_pipeline_out(
+            self.dec.dev,
+            bt,
+            sh[0],
+            sh[1],
+            halfw,
+            halfx,
+            sh[2] == 1,
+        )?
     self.pipes[key]
 
 ## The float product of rows of `m` (`rows` of them, the slice `offs` binds) by `ntok` tokens of `x` into `out` (std.gpu.55): the
@@ -1930,8 +1973,9 @@ fn Prefiller.fprod(
             obase,
             offs,
         )
+    sh := self.gemm_shape(rows, m.cols, ntok, bt)
     quant.gemm_f_job_shape(
-        self.gemm_pipe(bt)?,
+        self.gemm_pipe(bt, sh)?,
         m.w,
         m.sc,
         m.bi,
@@ -1945,7 +1989,7 @@ fn Prefiller.fprod(
         c.sfmt,
         m.has_bias,
         bt,
-        64,
+        sh[0],
         ostride,
         obase,
         offs,

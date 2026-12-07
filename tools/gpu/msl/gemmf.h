@@ -6,11 +6,13 @@
 // read once for 32 tokens, where the integer product of the batch reads it once a token's digit and the fold then walks every
 // group again.
 //
-// Tile: a threadgroup of 128 threads (4 SIMD groups) makes `MF_BT` tokens (8, 16, 32 or 64) x 64 rows. With 32 or 64, SIMD group s
-// makes the tokens `MF_BT / 2 * (s % 2)` .. +`MF_BT / 2` of rows 32 * (s / 2) .. +32 (2 x 4 or 4 x 4 accumulators, each of the
-// 8 x 8 blocks it loads used 4 times); with 8, the 8 tokens of rows 16 * s .. +16 (1 x 2). A step takes 32 columns: the threads load the tile's activations and 8 bytes of weights each (16
-// weights of one group, as `group` is a multiple of 32) into threadgroup memory, then each SIMD group makes its products of
-// 8 x 8 matrices for each of the 4 slices of 8 columns. Tokens past `ntok` and rows past `rows` are zeros and are not written.
+// Tile: a threadgroup of 128 threads (4 SIMD groups) makes `MF_BT` tokens (8, 16, 32 or 64) x `MF_BR` rows (32, 64 or 128). With
+// 16 or more tokens, SIMD group s makes the tokens `MF_BT / 2 * (s % 2)` .. +`MF_BT / 2` of rows `MF_BR / 2 * (s / 2)` ..
+// +`MF_BR / 2` (with 32 x 64: 2 x 4 accumulators, with 32 x 128 or 64 x 64: 2 x 8 or 4 x 4, each loaded 8 x 8 block used more
+// often); with 8, the 8 tokens of rows `MF_BR / 4 * s` .. +`MF_BR / 4`. A step takes `MF_BK` columns: the threads load the tile's
+// activations and `MF_WB` bytes of weights each (4, 8 or 16, one vector load; at most 32 weights of one group, as `group` is a
+// multiple of 32) into threadgroup memory, then each SIMD group makes its products of 8 x 8 matrices for each slice of 8
+// columns. Tokens past `ntok` and rows past `rows` are zeros and are not written.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
@@ -24,8 +26,9 @@ using namespace metal;
 #else
 #define MF_NT 2
 #endif
-// rows a tile (`MF_BR`, 64 or 32) and columns a step (`MF_BK`, 32 or 128; `cols` a multiple of it): 64 x 32 by default, 32 x 128
-// for a few tokens (four times the columns between two barriers, each thread loading 16 bytes of weights a step)
+// rows a tile (`MF_BR`, 32, 64 or 128) and columns a step (`MF_BK`, 32, 64 or 128; `cols` a multiple of it), `MF_BR * MF_BK` 1024,
+// 2048 or 4096 (4, 8 or 16 bytes of weights a thread a step): 64 x 32 by default; 32 x 128 for a few tokens and 64 x 64 or
+// 32 x 64 for more (fewer barriers a column); 128 x 32 for many rows (more accumulators a SIMD group). The K formats take 64 x 32.
 #ifndef MF_BR
 #define MF_BR 64
 #endif
@@ -63,10 +66,26 @@ using namespace metal;
 #define MF_XT4 float4
 #define MF_XM simdgroup_float8x8
 #endif
-// threadgroup memory in floats: the tiles of a step, or after the last step the `MF_BT * MF_BR` results, whichever is larger
+#if MF_HALFW
+#define MF_WT4 half4
+#else
+#define MF_WT4 float4
+#endif
+// `MF_SGOUT` 1 (default): after the last step each SIMD group writes its results through 64 floats of its own, so the
+// threadgroup memory is only the tiles of a step; 0: through a tile of all `MF_BT * MF_BR` results (as before, for measuring)
+#ifndef MF_SGOUT
+#define MF_SGOUT 1
+#endif
+// threadgroup memory in floats: the tiles of a step, and after the last step 4 x 64 floats (`MF_SGOUT`) or the
+// `MF_BT * MF_BR` results, whichever is larger
 #define MF_XOFF ((MF_BT * MF_LD * sizeof(MF_XT) + 15) / 16 * 4)
 #define MF_TILES (MF_XOFF + (MF_BR * MF_LD * sizeof(MF_WT) + 3) / 4)
-#define MF_SMEM (MF_TILES > MF_BT * MF_BR ? MF_TILES : MF_BT * MF_BR)
+#if MF_SGOUT
+#define MF_OUTF 256
+#else
+#define MF_OUTF (MF_BT * MF_BR)
+#endif
+#define MF_SMEM (MF_TILES > MF_OUTF ? MF_TILES : MF_OUTF)
 #ifndef MF_NAME
 #define MF_NAME gemm_u4f
 #endif
@@ -146,7 +165,8 @@ kernel void MF_NAME(
     constant int &obase [[buffer(13)]],
     uint tg [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
     // the tiles of a step; after the last step, the results
     threadgroup float smem[MF_SMEM];
     threadgroup MF_XT *xs = (threadgroup MF_XT *)smem;
@@ -157,7 +177,7 @@ kernel void MF_NAME(
     int t0 = (int(tg) / nrt) * MF_BT;
     int groups = cols / group;
     int rb = cols / 2;
-    // this thread's loads: weights of row `lr`, bytes `lb ..` +8 of the step; activations as float4s `e`, `e + 128`, ...
+    // this thread's loads: weights of row `lr`, bytes `lb ..` +`MF_WB` of the step; activations as float4s `e`, `e + 128`, ...
     int lr = int(tid) / MF_TPR;
     int lb = (int(tid) % MF_TPR) * MF_WB;
     bool row_in = r0 + lr < rows;
@@ -180,8 +200,21 @@ kernel void MF_NAME(
             u[q] = e < MF_BT * MF_BK / 4 && t < ntok ? *(device const float4 *)(x + ulong(t) * ulong(cols) + ulong(k0 + e % (MF_BK / 4) * 4)) : float4(0.0f);
         }
 #if MF_FMT == 0
+        // this thread's `MF_WB` bytes of weights, one load
         uint wv[MF_WB / 4];
-        for (int k = 0; k < MF_WB / 4; k++) wv[k] = ((device const uint *)(wp + k0 / 2))[k];
+#if MF_WB == 16
+        uint4 wl = *(device const uint4 *)(wp + k0 / 2);
+        wv[0] = wl.x;
+        wv[1] = wl.y;
+        wv[2] = wl.z;
+        wv[3] = wl.w;
+#elif MF_WB == 8
+        uint2 wl = *(device const uint2 *)(wp + k0 / 2);
+        wv[0] = wl.x;
+        wv[1] = wl.y;
+#else
+        wv[0] = *(device const uint *)(wp + k0 / 2);
+#endif
         int g = (k0 + 2 * lb) / group;
         float s = row_in ? mf_scale(sc[row * groups + g], sfmt) : 0.0f;
         float b = row_in ? mf_scale(bi[row * groups + g], sfmt) : 0.0f;
@@ -200,13 +233,14 @@ kernel void MF_NAME(
 #if MF_FMT != 0
         for (int e = 0; e < 16; e++) wr[e] = MF_WT(kv[e]);
 #else
+        // byte j of a word holds the columns 2j (low nibble) and 2j + 1 (high): 8 weights a word, as two 4-vectors
+        threadgroup MF_WT4 *wr4 = (threadgroup MF_WT4 *)wr;
         for (int k = 0; k < MF_WB / 4; k++) {
-            uint wd = wv[k];
-            for (int j = 0; j < 4; j++) {
-                uint byte = (wd >> (8 * j)) & 0xFFu;
-                wr[8 * k + 2 * j] = MF_WT(fma(s, float(byte & 15u), b));
-                wr[8 * k + 2 * j + 1] = MF_WT(fma(s, float(byte >> 4), b));
-            }
+            uchar4 by = as_type<uchar4>(wv[k]);
+            float4 lo = float4(by & uchar4(15));
+            float4 hi = float4(by >> uchar4(4));
+            wr4[2 * k] = MF_WT4(fma(float4(s), float4(lo.x, hi.x, lo.y, hi.y), float4(b)));
+            wr4[2 * k + 1] = MF_WT4(fma(float4(s), float4(lo.z, hi.z, lo.w, hi.w), float4(b)));
         }
 #endif
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -220,6 +254,24 @@ kernel void MF_NAME(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#if MF_SGOUT
+    // each 8 x 8 block through this SIMD group's 64 floats: lane l writes elements 2l and 2l + 1 (token 2l / 8, row 2l % 8 ..)
+    threadgroup float *cg = cs + 64 * int(sg);
+    for (int i = 0; i < MF_SGT; i++) {
+        for (int j = 0; j < MF_SGR; j++) {
+            simdgroup_store(acc[i][j], cg, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (int q = 0; q < 2; q++) {
+                int e = int(lane) * 2 + q;
+                int t = t0 + st + 8 * i + e / 8;
+                int r = r0 + sr + 8 * j + e % 8;
+                if (t < ntok && r < rows)
+                    out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cg[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+#else
     for (int i = 0; i < MF_SGT; i++)
         for (int j = 0; j < MF_SGR; j++) simdgroup_store(acc[i][j], cs + (st + 8 * i) * MF_BR + sr + 8 * j, MF_BR);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -229,6 +281,7 @@ kernel void MF_NAME(
         if (t < ntok && r < rows)
             out[ulong(t) * ulong(ostride) + ulong(obase + r)] = cs[e] + (hasb != 0 ? bias[obase + r] : 0.0f);
     }
+#endif
 }
 
 // The product of small batches (std.gpu.55): the same matrix by `MT_NT` tokens (1 to 8, one pipeline each), in the shape of the

@@ -1,5 +1,6 @@
 ## std.gpu.55: the float batched product of prefill (`quant.gemm_f_pipeline`, `quant.gemm_f_job`) against the product of the
-## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
+## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, tiles of 32, 64 and 128 rows by steps of 32, 64 and 128
+## columns, batches that do not fill a tile, rows that do not fill one,
 ## groups of 32 and 64, a bias, the small-batch products of 1 to 8 tokens (`gemv_t`, and `gemv_st` with a residual), the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
 ## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
 ## where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
@@ -43,6 +44,24 @@ fn main() ! gpu.GpuError
     if not dev.msl_simd()
         print("gpu gemmf ok")
         return
+    # std.gpu.55: the shapes of `gemm_f_pipeline_out` (tokens, rows, columns a step, precision 0 f32, 1 half weights, 2 half
+    # weights and activations; 1 where each SIMD group writes its own results), each pipeline made once
+    cases := [
+        [32, 32, 64, 2, 1],
+        [32, 64, 64, 2, 1],
+        [32, 128, 32, 2, 1],
+        [64, 32, 64, 2, 1],
+        [64, 64, 64, 2, 1],
+        [16, 32, 32, 2, 1],
+        [8, 128, 32, 2, 1],
+        [32, 128, 32, 0, 1],
+        [32, 32, 64, 0, 0],
+        [64, 64, 32, 1, 0],
+    ]
+    mut pipes := List[gpu.Pipeline]()
+    for cs in cases
+        hw := cs[3] >= 1
+        pipes.push(quant.gemm_f_pipeline_out(dev, cs[0], cs[1], cs[2], hw, cs[3] == 2, cs[4] == 1)?)
     for shape in SHAPES
         rows := shape[0]
         cols := shape[1]
@@ -146,6 +165,37 @@ fn main() ! gpu.GpuError
                     assert(
                         ok,
                         "std.gpu.55: shape {shape} 32 x 128 tile {bt} half {halfw} element {i}",
+                    )
+        for ci in 0..cases.len()
+            cs := cases[ci]
+            if cols % cs[2] == 0
+                rel := if cs[3] == 2 then 0.002 elif cs[3] == 1 then 0.001 else 0.00001
+                dev.run_all([quant.gemm_f_job_shape(
+                    pipes[ci],
+                    w,
+                    sc,
+                    bi,
+                    x,
+                    bias,
+                    out,
+                    rows,
+                    cols,
+                    ntok,
+                    group,
+                    0,
+                    true,
+                    cs[0],
+                    cs[1],
+                    rows,
+                    0,
+                    [],
+                )])?
+                gc := out.read_f32(ntok * rows)
+                for i in 0..ntok * rows
+                    ok := (gc[i] - want[i]).abs() <= rel * mag[i] + 0.000001
+                    assert(
+                        ok,
+                        "std.gpu.55: shape {shape} case {cs} element {i}: {gc[i]}, want {want[i]}",
                     )
         # std.gpu.55: the small-batch product, the first 1 to 8 tokens, 1, 2 and 4 rows a SIMD group
         n8 := ntok.min(8)
