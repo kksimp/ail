@@ -52,7 +52,7 @@ every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl w
 grey with alpha, 16-bit, palettes, several groups, a container file and an animation. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
-parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), 4x and 8x upsampling (and 2x with custom weights or extra channels), chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, an ICC profile or a
+parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, an ICC profile or a
 custom opsin matrix on an XYB image, a shown
 lossy modular frame, patches with extra channels or with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame, floating-point samples, blend modes other than
@@ -61,7 +61,8 @@ replace, add and blend, and a delta palette entry with a negative index or the s
 **std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K) decode. That covers the LF image and the block layout, quant field,
 sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block context map, coefficient orders with
 their permutations, the 27 transforms (DCT from 2x2 to 256x256, identity, the AFV corner transforms), dequantization
-with the default tables, chroma from luma, Gaborish, the edge-preserving filter at 1 to 3 passes, 2x upsampling,
+with the default tables, chroma from luma, Gaborish, the edge-preserving filter at 1 to 3 passes, 2x, 4x and 8x upsampling
+(K.2: the default or the header's weights, with extra channels and on modular frames),
 patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. The linear sRGB this
 gives is converted to the image's colour encoding: its primaries (sRGB, Display P3, Rec.2020 or custom) and white point
 (D65, DCI, E or custom) through XYZ with a Bradford adaptation from D65, then its transfer (sRGB, linear, BT.709,

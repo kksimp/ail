@@ -39,6 +39,11 @@ patches, splines, noise and the XYB colour space.
   options, so `tools/jxl/libjxl_enc.py` calls libjxl's documented encoder API through ctypes to write those test files
   (`tools/jxl/progressive_fixtures.py`); the library stays the oracle. That an LF frame's B is taken relative to Y
   before chroma from luma, and that mode-6 dequant bands scale the first band by 64, were settled against its decode.
+- **4x and 8x upsampling (2026-12-07).** The public description gives the 2x weights but not the 55 and 210 default
+  weights of 4x and 8x. They were measured black-box: 16-bit frames coded at 1/4 and 1/8 size were decoded by libjxl
+  and the weights fitted to its output by least squares, which recovers the known 2x weights and fits 4x and 8x to
+  about 1e-6, far below one level at 16 bits. Weights given in the header are read and used. Files with the default
+  and custom weights, alpha and a modular frame (`tools/jxl/ups_fixtures.py`) decode within 1 level of libjxl.
 - **Lossy output is compared within 1 level.** libjxl reconstructs in 32-bit floats with its own rounding; this decoder
   uses 64-bit floats. `tools/jxl/lossy_fixtures.py` stores libjxl's decode of each lossy test file as a lossless JPEG
   XL beside it (decoded by the modular path, itself pixel-exact against libjxl), and the test requires every sample
