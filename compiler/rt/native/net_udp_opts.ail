@@ -36,12 +36,8 @@ fn nudp_adopt(addr0 str, fd int, at str) int
     sa := alloc_z(112, KIND_BYTES, 1)
     lenp := alloc_raw(8, KIND_BYTES)
     store64(lenp, 112)
-    if net_sys_sockname(
-        fd,
-        sa,
-        lenp,
-        false,
-    ) < 0 or load8(sa + (if target() == 2 then 1 else 0)) != 2
+    named := net_sys_sockname(fd, sa, lenp, false) >= 0
+    if not named or load8(sa + (if target() == 2 then 1 else 0)) != 2
         return net_fail(what, "bad_request", "descriptor {fd} isn't an IPv4 UDP socket", at)
     # Non-blocking, as the runtime's own sockets are: F_SETFL with O_NONBLOCK.
     syscall(os_pick(72, 25, 92), fd, 4, if target() == 2 then 4 else 2048, 0, 0, 0)
