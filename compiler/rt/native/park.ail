@@ -131,6 +131,8 @@ fn park_run(p int, idx int, rec int) bool
     if w == 0
         dispatch(load64(rec + T_ID), rec)
         return true
+    # The worker's last context and task are overwritten (ADR 1541).
+    store_wb_words(w + PW_CTX, PW_REC / 8 + 1)
     r := ctx_save(w + PW_CTX)
     if r != 0
         return r == 1
@@ -147,7 +149,7 @@ fn park_block() int
 fn park_body(rec int)
     dispatch(load64(rec + T_ID), rec)
     w := park_block() + PW_SZ * worker_index()
-    store64(w + PW_REC, 0)
+    store_wb_put(w + PW_REC, 0)
     ctx_jump(w + PW_CTX, 1)
 
 ## `time.sleep(ms)` in a task (conc.task.12): park until the time is up and return true,
@@ -351,7 +353,7 @@ fn park_now(w int, due int, a int, v int, pf int, nfd int) bool
         store64(buf + PB_STATE, PS_SLEEP)
         park_insert(w, buf)
     store64(p + P_CUR + 8 * k, 0)
-    store64(w + PW_REC, 0)
+    store_wb_put(w + PW_REC, 0)
     ctx_jump(w + PW_CTX, 2)
     true
 
@@ -407,6 +409,11 @@ fn park_due(p int, idx int) int
     buf := park_take(w)
     if buf == 0
         return 0
+    # The task's stack comes back from `buf`, which has left the worker's
+    # lists, and the worker's context and task are overwritten: the barrier
+    # for all of them, so a running mark reads the saved stack (ADR 1541).
+    store_wb_word(buf)
+    store_wb_words(w + PW_CTX, PW_REC / 8 + 1)
     rec := load64(buf + PB_REC)
     store64(buf + PB_STATE, PS_RUN)
     store64(p + P_CUR + 8 * idx, rec)
@@ -691,7 +698,7 @@ fn park_tags_grow(w int)
     for i in n..nn
         next := if i + 1 < nn then i + 2 else load64(w + PW_FREE)
         store64(t + 8 * i, next * 2 + 1)
-    store64(w + PW_TAGS, t)
+    store_wb_put(w + PW_TAGS, t)
     store64(w + PW_NTAGS, nn)
     store64(w + PW_FREE, n + 1)
 
@@ -707,6 +714,6 @@ fn park_fd_mark(w int, fd int, v int)
         b := alloc(nn, KIND_BYTES)
         if n > 0
             copy_bytes(b, load64(w + PW_FDS), n)
-        store64(w + PW_FDS, b)
+        store_wb_put(w + PW_FDS, b)
         store64(w + PW_NFDS, nn)
     store8(load64(w + PW_FDS) + fd, v)

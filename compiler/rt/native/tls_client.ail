@@ -91,7 +91,7 @@ fn tc_hex(v int, digits int) str
 ## Fail with `msg`: kind 0 is a protocol failure, 1 a certificate failure, 2
 ## (a server's) a client that didn't speak TLS at all.
 fn tc_err(st int, kind int, msg str) int
-    store64(st + TS_MSG, str_addr(msg))
+    store_wb_put(st + TS_MSG, str_addr(msg))
     TC_ERR - kind
 
 ## Who is at the other end of the connection, for messages.
@@ -249,7 +249,7 @@ fn tc_set_keys(st int, read bool, secret int)
     if suite != 4867
         ak := alloc_raw(AK_SIZE, KIND_BYTES)
         aes_setup(ak, key, klen)
-        store64(st + (if read then TS_RAK else TS_WAK), ak)
+        store_wb_put(st + (if read then TS_RAK else TS_WAK), ak)
     store64(st + (if read then TS_RSEQ else TS_WSEQ), 0)
     store64(st + (if read then TS_RON else TS_WON), 1)
 
@@ -316,14 +316,14 @@ fn tc_read_record(o int) int
     if not protected
         if ty == 23
             return tc_err(st, 0, "{tc_peer(st)} sent encrypted data before the keys were agreed")
-        store64(st + TS_PLAIN, rec)
+        store_wb_put(st + TS_PLAIN, rec)
         store64(st + TS_PLEN, len)
         return 0
     if v12
         # A TLS 1.2 record of the server (tls_server12.ail, std.net.99).
         return ts12_open_record(st, ty, rec, len)
     if ty == 20
-        store64(st + TS_PLAIN, rec)
+        store_wb_put(st + TS_PLAIN, rec)
         store64(st + TS_PLEN, len)
         return 0
     if ty != 23
@@ -351,7 +351,7 @@ fn tc_read_record(o int) int
     if end - 1 > 16384
         return tc_err(st, 0, "{tc_peer(st)} sent an oversized record (record_overflow)")
     store64(st + TS_TYPE, load8(pbuf + end - 1))
-    store64(st + TS_PLAIN, pbuf)
+    store_wb_put(st + TS_PLAIN, pbuf)
     store64(st + TS_PLEN, end - 1)
     0
 
@@ -805,7 +805,7 @@ fn tc_server_hello(st int, p int, n int, sid int, share int, ck int) int
                 cn := dl - 2
                 cb := alloc_raw(cn + 8, KIND_BYTES)
                 copy_bytes(cb, p + off + 2, cn)
-                store64(ck, cb)
+                store_wb_put(ck, cb)
                 store64(ck + 8, cn)
             elif ty == 41 and not retry and load64(ck + 32) == 1
                 if dl != 2 or tc_r16(p + off) != 0
@@ -954,7 +954,7 @@ fn tc_connect_full(o int, host str, alpn int, copt int) int
     st := obj_new(TS_BYTES, 4)
     for i in 0..TS_BYTES / 8
         store64(st + 8 * i, 0)
-    store64(o + NET_TLS, st)
+    store_wb_put(o + NET_TLS, st)
     store64(st + TS_ALPNO, alpn)
     store64(st + TS_COPT, copt)
     store64(st + TS_REC, alloc_raw(TC_REC_MAX + 32, KIND_BYTES))
@@ -1537,14 +1537,14 @@ fn tr_put(key str, suite int, age_add int, life_ms int, ticket int, tn int, psk 
         tr_forget(p, 0)
     n := load64(p + 8)
     e := p + 16 + 64 * n
-    store64(e + TR_KEY, str_addr(key))
+    store_wb_put(e + TR_KEY, str_addr(key))
     store64(e + TR_SUITE, suite)
     store64(e + TR_AGE, age_add)
     store64(e + TR_EXP, now + life_ms)
     store64(e + TR_ISS, now)
-    store64(e + TR_TICKET, ticket)
+    store_wb_put(e + TR_TICKET, ticket)
     store64(e + TR_TLEN, tn)
-    store64(e + TR_PSK, psk)
+    store_wb_put(e + TR_PSK, psk)
     store64(p + 8, n + 1)
     unlock(p)
 
