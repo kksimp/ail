@@ -5546,8 +5546,9 @@ Q8_0 `d * q`, `d` and `dmin` the half-precision numbers of the block read as `f3
 order and rounding of std.tensor.7, so the result is the same on every target. The call traps (naming the sizes) for another
 `kind`, a negative `m`, an `x` that is not 2-D, a `k` that is not a multiple of the block size, or a `w` whose length is not
 exactly `m * (k / block) * block bytes`. It runs on the calling thread; split the rows of `w` to use several. Rows are
-dequantised one at a time into a `k`-element buffer, so no copy of all the weights is made. It differs from `rows_q4_k` and
-its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498)*
+dequantised a few at a time (vector kernels on x86-64 and ARM64) into a buffer of at most `16 k` elements, so no copy of
+all the weights is made; with 8 or fewer columns 16 rows share each vector of sums. It differs from `rows_q4_k` and
+its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498, ADR 1547)*
 
 ```ail rules=std.tensor.28
 fn main()

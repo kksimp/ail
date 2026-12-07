@@ -1,0 +1,219 @@
+## The dequantising kernels of `w.matmul_q(kind, m, x)` (std.tensor.28, ADR 1498): `rt.vec_dq4k`, `rt.vec_dq6k` and
+## `rt.vec_dq80` of compiler/rt/native/tensor_q.ail, whose AIL bodies are their definitions and the reference of the
+## bit-for-bit test (tests/native/run/tensor_matmul_q_wide.ail). Each turns `nb` blocks at rdi into `f32` weights at
+## rsi, eight a time: the digits are widened to doublewords (`vpmovzxbd`, `vpmovsxbd`), shifted and masked in the
+## lanes, converted exactly (`vcvtdq2ps`) and scaled with one rounded `vmulps` (and, for Q4_K, one `vsubps`), the
+## operations and order of the definition. A block's scales (Q4_K: `d * sc` and `dmin * mn`; Q6_K: `d * scale`) are
+## made eight at a time the same way and kept on the stack, from where `vbroadcastss` spreads one to every lane.
+## rdi = b, rsi = out, rdx = nb. Uses rax, rcx, r8, r9, ymm0 to ymm7, ymm14 and ymm15 (not preserved, native-abi.md §1).
+use codegen
+
+## The kernels this file assembles.
+pub fn is_dq_kernel(name str) bool
+    name == "rt.vec_dq4k" or name == "rt.vec_dq6k" or name == "rt.vec_dq80" or name == "rt.vec_tr16"
+
+pub fn gen_dq_kernel(mut a Asm, name str)
+    if name == "rt.vec_tr16"
+        gen_tr16_kernel(mut a)
+        return
+    a.alu_ri("sub", RSP, 136)
+    top := a.label()
+    done := a.label()
+    a.bind(top)
+    a.alu_ri("cmp", RDX, 0)
+    a.jcc(CC_LE, done)
+    if name == "rt.vec_dq4k"
+        dq4k_block(mut a)
+        a.alu_ri("add", RDI, 144)
+        a.alu_ri("add", RSI, 1024)
+    elif name == "rt.vec_dq6k"
+        dq6k_block(mut a)
+        a.alu_ri("add", RDI, 210)
+        a.alu_ri("add", RSI, 1024)
+    else
+        dq80_block(mut a)
+        a.alu_ri("add", RDI, 34)
+        a.alu_ri("add", RSI, 128)
+    a.alu_ri("sub", RDX, 1)
+    a.jmp(top)
+    a.bind(done)
+    a.alu_ri("add", RSP, 136)
+    a.vzeroupper()
+    a.ret()
+
+## `vcvtdq2ps ymm, ymm`: eight doublewords to singles, exactly for these small numbers.
+fn Asm.dq_cvt(mut self, dst int, src int)
+    self.vex256_rr(0, 1, 91, dst, 0, src)
+
+## ymm `dst` = eight copies of the doubleword `v`.
+fn dq_splat(mut a Asm, dst int, v int)
+    a.mov_ri(RAX, v)
+    a.vmovd_xr(dst, RAX)
+    a.vpbroadcastd_r(1, dst, dst)
+
+## ymm `dst` = the half-precision number at `m` as a single in every lane (`vcvtph2ps` reads 8 bytes, all in the block).
+fn dq_half(mut a Asm, dst int, m Mem)
+    a.vcvtph2ps_rm(dst, m)
+    a.vbroadcastss(dst, dst)
+
+## One Q8_0 block: `d * q` for the 32 signed digits at +2.
+fn dq80_block(mut a Asm)
+    dq_half(mut a, 0, at(RDI, 0))
+    for g in 0..4
+        a.vpmovsxbd_m(1, 1 + g, at(RDI, 2 + 8 * g))
+        a.dq_cvt(1 + g, 1 + g)
+        a.vps256_rrr("fmul", 1 + g, 1 + g, 0)
+        a.vmovups_mr(at(RSI, 32 * g), 1 + g)
+
+## One Q4_K block. The eight 6-bit scales go to [rsp] and the mins to [rsp + 32] as doublewords (`mq_scale_min`),
+## then `d * sc` to [rsp + 64] and `dmin * mn` to [rsp + 96]. Chunk `c` of 32 bytes at +16 gives weights
+## `64 c + l` (low nibbles, sub-block 2c) and `64 c + 32 + l` (high, sub-block 2c + 1).
+fn dq4k_block(mut a Asm)
+    for j in 0..8
+        if j < 4
+            a.movzx8_rm(RAX, at(RDI, 4 + j))
+            a.alu_ri("and", RAX, 63)
+            a.mov32_mr(at(RSP, 4 * j), RAX)
+            a.movzx8_rm(RAX, at(RDI, 8 + j))
+            a.alu_ri("and", RAX, 63)
+            a.mov32_mr(at(RSP, 32 + 4 * j), RAX)
+        else
+            a.movzx8_rm(RAX, at(RDI, 8 + j))
+            a.mov_rr(RCX, RAX)
+            a.alu_ri("and", RAX, 15)
+            a.shift_ri("shr", RCX, 4)
+            a.movzx8_rm(R8, at(RDI, j))
+            a.shift_ri("shr", R8, 6)
+            a.shift_ri("shl", R8, 4)
+            a.alu_rr("or", RAX, R8)
+            a.mov32_mr(at(RSP, 4 * j), RAX)
+            a.movzx8_rm(R9, at(RDI, 4 + j))
+            a.shift_ri("shr", R9, 6)
+            a.shift_ri("shl", R9, 4)
+            a.alu_rr("or", RCX, R9)
+            a.mov32_mr(at(RSP, 32 + 4 * j), RCX)
+    dq_half(mut a, 0, at(RDI, 0))
+    dq_half(mut a, 1, at(RDI, 2))
+    a.vex256_rm(0, 1, 91, 2, 0, at(RSP, 0))
+    a.vex256_rm(0, 1, 91, 3, 0, at(RSP, 32))
+    a.vps256_rrr("fmul", 2, 2, 0)
+    a.vps256_rrr("fmul", 3, 3, 1)
+    a.vmovups_mr(at(RSP, 64), 2)
+    a.vmovups_mr(at(RSP, 96), 3)
+    dq_splat(mut a, 14, 15)
+    for c in 0..4
+        a.vbroadcastss_rm(0, at(RSP, 64 + 8 * c))
+        a.vbroadcastss_rm(1, at(RSP, 96 + 8 * c))
+        a.vbroadcastss_rm(2, at(RSP, 68 + 8 * c))
+        a.vbroadcastss_rm(3, at(RSP, 100 + 8 * c))
+        for g in 0..4
+            a.vpmovzxbd_m(1, 4, at(RDI, 16 + 32 * c + 8 * g))
+            a.vpsrld_i(1, 5, 4, 4)
+            a.vpand(1, 4, 4, 14)
+            a.dq_cvt(4, 4)
+            a.dq_cvt(5, 5)
+            a.vps256_rrr("fmul", 4, 4, 0)
+            a.vps256_rrr("fmul", 5, 5, 2)
+            a.vps256_rrr("fsub", 4, 4, 1)
+            a.vps256_rrr("fsub", 5, 5, 3)
+            a.vmovups_mr(at(RSI, 4 * (64 * c + 8 * g)), 4)
+            a.vmovups_mr(at(RSI, 4 * (64 * c + 32 + 8 * g)), 5)
+
+## One Q6_K block: the 16 signed scales times `d` go to [rsp] as singles; half `h` gives weights `128 h + l + 32 q`
+## (quarter `q`) from the low digits at `64 h` and `64 h + 32`, the high pairs at `128 + 32 h`, minus 32.
+fn dq6k_block(mut a Asm)
+    dq_half(mut a, 0, at(RDI, 208))
+    a.vpmovsxbd_m(1, 1, at(RDI, 192))
+    a.vpmovsxbd_m(1, 2, at(RDI, 200))
+    a.dq_cvt(1, 1)
+    a.dq_cvt(2, 2)
+    a.vps256_rrr("fmul", 1, 1, 0)
+    a.vps256_rrr("fmul", 2, 2, 0)
+    a.vmovups_mr(at(RSP, 0), 1)
+    a.vmovups_mr(at(RSP, 32), 2)
+    dq_splat(mut a, 14, 15)
+    dq_splat(mut a, 15, 48)
+    dq_splat(mut a, 7, 32)
+    for h in 0..2
+        for l in [0, 8, 16, 24]
+            g := l / 16
+            a.vpmovzxbd_m(1, 0, at(RDI, 64 * h + l))
+            a.vpmovzxbd_m(1, 1, at(RDI, 64 * h + 32 + l))
+            a.vpmovzxbd_m(1, 2, at(RDI, 128 + 32 * h + l))
+            for q in 0..4
+                # Low digits: A & 15, B & 15, A >> 4, B >> 4.
+                src := if q % 2 == 0 then 0 else 1
+                if q < 2
+                    a.vpand(1, 3, src, 14)
+                else
+                    a.vpsrld_i(1, 3, src, 4)
+                # High pair at bits 2q of H, moved to bits 4 and 5.
+                if q == 0
+                    a.vpslld_i(1, 4, 2, 4)
+                elif q == 1
+                    a.vpslld_i(1, 4, 2, 2)
+                elif q == 3
+                    a.vpsrld_i(1, 4, 2, 2)
+                a.vpand(1, 4, if q == 2 then 2 else 4, 15)
+                a.vpor(1, 3, 3, 4)
+                a.vpsubd(1, 3, 3, 7)
+                a.dq_cvt(3, 3)
+                a.vbroadcastss_rm(5, at(RSP, 4 * (8 * h + g + 2 * q)))
+                a.vps256_rrr("fmul", 3, 3, 5)
+                a.vmovups_mr(at(RSI, 4 * (128 * h + l + 32 * q)), 3)
+
+## `rt.vec_tr16(dst, src, k)`: 16 rows of `k` singles (row `r` at rsi + 4 k r) to the `k` by 16 matrix at rdi. Per eight
+## rows and eight columns, ymm `i` (0 to 3) holds four columns of row `i` in its low half and of row `i + 4` in its high
+## half; `vunpcklps`, `vunpckhps` and `vshufps` transpose the four by four in each half, giving four columns of eight
+## rows each. rdi = dst, rsi = src, rdx = k (a multiple of 8).
+fn gen_tr16_kernel(mut a Asm)
+    a.mov_rr(RAX, RDX)
+    a.shift_ri("shl", RAX, 2)
+    a.lea(R10, at_index(RAX, RAX, 2, 0))
+    for rb in [0, 8]
+        top := a.label()
+        done := a.label()
+        a.mov_rr(R8, RSI)
+        if rb == 8
+            a.lea(R8, at_index(R8, RAX, 8, 0))
+        a.lea(R9, at_index(R8, RAX, 4, 0))
+        a.mov_rr(R11, RDX)
+        a.mov_rr(RCX, RDI)
+        a.bind(top)
+        a.alu_ri("cmp", R11, 0)
+        a.jcc(CC_LE, done)
+        for h in 0..2
+            for i in 0..4
+                a.vmovups_rm128(i, tr_row(R8, i, 16 * h))
+                a.vinserti128_m(i, i, tr_row(R9, i, 16 * h), 1)
+            a.vex256_rr(0, 1, 20, 4, 0, 1)
+            a.vex256_rr(0, 1, 21, 5, 0, 1)
+            a.vex256_rr(0, 1, 20, 6, 2, 3)
+            a.vex256_rr(0, 1, 21, 7, 2, 3)
+            tr_shuf(mut a, 0, 4, 6, 68)
+            tr_shuf(mut a, 1, 4, 6, 238)
+            tr_shuf(mut a, 2, 5, 7, 68)
+            tr_shuf(mut a, 3, 5, 7, 238)
+            for j in 0..4
+                a.vmovups_mr(at(RCX, 64 * (4 * h + j) + 4 * rb), j)
+        a.alu_ri("add", R8, 32)
+        a.alu_ri("add", R9, 32)
+        a.alu_ri("add", RCX, 512)
+        a.alu_ri("sub", R11, 8)
+        a.jmp(top)
+        a.bind(done)
+    a.vzeroupper()
+    a.ret()
+
+## Row `i` (0 to 3) of four from `base`, rows 4 k bytes (rax) apart; r10 = 3 rax.
+fn tr_row(base int, i int, disp int) Mem
+    if i == 0
+        return at(base, disp)
+    if i == 3
+        return at_index(base, R10, 1, disp)
+    at_index(base, RAX, i, disp)
+
+## `vshufps ymm d, a, b, imm`.
+fn tr_shuf(mut a Asm, d int, x int, y int, imm int)
+    a.vex256_rr(0, 1, 198, d, x, y)
+    a.byte(imm)

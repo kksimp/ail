@@ -1,0 +1,199 @@
+## The dequantising kernels of `w.matmul_q(kind, m, x)` (std.tensor.28, ADR 1498): `rt.vec_dq4k`, `rt.vec_dq6k` and
+## `rt.vec_dq80` of compiler/rt/native/tensor_q.ail, the ARM64 forms of compiler/x64/kernels_dq.ail (their AIL bodies
+## are the definitions and the reference of the bit-for-bit test, tests/native/run/tensor_matmul_q_wide.ail). Each
+## turns `nb` blocks at x0 into `f32` weights at x1, sixteen digits a time: masked and shifted in byte lanes, widened
+## to words (`ushll`, `sshll`), converted exactly (`scvtf`) and scaled with one rounded `fmul` (and, for Q4_K, one
+## `fsub`), the operations and order of the definition. A block's scales (Q4_K: `d * sc` and `dmin * mn` from the
+## 6-bit fields in general registers; Q6_K: `d * scale`) are made the same way and spread over the lanes (`dup`).
+## x0 = b, x1 = out, x2 = nb. Uses x9 to x12 and v0 to v7, v16 to v31 (not preserved, native-abi.md §1). No stack.
+use codegen
+
+## The kernels this file assembles.
+pub fn is_dq_kernel(name str) bool
+    name == "rt.vec_dq4k" or name == "rt.vec_dq6k" or name == "rt.vec_dq80" or name == "rt.vec_tr16"
+
+pub fn gen_dq_kernel(mut a Asm, name str)
+    if name == "rt.vec_tr16"
+        gen_tr16_kernel(mut a)
+        return
+    top := a.label()
+    done := a.label()
+    a.bind(top)
+    a.cbz(2, done)
+    if name == "rt.vec_dq4k"
+        dq4k_block(mut a)
+        a.alu_ri("add", 0, 0, 144)
+        a.alu_ri("add", 1, 1, 1024)
+    elif name == "rt.vec_dq6k"
+        dq6k_block(mut a)
+        a.alu_ri("add", 0, 0, 210)
+        a.alu_ri("add", 1, 1, 1024)
+    else
+        dq80_block(mut a)
+        a.alu_ri("add", 0, 0, 34)
+        a.alu_ri("add", 1, 1, 128)
+    a.alu_ri("sub", 2, 2, 1)
+    a.b(top)
+    a.bind(done)
+    a.ret()
+
+## v`d` = the half-precision number at x0 + `off` as a single in every lane: its bits in every word, `fcvtl` of the low
+## four halfwords (the number, 0, the number, 0), word 0 spread.
+fn dq_half(mut a Asm, d int, off int)
+    a.ldrh_off(9, 0, off / 2)
+    a.vdup4w(d, 9)
+    a.vcvtl_h(d, d)
+    a.vdup4_lane(d, d, 0)
+
+## The sixteen bytes of v`s` as four vectors of words v`d` to v`d + 3`: signed (`sshll`) or not (`ushll`).
+fn dq_widen(mut a Asm, d int, s int, signed bool)
+    if signed
+        a.vsshll(d, s)
+        a.vsshll_hi(d + 2, s)
+        a.vsxtl4s_hi(d + 1, d)
+        a.vsxtl4s(d, d)
+        a.vsxtl4s_hi(d + 3, d + 2)
+        a.vsxtl4s(d + 2, d + 2)
+    else
+        a.vushll(d, s)
+        a.vushll_hi(d + 2, s)
+        a.vushll4s_hi(d + 1, d)
+        a.vushll4s(d, d)
+        a.vushll4s_hi(d + 3, d + 2)
+        a.vushll4s(d + 2, d + 2)
+    for i in 0..4
+        a.vscvtf4s(d + i, d + i)
+
+## One Q8_0 block: `d * q` for the 32 signed digits at +2.
+fn dq80_block(mut a Asm)
+    dq_half(mut a, 0, 0)
+    a.alu_ri("add", 10, 0, 2)
+    a.ldr_q(16, 10, 0)
+    a.ldr_q(17, 10, 16)
+    dq_widen(mut a, 20, 16, true)
+    dq_widen(mut a, 24, 17, true)
+    for i in 0..8
+        a.vop4("fmul", 20 + i, 20 + i, 0)
+        a.str_q(20 + i, 1, 16 * i)
+
+## v`d` = the 6-bit field in x`r` as a single times v`s`, in every lane.
+fn dq_scale(mut a Asm, d int, r int, s int)
+    a.vdup4w(d, r)
+    a.vscvtf4s(d, d)
+    a.vop4("fmul", d, d, s)
+
+## One Q4_K block: `d` in v0, `dmin` in v1; sub-block `j`'s `d * sc` in v2 and `dmin * mn` in v3 (the fields of
+## `mq_scale_min` in x9 and x10). Chunk `c` of 32 bytes at +16 gives weights `64 c + l` (low nibbles, sub-block
+## 2c) and `64 c + 32 + l` (high, sub-block 2c + 1).
+fn dq4k_block(mut a Asm)
+    dq_half(mut a, 0, 0)
+    dq_half(mut a, 1, 2)
+    a.vmovi_0f(7)
+    for j in 0..8
+        if j < 4
+            a.ldrb_off(9, 0, 4 + j)
+            a.logic_ri("and", 9, 9, 63)
+            a.ldrb_off(10, 0, 8 + j)
+            a.logic_ri("and", 10, 10, 63)
+        else
+            a.ldrb_off(9, 0, 8 + j)
+            a.shift_ri("lsr", 10, 9, 4)
+            a.logic_ri("and", 9, 9, 15)
+            a.ldrb_off(11, 0, j)
+            a.shift_ri("lsr", 11, 11, 6)
+            a.shift_ri("lsl", 11, 11, 4)
+            a.alu_rr("orr", 9, 9, 11)
+            a.ldrb_off(12, 0, 4 + j)
+            a.shift_ri("lsr", 12, 12, 6)
+            a.shift_ri("lsl", 12, 12, 4)
+            a.alu_rr("orr", 10, 10, 12)
+        dq_scale(mut a, 2, 9, 0)
+        dq_scale(mut a, 3, 10, 1)
+        c := j / 2
+        for half in 0..2
+            a.ldr_q(16, 0, 16 + 32 * c + 16 * half)
+            if j % 2 == 0
+                a.vand(16, 16, 7)
+            else
+                a.vushr16b(16, 16, 4)
+            dq_widen(mut a, 20, 16, false)
+            for i in 0..4
+                a.vop4("fmul", 20 + i, 20 + i, 2)
+                a.vop4("fsub", 20 + i, 20 + i, 3)
+                a.str_q(20 + i, 1, 4 * (64 * c + 32 * (j % 2) + 16 * half + 4 * i))
+
+## One Q6_K block: the 16 signed scales times `d` in v1 to v4 (scale `i` in word `i % 4` of v`1 + i / 4`); half `h`
+## gives weights `128 h + l + 32 q` (quarter `q`) from the low digits at `64 h` (A) and `64 h + 32` (B) and the high
+## pairs at `128 + 32 h` (H), minus 32, in byte lanes: `A & 15 | H << 4 & 48`, `B & 15 | H << 2 & 48`,
+## `A >> 4 | H & 48`, `B >> 4 | H >> 2 & 48`.
+fn dq6k_block(mut a Asm)
+    dq_half(mut a, 0, 208)
+    a.ldr_q(16, 0, 192)
+    dq_widen(mut a, 1, 16, true)
+    for i in 0..4
+        a.vop4("fmul", 1 + i, 1 + i, 0)
+    a.vmovi_0f(5)
+    a.lmovi16b(6, 48)
+    a.lmovi16b(7, 32)
+    for h in 0..2
+        for u in 0..2
+            l := 16 * u
+            a.ldr_q(16, 0, 64 * h + l)
+            a.ldr_q(17, 0, 64 * h + 32 + l)
+            a.ldr_q(18, 0, 128 + 32 * h + l)
+            for q in 0..4
+                src := if q % 2 == 0 then 16 else 17
+                if q < 2
+                    a.vand(19, src, 5)
+                else
+                    a.vushr16b(19, src, 4)
+                if q == 0
+                    a.lshl16b(30, 18, 4)
+                elif q == 1
+                    a.lshl16b(30, 18, 2)
+                elif q == 3
+                    a.vushr16b(30, 18, 2)
+                a.vand(30, if q == 2 then 18 else 30, 6)
+                a.vorr(19, 19, 30)
+                a.vsub16b(19, 19, 7)
+                dq_widen(mut a, 20, 19, true)
+                s := 8 * h + u + 2 * q
+                a.vdup4_lane(31, 1 + s / 4, s % 4)
+                for i in 0..4
+                    a.vop4("fmul", 20 + i, 20 + i, 31)
+                    a.str_q(20 + i, 1, 4 * (128 * h + l + 32 * q + 4 * i))
+
+## `rt.vec_tr16(dst, src, k)`: 16 rows of `k` singles (row `r` at x1 + 4 k r) to the `k` by 16 matrix at x0. Per four
+## rows (x9 to x12, post-incremented) and four columns, `trn1`, `trn2` (words) and `zip1`, `zip2` (doublewords)
+## transpose the four by four. x0 = dst, x1 = src, x2 = k (a multiple of 8). Uses x9 to x15 and v16 to v23.
+fn gen_tr16_kernel(mut a Asm)
+    a.shift_ri("lsl", 15, 2, 2)
+    a.mov_rr(9, 1)
+    for rb in [0, 4, 8, 12]
+        top := a.label()
+        if rb > 0
+            # x12 has moved past its row: it is the start of row `rb`.
+            a.mov_rr(9, 12)
+        a.alu_rr("add", 10, 9, 15)
+        a.alu_rr("add", 11, 10, 15)
+        a.alu_rr("add", 12, 11, 15)
+        a.mov_ri(13, 0)
+        a.alu_ri("add", 14, 0, 4 * rb)
+        a.bind(top)
+        for i in 0..4
+            a.ldr_q_post(16 + i, 9 + i)
+        a.vtrn1_4s(20, 16, 17)
+        a.vtrn2_4s(21, 16, 17)
+        a.vtrn1_4s(22, 18, 19)
+        a.vtrn2_4s(23, 18, 19)
+        a.vzip1_2d(16, 20, 22)
+        a.vzip1_2d(17, 21, 23)
+        a.vzip2_2d(18, 20, 22)
+        a.vzip2_2d(19, 21, 23)
+        for j in 0..4
+            a.str_q(16 + j, 14, 64 * j)
+        a.alu_ri("add", 14, 14, 256)
+        a.alu_ri("add", 13, 13, 16)
+        a.cmp_rr(13, 15)
+        a.b_cond(1, top)
+    a.ret()
