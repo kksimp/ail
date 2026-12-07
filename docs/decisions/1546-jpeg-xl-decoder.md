@@ -53,10 +53,11 @@ patches, splines, noise and the XYB colour space.
   writes patches at every effort, and lossy modular files, whose MA tree leaf multipliers were wrongly refused. Both
   now decode: patches on integer samples replace or add, and an XYB modular frame is shown through the same XYB to RGB
   as VarDCT.
-- **Fuzzing (2026-12-07).** `tools/jxl/fuzz.py` feeds damaged copies of the test files to the decoder. About 9,000
-  cases found three traps: a hybrid-integer configuration past its bounds, a patch at a negative position, and more
-  nonzero coefficients than places left in a block. Each is now a `BadStream` error, as libjxl rejects the same files,
-  and they are kept in `tests/data/jxl/bad/` (std.jxl.3).
+- **Fuzzing (2026-12-07).** `tools/jxl/fuzz.py` feeds damaged copies of the test files to the decoder. About 15,000
+  cases found five traps: a hybrid-integer configuration past its bounds, a patch at a negative position, more nonzero
+  coefficients than places left in a block, an extension length past 2^63 (read as negative), and a white point or
+  primaries value the format does not name. Each is now an error, as libjxl rejects the same files, and they are kept
+  in `tests/data/jxl/bad/` (std.jxl.3). A further 8,000 cases gave no trap and no hang.
 - **Lossy output is compared within 1 level.** libjxl reconstructs in 32-bit floats with its own rounding; this decoder
   uses 64-bit floats. `tools/jxl/lossy_fixtures.py` stores libjxl's decode of each lossy test file as a lossless JPEG
   XL beside it (decoded by the modular path, itself pixel-exact against libjxl), and the test requires every sample

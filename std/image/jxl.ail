@@ -105,9 +105,12 @@ fn Br.peek(self, n int) int
     v
 
 fn Br.skip(mut self, n int)
-    self.pos += n
-    if self.pos > self.end
+    # A length from the stream may be negative (a u64 past 2^63) or past the end.
+    if n < 0 or n > self.end - self.pos
+        self.pos = self.end
         self.over = true
+        return
+    self.pos += n
 
 fn Br.pad(mut self)
     self.pos = (self.pos + 7) & -8
@@ -176,7 +179,11 @@ fn Br.extensions(mut self)
     mut i := 0
     while i < 64
         if ((e >> i) & 1) == 1
-            total += self.u64()
+            n := self.u64()
+            if n < 0 or n > (1 << 40)
+                self.over = true
+                return
+            total += n
         i += 1
     if total > (1 << 40)
         self.over = true
@@ -2503,6 +2510,7 @@ fn decode_frame(
             add_patches_int(mut chans, 3, false, fw, fh, patches, m.extras.len(), xrefs)?
         # A shown lossy modular frame: its XYB samples to RGB, as for VarDCT.
         if f.kind == 0 or f.kind == 3
+            check_enums(m)?
             mut rgb := xyb_to_rgb(xyb, fw * fh, (1 << m.depth.bits) - 1, m)
             if m.space == 1
                 rgb = [rgb[1]]
@@ -4159,6 +4167,12 @@ fn encoder(maxv int, tf int, gamma float) Encoder
         j += 1
     Encoder(maxv: maxv, bins: bins, start: start, thr: thr)
 
+# The white point and primaries must be ones the format names (E.4): D65, custom, E or
+# DCI; sRGB, custom, BT.2100 or P3.
+fn check_enums(m Meta) ! JxlError
+    if not m.icc and (not [1, 2, 10, 11].contains(m.wp) or not [1, 2, 9, 11].contains(m.pr))
+        return bad(JxlKind.BadStream, "white point {m.wp} or primaries {m.pr}")
+
 # Linear sRGB to the image's linear RGB (E.4, std.jxl.8): through XYZ, with a Bradford
 # adaptation from D65 to the image's white point. Empty for sRGB primaries and D65.
 fn srgb_to(m Meta) List[float]
@@ -4384,6 +4398,7 @@ fn decode_vardct(
     if not f.ycc
         if m.custom_opsin
             return bad(JxlKind.Unsupported, "an XYB image with a custom opsin matrix")
+        check_enums(m)?
         if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1].contains(m.tf))
             return bad(
                 JxlKind.Unsupported,
