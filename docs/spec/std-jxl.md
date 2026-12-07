@@ -51,9 +51,8 @@ explicit), global and per-group trees, LF groups and passes, the table of conten
 every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl wrote at efforts 1 to 9: grey, RGB, RGBA,
 grey with alpha, 16-bit, palettes, several groups, a container file and an animation. *(ADR 1546)*
 
-**std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, LF frames and frames that use one,
-progressive (multi-pass) VarDCT frames, dequant matrices given by parameters (modes 1 to 6; raw tables decode, std.jxl.10),
-4x and 8x upsampling (and 2x with custom weights or extra channels), chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, an ICC profile or a
+**std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
+parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), 4x and 8x upsampling (and 2x with custom weights or extra channels), chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, an ICC profile or a
 custom opsin matrix on an XYB image, a shown
 lossy modular frame, patches with extra channels or with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame, floating-point samples, blend modes other than
@@ -66,7 +65,11 @@ with the default tables, chroma from luma, Gaborish, the edge-preserving filter 
 patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. The linear sRGB this
 gives is converted to the image's colour encoding: its primaries (sRGB, Display P3, Rec.2020 or custom) and white point
 (D65, DCI, E or custom) through XYZ with a Bradford adaptation from D65, then its transfer (sRGB, linear, BT.709,
-DCI gamma 2.6 or the header's gamma). Extra channels (alpha)
+DCI gamma 2.6 or the header's gamma). A progressive frame's HF passes each add their coefficients shifted left by the
+pass's shift. An LF frame (level 1 to 3, decoded at 1/8, 1/64 or 1/512 of the size, VarDCT or modular) is not shown;
+its XYB samples, B taken relative to Y, are the LF of the next frame that names it, whose LF groups then carry no LF
+coefficients. Custom dequant matrices in mode 6 give per channel distance bands (the first times 64) weighted as the
+default DCT tables are. Extra channels (alpha)
 decode as modular images beside the XYB planes. A grey image gives the green channel. Samples are rounded to the
 image's bit depth; the tests require every sample within 1 of libjxl's decoder, since float rounding differs.
 *(ADR 1546)*

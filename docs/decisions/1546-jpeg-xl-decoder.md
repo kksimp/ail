@@ -35,6 +35,10 @@ patches, splines, noise and the XYB colour space.
   or transfer is converted to them (XYZ, Bradford adaptation, the transfer's own curve), as libjxl's decoder does by
   default, so the output is in the image's own colour space like the other decoders. ICC-tagged XYB images and the HDR
   transfers (PQ, HLG, which need the intensity target and tone mapping) stay `Unsupported`.
+- **Progressive (2026-12-07).** HF passes and LF frames decode. imagecodecs does not expose libjxl's progressive
+  options, so `tools/jxl/libjxl_enc.py` calls libjxl's documented encoder API through ctypes to write those test files
+  (`tools/jxl/progressive_fixtures.py`); the library stays the oracle. That an LF frame's B is taken relative to Y
+  before chroma from luma, and that mode-6 dequant bands scale the first band by 64, were settled against its decode.
 - **Lossy output is compared within 1 level.** libjxl reconstructs in 32-bit floats with its own rounding; this decoder
   uses 64-bit floats. `tools/jxl/lossy_fixtures.py` stores libjxl's decode of each lossy test file as a lossless JPEG
   XL beside it (decoded by the modular path, itself pixel-exact against libjxl), and the test requires every sample
