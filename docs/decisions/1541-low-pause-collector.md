@@ -299,19 +299,20 @@ added code runs behind `H_GCMODE` or `H_MARKING`.
 
 ### Verification (lane E)
 
-1. `AIL_GC_VERIFY=snapshot` (`gc_snapcheck.ail`, heap words 294-296): when a
-   mark ends, before its sweep and with the world stopped, the mark bits are
-   saved in a side bitmap (one bit per 16 heap bytes, mapped once) and
-   cleared, the heap is marked again from the roots on one thread, and the two
-   are compared. A reachable object the first mark left unmarked stops the
-   program with `gc verify snapshot: a reachable object was not marked`, its
-   kind, block size and heap offset, exit 70. Then the first mark's bits go
-   back, so the sweep frees what it would have. The default collector calls
-   it at the end of every collection, so it also checks the parallel mark
-   (ADR 0944); the incremental mark calls it from its finish stop. With
-   `AIL_GC_STATS` it prints how many marked objects the second mark did not
-   reach. `AIL_GC_VERIFY=snapshot-drop` leaves one list out of the saved bits,
-   so the check must fail: its own test.
+1. `AIL_GC_VERIFY=snapshot` (`gc_snapcheck.ail`, heap words 294-296): when a mark
+   ends, before its sweep and with the world stopped, every marked object's
+   pointer words are read as the marker reads them (a list's first `len`
+   elements; no words of strings, bytes or atomics). A word that leads to an
+   allocated, unmarked object would be freed while reachable: the check
+   names both objects (kind, size, heap offset) and exits 70. A default
+   build also marks the heap again from the roots on one thread and compares
+   (this checks the parallel mark, ADR 0944); a low-pause build does not,
+   because its stacks are scanned only at the start and a frame pushed since
+   may hold a stale word that a conservative re-mark would take for a
+   pointer. The marks are put back, so the sweep frees what it would have.
+   The default collector calls the check at the end of every collection,
+   the incremental mark from its finish stop. `AIL_GC_VERIFY=snapshot-drop`
+   unmarks one list's element block first, so the check must fail.
 2. Marked objects that are unreachable at the finish are counted, not
    trapped. A snapshot mark keeps everything reachable when it began, and an
    object dropped during the mark is floating garbage until the next
