@@ -34,7 +34,7 @@ The full set of import paths, which the compiler's module list
 |---|---|
 | `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
-| `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
+| `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.jxl`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `jxl`, `imageops`, `png`, `webp` |
 | `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
@@ -828,6 +828,37 @@ use std.env
 fn main()
     h := env.home() else "none"
     print(h.len() > 0)
+```
+
+**std.env.7** — `set(name str, value str)` sets an environment variable of the
+program itself. From then on `env.get`, `env.vars`, the std modules that read
+the environment (`std.log`'s `LOG_LEVEL` and `LOG_FILE`, for example) and child
+processes started later see the new value; a process already running does not.
+On Windows a name matches whatever its case (`std.env.5`). A name that is empty
+or holds `=` or a NUL byte, or a value that holds a NUL byte, traps. The change
+is safe beside other tasks reading the environment: each reads either the old
+environment or the new one. It needs the `env` capability, and a run policy
+must cover `name` (`eff.allow.6`). *(ADR 1544)*
+
+```ail rules=std.env.7
+use std.env
+
+fn main()
+    env.set("AIL_SPEC_SET", "on")
+    print(env.get("AIL_SPEC_SET") else "unset")   # on
+```
+
+**std.env.8** — `unset(name str)` removes an environment variable of the
+program itself, with the same reach and the same safety as `std.env.7`.
+Removing a variable that is not set does nothing. *(ADR 1544)*
+
+```ail rules=std.env.8
+use std.env
+
+fn main()
+    env.set("AIL_SPEC_UNSET", "on")
+    env.unset("AIL_SPEC_UNSET")
+    print(env.get("AIL_SPEC_UNSET") else "unset")   # unset
 ```
 
 ## Paths: `std.path`
@@ -5546,8 +5577,9 @@ Q8_0 `d * q`, `d` and `dmin` the half-precision numbers of the block read as `f3
 order and rounding of std.tensor.7, so the result is the same on every target. The call traps (naming the sizes) for another
 `kind`, a negative `m`, an `x` that is not 2-D, a `k` that is not a multiple of the block size, or a `w` whose length is not
 exactly `m * (k / block) * block bytes`. It runs on the calling thread; split the rows of `w` to use several. Rows are
-dequantised one at a time into a `k`-element buffer, so no copy of all the weights is made. It differs from `rows_q4_k` and
-its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498)*
+dequantised a few at a time (vector kernels on x86-64 and ARM64) into a buffer of at most `16 k` elements, so no copy of
+all the weights is made; with 8 or fewer columns 16 rows share each vector of sums. It differs from `rows_q4_k` and
+its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498, ADR 1547)*
 
 ```ail rules=std.tensor.28
 fn main()

@@ -1,0 +1,33 @@
+## std.env.7-8 (ADR 1544): the program sets and unsets its own variables;
+## env.get, env.vars, std.log and a child process all see the change.
+use std.env
+use std.fs
+use std.log
+use std.proc
+
+fn main() ! fs.IoError
+    env.set("AIL_ENVSET_A", "one")
+    print(env.get("AIL_ENVSET_A") else "unset")
+    env.set("AIL_ENVSET_A", "two")
+    print(env.get("AIL_ENVSET_A") else "unset")
+    print(env.vars().get("AIL_ENVSET_A") else "unset")
+    env.set("AIL_ENVSET_EMPTY", "")
+    print("[{env.get("AIL_ENVSET_EMPTY") else "unset"}]")
+    env.unset("AIL_ENVSET_A")
+    print(env.get("AIL_ENVSET_A") else "unset")
+    env.unset("AIL_ENVSET_NEVER")
+    print(env.get("PATH") != none)
+    # std.log follows LOG_LEVEL and LOG_FILE set by the program itself.
+    dir := fs.make_temp_dir("envset")?
+    path := "{dir}/app.log"
+    env.set("LOG_FILE", path)
+    env.set("LOG_LEVEL", "warn")
+    log.info("hidden")
+    log.warn("shown")
+    print(fs.read_text(path)?.trim())
+    # A child started later inherits the change.
+    env.set("AIL_ENVSET_CHILD", "inherited")
+    out := proc.run("sh", ["-c", "echo $AIL_ENVSET_CHILD"]) else
+        print("run failed")
+        return
+    print(out.out.trim())
