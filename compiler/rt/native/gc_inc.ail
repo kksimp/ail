@@ -107,28 +107,9 @@ fn gc_inc_pace(a int)
     want := hs(H_SWTOP) * GI_PACE * 5 / (goal * 4) + 1
     stop := hs(H_SWCUR) + want
     while hs(H_SWTOP) != 0 and hs(H_SWCUR) < stop
-        gc_inc_sweep_pages(stop - hs(H_SWCUR))
+        gc_lazy_pay_n((stop - hs(H_SWCUR)).min(SW_BATCH))
     hset(H_IPACE, a + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
-
-## Sweep the next owed pages, at most `n` of them (`gc_lazy_pay` sweeps a
-## batch of `SW_BATCH`); a large block or a span counts as one page.
-fn gc_inc_sweep_pages(n int)
-    cur := hs(H_SWCUR)
-    top := hs(H_SWTOP)
-    pt := hs(H_PAGES)
-    mut to := cur
-    mut k := 0
-    while k < n.min(SW_BATCH) and to < top
-        t := load64(pt + 8 * to)
-        tag := t.bit_and(255)
-        to += if tag == 2 then t.shr(8) elif tag == 4 then t.shr(32).bit_and(255) else 1
-        k += 1
-    if to > top
-        to = top
-    gc_lazy_batch(cur, to)
-    if to >= top
-        gc_lazy_end(true)
 
 ## No free run fits while pages are owed (`heap_pages_try`): sweep
 ## `GI_GROW` batches; the caller then looks again and may grow.
