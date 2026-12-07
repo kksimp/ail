@@ -58,6 +58,13 @@ patches, splines, noise and the XYB colour space.
   coefficients than places left in a block, an extension length past 2^63 (read as negative), and a white point or
   primaries value the format does not name. Each is now an error, as libjxl rejects the same files, and they are kept
   in `tests/data/jxl/bad/` (std.jxl.3). A further 8,000 cases gave no trap and no hang.
+- **Floating-point samples (2026-12-07).** Lossless images with 32-bit or 16-bit floating-point samples (HDR, EXR)
+  store each sample's bits as an integer. With 32 bits these fill the whole 32-bit range, and libjxl's files decode only
+  when the decoded sample, the properties and the self-correcting predictor's errors wrap as 32-bit integers (unsigned
+  for the error sums); that was settled black-box on 77 files libjxl wrote at efforts 1 to 9. The wrapping runs only
+  for images with 32-bit floating-point channels. The output rounds the samples, clamped to 0..1, half up to 8 bits,
+  as for deep integer samples; the tests compare with libjxl's floating-point output rounded the same way
+  (`tools/jxl/float_fixtures.py`). libjxl's own 8-bit output dithers, so it is not the reference.
 - **Lossy output is compared within 1 level.** libjxl reconstructs in 32-bit floats with its own rounding; this decoder
   uses 64-bit floats. `tools/jxl/lossy_fixtures.py` stores libjxl's decode of each lossy test file as a lossless JPEG
   XL beside it (decoded by the modular path, itself pixel-exact against libjxl), and the test requires every sample
