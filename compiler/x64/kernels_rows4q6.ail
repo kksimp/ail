@@ -9,22 +9,24 @@
 ## makes a plane's four rows one register (the low half the first group, the high half the second, lane `r` row `r`), and
 ## subtracting the scratch's `32 * sum(x)` makes each sum `sum((q - 32) * x)` exactly. Three planes are widened and joined as
 ## `s0 + (s1 << 8) + (s2 << 16)` in 64 bits and made doubles exactly (`vpaddq` and `vsubpd` of 1.5 * 2^52); one plane is
-## converted directly. The terms are separate `vmulpd` and `vaddpd` in the AIL order, added to each row's sum on the stack:
-## each row's chain is the scalar one, bit for bit.
+## converted directly. The terms are separate `vmulpd` and `vaddpd` in the AIL order, added to each row's sum (one plane:
+## ymm11 for the quad, `sx` and `cx` in r14 and r15; three: on the stack): each row's chain is the scalar one, bit for bit.
+## The AVX2 forms (`_1a`, `_3a`, ADR 1542) take `vpmaddubsw` into the accumulator in place of `vpdpbusd`, then per plane
+## `vphaddw` twice (a word holds two products, |q * x| <= 63 * 128, so a pair of words stays below 2^15), `vpmaddwd`
+## against words of 1 and one `vphaddd`: the same doublewords as the VNNI form's three `vphaddd`.
 ## rdi = blk, rsi = the super-block of row 0 (row `r` at `+ r * rb`: r8, r9, r10 = rb, 2 rb, 3 rb), rcx the super-block's
 ## activations of plane 0 (plane `p` at `+ p * r11`, r11 = the columns), rbx its scratch (plane `p` at `+ p * r13`,
 ## r13 = 256 nb), r12 the super-blocks left, rax and rdx scratch. ymm0 to ymm11 the accumulators (plane `p`, row `r` in ymm
 ## `4p + r`), ymm12 a row's weights, ymm13 their high bits, ymm14 the 0x0f mask, ymm15 the 0x30 mask.
 use codegen
 
-## The stack: 1.5 * 2^52 four times, bytes of 1, words of 1, the four rows' sums, `sx` and `cx` of the super-block, the
+## The stack: 1.5 * 2^52 four times, bytes of 1, words of 1, the four rows' sums and `sx` of the super-block (three planes), the
 ## transposed scales (four bytes a group, rows 0 to 3), `s` (four doubles a group), and the masks.
 Q6R_MAGIC := 0
 Q6R_ONEB := 32
 Q6R_ONEW := 64
 Q6R_ACC := 96
 Q6R_SXC := 128
-Q6R_CXC := 136
 Q6R_SCB := 144
 Q6R_STAB := 208
 Q6R_M0F := 720
@@ -140,13 +142,16 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
     a.bind(quad)
     a.mov_rm(RCX, at(RDI, 8))
     a.mov_rm(RBX, at(RDI, 64))
-    a.mov_rm(RAX, at(RDI, 32))
-    a.mov_mr(at(RSP, Q6R_SXC), RAX)
-    a.mov_rm(RAX, at(RDI, 72))
-    a.mov_mr(at(RSP, Q6R_CXC), RAX)
+    if planes == 1
+        a.mov_rm(F14, at(RDI, 32))
+        a.mov_rm(F15, at(RDI, 72))
+        a.vpd_rrr(87, 11, 11, 11)
+    else
+        a.mov_rm(RAX, at(RDI, 32))
+        a.mov_mr(at(RSP, Q6R_SXC), RAX)
+        a.vpd_rrr(87, 0, 0, 0)
+        a.vmovupd_mr(at(RSP, Q6R_ACC), 0)
     a.mov_rm(F12, at(RDI, 24))
-    a.vpd_rrr(87, 0, 0, 0)
-    a.vmovupd_mr(at(RSP, Q6R_ACC), 0)
     a.bind(sb)
     for r in 0..4
         for k in 0..4
@@ -155,22 +160,30 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
     a.vmovdqu_rm(1, 14, at(RSP, Q6R_M0F))
     a.vmovdqu_rm(1, 15, at(RSP, Q6R_M30))
     for t in 0..8
-        for q in 0..4 * planes
-            a.vpd_rrr(87, q, q, q)
+        if vnni
+            for q in 0..4 * planes
+                a.vpd_rrr(87, q, q, q)
         for r in 0..4
             q6r_weights(mut a, r, t)
             for p in 0..planes
                 if vnni
                     a.vpdpbusd_m(1, 4 * p + r, 12, q4r_x(p, 32 * t))
                 else
-                    a.vpmaddubsw_m(1, 13, 12, q4r_x(p, 32 * t))
-                    a.vpmaddwd_m(1, 13, 13, at(RSP, Q6R_ONEW))
-                    a.vpaddd(1, 4 * p + r, 4 * p + r, 13)
+                    a.vpmaddubsw_m(1, 4 * p + r, 12, q4r_x(p, 32 * t))
         for p in 0..planes
             b := 4 * p
-            a.vphaddd(1, b, b, b + 1)
-            a.vphaddd(1, b + 2, b + 2, b + 3)
-            a.vphaddd(1, b, b, b + 2)
+            if not vnni
+                # Words of two products (|q * x| <= 63 * 128) added in pairs stay below 2^15, so `vphaddw` is exact;
+                # `vpmaddwd` against words of 1 then makes doublewords of eight products, as `vpdpbusd` gives.
+                a.vphaddw(1, b, b, b + 1)
+                a.vphaddw(1, b + 2, b + 2, b + 3)
+                a.vpmaddwd_m(1, b, b, at(RSP, Q6R_ONEW))
+                a.vpmaddwd_m(1, b + 2, b + 2, at(RSP, Q6R_ONEW))
+                a.vphaddd(1, b, b, b + 2)
+            else
+                a.vphaddd(1, b, b, b + 1)
+                a.vphaddd(1, b + 2, b + 2, b + 3)
+                a.vphaddd(1, b, b, b + 2)
             m := if p == 0 then at(RBX, 32 * t) else at_index(RBX, F13, p, 32 * t)
             a.vpsubd_m(1, b, b, m)
             a.vextracti128_hi(b + 1, b)
@@ -188,19 +201,19 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
                 a.vpaddq_rrr(o, o, o + 8)
                 a.vpaddq_m(1, o, o, at(RSP, Q6R_MAGIC))
                 a.vpd256_rrm("fsub", o, o, at(RSP, Q6R_MAGIC))
-        a.mov_rm(RAX, at(RSP, Q6R_SXC))
-        a.vmovupd_rm(3, at(RSP, Q6R_ACC))
         if planes == 1
-            a.mov_rm(RDX, at(RSP, Q6R_CXC))
+            # One plane: the rows' sums stay in ymm11 for the quad, `sx` and `cx` in r14 and r15.
             for o in [0, 1]
                 g := 2 * t + o
-                a.vbroadcastsd_m(2, at(RAX, 8 * g))
+                a.vbroadcastsd_m(2, at(F14, 8 * g))
                 a.vpd256_rrr("fmul", o, 2, o)
-                a.vbroadcastsd_m(2, at(RDX, 8 * g))
+                a.vbroadcastsd_m(2, at(F15, 8 * g))
                 a.vpd256_rrr("fadd", o, o, 2)
                 a.vpd256_rrm("fmul", o, o, at(RSP, Q6R_STAB + 32 * g))
-                a.vpd256_rrr("fadd", 3, 3, o)
+                a.vpd256_rrr("fadd", 11, 11, o)
         else
+            a.mov_rm(RAX, at(RSP, Q6R_SXC))
+            a.vmovupd_rm(3, at(RSP, Q6R_ACC))
             for o in [0, 1]
                 g := 2 * t + o
                 a.vbroadcastsd_m(2, at(RAX, 8 * g))
@@ -208,16 +221,19 @@ fn rows4q6_kernel(mut a Asm, planes int, vnni bool)
                 a.vpd256_rrr("fmul", o, 2, o)
             a.vpd256_rrr("fadd", 0, 0, 1)
             a.vpd256_rrr("fadd", 3, 3, 0)
-        a.vmovupd_mr(at(RSP, Q6R_ACC), 3)
-    a.alu_mi("add", at(RSP, Q6R_SXC), 128)
-    a.alu_mi("add", at(RSP, Q6R_CXC), 128)
+            a.vmovupd_mr(at(RSP, Q6R_ACC), 3)
+    if planes == 1
+        a.alu_ri("add", F14, 128)
+        a.alu_ri("add", F15, 128)
+    else
+        a.alu_mi("add", at(RSP, Q6R_SXC), 128)
     a.alu_ri("add", RSI, 210)
     a.alu_ri("add", RCX, 256)
     a.alu_ri("add", RBX, 256)
     a.alu_ri("sub", F12, 1)
     a.jcc(CC_NE, sb)
     a.mov_rm(RAX, at(RDI, 40))
-    a.vmovupd_mr(at(RAX, 0), 3)
+    a.vmovupd_mr(at(RAX, 0), if planes == 1 then 11 else 3)
     a.alu_ri("add", RAX, 32)
     a.mov_mr(at(RDI, 40), RAX)
     a.alu_rr("add", RSI, R10)

@@ -27,7 +27,10 @@ chosen per build.
    runs in slices. Heap words, not global slots: a new global slot is unsafe
    until a seed that knows it is pinned.
 2. The mark is a snapshot at its start (SATB): an object reachable then is
-   marked, and an object allocated during the mark is born marked. Before a
+   marked, and an object allocated during the mark is born marked; an
+   unzeroed one (`alloc_raw`) has its pointer-bearing words cleared then, since
+   its caller may reach the finish before filling it and a word left from an
+   old object would point at a block the sweep frees (2026-12-07). Before a
    store overwrites a word that may hold a heap pointer in an object that may
    be older than the mark, the old word goes to the marker:
    `if hs(H_MARKING) != 0: gc_wb(old)` (`gc_mode.ail`). Stores that fill a
@@ -296,8 +299,42 @@ added code runs behind `H_GCMODE` or `H_MARKING`.
 
 ### Verification (lane E)
 
-*To be filled: `AIL_GC_VERIFY=snapshot`, the stress runs in both modes, the
-latency numbers.*
+1. `AIL_GC_VERIFY=snapshot` (`gc_snapcheck.ail`, heap words 294-296): when a
+   mark ends, before its sweep and with the world stopped, the mark bits are
+   saved in a side bitmap (one bit per 16 heap bytes, mapped once) and
+   cleared, the heap is marked again from the roots on one thread, and the two
+   are compared. A reachable object the first mark left unmarked stops the
+   program with `gc verify snapshot: a reachable object was not marked`, its
+   kind, block size and heap offset, exit 70. Then the first mark's bits go
+   back, so the sweep frees what it would have. The default collector calls
+   it at the end of every collection, so it also checks the parallel mark
+   (ADR 0944); the incremental mark calls it from its finish stop. With
+   `AIL_GC_STATS` it prints how many marked objects the second mark did not
+   reach. `AIL_GC_VERIFY=snapshot-drop` leaves one list out of the saved bits,
+   so the check must fail: its own test.
+2. Marked objects that are unreachable at the finish are counted, not
+   trapped. A snapshot mark keeps everything reachable when it began, and an
+   object dropped during the mark is floating garbage until the next
+   collection; trapping on it would fail every correct run.
+3. `tools/stress/gc_lowpause.sh [PATTERN]` builds every `gc_*`, `task_*`,
+   `chan_*`, `par_*` and `net_serve_gc` program of `tests/native/run` that has
+   a golden, in each collector mode the CLI offers (`--gc default` and
+   `--gc low-pause`), and runs each with the snapshot check at the default
+   thread count and one thread, with the default goal and with
+   `AIL_GC_GROWTH=25`, against its golden. It first checks that
+   `snapshot-drop` fails. Four programs target the barrier:
+   `gc_lowpause_lists` (element stores, swap, insert, `remove_at`, sort,
+   `clear`, `extend`), `gc_lowpause_maps` (replace, remove and re-insert,
+   growth), `gc_lowpause_refs` (`ref` chains relinked, enum payloads and
+   closures overwritten) and `gc_lowpause_tasks` (lists passed over channels
+   into old tables, `par for`).
+4. `tools/perfbench/latency/srvlat` is a server over a local socket:
+   `srvlat.ail` listens with `std.net` (so an automatic build is low-pause),
+   one task per connection keeps its share of 200,000 sessions, and
+   `srvlat_client.c` times each round trip; `srvlat.c` is the C twin.
+   `run.py --gc auto,default,low-pause` builds AIL in each mode and reports
+   p50, p99, p99.9, the worst request, the requests over 5 ms, the
+   collector's worst pause and the server's peak RSS.
 
 ## Rejected alternatives
 
@@ -308,6 +345,8 @@ latency numbers.*
   note needs no new field and survives the inliner like the other notes.
 - **A new `ail.pkg` line (`gc low-pause` on its own):** the `package` line
   already holds the settings of the whole program (`caps`, `unsafe`).
+- **Trap on marked objects that are unreachable at the finish (verify):**
+  under a snapshot mark they are floating garbage, correct by design.
 
 - **Low-pause for every program:** 2 to 5% slower pointer-heavy batch code
   (compilers, binarytrees) for pauses they do not need (Kaleb, 2026-12-05).

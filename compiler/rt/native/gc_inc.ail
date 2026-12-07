@@ -11,7 +11,8 @@
 ##   now is marked by the end, through the queue or through the store barrier
 ##   (`gc_wb`, gc_mode.ail), which marks each pointer a store is about to
 ##   overwrite. Every object allocated while marking is born marked
-##   (`gc_inc_black`), so the snapshot never misses one and none is scanned.
+##   (`gc_inc_black`, its stale words cleared), so the snapshot never misses
+##   one and none is scanned.
 ## - Marking: while it runs, `H_FASTLIM` is 0 and the caches stay empty, so
 ##   every allocation takes the slow path and is counted (`heap_account`).
 ##   Each allocated byte owes the marker `H_IRATIO`/16 units of work (bytes
@@ -323,12 +324,33 @@ fn gc_inc_scan(c int, from int, to int) int
         p += 8
     n
 
-## An object allocated while marking (its payload at `p`) is born marked.
-## The allocation lock is held, or the process has one thread.
-fn gc_inc_black(p int)
+## An object allocated while marking (its payload at `p`) is born marked;
+## `zero` 0 when its caller asked for unzeroed words. The allocation lock is
+## held, or the process has one thread.
+fn gc_inc_black(p int, zero int)
     bs := gc_find(p)
     if bs != 0
-        store64(bs, load64(bs).bit_or(256))
+        h := load64(bs)
+        store64(bs, h.bit_or(256))
+        # An unzeroed block (`alloc_raw`, `zero` 0) holds an old object's words
+        # until its caller fills it, and the mark can finish before that: the
+        # caller may reach a safe point first, or pay this mark's debt and end
+        # it in the same `alloc_slow`. The default collector scans such words
+        # and at worst keeps a dead block a little longer (ADR 0564); a block
+        # born marked is never scanned, so a stale word in it would point at a
+        # block the sweep frees. The words that can hold pointers are cleared.
+        if zero == 0 and gc_inc_stale_kind(h.bit_and(255))
+            zero_words(p, (h.shr(16) + 7) / 8 * 8)
+
+## Whether a block of `kind` is scanned word by word, so that a stale word in it
+## counts: not text, bytes, scalar elements, or a list's elements (scanned only up
+## to the list's length).
+fn gc_inc_stale_kind(kind int) bool
+    kind != KIND_STR
+        and kind != KIND_LDATA
+        and kind != KIND_BYTES
+        and kind != KIND_ATOMIC
+        and (kind <= KIND_FDATA or kind >= 64)
 
 ## The barrier's slow path while marking (`gc_wb`): mark `old`. Alone, onto
 ## the shared stack; with threads, onto this thread's own, with no lock.

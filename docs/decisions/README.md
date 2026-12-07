@@ -1291,6 +1291,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1513](1513-crlf-checkouts.md) | CRLF checkouts: `ail fmt` keeps a file's line endings (tool.fmt.1), golden comparisons read CRLF as LF (amends test.golden.3) *(delegated)* | Accepted | 2026-12-04 |
 | [1514](1514-rows-q5k.md) | `ys.rows_q5_k`: fused Q5_K rows, one token in one kernel on x86-64 and ARM64 (type.bytes.62) *(delegated)* | Accepted | 2026-12-04 |
 | [1542](1542-rows-kquant-avx2.md) | One-token K-quant rows on x86-64 without AVX-VNNI: AVX2 forms of the fused kernels, `AIL_VNNI=0` *(delegated)* | Accepted | 2026-12-05 |
+| [1547](1547-matmul-q-kernels.md) | `w.matmul_q`: vector dequantising kernels on x86-64 and ARM64, 16 rows a vector for 8 or fewer columns (amends std.tensor.28) *(delegated)* | Accepted | 2026-12-07 |
 | [1506](1506-conn-local-address.md) | `Conn.local`: the local address of a connection (std.net.108) *(delegated)* | Accepted | 2026-12-04 |
 | [1508](1508-unix-domain-sockets.md) | Unix-domain sockets: `net.connect_unix`, `connect_unix_within`, `listen_unix` (std.net.109-110) *(delegated)* | Accepted | 2026-12-04 |
 | [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |
@@ -1313,3 +1314,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1543](1543-runtime-parsed-on-demand.md) | The native runtime's function bodies are lexed and parsed only when a program reaches them; executables unchanged *(delegated)* | Accepted | 2026-12-05 |
 | [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
 | [1541](1541-low-pause-collector.md) | Native: a low-pause collector (SATB marking in slices, store barrier), chosen automatically for programs that serve; `--gc` and the `ail.pkg` key override it | Accepted | 2026-12-05 |
+| [1545](1545-detached-process-udp-adoption.md) | `proc.start_detached` and UDP adoption (`net.udp_with`, `u.fd()`): binary upgrades that keep their sockets (std.proc.17, std.net.117, std.net.118) *(delegated)* | Accepted | 2026-12-07 |
+| [1544](1544-env-set.md) | `env.set(name, value)` and `env.unset(name)`: a program changes its own environment, so a configuration file can drive `std.log` (std.env.7-8) *(delegated)* | Accepted | 2026-12-07 |
+| [1546](1546-jpeg-xl-decoder.md) | A JPEG XL decoder for `std.image`, written from the format description; modular frames first *(delegated)* | Accepted | 2026-12-07 |
+| [1548](1548-pool-workers-stay-awake.md) | Pool workers stay awake between back-to-back parallel regions: a lost race looks again, a running region counts, a wake only past the spinners, `LOCK_LOOKS` 2048 *(delegated)* | Accepted | 2026-12-07 |
