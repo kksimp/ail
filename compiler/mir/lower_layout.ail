@@ -49,13 +49,23 @@ struct Layout
     tys List[Ty]
     ## The flag slots.
     flags List[int]
+    ## The words of a field kept in place (mem.layout.6), 0 for a field in one slot.
+    inl List[int]
+    ## The struct each field kept in place holds, "" for any other field.
+    inner List[str]
 
 struct LayoutState
     ## The packed structs by key; any other struct has one slot per field.
     by Map[str, Layout]
+    ## The structs that may keep small struct fields in place (`Lower.inline_fields`).
+    cands List[str]
+    ## The list headers read in place this function, as `FUNCTION|VALUE` (mem.layout.7).
+    lists Set[str]
+    ## The values that are the address of a field kept in place, as "fn|value".
+    places Set[str]
 
 fn new_layouts() LayoutState
-    LayoutState(by: {})
+    LayoutState(by: {}, cands: [], lists: Set[str](), places: Set[str]())
 
 ## The size of an object of struct `n`, in slots.
 fn Lower.struct_words(self, n str) int
@@ -76,13 +86,17 @@ fn Lower.is_packed(self, n str) bool
 ## Decide whether struct `s` (key `key`, fields `slots`) is packed, and where
 ## its fields go. `prog` holds the `impl Hash` blocks of its file.
 fn Lower.pack_struct(mut self, key str, s ast.StructDecl, slots List[Slot], prog ast.Program)
-    if slots.len() < PACK_MIN_FIELDS or not self.packable(key, s, prog)
+    if not self.packable(key, s, prog)
+        return
+    if slots.len() < PACK_MIN_FIELDS
+        lay.cands.push(key)
         return
     mut bools := 0
     for sl in slots
         if sl.ty == Ty.Bool
             bools += 1
     if bools < PACK_MIN_BOOLS
+        lay.cands.push(key)
         return
     mut word := List[int]()
     mut bit := List[int]()
@@ -106,7 +120,14 @@ fn Lower.pack_struct(mut self, key str, s ast.StructDecl, slots List[Slot], prog
         word[k] = flags[flags.len() - 1]
         bit[k] = used
         used += 1
-    lay.by[key] = Layout(word: word, bit: bit, tys: tys, flags: flags)
+    lay.by[key] = Layout(
+        word: word,
+        bit: bit,
+        tys: tys,
+        flags: flags,
+        inl: [0 for _ in slots],
+        inner: ["" for _ in slots],
+    )
 
 ## Whether the struct may be packed at all.
 fn Lower.packable(self, key str, s ast.StructDecl, prog ast.Program) bool
@@ -138,10 +159,17 @@ fn Lower.packed_ty(self, t Ty) Layout?
         Opt(inner) => self.packed_ty(inner)
         _ => none
 
-## Field `k` of object `obj` of type `t`: a whole slot, or a bit of one.
+## Field `k` of object `obj` of type `t`: a whole slot, a bit of one, or the
+## address of a struct kept in place (mem.layout.6).
 fn Lower.load(mut self, obj int, k int, t Ty) int
     if l := self.packed_of(obj)
         if k >= 0 and k < l.word.len()
+            if l.inl[k] > 0
+                at := self.inline_addr(obj, l.word[k], t)
+                lay.places.add("{fname}|{at}")
+                if l.inner[k] == ""
+                    lay.lists.add("{fname}|{at}")
+                return at
             w := self.load_word(obj, l.word[k], if l.bit[k] < 0 then t else Ty.Int)
             if l.bit[k] < 0
                 return w
@@ -153,6 +181,9 @@ fn Lower.load(mut self, obj int, k int, t Ty) int
 fn Lower.store(mut self, obj int, k int, v int)
     if l := self.packed_of(obj)
         if k >= 0 and k < l.word.len()
+            if l.inl[k] > 0
+                self.put_inline(obj, l, k, v)
+                return
             if l.bit[k] < 0
                 self.store_word(obj, l.word[k], v)
                 return
@@ -175,6 +206,9 @@ fn Lower.init_struct(mut self, n str, t Ty, vs List[int]) int
     obj := call("rt.obj_new", [konst(8 * l.tys.len(), Ty.Int), konst(OBJ_STRUCT, Ty.Int)], t)
     mut acc := [-1 for _ in l.tys]
     for k in 0..vs.len()
+        if l.inl[k] > 0
+            self.put_inline(obj, l, k, vs[k])
+            continue
         if l.bit[k] < 0
             self.store_word(obj, l.word[k], vs[k])
             continue
@@ -192,6 +226,12 @@ fn Lower.copy_fields_into(mut self, n str, x int, obj int)
     slots := structs[n]
     l := lay.by.get(n) else return
     for k in 0..slots.len()
+        if l.inl[k] > 0
+            mut at := self.inline_addr(x, l.word[k], slots[k].ty)
+            if l.inner[k] == ""
+                at = self.copy_value(Val(id: at, ty: slots[k].ty))
+            self.put_inline(obj, l, k, at)
+            continue
         if l.bit[k] >= 0
             continue
         st := slots[k].ty
@@ -212,3 +252,147 @@ fn bit_mask(b int) int
 ## A `bool` (0 or 1 in a register) as an `int`.
 fn Lower.bool_int(mut self, v int) int
     emit(inst(-1, "copy", [v]), Ty.Int)
+
+# ---- Small struct fields kept in place (mem.layout.6, ADR 1481) ----
+#
+# A field whose type is a struct of 1 to 8 slots, each a number, a text or a
+# `ref` (`inline_width`), is kept in its parent's slots, one after another,
+# as an enum keeps one (mem.layout.2). Reading the field gives the address
+# inside the parent, a struct value like an element of an in-place list
+# (native.flat.1): the existing rules copy it where it is bound, stored,
+# pushed or returned. Every access to those words goes through that address,
+# never through the parent's own address and an offset, so that a store is
+# always seen at the offset it reads at (forward.ail: objects never overlap
+# at one offset). Nothing in such a struct is copied deeply, so a copy of
+# its words is a copy of it.
+
+## Decide, once every struct's fields are known, which fields are kept in place.
+fn Lower.inline_fields(mut self)
+    if opt_off("structinline")
+        return
+    for key in lay.cands
+        slots := structs.get(key) else continue
+        mut placed := false
+        mut word := List[int]()
+        mut tys := List[Ty]()
+        mut inl := List[int]()
+        mut inner := List[str]()
+        for sl in slots
+            word.push(tys.len())
+            w := self.field_inline_width(sl.ty)
+            inl.push(w)
+            if w > 0 and in_place_list(sl.ty)
+                # A list's three header words (mem.layout.7).
+                placed = true
+                inner.push("")
+                tys.push(sl.ty)
+                tys.push(Ty.Int)
+                tys.push(Ty.Int)
+            elif w > 0
+                placed = true
+                pn := struct_name(sl.ty) else ""
+                inner.push(pn)
+                for ps in structs[pn]
+                    tys.push(ps.ty)
+            else
+                inner.push("")
+                tys.push(sl.ty)
+        if placed
+            lay.by[key] = Layout(
+                word: word,
+                bit: [-1 for _ in slots],
+                tys: tys,
+                flags: [],
+                inl: inl,
+                inner: inner,
+            )
+
+## The slots a field of type `t` takes in place in its parent, or 0.
+fn Lower.field_inline_width(self, t Ty) int
+    if in_place_list(t)
+        return if opt_off("listinline") then 0 else 3
+    n := struct_name(t) else return 0
+    if uniq.types.contains(n) or lay.by.contains(n) or n.starts_with("std.") or n.contains("[")
+        return 0
+    slots := structs.get(n) else return 0
+    if slots.len() < 1 or slots.len() > 8
+        return 0
+    for s in slots
+        if not leaf_ty(s.ty) and not ref_word(s.ty)
+            return 0
+    slots.len()
+
+## Whether a field of type `t` is a list, whose header words a parent keeps in place (mem.layout.7).
+fn in_place_list(t Ty) bool
+    match t
+        List(_) => true
+        _ => false
+
+## A `ref` or an optional `ref`: one word that a copy shares (own.ref.1).
+fn ref_word(t Ty) bool
+    match t
+        Ref(_) => true
+        Opt(x) =>
+            match x
+                Ref(_) => true
+                _ => false
+        _ => false
+
+## Whether value `v` is a list header kept in its parent (mem.layout.7): the
+## parent's words, so a binding of it can't take it over (lower_steal.ail).
+fn Lower.in_place_header(self, v int) bool
+    lay.lists.len() > 0 and lay.lists.contains("{fname}|{v}")
+
+## Whether a loop over list `v` must take its own copy because `body` may write
+## the parent's words in place: a field store through another name reaches them
+## (mem.layout.7).
+fn Lower.header_shared(self, v int, body List[ast.Stmt]) bool
+    self.in_place_header(v) and block_mutates(body, "#store")
+
+## Whether field `k` of struct `n` is kept in place: its words need no copy of their own.
+fn Lower.kept_in_place(self, n str, k int) bool
+    l := lay.by.get(n) else return false
+    k < l.inl.len() and l.inl[k] > 0 and l.inner[k] != ""
+
+## The address of the struct kept in place at word `w` of `obj`, as a value of type `t`.
+fn Lower.inline_addr(mut self, obj int, w int, t Ty) int
+    base := op("copy", [obj], Ty.Int)
+    at := if w == 0 then base else op("add", [base, konst(8 * w, Ty.Int)], Ty.Int)
+    op("copy", [at], t)
+
+## Copy the struct at `v` into field `k` of `obj`, kept in place: word by word
+## through the field's address.
+fn Lower.put_inline(mut self, obj int, l Layout, k int, v int)
+    pn := l.inner[k]
+    if pn == ""
+        # A list header kept in place (mem.layout.7): `v` is a list nobody else holds.
+        dst := self.inline_addr(obj, l.word[k], Ty.Int)
+        for i in 0..3
+            self.store_word(dst, i, self.load_word(v, i, Ty.Int))
+        return
+    dst := self.inline_addr(obj, l.word[k], Ty.Struct(pn))
+    ps := structs[pn]
+    for i in 0..ps.len()
+        self.store_word(dst, i, self.load_word(v, i, ps[i].ty))
+
+## Copy every word of struct `n` from `src` to `dst`, a field kept in place
+## through its address.
+fn Lower.copy_struct_words(mut self, n str, src int, dst int)
+    l := lay.by.get(n) else return
+    if l.flags.len() > 0
+        for w in 0..l.tys.len()
+            self.store_word(dst, w, self.load_word(src, w, l.tys[w]))
+        return
+    slots := structs[n]
+    for k in 0..slots.len()
+        if l.inl[k] > 0
+            self.put_inline(dst, l, k, self.inline_addr(src, l.word[k], slots[k].ty))
+        else
+            self.store_word(dst, l.word[k], self.load_word(src, l.word[k], slots[k].ty))
+
+## Whether argument `e`, lowered to `v`, is a field kept in place that another
+## name may change during the call: its path isn't owned by a local, so a `ref`
+## or a global may reach it. The callee then gets a copy, as it got the old
+## object before (mem.layout.6).
+fn Lower.aliased_place(self, e ast.Expr, v int) bool
+    lay.places.len() > 0 and lay.places.contains("{fname}|{v}") and self.path_ty(e) == none
