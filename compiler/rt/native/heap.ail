@@ -558,7 +558,7 @@ fn alloc_slow(n int, kind int, zero int) int
         p := alloc_locked(n, kind, zero)
         # An object made while a low-pause mark runs is born marked (gc_inc.ail).
         if hs(H_MARKING) != 0
-            gc_inc_black(p)
+            gc_inc_black(p, zero)
         return p
     # A block of a larger class (a list of 64 floats, a task record) comes from the
     # thread's own cache too, with no lock, once a refill has put some there (conc.par.24, ADR 1348).
@@ -574,7 +574,7 @@ fn alloc_slow(n int, kind int, zero int) int
     else
         p = tb_alloc(n, kind, zero)
     if hs(H_MARKING) != 0
-        gc_inc_black(p)
+        gc_inc_black(p, zero)
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
     # A low-pause mark is paid for outside the lock (gc_inc.ail).
@@ -592,7 +592,7 @@ fn alloc_slow_leaf(n int) int
     if load64(global(MULTI)) == 0
         p := alloc_locked_in(n, KIND_STR, 0, LEAF)
         if hs(H_MARKING) != 0
-            gc_inc_black(p)
+            gc_inc_black(p, 1)
         return p
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
@@ -603,7 +603,7 @@ fn alloc_slow_leaf(n int) int
         LEAF,
     ) else tb_alloc_in(n, KIND_STR, 0, LEAF)
     if hs(H_MARKING) != 0
-        gc_inc_black(p)
+        gc_inc_black(p, 1)
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
     # A low-pause mark is paid for outside the lock (gc_inc.ail).
