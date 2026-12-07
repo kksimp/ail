@@ -95,6 +95,12 @@ fn main() ! gpu.GpuError
         # SPIR-V's magic number and version 1.5
         print("{name}: {k.words[0] == 0x07230203 and k.words[1] == 0x10500}, {k.nbufs} buffers, {k.nconsts} constants, grouped {k.grouped}, simd {k.simd}")
     print(msl.args_bytes(3, 1))
+    # `_Pragma` in a macro body is the `#pragma` directive (gemvst.h's `ST_U`).
+    prag := "#define U _Pragma(\"clang loop unroll(full)\")\nkernel void f(device float *x [[buffer(0)]]) \{\n    U\n    for (int t = 0; t < 4; t++) x[t] = 1.0f;\n}\n"
+    _ := msl.compile(prag) else e
+        print(e.why)
+        return
+    print("_Pragma ok")
     bad_lib := msl.compile("kernel void f(device float *x [[buffer(0)]]) \{ x[0] = undefined_name; }") else e
         print(e.why)
         return
