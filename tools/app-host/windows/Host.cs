@@ -757,10 +757,37 @@ class CaptionButtons : Control
         else form.Close();
     }
 
+    /// The caption strip the form shows now, so a canvas under it can repaint it.
+    public static CaptionButtons Current;
+
+    /// The canvas under the strip's top-left pixel, if any.
+    CanvasView Under()
+    {
+        if (Parent == null) return null;
+        Point at = Parent.PointToScreen(new Point(Left, Top));
+        foreach (CanvasView c in CanvasView.All)
+        {
+            if (c.IsDisposed || !c.Visible || c.FindForm() != form) continue;
+            Rectangle r = c.RectangleToScreen(c.ClientRectangle);
+            if (r.Contains(at)) return c;
+        }
+        return null;
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         Graphics g = e.Graphics;
-        g.Clear(look.Bg);
+        // kksimp/ail#2304: the buttons are transparent over the app until hovered, as in Windows 11 apps,
+        // so the strip shows the canvas under it rather than a block of the theme's colour.
+        CanvasView under = Under();
+        if (under != null)
+        {
+            GraphicsState st = g.Save();
+            Point o = under.PointToScreen(Point.Empty), me = PointToScreen(Point.Empty);
+            under.PaintInto(g, o.X - me.X, o.Y - me.Y, false);
+            g.Restore(st);
+        }
+        else g.Clear(look.Bg);
         bool max = form.WindowState == FormWindowState.Maximized;
         for (int i = 0; i < 3; i++)
         {
@@ -822,12 +849,32 @@ class CanvasView : Control
     public List<Op> Ops = new List<Op>();
     Size reported = Size.Empty;
 
+    /// Every live canvas, for the caption strip (kksimp/ail#2304).
+    public static readonly List<CanvasView> All = new List<CanvasView>();
+
+    /// Where device space starts while a paint is drawn into another control's Graphics; 0, 0 otherwise.
+    static float originX, originY;
+
     public CanvasView()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer |
                  ControlStyles.Selectable | ControlStyles.ResizeRedraw, true);
         TabStop = true;
         BackColor = Color.White; // replaced by the tree's first fill when the canvas is built
+        All.Add(this);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        All.Remove(this);
+        base.Dispose(disposing);
+    }
+
+    /// Resets the world transform to device space, offset to this paint's origin.
+    public static void Home(Graphics g)
+    {
+        g.ResetTransform();
+        if (originX != 0 || originY != 0) g.TranslateTransform(originX, originY);
     }
 
     public static Color Rgb(int c) { return Color.FromArgb((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff); }
@@ -889,7 +936,7 @@ class CanvasView : Control
         int l = (int)Math.Round(x * s), t = (int)Math.Round(y * s);
         int r = (int)Math.Round((x + w) * s), bt = (int)Math.Round((y + h) * s);
         if (r <= l || bt <= t) return;
-        g.ResetTransform(); // the clip is in device space already
+        Home(g); // the clip is in device space already
         g.FillRectangle(b, l, t, r - l, bt - t);
         g.ScaleTransform((float)s, (float)s);
     }
@@ -903,15 +950,37 @@ class CanvasView : Control
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        Graphics g = e.Graphics;
-        g.Clear(BackColor);
+        PaintInto(e.Graphics, 0, 0, true);
+        // The strip shows what was just drawn under it.
+        CaptionButtons cap = CaptionButtons.Current;
+        if (cap != null && !cap.IsDisposed && cap.Visible)
+        {
+            Rectangle strip = RectangleToClient(cap.RectangleToScreen(cap.ClientRectangle));
+            if (strip.IntersectsWith(e.ClipRectangle)) cap.Invalidate();
+        }
+    }
+
+    /// Draws the canvas with its top-left at (ox, oy) in g's device space. `own` is false when the caption
+    /// strip draws the canvas under it: no `vsync` then.
+    public void PaintInto(Graphics g, int ox, int oy, bool own)
+    {
+        originX = ox; originY = oy;
+        try { PaintOps(g, own); }
+        finally { originX = 0; originY = 0; }
+    }
+
+    void PaintOps(Graphics g, bool own)
+    {
+        if (originX == 0 && originY == 0) g.Clear(BackColor);
+        else using (var bg = new SolidBrush(BackColor)) { g.ResetTransform(); g.FillRectangle(bg, originX, originY, ClientSize.Width, ClientSize.Height); }
         double s = Dpi.Scale;
         // Rectangles stay pixel-exact, slanted lines are anti-aliased; text per TextMode (std.app.34).
         TextMode.Apply(g);
         g.SmoothingMode = SmoothingMode.None;
         g.PixelOffsetMode = PixelOffsetMode.Half;
         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        Surfaces.Draw(CanvasId, g, ClientSize); // std.gfx.8: the shared frame under the ops (it leaves the transform at identity)
+        Surfaces.Draw(CanvasId, g, ClientSize); // std.gfx.8: the shared frame under the ops
+        Home(g);
         g.ScaleTransform((float)s, (float)s);
         var saved = new Stack<GraphicsState>();
         foreach (Op op in Ops)
@@ -1015,7 +1084,7 @@ class CanvasView : Control
             }
             if (op is UnclipOp && saved.Count > 0) g.Restore(saved.Pop());
         }
-        if (Surfaces.Has(CanvasId))
+        if (Surfaces.Has(CanvasId) && own)
         {
             Surfaces.Text(CanvasId, g, ClientSize);
             // Once this paint has reached the screen: wait for the compositor, poll the pads, answer `vsync`.
@@ -1316,7 +1385,7 @@ static class Surfaces
     {
         Mapped m = Get(id);
         if (m == null) return;
-        g.ResetTransform();
+        CanvasView.Home(g); // device space, at the canvas's origin (the caption strip draws it offset)
         IntPtr at = (IntPtr)(m.Base.ToInt64() + (long)m.Current * m.Stride * m.H);
         using (var img = new Bitmap(m.W, m.H, m.Stride, PixelFormat.Format32bppRgb, at))
         {
@@ -1594,9 +1663,12 @@ class HostForm : Form
     [DllImport("dwmapi.dll")]
     static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
 
+    /// AIL_APP_NAME (kksimp/ail#2334): the title until the app sends one; Main sets the taskbar identity.
+    public static string AppName = "";
+
     public HostForm()
     {
-        Text = "AIL";
+        Text = AppName.Length > 0 ? AppName : "AIL";
         string envSize = Environment.GetEnvironmentVariable("AIL_APP_SIZE");
         int ew, eh;
         if (!string.IsNullOrEmpty(envSize) && ParseSize(envSize, out ew, out eh)) { startW = ew; startH = eh; sizeFromEnv = true; }
@@ -1604,6 +1676,7 @@ class HostForm : Form
         ClientSize = new Size(Dpi.Px(startW), Dpi.Px(startH));
         MinimumSize = new Size(Dpi.Px(340), Dpi.Px(240));
         Font = new Font(Fonts.Sans, (float)(14 * Dpi.Scale), FontStyle.Regular, GraphicsUnit.Pixel);
+        FitWorkArea(Screen.PrimaryScreen, false);
         SetIcon();
         StartPosition = FormStartPosition.CenterScreen;
         Padding = new Padding(Dpi.Px(8));
@@ -1626,6 +1699,19 @@ class HostForm : Form
         if (sizeFromEnv || w < 340 || h < 240 || w > 16384 || h > 16384) return;
         startW = w; startH = h;
         ClientSize = new Size(Dpi.Px(w), Dpi.Px(h));
+        FitWorkArea(IsHandleCreated ? Screen.FromHandle(Handle) : Screen.PrimaryScreen, true);
+    }
+
+    /// kksimp/ail#2304: the first size fits the monitor's work area (the screen less the taskbar), and the
+    /// window is centred in it again, so it never opens partly off screen or under the taskbar.
+    void FitWorkArea(Screen scr, bool centre)
+    {
+        Rectangle wa = scr.WorkingArea;
+        int w = Math.Min(Width, wa.Width), h = Math.Min(Height, wa.Height);
+        if (w == Width && h == Height && !centre) return;
+        if (w != Width || h != Height) Size = new Size(w, h);
+        if (centre && IsHandleCreated && WindowState == FormWindowState.Normal)
+            Location = new Point(wa.Left + (wa.Width - Width) / 2, wa.Top + (wa.Height - Height) / 2);
     }
 
     /// Re-arms the idle timer; when it fires the window is written to AIL_APP_SHOT.
@@ -1731,6 +1817,8 @@ class HostForm : Form
             DwmSetWindowAttribute(Handle, 35, ref cap, 4);  // DWMWA_CAPTION_COLOR
             DwmSetWindowAttribute(Handle, 34, ref cap, 4);  // DWMWA_BORDER_COLOR
             DwmSetWindowAttribute(Handle, 36, ref txt, 4);  // DWMWA_TEXT_COLOR
+            int round = 2;                                  // DWMWCP_ROUND: Windows 11 corners in edge mode too (kksimp/ail#2304)
+            DwmSetWindowAttribute(Handle, 33, ref round, 4); // DWMWA_WINDOW_CORNER_PREFERENCE; ignored before Windows 11
         }
         catch (DllNotFoundException) { }
         catch (EntryPointNotFoundException) { }
@@ -1863,9 +1951,11 @@ class HostForm : Form
             root.Dock = DockStyle.Fill;
             Controls.Add(root);
             caption = null;
+            CaptionButtons.Current = null;
             if (EdgeMode.On)
             {
                 caption = new CaptionButtons(this, look);
+                CaptionButtons.Current = caption;
                 caption.Location = new Point(ClientSize.Width - caption.Width, 0);
                 Controls.Add(caption);
                 caption.BringToFront();
@@ -2164,9 +2254,28 @@ static class Program
         Outbox.Send("measured", "text", string.Join(",", widths.ToArray()), "fonts", string.Join(",", fonts.ToArray()));
     }
 
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SetCurrentProcessExplicitAppUserModelID(string id);
+
+    /// kksimp/ail#2334: AIL_APP_NAME gives the app its own taskbar group (an AppUserModelID made from the
+    /// name), apart from other apps on this host, and its title until the app sends one.
+    static void NameApp()
+    {
+        string name = Environment.GetEnvironmentVariable("AIL_APP_NAME");
+        if (string.IsNullOrEmpty(name)) return;
+        HostForm.AppName = name;
+        var id = new StringBuilder("Voltare.AIL.");
+        foreach (char c in name) if (c < 128 && char.IsLetterOrDigit(c)) id.Append(c);
+        if (id.Length == 12) id.Append("App");
+        try { SetCurrentProcessExplicitAppUserModelID(id.ToString().Length > 128 ? id.ToString().Substring(0, 128) : id.ToString()); }
+        catch (EntryPointNotFoundException) { }
+        catch (DllNotFoundException) { }
+    }
+
     [STAThread]
     static void Main()
     {
+        NameApp();
         Dpi.Aware();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -2248,7 +2357,7 @@ static class Program
                 long seq = viewSeq;
                 form.BeginInvoke((Action)delegate
                 {
-                    form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : "AIL", focus, tree, hover, edge);
+                    form.ApplySize(zw, zh); form.ShowView(title.Length > 0 ? title : HostForm.AppName.Length > 0 ? HostForm.AppName : "AIL", focus, tree, hover, edge);
                     // std.app.40: paint what changed now, then tell the app which view line is on screen.
                     form.Update();
                     Outbox.Send("presented", "frame", seq, "at", System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency);

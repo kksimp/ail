@@ -31,7 +31,11 @@ try {
         try {
             $ProgressPreference = 'SilentlyContinue'
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 900 -Uri "$mirror/ail/$Tag/$asset" -OutFile $file
+            # Three tries (a slow link may drop part way; the pinned hash still checks the result), 15 minutes each.
+            for ($try = 1; $try -le 3; $try++) {
+                try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 900 -Uri "$mirror/ail/$Tag/$asset" -OutFile $file; break }
+                catch { Remove-Item -Force $file -ErrorAction SilentlyContinue; if ($try -eq 3) { throw }; Write-Host "fetch-seed: mirror download stopped (try $try of 3); retrying" }
+            }
             # A mirror copy that fails the pinned hash is discarded and the release is tried.
             if ((Get-FileHash -Algorithm SHA256 $file).Hash.ToLower() -eq $want) { $plain = $true } else {
                 Remove-Item -Force $file

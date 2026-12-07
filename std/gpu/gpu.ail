@@ -12,6 +12,7 @@ use std.mem
 use std.env
 use std.gpu.ptx
 use std.gpu.msl
+use std.time
 
 extern c "/usr/lib/libSystem.B.dylib" fn memcpy(dst int, src int, n int) int
 extern c "ail:rt" fn gpu_vec_sync() int
@@ -50,6 +51,13 @@ struct LibCache
     arena int = 0
     arena_host int = 0
     arena_cap int = 0
+    ## CUDA (std.gpu.58): the stream of replayed runs, the shape of the last run (`cu_shape`) and the graph captured for it
+    ## (an instantiated `CUgraphExec`, 0 for none), and whether capturing failed once on this device.
+    cu_stream int = 0
+    cu_sig List[int] = []
+    cu_exec int = 0
+    cu_graph int = 0
+    cu_graph_off bool = false
 
 ## A block of memory both the CPU and the GPU see (std.gpu.3): shared memory, or on a discrete Vulkan device the weights of
 ## `upload` in device memory, which the host reads and writes through a staging copy (std.gpu.59).
@@ -68,6 +76,9 @@ pub struct Buffer
     vk int = 0
     ## CUDA only (std.gpu.58): the context of page-locked host memory at `base` that the device reads at `obj`.
     cu int = 0
+    ## Vulkan only (std.gpu.59): the device's state block where the buffer is mapped device memory the host reads uncached
+    ## (not `HOST_CACHED`, as the window of a discrete GPU): reads go through a cached staging copy; 0 otherwise.
+    rd int = 0
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -332,6 +343,8 @@ pub fn Buffer.take(self, n int) bytes
         return cu_read(self, n)
     if self.vk_local()
         return self.vk_staged_out(n)
+    if self.rd != 0
+        return vk_read_back(self.rd, self.obj, n)
     copy_out(self.plain(), self.base, n)
 
 ## Stores `xs` as single-precision floats from the start of the buffer
@@ -3473,9 +3486,14 @@ VK_ROW_GROUPS := 32768
 ## State block words: instance, physical device, device, queue, queue family, command pool, memory type count, native
 ## 64-bit flag, the property flags of each memory type from word 8, at word 40 1 where weights go to device memory
 ## (std.gpu.59), and the size of each memory type's heap from word 48.
-VK_ST_WORDS := 80
+VK_ST_WORDS := 96
 VK_ST_LOCAL := 40
 VK_ST_HEAPS := 48
+## std.gpu.59: the buffer of the argument blocks of translated kernels, kept between submits and grown (buffer, memory,
+## mapped address, bytes, device address from word 80), and the cached staging buffer of reads (buffer, memory, mapped
+## address, bytes from word 85).
+VK_ST_ARENA := 80
+VK_ST_RB := 85
 ## std.gpu.61: what translated kernels may use (`VK_MSL_*` bits), and the subgroup sizes: the default, smallest and largest.
 VK_ST_MSL := 41
 VK_ST_SUB := 42
@@ -3772,12 +3790,13 @@ fn vk_subgroups(pd int, api int) List[int]
 fn Device.vk_buffer(self, size int) Buffer ! GpuError
     self.vk_make(size, false)
 
-## The memory types of the mask `bits` a buffer may use, best first (std.gpu.59). A mapped buffer (`local` false) needs
+## The memory types of the mask `bits` a buffer may use, best first (std.gpu.59). A mapped buffer (`mode` 0) needs
 ## host-visible coherent memory: device memory the host maps when its heap is at least 1 GiB (Resizable BAR, an
 ## integrated GPU, lavapipe), then host memory, then the small window of device memory a discrete GPU without
 ## Resizable BAR maps (256 MiB on most AMD cards), which a few large buffers would exhaust. A device-memory buffer
-## (`local` true) takes device memory the host does not map, then any device memory, then host memory.
-fn Device.vk_types(self, bits int, local bool) List[int]
+## (`mode` 1) takes device memory the host does not map, then any device memory, then host memory. A staging buffer the
+## host reads (`mode` 2) takes host-visible coherent memory the CPU caches (`HOST_CACHED`), host memory first.
+fn Device.vk_types(self, bits int, mode int) List[int]
     mut out := List[int]()
     for want in [3, 2, 1]
         for t in 0..vk_st(self.vk, 6)
@@ -3786,9 +3805,12 @@ fn Device.vk_types(self, bits int, local bool) List[int]
                 big := vk_st(self.vk, VK_ST_HEAPS + t) >= 1073741824
                 dl := f.bit_and(1) == 1
                 hv := f.bit_and(6) == 6
+                cached := f.bit_and(8) == 8
                 mut score := 0
-                if local
+                if mode == 1
                     score = if dl and f.bit_and(2) == 0 then 3 else if dl then 2 else 1
+                elif mode == 2 and hv
+                    score = if cached and not dl then 3 else if cached then 2 else 1
                 elif hv
                     score = if dl and big then 3 else if not dl then 2 else 1
                 if score == want
@@ -3798,6 +3820,11 @@ fn Device.vk_types(self, bits int, local bool) List[int]
 ## A Vulkan buffer of `size` bytes (rounded up to whole words), zeroed: mapped for good, or with `local` in device memory
 ## the host does not map (std.gpu.59). A memory type the driver refuses for lack of room is passed over for the next.
 fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
+    self.vk_alloc(size, if local then 1 else 0)
+
+## `vk_make` with the memory types of `mode` (`vk_types`).
+fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
+    local := mode == 1
     unsafe
         words := (size + 7) / 8
         bci := vk_rec(7)
@@ -3812,8 +3839,9 @@ fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
         req := vk_rec(3)
         vkGetBufferMemoryRequirements(self.dev, buf, addr_int(req))
         mut memory := 0
+        mut flags := 0
         mut why := "no host-visible coherent memory"
-        for t in self.vk_types(vk_u32(addr_int(req), 16), local)
+        for t in self.vk_types(vk_u32(addr_int(req), 16), mode)
             if memory == 0
                 ai := vk_rec(4)
                 ai.write(5)
@@ -3827,6 +3855,7 @@ fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
                 r := vkAllocateMemory(self.dev, addr_int(ai), 0, addr_int(cell)).to_int()
                 if r == 0
                     memory = cell.read()
+                    flags = vk_st(self.vk, 8 + t)
                 else
                     why = "vkAllocateMemory failed (VkResult {r})"
         if memory == 0
@@ -3840,7 +3869,16 @@ fn Device.vk_make(self, size int, local bool) Buffer ! GpuError
         vk_check(vkMapMemory(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
         base := cell.read()
         memset(base, 0, words * 8)
-        Buffer(obj: buf, base: base, size: size, vmem: memory, dev: self.dev)
+        # device memory the CPU reads uncached (a discrete GPU's window: about 30 MB/s on an RTX 3070, issue 2319)
+        slow := flags.bit_and(1) == 1 and flags.bit_and(8) == 0 or vk_st(self.vk, VK_ST_LOCAL) == 2
+        Buffer(
+            obj: buf,
+            base: base,
+            size: size,
+            vmem: memory,
+            dev: self.dev,
+            rd: if slow then self.vk else 0,
+        )
 
 ## True for a buffer in device memory the host does not map (std.gpu.59).
 fn Buffer.vk_local(self) bool
@@ -3849,17 +3887,17 @@ fn Buffer.vk_local(self) bool
 ## A buffer for bytes the host writes once and kernels read, such as weights (std.gpu.59): device memory on a Vulkan
 ## device that keeps its weights there (a discrete GPU, or after `Device.force_local`), else `Device.buffer`.
 fn Device.weight_buffer(self, size int) Buffer ! GpuError
-    if self.vk != 0 and vk_st(self.vk, VK_ST_LOCAL) == 1
+    if self.vk != 0 and vk_st(self.vk, VK_ST_LOCAL) >= 1
         return self.vk_make(size, true)
     self.buffer(size)
 
 ## Makes this Vulkan device keep the weights of `upload`, `upload_range` and `map_range` in device memory, filled
-## through a staging copy, as a discrete GPU does (std.gpu.59), so the path is testable on any device. Call it before the
-## uploads. Nothing on Metal.
+## through a staging copy, and read the mapped buffers of `buffer` through a cached staging copy, as a discrete GPU does
+## (std.gpu.59), so the paths are testable on any device. Call it before the uploads and buffers. Nothing on Metal.
 pub fn Device.force_local(self)
     if self.vk != 0
         unsafe
-            vk_words(self.vk + 8 * VK_ST_LOCAL).write(1)
+            vk_words(self.vk + 8 * VK_ST_LOCAL).write(2)
 
 ## The bytes a staging buffer holds at a time (std.gpu.59).
 VK_STAGE_BYTES := 67108864
@@ -3891,23 +3929,40 @@ fn Buffer.vk_staged_in(self, at int, src int, n int)
 ## The first `n` bytes of this device-memory buffer, through a mapped staging buffer (std.gpu.59), after the kernels
 ## submitted before.
 fn Buffer.vk_staged_out(self, n int) bytes
+    vk_read_back(self.vk, self.obj, n)
+
+## The first `n` bytes of the Vulkan buffer `obj` of the device with state block `vk`, after the kernels submitted before:
+## one copy on the device into a staging buffer the CPU caches, kept in the state block and grown (std.gpu.59), then a
+## copy out of it. Reading device memory through a mapping is uncached and about 1,000 times slower on a discrete GPU.
+fn vk_read_back(vk int, obj int, n int) bytes
     if n <= 0
         return bytes.from_list(List[u8]())
-    st := Device(
-        dev: self.dev,
-        queue: vk_st(self.vk, 3),
-        label: "",
-        vk: self.vk,
-        libs: ref LibCache(srcs: [], libs: []),
-    )
-    stage := st.vk_make(n, false) else
-        assert(false, "std.gpu.59: no memory for a staging buffer")
-        return bytes.from_list(List[u8]())
-    vk_transfer(self.vk, self.obj, stage.obj, 0, 0, n, false) else
+    if vk_st(vk, VK_ST_RB + 3) < n
+        st := Device(
+            dev: vk_st(vk, 2),
+            queue: vk_st(vk, 3),
+            label: "",
+            vk: vk,
+            libs: ref LibCache(srcs: [], libs: []),
+        )
+        mut cap := 65536
+        while cap < n
+            cap *= 2
+        stage := st.vk_alloc(cap, 2) else
+            assert(false, "std.gpu.59: no memory for a staging buffer")
+            return bytes.from_list(List[u8]())
+        unsafe
+            if vk_st(vk, VK_ST_RB) != 0
+                vkDestroyBuffer(vk_st(vk, 2), vk_st(vk, VK_ST_RB), 0)
+                vkFreeMemory(vk_st(vk, 2), vk_st(vk, VK_ST_RB + 1), 0)
+            w := vk_words(vk + 8 * VK_ST_RB)
+            w.write(stage.obj)
+            w.offset(1).write(stage.vmem)
+            w.offset(2).write(stage.base)
+            w.offset(3).write(cap)
+    vk_transfer(vk, obj, vk_st(vk, VK_ST_RB), 0, 0, n, false) else
         assert(false, "std.gpu.59: the staging copy from the device failed")
-    out := copy_out(true, stage.base, n)
-    stage.release()
-    out
+    copy_out(true, vk_st(vk, VK_ST_RB + 2), n)
 
 ## One command buffer on the device of the state block `vk`, submitted and waited (std.gpu.59). With `n` 0 it fills the
 ## buffer `dst` with zeros; else it copies `n` bytes of buffer `src` from `soff` to buffer `dst` at `doff`. `to_dev`: the
@@ -4181,14 +4236,10 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
     for j in live
         if j.p.msl != 0
             arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
-    arena := if arena_bytes > 0 then self.vk_make(arena_bytes, false)? else Buffer(
-        obj: 0,
-        base: 0,
-        size: 0,
-        vmem: 0,
-        dev: 0,
-    )
-    arena_addr := if arena_bytes > 0 then arena.vk_address() else 0
+    if arena_bytes > 0
+        self.vk_arena(arena_bytes)?
+    arena_base := vk_st(self.vk, VK_ST_ARENA + 2)
+    arena_addr := vk_st(self.vk, VK_ST_ARENA + 4)
     unsafe
         mut total := 0
         mut sets := 0
@@ -4231,7 +4282,7 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         mut at := 0
         for j in live
             if j.p.msl != 0
-                at = self.vk_msl_job(cb.read(), j, arena.base, arena_addr, at)?
+                at = self.vk_msl_job(cb.read(), j, arena_base, arena_addr, at)?
                 vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
                 continue
             nb := j.bufs.len()
@@ -4289,8 +4340,27 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cb))
         if dpool != 0
             vkDestroyDescriptorPool(self.dev, dpool, 0)
-        if arena_bytes > 0
-            arena.release()
+
+## The mapped buffer of at least `size` bytes of argument blocks of translated kernels (std.gpu.61), kept in the state
+## block between submits and grown to a power of two (std.gpu.59): a buffer made and freed for every submit cost about a
+## millisecond a token on Windows. A submit waits for its kernels, so the next one may reuse it.
+fn Device.vk_arena(self, size int) ! GpuError
+    if vk_st(self.vk, VK_ST_ARENA + 3) >= size
+        return
+    mut cap := 4096
+    while cap < size
+        cap *= 2
+    b := self.vk_alloc(cap, 0)?
+    unsafe
+        if vk_st(self.vk, VK_ST_ARENA) != 0
+            vkDestroyBuffer(self.dev, vk_st(self.vk, VK_ST_ARENA), 0)
+            vkFreeMemory(self.dev, vk_st(self.vk, VK_ST_ARENA + 1), 0)
+        w := vk_words(self.vk + 8 * VK_ST_ARENA)
+        w.write(b.obj)
+        w.offset(1).write(b.vmem)
+        w.offset(2).write(b.base)
+        w.offset(3).write(cap)
+        w.offset(4).write(b.vk_address())
 
 ## Records one job of a translated kernel (std.gpu.61): its argument block at byte `at` of the arena (mapped at `base`,
 ## device address `addr`), the push constant, the dispatch. The next free byte of the arena.
@@ -4623,6 +4693,18 @@ extern c "libcuda.so.1|nvcuda.dll" fn cuModuleLoadDataEx(
 extern c "libcuda.so.1|nvcuda.dll" fn cuModuleGetFunction(out int, m int, name int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuModuleUnload(m int) i32
 extern c "libcuda.so.1|nvcuda.dll" fn cuGetErrorName(err int, out int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventCreate(out int, flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventRecord(ev int, stream int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventElapsedTime(ms int, start int, end int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuEventDestroy_v2(ev int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamCreate(out int, flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamSynchronize(stream int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamBeginCapture_v2(stream int, mode int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuStreamEndCapture(stream int, out int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGraphInstantiateWithFlags(out int, graph int, flags int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGraphLaunch(exec int, stream int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGraphExecDestroy(exec int) i32
+extern c "libcuda.so.1|nvcuda.dll" fn cuGraphDestroy(graph int) i32
 
 extern c "libcuda.so.1|nvcuda.dll" fn cuLaunchKernel(
     f int,
@@ -4822,6 +4904,137 @@ pub fn cuda_ptx(kind str) str ! GpuError
     ptx.from_spirv(code) else e
         return GpuError(why: "{e}")
 
+## A CUDA event recorded on the default stream now (timing only).
+fn cu_event() int
+    unsafe
+        cell := vk_rec(1)
+        cuEventCreate(addr_int(cell), 0)
+        ev := cell.read()
+        mem.free(cell)
+        cuEventRecord(ev, 0)
+        ev
+
+## Milliseconds between two recorded CUDA events, after they completed (timing only).
+fn cu_event_ms(a int, b int) float
+    unsafe
+        cell := vk_rec(1)
+        cuEventElapsedTime(addr_int(cell), a, b)
+        bits := cell.read().bit_and(4294967295)
+        mem.free(cell)
+        mut xs := List[u8]()
+        xs.push_u32_le(bits)
+        bytes.from_list(xs).f32_le(0)
+
+## Launches a translated kernel's job (std.gpu.61) of threadgroups of `width` on `stream`, its argument block at the device
+## address `blk`.
+fn cu_launch_msl(j Job, width int, blk int, stream int) i32
+    unsafe
+        arg := vk_rec(1)
+        arg.write(blk)
+        ptr := vk_rec(1)
+        ptr.write(addr_int(arg))
+        groups := (j.n + width - 1) / width
+        r := cuLaunchKernel(
+            j.p.func,
+            groups.min(CU_ROW_GROUPS),
+            (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
+            1,
+            width,
+            1,
+            1,
+            0,
+            stream,
+            addr_int(ptr),
+            0,
+        )
+        mem.free(arg)
+        mem.free(ptr)
+        r
+
+## The shape of a run of translated kernels (std.gpu.58): the arena's address, then each job's kernel, threads and
+## threadgroup width and its argument block's size. Two runs of one shape launch the same kernels with the same
+## parameters (the argument blocks are at the same addresses); only the blocks' contents differ.
+fn cu_shape(live List[Job], arena int) List[int]
+    mut sig := [arena]
+    for j in live
+        sig.push(j.p.func)
+        sig.push(j.n)
+        sig.push(j.tg)
+        sig.push(msl.args_bytes(j.bufs.len(), j.consts.len()))
+    sig
+
+## Runs `live` as a CUDA graph when this run has the shape of the last one (std.gpu.58): the kernels launched once on a
+## stream under capture become one graph, and each later run of that shape is one `cuGraphLaunch` after its argument
+## blocks were copied, in place of a launch a job (about 300 a decode token, each tens of microseconds of CPU on
+## Windows, which left the device idle: kksimp/ail#2166). False when the run is not replayed: a job outside std.gpu.61,
+## a new shape (remembered for the next run), `AIL_CUDA_GRAPH=0`, or a capture the driver refused (graphs are then off
+## for the device).
+fn Device.cu_replay(self, live List[Job], arena int) bool ! GpuError
+    if self.libs.cu_graph_off or (env.get("AIL_CUDA_GRAPH") else "") == "0"
+        return false
+    for j in live
+        if j.p.msl == 0
+            return false
+    sig := cu_shape(live, arena)
+    if sig != self.libs.cu_sig
+        self.cu_drop_graph()
+        self.libs.cu_sig = sig
+        return false
+    unsafe
+        cell := vk_rec(1)
+        if self.libs.cu_stream == 0
+            # CU_STREAM_NON_BLOCKING: the legacy default stream cannot be captured
+            if cuStreamCreate(addr_int(cell), 1).to_int() != 0
+                self.libs.cu_graph_off = true
+                mem.free(cell)
+                return false
+            self.libs.cu_stream = cell.read()
+        stream := self.libs.cu_stream
+        if self.libs.cu_exec == 0
+            # CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
+            if cuStreamBeginCapture_v2(stream, 1).to_int() != 0
+                self.libs.cu_graph_off = true
+                mem.free(cell)
+                return false
+            mut at := 0
+            mut ok := true
+            for j in live
+                width := if j.tg > 0 then j.tg else 64
+                if cu_launch_msl(j, width, arena + at, stream).to_int() != 0
+                    ok = false
+                at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
+            cell.write(0)
+            ended := cuStreamEndCapture(stream, addr_int(cell)).to_int() == 0
+            graph := cell.read()
+            if not ok or not ended or graph == 0
+                if graph != 0
+                    cuGraphDestroy(graph)
+                self.libs.cu_graph_off = true
+                mem.free(cell)
+                return false
+            cell.write(0)
+            if cuGraphInstantiateWithFlags(addr_int(cell), graph, 0).to_int() != 0
+                cuGraphDestroy(graph)
+                self.libs.cu_graph_off = true
+                mem.free(cell)
+                return false
+            self.libs.cu_graph = graph
+            self.libs.cu_exec = cell.read()
+        mem.free(cell)
+        cu_check(cuGraphLaunch(self.libs.cu_exec, stream), "cuGraphLaunch")?
+        cu_check(cuStreamSynchronize(stream), "the kernels")?
+    true
+
+## Frees the graph of the last run's shape, if any (std.gpu.58).
+fn Device.cu_drop_graph(self)
+    unsafe
+        if self.libs.cu_exec != 0
+            cuGraphExecDestroy(self.libs.cu_exec)
+            self.libs.cu_exec = 0
+        if self.libs.cu_graph != 0
+            cuGraphDestroy(self.libs.cu_graph)
+            self.libs.cu_graph = 0
+
 ## Runs the jobs in order on the default stream and waits once.
 ## A pipeline of a kernel translated from MSL (std.gpu.61) on CUDA: its SPIR-V translated again, to PTX (std.gpu.58). The
 ## block's threads are the job's, and SIMD groups are warps. `msl` holds 4 plus the kernel's flags (1 grouped, 2 SIMD).
@@ -4878,6 +5091,11 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             live.push(j)
     if live.len() == 0
         return
+    # `AIL_GPU_CU_TIMING=1` prints how long the CPU took to launch the jobs and how long the device ran them (CUDA events
+    # around them), so launch-bound runs show; `2` adds each job's device time.
+    timing := (env.get("AIL_GPU_CU_TIMING") else "0").to_int() else 0
+    t0 := time.mono_ns()
+    mut evs := List[int]()
     # std.gpu.61: the argument blocks of the translated kernels, in one block of device memory copied once.
     mut arena_bytes := 0
     for j in live
@@ -4897,34 +5115,21 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             r := cuMemcpyHtoD_v2(arena, host, arena_bytes)
             if r != 0
                 return GpuError(why: "std.gpu.58: cuMemcpyHtoD_v2 failed (CUresult {r})")
+        if timing == 0 and self.cu_replay(live, arena)?
+            return
+        if timing > 0
+            evs.push(cu_event())
         mut at := 0
         for j in live
+            if timing > 1 and evs.len() > 0
+                evs.push(cu_event())
             if j.p.msl != 0
                 width := if j.tg > 0 then j.tg else 64
                 if j.p.msl.bit_and(1) != 0 and j.n % width != 0
                     return GpuError(why: "std.gpu.61: a kernel with barriers or SIMD-group operations runs {j.n} threads, not whole threadgroups of {width}")
                 if j.p.msl.bit_and(2) != 0 and width % 32 != 0
                     return GpuError(why: "std.gpu.61: a threadgroup of {width} threads is not whole SIMD groups")
-                arg := vk_rec(1)
-                arg.write(arena + at)
-                ptr := vk_rec(1)
-                ptr.write(addr_int(arg))
-                groups := (j.n + width - 1) / width
-                r := cuLaunchKernel(
-                    j.p.func,
-                    groups.min(CU_ROW_GROUPS),
-                    (groups + CU_ROW_GROUPS - 1) / CU_ROW_GROUPS,
-                    1,
-                    width,
-                    1,
-                    1,
-                    0,
-                    0,
-                    addr_int(ptr),
-                    0,
-                )
-                mem.free(arg)
-                mem.free(ptr)
+                r := cu_launch_msl(j, width, arena + at, 0)
                 at += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
                 cu_check(r, "cuLaunchKernel")?
                 continue
@@ -4957,4 +5162,17 @@ fn Device.cu_run(self, jobs List[Job]) ! GpuError
             mem.free(args)
             mem.free(ptrs)
             cu_check(r, "cuLaunchKernel")?
+        if timing > 0
+            evs.push(cu_event())
+        t1 := time.mono_ns()
         cu_check(cuCtxSynchronize(), "the kernels")?
+        if timing > 0
+            t2 := time.mono_ns()
+            all := cu_event_ms(evs[0], evs[evs.len() - 1])
+            io.eprint("cuda run: {live.len()} jobs, launched in {(t1 - t0).to_float() / 1000000.0:.3} ms, device {all:.3} ms, wall {(t2 - t0).to_float() / 1000000.0:.3} ms")
+            if timing > 1
+                for i in 0..live.len()
+                    j := live[i]
+                    io.eprint("  job {i}: n {j.n} tg {j.tg} bufs {j.bufs.len()} device {1000.0 * cu_event_ms(evs[i + 1], evs[i + 2]):.1} us")
+            for e in evs
+                cuEventDestroy_v2(e)
