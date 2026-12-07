@@ -891,6 +891,18 @@ fn main() ! gpu.GpuError
     print(cache.take(34).i8(2))          # 127: 1.0 over the scale 1 / 127
 ```
 
+**std.gpu.62** — *(experimental)* Model options of the Prefiller. `TokenCfg` gains `act` (0 SwiGLU, 1 GeGLU with GELU in
+its tanh form), `att_scale` (0 for `1 / sqrt(hd)`), `att_cap` (scores become `cap * tanh(s / cap)`), `swa` (the window: a
+token at position `p` attends `p - swa + 1 .. p`) and `freqs_swa` (the window layers' rotation frequencies); `TokenLayer` gains
+`qn` and `kn` (the RMSNorm of each query and key head after the qkv product, before RoPE: `hd` weights shared by
+the heads, or `nh * hd` and `nkv * hd` for one norm over all of them), `post1` and `post2` (the RMSNorm of the attention's and
+of the feed-forward's output before each is added to the residual) and `swa`. The query width `nh * hd` may differ from `dim`.
+All default to none. `Decoder.plain()` is whether a model has none of them and `nh * hd` is `dim`. A model that is not runs in the float modes
+with K-quant matrices only: `Decoder.step` then runs its own plan (the products with `f32` inputs, the q and k norms before
+RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
+and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
+The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
@@ -898,7 +910,9 @@ fn main() ! gpu.GpuError
 It fails with a `GpuError` of this rule where there is no driver or no device; off macOS, `gpu.open()` opens it where a CUDA
 driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
-wrote. Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
+wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
+it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
+Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
 into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
@@ -925,8 +939,12 @@ a host-visible staging buffer (at most 64 MiB a copy) before the call returns, a
 after it; `Buffer.put_range`, `Buffer.take` and the `read_*` and `write_*` methods of such a buffer go through a
 staging copy too. `dev.buffer(size)` stays host-visible: device memory the host maps where that heap is at least
 1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
-BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. `dev.force_local()`
-makes any Vulkan device keep uploads in device memory, for testing; on Metal it does nothing. *(ADR 1495)*
+BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
+device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
+the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
+argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. `dev.force_local()` makes any
+Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
+nothing. *(ADR 1495)*
 
 ```ail rules=std.gpu.59 norun
 use std.gpu

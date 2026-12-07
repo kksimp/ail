@@ -34,7 +34,7 @@ The full set of import paths, which the compiler's module list
 |---|---|
 | `std.app`, `std.args`, `std.attach`, `std.audio`, `std.barcode`, `std.base32`, `std.base58`, `std.bigint`, `std.bitset`, `std.bloom`, `std.cbor`, `std.cron`, `std.csv`, `std.db`, `std.decimal`, `std.encoding`, `std.feed`, `std.file`, `std.gfx`, `std.gpu`, `std.graphql`, `std.html`, `std.humanize`, `std.i18n`, `std.ini`, `std.jobs`, `std.jwt`, `std.kv`, `std.lane`, `std.log`, `std.lru`, `std.markdown`, `std.mcp`, `std.msgpack`, `std.neural`, `std.oauth2`, `std.ordcoll`, `std.protobuf`, `std.qr`, `std.resilience`, `std.screen`, `std.semver`, `std.sqlite`, `std.stats`, `std.tar`, `std.template`, `std.term`, `std.test`, `std.textdiff`, `std.textwrap`, `std.throttle`, `std.toml`, `std.unicode`, `std.url`, `std.uuid`, `std.validate`, `std.wasm`, `std.xml`, `std.yaml` | the last name (`csv`) |
 | `std.net.http`, `std.time.date` | `http`, `date` |
-| `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `imageops`, `png`, `webp` |
+| `std.media.webm`, `std.video.vp9`, `std.audio.opus`, `std.image`, `std.image.avif`, `std.image.gif`, `std.image.jpeg`, `std.image.jxl`, `std.image.ops`, `std.image.png`, `std.image.webp` | `webm`, `vp9`, `opus`, `image`, `avif`, `gif`, `jpeg`, `jxl`, `imageops`, `png`, `webp` |
 | `std.attach.serve`, `std.audio.device`, `std.cloud.s3`, `std.db.mysql`, `std.db.postgres`, `std.db.redis`, `std.gfx.host`, `std.gpu.decode`, `std.gpu.layer`, `std.gpu.kquant`, `std.gpu.kv8`, `std.gpu.quant`, `std.gpu.token`, `std.gfx.watch`, `std.net.fileserve`, `std.net.grpc`, `std.net.http2`, `std.net.imap`, `std.net.jar`, `std.net.smtp`, `std.net.sse`, `std.net.web`, `std.net.websocket`, `std.screen.cells`, `std.screen.pixels`, `std.screen.view`, `std.ui.widgets` | the last name, and always with `use` (`std.use.4`) |
 
 `use std` itself, or any `std.NAME` that is not in the index, is a
@@ -828,6 +828,37 @@ use std.env
 fn main()
     h := env.home() else "none"
     print(h.len() > 0)
+```
+
+**std.env.7** — `set(name str, value str)` sets an environment variable of the
+program itself. From then on `env.get`, `env.vars`, the std modules that read
+the environment (`std.log`'s `LOG_LEVEL` and `LOG_FILE`, for example) and child
+processes started later see the new value; a process already running does not.
+On Windows a name matches whatever its case (`std.env.5`). A name that is empty
+or holds `=` or a NUL byte, or a value that holds a NUL byte, traps. The change
+is safe beside other tasks reading the environment: each reads either the old
+environment or the new one. It needs the `env` capability, and a run policy
+must cover `name` (`eff.allow.6`). *(ADR 1544)*
+
+```ail rules=std.env.7
+use std.env
+
+fn main()
+    env.set("AIL_SPEC_SET", "on")
+    print(env.get("AIL_SPEC_SET") else "unset")   # on
+```
+
+**std.env.8** — `unset(name str)` removes an environment variable of the
+program itself, with the same reach and the same safety as `std.env.7`.
+Removing a variable that is not set does nothing. *(ADR 1544)*
+
+```ail rules=std.env.8
+use std.env
+
+fn main()
+    env.set("AIL_SPEC_UNSET", "on")
+    env.unset("AIL_SPEC_UNSET")
+    print(env.get("AIL_SPEC_UNSET") else "unset")   # unset
 ```
 
 ## Paths: `std.path`
@@ -1734,6 +1765,34 @@ fn main()
         print(err.kind)                    # proc.ProcKind.NotFound
 ```
 
+**std.proc.17** — `start_detached(cmd str, args List[str], opts RunOptions)
+int ! ProcError` starts a program that outlives this one and returns its
+process id. The program is found and started as by `start_with`, in `cwd`
+with the environment of `std.proc.13`, but it gets this program's own
+standard input, output and error (no pipes) and every descriptor that stays
+open in children, such as listeners (`std.net.103`) and UDP sockets
+(`std.net.118`). Nothing waits for it or kills it: `std.proc.7` does not
+apply, and it keeps running when this program exits. It runs in a session of
+its own (a process group of its own on Windows), so a terminal's interrupt or
+hang-up meant for this program doesn't reach it, and once it exits the system
+reaps it. Options with `input`, `data` or `timeout_ms` set trap. Failures are
+those of `start` (`std.proc.1`, `std.proc.12`). A program hands its sockets
+to a new version of itself with it: it passes `l.fd()` and `u.fd()` as
+arguments, the new process adopts them (`ListenOptions.fd`), and the old one
+finishes its requests and exits. Needs the `proc` and `io` capabilities.
+*(ADR 1545)*
+
+```ail norun rules=std.proc.17
+use std.env
+use std.net
+use std.proc
+
+fn main() !
+    l := net.listen_with("0.0.0.0:8080", net.listen_options())?
+    pid := proc.start_detached(env.program(), ["--listener-fd", "{l.fd()}"], proc.options())?
+    print("new server: process {pid}")
+```
+
 ## Signals: `std.os`
 
 **std.os.1** — `signals(names List[str]) Channel[str]` returns a channel that
@@ -2022,6 +2081,21 @@ fn main() !
     l := net.listen_with("0.0.0.0:8080", o)?
     print("listening on descriptor {l.fd()}")
     l.close()
+```
+
+**std.net.117** — `udp_with(addr str, opts ListenOptions) Udp ! NetError` is `udp` (`std.net.73`) with the options of `std.net.103`: `reuse_port` true sets `SO_REUSEPORT` before binding, so UDP sockets of any process of the same user can bind the same address and port, each also asking for it (kind `other` on Windows); `fd` 0 or more adopts an inherited UDP socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't an IPv4 UDP socket fails with kind `bad_request`, and Windows fails with kind `other`. `backlog` is checked as for `listen_with` and otherwise unused. Effects and policy are those of `udp`. *(ADR 1545)*
+
+**std.net.118** — `u.fd() int` is the UDP socket's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS it stays open in child processes, including a detached one (`std.proc.17`), so a server's UDP port (QUIC, DNS) moves to a new version of the server with `udp_with` as its listeners do. *(ADR 1545)*
+
+```ail norun rules=std.net.117,std.net.118
+use std.net
+
+fn main() !
+    mut o := net.listen_options()
+    o.reuse_port = true
+    u := net.udp_with("0.0.0.0:4433", o)?
+    print("UDP on descriptor {u.fd()}")
+    u.close()
 ```
 
 **std.net.13** — `connect_tls(host str, port int) Conn ! NetError` connects
@@ -2825,9 +2899,9 @@ fn main() !
     tunnel(l.accept()?)?
 ```
 
-**std.net.117** — `wait_readable(conns List[Conn], ms int) int ! NetError` waits until one of `conns` has something to read and returns its index; when several have, the lowest. A connection is ready when it holds bytes already read into its buffer or decrypted TLS plaintext, when its socket has bytes, or when it has reached its end or failed (a read then says which). It returns -1 when none is ready after `ms` milliseconds; 0 or less polls once without waiting. It reads nothing, so a TLS connection that is ready may still wait in `read_bytes` for the rest of a record. An empty list or more than 1024 connections fails with kind `other`, a closed connection with kind `closed`. With it one task serves several connections, each still used from that task alone (std.net.41). *(ADR 1544)*
+**std.net.119** — `wait_readable(conns List[Conn], ms int) int ! NetError` waits until one of `conns` has something to read and returns its index; when several have, the lowest. A connection is ready when it holds bytes already read into its buffer or decrypted TLS plaintext, when its socket has bytes, or when it has reached its end or failed (a read then says which). It returns -1 when none is ready after `ms` milliseconds; 0 or less polls once without waiting. It reads nothing, so a TLS connection that is ready may still wait in `read_bytes` for the rest of a record. An empty list or more than 1024 connections fails with kind `other`, a closed connection with kind `closed`. With it one task serves several connections, each still used from that task alone (std.net.41). *(ADR 1549)*
 
-```ail norun rules=std.net.117
+```ail norun rules=std.net.119
 use std.net
 
 fn main() !
@@ -5523,8 +5597,9 @@ Q8_0 `d * q`, `d` and `dmin` the half-precision numbers of the block read as `f3
 order and rounding of std.tensor.7, so the result is the same on every target. The call traps (naming the sizes) for another
 `kind`, a negative `m`, an `x` that is not 2-D, a `k` that is not a multiple of the block size, or a `w` whose length is not
 exactly `m * (k / block) * block bytes`. It runs on the calling thread; split the rows of `w` to use several. Rows are
-dequantised one at a time into a `k`-element buffer, so no copy of all the weights is made. It differs from `rows_q4_k` and
-its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498)*
+dequantised a few at a time (vector kernels on x86-64 and ARM64) into a buffer of at most `16 k` elements, so no copy of
+all the weights is made; with 8 or fewer columns 16 rows share each vector of sums. It differs from `rows_q4_k` and
+its kin (`type.bytes.33`), which multiply by activations quantised to `i8` in integer sums. Native only. *(ADR 1498, ADR 1547)*
 
 ```ail rules=std.tensor.28
 fn main()

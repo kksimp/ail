@@ -115,6 +115,7 @@ aren't run.
 | std | [Standard library: graphql](std-graphql.md) | `std` | Drafted |
 | std | [Standard library: GIF](std-gif.md) | `std` | Drafted |
 | std | [Standard library: AVIF](std-avif.md) | `std` | Drafted |
+| std | [Standard library: JPEG XL](std-jxl.md) | `std` | Drafted |
 | std | [Standard library: WebP](std-webp.md) | `std` | Drafted |
 | std | [Standard library: regex](std-regex.md) | `std` | Drafted |
 | std | [Standard library: feed](std-feed.md) | `std` | Drafted |
