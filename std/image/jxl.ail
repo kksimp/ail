@@ -4283,10 +4283,7 @@ fn pad_rows(a List[float], w int, h int, y0 int, y1 int) List[float]
         out.push(a[row + mirror(-3, w)])
         out.push(a[row + mirror(-2, w)])
         out.push(a[row + mirror(-1, w)])
-        mut x := 0
-        while x < w
-            out.push(a[row + x])
-            x += 1
+        out.extend(a[row..row + w])
         out.push(a[row + mirror(w, w)])
         out.push(a[row + mirror(w + 1, w)])
         out.push(a[row + mirror(w + 2, w)])
@@ -4534,6 +4531,13 @@ fn xyb_run8(
     xs := img[0]
     ys := img[1]
     bs := img[2]
+    plain := mat.len() == 0 and hlg.len() == 0
+    # Encoder.code written out for the plain case: the bin's first code, then the
+    # thresholds above it.
+    st := enc.start
+    th := enc.thr
+    nb := enc.bins.to_float()
+    mx := enc.maxv
     mut i := i0
     while i < i1
         xv := xs[i]
@@ -4547,10 +4551,31 @@ fn xyb_run8(
         lr := m00 * l + m01 * mm + m02 * sv
         lg := m10 * l + m11 * mm + m12 * sv
         lb := m20 * l + m21 * mm + m22 * sv
-        if mat.len() == 0 and hlg.len() == 0
-            o.push(enc.code(lr).to_u8())
-            o.push(enc.code(lg).to_u8())
-            o.push(enc.code(lb).to_u8())
+        if plain
+            mut cr := 0
+            if lr >= 1.0
+                cr = mx
+            elif lr > 0.0
+                cr = st[(lr * nb).to_int()]
+                while cr < mx and th[cr + 1] <= lr
+                    cr += 1
+            mut cg := 0
+            if lg >= 1.0
+                cg = mx
+            elif lg > 0.0
+                cg = st[(lg * nb).to_int()]
+                while cg < mx and th[cg + 1] <= lg
+                    cg += 1
+            mut cbl := 0
+            if lb >= 1.0
+                cbl = mx
+            elif lb > 0.0
+                cbl = st[(lb * nb).to_int()]
+                while cbl < mx and th[cbl + 1] <= lb
+                    cbl += 1
+            o.push(cr.to_u8())
+            o.push(cg.to_u8())
+            o.push(cbl.to_u8())
         else
             c := to_display(mat, hlg, lr, lg, lb)
             o.push(enc.code(c[0]).to_u8())
