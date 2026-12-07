@@ -1316,3 +1316,5 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1478](1478-empty-tables-allocate-on-first-insert.md) | Native maps: an empty `Map` or `Set` points its arrays at one shared zero block and makes them at the first insert (mem.layout.5) *(delegated)* | Accepted | 2026-12-03 |
 | [1481](1481-small-struct-fields-in-place.md) | A small struct field is stored in its parent struct's slots (mem.layout.6) *(delegated)* | Accepted | 2026-12-03 |
 | [1482](1482-list-fields-in-place.md) | A struct's list field keeps its header words in the struct (mem.layout.7) *(delegated)* | Accepted | 2026-12-03 |
+| [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
+| [1541](1541-low-pause-collector.md) | Native: a low-pause collector (SATB marking in slices, store barrier), chosen automatically for programs that serve; `--gc` and the `ail.pkg` key override it | Accepted | 2026-12-05 |
