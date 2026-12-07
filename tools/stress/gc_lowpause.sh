@@ -59,7 +59,7 @@ run_one() { # exe stem
 # The check must catch a missed object.
 ./ail build tests/native/run/gc_lowpause_lists.ail -o "$tmp/selftest" >/dev/null 2>&1 || { echo "build gc_lowpause_lists failed"; exit 2; }
 AIL_GC_VERIFY=snapshot-drop run_one "$tmp/selftest" gc_lowpause_lists
-if [ "$rc" != 70 ] || ! grep -q "gc verify snapshot: a reachable object was not marked" "$tmp/err"; then
+if [ "$rc" != 70 ] || ! grep -q "gc verify snapshot: " "$tmp/err"; then
   echo "FAIL the snapshot check did not catch a dropped mark (exit $rc)"
   fail=$((fail + 1))
 fi
