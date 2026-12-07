@@ -2274,6 +2274,8 @@ fn pass_shift_max(f FrameHdr, p int) int
 
 struct Decoded
     chans List[Chan]
+    # A last, whole 8-bit colour frame as RGBA bytes, `chans` left empty (see whole_rgba8).
+    px8 List[u8]
     w int
     h int
     rgb bool
@@ -2473,7 +2475,7 @@ fn decode_frame(
     if f.ups > 1
         wt := up_weights(m, f.ups)
         chans = [upsample_chan(c, fw, fh, f.ups, wt, f.cw, f.ch) par for c in chans]
-        return Decoded(chans: chans, w: f.cw, h: f.ch, rgb: false, xyb: [])
+        return Decoded(chans: chans, px8: [], w: f.cw, h: f.ch, rgb: false, xyb: [])
     # An XYB modular frame (I.3, used as a patch source): Y, X and B scaled by the LF
     # dequant factors, B relative to Y.
     mut xyb := List[List[float]]()
@@ -2487,7 +2489,7 @@ fn decode_frame(
             px.push(chans[1].d[k].to_float() * mlf[0] / 128.0)
             pb.push(chans[2].d[k].to_float() * mlf[2] / 128.0 + yv)
         xyb = [px, py, pb]
-    Decoded(chans: chans, w: fw, h: fh, rgb: false, xyb: xyb)
+    Decoded(chans: chans, px8: [], w: fw, h: fh, rgb: false, xyb: xyb)
 
 # ---------------------------------------------------------------- VarDCT (18181-1 I, std.jxl.8)
 
@@ -3551,23 +3553,29 @@ fn lf_smooth(lf List[List[float]], w int, h int, steps List[float]) List[List[fl
 
 # Gaborish (J.2): a 3x3 smoothing with mirrored edges.
 fn gaborish(img List[List[float]], w int, h int) List[List[float]]
-    # The planes are independent: the three calls run as a fork-join (conc.par.15).
-    a0 := img[0]
-    a1 := img[1]
-    a2 := img[2]
-    g0 := gab_plane(a0, w, h)
-    g1 := gab_plane(a1, w, h)
-    g2 := gab_plane(a2, w, h)
-    [g0, g1, g2]
+    # Bands of 64 rows of the three planes, all on all cores, joined in order.
+    nb := cdiv(h, 64)
+    parts := [
+        gab_rows(img[k / nb], w, h, (k % nb) * 64, ((k % nb) * 64 + 64).min(h)) par
+        for k in 0..3 * nb
+    ]
+    mut out := List[List[float]]()
+    for c in 0..3
+        mut o := List[float]()
+        o.reserve(w * h)
+        for k in 0..nb
+            o.extend(parts[c * nb + k])
+        out.push(o)
+    out
 
-fn gab_plane(a List[float], w int, h int) List[float]
+fn gab_rows(a List[float], w int, h int, y0 int, y1 int) List[float]
     w1 := 0.115169525
     w2 := 0.061248592
     norm := 1.0 + 4.0 * (w1 + w2)
     mut o := List[float]()
-    o.reserve(w * h)
-    mut y := 0
-    while y < h
+    o.reserve(w * (y1 - y0))
+    mut y := y0
+    while y < y1
         ym := mirror(y - 1, h) * w
         yp := mirror(y + 1, h) * w
         yc := y * w
@@ -3775,15 +3783,22 @@ fn pad3(a List[float], w int, h int) List[float]
     mut y := -3
     while y < h + 3
         row := mirror(y, h) * w
-        mut x := -3
-        while x < w + 3
-            out.push(a[row + mirror(x, w)])
+        out.push(a[row + mirror(-3, w)])
+        out.push(a[row + mirror(-2, w)])
+        out.push(a[row + mirror(-1, w)])
+        mut x := 0
+        while x < w
+            out.push(a[row + x])
             x += 1
+        out.push(a[row + mirror(w, w)])
+        out.push(a[row + mirror(w + 1, w)])
+        out.push(a[row + mirror(w + 2, w)])
         y += 1
     out
 
-# 2x upsampling (K.2) with the default weights: each output sample is a 5x5 weighted
-# sum of the input around it, clamped to that window's range; cropped to `ow` x `oh`.
+# Upsampling by k = 2, 4 or 8 (K.2) with the weights `wt`: each output sample is a 5x5
+# weighted sum of the input around it, clamped to that window's range; cropped to
+# `ow` x `oh`.
 fn upsample(a List[float], w int, h int, k int, wt List[float], ow int, oh int) List[float]
     # Output sub-position (oy, ox) of k x k uses taps of the n x n symmetric matrix
     # (n = 5k/2) kept as its upper triangle: row oy * 5 + ky, the grid flipped for the
@@ -3930,6 +3945,76 @@ fn xyb_run(img List[List[float]], enc Encoder, mat List[float], i0 int, i1 int) 
             bl.push(enc.code(mat[6] * lr + mat[7] * lg + mat[8] * lb))
         i += 1
     [r, g, bl]
+
+# Whether a frame is the whole image as is: the last frame, shown on the full canvas
+# with nothing under it, 8-bit RGB with no extra channels, in a still image. Its RGBA
+# bytes are then made straight from XYB, skipping the integer planes.
+fn whole_rgba8(f FrameHdr, m Meta) bool
+    f.kind == 0
+        and f.is_last
+        and f.blend == 0
+        and not f.has_crop
+        and not m.anim
+        and m.extras.len() == 0
+        and m.depth.bits == 8
+        and not m.depth.float
+        and m.space != 1
+
+fn xyb_to_rgba8(img List[List[float]], n int, m Meta) List[u8]
+    enc := if m.icc then encoder(255, 8, m.gamma) else encoder(255, m.tf, m.gamma)
+    mat := if m.icc then List[float]() else srgb_to(m)
+    parts := [
+        xyb_run8(img, enc, mat, k * 32768, (k * 32768 + 32768).min(n)) par
+        for k in 0..cdiv(n, 32768)
+    ]
+    mut out := List[u8]()
+    out.reserve(n * 4)
+    for part in parts
+        out.extend(part)
+    out
+
+# xyb_run with each pixel written as R, G, B and 255.
+fn xyb_run8(img List[List[float]], enc Encoder, mat List[float], i0 int, i1 int) List[u8]
+    bias := 0.0037930732552754493
+    cb := bias.cbrt()
+    m00 := 11.031566901960783
+    m01 := -9.866943921568629
+    m02 := -0.16462299647058826
+    m10 := -3.254147380392157
+    m11 := 4.418770392156863
+    m12 := -0.16462299647058826
+    m20 := -3.6588512862745097
+    m21 := 2.7129230470588235
+    m22 := 1.9459282392156863
+    mut o := List[u8]()
+    o.reserve((i1 - i0) * 4)
+    xs := img[0]
+    ys := img[1]
+    bs := img[2]
+    mut i := i0
+    while i < i1
+        xv := xs[i]
+        yv := ys[i]
+        l0 := yv + xv + cb
+        m0 := yv - xv + cb
+        s0 := bs[i] + cb
+        l := l0 * l0 * l0 - bias
+        mm := m0 * m0 * m0 - bias
+        sv := s0 * s0 * s0 - bias
+        lr := m00 * l + m01 * mm + m02 * sv
+        lg := m10 * l + m11 * mm + m12 * sv
+        lb := m20 * l + m21 * mm + m22 * sv
+        if mat.len() == 0
+            o.push(enc.code(lr).to_u8())
+            o.push(enc.code(lg).to_u8())
+            o.push(enc.code(lb).to_u8())
+        else
+            o.push(enc.code(mat[0] * lr + mat[1] * lg + mat[2] * lb).to_u8())
+            o.push(enc.code(mat[3] * lr + mat[4] * lg + mat[5] * lb).to_u8())
+            o.push(enc.code(mat[6] * lr + mat[7] * lg + mat[8] * lb).to_u8())
+        o.push(255.to_u8())
+        i += 1
+    o
 
 # YCbCr to RGB (the JPEG/JFIF matrix, I.2.10, std.jxl.10): the planes are Cb, Y, Cr with Y
 # centred on 0, so 128/255 is added back.
@@ -4595,6 +4680,15 @@ fn decode_vardct(
         u1 := upsample(p1, fw, fh, f.ups, wt, ow, oh)
         u2 := upsample(p2, fw, fh, f.ups, wt, ow, oh)
         out = [u0, u1, u2]
+    if not f.ycc and whole_rgba8(f, m)
+        return Decoded(
+            chans: [],
+            px8: xyb_to_rgba8(out, ow * oh, m),
+            w: ow,
+            h: oh,
+            rgb: true,
+            xyb: [],
+        )
     mut chans := if f.ycc then ycc_to_rgb(out, ow * oh, (1 << m.depth.bits) - 1) else xyb_to_rgb(
         out,
         ow * oh,
@@ -4613,6 +4707,7 @@ fn decode_vardct(
     # An LF frame keeps its XYB samples for the frame it serves.
     Decoded(
         chans: chans,
+        px8: [],
         w: ow,
         h: oh,
         rgb: true,
@@ -5601,6 +5696,12 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         if f.kind == 2 and dc.xyb.len() == 3
             xrefs[f.save_as] = place_xyb(dc, f, cw, chh)
             continue
+        if dc.px8.len() > 0
+            frames.push(Frame(
+                img: image.Image(width: cw, height: chh, pixels: bytes.from_list(dc.px8)),
+                delay_ms: 0,
+            ))
+            break
         px := to_rgba(dc, m)?
         if f.kind == 0 or f.kind == 3
             if f.blend != 0 or f.has_crop
