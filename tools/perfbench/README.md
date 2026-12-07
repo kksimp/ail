@@ -93,7 +93,8 @@ and any edit rebuilds the whole program.
 (a name, four tags, sixteen numbers) and replaces an old one, timed one request at a time;
 twins in C (malloc/free) and Rust. `python3 -I tools/perfbench/latency/run.py [--runs N]
 [--threads N]` checks the outputs agree and gives the median over runs of p50, p99, p99.9 and the
-worst request, the collector's worst pause (`gc.stats()`, mem.gc.8) and peak RSS. Baseline, same
+worst request, the collector's worst pause over the whole run (setup included: `max_pause_us`
+has no reset), its total pause inside the timed loop (`gc.stats()`, mem.gc.8) and peak RSS. Baseline, same
 host and commit, AIL_THREADS=1, 2,000,000 requests, 5 runs:
 
 | lang | p50 us | p99 us | p99.9 us | max us | gc max pause us | MB |

@@ -7,8 +7,10 @@ Builds each program of this directory with `ail build` (twice: the default colle
 runs it --runs times (default 5, AIL_THREADS=1 unless --threads), checks that the standard output
 is the same for every language, and reports the median over runs of each request-time
 percentile (p50, p99, p99.9) and of the worst request, the peak resident set (MB, from wait4),
-the wall time, and for AIL the collector's worst pause and collection count (`gc.stats()`,
-mem.gc.8). Each program prints `lat_ns p50 A p99 B p999 C max D` on standard error.
+the wall time, and for AIL from `gc.stats()` (mem.gc.8): the worst pause of the whole run
+(`max_pause_us` has no reset, so it includes the setup before the timed loop), the total
+pause time inside the timed loop, and the loop's collection count. Each program prints
+`lat_ns p50 A p99 B p999 C max D` on standard error.
 Measurement only (ADR 0070).
 """
 import argparse, os, re, shutil, statistics, subprocess, sys, tempfile, time
@@ -69,8 +71,8 @@ def main():
     only = set(a.only.split(",")) if a.only else None
     env = dict(os.environ, AIL_THREADS=a.threads)
     tmp = tempfile.mkdtemp(prefix="lat")
-    lines = ["| program | lang | p50 us | p99 us | p99.9 us | max us | gc max pause us | collections | MB | s |",
-             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    lines = ["| program | lang | p50 us | p99 us | p99.9 us | max us | gc max pause us (whole run) | gc pause us (loop total) | collections | MB | s |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     try:
         for name, argv in PROGS:
             if only and name not in only:
@@ -87,12 +89,13 @@ def main():
                         raise RuntimeError("%s %s: output differs: %r vs %r" % (name, lang, out, want))
                     m = LAT.search(err)
                     g = GC.search(err)
-                    rs.append([int(v) for v in m.groups()] + ([int(g.group(2)), int(g.group(1))] if g else [None, None]) + [rss, wall])
+                    rs.append([int(v) for v in m.groups()] + ([int(g.group(2)), int(g.group(3)), int(g.group(1))] if g else [None, None, None]) + [rss, wall])
                 med = lambda i: statistics.median(r[i] for r in rs) if rs[0][i] is not None else None
                 f = lambda v, d=1000.0, p="%.1f": (p % (v / d)) if v is not None else ""
-                lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
                     name, lang, f(med(0), 1000.0, "%.2f"), f(med(1)), f(med(2)), f(med(3), 1000.0, "%.0f"),
-                    f(med(4), 1.0, "%.0f"), f(med(5), 1.0, "%.0f"), f(med(6), 1.0, "%.0f"), f(med(7), 1.0, "%.2f")))
+                    f(med(4), 1.0, "%.0f"), f(med(5), 1.0, "%.0f"), f(med(6), 1.0, "%.0f"), f(med(7), 1.0, "%.0f"),
+                    f(med(8), 1.0, "%.2f")))
                 print(lines[-1], file=sys.stderr, flush=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
