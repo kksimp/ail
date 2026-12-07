@@ -27,14 +27,18 @@ class Fmt(C.Structure):
     _fields_ = [('n', C.c_uint32), ('t', C.c_int), ('e', C.c_int), ('a', C.c_size_t)]
 
 def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, scale=1, icc=None):
-    a = np.ascontiguousarray(a, np.uint8)
+    # float32 and float16 arrays are written as floating-point samples (32 bits with an 8-bit
+    # exponent, 16 with 5); anything else as 8 bits.
+    fl = {np.dtype(np.float32): (32, 8, 0), np.dtype(np.float16): (16, 5, 5)}.get(np.asarray(a).dtype)
+    a = np.ascontiguousarray(a, np.asarray(a).dtype if fl else np.uint8)
     h, w = a.shape[:2]; nc = 1 if a.ndim == 2 else a.shape[2]
+    bits, ebits, dtype = fl or (8, 0, 2)
     enc = lib.JxlEncoderCreate(None)
     bi = (C.c_uint8 * 512)(); lib.JxlEncoderInitBasicInfo(bi)
     u32 = lambda off, v: C.c_uint32.from_buffer(bi, off).__setattr__('value', v)
     u32(4, w * scale); u32(8, h * scale);  # scale: frames given already downsampled
-    u32(12, 8); u32(36, int(lossless)); u32(52, min(nc, 3))
-    if nc == 4: u32(56, 1); u32(60, 8)  # one extra channel: 8-bit alpha
+    u32(12, bits); u32(16, ebits); u32(36, int(lossless)); u32(52, min(nc, 3))
+    if nc == 4: u32(56, 1); u32(60, bits); u32(64, ebits)  # one extra channel: alpha
     assert lib.JxlEncoderSetBasicInfo(enc, bi) == 0, 'basic info'
     if icc is not None:
         lib.JxlEncoderSetICCProfile.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t]
@@ -52,7 +56,7 @@ def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, sca
         assert lib.JxlEncoderSetFrameLossless(fs, 1) == 0
     else:
         assert lib.JxlEncoderSetFrameDistance(fs, distance) == 0
-    pf = Fmt(nc, 2, 0, 0)
+    pf = Fmt(nc, dtype, 0, 0)
     buf = a.tobytes()
     assert lib.JxlEncoderAddImageFrame(fs, C.byref(pf), buf, len(buf)) == 0, 'frame'
     lib.JxlEncoderCloseInput(enc)
@@ -65,3 +69,4 @@ def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, sca
     lib.JxlEncoderDestroy(enc)
     assert st == 0, ('process', st)
     return bytes(out)
+
