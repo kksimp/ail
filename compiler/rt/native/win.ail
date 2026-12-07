@@ -720,7 +720,8 @@ fn win_pipe_take(h int, buf int, cap int, n int) int
 ## Start `cmd` with `args` on three pipes: the process handle, or 0 with the
 ## error slot set. The parent's ends of the child's input, output and error
 ## are left in `st` + 32, + 40 and + 48 and its process id at `st` + 56 (`st`
-## is a block of 64 zeroed bytes). `ibuf` sizes the input pipe.
+## is a block of 64 zeroed bytes). `ibuf` sizes the input pipe; -1 starts it
+## detached, with no pipes (std.proc.17).
 fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     exe := win_find(proc_opt_cmd(cmd, opts))
     if exe == 0
@@ -767,6 +768,9 @@ fn win_launch(cmd str, args List[int], at str, st int, ibuf int, opts int) int
     win_wide_raw(wline, line)
     wexe := alloc(2 * (os_c_len(exe) + 4), KIND_BYTES)
     win_wide(wexe, os_c_len(exe) + 4, exe)
+    # std.proc.17 (proc_detach.ail): no pipes, this program's own streams.
+    if ibuf < 0
+        return pd_win_create(cmd, if script then 0 else wexe, wline, wenv, wcwd, st, at)
     # Three pipes; the child's ends are inheritable, ours are not.
     sa := alloc_z(32, KIND_BYTES, 1)
     store64(sa, 24)
