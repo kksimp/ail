@@ -252,6 +252,7 @@ static void ev_screen(Ev *e) {
 #define EDGE_CTL_W 138.0 /* three buttons of 46 points */
 #define EDGE_CTL_H 32.0
 static gboolean edge_mode = FALSE;
+static const char *app_name = NULL; /* AIL_APP_NAME (kksimp/ail#2334) */
 static void ev_insets(Ev *e) {
     if (!edge_mode) return;
     ev_num(e, "inset_left", 0);
@@ -729,9 +730,11 @@ static void clip_path(cairo_t *cr, const Op *op) {
     cairo_close_path(cr);
 }
 
+static void edge_round_clip(GtkWidget *w, cairo_t *cr);
 static gboolean canvas_draw(GtkWidget *wd, cairo_t *cr, gpointer data) {
     Node *n = data;
     shot_arm();
+    edge_round_clip(wd, cr);
     /* The canvas's own first fill is its background (so a dark app has no light flash); else the theme's. */
     gboolean painted = FALSE;
     for (int i = 0; i < n->nops && !painted; i++) {
@@ -1136,6 +1139,7 @@ static GHashTable *field_text; /* what each field shows: the user's typing, unti
 static GHashTable *last_sent;
 static gboolean suppress = FALSE;
 static GtkWidget *window, *content = NULL;
+static void edge_round_clip(GtkWidget *w, cairo_t *cr);
 static Node *current = NULL;
 static GHashTable *by_id; /* id -> GtkWidget* for the focus */
 
@@ -1360,8 +1364,9 @@ static gboolean first_fill(const Node *n, int *c) {
 }
 
 /* A dark first fill (luma under 50 %) puts GTK in its dark theme, so the window frame matches. */
+static int dark = -1; /* the edge controls draw their glyphs to match (kksimp/ail#2303) */
+static GtkWidget *ctl_btn[3];
 static void follow_dark(const Node *tree) {
-    static int dark = -1;
     int c;
     if (!first_fill(tree, &c)) return;
     double luma = (0.2126 * ((c >> 16) & 0xff) + 0.7152 * ((c >> 8) & 0xff) + 0.0722 * (c & 0xff)) / 255.0;
@@ -1369,27 +1374,149 @@ static void follow_dark(const Node *tree) {
     if (want == dark) return;
     dark = want;
     g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", want ? TRUE : FALSE, NULL);
+    for (int i = 0; i < 3; i++) if (ctl_btn[i]) gtk_widget_queue_draw(ctl_btn[i]);
 }
 
 static GtkWidget *overlay, *ctl_box, *grips[8];
+/* kksimp/ail#2303: when the first view is in edge mode, the window opens with client-side decorations,
+   so it keeps the desktop's shadow and gets rounded corners; its title bar is empty in edge mode and a
+   header bar outside it. A window that enters edge mode later is undecorated instead (square, no shadow). */
+static GtkWidget *csd_bar = NULL, *csd_header = NULL;
+#define EDGE_RADIUS 10.0
 
-/* std.app.25: edge mode drops the title bar and shows the host's controls and resize edges. */
 static void set_edge(gboolean on) {
     if (edge_mode == on) return;
     edge_mode = on;
-    gtk_window_set_decorated(GTK_WINDOW(window), !on);
+    if (csd_bar) {
+        gtk_widget_set_visible(csd_header, !on);
+        GtkStyleContext *sc = gtk_widget_get_style_context(window);
+        if (on) gtk_style_context_add_class(sc, "ail-edge"); else gtk_style_context_remove_class(sc, "ail-edge");
+    } else gtk_window_set_decorated(GTK_WINDOW(window), !on);
     gtk_widget_set_visible(ctl_box, on);
     for (int i = 0; i < 8; i++) gtk_widget_set_visible(grips[i], on);
     g_hash_table_remove_all(reported); /* the next size-allocate sends `resize` with the insets */
 }
 
-static void on_minimize(GtkButton *b, gpointer d) { (void)b; (void)d; gtk_window_iconify(GTK_WINDOW(window)); }
 static void toggle_max(void) {
     if (gtk_window_is_maximized(GTK_WINDOW(window))) gtk_window_unmaximize(GTK_WINDOW(window));
     else gtk_window_maximize(GTK_WINDOW(window));
 }
-static void on_maximize(GtkButton *b, gpointer d) { (void)b; (void)d; toggle_max(); }
-static void on_close(GtkButton *b, gpointer d) { (void)b; (void)d; gtk_window_close(GTK_WINDOW(window)); }
+
+/* The controls draw their own glyphs, so they show with no icon theme installed (kksimp/ail#2303), in the
+   style of the Windows host: transparent over the app until hovered; close turns red. */
+static int ctl_hot = -1, ctl_down = -1;
+static gboolean on_ctl_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
+    int i = GPOINTER_TO_INT(d);
+    double bw = gtk_widget_get_allocated_width(w), bh = gtk_widget_get_allocated_height(w);
+    double fg = dark == 1 ? 0.92 : 0.10;
+    if (i == 2) edge_round_clip(w, cr); /* close lies in the window's corner */
+    if (i == ctl_hot || i == ctl_down) {
+        gboolean press = i == ctl_down && i == ctl_hot;
+        if (i == 2) { cairo_set_source_rgba(cr, 0xC4 / 255.0, 0x2B / 255.0, 0x1C / 255.0, press ? 0.9 : 1.0); fg = 1.0; }
+        else cairo_set_source_rgba(cr, fg, fg, fg, press ? 0.06 : 0.10);
+        cairo_rectangle(cr, 0, 0, bw, bh);
+        cairo_fill(cr);
+    }
+    cairo_set_source_rgb(cr, fg, fg, fg);
+    int sf = gtk_widget_get_scale_factor(w);
+    cairo_set_line_width(cr, 1.0 / sf);
+    double s = 10, x0 = floor((bw - s) / 2) + 0.5 / sf, y0 = floor((bh - s) / 2) + 0.5 / sf;
+    if (i == 0) {
+        cairo_move_to(cr, x0, y0 + s / 2); cairo_line_to(cr, x0 + s, y0 + s / 2);
+    } else if (i == 1 && gtk_window_is_maximized(GTK_WINDOW(window))) {
+        cairo_rectangle(cr, x0, y0 + 2, s - 2, s - 2);
+        cairo_move_to(cr, x0 + 2, y0 + 2); cairo_line_to(cr, x0 + 2, y0);
+        cairo_line_to(cr, x0 + s, y0); cairo_line_to(cr, x0 + s, y0 + s - 2); cairo_line_to(cr, x0 + s - 2, y0 + s - 2);
+    } else if (i == 1) {
+        cairo_rectangle(cr, x0, y0, s, s);
+    } else {
+        cairo_move_to(cr, x0, y0); cairo_line_to(cr, x0 + s, y0 + s);
+        cairo_move_to(cr, x0 + s, y0); cairo_line_to(cr, x0, y0 + s);
+    }
+    cairo_stroke(cr);
+    return TRUE;
+}
+static void ctl_set(int *v, int i) {
+    if (*v == i) return;
+    int was = *v;
+    *v = i;
+    if (was >= 0) gtk_widget_queue_draw(ctl_btn[was]);
+    if (i >= 0) gtk_widget_queue_draw(ctl_btn[i]);
+}
+static gboolean on_ctl_cross(GtkWidget *w, GdkEventCrossing *e, gpointer d) {
+    (void)w;
+    ctl_set(&ctl_hot, e->type == GDK_ENTER_NOTIFY ? GPOINTER_TO_INT(d) : -1);
+    return FALSE;
+}
+static gboolean on_ctl_press(GtkWidget *w, GdkEventButton *e, gpointer d) {
+    (void)w;
+    if (e->type == GDK_BUTTON_PRESS && e->button == 1) ctl_set(&ctl_down, GPOINTER_TO_INT(d));
+    return TRUE;
+}
+static gboolean on_ctl_release(GtkWidget *w, GdkEventButton *e, gpointer d) {
+    int i = GPOINTER_TO_INT(d), was = ctl_down;
+    ctl_set(&ctl_down, -1);
+    if (e->button != 1 || was != i || e->x < 0 || e->y < 0 || e->x >= gtk_widget_get_allocated_width(w) || e->y >= gtk_widget_get_allocated_height(w)) return TRUE;
+    ctl_set(&ctl_hot, -1);
+    if (i == 0) gtk_window_iconify(GTK_WINDOW(window));
+    else if (i == 1) toggle_max();
+    else gtk_window_close(GTK_WINDOW(window));
+    return TRUE;
+}
+static gboolean on_window_state(GtkWidget *w, GdkEventWindowState *e, gpointer d) {
+    (void)w; (void)e; (void)d;
+    if (ctl_btn[1]) gtk_widget_queue_draw(ctl_btn[1]); /* maximise or restore glyph */
+    return FALSE;
+}
+
+/* With client-side decorations and the window not maximised or tiled, what is drawn at the window's
+   corners is clipped to their radius; the CSS rounds the frame's own background and shadow to match.
+   Each draw handler clips itself: GTK saves and restores the cairo state around every handler. */
+static gboolean shooting;
+static void edge_round_clip(GtkWidget *w, cairo_t *cr) {
+    if (!csd_bar || !edge_mode || shooting || !gtk_widget_get_realized(window)) return;
+    if (!gdk_screen_is_composited(gtk_widget_get_screen(window))) return;
+    GdkWindowState st = gdk_window_get_state(gtk_widget_get_window(window));
+    if (st & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_TILED)) return;
+    int ox = 0, oy = 0;
+    if (!gtk_widget_translate_coordinates(overlay, w, 0, 0, &ox, &oy)) return;
+    double r = EDGE_RADIUS, x = ox, y = oy, w2 = gtk_widget_get_allocated_width(overlay), h2 = gtk_widget_get_allocated_height(overlay);
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, x + w2 - r, y + r, r, -G_PI / 2, 0);
+    cairo_arc(cr, x + w2 - r, y + h2 - r, r, 0, G_PI / 2);
+    cairo_arc(cr, x + r, y + h2 - r, r, G_PI / 2, G_PI);
+    cairo_arc(cr, x + r, y + r, r, G_PI, 3 * G_PI / 2);
+    cairo_close_path(cr);
+    cairo_clip(cr);
+}
+
+/* Called before the window is first shown: an edge-mode first view gets client-side decorations. */
+static void use_csd(void) {
+    GdkScreen *scr = gtk_widget_get_screen(window);
+    GdkVisual *v = gdk_screen_get_rgba_visual(scr);
+    if (v) gtk_widget_set_visual(window, v);
+    GtkCssProvider *css = gtk_css_provider_new();
+    char rule[1024];
+    snprintf(rule, sizeof rule,
+        "#ail-titlebar { min-height: 0; padding: 0; margin: 0; border: none; background: none; box-shadow: none; }\n"
+        "window.ail-edge.csd:not(.maximized):not(.tiled):not(.fullscreen),"
+        " window.ail-edge.csd:not(.maximized):not(.tiled):not(.fullscreen) decoration { border-radius: %gpx; }\n"
+        /* no compositor: no shadow and square corners; drop the frame's resize border too (the grips resize) */
+        "window.ail-edge.solid-csd decoration { margin: 0; padding: 0; border: none; box-shadow: none; }\n",
+        EDGE_RADIUS);
+    gtk_css_provider_load_from_data(css, rule, -1, NULL);
+    gtk_style_context_add_provider_for_screen(scr, GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
+    csd_bar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_name(csd_bar, "ail-titlebar");
+    csd_header = gtk_header_bar_new();
+    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(csd_header), TRUE);
+    gtk_box_pack_start(GTK_BOX(csd_bar), csd_header, TRUE, TRUE, 0);
+    gtk_widget_show(csd_bar);
+    gtk_widget_set_no_show_all(csd_header, TRUE); /* edge mode is on below, so the header bar stays hidden */
+    gtk_window_set_titlebar(GTK_WINDOW(window), csd_bar);
+    gtk_style_context_add_class(gtk_widget_get_style_context(window), "ail-edge");
+}
 
 static gboolean on_grip(GtkWidget *w, GdkEventButton *e, gpointer edge) {
     (void)w;
@@ -1402,17 +1529,23 @@ static gboolean on_grip(GtkWidget *w, GdkEventButton *e, gpointer edge) {
    thin edges that resize an undecorated window. Both stay hidden outside edge mode. */
 static void build_edge_chrome(void) {
     overlay = gtk_overlay_new();
+    g_signal_connect(window, "window-state-event", G_CALLBACK(on_window_state), NULL);
     gtk_container_add(GTK_CONTAINER(window), overlay);
     ctl_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    const char *icons[3] = { "window-minimize-symbolic", "window-maximize-symbolic", "window-close-symbolic" };
-    GCallback cbs[3] = { G_CALLBACK(on_minimize), G_CALLBACK(on_maximize), G_CALLBACK(on_close) };
     for (int i = 0; i < 3; i++) {
-        GtkWidget *b = gtk_button_new_from_icon_name(icons[i], GTK_ICON_SIZE_MENU);
-        gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
+        GtkWidget *b = gtk_event_box_new();
+        gtk_event_box_set_visible_window(GTK_EVENT_BOX(b), FALSE);
+        gtk_widget_add_events(b, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+        gtk_widget_set_app_paintable(b, TRUE);
         gtk_widget_set_size_request(b, (int)(EDGE_CTL_W / 3), (int)EDGE_CTL_H);
-        gtk_widget_set_can_focus(b, FALSE);
-        g_signal_connect(b, "clicked", cbs[i], NULL);
+        g_signal_connect(b, "draw", G_CALLBACK(on_ctl_draw), GINT_TO_POINTER(i));
+        g_signal_connect(b, "enter-notify-event", G_CALLBACK(on_ctl_cross), GINT_TO_POINTER(i));
+        g_signal_connect(b, "leave-notify-event", G_CALLBACK(on_ctl_cross), GINT_TO_POINTER(i));
+        g_signal_connect(b, "button-press-event", G_CALLBACK(on_ctl_press), GINT_TO_POINTER(i));
+        g_signal_connect(b, "button-release-event", G_CALLBACK(on_ctl_release), GINT_TO_POINTER(i));
         gtk_box_pack_start(GTK_BOX(ctl_box), b, FALSE, FALSE, 0);
+        gtk_widget_show(b); /* show_all stops at ctl_box (no_show_all), so showing the box alone left them hidden */
+        ctl_btn[i] = b;
     }
     gtk_widget_set_halign(ctl_box, GTK_ALIGN_END);
     gtk_widget_set_valign(ctl_box, GTK_ALIGN_START);
@@ -1440,8 +1573,11 @@ static void build_edge_chrome(void) {
     gtk_widget_show_all(overlay);
 }
 
+static void show_window(gboolean want_csd);
 static void show_view(const char *title, const char *focus, Node *tree, gboolean want_edge) {
     gtk_window_set_title(GTK_WINDOW(window), title);
+    show_window(want_edge && edge(tree));
+    if (csd_header) gtk_header_bar_set_title(GTK_HEADER_BAR(csd_header), title);
     set_edge(want_edge && edge(tree));
     sync_fields(tree);
     follow_dark(tree);
@@ -1926,19 +2062,19 @@ static void show_pick(const JVal *obj) {
 /* `AIL_APP_SHOT=FILE.png` (kksimp/ail#1752): once the app has been idle (no protocol line and no draw) for
    a moment, the window is written to FILE as a PNG; with `AIL_APP_SHOT_EXIT=1` the host then exits. */
 static guint shot_timer = 0;
-static gboolean shooting = FALSE;
 
 static gboolean shot_now(gpointer d) {
     (void)d;
     shot_timer = 0;
     const char *path = g_getenv("AIL_APP_SHOT");
     if (!path || !*path || !gtk_widget_get_realized(window)) return G_SOURCE_REMOVE;
-    int sf = gtk_widget_get_scale_factor(window), w = gtk_widget_get_allocated_width(window), h = gtk_widget_get_allocated_height(window);
+    GtkWidget *what = csd_bar ? overlay : window; /* with client-side decorations, the content without the shadow */
+    int sf = gtk_widget_get_scale_factor(what), w = gtk_widget_get_allocated_width(what), h = gtk_widget_get_allocated_height(what);
     cairo_surface_t *img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w * sf, h * sf);
     cairo_surface_set_device_scale(img, sf, sf);
     cairo_t *cr = cairo_create(img);
     shooting = TRUE;
-    gtk_widget_draw(window, cr);
+    gtk_widget_draw(what, cr);
     shooting = FALSE;
     cairo_destroy(cr);
     cairo_status_t st = cairo_surface_write_to_png(img, path);
@@ -1991,6 +2127,7 @@ static void handle_line(const char *line) {
     JVal *obj = jparse(&p);
     if (!obj || obj->kind != J_OBJ) { jfree(obj); return; }
     const char *t = jstr(obj, "t");
+    if (strcmp(t, "view") && strcmp(t, "measure")) show_window(FALSE);
     if (!strcmp(t, "measure")) {
         answer_measure(jget(obj, "runs"));
     } else if (!strcmp(t, "clipboard")) {
@@ -2032,7 +2169,7 @@ static void handle_line(const char *line) {
             if (!size_from_env && zw >= 320 && zh >= 200 && zw <= 16384 && zh <= 16384) gtk_window_resize(GTK_WINDOW(window), zw, zh);
         }
         Node *tree = decode_node(jget(obj, "tree"));
-        show_view(title && title->kind == J_STR ? title->str : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
+        show_view(title && title->kind == J_STR && *title->str ? title->str : app_name ? app_name : "AIL", jstr(obj, "focus"), tree, jflag(obj, "edge"));
         arm_presented();
         if (!started) {
             started = TRUE;
@@ -2071,8 +2208,38 @@ static gboolean on_delete(GtkWidget *w, GdkEvent *e, gpointer d) {
     return FALSE;
 }
 
+/* The window opens with the first `view` line, which decides its decorations (kksimp/ail#2303), or with
+   any other line that needs it, or after 3 s with none. */
+static gboolean window_shown = FALSE;
+static void show_window(gboolean want_csd) {
+    if (window_shown) return;
+    window_shown = TRUE;
+    if (want_csd) use_csd();
+    gtk_widget_show(window);
+}
+static gboolean show_late(gpointer d) { (void)d; show_window(FALSE); return G_SOURCE_REMOVE; }
+
+/* kksimp/ail#2334: AIL_APP_NAME is the app's name for the window list, the dock and the taskbar:
+   the WM_CLASS and Wayland app id, and the title until the app sends its own. */
+static void name_app(void) {
+    const char *n = g_getenv("AIL_APP_NAME");
+    if (!n || !*n || !g_utf8_validate(n, -1, NULL)) return;
+    app_name = n;
+    GString *id = g_string_new(NULL); /* the program name: lower case, letters, digits and '-' */
+    for (const char *c = n; *c; c++) {
+        if (g_ascii_isalnum(*c)) g_string_append_c(id, g_ascii_tolower(*c));
+        else if (id->len && id->str[id->len - 1] != '-') g_string_append_c(id, '-');
+    }
+    while (id->len && id->str[id->len - 1] == '-') g_string_truncate(id, id->len - 1);
+    if (id->len) g_set_prgname(id->str);
+    g_string_free(id, TRUE);
+    g_set_application_name(n);
+}
+
 int main(int argc, char **argv) {
+    name_app();
     gtk_init(&argc, &argv);
+    if (app_name) gdk_set_program_class(app_name); /* after gtk_init, which sets its own */
     webfonts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     bitmaps = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)cairo_surface_destroy);
     reduced = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)cairo_surface_destroy);
@@ -2092,7 +2259,7 @@ int main(int argc, char **argv) {
     if (debug) setvbuf(dbg, NULL, _IOLBF, 0);
 
     window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(window), "AIL");
+    gtk_window_set_title(GTK_WINDOW(window), app_name ? app_name : "AIL");
     int win_w = 1000, win_h = 720;
     const char *sz = g_getenv("AIL_APP_SIZE"); /* WxH, in points (kksimp/ail#1752) */
     if (sz) {
@@ -2109,7 +2276,7 @@ int main(int argc, char **argv) {
     g_signal_connect(window, "delete-event", G_CALLBACK(on_delete), NULL);
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
     build_edge_chrome();
-    gtk_widget_show(window);
+    g_timeout_add(3000, show_late, NULL);
 
     GIOChannel *in = g_io_channel_unix_new(0);
     g_io_channel_set_encoding(in, NULL, NULL);

@@ -1,0 +1,21 @@
+# stress.gc: the low-pause collector (mem.gc.11, ADR 1541) with eight threads. The program opens a listener, so it is
+# built low-pause, and builds small rows in an auto-parallel loop. A row's header can be handed out (born marked) by
+# the allocation that starts or finishes a mark, before its words are filled: those words must not keep an old
+# object's pointers, which `AIL_GC_VERIFY=snapshot` reports as a marked block pointing at one the sweep frees.
+
+fn churn(rounds int) int
+    mut total := 0
+    for r in 0..rounds
+        row := [r, r + 1, r + 2, r + 3, r + 4, r + 5, r + 6, r + 7]
+        total += row.len()
+    total
+
+fn main() !
+    l := net.listen("127.0.0.1:0")?
+    l.close()
+    task.set_threads(8)
+    mut bad := 0
+    for k in 0..4
+        if churn(1000000) != 8000000
+            bad += 1
+    print(if bad == 0 then "STRESS GREEN" else "STRESS RED {bad}")
