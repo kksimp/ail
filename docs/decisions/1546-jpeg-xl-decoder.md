@@ -44,6 +44,11 @@ patches, splines, noise and the XYB colour space.
   scales it to the target as the display peak, and applies the BT.2100 inverse OOTF with the extended gamma
   `1.2 * 1.111^log2(target / 1000)` before the HLG curve (within 1 level on 10 files, BT.2100, sRGB and P3
   primaries). Rejected: the plain `1.2 + 0.42 log10` gamma (off by 2 levels on average at 300 and 4000 nits).
+- **Blend modes 3 and 4 (2026-12-07).** Alpha-weighted add and multiply, settled against libjxl's decode of
+  two-frame animations (`tools/jxl/blend_fixtures.py`): alpha-weighted add leaves the canvas alpha as it was (adding
+  the frame's alpha times itself, or the alpha alone, was off by up to 255). The blending info of a multiply frame
+  with extra channels carries the clamp bit but no alpha channel; reading neither misparsed such frames (reported as
+  a restoration filter on a modular frame or a truncated header), reading both failed the same way.
 - **Progressive (2026-12-07).** HF passes and LF frames decode. imagecodecs does not expose libjxl's progressive
   options, so `tools/jxl/libjxl_enc.py` calls libjxl's documented encoder API through ctypes to write those test files
   (`tools/jxl/progressive_fixtures.py`); the library stays the oracle. That an LF frame's B is taken relative to Y

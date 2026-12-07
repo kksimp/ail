@@ -60,8 +60,7 @@ grey with alpha, 16-bit, palettes, several groups, a container file, an animatio
 parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ or an unknown transfer, a
 custom opsin matrix on an XYB image, patches on an upsampled frame, patches on integer samples (lossless
 frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
-subsampled extra channel, a restoration filter on a modular frame, blend modes other than
-replace, add and blend, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
+subsampled extra channel, a restoration filter on a modular frame, blend modes 5 and up, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
 
 **std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K) decode. That covers the LF image and the block layout, quant field,
 sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block context map, coefficient orders with
@@ -94,7 +93,10 @@ Rebuilding the original JPEG file from the `jbrd` box is not provided. *(ADR 154
 
 **std.jxl.9** — *(experimental)* `decode_animation(data bytes) Animation ! JxlError` gives every shown frame composed on
 the canvas (`width` x `height`). A frame with a crop or a blend mode is drawn over the reference frame its `source`
-names (transparent black if none was saved), a frame that is not last and has no duration, or saves to a slot other
+names (transparent black if none was saved) with its blend mode: replace, add, alpha blend, alpha-weighted add
+(each colour sample plus the frame's times the frame's alpha, the canvas alpha kept) or multiply (each sample times the
+frame's), in samples from 0 to 1 rounded to 8 bits. The blending info of a multiply frame with extra channels has a
+clamp flag and no alpha channel. A frame that is not last and has no duration, or saves to a slot other
 than 0, is saved for later frames, and a frame is shown when it is last or has a duration. `delay_ms` is
 `duration * 1000 * tps_denominator / tps_numerator`; `loops` is the header's `num_loops` (0 forever). A still image is
 one frame. *(ADR 1546)*

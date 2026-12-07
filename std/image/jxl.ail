@@ -2209,6 +2209,8 @@ fn read_blending(mut b Br, nextra int, full bool) List[int]
     mut src := 0
     if nextra > 0 and (mode == 2 or mode == 3)
         alpha = b.u32(0, 0, 0, 1, 0, 2, 3, 3)
+    # Multiply has a clamp flag but no alpha channel.
+    if nextra > 0 and (mode == 2 or mode == 3 or mode == 4)
         clamp = b.u(1)
     if mode != 0 or not full
         src = b.u(2)
@@ -6273,8 +6275,8 @@ fn u8_run(px List[int], i0 int, i1 int) List[u8]
         i += 1
     out
 
-# Places a frame on the canvas (F.2 blending): replace, or alpha blend when the frame
-# says so and has alpha.
+# Places a frame on the canvas (F.2 blending): replace, add, alpha blend, alpha-weighted
+# add or multiply, as the frame says.
 fn blend_onto(mut canvas List[int], cw int, chh int, px List[int], f FrameHdr, fw int, fh int)
     mut y := 0
     while y < fh
@@ -6303,6 +6305,23 @@ fn blend_onto(mut canvas List[int], cw int, chh int, px List[int], f FrameHdr, f
                         mut c := 0
                         while c < 4
                             canvas[d + c] = (canvas[d + c] + px[s + c]).min(255)
+                            c += 1
+                    elif f.blend == 3
+                        # Alpha-weighted add (std.jxl.9): each colour sample is the old one
+                        # plus the frame's times its alpha; the canvas alpha stays.
+                        sa := px[s + 3].to_float() / 255.0
+                        mut c := 0
+                        while c < 3
+                            old := canvas[d + c].to_float() / 255.0
+                            v := old + px[s + c].to_float() / 255.0 * sa
+                            canvas[d + c] = (v * 255.0 + 0.5).floor().to_int().max(0).min(255)
+                            c += 1
+                    elif f.blend == 4
+                        # Multiply: each sample is the old one times the frame's.
+                        mut c := 0
+                        while c < 4
+                            v := canvas[d + c].to_float() / 255.0 * (px[s + c].to_float() / 255.0)
+                            canvas[d + c] = (v * 255.0 + 0.5).floor().to_int().max(0).min(255)
                             c += 1
                     else
                         mut c := 0
@@ -6368,7 +6387,7 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
             if f.blend != 0 or f.has_crop
                 src := refs[f.source]
                 canvas = if src.len() == cw * chh * 4 then src else zeros(cw * chh * 4)
-                if f.blend > 2
+                if f.blend > 4
                     return bad(JxlKind.Unsupported, "blend mode {f.blend}")
                 blend_onto(mut canvas, cw, chh, px, f, dc.w, dc.h)
             else
