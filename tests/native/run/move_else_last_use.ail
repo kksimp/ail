@@ -1,0 +1,55 @@
+## A local bound with `else` or `?` from a call owns its object, so its last
+## use moves it (own.val.1, #2084); every case that must still copy does.
+struct Big
+    rows List[List[int]]
+
+fn make(i int) Big ! str
+    if i < 0
+        return "negative"
+    mut rows := List[List[int]]()
+    for j in 0..i
+        rows.push([j, j + 1])
+    Big(rows: rows)
+
+fn take(i int) List[Big] ! str
+    t := make(i)?
+    mut out := List[Big]()
+    out.push(t)
+    out
+
+fn main()
+    # Moved: the local is dead after the push.
+    mut a := List[Big]()
+    for i in [2, -1, 3]
+        f := make(i) else continue
+        a.push(f)
+    print("{a.len()} {a[0].rows} {a[1].rows.len()}")
+
+    # Copied: the local is read after the push, and changing it leaves the pushed one alone.
+    mut b := List[Big]()
+    for i in [1, 2]
+        mut g := make(i) else continue
+        b.push(g)
+        g.rows.push([9])
+        print("{g.rows.len()} {b[b.len() - 1].rows.len()}")
+
+    # Not owned: the fallback is another local, so the push copies.
+    keep := Big(rows: [[7]])
+    h := make(-1) else keep
+    mut c := List[Big]()
+    c.push(h)
+    c[0].rows.push([8])
+    print("{keep.rows} {c[0].rows} {h.rows}")
+
+    # Copied: a later turn of the loop reads the value pushed in the turn before.
+    mut last := Big(rows: [])
+    mut d := List[Big]()
+    for i in 0..3
+        d.push(last)
+        n := make(i) else continue
+        last = n
+    last.rows.push([0, 0])
+    print("{d[2].rows} {last.rows}")
+
+    xs := take(2) else return
+    print("{xs[0].rows}")
