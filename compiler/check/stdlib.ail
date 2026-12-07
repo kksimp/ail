@@ -25,7 +25,7 @@ STD_FUNCTIONS := [
         "zlib",
         "zstd",
     ],
-    ["env", "args", "cwd", "get", "home", "program", "vars"],
+    ["env", "args", "cwd", "get", "home", "program", "set", "unset", "vars"],
     [
         "fs",
         "append_bytes",
@@ -175,6 +175,7 @@ STD_FUNCTIONS := [
         "quic_tls",
         "tls_options",
         "udp",
+        "udp_with",
     ],
     ["once", "get", "set"],
     ["os", "hostname", "service", "signals"],
@@ -207,6 +208,7 @@ STD_FUNCTIONS := [
         "run_bytes_with",
         "run_with",
         "start",
+        "start_detached",
         "start_with",
         "wait",
         "which",
@@ -542,6 +544,11 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(params: [], ret: text)
     if key == "env.vars"
         return StdSig(params: [], ret: Ty.MapOf(key: text, value: text))
+    # std.env.7-8: the program changes its own environment.
+    if key == "env.set"
+        return StdSig(params: [text, text], ret: Ty.Unit)
+    if key == "env.unset"
+        return StdSig(params: [text], ret: Ty.Unit)
     if [
         "compress.inflate",
         "compress.inflate_lenient",
@@ -641,6 +648,12 @@ fn Checker.std_signature(self, module str, f str) StdSig
         return StdSig(
             params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
             ret: self.fails_with("proc.ProcError", self.std_struct("proc.Child")),
+        )
+    # std.proc.17 (ADR 1545): a program that outlives this one; its process id.
+    if key == "proc.start_detached"
+        return StdSig(
+            params: [text, Ty.ListOf(text), self.std_struct("proc.RunOptions")],
+            ret: self.fails_with("proc.ProcError", Ty.Int),
         )
     # std.proc.16 (ADR 1538): run on as another user after binding ports.
     if key == "proc.drop_privileges"
@@ -788,6 +801,12 @@ fn Checker.std_signature(self, module str, f str) StdSig
             "net.NetError",
             self.std_struct("net.Udp"),
         ))
+    # std.net.117 (ADR 1545): a UDP socket with listener options, or an inherited one.
+    if key == "net.udp_with"
+        return StdSig(
+            params: [text, self.std_struct("net.ListenOptions")],
+            ret: self.fails_with("net.NetError", self.std_struct("net.Udp")),
+        )
     # std.net.105 (ADR 1505): a QUIC handshake on a TLS listener's certificates.
     if key == "net.quic_tls"
         return StdSig(
