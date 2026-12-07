@@ -1684,8 +1684,9 @@ fn Prefiller.stprod(
     mut sh := stream_shape(self.dec.product_kind(m))
     if knob.len() == 4
         sh = [k.to_int() else 1 for k in knob]
-    once := (env.get("AIL_GPU_ST_ONCE") else "") == "1"
-    key := "gemvst {ntok} {sh[0]} {sh[1]} {sh[2]} {sh[3]} {once}"
+    # bit 1: each weight made once for the batch; bit 2: the small loops unrolled
+    mode := (env.get("AIL_GPU_ST_MODE") else "0").to_int() else 0
+    key := "gemvst {ntok} {sh[0]} {sh[1]} {sh[2]} {sh[3]} {mode}"
     if not self.pipes.contains(key)
         self.pipes[key] = quant.gemv_st_pipeline(
             self.dec.dev,
@@ -1694,7 +1695,7 @@ fn Prefiller.stprod(
             sh[1],
             sh[2],
             sh[3],
-            once,
+            mode,
         )?
     quant.gemv_st_job(
         self.pipes[key],
