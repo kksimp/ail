@@ -127,7 +127,7 @@ On this host the loopback itself stalls a request for up to ~150 ms now and then
 the worst request alone does not separate the collector from the host there; the requests over
 5 ms and the collector's worst pause do. Measure the pauses on the Mac and the Linux machines.
 
-The harness also builds the program with `--gc low-pause`, the collector a program that listens
+With `--gc auto,low-pause` the harness also builds `reqlat` with the collector a program that listens
 gets on its own (mem.gc.11, ADRs 1540 and 1541). Main 438bb226, same host, AIL_THREADS=1, 5 runs:
 
 | lang | p50 us | p99 us | p99.9 us | max us | gc max pause us | MB | s |
