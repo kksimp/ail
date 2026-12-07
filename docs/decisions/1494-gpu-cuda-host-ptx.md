@@ -152,3 +152,10 @@ alignment) is now one `ld.v2`/`ld.v4` or `st.v2`/`st.v4`; a `packed_*` access (a
 On `ptxas -arch=sm_86` (checking only) `gemv_s` becomes `LDG.E.128` weight loads and `LDG.E.64` activation loads, and all
 197 kernels of the modules still assemble (40 of them use vector accesses). The values and their order do not change.
 Rejected: merging adjacent scalar loads in the translator (needs alignment proofs SPIR-V does not carry).
+
+## Amendment 2026-12-05 (launch timing)
+
+`AIL_GPU_CU_TIMING=1` makes `run_all` on CUDA print the CPU time to launch its jobs, the device time between CUDA events
+recorded before the first and after the last, and the wall time; `2` adds each job's device time. A decode token is
+about 340 launches through `cuLaunchKernel` on Windows, so this tells launch-bound tokens from kernel-bound ones before
+work goes into either (kksimp/ail#2166). Diagnostic only; nothing changes without the variable.
