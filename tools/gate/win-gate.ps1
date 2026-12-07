@@ -102,12 +102,25 @@ function Start-Suite([string]$name) {
     @{ Name = $name; Proc = $p; Log = $log; Tmp = $tmp; Start = Get-Date }
 }
 
+# Read a log that a process may still hold open: the suite's own process has ended, but a child it started can keep
+# its inherited stderr handle a moment longer, and File.ReadAllText then fails with a sharing violation (chain123
+# spec on Evas-PC, 2026-12-07). Opened for reading with FileShare.ReadWrite, tried again for a few seconds.
+function Read-SharedText([string]$path) {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+            try { return (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+        } catch [IO.IOException] { Start-Sleep -Milliseconds 250 }
+    }
+    "RED gate: could not read $path (held open by another process)`n"
+}
+
 function Finish-Suite($r) {
     $r.Proc.WaitForExit()
     $rc = $r.Proc.ExitCode
     $script:times += [pscustomobject]@{ Suite = $r.Name; Seconds = [int]((Get-Date) - $r.Start).TotalSeconds }
     if (Test-Path "$($r.Log).err") {
-        [IO.File]::AppendAllText($r.Log, [IO.File]::ReadAllText("$($r.Log).err"))
+        [IO.File]::AppendAllText($r.Log, (Read-SharedText "$($r.Log).err"))
         Remove-Item -Force "$($r.Log).err" -ErrorAction SilentlyContinue
     }
     Remove-Item -Recurse -Force $r.Tmp -ErrorAction SilentlyContinue
