@@ -206,8 +206,8 @@ dependencies and no capability limit. *(ADR 0230)*
 
 **mod.pkg.2** — A manifest is lines of words separated by spaces; `#` starts
 a comment and `"..."` quotes a word. Its first line is `package NAME` (or the `ail` line of `mod.pkg.10`),
-optionally followed by `caps LIST` (`eff.cap.5`) and `unsafe allow` or
-`unsafe driver` (`unsafe.block.3`, `unsafe.hw.1`), and appears once. Every other line is `dep NAME` followed
+optionally followed by `caps LIST` (`eff.cap.5`), `unsafe allow` or
+`unsafe driver` (`unsafe.block.3`, `unsafe.hw.1`) and `gc low-pause|default` (`mod.pkg.13`), and appears once. Every other line is `dep NAME` followed
 by key-value pairs: `path`, `git`, `rev`, `tag`, `caps` (`eff.cap.4`) and
 `unsafe` (`unsafe allow` or `unsafe driver`, `unsafe.block.3`, `unsafe.hw.1`). A `NAME` is lowercase letters, digits and `_`.
 An unknown line or key, a repeated key, or a key without a value is a
@@ -330,6 +330,18 @@ status 2. `ail doctor` shows the version of the project in the current
 directory. *(ADR 1084)*
 
 ```ail pkg=version_ok tool=fix,--migrate,DIR expect=0.2 rules=mod.pkg.12
+```
+
+**mod.pkg.13** — `gc low-pause` or `gc default` on the root `package` line chooses the
+collector in place of `mem.gc.11`'s choice; `ail build --gc` wins over it, and a
+dependency's key has no effect. Another value is a compile-time error. *(ADR 1541)*
+
+```ail pkg=manifest_errors tool=check,DIR status=2 expect=mod.pkg.13 rules=mod.pkg.13
+```
+
+```
+```ail skip=context rules=mod.pkg.13
+package allium gc low-pause
 ```
 
 ## Program entry point
