@@ -1683,11 +1683,15 @@ fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp
     wide := r.b.wide
     # The mask of the sums of errors: the low 32 bits when `wide`.
     emask := if wide then 4294967295 else -1
+    # Properties 2 to 14 (position and neighbours) are written only when the tree reads one.
+    mut useprops := false
     for k, pp in tree.prop.enumerate()
         if pp == 15 or (pp < 0 and tree.pred[k] == 6)
             usewp = true
         if pp >= 16
             userefs = true
+        if pp >= 2 and pp <= 14
+            useprops = true
     mut i := 0
     while i < chans.len()
         w := chans[i].w
@@ -1796,21 +1800,22 @@ fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp
                         lo := w3v.min(ne3).min(n3)
                         wpred = wpred.min(hi).max(lo)
                 # properties
-                props[2] = y
-                props[3] = x
-                props[4] = vN.abs()
-                props[5] = vW.abs()
-                props[6] = vN
-                props[7] = vW
-                props[8] = vW - prev9
-                p9 := vW + vN - vNW
-                props[9] = p9
-                prev9 = p9
-                props[10] = vW - vNW
-                props[11] = vNW - vN
-                props[12] = vN - vNE
-                props[13] = vN - vNN
-                props[14] = vW - vWW
+                if useprops
+                    props[2] = y
+                    props[3] = x
+                    props[4] = vN.abs()
+                    props[5] = vW.abs()
+                    props[6] = vN
+                    props[7] = vW
+                    props[8] = vW - prev9
+                    p9 := vW + vN - vNW
+                    props[9] = p9
+                    prev9 = p9
+                    props[10] = vW - vNW
+                    props[11] = vNW - vN
+                    props[12] = vN - vNE
+                    props[13] = vN - vNN
+                    props[14] = vW - vWW
                 props[15] = mx
                 mut pi := 16
                 for rd in refd
