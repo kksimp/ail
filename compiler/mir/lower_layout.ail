@@ -63,9 +63,11 @@ struct LayoutState
     lists Set[str]
     ## The values that are the address of a field kept in place, as "fn|value".
     places Set[str]
+    ## The structs an `extern c fn` passes or returns by value (`Lower.note_c_structs`).
+    cstructs Set[str]
 
 fn new_layouts() LayoutState
-    LayoutState(by: {}, cands: [], lists: Set[str](), places: Set[str]())
+    LayoutState(by: {}, cands: [], lists: Set[str](), places: Set[str](), cstructs: Set[str]())
 
 ## The size of an object of struct `n`, in slots.
 fn Lower.struct_words(self, n str) int
@@ -270,8 +272,11 @@ fn Lower.bool_int(mut self, v int) int
 fn Lower.inline_fields(mut self)
     if opt_off("structinline")
         return
+    c_kept := self.c_struct_closure()
     for key in lay.cands
         slots := structs.get(key) else continue
+        if c_kept.contains(key)
+            continue
         mut placed := false
         mut word := List[int]()
         mut tys := List[Ty]()
@@ -306,6 +311,37 @@ fn Lower.inline_fields(mut self)
                 inl: inl,
                 inner: inner,
             )
+
+## Note the structs `extern c fn`s of `prog` pass or return by value. The C
+## call frame (ffi_struct.ail) reads a struct field as a word that is its own
+## object, so these structs keep one slot per field (ffi.struct.2).
+fn Lower.note_c_structs(mut self, prog ast.Program)
+    for f in prog.fns
+        if f.ext == none
+            continue
+        for p in f.params
+            if t := self.type_of(p.ty)
+                if n := struct_name(t)
+                    lay.cstructs.add(n)
+        if r := f.ret
+            if t := self.type_of(r)
+                if n := struct_name(t)
+                    lay.cstructs.add(n)
+
+## The structs passed to C by value and every struct inside them.
+fn Lower.c_struct_closure(self) Set[str]
+    mut seen := Set[str]()
+    mut pending := [n for n in lay.cstructs]
+    while pending.len() > 0
+        n := pending.pop() else break
+        if seen.contains(n)
+            continue
+        seen.add(n)
+        slots := structs.get(n) else continue
+        for sl in slots
+            if m := struct_name(sl.ty)
+                pending.push(m)
+    seen
 
 ## The slots a field of type `t` takes in place in its parent, or 0.
 fn Lower.field_inline_width(self, t Ty) int
