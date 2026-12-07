@@ -1640,6 +1640,17 @@ fn wp_update32(
     pe3[at] = e3
     pe3[ne] = (pe3[ne] + e3) & 4294967295
 
+# A bit depth this decoder takes: integers of 1 to 31 bits, floating point of at most 32
+# bits with 2 to 8 exponent bits and at least 2 mantissa bits.
+fn check_depth(d Depth) ! JxlError
+    if d.float and (d.bits > 32 or d.exp < 2 or d.exp > 8 or d.bits - 1 - d.exp < 2)
+        return bad(
+            JxlKind.Unsupported,
+            "floating-point samples of {d.bits} bits with {d.exp} exponent bits",
+        )
+    if not d.float and (d.bits < 1 or d.bits > 31)
+        return bad(JxlKind.Unsupported, "samples of {d.bits} bits")
+
 # Whether any channel of the image has 32-bit floating-point samples.
 fn wide_samples(m Meta) bool
     if m.depth.float and m.depth.bits > 24
@@ -6237,6 +6248,9 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
     chh := h.size.h
     if cw * chh > image.MAX_PIXELS
         return bad(JxlKind.Unsupported, "an image larger than image.MAX_PIXELS")
+    check_depth(m.depth)?
+    for e in m.extras
+        check_depth(e.depth)?
     if m.preview
         pf := read_frame_header(mut b, m, m.preview_size.w, m.preview_size.h)
         _ := decode_frame(mut b, pf, m, logtab, List[List[List[float]]]())?
