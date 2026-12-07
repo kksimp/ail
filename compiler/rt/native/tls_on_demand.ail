@@ -49,7 +49,7 @@ fn net_on_demand(h int, wait int, at str)
             store64(names + 8 * i, 0)
         store64(od + TOD_NAMES, names)
     store64(od + TOD_WAIT, wait)
-    atomic_store(set + TKS_OD, od)
+    store_wb_put_atomic(set + TKS_OD, od)
 
 ## `l.unknown_name(ms)` (std.net.116): the next queued name, or none (0) after
 ## `ms` milliseconds with none.
@@ -85,7 +85,7 @@ fn net_unknown_name(h int, ms int, at str) int
             first := load64(names)
             for i in 1..n
                 store64(names + 8 * (i - 1), load64(names + 8 * i))
-            store64(names + 8 * (n - 1), 0)
+            store_wb_put(names + 8 * (n - 1), 0)
             store64(od + TOD_COUNT, n - 1)
             tod_unlock(od)
             return first
@@ -151,5 +151,5 @@ fn tod_wait(st int, sni int)
         time_sleep_ms(TOD_SLICE)
         cur := atomic_load(o + NET_TLS_CFG)
         if cur != 0 and cur != set and tod_covers(cur, host)
-            store64(st + TSS_SET, cur)
+            store_wb_put(st + TSS_SET, cur)
             return

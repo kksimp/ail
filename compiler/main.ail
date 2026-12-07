@@ -437,7 +437,7 @@ fn perf_par(r check.ParRow) str
         return "yes, written `par for` ({r.rule})"
     "yes, the iterations are independent; the loop goes to the pool when it is big enough ({r.rule}, conc.par.8)"
 
-BUILD_USAGE := "usage: ail build FILE [-o OUT] [--target x86_64-linux|aarch64-linux|aarch64-macos|x86_64-windows|aarch64-windows (experimental, unverified)] [--no-cache] [--attach] [--timeout MS] [--max-memory MB]"
+BUILD_USAGE := "usage: ail build FILE [-o OUT] [--target x86_64-linux|aarch64-linux|aarch64-macos|x86_64-windows|aarch64-windows (experimental, unverified)] [--no-cache] [--attach] [--timeout MS] [--max-memory MB] [--gc low-pause|default]"
 
 ## A positive whole number (run.limit.4).
 fn positive(v str) bool
@@ -485,6 +485,7 @@ fn build_cli(rest List[str])
     mut mb := "0"
     mut cached := true
     mut attach := false
+    mut gc := ""
     mut i := 0
     while i < rest.len()
         a := rest[i]
@@ -508,6 +509,10 @@ fn build_cli(rest List[str])
             cached = false
         elif a == "--attach"
             attach = true
+        elif a == "--gc" and has and pkg.GC_VALUES.contains(rest[i + 1])
+            # mem.gc.11: overrides the collector the build would choose.
+            gc = rest[i + 1]
+            i += 1
         elif file == "" and not a.starts_with("-")
             file = a
         else
@@ -518,7 +523,7 @@ fn build_cli(rest List[str])
         io.eprint(BUILD_USAGE)
         io.exit(2)
     if cached
-        compile_to(file, out, target, ms, mb, attach)
+        compile_to(file, out, target, ms, mb, attach, gc)
     else
         compile_fresh(
             file,
@@ -527,6 +532,7 @@ fn build_cli(rest List[str])
             ms,
             mb,
             attach,
+            gc,
         )
 
 ## The `compiler/` directory: `AIL_COMPILER`, or `compiler` under `AIL_ROOT`.
@@ -542,17 +548,17 @@ fn compiler_dir() str
 
 ## Build `file` for `target` (the host's when empty) into `out` (by default
 ## the file's name in the current directory) with the run limits `ms` and `mb`.
-fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool)
+fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool, gc str)
     target := if target_arg == "" then host_target() else target_arg
     out := if out_arg == "" then path.stem(file) else out_arg
     dir := cache_dir()
-    exe := path.join(dir, "{cache_key(file, target, ms, mb, attach)}{exe_ext(target)}")
+    exe := path.join(dir, "{cache_key(file, target, ms, mb, attach, gc)}{exe_ext(target)}")
     if cached_copy(exe, out, target)
         cache_touch(exe)
         return
     fs.make_dir(dir) else err
         io.eprint("error[native.build.5]: can't make {dir}")
-    cache_store(file, exe, target, ms, mb, attach)
+    cache_store(file, exe, target, ms, mb, attach, gc)
     cache_trim(dir)
     if not cached_copy(exe, out, target)
         io.eprint("error[native.build.5]: can't write {out}")
@@ -563,10 +569,10 @@ fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool
 ## processes building the same program at once never share a file; when the
 ## rename fails because another one stored the entry first, that entry is
 ## the same build (the key names its inputs) and is used (native.build.5).
-fn cache_store(file str, exe str, target str, ms str, mb str, attach bool)
+fn cache_store(file str, exe str, target str, ms str, mb str, attach bool, gc str)
     tag := crypto.random_bytes(8).hex()
     tmp := "{exe}.{time.now_ms()}-{tag}.tmp"
-    compile_fresh(file, tmp, target, ms, mb, attach)
+    compile_fresh(file, tmp, target, ms, mb, attach, gc)
     fs.rename(tmp, exe) else err
         if not fs.exists(exe)
             io.eprint("error[native.build.5]: can't store {exe}")
@@ -584,9 +590,9 @@ fn cached_copy(exe str, out str, target str) bool
     true
 
 ## `compile_to` without the cache.
-fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool)
+fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool, gc str)
     dir := compiler_dir()
-    rt := runtime_with(path.join(dir, "rt/native"), file, ms, mb) else err
+    rt := runtime_gc(path.join(dir, "rt/native"), file, ms, mb, gc) else err
         io.eprint("error[native.build.3]: can't read the runtime: {err}")
         io.exit(2)
         return
@@ -596,7 +602,7 @@ fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool)
         # A shim that doesn't build leaves the program as written, with a warning.
         shimmed := lower_file_with(file, rt, std, over) else shim_err
             io.eprint("warning[attach.run.2]: attach is off for this run: {shim_err}")
-            compile_fresh(file, out, target, ms, mb, false)
+            compile_fresh(file, out, target, ms, mb, false, gc)
             return
         finish_build(shimmed, file, out, target)
         return
@@ -755,6 +761,12 @@ fn runtime(dir str, path str) !ast.Program
 ## memory limit in megabytes baked into `limits.ail` (run.limit.5). The task
 ## runtime links only into a program that may use tasks (ADR 0599).
 fn runtime_with(dir str, path str, ms str, mb str) !ast.Program
+    runtime_gc(dir, path, ms, mb, "")
+
+## `runtime_with` for a build whose collector `ail build --gc` names ("" for none, mem.gc.11): the
+## override, or the root `ail.pkg`'s `gc` key (mod.pkg.13), is a function the lowering looks for
+## (lower_gcmode.ail).
+fn runtime_gc(dir str, path str, ms str, mb str, gc str) !ast.Program
     mut texts := List[str]()
     src := imported_text(path, source_text(path)?, "{dir}/../../../std")
     # `std.ui` is written over `std.app`, so it needs the task runtime (ADR 0863).
@@ -774,17 +786,30 @@ fn runtime_with(dir str, path str, ms str, mb str) !ast.Program
             continue
         if name.ends_with(".ail") and name != ".ail" and not names.contains(name) and name != skip
             names.push(name)
+    mut raw := List[str]()
     for name in names
         text := fs.read_text("{dir}/{name}")?
+        raw.push(text)
         texts.push(text.replace("0 # BAKED_TIMEOUT_MS", ms).replace("0 # BAKED_MEMORY_MB", mb))
-        # A runtime file with a syntax error fails the build with the error
-        # shown, instead of compiling whatever the parser recovered to
-        # (a `&` once dropped the rest of its statement silently).
-        runtime_syntax("{dir}/{name}", text)
     # A baked time limit also makes `while` loops check it (run.limit.6).
     if ms != "0"
         texts.push("fn lim_loop_polls() bool\n    true\n")
-    syntax.parse(syntax.lex(texts.join("\n")).tokens).program
+    pick := pkg.gc_choice(path, gc)
+    if pick != ""
+        texts.push("fn gc_pick_{pick.replace("-", "_")}() bool\n    true\n")
+    # The runtime is lexed and parsed once, as one text, with its function
+    # bodies held back until lowering reaches them (ADR 1543). A runtime file
+    # with a syntax error fails the build with the error shown, instead of
+    # compiling whatever the parser recovered to (a `&` once dropped the rest
+    # of its statement silently): only then is each file parsed alone, to name it.
+    parsed := mir.rt_parse(texts.join("\n"))
+    if parsed.diags.len() > 0
+        for k in 0..names.len()
+            runtime_syntax("{dir}/{names[k]}", raw[k])
+        for d in parsed.diags
+            io.eprint("{dir}:{d.pos.line}:{d.pos.col}: error[{d.rule}]: {d.msg}")
+        io.exit(1)
+    parsed.program
 
 ## The text of a program: a file, or all the files of a package directory.
 fn source_text(path str) !str
@@ -1035,7 +1060,7 @@ fn lower_file_mode(path_arg str, rt ast.Program?, std str, over str, mode str) !
         )
     for note in m.notes
         # `ail perf --explain` reads its own lines (tool.perf.1).
-        if not note.starts_with("perf\t") and note != IMAGE_NOTE
+        if not note.starts_with("perf\t") and note != IMAGE_NOTE and note != mir.GC_LOWPAUSE_NOTE
             io.eprint(note)
     mir.lane_probes(m)
 
@@ -1467,13 +1492,13 @@ fn exe_ext(target str) str
 ## of the other side. Variables the built program reads when it runs (`AIL_GC_STATS` and the like) are not keys.
 fn build_knobs() str
     mut parts := List[str]()
-    for n in ["AIL_VEC4_PROBE", "AIL_PERF_EXPLAIN", "AIL_GPU_SIMD"]
+    for n in ["AIL_VEC4_PROBE", "AIL_PERF_EXPLAIN", "AIL_GPU_SIMD", "AIL_GC_BARRIERS"]
         parts.push("{n}={env.get(n) else ""}")
     parts.join(" ")
 
 ## The key of building `file` for `target`: everything that decides the
 ## executable's bytes.
-fn cache_key(file str, target str, ms str, mb str, attach bool) str
+fn cache_key(file str, target str, ms str, mb str, attach bool, gc str) str
     dir := compiler_dir()
     root := path.dir(file)
     # `ail.lock` names the commit of every git dependency, whose files live in the cache outside `root`.
@@ -1485,6 +1510,7 @@ fn cache_key(file str, target str, ms str, mb str, attach bool) str
         tree_stamp("backend", dir),
         tree_stamp("program", root),
         "lock {hash.sha256(lock)}",
+        "gc {pkg.gc_choice(file, gc)}",
         tree_stamp("std", std),
         "ail {own_build()}",
     ]
@@ -1529,7 +1555,7 @@ fn cli_prepare(file str) str
 fn cli_prepare_with(file str, ms str, mb str, attach bool) str
     target := host_target()
     dir := cache_dir()
-    exe := path.join(dir, "{cache_key(file, target, ms, mb, attach)}{exe_ext(target)}")
+    exe := path.join(dir, "{cache_key(file, target, ms, mb, attach, "")}{exe_ext(target)}")
     if fs.exists(exe)
         # The entry can be trimmed by a parallel `ail` between the check and the use: a failed touch on a
         # missing entry builds it again.
@@ -1537,7 +1563,7 @@ fn cli_prepare_with(file str, ms str, mb str, attach bool) str
             return exe
     fs.make_dir(dir) else err
         io.eprint("error[native.build.5]: can't make {dir}")
-    cache_store(file, exe, target, ms, mb, attach)
+    cache_store(file, exe, target, ms, mb, attach, "")
     cache_trim(dir)
     exe
 

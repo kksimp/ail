@@ -1,0 +1,106 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The store barrier at the runtime's own stores (the low-pause collector,
+## ADR 1541, section "Barrier in the runtime"). The contract is in
+## `gc_mode.ail`: before a store overwrites a word that may hold a heap pointer,
+## in an object that may be older than the running mark, the old word goes to
+## `gc_wb`. These helpers do that for the runtime's containers: a word, a run of
+## words, a range of a list's elements, and a store that comes with its
+## barrier. Each first asks `store_wb_on`: in a default build that is a
+## constant false and the barrier compiles away.
+##
+## The barrier must come after anything that can allocate and before the
+## store, with no safe point between: an allocation can start a mark, and a
+## store whose test ran before the mark began would hide the old word from it.
+## `store_wb_put(a, v)` gets that right by its order of evaluation (`v` is
+## computed before the call).
+##
+## Header words are not ordinary stores: the marker sets the mark bit (bit 8)
+## while the program runs, so a read-modify-write of a header (a `ref` cell's
+## bits, a list block's kind) during a mark must not write back a header read
+## before the marker set its bit. `store_wb_hdr` changes such bits with a
+## compare-and-swap while a mark runs.
+
+## Whether a mark runs now. In a default build it is false and the barriers
+## under it fold away. In a low-pause build the lowering gives it the body of
+## `gc_wb_on_lowpause` (`mir/lower_gcmode.ail`), which reads `H_MARKING`
+## (gc_mode.ail), so outside a mark it costs a load and a branch. It calls
+## nothing, so it goes inline (ADR 0391): a hot caller tests it before it calls
+## a helper below.
+fn store_wb_on() bool
+    false
+
+## The barrier's slow path for `w`, a word about to be overwritten: only a word
+## inside the heap can be a pointer to an object, so the others are skipped
+## here without taking `gc_wb`'s lock.
+fn store_wb_old(w int)
+    if w >= hs(H_BASE) and w < hs(H_TOP)
+        gc_wb(w)
+
+## The barrier for the word at `a`, before a store overwrites it.
+fn store_wb_at(a int)
+    if store_wb_on()
+        store_wb_old(load64(a))
+
+## The barrier for `w`, a word the caller already read and is about to
+## overwrite or drop (a channel slot taken, a value moved out).
+fn store_wb_word(w int)
+    if store_wb_on()
+        store_wb_old(w)
+
+## `store64(a, v)` with the barrier for the word it overwrites.
+fn store_wb_put(a int, v int)
+    if store_wb_on()
+        store_wb_old(load64(a))
+    store64(a, v)
+
+## `atomic_store(a, v)` with the barrier for the word it overwrites.
+fn store_wb_put_atomic(a int, v int)
+    if store_wb_on()
+        store_wb_old(atomic_load(a))
+    atomic_store(a, v)
+
+## The barrier for the `n` words from `a`, before they are overwritten
+## together (a block shifted or sorted in place, a table cleared).
+fn store_wb_words(a int, n int)
+    if store_wb_on()
+        for k in 0..n
+            store_wb_old(load64(a + 8 * k))
+
+## The barrier for elements `i` up to `j` of the list at `p` (its `list_addr`),
+## before they are overwritten, moved or dropped from its length. The element
+## block's kind says what an element holds: a word that may be a pointer
+## (`KIND_LDATA`), the `w` words of an in-place struct that may hold pointers
+## (`KIND_FDATA + w`, native.flat.2), or no pointer at all (`KIND_ATOMIC`,
+## numbers, booleans and bytes), which needs nothing.
+fn store_wb_list(p int, i int, j int)
+    if not store_wb_on() or j <= i
+        return
+    data := load64(p + 16)
+    if data < hs(H_BASE) + 8 or data >= hs(H_TOP)
+        return
+    kind := load64(data - 8).bit_and(255)
+    if kind == KIND_LDATA
+        store_wb_words(data + 8 * i, j - i)
+    elif kind > KIND_FDATA and kind < 64
+        w := kind - KIND_FDATA
+        store_wb_words(data + 8 * w * i, w * (j - i))
+
+## Change the bits of the header word at `a` (an object's pointer minus 8):
+## clear the bits of `clear`, then set those of `set`. The header as it was
+## is the result. Outside a mark a plain load and store do it; during one the
+## marker may set the mark bit at any time, so the change is a
+## compare-and-swap that keeps it.
+fn store_wb_hdr(a int, clear int, set int) int
+    if not store_wb_on()
+        h := load64(a)
+        store64(a, h.bit_and(-1 - clear).bit_or(set))
+        return h
+    mut h := atomic_load(a)
+    while true
+        seen := atomic_cas(a, h, h.bit_and(-1 - clear).bit_or(set))
+        if seen == h
+            return h
+        h = seen
+    h

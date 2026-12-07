@@ -1,0 +1,61 @@
+# ADR 1540: a collection leaves its sweep to the allocator. While pages are
+# still owed, small blocks come from the pages swept so far, large lists grow
+# in place into free pages (never into a page still owed), and `gc.stats()`
+# ends the sweep before it reports `live_bytes`. Live data of every block
+# size stays intact across many collections.
+use std.gc
+
+fn row(seed int, n int) List[int]
+    mut r := List[int]()
+    for j in 0..n
+        r.push(seed * 3 + j)
+    r
+
+fn text(seed int) str
+    mut s := "t{seed}"
+    for _ in 0..seed % 30
+        s = "{s}y"
+    s
+
+fn main()
+    mut keep := List[List[int]]()
+    for i in 0..100000
+        keep.push(row(i, 6))
+    mut texts := List[str]()
+    for i in 0..60000
+        texts.push(text(i))
+    # Lists that grow while each collection's sweep is still owed.
+    mut growing := List[List[int]]()
+    for _ in 0..8
+        growing.push(List[int]())
+    mut total := 0
+    for k in 0..400000
+        small := row(k, 4)
+        s := text(k)
+        total += small[3] + s.len()
+        g := k % 8
+        growing[g].push(k)
+        if k % 1000 == 0
+            mid := row(k, 900)
+            total += mid[899]
+    print(total)
+    mut sum := 0
+    for g in growing
+        for v in g
+            sum += v
+    print(sum)
+    print(growing[7].len())
+    mut ok := true
+    for i in 0..keep.len()
+        r := keep[i]
+        if r.len() != 6 or r[0] != i * 3 or r[5] != i * 3 + 5
+            ok = false
+    print(ok)
+    mut tok := true
+    for i in 0..texts.len()
+        if texts[i] != text(i)
+            tok = false
+    print(tok)
+    st := gc.stats()
+    print(st["collections"] > 0)
+    print(st["live_bytes"] > 0)

@@ -1,0 +1,56 @@
+## The store barrier on ARM64 (ADR 1541, mir/lower_barrier.ail): the marking
+## word loaded and a `cbnz` never taken outside a mark. The cold path, after
+## the function's blocks, loads the word the store will overwrite into x17
+## before the stack pointer moves (spill slots are `sp`-relative), then
+## `gen_colds` keeps the caller-saved registers around the call of `rt.gc_wb`
+## with that word in x0. The barriers wait in `wbars` in the order of their
+## cold paths.
+use mir
+use codegen
+
+fn Gen.wbar(mut self, i mir.Inst)
+    slow := self.a.label()
+    done := self.a.label()
+    if i.name.ends_with("!")
+        self.a.b(slow)
+    else
+        self.a.adr_sym(S1, "globals")
+        self.a.ldr(S1, S1, 8 * mir.HEAP_SLOT)
+        self.a.ldr(S1, S1, 8 * mir.H_MARKING_WORD)
+        self.a.cbnz(S1, slow)
+    self.a.bind(done)
+    self.wbars.push(i)
+    self.colds.push(ColdPush(slow: slow, done: done, name: mir.GC_WB, l: S1, r: S0, float: false))
+
+## At a barrier's cold path: the word it guards into x17 (S1); 0 for a `set`
+## out of bounds. Scratch: x16 and x8.
+fn Gen.wbar_old(mut self)
+    i := self.wbars[0]
+    self.wbars = [self.wbars[k] for k in 1..self.wbars.len()]
+    form := i.name.replace("!", "")
+    if form == "store"
+        self.a.ldr(S1, self.gpr(i.arg(0), S0), i.imm)
+    elif form == "stx"
+        base := self.gpr(i.arg(0), S0)
+        x := self.indexed_at(i)
+        self.load_elem(S1, base, x, -1 - x, 8, false)
+    elif form == "load64"
+        pl := self.address(i)
+        if pl.index >= 0
+            self.a.ldr_idx(S1, pl.base, pl.index)
+        else
+            self.a.ldr(S1, pl.base, pl.off)
+    else
+        l := self.gpr(i.arg(0), S0)
+        skip := self.a.label()
+        got := self.a.label()
+        x := self.gpr(i.arg(1), S1)
+        self.a.ldr(S2, l, 0)
+        self.a.cmp_rr(x, S2)
+        self.a.b_cond(HS, skip)
+        self.a.ldr(S2, l, 16)
+        self.a.ldr_idx(S1, S2, x)
+        self.a.b(got)
+        self.a.bind(skip)
+        self.load_const(S1, 0)
+        self.a.bind(got)

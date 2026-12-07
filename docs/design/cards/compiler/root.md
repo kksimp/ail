@@ -24,10 +24,10 @@ fn fwd(p str) str [env]
 fn host_target() str [env io proc]
 fn build_cli(rest List[str]) [clock env fs io proc random]
 fn compiler_dir() str [env io]
-fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool) [clock env fs io proc random]
-fn cache_store(file str, exe str, target str, ms str, mb str, attach bool) [clock env fs io proc random]
+fn compile_to(file str, out_arg str, target_arg str, ms str, mb str, attach bool, gc str) [clock env fs io proc random]
+fn cache_store(file str, exe str, target str, ms str, mb str, attach bool, gc str) [clock env fs io proc random]
 fn cached_copy(exe str, out str, target str) bool [fs io]
-fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool) [clock env fs io proc random]
+fn compile_fresh(file str, out str, target str, ms str, mb str, attach bool, gc str) [clock env fs io proc random]
 fn build_hex(path str, rt ast.Program?, std str, target str) !str [clock env fail fs io proc random]
     fails with fs.IoError
 IMAGE_NOTE := "image\tdump"
@@ -42,6 +42,8 @@ fn check_dump(path str, many bool) ! [env fail fs io]
 fn runtime(dir str, path str) !ast.Program [clock env fail fs io proc]
     fails with fs.IoError
 fn runtime_with(dir str, path str, ms str, mb str) !ast.Program [clock env fail fs io proc]
+    fails with fs.IoError
+fn runtime_gc(dir str, path str, ms str, mb str, gc str) !ast.Program [clock env fail fs io proc]
     fails with fs.IoError
 fn source_text(path str) !str [fail fs io]
     fails with fs.IoError
@@ -90,7 +92,7 @@ fn stamp_tree(mut lines List[str], tag str, root str, depth int) [fs io mutates]
 fn sched_points() bool [env]
 fn exe_ext(target str) str
 fn build_knobs() str [env]
-fn cache_key(file str, target str, ms str, mb str, attach bool) str [env fs io]
+fn cache_key(file str, target str, ms str, mb str, attach bool, gc str) str [env fs io]
 fn own_build() str [env fs io]
 fn cache_touch(exe str) bool [clock fs io]
 fn cache_trim(dir str) [fs io]
@@ -105,4 +107,4 @@ fn api_syntax(rest List[str]) [clock env fs io proc]
 fn api_cmd(rest List[str]) [clock env fs io proc random]
 ```
 
-trimmed to fit 2000 tokens (~1807); dropped: private items, doc comments
+trimmed to fit 2000 tokens (~1859); dropped: private items, doc comments

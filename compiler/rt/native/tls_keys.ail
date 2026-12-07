@@ -43,7 +43,7 @@ TK_WORDS := 16
 
 ## Fail the load of `cfg` with `msg`.
 fn tk_fail(cfg int, msg str) int
-    store64(cfg + TK_ERR, str_addr(msg))
+    store_wb_put(cfg + TK_ERR, str_addr(msg))
     cfg
 
 ## The certificate chain in `cert` and the private key in `key` (PEM files)
@@ -97,7 +97,7 @@ fn tk_from_pem(ct str, kt str, cname str, kname str, alpn int) int
         store8(msg + off + 3 + d[1], 0)
         store8(msg + off + 4 + d[1], 0)
         off += 5 + d[1]
-    store64(cfg + TK_CERT, msg)
+    store_wb_put(cfg + TK_CERT, msg)
     store64(cfg + TK_CERTN, total)
     leaf := x_parse(msg + 11, ders[0][1])
     if leaf[X_ERR] != 0
@@ -106,7 +106,7 @@ fn tk_from_pem(ct str, kt str, cname str, kname str, alpn int) int
     mut names := List[int]()
     for a in tv_sans(leaf, 130)
         names.push(str_addr(http_lower(a[0], a[1])))
-    store64(cfg + TK_NAMES, list_addr(names))
+    store_wb_put(cfg + TK_NAMES, list_addr(names))
     store64(cfg + TK_ACME, leaf[X_ACME])
     e := tk_read_key(cfg, kt, key)
     if e != ""
@@ -197,9 +197,9 @@ fn tk_read_key(cfg int, text str, kfile str) str
         return "the key in {kfile} is encrypted; AIL's TLS server needs an unencrypted key (for example `openssl pkey -in key.pem -out plain.pem`)"
     p := k[1]
     n := k[2]
-    store64(cfg + TK_KDER, p)
+    store_wb_put(cfg + TK_KDER, p)
     words := alloc_raw(8 * TK_WORDS, KIND_BYTES)
-    store64(cfg + TK_KEY, words)
+    store_wb_put(cfg + TK_KEY, words)
     bad := "the key in {kfile} is malformed (DER)"
     if k[0] == 3
         return if tk_pkcs1(cfg, p, 0, n) then "" else bad
@@ -294,7 +294,7 @@ fn tk_sec1(cfg int, p int, a int, n int) str
     copy_bytes(dk + 32 - d[2], p + d[1], d[2])
     store64(words, dk)
     store64(words + 8, 32)
-    store64(cfg + TK_KDER, dk)
+    store_wb_put(cfg + TK_KDER, dk)
     store64(cfg + TK_KT, TK_P256)
     ""
 

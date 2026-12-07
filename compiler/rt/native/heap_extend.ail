@@ -45,7 +45,8 @@ fn he_extend(data int, size int, cap int) int
             unlock(global(ALLOC_LOCK))
             if ok == 0
                 return 0
-    store64(data - 8, kind + n * 65536)
+    # The mark bit stays: a lazy sweep may not have reached this block yet (ADR 1540).
+    store64(data - 8, kind + n * 65536 + load64(data - 8).bit_and(256))
     1
 
 ## Take pages `first + np` to `first + np2` for the block starting at page
@@ -63,6 +64,9 @@ fn he_pages(first int, np int, np2 int) int
     mut j := first + np
     while j < np2 + first and j < top_i
         if load64(pt + 8 * j) != 0
+            return 0
+        # A free page the last sweep still owes is not taken (ADR 1540).
+        if j >= hs(H_SWCUR) and j < hs(H_SWTOP)
             return 0
         j += 1
     extra := np2 - np
