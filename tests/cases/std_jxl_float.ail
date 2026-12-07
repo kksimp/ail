@@ -1,0 +1,34 @@
+## std.jxl.5: JPEG XL images with 32-bit and 16-bit floating-point samples, lossless and lossy, grey, RGB
+## and RGBA. Each file in tests/data/jxl/float/ was written by libjxl (tools/jxl/float_fixtures.py) beside
+## NAME.ref.jxl, libjxl's decode of it rounded to 8 bits; every sample of a lossless file must equal it and of
+## a lossy file be within 1.
+
+fn compare(name str, lossy bool)
+    data := fs.read_bytes("tests/data/jxl/float/{name}.jxl") else b""
+    want := fs.read_bytes("tests/data/jxl/float/{name}.ref.jxl") else b""
+    a := jxl.decode(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    b := jxl.decode(want) else err
+        print("{name} reference: {err.kind.name()}: {err.why}")
+        return
+    if a.width != b.width or a.height != b.height
+        print("{name}: {a.width}x{a.height}, want {b.width}x{b.height}")
+        return
+    mut worst := 0
+    mut i := 0
+    while i < a.pixels.len()
+        worst = worst.max((a.pixels[i].to_int() - b.pixels[i].to_int()).abs())
+        i += 1
+    mut verdict := "off by {worst}"
+    if worst == 0
+        verdict = "equal"
+    elif lossy and worst <= 1
+        verdict = "within 1"
+    print("{name} {a.width}x{a.height}: {verdict}")
+
+fn main()
+    for name in ["f32_rgb", "f32_grey", "f32_rgba", "f16_rgb", "f16_rgba"]
+        compare(name, false)
+    for name in ["f32_lossy", "f32_rgba_lossy", "f16_lossy"]
+        compare(name, true)
