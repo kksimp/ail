@@ -1,10 +1,10 @@
-# 1544. HTTP/2 extended CONNECT and tunnel streams; `net.wait_readable`
+# 1549. HTTP/2 extended CONNECT and tunnel streams; `net.wait_readable`
 
 - **Status:** Accepted
 - **Date:** 2026-12-07
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); asked for by Allium (WebSocket over HTTP/2); not syntax
 - **Topic:** 17 — Standard library
-- **Spec rules:** [std.net.117](../spec/17-std.md), [std.net.http2.17-18](../spec/std-net-http2.md)
+- **Spec rules:** [std.net.119](../spec/17-std.md), [std.net.http2.17-18](../spec/std-net-http2.md)
 
 ## Context
 
@@ -19,7 +19,7 @@ deferred exactly that primitive.
 
 ## Decision
 
-- `net.wait_readable(conns List[Conn], ms int) int ! NetError` (std.net.117) gives the index of the first connection
+- `net.wait_readable(conns List[Conn], ms int) int ! NetError` (std.net.119) gives the index of the first connection
   that has bytes to read (already buffered, decrypted TLS plaintext, or a readable socket) or has reached its end,
   or -1 after `ms` (0 polls once). One `poll` (`WSAPoll` on Windows) over all of them, parking a task as
   `net.relay` does (`compiler/rt/native/net_wait.ail`).

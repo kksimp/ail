@@ -1,0 +1,172 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `AIL_GC_VERIFY=snapshot` (ADR 1541, section "Verification"): after a mark
+## ends and before its sweep, mark everything again from the roots, alone and
+## with the world stopped, and compare. An object the second mark reaches and
+## the first one left unmarked would be freed while in use: the check names its
+## kind, size and place and exits 70. Objects the first mark kept that the
+## second one does not reach are counted, not reported: a mark from a snapshot
+## keeps what was reachable when it began and everything allocated since
+## (floating garbage), and the next collection frees them. The marks are put
+## back as the first mark left them, so the sweep frees what it would have.
+##
+## The default collector calls it at the end of every collection, which checks
+## the parallel mark (ADR 0944); the incremental mark calls it from its finish
+## stop. `AIL_GC_VERIFY=snapshot-drop` drops one marked object from the saved
+## marks first, so a run must fail: the check's own test.
+
+# Words of the heap state block (ADR 1541; heap.ail lists 281-296).
+## 1 with `AIL_GC_VERIFY=snapshot`, 2 with `snapshot-drop`.
+H_SNAPCHECK := 294
+## The saved marks: one bit per 16 bytes of the heap, mapped at the first check
+## and mapped again larger when the heap has grown past it.
+H_SNAPMAP := 295
+H_SNAPLEN := 296
+
+## Read `AIL_GC_VERIFY` (limits.ail): true when it names the snapshot check.
+fn gsc_setup(v str) bool
+    if v == "snapshot"
+        hset(H_SNAPCHECK, 1)
+        return true
+    if v == "snapshot-drop"
+        hset(H_SNAPCHECK, 2)
+        return true
+    false
+
+## Check the mark that just ended. The world is stopped; `sp` is this
+## thread's stack pointer as the collector took it (`gc_regs`), and the
+## registers are saved at `H_REGS`. Costs nothing unless the check is on.
+fn gc_snapcheck(sp int)
+    if hs(H_SNAPCHECK) == 0 or hs(LK_STATE) != 0
+        return
+    base := hs(H_BASE)
+    need := (hs(H_TOP) - base) / 128 + 8
+    if hs(H_SNAPLEN) < need
+        # The old map is left mapped: this is a checking mode, and the heap
+        # grows only a few times.
+        b := sys_mmap(need * 2)
+        if b < 0
+            fail(1, 0, 0)
+        hset(H_SNAPMAP, b)
+        hset(H_SNAPLEN, need * 2)
+    bm := hs(H_SNAPMAP)
+    for k in 0..need / 8
+        store64(bm + 8 * k, 0)
+    # Save the first mark's bits and clear them.
+    _ := gsc_walk(0)
+    # Mark again from the roots, the way `gc_collect` does, on this thread.
+    m := heap_state()
+    gc_scan_range(m + 8 * H_REGS, m + 8 * (H_REGS + 10))
+    gc_scan_range(sp, stack_end_self())
+    gc_scan_threads()
+    gc_scan_range(global(OUT_BUF), globals_end())
+    gc_drain()
+    gc_pin_empty()
+    # Compare, trap on a missed object, and put the first mark's bits back.
+    floating := gsc_walk(1)
+    if hs(25) != 0
+        flush()
+        out_str("gc snapshot: checked, ")
+        out_int(floating)
+        out_str(" marked objects unreachable at the end of the mark\n")
+        flush_to(2)
+
+## The saved bit of the block at `bs`.
+fn gsc_bit(bs int) int
+    i := (bs - hs(H_BASE)) / 16
+    load8(hs(H_SNAPMAP) + i / 8).shr(i % 8).bit_and(1)
+
+fn gsc_set(bs int)
+    i := (bs - hs(H_BASE)) / 16
+    a := hs(H_SNAPMAP) + i / 8
+    one := 1
+    store8(a, load8(a).bit_or(one.shl(i % 8)))
+
+## One block's step of `gsc_walk`: `now` is its mark bit (1 or 0), and the
+## answer the bit to leave it with. Pass 0 saves `now` and clears it; pass 1
+## traps when `now` is set and the saved bit is not, and gives back the saved bit.
+fn gsc_step(pass int, bs int, now int, kind int, size int) int
+    if pass == 0
+        if now != 0
+            if hs(H_SNAPCHECK) == 2 and kind == KIND_LIST
+                # `snapshot-drop`: the first list object (never a pinned block) is
+                # left out of the saved marks, so the check must fail.
+                hset(H_SNAPCHECK, 1)
+                return 0
+            gsc_set(bs)
+        return 0
+    was := gsc_bit(bs)
+    if now != 0 and was == 0
+        gsc_missed(bs, kind, size)
+    was
+
+fn gsc_missed(bs int, kind int, size int)
+    flush()
+    out_str("gc verify snapshot: a reachable object was not marked: kind ")
+    out_int(kind)
+    out_str(" block size ")
+    out_int(size)
+    out_str(" at heap offset ")
+    out_int(bs - hs(H_BASE))
+    out_str(" (ADR 1541)\n")
+    flush_to(2)
+    sys_exit(70)
+
+## Visit every allocated block once (`gsc_step`). In pass 1 the answer is the
+## count of blocks the first mark kept and the second did not reach.
+fn gsc_walk(pass int) int
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    top_i := (hs(H_TOP) - base) / PAGE
+    mut extra := 0
+    mut pi := 0
+    while pi < top_i
+        t := load64(pt + 8 * pi)
+        tag := t.bit_and(255)
+        pb := base + pi * PAGE
+        if tag == 1 or tag == 4
+            idx := t.shr(8).bit_and(255)
+            csz := t.shr(16).bit_and(65535)
+            np := if tag == 4 then t.shr(32).bit_and(255) else 1
+            for k in 0..np * PAGE / csz
+                bs := pb + k * csz
+                if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+                    continue
+                h := load64(bs)
+                if h.bit_and(255) == 0
+                    continue
+                now := h.shr(8).bit_and(1)
+                keep := gsc_step(pass, bs, now, h.bit_and(63), csz)
+                if pass == 1 and keep != 0 and now == 0
+                    extra += 1
+                store64(bs, if keep != 0 then h.bit_or(256) else h.bit_and(-257))
+            pi += np
+        elif tag == 6
+            # A leaf page: the marks are bytes of the side map (mem.gc.7).
+            idx := t.shr(8).bit_and(255)
+            csz := t.shr(16).bit_and(65535)
+            lm := hs(H_LMAP) + pi * LMAP_STRIDE
+            for k in 0..PAGE / csz
+                bs := pb + k * csz
+                if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+                    continue
+                now := if load8(lm + k) != 0 then 1 else 0
+                keep := gsc_step(pass, bs, now, KIND_STR, csz)
+                if pass == 1 and keep != 0 and now == 0
+                    extra += 1
+                store8(lm + k, keep)
+            pi += 1
+        elif tag == 2
+            np := t.shr(8)
+            h := load64(pb)
+            if h.bit_and(255) != 0
+                now := h.shr(8).bit_and(1)
+                keep := gsc_step(pass, pb, now, h.bit_and(63), np * PAGE)
+                if pass == 1 and keep != 0 and now == 0
+                    extra += 1
+                store64(pb, if keep != 0 then h.bit_or(256) else h.bit_and(-257))
+            pi += np
+        else
+            pi += 1
+    extra

@@ -63,3 +63,22 @@ bit for bit. Those catch the API misuse a stricter driver rejects; an AMD driver
 buffers (a KV cache) in device memory, which needs an API ail-llm asks for; `std.gpu.token`'s whole-token plans and
 subgroup kernels on Vulkan (kksimp/ail#2166 part 3); the `par` offload on Vulkan (ADR 1496). Real-GPU speed is first
 measured on the RTX 3070 through Vulkan.
+
+## Amendment 2026-12-05 (issue 2319: reads and submits on a discrete GPU)
+
+On the RTX 3070 under Windows a mapped `dev.buffer` lands in Resizable BAR device memory, which the CPU maps
+write-combined and uncached: reading 304k words of head logits back took 38 ms against 0.45 ms on CUDA, and each submit
+made and freed a buffer for its argument blocks (std.gpu.61). Now:
+
+- A mapped buffer whose memory type is `DEVICE_LOCAL` without `HOST_CACHED` is read through a device copy into a staging
+  buffer of `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` host memory (the best such type), kept in the device's state
+  block and grown to a power of two. Device-memory buffers (`upload`) read through the same staging buffer instead of a
+  new one per read. Writes stay direct: write-combined stores are fast.
+- The argument blocks of a submit's translated kernels go in one mapped buffer kept in the state block and grown to a
+  power of two, as the CUDA host already keeps its arena; a submit waits for its kernels, so the next one reuses it.
+- `force_local` also reads mapped buffers through the staging copy, so `std_gpu_vk_local` covers the path on lavapipe,
+  whose one memory type is cached.
+
+The GPU still reads those buffers at device speed; only the CPU's reads move. Rejected: `HOST_CACHED` host memory for
+every mapped buffer (kernels would read activations and caches over PCIe); streaming loads (`MOVNTDQA`) from the
+write-combined window (no such intrinsic in AIL, and still several times slower than a device copy).

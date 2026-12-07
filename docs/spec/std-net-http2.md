@@ -233,13 +233,13 @@ false). With `extended_connect` the server's SETTINGS carry
 (RFC 8441 4): only with `:method` CONNECT, and then with `:scheme`, `:path`
 and `:authority`; any other `:protocol` request is malformed
 (`std.net.http2.3`). `s.protocol str` is the request's `:protocol`, `""`
-when it has none. *(ADR 1544)*
+when it has none. *(ADR 1549)*
 
 **std.net.http2.18** — `s.tunnel(conn net.Conn, idle_ms int, done fn(int,
 int)) ! H2Error`, after `respond`, carries the stream to `conn` and returns;
 the stream stays open when the handler returns. From then on, whenever the
 connection's task would read from the client it waits on the client and on
-every tunnel's connection together (`std.net.117`): the client's DATA on the
+every tunnel's connection together (`std.net.119`): the client's DATA on the
 stream is written to `conn` (with the body that arrived before `tunnel`),
 and what `conn` sends goes to the client as DATA within the send windows
 (a tunnel whose window is shut reads nothing until it opens). The client's
@@ -251,7 +251,7 @@ fails; when the client resets the stream; and with the connection. Then
 bytes that went to `conn` and to the client. While a handler runs, the
 tunnels move only when it waits on the client. It fails with kind `Usage`
 before `respond`, on a stream that is already a tunnel, or for `idle_ms`
-below 1. *(ADR 1544)*
+below 1. *(ADR 1549)*
 
 **std.net.http2.19** — With `ServeOpts.parallel` (default false),
 `serve_streams_with` and `serve_streams_upgraded_with` run each stream's
@@ -272,7 +272,7 @@ MAX_CONCURRENT_STREAMS. `tunnel` (`std.net.http2.18`) carries the stream in
 the handler's task and a second task of its own, and returns when the tunnel
 ends, after `done`. The connection ends, with GOAWAY, after
 `ServeOpts.idle_ms` (default 30000) with nothing from the client and no
-handler running, instead of the connection's timeout. *(ADR 1545)*
+handler running, instead of the connection's timeout. *(ADR 1550)*
 
 ```ail norun rules=std.net.http2.17,std.net.http2.18
 use std.net.http2
