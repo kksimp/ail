@@ -2,7 +2,8 @@
 
     python3 -I tools/perfbench/latency/run.py [-o OUT.md] [--ail ./ail] [--runs N] [--threads N] [--only a,b]
 
-Builds each program of this directory with `ail build`, `gcc -O2` and `rustc -C opt-level=3`,
+Builds each program of this directory with `ail build` (twice: the default collector and
+`--gc low-pause`, mem.gc.11), `gcc -O2` and `rustc -C opt-level=3`,
 runs it --runs times (default 5, AIL_THREADS=1 unless --threads), checks that the standard output
 is the same for every language, and reports the median over runs of each request-time
 percentile (p50, p99, p99.9) and of the worst request, the peak resident set (MB, from wait4),
@@ -41,6 +42,10 @@ def build(name, ail, tmp):
     o = os.path.join(tmp, name + "_ail")
     subprocess.run([ail, "build", src + ".ail", "-o", o], check=True, stdout=subprocess.DEVNULL)
     exes["AIL"] = o
+    # The same program with the low-pause collector a server gets (mem.gc.11, ADR 1541).
+    o = os.path.join(tmp, name + "_ail_lp")
+    subprocess.run([ail, "build", src + ".ail", "--gc", "low-pause", "-o", o], check=True, stdout=subprocess.DEVNULL)
+    exes["AIL low-pause"] = o
     if os.path.exists(src + ".c"):
         o = os.path.join(tmp, name + "_c")
         cc = "gcc" if shutil.which("gcc") else "cc"
