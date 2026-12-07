@@ -1,0 +1,187 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `proc.start_detached(cmd, args, opts)` (std.proc.17, ADR 1545): a program
+## that outlives this one, for upgrades that hand listening sockets to a new
+## version of a server. It gets this program's standard streams themselves (no
+## pipes) and every descriptor that stays open in children (std.net.103,
+## std.net.118), runs in a session of its own, and is never waited or killed
+## (std.proc.7 does not apply). On Linux and macOS a middle process starts it
+## and exits at once, so the program is the child of the system's reaper and
+## never left as a zombie; the middle process sends its id back on the
+## close-on-exec pipe that also carries a failed `execve`'s `errno`. Windows
+## is `win_launch` with no pipes (win.ail).
+
+# Bit 40 marks the program's own word on the pipe (an `errno` from `execve`),
+# which may arrive before or after the middle process's word (its id).
+PD_EXEC_MARK := 1099511627776
+
+## `start_detached(cmd, args, opts)`: the new process's id, or 0 with the
+## error slot set when it can't start. Options with `input`, `data` or
+## `timeout_ms` trap: nothing feeds or waits for the process.
+fn proc_start_detached(cmd str, args List[int], opts int, at str) int
+    pol_proc(cmd, "proc.start_detached")
+    if load64(opts + PO_INPUT) != 0 or load64(opts + PO_DATA) != 0
+        os_usage_trap(
+            "std.proc.17",
+            "`proc.start_detached` takes no `input` or `data`: the process reads this program's standard input",
+        )
+    if load64(opts + PO_TIMEOUT) != 0
+        os_usage_trap(
+            "std.proc.17",
+            "`proc.start_detached` takes no `timeout_ms`: nothing waits for the process",
+        )
+    st := alloc_z(128, KIND_BYTES, 1)
+    if target() == 3
+        h := win_launch(cmd, args, at, st, -1, opts)
+        if h == 0
+            return 0
+        win_close_h(h)
+        return load64(st + 56)
+    pd_launch(cmd, args, at, st, opts)
+
+## Start `cmd` detached on Linux or macOS (`st` is 128 bytes of scratch): its
+## process id, or 0 with the error slot set.
+fn pd_launch(cmd str, args List[int], at str, st int, opts int) int
+    exe := proc_find(proc_opt_cmd(cmd, opts))
+    if exe <= 0
+        return proc_fail(cmd, if exe < 0 then "permission" else "not_found", at)
+    # The argument vector, the environment and the directory, as proc_launch builds them.
+    al := list_addr(args)
+    nargs := load64(al)
+    data := load64(al + 16)
+    argv := alloc(8 * (nargs + 2), PROC_STRUCT)
+    c0 := proc_cstr(cmd)
+    if c0 == 0
+        return proc_fail(cmd, "other", at)
+    store64(argv, c0)
+    for i in 0..nargs
+        c := proc_cstr(str_at(load64(data + 8 * i)))
+        if c == 0
+            return proc_fail(cmd, "other", at)
+        store64(argv + 8 * (i + 1), c)
+    store64(argv + 8 * (nargs + 1), 0)
+    envp := proc_envp(cmd, opts, at)
+    if envp == 0
+        return 0
+    mut wd := 0
+    if load64(opts + PO_CWD) != 0
+        wd = proc_cstr(str_at(load64(opts + PO_CWD)))
+        if wd == 0
+            return proc_fail(str_at(load64(opts + PO_CWD)), "other", at)
+    if proc_pipe(st) < 0
+        return proc_fail(cmd, "other", at)
+    rd := load64(st).bit_and(4294967295)
+    wr := load64(st).shr(32)
+    flush()
+    mid := pd_fork()
+    if mid == 0
+        # The middle process: a session of its own, then the program, then gone.
+        syscall(os_pick(112, 157, 147), 0, 0, 0, 0, 0, 0)
+        pid := pd_fork()
+        if pid != 0
+            # Its id (or the fork's negative `errno`) for the parent.
+            store64(st + 64, pid)
+            syscall(os_pick(1, 64, 4), wr, st + 64, 8, 0, 0, 0)
+            syscall(os_pick(231, 94, 1), 0, 0, 0, 0, 0, 0)
+        pd_child(exe, argv, envp, wd, wr, st)
+    os_close(wr)
+    if mid < 0
+        os_close(rd)
+        return proc_fail(cmd, kind_name(os_errno_kind(0 - mid)), at)
+    # The middle process exits at once; reap it.
+    proc_wait(mid, st + 112, -1)
+    # Two words in either order: the program's id from the middle process, and
+    # from the program the `errno` of an `execve` that failed, marked with bit
+    # 40 (std.proc.12: bit 32 too when it was the directory); none when it started.
+    mut got := 0
+    while got < 16
+        n := os_read(rd, st + 80 + got, 16 - got)
+        if n == -4
+            continue
+        if n <= 0
+            break
+        got += n
+    os_close(rd)
+    mut pid := 0
+    mut code := 0
+    for k in 0..(got / 8)
+        w := load64(st + 80 + 8 * k)
+        if w >= 0 and w.bit_and(PD_EXEC_MARK) != 0
+            code = w
+        else
+            pid = w
+    if code != 0
+        if code.shr(32).bit_and(1) == 1
+            why := kind_name(os_errno_kind(code.bit_and(4294967295)))
+            return proc_fail(str_at(load64(opts + PO_CWD)), why, at)
+        return proc_fail(cmd, kind_name(os_errno_kind(code.bit_and(4294967295))), at)
+    if pid < 0
+        return proc_fail(cmd, kind_name(os_errno_kind(0 - pid)), at)
+    if pid == 0
+        return proc_fail(cmd, "other", at)
+    pid
+
+## fork(2): 0 in the child, the child's id in the parent, or a negative `errno`.
+fn pd_fork() int
+    if target() == 2
+        r := import_call("_fork", 0, 0, 0, 0)
+        return if r < 0 then -35 else r
+    syscall(os_pick(56, 220, 0), 17, 0, 0, 0, 0, 0)
+
+## The new program's side: `SIGPIPE` back to the default action (this program
+## ignores it while it feeds children, and an ignored signal stays ignored
+## across `execve`), the directory, then the program. A failure writes its
+## `errno` to `wr` and exits.
+fn pd_child(exe int, argv int, envp int, wd int, wr int, st int)
+    if target() == 2
+        import_call("_signal", 13, 0, 0, 0)
+    else
+        # rt_sigaction(SIGPIPE, {SIG_DFL}, NULL, 8)
+        store64(st + 16, 0)
+        store64(st + 24, 0)
+        store64(st + 32, 0)
+        store64(st + 40, 0)
+        syscall(os_pick(13, 134, 0), 13, st + 16, 0, 8, 0, 0)
+    if wd != 0
+        c := syscall(os_pick(80, 49, 12), wd, 0, 0, 0, 0, 0)
+        if c < 0
+            store64(st + 72, (0 - c).bit_or(4294967296).bit_or(PD_EXEC_MARK))
+            syscall(os_pick(1, 64, 4), wr, st + 72, 8, 0, 0, 0)
+            syscall(os_pick(231, 94, 1), 127, 0, 0, 0, 0, 0)
+    r := syscall(os_pick(59, 221, 59), exe, argv, envp, 0, 0, 0)
+    store64(st + 72, (0 - r).bit_or(PD_EXEC_MARK))
+    syscall(os_pick(1, 64, 4), wr, st + 72, 8, 0, 0, 0)
+    syscall(os_pick(231, 94, 1), 127, 0, 0, 0, 0, 0)
+
+## Windows: `CreateProcessW` with this program's standard handles (made
+## inheritable) and a process group of its own, so a console's Ctrl+C does not
+## reach it; no job object holds it, so it outlives this program. The process
+## handle, its id at `st + 56`, or 0 with the error slot set.
+fn pd_win_create(cmd str, app int, wline int, wenv int, wcwd int, st int, at str) int
+    si := alloc_z(112, KIND_BYTES, 1)
+    store64(si, 104)
+    # STARTF_USESTDHANDLES
+    store64(si + 60, 256)
+    for k in 0..3
+        h := import_call("GetStdHandle", -10 - k, 0, 0, 0)
+        if h != 0 and h != -1
+            # HANDLE_FLAG_INHERIT
+            import_call("SetHandleInformation", h, 1, 1, 0)
+        store64(si + 80 + 8 * k, h)
+    pi := alloc_z(32, KIND_BYTES, 1)
+    flush()
+    # CREATE_NEW_PROCESS_GROUP, and CREATE_UNICODE_ENVIRONMENT with a block of our own.
+    flags := if wenv != 0 then 512 + 1024 else 512
+    ok := import_call("CreateProcessW", app, wline, 0, 0, 1, flags, wenv, wcwd, si, pi)
+    if ok == 0
+        code := import_call("GetLastError", 0, 0, 0, 0)
+        mut kind := "other"
+        if code == 2 or code == 3
+            kind = "not_found"
+        elif code == 5
+            kind = "permission"
+        return proc_fail(cmd, kind, at)
+    win_close_h(load64(pi + 8))
+    store64(st + 56, load64(pi + 16).bit_and(4294967295))
+    load64(pi)

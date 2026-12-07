@@ -1,0 +1,44 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## `net.udp_with(addr, opts)` (std.net.117, ADR 1545): a UDP socket with the
+## listener options of std.net.103: a shared port (SO_REUSEPORT), or an
+## inherited UDP socket adopted from `opts.fd`, so a server's QUIC or DNS port
+## survives an upgrade as its TCP listeners do. `u.fd()` (std.net.118) is
+## `net_listener_fd` (net_listen_opts.ail).
+
+## `net.udp_with(addr, opts)`: the `Udp` struct, or 0 after a failure. The
+## backlog is checked as for `listen_with` and otherwise unused.
+fn net_udp_with(addr str, opts int, at str) int
+    backlog := load64(opts + NLO_BACKLOG)
+    if backlog < 1 or backlog > 65535
+        return net_fail(addr, "bad_request", "a listen backlog is 1 to 65535, not {backlog}", at)
+    fd := load64(opts + NLO_FD)
+    if fd >= 0
+        return nudp_adopt(addr, fd, at)
+    share := load64(opts + NLO_REUSE) != 0
+    if share and target() == 3
+        return net_fail(addr, "other", "Windows has no shared UDP ports (SO_REUSEPORT)", at)
+    net_udp_core(addr, share, at)
+
+## A `Udp` on the inherited descriptor `fd`, which must be a bound IPv4 UDP
+## socket (std.net.73: UDP is IPv4 only); `addr` names it in messages ("" for
+## its own address).
+fn nudp_adopt(addr0 str, fd int, at str) int
+    what := if load64(str_addr(addr0)) == 0 then "descriptor {fd}" else addr0
+    if target() == 3
+        return net_fail(what, "other", "Windows can't adopt an inherited UDP socket", at)
+    # SO_TYPE: SOCK_DGRAM is 2 on Linux and macOS.
+    if nlo_sockopt(fd, 3, 4104) != 2
+        return net_fail(what, "bad_request", "descriptor {fd} isn't a UDP socket", at)
+    # Its family from getsockname: AF_INET (2) at byte 0 (Linux, a 16-bit
+    # field) or byte 1 (macOS, after the length byte).
+    sa := alloc_z(112, KIND_BYTES, 1)
+    lenp := alloc_raw(8, KIND_BYTES)
+    store64(lenp, 112)
+    named := net_sys_sockname(fd, sa, lenp, false) >= 0
+    if not named or load8(sa + (if target() == 2 then 1 else 0)) != 2
+        return net_fail(what, "bad_request", "descriptor {fd} isn't an IPv4 UDP socket", at)
+    # Non-blocking, as the runtime's own sockets are: F_SETFL with O_NONBLOCK.
+    syscall(os_pick(72, 25, 92), fd, 4, if target() == 2 then 4 else 2048, 0, 0, 0)
+    net_wrap(net_add(fd, NET_UDP, "", net_name(fd, false)))
