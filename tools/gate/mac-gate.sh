@@ -75,7 +75,8 @@ rm -f "$out"/gate_*.log "$out"/gate_*.rc "$out"/gate_*.name "$out/times.unsorted
 prebuilt=""
 if [ -n "${GATE_PREBUILT_COMPILER:-}" ]; then
   [ -x "$GATE_PREBUILT_COMPILER" ] || { echo "RED GATE_PREBUILT_COMPILER=$GATE_PREBUILT_COMPILER isn't an executable"; exit 1; }
-  cp "$GATE_PREBUILT_COMPILER" "$out/native-compiler" && echo 0 >"$out/gate_selfhost1.rc" && prebuilt=1
+  # chmod: the fan-out cache is on a shared mount that keeps no mode bits, so a plain copy was not executable (2026-12-07).
+  cp "$GATE_PREBUILT_COMPILER" "$out/native-compiler" && chmod +x "$out/native-compiler" && echo 0 >"$out/gate_selfhost1.rc" && prebuilt=1
 fi
 pids=""
 tag() { printf '%s' "$1" | tr '@/' '__'; } # a suite name as a file name: `cases@1/4` is `cases_1_4`
