@@ -204,7 +204,7 @@ was reset or finished. *(ADR 1285)*
 **std.net.http2.14** — When `handler` returns, a stream it responded on and
 did not finish is finished with no trailers, and one it never responded on is
 answered `500` with a plain-text body. A handler that traps traps the
-connection's task. A gRPC method is a handler that reads messages with `read`,
+connection's task (in parallel mode, only its stream: `std.net.http2.19`). A gRPC method is a handler that reads messages with `read`,
 answers with `respond(200, {"content-type": "application/grpc"})`, `write` and
 `finish({"grpc-status": "0"})`. *(ADR 1285)*
 
@@ -255,6 +255,27 @@ bytes that went to `conn` and to the client. While a handler runs, the
 tunnels move only when it waits on the client. It fails with kind `Usage`
 before `respond`, on a stream that is already a tunnel, or for `idle_ms`
 below 1. *(ADR 1550)*
+
+**std.net.http2.19** — With `ServeOpts.parallel` (default false),
+`serve_streams_with` and `serve_streams_upgraded_with` run each stream's
+handler in a task of its own as soon as its headers arrive, so a handler that
+waits (on a backend, a long body or a long response) holds up only its own
+stream. The connection's task alone handles the client's frames and writes
+frames; a reader task reads the connection beside it, the one case where a
+`Conn` is read in one task and written in another (TLS records are sealed
+under the write lock, ADR 1342). The `Stream` methods behave as in
+`std.net.http2.12`-`13` and wait in the handler's task: `read` until body or
+the end arrives, `write` until the send windows have let all of `data` out.
+A connection's streams take turns frame by frame. When the client goes away
+or breaks the protocol, every waiting and later call fails with kind
+`Closed`, and the call returns once every handler has returned. A handler
+that traps ends only its stream: answered `500` if it had not responded, else
+RST_STREAM `INTERNAL_ERROR`. Handlers still running count toward
+MAX_CONCURRENT_STREAMS. `tunnel` (`std.net.http2.18`) carries the stream in
+the handler's task and a second task of its own, and returns when the tunnel
+ends, after `done`. The connection ends, with GOAWAY, after
+`ServeOpts.idle_ms` (default 30000) with nothing from the client and no
+handler running, instead of the connection's timeout. *(ADR 1551)*
 
 ```ail norun rules=std.net.http2.17,std.net.http2.18
 use std.net.http2
@@ -309,4 +330,8 @@ blocks) and `tests/native/run/net_http2_streams.ail` (`serve_streams`: a body
 echoed frame by frame with trailers, a handler that never responds, a reset)
 and `tests/native/run/net_http2_tunnel.ail` (extended CONNECT: a tunnel beside
 an ordinary stream, its end and its idle end, `:protocol` refused without
-`extended_connect`, `net.wait_readable`).
+`extended_connect`, `net.wait_readable`), and with `ServeOpts.parallel`
+`tests/native/run/net_http2_parallel.ail` (a stream that waits for a later
+one, echo with trailers, no response, a reset, a trap),
+`net_http2_parallel_tunnel.ail` (the tunnel run in parallel mode) and
+`net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE).
