@@ -3868,8 +3868,10 @@ fn up_weights(m Meta, k int) List[float]
 # XYB to RGB samples of `maxv` (I.3, the default opsin matrix and bias), through the
 # sRGB transfer function when `srgb`, else linear. A grey image keeps the green channel.
 fn xyb_to_rgb(img List[List[float]], n int, maxv int, m Meta) List[Chan]
-    enc := encoder(maxv, m.tf, m.gamma)
-    mat := srgb_to(m)
+    # An image described by an ICC profile comes out in linear sRGB, as from libjxl's
+    # decoder with no colour management (std.jxl.8).
+    enc := if m.icc then encoder(maxv, 8, m.gamma) else encoder(maxv, m.tf, m.gamma)
+    mat := if m.icc then List[float]() else srgb_to(m)
     # Runs of 32768 samples on all cores, joined in order.
     parts := [
         xyb_run(img, enc, mat, k * 32768, (k * 32768 + 32768).min(n)) par
@@ -4244,12 +4246,9 @@ fn decode_vardct(
     if uself and (lfi >= xrefs.len() or xrefs[lfi].len() != 3)
         return bad(JxlKind.BadStream, "a frame that takes its LF from a missing LF frame")
     if not f.ycc
-        if m.icc or m.custom_opsin
-            return bad(
-                JxlKind.Unsupported,
-                "an XYB image with an ICC profile or a custom opsin matrix",
-            )
-        if m.space > 1 or not [13, 8, 1, 17, -1].contains(m.tf)
+        if m.custom_opsin
+            return bad(JxlKind.Unsupported, "an XYB image with a custom opsin matrix")
+        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1].contains(m.tf))
             return bad(
                 JxlKind.Unsupported,
                 "an XYB image with transfer function {m.tf} (PQ, HLG and unknown are not handled)",

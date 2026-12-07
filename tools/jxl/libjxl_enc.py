@@ -26,7 +26,7 @@ RESPONSIVE, PROGRESSIVE_AC, QPROGRESSIVE_AC, PROGRESSIVE_DC = 16, 17, 18, 19
 class Fmt(C.Structure):
     _fields_ = [('n', C.c_uint32), ('t', C.c_int), ('e', C.c_int), ('a', C.c_size_t)]
 
-def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, scale=1):
+def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, scale=1, icc=None):
     a = np.ascontiguousarray(a, np.uint8)
     h, w = a.shape[:2]; nc = 1 if a.ndim == 2 else a.shape[2]
     enc = lib.JxlEncoderCreate(None)
@@ -36,8 +36,12 @@ def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, sca
     u32(12, 8); u32(36, int(lossless)); u32(52, min(nc, 3))
     if nc == 4: u32(56, 1); u32(60, 8)  # one extra channel: 8-bit alpha
     assert lib.JxlEncoderSetBasicInfo(enc, bi) == 0, 'basic info'
-    ce = (C.c_uint8 * 256)(); lib.JxlColorEncodingSetToSRGB(ce, int(nc == 1))
-    assert lib.JxlEncoderSetColorEncoding(enc, ce) == 0, 'colour'
+    if icc is not None:
+        lib.JxlEncoderSetICCProfile.argtypes = [C.c_void_p, C.c_char_p, C.c_size_t]
+        assert lib.JxlEncoderSetICCProfile(enc, icc, len(icc)) == 0, 'icc'
+    else:
+        ce = (C.c_uint8 * 256)(); lib.JxlColorEncodingSetToSRGB(ce, int(nc == 1))
+        assert lib.JxlEncoderSetColorEncoding(enc, ce) == 0, 'colour'
     lib.JxlEncoderSetUpsamplingMode.argtypes = [C.c_void_p, C.c_int64, C.c_int64]
     for f, m in ups_modes: assert lib.JxlEncoderSetUpsamplingMode(enc, f, m) == 0, ('ups mode', f)
     fs = lib.JxlEncoderFrameSettingsCreate(enc, None)

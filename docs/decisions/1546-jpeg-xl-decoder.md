@@ -33,8 +33,11 @@ patches, splines, noise and the XYB colour space.
   back the original JPEG bytes from `jbrd` is left for later.
 - **Colour encodings (2026-12-07).** XYB decodes to linear sRGB; an image tagged with other enum primaries, white point
   or transfer is converted to them (XYZ, Bradford adaptation, the transfer's own curve), as libjxl's decoder does by
-  default, so the output is in the image's own colour space like the other decoders. ICC-tagged XYB images and the HDR
-  transfers (PQ, HLG, which need the intensity target and tone mapping) stay `Unsupported`.
+  default, so the output is in the image's own colour space like the other decoders. An XYB image described by an ICC
+  profile comes out in linear sRGB, which is what libjxl's decoder gives with no colour management (applying the
+  profile needs a colour management module). The HDR transfers stay `Unsupported`: PQ was tried, and libjxl's output
+  fits linear 1.0 = 255 nits whatever the intensity target, but differs by up to 13 levels near black on saturated
+  colours, so it is not yet matched.
 - **Progressive (2026-12-07).** HF passes and LF frames decode. imagecodecs does not expose libjxl's progressive
   options, so `tools/jxl/libjxl_enc.py` calls libjxl's documented encoder API through ctypes to write those test files
   (`tools/jxl/progressive_fixtures.py`); the library stays the oracle. That an LF frame's B is taken relative to Y
