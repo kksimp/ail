@@ -336,6 +336,12 @@ added code runs behind `H_GCMODE` or `H_MARKING`.
    `run.py --gc auto,default,low-pause` builds AIL in each mode and reports
    p50, p99, p99.9, the worst request, the requests over 5 ms, the
    collector's worst pause and the server's peak RSS.
+5. Measured on the cloud Linux host (2026-12-07, `tools/perfbench/README.md`):
+   the worst pause falls from 37-109 ms to 0.1-0.4 ms (reqlat, srvlat), and
+   an automatic build of srvlat picks the low-pause collector. reqlat runs
+   14% longer on one thread and 36% on four in low-pause mode, more than the
+   2-5% estimated; batch programs keep the default collector, so they do not
+   pay it.
 
 ## Rejected alternatives
 
