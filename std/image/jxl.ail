@@ -487,13 +487,19 @@ fn empty_code() Code
     )
 
 # The three numbers of a hybrid integer configuration (C.2.3), pushed onto `out`.
-fn read_hybrid(mut b Br, log_alpha int, mut out List[int])
+fn read_hybrid(mut b Br, log_alpha int, mut out List[int]) ! JxlError
     split := b.u(ceil_log2(log_alpha + 1))
     mut msb := 0
     mut lsb := 0
+    if split > log_alpha
+        return bad(JxlKind.BadStream, "a hybrid integer split above {log_alpha}")
     if split != log_alpha
         msb = b.u(ceil_log2(split + 1))
+        if msb > split
+            return bad(JxlKind.BadStream, "a hybrid integer with too many token bits")
         lsb = b.u(ceil_log2(split - msb + 1))
+        if lsb > split - msb
+            return bad(JxlKind.BadStream, "a hybrid integer with too many token bits")
     out.push(split)
     out.push(msb)
     out.push(lsb)
@@ -860,7 +866,7 @@ fn read_code(mut b Br, nctx_in int, logtab List[int]) Code ! JxlError
         c.min_sym = b.u32(0, 224, 0, 512, 0, 4096, 15, 8)
         c.min_len = b.u32(0, 3, 0, 4, 2, 5, 8, 9)
         mut lc := List[int]()
-        read_hybrid(mut b, 8, mut lc)
+        read_hybrid(mut b, 8, mut lc)?
         c.lsplit = lc[0]
         c.lmsb = lc[1]
         c.llsb = lc[2]
@@ -879,7 +885,7 @@ fn read_code(mut b Br, nctx_in int, logtab List[int]) Code ! JxlError
     mut confs := List[int]()
     mut k := 0
     while k < nclus
-        read_hybrid(mut b, c.log_alpha, mut confs)
+        read_hybrid(mut b, c.log_alpha, mut confs)?
         k += 1
     k = 0
     while k < nclus
@@ -4843,7 +4849,7 @@ fn add_patches(
             )
         rw := src[src.len() - 1][0].to_int()
         rh := src[src.len() - 1][1].to_int()
-        if x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
+        if x < 0 or y < 0 or x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
             return bad(JxlKind.BadStream, "a patch outside its frame")
         mut c := 0
         while c < 3
@@ -4889,7 +4895,7 @@ fn add_patches_int(
             return bad(JxlKind.BadStream, "a patch from reference frame {rf}, which holds no frame")
         rw := src[src.len() - 1][0].to_int()
         rh := src[src.len() - 1][1].to_int()
-        if x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
+        if x < 0 or y < 0 or x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
             return bad(JxlKind.BadStream, "a patch outside its frame")
         mut c := if colour then 0 else ncol
         while c < ncol + ne
@@ -5178,6 +5184,11 @@ fn decode_hf_group(
                     mut k := ncov
                     vbi := base + c
                     while left > 0 and k < size
+                        if left > size - k
+                            return bad(
+                                JxlKind.BadStream,
+                                "more nonzero coefficients than places left",
+                            )
                         ctx := zoff
                             + (tab.nz_ctx[(left + ncov - 1) >> lcov] + tab.freq_ctx[k >> lcov]) * 2
                             + prev
