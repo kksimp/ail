@@ -1,0 +1,86 @@
+## std.gpu.51, ADR 1553: a prefill batch with the fused jobs (a residual add and the norm after it as one job, RoPE with the
+## cache append) gives the tokens, logits and caches of the separate jobs (`AIL_GPU_PREFILL_FUSE=0`) bit for bit, on two
+## layers (the last layer's add makes the final norm), in the exact mode and with half-precision activations, with batches
+## past the stream products' 4 tokens. Prints `gpu token fuse ok` on every host: where the MSL kernels with SIMD-group
+## operations don't run (std.gpu.61) it stops there.
+use std.env
+use std.gpu
+use std.gpu.token
+
+## What a batch gave: its tokens with `all`, the last token's logits without it, and the logits of a step after it.
+struct Got
+    toks List[int]
+    last List[float]
+    after List[float]
+
+## A two-layer model of `planes` (3 or -1) and `group` (32 or 64), each matrix and norm with weights of its own.
+fn model(dev gpu.Device, planes int, group int) token.Decoder ! gpu.GpuError
+    cfg := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 2,
+        vocab: 100,
+        group: group,
+        maxn: 64,
+        planes: planes,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    part := |rows int, cols int, seed int, bias bool| token.QPart(
+        rows: rows,
+        w: bytes.from_list([((i * 37 + seed * 11) % 256).to_u8() for i in 0..rows * cols / 2]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x20.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / group * 2
+        ]),
+        bi: bytes.from_list([0.to_u8() for _i in 0..rows * cols / group * 2]),
+        bias: if bias then [(r % 3).to_float() * 0.125 for r in 0..rows] else [],
+    )
+    qm := |r int, c int, k int, b bool| token.upload_qmat(dev, c, [part(r, c, k, b)])
+    norm := |k int| token.upload_f32(dev, [1.0 + ((i + k) % 5).to_float() * 0.25 for i in 0..64])
+    mut layers := List[token.TokenLayer]()
+    for li in 0..2
+        layers.push(token.TokenLayer(
+            qkv: qm(128, 64, 4 * li, true)?,
+            o: qm(64, 64, 4 * li + 1, false)?,
+            gu: qm(256, 64, 4 * li + 2, false)?,
+            down: qm(64, 128, 4 * li + 3, false)?,
+            ln1: norm(2 * li)?,
+            ln2: norm(2 * li + 1)?,
+        ))
+    token.open_decoder(dev, cfg, layers, norm(7)?, qm(100, 64, 9, false)?)
+
+## What a batch of `ntok` tokens gives (the step after it reads the caches the batch wrote), with the fused jobs on or off.
+fn run(dev gpu.Device, planes int, group int, fuse str, ntok int) Got ! gpu.GpuError
+    env.set("AIL_GPU_PREFILL_FUSE", fuse)
+    d := model(dev, planes, group)?
+    mut pf := token.open_prefiller(d, 8)?
+    xs := [[((k * 13 + i * 7) % 17).to_float() / 8.0 - 1.0 for i in 0..64] for k in 0..ntok]
+    toks := pf.run(xs, 1, true)?
+    pf.run(xs, 1, false)?
+    last := pf.read_logits()?
+    d.step([0.5 for _i in 0..64], 1 + ntok)?
+    Got(toks: toks, last: last, after: d.read_logits()?)
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu token fuse ok")
+        return
+    if not dev.msl_simd()
+        print("gpu token fuse ok")
+        return
+    for mode in [(3, 32), (-1, 64)]
+        for ntok in [3, 6]
+            off := run(dev, mode.0, mode.1, "0", ntok)?
+            on := run(dev, mode.0, mode.1, "1", ntok)?
+            what := "planes {mode.0}, {ntok} tokens"
+            assert(on.toks == off.toks, "{what}: the tokens {on.toks} against {off.toks}")
+            assert(on.last == off.last, "{what}: the last token's logits")
+            assert(on.after == off.after, "{what}: the step after the batch (the caches)")
+    env.unset("AIL_GPU_PREFILL_FUSE")
+    print("gpu token fuse ok")

@@ -657,6 +657,9 @@ positions `pos0 ..` through every layer with the batched kernels of std.gpu.27 t
 them, the integer product with `planes * ntok` lanes), writes the caches as `Decoder.step` would, and returns the chosen token
 after the last one, or with `all` after each (to check a draft). The numbers at each position are those of `step`: RMSNorm in
 mode 1, the same trees and packing (std.gpu.49), so a batch and the same tokens one at a time agree bit for bit.
+A residual add and the RMSNorm after it run as one job (`add_rms_tok_f32`; the add after a layer's `down` also makes the next
+layer's `ln1` norm, or the final one), and RoPE with the cache append (`rope_kv_tok_f32`), each number made by the operations
+of the two jobs, so the numbers are the same; `AIL_GPU_PREFILL_FUSE=0` runs them as separate jobs. *(ADR 1553)*
 With `all` and more than one token the head is batched too: the vocabulary is cut into slices of rows (`Prefiller.head_rows`, by
 default as many as the sums' buffer holds, a multiple of 256), each slice's product reads its weights once for every token,
 its logits are reduced to each token's first largest (`argmax_part_f32`), and `argmax_merge_f32` takes the first largest over

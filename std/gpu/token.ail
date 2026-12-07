@@ -1542,6 +1542,8 @@ pub struct Prefiller
     opts List[LayerOpts]
     ## `head_rms_tok_f32`, `geglu_tok_f32` and `attn_scores_opt_tok_f32`, compiled at open for a model with options.
     opt_ps List[gpu.Pipeline]
+    # the fused jobs of a layer (std.gpu.51, ADR 1553), compiled by the first pass that takes them
+    fz List[layer.PrefillFuse]
 
 ## A layer's option buffers on the device (std.gpu.62); an absent one is a buffer of one number that is never read.
 struct LayerOpts
@@ -1629,6 +1631,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         sn2: dev.buffer(2 * nmax * c.hd)?,
         opts: opts,
         opt_ps: opt_ps,
+        fz: List[layer.PrefillFuse](),
     )
 
 ## Whether the batched products run on the matrix units, and with how many simdgroups a threadgroup: from 4 tokens up (the M2
@@ -2460,6 +2463,24 @@ pub fn Prefiller.keep(mut self, pos0 int, path List[int]) ! gpu.GpuError
         jobs.push(pick(self.vt, d.vcs[li], 0, pos0, 0))
     d.dev.run_all(jobs)?
 
+## `a + b` into `s` (`ntok` tokens of `dim` numbers), then its RMSNorm in mode 1 with the weights `w` into `y` (std.gpu.27):
+## one job with `fuse` (`add_rms_tok_f32`, ADR 1553), else `add` and `rms`; the same numbers either way (std.gpu.51).
+fn Prefiller.add_norm(
+    self,
+    fuse bool,
+    a gpu.Buffer,
+    b gpu.Buffer,
+    s gpu.Buffer,
+    w gpu.Buffer,
+    y gpu.Buffer,
+    ntok int,
+) List[gpu.Job]
+    c := self.dec.cfg
+    eps_bits := decode.f32_bits(c.eps.to_f32())
+    if fuse
+        return [self.fz[0].add_rms(a, b, s, w, y, c.dim, eps_bits, 1, 0, ntok)]
+    [self.dec.o32.add(a, b, s, ntok * c.dim), self.pf.rms(s, w, y, c.dim, eps_bits, 1, 0, ntok)]
+
 fn Prefiller.pass(
     mut self,
     xs List[List[float]],
@@ -2528,11 +2549,20 @@ fn Prefiller.pass(
     # issue 2144: a small batch in the decode step's big command buffers, the last one waited by spinning (ADR 1456)
     small := ntok <= 8 and (env.get("AIL_GPU_PREFILL_SMALL_ENC") else "") != "0"
     per := if small then BIG_CHUNK_LAYERS else CHUNK_LAYERS
+    # ADR 1553: a residual add and the norm after it as one job, and RoPE with the cache append; `AIL_GPU_PREFILL_FUSE=0` runs
+    # them as separate jobs (the same numbers)
+    fuse := (env.get("AIL_GPU_PREFILL_FUSE") else "") != "0"
+    if fuse and self.fz.is_empty()
+        self.fz.push(layer.open_prefill_fuse(d.dev)?)
+    # whether `h` already holds this layer's normed input, made by the last layer's residual add
+    mut normed := false
     for li in 0..c.layers
         l := d.layers[li]
         kc := d.kcs[li]
         vc := d.vcs[li]
-        jobs.push(self.pf.rms(xb, l.ln1, self.h, c.dim, eps_bits, 1, 0, ntok))
+        if not normed
+            jobs.push(self.pf.rms(xb, l.ln1, self.h, c.dim, eps_bits, 1, 0, ntok))
+        normed = false
         names = tagged(names, jobs.len(), "rms+pack")
         jobs.extend(self.apply(l.qkv, self.h, c.dim, self.qkv, ntok, 0)?)
         names = tagged(names, jobs.len(), "product qkv")
@@ -2540,16 +2570,25 @@ fn Prefiller.pass(
             jobs.extend(self.qk_norm_jobs(l, self.opts[li], ntok))
             names = tagged(names, jobs.len(), "qk norm")
         lt := swa_tables and l.swa
-        jobs.push(self.pf.rope(
-            self.qkv,
-            if lt then self.cs2 else self.cs,
-            if lt then self.sn2 else self.sn,
-            c.hd,
-            stride,
-            c.nh + c.nkv,
-            ntok,
-        ))
-        jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, qd, stride, ntok))
+        rcs := if lt then self.cs2 else self.cs
+        rsn := if lt then self.sn2 else self.sn
+        if fuse
+            jobs.push(self.fz[0].rope_kv(
+                self.qkv,
+                rcs,
+                rsn,
+                kc,
+                vc,
+                c.hd,
+                stride,
+                c.nh + c.nkv,
+                c.nh,
+                pos0,
+                ntok,
+            ))
+        else
+            jobs.push(self.pf.rope(self.qkv, rcs, rsn, c.hd, stride, c.nh + c.nkv, ntok))
+            jobs.push(self.pf.kv_append(self.qkv, kc, vc, pos0, w, qd, stride, ntok))
         names = tagged(names, jobs.len(), "rope+kv")
         if has_opts
             jobs.extend(self.attn_opt_jobs(kc, vc, pos0, ntok, l.swa))
@@ -2560,6 +2599,7 @@ fn Prefiller.pass(
             # issue 2144: the residual added in the product (one dispatch fewer)
             jobs.extend(self.st_res(l.o, self.att, self.x2, xb, ntok)?)
             names = tagged(names, jobs.len(), "pack+product o")
+            jobs.push(self.pf.rms(self.x2, l.ln2, self.h2, c.dim, eps_bits, 1, 0, ntok))
         else
             jobs.extend(self.apply(l.o, self.att, qd, self.ov, ntok, 0)?)
             names = tagged(names, jobs.len(), "pack+product o")
@@ -2575,10 +2615,9 @@ fn Prefiller.pass(
                     0,
                     ntok,
                 ))
-                jobs.push(d.o32.add(xb, self.h, self.x2, ntok * c.dim))
+                jobs.extend(self.add_norm(fuse, xb, self.h, self.x2, l.ln2, self.h2, ntok))
             else
-                jobs.push(d.o32.add(xb, self.ov, self.x2, ntok * c.dim))
-        jobs.push(self.pf.rms(self.x2, l.ln2, self.h2, c.dim, eps_bits, 1, 0, ntok))
+                jobs.extend(self.add_norm(fuse, xb, self.ov, self.x2, l.ln2, self.h2, ntok))
         names = tagged(names, jobs.len(), "add+rms+pack")
         jobs.extend(self.apply(l.gu, self.h2, c.dim, self.gu, ntok, 0)?)
         names = tagged(names, jobs.len(), "product gu")
@@ -2610,17 +2649,23 @@ fn Prefiller.pass(
                     0,
                     ntok,
                 ))
-                jobs.push(d.o32.add(self.x2, self.h2, self.x, ntok * c.dim))
+            ob := if l.post2.is_empty() then self.dn else self.h2
+            if fuse
+                # the next layer's norm (the final one after the last layer) made with the add
+                nw := if li + 1 < c.layers then d.layers[li + 1].ln1 else d.lnf
+                jobs.extend(self.add_norm(true, self.x2, ob, self.x, nw, self.h, ntok))
+                normed = true
             else
-                jobs.push(d.o32.add(self.x2, self.dn, self.x, ntok * c.dim))
-            names = tagged(names, jobs.len(), "add")
+                jobs.push(d.o32.add(self.x2, ob, self.x, ntok * c.dim))
+            names = tagged(names, jobs.len(), if fuse then "add+rms+pack" else "add")
         xb = self.x
         if li % per == per - 1
             chunks.push(jobs)
             chunk_names.push(names)
             jobs = List[gpu.Job]()
             names = List[str]()
-    jobs.push(self.pf.rms(self.x, d.lnf, self.h, c.dim, eps_bits, 1, 0, ntok))
+    if not normed
+        jobs.push(self.pf.rms(self.x, d.lnf, self.h, c.dim, eps_bits, 1, 0, ntok))
     names = tagged(names, jobs.len(), "rms final")
     batched := all and ntok > 1
     first := if all then 0 else ntok - 1
