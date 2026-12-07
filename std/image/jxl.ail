@@ -1287,10 +1287,26 @@ fn Reader.read(mut self, ctx int) int ! JxlError
         self.ndec += 1
         return v
     clus := self.c.ctxmap[ctx]
+    if not self.c.lz77 and not self.c.prefix
+        # The common case, with the ANS step of `symbol` written out: a token below
+        # the split is the value itself.
+        x := self.state & 4095
+        la := self.c.log_alpha
+        i := x >> (12 - la)
+        pos := x & ((4096 >> la) - 1)
+        at := (clus << la) + i
+        mut sym := i
+        mut o := pos
+        if pos >= self.c.cut[at]
+            sym = self.c.asym[at]
+            o = self.c.aoff[at] + pos
+        self.state = self.c.freq[(clus << la) + sym] * (self.state >> 12) + o
+        if self.state < 65536
+            self.state = (self.state << 16) | self.b.u(16)
+        if sym < (1 << self.c.split[clus])
+            return sym
+        return self.uint(self.c.split[clus], self.c.msb[clus], self.c.lsb[clus], sym)
     tok := self.symbol(clus)
-    # Most tokens are below the split and are the value itself.
-    if not self.c.lz77 and tok < (1 << self.c.split[clus])
-        return tok
     if self.c.lz77 and tok >= self.c.min_sym
         if self.window.len() == 0
             mut i := 0
@@ -4025,9 +4041,18 @@ fn epf_band(
     dh.reserve(top - base)
     dv.reserve(top - base)
     mut q := base
+    mut q0 := p0[q]
+    mut q1 := p1[q]
+    mut q2 := p2[q]
     while q < top
-        dh.push(40.0 * (p0[q] - p0[q + 1]).abs() + 5.0 * (p1[q] - p1[q + 1]).abs() + 3.5 * (p2[q] - p2[q + 1]).abs())
-        dv.push(40.0 * (p0[q] - p0[q + pw]).abs() + 5.0 * (p1[q] - p1[q + pw]).abs() + 3.5 * (p2[q] - p2[q + pw]).abs())
+        n0 := p0[q + 1]
+        n1 := p1[q + 1]
+        n2 := p2[q + 1]
+        dh.push(40.0 * (q0 - n0).abs() + 5.0 * (q1 - n1).abs() + 3.5 * (q2 - n2).abs())
+        dv.push(40.0 * (q0 - p0[q + pw]).abs() + 5.0 * (q1 - p1[q + pw]).abs() + 3.5 * (q2 - p2[q + pw]).abs())
+        q0 = n0
+        q1 = n1
+        q2 = n2
         q += 1
     n := (y1 - y0) * w
     mut o0 := List[float]()
@@ -4040,18 +4065,32 @@ fn epf_band(
     while y < y1
         irow := (y >> 3) * bw
         yedge := (y & 7) == 0 or (y & 7) == 7
+        # Each sample's left and centre values are the previous one's centre and right,
+        # and its distance to the left is the previous one's distance to the right.
+        a0 := (y - y0 + 3) * pw + 3
+        mut l0 := p0[a0 - 1]
+        mut l1 := p1[a0 - 1]
+        mut l2 := p2[a0 - 1]
+        mut c0 := p0[a0]
+        mut c1 := p1[a0]
+        mut c2 := p2[a0]
+        mut hl := dh[a0 - base - 1]
         mut x := 0
         while x < w
-            at := (y - y0 + 3) * pw + x + 3
+            at := a0 + x
+            l := at - base
+            r0 := p0[at + 1]
+            r1 := p1[at + 1]
+            r2 := p2[at + 1]
+            hr := dh[l]
             s := inv[irow + (x >> 3)]
             if s >= kmin
                 border := yedge or (x & 7) == 0 or (x & 7) == 7
                 k := 1.65 * s * ss * (if border then 2.0 / 3.0 else 1.0)
-                l := at - base
                 mut su := dv[l - pw]
                 mut sd := dv[l]
-                mut sl := dh[l - 1]
-                mut sr := dh[l]
+                mut sl := hl
+                mut sr := hr
                 if not centre
                     su += dv[l - 2 * pw] + dv[l - pw - 1] + dv[l - pw + 1] + dv[l]
                     sd += dv[l - pw] + dv[l - 1] + dv[l + 1] + dv[l + pw]
@@ -4066,13 +4105,20 @@ fn epf_band(
                 wl := if wl0 > 0.0 then wl0 else 0.0
                 wr := if wr0 > 0.0 then wr0 else 0.0
                 tw := 1.0 + wu + wl + wr + wd
-                o0.push((p0[at] + wu * p0[at - pw] + wl * p0[at - 1] + wr * p0[at + 1] + wd * p0[at + pw]) / tw)
-                o1.push((p1[at] + wu * p1[at - pw] + wl * p1[at - 1] + wr * p1[at + 1] + wd * p1[at + pw]) / tw)
-                o2.push((p2[at] + wu * p2[at - pw] + wl * p2[at - 1] + wr * p2[at + 1] + wd * p2[at + pw]) / tw)
+                o0.push((c0 + wu * p0[at - pw] + wl * l0 + wr * r0 + wd * p0[at + pw]) / tw)
+                o1.push((c1 + wu * p1[at - pw] + wl * l1 + wr * r1 + wd * p1[at + pw]) / tw)
+                o2.push((c2 + wu * p2[at - pw] + wl * l2 + wr * r2 + wd * p2[at + pw]) / tw)
             else
-                o0.push(p0[at])
-                o1.push(p1[at])
-                o2.push(p2[at])
+                o0.push(c0)
+                o1.push(c1)
+                o2.push(c2)
+            l0 = c0
+            l1 = c1
+            l2 = c2
+            c0 = r0
+            c1 = r1
+            c2 = r2
+            hl = hr
             x += 1
         y += 1
     [o0, o1, o2]
