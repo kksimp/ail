@@ -52,8 +52,10 @@ H_IWORK := 444
 H_IWLAST := 445
 
 GI_TIMED := 16
-## The least and most work of one slice: the most is well under 0.1 ms on a
-## 2020s core, so one allocation never holds a request up for long.
+## The least and most work of one slice. A pointer followed is mostly a cache
+## miss, so the most is a few hundred microseconds on a 2020s core; a smaller
+## most lets the debt outrun the payments, and the mark then ends in a long
+## stop at `H_IHARD`.
 GI_SLICE_MIN := 16384
 GI_SLICE_MAX := 65536
 ## The work a word that points into the heap costs, in bytes scanned: the
@@ -61,8 +63,9 @@ GI_SLICE_MAX := 65536
 GI_PTR := 48
 ## Batches of owed pages a low-pause build sweeps before the heap grows.
 GI_GROW := 4
-## The most bytes of one object scanned at a time.
+## The most and the least bytes of one object scanned at a time.
 GI_CHUNK := 16384
+GI_CHUNK_MIN := 512
 ## Allocated bytes between two steps of the paced sweep: small, so that one
 ## step sweeps a few pages (a few microseconds), not a hundred.
 GI_PACE := 32768
@@ -97,14 +100,17 @@ fn gc_inc_after_sweep()
     hset(H_IPACE, hs(H_ALLOCD) + GI_PACE)
     hset(H_FASTLIM, gc_inc_fastlim())
 
-## A pacing step (`heap_account`, the lock held): sweep the share of the pages
-## owed that this step's `GI_PACE` bytes pay for, so the sweep ends by about
-## four fifths of the goal.
+## A pacing step (`heap_account`, the lock held), at least `GI_PACE` bytes
+## after the last: sweep the share of the pages owed that the bytes since then
+## pay for, so the sweep ends by about four fifths of the goal.
 fn gc_inc_pace(a int)
     if a < hs(H_IPACE)
         return
     goal := hs(H_THRESH).max(GI_PACE)
-    want := hs(H_SWTOP) * GI_PACE * 5 / (goal * 4) + 1
+    # The bytes since the last step: with threads they come a cache refill at a
+    # time, often more than `GI_PACE` at once.
+    paid := a - (hs(H_IPACE) - GI_PACE)
+    want := hs(H_SWTOP) * paid * 5 / (goal * 4) + 1
     stop := hs(H_SWCUR) + want
     while hs(H_SWTOP) != 0 and hs(H_SWCUR) < stop
         gc_lazy_pay_n((stop - hs(H_SWCUR)).min(SW_BATCH))
@@ -253,14 +259,22 @@ fn gc_inc_drain(budget int) int
             bs = gc_find(from)
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
-        if to - from > GI_CHUNK
-            upto = from + GI_CHUNK
+        lim := gc_inc_chunk(budget - done)
+        if to - from > lim
+            upto = from + lim
             store64(load64(c) + 8 * top, upto + 1)
             top += 1
         store64(c + 16, top)
         done += gc_inc_scan(c, from, upto) * GI_PTR + upto - from + 8
         top = load64(c + 16)
     done
+
+## The most bytes of one object to scan with `left` units of the slice's
+## budget left: a word that points into the heap costs `GI_PTR` + 8 units, so
+## a chunk of pointers stays within the budget (one slice of a large list of
+## objects took 7 times its budget, a millisecond, when it scanned 16 KB).
+fn gc_inc_chunk(left int) int
+    (left / (GI_PTR + 8) * 8).max(GI_CHUNK_MIN).min(GI_CHUNK)
 
 ## `gc_scan_in` that counts the words inside the heap.
 fn gc_inc_scan(c int, from int, to int) int
@@ -418,8 +432,9 @@ fn gc_inc_work(c int, budget int) int
             bs = gc_find(from)
         to := bs + 8 + load64(bs).shr(16) / 8 * 8
         mut upto := to
-        if to - from > GI_CHUNK
-            upto = from + GI_CHUNK
+        lim := gc_inc_chunk(budget - done)
+        if to - from > lim
+            upto = from + lim
             store64(load64(c) + 8 * top, upto + 1)
             top += 1
         store64(c + 16, top)
