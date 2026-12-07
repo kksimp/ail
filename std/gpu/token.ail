@@ -47,6 +47,13 @@ pub struct TokenCfg
     ## The attention's and the feed-forward's outputs times this (after their post norms) before each is added to the
     ## residual; 1 for none (std.gpu.63).
     pub res_scale float = 1.0
+    ## The norms before the attention and the feed-forward and the final norm are LayerNorm (the mean taken out, then the
+    ## weight and the layer's `ln1b`, `ln2b` or this final bias `lnf_b`, empty for none) instead of RMSNorm (std.gpu.64).
+    pub norm_ln bool = false
+    pub lnf_b List[float] = []
+    ## The attention and the feed-forward read the same layer input and both join the residual (a parallel block): the
+    ## feed-forward's input is the input through `ln2`, or with `pre2` false the attention's normed input (std.gpu.64).
+    pub parallel bool = false
 
 ## Rows of a matrix as the model file holds them: `rows` rows of packed 4-bit weights (`cols / 2` bytes each) with the
 ## scale and bias of each group (`rows * cols / group` two-byte numbers each), and the bias of the output (empty for none).
@@ -383,6 +390,12 @@ pub struct TokenLayer
     ## the residual itself and the norm's buffer is not read (std.gpu.63).
     pub pre1 bool = true
     pub pre2 bool = true
+    ## The biases of the LayerNorms `ln1` and `ln2` (`TokenCfg.norm_ln`), empty for none (std.gpu.64),
+    pub ln1b List[float] = []
+    pub ln2b List[float] = []
+    ## and whether the feed-forward is gated: false for a plain one, `down(act(up))`, whose `gu` holds the up rows only and
+    ## whose activation is `TokenCfg.act` (0 SiLU, 1 GELU in its tanh form, 2 ReLU squared) (std.gpu.64).
+    pub gated bool = true
 
 ## The buffers a packing writes: the digit planes (one buffer for the three, or the first only), the scale of each group,
 ## the sum of its inputs and the correction of one digit.
@@ -454,6 +467,8 @@ struct OptDec
     t2 gpu.Buffer
     cs2 gpu.Buffer
     sn2 gpu.Buffer
+    ## The final LayerNorm's bias (std.gpu.64; one unread number for none).
+    lnfb gpu.Buffer
 
 ## The command buffers `STEP_AHEAD` encoded for the next token, one set for each value of the options it was asked with.
 struct Ahead
@@ -543,6 +558,9 @@ fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
         and c.swa == 0
         and c.freqs_swa.is_empty()
         and c.res_scale == 1.0
+        and not c.norm_ln
+        and c.lnf_b.is_empty()
+        and not c.parallel
     ok = ok and c.nh * c.hd == c.dim
     for l in layers
         ok = ok
@@ -553,6 +571,9 @@ fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
             and not l.swa
             and l.pre1
             and l.pre2
+            and l.ln1b.is_empty()
+            and l.ln2b.is_empty()
+            and l.gated
     ok
 
 ## The option kernels and buffers of a model with options (std.gpu.62); every matrix is a K-quant one, so the products
@@ -573,7 +594,14 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
     assert(kq, "std.gpu.62: a model with options has K-quant matrices (std.gpu.53)")
     lib := dev.library(OPTS_MSL)?
     mut ps := List[gpu.Pipeline]()
-    for e in ["head_rms_tok_f32", "geglu_tok_f32", "attn_scores_opt_tok_f32", "add_scale_f32"]
+    for e in [
+        "head_rms_tok_f32",
+        "geglu_tok_f32",
+        "attn_scores_opt_tok_f32",
+        "add_scale_f32",
+        "ln_tok_f32",
+        "act_tok_f32",
+    ]
         ps.push(lib.pipeline(dev, e)?)
     mut lo := List[LayerOpts]()
     for l in layers
@@ -589,6 +617,7 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
         t2: dev.buffer(4 * c.dim)?,
         cs2: dev.buffer(2 * c.hd)?,
         sn2: dev.buffer(2 * c.hd)?,
+        lnfb: opt_buf(dev, c.lnf_b)?,
     )
 
 ## The K-quant product of `m` by the `f32` input `x` into `out`, plus `res` where `has_res` (std.gpu.53, std.gpu.62).
@@ -656,7 +685,7 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
         kc := self.kcs[li]
         vc := self.vcs[li]
         if l.pre1
-            jobs.push(self.o32.rms(self.x, l.ln1, o.h, c.dim, eps, 1))
+            jobs.push(self.opt_norm(self.x, l.ln1, lo.ln1b, not l.ln1b.is_empty(), o.h, 1))
         jobs.extend(self.kjobs(l.qkv, if l.pre1 then o.h else self.x, self.qkv, self.qkv, false))
         for which in 0..2
             ws := if which == 0 then l.qn else l.kn
@@ -731,10 +760,22 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
                 self.x2,
                 c.dim,
             ))
+        # The feed-forward's input: the input of the block through `ln2` (std.gpu.64's parallel block: the layer's
+        # input; else the attention's output added), or without `ln2` that sum, or in a parallel block the attention's
+        # normed input (`h`, still there).
+        fin := if c.parallel then self.x else self.x2
         if l.pre2
-            jobs.push(self.o32.rms(self.x2, l.ln2, o.h, c.dim, eps, 1))
-        jobs.extend(self.kjobs(l.gu, if l.pre2 then o.h else self.x2, self.gu, self.gu, false))
-        if c.act == 1
+            jobs.push(self.opt_norm(fin, l.ln2, lo.ln2b, not l.ln2b.is_empty(), o.h, 1))
+        jobs.extend(self.kjobs(
+            l.gu,
+            if l.pre2 or (c.parallel and l.pre1) then o.h else fin,
+            self.gu,
+            self.gu,
+            false,
+        ))
+        if not l.gated
+            jobs.push(gpu.Job(p: o.ps[5], bufs: [self.gu, o.a], consts: [c.ffn, c.act], n: c.ffn))
+        elif c.act == 1
             jobs.push(gpu.Job(p: o.ps[1], bufs: [self.gu, o.a], consts: [c.ffn], n: c.ffn))
         else
             jobs.push(o.pf.swiglu(self.gu, o.a, c.ffn, 1))
@@ -753,11 +794,33 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
         if li % BIG_CHUNK_LAYERS == BIG_CHUNK_LAYERS - 1 and li < c.layers - 1
             chunks.push(jobs)
             jobs = List[gpu.Job]()
-    jobs.push(self.o32.rms(self.x, self.lnf, o.h, c.dim, eps, 1))
+    jobs.push(self.opt_norm(self.x, self.lnf, o.lnfb, not c.lnf_b.is_empty(), o.h, 1))
     jobs.extend(self.kjobs(self.head, o.h, self.logits, self.logits, false))
     jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
     chunks.push(jobs)
     chunks
+
+## The norm of `ntok` rows of `dim` numbers of `x` by the weights `w` into `y`: RMSNorm, or LayerNorm with the bias `b`
+## where `has_b` (std.gpu.64).
+fn Decoder.opt_norm(
+    self,
+    x gpu.Buffer,
+    w gpu.Buffer,
+    b gpu.Buffer,
+    has_b bool,
+    y gpu.Buffer,
+    ntok int,
+) gpu.Job
+    c := self.cfg
+    if not c.norm_ln
+        return self.o32.rms(x, w, y, c.dim * ntok, c.eps.to_f32(), 1)
+    gpu.Job(
+        p: self.opt[0].ps[4],
+        bufs: [x, w, b, y],
+        consts: [c.dim, decode.f32_bits(c.eps.to_f32()), if has_b then 1 else 0],
+        n: ntok * 64,
+        tg: 64,
+    )
 
 ## `out = x + y` of `n` numbers, or `x + res_scale * y` where the model scales its residual branches (std.gpu.63).
 fn Decoder.add_res(self, x gpu.Buffer, y gpu.Buffer, out gpu.Buffer, n int) gpu.Job
@@ -1586,6 +1649,8 @@ struct LayerOpts
     kn gpu.Buffer
     post1 gpu.Buffer
     post2 gpu.Buffer
+    ln1b gpu.Buffer
+    ln2b gpu.Buffer
 
 ## The option buffers of `l` (std.gpu.62).
 fn layer_opts(dev gpu.Device, l TokenLayer) LayerOpts ! gpu.GpuError
@@ -1594,11 +1659,40 @@ fn layer_opts(dev gpu.Device, l TokenLayer) LayerOpts ! gpu.GpuError
         kn: opt_buf(dev, l.kn)?,
         post1: opt_buf(dev, l.post1)?,
         post2: opt_buf(dev, l.post2)?,
+        ln1b: opt_buf(dev, l.ln1b)?,
+        ln2b: opt_buf(dev, l.ln2b)?,
     )
 
 ## `xs` on the device, or a buffer of one number for none (std.gpu.62).
 fn opt_buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
     upload_f32(dev, if xs.is_empty() then [0.0] else xs)
+
+## A norm over a batch: of layer `li`'s `ln1` or `ln2` (`which` 1 or 2) or the final norm (`li` -1), RMSNorm or with
+## `TokenCfg.norm_ln` LayerNorm and its bias (std.gpu.64).
+fn Prefiller.opt_norm(
+    self,
+    x gpu.Buffer,
+    w gpu.Buffer,
+    li int,
+    which int,
+    y gpu.Buffer,
+    ntok int,
+) gpu.Job
+    d := self.dec
+    c := d.cfg
+    if not c.norm_ln
+        return self.pf.rms(x, w, y, c.dim, decode.f32_bits(c.eps.to_f32()), 1, 0, ntok)
+    has_b := if li < 0 then not c.lnf_b.is_empty() elif which
+        == 1 then not d.layers[li].ln1b.is_empty() else not d.layers[li].ln2b.is_empty()
+    b := if li < 0 then d.opt[0].lnfb elif which
+        == 1 then self.opts[li].ln1b else self.opts[li].ln2b
+    gpu.Job(
+        p: self.opt_ps[4],
+        bufs: [x, w, b, y],
+        consts: [c.dim, decode.f32_bits(c.eps.to_f32()), if has_b then 1 else 0],
+        n: ntok * 64,
+        tg: 64,
+    )
 
 ## `Decoder.add_res` over a batch (std.gpu.63).
 fn Prefiller.add_res(self, x gpu.Buffer, y gpu.Buffer, out gpu.Buffer, n int) gpu.Job
@@ -1626,7 +1720,14 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         for l in d.layers
             opts.push(layer_opts(dev, l)?)
         lib := dev.library(OPTS_MSL)?
-        for e in ["head_rms_tok_f32", "geglu_tok_f32", "attn_scores_opt_tok_f32", "add_scale_f32"]
+        for e in [
+            "head_rms_tok_f32",
+            "geglu_tok_f32",
+            "attn_scores_opt_tok_f32",
+            "add_scale_f32",
+            "ln_tok_f32",
+            "act_tok_f32",
+        ]
             opt_ps.push(lib.pipeline(dev, e)?)
     # The integer sums of the biggest product of a batch: rows * groups * lanes, over the stacked gate and up, and the head
     # (one token at a time, `planes` lanes).
@@ -2577,7 +2678,7 @@ fn Prefiller.pass(
         kc := d.kcs[li]
         vc := d.vcs[li]
         if l.pre1
-            jobs.push(self.pf.rms(xb, l.ln1, self.h, c.dim, eps_bits, 1, 0, ntok))
+            jobs.push(self.opt_norm(xb, l.ln1, li, 1, self.h, ntok))
             names = tagged(names, jobs.len(), "rms+pack")
         jobs.extend(self.apply(l.qkv, if l.pre1 then self.h else xb, c.dim, self.qkv, ntok, 0)?)
         names = tagged(names, jobs.len(), "product qkv")
@@ -2624,12 +2725,22 @@ fn Prefiller.pass(
                 jobs.push(self.add_res(xb, self.h, self.x2, ntok * c.dim))
             else
                 jobs.push(self.add_res(xb, self.ov, self.x2, ntok * c.dim))
+        # std.gpu.64's parallel block: the feed-forward reads the layer's input (`xb`), or the attention's normed input.
+        fin := if c.parallel then xb else self.x2
         if l.pre2
-            jobs.push(self.pf.rms(self.x2, l.ln2, self.h2, c.dim, eps_bits, 1, 0, ntok))
+            jobs.push(self.opt_norm(fin, l.ln2, li, 2, self.h2, ntok))
             names = tagged(names, jobs.len(), "add+rms+pack")
-        jobs.extend(self.apply(l.gu, if l.pre2 then self.h2 else self.x2, c.dim, self.gu, ntok, 0)?)
+        gin := if l.pre2 then self.h2 elif c.parallel and l.pre1 then self.h else fin
+        jobs.extend(self.apply(l.gu, gin, c.dim, self.gu, ntok, 0)?)
         names = tagged(names, jobs.len(), "product gu")
-        if c.act == 1
+        if not l.gated
+            jobs.push(gpu.Job(
+                p: self.opt_ps[5],
+                bufs: [self.gu, self.a],
+                consts: [ntok * c.ffn, c.act],
+                n: ntok * c.ffn,
+            ))
+        elif c.act == 1
             jobs.push(gpu.Job(
                 p: self.opt_ps[1],
                 bufs: [self.gu, self.a],
@@ -2667,7 +2778,7 @@ fn Prefiller.pass(
             chunk_names.push(names)
             jobs = List[gpu.Job]()
             names = List[str]()
-    jobs.push(self.pf.rms(self.x, d.lnf, self.h, c.dim, eps_bits, 1, 0, ntok))
+    jobs.push(self.opt_norm(self.x, d.lnf, -1, 0, self.h, ntok))
     names = tagged(names, jobs.len(), "rms final")
     batched := all and ntok > 1
     first := if all then 0 else ntok - 1
@@ -2736,4 +2847,4 @@ fn Prefiller.pass(
     [self.ctoks[t].read_i32(1)[0] for t in first..ntok]
 
 # The kernels of the model options (std.gpu.62), compiled only for a model that has them.
-OPTS_MSL := "#include <metal_stdlib>\nusing namespace metal;\n\n// The RMSNorm, in place, of `heads` vectors of `width` numbers of each token's row of `stride` numbers, the first at `base`:\n// one threadgroup of 64 a (token, vector), the weights `w` the vector's.\nkernel void head_rms_tok_f32(\n    device float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    constant int &stride [[buffer(2)]],\n    constant int &base [[buffer(3)]],\n    constant int &width [[buffer(4)]],\n    constant int &heads [[buffer(5)]],\n    constant int &eps_bits [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    int t = int(gid) / heads;\n    int h = int(gid) % heads;\n    device float *v = x + t * stride + base + h * width;\n    float s = 0.0f;\n    for (int j = int(lid); j < width; j += 64) s = s + v[j] * v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float ss = 0.0f;\n        for (int l = 0; l < 64; l++) ss = ss + part[l];\n        part[0] = 1.0f / sqrt(ss / float(width) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < width; j += 64) v[j] = v[j] * k * w[j];\n}\n\n// GeGLU of a batch from the stacked gate and up product: GELU in its tanh form of the gate times the up. One thread a\n// (token, number).\nkernel void geglu_tok_f32(\n    device const float *gu [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    uint i [[thread_position_in_grid]])\n\{\n    int t = int(i) / n;\n    int k = int(i) % n;\n    float g = gu[t * 2 * n + k];\n    float y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    out[i] = y * gu[t * 2 * n + n + k];\n}\n\n// The scores of `attn_scores_tok_f32` (std.gpu.32) with the options: times `scale`, then `cap * tanh(s / cap)` where `cap`\n// is not 0, and with a window `win` (not 0) a position more than `win - 1` before the token's scores -1e30 (its weight is\n// then 0). Threadgroups of 64, one per (token, head, block of 4 positions).\nkernel void attn_scores_opt_tok_f32(\n    device const float *q [[buffer(0)]],\n    device const ushort *kc [[buffer(1)]],\n    device float *sc [[buffer(2)]],\n    constant int &pos0 [[buffer(3)]],\n    constant int &nkv [[buffer(4)]],\n    constant int &rep [[buffer(5)]],\n    constant int &hd [[buffer(6)]],\n    constant int &maxn [[buffer(7)]],\n    constant int &scale_bits [[buffer(8)]],\n    constant int &nh [[buffer(9)]],\n    constant int &qstride [[buffer(10)]],\n    constant int &cap_bits [[buffer(11)]],\n    constant int &win [[buffer(12)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float tp[64];\n    int bm = (maxn + 3) / 4;\n    int th = int(gid) / bm;\n    int blk = int(gid) % bm;\n    int tok = th / nh;\n    int h = th % nh;\n    int n = pos0 + tok + 1;\n    int t = blk * 4 + int(lid) / 16;\n    int l = int(lid) % 16;\n    int kvh = h / rep;\n    float acc = 0.0f;\n    if (t < n) \{\n        device const ushort *kp = kc + (t * nkv + kvh) * hd;\n        device const float *qh = q + tok * qstride + h * hd;\n        for (int j = l; j < hd; j += 16) acc = acc + qh[j] * float(as_type<half>(kp[j]));\n    }\n    tp[lid] = acc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (l == 0 && t < n) \{\n        float r = 0.0f;\n        for (int k = 0; k < 16; k++) r = r + tp[lid + k];\n        float s = r * as_type<float>(scale_bits);\n        float cap = as_type<float>(cap_bits);\n        if (cap > 0.0f) s = cap * precise::tanh(s / cap);\n        if (win > 0 && t < n - win) s = -1.0e30f;\n        sc[th * (maxn + hd * ((maxn + 15) / 16)) + t] = s;\n    }\n}\n\n// The residual add of a scaled branch (std.gpu.63): `out = x + s * y`, one thread a number.\nkernel void add_scale_f32(\n    device const float *x [[buffer(0)]],\n    device const float *y [[buffer(1)]],\n    device float *out [[buffer(2)]],\n    constant int &n [[buffer(3)]],\n    constant int &s_bits [[buffer(4)]],\n    uint i [[thread_position_in_grid]])\n\{\n    if (int(i) < n) out[i] = x[i] + as_type<float>(s_bits) * y[i];\n}\n"
+OPTS_MSL := "#include <metal_stdlib>\nusing namespace metal;\n\n// The RMSNorm, in place, of `heads` vectors of `width` numbers of each token's row of `stride` numbers, the first at `base`:\n// one threadgroup of 64 a (token, vector), the weights `w` the vector's.\nkernel void head_rms_tok_f32(\n    device float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    constant int &stride [[buffer(2)]],\n    constant int &base [[buffer(3)]],\n    constant int &width [[buffer(4)]],\n    constant int &heads [[buffer(5)]],\n    constant int &eps_bits [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    int t = int(gid) / heads;\n    int h = int(gid) % heads;\n    device float *v = x + t * stride + base + h * width;\n    float s = 0.0f;\n    for (int j = int(lid); j < width; j += 64) s = s + v[j] * v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float ss = 0.0f;\n        for (int l = 0; l < 64; l++) ss = ss + part[l];\n        part[0] = 1.0f / sqrt(ss / float(width) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < width; j += 64) v[j] = v[j] * k * w[j];\n}\n\n// GeGLU of a batch from the stacked gate and up product: GELU in its tanh form of the gate times the up. One thread a\n// (token, number).\nkernel void geglu_tok_f32(\n    device const float *gu [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    uint i [[thread_position_in_grid]])\n\{\n    int t = int(i) / n;\n    int k = int(i) % n;\n    float g = gu[t * 2 * n + k];\n    float y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    out[i] = y * gu[t * 2 * n + n + k];\n}\n\n// The scores of `attn_scores_tok_f32` (std.gpu.32) with the options: times `scale`, then `cap * tanh(s / cap)` where `cap`\n// is not 0, and with a window `win` (not 0) a position more than `win - 1` before the token's scores -1e30 (its weight is\n// then 0). Threadgroups of 64, one per (token, head, block of 4 positions).\nkernel void attn_scores_opt_tok_f32(\n    device const float *q [[buffer(0)]],\n    device const ushort *kc [[buffer(1)]],\n    device float *sc [[buffer(2)]],\n    constant int &pos0 [[buffer(3)]],\n    constant int &nkv [[buffer(4)]],\n    constant int &rep [[buffer(5)]],\n    constant int &hd [[buffer(6)]],\n    constant int &maxn [[buffer(7)]],\n    constant int &scale_bits [[buffer(8)]],\n    constant int &nh [[buffer(9)]],\n    constant int &qstride [[buffer(10)]],\n    constant int &cap_bits [[buffer(11)]],\n    constant int &win [[buffer(12)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float tp[64];\n    int bm = (maxn + 3) / 4;\n    int th = int(gid) / bm;\n    int blk = int(gid) % bm;\n    int tok = th / nh;\n    int h = th % nh;\n    int n = pos0 + tok + 1;\n    int t = blk * 4 + int(lid) / 16;\n    int l = int(lid) % 16;\n    int kvh = h / rep;\n    float acc = 0.0f;\n    if (t < n) \{\n        device const ushort *kp = kc + (t * nkv + kvh) * hd;\n        device const float *qh = q + tok * qstride + h * hd;\n        for (int j = l; j < hd; j += 16) acc = acc + qh[j] * float(as_type<half>(kp[j]));\n    }\n    tp[lid] = acc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (l == 0 && t < n) \{\n        float r = 0.0f;\n        for (int k = 0; k < 16; k++) r = r + tp[lid + k];\n        float s = r * as_type<float>(scale_bits);\n        float cap = as_type<float>(cap_bits);\n        if (cap > 0.0f) s = cap * precise::tanh(s / cap);\n        if (win > 0 && t < n - win) s = -1.0e30f;\n        sc[th * (maxn + hd * ((maxn + 15) / 16)) + t] = s;\n    }\n}\n\n// The residual add of a scaled branch (std.gpu.63): `out = x + s * y`, one thread a number.\nkernel void add_scale_f32(\n    device const float *x [[buffer(0)]],\n    device const float *y [[buffer(1)]],\n    device float *out [[buffer(2)]],\n    constant int &n [[buffer(3)]],\n    constant int &s_bits [[buffer(4)]],\n    uint i [[thread_position_in_grid]])\n\{\n    if (int(i) < n) out[i] = x[i] + as_type<float>(s_bits) * y[i];\n}\n\n// LayerNorm of each token's row of `n` numbers (std.gpu.64): one threadgroup of 64 a token; the mean, then the mean of\n// the squares of the differences, then times `w` and plus `b` where `has_b`.\nkernel void ln_tok_f32(\n    device const float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    device const float *b [[buffer(2)]],\n    device float *y [[buffer(3)]],\n    constant int &n [[buffer(4)]],\n    constant int &eps_bits [[buffer(5)]],\n    constant int &has_b [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    device const float *v = x + int(gid) * n;\n    device float *o = y + int(gid) * n;\n    float s = 0.0f;\n    for (int j = int(lid); j < n; j += 64) s = s + v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float t = 0.0f;\n        for (int l = 0; l < 64; l++) t = t + part[l];\n        part[0] = t / float(n);\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float mean = part[0];\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float q = 0.0f;\n    for (int j = int(lid); j < n; j += 64) \{\n        float dv = v[j] - mean;\n        q = q + dv * dv;\n    }\n    part[lid] = q;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float t = 0.0f;\n        for (int l = 0; l < 64; l++) t = t + part[l];\n        part[0] = 1.0f / sqrt(t / float(n) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < n; j += 64) o[j] = (v[j] - mean) * k * w[j] + (has_b != 0 ? b[j] : 0.0f);\n}\n\n// The activation of a plain feed-forward (std.gpu.64): `kind` 0 SiLU, 1 GELU in its tanh form, 2 ReLU squared, of the\n// first `n` numbers. One thread a number.\nkernel void act_tok_f32(\n    device const float *u [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    constant int &kind [[buffer(3)]],\n    uint i [[thread_position_in_grid]])\n\{\n    if (int(i) >= n) return;\n    float g = u[i];\n    float y;\n    if (kind == 1) y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    else if (kind == 2) y = g > 0.0f ? g * g : 0.0f;\n    else y = g / (1.0f + exp(-g));\n    out[i] = y;\n}\n"
