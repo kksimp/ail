@@ -58,6 +58,9 @@ PK_IDLE := 28672
 PK_SZ := 28736
 ## How often a worker with tasks parked on a word looks at the words, in milliseconds.
 PARK_POLL_MS := 1
+## How long a task alone on its worker looks again at its descriptors before it parks
+## (`park_alone`), in nanoseconds: about the cost of a sleep and a wake.
+PARK_SPIN_NS := 25000
 ## The tag of a worker's kick descriptor in its readiness set.
 KICK_TAG := 4294967294
 ## A parked task's block (`KIND_ENV`, so the collector scans every word of it, the copied
@@ -227,6 +230,7 @@ fn park_poll(pf int, n int, ms int) int
     due := if ms < 0 then 0 else time_mono_ns() + ms * 1000000
     ts := alloc(16, KIND_BYTES)
     mut nap := 1
+    spin := time_mono_ns() + PARK_SPIN_NS
     while true
         r := park_poll_now(pf, n, ts)
         if r != 0 and r != -4
@@ -234,6 +238,8 @@ fn park_poll(pf int, n int, ms int) int
         now := time_mono_ns()
         if due != 0 and now >= due
             return 0
+        if now < spin and park_alone(w)
+            continue
         if park_fds_taken(w, pf, n)
             # Another task parked here waits on one of these descriptors (several
             # `http.run` workers on one listener): sleep-park and poll again, 1 ms
@@ -248,6 +254,18 @@ fn park_poll(pf int, n int, ms int) int
         elif not park_now(w, due, 0, 0, pf, n)
             return PARK_NO
     0
+
+## Whether the running task is all worker part `w` has: no other task parked on it, none
+## queued, no collection asked for. A wait on descriptors then looks again for up to
+## `PARK_SPIN_NS` before it parks, so a reply that comes within that time costs no sleep
+## and no wake of the worker, each tens of microseconds on some hosts (ADR 1549).
+fn park_alone(w int) bool
+    load64(w + PW_IO) == 0
+        and load64(w + PW_RDY) == 0
+        and load64(w + PW_WORDS) == 0
+        and load64(w + PW_HEAD) == 0
+        and atomic_load(load64(global(TASKS)) + P_HEAD) == 0
+        and atomic_load(global(GC_REQ)) == 0
 
 ## Whether a task parked on worker part `w` already waits on one of the `n` pollfds at `pf`.
 fn park_fds_taken(w int, pf int, n int) bool

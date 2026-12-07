@@ -1,0 +1,30 @@
+## std.jxl.8: lossy JPEG XL images described by an ICC profile, decoded to linear sRGB as libjxl does. Each file in
+## tests/data/jxl/icc/ was written by libjxl (tools/jxl/icc_fixtures.py) beside NAME.ref.jxl, libjxl's
+## decode of it stored losslessly; every sample must be within 1 of libjxl's.
+
+fn compare(name str)
+    data := fs.read_bytes("tests/data/jxl/icc/{name}.jxl") else b""
+    want := fs.read_bytes("tests/data/jxl/icc/{name}.ref.jxl") else b""
+    a := jxl.decode_animation(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    b := jxl.decode_animation(want) else err
+        print("{name} reference: {err.kind.name()}: {err.why}")
+        return
+    if a.frames.len() != b.frames.len() or a.width != b.width or a.height != b.height
+        print("{name}: {a.width}x{a.height} {a.frames.len()} frames, want {b.width}x{b.height} {b.frames.len()}")
+        return
+    mut worst := 0
+    for k, fr in a.frames.enumerate()
+        p := fr.img.pixels
+        q := b.frames[k].img.pixels
+        mut i := 0
+        while i < p.len()
+            worst = worst.max((p[i].to_int() - q[i].to_int()).abs())
+            i += 1
+    verdict := if worst <= 1 then "within 1" else "off by {worst}"
+    print("{name} {a.width}x{a.height} frames {a.frames.len()}: {verdict}")
+
+fn main()
+    for name in ["adobe", "wide"]
+        compare(name)

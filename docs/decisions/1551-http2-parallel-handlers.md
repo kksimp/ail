@@ -1,18 +1,18 @@
-# 1550. HTTP/2 stream handlers in tasks of their own (`ServeOpts.parallel`)
+# 1551. HTTP/2 stream handlers in tasks of their own (`ServeOpts.parallel`)
 
 - **Status:** Accepted
 - **Date:** 2026-12-07
 - **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); asked for by Allium (gRPC streams and slow backends over HTTP/2); not syntax
 - **Topic:** 17 — Standard library
 - **Spec rules:** [std.net.http2.19](../spec/std-net-http2.md)
-- **Builds on:** [ADR 1285](1285-std-net-http2-server.md), [ADR 1549](1549-http2-extended-connect.md), [ADR 1342](1342-tls-write-lock.md)
+- **Builds on:** [ADR 1285](1285-std-net-http2-server.md), [ADR 1550](1550-http2-extended-connect.md), [ADR 1342](1342-tls-write-lock.md)
 
 ## Context
 
 `serve_streams` runs handlers one at a time in the connection's task. A proxy's handler waits on its backend, so one
 slow request, a long upload or a long gRPC stream holds every other stream of the connection, and a browser that
 multiplexes a page over one connection waits behind it. The serial model was chosen when a task blocked on a socket
-held a pool thread; tasks now park on network I/O (kksimp/ail#2224), so a task per stream is affordable. ADR 1549
+held a pool thread; tasks now park on network I/O (kksimp/ail#2224), so a task per stream is affordable. ADR 1550
 rejected a task per stream because the connection's task could not wait on a channel and a socket at once.
 
 ## Decision
@@ -38,7 +38,7 @@ rejected a task per stream because the connection's task could not wait on a cha
   this way (ADR 1338).
 - Tests: `tests/native/run/net_http2_parallel.ail` (a stream that waits for a later one, which serial mode would
   never finish; echo with trailers; no response; reset; a trap), `net_http2_parallel_tunnel.ail` (the tunnel run of
-  ADR 1549 in parallel mode), `net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE).
+  ADR 1550 in parallel mode), `net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE).
 
 ## Rejected alternatives
 
