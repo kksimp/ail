@@ -48,14 +48,16 @@ colour management. The orientation is not applied. *(ADR 1546)*
 alias tables, hybrid integers, context maps with move-to-front, LZ77 with the special distances), MA trees with all
 16 properties and the reference-channel properties, all 14 predictors including the self-correcting predictor, the
 reversible colour transforms, palettes (with implicit colour-cube entries and delta entries), squeeze (default and
-explicit), global and per-group trees, LF groups and passes, the table of contents and its permutation. The tests compare
+explicit), global and per-group trees, LF groups and passes, the table of contents and its permutation, patches from a
+reference frame (libjxl's choice for text and screenshots), and XYB (lossy) modular frames, shown through the same
+XYB to RGB as VarDCT. The tests compare
 every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl wrote at efforts 1 to 9: grey, RGB, RGBA,
-grey with alpha, 16-bit, palettes, several groups, a container file and an animation. *(ADR 1546)*
+grey with alpha, 16-bit, palettes, several groups, a container file, an animation and text with patches. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
 parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, a
-custom opsin matrix on an XYB image, a shown
-lossy modular frame, patches blended into an extra channel or with blend modes other than replace, add and multiply, a
+custom opsin matrix on an XYB image, patches on an upsampled frame, patches on integer samples (lossless
+frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame, floating-point samples, blend modes other than
 replace, add and blend, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
 

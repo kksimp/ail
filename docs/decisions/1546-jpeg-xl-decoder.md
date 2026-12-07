@@ -48,6 +48,11 @@ patches, splines, noise and the XYB colour space.
   and the weights fitted to its output by least squares, which recovers the known 2x weights and fits 4x and 8x to
   about 1e-6, far below one level at 16 bits. Weights given in the header are read and used. Files with the default
   and custom weights, alpha and a modular frame (`tools/jxl/ups_fixtures.py`) decode within 1 level of libjxl.
+- **Encoder sweep (2026-12-07).** About 450 files from libjxl's own settings (efforts 1 to 10, several distances,
+  grey, alpha, text, lossy modular) were decoded and compared. It found lossless text and screenshots, for which libjxl
+  writes patches at every effort, and lossy modular files, whose MA tree leaf multipliers were wrongly refused. Both
+  now decode: patches on integer samples replace or add, and an XYB modular frame is shown through the same XYB to RGB
+  as VarDCT.
 - **Lossy output is compared within 1 level.** libjxl reconstructs in 32-bit floats with its own rounding; this decoder
   uses 64-bit floats. `tools/jxl/lossy_fixtures.py` stores libjxl's decode of each lossy test file as a lossless JPEG
   XL beside it (decoded by the modular path, itself pixel-exact against libjxl), and the test requires every sample

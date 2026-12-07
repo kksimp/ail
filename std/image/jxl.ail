@@ -1371,7 +1371,8 @@ fn read_tree(mut b Br, logtab List[int]) Tree ! JxlError
             off := unpack_signed(r.read(3)?)
             mlog := r.read(4)?
             mbits := r.read(5)?
-            if mlog > 30 or mbits > 30
+            # The multiplier (mbits + 1) << mlog fits in 31 bits (H.4.2).
+            if mlog > 30 or mbits > (1 << (31 - mlog)) - 2
                 return bad(JxlKind.BadStream, "a leaf multiplier too large")
             t.prop.push(-1)
             t.val.push(t.leaves)
@@ -2369,8 +2370,8 @@ fn decode_frame(
     toc := read_toc(mut b, ntoc, logtab)?
     if (f.flags & 17) != 0
         return bad(JxlKind.Unsupported, "splines or noise")
-    if (f.flags & 2) != 0 and (f.modular or f.ups > 1)
-        return bad(JxlKind.Unsupported, "patches on a modular or upsampled frame")
+    if (f.flags & 2) != 0 and f.ups > 1
+        return bad(JxlKind.Unsupported, "patches on an upsampled frame")
     if not f.modular
         dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
@@ -2379,6 +2380,9 @@ fn decode_frame(
         return bad(JxlKind.Unsupported, "a restoration filter on a modular frame")
     single := ntoc == 1
     mut s := if single then b else br_at(b.data, toc.offs[0], toc.offs[0] + toc.sizes[0])
+    mut patches := List[int]()
+    if (f.flags & 2) != 0
+        patches = read_patches(mut s, m, logtab)?
     mut mlf := [0.03125, 0.25, 0.5]
     if not s.flag()
         mlf = [s.f16(), s.f16(), s.f16()]
@@ -2468,6 +2472,8 @@ fn decode_frame(
     inverse_transforms(mut chans, out.trs, bits)?
     if chans.len() != ncol + m.extras.len()
         return bad(JxlKind.BadStream, "the transforms change the channel count")
+    if patches.len() > 0 and not m.xyb
+        add_patches_int(mut chans, ncol, true, fw, fh, patches, m.extras.len(), xrefs)?
     b.pos = toc.end * 8
     if f.ups > 1
         wt := up_weights(m, f.ups)
@@ -2486,6 +2492,19 @@ fn decode_frame(
             px.push(chans[1].d[k].to_float() * mlf[0] / 128.0)
             pb.push(chans[2].d[k].to_float() * mlf[2] / 128.0 + yv)
         xyb = [px, py, pb]
+        if patches.len() > 0
+            add_patches(mut xyb, fw, fh, patches, m.extras.len(), xrefs)?
+            add_patches_int(mut chans, 3, false, fw, fh, patches, m.extras.len(), xrefs)?
+        # A shown lossy modular frame: its XYB samples to RGB, as for VarDCT.
+        if f.kind == 0 or f.kind == 3
+            mut rgb := xyb_to_rgb(xyb, fw * fh, (1 << m.depth.bits) - 1, m)
+            if m.space == 1
+                rgb = [rgb[1]]
+            mut k := 3
+            while k < chans.len()
+                rgb.push(chans[k])
+                k += 1
+            return Decoded(chans: rgb, px8: [], w: fw, h: fh, rgb: true, xyb: xyb)
     Decoded(chans: chans, px8: [], w: fw, h: fh, rgb: false, xyb: xyb)
 
 # ---------------------------------------------------------------- VarDCT (18181-1 I, std.jxl.8)
@@ -4692,7 +4711,7 @@ fn decode_vardct(
     if f.epf > 0
         out = epf(out, fw, fh, f.epf, v.sharp, v.qf, bw, gs)
     if patches.len() > 0
-        add_patches(mut out, fw, fh, patches, xrefs)?
+        add_patches(mut out, fw, fh, patches, m.extras.len(), xrefs)?
     mut ow := fw
     mut oh := fh
     if f.ups > 1
@@ -4725,6 +4744,8 @@ fn decode_vardct(
         chans = [chans[1]]
     if ech.len() > 0
         inverse_transforms(mut ech, etrs, m.depth.bits)?
+        if patches.len() > 0
+            add_patches_int(mut ech, 0, false, fw, fh, patches, m.extras.len(), xrefs)?
         if ech.len() != m.extras.len()
             return bad(JxlKind.BadStream, "the transforms change the extra channel count")
         wt := if f.ups > 1 then up_weights(m, f.ups) else List[float]()
@@ -4770,25 +4791,20 @@ fn read_patches(mut b Br, m Meta, logtab List[int]) List[int] ! JxlError
             else
                 x += unpack_signed(r.read(6)?)
                 y += unpack_signed(r.read(6)?)
-            mut mode := 0
+            mut modes := List[int]()
             mut k := 0
             while k <= m.extras.len()
                 md := r.read(5)?
-                if k == 0
-                    mode = md
-                elif md != 0
-                    # libjxl leaves extra channels alone (mode 0); other modes are not handled.
-                    return bad(
-                        JxlKind.Unsupported,
-                        "a patch blended into an extra channel (mode {md})",
-                    )
+                modes.push(md)
                 if md >= 4 and m.extras.len() > 1
                     _ := r.read(8)?
                 if md >= 3
                     _ := r.read(9)?
                 k += 1
-            for v in [rf, x0, y0, w, h, x, y, mode]
+            # Then the colour's blend mode and each extra channel's.
+            for v in [rf, x0, y0, w, h, x, y]
                 out.push(v)
+            out.extend(modes)
             j += 1
         i += 1
     r.check_end()?
@@ -4801,6 +4817,7 @@ fn add_patches(
     fw int,
     fh int,
     ps List[int],
+    ne int,
     xrefs List[List[List[float]]],
 ) ! JxlError
     mut i := 0
@@ -4813,19 +4830,19 @@ fn add_patches(
         x := ps[i + 5]
         y := ps[i + 6]
         mode := ps[i + 7]
-        i += 8
+        i += 8 + ne
         if mode == 0
             continue
         if mode > 3
             return bad(JxlKind.Unsupported, "patch blend mode {mode}")
         src := xrefs[rf]
-        if src.len() != 4
+        if src.len() < 4
             return bad(
                 JxlKind.BadStream,
                 "a patch from reference frame {rf}, which holds no XYB frame",
             )
-        rw := src[3][0].to_int()
-        rh := src[3][1].to_int()
+        rw := src[src.len() - 1][0].to_int()
+        rh := src[src.len() - 1][1].to_int()
         if x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
             return bad(JxlKind.BadStream, "a patch outside its frame")
         mut c := 0
@@ -4841,6 +4858,56 @@ fn add_patches(
                         == 2 then img[c][at] + sv else img[c][at] * sv
                     xx += 1
                 yy += 1
+            c += 1
+
+# Patches on integer channels (K.3): `chans` holds `ncol` colour channels (patched
+# when `colour`) then the `ne` extra channels, each with its own blend mode. A
+# reference keeps its planes in the same order, its size last. Replace and add only.
+fn add_patches_int(
+    mut chans List[Chan],
+    ncol int,
+    colour bool,
+    fw int,
+    fh int,
+    ps List[int],
+    ne int,
+    xrefs List[List[List[float]]],
+) ! JxlError
+    mut i := 0
+    while i < ps.len()
+        rf := ps[i]
+        x0 := ps[i + 1]
+        y0 := ps[i + 2]
+        w := ps[i + 3]
+        h := ps[i + 4]
+        x := ps[i + 5]
+        y := ps[i + 6]
+        at0 := i + 7
+        i += 8 + ne
+        src := xrefs[rf]
+        if src.len() < 1 + ne + ncol
+            return bad(JxlKind.BadStream, "a patch from reference frame {rf}, which holds no frame")
+        rw := src[src.len() - 1][0].to_int()
+        rh := src[src.len() - 1][1].to_int()
+        if x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
+            return bad(JxlKind.BadStream, "a patch outside its frame")
+        mut c := if colour then 0 else ncol
+        while c < ncol + ne
+            mode := if c < ncol then ps[at0] else ps[at0 + 1 + c - ncol]
+            sp := if c < ncol then c else src.len() - 1 - ne + c - ncol
+            if mode > 2
+                return bad(JxlKind.Unsupported, "patch blend mode {mode} on integer samples")
+            if mode > 0
+                plane := src[sp]
+                mut yy := 0
+                while yy < h
+                    mut xx := 0
+                    while xx < w
+                        sv := plane[(y0 + yy) * rw + x0 + xx].to_int()
+                        at := (y + yy) * fw + x + xx
+                        chans[c].d[at] = if mode == 1 then sv else chans[c].d[at] + sv
+                        xx += 1
+                    yy += 1
             c += 1
 
 # The block layout of an LF group (I.2.2): varblocks in raster order of their top-left
@@ -5722,7 +5789,7 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
             xrefs[3 + f.lf_level] = dc.xyb
             continue
         if f.kind == 2 and dc.xyb.len() == 3
-            xrefs[f.save_as] = place_xyb(dc, f, cw, chh)
+            xrefs[f.save_as] = place_ref(dc, f, m.extras.len(), cw, chh)
             continue
         if dc.px8.len() > 0
             frames.push(Frame(
@@ -5752,14 +5819,25 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
             mut full := zeros(cw * chh * 4)
             blend_onto(mut full, cw, chh, px, f, dc.w, dc.h)
             refs[f.save_as] = full
+            xrefs[f.save_as] = place_ref(dc, f, m.extras.len(), cw, chh)
         if f.is_last
             break
     Animation(width: cw, height: chh, loops: m.loops, frames: frames)
 
-# A reference frame in XYB on a canvas of the image's size, with its size appended.
-fn place_xyb(dc Decoded, f FrameHdr, cw int, chh int) List[List[float]]
+# A reference frame on a canvas of the image's size for patches: X, Y and B (or the
+# integer colour channels), then the extra channels, then its size.
+fn place_ref(dc Decoded, f FrameHdr, ne int, cw int, chh int) List[List[float]]
+    mut planes := List[List[float]]()
+    if dc.xyb.len() == 3
+        for p in dc.xyb
+            planes.push(p)
+        for k in dc.chans.len() - ne..dc.chans.len()
+            planes.push(floats(dc.chans[k].d))
+    else
+        for c in dc.chans
+            planes.push(floats(c.d))
     mut out := List[List[float]]()
-    for c in 0..3
+    for pl in planes
         mut a := List[float]()
         a.reserve(cw * chh)
         for _ in 0..cw * chh
@@ -5771,11 +5849,18 @@ fn place_xyb(dc Decoded, f FrameHdr, cw int, chh int) List[List[float]]
                 cx := x + f.x0
                 cy := y + f.y0
                 if cx >= 0 and cy >= 0 and cx < cw and cy < chh
-                    a[cy * cw + cx] = dc.xyb[c][y * dc.w + x]
+                    a[cy * cw + cx] = pl[y * dc.w + x]
                 x += 1
             y += 1
         out.push(a)
     out.push([cw.to_float(), chh.to_float()])
+    out
+
+fn floats(d List[int]) List[float]
+    mut out := List[float]()
+    out.reserve(d.len())
+    for v in d
+        out.push(v.to_float())
     out
 
 ## The picture as RGBA (std.jxl.5): the first displayed frame of an animation.
