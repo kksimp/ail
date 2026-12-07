@@ -1290,6 +1290,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1504](1504-quic-crypto.md) | QUIC packet protection in `std.crypto`: explicit-nonce AEAD, header protection mask, HKDF with TLS labels (std.crypto.12-14) *(delegated)* | Accepted | 2026-12-04 |
 | [1513](1513-crlf-checkouts.md) | CRLF checkouts: `ail fmt` keeps a file's line endings (tool.fmt.1), golden comparisons read CRLF as LF (amends test.golden.3) *(delegated)* | Accepted | 2026-12-04 |
 | [1514](1514-rows-q5k.md) | `ys.rows_q5_k`: fused Q5_K rows, one token in one kernel on x86-64 and ARM64 (type.bytes.62) *(delegated)* | Accepted | 2026-12-04 |
+| [1542](1542-rows-kquant-avx2.md) | One-token K-quant rows on x86-64 without AVX-VNNI: AVX2 forms of the fused kernels, `AIL_VNNI=0` *(delegated)* | Accepted | 2026-12-05 |
 | [1506](1506-conn-local-address.md) | `Conn.local`: the local address of a connection (std.net.108) *(delegated)* | Accepted | 2026-12-04 |
 | [1508](1508-unix-domain-sockets.md) | Unix-domain sockets: `net.connect_unix`, `connect_unix_within`, `listen_unix` (std.net.109-110) *(delegated)* | Accepted | 2026-12-04 |
 | [1509](1509-net-relay.md) | `net.relay`: a two-way copy between connections for tunnels (std.net.111) *(delegated)* | Accepted | 2026-12-04 |
@@ -1305,3 +1306,7 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1519](1519-interpolation-builder-once.md) | An interpolation finds its text builder once; a lone `int` hole is `rt.fmt_int`, written two digits at a time *(delegated)* | Accepted | 2026-12-05 |
 | [1522](1522-branch-compare-at-branch.md) | A branch on an integer comparison that would not fuse recomputes it at the end of its block (native.branch.1) *(delegated)* | Accepted | 2026-12-05 |
 | [1525](1525-list-int-width.md) | `List[int]` stays 8 bytes: no run-time adaptive width; sized lists are the fast opt-in; compile-time narrowing where proven (resolves OQ-145) | Accepted | 2026-12-05 |
+| [1524](1524-fused-loop-bounds.md) | Two bounds on one loop counter become one test (native.bce.23) *(delegated)* | Accepted | 2026-12-05 |
+| [1529](1529-parallel-sweep.md) | Native: the parked threads help sweep on heaps of 32 MB and more, ranges joined in page order *(delegated)* | Accepted | 2026-12-05 |
+| [1526](1526-i32-lanes.md) | `List[i32]` element loops run in 32-bit vector lanes, eight elements a pass, traps unchanged (native.vec.13) *(delegated)* | Accepted | 2026-12-05 |
+| [1528](1528-unrolled-nests-block-guard.md) | Small counted nests unroll whole; one length test per block of constant indexes; pairs at constant indexes (native.bce.24) *(delegated)* | Accepted | 2026-12-05 |
