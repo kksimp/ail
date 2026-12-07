@@ -1653,10 +1653,11 @@ fn Prefiller.fprod(
     )
 
 ## Whether a product of `m` by `ntok` tokens takes the stream form for a small batch (`stprod`): the float modes, an MLX matrix
-## in groups of 64, at most 8 tokens; `AIL_GPU_GEMV_ST` N takes it up to N tokens, 0 never.
+## in groups of 64, at most 4 tokens (M2: from 5 the tile of 8 is faster); `AIL_GPU_GEMV_ST` N takes it up to N tokens (at most
+## 8), 0 never.
 fn Prefiller.st_ok(self, m QMat, ntok int) bool
     c := self.dec.cfg
-    upto := (env.get("AIL_GPU_GEMV_ST") else "8").to_int() else 8
+    upto := (env.get("AIL_GPU_GEMV_ST") else "4").to_int() else 4
     c.planes <= 0
         and c.group == 64
         and m.kparts.len() == 0
@@ -1665,7 +1666,7 @@ fn Prefiller.st_ok(self, m QMat, ntok int) bool
 
 ## The stream form for a small batch (std.gpu.55, issue 2144): rows of `m` (the slice `offs` binds) by `ntok` tokens of `x` into
 ## `out[t * ostride + obase + row]`, plus `res` at the same index where `has_res`; each weight read once for the batch, in the
-## shape of `Decoder.step`'s product of the same class (`stream_shape`; `AIL_GPU_ST_SHAPE` "lb rps nsg ks" sets it).
+## shape 4 2 8 1 (`AIL_GPU_ST_SHAPE` "lb rps nsg ks" sets it, `AIL_GPU_ST_MODE` the kernel's form).
 fn Prefiller.stprod(
     mut self,
     m QMat,
@@ -1681,11 +1682,13 @@ fn Prefiller.stprod(
 ) gpu.Job ! gpu.GpuError
     c := self.dec.cfg
     knob := (env.get("AIL_GPU_ST_SHAPE") else "").split(" ")
-    mut sh := stream_shape(self.dec.product_kind(m))
+    # issue 2144, M2 (1.5B shapes): 4 bytes a lane, 2 rows a SIMD group, 8 SIMD groups was the fastest at 2 to 8 tokens
+    mut sh := [4, 2, 8, 1]
     if knob.len() == 4
         sh = [k.to_int() else 1 for k in knob]
-    # bit 1: each weight made once for the batch; bit 2: the small loops unrolled
-    mode := (env.get("AIL_GPU_ST_MODE") else "0").to_int() else 0
+    # bit 1: each weight made once for the batch; bit 2: the small loops unrolled. M2: 2 tokens 17.1 ms with bit 1 (25.4 with the
+    # tile), 4 tokens 27.8 ms with bit 2 (33.4); from 5 tokens the tile of 8 wins (`st_ok`)
+    mode := (env.get("AIL_GPU_ST_MODE") else "").to_int() else (if ntok == 4 then 2 else 1)
     key := "gemvst {ntok} {sh[0]} {sh[1]} {sh[2]} {sh[3]} {mode}"
     if not self.pipes.contains(key)
         self.pipes[key] = quant.gemv_st_pipeline(
