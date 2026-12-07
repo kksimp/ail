@@ -30,7 +30,7 @@ dep json git https://github.com/example/ail-json tag v1.4 caps fs,env
 
 | Line | Meaning |
 |---|---|
-| `package NAME [caps LIST]` | First line, once. `NAME` is lowercase letters, digits and `_`. `caps` limits what the package's own code may reach (see below). |
+| `package NAME [caps LIST] [gc low-pause\|default]` | First line, once. `NAME` is lowercase letters, digits and `_`. `caps` limits what the package's own code may reach (see below). `gc` overrides the collector the build picks: a program that listens gets `low-pause`, others `default` (`mod.pkg.13`, `mem.gc.11`). |
 | `dep NAME path DIR [caps LIST]` | A dependency in `DIR`, relative to the manifest. |
 | `dep NAME git URL rev COMMIT [caps LIST]` | A git dependency pinned to a commit. |
 | `dep NAME git URL tag TAG [caps LIST]` | The same, pinned to a tag. |

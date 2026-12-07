@@ -1,0 +1,59 @@
+## A long task that runs auto-parallel loops (conc.par.16, conc.par.20) keeps no
+## garbage alive: finished chunk records leave the task's child list
+## (conc.cancel.3) and each chunk's built list goes once it is gathered. The
+## live bytes after the parallel rounds stay near those of the same sessions
+## built in order.
+use std.gc
+
+struct Session
+    name str
+    tags List[str]
+    vals List[int]
+
+fn make(id int, i int) Session
+    mut tags := List[str]()
+    for j in 0..4
+        tags.push("t{j}-{id}")
+    mut vals := List[int]()
+    for j in 0..16
+        vals.push(id * 16 + j + i)
+    Session(name: "user-{id}-{i}", tags: tags, vals: vals)
+
+## Live bytes after a collection: churn until the hint collects.
+fn settle() int
+    mut junk := 0
+    while not gc.hint()
+        s := "junk {junk}"
+        junk += s.len() % 2 + 1
+    gc.stats().get("live_bytes") else 0
+
+## The live bytes once the rounds are done, with the sessions still held.
+fn serve(k int, n int) int
+    mut sessions := List[Session]()
+    for id in 0..k
+        sessions.push(make(id, 0))
+    mut sum := 0
+    for i in 0..n
+        id := (i * 7919) % k
+        s := make(id, i)
+        sum += s.name.len()
+        sessions[id] = s
+    live := settle()
+    print("{sessions.len()} {sum}")
+    live
+
+fn main() !
+    k := 50000
+    mut base := List[Session]()
+    mut id := 0
+    while id < k
+        base.push(make(id, 0))
+        id += 1
+    seq := settle()
+    print(base.len())
+    base = List[Session]()
+    g := TaskGroup[int]()
+    g.add(spawn serve(k, 150000))
+    live := g.wait_all()?[0]
+    # Before the fix the task kept about four times the sessions (#2373's srvlat).
+    print(live < 2 * seq)

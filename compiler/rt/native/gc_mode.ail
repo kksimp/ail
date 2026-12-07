@@ -1,0 +1,51 @@
+## Runtime: part of the AIL native runtime; linked into user executables
+## under the Runtime Exception (see LICENSE).
+##
+## The collector's mode and the store barrier's contract (the low-pause
+## collector, ADR 1541, mem.gc.11).
+##
+## A build is low-pause or default. A low-pause build marks in slices while
+## the program runs, from a snapshot taken at the start of the mark (SATB):
+## every object reachable then is marked, and every object allocated since is
+## born marked. A store can hide a reachable object from the marker only by
+## overwriting the last pointer to it, so before such a store the old word is
+## handed to the marker:
+##
+##     if hs(H_MARKING) != 0
+##         gc_wb(old)
+##
+## The barrier comes before a store that overwrites a word that may hold a
+## heap pointer, in an object that may be older than the current mark: a field
+## of a struct, tuple, enum payload, closure, `any` box or `ref`, a list
+## element, a map or set slot, a channel slot. A store into an object made
+## since the mark began, and the stores that fill a new object, need none.
+## Compiled code reads the flag as `global(HEAP)` then word 293; the runtime
+## calls `gc_wb` or `gc_wb_range`.
+
+# Words of the heap state block (281-291 are the parallel marker's and the
+# sweeps', heap.ail; ADR 1541).
+## 0 the default collector, 1 low-pause; set once at start-up.
+H_GCMODE := 292
+## 1 while a mark runs in slices; the barrier reads only this word.
+H_MARKING := 293
+
+## Whether this build uses the low-pause collector.
+fn gc_lowpause() bool
+    hs(H_GCMODE) != 0
+
+## The barrier's slow path: `old`, the word a store is about to overwrite, is
+## kept alive for the mark that is running. Words that are not heap pointers
+## are ignored (`gc_mark` finds no block for them).
+fn gc_wb(old int)
+    if old == 0 or hs(H_MARKING) == 0
+        return
+    # The running thread's barrier buffer (gc_inc.ail).
+    gc_inc_wb(old)
+
+## The barrier for `n` words from `p` that are about to be overwritten
+## together (a list cleared, a block of elements moved over).
+fn gc_wb_range(p int, n int)
+    if hs(H_MARKING) == 0
+        return
+    for k in 0..n
+        gc_wb(load64(p + 8 * k))
