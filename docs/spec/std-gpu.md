@@ -891,6 +891,18 @@ fn main() ! gpu.GpuError
     print(cache.take(34).i8(2))          # 127: 1.0 over the scale 1 / 127
 ```
 
+**std.gpu.62** — *(experimental)* Model options of the Prefiller. `TokenCfg` gains `act` (0 SwiGLU, 1 GeGLU with GELU in
+its tanh form), `att_scale` (0 for `1 / sqrt(hd)`), `att_cap` (scores become `cap * tanh(s / cap)`), `swa` (the window: a
+token at position `p` attends `p - swa + 1 .. p`) and `freqs_swa` (the window layers' rotation frequencies); `TokenLayer` gains
+`qn` and `kn` (the RMSNorm of each query and key head after the qkv product, before RoPE: `hd` weights shared by
+the heads, or `nh * hd` and `nkv * hd` for one norm over all of them), `post1` and `post2` (the RMSNorm of the attention's and
+of the feed-forward's output before each is added to the residual) and `swa`. The query width `nh * hd` may differ from `dim`.
+All default to none. `Decoder.plain()` is whether a model has none of them and `nh * hd` is `dim`. A model that is not runs in the float modes
+with K-quant matrices only: `Decoder.step` then runs its own plan (the products with `f32` inputs, the q and k norms before
+RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
+and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
+The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
