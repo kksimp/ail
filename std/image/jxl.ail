@@ -322,7 +322,8 @@ struct Meta
     space int
     tf int
     plain bool
-    up2_custom bool
+    # Custom upsampling weights for 2x, 4x and 8x (K.2); empty for the defaults.
+    upw List[List[float]]
     # The colour encoding's white point and primaries (enum, then x, y when custom), the
     # gamma of a gamma transfer (0 otherwise), and whether the opsin matrix is custom.
     wp int
@@ -349,7 +350,7 @@ fn read_meta(mut b Br) Meta
         space: 0,
         tf: 13,
         plain: true,
-        up2_custom: false,
+        upw: [[], [], []],
         wp: 1,
         wxy: [],
         pr: 1,
@@ -423,13 +424,12 @@ fn read_meta(mut b Br) Meta
                 m.plain = false
                 m.custom_opsin = true
         cw := b.u(3)
-        if (cw & 1) != 0
-            b.skip(16 * 15)
-            m.up2_custom = true
-        if (cw & 2) != 0
-            b.skip(16 * 55)
-        if (cw & 4) != 0
-            b.skip(16 * 210)
+        for k, n in [15, 55, 210].enumerate()
+            if (cw & (1 << k)) != 0
+                mut w := List[float]()
+                for _ in 0..n
+                    w.push(b.f16())
+                m.upw[k] = w
     m
 
 # ---------------------------------------------------------------- entropy coding (18181-1 C, std.jxl.6)
@@ -2044,6 +2044,8 @@ struct FrameHdr
     bqm int
     shifts List[int]
     jup List[int]
+    # Each extra channel's upsampling factor.
+    ecups List[int]
 
 fn read_blending(mut b Br, nextra int, full bool) List[int]
     mode := b.u32(0, 0, 0, 1, 0, 2, 2, 3)
@@ -2087,10 +2089,13 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         bqm: 2,
         shifts: [],
         jup: [0, 0, 0],
+        ecups: [],
     )
+    nextra := m.extras.len()
+    for _ in 0..nextra
+        f.ecups.push(1)
     if b.flag()
         return f
-    nextra := m.extras.len()
     f.kind = b.u(2)
     f.modular = b.u(1) == 1
     f.flags = b.u64()
@@ -2102,7 +2107,7 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         f.ups = b.u32(0, 1, 0, 2, 0, 4, 0, 8)
         mut i := 0
         while i < nextra
-            _ := b.u32(0, 1, 0, 2, 0, 4, 0, 8)
+            f.ecups[i] = b.u32(0, 1, 0, 2, 0, 4, 0, 8)
             i += 1
     if f.modular
         f.gshift = b.u(2)
@@ -2337,11 +2342,15 @@ fn decode_frame(
 ) Decoded ! JxlError
     mut fw := f.cw
     mut fh := f.ch
-    if f.ups > 2 or (f.ups == 2 and (f.modular or m.extras.len() > 0 or m.up2_custom))
-        return bad(JxlKind.Unsupported, "an upsampled frame ({f.ups}x)")
-    if f.ups == 2
-        fw = cdiv(fw, 2)
-        fh = cdiv(fh, 2)
+    # Extra channels upsampled by their own factor, or an upsampled XYB modular frame.
+    for u in f.ecups
+        if u != f.ups
+            return bad(JxlKind.Unsupported, "an extra channel upsampled {u}x in a {f.ups}x frame")
+    if f.ups > 1 and f.modular and m.xyb
+        return bad(JxlKind.Unsupported, "an upsampled XYB modular frame ({f.ups}x)")
+    if f.ups > 1
+        fw = cdiv(fw, f.ups)
+        fh = cdiv(fh, f.ups)
     if f.lf_level > 0
         fw = cdiv(fw, 1 << (3 * f.lf_level))
         fh = cdiv(fh, 1 << (3 * f.lf_level))
@@ -2461,6 +2470,10 @@ fn decode_frame(
     if chans.len() != ncol + m.extras.len()
         return bad(JxlKind.BadStream, "the transforms change the channel count")
     b.pos = toc.end * 8
+    if f.ups > 1
+        wt := up_weights(m, f.ups)
+        chans = [upsample_chan(c, fw, fh, f.ups, wt, f.cw, f.ch) par for c in chans]
+        return Decoded(chans: chans, w: f.cw, h: f.ch, rgb: false, xyb: [])
     # An XYB modular frame (I.3, used as a patch source): Y, X and B scaled by the LF
     # dequant factors, B relative to Y.
     mut xyb := List[List[float]]()
@@ -3771,55 +3784,86 @@ fn pad3(a List[float], w int, h int) List[float]
 
 # 2x upsampling (K.2) with the default weights: each output sample is a 5x5 weighted
 # sum of the input around it, clamped to that window's range; cropped to `ow` x `oh`.
-fn upsample2(a List[float], w int, h int, ow int, oh int) List[float]
-    wt := [
-        -0.017162,
-        -0.03452303,
-        -0.04022174,
-        -0.02921014,
-        -0.00624645,
-        0.14111091,
-        0.28896755,
-        0.00278718,
-        -0.01610267,
-        0.5666155,
-        0.03777607,
-        -0.01986694,
-        -0.03144731,
-        -0.01185068,
-        -0.00213539,
-    ]
-    mut out := zerosf(ow * oh)
+fn upsample(a List[float], w int, h int, k int, wt List[float], ow int, oh int) List[float]
+    # Output sub-position (oy, ox) of k x k uses taps of the n x n symmetric matrix
+    # (n = 5k/2) kept as its upper triangle: row oy * 5 + ky, the grid flipped for the
+    # far half of the sub-positions.
+    hk := k / 2
+    n := hk * 5
+    mut out := List[float]()
+    out.reserve(ow * oh)
     mut y := 0
     while y < oh
+        sy := y / k
+        oy := y % k
         mut x := 0
         while x < ow
-            sy := y / 2
-            sx := x / 2
-            oy := y % 2
-            ox := x % 2
+            sx := x / k
+            ox := x % k
             mut acc := 0.0
             mut lo := a[sy * w + sx]
             mut hi := lo
             mut iy := 0
             while iy < 5
                 row := mirror(sy + iy - 2, h) * w
-                ky := if oy == 1 then 4 - iy else iy
+                ry := if oy >= hk then (k - 1 - oy) * 5 + 4 - iy else oy * 5 + iy
                 mut ix := 0
                 while ix < 5
-                    kx := if ox == 1 then 4 - ix else ix
+                    rx := if ox >= hk then (k - 1 - ox) * 5 + 4 - ix else ox * 5 + ix
                     p := a[row + mirror(sx + ix - 2, w)]
-                    i := ky.min(kx)
-                    j := ky.max(kx)
-                    acc += wt[i * 5 - i * (i - 1) / 2 + j - i] * p
+                    i := ry.min(rx)
+                    j := ry.max(rx)
+                    acc += wt[i * n - i * (i - 1) / 2 + j - i] * p
                     lo = lo.min(p)
                     hi = hi.max(p)
                     ix += 1
                 iy += 1
-            out[y * ow + x] = acc.max(lo).min(hi)
+            out.push(acc.max(lo).min(hi))
             x += 1
         y += 1
     out
+
+# An integer channel upsampled (K.2), each sample rounded to the nearest integer.
+fn upsample_chan(c Chan, w int, h int, k int, wt List[float], ow int, oh int) Chan
+    mut a := List[float]()
+    a.reserve(c.d.len())
+    for v in c.d
+        a.push(v.to_float())
+    u := upsample(a, w, h, k, wt, ow, oh)
+    mut out := chan(ow, oh, 0, 0)
+    out.d.reserve(u.len())
+    for v in u
+        out.d.push((v + 0.5).floor().to_int())
+    out
+
+# The upsampling weights for factor k: the header's, or the defaults. The 2x ones are
+# the format's; the 4x and 8x ones were measured from libjxl's output (ADR 1546) to
+# about 1e-6, far below a level of 8 or 16 bits.
+fn up_weights(m Meta, k int) List[float]
+    i := if k == 2 then 0 elif k == 4 then 1 else 2
+    if m.upw[i].len() > 0
+        return m.upw[i]
+    if k == 2
+        return [
+            -0.017162,
+            -0.03452303,
+            -0.04022174,
+            -0.02921014,
+            -0.00624645,
+            0.14111091,
+            0.28896755,
+            0.00278718,
+            -0.01610267,
+            0.5666155,
+            0.03777607,
+            -0.01986694,
+            -0.03144731,
+            -0.01185068,
+            -0.00213539,
+        ]
+    if k == 4
+        return UP4
+    UP8
 
 # XYB to RGB samples of `maxv` (I.3, the default opsin matrix and bias), through the
 # sRGB transfer function when `srgb`, else linear. A grey image keeps the green channel.
@@ -4541,13 +4585,17 @@ fn decode_vardct(
         add_patches(mut out, fw, fh, patches, xrefs)?
     mut ow := fw
     mut oh := fh
-    if f.ups == 2
+    if f.ups > 1
         ow = f.cw
         oh = f.ch
-        mut up := List[List[float]]()
-        for a in out
-            up.push(upsample2(a, fw, fh, ow, oh))
-        out = up
+        wt := up_weights(m, f.ups)
+        p0 := out[0]
+        p1 := out[1]
+        p2 := out[2]
+        u0 := upsample(p0, fw, fh, f.ups, wt, ow, oh)
+        u1 := upsample(p1, fw, fh, f.ups, wt, ow, oh)
+        u2 := upsample(p2, fw, fh, f.ups, wt, ow, oh)
+        out = [u0, u1, u2]
     mut chans := if f.ycc then ycc_to_rgb(out, ow * oh, (1 << m.depth.bits) - 1) else xyb_to_rgb(
         out,
         ow * oh,
@@ -4560,8 +4608,9 @@ fn decode_vardct(
         inverse_transforms(mut ech, etrs, m.depth.bits)?
         if ech.len() != m.extras.len()
             return bad(JxlKind.BadStream, "the transforms change the extra channel count")
+        wt := if f.ups > 1 then up_weights(m, f.ups) else List[float]()
         for c in ech
-            chans.push(c)
+            chans.push(if f.ups > 1 then upsample_chan(c, fw, fh, f.ups, wt, ow, oh) else c)
     # An LF frame keeps its XYB samples for the frame it serves.
     Decoded(
         chans: chans,
@@ -5610,3 +5659,275 @@ pub fn decode(data bytes) image.Image ! JxlError
 ## Every shown frame on the canvas (std.jxl.9).
 pub fn decode_animation(data bytes) Animation ! JxlError
     decode_all(data, false)
+
+# Default 4x and 8x upsampling weights, upper triangles of 10 x 10 and 20 x 20.
+UP4 := [
+    -0.0241906,
+    -0.0349200,
+    -0.0369336,
+    -0.0309429,
+    -0.0052978,
+    -0.0166341,
+    -0.0355684,
+    -0.0388890,
+    -0.0351685,
+    -0.0098947,
+    0.2365197,
+    0.3339295,
+    -0.0107353,
+    -0.0131319,
+    -0.0355672,
+    0.1304817,
+    0.4010302,
+    0.0395114,
+    -0.0207757,
+    0.4691420,
+    -0.0020926,
+    -0.0148460,
+    -0.0406478,
+    0.1894252,
+    0.5627987,
+    0.0667440,
+    -0.0233550,
+    -0.0355169,
+    -0.0075481,
+    -0.0226791,
+    -0.0236358,
+    0.0031581,
+    -0.0339910,
+    -0.0135952,
+    -0.0009167,
+    -0.0033549,
+    -0.0116329,
+    -0.0161028,
+    -0.0097410,
+    -0.0019164,
+    -0.0109544,
+    -0.0319846,
+    -0.0445513,
+    -0.0279979,
+    -0.0064590,
+    0.0639060,
+    0.2296389,
+    0.0063098,
+    -0.0189733,
+    0.6753723,
+    0.0848338,
+    -0.0253502,
+    -0.0220518,
+    -0.0166800,
+    -0.0038445,
+]
+
+UP8 := [
+    -0.0292863,
+    -0.0370635,
+    -0.0378383,
+    -0.0332457,
+    -0.0044764,
+    -0.0251939,
+    -0.0375260,
+    -0.0390152,
+    -0.0366330,
+    -0.0064663,
+    -0.0206644,
+    -0.0383865,
+    -0.0400210,
+    -0.0390006,
+    -0.0090198,
+    -0.0162640,
+    -0.0395415,
+    -0.0404662,
+    -0.0397965,
+    -0.0122447,
+    0.2989534,
+    0.3575771,
+    -0.0244757,
+    -0.0108171,
+    -0.0431464,
+    0.2390321,
+    0.4111932,
+    -0.0057304,
+    -0.0145025,
+    -0.0424683,
+    0.1756765,
+    0.4522068,
+    0.0228778,
+    -0.0193677,
+    -0.0358325,
+    0.1157247,
+    0.4741676,
+    0.0628446,
+    -0.0268505,
+    0.4272003,
+    -0.0224894,
+    -0.0115527,
+    -0.0456274,
+    0.2868948,
+    0.4909387,
+    -0.0000789,
+    -0.0154591,
+    -0.0456266,
+    0.2123893,
+    0.5398095,
+    0.0336946,
+    -0.0207019,
+    -0.0386697,
+    0.1422956,
+    0.5659339,
+    0.0804518,
+    -0.0288832,
+    -0.0368088,
+    -0.0054223,
+    -0.0292047,
+    -0.0278858,
+    -0.0211819,
+    -0.0394239,
+    -0.0077555,
+    -0.0243362,
+    -0.0319396,
+    -0.0203085,
+    -0.0404399,
+    -0.0107402,
+    -0.0193083,
+    -0.0362041,
+    -0.0197414,
+    -0.0391955,
+    -0.0145608,
+    -0.0004507,
+    -0.0036013,
+    -0.0102021,
+    -0.0123190,
+    -0.0063897,
+    -0.0007158,
+    -0.0027911,
+    -0.0095712,
+    -0.0128834,
+    -0.0073095,
+    -0.0010781,
+    -0.0021018,
+    -0.0089070,
+    -0.0131766,
+    -0.0081391,
+    -0.0015350,
+    -0.0212849,
+    -0.0417305,
+    -0.0483149,
+    -0.0329319,
+    -0.0052527,
+    -0.0172032,
+    -0.0405271,
+    -0.0504571,
+    -0.0360731,
+    -0.0073802,
+    -0.0134177,
+    -0.0396565,
+    -0.0515162,
+    -0.0381488,
+    -0.0100580,
+    0.1896827,
+    0.3306369,
+    -0.0130012,
+    -0.0137298,
+    -0.0401745,
+    0.1372781,
+    0.3640224,
+    0.0102789,
+    -0.0183210,
+    -0.0336508,
+    0.0873449,
+    0.3819427,
+    0.0433822,
+    -0.0252596,
+    0.5640813,
+    0.0045838,
+    -0.0164823,
+    -0.0488789,
+    0.2458550,
+    0.6202612,
+    0.0431483,
+    -0.0221376,
+    -0.0415803,
+    0.1663728,
+    0.6502702,
+    0.0962165,
+    -0.0310137,
+    -0.0408271,
+    -0.0090450,
+    -0.0279092,
+    -0.0211783,
+    0.0079867,
+    -0.0399570,
+    -0.0124342,
+    -0.0223169,
+    -0.0294624,
+    0.0099203,
+    -0.0360030,
+    -0.0168493,
+    -0.0011169,
+    -0.0041120,
+    -0.0129712,
+    -0.0172376,
+    -0.0102254,
+    -0.0016530,
+    -0.0031313,
+    -0.0121802,
+    -0.0176325,
+    -0.0112560,
+    -0.0023165,
+    -0.0137413,
+    -0.0379761,
+    -0.0514295,
+    -0.0311732,
+    -0.0058193,
+    -0.0106399,
+    -0.0360808,
+    -0.0527214,
+    -0.0337566,
+    -0.0079561,
+    0.0962812,
+    0.2712998,
+    -0.0035377,
+    -0.0173416,
+    -0.0315397,
+    0.0568625,
+    0.2850099,
+    0.0223060,
+    -0.0237497,
+    0.6821432,
+    0.0501807,
+    -0.0232086,
+    -0.0438360,
+    0.1845946,
+    0.7151797,
+    0.1080563,
+    -0.0326369,
+    -0.0363764,
+    -0.0139436,
+    -0.0251122,
+    -0.0172864,
+    0.0540734,
+    -0.0286759,
+    -0.0189314,
+    -0.0024085,
+    -0.0044651,
+    -0.0163618,
+    -0.0237708,
+    -0.0152286,
+    -0.0033331,
+    -0.0081995,
+    -0.0296414,
+    -0.0449930,
+    -0.0274538,
+    -0.0061242,
+    0.0272741,
+    0.1944660,
+    0.0015983,
+    -0.0223249,
+    0.7498252,
+    0.1145261,
+    -0.0334804,
+    -0.0160564,
+    -0.0207034,
+    -0.0045821,
+]

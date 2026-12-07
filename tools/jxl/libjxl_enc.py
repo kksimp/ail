@@ -20,25 +20,34 @@ lib.JxlEncoderDestroy.argtypes = [C.c_void_p]
 lib.JxlColorEncodingSetToSRGB.argtypes = [C.c_void_p, C.c_int]
 lib.JxlEncoderInitBasicInfo.argtypes = [C.c_void_p]
 EFFORT, DSPEED, RESAMPLING, PHOTON_NOISE, NOISE, DOTS, PATCHES, EPF, GABORISH, MODULAR = 0, 1, 2, 5, 6, 7, 8, 9, 10, 11
+EC_RESAMPLING, ALREADY_DOWNSAMPLED = 3, 4
 RESPONSIVE, PROGRESSIVE_AC, QPROGRESSIVE_AC, PROGRESSIVE_DC = 16, 17, 18, 19
 
 class Fmt(C.Structure):
     _fields_ = [('n', C.c_uint32), ('t', C.c_int), ('e', C.c_int), ('a', C.c_size_t)]
 
-def encode(a, distance=1.0, opts=(), fopts=()):
+def encode(a, distance=1.0, opts=(), fopts=(), ups_modes=(), lossless=False, scale=1):
     a = np.ascontiguousarray(a, np.uint8)
     h, w = a.shape[:2]; nc = 1 if a.ndim == 2 else a.shape[2]
     enc = lib.JxlEncoderCreate(None)
     bi = (C.c_uint8 * 512)(); lib.JxlEncoderInitBasicInfo(bi)
     u32 = lambda off, v: C.c_uint32.from_buffer(bi, off).__setattr__('value', v)
-    u32(4, w); u32(8, h); u32(12, 8); u32(36, 0); u32(52, nc)
+    u32(4, w * scale); u32(8, h * scale);  # scale: frames given already downsampled
+    u32(12, 8); u32(36, int(lossless)); u32(52, min(nc, 3))
+    if nc == 4: u32(56, 1); u32(60, 8)  # one extra channel: 8-bit alpha
     assert lib.JxlEncoderSetBasicInfo(enc, bi) == 0, 'basic info'
     ce = (C.c_uint8 * 256)(); lib.JxlColorEncodingSetToSRGB(ce, int(nc == 1))
     assert lib.JxlEncoderSetColorEncoding(enc, ce) == 0, 'colour'
+    lib.JxlEncoderSetUpsamplingMode.argtypes = [C.c_void_p, C.c_int64, C.c_int64]
+    for f, m in ups_modes: assert lib.JxlEncoderSetUpsamplingMode(enc, f, m) == 0, ('ups mode', f)
     fs = lib.JxlEncoderFrameSettingsCreate(enc, None)
     for k, v in opts: assert lib.JxlEncoderFrameSettingsSetOption(fs, k, v) == 0, ('opt', k)
     for k, v in fopts: assert lib.JxlEncoderFrameSettingsSetFloatOption(fs, k, v) == 0, ('fopt', k)
-    assert lib.JxlEncoderSetFrameDistance(fs, distance) == 0
+    if lossless:
+        lib.JxlEncoderSetFrameLossless.argtypes = [C.c_void_p, C.c_int]
+        assert lib.JxlEncoderSetFrameLossless(fs, 1) == 0
+    else:
+        assert lib.JxlEncoderSetFrameDistance(fs, distance) == 0
     pf = Fmt(nc, 2, 0, 0)
     buf = a.tobytes()
     assert lib.JxlEncoderAddImageFrame(fs, C.byref(pf), buf, len(buf)) == 0, 'frame'
