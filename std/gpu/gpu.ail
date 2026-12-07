@@ -3463,6 +3463,40 @@ extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueSubmit(
 
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkQueueWaitIdle(queue int) i32
 
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCreateQueryPool(
+    dev int,
+    info int,
+    alloc int,
+    out int,
+) i32
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkDestroyQueryPool(dev int, pool int, alloc int)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdResetQueryPool(
+    cb int,
+    pool int,
+    first int,
+    count int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdWriteTimestamp(
+    cb int,
+    stage int,
+    pool int,
+    query int,
+)
+
+extern c "libvulkan.so.1|vulkan-1.dll" fn vkGetQueryPoolResults(
+    dev int,
+    pool int,
+    first int,
+    count int,
+    size int,
+    data int,
+    stride int,
+    flags int,
+) i32
+
 extern c "libvulkan.so.1|vulkan-1.dll" fn vkCmdCopyBuffer(
     cb int,
     src int,
@@ -3499,6 +3533,8 @@ VK_ST_MSL := 41
 VK_ST_SUB := 42
 VK_ST_SUBMIN := 43
 VK_ST_SUBMAX := 44
+## The queue's timestamp period in nanoseconds (binary32 bits), 0 where its timestamps are not valid (`AIL_GPU_VK_TIMING`).
+VK_ST_TSP := 45
 VK_MSL_ADDR := 1
 VK_MSL_F16 := 2
 VK_MSL_I8 := 4
@@ -3609,6 +3645,7 @@ fn vk_open() Device ! GpuError
         mut best_score := -1
         mut best_family := 0
         mut best_name := ""
+        mut best_tsp := 0
         scores := [1, 3, 4, 2, 0]
         for i in 0..cnt.read()
             pd := pds.offset(i).read()
@@ -3629,6 +3666,9 @@ fn vk_open() Device ! GpuError
                 best_score = score
                 best_family = family
                 best_name = vk_text(addr_int(props) + 20, 256)
+                # the family's `timestampValidBits`, and the device's `limits.timestampPeriod`
+                valid := vk_u32(addr_int(fams), 24 * family + 8)
+                best_tsp = if valid != 0 then vk_u32(addr_int(props), 720) else 0
         if best == 0
             return GpuError(why: "std.gpu.1: no Vulkan device with a compute queue")
         prio := vk_rec(1)
@@ -3693,6 +3733,7 @@ fn vk_open() Device ! GpuError
         if best_score == 4
             st.offset(VK_ST_LOCAL).write(1)
         st.offset(VK_ST_MSL).write(msl_bits)
+        st.offset(VK_ST_TSP).write(best_tsp)
         if api >= 4198400
             sub := vk_subgroups(best, api)
             st.offset(VK_ST_SUB).write(sub[0])
@@ -4231,6 +4272,11 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             live.push(j)
     if live.len() == 0
         return
+    # `AIL_GPU_VK_TIMING=1` prints how long the CPU took to record and submit the jobs, how long the device ran them
+    # (timestamps around them) and the wall time to the end of the wait; `2` adds each job's device time.
+    asked := (env.get("AIL_GPU_VK_TIMING") else "0").to_int() else 0
+    timing := if vk_st(self.vk, VK_ST_TSP) != 0 then asked else 0
+    t0 := time.mono_ns()
     # std.gpu.61: the argument blocks of the translated kernels, in one host-visible buffer
     mut arena_bytes := 0
     for j in live
@@ -4279,11 +4325,20 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         bar := vk_rec(3)
         bar.write(46)
         bar.offset(2).write(w32(64, 96))
+        nq := if timing > 1 then live.len() + 1 else 2
+        qpool := if timing > 0 then vk_query_pool(self.dev, nq) else 0
+        if qpool != 0
+            vkCmdResetQueryPool(cb.read(), qpool, 0, nq)
+            vkCmdWriteTimestamp(cb.read(), 1, qpool, 0)
         mut at := 0
+        mut ji := 0
         for j in live
+            ji += 1
             if j.p.msl != 0
                 at = self.vk_msl_job(cb.read(), j, arena_base, arena_addr, at)?
                 vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+                if qpool != 0 and timing > 1
+                    vkCmdWriteTimestamp(cb.read(), 8192, qpool, ji)
                 continue
             nb := j.bufs.len()
             lc := vk_rec(1)
@@ -4326,6 +4381,10 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
                 1,
             )
             vkCmdPipelineBarrier(cb.read(), 2048, 2048, 0, 1, addr_int(bar), 0, 0, 0, 0)
+            if qpool != 0 and timing > 1
+                vkCmdWriteTimestamp(cb.read(), 8192, qpool, ji)
+        if qpool != 0 and timing == 1
+            vkCmdWriteTimestamp(cb.read(), 8192, qpool, 1)
         hbar := vk_rec(3)
         hbar.write(46)
         hbar.offset(2).write(w32(64, 8192))
@@ -4335,11 +4394,52 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         si.write(4)
         si.offset(5).write(1)
         si.offset(6).write(addr_int(cb))
+        t1 := time.mono_ns()
         vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
+        t2 := time.mono_ns()
         vk_check(vkQueueWaitIdle(self.queue), "vkQueueWaitIdle")?
+        if qpool != 0
+            t3 := time.mono_ns()
+            ms := vk_query_ms(self.dev, qpool, nq, vk_st(self.vk, VK_ST_TSP))
+            ns := |a int, b int| (b - a).to_float() / 1000000.0
+            io.eprint("vulkan run: {live.len()} jobs, recorded in {ns(t0, t1):.3} ms, submitted in {ns(t1, t2):.3} ms, device {ms[nq - 1]:.3} ms, wall {ns(t0, t3):.3} ms")
+            if timing > 1
+                for i in 0..live.len()
+                    j := live[i]
+                    io.eprint("  job {i}: n {j.n} tg {j.tg} bufs {j.bufs.len()} device {1000.0 * (ms[i + 1] - ms[i]):.1} us")
+            vkDestroyQueryPool(self.dev, qpool, 0)
         vkFreeCommandBuffers(self.dev, vk_st(self.vk, 5), 1, addr_int(cb))
         if dpool != 0
             vkDestroyDescriptorPool(self.dev, dpool, 0)
+
+## A timestamp query pool of `n` queries, or 0 where the driver refuses one (`AIL_GPU_VK_TIMING`, timing only).
+fn vk_query_pool(dev int, n int) int
+    unsafe
+        qci := vk_rec(4)
+        qci.write(11)
+        qci.offset(2).write(w32(0, 2))
+        qci.offset(3).write(n)
+        cell := vk_rec(1)
+        r := vkCreateQueryPool(dev, addr_int(qci), 0, addr_int(cell)).to_int()
+        out := if r == 0 then cell.read() else 0
+        mem.free(qci)
+        mem.free(cell)
+        out
+
+## The `n` timestamps of `pool` after its commands completed, in milliseconds past the first; `period` the bits of the
+## binary32 nanoseconds a tick (timing only).
+fn vk_query_ms(dev int, pool int, n int, period int) List[float]
+    mut xs := List[u8]()
+    xs.push_u32_le(period)
+    tick := bytes.from_list(xs).f32_le(0)
+    mut out := List[float]()
+    unsafe
+        data := vk_rec(n)
+        r := vkGetQueryPoolResults(dev, pool, 0, n, 8 * n, addr_int(data), 8, 3).to_int()
+        for i in 0..n
+            out.push(if r == 0 then (data.offset(i).read() - data.read()).to_float() * tick / 1000000.0 else 0.0)
+        mem.free(data)
+    out
 
 ## The mapped buffer of at least `size` bytes of argument blocks of translated kernels (std.gpu.61), kept in the state
 ## block between submits and grown to a power of two (std.gpu.59): a buffer made and freed for every submit cost about a
