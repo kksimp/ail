@@ -1313,3 +1313,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1543](1543-runtime-parsed-on-demand.md) | The native runtime's function bodies are lexed and parsed only when a program reaches them; executables unchanged *(delegated)* | Accepted | 2026-12-05 |
 | [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
 | [1541](1541-low-pause-collector.md) | Native: a low-pause collector (SATB marking in slices, store barrier), chosen automatically for programs that serve; `--gc` and the `ail.pkg` key override it | Accepted | 2026-12-05 |
+| [1544](1544-env-set.md) | `env.set(name, value)` and `env.unset(name)`: a program changes its own environment, so a configuration file can drive `std.log` (std.env.7-8) *(delegated)* | Accepted | 2026-12-07 |
