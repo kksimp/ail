@@ -65,6 +65,8 @@ def cases():
         ("ups2", rich(80, 96, 5), dict(distance=15.0, effort=7)),
         ("groups", rich(40, 300, 6), dict(distance=2.0, effort=5)),
         ("patches", text(100, 120, 7), dict(distance=1.0, effort=7)),
+        ("patches_alpha", np.dstack([text(100, 120, 7), ((np.mgrid[0:100, 0:120].sum(0) * 2) % 256).astype(np.uint8)]),
+         dict(distance=1.0, effort=7)),
         ("anim", np.stack([rich(48, 64, s) for s in (8, 9)]), dict(distance=1.0, effort=7)),
         ("p3", rich(64, 80, 10), dict(distance=1.0, effort=7, primaries="P3")),
         ("rec2020", rich(64, 80, 11), dict(distance=1.0, effort=7, primaries="BT2100")),
