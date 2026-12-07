@@ -69,6 +69,11 @@ fn br_at(data bytes, byte_pos int, byte_end int) Br
     Br(data: data, pos: byte_pos * 8, end: byte_end * 8, over: false)
 
 fn Br.u(mut self, n int) int
+    p0 := self.pos
+    # Fast path: one 8-byte load holds the bits when they end before `end`.
+    if n <= 56 and p0 + n <= self.end and (p0 >> 3) + 8 <= self.data.len()
+        self.pos = p0 + n
+        return (self.data.i64_le(p0 >> 3) >> (p0 & 7)) & ((1 << n) - 1)
     mut v := 0
     mut got := 0
     while got < n
@@ -3171,8 +3176,9 @@ fn afv_weights(c int) List[float]
     w[18] = p[4]
     w
 
-# The dequant multipliers (1 / weight) of table `t`, channel `c`, made on first use.
-fn VdTab.dequant(mut self, t int, c int) List[float]
+# Makes the dequant multipliers (1 / weight) of table `t`, channel `c` on first use;
+# returns their index in `weights`.
+fn VdTab.dequant(mut self, t int, c int) int
     k := t * 3 + c
     if self.weights[k].len() == 0
         w := default_weights(t, c)
@@ -3180,13 +3186,14 @@ fn VdTab.dequant(mut self, t int, c int) List[float]
         for v in w
             inv.push(1.0 / v)
         self.weights[k] = inv
-    self.weights[k]
+    k
 
 # The natural coefficient order (I.2.5) of a block `cx` x `cy` 8x8 blocks (cx >= cy):
-# the LLF corner first, then zigzag over the square of the long side.
-fn VdTab.natural(mut self, o int) List[int]
+# the LLF corner first, then zigzag over the square of the long side. Fills
+# `orders[o]` once and returns `o`: a method returning the list would copy it.
+fn VdTab.natural(mut self, o int) int
     if self.orders[o].len() > 0
-        return self.orders[o]
+        return o
     cx := [1, 1, 2, 4, 2, 4, 4, 8, 8, 16, 16, 32, 32][o]
     cy := [1, 1, 2, 4, 1, 1, 2, 8, 4, 16, 8, 32, 16][o]
     xs := cx * 8
@@ -3222,7 +3229,7 @@ fn VdTab.natural(mut self, o int) List[int]
             j += 1
         i -= 1
     self.orders[o] = order
-    order
+    o
 
 fn order_visit(mut order List[int], x int, y int, xs int, cx int, cy int, lr int)
     if (y & ((1 << lr) - 1)) != 0
@@ -3232,11 +3239,12 @@ fn order_visit(mut order List[int], x int, y int, xs int, cx int, cy int, lr int
         return
     order.push(ys * xs + x)
 
-# The DCT basis of size n: b[i * n + k] = (k == 0 ? 1 : sqrt 2) cos(pi (2i + 1) k / 2n).
-fn VdTab.dct(mut self, n int) List[float]
+# The DCT basis of size n: b[i * n + k] = (k == 0 ? 1 : sqrt 2) cos(pi (2i + 1) k / 2n),
+# kept in `basis[log2 n]`, whose index this returns.
+fn VdTab.dct(mut self, n int) int
     l := floor_log2(n)
     if self.basis[l].len() > 0
-        return self.basis[l]
+        return l
     mut b := List[float]()
     mut i := 0
     while i < n
@@ -3247,47 +3255,54 @@ fn VdTab.dct(mut self, n int) List[float]
             k += 1
         i += 1
     self.basis[l] = b
-    b
+    l
 
 # The inverse DCT of `rows` x `cols` coefficients (row-major); `tin` reads them
 # transposed (cols x rows stored), `tout` writes the samples transposed.
-fn idct2(mut tab VdTab, d List[float], rows int, cols int, tin bool, tout bool) List[float]
-    br := tab.dct(rows)
-    bc := tab.dct(cols)
-    mut tmp := List[float]()
-    tmp.reserve(rows * cols)
+fn idct2(tab VdTab, d List[float], rows int, cols int, tin bool, tout bool) List[float]
+    br := tab.basis[floor_log2(rows)]
+    bc := tab.basis[floor_log2(cols)]
+    n := rows * cols
+    # Rows first, skipping zero coefficients and remembering which rows are not all
+    # zero: most high-frequency rows of a lossy block are.
+    mut tmp := zerosf(n)
+    mut live := List[int]()
+    rstep := if tin then 1 else cols
+    cstep := if tin then rows else 1
     mut ky := 0
     while ky < rows
-        mut x := 0
-        while x < cols
-            mut s := 0.0
-            mut kx := 0
-            while kx < cols
-                v := if tin then d[kx * rows + ky] else d[ky * cols + kx]
-                if v != 0.0
-                    s += v * bc[x * cols + kx]
-                kx += 1
-            tmp.push(s)
-            x += 1
+        base := ky * rstep
+        mut nonzero := false
+        mut kx := 0
+        while kx < cols
+            v := d[base + kx * cstep]
+            if v != 0.0
+                nonzero = true
+                mut x := 0
+                mut at := ky * cols
+                while x < cols
+                    tmp[at] = tmp[at] + v * bc[x * cols + kx]
+                    at += 1
+                    x += 1
+            kx += 1
+        if nonzero
+            live.push(ky)
         ky += 1
-    mut out := List[float]()
-    out.reserve(rows * cols)
-    mut i := 0
-    while i < rows * cols
-        out.push(0.0)
-        i += 1
-    mut y := 0
-    while y < rows
-        ky = 0
-        while ky < rows
-            b := br[y * rows + ky]
+    mut out := zerosf(n)
+    ystep := if tout then 1 else cols
+    xstep := if tout then rows else 1
+    for k in live
+        trow := k * cols
+        mut y := 0
+        while y < rows
+            b := br[y * rows + k]
+            mut at := y * ystep
             mut x := 0
             while x < cols
-                at := if tout then x * rows + y else y * cols + x
-                out[at] = out[at] + b * tmp[ky * cols + x]
+                out[at] = out[at] + b * tmp[trow + x]
+                at += xstep
                 x += 1
-            ky += 1
-        y += 1
+            y += 1
     out
 
 fn sub_block(d List[float], y0 int, x0 int, sy int, sx int, h int, w int, dc float) List[float]
@@ -3321,12 +3336,12 @@ fn zerosf(n int) List[float]
     d
 
 # The samples of one 8x8 block of a small transform (I.2.4); `d` is 8x8.
-fn inverse_small(mut tab VdTab, kind int, afv int, d List[float]) List[float]
-    mut out := zerosf(64)
+fn inverse_small(tab VdTab, kind int, afv int, d List[float]) List[float]
     b00 := d[0]
     b01 := d[1]
     b10 := d[8]
     b11 := d[9]
+    mut out := if kind == 2 then List[float]() else zerosf(64)
     if kind == 3
         dcs := [
             b00 + b01 + b10 + b11,
@@ -3339,31 +3354,38 @@ fn inverse_small(mut tab VdTab, kind int, afv int, d List[float]) List[float]
             mut x := 0
             while x < 2
                 blk := sub_block(d, y, x, 2, 2, 4, 4, dcs[y * 2 + x])
-                put(mut out, idct2(mut tab, blk, 4, 4, true, false), y * 4, x * 4, 4, 4)
+                put(mut out, idct2(tab, blk, 4, 4, true, false), y * 4, x * 4, 4, 4)
                 x += 1
             y += 1
         return out
     if kind == 2
+        # Each level rewrites the top-left s x s corner from a copy of that corner.
         mut blk := d
         mut s := 2
         while s <= 8
-            mut nb := blk
-            h := s / 2
+            mut src := List[float]()
             mut y := 0
+            while y < s
+                mut x := 0
+                while x < s
+                    src.push(blk[y * 8 + x])
+                    x += 1
+                y += 1
+            h := s / 2
+            y = 0
             while y < h
                 mut x := 0
                 while x < h
-                    c00 := blk[y * 8 + x]
-                    c01 := blk[y * 8 + x + h]
-                    c10 := blk[(y + h) * 8 + x]
-                    c11 := blk[(y + h) * 8 + x + h]
-                    nb[2 * y * 8 + 2 * x] = c00 + c01 + c10 + c11
-                    nb[2 * y * 8 + 2 * x + 1] = c00 + c01 - c10 - c11
-                    nb[(2 * y + 1) * 8 + 2 * x] = c00 - c01 + c10 - c11
-                    nb[(2 * y + 1) * 8 + 2 * x + 1] = c00 - c01 - c10 + c11
+                    c00 := src[y * s + x]
+                    c01 := src[y * s + x + h]
+                    c10 := src[(y + h) * s + x]
+                    c11 := src[(y + h) * s + x + h]
+                    blk[2 * y * 8 + 2 * x] = c00 + c01 + c10 + c11
+                    blk[2 * y * 8 + 2 * x + 1] = c00 + c01 - c10 - c11
+                    blk[(2 * y + 1) * 8 + 2 * x] = c00 - c01 + c10 - c11
+                    blk[(2 * y + 1) * 8 + 2 * x + 1] = c00 - c01 - c10 + c11
                     x += 1
                 y += 1
-            blk = nb
             s *= 2
         return blk
     if kind == 4 or kind == 5
@@ -3371,7 +3393,7 @@ fn inverse_small(mut tab VdTab, kind int, afv int, d List[float]) List[float]
         mut k := 0
         while k < 2
             blk := sub_block(d, k, 0, 2, 1, 4, 8, dcs[k])
-            pix := idct2(mut tab, blk, 4, 8, false, kind == 5)
+            pix := idct2(tab, blk, 4, 8, false, kind == 5)
             if kind == 4
                 put(mut out, pix, k * 4, 0, 4, 8)
             else
@@ -3436,9 +3458,9 @@ fn inverse_small(mut tab VdTab, kind int, afv int, d List[float]) List[float]
             ix += 1
         iy += 1
     blk := sub_block(d, 0, 1, 2, 2, 4, 4, b00 + b10 - b01)
-    put(mut out, idct2(mut tab, blk, 4, 4, true, false), 4 * ay, 4 * (1 - ax), 4, 4)
+    put(mut out, idct2(tab, blk, 4, 4, true, false), 4 * ay, 4 * (1 - ax), 4, 4)
     blk2 := sub_block(d, 1, 0, 2, 1, 4, 8, b00 - b10)
-    put(mut out, idct2(mut tab, blk2, 4, 8, false, false), 4 * (1 - ay), 0, 4, 8)
+    put(mut out, idct2(tab, blk2, 4, 8, false, false), 4 * (1 - ay), 0, 4, 8)
     out
 
 # A mirrored sample index: -1 -> 0, n -> n - 1 (the edge sample repeats).
@@ -3489,30 +3511,44 @@ fn lf_smooth(lf List[List[float]], w int, h int, steps List[float]) List[List[fl
 
 # Gaborish (J.2): a 3x3 smoothing with mirrored edges.
 fn gaborish(img List[List[float]], w int, h int) List[List[float]]
+    # The planes are independent: the three calls run as a fork-join (conc.par.15).
+    a0 := img[0]
+    a1 := img[1]
+    a2 := img[2]
+    g0 := gab_plane(a0, w, h)
+    g1 := gab_plane(a1, w, h)
+    g2 := gab_plane(a2, w, h)
+    [g0, g1, g2]
+
+fn gab_plane(a List[float], w int, h int) List[float]
     w1 := 0.115169525
     w2 := 0.061248592
     norm := 1.0 + 4.0 * (w1 + w2)
-    mut out := List[List[float]]()
-    for a in img
-        mut o := List[float]()
-        o.reserve(w * h)
-        mut y := 0
-        while y < h
-            ym := mirror(y - 1, h) * w
-            yp := mirror(y + 1, h) * w
-            yc := y * w
-            mut x := 0
-            while x < w
-                xm := mirror(x - 1, w)
-                xp := mirror(x + 1, w)
-                s := a[yc + x]
-                    + w1 * (a[ym + x] + a[yp + x] + a[yc + xm] + a[yc + xp])
-                    + w2 * (a[ym + xm] + a[ym + xp] + a[yp + xm] + a[yp + xp])
-                o.push(s / norm)
-                x += 1
-            y += 1
-        out.push(o)
-    out
+    mut o := List[float]()
+    o.reserve(w * h)
+    mut y := 0
+    while y < h
+        ym := mirror(y - 1, h) * w
+        yp := mirror(y + 1, h) * w
+        yc := y * w
+        # The first and last columns mirror; the rest read their neighbours directly.
+        o.push(gab_at(a, ym, yc, yp, 0, mirror(-1, w), mirror(1, w), w1, w2) / norm)
+        mut x := 1
+        while x < w - 1
+            s := a[yc + x]
+                + w1 * (a[ym + x] + a[yp + x] + a[yc + x - 1] + a[yc + x + 1])
+                + w2 * (a[ym + x - 1] + a[ym + x + 1] + a[yp + x - 1] + a[yp + x + 1])
+            o.push(s / norm)
+            x += 1
+        if w > 1
+            o.push(gab_at(a, ym, yc, yp, w - 1, w - 2, mirror(w, w), w1, w2) / norm)
+        y += 1
+    o
+
+fn gab_at(a List[float], ym int, yc int, yp int, x int, xm int, xp int, w1 float, w2 float) float
+    a[yc + x]
+        + w1 * (a[ym + x] + a[yp + x] + a[yc + xm] + a[yc + xp])
+        + w2 * (a[ym + xm] + a[ym + xp] + a[yp + xm] + a[yp + xp])
 
 # The edge-preserving filter (J.3): `iters` passes of a weighted average whose
 # weights fall with the distance between neighbourhoods, scaled per 8x8 block by
@@ -3545,7 +3581,16 @@ fn epf(
             nbo.push(nby[n] * pw + nbx[n])
         po := if st == 2 then [0] else [0, -pw, -1, 1, pw]
         ss := if st == 0 then 0.9 else if st == 2 then 6.5 else 1.0
-        pad := [pad3(cur[0], w, h), pad3(cur[1], w, h), pad3(cur[2], w, h)]
+        c0 := cur[0]
+        c1 := cur[1]
+        c2 := cur[2]
+        q0 := pad3(c0, w, h)
+        q1 := pad3(c1, w, h)
+        q2 := pad3(c2, w, h)
+        pad := [q0, q1, q2]
+        if st != 0
+            cur = epf_cross(pad, w, h, pw, st == 2, ss, inv, kmin, bw)
+            continue
         mut out := cur
         mut y := 0
         while y < h
@@ -3582,6 +3627,106 @@ fn epf(
             y += 1
         cur = out
     cur
+
+# EPF steps 1 and 2 (J.3), whose neighbours are the 4 nearest samples: the weighted
+# distance between two adjacent samples is computed once per pair (`dh` to the
+# right, `dv` below), then summed over the plus shape (step 1) or taken at the
+# centre only (step 2). Bands of 16 rows run on all cores.
+fn epf_cross(
+    pad List[List[float]],
+    w int,
+    h int,
+    pw int,
+    centre bool,
+    ss float,
+    inv List[float],
+    kmin float,
+    bw int,
+) List[List[float]]
+    nband := cdiv(h, 16)
+    bands := [epf_band(pad, w, h, pw, centre, ss, inv, kmin, bw, k * 16) par for k in 0..nband]
+    mut out := List[List[float]]()
+    for c in 0..3
+        mut o := List[float]()
+        o.reserve(w * h)
+        for band in bands
+            o.extend(band[c])
+        out.push(o)
+    out
+
+fn epf_band(
+    pad List[List[float]],
+    w int,
+    h int,
+    pw int,
+    centre bool,
+    ss float,
+    inv List[float],
+    kmin float,
+    bw int,
+    y0 int,
+) List[List[float]]
+    y1 := (y0 + 16).min(h)
+    p0 := pad[0]
+    p1 := pad[1]
+    p2 := pad[2]
+    # Pair distances for padded rows y0 + 1 .. y1 + 4, indexed from `base`.
+    base := (y0 + 1) * pw
+    top := (y1 + 5) * pw
+    mut dh := List[float]()
+    mut dv := List[float]()
+    dh.reserve(top - base)
+    dv.reserve(top - base)
+    mut q := base
+    while q < top
+        dh.push(40.0 * (p0[q] - p0[q + 1]).abs() + 5.0 * (p1[q] - p1[q + 1]).abs() + 3.5 * (p2[q] - p2[q + 1]).abs())
+        dv.push(40.0 * (p0[q] - p0[q + pw]).abs() + 5.0 * (p1[q] - p1[q + pw]).abs() + 3.5 * (p2[q] - p2[q + pw]).abs())
+        q += 1
+    n := (y1 - y0) * w
+    mut o0 := List[float]()
+    mut o1 := List[float]()
+    mut o2 := List[float]()
+    o0.reserve(n)
+    o1.reserve(n)
+    o2.reserve(n)
+    mut y := y0
+    while y < y1
+        mut x := 0
+        while x < w
+            at := (y + 3) * pw + x + 3
+            s := inv[(y / 8) * bw + x / 8]
+            if s >= kmin
+                border := x % 8 == 0 or x % 8 == 7 or y % 8 == 0 or y % 8 == 7
+                k := 1.65 * s * ss * (if border then 2.0 / 3.0 else 1.0)
+                l := at - base
+                mut su := dv[l - pw]
+                mut sd := dv[l]
+                mut sl := dh[l - 1]
+                mut sr := dh[l]
+                if not centre
+                    su += dv[l - 2 * pw] + dv[l - pw - 1] + dv[l - pw + 1] + dv[l]
+                    sd += dv[l - pw] + dv[l - 1] + dv[l + 1] + dv[l + pw]
+                    sl += dh[l - pw - 1] + dh[l - 2] + dh[l] + dh[l + pw - 1]
+                    sr += dh[l - pw] + dh[l - 1] + dh[l + 1] + dh[l + pw]
+                wu0 := 1.0 + su * k
+                wd0 := 1.0 + sd * k
+                wl0 := 1.0 + sl * k
+                wr0 := 1.0 + sr * k
+                wu := if wu0 > 0.0 then wu0 else 0.0
+                wd := if wd0 > 0.0 then wd0 else 0.0
+                wl := if wl0 > 0.0 then wl0 else 0.0
+                wr := if wr0 > 0.0 then wr0 else 0.0
+                tw := 1.0 + wu + wl + wr + wd
+                o0.push((p0[at] + wu * p0[at - pw] + wl * p0[at - 1] + wr * p0[at + 1] + wd * p0[at + pw]) / tw)
+                o1.push((p1[at] + wu * p1[at - pw] + wl * p1[at - 1] + wr * p1[at + 1] + wd * p1[at + pw]) / tw)
+                o2.push((p2[at] + wu * p2[at - pw] + wl * p2[at - 1] + wr * p2[at + 1] + wd * p2[at + pw]) / tw)
+            else
+                o0.push(p0[at])
+                o1.push(p1[at])
+                o2.push(p2[at])
+            x += 1
+        y += 1
+    [o0, o1, o2]
 
 # A plane with a 3-sample mirrored border on every side (rows of w + 6).
 fn pad3(a List[float], w int, h int) List[float]
@@ -3652,42 +3797,112 @@ fn upsample2(a List[float], w int, h int, ow int, oh int) List[float]
 # XYB to RGB samples of `maxv` (I.3, the default opsin matrix and bias), through the
 # sRGB transfer function when `srgb`, else linear. A grey image keeps the green channel.
 fn xyb_to_rgb(img List[List[float]], n int, maxv int, srgb bool) List[Chan]
-    bias := 0.0037930732552754493
-    cb := bias.cbrt()
-    m := [
-        11.031566901960783,
-        -9.866943921568629,
-        -0.16462299647058826,
-        -3.254147380392157,
-        4.418770392156863,
-        -0.16462299647058826,
-        -3.6588512862745097,
-        2.7129230470588235,
-        1.9459282392156863,
+    enc := encoder(maxv, srgb)
+    # Runs of 32768 samples on all cores, joined in order.
+    parts := [
+        xyb_run(img, enc, k * 32768, (k * 32768 + 32768).min(n)) par
+        for k in 0..cdiv(n, 32768)
     ]
     mut out := List[Chan]()
-    mut c := 0
-    while c < 3
-        out.push(Chan(w: 0, h: 0, hs: 0, vs: 0, d: zeros(n)))
-        c += 1
-    mut i := 0
-    while i < n
-        xv := img[0][i]
-        yv := img[1][i]
+    for c in 0..3
+        mut d := List[int]()
+        d.reserve(n)
+        for part in parts
+            d.extend(part[c])
+        out.push(Chan(w: 0, h: 0, hs: 0, vs: 0, d: d))
+    out
+
+fn xyb_run(img List[List[float]], enc Encoder, i0 int, i1 int) List[List[int]]
+    bias := 0.0037930732552754493
+    cb := bias.cbrt()
+    m00 := 11.031566901960783
+    m01 := -9.866943921568629
+    m02 := -0.16462299647058826
+    m10 := -3.254147380392157
+    m11 := 4.418770392156863
+    m12 := -0.16462299647058826
+    m20 := -3.6588512862745097
+    m21 := 2.7129230470588235
+    m22 := 1.9459282392156863
+    mut r := List[int]()
+    mut g := List[int]()
+    mut bl := List[int]()
+    r.reserve(i1 - i0)
+    g.reserve(i1 - i0)
+    bl.reserve(i1 - i0)
+    xs := img[0]
+    ys := img[1]
+    bs := img[2]
+    mut i := i0
+    while i < i1
+        xv := xs[i]
+        yv := ys[i]
         l0 := yv + xv + cb
         m0 := yv - xv + cb
-        s0 := img[2][i] + cb
-        lms := [l0 * l0 * l0 - bias, m0 * m0 * m0 - bias, s0 * s0 * s0 - bias]
-        c = 0
-        while c < 3
-            mut v := m[c * 3] * lms[0] + m[c * 3 + 1] * lms[1] + m[c * 3 + 2] * lms[2]
-            v = v.max(0.0).min(1.0)
-            e := if not srgb then v else if v
-                <= 0.0031308 then 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
-            out[c].d[i] = (e * maxv.to_float() + 0.5).floor().to_int().max(0).min(maxv)
-            c += 1
+        s0 := bs[i] + cb
+        l := l0 * l0 * l0 - bias
+        mm := m0 * m0 * m0 - bias
+        sv := s0 * s0 * s0 - bias
+        r.push(enc.code(m00 * l + m01 * mm + m02 * sv))
+        g.push(enc.code(m10 * l + m11 * mm + m12 * sv))
+        bl.push(enc.code(m20 * l + m21 * mm + m22 * sv))
         i += 1
-    out
+    [r, g, bl]
+
+# Linear light in [0, 1] to output codes, the same codes as rounding the sRGB curve
+# (or the identity) per sample: `start[j]` is the code at the start of bin j of
+# `bins` equal bins, and `thr[k]` is the least linear value whose code is k.
+struct Encoder
+    maxv int
+    srgb bool
+    bins int
+    start List[int]
+    thr List[float]
+
+fn srgb_encode(v float) float
+    if v <= 0.0031308 then 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
+
+fn srgb_decode(e float) float
+    if e <= 0.04045 then e / 12.92 else ((e + 0.055) / 1.055).pow(2.4)
+
+fn round_code(e float, maxv int) int
+    (e * maxv.to_float() + 0.5).floor().to_int().max(0).min(maxv)
+
+fn encoder(maxv int, srgb bool) Encoder
+    # Bins narrow enough that a bin holds at most a step or two of codes.
+    bins := ((maxv + 1) * 16).max(4096).min(1 << 20)
+    mut thr := [0.0]
+    mut k := 1
+    while k <= maxv
+        e := (k.to_float() - 0.5) / maxv.to_float()
+        mut t := if srgb then srgb_decode(e) else e
+        # Nudge the threshold onto the exact boundary of the per-sample rounding.
+        mut step := 0
+        while step < 4 and round_code(if srgb then srgb_encode(t) else t, maxv) < k
+            t = t + t * 1e-15 + 1e-300
+            step += 1
+        thr.push(t)
+        k += 1
+    mut start := List[int]()
+    mut j := 0
+    mut c := 0
+    while j < bins
+        lo := j.to_float() / bins.to_float()
+        while c < maxv and thr[c + 1] <= lo
+            c += 1
+        start.push(c)
+        j += 1
+    Encoder(maxv: maxv, srgb: srgb, bins: bins, start: start, thr: thr)
+
+fn Encoder.code(self, v float) int
+    if not (v > 0.0)
+        return 0
+    if v >= 1.0
+        return self.maxv
+    mut c := self.start[(v * self.bins.to_float()).to_int()]
+    while c < self.maxv and self.thr[c + 1] <= v
+        c += 1
+    c
 
 # The block context map (I.2.7): thresholds on the LF and quant fields, and a map
 # from (channel, order, thresholds) to one of at most 16 contexts.
@@ -3787,7 +4002,6 @@ struct Vd
     cflx List[int]
     cfly List[int]
     vb List[int]
-    coef List[List[int]]
     nz List[List[int]]
 
 # The section of index `k` (F.3): the shared stream when the frame has one section.
@@ -3885,7 +4099,6 @@ fn decode_vardct(
         cflx: zeros(cdiv(bw, 8) * cdiv(bh, 8)),
         cfly: zeros(cdiv(bw, 8) * cdiv(bh, 8)),
         vb: List[int](),
-        coef: List[List[int]](),
         nz: [zeros(bw * bh), zeros(bw * bh), zeros(bw * bh)],
     )
     mut i := 0
@@ -4025,38 +4238,32 @@ fn decode_vardct(
         return bad(JxlKind.Truncated, "the data ends inside the HF global section")
     if single
         s = sh
-    # HF groups (I.2.8), pass by pass.
+    # HF groups (I.2.8). The frame has one pass here (more are Unsupported above).
     gdb := gd / 8
-    p = 0
-    while p < f.npasses
-        shift := if p < f.shifts.len() then f.shifts[p] else 0
+    for st in v.strat
+        if st >= 0
+            _ := tab.natural(tab.ord[st])
+    tb := tab
+    mut hf := List[HfOut]()
+    if single or estop < ech.len()
+        # One stream, or extra channels after each group's HF data: in order.
         mut g := 0
         while g < ng
             if single
                 b = s
-            mut s3 := section(b, toc, 2 + nlg + p * ng + g, single)
+            mut s3 := section(b, toc, 2 + nlg + g, single)
             gx := (g % ngx) * gdb
             gy := (g / ngx) * gdb
-            decode_hf_group(
-                mut s3,
-                mut v,
-                mut tab,
-                codes[p],
-                perms[p],
-                nhist,
-                bctx,
-                gx,
-                gy,
-                gdb.min(bw - gx),
-                gdb.min(bh - gy),
-                shift,
-            )?
+            gw := gdb.min(bw - gx)
+            gh := gdb.min(bh - gy)
+            co := decode_hf_group(mut s3, v, tb, codes[0], perms[0], nhist, bctx, gx, gy, gw, gh)?
+            hf.push(HfOut(ok: true, kind: JxlKind.BadStream, why: "", coef: co))
             if estop < ech.len()
                 decode_group(
                     mut s3,
                     mut ech,
                     estop,
-                    1 + 3 * nlg + 17 + p * ng + g,
+                    1 + 3 * nlg + 17 + g,
                     has_gt,
                     gtree,
                     gcode,
@@ -4064,15 +4271,29 @@ fn decode_vardct(
                     g % ngx,
                     g / ngx,
                     gd,
-                    pass_shift_min(f, p),
-                    pass_shift_max(f, p),
+                    pass_shift_min(f, 0),
+                    pass_shift_max(f, 0),
                     logtab,
                 )?
             if single
                 s = s3
             g += 1
-        p += 1
-    img := reconstruct(mut v, mut tab, f, gs, cf, base_x, base_b, fw, fh)
+    else
+        # Each group has its own section: all groups at once.
+        hc := codes[0]
+        hp := perms[0]
+        hf = [hf_task(b, toc, v, tb, hc, hp, nhist, bctx, nlg, ngx, gdb, g) par for g in 0..ng]
+        for o in hf
+            if not o.ok
+                return bad(o.kind, o.why)
+    # A varblock's coefficients are hf[group].coef[3 * k + c], k its index in the group.
+    mut g := 0
+    while g < ng
+        gx := (g % ngx) * gdb
+        gy := (g / ngx) * gdb
+        number_blocks(mut v, gx, gy, gdb.min(bw - gx), gdb.min(bh - gy))
+        g += 1
+    img := reconstruct(v, mut tab, hf, ngx, gdb, f, gs, cf, base_x, base_b, fw, fh)
     mut out := img
     if f.gab
         out = gaborish(out, fw, fh)
@@ -4240,22 +4461,62 @@ fn place_blocks(
                         i += 1
                     j += 1
                 v.strat[at] = st
-                v.vb[at] = v.coef.len() / 3
-                n := cx * cy * 64
-                v.coef.push(zeros(n))
-                v.coef.push(zeros(n))
-                v.coef.push(zeros(n))
             x += 1
         y += 1
     if num != nb
         return bad(JxlKind.BadStream, "{nb - num} varblocks left over in an LF group")
 
+# One HF group decoded on its own (for the parallel loop in decode_vardct): its
+# coefficients, or why it failed.
+struct HfOut
+    ok bool
+    kind JxlKind
+    why str
+    coef List[List[int]]
+
+fn hf_task(
+    b Br,
+    toc Toc,
+    v Vd,
+    tab VdTab,
+    code Code,
+    perms List[List[int]],
+    nhist int,
+    bctx BlockCtx,
+    nlg int,
+    ngx int,
+    gdb int,
+    g int,
+) HfOut
+    mut s3 := section(b, toc, 2 + nlg + g, false)
+    gx := (g % ngx) * gdb
+    gy := (g / ngx) * gdb
+    gw := gdb.min(v.bw - gx)
+    gh := gdb.min(v.bh - gy)
+    co := decode_hf_group(mut s3, v, tab, code, perms, nhist, bctx, gx, gy, gw, gh) else err
+        return HfOut(ok: false, kind: err.kind, why: err.why, coef: List[List[int]]())
+    HfOut(ok: true, kind: JxlKind.BadStream, why: "", coef: co)
+
+# Numbers the varblocks of an HF group in scan order (their slots in HfOut.coef).
+fn number_blocks(mut v Vd, gx int, gy int, gw int, gh int)
+    mut j := 0
+    mut y := 0
+    while y < gh
+        mut x := 0
+        while x < gw
+            at := (gy + y) * v.bw + gx + x
+            if v.strat[at] >= 0
+                v.vb[at] = j
+                j += 1
+            x += 1
+        y += 1
+
 # One HF group (I.2.8): per varblock and channel (Y, X, B), the count of nonzero
 # coefficients, then the coefficients in the pass's order until that many are read.
 fn decode_hf_group(
     mut b Br,
-    mut v Vd,
-    mut tab VdTab,
+    v Vd,
+    tab VdTab,
     code Code,
     perms List[List[int]],
     nhist int,
@@ -4264,8 +4525,8 @@ fn decode_hf_group(
     by0 int,
     gw int,
     gh int,
-    shift int,
-) ! JxlError
+) List[List[int]] ! JxlError
+    mut coef := List[List[int]]()
     hsel := if nhist > 1 then b.u(ceil_log2(nhist)) else 0
     if hsel >= nhist
         return bad(JxlKind.BadStream, "histogram set {hsel} of {nhist}")
@@ -4290,7 +4551,11 @@ fn decode_hf_group(
                 ncov := cx * cy
                 lcov := floor_log2(ncov)
                 size := ncov * 64
-                nat := tab.natural(ordi)
+                nat := tab.orders[ordi]
+                base := coef.len()
+                coef.push(zeros(size))
+                coef.push(zeros(size))
+                coef.push(zeros(size))
                 mut qi := 0
                 while qi < bctx.qf_thr.len() and q > bctx.qf_thr[qi]
                     qi += 1
@@ -4330,14 +4595,14 @@ fn decode_hf_group(
                     mut prev := if nzero > size / 16 then 0 else 1
                     mut left := nzero
                     mut k := ncov
-                    vbi := v.vb[at] * 3 + c
+                    vbi := base + c
                     while left > 0 and k < size
                         ctx := zoff
                             + (tab.nz_ctx[(left + ncov - 1) >> lcov] + tab.freq_ctx[k >> lcov]) * 2
                             + prev
                         u := r.read(ctx)?
                         pos := if perm.len() > 0 then nat[perm[k]] else nat[k]
-                        v.coef[vbi][pos] = v.coef[vbi][pos] + (unpack_signed(u) << shift)
+                        coef[vbi][pos] = unpack_signed(u)
                         prev = if u != 0 then 1 else 0
                         if u != 0
                             left -= 1
@@ -4353,6 +4618,7 @@ fn decode_hf_group(
     b = r.b
     if b.over
         return bad(JxlKind.Truncated, "the data ends inside an HF group")
+    coef
 
 fn resample_scale(n int, k int) float
     if k == 0
@@ -4363,8 +4629,11 @@ fn resample_scale(n int, k int) float
 # Dequantization, chroma from luma and the inverse transforms (I.2.9, I.2.4):
 # the XYB planes of the frame, cropped to `fw` x `fh`.
 fn reconstruct(
-    mut v Vd,
+    v Vd,
     mut tab VdTab,
+    hf List[HfOut],
+    ngx int,
+    gdb int,
     f FrameHdr,
     gs int,
     cf int,
@@ -4373,15 +4642,96 @@ fn reconstruct(
     fw int,
     fh int,
 ) List[List[float]]
+    # Make every table the blocks need first, so the bands read `tab` only.
+    mut n := 1
+    while n <= 256
+        _ := tab.dct(n)
+        n *= 2
+    # A band may end below block row r unless a varblock spans rows r and r + 1.
+    mut joined := List[bool]()
+    for _ in 0..v.bh
+        joined.push(false)
+    mut by := 0
+    while by < v.bh
+        mut bx := 0
+        while bx < v.bw
+            st := v.strat[by * v.bw + bx]
+            if st >= 0
+                t := tab.tab[st]
+                _ := tab.dequant(t, 0)
+                _ := tab.dequant(t, 1)
+                _ := tab.dequant(t, 2)
+                mut r := by
+                while r < by + tab.cy[st] - 1
+                    joined[r] = true
+                    r += 1
+            bx += 1
+        by += 1
+    mut starts := List[int]()
+    by = 0
+    while by < v.bh
+        starts.push(by)
+        by += 2
+        while by < v.bh and joined[by - 1]
+            by += 1
+    starts.push(v.bh)
+    tb := tab
+    bands := [
+        recon_band(
+            v,
+            tb,
+            hf,
+            ngx,
+            gdb,
+            f,
+            gs,
+            cf,
+            base_x,
+            base_b,
+            fw,
+            fh,
+            starts[k],
+            starts[k + 1],
+        ) par
+        for k in 0..starts.len() - 1
+    ]
+    mut out := List[List[float]]()
+    for c in 0..3
+        mut o := List[float]()
+        o.reserve(fw * fh)
+        for band in bands
+            o.extend(band[c])
+        out.push(o)
+    out
+
+# Block rows r0 .. r1 of the image (I.2.4): each varblock dequantized, its chroma
+# from luma added, its LF corner set, and transformed; cropped to `fw` x `fh`.
+fn recon_band(
+    v Vd,
+    tab VdTab,
+    hf List[HfOut],
+    ngx int,
+    gdb int,
+    f FrameHdr,
+    gs int,
+    cf int,
+    base_x float,
+    base_b float,
+    fw int,
+    fh int,
+    r0 int,
+    r1 int,
+) List[List[float]]
     xqm := 1.25.pow((2 - f.xqm).to_float())
     bqm := 1.25.pow((2 - f.bqm).to_float())
     pw := v.bw * 8
-    mut out := [zerosf(pw * v.bh * 8), zerosf(pw * v.bh * 8), zerosf(pw * v.bh * 8)]
+    nr := (r1 - r0) * 8
+    mut out := [zerosf(pw * nr), zerosf(pw * nr), zerosf(pw * nr)]
     inv_gs := 65536.0 / gs.to_float()
     biases := [1.0 - 0.05465007330715401, 1.0 - 0.07005449891748593, 1.0 - 0.049935103337343655]
     cbw := cdiv(v.bw, 8)
-    mut by := 0
-    while by < v.bh
+    mut by := r0
+    while by < r1
         mut bx := 0
         while bx < v.bw
             at := by * v.bw + bx
@@ -4394,46 +4744,37 @@ fn reconstruct(
                 q := v.qf[at]
                 rows := cx.min(cy) * 8
                 cols := cx.max(cy) * 8
-                n := rows * cols
-                mut deq := List[List[float]]()
-                mut c := 0
-                while c < 3
-                    mul := inv_gs
-                        / q.to_float()
-                        * (if c == 0 then xqm else if c == 2 then bqm else 1.0)
-                    w := tab.dequant(t, c)
-                    qc := v.coef[v.vb[at] * 3 + c]
-                    mut d := List[float]()
-                    d.reserve(n)
-                    mut i := 0
-                    while i < n
-                        qv := qc[i]
-                        dv := if qv
-                            == 0 then 0.0 else if qv
-                            == 1 then biases[c] else if qv
-                            == -1 then -biases[c] else qv.to_float() - 0.145 / qv.to_float()
-                        d.push(dv * mul * w[i])
-                        i += 1
-                    deq.push(d)
-                    c += 1
                 ci := (by / 8) * cbw + bx / 8
                 xr := base_x + v.cflx[ci].to_float() / cf.to_float()
                 brr := base_b + v.cfly[ci].to_float() / cf.to_float()
-                mut i := 0
-                while i < n
-                    deq[0][i] = deq[0][i] + xr * deq[1][i]
-                    deq[2][i] = deq[2][i] + brr * deq[1][i]
-                    i += 1
-                c = 0
+                vb := v.vb[at]
+                mul1 := inv_gs / q.to_float()
+                gc := hf[(by / gdb) * ngx + bx / gdb].coef
+                d1 := dequant_chan(
+                    gc[vb * 3 + 1],
+                    tab.weights[t * 3 + 1],
+                    mul1,
+                    biases[1],
+                    0.0,
+                    List[float](),
+                )
+                mut c := 0
                 while c < 3
-                    mut d := deq[c]
+                    mut d := if c == 1 then d1 else dequant_chan(
+                        gc[vb * 3 + c],
+                        tab.weights[t * 3 + c],
+                        mul1 * (if c == 0 then xqm else bqm),
+                        biases[c],
+                        if c == 0 then xr else brr,
+                        d1,
+                    )
                     if cx == 1 and cy == 1
                         d[0] = v.lf[c][at]
                     else
-                        set_llf(mut d, mut tab, v.lf[c], v.bw, bx, by, cx, cy, cols)
+                        set_llf(mut d, tab, v.lf[c], v.bw, bx, by, cx, cy, cols)
                     pix := if kind
-                        != 0 then inverse_small(mut tab, kind, st - 14, d) else if cy > cx then idct2(mut tab, d, rows, cols, false, true) else idct2(
-                            mut tab,
+                        != 0 then inverse_small(tab, kind, st - 14, d) else if cy > cx then idct2(tab, d, rows, cols, false, true) else idct2(
+                            tab,
                             d,
                             rows,
                             cols,
@@ -4444,7 +4785,7 @@ fn reconstruct(
                     mut yy := 0
                     while yy < cy * 8
                         mut xx := 0
-                        row := (by * 8 + yy) * pw + bx * 8
+                        row := ((by - r0) * 8 + yy) * pw + bx * 8
                         while xx < pcols
                             out[c][row + xx] = pix[yy * pcols + xx]
                             xx += 1
@@ -4453,11 +4794,12 @@ fn reconstruct(
             bx += 1
         by += 1
     mut crop := List[List[float]]()
+    ylim := (fh - r0 * 8).min(nr)
     for o in out
         mut a := List[float]()
-        a.reserve(fw * fh)
+        a.reserve(fw * ylim.max(0))
         mut y := 0
-        while y < fh
+        while y < ylim
             mut x := 0
             while x < fw
                 a.push(o[y * pw + x])
@@ -4466,11 +4808,41 @@ fn reconstruct(
         crop.push(a)
     crop
 
+# Dequantized coefficients of one channel of a varblock (I.2.4): the quantization
+# bias for small values, times `mul` and the weights; X and B add `k` times the Y
+# coefficients `y` (chroma from luma) when `y` is not empty.
+fn dequant_chan(
+    qc List[int],
+    w List[float],
+    mul float,
+    bias float,
+    k float,
+    y List[float],
+) List[float]
+    n := qc.len()
+    cfl := y.len() == n
+    mut d := List[float]()
+    d.reserve(n)
+    mut i := 0
+    while i < n
+        qv := qc[i]
+        mut dv := 0.0
+        if qv != 0
+            dv = if qv
+                == 1 then bias else if qv
+                == -1 then -bias else qv.to_float() - 0.145 / qv.to_float()
+            dv = dv * mul * w[i]
+        if cfl
+            dv += k * y[i]
+        d.push(dv)
+        i += 1
+    d
+
 # The lowest frequencies of a varblock from its LF samples (I.2.9): their DCT,
 # rescaled to the block's size.
 fn set_llf(
     mut d List[float],
-    mut tab VdTab,
+    tab VdTab,
     lf List[float],
     bw int,
     bx int,
@@ -4479,8 +4851,8 @@ fn set_llf(
     cy int,
     cols int,
 )
-    bcy := tab.dct(cy)
-    bcx := tab.dct(cx)
+    bcy := tab.basis[floor_log2(cy)]
+    bcx := tab.basis[floor_log2(cx)]
     mut ky := 0
     while ky < cy
         mut kx := 0
@@ -4647,25 +5019,60 @@ fn to_rgba(dc Decoded, m Meta) List[int] ! JxlError
             amax = (1 << m.extras[k].depth.bits) - 1
         k -= 1
     n := dc.w * dc.h
-    mut px := zeros(n * 4)
     r := dc.chans[0].d
     g := if grey then r else dc.chans[1].d
     bl := if grey then r else dc.chans[2].d
-    mut i := 0
-    while i < n
-        px[i * 4] = sample8(r[i], maxv)
-        px[i * 4 + 1] = sample8(g[i], maxv)
-        px[i * 4 + 2] = sample8(bl[i], maxv)
-        px[i * 4 + 3] = if ai >= 0 then sample8(dc.chans[ai].d[i], amax) else 255
+    al := if ai >= 0 then dc.chans[ai].d else r
+    # Runs of 32768 pixels on all cores, joined in order.
+    parts := [
+        rgba_run(r, g, bl, al, ai >= 0, maxv, amax, k * 32768, (k * 32768 + 32768).min(n)) par
+        for k in 0..cdiv(n, 32768)
+    ]
+    mut px := List[int]()
+    px.reserve(n * 4)
+    for part in parts
+        px.extend(part)
+    px
+
+fn rgba_run(
+    r List[int],
+    g List[int],
+    bl List[int],
+    al List[int],
+    alpha bool,
+    maxv int,
+    amax int,
+    i0 int,
+    i1 int,
+) List[int]
+    mut px := List[int]()
+    px.reserve((i1 - i0) * 4)
+    mut i := i0
+    while i < i1
+        px.push(sample8(r[i], maxv))
+        px.push(sample8(g[i], maxv))
+        px.push(sample8(bl[i], maxv))
+        px.push(if alpha then sample8(al[i], amax) else 255)
         i += 1
     px
 
 fn rgba_image(w int, h int, px List[int]) image.Image
+    n := px.len()
+    parts := [u8_run(px, k * 131072, (k * 131072 + 131072).min(n)) par for k in 0..cdiv(n, 131072)]
     mut out := List[u8]()
-    out.reserve(px.len())
-    for v in px
-        out.push(v.to_u8())
+    out.reserve(n)
+    for part in parts
+        out.extend(part)
     image.Image(width: w, height: h, pixels: bytes.from_list(out))
+
+fn u8_run(px List[int], i0 int, i1 int) List[u8]
+    mut out := List[u8]()
+    out.reserve(i1 - i0)
+    mut i := i0
+    while i < i1
+        out.push(px[i].to_u8())
+        i += 1
+    out
 
 # Places a frame on the canvas (F.2 blending): replace, or alpha blend when the frame
 # says so and has alpha.
@@ -4722,7 +5129,7 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         pf := read_frame_header(mut b, m, m.preview_size.w, m.preview_size.h)
         _ := decode_frame(mut b, pf, m, logtab, List[List[List[float]]]())?
     mut frames := List[Frame]()
-    mut canvas := zeros(cw * chh * 4)
+    mut canvas := List[int]()
     mut refs := List[List[int]]()
     mut xrefs := List[List[List[float]]]()
     mut k := 0

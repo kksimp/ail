@@ -36,6 +36,11 @@ patches, splines, noise and the XYB colour space.
   filter's distance scale, its passes for 2 iterations, the default of 2 iterations, chroma from luma before LF
   smoothing), never by reading libjxl. DCT4X4 blocks (rare in libjxl's output) follow the transposed layout the AFV
   corner's 4x4 DCT was shown to use; no test file contains one.
+- **Speed (2026-12-07).** The pixel stages (reconstruction, Gaborish, the edge-preserving filter, XYB to RGB, RGBA
+  packing) and the HF groups, when each has its own section, run on all cores with `par`; the rest is in order. XYB to
+  sRGB maps linear values to codes through a table of thresholds instead of a `pow` per sample, with the same codes. A
+  1600x1200 lossy photo decodes in about 0.45 s on 4 cores (1.25 s before); libjxl takes 0.03 s on 4 cores, 0.09 s on
+  one.
 - **Output.** RGBA at 8 bits like the other decoders; deeper samples are rounded half up. The ICC profile is read and
   not applied, as `png.decode` leaves `iCCP` alone.
 
