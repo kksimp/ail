@@ -57,7 +57,7 @@ every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl w
 grey with alpha, 16-bit, palettes, several groups, a container file, an animation and text with patches. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
-parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, a
+parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ or an unknown transfer, a
 custom opsin matrix on an XYB image, patches on an upsampled frame, patches on integer samples (lossless
 frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame, blend modes other than
@@ -71,7 +71,10 @@ with the default tables, chroma from luma, Gaborish, the edge-preserving filter 
 patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. The linear sRGB this
 gives is converted to the image's colour encoding: its primaries (sRGB, Display P3, Rec.2020 or custom) and white point
 (D65, DCI, E or custom) through XYZ with a Bradford adaptation from D65, then its transfer (sRGB, linear, BT.709,
-DCI gamma 2.6 or the header's gamma). A progressive frame's HF passes each add their coefficients shifted left by the
+DCI gamma 2.6, the header's gamma, or HLG). For HLG the linear light, 1.0 being 255 nits, is scaled by
+255 / the intensity target and taken through the BT.2100 inverse OOTF, `E = F * Y^((1 - g) / g)` with `Y` the
+luminance of the image's primaries and `g = 1.2 * 1.111^log2(target / 1000)`; a pixel with `Y <= 0` gives 0 when
+`g > 1`, else `F`, as libjxl's decoder gives it. A progressive frame's HF passes each add their coefficients shifted left by the
 pass's shift. An LF frame (level 1 to 3, decoded at 1/8, 1/64 or 1/512 of the size, VarDCT or modular) is not shown;
 its XYB samples, B taken relative to Y, are the LF of the next frame that names it, whose LF groups then carry no LF
 coefficients. Custom dequant matrices in mode 6 give per channel distance bands (the first times 64) weighted as the

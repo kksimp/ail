@@ -346,6 +346,8 @@ struct Meta
     pxy List[float]
     gamma float
     custom_opsin bool
+    # The tone mapping's intensity target: the nits of linear 1.0 (255 by default).
+    itarget float
 
 fn read_meta(mut b Br) Meta
     mut m := Meta(
@@ -371,6 +373,7 @@ fn read_meta(mut b Br) Meta
         pxy: [],
         gamma: 0.0,
         custom_opsin: false,
+        itarget: 255.0,
     )
     if not b.flag()
         extra := b.flag()
@@ -428,7 +431,8 @@ fn read_meta(mut b Br) Meta
                 _ := b.enm()
         if extra
             if not b.flag()
-                b.skip(16 * 3 + 1)
+                m.itarget = b.f16()
+                b.skip(16 * 2 + 1)
                 m.plain = false
         b.extensions()
     if not b.flag()
@@ -4324,9 +4328,10 @@ fn xyb_to_rgb(img List[List[float]], n int, maxv int, m Meta) List[Chan]
     # decoder with no colour management (std.jxl.8).
     enc := if m.icc then encoder(maxv, 8, m.gamma) else encoder(maxv, m.tf, m.gamma)
     mat := if m.icc then List[float]() else srgb_to(m)
+    hlg := hlg_ootf(m)
     # Runs of 32768 samples on all cores, joined in order.
     parts := [
-        xyb_run(img, enc, mat, k * 32768, (k * 32768 + 32768).min(n)) par
+        xyb_run(img, enc, mat, hlg, k * 32768, (k * 32768 + 32768).min(n)) par
         for k in 0..cdiv(n, 32768)
     ]
     mut out := List[Chan]()
@@ -4338,7 +4343,14 @@ fn xyb_to_rgb(img List[List[float]], n int, maxv int, m Meta) List[Chan]
         out.push(Chan(w: 0, h: 0, hs: 0, vs: 0, d: d))
     out
 
-fn xyb_run(img List[List[float]], enc Encoder, mat List[float], i0 int, i1 int) List[List[int]]
+fn xyb_run(
+    img List[List[float]],
+    enc Encoder,
+    mat List[float],
+    hlg List[float],
+    i0 int,
+    i1 int,
+) List[List[int]]
     bias := 0.0037930732552754493
     cb := bias.cbrt()
     m00 := 11.031566901960783
@@ -4372,16 +4384,47 @@ fn xyb_run(img List[List[float]], enc Encoder, mat List[float], i0 int, i1 int) 
         lr := m00 * l + m01 * mm + m02 * sv
         lg := m10 * l + m11 * mm + m12 * sv
         lb := m20 * l + m21 * mm + m22 * sv
-        if mat.len() == 0
+        if mat.len() == 0 and hlg.len() == 0
             r.push(enc.code(lr))
             g.push(enc.code(lg))
             bl.push(enc.code(lb))
         else
-            r.push(enc.code(mat[0] * lr + mat[1] * lg + mat[2] * lb))
-            g.push(enc.code(mat[3] * lr + mat[4] * lg + mat[5] * lb))
-            bl.push(enc.code(mat[6] * lr + mat[7] * lg + mat[8] * lb))
+            c := to_display(mat, hlg, lr, lg, lb)
+            r.push(enc.code(c[0]))
+            g.push(enc.code(c[1]))
+            bl.push(enc.code(c[2]))
         i += 1
     [r, g, bl]
+
+# Linear sRGB to the image's linear RGB (`mat`, empty for sRGB) and, for HLG, through
+# the inverse HLG OOTF (`hlg` from hlg_ootf, empty otherwise).
+fn to_display(mat List[float], hlg List[float], lr float, lg float, lb float) List[float]
+    mut r := lr
+    mut g := lg
+    mut b := lb
+    if mat.len() != 0
+        r = mat[0] * lr + mat[1] * lg + mat[2] * lb
+        g = mat[3] * lr + mat[4] * lg + mat[5] * lb
+        b = mat[6] * lr + mat[7] * lg + mat[8] * lb
+    if hlg.len() != 0
+        s := hlg[3]
+        y := s * (hlg[0] * r + hlg[1] * g + hlg[2] * b)
+        k := if y > 0.0 then s * y.pow(hlg[4]) elif hlg[4] >= 0.0 then s else 0.0
+        r = r * k
+        g = g * k
+        b = b * k
+    [r, g, b]
+
+# For an HLG image (transfer 18, std.jxl.8): the luminance of the image's primaries, the
+# scale of linear 1.0 (255 nits, as libjxl) to a display whose peak is the intensity
+# target, and the exponent (1 - gamma) / gamma of the BT.2100 inverse OOTF with the
+# extended gamma for that peak. Empty for other images.
+fn hlg_ootf(m Meta) List[float]
+    if m.icc or m.tf != 18
+        return []
+    lum := rgb_xyz(prims(m), white(m))
+    gm := 1.2 * 1.111.pow((m.itarget / 1000.0).log2())
+    [lum[3], lum[4], lum[5], 255.0 / m.itarget, (1.0 - gm) / gm]
 
 # Whether a frame is the whole image as is: the last frame, shown on the full canvas
 # with nothing under it, 8-bit RGB with no extra channels, in a still image. Its RGBA
@@ -4399,8 +4442,9 @@ fn whole_rgba8(f FrameHdr, m Meta) bool
 fn xyb_to_rgba8(img List[List[float]], n int, m Meta) List[u8]
     enc := if m.icc then encoder(255, 8, m.gamma) else encoder(255, m.tf, m.gamma)
     mat := if m.icc then List[float]() else srgb_to(m)
+    hlg := hlg_ootf(m)
     parts := [
-        xyb_run8(img, enc, mat, k * 32768, (k * 32768 + 32768).min(n)) par
+        xyb_run8(img, enc, mat, hlg, k * 32768, (k * 32768 + 32768).min(n)) par
         for k in 0..cdiv(n, 32768)
     ]
     mut out := List[u8]()
@@ -4410,7 +4454,14 @@ fn xyb_to_rgba8(img List[List[float]], n int, m Meta) List[u8]
     out
 
 # xyb_run with each pixel written as R, G, B and 255.
-fn xyb_run8(img List[List[float]], enc Encoder, mat List[float], i0 int, i1 int) List[u8]
+fn xyb_run8(
+    img List[List[float]],
+    enc Encoder,
+    mat List[float],
+    hlg List[float],
+    i0 int,
+    i1 int,
+) List[u8]
     bias := 0.0037930732552754493
     cb := bias.cbrt()
     m00 := 11.031566901960783
@@ -4440,14 +4491,15 @@ fn xyb_run8(img List[List[float]], enc Encoder, mat List[float], i0 int, i1 int)
         lr := m00 * l + m01 * mm + m02 * sv
         lg := m10 * l + m11 * mm + m12 * sv
         lb := m20 * l + m21 * mm + m22 * sv
-        if mat.len() == 0
+        if mat.len() == 0 and hlg.len() == 0
             o.push(enc.code(lr).to_u8())
             o.push(enc.code(lg).to_u8())
             o.push(enc.code(lb).to_u8())
         else
-            o.push(enc.code(mat[0] * lr + mat[1] * lg + mat[2] * lb).to_u8())
-            o.push(enc.code(mat[3] * lr + mat[4] * lg + mat[5] * lb).to_u8())
-            o.push(enc.code(mat[6] * lr + mat[7] * lg + mat[8] * lb).to_u8())
+            c := to_display(mat, hlg, lr, lg, lb)
+            o.push(enc.code(c[0]).to_u8())
+            o.push(enc.code(c[1]).to_u8())
+            o.push(enc.code(c[2]).to_u8())
         o.push(255.to_u8())
         i += 1
     o
@@ -4490,7 +4542,7 @@ struct Encoder
     thr List[float]
 
 # The transfer functions of the colour encoding (E.4, std.jxl.8): 13 sRGB, 8 linear,
-# 1 BT.709, 17 DCI (gamma 2.6), -1 the header's gamma (encoded = linear ^ gamma).
+# 1 BT.709, 17 DCI (gamma 2.6), -1 the header's gamma (encoded = linear ^ gamma), 18 HLG.
 fn tf_encode(tf int, gamma float, v float) float
     if tf == 13
         return if v <= 0.0031308 then 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
@@ -4501,6 +4553,10 @@ fn tf_encode(tf int, gamma float, v float) float
         return v.pow(1.0 / 2.6)
     if tf == -1
         return v.pow(gamma)
+    if tf == 18
+        if v <= 1.0 / 12.0
+            return (3.0 * v).sqrt()
+        return 0.17883277 * (12.0 * v - 0.28466892).ln() + 0.55991073
     v
 
 fn tf_decode(tf int, gamma float, e float) float
@@ -4513,6 +4569,10 @@ fn tf_decode(tf int, gamma float, e float) float
         return e.pow(2.6)
     if tf == -1
         return e.pow(1.0 / gamma)
+    if tf == 18
+        if e <= 0.5
+            return e * e / 3.0
+        return (((e - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
     e
 
 fn round_code(e float, maxv int) int
@@ -4556,23 +4616,32 @@ fn srgb_to(m Meta) List[float]
     if m.pr == 1 and m.wp == 1
         return []
     d65 := [0.3127, 0.329]
-    wxy := if m.wp == 1 then d65 else if m.wp == 10 then [
-        1.0 / 3.0,
-        1.0 / 3.0,
-    ] else if m.wp == 11 then [0.314, 0.351] else m.wxy
     srgb := [0.64, 0.33, 0.3, 0.6, 0.15, 0.06]
-    pxy := if m.pr == 1 then srgb else if m.pr == 9 then [
-        0.708,
-        0.292,
-        0.17,
-        0.797,
-        0.131,
-        0.046,
-    ] else if m.pr == 11 then [0.68, 0.32, 0.265, 0.69, 0.15, 0.06] else m.pxy
+    wxy := white(m)
+    pxy := prims(m)
     to_xyz := rgb_xyz(srgb, d65)
     adapt := bradford(d65, wxy)
     from_xyz := inv3(rgb_xyz(pxy, wxy))
     mul3(from_xyz, mul3(adapt, to_xyz))
+
+# The image's white point and primaries as x, y pairs.
+fn white(m Meta) List[float]
+    if m.wp == 1
+        return [0.3127, 0.329]
+    if m.wp == 10
+        return [1.0 / 3.0, 1.0 / 3.0]
+    if m.wp == 11
+        return [0.314, 0.351]
+    m.wxy
+
+fn prims(m Meta) List[float]
+    if m.pr == 1
+        return [0.64, 0.33, 0.3, 0.6, 0.15, 0.06]
+    if m.pr == 9
+        return [0.708, 0.292, 0.17, 0.797, 0.131, 0.046]
+    if m.pr == 11
+        return [0.68, 0.32, 0.265, 0.69, 0.15, 0.06]
+    m.pxy
 
 fn xyz_of(x float, y float) List[float]
     [x / y, 1.0, (1.0 - x - y) / y]
@@ -4776,11 +4845,13 @@ fn decode_vardct(
         if m.custom_opsin
             return bad(JxlKind.Unsupported, "an XYB image with a custom opsin matrix")
         check_enums(m)?
-        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1].contains(m.tf))
+        if m.space > 1 or (not m.icc and not [13, 8, 1, 17, -1, 18].contains(m.tf))
             return bad(
                 JxlKind.Unsupported,
-                "an XYB image with transfer function {m.tf} (PQ, HLG and unknown are not handled)",
+                "an XYB image with transfer function {m.tf} (PQ and unknown are not handled)",
             )
+        if m.tf == 18 and not (m.itarget > 0.0 and m.itarget.is_finite())
+            return bad(JxlKind.BadStream, "an HLG image with intensity target {m.itarget}")
     mut tab := vd_tab()
     gd := 128 << f.gshift
     kh := [0, 1, 1, 0]

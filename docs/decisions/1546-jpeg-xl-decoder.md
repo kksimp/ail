@@ -35,10 +35,15 @@ patches, splines, noise and the XYB colour space.
   or transfer is converted to them (XYZ, Bradford adaptation, the transfer's own curve), as libjxl's decoder does by
   default, so the output is in the image's own colour space like the other decoders. An XYB image described by an ICC
   profile comes out in linear sRGB, which is what libjxl's decoder gives with no colour management (applying the
-  profile needs a colour management module). The HDR transfers stay `Unsupported`: PQ was tried, and libjxl's output
+  profile needs a colour management module). PQ stays `Unsupported`: it was tried, and libjxl's output
   fits linear 1.0 = 255 nits whatever the intensity target, but differs by up to 13 levels near black on saturated
   colours: there a channel is the small difference of large terms, and libjxl's 32-bit rounding, which PQ's steep
-  slope near black magnifies, decides the level. It is not yet matched.
+  slope near black magnifies, decides the level. It is not yet matched (rechecked 2026-12-07 against libjxl's float
+  output: up to 4 levels on 32-bit input, 13 on 8-bit). HLG decodes (2026-12-07): fitted against
+  libjxl's float output on files written at intensity targets 300 to 4000 nits, libjxl takes linear 1.0 as 255 nits,
+  scales it to the target as the display peak, and applies the BT.2100 inverse OOTF with the extended gamma
+  `1.2 * 1.111^log2(target / 1000)` before the HLG curve (within 1 level on 10 files, BT.2100, sRGB and P3
+  primaries). Rejected: the plain `1.2 + 0.42 log10` gamma (off by 2 levels on average at 300 and 4000 nits).
 - **Progressive (2026-12-07).** HF passes and LF frames decode. imagecodecs does not expose libjxl's progressive
   options, so `tools/jxl/libjxl_enc.py` calls libjxl's documented encoder API through ctypes to write those test files
   (`tools/jxl/progressive_fixtures.py`); the library stays the oracle. That an LF frame's B is taken relative to Y
