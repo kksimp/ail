@@ -1,0 +1,2654 @@
+## std.image.jxl (spec std.jxl.1-10, ADR 1546): JPEG XL (ISO/IEC 18181-1 codestream,
+## 18181-2 container). `jxl.info` reads the size, bit depth, channels and animation from
+## the image header; `jxl.decode` gives the picture as RGBA and `jxl.decode_animation`
+## every frame on its canvas. Modular (lossless) frames decode; VarDCT frames report
+## `Unsupported` for now.
+##
+##     i := jxl.info(fs.read_bytes("a.jxl")?)?
+##     print("{i.width}x{i.height} {i.depth}-bit alpha {i.alpha}")
+##     img := jxl.decode(fs.read_bytes("a.jxl")?)?
+
+use std.image
+
+## Why a JPEG XL file could not be read (std.jxl.3).
+pub error struct JxlError "jxl: {self.why}"
+    pub kind JxlKind
+    pub why str
+
+## The class of a failure (std.jxl.3).
+pub enum JxlKind
+    NotJxl
+    Truncated
+    BadStream
+    Unsupported
+
+## What the image header says (std.jxl.2). `depth` is the bits per colour sample;
+## `float` says the samples are floating point; `grey` is one colour channel;
+## `alpha` says an alpha extra channel is present; `animated` says the header
+## has an animation block; `lossy` is the XYB colour space (VarDCT or lossy modular);
+## `orientation` is 1 to 8 as in Exif.
+pub struct Info
+    pub width int
+    pub height int
+    pub depth int
+    pub float bool
+    pub grey bool
+    pub alpha bool
+    pub animated bool
+    pub lossy bool
+    pub orientation int
+
+## One frame of an animation (std.jxl.9): the canvas as it looks when the frame is
+## shown and how long it stays, in milliseconds.
+pub struct Frame
+    pub img image.Image
+    pub delay_ms int
+
+## A decoded JPEG XL file (std.jxl.9). `loops` is 0 for "forever"; a still image is
+## one frame.
+pub struct Animation
+    pub width int
+    pub height int
+    pub loops int
+    pub frames List[Frame]
+
+fn bad(k JxlKind, why str) JxlError
+    JxlError(kind: k, why: why)
+
+# ---------------------------------------------------------------- bit reader
+
+# Bits are read least significant first (18181-1 B.2). A read past `end` sets `over`
+# and gives zeros; callers check `over` at section ends.
+struct Br
+    data bytes
+    pos int
+    end int
+    over bool
+
+fn br_at(data bytes, byte_pos int, byte_end int) Br
+    Br(data: data, pos: byte_pos * 8, end: byte_end * 8, over: false)
+
+fn Br.u(mut self, n int) int
+    mut v := 0
+    mut got := 0
+    while got < n
+        p := self.pos
+        if p >= self.end
+            self.over = true
+            return v
+        sh := p & 7
+        avail := 8 - sh
+        need := n - got
+        take := if avail < need then avail else need
+        byte := self.data[p >> 3].to_int() >> sh
+        v = v | ((byte & ((1 << take) - 1)) << got)
+        got += take
+        self.pos = p + take
+    v
+
+fn Br.flag(mut self) bool
+    self.u(1) == 1
+
+fn Br.peek(self, n int) int
+    mut v := 0
+    mut i := 0
+    while i < n
+        p := self.pos + i
+        if p < self.end
+            v = v | (((self.data[p >> 3].to_int() >> (p & 7)) & 1) << i)
+        i += 1
+    v
+
+fn Br.skip(mut self, n int)
+    self.pos += n
+    if self.pos > self.end
+        self.over = true
+
+fn Br.pad(mut self)
+    self.pos = (self.pos + 7) & -8
+
+# U32(d0, d1, d2, d3): a 2-bit selector, then the chosen distribution. A distribution
+# is a constant (`bits` 0) or `bits` raw bits plus `off`.
+fn Br.u32(mut self, b0 int, o0 int, b1 int, o1 int, b2 int, o2 int, b3 int, o3 int) int
+    s := self.u(2)
+    if s == 0
+        return self.u(b0) + o0
+    if s == 1
+        return self.u(b1) + o1
+    if s == 2
+        return self.u(b2) + o2
+    self.u(b3) + o3
+
+fn Br.u64(mut self) int
+    s := self.u(2)
+    if s == 0
+        return 0
+    if s == 1
+        return 1 + self.u(4)
+    if s == 2
+        return 17 + self.u(8)
+    mut v := self.u(12)
+    mut shift := 12
+    while self.u(1) == 1
+        if shift >= 60
+            v = v | (self.u(4) << shift)
+            break
+        v = v | (self.u(8) << shift)
+        shift += 8
+    v
+
+fn Br.f16(mut self) float
+    b := self.u(16)
+    sign := if (b >> 15) == 1 then -1.0 else 1.0
+    e := (b >> 10) & 31
+    m := b & 1023
+    if e == 0
+        return sign * m.to_float() / 16777216.0
+    if e == 31
+        return sign * 65504.0
+    mut f := (1024 + m).to_float() / 1024.0
+    mut k := e - 15
+    while k > 0
+        f = f * 2.0
+        k -= 1
+    while k < 0
+        f = f / 2.0
+        k += 1
+    sign * f
+
+fn Br.enm(mut self) int
+    self.u32(0, 0, 0, 1, 4, 2, 6, 18)
+
+fn Br.u8v(mut self) int
+    if self.u(1) == 0
+        return 0
+    n := self.u(3)
+    (1 << n) + self.u(n)
+
+fn Br.extensions(mut self)
+    e := self.u64()
+    mut total := 0
+    mut i := 0
+    while i < 64
+        if ((e >> i) & 1) == 1
+            total += self.u64()
+        i += 1
+    if total > (1 << 40)
+        self.over = true
+        return
+    self.skip(total)
+
+fn unpack_signed(v int) int
+    if (v & 1) == 0
+        return v >> 1
+    -((v + 1) >> 1)
+
+fn cdiv(a int, b int) int
+    (a + b - 1) / b
+
+fn floor_log2(x int) int
+    if x < 1
+        return 0
+    63 - x.leading_zeros()
+
+fn ceil_log2(x int) int
+    if x <= 1
+        return 0
+    floor_log2(x - 1) + 1
+
+# ---------------------------------------------------------------- headers
+
+struct Size
+    w int
+    h int
+
+fn ratio_w(h int, ratio int) int
+    match ratio
+        1 => h
+        2 => h * 12 / 10
+        3 => h * 4 / 3
+        4 => h * 3 / 2
+        5 => h * 16 / 9
+        6 => h * 5 / 4
+        _ => h * 2
+
+fn read_size(mut b Br) Size
+    small := b.flag()
+    h := if small then (b.u(5) + 1) * 8 else b.u32(9, 1, 13, 1, 18, 1, 30, 1)
+    ratio := b.u(3)
+    if ratio != 0
+        return Size(w: ratio_w(h, ratio), h: h)
+    w := if small then (b.u(5) + 1) * 8 else b.u32(9, 1, 13, 1, 18, 1, 30, 1)
+    Size(w: w, h: h)
+
+fn read_preview_size(mut b Br) Size
+    div8 := b.flag()
+    h := if div8 then b.u32(0, 16, 0, 32, 5, 1, 9, 33) * 8 else b.u32(
+        6,
+        1,
+        8,
+        65,
+        10,
+        321,
+        12,
+        1345,
+    )
+    ratio := b.u(3)
+    if ratio != 0
+        return Size(w: ratio_w(h, ratio), h: h)
+    w := if div8 then b.u32(0, 16, 0, 32, 5, 1, 9, 33) * 8 else b.u32(
+        6,
+        1,
+        8,
+        65,
+        10,
+        321,
+        12,
+        1345,
+    )
+    Size(w: w, h: h)
+
+struct Depth
+    float bool
+    bits int
+    exp int
+
+fn read_depth(mut b Br) Depth
+    if b.flag()
+        bits := b.u32(0, 32, 0, 16, 0, 24, 6, 1)
+        exp := 1 + b.u(4)
+        return Depth(float: true, bits: bits, exp: exp)
+    Depth(float: false, bits: b.u32(0, 8, 0, 10, 0, 12, 6, 1), exp: 0)
+
+struct ExtraChan
+    kind int
+    depth Depth
+    shift int
+    assoc bool
+
+fn read_extra(mut b Br) ExtraChan
+    if b.flag()
+        return ExtraChan(
+            kind: 0,
+            depth: Depth(float: false, bits: 8, exp: 0),
+            shift: 0,
+            assoc: false,
+        )
+    kind := b.enm()
+    depth := read_depth(mut b)
+    shift := b.u32(0, 0, 0, 3, 0, 4, 3, 1)
+    n := b.u32(0, 0, 4, 0, 5, 16, 10, 48)
+    b.skip(n * 8)
+    mut assoc := false
+    if kind == 0
+        assoc = b.flag()
+    elif kind == 2
+        b.skip(64)
+    elif kind == 5
+        _ := b.u32(0, 1, 2, 0, 4, 3, 8, 19)
+    ExtraChan(kind: kind, depth: depth, shift: shift, assoc: assoc)
+
+fn skip_xy(mut b Br)
+    _ := b.u32(19, 0, 19, 524288, 20, 1048576, 21, 2097152)
+    _ := b.u32(19, 0, 19, 524288, 20, 1048576, 21, 2097152)
+
+struct Meta
+    orientation int
+    anim bool
+    tps_num int
+    tps_den int
+    loops int
+    timecodes bool
+    preview bool
+    preview_size Size
+    depth Depth
+    extras List[ExtraChan]
+    xyb bool
+    icc bool
+    space int
+    tf int
+
+fn read_meta(mut b Br) Meta
+    mut m := Meta(
+        orientation: 1,
+        anim: false,
+        tps_num: 0,
+        tps_den: 1,
+        loops: 0,
+        timecodes: false,
+        preview: false,
+        preview_size: Size(w: 0, h: 0),
+        depth: Depth(float: false, bits: 8, exp: 0),
+        extras: List[ExtraChan](),
+        xyb: true,
+        icc: false,
+        space: 0,
+        tf: 13,
+    )
+    if not b.flag()
+        extra := b.flag()
+        if extra
+            m.orientation = 1 + b.u(3)
+            if b.flag()
+                _ := read_size(mut b)
+            if b.flag()
+                m.preview = true
+                m.preview_size = read_preview_size(mut b)
+            if b.flag()
+                m.anim = true
+                m.tps_num = b.u32(0, 100, 0, 1000, 10, 1, 30, 1)
+                m.tps_den = b.u32(0, 1, 0, 1001, 8, 1, 10, 1)
+                m.loops = b.u32(0, 0, 3, 0, 16, 0, 32, 0)
+                m.timecodes = b.flag()
+        m.depth = read_depth(mut b)
+        _ := b.flag()
+        n := b.u32(0, 0, 0, 1, 4, 2, 12, 1)
+        if n > 256
+            b.over = true
+            return m
+        mut i := 0
+        while i < n
+            m.extras.push(read_extra(mut b))
+            i += 1
+        m.xyb = b.flag()
+        # colour encoding
+        if not b.flag()
+            m.icc = b.flag()
+            m.space = b.enm()
+            if not m.icc
+                if m.space != 2
+                    if b.enm() == 2
+                        skip_xy(mut b)
+                    if m.space != 1
+                        if b.enm() == 2
+                            skip_xy(mut b)
+                            skip_xy(mut b)
+                            skip_xy(mut b)
+                if b.flag()
+                    _ := b.u(24)
+                else
+                    m.tf = b.enm()
+                _ := b.enm()
+        if extra
+            if not b.flag()
+                b.skip(16 * 3 + 1)
+        b.extensions()
+    if not b.flag()
+        if m.xyb
+            if not b.flag()
+                b.skip(16 * 16)
+        cw := b.u(3)
+        if (cw & 1) != 0
+            b.skip(16 * 15)
+        if (cw & 2) != 0
+            b.skip(16 * 55)
+        if (cw & 4) != 0
+            b.skip(16 * 210)
+    m
+
+# ---------------------------------------------------------------- entropy coding (18181-1 C, std.jxl.6)
+
+# A decoded entropy code: the context map, one hybrid-integer config per cluster and,
+# per cluster, either a prefix code or an ANS alias table of `1 << log_alpha` buckets.
+struct Code
+    lz77 bool
+    min_sym int
+    min_len int
+    lsplit int
+    lmsb int
+    llsb int
+    nctx int
+    ctxmap List[int]
+    prefix bool
+    log_alpha int
+    split List[int]
+    msb List[int]
+    lsb List[int]
+    freq List[int]
+    cut List[int]
+    asym List[int]
+    aoff List[int]
+    hcount List[int]
+    hstart List[int]
+    hsyms List[int]
+    hone List[int]
+    hmax List[int]
+
+fn empty_code() Code
+    Code(
+        lz77: false,
+        min_sym: 0,
+        min_len: 0,
+        lsplit: 0,
+        lmsb: 0,
+        llsb: 0,
+        nctx: 1,
+        ctxmap: List[int](),
+        prefix: false,
+        log_alpha: 5,
+        split: List[int](),
+        msb: List[int](),
+        lsb: List[int](),
+        freq: List[int](),
+        cut: List[int](),
+        asym: List[int](),
+        aoff: List[int](),
+        hcount: List[int](),
+        hstart: List[int](),
+        hsyms: List[int](),
+        hone: List[int](),
+        hmax: List[int](),
+    )
+
+# The three numbers of a hybrid integer configuration (C.2.3), pushed onto `out`.
+fn read_hybrid(mut b Br, log_alpha int, mut out List[int])
+    split := b.u(ceil_log2(log_alpha + 1))
+    mut msb := 0
+    mut lsb := 0
+    if split != log_alpha
+        msb = b.u(ceil_log2(split + 1))
+        lsb = b.u(ceil_log2(split - msb + 1))
+    out.push(split)
+    out.push(msb)
+    out.push(lsb)
+
+# Canonical prefix code from code lengths (most significant bit first, as Brotli):
+# appended to the code's tables for one cluster.
+fn add_huff(mut c Code, lens List[int]) ! JxlError
+    mut nz := 0
+    mut only := 0
+    mut maxl := 0
+    for i, l in lens.enumerate()
+        if l != 0
+            nz += 1
+            only = i
+            if l > maxl
+                maxl = l
+    if nz == 0
+        return bad(JxlKind.BadStream, "an empty prefix code")
+    c.hstart.push(c.hsyms.len())
+    if nz == 1
+        c.hone.push(only)
+        c.hmax.push(0)
+        mut k := 0
+        while k < 16
+            c.hcount.push(0)
+            k += 1
+        return
+    c.hone.push(-1)
+    c.hmax.push(maxl)
+    mut l := 0
+    while l < 16
+        mut n := 0
+        for x in lens
+            if x == l and l != 0
+                n += 1
+        c.hcount.push(n)
+        l += 1
+    l = 1
+    while l < 16
+        for i, x in lens.enumerate()
+            if x == l
+                c.hsyms.push(i)
+        l += 1
+
+fn huff_decode(mut b Br, c Code, clus int) int
+    one := c.hone[clus]
+    if one >= 0
+        return one
+    base := clus * 16
+    maxl := c.hmax[clus]
+    mut code := 0
+    mut first := 0
+    mut index := c.hstart[clus]
+    mut l := 1
+    while l <= maxl
+        code = code | b.u(1)
+        n := c.hcount[base + l]
+        if code - n < first
+            return c.hsyms[index + code - first]
+        index += n
+        first = (first + n) << 1
+        code = code << 1
+        l += 1
+    b.over = true
+    0
+
+# The code-length code of a complex prefix code is itself read with a fixed code (Brotli).
+CL_ORDER := [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+CL_LEN := [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+CL_VAL := [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+
+fn read_prefix(mut b Br, mut c Code, alphabet int) ! JxlError
+    mut lens := List[int]()
+    mut i := 0
+    while i < alphabet
+        lens.push(0)
+        i += 1
+    if alphabet == 1
+        lens[0] = 1
+        add_huff(mut c, lens)?
+        return
+    hskip := b.u(2)
+    if hskip == 1
+        nsym := b.u(2) + 1
+        mb := floor_log2(alphabet - 1) + 1
+        mut syms := List[int]()
+        i = 0
+        while i < nsym
+            s := b.u(mb)
+            if s >= alphabet
+                return bad(JxlKind.BadStream, "a prefix code symbol past the alphabet")
+            syms.push(s)
+            i += 1
+        if nsym == 1
+            lens[syms[0]] = 1
+        elif nsym == 2
+            lens[syms[0]] = 1
+            lens[syms[1]] = 1
+        elif nsym == 3
+            lens[syms[0]] = 1
+            lens[syms[1]] = 2
+            lens[syms[2]] = 2
+        elif b.u(1) == 1
+            lens[syms[0]] = 1
+            lens[syms[1]] = 2
+            lens[syms[2]] = 3
+            lens[syms[3]] = 3
+        else
+            for s in syms
+                lens[s] = 2
+        add_huff(mut c, lens)?
+        return
+    mut cl := List[int]()
+    i = 0
+    while i < 18
+        cl.push(0)
+        i += 1
+    mut space := 32
+    mut num := 0
+    i = hskip
+    while i < 18
+        p := b.peek(4)
+        b.skip(CL_LEN[p])
+        v := CL_VAL[p]
+        cl[CL_ORDER[i]] = v
+        if v != 0
+            space -= 32 >> v
+            num += 1
+            if space <= 0
+                break
+        i += 1
+    if not (num == 1 or space == 0)
+        return bad(JxlKind.BadStream, "a bad code length code")
+    mut clc := empty_code()
+    add_huff(mut clc, cl)?
+    mut sym := 0
+    mut prev := 8
+    mut repeat := 0
+    mut rlen := 0
+    space = 32768
+    while sym < alphabet and space > 0
+        if b.over
+            return bad(JxlKind.Truncated, "the data ends inside a prefix code")
+        v := huff_decode(mut b, clc, 0)
+        if v < 16
+            repeat = 0
+            lens[sym] = v
+            sym += 1
+            if v != 0
+                prev = v
+                space -= 32768 >> v
+        else
+            extra := if v == 16 then 2 else 3
+            newlen := if v == 16 then prev else 0
+            if rlen != newlen
+                repeat = 0
+                rlen = newlen
+            old := repeat
+            if repeat > 0
+                repeat = (repeat - 2) << extra
+            repeat += b.u(extra) + 3
+            delta := repeat - old
+            if sym + delta > alphabet
+                return bad(JxlKind.BadStream, "a prefix code repeat past the alphabet")
+            mut k := 0
+            while k < delta
+                lens[sym + k] = rlen
+                k += 1
+            sym += delta
+            if rlen != 0
+                space -= delta << (15 - rlen)
+    if space != 0
+        return bad(JxlKind.BadStream, "a prefix code that does not fill its space")
+    add_huff(mut c, lens)?
+
+# The prefix code of log counts in an ANS distribution (C.2.5): (length, value) by the
+# low 7 bits of the stream.
+fn logcount_table() List[int]
+    pats := [
+        (3, 0, 10),
+        (3, 2, 7),
+        (3, 4, 6),
+        (3, 5, 8),
+        (3, 6, 9),
+        (4, 3, 3),
+        (4, 7, 5),
+        (4, 9, 4),
+        (4, 11, 1),
+        (4, 15, 2),
+        (5, 17, 0),
+        (6, 33, 11),
+        (7, 1, 12),
+        (7, 65, 13),
+    ]
+    mut t := List[int]()
+    mut i := 0
+    while i < 128
+        for p in pats
+            if (i & ((1 << p.0) - 1)) == p.1
+                t.push(p.0 * 16 + p.2)
+        i += 1
+    t
+
+# One ANS distribution (C.2.5), 12-bit precision.
+fn read_dist(mut b Br, logtab List[int]) List[int] ! JxlError
+    mut c := List[int]()
+    if b.u(1) == 1
+        if b.u(1) == 1
+            s1 := b.u8v()
+            s2 := b.u8v()
+            if s1 == s2
+                return bad(JxlKind.BadStream, "a two-symbol distribution names one symbol twice")
+            mut i := 0
+            while i <= s1.max(s2)
+                c.push(0)
+                i += 1
+            c[s1] = b.u(12)
+            c[s2] = 4096 - c[s1]
+        else
+            s := b.u8v()
+            mut i := 0
+            while i <= s
+                c.push(0)
+                i += 1
+            c[s] = 4096
+        return c
+    if b.u(1) == 1
+        n := b.u8v() + 1
+        mut i := 0
+        while i < n
+            c.push(4096 / n + (if i < 4096 % n then 1 else 0))
+            i += 1
+        return c
+    mut ln := 0
+    while ln < 3
+        if b.u(1) == 1
+            ln += 1
+        else
+            break
+    shift := (b.u(ln) | (1 << ln)) - 1
+    if shift > 13
+        return bad(JxlKind.BadStream, "a distribution shift above 13")
+    length := b.u8v() + 3
+    mut same := List[int]()
+    mut i := 0
+    while i < length
+        c.push(0)
+        same.push(0)
+        i += 1
+    mut omit_log := -1
+    mut omit_pos := -1
+    i = 0
+    while i < length
+        e := logtab[b.peek(7)]
+        b.skip(e >> 4)
+        v := e & 15
+        c[i] = v
+        if v == 13
+            rle := b.u8v()
+            same[i] = rle + 5
+            i += rle + 4
+            continue
+        if v > omit_log
+            omit_log = v
+            omit_pos = i
+        i += 1
+    if omit_pos < 0 or (omit_pos + 1 < length and c[omit_pos + 1] == 13)
+        return bad(JxlKind.BadStream, "a bad distribution")
+    mut total := 0
+    mut prev := 0
+    mut numsame := 0
+    i = 0
+    while i < length
+        if same[i] != 0
+            numsame = same[i] - 1
+            prev = if i > 0 then c[i - 1] else 0
+        if numsame > 0
+            c[i] = prev
+            numsame -= 1
+        else
+            code := c[i]
+            if i == omit_pos or code == 0
+                i += 1
+                continue
+            if code == 1
+                c[i] = 1
+            else
+                bc := (code - 1).min((shift - ((12 - (code - 1)) >> 1)).max(0))
+                c[i] = (1 << (code - 1)) + (b.u(bc) << (code - 1 - bc))
+        total += c[i]
+        i += 1
+    c[omit_pos] = 4096 - total
+    if c[omit_pos] <= 0
+        return bad(JxlKind.BadStream, "a distribution that sums past 4096")
+    c
+
+# Alias table of one cluster (C.2.6), appended to the code.
+fn add_alias(mut c Code, dist List[int]) ! JxlError
+    size := 1 << c.log_alpha
+    bucket := 4096 >> c.log_alpha
+    if dist.len() > size
+        return bad(JxlKind.BadStream, "a distribution larger than its alphabet")
+    mut d := dist.concat(List[int]())
+    while d.len() < size
+        d.push(0)
+    mut single := -1
+    for i, v in d.enumerate()
+        if v == 4096
+            single = i
+    if single >= 0
+        mut i := 0
+        while i < size
+            c.freq.push(d[i])
+            c.cut.push(0)
+            c.asym.push(single)
+            c.aoff.push(bucket * i)
+            i += 1
+        return
+    mut cut := d.concat(List[int]())
+    mut sym := List[int]()
+    mut off := List[int]()
+    mut over := List[int]()
+    mut under := List[int]()
+    mut i := 0
+    while i < size
+        sym.push(0)
+        off.push(0)
+        if cut[i] > bucket
+            over.push(i)
+        elif cut[i] < bucket
+            under.push(i)
+        i += 1
+    while o := over.pop()
+        u := under.pop() else return bad(JxlKind.BadStream, "a bad distribution")
+        by := bucket - cut[u]
+        cut[o] -= by
+        sym[u] = o
+        off[u] = cut[o]
+        if cut[o] < bucket
+            under.push(o)
+        elif cut[o] > bucket
+            over.push(o)
+    i = 0
+    while i < size
+        if cut[i] == bucket
+            sym[i] = i
+            off[i] = 0
+            cut[i] = 0
+        else
+            off[i] -= cut[i]
+        c.freq.push(d[i])
+        c.cut.push(cut[i])
+        c.asym.push(sym[i])
+        c.aoff.push(off[i])
+        i += 1
+
+# Distributions for `nctx` contexts (C.2.1): LZ77 parameters, the context map, then one
+# prefix code or ANS distribution per cluster.
+fn read_code(mut b Br, nctx_in int, logtab List[int]) Code ! JxlError
+    mut c := empty_code()
+    mut nctx := nctx_in
+    c.lz77 = b.flag()
+    if c.lz77
+        c.min_sym = b.u32(0, 224, 0, 512, 0, 4096, 15, 8)
+        c.min_len = b.u32(0, 3, 0, 4, 2, 5, 8, 9)
+        mut lc := List[int]()
+        read_hybrid(mut b, 8, mut lc)
+        c.lsplit = lc[0]
+        c.lmsb = lc[1]
+        c.llsb = lc[2]
+        nctx += 1
+    c.nctx = nctx
+    if nctx > 1
+        c.ctxmap = read_ctxmap(mut b, nctx, logtab)?
+    else
+        c.ctxmap = [0]
+    mut nclus := 0
+    for v in c.ctxmap
+        if v + 1 > nclus
+            nclus = v + 1
+    c.prefix = b.flag()
+    c.log_alpha = if c.prefix then 15 else 5 + b.u(2)
+    mut confs := List[int]()
+    mut k := 0
+    while k < nclus
+        read_hybrid(mut b, c.log_alpha, mut confs)
+        k += 1
+    k = 0
+    while k < nclus
+        c.split.push(confs[k * 3])
+        c.msb.push(confs[k * 3 + 1])
+        c.lsb.push(confs[k * 3 + 2])
+        k += 1
+    if c.prefix
+        mut counts := List[int]()
+        k = 0
+        while k < nclus
+            if b.u(1) == 1
+                n := b.u(4)
+                counts.push(1 + (1 << n) + b.u(n))
+            else
+                counts.push(1)
+            k += 1
+        k = 0
+        while k < nclus
+            if counts[k] > 32768
+                return bad(JxlKind.BadStream, "a prefix code alphabet above 32768")
+            read_prefix(mut b, mut c, counts[k])?
+            k += 1
+    else
+        k = 0
+        while k < nclus
+            dist := read_dist(mut b, logtab)?
+            add_alias(mut c, dist)?
+            k += 1
+    if b.over
+        return bad(JxlKind.Truncated, "the data ends inside an entropy code")
+    c
+
+fn read_ctxmap(mut b Br, n int, logtab List[int]) List[int] ! JxlError
+    mut m := List[int]()
+    if b.flag()
+        bits := b.u(2)
+        mut i := 0
+        while i < n
+            m.push(b.u(bits))
+            i += 1
+        return m
+    mtf := b.flag()
+    code := read_code(mut b, 1, logtab)?
+    mut r := reader(b, code, 0)
+    mut i := 0
+    while i < n
+        m.push(r.read(0)?)
+        i += 1
+    r.check_end()?
+    b = r.b
+    if mtf
+        mut lst := List[int]()
+        i = 0
+        while i < 256
+            lst.push(i)
+            i += 1
+        i = 0
+        while i < n
+            idx := m[i]
+            if idx > 255
+                return bad(JxlKind.BadStream, "a context map index above 255")
+            v := lst[idx]
+            m[i] = v
+            if idx != 0
+                lst.remove_at(idx)
+                lst.insert(0, v)
+            i += 1
+    mut seen := List[bool]()
+    mut top := 0
+    for v in m
+        if v + 1 > top
+            top = v + 1
+    i = 0
+    while i < top
+        seen.push(false)
+        i += 1
+    for v in m
+        seen[v] = true
+    for s in seen
+        if not s
+            return bad(JxlKind.BadStream, "a context map that skips a cluster")
+    m
+
+# Special LZ77 distances (C.3.3) as dx then dy, 120 pairs.
+SPECIAL := [
+    0,
+    1,
+    1,
+    0,
+    1,
+    1,
+    -1,
+    1,
+    0,
+    2,
+    2,
+    0,
+    1,
+    2,
+    -1,
+    2,
+    2,
+    1,
+    -2,
+    1,
+    2,
+    2,
+    -2,
+    2,
+    0,
+    3,
+    3,
+    0,
+    1,
+    3,
+    -1,
+    3,
+    3,
+    1,
+    -3,
+    1,
+    2,
+    3,
+    -2,
+    3,
+    3,
+    2,
+    -3,
+    2,
+    0,
+    4,
+    4,
+    0,
+    1,
+    4,
+    -1,
+    4,
+    4,
+    1,
+    -4,
+    1,
+    3,
+    3,
+    -3,
+    3,
+    2,
+    4,
+    -2,
+    4,
+    4,
+    2,
+    -4,
+    2,
+    0,
+    5,
+    3,
+    4,
+    -3,
+    4,
+    4,
+    3,
+    -4,
+    3,
+    5,
+    0,
+    1,
+    5,
+    -1,
+    5,
+    5,
+    1,
+    -5,
+    1,
+    2,
+    5,
+    -2,
+    5,
+    5,
+    2,
+    -5,
+    2,
+    4,
+    4,
+    -4,
+    4,
+    3,
+    5,
+    -3,
+    5,
+    5,
+    3,
+    -5,
+    3,
+    0,
+    6,
+    6,
+    0,
+    1,
+    6,
+    -1,
+    6,
+    6,
+    1,
+    -6,
+    1,
+    2,
+    6,
+    -2,
+    6,
+    6,
+    2,
+    -6,
+    2,
+    4,
+    5,
+    -4,
+    5,
+    5,
+    4,
+    -5,
+    4,
+    3,
+    6,
+    -3,
+    6,
+    6,
+    3,
+    -6,
+    3,
+    0,
+    7,
+    7,
+    0,
+    1,
+    7,
+    -1,
+    7,
+    5,
+    5,
+    -5,
+    5,
+    7,
+    1,
+    -7,
+    1,
+    4,
+    6,
+    -4,
+    6,
+    6,
+    4,
+    -6,
+    4,
+    2,
+    7,
+    -2,
+    7,
+    7,
+    2,
+    -7,
+    2,
+    3,
+    7,
+    -3,
+    7,
+    7,
+    3,
+    -7,
+    3,
+    5,
+    6,
+    -5,
+    6,
+    6,
+    5,
+    -6,
+    5,
+    8,
+    0,
+    4,
+    7,
+    -4,
+    7,
+    7,
+    4,
+    -7,
+    4,
+    8,
+    1,
+    8,
+    2,
+    6,
+    6,
+    -6,
+    6,
+    8,
+    3,
+    5,
+    7,
+    -5,
+    7,
+    7,
+    5,
+    -7,
+    5,
+    8,
+    4,
+    6,
+    7,
+    -6,
+    7,
+    7,
+    6,
+    -7,
+    6,
+    8,
+    5,
+    7,
+    7,
+    -7,
+    7,
+    8,
+    6,
+    8,
+    7,
+]
+
+# The decoder of one entropy-coded stream (C.3): the ANS state, or nothing for prefix
+# codes, and the LZ77 window.
+struct Reader
+    b Br
+    c Code
+    state int
+    window List[int]
+    ndec int
+    ncopy int
+    cpos int
+    mult int
+
+fn reader(b Br, c Code, mult int) Reader
+    mut r := Reader(
+        b: b,
+        c: c,
+        state: 0,
+        window: List[int](),
+        ndec: 0,
+        ncopy: 0,
+        cpos: 0,
+        mult: mult,
+    )
+    if not c.prefix
+        r.state = r.b.u(32)
+    r
+
+fn Reader.symbol(mut self, clus int) int
+    if self.c.prefix
+        return huff_decode(mut self.b, self.c, clus)
+    x := self.state & 4095
+    la := self.c.log_alpha
+    i := x >> (12 - la)
+    pos := x & ((4096 >> la) - 1)
+    at := (clus << la) + i
+    mut s := i
+    mut o := pos
+    if pos >= self.c.cut[at]
+        s = self.c.asym[at]
+        o = self.c.aoff[at] + pos
+    self.state = self.c.freq[(clus << la) + s] * (self.state >> 12) + o
+    if self.state < 65536
+        self.state = (self.state << 16) | self.b.u(16)
+    s
+
+fn Reader.uint(mut self, split_e int, msb int, lsb int, tok int) int ! JxlError
+    split := 1 << split_e
+    if tok < split
+        return tok
+    n := split_e - (msb + lsb) + ((tok - split) >> (msb + lsb))
+    if n > 32
+        return bad(JxlKind.BadStream, "an integer of more than 32 bits")
+    low := tok & ((1 << lsb) - 1)
+    t := tok >> lsb
+    high := (t & ((1 << msb) - 1)) | (1 << msb)
+    (((high << n) | self.b.u(n)) << lsb) | low
+
+fn Reader.read(mut self, ctx int) int ! JxlError
+    if self.ncopy > 0
+        v := self.window[self.cpos & 1048575]
+        self.cpos += 1
+        self.ncopy -= 1
+        self.window[self.ndec & 1048575] = v
+        self.ndec += 1
+        return v
+    clus := self.c.ctxmap[ctx]
+    tok := self.symbol(clus)
+    if self.c.lz77 and tok >= self.c.min_sym
+        if self.window.len() == 0
+            mut i := 0
+            while i < 1048576
+                self.window.push(0)
+                i += 1
+        self.ncopy = self.uint(
+            self.c.lsplit,
+            self.c.lmsb,
+            self.c.llsb,
+            tok - self.c.min_sym,
+        )? + self.c.min_len
+        dclus := self.c.ctxmap[self.c.nctx - 1]
+        dtok := self.symbol(dclus)
+        mut dist := self.uint(self.c.split[dclus], self.c.msb[dclus], self.c.lsb[dclus], dtok)?
+        if self.mult == 0
+            dist += 1
+        elif dist < 120
+            dist = (SPECIAL[dist * 2] + self.mult * SPECIAL[dist * 2 + 1]).max(1)
+        else
+            dist -= 119
+        dist = dist.min(self.ndec).min(1048576)
+        if dist == 0
+            return bad(JxlKind.BadStream, "an LZ77 copy before any symbol")
+        self.cpos = self.ndec - dist
+        v := self.window[self.cpos & 1048575]
+        self.cpos += 1
+        self.ncopy -= 1
+        self.window[self.ndec & 1048575] = v
+        self.ndec += 1
+        return v
+    v := self.uint(self.c.split[clus], self.c.msb[clus], self.c.lsb[clus], tok)?
+    if self.c.lz77
+        if self.window.len() == 0
+            mut i := 0
+            while i < 1048576
+                self.window.push(0)
+                i += 1
+        self.window[self.ndec & 1048575] = v
+        self.ndec += 1
+    v
+
+fn Reader.check_end(self) ! JxlError
+    if self.b.over
+        return bad(JxlKind.Truncated, "the data ends inside an entropy-coded stream")
+    if not self.c.prefix and self.state != 1245184
+        return bad(JxlKind.BadStream, "an ANS stream that does not end in its final state")
+
+# ---------------------------------------------------------------- modular (18181-1 H)
+
+struct Chan
+    w int
+    h int
+    hs int
+    vs int
+    d List[int]
+
+fn chan(w int, h int, hs int, vs int) Chan
+    Chan(w: w, h: h, hs: hs, vs: vs, d: List[int]())
+
+fn zeros(n int) List[int]
+    mut d := List[int]()
+    d.reserve(n)
+    mut i := 0
+    while i < n
+        d.push(0)
+        i += 1
+    d
+
+# An MA tree (H.4.2) as parallel lists: `prop` -1 marks a leaf.
+struct Tree
+    prop List[int]
+    val List[int]
+    left List[int]
+    pred List[int]
+    off List[int]
+    mul List[int]
+    leaves int
+
+fn read_tree(mut b Br, logtab List[int]) Tree ! JxlError
+    code := read_code(mut b, 6, logtab)?
+    mut r := reader(b, code, 0)
+    mut t := Tree(prop: [], val: [], left: [], pred: [], off: [], mul: [], leaves: 0)
+    mut pending := 1
+    while pending > 0
+        pending -= 1
+        if t.prop.len() >= 1048576
+            return bad(JxlKind.BadStream, "an MA tree with more than 2^20 nodes")
+        p := r.read(1)? - 1
+        if p < 0
+            pred := r.read(2)?
+            if pred > 13
+                return bad(JxlKind.BadStream, "a predictor above 13")
+            off := unpack_signed(r.read(3)?)
+            mlog := r.read(4)?
+            mbits := r.read(5)?
+            if mlog > 30 or mbits > 30
+                return bad(JxlKind.BadStream, "a leaf multiplier too large")
+            t.prop.push(-1)
+            t.val.push(t.leaves)
+            t.left.push(0)
+            t.pred.push(pred)
+            t.off.push(off)
+            t.mul.push((mbits + 1) << mlog)
+            t.leaves += 1
+        else
+            if p > 255
+                return bad(JxlKind.BadStream, "an MA tree property above 255")
+            v := unpack_signed(r.read(0)?)
+            t.prop.push(p)
+            t.val.push(v)
+            t.left.push(t.prop.len() + pending)
+            t.pred.push(0)
+            t.off.push(0)
+            t.mul.push(0)
+            pending += 2
+        if r.b.over
+            return bad(JxlKind.Truncated, "the data ends inside an MA tree")
+    r.check_end()?
+    b = r.b
+    t
+
+struct Wp
+    p1 int
+    p2 int
+    p3 List[int]
+    w List[int]
+
+fn read_wp(mut b Br) Wp
+    if b.flag()
+        return Wp(p1: 16, p2: 10, p3: [7, 7, 7, 0, 0], w: [13, 12, 12, 12])
+    p1 := b.u(5)
+    p2 := b.u(5)
+    mut p3 := List[int]()
+    mut i := 0
+    while i < 5
+        p3.push(b.u(5))
+        i += 1
+    mut w := List[int]()
+    i = 0
+    while i < 4
+        w.push(b.u(4))
+        i += 1
+    Wp(p1: p1, p2: p2, p3: p3, w: w)
+
+# A transform (H.6): kind 0 RCT, 1 palette, 2 squeeze. `sq` holds the squeeze steps as
+# (horizontal, in place, begin, count) quadruples.
+struct Transform
+    kind int
+    begin int
+    rct int
+    num int
+    ncol int
+    ndelta int
+    dpred int
+    sq List[int]
+
+fn read_transforms(mut b Br) List[Transform] ! JxlError
+    n := b.u32(0, 0, 0, 1, 4, 2, 8, 18)
+    mut out := List[Transform]()
+    mut i := 0
+    while i < n
+        k := b.u32(0, 0, 0, 1, 0, 2, 0, 3)
+        mut t := Transform(kind: k, begin: 0, rct: 0, num: 0, ncol: 0, ndelta: 0, dpred: 0, sq: [])
+        if k == 0
+            t.begin = b.u32(3, 0, 6, 8, 10, 72, 13, 1096)
+            t.rct = b.u32(0, 6, 2, 0, 4, 2, 6, 10)
+            if t.rct >= 42
+                return bad(JxlKind.BadStream, "an RCT type above 41")
+        elif k == 1
+            t.begin = b.u32(3, 0, 6, 8, 10, 72, 13, 1096)
+            t.num = b.u32(0, 1, 0, 3, 0, 4, 13, 1)
+            t.ncol = b.u32(8, 0, 10, 256, 12, 1280, 16, 5376)
+            t.ndelta = b.u32(0, 0, 8, 1, 10, 257, 16, 1281)
+            t.dpred = b.u(4)
+            if t.dpred > 13
+                return bad(JxlKind.BadStream, "a palette predictor above 13")
+        elif k == 2
+            ns := b.u32(0, 0, 4, 1, 6, 9, 8, 41)
+            mut j := 0
+            while j < ns
+                t.sq.push(b.u(1))
+                t.sq.push(b.u(1))
+                t.sq.push(b.u32(3, 0, 6, 8, 10, 72, 13, 1096))
+                t.sq.push(b.u32(0, 1, 0, 2, 0, 3, 4, 4))
+                j += 1
+        else
+            return bad(JxlKind.BadStream, "an unknown modular transform")
+        out.push(t)
+        i += 1
+    out
+
+# The default squeeze steps (H.6.2.2) for the channels after `nmeta`.
+fn default_squeeze(chans List[Chan], nmeta int) List[int]
+    nb := chans.len() - nmeta
+    mut w := chans[nmeta].w
+    mut h := chans[nmeta].h
+    mut ps := List[int]()
+    if nb > 2 and chans[nmeta + 1].w == w and chans[nmeta + 1].h == h
+        ps.extend([1, 0, nmeta + 1, 2, 0, 0, nmeta + 1, 2])
+    if w <= h and h > 8
+        ps.extend([0, 1, nmeta, nb])
+        h = (h + 1) / 2
+    while w > 8 or h > 8
+        if w > 8
+            ps.extend([1, 1, nmeta, nb])
+            w = (w + 1) / 2
+        if h > 8
+            ps.extend([0, 1, nmeta, nb])
+            h = (h + 1) / 2
+    ps
+
+# Applies the channel-list changes of each transform in turn (H.6) and gives the new
+# number of meta channels. Squeeze steps left out are filled with the defaults.
+fn meta_apply(mut chans List[Chan], nmeta_in int, mut trs List[Transform]) int ! JxlError
+    mut nmeta := nmeta_in
+    mut ti := 0
+    while ti < trs.len()
+        t := trs[ti]
+        if t.kind == 0
+            if t.begin + 3 > chans.len()
+                return bad(JxlKind.BadStream, "an RCT past the last channel")
+            c0 := chans[t.begin]
+            mut k := 1
+            while k < 3
+                ck := chans[t.begin + k]
+                if ck.w != c0.w or ck.h != c0.h or ck.hs != c0.hs or ck.vs != c0.vs
+                    return bad(JxlKind.BadStream, "an RCT over channels of different sizes")
+                k += 1
+        elif t.kind == 1
+            if t.num == 0 or t.begin + t.num > chans.len()
+                return bad(JxlKind.BadStream, "a palette past the last channel")
+            if t.begin < nmeta
+                if t.begin + t.num > nmeta
+                    return bad(JxlKind.BadStream, "a palette across meta channels")
+                nmeta += 2 - t.num
+            else
+                nmeta += 1
+            mut k := 1
+            while k < t.num
+                chans.remove_at(t.begin + 1)
+                k += 1
+            chans.insert(0, chan(t.ncol, t.num, -1, -1))
+        else
+            if t.sq.len() == 0
+                if nmeta >= chans.len()
+                    return bad(JxlKind.BadStream, "a squeeze with no channels")
+                trs[ti].sq = default_squeeze(chans, nmeta)
+            sq := trs[ti].sq
+            mut s := 0
+            while s < sq.len()
+                hor := sq[s] == 1
+                inp := sq[s + 1] == 1
+                bg := sq[s + 2]
+                nc := sq[s + 3]
+                if bg < nmeta or bg + nc > chans.len()
+                    return bad(
+                        JxlKind.BadStream,
+                        "a squeeze over meta channels or past the last channel",
+                    )
+                off := if inp then bg + nc else chans.len()
+                mut res := List[Chan]()
+                mut c := bg
+                while c < bg + nc
+                    mut ch := chans[c]
+                    if hor
+                        rw := ch.w / 2
+                        ch.w = (ch.w + 1) / 2
+                        ch.hs += 1
+                        res.push(chan(rw, ch.h, ch.hs, ch.vs))
+                    else
+                        rh := ch.h / 2
+                        ch.h = (ch.h + 1) / 2
+                        ch.vs += 1
+                        res.push(chan(ch.w, rh, ch.hs, ch.vs))
+                    chans[c] = ch
+                    c += 1
+                for k, r in res.enumerate()
+                    chans.insert(off + k, r)
+                s += 4
+        ti += 1
+    nmeta
+
+fn error_weight(x int, maxw int) int
+    mut shift := floor_log2(x + 1) - 5
+    if shift < 0
+        shift = 0
+    4 + ((maxw * (16777216 / ((x >> shift) + 1))) >> shift)
+
+# Decodes the samples of every channel in `chans` (H.5, std.jxl.6): properties, the MA tree walk,
+# the predictor and the self-correcting (weighted) predictor of H.5.2.
+fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp Wp) ! JxlError
+    mut props := zeros(16)
+    mut i := 0
+    while i < chans.len()
+        w := chans[i].w
+        h := chans[i].h
+        if w == 0 or h == 0
+            i += 1
+            continue
+        if w * h > image.MAX_PIXELS
+            return bad(JxlKind.Unsupported, "a channel larger than image.MAX_PIXELS")
+        mut refs := List[int]()
+        mut j := i - 1
+        while j >= 0
+            cj := chans[j]
+            if cj.w == w and cj.h == h and cj.hs == chans[i].hs and cj.vs == chans[i].vs
+                refs.push(j)
+            j -= 1
+        nprops := 16 + 4 * refs.len()
+        while props.len() < nprops
+            props.push(0)
+        mut refd := List[List[int]]()
+        for rj in refs
+            refd.push(chans[rj].d)
+        mut d := zeros(w * h)
+        stride := w + 2
+        mut pe0 := zeros(stride * 2)
+        mut pe1 := zeros(stride * 2)
+        mut pe2 := zeros(stride * 2)
+        mut pe3 := zeros(stride * 2)
+        mut err := zeros(stride * 2)
+        props[0] = i
+        props[1] = stream
+        wp1 := wp.p1
+        wp2 := wp.p2
+        p3a := wp.p3[0]
+        p3b := wp.p3[1]
+        p3c := wp.p3[2]
+        p3d := wp.p3[3]
+        p3e := wp.p3[4]
+        mw0 := wp.w[0]
+        mw1 := wp.w[1]
+        mw2 := wp.w[2]
+        mw3 := wp.w[3]
+        mut y := 0
+        while y < h
+            cur := if (y & 1) == 1 then 0 else stride
+            prv := if (y & 1) == 1 then stride else 0
+            row := y * w
+            mut prev9 := 0
+            mut x := 0
+            while x < w
+                at := row + x
+                vW := if x > 0 then d[at - 1] elif y > 0 then d[at - w] else 0
+                vN := if y > 0 then d[at - w] else vW
+                vNW := if x > 0 and y > 0 then d[at - w - 1] else vW
+                vNE := if x + 1 < w and y > 0 then d[at - w + 1] else vN
+                vNN := if y > 1 then d[at - 2 * w] else vN
+                vWW := if x > 1 then d[at - 2] else vW
+                # weighted predictor
+                pN := prv + x
+                pNE := if x < w - 1 then pN + 1 else pN
+                pNW := if x > 0 then pN - 1 else pN
+                mut w0 := error_weight(pe0[pN] + pe0[pNE] + pe0[pNW], mw0)
+                mut w1 := error_weight(pe1[pN] + pe1[pNE] + pe1[pNW], mw1)
+                mut w2 := error_weight(pe2[pN] + pe2[pNE] + pe2[pNW], mw2)
+                mut w3 := error_weight(pe3[pN] + pe3[pNE] + pe3[pNW], mw3)
+                n3 := vN << 3
+                w3v := vW << 3
+                ne3 := vNE << 3
+                nw3 := vNW << 3
+                nn3 := vNN << 3
+                teW := if x > 0 then err[cur + x - 1] else 0
+                teN := err[pN]
+                teNW := err[pNW]
+                teNE := err[pNE]
+                sumWN := teN + teW
+                mut mx := teW
+                if teN.abs() > mx.abs()
+                    mx = teN
+                if teNW.abs() > mx.abs()
+                    mx = teNW
+                if teNE.abs() > mx.abs()
+                    mx = teNE
+                pr0 := w3v + ne3 - n3
+                pr1 := n3 - (((sumWN + teNE) * wp1) >> 5)
+                pr2 := w3v - (((sumWN + teNW) * wp2) >> 5)
+                pr3 := n3 -
+                    ((teNW * p3a + teN * p3b + teNE * p3c + (nn3 - n3) * p3d + (nw3 - w3v) * p3e) >> 5)
+                lw := floor_log2(w0 + w1 + w2 + w3) - 4
+                w0 = w0 >> lw
+                w1 = w1 >> lw
+                w2 = w2 >> lw
+                w3 = w3 >> lw
+                ws := w0 + w1 + w2 + w3
+                s := (ws >> 1) - 1 + pr0 * w0 + pr1 * w1 + pr2 * w2 + pr3 * w3
+                mut wpred := (s * (16777216 / ws)) >> 24
+                if ((teN ^ teW) | (teN ^ teNW)) <= 0
+                    hi := w3v.max(ne3).max(n3)
+                    lo := w3v.min(ne3).min(n3)
+                    wpred = wpred.min(hi).max(lo)
+                # properties
+                props[2] = y
+                props[3] = x
+                props[4] = vN.abs()
+                props[5] = vW.abs()
+                props[6] = vN
+                props[7] = vW
+                props[8] = vW - prev9
+                p9 := vW + vN - vNW
+                props[9] = p9
+                prev9 = p9
+                props[10] = vW - vNW
+                props[11] = vNW - vN
+                props[12] = vN - vNE
+                props[13] = vN - vNN
+                props[14] = vW - vWW
+                props[15] = mx
+                mut pi := 16
+                for rd in refd
+                    rv := rd[at]
+                    rW := if x > 0 then rd[at - 1] elif y > 0 then rd[at - w] else 0
+                    rN := if y > 0 then rd[at - w] else rW
+                    rNW := if x > 0 and y > 0 then rd[at - w - 1] else rW
+                    g := (rW + rN - rNW).max(rW.min(rN)).min(rW.max(rN))
+                    props[pi] = rv.abs()
+                    props[pi + 1] = rv
+                    props[pi + 2] = (rv - g).abs()
+                    props[pi + 3] = rv - g
+                    pi += 4
+                mut n := 0
+                while tree.prop[n] >= 0
+                    pp := tree.prop[n]
+                    pv := if pp < nprops then props[pp] else 0
+                    n = if pv > tree.val[n] then tree.left[n] else tree.left[n] + 1
+                pred := tree.pred[n]
+                g := match pred
+                    0 => 0
+                    1 => vW
+                    2 => vN
+                    3 => (vW + vN) / 2
+                    4 => select_pred(vW, vN, vNW)
+                    5 => (vW + vN - vNW).max(vW.min(vN)).min(vW.max(vN))
+                    6 => (wpred + 3) >> 3
+                    7 => vNE
+                    8 => vNW
+                    9 => vWW
+                    10 => (vW + vNW) / 2
+                    11 => (vN + vNW) / 2
+                    12 => (vN + vNE) / 2
+                    _ => pred13(d, at, x, y, w, vN, vNN, vW, vWW, vNE)
+                v := unpack_signed(r.read(tree.val[n])?) * tree.mul[n] + tree.off[n] + g
+                d[at] = v
+                v3 := v << 3
+                err[cur + x] = wpred - v3
+                e0 := ((pr0 - v3).abs() + 3) >> 3
+                pe0[cur + x] = e0
+                pe0[prv + x + 1] += e0
+                e1 := ((pr1 - v3).abs() + 3) >> 3
+                pe1[cur + x] = e1
+                pe1[prv + x + 1] += e1
+                e2 := ((pr2 - v3).abs() + 3) >> 3
+                pe2[cur + x] = e2
+                pe2[prv + x + 1] += e2
+                e3 := ((pr3 - v3).abs() + 3) >> 3
+                pe3[cur + x] = e3
+                pe3[prv + x + 1] += e3
+                x += 1
+            if r.b.over
+                return bad(JxlKind.Truncated, "the data ends inside a modular channel")
+            y += 1
+        chans[i].d = d
+        i += 1
+
+fn select_pred(vW int, vN int, vNW int) int
+    p := vW + vN - vNW
+    if (p - vW).abs() < (p - vN).abs()
+        return vW
+    vN
+
+fn pred13(d List[int], at int, x int, y int, w int, vN int, vNN int, vW int, vWW int, vNE int) int
+    vNEE := if x + 2 < w and y > 0 then d[at - w + 2] else vNE
+    (6 * vN - 2 * vNN + 7 * vW + vWW + vNEE + 3 * vNE + 8) / 16
+
+fn predict_simple(d List[int], x int, y int, w int, pred int) int
+    at := y * w + x
+    vW := if x > 0 then d[at - 1] elif y > 0 then d[at - w] else 0
+    vN := if y > 0 then d[at - w] else vW
+    vNW := if x > 0 and y > 0 then d[at - w - 1] else vW
+    vNE := if x + 1 < w and y > 0 then d[at - w + 1] else vN
+    vNN := if y > 1 then d[at - 2 * w] else vN
+    vWW := if x > 1 then d[at - 2] else vW
+    match pred
+        0 => 0
+        1 => vW
+        2 => vN
+        3 => (vW + vN) / 2
+        4 => select_pred(vW, vN, vNW)
+        5 => (vW + vN - vNW).max(vW.min(vN)).min(vW.max(vN))
+        7 => vNE
+        8 => vNW
+        9 => vWW
+        10 => (vW + vNW) / 2
+        11 => (vN + vNW) / 2
+        12 => (vN + vNE) / 2
+        _ => pred13(d, at, x, y, w, vN, vNN, vW, vWW, vNE)
+
+fn smooth_tendency(b int, a int, n int) int
+    mut diff := 0
+    if b >= a and a >= n
+        diff = (4 * b - 3 * n - a + 6) / 12
+        if diff - (diff & 1) > 2 * (b - a)
+            diff = 2 * (b - a) + 1
+        if diff + (diff & 1) > 2 * (a - n)
+            diff = 2 * (a - n)
+    elif b <= a and a <= n
+        diff = (4 * b - 3 * n - a - 6) / 12
+        if diff + (diff & 1) < 2 * (b - a)
+            diff = 2 * (b - a) - 1
+        if diff - (diff & 1) < 2 * (a - n)
+            diff = 2 * (a - n)
+    diff
+
+# Inverse horizontal or vertical squeeze of one channel (H.6.2.1).
+fn unsqueeze(avg Chan, res Chan, hor bool) Chan
+    if hor
+        ow := avg.w + res.w
+        mut out := Chan(w: ow, h: avg.h, hs: avg.hs - 1, vs: avg.vs, d: zeros(ow * avg.h))
+        mut y := 0
+        while y < avg.h
+            ar := y * avg.w
+            rr := y * res.w
+            orow := y * ow
+            mut x := 0
+            while x < res.w
+                a := avg.d[ar + x]
+                nxt := if x + 1 < avg.w then avg.d[ar + x + 1] else a
+                left := if x > 0 then out.d[orow + 2 * x - 1] else a
+                diff := res.d[rr + x] + smooth_tendency(left, a, nxt)
+                va := a + diff / 2
+                out.d[orow + 2 * x] = va
+                out.d[orow + 2 * x + 1] = va - diff
+                x += 1
+            if avg.w > res.w
+                out.d[orow + 2 * res.w] = avg.d[ar + res.w]
+            y += 1
+        return out
+    oh := avg.h + res.h
+    w := avg.w
+    mut out := Chan(w: w, h: oh, hs: avg.hs, vs: avg.vs - 1, d: zeros(w * oh))
+    mut y := 0
+    while y < res.h
+        mut x := 0
+        while x < w
+            a := avg.d[y * w + x]
+            nxt := if y + 1 < avg.h then avg.d[(y + 1) * w + x] else a
+            top := if y > 0 then out.d[(2 * y - 1) * w + x] else a
+            diff := res.d[y * w + x] + smooth_tendency(top, a, nxt)
+            va := a + diff / 2
+            out.d[2 * y * w + x] = va
+            out.d[(2 * y + 1) * w + x] = va - diff
+            x += 1
+        y += 1
+    if avg.h > res.h
+        mut x := 0
+        while x < w
+            out.d[2 * res.h * w + x] = avg.d[res.h * w + x]
+            x += 1
+    out
+
+fn palette_value(pal Chan, idx int, c int, ncol int, bits int) int ! JxlError
+    if idx >= 0 and idx < ncol
+        return pal.d[c * pal.w + idx]
+    if idx < 0
+        return bad(JxlKind.Unsupported, "a delta palette with implicit entries")
+    if c >= 3
+        return 0
+    mut i := idx - ncol
+    if i < 64
+        v := (i >> (2 * c)) % 4
+        return v * ((1 << bits) - 1) / 4 + (1 << (bits - 3).max(0))
+    i -= 64
+    div := if c == 0 then 1 elif c == 1 then 5 else 25
+    v := (i / div) % 5
+    v * ((1 << bits) - 1) / 4
+
+# Undoes the transforms, last first (H.6).
+fn inverse_transforms(mut chans List[Chan], trs List[Transform], bits int) ! JxlError
+    mut ti := trs.len() - 1
+    while ti >= 0
+        t := trs[ti]
+        if t.kind == 0
+            bg := t.begin
+            perm := t.rct / 7
+            typ := t.rct % 7
+            a := chans[bg].d
+            bb := chans[bg + 1].d
+            cc := chans[bg + 2].d
+            n := a.len()
+            mut o0 := zeros(n)
+            mut o1 := zeros(n)
+            mut o2 := zeros(n)
+            mut k := 0
+            while k < n
+                va := a[k]
+                mut vb := bb[k]
+                mut vc := cc[k]
+                if typ == 6
+                    tmp := va - (vc >> 1)
+                    g := vc + tmp
+                    bl := tmp - (vb >> 1)
+                    o0[k] = bl + vb
+                    o1[k] = g
+                    o2[k] = bl
+                else
+                    if (typ & 1) == 1
+                        vc = vc + va
+                    if (typ >> 1) == 1
+                        vb = vb + va
+                    elif (typ >> 1) == 2
+                        vb = vb + ((va + vc) >> 1)
+                    o0[k] = va
+                    o1[k] = vb
+                    o2[k] = vc
+                k += 1
+            chans[bg + perm % 3].d = o0
+            chans[bg + (perm + 1 + perm / 3) % 3].d = o1
+            chans[bg + (perm + 2 - perm / 3) % 3].d = o2
+        elif t.kind == 1
+            pal := chans[0]
+            chans.remove_at(0)
+            idxc := chans[t.begin]
+            w := idxc.w
+            h := idxc.h
+            mut outs := List[Chan]()
+            mut c := 0
+            while c < t.num
+                mut od := zeros(w * h)
+                mut k := 0
+                while k < w * h
+                    od[k] = palette_value(pal, idxc.d[k], c, t.ncol, bits)?
+                    k += 1
+                if t.ndelta > 0
+                    mut y := 0
+                    while y < h
+                        mut x := 0
+                        while x < w
+                            if idxc.d[y * w + x] < t.ndelta
+                                if t.dpred == 6
+                                    return bad(
+                                        JxlKind.Unsupported,
+                                        "a delta palette with the weighted predictor",
+                                    )
+                                od[y * w + x] += predict_simple(od, x, y, w, t.dpred)
+                            x += 1
+                        y += 1
+                outs.push(Chan(w: w, h: h, hs: idxc.hs, vs: idxc.vs, d: od))
+                c += 1
+            chans.remove_at(t.begin)
+            for k, o in outs.enumerate()
+                chans.insert(t.begin + k, o)
+        else
+            sq := t.sq
+            mut s := sq.len() - 4
+            while s >= 0
+                hor := sq[s] == 1
+                inp := sq[s + 1] == 1
+                bg := sq[s + 2]
+                nc := sq[s + 3]
+                off := if inp then bg + nc else chans.len() - nc
+                mut c := bg
+                while c < bg + nc
+                    chans[c] = unsqueeze(chans[c], chans[off + c - bg], hor)
+                    c += 1
+                mut k := 0
+                while k < nc
+                    chans.remove_at(off)
+                    k += 1
+                s -= 4
+        ti -= 1
+
+# A modular sub-bitstream (H.2): its header, transforms and channel data. With
+# `group_dim` > 0 it stops before the first non-meta channel larger than a group, and
+# gives that channel's index in `stop` (the global image of H.3).
+struct ModOut
+    nmeta int
+    trs List[Transform]
+    stop int
+
+fn decode_modular(
+    mut b Br,
+    mut chans List[Chan],
+    stream int,
+    has_gt bool,
+    gtree Tree,
+    gcode Code,
+    group_dim int,
+    logtab List[int],
+) ModOut ! JxlError
+    use_global := b.flag()
+    wp := read_wp(mut b)
+    mut trs := read_transforms(mut b)?
+    nmeta := meta_apply(mut chans, 0, mut trs)?
+    mut stop := chans.len()
+    if group_dim > 0
+        mut i := nmeta
+        while i < chans.len()
+            if chans[i].w > group_dim or chans[i].h > group_dim
+                stop = i
+                break
+            i += 1
+    mut some := false
+    mut i := 0
+    while i < stop
+        if chans[i].w > 0 and chans[i].h > 0
+            some = true
+        i += 1
+    if b.over
+        return bad(JxlKind.Truncated, "the data ends inside a modular header")
+    if not some
+        return ModOut(nmeta: nmeta, trs: trs, stop: stop)
+    mut tree := gtree
+    mut code := gcode
+    if use_global
+        if not has_gt
+            return bad(JxlKind.BadStream, "a modular stream uses a global tree that is absent")
+    else
+        tree = read_tree(mut b, logtab)?
+        code = read_code(mut b, tree.leaves, logtab)?
+    mut maxw := 0
+    mut part := List[Chan]()
+    i = 0
+    while i < stop
+        part.push(chans[i])
+        if chans[i].w > maxw
+            maxw = chans[i].w
+        i += 1
+    mut r := reader(b, code, maxw)
+    decode_channels(mut r, mut part, tree, stream, wp)?
+    r.check_end()?
+    b = r.b
+    i = 0
+    while i < stop
+        chans[i] = part[i]
+        i += 1
+    ModOut(nmeta: nmeta, trs: trs, stop: stop)
+
+# ---------------------------------------------------------------- frames (18181-1 F, G)
+
+struct FrameHdr
+    kind int
+    modular bool
+    flags int
+    ycc bool
+    ups int
+    gshift int
+    npasses int
+    ds List[int]
+    last_pass List[int]
+    lf_level int
+    has_crop bool
+    x0 int
+    y0 int
+    cw int
+    ch int
+    blend int
+    alpha_ch int
+    clamp bool
+    source int
+    duration int
+    is_last bool
+    save_as int
+
+fn read_blending(mut b Br, nextra int, full bool) List[int]
+    mode := b.u32(0, 0, 0, 1, 0, 2, 2, 3)
+    mut alpha := 0
+    mut clamp := 0
+    mut src := 0
+    if nextra > 0 and (mode == 2 or mode == 3)
+        alpha = b.u32(0, 0, 0, 1, 0, 2, 3, 3)
+        clamp = b.u(1)
+    if mode != 0 or not full
+        src = b.u(2)
+    [mode, alpha, clamp, src]
+
+fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
+    mut f := FrameHdr(
+        kind: 0,
+        modular: false,
+        flags: 0,
+        ycc: false,
+        ups: 1,
+        gshift: 1,
+        npasses: 1,
+        ds: [],
+        last_pass: [],
+        lf_level: 0,
+        has_crop: false,
+        x0: 0,
+        y0: 0,
+        cw: cw,
+        ch: chh,
+        blend: 0,
+        alpha_ch: 0,
+        clamp: false,
+        source: 0,
+        duration: 0,
+        is_last: true,
+        save_as: 0,
+    )
+    if b.flag()
+        return f
+    nextra := m.extras.len()
+    f.kind = b.u(2)
+    f.modular = b.u(1) == 1
+    f.flags = b.u64()
+    if not m.xyb
+        f.ycc = b.flag()
+    if (f.flags & 32) == 0
+        if f.ycc
+            b.skip(6)
+        f.ups = b.u32(0, 1, 0, 2, 0, 4, 0, 8)
+        mut i := 0
+        while i < nextra
+            _ := b.u32(0, 1, 0, 2, 0, 4, 0, 8)
+            i += 1
+    if f.modular
+        f.gshift = b.u(2)
+    if m.xyb and not f.modular
+        b.skip(6)
+    if f.kind != 2
+        f.npasses = b.u32(0, 1, 0, 2, 0, 3, 3, 4)
+        if f.npasses != 1
+            nds := b.u32(0, 0, 0, 1, 0, 2, 1, 3)
+            b.skip(2 * (f.npasses - 1))
+            mut i := 0
+            while i < nds
+                f.ds.push(b.u32(0, 1, 0, 2, 0, 4, 0, 8))
+                i += 1
+            i = 0
+            while i < nds
+                f.last_pass.push(b.u32(0, 0, 0, 1, 0, 2, 3, 0))
+                i += 1
+    if f.kind == 1
+        f.lf_level = 1 + b.u(2)
+    elif b.flag()
+        f.has_crop = true
+        if f.kind != 2
+            f.x0 = unpack_signed(b.u32(8, 0, 11, 256, 14, 2304, 30, 18688))
+            f.y0 = unpack_signed(b.u32(8, 0, 11, 256, 14, 2304, 30, 18688))
+        f.cw = b.u32(8, 0, 11, 256, 14, 2304, 30, 18688)
+        f.ch = b.u32(8, 0, 11, 256, 14, 2304, 30, 18688)
+    mut full := true
+    if f.has_crop
+        full = f.x0 <= 0 and f.y0 <= 0 and f.x0 + f.cw >= cw and f.y0 + f.ch >= chh
+    if f.kind == 0 or f.kind == 3
+        bl := read_blending(mut b, nextra, full)
+        f.blend = bl[0]
+        f.alpha_ch = bl[1]
+        f.clamp = bl[2] == 1
+        f.source = bl[3]
+        mut i := 0
+        while i < nextra
+            _ := read_blending(mut b, nextra, full)
+            i += 1
+        if m.anim
+            f.duration = b.u32(0, 0, 0, 1, 8, 0, 32, 0)
+            if m.timecodes
+                b.skip(32)
+        f.is_last = b.flag()
+    else
+        f.is_last = false
+    if f.kind != 1 and not f.is_last
+        f.save_as = b.u(2)
+    resets := (f.kind == 0 or f.kind == 3) and f.blend == 0 and full
+    if f.kind == 2
+        or (resets and not f.is_last and (f.duration == 0 or f.save_as != 0) and f.kind != 1)
+        b.skip(1)
+    n := b.u32(0, 0, 4, 0, 5, 16, 10, 48)
+    b.skip(n * 8)
+    if not b.flag()
+        if b.flag()
+            if b.flag()
+                b.skip(16 * 6)
+        epf := b.u(2)
+        if epf != 0
+            if not f.modular
+                if b.flag()
+                    b.skip(16 * 8)
+            if b.flag()
+                b.skip(16 * 3 + 32)
+            if b.flag()
+                if not f.modular
+                    b.skip(16)
+                b.skip(16 * 3)
+            if f.modular
+                b.skip(16)
+        b.extensions()
+    b.extensions()
+    f
+
+# The frame's sections (F.3): the table of contents gives each section's byte range.
+struct Toc
+    offs List[int]
+    sizes List[int]
+    end int
+
+fn read_permutation(mut r Reader, size int) List[int] ! JxlError
+    end := r.read(ceil_log2(size + 1).min(7))?
+    if end > size
+        return bad(JxlKind.BadStream, "a TOC permutation longer than the TOC")
+    mut lehmer := zeros(size)
+    mut i := 0
+    while i < end
+        prev := if i > 0 then lehmer[i - 1] else 0
+        lehmer[i] = r.read(ceil_log2(prev + 1).min(7))?
+        if lehmer[i] >= size - i
+            return bad(JxlKind.BadStream, "a bad TOC permutation")
+        i += 1
+    mut temp := List[int]()
+    i = 0
+    while i < size
+        temp.push(i)
+        i += 1
+    mut perm := List[int]()
+    i = 0
+    while i < size
+        perm.push(temp[lehmer[i]])
+        temp.remove_at(lehmer[i])
+        i += 1
+    perm
+
+fn read_toc(mut b Br, n int, logtab List[int]) Toc ! JxlError
+    mut perm := List[int]()
+    if b.flag()
+        code := read_code(mut b, 8, logtab)?
+        mut r := reader(b, code, 0)
+        perm = read_permutation(mut r, n)?
+        r.check_end()?
+        b = r.b
+    b.pad()
+    mut sizes := List[int]()
+    mut i := 0
+    while i < n
+        sizes.push(b.u32(10, 0, 14, 1024, 22, 17408, 30, 4211712))
+        i += 1
+    b.pad()
+    if b.over
+        return bad(JxlKind.Truncated, "the data ends inside a table of contents")
+    base := b.pos / 8
+    mut offs := zeros(n)
+    mut o := base
+    if perm.len() == n
+        i = 0
+        while i < n
+            offs[perm[i]] = o
+            o += sizes[perm[i]]
+            i += 1
+    else
+        i = 0
+        while i < n
+            offs[i] = o
+            o += sizes[i]
+            i += 1
+    if o > b.data.len()
+        return bad(JxlKind.Truncated, "the data ends inside a frame")
+    Toc(offs: offs, sizes: sizes, end: o)
+
+# The range of downsampling shifts a pass covers (G.4.2): channels with
+# minshift <= min(hshift, vshift) < maxshift.
+fn pass_shift_min(f FrameHdr, p int) int
+    if p == f.npasses - 1
+        return 0
+    mut mn := 3
+    for i, lp in f.last_pass.enumerate()
+        if lp == p
+            mn = floor_log2(f.ds[i])
+    mn
+
+fn pass_shift_max(f FrameHdr, p int) int
+    if p == 0
+        return 3
+    pass_shift_min(f, p - 1)
+
+struct Decoded
+    chans List[Chan]
+    w int
+    h int
+
+fn decode_group(
+    mut b Br,
+    mut chans List[Chan],
+    start int,
+    stream int,
+    has_gt bool,
+    gtree Tree,
+    gcode Code,
+    bits int,
+    gx int,
+    gy int,
+    gd int,
+    minsh int,
+    maxsh int,
+    logtab List[int],
+) ! JxlError
+    mut sub := List[Chan]()
+    mut idx := List[int]()
+    mut i := start
+    while i < chans.len()
+        c := chans[i]
+        sh := c.hs.min(c.vs)
+        if c.w > 0 and c.h > 0 and sh >= minsh and sh < maxsh
+            cw := gd >> c.hs.max(0)
+            chh := gd >> c.vs.max(0)
+            x0 := gx * cw
+            y0 := gy * chh
+            if x0 < c.w and y0 < c.h
+                sub.push(chan(cw.min(c.w - x0), chh.min(c.h - y0), c.hs, c.vs))
+                idx.push(i)
+                idx.push(x0)
+                idx.push(y0)
+        i += 1
+    if sub.len() == 0
+        return
+    out := decode_modular(mut b, mut sub, stream, has_gt, gtree, gcode, 0, logtab)?
+    inverse_transforms(mut sub, out.trs, bits)?
+    if sub.len() * 3 != idx.len()
+        return bad(JxlKind.BadStream, "a group's transforms change its channel count")
+    for k, sc in sub.enumerate()
+        ci := idx[k * 3]
+        x0 := idx[k * 3 + 1]
+        y0 := idx[k * 3 + 2]
+        cw := chans[ci].w
+        mut d := chans[ci].d
+        mut y := 0
+        while y < sc.h
+            mut x := 0
+            while x < sc.w
+                d[(y0 + y) * cw + x0 + x] = sc.d[y * sc.w + x]
+                x += 1
+            y += 1
+        chans[ci].d = d
+
+fn decode_frame(mut b Br, f FrameHdr, m Meta, logtab List[int]) Decoded ! JxlError
+    mut fw := f.cw
+    mut fh := f.ch
+    if f.ups > 1
+        return bad(JxlKind.Unsupported, "an upsampled frame")
+    if f.lf_level > 0
+        fw = cdiv(fw, 1 << (3 * f.lf_level))
+        fh = cdiv(fh, 1 << (3 * f.lf_level))
+    if fw <= 0 or fh <= 0 or fw * fh > image.MAX_PIXELS
+        return bad(JxlKind.Unsupported, "a frame of {fw}x{fh}")
+    gd := 128 << f.gshift
+    ngx := cdiv(fw, gd)
+    ngy := cdiv(fh, gd)
+    ng := ngx * ngy
+    lgx := cdiv(fw, gd * 8)
+    lgy := cdiv(fh, gd * 8)
+    nlg := lgx * lgy
+    ntoc := if ng == 1 and f.npasses == 1 then 1 else 2 + nlg + ng * f.npasses
+    toc := read_toc(mut b, ntoc, logtab)?
+    if not f.modular
+        return bad(JxlKind.Unsupported, "a VarDCT (lossy) frame (std.jxl.7)")
+    if (f.flags & 19) != 0
+        return bad(JxlKind.Unsupported, "patches, splines or noise")
+    single := ntoc == 1
+    mut s := if single then b else br_at(b.data, toc.offs[0], toc.offs[0] + toc.sizes[0])
+    if not s.flag()
+        s.skip(48)
+    has_gt := s.flag()
+    mut gtree := Tree(prop: [], val: [], left: [], pred: [], off: [], mul: [], leaves: 0)
+    mut gcode := empty_code()
+    if has_gt
+        gtree = read_tree(mut s, logtab)?
+        gcode = read_code(mut s, gtree.leaves, logtab)?
+    bits := m.depth.bits
+    ncol := if m.space == 1 and not m.xyb then 1 else 3
+    mut chans := List[Chan]()
+    mut i := 0
+    while i < ncol
+        chans.push(chan(fw, fh, 0, 0))
+        i += 1
+    for e in m.extras
+        if e.shift != 0
+            return bad(JxlKind.Unsupported, "a subsampled extra channel")
+        chans.push(chan(fw, fh, 0, 0))
+    for mut c in chans
+        c.d = zeros(c.w * c.h)
+    out := decode_modular(mut s, mut chans, 0, has_gt, gtree, gcode, gd, logtab)?
+    i = out.stop
+    while i < chans.len()
+        chans[i].d = zeros(chans[i].w * chans[i].h)
+        i += 1
+    if out.stop < chans.len()
+        mut lg := 0
+        while lg < nlg
+            mut s2 := if single then s else br_at(
+                b.data,
+                toc.offs[1 + lg],
+                toc.offs[1 + lg] + toc.sizes[1 + lg],
+            )
+            decode_group(
+                mut s2,
+                mut chans,
+                out.stop,
+                1 + nlg + lg,
+                has_gt,
+                gtree,
+                gcode,
+                bits,
+                lg % lgx,
+                lg / lgx,
+                gd * 8,
+                3,
+                1000,
+                logtab,
+            )?
+            if single
+                s = s2
+            lg += 1
+        mut p := 0
+        while p < f.npasses
+            mn := pass_shift_min(f, p)
+            mx := pass_shift_max(f, p)
+            mut g := 0
+            while g < ng
+                k := 2 + nlg + p * ng + g
+                mut s2 := if single then s else br_at(
+                    b.data,
+                    toc.offs[k],
+                    toc.offs[k] + toc.sizes[k],
+                )
+                decode_group(
+                    mut s2,
+                    mut chans,
+                    out.stop,
+                    1 + 3 * nlg + 17 + p * ng + g,
+                    has_gt,
+                    gtree,
+                    gcode,
+                    bits,
+                    g % ngx,
+                    g / ngx,
+                    gd,
+                    mn,
+                    mx,
+                    logtab,
+                )?
+                if single
+                    s = s2
+                g += 1
+            p += 1
+    inverse_transforms(mut chans, out.trs, bits)?
+    if chans.len() != ncol + m.extras.len()
+        return bad(JxlKind.BadStream, "the transforms change the channel count")
+    b.pos = toc.end * 8
+    Decoded(chans: chans, w: fw, h: fh)
+
+# ---------------------------------------------------------------- container (18181-2, std.jxl.4)
+
+fn codestream(data bytes) bytes ! JxlError
+    if data.len() >= 2 and data[0].to_int() == 255 and data[1].to_int() == 10
+        return data
+    if not is_jxl(data)
+        return bad(JxlKind.NotJxl, "no JPEG XL signature")
+    mut pos := 0
+    mut parts := List[(int, int, int)]()
+    while pos + 8 <= data.len()
+        mut size := data.u32_be(pos)
+        typ := data[pos + 4..pos + 8]
+        mut hdr := 8
+        if size == 1
+            if pos + 16 > data.len()
+                return bad(JxlKind.Truncated, "the data ends inside a box header")
+            size = data.u32_be(pos + 8) * 4294967296 + data.u32_be(pos + 12)
+            hdr = 16
+        elif size == 0
+            size = data.len() - pos
+        if size < hdr
+            return bad(JxlKind.BadStream, "a box shorter than its header")
+        if pos + size > data.len()
+            return bad(JxlKind.Truncated, "the data ends inside a box")
+        if typ == b"jxlc"
+            parts.push((0, pos + hdr, pos + size))
+        elif typ == b"jxlp"
+            if size < hdr + 4
+                return bad(JxlKind.BadStream, "a jxlp box without its index")
+            idx := data.u32_be(pos + hdr) & 2147483647
+            parts.push((idx, pos + hdr + 4, pos + size))
+        elif typ == b"brob" or typ == b"jbrd"
+            pos += size
+            continue
+        pos += size
+    if parts.len() == 0
+        return bad(JxlKind.BadStream, "a container without a codestream box")
+    sorted := parts.sorted()
+    mut out := b""
+    for p in sorted
+        out = out.concat(data[p.1..p.2])
+    out
+
+## Whether `data` starts with a JPEG XL signature: the bare codestream (FF 0A) or the
+## container's signature box (std.jxl.1).
+pub fn is_jxl(data bytes) bool
+    if data.len() >= 2 and data[0].to_int() == 255 and data[1].to_int() == 10
+        return true
+    data.len() >= 12 and data[0..12] == b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a"
+
+struct Head
+    cs bytes
+    size Size
+    meta Meta
+    pos int
+
+fn read_head(data bytes) Head ! JxlError
+    cs := codestream(data)?
+    if cs.len() < 2 or cs[0].to_int() != 255 or cs[1].to_int() != 10
+        return bad(JxlKind.NotJxl, "no codestream signature")
+    mut b := br_at(cs, 2, cs.len())
+    size := read_size(mut b)
+    meta := read_meta(mut b)
+    if b.over
+        return bad(JxlKind.Truncated, "the data ends inside the image header")
+    Head(cs: cs, size: size, meta: meta, pos: b.pos)
+
+## The image header (std.jxl.2): size, bit depth, channels and animation, without
+## decoding pixels.
+pub fn info(data bytes) Info ! JxlError
+    h := read_head(data)?
+    m := h.meta
+    mut alpha := false
+    for e in m.extras
+        if e.kind == 0
+            alpha = true
+    Info(
+        width: h.size.w,
+        height: h.size.h,
+        depth: m.depth.bits,
+        float: m.depth.float,
+        grey: m.space == 1,
+        alpha: alpha,
+        animated: m.anim,
+        lossy: m.xyb,
+        orientation: m.orientation,
+    )
+
+# ICC profile (B.3 of 18181-1): read and dropped; the output is the decoded samples.
+fn icc_ctx(i int, b1 int, b2 int) int
+    if i <= 128
+        return 0
+    l1 := (b1 >= 65 and b1 <= 90) or (b1 >= 97 and b1 <= 122)
+    d1 := (b1 >= 48 and b1 <= 57) or b1 == 46 or b1 == 44
+    p1 := if l1 then 0 elif d1 then 1 elif b1 <= 1 then 2 + b1 elif b1 < 16 then 4 elif b1 > 240
+        and b1 < 255 then 5 elif b1 == 255 then 6 else 7
+    l2 := (b2 >= 65 and b2 <= 90) or (b2 >= 97 and b2 <= 122)
+    d2 := (b2 >= 48 and b2 <= 57) or b2 == 46 or b2 == 44
+    p2 := if l2 then 0 elif d2 then 1 elif b2 < 16 then 2 elif b2 > 240 then 3 else 4
+    1 + p1 + 8 * p2
+
+fn skip_icc(mut b Br, logtab List[int]) ! JxlError
+    size := b.u64()
+    if size > (1 << 28)
+        return bad(JxlKind.BadStream, "an ICC profile above 256 MiB")
+    code := read_code(mut b, 41, logtab)?
+    mut r := reader(b, code, 0)
+    mut b1 := 0
+    mut b2 := 0
+    mut i := 0
+    while i < size
+        v := r.read(icc_ctx(i, b1, b2))?
+        b2 = b1
+        b1 = v & 255
+        if r.b.over
+            return bad(JxlKind.Truncated, "the data ends inside the ICC profile")
+        i += 1
+    r.check_end()?
+    b = r.b
+
+fn sample8(v int, maxv int) int
+    if v <= 0
+        return 0
+    if v >= maxv
+        return 255
+    (v * 510 + maxv) / (2 * maxv)
+
+# The frame's samples as RGBA (std.jxl.5): colour channels scaled from the image's bit
+# depth to 8 bits, grey copied to R, G and B, alpha from the first alpha extra channel
+# (255 when there is none).
+fn to_rgba(dc Decoded, m Meta) List[int] ! JxlError
+    if m.xyb
+        return bad(JxlKind.Unsupported, "XYB colour (lossy modular)")
+    if m.depth.float
+        return bad(JxlKind.Unsupported, "floating-point samples")
+    maxv := (1 << m.depth.bits) - 1
+    grey := dc.chans.len() - m.extras.len() == 1
+    mut ai := -1
+    mut amax := 255
+    mut k := m.extras.len() - 1
+    while k >= 0
+        if m.extras[k].kind == 0
+            ai = dc.chans.len() - m.extras.len() + k
+            amax = (1 << m.extras[k].depth.bits) - 1
+        k -= 1
+    n := dc.w * dc.h
+    mut px := zeros(n * 4)
+    r := dc.chans[0].d
+    g := if grey then r else dc.chans[1].d
+    bl := if grey then r else dc.chans[2].d
+    mut i := 0
+    while i < n
+        px[i * 4] = sample8(r[i], maxv)
+        px[i * 4 + 1] = sample8(g[i], maxv)
+        px[i * 4 + 2] = sample8(bl[i], maxv)
+        px[i * 4 + 3] = if ai >= 0 then sample8(dc.chans[ai].d[i], amax) else 255
+        i += 1
+    px
+
+fn rgba_image(w int, h int, px List[int]) image.Image
+    mut out := List[u8]()
+    out.reserve(px.len())
+    for v in px
+        out.push(v.to_u8())
+    image.Image(width: w, height: h, pixels: bytes.from_list(out))
+
+# Places a frame on the canvas (F.2 blending): replace, or alpha blend when the frame
+# says so and has alpha.
+fn blend_onto(mut canvas List[int], cw int, chh int, px List[int], f FrameHdr, fw int, fh int)
+    mut y := 0
+    while y < fh
+        cy := y + f.y0
+        if cy >= 0 and cy < chh
+            mut x := 0
+            while x < fw
+                cx := x + f.x0
+                if cx >= 0 and cx < cw
+                    s := (y * fw + x) * 4
+                    d := (cy * cw + cx) * 4
+                    if f.blend == 2
+                        sa := px[s + 3]
+                        da := canvas[d + 3]
+                        oa := sa + da * (255 - sa) / 255
+                        mut c := 0
+                        while c < 3
+                            if oa == 0
+                                canvas[d + c] = 0
+                            else
+                                canvas[d + c] = (px[s + c] * sa + canvas[d + c] * da * (255 - sa) / 255)
+                                    / oa
+                            c += 1
+                        canvas[d + 3] = oa
+                    elif f.blend == 1
+                        mut c := 0
+                        while c < 4
+                            canvas[d + c] = (canvas[d + c] + px[s + c]).min(255)
+                            c += 1
+                    else
+                        mut c := 0
+                        while c < 4
+                            canvas[d + c] = px[s + c]
+                            c += 1
+                x += 1
+        y += 1
+
+fn decode_all(data bytes, first_only bool) Animation ! JxlError
+    h := read_head(data)?
+    m := h.meta
+    logtab := logcount_table()
+    mut b := Br(data: h.cs, pos: h.pos, end: h.cs.len() * 8, over: false)
+    if m.icc
+        skip_icc(mut b, logtab)?
+    b.pad()
+    cw := h.size.w
+    chh := h.size.h
+    if cw * chh > image.MAX_PIXELS
+        return bad(JxlKind.Unsupported, "an image larger than image.MAX_PIXELS")
+    if m.preview
+        pf := read_frame_header(mut b, m, m.preview_size.w, m.preview_size.h)
+        _ := decode_frame(mut b, pf, m, logtab)?
+    mut frames := List[Frame]()
+    mut canvas := zeros(cw * chh * 4)
+    mut refs := List[List[int]]()
+    mut k := 0
+    while k < 4
+        refs.push(List[int]())
+        k += 1
+    mut guard := 0
+    while true
+        guard += 1
+        if guard > 100000
+            return bad(JxlKind.Unsupported, "more than 100000 frames")
+        f := read_frame_header(mut b, m, cw, chh)
+        if b.over
+            return bad(JxlKind.Truncated, "the data ends inside a frame header")
+        if f.kind == 1 or f.lf_level > 0
+            return bad(JxlKind.Unsupported, "an LF frame")
+        dc := decode_frame(mut b, f, m, logtab)?
+        px := to_rgba(dc, m)?
+        if f.kind == 0 or f.kind == 3
+            if f.blend != 0 or f.has_crop
+                src := refs[f.source]
+                canvas = if src.len() == cw * chh * 4 then src else zeros(cw * chh * 4)
+                if f.blend > 2
+                    return bad(JxlKind.Unsupported, "blend mode {f.blend}")
+                blend_onto(mut canvas, cw, chh, px, f, dc.w, dc.h)
+            else
+                canvas = px
+            if not f.is_last and (f.duration == 0 or f.save_as != 0)
+                refs[f.save_as] = canvas
+            if (m.anim and f.duration > 0) or f.is_last
+                ms := if m.anim
+                    and m.tps_num > 0 then f.duration * 1000 * m.tps_den / m.tps_num else 0
+                frames.push(Frame(img: rgba_image(cw, chh, canvas), delay_ms: ms))
+                if first_only
+                    break
+        elif f.kind == 2
+            mut full := zeros(cw * chh * 4)
+            blend_onto(mut full, cw, chh, px, f, dc.w, dc.h)
+            refs[f.save_as] = full
+        if f.is_last
+            break
+    Animation(width: cw, height: chh, loops: m.loops, frames: frames)
+
+## The picture as RGBA (std.jxl.5): the first displayed frame of an animation.
+pub fn decode(data bytes) image.Image ! JxlError
+    a := decode_all(data, true)?
+    fr := a.frames.first() else return bad(JxlKind.BadStream, "no frame is shown")
+    fr.img
+
+## Every shown frame on the canvas (std.jxl.9).
+pub fn decode_animation(data bytes) Animation ! JxlError
+    decode_all(data, false)
