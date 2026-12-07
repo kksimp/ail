@@ -78,6 +78,9 @@ fn list_remove_at(xs List[int], i int, size int)
     p := list_addr(xs)
     n := load64(p)
     data := load64(p + 16)
+    # Element `i` goes and the tail moves down over it (ADR 1541).
+    if store_wb_on()
+        store_wb_list(p, i, n)
     # The tail moves down in one block move (ail#1808).
     copy_list(data + size * i, data + size * (i + 1), size * (n - 1 - i))
     store64(p, n - 1)
@@ -88,21 +91,32 @@ fn list_insert(xs List[int], i int, w int, size int)
     n := load64(p)
     if n == load64(p + 8)
         list_grow(p, size)
+    # The tail moves up a place (ADR 1541).
+    if store_wb_on()
+        store_wb_list(p, i, n)
     data := load64(p + 16)
     copy_back(data + size * (i + 1), data + size * i, size * (n - i))
     list_set_word(data, size, i, w)
     store64(p, n + 1)
 
 fn list_clear(xs List[int])
-    store64(list_addr(xs), 0)
+    p := list_addr(xs)
+    if store_wb_on()
+        store_wb_list(p, 0, load64(p))
+    store64(p, 0)
 
 ## `xs.pop()` after the caller has seen the list is not empty.
 fn list_drop_last(xs List[int])
     p := list_addr(xs)
-    store64(p, load64(p) - 1)
+    n := load64(p)
+    if store_wb_on()
+        store_wb_list(p, n - 1, n)
+    store64(p, n - 1)
 
 fn list_reverse(xs List[int], size int)
     p := list_addr(xs)
+    if store_wb_on()
+        store_wb_list(p, 0, load64(p))
     data := load64(p + 16)
     mut i := 0
     mut j := load64(p) - 1
@@ -216,6 +230,9 @@ fn list_sort(xs List[int], kind int)
     n := load64(p)
     if n < 2
         return
+    # Strings and lists move in place: the barrier for each first (ADR 1541).
+    if kind == 1 or kind >= 8
+        store_wb_list(p, 0, n)
     if n >= 64 and (kind == 0 or kind == 2) and sort_radix(load64(p + 16), n, kind)
         return
     if n >= 64 and kind == 1
@@ -311,7 +328,11 @@ fn list_extreme(xs List[int], kind int, greatest int) int
 
 ## `xs.swap(i, j)` for indexes already checked (type.coll.7).
 fn list_swap(xs List[int], i int, j int, size int)
-    data := load64(list_addr(xs) + 16)
+    p := list_addr(xs)
+    if store_wb_on()
+        store_wb_list(p, i, i + 1)
+        store_wb_list(p, j, j + 1)
+    data := load64(p + 16)
     a := list_get_word(data, size, i)
     list_set_word(data, size, i, list_get_word(data, size, j))
     list_set_word(data, size, j, a)

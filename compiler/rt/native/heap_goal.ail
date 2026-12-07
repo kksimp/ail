@@ -162,6 +162,17 @@ fn hg_pause()
     hset(HG_ALL, whole)
     hset(HG_TEND, now)
 
+## The first stop of a low-pause collection (gc_inc.ail), from `HG_T0`: counted
+## in the pauses and in the time spent collecting, not as a collection.
+fn hg_pause_part()
+    mut took := hg_now() - hs(HG_T0)
+    if took < 0
+        took = 0
+    hset(HG_PAUSE, hs(HG_PAUSE) + took)
+    if took > hs(HG_PMAX)
+        hset(HG_PMAX, took)
+    hset(HG_GC, hs(HG_GC) + took)
+
 ## The goal after the pause `hg_pause` counted: the slack follows the share of
 ## time spent collecting.
 fn hg_goal_after(live int) int
@@ -237,6 +248,10 @@ fn hg_goal_after(live int) int
     if goal < floor
         goal = floor
     goal = ha_cap(goal, live / 4 * HG_SLACK_MIN, floor)
+    # The low-pause collector starts its mark at four fifths of the goal and
+    # ends it near the goal (gc_inc.ail).
+    if hs(H_GCMODE) != 0
+        goal = goal / 5 * 4
     hg_release(goal)
     goal
 

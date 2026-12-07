@@ -1998,6 +1998,10 @@ fn main()
     print(1)
 ```
 
+`ail build --gc low-pause|default` chooses the collector of the executable it writes, over the
+choice `mem.gc.11` makes and over the `ail.pkg` key (`mod.pkg.13`); `ail help build` names the
+rule. Any other value, or `--gc` with no value, prints the usage line and exits 2.
+
 ## Performance remarks
 
 **tool.perf.1** — `ail perf --explain FN FILE` compiles `FILE` natively and,
