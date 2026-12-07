@@ -41,7 +41,8 @@ with size 0. Other boxes (`Exif`, `xml `, `jumb`, `jbrd`, `brob`) are skipped. *
 RGBA at 8 bits, as `png.decode` and `webp.decode` do. Integer samples of `n` bits become `round(v * 255 / (2^n - 1))`,
 halves up, clamped to 0 and 255; one colour channel is copied to R, G and B; alpha is the first extra channel of type
 alpha, scaled the same way from its own depth, or 255. An embedded ICC profile is read and not applied: the output is the
-decoded samples. The orientation is not applied. *(ADR 1546)*
+decoded samples, and an XYB image described by one comes out in linear sRGB, as libjxl's decoder gives it with no
+colour management. The orientation is not applied. *(ADR 1546)*
 
 **std.jxl.6** — *(experimental)* Modular frames (18181-1 H) decode in full. That covers the entropy codes of annex C (prefix codes and ANS with
 alias tables, hybrid integers, context maps with move-to-front, LZ77 with the special distances), MA trees with all
@@ -52,7 +53,7 @@ every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl w
 grey with alpha, 16-bit, palettes, several groups, a container file and an animation. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
-parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, an ICC profile or a
+parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, a
 custom opsin matrix on an XYB image, a shown
 lossy modular frame, patches with extra channels or with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame, floating-point samples, blend modes other than
