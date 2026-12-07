@@ -1,4 +1,4 @@
-# 1543. HTTP/2 extended CONNECT and tunnel streams; `net.wait_readable`
+# 1544. HTTP/2 extended CONNECT and tunnel streams; `net.wait_readable`
 
 - **Status:** Accepted
 - **Date:** 2026-12-07
