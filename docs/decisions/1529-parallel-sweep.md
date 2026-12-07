@@ -46,7 +46,8 @@ before 110 87 89 95 97 / 120 94 122 97 102, after 54 67 58 64 71 / 67 66 56 62 5
   out of the pause on one thread too, but the next goal needs the live bytes,
   which the mark would have to count, and every heap walker (census, leak
   report, verify, in-place list growth) would meet unswept pages. A larger
-  change for a later ADR if one-thread pauses matter.
+  change for a later ADR if one-thread pauses matter. Taken up by
+  [ADR 1540](1540-lazy-sweep.md).
 - **Incremental or concurrent marking:** needs write barriers on every pointer
   store; left for later by Kaleb's coordinator (no collector change for every
   program; an opt-in one is weighed only if pauses stay far above 10 ms).
