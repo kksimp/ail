@@ -50,6 +50,9 @@ H_INSL := 299
 ## The work of the running mark (all threads) and of the last one.
 H_IWORK := 444
 H_IWLAST := 445
+## Threads in a mark slice now (`gc_inc_timed`): work they took from a stack
+## may not be queued anywhere yet, so the mark is not idle.
+H_IBUSY := 448
 
 GI_TIMED := 16
 ## The least and most work of one slice. A pointer followed is mostly a cache
@@ -188,6 +191,31 @@ fn gc_inc_start(a int) bool
 fn gc_inc_finish()
     gc_stop_world()
     hg_begin()
+    gc_inc_finish_stopped()
+
+## No thread was seen with mark work (`gc_inc_end`): stop and look again. That
+## look runs while the threads move entries between stacks, so work can turn
+## up again, up to a whole heap's worth just after the start: the stop marks at
+## most one slice, and when work is still left it lets the threads go on
+## marking. True when the mark ended.
+fn gc_inc_try_end() bool
+    gc_stop_world()
+    t0 := hg_now()
+    hset(HG_T0, t0)
+    gc_inc_take_all()
+    atomic_add(heap_state() + 8 * H_IWORK, gc_inc_drain(GI_SLICE_MAX))
+    if load64(gc_stack() + 16) != 0
+        hg_pause_part()
+        gc_start_world()
+        gc_inc_wake_helpers()
+        return false
+    hg_begin()
+    hset(HG_T0, t0)
+    gc_inc_finish_stopped()
+    true
+
+## The rest of the finish, the world stopped.
+fn gc_inc_finish_stopped()
     tb_flush()
     gc_inc_take_all()
     mut work := hs(H_IWORK)
@@ -235,7 +263,11 @@ fn gc_inc_timed(c int, budget int) int
     m := heap_state()
     n := atomic_add(m + 8 * H_INSL, 1)
     t0 := if n % GI_TIMED == 0 then hg_now() else 0
+    if c != 0
+        atomic_add(m + 8 * H_IBUSY, 1)
     done := if c == 0 then gc_inc_drain(budget) else gc_inc_work(c, budget)
+    if c != 0
+        atomic_add(m + 8 * H_IBUSY, -1)
     if t0 != 0
         atomic_add(m + 8 * HG_GC, (hg_now() - t0).max(0) * GI_TIMED)
     atomic_add(m + 8 * H_IWORK, done)
@@ -418,9 +450,11 @@ fn gc_inc_work(c int, budget int) int
             take := n.min(GI_TAKE)
             for i in 0..take
                 store64(load64(c) + 8 * i, load64(load64(g) + 8 * (n - take + i)))
+            # Queued here before the shared stack lets go of them, so the
+            # entries are always in one count (`gc_inc_idle`).
+            atomic_store(c + 16, take)
             atomic_store(g + 16, n - take)
             gcp_unlock(m)
-            store64(c + 16, take)
             top = take
             if take == 0
                 return done
@@ -453,9 +487,12 @@ fn gc_inc_work(c int, budget int) int
             gc_par_spill(c)
     done
 
-## Whether no thread has work queued: the shared stack and every thread's
-## are empty (read without stopping them, so only a hint).
+## Whether no thread has mark work: none is in a slice, and the shared stack
+## and every thread's are empty (read without stopping them, so a hint; a
+## wrong one only makes the finish's stop longer).
 fn gc_inc_idle() bool
+    if atomic_load(heap_state() + 8 * H_IBUSY) != 0
+        return false
     if atomic_load(gc_stack() + 16) != 0
         return false
     t := hs(H_TBLK)
@@ -487,12 +524,13 @@ fn gc_inc_pay()
     elif gc_inc_idle()
         gc_inc_end()
 
-## No thread has mark work left: finish the mark, under the allocation lock.
+## No thread has mark work left: finish the mark, under the allocation lock,
+## unless work turns up (`gc_inc_try_end`).
 fn gc_inc_end()
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     if hs(H_MARKING) != 0
-        gc_inc_finish()
+        _ := gc_inc_try_end()
     atomic_store(global(ALLOC_OWNER), 0)
     unlock(global(ALLOC_LOCK))
 
