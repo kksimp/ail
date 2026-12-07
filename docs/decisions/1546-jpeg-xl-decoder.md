@@ -52,6 +52,9 @@ patches, splines, noise and the XYB colour space.
 - **Extra channels upsampled apart (2026-12-07).** libjxl's extra-channel resampling codes alpha at 1 / (its factor
   / the frame's) of the frame's size, as a modular channel with that shift. It is upsampled from there by its own
   factor with the frame's weights. Within 1 on 3 fixtures and 14 sweep files.
+  libjxl also adds patches to frames it upsamples by itself at high distances. They go on before upsampling, at the
+  coded size. Adding them after upsampling, at full size, was off by up to 70 levels. Within 1 on 2 fixtures and 5
+  sweep files.
 - **No LF smoothing after an LF frame (2026-12-07).** A frame whose LF comes from an LF frame skips adaptive LF
   smoothing in libjxl's decoder. Smoothing it was off by up to 18 levels at distances of 3 and more, which a random
   sweep of encoder options found. The distance-1 fixtures had hidden it.

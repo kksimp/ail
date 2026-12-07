@@ -58,7 +58,7 @@ grey with alpha, 16-bit, palettes, several groups, a container file, an animatio
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
 parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled apart from the colour in a reference frame or with patches, chroma subsampling with extra channels, an XYB image with the PQ or an unknown transfer, a
-custom opsin matrix on an XYB image, patches on an upsampled frame, patches on integer samples (lossless
+custom opsin matrix on an XYB image, patches on integer samples (lossless
 frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame that is not XYB, blend modes 5 and up, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
 
@@ -67,7 +67,8 @@ sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block 
 their permutations, the 27 transforms (DCT from 2x2 to 256x256, identity, the AFV corner transforms), dequantization
 with the default tables, chroma from luma, Gaborish, the edge-preserving filter at 1 to 3 passes, 2x, 4x and 8x upsampling
 (K.2: the default or the header's weights, with extra channels and on modular frames; an extra channel upsampled by
-more than the frame is coded that much smaller in the modular image and upsampled by its own factor),
+more than the frame is coded that much smaller in the modular image and upsampled by its own factor; patches are
+added before upsampling, in the frame's coded size),
 patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. A lossy (XYB)
 modular frame takes Gaborish, the edge-preserving filter (every block with the header's sigma for modular frames),
 upsampling and XYB to RGB as a VarDCT frame does. The linear sRGB this
