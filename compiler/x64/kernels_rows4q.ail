@@ -2,7 +2,8 @@
 ## one kernel, four rows side by side. The definition is `rows4q_def` in compiler/rt/native/rows_q4k.ail (the words of the block
 ## are described there). First the activation sums of every sub-block of 32 columns of each plane go to the scratch as words
 ## (`vpmaddubsw` against ones, `vpmaddwd`, a horizontal add). Then per super-block: the 12 scale bytes of each of the four rows
-## are unpacked (as `bq_sm`) to eight scales and eight mins, widened to words on the stack; each row's 128 bytes of nibbles are
+## are unpacked (as `bq_sm`, two rows a register by `vpshufb` and masks) to eight scales, each stored as a doubleword of two
+## equal words for `vpbroadcastd`, and eight mins as words, on the stack; each row's 128 bytes of nibbles are
 ## split (`vpand`, `vpsrlw`) and each sub-block is multiplied with the plane's 32 activations by `vpmaddubsw` (a nibble times
 ## an `i8`, two to a word, below 2^12) and added into the row's doubleword accumulator times the sub-block's scale by
 ## `vpdpwssd`, so a plane's accumulator ends as `sumi` exactly. The four rows' accumulators are reduced into one register
@@ -10,7 +11,8 @@
 ## planes are widened and joined as `s0 + (s1 << 8) + (s2 << 16)` in 64 bits and made doubles exactly (`vpaddq` of
 ## 1.5 * 2^52 and `vsubpd` of it, exact below 2^51); one plane is converted directly. With `d` and `dmin` of the four rows
 ## (`vcvtph2ps`, `vcvtps2pd`), the term `sx * (d * sumi - dmin * summs)` is formed with separate `vmulpd` and `vsubpd` in the
-## AIL order and added to each row's sum on the stack: each row's chain is the scalar one, bit for bit.
+## AIL order and added to each row's sum (one plane: in ymm10, with each pair of sub-blocks' activations loaded once into ymm4
+## and ymm5 for the four rows; three planes: on the stack): each row's chain is the scalar one, bit for bit.
 ## rdi = blk, rsi = the super-block of row 0 (row `r` at `+ r * rb`: r8, r9, r10 = rb, 2 rb, 3 rb), rcx the super-block's
 ## activations of plane 0 (plane `p` at `+ p * r11`, r11 = the columns), rbx its activation sums (plane `p` at `+ p * r13`,
 ## r13 = 16 nb), r12 the super-blocks left, rax, rdx, r14, r15 scratch. ymm0 to ymm11 the accumulators (plane `p`, row `r`
