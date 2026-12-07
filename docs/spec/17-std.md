@@ -2825,6 +2825,26 @@ fn main() !
     tunnel(l.accept()?)?
 ```
 
+**std.net.117** — `wait_readable(conns List[Conn], ms int) int ! NetError` waits until one of `conns` has something to read and returns its index; when several have, the lowest. A connection is ready when it holds bytes already read into its buffer or decrypted TLS plaintext, when its socket has bytes, or when it has reached its end or failed (a read then says which). It returns -1 when none is ready after `ms` milliseconds; 0 or less polls once without waiting. It reads nothing, so a TLS connection that is ready may still wait in `read_bytes` for the rest of a record. An empty list or more than 1024 connections fails with kind `other`, a closed connection with kind `closed`. With it one task serves several connections, each still used from that task alone (std.net.41). *(ADR 1543)*
+
+```ail norun rules=std.net.117
+use std.net
+
+fn main() !
+    l := net.listen("127.0.0.1:8080")?
+    a := l.accept()?
+    b := l.accept()?
+    while true
+        i := net.wait_readable([a, b], 30000)?
+        if i < 0
+            break
+        c := if i == 0 then a else b
+        got := c.read_bytes(4096)?
+        if got.len() == 0
+            break
+        print("{i}: {got.len()} bytes")
+```
+
 **std.net.79** — A signature that a certificate's issuer made is checked once per process: the TLS client keeps the pairs (certificate, issuer certificate) whose signature verified, as SHA-256 digests of their DER bytes, up to 256 pairs, oldest replaced first, behind a lock. The result depends on those two certificates alone, so a later handshake that sends the same chain skips the signature checks of the chain and still checks everything else (dates, names, usage, constraints, trust) and the server's own CertificateVerify signature. *(ADR 1372)*
 
 ```ail norun rules=std.net.79
