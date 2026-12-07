@@ -37,7 +37,8 @@ patches, splines, noise and the XYB colour space.
   profile comes out in linear sRGB, which is what libjxl's decoder gives with no colour management (applying the
   profile needs a colour management module). The HDR transfers stay `Unsupported`: PQ was tried, and libjxl's output
   fits linear 1.0 = 255 nits whatever the intensity target, but differs by up to 13 levels near black on saturated
-  colours, so it is not yet matched.
+  colours: there a channel is the small difference of large terms, and libjxl's 32-bit rounding, which PQ's steep
+  slope near black magnifies, decides the level. It is not yet matched.
 - **Progressive (2026-12-07).** HF passes and LF frames decode. imagecodecs does not expose libjxl's progressive
   options, so `tools/jxl/libjxl_enc.py` calls libjxl's documented encoder API through ctypes to write those test files
   (`tools/jxl/progressive_fixtures.py`); the library stays the oracle. That an LF frame's B is taken relative to Y
@@ -58,8 +59,8 @@ patches, splines, noise and the XYB colour space.
 - **Speed (2026-12-07).** The pixel stages (reconstruction, Gaborish, the edge-preserving filter, XYB to RGB, RGBA
   packing) and the HF groups, when each has its own section, run on all cores with `par`; the rest is in order. XYB to
   sRGB maps linear values to codes through a table of thresholds instead of a `pow` per sample, with the same codes. A
-  1600x1200 lossy photo decodes in about 0.45 s on 4 cores (1.25 s before); libjxl takes 0.03 s on 4 cores, 0.09 s on
-  one.
+  1600x1200 lossy photo decodes in about 0.31 s on 4 cores (1.25 s before); libjxl takes 0.03 s on 4 cores, 0.09 s on
+  one. A still 8-bit image goes from XYB straight to RGBA bytes, without the integer planes the general path keeps.
 - **Output.** RGBA at 8 bits like the other decoders; deeper samples are rounded half up. The ICC profile is read and
   not applied, as `png.decode` leaves `iCCP` alone.
 
