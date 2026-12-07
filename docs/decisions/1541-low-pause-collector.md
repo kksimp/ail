@@ -27,7 +27,10 @@ chosen per build.
    runs in slices. Heap words, not global slots: a new global slot is unsafe
    until a seed that knows it is pinned.
 2. The mark is a snapshot at its start (SATB): an object reachable then is
-   marked, and an object allocated during the mark is born marked. Before a
+   marked, and an object allocated during the mark is born marked; an
+   unzeroed one (`alloc_raw`) has its pointer-bearing words cleared then, since
+   its caller may reach the finish before filling it and a word left from an
+   old object would point at a block the sweep frees (2026-12-07). Before a
    store overwrites a word that may hold a heap pointer in an object that may
    be older than the mark, the old word goes to the marker:
    `if hs(H_MARKING) != 0: gc_wb(old)` (`gc_mode.ail`). Stores that fill a
