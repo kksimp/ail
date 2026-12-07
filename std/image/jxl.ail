@@ -307,7 +307,8 @@ struct Meta
     icc bool
     space int
     tf int
-    srgb bool
+    plain bool
+    up2_custom bool
 
 fn read_meta(mut b Br) Meta
     mut m := Meta(
@@ -325,7 +326,8 @@ fn read_meta(mut b Br) Meta
         icc: false,
         space: 0,
         tf: 13,
-        srgb: true,
+        plain: true,
+        up2_custom: false,
     )
     if not b.flag()
         extra := b.flag()
@@ -357,15 +359,15 @@ fn read_meta(mut b Br) Meta
         if not b.flag()
             m.icc = b.flag()
             m.space = b.enm()
-            if m.icc or m.space != 0
-                m.srgb = false
+            if m.icc or m.space > 1
+                m.plain = false
             if not m.icc
                 if m.space != 2
                     wp := b.enm()
                     if wp == 2
                         skip_xy(mut b)
                     if wp != 1
-                        m.srgb = false
+                        m.plain = false
                     if m.space != 1
                         pr := b.enm()
                         if pr == 2
@@ -373,28 +375,27 @@ fn read_meta(mut b Br) Meta
                             skip_xy(mut b)
                             skip_xy(mut b)
                         if pr != 1
-                            m.srgb = false
+                            m.plain = false
                 if b.flag()
                     _ := b.u(24)
-                    m.srgb = false
+                    m.plain = false
                 else
                     m.tf = b.enm()
-                    if m.tf != 13
-                        m.srgb = false
                 _ := b.enm()
         if extra
             if not b.flag()
                 b.skip(16 * 3 + 1)
-                m.srgb = false
+                m.plain = false
         b.extensions()
     if not b.flag()
         if m.xyb
             if not b.flag()
                 b.skip(16 * 16)
-                m.srgb = false
+                m.plain = false
         cw := b.u(3)
         if (cw & 1) != 0
             b.skip(16 * 15)
+            m.up2_custom = true
         if (cw & 2) != 0
             b.skip(16 * 55)
         if (cw & 4) != 0
@@ -2239,6 +2240,7 @@ struct Decoded
     w int
     h int
     rgb bool
+    xyb List[List[float]]
 
 fn decode_group(
     mut b Br,
@@ -2294,11 +2296,20 @@ fn decode_group(
             y += 1
         chans[ci].d = d
 
-fn decode_frame(mut b Br, f FrameHdr, m Meta, logtab List[int]) Decoded ! JxlError
+fn decode_frame(
+    mut b Br,
+    f FrameHdr,
+    m Meta,
+    logtab List[int],
+    xrefs List[List[List[float]]],
+) Decoded ! JxlError
     mut fw := f.cw
     mut fh := f.ch
-    if f.ups > 1
-        return bad(JxlKind.Unsupported, "an upsampled frame")
+    if f.ups > 2 or (f.ups == 2 and (f.modular or m.extras.len() > 0 or m.up2_custom))
+        return bad(JxlKind.Unsupported, "an upsampled frame ({f.ups}x)")
+    if f.ups == 2
+        fw = cdiv(fw, 2)
+        fh = cdiv(fh, 2)
     if f.lf_level > 0
         fw = cdiv(fw, 1 << (3 * f.lf_level))
         fh = cdiv(fh, 1 << (3 * f.lf_level))
@@ -2313,18 +2324,24 @@ fn decode_frame(mut b Br, f FrameHdr, m Meta, logtab List[int]) Decoded ! JxlErr
     nlg := lgx * lgy
     ntoc := if ng == 1 and f.npasses == 1 then 1 else 2 + nlg + ng * f.npasses
     toc := read_toc(mut b, ntoc, logtab)?
-    if (f.flags & 19) != 0
-        return bad(JxlKind.Unsupported, "patches, splines or noise")
+    if (f.flags & 17) != 0
+        return bad(JxlKind.Unsupported, "splines or noise")
+    if (f.flags & 2) != 0 and (f.modular or f.ups > 1 or m.extras.len() > 0)
+        return bad(
+            JxlKind.Unsupported,
+            "patches on a modular or upsampled frame or with extra channels",
+        )
     if not f.modular
-        dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh)?
+        dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
         return dv
     if f.gab or f.epf != 0
         return bad(JxlKind.Unsupported, "a restoration filter on a modular frame")
     single := ntoc == 1
     mut s := if single then b else br_at(b.data, toc.offs[0], toc.offs[0] + toc.sizes[0])
+    mut mlf := [0.03125, 0.25, 0.5]
     if not s.flag()
-        s.skip(48)
+        mlf = [s.f16(), s.f16(), s.f16()]
     has_gt := s.flag()
     mut gtree := Tree(prop: [], val: [], left: [], pred: [], off: [], mul: [], leaves: 0)
     mut gcode := empty_code()
@@ -2412,7 +2429,20 @@ fn decode_frame(mut b Br, f FrameHdr, m Meta, logtab List[int]) Decoded ! JxlErr
     if chans.len() != ncol + m.extras.len()
         return bad(JxlKind.BadStream, "the transforms change the channel count")
     b.pos = toc.end * 8
-    Decoded(chans: chans, w: fw, h: fh, rgb: false)
+    # An XYB modular frame (I.3, used as a patch source): Y, X and B scaled by the LF
+    # dequant factors, B relative to Y.
+    mut xyb := List[List[float]]()
+    if m.xyb and ncol == 3
+        mut px := List[float]()
+        mut py := List[float]()
+        mut pb := List[float]()
+        for k in 0..fw * fh
+            yv := chans[0].d[k].to_float() * mlf[1] / 128.0
+            py.push(yv)
+            px.push(chans[1].d[k].to_float() * mlf[0] / 128.0)
+            pb.push(chans[2].d[k].to_float() * mlf[2] / 128.0 + yv)
+        xyb = [px, py, pb]
+    Decoded(chans: chans, w: fw, h: fh, rgb: false, xyb: xyb)
 
 # ---------------------------------------------------------------- VarDCT (18181-1 I, std.jxl.8)
 
@@ -3555,8 +3585,61 @@ fn epf(
         cur = out
     cur
 
-# XYB to sRGB samples of `maxv` (I.3, the default opsin matrix and bias).
-fn xyb_to_srgb(img List[List[float]], n int, maxv int) List[Chan] ! JxlError
+# 2x upsampling (K.2) with the default weights: each output sample is a 5x5 weighted
+# sum of the input around it, clamped to that window's range; cropped to `ow` x `oh`.
+fn upsample2(a List[float], w int, h int, ow int, oh int) List[float]
+    wt := [
+        -0.017162,
+        -0.03452303,
+        -0.04022174,
+        -0.02921014,
+        -0.00624645,
+        0.14111091,
+        0.28896755,
+        0.00278718,
+        -0.01610267,
+        0.5666155,
+        0.03777607,
+        -0.01986694,
+        -0.03144731,
+        -0.01185068,
+        -0.00213539,
+    ]
+    mut out := zerosf(ow * oh)
+    mut y := 0
+    while y < oh
+        mut x := 0
+        while x < ow
+            sy := y / 2
+            sx := x / 2
+            oy := y % 2
+            ox := x % 2
+            mut acc := 0.0
+            mut lo := a[sy * w + sx]
+            mut hi := lo
+            mut iy := 0
+            while iy < 5
+                row := mirror(sy + iy - 2, h) * w
+                ky := if oy == 1 then 4 - iy else iy
+                mut ix := 0
+                while ix < 5
+                    kx := if ox == 1 then 4 - ix else ix
+                    p := a[row + mirror(sx + ix - 2, w)]
+                    i := ky.min(kx)
+                    j := ky.max(kx)
+                    acc += wt[i * 5 - i * (i - 1) / 2 + j - i] * p
+                    lo = lo.min(p)
+                    hi = hi.max(p)
+                    ix += 1
+                iy += 1
+            out[y * ow + x] = acc.max(lo).min(hi)
+            x += 1
+        y += 1
+    out
+
+# XYB to RGB samples of `maxv` (I.3, the default opsin matrix and bias), through the
+# sRGB transfer function when `srgb`, else linear. A grey image keeps the green channel.
+fn xyb_to_rgb(img List[List[float]], n int, maxv int, srgb bool) List[Chan]
     bias := 0.0037930732552754493
     cb := bias.cbrt()
     m := [
@@ -3587,7 +3670,8 @@ fn xyb_to_srgb(img List[List[float]], n int, maxv int) List[Chan] ! JxlError
         while c < 3
             mut v := m[c * 3] * lms[0] + m[c * 3 + 1] * lms[1] + m[c * 3 + 2] * lms[2]
             v = v.max(0.0).min(1.0)
-            e := if v <= 0.0031308 then 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
+            e := if not srgb then v else if v
+                <= 0.0031308 then 12.92 * v else 1.055 * v.pow(1.0 / 2.4) - 0.055
             out[c].d[i] = (e * maxv.to_float() + 0.5).floor().to_int().max(0).min(maxv)
             c += 1
         i += 1
@@ -3707,15 +3791,17 @@ fn decode_vardct(
     single bool,
     fw int,
     fh int,
+    xrefs List[List[List[float]]],
 ) Decoded ! JxlError
     if (f.flags & 32) != 0
         return bad(JxlKind.Unsupported, "a frame that takes its LF from an LF frame")
     if f.ycc
         return bad(JxlKind.Unsupported, "a recompressed JPEG (YCbCr VarDCT, std.jxl.10)")
-    if m.extras.len() > 0
-        return bad(JxlKind.Unsupported, "extra channels in a VarDCT frame")
-    if not m.srgb
-        return bad(JxlKind.Unsupported, "an XYB image whose colour space is not sRGB")
+    if not m.plain or (m.tf != 13 and m.tf != 8)
+        return bad(
+            JxlKind.Unsupported,
+            "an XYB image not in sRGB primaries with the sRGB or linear transfer",
+        )
     mut tab := vd_tab()
     gd := 128 << f.gshift
     bw := cdiv(fw, 8)
@@ -3726,6 +3812,9 @@ fn decode_vardct(
     nlg := lgx * cdiv(fh, gd * 8)
     # LF global (I.2.1)
     mut s := section(b, toc, 0, single)
+    mut patches := List[int]()
+    if (f.flags & 2) != 0
+        patches = read_patches(mut s, m, logtab)?
     mut mlf := [0.03125, 0.25, 0.5]
     if not s.flag()
         mlf = [s.f16(), s.f16(), s.f16()]
@@ -3750,6 +3839,25 @@ fn decode_vardct(
     if has_gt
         gtree = read_tree(mut s, logtab)?
         gcode = read_code(mut s, gtree.leaves, logtab)?
+    # Extra channels (alpha and the rest) are a modular image beside the XYB planes:
+    # the small ones here, the rest in the LF groups and the pass groups (G.1.3).
+    mut ech := List[Chan]()
+    for e in m.extras
+        if e.shift != 0
+            return bad(JxlKind.Unsupported, "a subsampled extra channel")
+        mut c := chan(fw, fh, 0, 0)
+        c.d = zeros(fw * fh)
+        ech.push(c)
+    mut estop := 0
+    mut etrs := List[Transform]()
+    if ech.len() > 0
+        eo := decode_modular(mut s, mut ech, 0, has_gt, gtree, gcode, gd, logtab)?
+        estop = eo.stop
+        etrs = eo.trs
+        mut k := estop
+        while k < ech.len()
+            ech[k].d = zeros(ech[k].w * ech[k].h)
+            k += 1
     if s.over
         return bad(JxlKind.Truncated, "the data ends inside the LF global section")
     mut v := Vd(
@@ -3807,6 +3915,23 @@ fn decode_vardct(
                     x += 1
                 y += 1
             k += 1
+        if estop < ech.len()
+            decode_group(
+                mut s2,
+                mut ech,
+                estop,
+                1 + nlg + lg,
+                has_gt,
+                gtree,
+                gcode,
+                m.depth.bits,
+                lg % lgx,
+                lg / lgx,
+                gd * 8,
+                3,
+                1000,
+                logtab,
+            )?
         nb := 1 + s2.u(ceil_log2(xb * yb))
         cw := cdiv(xb, 8)
         chh := cdiv(yb, 8)
@@ -3912,6 +4037,23 @@ fn decode_vardct(
                 gdb.min(bh - gy),
                 shift,
             )?
+            if estop < ech.len()
+                decode_group(
+                    mut s3,
+                    mut ech,
+                    estop,
+                    1 + 3 * nlg + 17 + p * ng + g,
+                    has_gt,
+                    gtree,
+                    gcode,
+                    m.depth.bits,
+                    g % ngx,
+                    g / ngx,
+                    gd,
+                    pass_shift_min(f, p),
+                    pass_shift_max(f, p),
+                    logtab,
+                )?
             if single
                 s = s3
             g += 1
@@ -3922,8 +4064,124 @@ fn decode_vardct(
         out = gaborish(out, fw, fh)
     if f.epf > 0
         out = epf(out, fw, fh, f.epf, v.sharp, v.qf, bw, gs)
-    chans := xyb_to_srgb(out, fw * fh, (1 << m.depth.bits) - 1)?
-    Decoded(chans: chans, w: fw, h: fh, rgb: true)
+    if patches.len() > 0
+        add_patches(mut out, fw, fh, patches, xrefs)?
+    mut ow := fw
+    mut oh := fh
+    if f.ups == 2
+        ow = f.cw
+        oh = f.ch
+        mut up := List[List[float]]()
+        for a in out
+            up.push(upsample2(a, fw, fh, ow, oh))
+        out = up
+    mut chans := xyb_to_rgb(out, ow * oh, (1 << m.depth.bits) - 1, m.tf == 13)
+    if m.space == 1
+        chans = [chans[1]]
+    if ech.len() > 0
+        inverse_transforms(mut ech, etrs, m.depth.bits)?
+        if ech.len() != m.extras.len()
+            return bad(JxlKind.BadStream, "the transforms change the extra channel count")
+        for c in ech
+            chans.push(c)
+    Decoded(chans: chans, w: ow, h: oh, rgb: true, xyb: List[List[float]]())
+
+# The patch dictionary (K.3): rectangles of a saved reference frame added to this
+# frame at listed positions. Each position is 8 ints: reference, x0, y0, width,
+# height, x, y, blend mode.
+fn read_patches(mut b Br, m Meta, logtab List[int]) List[int] ! JxlError
+    code := read_code(mut b, 10, logtab)?
+    mut r := reader(b, code, 0)
+    mut out := List[int]()
+    n := r.read(0)?
+    if n > 1048576
+        return bad(JxlKind.BadStream, "{n} patches")
+    mut i := 0
+    while i < n
+        rf := r.read(1)?
+        x0 := r.read(3)?
+        y0 := r.read(3)?
+        w := r.read(2)? + 1
+        h := r.read(2)? + 1
+        cnt := r.read(7)? + 1
+        if rf > 3 or cnt > 1048576 or out.len() > 16777216
+            return bad(JxlKind.BadStream, "a patch of reference {rf} used {cnt} times")
+        mut x := 0
+        mut y := 0
+        mut j := 0
+        while j < cnt
+            if j == 0
+                x = r.read(4)?
+                y = r.read(4)?
+            else
+                x += unpack_signed(r.read(6)?)
+                y += unpack_signed(r.read(6)?)
+            mut mode := 0
+            mut k := 0
+            while k <= m.extras.len()
+                md := r.read(5)?
+                if k == 0
+                    mode = md
+                if md >= 4 and m.extras.len() > 1
+                    _ := r.read(8)?
+                if md >= 3
+                    _ := r.read(9)?
+                k += 1
+            for v in [rf, x0, y0, w, h, x, y, mode]
+                out.push(v)
+            j += 1
+        i += 1
+    r.check_end()?
+    b = r.b
+    out
+
+# Patches are drawn after the restoration filters (K.3): replace, add or multiply.
+fn add_patches(
+    mut img List[List[float]],
+    fw int,
+    fh int,
+    ps List[int],
+    xrefs List[List[List[float]]],
+) ! JxlError
+    mut i := 0
+    while i < ps.len()
+        rf := ps[i]
+        x0 := ps[i + 1]
+        y0 := ps[i + 2]
+        w := ps[i + 3]
+        h := ps[i + 4]
+        x := ps[i + 5]
+        y := ps[i + 6]
+        mode := ps[i + 7]
+        i += 8
+        if mode == 0
+            continue
+        if mode > 3
+            return bad(JxlKind.Unsupported, "patch blend mode {mode}")
+        src := xrefs[rf]
+        if src.len() != 4
+            return bad(
+                JxlKind.BadStream,
+                "a patch from reference frame {rf}, which holds no XYB frame",
+            )
+        rw := src[3][0].to_int()
+        rh := src[3][1].to_int()
+        if x0 + w > rw or y0 + h > rh or x + w > fw or y + h > fh
+            return bad(JxlKind.BadStream, "a patch outside its frame")
+        mut c := 0
+        while c < 3
+            mut yy := 0
+            while yy < h
+                mut xx := 0
+                while xx < w
+                    sv := src[c][(y0 + yy) * rw + x0 + xx]
+                    at := (y + yy) * fw + x + xx
+                    img[c][at] = if mode
+                        == 1 then sv else if mode
+                        == 2 then img[c][at] + sv else img[c][at] * sv
+                    xx += 1
+                yy += 1
+            c += 1
 
 # The block layout of an LF group (I.2.2): varblocks in raster order of their top-left
 # 8x8 block, none crossing a group or another varblock.
@@ -4448,13 +4706,15 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         return bad(JxlKind.Unsupported, "an image larger than image.MAX_PIXELS")
     if m.preview
         pf := read_frame_header(mut b, m, m.preview_size.w, m.preview_size.h)
-        _ := decode_frame(mut b, pf, m, logtab)?
+        _ := decode_frame(mut b, pf, m, logtab, List[List[List[float]]]())?
     mut frames := List[Frame]()
     mut canvas := zeros(cw * chh * 4)
     mut refs := List[List[int]]()
+    mut xrefs := List[List[List[float]]]()
     mut k := 0
     while k < 4
         refs.push(List[int]())
+        xrefs.push(List[List[float]]())
         k += 1
     mut guard := 0
     while true
@@ -4466,7 +4726,10 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
             return bad(JxlKind.Truncated, "the data ends inside a frame header")
         if f.kind == 1 or f.lf_level > 0
             return bad(JxlKind.Unsupported, "an LF frame")
-        dc := decode_frame(mut b, f, m, logtab)?
+        dc := decode_frame(mut b, f, m, logtab, xrefs)?
+        if f.kind == 2 and dc.xyb.len() == 3
+            xrefs[f.save_as] = place_xyb(dc, f, cw, chh)
+            continue
         px := to_rgba(dc, m)?
         if f.kind == 0 or f.kind == 3
             if f.blend != 0 or f.has_crop
@@ -4492,6 +4755,28 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         if f.is_last
             break
     Animation(width: cw, height: chh, loops: m.loops, frames: frames)
+
+# A reference frame in XYB on a canvas of the image's size, with its size appended.
+fn place_xyb(dc Decoded, f FrameHdr, cw int, chh int) List[List[float]]
+    mut out := List[List[float]]()
+    for c in 0..3
+        mut a := List[float]()
+        a.reserve(cw * chh)
+        for _ in 0..cw * chh
+            a.push(0.0)
+        mut y := 0
+        while y < dc.h
+            mut x := 0
+            while x < dc.w
+                cx := x + f.x0
+                cy := y + f.y0
+                if cx >= 0 and cy >= 0 and cx < cw and cy < chh
+                    a[cy * cw + cx] = dc.xyb[c][y * dc.w + x]
+                x += 1
+            y += 1
+        out.push(a)
+    out.push([cw.to_float(), chh.to_float()])
+    out
 
 ## The picture as RGBA (std.jxl.5): the first displayed frame of an animation.
 pub fn decode(data bytes) image.Image ! JxlError
