@@ -1,0 +1,56 @@
+## std.jxl.5 and std.jxl.9: `jxl.decode` and `jxl.decode_animation` turn JPEG XL files into RGBA. The files in
+## tests/data/jxl/ were written by libjxl (tools/jxl/fixtures.py); the expected output is libjxl's own decoder on
+## the same files, summed and hashed by tools/jxl/golden.py, never by this code.
+
+fn line(name str, img image.Image) str
+    mut sums := [0, 0, 0, 0]
+    mut h := 0
+    mut i := 0
+    while i < img.pixels.len()
+        v := img.pixels[i].to_int()
+        sums[i % 4] += v
+        h = (h * 31 + v) % 2147483647
+        i += 1
+    "{name} {img.width}x{img.height} | {sums[0]} {sums[1]} {sums[2]} {sums[3]} | {h}"
+
+fn show(name str)
+    data := fs.read_bytes("tests/data/jxl/{name}.jxl") else b""
+    if name.starts_with("anim")
+        a := jxl.decode_animation(data) else err
+            print("{name}: {err.kind.name()}: {err.why}")
+            return
+        for k, fr in a.frames.enumerate()
+            print(line("{name}#{k}", fr.img))
+        return
+    img := jxl.decode(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    print(line(name, img))
+
+fn main()
+    for name in [
+        "c1e1",
+        "c1e7",
+        "c3e1",
+        "c3e3",
+        "c3e7",
+        "c3e9",
+        "c4e2",
+        "c4e7",
+        "tiny",
+        "groups",
+        "groups_e7",
+        "deep16",
+        "grey_alpha",
+        "palette",
+        "palette_e9",
+        "container",
+        "anim",
+    ]
+        show(name)
+    # Not a JPEG XL file, and a codestream cut short.
+    show("missing")
+    cut := jxl.decode(b"\xff\x0a\x00") else err
+        print("cut: {err.kind.name()}")
+        return
+    print(cut.width)
