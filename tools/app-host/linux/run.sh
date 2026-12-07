@@ -31,10 +31,10 @@ if ! fc-list : family 2>/dev/null | grep -qi '^Inter\b' || ! fc-list : family 2>
     sudo apt-get install -y fonts-inter fonts-noto-core fonts-noto-color-emoji >&2 || echo "app-host: font install failed; continuing with the fonts present" >&2
 fi
 
-# Garlic's window icon (../garlic/icon); the host reads AIL_APP_ICON.
+# Garlic's window icon (../garlic/icon) and name; the host reads AIL_APP_ICON and AIL_APP_NAME.
 for a in "$@"; do
     case "$a" in
-        */garlic/garlic.ail|garlic.ail) export AIL_APP_ICON="$root/../garlic/icon/garlic-256.png" ;;
+        */garlic/garlic.ail|garlic.ail) export AIL_APP_ICON="$root/../garlic/icon/garlic-256.png" AIL_APP_NAME="${AIL_APP_NAME:-Garlic}" ;;
     esac
 done
 

@@ -23,9 +23,10 @@ if (-not (Test-Path $exe) -or ((Get-Item $src).LastWriteTime -gt (Get-Item $exe)
 
 if ($args.Count -gt 0) {
     $env:AIL_APP_HOST = $exe
-    # Garlic's window and taskbar icon (../garlic/icon); the host reads AIL_APP_ICON.
+    # Garlic's window and taskbar icon (../garlic/icon) and name; the host reads AIL_APP_ICON and AIL_APP_NAME.
     foreach ($a in $args) {
         if ("$a" -match '(^|[\\/])garlic\.ail$') {
+            if (-not $env:AIL_APP_NAME) { $env:AIL_APP_NAME = 'Garlic' }
             foreach ($n in 'garlic-256.png', 'garlic-512.png') {
                 $icon = Join-Path $root "..\garlic\icon\$n"
                 if (Test-Path $icon) { $env:AIL_APP_ICON = (Resolve-Path $icon).Path; break }
