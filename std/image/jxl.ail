@@ -1582,6 +1582,15 @@ fn error_weight(x int, maxw int) int
 # the predictor and the self-correcting (weighted) predictor of H.5.2.
 fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp Wp) ! JxlError
     mut props := zeros(16)
+    # The self-correcting predictor runs only when the tree asks for it (property 15 or
+    # predictor 6), and the reference channels only when it reads their properties.
+    mut usewp := false
+    mut userefs := false
+    for k, pp in tree.prop.enumerate()
+        if pp == 15 or (pp < 0 and tree.pred[k] == 6)
+            usewp = true
+        if pp >= 16
+            userefs = true
     mut i := 0
     while i < chans.len()
         w := chans[i].w
@@ -1602,8 +1611,9 @@ fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp
         while props.len() < nprops
             props.push(0)
         mut refd := List[List[int]]()
-        for rj in refs
-            refd.push(chans[rj].d)
+        if userefs
+            for rj in refs
+                refd.push(chans[rj].d)
         mut d := zeros(w * h)
         stride := w + 2
         mut pe0 := zeros(stride * 2)
@@ -1640,47 +1650,54 @@ fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp
                 vNN := if y > 1 then d[at - 2 * w] else vN
                 vWW := if x > 1 then d[at - 2] else vW
                 # weighted predictor
-                pN := prv + x
-                pNE := if x < w - 1 then pN + 1 else pN
-                pNW := if x > 0 then pN - 1 else pN
-                mut w0 := error_weight(pe0[pN] + pe0[pNE] + pe0[pNW], mw0)
-                mut w1 := error_weight(pe1[pN] + pe1[pNE] + pe1[pNW], mw1)
-                mut w2 := error_weight(pe2[pN] + pe2[pNE] + pe2[pNW], mw2)
-                mut w3 := error_weight(pe3[pN] + pe3[pNE] + pe3[pNW], mw3)
-                n3 := vN << 3
-                w3v := vW << 3
-                ne3 := vNE << 3
-                nw3 := vNW << 3
-                nn3 := vNN << 3
-                teW := if x > 0 then err[cur + x - 1] else 0
-                teN := err[pN]
-                teNW := err[pNW]
-                teNE := err[pNE]
-                sumWN := teN + teW
-                mut mx := teW
-                if teN.abs() > mx.abs()
-                    mx = teN
-                if teNW.abs() > mx.abs()
-                    mx = teNW
-                if teNE.abs() > mx.abs()
-                    mx = teNE
-                pr0 := w3v + ne3 - n3
-                pr1 := n3 - (((sumWN + teNE) * wp1) >> 5)
-                pr2 := w3v - (((sumWN + teNW) * wp2) >> 5)
-                pr3 := n3 -
-                    ((teNW * p3a + teN * p3b + teNE * p3c + (nn3 - n3) * p3d + (nw3 - w3v) * p3e) >> 5)
-                lw := floor_log2(w0 + w1 + w2 + w3) - 4
-                w0 = w0 >> lw
-                w1 = w1 >> lw
-                w2 = w2 >> lw
-                w3 = w3 >> lw
-                ws := w0 + w1 + w2 + w3
-                s := (ws >> 1) - 1 + pr0 * w0 + pr1 * w1 + pr2 * w2 + pr3 * w3
-                mut wpred := (s * (16777216 / ws)) >> 24
-                if ((teN ^ teW) | (teN ^ teNW)) <= 0
-                    hi := w3v.max(ne3).max(n3)
-                    lo := w3v.min(ne3).min(n3)
-                    wpred = wpred.min(hi).max(lo)
+                mut wpred := 0
+                mut mx := 0
+                mut pr0 := 0
+                mut pr1 := 0
+                mut pr2 := 0
+                mut pr3 := 0
+                if usewp
+                    pN := prv + x
+                    pNE := if x < w - 1 then pN + 1 else pN
+                    pNW := if x > 0 then pN - 1 else pN
+                    mut w0 := error_weight(pe0[pN] + pe0[pNE] + pe0[pNW], mw0)
+                    mut w1 := error_weight(pe1[pN] + pe1[pNE] + pe1[pNW], mw1)
+                    mut w2 := error_weight(pe2[pN] + pe2[pNE] + pe2[pNW], mw2)
+                    mut w3 := error_weight(pe3[pN] + pe3[pNE] + pe3[pNW], mw3)
+                    n3 := vN << 3
+                    w3v := vW << 3
+                    ne3 := vNE << 3
+                    nw3 := vNW << 3
+                    nn3 := vNN << 3
+                    teW := if x > 0 then err[cur + x - 1] else 0
+                    teN := err[pN]
+                    teNW := err[pNW]
+                    teNE := err[pNE]
+                    sumWN := teN + teW
+                    mx = teW
+                    if teN.abs() > mx.abs()
+                        mx = teN
+                    if teNW.abs() > mx.abs()
+                        mx = teNW
+                    if teNE.abs() > mx.abs()
+                        mx = teNE
+                    pr0 = w3v + ne3 - n3
+                    pr1 = n3 - (((sumWN + teNE) * wp1) >> 5)
+                    pr2 = w3v - (((sumWN + teNW) * wp2) >> 5)
+                    pr3 = n3 -
+                        ((teNW * p3a + teN * p3b + teNE * p3c + (nn3 - n3) * p3d + (nw3 - w3v) * p3e) >> 5)
+                    lw := floor_log2(w0 + w1 + w2 + w3) - 4
+                    w0 = w0 >> lw
+                    w1 = w1 >> lw
+                    w2 = w2 >> lw
+                    w3 = w3 >> lw
+                    ws := w0 + w1 + w2 + w3
+                    s := (ws >> 1) - 1 + pr0 * w0 + pr1 * w1 + pr2 * w2 + pr3 * w3
+                    wpred = (s * (16777216 / ws)) >> 24
+                    if ((teN ^ teW) | (teN ^ teNW)) <= 0
+                        hi := w3v.max(ne3).max(n3)
+                        lo := w3v.min(ne3).min(n3)
+                        wpred = wpred.min(hi).max(lo)
                 # properties
                 props[2] = y
                 props[3] = x
@@ -1733,20 +1750,21 @@ fn decode_channels(mut r Reader, mut chans List[Chan], tree Tree, stream int, wp
                     _ => pred13(d, at, x, y, w, vN, vNN, vW, vWW, vNE)
                 v := unpack_signed(r.read(tree.val[n])?) * tree.mul[n] + tree.off[n] + g
                 d[at] = v
-                v3 := v << 3
-                err[cur + x] = wpred - v3
-                e0 := ((pr0 - v3).abs() + 3) >> 3
-                pe0[cur + x] = e0
-                pe0[prv + x + 1] += e0
-                e1 := ((pr1 - v3).abs() + 3) >> 3
-                pe1[cur + x] = e1
-                pe1[prv + x + 1] += e1
-                e2 := ((pr2 - v3).abs() + 3) >> 3
-                pe2[cur + x] = e2
-                pe2[prv + x + 1] += e2
-                e3 := ((pr3 - v3).abs() + 3) >> 3
-                pe3[cur + x] = e3
-                pe3[prv + x + 1] += e3
+                if usewp
+                    v3 := v << 3
+                    err[cur + x] = wpred - v3
+                    e0 := ((pr0 - v3).abs() + 3) >> 3
+                    pe0[cur + x] = e0
+                    pe0[prv + x + 1] += e0
+                    e1 := ((pr1 - v3).abs() + 3) >> 3
+                    pe1[cur + x] = e1
+                    pe1[prv + x + 1] += e1
+                    e2 := ((pr2 - v3).abs() + 3) >> 3
+                    pe2[cur + x] = e2
+                    pe2[prv + x + 1] += e2
+                    e3 := ((pr3 - v3).abs() + 3) >> 3
+                    pe3[cur + x] = e3
+                    pe3[prv + x + 1] += e3
                 x += 1
             if r.b.over
                 return bad(JxlKind.Truncated, "the data ends inside a modular channel")
@@ -2295,9 +2313,18 @@ struct Decoded
     rgb bool
     xyb List[List[float]]
 
-fn decode_group(
+# A modular group decoded (G.1.3): its channels and, per channel, the frame channel,
+# x0 and y0 it goes to; or why it failed.
+struct GroupOut
+    ok bool
+    kind JxlKind
+    why str
+    sub List[Chan]
+    idx List[int]
+
+fn group_part(
     mut b Br,
-    mut chans List[Chan],
+    chans List[Chan],
     start int,
     stream int,
     has_gt bool,
@@ -2310,7 +2337,7 @@ fn decode_group(
     minsh int,
     maxsh int,
     logtab List[int],
-) ! JxlError
+) GroupOut ! JxlError
     mut sub := List[Chan]()
     mut idx := List[int]()
     mut i := start
@@ -2329,25 +2356,104 @@ fn decode_group(
                 idx.push(y0)
         i += 1
     if sub.len() == 0
-        return
+        return GroupOut(ok: true, kind: JxlKind.BadStream, why: "", sub: sub, idx: idx)
     out := decode_modular(mut b, mut sub, stream, has_gt, gtree, gcode, 0, logtab)?
     inverse_transforms(mut sub, out.trs, bits)?
     if sub.len() * 3 != idx.len()
         return bad(JxlKind.BadStream, "a group's transforms change its channel count")
-    for k, sc in sub.enumerate()
-        ci := idx[k * 3]
-        x0 := idx[k * 3 + 1]
-        y0 := idx[k * 3 + 2]
+    GroupOut(ok: true, kind: JxlKind.BadStream, why: "", sub: sub, idx: idx)
+
+# A group's channels pasted into the frame's, in place.
+fn paste_group(mut chans List[Chan], o GroupOut) ! JxlError
+    if not o.ok
+        return bad(o.kind, o.why)
+    for k, sc in o.sub.enumerate()
+        ci := o.idx[k * 3]
+        x0 := o.idx[k * 3 + 1]
+        y0 := o.idx[k * 3 + 2]
         cw := chans[ci].w
-        mut d := chans[ci].d
         mut y := 0
         while y < sc.h
             mut x := 0
+            at := (y0 + y) * cw + x0
             while x < sc.w
-                d[(y0 + y) * cw + x0 + x] = sc.d[y * sc.w + x]
+                chans[ci].d[at + x] = sc.d[y * sc.w + x]
                 x += 1
             y += 1
-        chans[ci].d = d
+
+# One group from its own section (for the parallel loops in decode_frame); `chans`
+# gives only the channels' shapes.
+fn group_task(
+    b Br,
+    toc Toc,
+    k int,
+    chans List[Chan],
+    start int,
+    stream int,
+    has_gt bool,
+    gtree Tree,
+    gcode Code,
+    bits int,
+    gx int,
+    gy int,
+    gd int,
+    minsh int,
+    maxsh int,
+    logtab List[int],
+) GroupOut
+    mut s := section(b, toc, k, false)
+    o := group_part(
+        mut s,
+        chans,
+        start,
+        stream,
+        has_gt,
+        gtree,
+        gcode,
+        bits,
+        gx,
+        gy,
+        gd,
+        minsh,
+        maxsh,
+        logtab,
+    ) else err
+        return GroupOut(ok: false, kind: err.kind, why: err.why, sub: [], idx: [])
+    o
+
+fn decode_group(
+    mut b Br,
+    mut chans List[Chan],
+    start int,
+    stream int,
+    has_gt bool,
+    gtree Tree,
+    gcode Code,
+    bits int,
+    gx int,
+    gy int,
+    gd int,
+    minsh int,
+    maxsh int,
+    logtab List[int],
+) ! JxlError
+    o := group_part(
+        mut b,
+        chans,
+        start,
+        stream,
+        has_gt,
+        gtree,
+        gcode,
+        bits,
+        gx,
+        gy,
+        gd,
+        minsh,
+        maxsh,
+        logtab,
+    )?
+    paste_group(mut chans, o)?
 
 fn decode_frame(
     mut b Br,
@@ -2423,7 +2529,58 @@ fn decode_frame(
     while i < chans.len()
         chans[i].d = zeros(chans[i].w * chans[i].h)
         i += 1
-    if out.stop < chans.len()
+    if out.stop < chans.len() and not single
+        # Every group has its own section: each set of groups on all cores, pasted in order.
+        lfs := [
+            group_task(
+                b,
+                toc,
+                1 + lg,
+                chans,
+                out.stop,
+                1 + nlg + lg,
+                has_gt,
+                gtree,
+                gcode,
+                bits,
+                lg % lgx,
+                lg / lgx,
+                gd * 8,
+                3,
+                1000,
+                logtab,
+            ) par
+            for lg in 0..nlg
+        ]
+        for o in lfs
+            paste_group(mut chans, o)?
+        for p in 0..f.npasses
+            mn := pass_shift_min(f, p)
+            mx := pass_shift_max(f, p)
+            gos := [
+                group_task(
+                    b,
+                    toc,
+                    2 + nlg + p * ng + g,
+                    chans,
+                    out.stop,
+                    1 + 3 * nlg + 17 + p * ng + g,
+                    has_gt,
+                    gtree,
+                    gcode,
+                    bits,
+                    g % ngx,
+                    g / ngx,
+                    gd,
+                    mn,
+                    mx,
+                    logtab,
+                ) par
+                for g in 0..ng
+            ]
+            for o in gos
+                paste_group(mut chans, o)?
+    elif out.stop < chans.len()
         mut lg := 0
         while lg < nlg
             mut s2 := if single then s else br_at(

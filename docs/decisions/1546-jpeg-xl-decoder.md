@@ -70,7 +70,10 @@ patches, splines, noise and the XYB colour space.
   packing) and the HF groups, when each has its own section, run on all cores with `par`; the rest is in order. XYB to
   sRGB maps linear values to codes through a table of thresholds instead of a `pow` per sample, with the same codes. A
   1600x1200 lossy photo decodes in about 0.31 s on 4 cores (1.25 s before); libjxl takes 0.03 s on 4 cores, 0.09 s on
-  one. A still 8-bit image goes from XYB straight to RGBA bytes, without the integer planes the general path keeps.
+  one. A still 8-bit image goes from XYB straight to RGBA bytes, without the integer planes the general path keeps. Modular
+  groups with their own sections decode on all cores too, and the self-correcting predictor runs only when the MA tree
+  uses it: a 1600x1200 lossless photo takes 0.42 s at effort 3 and 0.31 s at effort 7 (1.2 s and 0.87 s before);
+  libjxl takes 0.2 s and 0.16 s.
 - **Output.** RGBA at 8 bits like the other decoders; deeper samples are rounded half up. The ICC profile is read and
   not applied, as `png.decode` leaves `iCCP` alone.
 
