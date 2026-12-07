@@ -226,6 +226,59 @@ put in force without an acknowledgement, since the `101` is one. The
 client's preface follows, in `early` or on `conn`; the other streams are
 served as by `serve_streams`.
 
+**std.net.http2.17** — `serve_streams_with(conn net.Conn, opts ServeOpts,
+handler fn(Stream)) ! H2Error` is `serve_streams_after` with `opts.early`
+as `early`, and `serve_streams_upgraded_with(conn, opts, fields, body,
+settings, handler)` is `serve_streams_upgraded` the same way. `ServeOpts`
+has `early bytes` (default empty) and `extended_connect bool` (default
+false). With `extended_connect` the server's SETTINGS carry
+`SETTINGS_ENABLE_CONNECT_PROTOCOL` = 1 and a request may have `:protocol`
+(RFC 8441 4): only with `:method` CONNECT, and then with `:scheme`, `:path`
+and `:authority`; any other `:protocol` request is malformed
+(`std.net.http2.3`). `s.protocol str` is the request's `:protocol`, `""`
+when it has none. *(ADR 1550)*
+
+**std.net.http2.18** — `s.tunnel(conn net.Conn, idle_ms int, done fn(int,
+int)) ! H2Error`, after `respond`, carries the stream to `conn` and returns;
+the stream stays open when the handler returns. From then on, whenever the
+connection's task would read from the client it waits on the client and on
+every tunnel's connection together (`std.net.119`): the client's DATA on the
+stream is written to `conn` (with the body that arrived before `tunnel`),
+and what `conn` sends goes to the client as DATA within the send windows
+(a tunnel whose window is shut reads nothing until it opens). The client's
+END_STREAM ends only what goes to `conn`. The tunnel ends with END_STREAM
+when `conn` reaches its end and its bytes are sent, or when nothing moves
+either way for `idle_ms`; with RST_STREAM `CANCEL` when a write to `conn`
+fails; when the client resets the stream; and with the connection. Then
+`conn` is closed and `done(up, down)` runs in the connection's task with the
+bytes that went to `conn` and to the client. While a handler runs, the
+tunnels move only when it waits on the client. It fails with kind `Usage`
+before `respond`, on a stream that is already a tunnel, or for `idle_ms`
+below 1. *(ADR 1550)*
+
+```ail norun rules=std.net.http2.17,std.net.http2.18
+use std.net.http2
+
+fn on_stream(s http2.Stream)
+    if s.protocol != "websocket"
+        s.respond(404, Map[str, str]()) else err
+            return
+        return
+    backend := net.connect("127.0.0.1", 9000) else err
+        s.respond(502, Map[str, str]()) else e2
+            return
+        return
+    s.respond(200, Map[str, str]()) else err
+        return
+    s.tunnel(backend, 60000, |up, down| print("{up} up, {down} down")) else err
+        return
+
+fn main() !
+    l := net.listen("127.0.0.1:8080")?
+    conn := l.accept()?
+    http2.serve_streams_with(conn, http2.ServeOpts(extended_connect: true), on_stream)?
+```
+
 ```ail norun rules=std.net.http2.12,std.net.http2.13,std.net.http2.14
 use std.net.http2
 
@@ -253,4 +306,7 @@ The tests are `tests/native/run/net_http2.ail` (an h2c client over
 protocol error, `505` for HTTP/1.1, `l.close()`) and
 `tests/native/run/net_http2_hpack.ail` (RFC 7541 C.3 and C.4, `encode`, bad
 blocks) and `tests/native/run/net_http2_streams.ail` (`serve_streams`: a body
-echoed frame by frame with trailers, a handler that never responds, a reset).
+echoed frame by frame with trailers, a handler that never responds, a reset)
+and `tests/native/run/net_http2_tunnel.ail` (extended CONNECT: a tunnel beside
+an ordinary stream, its end and its idle end, `:protocol` refused without
+`extended_connect`, `net.wait_readable`).
