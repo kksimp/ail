@@ -128,6 +128,29 @@ On this host the loopback itself stalls a request for up to ~150 ms now and then
 the worst request alone does not separate the collector from the host there; the requests over
 5 ms and the collector's worst pause do. Measure the pauses on the Mac and the Linux machines.
 
+With the low-pause collector (ADR 1541, main b19c27bd plus #2432), same host, median of 3 runs,
+`--gc auto,default,low-pause`. `auto` is a plain build: reqlat is a batch program and keeps the
+default collector, srvlat listens and gets the low-pause one.
+
+| run | build | p50 us | p99 us | max us | over 5 ms | gc max pause us | MB | s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| reqlat, 1 thread | auto (default) | 0.33 | 3.0 | 99,427 | | 99,375 | 437 | 2.07 |
+| reqlat, 1 thread | low-pause | 0.32 | 9.4 | 3,002 | | 118 | 426 | 2.36 |
+| reqlat, 1 thread | C | 0.91 | 1.7 | 2,324 | | | 104 | 2.43 |
+| reqlat, 4 threads | auto (default) | 0.34 | 2.8 | 37,406 | | 37,318 | 434 | 1.95 |
+| reqlat, 4 threads | low-pause | 0.37 | 6.0 | 2,201 | | 215 | 416 | 2.66 |
+| srvlat, 1 conn | auto (low-pause) | 40.4 | 191.2 | 134,750 | 6 | 163 | 405 | 48.0 |
+| srvlat, 1 conn | default | 42.0 | 106.2 | 136,867 | 42 | 108,832 | 403 | 48.9 |
+| srvlat, 1 conn | C | 39.3 | 90.4 | 136,050 | 14 | | 73 | 42.9 |
+| srvlat, 4 conns, 4 threads | auto (low-pause) | 39.8 | 241.3 | 197,511 | 54 | 351 | 389 | 13.3 |
+| srvlat, 4 conns, 4 threads | default | 24.3 | 140.1 | 86,492 | 78 | 47,791 | 526 | 11.1 |
+| srvlat, 4 conns, 4 threads | C | 6.6 | 47.0 | 59,416 | 4 | | 73 | 3.8 |
+
+The worst pause falls from 37-109 ms to 0.1-0.4 ms, and reqlat's worst request is C's (2-3 ms).
+The cost is throughput: reqlat takes 14% longer on one thread and 36% longer on four, against
+the 2-5% the proposal estimated. srvlat with four connections is 3.5x C's time in either mode
+and has many requests over 5 ms even without pauses: that gap is not the collector.
+
 With `--gc auto,low-pause` the harness also builds `reqlat` with the collector a program that listens
 gets on its own (mem.gc.11, ADRs 1540 and 1541). Main 438bb226, same host, AIL_THREADS=1, 5 runs:
 
