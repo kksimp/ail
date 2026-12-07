@@ -43,7 +43,7 @@ halves up, clamped to 0 and 255; one colour channel is copied to R, G and B; alp
 alpha, scaled the same way from its own depth, or 255. An embedded ICC profile is read and not applied: the output is the
 decoded samples. The orientation is not applied. *(ADR 1546)*
 
-**std.jxl.6** — *(experimental)* Modular frames (18181-1 H): the entropy codes of annex C (prefix codes and ANS with
+**std.jxl.6** — *(experimental)* Modular frames (18181-1 H) decode in full. That covers the entropy codes of annex C (prefix codes and ANS with
 alias tables, hybrid integers, context maps with move-to-front, LZ77 with the special distances), MA trees with all
 16 properties and the reference-channel properties, all 14 predictors including the self-correcting predictor, the
 reversible colour transforms, palettes (with implicit colour-cube entries and delta entries), squeeze (default and
@@ -51,7 +51,7 @@ explicit), global and per-group trees, LF groups and passes, the table of conten
 every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl wrote at efforts 1 to 9: grey, RGB, RGBA,
 grey with alpha, 16-bit, palettes, several groups, a container file and an animation. *(ADR 1546)*
 
-**std.jxl.7** — *(experimental)* `Unsupported` for now: splines, noise, LF frames and frames that use one,
+**std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, LF frames and frames that use one,
 progressive (multi-pass) VarDCT frames, custom dequant matrices, 4x and 8x upsampling (and 2x with custom weights or
 extra channels), a recompressed JPEG (YCbCr VarDCT), an XYB image whose colour encoding is not sRGB primaries and white
 point with the sRGB or linear transfer, an ICC profile or a custom opsin matrix or tone mapping on an XYB image, a shown
@@ -59,7 +59,7 @@ lossy modular frame, patches with extra channels or with blend modes other than 
 subsampled extra channel, a restoration filter on a modular frame, floating-point samples, blend modes other than
 replace, add and blend, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
 
-**std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K): the LF image and the block layout, quant field,
+**std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K) decode. That covers the LF image and the block layout, quant field,
 sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block context map, coefficient orders with
 their permutations, the 27 transforms (DCT from 2x2 to 256x256, identity, the AFV corner transforms), dequantization
 with the default tables, chroma from luma, Gaborish, the edge-preserving filter at 1 to 3 passes, 2x upsampling,
@@ -69,7 +69,7 @@ image's bit depth; the tests require every sample within 1 of libjxl's decoder, 
 *(ADR 1546)*
 
 **std.jxl.9** — *(experimental)* `decode_animation(data bytes) Animation ! JxlError` gives every shown frame composed on
-the canvas (`width` x `height`): a frame with a crop or a blend mode is drawn over the reference frame its `source`
+the canvas (`width` x `height`). A frame with a crop or a blend mode is drawn over the reference frame its `source`
 names (transparent black if none was saved), a frame that is not last and has no duration, or saves to a slot other
 than 0, is saved for later frames, and a frame is shown when it is last or has a duration. `delay_ms` is
 `duration * 1000 * tps_denominator / tps_numerator`; `loops` is the header's `num_loops` (0 forever). A still image is
