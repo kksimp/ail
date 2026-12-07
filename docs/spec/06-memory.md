@@ -379,6 +379,20 @@ fn main()
     print("{p == q} {p.title} {p.k}") # false t 12
 ```
 
+**mem.layout.5** — [definitional] A `Map` or `Set` that has never held an entry takes no entry array or index of its
+own: both are one shared block that is never written, and its first insert gives it its own. Nothing a program observes
+changes except its memory use and run time. *(ADR 1478)*
+
+```ail rules=mem.layout.5
+fn main()
+    mut seen := Set[str]()
+    mut ages := Map[str, int]()
+    print("{seen.len()} {ages.contains("ann")}")   # 0 false
+    seen.add("ann")
+    ages["ann"] = 31
+    print("{seen} {ages}")                          # {"ann"} {"ann": 31}
+```
+
 **mem.gc.9** — A program can trade memory for collections. `AIL_GC_GOAL_MB` is the least
 number of megabytes allocated between two collections, and `AIL_GC_GROWTH` is the growth
 in percent of the live bytes (the bytes allowed between collections are the live bytes
