@@ -316,10 +316,12 @@ fn map_tables(m int, ecap int)
         size = size * 2
         bits += 1
     store64(m + 104, 62 - bits)
-    store64(m + 40, map_alloc(ecap * 24, 3))
+    # The old tables of a rebuilt or cleared map are handed to a running mark
+    # first (ADR 1541): the new entries are copies, in a block born marked.
+    store_wb_put(m + 40, map_alloc(ecap * 24, 3))
     idx := map_alloc(ecap * 16, 11)
     map_zero(idx, ecap * 2)
-    store64(m + 48, idx)
+    store_wb_put(m + 48, idx)
 
 ## An empty map or set. `kind` is the key kind; `vmode` and `vinfo` say how
 ## a copy treats values.
@@ -483,10 +485,14 @@ fn map_set(m int, k int, v int)
     # The key just found by `get` is remembered: store without a call.
     c := load64(m + 80)
     if c != 0 and load64(m + 72) == k
+        if store_wb_on()
+            store_wb_at(c + 16)
         store64(c + 16, v)
         return
     e := map_find_after_miss(m, k)
     if e != 0
+        if store_wb_on()
+            store_wb_at(e + 16)
         store64(e + 16, v)
         return
     map_append(m, map_hash_missed(m, k), k, v)
@@ -517,6 +523,8 @@ fn map_remove(m int, k int) bool
         return false
     store64(m + 80, 0)
     store64(e, -1)
+    if store_wb_on()
+        store_wb_words(e + 8, 2)
     store64(e + 8, 0)
     store64(e + 16, 0)
     store64(m, load64(m) - 1)
@@ -531,6 +539,7 @@ fn map_remove(m int, k int) bool
 ## reused in a loop allocates nothing; a big one is replaced.
 fn map_clear(m int)
     ecap := load64(m + 16)
+    used := load64(m + 8)
     store64(m + 72, 0)
     store64(m + 80, 0)
     store64(m + 88, 0)
@@ -542,6 +551,9 @@ fn map_clear(m int)
         return
     if load64(m + 32) == 1
         map_zero(m + MAP_KCACHE, 32)
+    # The `used` entries' keys and values go (ADR 1541); `used` was read
+    # before it was cleared above.
+    store_wb_words(load64(m + 40), used * 3)
     map_zero(load64(m + 40), ecap * 3)
     map_zero(load64(m + 48), ecap * 2)
 

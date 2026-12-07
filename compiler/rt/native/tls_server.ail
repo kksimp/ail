@@ -141,7 +141,7 @@ fn ts_attach(o int, set int)
     store64(st + TS_HS, alloc_raw(TC_HS_MAX + 16, KIND_BYTES))
     store64(st + TS_TR, alloc_raw(load64(st + TSS_TRCAP) + 16, KIND_BYTES))
     store64(st + TSS_SEC, alloc_raw(256, KIND_BYTES))
-    store64(o + NET_TLS, st)
+    store_wb_put(o + NET_TLS, st)
 
 ## Whether `o` is a server's TLS connection whose handshake is not done.
 fn ts_handshaking(o int) bool
@@ -412,7 +412,7 @@ fn ts_client_hello(st int, p int, n int, info int) int
                     )
                 sigs = q + 2
                 sign = dl - 2
-                store64(info + TSH_SIGS, sigs)
+                store_wb_put(info + TSH_SIGS, sigs)
                 store64(info + TSH_SIGN, sign)
             elif ty == 16
                 # application_layer_protocol_negotiation (RFC 7301)
@@ -451,7 +451,7 @@ fn ts_client_hello(st int, p int, n int, info int) int
     cfg := tsa_cfg(st, info, sigs, sign, alpn, alpnn)
     if cfg == 0
         return TC_ERR
-    store64(st + TSS_CFG, cfg)
+    store_wb_put(st + TSS_CFG, cfg)
     store64(st + TSS_SNI, load64(info + TSH_SNI))
     scheme := if sign > 0 then tk_scheme(cfg, sigs, sign) else 0
     if scheme == 0
@@ -467,7 +467,7 @@ fn ts_client_hello(st int, p int, n int, info int) int
         return ea
     if share == 0
         return 1
-    store64(info + TSH_SHARE, share)
+    store_wb_put(info + TSH_SHARE, share)
     store64(info + TSH_X25519, 1)
     0
 
@@ -486,7 +486,7 @@ fn ts_alpn(st int, info int, alpn int, alpnn int) int
                 120,
                 "the client offered no application protocol this server speaks ({ts_alpn_names(wanted)}) (no_application_protocol)",
             )
-        store64(info + TSH_ALPN, chosen)
+        store_wb_put(info + TSH_ALPN, chosen)
     0
 
 ## The server_name extension of `n` bytes at `q`: the host name, lower case
@@ -515,7 +515,7 @@ fn ts_server_name(st int, q int, n int, info int) int
             mut name := http_lower(q + k + 3, l)
             while name.ends_with(".")
                 name = name.slice(0, name.len() - 1)
-            store64(info + TSH_SNI, str_addr(name))
+            store_wb_put(info + TSH_SNI, str_addr(name))
         k += 3 + l
     0
 
@@ -745,7 +745,7 @@ fn ts_flight(o int, st int, info int) int
     ee := alloc_raw(300 + qt_ee_room(st), KIND_BYTES)
     mut en := 6
     proto := load64(info + TSH_ALPN)
-    store64(st + TSS_PROTO, proto)
+    store_wb_put(st + TSS_PROTO, proto)
     if proto != 0
         pl := load64(proto)
         tc_w16(ee, 6, 16)
@@ -870,7 +870,7 @@ fn ts_client_finished(o int, st int) int
         return e3
     for i in 0..32
         store64(keep + 8 * i, 0)
-    store64(st + TS_TR, 0)
+    store_wb_put(st + TS_TR, 0)
     store64(st + TS_TRN, 0)
     store64(st + TSS_STAGE, TSS_DONE)
     1
@@ -968,7 +968,7 @@ fn ts_listen_set(addr str, set int, at str) int
     if w == 0
         return 0
     o := net_obj(load64(w))
-    store64(o + NET_TLS_CFG, set)
+    store_wb_put(o + NET_TLS_CFG, set)
     w
 
 ## A set of pairs (TKS_*) from the list of pair objects at `cfgs`, with the
@@ -1070,7 +1070,7 @@ fn net_set_certs(h int, certs List[int], at str)
     store64(set + TKS_CMODE, load64(old + TKS_CMODE))
     store64(set + TKS_SUITES, load64(old + TKS_SUITES))
     store64(set + TKS_OD, load64(old + TKS_OD))
-    atomic_store(o + NET_TLS_CFG, set)
+    store_wb_put_atomic(o + NET_TLS_CFG, set)
 
 ## `c.server_name()` (std.net.97): the host name a TLS client asked for
 ## (SNI), lower case; "" when it named none or `c` isn't a server's TLS
