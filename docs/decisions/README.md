@@ -1320,3 +1320,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1548](1548-pool-workers-stay-awake.md) | Pool workers stay awake between back-to-back parallel regions: a lost race looks again, a running region counts, a wake only past the spinners, `LOCK_LOOKS` 2048 *(delegated)* | Accepted | 2026-12-07 |
 | [1478](1478-empty-tables-allocate-on-first-insert.md) | Native maps: an empty `Map` or `Set` points its arrays at one shared zero block and makes them at the first insert (mem.layout.5) *(delegated)* | Accepted | 2026-12-03 |
 | [1481](1481-small-struct-fields-in-place.md) | A small struct field is stored in its parent struct's slots (mem.layout.6) *(delegated)* | Accepted | 2026-12-03 |
+| [1482](1482-list-fields-in-place.md) | A struct's list field keeps its header words in the struct (mem.layout.7) *(delegated)* | Accepted | 2026-12-03 |
