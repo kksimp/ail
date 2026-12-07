@@ -1,0 +1,101 @@
+# proc.start_detached (std.proc.17) and net.udp_with / Udp.fd (std.net.117-118):
+# a server hands its TCP listener and UDP socket to a detached child and exits;
+# the child adopts both by descriptor and still answers afterwards, so it was
+# neither killed nor left without its sockets. Also: a missing program, a bad
+# directory, a shared UDP port, and adopting a descriptor that isn't UDP.
+# Ports, descriptors and process ids vary, so they are not printed.
+use std.env
+use std.net
+use std.proc
+
+fn main() !
+    args := env.args()
+    if args.len() >= 3 and args[0] == "child"
+        child(args[1].to_int() else -1, args[2].to_int() else -1)?
+        return
+    if args.len() >= 1 and args[0] == "server"
+        server()?
+        return
+    test()?
+
+## The detached child: adopt the listener and the UDP socket, answer one
+## datagram, then one connection.
+fn child(lfd int, ufd int) !
+    mut lo := net.listen_options()
+    lo.fd = lfd
+    l := net.listen_with("", lo)?
+    mut uo := net.listen_options()
+    uo.fd = ufd
+    u := net.udp_with("", uo)?
+    d := u.recv(20000)? else
+        return
+    u.send_to(d.from, "pong {proc.pid()}".to_bytes())?
+    c := l.accept()?
+    c.write("hello from the new server\n")?
+    c.close()
+
+## The old server: open both sockets, say where they are, start the new
+## server detached with their descriptors, and exit at once.
+fn server() !
+    l := net.listen_with("127.0.0.1:0", net.listen_options())?
+    u := net.udp("127.0.0.1:0")?
+    print("{l.addr()} {u.addr()} {proc.pid()}")
+    pid := proc.start_detached(env.program(), ["child", "{l.fd()}", "{u.fd()}"], proc.options())?
+    print(if pid > 0 and pid != proc.pid() then "started" else "bad pid {pid}")
+
+## What `start_detached` says: "started" or the error's kind.
+fn attempt(cmd str, opts proc.RunOptions) str
+    _ := proc.start_detached(cmd, [], opts) else err
+        return "{err.kind}"
+    "started"
+
+## What `udp_with` says to `addr` and `o`: "bound" or the error's kind.
+fn bind(addr str, o net.ListenOptions) str
+    u := net.udp_with(addr, o) else err
+        return "{err.kind}"
+    u.close()
+    "bound"
+
+fn test() !
+    print("missing program: {attempt("no-such-program-for-ail", proc.options())}")
+    mut bad_dir := proc.options()
+    bad_dir.cwd = "/no/such/dir/for/ail"
+    print("missing directory: {attempt(env.program(), bad_dir)}")
+    # A shared UDP port, and a second socket refused without the option.
+    mut shared := net.listen_options()
+    shared.reuse_port = true
+    a := net.udp_with("127.0.0.1:0", shared)?
+    print("shared port: {bind(a.addr(), shared)}")
+    print("without reuse_port: {bind(a.addr(), net.listen_options())}")
+    a.close()
+    print("closed: fd={a.fd()}")
+    # A TCP listener's descriptor is not a UDP socket.
+    l := net.listen("127.0.0.1:0")?
+    mut wrong := net.listen_options()
+    wrong.fd = l.fd()
+    print("adopt a TCP listener: {bind("", wrong)}")
+    l.close()
+    # The handoff: the old server exits before the new one is spoken to.
+    mut opts := proc.options()
+    opts.timeout_ms = 60000
+    mut c := proc.start_with(env.program(), ["server"], opts)?
+    where := c.out.recv() else ""
+    print("server: {c.out.recv() else "no line"}")
+    status := proc.wait(move c)?
+    print("old server exited: {status}")
+    parts := where.split(" ")
+    if parts.len() != 3
+        print("no addresses: {where}")
+        return
+    me := net.udp("127.0.0.1:0")?
+    me.send_to(parts[1], b"ping")?
+    got := me.recv(20000)? else
+        print("no UDP reply")
+        return
+    text := got.data.to_str() else ""
+    reply := text.split(" ")
+    print("udp reply: {reply[0]}, from another process: {reply.len() == 2 and reply[1] != parts[2]}")
+    hp := parts[0].split(":")
+    conn := net.connect(hp[0], hp[1].to_int() else 0)?
+    print("tcp reply: {conn.read_line()? else "none"}")
+    conn.close()

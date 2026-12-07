@@ -1313,3 +1313,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1543](1543-runtime-parsed-on-demand.md) | The native runtime's function bodies are lexed and parsed only when a program reaches them; executables unchanged *(delegated)* | Accepted | 2026-12-05 |
 | [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
 | [1541](1541-low-pause-collector.md) | Native: a low-pause collector (SATB marking in slices, store barrier), chosen automatically for programs that serve; `--gc` and the `ail.pkg` key override it | Accepted | 2026-12-05 |
+| [1545](1545-detached-process-udp-adoption.md) | `proc.start_detached` and UDP adoption (`net.udp_with`, `u.fd()`): binary upgrades that keep their sockets (std.proc.17, std.net.117, std.net.118) *(delegated)* | Accepted | 2026-12-07 |
