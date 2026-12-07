@@ -986,11 +986,12 @@ The chunks of a region are not queued one by one: a task record holds each, and 
 worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
 counter. The main thread runs chunks as one more worker and waits only when none is left, and the
 last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
-worker with nothing to run looks at the queue for 200 microseconds before it sleeps, when a region
+worker with nothing to run looks at the queue for 2 milliseconds before it sleeps, when a region
 is still running or the previous one ended within the last 500 microseconds (the workers of a pool
 with fewer cores than workers, the last one, sleep at once); a look that saw a task another worker
 then took starts another look. A new task wakes a sleeping worker only when the queue holds more
-tasks than workers are looking at it. An idle program sleeps at once and uses no processor time.
+tasks than workers are looking at it, and a look that saw a task counts as looking until that worker
+takes the queue's lock. An idle program sleeps at once and uses no processor time.
 A region reads no clock on the way in, and a spinning thread reads it once in 256 looks. This changes how long a region takes and nothing else: the chunks, their order
 and the results are those of `conc.par.8` and `conc.par.11`. A trap in a chunk the main thread ran
 is reported after the chunks before it ended, so it is still the trap of the first failing

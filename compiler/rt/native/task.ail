@@ -498,10 +498,16 @@ fn worker_main(idx int)
         spare_main(idx)
         return
     mut spun := false
+    # A look that saw a task keeps the worker counted in `P_SPIN` until it holds the lock:
+    # a task queued meanwhile then wakes no sleeper for a task this worker is about to take.
+    mut claim := false
     while true
         # Between tasks is a safe point: park if a collection wants the world.
         if atomic_load(global(GC_REQ)) != 0
             gc_park()
+        if claim and park_block() > PARK_OFF
+            atomic_add(p + P_SPIN, -1)
+            claim = false
         # A parked task of this worker whose sleep is over goes first (conc.task.12).
         done := park_due(p, idx)
         if done != 0
@@ -509,6 +515,9 @@ fn worker_main(idx int)
                 task_ran(p, idx, done)
             continue
         lock(p + P_LOCK)
+        if claim
+            atomic_add(p + P_SPIN, -1)
+            claim = false
         rec := load64(p + P_HEAD)
         # Past the cap `set_threads` lowered: take nothing, sleep (conc.par.18).
         # An efficiency worker (conc.par.27) takes work only while a wide region runs, and then the
@@ -553,7 +562,8 @@ fn worker_main(idx int)
                 # A spin that saw a task another worker then took spins again: the worker
                 # sleeps after a spin that saw nothing, or while the cap holds it back.
                 unlock(p + P_LOCK)
-                spun = not spin_for_work(p, idx) or rec != 0
+                claim = spin_for_work(p, idx)
+                spun = not claim or rec != 0
                 continue
             if is_e
                 es := load64(p + P_ESEQ)
@@ -1312,7 +1322,7 @@ fn chunk_end(rec int, state int)
 ## how long a worker looks for the next task after a region ended (conc.par.22), in
 ## nanoseconds; a worker looks only within `SPIN_AFTER_NS` of the end of a region.
 SPIN_CALLER_NS := 100000
-SPIN_NS := 200000
+SPIN_NS := 2000000
 SPIN_AFTER_NS := 500000
 
 ## A worker with nothing to do: if a region ended a moment ago, or one is still running
@@ -1338,7 +1348,7 @@ fn spin_for_work(p int, idx int) bool
         if i % 256 == 0 and time_mono_ns() - t0 > SPIN_NS
             atomic_add(p + P_SPIN, -1)
             return false
-    atomic_add(p + P_SPIN, -1)
+    # It saw a task: it stays counted until it takes the lock (`worker_main`).
     true
 
 ## Wait for every chunk; whether none trapped. The main thread runs chunks itself
