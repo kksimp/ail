@@ -27,7 +27,14 @@ patches, splines, noise and the XYB colour space.
 - **Order of work, one PR each:** (1) container, headers, entropy coding and modular frames (lossless images and
   animations); (2) VarDCT and the XYB colour space with patches, 2x upsampling and alpha (std.jxl.8); (3) splines,
   noise, 4x and 8x upsampling, LF frames, progressive passes, custom dequant matrices; (4) lossless JPEG recompression
-  (`jbrd`), std.jxl.10.
+  (`jbrd`), std.jxl.10. Done on 2026-12-07 for pixels: a recompressed JPEG's YCbCr frame decodes (std.jxl.10), tested
+  on JPEGs from libjpeg-turbo that libjxl transcoded (`tools/jxl/jpeg_fixtures.py`, within 1 of libjxl's decode). The
+  chroma upsampling filter, the padded block grid and the absent X/B scales were settled by black-box comparison. Giving
+  back the original JPEG bytes from `jbrd` is left for later.
+- **Colour encodings (2026-12-07).** XYB decodes to linear sRGB; an image tagged with other enum primaries, white point
+  or transfer is converted to them (XYZ, Bradford adaptation, the transfer's own curve), as libjxl's decoder does by
+  default, so the output is in the image's own colour space like the other decoders. ICC-tagged XYB images and the HDR
+  transfers (PQ, HLG, which need the intensity target and tone mapping) stay `Unsupported`.
 - **Lossy output is compared within 1 level.** libjxl reconstructs in 32-bit floats with its own rounding; this decoder
   uses 64-bit floats. `tools/jxl/lossy_fixtures.py` stores libjxl's decode of each lossy test file as a lossless JPEG
   XL beside it (decoded by the modular path, itself pixel-exact against libjxl), and the test requires every sample

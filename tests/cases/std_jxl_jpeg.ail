@@ -1,0 +1,30 @@
+## std.jxl.10: a JPEG recompressed into JPEG XL (YCbCr VarDCT, the JPEG's quantization tables, chroma
+## subsampling). Each file in tests/data/jxl/jpeg/ was transcoded by libjxl (tools/jxl/jpeg_fixtures.py) beside
+## NAME.ref.jxl, libjxl's decode of it stored losslessly; every sample must be within 1 of libjxl's.
+
+fn compare(name str)
+    data := fs.read_bytes("tests/data/jxl/jpeg/{name}.jxl") else b""
+    want := fs.read_bytes("tests/data/jxl/jpeg/{name}.ref.jxl") else b""
+    a := jxl.decode_animation(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    b := jxl.decode_animation(want) else err
+        print("{name} reference: {err.kind.name()}: {err.why}")
+        return
+    if a.frames.len() != b.frames.len() or a.width != b.width or a.height != b.height
+        print("{name}: {a.width}x{a.height} {a.frames.len()} frames, want {b.width}x{b.height} {b.frames.len()}")
+        return
+    mut worst := 0
+    for k, fr in a.frames.enumerate()
+        p := fr.img.pixels
+        q := b.frames[k].img.pixels
+        mut i := 0
+        while i < p.len()
+            worst = worst.max((p[i].to_int() - q[i].to_int()).abs())
+            i += 1
+    verdict := if worst <= 1 then "within 1" else "off by {worst}"
+    print("{name} {a.width}x{a.height} frames {a.frames.len()}: {verdict}")
+
+fn main()
+    for name in ["j444", "j422", "j420", "j440", "q100", "grey", "groups"]
+        compare(name)
