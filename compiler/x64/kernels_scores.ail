@@ -1,0 +1,131 @@
+## `rt.vec_scores2h(blk)` and `rt.vec_mix16h2(blk)` on x86-64 (type.bytes.38): two query heads that share a KV head,
+## each key and each row of values widened once for both (definitions in compiler/rt/native/nn_scores.ail, the words of
+## `blk` there). Every product and addition is `rt.vec_dot16h`'s, in its order (no fused multiply-add), so each number
+## has the bits of the definition; only the widening (`vcvtph2ps`, `vcvtps2pd`) is shared.
+use codegen
+
+pub fn is_scores_kernel(name str) bool
+    name == "rt.vec_scores2h" or name == "rt.vec_mix16h2"
+
+pub fn gen_scores_kernel(mut a Asm, name str)
+    if name == "rt.vec_mix16h2"
+        kernel_mix16h2(mut a)
+    else
+        kernel_scores2h(mut a)
+
+## Sums the 16 partial sums of a dot (ymm`b`..ymm`b + 3`, four lanes each) as `rt.vec_dot16h` does: lanes `l` and
+## `l + 8`, then `l + 4`, then `(s0 + s2) + (s1 + s3)`; the sum is left in xmm`b`.
+fn halve16(mut a Asm, b int)
+    a.vpd256_rrr("fadd", b, b, b + 2)
+    a.vpd256_rrr("fadd", b + 1, b + 1, b + 3)
+    a.vpd256_rrr("fadd", b, b, b + 1)
+    a.vextractf128_hi(b + 1, b)
+    a.vpd_op("fadd", b, b, b + 1)
+    a.vunpckhpd(b + 1, b, b)
+    a.vsd_rrr("fadd", b, b, b + 1)
+
+## `rt.vec_scores2h(blk)`: for each key, the body of `rt.vec_dot16hx2` (compiler/x64/kernels_nn.ail): each four halves
+## widened once (ymm14), times head `a` into ymm0..ymm3 and head `b` into ymm4..ymm7 (ymm15 the product), then each sum
+## halved down and multiplied by `scale` (`vmulsd`, rounded after the sum) and stored. rbx (saved) = blk; r8 and r9 the
+## heads, rsi the key, rdx the key step, rbp (saved) the bytes of a key, rax the keys left, r10 and r11 where the
+## scores go, rdi the byte of the key reached.
+fn kernel_scores2h(mut a Asm)
+    a.push(RBX)
+    a.push(RBP)
+    a.mov_rr(RBX, RDI)
+    a.mov_rm(R8, at(RBX, 0))
+    a.mov_rm(R9, at(RBX, 8))
+    a.mov_rm(RSI, at(RBX, 16))
+    a.mov_rm(RDX, at(RBX, 24))
+    a.mov_rm(RBP, at(RBX, 32))
+    a.alu_rr("add", RBP, RBP)
+    a.mov_rm(RAX, at(RBX, 40))
+    a.mov_rm(R10, at(RBX, 48))
+    a.mov_rm(R11, at(RBX, 56))
+    key := a.label()
+    a.bind(key)
+    for k in 0..8
+        a.vpd_rrr(87, k, k, k)
+    a.alu_rr("xor", RDI, RDI)
+    top := a.label()
+    a.bind(top)
+    for k in 0..4
+        a.vcvtph2ps_rm(14, at_index(RSI, RDI, 1, 8 * k))
+        a.vcvtps2pd(14, 14)
+        a.vpd256_rrm("fmul", 15, 14, at_index(R8, RDI, 4, 32 * k))
+        a.vpd256_rrr("fadd", k, k, 15)
+        a.vpd256_rrm("fmul", 15, 14, at_index(R9, RDI, 4, 32 * k))
+        a.vpd256_rrr("fadd", 4 + k, 4 + k, 15)
+    a.alu_ri("add", RDI, 32)
+    a.alu_rr("cmp", RDI, RBP)
+    a.jcc(CC_NE, top)
+    halve16(mut a, 0)
+    halve16(mut a, 4)
+    a.vsd_rrm("fmul", 0, 0, at(RBX, 64))
+    a.vsd_rrm("fmul", 4, 4, at(RBX, 64))
+    a.vmovsd_mr(at(R10, 0), 0)
+    a.vmovsd_mr(at(R11, 0), 4)
+    a.alu_ri("add", R10, 8)
+    a.alu_ri("add", R11, 8)
+    a.alu_rr("add", RSI, RDX)
+    a.alu_ri("sub", RAX, 1)
+    a.jcc(CC_NE, key)
+    a.vzeroupper()
+    a.pop(RBP)
+    a.pop(RBX)
+    a.ret()
+
+## The four row sums of one head (ymm`b`..ymm`b + 3`, each the four lanes left after `rt.vec_dot16h`'s first two
+## halvings) added to the four doubles at `m`, as `kernel_mix16h` (compiler/x64/kernels_nn.ail) does: `vperm2f128` pairs
+## the halves of rows 0 and 2 (1 and 3), `vhaddpd` gives `(s0 + s2) + (s1 + s3)` of each row in order, then `0.0 + sum`
+## and the old value plus it. ymm`s`..ymm`s + 3` are scratch.
+fn add_rows4(mut a Asm, b int, s int, m Mem)
+    for r in 0..2
+        a.vperm2f128(s, b + r, b + r + 2, 32)
+        a.vperm2f128(s + 1, b + r, b + r + 2, 49)
+        a.vpd256_rrr("fadd", s + 2 + r, s, s + 1)
+    a.vhaddpd256(s, s + 2, s + 3)
+    a.vpd_rrr(87, s + 1, s + 1, s + 1)
+    a.vpd256_rrr("fadd", s, s + 1, s)
+    a.vmovupd_rm(s + 1, m)
+    a.vpd256_rrr("fadd", s + 1, s + 1, s)
+    a.vmovupd_mr(m, s + 1)
+
+## `rt.vec_mix16h2(blk)`: `rt.vec_mix16h` for two heads, four rows a step. A row's 16 halves are widened once
+## (ymm8..ymm11); head `a`'s products by its weights (read in place) pair up in ymm12 and ymm13 as `rt.vec_dot16h`
+## halves its lanes (`l` and `l + 8`, then `l + 4`) into ymm`d` (rows 0 to 3), head `b`'s into ymm`4 + d`; then each
+## head's four rows are summed and added to its outputs. It uses all sixteen registers, so its entry saves xmm8..xmm13
+## (`kernel_keeps_xmm`). rdi = blk; r8 and r9 the weights, rsi the row, rdx the rows left (a multiple of 4 here: the
+## caller gives a multiple of 4), rcx and r10 the outputs.
+fn kernel_mix16h2(mut a Asm)
+    a.mov_rm(R8, at(RDI, 0))
+    a.mov_rm(R9, at(RDI, 8))
+    a.mov_rm(RSI, at(RDI, 16))
+    a.mov_rm(RDX, at(RDI, 24))
+    a.mov_rm(RCX, at(RDI, 32))
+    a.mov_rm(R10, at(RDI, 40))
+    top := a.label()
+    a.bind(top)
+    for d in 0..4
+        for k in 0..4
+            a.vcvtph2ps_rm(8 + k, at(RSI, 32 * d + 8 * k))
+            a.vcvtps2pd(8 + k, 8 + k)
+        for h in 0..2
+            w := if h == 0 then R8 else R9
+            o := 4 * h + d
+            a.vpd256_rrm("fmul", 12, 8, at(w, 0))
+            a.vpd256_rrm("fmul", 13, 10, at(w, 64))
+            a.vpd256_rrr("fadd", o, 12, 13)
+            a.vpd256_rrm("fmul", 12, 9, at(w, 32))
+            a.vpd256_rrm("fmul", 13, 11, at(w, 96))
+            a.vpd256_rrr("fadd", 12, 12, 13)
+            a.vpd256_rrr("fadd", o, o, 12)
+    add_rows4(mut a, 0, 8, at(RCX, 0))
+    add_rows4(mut a, 4, 12, at(R10, 0))
+    a.alu_ri("add", RSI, 128)
+    a.alu_ri("add", RCX, 32)
+    a.alu_ri("add", R10, 32)
+    a.alu_ri("sub", RDX, 4)
+    a.jcc(CC_NE, top)
+    a.vzeroupper()
+    a.ret()
