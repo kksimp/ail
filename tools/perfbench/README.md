@@ -105,6 +105,28 @@ host and commit, AIL_THREADS=1, 2,000,000 requests, 5 runs:
 The typical request is twice as fast as C (bump allocation), but each of the three
 stop-the-world collections stops every request for about 0.2 s, and the heap is 4x C's.
 
+`latency/srvlat` is the same work behind a local TCP socket: `srvlat.ail` listens with `std.net`
+(so an automatic build picks the low-pause collector, ADR 1541), one task per connection keeps its
+share of the 200,000 sessions, and `srvlat_client.c` sends `--requests` 8-byte requests over
+`--conns` connections and times each round trip; `srvlat.c` is the C twin. `--gc auto,default,low-pause`
+builds AIL in each collector mode (`auto` is a plain `ail build`; a CLI without `--gc` runs `auto`
+only). The "over 5 ms" column counts requests slower than 5 ms. Cloud Linux host (4 cores), lazy
+sweep (ADR 1540) and slice 0 of ADR 1541, before the incremental mark, median of 3 runs:
+
+| run | lang | p50 us | p99 us | p99.9 us | max us | over 5 ms | gc max pause us | MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| reqlat, 1 thread | AIL | 0.28 | 2.2 | 30.6 | 95,914 | | 95,827 | 437 |
+| reqlat, 1 thread | C | 0.66 | 1.3 | 11.8 | 1,678 | | | 104 |
+| reqlat, 4 threads | AIL | 0.28 | 2.2 | 34.1 | 33,053 | | 32,937 | 434 |
+| srvlat, 1 conn, 1M requests | AIL | 40.0 | 81.8 | 136.3 | 115,900 | 37 | 103,117 | 403 |
+| srvlat, 1 conn, 1M requests | C | 35.0 | 70.4 | 123.5 | 152,283 | 2 | | 73 |
+| srvlat, 4 conns, 4 threads | AIL | 6.9 | 114.1 | 314.5 | 77,644 | 30 | 53,347 | 787 |
+| srvlat, 4 conns, 4 threads | C | 5.0 | 40.1 | 66.7 | 44,393 | 4 | | 73 |
+
+On this host the loopback itself stalls a request for up to ~150 ms now and then (C's worst), so
+the worst request alone does not separate the collector from the host there; the requests over
+5 ms and the collector's worst pause do. Measure the pauses on the Mac and the Linux machines.
+
 ## Peak memory (`mem.py`)
 
 Same host and commit, AIL_THREADS=1: 15 of 20 programs within 3% of C. The gaps:
