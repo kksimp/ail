@@ -127,6 +127,21 @@ On this host the loopback itself stalls a request for up to ~150 ms now and then
 the worst request alone does not separate the collector from the host there; the requests over
 5 ms and the collector's worst pause do. Measure the pauses on the Mac and the Linux machines.
 
+The harness also builds the program with `--gc low-pause`, the collector a program that listens
+gets on its own (mem.gc.11, ADRs 1540 and 1541). Main 438bb226, same host, AIL_THREADS=1, 5 runs:
+
+| lang | p50 us | p99 us | p99.9 us | max us | gc max pause us | MB | s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| AIL | 0.36 | 2.6 | 34.9 | 88,982 | 88,935 | 437 | 1.93 |
+| AIL low-pause | 0.37 | 7.7 | 35.0 | 1,373 | 108 | 426 | 2.15 |
+| C | 0.89 | 1.6 | 13.2 | 2,244 | | 104 | 2.34 |
+| Rust | 0.88 | 1.6 | 13.1 | 1,256 | | 110 | 2.23 |
+
+The low-pause collector marks while the program runs: its worst pause is about 0.1 ms and its
+worst request below C's, for a slower p99 (every allocation takes the slow path while a mark
+runs) and about 11% more time. With AIL_THREADS=4 the worst request is 0.9-1.6 ms against
+29-36 ms. Batch programs keep the default collector, unchanged.
+
 ## Peak memory (`mem.py`)
 
 Same host and commit, AIL_THREADS=1: 15 of 20 programs within 3% of C. The gaps:

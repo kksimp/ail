@@ -3,7 +3,8 @@
     python3 -I tools/perfbench/latency/run.py [-o OUT.md] [--ail ./ail] [--runs N] [--threads N] [--only a,b]
         [--gc auto,default,low-pause] [--requests N] [--conns N]
 
-Builds each program of this directory with `ail build`, `gcc -O2` and `rustc -C opt-level=3`,
+Builds each program of this directory with `ail build` (once per `--gc` mode, mem.gc.11),
+`gcc -O2` and `rustc -C opt-level=3`,
 runs it --runs times (default 5, AIL_THREADS=1 unless --threads), checks that the standard output
 is the same for every language, and reports the median over runs of each request-time
 percentile (p50, p99, p99.9) and of the worst request, the peak resident set (MB, from wait4),
