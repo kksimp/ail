@@ -57,17 +57,19 @@ every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl w
 grey with alpha, 16-bit, palettes, several groups, a container file, an animation and text with patches. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
-parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ or an unknown transfer, a
+parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, chroma subsampling with extra channels, an XYB image with the PQ or an unknown transfer, a
 custom opsin matrix on an XYB image, patches on an upsampled frame, patches on integer samples (lossless
 frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
-subsampled extra channel, a restoration filter on a modular frame, blend modes 5 and up, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
+subsampled extra channel, a restoration filter on a modular frame that is not XYB, blend modes 5 and up, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
 
 **std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K) decode. That covers the LF image and the block layout, quant field,
 sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block context map, coefficient orders with
 their permutations, the 27 transforms (DCT from 2x2 to 256x256, identity, the AFV corner transforms), dequantization
 with the default tables, chroma from luma, Gaborish, the edge-preserving filter at 1 to 3 passes, 2x, 4x and 8x upsampling
 (K.2: the default or the header's weights, with extra channels and on modular frames),
-patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. The linear sRGB this
+patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. A lossy (XYB)
+modular frame takes Gaborish, the edge-preserving filter (every block with the header's sigma for modular frames),
+upsampling and XYB to RGB as a VarDCT frame does. The linear sRGB this
 gives is converted to the image's colour encoding: its primaries (sRGB, Display P3, Rec.2020 or custom) and white point
 (D65, DCI, E or custom) through XYZ with a Bradford adaptation from D65, then its transfer (sRGB, linear, BT.709,
 DCI gamma 2.6, the header's gamma, or HLG). For HLG the linear light, 1.0 being 255 nits, is scaled by

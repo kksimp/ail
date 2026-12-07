@@ -2195,6 +2195,8 @@ struct FrameHdr
     save_as int
     gab bool
     epf int
+    # The edge-preserving filter's sigma on a modular frame (1 by default).
+    msigma float
     xqm int
     bqm int
     shifts List[int]
@@ -2242,6 +2244,7 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         save_as: 0,
         gab: true,
         epf: 2,
+        msigma: 1.0,
         xqm: 3,
         bqm: 2,
         shifts: [],
@@ -2341,7 +2344,7 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
                     b.skip(16)
                 b.skip(16 * 3)
             if f.modular
-                b.skip(16)
+                f.msigma = b.f16()
         b.extensions()
     b.extensions()
     f
@@ -2593,8 +2596,6 @@ fn decode_frame(
     for u in f.ecups
         if u != f.ups
             return bad(JxlKind.Unsupported, "an extra channel upsampled {u}x in a {f.ups}x frame")
-    if f.ups > 1 and f.modular and m.xyb
-        return bad(JxlKind.Unsupported, "an upsampled XYB modular frame ({f.ups}x)")
     if f.ups > 1
         fw = cdiv(fw, f.ups)
         fh = cdiv(fh, f.ups)
@@ -2620,8 +2621,8 @@ fn decode_frame(
         dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
         return dv
-    if f.gab or f.epf != 0
-        return bad(JxlKind.Unsupported, "a restoration filter on a modular frame")
+    if (f.gab or f.epf != 0) and not m.xyb
+        return bad(JxlKind.Unsupported, "a restoration filter on a modular frame that is not XYB")
     single := ntoc == 1
     mut s := if single then b else b.at(toc.offs[0], toc.offs[0] + toc.sizes[0])
     mut patches := List[int]()
@@ -2765,7 +2766,7 @@ fn decode_frame(
     if patches.len() > 0 and not m.xyb
         add_patches_int(mut chans, ncol, true, fw, fh, patches, m.extras.len(), xrefs)?
     b.pos = toc.end * 8
-    if f.ups > 1
+    if f.ups > 1 and not (m.xyb and ncol == 3)
         wt := up_weights(m, f.ups)
         chans = [upsample_chan(c, fw, fh, f.ups, wt, f.cw, f.ch) par for c in chans]
         return Decoded(chans: chans, px8: [], w: f.cw, h: f.ch, rgb: false, xyb: [])
@@ -2782,20 +2783,41 @@ fn decode_frame(
             px.push(chans[1].d[k].to_float() * mlf[0] / 128.0)
             pb.push(chans[2].d[k].to_float() * mlf[2] / 128.0 + yv)
         xyb = [px, py, pb]
+        # Gaborish and the edge-preserving filter as on a VarDCT frame (J), the
+        # filter with the header's sigma for every block.
+        if f.gab
+            xyb = gaborish(xyb, fw, fh)
+        if f.epf > 0
+            nb := cdiv(fw, 8)
+            xyb = epf(xyb, fw, fh, f.epf, epf_inv_modular(f.msigma, nb * cdiv(fh, 8)), nb)
         if patches.len() > 0
             add_patches(mut xyb, fw, fh, patches, m.extras.len(), xrefs)?
             add_patches_int(mut chans, 3, false, fw, fh, patches, m.extras.len(), xrefs)?
+        # Upsampling (K.2) before the colour transform, as on a VarDCT frame.
+        mut ow := fw
+        mut oh := fh
+        if f.ups > 1
+            ow = f.cw
+            oh = f.ch
+            wt := up_weights(m, f.ups)
+            xyb = [upsample(p, fw, fh, f.ups, wt, ow, oh) par for p in xyb]
+            mut k := 3
+            while k < chans.len()
+                chans[k] = upsample_chan(chans[k], fw, fh, f.ups, wt, ow, oh)
+                k += 1
         # A shown lossy modular frame: its XYB samples to RGB, as for VarDCT.
         if f.kind == 0 or f.kind == 3
             check_enums(m)?
-            mut rgb := xyb_to_rgb(xyb, fw * fh, (1 << out_bits(m)) - 1, m)
+            mut rgb := xyb_to_rgb(xyb, ow * oh, (1 << out_bits(m)) - 1, m)
             if m.space == 1
                 rgb = [rgb[1]]
             mut k := 3
             while k < chans.len()
                 rgb.push(chans[k])
                 k += 1
-            return Decoded(chans: rgb, px8: [], w: fw, h: fh, rgb: true, xyb: xyb)
+            return Decoded(chans: rgb, px8: [], w: ow, h: oh, rgb: true, xyb: xyb)
+        if f.ups > 1
+            return bad(JxlKind.Unsupported, "an upsampled XYB modular frame that is not shown")
     Decoded(chans: chans, px8: [], w: fw, h: fh, rgb: false, xyb: xyb)
 
 # ---------------------------------------------------------------- VarDCT (18181-1 I, std.jxl.8)
@@ -4008,22 +4030,8 @@ fn gab_at(a List[float], ym int, yc int, yp int, x int, xm int, xp int, w1 float
 # The edge-preserving filter (J.3): `iters` passes of a weighted average whose
 # weights fall with the distance between neighbourhoods, scaled per 8x8 block by
 # the quantization and the encoder's sharpness.
-fn epf(
-    img List[List[float]],
-    w int,
-    h int,
-    iters int,
-    sharp List[int],
-    qf List[int],
-    bw int,
-    gs int,
-) List[List[float]]
-    kinv := -1.1715728752538099
-    mut inv := List[float]()
-    for i in 0..sharp.len()
-        sq := 0.46 / (gs.to_float() / 65536.0 * qf[i].to_float() * kinv)
-        inv.push(1.0 / (sq * sharp[i].to_float() / 7.0).min(-0.0001))
-    kmin := kinv / 0.3
+fn epf(img List[List[float]], w int, h int, iters int, inv List[float], bw int) List[List[float]]
+    kmin := EPF_KINV / 0.3
     steps := if iters == 1 then [1] else if iters == 2 then [1, 2] else [0, 1, 2]
     pw := w + 6
     scale := [40.0, 5.0, 3.5]
@@ -4082,6 +4090,25 @@ fn epf(
             y += 1
         cur = out
     cur
+
+EPF_KINV := -1.1715728752538099
+
+# The edge-preserving filter's inverse sigma per 8x8 block of a VarDCT frame (J.3): from
+# the quant field and the sharpness map.
+fn epf_inv(sharp List[int], qf List[int], gs int) List[float]
+    mut inv := List[float]()
+    for i in 0..sharp.len()
+        sq := 0.46 / (gs.to_float() / 65536.0 * qf[i].to_float() * EPF_KINV)
+        inv.push(1.0 / (sq * sharp[i].to_float() / 7.0).min(-0.0001))
+    inv
+
+# The same for a modular frame: the header's sigma for every block.
+fn epf_inv_modular(sigma float, n int) List[float]
+    mut inv := List[float]()
+    v := 1.0 / (sigma / EPF_KINV).min(-0.0001)
+    for _ in 0..n
+        inv.push(v)
+    inv
 
 # EPF steps 1 and 2 (J.3), whose neighbours are the 4 nearest samples: the weighted
 # distance between two adjacent samples is computed once per pair (`dh` to the
@@ -5180,7 +5207,7 @@ fn decode_vardct(
     if f.gab
         out = gaborish(out, fw, fh)
     if f.epf > 0
-        out = epf(out, fw, fh, f.epf, v.sharp, v.qf, bw, gs)
+        out = epf(out, fw, fh, f.epf, epf_inv(v.sharp, v.qf, gs), bw)
     if patches.len() > 0
         add_patches(mut out, fw, fh, patches, m.extras.len(), xrefs)?
     mut ow := fw
