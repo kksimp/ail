@@ -1992,6 +1992,10 @@ struct FrameHdr
     duration int
     is_last bool
     save_as int
+    gab bool
+    epf int
+    xqm int
+    bqm int
 
 fn read_blending(mut b Br, nextra int, full bool) List[int]
     mode := b.u32(0, 0, 0, 1, 0, 2, 2, 3)
@@ -2029,6 +2033,10 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
         duration: 0,
         is_last: true,
         save_as: 0,
+        gab: true,
+        epf: 2,
+        xqm: 3,
+        bqm: 2,
     )
     if b.flag()
         return f
@@ -2049,7 +2057,8 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
     if f.modular
         f.gshift = b.u(2)
     if m.xyb and not f.modular
-        b.skip(6)
+        f.xqm = b.u(3)
+        f.bqm = b.u(3)
     if f.kind != 2
         f.npasses = b.u32(0, 1, 0, 2, 0, 3, 3, 4)
         if f.npasses != 1
@@ -2101,11 +2110,12 @@ fn read_frame_header(mut b Br, m Meta, cw int, chh int) FrameHdr
     n := b.u32(0, 0, 4, 0, 5, 16, 10, 48)
     b.skip(n * 8)
     if not b.flag()
-        if b.flag()
+        f.gab = b.flag()
+        if f.gab
             if b.flag()
                 b.skip(16 * 6)
-        epf := b.u(2)
-        if epf != 0
+        f.epf = b.u(2)
+        if f.epf != 0
             if not f.modular
                 if b.flag()
                     b.skip(16 * 8)
@@ -2286,6 +2296,8 @@ fn decode_frame(mut b Br, f FrameHdr, m Meta, logtab List[int]) Decoded ! JxlErr
         return bad(JxlKind.Unsupported, "a VarDCT (lossy) frame (std.jxl.7)")
     if (f.flags & 19) != 0
         return bad(JxlKind.Unsupported, "patches, splines or noise")
+    if f.gab or f.epf != 0
+        return bad(JxlKind.Unsupported, "a restoration filter on a modular frame")
     single := ntoc == 1
     mut s := if single then b else br_at(b.data, toc.offs[0], toc.offs[0] + toc.sizes[0])
     if not s.flag()
