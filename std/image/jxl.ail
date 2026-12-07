@@ -2369,11 +2369,8 @@ fn decode_frame(
     toc := read_toc(mut b, ntoc, logtab)?
     if (f.flags & 17) != 0
         return bad(JxlKind.Unsupported, "splines or noise")
-    if (f.flags & 2) != 0 and (f.modular or f.ups > 1 or m.extras.len() > 0)
-        return bad(
-            JxlKind.Unsupported,
-            "patches on a modular or upsampled frame or with extra channels",
-        )
+    if (f.flags & 2) != 0 and (f.modular or f.ups > 1)
+        return bad(JxlKind.Unsupported, "patches on a modular or upsampled frame")
     if not f.modular
         dv := decode_vardct(mut b, f, m, logtab, toc, ntoc == 1, fw, fh, xrefs)?
         b.pos = toc.end * 8
@@ -4779,6 +4776,12 @@ fn read_patches(mut b Br, m Meta, logtab List[int]) List[int] ! JxlError
                 md := r.read(5)?
                 if k == 0
                     mode = md
+                elif md != 0
+                    # libjxl leaves extra channels alone (mode 0); other modes are not handled.
+                    return bad(
+                        JxlKind.Unsupported,
+                        "a patch blended into an extra channel (mode {md})",
+                    )
                 if md >= 4 and m.extras.len() > 1
                     _ := r.read(8)?
                 if md >= 3

@@ -55,7 +55,7 @@ grey with alpha, 16-bit, palettes, several groups, a container file and an anima
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
 parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ, HLG or an unknown transfer, a
 custom opsin matrix on an XYB image, a shown
-lossy modular frame, patches with extra channels or with blend modes other than replace, add and multiply, a
+lossy modular frame, patches blended into an extra channel or with blend modes other than replace, add and multiply, a
 subsampled extra channel, a restoration filter on a modular frame, floating-point samples, blend modes other than
 replace, add and blend, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
 
