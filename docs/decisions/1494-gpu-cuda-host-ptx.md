@@ -141,3 +141,34 @@ unrolling in the translator (it would clone SPIR-V blocks; the source level is s
 
 Rejected: a CUDA-specific MSL front end (two translators of one language); exact
 `exp` and `log` sequences (slower, and no kernel needs more than Metal's precision).
+
+## Amendment 2026-12-05 (vector loads)
+
+The translator wrote every vector access one component at a time, so a `uint4` weight load of the stream product
+(`gemv_s`) was four 32-bit loads and a `half4` activation load four 16-bit ones; ptxas does not merge them, since it cannot
+prove the alignment. An `OpLoad` or `OpStore` of a 2- or 4-lane vector of 8- to 64-bit numbers, at most 16 bytes, whose
+`Aligned` operand is at least its size (Metal's vector types are aligned to their size, and `std.gpu.msl` writes that
+alignment) is now one `ld.v2`/`ld.v4` or `st.v2`/`st.v4`; a `packed_*` access (aligned to its component) stays one a lane.
+On `ptxas -arch=sm_86` (checking only) `gemv_s` becomes `LDG.E.128` weight loads and `LDG.E.64` activation loads, and all
+197 kernels of the modules still assemble (40 of them use vector accesses). The values and their order do not change.
+Rejected: merging adjacent scalar loads in the translator (needs alignment proofs SPIR-V does not carry).
+
+## Amendment 2026-12-05 (launch timing)
+
+`AIL_GPU_CU_TIMING=1` makes `run_all` on CUDA print the CPU time to launch its jobs, the device time between CUDA events
+recorded before the first and after the last, and the wall time; `2` adds each job's device time. A decode token is
+about 340 launches through `cuLaunchKernel` on Windows, so this tells launch-bound tokens from kernel-bound ones before
+work goes into either (kksimp/ail#2166). Diagnostic only; nothing changes without the variable.
+
+## Amendment 2026-12-06 (graph replay)
+
+Measured on the RTX 3070 (Windows, seed 12.05a, `AIL_GPU_CU_TIMING=2`, GGUF 1.5B, `--gpu-token stdh`): a decode token
+is 311 jobs, launched in 10.6 to 23.7 ms of CPU while the device ran 10.8 to 21.8 ms, so the device waited on
+`cuLaunchKernel` (tens of microseconds a call on Windows, more with the CPU busy), and `Decoder.profile` read launch
+cost as kernel cost. A `run_all` whose jobs are all translated kernels and whose shape (the arena's address, each job's
+kernel, threads, threadgroup width and argument size) equals the last run's is now captured once on a non-blocking
+stream into a CUDA graph and each later run of that shape is one `cuGraphLaunch` after its argument blocks are copied.
+`std.gpu.token`'s plan reads the position from `posb` (ADR 1460), so every token has one shape below position 640 and
+another above it. A new shape drops the graph and runs launch by launch; a refused capture turns graphs off for the
+device; `AIL_CUDA_GRAPH=0` turns them off. Rejected: updating kernel-node parameters per run (`cuGraphExecKernelNodeSetParams`;
+the parameters do not change), and graphs for the SPIR-V kernels with by-value constants (their constants change).

@@ -1,6 +1,8 @@
 ## `w.matmul_q(kind, m, x)` (std.tensor.28, ADR 1498): `m` rows of GGUF blocks times a `k` by `n` `Tensor[f32]`.
-## Each row of `w` is dequantised into one `k`-element `f32` buffer (reused for every row), then multiplied by
+## Rows of `w` are dequantised into one small `f32` buffer (reused for every group of rows), then multiplied by
 ## `vec_mm32b`, the kernel of `a.matmul(b)` (std.tensor.7, ADR 1328), so the sums are those of the plain triple loop.
+## With more than 8 columns four rows sit side by side as the left operand; with 8 or fewer, 16 rows sit as the
+## columns of the right operand (transposed by `vec_tr16`), so a vector holds 16 rows' sums.
 ## Block layouts are those of type.bytes.30 (Q4_K, Q6_K, Q8_0).
 
 ## The kind code of the text `kind`: 1 `q4_k`, 2 `q6_k`, 3 `q8_0`, else 0.
@@ -102,8 +104,8 @@ fn mq_scale_min(s int, j int) int
     mn := lo.shr(4).bit_or(load8(s + j).shr(6).shl(4))
     sc + 256 * mn
 
-## One Q4_K super-block at `b` dequantised into 256 words at `out`: `d1 = d * sc`, `m1 = dmin * mn`, each weight
-## `d1 * q - m1`, every product and difference rounded to `f32`.
+## One Q4_K super-block at `b` dequantised into 256 `f32` words at `out`: `d1 = d * sc`,
+## `m1 = dmin * mn`, each weight `d1 * q - m1`, every product and difference rounded to `f32`.
 fn mq_deq_q4k(b int, out int)
     d := mq_f16(b)
     dmin := mq_f16(b + 2)
@@ -115,76 +117,126 @@ fn mq_deq_q4k(b int, out int)
         d2 := f32_round(d * s2.bit_and(255).to_float())
         m2 := f32_round(dmin * s2.shr(8).to_float())
         q := b + 16 + 32 * c
+        o1 := out + 4 * 64 * c
+        o2 := o1 + 4 * 32
         for l in 0..32
             v := load8(q + l)
-            storef(out + 8 * (64 * c + l), f32_round(f32_round(d1 * v.bit_and(15).to_float()) - m1))
-            storef(out + 8 * (64 * c + 32 + l), f32_round(f32_round(d2 * v.shr(4).to_float()) - m2))
+            storef32(o1 + 4 * l, f32_round(d1 * v.bit_and(15).to_float()) - m1)
+            storef32(o2 + 4 * l, f32_round(d2 * v.shr(4).to_float()) - m2)
 
-## One Q6_K super-block at `b` into 256 words at `out`: `d * sc` rounded, times the signed 6-bit digit.
+## One Q6_K super-block at `b` into 256 `f32` words at `out`: `d * sc` rounded, times the signed 6-bit digit.
 fn mq_deq_q6k(b int, out int)
     d := mq_f16(b + 208)
     for h in 0..2
         ql := b + 64 * h
         qh := b + 128 + 32 * h
         sc := b + 192 + 8 * h
-        o := out + 8 * 128 * h
-        for l in 0..32
-            i := l / 16
-            lo1 := load8(ql + l)
-            lo2 := load8(ql + l + 32)
-            hi := load8(qh + l)
-            q1 := lo1.bit_and(15).bit_or(hi.bit_and(3).shl(4)) - 32
-            q2 := lo2.bit_and(15).bit_or(hi.shr(2).bit_and(3).shl(4)) - 32
-            q3 := lo1.shr(4).bit_or(hi.shr(4).bit_and(3).shl(4)) - 32
-            q4 := lo2.shr(4).bit_or(hi.shr(6).bit_and(3).shl(4)) - 32
-            storef(o + 8 * l, f32_round(f32_round(d * mq_i8(sc + i).to_float()) * q1.to_float()))
-            storef(
-                o + 8 * (l + 32),
-                f32_round(f32_round(d * mq_i8(sc + i + 2).to_float()) * q2.to_float()),
-            )
-            storef(
-                o + 8 * (l + 64),
-                f32_round(f32_round(d * mq_i8(sc + i + 4).to_float()) * q3.to_float()),
-            )
-            storef(
-                o + 8 * (l + 96),
-                f32_round(f32_round(d * mq_i8(sc + i + 6).to_float()) * q4.to_float()),
-            )
+        o := out + 4 * 128 * h
+        for g in 0..2
+            e1 := f32_round(d * mq_i8(sc + g).to_float())
+            e2 := f32_round(d * mq_i8(sc + g + 2).to_float())
+            e3 := f32_round(d * mq_i8(sc + g + 4).to_float())
+            e4 := f32_round(d * mq_i8(sc + g + 6).to_float())
+            for l in 16 * g..16 * g + 16
+                lo1 := load8(ql + l)
+                lo2 := load8(ql + l + 32)
+                hi := load8(qh + l)
+                q1 := lo1.bit_and(15).bit_or(hi.bit_and(3).shl(4)) - 32
+                q2 := lo2.bit_and(15).bit_or(hi.shr(2).bit_and(3).shl(4)) - 32
+                q3 := lo1.shr(4).bit_or(hi.shr(4).bit_and(3).shl(4)) - 32
+                q4 := lo2.shr(4).bit_or(hi.shr(6).bit_and(3).shl(4)) - 32
+                storef32(o + 4 * l, e1 * q1.to_float())
+                storef32(o + 4 * (l + 32), e2 * q2.to_float())
+                storef32(o + 4 * (l + 64), e3 * q3.to_float())
+                storef32(o + 4 * (l + 96), e4 * q4.to_float())
 
-## One Q8_0 block at `b` into 32 words at `out`: `d * q`.
+## One Q8_0 block at `b` into 32 `f32` words at `out`: `d * q`.
 fn mq_deq_q80(b int, out int)
     d := mq_f16(b)
     for l in 0..32
-        storef(out + 8 * l, f32_round(d * mq_i8(b + 2 + l).to_float()))
+        storef32(out + 4 * l, d * mq_i8(b + 2 + l).to_float())
+
+## `nb` Q4_K blocks at `b` into `256 nb` consecutive `f32` words at `out`. x86-64 and ARM64 assemble it
+## (`compiler/x64/kernels_dq.ail`, `compiler/a64/kernels_dq.ail`); this body is the definition.
+fn vec_dq4k(b int, out int, nb int)
+    for i in 0..nb
+        mq_deq_q4k(b + 144 * i, out + 1024 * i)
+
+## `nb` Q6_K blocks at `b` into `256 nb` consecutive `f32` words at `out`, assembled like `vec_dq4k`.
+fn vec_dq6k(b int, out int, nb int)
+    for i in 0..nb
+        mq_deq_q6k(b + 210 * i, out + 1024 * i)
+
+## `nb` Q8_0 blocks at `b` into `32 nb` consecutive `f32` words at `out`, assembled like `vec_dq4k`.
+fn vec_dq80(b int, out int, nb int)
+    for i in 0..nb
+        mq_deq_q80(b + 34 * i, out + 128 * i)
+
+## The 16 rows of `k` `f32` words at `src` (row `r` at `src + 4 * k * r`) as the `k` by 16 matrix at `dst`: word
+## `16 p + r` is word `p` of row `r`, copied bit for bit. `k` is a multiple of 8. x86-64 and ARM64 assemble it
+## (`compiler/x64/kernels_dq.ail`, `compiler/a64/kernels_dq.ail`); this body is the definition.
+fn vec_tr16(dst int, src int, k int)
+    for r in 0..16
+        for p in 0..k
+            s := src + 4 * (k * r + p)
+            d := dst + 4 * (16 * p + r)
+            for b in 0..4
+                store8(d + b, load8(s + b))
+
+## Row `src` (`nb` blocks of kind `code`) dequantised into `f32` words at `dst`.
+fn mq_deq_row(code int, src int, nb int, dst int)
+    if code == 1
+        vec_dq4k(src, dst, nb)
+    elif code == 2
+        vec_dq6k(src, dst, nb)
+    else
+        vec_dq80(src, dst, nb)
 
 ## `w.matmul_q(kind, m, x)` once `tensor_matmul_q_fault` found nothing wrong: an `m` by `n` `f32` tensor.
 fn tensor_matmul_q(w str, kind str, m int, x int) int
     code := mq_kind(kind)
     k := load64(x + 32)
     n := load64(x + 40)
-    bs := mq_block(code)
-    bb := mq_bytes(code)
-    nb := k / bs
+    nb := k / mq_block(code)
+    rb := nb * mq_bytes(code)
     t := tensor_new(2, 2, m * n)
     store64(t + 32, m)
     store64(t + 40, n)
     if m == 0 or n == 0 or k == 0
         return t
-    wide := alloc(8 * k + 8, KIND_ATOMIC)
-    row := alloc(4 * k + 8, KIND_ATOMIC)
+    # Fewer than 9 columns: 16 rows at a time are the columns of a `k` by 16 right operand and the transposed `x`
+    # (`n` by `k`) the left one, so 16 rows' sums share a vector. Element `(j, r)` of that product adds
+    # `x(p, j) * w(r, p)` for `p` from zero in order: the same rounded products and sums (std.tensor.7).
+    wide := n <= 8 and m >= 16
+    buf := alloc(64 * k + 8, KIND_ATOMIC)
+    mut xt := 0
+    mut ct := 0
+    mut tr := 0
+    if wide
+        xt = alloc(4 * n * k + 8, KIND_ATOMIC)
+        ct = alloc(64 * n + 8, KIND_ATOMIC)
+        tr = alloc(64 * k + 8, KIND_ATOMIC)
     src := str_addr(w) + 16
     db := tensor_data(x)
     out := tensor_data(t)
-    for i in 0..m
-        for b in 0..nb
-            blk := src + (i * nb + b) * bb
-            dst := wide + 8 * b * bs
-            if code == 1
-                mq_deq_q4k(blk, dst)
-            elif code == 2
-                mq_deq_q6k(blk, dst)
-            else
-                mq_deq_q80(blk, dst)
-        vec_narrow(row, wide, k)
-        vec_mm32b(out + 4 * i * n, row, db, n, k, 1)
+    if wide
+        for p in 0..k
+            for j in 0..n
+                storef32(xt + 4 * (j * k + p), loadf32(db + 4 * (p * n + j)))
+    mut i := 0
+    while wide and i + 16 <= m
+        for r in 0..16
+            mq_deq_row(code, src + (i + r) * rb, nb, buf + 4 * r * k)
+        vec_tr16(tr, buf, k)
+        vec_mm32b(ct, xt, tr, 16, k, n)
+        for r in 0..16
+            for j in 0..n
+                storef32(out + 4 * ((i + r) * n + j), loadf32(ct + 4 * (16 * j + r)))
+        i += 16
+    while i < m
+        rows := if m - i < 4 then m - i else 4
+        for r in 0..rows
+            mq_deq_row(code, src + (i + r) * rb, nb, buf + 4 * r * k)
+        vec_mm32b(out + 4 * i * n, buf, db, n, k, rows)
+        i += rows
     t

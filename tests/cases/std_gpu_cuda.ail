@@ -2,7 +2,11 @@
 ## PTX with one entry; where an NVIDIA device and driver are present the `block_u4i8` kernel gives the CPU's integer sums
 ## there. Prints `gpu cuda ok` on every host: without CUDA it stops after the translation.
 use std.gpu
+use std.gpu.msl
 use std.gpu.ptx
+
+## A kernel with a `uint4` access of its own alignment and a 2-byte aligned `packed_half4` one.
+VEC_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void v(device const uint4 *a [[buffer(0)]], device uint4 *b [[buffer(1)]], device const packed_half4 *c [[buffer(2)]], device float *d [[buffer(3)]], uint i [[thread_position_in_grid]]) \{\n    b[i] = a[i] + 1u;\n    half4 h = half4(c[i]);\n    d[i] = float(h.x + h.w);\n}\n"
 
 fn weights(rows int, rb int) bytes
     bytes.from_list([((i * 37 + 11) % 256).to_u8() for i in 0..rows * rb])
@@ -37,6 +41,21 @@ fn main() ! gpu.GpuError
     _ := ptx.from_spirv([1, 2, 3]) else e
         assert(e.why.starts_with("std.gpu.58"), "not SPIR-V: {e.why}")
         ""
+    # std.gpu.58: an aligned vector load or store is one instruction; the packed load is one a lane.
+    lib := msl.compile(VEC_MSL) else e
+        assert(false, "{e.why}")
+        return
+    k := lib.kernel("v") else e
+        assert(false, "{e.why}")
+        return
+    vt := ptx.from_spirv(k.words) else e
+        assert(false, "{e.why}")
+        return
+    assert(
+        vt.contains("ld.global.v4.u32") and vt.contains("st.global.v4.u32"),
+        "uint4 access as one instruction",
+    )
+    assert(not vt.contains(".v4.b16"), "a packed_half4 load stays one a lane")
     dev := gpu.open_cuda() else e
         assert(e.why.starts_with("std.gpu.58"), "open_cuda fails with its rule: {e.why}")
         print("gpu cuda ok")

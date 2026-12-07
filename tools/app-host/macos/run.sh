@@ -41,10 +41,10 @@ PLIST
         "$here"/Sources/*.swift -o "$exe"
 fi
 
-# Garlic's Dock icon (../garlic/icon); the host reads AIL_APP_ICON.
+# Garlic's Dock icon (../garlic/icon) and name; the host reads AIL_APP_ICON and AIL_APP_NAME.
 for a in "$@"; do
     case "$a" in
-        */garlic/garlic.ail|garlic.ail) export AIL_APP_ICON="$root/../garlic/icon/garlic-512.png" ;;
+        */garlic/garlic.ail|garlic.ail) export AIL_APP_ICON="$root/../garlic/icon/garlic-512.png" AIL_APP_NAME="${AIL_APP_NAME:-Garlic}" ;;
     esac
 done
 
