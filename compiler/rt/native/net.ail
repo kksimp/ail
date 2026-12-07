@@ -822,6 +822,10 @@ fn net_close(h int)
     o := net_obj(h)
     if o != 0
         tc_bye(o)
+        if target() == 3 and load64(o + NET_KIND) == 0 and load64(o + NET_FD) >= 0
+            # Windows: a FIN after the queued data before `closesocket`, so a close right after a
+            # large send or `TransmitFile` never turns into a reset the peer reads as `closed`.
+            net_sys_shutdown(load64(o + NET_FD))
         net_sys_close(load64(o + NET_FD))
         store64(o + NET_FD, -1)
         ep := load64(o + NET_POLLER)

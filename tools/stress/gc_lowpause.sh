@@ -25,7 +25,7 @@ runs=0
 progs=()
 for f in tests/native/run/*.ail; do
   s=$(basename "$f" .ail)
-  case "$s" in gc_* | task_* | chan_* | net_serve_gc | par_*) ;; *) continue ;; esac
+  case "$s" in gc_* | task_* | chan_* | net_serve_gc | net_h2_mux | par_*) ;; *) continue ;; esac
   [ -f "tests/native/golden/$s.out" ] || continue
   echo "$s" | grep -Eq "$pat" || continue
   progs+=("$s")
@@ -51,7 +51,9 @@ run_one() { # exe stem
   local w=$!
   wait "$pid" 2>/dev/null
   rc=$?
-  kill "$w" 2>/dev/null
+  # SIGKILL: a watcher killed by SIGTERM before it has reset the traps it forked with
+  # runs the EXIT trap and removes $tmp under the running script.
+  kill -9 "$w" 2>/dev/null
   wait "$w" 2>/dev/null
   rm -rf "$tmp/scratch"
 }

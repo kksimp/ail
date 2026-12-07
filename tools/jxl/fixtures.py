@@ -12,6 +12,9 @@ import os, sys
 import numpy as np
 import imagecodecs as ic
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lossy_fixtures import text  # noqa: E402
+
 
 def picture(h, w, c, seed, dtype=np.uint8, noise=0.08):
     rng = np.random.default_rng(seed)
@@ -44,6 +47,12 @@ def cases():
     out.append(("container", picture(20, 20, 3, 5), dict(lossless=True, effort=7, usecontainer=True)))
     anim = np.stack([np.roll(pal[idx], k * 3, axis=1) for k in range(3)])
     out.append(("anim", anim, dict(lossless=True, effort=7)))
+    # Text, for which libjxl writes patches (repeated glyphs from a reference frame).
+    txt = text(96, 128, 74)
+    out.append(("text_e7", txt, dict(lossless=True, effort=7)))
+    out.append(("text_alpha", np.dstack([txt, g[:1].repeat(96, 0)[:, :40].repeat(4, 1)[:, :128]]),
+                dict(lossless=True, effort=9)))
+    out.append(("text_grey16", txt[..., 0].astype(np.uint16) * 257, dict(lossless=True, effort=7)))
     return out
 
 
