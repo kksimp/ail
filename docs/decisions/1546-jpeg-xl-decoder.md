@@ -27,7 +27,27 @@ patches, splines, noise and the XYB colour space.
 - **Order of work, one PR each:** (1) container, headers, entropy coding and modular frames (lossless images and
   animations); (2) VarDCT and the XYB colour space with patches, 2x upsampling and alpha (std.jxl.8); (3) splines,
   noise, 4x and 8x upsampling, LF frames, progressive passes, custom dequant matrices; (4) lossless JPEG recompression
-  (`jbrd`), std.jxl.10.
+  (`jbrd`), std.jxl.10. Done on 2026-12-07 for pixels: a recompressed JPEG's YCbCr frame decodes (std.jxl.10), tested
+  on JPEGs from libjpeg-turbo that libjxl transcoded (`tools/jxl/jpeg_fixtures.py`, within 1 of libjxl's decode). The
+  chroma upsampling filter, the padded block grid and the absent X/B scales were settled by black-box comparison. Giving
+  back the original JPEG bytes from `jbrd` is left for later.
+- **Colour encodings (2026-12-07).** XYB decodes to linear sRGB; an image tagged with other enum primaries, white point
+  or transfer is converted to them (XYZ, Bradford adaptation, the transfer's own curve), as libjxl's decoder does by
+  default, so the output is in the image's own colour space like the other decoders. An XYB image described by an ICC
+  profile comes out in linear sRGB, which is what libjxl's decoder gives with no colour management (applying the
+  profile needs a colour management module). The HDR transfers stay `Unsupported`: PQ was tried, and libjxl's output
+  fits linear 1.0 = 255 nits whatever the intensity target, but differs by up to 13 levels near black on saturated
+  colours: there a channel is the small difference of large terms, and libjxl's 32-bit rounding, which PQ's steep
+  slope near black magnifies, decides the level. It is not yet matched.
+- **Progressive (2026-12-07).** HF passes and LF frames decode. imagecodecs does not expose libjxl's progressive
+  options, so `tools/jxl/libjxl_enc.py` calls libjxl's documented encoder API through ctypes to write those test files
+  (`tools/jxl/progressive_fixtures.py`); the library stays the oracle. That an LF frame's B is taken relative to Y
+  before chroma from luma, and that mode-6 dequant bands scale the first band by 64, were settled against its decode.
+- **4x and 8x upsampling (2026-12-07).** The public description gives the 2x weights but not the 55 and 210 default
+  weights of 4x and 8x. They were measured black-box: 16-bit frames coded at 1/4 and 1/8 size were decoded by libjxl
+  and the weights fitted to its output by least squares, which recovers the known 2x weights and fits 4x and 8x to
+  about 1e-6, far below one level at 16 bits. Weights given in the header are read and used. Files with the default
+  and custom weights, alpha and a modular frame (`tools/jxl/ups_fixtures.py`) decode within 1 level of libjxl.
 - **Lossy output is compared within 1 level.** libjxl reconstructs in 32-bit floats with its own rounding; this decoder
   uses 64-bit floats. `tools/jxl/lossy_fixtures.py` stores libjxl's decode of each lossy test file as a lossless JPEG
   XL beside it (decoded by the modular path, itself pixel-exact against libjxl), and the test requires every sample
@@ -36,6 +56,11 @@ patches, splines, noise and the XYB colour space.
   filter's distance scale, its passes for 2 iterations, the default of 2 iterations, chroma from luma before LF
   smoothing), never by reading libjxl. DCT4X4 blocks (rare in libjxl's output) follow the transposed layout the AFV
   corner's 4x4 DCT was shown to use; no test file contains one.
+- **Speed (2026-12-07).** The pixel stages (reconstruction, Gaborish, the edge-preserving filter, XYB to RGB, RGBA
+  packing) and the HF groups, when each has its own section, run on all cores with `par`; the rest is in order. XYB to
+  sRGB maps linear values to codes through a table of thresholds instead of a `pow` per sample, with the same codes. A
+  1600x1200 lossy photo decodes in about 0.31 s on 4 cores (1.25 s before); libjxl takes 0.03 s on 4 cores, 0.09 s on
+  one. A still 8-bit image goes from XYB straight to RGBA bytes, without the integer planes the general path keeps.
 - **Output.** RGBA at 8 bits like the other decoders; deeper samples are rounded half up. The ICC profile is read and
   not applied, as `png.decode` leaves `iCCP` alone.
 
