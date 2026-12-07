@@ -4194,10 +4194,11 @@ fn decode_vardct(
     fh int,
     xrefs List[List[List[float]]],
 ) Decoded ! JxlError
-    if (f.flags & 32) != 0
-        return bad(JxlKind.Unsupported, "a frame that takes its LF from an LF frame")
-    if f.npasses > 1
-        return bad(JxlKind.Unsupported, "a progressive VarDCT frame ({f.npasses} passes)")
+    # An LF frame of level l + 1 (kept in xrefs[4 + l]) gives the LF of this frame.
+    uself := (f.flags & 32) != 0
+    lfi := 4 + f.lf_level
+    if uself and (lfi >= xrefs.len() or xrefs[lfi].len() != 3)
+        return bad(JxlKind.BadStream, "a frame that takes its LF from a missing LF frame")
     if not f.ycc
         if m.icc or m.custom_opsin
             return bad(
@@ -4323,30 +4324,32 @@ fn decode_vardct(
         by0 := (lg / lgx) * gd
         xb := gd.min(bw - bx0)
         yb := gd.min(bh - by0)
-        extra := s2.u(2)
-        mut lfc := List[Chan]()
-        for c in [1, 0, 2]
-            mut ch := chan(cdiv(xb, 1 << hs[c]), cdiv(yb, 1 << vs[c]), 0, 0)
-            ch.d = zeros(ch.w * ch.h)
-            lfc.push(ch)
-        o1 := decode_modular(mut s2, mut lfc, 1 + lg, has_gt, gtree, gcode, 0, logtab)?
-        inverse_transforms(mut lfc, o1.trs, 8)?
-        mut k := 0
-        while k < 3
-            c := [1, 0, 2][k]
-            st := lfstep[c] / (1 << extra).to_float()
-            lw := lfc[k].w
-            mut y := 0
-            while y < lfc[k].h
-                mut x := 0
-                while x < lw
-                    q := lfc[k].d[y * lw + x]
-                    at := ((by0 >> vs[c]) + y) * cbws[c] + (bx0 >> hs[c]) + x
-                    v.lfq[c][at] = q
-                    v.lf[c][at] = q.to_float() * st
-                    x += 1
-                y += 1
-            k += 1
+        # The quantized LF, unless an LF frame gives it.
+        if not uself
+            extra := s2.u(2)
+            mut lfc := List[Chan]()
+            for c in [1, 0, 2]
+                mut ch := chan(cdiv(xb, 1 << hs[c]), cdiv(yb, 1 << vs[c]), 0, 0)
+                ch.d = zeros(ch.w * ch.h)
+                lfc.push(ch)
+            o1 := decode_modular(mut s2, mut lfc, 1 + lg, has_gt, gtree, gcode, 0, logtab)?
+            inverse_transforms(mut lfc, o1.trs, 8)?
+            mut k := 0
+            while k < 3
+                c := [1, 0, 2][k]
+                st := lfstep[c] / (1 << extra).to_float()
+                lw := lfc[k].w
+                mut y := 0
+                while y < lfc[k].h
+                    mut x := 0
+                    while x < lw
+                        q := lfc[k].d[y * lw + x]
+                        at := ((by0 >> vs[c]) + y) * cbws[c] + (bx0 >> hs[c]) + x
+                        v.lfq[c][at] = q
+                        v.lf[c][at] = q.to_float() * st
+                        x += 1
+                    y += 1
+                k += 1
         if estop < ech.len()
             decode_group(
                 mut s2,
@@ -4394,6 +4397,13 @@ fn decode_vardct(
         if single
             s = s2
         lg += 1
+    if uself
+        lfx := xrefs[lfi]
+        for c in 0..3
+            mut i2 := 0
+            while i2 < bw * bh
+                v.lf[c][i2] = if c == 2 then lfx[2][i2] - lfx[1][i2] else lfx[c][i2]
+                i2 += 1
     # LF chroma from luma, then adaptive smoothing (I.2.2).
     kx := base_x + (xf_lf - 128).to_float() / cf.to_float()
     kb := base_b + (bf_lf - 128).to_float() / cf.to_float()
@@ -4443,7 +4453,7 @@ fn decode_vardct(
         return bad(JxlKind.Truncated, "the data ends inside the HF global section")
     if single
         s = sh
-    # HF groups (I.2.8). The frame has one pass here (more are Unsupported above).
+    # HF groups (I.2.8), every pass adding its coefficients shifted by the pass's shift.
     gdb := gd / 8
     for st in v.strat
         if st >= 0
@@ -4452,42 +4462,65 @@ fn decode_vardct(
     mut hf := List[HfOut]()
     if single or estop < ech.len()
         # One stream, or extra channels after each group's HF data: in order.
-        mut g := 0
-        while g < ng
-            if single
-                b = s
-            mut s3 := section(b, toc, 2 + nlg + g, single)
-            gx := (g % ngx) * gdb
-            gy := (g / ngx) * gdb
-            gw := gdb.min(bw - gx)
-            gh := gdb.min(bh - gy)
-            co := decode_hf_group(mut s3, v, tb, codes[0], perms[0], nhist, bctx, gx, gy, gw, gh)?
-            hf.push(HfOut(ok: true, kind: JxlKind.BadStream, why: "", coef: co))
-            if estop < ech.len()
-                decode_group(
+        mut cos := List[List[List[int]]]()
+        for _ in 0..ng
+            cos.push(List[List[int]]())
+        p = 0
+        while p < f.npasses
+            shift := if p < f.shifts.len() then f.shifts[p] else 0
+            mut g := 0
+            while g < ng
+                if single
+                    b = s
+                mut s3 := section(b, toc, 2 + nlg + p * ng + g, single)
+                gx := (g % ngx) * gdb
+                gy := (g / ngx) * gdb
+                gw := gdb.min(bw - gx)
+                gh := gdb.min(bh - gy)
+                decode_hf_group(
                     mut s3,
-                    mut ech,
-                    estop,
-                    1 + 3 * nlg + 17 + g,
-                    has_gt,
-                    gtree,
-                    gcode,
-                    m.depth.bits,
-                    g % ngx,
-                    g / ngx,
-                    gd,
-                    pass_shift_min(f, 0),
-                    pass_shift_max(f, 0),
-                    logtab,
+                    v,
+                    tb,
+                    codes[p],
+                    perms[p],
+                    nhist,
+                    bctx,
+                    gx,
+                    gy,
+                    gw,
+                    gh,
+                    shift,
+                    mut cos[g],
                 )?
-            if single
-                s = s3
-            g += 1
+                if estop < ech.len()
+                    decode_group(
+                        mut s3,
+                        mut ech,
+                        estop,
+                        1 + 3 * nlg + 17 + p * ng + g,
+                        has_gt,
+                        gtree,
+                        gcode,
+                        m.depth.bits,
+                        g % ngx,
+                        g / ngx,
+                        gd,
+                        pass_shift_min(f, p),
+                        pass_shift_max(f, p),
+                        logtab,
+                    )?
+                if single
+                    s = s3
+                g += 1
+            p += 1
+        for co in cos
+            hf.push(HfOut(ok: true, kind: JxlKind.BadStream, why: "", coef: co))
     else
-        # Each group has its own section: all groups at once.
-        hc := codes[0]
-        hp := perms[0]
-        hf = [hf_task(b, toc, v, tb, hc, hp, nhist, bctx, nlg, ngx, gdb, g) par for g in 0..ng]
+        # Each group has its own sections: all groups at once, each through its passes.
+        hf = [
+            hf_task(b, toc, v, tb, f, codes, perms, nhist, bctx, nlg, ngx, ng, gdb, g) par
+            for g in 0..ng
+        ]
         for o in hf
             if not o.ok
                 return bad(o.kind, o.why)
@@ -4529,7 +4562,14 @@ fn decode_vardct(
             return bad(JxlKind.BadStream, "the transforms change the extra channel count")
         for c in ech
             chans.push(c)
-    Decoded(chans: chans, w: ow, h: oh, rgb: true, xyb: List[List[float]]())
+    # An LF frame keeps its XYB samples for the frame it serves.
+    Decoded(
+        chans: chans,
+        w: ow,
+        h: oh,
+        rgb: true,
+        xyb: if f.kind == 1 then out else List[List[float]](),
+    )
 
 # The patch dictionary (K.3): rectangles of a saved reference frame added to this
 # frame at listed positions. Each position is 8 ints: reference, x0, y0, width,
@@ -4706,8 +4746,24 @@ fn read_dequant(
                     w.push(q.to_float() * den)
                 tab.weights[t * 3 + c] = w
                 c += 1
+        elif mode == 6
+            # DCT parameters (I.2.4.3): per channel the distance bands, the first one
+            # times 64, giving the weights as the default DCT tables do.
+            nb := 1 + b.u(4)
+            rows := [8, 8, 8, 8, 16, 32, 8, 8, 16, 64, 32, 128, 64, 256, 128, 8, 8][t]
+            cols := [8, 8, 8, 8, 16, 32, 16, 32, 32, 64, 64, 128, 128, 256, 256, 8, 8][t]
+            mut c := 0
+            while c < 3
+                mut params := List[float]()
+                for i in 0..nb
+                    params.push(if i == 0 then b.f16() * 64.0 else b.f16())
+                mut w := List[float]()
+                for x in band_weights(params, rows, cols)
+                    w.push(1.0 / x)
+                tab.weights[t * 3 + c] = w
+                c += 1
         elif mode != 0
-            return bad(JxlKind.Unsupported, "dequant matrix mode {mode} (std.jxl.7)")
+            return bad(JxlKind.Unsupported, "dequant matrix mode {mode} for table {t} (std.jxl.7)")
         t += 1
 
 # One HF group decoded on its own (for the parallel loop in decode_vardct): its
@@ -4723,22 +4779,43 @@ fn hf_task(
     toc Toc,
     v Vd,
     tab VdTab,
-    code Code,
-    perms List[List[int]],
+    f FrameHdr,
+    codes List[Code],
+    perms List[List[List[int]]],
     nhist int,
     bctx BlockCtx,
     nlg int,
     ngx int,
+    ng int,
     gdb int,
     g int,
 ) HfOut
-    mut s3 := section(b, toc, 2 + nlg + g, false)
     gx := (g % ngx) * gdb
     gy := (g / ngx) * gdb
     gw := gdb.min(v.bw - gx)
     gh := gdb.min(v.bh - gy)
-    co := decode_hf_group(mut s3, v, tab, code, perms, nhist, bctx, gx, gy, gw, gh) else err
-        return HfOut(ok: false, kind: err.kind, why: err.why, coef: List[List[int]]())
+    mut co := List[List[int]]()
+    mut p := 0
+    while p < f.npasses
+        mut s3 := section(b, toc, 2 + nlg + p * ng + g, false)
+        shift := if p < f.shifts.len() then f.shifts[p] else 0
+        decode_hf_group(
+            mut s3,
+            v,
+            tab,
+            codes[p],
+            perms[p],
+            nhist,
+            bctx,
+            gx,
+            gy,
+            gw,
+            gh,
+            shift,
+            mut co,
+        ) else err
+            return HfOut(ok: false, kind: err.kind, why: err.why, coef: List[List[int]]())
+        p += 1
     HfOut(ok: true, kind: JxlKind.BadStream, why: "", coef: co)
 
 # Numbers the varblocks of an HF group in scan order (their slots in HfOut.coef).
@@ -4769,8 +4846,13 @@ fn decode_hf_group(
     by0 int,
     gw int,
     gh int,
-) List[List[int]] ! JxlError
-    mut coef := List[List[int]]()
+    shift int,
+    mut coef List[List[int]],
+) ! JxlError
+    # The first pass makes the coefficient lists (three per varblock, in scan order);
+    # later passes add to them.
+    first := coef.len() == 0
+    mut nb := 0
     hsel := if nhist > 1 then b.u(ceil_log2(nhist)) else 0
     if hsel >= nhist
         return bad(JxlKind.BadStream, "histogram set {hsel} of {nhist}")
@@ -4800,11 +4882,13 @@ fn decode_hf_group(
                 lcov := floor_log2(ncov)
                 size := ncov * 64
                 nat := tab.orders[ordi]
-                base := coef.len()
-                for c in 0..3
-                    # A subsampled channel has blocks only at even positions.
-                    on := ((x >> v.hs[c]) << v.hs[c]) == x and ((y >> v.vs[c]) << v.vs[c]) == y
-                    coef.push(if on then zeros(size) else List[int]())
+                base := nb * 3
+                nb += 1
+                if first
+                    for c in 0..3
+                        # A subsampled channel has blocks only at even positions.
+                        on := ((x >> v.hs[c]) << v.hs[c]) == x and ((y >> v.vs[c]) << v.vs[c]) == y
+                        coef.push(if on then zeros(size) else List[int]())
                 mut qi := 0
                 while qi < bctx.qf_thr.len() and q > bctx.qf_thr[qi]
                     qi += 1
@@ -4857,7 +4941,7 @@ fn decode_hf_group(
                             + prev
                         u := r.read(ctx)?
                         pos := if perm.len() > 0 then nat[perm[k]] else nat[k]
-                        coef[vbi][pos] = unpack_signed(u)
+                        coef[vbi][pos] = coef[vbi][pos] + (unpack_signed(u) << shift)
                         prev = if u != 0 then 1 else 0
                         if u != 0
                             left -= 1
@@ -4873,7 +4957,6 @@ fn decode_hf_group(
     b = r.b
     if b.over
         return bad(JxlKind.Truncated, "the data ends inside an HF group")
-    coef
 
 fn resample_scale(n int, k int) float
     if k == 0
@@ -5448,7 +5531,7 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
     mut refs := List[List[int]]()
     mut xrefs := List[List[List[float]]]()
     mut k := 0
-    while k < 4
+    while k < 8
         refs.push(List[int]())
         xrefs.push(List[List[float]]())
         k += 1
@@ -5460,9 +5543,13 @@ fn decode_all(data bytes, first_only bool) Animation ! JxlError
         f := read_frame_header(mut b, m, cw, chh)
         if b.over
             return bad(JxlKind.Truncated, "the data ends inside a frame header")
-        if f.kind == 1 or f.lf_level > 0
-            return bad(JxlKind.Unsupported, "an LF frame")
         dc := decode_frame(mut b, f, m, logtab, xrefs)?
+        if f.kind == 1
+            # An LF frame (I.2.2): its XYB samples are the LF of a later frame.
+            if dc.xyb.len() != 3
+                return bad(JxlKind.Unsupported, "an LF frame that is not XYB")
+            xrefs[3 + f.lf_level] = dc.xyb
+            continue
         if f.kind == 2 and dc.xyb.len() == 3
             xrefs[f.save_as] = place_xyb(dc, f, cw, chh)
             continue
