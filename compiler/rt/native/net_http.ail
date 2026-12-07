@@ -38,7 +38,7 @@ fn hb_add(b int, p int, n int)
             ncap = ncap * 2
         nbuf := alloc_raw(ncap, KIND_BYTES)
         copy_bytes(nbuf, load64(b), len)
-        store64(b, nbuf)
+        store_wb_put(b, nbuf)
         store64(b + 16, ncap)
     copy_bytes(load64(b) + len, p, n)
     store64(b + 8, len + n)
@@ -618,6 +618,8 @@ fn pool_lock_word(p int) int
 ## Forget entry `i`, moving the later ones down. Holding the lock.
 fn pool_forget(p int, i int)
     n := load64(p)
+    # The entries after `i` move down over it (ADR 1541).
+    store_wb_words(p + 8 + 32 * i, 4 * (n - i))
     for j in i..n - 1
         copy_bytes(p + 8 + 32 * j, p + 8 + 32 * (j + 1), 32)
     store64(p, n - 1)
@@ -656,7 +658,7 @@ fn pool_take(key str) int
         else
             store64(o + NET_POS, 0)
             store64(o + NET_LEN, 0)
-            store64(o + NET_H2, sp)
+            store_wb_put(o + NET_H2, sp)
             return h
     0
 

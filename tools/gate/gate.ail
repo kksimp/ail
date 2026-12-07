@@ -2172,7 +2172,56 @@ fn Gate.build_cache(mut self, tmp str)
                 "build cache",
                 "an edit behind a linked module directory gave the old executable: {ran.out}",
             )
+    self.gc_pick(d, bin, backend)
     sh_run("rm -rf {d} {backend}")
+
+## mem.gc.11, mod.pkg.13: a program that listens gets the low-pause collector, others the default one; `--gc` and the
+## root `ail.pkg` key override it, and the flag wins. Each choice is seen in the executable's bytes.
+fn Gate.gc_pick(mut self, d str, bin str, backend str)
+    g := "{d}/gc"
+    cache := "{g}/cache"
+    sh_run("mkdir -p {g}/app")
+    fs.write_text("{g}/batch.ail", "fn main()\n    print(\"one\")\n") else return
+    serve := "fn main()\n    l := net.listen(\"127.0.0.1:0\") else e\n        return\n    print(\"\{l.addr()}\" != \"\")\n"
+    fs.write_text("{g}/serve.ail", serve) else return
+    for prog in ["batch", "serve"]
+        for mode in ["", "default", "low-pause"]
+            flag := if mode == "" then "" else "--gc {mode}"
+            b := build_with(bin, backend, cache, "{g}/{prog}.ail", "{g}/{prog}-{mode}", flag)
+            if b.status != 0
+                self.red("gc choice", "{prog} {flag}: {b.err}")
+                return
+    if not gc_same(g, "batch-", "batch-default") or gc_same(g, "batch-", "batch-low-pause")
+        self.red(
+            "gc choice",
+            "a batch program builds with the default collector, and `--gc low-pause` changes it",
+        )
+    if not gc_same(g, "serve-", "serve-low-pause") or gc_same(g, "serve-", "serve-default")
+        self.red(
+            "gc choice",
+            "a program that listens builds with the low-pause collector, and `--gc default` changes it",
+        )
+    fs.write_text("{g}/app/main.ail", serve) else return
+    fs.write_text("{g}/app/ail.pkg", "package app gc default\n") else return
+    # The key, the flag over it, and the key taken away: a changed `ail.pkg` is a new cache entry.
+    build_with(bin, backend, cache, "{g}/app", "{g}/app-key", "")
+    build_with(bin, backend, cache, "{g}/app", "{g}/app-default", "--gc default")
+    build_with(bin, backend, cache, "{g}/app", "{g}/app-flag", "--gc low-pause")
+    fs.write_text("{g}/app/ail.pkg", "package app\n") else return
+    build_with(bin, backend, cache, "{g}/app", "{g}/app-auto", "")
+    if not gc_same(g, "app-key", "app-default") or gc_same(g, "app-key", "app-auto")
+        self.red(
+            "gc choice",
+            "`gc default` in ail.pkg gives the default collector to a program that listens",
+        )
+    if not gc_same(g, "app-flag", "app-auto")
+        self.red("gc choice", "`--gc` wins over the `ail.pkg` key")
+    bad := build_with(bin, backend, cache, "{g}/batch.ail", "{g}/bad", "--gc fast")
+    if bad.status != 2
+        self.red("gc choice", "`--gc fast` exits 2, not {bad.status}")
+
+fn gc_same(g str, a str, b str) bool
+    sh_run("cmp -s {g}/{a} {g}/{b}").status == 0
 
 fn build_with(bin str, backend str, cache str, prog str, out str, extra str) proc.Output
     sh_run("env -u AIL_NO_CACHE AIL_CACHE_DIR={cache} AIL_COMPILER={backend} {bin} build {prog} -o {out} {extra}")
