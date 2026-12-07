@@ -1125,7 +1125,12 @@ fn main()
 cores the default pool does not use. `task.cores_logical()` is the number of logical cores the process may run on,
 `task.cores_fast()` the performance cores (`conc.par.26`) and `task.cores_slow()` the efficiency cores; on a machine
 whose cores are alike `cores_fast()` is every core and `cores_slow()` is 0, and on every machine
-`cores_fast() + cores_slow() == cores_logical()`. The spare pool is a second set of workers with a queue of its own:
+`cores_fast() + cores_slow() == cores_logical()`. `task.cores_physical()` is the number of physical cores among
+them, so `1 <= cores_physical() <= cores_logical()`: fewer on a machine whose cores run two threads each (Linux counts
+the distinct package and core of each CPU the process may run on, Windows the processor cores of
+`GetLogicalProcessorInformationEx`, macOS `hw.physicalcpu`), and the logical cores where the system does not say.
+The default pool still uses every logical core; a program bound by memory bandwidth can call
+`task.set_threads(task.cores_physical())`. The spare pool is a second set of workers with a queue of its own:
 `task.spare_threads()` is how many it has, the efficiency cores of a machine that reports two kinds (0 on a machine
 with alike cores, and on Windows, where a thread cannot be kept on them), or `n` when `AIL_SPARE_THREADS=n` is set
 (0 for none). After `task.spare(true)` the tasks the calling thread starts with `spawn` run in the spare pool,
@@ -1147,6 +1152,7 @@ fn work(n int) int
 
 fn main() ! Trapped
     print(task.cores_fast() + task.cores_slow() == task.cores_logical())   # true
+    print(task.cores_physical() <= task.cores_logical())   # true
     task.spare(true)
     h := spawn work(1000)    # in the spare pool when there is one
     task.spare(false)
