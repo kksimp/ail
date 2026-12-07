@@ -830,6 +830,37 @@ fn main()
     print(h.len() > 0)
 ```
 
+**std.env.7** — `set(name str, value str)` sets an environment variable of the
+program itself. From then on `env.get`, `env.vars`, the std modules that read
+the environment (`std.log`'s `LOG_LEVEL` and `LOG_FILE`, for example) and child
+processes started later see the new value; a process already running does not.
+On Windows a name matches whatever its case (`std.env.5`). A name that is empty
+or holds `=` or a NUL byte, or a value that holds a NUL byte, traps. The change
+is safe beside other tasks reading the environment: each reads either the old
+environment or the new one. It needs the `env` capability, and a run policy
+must cover `name` (`eff.allow.6`). *(ADR 1544)*
+
+```ail rules=std.env.7
+use std.env
+
+fn main()
+    env.set("AIL_SPEC_SET", "on")
+    print(env.get("AIL_SPEC_SET") else "unset")   # on
+```
+
+**std.env.8** — `unset(name str)` removes an environment variable of the
+program itself, with the same reach and the same safety as `std.env.7`.
+Removing a variable that is not set does nothing. *(ADR 1544)*
+
+```ail rules=std.env.8
+use std.env
+
+fn main()
+    env.set("AIL_SPEC_UNSET", "on")
+    env.unset("AIL_SPEC_UNSET")
+    print(env.get("AIL_SPEC_UNSET") else "unset")   # unset
+```
+
 ## Paths: `std.path`
 
 **std.path.1** — `std.path` works on path text only: it never touches the
