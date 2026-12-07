@@ -83,6 +83,9 @@ pub struct Buffer
     ## Vulkan only (std.gpu.59): the device's state block where the buffer is mapped device memory the host reads uncached
     ## (not `HOST_CACHED`, as the window of a discrete GPU): reads go through a cached staging copy; 0 otherwise.
     rd int = 0
+    ## Vulkan only (std.gpu.61): the buffer's device address, asked of the driver once when it was made (0 where the
+    ## device has no buffer device addresses).
+    va int = 0
 
 ## A compiled kernel (std.gpu.4).
 pub struct Pipeline
@@ -3907,8 +3910,17 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
             vkDestroyBuffer(self.dev, buf, 0)
             return GpuError(why: "std.gpu.3: {why} for a buffer of {size} bytes")
         vk_check(vkBindBufferMemory(self.dev, buf, memory, 0), "vkBindBufferMemory")?
+        va := if addr then vk_buffer_address(self.dev, buf) else 0
         if local
-            b := Buffer(obj: buf, base: 0, size: size, vmem: memory, dev: self.dev, vk: self.vk)
+            b := Buffer(
+                obj: buf,
+                base: 0,
+                size: size,
+                vmem: memory,
+                dev: self.dev,
+                vk: self.vk,
+                va: va,
+            )
             vk_transfer(self.vk, 0, buf, 0, 0, 0, true)?
             return b
         vk_check(vkMapMemory(self.dev, memory, 0, -1, 0, addr_int(cell)), "vkMapMemory")?
@@ -3923,6 +3935,7 @@ fn Device.vk_alloc(self, size int, mode int) Buffer ! GpuError
             vmem: memory,
             dev: self.dev,
             rd: if slow then self.vk else 0,
+            va: va,
         )
 
 ## True for a buffer in device memory the host does not map (std.gpu.59).
@@ -4141,11 +4154,19 @@ fn Device.vk_pipeline_local(
 
 ## The device address a translated kernel sees as the buffer's start (std.gpu.61).
 fn Buffer.vk_address(self) int
+    if self.va != 0
+        return self.va + self.at
+    vk_buffer_address(self.dev, self.obj) + self.at
+
+## The device address of the Vulkan buffer `buf` (std.gpu.61).
+fn vk_buffer_address(dev int, buf int) int
     unsafe
         info := vk_rec(3)
         info.write(1000244001)
-        info.offset(2).write(self.obj)
-        vkGetBufferDeviceAddress(self.dev, addr_int(info)) + self.at
+        info.offset(2).write(buf)
+        a := vkGetBufferDeviceAddress(dev, addr_int(info))
+        mem.free(info)
+        a
 
 ## The words of a translated kernel's state block: module, layout, flags (1 grouped, 2 SIMD), cached pipelines, then
 ## (width, pipeline) pairs.
@@ -4288,9 +4309,14 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
             arena_bytes += (msl.args_bytes(j.bufs.len(), j.consts.len()) + 15) / 16 * 16
     if arena_bytes > 0
         self.vk_arena(arena_bytes)?
-    arena_base := vk_st(self.vk, VK_ST_ARENA + 2)
     arena_addr := vk_st(self.vk, VK_ST_ARENA + 4)
-    if timing < 2 and self.vk_replay(live, arena_base, arena_addr, timing)?
+    # The argument blocks are written in host memory and copied to the arena at once: the arena is mapped device memory
+    # on a discrete GPU, which the CPU writes combined and reads uncached (the constants' words are read and rewritten).
+    shadow := vk_rec(arena_bytes / 8 + 1)
+    arena_base := addr_int(shadow)
+    if timing < 2 and self.vk_replay(live, arena_base, arena_addr, timing, arena_bytes)?
+        unsafe
+            mem.free(shadow)
         return
     unsafe
         mut total := 0
@@ -4400,6 +4426,9 @@ fn Device.vk_run(self, jobs List[Job]) ! GpuError
         si.write(4)
         si.offset(5).write(1)
         si.offset(6).write(addr_int(cb))
+        if arena_bytes > 0
+            vk_copy(vk_st(self.vk, VK_ST_ARENA + 2), arena_base, arena_bytes)
+        mem.free(shadow)
         t1 := time.mono_ns()
         vk_check(vkQueueSubmit(self.queue, 1, addr_int(si), 0), "vkQueueSubmit")?
         t2 := time.mono_ns()
@@ -4527,7 +4556,14 @@ fn vk_shape(live List[Job], arena int, addr int) List[int]
 ## recorded once, and each later run of that shape writes its argument blocks and submits that buffer again, in place
 ## of recording a bind, a push constant, a dispatch and a barrier a job (about 300 a decode token). False when the run is
 ## not replayed: a job outside std.gpu.61, a new shape (remembered for the next run), or `AIL_VK_REPLAY=0`.
-fn Device.vk_replay(self, live List[Job], base int, addr int, timing int) bool ! GpuError
+fn Device.vk_replay(
+    self,
+    live List[Job],
+    base int,
+    addr int,
+    timing int,
+    nbytes int,
+) bool ! GpuError
     if (env.get("AIL_VK_REPLAY") else "") == "0"
         return false
     for j in live
@@ -4574,6 +4610,7 @@ fn Device.vk_replay(self, live List[Job], base int, addr int, timing int) bool !
             mut at := 0
             for j in live
                 at = vk_msl_args(j, base, at)
+        vk_copy(vk_st(self.vk, VK_ST_ARENA + 2), base, nbytes)
         t1 := time.mono_ns()
         cbs := vk_rec(1)
         cbs.write(self.libs.vk_cb)
