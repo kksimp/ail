@@ -92,7 +92,7 @@ fn ts12_hello(st int, info int, alpn int, alpnn int) int
     cfg := tsa_cfg(st, info, sigs, sign, alpn, alpnn)
     if cfg == 0
         return TC_ERR
-    store64(st + TSS_CFG, cfg)
+    store_wb_put(st + TSS_CFG, cfg)
     store64(st + TSS_SNI, load64(info + TSH_SNI))
     scheme := ts12_scheme(cfg, sigs, sign)
     if scheme == 0
@@ -232,7 +232,7 @@ fn ts12_flight(o int, st int, info int) int
     if e != 0
         return e
     k := alloc_raw(TS12_BYTES, KIND_BYTES)
-    store64(st + TSS_MS, k)
+    store_wb_put(st + TSS_MS, k)
     copy_bytes(k + TS12_CR, load64(info + TSH_CRAND), 32)
     if tc_random(k + TS12_SR, 24) < 0
         return ts_fail(st, 80, "no secure random numbers")
@@ -244,7 +244,7 @@ fn ts12_flight(o int, st int, info int) int
     scheme := load64(info + TSH_SCHEME)
     store64(k + TS12_SCHEME, scheme)
     proto := load64(info + TSH_ALPN)
-    store64(st + TSS_PROTO, proto)
+    store_wb_put(st + TSS_PROTO, proto)
     # ServerHello: no session id (no resumption), the suite, no compression.
     sh := alloc_raw(400, KIND_BYTES)
     mut b := 4
@@ -492,8 +492,8 @@ fn ts12_finish(o int, st int) int
         store64(k + 8 * i, 0)
     for i in 0..(2 * klen + 2 * ivlen + 7) / 8
         store64(kb + 8 * i, 0)
-    store64(st + TSS_MS, 0)
-    store64(st + TS_TR, 0)
+    store_wb_put(st + TSS_MS, 0)
+    store_wb_put(st + TS_TR, 0)
     store64(st + TS_TRN, 0)
     store64(st + TSS_STAGE, TSS_DONE)
     1
@@ -510,7 +510,7 @@ fn ts12_set_keys(st int, read bool, key int, klen int, iv int, ivlen int)
     if not ts12_chacha(st)
         ak := alloc_raw(AK_SIZE, KIND_BYTES)
         aes_setup(ak, key, klen)
-        store64(st + (if read then TS_RAK else TS_WAK), ak)
+        store_wb_put(st + (if read then TS_RAK else TS_WAK), ak)
     store64(st + (if read then TS_RSEQ else TS_WSEQ), 0)
     store64(st + (if read then TS_RON else TS_WON), 1)
 
@@ -561,7 +561,7 @@ fn ts12_open_record(st int, ty int, rec int, len int) int
         return tc_err(st, 0, "a record from {tc_peer(st)} failed authentication (bad_record_mac)")
     store64(st + TS_RSEQ, seq + 1)
     store64(st + TS_TYPE, ty)
-    store64(st + TS_PLAIN, pbuf)
+    store_wb_put(st + TS_PLAIN, pbuf)
     store64(st + TS_PLEN, n)
     0
 
@@ -603,7 +603,7 @@ fn net_allow_tls12(h int, on bool, at str)
     for i in 0..TKS_BYTES / 8
         store64(set + 8 * i, load64(old + 8 * i))
     store64(set + TKS_TLS12, if on then 1 else 0)
-    atomic_store(o + NET_TLS_CFG, set)
+    store_wb_put_atomic(o + NET_TLS_CFG, set)
 
 ## `c.tls_version()` (std.net.99): "1.3" or "1.2" on a TLS connection, "" otherwise.
 fn net_tls_version(h int) str

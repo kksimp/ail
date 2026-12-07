@@ -1,0 +1,336 @@
+# 1541. Native: a low-pause collector, chosen automatically for programs that serve
+
+- **Status:** Accepted (built in slices; each section below is filled by the PR that builds it)
+- **Date:** 2026-12-05
+- **Decided by:** Kaleb (2026-12-05: automatic choice for servers, the flag and `ail.pkg` only override it, no syntax, no speed loss for batch programs); the mechanism by AI (delegated, ADR 0076)
+- **Topic:** 23 — Compiler architecture
+- **Spec rules:** mem.gc.11 (when the collector is chosen, `--gc`), mod.pkg.13 (the `ail.pkg` `gc` key); mem.gc.12 held for the incremental mark's guarantee, if it has an observable one
+- **Builds on:** [ADR 0944](0944-parallel-gc-marking.md), [ADR 1529](1529-parallel-sweep.md), [ADR 1540](1540-lazy-sweep.md)
+
+## Context
+
+The collector stops every thread for its whole mark. A server holding 200,000
+sessions (`tools/perfbench/latency/reqlat`) pauses about 40 ms with four
+threads and about 100 ms with one, after ADR 1529 and ADR 1540 took the sweep
+out of the pause; the pause grows with the live data. C and Rust serve the
+same load with a worst request of 0.3 to 1.8 ms. Marking in slices while the
+program runs needs a barrier on pointer stores, which costs a program that
+does not serve 2 to 5% for pauses it does not need, so the collector is
+chosen per build.
+
+## Decision
+
+### Mode and barrier contract (this PR)
+
+1. Heap state word 292 (`H_GCMODE`) holds the build's collector: 0 default,
+   1 low-pause, set once at start-up. Word 293 (`H_MARKING`) is 1 while a mark
+   runs in slices. Heap words, not global slots: a new global slot is unsafe
+   until a seed that knows it is pinned.
+2. The mark is a snapshot at its start (SATB): an object reachable then is
+   marked, and an object allocated during the mark is born marked. Before a
+   store overwrites a word that may hold a heap pointer in an object that may
+   be older than the mark, the old word goes to the marker:
+   `if hs(H_MARKING) != 0: gc_wb(old)` (`gc_mode.ail`). Stores that fill a
+   new object need none. The runtime calls `gc_wb` / `gc_wb_range`; compiled
+   code inlines the test and calls `gc_wb` on the slow path.
+3. In a default build `H_MARKING` is never set, so the runtime's barriers are
+   a load and a branch never taken, and compiled code has none.
+
+### Choosing the collector (lane A)
+
+4. A build is low-pause when its lowered runtime holds `rt.net_sys_listen` or
+   `rt.nlo_listen`: every listening socket is made by one of them (`net.listen`
+   and so `http.run`, the TLS listeners, `net.listen_unix`; Windows goes through
+   `net_sys_listen`). The test runs right after `lower_rt`
+   (`compiler/mir/lower_gcmode.ail`, one dispatch line in `lower.ail`), on the
+   functions the program really reaches, so a program that only imports
+   `std.net` to dial out stays default. A UDP socket is not a listener.
+5. `ail build --gc low-pause|default` and the root package's `package ... gc
+   low-pause|default` (mod.pkg.13) override it; the flag wins, a dependency's
+   key chooses nothing, any other value is an error. The driver
+   (`main.ail runtime_gc`) adds `fn gc_pick_low_pause` or `fn gc_pick_default`
+   to the runtime's text, which the lowering looks for, as it already does for
+   `lim_loop_polls`. The choice is part of the build cache key, so editing
+   `ail.pkg` rebuilds. Carrying the flag to the cache key takes about 25
+   lines of `main.ail`, more than the one hot-file line ADR 0823 allows.
+6. A low-pause build lowers `rt.gc_lowpause_start` (`gc_select.ail`,
+   `hset(H_GCMODE, 1)`), `rt.gc_wb` and `rt.gc_wb_range`, gives
+   `rt.store_wb_on` (the runtime barriers' test, false as written so a default
+   build folds the barriers away) the body of `rt.gc_wb_on_lowpause` (`H_MARKING != 0`)
+   before the inliner runs, calls the first at each return of
+   `rt.init` (after `heap_init`, before `main` and its constants), and carries
+   the note `gc\tlow-pause` in `Module.notes`. Later passes ask
+   `gc_lowpause_module(m)` (lane B's barrier pass); the driver never prints
+   the note.
+7. A default build changes nothing: no note, no extra function, no call. On
+   the cloud host, with the same runtime text, 217 of 221 programs (every
+   perfbench program, the compiler itself, every example but four) build to
+   the same bytes as before this section; the four are the examples that
+   listen (`http2_hello`, `http_router`, `loopback`, `static_server`), now
+   low-pause. Like any new runtime file, `gc_select.ail` moves the line
+   numbers that traps inside later runtime files print.
+   The gate's `build_cache` suite checks the choice by comparing executables:
+   a batch program equals its `--gc default` build, a listener equals its
+   `--gc low-pause` build, and the `ail.pkg` key and the flag over it.
+
+### Barrier in compiled code (lane B)
+
+1. A low-pause build (`gc_lowpause_module`, lane A) runs one more pass, last,
+   after every loop pass and the collector polls
+   (`compiler/mir/lower_barrier.ail`): it puts the MIR op
+   `wbar` before each store of a user function that may overwrite a heap
+   pointer in an object older than the mark. `wbar` carries the guarded
+   store's address operands, `imm` and `fimm`, and names their form (`store`,
+   `set`, `stx`, or `load64` for a `store64` primitive). A default build never
+   runs the pass, so its code is byte-identical.
+2. Code: the marking word is read through `global(HEAP)` and compared with
+   zero, and a branch never taken outside a mark goes to a cold path after the
+   function's blocks (x86-64 `mov`, `cmp`, `jne`; ARM64 `adr`, two `ldr`,
+   `cbnz`; `x64/gen_wbar.ail`, `a64/gen_wbar.ail`). The cold path loads the
+   old word, keeps the caller-saved registers around a call of `rt.gc_wb`, as
+   a full `push` and a collector poll do, and jumps back, so no value leaves
+   its register for the barrier. On ARM64 the old word is loaded before the
+   stack pointer moves, since spill slots are `sp`-relative. A `set` out of
+   bounds passes 0, and the `set` traps next.
+3. Stores covered, by MIR op, when the stored value's type may be a heap
+   pointer (anything but a number, flag, `char`, `f32`, sized integer, vector
+   or unit):
+
+   | op | sites |
+   |---|---|
+   | `store` (offset 0 or more) | struct fields (whole slots of packed structs too), `ref` fields, tuple elements, enum payloads, `any` box words, memo tables |
+   | `set` | list elements |
+   | `stx` (8-byte elements) | list elements after bounds-check removal, the words of flat list elements |
+   | `store64` primitive | closure environment words, map values stored inline (`m[k] = v`), the table's last-key word, task records, chunk results |
+   | `call rt.fill` of 8-byte pointer elements | a loop that stores one value into a run of elements (`fill.ail`); x86-64 emits the fill inline, so a call of `rt.gc_wb_range` over the run goes before it |
+
+4. Left out, with the reason:
+
+   | class | why none is needed |
+   |---|---|
+   | values of number, flag, `char`, `f32`, sized-integer and vector types; `storef`, `store8`, sized list elements, `vstx`, `lstore` | never a heap pointer, so the old word isn't either |
+   | header words (negative offsets) | not a pointer |
+   | objects in the frame (`salloc`) | the stack is a root, marked in the start stop |
+   | globals (`prim global` bases) | roots, marked in the start stop |
+   | an object from `rt.obj_new`, `rt.alloc`, `rt.env_new`, `rt.fnlit_new` or a `rt.list_new*` earlier in the same block with no call between, or an address in one | a mark starts and ends only at a call (the world stops at polls and allocations): the object is born marked, or no mark ran while it was filled |
+   | stores past a list's length (`push`) | a word past `len` was left there by `pop` or `clear`, which hand it to the marker first (lane C) |
+   | the runtime's functions (`rt.`) | they call `gc_wb` themselves (lane C); their inlined copies keep those calls |
+
+5. `AIL_GC_BARRIERS=always` (a test hook; it also makes the build
+   low-pause, lane A) makes every barrier take its cold path, so each
+   barrier's address, load and call run while no mark is running
+   (`rt.gc_wb` returns at once). With it, on the cloud host, the gate's
+   `cases`, `nativex`, `std`, `sched`, `stress`, `native_misc` and `globals`
+   suites pass on x86-64, and all 947 programs of `tests/native/run` print the
+   same as a default build on x86-64 and, under qemu, on ARM64, except those
+   that fail under qemu without barriers too (FFI libraries, a program that
+   runs itself). A `wbar` in a MIR listing with no runtime is never made.
+6. Cost in a low-pause build while no mark runs (callgrind, cloud host):
+   0.0 to 0.1% more instructions on the perfbench programs and the allocation
+   benchmarks (`regex_scan`, 53 barriers, +0.10%; `binarytrees`, whose stores
+   fill new objects, has one). A default build is byte-identical: the 104
+   perfbench programs on x86-64 and ARM64, and the compiler's own build.
+
+### Barrier in the runtime (lane C)
+
+The runtime's stores get the barrier through `store_wb.ail`: `store_wb_put`
+(a store with its barrier), `store_wb_at`, `store_wb_word`, `store_wb_words`
+and `store_wb_list` (a range of a list's elements, read by the element
+block's kind: one word for `KIND_LDATA`, `w` for `KIND_FDATA + w`, none for
+`KIND_ATOMIC`). Each first asks `store_wb_on()`, which calls nothing and goes
+inline. As written it is `false`; a low-pause build gives it the body of
+`gc_wb_on_lowpause`, a read of `H_MARKING` (lane A, `lower_gcmode.ail`, after
+the runtime is lowered and before the inliner). In a default build the test
+folds to false and the barrier code goes: a runtime-heavy microbenchmark (list swap, insert, remove, reverse,
+sort; map set and remove; 112 M instructions) differs from the base by 1,800
+instructions, the calls to `store_wb_put` at list growth. In a low-pause build
+the test reads `H_MARKING`, a load and a branch outside a mark. Only a word
+inside the heap reaches `gc_wb`.
+
+The rule the audit applied: a store needs the barrier when it overwrites a
+word that may hold a heap pointer, in an object that may be older than the
+mark, or when it drops such a word from what the marker reads (a list's
+`len` going down). No store was let off because its old value looked dead:
+under SATB the old object may be the only path to children the program still
+uses. Three orders matter:
+
+- The barrier comes after any allocation in the same operation and before the
+  store (an allocation can start a mark). `store_wb_put(a, v)` gets it right,
+  since `v` is computed before the call.
+- A block that replaces another (a list grown, a map rebuilt, a channel ring
+  grown) is born marked and never read by the marker, so the old block must
+  go to `gc_wb`: the copies in the new one are not traced.
+- Elements moved in place (sort, reverse, swap, insert, remove, shuffle) are
+  all given to `gc_wb` first: a marker reading the block at the same time
+  could pass a moved element in both places.
+
+Header words are changed by a compare-and-swap while a mark runs
+(`store_wb_hdr`): the marker sets bit 8 while the program runs, and a plain
+read-modify-write of a `ref` cell's bits or a list block's kind could write the
+header back without it.
+
+| Site (`compiler/rt/native/`) | Store | Barrier |
+|---|---|---|
+| `list.ail` `list_remove_at`, `list_insert` | tail moves down / up | `store_wb_list` over `[i, len)` |
+| `list.ail` `list_clear`, `list_drop_last` | `len` goes down | `store_wb_list` over the dropped elements |
+| `list.ail` `list_reverse`, `list_swap` | elements move in place | `store_wb_list` over the moved elements |
+| `list.ail` `list_sort` (and `sort_str.ail` under it) | strings and lists move in place | `store_wb_list` over `[0, len)` for kinds 1 and 8+; kinds 0 and 2 are numbers |
+| `random.ail` `random_shuffle` | elements move in place | `store_wb_list` over `[0, len)` |
+| `core.ail` `list_grow`, `list_reserve`; `list_room.ail` | data word replaced | `store_wb_put` |
+| `flat.ail` `flat_push`, `flat_push_refs`, `flat_gather`, `flat_reserve` | data word replaced | `store_wb_put` |
+| `flat.ail` `flat_push_refs`, `flat_gather` | block kind changed in its header | `store_wb_hdr` |
+| `refcell.ail` `refcell_enter`, `_leave`, `_show`, `_unshow` | header bits 9 and 10 | `store_wb_hdr` |
+| `map.ail` `map_tables` | entry and index blocks replaced (rebuild, clear) | `store_wb_put` |
+| `map.ail` `map_set` (both paths) | value replaced | `store_wb_put` |
+| `map.ail` `map_remove` | key and value cleared | `store_wb_put` |
+| `map.ail` `map_clear` (small table) | entries zeroed | `store_wb_words` over `used` entries |
+| `chan.ail` `chan_put` | ring replaced on growth | `store_wb_put` |
+| `chan.ail` `chan_take` | slot cleared, value handed out | `store_wb_word` on the value |
+| `chan.ail` `chan_line_drop`, `chan_line_take`, `chan_unlock`, `chan_changed` | sleeper unlinked, pending sleeper replaced | `store_wb_word` / `store_wb_put` |
+| `park.ail` `park_due` | a parked task's block leaves the lists and its stack is copied back | `store_wb_word` on the block, so the marker reads the saved stack |
+| `park.ail` `park_run`, `park_due`, `park_body`, `park_now` | worker context and running task overwritten | `store_wb_words` over the context and `PW_REC`; `store_wb_put` |
+| `park.ail` `park_tags_grow`, `park_fd_mark` | tag and descriptor tables replaced | `store_wb_put` |
+| `net.ail` `net_room`; `net_http.ail` `hb_add` | read and header buffers replaced | `store_wb_put` |
+| `net_http.ail` `pool_forget` | pool entries move down | `store_wb_words` |
+| `net_http.ail` `pool_take`; `net_h2.ail` `h2_publish` | `NET_H2` replaced | `store_wb_put` |
+| `net_h2.ail` `h2_dyn_evict`, `h2_dyn_add` | HPACK entries cleared, moved up | `store_wb_put`, `store_wb_words` |
+| `net_h2.ail` `h2_stream_end`, `h2_block_done`, `h2_unqueue` | stream slot, current stream, queue head | `store_wb_put` |
+| `net_h2.ail` `h2_stream_fail`, `h2_fatal`, `h2_goaway` | error texts | `store_wb_put` |
+| `net_serve.ail` `serve_try` | `NET_ADDR` | `store_wb_put` |
+| `tls_client.ail`, `tls_server.ail`, `tls_server12.ail`, `tls_copts.ail`, `tls_keys.ail`, `tls_mtls.ail`, `tls_ocsp.ail`, `tls_on_demand.ail`, `tls_quic.ail`, `tls_resume.ail`, `tls_suites.ail` | state words that hold buffers, keys, texts, configurations (`TS_PLAIN`, `TS_RAK`/`TS_WAK`, `TS_TR`, `TSS_MS`, `TSS_CFG`, `NET_TLS`, `NET_TLS_CFG`, ticket entries, ...) replaced or cleared | `store_wb_put` / `store_wb_put_atomic` (49 sites) |
+| `fswatch.ail` `fw_add`, `fw_drop_tree`, `fw_poll_linux`, `fw_open_mac` | directory table replaced, entries set and cleared | `store_wb_put` |
+| `scan.ail` `scan_chunk`, `fs_scan`; `proc.ail` `ps_read` | job and output buffers replaced | `store_wb_put` |
+| `scan.ail` `sc_sort`, `os.ail` `os_sort_names`, `env_vars`, `zip.ail` `zip_sort` | names move in place | `store_wb_words` |
+| `unwind.ail` `unwind_push` | argument word of a popped entry reused | `store_wb_put` |
+
+The other stores in `rt/native` (about 3,000 sites outside `gc*` and `heap*`)
+need none, by class:
+
+- **Fresh objects:** the stores that fill an object made in the same
+  operation (list, map, string, tensor, task environment, select table,
+  TLS state at its creation). An object that a mark started while it was
+  being filled is still only written over zero or never-handed-out words.
+- **Past the length:** pushes, `extend`, `par_gather`, `map_append`,
+  `chan_put`'s slot. Words at `len` and beyond left the list, map or ring
+  through a store above that had the barrier.
+- **Numbers and bytes:** element blocks of kind 11, strings, `bytes`, the
+  numeric kernels (`rows*`, `tensor*`, `bblock`, `bmq`, `kvq`, `pack`, `nn`,
+  `hash`, `tls_aes`, `tls_ecv*`, compression), counters, lengths,
+  descriptors, handles (a socket's `NET_STREAM` holds a handle, an `int`).
+- **Outside the heap:** global slots, the pool block, `sys_mmap` and
+  `mem_alloc` memory (GPU state tables, the OS scratch area, `once`, the race
+  and sanitizer tables). The roots are marked in the start stop, so a later
+  store to a root hides nothing that was in it then.
+- **Caches compared by identity:** a map's `lastkey`, `laste`, `misskey` and
+  key cache, and the GPU buffer table's list addresses. A word overwritten
+  there is never compared again, and while it is held the object's scan
+  keeps it.
+
+Left to other lanes, because the files are theirs:
+
+- **Lane D (`task.ail`):** `task_new` (`T_KIDS`, the new record links the
+  old head in a block born marked), `task_ran` and the traps (`T_RESULT`,
+  `T_HEAD`, `T_OP`, `T_TAIL`), `mutex_set`, `mutex_swap`, `mutex_unlock`
+  (`M_VAL`), `mutex_with` (`M_WHERE`), `mutex_enter`, `held_drop`,
+  `held_release` (the held chain), `group_add` (array replaced),
+  `task_block_on` (`T_BLK`), `task_wait_mark` (`T_WADDR`). The marker must set
+  the mark bit with a compare-and-swap while the program runs, the partner
+  of `store_wb_hdr`.
+- **Auto-parallel leak fix (branch `claude/project-thread-u0x3te`, not yet
+  merged):** `task.ail` `kids_prune` (`T_KIDS`, `T_SIB` relinks and the final
+  `T_SIB = 0`), and the cleared chunk lists `T_ARGS + 8 * word` in
+  `par_gather` and `flat_gather`. Whichever of that PR and this one lands
+  second adds `store_wb_put` there.
+- **Lane B (compiled code):** `rt.fill` with 8-byte elements, which x86-64
+  assembles inline (`rep stos`), so its barrier belongs at the call;
+  element and field stores the code generators inline.
+
+### Incremental mark (lane D)
+
+`compiler/rt/native/gc_inc.ail`. In a low-pause build `heap_account` hands
+each allocation to `gc_inc_account`, which starts a mark where the default
+collector would collect, and pays the mark while it runs.
+
+1. **Start (a stop):** finish any lazy sweep, flush the thread caches, mark
+   from the roots (registers, stacks, globals) onto the mark stack, then let
+   the threads go. No object is scanned in the stop. The leak report and
+   `AIL_GC_VERIFY` keep the stop-the-world collector.
+2. **Black allocation:** while marking, `H_FASTLIM` is 0 and the thread caches
+   stay empty, so every allocation takes the locked slow path, which sets the
+   new block's mark (a leaf string's side-map byte).
+3. **Pacing:** the mark gets a quarter of the goal's allocation (`room`). Each
+   byte allocated owes `ratio / 16` units of mark work, where a unit is a byte
+   scanned and a pointer found costs 48; `ratio` comes from the last mark's
+   work, so the mark ends near the default collector's goal. Past
+   `start + 2 * room` the mark finishes at once.
+4. **Slices:** one thread pays at most 128 KiB of work per slice. With
+   threads, the debt is paid after the allocation lock is let go, on the
+   thread's own mark stack (mark bits set by compare-and-swap, so an
+   allocator's header write is never lost); what a slice leaves goes to the
+   shared stack. Idle workers mark while a mark runs. An object larger than
+   16 KiB is scanned 16 KiB at a time, the rest queued as its next address
+   plus 1.
+5. **Finish (a stop):** take every thread's stack, drain what is left, then
+   sweep (lazily, ADR 1540). A mark finishes when no stack holds work.
+6. **The concurrent block lookup:** `gc_find` skips a class's page being
+   filled past `H_BUMP`; those words change one after the other when the
+   allocator takes a new page, and a pair read across the change can hide a
+   live block. The marker's lookup (`gc_inc_find`) counts the window only in
+   the block's own page, and rejects a header whose size does not fit the
+   block.
+7. **Goal:** the heap goal is four fifths of the default's, for the garbage
+   made during a mark. Words used: 297-299 and 444-447.
+8. **The sweep's pace:** while pages are owed, an allocation sweeps one batch
+   per MiB and the heap takes pages at its top rather than sweeping 32
+   batches at once, so the owed sweep does not become a pause.
+
+No observable guarantee is added, so mem.gc.12 stays unused.
+
+Measured on the cloud host (4 cores), `reqlat` with 200,000 sessions and 2
+million requests: worst GC pause 31 to 67 ms default, 0.15 to 1.9 ms
+low-pause; worst request 36 to 67 ms default, 1.3 to 3.6 ms low-pause; p99.9 request 37 µs default, 28 to 34 µs low-pause; wall time 1.8 s
+default, 2.2 to 2.4 s low-pause, about 28% more (the barrier and the
+slow-path allocation), a cost only server builds pay;
+peak RSS 434 MB default, 413 MB low-pause. Default builds are unchanged: the
+added code runs behind `H_GCMODE` or `H_MARKING`.
+
+### Verification (lane E)
+
+*To be filled: `AIL_GC_VERIFY=snapshot`, the stress runs in both modes, the
+latency numbers.*
+
+## Rejected alternatives
+
+- **Choosing by the source text (an import of `std.net`, like the task
+  runtime's choice):** a program that only dials out, or a library that has a
+  listener the program never calls, would pay the barrier for nothing.
+- **A field on `Module` for the mode:** `Module` is built in many places; the
+  note needs no new field and survives the inliner like the other notes.
+- **A new `ail.pkg` line (`gc low-pause` on its own):** the `package` line
+  already holds the settings of the whole program (`caps`, `unsafe`).
+
+- **Low-pause for every program:** 2 to 5% slower pointer-heavy batch code
+  (compilers, binarytrees) for pauses they do not need (Kaleb, 2026-12-05).
+- **Write tracking by page protection (no compiler barrier):** measured on the
+  cloud host: `mprotect` of a 512 MB heap takes 3 to 5 ms each way and a
+  write fault 5.6 µs, and the marker's own mark-bit writes in object headers
+  would fault in every slice.
+- **Incremental update (a barrier on the new value, rescanning dirty
+  objects):** needs a final rescan bounded by the writes during the mark,
+  where SATB's final stop is bounded by the mark buffers; and stacks would
+  need rescanning at the end.
+- **Generational collection:** shortens collections of short-lived data, but
+  a full collection of a large live heap still pauses for its whole length.
+- **The runtime's barriers tested by `H_MARKING` alone, in every build:**
+  the microbenchmark of lane C ran 1.7% more instructions (7 more per
+  `map_set`) in a default build, a cost batch programs would pay for nothing.
+- **A collector thread that marks beside the program:** costs a core a
+  one-thread program does not have; the threads that allocate pay instead,
+  and idle workers help.
+- **Helpers marking under the allocation lock:** the first build did; every
+  allocating thread waited on the markers, and the finish came early with a
+  full stack, 130 ms pauses.
+- **Scanning a large object whole in one slice:** a 2.5 MB list block made a
+  20 ms slice.
+- **New global slots for the mode and the flag:** unsafe until a seed that
+  knows them is pinned (an older seed puts the program's global 0 there).

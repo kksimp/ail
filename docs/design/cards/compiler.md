@@ -2,7 +2,7 @@
 entry: main in main.ail
 tests: 13 (`ail test` lists them)
 
-## (root) (85 items)
+## (root) (86 items)
 
 ## a64 (322 items)
 
@@ -42,13 +42,13 @@ tests: 13 (`ail test` lists them)
 
 ## load (186 items)
 
-## mir (1470 items)
+## mir (1484 items)
 
 ## msl (55 items)
 
 ## obj (69 items)
 
-## pkg (58 items)
+## pkg (61 items)
 
 ## ptx (70 items)
 

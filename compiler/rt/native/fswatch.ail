@@ -274,9 +274,9 @@ fn fw_add(ws int, dir str) int
             bigger = bigger * 2
         nt := alloc(8 * bigger, 4)
         copy_bytes(nt, load64(ws + FW_TAB), 8 * cap)
-        store64(ws + FW_TAB, nt)
+        store_wb_put(ws + FW_TAB, nt)
         store64(ws + FW_CAP, bigger)
-    store64(load64(ws + FW_TAB) + 8 * wd, str_addr(dir))
+    store_wb_put(load64(ws + FW_TAB) + 8 * wd, str_addr(dir))
     wd
 
 ## Watch every directory below `dir`. With a channel `ch`, also queue every
@@ -313,7 +313,7 @@ fn fw_drop_tree(ws int, dir str)
         p := str_at(a)
         if str_eq(p, dir) or p.starts_with(sub)
             syscall(os_pick(255, 28, 0), load64(ws + FW_FD), wd, 0, 0, 0, 0)
-            store64(tab + 8 * wd, 0)
+            store_wb_put(tab + 8 * wd, 0)
 
 fn fw_poll_linux(ws int, ch int) int
     fd := load64(ws + FW_FD)
@@ -341,7 +341,7 @@ fn fw_poll_linux(ws int, ch int) int
                 continue
             slot := load64(ws + FW_TAB) + 8 * wd
             if mask.bit_and(IN_IGNORED) != 0
-                store64(slot, 0)
+                store_wb_put(slot, 0)
                 continue
             if load64(slot) == 0
                 continue
@@ -412,7 +412,7 @@ fn fw_open_mac(ws int, root str) bool
     if ring == 0
         os_fail_kind(K_OTHER)
         return false
-    store64(ws + FW_TAB, ring)
+    store_wb_put(ws + FW_TAB, ring)
     cfstr := fw_cc(fw_sym(lib, "CFStringCreateWithCString"), 0, rbuf, 134217984, 0, 0, 0, 0)
     vals := alloc(8, KIND_BYTES)
     store64(vals, cfstr)

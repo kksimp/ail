@@ -344,6 +344,7 @@ fn task_new(id int) int
         # sequentially consistent, so either the walk finds the child or the
         # child sees the cancel (conc.cancel.1, conc.cancel.3). A plain store
         # here could pass the load (x86-64 store buffer, ARM64 `str`/`ldar`).
+        task_wb(parent + T_KIDS)
         atomic_store(parent + T_KIDS, rec)
         # A task started by a cancelled task starts cancelled. Only ever set:
         # a walk that already found the child may have cancelled it.
@@ -554,6 +555,16 @@ fn worker_main(idx int)
                 store64(p + P_EIDLE, load64(p + P_EIDLE) - 1)
                 unlock(p + P_LOCK)
                 continue
+            # While a low-pause mark runs, an idle worker marks (gc_inc.ail).
+            if hs(H_MARKING) != 0
+                unlock(p + P_LOCK)
+                if gc_inc_help(p + P_HEAD)
+                    continue
+                lock(p + P_LOCK)
+                # A task pushed while the lock was let go woke nobody.
+                if load64(p + P_HEAD) != 0
+                    unlock(p + P_LOCK)
+                    continue
             s := load64(p + P_SEQ)
             store64(p + P_IDLE, load64(p + P_IDLE) + 1)
             unlock(p + P_LOCK)
@@ -568,6 +579,7 @@ fn task_ran(p int, idx int, rec int)
     held_release(idx + 1)
     if failed()
         # The task's own error (conc.task.6) waits for `wait`.
+        task_wb(rec + T_RESULT)
         store64(rec + T_RESULT, err_box())
         finish_task(rec, 4)
     else
@@ -600,8 +612,11 @@ fn on_trap(kind int, a int, b int, head str, op str, tail str)
     store64(rec + T_KIND, kind)
     store64(rec + T_A, a)
     store64(rec + T_B, b)
+    task_wb(rec + T_HEAD)
     store64(rec + T_HEAD, str_addr(head))
+    task_wb(rec + T_OP)
     store64(rec + T_OP, str_addr(op))
+    task_wb(rec + T_TAIL)
     store64(rec + T_TAIL, str_addr(tail))
     held_release(k + 1)
     # A trap inside the allocator (a run limit) still holds its lock.
@@ -1390,8 +1405,11 @@ fn main_chunk_trap(p int, kind int, a int, b int, head str, op str, tail str)
     store64(rec + T_KIND, kind)
     store64(rec + T_A, a)
     store64(rec + T_B, b)
+    task_wb(rec + T_HEAD)
     store64(rec + T_HEAD, str_addr(head))
+    task_wb(rec + T_OP)
     store64(rec + T_OP, str_addr(op))
+    task_wb(rec + T_TAIL)
     store64(rec + T_TAIL, str_addr(tail))
     grp := load64(rec + T_GRP)
     idx := load64(rec + T_IDX)
@@ -1639,6 +1657,7 @@ fn spare_main(idx int)
             store64(p + P_CUR + 8 * idx, 0)
             held_release(idx + 1)
             if failed()
+                task_wb(rec + T_RESULT)
                 store64(rec + T_RESULT, err_box())
                 finish_task(rec, 4)
             else
@@ -1710,7 +1729,7 @@ fn par_gather(grp int, word int, out List[int], size int)
         store64(p, n + k)
         # The chunk's list is garbage now: a record or group a sleeping worker still
         # points at must not keep it alive.
-        store64(rec + T_ARGS + 8 * word, 0)
+        store_wb_put(rec + T_ARGS + 8 * word, 0)
 
 # ---- atomics (ADR 0600) ----
 
@@ -1849,6 +1868,18 @@ fn gc_par_sweep(top_i int) bool
         yield_cpu()
     true
 
+## Before a store over the word at `a` of an object that may be older than a
+## running low-pause mark: the old word goes to the marker (ADR 1541).
+fn task_wb(a int)
+    if hs(H_MARKING) != 0
+        gc_wb(load64(a))
+
+## A low-pause mark started (gc_inc.ail): wake the idle workers so they help.
+fn gc_inc_wake_helpers()
+    if load64(global(MULTI)) == 0
+        return
+    futex_wake(load64(global(TASKS)) + P_SEQ, 2147483647)
+
 fn gc_start_world()
     if load64(global(MULTI)) == 0
         return
@@ -1932,6 +1963,7 @@ fn mutex_enter(m int, take bool) int
             if take
                 store64(m + M_OWN, me)
                 slot := pool() + P_HELD + 8 * (worker_index() + 1)
+                task_wb(m + M_NEXT)
                 store64(m + M_NEXT, load64(slot))
                 store64(slot, m)
             race_acquire(m)
@@ -2016,6 +2048,7 @@ fn mutex_get(m int) int
 fn mutex_set(m int, v int)
     det_yield()
     mutex_enter(m, false)
+    task_wb(m + M_VAL)
     store64(m + M_VAL, v)
     store64(m + M_STATE, 0)
     mutex_leave(m)
@@ -2028,6 +2061,7 @@ fn mutex_swap(m int, v int) int
         mutex_leave(m)
         return 0
     old := load64(m + M_VAL)
+    task_wb(m + M_VAL)
     store64(m + M_VAL, v)
     mutex_leave(m)
     old
@@ -2055,6 +2089,7 @@ fn mutex_with(m int, msg str) int
     if v != 0
         lock(m + M_LOCK)
         store64(m + M_STATE, M_INPLACE)
+        task_wb(m + M_WHERE)
         store64(m + M_WHERE, str_addr(msg))
         unlock(m + M_LOCK)
     v
@@ -2066,6 +2101,7 @@ fn mutex_unlock(m int, v int) int
     if load64(m + M_OWN) != thread_id()
         unlock(m + M_LOCK)
         return str_addr("`unlock` without holding the mutex from `lock`")
+    task_wb(m + M_VAL)
     store64(m + M_VAL, v)
     store64(m + M_STATE, 0)
     held_drop(m)
@@ -2107,6 +2143,7 @@ fn group_add(g int, rec int)
         bigger := alloc(8 * (n + 8), KIND_ENV)
         for i in 0..n
             store64(bigger + 8 * i, load64(arr + 8 * i))
+        task_wb(g + 16)
         store64(g + 16, bigger)
     store64(load64(g + 16) + 8 * n, rec)
     store64(g, n + 1)
@@ -2197,6 +2234,7 @@ fn held_drop(m int)
     while load64(at) != 0 and load64(at) != m
         at = load64(at) + M_NEXT
     if load64(at) == m
+        task_wb(at)
         store64(at, load64(m + M_NEXT))
 
 ## A task ended or trapped while holding mutexes: release them. A value
@@ -2206,6 +2244,7 @@ fn held_release(slot int)
     at := pool() + P_HELD + 8 * slot
     while load64(at) != 0
         m := load64(at)
+        task_wb(at)
         store64(at, load64(m + M_NEXT))
         lock(m + M_LOCK)
         if load64(m + M_STATE).bit_and(M_INPLACE) != 0
@@ -2292,6 +2331,7 @@ fn task_check(at str)
 fn task_block_on(ch int)
     rec := cur_task()
     if rec != 0
+        task_wb(rec + T_BLK)
         atomic_store(rec + T_BLK, ch)
 
 ## `t.cancel()`: the task and every task it started, however deep.
@@ -2313,6 +2353,7 @@ fn task_wait_mark(a int, v int)
     rec := cur_task()
     if rec != 0
         atomic_store(rec + T_WVAL, v)
+        task_wb(rec + T_WADDR)
         atomic_store(rec + T_WADDR, a)
 
 ## Whether some task counted as blocked was already woken: the word it sleeps

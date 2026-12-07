@@ -120,6 +120,8 @@ fn chan_line_drop(ch int, line int, w int)
     if at == 0
         return
     rest := load64(w + S_NEXT)
+    # `w` leaves the line: the barrier for it (ADR 1541).
+    store_wb_word(w)
     if prev == 0
         store64(ch + line, rest)
     else
@@ -135,7 +137,7 @@ fn chan_line_take(ch int, line int) int
     if w == 0
         return 0
     rest := load64(w + S_NEXT)
-    store64(ch + line, rest)
+    store_wb_put(ch + line, rest)
     if rest == 0
         store64(ch + line + 8, 0)
     atomic_store(w, 1)
@@ -152,7 +154,7 @@ fn chan_line_wake(ch int, line int)
 ## may follow `chan_put` or `chan_take` is this one.
 fn chan_unlock(ch int)
     w := load64(ch + C_PEND)
-    store64(ch + C_PEND, 0)
+    store_wb_put(ch + C_PEND, 0)
     unlock(ch + C_LOCK)
     if w != 0
         futex_wake(w, 1)
@@ -179,7 +181,7 @@ fn chan_changed(ch int, line int)
         first := load64(ch + C_PEND)
         if first != 0
             futex_wake(first, 1)
-        store64(ch + C_PEND, w)
+        store_wb_put(ch + C_PEND, w)
     det_wake(ch + C_WAKE)
     atomic_add(global(CHAN_EPOCH), 1)
     if atomic_load(global(CHAN_SEL)) != 0
@@ -325,7 +327,9 @@ fn chan_put(ch int, v int)
         head := load64(ch + C_HEAD)
         for i in 0..n
             store64(ring + 8 * i, load64(old + 8 * ((head + i) % rc)))
-        store64(ch + C_RING, ring)
+        # The old ring goes to a running mark: the copies are in a block born
+        # marked, which the marker does not read (ADR 1541).
+        store_wb_put(ch + C_RING, ring)
         store64(ch + C_RCAP, nc)
         store64(ch + C_HEAD, 0)
     rc2 := load64(ch + C_RCAP)
@@ -379,6 +383,8 @@ fn chan_take(ch int) int
     head := load64(ch + C_HEAD)
     ring := load64(ch + C_RING)
     v := load64(ring + 8 * head)
+    if store_wb_on()
+        store_wb_old(v)
     store64(ring + 8 * head, 0)
     store64(ch + C_HEAD, (head + 1) % load64(ch + C_RCAP))
     store64(ch + C_COUNT, n - 1)
