@@ -66,6 +66,11 @@ fn net_udp_target(addr str, out int, what str, at str) bool
 ## service other programs send to, so the policy treats it as listening
 ## (eff.allow.4).
 fn net_udp(addr str, at str) int
+    net_udp_core(addr, false, at)
+
+## `net.udp` and `net.udp_with` (std.net.117): with `share`, SO_REUSEPORT
+## first (net_listen_opts.ail).
+fn net_udp_core(addr str, share bool, at str) int
     out := alloc_raw(16, KIND_BYTES)
     if not net_udp_target(addr, out, "", at)
         return 0
@@ -75,6 +80,8 @@ fn net_udp(addr str, at str) int
     fd := net_sys_dgram()
     if fd < 0
         return net_fail(addr, net_errno_kind(-fd), "can't open a UDP socket on {addr}", at)
+    if share
+        nlo_reuse_port(fd)
     r := net_sys_bind(fd, net_sockaddr(load64(out), port))
     if r < 0
         net_sys_close(fd)

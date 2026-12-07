@@ -1,0 +1,125 @@
+## `env.set(name, value)` and `env.unset(name)` (std.env.7-8, ADR 1544): the
+## program changes its own environment, so `env.get`, `env.vars`, the std
+## modules that read variables (`std.log`'s `LOG_LEVEL` and `LOG_FILE`, the
+## proxy settings) and child processes started later all see the change.
+##
+## No `setenv`: the runtime keeps its own vector of `NAME=VALUE` C strings,
+## like the one the process started with. A change copies the current vector
+## with the variable replaced, added or left out, and publishes the copy with
+## one compare-and-swap on heap word `H_ENVV`; a reader loads the word once
+## and walks a vector nobody writes again. Vectors and strings are raw mapped
+## memory outside the collected heap (no write barrier, ADR 1541) and are
+## never freed, so a reader on another thread never sees one go away. Each
+## change costs one mapping of the vector and the new string.
+##
+## The auxiliary-vector readers (`vdso_base`, the hardware-capability probes)
+## keep using `os_envp()`, the vector on the initial stack, which is followed
+## by the auxiliary vector.
+
+## 0 until the first change; then the current vector.
+H_ENVV := 448
+
+## The environment vector `env.get` and child processes read.
+fn os_env_vec() int
+    m := load64(global(HEAP))
+    if m != 0
+        v := atomic_load(m + 8 * H_ENVV)
+        if v != 0
+            return v
+    os_envp()
+
+## Whether the C string at `c` names the variable whose `n` name bytes are at
+## `q` (followed by `=`), with Windows' case folding (std.env.5).
+fn env_set_names(c int, q int, n int) bool
+    for i in 0..n
+        if os_env_fold(load8(c + i)) != os_env_fold(load8(q + i))
+            return false
+    load8(c + n) == 61
+
+fn env_set_refuse(name str, why str)
+    flush()
+    out_str("trap[std.env.7]: env.set: ")
+    out_str(why)
+    out_str(": ")
+    out_str(name)
+    out_byte(10)
+    flush_to(2)
+    sys_exit(1)
+
+## Publishes a copy of the vector without `name`, plus `name=value` when
+## `put` is set. Retries when another thread published first.
+fn env_set_publish(name str, value str, put bool)
+    q := str_addr(name) + 16
+    n := load64(str_addr(name))
+    vlen := load64(str_addr(value))
+    m := load64(global(HEAP))
+    while true
+        old := os_env_vec()
+        mut count := 0
+        mut e := old
+        while load64(e) != 0
+            count += 1
+            e += 8
+        extra := if put then n + vlen + 2 else 0
+        block := sys_mmap(8 * (count + 2) + extra)
+        if block == -1 or block == 0
+            flush()
+            out_str("trap[std.env.7]: env.set: out of memory\n")
+            flush_to(2)
+            sys_exit(1)
+        mut k := 0
+        e = old
+        while load64(e) != 0
+            c := load64(e)
+            if not env_set_names(c, q, n)
+                store64(block + 8 * k, c)
+                k += 1
+            e += 8
+        if put
+            s := block + 8 * (count + 2)
+            copy_bytes(s, q, n)
+            store8(s + n, 61)
+            copy_bytes(s + n + 1, str_addr(value) + 16, vlen)
+            store8(s + n + 1 + vlen, 0)
+            store64(block + 8 * k, s)
+            k += 1
+        store64(block + 8 * k, 0)
+        # The first change finds 0 in the word, not the stack vector it copied.
+        seen := if old == os_envp() then 0 else old
+        if atomic_cas(m + 8 * H_ENVV, seen, block) == seen
+            return
+
+## `env.set(name, value)` (std.env.7). Traps on a name that is empty or holds
+## `=` or a NUL byte, or a value with a NUL byte: no environment can hold them.
+fn env_set(name str, value str)
+    pol_env_write(name, "setting")
+    q := str_addr(name) + 16
+    n := load64(str_addr(name))
+    if n == 0
+        env_set_refuse(name, "the name is empty")
+    for i in 0..n
+        b := load8(q + i)
+        if b == 61 or b == 0
+            env_set_refuse(name, "the name holds `=` or a NUL byte")
+    vq := str_addr(value) + 16
+    for i in 0..load64(str_addr(value))
+        if load8(vq + i) == 0
+            env_set_refuse(name, "the value holds a NUL byte")
+    env_set_publish(name, value, true)
+
+## `env.unset(name)` (std.env.8): removes the variable; nothing when it isn't
+## set.
+fn env_unset(name str)
+    pol_env_write(name, "unsetting")
+    if load64(str_addr(name)) == 0
+        return
+    env_set_publish(name, "", false)
+
+## eff.allow.6: changing a variable needs the same `env` entry as reading it.
+fn pol_env_write(name str, what str)
+    spec := pol_spec()
+    if pol_len(spec) == 0
+        return
+    if pol_covered(spec, "env", 5, name, 0)
+        return
+    pol_deny("eff.allow.6", "env: {what} `{name}`", "env={name}", spec)
