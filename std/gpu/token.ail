@@ -530,10 +530,19 @@ pub fn Decoder.plain(self) bool
     plain_of(self.cfg, self.layers)
 
 fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
-    mut ok := c.act == 0 and c.att_scale == 0.0 and c.att_cap == 0.0 and c.swa == 0 and c.freqs_swa.is_empty()
+    mut ok := c.act == 0
+        and c.att_scale == 0.0
+        and c.att_cap == 0.0
+        and c.swa == 0
+        and c.freqs_swa.is_empty()
     ok = ok and c.nh * c.hd == c.dim
     for l in layers
-        ok = ok and l.qn.is_empty() and l.kn.is_empty() and l.post1.is_empty() and l.post2.is_empty() and not l.swa
+        ok = ok
+            and l.qn.is_empty()
+            and l.kn.is_empty()
+            and l.post1.is_empty()
+            and l.post2.is_empty()
+            and not l.swa
     ok
 
 ## The option kernels and buffers of a model with options (std.gpu.62); every matrix is a K-quant one, so the products
@@ -542,7 +551,11 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
     assert(c.planes <= 0, "std.gpu.62: a model with options runs in the float modes")
     mut kq := head.kparts.len() > 0
     for l in layers
-        kq = kq and l.qkv.kparts.len() > 0 and l.o.kparts.len() > 0 and l.gu.kparts.len() > 0 and l.down.kparts.len() > 0
+        kq = kq
+            and l.qkv.kparts.len() > 0
+            and l.o.kparts.len() > 0
+            and l.gu.kparts.len() > 0
+            and l.down.kparts.len() > 0
         assert(
             (l.qn.is_empty() and l.kn.is_empty()) or not l.qkv.has_bias,
             "std.gpu.62: q and k norms come after the qkv bias, which the step adds with RoPE",
@@ -569,25 +582,45 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
     )
 
 ## The K-quant product of `m` by the `f32` input `x` into `out`, plus `res` where `has_res` (std.gpu.53, std.gpu.62).
-fn Decoder.kjobs(self, m QMat, x gpu.Buffer, out gpu.Buffer, res gpu.Buffer, has_res bool) List[gpu.Job]
+fn Decoder.kjobs(
+    self,
+    m QMat,
+    x gpu.Buffer,
+    out gpu.Buffer,
+    res gpu.Buffer,
+    has_res bool,
+) List[gpu.Job]
     ks := m.kparts
     if ks.len() == 2 and ks[0].fmt == 4 and ks[1].fmt == 6 and ks[0].rows % 4 == 0
-        return [self.kqs[0].q4_k_q6_k_at(ks[0].w, ks[1].w, ks[0].rows, x, false, res, has_res, out, m.rows, m.cols, 0)]
+        return [self.kqs[0].q4_k_q6_k_at(
+            ks[0].w,
+            ks[1].w,
+            ks[0].rows,
+            x,
+            false,
+            res,
+            has_res,
+            out,
+            m.rows,
+            m.cols,
+            0,
+        )]
     mut jobs := List[gpu.Job]()
     mut at := 0
     for k in ks
         jobs.push(
-            if k.fmt == 4 then self.kqs[0].q4_k_at(k.w, x, false, res, has_res, out, k.rows, m.cols, at) else self.kqs[0].q6_k_at(
-                k.w,
-                x,
-                false,
-                res,
-                has_res,
-                out,
-                k.rows,
-                m.cols,
-                at,
-            ),
+            if k.fmt
+                == 4 then self.kqs[0].q4_k_at(k.w, x, false, res, has_res, out, k.rows, m.cols, at) else self.kqs[0].q6_k_at(
+                    k.w,
+                    x,
+                    false,
+                    res,
+                    has_res,
+                    out,
+                    k.rows,
+                    m.cols,
+                    at,
+                ),
         )
         at += k.rows
     jobs
@@ -641,7 +674,20 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
             pos,
             l.qkv.has_bias,
         ))
-        rest := o.pf.attn(self.qkv, kc, vc, self.scratch, o.att, pos, 1, c.nh, c.nkv, c.hd, stride, sb)
+        rest := o.pf.attn(
+            self.qkv,
+            kc,
+            vc,
+            self.scratch,
+            o.att,
+            pos,
+            1,
+            c.nh,
+            c.nkv,
+            c.hd,
+            stride,
+            sb,
+        )
         jobs.push(gpu.Job(
             p: o.ps[2],
             bufs: [self.qkv, kc, self.scratch],
@@ -1506,7 +1552,12 @@ struct LayerOpts
 
 ## The option buffers of `l` (std.gpu.62).
 fn layer_opts(dev gpu.Device, l TokenLayer) LayerOpts ! gpu.GpuError
-    LayerOpts(qn: opt_buf(dev, l.qn)?, kn: opt_buf(dev, l.kn)?, post1: opt_buf(dev, l.post1)?, post2: opt_buf(dev, l.post2)?)
+    LayerOpts(
+        qn: opt_buf(dev, l.qn)?,
+        kn: opt_buf(dev, l.kn)?,
+        post1: opt_buf(dev, l.post1)?,
+        post2: opt_buf(dev, l.post2)?,
+    )
 
 ## `xs` on the device, or a buffer of one number for none (std.gpu.62).
 fn opt_buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
@@ -2155,7 +2206,10 @@ fn Prefiller.qk_norm_jobs(self, l TokenLayer, o LayerOpts, ntok int) List[gpu.Jo
             continue
         heads := if which == 0 then c.nh else c.nkv
         width := if ws.len() == c.hd then c.hd else heads * c.hd
-        assert(ws.len() == width, "std.gpu.62: a q or k norm has hd numbers, or one for each feature of its heads")
+        assert(
+            ws.len() == width,
+            "std.gpu.62: a q or k norm has hd numbers, or one for each feature of its heads",
+        )
         n := if width == c.hd then heads else 1
         jobs.push(gpu.Job(
             p: self.opt_ps[0],
@@ -2178,10 +2232,24 @@ fn Prefiller.attn_opt_jobs(
 ) List[gpu.Job]
     c := self.dec.cfg
     stride := c.nh * c.hd + 2 * c.nkv * c.hd
-    scale := if c.att_scale == 0.0 then 1.0.to_f32() / c.hd.to_f32().sqrt() else c.att_scale.to_f32()
+    scale := if c.att_scale
+        == 0.0 then 1.0.to_f32() / c.hd.to_f32().sqrt() else c.att_scale.to_f32()
     sb := decode.f32_bits(scale)
     maxn := pos0 + ntok
-    rest := self.pf.attn(self.qkv, kc, vc, self.scratch, self.att, pos0, ntok, c.nh, c.nkv, c.hd, stride, sb)
+    rest := self.pf.attn(
+        self.qkv,
+        kc,
+        vc,
+        self.scratch,
+        self.att,
+        pos0,
+        ntok,
+        c.nh,
+        c.nkv,
+        c.hd,
+        stride,
+        sb,
+    )
     mut jobs := [gpu.Job(
         p: self.opt_ps[2],
         bufs: [self.qkv, kc, self.scratch],
@@ -2213,7 +2281,12 @@ pub fn Prefiller.read_logits(self) List[float] ! gpu.GpuError
 pub fn Prefiller.tree_ok(self, pos0 int, ntok int) bool
     c := self.dec.cfg
     hd4 := c.hd / 4
-    c.planes < 0 and pos0 + ntok <= 2048 and c.hd % 4 == 0 and hd4 <= 32 and 512 % hd4 == 0 and self.opts.is_empty()
+    c.planes < 0
+        and pos0 + ntok <= 2048
+        and c.hd % 4 == 0
+        and hd4 <= 32
+        and 512 % hd4 == 0
+        and self.opts.is_empty()
 
 ## `names` padded to `n` entries with `label`: the kind of every job a stage pushed (for `AIL_GPU_PREFILL_TIMING`).
 fn tagged(names List[str], n int, label str) List[str]
@@ -2386,7 +2459,16 @@ fn Prefiller.pass(
         names = tagged(names, jobs.len(), "pack+product o")
         if not l.post1.is_empty()
             # std.gpu.62: the attention's output normalised before it is added (`h` is free once q, k and v are made)
-            jobs.push(self.pf.rms(self.ov, self.opts[li].post1, self.h, c.dim, eps_bits, 1, 0, ntok))
+            jobs.push(self.pf.rms(
+                self.ov,
+                self.opts[li].post1,
+                self.h,
+                c.dim,
+                eps_bits,
+                1,
+                0,
+                ntok,
+            ))
             jobs.push(d.o32.add(xb, self.h, self.x2, ntok * c.dim))
         else
             jobs.push(d.o32.add(xb, self.ov, self.x2, ntok * c.dim))
@@ -2395,7 +2477,12 @@ fn Prefiller.pass(
         jobs.extend(self.apply(l.gu, self.h2, c.dim, self.gu, ntok, 0)?)
         names = tagged(names, jobs.len(), "product gu")
         if c.act == 1
-            jobs.push(gpu.Job(p: self.opt_ps[1], bufs: [self.gu, self.a], consts: [c.ffn], n: ntok * c.ffn))
+            jobs.push(gpu.Job(
+                p: self.opt_ps[1],
+                bufs: [self.gu, self.a],
+                consts: [c.ffn],
+                n: ntok * c.ffn,
+            ))
         else
             jobs.push(self.pf.swiglu(self.gu, self.a, c.ffn, ntok))
         names = tagged(names, jobs.len(), "swiglu+pack")
@@ -2403,7 +2490,16 @@ fn Prefiller.pass(
         names = tagged(names, jobs.len(), "product down")
         # The layer's output goes back to `x`, the next layer's input.
         if not l.post2.is_empty()
-            jobs.push(self.pf.rms(self.dn, self.opts[li].post2, self.h2, c.dim, eps_bits, 1, 0, ntok))
+            jobs.push(self.pf.rms(
+                self.dn,
+                self.opts[li].post2,
+                self.h2,
+                c.dim,
+                eps_bits,
+                1,
+                0,
+                ntok,
+            ))
             jobs.push(d.o32.add(self.x2, self.h2, self.x, ntok * c.dim))
         else
             jobs.push(d.o32.add(self.x2, self.dn, self.x, ntok * c.dim))
