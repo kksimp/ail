@@ -1,20 +1,29 @@
 ## Runtime: part of the AIL native runtime; linked into user executables
 ## under the Runtime Exception (see LICENSE).
 ##
-## `AIL_GC_VERIFY=snapshot` (ADR 1541, section "Verification"): after a mark
-## ends and before its sweep, mark everything again from the roots, alone and
-## with the world stopped, and compare. An object the second mark reaches and
-## the first one left unmarked would be freed while in use: the check names its
-## kind, size and place and exits 70. Objects the first mark kept that the
-## second one does not reach are counted, not reported: a mark from a snapshot
-## keeps what was reachable when it began and everything allocated since
-## (floating garbage), and the next collection frees them. The marks are put
-## back as the first mark left them, so the sweep frees what it would have.
+## `AIL_GC_VERIFY=snapshot` (ADR 1541, section "Verification"): when a mark
+## ends, before its sweep and with the world stopped, check what it left.
 ##
-## The default collector calls it at the end of every collection, which checks
-## the parallel mark (ADR 0944); the incremental mark calls it from its finish
-## stop. `AIL_GC_VERIFY=snapshot-drop` drops one marked object from the saved
-## marks first, so a run must fail: the check's own test.
+## 1. No marked object points to an unmarked one (the edge check). Each marked
+##    object's pointer words are read as the marker reads them (a list's first
+##    `len` elements, no words of strings, bytes or atomics); a word that leads
+##    to an allocated, unmarked object would be freed while still reachable.
+##    The check names both objects and exits 70.
+## 2. In a default build only, the heap is marked again from the roots on one
+##    thread and compared (the re-mark check): an object the second mark
+##    reaches and the first one left unmarked is reported the same way. A
+##    low-pause build skips it: its stacks are scanned only at the mark's
+##    start (SATB), and a frame pushed since may hold a stale word that points
+##    at garbage, which a conservative re-mark would take for a live pointer.
+##
+## Marked objects that nothing reaches any more are not errors: a snapshot
+## mark keeps what was reachable when it began (floating garbage), and the
+## next collection frees them. The marks are put back as the mark left them,
+## so the sweep frees what it would have. The default collector calls this at
+## the end of every collection, which checks the parallel mark (ADR 0944);
+## the incremental mark calls it from its finish stop (gc_inc.ail).
+## `AIL_GC_VERIFY=snapshot-drop` clears the mark of one list's element block
+## first, so a run must fail: the check's own test.
 
 # Words of the heap state block (ADR 1541; heap.ail lists 281-296).
 ## 1 with `AIL_GC_VERIFY=snapshot`, 2 with `snapshot-drop`.
@@ -39,6 +48,9 @@ fn gsc_setup(v str) bool
 ## registers are saved at `H_REGS`. Costs nothing unless the check is on.
 fn gc_snapcheck(sp int)
     if hs(H_SNAPCHECK) == 0 or hs(LK_STATE) != 0
+        return
+    gsc_edges()
+    if hs(H_GCMODE) != 0
         return
     base := hs(H_BASE)
     need := (hs(H_TOP) - base) / 128 + 8
@@ -89,11 +101,6 @@ fn gsc_set(bs int)
 fn gsc_step(pass int, bs int, now int, kind int, size int) int
     if pass == 0
         if now != 0
-            if hs(H_SNAPCHECK) == 2 and kind == KIND_LIST
-                # `snapshot-drop`: the first list object (never a pinned block) is
-                # left out of the saved marks, so the check must fail.
-                hset(H_SNAPCHECK, 1)
-                return 0
             gsc_set(bs)
         return 0
     was := gsc_bit(bs)
@@ -170,3 +177,139 @@ fn gsc_walk(pass int) int
         else
             pi += 1
     extra
+
+# ---- the edge check ----
+
+## The block that holds heap word `w`, with its mark: `bs + 2` when marked,
+## `bs + 1` when allocated and unmarked, 0 when `w` is in no allocated block
+## (outside the heap, a free block, or a block of a bump window not handed
+## out). Marks nothing. Blocks are 16-byte aligned, so the low bits are free.
+fn gsc_target(w int) int
+    base := hs(H_BASE)
+    if w < base or w >= hs(H_TOP)
+        return 0
+    pi := (w - base) / PAGE
+    t := load64(hs(H_PAGES) + 8 * pi)
+    tag := t.bit_and(255)
+    if tag == 2 or tag == 3
+        pb := if tag == 2 then base + pi * PAGE else base + t.shr(8) * PAGE
+        h := load64(pb)
+        if h.bit_and(255) == 0
+            return 0
+        return pb + 1 + h.shr(8).bit_and(1)
+    mut first := pi
+    mut e := t
+    if tag == 5
+        first = t.shr(8)
+        e = load64(hs(H_PAGES) + 8 * first)
+        if e.bit_and(255) != 4
+            return 0
+    elif tag != 1 and tag != 4 and tag != 6
+        return 0
+    sb := base + first * PAGE
+    csz := e.shr(16).bit_and(65535)
+    np := if e.bit_and(255) == 4 then e.shr(32).bit_and(255) else 1
+    k := (w - sb) / csz
+    bs := sb + k * csz
+    if bs + csz > sb + np * PAGE
+        return 0
+    idx := e.shr(8).bit_and(255)
+    if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+        return 0
+    h := load64(bs)
+    if tag == 6
+        # A leaf page: the mark is a byte of the side map (mem.gc.7); a free
+        # block's header is 0.
+        if h == 0
+            return 0
+        return bs + (if load8(hs(H_LMAP) + pi * LMAP_STRIDE + k) != 0 then 2 else 1)
+    if h.bit_and(255) == 0
+        return 0
+    bs + 1 + h.shr(8).bit_and(1)
+
+## Check the `n` words from `p`, read by the marked object at `from`.
+fn gsc_words(from int, p int, n int)
+    for i in 0..n
+        r := gsc_target(load64(p + 8 * i))
+        if r.bit_and(3) == 1
+            gsc_edge(from, r - 1)
+
+fn gsc_edge(from int, to int)
+    flush()
+    out_str("gc verify snapshot: a marked object points to an unmarked one: from kind ")
+    hf := load64(from)
+    out_int(hf.bit_and(63))
+    out_str(" size ")
+    out_int(hf.shr(16))
+    out_str(" at heap offset ")
+    out_int(from - hs(H_BASE))
+    out_str(", to kind ")
+    ht := load64(to)
+    out_int(ht.bit_and(63))
+    out_str(" size ")
+    out_int(ht.shr(16))
+    out_str(" at heap offset ")
+    out_int(to - hs(H_BASE))
+    out_str(" (ADR 1541)\n")
+    flush_to(2)
+    sys_exit(70)
+
+## One marked object's pointer words, the ones the marker scans (`gc_drain`).
+fn gsc_object(bs int)
+    h := load64(bs)
+    kind := h.bit_and(255)
+    if kind == KIND_STR or kind == KIND_BYTES or kind == KIND_ATOMIC
+        return
+    if kind == KIND_LDATA or (kind > KIND_FDATA and kind < 64)
+        # Element blocks are checked through their list: past `len` they hold stale words.
+        return
+    if kind == KIND_LIST
+        len := load64(bs + 8)
+        d := load64(bs + 24)
+        r := gsc_target(d)
+        if r == 0
+            return
+        db := r.bit_and(-4)
+        if hs(H_SNAPCHECK) == 2 and len > 0 and r.bit_and(3) == 2
+            # `snapshot-drop`: unmark this element block, so the check must fail.
+            hset(H_SNAPCHECK, 1)
+            store64(db, load64(db).bit_and(-257))
+            r = db + 1
+        if r.bit_and(3) == 1
+            gsc_edge(bs, db)
+        dk := load64(db).bit_and(255)
+        if dk == KIND_LDATA
+            gsc_words(bs, db + 8, len)
+        elif dk > KIND_FDATA and dk < 64
+            gsc_words(bs, db + 8, len * (dk - KIND_FDATA))
+        return
+    gsc_words(bs, bs + 8, h.shr(16) / 8)
+
+## Every marked object of the heap (leaf pages hold no pointers).
+fn gsc_edges()
+    base := hs(H_BASE)
+    pt := hs(H_PAGES)
+    top_i := (hs(H_TOP) - base) / PAGE
+    mut pi := 0
+    while pi < top_i
+        t := load64(pt + 8 * pi)
+        tag := t.bit_and(255)
+        pb := base + pi * PAGE
+        if tag == 1 or tag == 4
+            idx := t.shr(8).bit_and(255)
+            csz := t.shr(16).bit_and(65535)
+            np := if tag == 4 then t.shr(32).bit_and(255) else 1
+            for k in 0..np * PAGE / csz
+                bs := pb + k * csz
+                if bs >= hs(H_BUMP + idx) and bs < hs(H_BEND + idx)
+                    continue
+                h := load64(bs)
+                if h.bit_and(255) != 0 and h.bit_and(256) != 0
+                    gsc_object(bs)
+            pi += np
+        elif tag == 2
+            if load64(pb).bit_and(256) != 0
+                gsc_object(pb)
+            pi += t.shr(8)
+        else
+            pi += 1
