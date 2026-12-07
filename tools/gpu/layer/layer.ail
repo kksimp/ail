@@ -2680,7 +2680,8 @@ fn decoder_bench(pos int, layers int, planes int) !
     if (env.get("AIL_BENCH_STEP_ONLY") else "") == "1"
         return
     mut pf := token.open_prefiller(dc, 64)?
-    for n in [1, 2, 4, 8, 12, 16, 32, 64]
+    small := (env.get("AIL_BENCH_SMALL") else "") == "1"
+    for n in (if small then [2, 4, 8] else [1, 2, 4, 8, 12, 16, 32, 64])
         xs := [r.floats(c.dim, 2.0) for _k in 0..n]
         mut b := 1000000000000
         for _i in 0..4
@@ -2688,6 +2689,8 @@ fn decoder_bench(pos int, layers int, planes int) !
             _ := pf.run(xs, pos, true)?
             b = b.min(time.mono_ns() - t1)
         print("  batch {n:>2} (all heads)  {ms_f(b):>8.2} ms   {n.to_float() * 1000.0 / ms_f(b):>6.1} tok/s checked   {ms_f(b) / ms_f(base):.2}x a step")
+    if small
+        return
     # The tokens of one batch against a step a token over the same inputs (std.gpu.55: in the float modes both are float
     # products, in their own orders).
     ys := [r.floats(c.dim, 2.0) for _k in 0..32]
@@ -2697,6 +2700,15 @@ fn decoder_bench(pos int, layers int, planes int) !
     got := pf.run(ys, 0, true)?
     same := [k for k in 0..32 if got[k] == want[k]].len()
     print("  batch of 32 against 32 steps: {same} of 32 tokens the same")
+    # issue 2144: the small batches (the stream form) against steps over the same inputs
+    for n in [2, 4, 8]
+        zs := [r.floats(c.dim, 2.0) for _k in 0..n]
+        mut zw := List[int]()
+        for k in 0..n
+            zw.push(dc.step(zs[k], pos + k)?)
+        zg := pf.run(zs, pos, true)?
+        zsame := [k for k in 0..n if zg[k] == zw[k]].len()
+        print("  batch of {n} against {n} steps: {zsame} of {n} tokens the same")
 
 fn main() !
     args := env.args()
