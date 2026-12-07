@@ -666,13 +666,13 @@ tokens are those of one-token heads (the first largest of the same logits). `Job
 `Prefiller.run_tree(xs, pos0, parents)` checks a tree of tokens in one pass: `parents[i]` is the batch index of token `i`'s
 parent, below `i`, or -1 for a child of the token at `pos0 - 1` (else a trap). Token `i` is at position `pos0` plus its depth in
 the tree (its RoPE angle), its keys and values go to cache slot `pos0 + i`, and it attends to the positions below `pos0` and the
-slots of its ancestors and itself only (`attn_tree_tok`); it returns the chosen token after each token. `Prefiller.tree_ok(pos0,
+slots of its ancestors and itself only (`attn_tree_tok`, past position 2048 `attn_split_tree_tok`); it returns the chosen token after each token. `Prefiller.tree_ok(pos0,
 ntok)` says whether a batch can take the one-job attention of std.gpu.55, which a tree pass needs (else a trap).
 `Prefiller.keep(pos0, path)` then moves the keys and values of the accepted branch (batch indices going up, each the parent of
 the next, `path[k] >= k`) to slots `pos0 ..` (`kv_pick`, through buffers of its own), so the caches hold the branch as a run of
 `step`s would; a path already in place costs nothing. A tree token's numbers are those of its branch run as a chain within the
 float mode's error (the attention's sums are in another order). tests/cases/std_gpu_token.ail checks a tree's tokens against its
-branches as chains, and a step after `keep` against the step after the chain. *(ADR 1438, ADR 1487)*
+branches as chains, and a step after `keep` against the step after the chain. *(ADR 1438, ADR 1487, ADR 1552)*
 
 **std.gpu.52** — *(experimental)* The fast float mode: `TokenCfg.planes` 0 makes `Decoder.step` run each 4-bit product with
 `quant.gemv_u4f_job` (`tools/gpu/msl/gemv.h`), which dequantises the weights in registers (`scale * nibble + bias`, half or
@@ -837,7 +837,10 @@ of 1 or 2 tokens, a tile of 8 (32 x 128
 where the columns allow) for batches of up to 8, of 16 up to 16, else 32, the weights in half precision with half-precision
 activations; a batch of up to 8 tokens takes the decode step's larger command buffers, the last waited by spinning (std.gpu.50); the head of a batch in slices of rows into the logits' buffer. With
 half-precision activations, positions below 2048 and `hd / 4` at most 32 and dividing 512, its attention is one job, a
-threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`). The chosen tokens are those
+threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`); past 2048 it is two jobs in
+the shape of std.gpu.50's `STEP_ATTN3` for each token and head, `nc` threadgroups of 256 a head each taking every `nc`th position,
+then one adding their parts (`attn_split_tok`, `attn_merge_tok`; `nc` 16, or `ceil((pos0 + ntok) / 256)` past 4096), at any
+`maxn`. The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
 float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
@@ -847,7 +850,8 @@ obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks
 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
 matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one).
 tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
-weights. *(ADR 1468, ADR 1476, ADR 1477)*
+weights; tests/cases/std_gpu_token_long.ail checks batches crossing positions 2048 and 4096 against `step` and a tree pass past
+4096 against its chains. *(ADR 1468, ADR 1476, ADR 1477, ADR 1552)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu

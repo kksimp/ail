@@ -325,38 +325,48 @@ kernel void attn_two_hp(
 #ifndef AS_NC
 #define AS_NC 16
 #endif
+// The body of part `c` of `nc` of head `h` (the query at `qkv + h * hd`), written to `pp` (`hd + 4` floats); `mbase` and `mask`
+// as `attn_two_body`'s (a tree pass, ADR 1552). `n / nc` at most 256.
 static inline void attn_split_body(
     device const float *qkv,
     device const ushort *kc,
     device const ushort *vc,
-    device float *part,
+    device float *pp,
     int n,
     int nkv,
     int rep,
     int hd,
     int scale_bits,
-    uint g,
+    int h,
+    int c,
+    int nc,
     uint lid,
     uint sg,
     uint lane,
     threadgroup float *sc,
     threadgroup float *red,
-    threadgroup float4 *acc) {
-    int h = int(g) / AS_NC;
-    int c = int(g) % AS_NC;
+    threadgroup float4 *acc,
+    int mbase = 1 << 30,
+    uint2 mask = uint2(0u)) {
     int kvh = h / rep;
     int hd4 = hd / 4;
     device const float4 *q4 = (device const float4 *)(qkv + h * hd);
     float4 qr = int(lane) < hd4 ? q4[lane] : float4(0.0f);
     float scale = as_type<float>(scale_bits);
     device const half4 *k4 = (device const half4 *)kc;
-    // this threadgroup's positions: c + AS_NC * i for i < m
-    int m = n > c ? (n - c + AS_NC - 1) / AS_NC : 0;
+    // this threadgroup's positions: c + nc * i for i < m
+    int m = n > c ? (n - c + nc - 1) / nc : 0;
     float mx = -INFINITY;
     for (int i = int(sg); i < m; i += 8) {
-        int t = c + AS_NC * i;
+        int t = c + nc * i;
         float4 kv = int(lane) < hd4 ? float4(k4[(t * nkv + kvh) * hd4 + int(lane)]) : float4(0.0f);
         float d = simd_sum(dot(kv, qr)) * scale;
+        // a tree pass: as `attn_two_body`
+        if (t >= mbase) {
+            int b = t - mbase;
+            uint on = b < 32 ? (mask.x >> b) & 1u : (mask.y >> (b - 32)) & 1u;
+            if (on == 0u) d = -INFINITY;
+        }
         if (lane == 0u) sc[i] = d;
         mx = max(mx, d);
     }
@@ -367,7 +377,8 @@ static inline void attn_split_body(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float s = 0.0f;
     for (int i = int(lid); i < m; i += 256) {
-        float e = exp(sc[i] - mx);
+        // a part whose every position is masked has no largest score: its weights are 0
+        float e = mx == -INFINITY ? 0.0f : exp(sc[i] - mx);
         sc[i] = e;
         s += e;
     }
@@ -381,10 +392,9 @@ static inline void attn_split_body(
     int p = int(lid) / hd4;
     device const half4 *v4 = (device const half4 *)vc + kvh * hd4 + d4;
     float4 o = float4(0.0f);
-    for (int i = p; i < m; i += parts) o = fma(sc[i], float4(v4[(c + AS_NC * i) * nkv * hd4]), o);
+    for (int i = p; i < m; i += parts) o = fma(sc[i], float4(v4[(c + nc * i) * nkv * hd4]), o);
     acc[lid] = o;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float *pp = part + ulong(h * AS_NC + c) * ulong(hd + 4);
     if (int(lid) < hd4) {
         float4 r = float4(0.0f);
         for (int k = 0; k < parts; k++) r += acc[k * hd4 + int(lid)];
@@ -414,7 +424,9 @@ kernel void attn_split_h(
     threadgroup float sc[256];
     threadgroup float red[8];
     threadgroup float4 acc[256];
-    attn_split_body(qkv, kc, vc, part, n, nkv, rep, hd, scale_bits, g, lid, sg, lane, sc, red, acc);
+    attn_split_body(
+        qkv, kc, vc, part + ulong(g) * ulong(hd + 4), n, nkv, rep, hd, scale_bits, int(g) / AS_NC, int(g) % AS_NC, AS_NC, lid, sg,
+        lane, sc, red, acc);
 }
 
 // As `attn_split_h` with `n` from `posb[1]` (`STEP_AHEAD`).
@@ -435,7 +447,26 @@ kernel void attn_split_hp(
     threadgroup float sc[256];
     threadgroup float red[8];
     threadgroup float4 acc[256];
-    attn_split_body(qkv, kc, vc, part, posb[1], nkv, rep, hd, scale_bits, g, lid, sg, lane, sc, red, acc);
+    attn_split_body(
+        qkv, kc, vc, part + ulong(g) * ulong(hd + 4), posb[1], nkv, rep, hd, scale_bits, int(g) / AS_NC, int(g) % AS_NC, AS_NC, lid, sg,
+        lane, sc, red, acc);
+}
+
+// The `nc` parts at `pp` (`hd + 4` floats each) of one head added (`hd / 4` threads, `lid` below `hd / 4`): the sum over the parts
+// of each part's sums times `exp(its largest - the largest)`, over the same sum of the parts' exponentials, to `out[lid]`.
+template <typename O4>
+static inline void attn_merge_body(device const float *pp, device O4 *out, int nc, int hd, uint lid) {
+    float mx = -INFINITY;
+    for (int c = 0; c < nc; c++) mx = max(mx, pp[c * (hd + 4)]);
+    float tot = 0.0f;
+    float4 o = float4(0.0f);
+    for (int c = 0; c < nc; c++) {
+        device const float *pc = pp + c * (hd + 4);
+        float f = pc[0] == -INFINITY ? 0.0f : exp(pc[0] - mx);
+        tot = fma(pc[1], f, tot);
+        o = fma(((device const float4 *)(pc + 4))[lid], float4(f), o);
+    }
+    out[lid] = O4(o / tot);
 }
 
 // The parts of `attn_split_h` added: head `h` (threadgroup `h`, `hd / 4` threads) is the sum over its `AS_NC` parts of each part's
@@ -448,18 +479,8 @@ kernel void attn_merge_h(
     uint lid [[thread_position_in_threadgroup]]) {
     int hd4 = hd / 4;
     if (int(lid) >= hd4) return;
-    device const float *pp = part + ulong(int(h) * AS_NC) * ulong(hd + 4);
-    float mx = -INFINITY;
-    for (int c = 0; c < AS_NC; c++) mx = max(mx, pp[c * (hd + 4)]);
-    float tot = 0.0f;
-    float4 o = float4(0.0f);
-    for (int c = 0; c < AS_NC; c++) {
-        device const float *pc = pp + c * (hd + 4);
-        float f = pc[0] == -INFINITY ? 0.0f : exp(pc[0] - mx);
-        tot = fma(pc[1], f, tot);
-        o = fma(((device const float4 *)(pc + 4))[lid], float4(f), o);
-    }
-    ((device half4 *)out)[int(h) * hd4 + int(lid)] = half4(o / tot);
+    attn_merge_body(
+        part + ulong(int(h) * AS_NC) * ulong(hd + 4), (device half4 *)(out + ulong(h) * ulong(hd)), AS_NC, hd, lid);
 }
 
 // The attention of the `ntok` tokens of a prefill batch in the same shape (std.gpu.55, ADR 1468): threadgroup g is head
@@ -518,6 +539,81 @@ kernel void attn_tree_tok(
     uint h = uint(int(g) % nh);
     device float4 *o = (device float4 *)(out + ulong(t) * ulong(nh * hd));
     attn_two_body(qkv + ulong(t) * ulong(qstride), kc, vc, o, pos0 + t + 1, nkv, rep, hd, scale_bits, h, lid, sg, lane, sc, red, acc, pos0, masks[t]);
+}
+
+// The attention of a prefill batch past the 2048 positions of `attn_two_tok` (std.gpu.55, ADR 1552): `attn_split_h`'s shape
+// for each token and head, `nc` parts a head. Threadgroup `g` (256 threads) is part `g % nc` of head `g / nc % nh` of token
+// `g / nc / nh`, which is at position `pos0 + g / nc / nh` and sees the positions up to its own; its query at
+// `qkv + t * qstride`, its part at `part + g * (hd + 4)`; `attn_merge_tok` adds the parts. `nc` at least `n / 256` for every
+// token's `n`; with `nc` 16 a token's parts are those of `attn_split_h` at its position.
+kernel void attn_split_tok(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device float *part [[buffer(3)]],
+    constant int &pos0 [[buffer(4)]],
+    constant int &nkv [[buffer(5)]],
+    constant int &rep [[buffer(6)]],
+    constant int &hd [[buffer(7)]],
+    constant int &scale_bits [[buffer(8)]],
+    constant int &nh [[buffer(9)]],
+    constant int &qstride [[buffer(10)]],
+    constant int &nc [[buffer(11)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[256];
+    threadgroup float red[8];
+    threadgroup float4 acc[256];
+    int th = int(g) / nc;
+    int t = th / nh;
+    attn_split_body(
+        qkv + ulong(t) * ulong(qstride), kc, vc, part + ulong(g) * ulong(hd + 4), pos0 + t + 1, nkv, rep, hd, scale_bits, th % nh,
+        int(g) % nc, nc, lid, sg, lane, sc, red, acc);
+}
+
+// `attn_split_tok` for a tree pass (std.gpu.51, ADR 1552): token `t`'s mask of the batch's slots as `attn_tree_tok`'s.
+kernel void attn_split_tree_tok(
+    device const float *qkv [[buffer(0)]],
+    device const ushort *kc [[buffer(1)]],
+    device const ushort *vc [[buffer(2)]],
+    device float *part [[buffer(3)]],
+    device const uint2 *masks [[buffer(4)]],
+    constant int &pos0 [[buffer(5)]],
+    constant int &nkv [[buffer(6)]],
+    constant int &rep [[buffer(7)]],
+    constant int &hd [[buffer(8)]],
+    constant int &scale_bits [[buffer(9)]],
+    constant int &nh [[buffer(10)]],
+    constant int &qstride [[buffer(11)]],
+    constant int &nc [[buffer(12)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sc[256];
+    threadgroup float red[8];
+    threadgroup float4 acc[256];
+    int th = int(g) / nc;
+    int t = th / nh;
+    attn_split_body(
+        qkv + ulong(t) * ulong(qstride), kc, vc, part + ulong(g) * ulong(hd + 4), pos0 + t + 1, nkv, rep, hd, scale_bits, th % nh,
+        int(g) % nc, nc, lid, sg, lane, sc, red, acc, pos0, masks[t]);
+}
+
+// The parts of `attn_split_tok` added (ADR 1552): threadgroup `g` (`hd / 4` threads at most 32) is head `g % nh` of token
+// `g / nh`, its `nc` parts at `part + g * nc * (hd + 4)`, its output, f32 as `attn_two_tok`'s, at `out + g * hd`.
+kernel void attn_merge_tok(
+    device const float *part [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant int &hd [[buffer(2)]],
+    constant int &nc [[buffer(3)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]]) {
+    int hd4 = hd / 4;
+    if (int(lid) >= hd4) return;
+    attn_merge_body(part + ulong(g) * ulong(nc) * ulong(hd + 4), (device float4 *)(out + ulong(g) * ulong(hd)), nc, hd, lid);
 }
 
 // Rows of `rl` halves from `from` to `to` (std.gpu.51, issue 2146): row `tb + k` of `to` takes row `fb + idx[k]` of `from` where

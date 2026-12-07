@@ -1,0 +1,113 @@
+## std.gpu.51, std.gpu.55 (ADR 1552): a prefill batch past the 2048 positions of the one-job attention takes its split shape
+## (`attn_split_tok`, `attn_merge_tok`), and its numbers are those of `Decoder.step` at each position within the float mode's
+## error: a batch crossing position 2048 (16 parts a head), one crossing 4096 (17 parts), and a tree pass past 4096 against its
+## branches run as chains. A one-layer model with half-precision activations and caches of 4224 positions. Prints
+## `gpu token long ok` on every host: where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
+use std.gpu
+use std.gpu.token
+
+fn code(r int, c int) int
+    (r * 7 + c * 3 + r * c) % 16
+
+## The rows of a matrix in MLX's format, groups of 64: weights `q / 64 - 1 / 8` for 4-bit codes `q`.
+fn mlx_part(rows int, cols int, bias bool) token.QPart
+    token.QPart(
+        rows: rows,
+        w: bytes.from_list([
+            (code(i / (cols / 2), 2 * (i % (cols / 2))) + 16 * code(i / (cols / 2), 2 * (i % (cols / 2)) + 1)).to_u8()
+            for i in 0..rows * cols / 2
+        ]),
+        sc: bytes.from_list([
+            if i % 2 == 1 then 0x24.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bi: bytes.from_list([
+            if i % 2 == 1 then 0xB0.to_u8() else 0.to_u8()
+            for i in 0..rows * cols / 64 * 2
+        ]),
+        bias: if bias then [0.0 for _r in 0..rows] else [],
+    )
+
+## The embedded input of position `p`.
+fn xv(p int) List[float]
+    [((p * 7 + i * 13) % 17).to_float() / 8.0 - 1.0 for i in 0..64]
+
+## The largest magnitude of `xs`.
+fn biggest(xs List[float]) float
+    mut big := 0.0
+    for v in xs
+        big = big.max(v.abs())
+    big
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu token long ok")
+        return
+    if not dev.msl_simd()
+        print("gpu token long ok")
+        return
+    cfg := token.TokenCfg(
+        dim: 64,
+        nh: 2,
+        nkv: 1,
+        hd: 32,
+        ffn: 128,
+        layers: 1,
+        vocab: 100,
+        group: 64,
+        maxn: 4224,
+        planes: -1,
+        sfmt: 0,
+        eps: 0.000001,
+        theta: 10000.0,
+        mid: 7.5,
+    )
+    qm := |rows int, cols int, bias bool| token.upload_qmat(dev, cols, [mlx_part(rows, cols, bias)])
+    layer := token.TokenLayer(
+        qkv: qm(128, 64, true)?,
+        o: qm(64, 64, false)?,
+        gu: qm(256, 64, false)?,
+        down: qm(64, 128, false)?,
+        ln1: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+        ln2: token.upload_f32(dev, [1.0 for _i in 0..64])?,
+    )
+    d := token.open_decoder(dev, cfg, [layer], token.upload_f32(dev, [1.0 for _i in 0..64])?, qm(100, 64, false)?)?
+    mut pf := token.open_prefiller(d, 64)?
+    mut filled := 0
+    # a window of 16 tokens at `p0`: the batch's logits and tokens against `step` at each position
+    for p0 in [2040, 4090]
+        # the caches up to `p0` from batches of 64 (below 2048 the one-job attention, then the split one)
+        while filled < p0
+            n := (p0 - filled).min(64)
+            pf.run([xv(filled + k) for k in 0..n], filled, false)?
+            filled += n
+        xs := [xv(p0 + k) for k in 0..16]
+        assert(pf.tree_ok(p0, 16), "a batch past 2048 takes the split attention")
+        pf.run(xs, p0, false)?
+        lb := pf.read_logits()?
+        tb := pf.run(xs, p0, true)?
+        assert(tb.len() == 16, "a token after each")
+        for k in 0..16
+            ts := d.step(xs[k], p0 + k)?
+            ls := d.read_logits()?
+            big := biggest(ls)
+            tol := 0.01 * big + 0.000001
+            assert(ts >= 0 and ts < 100, "step returns a token of the vocabulary")
+            # the batch's token is the step's, or a logit within the float mode's error of its largest
+            assert(
+                tb[k] == ts or ls[tb[k]] >= ls[ts] - tol,
+                "the batch's token at {p0 + k}: {tb[k]} against {ts}",
+            )
+            if k == 15
+                mut worst := 0.0
+                for i in 0..ls.len()
+                    worst = worst.max((lb[i] - ls[i]).abs())
+                assert(worst <= tol, "the batch's logits at {p0 + k}: {worst} of {big}")
+        filled = p0 + 16
+    # std.gpu.51: a tree pass past 4096 chooses the tokens of each branch run as a chain
+    p1 := filled
+    ca := pf.run([xv(1), xv(2), xv(4)], p1, true)?
+    cb := pf.run([xv(1), xv(3)], p1, true)?
+    tt := pf.run_tree([xv(1), xv(2), xv(3), xv(4)], p1, [-1, 0, 0, 1])?
+    assert(tt == [ca[0], ca[1], cb[1], ca[2]], "each branch's tokens: {tt} against {ca} and {cb}")
+    print("gpu token long ok")
