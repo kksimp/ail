@@ -1734,6 +1734,34 @@ fn main()
         print(err.kind)                    # proc.ProcKind.NotFound
 ```
 
+**std.proc.17** — `start_detached(cmd str, args List[str], opts RunOptions)
+int ! ProcError` starts a program that outlives this one and returns its
+process id. The program is found and started as by `start_with`, in `cwd`
+with the environment of `std.proc.13`, but it gets this program's own
+standard input, output and error (no pipes) and every descriptor that stays
+open in children, such as listeners (`std.net.103`) and UDP sockets
+(`std.net.118`). Nothing waits for it or kills it: `std.proc.7` does not
+apply, and it keeps running when this program exits. It runs in a session of
+its own (a process group of its own on Windows), so a terminal's interrupt or
+hang-up meant for this program doesn't reach it, and once it exits the system
+reaps it. Options with `input`, `data` or `timeout_ms` set trap. Failures are
+those of `start` (`std.proc.1`, `std.proc.12`). A program hands its sockets
+to a new version of itself with it: it passes `l.fd()` and `u.fd()` as
+arguments, the new process adopts them (`ListenOptions.fd`), and the old one
+finishes its requests and exits. Needs the `proc` and `io` capabilities.
+*(ADR 1545)*
+
+```ail norun rules=std.proc.17
+use std.env
+use std.net
+use std.proc
+
+fn main() !
+    l := net.listen_with("0.0.0.0:8080", net.listen_options())?
+    pid := proc.start_detached(env.program(), ["--listener-fd", "{l.fd()}"], proc.options())?
+    print("new server: process {pid}")
+```
+
 ## Signals: `std.os`
 
 **std.os.1** — `signals(names List[str]) Channel[str]` returns a channel that
@@ -2022,6 +2050,21 @@ fn main() !
     l := net.listen_with("0.0.0.0:8080", o)?
     print("listening on descriptor {l.fd()}")
     l.close()
+```
+
+**std.net.117** — `udp_with(addr str, opts ListenOptions) Udp ! NetError` is `udp` (`std.net.73`) with the options of `std.net.103`: `reuse_port` true sets `SO_REUSEPORT` before binding, so UDP sockets of any process of the same user can bind the same address and port, each also asking for it (kind `other` on Windows); `fd` 0 or more adopts an inherited UDP socket instead of opening one, and `addr` then only names it in messages (`""` allowed); a descriptor that isn't an IPv4 UDP socket fails with kind `bad_request`, and Windows fails with kind `other`. `backlog` is checked as for `listen_with` and otherwise unused. Effects and policy are those of `udp`. *(ADR 1545)*
+
+**std.net.118** — `u.fd() int` is the UDP socket's descriptor (a socket handle on Windows), or -1 once it is closed. On Linux and macOS it stays open in child processes, including a detached one (`std.proc.17`), so a server's UDP port (QUIC, DNS) moves to a new version of the server with `udp_with` as its listeners do. *(ADR 1545)*
+
+```ail norun rules=std.net.117,std.net.118
+use std.net
+
+fn main() !
+    mut o := net.listen_options()
+    o.reuse_port = true
+    u := net.udp_with("0.0.0.0:4433", o)?
+    print("UDP on descriptor {u.fd()}")
+    u.close()
 ```
 
 **std.net.13** — `connect_tls(host str, port int) Conn ! NetError` connects

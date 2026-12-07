@@ -9,7 +9,7 @@ import SwiftUI
 final class Model: ObservableObject {
     /// The one model: the AppDelegate starts the reader before any window exists.
     static let shared = Model()
-    @Published var title = "AIL"
+    @Published var title = ProcessInfo.processInfo.environment["AIL_APP_NAME"].flatMap { $0.isEmpty ? nil : $0 } ?? "AIL"
     @Published var focus = ""
     @Published var tree: Node = .label("")
     @Published var started = false
@@ -121,6 +121,10 @@ func openFallbackWindow() {
 struct HostApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @StateObject private var model = Model.shared
+
+    init() {
+        AppName.relaunchIfNeeded() // AIL_APP_NAME: run again from a bundle of that name (kksimp/ail#2334)
+    }
 
     var body: some Scene {
         WindowGroup {

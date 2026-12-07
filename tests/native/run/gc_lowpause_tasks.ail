@@ -1,0 +1,52 @@
+# Low-pause collector stress (lane E): tasks hand lists to each other over
+# channels while every thread allocates and collections run. Each consumer
+# overwrites old slots of its own table with what it receives, so pointers
+# move between threads' objects in the middle of a mark. Prints the totals,
+# which are the same in both collector modes.
+
+fn make(seed int) List[str]
+    ["v{seed}", "w{seed % 13}", "x{seed * 2}"]
+
+fn produce(out Channel[List[str]], seed int, n int)
+    for i in 0..n
+        out.send(make(seed * 100000 + i))
+    out.close()
+
+fn consume(inp Channel[List[str]], width int) int
+    mut table := [List[str]() for _ in 0..width]
+    mut k := 0
+    for v in inp
+        table[k % width] = v
+        k += 1
+        # Garbage of its own, so this thread asks for collections too.
+        g := "g{k} {v[0]}"
+        if g.is_empty()
+            k += 0
+    mut bad := 0
+    for t in table
+        if t.len() == 3
+            if not t[0].starts_with("v") or not t[2].starts_with("x")
+                bad += 1
+    bad * 1000000 + k
+
+fn main() !
+    ca := Channel[List[str]](16)
+    cb := Channel[List[str]](16)
+    pa := spawn produce(ca, 1, 60000)
+    pb := spawn produce(cb, 2, 60000)
+    qa := spawn consume(ca, 5000)
+    qb := spawn consume(cb, 7000)
+    mut sums := [0 for _ in 0..8]
+    par for i in 0..8
+        mut keep := [make(i * 10 + j) for j in 0..2000]
+        for r in 0..20000
+            keep[(r * 31) % 2000] = make(r)
+        mut s := 0
+        for v in keep
+            s += v[0].len()
+        sums[i] = s
+    pa.wait()?
+    pb.wait()?
+    print(qa.wait()?)
+    print(qb.wait()?)
+    print(sums)
