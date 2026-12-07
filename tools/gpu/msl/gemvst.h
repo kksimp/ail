@@ -25,6 +25,11 @@ using namespace metal;
 #ifndef ST_NT
 #define ST_NT 4
 #endif
+// ST_ONCE 1: each weight's number (scale times nibble plus bias) made once for the batch, then one multiply-add a token; 0: the
+// step's sums (nibbles by x, then the group's scale and bias) a token
+#ifndef ST_ONCE
+#define ST_ONCE 0
+#endif
 #define S_W (S_LB / 4)
 #if S_LB == 4
 typedef uint st_vec;
@@ -86,6 +91,28 @@ kernel void gemv_st(
                 sv[r] = st_scale(sc[ridx[r] + g], sfmt);
                 bv[r] = st_scale(bi[ridx[r] + g], sfmt);
             }
+#if ST_ONCE
+            // each row's numbers made once for the batch (scale times nibble plus bias; the 16 or 32 columns of a lane's load lie
+            // in one group), then a multiply-add a token
+            float4 wl[S_RPS][S_W], wh[S_RPS][S_W];
+            for (int r = 0; r < S_RPS; r++)
+                for (int k = 0; k < S_W; k++) {
+                    uint wd = ST_WORD(wv[r], k);
+                    wl[r][k] = fma(float4(as_type<uchar4>(wd & 0x0F0F0F0Fu)), sv[r], bv[r]);
+                    wh[r][k] = fma(float4(as_type<uchar4>((wd >> 4) & 0x0F0F0F0Fu)), sv[r], bv[r]);
+                }
+            for (int t = 0; t < ST_NT; t++) {
+                device const float *xt = x + t * cols;
+                for (int k = 0; k < S_W; k++) {
+                    int c = 2 * off + 8 * k;
+                    float4 u0 = *(device const float4 *)(xt + c);
+                    float4 u1 = *(device const float4 *)(xt + c + 4);
+                    float4 lo = float4(u0.x, u0.z, u1.x, u1.z);
+                    float4 hi = float4(u0.y, u0.w, u1.y, u1.w);
+                    for (int r = 0; r < S_RPS; r++) part[t][r] += dot(wl[r][k], lo) + dot(wh[r][k], hi);
+                }
+            }
+#else
             for (int t = 0; t < ST_NT; t++) {
                 device const float *xt = x + t * cols;
                 float d[S_RPS];
@@ -107,6 +134,7 @@ kernel void gemv_st(
                 }
                 for (int r = 0; r < S_RPS; r++) part[t][r] = fma(sv[r], d[r], fma(bv[r], sumx, part[t][r]));
             }
+#endif
         }
     }
     for (int t = 0; t < ST_NT; t++)
