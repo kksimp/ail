@@ -1,0 +1,52 @@
+## std.gpu.59: a run of translated kernels with the shape of the last run is submitted again from a kept command buffer,
+## with this run's argument blocks: new constants, new buffers and new thread counts each give the CPU's numbers. Prints
+## `gpu vk replay ok` on every host: where translated kernels do not run it stops there.
+use std.gpu
+
+fn source() str
+    lines := [
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "kernel void scale(device const float *x [[buffer(0)]], device float *y [[buffer(1)]], constant int &k [[buffer(2)]],",
+        "                  uint i [[thread_position_in_grid]]) \{",
+        "    y[i] = x[i] * float(k) + float(i);",
+        "}",
+        "kernel void addk(device const float *y [[buffer(0)]], device float *z [[buffer(1)]], constant int &k [[buffer(2)]],",
+        "                 uint i [[thread_position_in_grid]]) \{",
+        "    z[i] = y[i] + float(k * 1000);",
+        "}",
+    ]
+    lines.join("\n")
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu vk replay ok")
+        return
+    if not dev.msl()
+        print("gpu vk replay ok")
+        return
+    n := 256
+    src := source()
+    scale := dev.pipeline(src, "scale")?
+    addk := dev.pipeline(src, "addk")?
+    x := dev.buffer(4 * n)?
+    x.write_f32([(i % 7).to_float() for i in 0..n])
+    ys := [dev.buffer(4 * n)?, dev.buffer(4 * n)?]
+    zs := [dev.buffer(4 * n)?, dev.buffer(4 * n)?]
+    mut bad := 0
+    # runs 1 and 2 have one shape (the second is replayed), run 3 swaps the buffers, run 4 has fewer threads (a new shape)
+    for r in 0..5
+        k := r + 2
+        m := if r == 3 then 64 else n
+        y := ys[r % 2]
+        z := zs[r % 2]
+        dev.run_all([
+            gpu.Job(p: scale, bufs: [x, y], consts: [k], n: m),
+            gpu.Job(p: addk, bufs: [y, z], consts: [k], n: m),
+        ])?
+        got := z.read_f32(m)
+        for i in 0..m
+            if got[i] != (i % 7 * k + i + k * 1000).to_float()
+                bad += 1
+    assert(bad == 0, "{bad} numbers differ from the CPU's")
+    print("gpu vk replay ok")
