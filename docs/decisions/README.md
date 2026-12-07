@@ -1314,3 +1314,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1540](1540-lazy-sweep.md) | Native: the allocator sweeps the pages a collection leaves, a few at a time; the next collection, a full heap and `gc.stats()` end it *(delegated)* | Accepted | 2026-12-05 |
 | [1541](1541-low-pause-collector.md) | Native: a low-pause collector (SATB marking in slices, store barrier), chosen automatically for programs that serve; `--gc` and the `ail.pkg` key override it | Accepted | 2026-12-05 |
 | [1544](1544-http2-extended-connect.md) | HTTP/2 extended CONNECT and tunnel streams; `net.wait_readable` (std.net.117, std.net.http2.17-18) *(delegated)* | Accepted | 2026-12-07 |
+| [1545](1545-http2-parallel-handlers.md) | HTTP/2 stream handlers in tasks of their own: `ServeOpts.parallel`, one reader task, requests and replies over channels (std.net.http2.19) *(delegated)* | Accepted | 2026-12-07 |
