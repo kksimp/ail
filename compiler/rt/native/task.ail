@@ -84,6 +84,10 @@ P_SON := 792
 # The logical CPUs of the slow cores as a bit mask (Linux), the QoS class of spare workers (macOS).
 P_SSET := 800
 P_SQOS := 808
+# Workers looking at the queue in `spin_for_work`, and the tasks queued (under `P_LOCK`): a task
+# wakes a sleeping worker only when the queue holds more than the spinners will take.
+P_SPIN := 824
+P_QLEN := 832
 # macOS: each worker's restart stack pointer (workers run on pthreads there).
 P_TOP := 1024
 # A thread parked for the collector publishes its stack pointer here, with
@@ -401,7 +405,10 @@ fn task_start(rec int)
     store64(p + P_TAIL, rec)
     store64(p + P_SEQ, load64(p + P_SEQ) + 1)
     atomic_add(global(TASKS_LIVE), 1)
+    qlen := load64(p + P_QLEN) + 1
+    store64(p + P_QLEN, qlen)
     idle := load64(p + P_IDLE)
+    wake := idle > 0 and qlen > atomic_load(p + P_SPIN)
     live := load64(p + P_LIVE)
     mut fresh := -1
     if idle == 0
@@ -410,7 +417,7 @@ fn task_start(rec int)
         store64(p + P_LIVE, live + 1)
         fresh = live
     unlock(p + P_LOCK)
-    if idle > 0
+    if wake
         futex_wake(p + P_SEQ, 1)
         park_kick(1)
     if fresh >= 0
@@ -523,6 +530,7 @@ fn worker_main(idx int)
         if rec != 0 and running <= limit and (wact > 0 or not is_e)
             next := load64(rec + T_NEXT)
             store64(p + P_HEAD, next)
+            store64(p + P_QLEN, load64(p + P_QLEN) - 1)
             if next == 0
                 store64(p + P_TAIL, 0)
             unlock(p + P_LOCK)
@@ -542,9 +550,10 @@ fn worker_main(idx int)
                 # Regions follow each other in a program that runs them: look for the
                 # next one for a moment before sleeping (conc.par.22). The queue is
                 # looked at again under the lock before the worker sleeps.
+                # A spin that saw a task another worker then took spins again: the worker
+                # sleeps after a spin that saw nothing, or while the cap holds it back.
                 unlock(p + P_LOCK)
-                spun = true
-                spin_for_work(p, idx)
+                spun = not spin_for_work(p, idx) or rec != 0
                 continue
             if is_e
                 es := load64(p + P_ESEQ)
@@ -1306,25 +1315,31 @@ SPIN_CALLER_NS := 100000
 SPIN_NS := 200000
 SPIN_AFTER_NS := 500000
 
-## A worker with nothing to do: if a region ended a moment ago, look at the queue
-## for `SPIN_NS` before sleeping; it is a wait of microseconds in a program that runs
-## regions one after another, and an idle program never gets here soon after a region.
-fn spin_for_work(p int, idx int)
+## A worker with nothing to do: if a region ended a moment ago, or one is still running
+## (the worker ran one of its chunks), look at the queue for `SPIN_NS` before sleeping; it
+## is a wait of microseconds in a program that runs regions one after another, and an idle
+## program never gets here soon after a region. Whether it saw a task queued.
+fn spin_for_work(p int, idx int) bool
     last := load64(p + P_LASTREG)
-    if last == 0
-        return
+    busy := atomic_load(p + P_REGION) > 0
+    if last == 0 and not busy
+        return false
     # The main thread runs chunks too: with a worker to a core, the last one would
     # share a core with a runner, and every spinner makes a runner late.
     if idx + 1 >= load64(p + P_TARGET)
-        return
+        return false
     t0 := time_mono_ns()
-    if t0 - last > SPIN_AFTER_NS
-        return
+    if t0 - last > SPIN_AFTER_NS and not busy
+        return false
     mut i := 0
+    atomic_add(p + P_SPIN, 1)
     while atomic_load(p + P_HEAD) == 0 and atomic_load(global(GC_REQ)) == 0
         i += 1
         if i % 256 == 0 and time_mono_ns() - t0 > SPIN_NS
-            return
+            atomic_add(p + P_SPIN, -1)
+            return false
+    atomic_add(p + P_SPIN, -1)
+    true
 
 ## Wait for every chunk; whether none trapped. The main thread runs chunks itself
 ## first, as a worker of the region; it then looks at the last ones for a moment and

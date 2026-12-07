@@ -88,6 +88,18 @@ fn call(
     elif op == 34
         ys.clear()
         ys.rows_q4_k(w, xt, sx, [], nb, 0, 1)
+    elif op == 44
+        # Four rows: the fused K-quant kernels (`rt.vec_rows4q*`, their AVX2 `a` forms with AIL_VNNI=0); `x` is one plane
+        # (a token's bytes) or three (`a ++ b ++ c`), `sx` one number a group of 16, a super-block's eight of them for Q4_K.
+        ys.clear()
+        ys.rows_q4_k(w, x, sx[0..nb], [], nb, 0, 4)
+    elif op == 45
+        ys.clear()
+        ys.rows_q5_k(w, x, sx[0..nb], [], nb, 0, 4)
+    elif op == 46
+        ys.clear()
+        cx := if x.len() == 256 * nb then sx else []
+        ys.rows_q6_k(w, x, sx, cx, nb, 0, 4)
     elif op == 40
         # type.bytes.38: two query heads of `g` numbers (`sx`) against three keys of `w`, by `rt.vec_dot16hx2`.
         ys.clear()
@@ -226,6 +238,14 @@ fn main()
             r := run(op, noise(nb * strides(op - 32), 3), b"", xt, b"", sx, nb, 0, 1.5, 2.5)
             if r != want()
                 print("changed: rows_q op {op} k {k}: {r}")
+    for op in [44, 45, 46]
+        for planes in [1, 3]
+            nb := 2
+            sx := [0.25 * i.to_float() for i in 0..16 * nb]
+            w := noise(4 * nb * [144, 176, 210][op - 44], 3)
+            r := run(op, w, noise(planes * 256 * nb, 5), b"", b"", sx, nb, 0, 1.5, 2.5)
+            if r != want()
+                print("changed: four rows op {op} planes {planes}: {r}")
     for op in [40, 41]
         for g in [16, 17, 32, 48]
             sx := [0.25 * i.to_float() for i in 0..2 * g]
