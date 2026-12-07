@@ -7,6 +7,7 @@
    requests that took over 5 ms) on standard error.
    Usage: srvlat_client PORT [REQUESTS] [CONNS] */
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE /* INADDR_LOOPBACK on macOS */
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
