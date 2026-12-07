@@ -49,6 +49,10 @@ patches, splines, noise and the XYB colour space.
   the frame's alpha times itself, or the alpha alone, was off by up to 255). The blending info of a multiply frame
   with extra channels carries the clamp bit but no alpha channel; reading neither misparsed such frames (reported as
   a restoration filter on a modular frame or a truncated header), reading both failed the same way.
+  Known gap: frames are composed from 8-bit samples, while libjxl blends the decoded floating-point samples. On
+  lossy frames whose samples go outside 0 to 1, alpha-weighted add and multiply can therefore differ by up to about
+  25 levels (seen on random-noise layers in a sweep). Replace, add and blend matched on 40 random lossy and lossless
+  animations. Closing the gap means composing in floating point.
 - **Extra channels upsampled apart (2026-12-07).** libjxl's extra-channel resampling codes alpha at 1 / (its factor
   / the frame's) of the frame's size, as a modular channel with that shift. It is upsampled from there by its own
   factor with the frame's weights. Within 1 on 3 fixtures and 14 sweep files.
