@@ -45,7 +45,26 @@ fn Lower.shield_arg(mut self, args List[ast.Arg], i int, v Val) int
     if needs_copy(v.ty) or v.ty.is_coll()
         if overlaps_mut(args, i) or not args[i].mutable and self.aliased_place(args[i].value, v.id)
             return copy_value(v)
+        if not args[i].mutable and self.ref_reaches(args, i, [])
+            return copy_value(v)
     v.id
+
+## Whether read-only argument `i` is a place reached through a `ref` (a path no
+## local owns) whose container another argument, or the receiver at `rcv`,
+## passes whole: the callee may write the cell, and the parameter must not see
+## it (own.val.1, own.ref.8, #2160). Two fields of one `ref` stay uncopied.
+fn Lower.ref_reaches(self, args List[ast.Arg], i int, rcv List[str]) bool
+    mine := place_path(args[i].value) else return false
+    if mine.len() < 2 or self.path_ty(args[i].value) != none
+        return false
+    if rcv.len() > 0 and rcv.len() < mine.len() and paths_overlap(mine, rcv)
+        return true
+    for j in 0..args.len()
+        if j != i
+            if theirs := place_path(args[j].value)
+                if theirs.len() < mine.len() and paths_overlap(mine, theirs)
+                    return true
+    false
 
 ## Note that statement `e` is a call whose value nobody uses, when it is a
 ## method call.
@@ -115,4 +134,7 @@ fn Lower.shield_arg_on(mut self, rcv Recv, args List[ast.Arg], i int, v Val) int
             if mine := place_path(args[i].value)
                 if paths_overlap(rcv.path, mine)
                     return copy_value(v)
+    if not args[i].mutable and (needs_copy(v.ty) or v.ty.is_coll())
+        if self.ref_reaches(args, i, rcv.path)
+            return copy_value(v)
     self.shield_arg(args, i, v)
