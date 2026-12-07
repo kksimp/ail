@@ -1317,3 +1317,4 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1545](1545-detached-process-udp-adoption.md) | `proc.start_detached` and UDP adoption (`net.udp_with`, `u.fd()`): binary upgrades that keep their sockets (std.proc.17, std.net.117, std.net.118) *(delegated)* | Accepted | 2026-12-07 |
 | [1544](1544-env-set.md) | `env.set(name, value)` and `env.unset(name)`: a program changes its own environment, so a configuration file can drive `std.log` (std.env.7-8) *(delegated)* | Accepted | 2026-12-07 |
 | [1546](1546-jpeg-xl-decoder.md) | A JPEG XL decoder for `std.image`, written from the format description; modular frames first *(delegated)* | Accepted | 2026-12-07 |
+| [1548](1548-pool-workers-stay-awake.md) | Pool workers stay awake between back-to-back parallel regions: a lost race looks again, a running region counts, a wake only past the spinners, `LOCK_LOOKS` 2048 *(delegated)* | Accepted | 2026-12-07 |
