@@ -57,18 +57,21 @@ every pixel, by channel sums and a hash, with libjxl's decoder on files libjxl w
 grey with alpha, 16-bit, palettes, several groups, a container file, an animation and text with patches. *(ADR 1546)*
 
 **std.jxl.7** — *(experimental)* These give `Unsupported` for now. They are splines, noise, dequant matrices given by
-parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled by a factor other than the frame's, an upsampled XYB modular frame, chroma subsampling with extra channels, an XYB image with the PQ or an unknown transfer, a
-custom opsin matrix on an XYB image, patches on an upsampled frame, patches on integer samples (lossless
+parameters in modes 1 to 5 (DCT parameters, mode 6, and raw tables, mode 7, decode), an extra channel upsampled apart from the colour in a reference frame or with patches, chroma subsampling with extra channels, an XYB image with the PQ or an unknown transfer, a
+custom opsin matrix on an XYB image, patches on integer samples (lossless
 frames and extra channels) with a mode other than replace and add, patches with blend modes other than replace, add and multiply, a
-subsampled extra channel, a restoration filter on a modular frame, blend modes other than
-replace, add and blend, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
+subsampled extra channel, a restoration filter on a modular frame that is not XYB, blend modes 5 and up, and a delta palette entry with a negative index or the self-correcting predictor. *(ADR 1546)*
 
 **std.jxl.8** — *(experimental)* VarDCT frames (18181-1 I, J, K) decode. That covers the LF image and the block layout, quant field,
 sharpness and chroma-from-luma maps (modular), adaptive LF smoothing, the block context map, coefficient orders with
 their permutations, the 27 transforms (DCT from 2x2 to 256x256, identity, the AFV corner transforms), dequantization
 with the default tables, chroma from luma, Gaborish, the edge-preserving filter at 1 to 3 passes, 2x, 4x and 8x upsampling
-(K.2: the default or the header's weights, with extra channels and on modular frames),
-patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. The linear sRGB this
+(K.2: the default or the header's weights, with extra channels and on modular frames; an extra channel upsampled by
+more than the frame is coded that much smaller in the modular image and upsampled by its own factor; patches are
+added before upsampling, in the frame's coded size),
+patches from an XYB modular reference frame, and XYB to RGB through the default opsin matrix. A lossy (XYB)
+modular frame takes Gaborish, the edge-preserving filter (every block with the header's sigma for modular frames),
+upsampling and XYB to RGB as a VarDCT frame does. The linear sRGB this
 gives is converted to the image's colour encoding: its primaries (sRGB, Display P3, Rec.2020 or custom) and white point
 (D65, DCI, E or custom) through XYZ with a Bradford adaptation from D65, then its transfer (sRGB, linear, BT.709,
 DCI gamma 2.6, the header's gamma, or HLG). For HLG the linear light, 1.0 being 255 nits, is scaled by
@@ -77,7 +80,7 @@ luminance of the image's primaries and `g = 1.2 * 1.111^log2(target / 1000)`; a 
 `g > 1`, else `F`, as libjxl's decoder gives it. A progressive frame's HF passes each add their coefficients shifted left by the
 pass's shift. An LF frame (level 1 to 3, decoded at 1/8, 1/64 or 1/512 of the size, VarDCT or modular) is not shown;
 its XYB samples, B taken relative to Y, are the LF of the next frame that names it, whose LF groups then carry no LF
-coefficients. Custom dequant matrices in mode 6 give per channel distance bands (the first times 64) weighted as the
+coefficients and which skips adaptive LF smoothing. Custom dequant matrices in mode 6 give per channel distance bands (the first times 64) weighted as the
 default DCT tables are. Extra channels (alpha)
 decode as modular images beside the XYB planes. A grey image gives the green channel. Samples are rounded to the
 image's bit depth; the tests require every sample within 1 of libjxl's decoder, since float rounding differs.
@@ -94,7 +97,10 @@ Rebuilding the original JPEG file from the `jbrd` box is not provided. *(ADR 154
 
 **std.jxl.9** — *(experimental)* `decode_animation(data bytes) Animation ! JxlError` gives every shown frame composed on
 the canvas (`width` x `height`). A frame with a crop or a blend mode is drawn over the reference frame its `source`
-names (transparent black if none was saved), a frame that is not last and has no duration, or saves to a slot other
+names (transparent black if none was saved) with its blend mode: replace, add, alpha blend, alpha-weighted add
+(each colour sample plus the frame's times the frame's alpha, the canvas alpha kept) or multiply (each sample times the
+frame's), in samples from 0 to 1 rounded to 8 bits. The blending info of a multiply frame with extra channels has a
+clamp flag and no alpha channel. A frame that is not last and has no duration, or saves to a slot other
 than 0, is saved for later frames, and a frame is shown when it is last or has a duration. `delay_ms` is
 `duration * 1000 * tps_denominator / tps_numerator`; `loops` is the header's `num_loops` (0 forever). A still image is
 one frame. *(ADR 1546)*
