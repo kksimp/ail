@@ -379,6 +379,20 @@ fn main()
     print("{p == q} {p.title} {p.k}") # false t 12
 ```
 
+**mem.layout.5** — [definitional] A `Map` or `Set` that has never held an entry takes no entry array or index of its
+own: both are one shared block that is never written, and its first insert gives it its own. Nothing a program observes
+changes except its memory use and run time. *(ADR 1478)*
+
+```ail rules=mem.layout.5
+fn main()
+    mut seen := Set[str]()
+    mut ages := Map[str, int]()
+    print("{seen.len()} {ages.contains("ann")}")   # 0 false
+    seen.add("ann")
+    ages["ann"] = 31
+    print("{seen} {ages}")                          # {"ann"} {"ann": 31}
+```
+
 **mem.gc.9** — A program can trade memory for collections. `AIL_GC_GOAL_MB` is the least
 number of megabytes allocated between two collections, and `AIL_GC_GROWTH` is the growth
 in percent of the live bytes (the bytes allowed between collections are the live bytes
@@ -400,6 +414,50 @@ fn main()
         keep.push(i)
     gc.tune(0, 0)                             # back to the adaptive goal
     print(keep.len())                         # 1000
+```
+
+**mem.layout.6** — [definitional] A struct field whose type is a struct of one to eight fields, each a number, a text
+or a `ref`, is kept in its parent's slots, not as a separate value. Nothing a program observes changes: a field read is
+a value that is copied when stored, writes through `mut` places reach only that parent, and copies, `==`, ordering,
+text, map keys and patterns see the same fields. *(ADR 1481)*
+
+```ail rules=mem.layout.6
+struct Pos
+    line int
+    col int
+
+struct Token
+    text str
+    at Pos
+
+fn main()
+    mut t := Token(text: "x", at: Pos(line: 3, col: 4))
+    u := t
+    p := t.at
+    t.at.line = 9
+    t.at = Pos(line: t.at.line, col: 1)
+    print("{t.at.line} {t.at.col} {u.at.line} {p.col}")   # 9 1 3 4
+    print(t == u)                                        # false
+```
+
+**mem.layout.7** — [definitional] A struct keeps a `List[T]` field's length, capacity and elements in its own slots,
+not in a separate list object. Nothing a program observes changes: a field read is a list that is copied when stored,
+and pushes, `mut` arguments, copies, `==`, ordering, text and map keys see the same list. *(ADR 1482)*
+
+```ail rules=mem.layout.7
+struct Node
+    id int
+    kids List[int]
+
+fn main()
+    mut a := Node(id: 1, kids: [])
+    a.kids.push(2)
+    b := a
+    a.kids.push(3)
+    ks := a.kids
+    a.kids = []
+    print("{a.kids} {b.kids} {ks}")   # [] [2] [2, 3]
+    print(a == Node(id: 1, kids: []))  # true
 ```
 
 **mem.gc.10** — [definitional] The registers a thread publishes when it parks are the
