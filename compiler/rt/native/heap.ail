@@ -566,6 +566,12 @@ fn alloc_slow(n int, kind int, zero int) int
         b := tb_mid(n, kind, zero)
         if b != 0
             return b
+    # While a low-pause mark runs, a thread's black cache serves (gc_inc.ail).
+    if hs(H_MARKING) != 0 and (n + 23) / 16 * 16 <= MID_MAX and hs(26) == 0
+        b := gc_inc_alloc(n, kind, zero, 0)
+        if b != 0
+            gc_inc_pay()
+            return b
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     mut p := 0
@@ -594,6 +600,11 @@ fn alloc_slow_leaf(n int) int
         if hs(H_MARKING) != 0
             gc_inc_black(p, 1)
         return p
+    if hs(H_MARKING) != 0
+        b := gc_inc_alloc(n, KIND_STR, 0, LEAF)
+        if b != 0
+            gc_inc_pay()
+            return b
     lock(global(ALLOC_LOCK))
     atomic_store(global(ALLOC_OWNER), thread_id())
     p := if hs(H_MARKING) != 0 then alloc_locked_in(
@@ -768,7 +779,8 @@ fn tb_fast(n int, kind int, zero int) int
 ## With AIL_GC_VERIFY they stay empty (`alloc_slow` never fills them), so
 ## every allocation takes the counted, locked path.
 fn tb_init()
-    t := sys_mmap((MAXW + 1) * TB_SIZE)
+    # The second half: the black caches of a low-pause mark (`gc_inc_alloc`).
+    t := sys_mmap(2 * (MAXW + 1) * TB_SIZE)
     if t < 0
         fail(1, 0, 0)
     hset(H_TBLK, t)
@@ -908,15 +920,28 @@ fn tb_flush()
         return
     t := hs(H_TBLK)
     for k in 0..MAXW + 1
-        for c in 1..56
-            s := t + k * TB_SIZE + 8 * c
-            mut b := load64(s + 8 * H_BUMP)
+        tb_flush_slot(t + k * TB_SIZE)
+    # The black caches of a low-pause mark (`gc_inc_alloc`): only those a
+    # thread filled since the last flush, which their word 0 says.
+    for k in MAXW + 1..2 * (MAXW + 1)
+        s := t + k * TB_SIZE
+        if load64(s) != 0
+            store64(s, 0)
+            tb_flush_slot(s)
+
+## `tb_flush` for the cache at `s`. Only words that hold something are
+## written: a stop reads every cache, most of them unused.
+fn tb_flush_slot(t int)
+    for c in 1..56
+        s := t + 8 * c
+        mut b := load64(s + 8 * H_BUMP)
+        if b != 0
             e := load64(s + 8 * H_BEND)
-            if b != 0
-                csz := class_size(c)
-                while b < e
-                    store64(b, 0)
-                    b += csz
-            store64(s + 8 * H_HEADS, 0)
+            csz := class_size(c)
+            while b < e
+                store64(b, 0)
+                b += csz
             store64(s + 8 * H_BUMP, 0)
             store64(s + 8 * H_BEND, 0)
+        if load64(s + 8 * H_HEADS) != 0
+            store64(s + 8 * H_HEADS, 0)
