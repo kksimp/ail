@@ -93,7 +93,8 @@ and any edit rebuilds the whole program.
 (a name, four tags, sixteen numbers) and replaces an old one, timed one request at a time;
 twins in C (malloc/free) and Rust. `python3 -I tools/perfbench/latency/run.py [--runs N]
 [--threads N]` checks the outputs agree and gives the median over runs of p50, p99, p99.9 and the
-worst request, the collector's worst pause (`gc.stats()`, mem.gc.8) and peak RSS. Baseline, same
+worst request, the collector's worst pause over the whole run (setup included: `max_pause_us`
+has no reset), its total pause inside the timed loop (`gc.stats()`, mem.gc.8) and peak RSS. Baseline, same
 host and commit, AIL_THREADS=1, 2,000,000 requests, 5 runs:
 
 | lang | p50 us | p99 us | p99.9 us | max us | gc max pause us | MB |
@@ -104,6 +105,66 @@ host and commit, AIL_THREADS=1, 2,000,000 requests, 5 runs:
 
 The typical request is twice as fast as C (bump allocation), but each of the three
 stop-the-world collections stops every request for about 0.2 s, and the heap is 4x C's.
+
+`latency/srvlat` is the same work behind a local TCP socket: `srvlat.ail` listens with `std.net`
+(so an automatic build picks the low-pause collector, ADR 1541), one task per connection keeps its
+share of the 200,000 sessions, and `srvlat_client.c` sends `--requests` 8-byte requests over
+`--conns` connections and times each round trip; `srvlat.c` is the C twin. `--gc auto,default,low-pause`
+builds AIL in each collector mode (`auto` is a plain `ail build`; a CLI without `--gc` runs `auto`
+only). The "over 5 ms" column counts requests slower than 5 ms. Cloud Linux host (4 cores), lazy
+sweep (ADR 1540) and slice 0 of ADR 1541, before the incremental mark, median of 3 runs:
+
+| run | lang | p50 us | p99 us | p99.9 us | max us | over 5 ms | gc max pause us | MB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| reqlat, 1 thread | AIL | 0.28 | 2.2 | 30.6 | 95,914 | | 95,827 | 437 |
+| reqlat, 1 thread | C | 0.66 | 1.3 | 11.8 | 1,678 | | | 104 |
+| reqlat, 4 threads | AIL | 0.28 | 2.2 | 34.1 | 33,053 | | 32,937 | 434 |
+| srvlat, 1 conn, 1M requests | AIL | 40.0 | 81.8 | 136.3 | 115,900 | 37 | 103,117 | 403 |
+| srvlat, 1 conn, 1M requests | C | 35.0 | 70.4 | 123.5 | 152,283 | 2 | | 73 |
+| srvlat, 4 conns, 4 threads | AIL | 6.9 | 114.1 | 314.5 | 77,644 | 30 | 53,347 | 787 |
+| srvlat, 4 conns, 4 threads | C | 5.0 | 40.1 | 66.7 | 44,393 | 4 | | 73 |
+
+On this host the loopback itself stalls a request for up to ~150 ms now and then (C's worst), so
+the worst request alone does not separate the collector from the host there; the requests over
+5 ms and the collector's worst pause do. Measure the pauses on the Mac and the Linux machines.
+
+With the low-pause collector (ADR 1541, main b19c27bd plus #2432), same host, median of 3 runs,
+`--gc auto,default,low-pause`. `auto` is a plain build: reqlat is a batch program and keeps the
+default collector, srvlat listens and gets the low-pause one.
+
+| run | build | p50 us | p99 us | max us | over 5 ms | gc max pause us | MB | s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| reqlat, 1 thread | auto (default) | 0.33 | 3.0 | 99,427 | | 99,375 | 437 | 2.07 |
+| reqlat, 1 thread | low-pause | 0.32 | 9.4 | 3,002 | | 118 | 426 | 2.36 |
+| reqlat, 1 thread | C | 0.91 | 1.7 | 2,324 | | | 104 | 2.43 |
+| reqlat, 4 threads | auto (default) | 0.34 | 2.8 | 37,406 | | 37,318 | 434 | 1.95 |
+| reqlat, 4 threads | low-pause | 0.37 | 6.0 | 2,201 | | 215 | 416 | 2.66 |
+| srvlat, 1 conn | auto (low-pause) | 40.4 | 191.2 | 134,750 | 6 | 163 | 405 | 48.0 |
+| srvlat, 1 conn | default | 42.0 | 106.2 | 136,867 | 42 | 108,832 | 403 | 48.9 |
+| srvlat, 1 conn | C | 39.3 | 90.4 | 136,050 | 14 | | 73 | 42.9 |
+| srvlat, 4 conns, 4 threads | auto (low-pause) | 39.8 | 241.3 | 197,511 | 54 | 351 | 389 | 13.3 |
+| srvlat, 4 conns, 4 threads | default | 24.3 | 140.1 | 86,492 | 78 | 47,791 | 526 | 11.1 |
+| srvlat, 4 conns, 4 threads | C | 6.6 | 47.0 | 59,416 | 4 | | 73 | 3.8 |
+
+The worst pause falls from 37-109 ms to 0.1-0.4 ms, and reqlat's worst request is C's (2-3 ms).
+The cost is throughput: reqlat takes 14% longer on one thread and 36% longer on four, against
+the 2-5% the proposal estimated. srvlat with four connections is 3.5x C's time in either mode
+and has many requests over 5 ms even without pauses: that gap is not the collector.
+
+With `--gc auto,low-pause` the harness also builds `reqlat` with the collector a program that listens
+gets on its own (mem.gc.11, ADRs 1540 and 1541). Main 438bb226, same host, AIL_THREADS=1, 5 runs:
+
+| lang | p50 us | p99 us | p99.9 us | max us | gc max pause us | MB | s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| AIL | 0.36 | 2.6 | 34.9 | 88,982 | 88,935 | 437 | 1.93 |
+| AIL low-pause | 0.37 | 7.7 | 35.0 | 1,373 | 108 | 426 | 2.15 |
+| C | 0.89 | 1.6 | 13.2 | 2,244 | | 104 | 2.34 |
+| Rust | 0.88 | 1.6 | 13.1 | 1,256 | | 110 | 2.23 |
+
+The low-pause collector marks while the program runs: its worst pause is about 0.1 ms and its
+worst request below C's, for a slower p99 (every allocation takes the slow path while a mark
+runs) and about 11% more time. With AIL_THREADS=4 the worst request is 0.9-1.6 ms against
+29-36 ms. Batch programs keep the default collector, unchanged.
 
 ## Peak memory (`mem.py`)
 

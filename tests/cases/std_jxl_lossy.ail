@@ -1,0 +1,60 @@
+## std.jxl.8: lossy (VarDCT, and XYB modular for mod_*) JPEG XL. Each file in tests/data/jxl/lossy/ was written
+## by libjxl (tools/jxl/lossy_fixtures.py, modular_lossy_fixtures.py) beside NAME.ref.jxl, libjxl's own decode of it stored losslessly.
+## Every sample must be within 1 of libjxl's (float rounding differs); the reference is never this code's output.
+
+fn compare(name str)
+    data := fs.read_bytes("tests/data/jxl/lossy/{name}.jxl") else b""
+    want := fs.read_bytes("tests/data/jxl/lossy/{name}.ref.jxl") else b""
+    a := jxl.decode_animation(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    b := jxl.decode_animation(want) else err
+        print("{name} reference: {err.kind.name()}: {err.why}")
+        return
+    if a.frames.len() != b.frames.len() or a.width != b.width or a.height != b.height
+        print("{name}: {a.width}x{a.height} {a.frames.len()} frames, want {b.width}x{b.height} {b.frames.len()}")
+        return
+    mut worst := 0
+    for k, fr in a.frames.enumerate()
+        p := fr.img.pixels
+        q := b.frames[k].img.pixels
+        mut i := 0
+        while i < p.len()
+            worst = worst.max((p[i].to_int() - q[i].to_int()).abs())
+            i += 1
+    verdict := if worst <= 1 then "within 1" else "off by {worst}"
+    print("{name} {a.width}x{a.height} frames {a.frames.len()}: {verdict}")
+
+fn main()
+    for name in [
+        "d1_e7",
+        "d3_e3",
+        "d6_e7",
+        "d1_e9",
+        "smooth",
+        "alpha",
+        "grey",
+        "deep16",
+        "ups2",
+        "groups",
+        "patches",
+        "patches_alpha",
+        "mod_photo",
+        "mod_text",
+        "mod_alpha",
+        "mod_gab",
+        "mod_epf",
+        "mod_epf3",
+        "mod_ups",
+        "mod_ups_alpha",
+        "anim",
+        "p3",
+        "rec2020",
+        "bt709",
+        "p3lin16",
+    ]
+        compare(name)
+    info := jxl.info(fs.read_bytes("tests/data/jxl/lossy/alpha.jxl") else b"") else err
+        print("info: {err.why}")
+        return
+    print("alpha info: {info.width}x{info.height} lossy {info.lossy} alpha {info.alpha}")

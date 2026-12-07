@@ -75,7 +75,8 @@ rm -f "$out"/gate_*.log "$out"/gate_*.rc "$out"/gate_*.name "$out/times.unsorted
 prebuilt=""
 if [ -n "${GATE_PREBUILT_COMPILER:-}" ]; then
   [ -x "$GATE_PREBUILT_COMPILER" ] || { echo "RED GATE_PREBUILT_COMPILER=$GATE_PREBUILT_COMPILER isn't an executable"; exit 1; }
-  cp "$GATE_PREBUILT_COMPILER" "$out/native-compiler" && echo 0 >"$out/gate_selfhost1.rc" && prebuilt=1
+  # chmod: the fan-out cache is on a shared mount that keeps no mode bits, so a plain copy was not executable (2026-12-07).
+  cp "$GATE_PREBUILT_COMPILER" "$out/native-compiler" && chmod +x "$out/native-compiler" && echo 0 >"$out/gate_selfhost1.rc" && prebuilt=1
 fi
 pids=""
 tag() { printf '%s' "$1" | tr '@/' '__'; } # a suite name as a file name: `cases@1/4` is `cases_1_4`
@@ -107,7 +108,9 @@ pool() { # pool WIDTH SUITE...
     # After the first suite ends: the fixed width, or the dynamic one. A hold stops NEW starts only; no job is ever killed.
     if [ "$started_one" = 1 ]; then
       if [ "$dynamic" = 1 ] && [ "$width" -gt 1 ]; then
-        if gate_hold; then limit=$n; hold_ticks=$((hold_ticks+1)); else limit=$(gate_width "$width"); fi
+        # A hold keeps the running jobs' count, but never below one: with nothing running, a hold of 0 would start
+        # nothing again and spin (gate-width.sh: one worker always runs; a livelock seen 2026-12-07 at load 8).
+        if gate_hold; then limit=$n; [ "$limit" -lt 1 ] && limit=1; hold_ticks=$((hold_ticks+1)); else limit=$(gate_width "$width"); fi
       else limit=$width; fi
       [ "$n" -gt "$maxw" ] && maxw=$n
     fi
@@ -116,7 +119,9 @@ pool() { # pool WIDTH SUITE...
       case "$1" in nativex*) if [ -n "$sel" ] && [ -f "$out/gate_selfhost1.name" ] && [ ! -f "$out/gate_selfhost1.rc" ]; then break; fi ;; esac
       start "$1"; shift; n=$((n+1))
     done
-    [ -z "$pids" ] || sleep 1
+    # Sleep on every tick that still waits (running jobs, or a nativex shard waiting for selfhost1): a tick that only
+    # polls would spin a core.
+    [ -z "$pids" ] && [ $# -eq 0 ] || sleep 1
   done
   wait
 }

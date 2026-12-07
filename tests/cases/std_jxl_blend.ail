@@ -1,0 +1,28 @@
+## std.jxl.9: animation frames drawn with the alpha-weighted add and multiply blend modes, lossless and lossy.
+## Each file in tests/data/jxl/blend/ was written by libjxl (tools/jxl/blend_fixtures.py) beside NAME.K.ref.jxl,
+## libjxl's decode of frame K; every sample must be within 1.
+
+fn compare(name str)
+    data := fs.read_bytes("tests/data/jxl/blend/{name}.jxl") else b""
+    a := jxl.decode_animation(data) else err
+        print("{name}: {err.kind.name()}: {err.why}")
+        return
+    for k, fr in a.frames.enumerate()
+        want := fs.read_bytes("tests/data/jxl/blend/{name}.{k}.ref.jxl") else b""
+        b := jxl.decode(want) else err
+            print("{name}#{k} reference: {err.kind.name()}: {err.why}")
+            return
+        if fr.img.width != b.width or fr.img.height != b.height
+            print("{name}#{k}: {fr.img.width}x{fr.img.height}, want {b.width}x{b.height}")
+            continue
+        mut worst := 0
+        mut i := 0
+        while i < b.pixels.len()
+            worst = worst.max((fr.img.pixels[i].to_int() - b.pixels[i].to_int()).abs())
+            i += 1
+        verdict := if worst <= 1 then "within 1" else "off by {worst}"
+        print("{name}#{k} {b.width}x{b.height}: {verdict}")
+
+fn main()
+    for name in ["muladd_ll", "muladd_lossy", "mul_ll", "mul_lossy"]
+        compare(name)

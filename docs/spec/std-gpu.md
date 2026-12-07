@@ -825,16 +825,23 @@ too. `quant.gemm_f_pipeline_shape(dev, bt, br, bk, halfw, halfx)` and `gemm_f_jo
 rows and steps of `bk` columns: 64 x 32 as `gemm_f_pipeline`, or 32 x 128 (`cols` a multiple of 128) for 8 or 16 tokens; any
 other shape traps. `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
 batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
-unpacked once for the batch, with no threadgroup memory. The sums are in the GPU's order, within
+unpacked once for the batch, with no threadgroup memory. `quant.gemv_st_pipeline(dev, ntok, lb, rps, nsg, ks, mode)` and
+`gemv_st_job(p, w, sc, bi, x, bias, out, res, rows, cols, sfmt, hasb, has_res, rps, nsg, ks, ostride, obase, offs)` are the same
+product for groups of 64 in the stream form of the decode step's product (`lb` bytes a lane, `rps` rows a SIMD group, `nsg` SIMD
+groups a threadgroup, `ks` of them splitting a row), plus `res` at the output's index where `has_res`; `mode` bit 1 makes each
+weight once for the batch, bit 2 unrolls the small loops. The sums are in the GPU's order, within
 `1e-5` of the sum of the terms' magnitudes of the exact product (`1e-3` with `halfw`). In the float modes (`planes` 0 or -1, the
-group a multiple of 32) a `Prefiller` runs its products this way: `gemv_t` for batches of 1 or 2 tokens, a tile of 8 (32 x 128
+group a multiple of 32) a `Prefiller` runs its products this way: with groups of 64, `gemv_st` for batches of 1 to 4 tokens
+(shape 4, 2, 8, 1; mode 2 at 4 tokens, else 1; the residual of `o` and `down` added in the product), else `gemv_t` for batches
+of 1 or 2 tokens, a tile of 8 (32 x 128
 where the columns allow) for batches of up to 8, of 16 up to 16, else 32, the weights in half precision with half-precision
 activations; a batch of up to 8 tokens takes the decode step's larger command buffers, the last waited by spinning (std.gpu.50); the head of a batch in slices of rows into the logits' buffer. With
 half-precision activations, positions below 2048 and `hd / 4` at most 32 and dividing 512, its attention is one job, a
 threadgroup of 512 for each token and head (`attn_two_tok`, the shape of std.gpu.50's `STEP_ATTN2`). The chosen tokens are those
 of `Decoder.step` within the float mode's error. tests/cases/std_gpu_gemmf.ail checks the product for every tile, both weight
 precisions, both shapes, `gemv_t`, partial tiles and slices at offsets; tests/cases/std_gpu_token.ail runs a batch in both
-float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps.
+float modes, and `tools/gpu/layer/layer.ail decoder-bench` compares a batch of 32 with 32 steps and batches of 2, 4 and 8
+with steps.
 `quant.gemm_k_pipeline(dev, fmt, bt, halfw)` and `quant.gemm_k_job(p, w, x, bias, out, rows, cols, ntok, hasb, bt, ostride,
 obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks (`fmt` 4 Q4_K, 6 Q6_K, `cols` a multiple of
 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
@@ -891,6 +898,18 @@ fn main() ! gpu.GpuError
     print(cache.take(34).i8(2))          # 127: 1.0 over the scale 1 / 127
 ```
 
+**std.gpu.62** — *(experimental)* Model options of the Prefiller. `TokenCfg` gains `act` (0 SwiGLU, 1 GeGLU with GELU in
+its tanh form), `att_scale` (0 for `1 / sqrt(hd)`), `att_cap` (scores become `cap * tanh(s / cap)`), `swa` (the window: a
+token at position `p` attends `p - swa + 1 .. p`) and `freqs_swa` (the window layers' rotation frequencies); `TokenLayer` gains
+`qn` and `kn` (the RMSNorm of each query and key head after the qkv product, before RoPE: `hd` weights shared by
+the heads, or `nh * hd` and `nkv * hd` for one norm over all of them), `post1` and `post2` (the RMSNorm of the attention's and
+of the feed-forward's output before each is added to the residual) and `swa`. The query width `nh * hd` may differ from `dim`.
+All default to none. `Decoder.plain()` is whether a model has none of them and `nh * hd` is `dim`. A model that is not runs in the float modes
+with K-quant matrices only: `Decoder.step` then runs its own plan (the products with `f32` inputs, the q and k norms before
+RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the options' scores, the post norms, GeGLU),
+and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
+The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
@@ -898,7 +917,9 @@ fn main() ! gpu.GpuError
 It fails with a `GpuError` of this rule where there is no driver or no device; off macOS, `gpu.open()` opens it where a CUDA
 driver finds a device, and the Vulkan device otherwise; `AIL_GPU=cuda` or `AIL_GPU=vulkan` picks the host. The device gives the same `buffer`, `upload`, `run` and `run_all` as the other hosts; its
 buffers are page-locked host memory mapped into the device, and its jobs run in order, each seeing what the ones before it
-wrote. Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
+wrote. A `run_all` of translated kernels (std.gpu.61) with the same kernels, threads and argument sizes as the run before
+it is replayed as one CUDA graph captured from that shape (`AIL_CUDA_GRAPH=0` turns this off); the results are the same.
+Its kernels are the SPIR-V ones of the Vulkan host (std.gpu.22), translated by `std.gpu.ptx` (`ptx.from_spirv(words)`)
 into PTX that the driver compiles, so `u4i8_pipeline`, `quant_pipeline` and `decode_pipeline` serve both, with the CPU's integer
 sums and binary64 bits; `force_soft_f64` does nothing there, since every NVIDIA device has binary64. `dev.cuda()` is true for
 this host, and `dev.spirv()` (`p.spirv()` for a pipeline) is true for Vulkan and CUDA, the hosts that take SPIR-V kernels and
@@ -925,8 +946,12 @@ a host-visible staging buffer (at most 64 MiB a copy) before the call returns, a
 after it; `Buffer.put_range`, `Buffer.take` and the `read_*` and `write_*` methods of such a buffer go through a
 staging copy too. `dev.buffer(size)` stays host-visible: device memory the host maps where that heap is at least
 1 GiB, else host memory, and the small mapped window of device memory (256 MiB on a discrete GPU without Resizable
-BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. `dev.force_local()`
-makes any Vulkan device keep uploads in device memory, for testing; on Metal it does nothing. *(ADR 1495)*
+BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
+device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
+the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
+argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. `dev.force_local()` makes any
+Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
+nothing. *(ADR 1495)*
 
 ```ail rules=std.gpu.59 norun
 use std.gpu

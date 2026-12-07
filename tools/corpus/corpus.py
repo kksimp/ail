@@ -107,7 +107,9 @@ def check_program(p, problems):
     if not NAME_RE.match(p.name):
         red("the name must be lower snake case, 2 to 40 characters")
     want = {p.name + e for e in (".ail", ".py", ".out")}
-    have = set(os.listdir(p.dir))
+    # `ail test` keeps its copy of a file under test beside it as .ail-test-* while it runs (tools/ailtest, ADR 1059);
+    # the gate runs the corpus tests and this check at once, so those copies are not part of the program.
+    have = {f for f in os.listdir(p.dir) if not f.startswith(".ail-test-")}
     for f in sorted(want - have):
         red(f"{f} is missing")
     for f in sorted(have - want):
