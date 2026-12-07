@@ -3302,6 +3302,23 @@ fn VdTab.dct(mut self, n int) int
 # The inverse DCT of `rows` x `cols` coefficients (row-major); `tin` reads them
 # transposed (cols x rows stored), `tout` writes the samples transposed.
 fn idct2(tab VdTab, d List[float], rows int, cols int, tin bool, tout bool) List[float]
+    mut out := zerosf(rows * cols)
+    idct2_to(tab, d, rows, cols, tin, tout, mut out, 0, if tout then rows else cols)
+    out
+
+# idct2 added into `dst`, whose rows are `stride` apart, from `off`: the block's pixel
+# (r, c) goes to dst[off + r * stride + c].
+fn idct2_to(
+    tab VdTab,
+    d List[float],
+    rows int,
+    cols int,
+    tin bool,
+    tout bool,
+    mut dst List[float],
+    off int,
+    stride int,
+)
     br := tab.basis[floor_log2(rows)]
     bc := tab.basis[floor_log2(cols)]
     n := rows * cols
@@ -3330,22 +3347,20 @@ fn idct2(tab VdTab, d List[float], rows int, cols int, tin bool, tout bool) List
         if nonzero
             live.push(ky)
         ky += 1
-    mut out := zerosf(n)
-    ystep := if tout then 1 else cols
-    xstep := if tout then rows else 1
+    ystep := if tout then 1 else stride
+    xstep := if tout then stride else 1
     for k in live
         trow := k * cols
         mut y := 0
         while y < rows
             b := br[y * rows + k]
-            mut at := y * ystep
+            mut at := off + y * ystep
             mut x := 0
             while x < cols
-                out[at] = out[at] + b * tmp[trow + x]
+                dst[at] = dst[at] + b * tmp[trow + x]
                 at += xstep
                 x += 1
             y += 1
-    out
 
 fn sub_block(d List[float], y0 int, x0 int, sy int, sx int, h int, w int, dc float) List[float]
     mut blk := List[float]()
@@ -3579,15 +3594,24 @@ fn gab_rows(a List[float], w int, h int, y0 int, y1 int) List[float]
         ym := mirror(y - 1, h) * w
         yp := mirror(y + 1, h) * w
         yc := y * w
-        # The first and last columns mirror; the rest read their neighbours directly.
+        # The first and last columns mirror. The rest slide along the row: `v` are the
+        # sums of the samples above and below, `c` the row's own, each read once.
         o.push(gab_at(a, ym, yc, yp, 0, mirror(-1, w), mirror(1, w), w1, w2) / norm)
-        mut x := 1
-        while x < w - 1
-            s := a[yc + x]
-                + w1 * (a[ym + x] + a[yp + x] + a[yc + x - 1] + a[yc + x + 1])
-                + w2 * (a[ym + x - 1] + a[ym + x + 1] + a[yp + x - 1] + a[yp + x + 1])
-            o.push(s / norm)
-            x += 1
+        if w > 2
+            mut vm := a[ym] + a[yp]
+            mut v0 := a[ym + 1] + a[yp + 1]
+            mut cl := a[yc]
+            mut c0 := a[yc + 1]
+            mut x := 1
+            while x < w - 1
+                vp := a[ym + x + 1] + a[yp + x + 1]
+                cr := a[yc + x + 1]
+                o.push((c0 + w1 * (v0 + cl + cr) + w2 * (vm + vp)) / norm)
+                vm = v0
+                v0 = vp
+                cl = c0
+                c0 = cr
+                x += 1
         if w > 1
             o.push(gab_at(a, ym, yc, yp, w - 1, w - 2, mirror(w, w), w1, w2) / norm)
         y += 1
@@ -3691,8 +3715,10 @@ fn epf_cross(
     kmin float,
     bw int,
 ) List[List[float]]
-    nband := cdiv(h, 16)
-    bands := [epf_band(pad, w, h, pw, centre, ss, inv, kmin, bw, k * 16) par for k in 0..nband]
+    # Bands of 32 rows on tall images (less of each band is overlap), else 16.
+    bh := if h >= 512 then 32 else 16
+    nband := cdiv(h, bh)
+    bands := [epf_band(pad, w, h, pw, centre, ss, inv, kmin, bw, k * bh, bh) par for k in 0..nband]
     mut out := List[List[float]]()
     for c in 0..3
         mut o := List[float]()
@@ -3713,8 +3739,9 @@ fn epf_band(
     kmin float,
     bw int,
     y0 int,
+    bh int,
 ) List[List[float]]
-    y1 := (y0 + 16).min(h)
+    y1 := (y0 + bh).min(h)
     p0 := pad[0]
     p1 := pad[1]
     p2 := pad[2]
@@ -3739,12 +3766,14 @@ fn epf_band(
     o2.reserve(n)
     mut y := y0
     while y < y1
+        irow := (y >> 3) * bw
+        yedge := (y & 7) == 0 or (y & 7) == 7
         mut x := 0
         while x < w
             at := (y + 3) * pw + x + 3
-            s := inv[(y / 8) * bw + x / 8]
+            s := inv[irow + (x >> 3)]
             if s >= kmin
-                border := x % 8 == 0 or x % 8 == 7 or y % 8 == 0 or y % 8 == 7
+                border := yedge or (x & 7) == 0 or (x & 7) == 7
                 k := 1.65 * s * ss * (if border then 2.0 / 3.0 else 1.0)
                 l := at - base
                 mut su := dv[l - pw]
@@ -5311,24 +5340,20 @@ fn recon_band(
                         d[0] = v.lf[c][byc * v.cbw[c] + bxc]
                     else
                         set_llf(mut d, tab, v.lf[c], v.cbw[c], bxc, byc, cx, cy, cols)
-                    pix := if kind
-                        != 0 then inverse_small(tab, kind, st - 14, d) else if cy > cx then idct2(tab, d, rows, cols, false, true) else idct2(
-                            tab,
-                            d,
-                            rows,
-                            cols,
-                            cx == cy,
-                            false,
-                        )
-                    pcols := cx * 8
-                    mut yy := 0
-                    while yy < cy * 8
-                        mut xx := 0
-                        row := ((byc - (r0 >> v.vs[c])) * 8 + yy) * pws[c] + bxc * 8
-                        while xx < pcols
-                            out[c][row + xx] = pix[yy * pcols + xx]
-                            xx += 1
-                        yy += 1
+                    at0 := (byc - (r0 >> v.vs[c])) * 8 * pws[c] + bxc * 8
+                    if kind == 0
+                        # Straight into the band, which starts at zero.
+                        idct2_to(tab, d, rows, cols, cx == cy, cy > cx, mut out[c], at0, pws[c])
+                    else
+                        pix := inverse_small(tab, kind, st - 14, d)
+                        mut yy := 0
+                        while yy < 8
+                            mut xx := 0
+                            row := at0 + yy * pws[c]
+                            while xx < 8
+                                out[c][row + xx] = pix[yy * 8 + xx]
+                                xx += 1
+                            yy += 1
                     c += 1
             bx += 1
         by += 1
