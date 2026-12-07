@@ -18,7 +18,9 @@ run_one() { # name, extra args, env
   pid=$!
   ( sleep "$limit"; kill -9 "$pid" 2>/dev/null ) & w=$!
   wait "$pid" 2>/dev/null; rc=$?
-  kill "$w" 2>/dev/null; wait "$w" 2>/dev/null
+  # SIGKILL: a watcher killed by SIGTERM before it has reset the traps it forked with
+  # runs the EXIT trap and removes $tmp under the running script.
+  kill -9 "$w" 2>/dev/null; wait "$w" 2>/dev/null
   return $rc
 }
 for threads in default 2; do

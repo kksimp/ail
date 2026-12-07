@@ -51,7 +51,9 @@ run_one() { # exe stem
   local w=$!
   wait "$pid" 2>/dev/null
   rc=$?
-  kill "$w" 2>/dev/null
+  # SIGKILL: a watcher killed by SIGTERM before it has reset the traps it forked with
+  # runs the EXIT trap and removes $tmp under the running script.
+  kill -9 "$w" 2>/dev/null
   wait "$w" 2>/dev/null
   rm -rf "$tmp/scratch"
 }
