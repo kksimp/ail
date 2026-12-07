@@ -139,7 +139,10 @@ indexed, Huffman-coded strings, dynamic table size updates up to 4096) and
 keeps the table for the next block of the same connection. `Field` has `name
 str` and `value str`. A bad index, integer, string or Huffman code (padding
 over 7 bits, or the EOS symbol) fails with kind `Protocol`, whose message
-starts `HPACK: `. *(ADR 1285)*
+starts `HPACK: `. So does a block whose fields decode to more than 65536 bytes,
+counting each field's name and value and 32 more (RFC 7541 4.1): the
+SETTINGS_MAX_HEADER_LIST_SIZE the server announces, without which a small
+block of indexed fields could name megabytes. *(ADR 1285)*
 
 **std.net.http2.11** — `encode(fields List[Field]) bytes` is the header block
 of `fields` in order: a field equal to a static table entry is that entry's

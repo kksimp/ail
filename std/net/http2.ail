@@ -256,11 +256,19 @@ pub fn Hpack.decode(mut self, block bytes) List[Field] ! H2Error
     self.blk = block
     self.pos = 0
     mut out := List[Field]()
+    # What the fields take decoded (RFC 7541 4.1), bounded as the server
+    # announces in SETTINGS_MAX_HEADER_LIST_SIZE: indexed fields cost a
+    # byte each, so without a bound a small block names megabytes.
+    mut listed := 0
     while self.pos < block.len()
         c := block[self.pos].to_int()
         if c >= 128
             sel := self.int_in(7)?
-            out.push(self.entry(sel)?)
+            f := self.entry(sel)?
+            listed += f.name.byte_len() + f.value.byte_len() + 32
+            if listed > HEAD_MAX
+                return bad_block("the header list decodes to over {HEAD_MAX} bytes")
+            out.push(f)
         elif c.bit_and(224) == 32
             sz := self.int_in(5)?
             if sz > 4096
@@ -275,6 +283,9 @@ pub fn Hpack.decode(mut self, block bytes) List[Field] ! H2Error
             f := Field(name: name, value: value)
             if indexed
                 self.add(f)
+            listed += f.name.byte_len() + f.value.byte_len() + 32
+            if listed > HEAD_MAX
+                return bad_block("the header list decodes to over {HEAD_MAX} bytes")
             out.push(f)
     self.blk = b""
     out
@@ -793,7 +804,10 @@ fn request_of(st StreamState, peer str) net.Request
     mut method := ""
     mut target := ""
     mut authority := ""
-    mut headers := Map[str, str]()
+    # Repeated fields are gathered, then joined once: joining as they come
+    # copies the value so far for every repeat.
+    mut parts := Map[str, List[str]]()
+    mut order := List[str]()
     for f in st.fields
         if f.name == ":method"
             method = f.value
@@ -802,11 +816,15 @@ fn request_of(st StreamState, peer str) net.Request
         elif f.name == ":authority"
             authority = f.value
         elif not f.name.starts_with(":")
-            sep := if f.name == "cookie" then "; " else ", "
-            if prior := headers.get(f.name)
-                headers[f.name] = "{prior}{sep}{f.value}"
-            else
-                headers[f.name] = f.value
+            if not parts.contains(f.name)
+                order.push(f.name)
+                parts[f.name] = List[str]()
+            mut got := parts[f.name]
+            got.push(f.value)
+            parts[f.name] = got
+    mut headers := Map[str, str]()
+    for name in order
+        headers[name] = parts[name].join(if name == "cookie" then "; " else ", ")
     if authority != "" and not headers.contains("host")
         headers["host"] = authority
     mut query := Map[str, str]()
