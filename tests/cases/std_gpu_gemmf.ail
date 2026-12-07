@@ -1,6 +1,6 @@
 ## std.gpu.55: the float batched product of prefill (`quant.gemm_f_pipeline`, `quant.gemm_f_job`) against the product of the
 ## dequantised weights computed here, for tiles of 8, 32 and 64 tokens, batches that do not fill a tile, rows that do not fill one,
-## groups of 32 and 64, a bias, the small-batch product of 1 to 8 tokens, the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
+## groups of 32 and 64, a bias, the small-batch products of 1 to 8 tokens (`gemv_t`, and `gemv_st` with a residual), the weights' tile in f32 and in half precision (a looser bound: a weight rounded to half
 ## is within 2^-11 of itself), and slices of rows and tokens bound at offsets (`offs`). Prints `gpu gemmf ok` on every host:
 ## where the MSL kernels with SIMD-group operations don't run (std.gpu.61) it stops there.
 use std.gpu
@@ -174,6 +174,43 @@ fn main() ! gpu.GpuError
             for i in 0..n8 * rows
                 ok := (gt[i] - want[i]).abs() <= 0.00001 * mag[i] + 0.000001
                 assert(ok, "std.gpu.55: shape {shape} small batch rps {rps} element {i}")
+        # std.gpu.55: the stream form for a small batch (`gemv_st`, groups of 64), the first 1 to 8 tokens, each kernel form
+        # (`mode` bit 1 weights once, bit 2 loops unrolled), two shapes (one splitting rows over SIMD groups), with a residual
+        if group == 64
+            res := dev.buffer(4 * n8 * rows)?
+            res.write_f32([(i % 5).to_float() for i in 0..n8 * rows])
+            for mode in 0..4
+                for sh in [[4, 2, 8, 1], [8, 4, 4, 2]]
+                    ps := quant.gemv_st_pipeline(dev, n8, sh[0], sh[1], sh[2], sh[3], mode)?
+                    dev.run_all([quant.gemv_st_job(
+                        ps,
+                        w,
+                        sc,
+                        bi,
+                        x,
+                        bias,
+                        out,
+                        res,
+                        rows,
+                        cols,
+                        0,
+                        true,
+                        true,
+                        sh[1],
+                        sh[2],
+                        sh[3],
+                        rows,
+                        0,
+                        [],
+                    )])?
+                    gq := out.read_f32(n8 * rows)
+                    for i in 0..n8 * rows
+                        wr := want[i] + (i % 5).to_float()
+                        ok := (gq[i] - wr).abs() <= 0.00001 * (mag[i] + 4.0) + 0.000001
+                        assert(
+                            ok,
+                            "std.gpu.55: shape {shape} stream form {sh} mode {mode} element {i}: {gq[i]}, want {wr}",
+                        )
         # rows from 32 and tokens from 1, bound at offsets: rows 32 .. 32 + 16 of token 1 onwards
         if rows >= 48 and ntok >= 2
             p := quant.gemm_f_pipeline(dev, 8, false, false)?
