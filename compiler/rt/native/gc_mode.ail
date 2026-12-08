@@ -24,14 +24,39 @@
 
 # Words of the heap state block (281-291 are the parallel marker's and the
 # sweeps', heap.ail; ADR 1541).
-## 0 the default collector, 1 low-pause; set once at start-up.
+## 0 the default collector, 1 low-pause; set once at start-up. 2: a build that
+## chose low-pause because it can listen (mem.gc.11) runs the default
+## collector until its first listening socket, then switches to 1
+## (`gc_server_listening`; kksimp/ail#2485). Its compiled code has the barriers
+## either way; they cost a test of `H_MARKING` while no mark runs.
 H_GCMODE := 292
 ## 1 while a mark runs in slices; the barrier reads only this word.
 H_MARKING := 293
 
 ## Whether this build uses the low-pause collector.
 fn gc_lowpause() bool
-    hs(H_GCMODE) != 0
+    hs(H_GCMODE) == 1
+
+## A socket starts listening (`net_sys_listen`, `nlo_listen`): a build that
+## chose the low-pause collector for this (`H_GCMODE` 2) switches to it now, so
+## a command-line program whose server is one of several modes keeps the
+## default collector's throughput on its other runs. No mark runs in the
+## default mode, so the switch happens between collections; the paced sweep
+## starts from here (gc_inc.ail).
+fn gc_server_listening()
+    if hs(H_GCMODE) != 2
+        return
+    multi := load64(global(MULTI)) != 0
+    if multi
+        lock(global(ALLOC_LOCK))
+        atomic_store(global(ALLOC_OWNER), thread_id())
+    if hs(H_GCMODE) == 2
+        hset(H_GCMODE, 1)
+        hset(H_IPACE, hs(H_ALLOCD) + GI_PACE)
+        hset(H_FASTLIM, gc_inc_fastlim())
+    if multi
+        atomic_store(global(ALLOC_OWNER), 0)
+        unlock(global(ALLOC_LOCK))
 
 ## The barrier's slow path: `old`, the word a store is about to overwrite, is
 ## kept alive for the mark that is running. Words that are not heap pointers

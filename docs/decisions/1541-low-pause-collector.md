@@ -380,3 +380,20 @@ added code runs behind `H_GCMODE` or `H_MARKING`.
   20 ms slice.
 - **New global slots for the mode and the flag:** unsafe until a seed that
   knows them is pinned (an older seed puts the program's global 0 there).
+
+## Amendment 2026-12-08: the automatic choice starts at the first listen (kksimp/ail#2485)
+
+Decided by: AI (delegated, ADR 0076).
+
+A program that only can listen paid for the low-pause collector on every run. ail-llm has a `serve --http` command, so
+its CPU decode ran with the incremental marker: about 4.5% slower than `--gc default` on the M2 at bb65a7ec (13% when
+this ADR landed). Whether a run listens is known only at run time, so a build that the listener roots make low-pause
+(no `--gc`, no `gc` key) now starts with `H_GCMODE` 2: the default collector, with the barriers compiled in. The
+first `listen` (`net_sys_listen`, `nlo_listen`) switches it to 1 under the allocation lock. No mark runs in the
+default mode, so the switch falls between collections; the paced sweep starts from there. `--gc low-pause` and the
+`gc` key still start low-pause at `init`.
+
+Rejected: deciding by reachability at compile time. The listen call is reachable in such a program; only its
+arguments decide. Rejected for now: a build note when low-pause is picked; with the switch, the choice no longer
+costs a run that does not serve. What is left is the barrier's test of `H_MARKING` on pointer stores; the loops that
+motivated this store floats and bytes, which have no barrier.

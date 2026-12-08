@@ -31,15 +31,18 @@ pub fn gc_lowpause_module(m Module) bool
 fn Lower.gc_mode_pick(mut self, r ast.Program)
     if not self.gc_wants_lowpause()
         return
-    self.gc_lower_rt_more(r, ["rt.gc_lowpause_start", "rt.gc_wb", "rt.gc_wb_range"])
+    # Chosen because the program can listen, not by `--gc` or the `gc` key: the default collector until a socket
+    # listens (`rt.gc_lowpause_auto`, gc_mode.ail `gc_server_listening`; kksimp/ail#2485).
+    start := if self.gc_forced_lowpause() then "rt.gc_lowpause_start" else "rt.gc_lowpause_auto"
+    self.gc_lower_rt_more(r, [start, "rt.gc_wb", "rt.gc_wb_range"])
     self.gc_barriers_on(r)
     for k in 0..self.funcs.len()
         if self.funcs[k].name == "rt.init"
             for b in 0..self.funcs[k].blocks.len()
                 if self.funcs[k].blocks[b].term.kind == "return"
-                    mut start := inst(-1, "call", [])
-                    start.name = "rt.gc_lowpause_start"
-                    self.funcs[k].blocks[b].insts.push(start)
+                    mut call_start := inst(-1, "call", [])
+                    call_start.name = start
+                    self.funcs[k].blocks[b].insts.push(call_start)
     self.tk.notes.push(GC_LOWPAUSE_NOTE)
 
 ## The runtime's barriers test `rt.store_wb_on` (store_wb.ail), lowered as
@@ -59,6 +62,10 @@ fn Lower.gc_barriers_on(mut self, r ast.Program)
             on.name = "rt.store_wb_on"
             self.funcs[at] = on
             return
+
+## Low-pause from the first instruction: `--gc low-pause`, the `gc` key, or the stress runs' test hook.
+fn Lower.gc_forced_lowpause(self) bool
+    (env.get("AIL_GC_BARRIERS") else "") == "always" or self.sigs.contains("rt.gc_pick_low_pause")
 
 ## The override first (`--gc`, the `gc` key), else whether the program listens.
 fn Lower.gc_wants_lowpause(self) bool
