@@ -39,3 +39,16 @@ and exact ~11.1 -> ~13.6. Context switches went from ~59,000 to ~44,000 for 128 
 - **Letting the last worker of a pool with as many workers as cores spin too.** No gain. It shares a core with a runner.
 - **Removing the allocations inside chunks.** That is the caller's code (ail-llm) and the heap's slow path, so it is separate
   work. The longer `lock` look covers the wait meanwhile.
+
+## Amendment (2026-12-07, kksimp/ail#2370)
+
+Two changes after #2417 landed, measured on the same 4-core host with the default collector:
+
+- A look that saw a task keeps the worker in `P_SPIN` until it holds `P_LOCK`. Before, it left `P_SPIN` as soon as it saw
+  the task, so a runner queued in the moment before it took the lock woke a sleeper (often the last worker, which shares a
+  core with a runner and then preempted the main thread in `futex_wake`). Context switches fell by about 35%.
+- `SPIN_NS` 200 us -> 2 ms. With the wakes above gone, workers ran out of look time while a region's chunks ended unevenly
+  (a 4-core host runs a decode region in about 0.5 ms). Decode was 8 to 12% faster; the look still runs only while a region
+  runs or within 500 us of the end of one, so an idle program still sleeps at once.
+
+Same tokens, bit for bit. The first rejected alternative above held before the wake fix and no longer does.
