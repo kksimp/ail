@@ -910,6 +910,14 @@ RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the
 and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
 
+**std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
+attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
+`TokenLayer.pre1` and `pre2` (default true) say whether the RMSNorm `ln1` comes before the attention and `ln2` before the
+feed-forward: where false that product reads the residual itself and the norm's buffer is not read (models that norm only
+after). A model with any of them is not `plain()` and runs as std.gpu.62's do, in `Decoder.step` and `Prefiller.run`; the
+scaled add is one job (`add_scale_f32`). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
+double-precision reference and the batch's tokens against the steps'. *(ADR pending)*
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,

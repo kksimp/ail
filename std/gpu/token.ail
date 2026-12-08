@@ -44,6 +44,9 @@ pub struct TokenCfg
     pub swa int = 0
     ## The rotation frequencies of the window layers; empty for those of the others.
     pub freqs_swa List[float] = []
+    ## The attention's and the feed-forward's outputs times this (after their post norms) before each is added to the
+    ## residual; 1 for none (std.gpu.63).
+    pub res_scale float = 1.0
 
 ## Rows of a matrix as the model file holds them: `rows` rows of packed 4-bit weights (`cols / 2` bytes each) with the
 ## scale and bias of each group (`rows * cols / group` two-byte numbers each), and the bias of the output (empty for none).
@@ -376,6 +379,10 @@ pub struct TokenLayer
     pub post2 List[float] = []
     ## and whether the layer attends through the window `TokenCfg.swa` with the frequencies `TokenCfg.freqs_swa`.
     pub swa bool = false
+    ## Whether the RMSNorm `ln1` comes before the attention and `ln2` before the feed-forward; false: that product reads
+    ## the residual itself and the norm's buffer is not read (std.gpu.63).
+    pub pre1 bool = true
+    pub pre2 bool = true
 
 ## The buffers a packing writes: the digit planes (one buffer for the three, or the first only), the scale of each group,
 ## the sum of its inputs and the correction of one digit.
@@ -535,6 +542,7 @@ fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
         and c.att_cap == 0.0
         and c.swa == 0
         and c.freqs_swa.is_empty()
+        and c.res_scale == 1.0
     ok = ok and c.nh * c.hd == c.dim
     for l in layers
         ok = ok
@@ -543,6 +551,8 @@ fn plain_of(c TokenCfg, layers List[TokenLayer]) bool
             and l.post1.is_empty()
             and l.post2.is_empty()
             and not l.swa
+            and l.pre1
+            and l.pre2
     ok
 
 ## The option kernels and buffers of a model with options (std.gpu.62); every matrix is a K-quant one, so the products
@@ -563,7 +573,7 @@ fn open_opt(dev gpu.Device, c TokenCfg, layers List[TokenLayer], head QMat) OptD
     assert(kq, "std.gpu.62: a model with options has K-quant matrices (std.gpu.53)")
     lib := dev.library(OPTS_MSL)?
     mut ps := List[gpu.Pipeline]()
-    for e in ["head_rms_tok_f32", "geglu_tok_f32", "attn_scores_opt_tok_f32"]
+    for e in ["head_rms_tok_f32", "geglu_tok_f32", "attn_scores_opt_tok_f32", "add_scale_f32"]
         ps.push(lib.pipeline(dev, e)?)
     mut lo := List[LayerOpts]()
     for l in layers
@@ -645,8 +655,9 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
         lo := o.lo[li]
         kc := self.kcs[li]
         vc := self.vcs[li]
-        jobs.push(self.o32.rms(self.x, l.ln1, o.h, c.dim, eps, 1))
-        jobs.extend(self.kjobs(l.qkv, o.h, self.qkv, self.qkv, false))
+        if l.pre1
+            jobs.push(self.o32.rms(self.x, l.ln1, o.h, c.dim, eps, 1))
+        jobs.extend(self.kjobs(l.qkv, if l.pre1 then o.h else self.x, self.qkv, self.qkv, false))
         for which in 0..2
             ws := if which == 0 then l.qn else l.kn
             if not ws.is_empty()
@@ -708,24 +719,37 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
         ))
         for k in 1..rest.len()
             jobs.push(rest[k])
-        if l.post1.is_empty()
+        if l.post1.is_empty() and c.res_scale == 1.0
             jobs.extend(self.kjobs(l.o, o.att, self.x2, self.x, true))
         else
             jobs.extend(self.kjobs(l.o, o.att, o.t1, o.t1, false))
-            jobs.push(self.o32.rms(o.t1, lo.post1, o.t2, c.dim, eps, 1))
-            jobs.push(self.o32.add(self.x, o.t2, self.x2, c.dim))
-        jobs.push(self.o32.rms(self.x2, l.ln2, o.h, c.dim, eps, 1))
-        jobs.extend(self.kjobs(l.gu, o.h, self.gu, self.gu, false))
+            if not l.post1.is_empty()
+                jobs.push(self.o32.rms(o.t1, lo.post1, o.t2, c.dim, eps, 1))
+            jobs.push(self.add_res(
+                self.x,
+                if l.post1.is_empty() then o.t1 else o.t2,
+                self.x2,
+                c.dim,
+            ))
+        if l.pre2
+            jobs.push(self.o32.rms(self.x2, l.ln2, o.h, c.dim, eps, 1))
+        jobs.extend(self.kjobs(l.gu, if l.pre2 then o.h else self.x2, self.gu, self.gu, false))
         if c.act == 1
             jobs.push(gpu.Job(p: o.ps[1], bufs: [self.gu, o.a], consts: [c.ffn], n: c.ffn))
         else
             jobs.push(o.pf.swiglu(self.gu, o.a, c.ffn, 1))
-        if l.post2.is_empty()
+        if l.post2.is_empty() and c.res_scale == 1.0
             jobs.extend(self.kjobs(l.down, o.a, self.x, self.x2, true))
         else
             jobs.extend(self.kjobs(l.down, o.a, o.t1, o.t1, false))
-            jobs.push(self.o32.rms(o.t1, lo.post2, o.t2, c.dim, eps, 1))
-            jobs.push(self.o32.add(self.x2, o.t2, self.x, c.dim))
+            if not l.post2.is_empty()
+                jobs.push(self.o32.rms(o.t1, lo.post2, o.t2, c.dim, eps, 1))
+            jobs.push(self.add_res(
+                self.x2,
+                if l.post2.is_empty() then o.t1 else o.t2,
+                self.x,
+                c.dim,
+            ))
         if li % BIG_CHUNK_LAYERS == BIG_CHUNK_LAYERS - 1 and li < c.layers - 1
             chunks.push(jobs)
             jobs = List[gpu.Job]()
@@ -734,6 +758,18 @@ fn Decoder.opt_jobs(self, pos int) List[List[gpu.Job]]
     jobs.push(self.o32.argmax(self.logits, self.tok, c.vocab))
     chunks.push(jobs)
     chunks
+
+## `out = x + y` of `n` numbers, or `x + res_scale * y` where the model scales its residual branches (std.gpu.63).
+fn Decoder.add_res(self, x gpu.Buffer, y gpu.Buffer, out gpu.Buffer, n int) gpu.Job
+    rs := self.cfg.res_scale
+    if rs == 1.0
+        return self.o32.add(x, y, out, n)
+    gpu.Job(
+        p: self.opt[0].ps[3],
+        bufs: [x, y, out],
+        consts: [n, decode.f32_bits(rs.to_f32())],
+        n: n,
+    )
 
 ## Whether any matrix of the model is in a K-quant format (std.gpu.53).
 fn uses_kquant(layers List[TokenLayer], head QMat) bool
@@ -1540,7 +1576,8 @@ pub struct Prefiller
     cs2 gpu.Buffer
     sn2 gpu.Buffer
     opts List[LayerOpts]
-    ## `head_rms_tok_f32`, `geglu_tok_f32` and `attn_scores_opt_tok_f32`, compiled at open for a model with options.
+    ## `head_rms_tok_f32`, `geglu_tok_f32`, `attn_scores_opt_tok_f32` and `add_scale_f32`, compiled at open for a model with
+    ## options.
     opt_ps List[gpu.Pipeline]
 
 ## A layer's option buffers on the device (std.gpu.62); an absent one is a buffer of one number that is never read.
@@ -1563,6 +1600,13 @@ fn layer_opts(dev gpu.Device, l TokenLayer) LayerOpts ! gpu.GpuError
 fn opt_buf(dev gpu.Device, xs List[float]) gpu.Buffer ! gpu.GpuError
     upload_f32(dev, if xs.is_empty() then [0.0] else xs)
 
+## `Decoder.add_res` over a batch (std.gpu.63).
+fn Prefiller.add_res(self, x gpu.Buffer, y gpu.Buffer, out gpu.Buffer, n int) gpu.Job
+    rs := self.dec.cfg.res_scale
+    if rs == 1.0
+        return self.dec.o32.add(x, y, out, n)
+    gpu.Job(p: self.opt_ps[3], bufs: [x, y, out], consts: [n, decode.f32_bits(rs.to_f32())], n: n)
+
 ## Makes the buffers of a `Prefiller` for `d`, for batches of up to `nmax` tokens (at most 64).
 pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
     c := d.cfg
@@ -1582,7 +1626,7 @@ pub fn open_prefiller(d Decoder, nmax int) Prefiller ! gpu.GpuError
         for l in d.layers
             opts.push(layer_opts(dev, l)?)
         lib := dev.library(OPTS_MSL)?
-        for e in ["head_rms_tok_f32", "geglu_tok_f32", "attn_scores_opt_tok_f32"]
+        for e in ["head_rms_tok_f32", "geglu_tok_f32", "attn_scores_opt_tok_f32", "add_scale_f32"]
             opt_ps.push(lib.pipeline(dev, e)?)
     # The integer sums of the biggest product of a batch: rows * groups * lanes, over the stacked gate and up, and the head
     # (one token at a time, `planes` lanes).
@@ -2532,9 +2576,10 @@ fn Prefiller.pass(
         l := d.layers[li]
         kc := d.kcs[li]
         vc := d.vcs[li]
-        jobs.push(self.pf.rms(xb, l.ln1, self.h, c.dim, eps_bits, 1, 0, ntok))
-        names = tagged(names, jobs.len(), "rms+pack")
-        jobs.extend(self.apply(l.qkv, self.h, c.dim, self.qkv, ntok, 0)?)
+        if l.pre1
+            jobs.push(self.pf.rms(xb, l.ln1, self.h, c.dim, eps_bits, 1, 0, ntok))
+            names = tagged(names, jobs.len(), "rms+pack")
+        jobs.extend(self.apply(l.qkv, if l.pre1 then self.h else xb, c.dim, self.qkv, ntok, 0)?)
         names = tagged(names, jobs.len(), "product qkv")
         if has_opts
             jobs.extend(self.qk_norm_jobs(l, self.opts[li], ntok))
@@ -2556,7 +2601,8 @@ fn Prefiller.pass(
         else
             jobs.extend(self.attn_jobs(kc, vc, pos0, ntok, tree)?)
         names = tagged(names, jobs.len(), "attn")
-        if self.st_ok(l.o, ntok) and l.post1.is_empty()
+        rs1 := c.res_scale == 1.0
+        if self.st_ok(l.o, ntok) and l.post1.is_empty() and rs1
             # issue 2144: the residual added in the product (one dispatch fewer)
             jobs.extend(self.st_res(l.o, self.att, self.x2, xb, ntok)?)
             names = tagged(names, jobs.len(), "pack+product o")
@@ -2575,12 +2621,13 @@ fn Prefiller.pass(
                     0,
                     ntok,
                 ))
-                jobs.push(d.o32.add(xb, self.h, self.x2, ntok * c.dim))
+                jobs.push(self.add_res(xb, self.h, self.x2, ntok * c.dim))
             else
-                jobs.push(d.o32.add(xb, self.ov, self.x2, ntok * c.dim))
-        jobs.push(self.pf.rms(self.x2, l.ln2, self.h2, c.dim, eps_bits, 1, 0, ntok))
-        names = tagged(names, jobs.len(), "add+rms+pack")
-        jobs.extend(self.apply(l.gu, self.h2, c.dim, self.gu, ntok, 0)?)
+                jobs.push(self.add_res(xb, self.ov, self.x2, ntok * c.dim))
+        if l.pre2
+            jobs.push(self.pf.rms(self.x2, l.ln2, self.h2, c.dim, eps_bits, 1, 0, ntok))
+            names = tagged(names, jobs.len(), "add+rms+pack")
+        jobs.extend(self.apply(l.gu, if l.pre2 then self.h2 else self.x2, c.dim, self.gu, ntok, 0)?)
         names = tagged(names, jobs.len(), "product gu")
         if c.act == 1
             jobs.push(gpu.Job(
@@ -2593,7 +2640,7 @@ fn Prefiller.pass(
             jobs.push(self.pf.swiglu(self.gu, self.a, c.ffn, ntok))
         names = tagged(names, jobs.len(), "swiglu+pack")
         # The layer's output goes back to `x`, the next layer's input.
-        if self.st_ok(l.down, ntok) and l.post2.is_empty()
+        if self.st_ok(l.down, ntok) and l.post2.is_empty() and rs1
             jobs.extend(self.st_res(l.down, self.a, self.x, self.x2, ntok)?)
             names = tagged(names, jobs.len(), "product down")
         else
@@ -2610,9 +2657,9 @@ fn Prefiller.pass(
                     0,
                     ntok,
                 ))
-                jobs.push(d.o32.add(self.x2, self.h2, self.x, ntok * c.dim))
+                jobs.push(self.add_res(self.x2, self.h2, self.x, ntok * c.dim))
             else
-                jobs.push(d.o32.add(self.x2, self.dn, self.x, ntok * c.dim))
+                jobs.push(self.add_res(self.x2, self.dn, self.x, ntok * c.dim))
             names = tagged(names, jobs.len(), "add")
         xb = self.x
         if li % per == per - 1
@@ -2689,4 +2736,4 @@ fn Prefiller.pass(
     [self.ctoks[t].read_i32(1)[0] for t in first..ntok]
 
 # The kernels of the model options (std.gpu.62), compiled only for a model that has them.
-OPTS_MSL := "#include <metal_stdlib>\nusing namespace metal;\n\n// The RMSNorm, in place, of `heads` vectors of `width` numbers of each token's row of `stride` numbers, the first at `base`:\n// one threadgroup of 64 a (token, vector), the weights `w` the vector's.\nkernel void head_rms_tok_f32(\n    device float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    constant int &stride [[buffer(2)]],\n    constant int &base [[buffer(3)]],\n    constant int &width [[buffer(4)]],\n    constant int &heads [[buffer(5)]],\n    constant int &eps_bits [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    int t = int(gid) / heads;\n    int h = int(gid) % heads;\n    device float *v = x + t * stride + base + h * width;\n    float s = 0.0f;\n    for (int j = int(lid); j < width; j += 64) s = s + v[j] * v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float ss = 0.0f;\n        for (int l = 0; l < 64; l++) ss = ss + part[l];\n        part[0] = 1.0f / sqrt(ss / float(width) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < width; j += 64) v[j] = v[j] * k * w[j];\n}\n\n// GeGLU of a batch from the stacked gate and up product: GELU in its tanh form of the gate times the up. One thread a\n// (token, number).\nkernel void geglu_tok_f32(\n    device const float *gu [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    uint i [[thread_position_in_grid]])\n\{\n    int t = int(i) / n;\n    int k = int(i) % n;\n    float g = gu[t * 2 * n + k];\n    float y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    out[i] = y * gu[t * 2 * n + n + k];\n}\n\n// The scores of `attn_scores_tok_f32` (std.gpu.32) with the options: times `scale`, then `cap * tanh(s / cap)` where `cap`\n// is not 0, and with a window `win` (not 0) a position more than `win - 1` before the token's scores -1e30 (its weight is\n// then 0). Threadgroups of 64, one per (token, head, block of 4 positions).\nkernel void attn_scores_opt_tok_f32(\n    device const float *q [[buffer(0)]],\n    device const ushort *kc [[buffer(1)]],\n    device float *sc [[buffer(2)]],\n    constant int &pos0 [[buffer(3)]],\n    constant int &nkv [[buffer(4)]],\n    constant int &rep [[buffer(5)]],\n    constant int &hd [[buffer(6)]],\n    constant int &maxn [[buffer(7)]],\n    constant int &scale_bits [[buffer(8)]],\n    constant int &nh [[buffer(9)]],\n    constant int &qstride [[buffer(10)]],\n    constant int &cap_bits [[buffer(11)]],\n    constant int &win [[buffer(12)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float tp[64];\n    int bm = (maxn + 3) / 4;\n    int th = int(gid) / bm;\n    int blk = int(gid) % bm;\n    int tok = th / nh;\n    int h = th % nh;\n    int n = pos0 + tok + 1;\n    int t = blk * 4 + int(lid) / 16;\n    int l = int(lid) % 16;\n    int kvh = h / rep;\n    float acc = 0.0f;\n    if (t < n) \{\n        device const ushort *kp = kc + (t * nkv + kvh) * hd;\n        device const float *qh = q + tok * qstride + h * hd;\n        for (int j = l; j < hd; j += 16) acc = acc + qh[j] * float(as_type<half>(kp[j]));\n    }\n    tp[lid] = acc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (l == 0 && t < n) \{\n        float r = 0.0f;\n        for (int k = 0; k < 16; k++) r = r + tp[lid + k];\n        float s = r * as_type<float>(scale_bits);\n        float cap = as_type<float>(cap_bits);\n        if (cap > 0.0f) s = cap * precise::tanh(s / cap);\n        if (win > 0 && t < n - win) s = -1.0e30f;\n        sc[th * (maxn + hd * ((maxn + 15) / 16)) + t] = s;\n    }\n}\n"
+OPTS_MSL := "#include <metal_stdlib>\nusing namespace metal;\n\n// The RMSNorm, in place, of `heads` vectors of `width` numbers of each token's row of `stride` numbers, the first at `base`:\n// one threadgroup of 64 a (token, vector), the weights `w` the vector's.\nkernel void head_rms_tok_f32(\n    device float *x [[buffer(0)]],\n    device const float *w [[buffer(1)]],\n    constant int &stride [[buffer(2)]],\n    constant int &base [[buffer(3)]],\n    constant int &width [[buffer(4)]],\n    constant int &heads [[buffer(5)]],\n    constant int &eps_bits [[buffer(6)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float part[64];\n    int t = int(gid) / heads;\n    int h = int(gid) % heads;\n    device float *v = x + t * stride + base + h * width;\n    float s = 0.0f;\n    for (int j = int(lid); j < width; j += 64) s = s + v[j] * v[j];\n    part[lid] = s;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (lid == 0) \{\n        float ss = 0.0f;\n        for (int l = 0; l < 64; l++) ss = ss + part[l];\n        part[0] = 1.0f / sqrt(ss / float(width) + as_type<float>(eps_bits));\n    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    float k = part[0];\n    for (int j = int(lid); j < width; j += 64) v[j] = v[j] * k * w[j];\n}\n\n// GeGLU of a batch from the stacked gate and up product: GELU in its tanh form of the gate times the up. One thread a\n// (token, number).\nkernel void geglu_tok_f32(\n    device const float *gu [[buffer(0)]],\n    device float *out [[buffer(1)]],\n    constant int &n [[buffer(2)]],\n    uint i [[thread_position_in_grid]])\n\{\n    int t = int(i) / n;\n    int k = int(i) % n;\n    float g = gu[t * 2 * n + k];\n    float y = 0.5f * g * (1.0f + precise::tanh(0.7978845608028654f * (g + 0.044715f * g * g * g)));\n    out[i] = y * gu[t * 2 * n + n + k];\n}\n\n// The scores of `attn_scores_tok_f32` (std.gpu.32) with the options: times `scale`, then `cap * tanh(s / cap)` where `cap`\n// is not 0, and with a window `win` (not 0) a position more than `win - 1` before the token's scores -1e30 (its weight is\n// then 0). Threadgroups of 64, one per (token, head, block of 4 positions).\nkernel void attn_scores_opt_tok_f32(\n    device const float *q [[buffer(0)]],\n    device const ushort *kc [[buffer(1)]],\n    device float *sc [[buffer(2)]],\n    constant int &pos0 [[buffer(3)]],\n    constant int &nkv [[buffer(4)]],\n    constant int &rep [[buffer(5)]],\n    constant int &hd [[buffer(6)]],\n    constant int &maxn [[buffer(7)]],\n    constant int &scale_bits [[buffer(8)]],\n    constant int &nh [[buffer(9)]],\n    constant int &qstride [[buffer(10)]],\n    constant int &cap_bits [[buffer(11)]],\n    constant int &win [[buffer(12)]],\n    uint gid [[threadgroup_position_in_grid]],\n    uint lid [[thread_position_in_threadgroup]])\n\{\n    threadgroup float tp[64];\n    int bm = (maxn + 3) / 4;\n    int th = int(gid) / bm;\n    int blk = int(gid) % bm;\n    int tok = th / nh;\n    int h = th % nh;\n    int n = pos0 + tok + 1;\n    int t = blk * 4 + int(lid) / 16;\n    int l = int(lid) % 16;\n    int kvh = h / rep;\n    float acc = 0.0f;\n    if (t < n) \{\n        device const ushort *kp = kc + (t * nkv + kvh) * hd;\n        device const float *qh = q + tok * qstride + h * hd;\n        for (int j = l; j < hd; j += 16) acc = acc + qh[j] * float(as_type<half>(kp[j]));\n    }\n    tp[lid] = acc;\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n    if (l == 0 && t < n) \{\n        float r = 0.0f;\n        for (int k = 0; k < 16; k++) r = r + tp[lid + k];\n        float s = r * as_type<float>(scale_bits);\n        float cap = as_type<float>(cap_bits);\n        if (cap > 0.0f) s = cap * precise::tanh(s / cap);\n        if (win > 0 && t < n - win) s = -1.0e30f;\n        sc[th * (maxn + hd * ((maxn + 15) / 16)) + t] = s;\n    }\n}\n\n// The residual add of a scaled branch (std.gpu.63): `out = x + s * y`, one thread a number.\nkernel void add_scale_f32(\n    device const float *x [[buffer(0)]],\n    device const float *y [[buffer(1)]],\n    device float *out [[buffer(2)]],\n    constant int &n [[buffer(3)]],\n    constant int &s_bits [[buffer(4)]],\n    uint i [[thread_position_in_grid]])\n\{\n    if (int(i) < n) out[i] = x[i] + as_type<float>(s_bits) * y[i];\n}\n"
