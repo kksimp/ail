@@ -1,0 +1,100 @@
+# One-token K-quant rows at the shapes of a 1.5B model's decode step (type.bytes.33, type.bytes.54, type.bytes.55): Q4_K
+# `rows_q4_k` and Q6_K `rows_q6_k` in the 8-bit mode (one plane, `cx` given) and `rows_q6_k_fast`, on 1 and 4 threads (the
+# rows split in equal runs, one `par` task each). Prints the best and median time of a pass and the weight bytes read a
+# second (GB/s). Old against new kernels: tools/perfbench/rows-kq.sh builds this file with two trees.
+#   ail build tools/perfbench/micro/rows_kq_decode.ail -o rows_kq_decode && ./rows_kq_decode [threads...] [quick]
+use std.env
+use std.time
+
+fn noise(n int, seed int) bytes
+    mut x := seed
+    mut xs := List[u8]()
+    for _i in 0..n
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        xs.push_u8((x >> 33) & 255)
+    bytes.from_list(xs)
+
+## `n` bytes: 4 MiB of noise repeated (far larger than any cache once `n` is).
+fn weights(n int, seed int) bytes
+    mut w := noise(4194304 + 4099, seed)
+    while 2 * w.len() < n
+        w = w.concat(w)
+    if w.len() >= n then w[0..n] else w.concat(w[0..n - w.len()])
+
+## One pass: `rows` split over `t` tasks, `kind` 0 Q4_K, 1 Q6_K (8-bit, exact), 2 Q6_K fast.
+fn part(
+    kind int,
+    w bytes,
+    xt bytes,
+    sx List[float],
+    cx List[float],
+    nb int,
+    r0 int,
+    r1 int,
+) List[float]
+    mut ys := List[float]()
+    if kind == 0
+        ys.rows_q4_k(w, xt, sx, [], nb, r0, r1)
+    elif kind == 1
+        ys.rows_q6_k(w, xt, sx, cx, nb, r0, r1)
+    else
+        ys.rows_q6_k_fast(w, xt, sx, nb, r0, r1)
+    ys
+
+fn pass(kind int, w bytes, xt bytes, sx List[float], cx List[float], nb int, rows int, t int) float
+    if t == 1
+        return part(kind, w, xt, sx, cx, nb, 0, rows)[0]
+    # Runs of a multiple of four rows, the last takes the rest.
+    step := (rows / t + 3) / 4 * 4
+    parts := [
+        part(kind, w, xt, sx, cx, nb, j * step, (j * step + step).min(rows)) par
+        for j in 0..t
+    ]
+    parts[0][0]
+
+fn bench(name str, kind int, rows int, cols int, threads List[int], reps int)
+    nb := cols / 256
+    rb := if kind == 0 then 144 * nb else 210 * nb
+    w := weights(rows * rb, 7 + kind)
+    xt := noise(cols, 3).block_i8(cols)
+    groups := if kind == 1 then 16 * nb else nb
+    sx := [0.001 * (i % 7 + 1).to_float() for i in 0..groups]
+    cx := [0.5 - 0.01 * (i % 5).to_float() for i in 0..groups]
+    mb := (rows * rb).to_float() / 1000000.0
+    for t in threads
+        mut times := List[int]()
+        mut keep := 0.0
+        for _r in 0..reps
+            t0 := time.mono_ns()
+            keep += pass(kind, w, xt, sx, cx, nb, rows, t)
+            times.push(time.mono_ns() - t0)
+        times.sort()
+        best := times[0]
+        med := times[times.len() / 2]
+        gbs := (rows * rb).to_float() / best.to_float()
+        print("{name} {rows}x{cols} ({mb} MB) threads {t}: best {best / 1000} us, median {med / 1000} us, {gbs} GB/s best, {(rows * rb).to_float() / med.to_float()} GB/s median")
+        if keep == 0.123
+            print("")
+
+fn main()
+    mut threads := List[int]()
+    mut quick := false
+    for a in env.args()
+        if a == "quick"
+            quick = true
+        else
+            threads.push(a.to_int() else 1)
+    if threads.is_empty()
+        threads = [1, 4]
+    reps := if quick then 3 else 40
+    big := if quick then 2048 else 151936
+    print("rows fused: {bytes.rows_fused()}")
+    bench("q4_k gate/up", 0, 8960, 1536, threads, reps)
+    bench("q4_k down", 0, 1536, 8960, threads, reps)
+    bench("q4_k q", 0, 1536, 1536, threads, reps)
+    bench("q4_k k/v", 0, 256, 1536, threads, reps)
+    bench("q6_k down", 1, 1536, 8960, threads, reps)
+    bench("q6_k k/v", 1, 256, 1536, threads, reps)
+    bench("q6_k head", 1, big, 1536, threads, if quick then 3 else 10)
+    bench("q6_k_fast down", 2, 1536, 8960, threads, reps)
+    bench("q6_k_fast head", 2, big, 1536, threads, if quick then 3 else 10)

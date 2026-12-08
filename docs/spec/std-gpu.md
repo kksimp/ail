@@ -913,6 +913,29 @@ RoPE, so not with a qkv bias, the attention of std.gpu.32 to std.gpu.35 with the
 and `Prefiller.run` the same options over a batch with the generic attention (no tree pass, no `STEP_AHEAD`). `Prefiller.read_logits()` is the last token's logits after a run without `all`.
 The numbers are those of the float mode (std.gpu.52), within its error of the CPU's. *(ADR pending)*
 
+**std.gpu.63** — *(experimental)* Residual scale and missing pre-norms. `TokenCfg.res_scale` (default 1) multiplies the
+attention's and the feed-forward's outputs, after their post norms, before each is added to the residual;
+`TokenLayer.pre1` and `pre2` (default true) say whether the RMSNorm `ln1` comes before the attention and `ln2` before the
+feed-forward: where false that product reads the residual itself and the norm's buffer is not read (models that norm only
+after). A model with any of them is not `plain()` and runs as std.gpu.62's do, in `Decoder.step` and `Prefiller.run`; the
+scaled add is one job (`add_scale_f32`). tests/cases/std_gpu_token_res.ail checks the steps' logits against a
+double-precision reference and the batch's tokens against the steps'. *(ADR pending)*
+
+**std.gpu.64** — *(experimental)* LayerNorm, parallel blocks and plain feed-forwards. With `TokenCfg.norm_ln` the norms
+before the attention and the feed-forward and the final norm are LayerNorm (the mean taken out, then the weight, then
+`TokenLayer.ln1b`, `ln2b` or `TokenCfg.lnf_b` where not empty; one job, `ln_tok_f32`); q, k and post norms stay RMSNorm.
+`TokenCfg.parallel` makes each block parallel: the feed-forward reads the block's input through `ln2` (with `pre2` false,
+the attention's normed input) and the attention's and the feed-forward's outputs both join that input. A layer with
+`TokenLayer.gated` false has a plain feed-forward, `down(act(up))`: its `gu` holds the up rows only and `TokenCfg.act` is 0
+(SiLU), 1 (GELU in its tanh form) or 2 (ReLU squared) (`act_tok_f32`). A model with any of them is not `plain()` and runs
+as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
+the batch's tokens against the steps'. *(ADR pending)*
+
+**std.gpu.65** — *(experimental)* ALiBi. `TokenCfg.alibi` holds each query head's slope (empty for none): a head's score
+of the key at position `t` for the query at `p` gains `slope * (t - p)` after the scale and before the soft cap and the
+window, in `Decoder.step` and `Prefiller.run` (`attn_scores_opt_tok_f32`). A model with it is not `plain()`.
+tests/cases/std_gpu_token_ln.ail covers it. *(ADR pending)*
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,
