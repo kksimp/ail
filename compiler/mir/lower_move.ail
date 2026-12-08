@@ -426,6 +426,46 @@ fn Lower.body_place_tail(self, body List[ast.Stmt], any_name bool) bool
         Eval(x) => self.place_tail(x, any_name)
         _ => false
 
+## Whether a returned `e` is an element that `get`, `first` or `last` hands out (through `?` or `else`) from a
+## list or map that outlives the call: anything but a local of this function that nobody borrows. Such an element
+## is copied where it is returned, so a call's result is always a value of its own (own.val.1).
+fn Lower.ret_aliases(self, e ast.Expr) bool
+    match e
+        Try(x, _, _) => self.ret_aliases(x)
+        OrElse(x, _, _) => self.ret_aliases(x)
+        Method(recv, name, _, _) =>
+            if name != "get" and name != "first" and name != "last"
+                return false
+            match recv
+                Name(n, _) =>
+                    key := self.lookup(n) else return true
+                    self.borrowed.contains(key)
+                _ => true
+        _ => false
+
+## Whether `e` is an element of the result of a function call in the same expression (`f(x)[0]`, `f(x)[i][j]`;
+## #2487). A call's result is a value of its own (`copy_if_borrowed`), and nothing else can hold it, so its
+## element moves out instead of being copied. Only a list, map or set element `t`, a block of its own: a struct
+## element can be a place inside the list's data.
+fn Lower.of_fresh_call(self, e ast.Expr, t Ty) bool
+    block := match t
+        List(_) | Map(_, _) | Set(_) => true
+        _ => false
+    if not block
+        return false
+    match e
+        Index(r, ix, _) =>
+            if is_range(ix)
+                return false
+            match r
+                Call(callee, _, _) =>
+                    match callee
+                        Name(n, _) => self.lookup(n) == none
+                        _ => false
+                Index => self.of_fresh_call(r, Ty.List(t))
+                _ => false
+        _ => false
+
 ## Whether the value of `e` can be an object that something else still holds: a place, or the
 ## stored element `get`, `first` or `last` hands out, through `?` or `else` (own.val.1).
 fn aliases_place(e ast.Expr) bool
