@@ -52,3 +52,12 @@ Two changes after #2417 landed, measured on the same 4-core host with the defaul
   runs or within 500 us of the end of one, so an idle program still sleeps at once.
 
 Same tokens, bit for bit. The first rejected alternative above held before the wake fix and no longer does.
+
+### Second amendment (2026-12-08): back to 200 us, with a spin-wait hint
+
+On Evas-PC (Ryzen 9 5900X, 12 cores, 24 hardware threads, ail-llm with `--gc default`, median of 3, same logits), the 2 ms
+look was level at 6 and 12 threads and 8% slower at 24: a looking worker shares its core with a thread that computes, and
+the loop held no hint. Each look now calls `rt.cpu_pause` (a kernel: `pause` on x86-64, `yield` on ARM64; its AIL body does
+nothing, so a seed that does not know the kernel builds a correct runtime), and `SPIN_NS` is 200 us again. tok/s, main |
+pause + 2 ms | pause + 200 us: 24 threads 16.5 | 19.3 | 22.1 (exact) and 22.8 | 21.7 | 24.8 (`--act 8`); 12 threads 25.0 |
+25.2 | 25.1 and 30.1 | 29.1 | 29.9; 6 threads 22.6 | 22.6 | 22.8 and 32.0 | 32.1 | 32.1. The claim on `P_SPIN` stays.
