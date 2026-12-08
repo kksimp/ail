@@ -928,6 +928,11 @@ the attention's normed input) and the attention's and the feed-forward's outputs
 as std.gpu.62's do. tests/cases/std_gpu_token_ln.ail checks the steps' logits against a double-precision reference and
 the batch's tokens against the steps'. *(ADR pending)*
 
+**std.gpu.65** — *(experimental)* ALiBi. `TokenCfg.alibi` holds each query head's slope (empty for none): a head's score
+of the key at position `t` for the query at `p` gains `slope * (t - p)` after the scale and before the soft cap and the
+window, in `Decoder.step` and `Prefiller.run` (`attn_scores_opt_tok_f32`). A model with it is not `plain()`.
+tests/cases/std_gpu_token_ln.ail covers it. *(ADR pending)*
+
 ## CUDA (`gpu.open_cuda`, `std.gpu.ptx`)
 
 **std.gpu.58** — *(experimental)* `gpu.open_cuda()` opens an NVIDIA device through the CUDA driver (`libcuda.so.1` on Linux,

@@ -1,5 +1,5 @@
-## std.gpu.64: a K-quant model with LayerNorms and their biases, parallel blocks and a plain feed-forward of GELU
-## (`TokenCfg.norm_ln`, `lnf_b`, `parallel`, `TokenLayer.ln1b`, `ln2b`, `gated`) against a reference in double precision here:
+## std.gpu.64 and std.gpu.65: a K-quant model with LayerNorms and their biases, parallel blocks, a plain feed-forward of
+## GELU and ALiBi (`TokenCfg.norm_ln`, `lnf_b`, `parallel`, `alibi`, `TokenLayer.ln1b`, `ln2b`, `gated`) against a reference in double precision here:
 ## every weight is `(q - 8) / 64` for a 4-bit code `q`, which Q4_K and Q6_K hold exactly (as in std_gpu_token_kq.ail). The
 ## steps' logits are the reference's within the float mode's error, and a batch through the `Prefiller` chooses the tokens
 ## of the steps. Prints `gpu token ln ok` on every host: where the MSL kernels with SIMD-group operations don't run
@@ -70,6 +70,9 @@ fn ln(x List[float], bias List[float]) List[float]
 fn bias(l int) List[float]
     [((i + 3 * l) % 7).to_float() / 50.0 - 0.06 for i in 0..256]
 
+## ALiBi's slopes of the two heads.
+SLOPES := [0.25, 0.0625]
+
 fn gelu(g float) float
     0.5 * g * (1.0 + (0.7978845608028654 * (g + 0.044715 * g * g * g)).tanh())
 
@@ -109,7 +112,7 @@ fn reference(xs List[List[float]]) List[List[float]]
                     mut d := 0.0
                     for j in 0..128
                         d += q[hh * 128 + j] * ks[l][t][j]
-                    sc.push(d / (128.0).sqrt())
+                    sc.push(d / (128.0).sqrt() + SLOPES[hh] * (t - pos).to_float())
                 mut mx := sc[0]
                 for s in sc
                     mx = mx.max(s)
@@ -154,6 +157,7 @@ fn main() ! gpu.GpuError
         norm_ln: true,
         lnf_b: bias(9),
         parallel: true,
+        alibi: SLOPES,
     )
     ones := |n int| token.upload_f32(dev, [1.0 for _i in 0..n])
     mut ls := List[token.TokenLayer]()
