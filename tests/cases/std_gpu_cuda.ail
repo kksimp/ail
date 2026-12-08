@@ -8,8 +8,8 @@ use std.gpu.ptx
 ## A kernel with a `uint4` access of its own alignment and a 2-byte aligned `packed_half4` one.
 VEC_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void v(device const uint4 *a [[buffer(0)]], device uint4 *b [[buffer(1)]], device const packed_half4 *c [[buffer(2)]], device float *d [[buffer(3)]], uint i [[thread_position_in_grid]]) \{\n    b[i] = a[i] + 1u;\n    half4 h = half4(c[i]);\n    d[i] = float(h.x + h.w);\n}\n"
 
-## A kernel with `tanh` (GLSL.std.450 Tanh), as std.gpu.token's GELU and soft cap use it.
-TANH_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void t(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{\n    a[i] = precise::tanh(a[i]);\n}\n"
+## A kernel that calls `tanh` (GLSL.std.450 21, #2481).
+TANH_MSL := "#include <metal_stdlib>\nusing namespace metal;\nkernel void t(device float *a [[buffer(0)]], uint i [[thread_position_in_grid]]) \{\n    a[i] = tanh(a[i]);\n}\n"
 
 fn weights(rows int, rb int) bytes
     bytes.from_list([((i * 37 + 11) % 256).to_u8() for i in 0..rows * rb])
@@ -59,6 +59,7 @@ fn main() ! gpu.GpuError
         "uint4 access as one instruction",
     )
     assert(not vt.contains(".v4.b16"), "a packed_half4 load stays one a lane")
+    # std.gpu.58: Tanh is composed from `ex2.approx`, with the sign of x put back (#2481).
     tl := msl.compile(TANH_MSL) else e
         assert(false, "{e.why}")
         return
@@ -68,10 +69,7 @@ fn main() ! gpu.GpuError
     tt := ptx.from_spirv(tk.words) else e
         assert(false, "tanh: {e.why}")
         return
-    assert(
-        tt.contains("ex2.approx.ftz.f32") and tt.contains("copysign.f32"),
-        "tanh as exp2 and copysign",
-    )
+    assert(tt.contains("ex2.approx.ftz.f32") and tt.contains("copysign.f32"), "tanh from ex2")
     dev := gpu.open_cuda() else e
         assert(e.why.starts_with("std.gpu.58"), "open_cuda fails with its rule: {e.why}")
         print("gpu cuda ok")

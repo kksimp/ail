@@ -1227,7 +1227,7 @@ fn Tx.ext_arg(mut self, at int, m int, k int) str
     v[k.min(v.len() - 1)]
 
 ## A GLSL.std.450 instruction, component `k`: rounding, absolute value and sign, minimum, maximum and clamp, square roots,
-## exponentials and logarithms, sine, cosine and tanh, fused multiply-add, mixing and the most significant bit. A half float
+## exponentials and logarithms, sine and cosine, the hyperbolic functions, fused multiply-add, mixing and the most significant bit. A half float
 ## computes the approximate functions in `f32`.
 fn Tx.ext(mut self, at int, k int, d str)
     inst := self.arg(at, 3)
@@ -1275,22 +1275,8 @@ fn Tx.ext(mut self, at int, k int, d str)
             if inst == 13 then "sin.approx.ftz.f32" else "cos.approx.ftz.f32",
             true,
         )
-    elif inst == 21
-        # Tanh: the sign of x times 1 - 2 / (e^(2|x|) + 1), in `f32`; a large |x| gives e = inf and so 1.
-        if w == 64
-            self.fail("Tanh of a double")
-            return
-        xf := self.to_f32(x, w)
-        t := self.tmp("f")
-        self.emit("abs.f32 {t}, {xf};")
-        # 2 log2(e).
-        self.emit("mul.rn.f32 {t}, {t}, 0f4038AA3B;")
-        self.emit("ex2.approx.ftz.f32 {t}, {t};")
-        self.emit("add.rn.f32 {t}, {t}, 0f3F800000;")
-        self.emit("rcp.rn.f32 {t}, {t};")
-        self.emit("fma.rn.f32 {t}, {t}, 0fC0000000, 0f3F800000;")
-        self.emit("copysign.f32 {t}, {xf}, {t};")
-        self.from_f32(d, w, t)
+    elif inst >= 19 and inst <= 24
+        self.hyperbolic(d, w, x, inst)
     elif inst == 26
         # Pow: 2 to the power y times log2(x), for x > 0.
         y := self.ext_arg(at, 1, k)
@@ -1346,6 +1332,79 @@ fn Tx.ext(mut self, at int, k int, d str)
         self.emit("min.{sg}{w} {d}, {d}, {hi};")
     else
         self.fail("GLSL.std.450 instruction {inst}")
+
+## Sinh, Cosh, Tanh, Asinh, Acosh and Atanh (GLSL.std.450 19 to 24, #2481) in `f32`, from `ex2.approx`, `lg2.approx`
+## and `sqrt` (sm_50 has no `tanh.approx`). Near zero, where `1 - e` or a logarithm near 1 would cancel, the odd
+## functions take three terms of their series (|x| < 0.125, error under 3e-7 of the value); Asinh and Acosh of
+## |x| > 4096 take ln(2|x|), so `x * x` cannot overflow. The odd functions get the sign of `x` back at the end.
+fn Tx.hyperbolic(mut self, d str, w int, x str, inst int)
+    if w == 64
+        self.fail("an approximate function (GLSL.std.450 instruction {inst}) of a double")
+        return
+    xf := self.to_f32(x, w)
+    a := self.tmp("f")
+    self.emit("abs.f32 {a}, {xf};")
+    x2 := self.tmp("f")
+    self.emit("mul.rn.f32 {x2}, {a}, {a};")
+    t := self.tmp("f")
+    u := self.tmp("f")
+    if inst == 19 or inst == 20
+        # Sinh and Cosh: (e^a -+ e^-a) / 2.
+        self.emit("mul.rn.f32 {t}, {a}, 0f3FB8AA3B;")
+        self.emit("ex2.approx.ftz.f32 {t}, {t};")
+        self.emit("rcp.rn.f32 {u}, {t};")
+        self.emit("{if inst == 19 then "sub" else "add"}.rn.f32 {t}, {t}, {u};")
+        self.emit("mul.rn.f32 {t}, {t}, 0f3F000000;")
+        if inst == 19
+            self.near_zero(t, a, x2, "0f3E2AAAAB", "0f3C088889")
+    elif inst == 21
+        # Tanh: (1 - e^-2a) / (1 + e^-2a).
+        self.emit("mul.rn.f32 {t}, {a}, 0fC038AA3B;")
+        self.emit("ex2.approx.ftz.f32 {t}, {t};")
+        self.emit("add.rn.f32 {u}, {t}, 0f3F800000;")
+        self.emit("sub.rn.f32 {t}, 0f3F800000, {t};")
+        self.emit("div.rn.f32 {t}, {t}, {u};")
+        self.near_zero(t, a, x2, "0fBEAAAAAB", "0f3E088889")
+    elif inst == 22 or inst == 23
+        # Asinh and Acosh: ln(a + sqrt(a * a +- 1)), and ln(2a) when a is large.
+        self.emit("{if inst == 22 then "add" else "sub"}.rn.f32 {t}, {x2}, 0f3F800000;")
+        self.emit("sqrt.rn.f32 {t}, {t};")
+        self.emit("add.rn.f32 {t}, {t}, {a};")
+        self.emit("lg2.approx.ftz.f32 {t}, {t};")
+        self.emit("lg2.approx.ftz.f32 {u}, {a};")
+        self.emit("add.rn.f32 {u}, {u}, 0f3F800000;")
+        p := self.tmp("p")
+        self.emit("setp.gt.f32 {p}, {a}, 0f45800000;")
+        self.emit("selp.f32 {t}, {u}, {t}, {p};")
+        self.emit("mul.rn.f32 {t}, {t}, 0f3F317218;")
+        if inst == 22
+            self.near_zero(t, a, x2, "0fBE2AAAAB", "0f3D99999A")
+        else
+            # Acosh is defined for x >= 1 only: below that the square root gives NaN; a negative x must too.
+            q := self.tmp("p")
+            self.emit("setp.lt.f32 {q}, {xf}, 0f00000000;")
+            self.emit("selp.f32 {t}, 0f7FFFFFFF, {t}, {q};")
+    else
+        # Atanh: ln((1 + a) / (1 - a)) / 2.
+        self.emit("add.rn.f32 {t}, {a}, 0f3F800000;")
+        self.emit("sub.rn.f32 {u}, 0f3F800000, {a};")
+        self.emit("div.rn.f32 {t}, {t}, {u};")
+        self.emit("lg2.approx.ftz.f32 {t}, {t};")
+        self.emit("mul.rn.f32 {t}, {t}, 0f3EB17218;")
+        self.near_zero(t, a, x2, "0f3EAAAAAB", "0f3E4CCCCD")
+    if inst != 20 and inst != 23
+        self.emit("copysign.f32 {t}, {xf}, {t};")
+    self.from_f32(d, w, t)
+
+## `t` becomes a * (1 + x2 * (c3 + x2 * c5)) when `a` (with `x2` = a * a) is under 0.125.
+fn Tx.near_zero(mut self, t str, a str, x2 str, c3 str, c5 str)
+    s := self.tmp("f")
+    self.emit("fma.rn.f32 {s}, {x2}, {c5}, {c3};")
+    self.emit("fma.rn.f32 {s}, {x2}, {s}, 0f3F800000;")
+    self.emit("mul.rn.f32 {s}, {s}, {a};")
+    p := self.tmp("p")
+    self.emit("setp.lt.f32 {p}, {a}, 0f3E000000;")
+    self.emit("selp.f32 {t}, {s}, {t}, {p};")
 
 ## `x` of width `w` as an `f32` register.
 fn Tx.to_f32(mut self, x str, w int) str
