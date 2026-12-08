@@ -826,7 +826,7 @@ take tiles of `br` rows (32, 64 or 128) and steps of `bk` columns (32, 64 or 128
 2048 or 4096 (64 x 32 as `gemm_f_pipeline`); `quant.gemm_f_pipeline_out(dev, bt, br, bk, halfw, halfx, sgout)` is the same with
 `sgout` false writing the results through a threadgroup tile of all of them (`gemm_f_pipeline_shape` passes true: each SIMD
 group writes its own). A shape outside these, more than 16 8 x 8 accumulators a SIMD group, or tiles over 32 KiB of
-threadgroup memory trap (ADR 1553). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
+threadgroup memory trap (ADR 1554). `quant.gemv_t_pipeline(dev, ntok, rps)` and `gemv_t_job(..., hasb, rps, offs)` make the same product for a
 batch of exactly `ntok` tokens (1 to 8) in the decode step's shape: `rps` rows (1, 2 or 4) a SIMD group, each weight read and
 unpacked once for the batch, with no threadgroup memory. `quant.gemv_st_pipeline(dev, ntok, lb, rps, nsg, ks, mode)` and
 `gemv_st_job(p, w, sc, bi, x, bias, out, res, rows, cols, sfmt, hasb, has_res, rps, nsg, ks, ostride, obase, offs)` are the same
@@ -851,7 +851,7 @@ obase, offs)` are the same product of a GGUF K-quant matrix in the file's blocks
 256), row `r` of token `t` written to `out[t * ostride + obase + r]` plus `bias[obase + r]`, so the parts of a stacked
 matrix each write their rows; a `Prefiller` runs every K-quant matrix this way (std.gpu.53 no longer refuses one).
 tests/cases/std_gpu_token_kq.ail checks a batch of a K-quant model against the same batch of an MLX model with the same
-weights. *(ADR 1468, ADR 1476, ADR 1477, ADR 1553)*
+weights. *(ADR 1468, ADR 1476, ADR 1477, ADR 1554)*
 
 ```ail rules=std.gpu.55 norun
 use std.gpu
@@ -953,7 +953,12 @@ staging copy too. `dev.buffer(size)` stays host-visible: device memory the host 
 BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
 device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
 the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
-argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. `dev.force_local()` makes any
+argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
+translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
+such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
+recorded for that run again; `AIL_VK_REPLAY=0` records every run. `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
+record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
+job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
 Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
 nothing. *(ADR 1495)*
 

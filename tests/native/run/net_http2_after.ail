@@ -1,6 +1,7 @@
 # std.net.http2.15-16: `serve_streams_after` serves a connection whose first
 # bytes the caller already read, and `serve_streams_upgraded` one a client
-# upgraded from HTTP/1.1, whose request is stream 1.
+# upgraded from HTTP/1.1, whose request is stream 1; `serve_streams_upgraded_with`
+# the same with handlers in parallel.
 use std.net.http2
 
 fn on_stream(s http2.Stream)
@@ -30,6 +31,25 @@ fn serve_upgraded(l net.Listener) ! net.NetError | http2.H2Error
         http2.Field(name: ":authority", value: "localhost"),
     ]
     http2.serve_streams_upgraded(conn, b"", fields, b"", b"", on_stream)?
+
+## The same upgrade with `serve_streams_upgraded_with`, handlers in tasks of their own (std.net.http2.17, 19).
+fn serve_upgraded_par(l net.Listener) ! net.NetError | http2.H2Error
+    conn := l.accept()?
+    conn.set_timeout(5000)
+    fields := [
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: "/up"),
+        http2.Field(name: ":authority", value: "localhost"),
+    ]
+    http2.serve_streams_upgraded_with(
+        conn,
+        http2.ServeOpts(parallel: true),
+        fields,
+        b"",
+        b"",
+        on_stream,
+    )?
 
 PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -127,4 +147,8 @@ fn main() !
     s2 := spawn serve_upgraded(l)
     talk(port, PREFACE + frame(4, 0, 0, b"") + frame(1, 5, 3, request("/b")), 2)?
     s2.wait()?
+    print("upgraded parallel")
+    s3 := spawn serve_upgraded_par(l)
+    talk(port, PREFACE + frame(4, 0, 0, b"") + frame(1, 5, 3, request("/b")), 2)?
+    s3.wait()?
     print("done")

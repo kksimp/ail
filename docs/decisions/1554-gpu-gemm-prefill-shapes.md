@@ -1,4 +1,4 @@
-# 1553. Shapes of the float batched product for prefill: half tiles, deeper steps, more threadgroups (std.gpu.55)
+# 1554. Shapes of the float batched product for prefill: half tiles, deeper steps, more threadgroups (std.gpu.55)
 
 - **Status:** Accepted (experimental; untested on the M2 when written)
 - **Date:** 2026-12-07

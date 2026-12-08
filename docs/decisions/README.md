@@ -1322,4 +1322,6 @@ Status legend: **Accepted** is decided; the spec and code may still be catching 
 | [1481](1481-small-struct-fields-in-place.md) | A small struct field is stored in its parent struct's slots (mem.layout.6) *(delegated)* | Accepted | 2026-12-03 |
 | [1482](1482-list-fields-in-place.md) | A struct's list field keeps its header words in the struct (mem.layout.7) *(delegated)* | Accepted | 2026-12-03 |
 | [1549](1549-park-repoll-before-sleep.md) | A task alone on its worker polls its descriptors again for up to 25 us before it parks *(delegated)* | Accepted | 2026-12-07 |
-| [1553](1553-gpu-gemm-prefill-shapes.md) | Shapes of the float batched product for prefill: half tiles, deeper steps, more threadgroups (std.gpu.55) *(delegated)* | Accepted | 2026-12-07 |
+| [1550](1550-http2-extended-connect.md) | HTTP/2 extended CONNECT and tunnel streams; `net.wait_readable` (std.net.119, std.net.http2.17-18) *(delegated)* | Accepted | 2026-12-07 |
+| [1551](1551-http2-parallel-handlers.md) | HTTP/2 stream handlers in tasks of their own: `ServeOpts.parallel`, one reader task, requests and replies over channels (std.net.http2.19) *(delegated)* | Accepted | 2026-12-07 |
+| [1554](1554-gpu-gemm-prefill-shapes.md) | Shapes of the float batched product for prefill: half tiles, deeper steps, more threadgroups (std.gpu.55) *(delegated)* | Accepted | 2026-12-07 |

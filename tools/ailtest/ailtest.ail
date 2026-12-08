@@ -3290,6 +3290,9 @@ ORACLE_MAX_FNS := 8
 ORACLE_SHOWN := 5
 ORACLE_BATCH_MS := 1000
 ORACLE_BUDGET_MS := 2000
+## Cases of an imported module's function a run: few runs, since starting a process costs 50 to 150 ms on a
+## loaded Windows host and the budget above covers all of them (100 cases at 16 a run, old and new, made 14).
+ORACLE_MOD_BATCH := 64
 ORACLE_SHRINKS := 40
 
 ## A function the oracle calls in both versions.
@@ -4278,14 +4281,14 @@ fn mod_build(fns List[MFn], plans List[List[str]], mut dropped Set[int], copy st
             return false
     false
 
-## The cases `first` to `count` of function `slot` in `exe`, 16 to a run; a trap ends a run and the cases after
+## The cases `first` to `count` of function `slot` in `exe`, ORACLE_MOD_BATCH to a run; a trap ends a run and the cases after
 ## it go in the next. None when a run passes its time allowance or its output can't be read.
 fn mod_outcomes(exe str, slot int, count int, seed int, deadline int) List[MCase]?
     mut out := List[MCase]()
     while out.len() < count
         if time.now_ms() > deadline
             return none
-        batch := (count - out.len()).min(16)
+        batch := (count - out.len()).min(ORACLE_MOD_BATCH)
         r := proc.run(
             exe,
             ["{slot}", "{batch}", "{seed}", "{out.len()}"],
