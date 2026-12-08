@@ -2391,9 +2391,13 @@ fn Prefiller.head_jobs_f(mut self, ntok int) List[gpu.Job] ! gpu.GpuError
     jobs.push(self.pf.argmax_merge(self.cand, self.btoks, ns, ntok))
     jobs
 
-## The attention of the batch's `ntok` tokens at positions `pos0 ..` (std.gpu.55): with half-precision activations, positions
-## below 2048 and `hd / 4` at most 32 and dividing 512, one job, a threadgroup of 512 for each token and head in the short-run
-## shape of decode (`attn_two_tok`, the numbers of `attn_two_h` at each position); otherwise the four jobs of `Prefill32.attn`.
+## The most positions the one-job attention of a batch holds (`attn_two_tok`'s threadgroup scores, std.gpu.55).
+ATTN_TWO_MAX := 2048
+
+## The attention of the batch's `ntok` tokens at positions `pos0 ..` (std.gpu.55): where `tree_ok` holds, with positions below
+## `ATTN_TWO_MAX`, one job, a threadgroup of 512 for each token and head in the short-run shape of decode (`attn_two_tok`, the
+## numbers of `attn_two_h` at each position), and past it the split shape (`attn_split_jobs`, ADR 1552); otherwise the four jobs
+## of `Prefill32.attn`.
 fn Prefiller.attn_jobs(
     mut self,
     kc gpu.Buffer,
@@ -2405,6 +2409,8 @@ fn Prefiller.attn_jobs(
     c := self.dec.cfg
     stride := c.nh * c.hd + 2 * c.nkv * c.hd
     sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    if pos0 + ntok > ATTN_TWO_MAX and self.tree_ok(pos0, ntok)
+        return self.attn_split_jobs(kc, vc, pos0, ntok, tree)
     if tree
         if not self.pipes.contains("attn tree")
             self.pipes["attn tree"] = quant.gemv_entry_pipeline(
@@ -2445,6 +2451,51 @@ fn Prefiller.attn_jobs(
         n: ntok * c.nh * 512,
         tg: 512,
     )]
+
+## The attention of a batch past `ATTN_TWO_MAX` (std.gpu.55, ADR 1552): the decode step's split shape (`STEP_ATTN3`) for each
+## token and head, `nc` threadgroups of 256, part `k` the positions `k, k + nc, ...` up to the token's own (`attn_split_tok`, or
+## `attn_split_tree_tok` with a tree pass's masks), into the scratch, then one job adding each token and head's parts into the
+## attention's output (`attn_merge_tok`). `nc` is 16, as `STEP_ATTN3`, or `ceil((pos0 + ntok) / 256)` where a part would hold
+## more than its 256 positions, so any `maxn` takes it.
+fn Prefiller.attn_split_jobs(
+    mut self,
+    kc gpu.Buffer,
+    vc gpu.Buffer,
+    pos0 int,
+    ntok int,
+    tree bool,
+) List[gpu.Job] ! gpu.GpuError
+    c := self.dec.cfg
+    stride := c.nh * c.hd + 2 * c.nkv * c.hd
+    sb := decode.f32_bits(1.0.to_f32() / c.hd.to_f32().sqrt())
+    nc := ((pos0 + ntok + 255) / 256).max(16)
+    assert(
+        ntok * nc * (c.hd + 4) <= self.nmax * (c.maxn + c.hd * ((c.maxn + 15) / 16)),
+        "std.gpu.55: the split attention's parts fit the scratch",
+    )
+    entry := if tree then "attn_split_tree_tok" else "attn_split_tok"
+    for e in [entry, "attn_merge_tok"]
+        if not self.pipes.contains(e)
+            self.pipes[e] = quant.gemv_entry_pipeline(self.dec.dev, e, 1, 1, 1)?
+    mut bufs := [self.qkv, kc, vc, self.scratch]
+    if tree
+        bufs.push(self.masks)
+    [
+        gpu.Job(
+            p: self.pipes[entry],
+            bufs: bufs,
+            consts: [pos0, c.nkv, c.nh / c.nkv, c.hd, sb, c.nh, stride, nc],
+            n: ntok * c.nh * nc * 256,
+            tg: 256,
+        ),
+        gpu.Job(
+            p: self.pipes["attn_merge_tok"],
+            bufs: [self.scratch, self.att],
+            consts: [c.hd, nc],
+            n: ntok * c.nh * 32,
+            tg: 32,
+        ),
+    ]
 
 ## The RMSNorm of each query head and each key head of `ntok` tokens' qkv rows, in place (std.gpu.62): `hd` weights shared
 ## by the heads, or one norm over all the query heads (and one over all the key heads) when the weights cover them.
@@ -2531,12 +2582,13 @@ pub fn Prefiller.read_logits(self) List[float] ! gpu.GpuError
     self.hs.read_f32(self.dec.cfg.vocab)
 
 ## Whether a batch of `ntok` tokens at `pos0 ..` can take the one-job attention (`attn_two_tok`, and a tree pass's
-## `attn_tree_tok`): half-precision activations, positions below 2048, `hd / 4` at most 32 and dividing 512.
+## `attn_tree_tok`; past `ATTN_TWO_MAX` their split shape, ADR 1552): half-precision activations, positions inside the caches,
+## `hd / 4` at most 32 and dividing 512 (and so 256), no model options.
 pub fn Prefiller.tree_ok(self, pos0 int, ntok int) bool
     c := self.dec.cfg
     hd4 := c.hd / 4
     c.planes < 0
-        and pos0 + ntok <= 2048
+        and pos0 + ntok <= c.maxn
         and c.hd % 4 == 0
         and hd4 <= 32
         and 512 % hd4 == 0
