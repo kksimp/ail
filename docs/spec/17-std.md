@@ -382,12 +382,12 @@ fn main() !
 ```
 
 **std.fs.43** — `drop(view bytes, at int, n int)` lets the system take the pages of the range out of memory
-(`madvise` with `MADV_DONTNEED`): the mapping is private and read-only, so a page touched again is read from the
-file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
+(`madvise` with `MADV_DONTNEED`; on Windows `VirtualUnlock`, which takes the pages out of the working set): the
+mapping is private and read-only, so a page touched again is read from the file again with the same contents. `lock(view bytes, at int, n int) ! IoError` pins the pages of the range in
 memory (`mlock`) so that the system does not page them out, and `unlock(view, at, n) ! IoError` releases the pin
 (`munlock`). The range is clipped to the view and widened to whole pages as in `std.fs.42`, and an empty range
 does nothing. A `lock` the system refuses (the limit on locked memory, no permission) fails with the kind of its
-error; on Windows `lock` and `unlock` fail with kind `other` and `drop` does nothing. None changes what a view
+error; on Windows `lock` and `unlock` fail with kind `other`. None changes what a view
 holds. They need `fs` like the other `fs` functions and are experimental in 0.3. *(ADR 1331)*
 
 ```ail norun rules=std.fs.43

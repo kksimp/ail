@@ -287,7 +287,11 @@ finished double of each (row, lane) from the 32-bit sums of an integer kernel (`
 groups of the row in order with the CPU's expression: mode 0 (MLX 4-bit, three planes) `acc += s * sx * float(v) + b * xs`;
 mode 1 (one plane) `acc += s * (sx * float(v) + cx) + b * xs`; modes 2 and 3 (Q4_0, Q8_0) `acc += d * sx * float(v)` and
 `acc += d * (sx * float(v) + cx)`; mode 4 (Q4_K) `acc += sx * (d * float(A) - dmin * float(B))`, with `v = s0 + 256 * s1 +
-65536 * s2`. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
+65536 * s2`; mode 5 is mode 4 with three planes in lanes 0 to 2 (`A = a0 + 256 * a1 + 65536 * a2`, `B` alike; Q4_K, Q5_K,
+Q2_K). Modes 6 and 7 (Q6_K) and 8 and 9 (Q3_K), three planes and one plane, fold the 16 sums of a super-block in pairs of
+groups with the scales read from the blocks (`sc` is the weights; `d` and the `i8` or 6-bit scales `sa`, `sb` of the pair):
+`acc += sa * sx * float(va) + sb * sx' * float(vb)`, or `acc += sa * (sx * float(s) + cx)` then the same for the second
+group. `sfmt` 0 reads scales as IEEE halves, 1 as bfloat16. *(ADR 1351)*
 
 **std.gpu.12** — `ops.attn_fast` is `ops.attn` in four dispatches (scores, softmax, block dots, block sums; `scratch` is
 `heads * (maxn + hd * ((maxn + 15) / 16))` doubles) with the same numbers and far more threads. `ops.kv_append(k, v, kc, vc, pos, w)` stores `w` numbers as halves (nearest even, as `push_f16_le`) at

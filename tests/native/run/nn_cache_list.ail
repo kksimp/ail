@@ -1,0 +1,78 @@
+# type.bytes.38, type.bytes.57, type.bytes.60 (kksimp/ail#2488): `scores_f16`, `mix_f16`, `scores_q8_0` and `mix_q8_0`
+# read a `List[u8]` cache in place. Each call on a list gives the bits of the same call on `bytes.from_list` of it,
+# including after the list grows (a cache appended to between tokens), and a cache that is a struct field.
+
+struct Cache
+    k List[u8]
+    v List[u8]
+
+fn fl(n int, seed int) List[float]
+    [((i * 13 + seed) % 29).to_float() * 0.0173 - 0.2 for i in 0..n]
+
+fn same(a List[float], b List[float]) bool
+    if a.len() != b.len()
+        return false
+    mut x := List[u8]()
+    mut y := List[u8]()
+    for i in 0..a.len()
+        x.push_f64_le(a[i])
+        y.push_f64_le(b[i])
+    x == y
+
+fn check(what str, ok bool)
+    print("{what}: {if ok then "same" else "DIFFERENT"}")
+
+fn halves(mut out List[u8], n int, seed int)
+    pool := [0.0625, -0.5, 0.000001, 0.0, 600.0, 1.5, -0.0009765625, 0.3333, 7.25, -2.0e-7]
+    for i in 0..n
+        out.push_f16_le(pool[(i * 7 + seed) % pool.len()])
+
+fn f16_cases()
+    hd := 32
+    rep := 2
+    mut kc := List[u8]()
+    halves(mut kc, 3, 1)
+    for n in [1, 4, 9]
+        while kc.len() < 6 + 2 * hd * n
+            halves(mut kc, hd, n + kc.len())
+        q := fl(rep * hd, 3)
+        mut got := [0.5]
+        got.scores_f16(q, 0, rep, kc, 6, 2 * hd, hd, n, 0.125)
+        mut want := [0.5]
+        want.scores_f16(q, 0, rep, bytes.from_list(kc), 6, 2 * hd, hd, n, 0.125)
+        check("scores_f16 n {n}", same(got, want))
+        wt := fl(rep * 16 + 1, 5)
+        for vrow in [n, 16]
+            mut vc := List[u8]()
+            halves(mut vc, 4 + rep * hd * vrow, vrow)
+            mut a := fl(rep * hd, 7)
+            a.mix_f16(wt, 1, vrow, rep, vc, 8, vrow)
+            mut b := fl(rep * hd, 7)
+            b.mix_f16(wt, 1, vrow, rep, bytes.from_list(vc), 8, vrow)
+            check("mix_f16 n {n} vrow {vrow}", same(a, b))
+
+fn q8_cases()
+    hd := 64
+    rep := 3
+    mut c := Cache(k: List[u8](), v: List[u8]())
+    for t in 0..7
+        c.k.push_q8_0(fl(hd, t))
+        c.v.push_q8_0(fl(hd, t + 11))
+        n := t + 1
+        step := 34 * (hd / 32)
+        q := fl(rep * hd, 2)
+        mut got := List[float]()
+        got.scores_q8_0(q, 0, rep, c.k, 0, step, hd, n, 0.0884)
+        mut want := List[float]()
+        want.scores_q8_0(q, 0, rep, bytes.from_list(c.k), 0, step, hd, n, 0.0884)
+        check("scores_q8_0 n {n}", same(got, want))
+        wt := fl(rep * n, 9)
+        mut a := fl(rep * hd, 4)
+        a.mix_q8_0(wt, 0, n, rep, c.v, 0, step, n)
+        mut b := fl(rep * hd, 4)
+        b.mix_q8_0(wt, 0, n, rep, bytes.from_list(c.v), 0, step, n)
+        check("mix_q8_0 n {n}", same(a, b))
+
+fn main()
+    f16_cases()
+    q8_cases()
