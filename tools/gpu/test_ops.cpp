@@ -16,6 +16,7 @@ typedef unsigned long ulong;
 #define kernel
 #define device
 #define constant const
+typedef unsigned char uchar;
 #define threadgroup static
 #define threadgroup_barrier(x) shim_barrier()
 namespace mem_flags { enum { mem_threadgroup, mem_device }; }
@@ -178,6 +179,60 @@ static void test_fold(int mode, int rows, int groups, int tw) {
         same("fold", r * tw + lane, out[r * tw + lane], bits(acc));
     }
 }
+// Modes 5 to 9 (kksimp/ail#2473), against ail-llm's CPU expressions written out (`rows4k` and `rows16`).
+static int ref_scale16(const unsigned char *b, int j, bool q3) {
+    if (!q3) return (int)(signed char)b[192 + j];
+    int lo = j < 8 ? (b[96 + j] & 15) : (b[96 + j - 8] >> 4);
+    int hi = (b[104 + j % 4] >> (2 * (j / 4))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
+static void test_fold_k(int mode, int rows, int nb, int tw, int lanes) {
+    bool k16 = mode >= 6, q3 = mode >= 8, three = mode == 5 || mode == 6 || mode == 8;
+    int bs = q3 ? 110 : 210;
+    int groups = k16 ? 16 * nb : nb;
+    int pstride = rows * groups * tw;
+    std::vector<int> sums((k16 ? 1 : 2) * pstride);
+    for (auto &x : sums) x = (int)(rng() % 400001) - 200000;
+    std::vector<unsigned char> wbytes(16 + rows * nb * bs + 2);
+    for (auto &x : wbytes) x = (unsigned char)(rng() & 255);
+    for (int r = 0; r < rows; r++) for (int b = 0; b < nb; b++) {
+        unsigned short d = f16bits(rnd(0.05)); unsigned char *blk = &wbytes[16 + (r * nb + b) * bs];
+        blk[q3 ? 108 : 208] = d & 255; blk[q3 ? 109 : 209] = d >> 8;
+    }
+    std::vector<unsigned short> sc(rows * groups + 64), bi(rows * groups + 64);
+    for (auto &x : sc) x = f16bits(rnd(0.1)); for (auto &x : bi) x = f16bits(rnd(0.5));
+    auto sx = vec(lanes * groups, 0.01), cx = vec(lanes * groups, 3.0), xs = vec(lanes * groups, 20.0);
+    std::vector<sf_u64> out(rows * lanes);
+    const unsigned short *scp = k16 ? (const unsigned short *)wbytes.data() : sc.data();
+    int soff = k16 ? 16 : 3, srow = k16 ? nb * bs : groups, sgrp = k16 ? bs : 1;
+    dispatch(rows * lanes, 1, [&](uint i, uint l, uint g) { fold_f64(sums.data(), (const ushort *)scp, bi.data(), sx.data(), cx.data(), xs.data(), out.data(), groups, tw, mode, pstride, soff, srow, sgrp, 5, groups, 1, lanes, 0, i, l, g); });
+    auto v3 = [&](int at) { return (double)((long long)sums[at] + 256LL * sums[at + 1] + 65536LL * sums[at + 2]); };
+    for (int r = 0; r < rows; r++) for (int lane = 0; lane < lanes; lane++) {
+        double acc = 0.0;
+        if (mode == 5) {
+            for (int g = 0; g < groups; g++) {
+                int at = (r * groups + g) * tw + lane;
+                double d = f16val(sc[3 + r * groups + g]), dmin = f16val(bi[5 + r * groups + g]);
+                acc += dbl(sx[lane * groups + g]) * (d * v3(at) - dmin * v3(pstride + at));
+            }
+        } else {
+            for (int g = 0; g + 1 < groups; g += 2) {
+                const unsigned char *blk = &wbytes[16 + (r * nb + g / 16) * bs];
+                unsigned short dh = blk[q3 ? 108 : 208] | (blk[q3 ? 109 : 209] << 8);
+                double dd = f16val(dh);
+                double sa = dd * (double)ref_scale16(blk, g % 16, q3), sb = dd * (double)ref_scale16(blk, g % 16 + 1, q3);
+                int at = (r * groups + g) * tw + lane;
+                double sx0 = dbl(sx[lane * groups + g]), sx1 = dbl(sx[lane * groups + g + 1]);
+                if (three) acc += sa * sx0 * v3(at) + sb * sx1 * v3(at + tw);
+                else {
+                    acc += sa * (sx0 * (double)sums[at] + dbl(cx[lane * groups + g]));
+                    acc += sb * (sx1 * (double)sums[at + tw] + dbl(cx[lane * groups + g + 1]));
+                }
+            }
+        }
+        same("fold_k", r * lanes + lane, out[r * lanes + lane], bits(acc));
+    }
+}
 int main() {
     for (int mode : {0, 1}) for (int n : {1, 15, 16, 17, 37, 128, 1536}) test_rms(n, mode);
     test_rope(3, 8); test_rope(4, 128);
@@ -187,6 +242,8 @@ int main() {
     test_attn(6, 2, 128, 200); test_attn(6, 2, 128, 200, true);
     for (int n : {1, 5, 255, 256, 257, 1000, 30000}) { test_argmax(n, false); test_argmax(n, true); }
     for (int mode = 0; mode < 5; mode++) { test_fold(mode, 9, 12, 1); test_fold(mode, 5, 48, 4); test_fold(mode, 3, 7, 8); }
+    for (int mode : {5, 6, 8}) { test_fold_k(mode, 7, 3, 4, 1); test_fold_k(mode, 3, 1, 8, 1); }
+    for (int mode : {7, 9}) { test_fold_k(mode, 7, 3, 4, 4); test_fold_k(mode, 5, 2, 1, 1); test_fold_k(mode, 2, 4, 8, 3); }
     printf("%ld checks, %ld failures\n", checks, fails);
     return fails != 0;
 }

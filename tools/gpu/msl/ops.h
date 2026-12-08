@@ -230,10 +230,27 @@ kernel void argmax_f64(
 //   mode 2 (Q4_0, Q8_0, 3 planes): acc += d[g] * sx[g] * float(v)       (d is `sc`)
 //   mode 3 (Q4_0, Q8_0, 1 plane):  acc += d[g] * (sx[g] * float(v) + cx[g])
 //   mode 4 (Q4_K): acc += sx[g] * (d[g] * float(A) - dmin[g] * float(B))  (d is `sc`, dmin `bi`, A plane 0, B plane 1)
+//   mode 5 (Q4_K, Q5_K, Q2_K, 3 planes): mode 4 with A = a0 + 256 * a1 + 65536 * a2, plane p of A at `at + p` (the
+//     planes in lanes 0 to 2 of the exact mode's `tw` 4; `lanes` 1) and B alike from `pstride + at` (kksimp/ail#2473)
+//   modes 6, 7 (Q6_K, 3 planes and 1 plane), 8, 9 (Q3_K, 3 and 1): 16 sums a super-block, `groups` 16 * nb; `sc` is the
+//     weights' bytes, super-block g / 16 of the row at byte soff + row * srow + (g / 16) * sgrp. For each pair (g, g + 1),
+//     dd the block's half `d` (byte 208 of Q6_K, 108 of Q3_K), sa = dd * scale[g], sb = dd * scale[g + 1] (Q6_K the i8 at
+//     byte 192 + j, Q3_K the 6-bit scale of ggml minus 32): 3 planes (in lanes as in mode 5) one statement
+//     acc += sa * sx[g] * float(va) + sb * sx[g + 1] * float(vb); 1 plane acc += sa * (sx[g] * float(s[g]) + cx[g]) and
+//     then acc += sb * (sx[g + 1] * float(s[g + 1]) + cx[g + 1]) (ail-llm `rows16`)
 // `lanes` lanes are folded (thread i is row i / lanes, lane i % lanes; `tw` is only the sums' stride per group, so a
 // one-token fold of a `tw` 4 kernel has lanes 1) and out[i] is the double, starting from 0.0. `sfmt` 0 reads the scales and
 // biases as IEEE halves, 1 as bfloat16.
 static inline sf_u64 sfld(ushort h, int sfmt) { return sfmt == 1 ? sf_from_bf16(sf_u32(h)) : sf_from_f16(sf_u32(h)); }
+// The scale of group j (0 to 15) of the Q6_K (`q3` false) or Q3_K block at `b` (modes 6 to 9 of `fold_f64`).
+static inline int kscale16(device const uchar *b, int j, bool q3) {
+    if (!q3) return int(char(b[192 + j]));
+    int lo = j < 8 ? int(b[96 + j]) & 15 : int(b[96 + j - 8]) >> 4;
+    int hi = (int(b[104 + j % 4]) >> (2 * (j / 4))) & 3;
+    return (lo | (hi << 4)) - 32;
+}
+// The integer of three planes in lanes at `p`, `p + 1`, `p + 2`: a0 + 256 * a1 + 65536 * a2.
+static inline sf_u64 kplanes3(device const int *p) { return sf_from_i64(sf_i64(p[0]) + 256 * sf_i64(p[1]) + 65536 * sf_i64(p[2])); }
 
 kernel void fold_f64(
     device const int *sums [[buffer(0)]],
@@ -260,15 +277,38 @@ kernel void fold_f64(
     int lane = int(i) % lanes;
     int row = int(i) / lanes;
     sf_u64 acc = 0ul;
+    if (mode >= 6) {
+        device const uchar *wb = (device const uchar *)sc;
+        bool q3 = mode >= 8;
+        bool three = mode == 6 || mode == 8;
+        int dat = q3 ? 108 : 208;
+        for (int g = 0; g + 1 < groups; g += 2) {
+            device const uchar *blk = wb + soff + row * srow + (g / 16) * sgrp;
+            sf_u64 dd = sf_from_f16(sf_u32(ushort(blk[dat]) | ushort(ushort(blk[dat + 1]) << 8)));
+            sf_u64 sa = sf_mul(dd, sf_from_i64(sf_i64(kscale16(blk, g % 16, q3))));
+            sf_u64 sb = sf_mul(dd, sf_from_i64(sf_i64(kscale16(blk, g % 16 + 1, q3))));
+            int at = (row * groups + g) * tw + lane;
+            sf_u64 sx0 = sx[lane * groups + g];
+            sf_u64 sx1 = sx[lane * groups + g + 1];
+            if (three) {
+                acc = sf_add(acc, sf_add(sf_mul(sf_mul(sa, sx0), kplanes3(sums + at)), sf_mul(sf_mul(sb, sx1), kplanes3(sums + at + tw))));
+            } else {
+                acc = sf_add(acc, sf_mul(sa, sf_add(sf_mul(sx0, sf_from_i64(sf_i64(sums[at]))), cx[lane * groups + g])));
+                acc = sf_add(acc, sf_mul(sb, sf_add(sf_mul(sx1, sf_from_i64(sf_i64(sums[at + tw]))), cx[lane * groups + g + 1])));
+            }
+        }
+        out[i] = acc;
+        return;
+    }
     for (int g = 0; g < groups; g++) {
         int at = (row * groups + g) * tw + lane;
         sf_u64 sxg = sx[lane * groups + g];
         sf_u64 s = sfld(sc[soff + row * srow + g * sgrp], sfmt);
         sf_u64 term;
-        if (mode == 4) {
+        if (mode == 4 || mode == 5) {
             sf_u64 dmin = sfld(bi[boff + row * brow + g * bgrp], sfmt);
-            sf_u64 fa = sf_from_i64(sf_i64(sums[at]));
-            sf_u64 fb = sf_from_i64(sf_i64(sums[pstride + at]));
+            sf_u64 fa = mode == 5 ? kplanes3(sums + at) : sf_from_i64(sf_i64(sums[at]));
+            sf_u64 fb = mode == 5 ? kplanes3(sums + pstride + at) : sf_from_i64(sf_i64(sums[pstride + at]));
             term = sf_mul(sxg, sf_sub(sf_mul(s, fa), sf_mul(dmin, fb)));
         } else {
             sf_i64 v = sf_i64(sums[at]);
