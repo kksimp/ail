@@ -72,3 +72,16 @@ ARM64 build reproduces under `qemu-aarch64`; three trap tests.
   elementwise steps and `exp`; `rope` showed no gain from them, so its cost is the call and the passes. A fused kernel is
   a follow-up.
 - **`f32` caches and `bf16`.** Not asked for; ADR 1331 chose half precision.
+
+## Amendment 2026-12-08: a `List[u8]` cache (kksimp/ail#2488)
+
+Decided by: AI (delegated, ADR 0076).
+
+The cache argument of `scores_f16`, `mix_f16`, `scores_q8_0` and `mix_q8_0` may be a `List[u8]` as well as a `bytes`,
+read in place. A cache that grows a token at a time is a `List[u8]` (`push_f16_le`, `push_q8_0`), and `bytes` never
+changes, so the caller had to make a `bytes` of the whole cache for every token and layer (about 0.35 MB a token for a
+1.5B model in ail-llm). The kernels now take the address of the first data byte, which the lowering gets from either
+type; the results are the same bits for both.
+
+Rejected: `bytes.from_list(xs)` that takes over a list not used afterwards. It needs a "last use" proof the checker does
+not have, and a cache is used again on the next token, so it would still copy.

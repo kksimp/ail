@@ -2079,7 +2079,9 @@ element order: the softmax of `std.tensor.24` on each row. `out.mix_f16(wt, t0, 
 numbers each (the positions of one dimension, a transposed value cache), `i` below `m / rep`. A key, weight or value row that
 is not inside its list or bytes, `hd`, `vrow` or `rep` out of range (`rep` is 1 to 1024), a list that is not whole rows of
 `w`, or more than 2^27 numbers traps. No product is fused with a sum, so the results are the same on every target.
-*(ADR 1361)*
+The cache `kc` or `vc` of `scores_f16`, `mix_f16`, `scores_q8_0` (`type.bytes.60`) and `mix_q8_0` (`type.bytes.57`) is a
+`bytes` or a `List[u8]`; a list is read in place, with the same results, so a cache that grows by `push_f16_le` or
+`push_q8_0` is passed as it is. *(ADR 1361)*
 
 **type.bytes.39** — *(experimental)* `x.rms_norm(w, eps)` on a `List[float]` is a new list of `x[i] * k * w[i]` (`x[i] * k`
 rounded first), `k = 1.0 / (x.dot(x) / n + eps).sqrt()` with `n = x.len()`, the sum of squares in the order of `dot`
