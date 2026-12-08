@@ -1,0 +1,53 @@
+# 1551. HTTP/2 stream handlers in tasks of their own (`ServeOpts.parallel`)
+
+- **Status:** Accepted
+- **Date:** 2026-12-07
+- **Decided by:** AI (delegated, [ADR 0076](0076-delegated-decisions.md)); asked for by Allium (gRPC streams and slow backends over HTTP/2); not syntax
+- **Topic:** 17 — Standard library
+- **Spec rules:** [std.net.http2.19](../spec/std-net-http2.md)
+- **Builds on:** [ADR 1285](1285-std-net-http2-server.md), [ADR 1550](1550-http2-extended-connect.md), [ADR 1342](1342-tls-write-lock.md)
+
+## Context
+
+`serve_streams` runs handlers one at a time in the connection's task. A proxy's handler waits on its backend, so one
+slow request, a long upload or a long gRPC stream holds every other stream of the connection, and a browser that
+multiplexes a page over one connection waits behind it. The serial model was chosen when a task blocked on a socket
+held a pool thread; tasks now park on network I/O (kksimp/ail#2224), so a task per stream is affordable. ADR 1550
+rejected a task per stream because the connection's task could not wait on a channel and a socket at once.
+
+## Decision
+
+- `ServeOpts.parallel bool` (default false) and `ServeOpts.idle_ms int` (default 30000), taken by
+  `serve_streams_with` and `serve_streams_upgraded_with` (std.net.http2.19). The serial mode is unchanged.
+- The connection's task keeps the one `Session` and is the only task that handles frames and writes. A reader task
+  reads the connection and hands the bytes over a channel, so the connection's task waits with one `select` on the
+  reader and on the handlers' requests. The reader waits with `net.wait_readable` in 1-second slices, because a
+  read blocked on a socket ends only at its timeout when another task closes the connection (kksimp/ail#2404);
+  that also gives parallel mode its own idle limit, `idle_ms`.
+- Each opened stream gets a task that runs the handler in a task of its own, so a trap ends the stream (`500`, or
+  RST_STREAM `INTERNAL_ERROR` after `respond`), not the connection. The `Stream` methods send a request to the
+  connection's task and wait for its one reply on a channel of the stream's own: `read` waits until body or the end
+  arrives, `write` until the send windows let all of `data` out. The connection's task never blocks on a handler.
+- Writes take turns frame by frame across streams, as `serve_conn`'s bodies do. Handlers still running count toward
+  MAX_CONCURRENT_STREAMS, so resets cannot pile up handlers.
+- `tunnel` in parallel mode runs in the handler's task: it carries what the backend sends as `write`s and a second
+  task carries the client's DATA to the backend; the same end rules as std.net.http2.18. It returns when the tunnel
+  ends, after `done`.
+- Reading a `Conn` in one task while another writes relies on ADR 1342: TLS records are sealed whole under the write
+  lock, and the reader's KeyUpdate answer takes the same lock. The native HTTP/2 client already uses a connection
+  this way (ADR 1338).
+- Tests: `tests/native/run/net_http2_parallel.ail` (a stream that waits for a later one, which serial mode would
+  never finish; echo with trailers; no response; reset; a trap), `net_http2_parallel_tunnel.ail` (the tunnel run of
+  ADR 1550 in parallel mode), `net_http2_parallel_window.ail` (a write that waits for WINDOW_UPDATE).
+
+## Rejected alternatives
+
+- **Parallel by default.** Handlers that share state without a `Mutex` would start to race; a server opts in.
+- **Handlers write frames themselves under a lock.** Every flow-control and stream-state decision would need the
+  session behind a `Mutex`, which copies the whole value on each use (kksimp/ail#2275), and the frame reader would
+  still need its own task.
+- **Polling the client with a short read timeout in the connection's task.** Adds latency to every request.
+- **A blocking read in the reader task.** Closing the connection does not wake it, so a finished connection would
+  keep its tasks until the read timeout (30 s by default).
+- **Per-stream body queues pushed to handlers.** A handler that stops reading would make the connection's task block
+  on its full queue; a request-and-reply per call keeps the connection's task from ever waiting on a handler.

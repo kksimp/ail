@@ -953,7 +953,12 @@ staging copy too. `dev.buffer(size)` stays host-visible: device memory the host 
 BAR) only last; a memory type the driver refuses for lack of room is passed over for the next. Where that memory is
 device memory the CPU does not cache (a discrete GPU's mapped window), `Buffer.take` and the `read_*` methods copy it on
 the device into host memory the CPU caches and read that copy, kept and grown between reads. A translated kernel's
-argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. `dev.force_local()` makes any
+argument blocks (std.gpu.61) go in one mapped buffer kept and grown between submits. A `run_all` whose jobs are all
+translated kernels and whose kernels, thread counts, threadgroup widths and argument block sizes match the previous
+such run (in the same order, with the same argument buffer) writes its argument blocks and submits the command buffer
+recorded for that run again; `AIL_VK_REPLAY=0` records every run. `AIL_GPU_VK_TIMING=1` prints, for each run, the host's
+record and submit times, the device time between timestamps around the jobs and the wall time; `2` also prints each
+job's device time and records every run. Neither changes a result. `dev.force_local()` makes any
 Vulkan device keep uploads in device memory and read its buffers through that copy, for testing; on Metal it does
 nothing. *(ADR 1495)*
 
