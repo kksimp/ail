@@ -24,12 +24,10 @@ fn Lower.kvq_mix(mut self, xs Val, args List[ast.Arg], npos ast.Pos) Val?
     t0 := self.nn_int(args[1].value)?
     wstride := self.nn_int(args[2].value)?
     rep := self.nn_int(args[3].value)?
-    vc := self.lower_value(args[4].value, Ty.Bytes)?
+    vc := self.nn_cache(args[4].value)?
     vb := self.nn_int(args[5].value)?
     step := self.nn_int(args[6].value)?
     n := self.nn_int(args[7].value)?
-    if vc.ty != Ty.Bytes
-        return none
     code := call(
         "rt.kvq_mix_check",
         [
@@ -38,7 +36,7 @@ fn Lower.kvq_mix(mut self, xs Val, args List[ast.Arg], npos ast.Pos) Val?
             t0.id,
             wstride.id,
             rep.id,
-            self.nn_len(vc).id,
+            vc[0].id,
             vb.id,
             step.id,
             n.id,
@@ -48,7 +46,7 @@ fn Lower.kvq_mix(mut self, xs Val, args List[ast.Arg], npos ast.Pos) Val?
     self.kvq_guard(code, "mix_q8_0", npos)
     call(
         "rt.kvq_mix_q8_0",
-        [xs.id, wt.id, t0.id, wstride.id, rep.id, vc.id, vb.id, step.id, n.id],
+        [xs.id, wt.id, t0.id, wstride.id, rep.id, vc[1].id, vb.id, step.id, n.id],
         Ty.Unit,
     )
     Val(id: -1, ty: Ty.Unit)
@@ -58,23 +56,23 @@ fn Lower.kvq_scores(mut self, sc Val, args List[ast.Arg], npos ast.Pos) Val?
     q := self.nn_floats(args[0].value)?
     qb := self.nn_int(args[1].value)?
     rep := self.nn_int(args[2].value)?
-    kc := self.lower_value(args[3].value, Ty.Bytes)?
+    kc := self.nn_cache(args[3].value)?
     kb := self.nn_int(args[4].value)?
     step := self.nn_int(args[5].value)?
     hd := self.nn_int(args[6].value)?
     n := self.nn_int(args[7].value)?
     scale := self.lower_value(args[8].value, Ty.Float)?
-    if kc.ty != Ty.Bytes or scale.ty != Ty.Float
+    if scale.ty != Ty.Float
         return none
     code := call(
         "rt.kvq_scores_check",
-        [q.id, qb.id, rep.id, self.nn_len(kc).id, kb.id, step.id, hd.id, n.id],
+        [q.id, qb.id, rep.id, kc[0].id, kb.id, step.id, hd.id, n.id],
         Ty.Int,
     )
     self.kvq_guard_rule(code, "scores_q8_0", "type.bytes.60", npos)
     call(
         "rt.kvq_scores_q8_0",
-        [sc.id, q.id, qb.id, rep.id, kc.id, kb.id, step.id, hd.id, n.id, scale.id],
+        [sc.id, q.id, qb.id, rep.id, kc[1].id, kb.id, step.id, hd.id, n.id, scale.id],
         Ty.Unit,
     )
     Val(id: -1, ty: Ty.Unit)

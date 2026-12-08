@@ -467,8 +467,11 @@ parked at a loop's stop point, a lock wait or a task wait is therefore a root
 (`mem.gc.2`). *(ADR 1418, ADR 0599; kksimp/ail#1923)*
 
 **mem.gc.11** — A program that listens (`net.listen`, `http.run`) gets the low-pause
-collector, others the default one. `ail build --gc low-pause|default` and the `gc` key
-(`mod.pkg.13`) override it. Output does not change. *(ADR 1541)*
+collector, others the default one. Chosen this way, the low-pause collector starts when the
+first socket listens; until then the program runs the default one, so a command-line program
+with a server mode keeps the default collector on its other runs. `ail build --gc
+low-pause|default` and the `gc` key (`mod.pkg.13`) override the choice, and their low-pause
+starts with the program. Output does not change. *(ADR 1541)*
 
 ```ail rules=mem.gc.11
 fn main()

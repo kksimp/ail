@@ -66,3 +66,15 @@ Not measured here: the cold first-token time with and without `fs.will_need`, be
 - **`push_f16_le` through `vcvtps2ph` or `fcvt`.** Those convert from `f32`: a double rounded to `f32` and then to half can round twice, and the two targets would need a pinned rounding mode. The integer conversion is exact and the same everywhere; a kernel for a bulk push can follow if a profile asks.
 - **Collector-owned mappings (unmap when unreachable).** Frees the address space too, but touches the collector's finalisation, which this change does not need.
 - **A `will_need: true` argument of `fs.map`.** It hints only at map time, before the program knows which tensor comes first, and changes the signature of a function that is not experimental.
+
+## Amendment 2026-12-08: `fs.drop` on Windows (kksimp/ail#2484)
+
+Decided by: AI (delegated, ADR 0076).
+
+`fs.drop` calls `VirtualUnlock` over the range's whole 4 KiB pages on Windows. On pages that are not locked it fails
+with `ERROR_NOT_LOCKED` but removes them from the process's working set, the documented effect a program wants after
+reading a large range once (copying model weights to a GPU kept 7 to 17 GB counted as in use). The refusal is ignored,
+as `drop` ignores refusals elsewhere; the view stays mapped and a later read faults the pages back from the file.
+
+Rejected: `DiscardVirtualMemory` and `OfferVirtualMemory`. Both are for private committed memory and may lose its
+contents; a file view must keep them.

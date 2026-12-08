@@ -1125,6 +1125,10 @@ fn Checker.builtin_call(mut self, recv ast.Expr, rt Ty, n str, at ast.Pos, args 
     if keyed(args, n)
         return self.keyed_call(recv, rt, n, at, args)
     b := builtin(rt, n) else return Ty.Unknown
+    # type.bytes.38: the cache of `scores_f16`, `mix_f16`, `scores_q8_0` and `mix_q8_0` is a `bytes` or a `List[u8]`.
+    k := nn_cache_slot(rt, n)
+    if k >= 0 and args.len() == b.params.len() and not labelled(args)
+        return self.nn_cache_call(recv, n, b, k, args)
     # type.str.6: these take a `str` or a `char`.
     if rt == Ty.Str and [
         "contains",
@@ -1322,6 +1326,47 @@ fn Checker.builtin_call(mut self, recv ast.Expr, rt Ty, n str, at ast.Pos, args 
     mut sig := plain_sig(b.mutates, b.params, b.ret)
     sig.moves = moves
     check_call(n, sig, [], args, recv, at, none)
+
+## The argument of `xs.<n>(...)` that is an attention cache (type.bytes.38, type.bytes.57, type.bytes.60), or -1.
+fn nn_cache_slot(rt Ty, n str) int
+    if rt != Ty.ListOf(Ty.Float)
+        return -1
+    if n == "scores_f16" or n == "scores_q8_0"
+        return 3
+    if n == "mix_f16" or n == "mix_q8_0"
+        return 4
+    -1
+
+fn labelled(args List[ast.Arg]) bool
+    for a in args
+        if a.label != none
+            return true
+    false
+
+## `xs.<n>(...)` whose argument `k` is a cache: a `bytes`, or a `List[u8]` the kernel reads in place (kksimp/ail#2488).
+fn Checker.nn_cache_call(mut self, recv ast.Expr, n str, b Builtin, k int, args List[ast.Arg]) Ty
+    require_mutable(recv, "trait.method.3", "the receiver of `{n}`")
+    for i in 0..args.len()
+        a := args[i]
+        want := if i == k then Ty.Bytes else b.params[i]
+        t := expr(a.value, if i == k then none else want, true)
+        if a.mutable
+            err_help(
+                "own.param.2",
+                expr_pos(a.value),
+                "this parameter isn't `mut`",
+                "remove the `mut`",
+            )
+        if i == k
+            if not accepts(Ty.Bytes, t) and not accepts(Ty.ListOf(Ty.Num("u8")), t)
+                err(
+                    "expr.call.2",
+                    expr_pos(a.value),
+                    "the cache of `{n}` is a `bytes` or a `List[u8]`, not {show(t)}",
+                )
+        elif not accepts(want, t)
+            mismatch_value("expr.call.2", a.value, want, t)
+    b.ret
 
 ## Whether `e` is a one-blank text or character literal: `' '`, `" "`, `'\t'`.
 @allow("expr.match.3") fn blank_literal(e ast.Expr) bool

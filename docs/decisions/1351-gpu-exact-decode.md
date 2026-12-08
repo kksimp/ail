@@ -39,3 +39,16 @@ Cost is unmeasured on a GPU: about 170 integer operations a group for the fold, 
 serial RMSNorm sum in mode 0 (mode 1, `x.dot(x)`, runs 16 lanes and is the recommended order for ail-llm, which would
 change its hashes once on every target). Not done: the f64-KV attention, device activation packing (other lanes), the
 Mac measurements.
+
+## Amendment 2026-12-08: fold modes for the other K-quants (kksimp/ail#2473)
+
+Decided by: AI (delegated, ADR 0076).
+
+`fold_f64` gains five modes so a mixture-of-experts layer on the block kernels reads back one double a row in every
+K-quant format: 5, the two-sum K-quants (Q4_K, Q5_K, Q2_K) with three digit planes in lanes 0 to 2; 6 and 7, Q6_K with
+three planes and one; 8 and 9, Q3_K alike. Q6_K and Q3_K fold 16 sums a super-block in pairs, with ail-llm's `rows16`
+expressions, and read `d` and the scales from the blocks themselves (`sc` is the weight buffer and `FoldScales` gives the
+block's byte offset), so no scale table is built. `tools/gpu/test_ops.cpp` checks every mode against the CPU's
+expression; `std.gpu.msl` translates the kernel for Vulkan and CUDA.
+
+Rejected: a separate `fold_k` kernel per format. One kernel with the format as a mode keeps one pipeline and one call.
