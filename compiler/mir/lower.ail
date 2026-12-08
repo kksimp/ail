@@ -53,6 +53,8 @@ struct Lower
     infer_errs Map[str, Ty]
     ## The type the next block's final expression should have (consumed by `lower_block`).
     tail_want Ty?
+    ## The arms of each value `if` or `match`, by function and join value, for copies made per arm (lower_armcopy.ail).
+    arm_tails Map[str, List[ArmTail]]
     ## Where the function's last expression begins: the trace line of an error it ends in.
     tail_pos ast.Pos
     ## The function being lowered can fail.
@@ -327,6 +329,7 @@ fn lower_unoptimized(
         fn_errs: {},
         infer_errs: {},
         tail_want: none,
+        arm_tails: {},
         tail_pos: ast.Pos(line: 1, col: 1),
         fails: false,
         sigs: {},
@@ -1366,7 +1369,7 @@ fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
         return v.id
     if self.of_fresh_call(e, v.ty)
         return v.id
-    if is_branchy(e) and place_tail(e, true)
+    if is_branchy(e) and place_tail(e, true) and not copy_arms(e, v, true)
         if v.ty.is_coll()
             return copy_coll(v)
         return if needs_copy(v.ty) then copy_value(v) else v.id
@@ -1396,7 +1399,7 @@ fn Lower.copy_if_borrowed(mut self, e ast.Expr, v Val) int
                     return v.id
                 return copy_value(v)
             if self.borrowed.contains(key) then copy_value(v) else v.id
-        If | Match => if place_tail(e, false) then copy_value(v) else v.id
+        If | Match => if place_tail(e, false) and not copy_arms(e, v, false) then copy_value(v) else v.id
         _ => if self.ret_aliases(e) then copy_value(v) else v.id
 
 ## Remember the local a block's tail expression `e` names, if it names one.
@@ -1972,7 +1975,7 @@ fn Lower.lower_if(
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(br.body, value)
         self.scopes.pop()
-        rty = self.arm_end(join, value, v, pos, rty)
+        rty = self.arm_end(join, value, v, pos, rty, br.body)
         self.cur = no
     if body := els
         self.scopes.push(Map[str, str]())
@@ -1982,7 +1985,7 @@ fn Lower.lower_if(
         self.tail_want = if value and not rty.is_unknown() then rty else none
         v := self.lower_block(body, value)
         self.scopes.pop()
-        rty = self.arm_end(join, value, v, pos, rty)
+        rty = self.arm_end(join, value, v, pos, rty, body)
     else
         self.jump(join, [])
     self.seal(join)
@@ -1998,7 +2001,7 @@ fn want_value(want Ty?) bool
     not w.is_unit()
 
 ## Finish an arm of an `if`; gives the `if`'s type as known so far.
-fn Lower.arm_end(mut self, join int, value bool, v Val?, pos ast.Pos, rty Ty) Ty
+fn Lower.arm_end(mut self, join int, value bool, v Val?, pos ast.Pos, rty Ty, body List[ast.Stmt]) Ty
     if self.done()
         return rty
     if not value
@@ -2012,6 +2015,7 @@ fn Lower.arm_end(mut self, join int, value bool, v Val?, pos ast.Pos, rty Ty) Ty
     mut t := self.widen_arms(join, x, rty, pos)
     if t.is_unknown() or is_pending_opt(t)
         t = settle_arm_ty(t, x.ty)
+    self.note_arm_tail(join, body, t)
     self.jump(join, [self.convert(x, t, pos)])
     t
 

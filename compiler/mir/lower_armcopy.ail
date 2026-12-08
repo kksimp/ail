@@ -1,0 +1,93 @@
+## Copies of an `if` or `match` value made on its arms (own.val.1, #2486). A value `if` whose arms are
+## a place and a fresh value (`if s == 1.0 then xs else scale(xs, s)`) is copied where it is bound or
+## returned only on the arm that names the place: the fresh value is the program's own already. Each
+## arm that passes a value to the join is remembered with its statements; the copy is made at the end
+## of that arm's block, before its jump. An arm whose value is itself an `if` or `match` is split the
+## same way. When the arms that reach the join are not all known, the merged value is copied as before.
+
+use ast
+
+## An arm of a value `if` or `match`: the block that jumps to the join with the arm's value, and the
+## arm's statements (the last one gives the value).
+struct ArmTail
+    block int
+    body List[ast.Stmt]
+
+fn Lower.arm_key(self, result int) str
+    "{self.fname}/{result}"
+
+## Remember the arm just ended in the current block, which jumps to `join` with its value. Only values
+## that a binding or return might copy are kept.
+fn Lower.note_arm_tail(mut self, join int, body List[ast.Stmt], ty Ty)
+    if self.blocks[join].params.len() != 1 or not (ty.is_coll() or needs_copy(ty))
+        return
+    key := self.arm_key(self.blocks[join].params[0])
+    mut tails := self.arm_tails.get(key) else List[ArmTail]()
+    tails.push(ArmTail(block: self.cur, body: body))
+    self.arm_tails[key] = tails
+
+## Copy the value `v` of `e`, an `if` or `match`, on the arms whose value may be a place (`place_tail`
+## with `any_name`) instead of after the join. False when the arms are not all known; nothing is
+## emitted then and the caller copies the merged value.
+fn Lower.copy_arms(mut self, e ast.Expr, v Val, any_name bool) bool
+    key := self.arm_key(v.id)
+    tails := self.arm_tails.get(key) else return false
+    join := self.join_of(v.id) else return false
+    if not self.arms_cover(join, tails)
+        return false
+    self.arm_tails.remove(key)
+    for t in tails
+        x := eval_tail(t.body) else continue
+        arg := self.blocks[t.block].term.args[0][0]
+        if is_branchy(x) and self.copy_arms(x, Val(id: arg, ty: self.vals[arg]), any_name)
+            continue
+        if not self.place_tail(x, any_name)
+            continue
+        here := self.cur
+        self.cur = t.block
+        c := self.copy_arm_value(Val(id: arg, ty: self.vals[arg]))
+        self.cur = here
+        self.blocks[t.block].term.args[0][0] = c
+    true
+
+## The expression an arm's last statement evaluates, as `body_place_tail` reads it.
+fn eval_tail(body List[ast.Stmt]) ast.Expr?
+    match body[body.len() - 1]
+        Eval(x) => x
+        _ => none
+
+## A copy of an arm's value, as `copy_if_place` copies a merged one.
+fn Lower.copy_arm_value(mut self, v Val) int
+    if v.ty.is_coll()
+        return copy_coll(v)
+    if needs_copy(v.ty) then copy_value(v) else v.id
+
+## The block whose parameter is `result`.
+fn Lower.join_of(self, result int) int?
+    for b in 0..self.blocks.len()
+        ps := self.blocks[b].params
+        if ps.len() == 1 and ps[0] == result
+            return b
+    none
+
+## Whether the remembered arms are every way into `join`, each ending in a jump that passes one
+## value. A block that only lifts earlier arms' plain values into an optional (`widen_arms`) counts
+## when the arms that reach it are all remembered.
+fn Lower.arms_cover(self, join int, tails List[ArmTail]) bool
+    mut known := Set[int]()
+    for t in tails
+        if t.body.len() == 0
+            return false
+        term := self.blocks[t.block].term
+        if term.kind != "jump" or term.args.len() != 1 or term.args[0].len() != 1
+            return false
+        known.add(t.block)
+    for p in self.preds[join]
+        if known.contains(p)
+            continue
+        if self.blocks[p].params.len() != 1 or self.preds[p].len() == 0
+            return false
+        for q in self.preds[p]
+            if not known.contains(q)
+                return false
+    true
