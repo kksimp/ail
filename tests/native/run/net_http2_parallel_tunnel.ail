@@ -1,0 +1,224 @@
+# std.net.http2.19 with std.net.http2.17-18: the extended CONNECT run of
+# net_http2_tunnel.ail with `ServeOpts.parallel`, where a tunnel is carried
+# by its handler's task: both ways while another stream is answered, the
+# backend's close, an idle tunnel, and a `:protocol` request refused.
+use std.net.http2
+
+## The backend: echoes each line upper-cased; closes after `bye`.
+fn backend(l net.Listener, count int) !
+    for _ in 0..count
+        c := l.accept()?
+        while true
+            got := c.read_line()?
+            line := got else break
+            c.write("{line.to_upper()}\n")?
+            if line == "bye"
+                break
+        c.close()
+
+fn on_stream(s http2.Stream, port int, idle int, ends Channel[str])
+    if s.protocol != "websocket"
+        s.respond(200, {"content-type": "text/plain"}) else err
+            return
+        s.write("plain {s.method} {s.path}".to_bytes()) else err
+            return
+        return
+    b := net.connect("127.0.0.1", port) else err
+        s.respond(502, Map[str, str]()) else e2
+            return
+        return
+    s.respond(200, Map[str, str]()) else err
+        return
+    s.tunnel(b, idle, |up, down| ends.send("tunnel {s.id} ended: {up} up, {down} down")) else err
+        print("tunnel failed: {err}")
+
+fn serve_ext(l net.Listener, port int, idle int, ends Channel[str]) ! net.NetError | http2.H2Error
+    conn := l.accept()?
+    opts := http2.ServeOpts(extended_connect: true, parallel: true)
+    http2.serve_streams_with(conn, opts, |s| on_stream(s, port, idle, ends))?
+
+fn ok_stream(s http2.Stream)
+    s.respond(200, Map[str, str]()) else err
+        return
+
+fn serve_plain(l net.Listener) ! net.NetError | http2.H2Error
+    conn := l.accept()?
+    http2.serve_streams_with(conn, http2.ServeOpts(parallel: true), ok_stream)?
+
+PREFACE := b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+fn frame(ty int, flags int, sid int, payload bytes) bytes
+    n := payload.len()
+    mut h := List[u8]()
+    h.push_u8((n >> 16).bit_and(255))
+    h.push_u8((n >> 8).bit_and(255))
+    h.push_u8(n.bit_and(255))
+    h.push_u8(ty)
+    h.push_u8(flags)
+    h.push_u32_be(sid)
+    bytes.from_list(h) + payload
+
+fn connect_req(protocol str) bytes
+    http2.encode([
+        http2.Field(name: ":method", value: "CONNECT"),
+        http2.Field(name: ":protocol", value: protocol),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: "/chat"),
+        http2.Field(name: ":authority", value: "localhost"),
+        http2.Field(name: "sec-websocket-version", value: "13"),
+    ])
+
+fn get_req(path str) bytes
+    http2.encode([
+        http2.Field(name: ":method", value: "GET"),
+        http2.Field(name: ":scheme", value: "http"),
+        http2.Field(name: ":path", value: path),
+        http2.Field(name: ":authority", value: "localhost"),
+    ])
+
+struct Got
+    ty int
+    flags int
+    sid int
+    data bytes
+
+struct Client
+    conn net.Conn
+    buf bytes
+    d http2.Hpack
+
+fn Client.complete(self) bool
+    if self.buf.len() < 9
+        return false
+    n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+    self.buf.len() >= 9 + n
+
+## The next frame that is not SETTINGS, WINDOW_UPDATE or PING.
+fn Client.next(mut self) Got ! net.NetError
+    while true
+        while not self.complete()
+            chunk := self.conn.read_bytes(65536)?
+            if chunk.len() == 0
+                return Got(ty: -1, flags: 0, sid: 0, data: b"")
+            self.buf = self.buf + chunk
+        n := self.buf[0].to_int() * 65536 + self.buf[1].to_int() * 256 + self.buf[2].to_int()
+        g := Got(
+            ty: self.buf[3].to_int(),
+            flags: self.buf[4].to_int(),
+            sid: self.buf.u32_be(5),
+            data: self.buf[9..9 + n],
+        )
+        self.buf = self.buf[9 + n..self.buf.len()]
+        if g.ty != 4 and g.ty != 8 and g.ty != 6
+            return g
+    Got(ty: -1, flags: 0, sid: 0, data: b"")
+
+## The frame as a line: HEADERS decoded, DATA as text, the end of a stream.
+fn Client.show(mut self, g Got) str ! http2.H2Error
+    end := if g.flags.bit_and(1) != 0 then " (end)" else ""
+    if g.ty == 1
+        mut parts := List[str]()
+        for f in self.d.decode(g.data)?
+            parts.push("{f.name}={f.value}")
+        return "{g.sid} headers {parts.join(" ")}{end}"
+    if g.ty == 0
+        return "{g.sid} data {g.data.text().trim()}{end}"
+    if g.ty == 3
+        return "{g.sid} reset {g.data.u32_be(0)}"
+    "{g.sid} frame {g.ty}"
+
+## The next frame, shown.
+fn Client.step(mut self) str ! net.NetError | http2.H2Error
+    g := self.next()?
+    self.show(g)?
+
+## Reads the server's first SETTINGS: whether it enables extended CONNECT.
+fn connect_enabled(c net.Conn) bool ! net.NetError
+    mut buf := b""
+    while buf.len() < 9
+        buf = buf + c.read_bytes(9 - buf.len())?
+    n := buf[0].to_int() * 65536 + buf[1].to_int() * 256 + buf[2].to_int()
+    mut p := b""
+    while p.len() < n
+        p = p + c.read_bytes(n - p.len())?
+    mut i := 0
+    while i + 6 <= p.len()
+        if p.u16_be(i) == 8 and p.u32_be(i + 2) == 1
+            return true
+        i += 6
+    false
+
+fn port_of(l net.Listener) int
+    l.addr().split(":")[1].to_int() else 0
+
+fn main() !
+    back := net.listen("127.0.0.1:0")?
+    tb := spawn backend(back, 2)
+    ends := Channel[str](4)
+    front := net.listen("127.0.0.1:0")?
+    ts := spawn serve_ext(front, port_of(back), 5000, ends)
+    conn := net.connect("127.0.0.1", port_of(front))?
+    conn.set_timeout(5000)
+    conn.write_bytes(PREFACE + frame(4, 0, 0, b""))?
+    print("extended CONNECT announced: {connect_enabled(conn)?}")
+    mut c := Client(conn: conn, buf: b"", d: http2.decoder())
+    # The tunnel opens; a line goes to the backend and back.
+    c.conn.write_bytes(frame(1, 4, 1, connect_req("websocket")) + frame(0, 0, 1, b"hello\n"))?
+    print(c.step()?)
+    print(c.step()?)
+    # Another stream is answered while the tunnel is open.
+    c.conn.write_bytes(frame(1, 5, 3, get_req("/page")))?
+    for _ in 0..3
+        print(c.step()?)
+    c.conn.write_bytes(frame(0, 0, 1, b"more\n"))?
+    print(c.step()?)
+    # `bye`: the backend answers and closes, so the stream ends.
+    c.conn.write_bytes(frame(0, 0, 1, b"bye\n"))?
+    print(c.step()?)
+    print(c.step()?)
+    print(ends.recv() else "no end")
+    c.conn.write_bytes(frame(7, 0, 0, b"\x00\x00\x00\x00\x00\x00\x00\x00"))?
+    while true
+        eg := c.next()?
+        if eg.ty < 0
+            break
+    ts.wait()?
+    # An idle tunnel ends after its idle time.
+    tsi := spawn serve_ext(front, port_of(back), 200, ends)
+    ci := net.connect("127.0.0.1", port_of(front))?
+    ci.set_timeout(5000)
+    ci.write_bytes(PREFACE + frame(4, 0, 0, b"") + frame(1, 4, 1, connect_req("websocket")))?
+    mut c2 := Client(conn: ci, buf: b"", d: http2.decoder())
+    print(c2.step()?)
+    print(c2.step()?)
+    print(ends.recv() else "no end")
+    ci.close()
+    tsi.wait()?
+    tb.wait()?
+    # Without `extended_connect`, `:protocol` is malformed.
+    tp := spawn serve_plain(front)
+    cp := net.connect("127.0.0.1", port_of(front))?
+    cp.set_timeout(5000)
+    cp.write_bytes(PREFACE + frame(4, 0, 0, b""))?
+    print("extended CONNECT announced: {connect_enabled(cp)?}")
+    cp.write_bytes(frame(1, 4, 1, connect_req("websocket")))?
+    mut c3 := Client(conn: cp, buf: b"", d: http2.decoder())
+    print(c3.step()?)
+    cp.close()
+    tp.wait()?
+    # wait_readable: -1 when nothing comes, the index of the one that has bytes.
+    a := net.listen("127.0.0.1:0")?
+    x := net.connect("127.0.0.1", port_of(a))?
+    y := a.accept()?
+    z := net.connect("127.0.0.1", port_of(a))?
+    w := a.accept()?
+    print(net.wait_readable([y, w], 50)?)
+    z.write("ping\n")?
+    print(net.wait_readable([y, w], 2000)?)
+    x.close()
+    print(net.wait_readable([y], 2000)?)
+    for k in [x, y, z, w]
+        k.close()
+    a.close()
+    front.close()
+    back.close()
