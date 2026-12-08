@@ -1226,7 +1226,7 @@ fn Tx.ext_arg(mut self, at int, m int, k int) str
     v[k.min(v.len() - 1)]
 
 ## A GLSL.std.450 instruction, component `k`: rounding, absolute value and sign, minimum, maximum and clamp, square roots,
-## exponentials and logarithms, sine and cosine, fused multiply-add, mixing and the most significant bit. A half float
+## exponentials and logarithms, sine, cosine and tanh, fused multiply-add, mixing and the most significant bit. A half float
 ## computes the approximate functions in `f32`.
 fn Tx.ext(mut self, at int, k int, d str)
     inst := self.arg(at, 3)
@@ -1274,6 +1274,22 @@ fn Tx.ext(mut self, at int, k int, d str)
             if inst == 13 then "sin.approx.ftz.f32" else "cos.approx.ftz.f32",
             true,
         )
+    elif inst == 21
+        # Tanh: the sign of x times 1 - 2 / (e^(2|x|) + 1), in `f32`; a large |x| gives e = inf and so 1.
+        if w == 64
+            self.fail("Tanh of a double")
+            return
+        xf := self.to_f32(x, w)
+        t := self.tmp("f")
+        self.emit("abs.f32 {t}, {xf};")
+        # 2 log2(e).
+        self.emit("mul.rn.f32 {t}, {t}, 0f4038AA3B;")
+        self.emit("ex2.approx.ftz.f32 {t}, {t};")
+        self.emit("add.rn.f32 {t}, {t}, 0f3F800000;")
+        self.emit("rcp.rn.f32 {t}, {t};")
+        self.emit("fma.rn.f32 {t}, {t}, 0fC0000000, 0f3F800000;")
+        self.emit("copysign.f32 {t}, {xf}, {t};")
+        self.from_f32(d, w, t)
     elif inst == 26
         # Pow: 2 to the power y times log2(x), for x > 0.
         y := self.ext_arg(at, 1, k)
