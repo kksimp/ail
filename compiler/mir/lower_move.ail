@@ -419,6 +419,83 @@ fn Lower.place_tail(self, e ast.Expr, any_name bool) bool
             false
         _ => false
 
+## The copies an `if` or `match` makes in its arms when its value is bound or assigned (mode 1, `copy_if_place`'s
+## rule, any name a place) or returned (mode 2, `copy_if_borrowed`'s, a name only when borrowed or not a local)
+## (own.val.1, kksimp/ail#2486). Each arm whose last expression `place_tail` calls a place copies its own value
+## before the join, so an arm that makes a fresh value (`scale(x, s)`) hands it over with no copy; the copy after
+## the join that `copy_if_place` and `copy_if_borrowed` make for the whole `if` is then left out. An arm whose last
+## expression is itself an `if` or `match` passes the mode on to it.
+struct ArmCopy
+    ## The mode for the `if` or `match` about to be lowered, taken (and cleared) on entry.
+    mode int
+    ## The mode for the last expression of the next block (`lower_block`, `lower_arm`), taken at its start.
+    tail int
+    ## The result and position of the last `if` or `match` whose arms made the copies.
+    done_id int
+    done_pos ast.Pos
+    ## The result `copy_if_place` leaves as it is (the binding of `bind_let`).
+    skip int
+
+fn no_arm_copy() ArmCopy
+    ArmCopy(mode: 0, tail: 0, done_id: -1, done_pos: ast.Pos(line: 0, col: 0), skip: -1)
+
+fn Lower.arm_take(mut self) int
+    m := self.arms.mode
+    self.arms.mode = 0
+    m
+
+fn Lower.arm_tail_take(mut self) int
+    t := self.arms.tail
+    self.arms.tail = 0
+    t
+
+## Before a block's last expression `e`: an `if` or `match` takes the block's mode.
+fn Lower.arm_tail_mode(mut self, e ast.Expr, mode int)
+    self.arms.mode = if is_branchy(e) then mode else 0
+
+## The caller's side: `e` lowered with its arms copying in mode `mode` when it is an `if` or `match`.
+fn Lower.arm_lower(mut self, e ast.Expr, want Ty?, mode int) Val?
+    self.arms.done_id = -1
+    self.arms.mode = if is_branchy(e) then mode else 0
+    v := self.lower_value(e, want)
+    self.arms.mode = 0
+    v
+
+## Whether the arms of `e` made the copies of its value `v`.
+fn Lower.arms_done(self, e ast.Expr, v Val) bool
+    is_branchy(e)
+        and v.id >= 0
+        and self.arms.done_id == v.id
+        and self.arms.done_pos == expr_pos(e)
+        and not is_uniq(v.ty)
+
+## The end of an `if` or `match` lowered in mode `mode`: its result `id` was copied arm by arm.
+fn Lower.arm_copied(mut self, mode int, id int, pos ast.Pos)
+    if mode != 0
+        self.arms.done_id = id
+        self.arms.done_pos = pos
+
+## An arm's value `x` (its statements `body`), copied in the arm when the `if` is lowered in mode `mode` and the arm
+## ends in a place.
+fn Lower.arm_copy_tail(mut self, mode int, body List[ast.Stmt], x Val?) Val?
+    if mode == 0 or self.done() or body.len() == 0
+        return x
+    v := x else return x
+    if v.id < 0 or is_uniq(v.ty)
+        return x
+    t := match body[body.len() - 1]
+        Eval(e) => e
+        _ => return x
+    if is_branchy(t) and self.arms.done_id == v.id and self.arms.done_pos == expr_pos(t)
+        return x
+    if not self.place_tail(t, mode == 1)
+        return x
+    if v.ty.is_coll()
+        return Val(id: self.copy_coll(v), ty: v.ty)
+    if needs_copy(v.ty)
+        return Val(id: self.copy_value(v), ty: v.ty)
+    x
+
 fn Lower.body_place_tail(self, body List[ast.Stmt], any_name bool) bool
     if body.len() == 0
         return false

@@ -10,6 +10,7 @@
 use ast
 
 fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.Pos, want Ty?) Val?
+    copies := self.arm_take()
     if n := union_scrutinee(scrutinee)
         return lower_union_match(n, arms, pos, want)
     s := lower_value(scrutinee, none)?
@@ -52,7 +53,8 @@ fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.P
             seal(pass)
             cur = pass
         before := problems.len()
-        v := self.lower_arm(arm.body, value, rty)
+        self.arms.tail = if value then copies else 0
+        v := self.arm_copy_tail(copies, arm.body, self.lower_arm(arm.body, value, rty))
         if value and v == none and problems.len() > before
             # Reported in the arm; nothing is built.
             finish(unreachable_term())
@@ -69,6 +71,7 @@ fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.P
     seal(join)
     cur = join
     if value
+        self.arm_copied(copies, result, pos)
         vals[result] = rty
         return Val(id: result, ty: rty)
     Val(id: -1, ty: Ty.Unit)
@@ -78,7 +81,9 @@ fn Lower.lower_match(mut self, scrutinee ast.Expr, arms List[ast.Arm], pos ast.P
 ## variant takes the enum of the other arms, type.enum.3).
 fn Lower.lower_arm(mut self, body List[ast.Stmt], value bool, rty Ty) Val?
     if not value
+        self.arms.tail = 0
         return lower_block(body, false)
+    tail_copy := self.arm_tail_take()
     want := if rty.is_unknown() then none else rty
     scopes.push(Map[str, str]())
     mut result := Val(id: -2, ty: Ty.Unit)
@@ -90,6 +95,7 @@ fn Lower.lower_arm(mut self, body List[ast.Stmt], value bool, rty Ty) Val?
             if e := final_expr(st)
                 if tail_error(e)
                     continue
+                self.arm_tail_mode(e, tail_copy)
                 result = lower_expr(e, want) else Val(id: -2, ty: Ty.Unit)
                 if fails and result.id >= 0 and self.fallible_call(e)
                     result = self.arm_pass_error(result)
