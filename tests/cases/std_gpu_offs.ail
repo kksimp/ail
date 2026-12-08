@@ -1,0 +1,24 @@
+## std.gpu.51: `Job.offs` binds a job's buffers at byte offsets for every kernel, the built-in SPIR-V ones of Vulkan
+## (`std.gpu.decode`, std.gpu.22) as well as the translated ones: `add` of doubles 32 to 35 (offset 256) writes
+## them, and leaves doubles 0 to 3 alone. Prints `gpu offs ok` on every host; with no device it stops there.
+use std.gpu
+use std.gpu.decode as gdec
+
+fn main() ! gpu.GpuError
+    dev := gpu.open() else
+        print("gpu offs ok")
+        return
+    ops := gdec.open(dev)?
+    a := dev.buffer(8 * 64)?
+    a.write_f64([i.to_float() for i in 0..64])
+    out := dev.buffer(8 * 64)?
+    mut j := ops.add(a, a, out, 4)
+    j.offs = [256, 256, 256]
+    dev.run_all([j])?
+    got := out.read_f64(36)
+    assert(
+        got[32..36] == [64.0, 66.0, 68.0, 70.0],
+        "offset job wrote {got[32..36]} at doubles 32 to 35",
+    )
+    assert(got[0..4] == [0.0, 0.0, 0.0, 0.0], "offset job wrote {got[0..4]} at doubles 0 to 3")
+    print("gpu offs ok")
