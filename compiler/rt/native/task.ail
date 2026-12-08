@@ -1322,7 +1322,7 @@ fn chunk_end(rec int, state int)
 ## how long a worker looks for the next task after a region ended (conc.par.22), in
 ## nanoseconds; a worker looks only within `SPIN_AFTER_NS` of the end of a region.
 SPIN_CALLER_NS := 100000
-SPIN_NS := 2000000
+SPIN_NS := 200000
 SPIN_AFTER_NS := 500000
 
 ## A worker with nothing to do: if a region ended a moment ago, or one is still running
@@ -1344,6 +1344,8 @@ fn spin_for_work(p int, idx int) bool
     mut i := 0
     atomic_add(p + P_SPIN, 1)
     while atomic_load(p + P_HEAD) == 0 and atomic_load(global(GC_REQ)) == 0
+        # A spin-wait hint: on a core with two threads the looker leaves the other its share.
+        cpu_pause()
         i += 1
         if i % 256 == 0 and time_mono_ns() - t0 > SPIN_NS
             atomic_add(p + P_SPIN, -1)
@@ -1377,6 +1379,7 @@ fn par_wait(grp int) bool
             while atomic_load(g_fin(grp)) == 0
                 if atomic_load(global(GC_REQ)) != 0
                     gc_park()
+                cpu_pause()
                 i += 1
                 if i % 256 == 0 and time_mono_ns() - t0 > SPIN_CALLER_NS
                     break

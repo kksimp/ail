@@ -986,7 +986,7 @@ The chunks of a region are not queued one by one: a task record holds each, and 
 worker the region uses (one fewer when the main thread starts it) takes chunks from a shared
 counter. The main thread runs chunks as one more worker and waits only when none is left, and the
 last chunk to end wakes it once (a worker that starts a region sleeps, as in `conc.task.7`). A
-worker with nothing to run looks at the queue for 2 milliseconds before it sleeps, when a region
+worker with nothing to run looks at the queue for 200 microseconds, with a spin-wait hint in each look, before it sleeps, when a region
 is still running or the previous one ended within the last 500 microseconds (the workers of a pool
 with fewer cores than workers, the last one, sleep at once); a look that saw a task another worker
 then took starts another look. A new task wakes a sleeping worker only when the queue holds more
