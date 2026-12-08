@@ -53,8 +53,6 @@ struct Lower
     infer_errs Map[str, Ty]
     ## The type the next block's final expression should have (consumed by `lower_block`).
     tail_want Ty?
-    ## The copies an `if` or `match` makes in its arms (lower_move.ail `ArmCopy`, kksimp/ail#2486).
-    arms ArmCopy
     ## Where the function's last expression begins: the trace line of an error it ends in.
     tail_pos ast.Pos
     ## The function being lowered can fail.
@@ -329,7 +327,6 @@ fn lower_unoptimized(
         fn_errs: {},
         infer_errs: {},
         tail_want: none,
-        arms: no_arm_copy(),
         tail_pos: ast.Pos(line: 1, col: 1),
         fails: false,
         sigs: {},
@@ -1052,14 +1049,13 @@ fn Lower.lower_fn_as(mut self, f ast.FnDecl, name str, key str, owner str)
         if body.len() > 0
             if e := final_expr(body[body.len() - 1])
                 self.tail_pos = expr_pos(e)
-    self.arms.tail = if want then 2 else 0
     result := self.lower_block(body, want)
     if not self.done()
         if want
             if r := result
                 v := Val(id: self.convert(r, self.ret, f.pos), ty: r.ty)
                 e := final_expr(body[body.len() - 1]) else ast.Expr.NoneLit(f.pos)
-                rv := if self.arms_done(e, r) then v.id else self.copy_if_borrowed(e, v)
+                rv := self.copy_if_borrowed(e, v)
                 check_ensures(rv, tail_pos(f, body))
                 self.finish(return_of(rv))
             elif not self.failing()
@@ -1170,7 +1166,6 @@ fn same_ty(a Ty, b Ty) bool
 fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
     tail := self.tail_want
     self.tail_want = none
-    tail_copy := self.arm_tail_take()
     top_unit_fails := self.scopes.len() == 1 and unit_fails()
     self.scopes.push(Map[str, str]())
     defer_enter()
@@ -1188,7 +1183,6 @@ fn Lower.lower_block(mut self, body List[ast.Stmt], want bool) Val?
                 if tail_error(e)
                     continue
                 if want
-                    self.arm_tail_mode(e, tail_copy)
                     result = self.lower_expr(e, tail) else Val(id: -2, ty: Ty.Unit)
                     if not top_unit_fails
                         and self.scopes.len() > 2
@@ -1312,13 +1306,11 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
             if other := otherwise
                 self.lower_let_else(name, pos, value, other)
                 return
-            v := self.arm_lower(value, none, 1) else
+            v := self.lower_value(value, none) else
                 # Reported; uses of the name stay quiet.
                 self.declare(name, Ty.Unknown, -1)
                 return
-            self.arms.skip = if self.arms_done(value, v) then v.id else -1
             bind_let(name, mutable, value, v)
-            self.arms.skip = -1
         Assign(target, op, value, pos) => lower_assign(target, op, value, pos)
         While(cond, body, wpos) => self.lower_while(cond, body, wpos)
         For(is_par, var, _, mutable, iter, body, pos) =>
@@ -1345,9 +1337,8 @@ fn Lower.lower_stmt(mut self, s ast.Stmt)
                     check_ensures(-1, pos)
                     self.finish(return_of(-1))
                     return
-                v := self.arm_lower(e, self.ret, 2) else return
-                cv := Val(id: self.convert(v, self.ret, pos), ty: v.ty)
-                rv := if self.arms_done(e, v) then cv.id else self.copy_if_borrowed(e, cv)
+                v := self.lower_value(e, self.ret) else return
+                rv := self.copy_if_borrowed(e, Val(id: self.convert(v, self.ret, pos), ty: v.ty))
                 check_ensures(rv, pos)
                 self.finish(return_of(rv))
             else
@@ -1374,9 +1365,6 @@ fn Lower.copy_if_place(mut self, e ast.Expr, v Val) int
     if self.stolen(e) and not self.in_place_header(v.id)
         return v.id
     if self.of_fresh_call(e, v.ty)
-        return v.id
-    if is_branchy(e) and self.arms.skip == v.id and v.id >= 0
-        # Its arms made the copies (`ArmCopy`).
         return v.id
     if is_branchy(e) and place_tail(e, true)
         if v.ty.is_coll()
@@ -1459,10 +1447,9 @@ fn Lower.lower_assign_body(mut self, target ast.Expr, op ast.BinOp?, value ast.E
                 r := self.lower_value(value, ty) else return
                 v = binary(o, old, r, pos).id
             else
-                r := self.arm_lower(value, ty, 1) else return
+                r := self.lower_value(value, ty) else return
                 ty2 := settle_var(target, ty, r)
-                cv := Val(id: self.convert(r, ty2, pos), ty: ty2)
-                v = if self.arms_done(value, r) then cv.id else self.copy_if_place(value, cv)
+                v = self.copy_if_place(value, Val(id: self.convert(r, ty2, pos), ty: ty2))
             note_assigned(key, value)
             uniq_replace(key)
             self.write_var(key, self.cur, assign_param(key, ty, v, pos))
@@ -1932,7 +1919,6 @@ fn Lower.lower_if(
     pos ast.Pos,
     want Ty?,
 ) Val?
-    copies := self.arm_take()
     join := self.new_block()
     mut taken := false
     mut taken_ty := Ty.Unknown
@@ -1984,8 +1970,7 @@ fn Lower.lower_if(
             self.declare(bound, u.ty, u.id)
             self.note_bound_borrowed(bound, br.cond, failable)
         self.tail_want = if value and not rty.is_unknown() then rty else none
-        self.arms.tail = if value then copies else 0
-        v := self.arm_copy_tail(copies, br.body, self.lower_block(br.body, value))
+        v := self.lower_block(br.body, value)
         self.scopes.pop()
         rty = self.arm_end(join, value, v, pos, rty)
         self.cur = no
@@ -1995,8 +1980,7 @@ fn Lower.lower_if(
             if n := else_err
                 bind_taken_error(n.name, taken_ty)
         self.tail_want = if value and not rty.is_unknown() then rty else none
-        self.arms.tail = if value then copies else 0
-        v := self.arm_copy_tail(copies, body, self.lower_block(body, value))
+        v := self.lower_block(body, value)
         self.scopes.pop()
         rty = self.arm_end(join, value, v, pos, rty)
     else
@@ -2004,7 +1988,6 @@ fn Lower.lower_if(
     self.seal(join)
     self.cur = join
     if value
-        self.arm_copied(copies, result, pos)
         self.vals[result] = rty
         return Val(id: result, ty: rty)
     Val(id: -1, ty: Ty.Unit)
